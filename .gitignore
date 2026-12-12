@@ -1,0 +1,9 @@
+.DS_Store
+node_modules
+*.log
+*.tgz
+*.tsbuildinfo
+.env
+.env.*
+dist
+coverage

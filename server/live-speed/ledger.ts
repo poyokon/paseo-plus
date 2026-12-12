@@ -1,0 +1,822 @@
+import {
+  LIVE_SPEED_BUCKET_MS,
+  type LiveSpeedAgent,
+  type LiveSpeedBucket,
+  type LiveSpeedProviderSummary,
+  type LiveSpeedSnapshot,
+  type LiveSpeedSource,
+  type LiveSpeedWindow,
+} from "../../shared/live-speed";
+import {
+  MAX_VALID_CALL_MS,
+  MAX_VALID_TURN_MS,
+  bucketFloor,
+  portion,
+  spreadIntoBuckets,
+  validStart,
+} from "./buckets";
+import {
+  CAL_MAX,
+  CAL_MIN,
+  DEFAULT_CHARS_PER_TOKEN,
+  DEFAULT_MAX_TOK_PER_SEC,
+  type AgentTurnTracker,
+} from "./turn-speed-meter";
+
+const RETENTION_MS = 65 * 60_000;
+const MAX_CALLS = 15_000;
+const MAX_AGENTS = 32;
+const MINI_BUCKETS = 12;
+export const NATIVE_LOG_PROVIDERS = new Set(["codex", "pi", "omp"]);
+
+export interface LedgerCall {
+  key: string;
+  provider: string;
+  source: LiveSpeedSource;
+  sessionId: string;
+  parentSessionId: string | null;
+  agentId: string | null;
+  model: string | null;
+  start: number | null;
+  at: number;
+  input: number;
+  cacheRead: number;
+  cacheWrite: number;
+  output: number;
+}
+
+export interface AgentDirectoryMeta {
+  agentId: string;
+  sessionId: string | null;
+  workspaceId: string | null;
+  provider: string;
+  model: string | null;
+  title: string | null;
+  status: string;
+}
+
+export interface PersistedLiveSpeed {
+  version: 1;
+  calibrations: Record<string, number>;
+  liveCalls: LedgerCall[];
+}
+
+function round1(value: number): number {
+  return Number(value.toFixed(1));
+}
+
+interface SettledBucketTotals {
+  outputTokens: number;
+  byProvider: Record<string, number>;
+  calls: number;
+  callsByProvider: Record<string, number>;
+  providerWindow: Map<
+    string,
+    {
+      source: LiveSpeedSource;
+      outputWindow: number;
+      callsWindow: number;
+      genTokens: number;
+      genMs: number;
+    }
+  >;
+}
+
+interface IndexedLedgerCall {
+  readonly call: LedgerCall;
+  readonly callMs: number;
+  readonly genQualified: boolean;
+  readonly untimedLivePulse: boolean;
+  readonly timedSpan: { start: number | null; at: number; output: number };
+  readonly endBucket: number;
+  readonly bucketShares: readonly [bucketAt: number, share: number][];
+}
+
+function indexLedgerCall(call: LedgerCall): IndexedLedgerCall {
+  const maxDurationMs = call.source === "live-stream" ? MAX_VALID_TURN_MS : MAX_VALID_CALL_MS;
+  const valid = validStart(call.start, call.at, maxDurationMs);
+  const callMs = valid !== null ? call.at - valid : 0;
+  const genQualified = callMs >= 500 && call.output > 0 && call.output / (callMs / 1000) <= DEFAULT_MAX_TOK_PER_SEC;
+  const untimedLivePulse = call.source === "live-stream" && valid === null;
+  const timedSpan = valid !== null
+    ? { start: valid, at: call.at, output: call.output }
+    : { start: call.start, at: call.at, output: call.output };
+  const endBucket = bucketFloor(call.at);
+  const bucketShares: [number, number][] = [];
+  if (!untimedLivePulse && call.output > 0) {
+    if (timedSpan.start === null || timedSpan.start >= timedSpan.at) {
+      bucketShares.push([endBucket, call.output]);
+    } else {
+      const firstBucket = bucketFloor(timedSpan.start);
+      for (let b = firstBucket; b <= endBucket; b += LIVE_SPEED_BUCKET_MS) {
+        const share = portion(timedSpan, b, b + LIVE_SPEED_BUCKET_MS);
+        if (share > 0) bucketShares.push([b, share]);
+      }
+    }
+  }
+  return {
+    call,
+    callMs,
+    genQualified,
+    untimedLivePulse,
+    timedSpan,
+    endBucket,
+    bucketShares,
+  };
+}
+
+export class UnifiedSpeedLedger {
+  private readonly calls = new Map<string, IndexedLedgerCall>();
+  private readonly callsByBucket = new Map<number, Set<IndexedLedgerCall>>();
+  private readonly settledBuckets = new Map<number, SettledBucketTotals>();
+  private readonly calibrations = new Map<string, number>();
+  private readonly agentsById = new Map<string, AgentDirectoryMeta>();
+  private readonly agentsBySession = new Map<string, AgentDirectoryMeta>();
+  private minCallAt = Infinity;
+  private maxCallAt = -Infinity;
+
+  constructor(_now = Date.now()) {}
+
+  private ensureSettledBucket(bucketAt: number): SettledBucketTotals {
+    let bucket = this.settledBuckets.get(bucketAt);
+    if (!bucket) {
+      bucket = {
+        outputTokens: 0,
+        byProvider: {},
+        calls: 0,
+        callsByProvider: {},
+        providerWindow: new Map(),
+      };
+      this.settledBuckets.set(bucketAt, bucket);
+    }
+    return bucket;
+  }
+
+  private applySettledDelta(entry: IndexedLedgerCall, sign: 1 | -1): void {
+    const { call, endBucket, bucketShares, genQualified, callMs } = entry;
+    const provider = call.provider;
+
+    for (let i = 0; i < bucketShares.length; i++) {
+      const [bucketAt, share] = bucketShares[i]!;
+      const delta = sign * share;
+      const b = sign === 1 ? this.ensureSettledBucket(bucketAt) : this.settledBuckets.get(bucketAt);
+      if (!b) continue;
+      b.outputTokens += delta;
+      const nextProv = (b.byProvider[provider] ?? 0) + delta;
+      if (nextProv > 0) b.byProvider[provider] = nextProv;
+      else delete b.byProvider[provider];
+      if (sign === -1 && b.outputTokens <= 0 && b.calls <= 0 && b.providerWindow.size === 0) {
+        this.settledBuckets.delete(bucketAt);
+      }
+    }
+
+    const endB = sign === 1 ? this.ensureSettledBucket(endBucket) : this.settledBuckets.get(endBucket);
+    if (!endB) return;
+    endB.calls += sign;
+    const nextCalls = (endB.callsByProvider[provider] ?? 0) + sign;
+    if (nextCalls > 0) endB.callsByProvider[provider] = nextCalls;
+    else delete endB.callsByProvider[provider];
+
+    let pw = endB.providerWindow.get(provider);
+    if (!pw && sign === 1) {
+      pw = { source: call.source, outputWindow: 0, callsWindow: 0, genTokens: 0, genMs: 0 };
+      endB.providerWindow.set(provider, pw);
+    }
+    if (pw) {
+      pw.outputWindow += sign * call.output;
+      pw.callsWindow += sign;
+      if (genQualified) {
+        pw.genTokens += sign * call.output;
+        pw.genMs += sign * callMs;
+      }
+      if (pw.callsWindow <= 0) endB.providerWindow.delete(provider);
+    }
+    if (sign === -1 && endB.outputTokens <= 0 && endB.calls <= 0 && endB.providerWindow.size === 0) {
+      this.settledBuckets.delete(endBucket);
+    }
+  }
+
+  private addIndexedCall(entry: IndexedLedgerCall): void {
+    this.calls.set(entry.call.key, entry);
+    let bucketSet = this.callsByBucket.get(entry.endBucket);
+    if (!bucketSet) {
+      bucketSet = new Set();
+      this.callsByBucket.set(entry.endBucket, bucketSet);
+    }
+    bucketSet.add(entry);
+    this.applySettledDelta(entry, 1);
+    if (entry.call.at < this.minCallAt) this.minCallAt = entry.call.at;
+    if (entry.call.at > this.maxCallAt) this.maxCallAt = entry.call.at;
+  }
+
+  private deleteIndexedCall(entry: IndexedLedgerCall): void {
+    this.calls.delete(entry.call.key);
+    const bucketSet = this.callsByBucket.get(entry.endBucket);
+    if (bucketSet) {
+      bucketSet.delete(entry);
+      if (bucketSet.size === 0) this.callsByBucket.delete(entry.endBucket);
+    }
+    this.applySettledDelta(entry, -1);
+  }
+
+  private recomputeBounds(): void {
+    let min = Infinity;
+    let max = -Infinity;
+    for (const entry of this.calls.values()) {
+      const at = entry.call.at;
+      if (at < min) min = at;
+      if (at > max) max = at;
+    }
+    this.minCallAt = min;
+    this.maxCallAt = max;
+  }
+
+  hydrateFromDisk(state: PersistedLiveSpeed, now = Date.now()): void {
+    if (!state || state.version !== 1) return;
+    for (const [model, value] of Object.entries(state.calibrations ?? {})) {
+      if (typeof value === "number" && Number.isFinite(value) && !this.calibrations.has(model)) {
+        this.calibrations.set(model, Math.min(CAL_MAX, Math.max(CAL_MIN, value)));
+      }
+    }
+    const cutoff = now - RETENTION_MS;
+    for (const call of state.liveCalls ?? []) {
+      if (!call || typeof call.key !== "string" || typeof call.at !== "number") continue;
+      if (call.at < cutoff) continue;
+      const prior = this.calls.get(call.key);
+      if (prior) this.deleteIndexedCall(prior);
+      this.addIndexedCall(indexLedgerCall(call));
+    }
+  }
+
+  exportState(now = Date.now()): PersistedLiveSpeed {
+    this.prune(now);
+    const calibrations: Record<string, number> = {};
+    for (const [k, v] of this.calibrations) calibrations[k] = Number(v.toFixed(4));
+    const liveCalls: LedgerCall[] = [];
+    for (const entry of this.calls.values()) {
+      if (entry.call.source === "live-stream") liveCalls.push(entry.call);
+    }
+    return {
+      version: 1,
+      calibrations,
+      liveCalls,
+    };
+  }
+
+  reset(_now = Date.now()): void {
+    this.calls.clear();
+    this.callsByBucket.clear();
+    this.settledBuckets.clear();
+    this.calibrations.clear();
+    this.minCallAt = Infinity;
+    this.maxCallAt = -Infinity;
+  }
+
+  updateDirectory(meta: AgentDirectoryMeta): void {
+    this.agentsById.set(meta.agentId, meta);
+    if (meta.sessionId) {
+      const prior = this.agentsBySession.get(meta.sessionId);
+      if (!prior || prior.agentId === meta.agentId || meta.status === "running") {
+        this.agentsBySession.set(meta.sessionId, meta);
+      }
+    }
+  }
+
+  removeDirectory(agentId: string): void {
+    const existing = this.agentsById.get(agentId);
+    if (!existing) return;
+    this.agentsById.delete(agentId);
+    if (existing.sessionId && this.agentsBySession.get(existing.sessionId)?.agentId === agentId) {
+      this.agentsBySession.delete(existing.sessionId);
+    }
+  }
+
+  learnedCalibration(model: string): number | undefined {
+    return this.calibrations.get(model);
+  }
+
+  charsPerTokenFor(model: string | null): number {
+    return (model ? this.calibrations.get(model) : undefined) ?? DEFAULT_CHARS_PER_TOKEN;
+  }
+
+  setCalibration(model: string, value: number): void {
+    if (!model || !Number.isFinite(value)) return;
+    this.calibrations.set(model, Math.min(CAL_MAX, Math.max(CAL_MIN, value)));
+  }
+
+  upsertCall(call: LedgerCall, now = Date.now()): boolean {
+    const existingEntry = this.calls.get(call.key);
+    const existing = existingEntry?.call;
+
+    if (existing && existingEntry) {
+      if (
+        existing.at === call.at &&
+        existing.start === call.start &&
+        existing.output === call.output &&
+        existing.input === call.input &&
+        existing.cacheRead === call.cacheRead &&
+        existing.cacheWrite === call.cacheWrite &&
+        existing.provider === call.provider &&
+        existing.source === call.source &&
+        existing.model === call.model &&
+        existing.agentId === call.agentId &&
+        existing.sessionId === call.sessionId
+      ) {
+        return false;
+      }
+      const boundsAffected = existing.at === this.minCallAt || existing.at === this.maxCallAt;
+      this.deleteIndexedCall(existingEntry);
+      if (call.at >= now - RETENTION_MS) {
+        this.addIndexedCall(indexLedgerCall(call));
+      }
+      if (boundsAffected) this.recomputeBounds();
+      this.prune(now);
+      return true;
+    }
+
+    if (call.at >= now - RETENTION_MS) {
+      this.addIndexedCall(indexLedgerCall(call));
+    }
+    this.prune(now);
+    return true;
+  }
+
+  private prune(now: number): void {
+    const cutoff = now - RETENTION_MS;
+    if (this.minCallAt >= cutoff && this.calls.size <= MAX_CALLS) return;
+    let deleted = false;
+    if (this.minCallAt < cutoff) {
+      for (const entry of this.calls.values()) {
+        if (entry.call.at < cutoff) {
+          this.deleteIndexedCall(entry);
+          deleted = true;
+        }
+      }
+    }
+    if (this.calls.size > MAX_CALLS) {
+      const sorted = Array.from(this.calls.values()).sort((a, b) => a.call.at - b.call.at);
+      const excess = this.calls.size - MAX_CALLS;
+      for (let i = 0; i < excess; i++) {
+        this.deleteIndexedCall(sorted[i]!);
+      }
+      deleted = true;
+    }
+    if (deleted) this.recomputeBounds();
+  }
+
+  private resolveDirectory(call: LedgerCall): AgentDirectoryMeta | undefined {
+    if (call.agentId) {
+      const byId = this.agentsById.get(call.agentId);
+      if (byId) return byId;
+    }
+    if (call.sessionId) {
+      const bySession = this.agentsBySession.get(call.sessionId);
+      if (bySession) return bySession;
+    }
+    if (call.parentSessionId) {
+      const byParent = this.agentsBySession.get(call.parentSessionId);
+      if (byParent) return byParent;
+    }
+    return undefined;
+  }
+
+  buildSnapshot(
+    now: number,
+    windowMinutes: LiveSpeedWindow,
+    liveTrackers: Iterable<AgentTurnTracker>,
+  ): LiveSpeedSnapshot {
+    this.prune(now);
+
+    const bucketCount = windowMinutes * 6;
+    const endBucket = bucketFloor(now);
+    const startAt = endBucket - (bucketCount - 1) * LIVE_SPEED_BUCKET_MS;
+    const miniStart = endBucket - (MINI_BUCKETS - 1) * LIVE_SPEED_BUCKET_MS;
+    const min60 = now - 60_000;
+    const min120 = now - 120_000;
+    const min10 = now - 600_000;
+
+    const providerAgg = new Map<
+      string,
+      {
+        source: LiveSpeedSource;
+        output60s: number;
+        input60s: number;
+        callsPerMin: number;
+        liveTokPerSec: number;
+        outputWindow: number;
+        callsWindow: number;
+        activeAgents: number;
+        genTokens: number;
+        genMs: number;
+      }
+    >();
+    const ensureProvider = (provider: string, source: LiveSpeedSource) => {
+      let row = providerAgg.get(provider);
+      if (!row) {
+        row = {
+          source,
+          output60s: 0,
+          input60s: 0,
+          callsPerMin: 0,
+          liveTokPerSec: 0,
+          outputWindow: 0,
+          callsWindow: 0,
+          activeAgents: 0,
+          genTokens: 0,
+          genMs: 0,
+        };
+        providerAgg.set(provider, row);
+      }
+      return row;
+    };
+
+    interface AgentAccum {
+      row: LiveSpeedAgent;
+      output120s: number;
+      genTokens: number;
+      genMs: number;
+    }
+    const agentMap = new Map<string, AgentAccum>();
+    const ensureAgent = (
+      key: string,
+      init: {
+        agentId: string | null;
+        sessionId: string | null;
+        workspaceId: string | null;
+        provider: string;
+        source: LiveSpeedSource;
+        model: string | null;
+        title: string | null;
+        at: number;
+      },
+    ): AgentAccum => {
+      let acc = agentMap.get(key);
+      if (!acc) {
+        acc = {
+          row: {
+            key,
+            agentId: init.agentId,
+            sessionId: init.sessionId,
+            workspaceId: init.workspaceId,
+            provider: init.provider,
+            source: init.source,
+            model: init.model,
+            title: init.title,
+            status: "idle",
+            waiting: null,
+            partial: false,
+            approx: false,
+            liveTokPerSec: null,
+            decodeTokPerSec: null,
+            wholeTokPerSec: null,
+            throughput2m: 0,
+            output10m: 0,
+            calls10m: 0,
+            lastOutputTokens: 0,
+            lastInputTokens: 0,
+            lastCachedTokens: 0,
+            lastDecodeMs: 0,
+            lastWaitMs: 0,
+            recent: Array<number>(MINI_BUCKETS).fill(0),
+            lastActiveAt: init.at,
+          },
+          output120s: 0,
+          genTokens: 0,
+          genMs: 0,
+        };
+        agentMap.set(key, acc);
+      }
+      return acc;
+    };
+
+    let output60sTotal = 0;
+    let input60sTotal = 0;
+    let callsPerMin = 0;
+
+    const buckets: LiveSpeedBucket[] = new Array(bucketCount);
+    if (now >= this.maxCallAt) {
+      for (let i = 0; i < bucketCount; i++) {
+        const bucketAt = startAt + i * LIVE_SPEED_BUCKET_MS;
+        const settled = this.settledBuckets.get(bucketAt);
+        if (!settled) {
+          buckets[i] = {
+            at: bucketAt,
+            outputTokens: 0,
+            byProvider: {},
+            calls: 0,
+            callsByProvider: {},
+          };
+          continue;
+        }
+        buckets[i] = {
+          at: bucketAt,
+          outputTokens: settled.outputTokens,
+          byProvider: { ...settled.byProvider },
+          calls: settled.calls,
+          callsByProvider: { ...settled.callsByProvider },
+        };
+        for (const [provider, pw] of settled.providerWindow) {
+          const pRow = ensureProvider(provider, pw.source);
+          pRow.outputWindow += pw.outputWindow;
+          pRow.callsWindow += pw.callsWindow;
+          pRow.genTokens += pw.genTokens;
+          pRow.genMs += pw.genMs;
+        }
+      }
+    } else {
+      for (let i = 0; i < bucketCount; i++) {
+        buckets[i] = {
+          at: startAt + i * LIVE_SPEED_BUCKET_MS,
+          outputTokens: 0,
+          byProvider: {},
+          calls: 0,
+          callsByProvider: {},
+        };
+      }
+      for (const entry of this.calls.values()) {
+        const { call, callMs, genQualified, untimedLivePulse, timedSpan } = entry;
+        if (call.at > now || call.at < startAt) continue;
+
+        const pRow = ensureProvider(call.provider, call.source);
+        pRow.outputWindow += call.output;
+        pRow.callsWindow += 1;
+        if (genQualified) {
+          pRow.genTokens += call.output;
+          pRow.genMs += callMs;
+        }
+        if (!untimedLivePulse) {
+          spreadIntoBuckets(timedSpan, startAt, bucketCount, (idx, share) => {
+            const bucket = buckets[idx]!;
+            bucket.outputTokens += share;
+            bucket.byProvider[call.provider] = (bucket.byProvider[call.provider] ?? 0) + share;
+          });
+        }
+        const endIdx = Math.floor((call.at - startAt) / LIVE_SPEED_BUCKET_MS);
+        if (endIdx >= 0 && endIdx < bucketCount) {
+          const bucket = buckets[endIdx]!;
+          bucket.calls += 1;
+          bucket.callsByProvider[call.provider] = (bucket.callsByProvider[call.provider] ?? 0) + 1;
+        }
+      }
+    }
+
+    const recentFloor = Math.max(startAt, bucketFloor(min10));
+    for (let b = recentFloor; b <= endBucket; b += LIVE_SPEED_BUCKET_MS) {
+      const bucketCalls = this.callsByBucket.get(b);
+      if (!bucketCalls) continue;
+      for (const entry of bucketCalls) {
+        const { call, callMs, genQualified, untimedLivePulse, timedSpan } = entry;
+        if (call.at > now || call.at < startAt) continue;
+
+        if (!untimedLivePulse && call.at > min60) {
+          const share60 = portion(timedSpan, min60, now);
+          if (share60 > 0) {
+            const pRow = ensureProvider(call.provider, call.source);
+            output60sTotal += share60;
+            pRow.output60s += share60;
+          }
+        }
+        if (call.at >= min60) {
+          const pRow = ensureProvider(call.provider, call.source);
+          const readTokens = call.input + call.cacheRead + call.cacheWrite;
+          input60sTotal += readTokens;
+          pRow.input60s += readTokens;
+          callsPerMin += 1;
+          pRow.callsPerMin += 1;
+        }
+
+        if (call.at >= min10) {
+          const dir = this.resolveDirectory(call);
+          const rootSession = call.parentSessionId ?? call.sessionId;
+          const rowKey = dir ? `agent:${dir.agentId}` : `session:${call.provider}:${rootSession}`;
+          const acc = ensureAgent(rowKey, {
+            agentId: dir?.agentId ?? call.agentId,
+            sessionId: rootSession,
+            workspaceId: dir?.workspaceId ?? null,
+            provider: dir?.provider ?? call.provider,
+            source: call.source,
+            model: call.model ?? dir?.model ?? null,
+            title: dir?.title ?? null,
+            at: call.at,
+          });
+
+          acc.row.output10m += call.output;
+          acc.row.calls10m += 1;
+          if (!untimedLivePulse) {
+            acc.output120s += portion(timedSpan, min120, now);
+          }
+          if (genQualified) {
+            acc.genTokens += call.output;
+            acc.genMs += callMs;
+          }
+          if (!untimedLivePulse) {
+            spreadIntoBuckets(timedSpan, miniStart, MINI_BUCKETS, (idx, share) => {
+              acc.row.recent[idx] = (acc.row.recent[idx] ?? 0) + share;
+            });
+          }
+
+          if (call.at >= acc.row.lastActiveAt) {
+            acc.row.lastActiveAt = call.at;
+            acc.row.model = call.model ?? acc.row.model;
+            if (dir?.title) acc.row.title = dir.title;
+            if (dir?.status === "running") acc.row.status = "running";
+            acc.row.lastOutputTokens = call.output;
+            acc.row.lastInputTokens = call.input + call.cacheRead + call.cacheWrite;
+            acc.row.lastCachedTokens = call.cacheRead;
+            acc.row.lastDecodeMs = Math.round(callMs);
+          }
+        }
+      }
+    }
+
+    let liveTotalPerSec = 0;
+    let activeAgents = 0;
+    let waitingAgents = 0;
+    const countedRunningAgents = new Set<string>();
+
+    for (const tracker of liveTrackers) {
+      const summary = tracker.summary(now);
+      const isRunning = summary.phase === "running";
+      const isNativeLog = NATIVE_LOG_PROVIDERS.has(tracker.provider);
+      const isRecent = tracker.lastActivityAt >= min10;
+      if (!isRunning && !isRecent) continue;
+
+      const rowKey = `agent:${tracker.agentId}`;
+      if (isNativeLog && !isRunning && !agentMap.has(rowKey)) continue;
+
+      const liveRate = isRunning ? tracker.liveTokPerSec(3, DEFAULT_MAX_TOK_PER_SEC, now) : null;
+      const trackerSource: LiveSpeedSource = isNativeLog ? "native-log" : "live-stream";
+      const pRow = ensureProvider(tracker.provider, trackerSource);
+
+      if (isRunning) {
+        countedRunningAgents.add(tracker.agentId);
+        activeAgents += 1;
+        pRow.activeAgents += 1;
+        if (summary.waiting !== null) waitingAgents += 1;
+        if (liveRate !== null) {
+          liveTotalPerSec += liveRate;
+          pRow.liveTokPerSec += liveRate;
+        }
+      }
+
+      const acc = ensureAgent(rowKey, {
+        agentId: tracker.agentId,
+        sessionId: null,
+        workspaceId: tracker.workspaceId,
+        provider: tracker.provider,
+        source: trackerSource,
+        model: tracker.model,
+        title: tracker.title,
+        at: tracker.lastActivityAt > 0 ? tracker.lastActivityAt : now,
+      });
+
+      acc.row.model = tracker.model ?? acc.row.model;
+      acc.row.title = tracker.title ?? acc.row.title;
+      acc.row.workspaceId = tracker.workspaceId ?? acc.row.workspaceId;
+      acc.row.status = isRunning ? "running" : "idle";
+      acc.row.waiting = summary.waiting;
+      acc.row.partial = summary.partial;
+      acc.row.approx = summary.approx;
+      acc.row.liveTokPerSec = liveRate !== null ? round1(liveRate) : null;
+      if (tracker.lastActivityAt > acc.row.lastActiveAt) {
+        acc.row.lastActiveAt = tracker.lastActivityAt;
+      }
+      if (summary.decodeTokPerSec !== null && (!isNativeLog || isRunning || acc.genMs < 500)) {
+        acc.row.decodeTokPerSec = round1(summary.decodeTokPerSec);
+      }
+      if (summary.wholeTokPerSec !== null) acc.row.wholeTokPerSec = round1(summary.wholeTokPerSec);
+      if ((!isNativeLog || acc.row.calls10m === 0) && summary.estTokens > 0) {
+        acc.row.lastOutputTokens = Math.round(summary.estTokens);
+        acc.row.lastDecodeMs = summary.decodeMs;
+        acc.row.lastWaitMs = summary.waitMs;
+      }
+      if ((!isNativeLog || acc.row.calls10m === 0) && (summary.inputTokens > 0 || summary.cachedTokens > 0)) {
+        acc.row.lastInputTokens = summary.inputTokens + summary.cachedTokens;
+        acc.row.lastCachedTokens = summary.cachedTokens;
+      }
+
+      if (!isNativeLog && isRunning && tracker.state.stepFirstTextAt !== null && tracker.state.liveChars > 0) {
+        const tailEst = Math.round(
+          tracker.state.liveChars / this.charsPerTokenFor(tracker.model),
+        );
+        if (tailEst > 0) {
+          pRow.outputWindow += tailEst;
+          acc.row.output10m += tailEst;
+          const tailSpan = {
+            start: validStart(tracker.state.stepFirstTextAt, now),
+            at: now,
+            output: tailEst,
+          };
+          const tailShare60 = portion(tailSpan, min60, now);
+          output60sTotal += tailShare60;
+          pRow.output60s += tailShare60;
+          acc.output120s += portion(tailSpan, min120, now);
+          spreadIntoBuckets(tailSpan, startAt, bucketCount, (idx, share) => {
+            const bucket = buckets[idx]!;
+            bucket.outputTokens += share;
+            bucket.byProvider[tracker.provider] = (bucket.byProvider[tracker.provider] ?? 0) + share;
+          });
+          spreadIntoBuckets(tailSpan, miniStart, MINI_BUCKETS, (idx, share) => {
+            acc.row.recent[idx] = (acc.row.recent[idx] ?? 0) + share;
+          });
+        }
+      }
+    }
+
+    for (const meta of this.agentsById.values()) {
+      if (meta.status !== "running") continue;
+      if (!NATIVE_LOG_PROVIDERS.has(meta.provider)) continue;
+      if (countedRunningAgents.has(meta.agentId)) continue;
+      activeAgents += 1;
+      const pRow = ensureProvider(meta.provider, "native-log");
+      pRow.activeAgents += 1;
+      const existing = agentMap.get(`agent:${meta.agentId}`);
+      if (existing) existing.row.status = "running";
+    }
+
+    let peak: LiveSpeedSnapshot["peak"] = null;
+    for (const bucket of buckets) {
+      bucket.outputTokens = round1(bucket.outputTokens);
+      for (const k of Object.keys(bucket.byProvider)) {
+        bucket.byProvider[k] = round1(bucket.byProvider[k]!);
+      }
+      const rate = bucket.outputTokens / (LIVE_SPEED_BUCKET_MS / 1000);
+      if (rate > 0 && (!peak || rate > peak.outputPerSec)) {
+        peak = { outputPerSec: round1(rate), at: bucket.at };
+      }
+    }
+
+    const agents: LiveSpeedAgent[] = Array.from(agentMap.values())
+      .map((acc) => {
+        const decode =
+          acc.row.decodeTokPerSec !== null
+            ? acc.row.decodeTokPerSec
+            : acc.genMs >= 500 && acc.genTokens > 0
+              ? round1(acc.genTokens / (acc.genMs / 1000))
+              : null;
+        return {
+          ...acc.row,
+          decodeTokPerSec: decode,
+          throughput2m: round1(acc.output120s / 120),
+          recent: acc.row.recent.map((v) => round1(v)),
+        };
+      })
+      .sort((a, b) => {
+        if (a.status !== b.status) return a.status === "running" ? -1 : 1;
+        if (a.status === "running") {
+          const aLive = a.liveTokPerSec !== null && a.liveTokPerSec > 0;
+          const bLive = b.liveTokPerSec !== null && b.liveTokPerSec > 0;
+          if (aLive !== bLive) return aLive ? -1 : 1;
+          const aRate = a.liveTokPerSec ?? a.decodeTokPerSec ?? 0;
+          const bRate = b.liveTokPerSec ?? b.decodeTokPerSec ?? 0;
+          if (aRate !== bRate) return bRate - aRate;
+        }
+        return b.lastActiveAt - a.lastActiveAt || a.key.localeCompare(b.key);
+      })
+      .slice(0, MAX_AGENTS);
+
+    const providers: LiveSpeedProviderSummary[] = Array.from(providerAgg.entries())
+      .map(([provider, agg]) => ({
+        provider,
+        source: agg.source,
+        throughput60s: round1(agg.output60s / 60),
+        liveTokPerSec: round1(agg.liveTokPerSec),
+        inputPerMin: Math.round(agg.input60s),
+        callsPerMin: agg.callsPerMin,
+        outputWindow: Math.round(agg.outputWindow),
+        callsWindow: agg.callsWindow,
+        activeAgents: agg.activeAgents,
+        avgDecodeTokPerSec:
+          agg.genMs >= 500 && agg.genTokens > 0 ? round1(agg.genTokens / (agg.genMs / 1000)) : null,
+      }))
+      .sort(
+        (a, b) =>
+          b.throughput60s - a.throughput60s ||
+          b.outputWindow - a.outputWindow ||
+          a.provider.localeCompare(b.provider),
+      );
+
+    const calibrations: Record<string, number> = {};
+    for (const [k, v] of this.calibrations) calibrations[k] = Number(v.toFixed(2));
+
+    return {
+      generatedAt: now,
+      bucketMs: LIVE_SPEED_BUCKET_MS,
+      windowMinutes,
+      startAt,
+      buckets,
+      now: {
+        throughput60s: round1(output60sTotal / 60),
+        liveTokPerSec: round1(liveTotalPerSec),
+        inputPerMin: Math.round(input60sTotal),
+        activeAgents,
+        waitingAgents,
+        callsPerMin,
+      },
+      peak,
+      providers,
+      agents,
+      calibrations,
+    };
+  }
+}

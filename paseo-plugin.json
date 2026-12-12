@@ -1,0 +1,6 @@
+{
+  "id": "paseo-plus",
+  "name": "Paseo Plus",
+  "description": "Grouped collapsible sidebar view, child repository picker, worktree root location, prompt bookmarks, next-prompt suggestions, live token and speed dashboard, and session model fingerprinting.",
+  "requirements": { "paseo": ">=0.19.1" }
+}

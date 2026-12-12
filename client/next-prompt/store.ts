@@ -1,0 +1,576 @@
+import type { PluginClientContext } from "@getpaseo/plugin/client";
+import { useSyncExternalStore } from "react";
+import {
+  nextPromptSubscription,
+  refreshNextPromptRpc,
+  type AgentSuggestionState,
+  type NextPromptEvent,
+} from "../../shared/next-prompt";
+
+export type EligibleNextPromptEvent = Extract<NextPromptEvent, { kind: "eligible" }>;
+export type EligibleNextPromptListener = (event: EligibleNextPromptEvent) => void;
+export type EligibleInvalidationListener = (agentId: string) => void;
+
+export type StoreSubscriptionClient = Pick<PluginClientContext, "subscribe">;
+
+export interface ConnectNextPromptStoreOptions {
+  onEligible?: EligibleNextPromptListener;
+}
+
+type AgentId = string;
+type WorkspaceId = string;
+type DedupeKey = string;
+type RpcResult = unknown;
+type UnsubscribeFn = () => void;
+
+export interface EligiblePredictionClient {
+  composers(selector: { agentId: string } | { focused: true }): readonly unknown[];
+  rpc(
+    contract: typeof refreshNextPromptRpc,
+    input: {
+      agentId: string;
+      workspaceId: string | null;
+      auto?: boolean;
+      turnId?: string | null;
+    },
+  ): Promise<RpcResult>;
+  workspaceLayout?(workspaceId: string): {
+    subscribe(listener: () => void): () => void;
+  };
+}
+
+export interface EligiblePredictionControllerOptions {
+  now?: () => number;
+  pollIntervalMs?: number;
+}
+
+interface PendingEligibleEntry {
+  event: EligibleNextPromptEvent;
+  expiresAt: number;
+}
+
+const MAX_TRIGGERED_TURN_KEYS = 200;
+const MAX_PENDING_ELIGIBLE = 50;
+const PENDING_ELIGIBLE_TTL_MS = 15 * 60_000;
+const DEFAULT_POLL_INTERVAL_MS = 500;
+const MAX_ERROR_MESSAGE_LENGTH = 200;
+
+export function shortAgentId(agentId: string | null | undefined): string | null {
+  if (!agentId) {
+    return null;
+  }
+  return agentId.slice(0, 8);
+}
+
+function formatErrorMessage(error: unknown): string {
+  const raw = error instanceof Error ? error.message : String(error);
+  return raw.slice(0, MAX_ERROR_MESSAGE_LENGTH);
+}
+
+export function logNextPromptClient(payload: Record<string, unknown>): void {
+  try {
+    console.info("[next-prompt]", JSON.stringify(payload));
+  } catch {
+  }
+}
+
+const agentStates = new Map<string, AgentSuggestionState>();
+const listeners = new Set<() => void>();
+const eligibleListeners = new Set<EligibleNextPromptListener>();
+const eligibleInvalidationListeners = new Set<EligibleInvalidationListener>();
+let allStatesSnapshot: readonly AgentSuggestionState[] = [];
+
+function notify(): void {
+  allStatesSnapshot = Array.from(agentStates.values());
+  for (const listener of listeners) {
+    listener();
+  }
+}
+
+function notifyEligible(event: EligibleNextPromptEvent): void {
+  for (const listener of eligibleListeners) {
+    listener(event);
+  }
+}
+
+function notifyEligibleInvalidated(agentId: string): void {
+  for (const listener of eligibleInvalidationListeners) {
+    listener(agentId);
+  }
+}
+
+function applyEvent(event: NextPromptEvent): void {
+  switch (event.kind) {
+    case "snapshot": {
+      logNextPromptClient({
+        event: "sub.event",
+        kind: event.kind,
+        agent: null,
+        status: null,
+        count: event.items.length,
+      });
+      agentStates.clear();
+      for (const item of event.items) {
+        agentStates.set(item.agentId, item);
+      }
+      for (const item of event.items) {
+        notifyEligibleInvalidated(item.agentId);
+      }
+      notify();
+      return;
+    }
+    case "upsert": {
+      logNextPromptClient({
+        event: "sub.event",
+        kind: event.kind,
+        agent: shortAgentId(event.item.agentId),
+        status: event.item.status,
+        count: event.item.suggestions.length,
+      });
+      agentStates.set(event.item.agentId, event.item);
+      notifyEligibleInvalidated(event.item.agentId);
+      notify();
+      return;
+    }
+    case "remove": {
+      logNextPromptClient({
+        event: "sub.event",
+        kind: event.kind,
+        agent: shortAgentId(event.agentId),
+        status: null,
+        count: 0,
+      });
+      notifyEligibleInvalidated(event.agentId);
+      if (agentStates.delete(event.agentId)) {
+        notify();
+      }
+      return;
+    }
+    case "eligible": {
+      logNextPromptClient({
+        event: "sub.event",
+        kind: event.kind,
+        agent: shortAgentId(event.agentId),
+        status: null,
+        count: 0,
+      });
+      notifyEligible(event);
+      return;
+    }
+  }
+}
+
+export function subscribeStore(listener: () => void): () => void {
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+  };
+}
+
+export function subscribeEligible(listener: EligibleNextPromptListener): () => void {
+  eligibleListeners.add(listener);
+  return () => {
+    eligibleListeners.delete(listener);
+  };
+}
+
+export function subscribeEligibleInvalidation(listener: EligibleInvalidationListener): () => void {
+  eligibleInvalidationListeners.add(listener);
+  return () => {
+    eligibleInvalidationListeners.delete(listener);
+  };
+}
+
+interface AgentFocusInspection {
+  focused: boolean;
+  hasFocusedComposer: boolean;
+  hasTargetComposer: boolean;
+}
+
+function inspectAgentFocus(
+  client: Pick<EligiblePredictionClient, "composers">,
+  agentId: string,
+): AgentFocusInspection {
+  const focusedComposer = client.composers({ focused: true })[0] ?? null;
+  const targetComposer = client.composers({ agentId })[0] ?? null;
+  const hasFocusedComposer = focusedComposer !== null;
+  const hasTargetComposer = targetComposer !== null;
+  const focused = hasFocusedComposer && hasTargetComposer && targetComposer === focusedComposer;
+  return {
+    focused,
+    hasFocusedComposer,
+    hasTargetComposer,
+  };
+}
+
+export function createEligiblePredictionController(
+  client: EligiblePredictionClient,
+  options?: EligiblePredictionControllerOptions,
+) {
+  const now = options?.now ?? Date.now;
+  const pollIntervalMs = options?.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
+
+  const triggeredTurnKeys = new Set<DedupeKey>();
+  const inFlightNullTurnAgents = new Set<AgentId>();
+  const pendingEligible = new Map<AgentId, PendingEligibleEntry>();
+  const workspaceLayoutUnsubs = new Map<WorkspaceId, UnsubscribeFn>();
+  let stopPolling: UnsubscribeFn | null = null;
+  let disposed = false;
+
+  const rememberTurnKey = (key: string): void => {
+    triggeredTurnKeys.add(key);
+    if (triggeredTurnKeys.size > MAX_TRIGGERED_TURN_KEYS) {
+      const oldest = triggeredTurnKeys.values().next().value;
+      if (oldest !== undefined) {
+        triggeredTurnKeys.delete(oldest);
+      }
+    }
+  };
+
+  const hasPendingWorkspace = (workspaceId: WorkspaceId): boolean => {
+    for (const entry of pendingEligible.values()) {
+      if (entry.event.workspaceId === workspaceId) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const stopPollingTimer = (): void => {
+    if (stopPolling !== null) {
+      const stop = stopPolling;
+      stopPolling = null;
+      stop();
+    }
+  };
+
+  const syncWatchers = (): void => {
+    const neededWorkspaces = new Set<WorkspaceId>();
+    if (!disposed) {
+      for (const entry of pendingEligible.values()) {
+        if (typeof entry.event.workspaceId === "string" && entry.event.workspaceId.length > 0) {
+          neededWorkspaces.add(entry.event.workspaceId);
+        }
+      }
+    }
+
+    for (const [workspaceId, unsub] of Array.from(workspaceLayoutUnsubs.entries())) {
+      if (disposed || !neededWorkspaces.has(workspaceId)) {
+        workspaceLayoutUnsubs.delete(workspaceId);
+        try {
+          unsub();
+        } catch {
+        }
+      }
+    }
+
+    if (!disposed && typeof client.workspaceLayout === "function") {
+      for (const workspaceId of neededWorkspaces) {
+        if (workspaceLayoutUnsubs.has(workspaceId)) {
+          continue;
+        }
+        try {
+          const unsub = client.workspaceLayout(workspaceId).subscribe(() => {
+            flushFocused("layout");
+          });
+          if (disposed || !hasPendingWorkspace(workspaceId)) {
+            try {
+              unsub();
+            } catch {
+            }
+          } else {
+            workspaceLayoutUnsubs.set(workspaceId, unsub);
+          }
+        } catch {
+        }
+      }
+    }
+
+    if (disposed || pendingEligible.size === 0) {
+      stopPollingTimer();
+    } else if (stopPolling === null) {
+      const timer = setInterval(() => {
+        flushFocused("poll");
+      }, pollIntervalMs);
+      stopPolling = () => {
+        clearInterval(timer);
+      };
+    }
+  };
+
+  const logRpcDone = (agentId: AgentId, result: unknown): void => {
+    const record =
+      typeof result === "object" && result !== null
+        ? (result as { ok?: unknown; error?: unknown })
+        : null;
+    logNextPromptClient({
+      event: "rpc.done",
+      agent: shortAgentId(agentId),
+      ok: typeof record?.ok === "boolean" ? record.ok : true,
+      error:
+        typeof record?.error === "string" && record.error.length > 0
+          ? record.error.slice(0, MAX_ERROR_MESSAGE_LENGTH)
+          : null,
+    });
+  };
+
+  const logRpcRejected = (agentId: AgentId, error: unknown): void => {
+    logNextPromptClient({
+      event: "rpc.done",
+      agent: shortAgentId(agentId),
+      ok: false,
+      error: formatErrorMessage(error),
+    });
+  };
+
+  const triggerRefresh = (event: EligibleNextPromptEvent): boolean => {
+    const normalizedTurnId =
+      typeof event.turnId === "string" && event.turnId.length > 0 ? event.turnId : null;
+
+    if (normalizedTurnId !== null) {
+      const dedupeKey = `${event.agentId}\0${normalizedTurnId}`;
+      if (triggeredTurnKeys.has(dedupeKey)) {
+        return false;
+      }
+      rememberTurnKey(dedupeKey);
+      void Promise.resolve(
+        client.rpc(refreshNextPromptRpc, {
+          agentId: event.agentId,
+          workspaceId: event.workspaceId,
+          auto: true,
+          turnId: event.turnId,
+        }),
+      ).then(
+        (result) => {
+          logRpcDone(event.agentId, result);
+        },
+        (error: unknown) => {
+          logRpcRejected(event.agentId, error);
+        },
+      );
+      return true;
+    }
+
+    if (inFlightNullTurnAgents.has(event.agentId)) {
+      return false;
+    }
+    inFlightNullTurnAgents.add(event.agentId);
+    void Promise.resolve(
+      client.rpc(refreshNextPromptRpc, {
+        agentId: event.agentId,
+        workspaceId: event.workspaceId,
+        auto: true,
+        turnId: event.turnId,
+      }),
+    )
+      .then(
+        (result) => {
+          logRpcDone(event.agentId, result);
+        },
+        (error: unknown) => {
+          logRpcRejected(event.agentId, error);
+        },
+      )
+      .finally(() => {
+        inFlightNullTurnAgents.delete(event.agentId);
+      });
+    return true;
+  };
+
+  const rememberPending = (event: EligibleNextPromptEvent): void => {
+    if (pendingEligible.has(event.agentId)) {
+      pendingEligible.delete(event.agentId);
+    }
+    pendingEligible.set(event.agentId, {
+      event,
+      expiresAt: now() + PENDING_ELIGIBLE_TTL_MS,
+    });
+    while (pendingEligible.size > MAX_PENDING_ELIGIBLE) {
+      const oldest = pendingEligible.keys().next().value;
+      if (oldest === undefined) {
+        break;
+      }
+      pendingEligible.delete(oldest);
+    }
+    syncWatchers();
+  };
+
+  const flushFocused = (via?: "layout" | "poll"): void => {
+    if (disposed || pendingEligible.size === 0) {
+      return;
+    }
+
+    const currentTime = now();
+    let changed = false;
+
+    for (const [agentId, entry] of Array.from(pendingEligible.entries())) {
+      if (entry.expiresAt <= currentTime) {
+        pendingEligible.delete(agentId);
+        changed = true;
+      }
+    }
+
+    const readyToTrigger: Array<{
+      event: EligibleNextPromptEvent;
+      focus: AgentFocusInspection;
+    }> = [];
+    for (const [agentId, entry] of Array.from(pendingEligible.entries())) {
+      const focus = inspectAgentFocus(client, agentId);
+      if (focus.focused) {
+        pendingEligible.delete(agentId);
+        changed = true;
+        readyToTrigger.push({ event: entry.event, focus });
+      }
+    }
+
+    if (changed) {
+      syncWatchers();
+    }
+
+    for (const { event, focus } of readyToTrigger) {
+      const triggered = triggerRefresh(event);
+      logNextPromptClient({
+        event: "eligible",
+        agent: shortAgentId(event.agentId),
+        focused: focus.focused,
+        hasFocusedComposer: focus.hasFocusedComposer,
+        hasTargetComposer: focus.hasTargetComposer,
+        action: triggered ? "flush-trigger" : "deduped",
+        ...(via ? { via } : {}),
+      });
+    }
+  };
+
+  const clearPending = (agentId: AgentId): boolean => {
+    if (!pendingEligible.delete(agentId)) {
+      return false;
+    }
+    syncWatchers();
+    return true;
+  };
+
+  const handleEligible = (event: EligibleNextPromptEvent): boolean => {
+    if (disposed) {
+      return false;
+    }
+
+    const focus = inspectAgentFocus(client, event.agentId);
+    if (focus.focused) {
+      if (pendingEligible.delete(event.agentId)) {
+        syncWatchers();
+      }
+      const triggered = triggerRefresh(event);
+      logNextPromptClient({
+        event: "eligible",
+        agent: shortAgentId(event.agentId),
+        focused: focus.focused,
+        hasFocusedComposer: focus.hasFocusedComposer,
+        hasTargetComposer: focus.hasTargetComposer,
+        action: triggered ? "trigger" : "deduped",
+      });
+      return triggered;
+    }
+
+    const normalizedTurnId =
+      typeof event.turnId === "string" && event.turnId.length > 0 ? event.turnId : null;
+    if (normalizedTurnId !== null && triggeredTurnKeys.has(`${event.agentId}\0${normalizedTurnId}`)) {
+      logNextPromptClient({
+        event: "eligible",
+        agent: shortAgentId(event.agentId),
+        focused: focus.focused,
+        hasFocusedComposer: focus.hasFocusedComposer,
+        hasTargetComposer: focus.hasTargetComposer,
+        action: "deduped",
+      });
+      return false;
+    }
+
+    rememberPending(event);
+    logNextPromptClient({
+      event: "eligible",
+      agent: shortAgentId(event.agentId),
+      focused: focus.focused,
+      hasFocusedComposer: focus.hasFocusedComposer,
+      hasTargetComposer: focus.hasTargetComposer,
+      action: "pending",
+    });
+    return false;
+  };
+
+  const dispose = (): void => {
+    disposed = true;
+    pendingEligible.clear();
+    syncWatchers();
+    triggeredTurnKeys.clear();
+    inFlightNullTurnAgents.clear();
+  };
+
+  return {
+    handleEligible,
+    clearPending,
+    flushFocused,
+    dispose,
+  };
+}
+
+export function getAgentState(agentId: string): AgentSuggestionState | undefined {
+  return agentStates.get(agentId);
+}
+
+export function getAllStates(): readonly AgentSuggestionState[] {
+  return allStatesSnapshot;
+}
+
+export function useAgentSuggestions(agentId: string): AgentSuggestionState | undefined {
+  return useSyncExternalStore(
+    subscribeStore,
+    () => getAgentState(agentId),
+    () => getAgentState(agentId),
+  );
+}
+
+export function connectNextPromptStore(
+  client: StoreSubscriptionClient,
+  options?: ConnectNextPromptStoreOptions,
+): () => void {
+  const unsubscribeEligible = options?.onEligible
+    ? subscribeEligible(options.onEligible)
+    : null;
+
+  const handle = client.subscribe(
+    nextPromptSubscription,
+    {},
+    (event) => {
+      applyEvent(event);
+    },
+    {
+      onClosed(closed) {
+        logNextPromptClient({
+          event: "subscribe.closed",
+          error: closed.error ? formatErrorMessage(closed.error) : null,
+        });
+      },
+    },
+  );
+
+  void handle.ready.then(
+    () => {
+      logNextPromptClient({ event: "subscribe.ready" });
+    },
+    (error: unknown) => {
+      logNextPromptClient({
+        event: "subscribe.error",
+        error: formatErrorMessage(error),
+      });
+    },
+  );
+
+  return () => {
+    unsubscribeEligible?.();
+    handle();
+    if (agentStates.size > 0) {
+      agentStates.clear();
+      notify();
+    }
+  };
+}

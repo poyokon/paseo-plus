@@ -1,0 +1,951 @@
+import { readFile } from "node:fs/promises";
+import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
+import {
+  resetLiveSpeedRpc,
+  watchLiveSpeedSubscription,
+  type LiveSpeedSnapshot,
+  type LiveSpeedWindow,
+} from "../../shared/live-speed";
+import { pluginDataFile, writeJsonAtomic } from "../data-dir";
+import { extractSessionId } from "../paseo-session";
+import { MAX_VALID_TURN_MS, validStart } from "./buckets";
+import type { LiveTimingEntry } from "../token-stats/store";
+import { TOKEN_SOURCES, type TokenSource } from "../../shared/token-stats";
+import { NATIVE_LOG_PROVIDERS, UnifiedSpeedLedger, type PersistedLiveSpeed } from "./ledger";
+import { NativeLogTailer, type NativeLogCall } from "./native-logs";
+import {
+  AgentTurnTracker,
+  DEFAULT_MAX_TOK_PER_SEC,
+  type StepRecord,
+  type TurnMeterState,
+  type TurnSummary,
+  type UsageSnapshot,
+} from "./turn-speed-meter";
+
+const STATE_FILE_NAME = "live-speed.json";
+const ACTIVE_TICK_MS = 3_000;
+const IDLE_TICK_MS = 5_000;
+const NATIVE_POLL_MS = 3_000;
+const NATIVE_RESCAN_EVERY = 3;
+const PERSIST_DEBOUNCE_MS = 2_000;
+const MAX_CLOCK_SKEW_MS = 5_000;
+const SUB_AGENT_TOOL_NAME = /^sub[-_. ]?agent$/i;
+
+type PaseoApi = PluginHandlerContext["paseo"];
+type AgentHandle = ReturnType<PaseoApi["agents"]["ref"]>;
+type TimelineSub = ReturnType<AgentHandle["timeline"]["subscribe"]>;
+type TimelineEvent = Parameters<Parameters<AgentHandle["timeline"]["subscribe"]>[0]>[0];
+type AgentUpdate = Parameters<Parameters<AgentHandle["subscribe"]>[0]>[0];
+type AgentSnapshot = Extract<AgentUpdate, { kind: "upsert" }>["agent"];
+
+interface Subscriber {
+  windowMinutes: LiveSpeedWindow;
+  push: (snapshot: LiveSpeedSnapshot) => void;
+  stop: () => void;
+}
+
+interface LiveObserver {
+  agentId: string;
+  tracker: AgentTurnTracker;
+  listening: boolean;
+  lastUsageSig: string | null;
+  pendingWaits: Set<string>;
+  openTools: Set<string>;
+  openSubCalls: Set<string>;
+  release(): void;
+}
+
+function parseTurnStart(value: string | null | undefined, now: number): number {
+  if (!value) return now;
+  const parsed = Date.parse(value);
+  if (!Number.isFinite(parsed) || parsed - now > MAX_CLOCK_SKEW_MS) return now;
+  return Math.min(parsed, now);
+}
+
+function mapUsage(raw: unknown): UsageSnapshot | null {
+  if (!raw || typeof raw !== "object") return null;
+  const u = raw as Record<string, unknown>;
+  const mapped: UsageSnapshot = {};
+  if (typeof u.inputTokens === "number" && Number.isFinite(u.inputTokens)) mapped.input = u.inputTokens;
+  if (typeof u.cachedInputTokens === "number" && Number.isFinite(u.cachedInputTokens)) {
+    mapped.cached = u.cachedInputTokens;
+  }
+  if (typeof u.outputTokens === "number" && Number.isFinite(u.outputTokens)) mapped.output = u.outputTokens;
+  if (typeof u.contextWindowMaxTokens === "number" && Number.isFinite(u.contextWindowMaxTokens)) {
+    mapped.ctxMax = u.contextWindowMaxTokens;
+  }
+  if (typeof u.contextWindowUsedTokens === "number" && Number.isFinite(u.contextWindowUsedTokens)) {
+    mapped.ctxUsed = u.contextWindowUsedTokens;
+  }
+  return Object.keys(mapped).length > 0 ? mapped : null;
+}
+
+function usageSig(u: UsageSnapshot): string {
+  return [u.output, u.input, u.cached, u.ctxUsed, u.ctxMax]
+    .map((v) => (v === undefined || v === null ? "" : String(v)))
+    .join("|");
+}
+
+function isSubAgentCall(item: { name?: string; detail?: { type?: string } }): boolean {
+  return item.detail?.type === "sub_agent" || (typeof item.name === "string" && SUB_AGENT_TOOL_NAME.test(item.name));
+}
+
+function sessionIdOf(agent: AgentSnapshot): string | null {
+  return extractSessionId(agent.runtimeInfo?.sessionId ?? agent.persistence?.sessionId);
+}
+
+async function readPersistedState(filePath: string): Promise<PersistedLiveSpeed | null> {
+  try {
+    const raw = await readFile(filePath, "utf8");
+    const parsed = JSON.parse(raw) as PersistedLiveSpeed;
+    return parsed && parsed.version === 1 ? parsed : null;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    console.warn("[live-speed] failed to read persisted state:", error);
+    return null;
+  }
+}
+
+export interface LiveSpeedStepObservation {
+  agentId: string;
+  provider: string;
+  model: string | null;
+  at: number;
+  outTokens: number;
+  decodeMs: number;
+  prefillMs: number;
+  thinkingChars: number;
+  estimated: boolean;
+}
+
+export interface RegisterLiveSpeedOptions {
+  onLiveTiming?: (entry: LiveTimingEntry) => void;
+  onActivity?: () => void;
+  onNativeCall?: (call: NativeLogCall) => void;
+  onLiveStep?: (step: LiveSpeedStepObservation) => void;
+}
+
+const TOKEN_SOURCE_SET = new Set<string>(TOKEN_SOURCES);
+
+export function registerLiveSpeed(
+  server: PluginServerContext,
+  options: RegisterLiveSpeedOptions = {},
+): () => Promise<void> {
+  const stateFile = pluginDataFile(STATE_FILE_NAME);
+  const ledger = new UnifiedSpeedLedger(Date.now());
+  const observers = new Map<string, LiveObserver>();
+  const subscribers = new Set<Subscriber>();
+
+  let disposed = false;
+  let dirty = false;
+  let persistTimer: ReturnType<typeof setTimeout> | null = null;
+  let broadcastTimer: ReturnType<typeof setTimeout> | null = null;
+  let nativePollTimer: ReturnType<typeof setInterval> | null = null;
+  let nativePollCount = 0;
+  let agentFeedRelease: (() => Promise<void>) | null = null;
+  let agentFeedStarting: Promise<void> | null = null;
+  let globalAgentUnsub: (() => void) | null = null;
+
+  const nativeTailer = new NativeLogTailer({
+    onCall(call) {
+      const changed = ledger.upsertCall(
+        {
+          key: `native:${call.source}:${call.key}`,
+          provider: call.source,
+          source: "native-log",
+          sessionId: call.sessionId,
+          parentSessionId: call.parentSessionId,
+          agentId: null,
+          model: call.model,
+          start: call.start,
+          at: call.at,
+          input: call.input,
+          cacheRead: call.cacheRead,
+          cacheWrite: call.cacheWrite,
+          output: call.output,
+        },
+        Date.now(),
+      );
+      if (changed) {
+        schedulePersist();
+        scheduleBroadcast();
+        options.onActivity?.();
+      }
+      options.onNativeCall?.(call);
+    },
+  });
+
+  const loadReady = Promise.all([
+    readPersistedState(stateFile).then((persisted) => {
+      if (!disposed && persisted) ledger.hydrateFromDisk(persisted, Date.now());
+    }),
+    nativeTailer.poll(true),
+  ])
+    .then(() => {
+      if (!disposed) broadcastNow();
+    })
+    .catch(() => {});
+
+  function schedulePersist(): void {
+    dirty = true;
+    if (disposed || persistTimer !== null) return;
+    persistTimer = setTimeout(() => {
+      persistTimer = null;
+      void flushPersist();
+    }, PERSIST_DEBOUNCE_MS);
+  }
+
+  async function flushPersist(): Promise<void> {
+    if (!dirty) return;
+    dirty = false;
+    try {
+      await writeJsonAtomic(stateFile, ledger.exportState(Date.now()));
+    } catch (error) {
+      console.warn("[live-speed] failed to persist state:", error);
+    }
+  }
+
+  function hasAnyRunning(): boolean {
+    for (const obs of observers.values()) {
+      if (obs.tracker.state.phase === "running") return true;
+    }
+    return false;
+  }
+
+  function liveTrackers(): AgentTurnTracker[] {
+    const list: AgentTurnTracker[] = [];
+    for (const obs of observers.values()) list.push(obs.tracker);
+    return list;
+  }
+
+  function broadcastNow(): void {
+    if (disposed || subscribers.size === 0) return;
+    const now = Date.now();
+    const cache = new Map<LiveSpeedWindow, LiveSpeedSnapshot>();
+    const trackers = liveTrackers();
+    for (const sub of subscribers) {
+      let snapshot = cache.get(sub.windowMinutes);
+      if (!snapshot) {
+        snapshot = ledger.buildSnapshot(now, sub.windowMinutes, trackers);
+        cache.set(sub.windowMinutes, snapshot);
+      }
+      sub.push(snapshot);
+    }
+  }
+
+  function scheduleBroadcast(): void {
+    if (disposed || subscribers.size === 0 || broadcastTimer !== null) return;
+    const interval = hasAnyRunning() ? ACTIVE_TICK_MS : IDLE_TICK_MS;
+    broadcastTimer = setTimeout(() => {
+      broadcastTimer = null;
+      broadcastNow();
+      if (subscribers.size > 0) scheduleBroadcast();
+    }, interval);
+  }
+
+  function startNativePolling(): void {
+    if (disposed || nativePollTimer !== null) return;
+    nativePollTimer = setInterval(() => {
+      if (disposed) return;
+      nativePollCount += 1;
+      const rescan = nativePollCount % NATIVE_RESCAN_EVERY === 0;
+      void nativeTailer.poll(rescan).catch(() => {});
+    }, NATIVE_POLL_MS);
+  }
+
+  function stopNativePolling(): void {
+    if (nativePollTimer !== null) {
+      clearInterval(nativePollTimer);
+      nativePollTimer = null;
+    }
+  }
+
+  function recordStepCall(tracker: AgentTurnTracker, step: StepRecord, state: TurnMeterState): void {
+    const turnTag = state.turnId ?? String(state.startedAt ?? step.endAt);
+    ledger.upsertCall(
+      {
+        key: `live:${tracker.agentId}:${turnTag}:step:${step.index}`,
+        provider: tracker.provider,
+        source: "live-stream",
+        sessionId: tracker.agentId,
+        parentSessionId: null,
+        agentId: tracker.agentId,
+        model: tracker.model,
+        start: validStart(step.startAt, step.endAt),
+        at: step.endAt,
+        input: step.inputTokens,
+        cacheRead: step.cachedTokens,
+        cacheWrite: step.cacheWriteTokens,
+        output: Math.round(step.outTokens),
+      },
+      Date.now(),
+    );
+    if (
+      options.onLiveTiming &&
+      TOKEN_SOURCE_SET.has(tracker.provider) &&
+      step.decodeMs >= 250 &&
+      step.outTokens > 0
+    ) {
+      options.onLiveTiming({
+        source: tracker.provider as TokenSource,
+        agentId: tracker.agentId,
+        model: tracker.model,
+        at: step.endAt,
+        decodeMs: step.decodeMs,
+        output: Math.round(step.outTokens),
+      });
+    }
+    options.onLiveStep?.({
+      agentId: tracker.agentId,
+      provider: tracker.provider,
+      model: tracker.model,
+      at: step.endAt,
+      outTokens: step.outTokens,
+      decodeMs: step.decodeMs,
+      prefillMs: step.prefillMs,
+      thinkingChars: step.thinkingChars,
+      estimated: !state.sawUsage,
+    });
+    schedulePersist();
+    options.onActivity?.();
+  }
+
+  function recordTurnRemainder(tracker: AgentTurnTracker, summary: TurnSummary, state: TurnMeterState): void {
+    const endedAt = state.endedAt ?? Date.now();
+    const turnTag = state.turnId ?? String(state.startedAt ?? endedAt);
+    const stepSum = state.steps.reduce((sum, s) => sum + s.outTokens, 0);
+    const remainder = Math.max(0, Math.round(summary.estTokens - stepSum));
+    if (remainder <= 0) return;
+
+    const activeMs = Math.max(0, summary.wallMs - summary.waitMs);
+    const start =
+      !summary.partial && activeMs >= 250
+        ? validStart(endedAt - activeMs, endedAt, MAX_VALID_TURN_MS)
+        : null;
+    const stepIn = state.steps.reduce((sum, s) => sum + s.inputTokens, 0);
+    const stepCached = state.steps.reduce((sum, s) => sum + s.cachedTokens, 0);
+
+    ledger.upsertCall(
+      {
+        key: `live:${tracker.agentId}:${turnTag}:rem`,
+        provider: tracker.provider,
+        source: "live-stream",
+        sessionId: tracker.agentId,
+        parentSessionId: null,
+        agentId: tracker.agentId,
+        model: tracker.model,
+        start,
+        at: endedAt,
+        input: Math.max(0, (state.usageIn ?? 0) - stepIn),
+        cacheRead: Math.max(0, (state.usageCached ?? 0) - stepCached),
+        cacheWrite: 0,
+        output: remainder,
+      },
+      Date.now(),
+    );
+    schedulePersist();
+    options.onActivity?.();
+  }
+
+  function observeUsage(obs: LiveObserver, rawUsage: unknown, at: number): void {
+    const mapped = mapUsage(rawUsage);
+    if (!mapped) return;
+    const sig = usageSig(mapped);
+    if (sig === obs.lastUsageSig) return;
+    obs.lastUsageSig = sig;
+    if (obs.tracker.dispatch({ t: "usage", at, usage: mapped, maxTokPerSec: DEFAULT_MAX_TOK_PER_SEC })) {
+      scheduleBroadcast();
+    }
+  }
+
+  function syncWaitsFromSnapshot(obs: LiveObserver, snapshot: AgentSnapshot, at: number): void {
+    if (obs.tracker.state.phase !== "running") return;
+    const pending = snapshot.pendingPermissions;
+    if (!Array.isArray(pending)) return;
+    const nextIds = new Set(
+      pending
+        .map((p) => (p && typeof p.id === "string" ? p.id : null))
+        .filter((id): id is string => id !== null),
+    );
+    const wasEmpty = obs.pendingWaits.size === 0;
+    obs.pendingWaits.clear();
+    for (const id of nextIds) obs.pendingWaits.add(id);
+    if (wasEmpty && obs.pendingWaits.size > 0) {
+      obs.tracker.dispatch({ t: "user_wait_started", at });
+    } else if (!wasEmpty && obs.pendingWaits.size === 0) {
+      obs.tracker.dispatch({ t: "user_wait_ended", at });
+    }
+  }
+
+  function reconcileAgentSnapshot(obs: LiveObserver, snapshot: AgentSnapshot, allowSeed: boolean): void {
+    const now = Date.now();
+    obs.tracker.setIdentity({
+      provider: snapshot.provider,
+      model: snapshot.model ?? null,
+      title: snapshot.title ?? null,
+      workspaceId: snapshot.workspaceId ?? null,
+    });
+    observeUsage(obs, snapshot.lastUsage, now);
+
+    if (snapshot.status === "running") {
+      if (allowSeed && obs.tracker.state.phase !== "running") {
+        const startedAt = parseTurnStart(snapshot.activeTurn?.startedAt, now);
+        obs.tracker.dispatch({
+          t: "turn_started",
+          at: startedAt,
+          turnId: snapshot.activeTurn?.turnId ?? null,
+          observedFrom: now,
+        });
+        scheduleBroadcast();
+      }
+      syncWaitsFromSnapshot(obs, snapshot, now);
+    } else if (obs.tracker.state.phase === "running") {
+      const kind = snapshot.status === "error" ? "failed" : "completed";
+      obs.openTools.clear();
+      obs.openSubCalls.clear();
+      obs.pendingWaits.clear();
+      if (
+        obs.tracker.dispatch({
+          t: "turn_ended",
+          at: now,
+          kind,
+          turnId: obs.tracker.state.turnId,
+          provisional: true,
+        })
+      ) {
+        broadcastNow();
+        scheduleBroadcast();
+      }
+    }
+  }
+
+  function detachObserver(agentId: string): void {
+    const obs = observers.get(agentId);
+    if (!obs) return;
+    observers.delete(agentId);
+    try {
+      obs.release();
+    } catch {
+      // Ignore cleanup errors.
+    }
+  }
+
+  function attachLiveObserver(
+    identity: {
+      agentId: string;
+      provider: string;
+      model?: string | null;
+      title?: string | null;
+      workspaceId?: string | null;
+      initialUsage?: unknown;
+    },
+    paseo: PaseoApi,
+  ): LiveObserver | null {
+    if (disposed) return null;
+    const isNativeLogProvider = NATIVE_LOG_PROVIDERS.has(identity.provider);
+    const existing = observers.get(identity.agentId);
+    if (existing) {
+      existing.tracker.setIdentity({
+        provider: identity.provider,
+        model: identity.model ?? null,
+        title: identity.title ?? null,
+        workspaceId: identity.workspaceId ?? null,
+      });
+      if (identity.initialUsage) observeUsage(existing, identity.initialUsage, Date.now());
+      return existing;
+    }
+
+    const tracker = new AgentTurnTracker(
+      {
+        agentId: identity.agentId,
+        provider: identity.provider,
+        model: identity.model ?? null,
+        title: identity.title ?? null,
+        workspaceId: identity.workspaceId ?? null,
+      },
+      {
+        charsPerToken: (model) => ledger.charsPerTokenFor(model),
+        learnedCharsPerToken: (model) => ledger.learnedCalibration(model),
+        onCalibration: (model, nextValue) => {
+          ledger.setCalibration(model, nextValue);
+          schedulePersist();
+        },
+        onStepClosed: isNativeLogProvider
+          ? undefined
+          : (step, state) => recordStepCall(tracker, step, state),
+        onTurnFinished: isNativeLogProvider
+          ? () => {
+              void nativeTailer.poll(true).catch(() => {});
+              scheduleBroadcast();
+            }
+          : (summary, state) => {
+              recordTurnRemainder(tracker, summary, state);
+              options.onActivity?.();
+            },
+      },
+    );
+
+    const handle = paseo.agents.ref(identity.agentId);
+    const pendingWaits = new Set<string>();
+    const openTools = new Set<string>();
+    const openSubCalls = new Set<string>();
+
+    let released = false;
+    let obs!: LiveObserver;
+
+    const handleTimeline = (msg: TimelineEvent) => {
+      if (disposed || released) return;
+      const now = Date.now();
+      const ev = msg.event;
+      if (!ev || typeof ev !== "object") return;
+      const evTs = "timestamp" in msg && typeof msg.timestamp === "string" ? msg.timestamp : null;
+
+      switch (ev.type) {
+        case "turn_started": {
+          openTools.clear();
+          openSubCalls.clear();
+          pendingWaits.clear();
+          const at = parseTurnStart(evTs, now);
+          const turnId = "turnId" in ev && typeof ev.turnId === "string" ? ev.turnId : null;
+          if (tracker.dispatch({ t: "turn_started", at, turnId })) scheduleBroadcast();
+          break;
+        }
+        case "turn_completed":
+        case "turn_failed":
+        case "turn_canceled": {
+          const turnId = "turnId" in ev && typeof ev.turnId === "string" ? ev.turnId : null;
+          const kind = ev.type === "turn_completed" ? "completed" : ev.type === "turn_failed" ? "failed" : "canceled";
+          const usage = "usage" in ev ? mapUsage(ev.usage) ?? undefined : undefined;
+          openTools.clear();
+          openSubCalls.clear();
+          pendingWaits.clear();
+          if (
+            tracker.dispatch({
+              t: "turn_ended",
+              at: now,
+              kind,
+              turnId,
+              usage,
+              maxTokPerSec: DEFAULT_MAX_TOK_PER_SEC,
+            })
+          ) {
+            broadcastNow();
+            scheduleBroadcast();
+          }
+          break;
+        }
+        case "permission_requested": {
+          const reqId = "request" in ev && ev.request && typeof ev.request.id === "string" ? ev.request.id : null;
+          if (reqId) {
+            const wasEmpty = pendingWaits.size === 0;
+            pendingWaits.add(reqId);
+            if (wasEmpty && tracker.dispatch({ t: "user_wait_started", at: now })) scheduleBroadcast();
+          }
+          break;
+        }
+        case "permission_resolved": {
+          const reqId = "requestId" in ev && typeof ev.requestId === "string" ? ev.requestId : null;
+          if (reqId && pendingWaits.delete(reqId) && pendingWaits.size === 0) {
+            if (tracker.dispatch({ t: "user_wait_ended", at: now })) scheduleBroadcast();
+          }
+          break;
+        }
+        case "timeline": {
+          const item = ev.item;
+          if (item.type === "assistant_message") {
+            if (
+              tracker.dispatch({
+                t: "text",
+                at: now,
+                key: item.messageId ?? "assistant",
+                text: item.text,
+                kind: "visible",
+              })
+            ) {
+              scheduleBroadcast();
+            }
+          } else if (item.type === "reasoning") {
+            const turnId = "turnId" in ev && typeof ev.turnId === "string" ? ev.turnId : "current";
+            if (
+              tracker.dispatch({
+                t: "text",
+                at: now,
+                key: `reasoning:${turnId}`,
+                text: item.text,
+                kind: "reasoning",
+              })
+            ) {
+              scheduleBroadcast();
+            }
+          } else if (item.type === "tool_call" && item.callId) {
+            if (isSubAgentCall(item)) {
+              if (item.status === "running") {
+                const wasEmpty = openSubCalls.size === 0;
+                openSubCalls.add(item.callId);
+                if (wasEmpty && tracker.dispatch({ t: "delegated_started", at: now })) scheduleBroadcast();
+              } else if (openSubCalls.delete(item.callId) && openSubCalls.size === 0) {
+                if (tracker.dispatch({ t: "delegated_ended", at: now })) scheduleBroadcast();
+              }
+            } else {
+              if (item.status === "running") {
+                const wasEmpty = openTools.size === 0;
+                openTools.add(item.callId);
+                if (wasEmpty && tracker.dispatch({ t: "tool_started", at: now })) scheduleBroadcast();
+              } else if (openTools.delete(item.callId) && openTools.size === 0) {
+                if (tracker.dispatch({ t: "tool_ended", at: now })) scheduleBroadcast();
+              }
+            }
+          }
+          break;
+        }
+        case "replacement":
+        case "subscription_restored": {
+          pendingWaits.clear();
+          openTools.clear();
+          openSubCalls.clear();
+          tracker.dispatch({ t: "reset" });
+          void handle
+            .refresh()
+            .then((refreshed) => {
+              if (!disposed && !released && refreshed?.agent) {
+                reconcileAgentSnapshot(obs, refreshed.agent, obs.listening);
+              }
+            })
+            .catch(() => {});
+          break;
+        }
+        default:
+          break;
+      }
+    };
+
+    const timelineSub: TimelineSub = handle.timeline.subscribe(handleTimeline);
+    const unsubAgent = handle.subscribe((update) => {
+      if (disposed || released || update.kind !== "upsert") return;
+      reconcileAgentSnapshot(obs, update.agent, obs.listening);
+    });
+
+    obs = {
+      agentId: identity.agentId,
+      tracker,
+      listening: false,
+      lastUsageSig: null,
+      pendingWaits,
+      openTools,
+      openSubCalls,
+      release() {
+        if (released) return;
+        released = true;
+        try {
+          unsubAgent();
+        } catch {
+          // Ignore snapshot listener cleanup errors.
+        }
+        timelineSub();
+      },
+    };
+
+    observers.set(identity.agentId, obs);
+    if (identity.initialUsage) observeUsage(obs, identity.initialUsage, Date.now());
+
+    const onReady = () => {
+      if (disposed || released) return;
+      obs.listening = true;
+      void handle
+        .refresh()
+        .then((refreshed) => {
+          if (!disposed && !released && refreshed?.agent) {
+            reconcileAgentSnapshot(obs, refreshed.agent, true);
+          }
+        })
+        .catch(() => {});
+    };
+
+    void Promise.resolve(timelineSub.ready).then(onReady, () => {
+      detachObserver(identity.agentId);
+    });
+
+    return obs;
+  }
+
+  function ingestAgentSnapshot(agent: AgentSnapshot, paseo: PaseoApi): void {
+    if (disposed) return;
+    if (agent.archivedAt || agent.status === "closed") {
+      ledger.removeDirectory(agent.id);
+      detachObserver(agent.id);
+      return;
+    }
+    ledger.updateDirectory({
+      agentId: agent.id,
+      sessionId: sessionIdOf(agent),
+      workspaceId: agent.workspaceId ?? null,
+      provider: agent.provider,
+      model: agent.model ?? null,
+      title: agent.title ?? null,
+      status: agent.status,
+    });
+    const obs = attachLiveObserver(
+      {
+        agentId: agent.id,
+        provider: agent.provider,
+        model: agent.model ?? null,
+        title: agent.title ?? null,
+        workspaceId: agent.workspaceId ?? null,
+        initialUsage: agent.lastUsage,
+      },
+      paseo,
+    );
+    if (obs && obs.listening) {
+      reconcileAgentSnapshot(obs, agent, true);
+    }
+  }
+
+  function ensureAgentFeed(paseo: PaseoApi): Promise<void> {
+    if (disposed || agentFeedRelease !== null) return Promise.resolve();
+    if (agentFeedStarting !== null) return agentFeedStarting;
+    agentFeedStarting = (async () => {
+      try {
+        const list = await paseo.agents.list({
+          scope: "active",
+          subscribe: {},
+          page: { limit: 200 },
+        });
+        if (disposed) {
+          await list.subscription.release().catch(() => {});
+          return;
+        }
+        agentFeedRelease = () => list.subscription.release().catch(() => {});
+        globalAgentUnsub = paseo.agents.subscribe((update) => {
+          if (disposed) return;
+          if (update.kind === "upsert") {
+            ingestAgentSnapshot(update.agent, paseo);
+          } else if (update.kind === "remove") {
+            ledger.removeDirectory(update.agentId);
+            detachObserver(update.agentId);
+          }
+        });
+        for (const entry of list.entries ?? []) {
+          if (entry.agent) ingestAgentSnapshot(entry.agent, paseo);
+        }
+      } catch {
+        // Hooks still discover active agents if list subscription is unavailable.
+      } finally {
+        agentFeedStarting = null;
+      }
+    })();
+    return agentFeedStarting;
+  }
+
+  const removeHooks = [
+    server.addHook("agent.turn.before", async ({ agent, turnId }, context) => {
+      if (disposed) return;
+      void ensureAgentFeed(context.paseo);
+      if (NATIVE_LOG_PROVIDERS.has(agent.provider)) {
+        ledger.updateDirectory({
+          agentId: agent.id,
+          sessionId: null,
+          workspaceId: agent.workspaceId,
+          provider: agent.provider,
+          model: null,
+          title: agent.title,
+          status: "running",
+        });
+        void context.paseo.agents
+          .ref(agent.id)
+          .refresh()
+          .then((r) => {
+            if (!disposed && r?.agent) ingestAgentSnapshot(r.agent, context.paseo);
+          })
+          .catch(() => {});
+      }
+      const obs = attachLiveObserver(
+        {
+          agentId: agent.id,
+          provider: agent.provider,
+          title: agent.title,
+          workspaceId: agent.workspaceId,
+        },
+        context.paseo,
+      );
+      if (obs) {
+        obs.openTools.clear();
+        obs.openSubCalls.clear();
+        obs.pendingWaits.clear();
+        if (obs.tracker.dispatch({ t: "turn_started", at: Date.now(), turnId })) {
+          scheduleBroadcast();
+        }
+      } else if (NATIVE_LOG_PROVIDERS.has(agent.provider)) {
+        scheduleBroadcast();
+      }
+    }),
+    server.addHook("agent.turn.after", async ({ agent, turnId, outcome }, context) => {
+      if (disposed) return;
+      const endedAt = Date.now();
+      const isNativeLog = NATIVE_LOG_PROVIDERS.has(agent.provider);
+      if (isNativeLog) {
+        void nativeTailer.poll(true).catch(() => {});
+      }
+      const obs = observers.get(agent.id);
+      if (!obs) {
+        if (isNativeLog) {
+          void context.paseo.agents
+            .ref(agent.id)
+            .refresh()
+            .then((r) => {
+              if (!disposed && r?.agent) ingestAgentSnapshot(r.agent, context.paseo);
+            })
+            .catch(() => {});
+          scheduleBroadcast();
+        }
+        return;
+      }
+      let usage: UsageSnapshot | undefined;
+      try {
+        const refreshed = await context.paseo.agents.ref(agent.id).refresh();
+        if (refreshed?.agent) {
+          if (isNativeLog) {
+            ledger.updateDirectory({
+              agentId: refreshed.agent.id,
+              sessionId: sessionIdOf(refreshed.agent),
+              workspaceId: refreshed.agent.workspaceId ?? null,
+              provider: refreshed.agent.provider,
+              model: refreshed.agent.model ?? null,
+              title: refreshed.agent.title ?? null,
+              status: refreshed.agent.status,
+            });
+          }
+          obs.tracker.setIdentity({
+            model: refreshed.agent.model ?? null,
+            title: refreshed.agent.title ?? null,
+            workspaceId: refreshed.agent.workspaceId ?? null,
+          });
+          const currentActiveId = refreshed.agent.activeTurn?.turnId ?? null;
+          const sameTurn = currentActiveId === null || turnId === null || currentActiveId === turnId;
+          if (sameTurn) {
+            usage = mapUsage(refreshed.agent.lastUsage) ?? undefined;
+          }
+        }
+      } catch {
+        // Proceed with already-observed usage/streamed characters.
+      }
+      if (
+        obs.tracker.dispatch({
+          t: "turn_ended",
+          at: endedAt,
+          kind: outcome.kind,
+          turnId,
+          usage,
+          maxTokPerSec: DEFAULT_MAX_TOK_PER_SEC,
+        })
+      ) {
+        broadcastNow();
+        scheduleBroadcast();
+      }
+    }),
+    server.addHook("agent.permission.before", async ({ agent, request }) => {
+      if (disposed) return;
+      const obs = observers.get(agent.id);
+      if (!obs) return;
+      const wasEmpty = obs.pendingWaits.size === 0;
+      obs.pendingWaits.add(request.id);
+      if (wasEmpty && obs.tracker.dispatch({ t: "user_wait_started", at: Date.now() })) scheduleBroadcast();
+    }),
+    server.addHook("agent.permission.after", async ({ agent, requestId }) => {
+      if (disposed) return;
+      const obs = observers.get(agent.id);
+      if (!obs) return;
+      if (obs.pendingWaits.delete(requestId) && obs.pendingWaits.size === 0) {
+        if (obs.tracker.dispatch({ t: "user_wait_ended", at: Date.now() })) scheduleBroadcast();
+      }
+    }),
+    server.addHook("agent.close.after", async ({ agent }) => {
+      ledger.removeDirectory(agent.id);
+      detachObserver(agent.id);
+      scheduleBroadcast();
+    }),
+    server.addHook("agent.archive.after", async ({ agent }) => {
+      ledger.removeDirectory(agent.id);
+      detachObserver(agent.id);
+      scheduleBroadcast();
+    }),
+  ];
+
+  server.handle(resetLiveSpeedRpc, async () => {
+    await loadReady;
+    ledger.reset(Date.now());
+    schedulePersist();
+    broadcastNow();
+    return { ok: true };
+  });
+
+  server.handle(watchLiveSpeedSubscription, ({ windowMinutes }, { paseo, push, signal }) => {
+    if (disposed || signal.aborted) return;
+    let stopped = false;
+    let queue = Promise.resolve();
+    const send = (snapshot: LiveSpeedSnapshot) => {
+      queue = queue
+        .then(async () => {
+          if (!stopped && !signal.aborted && !disposed) await push(snapshot);
+        })
+        .catch(stop);
+    };
+    const sub: Subscriber = { windowMinutes, push: send, stop };
+    function stop() {
+      if (stopped) return;
+      stopped = true;
+      subscribers.delete(sub);
+      signal.removeEventListener("abort", stop);
+      if (subscribers.size === 0) {
+        if (broadcastTimer !== null) {
+          clearTimeout(broadcastTimer);
+          broadcastTimer = null;
+        }
+        stopNativePolling();
+      }
+    }
+    subscribers.add(sub);
+    signal.addEventListener("abort", stop, { once: true });
+    startNativePolling();
+
+    void loadReady
+      .then(() => ensureAgentFeed(paseo))
+      .then(() => nativeTailer.poll(true).catch(() => {}))
+      .then(() => {
+        if (stopped || signal.aborted || disposed) return;
+        send(ledger.buildSnapshot(Date.now(), windowMinutes, liveTrackers()));
+        scheduleBroadcast();
+      })
+      .catch(() => {});
+  });
+
+  return async () => {
+    disposed = true;
+    if (broadcastTimer !== null) {
+      clearTimeout(broadcastTimer);
+      broadcastTimer = null;
+    }
+    if (persistTimer !== null) {
+      clearTimeout(persistTimer);
+      persistTimer = null;
+    }
+    stopNativePolling();
+    for (const remove of removeHooks) remove();
+    for (const sub of [...subscribers]) sub.stop();
+    subscribers.clear();
+    for (const agentId of [...observers.keys()]) detachObserver(agentId);
+    if (globalAgentUnsub) {
+      try {
+        globalAgentUnsub();
+      } catch {
+        // Ignore cleanup errors.
+      }
+      globalAgentUnsub = null;
+    }
+    if (agentFeedRelease) {
+      const release = agentFeedRelease;
+      agentFeedRelease = null;
+      await release();
+    }
+    await flushPersist();
+  };
+}

@@ -1,0 +1,642 @@
+import type { WorkspaceIndicator } from "@getpaseo/plugin";
+import {
+  useProject,
+  useWorkspace,
+  type PluginSidebarViewProps,
+  type ProjectRef,
+  type WorkspaceRef,
+} from "@getpaseo/plugin/client";
+import { Icon } from "@getpaseo/plugin/client/ui";
+import { memo, useCallback, useState } from "react";
+import { Pressable, Text, View } from "react-native";
+import type { SidebarGroupingMode } from "../../shared/sidebar-view";
+import { isDarkSurface } from "../live-speed/palette";
+import { parseProjectGroup } from "./model";
+
+export const SIDEBAR_MAX_INDENT_DEPTH = 4;
+export const SIDEBAR_DEPTH_STEP = 10;
+
+export function getGroupRowLeftPadding(depth: number): number {
+  const clampedDepth = Math.min(SIDEBAR_MAX_INDENT_DEPTH, Math.max(0, depth));
+  return 8 + clampedDepth * SIDEBAR_DEPTH_STEP;
+}
+
+export function getProjectHeaderMarginLeft(depth: number): number {
+  const clampedDepth = Math.min(SIDEBAR_MAX_INDENT_DEPTH, Math.max(0, depth));
+  return 6 + clampedDepth * SIDEBAR_DEPTH_STEP;
+}
+
+const PROJECT_HEADER_INNER_PADDING_LEFT = 7;
+const PROJECT_CHEVRON_HALF_WIDTH = 6;
+
+export function getProjectWorkspaceRailLeft(depth: number): number {
+  return getProjectHeaderMarginLeft(depth) + PROJECT_HEADER_INNER_PADDING_LEFT + PROJECT_CHEVRON_HALF_WIDTH;
+}
+
+export function indicatorColor(
+  indicator: WorkspaceIndicator | null,
+  colors: PluginSidebarViewProps["theme"]["colors"],
+): string {
+  switch (indicator) {
+    case "failed":
+      return colors.statusDanger;
+    case "needs_input":
+    case "attention":
+      return colors.statusWarning;
+    case "running":
+      return isDarkSurface(colors.surface0) ? "#60A5FA" : "#3B82F6";
+    case "done":
+      return colors.statusSuccess;
+    default:
+      return colors.foregroundMuted;
+  }
+}
+
+export function IndicatorDot({
+  indicator,
+  colors,
+  size = 8,
+}: {
+  indicator: WorkspaceIndicator | null;
+  colors: PluginSidebarViewProps["theme"]["colors"];
+  size?: number;
+}) {
+  if (!indicator) {
+    return null;
+  }
+  const isDone = indicator === "done";
+  const color = indicatorColor(indicator, colors);
+  return (
+    <View
+      style={{
+        width: size,
+        height: size,
+        borderRadius: size / 2,
+        backgroundColor: isDone ? "transparent" : color,
+        borderWidth: isDone ? 1.5 : 0,
+        borderColor: isDone ? colors.foregroundMuted : undefined,
+        opacity: isDone ? 0.55 : 1,
+        flexShrink: 0,
+      }}
+    />
+  );
+}
+
+export const GroupHeaderRow = memo(function GroupHeaderRow({
+  title,
+  subtitle,
+  depth = 0,
+  workspaceCount,
+  projectCount,
+  collapsed,
+  indicator,
+  containsActive,
+  groupingMode,
+  theme,
+  compact,
+  onToggle,
+}: {
+  title: string;
+  subtitle: string | null;
+  depth?: number;
+  workspaceCount: number;
+  projectCount: number;
+  collapsed: boolean;
+  indicator: WorkspaceIndicator | null;
+  containsActive: boolean;
+  groupingMode: SidebarGroupingMode;
+  theme: PluginSidebarViewProps["theme"];
+  compact: boolean;
+  onToggle: () => void;
+}) {
+  const { colors } = theme;
+  const leftPadding = getGroupRowLeftPadding(depth);
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={`${collapsed ? "展开" : "折叠"}目录 ${title}，共 ${workspaceCount} 个工作区`}
+      onPress={onToggle}
+      style={({ pressed }) => ({
+        flexDirection: "row",
+        alignItems: "center",
+        minHeight: compact ? 38 : depth > 0 ? 30 : 32,
+        paddingLeft: leftPadding,
+        paddingRight: 10,
+        paddingVertical: compact ? 7 : depth > 0 ? 4 : 5,
+        marginTop: depth === 0 ? 6 : 2,
+        gap: 6,
+        borderRadius: 6,
+        marginHorizontal: 4,
+        backgroundColor: pressed
+          ? colors.surface2
+          : collapsed && containsActive
+            ? colors.surface1
+            : "transparent",
+      })}
+    >
+      <Icon
+        name={collapsed ? "ChevronRight" : "ChevronDown"}
+        size={depth > 0 ? 13 : 14}
+        color={colors.foregroundMuted}
+      />
+      <Icon
+        name={
+          groupingMode === "path"
+            ? "FolderTree"
+            : collapsed
+              ? "Folder"
+              : "FolderOpen"
+        }
+        size={depth > 0 ? 13 : 14}
+        color={collapsed && containsActive ? colors.accent : colors.foregroundMuted}
+      />
+      <View style={{ flex: 1, minWidth: 0 }}>
+        <Text
+          numberOfLines={1}
+          style={{
+            color: colors.foreground,
+            fontSize: 13,
+            fontWeight: depth === 0 ? "600" : "500",
+            lineHeight: 18,
+          }}
+        >
+          {title}
+        </Text>
+        {subtitle ? (
+          <Text
+            numberOfLines={1}
+            style={{
+              color: colors.foregroundMuted,
+              fontSize: 11,
+              lineHeight: 14,
+            }}
+          >
+            {subtitle}
+          </Text>
+        ) : null}
+      </View>
+      <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 0 }}>
+        {collapsed && indicator ? (
+          <IndicatorDot indicator={indicator} colors={colors} size={7} />
+        ) : null}
+        <View
+          style={{
+            minWidth: 20,
+            paddingHorizontal: 6,
+            height: 18,
+            borderRadius: 999,
+            backgroundColor: colors.surface1,
+            alignItems: "center",
+            justifyContent: "center",
+          }}
+        >
+          <Text
+            style={{
+              color: colors.foregroundMuted,
+              fontSize: 11,
+              fontWeight: "600",
+              fontVariant: ["tabular-nums"],
+            }}
+          >
+            {workspaceCount > 0 ? String(workspaceCount) : `${projectCount} 项目`}
+          </Text>
+        </View>
+      </View>
+    </Pressable>
+  );
+});
+
+export const ProjectHeaderRow = memo(function ProjectHeaderRow({
+  reference,
+  groupingMode,
+  workspaceCount,
+  pinnedCount,
+  isEmpty,
+  collapsed,
+  indicator,
+  containsActive,
+  hostLabel,
+  depth = 1,
+  navigation,
+  theme,
+  compact,
+  onToggle,
+}: {
+  reference: ProjectRef;
+  groupingMode: SidebarGroupingMode;
+  workspaceCount: number;
+  pinnedCount: number;
+  isEmpty: boolean;
+  collapsed: boolean;
+  indicator: WorkspaceIndicator | null;
+  containsActive: boolean;
+  hostLabel: string | null;
+  depth?: number;
+  navigation: PluginSidebarViewProps["navigation"];
+  theme: PluginSidebarViewProps["theme"];
+  compact: boolean;
+  onToggle: () => void;
+}) {
+  const project = useProject(reference);
+  const [headerHovered, setHeaderHovered] = useState(false);
+  const { colors } = theme;
+
+  const openNewWorkspace = useCallback(() => {
+    navigation.openProject(reference);
+  }, [navigation, reference]);
+
+  if (!project) {
+    return null;
+  }
+
+  const parsed = parseProjectGroup(project, groupingMode);
+  const label = parsed.projectLabel;
+  const marginLeft = getProjectHeaderMarginLeft(depth);
+  const projectIconName = project.kind === "git" ? "BookMarked" : "Box";
+
+  return (
+    <View
+      style={{
+        flexDirection: "row",
+        alignItems: "center",
+        minHeight: compact ? 34 : 26,
+        marginLeft,
+        marginRight: 6,
+        borderRadius: 6,
+        backgroundColor:
+          headerHovered || (!isEmpty && collapsed && containsActive)
+            ? colors.surface2
+            : colors.surface1,
+      }}
+    >
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={
+          isEmpty
+            ? `在项目 ${project.displayName} 中新建工作区`
+            : `${collapsed ? "展开" : "折叠"}项目 ${project.displayName}`
+        }
+        onPress={isEmpty ? openNewWorkspace : onToggle}
+        onHoverIn={() => setHeaderHovered(true)}
+        onHoverOut={() => setHeaderHovered(false)}
+        style={({ pressed }) => ({
+          flex: 1,
+          minWidth: 0,
+          flexDirection: "row",
+          alignItems: "center",
+          paddingLeft: 7,
+          paddingRight: 4,
+          paddingVertical: compact ? 6 : 3,
+          gap: 5,
+          borderRadius: 6,
+          backgroundColor: pressed ? colors.surface2 : "transparent",
+        })}
+      >
+        {isEmpty ? (
+          <>
+            <View style={{ width: 12 }} />
+            <Icon name={projectIconName} size={12} color={colors.foregroundMuted} />
+          </>
+        ) : (
+          <>
+            <Icon
+              name={collapsed ? "ChevronRight" : "ChevronDown"}
+              size={12}
+              color={colors.foregroundMuted}
+            />
+            <Icon
+              name={projectIconName}
+              size={12}
+              color={containsActive ? colors.accent : colors.foregroundMuted}
+            />
+          </>
+        )}
+        <Text
+          numberOfLines={1}
+          style={{
+            flex: 1,
+            minWidth: 0,
+            color:
+              !isEmpty && containsActive ? colors.foreground : colors.foregroundMuted,
+            fontSize: 12,
+            fontWeight: isEmpty ? "500" : "600",
+            lineHeight: 16,
+            letterSpacing: 0.15,
+          }}
+        >
+          {label}
+        </Text>
+        {hostLabel ? (
+          <Text
+            numberOfLines={1}
+            style={{
+              color: colors.foregroundMuted,
+              fontSize: 11,
+              maxWidth: 72,
+            }}
+          >
+            {hostLabel}
+          </Text>
+        ) : null}
+        {collapsed && indicator ? (
+          <IndicatorDot indicator={indicator} colors={colors} size={7} />
+        ) : null}
+        {isEmpty && pinnedCount > 0 ? (
+          <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>
+            仅置顶 ({pinnedCount})
+          </Text>
+        ) : !isEmpty && collapsed ? (
+          <Text
+            style={{
+              color: colors.foregroundMuted,
+              fontSize: 11,
+              fontVariant: ["tabular-nums"],
+            }}
+          >
+            {workspaceCount}
+          </Text>
+        ) : null}
+      </Pressable>
+
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={`在 ${project.displayName} 中新建工作区`}
+        onPress={openNewWorkspace}
+        onHoverIn={() => setHeaderHovered(true)}
+        onHoverOut={() => setHeaderHovered(false)}
+        hitSlop={4}
+        style={({ pressed }) => ({
+          width: compact ? 32 : 24,
+          height: compact ? 32 : 24,
+          borderRadius: 5,
+          alignItems: "center",
+          justifyContent: "center",
+          marginRight: 2,
+          backgroundColor: pressed ? colors.surface2 : "transparent",
+          opacity: pressed || headerHovered ? 1 : 0.72,
+        })}
+      >
+        <Icon name="Plus" size={14} color={colors.foregroundMuted} />
+      </Pressable>
+    </View>
+  );
+});
+
+export const WorkspaceItemRow = memo(function WorkspaceItemRow({
+  reference,
+  active,
+  effectivePinned,
+  hitstopActive,
+  showProjectName,
+  nested = false,
+  hostLabel,
+  navigation,
+  theme,
+  compact,
+  onTogglePin,
+  onRequestArchive,
+}: {
+  reference: WorkspaceRef;
+  active: boolean;
+  effectivePinned: boolean;
+  hitstopActive: boolean;
+  showProjectName: boolean;
+  nested?: boolean;
+  hostLabel: string | null;
+  navigation: PluginSidebarViewProps["navigation"];
+  theme: PluginSidebarViewProps["theme"];
+  compact: boolean;
+  onTogglePin: (ref: WorkspaceRef, currentPinned: boolean) => void;
+  onRequestArchive: (ref: WorkspaceRef, title: string) => void;
+}) {
+  const workspace = useWorkspace(reference);
+  const [rowHovered, setRowHovered] = useState(false);
+
+  const openWorkspace = useCallback(() => {
+    navigation.openWorkspace(reference);
+  }, [navigation, reference]);
+
+  const handleTogglePin = useCallback(() => {
+    onTogglePin(reference, effectivePinned);
+  }, [onTogglePin, reference, effectivePinned]);
+
+  const handleRequestArchive = useCallback(() => {
+    if (!workspace || Boolean(workspace.archivingAt)) {
+      return;
+    }
+    const title = workspace.title?.trim() || workspace.name;
+    onRequestArchive(reference, title);
+  }, [workspace, onRequestArchive, reference]);
+
+  if (!workspace) {
+    return null;
+  }
+
+  const { colors } = theme;
+  const title = workspace.title?.trim() || workspace.name;
+  const isArchiving = Boolean(workspace.archivingAt);
+
+  const isUrgentFailed = workspace.indicator === "failed";
+  const isUrgentInput = workspace.indicator === "needs_input";
+  const impactRailColor = isUrgentFailed
+    ? colors.statusDanger
+    : isUrgentInput
+      ? colors.statusWarning
+      : null;
+
+  const metaParts: string[] = [];
+  if (showProjectName) {
+    metaParts.push(workspace.projectDisplayName);
+  }
+  if (hostLabel) {
+    metaParts.push(hostLabel);
+  }
+  if (workspace.branch && workspace.branch.trim().length > 0) {
+    metaParts.push(workspace.branch.trim());
+  }
+  if (workspace.indicator !== "done" && workspace.indicatorLabel) {
+    metaParts.push(workspace.indicatorLabel);
+  }
+  if (
+    workspace.diffStat &&
+    (workspace.diffStat.additions > 0 || workspace.diffStat.deletions > 0)
+  ) {
+    metaParts.push(`+${workspace.diffStat.additions} -${workspace.diffStat.deletions}`);
+  }
+  const metaText = metaParts.join(" · ");
+  const leftPadding = nested ? 9 : 12;
+  const actionButtonSize = compact ? 32 : 26;
+
+  return (
+    <View
+      style={{
+        flexDirection: "row",
+        alignItems: "center",
+        marginLeft: nested ? 0 : 6,
+        marginRight: 6,
+        marginVertical: 1,
+        borderRadius: 6,
+        overflow: "hidden",
+        borderWidth: hitstopActive ? 1 : 0,
+        borderColor: hitstopActive ? colors.accent : "transparent",
+        backgroundColor: active
+          ? colors.surface2
+          : hitstopActive || rowHovered
+            ? colors.surface1
+            : "transparent",
+        opacity: isArchiving ? 0.55 : 1,
+      }}
+    >
+      {impactRailColor ? (
+        <View
+          style={{
+            width: 3,
+            alignSelf: "stretch",
+            backgroundColor: impactRailColor,
+          }}
+        />
+      ) : null}
+
+      <Pressable
+        accessibilityRole="button"
+        accessibilityLabel={`打开工作区 ${title}`}
+        onPress={openWorkspace}
+        onLongPress={handleTogglePin}
+        onHoverIn={() => setRowHovered(true)}
+        onHoverOut={() => setRowHovered(false)}
+        style={({ pressed }) => ({
+          flex: 1,
+          minWidth: 0,
+          flexDirection: "row",
+          alignItems: "center",
+          minHeight: compact ? 44 : 34,
+          paddingLeft: impactRailColor ? Math.max(6, leftPadding - 3) : leftPadding,
+          paddingRight: 4,
+          paddingVertical: compact ? 7 : 5,
+          gap: 8,
+          backgroundColor: pressed && !active ? colors.surface1 : "transparent",
+        })}
+      >
+        <IndicatorDot indicator={workspace.indicator} colors={colors} size={8} />
+        <View style={{ flex: 1, minWidth: 0 }}>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+            <Text
+              numberOfLines={1}
+              style={{
+                flexShrink: 1,
+                color: colors.foreground,
+                fontSize: 14,
+                lineHeight: 20,
+                fontWeight: active || isUrgentFailed || isUrgentInput ? "500" : "400",
+              }}
+            >
+              {title}
+            </Text>
+            {isUrgentFailed || isUrgentInput ? (
+              <View
+                style={{
+                  paddingHorizontal: 5,
+                  paddingVertical: 1,
+                  borderRadius: 4,
+                  backgroundColor: colors.surface2,
+                  borderWidth: 1,
+                  borderColor: isUrgentFailed ? colors.statusDanger : colors.statusWarning,
+                  flexShrink: 0,
+                }}
+              >
+                <Text
+                  style={{
+                    color: isUrgentFailed ? colors.statusDanger : colors.statusWarning,
+                    fontSize: 10,
+                    fontWeight: "700",
+                    lineHeight: 13,
+                  }}
+                >
+                  {isUrgentFailed ? "出错" : "待确认"}
+                </Text>
+              </View>
+            ) : null}
+          </View>
+          {metaText.length > 0 ? (
+            <Text
+              numberOfLines={1}
+              style={{
+                color: isUrgentFailed
+                  ? colors.statusDanger
+                  : isUrgentInput || workspace.indicator === "attention"
+                    ? colors.statusWarning
+                    : colors.foregroundMuted,
+                fontSize: 12,
+                lineHeight: 16,
+              }}
+            >
+              {metaText}
+            </Text>
+          ) : null}
+        </View>
+      </Pressable>
+
+      <View
+        style={{
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 2,
+          marginRight: 4,
+          flexShrink: 0,
+        }}
+      >
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={effectivePinned ? `取消置顶 ${title}` : `置顶 ${title}`}
+          disabled={isArchiving}
+          onPress={handleTogglePin}
+          onHoverIn={() => setRowHovered(true)}
+          onHoverOut={() => setRowHovered(false)}
+          hitSlop={4}
+          style={({ pressed }) => ({
+            width: actionButtonSize,
+            height: actionButtonSize,
+            borderRadius: 6,
+            alignItems: "center",
+            justifyContent: "center",
+            backgroundColor: pressed ? colors.surface2 : "transparent",
+            opacity: hitstopActive
+              ? 1
+              : effectivePinned
+                ? 0.95
+                : rowHovered || active || compact
+                  ? 0.8
+                  : 0.42,
+          })}
+        >
+          <Icon
+            name={hitstopActive ? "Check" : effectivePinned ? "PinOff" : "Pin"}
+            size={14}
+            color={hitstopActive || effectivePinned ? colors.accent : colors.foregroundMuted}
+          />
+        </Pressable>
+
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={`归档工作区 ${title}`}
+          disabled={isArchiving}
+          onPress={handleRequestArchive}
+          onHoverIn={() => setRowHovered(true)}
+          onHoverOut={() => setRowHovered(false)}
+          hitSlop={4}
+          style={({ pressed }) => ({
+            width: actionButtonSize,
+            height: actionButtonSize,
+            borderRadius: 6,
+            alignItems: "center",
+            justifyContent: "center",
+            backgroundColor: pressed ? colors.surface2 : "transparent",
+            opacity: isArchiving ? 0.35 : rowHovered || active || compact ? 0.85 : 0.48,
+          })}
+        >
+          <Icon name="Archive" size={14} color={colors.foregroundMuted} />
+        </Pressable>
+      </View>
+    </View>
+  );
+});

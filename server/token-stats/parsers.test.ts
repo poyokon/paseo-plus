@@ -1,0 +1,641 @@
+import assert from "node:assert/strict";
+import { appendFile, mkdir, mkdtemp, realpath, rename, rm, symlink, utimes, writeFile } from "node:fs/promises";
+import { registerHooks } from "node:module";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import test, { type TestContext } from "node:test";
+import { zstdCompressSync } from "node:zlib";
+import type { DiscoveredLogRoot } from "../../shared/token-stats";
+
+const sourceDir = new URL("../../", import.meta.url).href;
+const loader = registerHooks({
+  resolve(specifier, context, next) {
+    if (context.parentURL?.startsWith(sourceDir) && !context.parentURL.includes("/node_modules/") &&
+        specifier.startsWith(".") && !specifier.endsWith(".ts")) {
+      return next(specifier + ".ts", context);
+    }
+    return next(specifier, context);
+  },
+});
+
+const {
+  createTokenParserState, discoverTokenLogRoots, parseAntigravityLine, parseClaudeHistoryLine,
+  parseCodexHistoryLine, parsePiHistoryLine, TokenLogIngester,
+} = await import("./parsers");
+
+test.after(() => loader.deregister());
+
+const at = Date.parse("2026-12-06T12:00:00Z");
+const time = (ms: number) => new Date(at + ms).toISOString();
+const row = (value: unknown) => JSON.stringify(value);
+const lines = (...values: unknown[]) => values.map(row).join("\n") + "\n";
+const codex = (type: string, ms: number, payload: unknown) => ({ type, timestamp: time(ms), payload });
+const usage = {
+  input_tokens: 90, cached_input_tokens: 30, cache_write_input_tokens: 10,
+  output_tokens: 25, reasoning_output_tokens: 28, total_tokens: 115,
+};
+const nativeRecord = codex("token_usage_record", 150, {
+  usage, thread_token_usage: usage, response_id: "r1",
+});
+const legacyPair = codex("event_msg", 1_000, {
+  type: "token_count", info: { last_token_usage: usage, total_token_usage: usage },
+});
+
+const claudeAssistant = (ms: number, output: number, requestId = "request") => ({
+  type: "assistant", timestamp: time(ms), requestId, sessionId: "parent", cwd: "/中文",
+  message: {
+    id: "message", model: "claude-sonnet", content: [{ type: "text", text: "PRIVATE_RESPONSE" }],
+    usage: { input_tokens: 3, cache_creation_input_tokens: 20, cache_read_input_tokens: 50, output_tokens: output },
+  },
+});
+
+async function fixture(t: TestContext) {
+  const home = await mkdtemp(join(await realpath(tmpdir()), "token-parsers-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  return home;
+}
+
+async function log(path: string, text: string) {
+  await mkdir(dirname(path), { recursive: true });
+  await writeFile(path, text);
+}
+
+test("discovers default and overridden roots and removes duplicate Claude paths", () => {
+  const home = "/home/test";
+  const defaults = discoverTokenLogRoots({}, home);
+  assert.deepEqual(defaults.map(({ path }) => path), [
+    home + "/.gemini/antigravity-cli/brain", home + "/.gemini/antigravity/brain",
+    home + "/.codex/sessions", home + "/.codex/archived_sessions",
+    home + "/.pi/agent/sessions", home + "/.omp/agent/sessions", home + "/.claude/projects",
+    home + "/.config/claude/projects", home + "/.local/share/opencode",
+  ]);
+  const overrides = discoverTokenLogRoots({
+    ANTIGRAVITY_HOME: "/agy/brain",
+    CODEX_HOME: "/codex",
+    PI_CODING_AGENT_DIR: "/pi",
+    PI_CODING_AGENT_SESSION_DIR: "/sessions",
+    CLAUDE_CONFIG_DIR: home + "/.config/claude",
+    OPENCODE_DATA_DIR: "/opencode",
+  }, home);
+  assert.equal(overrides.length, 7);
+  assert.equal(overrides[0]?.path, "/agy/brain");
+  assert.equal(overrides.find((root) => root.source === "opencode")?.path, "/opencode");
+  assert.deepEqual(overrides.filter((root) => root.source === "codex").map(({ path, archived }) => [path, archived]), [
+    ["/codex/sessions", false], ["/codex/archived_sessions", true],
+  ]);
+  assert.equal(overrides.find((root) => root.source === "pi")?.path, "/sessions");
+  assert.equal(discoverTokenLogRoots({ PI_CODING_AGENT_DIR: "/pi" }, home).find((root) => root.source === "pi")?.path, "/pi/sessions");
+});
+
+test("Antigravity counts fresh input as logged and excludes simulated timing", () => {
+  const state = createTokenParserState("antigravity", "/brain/c1/.system_generated/logs/transcript.jsonl");
+  const response = {
+    type: "PLANNER_RESPONSE", status: "DONE", created_at: time(0), step_index: 0,
+    model: "gemini", input_tokens: 12, cache_read_tokens: 300, output_tokens: 45,
+  };
+  const { call } = parseAntigravityLine(row(response), state);
+  assert.deepEqual(call, {
+    key: "agy:c1:0", source: "antigravity", sessionId: "c1", parentSessionId: null, start: null, at,
+    cwd: null, model: "gemini", input: 12, cacheRead: 300, cacheWrite: 0, output: 45, reasoning: 0,
+  });
+  assert.equal(parseAntigravityLine(row({ ...response, step_index: undefined }), state).call?.key, `agy:c1:${at}:45:12:300`);
+  assert.equal(parseAntigravityLine(row({ ...response, status: "RUNNING" }), state).call, undefined);
+  assert.equal(parseAntigravityLine(row({ ...response, type: "USER_INPUT" }), state).call, undefined);
+  assert.equal(parseAntigravityLine(row({ ...response, input_tokens: 0, cache_read_tokens: 0, output_tokens: 0 }), state).call, undefined);
+  assert.equal(parseAntigravityLine("{bad", state).call, undefined);
+});
+
+test("Codex preserves the first input through pairing and keeps a new tool boundary for the next call", () => {
+  const initial = createTokenParserState("codex", "/rollout-fallback.jsonl");
+  const head = [
+    codex("session_meta", 0, {
+      id: "child", cwd: "/old", source: { subagent: { thread_spawn: { parent_thread_id: "parent" } } },
+    }),
+    codex("turn_context", 0, { cwd: "/new", model: "gpt" }),
+    codex("event_msg", 10, { type: "user_message" }),
+    codex("event_msg", 100, { type: "task_started" }),
+  ].reduce((state, value) => parseCodexHistoryLine(row(value), state).state, initial);
+  const first = parseCodexHistoryLine(row(nativeRecord), head);
+  assert.equal(initial.sessionId, "rollout-fallback");
+  assert.equal(head.open, null);
+  assert.deepEqual(first.call, {
+    key: first.call?.key, source: "codex", sessionId: "child", parentSessionId: "parent", isSubagent: true,
+    cwd: "/new", model: "gpt", input: 50, cacheRead: 30, cacheWrite: 10, output: 25, reasoning: 25,
+    start: null, at: at + 150,
+  });
+
+  const tool = parseCodexHistoryLine(row(codex("response_item", 200, { type: "custom_tool_call_output" })), first.state);
+  const paired = parseCodexHistoryLine(row(legacyPair), tool.state);
+  assert.equal(paired.previous?.key, first.call?.key);
+  assert.equal(paired.call?.key, first.call?.key);
+  assert.equal(paired.call?.start, at + 100);
+  assert.equal(paired.call?.at, at + 1_000);
+  assert.equal(parseCodexHistoryLine(row(legacyPair), paired.state).call, undefined);
+  const newer = { ...usage, cache_write_input_tokens: 11 };
+  const next = parseCodexHistoryLine(row(codex("event_msg", 2_000, {
+    type: "token_count", info: { last_token_usage: usage, total_token_usage: newer },
+  })), paired.state);
+  assert.equal(next.call?.start, at + 200);
+  assert.notEqual(next.call?.key, first.call?.key);
+});
+
+test("Pi extracts assistant, tool and summary usage and deduplicates by response or message ID", () => {
+  const initial = createTokenParserState("pi", "/1234_fallback.jsonl");
+  const session = parsePiHistoryLine(row({ type: "session", id: "actual", cwd: "/project" }), initial);
+  const model = parsePiHistoryLine(row({ type: "model_change", modelId: "default" }), session.state);
+  const usage = { input: 40, cacheRead: 50, cacheWrite: 5, output: 15, reasoning: 99 };
+  const assistant = {
+    type: "message", timestamp: time(1_000), message: {
+      role: "assistant", timestamp: at, model: "primary", responseModel: "actual-model", id: "m1", usage,
+    },
+  };
+  const first = parsePiHistoryLine(row(assistant), model.state);
+  assert.deepEqual(first.call, {
+    key: first.call?.key, source: "pi", sessionId: "actual", parentSessionId: null, model: "actual-model",
+    cwd: "/project", at: at + 1_000, start: at, input: 40, cacheRead: 50, cacheWrite: 5, output: 15, reasoning: 15,
+  });
+  assert.equal(parsePiHistoryLine(row({ ...assistant, timestamp: time(2_000) }), model.state).call?.key, first.call?.key);
+  const response = { ...assistant, message: { ...assistant.message, responseId: "r" } };
+  assert.equal(parsePiHistoryLine(row(response), model.state).call?.key, parsePiHistoryLine(row({
+    ...response, message: { ...response.message, id: "m2" },
+  }), model.state).call?.key);
+  for (const type of ["compaction", "branch_summary"]) {
+    assert.equal(parsePiHistoryLine(row({ type, timestamp: time(5_000), usage }), first.state).call?.start, null);
+  }
+  const tool = parsePiHistoryLine(row({
+    ...assistant, message: { ...assistant.message, role: "toolResult" },
+  }), first.state);
+  assert.equal(tool.call?.start, null);
+  assert.notEqual(tool.call?.key, first.call?.key);
+  assert.equal(parsePiHistoryLine(row({ ...assistant, timestamp: time(901_000) }), model.state).call?.start, null);
+  const modelUsage = row({ type: "model_usage", timestamp: time(1_000), model: "omp-model", usage });
+  assert.equal(parsePiHistoryLine(modelUsage, model.state).call, undefined);
+  const omp = parsePiHistoryLine(modelUsage, createTokenParserState("omp", "/omp/file.jsonl")).call;
+  assert.equal(omp?.output, 15);
+  assert.equal(omp?.start, null);
+  assert.equal(omp?.source, "omp");
+});
+
+test("Claude uses the nearest user/tool boundary and infers subagent parent from the path", () => {
+  const initial = createTokenParserState("claude", "/projects/proj/parent/subagents/agent-a.jsonl");
+  const user = parseClaudeHistoryLine(row({ type: "user", timestamp: time(0) }), initial);
+  const tool = parseClaudeHistoryLine(row({ type: "tool_result", timestamp: time(600) }), user.state);
+  const { call } = parseClaudeHistoryLine(row(claudeAssistant(800, 11)), tool.state);
+  assert.deepEqual(call, {
+    key: call?.key, source: "claude", sessionId: "agent-a", parentSessionId: "parent", isSubagent: true,
+    cwd: "/中文", model: "claude-sonnet", input: 3, cacheRead: 50, cacheWrite: 20, output: 11, reasoning: 0,
+    start: at + 600, at: at + 800,
+  });
+  assert.equal(parseClaudeHistoryLine(row(claudeAssistant(620, 11)), tool.state).call?.start, null);
+  assert.notEqual(parseClaudeHistoryLine(row(claudeAssistant(800, 11, "other")), tool.state).call?.key, call?.key);
+});
+
+test("an empty backfill ends polling without reporting a completed import", async () => {
+  const ingester = new TokenLogIngester({ roots: [] });
+  const first = await ingester.scanStep();
+  assert.deepEqual(first.backfill, {
+    status: "empty", files: 0, filesDone: 0, bytes: 0, bytesDone: 0,
+  });
+  assert.equal(first.changed, true);
+  assert.equal((await ingester.scanStep()).changed, false);
+});
+
+test("backfill scans the latest files first, observes file caps and counts coverage", async (t) => {
+  const home = await fixture(t);
+  const path = join(home, "brain");
+  const create = (id: string) => join(path, id, ".system_generated/logs/transcript.jsonl");
+  const data = lines({ type: "PLANNER_RESPONSE", status: "DONE", created_at: time(0), output_tokens: 3 });
+  await log(create("old"), data);
+  await log(create("new"), data);
+  await log(join(path, "ignored.jsonl"), data);
+  await utimes(create("old"), new Date(at), new Date(at));
+  await utimes(create("new"), new Date(at + 10_000), new Date(at + 10_000));
+  const ingester = new TokenLogIngester({ roots: [{ source: "antigravity", path, archived: false }] });
+  const first = await ingester.scanStep({ maxFilesPerBatch: 1 });
+  const bytes = Buffer.byteLength(data);
+  assert.deepEqual(first.backfill, {
+    status: "scanning", files: 2, filesDone: 1, bytes: bytes * 2, bytesDone: bytes,
+  });
+  assert.equal(first.roots[0]?.files, 2);
+  assert.equal(first.calls[0]?.sessionId, "new");
+  const next = await ingester.scanStep({ maxFilesPerBatch: 1 });
+  assert.equal(next.calls[0]?.sessionId, "old");
+  assert.equal(next.backfill.status, "complete");
+  assert.equal((await ingester.scanStep()).changed, false);
+});
+
+test("byte-limited scanning resumes across restart and split UTF-8 without retaining prompt or response text", async (t) => {
+  const home = await fixture(t);
+  const path = join(home, "projects");
+  const file = join(path, "project", "parent.jsonl");
+  const data = lines({ type: "user", timestamp: time(0), message: { content: "PRIVATE_PROMPT".repeat(83) } }) +
+    row(claudeAssistant(900, 5));
+  await log(file, data.slice(0, -2));
+  const roots: DiscoveredLogRoot[] = [{ source: "claude", path, archived: false }];
+  let ingester = new TokenLogIngester({ roots });
+  const limit = 17;
+  let lastBytes = 0;
+  let done = false;
+  let restarted = false;
+  while (!done) {
+    const result = await ingester.scanStep({ maxBytesPerBatch: limit });
+    assert.equal(result.calls.length, 0);
+    assert.ok(result.backfill.bytesDone > lastBytes);
+    assert.ok(result.backfill.bytesDone - lastBytes <= limit);
+    lastBytes = result.backfill.bytesDone;
+    done = result.backfill.status !== "scanning";
+    const checkpoint = JSON.stringify(ingester.exportState());
+    assert.doesNotMatch(checkpoint, /PRIVATE|PROMPT|RESPONSE/);
+    if (!restarted && lastBytes > 200) {
+      ingester = new TokenLogIngester({ roots });
+      ingester.importState(JSON.parse(checkpoint));
+      restarted = true;
+    }
+  }
+  assert.ok(restarted);
+  await appendFile(file, data.slice(-2) + "\n");
+  const next = await ingester.scanStep({ maxBytesPerBatch: limit });
+  assert.equal(next.calls.length, 1);
+  assert.equal(next.calls[0]?.cwd, "/中文");
+  assert.equal(next.calls[0]?.start, at);
+  assert.equal(next.calls[0]?.output, 5);
+});
+
+test("Codex checkpoint follows an archived rollout and emits the paired timing replacement", async (t) => {
+  const home = await fixture(t);
+  const roots = discoverTokenLogRoots({ CODEX_HOME: home }, home).filter(({ source }) => source === "codex");
+  const path = join(home, "sessions/2026/12/rollout-thread.jsonl");
+  const archived = join(home, "archived_sessions/rollout-thread.jsonl");
+  await log(path, lines(codex("response_item", 0, { type: "message", role: "user" }), nativeRecord));
+  const initial = new TokenLogIngester({ roots });
+  const first = await initial.scanStep();
+  assert.equal(first.calls.length, 1);
+  await mkdir(dirname(archived));
+  await rename(path, archived);
+  await appendFile(archived, lines(legacyPair, legacyPair));
+  const ingester = new TokenLogIngester({ roots });
+  ingester.importState(JSON.parse(JSON.stringify(initial.exportState())));
+  const result = await ingester.scanStep();
+  assert.equal(result.calls.length, 0);
+  assert.equal(result.replacedKeys.length, 1);
+  assert.equal(result.replacedKeys[0]?.prevKey, first.calls[0]?.key);
+  assert.equal(result.replacedKeys[0]?.next.at, at + 1_000);
+  assert.deepEqual(result.roots.map(({ archived, files }) => [archived, files]), [[false, 0], [true, 1]]);
+  assert.equal(ingester.exportState().files[0]?.path, archived);
+});
+
+test("Claude coalesces streamed duplicates, keeping the largest output and latest timestamp across scans", async (t) => {
+  const home = await fixture(t);
+  const file = join(home, "project/parent.jsonl");
+  await log(file, lines({ type: "user", timestamp: time(0) }, claudeAssistant(500, 5), claudeAssistant(800, 25)));
+  const roots: DiscoveredLogRoot[] = [{ source: "claude", path: home, archived: false }];
+  const initial = new TokenLogIngester({ roots });
+  const first = await initial.scanStep();
+  assert.equal(first.calls.length, 1);
+  assert.equal(first.calls[0]?.output, 25);
+  assert.equal(first.replacedKeys.length, 0);
+
+  const ingester = new TokenLogIngester({ roots });
+  ingester.importState(JSON.parse(JSON.stringify(initial.exportState())));
+  await appendFile(file, lines(claudeAssistant(1_200, 30, "other"), claudeAssistant(1_500, 10)));
+  const next = await ingester.scanStep();
+  assert.equal(next.calls.length, 1);
+  assert.equal(next.replacedKeys.length, 1);
+  assert.equal(next.replacedKeys[0]?.prevKey, first.calls[0]?.key);
+  assert.equal(next.replacedKeys[0]?.next.output, 25);
+  assert.equal(next.replacedKeys[0]?.next.at, at + 1_500);
+  assert.equal(next.replacedKeys[0]?.next.start, at);
+});
+
+test("ignores symlink files, nested directories, and configured root ancestors", async (t) => {
+  const home = await fixture(t);
+  const real = join(home, "outside");
+  const path = join(home, "projects");
+  const data = lines(claudeAssistant(800, 11));
+  const file = join(real, "project/parent.jsonl");
+  await log(file, data);
+  await mkdir(join(path, "project"), { recursive: true });
+  await symlink(file, join(path, "project/linked.jsonl"));
+  await symlink(join(real, "project"), join(path, "linked-project"));
+  await symlink(home, join(home, "alias"));
+  const roots: DiscoveredLogRoot[] = [
+    { source: "claude", path, archived: false },
+    { source: "claude", path: join(home, "alias/outside"), archived: false },
+  ];
+  const result = await new TokenLogIngester({ roots }).scanStep();
+  assert.equal(result.calls.length, 0);
+  assert.deepEqual(result.roots.map((root) => root.files), [0, 0]);
+  assert.ok(result.roots[1]?.error);
+});
+
+test("resets truncated and replaced files and serializes concurrent scans", async (t) => {
+  const home = await fixture(t);
+  const path = join(home, "pi.jsonl");
+  const pi = (output: number) => ({ type: "message", timestamp: time(output), message: { role: "assistant", usage: { output } } });
+  await log(path, lines({ type: "session", id: "first", cwd: "/old" }, pi(1), pi(2)));
+  const ingester = new TokenLogIngester({ roots: [{ source: "pi", path: home, archived: false }] });
+  const first = await Promise.all([ingester.scanStep(), ingester.scanStep()]);
+  assert.deepEqual(first.map(({ calls }) => calls.length), [2, 0]);
+  await writeFile(path, lines(pi(3)));
+  const truncated = await ingester.scanStep();
+  assert.deepEqual(truncated.calls.map(({ sessionId, cwd, output }) => [sessionId, cwd, output]), [["pi", null, 3]]);
+  const replacement = join(home, "replacement");
+  await log(replacement, lines(pi(4)));
+  await rename(replacement, path);
+  assert.equal((await ingester.scanStep()).calls[0]?.output, 4);
+});
+
+test("portion is additive across shared boundaries and includes calls ending now", async () => {
+  const { portion, spreadIntoBuckets } = await import("../live-speed/buckets");
+  const now = at + 60_000;
+  for (const start of [null, now, now + 1]) {
+    const call = { start, at: now, output: 7 };
+    assert.equal(portion(call, at, now), 7);
+    assert.equal(portion(call, now, now + 10_000), 0);
+    assert.equal(portion(call, at, now) + portion(call, now, now + 10_000), portion(call, at, now + 10_000));
+    const shares: Array<[number, number]> = [];
+    spreadIntoBuckets(call, at, 8, (index, share) => shares.push([index, share]));
+    assert.deepEqual(shares, [[6, 7]]);
+  }
+  const timed = { start: at, at: now, output: 7 };
+  const mid = at + 30_000;
+  assert.equal(portion(timed, at, mid) + portion(timed, mid, now), 7);
+});
+
+test("native polling waits for a newline, preserves split UTF-8 and follows archived rollouts", async (t) => {
+  const { NativeLogTailer } = await import("../live-speed/native-logs");
+  const home = await fixture(t);
+  const path = join(home, "sessions/rollout-thread.jsonl");
+  const archived = join(home, "archived_sessions/rollout-thread.jsonl");
+  const head = Buffer.from(lines(codex("session_meta", 0, { id: "thread", cwd: "/中文" })));
+  const split = head.indexOf(Buffer.from("中")) + 1;
+  await log(path, "");
+  await appendFile(path, head.subarray(0, split));
+  const calls: Array<[string, number, string | undefined]> = [];
+  const tailer = new NativeLogTailer({
+    roots: [{ source: "codex", path: dirname(path) }, { source: "codex", path: dirname(archived) }],
+    onCall: (call, previous) => calls.push([call.cwd, call.at, previous?.key]),
+    now: () => Date.now(),
+  });
+  assert.equal(await tailer.poll(true), false);
+  await appendFile(path, Buffer.concat([head.subarray(split), Buffer.from(row(nativeRecord))]));
+  assert.equal(await tailer.poll(false), false);
+  await appendFile(path, "\n");
+  assert.equal(await tailer.poll(false), true);
+  assert.deepEqual(calls, [["/中文", at + 150, undefined]]);
+
+  await mkdir(dirname(archived));
+  await rename(path, archived);
+  await appendFile(archived, lines(legacyPair));
+  assert.equal(await tailer.poll(true), true);
+  assert.equal(calls.length, 2);
+  assert.deepEqual(calls[1]?.slice(0, 2), ["/中文", at + 1_000]);
+  assert.ok(calls[1]?.[2]);
+  assert.equal(await tailer.poll(true), false);
+});
+
+test("Codex ingests .jsonl.zst archives, extracts session UUID, skips them in live tailer, and tolerates corrupt zst", async (t) => {
+  const { NativeLogTailer } = await import("../live-speed/native-logs");
+  const home = await fixture(t);
+  const roots = discoverTokenLogRoots({ CODEX_HOME: home }, home).filter(({ source }) => source === "codex");
+  const uuid = "01a1a128-027b-79b2-86d2-b9f2b64a23df";
+  const zstPath = join(home, `sessions/2026/11/03/rollout-2026-11-03T19-25-16-${uuid}.jsonl.zst`);
+  const corruptPath = join(home, "archived_sessions/rollout-2026-10-01T00-00-00-corrupt.jsonl.zst");
+  assert.equal(createTokenParserState("codex", zstPath).sessionId, uuid);
+
+  const hugeText = "X".repeat(12_000);
+  const payload = lines(
+    codex("session_meta", 0, { id: uuid, cwd: "/repo" }),
+    codex("turn_context", 0, { cwd: "/repo", model: "gpt-6.2-sol" }),
+    codex("response_item", 100, { type: "message", role: "user", content: [{ type: "input_text", text: hugeText }] }),
+    codex("response_item", 120, { type: "message", role: "assistant", content: [{ type: "output_text", text: hugeText + '"user"' }] }),
+    nativeRecord,
+    legacyPair,
+  );
+  await mkdir(dirname(zstPath), { recursive: true });
+  await writeFile(zstPath, zstdCompressSync(Buffer.from(payload, "utf8")));
+  await mkdir(dirname(corruptPath), { recursive: true });
+  await writeFile(corruptPath, Buffer.from("not-a-valid-zstd-frame"));
+
+  const ingester = new TokenLogIngester({ roots });
+  const first = await ingester.scanStep();
+  assert.equal(first.backfill.status, "complete");
+  assert.equal(first.backfill.files, 2);
+  assert.equal(first.backfill.filesDone, 2);
+  assert.equal(first.calls.length, 1);
+  assert.equal(first.calls[0]?.sessionId, uuid);
+  assert.equal(first.calls[0]?.model, "gpt-6.2-sol");
+  assert.equal(first.calls[0]?.cwd, "/repo");
+  assert.equal(first.calls[0]?.start, at + 100);
+  assert.equal(first.calls[0]?.at, at + 1_000);
+  assert.equal(first.calls[0]?.input, 50);
+  assert.equal(first.calls[0]?.cacheRead, 30);
+  assert.equal(first.calls[0]?.output, 25);
+  assert.ok(first.roots.find((r) => r.archived)?.error);
+
+  // Subsequent scan should not re-read either the completed archive or the corrupt archive.
+  const second = await ingester.scanStep();
+  assert.equal(second.calls.length, 0);
+  assert.equal(second.backfill.status, "complete");
+
+  // Live tailer must ignore compressed .jsonl.zst archives.
+  const liveCalls: number[] = [];
+  const tailer = new NativeLogTailer({
+    roots: [{ source: "codex", path: join(home, "sessions") }],
+    onCall: () => liveCalls.push(1),
+    now: () => Date.now(),
+  });
+  assert.equal(await tailer.poll(true), false);
+  assert.equal(liveCalls.length, 0);
+});
+
+test("Antigravity ingester preserves cache_read_tokens through line projection", async (t) => {
+  const home = await fixture(t);
+  const path = join(home, "brain");
+  const file = join(path, "conv-1", ".system_generated/logs/transcript.jsonl");
+  await log(file, lines({
+    type: "PLANNER_RESPONSE",
+    status: "DONE",
+    created_at: time(0),
+    step_index: 3,
+    model: "gemini-4-neon-high",
+    input_tokens: 1200,
+    cache_read_tokens: 85000,
+    output_tokens: 450,
+    content: "PRIVATE_TEXT",
+  }));
+  const ingester = new TokenLogIngester({ roots: [{ source: "antigravity", path, archived: false }] });
+  const res = await ingester.scanStep();
+  assert.equal(res.calls.length, 1);
+  assert.equal(res.calls[0]?.input, 1200);
+  assert.equal(res.calls[0]?.cacheRead, 85000);
+  assert.equal(res.calls[0]?.output, 450);
+});
+
+test("Codex pairs token_usage_record and token_count even when cumulative baselines diverge and deduplicates repeats", () => {
+  const initial = createTokenParserState("codex", "/rollout-guardian.jsonl");
+  const start = parseCodexHistoryLine(row(codex("event_msg", 100, { type: "task_started" })), initial).state;
+  const rec = parseCodexHistoryLine(row(codex("token_usage_record", 150, {
+    usage,
+    thread_token_usage: { ...usage, input_tokens: 2_920_868, total_tokens: 2_925_664 },
+    response_id: "resp-guardian-1",
+  })), start);
+  assert.ok(rec.call);
+  const countDifferentBaseline = codex("event_msg", 1_000, {
+    type: "token_count",
+    info: {
+      last_token_usage: usage,
+      total_token_usage: { ...usage, input_tokens: 2_399_065, total_tokens: 2_401_826 },
+    },
+  });
+  const paired = parseCodexHistoryLine(row(countDifferentBaseline), rec.state);
+  assert.equal(paired.previous?.key, rec.call?.key);
+  assert.equal(paired.call?.key, rec.call?.key);
+  assert.equal(paired.call?.at, at + 1_000);
+  // Repeated token_count with the same divergent total_token_usage must not emit a duplicate call.
+  const repeat = parseCodexHistoryLine(row(countDifferentBaseline), paired.state);
+  assert.equal(repeat.call, undefined);
+});
+
+test("OpenCode ingests SQLite message tokens with reasoning merged into output and session metadata", async (t) => {
+  const home = await fixture(t);
+  const dbPath = join(home, "opencode.db");
+  const db = new DatabaseSync(dbPath);
+  db.exec(`
+    CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT, parent_id TEXT);
+    CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT);
+  `);
+  db.prepare("INSERT INTO session VALUES (?, ?, ?)").run("ses-1", "/work/app", null);
+  db.prepare("INSERT INTO session VALUES (?, ?, ?)").run("ses-sub", "/work/app", "ses-1");
+  db.prepare("INSERT INTO message VALUES (?, ?, ?, ?, ?)").run(
+    "msg-1",
+    "ses-1",
+    at,
+    at + 5_000,
+    JSON.stringify({
+      role: "assistant",
+      modelID: "gemini-3.7-flash-high",
+      time: { created: at, completed: at + 5_000 },
+      tokens: { input: 15_000, output: 110, reasoning: 349, cache: { read: 4_000, write: 200 } },
+    }),
+  );
+  db.prepare("INSERT INTO message VALUES (?, ?, ?, ?, ?)").run(
+    "msg-2",
+    "ses-sub",
+    at + 6_000,
+    at + 7_000,
+    JSON.stringify({
+      role: "assistant",
+      modelID: "gpt-5",
+      time: { created: at + 6_000, completed: at + 7_000 },
+      tokens: { input: 500, output: 80, reasoning: 0, cache: { read: 0, write: 0 } },
+    }),
+  );
+  db.close();
+
+  const ingester = new TokenLogIngester({ roots: [{ source: "opencode", path: home, archived: false }] });
+  const res = await ingester.scanStep();
+  assert.equal(res.backfill.status, "complete");
+  assert.equal(res.roots[0]?.files, 1);
+  assert.equal(res.calls.length, 2);
+  const main = res.calls.find((c) => c.sessionId === "ses-1");
+  assert.equal(main?.source, "opencode");
+  assert.equal(main?.input, 15_000);
+  assert.equal(main?.cacheRead, 4_000);
+  assert.equal(main?.cacheWrite, 200);
+  assert.equal(main?.output, 459);
+  assert.equal(main?.reasoning, 349);
+  assert.equal(main?.start, at);
+  assert.equal(main?.at, at + 5_000);
+  assert.equal(main?.cwd, "/work/app");
+  const sub = res.calls.find((c) => c.sessionId === "ses-sub");
+  assert.equal(sub?.parentSessionId, "ses-1");
+  assert.equal(sub?.isSubagent, true);
+  assert.equal((await ingester.scanStep()).calls.length, 0);
+});
+
+test("Codex guardian rollouts extract top-level parent_thread_id through line projection", async (t) => {
+  const root = await fixture(t);
+  const dayDir = join(root, "2026", "12", "08");
+  await mkdir(dayDir, { recursive: true });
+  const parentId = "01a24717-2525-72f0-84f3-01ed9ed8eb86";
+  const childId = "01a2472d-ce6e-78f2-b100-158584794f82";
+  const file = join(dayDir, `rollout-2026-12-08T01-08-34-${childId}.jsonl`);
+  await writeFile(file, [
+    JSON.stringify({
+      timestamp: "2026-12-08T01:08:34.000Z",
+      type: "session_meta",
+      payload: {
+        id: childId,
+        session_id: parentId,
+        parent_thread_id: parentId,
+        cwd: "/work/repo",
+        source: { subagent: { other: "guardian" } },
+        base_instructions: { text: "X".repeat(8_000) },
+      },
+    }),
+    JSON.stringify({
+      timestamp: "2026-12-08T01:08:35.000Z",
+      type: "turn_context",
+      payload: { model: "codex-auto-review", effort: "low" },
+    }),
+    JSON.stringify({
+      timestamp: "2026-12-08T01:08:37.000Z",
+      type: "event_msg",
+      payload: {
+        type: "token_count",
+        info: {
+          last_token_usage: { input_tokens: 1_200, cached_input_tokens: 200, output_tokens: 150 },
+          total_token_usage: { input_tokens: 1_200, cached_input_tokens: 200, output_tokens: 150, total_tokens: 1_350 },
+        },
+      },
+    }),
+  ].join("\n") + "\n");
+
+  const ingester = new TokenLogIngester({ roots: [{ source: "codex", path: root, archived: false }] });
+  const res = await ingester.scanStep();
+  assert.equal(res.calls.length, 1);
+  assert.equal(res.calls[0]?.sessionId, childId);
+  assert.equal(res.calls[0]?.parentSessionId, parentId);
+  assert.equal(res.calls[0]?.isSubagent, true);
+  assert.equal(res.calls[0]?.effort, "low");
+});
+
+test("Antigravity subagent transcripts extract step-0 sender parent UUID without retaining prompt text", async (t) => {
+  const root = await fixture(t);
+  const parentId = "87140b7b-67fb-40ac-aaa9-24d5bd61d3c3";
+  const childId = "ad53c947-e474-438d-8890-722b865261af";
+  const logDir = join(root, childId, ".system_generated", "logs");
+  await mkdir(logDir, { recursive: true });
+  const secretPrompt = "SECRET_PROMPT_MUST_NOT_LEAK_INTO_CURSOR";
+  const file = join(logDir, "transcript.jsonl");
+  await writeFile(file, [
+    JSON.stringify({
+      step_index: 0,
+      source: "SYSTEM",
+      type: "SYSTEM_MESSAGE",
+      status: "DONE",
+      created_at: "2026-12-08T10:46:39Z",
+      content: `[Message] timestamp=2026-12-08T10:46:39Z sender=${parentId} priority=HIGH ${secretPrompt}`,
+    }),
+    JSON.stringify({
+      step_index: 1,
+      type: "PLANNER_RESPONSE",
+      status: "DONE",
+      created_at: "2026-12-08T10:46:45Z",
+      model: "gemini-4-neon-high",
+      input_tokens: 4_000,
+      cache_read_tokens: 1_500,
+      output_tokens: 320,
+    }),
+  ].join("\n") + "\n");
+
+  const ingester = new TokenLogIngester({ roots: [{ source: "antigravity", path: root, archived: false }] });
+  const res = await ingester.scanStep();
+  assert.equal(res.calls.length, 1);
+  assert.equal(res.calls[0]?.sessionId, childId);
+  assert.equal(res.calls[0]?.parentSessionId, parentId);
+  assert.equal(res.calls[0]?.isSubagent, true);
+  assert.equal(JSON.stringify(ingester.exportState()).includes(secretPrompt), false);
+});

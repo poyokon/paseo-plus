@@ -1,0 +1,235 @@
+import type { RpcOutput } from "@getpaseo/plugin";
+import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
+import {
+  dismissNextPromptRpc,
+  nextPromptSettings,
+  nextPromptSubscription,
+  refreshNextPromptRpc,
+} from "../../shared/next-prompt";
+import type { AgentSuggestionState, NextPromptEvent } from "../../shared/next-prompt";
+import { hasActiveChildAgent, PredictionError, predictNextPrompts, readRecentConversation, redactSecrets, withAbort } from "./predictor";
+import { SuggestionStore } from "./store";
+
+type RefreshResult = RpcOutput<typeof refreshNextPromptRpc>;
+type AutomaticPrediction = { source: "hook" | "rpc"; turnId: string | null };
+type PredictionTarget = {
+  agentId: string;
+  workspaceId?: string | null;
+  automatic?: AutomaticPrediction;
+};
+
+const EXCLUDED_LABELS = [
+  "paseo.parent-agent-id",
+  "paseo.parent-server-id",
+  "paseo-team-manager.role",
+  "paseo.schedule-id",
+  "paseo.schedule-run",
+  "observatory.role",
+];
+const AUTO_DEBOUNCE_MS = 1_500;
+const CANCELED = { ok: false, error: null } satisfies RefreshResult;
+type SkipReason = "settings-invalid" | "settings-disabled" | "no-recent" | "agent-ineligible" | "agent-busy"
+  | "excluded-label" | "background-work" | "active-child" | "no-assistant-reply" | "canceled" | "preflight-error";
+
+function trace(fields: Record<string, string | number | boolean | null | undefined>): void {
+  console.info("[next-prompt]", JSON.stringify(fields));
+}
+
+function shortId(id: string | null | undefined): string | null {
+  return id?.slice(0, 8) ?? null;
+}
+
+function modelForLog(model: string, apiKey: string): string {
+  const key = apiKey.trim();
+  if ((key && model.includes(key)) || !/^[\w][\w.:/-]*$/.test(model) || redactSecrets(model) !== model) return "[redacted]";
+  return model;
+}
+
+export function registerNextPrompt(server: PluginServerContext) {
+  const settings = server.registerSettings(nextPromptSettings);
+  const pending = new Map<string, {
+    automatic?: AutomaticPrediction;
+    controller: AbortController;
+    result: Promise<RefreshResult>;
+  }>();
+  const automaticTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  const stopSubscriptions = new Set<() => void>();
+  let disposed = false;
+
+  function cancelAutomaticTimer(agentId: string) {
+    const timer = automaticTimers.get(agentId);
+    if (timer === undefined) return;
+    clearTimeout(timer);
+    automaticTimers.delete(agentId);
+  }
+
+  const store = new SuggestionStore((agentId) => {
+    cancelAutomaticTimer(agentId);
+    const job = pending.get(agentId);
+    pending.delete(agentId);
+    job?.controller.abort();
+  });
+
+  async function run(
+    { agentId, workspaceId, automatic }: PredictionTarget, { paseo }: PluginHandlerContext, signal: AbortSignal,
+  ): Promise<RefreshResult> {
+    let eligible = !automatic;
+    const agent = shortId(agentId);
+    const source = automatic?.source ?? "manual";
+    const skip = (reason: SkipReason) => {
+      trace({ event: "skip", agent, source, reason });
+      return CANCELED;
+    };
+    const publish = (
+      status: AgentSuggestionState["status"], suggestions: AgentSuggestionState["suggestions"] = [], error: string | null = null,
+    ) => store.upsert({ agentId, workspaceId: workspaceId ?? null, status, suggestions, error, updatedAt: new Date().toISOString() });
+
+    try {
+      signal.throwIfAborted();
+      const state = await withAbort(settings.read(), signal);
+      signal.throwIfAborted();
+      if (state.status !== "ready") {
+        if (automatic) return skip("settings-invalid");
+        throw new PredictionError("Next Prompt settings are invalid.");
+      }
+      if (automatic && (!state.values.enabled || !state.values.autoPredictOnTurnEnd)) return skip("settings-disabled");
+
+      const recent = await readRecentConversation(paseo, agentId, signal, automatic?.turnId ?? undefined);
+      signal.throwIfAborted();
+      if (!recent) return skip("no-recent");
+
+      const snapshot = recent.agent;
+      if (automatic) {
+        if (!snapshot || snapshot.archivedAt || snapshot.status === "closed" || snapshot.background || snapshot.internal) {
+          return skip("agent-ineligible");
+        }
+        if (snapshot.status === "running" || snapshot.status === "initializing" || snapshot.activeTurn) return skip("agent-busy");
+        if (EXCLUDED_LABELS.some((label) => Object.hasOwn(snapshot.labels, label))) return skip("excluded-label");
+        if ((snapshot.backgroundWork?.count ?? 0) > 0) return skip("background-work");
+        if (await hasActiveChildAgent(paseo, agentId, signal)) return skip("active-child");
+        signal.throwIfAborted();
+        if (!recent.latestTurnHasAssistant) return skip("no-assistant-reply");
+      }
+
+      if (workspaceId === undefined) workspaceId = snapshot?.workspaceId ?? null;
+      if (automatic?.source === "hook" && state.values.onlyPredictFocusedAgent) {
+        trace({ event: "eligible", agent, turnId: shortId(automatic.turnId), subscribers: store.subscriberCount });
+        store.notify({ kind: "eligible", agentId, workspaceId: workspaceId ?? null, turnId: automatic.turnId ?? null });
+        return CANCELED;
+      }
+
+      eligible = true;
+      publish("loading");
+      trace({ event: "predict.start", agent, backend: state.values.backend, model: modelForLog(state.values.model, state.values.apiKey) });
+      const started = performance.now();
+      const suggestions = await predictNextPrompts(recent.messages, state.values, signal);
+      signal.throwIfAborted();
+      trace({ event: "predict.ready", agent, count: suggestions.length, ms: Math.round(performance.now() - started) });
+      publish("ready", suggestions);
+      return { ok: true, error: null };
+    } catch (failure) {
+      if (signal.aborted) return skip("canceled");
+      const error = failure instanceof PredictionError ? failure.message : "Could not generate next prompt suggestions.";
+      console.warn("[Next Prompt] Prediction failed", JSON.stringify({ agent, error }));
+      if (!eligible) return skip("preflight-error");
+      publish("error", [], error);
+      return { ok: false, error };
+    }
+  }
+
+  function refresh(target: PredictionTarget, context: PluginHandlerContext): Promise<RefreshResult> {
+    if (disposed) return Promise.resolve(CANCELED);
+    if (!target.automatic) cancelAutomaticTimer(target.agentId);
+    const existing = pending.get(target.agentId);
+    if (existing) {
+      if (target.automatic?.source === "hook") return existing.result;
+      if (target.automatic) {
+        if (existing.automatic?.source === "rpc" && existing.automatic.turnId === target.automatic.turnId) {
+          return existing.result;
+        }
+        return existing.result.then(() => existing.controller.signal.aborted ? CANCELED : refresh(target, context));
+      }
+      return existing.result.then((result) => result === CANCELED && !existing.controller.signal.aborted
+        ? refresh(target, context)
+        : result);
+    }
+
+    const controller = new AbortController();
+    const result = Promise.resolve().then(() => run(target, context, controller.signal)).finally(() => {
+      if (pending.get(target.agentId)?.controller === controller) pending.delete(target.agentId);
+    });
+    pending.set(target.agentId, { automatic: target.automatic, controller, result });
+    return result;
+  }
+
+  server.handle(nextPromptSubscription, (_input, { push, signal }) => {
+    if (signal.aborted || disposed) return;
+    let stopped = false;
+    let queue = Promise.resolve();
+    const send = (event: NextPromptEvent) => {
+      queue = queue.then(async () => {
+        if (!stopped && !signal.aborted && !disposed) await push(event);
+      }).catch(stop);
+    };
+    const unsubscribe = store.subscribe(send);
+    function stop() {
+      if (stopped) return;
+      stopped = true;
+      unsubscribe();
+      stopSubscriptions.delete(stop);
+      signal.removeEventListener("abort", stop);
+      trace({ event: "subscription.close", subscribers: store.subscriberCount });
+    }
+    stopSubscriptions.add(stop);
+    signal.addEventListener("abort", stop, { once: true });
+    trace({ event: "subscription.open", subscribers: store.subscriberCount });
+    send({ kind: "snapshot", items: store.snapshot() });
+  });
+
+  server.handle(refreshNextPromptRpc, ({ agentId, workspaceId, auto, turnId }, context) => {
+    trace({ event: "rpc.refresh", agent: shortId(agentId), auto: Boolean(auto), turnId: shortId(turnId) });
+    return refresh({
+      agentId,
+      workspaceId,
+      automatic: auto === true ? { source: "rpc", turnId: turnId ?? null } : undefined,
+    }, context);
+  });
+  server.handle(dismissNextPromptRpc, ({ agentId }) => {
+    store.remove(agentId);
+    return { ok: true };
+  });
+
+  const removeHooks = [
+    server.addHook("agent.turn.before", async ({ agent }) => { store.remove(agent.id); }),
+    server.addHook("agent.turn.after", async ({ agent, turnId, outcome }, context) => {
+      let skipped: string | undefined;
+      if (disposed) skipped = "disposed";
+      else if (outcome.kind !== "completed") skipped = "outcome-not-completed";
+      else if (agent.background || agent.parentAgentId) skipped = "agent-ineligible";
+      trace({ event: "turn.after", agent: shortId(agent.id), outcome: outcome.kind, turnId: shortId(turnId), skipped });
+      if (skipped) return;
+      cancelAutomaticTimer(agent.id);
+      automaticTimers.set(agent.id, setTimeout(() => {
+        automaticTimers.delete(agent.id);
+        void refresh({
+          agentId: agent.id, workspaceId: agent.workspaceId, automatic: { source: "hook", turnId },
+        }, context).catch(() => {});
+      }, AUTO_DEBOUNCE_MS));
+    }),
+    server.addHook("agent.archive.after", async ({ agent }) => { store.remove(agent.id); }),
+    server.addHook("agent.close.after", async ({ agent }) => { store.remove(agent.id); }),
+  ];
+
+  return async () => {
+    disposed = true;
+    for (const removeHook of removeHooks) removeHook();
+    for (const timer of automaticTimers.values()) clearTimeout(timer);
+    automaticTimers.clear();
+    const jobs = [...pending.values()];
+    pending.clear();
+    for (const stop of stopSubscriptions) stop();
+    store.dispose();
+    for (const { controller } of jobs) controller.abort();
+    await Promise.allSettled(jobs.map(({ result }) => result));
+  };
+}

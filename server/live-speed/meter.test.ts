@@ -1,0 +1,740 @@
+import assert from "node:assert/strict";
+import { registerHooks } from "node:module";
+import test from "node:test";
+
+const sourceDir = new URL("../../", import.meta.url).href;
+const loader = registerHooks({
+  resolve(specifier, context, next) {
+    if (
+      context.parentURL?.startsWith(sourceDir) &&
+      !context.parentURL.includes("/node_modules/") &&
+      specifier.startsWith(".") &&
+      !specifier.endsWith(".ts")
+    ) {
+      return next(specifier + ".ts", context);
+    }
+    return next(specifier, context);
+  },
+});
+
+const [bucketsMod, nativeMod, turnSpeedMod, ledgerMod, sharedMod] = await Promise.all([
+  import("./buckets"),
+  import("./native-logs"),
+  import("./turn-speed-meter"),
+  import("./ledger"),
+  import("../../shared/live-speed"),
+]);
+
+test.after(() => {
+  loader.deregister();
+});
+
+test("buckets portion and spreadIntoBuckets conserve integer tokens (Observatory semantics)", () => {
+  const start = Date.parse("2026-12-06T12:00:00.000Z");
+  const call = { start, at: start + 120_000, output: 1200 };
+
+  // Observatory regression case: 1200 tok over 120s overlapping trailing 60s by 30s -> 300 / 60 = 5 tok/s
+  const now = start + 150_000;
+  assert.equal(bucketsMod.portion(call, now - 60_000, now), 300);
+  assert.equal(bucketsMod.portion(call, now - 120_000, now), 900);
+
+  let sum = 0;
+  bucketsMod.spreadIntoBuckets(call, start, 18, (_idx, share) => {
+    sum += share;
+  });
+  assert.equal(sum, 1200);
+  assert.equal(bucketsMod.validStart(start, start + 50), null);
+  assert.equal(bucketsMod.validStart(start, start + 20 * 60_000), null);
+  assert.equal(bucketsMod.validStart(start, start + 5_000), start);
+});
+
+test("native-logs parses Codex paired token_usage_record + token_count and Pi assistant calls accurately", () => {
+  const codexCalls: Array<{ key: string; output: number; start: number | null; at: number; parent: string | null }> = [];
+  const codexState = {
+    sessionId: "s1",
+    parentSessionId: null,
+    cwd: "",
+    model: null,
+    inputAt: null,
+    lastTotal: null,
+    pendingRecord: false,
+    open: null,
+    openInputAt: null,
+  };
+
+  const lines = [
+    JSON.stringify({
+      timestamp: "2026-12-06T12:00:00.000Z",
+      type: "session_meta",
+      payload: {
+        id: "child-thread-1",
+        cwd: "/tmp/proj",
+        source: { subagent: { thread_spawn: { parent_thread_id: "parent-thread-0" } } },
+      },
+    }),
+    JSON.stringify({
+      timestamp: "2026-12-06T12:00:00.100Z",
+      type: "turn_context",
+      payload: { model: "gpt-6.2-sol" },
+    }),
+    JSON.stringify({
+      timestamp: "2026-12-06T12:00:01.000Z",
+      type: "event_msg",
+      payload: { type: "user_message" },
+    }),
+    JSON.stringify({
+      timestamp: "2026-12-06T12:00:10.000Z",
+      type: "token_usage_record",
+      payload: {
+        response_id: "resp_1",
+        thread_id: "child-thread-1",
+        usage: { input_tokens: 1000, cached_input_tokens: 800, output_tokens: 588, reasoning_output_tokens: 200 },
+        thread_token_usage: { input_tokens: 1000, cached_input_tokens: 800, output_tokens: 588, reasoning_output_tokens: 200, total_tokens: 1588 },
+      },
+    }),
+    // Tool result arrives before paired token_count; must become start for call #2, NOT overwrite call #1's start.
+    JSON.stringify({
+      timestamp: "2026-12-06T12:00:11.000Z",
+      type: "response_item",
+      payload: { type: "function_call_output" },
+    }),
+    JSON.stringify({
+      timestamp: "2026-12-06T12:00:10.500Z",
+      type: "event_msg",
+      payload: {
+        type: "token_count",
+        info: {
+          last_token_usage: { input_tokens: 1000, cached_input_tokens: 800, output_tokens: 588, reasoning_output_tokens: 200 },
+          total_token_usage: { input_tokens: 1000, cached_input_tokens: 800, output_tokens: 588, reasoning_output_tokens: 200, total_tokens: 1588 },
+        },
+      },
+    }),
+    // Call #2: 638 output tokens (must be counted as full 638, NEVER subtracted as 638 - 588 = 50!)
+    JSON.stringify({
+      timestamp: "2026-12-06T12:00:25.000Z",
+      type: "token_usage_record",
+      payload: {
+        response_id: "resp_2",
+        thread_id: "child-thread-1",
+        usage: { input_tokens: 1200, cached_input_tokens: 900, output_tokens: 638, reasoning_output_tokens: 150 },
+        thread_token_usage: { input_tokens: 2200, cached_input_tokens: 1700, output_tokens: 1226, reasoning_output_tokens: 350, total_tokens: 3426 },
+      },
+    }),
+  ];
+
+  for (const line of lines) {
+    nativeMod.parseCodexLine(line, codexState, (call) => {
+      codexCalls.push({
+        key: call.key,
+        output: call.output,
+        start: call.start,
+        at: call.at,
+        parent: call.parentSessionId,
+      });
+    });
+  }
+
+  // Call 1 initial, Call 1 paired refinement (same key), Call 2
+  assert.equal(codexCalls.length, 3);
+  assert.equal(codexCalls[0]!.key, codexCalls[1]!.key);
+  assert.equal(codexCalls[1]!.at, Date.parse("2026-12-06T12:00:10.500Z"));
+  assert.equal(codexCalls[1]!.start, Date.parse("2026-12-06T12:00:01.000Z"));
+  assert.equal(codexCalls[2]!.output, 638);
+  assert.equal(codexCalls[2]!.start, Date.parse("2026-12-06T12:00:11.000Z"));
+  assert.equal(codexCalls[2]!.parent, "parent-thread-0");
+
+  // Pi parser check
+  const piCalls: Array<{ output: number; start: number | null; at: number; model: string | null }> = [];
+  const piState = {
+    sessionId: "pi-1",
+    parentSessionId: null,
+    cwd: "",
+    model: null,
+    inputAt: null,
+    lastTotal: null,
+    pendingRecord: false,
+    open: null,
+    openInputAt: null,
+  };
+  const piStart = Date.parse("2026-12-06T12:01:00.000Z");
+  nativeMod.parsePiLine(
+    JSON.stringify({
+      type: "message",
+      id: "entry-1",
+      timestamp: "2026-12-06T12:01:10.000Z",
+      message: {
+        role: "assistant",
+        timestamp: piStart,
+        responseModel: "gemini-3.8-flash-high",
+        responseId: "pi-resp-1",
+        usage: { input: 500, cacheRead: 200, cacheWrite: 0, output: 620, reasoning: 100 },
+      },
+    }),
+    "pi",
+    piState,
+    (call) => piCalls.push({ output: call.output, start: call.start, at: call.at, model: call.model }),
+  );
+  assert.equal(piCalls.length, 1);
+  assert.equal(piCalls[0]!.output, 620);
+  assert.equal(piCalls[0]!.start, piStart);
+  assert.equal(piCalls[0]!.at, piStart + 10_000);
+  assert.equal(piCalls[0]!.model, "gemini-3.8-flash-high");
+});
+
+test("turn-speed state machine protects turnId race, subtracts overlapping waits, and calibrates once per step", () => {
+  let clock = Date.parse("2026-12-06T12:10:00.000Z");
+  const calibrations: Array<{ model: string; value: number }> = [];
+  const tracker = new turnSpeedMod.AgentTurnTracker(
+    { agentId: "agy-1", provider: "antigravity", model: "gemini-4-neon", title: "Agy" },
+    {
+      charsPerToken: () => 3.6,
+      learnedCharsPerToken: () => calibrations.at(-1)?.value,
+      onCalibration: (model, value) => calibrations.push({ model, value }),
+      now: () => clock,
+    },
+  );
+
+  // Seed idle baseline from previous turn (500 out)
+  tracker.dispatch({ t: "usage", at: clock, usage: { output: 500, input: 1000 } });
+
+  // Turn 1 starts
+  clock += 1_000;
+  tracker.dispatch({ t: "turn_started", at: clock, turnId: "turn-1" });
+  clock += 1_000;
+  tracker.dispatch({ t: "text", at: clock, key: "m1", text: "a".repeat(300), kind: "visible" });
+  clock += 1_000;
+  tracker.dispatch({ t: "text", at: clock, key: "m1", text: "a".repeat(600), kind: "visible" });
+
+  // Overlapping tool wait [3s..8s] and user wait [5s..10s] -> union is 7s, NOT 5s + 5s = 10s!
+  clock += 1_000; // +3s
+  tracker.dispatch({ t: "tool_started", at: clock });
+  clock += 2_000; // +5s
+  tracker.dispatch({ t: "user_wait_started", at: clock });
+  clock += 3_000; // +8s
+  tracker.dispatch({ t: "tool_ended", at: clock });
+  clock += 2_000; // +10s
+  tracker.dispatch({ t: "user_wait_ended", at: clock });
+
+  // Step closes at +12s with cumulative 700 (delta = 200 over net decode 4s = 50 tok/s)
+  clock += 2_000; // +12s
+  tracker.dispatch({ t: "usage", at: clock, usage: { output: 700, input: 1400 } });
+  assert.equal(tracker.state.steps.length, 1);
+  assert.equal(tracker.state.steps[0]!.outTokens, 200);
+  assert.equal(tracker.state.steps[0]!.decodeMs, 4_000);
+  assert.equal(calibrations.length, 1);
+
+  // Subsequent wait/text events must NOT re-trigger calibration for the same closed step
+  clock += 500;
+  tracker.dispatch({ t: "tool_started", at: clock });
+  assert.equal(calibrations.length, 1);
+
+  // Turn 2 starts immediately (2ms later) while Turn 1's late turn_ended arrives afterwards
+  clock += 100;
+  tracker.dispatch({ t: "turn_started", at: clock, turnId: "turn-2" });
+  tracker.dispatch({ t: "turn_ended", at: clock + 5, kind: "completed", turnId: "turn-1" });
+  assert.equal(tracker.state.phase, "running", "stale turn-1 end must NEVER close turn-2");
+  assert.equal(tracker.state.turnId, "turn-2");
+});
+
+test("unified ledger combines Codex native calls and agy live tracker into separated snapshot metrics", () => {
+  const base = Date.parse("2026-12-06T12:20:00.000Z");
+  const ledger = new ledgerMod.UnifiedSpeedLedger(base);
+  ledger.updateDirectory({
+    agentId: "codex-agent-1",
+    sessionId: "codex-sess-1",
+    workspaceId: "ws-1",
+    provider: "codex",
+    model: "gpt-6.2-sol",
+    title: "Codex Worker",
+    status: "idle",
+  });
+
+  // Insert Codex call + paired correction (must not double-count in today)
+  ledger.upsertCall(
+    {
+      key: "native:codex:k1",
+      provider: "codex",
+      source: "native-log",
+      sessionId: "codex-sess-1",
+      parentSessionId: null,
+      agentId: null,
+      model: "gpt-6.2-sol",
+      start: base - 20_000,
+      at: base - 10_000,
+      input: 400,
+      cacheRead: 1600,
+      cacheWrite: 0,
+      output: 600,
+    },
+    base,
+  );
+  ledger.upsertCall(
+    {
+      key: "native:codex:k1",
+      provider: "codex",
+      source: "native-log",
+      sessionId: "codex-sess-1",
+      parentSessionId: null,
+      agentId: null,
+      model: "gpt-6.2-sol",
+      start: base - 20_000,
+      at: base - 9_500,
+      input: 400,
+      cacheRead: 1600,
+      cacheWrite: 0,
+      output: 600,
+    },
+    base,
+  );
+
+  // Active agy live tracker streaming at ~80 tok/s
+  let clock = base - 2_000;
+  const agy = new turnSpeedMod.AgentTurnTracker(
+    { agentId: "agy-agent-1", provider: "antigravity", model: "gemini-4-neon", title: "Agy Main" },
+    {
+      charsPerToken: () => 3.6,
+      learnedCharsPerToken: () => undefined,
+      onCalibration: () => {},
+      now: () => clock,
+    },
+  );
+  agy.dispatch({ t: "turn_started", at: clock, turnId: "a1" });
+  clock += 500;
+  agy.dispatch({ t: "text", at: clock, key: "m1", text: "x".repeat(144), kind: "visible" });
+  clock += 500;
+  agy.dispatch({ t: "text", at: clock, key: "m1", text: "x".repeat(288), kind: "visible" });
+  clock += 500;
+  agy.dispatch({ t: "text", at: clock, key: "m1", text: "x".repeat(432), kind: "visible" });
+
+  const snap = ledger.buildSnapshot(base, 30, [agy]);
+  assert.equal(snap.now.inputPerMin, 2000);
+  assert.equal(snap.now.callsPerMin, 1);
+  assert.equal(snap.providers.length, 2);
+  const codexProvider = snap.providers.find((p) => p.provider === "codex");
+  assert.equal(codexProvider?.outputWindow, 600);
+  assert.equal(codexProvider?.callsWindow, 1);
+  assert.equal(codexProvider?.inputPerMin, 2000);
+  assert.equal(codexProvider?.callsPerMin, 1);
+  assert.ok(snap.now.throughput60s > 10, `expected >10 tok/s 60s throughput, got ${snap.now.throughput60s}`);
+  assert.ok(snap.now.liveTokPerSec >= 60 && snap.now.liveTokPerSec <= 100, `expected ~80 live tok/s, got ${snap.now.liveTokPerSec}`);
+
+  const agyRow = snap.agents.find((a) => a.provider === "antigravity");
+  const codexRow = snap.agents.find((a) => a.provider === "codex");
+  assert.ok(agyRow && agyRow.source === "live-stream" && agyRow.status === "running");
+  assert.ok(codexRow && codexRow.source === "native-log" && codexRow.agentId === "codex-agent-1");
+  assert.equal(codexRow.title, "Codex Worker");
+});
+
+test("untimed live-stream partial remainders never spike 10s buckets, while 22m timed turns spread evenly", () => {
+  const base = Date.parse("2026-12-06T13:30:00.000Z");
+  const ledger = new ledgerMod.UnifiedSpeedLedger(base);
+
+  // 1. Mid-turn partial remainder with start=null (e.g. after plugin reload): 138,615 output tokens
+  ledger.upsertCall(
+    {
+      key: "live:agy-partial:t1:rem",
+      provider: "antigravity",
+      source: "live-stream",
+      sessionId: "agy-partial",
+      parentSessionId: null,
+      agentId: "agy-partial",
+      model: "gemini-4-neon",
+      start: null,
+      at: base - 20_000,
+      input: 100_000,
+      cacheRead: 500_000,
+      cacheWrite: 0,
+      output: 138_615,
+    },
+    base,
+  );
+
+  // 2. Complete 22-minute long agy turn (1,320s, 132,000 output -> 100 tok/s average)
+  ledger.upsertCall(
+    {
+      key: "live:agy-long:t2:rem",
+      provider: "antigravity",
+      source: "live-stream",
+      sessionId: "agy-long",
+      parentSessionId: null,
+      agentId: "agy-long",
+      model: "gemini-4-neon",
+      start: base - 1_330_000,
+      at: base - 10_000,
+      input: 80_000,
+      cacheRead: 400_000,
+      cacheWrite: 0,
+      output: 132_000,
+    },
+    base,
+  );
+
+  const snap = ledger.buildSnapshot(base, 30, []);
+  // Both count in window totals
+  assert.equal(snap.providers[0]?.outputWindow, 138_615 + 132_000);
+  // Peak 10s bucket must be ~100 tok/s (from the 22m turn), NEVER 13,861 tok/s from the untimed partial!
+  assert.ok(snap.peak !== null);
+  assert.ok(
+    snap.peak.outputPerSec >= 95 && snap.peak.outputPerSec <= 110,
+    `expected ~100 tok/s peak, got ${snap.peak.outputPerSec}`,
+  );
+  // 60s throughput must also exclude the untimed partial spike
+  assert.ok(
+    snap.now.throughput60s >= 75 && snap.now.throughput60s <= 110,
+    `expected ~83 tok/s 60s throughput, got ${snap.now.throughput60s}`,
+  );
+  // Both calls completed within the trailing 60s so both contribute to context read & calls/min
+  assert.equal(snap.now.inputPerMin, 100_000 + 500_000 + 80_000 + 400_000);
+  assert.equal(snap.now.callsPerMin, 2);
+  sharedMod.LiveSpeedSnapshotSchema.parse(snap);
+});
+
+test("inputPerMin counts fresh input + cacheRead + cacheWrite in trailing 60s only", () => {
+  const base = Date.parse("2026-12-06T14:00:00.000Z");
+  const ledger = new ledgerMod.UnifiedSpeedLedger(base);
+
+  // Older than 60s: must not enter now.inputPerMin or now.callsPerMin
+  ledger.upsertCall(
+    {
+      key: "old-call",
+      provider: "codex",
+      source: "native-log",
+      sessionId: "s-old",
+      parentSessionId: null,
+      agentId: null,
+      model: "gpt-6.2-sol",
+      start: base - 75_000,
+      at: base - 65_000,
+      input: 1_000,
+      cacheRead: 9_000,
+      cacheWrite: 500,
+      output: 300,
+    },
+    base,
+  );
+
+  // Within trailing 60s: input + cacheRead + cacheWrite = 2_600
+  ledger.upsertCall(
+    {
+      key: "recent-call",
+      provider: "codex",
+      source: "native-log",
+      sessionId: "s-recent",
+      parentSessionId: null,
+      agentId: null,
+      model: "gpt-6.2-sol",
+      start: base - 25_000,
+      at: base - 15_000,
+      input: 300,
+      cacheRead: 2_000,
+      cacheWrite: 300,
+      output: 600,
+    },
+    base,
+  );
+
+  const snap = sharedMod.LiveSpeedSnapshotSchema.parse(ledger.buildSnapshot(base, 30, []));
+  assert.equal(snap.now.inputPerMin, 2_600);
+  assert.equal(snap.now.callsPerMin, 1);
+  assert.equal(snap.providers[0]?.inputPerMin, 2_600);
+  assert.equal(snap.providers[0]?.callsPerMin, 1);
+});
+
+test("liveTokPerSec clears during waits, resets post-wait, and expires after silence", () => {
+  let clock = Date.parse("2026-12-09T10:00:00.000Z");
+  const tracker = new turnSpeedMod.AgentTurnTracker(
+    { agentId: "agy-wait", provider: "antigravity", model: "gemini-4-neon", title: "Wait Test" },
+    {
+      charsPerToken: () => 3.6,
+      learnedCharsPerToken: () => undefined,
+      onCalibration: () => {},
+      now: () => clock,
+    },
+  );
+
+  tracker.dispatch({ t: "turn_started", at: clock, turnId: "t1" });
+  clock += 500;
+  tracker.dispatch({ t: "text", at: clock, key: "m1", text: "a".repeat(180), kind: "visible" });
+  clock += 500;
+  tracker.dispatch({ t: "text", at: clock, key: "m1", text: "a".repeat(360), kind: "visible" });
+  clock += 500;
+  tracker.dispatch({ t: "text", at: clock, key: "m1", text: "a".repeat(540), kind: "visible" });
+
+  const streamingRate = tracker.liveTokPerSec(2, turnSpeedMod.DEFAULT_MAX_TOK_PER_SEC, clock);
+  assert.ok(streamingRate !== null && streamingRate >= 90 && streamingRate <= 110, `expected ~100 tok/s, got ${streamingRate}`);
+
+  // Entering tool wait immediately suppresses liveTokPerSec while preserving decodeTokPerSec
+  clock += 200;
+  tracker.dispatch({ t: "tool_started", at: clock });
+  assert.equal(tracker.liveTokPerSec(2, turnSpeedMod.DEFAULT_MAX_TOK_PER_SEC, clock), null);
+  assert.ok((tracker.summary(clock).decodeTokPerSec ?? 0) > 0);
+
+  // Exiting tool wait does not leak pre-tool speed across the pause
+  clock += 3_000;
+  tracker.dispatch({ t: "tool_ended", at: clock });
+  assert.equal(tracker.liveTokPerSec(2, turnSpeedMod.DEFAULT_MAX_TOK_PER_SEC, clock), null);
+
+  // Post-tool streaming measures fresh speed cleanly
+  clock += 1_000;
+  tracker.dispatch({ t: "text", at: clock, key: "m2", text: "b".repeat(180), kind: "visible" });
+  clock += 500;
+  tracker.dispatch({ t: "text", at: clock, key: "m2", text: "b".repeat(360), kind: "visible" });
+  const resumedRate = tracker.liveTokPerSec(2, turnSpeedMod.DEFAULT_MAX_TOK_PER_SEC, clock);
+  assert.ok(resumedRate !== null && resumedRate >= 90 && resumedRate <= 110, `expected ~100 tok/s after wait, got ${resumedRate}`);
+
+  // Silence beyond 4s expires liveTokPerSec so headline/row fall back cleanly
+  assert.equal(tracker.liveTokPerSec(2, turnSpeedMod.DEFAULT_MAX_TOK_PER_SEC, clock + 4_500), null);
+});
+
+test("resolveHeadlineRate and resolveAgentDisplayRate unify live, decode, and fallback modes", () => {
+  const base = Date.parse("2026-12-09T10:10:00.000Z");
+  const ledger = new ledgerMod.UnifiedSpeedLedger(base);
+
+  // Native-log Codex session: 600 tokens in 10s (decode = 60 tok/s, throughput2m = 5 tok/s)
+  ledger.updateDirectory({
+    agentId: "codex-1",
+    sessionId: "codex-s1",
+    workspaceId: "ws-1",
+    provider: "codex",
+    model: "gpt-6.2-sol",
+    title: "Codex Session",
+    status: "idle",
+  });
+  ledger.upsertCall(
+    {
+      key: "native:codex:c1",
+      provider: "codex",
+      source: "native-log",
+      sessionId: "codex-s1",
+      parentSessionId: null,
+      agentId: null,
+      model: "gpt-6.2-sol",
+      start: base - 15_000,
+      at: base - 5_000,
+      input: 1000,
+      cacheRead: 0,
+      cacheWrite: 0,
+      output: 600,
+    },
+    base,
+  );
+
+  // When all sessions are idle, both headline and idle agent rows return 0 (idle)
+  const snapIdle = ledger.buildSnapshot(base, 30, []);
+  assert.ok(snapIdle.now.throughput60s > 0, "trailing 60s throughput is non-zero after recent call");
+  assert.deepEqual(sharedMod.resolveHeadlineRate(snapIdle), {
+    rate: 0,
+    mode: "idle",
+  });
+  assert.equal(snapIdle.agents.length, 1);
+  assert.equal(snapIdle.agents[0]!.decodeTokPerSec, 60);
+  assert.deepEqual(sharedMod.resolveAgentDisplayRate(snapIdle.agents[0]!, snapIdle.generatedAt), {
+    rate: 0,
+    mode: "idle",
+  });
+
+  // With an active streaming agent, headline switches to liveTokPerSec and streaming row shows live rate
+  let clock = base - 1_500;
+  const agy = new turnSpeedMod.AgentTurnTracker(
+    { agentId: "agy-1", provider: "antigravity", model: "gemini-4-neon", title: "Agy Live" },
+    {
+      charsPerToken: () => 3.6,
+      learnedCharsPerToken: () => undefined,
+      onCalibration: () => {},
+      now: () => clock,
+    },
+  );
+  agy.dispatch({ t: "turn_started", at: clock, turnId: "live-1" });
+  clock += 500;
+  agy.dispatch({ t: "text", at: clock, key: "m1", text: "x".repeat(144), kind: "visible" });
+  clock += 500;
+  agy.dispatch({ t: "text", at: clock, key: "m1", text: "x".repeat(288), kind: "visible" });
+  clock += 500;
+  agy.dispatch({ t: "text", at: clock, key: "m1", text: "x".repeat(432), kind: "visible" });
+
+  const snapLive = ledger.buildSnapshot(base, 30, [agy]);
+  const headlineLive = sharedMod.resolveHeadlineRate(snapLive);
+  assert.equal(headlineLive.mode, "live");
+  assert.equal(headlineLive.rate, snapLive.now.liveTokPerSec);
+  assert.equal(snapLive.agents[0]?.agentId, "agy-1");
+  assert.deepEqual(sharedMod.resolveAgentDisplayRate(snapLive.agents[0]!), {
+    rate: snapLive.agents[0]!.liveTokPerSec,
+    mode: "live",
+  });
+
+  // Once the streaming turn completes, its row immediately drops to 0 (idle)
+  agy.dispatch({ t: "turn_ended", at: base + 500, kind: "completed", turnId: "live-1" });
+  const snapEnded = ledger.buildSnapshot(base + 500, 30, [agy]);
+  const endedAgy = snapEnded.agents.find((a) => a.agentId === "agy-1")!;
+  assert.equal(endedAgy.status, "idle");
+  assert.equal(endedAgy.liveTokPerSec, null);
+  assert.ok((endedAgy.decodeTokPerSec ?? 0) > 0);
+  assert.deepEqual(sharedMod.resolveAgentDisplayRate(endedAgy, snapEnded.generatedAt), {
+    rate: 0,
+    mode: "idle",
+  });
+  assert.equal(sharedMod.resolveHeadlineRate(null).mode, "idle");
+});
+
+test("pi/codex native-log trackers expose liveTokPerSec without double-counting totals or activeAgents", () => {
+  const base = Date.parse("2026-12-09T10:30:00.000Z");
+  const ledger = new ledgerMod.UnifiedSpeedLedger(base);
+  ledger.updateDirectory({
+    agentId: "pi-agent-1",
+    sessionId: "pi-sess-1",
+    workspaceId: "ws-pi",
+    provider: "pi",
+    model: "Qwen4-35B-A3B",
+    title: "Pi Worker",
+    status: "running",
+  });
+  ledger.upsertCall(
+    {
+      key: "native:pi:p1",
+      provider: "pi",
+      source: "native-log",
+      sessionId: "pi-sess-1",
+      parentSessionId: null,
+      agentId: null,
+      model: "Qwen4-35B-A3B",
+      start: base - 15_000,
+      at: base - 5_000,
+      input: 500,
+      cacheRead: 50_000,
+      cacheWrite: 0,
+      output: 2_000,
+    },
+    base,
+  );
+
+  let clock = base - 1_500;
+  const piTracker = new turnSpeedMod.AgentTurnTracker(
+    { agentId: "pi-agent-1", provider: "pi", model: "Qwen4-35B-A3B", title: "Pi Worker", workspaceId: "ws-pi" },
+    {
+      charsPerToken: () => 3.6,
+      learnedCharsPerToken: () => undefined,
+      onCalibration: () => {},
+      now: () => clock,
+    },
+  );
+  piTracker.dispatch({ t: "turn_started", at: clock, turnId: "pi-t1" });
+  clock += 500;
+  piTracker.dispatch({ t: "text", at: clock, key: "reasoning:pi-t1", text: "r".repeat(555), kind: "reasoning" });
+  clock += 500;
+  piTracker.dispatch({ t: "text", at: clock, key: "reasoning:pi-t1", text: "r".repeat(1110), kind: "reasoning" });
+  clock += 500;
+  piTracker.dispatch({ t: "text", at: clock, key: "reasoning:pi-t1", text: "r".repeat(1665), kind: "reasoning" });
+
+  // Idle tracker with no recent native calls should not create a ghost row
+  const idlePi = new turnSpeedMod.AgentTurnTracker(
+    { agentId: "pi-idle-old", provider: "pi", model: "Qwen4-35B-A3B", title: "Old Pi" },
+    {
+      charsPerToken: () => 3.6,
+      learnedCharsPerToken: () => undefined,
+      onCalibration: () => {},
+      now: () => base,
+    },
+  );
+
+  const snap = sharedMod.LiveSpeedSnapshotSchema.parse(ledger.buildSnapshot(base, 30, [piTracker, idlePi]));
+  assert.equal(snap.agents.length, 1, "merged into the existing native-log agent row with no idle ghost row");
+  assert.equal(snap.now.activeAgents, 1, "must not double-count running pi agent from directory");
+  assert.equal(snap.agents[0]!.output10m, 2_000, "must not double-count in-flight tail into native-log output10m");
+  assert.equal(snap.agents[0]!.source, "native-log");
+  assert.ok(snap.now.liveTokPerSec >= 250 && snap.now.liveTokPerSec <= 350, `expected ~300 tok/s live rate, got ${snap.now.liveTokPerSec}`);
+
+  const headline = sharedMod.resolveHeadlineRate(snap);
+  assert.equal(headline.mode, "live");
+  assert.equal(headline.rate, snap.now.liveTokPerSec);
+
+  const rowDisplay = sharedMod.resolveAgentDisplayRate(snap.agents[0]!);
+  assert.equal(rowDisplay.mode, "live");
+  assert.equal(rowDisplay.rate, snap.agents[0]!.liveTokPerSec);
+});
+
+test("resolveHeadlineRate sums running decode + streaming speeds and excludes long/permission/delegated waits", () => {
+  const base = Date.parse("2026-12-09T10:40:00.000Z");
+  const ledger = new ledgerMod.UnifiedSpeedLedger(base);
+
+  // Running Pi session with decodeTokPerSec=200 from native log (no active 2s text burst yet)
+  ledger.updateDirectory({
+    agentId: "pi-running-decode",
+    sessionId: "pi-decode-s1",
+    workspaceId: "ws-1",
+    provider: "pi",
+    model: "Qwen4-35B-A3B",
+    title: "Pi Decode",
+    status: "running",
+  });
+  ledger.upsertCall(
+    {
+      key: "native:pi:d1",
+      provider: "pi",
+      source: "native-log",
+      sessionId: "pi-decode-s1",
+      parentSessionId: null,
+      agentId: null,
+      model: "Qwen4-35B-A3B",
+      start: base - 12_000,
+      at: base - 2_000,
+      input: 400,
+      cacheRead: 20_000,
+      cacheWrite: 0,
+      output: 2_000,
+    },
+    base,
+  );
+
+  // Concurrent streaming Antigravity session at ~80 tok/s
+  let clock = base - 1_500;
+  const agy = new turnSpeedMod.AgentTurnTracker(
+    { agentId: "agy-stream-1", provider: "antigravity", model: "gemini-4-neon", title: "Agy" },
+    {
+      charsPerToken: () => 3.6,
+      learnedCharsPerToken: () => undefined,
+      onCalibration: () => {},
+      now: () => clock,
+    },
+  );
+  agy.dispatch({ t: "turn_started", at: clock, turnId: "t-stream" });
+  clock += 500;
+  agy.dispatch({ t: "text", at: clock, key: "m1", text: "x".repeat(144), kind: "visible" });
+  clock += 500;
+  agy.dispatch({ t: "text", at: clock, key: "m1", text: "x".repeat(288), kind: "visible" });
+  clock += 500;
+  agy.dispatch({ t: "text", at: clock, key: "m1", text: "x".repeat(432), kind: "visible" });
+
+  // Concurrent delegated parent waiting on child: must NOT add to live sum
+  const parent = new turnSpeedMod.AgentTurnTracker(
+    { agentId: "agy-parent", provider: "antigravity", model: "gemini-4-neon", title: "Parent" },
+    {
+      charsPerToken: () => 3.6,
+      learnedCharsPerToken: () => undefined,
+      onCalibration: () => {},
+      now: () => base - 2_000,
+    },
+  );
+  parent.dispatch({ t: "turn_started", at: base - 5_000, turnId: "t-parent" });
+  parent.dispatch({ t: "text", at: base - 4_000, key: "p1", text: "p".repeat(360), kind: "visible" });
+  parent.dispatch({ t: "usage", at: base - 3_000, usage: { output: 100 } });
+  parent.dispatch({ t: "delegated_started", at: base - 2_000 });
+
+  const snap = sharedMod.LiveSpeedSnapshotSchema.parse(ledger.buildSnapshot(base, 30, [agy, parent]));
+  const headline = sharedMod.resolveHeadlineRate(snap);
+  assert.equal(headline.mode, "live");
+  // Expected: Pi running decode (200) + Agy streaming (~80) = ~280 (excluding delegated parent's 100)
+  assert.ok(headline.rate >= 270 && headline.rate <= 290, `expected ~280 tok/s combined live rate, got ${headline.rate}`);
+
+  const piRow = snap.agents.find((a) => a.agentId === "pi-running-decode")!;
+  const parentRow = snap.agents.find((a) => a.agentId === "agy-parent")!;
+  assert.equal(sharedMod.isAgentActivelyOutputting(piRow, snap.generatedAt), true);
+  assert.deepEqual(sharedMod.resolveAgentDisplayRate(piRow, snap.generatedAt), {
+    rate: 200,
+    mode: "decode",
+  });
+  assert.equal(sharedMod.isAgentActivelyOutputting(parentRow, snap.generatedAt), false);
+  assert.deepEqual(sharedMod.resolveAgentDisplayRate(parentRow, snap.generatedAt), {
+    rate: 0,
+    mode: "idle",
+  });
+});

@@ -1,0 +1,747 @@
+import assert from "node:assert/strict";
+import { registerHooks } from "node:module";
+import { test } from "node:test";
+
+const sourceDir = new URL("../../", import.meta.url).href;
+const loader = registerHooks({
+  resolve(specifier, context, next) {
+    if (
+      context.parentURL?.startsWith(sourceDir) &&
+      !context.parentURL.includes("/node_modules/") &&
+      specifier.startsWith(".") &&
+      !specifier.endsWith(".ts")
+    ) {
+      return next(specifier + ".ts", context);
+    }
+    return next(specifier, context);
+  },
+});
+
+const [model, shared] = await Promise.all([
+  import("./model"),
+  import("../../shared/sidebar-view"),
+]).finally(() => loader.deregister());
+
+const {
+  UNGROUPED_KEY,
+  UNGROUPED_TITLE,
+  areSidebarSettingsEqual,
+  buildDisambiguatedPathLabels,
+  buildSidebarProjection,
+  collectFolderKeys,
+  comparePinnedWorkspaces,
+  compareProjectsForMode,
+  compareRecentWorkspaces,
+  compareRunningWorkspaces,
+  compareUnreadWorkspaces,
+  compareWorkspacesByActivity,
+  isAgentUnread,
+  isWorkspaceRecentCandidate,
+  isWorkspaceRunning,
+  isWorkspaceUnread,
+  matchesProjectQuery,
+  matchesWorkspaceQuery,
+  parseProjectGroup,
+  pickHighestSeverityIndicator,
+  setAllGroupsCollapsed,
+  toggleCollapsedKey,
+  tokenizeSearchQuery,
+} = model;
+
+const { DEFAULT_SIDEBAR_VIEW_SETTINGS, sidebarViewSettingsSchema } = shared;
+
+test("parseProjectGroup splits multi-level / prefixes and sends unprefixed projects to 未分组", () => {
+  assert.deepEqual(
+    parseProjectGroup(
+      { displayName: "开发工具/Paseo-Plus", rootPath: "/workspace/code/dev-tools/paseo-plus" },
+      "prefix",
+    ),
+    {
+      groupKey: "prefix:开发工具",
+      groupTitle: "开发工具",
+      folderSegments: ["开发工具"],
+      projectLabel: "Paseo-Plus",
+      isUngrouped: false,
+      parentPath: null,
+    },
+  );
+
+  assert.deepEqual(
+    parseProjectGroup(
+      { displayName: "acme / dev-tools / paseo-plus", rootPath: "/workspace/projects/acme/dev-tools/paseo-plus" },
+      "prefix",
+    ),
+    {
+      groupKey: "prefix:acme/dev-tools",
+      groupTitle: "acme/dev-tools",
+      folderSegments: ["acme", "dev-tools"],
+      projectLabel: "paseo-plus",
+      isUngrouped: false,
+      parentPath: null,
+    },
+  );
+
+  assert.deepEqual(
+    parseProjectGroup({ displayName: "NotesApp", rootPath: "/srv/dev/personal/NotesApp" }, "prefix"),
+    {
+      groupKey: UNGROUPED_KEY,
+      groupTitle: UNGROUPED_TITLE,
+      folderSegments: [],
+      projectLabel: "NotesApp",
+      isUngrouped: true,
+      parentPath: null,
+    },
+  );
+
+  // Leading/trailing slash with only one real segment still counts as ungrouped
+  const singleSegment = parseProjectGroup({ displayName: "/code/", rootPath: "/home/dev/code" }, "prefix");
+  assert.equal(singleSegment.isUngrouped, true);
+  assert.equal(singleSegment.groupKey, UNGROUPED_KEY);
+  assert.equal(singleSegment.projectLabel, "code");
+});
+
+test("parseProjectGroup in path mode groups by parent directory and disambiguates collisions", () => {
+  const infoA = parseProjectGroup(
+    { displayName: "NotesApp", rootPath: "/srv/dev/personal/NotesApp" },
+    "path",
+  );
+  const infoB = parseProjectGroup(
+    { displayName: "sandbox", rootPath: "/workspace/code/personal/sandbox/" },
+    "path",
+  );
+  const infoC = parseProjectGroup(
+    { displayName: "开发工具/Paseo-Plus", rootPath: "/workspace/code/dev-tools/paseo-plus" },
+    "path",
+  );
+
+  assert.equal(infoA.groupKey, "path:/srv/dev/personal");
+  assert.equal(infoB.groupKey, "path:/workspace/code/personal");
+  assert.equal(infoC.groupKey, "path:/workspace/code/dev-tools");
+
+  const labels = buildDisambiguatedPathLabels([
+    infoA.parentPath ?? "",
+    infoB.parentPath ?? "",
+    infoC.parentPath ?? "",
+  ]);
+  assert.equal(labels.get("/srv/dev/personal"), "dev/personal");
+  assert.equal(labels.get("/workspace/code/personal"), "code/personal");
+  assert.equal(labels.get("/workspace/code/dev-tools"), "dev-tools");
+});
+
+test("compareProjectsForMode places named groups before 未分组 and sorts consistently", () => {
+  const items = [
+    { displayName: "NotesApp", rootPath: "/srv/dev/personal/NotesApp" },
+    { displayName: "开发工具/Sync-Tool", rootPath: "/workspace/code/dev-tools/sync-tool" },
+    { displayName: "Acme/Catalog", rootPath: "/workspace/code/acme/catalog" },
+    { displayName: "开发工具/Agent-Skills", rootPath: "/workspace/code/dev-tools/agent-skills" },
+    { displayName: "code", rootPath: "/home/dev/code" },
+  ];
+
+  const sorted = [...items].sort((a, b) => compareProjectsForMode(a, b, "prefix"));
+  assert.deepEqual(
+    sorted.map((item) => item.displayName),
+    [
+      "Acme/Catalog",
+      "开发工具/Agent-Skills",
+      "开发工具/Sync-Tool",
+      "code",
+      "NotesApp",
+    ],
+  );
+});
+
+test("search helpers perform multi-term case-insensitive matching across projects and workspaces", () => {
+  const terms = tokenizeSearchQuery("  paseo   PLUS ");
+  assert.deepEqual(terms, ["paseo", "plus"]);
+
+  assert.equal(
+    matchesProjectQuery(
+      { displayName: "开发工具/Paseo-Plus", rootPath: "/workspace/code/dev-tools/paseo-plus" },
+      "prefix",
+      terms,
+    ),
+    true,
+  );
+  assert.equal(
+    matchesProjectQuery(
+      { displayName: "开发工具/Cli-Hub", rootPath: "/workspace/code/dev-tools/cli-hub" },
+      "prefix",
+      terms,
+    ),
+    false,
+  );
+
+  const ws = {
+    title: "Add grouped sidebar view",
+    name: "sidebar-feat",
+    branch: "feat/sidebar-groups",
+    labels: ["UI", "Sidebar"],
+    projectDisplayName: "开发工具/Paseo-Plus",
+    projectRootPath: "/workspace/code/dev-tools/paseo-plus",
+    indicatorLabel: "Running",
+  };
+  assert.equal(matchesWorkspaceQuery(ws, tokenizeSearchQuery("feat/sidebar ui")), true);
+  assert.equal(matchesWorkspaceQuery(ws, tokenizeSearchQuery("开发工具 running")), true);
+  assert.equal(matchesWorkspaceQuery(ws, tokenizeSearchQuery("acme")), false);
+});
+
+test("workspace sorting prioritizes severity and recent activity, and preserves pin order", () => {
+  const running = {
+    pinnedAt: null,
+    lastPromptAt: "2026-12-10T01:00:00.000Z",
+    createdAt: "2026-12-10T01:00:00.000Z",
+    title: "Running task",
+    name: "running",
+    indicator: "running" as const,
+  };
+  const failed = {
+    pinnedAt: null,
+    lastPromptAt: "2026-12-09T01:00:00.000Z",
+    createdAt: "2026-12-09T01:00:00.000Z",
+    title: "Failed task",
+    name: "failed",
+    indicator: "failed" as const,
+  };
+  const newerDone = {
+    pinnedAt: null,
+    lastPromptAt: "2026-12-10T02:00:00.000Z",
+    createdAt: "2026-12-10T01:00:00.000Z",
+    title: "Newer done",
+    name: "newer-done",
+    indicator: "done" as const,
+  };
+  const olderDone = {
+    pinnedAt: null,
+    lastPromptAt: "2026-12-08T02:00:00.000Z",
+    createdAt: "2026-12-08T01:00:00.000Z",
+    title: "Older done",
+    name: "older-done",
+    indicator: "done" as const,
+  };
+
+  const sorted = [olderDone, newerDone, running, failed].sort(compareWorkspacesByActivity);
+  assert.deepEqual(
+    sorted.map((item) => item.name),
+    ["failed", "running", "newer-done", "older-done"],
+  );
+
+  const pinnedEarly = { ...olderDone, pinnedAt: "2026-12-01T00:00:00.000Z" };
+  const pinnedLate = { ...failed, pinnedAt: "2026-12-05T00:00:00.000Z" };
+  assert.deepEqual(
+    [pinnedLate, pinnedEarly].sort(comparePinnedWorkspaces).map((item) => item.name),
+    ["older-done", "failed"],
+  );
+
+  assert.equal(pickHighestSeverityIndicator(["done", "running", "needs_input"]), "needs_input");
+  assert.equal(pickHighestSeverityIndicator(["done", null, undefined]), null);
+});
+
+test("isAgentUnread excludes closed agents, subagents, and background helpers", () => {
+  const baseAgent = {
+    background: false,
+    requiresAttention: true,
+    status: "idle" as const,
+    parentAgentId: null,
+    parentAgent: null,
+    labels: {},
+  };
+
+  assert.equal(isAgentUnread(baseAgent), true);
+  assert.equal(isAgentUnread({ ...baseAgent, status: "error" }), true);
+  assert.equal(isAgentUnread({ ...baseAgent, status: "running" }), true);
+  assert.equal(isAgentUnread({ ...baseAgent, requiresAttention: false }), false);
+  assert.equal(isAgentUnread({ ...baseAgent, background: true }), false);
+  assert.equal(isAgentUnread({ ...baseAgent, status: "closed" }), false);
+  assert.equal(isAgentUnread({ ...baseAgent, parentAgentId: "parent-1" }), false);
+  assert.equal(isAgentUnread({ ...baseAgent, parentAgent: { key: "agent:parent-1" } }), false);
+  assert.equal(
+    isAgentUnread({ ...baseAgent, labels: { "paseo.parent-agent-id": "parent-1" } }),
+    false,
+  );
+  assert.equal(
+    isAgentUnread({ ...baseAgent, labels: { "paseo-team-manager.role": "reviewer" } }),
+    false,
+  );
+});
+
+test("unread detection and ordering prioritize needs_input, failed, attention, and unread agents", () => {
+  const unreadAgentKeys = new Set(["ws:running-with-unread"]);
+
+  assert.equal(
+    isWorkspaceUnread({ ref: { key: "ws:1" }, indicator: "attention", background: false }, unreadAgentKeys),
+    true,
+  );
+  assert.equal(
+    isWorkspaceUnread({ ref: { key: "ws:2" }, indicator: "needs_input", background: false }, unreadAgentKeys),
+    true,
+  );
+  assert.equal(
+    isWorkspaceUnread({ ref: { key: "ws:3" }, indicator: "failed", background: false }, unreadAgentKeys),
+    true,
+  );
+  assert.equal(
+    isWorkspaceUnread({ ref: { key: "ws:4" }, indicator: "done", background: false }, unreadAgentKeys),
+    false,
+  );
+  assert.equal(
+    isWorkspaceUnread({ ref: { key: "ws:5" }, indicator: "attention", background: true }, unreadAgentKeys),
+    false,
+  );
+  assert.equal(
+    isWorkspaceUnread(
+      { ref: { key: "ws:running-with-unread" }, indicator: "running", background: false },
+      unreadAgentKeys,
+    ),
+    true,
+  );
+
+  const items = [
+    {
+      name: "older-attention",
+      title: "Older",
+      indicator: "attention" as const,
+      statusEnteredAt: "2026-12-10T01:00:00.000Z",
+      lastPromptAt: "2026-12-10T01:00:00.000Z",
+      createdAt: "2026-12-10T01:00:00.000Z",
+      pinnedAt: null,
+    },
+    {
+      name: "newer-attention",
+      title: "Newer",
+      indicator: "attention" as const,
+      statusEnteredAt: "2026-12-10T02:00:00.000Z",
+      lastPromptAt: "2026-12-10T02:00:00.000Z",
+      createdAt: "2026-12-10T01:00:00.000Z",
+      pinnedAt: null,
+    },
+    {
+      name: "failed-task",
+      title: "Failed",
+      indicator: "failed" as const,
+      statusEnteredAt: "2026-12-10T00:30:00.000Z",
+      lastPromptAt: "2026-12-10T00:30:00.000Z",
+      createdAt: "2026-12-10T00:30:00.000Z",
+      pinnedAt: null,
+    },
+    {
+      name: "needs-input-task",
+      title: "Permission",
+      indicator: "needs_input" as const,
+      statusEnteredAt: "2026-12-10T00:10:00.000Z",
+      lastPromptAt: "2026-12-10T00:10:00.000Z",
+      createdAt: "2026-12-10T00:10:00.000Z",
+      pinnedAt: null,
+    },
+  ];
+
+  assert.deepEqual(
+    [...items].sort(compareUnreadWorkspaces).map((item) => item.name),
+    ["needs-input-task", "failed-task", "newer-attention", "older-attention"],
+  );
+});
+
+test("running detection deduplicates unread workspaces and sorts newest activity first", () => {
+  const runningAgentKeys = new Set(["ws:multi-agent-running", "ws:both-unread-and-running"]);
+  const unreadWorkspaceKeys = new Set(["ws:both-unread-and-running", "ws:running-also-unread"]);
+
+  assert.equal(
+    isWorkspaceRunning(
+      { ref: { key: "ws:1" }, indicator: "running", background: false },
+      runningAgentKeys,
+      unreadWorkspaceKeys,
+    ),
+    true,
+  );
+  assert.equal(
+    isWorkspaceRunning(
+      { ref: { key: "ws:running-also-unread" }, indicator: "running", background: false },
+      runningAgentKeys,
+      unreadWorkspaceKeys,
+    ),
+    false,
+  );
+  assert.equal(
+    isWorkspaceRunning(
+      { ref: { key: "ws:both-unread-and-running" }, indicator: "failed", background: false },
+      runningAgentKeys,
+      unreadWorkspaceKeys,
+    ),
+    false,
+  );
+  assert.equal(
+    isWorkspaceRunning(
+      { ref: { key: "ws:2" }, indicator: "done", background: false },
+      runningAgentKeys,
+      unreadWorkspaceKeys,
+    ),
+    false,
+  );
+  assert.equal(
+    isWorkspaceRunning(
+      { ref: { key: "ws:3" }, indicator: "needs_input", background: false },
+      runningAgentKeys,
+      unreadWorkspaceKeys,
+    ),
+    false,
+  );
+  assert.equal(
+    isWorkspaceRunning(
+      { ref: { key: "ws:4" }, indicator: "running", background: true },
+      runningAgentKeys,
+      unreadWorkspaceKeys,
+    ),
+    false,
+  );
+  assert.equal(
+    isWorkspaceRunning(
+      { ref: { key: "ws:multi-agent-running" }, indicator: "failed", background: false },
+      runningAgentKeys,
+      unreadWorkspaceKeys,
+    ),
+    true,
+  );
+
+  const items = [
+    {
+      name: "older-running",
+      title: "Older running",
+      indicator: "running" as const,
+      statusEnteredAt: "2026-12-10T01:00:00.000Z",
+      lastPromptAt: "2026-12-10T01:00:00.000Z",
+      createdAt: "2026-12-10T01:00:00.000Z",
+      pinnedAt: null,
+    },
+    {
+      name: "newest-running",
+      title: "Newest running",
+      indicator: "running" as const,
+      statusEnteredAt: "2026-12-10T03:00:00.000Z",
+      lastPromptAt: "2026-12-10T03:00:00.000Z",
+      createdAt: "2026-12-10T02:00:00.000Z",
+      pinnedAt: null,
+    },
+    {
+      name: "middle-with-failed-sibling",
+      title: "Middle running",
+      indicator: "failed" as const,
+      statusEnteredAt: "2026-12-10T02:00:00.000Z",
+      lastPromptAt: "2026-12-10T02:00:00.000Z",
+      createdAt: "2026-12-10T01:30:00.000Z",
+      pinnedAt: null,
+    },
+  ];
+
+  assert.deepEqual(
+    [...items].sort(compareRunningWorkspaces).map((item) => item.name),
+    ["newest-running", "middle-with-failed-sibling", "older-running"],
+  );
+});
+
+test("recent detection excludes background and higher-priority sections and sorts by latest timestamp", () => {
+  const excluded = new Set(["ws:unread", "ws:running"]);
+
+  assert.equal(
+    isWorkspaceRecentCandidate({ ref: { key: "ws:done" }, background: false }, excluded),
+    true,
+  );
+  assert.equal(
+    isWorkspaceRecentCandidate({ ref: { key: "ws:unread" }, background: false }, excluded),
+    false,
+  );
+  assert.equal(
+    isWorkspaceRecentCandidate({ ref: { key: "ws:running" }, background: false }, excluded),
+    false,
+  );
+  assert.equal(
+    isWorkspaceRecentCandidate({ ref: { key: "ws:bg" }, background: true }, excluded),
+    false,
+  );
+
+  const items = [
+    {
+      name: "older-prompt",
+      title: "Older prompt",
+      indicator: "done" as const,
+      statusEnteredAt: "2026-12-10T01:00:00.000Z",
+      lastPromptAt: "2026-12-10T01:30:00.000Z",
+      createdAt: "2026-12-10T00:00:00.000Z",
+      pinnedAt: null,
+    },
+    {
+      name: "fresh-created",
+      title: "Fresh created",
+      indicator: "done" as const,
+      statusEnteredAt: null,
+      lastPromptAt: null,
+      createdAt: "2026-12-10T03:00:00.000Z",
+      pinnedAt: null,
+    },
+    {
+      name: "recently-finished",
+      title: "Recently finished",
+      indicator: "done" as const,
+      statusEnteredAt: "2026-12-10T04:00:00.000Z",
+      lastPromptAt: "2026-12-10T02:00:00.000Z",
+      createdAt: "2026-12-10T00:30:00.000Z",
+      pinnedAt: null,
+    },
+  ];
+
+  assert.deepEqual(
+    [...items].sort(compareRecentWorkspaces).map((item) => item.name),
+    ["recently-finished", "fresh-created", "older-prompt"],
+  );
+});
+
+test("buildSidebarProjection only moves wholly idle top-level categories to emptyGroups and surfaces them during search", () => {
+  const ref = (key: string) => ({ key });
+  const projectGroups = [
+    {
+      key: "prefix:acme",
+      title: "Acme",
+      items: [ref("p:catalog"), ref("p:sites")],
+    },
+    {
+      key: "prefix:开发工具",
+      title: "开发工具",
+      items: [ref("p:paseo-plus"), ref("p:cli-hub")],
+    },
+  ];
+  const allUnpinnedByProject = new Map([
+    ["p:paseo-plus", [ref("w:1"), ref("w:2")]],
+  ]);
+  const pinnedCountByProject = new Map([
+    ["p:catalog", 1],
+  ]);
+  const indicatorByProject = new Map([
+    ["p:paseo-plus", "running" as const],
+  ]);
+
+  // 1. Default view (hideEmptyProjects = true, not searching)
+  // 开发工具 has an active project, so its idle sibling p:cli-hub stays under 开发工具 in mainGroups;
+  // Acme has no active projects at all, so the entire Acme category moves to emptyGroups.
+  const defaultProj = buildSidebarProjection({
+    groupingMode: "prefix",
+    projectGroups,
+    allUnpinnedByProject,
+    matchedUnpinnedByProject: allUnpinnedByProject,
+    pinnedCountByProject,
+    indicatorByProject,
+    matchedProjectKeys: new Set(),
+    activeWorkspaceKey: "w:2",
+    isSearching: false,
+    hideEmptyProjects: true,
+  });
+
+  assert.equal(defaultProj.mainGroups.length, 1);
+  assert.equal(defaultProj.mainGroups[0].title, "开发工具");
+  assert.equal(defaultProj.mainGroups[0].projects.length, 2);
+  assert.deepEqual(
+    defaultProj.mainGroups[0].projects.map((p) => p.ref.key),
+    ["p:paseo-plus", "p:cli-hub"],
+  );
+  assert.equal(defaultProj.mainGroups[0].projects[1].isEmpty, true);
+  assert.equal(defaultProj.mainGroups[0].workspaceCount, 2);
+  assert.equal(defaultProj.mainGroups[0].indicator, "running");
+  assert.equal(defaultProj.mainGroups[0].containsActive, true);
+
+  assert.equal(defaultProj.emptyProjectCount, 2);
+  assert.equal(defaultProj.emptyGroups.length, 1);
+  assert.equal(defaultProj.emptyGroups[0].title, "Acme");
+  assert.deepEqual(
+    defaultProj.emptyGroups[0].projects.map((p) => p.ref.key),
+    ["p:catalog", "p:sites"],
+  );
+  assert.equal(defaultProj.emptyGroups[0].projects[0].pinnedCount, 1);
+
+  // 2. Searching for an empty project surfaces it directly in mainGroups
+  const searchEmptyProj = buildSidebarProjection({
+    groupingMode: "prefix",
+    projectGroups,
+    allUnpinnedByProject,
+    matchedUnpinnedByProject: new Map(),
+    pinnedCountByProject,
+    indicatorByProject,
+    matchedProjectKeys: new Set(["p:sites"]),
+    activeWorkspaceKey: "w:2",
+    isSearching: true,
+    hideEmptyProjects: true,
+  });
+
+  assert.equal(searchEmptyProj.mainGroups.length, 1);
+  assert.equal(searchEmptyProj.mainGroups[0].title, "Acme");
+  assert.equal(searchEmptyProj.mainGroups[0].projects.length, 1);
+  assert.equal(searchEmptyProj.mainGroups[0].projects[0].ref.key, "p:sites");
+  assert.equal(searchEmptyProj.emptyProjectCount, 0);
+
+  // 3. Searching by workspace narrows to matching workspace only
+  const searchWsProj = buildSidebarProjection({
+    groupingMode: "prefix",
+    projectGroups,
+    allUnpinnedByProject,
+    matchedUnpinnedByProject: new Map([["p:paseo-plus", [ref("w:1")]]]),
+    pinnedCountByProject,
+    indicatorByProject,
+    matchedProjectKeys: new Set(),
+    activeWorkspaceKey: "w:2",
+    isSearching: true,
+    hideEmptyProjects: true,
+  });
+
+  assert.equal(searchWsProj.mainGroups.length, 1);
+  assert.deepEqual(
+    searchWsProj.mainGroups[0].projects[0].workspaces.map((item) => item.key),
+    ["w:1"],
+  );
+  assert.equal(searchWsProj.mainGroups[0].containsActive, false);
+});
+
+test("device settings schema defaults and collapse helpers work cleanly", () => {
+  const parsed = sidebarViewSettingsSchema.parse({});
+  assert.deepEqual(parsed, DEFAULT_SIDEBAR_VIEW_SETTINGS);
+
+  assert.deepEqual(toggleCollapsedKey([], "prefix:acme"), ["prefix:acme"]);
+  assert.deepEqual(toggleCollapsedKey(["prefix:acme", "prefix:运维"], "prefix:acme"), [
+    "prefix:运维",
+  ]);
+
+  const collapsedAll = setAllGroupsCollapsed(
+    DEFAULT_SIDEBAR_VIEW_SETTINGS,
+    ["prefix:acme", "prefix:运维"],
+    true,
+  );
+  assert.deepEqual(collapsedAll.collapsedGroups, ["prefix:acme", "prefix:运维"]);
+
+  const expandedAll = setAllGroupsCollapsed(collapsedAll, ["prefix:acme"], false);
+  assert.deepEqual(expandedAll.collapsedGroups, ["prefix:运维"]);
+
+  assert.equal(
+    areSidebarSettingsEqual(DEFAULT_SIDEBAR_VIEW_SETTINGS, {
+      ...DEFAULT_SIDEBAR_VIEW_SETTINGS,
+      runningSectionCollapsed: true,
+    }),
+    false,
+  );
+
+  assert.equal(
+    areSidebarSettingsEqual(DEFAULT_SIDEBAR_VIEW_SETTINGS, {
+      ...DEFAULT_SIDEBAR_VIEW_SETTINGS,
+      recentSectionCollapsed: true,
+    }),
+    false,
+  );
+});
+
+test("buildSidebarProjection builds recursive multi-level folder trees, bubbles status/counts, and classifies idle status per top-level category", () => {
+  const ref = (key: string) => ({ key });
+  const projectGroups = [
+    {
+      key: "prefix:acme",
+      title: "acme",
+      items: [ref("p:sandbox"), ref("p:browser")],
+    },
+    {
+      key: "prefix:acme/dev-tools",
+      title: "acme/dev-tools",
+      items: [ref("p:paseo-plus"), ref("p:memory")],
+    },
+    {
+      key: "prefix:acme/ops",
+      title: "acme/ops",
+      items: [ref("p:infra")],
+    },
+    {
+      key: "prefix:beta/dev",
+      title: "beta/dev",
+      items: [ref("p:api")],
+    },
+    {
+      key: "prefix:gamma/dev",
+      title: "gamma/dev",
+      items: [ref("p:cli")],
+    },
+    {
+      key: "prefix:gamma/ops",
+      title: "gamma/ops",
+      items: [ref("p:monitor")],
+    },
+  ];
+
+  const allUnpinnedByProject = new Map([
+    ["p:browser", [ref("w:br")]],
+    ["p:paseo-plus", [ref("w:pp1"), ref("w:pp2")]],
+    ["p:api", [ref("w:api1")]],
+  ]);
+
+  const indicatorByProject = new Map([
+    ["p:paseo-plus", "needs_input" as const],
+    ["p:browser", "running" as const],
+  ]);
+
+  const projection = buildSidebarProjection({
+    groupingMode: "prefix",
+    projectGroups,
+    allUnpinnedByProject,
+    matchedUnpinnedByProject: allUnpinnedByProject,
+    pinnedCountByProject: new Map(),
+    indicatorByProject,
+    matchedProjectKeys: new Set(),
+    activeWorkspaceKey: "w:pp2",
+    isSearching: false,
+    hideEmptyProjects: true,
+  });
+
+  // Top-level folders in mainGroups: acme and beta (gamma has 0 active anywhere -> moves to emptyGroups)
+  assert.deepEqual(
+    projection.mainGroups.map((node) => node.key),
+    ["prefix:acme", "prefix:beta"],
+  );
+
+  // acme has active projects, so ALL of acme (including idle p:sandbox, p:memory, and acme/ops) stays in mainGroups
+  const acme = projection.mainGroups[0];
+  assert.equal(acme.title, "acme");
+  assert.equal(acme.depth, 0);
+  assert.equal(acme.workspaceCount, 3); // 1 direct + 2 in dev-tools
+  assert.equal(acme.projectCount, 5); // 2 direct + 2 in dev-tools + 1 in ops
+  assert.equal(acme.indicator, "needs_input"); // bubbled from acme/dev-tools/paseo-plus
+  assert.equal(acme.containsActive, true); // bubbled from w:pp2
+  assert.deepEqual(
+    acme.projects.map((p) => p.ref.key),
+    ["p:sandbox", "p:browser"],
+  );
+  assert.deepEqual(
+    acme.subfolders.map((sub) => sub.key),
+    ["prefix:acme/dev-tools", "prefix:acme/ops"],
+  );
+
+  const devTools = acme.subfolders[0];
+  assert.equal(devTools.title, "dev-tools");
+  assert.equal(devTools.fullPath, "acme/dev-tools");
+  assert.equal(devTools.depth, 1);
+  assert.equal(devTools.workspaceCount, 2);
+  assert.equal(devTools.projectCount, 2);
+  assert.equal(devTools.containsActive, true);
+
+  const ops = acme.subfolders[1];
+  assert.equal(ops.title, "ops");
+  assert.equal(ops.workspaceCount, 0);
+  assert.equal(ops.projectCount, 1);
+
+  // collectFolderKeys captures nested folder keys for collapse-all / expand-all
+  assert.deepEqual(collectFolderKeys(projection.mainGroups), [
+    "prefix:acme",
+    "prefix:acme/dev-tools",
+    "prefix:acme/ops",
+    "prefix:beta",
+    "prefix:beta/dev",
+  ]);
+
+  // Only wholly idle top-level category gamma lands in emptyGroups; acme never splits across both sections
+  assert.equal(projection.emptyProjectCount, 2);
+  assert.equal(projection.emptyGroups.length, 1);
+  assert.equal(projection.emptyGroups[0].key, "prefix:gamma");
+  assert.deepEqual(
+    projection.emptyGroups[0].subfolders.map((sub) => sub.key),
+    ["prefix:gamma/dev", "prefix:gamma/ops"],
+  );
+});
