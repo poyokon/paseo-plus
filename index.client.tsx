@@ -12,6 +12,10 @@ import { connectNextPromptStore } from "./client/next-prompt/store";
 import { registerPromptBookmarkPills } from "./client/prompt-bookmark-popover";
 import { PromptBookmarkSettings } from "./client/prompt-bookmark-settings";
 import { RepositoryField, RepositoryIsolationField } from "./client/repository-field";
+import {
+  registerSecretInputPills,
+  SecretInputAgentPanel,
+} from "./client/secret-input/popover";
 import { GroupedSidebarView } from "./client/sidebar-view/view";
 import {
   FINGERPRINT_PANEL_ID,
@@ -19,6 +23,7 @@ import {
 } from "./shared/fingerprint";
 import { LIVE_SPEED_SCREEN_ID } from "./shared/live-speed";
 import { SETTINGS_ID as NEXT_PROMPT_SETTINGS_ID, refreshNextPromptRpc } from "./shared/next-prompt";
+import { SECRET_INPUT_PANEL_ID } from "./shared/secret-input";
 import { SIDEBAR_VIEW_ID } from "./shared/sidebar-view";
 
 export default function contribute(client: PluginClientContext) {
@@ -53,6 +58,24 @@ export default function contribute(client: PluginClientContext) {
     title: "会话指纹",
     icon: "Fingerprint",
     Component: FingerprintAgentPanel,
+  });
+  const removeSecretInputPanel = client.addAgentPanel({
+    id: SECRET_INPUT_PANEL_ID,
+    title: "临时加密输入",
+    icon: "KeyRound",
+    Component: SecretInputAgentPanel,
+  });
+  const removeSecretInputCommand = client.addCommandCenterItem({
+    id: "open-secret-input",
+    title: "打开临时加密输入",
+    icon: "KeyRound",
+    context: "agent",
+    onSelect({ agent, workspaceLayout }) {
+      workspaceLayout.open(
+        { panelId: SECRET_INPUT_PANEL_ID, params: { agentId: agent.id } },
+        { placement: { type: "beside" } },
+      );
+    },
   });
   const removeFingerprintCommand = client.addCommandCenterItem({
     id: "open-session-fingerprint",
@@ -101,10 +124,23 @@ export default function contribute(client: PluginClientContext) {
     },
   });
   const removeBookmarkPills = registerPromptBookmarkPills(client);
+  const removeSecretInputPills = registerSecretInputPills(client);
   const unmountNextPromptPills = mountNextPromptPills(client);
   const stopNextPromptStore = connectNextPromptStore(client);
   const unmountFingerprintPills = mountFingerprintPills(client);
   const stopFingerprintStore = connectFingerprintStore(client);
+  const removeSecretSlashCommand = client.addSlashCommand({
+    name: "secret",
+    description: "打开临时加密输入面板，安全暂存凭据并插入占位符",
+    argumentHint: "",
+    context: "agent",
+    onSubmit({ agent, workspaceLayout }) {
+      workspaceLayout.open(
+        { panelId: SECRET_INPUT_PANEL_ID, params: { agentId: agent.id } },
+        { placement: { type: "beside" } },
+      );
+    },
+  });
   const removeNextSlashCommand = client.addSlashCommand({
     name: "next",
     description: "手动预测当前会话的下一步提示词建议",
@@ -128,8 +164,12 @@ export default function contribute(client: PluginClientContext) {
     removeLiveSpeedSidebar();
     removeLiveSpeedScreen();
     removeNextSlashCommand();
+    removeSecretSlashCommand();
     unmountFingerprintPills();
     stopFingerprintStore();
+    removeSecretInputPills();
+    removeSecretInputCommand();
+    removeSecretInputPanel();
     removeFingerprintCommand();
     removeFingerprintPanel();
     removeFingerprintSettings();

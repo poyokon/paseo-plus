@@ -6,6 +6,7 @@ import { getLocation, setLocation } from "./server/location";
 import { registerNextPrompt } from "./server/next-prompt/feature";
 import { readBookmarks, subscribeBookmarks, writeBookmarks } from "./server/prompt-bookmarks";
 import { registerQuota } from "./server/quota/service";
+import { registerSecretInput } from "./server/secret-input/service";
 import { childRepository, directoryProjectRoot, listProjectRepositories } from "./server/repositories";
 import { registerTokenStats } from "./server/token-stats/service";
 import { readLocation, writeLocation } from "./shared/location";
@@ -26,6 +27,7 @@ export default function contribute(server: PluginServerContext) {
     onRawCalls: (calls) => fingerprint.ingestRawLogCalls(calls),
   });
   const cleanupQuota = registerQuota(server);
+  const cleanupSecretInput = registerSecretInput(server);
   const cleanupLiveSpeed = registerLiveSpeed(server, {
     onLiveTiming: (entry) => tokenStats?.recordLiveTiming(entry),
     onActivity: () => tokenStats?.notifyActivity(),
@@ -80,6 +82,7 @@ export default function contribute(server: PluginServerContext) {
   return async () => {
     removeWorkspaceHook();
     await cleanupLiveSpeed();
+    await cleanupSecretInput();
     await cleanupQuota();
     await tokenStats?.close();
     await fingerprint.close();

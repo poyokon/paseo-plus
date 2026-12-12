@@ -13,7 +13,7 @@
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test": "node --test server/repo-invariants.test.ts client/next-prompt/pills.test.ts client/next-prompt/invariants.property.test.ts client/sidebar-view/model.test.ts client/sidebar-view/optimistic.test.ts client/sidebar-view/invariants.property.test.ts server/next-prompt/predictor.test.ts server/prompt-bookmarks.test.ts server/live-speed/meter.test.ts server/live-speed/invariants.property.test.ts server/token-stats/parsers.test.ts server/token-stats/store.test.ts server/token-stats/service.test.ts server/token-stats/invariants.property.test.ts server/quota/service.test.ts server/fingerprint/engine.test.ts server/fingerprint/invariants.property.test.ts",
+    "test": "node --test server/repo-invariants.test.ts client/next-prompt/pills.test.ts client/next-prompt/invariants.property.test.ts client/secret-input/form.test.ts client/sidebar-view/model.test.ts client/sidebar-view/optimistic.test.ts client/sidebar-view/invariants.property.test.ts server/next-prompt/predictor.test.ts server/prompt-bookmarks.test.ts server/secret-input/vault.test.ts server/secret-input/service.test.ts server/live-speed/meter.test.ts server/live-speed/invariants.property.test.ts server/token-stats/parsers.test.ts server/token-stats/store.test.ts server/token-stats/service.test.ts server/token-stats/invariants.property.test.ts server/quota/service.test.ts server/fingerprint/engine.test.ts server/fingerprint/invariants.property.test.ts",
     "check": "npm run typecheck && npm test"
   },
   "devDependencies": {
