@@ -10,6 +10,7 @@ Paseo Plus is a trusted plugin bundle for [Paseo](https://paseo.sh) (`>=0.19.1`)
 - **Child repository picker**: Select a child Git repository directly inside a non-Git directory project (or its `app` / `apps` subdirectory) with local or worktree isolation on the New workspace screen.
 - **Worktree root location**: Configure the default Paseo worktree root directory from the Worktree Location settings screen (requires a manual daemon restart after changing).
 - **Prompt bookmarks** save reusable templates in `prompt-bookmarks.json`. Insert a template from the composer. Uninstalling the plugin keeps saved templates.
+- **Temporary credentials** let you insert a reference from the composer or `/secret`. Review each command, file write, or temporary file request in the same panel before it can use the referenced fields.
 - **Next Prompt** suggests follow-up prompts after each turn or when you run `/next`. Choose a supported command-line tool or an OpenAI-compatible HTTP endpoint in settings.
 - **Live Token & Speed dashboard** compares output speed over 30 or 60 minutes and shows token usage for today and the past 7, 30, or 90 days. It also shows hourly usage and quota history across providers.
 - **Session Fingerprint** compares the declared model with runtime and provider log records. It maintains a 14-day baseline of timing and token statistics.
@@ -56,6 +57,8 @@ Repository layout:
 ## Local Data & Privacy
 
 - The daemon stores `prompt-bookmarks.json`, `live-speed.json`, `token-stats.json`, `quota-history.json`, and `session-fingerprint.json` in the `.paseo-plus` folder under the daemon user's home directory. Set `PASEO_PLUS_DATA_DIR` to choose a different location. Host and device preferences use Paseo's plugin settings.
+- The daemon encrypts temporary credential values in memory with per-entry keys. Names and field names appear in chat. Keep them non-sensitive. Values expire after 15 minutes by default. Revocation, session close, archive, and plugin unload remove the entries.
+- Approve only trusted operations. An approved process receives plaintext via its environment or standard input and can store or transmit it. Output filtering is best effort. Temporary files are cleaned up by the running plugin. Explicitly saved files persist after revocation. Optional one-time reading exposes plaintext to the conversation and its history.
 - Session fingerprinting stores numeric timing/token summaries and attribution metadata only; prompt and assistant text are never persisted by the fingerprint engine.
 - Next Prompt is enabled by default. It sends recent conversation excerpts to the backend selected in settings (default `antigravity-cli`) after redacting common credential patterns and configured API keys. Provider quota refreshes use Paseo's host provider usage API.
 - Note: Plugin settings screen and sidebar labels currently render in Simplified Chinese in the Paseo UI.
