@@ -1332,3 +1332,832 @@ test("active running agents sort ahead of silent running agents and stale native
   assert.deepEqual(sharedMod.resolveAgentDisplayRate(snap.agents[1]!, snap.generatedAt), { rate: 0, mode: "idle" });
   assert.deepEqual(sharedMod.resolveHeadlineRate(snap), { rate: 80, mode: "live" });
 });
+
+test("zero-output usage update after silence does not revive expired liveTokPerSec or headline rate", () => {
+  const start = Date.parse("2026-12-14T05:00:00.000Z");
+  let clock = start;
+  const ledger = new ledgerMod.UnifiedSpeedLedger(start);
+
+  const tracker = new turnSpeedMod.AgentTurnTracker(
+    { agentId: "agy-zero-usage", provider: "antigravity", model: "gemini-4-neon", title: "Zero Usage" },
+    {
+      charsPerToken: () => 3.6,
+      learnedCharsPerToken: () => undefined,
+      onCalibration: () => {},
+      now: () => clock,
+    },
+  );
+
+  tracker.dispatch({ t: "turn_started", at: clock, turnId: "t1" });
+  clock += 100;
+  tracker.dispatch({ t: "text", at: clock, key: "m1", text: "a".repeat(36), kind: "visible" });
+  clock += 500;
+  tracker.dispatch({ t: "text", at: clock, key: "m1", text: "a".repeat(126), kind: "visible" });
+  const lastOutputAt = clock;
+
+  // After 7s of silence (> 6s bridge), an input-only usage update (output delta = 0) arrives
+  clock = lastOutputAt + 7_000;
+  tracker.dispatch({ t: "usage", at: clock, usage: { input: 2_000, cached: 500, ctxUsed: 2_500, output: 0 } });
+
+  assert.equal(tracker.liveTokPerSec(3, turnSpeedMod.DEFAULT_MAX_TOK_PER_SEC, clock), null);
+  const snap = sharedMod.LiveSpeedSnapshotSchema.parse(ledger.buildSnapshot(clock, 30, [tracker]));
+  const row = snap.agents[0]!;
+  assert.equal(row.lastOutputAt, lastOutputAt);
+  assert.equal(row.liveTokPerSec, null);
+  assert.equal(snap.now.liveTokPerSec, 0);
+  assert.deepEqual(sharedMod.resolveAgentDisplayRate(row, snap.generatedAt), { rate: 0, mode: "idle" });
+  assert.deepEqual(sharedMod.resolveHeadlineRate(snap), { rate: 0, mode: "idle" });
+  assert.equal(sharedMod.isAgentActivelyOutputting(row, snap.generatedAt), false);
+});
+
+test("resuming text after 48 minutes of silence does not drag old unclosed output into 10m totals or silent buckets", () => {
+  const start = Date.parse("2026-12-14T05:10:00.000Z");
+  let clock = start;
+  const ledger = new ledgerMod.UnifiedSpeedLedger(start);
+
+  const tracker = new turnSpeedMod.AgentTurnTracker(
+    { agentId: "agy-resume", provider: "antigravity", model: "gemini-4-neon", title: "Resume After Wait" },
+    {
+      charsPerToken: () => 3.6,
+      learnedCharsPerToken: () => undefined,
+      onCalibration: () => {},
+      now: () => clock,
+    },
+  );
+
+  // Burst 1: 1,000 tokens (3,600 chars) over 4s
+  tracker.dispatch({ t: "turn_started", at: clock, turnId: "t-long" });
+  clock += 1_000;
+  tracker.dispatch({ t: "text", at: clock, key: "m1", text: "a".repeat(1_800), kind: "visible" });
+  clock += 4_000;
+  tracker.dispatch({ t: "text", at: clock, key: "m1", text: "a".repeat(3_600), kind: "visible" });
+
+  // 48 minutes of silence, then Burst 2: 10 tokens (36 chars)
+  clock += 48 * 60_000;
+  tracker.dispatch({ t: "text", at: clock, key: "m2", text: "b".repeat(36), kind: "visible" });
+
+  // 30m window: only Burst 2 (10 tok) is inside the window and inside output10m
+  const snap30 = sharedMod.LiveSpeedSnapshotSchema.parse(ledger.buildSnapshot(clock, 30, [tracker]));
+  assert.equal(snap30.agents[0]!.output10m, 10);
+  assert.equal(snap30.providers[0]!.outputWindow, 10);
+  assert.equal(snap30.buckets.at(-1)!.outputTokens, 10);
+  assert.equal(
+    snap30.buckets.slice(0, -1).reduce((sum, b) => sum + b.outputTokens, 0),
+    0,
+    "silent 30m buckets before resumption must remain 0",
+  );
+
+  // 60m window: Burst 1 (1,000 tok) stays at t=0..5s, Burst 2 (10 tok) at t=48m, silent gap buckets are all 0
+  const snap60 = sharedMod.LiveSpeedSnapshotSchema.parse(ledger.buildSnapshot(clock, 60, [tracker]));
+  assert.equal(snap60.agents[0]!.output10m, 10);
+  assert.equal(snap60.providers[0]!.outputWindow, 1_010);
+  const nonZeroBuckets = snap60.buckets.filter((b) => b.outputTokens > 0);
+  assert.equal(nonZeroBuckets.length, 2, `expected exactly 2 non-zero buckets, got ${nonZeroBuckets.length}`);
+  assert.equal(nonZeroBuckets[0]!.outputTokens, 1_000);
+  assert.equal(nonZeroBuckets[1]!.outputTokens, 10);
+});
+
+test("collector preserves open waits across duplicate start / stale end and syncs pre-ready permission wait on seed", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "live-speed-waits-"));
+  const originalDir = process.env.PASEO_PLUS_DATA_DIR;
+  process.env.PASEO_PLUS_DATA_DIR = dir;
+  t.after(async () => {
+    if (originalDir === undefined) delete process.env.PASEO_PLUS_DATA_DIR;
+    else process.env.PASEO_PLUS_DATA_DIR = originalDir;
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const base = Date.parse("2026-12-14T06:00:00.000Z");
+  let clock = base;
+  t.mock.method(Date, "now", () => clock);
+  t.mock.method(nativeMod.NativeLogTailer.prototype, "poll", async () => false);
+
+  const hooks = new Map<string, (event: unknown, context: unknown) => Promise<void>>();
+  let watchHandler:
+    | ((input: { windowMinutes: 30 | 60 }, ctx: { paseo: unknown; push: (s: unknown) => Promise<void>; signal: AbortSignal }) => void)
+    | null = null;
+  const server = {
+    addHook(name: string, handler: (event: unknown, context: unknown) => Promise<void>) {
+      hooks.set(name, handler);
+      return () => hooks.delete(name);
+    },
+    handle(contract: { name?: string }, handler: unknown) {
+      if (contract?.name === "livespeed.updates") {
+        watchHandler = handler as typeof watchHandler;
+      }
+    },
+  } as unknown as PluginServerContext;
+
+  const agent = {
+    id: "agy-race",
+    provider: "antigravity",
+    model: "gemini-4-neon",
+    title: "Wait Race",
+    status: "running",
+    activeTurn: { turnId: "turn-curr", startedAt: new Date(base).toISOString() },
+    pendingPermissions: [{ id: "perm-1" }],
+  };
+  let timeline: (event: unknown) => void = () => assert.fail("timeline listener missing");
+  let resolveReady!: () => void;
+  const readyPromise = new Promise<void>((resolve) => {
+    resolveReady = resolve;
+  });
+
+  let resolveSubscribed!: () => void;
+  const subscribedPromise = new Promise<void>((resolve) => {
+    resolveSubscribed = resolve;
+  });
+  let resolveRefreshed!: () => void;
+  const refreshedPromise = new Promise<void>((resolve) => {
+    resolveRefreshed = resolve;
+  });
+
+  const paseo = {
+    agents: {
+      list: async () => ({ entries: [{ agent }], subscription: { release: async () => {} } }),
+      subscribe: () => () => {},
+      ref: () => ({
+        refresh: async () => {
+          resolveRefreshed();
+          return { agent };
+        },
+        subscribe: () => () => {},
+        timeline: {
+          subscribe(listener: typeof timeline) {
+            timeline = listener;
+            resolveSubscribed();
+            return Object.assign(() => {}, { ready: readyPromise });
+          },
+        },
+      }),
+    },
+  };
+
+  const cleanup = registerLiveSpeed(server);
+  const snapshots: Array<ReturnType<typeof sharedMod.LiveSpeedSnapshotSchema.parse>> = [];
+  const abort = new AbortController();
+
+  const subscribeOnce = async () => {
+    const controller = new AbortController();
+    const got = new Promise<ReturnType<typeof sharedMod.LiveSpeedSnapshotSchema.parse>>((resolve) => {
+      watchHandler!(
+        { windowMinutes: 30 },
+        {
+          paseo,
+          signal: controller.signal,
+          push: async (snap) => {
+            const parsed = sharedMod.LiveSpeedSnapshotSchema.parse(snap);
+            snapshots.push(parsed);
+            controller.abort();
+            resolve(parsed);
+          },
+        },
+      );
+    });
+    return got;
+  };
+
+  try {
+    // Start feed subscription (attaches observer while readyPromise is still pending)
+    watchHandler!(
+      { windowMinutes: 30 },
+      { paseo, signal: abort.signal, push: async () => {} },
+    );
+    await subscribedPromise;
+
+    // Events arrive BEFORE timelineSub.ready resolves (tracker is still idle)
+    clock = base + 500;
+    timeline({ event: { type: "permission_requested", request: { id: "perm-1" } } });
+    timeline({ event: { type: "timeline", item: { type: "tool_call", callId: "tool-1", name: "run_command", status: "running" } } });
+    timeline({ event: { type: "timeline", item: { type: "tool_call", callId: "sub-1", name: "sub_agent", status: "running" } } });
+
+    // Now ready resolves -> reconcileAgentSnapshot seeds turn_started + restores permission, tool, and delegated waits
+    clock = base + 1_000;
+    resolveReady();
+    await refreshedPromise;
+    await setImmediate();
+
+    const snapSeeded = await subscribeOnce();
+    assert.equal(snapSeeded.agents[0]!.waiting, "permission", "pre-ready permission wait must be synced on seed");
+
+    // Duplicate turn_started for same turnId and stale turn_completed for old turnId MUST NOT clear wait sets
+    clock = base + 1_500;
+    timeline({ event: { type: "turn_started", turnId: "turn-curr" } });
+    timeline({ event: { type: "turn_completed", turnId: "turn-prev" } });
+    await hooks.get("agent.turn.before")!({ agent, turnId: "turn-curr" }, { paseo });
+
+    // Resolving permission, delegated call, and tool call must cleanly exit all waits
+    clock = base + 2_000;
+    timeline({ event: { type: "permission_resolved", requestId: "perm-1" } });
+    const snapDelegated = await subscribeOnce();
+    assert.equal(snapDelegated.agents[0]!.waiting, "delegated");
+
+    clock = base + 2_500;
+    timeline({ event: { type: "timeline", item: { type: "tool_call", callId: "sub-1", name: "sub_agent", status: "completed" } } });
+    const snapTool = await subscribeOnce();
+    assert.equal(snapTool.agents[0]!.waiting, "tool");
+
+    clock = base + 3_000;
+    timeline({ event: { type: "timeline", item: { type: "tool_call", callId: "tool-1", name: "run_command", status: "completed" } } });
+    const snapCleared = await subscribeOnce();
+    assert.equal(snapCleared.agents[0]!.waiting, null, "all waits must clear once open calls finish");
+
+    // Subsequent text streaming must resume live speed normally (never stuck at 0)
+    clock = base + 3_500;
+    timeline({ event: { type: "timeline", item: { type: "assistant_message", messageId: "m1", text: "a".repeat(180) } } });
+    clock = base + 4_000;
+    timeline({ event: { type: "timeline", item: { type: "assistant_message", messageId: "m1", text: "a".repeat(360) } } });
+
+    const snapLive = await subscribeOnce();
+    const liveRow = snapLive.agents[0]!;
+    assert.equal(liveRow.waiting, null);
+    assert.ok((liveRow.liveTokPerSec ?? 0) > 80, `expected live rate > 80 after waits clear, got ${liveRow.liveTokPerSec}`);
+    assert.equal(sharedMod.resolveAgentDisplayRate(liveRow, snapLive.generatedAt).mode, "live");
+  } finally {
+    abort.abort();
+    await cleanup();
+  }
+});
+
+test("settled usage, turn_completed with usage, and turn_completed without usage preserve segmented burst windows", async (t) => {
+  for (const mode of ["usage-mid-turn", "turn-ended-with-usage", "turn-ended-no-usage"] as const) {
+    const dir = await mkdtemp(join(tmpdir(), `live-speed-settle-${mode}-`));
+    const originalDir = process.env.PASEO_PLUS_DATA_DIR;
+    process.env.PASEO_PLUS_DATA_DIR = dir;
+    try {
+      const base = Date.parse("2026-12-14T06:00:00.000Z");
+      let clock = base;
+      const nowMock = t.mock.method(Date, "now", () => clock);
+      const pollMock = t.mock.method(nativeMod.NativeLogTailer.prototype, "poll", async () => false);
+
+      let watchHandler:
+        | ((input: { windowMinutes: 30 | 60 }, ctx: { paseo: unknown; push: (s: unknown) => Promise<void>; signal: AbortSignal }) => void)
+        | null = null;
+      const server = {
+        addHook: () => () => {},
+        handle(contract: { name?: string }, handler: unknown) {
+          if (contract?.name === "livespeed.updates") watchHandler = handler as typeof watchHandler;
+        },
+      } as unknown as PluginServerContext;
+
+      const agent = {
+        id: `agy-${mode}`,
+        provider: "antigravity",
+        model: "gemini-4-neon",
+        title: `Settle ${mode}`,
+        status: "running",
+        activeTurn: { turnId: "t1", startedAt: new Date(base).toISOString() },
+      };
+      let timeline: (event: unknown) => void = () => assert.fail("timeline listener missing");
+      let update: (event: unknown) => void = () => assert.fail("snapshot listener missing");
+      let resolveSubscribed!: () => void;
+      const subscribedPromise = new Promise<void>((resolve) => {
+        resolveSubscribed = resolve;
+      });
+      const paseo = {
+        agents: {
+          list: async () => ({ entries: [{ agent }], subscription: { release: async () => {} } }),
+          subscribe: () => () => {},
+          ref: () => ({
+            refresh: async () => ({ agent }),
+            subscribe(listener: typeof update) {
+              update = listener;
+              return () => {};
+            },
+            timeline: {
+              subscribe(listener: typeof timeline) {
+                timeline = listener;
+                resolveSubscribed();
+                return Object.assign(() => {}, { ready: Promise.resolve() });
+              },
+            },
+          }),
+        },
+      };
+
+      const cleanup = registerLiveSpeed(server);
+      const abort = new AbortController();
+      const snapFor = (windowMinutes: 30 | 60) =>
+        new Promise<ReturnType<typeof sharedMod.LiveSpeedSnapshotSchema.parse>>((resolve) => {
+          const controller = new AbortController();
+          watchHandler!(
+            { windowMinutes },
+            {
+              paseo,
+              signal: controller.signal,
+              push: async (snap) => {
+                controller.abort();
+                resolve(sharedMod.LiveSpeedSnapshotSchema.parse(snap));
+              },
+            },
+          );
+        });
+
+      try {
+        watchHandler!({ windowMinutes: 30 }, { paseo, signal: abort.signal, push: async () => {} });
+        await subscribedPromise;
+        await setImmediate();
+
+        // Full turn: Burst 1 = 1,000 tok (3,600 chars) over 4s, then 48m silence, then Burst 2 = 10 tok (36 chars)
+        clock = base + 1_000;
+        timeline({ event: { type: "turn_started", turnId: "t-seg" } });
+        clock = base + 2_000;
+        timeline({ event: { type: "timeline", item: { type: "assistant_message", messageId: "m1", text: "a".repeat(1_800) } } });
+        clock = base + 6_000;
+        timeline({ event: { type: "timeline", item: { type: "assistant_message", messageId: "m1", text: "a".repeat(3_600) } } });
+
+        clock = base + 6_000 + 48 * 60_000;
+        timeline({ event: { type: "timeline", item: { type: "assistant_message", messageId: "m2", text: "b".repeat(36) } } });
+
+        // Settle via each of the 3 paths
+        clock += 500;
+        if (mode === "usage-mid-turn") {
+          update({ kind: "upsert", agent: { ...agent, status: "running", lastUsage: { outputTokens: 1_010 } } });
+        } else if (mode === "turn-ended-with-usage") {
+          timeline({ event: { type: "turn_completed", turnId: "t-seg", usage: { outputTokens: 1_010 } } });
+        } else {
+          timeline({ event: { type: "turn_completed", turnId: "t-seg" } });
+        }
+
+        const snap30 = await snapFor(30);
+        assert.equal(snap30.agents[0]!.output10m, 10, `${mode}: output10m must stay 10 after settlement`);
+        assert.equal(snap30.providers[0]!.outputWindow, 10, `${mode}: 30m outputWindow must stay 10`);
+        assert.equal(snap30.providers[0]!.callsWindow, 1, `${mode}: call count must remain 1`);
+        assert.equal(snap30.buckets.at(-1)!.outputTokens, 10, `${mode}: latest bucket holds 10`);
+        assert.equal(
+          snap30.buckets.slice(0, -1).reduce((sum, b) => sum + b.outputTokens, 0),
+          0,
+          `${mode}: all prior 30m silent buckets must stay 0`,
+        );
+
+        const snap60 = await snapFor(60);
+        assert.equal(snap60.agents[0]!.output10m, 10, `${mode}: 60m view output10m must stay 10`);
+        assert.equal(snap60.providers[0]!.outputWindow, 1_010, `${mode}: 60m outputWindow conserves 1010`);
+        const nonZero = snap60.buckets.filter((b) => b.outputTokens > 0);
+        assert.equal(nonZero.length, 2, `${mode}: exactly 2 non-zero buckets in 60m view`);
+        assert.equal(nonZero[0]!.outputTokens, 1_000, `${mode}: burst 1 stays at original bucket`);
+        assert.equal(nonZero[1]!.outputTokens, 10, `${mode}: burst 2 stays at latest bucket`);
+      } finally {
+        abort.abort();
+        await cleanup();
+        nowMock.mock.restore();
+        pollMock.mock.restore();
+      }
+    } finally {
+      if (originalDir === undefined) delete process.env.PASEO_PLUS_DATA_DIR;
+      else process.env.PASEO_PLUS_DATA_DIR = originalDir;
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+test("liveSpans compaction conserves all in-window output, preserves sliding-window accuracy, and enforces hard bound", () => {
+  const start = Date.parse("2026-12-14T07:00:00.000Z");
+  let clock = start;
+  const ledger = new ledgerMod.UnifiedSpeedLedger(start);
+
+  const tracker = new turnSpeedMod.AgentTurnTracker(
+    { agentId: "agy-compact", provider: "antigravity", model: "gemini-4-neon", title: "Compact Spans" },
+    {
+      charsPerToken: () => 3.6,
+      learnedCharsPerToken: () => undefined,
+      onCalibration: () => {},
+      now: () => clock,
+    },
+  );
+
+  tracker.dispatch({ t: "turn_started", at: clock, turnId: "t-compact" });
+
+  // First second: 1,000 tokens; then 360 more 1s-spaced 10-token spans interrupted by tools
+  tracker.dispatch({ t: "text", at: start, key: "m-0", text: "x".repeat(3_600), kind: "visible" });
+  tracker.dispatch({ t: "tool_started", at: start + 100 });
+  tracker.dispatch({ t: "tool_ended", at: start + 200 });
+
+  for (let i = 1; i <= 360; i++) {
+    clock = start + i * 1_000;
+    tracker.dispatch({ t: "text", at: clock, key: `m-${i}`, text: "x".repeat(36), kind: "visible" });
+    tracker.dispatch({ t: "tool_started", at: clock + 100 });
+    tracker.dispatch({ t: "tool_ended", at: clock + 200 });
+
+    if (i === 358 || i === 359 || i === 360) {
+      const expected = 1_000 + i * 10;
+      const snap = sharedMod.LiveSpeedSnapshotSchema.parse(ledger.buildSnapshot(clock + 300, 30, [tracker]));
+      const bucketTotal = snap.buckets.reduce((sum, b) => sum + b.outputTokens, 0);
+      assert.equal(snap.agents[0]!.output10m, expected, `at ${i + 1} spans: output10m must conserve ${expected}`);
+      assert.equal(snap.providers[0]!.outputWindow, expected, `at ${i + 1} spans: outputWindow must conserve ${expected}`);
+      assert.equal(bucketTotal, expected, `at ${i + 1} spans: bucket sum must conserve ${expected}`);
+    }
+  }
+
+  // Sliding window cut at start + 5s (inside the first 10s bucket): excludes t=0..4s (1000 + 40), leaves exactly 3560
+  const min10CutNow = start + 5_000 + 600_000;
+  const snapCut = sharedMod.LiveSpeedSnapshotSchema.parse(ledger.buildSnapshot(min10CutNow, 30, [tracker]));
+  assert.equal(snapCut.agents[0]!.output10m, 3_560, "min10 cut inside first 10s bucket must remain exact (3560)");
+
+  // Adversarial high-frequency bursts across 65+ minutes: stays strictly bounded <= 960 spans and conserves all in-window tokens
+  const stressBase = Date.parse("2026-12-14T10:00:00.000Z");
+  let stressClock = stressBase;
+  const stressLedger = new ledgerMod.UnifiedSpeedLedger(stressBase);
+  const stress = new turnSpeedMod.AgentTurnTracker(
+    { agentId: "agy-stress", provider: "antigravity", model: "gemini-4-neon", title: "Stress" },
+    {
+      charsPerToken: () => 3.6,
+      learnedCharsPerToken: () => undefined,
+      onCalibration: () => {},
+      now: () => stressClock,
+    },
+  );
+  stress.dispatch({ t: "turn_started", at: stressBase, turnId: "t-stress" });
+  // 2 bursts per second for 12 minutes = 1,440 spans (forces compaction across both 10s old and 1s recent tiers)
+  for (let i = 0; i < 1_440; i++) {
+    stressClock = stressBase + i * 500;
+    stress.dispatch({ t: "text", at: stressClock, key: `s-${i}`, text: "y".repeat(36), kind: "visible" });
+    stress.dispatch({ t: "tool_started", at: stressClock + 50 });
+    stress.dispatch({ t: "tool_ended", at: stressClock + 100 });
+  }
+  assert.ok(stress.liveSpans().length <= 960, `expected bounded liveSpans <= 960, got ${stress.liveSpans().length}`);
+  const stressSnap = sharedMod.LiveSpeedSnapshotSchema.parse(stressLedger.buildSnapshot(stressClock + 200, 30, [stress]));
+  assert.equal(stressSnap.providers[0]!.outputWindow, 14_400, "compaction across 1,440 spans must conserve 100% of tokens");
+  assert.equal(
+    stressSnap.buckets.reduce((sum, b) => sum + b.outputTokens, 0),
+    14_400,
+  );
+});
+
+test("seeded text remains visible and bounded between cumulative usage updates", () => {
+  const tracker = new turnSpeedMod.AgentTurnTracker(
+    { agentId: "seed-limit", provider: "antigravity" },
+    { charsPerToken: () => 3.6, learnedCharsPerToken: () => undefined, onCalibration: () => {} },
+  );
+  tracker.dispatch({ t: "turn_started", at: 0, observedFrom: 1 });
+  for (let i = 1; i <= 1440; i++) {
+    const at = i * 250;
+    tracker.dispatch({ t: "text", at, key: String(i), text: "a".repeat(36) });
+    assert.ok(tracker.liveSpans().length <= 960);
+    tracker.dispatch({ t: "usage", at: at + 1, usage: { output: 1000 + i * 10 } });
+    const spans = tracker.liveSpans();
+    assert.ok(spans.length <= 960);
+    assert.equal(spans.reduce((sum, span) => sum + span.chars, 0), i * 36);
+  }
+});
+
+test("seeded turns, mixed unattributed usage, >65m expired spans, and single-span pre-text silence preserve accurate settlement windows", async (t) => {
+  async function runCollectorScenario(
+    name: string,
+    fn: (ctx: {
+      base: number;
+      setClock: (v: number) => void;
+      emit: (event: unknown) => void;
+      pushAgent: (patch: Record<string, unknown>) => void;
+      snapFor: (windowMinutes: 30 | 60) => Promise<ReturnType<typeof sharedMod.LiveSpeedSnapshotSchema.parse>>;
+    }) => Promise<void>,
+    initialAgentPatch: Record<string, unknown> = {},
+    verifySaved?: (state: PersistedLiveSpeed, at: number) => void,
+  ) {
+    const dir = await mkdtemp(join(tmpdir(), `live-speed-edge-${name}-`));
+    const originalDir = process.env.PASEO_PLUS_DATA_DIR;
+    process.env.PASEO_PLUS_DATA_DIR = dir;
+    const base = Date.parse("2026-12-14T11:00:00.000Z");
+    let clock = base;
+    const nowMock = t.mock.method(Date, "now", () => clock);
+    const pollMock = t.mock.method(nativeMod.NativeLogTailer.prototype, "poll", async () => false);
+    try {
+      let watchHandler:
+        | ((input: { windowMinutes: 30 | 60 }, ctx: { paseo: unknown; push: (s: unknown) => Promise<void>; signal: AbortSignal }) => void)
+        | null = null;
+      const server = {
+        addHook: () => () => {},
+        handle(contract: { name?: string }, handler: unknown) {
+          if (contract?.name === "livespeed.updates") watchHandler = handler as typeof watchHandler;
+        },
+      } as unknown as PluginServerContext;
+
+      const agent = {
+        id: `agy-${name}`,
+        provider: "antigravity",
+        model: "gemini-4-neon",
+        title: `Edge ${name}`,
+        status: "running",
+        activeTurn: { turnId: "t-seed", startedAt: new Date(base).toISOString() },
+        ...initialAgentPatch,
+      };
+      let timeline: (event: unknown) => void = () => assert.fail("timeline listener missing");
+      let update: (event: unknown) => void = () => assert.fail("snapshot listener missing");
+      let resolveSubscribed!: () => void;
+      const subscribedPromise = new Promise<void>((resolve) => {
+        resolveSubscribed = resolve;
+      });
+      let resolveRefreshed!: () => void;
+      const refreshedPromise = new Promise<void>((resolve) => {
+        resolveRefreshed = resolve;
+      });
+      const paseo = {
+        agents: {
+          list: async () => ({ entries: [{ agent }], subscription: { release: async () => {} } }),
+          subscribe: () => () => {},
+          ref: () => ({
+            refresh: async () => {
+              resolveRefreshed();
+              return { agent };
+            },
+            subscribe(listener: typeof update) {
+              update = listener;
+              return () => {};
+            },
+            timeline: {
+              subscribe(listener: typeof timeline) {
+                timeline = listener;
+                resolveSubscribed();
+                return Object.assign(() => {}, { ready: Promise.resolve() });
+              },
+            },
+          }),
+        },
+      };
+
+      const cleanup = registerLiveSpeed(server);
+      const abort = new AbortController();
+      const snapFor = (windowMinutes: 30 | 60) =>
+        new Promise<ReturnType<typeof sharedMod.LiveSpeedSnapshotSchema.parse>>((resolve) => {
+          const controller = new AbortController();
+          watchHandler!(
+            { windowMinutes },
+            {
+              paseo,
+              signal: controller.signal,
+              push: async (snap) => {
+                controller.abort();
+                resolve(sharedMod.LiveSpeedSnapshotSchema.parse(snap));
+              },
+            },
+          );
+        });
+      try {
+        watchHandler!({ windowMinutes: 30 }, { paseo, signal: abort.signal, push: async () => {} });
+        await subscribedPromise;
+        await refreshedPromise;
+        await setImmediate();
+        await fn({
+          base,
+          setClock: (v) => {
+            clock = v;
+          },
+          emit: (event) => timeline({ event }),
+          pushAgent: (patch) => update({ kind: "upsert", agent: { ...agent, ...patch } }),
+          snapFor,
+        });
+      } finally {
+        abort.abort();
+        await cleanup();
+      }
+      if (verifySaved) verifySaved(JSON.parse(await readFile(join(dir, "live-speed.json"), "utf8")), clock);
+    } finally {
+      nowMock.mock.restore();
+      pollMock.mock.restore();
+      if (originalDir === undefined) delete process.env.PASEO_PLUS_DATA_DIR;
+      else process.env.PASEO_PLUS_DATA_DIR = originalDir;
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+
+  for (const count of [1, 1440]) {
+    await t.test(`seeded usage preserves visible output across settlement and disk reload (${count} bursts)`, async () => {
+      const expected = count * 10;
+      const total = expected + 1000;
+      function check(snap: ReturnType<typeof sharedMod.LiveSpeedSnapshotSchema.parse>) {
+        assert.equal(snap.agents[0]!.output10m, expected);
+        assert.equal(snap.providers[0]!.outputWindow, expected);
+        assert.equal(snap.buckets.reduce((sum, bucket) => sum + bucket.outputTokens, 0), expected);
+      }
+      await runCollectorScenario(`seed-${count}`, async ({ base, setClock, emit, pushAgent, snapFor }) => {
+        for (let i = 1; i <= count; i++) {
+          setClock(base + 1000 + i * 250);
+          emit({ type: "timeline", item: { type: "assistant_message", messageId: String(i), text: "a".repeat(36) } });
+          if (count > 1) pushAgent({ lastUsage: { outputTokens: 1000 + i * 10 } });
+        }
+        setClock(base + 2000 + count * 250);
+        check(await snapFor(30));
+        emit({ type: "turn_completed", turnId: "t-seed", usage: { outputTokens: total } });
+        check(await snapFor(30));
+      }, {}, (saved, at) => {
+        assert.equal(saved.liveCalls.length, 1);
+        const call = saved.liveCalls[0]!;
+        assert.equal(call.output, total);
+        assert.ok(call.spans && call.spans.length <= 960);
+        const restored = new ledgerMod.UnifiedSpeedLedger(at);
+        restored.hydrateFromDisk(saved, at);
+        check(restored.buildSnapshot(at, 30, []));
+      });
+    });
+  }
+
+  // 1. Seeded mid-turn (partial = true): 1000 tok, 48m silence, 10 tok, ends WITH usage -> output10m stays 10
+  await runCollectorScenario("seeded-usage", async ({ base, setClock, emit, snapFor }) => {
+    setClock(base + 1_000);
+    emit({ type: "timeline", item: { type: "assistant_message", messageId: "m1", text: "a".repeat(1_800) } });
+    setClock(base + 5_000);
+    emit({ type: "timeline", item: { type: "assistant_message", messageId: "m1", text: "a".repeat(3_600) } });
+    setClock(base + 5_000 + 48 * 60_000);
+    emit({ type: "timeline", item: { type: "assistant_message", messageId: "m2", text: "b".repeat(36) } });
+    setClock(base + 5_500 + 48 * 60_000);
+    emit({ type: "turn_completed", turnId: "t-seed", usage: { outputTokens: 1_010 } });
+
+    const snap30 = await snapFor(30);
+    assert.equal(snap30.agents[0]!.output10m, 10, "seeded turn with usage must keep output10m at 10");
+    assert.equal(snap30.buckets.at(-1)!.outputTokens, 10);
+    const snap60 = await snapFor(60);
+    const nonZero = snap60.buckets.filter((b) => b.outputTokens > 0);
+    assert.equal(nonZero.length, 2);
+    assert.equal(nonZero[0]!.outputTokens, 1_000);
+    assert.equal(nonZero[1]!.outputTokens, 10);
+  });
+
+  // 2. Mixed unattributed usage (100 hidden tok) + 1000 tok + 48m silence + 10 tok, ends WITHOUT usage
+  await runCollectorScenario("mixed-unattr", async ({ base, setClock, emit, pushAgent, snapFor }) => {
+    setClock(base + 1_000);
+    emit({ type: "turn_started", turnId: "t-mix" });
+    setClock(base + 1_500);
+    emit({ type: "timeline", item: { type: "assistant_message", messageId: "h", text: "ok" } });
+    setClock(base + 2_000);
+    pushAgent({ status: "running", lastUsage: { outputTokens: 100 } });
+    setClock(base + 3_000);
+    emit({ type: "timeline", item: { type: "assistant_message", messageId: "m1", text: "a".repeat(3_600) } });
+    setClock(base + 3_000 + 48 * 60_000);
+    emit({ type: "timeline", item: { type: "assistant_message", messageId: "m2", text: "b".repeat(36) } });
+    setClock(base + 3_500 + 48 * 60_000);
+    emit({ type: "turn_completed", turnId: "t-mix" });
+
+    const snap30 = await snapFor(30);
+    assert.equal(snap30.agents[0]!.output10m, 10, "mixed unattributed + observed must keep output10m at 10");
+    assert.equal(snap30.buckets.at(-1)!.outputTokens, 10);
+  });
+
+  // 3. Expired >65m span (1000 tok) dropped during compaction -> settlement must NOT reallocate it to recent spans
+  await runCollectorScenario("expired-weight", async ({ base, setClock, emit, snapFor }) => {
+    setClock(base + 1_000);
+    emit({ type: "turn_started", turnId: "t-exp" });
+    setClock(base + 2_000);
+    emit({ type: "timeline", item: { type: "assistant_message", messageId: "old", text: "a".repeat(3_600) } });
+
+    // Jump 66 minutes forward and emit 605 spans (forces compaction that drops the >65m old span into droppedLiveChars)
+    const resumeAt = base + 2_000 + 66 * 60_000;
+    for (let i = 0; i < 605; i++) {
+      const tAt = resumeAt + i * 500;
+      setClock(tAt);
+      emit({ type: "timeline", item: { type: "assistant_message", messageId: `r-${i}`, text: "b".repeat(36) } });
+      emit({ type: "timeline", item: { type: "tool_call", callId: `c-${i}`, name: "run_command", status: "running" } });
+      setClock(tAt + 50);
+      emit({ type: "timeline", item: { type: "tool_call", callId: `c-${i}`, name: "run_command", status: "completed" } });
+    }
+    setClock(resumeAt + 605 * 500 + 500);
+    emit({ type: "turn_completed", turnId: "t-exp", usage: { outputTokens: 1_000 + 605 * 10 } });
+
+    const snap30 = await snapFor(30);
+    assert.equal(snap30.agents[0]!.output10m, 6_050, "expired >65m output must NOT be reallocated to recent 10m");
+    assert.equal(snap30.providers[0]!.outputWindow, 6_050, "expired >65m output must NOT inflate 30m outputWindow");
+  });
+
+  // 4. Single-span output after 48m pre-text silence, ended WITHOUT usage 500ms later
+  await runCollectorScenario("pre-text-silence", async ({ base, setClock, emit, snapFor }) => {
+    setClock(base + 1_000);
+    emit({ type: "turn_started", turnId: "t-pre" });
+    const burstAt = base + 1_000 + 48 * 60_000;
+    setClock(burstAt);
+    emit({ type: "timeline", item: { type: "assistant_message", messageId: "m1", text: "a".repeat(1_800) } });
+    setClock(burstAt + 500);
+    emit({ type: "timeline", item: { type: "assistant_message", messageId: "m1", text: "a".repeat(3_600) } });
+    setClock(burstAt + 1_000);
+    emit({ type: "turn_completed", turnId: "t-pre" });
+
+    const snap30 = await snapFor(30);
+    const nonZero = snap30.buckets.filter((b) => b.outputTokens > 0);
+    assert.equal(nonZero.length, 1, "single burst after 48m pre-text silence must occupy only 1 bucket");
+    assert.equal(nonZero[0]!.outputTokens, 1_000);
+    assert.equal(snap30.providers[0]!.outputWindow, 1_000);
+  });
+});
+
+test("hydrateFromDisk and upsertCall strictly reject malformed persisted spans and safely fall back to legacy handling", () => {
+  const now = Date.parse("2026-12-14T12:00:00.000Z");
+  const ledger = new ledgerMod.UnifiedSpeedLedger(now);
+  const baseCall = {
+    key: "live:agy:bad:step:0",
+    provider: "antigravity",
+    source: "live-stream" as const,
+    sessionId: "agy",
+    parentSessionId: null,
+    agentId: "agy",
+    model: "gemini-4-neon",
+    start: now - 5_000,
+    at: now - 1_000,
+    input: 100,
+    cacheRead: 0,
+    cacheWrite: 0,
+    output: 100,
+  };
+
+  // Corrupt spans: null entry, float output, and sum > call.output
+  const malformedPersisted = {
+    version: 1 as const,
+    calibrations: {},
+    liveCalls: [
+      { ...baseCall, key: "bad-null", spans: [null, { start: null, at: now - 1_000, output: 50 }] },
+      { ...baseCall, key: "bad-float", spans: [{ start: null, at: now - 1_000, output: 12.5 }] },
+      { ...baseCall, key: "bad-over", spans: [{ start: null, at: now - 1_000, output: 150 }] },
+      { ...baseCall, key: "bad-future", spans: [{ start: null, at: now, output: 50 }] },
+    ] as unknown as PersistedLiveSpeed["liveCalls"],
+  };
+
+  ledger.hydrateFromDisk(malformedPersisted, now);
+  const snap = sharedMod.LiveSpeedSnapshotSchema.parse(ledger.buildSnapshot(now, 30, []));
+  assert.equal(snap.providers[0]!.outputWindow, 400);
+
+  // Subsequent same-key upsert must NOT throw in spansEqual
+  assert.doesNotThrow(() => {
+    ledger.upsertCall({ ...baseCall, key: "bad-null", output: 120 }, now);
+  });
+});
+
+test("point-event live spans at exact startAt and min10 left boundaries stay consistent with buckets, and out-of-order text keeps lastOutputAt monotonic", () => {
+  const now = Date.parse("2026-12-14T08:30:05.000Z");
+  const endBucket = bucketsMod.bucketFloor(now);
+  const startAt30 = endBucket - (30 * 6 - 1) * sharedMod.LIVE_SPEED_BUCKET_MS;
+  const min10 = now - 600_000;
+
+  // 1. Exact startAt left boundary (1ms span -> validStart returns null -> point event at startAt)
+  for (const offset of [-1, 0, 1]) {
+    const ledger = new ledgerMod.UnifiedSpeedLedger(now);
+    let clock = startAt30 - 10;
+    const tracker = new turnSpeedMod.AgentTurnTracker(
+      { agentId: `agy-edge-${offset}`, provider: "antigravity", model: "gemini-4-neon", title: "Edge" },
+      {
+        charsPerToken: () => 3.6,
+        learnedCharsPerToken: () => undefined,
+        onCalibration: () => {},
+        now: () => clock,
+      },
+    );
+    tracker.dispatch({ t: "turn_started", at: startAt30 - 10, turnId: "edge" });
+    clock = startAt30 + offset - 1;
+    tracker.dispatch({ t: "text", at: clock, key: "m1", text: "a".repeat(180), kind: "visible" });
+    clock = startAt30 + offset;
+    tracker.dispatch({ t: "text", at: clock, key: "m1", text: "a".repeat(360), kind: "visible" });
+
+    const snap = sharedMod.LiveSpeedSnapshotSchema.parse(ledger.buildSnapshot(now, 30, [tracker]));
+    const bucketSum = snap.buckets.reduce((sum, b) => sum + b.outputTokens, 0);
+    const expected = offset >= 0 ? 100 : 0;
+    assert.equal(snap.providers[0]!.outputWindow, expected, `startAt offset=${offset}: outputWindow`);
+    assert.equal(bucketSum, expected, `startAt offset=${offset}: bucketSum`);
+  }
+
+  // 2. Exact min10 left boundary (1ms span ending at min10 - 1, min10, min10 + 1)
+  for (const offset of [-1, 0, 1]) {
+    const ledger = new ledgerMod.UnifiedSpeedLedger(now);
+    let clock = min10 - 10;
+    const tracker = new turnSpeedMod.AgentTurnTracker(
+      { agentId: `agy-m10-${offset}`, provider: "antigravity", model: "gemini-4-neon", title: "M10" },
+      {
+        charsPerToken: () => 3.6,
+        learnedCharsPerToken: () => undefined,
+        onCalibration: () => {},
+        now: () => clock,
+      },
+    );
+    tracker.dispatch({ t: "turn_started", at: min10 - 10, turnId: "m10" });
+    clock = min10 + offset - 1;
+    tracker.dispatch({ t: "text", at: clock, key: "m1", text: "a".repeat(180), kind: "visible" });
+    clock = min10 + offset;
+    tracker.dispatch({ t: "text", at: clock, key: "m1", text: "a".repeat(360), kind: "visible" });
+
+    const snap = sharedMod.LiveSpeedSnapshotSchema.parse(ledger.buildSnapshot(now, 30, [tracker]));
+    assert.equal(snap.agents[0]!.output10m, offset >= 0 ? 100 : 0, `min10 offset=${offset}: output10m`);
+  }
+
+  // 3. Out-of-order text timestamps (1s -> 11s -> 2s) keep lastOutputAt monotonic at 11s
+  const base = Date.parse("2026-12-14T09:00:00.000Z");
+  let clock = base;
+  const ledger = new ledgerMod.UnifiedSpeedLedger(base);
+  const tracker = new turnSpeedMod.AgentTurnTracker(
+    { agentId: "agy-ooo", provider: "antigravity", model: "gemini-4-neon", title: "OOO" },
+    {
+      charsPerToken: () => 3.6,
+      learnedCharsPerToken: () => undefined,
+      onCalibration: () => {},
+      now: () => clock,
+    },
+  );
+  tracker.dispatch({ t: "turn_started", at: base, turnId: "ooo" });
+  clock = base + 1_000;
+  tracker.dispatch({ t: "text", at: base + 1_000, key: "m1", text: "a".repeat(180), kind: "visible" });
+  clock = base + 11_000;
+  tracker.dispatch({ t: "text", at: base + 11_000, key: "m2", text: "b".repeat(180), kind: "visible" });
+  // Late out-of-order chunk timestamped at 2s arrives at wall clock 11s
+  tracker.dispatch({ t: "text", at: base + 2_000, key: "m3", text: "c".repeat(180), kind: "visible" });
+
+  assert.equal(tracker.lastOutputAt(), base + 11_000, "lastOutputAt must stay monotonic");
+  const snap = sharedMod.LiveSpeedSnapshotSchema.parse(ledger.buildSnapshot(base + 11_000, 30, [tracker]));
+  const row = snap.agents[0]!;
+  assert.equal(row.lastOutputAt, base + 11_000);
+  assert.ok(sharedMod.resolveAgentDisplayRate(row, snap.generatedAt).rate > 0, "must not falsely report idle at 11s");
+  assert.equal(row.output10m, 150, "all 3 out-of-order bursts conserve 150 tokens");
+});

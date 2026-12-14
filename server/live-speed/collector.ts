@@ -1,6 +1,7 @@
 import { readFile } from "node:fs/promises";
 import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
 import {
+  LIVE_SPEED_BUCKET_MS,
   resetLiveSpeedRpc,
   watchLiveSpeedSubscription,
   type LiveSpeedSnapshot,
@@ -11,11 +12,17 @@ import { extractSessionId } from "../paseo-session";
 import { MAX_VALID_TURN_MS, validStart } from "./buckets";
 import type { LiveTimingEntry } from "../token-stats/store";
 import { TOKEN_SOURCES, type TokenSource } from "../../shared/token-stats";
-import { NATIVE_LOG_PROVIDERS, UnifiedSpeedLedger, type PersistedLiveSpeed } from "./ledger";
+import {
+  NATIVE_LOG_PROVIDERS,
+  UnifiedSpeedLedger,
+  type LedgerOutputSpan,
+  type PersistedLiveSpeed,
+} from "./ledger";
 import { NativeLogTailer, type NativeLogCall } from "./native-logs";
 import {
   AgentTurnTracker,
   DEFAULT_MAX_TOK_PER_SEC,
+  type LiveCharSpanSet,
   type StepRecord,
   type TurnMeterState,
   type TurnSummary,
@@ -92,6 +99,51 @@ function isSubAgentCall(item: { name?: string; detail?: { type?: string } }): bo
 
 function sessionIdOf(agent: AgentSnapshot): string | null {
   return extractSessionId(agent.runtimeInfo?.sessionId ?? agent.persistence?.sessionId);
+}
+
+function allocateOutputSpans(
+  spanSet: LiveCharSpanSet,
+  totalOutput: number,
+  callAt: number,
+  callStart: number | null,
+  maxObservedOutput?: number,
+): LedgerOutputSpan[] | undefined {
+  const { spans, droppedChars } = spanSet;
+  if (totalOutput <= 0) return undefined;
+  if (spans.length === 0) {
+    return droppedChars > 0 ? [] : undefined;
+  }
+  const single = spans.length === 1 ? spans[0]! : null;
+  const singleMatchesCallRange =
+    single !== null &&
+    droppedChars === 0 &&
+    callAt - single.end <= LIVE_SPEED_BUCKET_MS &&
+    (maxObservedOutput === undefined || maxObservedOutput >= totalOutput) &&
+    callStart !== null &&
+    Math.abs(single.start - callStart) <= LIVE_SPEED_BUCKET_MS;
+  if (singleMatchesCallRange) return undefined;
+
+  const inWindowChars = spans.reduce((sum, s) => sum + s.chars, 0);
+  const totalChars = droppedChars + inWindowChars;
+  if (totalChars <= 0) return droppedChars > 0 ? [] : undefined;
+  const targetTotal =
+    maxObservedOutput !== undefined ? Math.min(totalOutput, Math.max(0, maxObservedOutput)) : totalOutput;
+  if (targetTotal <= 0) return [];
+
+  const out: LedgerOutputSpan[] = [];
+  let accChars = droppedChars;
+  let accTokens = Math.round((droppedChars / totalChars) * targetTotal);
+  for (const span of spans) {
+    accChars += span.chars;
+    const nextTokens = Math.round((accChars / totalChars) * targetTotal);
+    const tokens = Math.max(0, nextTokens - accTokens);
+    accTokens = nextTokens;
+    if (tokens <= 0) continue;
+    const end = Math.min(callAt, Math.max(span.start, span.end));
+    const start = validStart(Math.min(end, span.start), end, MAX_VALID_TURN_MS);
+    out.push({ start, at: end, output: tokens });
+  }
+  return out;
 }
 
 async function readPersistedState(filePath: string): Promise<PersistedLiveSpeed | null> {
@@ -269,6 +321,9 @@ export function registerLiveSpeed(
     extraCacheWrite = 0,
   ): boolean {
     const turnTag = state.turnId ?? String(state.startedAt ?? step.endAt);
+    const output = Math.round(step.outTokens);
+    const start = validStart(step.startAt, step.endAt);
+    const spans = allocateOutputSpans(tracker.stepSpans(step.index), output, step.endAt, start);
     return ledger.upsertCall(
       {
         key: `live:${tracker.agentId}:${turnTag}:step:${step.index}`,
@@ -278,12 +333,13 @@ export function registerLiveSpeed(
         parentSessionId: null,
         agentId: tracker.agentId,
         model: tracker.model,
-        start: validStart(step.startAt, step.endAt),
+        start,
         at: step.endAt,
         input: step.inputTokens + extraInput,
         cacheRead: step.cachedTokens + extraCached,
         cacheWrite: step.cacheWriteTokens + extraCacheWrite,
-        output: Math.round(step.outTokens),
+        output,
+        ...(spans !== undefined ? { spans } : {}),
       },
       Date.now(),
     );
@@ -328,7 +384,12 @@ export function registerLiveSpeed(
     options.onActivity?.();
   }
 
-  function recordTurnRemainder(tracker: AgentTurnTracker, summary: TurnSummary, state: TurnMeterState): void {
+  function recordTurnRemainder(
+    tracker: AgentTurnTracker,
+    summary: TurnSummary,
+    state: TurnMeterState,
+    remainderSpans: LiveCharSpanSet = { spans: [], droppedChars: 0 },
+  ): void {
     const endedAt = state.endedAt ?? Date.now();
     const turnTag = state.turnId ?? String(state.startedAt ?? endedAt);
     const key = `live:${tracker.agentId}:${turnTag}:rem`;
@@ -390,6 +451,13 @@ export function registerLiveSpeed(
       !summary.partial && !hasUnattributedUsage && activeMs >= 250
         ? validStart(endedAt - activeMs, endedAt, MAX_VALID_TURN_MS)
         : null;
+    const observedChars =
+      remainderSpans.droppedChars + remainderSpans.spans.reduce((sum, s) => sum + s.chars, 0);
+    const maxObservedOutput =
+      summary.partial || hasUnattributedUsage
+        ? Math.round(observedChars / ledger.charsPerTokenFor(tracker.model))
+        : undefined;
+    const spans = allocateOutputSpans(remainderSpans, remainder, endedAt, start, maxObservedOutput);
 
     ledger.upsertCall(
       {
@@ -406,6 +474,7 @@ export function registerLiveSpeed(
         cacheRead: remCached,
         cacheWrite: remCacheWrite,
         output: remainder,
+        ...(spans !== undefined ? { spans } : {}),
       },
       Date.now(),
     );
@@ -433,13 +502,16 @@ export function registerLiveSpeed(
         .map((p) => (p && typeof p.id === "string" ? p.id : null))
         .filter((id): id is string => id !== null),
     );
-    const wasEmpty = obs.pendingWaits.size === 0;
     obs.pendingWaits.clear();
     for (const id of nextIds) obs.pendingWaits.add(id);
-    if (wasEmpty && obs.pendingWaits.size > 0) {
-      obs.tracker.dispatch({ t: "user_wait_started", at });
-    } else if (!wasEmpty && obs.pendingWaits.size === 0) {
-      obs.tracker.dispatch({ t: "user_wait_ended", at });
+    if (obs.pendingWaits.size > 0) {
+      if (obs.tracker.state.pausedAt === null && obs.tracker.dispatch({ t: "user_wait_started", at })) {
+        scheduleBroadcast();
+      }
+    } else if (obs.tracker.state.pausedAt !== null) {
+      if (obs.tracker.dispatch({ t: "user_wait_ended", at })) {
+        scheduleBroadcast();
+      }
     }
   }
 
@@ -464,14 +536,12 @@ export function registerLiveSpeed(
         });
         if (obs.openTools.size > 0) obs.tracker.dispatch({ t: "tool_started", at: now });
         if (obs.openSubCalls.size > 0) obs.tracker.dispatch({ t: "delegated_started", at: now });
+        if (obs.pendingWaits.size > 0) obs.tracker.dispatch({ t: "user_wait_started", at: now });
         scheduleBroadcast();
       }
       syncWaitsFromSnapshot(obs, snapshot, now);
     } else if (obs.tracker.state.phase === "running") {
       const kind = snapshot.status === "error" ? "failed" : "completed";
-      obs.openTools.clear();
-      obs.openSubCalls.clear();
-      obs.pendingWaits.clear();
       if (
         obs.tracker.dispatch({
           t: "turn_ended",
@@ -481,6 +551,11 @@ export function registerLiveSpeed(
           provisional: true,
         })
       ) {
+        if (obs.tracker.state.phase !== "running") {
+          obs.openTools.clear();
+          obs.openSubCalls.clear();
+          obs.pendingWaits.clear();
+        }
         broadcastNow();
         scheduleBroadcast();
       }
@@ -546,8 +621,8 @@ export function registerLiveSpeed(
               void nativeTailer.poll(true).catch(() => {});
               scheduleBroadcast();
             }
-          : (summary, state) => {
-              recordTurnRemainder(tracker, summary, state);
+          : (summary, state, spans) => {
+              recordTurnRemainder(tracker, summary, state, spans);
               options.onActivity?.();
             },
       },
@@ -570,12 +645,14 @@ export function registerLiveSpeed(
 
       switch (ev.type) {
         case "turn_started": {
-          openTools.clear();
-          openSubCalls.clear();
-          pendingWaits.clear();
           const at = parseTurnStart(evTs, now);
           const turnId = "turnId" in ev && typeof ev.turnId === "string" ? ev.turnId : null;
-          if (tracker.dispatch({ t: "turn_started", at, turnId })) scheduleBroadcast();
+          if (tracker.dispatch({ t: "turn_started", at, turnId })) {
+            openTools.clear();
+            openSubCalls.clear();
+            pendingWaits.clear();
+            scheduleBroadcast();
+          }
           break;
         }
         case "turn_completed":
@@ -584,9 +661,6 @@ export function registerLiveSpeed(
           const turnId = "turnId" in ev && typeof ev.turnId === "string" ? ev.turnId : null;
           const kind = ev.type === "turn_completed" ? "completed" : ev.type === "turn_failed" ? "failed" : "canceled";
           const usage = "usage" in ev ? mapUsage(ev.usage) ?? undefined : undefined;
-          openTools.clear();
-          openSubCalls.clear();
-          pendingWaits.clear();
           if (
             tracker.dispatch({
               t: "turn_ended",
@@ -597,6 +671,11 @@ export function registerLiveSpeed(
               maxTokPerSec: DEFAULT_MAX_TOK_PER_SEC,
             })
           ) {
+            if (tracker.state.phase !== "running") {
+              openTools.clear();
+              openSubCalls.clear();
+              pendingWaits.clear();
+            }
             broadcastNow();
             scheduleBroadcast();
           }
@@ -605,9 +684,10 @@ export function registerLiveSpeed(
         case "permission_requested": {
           const reqId = "request" in ev && ev.request && typeof ev.request.id === "string" ? ev.request.id : null;
           if (reqId) {
-            const wasEmpty = pendingWaits.size === 0;
             pendingWaits.add(reqId);
-            if (wasEmpty && tracker.dispatch({ t: "user_wait_started", at: now })) scheduleBroadcast();
+            if (tracker.state.pausedAt === null && tracker.dispatch({ t: "user_wait_started", at: now })) {
+              scheduleBroadcast();
+            }
           }
           break;
         }
@@ -838,10 +918,10 @@ export function registerLiveSpeed(
         context.paseo,
       );
       if (obs) {
-        obs.openTools.clear();
-        obs.openSubCalls.clear();
-        obs.pendingWaits.clear();
         if (obs.tracker.dispatch({ t: "turn_started", at: Date.now(), turnId })) {
+          obs.openTools.clear();
+          obs.openSubCalls.clear();
+          obs.pendingWaits.clear();
           scheduleBroadcast();
         }
       } else if (NATIVE_LOG_PROVIDERS.has(agent.provider)) {
@@ -908,6 +988,11 @@ export function registerLiveSpeed(
           maxTokPerSec: DEFAULT_MAX_TOK_PER_SEC,
         })
       ) {
+        if (obs.tracker.state.phase !== "running") {
+          obs.openTools.clear();
+          obs.openSubCalls.clear();
+          obs.pendingWaits.clear();
+        }
         broadcastNow();
         scheduleBroadcast();
       }
@@ -916,9 +1001,10 @@ export function registerLiveSpeed(
       if (disposed) return;
       const obs = observers.get(agent.id);
       if (!obs) return;
-      const wasEmpty = obs.pendingWaits.size === 0;
       obs.pendingWaits.add(request.id);
-      if (wasEmpty && obs.tracker.dispatch({ t: "user_wait_started", at: Date.now() })) scheduleBroadcast();
+      if (obs.tracker.state.pausedAt === null && obs.tracker.dispatch({ t: "user_wait_started", at: Date.now() })) {
+        scheduleBroadcast();
+      }
     }),
     server.addHook("agent.permission.after", async ({ agent, requestId }) => {
       if (disposed) return;
