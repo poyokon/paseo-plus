@@ -1,0 +1,417 @@
+import {
+  FACTORY_STAGE_IDS,
+  FACTORY_STAGE_META,
+  FACTORY_TEMPLATES,
+  FactorySettingsSchema,
+  factoryStartRunRpc,
+  type FactoryAgentPermission,
+  type FactoryControlRunInput,
+  type FactoryGateKind,
+  type FactoryResolveGateInput,
+  type FactoryRole,
+  type FactoryRoleAgent,
+  type FactoryRun,
+  type FactoryStageId,
+  type FactoryStageRecord,
+  type FactoryStartRunInput,
+} from "../../shared/factory";
+import { STAGE_SUCCESS_DECISIONS, isAutomatic, type AutomaticStage, type StageVerdict } from "./verdict";
+
+export type CreateFactoryRunInput = FactoryStartRunInput &
+  Pick<FactoryRun, "id" | "workspaceName" | "projectName" | "cwd"> &
+  Partial<Pick<FactoryRun, "providerAgentId" | "cleanupWorktreeOnClose">>;
+
+export type StageAgentInfo = Omit<FactoryRoleAgent, "role" | "updatedAt"> &
+  Partial<Pick<FactoryRoleAgent, "role" | "updatedAt">>;
+
+export function getStageOwnerRole(run: FactoryRun, stageId: FactoryStageId): FactoryRole {
+  return stageId === "implement" || stageId === "rework"
+    ? run.implementerRole
+    : FACTORY_STAGE_META[stageId].defaultRole;
+}
+
+function emptyStage(id: FactoryStageId): FactoryStageRecord {
+  const { title, defaultRole } = FACTORY_STAGE_META[id];
+  return {
+    id, title, role: defaultRole, status: "pending", attempt: 0, reworkRound: 0,
+    agentId: null, profileName: null, startedAt: null, finishedAt: null,
+    summary: null, findings: [], error: null,
+    artifacts: { changedFiles: [], verificationCommands: [], commitSha: null, prUrl: null, reviewUrl: null },
+  };
+}
+
+function stage(run: FactoryRun, id = run.currentStageId): FactoryStageRecord {
+  const record = run.stages.find(item => item.id === id);
+  if (!record) throw new Error("Missing factory stage: " + id);
+  return record;
+}
+
+function log(run: FactoryRun, event: string, detail: string) {
+  run.history.push({
+    id: run.id + ":" + run.history.length,
+    at: run.updatedAt,
+    stageId: run.currentStageId,
+    role: run.currentRole,
+    event,
+    detail,
+    agentId: run.activeAgentId,
+  });
+}
+
+function draft(run: FactoryRun, nowIso: string, runId = run.id): FactoryRun {
+  if (runId !== run.id) throw new Error("Run ID mismatch");
+  if (run.status === "completed" || run.status === "canceled") throw new Error("Run has ended");
+  return { ...structuredClone(run), updatedAt: nowIso };
+}
+
+function runningStage(run: FactoryRun, id: FactoryStageId): AutomaticStage {
+  if (!isAutomatic(id) || id !== run.currentStageId || run.status !== "running" ||
+      run.pendingGate || stage(run).status !== "running") {
+    throw new Error("Stage is not running: " + id);
+  }
+  return id;
+}
+
+function setRoleStatus(run: FactoryRun, role: FactoryRole, status: string) {
+  const existing = run.roleAgents[role];
+  if (existing) run.roleAgents[role] = { ...existing, status, updatedAt: run.updatedAt };
+}
+
+function selectStage(run: FactoryRun, id: FactoryStageId, findings: string[] = []) {
+  run.currentStageId = id;
+  run.currentRole = getStageOwnerRole(run, id);
+  run.activeAgentId = null;
+  run.pendingGate = null;
+  run.pendingPermission = null;
+  const index = run.stages.findIndex(item => item.id === id);
+  if (index < 0) throw new Error("Missing factory stage: " + id);
+  const record = emptyStage(id);
+  record.role = run.currentRole;
+  record.attempt = run.stages[index].attempt;
+  record.reworkRound = run.reworkCount;
+  record.findings = [...findings];
+  run.stages[index] = record;
+  return record;
+}
+
+function start(run: FactoryRun, id: AutomaticStage, findings?: string[]) {
+  const record = selectStage(run, id, findings);
+  record.status = "running";
+  record.attempt++;
+  record.startedAt = run.updatedAt;
+  run.status = "running";
+  log(run, "stage_started", record.title);
+  return run;
+}
+
+function waitForGate(
+  run: FactoryRun,
+  kind: FactoryGateKind,
+  nextStageId: AutomaticStage,
+  title: string,
+  summary: string,
+) {
+  run.status = "waiting_gate";
+  run.activeAgentId = null;
+  run.pendingPermission = null;
+  run.pendingGate = {
+    id: run.id + ":gate:" + run.history.length,
+    kind, stageId: run.currentStageId, nextStageId, title, summary,
+    createdAt: run.updatedAt,
+    allowCleanupToggle: kind === "close",
+  };
+  log(run, "waiting_gate", title + "：" + summary);
+  return run;
+}
+
+function advance(run: FactoryRun, id: AutomaticStage, summary: string, findings?: string[]) {
+  if (run.gatePolicy !== "step-by-step") return start(run, id, findings);
+  const record = selectStage(run, id, findings);
+  record.status = "waiting_gate";
+  return waitForGate(run, "stage_approval", id, "确认进入" + record.title, summary);
+}
+
+function mandatoryGate(run: FactoryRun, id: "release_gate" | "close_gate", summary: string) {
+  const record = selectStage(run, id);
+  record.status = "waiting_gate";
+  record.startedAt = run.updatedAt;
+  record.attempt++;
+  return id === "release_gate"
+    ? waitForGate(run, "release", "review", record.title, summary)
+    : waitForGate(run, "close", "closing", record.title, summary);
+}
+
+export function createFactoryRun(input: CreateFactoryRunInput, nowIso: string): FactoryRun {
+  const request = factoryStartRunRpc.input.parse(input);
+  const defaults = FactorySettingsSchema.parse({});
+  const templateId = request.templateId ?? defaults.defaultTemplateId;
+  const template = FACTORY_TEMPLATES.find(item => item.id === templateId);
+  if (!template) throw new Error("Unknown factory template");
+  const run: FactoryRun = {
+    id: input.id,
+    workspaceId: request.workspaceId,
+    workspaceName: input.workspaceName,
+    projectName: input.projectName,
+    cwd: input.cwd,
+    title: request.title?.trim() || request.requirement.split("\n")[0],
+    requirement: request.requirement,
+    templateId,
+    gatePolicy: request.gatePolicy ?? defaults.defaultGatePolicy,
+    status: "running",
+    currentStageId: "intake",
+    currentRole: "supervisor",
+    activeAgentId: null,
+    providerAgentId: input.providerAgentId ?? null,
+    reworkCount: 0,
+    maxAutoRework: request.maxAutoRework ?? defaults.maxAutoRework,
+    implementerRole: "developer",
+    skipDesign: template.skipDesignByDefault,
+    acceptanceCriteria: [],
+    designNotes: null,
+    deliveryReport: null,
+    prTitle: null,
+    prBody: null,
+    prUrl: null,
+    reviewUrl: null,
+    pendingGate: null,
+    pendingPermission: null,
+    stages: FACTORY_STAGE_IDS.map(emptyStage),
+    roleAgents: {},
+    history: [],
+    createdAt: nowIso,
+    updatedAt: nowIso,
+    completedAt: null,
+    cleanupWorktreeOnClose: input.cleanupWorktreeOnClose ?? defaults.cleanupWorktreeByDefault,
+  };
+  if (run.skipDesign) stage(run, "design").status = "skipped";
+  return start(run, "intake");
+}
+
+export function bindStageAgent(run: FactoryRun, stageId: FactoryStageId, info: StageAgentInfo, nowIso: string): FactoryRun {
+  runningStage(run, stageId);
+  const role = getStageOwnerRole(run, stageId);
+  if (info.role && info.role !== role) throw new Error("Stage role mismatch");
+  const next = draft(run, nowIso);
+  next.activeAgentId = info.agentId;
+  next.pendingPermission = null;
+  next.roleAgents[role] = { ...info, role, status: "running", updatedAt: nowIso };
+  const record = stage(next);
+  record.agentId = info.agentId;
+  record.profileName = info.profileName;
+  log(next, "agent_bound", info.profileName);
+  return next;
+}
+
+export function setPendingPermission(
+  run: FactoryRun, permission: FactoryAgentPermission | null, nowIso: string,
+): FactoryRun {
+  const next = draft(run, nowIso);
+  next.pendingPermission = permission ? { ...permission } : null;
+  if (permission) {
+    setRoleStatus(next, permission.role, "permission");
+    log(next, "permission_requested", permission.title || permission.name);
+  } else if (next.status === "running") {
+    setRoleStatus(next, next.currentRole, "running");
+  }
+  return next;
+}
+
+function requestRework(run: FactoryRun, summary: string) {
+  const record = stage(run);
+  record.status = "rework";
+  record.finishedAt = run.updatedAt;
+  if (!record.findings.length) record.findings = [summary];
+  run.reworkCount++;
+  run.reviewUrl = null;
+  run.deliveryReport = null;
+  if (run.reworkCount > run.maxAutoRework) {
+    return waitForGate(run, "rework_escalation", "rework", "返工次数超限，确认继续一次", summary);
+  }
+  return advance(run, "rework", summary, record.findings);
+}
+
+function finishStage(run: FactoryRun, id: AutomaticStage, summary: string) {
+  switch (id) {
+    case "intake":
+      if (run.skipDesign) {
+        const design = stage(run, "design");
+        design.status = "skipped";
+        design.finishedAt = run.updatedAt;
+      }
+      return advance(run, run.skipDesign ? "implement" : "design", summary);
+    case "design":
+      return advance(run, "implement", summary);
+    case "implement":
+    case "rework":
+      return advance(run, "test", summary);
+    case "test":
+      return advance(run, "deliver", summary);
+    case "deliver":
+      return mandatoryGate(run, "release_gate", summary);
+    case "review":
+      return mandatoryGate(run, "close_gate", summary);
+    case "closing": {
+      const record = selectStage(run, "completed");
+      record.status = "passed";
+      record.startedAt = record.finishedAt = run.completedAt = run.updatedAt;
+      record.attempt++;
+      run.status = "completed";
+      log(run, "completed", summary);
+      return run;
+    }
+  }
+}
+
+export function applyStageResult(
+  run: FactoryRun, stageId: FactoryStageId, verdict: StageVerdict, nowIso: string,
+): FactoryRun {
+  const id = runningStage(run, stageId);
+  const next = draft(run, nowIso);
+  next.pendingPermission = null;
+  setRoleStatus(next, getStageOwnerRole(next, id), "idle");
+  const record = stage(next);
+  const { decision, summary } = verdict;
+  log(next, decision, summary);
+  record.summary = summary;
+  record.finishedAt = nowIso;
+  if (verdict.findings) record.findings = [...verdict.findings];
+  record.artifacts = {
+    changedFiles: [...(verdict.changedFiles ?? [])],
+    verificationCommands: [...(verdict.verificationCommands ?? [])],
+    commitSha: verdict.commitSha ?? null,
+    prUrl: verdict.prUrl ?? null,
+    reviewUrl: verdict.reviewUrl ?? null,
+  };
+  if (decision === "blocked" || decision === "escalate") {
+    record.status = "waiting_gate";
+    return waitForGate(next, "manual_intervention", id, "需要人工介入", summary);
+  }
+  if (id === "review") {
+    if (verdict.prUrl !== undefined) next.prUrl = verdict.prUrl;
+    if (verdict.reviewUrl !== undefined) next.reviewUrl = verdict.reviewUrl;
+  }
+  if (((id === "test" || id === "deliver") && decision === "rework") ||
+      (id === "review" && decision === "changes_requested")) {
+    return requestRework(next, summary);
+  }
+  if (decision !== STAGE_SUCCESS_DECISIONS[id]) throw new Error("Invalid decision for " + id + ": " + decision);
+  record.status = "passed";
+  if (id === "intake") {
+    next.acceptanceCriteria = [...(verdict.acceptanceCriteria ?? [])];
+    next.implementerRole = verdict.implementerRole ?? next.implementerRole;
+    next.skipDesign = verdict.skipDesign ?? next.skipDesign;
+    stage(next, "implement").role = stage(next, "rework").role = next.implementerRole;
+  } else if (id === "design") {
+    next.designNotes = verdict.designNotes ?? summary;
+  } else if (id === "deliver") {
+    next.deliveryReport = verdict.deliveryReport ?? summary;
+    next.prTitle = verdict.prTitle ?? null;
+    next.prBody = verdict.prBody ?? null;
+    if (verdict.prUrl !== undefined) next.prUrl = verdict.prUrl;
+  }
+  return finishStage(next, id, summary);
+}
+
+export function applyStageFailure(
+  run: FactoryRun, stageId: FactoryStageId, errorMessage: string, nowIso: string,
+): FactoryRun {
+  const id = runningStage(run, stageId);
+  const next = draft(run, nowIso);
+  next.pendingPermission = null;
+  setRoleStatus(next, getStageOwnerRole(next, id), "failed");
+  const record = stage(next);
+  record.status = "failed";
+  record.error = errorMessage;
+  record.finishedAt = nowIso;
+  log(next, "failed", errorMessage);
+  return waitForGate(next, "manual_intervention", id, "阶段失败，请人工处理", errorMessage);
+}
+
+function cancel(run: FactoryRun, note: string) {
+  log(run, "canceled", note);
+  setRoleStatus(run, run.currentRole, "idle");
+  const record = stage(run);
+  record.status = "canceled";
+  record.finishedAt = run.updatedAt;
+  run.status = "canceled";
+  run.activeAgentId = null;
+  run.pendingGate = null;
+  run.pendingPermission = null;
+  run.completedAt = run.updatedAt;
+  return run;
+}
+
+export function applyGateDecision(run: FactoryRun, input: FactoryResolveGateInput, nowIso: string): FactoryRun {
+  const next = draft(run, nowIso, input.runId);
+  const gate = next.pendingGate;
+  if (next.status !== "waiting_gate" || !gate || gate.stageId !== next.currentStageId) {
+    throw new Error("No matching pending gate");
+  }
+  const record = stage(next);
+  const note = input.note?.trim() || gate.summary;
+  if (input.action === "cancel") return cancel(next, note);
+  log(next, input.action, note);
+  if (input.action === "reject_rework") {
+    record.summary = note;
+    record.findings = [note, ...record.findings];
+    if (gate.kind === "rework_escalation") {
+      return waitForGate(next, gate.kind, "rework", gate.title, note);
+    }
+    return requestRework(next, note);
+  }
+  if (input.action !== "approve") throw new Error("Unknown gate action");
+  switch (gate.kind) {
+    case "release":
+    case "close": {
+      const close = gate.kind === "close";
+      if (record.id !== (close ? "close_gate" : "release_gate")) throw new Error("Gate stage mismatch");
+      record.status = "passed";
+      record.summary = note;
+      record.finishedAt = nowIso;
+      if (close && input.cleanupWorktree !== undefined) next.cleanupWorktreeOnClose = input.cleanupWorktree;
+      return start(next, close ? "closing" : "review");
+    }
+    case "rework_escalation":
+      return start(next, "rework", record.findings);
+    case "stage_approval":
+    case "manual_intervention":
+      if (!isAutomatic(record.id)) throw new Error("Cannot retry a mandatory gate");
+      return start(next, record.id, record.findings);
+  }
+}
+
+export function applyControlAction(run: FactoryRun, input: FactoryControlRunInput, nowIso: string): FactoryRun {
+  const next = draft(run, nowIso, input.runId);
+  const note = input.note?.trim() || input.action;
+  if (input.action === "cancel") return cancel(next, note);
+  const id = next.currentStageId;
+  if (!isAutomatic(id)) throw new Error("Cannot bypass a mandatory gate");
+  if (next.pendingGate && !(input.action === "retry_stage" && next.pendingGate.kind === "manual_intervention")) {
+    throw new Error("Resolve the pending gate first");
+  }
+  log(next, input.action, note);
+  switch (input.action) {
+    case "pause":
+      if (next.status !== "running") throw new Error("Only a running stage can be paused");
+      next.status = "paused";
+      next.pendingPermission = null;
+      setRoleStatus(next, next.currentRole, "idle");
+      return next;
+    case "resume":
+      if (next.status !== "paused") throw new Error("Run is not paused");
+      next.status = "running";
+      return next;
+    case "retry_stage":
+      return start(next, id, stage(next).findings);
+    case "skip_stage": {
+      next.pendingPermission = null;
+      setRoleStatus(next, next.currentRole, "idle");
+      const record = stage(next);
+      record.status = "skipped";
+      record.finishedAt = nowIso;
+      record.summary = note;
+      if (id === "design") next.skipDesign = true;
+      return finishStage(next, id, note);
+    }
+  }
+}

@@ -1,0 +1,422 @@
+import assert from "node:assert/strict";
+import { registerHooks } from "node:module";
+import test from "node:test";
+import type { FactoryControlRunInput, FactoryRun, FactoryStageId } from "../../shared/factory";
+import type { CreateFactoryRunInput } from "./state-machine";
+import type { StageVerdict } from "./verdict";
+
+const sourceDir = new URL("../../", import.meta.url).href;
+const loader = registerHooks({
+  resolve(specifier, context, next) {
+    if (context.parentURL?.startsWith(sourceDir) && !context.parentURL.includes("/node_modules/") &&
+        specifier.startsWith(".") && !specifier.endsWith(".ts")) {
+      return next(specifier + ".ts", context);
+    }
+    return next(specifier, context);
+  },
+});
+const {
+  FACTORY_PANEL_ID, FACTORY_PROVIDER_ID, FACTORY_ROLES, FACTORY_SCREEN_ID, FACTORY_SETTINGS_ID,
+  FACTORY_STAGE_IDS, FACTORY_TIMELINE_KIND, FactoryOverviewSnapshotSchema, FactoryRunSchema,
+  FactorySettingsSchema, FactoryTimelineDataSchema, factorySettings, factorySnapshotRpc,
+  factoryWatchSubscription, factoryStartRunRpc, factoryResolveGateRpc, factoryControlRunRpc,
+} = await import("../../shared/factory");
+const {
+  applyControlAction, applyGateDecision, applyStageFailure, applyStageResult,
+  bindStageAgent, createFactoryRun, getStageOwnerRole,
+} = await import("./state-machine");
+const { parseStageVerdict, formatVerdictInstruction } = await import("./verdict");
+loader.deregister();
+
+const created = "2026-01-01T00:00:00.000Z";
+const now = "2026-01-01T00:01:00.000Z";
+const agent = {
+  agentId: "agent", profileId: "p", profileName: "profile", provider: "provider",
+  model: "model", status: "running",
+};
+
+function create(overrides: Partial<CreateFactoryRunInput> = {}) {
+  return createFactoryRun({
+    id: "r", workspaceId: "w", workspaceName: "Workspace", projectName: "Project",
+    cwd: "project", requirement: "Support a new workflow", providerAgentId: "parent",
+    ...overrides,
+  }, created);
+}
+
+function record(run: FactoryRun, id = run.currentStageId) {
+  const item = run.stages.find(s => s.id === id);
+  assert.ok(item);
+  return item;
+}
+
+function check(run: FactoryRun, id: FactoryStageId, kind?: NonNullable<FactoryRun["pendingGate"]>["kind"]) {
+  assert.deepEqual(FactoryRunSchema.parse(run), run);
+  assert.equal(run.currentStageId, id);
+  assert.equal(run.currentRole, getStageOwnerRole(run, id));
+  assert.equal(record(run).role, run.currentRole);
+  assert.equal(run.status, kind ? "waiting_gate" : id === "completed" ? "completed" : "running");
+  assert.equal(run.pendingGate?.kind, kind);
+  assert.equal(run.stages.filter(item => item.status === "running").length, run.status === "running" ? 1 : 0);
+  if (kind) {
+    assert.equal(run.pendingGate?.stageId, id);
+    assert.equal(run.pendingGate?.allowCleanupToggle, kind === "close");
+    assert.equal(run.activeAgentId, null);
+  }
+  assert.equal(new Set(run.history.map(item => item.id)).size, run.history.length);
+}
+
+function result(run: FactoryRun, decision: StageVerdict["decision"], fields: Partial<StageVerdict> = {}) {
+  return applyStageResult(run, run.currentStageId, { decision, summary: decision, ...fields }, now);
+}
+
+function approve(run: FactoryRun, cleanupWorktree?: boolean) {
+  return applyGateDecision(run, { runId: run.id, gateId: run.pendingGate?.id ?? "", action: "approve", cleanupWorktree }, now);
+}
+
+function reject(run: FactoryRun, note: string) {
+  return applyGateDecision(run, { runId: run.id, gateId: run.pendingGate!.id, action: "reject_rework", note }, now);
+}
+
+function control(run: FactoryRun, action: FactoryControlRunInput["action"]) {
+  return applyControlAction(run, { runId: run.id, action, note: "operator" }, now);
+}
+
+function atTest(maxAutoRework = 3) {
+  const intake = create({ templateId: "quick-fix", maxAutoRework });
+  return result(result(intake, "proceed", { implementerRole: "lead" }), "proceed");
+}
+
+function atRelease(run = atTest()) {
+  return result(result(run, "pass"), "ready", { deliveryReport: "verified" });
+}
+
+test("settings defaults, partial role configuration, complete overview bindings and RPC contracts", () => {
+  assert.deepEqual(factorySettings.schema.parse({}), {
+    defaultTemplateId: "standard-delivery", defaultGatePolicy: "strict-gates",
+    maxAutoRework: 3, autoOpenPanel: true, cleanupWorktreeByDefault: true, roleProfileIds: {},
+  });
+  const roleProfileIds = { lead: "p", tester: null };
+  assert.deepEqual(FactorySettingsSchema.parse({ roleProfileIds }).roleProfileIds, roleProfileIds);
+  assert.equal(FactorySettingsSchema.safeParse({ roleProfileIds: { unknown: "p" } }).success, false);
+  for (const maxAutoRework of [0, 1.5, 11]) {
+    assert.equal(FactorySettingsSchema.safeParse({ maxAutoRework }).success, false);
+    assert.throws(() => create({ maxAutoRework }));
+  }
+  for (const maxAutoRework of [1, 10]) assert.equal(create({ maxAutoRework }).maxAutoRework, maxAutoRework);
+  assert.equal(factoryStartRunRpc.input.safeParse({ workspaceId: "w", requirement: "" }).success, false);
+  assert.deepEqual([factorySnapshotRpc.name, factoryWatchSubscription.name, factoryStartRunRpc.name,
+    factoryResolveGateRpc.name, factoryControlRunRpc.name], [
+    "factory.snapshot", "factory.watch", "factory.start-run", "factory.resolve-gate", "factory.control-run",
+  ]);
+  assert.equal(factorySnapshotRpc.output, factoryWatchSubscription.event);
+  const run = create();
+  const snapshot = {
+    runs: [run], profiles: [], updatedAt: now,
+    roleBindings: Object.fromEntries(FACTORY_ROLES.map(role => [role, null])),
+  };
+  assert.deepEqual(FactoryOverviewSnapshotSchema.parse(snapshot), snapshot);
+  assert.equal(FactoryOverviewSnapshotSchema.safeParse({ ...snapshot, roleBindings: {} }).success, false);
+  assert.equal(FactoryTimelineDataSchema.parse({
+    ...run, runId: run.id, summary: "starting", pendingGateTitle: null,
+  }).runId, run.id);
+});
+
+test("standard delivery binds the selected lead and requires both approvals before completion", () => {
+  let run = create();
+  check(run, "intake");
+  assert.equal(run.stages.length, 11);
+  assert.deepEqual(run.stages.map(s => s.id), FACTORY_STAGE_IDS);
+  assert.equal(run.stages.filter(s => s.status === "pending").length, 10);
+  const criteria = ["unit tests"];
+  run = result(run, "proceed", { acceptanceCriteria: criteria, implementerRole: "lead" });
+  criteria.push("mutated");
+  assert.deepEqual(run.acceptanceCriteria, ["unit tests"]);
+  check(run, "design");
+  run = result(run, "proceed", { designNotes: "keep contracts stable" });
+  assert.equal(run.designNotes, "keep contracts stable");
+  check(run, "implement");
+  assert.equal(run.currentRole, "lead");
+  const before = structuredClone(run);
+  const bound = bindStageAgent(run, "implement", agent, now);
+  assert.deepEqual(run, before);
+  assert.deepEqual(bound.roleAgents.lead, { ...agent, role: "lead", updatedAt: now });
+  assert.equal(bound.activeAgentId, "agent");
+  assert.equal(bound.providerAgentId, "parent");
+  assert.equal(record(bound).profileName, "profile");
+  const artifacts = { changedFiles: ["foo.ts"], verificationCommands: ["npm test"], commitSha: "abc123" };
+  run = result(bound, "proceed", artifacts);
+  assert.equal(record(bound).status, "running");
+  assert.equal(run.activeAgentId, null);
+  assert.equal(record(run, "implement").agentId, "agent");
+  assert.deepEqual(record(run, "implement").artifacts, { ...artifacts, prUrl: null, reviewUrl: null });
+  check(run, "test");
+  run = result(run, "pass");
+  check(run, "deliver");
+  run = result(run, "ready", { deliveryReport: "delivered", prTitle: "title", prBody: "body" });
+  assert.deepEqual([run.deliveryReport, run.prTitle, run.prBody], ["delivered", "title", "body"]);
+  check(run, "release_gate", "release");
+  assert.equal(run.pendingGate?.nextStageId, "review");
+  run = approve(run, false);
+  assert.equal(run.cleanupWorktreeOnClose, true);
+  assert.equal(record(run, "release_gate").status, "passed");
+  check(run, "review");
+  run = result(run, "approved", { prUrl: "pr", reviewUrl: "review" });
+  assert.deepEqual([run.prUrl, run.reviewUrl], ["pr", "review"]);
+  check(run, "close_gate", "close");
+  assert.equal(run.pendingGate?.nextStageId, "closing");
+  run = approve(run, false);
+  assert.equal(run.cleanupWorktreeOnClose, false);
+  check(run, "closing");
+  run = result(run, "proceed");
+  check(run, "completed");
+  assert.equal(run.completedAt, now);
+  assert.equal(record(run, "closing").status, "passed");
+  assert.equal(record(run).status, "passed");
+  assert.throws(() => control(run, "retry_stage"));
+  assert.throws(() => control(run, "cancel"));
+});
+
+test("intake can confirm or override either template's design choice", () => {
+  const quick = create({ templateId: "quick-fix" });
+  assert.equal(quick.skipDesign, true);
+  assert.equal(record(quick, "design").status, "skipped");
+  check(result(quick, "proceed"), "implement");
+  const restored = result(quick, "proceed", { skipDesign: false });
+  check(restored, "design");
+  assert.equal(record(restored).status, "running");
+  const fast = result(create(), "proceed", { skipDesign: true });
+  check(fast, "implement");
+  assert.equal(record(fast, "design").status, "skipped");
+});
+
+test("rework is cumulative and escalation approves exactly one further round", () => {
+  let run = atTest(2);
+  for (let round = 1; round <= 4; round++) {
+    const findings = ["issue " + round];
+    run = result(run, "rework", { findings });
+    assert.equal(run.reworkCount, round);
+    assert.deepEqual(record(run, "test").findings, findings);
+    if (round > 2) {
+      check(run, "test", "rework_escalation");
+      assert.throws(() => control(run, "skip_stage"));
+      assert.throws(() => control(run, "retry_stage"));
+      run = approve(run);
+    }
+    check(run, "rework");
+    assert.equal(run.currentRole, "lead");
+    assert.equal(record(run).attempt, round);
+    assert.equal(record(run).reworkRound, round);
+    assert.deepEqual(record(run).findings, findings);
+    run = result(run, "proceed", { commitSha: "fix" + round });
+    check(run, "test");
+    assert.equal(record(run, "rework").artifacts.commitSha, "fix" + round);
+    assert.equal(record(run).attempt, round + 1);
+    assert.equal(record(run).reworkRound, round);
+  }
+  check(result(run, "pass"), "deliver");
+});
+
+test("changes requested require retest, delivery and a fresh release approval", () => {
+  const release = atRelease();
+  let run = result(approve(release), "changes_requested", { findings: ["bug"], prUrl: "pr" });
+  check(run, "rework");
+  assert.equal(run.prUrl, "pr");
+  assert.deepEqual(record(run).findings, ["bug"]);
+  run = result(run, "proceed");
+  check(run, "test");
+  run = atRelease(run);
+  check(run, "release_gate", "release");
+  assert.notEqual(run.pendingGate?.id, release.pendingGate?.id);
+  assert.equal(record(run).attempt, 2);
+  run = approve(run);
+  check(run, "review");
+  assert.equal(record(run).attempt, 2);
+});
+
+test("delivery and review rejections share the same rework limit", () => {
+  const rework = result(result(atTest(1), "pass"), "rework");
+  check(rework, "rework");
+  const review = approve(atRelease(result(rework, "proceed")));
+  const escalated = result(review, "changes_requested");
+  check(escalated, "review", "rework_escalation");
+  assert.equal(escalated.reworkCount, 2);
+  check(approve(escalated), "rework");
+});
+
+test("release and close gates preserve rejection notes and refuse control bypasses", () => {
+  const release = atRelease();
+  const close = result(approve(release), "approved");
+  for (const gate of [release, close]) {
+    for (const action of ["pause", "resume", "retry_stage", "skip_stage"] as const) {
+      assert.throws(() => control(gate, action));
+    }
+    assert.throws(() => result(gate, "proceed"));
+    assert.throws(() => applyStageFailure(gate, gate.currentStageId, "late", now));
+    const rejected = reject(gate, "fix tests");
+    check(rejected, "rework");
+    assert.equal(record(rejected, gate.currentStageId).summary, "fix tests");
+    assert.deepEqual(record(rejected).findings, ["fix tests"]);
+    assert.ok(rejected.history.some(entry => entry.detail === "fix tests"));
+    assert.equal(applyGateDecision(gate, { runId: gate.id, gateId: gate.pendingGate!.id, action: "cancel" }, now).status, "canceled");
+    assert.throws(() => approve(approve(gate)), /No matching pending gate/);
+  }
+});
+
+test("step-by-step waits before every automatic transition, including rework", () => {
+  let run = create({ gatePolicy: "step-by-step" });
+  for (const [decision, target] of [
+    ["proceed", "design"], ["proceed", "implement"], ["proceed", "test"],
+    ["rework", "rework"], ["proceed", "test"], ["pass", "deliver"],
+  ] as const) {
+    run = result(run, decision);
+    check(run, target, "stage_approval");
+    assert.equal(run.pendingGate?.nextStageId, target);
+    assert.throws(() => control(run, "retry_stage"));
+    assert.throws(() => control(run, "skip_stage"));
+    assert.throws(() => bindStageAgent(run, target, agent, now));
+    run = approve(run);
+    check(run, target);
+  }
+  run = result(run, "ready");
+  check(run, "release_gate", "release");
+  run = result(approve(run), "approved");
+  check(run, "close_gate", "close");
+  check(result(approve(run), "proceed"), "completed");
+});
+
+test("step rejection preserves the note and escalation cannot be bypassed by another rejection", () => {
+  const intake = create({ gatePolicy: "step-by-step", maxAutoRework: 1 });
+  const design = result(intake, "proceed");
+  const first = reject(design, "clarify the design");
+  check(first, "rework", "stage_approval");
+  const fix = approve(first);
+  assert.deepEqual(record(fix).findings, ["clarify the design"]);
+  const retest = approve(result(fix, "proceed"));
+  const escalation = result(retest, "rework", { findings: ["missing case"] });
+  check(escalation, "test", "rework_escalation");
+  const saved = structuredClone(escalation);
+  const annotated = reject(escalation, "include regression test");
+  check(annotated, "test", "rework_escalation");
+  assert.equal(annotated.reworkCount, 2);
+  const allowed = approve(annotated);
+  check(allowed, "rework");
+  assert.deepEqual(record(allowed).findings, ["include regression test", "missing case"]);
+  assert.deepEqual(escalation, saved);
+  check(result(allowed, "proceed"), "test", "stage_approval");
+});
+
+test("cleanup is opt-in at close when initially disabled and previous snapshots stay unchanged", () => {
+  const intake = create({ templateId: "quick-fix", cleanupWorktreeOnClose: false });
+  const release = atRelease(result(result(intake, "proceed"), "proceed"));
+  const review = approve(release, true);
+  assert.equal(review.cleanupWorktreeOnClose, false);
+  const close = result(review, "approved");
+  assert.equal(approve(close).cleanupWorktreeOnClose, false);
+  assert.equal(approve(close, true).cleanupWorktreeOnClose, true);
+  assert.equal(close.cleanupWorktreeOnClose, false);
+  check(close, "close_gate", "close");
+});
+
+test("manual intervention retries the affected stage or returns it for rework", () => {
+  const design = result(create(), "proceed");
+  for (const blocked of [
+    result(design, "escalate"), result(design, "blocked"),
+    result(result(design, "proceed"), "blocked"), result(approve(atRelease()), "blocked"),
+  ]) {
+    check(blocked, blocked.currentStageId, "manual_intervention");
+    const retried = approve(blocked);
+    check(retried, blocked.currentStageId);
+    assert.equal(record(retried).attempt, 2);
+    check(reject(blocked, "fix"), "rework");
+  }
+  const bound = bindStageAgent(atTest(), "test", agent, now);
+  const failure = applyStageFailure(bound, "test", "timeout", now);
+  check(failure, "test", "manual_intervention");
+  assert.equal(record(failure).error, "timeout");
+  assert.equal(record(failure).status, "failed");
+  assert.equal(record(failure).finishedAt, now);
+  const retry = control(failure, "retry_stage");
+  check(retry, "test");
+  assert.equal(record(retry).attempt, 2);
+  assert.equal(record(retry).agentId, null);
+  assert.equal(record(retry).error, null);
+  assert.equal(retry.roleAgents.tester?.agentId, "agent");
+  assert.equal(control(failure, "cancel").pendingGate, null);
+});
+
+test("pause, resume, cancel and skip preserve gate boundaries and reject stale callbacks", () => {
+  const original = create();
+  const paused = control(original, "pause");
+  assert.equal(paused.status, "paused");
+  assert.throws(() => result(paused, "proceed"));
+  assert.throws(() => control(paused, "pause"));
+  const resumed = control(paused, "resume");
+  check(resumed, "intake");
+  assert.equal(record(resumed).attempt, 1);
+  const design = result(resumed, "proceed");
+  assert.throws(() => applyStageResult(design, "intake", { decision: "proceed", summary: "" }, now));
+  assert.throws(() => applyStageFailure(design, "intake", "late", now));
+  assert.throws(() => result(design, "approved"));
+  assert.throws(() => bindStageAgent(design, "design", { ...agent, role: "tester" }, now));
+  assert.throws(() => applyControlAction(design, { runId: "other", action: "cancel" }, now));
+  const implement = control(design, "skip_stage");
+  check(implement, "implement");
+  assert.equal(record(implement, "design").status, "skipped");
+  const canceled = control(implement, "cancel");
+  assert.equal(canceled.status, "canceled");
+  assert.equal(record(canceled).status, "canceled");
+  assert.throws(() => result(canceled, "proceed"));
+  assert.throws(() => control(canceled, "resume"));
+  const release = control(result(atTest(), "pass"), "skip_stage");
+  check(release, "release_gate", "release");
+  assert.throws(() => applyGateDecision(release, { runId: "other", gateId: release.pendingGate!.id, action: "approve" }, now));
+  check(control(approve(release), "skip_stage"), "close_gate", "close");
+  assert.deepEqual(original, create());
+});
+
+function block(text: string) {
+  return "```factory-result\n" + text + "\n```";
+}
+
+test("verdict parser accepts wrapped JSON, optional nulls, whitespace and unknown fields", () => {
+  const verdict = { decision: "pass", summary: "ok", commitSha: null, findings: [] };
+  const raw = block(JSON.stringify({ ...verdict, futureField: 42 }, null, 2) + "  \n");
+  assert.deepEqual(parseStageVerdict("intro\n" + raw.replaceAll("\n", "\r\n") + "\noutro"), {
+    ok: true, verdict,
+  });
+});
+
+test("verdict parser takes the last schema-valid block across invalid and unrelated fences", () => {
+  const first = block('{"decision":"blocked","summary":"first"}');
+  const last = block('{"decision":"ready","summary":"last"}');
+  const malformed = block("{broken");
+  const invalid = block('{"decision":"unknown","summary":"invalid"}');
+  const unrelated = "```json\n{}\n```";
+  const raw = [first, malformed, last, unrelated, invalid, malformed].join("\n");
+  assert.deepEqual(parseStageVerdict(raw), { ok: true, verdict: { decision: "ready", summary: "last" } });
+  for (const bad of ["", "{}", unrelated, malformed, invalid, block("{}"), block("null"),
+    block('{"decision":"pass","summary":8}'), last.slice(0, -3)]) {
+    const parsed = parseStageVerdict(bad);
+    assert.equal(parsed.ok, false);
+    assert.ok(parsed.error.length);
+  }
+});
+
+test("each stage instruction ends in a parseable factory-result example", () => {
+  for (const id of FACTORY_STAGE_IDS) {
+    const instruction = formatVerdictInstruction(id);
+    assert.match(instruction, /回复末尾/);
+    assert.ok(instruction.endsWith("```"));
+    assert.equal(parseStageVerdict(instruction).ok, true);
+  }
+});
+
+test("factory identifiers and timeline kind obey Paseo lowercase hyphen rules", () => {
+  const slug = /^[a-z][a-z0-9-]*$/;
+  for (const id of [
+    FACTORY_PROVIDER_ID, FACTORY_PANEL_ID, FACTORY_SCREEN_ID,
+    FACTORY_SETTINGS_ID, FACTORY_TIMELINE_KIND,
+  ]) {
+    assert.match(id, slug);
+  }
+});

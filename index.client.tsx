@@ -1,4 +1,10 @@
-import type { PluginClientContext } from "@getpaseo/plugin/client";
+import type { PluginButtonRegistration, PluginClientContext, PluginText } from "@getpaseo/plugin/client";
+import { FactoryWorkspacePanel } from "./client/factory/panel";
+import { FactoryOverviewScreen, FactorySidebarItem } from "./client/factory/screen";
+import { FactorySettingsScreen } from "./client/factory/settings-screen";
+import { connectFactoryStore, openFactoryPanel, withFactoryStore } from "./client/factory/store";
+import { FactoryTimelineCard } from "./client/factory/timeline-card";
+import { FactoryWorkspaceBadge } from "./client/factory/workspace-badge";
 import { FingerprintAgentPanel } from "./client/fingerprint/panel";
 import { mountFingerprintPills } from "./client/fingerprint/pills";
 import { FingerprintSettingsScreen } from "./client/fingerprint/settings-screen";
@@ -18,6 +24,10 @@ import {
 } from "./client/secret-input/popover";
 import { GroupedSidebarView } from "./client/sidebar-view/view";
 import {
+  FACTORY_PANEL_ID, FACTORY_SCREEN_ID, FACTORY_SETTINGS_ID, FACTORY_TIMELINE_KIND,
+  FACTORY_TIMELINE_VERSION, FactoryTimelineDataSchema,
+} from "./shared/factory";
+import {
   FINGERPRINT_PANEL_ID,
   FINGERPRINT_SETTINGS_ID,
 } from "./shared/fingerprint";
@@ -26,7 +36,94 @@ import { SETTINGS_ID as NEXT_PROMPT_SETTINGS_ID, refreshNextPromptRpc } from "./
 import { SECRET_INPUT_PANEL_ID } from "./shared/secret-input";
 import { SIDEBAR_VIEW_ID } from "./shared/sidebar-view";
 
+function registerFactoryHeaderButtons(client: PluginClientContext) {
+  const buttons = new Map<string, PluginButtonRegistration<PluginText>>();
+  let disposed = false;
+  let release: (() => void) | undefined;
+
+  function add(workspaceId: string) {
+    if (disposed || buttons.has(workspaceId)) return;
+    buttons.set(workspaceId, client.addHeaderButton({
+      id: "open-software-factory",
+      workspaceId,
+      button: {
+        title: "打开软件工厂看板", icon: "Factory",
+        behavior: { kind: "action", onPress: () => openFactoryPanel(client.workspaceLayout(workspaceId)) },
+      },
+    }));
+  }
+
+  function remove(workspaceId: string) {
+    buttons.get(workspaceId)?.remove();
+    buttons.delete(workspaceId);
+  }
+
+  void client.paseo.workspaces.list({ subscribe: {} }).then(({ subscription }) => {
+    const releaseSubscription = () => { void subscription.release().catch(() => {}); };
+    if (disposed) {
+      releaseSubscription();
+      return;
+    }
+    const unsubscribe = subscription.subscribe({
+      snapshot({ entries }) {
+        const visible = new Set(entries.map(workspace => workspace.id));
+        for (const id of buttons.keys()) if (!visible.has(id)) remove(id);
+        for (const id of visible) add(id);
+      },
+      update(message) {
+        if (message.type !== "workspace_update") return;
+        const event = message.payload;
+        if (event.kind === "upsert") add(event.workspace.id);
+        else remove(event.id);
+      },
+    });
+    release = () => { unsubscribe(); releaseSubscription(); };
+  }).catch(error => {
+    if (!disposed) console.warn("[software-factory] workspace buttons unavailable:", error);
+  });
+
+  return () => {
+    disposed = true;
+    release?.();
+    for (const id of buttons.keys()) remove(id);
+  };
+}
+
 export default function contribute(client: PluginClientContext) {
+  const removeFactoryPanel = client.addWorkspacePanel({
+    id: FACTORY_PANEL_ID, title: "软件工厂", icon: "Factory", locations: ["workspace", "explorer"],
+    Component: withFactoryStore(client, FactoryWorkspacePanel),
+  });
+  const removeFactoryScreen = client.addScreen({
+    id: FACTORY_SCREEN_ID, title: "软件工厂总览", Component: withFactoryStore(client, FactoryOverviewScreen),
+  });
+  const removeFactorySidebar = client.addSidebarHeaderItem({
+    id: FACTORY_SCREEN_ID, title: "软件工厂", Component: withFactoryStore(client, FactorySidebarItem),
+  });
+  const removeFactoryBadge = client.addWorkspaceRowBadgeItem({
+    id: FACTORY_PANEL_ID, title: "软件工厂", icon: "Factory", Component: withFactoryStore(client, FactoryWorkspaceBadge),
+  });
+  const removeFactorySettings = client.addSettingsScreen({
+    id: FACTORY_SETTINGS_ID, title: "软件工厂", icon: "Factory", Component: withFactoryStore(client, FactorySettingsScreen),
+  });
+  const removeFactoryWorkspaceCommand = client.addCommandCenterItem({
+    id: "open-software-factory-panel", title: "打开软件工厂看板", icon: "Factory", context: "workspace",
+    onSelect: ({ workspaceLayout }) => openFactoryPanel(workspaceLayout),
+  });
+  const removeFactoryOverviewCommand = client.addCommandCenterItem({
+    id: "open-software-factory-overview", title: "打开软件工厂总览", icon: "Factory", context: "global",
+    onSelect: ({ openScreen }) => openScreen({ screenId: FACTORY_SCREEN_ID }),
+  });
+  const removeFactorySlashCommand = client.addSlashCommand({
+    name: "factory", description: "打开当前 Workspace 软件工厂看板", argumentHint: "", context: "workspace",
+    onSubmit: ({ workspaceLayout }) => openFactoryPanel(workspaceLayout),
+  });
+  const removeFactoryTimeline = client.addTimelineRenderer({
+    kind: FACTORY_TIMELINE_KIND, version: FACTORY_TIMELINE_VERSION,
+    schema: FactoryTimelineDataSchema, Component: FactoryTimelineCard,
+  });
+  const removeFactoryHeaderButtons = registerFactoryHeaderButtons(client);
+  const stopFactoryStore = connectFactoryStore(client);
   const removeRepository = client.addNewWorkspaceItem({ id: "repository", Component: RepositoryField });
   const removeIsolation = client.addNewWorkspaceItem({ id: "repository-isolation", Component: RepositoryIsolationField });
   const removeSettings = client.addSettingsScreen({
@@ -158,6 +255,17 @@ export default function contribute(client: PluginClientContext) {
   });
 
   return () => {
+    stopFactoryStore();
+    removeFactoryHeaderButtons();
+    removeFactoryTimeline();
+    removeFactorySlashCommand();
+    removeFactoryOverviewCommand();
+    removeFactoryWorkspaceCommand();
+    removeFactorySettings();
+    removeFactoryBadge();
+    removeFactorySidebar();
+    removeFactoryScreen();
+    removeFactoryPanel();
     removeFingerprintOverviewCommand();
     removeLiveSpeedCommand();
     removeGroupedSidebarView();

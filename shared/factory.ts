@@ -1,0 +1,313 @@
+import { defineRpc, defineSettings, defineSubscription } from "@getpaseo/plugin";
+import { z } from "zod";
+
+export const FACTORY_PROVIDER_ID = "software-factory";
+export const FACTORY_PANEL_ID = "software-factory";
+export const FACTORY_SCREEN_ID = "software-factory-hub";
+export const FACTORY_SETTINGS_ID = "software-factory";
+export const FACTORY_TIMELINE_KIND = "software-factory-run";
+export const FACTORY_TIMELINE_VERSION = 1;
+
+export const FACTORY_ROLES = [
+  "supervisor", "architect", "lead", "developer", "tester", "reviewer", "ops",
+] as const;
+export const FactoryRoleSchema = z.enum(FACTORY_ROLES);
+export type FactoryRole = z.infer<typeof FactoryRoleSchema>;
+export const FACTORY_ROLE_LABELS: Record<FactoryRole, string> = {
+  supervisor: "主管",
+  architect: "架构",
+  lead: "主程",
+  developer: "开发",
+  tester: "测试",
+  reviewer: "评审",
+  ops: "运维",
+};
+
+const nullableString = z.string().nullable();
+const strings = z.array(z.string());
+export const FactoryProfileInfoSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  provider: z.string(),
+  model: z.string(),
+  modeId: nullableString,
+  thinkingOptionId: nullableString,
+  notes: nullableString,
+});
+export type FactoryProfileInfo = z.infer<typeof FactoryProfileInfoSchema>;
+
+export const FACTORY_TEMPLATE_IDS = ["standard-delivery", "quick-fix"] as const;
+export const FactoryTemplateIdSchema = z.enum(FACTORY_TEMPLATE_IDS);
+export type FactoryTemplateId = z.infer<typeof FactoryTemplateIdSchema>;
+export type FactoryTemplate = {
+  id: FactoryTemplateId;
+  label: string;
+  description: string;
+  skipDesignByDefault: boolean;
+};
+export const FACTORY_TEMPLATES: readonly FactoryTemplate[] = [
+  {
+    id: "standard-delivery",
+    label: "标准交付",
+    description: "先分析设计，再实现、验收并提交评审。",
+    skipDesignByDefault: false,
+  },
+  {
+    id: "quick-fix",
+    label: "快速修复",
+    description: "默认跳过设计，保留测试、发布确认与合并确认。",
+    skipDesignByDefault: true,
+  },
+];
+
+export const FACTORY_GATE_POLICIES = ["strict-gates", "step-by-step"] as const;
+export const FactoryGatePolicySchema = z.enum(FACTORY_GATE_POLICIES);
+export type FactoryGatePolicy = z.infer<typeof FactoryGatePolicySchema>;
+export const FACTORY_GATE_POLICY_LABELS: Record<FactoryGatePolicy, string> = {
+  "strict-gates": "关键节点确认",
+  "step-by-step": "逐步确认",
+};
+
+export const FACTORY_STAGE_IDS = [
+  "intake", "design", "implement", "test", "rework", "deliver", "release_gate",
+  "review", "close_gate", "closing", "completed",
+] as const;
+export const FactoryStageIdSchema = z.enum(FACTORY_STAGE_IDS);
+export type FactoryStageId = z.infer<typeof FactoryStageIdSchema>;
+export const FACTORY_STAGE_META: Record<FactoryStageId, {
+  title: string;
+  defaultRole: FactoryRole;
+  isGate?: boolean;
+  isTerminal?: boolean;
+}> = {
+  intake: { title: "需求入场", defaultRole: "supervisor" },
+  design: { title: "设计分析", defaultRole: "architect" },
+  implement: { title: "研发实现", defaultRole: "developer" },
+  test: { title: "测试验收", defaultRole: "tester" },
+  rework: { title: "返工修复", defaultRole: "developer" },
+  deliver: { title: "内部交付", defaultRole: "supervisor" },
+  release_gate: { title: "确认发布", defaultRole: "supervisor", isGate: true },
+  review: { title: "GitHub 评审", defaultRole: "reviewer" },
+  close_gate: { title: "合并与收尾", defaultRole: "supervisor", isGate: true },
+  closing: { title: "执行合并清理", defaultRole: "supervisor" },
+  completed: { title: "已完成", defaultRole: "supervisor", isTerminal: true },
+};
+
+export const FactoryStageStatusSchema = z.enum([
+  "pending", "running", "passed", "rework", "waiting_gate", "skipped", "failed", "canceled",
+]);
+export type FactoryStageStatus = z.infer<typeof FactoryStageStatusSchema>;
+export const FactoryRunStatusSchema = z.enum([
+  "running", "waiting_gate", "paused", "completed", "failed", "canceled",
+]);
+export type FactoryRunStatus = z.infer<typeof FactoryRunStatusSchema>;
+export const FactoryGateKindSchema = z.enum([
+  "release", "close", "rework_escalation", "stage_approval", "manual_intervention",
+]);
+export type FactoryGateKind = z.infer<typeof FactoryGateKindSchema>;
+export const FactoryGateSchema = z.object({
+  id: z.string(),
+  kind: FactoryGateKindSchema,
+  stageId: FactoryStageIdSchema,
+  nextStageId: FactoryStageIdSchema.nullable(),
+  title: z.string(),
+  summary: z.string(),
+  createdAt: z.string(),
+  allowCleanupToggle: z.boolean(),
+});
+export type FactoryGate = z.infer<typeof FactoryGateSchema>;
+export const FactoryAgentPermissionSchema = z.object({
+  permissionId: z.string(),
+  agentId: z.string(),
+  role: FactoryRoleSchema,
+  name: z.string(),
+  title: z.string(),
+  description: nullableString,
+});
+export type FactoryAgentPermission = z.infer<typeof FactoryAgentPermissionSchema>;
+
+export const FactoryArtifactsSchema = z.object({
+  changedFiles: strings,
+  verificationCommands: strings,
+  commitSha: nullableString,
+  prUrl: nullableString,
+  reviewUrl: nullableString,
+});
+export type FactoryArtifacts = z.infer<typeof FactoryArtifactsSchema>;
+const count = z.number().int().nonnegative();
+const reworkLimit = z.number().int().min(1).max(10);
+export const FactoryStageRecordSchema = z.object({
+  id: FactoryStageIdSchema,
+  title: z.string(),
+  role: FactoryRoleSchema,
+  status: FactoryStageStatusSchema,
+  attempt: count,
+  reworkRound: count,
+  agentId: nullableString,
+  profileName: nullableString,
+  startedAt: nullableString,
+  finishedAt: nullableString,
+  summary: nullableString,
+  findings: strings,
+  artifacts: FactoryArtifactsSchema,
+  error: nullableString,
+});
+export type FactoryStageRecord = z.infer<typeof FactoryStageRecordSchema>;
+
+export const FactoryRoleAgentSchema = z.object({
+  role: FactoryRoleSchema,
+  agentId: z.string(),
+  profileId: nullableString,
+  profileName: z.string(),
+  provider: z.string(),
+  model: z.string(),
+  status: z.string(),
+  updatedAt: z.string(),
+});
+export type FactoryRoleAgent = z.infer<typeof FactoryRoleAgentSchema>;
+export const FactoryHistoryEntrySchema = z.object({
+  id: z.string(),
+  at: z.string(),
+  stageId: FactoryStageIdSchema,
+  role: FactoryRoleSchema,
+  event: z.string(),
+  detail: z.string(),
+  agentId: nullableString,
+});
+export type FactoryHistoryEntry = z.infer<typeof FactoryHistoryEntrySchema>;
+
+export const FactoryImplementerRoleSchema = z.enum(["developer", "lead"]);
+export type FactoryImplementerRole = z.infer<typeof FactoryImplementerRoleSchema>;
+export const FactoryRunSchema = z.object({
+  id: z.string(),
+  workspaceId: z.string(),
+  workspaceName: z.string(),
+  projectName: z.string(),
+  cwd: z.string(),
+  title: z.string(),
+  requirement: z.string(),
+  templateId: FactoryTemplateIdSchema,
+  gatePolicy: FactoryGatePolicySchema,
+  status: FactoryRunStatusSchema,
+  currentStageId: FactoryStageIdSchema,
+  currentRole: FactoryRoleSchema,
+  activeAgentId: nullableString,
+  providerAgentId: nullableString,
+  reworkCount: count,
+  maxAutoRework: reworkLimit,
+  implementerRole: FactoryImplementerRoleSchema,
+  skipDesign: z.boolean(),
+  acceptanceCriteria: strings,
+  designNotes: nullableString,
+  deliveryReport: nullableString,
+  prTitle: nullableString,
+  prBody: nullableString,
+  prUrl: nullableString,
+  reviewUrl: nullableString,
+  pendingGate: FactoryGateSchema.nullable(),
+  pendingPermission: FactoryAgentPermissionSchema.nullable().default(null),
+  stages: z.array(FactoryStageRecordSchema),
+  roleAgents: z.partialRecord(FactoryRoleSchema, FactoryRoleAgentSchema),
+  history: z.array(FactoryHistoryEntrySchema),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+  completedAt: nullableString,
+  cleanupWorktreeOnClose: z.boolean(),
+});
+export type FactoryRun = z.infer<typeof FactoryRunSchema>;
+
+export const FactoryOverviewSnapshotSchema = z.object({
+  runs: z.array(FactoryRunSchema),
+  profiles: z.array(FactoryProfileInfoSchema),
+  roleBindings: z.record(FactoryRoleSchema, nullableString),
+  updatedAt: z.string(),
+});
+export type FactoryOverviewSnapshot = z.infer<typeof FactoryOverviewSnapshotSchema>;
+export const FactoryTimelineDataSchema = z.object({
+  runId: z.string(),
+  workspaceId: z.string(),
+  title: z.string(),
+  status: FactoryRunStatusSchema,
+  currentStageId: FactoryStageIdSchema,
+  currentRole: FactoryRoleSchema,
+  reworkCount: count,
+  maxAutoRework: reworkLimit,
+  summary: z.string(),
+  pendingGateTitle: nullableString,
+});
+export type FactoryTimelineData = z.infer<typeof FactoryTimelineDataSchema>;
+
+export const FactorySettingsSchema = z.object({
+  defaultTemplateId: FactoryTemplateIdSchema.default("standard-delivery"),
+  defaultGatePolicy: FactoryGatePolicySchema.default("strict-gates"),
+  maxAutoRework: reworkLimit.default(3),
+  autoOpenPanel: z.boolean().default(true),
+  cleanupWorktreeByDefault: z.boolean().default(true),
+  roleProfileIds: z.partialRecord(FactoryRoleSchema, nullableString).default({}),
+});
+export type FactorySettings = z.infer<typeof FactorySettingsSchema>;
+export const factorySettings = defineSettings({
+  id: FACTORY_SETTINGS_ID,
+  scope: "host",
+  version: 1,
+  schema: FactorySettingsSchema,
+});
+
+const workspaceFilter = z.object({ workspaceId: z.string().optional() });
+const runOutput = z.object({ run: FactoryRunSchema });
+export const factorySnapshotRpc = defineRpc({
+  name: "factory.snapshot",
+  input: workspaceFilter,
+  output: FactoryOverviewSnapshotSchema,
+});
+export const factoryWatchSubscription = defineSubscription({
+  name: "factory.watch",
+  input: workspaceFilter,
+  event: FactoryOverviewSnapshotSchema,
+});
+export const factoryStartRunRpc = defineRpc({
+  name: "factory.start-run",
+  input: z.object({
+    workspaceId: z.string(),
+    title: z.string().optional(),
+    requirement: z.string().refine(value => value.trim().length > 0, "请提供文字需求"),
+    templateId: FactoryTemplateIdSchema.optional(),
+    gatePolicy: FactoryGatePolicySchema.optional(),
+    maxAutoRework: reworkLimit.optional(),
+  }),
+  output: runOutput,
+});
+export const factoryResolveGateRpc = defineRpc({
+  name: "factory.resolve-gate",
+  input: z.object({
+    runId: z.string(),
+    gateId: z.string().min(1),
+    action: z.enum(["approve", "reject_rework", "cancel"]),
+    note: z.string().optional(),
+    cleanupWorktree: z.boolean().optional(),
+  }),
+  output: runOutput,
+});
+export const factoryControlRunRpc = defineRpc({
+  name: "factory.control-run",
+  input: z.object({
+    runId: z.string(),
+    action: z.enum(["pause", "resume", "retry_stage", "cancel", "skip_stage"]),
+    note: z.string().optional(),
+  }),
+  output: runOutput,
+});
+export const factoryRespondPermissionRpc = defineRpc({
+  name: "factory.respond-permission",
+  input: z.object({
+    runId: z.string(),
+    agentId: z.string(),
+    permissionId: z.string().min(1),
+    behavior: z.enum(["allow", "deny"]),
+  }),
+  output: runOutput,
+});
+export type FactoryStartRunInput = z.infer<typeof factoryStartRunRpc.input>;
+export type FactoryResolveGateInput = z.infer<typeof factoryResolveGateRpc.input>;
+export type FactoryControlRunInput = z.infer<typeof factoryControlRunRpc.input>;
+export type FactoryRespondPermissionInput = z.infer<typeof factoryRespondPermissionRpc.input>;
