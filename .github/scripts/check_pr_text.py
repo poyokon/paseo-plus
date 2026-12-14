@@ -7,6 +7,7 @@ import json
 import re
 import subprocess
 import sys
+import unicodedata
 from pathlib import Path
 
 from public_text import check_public_text, normalize_text
@@ -51,7 +52,11 @@ def check_pr(title: str, body: str | None, *, local: bool = False) -> None:
     if not isinstance(title, str):
         raise ValueError("Use a Conventional Commits title, e.g. fix(ui): align rows.")
     normalized_title = normalize_text(title)
-    if not TITLE.fullmatch(title) or not TITLE.fullmatch(normalized_title):
+    if (
+        not TITLE.fullmatch(title)
+        or not TITLE.fullmatch(normalized_title)
+        or any(unicodedata.category(ch) in ("Cc", "Cs") for ch in normalized_title)
+    ):
         raise ValueError("Use a Conventional Commits title, e.g. fix(ui): align rows.")
     if body is not None and not isinstance(body, str):
         raise ValueError("Invalid PR description.")
