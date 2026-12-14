@@ -55,6 +55,11 @@ function busy(agent: Worker) {
     agent.pendingPermissions?.length || (agent.backgroundWork?.runningCount ?? agent.backgroundWork?.count);
 }
 
+function stageWorker(run: FactoryRun): FactoryUnfinishedWorker | null {
+  const agentId = run.stages.find(item => item.id === run.currentStageId)?.agentId;
+  return agentId ? { workspaceId: run.workspaceId, runId: run.id, agentId } : null;
+}
+
 function verifyWorker(run: FactoryRun, agentId: string, worker: Worker | undefined) {
   if (!worker || worker.id !== agentId || worker.workspaceId !== run.workspaceId ||
       worker.labels?.[FACTORY_RUN_LABEL] !== run.id ||
@@ -330,6 +335,7 @@ export class FactoryOrchestrator {
   private readonly queues = new Map<string, Promise<void>>();
   private readonly executionToken = new Map<string, number>();
   private readonly workspaceDispatches = new Map<string, number>();
+  private readonly stoppingWorkspaces = new Map<string, FactoryUnfinishedWorker | null>();
   private readonly launching = new Map<string, Promise<Agent>>();
   private readonly unconfirmed = new Map<string, FactoryUnfinishedWorker>();
   private readonly dispatchWorkers = new Set<FactoryUnfinishedWorker>();
@@ -399,7 +405,10 @@ export class FactoryOrchestrator {
 
   private overview(workspaceId?: string): FactoryOverviewSnapshot {
     const workers = new Map<string, FactoryUnfinishedWorker>();
-    for (const worker of [...this.directoryWorkers, ...this.dispatchWorkers, ...this.unconfirmed.values()]) {
+    for (const worker of [
+      ...this.directoryWorkers, ...this.dispatchWorkers, ...this.unconfirmed.values(), ...this.stoppingWorkspaces.values(),
+    ]) {
+      if (!worker) continue;
       const run = this.runs.get(worker.runId);
       if ((!workspaceId || worker.workspaceId === workspaceId) &&
           !(run?.status === "running" && run.activeAgentId === worker.agentId)) {
@@ -571,7 +580,7 @@ export class FactoryOrchestrator {
       const active = [...this.runs.values()].some(run => run.workspaceId === input.workspaceId &&
         ["running", "waiting_gate", "paused"].includes(run.status));
       if (active) throw new Error("此工作区已有进行中的流水线");
-      if (this.workspaceDispatches.has(input.workspaceId) ||
+      if (this.workspaceDispatches.has(input.workspaceId) || this.stoppingWorkspaces.has(input.workspaceId) ||
           (await this.scanWorkers(paseo)).some(worker => worker.workspaceId === input.workspaceId) ||
           [...this.unconfirmed.values()].some(worker => worker.workspaceId === input.workspaceId)) {
         this.broadcast();
@@ -643,7 +652,8 @@ export class FactoryOrchestrator {
         run = bindRunIssue(run, { ...created, created: true }, now());
       }
       const next = applyGateDecision(run, input, now());
-      if (run.pendingGate?.kind === "manual_intervention" && next.status !== "canceled") {
+      if (next.status === "canceled") return this.commitAndStop(run, next, paseo);
+      if (run.pendingGate?.kind === "manual_intervention") {
         await this.checkStorage();
         await this.stopWorker(run, paseo);
       }
@@ -675,11 +685,7 @@ export class FactoryOrchestrator {
         return this.commit(next, paseo, true);
       }
       if (input.action === "pause" || input.action === "cancel") {
-        await this.commit(next, paseo);
-        if (previous.status === "running" || previous.status === "paused") {
-          await this.stopWorker(previous, paseo).catch(error => console.warn("[factory] stop", error));
-        }
-        return next;
+        return this.commitAndStop(previous, next, paseo);
       }
       if (previous.status !== "running") {
         await this.stopWorker(previous, paseo);
@@ -697,14 +703,29 @@ export class FactoryOrchestrator {
     });
   }
 
+  private async commitAndStop(previous: FactoryRun, next: FactoryRun, paseo: PaseoApi) {
+    if (previous.status === "waiting_gate" && previous.pendingGate?.kind !== "manual_intervention") {
+      return this.commit(next, paseo);
+    }
+    this.stoppingWorkspaces.set(previous.workspaceId, stageWorker(previous));
+    try {
+      await this.commit(next, paseo);
+      await this.stopWorker(previous, paseo).catch(error => console.warn("[factory] stop", error));
+      return next;
+    } finally {
+      this.stoppingWorkspaces.delete(previous.workspaceId);
+      this.broadcast();
+    }
+  }
+
   private dispatchPending(entry: FactoryUnfinishedWorker) {
     return this.launching.has(entry.runId) ||
       [...this.dispatchWorkers].some(worker => worker.runId === entry.runId && worker.agentId === entry.agentId);
   }
 
   private async stopWorker(run: FactoryRun, paseo: PaseoApi) {
-    const agentId = run.stages.find(item => item.id === run.currentStageId)?.agentId;
-    if (!agentId) {
+    const entry = stageWorker(run);
+    if (!entry) {
       const workers = await this.scanWorkers(paseo, { runId: run.id });
       if (workers.some(worker => worker.workspaceId === run.workspaceId)) {
         this.broadcast();
@@ -712,7 +733,7 @@ export class FactoryOrchestrator {
       }
       return;
     }
-    const entry = { workspaceId: run.workspaceId, runId: run.id, agentId };
+    const { agentId } = entry;
     try {
       const launched = await this.launching.get(run.id)?.catch(() => null);
       const agent = launched ?? paseo.agents.ref(agentId);

@@ -1492,6 +1492,116 @@ for (const scenario of [
   });
 }
 
+async function disconnectedResume(t: TestContext) {
+  const old = deferred();
+  const f = await fixture(t, [old.promise, deferred().promise]);
+  const { id: runId } = await f.engine.startRun(input, f.paseo);
+  const { agentId } = await waitUntil(() => f.calls[0]);
+  await f.engine.close();
+  const engine = f.openEngine();
+  const agent = f.paseo.agents.ref(agentId);
+  const refresh = agent.refresh.bind(agent);
+  agent.refresh = async () => {
+    agent.refresh = refresh;
+    throw new Error("transient disconnect");
+  };
+  const run = await engine.controlRun({ runId, action: "resume" }, f.paseo);
+  assert.equal(run.pendingGate?.kind, "manual_intervention");
+  assert.equal(run.activeAgentId, null);
+  assert.equal((await agent.refresh())?.agent.status, "running");
+  const cancel = (via: "gate" | "control") => via === "gate"
+    ? engine.resolveGate({ runId, gateId: run.pendingGate!.id, action: "cancel" }, f.paseo)
+    : engine.controlRun({ runId, expectedRevision: run.revision, action: "cancel" }, f.paseo);
+  return { ...f, engine, run, agent, old, cancel };
+}
+
+for (const via of ["gate", "control"] as const) {
+  test(`cancel via ${via} stops the original worker after a resume disconnect`, async t => {
+    const f = await disconnectedResume(t);
+    const canceled = await f.cancel(via);
+    assert.equal(canceled.status, "canceled");
+    assert.deepEqual(f.interrupted, [f.agent.id]);
+    assert.equal((await f.agent.refresh())?.agent.status, "idle");
+    assert.deepEqual((await f.engine.snapshot("w", f.paseo)).unfinishedWorkers, []);
+    f.old.resolve(proceed);
+    await setImmediate();
+    assert.equal((await f.store.load())[0].status, "canceled");
+    assert.equal(f.calls.length, 1);
+    assert.equal(f.reads(), 0);
+  });
+
+  test(`cancel via ${via} protects the workspace until a failed interruption is reconciled`, async t => {
+    const f = await disconnectedResume(t);
+    let attempts = 0;
+    f.agent.reload = async () => { attempts++; throw new Error("offline"); };
+    assert.equal((await f.cancel(via)).status, "canceled");
+    assert.equal(attempts, 1);
+    const snapshot = await f.engine.snapshot("w", f.paseo);
+    assert.deepEqual(snapshot.unfinishedWorkers, [{ workspaceId: "w", runId: f.run.id, agentId: f.agent.id }]);
+    await assert.rejects(f.engine.startRun(input, f.paseo), /旧岗位/);
+    assert.equal(f.calls.length, 1);
+    f.old.resolve(proceed);
+    await setImmediate();
+    assert.deepEqual((await f.engine.snapshot("w", f.paseo)).unfinishedWorkers, []);
+    assert.notEqual((await f.engine.startRun(input, f.paseo)).id, f.run.id);
+    await waitUntil(() => f.calls[1]);
+  });
+}
+
+test("cancel after a resume disconnect leaves an already idle worker alone", async t => {
+  const f = await disconnectedResume(t);
+  f.old.resolve(proceed);
+  await setImmediate();
+  assert.equal((await f.agent.refresh())?.agent.status, "idle");
+  assert.equal((await f.cancel("gate")).status, "canceled");
+  assert.deepEqual(f.interrupted, []);
+  assert.deepEqual((await f.engine.snapshot("w", f.paseo)).unfinishedWorkers, []);
+  assert.equal(f.reads(), 0);
+});
+
+test("cancel after a resume disconnect cannot interrupt a different role or bypass a stale gate", async t => {
+  const f = await disconnectedResume(t);
+  await assert.rejects(f.engine.resolveGate({ runId: f.run.id, gateId: "stale", action: "cancel" }, f.paseo), /门禁已失效/);
+  await assert.rejects(f.engine.controlRun({ runId: f.run.id, expectedRevision: 0, action: "cancel" }, f.paseo), /版本/);
+  f.created[0].labels!["paseo-plus.factory-role"] = "reviewer";
+  await f.cancel("gate");
+  assert.deepEqual(f.interrupted, []);
+  assert.equal((await f.engine.snapshot("w", f.paseo)).unfinishedWorkers[0]?.agentId, f.agent.id);
+  await assert.rejects(f.engine.startRun(input, f.paseo), /旧岗位/);
+  f.old.resolve(proceed);
+});
+
+test("cancel after a resume disconnect guards the workspace during reload and checks residual queued work", async t => {
+  const f = await disconnectedResume(t);
+  const release = deferred();
+  const reload = f.agent.reload.bind(f.agent);
+  let stopping = false;
+  f.agent.reload = async () => {
+    stopping = true;
+    await release.promise;
+    f.queues.set(f.agent.id, ["pending"]);
+    return reload();
+  };
+  const cancel = f.cancel("control");
+  try {
+    await waitUntil(() => stopping || undefined);
+    const snapshot = await f.engine.snapshot("w", f.paseo);
+    assert.equal(snapshot.runs[0].status, "canceled");
+    assert.deepEqual(snapshot.unfinishedWorkers, [{ workspaceId: "w", runId: f.run.id, agentId: f.agent.id }]);
+    assert.deepEqual((await f.engine.snapshot("other", f.paseo)).unfinishedWorkers, []);
+    await assert.rejects(f.engine.startRun(input, f.paseo), /旧岗位|已有进行中/);
+  } finally {
+    release.resolve("");
+    await cancel;
+  }
+  assert.deepEqual(f.interrupted, [f.agent.id]);
+  assert.equal((await f.engine.snapshot("w", f.paseo)).unfinishedWorkers[0]?.agentId, f.agent.id);
+  await assert.rejects(f.engine.startRun(input, f.paseo), /旧岗位/);
+  f.queues.clear();
+  assert.deepEqual((await f.engine.snapshot("w", f.paseo)).unfinishedWorkers, []);
+  f.old.resolve(proceed);
+});
+
 test("legacy paused dispatch without a message id requires explicit retry", async t => {
   const f = await fixture(t, [deferred().promise, deferred().promise]);
   const { id: runId } = await f.engine.startRun(input, f.paseo);
