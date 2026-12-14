@@ -1189,3 +1189,146 @@ test("resolveHeadlineRate sums running decode + streaming speeds and excludes lo
     mode: "idle",
   });
 });
+
+test("silent running agent waiting on background command decays display rate to 0 and anchors tail output at lastTextAt", () => {
+  const start = Date.parse("2026-12-14T03:31:42.000Z");
+  let clock = start;
+  const ledger = new ledgerMod.UnifiedSpeedLedger(start);
+
+  const tracker = new turnSpeedMod.AgentTurnTracker(
+    { agentId: "agy-bg", provider: "antigravity", model: "gemini-4-neon", title: "Background Wait" },
+    {
+      charsPerToken: () => 3.6,
+      learnedCharsPerToken: () => undefined,
+      onCalibration: () => {},
+      now: () => clock,
+    },
+  );
+
+  // Agent emits ~50 tokens over ~550ms (~91 tok/s), then goes silent waiting for a background command
+  tracker.dispatch({ t: "turn_started", at: clock, turnId: "t-bg" });
+  clock += 100;
+  tracker.dispatch({ t: "text", at: clock, key: "m1", text: "a".repeat(90), kind: "visible" });
+  clock += 550;
+  tracker.dispatch({ t: "text", at: clock, key: "m1", text: "a".repeat(180), kind: "visible" });
+  const lastTextAt = clock;
+
+  // Immediately after output (1s later): still actively outputting via live stream (~45.5 tok/s delta)
+  const snapFresh = sharedMod.LiveSpeedSnapshotSchema.parse(ledger.buildSnapshot(lastTextAt + 1_000, 30, [tracker]));
+  const freshRow = snapFresh.agents[0]!;
+  assert.equal(freshRow.lastOutputAt, lastTextAt);
+  assert.equal(sharedMod.resolveAgentDisplayRate(freshRow, snapFresh.generatedAt).mode, "live");
+  assert.ok(sharedMod.resolveAgentDisplayRate(freshRow, snapFresh.generatedAt).rate > 40);
+  assert.ok(sharedMod.resolveHeadlineRate(snapFresh).rate > 40);
+  assert.ok((freshRow.decodeTokPerSec ?? 0) > 85);
+
+  // After 10s of silence with waiting === null: live & decode bridge both expire -> 0 tok/s
+  const snapSilent10s = sharedMod.LiveSpeedSnapshotSchema.parse(ledger.buildSnapshot(lastTextAt + 10_000, 30, [tracker]));
+  const silentRow10s = snapSilent10s.agents[0]!;
+  assert.equal(silentRow10s.status, "running");
+  assert.equal(silentRow10s.waiting, null);
+  assert.ok((silentRow10s.decodeTokPerSec ?? 0) > 80, "turn decodeTokPerSec is preserved on the record");
+  assert.deepEqual(sharedMod.resolveAgentDisplayRate(silentRow10s, snapSilent10s.generatedAt), {
+    rate: 0,
+    mode: "idle",
+  });
+  assert.deepEqual(sharedMod.resolveHeadlineRate(snapSilent10s), { rate: 0, mode: "idle" });
+  assert.equal(sharedMod.isAgentActivelyOutputting(silentRow10s, snapSilent10s.generatedAt), false);
+
+  // After 48 minutes of silence: rate stays 0, output10m is 0, mini-bars are flat, and current bucket has no phantom spike
+  const after48m = lastTextAt + 48 * 60_000;
+  const snap48m = sharedMod.LiveSpeedSnapshotSchema.parse(ledger.buildSnapshot(after48m, 30, [tracker]));
+  const row48m = snap48m.agents[0]!;
+  assert.deepEqual(sharedMod.resolveAgentDisplayRate(row48m, snap48m.generatedAt), { rate: 0, mode: "idle" });
+  assert.deepEqual(sharedMod.resolveHeadlineRate(snap48m), { rate: 0, mode: "idle" });
+  assert.equal(row48m.output10m, 0);
+  assert.deepEqual(row48m.recent, Array(12).fill(0));
+  assert.equal(snap48m.now.throughput60s, 0);
+  assert.equal(snap48m.buckets.at(-1)!.outputTokens, 0);
+  assert.equal(snap48m.providers[0]!.outputWindow, 0);
+
+  // Non-output tool activity after long silence (e.g. polling tool starts and ends) must NOT revive stale decode rate
+  clock = after48m;
+  tracker.dispatch({ t: "tool_started", at: clock });
+  clock += 1_000;
+  tracker.dispatch({ t: "tool_ended", at: clock });
+  const snapAfterTool = sharedMod.LiveSpeedSnapshotSchema.parse(ledger.buildSnapshot(clock + 500, 30, [tracker]));
+  const rowAfterTool = snapAfterTool.agents[0]!;
+  assert.equal(rowAfterTool.lastActiveAt, clock);
+  assert.equal(rowAfterTool.lastOutputAt, lastTextAt);
+  assert.deepEqual(sharedMod.resolveAgentDisplayRate(rowAfterTool, snapAfterTool.generatedAt), {
+    rate: 0,
+    mode: "idle",
+  });
+  assert.deepEqual(sharedMod.resolveHeadlineRate(snapAfterTool), { rate: 0, mode: "idle" });
+});
+
+test("active running agents sort ahead of silent running agents and stale native-log decode rates expire", () => {
+  const base = Date.parse("2026-12-14T04:00:00.000Z");
+  const ledger = new ledgerMod.UnifiedSpeedLedger(base);
+
+  // Stale running Pi session whose last call finished 30s ago at 200 tok/s
+  ledger.updateDirectory({
+    agentId: "pi-stale",
+    sessionId: "pi-stale-s1",
+    workspaceId: "ws-1",
+    provider: "pi",
+    model: "Qwen4-35B-A3B",
+    title: "Pi Stale",
+    status: "running",
+  });
+  ledger.upsertCall(
+    {
+      key: "native:pi:stale",
+      provider: "pi",
+      source: "native-log",
+      sessionId: "pi-stale-s1",
+      parentSessionId: null,
+      agentId: null,
+      model: "Qwen4-35B-A3B",
+      start: base - 40_000,
+      at: base - 30_000,
+      input: 400,
+      cacheRead: 0,
+      cacheWrite: 0,
+      output: 2_000,
+    },
+    base,
+  );
+
+  // Fresh running Pi session whose last call finished 2s ago at 80 tok/s
+  ledger.updateDirectory({
+    agentId: "pi-fresh",
+    sessionId: "pi-fresh-s1",
+    workspaceId: "ws-1",
+    provider: "pi",
+    model: "Qwen4-35B-A3B",
+    title: "Pi Fresh",
+    status: "running",
+  });
+  ledger.upsertCall(
+    {
+      key: "native:pi:fresh",
+      provider: "pi",
+      source: "native-log",
+      sessionId: "pi-fresh-s1",
+      parentSessionId: null,
+      agentId: null,
+      model: "Qwen4-35B-A3B",
+      start: base - 12_000,
+      at: base - 2_000,
+      input: 400,
+      cacheRead: 0,
+      cacheWrite: 0,
+      output: 800,
+    },
+    base,
+  );
+
+  const snap = sharedMod.LiveSpeedSnapshotSchema.parse(ledger.buildSnapshot(base, 30, []));
+  assert.equal(snap.agents[0]!.agentId, "pi-fresh", "actively outputting agent sorts ahead of silent running agent");
+  assert.equal(snap.agents[1]!.agentId, "pi-stale");
+  assert.deepEqual(sharedMod.resolveAgentDisplayRate(snap.agents[0]!, snap.generatedAt), { rate: 80, mode: "decode" });
+  assert.deepEqual(sharedMod.resolveAgentDisplayRate(snap.agents[1]!, snap.generatedAt), { rate: 0, mode: "idle" });
+  assert.deepEqual(sharedMod.resolveHeadlineRate(snap), { rate: 80, mode: "live" });
+});

@@ -1,5 +1,6 @@
 import {
   LIVE_SPEED_BUCKET_MS,
+  resolveAgentDisplayRate,
   type LiveSpeedAgent,
   type LiveSpeedBucket,
   type LiveSpeedProviderSummary,
@@ -487,6 +488,7 @@ export class UnifiedSpeedLedger {
             lastWaitMs: 0,
             recent: Array<number>(MINI_BUCKETS).fill(0),
             lastActiveAt: init.at,
+            lastOutputAt: null,
           },
           output120s: 0,
           genTokens: 0,
@@ -623,6 +625,9 @@ export class UnifiedSpeedLedger {
             });
           }
 
+          if (call.output > 0 && (acc.row.lastOutputAt == null || call.at > acc.row.lastOutputAt)) {
+            acc.row.lastOutputAt = call.at;
+          }
           if (call.at >= acc.row.lastActiveAt) {
             acc.row.lastActiveAt = call.at;
             acc.row.model = call.model ?? acc.row.model;
@@ -689,6 +694,10 @@ export class UnifiedSpeedLedger {
       if (tracker.lastActivityAt > acc.row.lastActiveAt) {
         acc.row.lastActiveAt = tracker.lastActivityAt;
       }
+      const trackerOutputAt = tracker.lastOutputAt();
+      if (trackerOutputAt !== null && (acc.row.lastOutputAt == null || trackerOutputAt > acc.row.lastOutputAt)) {
+        acc.row.lastOutputAt = trackerOutputAt;
+      }
       if (summary.decodeTokPerSec !== null && (!isNativeLog || isRunning || acc.genMs < 500)) {
         acc.row.decodeTokPerSec = round1(summary.decodeTokPerSec);
       }
@@ -707,26 +716,31 @@ export class UnifiedSpeedLedger {
         const tailEst = Math.round(
           tracker.state.liveChars / this.charsPerTokenFor(tracker.model),
         );
-        if (tailEst > 0) {
+        const tailEnd = Math.min(now, Math.max(tracker.state.stepFirstTextAt, tracker.state.lastTextAt ?? now));
+        if (tailEst > 0 && tailEnd >= startAt) {
           pRow.outputWindow += tailEst;
-          acc.row.output10m += tailEst;
-          const tailSpan = {
-            start: validStart(tracker.state.stepFirstTextAt, now),
-            at: now,
-            output: tailEst,
-          };
-          const tailShare60 = portion(tailSpan, min60, now);
-          output60sTotal += tailShare60;
-          pRow.output60s += tailShare60;
-          acc.output120s += portion(tailSpan, min120, now);
-          spreadIntoBuckets(tailSpan, startAt, bucketCount, (idx, share) => {
-            const bucket = buckets[idx]!;
-            bucket.outputTokens += share;
-            bucket.byProvider[tracker.provider] = (bucket.byProvider[tracker.provider] ?? 0) + share;
-          });
-          spreadIntoBuckets(tailSpan, miniStart, MINI_BUCKETS, (idx, share) => {
-            acc.row.recent[idx] = (acc.row.recent[idx] ?? 0) + share;
-          });
+          if (tailEnd >= min10) {
+            acc.row.output10m += tailEst;
+          }
+          if (tailEnd - tracker.state.stepFirstTextAt <= MAX_VALID_TURN_MS) {
+            const tailSpan = {
+              start: validStart(tracker.state.stepFirstTextAt, tailEnd, MAX_VALID_TURN_MS),
+              at: tailEnd,
+              output: tailEst,
+            };
+            const tailShare60 = portion(tailSpan, min60, now);
+            output60sTotal += tailShare60;
+            pRow.output60s += tailShare60;
+            acc.output120s += portion(tailSpan, min120, now);
+            spreadIntoBuckets(tailSpan, startAt, bucketCount, (idx, share) => {
+              const bucket = buckets[idx]!;
+              bucket.outputTokens += share;
+              bucket.byProvider[tracker.provider] = (bucket.byProvider[tracker.provider] ?? 0) + share;
+            });
+            spreadIntoBuckets(tailSpan, miniStart, MINI_BUCKETS, (idx, share) => {
+              acc.row.recent[idx] = (acc.row.recent[idx] ?? 0) + share;
+            });
+          }
         }
       }
     }
@@ -772,12 +786,12 @@ export class UnifiedSpeedLedger {
       .sort((a, b) => {
         if (a.status !== b.status) return a.status === "running" ? -1 : 1;
         if (a.status === "running") {
-          const aLive = a.liveTokPerSec !== null && a.liveTokPerSec > 0;
-          const bLive = b.liveTokPerSec !== null && b.liveTokPerSec > 0;
+          const aDisplay = resolveAgentDisplayRate(a, now);
+          const bDisplay = resolveAgentDisplayRate(b, now);
+          const aLive = aDisplay.mode === "live";
+          const bLive = bDisplay.mode === "live";
           if (aLive !== bLive) return aLive ? -1 : 1;
-          const aRate = a.liveTokPerSec ?? a.decodeTokPerSec ?? 0;
-          const bRate = b.liveTokPerSec ?? b.decodeTokPerSec ?? 0;
-          if (aRate !== bRate) return bRate - aRate;
+          if (aDisplay.rate !== bDisplay.rate) return bDisplay.rate - aDisplay.rate;
         }
         return b.lastActiveAt - a.lastActiveAt || a.key.localeCompare(b.key);
       })

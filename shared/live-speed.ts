@@ -52,6 +52,7 @@ export const LiveSpeedAgentSchema = z.object({
   lastWaitMs: nonNegInt,
   recent: z.array(nonNegNumber).length(12),
   lastActiveAt: nonNegInt,
+  lastOutputAt: nonNegInt.nullable().optional(),
 });
 export type LiveSpeedAgent = z.infer<typeof LiveSpeedAgentSchema>;
 
@@ -120,6 +121,7 @@ export interface LiveSpeedAgentRate {
 }
 
 const TOOL_BRIDGE_MS = 5_000;
+const DECODE_BRIDGE_MS = 6_000;
 
 export function resolveAgentDisplayRate(
   agent: LiveSpeedAgent,
@@ -131,13 +133,17 @@ export function resolveAgentDisplayRate(
   if (agent.waiting === "permission" || agent.waiting === "delegated") {
     return { rate: 0, mode: "idle" };
   }
-  if (agent.waiting === "tool" && now !== undefined && now - agent.lastActiveAt > TOOL_BRIDGE_MS) {
+  const outputAt = agent.lastOutputAt === undefined ? agent.lastActiveAt : agent.lastOutputAt;
+  if (agent.waiting === "tool" && now !== undefined && (outputAt === null || now - outputAt > TOOL_BRIDGE_MS)) {
     return { rate: 0, mode: "idle" };
   }
   if (agent.waiting === null && agent.liveTokPerSec !== null && agent.liveTokPerSec > 0) {
     return { rate: agent.liveTokPerSec, mode: "live" };
   }
   if (agent.decodeTokPerSec !== null && agent.decodeTokPerSec > 0) {
+    if (now !== undefined && (outputAt === null || now - outputAt > DECODE_BRIDGE_MS)) {
+      return { rate: 0, mode: "idle" };
+    }
     return { rate: agent.decodeTokPerSec, mode: "decode" };
   }
   return { rate: 0, mode: "idle" };

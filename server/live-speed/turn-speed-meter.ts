@@ -807,6 +807,14 @@ export class AgentTurnTracker {
     return summarizeTurn(this.state, this.callbacks.charsPerToken(this.model), at ?? this.now());
   }
 
+  lastOutputAt(): number | null {
+    const textAt = this.state.lastTextAt;
+    const stepAt = this.state.prevStepEndAt;
+    if (textAt === null) return stepAt;
+    if (stepAt === null) return textAt;
+    return Math.max(textAt, stepAt);
+  }
+
   liveTokPerSec(windowSec = 3, maxTokPerSec = DEFAULT_MAX_TOK_PER_SEC, at?: number): number | null {
     if (
       this.state.phase !== "running" ||

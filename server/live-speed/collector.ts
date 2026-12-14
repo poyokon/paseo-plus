@@ -462,6 +462,8 @@ export function registerLiveSpeed(
           turnId: snapshot.activeTurn?.turnId ?? null,
           observedFrom: now,
         });
+        if (obs.openTools.size > 0) obs.tracker.dispatch({ t: "tool_started", at: now });
+        if (obs.openSubCalls.size > 0) obs.tracker.dispatch({ t: "delegated_started", at: now });
         scheduleBroadcast();
       }
       syncWaitsFromSnapshot(obs, snapshot, now);
@@ -646,17 +648,19 @@ export function registerLiveSpeed(
           } else if (item.type === "tool_call" && item.callId) {
             if (isSubAgentCall(item)) {
               if (item.status === "running") {
-                const wasEmpty = openSubCalls.size === 0;
                 openSubCalls.add(item.callId);
-                if (wasEmpty && tracker.dispatch({ t: "delegated_started", at: now })) scheduleBroadcast();
+                if (tracker.state.delegatedAt === null && tracker.dispatch({ t: "delegated_started", at: now })) {
+                  scheduleBroadcast();
+                }
               } else if (openSubCalls.delete(item.callId) && openSubCalls.size === 0) {
                 if (tracker.dispatch({ t: "delegated_ended", at: now })) scheduleBroadcast();
               }
             } else {
               if (item.status === "running") {
-                const wasEmpty = openTools.size === 0;
                 openTools.add(item.callId);
-                if (wasEmpty && tracker.dispatch({ t: "tool_started", at: now })) scheduleBroadcast();
+                if (tracker.state.toolAt === null && tracker.dispatch({ t: "tool_started", at: now })) {
+                  scheduleBroadcast();
+                }
               } else if (openTools.delete(item.callId) && openTools.size === 0) {
                 if (tracker.dispatch({ t: "tool_ended", at: now })) scheduleBroadcast();
               }
