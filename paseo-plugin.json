@@ -1,6 +1,6 @@
 {
   "id": "paseo-plus",
   "name": "Paseo Plus",
-  "description": "Grouped collapsible sidebar view, child repository picker, worktree root location, prompt bookmarks, encrypted session secret input, next-prompt suggestions, live token and speed dashboard, session model fingerprinting, and software factory workflow orchestration.",
+  "description": "Grouped sidebar, repository picker, worktree settings, prompt bookmarks, encrypted session input, next-prompt suggestions, Gemini Auto permission review, token and speed dashboard, session model fingerprinting, and software factory workflow orchestration.",
   "requirements": { "paseo": ">=0.19.1" }
 }

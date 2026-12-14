@@ -1,4 +1,5 @@
 import type { PluginButtonRegistration, PluginClientContext, PluginText } from "@getpaseo/plugin/client";
+import { AutoReviewSettingsScreen } from "./client/auto-review-settings";
 import { FactoryWorkspacePanel } from "./client/factory/panel";
 import { FactoryOverviewScreen, FactorySidebarItem } from "./client/factory/screen";
 import { FactorySettingsScreen } from "./client/factory/settings-screen";
@@ -23,6 +24,7 @@ import {
   SecretInputAgentPanel,
 } from "./client/secret-input/popover";
 import { GroupedSidebarView } from "./client/sidebar-view/view";
+import { autoReviewSettings } from "./shared/auto-review";
 import {
   FACTORY_PANEL_ID, FACTORY_SCREEN_ID, FACTORY_SETTINGS_ID, FACTORY_TIMELINE_KIND,
   FACTORY_TIMELINE_VERSION, FactoryTimelineDataSchema,
@@ -143,6 +145,12 @@ export default function contribute(client: PluginClientContext) {
     title: "Next Prompt",
     icon: "Sparkles",
     Component: NextPromptSettingsScreen,
+  });
+  const removeAutoReviewSettings = client.addSettingsScreen({
+    id: autoReviewSettings.id,
+    title: "自动审批",
+    icon: "ShieldCheck",
+    Component: AutoReviewSettingsScreen,
   });
   const removeFingerprintSettings = client.addSettingsScreen({
     id: FINGERPRINT_SETTINGS_ID,
@@ -285,6 +293,7 @@ export default function contribute(client: PluginClientContext) {
     stopNextPromptStore();
     removeBookmarkPills();
     removeNextPromptSettings();
+    removeAutoReviewSettings();
     removeBookmarkSettings();
     removeSettings();
     removeIsolation();

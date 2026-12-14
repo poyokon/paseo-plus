@@ -8,7 +8,7 @@ import {
   FACTORY_GATE_POLICIES, FACTORY_GATE_POLICY_LABELS, FACTORY_PROVIDER_ID, FACTORY_STAGE_META,
   FACTORY_TEMPLATES, FACTORY_TIMELINE_KIND, FACTORY_TIMELINE_VERSION,
   FactoryGatePolicySchema, FactoryTemplateIdSchema,
-  type FactoryGatePolicy, type FactoryRun, type FactoryTemplateId, type FactoryTimelineData,
+  type FactoryGate, type FactoryGatePolicy, type FactoryRun, type FactoryTemplateId, type FactoryTimelineData,
 } from "../../shared/factory";
 import type { FactoryOrchestrator } from "./orchestrator";
 import type { PaseoApi } from "./profiles";
@@ -31,7 +31,7 @@ type Session = Context & {
   model: FactoryTemplateId;
   mode: FactoryGatePolicy;
   runId: string | null;
-  permissionId?: string;
+  permissionGate?: FactoryGate;
   revision?: string;
 };
 type Prompt = Extract<ProviderInput, { type: "session.prompt" }>;
@@ -92,9 +92,9 @@ export function createFactoryProvider(engine: FactoryOrchestrator) {
           }
         }
         const gate = run.pendingGate;
-        if (session.permissionId && session.permissionId !== gate?.id) {
-          emit({ type: "session.permission_resolved", sessionId, permissionId: session.permissionId });
-          session.permissionId = undefined;
+        if (session.permissionGate && session.permissionGate.id !== gate?.id) {
+          emit({ type: "session.permission_resolved", sessionId, permissionId: session.permissionGate.id });
+          session.permissionGate = undefined;
         }
         const revision = [run.id, run.status, run.currentStageId, run.reworkCount, gate?.id,
           run.stages.find(stage => stage.id === run.currentStageId)?.attempt].join(":");
@@ -112,8 +112,9 @@ export function createFactoryProvider(engine: FactoryOrchestrator) {
           }
         }
         session.revision = revision;
-        if (gate && !session.permissionId && capabilities.includes("permission")) {
-          session.permissionId = gate.id;
+        if (gate && !session.permissionGate && capabilities.includes("permission")) {
+          session.permissionGate = gate;
+          const issue = gate.kind === "issue_confirm";
           const cleanup = gate.allowCleanupToggle
             ? (run.cleanupWorktreeOnClose ? "批准后清理 Worktree 和分支。" : "批准后保留 Worktree 和分支。") : "";
           emit({ type: "session.permission", sessionId, request: {
@@ -121,8 +122,10 @@ export function createFactoryProvider(engine: FactoryOrchestrator) {
             description: gate.summary + "\n" + cleanup,
             input: { runId: run.id, stage: gate.stageId },
             actions: [
-              { id: "approve", label: gate.kind === "manual_intervention" ? "重试" : "批准", behavior: "allow", variant: "primary" },
-              { id: "reject_rework", label: "打回", behavior: "deny", variant: "secondary" },
+              { id: "approve", label: issue ? "创建 Issue" : gate.kind === "manual_intervention" ? "重试" : "批准",
+                behavior: "allow", variant: "primary" },
+              issue ? { id: "skip", label: "跳过建单", behavior: "deny", variant: "secondary" }
+                : { id: "reject_rework", label: "打回", behavior: "deny", variant: "secondary" },
             ],
           } });
         }
@@ -230,12 +233,13 @@ export function createFactoryProvider(engine: FactoryOrchestrator) {
             break;
           }
           case "session.permission": {
-            if (!runId || session.permissionId !== input.permissionId) return;
+            const gate = session.permissionGate;
+            if (!runId || gate?.id !== input.permissionId) return;
             const response = input.response;
             const approve = response.behavior === "allow" &&
               (!response.selectedActionId || response.selectedActionId === "approve");
             await engine.resolveGate({
-              runId, gateId: input.permissionId, action: approve ? "approve" : "reject_rework",
+              runId, gateId: gate.id, action: approve ? "approve" : gate.kind === "issue_confirm" ? "skip" : "reject_rework",
               note: response.behavior === "deny" ? response.message : undefined,
             }, paseo);
             return;
@@ -279,7 +283,7 @@ export function createFactoryProvider(engine: FactoryOrchestrator) {
                 type: "session.prompt_result", sessionId: input.sessionId,
                 clientMessageId: input.prompt.clientMessageId, result: { type: "failed", error: failure },
               });
-            } else if (sessions.get(input.sessionId)?.permissionId === input.permissionId) {
+            } else if (sessions.get(input.sessionId)?.permissionGate?.id === input.permissionId) {
               emit({ type: "session.runtime_failed", sessionId: input.sessionId, error: failure });
             }
           });

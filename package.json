@@ -1,7 +1,7 @@
 {
   "name": "paseo-plus",
   "version": "0.0.0",
-  "description": "Productivity enhancements for Paseo: grouped collapsible sidebar view, repository picker, worktree root configuration, prompt bookmarks, next-prompt suggestions, live token speed dashboard, session model fingerprinting, and software factory pipeline orchestration.",
+  "description": "Productivity enhancements for Paseo: grouped collapsible sidebar view, repository picker, worktree root configuration, prompt bookmarks, next-prompt suggestions, Gemini Auto permission review, live token speed dashboard, session model fingerprinting, and software factory pipeline orchestration.",
   "license": "Apache-2.0",
   "private": true,
   "repository": {
@@ -13,7 +13,7 @@
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test": "node --test server/repo-invariants.test.ts client/next-prompt/pills.test.ts client/next-prompt/invariants.property.test.ts client/secret-input/form.test.ts client/sidebar-view/model.test.ts client/sidebar-view/optimistic.test.ts client/sidebar-view/invariants.property.test.ts client/factory/model.test.ts server/next-prompt/predictor.test.ts server/prompt-bookmarks.test.ts server/secret-input/vault.test.ts server/secret-input/service.test.ts server/live-speed/meter.test.ts server/live-speed/invariants.property.test.ts server/token-stats/parsers.test.ts server/token-stats/store.test.ts server/token-stats/service.test.ts server/token-stats/invariants.property.test.ts server/quota/service.test.ts server/fingerprint/engine.test.ts server/fingerprint/invariants.property.test.ts server/factory/state-machine.test.ts server/factory/orchestrator.test.ts",
+    "test": "node --test server/repo-invariants.test.ts server/auto-review/feature.test.ts client/next-prompt/pills.test.ts client/next-prompt/invariants.property.test.ts client/secret-input/form.test.ts client/sidebar-view/model.test.ts client/sidebar-view/optimistic.test.ts client/sidebar-view/invariants.property.test.ts client/factory/model.test.ts server/next-prompt/predictor.test.ts server/prompt-bookmarks.test.ts server/secret-input/vault.test.ts server/secret-input/service.test.ts server/live-speed/meter.test.ts server/live-speed/invariants.property.test.ts server/token-stats/parsers.test.ts server/token-stats/store.test.ts server/token-stats/service.test.ts server/token-stats/invariants.property.test.ts server/quota/service.test.ts server/fingerprint/engine.test.ts server/fingerprint/invariants.property.test.ts server/factory/issue.test.ts server/factory/state-machine.test.ts server/factory/orchestrator.test.ts",
     "check": "npm run typecheck && npm test"
   },
   "devDependencies": {

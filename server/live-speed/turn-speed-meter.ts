@@ -18,6 +18,32 @@ const MAX_TEXT_KEYS = 32;
 const MAX_SAMPLES_MS = 12_000;
 const SAMPLE_COALESCE_MS = 120;
 const MIN_STREAM_CHARS_PER_TOKEN = 1 / 3;
+const LIVE_SPAN_GAP_MS = 10_000;
+const MAX_LIVE_SPAN_MS = 60_000;
+const LIVE_SPAN_RECENT_WINDOW_MS = 10 * 60_000 + 10_000;
+const LIVE_SPAN_RECENT_BUCKET_MS = 1_000;
+const LIVE_SPAN_OLD_BUCKET_MS = 10_000;
+const LIVE_SPAN_RETENTION_MS = 65 * 60_000;
+const LIVE_SPAN_COMPACT_TRIGGER = 600;
+const MAX_LIVE_SPANS = 960;
+
+export interface LiveCharSpan {
+  start: number;
+  end: number;
+  chars: number;
+}
+
+export interface UntimedOutputRecord {
+  at: number;
+  tokens: number;
+}
+
+export interface LiveCharSpanSet {
+  readonly spans: readonly LiveCharSpan[];
+  readonly droppedChars: number;
+  readonly untimed?: readonly UntimedOutputRecord[];
+  readonly droppedUntimedTokens?: number;
+}
 
 export interface UsageSnapshot {
   input?: number | null;
@@ -315,7 +341,7 @@ function applyText(
     stepFirstTextAt: state.stepFirstTextAt === null ? at : state.stepFirstTextAt,
     stepFirstVisibleAt: !isReasoning && state.stepFirstVisibleAt === null ? at : state.stepFirstVisibleAt,
     stepFirstReasoningAt: isReasoning && state.stepFirstReasoningAt === null ? at : state.stepFirstReasoningAt,
-    lastTextAt: at,
+    lastTextAt: state.lastTextAt === null ? at : Math.max(state.lastTextAt, at),
     liveChars: state.liveChars + growth,
     totalChars: state.totalChars + growth,
     liveReasoningChars: isReasoning ? state.liveReasoningChars + growth : state.liveReasoningChars,
@@ -375,7 +401,7 @@ function applyUsage(
     stepFirstTextAt: null,
     stepFirstVisibleAt: null,
     stepFirstReasoningAt: null,
-    prevStepEndAt: at,
+    prevStepEndAt: state.prevStepEndAt === null ? at : Math.max(state.prevStepEndAt, at),
     liveChars: 0,
     liveReasoningChars: 0,
     sawUsage: true,
@@ -669,8 +695,8 @@ export interface AgentTurnTrackerCallbacks {
   charsPerToken: (model: string | null) => number;
   learnedCharsPerToken: (model: string) => number | undefined;
   onCalibration: (model: string, nextValue: number) => void;
-  onStepClosed?: (step: StepRecord, state: TurnMeterState) => void;
-  onTurnFinished?: (summary: TurnSummary, state: TurnMeterState) => void;
+  onStepClosed?: (step: StepRecord, state: TurnMeterState, spanSet: LiveCharSpanSet) => void;
+  onTurnFinished?: (summary: TurnSummary, state: TurnMeterState, remainderSpans: LiveCharSpanSet) => void;
   now?: () => number;
 }
 
@@ -684,6 +710,15 @@ export class AgentTurnTracker {
   lastActivityAt: number;
 
   private samples: Sample[] = [];
+  private liveCharSpans: LiveCharSpan[] = [];
+  private droppedLiveChars = 0;
+  private nextCompactAt = LIVE_SPAN_COMPACT_TRIGGER;
+  private unattributedCharSpans: LiveCharSpan[] = [];
+  private unattributedDroppedChars = 0;
+  private unattributedUntimed: UntimedOutputRecord[] = [];
+  private unattributedDroppedUntimed = 0;
+  private stepSpansByIndex = new Map<number, LiveCharSpanSet>();
+  private liveSpanOpen = false;
   private lastCalibratedStep = -1;
   private lastEmittedStepCount = 0;
   private readonly callbacks: AgentTurnTrackerCallbacks;
@@ -724,20 +759,37 @@ export class AgentTurnTracker {
       this.lastCalibratedStep = -1;
       this.lastEmittedStepCount = 0;
       this.samples = [];
+      this.liveCharSpans = [];
+      this.droppedLiveChars = 0;
+      this.nextCompactAt = LIVE_SPAN_COMPACT_TRIGGER;
+      this.unattributedCharSpans = [];
+      this.unattributedDroppedChars = 0;
+      this.unattributedUntimed = [];
+      this.unattributedDroppedUntimed = 0;
+      this.stepSpansByIndex.clear();
+      this.liveSpanOpen = false;
+    } else if (action.t === "turn_ended") {
+      this.samples = [];
+      this.liveSpanOpen = false;
     } else if (
       action.t === "user_wait_started" ||
       action.t === "user_wait_ended" ||
       action.t === "tool_started" ||
       action.t === "tool_ended" ||
       action.t === "delegated_started" ||
-      action.t === "delegated_ended" ||
-      action.t === "turn_ended"
+      action.t === "delegated_ended"
     ) {
       this.samples = [];
+      this.liveSpanOpen = false;
     }
 
     if ("at" in action && typeof action.at === "number") {
       this.lastActivityAt = Math.max(this.lastActivityAt, action.at);
+    }
+
+    if (action.t === "text") {
+      const growth = next.liveChars - prev.liveChars;
+      if (growth > 0) this.recordLiveSpan(action.at, growth);
     }
 
     if (next.calibInput && next.calibInput.stepIndex !== this.lastCalibratedStep) {
@@ -752,31 +804,242 @@ export class AgentTurnTracker {
       }
     }
 
-    if (next.steps.length > this.lastEmittedStepCount) {
-      for (let i = this.lastEmittedStepCount; i < next.steps.length; i++) {
-        this.callbacks.onStepClosed?.(next.steps[i]!, next);
-      }
-      this.lastEmittedStepCount = next.steps.length;
-    }
-
     const accountedUsage =
       next.steps.length > prev.steps.length || next.unattributedTokens > prev.unattributedTokens;
     const pendingUsageChanged =
       next.pendingInput !== prev.pendingInput ||
       next.pendingCached !== prev.pendingCached ||
       next.pendingCacheWrite !== prev.pendingCacheWrite;
-    if (action.t === "usage" && accountedUsage) this.samples = [];
-    if (action.t === "text" || action.t === "usage") {
+
+    if (next.steps.length > this.lastEmittedStepCount) {
+      const captured: LiveCharSpanSet = {
+        spans: this.liveCharSpans.map((s) => ({ ...s })),
+        droppedChars: this.droppedLiveChars,
+      };
+      this.liveCharSpans = [];
+      this.droppedLiveChars = 0;
+      this.nextCompactAt = LIVE_SPAN_COMPACT_TRIGGER;
+      this.liveSpanOpen = false;
+      for (let i = this.lastEmittedStepCount; i < next.steps.length; i++) {
+        const step = next.steps[i]!;
+        const spanSet = i === next.steps.length - 1 ? captured : { spans: [], droppedChars: 0 };
+        if (spanSet.spans.length > 0 || spanSet.droppedChars > 0) {
+          this.stepSpansByIndex.set(step.index, spanSet);
+        }
+        this.callbacks.onStepClosed?.(step, next, spanSet);
+      }
+      this.lastEmittedStepCount = next.steps.length;
+    } else if (next.unattributedTokens > prev.unattributedTokens) {
+      const unattrDelta = next.unattributedTokens - prev.unattributedTokens;
+      const observedChars =
+        this.droppedLiveChars + this.liveCharSpans.reduce((sum, s) => sum + s.chars, 0);
+      const estObserved =
+        observedChars > 0 ? Math.round(observedChars / this.callbacks.charsPerToken(this.model)) : 0;
+      const pureUntimed = Math.max(0, unattrDelta - estObserved);
+      if (pureUntimed > 0 && next.seededFrom === null) {
+        const untimedAt =
+          action.t === "usage" || action.t === "turn_ended"
+            ? prev.provisional && prev.endedAt !== null
+              ? Math.min(action.at, prev.endedAt)
+              : action.at
+            : this.now();
+        this.recordUnattributedUntimed(untimedAt, pureUntimed);
+      }
+      if (this.liveCharSpans.length > 0 || this.droppedLiveChars > 0) {
+        this.unattributedCharSpans.push(...this.liveCharSpans);
+        this.unattributedDroppedChars += this.droppedLiveChars;
+        if (this.unattributedCharSpans.length > MAX_LIVE_SPANS) {
+          const pending = this.compactRemainder(this.unattributedCharSpans);
+          this.unattributedCharSpans = pending.spans;
+          this.unattributedDroppedChars += pending.droppedChars;
+        }
+        this.liveCharSpans = [];
+        this.droppedLiveChars = 0;
+        this.nextCompactAt = LIVE_SPAN_COMPACT_TRIGGER;
+        this.liveSpanOpen = false;
+      }
+    }
+
+    if (action.t === "usage" && accountedUsage) {
+      this.samples = [];
+    }
+    if (action.t === "text" || (action.t === "usage" && accountedUsage)) {
       this.pushSample();
     }
 
     if (next.phase !== "running" && (
       prev.phase === "running" || (prev.provisional && (!next.provisional || accountedUsage || pendingUsageChanged))
     )) {
+      const remainderSpanSet = this.remainderSpans();
+      if (!next.provisional) {
+        this.liveCharSpans = [];
+        this.droppedLiveChars = 0;
+        this.nextCompactAt = LIVE_SPAN_COMPACT_TRIGGER;
+        this.unattributedCharSpans = [];
+        this.unattributedDroppedChars = 0;
+        this.unattributedUntimed = [];
+        this.unattributedDroppedUntimed = 0;
+      }
       const summary = this.summary(next.endedAt ?? this.now());
-      this.callbacks.onTurnFinished?.(summary, next);
+      this.callbacks.onTurnFinished?.(summary, next, remainderSpanSet);
     }
     return true;
+  }
+
+  private compactSpans(spans: LiveCharSpan[], referenceAt: number) {
+    let droppedChars = 0;
+    const cutoff = referenceAt - LIVE_SPAN_RETENTION_MS;
+    let dropCount = 0;
+    while (dropCount < spans.length && spans[dropCount]!.end < cutoff) {
+      droppedChars += spans[dropCount]!.chars;
+      dropCount += 1;
+    }
+    if (dropCount > 0) spans.splice(0, dropCount);
+
+    const recentCutoff = referenceAt - LIVE_SPAN_RECENT_WINDOW_MS;
+    const merged: LiveCharSpan[] = [];
+    for (const span of spans) {
+      const bucketMs = span.end < recentCutoff ? LIVE_SPAN_OLD_BUCKET_MS : LIVE_SPAN_RECENT_BUCKET_MS;
+      const prev = merged[merged.length - 1];
+      if (
+        prev &&
+        (prev.end < recentCutoff) === (span.end < recentCutoff) &&
+        Math.floor(prev.start / bucketMs) === Math.floor(span.end / bucketMs)
+      ) {
+        prev.start = Math.min(prev.start, span.start);
+        prev.end = Math.max(prev.end, span.end);
+        prev.chars += span.chars;
+      } else {
+        merged.push({ ...span });
+      }
+    }
+    if (merged.length > MAX_LIVE_SPANS) {
+      const tightened: LiveCharSpan[] = [];
+      for (const span of merged) {
+        const bucketMs = span.end < recentCutoff ? LIVE_SPAN_OLD_BUCKET_MS : LIVE_SPAN_RECENT_BUCKET_MS;
+        const prev = tightened[tightened.length - 1];
+        if (
+          prev &&
+          (prev.end < recentCutoff) === (span.end < recentCutoff) &&
+          Math.floor(prev.end / bucketMs) === Math.floor(span.end / bucketMs)
+        ) {
+          prev.start = Math.min(prev.start, span.start);
+          prev.end = Math.max(prev.end, span.end);
+          prev.chars += span.chars;
+        } else {
+          tightened.push(span);
+        }
+      }
+      spans = tightened;
+    } else {
+      spans = merged;
+    }
+    return { spans, droppedChars };
+  }
+
+  private recordUnattributedUntimed(at: number, tokens: number): void {
+    const bucket = Math.floor(at / LIVE_SPAN_OLD_BUCKET_MS);
+    const last = this.unattributedUntimed[this.unattributedUntimed.length - 1];
+    if (last && Math.floor(last.at / LIVE_SPAN_OLD_BUCKET_MS) === bucket) {
+      last.at = Math.max(last.at, at);
+      last.tokens += tokens;
+    } else if (last && at < last.at) {
+      let placed = false;
+      for (let i = this.unattributedUntimed.length - 1; i >= 0; i--) {
+        const cur = this.unattributedUntimed[i]!;
+        if (Math.floor(cur.at / LIVE_SPAN_OLD_BUCKET_MS) === bucket) {
+          cur.at = Math.max(cur.at, at);
+          cur.tokens += tokens;
+          placed = true;
+          break;
+        }
+        if (cur.at <= at) {
+          this.unattributedUntimed.splice(i + 1, 0, { at, tokens });
+          placed = true;
+          break;
+        }
+      }
+      if (!placed) this.unattributedUntimed.unshift({ at, tokens });
+    } else {
+      this.unattributedUntimed.push({ at, tokens });
+    }
+    if (this.unattributedUntimed.length > MAX_LIVE_SPANS) {
+      const refAt = Math.max(at, this.unattributedUntimed[this.unattributedUntimed.length - 1]!.at);
+      const cutoff = refAt - LIVE_SPAN_RETENTION_MS;
+      let dropCount = 0;
+      while (dropCount < this.unattributedUntimed.length && this.unattributedUntimed[dropCount]!.at < cutoff) {
+        this.unattributedDroppedUntimed += this.unattributedUntimed[dropCount]!.tokens;
+        dropCount += 1;
+      }
+      if (dropCount > 0) this.unattributedUntimed.splice(0, dropCount);
+    }
+  }
+
+  private remainderSpans(): LiveCharSpanSet {
+    const spans = [...this.unattributedCharSpans, ...this.liveCharSpans];
+    const droppedChars = this.unattributedDroppedChars + this.droppedLiveChars;
+    const untimed = this.unattributedUntimed.map((u) => ({ ...u }));
+    const droppedUntimedTokens = this.unattributedDroppedUntimed;
+    if (spans.length <= MAX_LIVE_SPANS) {
+      return { spans, droppedChars, untimed, droppedUntimedTokens };
+    }
+    const compact = this.compactRemainder(spans);
+    return {
+      spans: compact.spans,
+      droppedChars: droppedChars + compact.droppedChars,
+      untimed,
+      droppedUntimedTokens,
+    };
+  }
+
+  private compactRemainder(spans: LiveCharSpan[]) {
+    spans.sort((a, b) => a.end - b.end);
+    return this.compactSpans(spans, spans[spans.length - 1]!.end);
+  }
+
+  private recordLiveSpan(at: number, chars: number): void {
+    const last = this.liveCharSpans[this.liveCharSpans.length - 1];
+    if (
+      last &&
+      this.liveSpanOpen &&
+      at >= last.end &&
+      at - last.end <= LIVE_SPAN_GAP_MS &&
+      at - last.start <= MAX_LIVE_SPAN_MS
+    ) {
+      last.end = at;
+      last.chars += chars;
+    } else if (last && at < last.end) {
+      const bucket = Math.floor(at / LIVE_SPAN_RECENT_BUCKET_MS);
+      let merged = false;
+      for (let i = this.liveCharSpans.length - 1; i >= 0; i--) {
+        const cur = this.liveCharSpans[i]!;
+        if (
+          Math.floor(cur.start / LIVE_SPAN_RECENT_BUCKET_MS) === bucket &&
+          Math.floor(cur.end / LIVE_SPAN_RECENT_BUCKET_MS) === bucket
+        ) {
+          cur.start = Math.min(cur.start, at);
+          cur.end = Math.max(cur.end, at);
+          cur.chars += chars;
+          merged = true;
+          break;
+        }
+        if (cur.end <= at) {
+          this.liveCharSpans.splice(i + 1, 0, { start: at, end: at, chars });
+          merged = true;
+          break;
+        }
+      }
+      if (!merged) this.liveCharSpans.unshift({ start: at, end: at, chars });
+    } else {
+      this.liveCharSpans.push({ start: at, end: at, chars });
+    }
+    this.liveSpanOpen = true;
+    if (this.liveCharSpans.length >= this.nextCompactAt) {
+      const compact = this.compactSpans(this.liveCharSpans, Math.max(at, this.state.lastTextAt ?? at));
+      this.liveCharSpans = compact.spans;
+      this.droppedLiveChars += compact.droppedChars;
+      this.nextCompactAt = Math.min(MAX_LIVE_SPANS, Math.max(LIVE_SPAN_COMPACT_TRIGGER, this.liveCharSpans.length + 64));
+    }
   }
 
   private pushSample(): void {
@@ -789,8 +1052,8 @@ export class AgentTurnTracker {
       this.samples = [];
       return;
     }
-    const at = this.now();
     const newest = this.samples[this.samples.length - 1];
+    const at = newest ? Math.max(newest.at, this.now()) : this.now();
     if (newest && at - newest.at > MAX_SAMPLES_MS) this.samples = [];
     const est = this.summary(at).estTokens;
     const last = this.samples[this.samples.length - 1];
@@ -805,6 +1068,22 @@ export class AgentTurnTracker {
 
   summary(at?: number): TurnSummary {
     return summarizeTurn(this.state, this.callbacks.charsPerToken(this.model), at ?? this.now());
+  }
+
+  lastOutputAt(): number | null {
+    const textAt = this.state.lastTextAt;
+    const stepAt = this.state.prevStepEndAt;
+    if (textAt === null) return stepAt;
+    if (stepAt === null) return textAt;
+    return Math.max(textAt, stepAt);
+  }
+
+  liveSpans(): readonly LiveCharSpan[] {
+    return this.unattributedCharSpans.length ? this.remainderSpans().spans : this.liveCharSpans;
+  }
+
+  stepSpans(stepIndex: number): LiveCharSpanSet {
+    return this.stepSpansByIndex.get(stepIndex) ?? { spans: [], droppedChars: 0 };
   }
 
   liveTokPerSec(windowSec = 3, maxTokPerSec = DEFAULT_MAX_TOK_PER_SEC, at?: number): number | null {
