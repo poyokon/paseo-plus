@@ -37,7 +37,6 @@ export type IssueConfirmRequest = {
   title: string;
   body: string;
   summary: string;
-  nextStageId: AutomaticStage;
 };
 
 export type StageAgentInfo = Omit<FactoryRoleAgent, "role" | "updatedAt"> &
@@ -230,18 +229,15 @@ export function bindRunIssue(run: FactoryRun, binding: RunIssueBinding, nowIso: 
   return next;
 }
 
-export function requestIssueConfirmation(run: FactoryRun, request: IssueConfirmRequest, nowIso: string): FactoryRun {
-  const next = draft(run, nowIso);
-  next.issuePlatform = request.platform;
-  next.issueRepoVisibility = request.visibility;
-  next.issueDraftTitle = request.title;
-  next.issueDraftBody = request.body;
-  const record = stage(next);
-  if (record.status === "running") record.status = "waiting_gate";
+function requestIssueConfirmation(run: FactoryRun, request: IssueConfirmRequest, target: "design" | "implement") {
+  run.issuePlatform = request.platform;
+  run.issueRepoVisibility = request.visibility;
+  run.issueDraftTitle = request.title;
+  run.issueDraftBody = request.body;
   return waitForGate(
-    next,
+    run,
     "issue_confirm",
-    request.nextStageId,
+    target,
     request.visibility === "public" ? "确认在公开仓库创建 Issue" : "确认创建关联 Issue",
     request.summary,
   );
@@ -290,15 +286,19 @@ function requestRework(run: FactoryRun, summary: string) {
   return advance(run, "rework", summary, record.findings);
 }
 
-function finishStage(run: FactoryRun, id: AutomaticStage, summary: string) {
+function finishStage(run: FactoryRun, id: AutomaticStage, summary: string, issueConfirmation?: IssueConfirmRequest) {
   switch (id) {
-    case "intake":
+    case "intake": {
       if (run.skipDesign) {
         const design = stage(run, "design");
         design.status = "skipped";
         design.finishedAt = run.updatedAt;
       }
-      return advance(run, run.skipDesign ? "implement" : "design", summary);
+      const target = run.skipDesign ? "implement" : "design";
+      return issueConfirmation
+        ? requestIssueConfirmation(run, issueConfirmation, target)
+        : advance(run, target, summary);
+    }
     case "design":
       return advance(run, "implement", summary);
     case "implement":
@@ -329,7 +329,7 @@ function requireReviewEvidence(artifacts: { prUrl?: string | null; reviewUrl?: s
 }
 
 export function applyStageResult(
-  run: FactoryRun, stageId: FactoryStageId, verdict: StageVerdict, nowIso: string,
+  run: FactoryRun, stageId: FactoryStageId, verdict: StageVerdict, nowIso: string, issueConfirmation?: IssueConfirmRequest,
 ): FactoryRun {
   const id = runningStage(run, stageId);
   const next = draft(run, nowIso);
@@ -376,7 +376,7 @@ export function applyStageResult(
     next.prBody = verdict.prBody ?? null;
     if (verdict.prUrl !== undefined) next.prUrl = verdict.prUrl;
   }
-  return finishStage(next, id, summary);
+  return finishStage(next, id, summary, issueConfirmation);
 }
 
 export function applyStageFailure(
@@ -418,6 +418,22 @@ export function applyGateDecision(run: FactoryRun, input: FactoryResolveGateInpu
   const note = input.note?.trim() || gate.summary;
   if (input.action === "cancel") return cancel(next, note);
   log(next, input.action, note);
+  if (gate.kind === "issue_confirm") {
+    if (input.action !== "approve" && input.action !== "skip") {
+      throw new Error("Only approve or skip can resolve issue confirmation");
+    }
+    if (input.action === "skip") log(next, "issue_skipped", note);
+    next.issueDraftTitle = null;
+    next.issueDraftBody = null;
+    const target = next.skipDesign ? "implement" : "design";
+    if (next.gatePolicy !== "step-by-step" && next.currentStageId === target && record.startedAt !== null) {
+      next.pendingGate = null;
+      next.status = "running";
+      record.status = "running";
+      return next;
+    }
+    return advance(next, target, stage(next, "intake").summary ?? gate.summary);
+  }
   if (input.action === "reject_rework") {
     record.summary = note;
     record.findings = [note, ...record.findings];
@@ -426,16 +442,7 @@ export function applyGateDecision(run: FactoryRun, input: FactoryResolveGateInpu
     }
     return requestRework(next, note);
   }
-  if (input.action === "skip") {
-    if (gate.kind !== "issue_confirm") throw new Error("Only issue confirmation can be skipped");
-    log(next, "issue_skipped", note);
-    next.issueDraftTitle = null;
-    next.issueDraftBody = null;
-    const target = gate.nextStageId && isAutomatic(gate.nextStageId)
-      ? gate.nextStageId
-      : next.skipDesign ? "implement" : "design";
-    return start(next, target);
-  }
+  if (input.action === "skip") throw new Error("Only issue confirmation can be skipped");
   if (input.action !== "approve") throw new Error("Unknown gate action");
   switch (gate.kind) {
     case "release":
@@ -452,14 +459,6 @@ export function applyGateDecision(run: FactoryRun, input: FactoryResolveGateInpu
       record.finishedAt = nowIso;
       if (close && input.cleanupWorktree !== undefined) next.cleanupWorktreeOnClose = input.cleanupWorktree;
       return start(next, close ? "closing" : "review");
-    }
-    case "issue_confirm": {
-      next.issueDraftTitle = null;
-      next.issueDraftBody = null;
-      const target = gate.nextStageId && isAutomatic(gate.nextStageId)
-        ? gate.nextStageId
-        : next.skipDesign ? "implement" : "design";
-      return start(next, target);
     }
     case "rework_escalation":
       return start(next, "rework", record.findings);

@@ -196,6 +196,30 @@ test("intake can confirm or override either template's design choice", () => {
   assert.equal(record(fast, "design").status, "skipped");
 });
 
+test("issue approval preserves step-by-step confirmation and resumes legacy strict gates at attempt one", () => {
+  const request = { platform: "github", visibility: "public", title: "Issue", body: "Details", summary: "Create?" } as const;
+  const verdict = { decision: "proceed", summary: "Design next" } as const;
+  const step = applyStageResult(create({ gatePolicy: "step-by-step" }), "intake", verdict, now, request);
+  check(step, "intake", "issue_confirm");
+  assert.equal(record(step, "intake").status, "passed");
+  assert.equal(record(step, "design").attempt, 0);
+  assert.throws(() => reject(step, "skip issue"), /Only approve or skip/);
+  const confirmDesign = approve(step);
+  check(confirmDesign, "design", "stage_approval");
+  assert.equal(confirmDesign.pendingGate?.summary, verdict.summary);
+  assert.equal(record(confirmDesign).attempt, 0);
+  assert.equal(record(approve(confirmDesign)).attempt, 1);
+
+  const legacy = result(create(), "proceed");
+  legacy.status = "waiting_gate";
+  legacy.pendingGate = { ...step.pendingGate!, stageId: "design" };
+  record(legacy).status = "waiting_gate";
+  const resumed = approve(FactoryRunSchema.parse(legacy));
+  check(resumed, "design");
+  assert.equal(record(resumed).attempt, 1);
+  assert.equal(resumed.history.filter(event => event.stageId === "design" && event.event === "stage_started").length, 1);
+});
+
 test("rework is cumulative and escalation approves exactly one further round", () => {
   let run = atTest(2);
   for (let round = 1; round <= 4; round++) {

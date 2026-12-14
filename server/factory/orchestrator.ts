@@ -16,7 +16,7 @@ import {
 import {
   applyControlAction, applyGateDecision, applyStageFailure, applyStageResult,
   bindRunIssue, bindStageAgent, createFactoryRun, getStageOwnerRole,
-  requestIssueConfirmation, setPendingPermission,
+  setPendingPermission, type IssueConfirmRequest, type RunIssueBinding,
 } from "./state-machine";
 import { FactoryStore, retainRuns } from "./store";
 import { formatVerdictInstruction, isAutomatic, parseStageVerdict, type AutomaticStage } from "./verdict";
@@ -372,39 +372,38 @@ export class FactoryOrchestrator {
     });
   }
 
-  private async maybePrepareIssueAfterIntake(run: FactoryRun) {
+  private async prepareIssueAfterIntake(run: FactoryRun): Promise<{
+    binding?: RunIssueBinding;
+    confirmation?: IssueConfirmRequest;
+  } | undefined> {
     if (!run.issueCreationEnabled || run.issueNumber !== null || run.issueTrackerMode === "none") {
-      return run;
+      return;
     }
     const target = await detectIssueTarget(run.cwd, run.issueTrackerMode, this.options.execCommand);
-    if (!target) return run;
+    if (!target) return;
     const draft = formatIssueDraft(run);
-    const nextStageId: AutomaticStage = run.skipDesign ? "implement" : "design";
+    const details = { ...draft, platform: target.platform, visibility: target.visibility };
     if (target.visibility === "private" || !this.settings.confirmPublicRepoIssue) {
       try {
         const created = await createRemoteIssue(run.cwd, target, draft.title, draft.body, this.options.execCommand);
-        return bindRunIssue(run, { ...created, created: true }, now());
+        return { binding: { ...created, created: true } };
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
-        return requestIssueConfirmation(run, {
-          platform: target.platform,
-          visibility: target.visibility,
-          title: draft.title,
-          body: draft.body,
-          summary: `自动创建 Issue 失败：${message}\n\n目标仓库：${target.slug}\n标题：${draft.title}`,
-          nextStageId,
-        }, now());
+        return {
+          confirmation: {
+            ...details,
+            summary: `自动创建 Issue 失败：${message}\n\n目标仓库：${target.slug}\n标题：${draft.title}`,
+          },
+        };
       }
     }
     const visibilityLabel = target.visibility === "public" ? "公开仓库" : "可见性未知";
-    return requestIssueConfirmation(run, {
-      platform: target.platform,
-      visibility: target.visibility,
-      title: draft.title,
-      body: draft.body,
-      summary: `目标仓库：${target.slug}（${visibilityLabel} · ${target.platform}）\n\n标题：${draft.title}\n\n${draft.body}`,
-      nextStageId,
-    }, now());
+    return {
+      confirmation: {
+        ...details,
+        summary: `目标仓库：${target.slug}（${visibilityLabel} · ${target.platform}）\n\n标题：${draft.title}\n\n${draft.body}`,
+      },
+    };
   }
 
   resolveGate(input: FactoryResolveGateInput, paseo: PaseoApi) {
@@ -569,14 +568,17 @@ export class FactoryOrchestrator {
       if (!current()) return;
       await this.enqueue(id, async () => {
         if (!current()) return;
-        let next = applyStageResult(this.requireRun(id), stage, verdict, now());
+        const run = this.requireRun(id);
+        const issue = stage === "intake" && verdict.decision === "proceed"
+          ? await this.prepareIssueAfterIntake({ ...run, acceptanceCriteria: verdict.acceptanceCriteria ?? [] })
+          : undefined;
+        if (!current()) return;
+        let next = applyStageResult(run, stage, verdict, now(), issue?.confirmation);
+        if (issue?.binding) next = bindRunIssue(next, issue.binding, now());
         if (stage === "deliver" && next.issueNumber !== null) {
           next = { ...next, prBody: ensureClosesClause(next.prBody, next.issueNumber) };
         }
-        if (stage === "intake" && verdict.decision === "proceed") {
-          next = await this.maybePrepareIssueAfterIntake(next);
-        }
-        if (current()) await this.commit(next, paseo);
+        await this.commit(next, paseo);
       });
     } catch (error) {
       if (!current()) return;
