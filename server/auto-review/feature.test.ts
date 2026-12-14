@@ -941,7 +941,7 @@ test("directory and extensionless targets cannot authorize pathless or broader i
 });
 
 test("only the exact live factory turn may submit authorized local checks for review", async () => {
-  for (const scenario of ["valid", "changed", "expired", "foreign", "compound", "push", "restricted", "disabled"]) {
+  for (const scenario of ["valid", "changed", "expired", "foreign", "compound", "push", "restricted", "disabled", "plan", "extra-flag"]) {
     let active = true;
     const f = fixture(async () => {
       if (scenario === "expired") active = false;
@@ -956,10 +956,11 @@ test("only the exact live factory turn may submit authorized local checks for re
       messageId: f.user.clientMessageId, prompt: f.user.text, current: () => active,
     });
     try {
+      if (scenario === "plan") f.snapshot.currentModeId = "plan";
       if (scenario === "changed") f.user.text += "!";
       if (scenario === "disabled") f.settings.values.enabled = false;
       f.setRequest(command(scenario === "compound" ? "git diff && npm test" :
-        scenario === "push" ? "git push origin feature" : "git diff --check"));
+        scenario === "push" ? "git push origin feature" : scenario === "extra-flag" ? "git diff --check --cached" : "git diff --check"));
       await f.start();
       assert.equal(f.responses.length, scenario === "valid" ? 1 : 0, scenario);
       assert.equal(f.reviews.length, ["valid", "expired"].includes(scenario) ? 1 : 0, scenario);

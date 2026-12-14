@@ -5,7 +5,7 @@ import { View } from "react-native";
 import { FACTORY_ROLE_LABELS, FACTORY_SCREEN_ID, type FactoryRun } from "../../shared/factory";
 import { FactoryButton, FactoryCard, factoryStyles, FactoryTag, FactoryText, FactoryErrorBoundary, FactoryNotices, factoryReadOnly } from "./ui";
 import { needsUserAttention, stageTitle, runTitle, isActiveRun, newestRunsFirst, runStatusPresentation } from "./model";
-import { FactoryGateCard } from "./panel";
+import { FactoryGateCard, FactoryPermissionCard } from "./panel";
 import { openFactoryPanel, useFactoryFeed, useFactorySnapshot } from "./store";
 
 export function FactorySidebarItem({ theme, currentScreen, openScreen }: PluginSidebarItemProps) {
@@ -46,10 +46,12 @@ function OverviewRun({ theme, layout, host, navigation, run, readOnly }: PluginS
       <FactoryText theme={theme} kind="small" tone="muted">更新于 {new Date(run.updatedAt).toLocaleString()}</FactoryText>
       <View style={factoryStyles.row}>
         <FactoryButton theme={theme} icon="FolderOpen" label="打开看板" onPress={openWorkspace} />
-        {run.pendingPermission && <FactoryTag theme={theme} tone="warning" icon="ShieldCheck" label={run.pendingPermission.title} />}
         {gate && <FactoryButton theme={theme} icon="ShieldCheck" label={expanded ? "收起审批" : gate.title}
           onPress={() => setOpenGate(expanded ? null : gate.id)} />}
       </View>
+      {run.pendingPermission && <FactoryErrorBoundary key={run.pendingPermission.permissionId} label="待授权" theme={theme}>
+        <FactoryPermissionCard overview host={host} theme={theme} layout={layout} navigation={navigation} run={run} readOnly={readOnly} />
+      </FactoryErrorBoundary>}
       {expanded && gate && <FactoryErrorBoundary key={gate.id} label="待确认" theme={theme}>
         <FactoryGateCard theme={theme} layout={layout} run={run} readOnly={readOnly} />
       </FactoryErrorBoundary>}

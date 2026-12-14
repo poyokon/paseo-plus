@@ -28,7 +28,7 @@ const {
   FactorySettingsSchema, factoryResolveGateRpc,
 } = await import("../../shared/factory");
 const { localChecksFor } = await import("./local-checks");
-const { FactoryOrchestrator } = await import("./orchestrator");
+const { FactoryOrchestrator, stagePrompt } = await import("./orchestrator");
 const { FactoryStore, retainRuns } = await import("./store");
 const { createFactoryRun } = await import("./state-machine");
 const { buildAgentConfigFromProfile, profileInfo, resolveRoleBindings } = await import("./profiles");
@@ -87,33 +87,53 @@ function fakePaseo(replies: Reply[], transformTimeline: TimelineTransform = entr
   const interrupted: string[] = [];
   const agents = new Map<string, ReturnType<typeof makeAgent>>();
   let reads = 0;
-  function makeAgent(id: string, initial: string) {
+  const cards: { type: string; kind: string; data: unknown }[] = [];
+  const parent = { timeline: { append: async (card: typeof cards[number]) => { cards.push(card); } } };
+  const limits: number[] = [];
+  const queues = new Map<string, unknown[]>();
+  function makeAgent(id: string, workspaceId: string, initial: string) {
+    let running = true;
+    let generation = 0;
+    let task: ReturnType<typeof execute> | undefined;
     let text = "";
     let latest = "";
     async function execute(prompt: string, reused: boolean) {
+      const turn = ++generation;
+      running = true;
       calls.push({ agentId: id, prompt, reused });
       const answer = replies.shift();
-      if (answer instanceof Error) throw answer;
-      if (answer === undefined) throw new Error("unexpected dispatch");
-      text = await answer;
-      latest = prompt;
+      try {
+        if (answer instanceof Error) throw answer;
+        if (answer === undefined) throw new Error("unexpected dispatch");
+        const result = await answer;
+        if (turn === generation) {
+          text = result;
+          latest = prompt;
+        }
+      } finally {
+        if (turn === generation) running = false;
+      }
       return { status: "idle", error: null };
     }
     return {
       id,
       refresh: async () => ({ agent: {
-        id, workspaceId: "w", labels: created.find(item => item.agentId === id)?.labels,
-        status: "running", archivedAt: archived.has(id) ? "archived" : null,
+        id, workspaceId, labels: created.find(item => item.agentId === id)?.labels,
+        status: running ? "running" : "idle", archivedAt: archived.has(id) ? "archived" : null,
       } }),
-      reload: async () => { interrupted.push(id); },
-      waitForFinish: () => execute(initial, false),
-      run: (prompt: string, options: { activeTurnBehavior: string }) => {
+      queue: { list: async () => ({ items: queues.get(id) ?? [] }) },
+      reload: async () => { interrupted.push(id); generation++; running = false; },
+      waitForFinish: () => task ??= execute(initial, false),
+      send: async (prompt: string, options: { activeTurnBehavior: string; messageId: string }) => {
         assert.equal(options.activeTurnBehavior, "queue");
-        return execute(prompt, true);
+        assert.ok(prompt.includes(options.messageId));
+        task = execute(prompt, true);
       },
       timeline: {
-        async refetch(options: unknown) {
-          assert.deepEqual(options, { direction: "tail", limit: 12, wholeTurns: true });
+        async refetch(options: { limit: number }) {
+          limits.push(options.limit);
+          assert.ok([64, 256].includes(options.limit));
+          assert.deepEqual(options, { direction: "tail", limit: options.limit, wholeTurns: true });
           reads++;
           return { entries: transformTimeline([
             { item: { type: "assistant_message", text: proceed } },
@@ -132,20 +152,22 @@ function fakePaseo(replies: Reply[], transformTimeline: TimelineTransform = entr
       }),
       agents: { async create(options: Create) {
         created.push(options);
-        const agent = makeAgent(options.agentId ?? "agent-" + created.length, options.prompt!);
+        const agent = makeAgent(options.agentId ?? "agent-" + created.length, workspaceId, options.prompt!);
         agents.set(agent.id, agent);
         return agent;
       } },
     }) },
     agents: {
-      ref: (id: string) => agents.get(id),
+      ref: (id: string) => id === "parent" ? parent : agents.get(id) ?? {
+        id, refresh: async () => null, queue: { list: async () => ({ items: queues.get(id) ?? [] }) },
+      },
       list: async () => ({ entries: directoryAgents.map(agent => ({ agent })), pageInfo: { nextCursor: null } }),
     },
   } as unknown as PaseoApi;
-  return { paseo, profiles, created, calls, archived, interrupted, directoryAgents, reads: () => reads };
+  return { paseo, profiles, created, calls, archived, interrupted, directoryAgents, cards, limits, queues, reads: () => reads };
 }
 
-async function fixture(t: TestContext, replies: Reply[], transformTimeline?: TimelineTransform) {
+async function fixture(t: TestContext, replies: Reply[], transformTimeline?: TimelineTransform, delay?: () => Promise<void>) {
   const engines: InstanceType<typeof FactoryOrchestrator>[] = [];
   const path = await temporary(t, async () => {
     for (const engine of engines) await engine.close();
@@ -155,7 +177,9 @@ async function fixture(t: TestContext, replies: Reply[], transformTimeline?: Tim
   const notices: Parameters<PluginNotifications["send"]>[0][] = [];
   const outcomes = ["sent", "suppressed", "deduplicated", "rate_limited"];
   const store = new FactoryStore(path);
+  const waits: number[] = [];
   const options = {
+    wait: async (ms: number) => { waits.push(ms); await delay?.(); },
     store, settings: async () => settings,
     notifications: {
       async send(notice: Parameters<PluginNotifications["send"]>[0]) {
@@ -178,7 +202,7 @@ async function fixture(t: TestContext, replies: Reply[], transformTimeline?: Tim
   const latest = () => snapshots.at(-1)?.runs[0];
   const waitFor = (check: (run: FactoryRun) => boolean) => waitUntil(() => snapshots.at(-1)?.runs.find(check));
   const gate = (kind: string) => waitFor(run => run.pendingGate?.kind === kind);
-  return { ...api, engine, settings, path, store, openEngine, snapshots, abort, notices, latest, waitFor, gate };
+  return { ...api, waits, engine, settings, path, store, openEngine, snapshots, abort, notices, latest, waitFor, gate };
 }
 
 test("profile keywords, overrides, deleted profiles and private config", async t => {
@@ -328,7 +352,7 @@ test("late success after retry and late errors after pause or cancel cannot muta
   assert.equal(f.reads(), 0);
   assert.equal(f.latest()?.currentStageId, "intake");
   await f.engine.controlRun({ runId, action: "pause" }, f.paseo);
-  await f.engine.controlRun({ runId, action: "resume" }, f.paseo);
+  await f.engine.controlRun({ runId, action: "retry_stage" }, f.paseo);
   await waitUntil(() => f.calls[2]);
   retry.reject(new Error("stale"));
   await setImmediate();
@@ -362,8 +386,12 @@ test("parallel workspace commits persist, abort unsubscribes, restart pauses exa
   assert.deepEqual(disk.find(r => r.id === paused.id), paused);
   assert.deepEqual((await f.store.load()).find(r => r.id === paused.id), paused);
   await engine.controlRun({ runId: paused.id, action: "resume" }, f.paseo);
-  await waitUntil(() => f.calls[2]);
-  assert.equal(f.calls[2].reused, true);
+  await setImmediate();
+  assert.equal(f.calls.length, 2);
+  const resumed = (await engine.snapshot(paused.workspaceId, f.paseo)).runs[0];
+  assert.equal(resumed.activeAgentId, paused.stages[0].agentId);
+  assert.equal(resumed.stages[0].attempt, 1);
+  assert.equal(resumed.roleAgents.supervisor?.status, "running");
 });
 
 test("corruption fallback and bounded retention prefer live work", async t => {
@@ -408,8 +436,8 @@ function message(text: string, sessionId = "session"): ProviderInput {
   };
 }
 
-async function connect(provider: ProviderRegistration) {
-  const connection = await provider.connect({ versions: [1], capabilities: PROVIDER_CAPABILITIES });
+async function connect(provider: ProviderRegistration, pluginTimeline = true) {
+  const connection = await provider.connect({ versions: [1], capabilities: PROVIDER_CAPABILITIES.filter(item => pluginTimeline || item !== "timeline.plugin") });
   const events: ProviderEvent[] = [];
   connection.onEvent(event => {
     events.push(ProviderEventSchema.parse(event));
@@ -452,7 +480,8 @@ test("direct provider handshake, prompt, replay, native approval and dashboard r
   assert.equal(release.templateId, "quick-fix");
   assert.equal(events.filter(e => e.type === "session.prompt_result").length, 1);
   assert.equal(last("session.turn")?.state, "completed");
-  const card = last("timeline.item")!.item;
+  const card = f.cards.at(-1)!;
+  assert.ok(!("pluginId" in card));
   assert.ok(card.type === "plugin" && card.kind === FACTORY_TIMELINE_KIND);
   assert.equal(FactoryTimelineDataSchema.parse(card.data).runId, release.id);
   assert.deepEqual(last("session.permission")?.request.actions?.map(a => a.id), ["approve", "reject_rework"]);
@@ -462,7 +491,9 @@ test("direct provider handshake, prompt, replay, native approval and dashboard r
   assert.equal(f.latest()?.history.at(-1)?.event, "supplement");
   await send({ type: "session.close", sessionId: "session", requestId: "close" });
   assert.equal(last("session.closed")?.sessionId, "session");
+  const count = f.cards.length;
   await send({ ...openRequest, sessionId: "restored", history: "replay", persistence });
+  assert.equal(f.cards.length, count);
   assert.equal(last("session.permission")?.sessionId, "restored");
   assert.equal(last("session.permission")?.request.id, permissionId);
   await send({
@@ -482,7 +513,7 @@ test("direct provider handshake, prompt, replay, native approval and dashboard r
   await connection.close();
 });
 
-test("interrupt pauses, resume waits for stage approval, denial sends work back", async t => {
+test("interrupt pauses, explicit retry waits for stage approval, denial sends work back", async t => {
   const f = await fixture(t, [deferred().promise, proceed]);
   const provider = createFactoryProvider(f.engine);
   t.after(() => provider.close());
@@ -494,7 +525,7 @@ test("interrupt pauses, resume waits for stage approval, denial sends work back"
   await waitUntil(() => f.calls[0]);
   await send({ type: "session.interrupt", sessionId: "session", requestId: "stop" });
   assert.equal(f.latest()?.status, "paused");
-  await send(message("继续"));
+  await send(message("重试"));
   const gate = await f.gate("stage_approval");
   await send({
     type: "session.permission", sessionId: "session", permissionId: gate.pendingGate!.id,
@@ -749,7 +780,8 @@ test("child agent permission waits in-place, resolves via respondPermission and 
   let latestPrompt = "";
   const agent = {
     id: "agent-perm",
-    refresh: async () => ({ agent: { archivedAt: null, pendingPermissions } }),
+    labels: {} as Create["labels"],
+    refresh: async () => ({ agent: { id: agent.id, workspaceId: "w", labels: agent.labels, archivedAt: null, pendingPermissions } }),
     subscribe(listener: (update: { kind: "upsert"; agent: { pendingPermissions: typeof pendingPermissions } }) => void) {
       listeners.add(listener);
       return () => listeners.delete(listener);
@@ -784,6 +816,8 @@ test("child agent permission waits in-place, resolves via respondPermission and 
         }),
         agents: {
           async create(options: Create) {
+            agent.id = options.agentId!;
+            agent.labels = options.labels;
             latestPrompt = options.prompt ?? "";
             return agent;
           },
@@ -818,14 +852,15 @@ test("child agent permission waits in-place, resolves via respondPermission and 
   assert.equal(waiting.pendingGate, null);
   assert.equal(waiting.roleAgents.supervisor?.status, "permission");
   const card = last("timeline.item")!.item;
-  assert.ok(card.type === "plugin");
-  const timeline = FactoryTimelineDataSchema.parse(card.data);
-  assert.equal(timeline.pendingPermission?.permissionId, "perm-1");
-  assert.equal(timeline.runId, started.id);
-  assert.match(timeline.summary, /授权/);
-  await engine.respondPermission({
-    runId: started.id, agentId: "agent-perm", permissionId: "perm-1", behavior: "allow",
-  }, paseo);
+  assert.ok(card.type === "notification");
+  assert.match(card.message, /授权/);
+  const request = { runId: started.id, agentId: agent.id, permissionId: "perm-1", behavior: "allow" } as const;
+  await assert.rejects(engine.respondPermission({ ...request, agentId: "stale" }, paseo), /失效/);
+  await assert.rejects(engine.respondPermission({ ...request, permissionId: "stale" }, paseo), /失效/);
+  const results = await Promise.allSettled([
+    engine.respondPermission(request, paseo), engine.respondPermission({ ...request, behavior: "deny" }, paseo),
+  ]);
+  assert.deepEqual(results.map(result => result.status), ["fulfilled", "rejected"]);
   assert.equal(responses.length, 1);
   const advanced = await waitUntil(() => {
     const latest = snapshots.at(-1);
@@ -1011,8 +1046,10 @@ test("partially corrupt storage keeps valid runs readable without restart or act
   t.after(() => engine.close());
   const { paseo } = fakePaseo([]);
   const snapshot = await engine.snapshot(undefined, paseo);
-  assert.deepEqual(snapshot.runs.map(item => item.id), ["one", "two"]);
-  assert.equal(snapshot.runs[0].revision, 1);
+  const recovered = [...snapshot.runs].sort((left, right) => left.id.localeCompare(right.id));
+  assert.deepEqual(recovered.map(item => [item.id, item.revision, item.status]), [
+    ["one", 1, "paused"], ["two", run.revision + 1, "paused"],
+  ]);
   assert.match(snapshot.storageWarning ?? "", /1 条异常/);
   assert.doesNotMatch(snapshot.storageWarning ?? "", /sensitive/);
   await assert.rejects(engine.controlRun({ action: "resume", runId: run.id }, paseo), /禁止写入/);
@@ -1153,4 +1190,671 @@ test("legacy issue confirmations require a new preview and damaged storage block
   }, api.paseo), /禁止写入/);
   assert.equal(sends, 0);
   assert.equal(await readFile(path, "utf8"), damaged);
+});
+
+const correction = "[genui] Your last reply has ```ui blocks the user sees as errors:\n\nBlock 1:\ninvalid\n\n" +
+  "Send the corrected blocks only, using components from the Inline UI reference. Do not explain the fix.";
+const userMessage = (text: string) => ({ item: { type: "user_message", text } });
+const assistantMessage = (text: string) => ({ item: { type: "assistant_message", text } });
+
+test("81b80068 test accepts GenUI continuation, last valid verdict and incomplete trailing answer", async t => {
+  const f = await fixture(t, [proceed, proceed, proceed, pass, ready], ([old, user, reply]) =>
+    user.item.text.includes("当前阶段：测试验收")
+      ? [old, user, userMessage(correction), assistantMessage(rework), reply, assistantMessage(verdict("invalid"))]
+      : [old, user, reply]);
+  await f.engine.startRun(input, f.paseo);
+  const release = await f.gate("release");
+  assert.equal(release.reworkCount, 0);
+  assert.deepEqual(release.stages.find(stage => stage.id === "test")?.artifacts.verificationCommands, ["npm test"]);
+});
+
+test("683dfdd5 preserves design before independent approval and blocks silent delivery", async t => {
+  const designNotes = "文".repeat(2339);
+  const f = await fixture(t, [proceed, verdict("proceed", { designNotes }), proceed, pass, ready], ([old, user, reply]) => {
+    if (user.item.text.includes("当前阶段：设计分析")) {
+      return [old, user, reply, userMessage("计划已批准"), assistantMessage(verdict("blocked"))];
+    }
+    if (user.item.text.includes("当前阶段：内部交付")) {
+      return [old, user, userMessage("软件工厂｜主管｜另一个任务｜轮次 foreign"), reply];
+    }
+    return [old, user, reply];
+  });
+  await f.engine.startRun(input, f.paseo);
+  const blocked = await f.gate("manual_intervention");
+  assert.equal(blocked.designNotes, designNotes);
+  assert.equal(blocked.currentStageId, "deliver");
+  assert.match(blocked.pendingGate!.summary, /未收到岗位回复/);
+  assert.deepEqual(f.waits, [100, 300, 600, 1000, 2000, 3000, 5000]);
+  assert.equal(f.calls.length, 5);
+});
+
+test("expanded whole turns find the exact id after delayed persistence", async t => {
+  let reads = 0;
+  const f = await fixture(t, [proceed], ([, user, reply]) => {
+    const clientMessageId = user.item.text.split("\n")[0].split("轮次 ")[1];
+    if (++reads < 8) return [];
+    return [{ item: { type: "user_message", text: "trimmed", clientMessageId } }, reply];
+  });
+  await f.engine.startRun({ ...input, gatePolicy: "step-by-step" }, f.paseo);
+  await f.gate("stage_approval");
+  assert.deepEqual(f.limits, [64, 256, 64, 256, 64, 256, 64, 256]);
+  assert.deepEqual(f.waits, [100, 300, 600]);
+  assert.equal(f.calls.length, 1);
+});
+
+test("provider falls back without a plugin capability or on rejected host append, retaining gates", async t => {
+  for (const capable of [true, false]) {
+    const f = await fixture(t, [proceed]);
+    let attempted = 0;
+    f.paseo.agents.ref("parent").timeline.append = async () => { attempted++; throw new Error("restricted"); };
+    const provider = createFactoryProvider(f.engine);
+    t.after(() => provider.close());
+    provider.remember({ agentId: "parent", workspaceId: "w", cwd: "repo", paseo: f.paseo });
+    const { send, last, events } = await connect(provider, capable);
+    await send(openRequest);
+    await send({ type: "session.configure", requestId: "step", sessionId: "session", changes: { mode: "step-by-step" } });
+    await send(message("工厂"));
+    const gate = await f.gate("stage_approval");
+    await setImmediate();
+    assert.equal(attempted > 0, capable);
+    assert.equal(last("timeline.item")?.item.type, "notification");
+    assert.equal(last("session.persistence")?.persistence.version, 1);
+    assert.equal(last("session.permission")?.request.id, gate.pendingGate!.id);
+    assert.ok(!events.some(e => e.type === "session.runtime_failed"));
+  }
+});
+
+test("closed PR forbids direct approval and retries and never schedules closing", async t => {
+  const f = await fixture(t, [proceed, proceed, pass, ready, verdict("blocked", { reviewState: "merged" })]);
+  const provider = createFactoryProvider(f.engine);
+  t.after(() => provider.close());
+  provider.remember({ agentId: "parent", workspaceId: "w", cwd: "repo", paseo: f.paseo });
+  const { send, last } = await connect(provider);
+  await send(openRequest);
+  const { id: runId } = await f.engine.startRun({ ...input, providerAgentId: "parent", templateId: "quick-fix" }, f.paseo);
+  const release = await f.gate("release");
+  await f.engine.resolveGate({ runId, gateId: release.pendingGate!.id, action: "approve" }, f.paseo);
+  const gate = (await f.gate("manual_intervention")).pendingGate!;
+  assert.match(f.calls.at(-1)!.prompt, /开放及最新 HEAD/);
+  assert.deepEqual(last("session.permission")?.request.actions?.map(a => a.id), ["cancel", "reject_rework"]);
+  await send({ type: "session.permission", sessionId: "session", permissionId: gate.id, response: { behavior: "allow" } });
+  await assert.rejects(f.engine.controlRun({ runId, action: "retry_stage" }, f.paseo), /仅可打回/);
+  assert.equal(f.calls.length, 5);
+  assert.equal(f.latest()?.pendingGate?.id, gate.id);
+});
+
+test("history excludes echoed approvals and keeps recent human context within its own budget", () => {
+  const run = createFactoryRun({ ...input, id: "abcdef12", cwd: "repo", projectName: "proj",
+    workspaceName: "长".repeat(90), reviewLocalChecks: true }, "now");
+  assert.equal(run.factoryName?.length, 48);
+  run.currentStageId = "test";
+  run.designNotes = "设计".repeat(5000);
+  run.acceptanceCriteria = ["重要验收"];
+  const event = (event: string, detail: string) => ({ ...run.history[0], event, detail });
+  run.history.push(event("waiting_gate", "失败：系统错误"), event("approve", "系统错误"),
+    event("reject_rework", "请保留原因"), event("supplement", "额外要求"));
+  const prompt = stagePrompt(run, "message", "plan");
+  assert.doesNotMatch(prompt, /系统错误/);
+  assert.match(prompt, /Plan 模式，需人工授权/);
+  assert.match(prompt, /请保留原因/);
+  run.history.unshift(event("proceed", '"\\'.repeat(10000)));
+  const large = stagePrompt(run, "message");
+  const { history, feedback } = JSON.parse(large.split("人工意见：")[1].split("\n")[0]);
+  assert.equal(feedback.length, 2);
+  assert.ok(JSON.stringify(history).length + JSON.stringify(feedback).length <= 8000);
+  for (const item of ["历史已截断", "额外要求", "请保留原因", "重要验收", run.requirement, run.designNotes]) assert.ok(large.includes(item));
+  assert.equal(run.history.filter(entry => entry.detail === "系统错误").length, 1);
+});
+
+test("history prioritizes recent human notes, marks truncation and preserves explicit approvals", () => {
+  const run = createFactoryRun({ ...input, id: "abc", cwd: "repo", projectName: "proj", workspaceName: "work" }, "now");
+  const event = (event: string, detail: string) => ({ ...run.history[0], event, detail });
+  const supplement = event("supplement", "旧意见");
+  run.history.push(supplement, event("waiting_gate", "确认：兼容旧接口"),
+    { ...event("approve", "兼容旧接口"), explicitNote: true }, event("reject_rework", "需要补测"),
+    event("proceed", "普通摘要"));
+  for (const detail of ["长".repeat(7920), "🔎\n\"".repeat(3000)]) {
+    supplement.detail = detail;
+    const context = stagePrompt(run, "message").split("人工意见：")[1].split("\n")[0];
+    const { feedback, history } = JSON.parse(context);
+    assert.deepEqual(history, []);
+    assert.equal(feedback.length, 3);
+    assert.match(feedback[0].detail, /…\[历史已截断\]$/);
+    assert.ok(detail.startsWith(feedback[0].detail.split("…")[0]));
+    assert.equal(feedback[1].detail, "兼容旧接口");
+    assert.equal(feedback[2].detail, "需要补测");
+    assert.ok(JSON.stringify(history).length + JSON.stringify(feedback).length <= 8000);
+    assert.equal(supplement.detail, detail);
+  }
+});
+
+test("a short earlier note is retained when the projected history fits exactly", () => {
+  const run = createFactoryRun({ ...input, id: "abc", cwd: "repo", projectName: "proj", workspaceName: "work" }, "now");
+  const earlier = { stageId: run.currentStageId, event: "supplement", detail: "保留" };
+  const latest = { ...earlier, detail: "" };
+  latest.detail = "长".repeat(8000 - JSON.stringify([earlier, latest]).length - 2);
+  run.history.push({ ...run.history[0], ...earlier }, { ...run.history[0], ...latest });
+  const context = stagePrompt(run, "message").split("人工意见：")[1].split("\n")[0];
+  assert.deepEqual(JSON.parse(context).feedback, [earlier, latest]);
+});
+
+test("a long intake summary cannot displace an earlier supplement from the design prompt", async t => {
+  const answer = deferred();
+  const f = await fixture(t, [answer.promise, deferred().promise]);
+  const { id: runId } = await f.engine.startRun(input, f.paseo);
+  await waitUntil(() => f.calls[0]);
+  const note = "必须保留旧接口";
+  await f.engine.supplement(runId, note);
+  const summary = "长".repeat(8100);
+  answer.resolve(verdict("proceed", { summary }));
+  const design = await waitUntil(() => f.calls[1]);
+  const { history, feedback } = JSON.parse(design.prompt.split("人工意见：")[1].split("\n")[0]);
+  assert.deepEqual(feedback, [{ stageId: "intake", event: "supplement", detail: note }]);
+  assert.match(history[0].detail, /^长+…\[历史已截断\]$/);
+  assert.ok(JSON.stringify(history).length + JSON.stringify(feedback).length <= 8000);
+  const [stored] = await f.store.load();
+  assert.equal(stored.history.find(item => item.event === "supplement")?.detail, note);
+  assert.equal(stored.history.find(item => item.event === "proceed")?.detail, summary);
+});
+
+test("retry while create is pending pauses first and waits only for launch and verified interruption", async t => {
+  const f = await fixture(t, [deferred().promise]);
+  const release = deferred();
+  const workspace = f.paseo.workspaces.ref("w");
+  const create = workspace.agents.create;
+  f.paseo.workspaces.ref = () => workspace;
+  workspace.agents.create = async options => {
+    const agent = await create(options);
+    await release.promise;
+    return agent;
+  };
+  const { id: runId } = await f.engine.startRun(input, f.paseo);
+  const call = await waitUntil(() => f.created[0]);
+  const persisted = JSON.parse(await readFile(f.path, "utf8"))[0] as FactoryRun;
+  assert.equal(persisted.stages[0].clientMessageId, call.clientMessageId);
+  assert.equal(persisted.activeAgentId, call.agentId);
+  const retry = f.engine.controlRun({ runId, action: "retry_stage", expectedRevision: persisted.revision }, f.paseo);
+  await f.waitFor(run => run.status === "paused");
+  assert.equal(f.calls.length, 0);
+  release.resolve("");
+  await retry;
+  await waitUntil(() => f.calls[0]);
+  assert.deepEqual(f.interrupted, [call.agentId]);
+  assert.equal(f.created.length, 1);
+  assert.equal(f.latest()?.stages[0].attempt, 2);
+  assert.notEqual(f.latest()?.stages[0].clientMessageId, call.clientMessageId);
+});
+
+test("failed interruption, mismatched role and residual queue block retry or skip without redispatch", async t => {
+  for (const reason of ["reload", "role", "queue"]) {
+    const old = deferred();
+    const f = await fixture(t, [old.promise]);
+    const { id: runId } = await f.engine.startRun(input, f.paseo);
+    const { agentId } = await waitUntil(() => f.calls[0]);
+    if (reason === "reload") f.paseo.agents.ref(agentId).reload = async () => { throw new Error("offline"); };
+    if (reason === "role") f.created[0].labels!["paseo-plus.factory-role"] = "reviewer";
+    if (reason === "queue") f.queues.set(agentId, ["next"]);
+    const version = f.latest()!.history.length;
+    await assert.rejects(f.engine.controlRun(reason === "queue"
+      ? { runId, action: "skip_stage", stageId: "intake", version }
+      : { runId, action: "retry_stage" }, f.paseo), /中断未确认/);
+    assert.equal(f.latest()?.status, "paused");
+    assert.equal(f.latest()?.activeAgentId, null);
+    assert.equal(f.latest()?.roleAgents.supervisor?.status, "idle");
+    assert.equal(f.latest()?.pendingPermission, null);
+    assert.equal(f.snapshots.at(-1)?.unfinishedWorkers[0].agentId, agentId);
+    if (reason === "role") assert.equal(f.interrupted.length, 0);
+    old.resolve(proceed);
+    await setImmediate();
+    assert.equal(f.calls.length, 1);
+    assert.equal(f.latest()?.status, "paused");
+  }
+});
+
+test("restart resumes a running or completed dispatch exactly once without increasing attempt", async t => {
+  for (const done of [false, true]) {
+    const answer = deferred();
+    const f = await fixture(t, [answer.promise]);
+    const { id: runId } = await f.engine.startRun({ ...input, gatePolicy: "step-by-step" }, f.paseo);
+    await waitUntil(() => f.calls[0]);
+    await f.engine.close();
+    if (done) answer.resolve(proceed);
+    const engine = f.openEngine();
+    const before = (await engine.snapshot("w", f.paseo)).runs[0];
+    assert.equal(before.status, "paused");
+    assert.equal(before.activeAgentId, null);
+    await engine.controlRun({ runId, action: "resume" }, f.paseo);
+    if (!done) answer.resolve(proceed);
+    const gate = await new Promise<FactoryRun>((resolve, reject) => {
+      const abort = new AbortController();
+      const timer = setTimeout(() => reject(new Error("resume timed out")), 2000);
+      void engine.subscribe("w", async snapshot => {
+        if (snapshot.runs[0]?.pendingGate) {
+          clearTimeout(timer);
+          abort.abort();
+          resolve(snapshot.runs[0]);
+        }
+      }, abort.signal, f.paseo);
+    });
+    assert.equal(gate.pendingGate?.kind, "stage_approval");
+    assert.equal(gate.stages[0].attempt, 1);
+    assert.equal(gate.roleAgents.supervisor?.status, "idle");
+    assert.equal(f.calls.length, 1);
+    assert.equal(gate.history.filter(item => item.event === "proceed").length, 1);
+  }
+});
+
+for (const scenario of [
+  { phase: "preflight", state: "error", lastError: "failed" },
+  { phase: "preflight", state: "missing" },
+  { phase: "takeover", state: "closed", lastError: "closed unexpectedly" },
+  { phase: "takeover", state: "idle", lastError: "failed" },
+  { phase: "result", state: "running" },
+  { phase: "result", state: "closed" },
+  { phase: "result", state: "error", lastError: "failed" },
+  { phase: "result", state: "idle", lastError: "failed" },
+] as const) {
+  test(`restart rejects a valid verdict on an abnormal ${scenario.state} snapshot at ${scenario.phase}`, async t => {
+    const answer = deferred();
+    const f = await fixture(t, [answer.promise]);
+    const { id: runId } = await f.engine.startRun({ ...input, gatePolicy: "step-by-step" }, f.paseo);
+    const call = await waitUntil(() => f.calls[0]);
+    await f.engine.close();
+    answer.resolve(proceed);
+    await setImmediate();
+    const engine = f.openEngine();
+    const snapshots: FactoryRun[] = [];
+    await engine.subscribe("w", async snapshot => { snapshots.push(snapshot.runs[0]); }, f.abort.signal, f.paseo);
+    const agent = f.paseo.agents.ref(call.agentId);
+    const refresh = agent.refresh.bind(agent);
+    let preflight = true;
+    agent.refresh = async () => {
+      const snapshot = await refresh();
+      const phase = f.reads() ? "result" : preflight ? "preflight" : "takeover";
+      preflight = false;
+      if (!snapshot || phase !== scenario.phase) return snapshot;
+      if (scenario.state === "missing") return null;
+      const lastError = "lastError" in scenario ? scenario.lastError : undefined;
+      return { ...snapshot, agent: { ...snapshot.agent, status: scenario.state, lastError } };
+    };
+    await engine.controlRun({ runId, action: "resume" }, f.paseo);
+    const gate = await waitUntil(() => snapshots.find(run => run.pendingGate));
+    assert.equal(gate.pendingGate?.kind, "manual_intervention");
+    assert.equal(gate.currentStageId, "intake");
+    assert.equal(gate.stages[0].status, "failed");
+    assert.equal(gate.stages[0].attempt, 1);
+    assert.equal(gate.roleAgents.supervisor?.status, "failed");
+    assert.equal(gate.activeAgentId, null);
+    assert.equal(gate.pendingPermission, null);
+    assert.equal(gate.history.some(item => item.event === "proceed"), false);
+    assert.equal(f.calls.length, 1);
+    assert.equal(f.reads(), scenario.phase === "result" ? 1 : 0);
+  });
+}
+
+async function disconnectedResume(t: TestContext) {
+  const old = deferred();
+  const f = await fixture(t, [old.promise, deferred().promise]);
+  const { id: runId } = await f.engine.startRun(input, f.paseo);
+  const { agentId } = await waitUntil(() => f.calls[0]);
+  await f.engine.close();
+  const engine = f.openEngine();
+  const agent = f.paseo.agents.ref(agentId);
+  const refresh = agent.refresh.bind(agent);
+  agent.refresh = async () => {
+    agent.refresh = refresh;
+    throw new Error("transient disconnect");
+  };
+  const run = await engine.controlRun({ runId, action: "resume" }, f.paseo);
+  assert.equal(run.pendingGate?.kind, "manual_intervention");
+  assert.equal(run.activeAgentId, null);
+  assert.equal((await agent.refresh())?.agent.status, "running");
+  const cancel = (via: "gate" | "control") => via === "gate"
+    ? engine.resolveGate({ runId, gateId: run.pendingGate!.id, action: "cancel" }, f.paseo)
+    : engine.controlRun({ runId, expectedRevision: run.revision, action: "cancel" }, f.paseo);
+  return { ...f, engine, run, agent, old, cancel };
+}
+
+for (const via of ["gate", "control"] as const) {
+  test(`cancel via ${via} stops the original worker after a resume disconnect`, async t => {
+    const f = await disconnectedResume(t);
+    const canceled = await f.cancel(via);
+    assert.equal(canceled.status, "canceled");
+    assert.deepEqual(f.interrupted, [f.agent.id]);
+    assert.equal((await f.agent.refresh())?.agent.status, "idle");
+    assert.deepEqual((await f.engine.snapshot("w", f.paseo)).unfinishedWorkers, []);
+    f.old.resolve(proceed);
+    await setImmediate();
+    assert.equal((await f.store.load())[0].status, "canceled");
+    assert.equal(f.calls.length, 1);
+    assert.equal(f.reads(), 0);
+  });
+
+  test(`cancel via ${via} protects the workspace until a failed interruption is reconciled`, async t => {
+    const f = await disconnectedResume(t);
+    let attempts = 0;
+    f.agent.reload = async () => { attempts++; throw new Error("offline"); };
+    assert.equal((await f.cancel(via)).status, "canceled");
+    assert.equal(attempts, 1);
+    const snapshot = await f.engine.snapshot("w", f.paseo);
+    assert.deepEqual(snapshot.unfinishedWorkers, [{ workspaceId: "w", runId: f.run.id, agentId: f.agent.id }]);
+    await assert.rejects(f.engine.startRun(input, f.paseo), /旧岗位/);
+    assert.equal(f.calls.length, 1);
+    f.old.resolve(proceed);
+    await setImmediate();
+    assert.deepEqual((await f.engine.snapshot("w", f.paseo)).unfinishedWorkers, []);
+    assert.notEqual((await f.engine.startRun(input, f.paseo)).id, f.run.id);
+    await waitUntil(() => f.calls[1]);
+  });
+}
+
+test("cancel after a resume disconnect leaves an already idle worker alone", async t => {
+  const f = await disconnectedResume(t);
+  f.old.resolve(proceed);
+  await setImmediate();
+  assert.equal((await f.agent.refresh())?.agent.status, "idle");
+  assert.equal((await f.cancel("gate")).status, "canceled");
+  assert.deepEqual(f.interrupted, []);
+  assert.deepEqual((await f.engine.snapshot("w", f.paseo)).unfinishedWorkers, []);
+  assert.equal(f.reads(), 0);
+});
+
+test("cancel after a resume disconnect cannot interrupt a different role or bypass a stale gate", async t => {
+  const f = await disconnectedResume(t);
+  await assert.rejects(f.engine.resolveGate({ runId: f.run.id, gateId: "stale", action: "cancel" }, f.paseo), /门禁已失效/);
+  await assert.rejects(f.engine.controlRun({ runId: f.run.id, expectedRevision: 0, action: "cancel" }, f.paseo), /版本/);
+  f.created[0].labels!["paseo-plus.factory-role"] = "reviewer";
+  await f.cancel("gate");
+  assert.deepEqual(f.interrupted, []);
+  assert.equal((await f.engine.snapshot("w", f.paseo)).unfinishedWorkers[0]?.agentId, f.agent.id);
+  await assert.rejects(f.engine.startRun(input, f.paseo), /旧岗位/);
+  f.old.resolve(proceed);
+});
+
+test("cancel after a resume disconnect guards the workspace during reload and checks residual queued work", async t => {
+  const f = await disconnectedResume(t);
+  const release = deferred();
+  const reload = f.agent.reload.bind(f.agent);
+  let stopping = false;
+  f.agent.reload = async () => {
+    stopping = true;
+    await release.promise;
+    f.queues.set(f.agent.id, ["pending"]);
+    return reload();
+  };
+  const cancel = f.cancel("control");
+  try {
+    await waitUntil(() => stopping || undefined);
+    const snapshot = await f.engine.snapshot("w", f.paseo);
+    assert.equal(snapshot.runs[0].status, "canceled");
+    assert.deepEqual(snapshot.unfinishedWorkers, [{ workspaceId: "w", runId: f.run.id, agentId: f.agent.id }]);
+    assert.deepEqual((await f.engine.snapshot("other", f.paseo)).unfinishedWorkers, []);
+    await assert.rejects(f.engine.startRun(input, f.paseo), /旧岗位|已有进行中/);
+  } finally {
+    release.resolve("");
+    await cancel;
+  }
+  assert.deepEqual(f.interrupted, [f.agent.id]);
+  assert.equal((await f.engine.snapshot("w", f.paseo)).unfinishedWorkers[0]?.agentId, f.agent.id);
+  await assert.rejects(f.engine.startRun(input, f.paseo), /旧岗位/);
+  f.queues.clear();
+  assert.deepEqual((await f.engine.snapshot("w", f.paseo)).unfinishedWorkers, []);
+  f.old.resolve(proceed);
+});
+
+test("legacy paused dispatch without a message id requires explicit retry", async t => {
+  const f = await fixture(t, [deferred().promise, deferred().promise]);
+  const { id: runId } = await f.engine.startRun(input, f.paseo);
+  await waitUntil(() => f.calls[0]);
+  await f.engine.close();
+  const stored = JSON.parse(await readFile(f.path, "utf8")) as FactoryRun[];
+  delete stored[0].stages[0].clientMessageId;
+  await writeFile(f.path, JSON.stringify(stored));
+  const engine = f.openEngine();
+  await assert.rejects(engine.controlRun({ runId, action: "resume" }, f.paseo), /显式重试/);
+  assert.equal(f.calls.length, 1);
+  await engine.controlRun({ runId, action: "retry_stage" }, f.paseo);
+  await waitUntil(() => f.calls[1]);
+  assert.equal((await engine.snapshot("w", f.paseo)).runs[0].stages[0].attempt, 2);
+});
+
+test("resume of an interrupted turn without a trusted result demands a retry, without automatic resend", async t => {
+  const f = await fixture(t, [deferred().promise]);
+  const { id: runId } = await f.engine.startRun(input, f.paseo);
+  const call = await waitUntil(() => f.calls[0]);
+  await f.engine.controlRun({ runId, action: "pause" }, f.paseo);
+  f.queues.set(call.agentId, ["unrelated"]);
+  await assert.rejects(f.engine.controlRun({ runId, action: "resume" }, f.paseo), /排队/);
+  f.queues.clear();
+  await f.engine.controlRun({ runId, action: "resume" }, f.paseo);
+  const stopped = await f.gate("manual_intervention");
+  assert.equal(f.calls.length, 1);
+  assert.equal(stopped.stages[0].attempt, 1);
+  assert.equal(stopped.activeAgentId, null);
+  assert.equal(stopped.roleAgents.supervisor?.status, "failed");
+});
+
+test("ordinary user input containing an incomplete marker or GenUI mention cannot extend a round", async t => {
+  for (const malformed of [true, false]) {
+    const f = await fixture(t, [proceed], ([, user, answer]) => malformed
+      ? [userMessage("请执行" + user.item.text.slice(user.item.text.indexOf("｜轮次 "))), answer]
+      : [user, userMessage("[genui] 普通消息"), answer]);
+    await f.engine.startRun(input, f.paseo);
+    await f.gate("manual_intervention");
+    assert.equal(f.calls.length, 1);
+  }
+});
+
+test("explicit retry after a failed create needs both lookup and directory to confirm absence", async t => {
+  const f = await fixture(t, [proceed]);
+  const workspace = f.paseo.workspaces.ref("w");
+  const create = workspace.agents.create;
+  f.paseo.workspaces.ref = () => workspace;
+  workspace.agents.create = async () => { throw new Error("creation failed"); };
+  const { id: runId } = await f.engine.startRun({ ...input, gatePolicy: "step-by-step" }, f.paseo);
+  const gate = await f.gate("manual_intervention");
+  assert.match(gate.pendingGate!.summary, /creation failed/);
+  workspace.agents.create = create;
+  const missing = { id: gate.stages[0].agentId!, workspaceId: "w", labels: {}, status: "idle" };
+  f.directoryAgents.push(missing);
+  await assert.rejects(f.engine.controlRun({ runId, action: "retry_stage" }, f.paseo), /目录与会话/);
+  assert.equal(f.calls.length, 0);
+  f.directoryAgents.length = 0;
+  await f.engine.controlRun({ runId, action: "retry_stage" }, f.paseo);
+  await f.gate("stage_approval");
+  assert.equal(f.calls.length, 1);
+  assert.notEqual(f.calls[0].agentId, missing.id);
+});
+
+test("pause invalidates a pending timeline backoff before another fetch", async t => {
+  const backoff = deferred();
+  const f = await fixture(t, [proceed], () => [], async () => { await backoff.promise; });
+  const { id: runId } = await f.engine.startRun(input, f.paseo);
+  await waitUntil(() => f.waits[0]);
+  await f.engine.controlRun({ runId, action: "pause" }, f.paseo);
+  backoff.resolve("");
+  await setImmediate();
+  assert.deepEqual(f.limits, [64, 256]);
+  assert.equal(f.latest()?.status, "paused");
+  assert.equal(f.notices.length, 0);
+});
+
+test("legacy creation without a persisted agent cannot overlap a visible worker on retry or skip", async t => {
+  const f = await fixture(t, [deferred().promise]);
+  await f.engine.close();
+  const run = createFactoryRun({ ...input, id: "legacy", cwd: "repo", projectName: "p", workspaceName: "w" }, "now");
+  await writeFile(f.path, JSON.stringify([run]));
+  const old = { id: "unbound", workspaceId: "w", labels: { "paseo-plus.factory-run": run.id }, status: "running" };
+  f.directoryAgents.push(old);
+  const engine = f.openEngine();
+  const paused = (await engine.snapshot("w", f.paseo)).runs[0];
+  assert.equal(paused.status, "paused");
+  const base = { runId: run.id, expectedRevision: paused.revision };
+  await assert.rejects(engine.controlRun({ ...base, action: "retry_stage" }, f.paseo), /旧岗位/);
+  await assert.rejects(engine.controlRun({
+    ...base, action: "skip_stage", stageId: "intake", version: paused.history.length,
+  }, f.paseo), /旧岗位/);
+  assert.equal(f.created.length, 0);
+  assert.equal(f.interrupted.length, 0);
+  old.status = "idle";
+  f.queues.set(old.id, ["queued"]);
+  await assert.rejects(engine.controlRun({ ...base, action: "retry_stage" }, f.paseo), /旧岗位/);
+  f.queues.clear();
+  await engine.controlRun({ ...base, action: "retry_stage" }, f.paseo);
+  await waitUntil(() => f.calls[0]);
+  assert.equal(f.created.length, 1);
+});
+
+test("an exact client id with another factory round in the header cannot advance", async t => {
+  const f = await fixture(t, [proceed], ([old, user, reply]) => {
+    const clientMessageId = user.item.text.split("\n")[0].split("轮次 ")[1];
+    return [old, { item: { ...user.item, clientMessageId, text: user.item.text.replace(clientMessageId, "different") } }, reply];
+  });
+  await f.engine.startRun({ ...input, gatePolicy: "step-by-step" }, f.paseo);
+  const gate = await f.waitFor(run => run.status === "waiting_gate");
+  assert.equal(gate.pendingGate?.kind, "manual_intervention");
+  assert.equal(gate.currentStageId, "intake");
+  assert.equal(f.calls.length, 1);
+});
+
+test("plan prefix and GenUI trailing newlines preserve the round without widening user boundaries", async t => {
+  for (const prefix of ["/plan ", "/plan\r\n"]) {
+    const f = await fixture(t, [proceed], ([, user, reply]) => [
+      userMessage(prefix + user.item.text), userMessage(correction + "\r\n"), reply,
+      userMessage(correction + "\n独立指令"), assistantMessage(verdict("blocked")),
+    ]);
+    await f.engine.startRun({ ...input, gatePolicy: "step-by-step" }, f.paseo);
+    const next = await f.waitFor(run => run.status === "waiting_gate");
+    assert.equal(next.pendingGate?.kind, "stage_approval");
+    assert.deepEqual(f.waits, []);
+  }
+});
+
+test("failed creation can be returned for rework when both agent lookup and directory confirm absence", async t => {
+  const f = await fixture(t, [proceed, deferred().promise]);
+  const workspace = f.paseo.workspaces.ref("w");
+  const create = workspace.agents.create;
+  f.paseo.workspaces.ref = () => workspace;
+  workspace.agents.create = async options => {
+    if (options.labels?.["paseo-plus.factory-role"] === "developer") throw new Error("failed create");
+    return create(options);
+  };
+  const { id: runId } = await f.engine.startRun({ ...input, templateId: "quick-fix" }, f.paseo);
+  const gate = (await f.gate("manual_intervention")).pendingGate!;
+  assert.equal(gate.stageId, "implement");
+  workspace.agents.create = create;
+  await f.engine.resolveGate({ runId, gateId: gate.id, action: "reject_rework", note: "retry implementation" }, f.paseo);
+  await waitUntil(() => f.calls[1]);
+  assert.equal(f.latest()?.currentStageId, "rework");
+  assert.deepEqual((await f.engine.snapshot("w", f.paseo)).unfinishedWorkers, []);
+});
+
+test("a rejected in-flight launch cannot strand a reservation after pause, cancel, retry or skip", async t => {
+  for (const action of ["pause", "cancel", "retry_stage", "skip_stage"] as const) {
+    await t.test(action, async sub => {
+      const f = await fixture(sub, [deferred().promise]);
+      const pending = deferred();
+      const workspace = f.paseo.workspaces.ref("w");
+      const create = workspace.agents.create;
+      f.paseo.workspaces.ref = () => workspace;
+      workspace.agents.create = async options => {
+        f.created.push(options);
+        await pending.promise;
+        throw new Error("launch refused");
+      };
+      const { id: runId } = await f.engine.startRun(input, f.paseo);
+      const reservation = await waitUntil(() => f.created[0]);
+      const before = f.latest()!;
+      assert.equal(reservation.agentId, before.activeAgentId);
+      const control = f.engine.controlRun(action === "skip_stage"
+        ? { runId, action, stageId: "intake", version: before.history.length }
+        : { runId, action }, f.paseo);
+      await f.waitFor(run => run.status === (action === "cancel" ? "canceled" : "paused"));
+      workspace.agents.create = create;
+      pending.resolve("");
+      await control;
+      const snapshot = await f.engine.snapshot("w", f.paseo);
+      assert.deepEqual(snapshot.unfinishedWorkers, []);
+      if (action === "pause") await f.engine.controlRun({ runId, action: "cancel" }, f.paseo);
+      if (action === "pause" || action === "cancel") await f.engine.startRun(input, f.paseo);
+      const replacement = await waitUntil(() => f.calls[0]);
+      assert.notEqual(replacement.agentId, reservation.agentId);
+      assert.equal(f.calls.length, 1);
+      assert.deepEqual(f.interrupted, []);
+    });
+  }
+});
+
+test("unconfirmed reservation blocks until a later scan verifies absence, including after cancellation", async t => {
+  const f = await fixture(t, [deferred().promise]);
+  const workspace = f.paseo.workspaces.ref("w");
+  const create = workspace.agents.create;
+  f.paseo.workspaces.ref = () => workspace;
+  workspace.agents.create = async () => { throw new Error("creation failed"); };
+  const { id: runId } = await f.engine.startRun(input, f.paseo);
+  const run = await f.gate("manual_intervention");
+  const agentId = run.stages[0].agentId!;
+  workspace.agents.create = create;
+  const listed = { id: agentId, workspaceId: "w", labels: {}, status: "idle" };
+  f.directoryAgents.push(listed);
+  await assert.rejects(f.engine.controlRun({ runId, action: "retry_stage" }, f.paseo), /目录与会话/);
+  await f.engine.resolveGate({ runId, gateId: run.pendingGate!.id, action: "cancel" }, f.paseo);
+  await assert.rejects(f.engine.startRun(input, f.paseo), /旧岗位/);
+  assert.equal((await f.engine.snapshot("w", f.paseo)).unfinishedWorkers[0]?.agentId, agentId);
+  f.directoryAgents.length = 0;
+  const ref = f.paseo.agents.ref;
+  f.paseo.agents.ref = id => {
+    const agent = ref(id);
+    if (id === agentId) agent.refresh = async () => { throw new Error("offline"); };
+    return agent;
+  };
+  await assert.rejects(f.engine.startRun(input, f.paseo), /旧岗位/);
+  assert.equal(f.calls.length, 0);
+  f.paseo.agents.ref = ref;
+  assert.deepEqual((await f.engine.snapshot("w", f.paseo)).unfinishedWorkers, []);
+  const next = await f.engine.startRun(input, f.paseo);
+  assert.notEqual(next.id, runId);
+  await waitUntil(() => f.calls[0]);
+  assert.equal(f.calls.length, 1);
+});
+
+test("a rejected create acknowledgement still interrupts a worker actually started by the host", async t => {
+  const f = await fixture(t, [deferred().promise]);
+  const release = deferred();
+  const workspace = f.paseo.workspaces.ref("w");
+  f.paseo.workspaces.ref = () => workspace;
+  const create = workspace.agents.create;
+  workspace.agents.create = async options => {
+    await create(options);
+    await release.promise;
+    throw new Error("lost acknowledgement");
+  };
+  const { id: runId } = await f.engine.startRun(input, f.paseo);
+  const reservation = await waitUntil(() => f.created[0]);
+  const retry = f.engine.controlRun({ runId, action: "retry_stage" }, f.paseo);
+  await f.waitFor(run => run.status === "paused");
+  assert.equal(f.calls.length, 0);
+  release.resolve("");
+  await retry;
+  await waitUntil(() => f.calls[0]);
+  assert.deepEqual(f.interrupted, [reservation.agentId]);
+  assert.equal(f.created.length, 1);
+  assert.equal(f.calls[0].agentId, reservation.agentId);
+  assert.equal(f.calls[0].reused, true);
+  assert.equal(f.latest()?.stages[0].attempt, 2);
+});
+
+test("plan prefixes cannot hide a foreign round or turn a quoted prompt into a factory instruction", async t => {
+  for (const prefix of ["/planner ", "quoted /plan ", "/plan "]) {
+    const f = await fixture(t, [proceed], ([, user, reply]) => {
+      const clientMessageId = user.item.text.split("\n")[0].split("轮次 ")[1];
+      const message = prefix === "/plan "
+        ? { item: { ...user.item, clientMessageId, text: prefix + user.item.text.replace(clientMessageId, "different") } }
+        : userMessage(prefix + user.item.text);
+      return [message, reply];
+    });
+    await f.engine.startRun({ ...input, gatePolicy: "step-by-step" }, f.paseo);
+    const gate = await f.waitFor(run => run.status === "waiting_gate");
+    assert.equal(gate.pendingGate?.kind, "manual_intervention");
+  }
 });

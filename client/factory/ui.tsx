@@ -2,7 +2,7 @@ import { openExternalUrl, useWorkspaceLayout, type PluginHostProps, type PluginS
 import { Icon, useToast } from "@getpaseo/plugin/client/ui";
 import { Component, type ReactNode } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
-import { safeFactoryUrl, type FactoryTone } from "./model";
+import { navigateFactoryAgent, safeFactoryUrl, type FactoryTone } from "./model";
 import type { FactoryFeed } from "./store";
 
 export type FactoryTheme = PluginHostProps["theme"] & {
@@ -136,19 +136,18 @@ export function useFactoryToast() {
   };
 }
 
-export function useOpenAgent(workspaceId: string, navigation: PluginSurfaceProps["navigation"]) {
+export function useOpenAgent(
+  workspaceId: string, navigation: PluginSurfaceProps["navigation"], serverId?: string, overview = false,
+) {
   const layout = useWorkspaceLayout(workspaceId);
   const toast = useToast();
   return (agentId: string) => {
     try {
-      layout.open({ panelId: "paseo/agent", params: { agentId } }, { placement: { type: "beside" } });
+      navigateFactoryAgent({ workspaceId, agentId, serverId }, navigation, () => {
+        layout.open({ panelId: "paseo/agent", params: { agentId } }, { placement: { type: "beside" } });
+      }, overview);
     } catch {
-      try {
-        if (!navigation) throw new Error();
-        navigation.openAgent({ agentId });
-      } catch {
-        toast.error("无法打开岗位对话");
-      }
+      toast.error("无法打开岗位对话");
     }
   };
 }

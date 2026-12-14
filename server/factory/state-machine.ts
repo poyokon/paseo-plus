@@ -1,5 +1,5 @@
 import {
-  canRejectRework,
+  canRejectRework, defaultFactoryName, reviewStopped,
   FACTORY_STAGE_IDS,
   FACTORY_STAGE_META,
   FACTORY_TEMPLATES,
@@ -118,7 +118,6 @@ function selectStage(run: FactoryRun, id: FactoryStageId, findings: string[] = [
 function start(run: FactoryRun, id: AutomaticStage, findings?: string[]) {
   const record = selectStage(run, id, findings);
   record.status = "running";
-  record.attempt++;
   record.startedAt = run.updatedAt;
   run.status = "running";
   log(run, "stage_started", record.title);
@@ -168,6 +167,7 @@ export function createFactoryRun(input: CreateFactoryRunInput, nowIso: string): 
   const templateId = request.templateId ?? defaults.defaultTemplateId;
   const template = FACTORY_TEMPLATES.find(item => item.id === templateId);
   if (!template) throw new Error("Unknown factory template");
+  const title = request.title?.trim() || request.requirement.trim().split("\n")[0];
   const run: FactoryRun = {
     id: input.id,
     revision: 1,
@@ -176,9 +176,9 @@ export function createFactoryRun(input: CreateFactoryRunInput, nowIso: string): 
     workspaceName: input.workspaceName,
     projectName: input.projectName,
     cwd: input.cwd,
-    factoryName: request.factoryName || (input.workspaceName || input.projectName) + " · " + input.id.slice(0, 6),
+    factoryName: request.factoryName || defaultFactoryName({ ...input, title }),
     reviewLocalChecks: request.reviewLocalChecks ?? false,
-    title: request.title?.trim() || request.requirement.trim().split("\n")[0],
+    title,
     requirement: request.requirement,
     templateId,
     gatePolicy: request.gatePolicy ?? defaults.defaultGatePolicy,
@@ -262,7 +262,7 @@ export function refreshIssueConfirmation(run: FactoryRun, request: IssueConfirmR
   return waitForGate(next, "issue_confirm", target, "建单目标不可用", "请恢复远端后重新确认，或跳过建单。");
 }
 
-export function bindStageAgent(run: FactoryRun, stageId: FactoryStageId, info: StageAgentInfo, nowIso: string): FactoryRun {
+export function bindStageAgent(run: FactoryRun, stageId: FactoryStageId, info: StageAgentInfo, nowIso: string, clientMessageId?: string): FactoryRun {
   runningStage(run, stageId);
   const role = getStageOwnerRole(run, stageId);
   if (info.role && info.role !== role) throw new Error("Stage role mismatch");
@@ -271,6 +271,8 @@ export function bindStageAgent(run: FactoryRun, stageId: FactoryStageId, info: S
   next.pendingPermission = null;
   next.roleAgents[role] = { ...info, role, status: "running", updatedAt: nowIso };
   const record = stage(next);
+  record.attempt++;
+  if (clientMessageId) record.clientMessageId = clientMessageId;
   record.agentId = info.agentId;
   record.profileName = info.profileName;
   log(next, "agent_bound", info.profileName);
@@ -347,9 +349,27 @@ function finishStage(run: FactoryRun, id: AutomaticStage, summary: string, issue
   }
 }
 
-function requireReviewEvidence(artifacts: { prUrl?: string | null; reviewUrl?: string | null }) {
-  if (![artifacts.prUrl, artifacts.reviewUrl].every(url => url && /^https?:\/\//i.test(url) && URL.canParse(url))) {
-    throw new Error("缺少本轮评审证据：需要有效的 PR 和评审链接");
+function pullRequest(value: string, review = false) {
+  if (!/^https?:\/\/[^/?#@]+\/[^?#]+(?:#[^?#]+)?$/i.test(value) ||
+      /[\s\\%\u0000-\u001f\u007f]|\/\.{1,2}\//.test(value) || !URL.canParse(value)) return null;
+  const url = new URL(value);
+  const match = /^\/([\w.-]+)\/([\w.-]+)\/(pulls?)\/([1-9]\d*)$/.exec(url.pathname);
+  if (!match || !Number.isSafeInteger(Number(match[4])) || url.username || url.password) return null;
+  const anchor = match[3] === "pull" ? /^#pullrequestreview-[1-9]\d*$/ : /^#(?:issuecomment|pullrequestreview|pullreview|review)-[1-9]\d*$/;
+  if (review ? !anchor.test(url.hash) : url.hash) return null;
+  return url.origin + url.pathname;
+}
+
+function samePullRequest(bound: string, candidate: string) {
+  const target = pullRequest(bound);
+  return target && target === pullRequest(candidate);
+}
+
+function requireReviewEvidence(artifacts: { prUrl?: string | null; reviewUrl?: string | null }, bound: string | null) {
+  const target = artifacts.prUrl && pullRequest(artifacts.prUrl);
+  if (!target || !artifacts.reviewUrl || target !== pullRequest(artifacts.reviewUrl, true) ||
+      (bound !== null && target !== pullRequest(bound))) {
+    throw new Error("缺少本轮评审证据：需要同一仓库、同一 PR 的有效评审链接");
   }
 }
 
@@ -362,6 +382,15 @@ export function applyStageResult(
   setRoleStatus(next, getStageOwnerRole(next, id), "idle");
   const record = stage(next);
   const { decision, summary } = verdict;
+  if (id === "review" && (verdict.reviewState === "closed" || verdict.reviewState === "merged")) {
+    record.status = "waiting_gate";
+    record.finishedAt = nowIso;
+    record.summary = summary;
+    log(next, "blocked", summary);
+    waitForGate(next, "manual_intervention", id, "PR 已关闭或合并，仅可打回或终止", summary);
+    next.pendingGate!.reviewState = verdict.reviewState;
+    return next;
+  }
   if (id === "test" && decision === "pass" && !verdict.verificationCommands?.some(command => command.trim())) {
     record.status = "waiting_gate";
     record.summary = "缺少本轮验证命令，请人工核验并重试测试";
@@ -385,7 +414,8 @@ export function applyStageResult(
     return waitForGate(next, "manual_intervention", id, "需要人工介入", summary);
   }
   if (id === "review") {
-    if (verdict.prUrl !== undefined) next.prUrl = verdict.prUrl;
+    if (verdict.prUrl && run.prUrl && !samePullRequest(run.prUrl, verdict.prUrl)) throw new Error("目标 PR 不匹配");
+    if (verdict.prUrl) next.prUrl = verdict.prUrl;
     if (verdict.reviewUrl !== undefined) next.reviewUrl = verdict.reviewUrl;
   }
   if (((id === "test" || id === "deliver") && decision === "rework") ||
@@ -393,7 +423,7 @@ export function applyStageResult(
     return requestRework(next, summary);
   }
   if (decision !== STAGE_SUCCESS_DECISIONS[id]) throw new Error("Invalid decision for " + id + ": " + decision);
-  if (id === "review") requireReviewEvidence(record.artifacts);
+  if (id === "review") requireReviewEvidence(record.artifacts, run.prUrl);
   record.status = "passed";
   if (id === "intake") {
     next.acceptanceCriteria = [...(verdict.acceptanceCriteria ?? [])];
@@ -406,7 +436,8 @@ export function applyStageResult(
     next.deliveryReport = verdict.deliveryReport ?? summary;
     next.prTitle = verdict.prTitle ?? null;
     next.prBody = verdict.prBody ?? null;
-    if (verdict.prUrl !== undefined) next.prUrl = verdict.prUrl;
+    if (verdict.prUrl && run.prUrl && !samePullRequest(run.prUrl, verdict.prUrl)) throw new Error("目标 PR 不匹配");
+    if (verdict.prUrl) next.prUrl = verdict.prUrl;
   }
   return finishStage(next, id, summary, issueConfirmation);
 }
@@ -443,13 +474,17 @@ function cancel(run: FactoryRun, note: string) {
 export function applyGateDecision(run: FactoryRun, input: FactoryResolveGateInput, nowIso: string): FactoryRun {
   const next = draft(run, nowIso, input.runId);
   const gate = next.pendingGate;
-  if (next.status !== "waiting_gate" || !gate || gate.stageId !== next.currentStageId) {
+  if (next.status !== "waiting_gate" || !gate || !input.gateId || input.gateId !== gate.id || gate.stageId !== next.currentStageId) {
     throw new Error("No matching pending gate");
   }
   const record = stage(next);
-  const note = input.note?.trim() || gate.summary;
+  if (reviewStopped(gate) && input.action !== "reject_rework" && input.action !== "cancel") {
+    throw new Error("PR 已关闭或合并，仅可打回或终止");
+  }
+  const note = input.note?.trim() || (input.action === "approve" ? "" : gate.summary);
   if (input.action === "cancel") return cancel(next, note);
   log(next, gate.kind === "issue_confirm" ? "issue_" + input.action : input.action, note);
+  if (input.action === "approve" && note) next.history.at(-1)!.explicitNote = true;
   if (gate.kind === "issue_confirm") {
     if (input.action !== "approve" && input.action !== "skip") {
       throw new Error("Only approve or skip can resolve issue confirmation");
@@ -487,7 +522,10 @@ export function applyGateDecision(run: FactoryRun, input: FactoryResolveGateInpu
       if (close) {
         const review = stage(next, "review");
         if (review.status !== "passed") throw new Error("缺少本轮评审证据：评审尚未通过");
-        requireReviewEvidence(review.artifacts);
+        requireReviewEvidence(review.artifacts, next.prUrl);
+        if (next.reviewUrl !== null && next.reviewUrl !== review.artifacts.reviewUrl) {
+          throw new Error("本轮评审证据与收尾记录不一致，请核对评审链接");
+        }
       }
       record.status = "passed";
       record.summary = note;
@@ -514,6 +552,7 @@ export function applyControlAction(run: FactoryRun, input: FactoryControlRunInpu
   if (input.action === "cancel") return cancel(next, note);
   const id = next.currentStageId;
   if (!isAutomatic(id)) throw new Error("Cannot bypass a mandatory gate");
+  if (next.pendingGate && reviewStopped(next.pendingGate)) throw new Error("PR 已关闭或合并，仅可打回或终止");
   if (next.pendingGate && !(input.action === "retry_stage" && next.pendingGate.kind === "manual_intervention")) {
     throw new Error("Resolve the pending gate first");
   }
@@ -522,14 +561,18 @@ export function applyControlAction(run: FactoryRun, input: FactoryControlRunInpu
     case "pause":
       if (next.status !== "running") throw new Error("Only a running stage can be paused");
       next.status = "paused";
+      next.activeAgentId = null;
       next.pendingPermission = null;
       setRoleStatus(next, next.currentRole, "idle");
       return next;
     case "resume":
       if (next.status !== "paused") throw new Error("Run is not paused");
       next.status = "running";
+      next.activeAgentId = stage(next).agentId;
+      if (next.activeAgentId) setRoleStatus(next, next.currentRole, "running");
       return next;
     case "retry_stage":
+      setRoleStatus(next, next.currentRole, "idle");
       return start(next, id, stage(next).findings);
     case "skip_stage": {
       if (input.stageId !== id || input.version !== run.history.length) throw new Error("阶段已更新，请刷新后重试");
