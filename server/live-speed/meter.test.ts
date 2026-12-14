@@ -573,6 +573,120 @@ test("collector preserves batched input/cached usage across turns and constrains
   );
 });
 
+test("collector retains late input/cached usage when output settles first and preserves hydrated snapshot totals", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "live-speed-reverse-batch-"));
+  const originalDir = process.env.PASEO_PLUS_DATA_DIR;
+  process.env.PASEO_PLUS_DATA_DIR = dir;
+  t.after(async () => {
+    if (originalDir === undefined) delete process.env.PASEO_PLUS_DATA_DIR;
+    else process.env.PASEO_PLUS_DATA_DIR = originalDir;
+    await rm(dir, { recursive: true, force: true });
+  });
+  const base = Date.parse("2026-12-06T12:15:00Z");
+  let clock = base;
+  t.mock.method(Date, "now", () => clock);
+  t.mock.method(nativeMod.NativeLogTailer.prototype, "poll", async () => false);
+  const timings: LiveTimingEntry[] = [];
+  const hooks = new Map<string, (event: unknown, context: unknown) => Promise<void>>();
+  const server = {
+    addHook(name: string, handler: (event: unknown, context: unknown) => Promise<void>) {
+      hooks.set(name, handler);
+      return () => hooks.delete(name);
+    },
+    handle() {},
+  } as unknown as PluginServerContext;
+  const agent = {
+    id: "agy", provider: "antigravity", model: "gemini-4-neon", status: "running",
+    activeTurn: { turnId: "rev1", startedAt: new Date(base).toISOString() },
+  };
+  let timeline: (event: unknown) => void = () => assert.fail("timeline listener missing");
+  let update: (event: unknown) => void = () => assert.fail("snapshot listener missing");
+  const paseo = {
+    agents: {
+      list: async () => ({ entries: [], subscription: { release: async () => {} } }),
+      subscribe: () => () => {},
+      ref: () => ({
+        refresh: async () => ({ agent }),
+        subscribe(listener: typeof update) { update = listener; return () => {}; },
+        timeline: { subscribe(listener: typeof timeline) {
+          timeline = listener;
+          return Object.assign(() => {}, { ready: Promise.resolve() });
+        } },
+      }),
+    },
+  };
+  const cleanup = registerLiveSpeed(server, { onLiveTiming: (entry) => { timings.push(entry); } });
+  const emit = (offset: number, event: unknown) => {
+    clock = base + offset;
+    timeline({ event });
+  };
+  const pushSnapshot = (offset: number, status: string, lastUsage?: Record<string, number>) => {
+    clock = base + offset;
+    update({ kind: "upsert", agent: { ...agent, status, ...(lastUsage ? { lastUsage } : {}) } });
+  };
+  const message = (messageId: string, text: string) => ({
+    type: "timeline", item: { type: "assistant_message", messageId, text },
+  });
+  try {
+    await hooks.get("agent.turn.before")!({ agent, turnId: "rev1" }, { paseo });
+    await setImmediate();
+
+    // Turn 1: output settles into step:0 first, then turn_completed supplies input/cached with zero output delta.
+    emit(0, { type: "turn_started", turnId: "rev1" });
+    emit(1_000, message("r1", "字".repeat(200)));
+    pushSnapshot(2_000, "running", { outputTokens: 400 });
+    emit(2_100, { type: "turn_completed", turnId: "rev1", usage: { inputTokens: 1_200, cachedInputTokens: 300, outputTokens: 400 } });
+
+    // Turn 2: output settles first, provisional end gets late input/cached merged into step:0,
+    // then formal turn_completed adds unattributed output so step:0 restores to avoid double-counting.
+    emit(3_000, { type: "turn_started", turnId: "rev2" });
+    emit(4_000, message("r2", "字".repeat(200)));
+    pushSnapshot(5_000, "running", { inputTokens: 1_200, cachedInputTokens: 300, outputTokens: 800 });
+    pushSnapshot(5_050, "idle");
+    pushSnapshot(7_000, "idle", { inputTokens: 2_000, cachedInputTokens: 500, outputTokens: 800 });
+    emit(8_000, { type: "turn_completed", turnId: "rev2", usage: { inputTokens: 2_000, cachedInputTokens: 500, outputTokens: 900 } });
+
+    // Turn 3: zero-output failed turn with only input/cached increments still persists untimed read usage.
+    emit(10_000, { type: "turn_started", turnId: "rev3" });
+    emit(10_500, { type: "turn_failed", turnId: "rev3", usage: { inputTokens: 2_400, cachedInputTokens: 600, outputTokens: 900 } });
+
+    assert.deepEqual(
+      timings.map(({ decodeMs, output, at }) => [decodeMs, output, at - base]),
+      [
+        [1_000, 400, 2_000],
+        [1_000, 400, 5_000],
+      ],
+    );
+  } finally {
+    await cleanup();
+  }
+  const saved: PersistedLiveSpeed = JSON.parse(await readFile(join(dir, "live-speed.json"), "utf8"));
+  assert.deepEqual(
+    saved.liveCalls.map(({ key, start, at, input, cacheRead, output }) => [
+      key,
+      start === null ? null : start - base,
+      at - base,
+      input,
+      cacheRead,
+      output,
+    ]),
+    [
+      ["live:agy:rev1:step:0", 1_000, 2_000, 1_200, 300, 400],
+      ["live:agy:rev2:step:0", 4_000, 5_000, 0, 0, 400],
+      ["live:agy:rev2:rem", null, 5_050, 800, 200, 100],
+      ["live:agy:rev3:rem", null, 10_500, 400, 100, 0],
+    ],
+  );
+  const restored = new ledgerMod.UnifiedSpeedLedger(base + 12_000);
+  restored.hydrateFromDisk(saved, base + 12_000);
+  const snap = restored.buildSnapshot(base + 12_000, 30, []);
+  assert.equal(snap.now.inputPerMin, 3_000);
+  assert.equal(snap.now.callsPerMin, 4);
+  assert.equal(snap.providers.length, 1);
+  assert.equal(snap.providers[0]!.inputPerMin, 3_000);
+  assert.equal(snap.providers[0]!.outputWindow, 900);
+});
+
 test("unified ledger combines Codex native calls and agy live tracker into separated snapshot metrics", () => {
   const base = Date.parse("2026-12-06T12:20:00.000Z");
   const ledger = new ledgerMod.UnifiedSpeedLedger(base);

@@ -260,9 +260,16 @@ export function registerLiveSpeed(
     }
   }
 
-  function recordStepCall(tracker: AgentTurnTracker, step: StepRecord, state: TurnMeterState): void {
+  function upsertStepLedgerCall(
+    tracker: AgentTurnTracker,
+    step: StepRecord,
+    state: TurnMeterState,
+    extraInput = 0,
+    extraCached = 0,
+    extraCacheWrite = 0,
+  ): boolean {
     const turnTag = state.turnId ?? String(state.startedAt ?? step.endAt);
-    ledger.upsertCall(
+    return ledger.upsertCall(
       {
         key: `live:${tracker.agentId}:${turnTag}:step:${step.index}`,
         provider: tracker.provider,
@@ -273,13 +280,21 @@ export function registerLiveSpeed(
         model: tracker.model,
         start: validStart(step.startAt, step.endAt),
         at: step.endAt,
-        input: step.inputTokens,
-        cacheRead: step.cachedTokens,
-        cacheWrite: step.cacheWriteTokens,
+        input: step.inputTokens + extraInput,
+        cacheRead: step.cachedTokens + extraCached,
+        cacheWrite: step.cacheWriteTokens + extraCacheWrite,
         output: Math.round(step.outTokens),
       },
       Date.now(),
     );
+  }
+
+  function recordStepCall(tracker: AgentTurnTracker, step: StepRecord, state: TurnMeterState): void {
+    const prevStep = step.index > 0 ? state.steps[step.index - 1] : undefined;
+    if (prevStep) {
+      upsertStepLedgerCall(tracker, prevStep, state);
+    }
+    upsertStepLedgerCall(tracker, step, state);
     if (
       options.onLiveTiming &&
       TOKEN_SOURCE_SET.has(tracker.provider) &&
@@ -319,9 +334,54 @@ export function registerLiveSpeed(
     const key = `live:${tracker.agentId}:${turnTag}:rem`;
     const stepSum = state.steps.reduce((sum, s) => sum + s.outTokens, 0);
     const remainder = Math.max(0, Math.round(summary.estTokens - stepSum));
+    const remInput = state.unattributedInput + state.pendingInput;
+    const remCached = state.unattributedCached + state.pendingCached;
+    const remCacheWrite = state.unattributedCacheWrite + state.pendingCacheWrite;
+    const hasUnattributedRead = remInput > 0 || remCached > 0 || remCacheWrite > 0;
+    const lastStep = state.steps[state.steps.length - 1];
+
     if (remainder <= 0) {
-      if (ledger.removeCall(key)) schedulePersist();
+      let changed = false;
+      if (lastStep) {
+        if (ledger.removeCall(key)) changed = true;
+        if (upsertStepLedgerCall(tracker, lastStep, state, remInput, remCached, remCacheWrite)) {
+          changed = true;
+        }
+      } else if (hasUnattributedRead) {
+        if (
+          ledger.upsertCall(
+            {
+              key,
+              provider: tracker.provider,
+              source: "live-stream",
+              sessionId: tracker.agentId,
+              parentSessionId: null,
+              agentId: tracker.agentId,
+              model: tracker.model,
+              start: null,
+              at: endedAt,
+              input: remInput,
+              cacheRead: remCached,
+              cacheWrite: remCacheWrite,
+              output: 0,
+            },
+            Date.now(),
+          )
+        ) {
+          changed = true;
+        }
+      } else if (ledger.removeCall(key)) {
+        changed = true;
+      }
+      if (changed) {
+        schedulePersist();
+        options.onActivity?.();
+      }
       return;
+    }
+
+    if (lastStep) {
+      upsertStepLedgerCall(tracker, lastStep, state);
     }
 
     const activeMs = Math.max(0, summary.wallMs - summary.waitMs);
@@ -342,9 +402,9 @@ export function registerLiveSpeed(
         model: tracker.model,
         start,
         at: endedAt,
-        input: state.unattributedInput + state.pendingInput,
-        cacheRead: state.unattributedCached + state.pendingCached,
-        cacheWrite: state.unattributedCacheWrite + state.pendingCacheWrite,
+        input: remInput,
+        cacheRead: remCached,
+        cacheWrite: remCacheWrite,
         output: remainder,
       },
       Date.now(),
