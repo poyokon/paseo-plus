@@ -330,8 +330,6 @@ export function registerLiveSpeed(
       !summary.partial && !hasUnattributedUsage && activeMs >= 250
         ? validStart(endedAt - activeMs, endedAt, MAX_VALID_TURN_MS)
         : null;
-    const stepIn = state.steps.reduce((sum, s) => sum + s.inputTokens, 0);
-    const stepCached = state.steps.reduce((sum, s) => sum + s.cachedTokens, 0);
 
     ledger.upsertCall(
       {
@@ -344,9 +342,9 @@ export function registerLiveSpeed(
         model: tracker.model,
         start,
         at: endedAt,
-        input: hasUnattributedUsage ? state.unattributedInput : Math.max(0, (state.usageIn ?? 0) - stepIn),
-        cacheRead: hasUnattributedUsage ? state.unattributedCached : Math.max(0, (state.usageCached ?? 0) - stepCached),
-        cacheWrite: state.unattributedCacheWrite,
+        input: state.unattributedInput + state.pendingInput,
+        cacheRead: state.unattributedCached + state.pendingCached,
+        cacheWrite: state.unattributedCacheWrite + state.pendingCacheWrite,
         output: remainder,
       },
       Date.now(),

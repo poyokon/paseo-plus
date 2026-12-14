@@ -84,6 +84,9 @@ export interface TurnMeterState {
   unattributedInput: number;
   unattributedCached: number;
   unattributedCacheWrite: number;
+  pendingInput: number;
+  pendingCached: number;
+  pendingCacheWrite: number;
   sawUsage: boolean;
   endedAt: number | null;
   provisional: boolean;
@@ -168,6 +171,9 @@ export function initialMeterState(): TurnMeterState {
     unattributedInput: 0,
     unattributedCached: 0,
     unattributedCacheWrite: 0,
+    pendingInput: 0,
+    pendingCached: 0,
+    pendingCacheWrite: 0,
     sawUsage: false,
     endedAt: null,
     provisional: false,
@@ -348,10 +354,24 @@ function applyUsage(
   };
 
   if (state.phase !== "running") return withCounters;
-  if (outDelta.amount <= 0) return withCounters;
+
+  const pendingInput = state.pendingInput + inDelta.amount;
+  const pendingCached = state.pendingCached + cachedDelta.amount;
+  const pendingCacheWrite = state.pendingCacheWrite + cacheWriteDelta.amount;
+  if (outDelta.amount <= 0) {
+    return {
+      ...withCounters,
+      pendingInput,
+      pendingCached,
+      pendingCacheWrite,
+    };
+  }
 
   const accounted: TurnMeterState = {
     ...withCounters,
+    pendingInput: 0,
+    pendingCached: 0,
+    pendingCacheWrite: 0,
     stepFirstTextAt: null,
     stepFirstVisibleAt: null,
     stepFirstReasoningAt: null,
@@ -378,9 +398,9 @@ function applyUsage(
     return {
       ...accounted,
       unattributedTokens: state.unattributedTokens + outDelta.amount,
-      unattributedInput: state.unattributedInput + inDelta.amount,
-      unattributedCached: state.unattributedCached + cachedDelta.amount,
-      unattributedCacheWrite: state.unattributedCacheWrite + cacheWriteDelta.amount,
+      unattributedInput: state.unattributedInput + pendingInput,
+      unattributedCached: state.unattributedCached + pendingCached,
+      unattributedCacheWrite: state.unattributedCacheWrite + pendingCacheWrite,
     };
   }
 
@@ -397,11 +417,11 @@ function applyUsage(
     outTokens: outDelta.amount,
     decodeMs: stepDecodeMs,
     waitMs: state.prevStepEndAt === null ? 0 : stepStart - boundary,
-    inputTokens: inDelta.amount,
-    cachedTokens: cachedDelta.amount,
+    inputTokens: pendingInput,
+    cachedTokens: pendingCached,
     thinkingChars: state.liveReasoningChars,
     thinkingLateChars: reasoningLate ? state.liveReasoningChars : 0,
-    cacheWriteTokens: cacheWriteDelta.amount,
+    cacheWriteTokens: pendingCacheWrite,
     prefillMs,
     includesPreTextTime,
   };
@@ -439,13 +459,14 @@ function endTurn(
 ): TurnMeterState {
   const id = turnId || null;
   if (id !== null && state.turnId !== null && id !== state.turnId) return state;
+  const effectiveAt = state.provisional && state.endedAt !== null ? Math.min(at, state.endedAt) : at;
   const accountingBase = state.provisional ? { ...state, phase: "running" as const } : state;
-  const withUsage = usage ? applyUsage(accountingBase, at, usage, maxTokPerSec) : state;
+  const withUsage = usage ? applyUsage(accountingBase, effectiveAt, usage, maxTokPerSec) : state;
   if (withUsage.phase === "running") {
     return {
-      ...closeTool(closeDelegated(closeWait(withUsage, at), at), at),
+      ...closeTool(closeDelegated(closeWait(withUsage, effectiveAt), effectiveAt), effectiveAt),
       phase: kind,
-      endedAt: at,
+      endedAt: effectiveAt,
       provisional,
     };
   }
@@ -453,8 +474,8 @@ function endTurn(
   return {
     ...withUsage,
     phase: kind,
-    endedAt: at,
-    provisional: false,
+    endedAt: effectiveAt,
+    provisional,
   };
 }
 
@@ -482,8 +503,9 @@ export function reduceMeter(state: TurnMeterState, action: MeterAction): TurnMet
     case "text":
       return applyText(state, action.at, action.key, action.text, action.kind === "reasoning");
     case "usage": {
+      const effectiveAt = state.provisional && state.endedAt !== null ? Math.min(action.at, state.endedAt) : action.at;
       const base = state.provisional ? { ...state, phase: "running" as const } : state;
-      const next = applyUsage(base, action.at, action.usage, action.maxTokPerSec);
+      const next = applyUsage(base, effectiveAt, action.usage, action.maxTokPerSec);
       if (!state.provisional) return next;
       return { ...next, phase: state.phase, endedAt: state.endedAt, provisional: true };
     }
@@ -541,8 +563,14 @@ export function calibrate(previous: number | undefined, chars: number, tokens: n
 
 export function summarizeTurn(state: TurnMeterState, charsPerToken: number, now: number): TurnSummary {
   const realOut = state.steps.reduce((sum, s) => sum + s.outTokens, 0);
-  const inputTokens = state.steps.reduce((sum, s) => sum + s.inputTokens, state.unattributedInput);
-  const cachedTokens = state.steps.reduce((sum, s) => sum + s.cachedTokens, state.unattributedCached);
+  const inputTokens = state.steps.reduce(
+    (sum, s) => sum + s.inputTokens,
+    state.unattributedInput + state.pendingInput,
+  );
+  const cachedTokens = state.steps.reduce(
+    (sum, s) => sum + s.cachedTokens,
+    state.unattributedCached + state.pendingCached,
+  );
   const hasReal = state.sawUsage && (realOut > 0 || state.unattributedTokens > 0);
 
   const openWindowMs =
@@ -733,13 +761,17 @@ export class AgentTurnTracker {
 
     const accountedUsage =
       next.steps.length > prev.steps.length || next.unattributedTokens > prev.unattributedTokens;
+    const pendingUsageChanged =
+      next.pendingInput !== prev.pendingInput ||
+      next.pendingCached !== prev.pendingCached ||
+      next.pendingCacheWrite !== prev.pendingCacheWrite;
     if (action.t === "usage" && accountedUsage) this.samples = [];
     if (action.t === "text" || action.t === "usage") {
       this.pushSample();
     }
 
     if (next.phase !== "running" && (
-      prev.phase === "running" || (prev.provisional && (!next.provisional || accountedUsage))
+      prev.phase === "running" || (prev.provisional && (!next.provisional || accountedUsage || pendingUsageChanged))
     )) {
       const summary = this.summary(next.endedAt ?? this.now());
       this.callbacks.onTurnFinished?.(summary, next);

@@ -406,6 +406,173 @@ test("collector exports timing only for the fully observed streamed step and per
   ]);
 });
 
+test("batched usage preserves pending input, cached, and cacheWrite across duplicates, steps, and cumulative turns", () => {
+  const { initialMeterState, reduceMeter, summarizeTurn } = turnSpeedMod;
+  const turn1 = [
+    { t: "turn_started", at: 0, turnId: "t1" },
+    { t: "usage", at: 200, usage: { input: 1_000, cached: 200, cacheWrite: 50, output: 0 } },
+    { t: "usage", at: 250, usage: { input: 1_000, cached: 200, cacheWrite: 50, output: 0 } },
+    { t: "text", at: 500, key: "t1", text: "字".repeat(200) },
+    { t: "turn_ended", at: 1_500, kind: "completed", turnId: "t1", usage: { input: 1_000, cached: 200, cacheWrite: 50, output: 400 } },
+  ] satisfies MeterAction[];
+  const state1 = turn1.reduce(reduceMeter, initialMeterState());
+  assert.equal(state1.steps.length, 1);
+  assert.equal(state1.steps[0]!.inputTokens, 1_000);
+  assert.equal(state1.steps[0]!.cachedTokens, 200);
+  assert.equal(state1.steps[0]!.cacheWriteTokens, 50);
+  assert.equal(state1.steps[0]!.outTokens, 400);
+  assert.equal(state1.pendingInput, 0);
+  assert.equal(state1.pendingCached, 0);
+  assert.equal(state1.pendingCacheWrite, 0);
+
+  const turn2 = [
+    { t: "turn_started", at: 2_000, turnId: "t2" },
+    { t: "usage", at: 2_100, usage: { input: 2_200, cached: 500, cacheWrite: 80, output: 400 } },
+    { t: "usage", at: 2_150, usage: { input: 2_200, cached: 500, cacheWrite: 80, output: 400 } },
+    { t: "text", at: 2_200, key: "t2", text: "字" },
+    { t: "turn_ended", at: 2_250, kind: "completed", turnId: "t2", usage: { input: 2_200, cached: 500, cacheWrite: 80, output: 1_000 } },
+  ] satisfies MeterAction[];
+  const state2 = turn2.reduce(reduceMeter, state1);
+  assert.equal(state2.steps.length, 0);
+  assert.equal(state2.unattributedTokens, 600);
+  assert.equal(state2.unattributedInput, 1_200);
+  assert.equal(state2.unattributedCached, 300);
+  assert.equal(state2.unattributedCacheWrite, 30);
+  assert.equal(state2.pendingInput, 0);
+  assert.equal(state2.pendingCached, 0);
+  assert.equal(state2.pendingCacheWrite, 0);
+  const summary2 = summarizeTurn(state2, 3.6, 2_250);
+  assert.equal(summary2.realOutTokens, 600);
+  assert.equal(summary2.inputTokens, 1_200);
+  assert.equal(summary2.cachedTokens, 300);
+});
+
+test("collector preserves batched input/cached usage across turns and constrains late provisional snapshots", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "live-speed-batched-"));
+  const originalDir = process.env.PASEO_PLUS_DATA_DIR;
+  process.env.PASEO_PLUS_DATA_DIR = dir;
+  t.after(async () => {
+    if (originalDir === undefined) delete process.env.PASEO_PLUS_DATA_DIR;
+    else process.env.PASEO_PLUS_DATA_DIR = originalDir;
+    await rm(dir, { recursive: true, force: true });
+  });
+  const base = Date.parse("2026-12-06T12:10:00Z");
+  let clock = base;
+  t.mock.method(Date, "now", () => clock);
+  t.mock.method(nativeMod.NativeLogTailer.prototype, "poll", async () => false);
+  const timings: LiveTimingEntry[] = [];
+  const hooks = new Map<string, (event: unknown, context: unknown) => Promise<void>>();
+  const server = {
+    addHook(name: string, handler: (event: unknown, context: unknown) => Promise<void>) {
+      hooks.set(name, handler);
+      return () => hooks.delete(name);
+    },
+    handle() {},
+  } as unknown as PluginServerContext;
+  const agent = {
+    id: "agy", provider: "antigravity", model: "gemini-4-neon", status: "running",
+    activeTurn: { turnId: "t1", startedAt: new Date(base).toISOString() },
+  };
+  let timeline: (event: unknown) => void = () => assert.fail("timeline listener missing");
+  let update: (event: unknown) => void = () => assert.fail("snapshot listener missing");
+  const paseo = {
+    agents: {
+      list: async () => ({ entries: [], subscription: { release: async () => {} } }),
+      subscribe: () => () => {},
+      ref: () => ({
+        refresh: async () => ({ agent }),
+        subscribe(listener: typeof update) { update = listener; return () => {}; },
+        timeline: { subscribe(listener: typeof timeline) {
+          timeline = listener;
+          return Object.assign(() => {}, { ready: Promise.resolve() });
+        } },
+      }),
+    },
+  };
+  const cleanup = registerLiveSpeed(server, { onLiveTiming: (entry) => { timings.push(entry); } });
+  const emit = (offset: number, event: unknown) => {
+    clock = base + offset;
+    timeline({ event });
+  };
+  const pushSnapshot = (offset: number, status: string, lastUsage?: Record<string, number>) => {
+    clock = base + offset;
+    update({ kind: "upsert", agent: { ...agent, status, ...(lastUsage ? { lastUsage } : {}) } });
+  };
+  const message = (messageId: string, text: string) => ({
+    type: "timeline", item: { type: "assistant_message", messageId, text },
+  });
+  try {
+    await hooks.get("agent.turn.before")!({ agent, turnId: "t1" }, { paseo });
+    await setImmediate();
+
+    // Turn 1: baseline cumulative turn closing a streamed step.
+    emit(0, { type: "turn_started", turnId: "t1" });
+    emit(1_000, message("m1", "字".repeat(200)));
+    emit(2_000, { type: "turn_completed", turnId: "t1", usage: { inputTokens: 1_000, cachedInputTokens: 200, outputTokens: 400 } });
+
+    // Turn 2: batched input/cached snapshot arrives before output, plus duplicate snapshot, then short unattributed completion.
+    emit(3_000, { type: "turn_started", turnId: "t2" });
+    pushSnapshot(3_100, "running", { inputTokens: 2_200, cachedInputTokens: 500, outputTokens: 400 });
+    pushSnapshot(3_150, "running", { inputTokens: 2_200, cachedInputTokens: 500, outputTokens: 400 });
+    emit(3_200, message("m2", "字"));
+    emit(3_250, { type: "turn_completed", turnId: "t2", usage: { inputTokens: 2_200, cachedInputTokens: 500, outputTokens: 1_000 } });
+
+    // Turn 3: batched input/cached arrives first, then a normal streamed step consumes it and clears rem.
+    emit(4_000, { type: "turn_started", turnId: "t3" });
+    pushSnapshot(4_100, "running", { inputTokens: 3_000, cachedInputTokens: 700, outputTokens: 1_000 });
+    emit(4_500, message("m3", "字".repeat(200)));
+    emit(5_500, { type: "turn_completed", turnId: "t3", usage: { inputTokens: 3_000, cachedInputTokens: 700, outputTokens: 1_400 } });
+
+    // Turn 4: provisional end only 50 ms after first text, then snapshot arrives 5 s late (must stay untimed).
+    emit(10_000, { type: "turn_started", turnId: "t4" });
+    emit(11_000, message("m4", "字".repeat(300)));
+    pushSnapshot(11_050, "idle");
+    pushSnapshot(16_050, "idle", { inputTokens: 3_900, cachedInputTokens: 800, outputTokens: 2_000 });
+
+    // Turn 5: provisional end 1000 ms after first text, then snapshot arrives 5 s late (window clamped to 1000 ms, rem cleared).
+    emit(20_000, { type: "turn_started", turnId: "t5" });
+    emit(21_000, message("m5", "字".repeat(300)));
+    pushSnapshot(22_000, "idle");
+    pushSnapshot(27_000, "idle", { inputTokens: 4_500, cachedInputTokens: 950, outputTokens: 2_600 });
+
+    // Turn 6: provisional end 50 ms after first text, then formal turn_completed arrives 5 s late (must stay untimed and keep endedAt).
+    emit(30_000, { type: "turn_started", turnId: "t6" });
+    emit(31_000, message("m6", "字".repeat(300)));
+    pushSnapshot(31_050, "idle");
+    emit(36_050, { type: "turn_completed", turnId: "t6", usage: { inputTokens: 5_000, cachedInputTokens: 1_000, outputTokens: 3_200 } });
+
+    assert.deepEqual(
+      timings.map(({ decodeMs, output, at }) => [decodeMs, output, at - base]),
+      [
+        [1_000, 400, 2_000],
+        [1_000, 400, 5_500],
+        [1_000, 600, 22_000],
+      ],
+    );
+  } finally {
+    await cleanup();
+  }
+  const saved: PersistedLiveSpeed = JSON.parse(await readFile(join(dir, "live-speed.json"), "utf8"));
+  assert.deepEqual(
+    saved.liveCalls.map(({ key, start, at, input, cacheRead, output }) => [
+      key,
+      start === null ? null : start - base,
+      at - base,
+      input,
+      cacheRead,
+      output,
+    ]),
+    [
+      ["live:agy:t1:step:0", 1_000, 2_000, 1_000, 200, 400],
+      ["live:agy:t2:rem", null, 3_250, 1_200, 300, 600],
+      ["live:agy:t3:step:0", 4_500, 5_500, 800, 200, 400],
+      ["live:agy:t4:rem", null, 11_050, 900, 100, 600],
+      ["live:agy:t5:step:0", 21_000, 22_000, 600, 150, 600],
+      ["live:agy:t6:rem", null, 31_050, 500, 50, 600],
+    ],
+  );
+});
+
 test("unified ledger combines Codex native calls and agy live tracker into separated snapshot metrics", () => {
   const base = Date.parse("2026-12-06T12:20:00.000Z");
   const ledger = new ledgerMod.UnifiedSpeedLedger(base);
