@@ -2,7 +2,7 @@
 
 [English](README.md) | 简体中文
 
-Paseo Plus 是面向 [Paseo](https://paseo.sh)（`>=0.19.1`）的效率增强插件包，提供分组折叠侧边栏、子仓库选择、Worktree 根目录配置、常用提示词、下一步提示词预测、全会话 Token 与速度大盘及会话指纹核对能力。
+Paseo Plus 是面向 [Paseo](https://paseo.sh)（`>=0.19.1`）的效率增强插件包，提供分组折叠侧边栏、子仓库选择、Worktree 根目录配置、常用提示词、下一步提示词预测、全会话 Token 与速度大盘、会话指纹核对及软件工厂多岗位流水线协同能力。
 
 ## 功能概览
 
@@ -15,6 +15,7 @@ Paseo Plus 是面向 [Paseo](https://paseo.sh)（`>=0.19.1`）的效率增强插
 - **自动审批** 在 **Settings → Plugins → 自动审批** 开关 Gemini Auto 权限审核、选择审核方式和配置备选模型。
 - **全会话 Token 与实时速度大盘** 按服务商展示近 30 或 60 分钟的输出速度，汇总今日及近 7、30、90 天的 Token 用量，并提供分时分布和配额历史。
 - **会话指纹** 对照声明的模型、运行时信息和服务商原始日志，维护 14 天的耗时与用量统计基线。
+- **软件工厂** 在新建 Workspace 的 **What to launch** 列表注册直连 **软件工厂** 入口，并提供 Workspace 施工看板面板、全局总览屏、侧边栏状态徽章与 `/factory` 快捷入口。按「需求入场 → 设计分析 → 研发实现 → 测试验收 ↺ 返工修复 → 内部交付 → 确认发布门禁 → GitHub 评审 → 合并 PR 与清理 Worktree 门禁」驱动本机配置的各岗位 Agent Profile，支持实时查看当前处理人、右侧分屏打开岗位对话以及发布与收尾强人工门禁。
 
 ## Gemini Auto 的自动审批
 
@@ -73,7 +74,7 @@ npm run check
 
 ## 本地数据与隐私说明
 
-- 默认数据目录为 daemon 运行账户主目录下的 `.paseo-plus` 文件夹，可通过 `PASEO_PLUS_DATA_DIR` 更改。其中保存 `prompt-bookmarks.json`、`live-speed.json`、`token-stats.json`、`quota-history.json` 和 `session-fingerprint.json`。偏好设置由 Paseo 按主机或设备保存。
+- 默认数据目录为 daemon 运行账户主目录下的 `.paseo-plus` 文件夹，可通过 `PASEO_PLUS_DATA_DIR` 更改。其中保存 `prompt-bookmarks.json`、`live-speed.json`、`token-stats.json`、`quota-history.json`、`session-fingerprint.json` 和 `factory-runs.json`。偏好设置由 Paseo 按主机或设备保存。
 - 守护进程在内存中为每条凭据单独生成密钥并加密保存。名称和字段名会出现在聊天中，请勿填写敏感内容。凭据默认 15 分钟后过期，撤销、关闭或归档会话、卸载插件都会移除凭据。
 - 只批准可信操作。经确认的命令会通过环境变量或标准输入获得明文，可能保存或发送这些内容。输出脱敏不能覆盖所有情况。插件运行期间会清理到期的临时文件，明确保存的文件在撤销后仍会保留。开启一次性明文读取后，明文可能进入聊天记录。
 - 会话指纹仅持久化数值统计摘要与归属元数据，不保存提示词或回复原文。

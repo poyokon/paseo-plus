@@ -2,7 +2,7 @@
 
 English | [简体中文](README.zh-CN.md)
 
-Paseo Plus is a trusted plugin bundle for [Paseo](https://paseo.sh) (`>=0.19.1`) that adds workspace navigation, prompt workflows, live token-speed telemetry, and session model fingerprinting.
+Paseo Plus is a trusted plugin bundle for [Paseo](https://paseo.sh) (`>=0.19.1`) that adds workspace navigation, prompt workflows, live token-speed telemetry, session model fingerprinting, and a Software Factory multi-role delivery pipeline.
 
 ## Features
 
@@ -15,6 +15,7 @@ Paseo Plus is a trusted plugin bundle for [Paseo](https://paseo.sh) (`>=0.19.1`)
 - **Auto Review** lets you toggle permission review for Gemini Auto, select a backend and configure fallback under **Settings → Plugins**.
 - **Live Token & Speed dashboard** compares output speed over 30 or 60 minutes and shows token usage for today and the past 7, 30, or 90 days. It also shows hourly usage and quota history across providers.
 - **Session Fingerprint** compares the declared model with runtime and provider log records. It maintains a 14-day baseline of timing and token statistics.
+- **Software Factory** registers a direct **Software Factory** provider in the New workspace **What to launch** picker and adds a workspace pipeline board, team roster, sidebar overview screen, workspace status badges, and `/factory` command. Runs flow through intake, design analysis, implementation, testing with bounded automatic rework loops, internal delivery, a mandatory release confirmation gate, pull request review, and a mandatory merge and worktree cleanup gate using your configured Paseo agent profiles.
 
 ## Auto Review for Gemini Auto
 
@@ -73,7 +74,7 @@ Repository layout:
 
 ## Local Data & Privacy
 
-- The daemon stores `prompt-bookmarks.json`, `live-speed.json`, `token-stats.json`, `quota-history.json`, and `session-fingerprint.json` in the `.paseo-plus` folder under the daemon user's home directory. Set `PASEO_PLUS_DATA_DIR` to choose a different location. Host and device preferences use Paseo's plugin settings.
+- The daemon stores `prompt-bookmarks.json`, `live-speed.json`, `token-stats.json`, `quota-history.json`, `session-fingerprint.json`, and `factory-runs.json` in the `.paseo-plus` folder under the daemon user's home directory. Set `PASEO_PLUS_DATA_DIR` to choose a different location. Host and device preferences use Paseo's plugin settings.
 - The daemon encrypts temporary credential values in memory with per-entry keys. Names and field names appear in chat. Keep them non-sensitive. Values expire after 15 minutes by default. Revocation, session close, archive, and plugin unload remove the entries.
 - Approve only trusted operations. An approved process receives plaintext via its environment or standard input and can store or transmit it. Output filtering is best effort. Temporary files are cleaned up by the running plugin. Explicitly saved files persist after revocation. Optional one-time reading exposes plaintext to the conversation and its history.
 - Session fingerprinting stores numeric timing/token summaries and attribution metadata only; prompt and assistant text are never persisted by the fingerprint engine.

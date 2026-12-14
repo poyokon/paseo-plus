@@ -22,6 +22,7 @@ const EXCLUDED_LABELS = [
   "paseo.parent-agent-id",
   "paseo.parent-server-id",
   "paseo-team-manager.role",
+  "paseo-plus.factory-run",
   "paseo.schedule-id",
   "paseo.schedule-run",
   "observatory.role",
