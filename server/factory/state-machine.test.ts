@@ -68,7 +68,9 @@ function check(run: FactoryRun, id: FactoryStageId, kind?: NonNullable<FactoryRu
 }
 
 function result(run: FactoryRun, decision: StageVerdict["decision"], fields: Partial<StageVerdict> = {}) {
-  return applyStageResult(run, run.currentStageId, { decision, summary: decision, ...fields }, now);
+  return applyStageResult(run, run.currentStageId, {
+    decision, summary: decision, verificationCommands: decision === "pass" ? ["npm test"] : undefined, ...fields,
+  }, now);
 }
 
 function approve(run: FactoryRun, cleanupWorktree?: boolean) {
@@ -118,7 +120,7 @@ test("settings defaults, partial role configuration, complete overview bindings 
   assert.equal(factorySnapshotRpc.output, factoryWatchSubscription.event);
   const run = create();
   const snapshot = {
-    runs: [run], profiles: [], updatedAt: now,
+    storageWarning: null, unfinishedWorkers: [], runs: [run], profiles: [], updatedAt: now,
     roleBindings: Object.fromEntries(FACTORY_ROLES.map(role => [role, null])),
   };
   assert.deepEqual(FactoryOverviewSnapshotSchema.parse(snapshot), snapshot);
@@ -197,7 +199,7 @@ test("intake can confirm or override either template's design choice", () => {
 });
 
 test("issue approval preserves step-by-step confirmation and resumes legacy strict gates at attempt one", () => {
-  const request = { platform: "github", visibility: "public", title: "Issue", body: "Details", summary: "Create?" } as const;
+  const request = { host: "github.com", slug: "org/demo", platform: "github", visibility: "public", title: "Issue", body: "Details", summary: "Create?" } as const;
   const verdict = { decision: "proceed", summary: "Design next" } as const;
   const step = applyStageResult(create({ gatePolicy: "step-by-step" }), "intake", verdict, now, request);
   check(step, "intake", "issue_confirm");
@@ -334,7 +336,9 @@ test("step-by-step waits before every automatic transition, including rework", (
 test("step rejection preserves the note and escalation cannot be bypassed by another rejection", () => {
   const intake = create({ gatePolicy: "step-by-step", maxAutoRework: 1 });
   const design = result(intake, "proceed");
-  const first = reject(design, "clarify the design");
+  assert.throws(() => reject(design, "fix"), /不可打回/);
+  assert.throws(() => reject(result(intake, "blocked"), "fix"), /不可打回/);
+  const first = reject(result(approve(design), "proceed"), "clarify the design");
   check(first, "rework", "stage_approval");
   const fix = approve(first);
   assert.deepEqual(record(fix).findings, ["clarify the design"]);
@@ -342,12 +346,10 @@ test("step rejection preserves the note and escalation cannot be bypassed by ano
   const escalation = result(retest, "rework", { findings: ["missing case"] });
   check(escalation, "test", "rework_escalation");
   const saved = structuredClone(escalation);
-  const annotated = reject(escalation, "include regression test");
-  check(annotated, "test", "rework_escalation");
-  assert.equal(annotated.reworkCount, 2);
-  const allowed = approve(annotated);
+  assert.throws(() => reject(escalation, "include regression test"), /超限/);
+  const allowed = approve(escalation);
   check(allowed, "rework");
-  assert.deepEqual(record(allowed).findings, ["include regression test", "missing case"]);
+  assert.deepEqual(record(allowed).findings, ["missing case"]);
   assert.deepEqual(escalation, saved);
   check(result(allowed, "proceed"), "test", "stage_approval");
 });
@@ -374,7 +376,8 @@ test("manual intervention retries the affected stage or returns it for rework", 
     const retried = approve(blocked);
     check(retried, blocked.currentStageId);
     assert.equal(record(retried).attempt, 2);
-    check(reject(blocked, "fix"), "rework");
+    if (blocked.currentStageId === "design") assert.throws(() => reject(blocked, "fix"), /不可打回/);
+    else check(reject(blocked, "fix"), "rework");
   }
   const bound = bindStageAgent(atTest(), "test", agent, now);
   const failure = applyStageFailure(bound, "test", "timeout", now);
@@ -465,5 +468,37 @@ test("factory identifiers and timeline kind obey Paseo lowercase hyphen rules", 
     FACTORY_SETTINGS_ID, FACTORY_TIMELINE_KIND,
   ]) {
     assert.match(id, slug);
+  }
+});
+
+test("missing or blank test evidence requires intervention and a fresh verification", () => {
+  for (const verificationCommands of [undefined, [], [" ", ""]]) {
+    const blocked = result(atTest(), "pass", { verificationCommands });
+    check(blocked, "test", "manual_intervention");
+    assert.equal(record(blocked).status, "waiting_gate");
+    assert.match(blocked.pendingGate!.summary, /验证命令/);
+    check(result(approve(blocked), "pass"), "deliver");
+  }
+});
+
+test("closing cannot be skipped and completion records skipped core stages", () => {
+  const implement = result(create({ templateId: "quick-fix" }), "proceed");
+  const delivery = control(control(implement, "skip_stage"), "skip_stage");
+  const closing = approve(result(approve(result(delivery, "ready")), "approved", reviewLinks));
+  assert.throws(() => control(closing, "skip_stage"), /禁止跳过/);
+  const done = result(closing, "proceed");
+  assert.deepEqual(done.skippedCoreStages, ["implement", "test"]);
+  assert.equal(record(done).status, "skipped");
+});
+
+test("control contracts preserve expectations and reject stale stages and revisions", () => {
+  const run = create();
+  assert.equal(FactoryRunSchema.parse({ ...run, revision: undefined }).revision, 0);
+  for (const action of ["pause", "resume", "cancel", "retry_stage", "skip_stage"]) {
+    const input = factoryControlRunRpc.input.parse({
+      action, runId: run.id, stageId: "intake", version: run.history.length, expectedStageId: "design", expectedRevision: run.revision,
+    });
+    assert.throws(() => applyControlAction(run, input, now), /intake.*版本/);
+    assert.throws(() => applyControlAction(run, { ...input, expectedStageId: "intake", expectedRevision: 0 }, now), /版本/);
   }
 });

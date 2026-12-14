@@ -16,6 +16,9 @@ export function registerFactory(server: PluginServerContext) {
       return state.values;
     },
   });
+  const removeSettings = settings.subscribe(state => {
+    if (state.status === "ready") engine.updateSettings(state.values);
+  });
   const provider = createFactoryProvider(engine);
   server.registerProvider(provider);
   const removeOpen = server.addHook("agent.open.before", async ({ request }, { paseo }) => {
@@ -37,10 +40,16 @@ export function registerFactory(server: PluginServerContext) {
     run: await engine.respondPermission(input, paseo),
   }));
   server.handle(factoryWatchSubscription, ({ workspaceId }, { push, signal, paseo }) => {
-    void engine.subscribe(workspaceId, push, signal, paseo).catch(error => console.warn("[factory] subscribe", error));
+    return new Promise<void>((resolve, reject) => {
+      void engine.subscribe(workspaceId, push, signal, paseo, error => {
+        if (error === undefined) resolve();
+        else reject(error);
+      }).catch(reject);
+    });
   });
 
   return async () => {
+    await removeSettings();
     removeOpen();
     removeCreate();
     await Promise.all([provider.close(), engine.close()]);

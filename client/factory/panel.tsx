@@ -1,17 +1,24 @@
-import { openExternalUrl, useRpc, useSettings, useWorkspaceLayout, type PluginHostProps, type PluginWorkspacePanelProps } from "@getpaseo/plugin/client";
-import { Loading, Markdown, ScrollView, SettingsSwitch, TextInput, useToast } from "@getpaseo/plugin/client/ui";
+import { useRpc, useSettings, useWorkspaceLayout, type PluginHostProps, type PluginWorkspacePanelProps } from "@getpaseo/plugin/client";
+import { ScrollView, SettingsSwitch, TextInput } from "@getpaseo/plugin/client/ui";
 import { useRef, useState } from "react";
-import { View } from "react-native";
+import { Pressable, View } from "react-native";
 import {
-  FACTORY_GATE_POLICIES, FACTORY_GATE_POLICY_LABELS, FACTORY_ROLE_LABELS, FACTORY_STAGE_META, FACTORY_TEMPLATES,
-  FactorySettingsSchema, factoryControlRunRpc, factoryResolveGateRpc, factoryRespondPermissionRpc, factorySettings,
+  FACTORY_LOCAL_CHECKS, FACTORY_GATE_POLICIES, FACTORY_GATE_POLICY_LABELS, FACTORY_ROLE_LABELS, FACTORY_STAGE_META, FACTORY_TEMPLATES,
+  canRejectRework, FactorySettingsSchema, factoryControlRunRpc, factoryResolveGateRpc, factoryRespondPermissionRpc, factorySettings,
   factoryStartRunRpc, type FactoryControlRunInput, type FactoryResolveGateInput, type FactoryRun,
   type FactorySettings, type FactoryStageId,
 } from "../../shared/factory";
-import { FactoryButton, FactoryCard, FactoryFlowchart, factoryStyles, FactoryTag, FactoryText, type FactoryTheme } from "./flowchart";
-import { formatElapsed, gateKindLabel, isActiveRun, newestRunsFirst, pickWorkspaceRun, runStatusPresentation, stageStatusPresentation } from "./model";
+import { FactoryFlowchart } from "./flowchart";
+import {
+  FactoryButton, FactoryCard, FactoryErrorBoundary, FactoryLink, FactoryNotices, factoryReadOnly, factoryStyles,
+  FactoryTag, FactoryText, useFactoryToast, useOpenAgent, type FactoryTheme,
+} from "./ui";
+import {
+  formatElapsed, gateDecision, gateKindLabel, isActiveRun, newestRunsFirst, pickWorkspaceRun,
+  runStatusPresentation, runTitle, stageStatusPresentation, stageTitle,
+} from "./model";
 import { FactoryRoster } from "./roster";
-import { useFactoryFeed } from "./store";
+import { factoryPanelRunId, useFactoryClock, useFactoryDraft, useFactoryFeed } from "./store";
 
 type Surface = Pick<PluginHostProps, "theme" | "layout">;
 const defaultSettings = FactorySettingsSchema.parse({});
@@ -23,101 +30,150 @@ function inputStyle(theme: FactoryTheme) {
   };
 }
 
-function useFactoryAction() {
-  const [pending, setPending] = useState(false);
-  const lock = useRef(false);
-  const toast = useToast();
+type Operation = {
+  action: string;
+  label: string;
+  progress: string;
+  success: string;
+  icon?: string;
+  variant?: "primary" | "danger";
+  confirm?: string;
+};
 
-  async function submit(action: () => Promise<void>, waitForUpdate = false) {
-    if (lock.current) return;
+function useFactoryAction() {
+  const [pendingAction, setPendingAction] = useState<string | null>(null);
+  const lock = useRef(false);
+  const toast = useFactoryToast();
+  const feed = useFactoryFeed();
+
+  async function submit(action: string, success: string, request: () => Promise<{ run: FactoryRun }>,
+    onSuccess?: (run: FactoryRun) => void) {
+    if (lock.current || factoryReadOnly(feed)) return;
     lock.current = true;
-    setPending(true);
+    setPendingAction(action);
     try {
-      await action();
-      if (waitForUpdate) return;
+      const result = await request();
+      feed.applyRun(result.run);
+      onSuccess?.(result.run);
+      toast.success(success);
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : String(error));
+      void feed.refreshFactoryFeed();
+      toast.error(error instanceof Error ? error.message.replaceAll("门禁", "确认节点") : String(error));
+    } finally {
+      lock.current = false;
+      setPendingAction(null);
     }
-    lock.current = false;
-    setPending(false);
   }
 
-  return { pending, submit };
+  return { pendingAction, submit };
 }
 
-function FactoryStartForm({ theme, layout, workspaceId, settings, hasActiveRun, onStarted, onBack }: Surface & {
+const terminate = {
+  action: "cancel", label: "终止流水线", icon: "XCircle", variant: "danger",
+  progress: "正在终止…", success: "流水线已终止",
+  confirm: "终止后无法恢复这条流水线，已执行的操作不会撤销。",
+} as const;
+const retryWarning = "将重新执行当前阶段，可能重复写入或触发外部操作。请先核对上次执行结果。";
+
+function ActionBar<A extends string>({ theme, operations, disabled, onAction, pendingAction }: {
+  theme: FactoryTheme;
+  operations: (Operation & { action: A })[];
+  disabled: boolean;
+  onAction(action: A, success: string): void;
+  pendingAction: string | null;
+}) {
+  const [confirming, setConfirming] = useState<A | null>(null);
+  const selected = operations.find(item => item.action === confirming);
+  return <View style={factoryStyles.stack}>
+    <View style={factoryStyles.row}>
+      {operations.map(item => <FactoryButton key={item.action} theme={theme} icon={item.icon} variant={item.variant}
+        disabled={disabled || Boolean(selected)} label={pendingAction === item.action ? item.progress : item.label}
+        onPress={() => item.confirm ? setConfirming(item.action) : onAction(item.action, item.success)} />)}
+    </View>
+    {selected?.confirm && <FactoryCard theme={theme} tone="danger" compact>
+      <FactoryTag theme={theme} tone="danger" icon="AlertTriangle" label={selected.label} />
+      <FactoryText theme={theme}>{selected.confirm}</FactoryText>
+      <View style={factoryStyles.row}>
+        <FactoryButton theme={theme} label="确认执行" variant="danger" disabled={disabled}
+          onPress={() => { setConfirming(null); onAction(selected.action, selected.success); }} />
+        <FactoryButton theme={theme} label="取消" onPress={() => setConfirming(null)} />
+      </View>
+    </FactoryCard>}
+  </View>;
+}
+
+function FactoryStartForm({ theme, layout, workspaceId, settings, blocked, onStarted }: Surface & {
   workspaceId: string;
   settings: FactorySettings;
-  hasActiveRun: boolean;
+  blocked: boolean;
   onStarted(run: FactoryRun): void;
-  onBack?: () => void;
 }) {
-  const [title, setTitle] = useState("");
-  const [requirement, setRequirement] = useState("");
-  const [templateId, setTemplate] = useState(settings.defaultTemplateId);
-  const [gatePolicy, setPolicy] = useState(settings.defaultGatePolicy);
-  const [createIssue, setCreateIssue] = useState(settings.createIssueByDefault);
-  const [issueNumberText, setIssueNumberText] = useState("");
+  const { draft, update, clear } = useFactoryDraft(workspaceId);
+  const { factoryName, title, requirement, issueNumberText, reviewLocalChecks = true,
+    templateId = settings.defaultTemplateId, gatePolicy = settings.defaultGatePolicy,
+    createIssue = settings.createIssueByDefault } = draft;
+  const [advanced, setAdvanced] = useState(false);
   const start = useRpc(factoryStartRunRpc);
-  const { pending, submit } = useFactoryAction();
-  const parsedIssueNumber = /^\d+$/.test(issueNumberText.trim()) ? Number(issueNumberText.trim()) : null;
-  const invalidIssueNumber = issueNumberText.trim().length > 0 && (!parsedIssueNumber || parsedIssueNumber <= 0);
+  const { pendingAction, submit } = useFactoryAction();
+  const disabled = blocked || Boolean(pendingAction);
+  const issueNumber = /^\d+$/.test(issueNumberText.trim()) ? Number(issueNumberText.trim()) : undefined;
+  const invalid = Boolean(issueNumberText.trim()) && (!issueNumber || !Number.isSafeInteger(issueNumber));
 
   function startRun() {
-    if (hasActiveRun || !requirement.trim() || invalidIssueNumber) return;
-    void submit(async () => {
-      const { run } = await start({
-        workspaceId, title: title.trim() || undefined, requirement: requirement.trim(),
-        templateId, gatePolicy, maxAutoRework: settings.maxAutoRework,
-        createIssue: parsedIssueNumber ? false : createIssue,
-        issueTrackerMode: settings.issueTrackerMode,
-        issueNumber: parsedIssueNumber ?? undefined,
-      });
-      onStarted(run);
-    });
+    if (disabled || !requirement.trim() || invalid) return;
+    void submit("start", "流水线已启动", () => start({
+      workspaceId, factoryName: factoryName.trim(), reviewLocalChecks: reviewLocalChecks && gatePolicy === "strict-gates",
+      title: title.trim() || undefined, requirement: requirement.trim(),
+      templateId, gatePolicy, maxAutoRework: settings.maxAutoRework,
+      createIssue: issueNumber ? false : createIssue, issueTrackerMode: settings.issueTrackerMode, issueNumber,
+    }), run => { clear(); onStarted(run); });
   }
 
-  return (
-    <FactoryCard theme={theme} compact={layout.compact}>
-      <FactoryText theme={theme} kind="title">启动软件工厂任务</FactoryText>
+  return <FactoryCard theme={theme} compact={layout.compact}>
+    <FactoryText theme={theme} kind="title">要做什么（任务需求）</FactoryText>
+    <TextInput accessibilityLabel="任务需求" value={requirement} onChangeText={value => update({ requirement: value })}
+      placeholder="写下目标、范围和验收要求" placeholderTextColor={theme.colors.foregroundMuted}
+      multiline editable={!disabled} style={[inputStyle(theme), { minHeight: 116, textAlignVertical: "top" }]} />
+    <FactoryText theme={theme}>执行方式速选</FactoryText>
+    <View style={factoryStyles.row}>
+      {FACTORY_TEMPLATES.map(template => <FactoryButton key={template.id} theme={theme}
+        label={template.label} selected={template.id === templateId} disabled={disabled}
+        onPress={() => update({ templateId: template.id })} />)}
+    </View>
+    <FactoryText theme={theme} kind="small" tone="muted">
+      {FACTORY_GATE_POLICY_LABELS[gatePolicy]} · {FACTORY_TEMPLATES.find(template => template.id === templateId)?.description}
+    </FactoryText>
+    <FactoryButton theme={theme} label={advanced ? "收起高级选项" : "高级选项"} icon={advanced ? "ChevronUp" : "ChevronDown"}
+      onPress={() => setAdvanced(!advanced)} />
+    {advanced && <>
+      <FactoryText theme={theme}>工厂名称</FactoryText>
+      <TextInput accessibilityLabel="工厂名称" value={factoryName} onChangeText={value => update({ factoryName: value })}
+        maxLength={48} placeholder="留空使用工作区名和任务编号" placeholderTextColor={theme.colors.foregroundMuted}
+        editable={!disabled} style={inputStyle(theme)} />
       <FactoryText theme={theme}>任务标题（可选）</FactoryText>
-      <TextInput accessibilityLabel="任务标题" value={title} onChangeText={setTitle}
-        editable={!pending} style={inputStyle(theme)} />
-      <FactoryText theme={theme}>任务需求</FactoryText>
-      <TextInput accessibilityLabel="任务需求" value={requirement} onChangeText={setRequirement}
-        placeholder="填写目标、范围与验收要求" placeholderTextColor={theme.colors.foregroundMuted}
-        multiline editable={!pending} style={[inputStyle(theme), { minHeight: 116, textAlignVertical: "top" }]} />
-      <FactoryText theme={theme}>交付模板</FactoryText>
-      <View style={factoryStyles.row}>
-        {FACTORY_TEMPLATES.map(template => <FactoryButton key={template.id} theme={theme}
-          label={template.label} selected={template.id === templateId} disabled={pending}
-          onPress={() => setTemplate(template.id)} />)}
-      </View>
-      <FactoryText theme={theme} kind="small" tone="muted">
-        {FACTORY_TEMPLATES.find(template => template.id === templateId)?.description}
-      </FactoryText>
-      <FactoryText theme={theme}>门禁策略</FactoryText>
+      <TextInput accessibilityLabel="任务标题" value={title} onChangeText={value => update({ title: value })}
+        editable={!disabled} style={inputStyle(theme)} />
+      <FactoryText theme={theme}>确认策略</FactoryText>
       <View style={factoryStyles.row}>
         {FACTORY_GATE_POLICIES.map(policy => <FactoryButton key={policy} theme={theme}
-          label={FACTORY_GATE_POLICY_LABELS[policy]} selected={policy === gatePolicy} disabled={pending}
-          onPress={() => setPolicy(policy)} />)}
+          label={FACTORY_GATE_POLICY_LABELS[policy]} selected={policy === gatePolicy} disabled={disabled}
+          onPress={() => update({ gatePolicy: policy })} />)}
       </View>
+      {gatePolicy === "strict-gates" && <SettingsSwitch label="自动放行只读检查与测试命令"
+        hint={"测试会执行项目代码，仅在信任仓库时开启。限自动审核通过的单条命令 " + FACTORY_LOCAL_CHECKS.join("、") + "。"}
+        value={reviewLocalChecks} disabled={disabled} onValueChange={value => update({ reviewLocalChecks: value })} />}
       <FactoryText theme={theme}>关联已有 Issue 编号（可选）</FactoryText>
-      <TextInput accessibilityLabel="已有 Issue 编号" value={issueNumberText} onChangeText={setIssueNumberText}
-        placeholder="填写纯数字如 42，填写后直接绑定且不重复建单" placeholderTextColor={theme.colors.foregroundMuted}
-        editable={!pending} style={inputStyle(theme)} />
-      {invalidIssueNumber && <FactoryText theme={theme} tone="danger">Issue 编号必须为正整数。</FactoryText>}
-      {!parsedIssueNumber && <SettingsSwitch label="入场拆解完自动创建 Issue"
-        hint={settings.confirmPublicRepoIssue ? "私有仓自动建单，公开仓建单前暂停确认。" : "按 git remote 自动识别 GitHub / Gitea 创建。"}
-        value={createIssue} disabled={pending} onValueChange={setCreateIssue} />}
-      {hasActiveRun && <FactoryText theme={theme} tone="warning">当前 Workspace 仍有流水线，结束后可启动新任务。</FactoryText>}
-      <View style={factoryStyles.row}>
-        <FactoryButton theme={theme} label={pending ? "正在启动…" : "启动流水线"} icon="Play" variant="primary"
-          disabled={pending || !requirement.trim() || hasActiveRun || invalidIssueNumber} onPress={startRun} />
-        {onBack && <FactoryButton theme={theme} label="返回看板" onPress={onBack} />}
-      </View>
-    </FactoryCard>
-  );
+      <TextInput accessibilityLabel="已有 Issue 编号" value={issueNumberText} onChangeText={value => update({ issueNumberText: value })}
+        placeholder="如 42，填写后不重复建单" placeholderTextColor={theme.colors.foregroundMuted}
+        editable={!disabled} style={inputStyle(theme)} />
+      {!issueNumber && <SettingsSwitch label="需求分析后自动创建 Issue"
+        hint={settings.confirmPublicRepoIssue ? "公开仓库或可见性未知时先确认。" : "将向代码托管平台发送任务信息。"}
+        value={createIssue} disabled={disabled} onValueChange={value => update({ createIssue: value })} />}
+    </>}
+    {invalid && <FactoryText theme={theme} tone="danger">请在高级选项中填写有效的正整数 Issue 编号。</FactoryText>}
+    <FactoryButton theme={theme} label={pendingAction === "start" ? "正在启动…" : "启动流水线"} icon="Play" variant="primary"
+      disabled={disabled || !requirement.trim() || invalid} onPress={startRun} />
+  </FactoryCard>;
 }
 
 function FactoryPermissionCard({ theme, layout, navigation, run, readOnly }: Pick<PluginWorkspacePanelProps, "theme" | "layout" | "navigation"> & {
@@ -126,134 +182,111 @@ function FactoryPermissionCard({ theme, layout, navigation, run, readOnly }: Pic
 }) {
   const permission = run.pendingPermission;
   const respond = useRpc(factoryRespondPermissionRpc);
-  const workspaceLayout = useWorkspaceLayout(run.workspaceId);
-  const toast = useToast();
-  const { pending, submit } = useFactoryAction();
+  const openAgent = useOpenAgent(run.workspaceId, navigation);
+  const { pendingAction, submit } = useFactoryAction();
   if (!permission) return null;
-  const disabled = pending || readOnly;
-  const agentId = permission.agentId;
-  const permissionId = permission.permissionId;
-
-  function openAgent() {
-    try {
-      workspaceLayout.open({ panelId: "paseo/agent", params: { agentId } }, { placement: { type: "beside" } });
-    } catch {
-      if (navigation) navigation.openAgent({ agentId });
-      else toast.error("无法打开岗位对话");
-    }
-  }
-
-  function decide(behavior: "allow" | "deny") {
-    if (disabled) return;
-    void submit(async () => {
-      await respond({ runId: run.id, agentId, permissionId, behavior });
-    }, true);
-  }
-
-  return (
-    <FactoryCard theme={theme} tone="warning" compact={layout.compact}>
-      <FactoryTag theme={theme} label={`${FACTORY_ROLE_LABELS[permission.role]}等待权限`} icon="ShieldCheck" tone="warning" />
-      <FactoryText theme={theme} kind="title">{permission.title}</FactoryText>
-      <FactoryText theme={theme} kind="small" tone="muted">
-        工具：{permission.name}{permission.description ? ` · ${permission.description}` : ""}
-      </FactoryText>
-      <View style={factoryStyles.row}>
-        <FactoryButton theme={theme} variant="primary" icon="CheckCircle2" disabled={disabled}
-          label={pending ? "正在提交…" : "允许执行"} onPress={() => decide("allow")} />
-        <FactoryButton theme={theme} variant="danger" icon="XCircle" disabled={disabled}
-          label="拒绝" onPress={() => decide("deny")} />
-        <FactoryButton theme={theme} icon="MessageSquare" label="打开岗位对话" onPress={openAgent} />
-      </View>
-    </FactoryCard>
-  );
+  const { agentId, permissionId } = permission;
+  const options: (Operation & { action: "allow" | "deny" })[] = [
+    { action: "allow", label: "允许执行", variant: "primary", icon: "CheckCircle2", progress: "正在允许…", success: "已授权执行" },
+    { action: "deny", label: "拒绝", variant: "danger", icon: "XCircle", progress: "正在拒绝…", success: "已拒绝授权",
+      confirm: "拒绝后本次工具调用不会执行，当前岗位可能无法继续任务。" },
+  ];
+  return <FactoryCard theme={theme} tone="warning" compact={layout.compact}>
+    <FactoryTag theme={theme} label={`${FACTORY_ROLE_LABELS[permission.role]}待授权`} icon="ShieldCheck" tone="warning" />
+    <FactoryText theme={theme} kind="title">{permission.title}</FactoryText>
+    <FactoryText theme={theme} selectable>{permission.name}{permission.description ? ` · ${permission.description}` : ""}</FactoryText>
+    <FactoryButton theme={theme} icon="MessageSquare" label="打开岗位对话" onPress={() => openAgent(agentId)} />
+    <ActionBar key={run.revision + ":" + readOnly} theme={theme} operations={options} pendingAction={pendingAction} disabled={Boolean(pendingAction || readOnly)}
+      onAction={(behavior, success) => void submit(behavior, success,
+        () => respond({ runId: run.id, agentId, permissionId, behavior }))} />
+  </FactoryCard>;
 }
 
-export function FactoryGateCard({ theme, layout, run, readOnly }: Surface & { run: FactoryRun; readOnly?: boolean }) {
+export function FactoryGateCard({ theme, layout, run, readOnly }: Surface & { run: FactoryRun; readOnly: boolean }) {
   const gate = run.pendingGate;
   const resolve = useRpc(factoryResolveGateRpc);
-  const { pending, submit } = useFactoryAction();
+  const { pendingAction, submit } = useFactoryAction();
   const [note, setNote] = useState("");
+  const [publicNote, setPublicNote] = useState("");
   const [cleanup, setCleanup] = useState(run.cleanupWorktreeOnClose);
-  const [confirmCancel, setConfirmCancel] = useState(false);
   if (!gate) return null;
-  const disabled = pending || readOnly;
+  const disabled = Boolean(pendingAction || readOnly);
+  const issue = gate.kind === "issue_confirm";
+  const target = gate.issueTarget;
+  const retry = gate.kind === "manual_intervention";
+  const close = gate.kind === "close";
+  const tone = issue || retry || close || gate.kind === "release" ? "danger" : "warning";
+  const options: (Operation & { action: FactoryResolveGateInput["action"] })[] = [
+    {
+      action: "approve", variant: "primary", icon: "CheckCircle2",
+      label: close ? "批准合并收尾" : issue ? target ? "确认创建 Issue 并继续" : "重新核对建单目标" :
+        retry ? "重试当前阶段" : gate.kind === "rework_escalation" ? "批准再返工一次" : "批准推进",
+      progress: retry ? "正在重试…" : issue ? "正在建单…" : "正在批准…",
+      success: retry ? "已开始重试" : issue ? "Issue 已创建" : "已批准推进",
+      confirm: retry ? retryWarning : close && cleanup ? "将合并变更，并在合并后清理工作树和分支。请确认无需保留这些内容。" : undefined,
+    },
+  ];
+  if (issue) options.push({ action: "skip", label: "跳过建单继续", icon: "SkipForward", progress: "正在跳过…", success: "已跳过建单" });
+  if (canRejectRework(gate)) options.push({
+    action: "reject_rework", label: "打回返工", icon: "RotateCcw", progress: "正在打回…", success: "已打回返工",
+  });
+  options.push(terminate);
 
-  function act(action: FactoryResolveGateInput["action"]) {
-    if (disabled || !gate) return;
-    const input: FactoryResolveGateInput = {
-      runId: run.id,
-      gateId: gate.id,
-      action,
-      note: note.trim() || undefined,
-    };
-    if (action === "approve" && gate.allowCleanupToggle) input.cleanupWorktree = cleanup;
-    void submit(async () => {
-      await resolve(input);
-    }, true);
-  }
-
-  return (
-    <FactoryCard theme={theme} tone="warning" compact={layout.compact}>
-      <FactoryTag theme={theme} label={gateKindLabel(gate.kind)} icon="ShieldCheck" tone="warning" />
-      <FactoryText theme={theme} kind="title">{gate.title}</FactoryText>
-      {gate.summary && <Markdown>{gate.summary}</Markdown>}
-      <TextInput accessibilityLabel="审批备注" value={note} onChangeText={setNote}
-        placeholder="审批备注（可选）" placeholderTextColor={theme.colors.foregroundMuted}
+  return <FactoryCard theme={theme} tone={tone} compact={layout.compact}>
+    <FactoryTag theme={theme} label={gateKindLabel(gate.kind)} icon={tone === "danger" ? "AlertTriangle" : "ShieldCheck"} tone={tone} />
+    <FactoryText theme={theme} kind="title">{gate.title}</FactoryText>
+    {issue && target ? <>
+      <FactoryText theme={theme} selectable>
+        {target.issuePlatform === "github" ? "GitHub" : "Gitea"} · {target.host}/{target.slug}
+      </FactoryText>
+      <FactoryTag theme={theme} tone={target.repoVisibility === "private" ? "warning" : "danger"}
+        label={{ public: "公开仓库", private: "私有仓库", unknown: "可见性未知" }[target.repoVisibility]} />
+      <FactoryText theme={theme} selectable>拟发标题 · {target.title}</FactoryText>
+      <FactoryText theme={theme} kind="small" tone="muted">正文预览</FactoryText>
+      <FactoryText theme={theme} selectable>{target.body}</FactoryText>
+      <FactoryText theme={theme} tone="danger">公开追加到 Issue 正文（可选，会外发）</FactoryText>
+      <TextInput accessibilityLabel="公开追加到 Issue 正文" value={publicNote} onChangeText={setPublicNote}
         multiline editable={!disabled} style={[inputStyle(theme), { minHeight: 58, textAlignVertical: "top" }]} />
-      {gate.allowCleanupToggle && <SettingsSwitch label="合并后清理 Worktree 与分支" value={cleanup}
-        disabled={disabled} onValueChange={setCleanup} />}
-      <View style={factoryStyles.row}>
-        <FactoryButton theme={theme} variant="primary" icon="CheckCircle2" disabled={disabled || confirmCancel}
-          label={pending ? "正在提交…" : gate.kind === "close" ? "批准合并收尾" : gate.kind === "issue_confirm" ? "确认创建 Issue 并继续" : "批准推进"}
-          onPress={() => act("approve")} />
-        {gate.kind === "issue_confirm"
-          ? <FactoryButton theme={theme} label="跳过建单继续" icon="SkipForward" disabled={disabled || confirmCancel}
-              onPress={() => act("skip")} />
-          : <FactoryButton theme={theme} label="打回返工" icon="RotateCcw" disabled={disabled || confirmCancel}
-              onPress={() => act("reject_rework")} />}
-        <FactoryButton theme={theme} variant="danger" disabled={disabled} icon="XCircle"
-          label={confirmCancel ? "确认终止流水线" : "终止流水线"}
-          onPress={() => confirmCancel ? act("cancel") : setConfirmCancel(true)} />
-        {confirmCancel && <FactoryButton theme={theme} label="返回审批" disabled={disabled} onPress={() => setConfirmCancel(false)} />}
-      </View>
-    </FactoryCard>
-  );
+    </> : <FactoryText theme={theme} selectable>{gate.summary}</FactoryText>}
+    <FactoryText theme={theme}>{issue ? "内部备注（仅本地留档，不外发）" : "处理意见（可选）"}</FactoryText>
+    <TextInput accessibilityLabel={issue ? "内部备注" : "处理意见"} value={note} onChangeText={setNote}
+      multiline editable={!disabled} style={[inputStyle(theme), { minHeight: 58, textAlignVertical: "top" }]} />
+    {gate.allowCleanupToggle && <SettingsSwitch label="合并后清理工作树与分支" value={cleanup}
+      disabled={disabled} onValueChange={setCleanup} />}
+    <ActionBar key={run.revision + ":" + cleanup + ":" + readOnly} theme={theme} operations={options} pendingAction={pendingAction} disabled={disabled}
+      onAction={(action, success) => void submit(action, success,
+        () => resolve(gateDecision(run.id, gate, action, note, publicNote, cleanup)))} />
+  </FactoryCard>;
 }
 
 function FactoryRunControls({ theme, run, readOnly }: { theme: FactoryTheme; run: FactoryRun; readOnly: boolean }) {
   const control = useRpc(factoryControlRunRpc);
-  const { pending, submit } = useFactoryAction();
-  const [confirmCancel, setConfirmCancel] = useState(false);
-  const canControl = run.status !== "completed" && run.status !== "canceled" && !run.pendingGate &&
-    !FACTORY_STAGE_META[run.currentStageId].isGate && !FACTORY_STAGE_META[run.currentStageId].isTerminal;
-  if (!canControl) return null;
+  const { pendingAction, submit } = useFactoryAction();
+  const meta = FACTORY_STAGE_META[run.currentStageId];
+  if (run.status === "completed" || run.status === "canceled" || run.pendingGate || meta.isGate || meta.isTerminal) return null;
+  const options: (Operation & { action: FactoryControlRunInput["action"] })[] = [];
+  if (run.status === "running") options.push({
+    action: "pause", label: "暂停", icon: "Pause", progress: "正在暂停…", success: "已暂停",
+  });
+  if (run.status === "paused") options.push({
+    action: "resume", label: "恢复", icon: "Play", progress: "正在恢复…", success: "已恢复",
+  });
+  options.push({ action: "retry_stage", label: "重试当前阶段", icon: "RotateCcw",
+    progress: "正在重试…", success: "已开始重试", confirm: retryWarning });
+  if (!["review", "closing"].includes(run.currentStageId)) options.push({
+    action: "skip_stage", label: "跳过当前阶段", icon: "SkipForward", progress: "正在跳过…", success: "已跳过当前阶段",
+    confirm: `将跳过「${stageTitle(run, run.currentStageId)}」并推进，可能缺少实现或测试证据。`,
+  });
+  options.push(terminate);
 
-  function act(action: FactoryControlRunInput["action"]) {
-    if (readOnly) return;
-    setConfirmCancel(false);
-    const base = { runId: run.id };
-    const input: FactoryControlRunInput = action === "skip_stage"
-      ? { ...base, action, stageId: run.currentStageId, version: run.history.length }
-      : { ...base, action };
-    void submit(async () => { await control(input); }, true);
-  }
-
-  const toggle = run.status === "running" ? "pause" : run.status === "paused" ? "resume" : null;
-  const disabled = pending || readOnly;
-  return (
-    <View style={factoryStyles.row}>
-      {toggle && <FactoryButton theme={theme} label={toggle === "pause" ? "暂停" : "恢复"}
-        icon={toggle === "pause" ? "Pause" : "Play"} disabled={disabled || confirmCancel} onPress={() => act(toggle)} />}
-      <FactoryButton theme={theme} label="重试当前阶段" icon="RotateCcw" disabled={disabled || confirmCancel}
-        onPress={() => act("retry_stage")} />
-      {run.currentStageId !== "review" &&
-        <FactoryButton theme={theme} label="跳过当前阶段" icon="SkipForward" disabled={disabled || confirmCancel}
-          onPress={() => act("skip_stage")} />}
-      <FactoryButton theme={theme} label={confirmCancel ? "确认终止流水线" : "终止"} variant="danger"
-        disabled={disabled} onPress={() => confirmCancel ? act("cancel") : setConfirmCancel(true)} />
-      {confirmCancel && <FactoryButton theme={theme} label="返回" disabled={disabled} onPress={() => setConfirmCancel(false)} />}
-    </View>
-  );
+  return <ActionBar key={run.revision + ":" + readOnly} theme={theme} operations={options} pendingAction={pendingAction} disabled={Boolean(pendingAction || readOnly)}
+    onAction={(action, success) => {
+      const base = { runId: run.id, expectedStageId: run.currentStageId, expectedRevision: run.revision };
+      const input: FactoryControlRunInput = action === "skip_stage"
+        ? { ...base, action, stageId: run.currentStageId, version: run.history.length }
+        : { ...base, action };
+      void submit(action, success, () => control(input));
+    }} />;
 }
 
 function FactoryLines({ theme, label, values }: { theme: FactoryTheme; label: string; values: readonly string[] }) {
@@ -266,45 +299,49 @@ function FactoryLines({ theme, label, values }: { theme: FactoryTheme; label: st
   );
 }
 
-function safeUrl(value: string | null | undefined) {
-  if (!value || !/^https?:\/\/[^\s<>]+$/i.test(value)) return null;
-  return value;
+function StageElapsed({ theme, run, id }: { theme: FactoryTheme; run: FactoryRun; id: FactoryStageId }) {
+  const stage = run.stages.find(item => item.id === id);
+  const running = run.status === "running" && run.currentStageId === id && !stage?.finishedAt;
+  const now = useFactoryClock(running);
+  if (!stage?.startedAt) return null;
+  return <FactoryText theme={theme} kind="small" tone="muted">
+    耗时 {formatElapsed(stage.startedAt, stage.finishedAt, running ? now : Date.parse(run.updatedAt))}
+  </FactoryText>;
 }
 
 function FactoryStageDetail({ theme, layout, run, selected }: Surface & { run: FactoryRun; selected: FactoryStageId }) {
   const stage = run.stages.find(item => item.id === selected);
-  const meta = FACTORY_STAGE_META[selected];
   const history = run.history.filter(entry => entry.stageId === selected).slice().reverse();
-  const prUrl = safeUrl(stage?.artifacts.prUrl ?? (selected === "deliver" || selected === "review" ? run.prUrl : null));
-  const reviewUrl = safeUrl(stage?.artifacts.reviewUrl ?? (selected === "review" ? run.reviewUrl : null));
-  const repoUrl = safeUrl(stage?.artifacts.prUrl ?? run.prUrl)?.match(/^(https?:\/\/[^/]+\/[^/]+\/[^/]+)\/pulls?\/\d+/i)?.[1];
+  const prUrl = stage?.artifacts.prUrl ?? (selected === "deliver" || selected === "review" ? run.prUrl : null);
+  const reviewUrl = stage?.artifacts.reviewUrl ?? (selected === "review" ? run.reviewUrl : null);
+  const repoUrl = (stage?.artifacts.prUrl ?? run.prUrl)?.match(/^(https?:\/\/[^/]+\/[^/]+\/[^/]+)\/pulls?\/\d+/i)?.[1];
   const commit = stage?.artifacts.commitSha;
   const commitUrl = repoUrl && commit && /^[\da-f]{7,64}$/i.test(commit) ? `${repoUrl}/commit/${commit}` : null;
-  const elapsed = stage ? formatElapsed(stage.startedAt, stage.finishedAt,
-    run.currentStageId === stage.id && run.status === "running" ? Date.now() : Date.parse(run.updatedAt)) : "—";
-
   return (
     <FactoryCard theme={theme} compact={layout.compact}>
       <View style={factoryStyles.row}>
-        <FactoryText theme={theme} kind="title">{meta.title}</FactoryText>
-        {stage && <FactoryTag theme={theme} label={stageStatusPresentation(stage.status)[0]} tone={stageStatusPresentation(stage.status)[1]} />}
+        <FactoryText theme={theme} kind="title">{stageTitle(run, selected)}</FactoryText>
+        {stage && <FactoryTag theme={theme} label={stageStatusPresentation(run, selected)[0]} tone={stageStatusPresentation(run, selected)[1]} />}
         {stage && stage.attempt > 0 && <FactoryText theme={theme} kind="small" tone="muted">
-          第 {stage.attempt} 次执行{elapsed !== "—" ? ` · ${elapsed}` : ""}
+          第 {stage.attempt} 次执行
         </FactoryText>}
       </View>
+      <StageElapsed theme={theme} run={run} id={selected} />
       {selected === "intake" && <FactoryLines theme={theme} label="验收标准" values={run.acceptanceCriteria} />}
-      {selected === "design" && run.designNotes && <Markdown>{run.designNotes}</Markdown>}
-      {selected === "deliver" && run.deliveryReport && <Markdown>{run.deliveryReport}</Markdown>}
+      {selected === "design" && run.designNotes && <FactoryText theme={theme} selectable>{run.designNotes}</FactoryText>}
+      {selected === "deliver" && run.deliveryReport && <FactoryText theme={theme} selectable>{run.deliveryReport}</FactoryText>}
       {stage?.summary && stage.summary !== (selected === "design" ? run.designNotes : selected === "deliver" ? run.deliveryReport : null) &&
-        <Markdown>{stage.summary}</Markdown>}
+        <FactoryText theme={theme} selectable>{stage.summary}</FactoryText>}
       {stage?.error && <FactoryText theme={theme} tone="danger" selectable>{stage.error}</FactoryText>}
-      <FactoryLines theme={theme} label="Findings" values={stage?.findings ?? []} />
+      <FactoryLines theme={theme} label="检查发现" values={stage?.findings ?? []} />
       <FactoryLines theme={theme} label="产物文件" values={stage?.artifacts.changedFiles ?? []} />
       <FactoryLines theme={theme} label="验证命令" values={stage?.artifacts.verificationCommands ?? []} />
-      {commitUrl ? <Markdown>{`[Commit ${commit}](<${commitUrl}>)`}</Markdown> :
-        commit && <FactoryText theme={theme} selectable>Commit · {commit}</FactoryText>}
-      {prUrl && <Markdown>{`[打开 PR](<${prUrl}>)`}</Markdown>}
-      {reviewUrl && <Markdown>{`[打开评审](<${reviewUrl}>)`}</Markdown>}
+      {selected === "test" && !stage?.artifacts.verificationCommands.some(command => command.trim()) &&
+        <FactoryTag theme={theme} tone="warning" icon="AlertTriangle" label="未附验证命令证据" />}
+      {commitUrl ? <FactoryLink theme={theme} label={`提交 ${commit}`} url={commitUrl} /> :
+        commit && <FactoryText theme={theme} selectable>提交 · {commit}</FactoryText>}
+      {prUrl && <FactoryLink theme={theme} label="打开 PR" url={prUrl} />}
+      {reviewUrl && <FactoryLink theme={theme} label="打开评审" url={reviewUrl} />}
       {history.length > 0 ? (
         <View style={factoryStyles.stack}>
           <FactoryText theme={theme} kind="small" tone="muted">执行时间线</FactoryText>
@@ -321,76 +358,184 @@ function FactoryStageDetail({ theme, layout, run, selected }: Surface & { run: F
 }
 
 export function FactoryWorkspacePanel(props: PluginWorkspacePanelProps) {
-  const { workspaceId, theme, layout } = props;
-  const feed = useFactoryFeed();
-  const settings = useSettings(factorySettings);
-  const [mode, setMode] = useState<"current" | "new" | "history">("current");
-  const [historyId, setHistoryId] = useState<string | null>(null);
-  const [started, setStarted] = useState<FactoryRun | null>(null);
-  const [selection, setSelection] = useState<{ runId: string; stageId: FactoryStageId } | null>(null);
-  const runs = feed.snapshot?.runs.filter(run => run.workspaceId === workspaceId).sort(newestRunsFirst) ?? [];
-  const current = started && !runs.some(run => run.id === started.id) ? started : pickWorkspaceRun(runs, workspaceId);
-  const visible = mode === "history" ? runs.find(run => run.id === historyId) ?? current : current;
-  const stageId = visible && selection?.runId === visible.id ? selection.stageId : visible?.currentStageId;
-  const hasActive = Boolean(current && isActiveRun(current));
+  const workspaceLayout = useWorkspaceLayout(props.workspaceId);
+  const target = factoryPanelRunId(workspaceLayout, props.tab.id);
+  return <FactoryPanelContent key={props.workspaceId + ":" + (target ? target + ":" + props.revision : "current")} {...props} target={target} />;
+}
 
-  if (!feed.snapshot && !feed.error) return <Loading />;
+function UrgentActions({ props, run, readOnly }: {
+  props: PluginWorkspacePanelProps;
+  run: FactoryRun;
+  readOnly: boolean;
+}) {
+  const { theme, layout, navigation } = props;
+  const stage = run.stages.find(item => item.id === run.currentStageId);
+  const failed = run.status === "failed" || stage?.status === "failed";
+  return <>
+    {run.pendingPermission && <FactoryErrorBoundary theme={theme} label="待授权" key={run.pendingPermission.permissionId}>
+      <FactoryPermissionCard theme={theme} layout={layout} navigation={navigation} run={run} readOnly={readOnly} />
+    </FactoryErrorBoundary>}
+    {failed && !run.pendingGate && <FactoryCard theme={theme} compact tone="danger">
+      <FactoryTag theme={theme} icon="AlertTriangle" tone="danger" label={stageTitle(run, run.currentStageId) + "失败"} />
+      <FactoryText theme={theme} selectable>{stage?.error || stage?.summary || "请查看阶段详情，处理失败原因。"}</FactoryText>
+    </FactoryCard>}
+    {run.pendingGate && <FactoryErrorBoundary theme={theme} label="待确认" key={run.pendingGate.id}>
+      <FactoryGateCard theme={theme} layout={layout} run={run} readOnly={readOnly} />
+    </FactoryErrorBoundary>}
+  </>;
+}
 
-  return (
-    <ScrollView style={{ flex: 1, backgroundColor: theme.colors.surface0 }}
-      contentContainerStyle={{ gap: 12, padding: layout.compact ? 12 : 20, maxWidth: 1100, width: "100%", alignSelf: "center" }}>
-      <View style={factoryStyles.row}>
-        <View style={{ flexGrow: 1 }}>
-          <FactoryText theme={theme} kind="title">软件工厂</FactoryText>
+function RunSummary({ props, run, readOnly, onStart }: {
+  props: PluginWorkspacePanelProps;
+  run: FactoryRun;
+  readOnly: boolean;
+  onStart?: () => void;
+}) {
+  const { theme, layout, navigation } = props;
+  const [expanded, setExpanded] = useState(false);
+  const openAgent = useOpenAgent(run.workspaceId, navigation);
+  const agentId = run.pendingPermission?.agentId ?? run.activeAgentId ??
+    run.stages.find(stage => stage.id === run.currentStageId)?.agentId ?? run.roleAgents[run.currentRole]?.agentId;
+  const [label, tone] = runStatusPresentation(run);
+  const result = !isActiveRun(run) && (run.deliveryReport || run.history.at(-1)?.detail);
+  return <FactoryCard theme={theme} compact={layout.compact}>
+    <View style={factoryStyles.row}>
+      <FactoryTag theme={theme} label={label} tone={tone} />
+      <FactoryText theme={theme} kind="title">{runTitle(run)}</FactoryText>
+    </View>
+    <View style={factoryStyles.row}>
+      <FactoryText theme={theme}>{stageTitle(run, run.currentStageId)} · {FACTORY_ROLE_LABELS[run.currentRole]}</FactoryText>
+      <StageElapsed theme={theme} run={run} id={run.currentStageId} />
+      {run.reworkCount > 0 && <FactoryTag theme={theme} label={`返工 ${run.reworkCount} / ${run.maxAutoRework}`} tone="warning" />}
+    </View>
+    {result && <FactoryText theme={theme} selectable lines={4}>{result}</FactoryText>}
+    <View style={factoryStyles.row}>
+      {onStart && <FactoryButton theme={theme} label="发起新任务" variant="primary" icon="Plus" onPress={onStart} />}
+      {agentId && <FactoryButton theme={theme} icon="MessageSquare" label="当前岗位对话" onPress={() => openAgent(agentId)} />}
+      <FactoryButton theme={theme} label={expanded ? "收起原始需求" : "原始需求"} icon={expanded ? "ChevronUp" : "ChevronDown"}
+        onPress={() => setExpanded(!expanded)} />
+      {run.issueNumber !== null && (run.issueUrl
+        ? <FactoryLink theme={theme} label={`Issue #${run.issueNumber}`} url={run.issueUrl} />
+        : <FactoryTag theme={theme} label={`Issue #${run.issueNumber}`} icon="FileText" tone="info" />)}
+      {run.prUrl && <FactoryLink theme={theme} label="打开 PR" url={run.prUrl} />}
+    </View>
+    {expanded && <FactoryText theme={theme} selectable>{run.requirement}</FactoryText>}
+    <FactoryRunControls theme={theme} run={run} readOnly={readOnly} />
+  </FactoryCard>;
+}
+
+const sections = ["进度与流程", "阶段详情", "团队岗位", "历史记录"] as const;
+type Section = typeof sections[number];
+
+function RunHistory({ theme, runs, onSelect }: {
+  theme: FactoryTheme;
+  runs: FactoryRun[];
+  onSelect(run: FactoryRun): void;
+}) {
+  return <FactoryCard theme={theme} compact>
+    {runs.map(run => {
+      const [label, tone] = runStatusPresentation(run);
+      return <Pressable accessibilityRole="button" key={run.id} onPress={() => onSelect(run)}
+        style={({ pressed }) => ({
+          paddingVertical: 6, borderBottomWidth: 1, borderColor: theme.colors.border,
+          backgroundColor: pressed ? theme.colors.surface2 : theme.colors.surface1, gap: 4,
+        })}>
+        <FactoryText theme={theme} lines={1}>{runTitle(run)}</FactoryText>
+        <View style={factoryStyles.row}>
+          <FactoryTag theme={theme} label={label} tone={tone} />
+          <FactoryText theme={theme} kind="small" tone="muted">{new Date(run.createdAt).toLocaleString()}</FactoryText>
         </View>
-        {runs.length > 0 && <FactoryButton theme={theme} label={mode === "history" ? "当前看板" : "历史记录"}
-          icon="History" onPress={() => setMode(mode === "history" ? "current" : "history")} />}
-        {mode !== "new" && current && <FactoryButton theme={theme} label="新建流水线" icon="Plus" onPress={() => setMode("new")} />}
+      </Pressable>;
+    })}
+  </FactoryCard>;
+}
+
+function FactoryPanelContent(props: PluginWorkspacePanelProps & { target: string | null }) {
+  const { workspaceId, theme, layout, target } = props;
+  const feed = useFactoryFeed();
+  const { snapshot } = feed;
+  const openAgent = useOpenAgent(workspaceId, props.navigation);
+  const settings = useSettings(factorySettings);
+  const [creating, setCreating] = useState(false);
+  const [historyId, setHistoryId] = useState(target);
+  const [section, setSection] = useState<Section>("进度与流程");
+  const [selection, setSelection] = useState<{ runId: string; stageId: FactoryStageId; current: FactoryStageId } | null>(null);
+  const runs = snapshot?.runs.filter(run => run.workspaceId === workspaceId).sort(newestRunsFirst) ?? [];
+  const current = pickWorkspaceRun(runs, workspaceId);
+  const visible = historyId ? runs.find(run => run.id === historyId) : current;
+  const hasActive = Boolean(current && isActiveRun(current));
+  const workers = snapshot?.unfinishedWorkers.filter(item => item.workspaceId === workspaceId) ?? [];
+  const readOnly = factoryReadOnly(feed);
+  const reason = hasActive ? "当前流水线结束后可新建任务" : workers.length ? "旧岗位结束后可新建任务" :
+    readOnly ? "只读期间无法启动任务" : null;
+  const form = !hasActive && (creating || (!current && !historyId));
+  const selected = visible && selection?.runId === visible.id ? selection : null;
+  const stageId = selected?.stageId ?? visible?.currentStageId;
+  const otherActive = hasActive && current !== visible ? current : null;
+
+  function showBoard(id: string | null = null) {
+    setCreating(false);
+    setHistoryId(id);
+    setSelection(null);
+    setSection("进度与流程");
+  }
+
+  return <ScrollView style={{ flex: 1, backgroundColor: theme.colors.surface0 }}
+    contentContainerStyle={{ gap: 12, padding: layout.compact ? 12 : 20, maxWidth: 1100, width: "100%", alignSelf: "center" }}>
+    <FactoryNotices theme={theme} feed={feed} />
+    {workers.map(worker => <FactoryCard theme={theme} compact tone="warning" key={worker.agentId}>
+      <FactoryTag theme={theme} icon="AlertTriangle" label="旧岗位仍在运行" tone="warning" />
+      <FactoryText theme={theme} lines={1}>{runs.find(item => item.id === worker.runId)?.title ?? worker.agentId}</FactoryText>
+      <FactoryButton theme={theme} label="打开旧会话" onPress={() => openAgent(worker.agentId)} />
+    </FactoryCard>)}
+    {snapshot && <>
+      {otherActive && <FactoryCard theme={theme} compact tone={runStatusPresentation(otherActive)[1]}>
+        <FactoryTag theme={theme} icon="Factory" label={"当前任务 · " + runStatusPresentation(otherActive)[0]}
+          tone={runStatusPresentation(otherActive)[1]} />
+        <FactoryButton theme={theme} label={"返回当前任务 · " + runTitle(otherActive)} onPress={() => showBoard()} />
+      </FactoryCard>}
+      {visible && !form && <FactoryErrorBoundary theme={theme} key={visible.id} label="待处理任务">
+        <UrgentActions props={props} run={visible} readOnly={readOnly || Boolean(otherActive)} />
+      </FactoryErrorBoundary>}
+      <View style={factoryStyles.row}>
+        <View style={{ flexGrow: 1 }}><FactoryText theme={theme} kind="title">软件工厂</FactoryText></View>
+        {((historyId && !otherActive) || (form && current)) && <FactoryButton theme={theme} label="返回看板" onPress={() => showBoard()} />}
+        {form && current && <FactoryButton theme={theme} label="历史记录" onPress={() => { showBoard(); setSection("历史记录"); }} />}
+        {!form && (reason || !visible) && <FactoryButton theme={theme} label="新建任务" icon="Plus"
+          disabled={Boolean(reason)} onPress={() => setCreating(true)} />}
+        {reason && <FactoryText theme={theme} kind="small" tone="muted">{reason}</FactoryText>}
       </View>
-      {feed.error && <FactoryText theme={theme} tone="danger">实时更新中断 · {feed.error}</FactoryText>}
-      {mode === "history" && (
-        <FactoryCard theme={theme} compact={layout.compact}>
-          <FactoryText theme={theme} kind="title">流水线记录</FactoryText>
-          {runs.map(run => <FactoryButton key={run.id} theme={theme} selected={run.id === visible?.id}
-            label={`${run.title} · ${runStatusPresentation(run.status)[0]} · ${new Date(run.createdAt).toLocaleString()}`}
-            onPress={() => setHistoryId(run.id)} />)}
-        </FactoryCard>
-      )}
-      {feed.snapshot && (mode === "new" || !visible || (mode === "current" && !hasActive)) && !feed.error && (
-        settings.status === "loading" ? <Loading /> :
-          <FactoryStartForm theme={theme} layout={layout} workspaceId={workspaceId}
-            settings={settings.status === "ready" ? settings.values : defaultSettings} hasActiveRun={hasActive}
-            onBack={mode === "new" && current ? () => setMode("current") : undefined}
-            onStarted={run => { setStarted(run); setMode("current"); setSelection(null); }} />
-      )}
-      {feed.snapshot && visible && stageId && mode !== "new" && (
-        <>
-          <FactoryCard theme={theme} compact={layout.compact}>
-            <FactoryText theme={theme} kind="title">{visible.title}</FactoryText>
-            <View style={factoryStyles.row}>
-              <FactoryTag theme={theme} label={runStatusPresentation(visible.status)[0]} tone={runStatusPresentation(visible.status)[1]} />
-              <FactoryTag theme={theme} label={FACTORY_STAGE_META[visible.currentStageId].title} tone="muted" />
-              <FactoryTag theme={theme} label={FACTORY_ROLE_LABELS[visible.currentRole]} tone={isActiveRun(visible) ? "info" : "muted"} />
-              <FactoryTag theme={theme} label={`返工 ${visible.reworkCount} / ${visible.maxAutoRework}`}
-                tone={visible.reworkCount ? "warning" : "muted"} />
-              {visible.issueNumber !== null && (visible.issueUrl
-                ? <FactoryButton theme={theme} icon="ExternalLink" label={`Issue #${visible.issueNumber}`}
-                    onPress={() => void openExternalUrl(visible.issueUrl!)} />
-                : <FactoryTag theme={theme} label={`Issue #${visible.issueNumber}`} icon="FileText" tone="info" />)}
-            </View>
-            <FactoryRunControls key={`${visible.id}:${visible.updatedAt}:${visible.history.length}`}
-              theme={theme} run={visible} readOnly={Boolean(feed.error)} />
-          </FactoryCard>
-          {visible.pendingPermission && <FactoryPermissionCard key={visible.pendingPermission.permissionId}
-            theme={theme} layout={layout} navigation={props.navigation} run={visible} readOnly={Boolean(feed.error)} />}
-          {visible.pendingGate && <FactoryGateCard key={visible.pendingGate.id} theme={theme} layout={layout}
-            run={visible} readOnly={Boolean(feed.error)} />}
-          <FactoryFlowchart theme={theme} layout={layout} run={visible} selected={stageId}
-            onSelect={next => setSelection({ runId: visible.id, stageId: next })} />
-          <FactoryStageDetail theme={theme} layout={layout} run={visible} selected={stageId} />
-          <FactoryRoster {...props} run={visible} snapshot={feed.snapshot} />
-        </>
-      )}
-    </ScrollView>
-  );
+      {form ? <FactoryStartForm theme={theme} layout={layout} workspaceId={workspaceId}
+        settings={settings.status === "ready" ? settings.values : defaultSettings} blocked={Boolean(reason)}
+        onStarted={() => showBoard()} /> : visible && stageId ? <>
+        <RunSummary key={visible.id} props={props} run={visible} readOnly={readOnly || Boolean(otherActive)}
+          onStart={reason ? undefined : () => setCreating(true)} />
+        <View style={factoryStyles.row}>
+          {sections.map(name => <FactoryButton key={name} theme={theme} label={name} selected={section === name}
+            onPress={() => {
+              if (name === "阶段详情" && !selected) {
+                setSelection({ runId: visible.id, stageId, current: visible.currentStageId });
+              }
+              setSection(name);
+            }} />)}
+        </View>
+        {selected && stageId !== visible.currentStageId && <FactoryButton theme={theme} variant="primary"
+          label={`${selected.current !== visible.currentStageId ? "已推进到" : "当前为"}${stageTitle(visible, visible.currentStageId)} · 回到当前阶段`}
+          onPress={() => {
+            setSelection({ runId: visible.id, stageId: visible.currentStageId, current: visible.currentStageId });
+            setSection("阶段详情");
+          }} />}
+        <FactoryErrorBoundary theme={theme} label={section} key={visible.id + section + (section === "阶段详情" ? stageId : "")}>
+          {section === "进度与流程" && <FactoryFlowchart theme={theme} layout={layout} run={visible} selected={stageId}
+            onSelect={next => {
+              setSelection({ runId: visible.id, stageId: next, current: visible.currentStageId });
+              setSection("阶段详情");
+            }} />}
+          {section === "阶段详情" && <FactoryStageDetail theme={theme} layout={layout} run={visible} selected={stageId} />}
+          {section === "团队岗位" && <FactoryRoster {...props} run={visible} snapshot={snapshot} />}
+          {section === "历史记录" && <RunHistory theme={theme} runs={runs} onSelect={run => showBoard(run.id)} />}
+        </FactoryErrorBoundary>
+      </> : <FactoryText theme={theme} tone="warning">该任务已不在当前快照中，请返回看板。</FactoryText>}
+    </>}
+  </ScrollView>;
 }

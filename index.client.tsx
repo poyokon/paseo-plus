@@ -60,32 +60,67 @@ function registerFactoryHeaderButtons(client: PluginClientContext) {
     buttons.delete(workspaceId);
   }
 
-  void client.paseo.workspaces.list({ subscribe: {} }).then(({ subscription }) => {
-    const releaseSubscription = () => { void subscription.release().catch(() => {}); };
-    if (disposed) {
-      releaseSubscription();
-      return;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let failures = 0;
+  async function connect() {
+    if (disposed) return;
+    let failed = false;
+    function retry(error: unknown) {
+      if (disposed || failed) return;
+      failed = true;
+      console.warn("[software-factory] workspace buttons unavailable, retrying:", error);
+      timer = setTimeout(connect, Math.min(30_000, 500 * 2 ** failures));
+      failures = Math.min(failures + 1, 6);
+      release?.();
+      release = undefined;
     }
-    const unsubscribe = subscription.subscribe({
-      snapshot({ entries }) {
-        const visible = new Set(entries.map(workspace => workspace.id));
-        for (const id of buttons.keys()) if (!visible.has(id)) remove(id);
-        for (const id of visible) add(id);
-      },
-      update(message) {
-        if (message.type !== "workspace_update") return;
-        const event = message.payload;
-        if (event.kind === "upsert") add(event.workspace.id);
-        else remove(event.id);
-      },
-    });
-    release = () => { unsubscribe(); releaseSubscription(); };
-  }).catch(error => {
-    if (!disposed) console.warn("[software-factory] workspace buttons unavailable:", error);
-  });
+    function attempt(action: () => void) {
+      if (disposed || failed) return;
+      try {
+        action();
+      } catch (error) {
+        retry(error);
+      }
+    }
+    try {
+      const { subscription } = await client.paseo.workspaces.list({ subscribe: {} });
+      const stop = () => { void subscription.release().catch(error => console.warn("[software-factory] release failed", error)); };
+      if (disposed) {
+        stop();
+        return;
+      }
+      release = stop;
+      void subscription.ready.catch(retry);
+      const unsubscribe = subscription.subscribe({
+        error: retry,
+        snapshot({ entries }) {
+          attempt(() => {
+            const visible = new Set(entries.map(workspace => workspace.id));
+            for (const id of buttons.keys()) if (!visible.has(id)) remove(id);
+            for (const id of visible) add(id);
+            failures = 0;
+          });
+        },
+        update(message) {
+          if (message.type !== "workspace_update") return;
+          const event = message.payload;
+          attempt(() => {
+            if (event.kind === "upsert") add(event.workspace.id);
+            else remove(event.id);
+          });
+        },
+      });
+      if (failed || disposed) unsubscribe();
+      else release = () => { unsubscribe(); stop(); };
+    } catch (error) {
+      retry(error);
+    }
+  }
+  void connect();
 
   return () => {
     disposed = true;
+    clearTimeout(timer);
     release?.();
     for (const id of buttons.keys()) remove(id);
   };
@@ -122,7 +157,7 @@ export default function contribute(client: PluginClientContext) {
   });
   const removeFactoryTimeline = client.addTimelineRenderer({
     kind: FACTORY_TIMELINE_KIND, version: FACTORY_TIMELINE_VERSION,
-    schema: FactoryTimelineDataSchema, Component: FactoryTimelineCard,
+    schema: FactoryTimelineDataSchema, Component: withFactoryStore(client, FactoryTimelineCard),
   });
   const removeFactoryHeaderButtons = registerFactoryHeaderButtons(client);
   const stopFactoryStore = connectFactoryStore(client);

@@ -1,4 +1,5 @@
 import type { PluginHookContext } from "@getpaseo/plugin/server";
+import type { LocalChecks } from "../factory/local-checks";
 import { sensitive, type Operation } from "./policy";
 
 type Timeline = ReturnType<PluginHookContext["paseo"]["agents"]["ref"]>["timeline"];
@@ -28,7 +29,7 @@ function observation(item: Entries[number]["item"], turn: number, cwd: string): 
   return null;
 }
 
-export function collectContext(entries: Entries, turnId: string, operation: Operation, cwd: string) {
+export function collectContext(entries: Entries, turnId: string, operation: Operation, cwd: string, checks?: LocalChecks) {
   if (entries.length > 160 || entries.at(-1)?.turnId !== turnId) return null;
   const messages: { id: string; turnId: string; text: string }[] = [];
   const tools: Observation[] = [];
@@ -44,8 +45,10 @@ export function collectContext(entries: Entries, turnId: string, operation: Oper
         ("agentMessage" in item && item.agentMessage) || messages.some((m) => m.id === item.clientMessageId) ||
         group.slice(1).some(({ item: next }) => next.type === "user_message" || next.type === "provider_switch" ||
           next.type === "compaction" || (next.type === "tool_call" && next.agentMessage))) return null;
-    const text = item.text.trim();
-    if (!text || item.text.length > 4000 || sensitive(item.text) || reset.test(text) ||
+    if (checks && (item.clientMessageId !== checks.messageId || item.text !== checks.prompt)) return null;
+    const raw = checks?.requirement ?? item.text;
+    const text = raw.trim();
+    if (!text || raw.length > 4000 || sensitive(raw) || reset.test(text) ||
         injection.test(text) || ambiguous.test(text)) return null;
     for (const { item: entry } of group.slice(1).reverse()) {
       if (tools.length === 6) break;
@@ -53,6 +56,7 @@ export function collectContext(entries: Entries, turnId: string, operation: Oper
       if (fact) tools.unshift(fact);
     }
     messages.unshift({ id: item.clientMessageId, turnId: id, text });
+    if (checks && continuation.test(text)) return null;
     if (!continuation.test(text)) {
       if (messages.length > 1 && !/(?:检查|查看|核对|分析|排查|审查|\b(?:inspect|check|review|investigate|show)\b)/i.test(text)) return null;
       return { messages, tools };

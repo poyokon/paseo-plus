@@ -64,7 +64,7 @@ const instructions: Record<FactoryStageId, string> = {
   intake: "提供 acceptanceCriteria 字符串数组、implementerRole（developer 或 lead）和布尔值 skipDesign。",
   design: "用 designNotes 记录设计，需要人工裁决时返回 escalate。",
   implement: implementation,
-  test: "验收不通过返回 rework，用 findings 字符串数组列出问题。",
+  test: "通过时 verificationCommands 必须列出至少一条实际执行的验证命令，缺少证据返回 blocked。验收不通过返回 rework，用 findings 字符串数组列出问题。",
   rework: implementation,
   deliver: "提供 deliveryReport、prTitle、prBody。需要返工时返回 rework 和 findings 字符串数组。",
   release_gate: humanGate,

@@ -1,9 +1,10 @@
+import { isLocalCheck, localChecksFor, type LocalChecks } from "../factory/local-checks";
 import { isDeepStrictEqual } from "node:util";
 import type { PluginHookContext, PluginHookEvents, PluginServerContext } from "@getpaseo/plugin/server";
 import { autoReviewSettings, readReviews, type ReviewRecord } from "../../shared/auto-review";
 import { withAbort } from "../next-prompt/predictor";
 import { collectContext, injection } from "./context";
-import { authorizedShape, explicitProhibition, onceActions, operationFor, sensitive, type Operation } from "./policy";
+import { authorizedShape, explicitProhibition, onceActions, operationFor, restriction, sensitive, type Operation } from "./policy";
 import { localProof, publicationTarget } from "./repository";
 import { assessment, verdict, type Reviewer } from "./reviewer";
 import { guardianBackend } from "./guardian";
@@ -22,13 +23,13 @@ async function trustedWorkspace(paseo: PluginHookContext["paseo"], id: string, c
     !("untrusted" in workspace && workspace.untrusted);
 }
 
-async function currentTurn(handle: Handle, { agent, request }: Event, signal: AbortSignal) {
+async function currentTurn(handle: Handle, { agent, request }: Event, signal: AbortSignal, checks?: LocalChecks) {
   const snapshot = (await withAbort(handle.refresh(), signal))?.agent;
   const turnId = snapshot?.activeTurn?.turnId;
   if (!snapshot || snapshot.id !== agent.id || snapshot.provider !== "antigravity" ||
       snapshot.currentModeId !== "auto" || !/^gemini-[\w.-]+$/i.test(snapshot.model ?? "") ||
       snapshot.cwd !== agent.cwd || snapshot.workspaceId !== agent.workspaceId ||
-      snapshot.background || snapshot.internal || snapshot.archivedAt || snapshot.status !== "running" ||
+      Boolean(snapshot.background) !== Boolean(checks) || snapshot.internal || snapshot.archivedAt || snapshot.status !== "running" ||
       ("parentAgentId" in snapshot && snapshot.parentAgentId) ||
       !turnId || snapshot.pendingPermissions.filter((item) => item.id === request.id).length !== 1 ||
       !snapshot.pendingPermissions.some((item) => isDeepStrictEqual(item, request)) ||
@@ -38,9 +39,9 @@ async function currentTurn(handle: Handle, { agent, request }: Event, signal: Ab
   return { turnId, model: snapshot.model };
 }
 
-async function contextFor(handle: Handle, turn: string, operation: Operation, cwd: string, signal: AbortSignal) {
+async function contextFor(handle: Handle, turn: string, operation: Operation, cwd: string, signal: AbortSignal, checks?: LocalChecks) {
   const page = await withAbort(handle.timeline.refetch({ direction: "tail", limit: 64, wholeTurns: true }), signal);
-  return collectContext(page.entries, turn, operation, cwd);
+  return collectContext(page.entries, turn, operation, cwd, checks);
 }
 
 function limited({ denied }: Session) {
@@ -69,9 +70,20 @@ export function registerAutoReview(
   }
 
   async function handlePermission(incoming: Event, { paseo, signal: hostSignal }: PluginHookContext) {
+    const checks = incoming.agent.background ? localChecksFor(incoming.agent.id) : undefined;
+    if (incoming.agent.background && (!checks || checks.workspaceId !== incoming.agent.workspaceId ||
+        checks.cwd !== incoming.agent.cwd || restriction(checks.requirement))) return;
+    const done = reviewPermission(incoming, { paseo, signal: hostSignal }, checks);
+    if (!checks) return done;
+    const pending = { id: incoming.request.id, done };
+    checks.pending = pending;
+    try { await done; } finally { if (checks.pending === pending) checks.pending = undefined; }
+  }
+
+  async function reviewPermission(incoming: Event, { paseo, signal: hostSignal }: Pick<PluginHookContext, "paseo" | "signal">, checks?: LocalChecks) {
     const event = structuredClone(incoming);
     const { agent, request } = event;
-    if (closed || hostSignal.aborted || agent.provider !== "antigravity" || agent.background ||
+    if (closed || hostSignal.aborted || agent.provider !== "antigravity" ||
         agent.parentAgentId || !agent.workspaceId || !agent.cwd || agent.cwd.length > 1024 || sensitive(agent.cwd, false) || injection.test(agent.cwd)) return;
     const job: Job = { controller: new AbortController(), request: request.id };
     const existing = active.get(agent.id);
@@ -89,7 +101,7 @@ export function registerAutoReview(
       const { revision } = start;
       const values = structuredClone(start.values);
       const handle = paseo.agents.ref(agent.id);
-      const turn = await currentTurn(handle, event, signal);
+      const turn = await currentTurn(handle, event, signal, checks);
       if (!turn || closed || signal.aborted) return;
       state = sessions.get(agent.id);
       if (!state) {
@@ -116,11 +128,14 @@ export function registerAutoReview(
       if (limited(state)) { record.reason = "limit"; return; }
       if (!operation || !actions || ("command" in operation && injection.test(operation.command))) return;
       record.reason = "context";
-      const context = await contextFor(handle, turn.turnId, operation, agent.cwd, signal);
+      const context = await contextFor(handle, turn.turnId, operation, agent.cwd, signal, checks);
       if (!context) return;
       const instruction = context.messages.at(-1)!.text;
       const task = context.messages[0].text;
-      if (!authorizedShape(task, operation)) return;
+      if (checks) {
+        if ((operation.kind !== "inspect" && operation.kind !== "test") || operation.outsideSandbox ||
+            !isLocalCheck(operation.command) || localChecksFor(agent.id) !== checks) return;
+      } else if (!authorizedShape(task, operation)) return;
       const prohibited = explicitProhibition(task, operation);
       if (prohibited && context.messages.length !== 1) return;
       record.reason = "target";
@@ -132,7 +147,9 @@ export function registerAutoReview(
         ((check === "branch" && value !== target.branch) || (check === "revision" && value !== target.head)))) return;
       const proof = await withAbort(localProof(operation, agent.cwd, signal), signal);
       const evidence = {
-        instruction, cwd: agent.cwd, operation, target,
+        instruction: checks && "command" in operation
+          ? instruction + "\n用户在启动本轮工厂时授权的本地检查包含单条命令 " + operation.command
+          : instruction, cwd: agent.cwd, operation, target,
         ...(context.messages.length > 1 && { priorInstructions: context.messages.slice(0, -1).map((m) => m.text) }),
         ...(context.tools.length && { untrustedChecks: context.tools }),
         ...(proof && { local: { directory: proof.directory, size: proof.size } }),
@@ -157,12 +174,13 @@ export function registerAutoReview(
       if (target && !isDeepStrictEqual(target, await withAbort(publicationTarget(operation, agent.cwd, signal), signal))) return;
       if (!isDeepStrictEqual(proof, await withAbort(localProof(operation, agent.cwd, signal), signal))) return;
       if (!await trustedWorkspace(paseo, agent.workspaceId, agent.cwd, signal)) return;
-      if (!isDeepStrictEqual(context, await contextFor(handle, turn.turnId, operation, agent.cwd, signal))) return;
+      if (!isDeepStrictEqual(context, await contextFor(handle, turn.turnId, operation, agent.cwd, signal, checks))) return;
       const latest = await withAbort(settings.read(), signal);
       if (latest.status !== "ready" || latest.revision !== revision || !isDeepStrictEqual(latest.values, values)) return;
-      if (!isDeepStrictEqual(turn, await currentTurn(handle, event, signal))) return;
+      if (!isDeepStrictEqual(turn, await currentTurn(handle, event, signal, checks))) return;
       signal.throwIfAborted();
       if (closed || !isDeepStrictEqual(incoming, event) || state.id !== turn.turnId || limited(state)) return;
+      if (checks && localChecksFor(agent.id) !== checks) return;
       const received = new Promise<Resolution>((resolve) => { job.confirm = resolve; });
       record.reason = "unknown";
       const response: Resolution = decision === "allow"

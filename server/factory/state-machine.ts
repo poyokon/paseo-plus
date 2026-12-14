@@ -1,4 +1,5 @@
 import {
+  canRejectRework,
   FACTORY_STAGE_IDS,
   FACTORY_STAGE_META,
   FACTORY_TEMPLATES,
@@ -32,6 +33,8 @@ export type RunIssueBinding = {
 };
 
 export type IssueConfirmRequest = {
+  host: string;
+  slug: string;
   platform: FactoryIssuePlatform;
   visibility: FactoryRepoVisibility;
   title: string;
@@ -79,7 +82,7 @@ function log(run: FactoryRun, event: string, detail: string) {
 function draft(run: FactoryRun, nowIso: string, runId = run.id): FactoryRun {
   if (runId !== run.id) throw new Error("Run ID mismatch");
   if (run.status === "completed" || run.status === "canceled") throw new Error("Run has ended");
-  return { ...structuredClone(run), updatedAt: nowIso };
+  return { ...structuredClone(run), revision: run.revision + 1, updatedAt: nowIso };
 }
 
 function runningStage(run: FactoryRun, id: FactoryStageId): AutomaticStage {
@@ -167,11 +170,15 @@ export function createFactoryRun(input: CreateFactoryRunInput, nowIso: string): 
   if (!template) throw new Error("Unknown factory template");
   const run: FactoryRun = {
     id: input.id,
+    revision: 1,
+    skippedCoreStages: [],
     workspaceId: request.workspaceId,
     workspaceName: input.workspaceName,
     projectName: input.projectName,
     cwd: input.cwd,
-    title: request.title?.trim() || request.requirement.split("\n")[0],
+    factoryName: request.factoryName || (input.workspaceName || input.projectName) + " · " + input.id.slice(0, 6),
+    reviewLocalChecks: request.reviewLocalChecks ?? false,
+    title: request.title?.trim() || request.requirement.trim().split("\n")[0],
     requirement: request.requirement,
     templateId,
     gatePolicy: request.gatePolicy ?? defaults.defaultGatePolicy,
@@ -234,13 +241,25 @@ function requestIssueConfirmation(run: FactoryRun, request: IssueConfirmRequest,
   run.issueRepoVisibility = request.visibility;
   run.issueDraftTitle = request.title;
   run.issueDraftBody = request.body;
-  return waitForGate(
+  waitForGate(
     run,
     "issue_confirm",
     target,
     request.visibility === "public" ? "确认在公开仓库创建 Issue" : "确认创建关联 Issue",
     request.summary,
   );
+  run.pendingGate!.issueTarget = {
+    host: request.host, slug: request.slug, issuePlatform: request.platform,
+    repoVisibility: request.visibility, title: request.title, body: request.body,
+  };
+  return run;
+}
+
+export function refreshIssueConfirmation(run: FactoryRun, request: IssueConfirmRequest | null, nowIso: string) {
+  const next = draft(run, nowIso);
+  const target = next.skipDesign ? "implement" : "design";
+  if (request) return requestIssueConfirmation(next, request, target);
+  return waitForGate(next, "issue_confirm", target, "建单目标不可用", "请恢复远端后重新确认，或跳过建单。");
 }
 
 export function bindStageAgent(run: FactoryRun, stageId: FactoryStageId, info: StageAgentInfo, nowIso: string): FactoryRun {
@@ -312,11 +331,17 @@ function finishStage(run: FactoryRun, id: AutomaticStage, summary: string, issue
       return mandatoryGate(run, "close_gate", summary);
     case "closing": {
       const record = selectStage(run, "completed");
-      record.status = "passed";
+      if (run.skippedCoreStages.length) {
+        record.title = "已完成（跳过关键阶段）";
+        record.summary = "已跳过：" + run.skippedCoreStages.map(item => FACTORY_STAGE_META[item].title).join("、");
+        record.status = "skipped";
+      } else {
+        record.status = "passed";
+      }
       record.startedAt = record.finishedAt = run.completedAt = run.updatedAt;
       record.attempt++;
       run.status = "completed";
-      log(run, "completed", summary);
+      log(run, "completed", record.summary ?? summary);
       return run;
     }
   }
@@ -337,6 +362,13 @@ export function applyStageResult(
   setRoleStatus(next, getStageOwnerRole(next, id), "idle");
   const record = stage(next);
   const { decision, summary } = verdict;
+  if (id === "test" && decision === "pass" && !verdict.verificationCommands?.some(command => command.trim())) {
+    record.status = "waiting_gate";
+    record.summary = "缺少本轮验证命令，请人工核验并重试测试";
+    record.finishedAt = nowIso;
+    log(next, "blocked", record.summary);
+    return waitForGate(next, "manual_intervention", id, "测试证据不足", record.summary);
+  }
   log(next, decision, summary);
   record.summary = summary;
   record.finishedAt = nowIso;
@@ -417,7 +449,7 @@ export function applyGateDecision(run: FactoryRun, input: FactoryResolveGateInpu
   const record = stage(next);
   const note = input.note?.trim() || gate.summary;
   if (input.action === "cancel") return cancel(next, note);
-  log(next, input.action, note);
+  log(next, gate.kind === "issue_confirm" ? "issue_" + input.action : input.action, note);
   if (gate.kind === "issue_confirm") {
     if (input.action !== "approve" && input.action !== "skip") {
       throw new Error("Only approve or skip can resolve issue confirmation");
@@ -438,7 +470,10 @@ export function applyGateDecision(run: FactoryRun, input: FactoryResolveGateInpu
     record.summary = note;
     record.findings = [note, ...record.findings];
     if (gate.kind === "rework_escalation") {
-      return waitForGate(next, gate.kind, "rework", gate.title, note);
+      throw new Error("返工已超限，请批准继续一次或终止流水线");
+    }
+    if (!canRejectRework(gate)) {
+      throw new Error("需求或设计阶段不可打回返工，请确认、重试或终止流水线");
     }
     return requestRework(next, note);
   }
@@ -470,6 +505,10 @@ export function applyGateDecision(run: FactoryRun, input: FactoryResolveGateInpu
 }
 
 export function applyControlAction(run: FactoryRun, input: FactoryControlRunInput, nowIso: string): FactoryRun {
+  if ((input.expectedStageId !== undefined && input.expectedStageId !== run.currentStageId) ||
+      (input.expectedRevision !== undefined && input.expectedRevision !== run.revision)) {
+    throw new Error(`阶段已更新，当前 ${run.currentStageId} / ${run.status}，版本 ${run.revision}，请刷新后重试`);
+  }
   const next = draft(run, nowIso, input.runId);
   const note = input.note?.trim() || input.action;
   if (input.action === "cancel") return cancel(next, note);
@@ -494,6 +533,10 @@ export function applyControlAction(run: FactoryRun, input: FactoryControlRunInpu
       return start(next, id, stage(next).findings);
     case "skip_stage": {
       if (input.stageId !== id || input.version !== run.history.length) throw new Error("阶段已更新，请刷新后重试");
+      if (id === "closing") throw new Error("必须完成合并收尾，禁止跳过");
+      if ((id === "implement" || id === "test") && !next.skippedCoreStages.includes(id)) {
+        next.skippedCoreStages.push(id);
+      }
       if (id === "review") throw new Error("合并前必须完成评审");
       next.pendingPermission = null;
       setRoleStatus(next, next.currentRole, "idle");

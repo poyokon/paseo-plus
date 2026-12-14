@@ -1,16 +1,17 @@
-import { useSettings, useWorkspaceLayout, type PluginSurfaceProps } from "@getpaseo/plugin/client";
-import { Icon, useToast } from "@getpaseo/plugin/client/ui";
+import { useSettings, type PluginSurfaceProps } from "@getpaseo/plugin/client";
+import { Icon } from "@getpaseo/plugin/client/ui";
 import { useCallback, useState } from "react";
 import { AccessibilityInfo, Animated, View } from "react-native";
-import { FACTORY_STAGE_META, factorySettings, type FactoryOverviewSnapshot, type FactoryRun } from "../../shared/factory";
-import { FactoryButton, FactoryCard, factoryStyles, FactoryTag, FactoryText, toneColor } from "./flowchart";
-import { buildRosterCards, runStatusPresentation, type FactoryTone } from "./model";
+import { factorySettings, type FactoryOverviewSnapshot, type FactoryRun } from "../../shared/factory";
+import { FactoryButton, FactoryCard, factoryStyles, FactoryTag, FactoryText, toneColor, useOpenAgent } from "./ui";
+import { useFactoryClock } from "./store";
+import { buildRosterCards, stageTitle, runStatusPresentation, type FactoryTone } from "./model";
 
 const AGENT_STATUS: Record<string, [string, FactoryTone]> = {
   initializing: ["启动中", "info"],
   starting: ["启动中", "info"],
   running: ["运行中", "info"],
-  permission: ["等待权限", "warning"],
+  permission: ["等待授权", "warning"],
   idle: ["空闲", "muted"],
   error: ["出错", "danger"],
   failed: ["失败", "danger"],
@@ -53,35 +54,29 @@ export function FactoryRoster({ theme, layout, navigation, run, snapshot }: Pick
   run: FactoryRun;
   snapshot: FactoryOverviewSnapshot;
 }) {
-  const workspaceLayout = useWorkspaceLayout(run.workspaceId);
+  const openAgent = useOpenAgent(run.workspaceId, navigation);
   const settings = useSettings(factorySettings);
-  const toast = useToast();
+  const [expanded, setExpanded] = useState(false);
+  const now = useFactoryClock(run.status === "running");
   const cards = buildRosterCards(run, snapshot.profiles,
-    settings.status === "ready" ? settings.values.roleProfileIds : {}, Date.now(), snapshot.roleBindings);
-
-  function openAgent(agentId: string) {
-    try {
-      workspaceLayout.open({ panelId: "paseo/agent", params: { agentId } }, { placement: { type: "beside" } });
-    } catch {
-      if (navigation) navigation.openAgent({ agentId });
-      else toast.error("无法打开岗位对话");
-    }
-  }
+    settings.status === "ready" ? settings.values.roleProfileIds : {}, now, snapshot.roleBindings);
+  const active = cards.filter(card => card.current || card.stageId || card.agentId)
+    .sort((a, b) => Number(b.current) - Number(a.current));
+  const idle = cards.filter(card => !active.includes(card));
+  const visible = expanded ? [...active, ...idle] : active;
 
   return (
     <FactoryCard theme={theme} compact={layout.compact}>
-      <FactoryText theme={theme} kind="title">团队角色墙</FactoryText>
+      <FactoryText theme={theme} kind="title">团队岗位</FactoryText>
       <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "stretch", gap: 8 }}>
-        {cards.map(card => {
+        {visible.map(card => {
           const agentId = card.agentId;
           const [label, tone] = card.current
-            ? run.pendingPermission
-              ? ["等待权限", "warning"] as const
-              : run.status === "running" ? ["处理中", "info"] as const : runStatusPresentation(run.status)
+            ? runStatusPresentation(run)
             : card.status ? AGENT_STATUS[card.status] ?? [card.status, "muted"] as const : ["待分派", "muted"] as const;
           return (
             <View key={card.role} style={{
-              flexBasis: layout.compact ? 126 : 170, flexGrow: 1, maxWidth: layout.compact ? undefined : 270,
+              flexBasis: layout.compact ? "100%" : 208, flexGrow: 1, flexShrink: 1, maxWidth: "100%", minWidth: 0,
               gap: 7, padding: 10, borderRadius: 9, borderWidth: card.current ? 2 : 1,
               borderColor: card.current ? toneColor(theme, tone) : theme.colors.border,
               backgroundColor: card.current ? theme.colors.surface2 : theme.colors.surface0,
@@ -92,20 +87,22 @@ export function FactoryRoster({ theme, layout, navigation, run, snapshot }: Pick
                 {card.current && run.status !== "paused" && <RolePulse color={toneColor(theme, tone)} native={layout.platform !== "web"} />}
                 <FactoryTag theme={theme} label={label} tone={tone} />
               </View>
-              {settings.status === "ready" && <FactoryText theme={theme} kind="small" tone="muted">绑定 · {card.binding}</FactoryText>}
-              {card.profileName && card.profileName !== card.binding &&
-                <FactoryText theme={theme} kind="small">{card.profileName}</FactoryText>}
-              {card.model && <FactoryText theme={theme} kind="small" selectable>
+              <FactoryText theme={theme} kind="small" lines={1} tone="muted">
+                岗位预设 · {card.profileName ?? card.binding}
+              </FactoryText>
+              {card.model && <FactoryText theme={theme} kind="small" lines={2} selectable>
                 {card.provider ? `${card.provider} / ` : ""}{card.model}
               </FactoryText>}
               {card.stageId && <FactoryText theme={theme} kind="small" tone="muted">
-                {FACTORY_STAGE_META[card.stageId].title}{card.elapsed === "—" ? "" : ` · ${card.elapsed}`}
+                {stageTitle(run, card.stageId)}{card.elapsed === "—" ? "" : ` · ${card.elapsed}`}
               </FactoryText>}
               {agentId && <FactoryButton theme={theme} label="查看对话" icon="MessagesSquare" onPress={() => openAgent(agentId)} />}
             </View>
           );
         })}
       </View>
+      {idle.length > 0 && <FactoryButton theme={theme} label={expanded ? "收起待命岗位" : `展开待命岗位（${idle.length}）`}
+        onPress={() => setExpanded(!expanded)} />}
     </FactoryCard>
   );
 }

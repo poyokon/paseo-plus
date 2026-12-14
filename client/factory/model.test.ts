@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
 import test from "node:test";
-import type { FactoryGate, FactoryProfileInfo, FactoryRun } from "../../shared/factory";
+import type { FactoryOverviewSnapshot, FactoryGate, FactoryProfileInfo, FactoryRun, FactorySettings } from "../../shared/factory";
 
 const sourceDir = new URL("../../", import.meta.url).href;
 const loader = registerHooks({
@@ -14,10 +14,15 @@ const loader = registerHooks({
   },
 });
 
-const { FACTORY_STAGE_IDS, FACTORY_STAGE_META, FactoryRunSchema } = await import("../../shared/factory");
+const { FACTORY_STAGE_IDS, FACTORY_STAGE_META, FactoryRunSchema, FactorySettingsSchema, canRejectRework } = await import("../../shared/factory");
 const {
-  FLOW_MAIN_STAGES, buildFlowView, buildRosterCards, formatElapsed, pickWorkspaceRun, summarizeWorkspaceBadge,
+  showStartedFactory, FLOW_MAIN_STAGES, buildFlowView, buildRosterCards, formatElapsed, pickWorkspaceRun, summarizeWorkspaceBadge,
+  buildFlowGrid, deriveRunStatus, deriveStageStatus, needsUserAttention, runStatusPresentation, factoryPlatformName, gateDecision, stageTitle, safeFactoryUrl, runTitle,
 } = await import("./model");
+const {
+  createFactoryStore, openFactoryPanel, factoryPanelRunId, createFactoryClock, createFactoryDrafts,
+  createSettingsQueue, patchFactorySettings,
+} = await import("./store");
 loader.deregister();
 
 const startedAt = "2026-01-01T00:00:00.000Z";
@@ -78,6 +83,47 @@ test("main flow shows skipped design, ready connections, active work and mandato
   assert.equal(buildFlowView(run).nodes.find(node => node.id === "release_gate")?.status, "waiting_gate");
 });
 
+test("the main flow fits its measured width with consistent columns and stage order", () => {
+  const flow = buildFlowView(factoryRun());
+  const cases = [
+    { width: 1060, compact: false, rowSizes: [5, 5] },
+    { width: 806, compact: false, rowSizes: [5, 5] },
+    { width: 799, compact: false, rowSizes: [4, 4, 2] },
+    { width: 500, compact: false, rowSizes: [3, 3, 3, 1] },
+    { width: 499, compact: false, rowSizes: [2, 2, 2, 2, 2] },
+    { width: 806, compact: true, rowSizes: [2, 2, 2, 2, 2] },
+    { width: 308, compact: true, rowSizes: [2, 2, 2, 2, 2] },
+    { width: 307, compact: true, rowSizes: Array(10).fill(1) },
+    { width: 0, compact: false, rowSizes: Array(10).fill(1) },
+  ];
+
+  for (const { width, compact, rowSizes } of cases) {
+    const { columns, rows, tileWidth, connectorWidth } = buildFlowGrid(flow, width, compact);
+    assert.equal(columns, rowSizes[0]);
+    assert.deepEqual(rows.map(row => row.items.length), rowSizes);
+    const items = rows.flatMap(row => row.items);
+    assert.deepEqual(items.map(item => item.node.id), FLOW_MAIN_STAGES);
+    assert.deepEqual(items.map(item => item.index), FLOW_MAIN_STAGES.map((_, index) => index));
+    assert.equal(tileWidth, width ? (width - (columns - 1) * connectorWidth) / columns : undefined);
+  }
+});
+
+test("row breaks keep every connection and its original tone", () => {
+  const flow = buildFlowView(factoryRun({ currentStageId: "release_gate", pendingGate: gate }));
+  for (const width of [880, 740, 500, 360, 280]) {
+    const { rows } = buildFlowGrid(flow, width, false);
+    const connections = rows.flatMap(row => [
+      ...row.items.slice(0, -1).map(item => item.connector),
+      row.nextRowConnector,
+    ]);
+    assert.deepEqual(connections.slice(0, -1), flow.connections);
+    assert.equal(connections.at(-1), undefined);
+    assert.ok(rows.every(row => row.items.at(-1)?.connector === undefined));
+  }
+  const [firstRow] = buildFlowGrid(flow, 880, false).rows;
+  assert.deepEqual(firstRow.nextRowConnector, { from: "deliver", to: "release_gate", tone: "warning" });
+});
+
 test("test and review rework loops keep their evidence after stage records are replaced", () => {
   const run = factoryRun({ currentStageId: "rework", currentRole: "developer", reworkCount: 1 });
   const [testStage, reworkStage, reviewStage] = [run.stages[3], run.stages[4], run.stages[7]];
@@ -88,7 +134,7 @@ test("test and review rework loops keep their evidence after stage records are r
   });
   let flow = buildFlowView(run);
   assert.equal(flow.rework.round, "1 / 3");
-  assert.equal(flow.rework.status, "running");
+  assert.equal(flow.rework.status, "rework");
   assert.deepEqual(flow.rework.loops.map(loop => [loop.active, loop.used, loop.to]), [[true, true, "test"], [false, false, "test"]]);
 
   reviewStage.status = "rework";
@@ -137,7 +183,7 @@ test("roster shows seven ordered roles and distinguishes automatic and manual bi
 
 test("workspace badge prioritizes pending gates and handles rework, running and terminal states", () => {
   assert.deepEqual(summarizeWorkspaceBadge(factoryRun({ status: "waiting_gate", pendingGate: gate })), {
-    label: "工厂 · 待审门禁", tone: "warning", icon: "ShieldCheck",
+    label: "工厂 · 待确认", tone: "warning", icon: "ShieldCheck",
   });
   assert.deepEqual(summarizeWorkspaceBadge(factoryRun({ currentStageId: "rework", reworkCount: 2 })), {
     label: "工厂 · 返工 2/3", tone: "warning", icon: "RotateCcw",
@@ -145,4 +191,321 @@ test("workspace badge prioritizes pending gates and handles rework, running and 
   assert.equal(summarizeWorkspaceBadge(factoryRun())?.label, "工厂 · 需求入场");
   assert.equal(summarizeWorkspaceBadge(factoryRun({ status: "completed" })), null);
   assert.equal(summarizeWorkspaceBadge(null), null);
+});
+
+test("the board replaces only its focused, unmodified factory launcher", () => {
+  for (const scenario of ["own", "other", "modified", "unfocused", "file"]) {
+    const actions: string[] = [];
+    const layout = {
+      get: () => ({
+        focusedTabId: scenario === "unfocused" ? "another" : "launcher",
+        tabs: [{ id: "launcher", panelId: scenario === "file" ? "paseo/file" : "paseo/agent",
+          params: { agentId: scenario === "other" ? "other" : "provider" }, modified: scenario === "modified" }],
+      }),
+      open: ({ panelId }: { panelId: string }) => { actions.push(panelId); return { tabId: "board" }; },
+      close: (id: string) => actions.push(id),
+    };
+    showStartedFactory(layout as unknown as Parameters<typeof showStartedFactory>[0], "provider");
+    assert.deepEqual(actions, scenario === "own" ? ["software-factory", "launcher"] : ["software-factory"]);
+  }
+});
+
+test("all surfaces prioritize permissions, gates, pause and failure over rework and distinguish skipped completion", () => {
+  const run = factoryRun({
+    currentStageId: "rework", status: "paused", pendingGate: gate,
+    pendingPermission: {
+      agentId: "agent", permissionId: "perm", role: "supervisor", name: "task", title: "allow", description: null,
+    },
+  });
+  assert.equal(deriveRunStatus(run), "permission");
+  assert.equal(deriveStageStatus(run, "rework"), "permission");
+  assert.equal(buildRosterCards(run, [], {})[0].status, "permission");
+  assert.equal(buildFlowView(run).rework.status, "permission");
+  assert.ok(needsUserAttention(run));
+  assert.match(summarizeWorkspaceBadge(run)!.label, /授权/);
+  run.pendingPermission = null;
+  assert.equal(deriveRunStatus(run), "waiting_gate");
+  run.pendingGate = null;
+  assert.equal(deriveRunStatus(run), "paused");
+  run.status = "failed";
+  assert.equal(deriveRunStatus(run), "failed");
+  run.status = "running";
+  assert.equal(deriveRunStatus(run), "rework");
+  assert.equal(needsUserAttention(run), false);
+  run.status = "completed";
+  run.currentStageId = "completed";
+  run.skippedCoreStages = ["test"];
+  assert.equal(runStatusPresentation(run)[1], "warning");
+  assert.equal(deriveStageStatus(run, "completed"), "completed_with_skips");
+  assert.equal(FACTORY_STAGE_META.review.title, "代码评审");
+  assert.equal(factoryPlatformName({ issuePlatform: "gitea", prUrl: null }), "Gitea");
+  assert.equal(factoryPlatformName({ issuePlatform: null, prUrl: "https://github.com/a/b/pull/2" }), "GitHub");
+  assert.equal(factoryPlatformName({ issuePlatform: null, prUrl: "https://git.example/a/b/pulls/3" }), "Gitea");
+});
+
+function snapshot(...runs: FactoryRun[]): FactoryOverviewSnapshot {
+  return {
+    runs, profiles: [], unfinishedWorkers: [], storageWarning: null, updatedAt,
+    roleBindings: { supervisor: null, architect: null, lead: null, developer: null, tester: null, reviewer: null, ops: null },
+  };
+}
+
+function testStore() {
+  const watches: { send: (value: FactoryOverviewSnapshot) => void; close: () => void }[] = [];
+  let releases = 0;
+  let refreshes = 0;
+  const client = {
+    subscribe(_contract: unknown, _input: unknown, send: (value: FactoryOverviewSnapshot) => void,
+        options: { onClosed(message: { error: Error }): void }) {
+      watches.push({ send, close: () => options.onClosed({ error: new Error("offline") }) });
+      return { ready: Promise.resolve(), release: async () => { releases++; } };
+    },
+    async rpc(contract: { name: string }) {
+      assert.equal(contract.name, "factory.snapshot");
+      if (++refreshes === 1) throw new Error("refresh failed");
+      return snapshot(factoryRun({ revision: 4 }));
+    },
+  };
+  const store = createFactoryStore(client as unknown as Parameters<typeof createFactoryStore>[0]);
+  return { store, watches, releases: () => releases, refreshes: () => refreshes };
+}
+
+test("authoritative writes, snapshots and refreshes merge by revision then timestamp", async () => {
+  const { store, watches, refreshes } = testStore();
+  const release = store.subscribe(() => {});
+  const latest = factoryRun({ status: "paused", revision: 3, updatedAt });
+  store.read().applyRun(latest);
+  watches[0].send({ ...snapshot(), updatedAt: "2026-01-02" });
+  assert.equal(store.read().snapshot?.runs[0].revision, 3);
+  watches[0].send(snapshot(factoryRun({ revision: 2, updatedAt: "2027-01-01" })));
+  assert.equal(store.read().snapshot?.runs[0].status, "paused");
+  store.applyRun(factoryRun({ revision: 3 }));
+  assert.equal(store.read().snapshot?.runs[0].status, "paused");
+  assert.ok(store.read().lastSyncedAt);
+  await store.read().refreshFactoryFeed();
+  assert.equal(store.read().connectionState, "error");
+  assert.equal(store.read().snapshot?.runs[0].revision, 3);
+  await store.refreshFactoryFeed();
+  assert.equal(refreshes(), 2);
+  assert.equal(store.read().snapshot?.runs[0].revision, 4);
+  assert.equal(store.read().error, null);
+  release();
+});
+
+test("watch backs off exponentially, ignores old callbacks and stops after last unsubscribe", t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { store, watches, releases } = testStore();
+  const first = store.subscribe(() => {});
+  const second = store.subscribe(() => {});
+  assert.equal(watches.length, 1);
+  watches[0].send(snapshot(factoryRun()));
+  assert.equal(store.read().connectionState, "connected");
+  watches[0].close();
+  assert.equal(store.read().connectionState, "reconnecting");
+  first();
+  t.mock.timers.tick(499);
+  assert.equal(watches.length, 1);
+  t.mock.timers.tick(1);
+  watches[1].close();
+  t.mock.timers.tick(999);
+  assert.equal(watches.length, 2);
+  t.mock.timers.tick(1);
+  assert.equal(watches.length, 3);
+  watches[0].send(snapshot(factoryRun({ revision: 99 })));
+  assert.equal(store.read().snapshot?.runs[0].revision, 0);
+  watches[2].send(snapshot(factoryRun({ revision: 1 })));
+  assert.equal(store.read().connectionState, "connected");
+  watches[2].close();
+  second();
+  t.mock.timers.tick(60_000);
+  assert.equal(watches.length, 3);
+  assert.equal(releases(), 3);
+});
+
+test("timeline panel navigation carries the selected run identity", () => {
+  const layout = { open: () => ({ tabId: "board" }) } as unknown as Parameters<typeof openFactoryPanel>[0];
+  openFactoryPanel(layout, "history");
+  assert.equal(factoryPanelRunId(layout, "board"), "history");
+  assert.equal(factoryPanelRunId(layout, "other"), null);
+  openFactoryPanel(layout, "another");
+  assert.equal(factoryPanelRunId(layout, "board"), "another");
+  openFactoryPanel(layout);
+  assert.equal(factoryPanelRunId(layout, "board"), null);
+});
+
+test("synchronous subscribe errors and rejected acknowledgements both reconnect", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let calls = 0;
+  const client = {
+    subscribe() {
+      if (++calls === 1) throw new Error("offline");
+      return { ready: Promise.reject(new Error("refused")), release: async () => {} };
+    },
+  };
+  const store = createFactoryStore(client as unknown as Parameters<typeof createFactoryStore>[0]);
+  const stop = store.subscribe(() => {});
+  assert.equal(store.read().connectionState, "reconnecting");
+  t.mock.timers.tick(500);
+  await Promise.resolve();
+  assert.equal(store.read().error, "refused");
+  t.mock.timers.tick(1000);
+  assert.equal(calls, 3);
+  stop();
+  await Promise.resolve();
+  t.mock.timers.tick(60_000);
+  assert.equal(calls, 3);
+});
+
+test("workspace drafts survive leaving the form and a late success cannot erase a newer edit", () => {
+  const drafts = createFactoryDrafts();
+  let changes = 0;
+  const stop = drafts.subscribe(() => { changes++; });
+  drafts.update("a", { requirement: "alpha", createIssue: false, templateId: "quick-fix" });
+  const submitted = drafts.read("a");
+  stop();
+  drafts.update("b", { requirement: "beta" });
+  assert.equal(changes, 1);
+  assert.equal(drafts.read("a"), submitted);
+  assert.equal(drafts.read("b").createIssue, undefined);
+  drafts.update("a", { title: "newer" });
+  drafts.clear("a", submitted);
+  assert.equal(drafts.read("a").title, "newer");
+  assert.equal(drafts.read("a").createIssue, false);
+  assert.equal(drafts.read("a").templateId, "quick-fix");
+  drafts.clear("a", drafts.read("a"));
+  assert.equal(drafts.read("a").requirement, "");
+  assert.equal(drafts.read("b").requirement, "beta");
+});
+
+test("a single clock ticks once per second and stops after the final subscriber", t => {
+  t.mock.timers.enable({ apis: ["Date", "setInterval"], now: Date.parse(startedAt) });
+  const clock = createFactoryClock();
+  let ticks = 0;
+  const listener = () => { ticks++; };
+  const first = clock.subscribe(listener);
+  const second = clock.subscribe(listener);
+  t.mock.timers.tick(999);
+  assert.equal(ticks, 0);
+  t.mock.timers.tick(1);
+  assert.equal(ticks, 2);
+  assert.equal(formatElapsed(startedAt, null, clock.read()), "1 秒");
+  first();
+  first();
+  t.mock.timers.tick(1000);
+  assert.equal(ticks, 3);
+  second();
+  const frozen = clock.read();
+  t.mock.timers.tick(5000);
+  assert.equal(clock.read(), frozen);
+  assert.equal(ticks, 3);
+  const stop = clock.subscribe(listener);
+  assert.equal(clock.read(), Date.now());
+  t.mock.timers.tick(1000);
+  assert.equal(ticks, 4);
+  stop();
+});
+
+test("review titles, badges and gate status share reader-facing language", () => {
+  const run = factoryRun({ factoryName: "流水线", currentStageId: "review" });
+  assert.equal(runTitle(run), run.title);
+  assert.equal(stageTitle(run, "review"), "代码评审");
+  run.issuePlatform = "github";
+  assert.equal(buildFlowView(run).nodes.find(item => item.id === "review")?.title, "GitHub 评审");
+  run.issuePlatform = "gitea";
+  assert.equal(summarizeWorkspaceBadge(run)?.label, "工厂 · Gitea 评审");
+  run.pendingGate = gate;
+  assert.deepEqual(runStatusPresentation(run), ["待确认", "warning"]);
+  assert.equal(needsUserAttention(run), true);
+  run.pendingPermission = { permissionId: "p", role: "lead", agentId: "a", title: "test", name: "shell", description: null };
+  assert.equal(summarizeWorkspaceBadge(run)?.label, "工厂 · 主程待授权");
+  assert.equal(runStatusPresentation(run)[0], "等待授权");
+});
+
+test("only an issue approval carries public text and only cleanup approval carries its toggle", () => {
+  const issue = { ...gate, kind: "issue_confirm" } as const;
+  const decide = (action: "approve" | "skip" | "cancel") => gateDecision("r", issue, action, " local ", " public ", true);
+  assert.deepEqual(decide("approve"), { runId: "r", gateId: gate.id, action: "approve", note: "local", publicNote: "public" });
+  assert.ok(!("publicNote" in decide("cancel")));
+  assert.ok(!("publicNote" in decide("skip")));
+  assert.ok(!("publicNote" in gateDecision("r", gate, "approve", "", "public", true)));
+  assert.ok(!("publicNote" in gateDecision("r", issue, "approve", "local", " ", true)));
+  const close = { ...gate, kind: "close", allowCleanupToggle: true } as const;
+  assert.equal(gateDecision("r", close, "approve", "", "", false).cleanupWorktree, false);
+  assert.ok(!("cleanupWorktree" in gateDecision("r", close, "cancel", "", "", true)));
+  for (const item of [issue, { ...gate, kind: "rework_escalation" }, { ...gate, stageId: "intake" }, { ...gate, stageId: "design" }] as const) {
+    assert.equal(canRejectRework(item), false);
+  }
+  assert.equal(canRejectRework(gate), true);
+});
+
+test("external destinations reject credentials, malformed URLs and non-web protocols", () => {
+  assert.equal(safeFactoryUrl("https://github.com/a/b/pull/2"), "https://github.com/a/b/pull/2");
+  assert.equal(safeFactoryUrl("http://git.example:3000/a/b"), "http://git.example:3000/a/b");
+  for (const url of ["file:///tmp/x", "javascript:void(0)", "data:text/plain,x", "https://", "https:///bad",
+    "https://user:pass@git.example", "https://a.example\\b", "https://a.example/\nb", "http://a:b", "https://<b>"]) {
+    assert.equal(safeFactoryUrl(url), null);
+  }
+});
+
+test("optimistic writes serialize, drop only failed patches and keep later role edits", async () => {
+  let saved = FactorySettingsSchema.parse({ roleProfileIds: { lead: "old" } });
+  let shown = saved;
+  let active = 0;
+  let peak = 0;
+  let calls = 0;
+  const errors: string[] = [];
+  let successes = 0;
+  const states: FactorySettings[] = [];
+  const enqueue = createSettingsQueue(patches => {
+    shown = patches.reduce<FactorySettings>(patchFactorySettings, saved);
+    states.push(shown);
+  }, { success() { successes++; }, error(message) { errors.push(message); } });
+  async function save(patch: Partial<FactorySettings>) {
+    peak = Math.max(peak, ++active);
+    const index = ++calls;
+    await Promise.resolve();
+    active--;
+    if (index === 1) return false;
+    if (index === 3) throw new Error("offline");
+    saved = patchFactorySettings(saved, patch);
+    return true;
+  }
+  const done = enqueue({ autoOpenPanel: false }, save);
+  enqueue({ roleProfileIds: { lead: "new" } }, save);
+  enqueue({ maxAutoRework: 4 }, save);
+  enqueue({ roleProfileIds: { tester: "qa" } }, save);
+  enqueue({ maxAutoRework: 5 }, save);
+  assert.equal(calls, 1);
+  assert.equal(shown.autoOpenPanel, false);
+  assert.equal(shown.maxAutoRework, 5);
+  assert.deepEqual(shown.roleProfileIds, { lead: "new", tester: "qa" });
+  await done;
+  assert.equal(peak, 1);
+  assert.equal(states[5].autoOpenPanel, true);
+  assert.equal(states[7].maxAutoRework, 5);
+  assert.equal(successes, 3);
+  assert.equal(errors.length, 2);
+  assert.equal(errors[1], "offline");
+  assert.equal(saved.autoOpenPanel, true);
+  assert.equal(saved.maxAutoRework, 5);
+  assert.deepEqual(saved.roleProfileIds, { lead: "new", tester: "qa" });
+  assert.deepEqual(shown, saved);
+});
+
+test("a silent watch times out, recovers on the next stream and cancels its first-frame timer", t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { store, watches, releases } = testStore();
+  const stop = store.subscribe(() => {});
+  t.mock.timers.tick(15_000);
+  assert.match(store.read().error ?? "", /首帧/);
+  assert.equal(store.read().connectionState, "reconnecting");
+  assert.equal(releases(), 1);
+  t.mock.timers.tick(500);
+  watches[1].send(snapshot(factoryRun()));
+  t.mock.timers.tick(60_000);
+  assert.equal(store.read().connectionState, "connected");
+  assert.equal(store.read().error, null);
+  assert.equal(watches.length, 2);
+  stop();
+  assert.equal(releases(), 2);
 });

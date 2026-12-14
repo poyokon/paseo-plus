@@ -1,8 +1,12 @@
+import type { PluginWorkspaceLayout } from "@getpaseo/plugin/client";
 import {
-  FACTORY_ROLES,
+  FACTORY_PANEL_ID, FACTORY_ROLES,
   FACTORY_ROLE_LABELS,
   FACTORY_STAGE_META,
   type FactoryGateKind,
+  type FactoryGate,
+  type FactoryResolveGateInput,
+  type FactoryTimelineData,
   type FactoryProfileInfo,
   type FactoryRole,
   type FactoryRun,
@@ -23,7 +27,13 @@ export const FLOW_REWORK_LOOPS = [
 
 export type FactoryTone = "muted" | "success" | "warning" | "danger" | "info";
 
-const STAGE_STATUS: Record<FactoryStageStatus, [string, FactoryTone]> = {
+export type DerivedRunStatus = FactoryRunStatus | "permission" | "rework" | "completed_with_skips";
+export type DerivedStageStatus = FactoryStageStatus | "permission" | "paused" | "completed_with_skips";
+
+const STAGE_STATUS: Record<DerivedStageStatus, [string, FactoryTone]> = {
+  permission: ["等待授权", "warning"],
+  paused: ["已暂停", "warning"],
+  completed_with_skips: ["已完成（跳过关键阶段）", "warning"],
   pending: ["待开始", "muted"],
   running: ["执行中", "info"],
   passed: ["已通过", "success"],
@@ -34,9 +44,12 @@ const STAGE_STATUS: Record<FactoryStageStatus, [string, FactoryTone]> = {
   canceled: ["已终止", "danger"],
 };
 
-const RUN_STATUS: Record<FactoryRunStatus, [string, FactoryTone]> = {
+const RUN_STATUS: Record<DerivedRunStatus, [string, FactoryTone]> = {
+  permission: STAGE_STATUS.permission,
+  rework: ["返工中", "warning"],
+  completed_with_skips: STAGE_STATUS.completed_with_skips,
   running: ["运行中", "info"],
-  waiting_gate: ["等待门禁", "warning"],
+  waiting_gate: ["待确认", "warning"],
   paused: ["已暂停", "warning"],
   completed: ["已完成", "success"],
   failed: ["失败", "danger"],
@@ -62,13 +75,69 @@ const ROLE_ICONS: Record<FactoryRole, string> = {
   ops: "Wrench",
 };
 
-export const stageStatusPresentation = (status: FactoryStageStatus) => STAGE_STATUS[status];
-export const runStatusPresentation = (status: FactoryRunStatus) => RUN_STATUS[status];
+type StatusSource = FactoryRun | FactoryTimelineData;
+
+export function deriveRunStatus(run: StatusSource): DerivedRunStatus {
+  if (run.pendingPermission) return "permission";
+  if (("pendingGate" in run ? run.pendingGate : run.pendingGateTitle) || run.status === "waiting_gate") return "waiting_gate";
+  if (run.status === "paused" || run.status === "failed") return run.status;
+  if (run.status === "running" && run.currentStageId === "rework") return "rework";
+  if (run.status === "completed" && (run.skippedCoreStages.length ||
+      ("stages" in run && run.stages.some(item => item.status === "skipped" && ["implement", "test"].includes(item.id))))) {
+    return "completed_with_skips";
+  }
+  return run.status;
+}
+
+export function needsUserAttention(run: StatusSource) {
+  return ["permission", "waiting_gate", "paused", "failed"].includes(deriveRunStatus(run));
+}
+
+export function deriveStageStatus(run: FactoryRun, stageId: FactoryStageId): DerivedStageStatus {
+  const record = run.stages.find(item => item.id === stageId);
+  if (stageId === run.currentStageId) {
+    const derived = deriveRunStatus(run);
+    return derived === "completed" ? "passed" : derived;
+  }
+  if (stageId === "design" && run.skipDesign && (!record || record.status === "pending")) return "skipped";
+  return record?.status ?? "pending";
+}
+
+export function factoryPlatformName(run: Pick<FactoryRun, "issuePlatform" | "prUrl">) {
+  if (run.issuePlatform) return run.issuePlatform === "github" ? "GitHub" : "Gitea";
+  if (run.prUrl && /^https?:\/\/github\.com\//i.test(run.prUrl)) return "GitHub";
+  if (run.prUrl && /^https?:\/\/[^/]+\/[^/]+\/[^/]+\/pulls\/\d+/i.test(run.prUrl)) return "Gitea";
+  return "代码托管平台";
+}
+
+export function stageTitle(run: Pick<FactoryRun, "issuePlatform" | "prUrl">, id: FactoryStageId) {
+  if (id !== "review") return FACTORY_STAGE_META[id].title;
+  const platform = factoryPlatformName(run);
+  return platform === "代码托管平台" ? "代码评审" : `${platform} 评审`;
+}
+
+export function runTitle(run: FactoryRun) {
+  const name = run.factoryName?.trim();
+  return name && name !== run.title.trim() ? `${name} · ${run.title}` : run.title;
+}
+
+export function safeFactoryUrl(value: string) {
+  if (!/^https?:\/\/[^/?#]/i.test(value) || /[\s<>\\\u0000-\u001f\u007f]/.test(value)) return null;
+  try {
+    const url = new URL(value);
+    return url.hostname && !url.username && !url.password ? url.href : null;
+  } catch {
+    return null;
+  }
+}
+
+export const stageStatusPresentation = (run: FactoryRun, id: FactoryStageId) => STAGE_STATUS[deriveStageStatus(run, id)];
+export const runStatusPresentation = (run: StatusSource) => RUN_STATUS[deriveRunStatus(run)];
 export const gateKindLabel = (kind: FactoryGateKind) => GATE_LABELS[kind];
 export const roleIcon = (role: FactoryRole) => ROLE_ICONS[role];
 
 export function isActiveRun(run: FactoryRun): boolean {
-  return run.pendingGate !== null || ["running", "waiting_gate", "paused"].includes(run.status);
+  return ["permission", "waiting_gate", "paused", "running", "rework"].includes(deriveRunStatus(run));
 }
 
 export function newestRunsFirst(left: FactoryRun, right: FactoryRun): number {
@@ -89,7 +158,7 @@ export function formatElapsed(startedAt: string | null, finishedAt: string | nul
   if (seconds < 60) return `${seconds} 秒`;
   const minutes = Math.floor(seconds / 60);
   if (minutes < 60) return `${minutes} 分 ${seconds % 60} 秒`;
-  return `${Math.floor(minutes / 60)} 小时 ${minutes % 60} 分`;
+  return `${Math.floor(minutes / 60)} 小时 ${minutes % 60} 分 ${seconds % 60} 秒`;
 }
 
 export function buildRosterCards(
@@ -118,12 +187,12 @@ export function buildRosterCards(
       label: FACTORY_ROLE_LABELS[role],
       icon: roleIcon(role),
       current,
-      binding: profileId === null ? "自动匹配" : configured?.name ?? `不可用的 Profile（${profileId}）`,
+      binding: profileId === null ? "自动匹配" : configured?.name ?? `不可用的岗位预设（${profileId}）`,
       profileName: agent?.profileName ?? profile?.name ?? null,
       model: agent?.model || profile?.model || null,
       provider: agent?.provider || profile?.provider || null,
       agentId: (current ? run.activeAgentId : null) ?? agent?.agentId ?? latest?.agentId ?? historical?.agentId ?? null,
-      status: current && run.pendingPermission ? "permission" : current ? run.status : agent?.status ?? null,
+      status: current ? deriveRunStatus(run) : agent?.status ?? null,
       stageId: current ? run.currentStageId : latest?.id ?? historical?.stageId ?? null,
       elapsed: formatElapsed(latest?.startedAt ?? null, latest?.finishedAt ?? null,
         current && run.status === "running" ? nowMs : Date.parse(run.updatedAt)),
@@ -137,14 +206,10 @@ export function buildFlowView(run: FactoryRun) {
     const record = stages.get(id) ?? null;
     const meta = FACTORY_STAGE_META[id];
     const current = id === run.currentStageId;
-    const status = current && run.pendingGate ? "waiting_gate"
-      : id === "completed" && run.status === "completed" ? "passed"
-      : id === "design" && run.skipDesign && (!record || record.status === "pending") ? "skipped"
-      : record?.status ?? "pending";
-    const [label, tone] = current && run.status === "paused"
-      ? runStatusPresentation("paused") : stageStatusPresentation(status);
+    const status = deriveStageStatus(run, id);
+    const [label, tone] = STAGE_STATUS[status];
     return {
-      id, record, status, label, tone, current, title: meta.title, gate: Boolean(meta.isGate),
+      id, record, status, label, tone, current, title: stageTitle(run, id), gate: Boolean(meta.isGate),
       role: current ? run.currentRole : record?.role ?? meta.defaultRole,
     };
   };
@@ -188,23 +253,62 @@ export function buildFlowView(run: FactoryRun) {
   };
 }
 
+export function buildFlowGrid(flow: ReturnType<typeof buildFlowView>, width: number, compact: boolean) {
+  const connectorWidth = 20;
+  const minTileWidth = 144;
+  const maxColumns = compact || width < 500 ? 2 : 5;
+  const columns = Math.min(maxColumns, Math.max(1, Math.floor((width + connectorWidth) / (minTileWidth + connectorWidth))));
+  const tileWidth = width > 0 ? (width - (columns - 1) * connectorWidth) / columns : undefined;
+  const rows = Array.from({ length: Math.ceil(flow.nodes.length / columns) }, (_, rowIndex) => {
+    const start = rowIndex * columns;
+    const end = Math.min(start + columns, flow.nodes.length);
+    return {
+      items: flow.nodes.slice(start, end).map((node, offset) => {
+        const index = start + offset;
+        return { node, index, connector: index + 1 < end ? flow.connections[index] : undefined };
+      }),
+      nextRowConnector: end < flow.nodes.length ? flow.connections[end - 1] : undefined,
+    };
+  });
+  return { rows, tileWidth, connectorWidth, columns };
+}
+
 export function summarizeWorkspaceBadge(run: FactoryRun | null | undefined) {
-  if (!run || !isActiveRun(run)) return null;
+  if (!run) return null;
+  const derived = deriveRunStatus(run);
+  if (derived === "failed") return { label: "工厂 · 失败", tone: "danger" as const, icon: "AlertTriangle" };
+  if (!isActiveRun(run)) return null;
   if (run.pendingPermission) {
     return {
-      label: `工厂 · ${FACTORY_ROLE_LABELS[run.pendingPermission.role]}待权限`,
+      label: `工厂 · ${FACTORY_ROLE_LABELS[run.pendingPermission.role]}待授权`,
       tone: "warning" as const,
       icon: "ShieldCheck",
     };
   }
-  if (run.pendingGate || run.status === "waiting_gate") {
-    return { label: "工厂 · 待审门禁", tone: "warning" as const, icon: "ShieldCheck" };
+  if (derived === "waiting_gate") {
+    return { label: "工厂 · 待确认", tone: "warning" as const, icon: "ShieldCheck" };
   }
-  if (run.status === "paused") {
+  if (derived === "paused") {
     return { label: "工厂 · 已暂停", tone: "warning" as const, icon: "Pause" };
   }
-  if (run.currentStageId === "rework") {
+  if (derived === "rework") {
     return { label: `工厂 · 返工 ${run.reworkCount}/${run.maxAutoRework}`, tone: "warning" as const, icon: "RotateCcw" };
   }
-  return { label: `工厂 · ${FACTORY_STAGE_META[run.currentStageId].title}`, tone: "info" as const, icon: "Factory" };
+  return { label: `工厂 · ${stageTitle(run, run.currentStageId)}`, tone: "info" as const, icon: "Factory" };
+}
+
+export function showStartedFactory(layout: PluginWorkspaceLayout, providerAgentId: string) {
+  const { tabs, focusedTabId } = layout.get();
+  const launcher = tabs.find(tab => tab.id === focusedTabId && tab.panelId === "paseo/agent" &&
+    tab.params.agentId === providerAgentId && !tab.modified);
+  const board = layout.open({ panelId: FACTORY_PANEL_ID }, { placement: { type: launcher ? "focused" : "beside" } });
+  if (launcher && board.tabId !== launcher.id) layout.close(launcher.id);
+}
+
+export function gateDecision(runId: string, gate: FactoryGate, action: FactoryResolveGateInput["action"],
+  note: string, publicNote: string, cleanup: boolean): FactoryResolveGateInput {
+  const input: FactoryResolveGateInput = { runId, gateId: gate.id, action, note: note.trim() || undefined };
+  if (action === "approve" && gate.kind === "issue_confirm" && publicNote.trim()) input.publicNote = publicNote.trim();
+  if (action === "approve" && gate.allowCleanupToggle) input.cleanupWorktree = cleanup;
+  return input;
 }

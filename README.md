@@ -17,6 +17,8 @@ Paseo Plus is a trusted plugin bundle for [Paseo](https://paseo.sh) (`>=0.19.1`)
 - **Session Fingerprint** compares the declared model with runtime and provider log records. It maintains a 14-day baseline of timing and token statistics.
 - **Software Factory** registers a direct **Software Factory** provider in the New workspace **What to launch** picker and adds a workspace pipeline board, team roster, sidebar overview screen, workspace status badges, and `/factory` command. Runs flow through intake, design analysis, implementation, testing with bounded automatic rework loops, internal delivery, a mandatory release confirmation gate, pull request review, and a mandatory merge and worktree cleanup gate using your configured Paseo agent profiles.
 
+Name the factory separately on the board, or use `Factory name: Search` on the first line of a provider prompt and put the task on the next line. Workers run in the background. The board preselects local check authorization. For direct launches, select the mode that authorizes local Git checks and tests. This allows Gemini Auto workers to request review of individual supported checks during implementation, testing and rework. Tests execute project code, so use this only in trusted workspaces. Release and merge still require confirmation.
+
 ## Auto Review for Gemini Auto
 
 Review is enabled by default for interactive top-level Antigravity sessions running Gemini in Auto mode. Each host saves its own settings. The reviewer uses a signed-in Codex CLI and consumes its quota. Native Guardian is the default. You can select a separate model directly or use it as a fallback (initially `gpt-6.3-astra` with medium reasoning). Turning review off cancels outstanding reviews.
