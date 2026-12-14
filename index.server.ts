@@ -1,5 +1,6 @@
 import { realpath } from "node:fs/promises";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
+import { registerAutoReview } from "./server/auto-review/feature";
 import { registerFingerprint } from "./server/fingerprint/service";
 import { registerLiveSpeed } from "./server/live-speed/collector";
 import { getLocation, setLocation } from "./server/location";
@@ -23,6 +24,7 @@ export default function contribute(server: PluginServerContext) {
     onTurnActivity: () => tokenStats?.notifyActivity(),
   });
   const cleanupNextPrompt = registerNextPrompt(server);
+  const cleanupAutoReview = registerAutoReview(server);
   tokenStats = registerTokenStats(server, {
     onRawCalls: (calls) => fingerprint.ingestRawLogCalls(calls),
   });
@@ -81,6 +83,7 @@ export default function contribute(server: PluginServerContext) {
 
   return async () => {
     removeWorkspaceHook();
+    await cleanupAutoReview();
     await cleanupLiveSpeed();
     await cleanupSecretInput();
     await cleanupQuota();
