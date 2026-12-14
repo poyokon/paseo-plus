@@ -64,6 +64,16 @@ function verifyWorker(run: FactoryRun, agentId: string, worker: Worker | undefin
   return worker;
 }
 
+function verifyResumeWorker(run: FactoryRun, agentId: string, snapshot: Worker | undefined) {
+  const worker = verifyWorker(run, agentId, snapshot);
+  if (worker.archivedAt) throw new Error("原岗位已归档，请核对后显式重试");
+  if (worker.lastError) throw new Error("原岗位有错误记录，请核对会话后处理");
+  if (!["idle", "running", "initializing"].includes(worker.status)) {
+    throw new Error("原岗位状态异常（" + worker.status + "），请核对会话后处理");
+  }
+  return worker;
+}
+
 async function occupied(agent: Agent, worker: Worker) {
   return Boolean(busy(worker) || (await agent.queue.list()).items.length);
 }
@@ -153,37 +163,49 @@ function canReviewChecks(run: FactoryRun) {
 }
 
 function promptHistory(run: FactoryRun) {
-  const history: { stageId: string; event: string; detail: string }[] = [];
-  let available = 8000 - 4;
-  const selected = new Set(["approve", "reject_rework", "supplement", "proceed", "pass", "rework", "changes_requested", "ready", "approved", "failed", "blocked", "escalate"]);
-  for (let i = run.history.length - 1; i >= 0; i--) {
-    const { stageId, event, detail } = run.history[i];
-    if (!selected.has(event) || !detail.trim()) continue;
-    if (event === "approve" && !run.history[i].explicitNote) {
-      const gate = run.history.slice(0, i).findLast(entry => entry.event === "waiting_gate" && entry.stageId === stageId);
-      if (gate && gate.detail.slice(gate.detail.indexOf("：") + 1) === detail) continue;
-    }
-    const entry = { stageId, event, detail };
-    const size = JSON.stringify(entry).length + 1;
-    if (size > available - 80) {
-      const clipped = { stageId, event, detail: "…[历史已截断]" };
-      let left = available - JSON.stringify(clipped).length - 1;
-      let prefix = "";
-      for (const char of detail) {
-        left -= JSON.stringify(char).length - 2;
-        if (left < 0) break;
-        prefix += char;
-      }
-      clipped.detail = prefix + clipped.detail;
-      history.push(clipped);
-      break;
-    }
-    available -= size;
-    history.push(entry);
-  }
   const human = new Set(["approve", "reject_rework", "supplement"]);
-  history.reverse();
-  return { history: history.filter(item => !human.has(item.event)), feedback: history.filter(item => human.has(item.event)) };
+  const summaries = new Set(["proceed", "pass", "rework", "changes_requested", "ready", "approved", "failed", "blocked", "escalate"]);
+  const gates = new Map<string, string>();
+  const feedback: { stageId: string; event: string; detail: string }[] = [];
+  const history: typeof feedback = [];
+  for (const { stageId, event, detail, explicitNote } of run.history) {
+    if (event === "waiting_gate") gates.set(stageId, detail.slice(detail.indexOf("：") + 1));
+    if (event === "approve" && !explicitNote && gates.get(stageId) === detail) continue;
+    if (!detail.trim()) continue;
+    if (human.has(event)) feedback.push({ stageId, event, detail });
+    if (summaries.has(event)) history.push({ stageId, event, detail });
+  }
+  const marker = "…[历史已截断]";
+  const keptHistory: typeof history = [];
+  const keptFeedback: typeof feedback = [];
+  let available = 8000 - 4;
+  while (feedback.length || history.length) {
+    const output = feedback.length ? keptFeedback : keptHistory;
+    const entry = feedback.pop() ?? history.pop()!;
+    const next = feedback.at(-1) ?? history.at(-1);
+    const nextComma = output === keptFeedback && !feedback.length ? 0 : 1;
+    let reserve = next ? JSON.stringify({ ...next, detail: marker }).length + nextComma : 0;
+    if (next && feedback.length + history.length === 1 && next.detail.length < marker.length) {
+      reserve = Math.min(reserve, JSON.stringify(next).length + nextComma);
+    }
+    const comma = output.length ? 1 : 0;
+    const size = JSON.stringify(entry).length + comma;
+    if (size + reserve <= available) {
+      available -= size;
+      output.push(entry);
+      continue;
+    }
+    let left = available - JSON.stringify({ ...entry, detail: marker }).length - comma;
+    let prefix = "";
+    for (const char of entry.detail) {
+      left -= JSON.stringify(char).length - 2;
+      if (left < 0) break;
+      prefix += char;
+    }
+    output.push({ ...entry, detail: prefix + marker });
+    break;
+  }
+  return { history: keptHistory.reverse(), feedback: keptFeedback.reverse() };
 }
 
 export function stagePrompt(run: FactoryRun, messageId: string, mode?: string | null) {
@@ -641,9 +663,15 @@ export class FactoryOrchestrator {
           throw new Error("缺少原岗位或轮次标识，请核对后显式重试");
         }
         const agent = paseo.agents.ref(record.agentId);
-        const original = verifyWorker(previous, record.agentId, (await agent.refresh())?.agent);
-        if ((await agent.queue.list()).items.length) throw new Error("原岗位仍有排队任务，请核对后恢复");
-        if (original.archivedAt) throw new Error("原岗位已归档，请核对后显式重试");
+        let queued: number;
+        try {
+          verifyResumeWorker(previous, record.agentId, (await agent.refresh())?.agent);
+          queued = (await agent.queue.list()).items.length;
+        } catch (error) {
+          const message = error instanceof Error ? error.message : "无法核实原岗位状态，请核对会话";
+          return this.commit(applyStageFailure(next, next.currentStageId, message, now()), paseo);
+        }
+        if (queued) throw new Error("原岗位仍有排队任务，请核对后恢复");
         return this.commit(next, paseo, true);
       }
       if (input.action === "pause" || input.action === "cancel") {
@@ -822,7 +850,7 @@ export class FactoryOrchestrator {
         if (!record.agentId || !record.clientMessageId) throw new Error("缺少原岗位轮次，请显式重试");
         clientMessageId = record.clientMessageId;
         agent = paseo.agents.ref(record.agentId);
-        const original = verifyWorker(run, agent.id, (await agent.refresh())?.agent);
+        const original = verifyResumeWorker(run, record.agentId, (await agent.refresh())?.agent);
         if (!current()) return;
         this.unconfirmed.delete(agent.id);
         initialResult = original.pendingPermissions?.length ? { status: "permission", error: null }
@@ -901,8 +929,10 @@ export class FactoryOrchestrator {
       const verdict = await readVerdict(agent, clientMessageId, current, this.options.wait);
       if (!current()) return;
       if (resume) {
-        const original = verifyWorker(run, agent.id, (await agent.refresh())?.agent);
-        if (await occupied(agent, original)) throw new Error("原岗位仍有未完成任务，请核对会话");
+        const original = verifyResumeWorker(run, agent.id, (await agent.refresh())?.agent);
+        if (original.status !== "idle" || await occupied(agent, original)) {
+          throw new Error("原岗位仍有未完成任务，请核对会话");
+        }
       }
       await this.enqueue(id, async () => {
         if (!current()) return;

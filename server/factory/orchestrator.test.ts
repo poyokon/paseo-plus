@@ -1306,6 +1306,57 @@ test("history excludes echoed approvals and keeps recent human context within it
   assert.equal(run.history.filter(entry => entry.detail === "系统错误").length, 1);
 });
 
+test("history prioritizes recent human notes, marks truncation and preserves explicit approvals", () => {
+  const run = createFactoryRun({ ...input, id: "abc", cwd: "repo", projectName: "proj", workspaceName: "work" }, "now");
+  const event = (event: string, detail: string) => ({ ...run.history[0], event, detail });
+  const supplement = event("supplement", "旧意见");
+  run.history.push(supplement, event("waiting_gate", "确认：兼容旧接口"),
+    { ...event("approve", "兼容旧接口"), explicitNote: true }, event("reject_rework", "需要补测"),
+    event("proceed", "普通摘要"));
+  for (const detail of ["长".repeat(7920), "🔎\n\"".repeat(3000)]) {
+    supplement.detail = detail;
+    const context = stagePrompt(run, "message").split("人工意见：")[1].split("\n")[0];
+    const { feedback, history } = JSON.parse(context);
+    assert.deepEqual(history, []);
+    assert.equal(feedback.length, 3);
+    assert.match(feedback[0].detail, /…\[历史已截断\]$/);
+    assert.ok(detail.startsWith(feedback[0].detail.split("…")[0]));
+    assert.equal(feedback[1].detail, "兼容旧接口");
+    assert.equal(feedback[2].detail, "需要补测");
+    assert.ok(JSON.stringify(history).length + JSON.stringify(feedback).length <= 8000);
+    assert.equal(supplement.detail, detail);
+  }
+});
+
+test("a short earlier note is retained when the projected history fits exactly", () => {
+  const run = createFactoryRun({ ...input, id: "abc", cwd: "repo", projectName: "proj", workspaceName: "work" }, "now");
+  const earlier = { stageId: run.currentStageId, event: "supplement", detail: "保留" };
+  const latest = { ...earlier, detail: "" };
+  latest.detail = "长".repeat(8000 - JSON.stringify([earlier, latest]).length - 2);
+  run.history.push({ ...run.history[0], ...earlier }, { ...run.history[0], ...latest });
+  const context = stagePrompt(run, "message").split("人工意见：")[1].split("\n")[0];
+  assert.deepEqual(JSON.parse(context).feedback, [earlier, latest]);
+});
+
+test("a long intake summary cannot displace an earlier supplement from the design prompt", async t => {
+  const answer = deferred();
+  const f = await fixture(t, [answer.promise, deferred().promise]);
+  const { id: runId } = await f.engine.startRun(input, f.paseo);
+  await waitUntil(() => f.calls[0]);
+  const note = "必须保留旧接口";
+  await f.engine.supplement(runId, note);
+  const summary = "长".repeat(8100);
+  answer.resolve(verdict("proceed", { summary }));
+  const design = await waitUntil(() => f.calls[1]);
+  const { history, feedback } = JSON.parse(design.prompt.split("人工意见：")[1].split("\n")[0]);
+  assert.deepEqual(feedback, [{ stageId: "intake", event: "supplement", detail: note }]);
+  assert.match(history[0].detail, /^长+…\[历史已截断\]$/);
+  assert.ok(JSON.stringify(history).length + JSON.stringify(feedback).length <= 8000);
+  const [stored] = await f.store.load();
+  assert.equal(stored.history.find(item => item.event === "supplement")?.detail, note);
+  assert.equal(stored.history.find(item => item.event === "proceed")?.detail, summary);
+});
+
 test("retry while create is pending pauses first and waits only for launch and verified interruption", async t => {
   const f = await fixture(t, [deferred().promise]);
   const release = deferred();
@@ -1392,6 +1443,54 @@ test("restart resumes a running or completed dispatch exactly once without incre
     assert.equal(gate.history.filter(item => item.event === "proceed").length, 1);
   }
 });
+
+for (const scenario of [
+  { phase: "preflight", state: "error", lastError: "failed" },
+  { phase: "preflight", state: "missing" },
+  { phase: "takeover", state: "closed", lastError: "closed unexpectedly" },
+  { phase: "takeover", state: "idle", lastError: "failed" },
+  { phase: "result", state: "running" },
+  { phase: "result", state: "closed" },
+  { phase: "result", state: "error", lastError: "failed" },
+  { phase: "result", state: "idle", lastError: "failed" },
+] as const) {
+  test(`restart rejects a valid verdict on an abnormal ${scenario.state} snapshot at ${scenario.phase}`, async t => {
+    const answer = deferred();
+    const f = await fixture(t, [answer.promise]);
+    const { id: runId } = await f.engine.startRun({ ...input, gatePolicy: "step-by-step" }, f.paseo);
+    const call = await waitUntil(() => f.calls[0]);
+    await f.engine.close();
+    answer.resolve(proceed);
+    await setImmediate();
+    const engine = f.openEngine();
+    const snapshots: FactoryRun[] = [];
+    await engine.subscribe("w", async snapshot => { snapshots.push(snapshot.runs[0]); }, f.abort.signal, f.paseo);
+    const agent = f.paseo.agents.ref(call.agentId);
+    const refresh = agent.refresh.bind(agent);
+    let preflight = true;
+    agent.refresh = async () => {
+      const snapshot = await refresh();
+      const phase = f.reads() ? "result" : preflight ? "preflight" : "takeover";
+      preflight = false;
+      if (!snapshot || phase !== scenario.phase) return snapshot;
+      if (scenario.state === "missing") return null;
+      const lastError = "lastError" in scenario ? scenario.lastError : undefined;
+      return { ...snapshot, agent: { ...snapshot.agent, status: scenario.state, lastError } };
+    };
+    await engine.controlRun({ runId, action: "resume" }, f.paseo);
+    const gate = await waitUntil(() => snapshots.find(run => run.pendingGate));
+    assert.equal(gate.pendingGate?.kind, "manual_intervention");
+    assert.equal(gate.currentStageId, "intake");
+    assert.equal(gate.stages[0].status, "failed");
+    assert.equal(gate.stages[0].attempt, 1);
+    assert.equal(gate.roleAgents.supervisor?.status, "failed");
+    assert.equal(gate.activeAgentId, null);
+    assert.equal(gate.pendingPermission, null);
+    assert.equal(gate.history.some(item => item.event === "proceed"), false);
+    assert.equal(f.calls.length, 1);
+    assert.equal(f.reads(), scenario.phase === "result" ? 1 : 0);
+  });
+}
 
 test("legacy paused dispatch without a message id requires explicit retry", async t => {
   const f = await fixture(t, [deferred().promise, deferred().promise]);
