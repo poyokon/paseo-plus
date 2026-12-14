@@ -1,0 +1,117 @@
+import { execFile } from "node:child_process";
+import { lstat, readFile, realpath } from "node:fs/promises";
+import { join, resolve } from "node:path";
+import { promisify } from "node:util";
+import { featureBranch, sensitive, type Operation } from "./policy";
+
+const runFile = promisify(execFile);
+
+function githubRepo(remote: string) {
+  const path = /^(?:git@github\.com:|ssh:\/\/git@github\.com\/|https:\/\/github\.com\/)([a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+)$/.exec(remote);
+  const repo = path?.[1].replace(/\.git$/, "");
+  return repo && /^[a-z0-9][a-z0-9-]*\/[a-z0-9_][a-z0-9_.-]*$/i.test(repo) && !repo.includes("..") ? repo : undefined;
+}
+
+async function verifiedGit(cwd: string, signal: AbortSignal) {
+  if (Object.keys(process.env).some((key) => /^(GIT_(?:DIR|WORK_TREE|COMMON_DIR|CONFIG.*|SSH.*|PUSH.*|NAMESPACE|OBJECT_DIRECTORY)|GH_(?:HOST|REPO))$/.test(key))) return null;
+  async function git(...args: string[]) {
+    const { stdout } = await runFile("git", ["--no-pager", "--no-optional-locks", "-c", "log.showSignature=false", ...args], {
+      cwd, signal, timeout: 2000, maxBuffer: 16384,
+      env: { PATH: process.env.PATH, HOME: process.env.HOME, GIT_TERMINAL_PROMPT: "0", GIT_NO_REPLACE_OBJECTS: "1", GIT_NO_LAZY_FETCH: "1", GIT_ALLOW_PROTOCOL: "" },
+    });
+    return stdout.replace(/\r?\n$/, "");
+  }
+  const root = await realpath(cwd);
+  if ((await lstat(join(root, ".git"))).isSymbolicLink() ||
+      await git("rev-parse", "--show-toplevel") !== root) return null;
+  const names = await git("config", "--name-only", "--list");
+  if (/^core\.fsmonitor$/mi.test(names) && !/^(true|false)$/i.test(await git("config", "--get", "core.fsmonitor"))) return null;
+  if (names.split("\n").some((name) =>
+    /^(?:core\.(?:worktree|pager)|pager\.|diff\.(?:external|.*\.(?:textconv|command))|filter\..*\.(?:clean|smudge|process))/i.test(name))) return null;
+  return { git, root, names };
+}
+
+export async function publicationTarget(operation: Operation, cwd: string, signal: AbortSignal) {
+  if (operation.kind !== "push" && operation.kind !== "pr") return null;
+  const verified = await verifiedGit(cwd, signal);
+  if (!verified) return null;
+  const { git, root, names } = verified;
+  if (names.split("\n").some((name) =>
+    /^(?:remote\.origin\.(?!url$|fetch$|pushurl$)|push\.(?:followtags|recursesubmodules|pushoption)|core\.(?:hookspath|sshcommand)|url\.|http\..*proxy|protocol\.|branch\..*\.pushremote)/i.test(name))) return null;
+  const hook = resolve(root, await git("rev-parse", "--git-path", "hooks/pre-push"));
+  if (await lstat(hook).catch((error) => { if (error.code !== "ENOENT") throw error; })) return null;
+  const [remotes, fetch, push, branch, head, defaultRef] = await Promise.all([
+    git("remote"), git("remote", "get-url", "--all", "origin"),
+    git("remote", "get-url", "--push", "--all", "origin"),
+    git("symbolic-ref", "--short", "HEAD"), git("rev-parse", "--verify", "HEAD"),
+    git("symbolic-ref", "--short", "refs/remotes/origin/HEAD"),
+  ]);
+  const repo = githubRepo(fetch);
+  const expected = operation.kind === "push" && operation.branch === "HEAD" ? branch : operation.branch;
+  if (remotes !== "origin" || !repo || githubRepo(push) !== repo || !featureBranch(branch) ||
+      sensitive(repo, false) || sensitive(branch, false) || sensitive(defaultRef, false) ||
+      !/^origin\/[\w./-]+$/.test(defaultRef) || defaultRef === "origin/" + branch ||
+      branch !== expected || !/^[a-f0-9]{40,64}$/.test(head)) return null;
+  const keys = new Set(names.split("\n"));
+  const remoteKey = "branch." + branch + ".remote";
+  const mergeKey = "branch." + branch + ".merge";
+  if (keys.has(remoteKey) || keys.has(mergeKey)) {
+    if (!keys.has(remoteKey) || !keys.has(mergeKey) ||
+        await git("config", "--get-all", remoteKey) !== "origin" ||
+        await git("config", "--get-all", mergeKey) !== "refs/heads/" + branch ||
+        await git("for-each-ref", "--format=%(upstream)", "refs/heads/" + branch) !== "refs/remotes/origin/" + branch) return null;
+  }
+  const base = await git("rev-parse", "--verify", "refs/remotes/origin/HEAD");
+  if (base === head || await git("tag", "--list", branch)) return null;
+  if (await git("rev-parse", "--is-shallow-repository") !== "false") return null;
+  const range = base + ".." + head;
+  const commits = Number(await git("rev-list", "--count", "--max-count=101", range));
+  if (!Number.isInteger(commits) || commits < 1 || commits > 100) return null;
+  const files = await git("log", "--no-notes", "--format=", "--no-ext-diff", "--no-textconv", "--no-renames", "-m", "--name-only", "-z", range);
+  if (files.split("\0").some((name) => sensitive(name, false) || /(?:^|\/)(?:\.github\/workflows|\.gitmodules|\.gitlab-ci\.yml)(?:\/|$)/i.test(name))) return null;
+  const tracking = "refs/remotes/origin/" + branch;
+  const cached = await git("for-each-ref", "--format=%(refname) %(objectname)", tracking);
+  const cachedHead = cached.split(" ")[1];
+  if (cached && (cached !== tracking + " " + cachedHead || !/^[a-f0-9]{40,64}$/.test(cachedHead))) return null;
+  if (operation.kind === "pr") {
+    if ((operation.repo && operation.repo !== repo) || defaultRef !== "origin/" + operation.base ||
+        cachedHead !== head) return null;
+  }
+  return { repo, branch, head, defaultRef, base, commits, cachedHead };
+}
+
+export async function localProof(operation: Operation, cwd: string, signal: AbortSignal) {
+  if (operation.kind !== "inspect" && operation.kind !== "test") return null;
+  if (operation.command.startsWith("git ") && operation.command !== "git --version" && !await verifiedGit(cwd, signal)) {
+    throw new Error("Unverified repository root");
+  }
+  const script = /^(?:npm|pnpm|yarn) (?:run )?(test|check|typecheck|lint)$/.exec(operation.command)?.[1];
+  const path = script ? "package.json" : operation.path;
+  if (!path) return null;
+  let current = await realpath(cwd);
+  for (const part of path.split("/")) {
+    signal.throwIfAborted();
+    current = join(current, part);
+    if ((await lstat(current)).isSymbolicLink()) throw new Error("Indirect path");
+  }
+  const info = await lstat(current);
+  const directory = operation.command.startsWith("ls ");
+  if (directory ? !info.isDirectory() : !info.isFile() || info.nlink !== 1 || info.size > 512_000) {
+    throw new Error("Unsafe local target");
+  }
+  if (script) {
+    const manifest = JSON.parse(await readFile(current, { encoding: "utf8", signal }));
+    const scripts = manifest?.scripts;
+    if (!scripts || !safeScript(scripts, script)) throw new Error("Opaque project script");
+  }
+  return { directory, size: info.size, device: info.dev, inode: info.ino, modified: info.ctimeMs };
+}
+
+function safeScript(scripts: Record<string, unknown>, name: string): boolean {
+  const value = scripts[name];
+  if (typeof value !== "string" || "pre" + name in scripts || "post" + name in scripts) return false;
+  if (name === "check" && value === "npm run typecheck && npm test") {
+    return safeScript(scripts, "typecheck") && safeScript(scripts, "test");
+  }
+  return /^(?:tsc --noEmit|eslint \.|vitest run|jest|node --test(?: [\w][\w/-]*\.test\.[cm]?[jt]s)*)$/.test(value);
+}
