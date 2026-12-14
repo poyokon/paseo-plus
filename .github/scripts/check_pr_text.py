@@ -14,6 +14,14 @@ from public_text import check_public_text, normalize_text
 
 TITLE = re.compile(r"[a-z][a-z0-9-]*(?:\([^\s()]+\))?!?: \S[^\r\n]*")
 SHA = re.compile(r"[0-9a-f]{40}")
+_BLANK_FILLERS = frozenset("\u115f\u1160\u2800\u3164\uffa0")
+_FORBIDDEN_TITLE_CATEGORIES = frozenset(("Cc", "Cs", "Zl", "Zp"))
+
+
+def _is_visible_base(ch: str) -> bool:
+    if ch in _BLANK_FILLERS:
+        return False
+    return unicodedata.category(ch)[0] in ("L", "N", "P", "S")
 
 
 def check_commits(base: str, head: str, *, local: bool) -> None:
@@ -55,8 +63,15 @@ def check_pr(title: str, body: str | None, *, local: bool = False) -> None:
     if (
         not TITLE.fullmatch(title)
         or not TITLE.fullmatch(normalized_title)
-        or any(unicodedata.category(ch) in ("Cc", "Cs") for ch in normalized_title)
+        or any(unicodedata.category(ch) in _FORBIDDEN_TITLE_CATEGORIES for ch in title)
+        or any(
+            unicodedata.category(ch) in _FORBIDDEN_TITLE_CATEGORIES
+            for ch in normalized_title
+        )
     ):
+        raise ValueError("Use a Conventional Commits title, e.g. fix(ui): align rows.")
+    description = normalized_title.split(": ", 1)[1]
+    if not any(_is_visible_base(ch) for ch in description):
         raise ValueError("Use a Conventional Commits title, e.g. fix(ui): align rows.")
     if body is not None and not isinstance(body, str):
         raise ValueError("Invalid PR description.")
