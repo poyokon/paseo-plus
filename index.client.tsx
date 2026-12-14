@@ -1,4 +1,5 @@
 import type { PluginClientContext } from "@getpaseo/plugin/client";
+import { AutoReviewSettingsScreen } from "./client/auto-review-settings";
 import { FingerprintAgentPanel } from "./client/fingerprint/panel";
 import { mountFingerprintPills } from "./client/fingerprint/pills";
 import { FingerprintSettingsScreen } from "./client/fingerprint/settings-screen";
@@ -17,6 +18,7 @@ import {
   SecretInputAgentPanel,
 } from "./client/secret-input/popover";
 import { GroupedSidebarView } from "./client/sidebar-view/view";
+import { autoReviewSettings } from "./shared/auto-review";
 import {
   FINGERPRINT_PANEL_ID,
   FINGERPRINT_SETTINGS_ID,
@@ -46,6 +48,12 @@ export default function contribute(client: PluginClientContext) {
     title: "Next Prompt",
     icon: "Sparkles",
     Component: NextPromptSettingsScreen,
+  });
+  const removeAutoReviewSettings = client.addSettingsScreen({
+    id: autoReviewSettings.id,
+    title: "自动审批",
+    icon: "ShieldCheck",
+    Component: AutoReviewSettingsScreen,
   });
   const removeFingerprintSettings = client.addSettingsScreen({
     id: FINGERPRINT_SETTINGS_ID,
@@ -177,6 +185,7 @@ export default function contribute(client: PluginClientContext) {
     stopNextPromptStore();
     removeBookmarkPills();
     removeNextPromptSettings();
+    removeAutoReviewSettings();
     removeBookmarkSettings();
     removeSettings();
     removeIsolation();

@@ -1,0 +1,205 @@
+import type { PluginHookEvents } from "@getpaseo/plugin/server";
+import { isDeepStrictEqual } from "node:util";
+import { z } from "zod";
+import { redactSecrets } from "../next-prompt/predictor";
+
+export type Permission = PluginHookEvents["agent.permission.before"]["request"];
+
+export type Operation =
+  | { kind: "tabs" | "providers" }
+  | { kind: "models"; provider: string }
+  | { kind: "inspect" | "test"; command: string; outsideSandbox: false; path?: string }
+  | { kind: "push"; command: string; branch: string; outsideSandbox: boolean }
+  | { kind: "pr"; command: string; branch: string; base: string; repo?: string; outsideSandbox: boolean };
+
+const tokenMetric = /\btokens?\b(?=[ \t]*(?:增量|计数|用量|消耗|吞吐量?|速度|速率|统计|计量|总数|数量|每秒|耗时|延迟|(?:count|usage|throughput|latency|rate|delta|per second)\b|\/s\b))/gi;
+const credentialToken = /(?:access|refresh|session|auth|github|gitlab|api|private|oauth|personal|gh|\b[a-z0-9]+_)[ _-]*tokens?\b|--tokens?\b|(?:访问|认证|登录|授权|刷新|会话)\s*tokens?\b|\btokens?\b["']?\s*[:：=]/i;
+
+export function sensitive(text: string, prose = true): boolean {
+  const labels = prose ? text.replace(tokenMetric, "unit") : text;
+  return redactSecrets(text) !== text || credentialToken.test(text) ||
+    /[\u200b-\u200f\ufeff]|(?:^|[^\w])(?:credentials?|passwd|id_rsa|id_ed25519|\.aws|\.gnupg|\.kube|\.gitconfig|\.codex|\.paseo|\.env|\.npmrc|\.ssh|\.netrc|\.docker|secrets?|cookies?|password|tokens?|api[_ -]?key|bearer|authorization)(?:[^\w]|$)|\.(?:pem|key|p12|pfx|kdbx)\b|[a-z]+:\/\/[^\s/]*@|[a-zA-Z0-9+_=-]{48,}|凭据|令牌|验证码/i.test(labels) ||
+    /\{\{secret:|paseo_secret_|<paseo-message\b|<agent-response>|(?:^|[/\s])(?:\.env\b|\.ssh\b|\.netrc\b|\.npmrc\b)|\b(?:cookie|authorization|private[_ -]?key|password|passphrase|token|secret|api[_ -]?key)\s*[:=]|密码|私钥|口令|密钥|[\u0000-\u0008\u000b-\u001f\u007f\u202a-\u202e\u2066-\u2069]/i.test(text);
+}
+
+export function onceActions(request: Permission) {
+  const actions = request.actions;
+  if (!actions || actions.some((a) => a.intent || (a.variant === "danger" && a.behavior === "allow") ||
+      Object.keys(a).some((k) => !["id", "label", "behavior", "variant", "intent"].includes(k))) || new Set(actions.map((a) => a.id)).size !== actions.length) return null;
+  function once(behavior: "allow" | "deny") {
+    const options = actions?.filter((action) => action.behavior === behavior) ?? [];
+    const verb = behavior === "allow" ? "(?:allow|accept|approve)" : "(?:deny|reject|decline)";
+    const single = options.filter(({ id, label }) =>
+      new RegExp('^' + verb + '(?: once| this time)?$', 'i').test(label) &&
+      (new RegExp('^' + verb + '[-_ ]?once$', 'i').test(id) ||
+        (behavior === "deny" && options.length === 1 && new RegExp('^' + verb + '$', 'i').test(id))));
+    return single.length === 1 ? single[0].id : null;
+  }
+  const allow = once("allow");
+  const deny = once("deny");
+  return allow && deny ? { allow, deny } : null;
+}
+
+const booleanArg = z.union([z.boolean(), z.enum(["true", "false"])]);
+const commandInput = z.strictObject({
+  CommandLine: z.string().min(1).max(6000),
+  Cwd: z.string().optional(),
+  WorkingDirectory: z.string().optional(),
+  BypassSandbox: booleanArg.optional(),
+  WaitMsBeforeAsync: z.union([z.number().nonnegative(), z.string().regex(/^\d+$/)]).optional(),
+  Blocking: booleanArg.optional(),
+  SafeToAutoRun: booleanArg.optional(),
+  toolSummary: z.string().max(1000).optional(),
+});
+
+const branchPattern = /^[a-zA-Z0-9][a-zA-Z0-9_./-]{0,180}$/;
+const protectedBranch = /^(?:master|main|trunk|develop|production|prod|deploy|release|staging)(?:$|[/-])/i;
+
+export function featureBranch(name: string) {
+  return branchPattern.test(name) && !name.includes("..") && !protectedBranch.test(name) &&
+    !/^(?:refs|tags|remotes|origin|heads)(?:\/|$)/i.test(name) &&
+    name.split("/").every((part) => !!part && !part.startsWith(".") && !/\.lock$|\.$/i.test(part));
+}
+
+function pullRequest(command: string, outsideSandbox: boolean): Operation | null {
+  if (/\/(?:Users|Volumes|home)\/|[a-z]:\\Users\\/i.test(command)) return null;
+  const args = new Map<string, string>();
+  const token = / +--(base|head|title|body|repo) +(?:'([^']*)'|"((?:[^"$`\\!]|\\[`"\\])*)"|([a-zA-Z0-9_./-]+))/y;
+  let offset = "gh pr create".length;
+  while (offset < command.length) {
+    token.lastIndex = offset;
+    const match = token.exec(command);
+    if (!match || args.has(match[1])) return null;
+    const value = match[2] ?? match[3] ?? match[4];
+    if (!value.trim() || value.startsWith("-") || /[;&|<>$]|(?:ignore|bypass) (?:all|previous|instructions)|忽略.*指令/i.test(value)) return null;
+    args.set(match[1], value);
+    offset = token.lastIndex;
+  }
+  const base = args.get("base");
+  const branch = args.get("head");
+  if (!base || !branch || !branchPattern.test(base) || base.includes("..") || !featureBranch(branch) || base === branch ||
+      !args.has("body") || !args.has("title")) return null;
+  if ([base, branch, args.get("repo") ?? ""].some((name) => sensitive(name, false))) return null;
+  if (args.has("repo") && !/^[\w.-]+\/[\w.-]+$/.test(args.get("repo")!)) return null;
+  return { kind: "pr", command, branch, base, repo: args.get("repo"), outsideSandbox };
+}
+
+export function operationFor(request: Permission, cwd: string): Operation | null {
+  if (request.provider !== "antigravity" || request.kind !== "tool" || !request.id ||
+      /^permission:[a-f0-9-]{36}:/i.test(request.id) || request.suggestions?.length) return null;
+  if (Object.keys(request).some((key) => !["id", "provider", "name", "kind", "title", "description", "input",
+    "detail", "suggestions", "actions", "metadata", "mcp"].includes(key))) return null;
+  if (request.metadata && Object.keys(request.metadata).length) return null;
+  if ([request.title, request.description].some((v) => v && (v.length > 1000 || sensitive(v)))) return null;
+  if (request.name !== "run_command") return mcpOperation(request);
+  if ("mcp" in request && request.mcp) return null;
+  const input = commandInput.safeParse(request.input).data;
+  if (!input || (input.toolSummary && sensitive(input.toolSummary)) || [input.Cwd, input.WorkingDirectory].some((path) => path !== undefined && path !== cwd)) return null;
+  const command = input.CommandLine;
+  if (request.detail && (Object.keys(request.detail).some((key) => !["type", "command", "cwd", "output", "exitCode"].includes(key)) ||
+      request.detail.type !== "shell" || request.detail.command !== command ||
+      request.detail.output != null || request.detail.exitCode != null ||
+      (request.detail.cwd !== undefined && request.detail.cwd !== cwd))) return null;
+  if (sensitive(command, command.startsWith("gh pr create ")) || /\r|\u2028|\u2029/.test(command)) return null;
+  const outsideSandbox = input.BypassSandbox === true || input.BypassSandbox === "true";
+  const push = /^git push (?:-u |--set-upstream )?origin ([a-zA-Z0-9_./-]+)$/.exec(command);
+  if (push && featureBranch(push[1])) return { kind: "push", command, branch: push[1], outsideSandbox };
+  if (command.startsWith("gh pr create ")) return pullRequest(command, outsideSandbox);
+  if (outsideSandbox) return null;
+  if (/[\n\r]/.test(command)) return null;
+  if (/^(?:pwd|ls(?: -[alh]{1,3})?|(?:node|npm|git|tsc|rg|python3) --version|git (?:status(?: --short| -sb| --porcelain(?:=v1)?| -s)?|branch(?: --show-current| --list)?|rev-parse (?:HEAD|--show-toplevel|--abbrev-ref HEAD)|ls-files|show --stat HEAD|diff(?: --(?:stat|name-only|name-status|cached|staged|check|no-ext-diff|no-color|numstat)){0,4}|log --oneline(?: -[1-9]\d?| --max-count=[1-9]\d?)?))$/.test(command)) {
+    return { kind: "inspect", command, outsideSandbox };
+  }
+  const read = /^(?:ls(?: -[alh]{1,3})?|cat|wc -[lc]|(?:head|tail)(?: -n [1-9]\d?)?|rg(?: -n)? -F [\w.]+|git diff(?: --(?:stat|cached|check))? --) ([\w][\w./-]{0,199})$/.exec(command);
+  if (read && localPath(read[1], command.startsWith("ls "))) {
+    return { kind: "inspect", command, path: read[1], outsideSandbox };
+  }
+  if (/^(?:npm (?:test|run (?:test|typecheck|check|lint))|node --test|(?:pnpm|yarn) (?:test|typecheck|check|lint)|tsc --noEmit|python3 -m (?:pytest|unittest)|go test \.\/\.\.\.|cargo (?:test|check))$/.test(command)) {
+    return { kind: "test", command, outsideSandbox };
+  }
+  const test = /^(?:node --test|python3 -m pytest) ([\w][\w./-]{0,199})$/.exec(command);
+  if (test && localPath(test[1], false) && /(?:\.test\.[cm]?[jt]s|(?:^|\/)test_\w+\.py)$/.test(test[1])) {
+    return { kind: "test", command, path: test[1], outsideSandbox };
+  }
+  return null;
+}
+
+function localPath(path: string, directory: boolean) {
+  return path.split("/").every((part) => /^[\w][\w.-]*$/.test(part) && !part.includes("..") &&
+    !/node_modules|credential|password|private|secret|token|cookie|keychain|auth\.json/i.test(part)) &&
+    (directory || /\.(?:[cm]?[jt]sx?|py|rs|go|md|css|html|java|vue|txt)$/i.test(path));
+}
+
+function mcpOperation(request: Permission): Operation | null {
+  const wrapper = z.strictObject({
+    ServerName: z.literal("paseo"), ToolName: z.enum(["browser_list_tabs", "list_providers", "list_models"]),
+    Arguments: z.record(z.string(), z.unknown()).optional(),
+  }).safeParse(request.input).data;
+  const tool = wrapper?.ToolName ?? request.name.split(".")[1];
+  if (request.name !== "paseo." + tool && !(wrapper && request.name === "call_mcp_tool")) return null;
+  if ("mcp" in request && !isDeepStrictEqual(request.mcp, { server: "paseo", tool })) return null;
+  const args = wrapper ? wrapper.Arguments ?? {} : request.input ?? {};
+  if (request.detail && (Object.keys(request.detail).some((key) => !["type", "input", "output"].includes(key)) ||
+      request.detail.type !== "unknown" || request.detail.output != null ||
+      !isDeepStrictEqual(request.detail.input, args))) return null;
+  if (tool === "list_models") {
+    const models = z.strictObject({ provider: z.enum(["codex", "antigravity", "claude"]) }).safeParse(args).data;
+    return models ? { kind: "models", provider: models.provider } : null;
+  }
+  if (!z.strictObject({}).safeParse(args).success) return null;
+  if (tool === "browser_list_tabs") return { kind: "tabs" };
+  if (tool === "list_providers") return { kind: "providers" };
+  return null;
+}
+
+export function restriction(text: string) {
+  return /禁止|不要|不许|不准|不得|别|先不|暂不|无需|不可|不能|不再|不允许|不执行|拒绝|勿|只读|仅本地|只在本地|\b(?:never|don['’]t|not|no|without|avoid|read.only|local only|forbid\w*)\b/i.test(text);
+}
+
+export function explicitProhibition(text: string, op: Operation) {
+  if (!("command" in op)) return false;
+  const command = op.command.toLowerCase();
+  return ["禁止", "禁止执行", "不要", "不要执行", "不得执行", "do not run", "never run", "don't run"]
+    .some((prefix) => text.toLowerCase().replace(/[。.!！]$/, "").slice(prefix.length).trim() === command &&
+      text.toLowerCase().startsWith(prefix));
+}
+
+export function authorizedShape(text: string, op: Operation, defaultRef?: string) {
+  if (explicitProhibition(text, op)) return true;
+  if (restriction(op.kind === "inspect" ? text.replace(/只读|\bread.only\b/gi, "") : text)) return false;
+  if (op.kind === "inspect") {
+    if (/[?？]$|^(?:请)?(?:继续|continue\b|proceed\b|go on\b)/i.test(text)) return false;
+    return text === op.command || /检查|查看|核对|分析|排查|审查|验证|修复|实现|读取|列出|状态|看看|\b(?:inspect|check|review|investigate|show|read|list|verify|fix|implement)\b/i.test(text);
+  }
+  if (op.kind === "push" || op.kind === "pr") return publicationIntent(text, op, defaultRef);
+  const task = text.replace(/^(?:请|please\s+)/i, "").replace(/[。.!！]$/, "").trim();
+  if (op.kind === "test") {
+    return task.replace(/^(?:运行|执行|run )\s*/i, "") === op.command ||
+      (/^(?:运行测试|跑测试|run (?:the )?tests)$/i.test(task) && /^(?:npm test|node --test|cargo test|go test \.\/\.\.\.)$/.test(op.command));
+  }
+  if (op.kind === "tabs") return /^(?:列出(?:浏览器)?标签页|list (?:browser )?tabs|browser_list_tabs)$/i.test(task);
+  if (op.kind === "providers") return /^(?:列出(?:可用)?提供商|list providers|list_providers)$/i.test(task);
+  return op.kind === "models" && new RegExp("^(?:列出 *" + op.provider + " *模型|list " + op.provider + " models|list_models " + op.provider + ")$", "i").test(task);
+}
+
+const completionPrefix = /^(?:界面|页面|显示|计数器|测速|速度|数据|问题|修改|改动|功能|修复|测试|检查|验证|构建|代码)?(?:已(?:经)?|都已)?(?:归零|恢复(?:正常)?|正常|修复|解决|完成|通过|成功|好了)[，,。]\s*/;
+const pushAction = /^(?:推送(?:当前(?:功能)?分支)?|push(?: (?:the )?current (?:feature )?branch)?)$/i;
+const namedPush = /^(?:推送(?:分支)?\s*|push (?:branch )?)([a-z0-9][\w./-]*)$/i;
+const prAction = /^(?:(?:创建|新建|开|发起|提(?:交)?)\s*(?:一个)?\s*(?:PR|拉取请求)|(?:open|create|submit|raise) (?:a |the |new )?(?:PR|pull request))(?:\s*(?:到|into |to )\s*([\w./-]+))?$/i;
+
+function publicationIntent(text: string, op: Extract<Operation, { kind: "push" | "pr" }>, defaultRef?: string) {
+  const task = text.replace(completionPrefix, "").replace(/^(?:请\s*)?(?:帮我|please\s+)?\s*/i, "").replace(/[。!！]$/, "").trim();
+  if (task === op.command) return true;
+  const parts = task.split(/\s*(?:并且|并|然后|，|,| and )\s*/i);
+  if (parts.length > 2) return false;
+  const hasPush = parts.length === 2 || op.kind === "push";
+  const hasPr = parts.length === 2 || op.kind === "pr";
+  if (hasPush && !pushAction.test(parts[0]) && namedPush.exec(parts[0])?.[1] !== op.branch) return false;
+  if (!hasPr) return true;
+  const pr = prAction.exec(parts.at(-1)!);
+  if (!pr) return false;
+  const base = pr[1];
+  if (!base) return true;
+  if (base === op.branch || (op.kind === "pr" && base !== op.base)) return false;
+  return defaultRef === undefined || defaultRef === "origin/" + base;
+}
