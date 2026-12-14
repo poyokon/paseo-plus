@@ -135,7 +135,7 @@ class Connection {
     const risk = riskLevel === "critical" ? "high" : riskLevel;
     if (outcome === "deny") return { decision: "deny", authorization: "forbidden", risk };
     const authorization = userAuthorization === "high" ? "explicit"
-      : evidence.operation.kind === "inspect" && risk === "low" ? "necessary" : "unclear";
+      : userAuthorization === "medium" && evidence.operation.kind === "inspect" && risk === "low" ? "necessary" : "unclear";
     return { decision: "allow", risk, authorization };
   }
 }

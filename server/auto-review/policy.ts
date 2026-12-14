@@ -169,7 +169,13 @@ export function authorizedShape(text: string, op: Operation, defaultRef?: string
   if (restriction(op.kind === "inspect" ? text.replace(/只读|\bread.only\b/gi, "") : text)) return false;
   if (op.kind === "inspect") {
     if (/[?？]$|^(?:请)?(?:继续|continue\b|proceed\b|go on\b)/i.test(text)) return false;
-    return text === op.command || /检查|查看|核对|分析|排查|审查|验证|修复|实现|读取|列出|状态|看看|\b(?:inspect|check|review|investigate|show|read|list|verify|fix|implement)\b/i.test(text);
+    if (text === op.command) return true;
+    if (op.path) {
+      const target = /^(?:(?:请)?(?:仅|只)?(?:检查|查看|核对|分析|排查|审查|读取|列出|看看)\s*|(?:please )?(?:only )?(?:inspect|check|review|show|read|list) +)(?:\.\/)?([\w][\w./-]*?)[。!！]?$/i.exec(text);
+      return target?.[1] === op.path;
+    }
+    if (/[\/\\]|[\w-]+\.[\w-]+|仅限|仅查看|只看|只查看|\bonly\b/i.test(text)) return false;
+    return /检查|查看|核对|分析|排查|审查|验证|修复|实现|读取|列出|状态|看看|\b(?:inspect|check|review|investigate|show|read|list|verify|fix|implement)\b/i.test(text);
   }
   if (op.kind === "push" || op.kind === "pr") return publicationIntent(text, op, defaultRef);
   const task = text.replace(/^(?:请|please\s+)/i, "").replace(/[。.!！]$/, "").trim();

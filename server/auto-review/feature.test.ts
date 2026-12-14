@@ -36,9 +36,20 @@ const command = (text: string): Permission => ({
 });
 
 const project = await mkdtemp(join(tmpdir(), "review-git-"));
+const gitBin = await mkdtemp(join(tmpdir(), "review-git-bin-"));
+const previousPath = process.env.PATH!;
+await writeFile(join(gitBin, "git"), [
+  "#!/bin/sh",
+  "export GIT_CONFIG_NOSYSTEM=1",
+  "export PATH=${PATH#*:}",
+  'exec git "$@"',
+].join("\n"), { mode: 0o700 });
+process.env.PATH = gitBin + ":" + previousPath;
 const previousHome = process.env.HOME;
 process.env.HOME = project;
 after(async () => {
+  process.env.PATH = previousPath;
+  await rm(gitBin, { recursive: true, force: true });
   if (previousHome === undefined) delete process.env.HOME;
   else process.env.HOME = previousHome;
   await rm(project, { recursive: true, force: true });
@@ -749,7 +760,7 @@ async function fakeGuardian(t: TestContext, reply: string) {
     '    if (mode === "missing" || mode === "error") return console.log(JSON.stringify({ id, error: { code: mode === "missing" ? -32601 : -32000 } }));',
     '    result = { callId: mode === "wrong" ? "other" : params.toolCall.call_id, assessment: {',
     '      outcome: mode === "deny" ? "deny" : "allow", rationale: "private data",',
-    '      riskLevel: mode === "high" ? "critical" : "low", userAuthorization: "high" } };',
+    '      riskLevel: mode === "high" ? "critical" : "low", userAuthorization: ["low", "unknown", "medium"].includes(mode) ? mode : "high" } };',
     '  }',
     '  console.log(JSON.stringify({ id, result }));',
     '});',
@@ -863,4 +874,39 @@ test("tab listing uses only the configured fallback or stays manual without a na
     else assert.equal(f.history()[0].reason, "incompatible");
   }
   await assert.rejects(cli.calls(), { code: "ENOENT" });
+});
+
+test("native low-risk reads require sufficient authorization and a matching path", async (t) => {
+  const cwd = await temp(t);
+  for (const path of ["README.md", "other.md"]) await writeFile(join(cwd, path), "sample");
+  for (const mode of ["unknown", "low", "medium", "allow"]) {
+    const cli = await fakeGuardian(t, mode);
+    const f = fixture(undefined, 3000, cwd, cli.binary);
+    t.after(f.dispose);
+    f.user.text = "请只查看 README.md";
+    for (const cmd of ["cat other.md", "ls", "cat README.md"]) {
+      f.setRequest({ ...command(cmd), id: cmd });
+      await f.start();
+    }
+    assert.equal(f.responses.length, ["allow", "medium"].includes(mode) ? 1 : 0);
+    assert.equal(f.reviews.length, 0);
+    const requests = (await cli.calls()).filter(x => x.method === "thread/guardianReview");
+    assert.equal(requests.length, 1);
+    assert.equal(JSON.parse(requests[0].params.toolCall.arguments).cmd, "cat README.md");
+  }
+  const op = operationFor(command("cat other.md"), cwd)!;
+  for (const text of ["查看 README.md", "read src/other.md", "only read README.md", "检查工作区"]) {
+    assert.equal(authorizedShape(text, op), false);
+  }
+});
+
+test("repository filters still block review with system configuration isolated", async (t) => {
+  const cwd = await temp(t);
+  execFileSync("git", ["init", "-q"], { cwd });
+  execFileSync("git", ["config", "--local", "filter.sample.clean", "cat"], { cwd });
+  const f = fixture(undefined, 3000, cwd);
+  t.after(f.dispose);
+  await f.start();
+  assert.equal(f.reviews.length, 0);
+  assert.equal(f.history()[0].reason, "target");
 });
