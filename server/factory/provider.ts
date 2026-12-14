@@ -7,8 +7,8 @@ import { z } from "zod";
 import {
   FACTORY_GATE_POLICIES, FACTORY_GATE_POLICY_LABELS, FACTORY_PROVIDER_ID, FACTORY_STAGE_META,
   FACTORY_TEMPLATES, FACTORY_TIMELINE_KIND, FACTORY_TIMELINE_VERSION,
-  FactoryGatePolicySchema, FactoryTemplateIdSchema,
-  type FactoryGate, type FactoryGatePolicy, type FactoryRun, type FactoryTemplateId, type FactoryTimelineData,
+  canRejectRework, FactoryGatePolicySchema, FactoryTemplateIdSchema,
+  type FactoryGate, type FactoryRun, type FactoryTemplateId, type FactoryTimelineData,
 } from "../../shared/factory";
 import type { FactoryOrchestrator } from "./orchestrator";
 import type { PaseoApi } from "./profiles";
@@ -17,11 +17,15 @@ export const FACTORY_AGENT_ENV = "PASEO_PLUS_FACTORY_AGENT_ID";
 const supported = [
   "prompt.message", "session.persistence", "session.configure", "permission", "timeline.plugin", "request.cancel",
 ];
+const providerMode = z.union([FactoryGatePolicySchema, z.literal("local-checks")]);
 const catalog = {
   models: FACTORY_TEMPLATES.map(({ id, label, description }) => ({
     id, label, description, isDefault: id === "standard-delivery",
   })),
-  modes: FACTORY_GATE_POLICIES.map(id => ({ id, label: FACTORY_GATE_POLICY_LABELS[id] })),
+  modes: [
+    ...FACTORY_GATE_POLICIES.map(id => ({ id, label: FACTORY_GATE_POLICY_LABELS[id] })),
+    { id: "local-checks", label: "自动开发 · 授权本地 Git 检查和项目测试" },
+  ],
   defaultModel: "standard-delivery", defaultMode: "strict-gates",
 };
 const persisted = z.object({ agentId: z.string(), workspaceId: z.string(), runId: z.string().nullable() });
@@ -29,10 +33,12 @@ type Context = { agentId: string; workspaceId: string; cwd: string; paseo: Paseo
 type Session = Context & {
   id: string;
   model: FactoryTemplateId;
-  mode: FactoryGatePolicy;
+  mode: z.infer<typeof providerMode>;
   runId: string | null;
   permissionGate?: FactoryGate;
   revision?: string;
+  expectedStageId?: FactoryRun["currentStageId"];
+  expectedRevision?: number;
 };
 type Prompt = Extract<ProviderInput, { type: "session.prompt" }>;
 type Open = Extract<ProviderInput, { type: "session.open" }>;
@@ -44,8 +50,11 @@ function persistence({ agentId, workspaceId, runId }: Session) {
 function timelineData(run: FactoryRun): FactoryTimelineData {
   const { id, workspaceId, title, status: runStatus, currentStageId, currentRole, reworkCount, maxAutoRework } = run;
   return {
-    runId: id, workspaceId, title, status: runStatus, currentStageId, currentRole, reworkCount, maxAutoRework,
-    summary: run.pendingGate?.summary ?? run.history.at(-1)?.detail ?? FACTORY_STAGE_META[currentStageId].title,
+    runId: id, workspaceId, title: run.factoryName ? run.factoryName + " · " + title : title, status: runStatus, currentStageId, currentRole, reworkCount, maxAutoRework,
+    pendingPermission: run.pendingPermission,
+    skippedCoreStages: run.skippedCoreStages,
+    summary: run.pendingPermission ? "等待授权 · " + run.pendingPermission.title :
+      run.pendingGate?.summary ?? run.history.at(-1)?.detail ?? FACTORY_STAGE_META[currentStageId].title,
     pendingGateTitle: run.pendingGate?.title ?? null,
   };
 }
@@ -96,7 +105,9 @@ export function createFactoryProvider(engine: FactoryOrchestrator) {
           emit({ type: "session.permission_resolved", sessionId, permissionId: session.permissionGate.id });
           session.permissionGate = undefined;
         }
-        const revision = [run.id, run.status, run.currentStageId, run.reworkCount, gate?.id,
+        session.expectedStageId = run.currentStageId;
+        session.expectedRevision = run.revision;
+        const revision = [run.id, run.pendingPermission?.permissionId, run.pendingPermission?.agentId, run.status, run.currentStageId, run.reworkCount, gate?.id,
           run.stages.find(stage => stage.id === run.currentStageId)?.attempt].join(":");
         if (replay && revision !== session.revision) {
           const data = timelineData(run);
@@ -124,8 +135,9 @@ export function createFactoryProvider(engine: FactoryOrchestrator) {
             actions: [
               { id: "approve", label: issue ? "创建 Issue" : gate.kind === "manual_intervention" ? "重试" : "批准",
                 behavior: "allow", variant: "primary" },
-              issue ? { id: "skip", label: "跳过建单", behavior: "deny", variant: "secondary" }
-                : { id: "reject_rework", label: "打回", behavior: "deny", variant: "secondary" },
+              ...(issue ? [{ id: "skip", label: "跳过建单", behavior: "deny", variant: "secondary" } as const]
+                : canRejectRework(gate) ? [{ id: "reject_rework", label: "打回", behavior: "deny", variant: "secondary" } as const]
+                : []),
             ],
           } });
         }
@@ -155,7 +167,7 @@ export function createFactoryProvider(engine: FactoryOrchestrator) {
         const session: Session = {
           ...context, id: sessionId, runId: run?.id ?? null,
           model: run?.templateId ?? FactoryTemplateIdSchema.parse(config.model ?? catalog.defaultModel),
-          mode: run?.gatePolicy ?? FactoryGatePolicySchema.parse(config.mode ?? catalog.defaultMode),
+          mode: run?.reviewLocalChecks ? "local-checks" : run?.gatePolicy ?? providerMode.parse(config.mode ?? catalog.defaultMode),
         };
         sessions.set(sessionId, session);
         emit({
@@ -170,17 +182,23 @@ export function createFactoryProvider(engine: FactoryOrchestrator) {
       async function handleText(session: Session, text: string) {
         const { workspaceId, agentId, paseo, runId } = session;
         if (!runId) {
+          const named = /^(?:工厂名称|Factory name)[：:]([^\r\n]{1,48})\r?\n([\s\S]+)$/.exec(text);
           const run = await engine.startRun({
-            workspaceId, requirement: text, templateId: session.model, gatePolicy: session.mode, providerAgentId: agentId,
+            workspaceId, factoryName: named?.[1], requirement: named?.[2] ?? text,
+            templateId: session.model, providerAgentId: agentId,
+            gatePolicy: session.mode === "local-checks" ? "strict-gates" : session.mode,
+            reviewLocalChecks: session.mode === "local-checks",
           }, paseo);
-          return "已启动软件工厂「" + run.title + "」，可在看板追踪进度和处理门禁。";
+          return "已启动软件工厂「" + run.factoryName + "」，可在看板追踪进度和处理门禁。";
         }
         const controls = new Map([
           ["暂停", "pause"], ["继续", "resume"], ["重试", "retry_stage"], ["取消", "cancel"],
         ] as const);
         const action = [...controls].find(([key]) => key === text)?.[1];
         if (action) {
-          await engine.controlRun({ runId, action }, paseo);
+          await engine.controlRun({
+            runId, action, expectedStageId: session.expectedStageId, expectedRevision: session.expectedRevision,
+          }, paseo);
           return "已执行「" + text + "」。";
         }
         if (text !== "看板" && text !== "状态") {
@@ -227,7 +245,7 @@ export function createFactoryProvider(engine: FactoryOrchestrator) {
               throw new Error("仅可在启动前设置模板和门禁策略");
             }
             const model = changes.model === undefined ? session.model : FactoryTemplateIdSchema.parse(changes.model ?? catalog.defaultModel);
-            const mode = changes.mode === undefined ? session.mode : FactoryGatePolicySchema.parse(changes.mode ?? catalog.defaultMode);
+            const mode = changes.mode === undefined ? session.mode : providerMode.parse(changes.mode ?? catalog.defaultMode);
             Object.assign(session, { model, mode });
             configure(session);
             break;
@@ -246,7 +264,9 @@ export function createFactoryProvider(engine: FactoryOrchestrator) {
           }
           case "session.interrupt":
             if (runId && (await engine.providerRun(session.agentId, session.workspaceId))?.status === "running") {
-              await engine.controlRun({ runId, action: "pause" }, paseo);
+              await engine.controlRun({
+                runId, action: "pause", expectedStageId: session.expectedStageId, expectedRevision: session.expectedRevision,
+              }, paseo);
             }
             break;
           case "session.close":

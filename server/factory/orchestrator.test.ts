@@ -27,6 +27,7 @@ const {
   FACTORY_PROVIDER_ID, FACTORY_TIMELINE_KIND, FactoryTimelineDataSchema, FactoryOverviewSnapshotSchema,
   FactorySettingsSchema, factoryResolveGateRpc,
 } = await import("../../shared/factory");
+const { localChecksFor } = await import("./local-checks");
 const { FactoryOrchestrator } = await import("./orchestrator");
 const { FactoryStore, retainRuns } = await import("./store");
 const { createFactoryRun } = await import("./state-machine");
@@ -48,7 +49,7 @@ function verdict(decision: string, extra = {}) {
   return "结论\n```factory-result\n" + JSON.stringify({ decision, summary: "ok", ...extra }) + "\n```";
 }
 const proceed = verdict("proceed");
-const pass = verdict("pass");
+const pass = verdict("pass", { verificationCommands: ["npm test"] });
 const ready = verdict("ready", { prTitle: "test PR" });
 const rework = verdict("rework", { findings: ["回归用例失败"] });
 const prUrl = "https://example.com/org/repo/pull/7";
@@ -83,6 +84,7 @@ function fakePaseo(replies: Reply[], transformTimeline: TimelineTransform = entr
   const created: Create[] = [];
   const archived = new Set<string>();
   const directoryAgents: { workspaceId: string; labels: Record<string, string>; status: string }[] = [];
+  const interrupted: string[] = [];
   const agents = new Map<string, ReturnType<typeof makeAgent>>();
   let reads = 0;
   function makeAgent(id: string, initial: string) {
@@ -99,7 +101,11 @@ function fakePaseo(replies: Reply[], transformTimeline: TimelineTransform = entr
     }
     return {
       id,
-      refresh: async () => ({ agent: { archivedAt: archived.has(id) ? "archived" : null } }),
+      refresh: async () => ({ agent: {
+        id, workspaceId: "w", labels: created.find(item => item.agentId === id)?.labels,
+        status: "running", archivedAt: archived.has(id) ? "archived" : null,
+      } }),
+      reload: async () => { interrupted.push(id); },
       waitForFinish: () => execute(initial, false),
       run: (prompt: string, options: { activeTurnBehavior: string }) => {
         assert.equal(options.activeTurnBehavior, "queue");
@@ -126,7 +132,7 @@ function fakePaseo(replies: Reply[], transformTimeline: TimelineTransform = entr
       }),
       agents: { async create(options: Create) {
         created.push(options);
-        const agent = makeAgent("agent-" + created.length, options.prompt!);
+        const agent = makeAgent(options.agentId ?? "agent-" + created.length, options.prompt!);
         agents.set(agent.id, agent);
         return agent;
       } },
@@ -136,7 +142,7 @@ function fakePaseo(replies: Reply[], transformTimeline: TimelineTransform = entr
       list: async () => ({ entries: directoryAgents.map(agent => ({ agent })), pageInfo: { nextCursor: null } }),
     },
   } as unknown as PaseoApi;
-  return { paseo, profiles, created, calls, archived, directoryAgents, reads: () => reads };
+  return { paseo, profiles, created, calls, archived, interrupted, directoryAgents, reads: () => reads };
 }
 
 async function fixture(t: TestContext, replies: Reply[], transformTimeline?: TimelineTransform) {
@@ -217,6 +223,7 @@ test("full delivery reuses developer and supervisor, gates dispatch, closing res
     assert.ok(calls[4].prompt.includes(phrase));
   }
   assert.ok(created.every(c => c.title && c.title.length <= 60 && c.labels?.["paseo-plus.factory-run"] === runId));
+  assert.ok(created.every(c => c.background === true));
   assert.equal(created[2].labels?.["paseo-plus.factory-role"], "developer");
   assert.equal(f.notices[0].key, release.pendingGate?.id);
   await assert.rejects(engine.controlRun({
@@ -251,7 +258,7 @@ test("rework over limit stops until approved and archived implementer is replace
 
 test("concurrent decisions on one gate cannot approve its replacement", async t => {
   const f = await fixture(t, [proceed]);
-  const { id: runId } = await f.engine.startRun({ ...input, gatePolicy: "step-by-step" }, f.paseo);
+  const { id: runId } = await f.engine.startRun({ ...input, templateId: "quick-fix", gatePolicy: "step-by-step" }, f.paseo);
   const original = await f.gate("stage_approval");
   const gateId = original.pendingGate!.id;
   const [denial, stale] = await Promise.allSettled([
@@ -363,10 +370,17 @@ test("corruption fallback and bounded retention prefer live work", async t => {
   const path = await temporary(t);
   const store = new FactoryStore(path);
   assert.deepEqual(await store.load(), []);
-  for (const raw of ["{", "[{}]"]) {
+  assert.equal(store.storageWarning, null);
+  for (const raw of ["{", "[{}]", "{}"]) {
     await writeFile(path, raw);
     assert.deepEqual(await store.load(), []);
+    assert.match(store.storageWarning ?? "", raw === "{" ? /JSON/ : /异常/);
+    await assert.rejects(store.save([]), /禁止写入/);
+    assert.equal(await readFile(path, "utf8"), raw);
   }
+  await writeFile(path, "[]");
+  await store.load();
+  assert.equal(store.storageWarning, null);
   const run = createFactoryRun({
     ...input, id: "live", cwd: "repo", projectName: "project", workspaceName: "workspace",
   }, new Date(0).toISOString());
@@ -422,14 +436,18 @@ test("direct provider handshake, prompt, replay, native approval and dashboard r
   assert.equal(catalog.defaultModel, "standard-delivery");
   assert.equal(catalog.defaultMode, "strict-gates");
   assert.deepEqual(catalog.models.map(m => m.id), ["standard-delivery", "quick-fix"]);
-  assert.deepEqual(catalog.modes.map(m => m.id), ["strict-gates", "step-by-step"]);
+  assert.deepEqual(catalog.modes.map(m => m.id), ["strict-gates", "step-by-step", "local-checks"]);
   await send(openRequest);
   assert.deepEqual(events.slice(1).map(e => e.type), ["session.opened", "session.config", "session.ready"]);
-  await send({ type: "session.configure", sessionId: "session", requestId: "c", changes: { model: "quick-fix" } });
+  await send({ type: "session.configure", sessionId: "session", requestId: "c", changes: { model: "quick-fix", mode: "local-checks" } });
   assert.equal(last("session.config")?.config.model, "quick-fix");
   assert.equal(last("request.completed")?.requestId, "c");
-  await send(message("新增功能"));
+  await send(message("工厂名称：搜索改进\n新增功能"));
   const release = await f.gate("release");
+  assert.equal(release.factoryName, "搜索改进");
+  assert.equal(release.reviewLocalChecks, true);
+  assert.equal(release.gatePolicy, "strict-gates");
+  assert.equal(release.title, "新增功能");
   assert.equal(release.providerAgentId, "parent");
   assert.equal(release.templateId, "quick-fix");
   assert.equal(events.filter(e => e.type === "session.prompt_result").length, 1);
@@ -471,7 +489,7 @@ test("interrupt pauses, resume waits for stage approval, denial sends work back"
   provider.remember({ agentId: "parent", workspaceId: "w", cwd: "repo", paseo: f.paseo });
   const { send, last } = await connect(provider);
   await send(openRequest);
-  await send({ type: "session.configure", requestId: "step", sessionId: "session", changes: { mode: "step-by-step" } });
+  await send({ type: "session.configure", requestId: "step", sessionId: "session", changes: { model: "quick-fix", mode: "step-by-step" } });
   await send(message("任务"));
   await waitUntil(() => f.calls[0]);
   await send({ type: "session.interrupt", sessionId: "session", requestId: "stop" });
@@ -523,10 +541,21 @@ test("service captures hook identity, registers contracts and releases hooks", a
   let provider!: ProviderRegistration;
   const hooks = new Map<string, (payload: unknown, ctx: { paseo: PaseoApi }) => Promise<{ env: Record<string, string> }>>();
   const contracts: string[] = [];
+  let watch!: (input: object, context: {
+    push(value: FactoryOverviewSnapshot): Promise<void>; signal: AbortSignal; paseo: PaseoApi;
+  }) => Promise<void>;
+  let onSettings!: (state: { status: "ready"; values: ReturnType<typeof FactorySettingsSchema.parse> }) => void;
+  let removed = false;
   const server = {
-    registerSettings: () => ({ read: async () => ({ status: "ready", values: FactorySettingsSchema.parse({}) }) }),
+    registerSettings: () => ({
+      subscribe(listener: typeof onSettings) { onSettings = listener; return () => { removed = true; }; },
+      read: async () => ({ status: "ready", values: FactorySettingsSchema.parse({}) }),
+    }),
     registerProvider(value: ProviderRegistration) { provider = value; },
-    handle(contract: { name: string }) { contracts.push(contract.name); },
+    handle(contract: { name: string }, handler: typeof watch) {
+      contracts.push(contract.name);
+      if (contract.name === "factory.watch") watch = handler;
+    },
     addHook(name: string, listener: Parameters<typeof hooks.set>[1]) {
       hooks.set(name, listener);
       return () => hooks.delete(name);
@@ -540,6 +569,22 @@ test("service captures hook identity, registers contracts and releases hooks", a
       "factory.control-run", "factory.resolve-gate", "factory.respond-permission",
       "factory.snapshot", "factory.start-run", "factory.watch",
     ]);
+    const snapshots: FactoryOverviewSnapshot[] = [];
+    const controller = new AbortController();
+    let ended = false;
+    const subscription = watch({}, {
+      paseo, signal: controller.signal, push: async snapshot => { snapshots.push(snapshot); },
+    }).finally(() => { ended = true; });
+    await waitUntil(() => snapshots.find(item => item.profiles.length));
+    onSettings({ status: "ready", values: FactorySettingsSchema.parse({ roleProfileIds: { lead: "tester" } }) });
+    await waitUntil(() => snapshots.find(item => item.roleBindings.lead === "tester"));
+    assert.equal(ended, false);
+    controller.abort();
+    await subscription;
+    assert.equal(ended, true);
+    await assert.rejects(watch({}, {
+      paseo, signal: new AbortController().signal, push: async () => { throw new Error("disconnected"); },
+    }), /disconnected/);
     const request = { provider: FACTORY_PROVIDER_ID, agentId: "parent", workspaceId: "w", cwd: "repo", env: { keep: "1" } };
     const result = await hooks.get("agent.open.before")!({ request }, { paseo });
     assert.equal(result.env.keep, "1");
@@ -552,6 +597,7 @@ test("service captures hook identity, registers contracts and releases hooks", a
     await cleanup();
   }
   assert.equal(hooks.size, 0);
+  assert.equal(removed, true);
 });
 
 test("standard delivery stops at release and rejects stale approval IDs", async t => {
@@ -575,7 +621,7 @@ test("standard delivery stops at release and rejects stale approval IDs", async 
 
 test("an approval without a gate ID cannot approve a replacement gate", async t => {
   const f = await fixture(t, [proceed]);
-  const { id: runId } = await f.engine.startRun({ ...input, gatePolicy: "step-by-step" }, f.paseo);
+  const { id: runId } = await f.engine.startRun({ ...input, templateId: "quick-fix", gatePolicy: "step-by-step" }, f.paseo);
   const original = await f.gate("stage_approval");
   const replacement = await f.engine.resolveGate({
     runId, gateId: original.pendingGate!.id, action: "reject_rework",
@@ -657,11 +703,13 @@ test("two skip requests for the same design cannot skip implementation", async t
 
 test("a previously dispatched worker still visible after restart blocks only its workspace", async t => {
   const f = await fixture(t, [deferred().promise, deferred().promise]);
-  const previous = { workspaceId: "w", labels: { "paseo-plus.factory-run": "prior-run" }, status: "running" };
+  const previous = { id: "old-agent", workspaceId: "w", labels: { "paseo-plus.factory-run": "prior-run" }, status: "running" };
   f.directoryAgents.push(previous);
   await f.engine.close();
   const restarted = f.openEngine();
   await assert.rejects(restarted.startRun(input, f.paseo), /旧岗位尚未结束/);
+  assert.equal((await restarted.snapshot("w", f.paseo)).unfinishedWorkers[0].agentId, previous.id);
+  assert.deepEqual((await restarted.snapshot("other", f.paseo)).unfinishedWorkers, []);
   await restarted.startRun({ ...input, workspaceId: "other" }, f.paseo);
   previous.status = "idle";
   await restarted.startRun(input, f.paseo);
@@ -756,7 +804,12 @@ test("child agent permission waits in-place, resolves via respondPermission and 
   await engine.subscribe("w", async snapshot => {
     if (snapshot.runs[0]) snapshots.push(snapshot.runs[0]);
   }, abort.signal, paseo);
-  const started = await engine.startRun({ ...input, gatePolicy: "step-by-step" }, paseo);
+  const provider = createFactoryProvider(engine);
+  t.after(() => provider.close());
+  provider.remember({ agentId: "parent", workspaceId: "w", cwd: "repo", paseo });
+  const { send, last } = await connect(provider);
+  await send(openRequest);
+  const started = await engine.startRun({ ...input, providerAgentId: "parent", gatePolicy: "step-by-step" }, paseo);
   const waiting = await waitUntil(() => {
     const latest = snapshots.at(-1);
     return latest?.pendingPermission?.permissionId === "perm-1" ? latest : undefined;
@@ -764,6 +817,12 @@ test("child agent permission waits in-place, resolves via respondPermission and 
   assert.equal(waiting.status, "running");
   assert.equal(waiting.pendingGate, null);
   assert.equal(waiting.roleAgents.supervisor?.status, "permission");
+  const card = last("timeline.item")!.item;
+  assert.ok(card.type === "plugin");
+  const timeline = FactoryTimelineDataSchema.parse(card.data);
+  assert.equal(timeline.pendingPermission?.permissionId, "perm-1");
+  assert.equal(timeline.runId, started.id);
+  assert.match(timeline.summary, /授权/);
   await engine.respondPermission({
     runId: started.id, agentId: "agent-perm", permissionId: "perm-1", behavior: "allow",
   }, paseo);
@@ -907,4 +966,191 @@ test("a native denial skips public issue creation and still requires the next st
   });
   await waitUntil(() => api.calls[1]);
   assert.equal((await engine.providerRun("parent", "w"))?.stages.find(stage => stage.id === "implement")?.attempt, 1);
+});
+
+test("a delayed timeline catches up without redispatch or a manual gate", async t => {
+  let reads = 0;
+  const f = await fixture(t, [proceed, proceed, proceed, pass, ready], entries =>
+    ++reads === 1 ? [] : reads === 2 ? entries.slice(0, -1) : entries);
+  await f.engine.startRun({ ...input, factoryName: "  搜索  ", reviewLocalChecks: true }, f.paseo);
+  const release = await f.gate("release");
+  assert.equal((await new FactoryStore(f.path).load())[0].factoryName, "搜索");
+  assert.equal(release.factoryName, "搜索");
+  assert.equal(release.title, input.requirement);
+  assert.equal(release.reviewLocalChecks, true);
+  assert.equal(f.calls.length, 5);
+  assert.equal(f.notices.length, 1);
+});
+
+test("factory check authorization follows the current dispatch and stops on new instructions", async t => {
+  const testing = deferred();
+  const f = await fixture(t, [proceed, proceed, proceed, testing.promise, ready]);
+  const run = await f.engine.startRun({ ...input, reviewLocalChecks: true }, f.paseo);
+  const current = await f.waitFor(item => item.currentStageId === "test" && !!item.activeAgentId);
+  const id = current.activeAgentId!;
+  const scope = localChecksFor(id);
+  assert.ok(scope);
+  assert.equal(scope.messageId, f.created.at(-1)?.clientMessageId);
+  assert.equal(scope.prompt, f.created.at(-1)?.prompt);
+  assert.equal(localChecksFor(f.created[2].agentId!), undefined);
+  await f.engine.supplement(run.id, "暂缓测试");
+  assert.equal(localChecksFor(id), undefined);
+  testing.resolve(pass);
+  await f.gate("release");
+});
+
+test("partially corrupt storage keeps valid runs readable without restart or action overwrites", async t => {
+  const path = await temporary(t);
+  const run = createFactoryRun({ ...input, id: "one", cwd: "repo", projectName: "p", workspaceName: "w" }, "now");
+  const raw = JSON.stringify([{ ...run, revision: undefined }, { private: "sensitive" }, { ...run, id: "two" }]);
+  await writeFile(path, raw);
+  const store = new FactoryStore(path);
+  const engine = new FactoryOrchestrator({
+    store, settings: async () => FactorySettingsSchema.parse({}), notifications: {} as PluginNotifications,
+  });
+  t.after(() => engine.close());
+  const { paseo } = fakePaseo([]);
+  const snapshot = await engine.snapshot(undefined, paseo);
+  assert.deepEqual(snapshot.runs.map(item => item.id), ["one", "two"]);
+  assert.equal(snapshot.runs[0].revision, 1);
+  assert.match(snapshot.storageWarning ?? "", /1 条异常/);
+  assert.doesNotMatch(snapshot.storageWarning ?? "", /sensitive/);
+  await assert.rejects(engine.controlRun({ action: "resume", runId: run.id }, paseo), /禁止写入/);
+  await assert.rejects(store.save(snapshot.runs), /禁止写入/);
+  assert.equal(await readFile(path, "utf8"), raw);
+  await writeFile(path, JSON.stringify([run]));
+  assert.equal((await store.load())[0].status, "paused");
+  assert.equal(store.storageWarning, null);
+  await writeFile(path, "{");
+  await assert.rejects(store.save([]), /外部变更/);
+  assert.equal(await readFile(path, "utf8"), "{");
+});
+
+test("only explicit public notes reach the issue after target drift is reconfirmed", async t => {
+  const path = await temporary(t);
+  const api = fakePaseo([proceed, deferred().promise]);
+  let remote = "https://github.com/org/app";
+  let isPrivate = false;
+  const sent: string[] = [];
+  const engine = new FactoryOrchestrator({
+    store: new FactoryStore(path), settings: async () => FactorySettingsSchema.parse({}),
+    notifications: { send: async () => ({ status: "sent" }) } as unknown as PluginNotifications,
+    execCommand: async (cmd, args) => {
+      if (cmd === "git") return { stdout: remote, stderr: "" };
+      if (args[1] === "create") {
+        sent.push(args[args.indexOf("--body") + 1]);
+        return { stdout: remote + "/issues/5", stderr: "" };
+      }
+      return { stdout: JSON.stringify({ isPrivate, private: isPrivate }), stderr: "" };
+    },
+  });
+  t.after(() => engine.close());
+  let latest: FactoryRun | undefined;
+  await engine.subscribe(undefined, async snapshot => { latest = snapshot.runs[0]; }, new AbortController().signal, api.paseo);
+  const { id: runId } = await engine.startRun(input, api.paseo);
+  const original = await waitUntil(() => latest?.pendingGate ?? undefined);
+  assert.equal(original.issueTarget?.slug, "org/app");
+  const approve = (gateId: string) => engine.resolveGate(factoryResolveGateRpc.input.parse({
+    runId, gateId, action: "approve", note: "internal-only", publicNote: "public-text",
+  }), api.paseo);
+  for (const next of ["https://github.com/org/other", "https://git.example/org/other",
+    "https://other.example/org/other", "", "https://github.com/org/app", "https://github.com/org/app"]) {
+    isPrivate = next === remote;
+    remote = next;
+    const gateId = latest!.pendingGate!.id;
+    await assert.rejects(approve(gateId), /重新确认/);
+    assert.notEqual(latest!.pendingGate!.id, gateId);
+    await assert.rejects(approve(gateId), /失效/);
+    assert.deepEqual(sent, []);
+  }
+  const result = await approve(latest!.pendingGate!.id);
+  assert.equal(sent.length, 1);
+  assert.match(sent[0], /public-text/);
+  assert.doesNotMatch(sent[0], /internal-only/);
+  assert.ok(result.history.some(entry => entry.detail === "internal-only"));
+  assert.doesNotMatch((await waitUntil(() => api.calls[1])).prompt, /internal-only/);
+});
+
+test("serialized controls reject stale versions, interrupt the bound worker and expose pending stops", async t => {
+  const old = deferred();
+  const f = await fixture(t, [old.promise]);
+  const { id: runId } = await f.engine.startRun(input, f.paseo);
+  const agent = await waitUntil(() => f.calls[0]);
+  const expectedRevision = f.latest()!.revision;
+  const [pause, cancel] = await Promise.allSettled([
+    f.engine.controlRun({ runId, action: "pause", expectedRevision }, f.paseo),
+    f.engine.controlRun({ runId, action: "cancel", expectedRevision }, f.paseo),
+  ]);
+  assert.equal(pause.status, "fulfilled");
+  assert.equal(cancel.status, "rejected");
+  assert.match(String(cancel.reason), /paused.*版本/);
+  assert.deepEqual(f.interrupted, [agent.agentId]);
+  assert.deepEqual(f.snapshots.at(-1)?.unfinishedWorkers, [{ workspaceId: "w", runId, agentId: agent.agentId }]);
+  const supplemented = await f.engine.supplement(runId, "more");
+  assert.equal(supplemented.revision, expectedRevision + 2);
+  old.resolve(proceed);
+  await waitUntil(() => f.snapshots.at(-1)?.unfinishedWorkers.length === 0 ? true : undefined);
+});
+
+test("failed worker interruption leaves the canceled worker reachable and blocks a new run", async t => {
+  const old = deferred();
+  const f = await fixture(t, [old.promise]);
+  const { id: runId } = await f.engine.startRun(input, f.paseo);
+  const agent = await waitUntil(() => f.calls[0]);
+  let attempts = 0;
+  f.paseo.agents.ref(agent.agentId).reload = async () => { attempts++; throw new Error("offline"); };
+  await f.engine.controlRun({ runId, action: "cancel" }, f.paseo);
+  assert.equal(attempts, 1);
+  assert.equal(f.snapshots.at(-1)?.unfinishedWorkers[0].agentId, agent.agentId);
+  await assert.rejects(f.engine.startRun(input, f.paseo), /旧岗位/);
+  old.resolve(proceed);
+});
+
+test("watch delivers persisted runs without configuration and broadcasts changed role bindings", async t => {
+  const f = await fixture(t, [deferred().promise]);
+  const { id } = await f.engine.startRun(input, f.paseo);
+  await waitUntil(() => f.calls[0]);
+  const snapshots: FactoryOverviewSnapshot[] = [];
+  const broken = { ...f.paseo, config: { ...f.paseo.config, get: async () => { throw new Error("offline"); } } };
+  await f.engine.subscribe("w", async value => { snapshots.push(value); }, new AbortController().signal, broken);
+  assert.equal(snapshots[0].runs[0].id, id);
+  f.engine.updateSettings(FactorySettingsSchema.parse({ roleProfileIds: { tester: "架构" } }));
+  await waitUntil(() => snapshots.find(value => value.roleBindings.tester === "架构"));
+});
+
+test("legacy issue confirmations require a new preview and damaged storage blocks creation", async t => {
+  const path = await temporary(t);
+  const api = fakePaseo([proceed]);
+  let sends = 0;
+  const options = {
+    settings: async () => FactorySettingsSchema.parse({}),
+    notifications: { send: async () => ({ status: "sent" }) } as unknown as PluginNotifications,
+    execCommand: async (cmd: string, args: string[]) => {
+      if (args[1] === "create") sends++;
+      return { stdout: cmd === "git" ? "https://github.com/org/app" : '{"isPrivate":false}', stderr: "" };
+    },
+  };
+  const engine = new FactoryOrchestrator({ ...options, store: new FactoryStore(path) });
+  t.after(() => engine.close());
+  let latest: FactoryRun | undefined;
+  await engine.subscribe(undefined, async snapshot => { latest = snapshot.runs[0]; }, new AbortController().signal, api.paseo);
+  const { id: runId } = await engine.startRun(input, api.paseo);
+  const gate = await waitUntil(() => latest?.pendingGate ?? undefined);
+  await engine.close();
+  const legacy = { ...latest, pendingGate: { ...gate, issueTarget: undefined } };
+  await writeFile(path, JSON.stringify([legacy]));
+  const restarted = new FactoryOrchestrator({ ...options, store: new FactoryStore(path) });
+  t.after(() => restarted.close());
+  await assert.rejects(restarted.resolveGate({ runId, gateId: gate.id, action: "approve" }, api.paseo), /重新确认/);
+  const refreshed = (await restarted.snapshot(undefined, api.paseo)).runs[0];
+  assert.equal(refreshed.pendingGate?.issueTarget?.slug, "org/app");
+  const damaged = JSON.stringify([refreshed, {}]);
+  await writeFile(path, damaged);
+  const locked = new FactoryOrchestrator({ ...options, store: new FactoryStore(path) });
+  t.after(() => locked.close());
+  await assert.rejects(locked.resolveGate({
+    runId, gateId: refreshed.pendingGate!.id, action: "approve",
+  }, api.paseo), /禁止写入/);
+  assert.equal(sends, 0);
+  assert.equal(await readFile(path, "utf8"), damaged);
 });

@@ -17,6 +17,8 @@ Paseo Plus requires Paseo `>=0.19.1` on both the daemon and the app.
 - **Session Fingerprint**: Adjust verification and baseline options under **Settings → Plugins → Session Fingerprint**, or open the panel from the agent Command Center.
 - **Software Factory**: Choose **Software Factory** under **What to launch** on the New workspace screen (or open the workspace panel via the header button, Command Center, or `/factory`). Configure default templates, gate policy, rework caps, and role-to-profile mappings under **Settings → Plugins → Software Factory**.
 
+Name the factory separately on the board, or use `Factory name: Search` on the first line of a provider prompt and put the task on the next line. Workers run in the background. The board preselects local check authorization. For direct launches, select the mode that authorizes local Git checks and tests. This allows Gemini Auto workers to request review of individual supported checks during implementation, testing and rework. Tests execute project code, so use this only in trusted workspaces. Release and merge still require confirmation.
+
 ## Capabilities, data, and limits
 
 - **Data storage** uses the `.paseo-plus` folder in the daemon user's home directory unless you specify `PASEO_PLUS_DATA_DIR`. It stores `prompt-bookmarks.json`, `live-speed.json`, `token-stats.json`, `quota-history.json`, `session-fingerprint.json`, and `factory-runs.json`. The plugin reads provider session logs and daemon settings to calculate token statistics, map agent profiles, and manage the worktree root.

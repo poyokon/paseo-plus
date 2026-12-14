@@ -19,6 +19,7 @@ const loader = registerHooks({
     return next(specifier, context);
   },
 });
+const { registerLocalChecks } = await import("../factory/local-checks");
 const [{ guardianBackend }, { registerAutoReview }, { autoReviewSchema }, { verdict, reviewWithCodex }, { operationFor, onceActions, authorizedShape, sensitive }] =
   await Promise.all([import("./guardian"), import("./feature"), import("../../shared/auto-review"), import("./reviewer"), import("./policy")])
     .finally(() => loader.deregister());
@@ -937,4 +938,34 @@ test("directory and extensionless targets cannot authorize pathless or broader i
   await f.start();
   assert.equal(f.responses.length, 1);
   assert.equal(f.history()[0].backend, "guardian");
+});
+
+test("only the exact live factory turn may submit authorized local checks for review", async () => {
+  for (const scenario of ["valid", "changed", "expired", "foreign", "compound", "push", "restricted", "disabled"]) {
+    let active = true;
+    const f = fixture(async () => {
+      if (scenario === "expired") active = false;
+      return allow;
+    });
+    f.event.agent = { ...f.event.agent, background: true };
+    f.snapshot.background = true;
+    f.user.text = "factory prompt with untrusted stage output";
+    const remove = registerLocalChecks("agent", {
+      cwd: project, workspaceId: scenario === "foreign" ? "another" : "ws",
+      requirement: scenario === "restricted" ? "不要运行检查" : "添加筛选",
+      messageId: f.user.clientMessageId, prompt: f.user.text, current: () => active,
+    });
+    try {
+      if (scenario === "changed") f.user.text += "!";
+      if (scenario === "disabled") f.settings.values.enabled = false;
+      f.setRequest(command(scenario === "compound" ? "git diff && npm test" :
+        scenario === "push" ? "git push origin feature" : "git diff --check"));
+      await f.start();
+      assert.equal(f.responses.length, scenario === "valid" ? 1 : 0, scenario);
+      assert.equal(f.reviews.length, ["valid", "expired"].includes(scenario) ? 1 : 0, scenario);
+    } finally {
+      remove();
+      await f.dispose();
+    }
+  }
 });
