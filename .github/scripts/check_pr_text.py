@@ -9,7 +9,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from public_text import check_public_text
+from public_text import check_public_text, normalize_text
 
 TITLE = re.compile(r"[a-z][a-z0-9-]*(?:\([^\s()]+\))?!?: \S[^\r\n]*")
 SHA = re.compile(r"[0-9a-f]{40}")
@@ -48,7 +48,10 @@ def check_commits(base: str, head: str, *, local: bool) -> None:
 
 
 def check_pr(title: str, body: str | None, *, local: bool = False) -> None:
-    if not isinstance(title, str) or not TITLE.fullmatch(title):
+    if not isinstance(title, str):
+        raise ValueError("Use a Conventional Commits title, e.g. fix(ui): align rows.")
+    normalized_title = normalize_text(title)
+    if not TITLE.fullmatch(title) or not TITLE.fullmatch(normalized_title):
         raise ValueError("Use a Conventional Commits title, e.g. fix(ui): align rows.")
     if body is not None and not isinstance(body, str):
         raise ValueError("Invalid PR description.")

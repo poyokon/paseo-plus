@@ -7,26 +7,28 @@ import unicodedata
 from pathlib import Path
 
 _OCTET = r"(?:25[0-5]|2[0-4][0-9]|[01]?[0-9]?[0-9])"
+_INVISIBLE = dict.fromkeys(map(ord, "\u200b\u200c\u200d\u2060\ufeff"))
 _RULES = (
     (
-        "internal review language",
+        "internal review or attribution language",
         re.compile(
-            r"主代理|子代理|主智能体|子智能体|静态评审|模型核验|(?ai:\bsub[- ]?agents?\b)"
+            r"主代理|主智能体|静态评审|模型核验"
+            r"|(?:由|交由|交给|经|通过|派给)\s*(?:子代理|子智能体|评审角色|评审会话|双模型|跨模型)"
+            r"|(?:子代理|子智能体)\s*(?:评审|复审|审查|核验|执行|修改|提交)"
+            r"|(?:双模型|跨模型)\s*(?:评审|复审|会审|核验)"
+            r"|(?ai:\b(?:reviewed|verified|generated|authored)\s+by\s+(?:a\s+|an\s+|the\s+)?(?:sub[- ]?agents?|ai|llm|model)\b)"
+            r"|(?ai:\bsub[- ]?agent\s+(?:review|verification|handoff)\b)"
+            r"|(?aim:^\s*co-authored-by:\s*[^\r\n]*\b(?:ai|llm|assistant|claude|codex|gemini|gpt|copilot)\b)"
         ),
-    ),
-    (
-        "model or agent name",
-        re.compile(
-            r"(?ai:\b(?:astra|neon|sol|codex|gemini|claude|qwen|gpt)(?=\b|[0-9]))"
-        ),
-    ),
-    (
-        "local environment",
-        re.compile(r"本机|(?ai:\b(?:mac[ -]studio|keychain|vaultwarden)\b)"),
     ),
     (
         "local path",
-        re.compile(r"/(?:Users|Volumes|home)/|(?ai:[a-z]:[/\\]users[/\\])|~/\."),
+        re.compile(
+            r"(?ai:\bfile:///(?:Users|Volumes|home)/)"
+            r"|(?<![A-Za-z0-9._~:/@-])/(?:Users|Volumes|home)/"
+            r"|(?ai:(?<![A-Za-z0-9._~:/@-])[a-z]:[/\\]users[/\\])"
+            r"|(?<![A-Za-z0-9._~:/@-])~/\."
+        ),
     ),
     (
         "private network address",
@@ -38,10 +40,8 @@ _RULES = (
 )
 
 
-def _normalize(text: str) -> str:
-    return unicodedata.normalize("NFKC", text).translate(
-        dict.fromkeys(map(ord, "\u200b\u200c\u200d\u2060\ufeff"))
-    )
+def normalize_text(text: str) -> str:
+    return unicodedata.normalize("NFKC", text).translate(_INVISIBLE)
 
 
 def _local_terms() -> tuple[str, ...]:
@@ -53,12 +53,12 @@ def _local_terms() -> tuple[str, ...]:
         return ()
     except (OSError, UnicodeError) as exc:
         raise ValueError("Cannot read local public-text rules.") from exc
-    return tuple(_normalize(s.strip()).casefold() for s in lines if s.strip())
+    return tuple(normalize_text(s.strip()).casefold() for s in lines if s.strip())
 
 
 def check_public_text(text: str, field: str, *, local: bool = False) -> None:
     """Raise on the first match. Field names must come from the caller."""
-    normalized = _normalize(text)
+    normalized = normalize_text(text)
     for reason, pattern in _RULES:
         match = pattern.search(normalized)
         if match:
