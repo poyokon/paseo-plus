@@ -4,6 +4,7 @@ import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { brotliCompressSync, brotliDecompressSync } from "node:zlib";
 import type { ParsedTokenCall } from "../../shared/token-stats";
 import type { DirectoryAgentEntry } from "./store";
 
@@ -277,6 +278,44 @@ test("speed distribution excludes short and small calls while retaining their va
   assert.deepEqual(snapshot.records.peakDay, { day: snapshot.to, total: tokenTotal(snapshot.totals) });
   assert.equal(snapshot.totals.genMs, 5_000);
   assert.equal(snapshot.totals.genOutput, 1_499);
+});
+
+test("speed records reject above-cap samples on ingestion and hydration while preserving token usage", () => {
+  const store = new TokenStatsStore();
+  const live = {
+    source: "antigravity", sessionId: "agy", model: "gemini-fast", at: NOW - 1,
+    output: 2_000, decodeMs: 1_000,
+  } as const;
+  assert.equal(store.recordLiveTiming(live, NOW), true);
+  assert.equal(store.recordLiveTiming({ ...live, output: 2_001 }, NOW), false);
+  assert.equal(store.recordLiveTiming({ ...live, output: 100, decodeMs: 99 }, NOW), false);
+  store.ingestCalls([
+    call("native-fast", NOW - 2 * DAY, { start: NOW - 2 * DAY - 1_000, output: 1_600 }),
+    call("native-spike", NOW, { start: NOW - 1_000, output: 3_000 }),
+    call("agy-transcript", NOW, { source: "antigravity", sessionId: live.sessionId, output: 4_000 }),
+  ], NOW);
+  const reference = store.buildSnapshot(options);
+  assert.equal(reference.records.fastest?.tps, 2_000);
+  assert.deepEqual(reference.speed, { p50: 1_800, p90: 1_960 });
+  assert.equal(reference.totals.output, 8_600);
+
+  const envelope = store.serializeEnvelope();
+  const persisted: { timings: unknown[]; hourlyRollups: [number, number, unknown[], unknown[][]][] } =
+    JSON.parse(brotliDecompressSync(Buffer.from(envelope.data, "base64")).toString("utf8"));
+  const [timing] = store.serialize().timings;
+  persisted.timings.push({ ...timing, at: NOW, output: 4_000 });
+  const [, , rollup, minutes] = persisted.hourlyRollups[0]!;
+  rollup[12] = [3_000, 3_000, rollup[10]];
+  for (const summary of [rollup, ...minutes]) {
+    summary[13] = [[1_600, 1], [3_000, 1]];
+  }
+  const restored = new TokenStatsStore();
+  assert.equal(restored.hydrate({
+    ...envelope, data: brotliCompressSync(JSON.stringify(persisted)).toString("base64"),
+  }, NOW), true);
+  assert.deepEqual(restored.serialize().timings, [timing]);
+  assert.equal(restored.serialize().hourlyRollups[0]?.fastest?.tps, 1_600);
+  assert.deepEqual(restored.buildSnapshot(options), reference);
 });
 
 test("directory updates join parent sessions and expose exact provider, project and Paseo shares", () => {

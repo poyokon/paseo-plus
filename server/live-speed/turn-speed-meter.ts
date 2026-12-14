@@ -17,6 +17,7 @@ export const INCLUSION_EVIDENCE_STEPS = 3;
 const MAX_TEXT_KEYS = 32;
 const MAX_SAMPLES_MS = 12_000;
 const SAMPLE_COALESCE_MS = 120;
+const MIN_STREAM_CHARS_PER_TOKEN = 1 / 3;
 
 export interface UsageSnapshot {
   input?: number | null;
@@ -45,6 +46,7 @@ export interface StepRecord {
   thinkingLateChars: number;
   cacheWriteTokens: number;
   prefillMs: number;
+  includesPreTextTime: boolean;
 }
 
 export type TurnPhase = "idle" | "running" | "completed" | "failed" | "canceled";
@@ -79,6 +81,12 @@ export interface TurnMeterState {
   thinkingExcluded: boolean;
   inclusionStreak: number;
   unattributedTokens: number;
+  unattributedInput: number;
+  unattributedCached: number;
+  unattributedCacheWrite: number;
+  pendingInput: number;
+  pendingCached: number;
+  pendingCacheWrite: number;
   sawUsage: boolean;
   endedAt: number | null;
   provisional: boolean;
@@ -160,6 +168,12 @@ export function initialMeterState(): TurnMeterState {
     thinkingExcluded: false,
     inclusionStreak: 0,
     unattributedTokens: 0,
+    unattributedInput: 0,
+    unattributedCached: 0,
+    unattributedCacheWrite: 0,
+    pendingInput: 0,
+    pendingCached: 0,
+    pendingCacheWrite: 0,
     sawUsage: false,
     endedAt: null,
     provisional: false,
@@ -211,6 +225,14 @@ function waitOverlap(state: TurnMeterState, from: number, to: number): number {
   if (state.delegatedAt !== null) asleep.push({ start: state.delegatedAt, end: to });
   if (state.toolAt !== null) asleep.push({ start: state.toolAt, end: to });
   return unionOverlapMs(asleep, from, to);
+}
+
+function hasWaitBeforeText(state: TurnMeterState, boundary: number, firstText: number): boolean {
+  if (firstText <= boundary) return false;
+  return [state.pausedAt, state.delegatedAt, state.toolAt].some((start) => start !== null && start < firstText)
+    || [state.userWaits, state.delegatedWaits, state.toolWaits].some((waits) =>
+      waits.some(({ start, end }) => start < firstText && (start >= boundary || end > boundary)),
+    );
 }
 
 function closeWait(state: TurnMeterState, at: number): TurnMeterState {
@@ -332,32 +354,57 @@ function applyUsage(
   };
 
   if (state.phase !== "running") return withCounters;
-  if (outDelta.amount <= 0) return withCounters;
 
-  const stepStart = state.stepFirstTextAt ?? state.prevStepEndAt ?? state.startedAt ?? at;
-  const stepDecodeMs = Math.max(0, at - stepStart - waitOverlap(state, stepStart, at));
-  const stepWaitMs =
-    state.steps.length === 0 || state.stepFirstTextAt === null || state.prevStepEndAt === null
-      ? 0
-      : Math.max(
-          0,
-          state.stepFirstTextAt - state.prevStepEndAt - waitOverlap(state, state.prevStepEndAt, state.stepFirstTextAt),
-        );
-
-  const threshold = maxTokPerSec ?? DEFAULT_MAX_TOK_PER_SEC;
-  const impliedRate = stepDecodeMs > 0 ? outDelta.amount / (stepDecodeMs / 1000) : Number.POSITIVE_INFINITY;
-  if (stepDecodeMs < MIN_MEASURABLE_WINDOW_MS || impliedRate > threshold) {
+  const pendingInput = state.pendingInput + inDelta.amount;
+  const pendingCached = state.pendingCached + cachedDelta.amount;
+  const pendingCacheWrite = state.pendingCacheWrite + cacheWriteDelta.amount;
+  if (outDelta.amount <= 0) {
     return {
       ...withCounters,
-      sawUsage: true,
-      unattributedTokens: state.unattributedTokens + outDelta.amount,
+      pendingInput,
+      pendingCached,
+      pendingCacheWrite,
     };
   }
 
-  const prefillMs =
-    state.steps.length === 0 && state.firstTextAt !== null && state.startedAt !== null
-      ? Math.max(0, state.firstTextAt - state.startedAt)
-      : 0;
+  const accounted: TurnMeterState = {
+    ...withCounters,
+    pendingInput: 0,
+    pendingCached: 0,
+    pendingCacheWrite: 0,
+    stepFirstTextAt: null,
+    stepFirstVisibleAt: null,
+    stepFirstReasoningAt: null,
+    prevStepEndAt: at,
+    liveChars: 0,
+    liveReasoningChars: 0,
+    sawUsage: true,
+  };
+  const boundary = state.prevStepEndAt ?? state.startedAt ?? at;
+  const firstText = state.stepFirstTextAt;
+  const includesPreTextTime = firstText !== null && hasWaitBeforeText(state, boundary, firstText);
+  const stepStart = includesPreTextTime ? boundary : Math.max(boundary, firstText ?? boundary);
+  const stepDecodeMs = Math.max(0, at - stepStart - waitOverlap(state, stepStart, at));
+
+  const threshold = maxTokPerSec ?? DEFAULT_MAX_TOK_PER_SEC;
+  const impliedRate = (outDelta.amount * 1_000) / stepDecodeMs;
+  if (
+    state.seededFrom !== null ||
+    firstText === null ||
+    state.liveChars < outDelta.amount * MIN_STREAM_CHARS_PER_TOKEN ||
+    stepDecodeMs < MIN_MEASURABLE_WINDOW_MS ||
+    impliedRate > threshold
+  ) {
+    return {
+      ...accounted,
+      unattributedTokens: state.unattributedTokens + outDelta.amount,
+      unattributedInput: state.unattributedInput + pendingInput,
+      unattributedCached: state.unattributedCached + pendingCached,
+      unattributedCacheWrite: state.unattributedCacheWrite + pendingCacheWrite,
+    };
+  }
+
+  const prefillMs = state.prevStepEndAt === null ? stepStart - boundary : 0;
   const reasoningLate =
     state.liveReasoningChars > 0 &&
     state.stepFirstVisibleAt !== null &&
@@ -369,14 +416,17 @@ function applyUsage(
     endAt: at,
     outTokens: outDelta.amount,
     decodeMs: stepDecodeMs,
-    waitMs: stepWaitMs,
-    inputTokens: inDelta.amount,
-    cachedTokens: cachedDelta.amount,
+    waitMs: state.prevStepEndAt === null ? 0 : stepStart - boundary,
+    inputTokens: pendingInput,
+    cachedTokens: pendingCached,
     thinkingChars: state.liveReasoningChars,
     thinkingLateChars: reasoningLate ? state.liveReasoningChars : 0,
-    cacheWriteTokens: cacheWriteDelta.amount,
+    cacheWriteTokens: pendingCacheWrite,
     prefillMs,
+    includesPreTextTime,
   };
+
+  if (includesPreTextTime) return { ...accounted, steps: [...state.steps, step] };
 
   const thinkingEvidence =
     state.liveReasoningChars >= EXCLUDED_MIN_CHARS &&
@@ -390,25 +440,11 @@ function applyUsage(
   const revoked = inclusionStreak >= INCLUSION_EVIDENCE_STEPS;
 
   return {
-    ...withCounters,
+    ...accounted,
     steps: [...state.steps, step],
-    stepFirstTextAt: null,
-    stepFirstVisibleAt: null,
-    stepFirstReasoningAt: null,
-    prevStepEndAt: at,
-    liveChars: 0,
-    liveReasoningChars: 0,
-    sawUsage: true,
     thinkingExcluded: revoked ? false : state.thinkingExcluded || thinkingEvidence,
     inclusionStreak: revoked ? 0 : inclusionStreak,
-    calibInput:
-      state.seededFrom === null
-        ? {
-            stepIndex,
-            chars: state.liveChars - state.liveReasoningChars,
-            tokens: outDelta.amount,
-          }
-        : null,
+    calibInput: { stepIndex, chars: state.liveChars - state.liveReasoningChars, tokens: outDelta.amount },
   };
 }
 
@@ -423,13 +459,14 @@ function endTurn(
 ): TurnMeterState {
   const id = turnId || null;
   if (id !== null && state.turnId !== null && id !== state.turnId) return state;
+  const effectiveAt = state.provisional && state.endedAt !== null ? Math.min(at, state.endedAt) : at;
   const accountingBase = state.provisional ? { ...state, phase: "running" as const } : state;
-  const withUsage = usage ? applyUsage(accountingBase, at, usage, maxTokPerSec) : state;
+  const withUsage = usage ? applyUsage(accountingBase, effectiveAt, usage, maxTokPerSec) : state;
   if (withUsage.phase === "running") {
     return {
-      ...closeTool(closeDelegated(closeWait(withUsage, at), at), at),
+      ...closeTool(closeDelegated(closeWait(withUsage, effectiveAt), effectiveAt), effectiveAt),
       phase: kind,
-      endedAt: at,
+      endedAt: effectiveAt,
       provisional,
     };
   }
@@ -437,8 +474,8 @@ function endTurn(
   return {
     ...withUsage,
     phase: kind,
-    endedAt: at,
-    provisional: false,
+    endedAt: effectiveAt,
+    provisional,
   };
 }
 
@@ -466,8 +503,9 @@ export function reduceMeter(state: TurnMeterState, action: MeterAction): TurnMet
     case "text":
       return applyText(state, action.at, action.key, action.text, action.kind === "reasoning");
     case "usage": {
+      const effectiveAt = state.provisional && state.endedAt !== null ? Math.min(action.at, state.endedAt) : action.at;
       const base = state.provisional ? { ...state, phase: "running" as const } : state;
-      const next = applyUsage(base, action.at, action.usage, action.maxTokPerSec);
+      const next = applyUsage(base, effectiveAt, action.usage, action.maxTokPerSec);
       if (!state.provisional) return next;
       return { ...next, phase: state.phase, endedAt: state.endedAt, provisional: true };
     }
@@ -525,8 +563,14 @@ export function calibrate(previous: number | undefined, chars: number, tokens: n
 
 export function summarizeTurn(state: TurnMeterState, charsPerToken: number, now: number): TurnSummary {
   const realOut = state.steps.reduce((sum, s) => sum + s.outTokens, 0);
-  const inputTokens = state.steps.reduce((sum, s) => sum + s.inputTokens, 0);
-  const cachedTokens = state.steps.reduce((sum, s) => sum + s.cachedTokens, 0);
+  const inputTokens = state.steps.reduce(
+    (sum, s) => sum + s.inputTokens,
+    state.unattributedInput + state.pendingInput,
+  );
+  const cachedTokens = state.steps.reduce(
+    (sum, s) => sum + s.cachedTokens,
+    state.unattributedCached + state.pendingCached,
+  );
   const hasReal = state.sawUsage && (realOut > 0 || state.unattributedTokens > 0);
 
   const openWindowMs =
@@ -560,7 +604,7 @@ export function summarizeTurn(state: TurnMeterState, charsPerToken: number, now:
   let approx: boolean;
   if (hasReal) {
     estTokens = realOut + earlyThinking + lateThinking + tailEst + state.unattributedTokens;
-    approx = state.liveChars > 0 || earlyThinking + lateThinking > 0 || state.unattributedTokens > 0;
+    approx = state.liveChars > 0 || earlyThinking + lateThinking > 0;
   } else {
     estTokens = wholeEst;
     approx = true;
@@ -715,11 +759,20 @@ export class AgentTurnTracker {
       this.lastEmittedStepCount = next.steps.length;
     }
 
+    const accountedUsage =
+      next.steps.length > prev.steps.length || next.unattributedTokens > prev.unattributedTokens;
+    const pendingUsageChanged =
+      next.pendingInput !== prev.pendingInput ||
+      next.pendingCached !== prev.pendingCached ||
+      next.pendingCacheWrite !== prev.pendingCacheWrite;
+    if (action.t === "usage" && accountedUsage) this.samples = [];
     if (action.t === "text" || action.t === "usage") {
       this.pushSample();
     }
 
-    if (prev.phase === "running" && next.phase !== "running") {
+    if (next.phase !== "running" && (
+      prev.phase === "running" || (prev.provisional && (!next.provisional || accountedUsage || pendingUsageChanged))
+    )) {
       const summary = this.summary(next.endedAt ?? this.now());
       this.callbacks.onTurnFinished?.(summary, next);
     }

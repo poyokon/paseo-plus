@@ -197,7 +197,7 @@ test("P4 stale turn endings and duplicate starts leave the current turn intact",
     const setup: MeterAction[] = [
       { t: "turn_started", at: NOW, turnId: "A" },
       { t: "turn_started", at: startedAt, turnId: "B" },
-      { t: "text", at: startedAt + 10, key: "first", text: "first response" },
+      { t: "text", at: startedAt + 10, key: "first", text: "字".repeat(output) },
       { t: "usage", at: startedAt + 2_000, usage: { output } },
       { t: "text", at: startedAt + 3_000, key: "tail", text: "x".repeat(tailChars) },
     ];
@@ -217,7 +217,7 @@ test("P4 stale turn endings and duplicate starts leave the current turn intact",
     assert.equal(summarizeTurn(state, DEFAULT_CHARS_PER_TOKEN, finishedAt).realOutTokens, output + 10);
   }));
 
-test("P5 calibration stays within bounds and excludes seeded turns", () =>
+test("P5 calibration stays within bounds and seeded usage never becomes a timing sample", () =>
   checkProperty(0x5c79e40a, 150, (rng) => {
     const tokens = rng.int(30, 200);
     return {
@@ -237,6 +237,7 @@ test("P5 calibration stays within bounds and excludes seeded turns", () =>
     let clock = NOW;
     let learned: number | undefined;
     const values: number[] = [];
+    const closed: number[] = [];
     const tracker = new AgentTurnTracker(
       { agentId: "agy", provider: "antigravity", model: "gemini" },
       {
@@ -249,6 +250,7 @@ test("P5 calibration stays within bounds and excludes seeded turns", () =>
           learned = value;
           values.push(value);
         },
+        onStepClosed: (step) => { closed.push(step.outTokens); },
       },
     );
     for (const turnId of ["full", "seeded"]) {
@@ -259,16 +261,71 @@ test("P5 calibration stays within bounds and excludes seeded turns", () =>
       clock += partial ? observedDelay + 1 : 1;
       tracker.dispatch({ t: "text", at: clock, key: turnId, text: "a".repeat(validChars) });
       clock += 2_000;
-      tracker.dispatch({ t: "usage", at: clock, usage: { output: partial ? 2 * tokens : tokens } });
-      assert.equal(tracker.state.steps.length, 1, "both turns must close a measurable step");
+      const usage = { output: partial ? 2 * tokens : tokens };
+      if (observedDelay % 2 === 0) tracker.dispatch({ t: "usage", at: clock, usage });
+      tracker.dispatch({ t: "turn_ended", at: clock, kind: "completed", turnId, usage });
+      assert.equal(tracker.state.steps.length, partial ? 0 : 1);
       assert.equal(tracker.summary().partial, partial);
+      assert.equal(tracker.summary().realOutTokens, tokens);
+      assert.equal(tracker.summary().estTokens, tokens);
       if (partial) {
         assert.equal(tracker.state.calibInput, null);
         assert.equal(tracker.summary().wholeTokPerSec, null);
+        assert.equal(tracker.summary().decodeTokPerSec, null);
+      } else {
+        assert.equal(tracker.state.steps[0]?.prefillMs, 1);
+        assert.equal(tracker.state.steps[0]?.decodeMs, 2_000);
       }
-      tracker.dispatch({ t: "turn_ended", at: ++clock, kind: "completed", turnId });
+      assert.deepEqual(closed, [tokens]);
       assert.equal(values.length, 1, "one calibration for the full turn and none for the seeded turn");
       clock += 1_000;
+    }
+  }));
+
+test("cumulative tool and hidden output is never attributed to the final text window alone", () =>
+  checkProperty(0xdd05e7a1, 180, (rng) => ({
+    output: rng.int(300, 2_000),
+    beforeWait: rng.int(2_000, 8_000),
+    wait: rng.pick([0, rng.int(1_000, 10_000)]),
+    afterWait: rng.int(1_000, 8_000),
+    textSpan: rng.int(1_100, 2_500),
+    waitType: rng.pick(Object.values(WAIT_EVENTS)),
+    open: rng.int(0, 1) === 1,
+    precedingStep: rng.int(0, 1) === 1,
+  }), ({ output, beforeWait, wait, afterWait, textSpan, waitType, open, precedingStep }) => {
+    const baseline = precedingStep ? 100 : 0;
+    const boundary = NOW + (precedingStep ? 4_000 : 0);
+    const waitStart = boundary + beforeWait;
+    const firstText = waitStart + wait + afterWait;
+    const finishedAt = firstText + textSpan;
+    const setup: MeterAction[] = [{ t: "turn_started", at: NOW }];
+    if (precedingStep) {
+      setup.push(
+        { t: "text", at: NOW + 3_000, key: "first", text: "字".repeat(50) },
+        { t: "usage", at: boundary, usage: { output: baseline } },
+      );
+    }
+    const before = setup.reduce(reduceMeter, initialMeterState());
+    const waiting = reduceMeter(before, { t: waitType[0], at: waitStart });
+    const ready = open ? waiting : reduceMeter(waiting, { t: waitType[1], at: waitStart + wait });
+    for (const enoughText of [true, false]) {
+      const state = reduceMeter(reduceMeter(ready,
+        { t: "text", at: firstText, key: "tail", text: "字".repeat(enoughText ? Math.ceil(output / 2) : 5) }),
+      { t: "turn_ended", at: finishedAt, kind: "completed", usage: { output: baseline + output } });
+      const summary = summarizeTurn(state, DEFAULT_CHARS_PER_TOKEN, finishedAt);
+      assert.equal(summary.realOutTokens, output + baseline);
+      assert.equal(summary.estTokens, output + baseline);
+      assert.equal(state.calibInput, null);
+      const step = state.steps[Number(precedingStep)];
+      if (enoughText) {
+        assert.ok(step?.includesPreTextTime);
+        assert.equal(step.startAt, boundary);
+        assert.equal(step.decodeMs, open ? beforeWait : beforeWait + afterWait + textSpan);
+        assert.equal(step.prefillMs, 0);
+      } else {
+        assert.equal(step, undefined);
+        assert.equal(state.unattributedTokens, output);
+      }
     }
   }));
 

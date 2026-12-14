@@ -26,6 +26,7 @@ import {
 } from "../../shared/token-stats";
 import { pluginDataFile, writeTextAtomic } from "../data-dir";
 import { validStart } from "../live-speed/buckets";
+import { DEFAULT_MAX_TOK_PER_SEC, MIN_MEASURABLE_WINDOW_MS } from "../live-speed/turn-speed-meter";
 
 const LEDGER_VERSION = 1 as const;
 const DAY_MS = 86_400_000;
@@ -214,7 +215,7 @@ function parseDimensionsObject(raw: unknown): Dimensions | null {
 
 function parseSpeedSamples(raw: unknown): WeightedSpeed[] | null {
   if (!Array.isArray(raw) || raw.length > MAX_SPEED_SAMPLES) return null;
-  const out: WeightedSpeed[] = new Array(raw.length);
+  const out: WeightedSpeed[] = [];
   for (let i = 0; i < raw.length; i++) {
     const item = raw[i];
     if (
@@ -227,7 +228,7 @@ function parseSpeedSamples(raw: unknown): WeightedSpeed[] | null {
     ) {
       return null;
     }
-    out[i] = [item[0], item[1]];
+    if (item[0] <= DEFAULT_MAX_TOK_PER_SEC) out.push([item[0], item[1]]);
   }
   return out;
 }
@@ -291,7 +292,9 @@ function unpackSummaryTuple(raw: unknown, hour: number): UsageSummary | null {
     ) {
       return null;
     }
-    fastest = { tps: speed[0], output: speed[1], at: hour + speed[2] };
+    if (speed[0] <= DEFAULT_MAX_TOK_PER_SEC) {
+      fastest = { tps: speed[0], output: speed[1], at: hour + speed[2] };
+    }
   }
   const parsedSpeeds = parseSpeedSamples(speedSamples);
   if (!parsedSpeeds) return null;
@@ -496,6 +499,7 @@ function parseLedger(raw: unknown): PersistedLedger | null {
         const m = unpackSummaryTuple(rawMinutes[j], utcHourEpoch);
         if (!m) return null;
         minutes[j] = m;
+        if (m.fastest && isFaster(m.fastest, summary.fastest)) summary.fastest = m.fastest;
       }
       hourlyRollups[i] = { ...dim, ...summary, utcHourEpoch, minutes };
     }
@@ -803,8 +807,15 @@ function rankedRows(
   return result;
 }
 
+function isPlausibleLiveTiming(timing: StoredTiming): boolean {
+  return timing.decodeMs >= MIN_MEASURABLE_WINDOW_MS
+    && (timing.output * 1_000) / timing.decodeMs <= DEFAULT_MAX_TOK_PER_SEC;
+}
+
 function speedOf(genMs: number, output: number, at: number): UsageSummary["fastest"] {
-  return genMs >= 1_000 && output >= 100 ? { tps: (output / genMs) * 1_000, output, at } : null;
+  if (genMs < 1_000 || output < 100) return null;
+  const tps = (output * 1_000) / genMs;
+  return tps <= DEFAULT_MAX_TOK_PER_SEC ? { tps, output, at } : null;
 }
 
 function isFaster(sample: NonNullable<UsageSummary["fastest"]>, best: UsageSummary["fastest"]): boolean {
@@ -1028,7 +1039,7 @@ export class TokenStatsStore {
       sessionId: clip(entry.sessionId, 256),
       model: clip(entry.model, 240),
     });
-    if (!parsed.success) return false;
+    if (!parsed.success || !isPlausibleLiveTiming(parsed.data)) return false;
     const timing = parsed.data;
     const changed = this.prune(now);
     if (timing.at < this.cutoff) return changed;
@@ -1470,6 +1481,9 @@ export class TokenStatsStore {
     }
     for (const key of archivedCalls.keys()) {
       if (calls.has(key)) return false;
+    }
+    for (const [key, timing] of timings) {
+      if (!isPlausibleLiveTiming(timing)) timings.delete(key);
     }
     this.calls.clear();
     this.hotHours.clear();
