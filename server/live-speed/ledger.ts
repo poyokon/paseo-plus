@@ -341,6 +341,14 @@ export class UnifiedSpeedLedger {
     return true;
   }
 
+  removeCall(key: string): boolean {
+    const entry = this.calls.get(key);
+    if (!entry) return false;
+    this.deleteIndexedCall(entry);
+    if (entry.call.at === this.minCallAt || entry.call.at === this.maxCallAt) this.recomputeBounds();
+    return true;
+  }
+
   private prune(now: number): void {
     const cutoff = now - RETENTION_MS;
     if (this.minCallAt >= cutoff && this.calls.size <= MAX_CALLS) return;

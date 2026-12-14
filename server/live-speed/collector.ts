@@ -283,6 +283,7 @@ export function registerLiveSpeed(
     if (
       options.onLiveTiming &&
       TOKEN_SOURCE_SET.has(tracker.provider) &&
+      !step.includesPreTextTime &&
       step.decodeMs >= 250 &&
       step.outTokens > 0
     ) {
@@ -295,17 +296,19 @@ export function registerLiveSpeed(
         output: Math.round(step.outTokens),
       });
     }
-    options.onLiveStep?.({
-      agentId: tracker.agentId,
-      provider: tracker.provider,
-      model: tracker.model,
-      at: step.endAt,
-      outTokens: step.outTokens,
-      decodeMs: step.decodeMs,
-      prefillMs: step.prefillMs,
-      thinkingChars: step.thinkingChars,
-      estimated: !state.sawUsage,
-    });
+    if (!step.includesPreTextTime) {
+      options.onLiveStep?.({
+        agentId: tracker.agentId,
+        provider: tracker.provider,
+        model: tracker.model,
+        at: step.endAt,
+        outTokens: step.outTokens,
+        decodeMs: step.decodeMs,
+        prefillMs: step.prefillMs,
+        thinkingChars: step.thinkingChars,
+        estimated: !state.sawUsage,
+      });
+    }
     schedulePersist();
     options.onActivity?.();
   }
@@ -313,13 +316,18 @@ export function registerLiveSpeed(
   function recordTurnRemainder(tracker: AgentTurnTracker, summary: TurnSummary, state: TurnMeterState): void {
     const endedAt = state.endedAt ?? Date.now();
     const turnTag = state.turnId ?? String(state.startedAt ?? endedAt);
+    const key = `live:${tracker.agentId}:${turnTag}:rem`;
     const stepSum = state.steps.reduce((sum, s) => sum + s.outTokens, 0);
     const remainder = Math.max(0, Math.round(summary.estTokens - stepSum));
-    if (remainder <= 0) return;
+    if (remainder <= 0) {
+      if (ledger.removeCall(key)) schedulePersist();
+      return;
+    }
 
     const activeMs = Math.max(0, summary.wallMs - summary.waitMs);
+    const hasUnattributedUsage = state.unattributedTokens > 0;
     const start =
-      !summary.partial && activeMs >= 250
+      !summary.partial && !hasUnattributedUsage && activeMs >= 250
         ? validStart(endedAt - activeMs, endedAt, MAX_VALID_TURN_MS)
         : null;
     const stepIn = state.steps.reduce((sum, s) => sum + s.inputTokens, 0);
@@ -327,7 +335,7 @@ export function registerLiveSpeed(
 
     ledger.upsertCall(
       {
-        key: `live:${tracker.agentId}:${turnTag}:rem`,
+        key,
         provider: tracker.provider,
         source: "live-stream",
         sessionId: tracker.agentId,
@@ -336,9 +344,9 @@ export function registerLiveSpeed(
         model: tracker.model,
         start,
         at: endedAt,
-        input: Math.max(0, (state.usageIn ?? 0) - stepIn),
-        cacheRead: Math.max(0, (state.usageCached ?? 0) - stepCached),
-        cacheWrite: 0,
+        input: hasUnattributedUsage ? state.unattributedInput : Math.max(0, (state.usageIn ?? 0) - stepIn),
+        cacheRead: hasUnattributedUsage ? state.unattributedCached : Math.max(0, (state.usageCached ?? 0) - stepCached),
+        cacheWrite: state.unattributedCacheWrite,
         output: remainder,
       },
       Date.now(),
