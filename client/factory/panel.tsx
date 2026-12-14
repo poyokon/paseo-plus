@@ -1,4 +1,4 @@
-import { useRpc, useSettings, useWorkspaceLayout, type PluginHostProps, type PluginWorkspacePanelProps } from "@getpaseo/plugin/client";
+import { openExternalUrl, useRpc, useSettings, useWorkspaceLayout, type PluginHostProps, type PluginWorkspacePanelProps } from "@getpaseo/plugin/client";
 import { Loading, Markdown, ScrollView, SettingsSwitch, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import { useRef, useState } from "react";
 import { View } from "react-native";
@@ -56,15 +56,22 @@ function FactoryStartForm({ theme, layout, workspaceId, settings, hasActiveRun, 
   const [requirement, setRequirement] = useState("");
   const [templateId, setTemplate] = useState(settings.defaultTemplateId);
   const [gatePolicy, setPolicy] = useState(settings.defaultGatePolicy);
+  const [createIssue, setCreateIssue] = useState(settings.createIssueByDefault);
+  const [issueNumberText, setIssueNumberText] = useState("");
   const start = useRpc(factoryStartRunRpc);
   const { pending, submit } = useFactoryAction();
+  const parsedIssueNumber = /^\d+$/.test(issueNumberText.trim()) ? Number(issueNumberText.trim()) : null;
+  const invalidIssueNumber = issueNumberText.trim().length > 0 && (!parsedIssueNumber || parsedIssueNumber <= 0);
 
   function startRun() {
-    if (hasActiveRun || !requirement.trim()) return;
+    if (hasActiveRun || !requirement.trim() || invalidIssueNumber) return;
     void submit(async () => {
       const { run } = await start({
         workspaceId, title: title.trim() || undefined, requirement: requirement.trim(),
         templateId, gatePolicy, maxAutoRework: settings.maxAutoRework,
+        createIssue: parsedIssueNumber ? false : createIssue,
+        issueTrackerMode: settings.issueTrackerMode,
+        issueNumber: parsedIssueNumber ?? undefined,
       });
       onStarted(run);
     });
@@ -95,10 +102,18 @@ function FactoryStartForm({ theme, layout, workspaceId, settings, hasActiveRun, 
           label={FACTORY_GATE_POLICY_LABELS[policy]} selected={policy === gatePolicy} disabled={pending}
           onPress={() => setPolicy(policy)} />)}
       </View>
+      <FactoryText theme={theme}>关联已有 Issue 编号（可选）</FactoryText>
+      <TextInput accessibilityLabel="已有 Issue 编号" value={issueNumberText} onChangeText={setIssueNumberText}
+        placeholder="填写纯数字如 42，填写后直接绑定且不重复建单" placeholderTextColor={theme.colors.foregroundMuted}
+        editable={!pending} style={inputStyle(theme)} />
+      {invalidIssueNumber && <FactoryText theme={theme} tone="danger">Issue 编号必须为正整数。</FactoryText>}
+      {!parsedIssueNumber && <SettingsSwitch label="入场拆解完自动创建 Issue"
+        hint={settings.confirmPublicRepoIssue ? "私有仓自动建单，公开仓建单前暂停确认。" : "按 git remote 自动识别 GitHub / Gitea 创建。"}
+        value={createIssue} disabled={pending} onValueChange={setCreateIssue} />}
       {hasActiveRun && <FactoryText theme={theme} tone="warning">当前 Workspace 仍有流水线，结束后可启动新任务。</FactoryText>}
       <View style={factoryStyles.row}>
         <FactoryButton theme={theme} label={pending ? "正在启动…" : "启动流水线"} icon="Play" variant="primary"
-          disabled={pending || !requirement.trim() || hasActiveRun} onPress={startRun} />
+          disabled={pending || !requirement.trim() || hasActiveRun || invalidIssueNumber} onPress={startRun} />
         {onBack && <FactoryButton theme={theme} label="返回看板" onPress={onBack} />}
       </View>
     </FactoryCard>
@@ -189,10 +204,13 @@ export function FactoryGateCard({ theme, layout, run, readOnly }: Surface & { ru
         disabled={disabled} onValueChange={setCleanup} />}
       <View style={factoryStyles.row}>
         <FactoryButton theme={theme} variant="primary" icon="CheckCircle2" disabled={disabled || confirmCancel}
-          label={pending ? "正在提交…" : gate.kind === "close" ? "批准合并收尾" : "批准推进"}
+          label={pending ? "正在提交…" : gate.kind === "close" ? "批准合并收尾" : gate.kind === "issue_confirm" ? "确认创建 Issue 并继续" : "批准推进"}
           onPress={() => act("approve")} />
-        <FactoryButton theme={theme} label="打回返工" icon="RotateCcw" disabled={disabled || confirmCancel}
-          onPress={() => act("reject_rework")} />
+        {gate.kind === "issue_confirm"
+          ? <FactoryButton theme={theme} label="跳过建单继续" icon="SkipForward" disabled={disabled || confirmCancel}
+              onPress={() => act("skip")} />
+          : <FactoryButton theme={theme} label="打回返工" icon="RotateCcw" disabled={disabled || confirmCancel}
+              onPress={() => act("reject_rework")} />}
         <FactoryButton theme={theme} variant="danger" disabled={disabled} icon="XCircle"
           label={confirmCancel ? "确认终止流水线" : "终止流水线"}
           onPress={() => confirmCancel ? act("cancel") : setConfirmCancel(true)} />
@@ -213,7 +231,11 @@ function FactoryRunControls({ theme, run, readOnly }: { theme: FactoryTheme; run
   function act(action: FactoryControlRunInput["action"]) {
     if (readOnly) return;
     setConfirmCancel(false);
-    void submit(async () => { await control({ runId: run.id, action }); }, true);
+    const base = { runId: run.id };
+    const input: FactoryControlRunInput = action === "skip_stage"
+      ? { ...base, action, stageId: run.currentStageId, version: run.history.length }
+      : { ...base, action };
+    void submit(async () => { await control(input); }, true);
   }
 
   const toggle = run.status === "running" ? "pause" : run.status === "paused" ? "resume" : null;
@@ -224,8 +246,9 @@ function FactoryRunControls({ theme, run, readOnly }: { theme: FactoryTheme; run
         icon={toggle === "pause" ? "Pause" : "Play"} disabled={disabled || confirmCancel} onPress={() => act(toggle)} />}
       <FactoryButton theme={theme} label="重试当前阶段" icon="RotateCcw" disabled={disabled || confirmCancel}
         onPress={() => act("retry_stage")} />
-      <FactoryButton theme={theme} label="跳过当前阶段" icon="SkipForward" disabled={disabled || confirmCancel}
-        onPress={() => act("skip_stage")} />
+      {run.currentStageId !== "review" &&
+        <FactoryButton theme={theme} label="跳过当前阶段" icon="SkipForward" disabled={disabled || confirmCancel}
+          onPress={() => act("skip_stage")} />}
       <FactoryButton theme={theme} label={confirmCancel ? "确认终止流水线" : "终止"} variant="danger"
         disabled={disabled} onPress={() => confirmCancel ? act("cancel") : setConfirmCancel(true)} />
       {confirmCancel && <FactoryButton theme={theme} label="返回" disabled={disabled} onPress={() => setConfirmCancel(false)} />}
@@ -350,6 +373,10 @@ export function FactoryWorkspacePanel(props: PluginWorkspacePanelProps) {
               <FactoryTag theme={theme} label={FACTORY_ROLE_LABELS[visible.currentRole]} tone={isActiveRun(visible) ? "info" : "muted"} />
               <FactoryTag theme={theme} label={`返工 ${visible.reworkCount} / ${visible.maxAutoRework}`}
                 tone={visible.reworkCount ? "warning" : "muted"} />
+              {visible.issueNumber !== null && (visible.issueUrl
+                ? <FactoryButton theme={theme} icon="ExternalLink" label={`Issue #${visible.issueNumber}`}
+                    onPress={() => void openExternalUrl(visible.issueUrl!)} />
+                : <FactoryTag theme={theme} label={`Issue #${visible.issueNumber}`} icon="FileText" tone="info" />)}
             </View>
             <FactoryRunControls key={`${visible.id}:${visible.updatedAt}:${visible.history.length}`}
               theme={theme} run={visible} readOnly={Boolean(feed.error)} />

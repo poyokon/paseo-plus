@@ -7,6 +7,8 @@ import {
   type FactoryAgentPermission,
   type FactoryControlRunInput,
   type FactoryGateKind,
+  type FactoryIssuePlatform,
+  type FactoryRepoVisibility,
   type FactoryResolveGateInput,
   type FactoryRole,
   type FactoryRoleAgent,
@@ -20,6 +22,23 @@ import { STAGE_SUCCESS_DECISIONS, isAutomatic, type AutomaticStage, type StageVe
 export type CreateFactoryRunInput = FactoryStartRunInput &
   Pick<FactoryRun, "id" | "workspaceName" | "projectName" | "cwd"> &
   Partial<Pick<FactoryRun, "providerAgentId" | "cleanupWorktreeOnClose">>;
+
+export type RunIssueBinding = {
+  platform: FactoryIssuePlatform | null;
+  number: number;
+  url: string | null;
+  visibility?: FactoryRepoVisibility | null;
+  created?: boolean;
+};
+
+export type IssueConfirmRequest = {
+  platform: FactoryIssuePlatform;
+  visibility: FactoryRepoVisibility;
+  title: string;
+  body: string;
+  summary: string;
+  nextStageId: AutomaticStage;
+};
 
 export type StageAgentInfo = Omit<FactoryRoleAgent, "role" | "updatedAt"> &
   Partial<Pick<FactoryRoleAgent, "role" | "updatedAt">>;
@@ -182,9 +201,50 @@ export function createFactoryRun(input: CreateFactoryRunInput, nowIso: string): 
     updatedAt: nowIso,
     completedAt: null,
     cleanupWorktreeOnClose: input.cleanupWorktreeOnClose ?? defaults.cleanupWorktreeByDefault,
+    issueCreationEnabled: request.createIssue ?? defaults.createIssueByDefault,
+    issueTrackerMode: request.issueTrackerMode ?? defaults.issueTrackerMode,
+    issuePlatform: null,
+    issueNumber: request.issueNumber ?? null,
+    issueUrl: null,
+    issueRepoVisibility: null,
+    issueDraftTitle: null,
+    issueDraftBody: null,
   };
   if (run.skipDesign) stage(run, "design").status = "skipped";
   return start(run, "intake");
+}
+
+export function bindRunIssue(run: FactoryRun, binding: RunIssueBinding, nowIso: string): FactoryRun {
+  const next = draft(run, nowIso);
+  next.issuePlatform = binding.platform;
+  next.issueNumber = binding.number;
+  next.issueUrl = binding.url;
+  if (binding.visibility !== undefined) next.issueRepoVisibility = binding.visibility;
+  next.issueDraftTitle = null;
+  next.issueDraftBody = null;
+  log(
+    next,
+    binding.created ? "issue_created" : "issue_bound",
+    `#${binding.number}${binding.url ? " · " + binding.url : ""}`,
+  );
+  return next;
+}
+
+export function requestIssueConfirmation(run: FactoryRun, request: IssueConfirmRequest, nowIso: string): FactoryRun {
+  const next = draft(run, nowIso);
+  next.issuePlatform = request.platform;
+  next.issueRepoVisibility = request.visibility;
+  next.issueDraftTitle = request.title;
+  next.issueDraftBody = request.body;
+  const record = stage(next);
+  if (record.status === "running") record.status = "waiting_gate";
+  return waitForGate(
+    next,
+    "issue_confirm",
+    request.nextStageId,
+    request.visibility === "public" ? "确认在公开仓库创建 Issue" : "确认创建关联 Issue",
+    request.summary,
+  );
 }
 
 export function bindStageAgent(run: FactoryRun, stageId: FactoryStageId, info: StageAgentInfo, nowIso: string): FactoryRun {
@@ -262,6 +322,12 @@ function finishStage(run: FactoryRun, id: AutomaticStage, summary: string) {
   }
 }
 
+function requireReviewEvidence(artifacts: { prUrl?: string | null; reviewUrl?: string | null }) {
+  if (![artifacts.prUrl, artifacts.reviewUrl].every(url => url && /^https?:\/\//i.test(url) && URL.canParse(url))) {
+    throw new Error("缺少本轮评审证据：需要有效的 PR 和评审链接");
+  }
+}
+
 export function applyStageResult(
   run: FactoryRun, stageId: FactoryStageId, verdict: StageVerdict, nowIso: string,
 ): FactoryRun {
@@ -295,6 +361,7 @@ export function applyStageResult(
     return requestRework(next, summary);
   }
   if (decision !== STAGE_SUCCESS_DECISIONS[id]) throw new Error("Invalid decision for " + id + ": " + decision);
+  if (id === "review") requireReviewEvidence(record.artifacts);
   record.status = "passed";
   if (id === "intake") {
     next.acceptanceCriteria = [...(verdict.acceptanceCriteria ?? [])];
@@ -359,17 +426,40 @@ export function applyGateDecision(run: FactoryRun, input: FactoryResolveGateInpu
     }
     return requestRework(next, note);
   }
+  if (input.action === "skip") {
+    if (gate.kind !== "issue_confirm") throw new Error("Only issue confirmation can be skipped");
+    log(next, "issue_skipped", note);
+    next.issueDraftTitle = null;
+    next.issueDraftBody = null;
+    const target = gate.nextStageId && isAutomatic(gate.nextStageId)
+      ? gate.nextStageId
+      : next.skipDesign ? "implement" : "design";
+    return start(next, target);
+  }
   if (input.action !== "approve") throw new Error("Unknown gate action");
   switch (gate.kind) {
     case "release":
     case "close": {
       const close = gate.kind === "close";
       if (record.id !== (close ? "close_gate" : "release_gate")) throw new Error("Gate stage mismatch");
+      if (close) {
+        const review = stage(next, "review");
+        if (review.status !== "passed") throw new Error("缺少本轮评审证据：评审尚未通过");
+        requireReviewEvidence(review.artifacts);
+      }
       record.status = "passed";
       record.summary = note;
       record.finishedAt = nowIso;
       if (close && input.cleanupWorktree !== undefined) next.cleanupWorktreeOnClose = input.cleanupWorktree;
       return start(next, close ? "closing" : "review");
+    }
+    case "issue_confirm": {
+      next.issueDraftTitle = null;
+      next.issueDraftBody = null;
+      const target = gate.nextStageId && isAutomatic(gate.nextStageId)
+        ? gate.nextStageId
+        : next.skipDesign ? "implement" : "design";
+      return start(next, target);
     }
     case "rework_escalation":
       return start(next, "rework", record.findings);
@@ -404,6 +494,8 @@ export function applyControlAction(run: FactoryRun, input: FactoryControlRunInpu
     case "retry_stage":
       return start(next, id, stage(next).findings);
     case "skip_stage": {
+      if (input.stageId !== id || input.version !== run.history.length) throw new Error("阶段已更新，请刷新后重试");
+      if (id === "review") throw new Error("合并前必须完成评审");
       next.pendingPermission = null;
       setRoleStatus(next, next.currentRole, "idle");
       const record = stage(next);

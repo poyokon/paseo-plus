@@ -3,13 +3,14 @@ import { Loading, ScrollView, SettingsCard, SettingsSection, SettingsSelect, Set
 import { useRef } from "react";
 import { View } from "react-native";
 import {
-  FACTORY_GATE_POLICIES, FACTORY_GATE_POLICY_LABELS, FACTORY_ROLES, FACTORY_ROLE_LABELS,
-  FACTORY_TEMPLATES, factorySettings, type FactorySettings,
+  FACTORY_GATE_POLICIES, FACTORY_GATE_POLICY_LABELS, FACTORY_ISSUE_TRACKERS, FACTORY_ISSUE_TRACKER_LABELS,
+  FACTORY_ROLES, FACTORY_ROLE_LABELS, FACTORY_TEMPLATES, factorySettings, type FactorySettings,
 } from "../../shared/factory";
 import { FactoryButton, factoryStyles, FactoryText } from "./flowchart";
 import { useFactorySnapshot } from "./store";
 
 const GATE_OPTIONS = FACTORY_GATE_POLICIES.map(value => ({ value, label: FACTORY_GATE_POLICY_LABELS[value] }));
+const ISSUE_TRACKER_OPTIONS = FACTORY_ISSUE_TRACKERS.map(value => ({ value, label: FACTORY_ISSUE_TRACKER_LABELS[value] }));
 const TEMPLATE_OPTIONS = FACTORY_TEMPLATES.map(({ id, label }) => ({ value: id, label }));
 const REWORK_OPTIONS = Array.from({ length: 10 }, (_, index) => ({
   value: String(index + 1), label: `${index + 1} 轮`,
@@ -58,6 +59,15 @@ export function FactorySettingsScreen({ theme, layout }: PluginSurfaceProps) {
             <SettingsSwitch label="默认清理 Worktree 与分支" value={settings.values.cleanupWorktreeByDefault}
               hint="合并门禁可为当前流水线单独确认。" disabled={settings.saving}
               onValueChange={value => update({ cleanupWorktreeByDefault: value })} />
+            <SettingsSwitch label="立项自动创建 Issue" value={settings.values.createIssueByDefault}
+              hint="需求入场拆解完成后自动建单或弹确认，创建 PR 时自动追加 Closes #编号。"
+              disabled={settings.saving} onValueChange={value => update({ createIssueByDefault: value })} />
+            <SettingsSelect label="Issue 平台适配" value={settings.values.issueTrackerMode}
+              options={ISSUE_TRACKER_OPTIONS} disabled={settings.saving}
+              onValueChange={value => update({ issueTrackerMode: value })} />
+            <SettingsSwitch label="公开仓库建单前人工确认" value={settings.values.confirmPublicRepoIssue}
+              hint="公开或可见性未知的仓库在创建 Issue 前暂停确认，私有仓库自动建单。"
+              disabled={settings.saving} onValueChange={value => update({ confirmPublicRepoIssue: value })} />
           </SettingsCard>
         </SettingsSection>
         <SettingsSection title="岗位 Profile 绑定">

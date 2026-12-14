@@ -51,7 +51,8 @@ const proceed = verdict("proceed");
 const pass = verdict("pass");
 const ready = verdict("ready", { prTitle: "test PR" });
 const rework = verdict("rework", { findings: ["回归用例失败"] });
-const approved = verdict("approved", { prUrl: "PR-7", reviewUrl: "review-7" });
+const prUrl = "https://example.com/org/repo/pull/7";
+const approved = verdict("approved", { prUrl, reviewUrl: prUrl + "#pullrequestreview-8" });
 
 async function temporary(t: TestContext, cleanup?: () => Promise<void>) {
   const dir = await mkdtemp(join(tmpdir(), "factory-"));
@@ -81,6 +82,7 @@ function fakePaseo(replies: Reply[], transformTimeline: TimelineTransform = entr
   const calls: { agentId: string; prompt: string; reused: boolean }[] = [];
   const created: Create[] = [];
   const archived = new Set<string>();
+  const directoryAgents: { workspaceId: string; labels: Record<string, string>; status: string }[] = [];
   const agents = new Map<string, ReturnType<typeof makeAgent>>();
   let reads = 0;
   function makeAgent(id: string, initial: string) {
@@ -129,9 +131,12 @@ function fakePaseo(replies: Reply[], transformTimeline: TimelineTransform = entr
         return agent;
       } },
     }) },
-    agents: { ref: (id: string) => agents.get(id) },
+    agents: {
+      ref: (id: string) => agents.get(id),
+      list: async () => ({ entries: directoryAgents.map(agent => ({ agent })), pageInfo: { nextCursor: null } }),
+    },
   } as unknown as PaseoApi;
-  return { paseo, profiles, created, calls, archived, reads: () => reads };
+  return { paseo, profiles, created, calls, archived, directoryAgents, reads: () => reads };
 }
 
 async function fixture(t: TestContext, replies: Reply[], transformTimeline?: TimelineTransform) {
@@ -214,7 +219,9 @@ test("full delivery reuses developer and supervisor, gates dispatch, closing res
   assert.ok(created.every(c => c.title && c.title.length <= 60 && c.labels?.["paseo-plus.factory-run"] === runId));
   assert.equal(created[2].labels?.["paseo-plus.factory-role"], "developer");
   assert.equal(f.notices[0].key, release.pendingGate?.id);
-  await assert.rejects(engine.controlRun({ runId, action: "skip_stage" }, paseo));
+  await assert.rejects(engine.controlRun({
+    runId, action: "skip_stage", stageId: release.currentStageId, version: release.history.length,
+  }, paseo));
   await engine.resolveGate({ runId, gateId: release.pendingGate!.id, action: "approve" }, paseo);
   const close = await f.gate("close");
   assert.equal(calls.length, 8);
@@ -225,7 +232,7 @@ test("full delivery reuses developer and supervisor, gates dispatch, closing res
   assert.equal(completed.cleanupWorktreeOnClose, false);
   assert.equal(calls[8].agentId, calls[0].agentId);
   assert.match(calls[8].prompt, /cleanupWorktreeOnClose=false/);
-  assert.match(calls[8].prompt, /PR-7/);
+  assert.ok(calls[8].prompt.includes(prUrl));
   assert.equal((await f.store.load())[0].status, "completed");
 });
 
@@ -606,7 +613,8 @@ test("unverified timeline replies cannot advance a run", async t => {
 });
 
 test("concurrent workspace starts accept only one run and allow a new run after cancellation", async t => {
-  const f = await fixture(t, [deferred().promise, deferred().promise]);
+  const old = deferred();
+  const f = await fixture(t, [old.promise, deferred().promise]);
   const [first, second] = await Promise.allSettled([
     f.engine.startRun(input, f.paseo),
     f.engine.startRun(input, f.paseo),
@@ -616,11 +624,47 @@ test("concurrent workspace starts accept only one run and allow a new run after 
   assert.match(String(second.reason), /工作区已有/);
   assert.equal((await f.engine.snapshot("w", f.paseo)).runs.length, 1);
   const { id: runId } = first.value;
+  await waitUntil(() => f.calls[0]);
   await f.engine.controlRun({ runId, action: "pause" }, f.paseo);
   await assert.rejects(f.engine.startRun(input, f.paseo), /工作区已有/);
   await f.engine.controlRun({ runId, action: "cancel" }, f.paseo);
+  await assert.rejects(f.engine.startRun(input, f.paseo), /旧岗位尚未结束/);
+  old.resolve(proceed);
+  await setImmediate();
   const next = await f.engine.startRun(input, f.paseo);
   assert.notEqual(next.id, runId);
+});
+
+test("two skip requests for the same design cannot skip implementation", async t => {
+  const f = await fixture(t, [proceed, deferred().promise, deferred().promise, deferred().promise]);
+  const { id: runId } = await f.engine.startRun(input, f.paseo);
+  const design = await f.waitFor(run => run.currentStageId === "design" && !!run.activeAgentId);
+  await f.engine.controlRun({ runId, action: "retry_stage" }, f.paseo);
+  const retried = await f.waitFor(run => run.currentStageId === "design" && !!run.activeAgentId &&
+    run.stages.find(stage => stage.id === "design")?.attempt === 2);
+  await assert.rejects(f.engine.controlRun({
+    runId, action: "skip_stage", stageId: design.currentStageId, version: design.history.length,
+  }, f.paseo), /阶段已更新/);
+  const skip = {
+    runId, action: "skip_stage", stageId: retried.currentStageId, version: retried.history.length,
+  } as const;
+  const outcomes = await Promise.allSettled([
+    f.engine.controlRun(skip, f.paseo), f.engine.controlRun(skip, f.paseo),
+  ]);
+  assert.deepEqual(outcomes.map(result => result.status), ["fulfilled", "rejected"]);
+  assert.equal(f.latest()?.currentStageId, "implement");
+});
+
+test("a previously dispatched worker still visible after restart blocks only its workspace", async t => {
+  const f = await fixture(t, [deferred().promise, deferred().promise]);
+  const previous = { workspaceId: "w", labels: { "paseo-plus.factory-run": "prior-run" }, status: "running" };
+  f.directoryAgents.push(previous);
+  await f.engine.close();
+  const restarted = f.openEngine();
+  await assert.rejects(restarted.startRun(input, f.paseo), /旧岗位尚未结束/);
+  await restarted.startRun({ ...input, workspaceId: "other" }, f.paseo);
+  previous.status = "idle";
+  await restarted.startRun(input, f.paseo);
 });
 
 test("a workspace start and a direct provider prompt compete for the same workspace", async t => {
@@ -698,7 +742,7 @@ test("child agent permission waits in-place, resolves via respondPermission and 
         },
       }),
     },
-    agents: { ref: () => agent },
+    agents: { ref: () => agent, list: async () => ({ entries: [], pageInfo: { nextCursor: null } }) },
   } as unknown as PaseoApi;
   const engine = new FactoryOrchestrator({
     store,
@@ -730,4 +774,137 @@ test("child agent permission waits in-place, resolves via respondPermission and 
   });
   assert.equal(advanced.pendingPermission, null);
   assert.equal(advanced.roleAgents.supervisor?.status, "idle");
+});
+
+test("intake auto-creates issue on private repos, confirms on public repos, and binds existing issue numbers", async t => {
+  const path = await temporary(t);
+  const commands: string[] = [];
+  const makeRunner = (isPrivate: boolean) => async (cmd: string, args: string[]) => {
+    commands.push([cmd, ...args].join(" "));
+    if (cmd === "git") return { stdout: "git@github.com:acme/demo.git\n", stderr: "" };
+    if (cmd === "gh" && args[0] === "repo") return { stdout: JSON.stringify({ isPrivate }), stderr: "" };
+    if (cmd === "gh" && args[0] === "issue" && args[1] === "create") {
+      return { stdout: "https://github.com/acme/demo/issues/88\n", stderr: "" };
+    }
+    if (cmd === "gh" && args[0] === "issue" && args[1] === "view") {
+      return { stdout: JSON.stringify({ number: 12, url: "https://github.com/acme/demo/issues/12" }), stderr: "" };
+    }
+    throw new Error("unexpected command: " + cmd);
+  };
+
+  const privateApi = fakePaseo([proceed, proceed, proceed, pass, ready]);
+  const privateEngine = new FactoryOrchestrator({
+    store: new FactoryStore(path + ".priv"),
+    settings: async () => FactorySettingsSchema.parse({}),
+    notifications: { send: async () => ({ status: "sent" }) } as unknown as PluginNotifications,
+    execCommand: makeRunner(true),
+  });
+  t.after(() => privateEngine.close());
+  const privSnaps: FactoryRun[] = [];
+  const privAbort = new AbortController();
+  t.after(() => privAbort.abort());
+  await privateEngine.subscribe("w", async s => { if (s.runs[0]) privSnaps.push(s.runs[0]); }, privAbort.signal, privateApi.paseo);
+  await privateEngine.startRun(input, privateApi.paseo);
+  const privRelease = await waitUntil(() => {
+    const latest = privSnaps.at(-1);
+    return latest?.pendingGate?.kind === "release" ? latest : undefined;
+  });
+  assert.equal(privRelease.issueNumber, 88);
+  assert.equal(privRelease.issueUrl, "https://github.com/acme/demo/issues/88");
+  assert.match(privRelease.prBody ?? "", /Closes #88/);
+
+  const publicApi = fakePaseo([proceed, proceed, proceed, pass, ready]);
+  const publicEngine = new FactoryOrchestrator({
+    store: new FactoryStore(path + ".pub"),
+    settings: async () => FactorySettingsSchema.parse({}),
+    notifications: { send: async () => ({ status: "sent" }) } as unknown as PluginNotifications,
+    execCommand: makeRunner(false),
+  });
+  t.after(() => publicEngine.close());
+  const pubSnaps: FactoryRun[] = [];
+  const pubAbort = new AbortController();
+  t.after(() => pubAbort.abort());
+  await publicEngine.subscribe("w", async s => { if (s.runs[0]) pubSnaps.push(s.runs[0]); }, pubAbort.signal, publicApi.paseo);
+  const pubRun = await publicEngine.startRun(input, publicApi.paseo);
+  const issueGate = await waitUntil(() => {
+    const latest = pubSnaps.at(-1);
+    return latest?.pendingGate?.kind === "issue_confirm" ? latest : undefined;
+  });
+  assert.equal(issueGate.issueNumber, null);
+  await publicEngine.resolveGate({ runId: pubRun.id, gateId: issueGate.pendingGate!.id, action: "skip" }, publicApi.paseo);
+  const pubRelease = await waitUntil(() => {
+    const latest = pubSnaps.at(-1);
+    return latest?.pendingGate?.kind === "release" ? latest : undefined;
+  });
+  assert.equal(pubRelease.issueNumber, null);
+  assert.equal(pubRelease.stages.find(stage => stage.id === "design")?.attempt, 1);
+  assert.equal(pubRelease.history.filter(entry => entry.stageId === "design" && entry.event === "stage_started").length, 1);
+
+  const boundApi = fakePaseo([proceed, proceed, proceed, pass, ready]);
+  const boundEngine = new FactoryOrchestrator({
+    store: new FactoryStore(path + ".bound"),
+    settings: async () => FactorySettingsSchema.parse({}),
+    notifications: { send: async () => ({ status: "sent" }) } as unknown as PluginNotifications,
+    execCommand: makeRunner(false),
+  });
+  t.after(() => boundEngine.close());
+  const boundSnaps: FactoryRun[] = [];
+  const boundAbort = new AbortController();
+  t.after(() => boundAbort.abort());
+  await boundEngine.subscribe("w", async s => { if (s.runs[0]) boundSnaps.push(s.runs[0]); }, boundAbort.signal, boundApi.paseo);
+  await boundEngine.startRun({ ...input, issueNumber: 12 }, boundApi.paseo);
+  const boundRelease = await waitUntil(() => {
+    const latest = boundSnaps.at(-1);
+    return latest?.pendingGate?.kind === "release" ? latest : undefined;
+  });
+  assert.equal(boundRelease.issueNumber, 12);
+  assert.equal(boundRelease.issueUrl, "https://github.com/acme/demo/issues/12");
+  assert.match(boundRelease.prBody ?? "", /Closes #12/);
+  assert.ok(commands.some(line => line.startsWith("gh issue view 12")));
+});
+
+test("a native denial skips public issue creation and still requires the next stage approval", async t => {
+  const path = await temporary(t);
+  const api = fakePaseo([verdict("proceed", { skipDesign: true }), deferred().promise]);
+  const commands: string[] = [];
+  const engine = new FactoryOrchestrator({
+    store: new FactoryStore(path),
+    settings: async () => FactorySettingsSchema.parse({}),
+    notifications: { send: async () => ({ status: "sent" }) } as unknown as PluginNotifications,
+    async execCommand(cmd, args) {
+      commands.push([cmd, ...args].join(" "));
+      if (cmd === "git") return { stdout: "git@github.com:acme/demo.git\n", stderr: "" };
+      if (cmd === "gh" && args[0] === "repo") return { stdout: '{"isPrivate":false}', stderr: "" };
+      throw new Error("Unexpected command: " + cmd);
+    },
+  });
+  const provider = createFactoryProvider(engine);
+  t.after(async () => { await provider.close(); await engine.close(); });
+  provider.remember({ agentId: "parent", workspaceId: "w", cwd: "repo", paseo: api.paseo });
+  const { send, last } = await connect(provider);
+  await send(openRequest);
+  await send({
+    type: "session.configure", sessionId: "session", requestId: "mode", changes: { mode: "step-by-step" },
+  });
+  await send(message("新增工厂功能"));
+  const permission = await waitUntil(() => last("session.permission")?.request);
+  await send({
+    type: "session.permission", sessionId: "session", permissionId: permission.id,
+    response: { behavior: "deny" },
+  });
+  const run = (await engine.providerRun("parent", "w"))!;
+  assert.equal(run.reworkCount, 0);
+  assert.equal(run.issueNumber, null);
+  assert.equal(run.currentStageId, "implement");
+  assert.equal(run.pendingGate?.kind, "stage_approval");
+  assert.equal(run.stages.find(stage => stage.id === "implement")?.attempt, 0);
+  assert.deepEqual(permission.actions?.map(action => action.id), ["approve", "skip"]);
+  assert.equal(api.calls.length, 1);
+  assert.ok(!commands.some(cmd => cmd.startsWith("gh issue create")));
+  await send({
+    type: "session.permission", sessionId: "session", permissionId: run.pendingGate!.id,
+    response: { behavior: "allow" },
+  });
+  await waitUntil(() => api.calls[1]);
+  assert.equal((await engine.providerRun("parent", "w"))?.stages.find(stage => stage.id === "implement")?.attempt, 1);
 });

@@ -30,6 +30,8 @@ loader.deregister();
 
 const created = "2026-01-01T00:00:00.000Z";
 const now = "2026-01-01T00:01:00.000Z";
+const prUrl = "https://example.com/org/repo/pull/7";
+const reviewLinks = { prUrl, reviewUrl: prUrl + "#pullrequestreview-8" };
 const agent = {
   agentId: "agent", profileId: "p", profileName: "profile", provider: "provider",
   model: "model", status: "running",
@@ -78,7 +80,10 @@ function reject(run: FactoryRun, note: string) {
 }
 
 function control(run: FactoryRun, action: FactoryControlRunInput["action"]) {
-  return applyControlAction(run, { runId: run.id, action, note: "operator" }, now);
+  const base = { runId: run.id, note: "operator" };
+  return applyControlAction(run, action === "skip_stage"
+    ? { ...base, action, stageId: run.currentStageId, version: run.history.length }
+    : { ...base, action }, now);
 }
 
 function atTest(maxAutoRework = 3) {
@@ -93,7 +98,9 @@ function atRelease(run = atTest()) {
 test("settings defaults, partial role configuration, complete overview bindings and RPC contracts", () => {
   assert.deepEqual(factorySettings.schema.parse({}), {
     defaultTemplateId: "standard-delivery", defaultGatePolicy: "strict-gates",
-    maxAutoRework: 3, autoOpenPanel: true, cleanupWorktreeByDefault: true, roleProfileIds: {},
+    maxAutoRework: 3, autoOpenPanel: true, cleanupWorktreeByDefault: true,
+    createIssueByDefault: true, issueTrackerMode: "auto", confirmPublicRepoIssue: true,
+    roleProfileIds: {},
   });
   const roleProfileIds = { lead: "p", tester: null };
   assert.deepEqual(FactorySettingsSchema.parse({ roleProfileIds }).roleProfileIds, roleProfileIds);
@@ -160,8 +167,8 @@ test("standard delivery binds the selected lead and requires both approvals befo
   assert.equal(run.cleanupWorktreeOnClose, true);
   assert.equal(record(run, "release_gate").status, "passed");
   check(run, "review");
-  run = result(run, "approved", { prUrl: "pr", reviewUrl: "review" });
-  assert.deepEqual([run.prUrl, run.reviewUrl], ["pr", "review"]);
+  run = result(run, "approved", reviewLinks);
+  assert.deepEqual({ prUrl: run.prUrl, reviewUrl: run.reviewUrl }, reviewLinks);
   check(run, "close_gate", "close");
   assert.equal(run.pendingGate?.nextStageId, "closing");
   run = approve(run, false);
@@ -233,6 +240,22 @@ test("changes requested require retest, delivery and a fresh release approval", 
   assert.equal(record(run).attempt, 2);
 });
 
+test("approval requires both links from this review attempt before close can be authorized", () => {
+  const review = approve(atRelease());
+  const prUrl = "https://example.com/org/repo/pull/7";
+  const reviewUrl = prUrl + "#pullrequestreview-8";
+  const previous = { ...review, prUrl, reviewUrl };
+  for (const fields of [{}, { prUrl }, { reviewUrl }, { prUrl, reviewUrl: " " }]) {
+    assert.throws(() => result(previous, "approved", fields), /评审证据/);
+  }
+  const close = result(review, "approved", { prUrl, reviewUrl });
+  check(close, "close_gate", "close");
+  check(approve(close), "closing");
+  const legacy = structuredClone(close);
+  record(legacy, "review").artifacts.reviewUrl = null;
+  assert.throws(() => approve(legacy), /评审证据/);
+});
+
 test("delivery and review rejections share the same rework limit", () => {
   const rework = result(result(atTest(1), "pass"), "rework");
   check(rework, "rework");
@@ -245,7 +268,7 @@ test("delivery and review rejections share the same rework limit", () => {
 
 test("release and close gates preserve rejection notes and refuse control bypasses", () => {
   const release = atRelease();
-  const close = result(approve(release), "approved");
+  const close = result(approve(release), "approved", reviewLinks);
   for (const gate of [release, close]) {
     for (const action of ["pause", "resume", "retry_stage", "skip_stage"] as const) {
       assert.throws(() => control(gate, action));
@@ -279,7 +302,7 @@ test("step-by-step waits before every automatic transition, including rework", (
   }
   run = result(run, "ready");
   check(run, "release_gate", "release");
-  run = result(approve(run), "approved");
+  run = result(approve(run), "approved", reviewLinks);
   check(run, "close_gate", "close");
   check(result(approve(run), "proceed"), "completed");
 });
@@ -310,7 +333,7 @@ test("cleanup is opt-in at close when initially disabled and previous snapshots 
   const release = atRelease(result(result(intake, "proceed"), "proceed"));
   const review = approve(release, true);
   assert.equal(review.cleanupWorktreeOnClose, false);
-  const close = result(review, "approved");
+  const close = result(review, "approved", reviewLinks);
   assert.equal(approve(close).cleanupWorktreeOnClose, false);
   assert.equal(approve(close, true).cleanupWorktreeOnClose, true);
   assert.equal(close.cleanupWorktreeOnClose, false);
@@ -370,7 +393,7 @@ test("pause, resume, cancel and skip preserve gate boundaries and reject stale c
   const release = control(result(atTest(), "pass"), "skip_stage");
   check(release, "release_gate", "release");
   assert.throws(() => applyGateDecision(release, { runId: "other", gateId: release.pendingGate!.id, action: "approve" }, now));
-  check(control(approve(release), "skip_stage"), "close_gate", "close");
+  assert.throws(() => control(approve(release), "skip_stage"), /合并前必须完成评审/);
   assert.deepEqual(original, create());
 });
 

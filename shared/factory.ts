@@ -67,6 +67,19 @@ export const FACTORY_GATE_POLICY_LABELS: Record<FactoryGatePolicy, string> = {
   "strict-gates": "关键节点确认",
   "step-by-step": "逐步确认",
 };
+export const FACTORY_ISSUE_TRACKERS = ["auto", "github", "gitea", "none"] as const;
+export const FactoryIssueTrackerModeSchema = z.enum(FACTORY_ISSUE_TRACKERS);
+export type FactoryIssueTrackerMode = z.infer<typeof FactoryIssueTrackerModeSchema>;
+export const FACTORY_ISSUE_TRACKER_LABELS: Record<FactoryIssueTrackerMode, string> = {
+  auto: "自动按 git remote 识别",
+  github: "仅 GitHub（gh）",
+  gitea: "仅 Gitea（gt）",
+  none: "不创建 Issue",
+};
+export const FactoryIssuePlatformSchema = z.enum(["github", "gitea"]);
+export type FactoryIssuePlatform = z.infer<typeof FactoryIssuePlatformSchema>;
+export const FactoryRepoVisibilitySchema = z.enum(["public", "private", "unknown"]);
+export type FactoryRepoVisibility = z.infer<typeof FactoryRepoVisibilitySchema>;
 
 export const FACTORY_STAGE_IDS = [
   "intake", "design", "implement", "test", "rework", "deliver", "release_gate",
@@ -102,7 +115,7 @@ export const FactoryRunStatusSchema = z.enum([
 ]);
 export type FactoryRunStatus = z.infer<typeof FactoryRunStatusSchema>;
 export const FactoryGateKindSchema = z.enum([
-  "release", "close", "rework_escalation", "stage_approval", "manual_intervention",
+  "release", "close", "rework_escalation", "stage_approval", "manual_intervention", "issue_confirm",
 ]);
 export type FactoryGateKind = z.infer<typeof FactoryGateKindSchema>;
 export const FactoryGateSchema = z.object({
@@ -213,6 +226,14 @@ export const FactoryRunSchema = z.object({
   updatedAt: z.string(),
   completedAt: nullableString,
   cleanupWorktreeOnClose: z.boolean(),
+  issueCreationEnabled: z.boolean().default(true),
+  issueTrackerMode: FactoryIssueTrackerModeSchema.default("auto"),
+  issuePlatform: FactoryIssuePlatformSchema.nullable().default(null),
+  issueNumber: z.number().int().positive().nullable().default(null),
+  issueUrl: nullableString.default(null),
+  issueRepoVisibility: FactoryRepoVisibilitySchema.nullable().default(null),
+  issueDraftTitle: nullableString.default(null),
+  issueDraftBody: nullableString.default(null),
 });
 export type FactoryRun = z.infer<typeof FactoryRunSchema>;
 
@@ -243,6 +264,9 @@ export const FactorySettingsSchema = z.object({
   maxAutoRework: reworkLimit.default(3),
   autoOpenPanel: z.boolean().default(true),
   cleanupWorktreeByDefault: z.boolean().default(true),
+  createIssueByDefault: z.boolean().default(true),
+  issueTrackerMode: FactoryIssueTrackerModeSchema.default("auto"),
+  confirmPublicRepoIssue: z.boolean().default(true),
   roleProfileIds: z.partialRecord(FactoryRoleSchema, nullableString).default({}),
 });
 export type FactorySettings = z.infer<typeof FactorySettingsSchema>;
@@ -274,6 +298,9 @@ export const factoryStartRunRpc = defineRpc({
     templateId: FactoryTemplateIdSchema.optional(),
     gatePolicy: FactoryGatePolicySchema.optional(),
     maxAutoRework: reworkLimit.optional(),
+    createIssue: z.boolean().optional(),
+    issueTrackerMode: FactoryIssueTrackerModeSchema.optional(),
+    issueNumber: z.number().int().positive().optional(),
   }),
   output: runOutput,
 });
@@ -282,7 +309,7 @@ export const factoryResolveGateRpc = defineRpc({
   input: z.object({
     runId: z.string(),
     gateId: z.string().min(1),
-    action: z.enum(["approve", "reject_rework", "cancel"]),
+    action: z.enum(["approve", "reject_rework", "skip", "cancel"]),
     note: z.string().optional(),
     cleanupWorktree: z.boolean().optional(),
   }),
@@ -290,11 +317,20 @@ export const factoryResolveGateRpc = defineRpc({
 });
 export const factoryControlRunRpc = defineRpc({
   name: "factory.control-run",
-  input: z.object({
-    runId: z.string(),
-    action: z.enum(["pause", "resume", "retry_stage", "cancel", "skip_stage"]),
-    note: z.string().optional(),
-  }),
+  input: z.discriminatedUnion("action", [
+    z.object({
+      runId: z.string(),
+      action: z.enum(["pause", "resume", "retry_stage", "cancel"]),
+      note: z.string().optional(),
+    }),
+    z.object({
+      runId: z.string(),
+      action: z.literal("skip_stage"),
+      stageId: FactoryStageIdSchema,
+      version: count,
+      note: z.string().optional(),
+    }),
+  ]),
   output: runOutput,
 });
 export const factoryRespondPermissionRpc = defineRpc({

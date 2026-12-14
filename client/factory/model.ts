@@ -49,6 +49,7 @@ const GATE_LABELS: Record<FactoryGateKind, string> = {
   rework_escalation: "超限返工确认",
   stage_approval: "阶段推进确认",
   manual_intervention: "人工介入",
+  issue_confirm: "立项建单确认",
 };
 
 const ROLE_ICONS: Record<FactoryRole, string> = {
