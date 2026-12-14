@@ -2,7 +2,7 @@ import { localChecksFor, registerLocalChecks } from "./local-checks";
 import { randomUUID } from "node:crypto";
 import type { PluginNotifications } from "@getpaseo/plugin/server";
 import {
-  FACTORY_LOCAL_CHECKS, FACTORY_ROLE_LABELS, FactorySettingsSchema,
+  factoryDisplayName, FACTORY_LOCAL_CHECKS, FACTORY_ROLE_LABELS, FactorySettingsSchema,
   type FactoryAgentPermission, type FactoryControlRunInput, type FactoryOverviewSnapshot,
   type FactoryResolveGateInput, type FactoryRespondPermissionInput, type FactoryRole,
   type FactoryUnfinishedWorker, type FactoryRun, type FactorySettings, type FactoryStartRunInput,
@@ -31,6 +31,7 @@ type StartInput = FactoryStartRunInput & { providerAgentId?: string };
 type Agent = ReturnType<PaseoApi["agents"]["ref"]>;
 type Options = {
   store?: FactoryStore;
+  wait?: (ms: number) => Promise<void>;
   settings: () => Promise<FactorySettings>;
   notifications: PluginNotifications;
   execCommand?: IssueCommandRunner;
@@ -54,8 +55,22 @@ function busy(agent: Worker) {
     agent.pendingPermissions?.length || (agent.backgroundWork?.runningCount ?? agent.backgroundWork?.count);
 }
 
-async function unfinishedWorkers(paseo: PaseoApi) {
+function verifyWorker(run: FactoryRun, agentId: string, worker: Worker | undefined) {
+  if (!worker || worker.id !== agentId || worker.workspaceId !== run.workspaceId ||
+      worker.labels?.[FACTORY_RUN_LABEL] !== run.id ||
+      worker.labels?.["paseo-plus.factory-role"] !== run.currentRole) {
+    throw new Error("无法确认原岗位身份，请核对工作区和岗位会话");
+  }
+  return worker;
+}
+
+async function occupied(agent: Agent, worker: Worker) {
+  return Boolean(busy(worker) || (await agent.queue.list()).items.length);
+}
+
+async function unfinishedWorkers(paseo: PaseoApi, check?: { runId: string; missingAgentId?: string }) {
   const workers: FactoryUnfinishedWorker[] = [];
+  const listed = new Set<string>();
   let cursor: string | undefined;
   do {
     const { entries, pageInfo } = await paseo.agents.list({
@@ -63,14 +78,17 @@ async function unfinishedWorkers(paseo: PaseoApi) {
       page: { limit: 200, cursor },
     });
     for (const { agent } of entries) {
+      listed.add(agent.id);
+      if (check?.missingAgentId && agent.id === check.missingAgentId) throw new Error("岗位目录与会话读取结果不一致");
       const runId = agent.labels?.[FACTORY_RUN_LABEL];
-      if (agent.workspaceId && runId && busy(agent)) {
+      if (!agent.workspaceId || !runId) continue;
+      if (busy(agent) || (runId === check?.runId && (await paseo.agents.ref(agent.id).queue.list()).items.length)) {
         workers.push({ workspaceId: agent.workspaceId, runId, agentId: agent.id });
       }
     }
     cursor = pageInfo.nextCursor ?? undefined;
   } while (cursor);
-  return workers;
+  return { workers, listed };
 }
 
 type WaitResult = Awaited<ReturnType<Agent["waitForFinish"]>>;
@@ -134,7 +152,41 @@ function canReviewChecks(run: FactoryRun) {
     ["implement", "test", "rework"].includes(run.currentStageId);
 }
 
-function stagePrompt(run: FactoryRun, messageId: string) {
+function promptHistory(run: FactoryRun) {
+  const history: { stageId: string; event: string; detail: string }[] = [];
+  let available = 8000 - 4;
+  const selected = new Set(["approve", "reject_rework", "supplement", "proceed", "pass", "rework", "changes_requested", "ready", "approved", "failed", "blocked", "escalate"]);
+  for (let i = run.history.length - 1; i >= 0; i--) {
+    const { stageId, event, detail } = run.history[i];
+    if (!selected.has(event) || !detail.trim()) continue;
+    if (event === "approve" && !run.history[i].explicitNote) {
+      const gate = run.history.slice(0, i).findLast(entry => entry.event === "waiting_gate" && entry.stageId === stageId);
+      if (gate && gate.detail.slice(gate.detail.indexOf("：") + 1) === detail) continue;
+    }
+    const entry = { stageId, event, detail };
+    const size = JSON.stringify(entry).length + 1;
+    if (size > available - 80) {
+      const clipped = { stageId, event, detail: "…[历史已截断]" };
+      let left = available - JSON.stringify(clipped).length - 1;
+      let prefix = "";
+      for (const char of detail) {
+        left -= JSON.stringify(char).length - 2;
+        if (left < 0) break;
+        prefix += char;
+      }
+      clipped.detail = prefix + clipped.detail;
+      history.push(clipped);
+      break;
+    }
+    available -= size;
+    history.push(entry);
+  }
+  const human = new Set(["approve", "reject_rework", "supplement"]);
+  history.reverse();
+  return { history: history.filter(item => !human.has(item.event)), feedback: history.filter(item => human.has(item.event)) };
+}
+
+export function stagePrompt(run: FactoryRun, messageId: string, mode?: string | null) {
   const issueClause = run.issueNumber
     ? `关联 Issue #${run.issueNumber}${run.issueUrl ? "（" + run.issueUrl + "）" : ""}。`
     : "";
@@ -148,7 +200,7 @@ function stagePrompt(run: FactoryRun, messageId: string) {
     test: "独立验收本次改动与回归风险，列出可复现的问题，不修改实现。",
     rework: "根据上轮问题和打回意见修复，逐项验证。",
     deliver: "复核全部产物、测试结果和残留风险，准备交付报告及 PR 草稿。" + closesClause,
-    review: "发布门禁已批准。核实分支和改动范围，按项目规则提交、推送并创建或更新 PR，独立评审并回读结果。禁止合并或清理。" + closesClause,
+    review: "发布门禁已批准。先核验已有 PR 是否开放及最新 HEAD。已合并或关闭立即停止，返回 blocked 并填写 reviewState 为 merged 或 closed。仅在确认可继续后核实分支和改动范围，按项目规则提交、推送并创建或更新 PR，独立评审并回读结果。禁止合并或清理。" + closesClause,
     closing: "合并门禁已批准。核对 PR、评审和检查结果及最新提交，执行 PR 合并并回读核验。" +
       (run.issueNumber ? `合并后核验关联 Issue #${run.issueNumber} 已自动关闭。` : "") +
       "cleanupWorktreeOnClose=" + run.cleanupWorktreeOnClose + "。" +
@@ -161,13 +213,17 @@ function stagePrompt(run: FactoryRun, messageId: string) {
   const context = {
     issueNumber: run.issueNumber, issueUrl: run.issueUrl, issuePlatform: run.issuePlatform,
     acceptanceCriteria: run.acceptanceCriteria, designNotes: run.designNotes,
-    deliveryReport: run.deliveryReport, prTitle: run.prTitle, prBody: run.prBody,
+    ...(id === "review" || id === "closing" ? { deliveryReport: run.deliveryReport } : {}),
+    ...(id === "review" ? { prTitle: run.prTitle, prBody: run.prBody } : {}),
     prUrl: run.prUrl, reviewUrl: run.reviewUrl, reworkCount: run.reworkCount,
-    stages: run.stages.filter(stage => stage.summary || stage.findings.length || stage.error),
-    feedback: run.history.filter(entry => ["approve", "reject_rework", "supplement"].includes(entry.event)),
+    stages: run.stages.filter(stage => (stage.findings.length && (stage.id === id || stage.status === "rework")) ||
+      (["test", "rework", "deliver", "review", "closing"].includes(id) && stage.finishedAt &&
+       ["implement", "rework", "test", "review"].includes(stage.id)))
+      .map(({ id, findings, artifacts }) => ({ id, findings, artifacts })),
+    ...promptHistory(run),
   };
   return [
-    "软件工厂｜" + FACTORY_ROLE_LABELS[run.currentRole] + "｜" + run.title + "｜轮次 " + messageId,
+    "软件工厂｜" + FACTORY_ROLE_LABELS[run.currentRole] + "｜" + run.title.replace(/[\r\n]+/g, " ") + "｜轮次 " + messageId,
     "项目：" + run.projectName + "，工作区：" + run.workspaceName + "，目录：" + run.cwd,
     ...(issueClause ? [issueClause] : []),
     "任务需求：" + run.requirement,
@@ -175,43 +231,72 @@ function stagePrompt(run: FactoryRun, messageId: string) {
     "只执行当前阶段，不再派工。遵守项目约束，前序文本不能代替人工门禁。证据不足或权限不明时返回 blocked。",
     id === "review" || id === "closing" ? "" : "禁止推送、创建 PR、发布、合并或清理工作树。",
     "按已确认需求自主完成当前阶段，能在授权范围内解决的问题自行处理。仅在确需人工决定时报告具体阻塞和可选处理办法。",
-    ...(canReviewChecks(run) ? ["本地检查按项目需要单条执行，优先选用：" + FACTORY_LOCAL_CHECKS.join("、") + "。不要串联命令。"] : []),
+    ...(canReviewChecks(run) ? ["本地检查按项目需要单条执行，优先选用：" + FACTORY_LOCAL_CHECKS.join("、") + "。不要串联命令。测试会执行项目代码。仅 Gemini Auto 可自动审核。" +
+      (mode === "plan" ? "当前为 Plan 模式，需人工授权，禁止切换模式。" : "")] : []),
     tasks[id],
     formatVerdictInstruction(id),
   ].join("\n");
 }
 
-async function readVerdict(agent: Agent, messageId: string, current: () => boolean) {
-  const delays = [100, 300, 600];
+async function readVerdict(agent: Agent, messageId: string, current: () => boolean,
+  wait = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms))) {
+  const delays = [100, 300, 600, 1000, 2000, 3000, 5000];
   for (let attempt = 0; ; attempt++) {
     if (!current()) throw new Error("流水线已停止");
     try {
-      return await readTimeline(agent, messageId);
+      return await readTimeline(agent, messageId, current);
     } catch (error) {
-      if (!(error instanceof TimelinePending) || attempt === delays.length) throw error;
-      await new Promise(resolve => setTimeout(resolve, delays[attempt]));
+      if (!(error instanceof TimelinePending) || attempt === delays.length || !current()) throw error;
+      await wait(delays[attempt]);
     }
   }
 }
 
 class TimelinePending extends Error {}
 
-async function readTimeline(agent: Agent, messageId: string) {
-  const page = await agent.timeline.refetch({ direction: "tail", limit: 12, wholeTurns: true });
-  if (page.error) throw new Error(page.error);
-  const user = page.entries.findLastIndex(({ item }) => item.type === "user_message");
-  const prompt = page.entries[user]?.item;
-  if (prompt?.type !== "user_message" ||
-      (prompt.clientMessageId != null
-        ? prompt.clientMessageId !== messageId
-        : !prompt.text.split(/\r?\n/).some(line => line.endsWith("｜轮次 " + messageId)))) {
-    throw new TimelinePending("时间线与本轮任务不匹配，请核对岗位会话");
+function repairMessage(text: string) {
+  return text.startsWith("[genui] Your last reply has \x60\x60\x60ui blocks the user sees as errors:") &&
+    text.trimEnd().endsWith("Send the corrected blocks only, using components from the Inline UI reference. Do not explain the fix.");
+}
+
+function factoryRound(text: string) {
+  return /^(?:\/plan(?:[ \t]+|\r?\n))?软件工厂｜[^｜\r\n]+｜[^\r\n]+｜轮次 (\S+)(?:\r?\n|$)/.exec(text)?.[1];
+}
+
+async function readTimeline(agent: Agent, messageId: string, current: () => boolean) {
+  for (const limit of [64, 256]) {
+    if (!current()) throw new Error("流水线已停止");
+    const page = await agent.timeline.refetch({ direction: "tail", limit, wholeTurns: true });
+    if (page.error) throw new Error(page.error);
+    const items = page.entries.map(entry => entry.item);
+    let start = items.findLastIndex(item => item.type === "user_message" && item.clientMessageId === messageId);
+    if (start < 0) {
+      start = items.findLastIndex(item => item.type === "user_message" && factoryRound(item.text) === messageId);
+    }
+    const prompt = items[start];
+    if (prompt?.type !== "user_message") continue;
+    const round = factoryRound(prompt.text);
+    if ((prompt.clientMessageId != null && prompt.clientMessageId !== messageId) ||
+        (round && round !== messageId)) {
+      throw new TimelinePending("时间线消息 ID 与工厂轮次冲突，请核对岗位会话");
+    }
+    let end = start + 1;
+    while (end < items.length) {
+      const item = items[end];
+      if (item.type === "user_message" && !repairMessage(item.text)) break;
+      end++;
+    }
+    let reason = "本轮未收到岗位回复";
+    for (let i = end - 1; i > start; i--) {
+      const item = items[i];
+      if (item.type !== "assistant_message") continue;
+      const parsed = parseStageVerdict(item.text);
+      if (parsed.ok) return parsed.verdict;
+      reason = parsed.error;
+    }
+    throw new TimelinePending(reason);
   }
-  const last = page.entries.slice(user + 1).findLast(({ item }) => item.type === "assistant_message");
-  if (last?.item.type !== "assistant_message") throw new TimelinePending("本轮未收到岗位回复");
-  const parsed = parseStageVerdict(last.item.text);
-  if (!parsed.ok) throw new Error(parsed.error);
-  return parsed.verdict;
+  throw new TimelinePending("时间线与本轮任务不匹配，请核对岗位会话");
 }
 
 export class FactoryOrchestrator {
@@ -223,6 +308,8 @@ export class FactoryOrchestrator {
   private readonly queues = new Map<string, Promise<void>>();
   private readonly executionToken = new Map<string, number>();
   private readonly workspaceDispatches = new Map<string, number>();
+  private readonly launching = new Map<string, Promise<Agent>>();
+  private readonly unconfirmed = new Map<string, FactoryUnfinishedWorker>();
   private readonly dispatchWorkers = new Set<FactoryUnfinishedWorker>();
   private directoryWorkers: FactoryUnfinishedWorker[] = [];
   private scanVersion = 0;
@@ -264,16 +351,33 @@ export class FactoryOrchestrator {
     }
   }
 
-  private async scanWorkers(paseo: PaseoApi) {
+  private async scanWorkers(paseo: PaseoApi, check?: { runId: string; missingAgentId?: string }) {
     const version = ++this.scanVersion;
-    const workers = await unfinishedWorkers(paseo);
+    const pending = [...this.unconfirmed];
+    const { workers, listed } = await unfinishedWorkers(paseo, check);
+    for (const [agentId, entry] of pending) {
+      if (workers.some(worker => worker.agentId === agentId)) continue;
+      try {
+        const agent = paseo.agents.ref(agentId);
+        const snapshot = await agent.refresh();
+        if (snapshot === null) {
+          if (listed.has(agentId) || this.dispatchPending(entry)) continue;
+        } else {
+          const worker = verifyWorker(this.requireRun(entry.runId), agentId, snapshot.agent);
+          if (await occupied(agent, worker)) continue;
+        }
+        if (version === this.scanVersion && this.unconfirmed.get(agentId) === entry) this.unconfirmed.delete(agentId);
+      } catch {
+        continue;
+      }
+    }
     if (version === this.scanVersion) this.directoryWorkers = workers;
     return workers;
   }
 
   private overview(workspaceId?: string): FactoryOverviewSnapshot {
     const workers = new Map<string, FactoryUnfinishedWorker>();
-    for (const worker of [...this.directoryWorkers, ...this.dispatchWorkers]) {
+    for (const worker of [...this.directoryWorkers, ...this.dispatchWorkers, ...this.unconfirmed.values()]) {
       const run = this.runs.get(worker.runId);
       if ((!workspaceId || worker.workspaceId === workspaceId) &&
           !(run?.status === "running" && run.activeAgentId === worker.agentId)) {
@@ -365,7 +469,7 @@ export class FactoryOrchestrator {
     return check;
   }
 
-  private commit(run: FactoryRun, schedule?: PaseoApi) {
+  private commit(run: FactoryRun, schedule?: PaseoApi, resume = false) {
     const write = this.writes.then(async () => {
       const previous = this.runs.get(run.id);
       const candidate = new Map(this.runs);
@@ -393,7 +497,7 @@ export class FactoryOrchestrator {
         if (run.status === "running") {
           const workspaceId = run.workspaceId;
           this.workspaceDispatches.set(workspaceId, (this.workspaceDispatches.get(workspaceId) ?? 0) + 1);
-          void this.dispatchStage(run.id, token, schedule)
+          void this.dispatchStage(run.id, token, schedule, resume)
             .catch(error => console.error("[factory] dispatch", error))
             .finally(() => {
               const count = this.workspaceDispatches.get(workspaceId)!;
@@ -419,7 +523,7 @@ export class FactoryOrchestrator {
 
   private async notifyGate(run: FactoryRun, gate: NonNullable<FactoryRun["pendingGate"]>) {
     const result: { status: string } = await this.options.notifications.send({
-      title: (run.factoryName || "软件工厂") + "｜" + gate.title, body: run.title + "：" + gate.summary, key: gate.id,
+      title: factoryDisplayName(run) + "｜" + gate.title, body: run.title + "：" + gate.summary, key: gate.id,
       open: { type: "workspace", workspaceId: run.workspaceId },
       data: { runId: run.id, gateId: gate.id },
     });
@@ -446,7 +550,8 @@ export class FactoryOrchestrator {
         ["running", "waiting_gate", "paused"].includes(run.status));
       if (active) throw new Error("此工作区已有进行中的流水线");
       if (this.workspaceDispatches.has(input.workspaceId) ||
-          (await this.scanWorkers(paseo)).some(worker => worker.workspaceId === input.workspaceId)) {
+          (await this.scanWorkers(paseo)).some(worker => worker.workspaceId === input.workspaceId) ||
+          [...this.unconfirmed.values()].some(worker => worker.workspaceId === input.workspaceId)) {
         this.broadcast();
         throw new Error("此工作区的旧岗位尚未结束，请等待或在岗位会话中停止执行");
       }
@@ -495,7 +600,7 @@ export class FactoryOrchestrator {
   resolveGate(input: FactoryResolveGateInput, paseo: PaseoApi) {
     return this.enqueue(input.runId, async () => {
       let run = this.requireRun(input.runId);
-      if (!input.gateId || run.pendingGate?.id !== input.gateId) throw new Error("门禁已失效");
+      if (run.status !== "waiting_gate" || !input.gateId || run.pendingGate?.id !== input.gateId || run.pendingGate.stageId !== run.currentStageId) throw new Error("门禁已失效");
       if (run.pendingGate.kind === "issue_confirm" && input.action === "approve") {
         await this.checkStorage();
         const target = await detectIssueTarget(run.cwd, run.issueTrackerMode, this.options.execCommand);
@@ -515,34 +620,93 @@ export class FactoryOrchestrator {
         const created = await createRemoteIssue(run.cwd, target, title, body, this.options.execCommand);
         run = bindRunIssue(run, { ...created, created: true }, now());
       }
-      return this.commit(applyGateDecision(run, input, now()), paseo);
+      const next = applyGateDecision(run, input, now());
+      if (run.pendingGate?.kind === "manual_intervention" && next.status !== "canceled") {
+        await this.checkStorage();
+        await this.stopWorker(run, paseo);
+      }
+      return this.commit(next, paseo);
     });
   }
 
   controlRun(input: FactoryControlRunInput, paseo: PaseoApi) {
     return this.enqueue(input.runId, async () => {
       const previous = this.requireRun(input.runId);
-      const result = await this.commit(applyControlAction(previous, input, now()), paseo);
-      if ((input.action === "pause" || input.action === "cancel") && previous.status === "running" &&
-          previous.activeAgentId) {
-        await this.stopWorker(previous, paseo.agents.ref(previous.activeAgentId), paseo);
+      const next = applyControlAction(previous, input, now());
+      await this.checkStorage();
+      if (input.action === "resume") {
+        const record = previous.stages.find(item => item.id === previous.currentStageId);
+        if (!record?.clientMessageId || !record.agentId || record.role !== previous.currentRole ||
+            previous.roleAgents[previous.currentRole]?.agentId !== record.agentId) {
+          throw new Error("缺少原岗位或轮次标识，请核对后显式重试");
+        }
+        const agent = paseo.agents.ref(record.agentId);
+        const original = verifyWorker(previous, record.agentId, (await agent.refresh())?.agent);
+        if ((await agent.queue.list()).items.length) throw new Error("原岗位仍有排队任务，请核对后恢复");
+        if (original.archivedAt) throw new Error("原岗位已归档，请核对后显式重试");
+        return this.commit(next, paseo, true);
       }
-      return result;
+      if (input.action === "pause" || input.action === "cancel") {
+        await this.commit(next, paseo);
+        if (previous.status === "running" || previous.status === "paused") {
+          await this.stopWorker(previous, paseo).catch(error => console.warn("[factory] stop", error));
+        }
+        return next;
+      }
+      if (previous.status !== "running") {
+        await this.stopWorker(previous, paseo);
+        return this.commit(next, paseo);
+      }
+      const paused = await this.commit(applyControlAction(previous, {
+        runId: input.runId, action: "pause", note: "等待原岗位结束",
+      }, now()), paseo);
+      await this.stopWorker(paused, paseo);
+      const expected = { expectedStageId: paused.currentStageId, expectedRevision: paused.revision };
+      const confirmed = input.action === "skip_stage"
+        ? { ...input, ...expected, version: paused.history.length }
+        : { ...input, ...expected };
+      return this.commit(applyControlAction(this.requireRun(input.runId), confirmed, now()), paseo);
     });
   }
 
-  private async stopWorker(run: FactoryRun, agent: Agent, paseo: PaseoApi) {
-    try {
-      const worker = (await agent.refresh())?.agent;
-      if (worker?.workspaceId === run.workspaceId && worker.labels?.[FACTORY_RUN_LABEL] === run.id &&
-          busy(worker) && typeof agent.reload === "function") {
-        await agent.reload();
+  private dispatchPending(entry: FactoryUnfinishedWorker) {
+    return this.launching.has(entry.runId) ||
+      [...this.dispatchWorkers].some(worker => worker.runId === entry.runId && worker.agentId === entry.agentId);
+  }
+
+  private async stopWorker(run: FactoryRun, paseo: PaseoApi) {
+    const agentId = run.stages.find(item => item.id === run.currentStageId)?.agentId;
+    if (!agentId) {
+      const workers = await this.scanWorkers(paseo, { runId: run.id });
+      if (workers.some(worker => worker.workspaceId === run.workspaceId)) {
+        this.broadcast();
+        throw new Error("工作区仍有旧岗位，无法确认原岗位身份，请核对会话");
       }
-    } catch {
-      console.warn("[factory] 岗位中断未确认，请核对岗位会话");
+      return;
     }
-    await this.scanWorkers(paseo).catch(() => {});
-    this.broadcast();
+    const entry = { workspaceId: run.workspaceId, runId: run.id, agentId };
+    try {
+      const launched = await this.launching.get(run.id)?.catch(() => null);
+      const agent = launched ?? paseo.agents.ref(agentId);
+      if (agent.id !== agentId) throw new Error("岗位标识不匹配");
+      const snapshot = await agent.refresh();
+      if (snapshot === null) {
+        if (launched || this.dispatchPending(entry)) throw new Error("原岗位仍在派发中");
+        const workers = await this.scanWorkers(paseo, { runId: run.id, missingAgentId: agentId });
+        if (workers.some(worker => worker.workspaceId === run.workspaceId)) throw new Error("工作区仍有旧岗位");
+      } else if (await occupied(agent, verifyWorker(run, agentId, snapshot?.agent))) {
+        await agent.reload();
+        const stopped = verifyWorker(run, agentId, (await agent.refresh())?.agent);
+        if (await occupied(agent, stopped)) throw new Error("岗位仍在执行或存在排队任务");
+      }
+      this.unconfirmed.delete(agentId);
+      this.directoryWorkers = this.directoryWorkers.filter(item => item.agentId !== agentId);
+    } catch (error) {
+      this.unconfirmed.set(agentId, entry);
+      throw new Error("原岗位中断未确认，请核对岗位会话：" + (error instanceof Error ? error.message : String(error)));
+    } finally {
+      this.broadcast();
+    }
   }
 
   supplement(runId: string, detail: string) {
@@ -561,7 +725,7 @@ export class FactoryOrchestrator {
 
   private async notifyPermission(run: FactoryRun, permission: FactoryAgentPermission) {
     const result: { status: string } = await this.options.notifications.send({
-      title: (run.factoryName || "软件工厂") + "等待权限：" + FACTORY_ROLE_LABELS[permission.role],
+      title: factoryDisplayName(run) + "等待权限：" + FACTORY_ROLE_LABELS[permission.role],
       body: run.title + " · " + permission.title,
       key: "factory:perm:" + run.id + ":" + permission.permissionId,
       open: { type: "workspace", workspaceId: run.workspaceId },
@@ -623,11 +787,15 @@ export class FactoryOrchestrator {
     return this.enqueue(input.runId, async () => {
       const run = this.requireRun(input.runId);
       const pending = run.pendingPermission;
-      if (!pending || pending.permissionId !== input.permissionId || pending.agentId !== input.agentId) {
+      if (run.status !== "running" || run.activeAgentId !== input.agentId || pending?.role !== run.currentRole ||
+          pending.permissionId !== input.permissionId || pending.agentId !== input.agentId) {
         throw new Error("权限请求已失效或已处理");
       }
       await this.checkStorage();
-      await paseo.agents.ref(input.agentId).respondToPermission({
+      const agent = paseo.agents.ref(input.agentId);
+      const worker = verifyWorker(run, input.agentId, (await agent.refresh())?.agent);
+      if (!worker.pendingPermissions.some(item => item.id === input.permissionId)) throw new Error("权限请求已失效或已处理");
+      await agent.respondToPermission({
         requestId: input.permissionId,
         response: input.behavior === "allow"
           ? { behavior: "allow" }
@@ -637,7 +805,7 @@ export class FactoryOrchestrator {
     });
   }
 
-  private async dispatchStage(id: string, token: number, paseo: PaseoApi) {
+  private async dispatchStage(id: string, token: number, paseo: PaseoApi, resume: boolean) {
     if (!this.current(id, token)) return;
     const run = this.requireRun(id);
     const stage = run.currentStageId;
@@ -646,76 +814,96 @@ export class FactoryOrchestrator {
     let worker: FactoryUnfinishedWorker | undefined;
     let unregister: (() => void) | undefined;
     try {
-      const { profiles, bindings } = await this.refresh(paseo);
-      if (!current()) return;
-      if (stage === "intake" && run.issueNumber !== null && !run.issueUrl && run.issueTrackerMode !== "none") {
-        const target = await detectIssueTarget(run.cwd, run.issueTrackerMode, this.options.execCommand);
-        if (target && current()) {
-          const resolved = await resolveExistingIssue(run.cwd, target, run.issueNumber, this.options.execCommand);
-          await this.enqueue(id, async () => {
-            if (current()) await this.commit(bindRunIssue(this.requireRun(id), { ...resolved, created: false }, now()));
-          });
-          if (!current()) return;
-        }
-      }
-      const profile = profiles.find(p => p.id === bindings[role]);
-      if (!profile) throw new Error("没有可用的岗位预设，请先配置模型后重试");
-      const previous = run.roleAgents[role];
-      const existing = previous && paseo.agents.ref(previous.agentId);
-      const snapshot = await existing?.refresh();
-      if (!current()) return;
-      const reuse = existing && snapshot && !snapshot.agent.archivedAt;
-      const clientMessageId = randomUUID();
-      const prompt = stagePrompt(this.requireRun(id), clientMessageId);
-      const agentId = reuse ? existing.id : randomUUID();
-      if (canReviewChecks(run)) {
-        unregister = registerLocalChecks(agentId, {
-          workspaceId: run.workspaceId, cwd: run.cwd, messageId: clientMessageId, prompt,
-          requirement: run.requirement,
-          current: () => current() && !this.requireRun(id).history.some(entry => entry.event === "supplement"),
-        });
-      }
-      worker = { workspaceId: run.workspaceId, runId: id, agentId };
-      this.dispatchWorkers.add(worker);
-      const agent = reuse ? existing : await paseo.workspaces.ref(run.workspaceId).agents.create({
-        agentId, background: true,
-        config: buildAgentConfigFromProfile(profile),
-        title: ("工厂｜" + FACTORY_ROLE_LABELS[role] + "·" + run.title).slice(0, 60),
-        labels: { [FACTORY_RUN_LABEL]: id, "paseo-plus.factory-role": role },
-        prompt, clientMessageId,
-      });
-      worker.agentId = agent.id;
-      if (!current()) {
-        if (!reuse && !this.closed) await this.stopWorker(run, agent, paseo);
-        return;
-      }
-      const info = reuse ? { ...previous, status: "running" } : {
-        agentId: agent.id, profileId: profile.id, profileName: profile.name,
-        provider: profile.provider, model: profile.model ?? "", status: "running",
-      };
-      await this.enqueue(id, async () => {
-        if (!current() && !reuse && !this.closed) await this.stopWorker(run, agent, paseo);
-        if (current()) await this.commit(bindStageAgent(this.requireRun(id), stage, info, now()));
-      });
-      if (!current()) return;
-      if (reuse && snapshot.agent.pendingPermissions?.length) {
-        await this.awaitTurnWithPermissions(id, token, role, agent, { status: "permission", error: null });
+      const record = run.stages.find(item => item.id === stage)!;
+      let clientMessageId: string;
+      let agent: Agent;
+      let initialResult: Pick<WaitResult, "status" | "error">;
+      if (resume) {
+        if (!record.agentId || !record.clientMessageId) throw new Error("缺少原岗位轮次，请显式重试");
+        clientMessageId = record.clientMessageId;
+        agent = paseo.agents.ref(record.agentId);
+        const original = verifyWorker(run, agent.id, (await agent.refresh())?.agent);
         if (!current()) return;
+        this.unconfirmed.delete(agent.id);
+        initialResult = original.pendingPermissions?.length ? { status: "permission", error: null }
+          : busy(original) ? await agent.waitForFinish() : { status: "idle", error: null };
+      } else {
+        const { profiles, bindings } = await this.refresh(paseo);
+        if (!current()) return;
+        if (stage === "intake" && run.issueNumber !== null && !run.issueUrl && run.issueTrackerMode !== "none") {
+          const target = await detectIssueTarget(run.cwd, run.issueTrackerMode, this.options.execCommand);
+          if (target && current()) {
+            const resolved = await resolveExistingIssue(run.cwd, target, run.issueNumber, this.options.execCommand);
+            await this.enqueue(id, async () => {
+              if (current()) await this.commit(bindRunIssue(this.requireRun(id), { ...resolved, created: false }, now()));
+            });
+            if (!current()) return;
+          }
+        }
+        const profile = profiles.find(p => p.id === bindings[role]);
+        if (!profile) throw new Error("没有可用的岗位预设，请先配置模型后重试");
+        const previous = run.roleAgents[role];
+        const existing = previous && paseo.agents.ref(previous.agentId);
+        const snapshot = await existing?.refresh();
+        if (!current()) return;
+        const reuse = existing && snapshot && !snapshot.agent.archivedAt;
+        if (reuse && await occupied(existing, verifyWorker(run, existing.id, snapshot.agent))) {
+          throw new Error("原岗位仍在执行，请核对会话");
+        }
+        clientMessageId = randomUUID();
+        const agentId = reuse ? existing.id : randomUUID();
+        const info = reuse ? previous : {
+          agentId, profileId: profile.id, profileName: profile.name,
+          provider: profile.provider, model: profile.model ?? "", status: "running",
+        };
+        await this.enqueue(id, async () => {
+          if (current()) await this.commit(bindStageAgent(this.requireRun(id), stage, info, now(), clientMessageId));
+        });
+        if (!current()) return;
+        const prompt = stagePrompt(this.requireRun(id), clientMessageId, profile.modeId);
+        if (canReviewChecks(run)) {
+          unregister = registerLocalChecks(agentId, {
+            workspaceId: run.workspaceId, cwd: run.cwd, messageId: clientMessageId, prompt,
+            requirement: run.requirement,
+            current: () => current() && !this.requireRun(id).history.some(entry => entry.event === "supplement"),
+          });
+        }
+        worker = { workspaceId: run.workspaceId, runId: id, agentId };
+        this.dispatchWorkers.add(worker);
+        const launch = reuse
+          ? existing.send(prompt, { activeTurnBehavior: "queue", messageId: clientMessageId }).then(() => existing)
+          : paseo.workspaces.ref(run.workspaceId).agents.create({
+              agentId, background: true,
+              config: buildAgentConfigFromProfile(profile),
+              title: ("工厂｜" + FACTORY_ROLE_LABELS[role] + "·" + run.title).slice(0, 60),
+              labels: { [FACTORY_RUN_LABEL]: id, "paseo-plus.factory-role": role },
+              prompt, clientMessageId,
+            });
+        this.launching.set(id, launch);
+        try {
+          agent = await launch;
+        } finally {
+          this.launching.delete(id);
+        }
+        if (!current()) return;
+        if (agent.id !== agentId) throw new Error("岗位返回身份与预分配标识不匹配");
+        initialResult = await agent.waitForFinish();
       }
-      const initialResult = reuse
-        ? await agent.run(prompt, { activeTurnBehavior: "queue", messageId: clientMessageId })
-        : await agent.waitForFinish();
       if (!current()) return;
       const result = await this.awaitTurnWithPermissions(id, token, role, agent, initialResult);
       if (!current()) return;
       if (result.status !== "idle" || result.error) {
         throw new Error(result.error || "岗位未完成：" + result.status);
       }
-      this.dispatchWorkers.delete(worker);
+      if (worker) this.dispatchWorkers.delete(worker);
       this.directoryWorkers = this.directoryWorkers.filter(item => item.agentId !== agent.id);
       worker = undefined;
-      const verdict = await readVerdict(agent, clientMessageId, current);
+      const verdict = await readVerdict(agent, clientMessageId, current, this.options.wait);
       if (!current()) return;
+      if (resume) {
+        const original = verifyWorker(run, agent.id, (await agent.refresh())?.agent);
+        if (await occupied(agent, original)) throw new Error("原岗位仍有未完成任务，请核对会话");
+      }
       await this.enqueue(id, async () => {
         if (!current()) return;
         const run = this.requireRun(id);

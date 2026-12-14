@@ -4,9 +4,9 @@ import { useRef, useState } from "react";
 import { Pressable, View } from "react-native";
 import {
   FACTORY_LOCAL_CHECKS, FACTORY_GATE_POLICIES, FACTORY_GATE_POLICY_LABELS, FACTORY_ROLE_LABELS, FACTORY_STAGE_META, FACTORY_TEMPLATES,
-  canRejectRework, FactorySettingsSchema, factoryControlRunRpc, factoryResolveGateRpc, factoryRespondPermissionRpc, factorySettings,
+  reviewStopped, canRejectRework, FactorySettingsSchema, factoryControlRunRpc, factoryResolveGateRpc, factoryRespondPermissionRpc, factorySettings,
   factoryStartRunRpc, type FactoryControlRunInput, type FactoryResolveGateInput, type FactoryRun,
-  type FactorySettings, type FactoryStageId,
+  type FactoryProfileInfo, type FactorySettings, type FactoryStageId,
 } from "../../shared/factory";
 import { FactoryFlowchart } from "./flowchart";
 import {
@@ -14,7 +14,7 @@ import {
   FactoryTag, FactoryText, useFactoryToast, useOpenAgent, type FactoryTheme,
 } from "./ui";
 import {
-  formatElapsed, gateDecision, gateKindLabel, isActiveRun, newestRunsFirst, pickWorkspaceRun,
+  permissionDisabled, localCheckHint, formatElapsed, gateDecision, gateKindLabel, isActiveRun, newestRunsFirst, pickWorkspaceRun,
   runStatusPresentation, runTitle, stageStatusPresentation, stageTitle,
 } from "./model";
 import { FactoryRoster } from "./roster";
@@ -102,9 +102,10 @@ function ActionBar<A extends string>({ theme, operations, disabled, onAction, pe
   </View>;
 }
 
-function FactoryStartForm({ theme, layout, workspaceId, settings, blocked, onStarted }: Surface & {
+function FactoryStartForm({ theme, layout, workspaceId, settings, tester, blocked, onStarted }: Surface & {
   workspaceId: string;
   settings: FactorySettings;
+  tester?: FactoryProfileInfo;
   blocked: boolean;
   onStarted(run: FactoryRun): void;
 }) {
@@ -143,6 +144,9 @@ function FactoryStartForm({ theme, layout, workspaceId, settings, blocked, onSta
     <FactoryText theme={theme} kind="small" tone="muted">
       {FACTORY_GATE_POLICY_LABELS[gatePolicy]} · {FACTORY_TEMPLATES.find(template => template.id === templateId)?.description}
     </FactoryText>
+    {gatePolicy === "strict-gates" && <SettingsSwitch label="授权审核本地 Git 检查与项目测试"
+      hint={localCheckHint(tester) + "限单条命令 " + FACTORY_LOCAL_CHECKS.join("、") + "。"}
+      value={reviewLocalChecks} disabled={disabled} onValueChange={value => update({ reviewLocalChecks: value })} />}
     <FactoryButton theme={theme} label={advanced ? "收起高级选项" : "高级选项"} icon={advanced ? "ChevronUp" : "ChevronDown"}
       onPress={() => setAdvanced(!advanced)} />
     {advanced && <>
@@ -159,9 +163,6 @@ function FactoryStartForm({ theme, layout, workspaceId, settings, blocked, onSta
           label={FACTORY_GATE_POLICY_LABELS[policy]} selected={policy === gatePolicy} disabled={disabled}
           onPress={() => update({ gatePolicy: policy })} />)}
       </View>
-      {gatePolicy === "strict-gates" && <SettingsSwitch label="自动放行只读检查与测试命令"
-        hint={"测试会执行项目代码，仅在信任仓库时开启。限自动审核通过的单条命令 " + FACTORY_LOCAL_CHECKS.join("、") + "。"}
-        value={reviewLocalChecks} disabled={disabled} onValueChange={value => update({ reviewLocalChecks: value })} />}
       <FactoryText theme={theme}>关联已有 Issue 编号（可选）</FactoryText>
       <TextInput accessibilityLabel="已有 Issue 编号" value={issueNumberText} onChangeText={value => update({ issueNumberText: value })}
         placeholder="如 42，填写后不重复建单" placeholderTextColor={theme.colors.foregroundMuted}
@@ -176,13 +177,14 @@ function FactoryStartForm({ theme, layout, workspaceId, settings, blocked, onSta
   </FactoryCard>;
 }
 
-function FactoryPermissionCard({ theme, layout, navigation, run, readOnly }: Pick<PluginWorkspacePanelProps, "theme" | "layout" | "navigation"> & {
+export function FactoryPermissionCard({ theme, layout, navigation, host, overview = false, run, readOnly }: Pick<PluginWorkspacePanelProps, "theme" | "layout" | "navigation" | "host"> & {
+  overview?: boolean;
   run: FactoryRun;
   readOnly?: boolean;
 }) {
   const permission = run.pendingPermission;
   const respond = useRpc(factoryRespondPermissionRpc);
-  const openAgent = useOpenAgent(run.workspaceId, navigation);
+  const openAgent = useOpenAgent(run.workspaceId, navigation, host.id, overview);
   const { pendingAction, submit } = useFactoryAction();
   if (!permission) return null;
   const { agentId, permissionId } = permission;
@@ -195,8 +197,10 @@ function FactoryPermissionCard({ theme, layout, navigation, run, readOnly }: Pic
     <FactoryTag theme={theme} label={`${FACTORY_ROLE_LABELS[permission.role]}待授权`} icon="ShieldCheck" tone="warning" />
     <FactoryText theme={theme} kind="title">{permission.title}</FactoryText>
     <FactoryText theme={theme} selectable>{permission.name}{permission.description ? ` · ${permission.description}` : ""}</FactoryText>
-    <FactoryButton theme={theme} icon="MessageSquare" label="打开岗位对话" onPress={() => openAgent(agentId)} />
-    <ActionBar key={run.revision + ":" + readOnly} theme={theme} operations={options} pendingAction={pendingAction} disabled={Boolean(pendingAction || readOnly)}
+    {(!overview || navigation) && <FactoryButton theme={theme} icon="MessageSquare" label="打开岗位对话"
+      onPress={() => openAgent(agentId)} />}
+    <ActionBar key={run.revision + ":" + readOnly} theme={theme} operations={options} pendingAction={pendingAction}
+      disabled={permissionDisabled(run, Boolean(readOnly), Boolean(pendingAction))}
       onAction={(behavior, success) => void submit(behavior, success,
         () => respond({ runId: run.id, agentId, permissionId, behavior }))} />
   </FactoryCard>;
@@ -216,7 +220,7 @@ export function FactoryGateCard({ theme, layout, run, readOnly }: Surface & { ru
   const retry = gate.kind === "manual_intervention";
   const close = gate.kind === "close";
   const tone = issue || retry || close || gate.kind === "release" ? "danger" : "warning";
-  const options: (Operation & { action: FactoryResolveGateInput["action"] })[] = [
+  const options: (Operation & { action: FactoryResolveGateInput["action"] })[] = reviewStopped(gate) ? [] : [
     {
       action: "approve", variant: "primary", icon: "CheckCircle2",
       label: close ? "批准合并收尾" : issue ? target ? "确认创建 Issue 并继续" : "重新核对建单目标" :
@@ -373,7 +377,7 @@ function UrgentActions({ props, run, readOnly }: {
   const failed = run.status === "failed" || stage?.status === "failed";
   return <>
     {run.pendingPermission && <FactoryErrorBoundary theme={theme} label="待授权" key={run.pendingPermission.permissionId}>
-      <FactoryPermissionCard theme={theme} layout={layout} navigation={navigation} run={run} readOnly={readOnly} />
+      <FactoryPermissionCard host={props.host} theme={theme} layout={layout} navigation={navigation} run={run} readOnly={readOnly} />
     </FactoryErrorBoundary>}
     {failed && !run.pendingGate && <FactoryCard theme={theme} compact tone="danger">
       <FactoryTag theme={theme} icon="AlertTriangle" tone="danger" label={stageTitle(run, run.currentStageId) + "失败"} />
@@ -484,7 +488,7 @@ function FactoryPanelContent(props: PluginWorkspacePanelProps & { target: string
     contentContainerStyle={{ gap: 12, padding: layout.compact ? 12 : 20, maxWidth: 1100, width: "100%", alignSelf: "center" }}>
     <FactoryNotices theme={theme} feed={feed} />
     {workers.map(worker => <FactoryCard theme={theme} compact tone="warning" key={worker.agentId}>
-      <FactoryTag theme={theme} icon="AlertTriangle" label="旧岗位仍在运行" tone="warning" />
+      <FactoryTag theme={theme} icon="AlertTriangle" label="旧岗位尚未确认结束" tone="warning" />
       <FactoryText theme={theme} lines={1}>{runs.find(item => item.id === worker.runId)?.title ?? worker.agentId}</FactoryText>
       <FactoryButton theme={theme} label="打开旧会话" onPress={() => openAgent(worker.agentId)} />
     </FactoryCard>)}
@@ -506,6 +510,7 @@ function FactoryPanelContent(props: PluginWorkspacePanelProps & { target: string
         {reason && <FactoryText theme={theme} kind="small" tone="muted">{reason}</FactoryText>}
       </View>
       {form ? <FactoryStartForm theme={theme} layout={layout} workspaceId={workspaceId}
+        tester={snapshot.profiles.find(profile => profile.id === snapshot.roleBindings.tester)}
         settings={settings.status === "ready" ? settings.values : defaultSettings} blocked={Boolean(reason)}
         onStarted={() => showBoard()} /> : visible && stageId ? <>
         <RunSummary key={visible.id} props={props} run={visible} readOnly={readOnly || Boolean(otherActive)}

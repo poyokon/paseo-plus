@@ -7,7 +7,7 @@ import { z } from "zod";
 import {
   FACTORY_GATE_POLICIES, FACTORY_GATE_POLICY_LABELS, FACTORY_PROVIDER_ID, FACTORY_STAGE_META,
   FACTORY_TEMPLATES, FACTORY_TIMELINE_KIND, FACTORY_TIMELINE_VERSION,
-  canRejectRework, FactoryGatePolicySchema, FactoryTemplateIdSchema,
+  factoryRunTitle, reviewStopped, canRejectRework, FactoryGatePolicySchema, FactoryTemplateIdSchema,
   type FactoryGate, type FactoryRun, type FactoryTemplateId, type FactoryTimelineData,
 } from "../../shared/factory";
 import type { FactoryOrchestrator } from "./orchestrator";
@@ -24,7 +24,7 @@ const catalog = {
   })),
   modes: [
     ...FACTORY_GATE_POLICIES.map(id => ({ id, label: FACTORY_GATE_POLICY_LABELS[id] })),
-    { id: "local-checks", label: "自动开发 · 授权本地 Git 检查和项目测试" },
+    { id: "local-checks", label: "自动开发 · 授权本地 Git 检查和项目测试（仅 Gemini Auto 自动审核，Plan 需人工授权）" },
   ],
   defaultModel: "standard-delivery", defaultMode: "strict-gates",
 };
@@ -48,9 +48,9 @@ function persistence({ agentId, workspaceId, runId }: Session) {
 }
 
 function timelineData(run: FactoryRun): FactoryTimelineData {
-  const { id, workspaceId, title, status: runStatus, currentStageId, currentRole, reworkCount, maxAutoRework } = run;
+  const { id, workspaceId, status: runStatus, currentStageId, currentRole, reworkCount, maxAutoRework } = run;
   return {
-    runId: id, workspaceId, title: run.factoryName ? run.factoryName + " · " + title : title, status: runStatus, currentStageId, currentRole, reworkCount, maxAutoRework,
+    runId: id, workspaceId, title: factoryRunTitle(run), status: runStatus, currentStageId, currentRole, reworkCount, maxAutoRework,
     pendingPermission: run.pendingPermission,
     skippedCoreStages: run.skippedCoreStages,
     summary: run.pendingPermission ? "等待授权 · " + run.pendingPermission.title :
@@ -111,15 +111,20 @@ export function createFactoryProvider(engine: FactoryOrchestrator) {
           run.stages.find(stage => stage.id === run.currentStageId)?.attempt].join(":");
         if (replay && revision !== session.revision) {
           const data = timelineData(run);
+          const notify = () => {
+            if (!closed && sessions.get(sessionId) === session) {
+              emit({ type: "timeline.item", sessionId, item: {
+                type: "notification", id: revision, level: "info", message: data.summary,
+              } });
+            }
+          };
           if (capabilities.includes("timeline.plugin")) {
-            emit({ type: "timeline.item", sessionId, item: {
-              type: "plugin", pluginId: "paseo-plus", id: "run:" + run.id,
+            void Promise.resolve().then(() => session.paseo.agents.ref(session.agentId).timeline.append({
+              type: "plugin", id: "run:" + run.id,
               kind: FACTORY_TIMELINE_KIND, version: FACTORY_TIMELINE_VERSION, data,
-            } });
+            })).catch(notify).catch(error => console.warn("[factory] notification", error));
           } else {
-            emit({ type: "timeline.item", sessionId, item: {
-              type: "notification", id: revision, level: "info", message: data.summary,
-            } });
+            notify();
           }
         }
         session.revision = revision;
@@ -133,8 +138,9 @@ export function createFactoryProvider(engine: FactoryOrchestrator) {
             description: gate.summary + "\n" + cleanup,
             input: { runId: run.id, stage: gate.stageId },
             actions: [
-              { id: "approve", label: issue ? "创建 Issue" : gate.kind === "manual_intervention" ? "重试" : "批准",
-                behavior: "allow", variant: "primary" },
+              ...(reviewStopped(gate) ? [{ id: "cancel", label: "终止", behavior: "deny", variant: "secondary" } as const]
+                : [{ id: "approve", label: issue ? "创建 Issue" : gate.kind === "manual_intervention" ? "重试" : "批准",
+                behavior: "allow", variant: "primary" } as const]),
               ...(issue ? [{ id: "skip", label: "跳过建单", behavior: "deny", variant: "secondary" } as const]
                 : canRejectRework(gate) ? [{ id: "reject_rework", label: "打回", behavior: "deny", variant: "secondary" } as const]
                 : []),
@@ -175,7 +181,7 @@ export function createFactoryProvider(engine: FactoryOrchestrator) {
           ...(capabilities.includes("session.persistence") && { persistence: persistence(session) }),
         });
         configure(session);
-        if (run) sync(session, run, input.history === "replay");
+        if (run) sync(session, run, false);
         emit({ type: "session.ready", sessionId, requestId });
       }
 
@@ -256,8 +262,10 @@ export function createFactoryProvider(engine: FactoryOrchestrator) {
             const response = input.response;
             const approve = response.behavior === "allow" &&
               (!response.selectedActionId || response.selectedActionId === "approve");
+            if (reviewStopped(gate) && (response.behavior !== "deny" || !["cancel", "reject_rework"].includes(response.selectedActionId ?? ""))) return;
             await engine.resolveGate({
-              runId, gateId: gate.id, action: approve ? "approve" : gate.kind === "issue_confirm" ? "skip" : "reject_rework",
+              runId, gateId: gate.id, action: reviewStopped(gate) && response.selectedActionId === "cancel" ? "cancel" :
+                approve ? "approve" : gate.kind === "issue_confirm" ? "skip" : "reject_rework",
               note: response.behavior === "deny" ? response.message : undefined,
             }, paseo);
             return;

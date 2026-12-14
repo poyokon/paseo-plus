@@ -17,7 +17,7 @@ const loader = registerHooks({
 const { FACTORY_STAGE_IDS, FACTORY_STAGE_META, FactoryRunSchema, FactorySettingsSchema, canRejectRework } = await import("../../shared/factory");
 const {
   showStartedFactory, FLOW_MAIN_STAGES, buildFlowView, buildRosterCards, formatElapsed, pickWorkspaceRun, summarizeWorkspaceBadge,
-  buildFlowGrid, deriveRunStatus, deriveStageStatus, needsUserAttention, runStatusPresentation, factoryPlatformName, gateDecision, stageTitle, safeFactoryUrl, runTitle,
+  navigateFactoryAgent, permissionDisabled, localCheckHint, buildFlowGrid, deriveRunStatus, deriveStageStatus, needsUserAttention, runStatusPresentation, factoryPlatformName, gateDecision, stageTitle, safeFactoryUrl, runTitle,
 } = await import("./model");
 const {
   createFactoryStore, openFactoryPanel, factoryPanelRunId, createFactoryClock, createFactoryDrafts,
@@ -508,4 +508,50 @@ test("a silent watch times out, recovers on the next stream and cancels its firs
   assert.equal(watches.length, 2);
   stop();
   assert.equal(releases(), 2);
+});
+
+test("legacy factory defaults are compact and deduplicated without rewriting stored names", () => {
+  const title = "客户任务".repeat(24);
+  const run = factoryRun({ id: "abcdef11", workspaceName: title, factoryName: title + " · abcdef", title });
+  assert.equal(runTitle(run), "Project · abcdef · " + title);
+  assert.equal(run.factoryName, title + " · abcdef");
+  assert.equal(runTitle({ ...run, projectName: title }), "软件工厂 · abcdef · " + title);
+  assert.equal(runTitle({ ...run, factoryName: "自定义" }), "自定义 · " + title);
+  const label = runTitle({ ...run, title: "短标题" });
+  assert.equal(label.split(" · 短标题")[0].length, 48);
+  assert.ok(label.endsWith(" · abcdef · 短标题"));
+});
+
+test("overview and board only enable an actionable permission and disclose Plan restrictions", () => {
+  const pendingPermission = { permissionId: "p", agentId: "worker", role: "tester", name: "shell", title: "check", description: null } as const;
+  const run = factoryRun({ activeAgentId: "worker", currentRole: "tester", pendingPermission });
+  assert.equal(permissionDisabled(run, false, false), false);
+  assert.equal(permissionDisabled(run, true, false), true);
+  assert.equal(permissionDisabled(run, false, true), true);
+  assert.equal(permissionDisabled({ ...run, activeAgentId: "other" }, false, false), true);
+  assert.equal(permissionDisabled({ ...run, status: "paused" }, false, false), true);
+  assert.match(localCheckHint({
+    id: "qa", name: "测试", provider: "antigravity", model: "gemini", modeId: "plan", thinkingOptionId: null, notes: null,
+  }), /Plan 模式，需人工授权/);
+  assert.match(localCheckHint(), /执行仓库代码/);
+});
+
+test("permission navigation opens the correct server from overview and keeps board split view", () => {
+  const calls: unknown[] = [];
+  const navigation = {
+    openAgent: (ref: unknown) => { calls.push(["agent", ref]); },
+    openWorkspace: (ref: unknown) => { calls.push(["workspace", ref]); },
+  };
+  const openPanel = () => { calls.push("panel"); };
+  const ref = { agentId: "worker", workspaceId: "project", serverId: "remote" };
+  navigateFactoryAgent(ref, navigation, openPanel, true);
+  assert.deepEqual(calls.splice(0), [["agent", { agentId: "worker", serverId: "remote" }]]);
+  navigateFactoryAgent(ref, { ...navigation, openAgent() { throw new Error("unavailable"); } }, openPanel, true);
+  assert.deepEqual(calls.splice(0), ["panel", ["workspace", { workspaceId: "project", serverId: "remote" }]]);
+  navigateFactoryAgent(ref, navigation, openPanel, false);
+  assert.deepEqual(calls.splice(0), ["panel"]);
+  navigateFactoryAgent(ref, navigation, () => { throw new Error("unavailable"); }, false);
+  assert.deepEqual(calls.splice(0), [["agent", { agentId: "worker", serverId: "remote" }]]);
+  assert.throws(() => navigateFactoryAgent(ref, undefined, openPanel, true));
+  assert.deepEqual(calls, []);
 });

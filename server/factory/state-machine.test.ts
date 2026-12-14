@@ -68,7 +68,8 @@ function check(run: FactoryRun, id: FactoryStageId, kind?: NonNullable<FactoryRu
 }
 
 function result(run: FactoryRun, decision: StageVerdict["decision"], fields: Partial<StageVerdict> = {}) {
-  return applyStageResult(run, run.currentStageId, {
+  const dispatched = record(run).agentId ? run : bindStageAgent(run, run.currentStageId, agent, now, "round");
+  return applyStageResult(dispatched, run.currentStageId, {
     decision, summary: decision, verificationCommands: decision === "pass" ? ["npm test"] : undefined, ...fields,
   }, now);
 }
@@ -210,9 +211,10 @@ test("issue approval preserves step-by-step confirmation and resumes legacy stri
   check(confirmDesign, "design", "stage_approval");
   assert.equal(confirmDesign.pendingGate?.summary, verdict.summary);
   assert.equal(record(confirmDesign).attempt, 0);
-  assert.equal(record(approve(confirmDesign)).attempt, 1);
+  assert.equal(record(approve(confirmDesign)).attempt, 0);
 
   const legacy = result(create(), "proceed");
+  record(legacy).attempt = 1;
   legacy.status = "waiting_gate";
   legacy.pendingGate = { ...step.pendingGate!, stageId: "design" };
   record(legacy).status = "waiting_gate";
@@ -237,13 +239,13 @@ test("rework is cumulative and escalation approves exactly one further round", (
     }
     check(run, "rework");
     assert.equal(run.currentRole, "lead");
-    assert.equal(record(run).attempt, round);
+    assert.equal(record(run).attempt, round - 1);
     assert.equal(record(run).reworkRound, round);
     assert.deepEqual(record(run).findings, findings);
     run = result(run, "proceed", { commitSha: "fix" + round });
     check(run, "test");
     assert.equal(record(run, "rework").artifacts.commitSha, "fix" + round);
-    assert.equal(record(run).attempt, round + 1);
+    assert.equal(record(run).attempt, round);
     assert.equal(record(run).reworkRound, round);
   }
   check(result(run, "pass"), "deliver");
@@ -263,7 +265,7 @@ test("changes requested require retest, delivery and a fresh release approval", 
   assert.equal(record(run).attempt, 2);
   run = approve(run);
   check(run, "review");
-  assert.equal(record(run).attempt, 2);
+  assert.equal(record(run).attempt, 1);
 });
 
 test("approval requires both links from this review attempt before close can be authorized", () => {
@@ -375,7 +377,7 @@ test("manual intervention retries the affected stage or returns it for rework", 
     check(blocked, blocked.currentStageId, "manual_intervention");
     const retried = approve(blocked);
     check(retried, blocked.currentStageId);
-    assert.equal(record(retried).attempt, 2);
+    assert.equal(record(retried).attempt, 1);
     if (blocked.currentStageId === "design") assert.throws(() => reject(blocked, "fix"), /不可打回/);
     else check(reject(blocked, "fix"), "rework");
   }
@@ -387,7 +389,7 @@ test("manual intervention retries the affected stage or returns it for rework", 
   assert.equal(record(failure).finishedAt, now);
   const retry = control(failure, "retry_stage");
   check(retry, "test");
-  assert.equal(record(retry).attempt, 2);
+  assert.equal(record(retry).attempt, 1);
   assert.equal(record(retry).agentId, null);
   assert.equal(record(retry).error, null);
   assert.equal(retry.roleAgents.tester?.agentId, "agent");
@@ -395,7 +397,7 @@ test("manual intervention retries the affected stage or returns it for rework", 
 });
 
 test("pause, resume, cancel and skip preserve gate boundaries and reject stale callbacks", () => {
-  const original = create();
+  const original = bindStageAgent(create(), "intake", agent, now, "round");
   const paused = control(original, "pause");
   assert.equal(paused.status, "paused");
   assert.throws(() => result(paused, "proceed"));
@@ -421,7 +423,7 @@ test("pause, resume, cancel and skip preserve gate boundaries and reject stale c
   check(release, "release_gate", "release");
   assert.throws(() => applyGateDecision(release, { runId: "other", gateId: release.pendingGate!.id, action: "approve" }, now));
   assert.throws(() => control(approve(release), "skip_stage"), /合并前必须完成评审/);
-  assert.deepEqual(original, create());
+  assert.deepEqual(original, bindStageAgent(create(), "intake", agent, now, "round"));
 });
 
 function block(text: string) {
@@ -501,4 +503,79 @@ test("control contracts preserve expectations and reject stale stages and revisi
     assert.throws(() => applyControlAction(run, input, now), /intake.*版本/);
     assert.throws(() => applyControlAction(run, { ...input, expectedStageId: "intake", expectedRevision: 0 }, now), /版本/);
   }
+});
+
+test("review evidence matches the bound repository, platform, PR and review anchor at both gates", () => {
+  const review = approve(atRelease());
+  const bound = { ...review, prUrl };
+  for (const url of [
+    prUrl, prUrl + "#pullrequestreview-0", prUrl + "#issuecomment-9", prUrl + "#anything",
+    "http://example.com/org/repo/pull/7", "https://other.com/org/repo/pull/7",
+    "https://user@example.com/org/repo/pull/7", "https://example.com/org/other/pull/7",
+    "https://example.com/org/repo/pull/8", "https://example.com/org/repo/pulls/7",
+    "https://example.com/org/other/../repo/pull/7", "https://example.com/org%2frepo/pull/7",
+    "https://example.com/org/repo/pull/07", "https://example.com/org/repo/pull/7/files",
+  ]) {
+    const reviewUrl = url === prUrl || url.includes("#") ? url : url + "#pullrequestreview-1";
+    assert.throws(() => result(bound, "approved", { prUrl, reviewUrl }), /评审证据/);
+  }
+  const other = prUrl + "1";
+  assert.throws(() => result(bound, "approved", { prUrl: other, reviewUrl: other + "#pullrequestreview-2" }));
+  const close = result(bound, "approved", reviewLinks);
+  assert.throws(() => approve({ ...close, prUrl: other }), /评审证据/);
+  const gitea = "https://forge.example.org/a/b/pulls/123";
+  check(result(review, "approved", { prUrl: gitea, reviewUrl: gitea + "#pullreview-45" }), "close_gate", "close");
+});
+
+test("stale gate ids cannot cancel, reject or approve, and closed PRs cannot be retried", () => {
+  const release = atRelease();
+  for (const action of ["cancel", "approve", "reject_rework", "skip"] as const) {
+    assert.throws(() => applyGateDecision(release, { runId: release.id, gateId: "old", action }, now));
+  }
+  for (const reviewState of ["merged", "closed"] as const) {
+    const gateRun = result(approve(release), "approved", { ...reviewLinks, reviewState });
+    check(gateRun, "review", "manual_intervention");
+    assert.equal(gateRun.pendingGate?.reviewState, reviewState);
+    assert.throws(() => approve(gateRun), /已关闭或合并/);
+    assert.throws(() => control(gateRun, "retry_stage"), /已关闭或合并/);
+    check(reject(gateRun, "调整方案"), "rework");
+    assert.equal(control(gateRun, "cancel").status, "canceled");
+  }
+  const empty = approve(release).history.find(item => item.event === "approve");
+  assert.equal(empty?.detail, "");
+});
+
+test("only a dispatch binding increments attempts and pause clears live state", () => {
+  const started = create();
+  assert.equal(record(started).attempt, 0);
+  const active = bindStageAgent(started, "intake", agent, now, "message-1");
+  const paused = control(active, "pause");
+  assert.equal(paused.activeAgentId, null);
+  assert.equal(paused.roleAgents.supervisor?.status, "idle");
+  const recovered = control(paused, "resume");
+  assert.equal(record(recovered).clientMessageId, "message-1");
+  assert.equal(record(recovered).attempt, 1);
+  assert.equal(recovered.activeAgentId, agent.agentId);
+  const retry = control(recovered, "retry_stage");
+  assert.equal(retry.roleAgents.supervisor?.status, "idle");
+  assert.equal(record(retry).clientMessageId, undefined);
+  assert.equal(record(bindStageAgent(retry, "intake", agent, now, "message-2")).attempt, 2);
+});
+
+test("Gitea submitted review URLs support comment and review anchors while closing rejects conflicting evidence", () => {
+  const review = approve(atRelease());
+  const forge = "https://forge.example.org/a/b/pulls/123";
+  for (const anchor of ["#issuecomment-55", "#pullrequestreview-12", "#pullreview-73", "#review-26"]) {
+    const accepted = result(review, "approved", { prUrl: forge, reviewUrl: forge + anchor });
+    check(accepted, "close_gate", "close");
+    check(approve(accepted), "closing");
+  }
+  for (const reviewUrl of [forge + "#issuecomment-0", forge + "#issuecomment-", forge + "#issuecomment-1?x",
+    forge + "4#issuecomment-1", forge.replace("/a/", "/x/") + "#issuecomment-1",
+    forge.replace("/pulls/", "/pull/") + "#issuecomment-1"]) {
+    assert.throws(() => result(review, "approved", { prUrl: forge, reviewUrl }), /评审证据/);
+  }
+  const close = result(review, "approved", reviewLinks);
+  assert.throws(() => approve({ ...close, reviewUrl: prUrl + "1#pullrequestreview-8" }), /评审证据/);
+  assert.throws(() => approve({ ...close, reviewUrl: prUrl + "#pullrequestreview-9" }), /评审证据/);
 });

@@ -1,5 +1,6 @@
-import type { PluginWorkspaceLayout } from "@getpaseo/plugin/client";
+import type { PluginSurfaceProps, PluginWorkspaceLayout } from "@getpaseo/plugin/client";
 import {
+  factoryRunTitle,
   FACTORY_PANEL_ID, FACTORY_ROLES,
   FACTORY_ROLE_LABELS,
   FACTORY_STAGE_META,
@@ -116,9 +117,40 @@ export function stageTitle(run: Pick<FactoryRun, "issuePlatform" | "prUrl">, id:
   return platform === "代码托管平台" ? "代码评审" : `${platform} 评审`;
 }
 
+export function navigateFactoryAgent(
+  { workspaceId, agentId, serverId }: { workspaceId: string; agentId: string; serverId?: string },
+  navigation: PluginSurfaceProps["navigation"], openPanel: () => void, overview: boolean,
+) {
+  if (overview) {
+    if (!navigation || !serverId) throw new Error("无法定位岗位所属主机");
+    try {
+      navigation.openAgent({ serverId, agentId });
+    } catch {
+      openPanel();
+      navigation.openWorkspace({ serverId, workspaceId });
+    }
+    return;
+  }
+  try {
+    openPanel();
+  } catch (error) {
+    if (!navigation) throw error;
+    navigation.openAgent({ serverId, agentId });
+  }
+}
+
+export function permissionDisabled(run: FactoryRun, readOnly: boolean, submitting: boolean) {
+  return readOnly || submitting || run.status !== "running" || !run.pendingPermission ||
+    run.activeAgentId !== run.pendingPermission.agentId || run.currentRole !== run.pendingPermission.role;
+}
+
+export function localCheckHint(tester?: FactoryProfileInfo) {
+  return (tester?.modeId === "plan" ? "测试岗位当前为 Plan 模式，需人工授权。" : "") +
+    "仅 Gemini Auto 可自动审核。项目测试会执行仓库代码，仅在可信工作区开启。";
+}
+
 export function runTitle(run: FactoryRun) {
-  const name = run.factoryName?.trim();
-  return name && name !== run.title.trim() ? `${name} · ${run.title}` : run.title;
+  return factoryRunTitle(run);
 }
 
 export function safeFactoryUrl(value: string) {

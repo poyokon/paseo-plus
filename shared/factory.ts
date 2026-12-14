@@ -131,6 +131,7 @@ export const FactoryIssueTargetSchema = z.object({
   body: z.string(),
 });
 export type FactoryIssueTarget = z.infer<typeof FactoryIssueTargetSchema>;
+export const FactoryReviewStateSchema = z.enum(["open", "closed", "merged"]);
 export const FactoryGateSchema = z.object({
   id: z.string(),
   kind: FactoryGateKindSchema,
@@ -140,9 +141,14 @@ export const FactoryGateSchema = z.object({
   summary: z.string(),
   createdAt: z.string(),
   issueTarget: FactoryIssueTargetSchema.optional(),
+  reviewState: FactoryReviewStateSchema.optional(),
   allowCleanupToggle: z.boolean(),
 });
 export type FactoryGate = z.infer<typeof FactoryGateSchema>;
+export function reviewStopped(gate: FactoryGate) {
+  return gate.reviewState === "closed" || gate.reviewState === "merged";
+}
+
 export function canRejectRework(gate: FactoryGate) {
   return gate.kind !== "issue_confirm" && gate.kind !== "rework_escalation" &&
     gate.stageId !== "intake" && gate.stageId !== "design";
@@ -174,6 +180,7 @@ export const FactoryStageRecordSchema = z.object({
   role: FactoryRoleSchema,
   status: FactoryStageStatusSchema,
   attempt: count,
+  clientMessageId: z.string().optional(),
   reworkRound: count,
   agentId: nullableString,
   profileName: nullableString,
@@ -203,6 +210,7 @@ export const FactoryHistoryEntrySchema = z.object({
   stageId: FactoryStageIdSchema,
   role: FactoryRoleSchema,
   event: z.string(),
+  explicitNote: z.boolean().optional(),
   detail: z.string(),
   agentId: nullableString,
 });
@@ -259,6 +267,23 @@ export const FactoryRunSchema = z.object({
   issueDraftBody: nullableString.default(null),
 });
 export type FactoryRun = z.infer<typeof FactoryRunSchema>;
+
+export function defaultFactoryName(run: Pick<FactoryRun, "workspaceName" | "projectName" | "title" | "id">) {
+  const suffix = " · " + run.id.slice(0, 6);
+  const base = [run.workspaceName, run.projectName].map(value => value.trim())
+    .find(value => value && value !== run.title.trim()) || "软件工厂";
+  return base.slice(0, 48 - suffix.length).replace(/[\uD800-\uDBFF]$/, "").trimEnd() + suffix;
+}
+
+export function factoryDisplayName(run: FactoryRun) {
+  const legacy = (run.workspaceName || run.projectName) + " · " + run.id.slice(0, 6);
+  return !run.factoryName?.trim() || run.factoryName === legacy ? defaultFactoryName(run) : run.factoryName.trim();
+}
+
+export function factoryRunTitle(run: FactoryRun) {
+  const name = factoryDisplayName(run);
+  return name === run.title.trim() ? run.title : name + " · " + run.title;
+}
 
 const unfinishedWorker = z.object({
   workspaceId: z.string(), runId: z.string(), agentId: z.string(),
