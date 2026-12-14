@@ -33,9 +33,16 @@ export interface LiveCharSpan {
   chars: number;
 }
 
+export interface UntimedOutputRecord {
+  at: number;
+  tokens: number;
+}
+
 export interface LiveCharSpanSet {
   readonly spans: readonly LiveCharSpan[];
   readonly droppedChars: number;
+  readonly untimed?: readonly UntimedOutputRecord[];
+  readonly droppedUntimedTokens?: number;
 }
 
 export interface UsageSnapshot {
@@ -708,6 +715,8 @@ export class AgentTurnTracker {
   private nextCompactAt = LIVE_SPAN_COMPACT_TRIGGER;
   private unattributedCharSpans: LiveCharSpan[] = [];
   private unattributedDroppedChars = 0;
+  private unattributedUntimed: UntimedOutputRecord[] = [];
+  private unattributedDroppedUntimed = 0;
   private stepSpansByIndex = new Map<number, LiveCharSpanSet>();
   private liveSpanOpen = false;
   private lastCalibratedStep = -1;
@@ -755,6 +764,8 @@ export class AgentTurnTracker {
       this.nextCompactAt = LIVE_SPAN_COMPACT_TRIGGER;
       this.unattributedCharSpans = [];
       this.unattributedDroppedChars = 0;
+      this.unattributedUntimed = [];
+      this.unattributedDroppedUntimed = 0;
       this.stepSpansByIndex.clear();
       this.liveSpanOpen = false;
     } else if (action.t === "turn_ended") {
@@ -818,21 +829,35 @@ export class AgentTurnTracker {
         this.callbacks.onStepClosed?.(step, next, spanSet);
       }
       this.lastEmittedStepCount = next.steps.length;
-    } else if (
-      next.unattributedTokens > prev.unattributedTokens &&
-      (this.liveCharSpans.length > 0 || this.droppedLiveChars > 0)
-    ) {
-      this.unattributedCharSpans.push(...this.liveCharSpans);
-      this.unattributedDroppedChars += this.droppedLiveChars;
-      if (this.unattributedCharSpans.length > MAX_LIVE_SPANS) {
-        const pending = this.compactRemainder(this.unattributedCharSpans);
-        this.unattributedCharSpans = pending.spans;
-        this.unattributedDroppedChars += pending.droppedChars;
+    } else if (next.unattributedTokens > prev.unattributedTokens) {
+      const unattrDelta = next.unattributedTokens - prev.unattributedTokens;
+      const observedChars =
+        this.droppedLiveChars + this.liveCharSpans.reduce((sum, s) => sum + s.chars, 0);
+      const estObserved =
+        observedChars > 0 ? Math.round(observedChars / this.callbacks.charsPerToken(this.model)) : 0;
+      const pureUntimed = Math.max(0, unattrDelta - estObserved);
+      if (pureUntimed > 0 && next.seededFrom === null) {
+        const untimedAt =
+          action.t === "usage" || action.t === "turn_ended"
+            ? prev.provisional && prev.endedAt !== null
+              ? Math.min(action.at, prev.endedAt)
+              : action.at
+            : this.now();
+        this.recordUnattributedUntimed(untimedAt, pureUntimed);
       }
-      this.liveCharSpans = [];
-      this.droppedLiveChars = 0;
-      this.nextCompactAt = LIVE_SPAN_COMPACT_TRIGGER;
-      this.liveSpanOpen = false;
+      if (this.liveCharSpans.length > 0 || this.droppedLiveChars > 0) {
+        this.unattributedCharSpans.push(...this.liveCharSpans);
+        this.unattributedDroppedChars += this.droppedLiveChars;
+        if (this.unattributedCharSpans.length > MAX_LIVE_SPANS) {
+          const pending = this.compactRemainder(this.unattributedCharSpans);
+          this.unattributedCharSpans = pending.spans;
+          this.unattributedDroppedChars += pending.droppedChars;
+        }
+        this.liveCharSpans = [];
+        this.droppedLiveChars = 0;
+        this.nextCompactAt = LIVE_SPAN_COMPACT_TRIGGER;
+        this.liveSpanOpen = false;
+      }
     }
 
     if (action.t === "usage" && accountedUsage) {
@@ -852,6 +877,8 @@ export class AgentTurnTracker {
         this.nextCompactAt = LIVE_SPAN_COMPACT_TRIGGER;
         this.unattributedCharSpans = [];
         this.unattributedDroppedChars = 0;
+        this.unattributedUntimed = [];
+        this.unattributedDroppedUntimed = 0;
       }
       const summary = this.summary(next.endedAt ?? this.now());
       this.callbacks.onTurnFinished?.(summary, next, remainderSpanSet);
@@ -910,12 +937,59 @@ export class AgentTurnTracker {
     return { spans, droppedChars };
   }
 
+  private recordUnattributedUntimed(at: number, tokens: number): void {
+    const bucket = Math.floor(at / LIVE_SPAN_OLD_BUCKET_MS);
+    const last = this.unattributedUntimed[this.unattributedUntimed.length - 1];
+    if (last && Math.floor(last.at / LIVE_SPAN_OLD_BUCKET_MS) === bucket) {
+      last.at = Math.max(last.at, at);
+      last.tokens += tokens;
+    } else if (last && at < last.at) {
+      let placed = false;
+      for (let i = this.unattributedUntimed.length - 1; i >= 0; i--) {
+        const cur = this.unattributedUntimed[i]!;
+        if (Math.floor(cur.at / LIVE_SPAN_OLD_BUCKET_MS) === bucket) {
+          cur.at = Math.max(cur.at, at);
+          cur.tokens += tokens;
+          placed = true;
+          break;
+        }
+        if (cur.at <= at) {
+          this.unattributedUntimed.splice(i + 1, 0, { at, tokens });
+          placed = true;
+          break;
+        }
+      }
+      if (!placed) this.unattributedUntimed.unshift({ at, tokens });
+    } else {
+      this.unattributedUntimed.push({ at, tokens });
+    }
+    if (this.unattributedUntimed.length > MAX_LIVE_SPANS) {
+      const refAt = Math.max(at, this.unattributedUntimed[this.unattributedUntimed.length - 1]!.at);
+      const cutoff = refAt - LIVE_SPAN_RETENTION_MS;
+      let dropCount = 0;
+      while (dropCount < this.unattributedUntimed.length && this.unattributedUntimed[dropCount]!.at < cutoff) {
+        this.unattributedDroppedUntimed += this.unattributedUntimed[dropCount]!.tokens;
+        dropCount += 1;
+      }
+      if (dropCount > 0) this.unattributedUntimed.splice(0, dropCount);
+    }
+  }
+
   private remainderSpans(): LiveCharSpanSet {
     const spans = [...this.unattributedCharSpans, ...this.liveCharSpans];
     const droppedChars = this.unattributedDroppedChars + this.droppedLiveChars;
-    if (spans.length <= MAX_LIVE_SPANS) return { spans, droppedChars };
+    const untimed = this.unattributedUntimed.map((u) => ({ ...u }));
+    const droppedUntimedTokens = this.unattributedDroppedUntimed;
+    if (spans.length <= MAX_LIVE_SPANS) {
+      return { spans, droppedChars, untimed, droppedUntimedTokens };
+    }
     const compact = this.compactRemainder(spans);
-    return { spans: compact.spans, droppedChars: droppedChars + compact.droppedChars };
+    return {
+      spans: compact.spans,
+      droppedChars: droppedChars + compact.droppedChars,
+      untimed,
+      droppedUntimedTokens,
+    };
   }
 
   private compactRemainder(spans: LiveCharSpan[]) {

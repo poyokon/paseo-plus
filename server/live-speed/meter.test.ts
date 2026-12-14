@@ -2035,9 +2035,63 @@ test("seeded turns, mixed unattributed usage, >65m expired spans, and single-spa
     assert.equal(nonZero[0]!.outputTokens, 1_000);
     assert.equal(snap30.providers[0]!.outputWindow, 1_000);
   });
+
+  // 5. Zero-text historical unattributed usage (1000 tok at t=0), 48m silence, 36 chars (10 tok) at 48m:
+  // all 4 settlement paths must keep output10m === 10, 30m outputWindow === 10, 60m outputWindow === 1010
+  for (const settleMode of [
+    "no-usage",
+    "turn-ended-with-usage",
+    "usage-before-end",
+    "provisional-then-late-usage",
+  ] as const) {
+    await runCollectorScenario(`zero-text-unattr-${settleMode}`, async ({ base, setClock, emit, pushAgent, snapFor }) => {
+      setClock(base + 1_000);
+      emit({ type: "turn_started", turnId: `t-zt-${settleMode}` });
+      setClock(base + 2_000);
+      pushAgent({ status: "running", lastUsage: { outputTokens: 1_000 } });
+
+      const resumeAt = base + 2_000 + 48 * 60_000;
+      setClock(resumeAt);
+      emit({ type: "timeline", item: { type: "assistant_message", messageId: "m-last", text: "b".repeat(36) } });
+
+      setClock(resumeAt + 500);
+      if (settleMode === "no-usage") {
+        emit({ type: "turn_completed", turnId: `t-zt-${settleMode}` });
+      } else if (settleMode === "turn-ended-with-usage") {
+        emit({ type: "turn_completed", turnId: `t-zt-${settleMode}`, usage: { outputTokens: 1_010 } });
+      } else if (settleMode === "usage-before-end") {
+        pushAgent({ status: "running", lastUsage: { outputTokens: 1_010 } });
+        setClock(resumeAt + 700);
+        emit({ type: "turn_completed", turnId: `t-zt-${settleMode}` });
+      } else {
+        pushAgent({ status: "idle" });
+        const snapProv = await snapFor(30);
+        assert.equal(snapProv.agents[0]!.output10m, 10, `${settleMode}: provisional output10m must stay 10`);
+        setClock(resumeAt + 5_000);
+        pushAgent({ status: "idle", lastUsage: { outputTokens: 1_010 } });
+      }
+
+      const snap30 = await snapFor(30);
+      assert.equal(snap30.agents[0]!.output10m, 10, `${settleMode}: output10m must stay 10`);
+      assert.equal(snap30.providers[0]!.outputWindow, 10, `${settleMode}: 30m outputWindow must stay 10`);
+      assert.equal(snap30.buckets.at(-1)!.outputTokens, 10, `${settleMode}: latest bucket holds 10`);
+      assert.equal(
+        snap30.buckets.slice(0, -1).reduce((sum, b) => sum + b.outputTokens, 0),
+        0,
+        `${settleMode}: silent 30m buckets must stay 0`,
+      );
+
+      const snap60 = await snapFor(60);
+      assert.equal(snap60.agents[0]!.output10m, 10, `${settleMode}: 60m view output10m must stay 10`);
+      assert.equal(snap60.providers[0]!.outputWindow, 1_010, `${settleMode}: 60m outputWindow conserves 1010`);
+      const nonZero = snap60.buckets.filter((b) => b.outputTokens > 0);
+      assert.equal(nonZero.length, 1, `${settleMode}: untimed 1000 tok must not spike historical buckets`);
+      assert.equal(nonZero[0]!.outputTokens, 10);
+    });
+  }
 });
 
-test("hydrateFromDisk and upsertCall strictly reject malformed persisted spans and safely fall back to legacy handling", () => {
+test("hydrateFromDisk and upsertCall strictly reject malformed persisted spans and untimed entries and safely fall back to legacy handling", () => {
   const now = Date.parse("2026-12-14T12:00:00.000Z");
   const ledger = new ledgerMod.UnifiedSpeedLedger(now);
   const baseCall = {
@@ -2056,7 +2110,7 @@ test("hydrateFromDisk and upsertCall strictly reject malformed persisted spans a
     output: 100,
   };
 
-  // Corrupt spans: null entry, float output, and sum > call.output
+  // Corrupt spans and untimed: null entry, float output, sum > call.output, and at > call.at
   const malformedPersisted = {
     version: 1 as const,
     calibrations: {},
@@ -2065,16 +2119,28 @@ test("hydrateFromDisk and upsertCall strictly reject malformed persisted spans a
       { ...baseCall, key: "bad-float", spans: [{ start: null, at: now - 1_000, output: 12.5 }] },
       { ...baseCall, key: "bad-over", spans: [{ start: null, at: now - 1_000, output: 150 }] },
       { ...baseCall, key: "bad-future", spans: [{ start: null, at: now, output: 50 }] },
+      {
+        ...baseCall,
+        key: "bad-untimed-over",
+        spans: [{ start: null, at: now - 1_000, output: 60 }],
+        untimed: [{ at: now - 2_000, output: 50 }],
+      },
+      {
+        ...baseCall,
+        key: "bad-untimed-null",
+        untimed: [null],
+      },
     ] as unknown as PersistedLiveSpeed["liveCalls"],
   };
 
   ledger.hydrateFromDisk(malformedPersisted, now);
   const snap = sharedMod.LiveSpeedSnapshotSchema.parse(ledger.buildSnapshot(now, 30, []));
-  assert.equal(snap.providers[0]!.outputWindow, 400);
+  assert.equal(snap.providers[0]!.outputWindow, 560);
 
-  // Subsequent same-key upsert must NOT throw in spansEqual
+  // Subsequent same-key upsert must NOT throw in spansEqual / untimedEqual
   assert.doesNotThrow(() => {
     ledger.upsertCall({ ...baseCall, key: "bad-null", output: 120 }, now);
+    ledger.upsertCall({ ...baseCall, key: "bad-untimed-null", output: 120 }, now);
   });
 });
 

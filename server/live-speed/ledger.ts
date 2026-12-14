@@ -38,6 +38,11 @@ export interface LedgerOutputSpan {
   output: number;
 }
 
+export interface LedgerUntimedOutput {
+  at: number;
+  output: number;
+}
+
 export interface LedgerCall {
   key: string;
   provider: string;
@@ -53,6 +58,7 @@ export interface LedgerCall {
   cacheWrite: number;
   output: number;
   spans?: LedgerOutputSpan[];
+  untimed?: LedgerUntimedOutput[];
 }
 
 export interface AgentDirectoryMeta {
@@ -92,6 +98,15 @@ function spansEqual(a?: readonly LedgerOutputSpan[], b?: readonly LedgerOutputSp
   return true;
 }
 
+function untimedEqual(a?: readonly LedgerUntimedOutput[], b?: readonly LedgerUntimedOutput[]): boolean {
+  if (a === b) return true;
+  if (!a || !b || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i]!.at !== b[i]!.at || a[i]!.output !== b[i]!.output) return false;
+  }
+  return true;
+}
+
 function validateSpans(
   raw: unknown,
   callOutput: number,
@@ -123,14 +138,47 @@ function validateSpans(
   return out;
 }
 
-function normalizeCallSpans(call: LedgerCall): LedgerCall {
-  if (call.spans === undefined) return call;
-  const validated = validateSpans(call.spans, call.output, call.at);
-  if (validated !== undefined) {
-    return { ...call, spans: validated };
+function validateUntimed(
+  raw: unknown,
+  maxOutput: number,
+  callAt: number,
+): LedgerUntimedOutput[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  if (!Number.isSafeInteger(maxOutput) || maxOutput < 0 || !Number.isFinite(callAt)) return undefined;
+  if (raw.length === 0) return [];
+  const out: LedgerUntimedOutput[] = [];
+  let sum = 0;
+  for (const item of raw) {
+    if (!item || typeof item !== "object") return undefined;
+    const u = item as Record<string, unknown>;
+    if (typeof u.at !== "number" || !Number.isSafeInteger(u.at) || u.at < 0 || u.at > callAt) {
+      return undefined;
+    }
+    if (typeof u.output !== "number" || !Number.isSafeInteger(u.output) || u.output <= 0) {
+      return undefined;
+    }
+    sum += u.output;
+    if (sum > maxOutput) return undefined;
+    out.push({ at: u.at, output: u.output });
   }
-  const { spans: _dropped, ...rest } = call;
-  return rest;
+  return out;
+}
+
+function normalizeCallSpans(call: LedgerCall): LedgerCall {
+  if (call.spans === undefined && call.untimed === undefined) return call;
+  const validatedSpans =
+    call.spans !== undefined ? validateSpans(call.spans, call.output, call.at) : undefined;
+  const spanSum = validatedSpans ? validatedSpans.reduce((sum, s) => sum + s.output, 0) : 0;
+  const validatedUntimed =
+    call.untimed !== undefined
+      ? validateUntimed(call.untimed, Math.max(0, call.output - spanSum), call.at)
+      : undefined;
+  const { spans: _s, untimed: _u, ...rest } = call;
+  return {
+    ...rest,
+    ...(validatedSpans !== undefined ? { spans: validatedSpans } : {}),
+    ...(validatedUntimed !== undefined ? { untimed: validatedUntimed } : {}),
+  };
 }
 
 interface SettledBucketTotals {
@@ -157,6 +205,8 @@ interface IndexedLedgerCall {
   readonly untimedLivePulse: boolean;
   readonly timedSpan: TimedCallSpan;
   readonly outputSpans: readonly TimedCallSpan[] | null;
+  readonly untimedOutputs: readonly LedgerUntimedOutput[] | null;
+  readonly untimedBucketShares: readonly [bucketAt: number, output: number][];
   readonly lastSpanOutputAt: number | null;
   readonly endBucket: number;
   readonly bucketShares: readonly [bucketAt: number, share: number][];
@@ -172,19 +222,23 @@ function indexLedgerCall(rawCall: LedgerCall): IndexedLedgerCall {
         output: s.output,
       }))
     : null;
+  const untimedOutputs: readonly LedgerUntimedOutput[] | null =
+    call.untimed !== undefined ? call.untimed : null;
+  const hasExplicitAttribution = outputSpans !== null || untimedOutputs !== null;
   const valid = validStart(call.start, call.at, maxDurationMs);
   const callMs = valid !== null ? call.at - valid : 0;
   const genQualified =
-    outputSpans === null &&
+    !hasExplicitAttribution &&
     callMs >= 500 &&
     call.output > 0 &&
     call.output / (callMs / 1000) <= DEFAULT_MAX_TOK_PER_SEC;
-  const untimedLivePulse = outputSpans === null && call.source === "live-stream" && valid === null;
+  const untimedLivePulse = !hasExplicitAttribution && call.source === "live-stream" && valid === null;
   const timedSpan: TimedCallSpan = valid !== null
     ? { start: valid, at: call.at, output: call.output }
     : { start: call.start, at: call.at, output: call.output };
   const endBucket = bucketFloor(call.at);
   const bucketShares: [number, number][] = [];
+  const untimedBucketShares: [number, number][] = [];
   let lastSpanOutputAt: number | null = null;
   if (outputSpans !== null) {
     const shareMap = new Map<number, number>();
@@ -203,7 +257,7 @@ function indexLedgerCall(rawCall: LedgerCall): IndexedLedgerCall {
       }
     }
     for (const entry of shareMap) bucketShares.push(entry);
-  } else if (!untimedLivePulse && call.output > 0) {
+  } else if (!hasExplicitAttribution && !untimedLivePulse && call.output > 0) {
     if (timedSpan.start === null || timedSpan.start >= timedSpan.at) {
       bucketShares.push([endBucket, call.output]);
     } else {
@@ -214,6 +268,16 @@ function indexLedgerCall(rawCall: LedgerCall): IndexedLedgerCall {
       }
     }
   }
+  if (untimedOutputs !== null) {
+    const untimedMap = new Map<number, number>();
+    for (const u of untimedOutputs) {
+      if (u.output <= 0) continue;
+      if (lastSpanOutputAt === null || u.at > lastSpanOutputAt) lastSpanOutputAt = u.at;
+      const b = bucketFloor(u.at);
+      untimedMap.set(b, (untimedMap.get(b) ?? 0) + u.output);
+    }
+    for (const entry of untimedMap) untimedBucketShares.push(entry);
+  }
   return {
     call,
     callMs,
@@ -221,6 +285,8 @@ function indexLedgerCall(rawCall: LedgerCall): IndexedLedgerCall {
     untimedLivePulse,
     timedSpan,
     outputSpans,
+    untimedOutputs,
+    untimedBucketShares,
     lastSpanOutputAt,
     endBucket,
     bucketShares,
@@ -255,9 +321,18 @@ export class UnifiedSpeedLedger {
   }
 
   private applySettledDelta(entry: IndexedLedgerCall, sign: 1 | -1): void {
-    const { call, endBucket, bucketShares, genQualified, callMs, outputSpans } = entry;
+    const {
+      call,
+      endBucket,
+      bucketShares,
+      untimedBucketShares,
+      genQualified,
+      callMs,
+      outputSpans,
+      untimedOutputs,
+    } = entry;
     const provider = call.provider;
-    const spreadOutputWindow = outputSpans !== null;
+    const spreadOutputWindow = outputSpans !== null || untimedOutputs !== null;
 
     for (let i = 0; i < bucketShares.length; i++) {
       const [bucketAt, share] = bucketShares[i]!;
@@ -279,6 +354,27 @@ export class UnifiedSpeedLedger {
           if (pw.callsWindow <= 0 && pw.outputWindow <= 0 && pw.genTokens <= 0 && pw.genMs <= 0) {
             b.providerWindow.delete(provider);
           }
+        }
+      }
+      if (sign === -1 && b.outputTokens <= 0 && b.calls <= 0 && b.providerWindow.size === 0) {
+        this.settledBuckets.delete(bucketAt);
+      }
+    }
+
+    for (let i = 0; i < untimedBucketShares.length; i++) {
+      const [bucketAt, share] = untimedBucketShares[i]!;
+      const delta = sign * share;
+      const b = sign === 1 ? this.ensureSettledBucket(bucketAt) : this.settledBuckets.get(bucketAt);
+      if (!b) continue;
+      let pw = b.providerWindow.get(provider);
+      if (!pw && sign === 1) {
+        pw = { source: call.source, outputWindow: 0, callsWindow: 0, genTokens: 0, genMs: 0 };
+        b.providerWindow.set(provider, pw);
+      }
+      if (pw) {
+        pw.outputWindow += delta;
+        if (pw.callsWindow <= 0 && pw.outputWindow <= 0 && pw.genTokens <= 0 && pw.genMs <= 0) {
+          b.providerWindow.delete(provider);
         }
       }
       if (sign === -1 && b.outputTokens <= 0 && b.calls <= 0 && b.providerWindow.size === 0) {
@@ -441,7 +537,8 @@ export class UnifiedSpeedLedger {
         existing.model === call.model &&
         existing.agentId === call.agentId &&
         existing.sessionId === call.sessionId &&
-        spansEqual(existing.spans, call.spans)
+        spansEqual(existing.spans, call.spans) &&
+        untimedEqual(existing.untimed, call.untimed)
       ) {
         return false;
       }
@@ -664,19 +761,26 @@ export class UnifiedSpeedLedger {
         };
       }
       for (const entry of this.calls.values()) {
-        const { call, callMs, genQualified, untimedLivePulse, timedSpan, outputSpans } = entry;
+        const { call, callMs, genQualified, untimedLivePulse, timedSpan, outputSpans, untimedOutputs } = entry;
         if (call.at > now || call.at < startAt) continue;
 
         const pRow = ensureProvider(call.provider, call.source);
         pRow.callsWindow += 1;
-        if (outputSpans !== null) {
-          for (const span of outputSpans) {
-            pRow.outputWindow += spanOutputInWindow(span, startAt, now);
-            spreadIntoBuckets(span, startAt, bucketCount, (idx, share) => {
-              const bucket = buckets[idx]!;
-              bucket.outputTokens += share;
-              bucket.byProvider[call.provider] = (bucket.byProvider[call.provider] ?? 0) + share;
-            });
+        if (outputSpans !== null || untimedOutputs !== null) {
+          if (outputSpans !== null) {
+            for (const span of outputSpans) {
+              pRow.outputWindow += spanOutputInWindow(span, startAt, now);
+              spreadIntoBuckets(span, startAt, bucketCount, (idx, share) => {
+                const bucket = buckets[idx]!;
+                bucket.outputTokens += share;
+                bucket.byProvider[call.provider] = (bucket.byProvider[call.provider] ?? 0) + share;
+              });
+            }
+          }
+          if (untimedOutputs !== null) {
+            for (const u of untimedOutputs) {
+              if (u.at >= startAt && u.at <= now) pRow.outputWindow += u.output;
+            }
           }
         } else {
           pRow.outputWindow += call.output;
@@ -706,9 +810,19 @@ export class UnifiedSpeedLedger {
       const bucketCalls = this.callsByBucket.get(b);
       if (!bucketCalls) continue;
       for (const entry of bucketCalls) {
-        const { call, callMs, genQualified, untimedLivePulse, timedSpan, outputSpans, lastSpanOutputAt } = entry;
+        const {
+          call,
+          callMs,
+          genQualified,
+          untimedLivePulse,
+          timedSpan,
+          outputSpans,
+          untimedOutputs,
+          lastSpanOutputAt,
+        } = entry;
         if (call.at > now || call.at < startAt) continue;
 
+        const hasExplicitAttribution = outputSpans !== null || untimedOutputs !== null;
         if (outputSpans !== null) {
           let share60 = 0;
           for (const span of outputSpans) {
@@ -719,7 +833,7 @@ export class UnifiedSpeedLedger {
             output60sTotal += share60;
             pRow.output60s += share60;
           }
-        } else if (!untimedLivePulse && call.at > min60) {
+        } else if (!hasExplicitAttribution && !untimedLivePulse && call.at > min60) {
           const share60 = portion(timedSpan, min60, now);
           if (share60 > 0) {
             const pRow = ensureProvider(call.provider, call.source);
@@ -752,13 +866,20 @@ export class UnifiedSpeedLedger {
           });
 
           acc.row.calls10m += 1;
-          if (outputSpans !== null) {
-            for (const span of outputSpans) {
-              acc.row.output10m += spanOutputInWindow(span, min10, now);
-              acc.output120s += portion(span, min120, now);
-              spreadIntoBuckets(span, miniStart, MINI_BUCKETS, (idx, share) => {
-                acc.row.recent[idx] = (acc.row.recent[idx] ?? 0) + share;
-              });
+          if (hasExplicitAttribution) {
+            if (outputSpans !== null) {
+              for (const span of outputSpans) {
+                acc.row.output10m += spanOutputInWindow(span, min10, now);
+                acc.output120s += portion(span, min120, now);
+                spreadIntoBuckets(span, miniStart, MINI_BUCKETS, (idx, share) => {
+                  acc.row.recent[idx] = (acc.row.recent[idx] ?? 0) + share;
+                });
+              }
+            }
+            if (untimedOutputs !== null) {
+              for (const u of untimedOutputs) {
+                if (u.at >= min10 && u.at <= now) acc.row.output10m += u.output;
+              }
             }
           } else {
             acc.row.output10m += call.output;
@@ -776,7 +897,7 @@ export class UnifiedSpeedLedger {
             }
           }
 
-          const outputTimestamp = outputSpans !== null ? lastSpanOutputAt : call.output > 0 ? call.at : null;
+          const outputTimestamp = hasExplicitAttribution ? lastSpanOutputAt : call.output > 0 ? call.at : null;
           if (outputTimestamp !== null && (acc.row.lastOutputAt == null || outputTimestamp > acc.row.lastOutputAt)) {
             acc.row.lastOutputAt = outputTimestamp;
           }

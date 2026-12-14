@@ -16,6 +16,7 @@ import {
   NATIVE_LOG_PROVIDERS,
   UnifiedSpeedLedger,
   type LedgerOutputSpan,
+  type LedgerUntimedOutput,
   type PersistedLiveSpeed,
 } from "./ledger";
 import { NativeLogTailer, type NativeLogCall } from "./native-logs";
@@ -142,6 +143,45 @@ function allocateOutputSpans(
     const end = Math.min(callAt, Math.max(span.start, span.end));
     const start = validStart(Math.min(end, span.start), end, MAX_VALID_TURN_MS);
     out.push({ start, at: end, output: tokens });
+  }
+  return out;
+}
+
+function allocateUntimedOutputs(
+  spanSet: LiveCharSpanSet,
+  maxOutput: number,
+  callAt: number,
+  hasTimedSpans: boolean,
+): LedgerUntimedOutput[] | undefined {
+  const raw = spanSet.untimed ?? [];
+  const dropped = spanSet.droppedUntimedTokens ?? 0;
+  if (maxOutput <= 0) return undefined;
+  if (raw.length === 0) {
+    return dropped > 0 ? [] : undefined;
+  }
+  const single = raw.length === 1 ? raw[0]! : null;
+  if (
+    !hasTimedSpans &&
+    single !== null &&
+    dropped === 0 &&
+    callAt - single.at <= LIVE_SPEED_BUCKET_MS
+  ) {
+    return undefined;
+  }
+  const inWindow = raw.reduce((sum, u) => sum + u.tokens, 0);
+  const total = dropped + inWindow;
+  if (total <= 0) return dropped > 0 ? [] : undefined;
+  const target = Math.min(maxOutput, total);
+  const out: LedgerUntimedOutput[] = [];
+  let accWeight = dropped;
+  let accTokens = Math.round((dropped / total) * target);
+  for (const u of raw) {
+    accWeight += u.tokens;
+    const nextTokens = Math.round((accWeight / total) * target);
+    const tokens = Math.max(0, nextTokens - accTokens);
+    accTokens = nextTokens;
+    if (tokens <= 0) continue;
+    out.push({ at: Math.min(callAt, u.at), output: tokens });
   }
   return out;
 }
@@ -458,6 +498,13 @@ export function registerLiveSpeed(
         ? Math.round(observedChars / ledger.charsPerTokenFor(tracker.model))
         : undefined;
     const spans = allocateOutputSpans(remainderSpans, remainder, endedAt, start, maxObservedOutput);
+    const spanAllocated = spans ? spans.reduce((sum, s) => sum + s.output, 0) : 0;
+    const untimed = allocateUntimedOutputs(
+      remainderSpans,
+      Math.max(0, remainder - spanAllocated),
+      endedAt,
+      spans !== undefined,
+    );
 
     ledger.upsertCall(
       {
@@ -475,6 +522,7 @@ export function registerLiveSpeed(
         cacheWrite: remCacheWrite,
         output: remainder,
         ...(spans !== undefined ? { spans } : {}),
+        ...(untimed !== undefined ? { untimed } : {}),
       },
       Date.now(),
     );
