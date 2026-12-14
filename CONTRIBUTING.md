@@ -16,3 +16,21 @@ Thank you for contributing to Paseo Plus.
 5. Use Conventional Commits for PR titles and describe what changed, why, and how it was verified.
 
 Do not include secrets, personal local paths, or private environment details in code, tests, issues, or pull requests.
+
+## Pull request text
+
+Squash merges use the PR title and description. Describe the behavior, impact,
+and checks you actually ran. Leave out machine details, private addresses,
+internal review roles, and model attributions. CI checks the title, description,
+and every commit message in the PR, including after edits.
+
+To check a draft before posting, save its description in a UTF-8 file and run
+the following command with Python 3.9 or newer and an up-to-date base ref.
+
+```sh
+python3 -B .github/scripts/check_pr_text.py --title 'fix(sidebar): align project rows' \
+  --body-file draft.md --base "$(git rev-parse origin/main)" --head "$(git rev-parse HEAD)"
+```
+
+Omit both commit arguments to check only the title and description. Review the
+final squash text before merging, especially if you edit the suggested message.
