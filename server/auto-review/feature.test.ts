@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { access, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -909,4 +909,32 @@ test("repository filters still block review with system configuration isolated",
   await f.start();
   assert.equal(f.reviews.length, 0);
   assert.equal(f.history()[0].reason, "target");
+});
+
+test("directory and extensionless targets cannot authorize pathless or broader inspections", async (t) => {
+  const cwd = await temp(t);
+  execFileSync("git", ["init", "-q"], { cwd });
+  await mkdir(join(cwd, "server"));
+  await writeFile(join(cwd, "LICENSE"), "sample");
+  const cli = await fakeGuardian(t, "medium");
+  const f = fixture(undefined, 3000, cwd, cli.binary);
+  t.after(f.dispose);
+  let seq = 0;
+  for (const text of ["请只列出 server", "列出 server", "list server", "请查看 LICENSE", "read LICENSE",
+    "仅检查 server 下的文件", "查看 src 和 server", "检查工作区状态，但只看 server"]) {
+    f.user.text = text;
+    for (const cmd of ["ls", "ls -la", "git ls-files", "git diff", "git status", "ls client"]) {
+      f.setRequest({ ...command(cmd), id: String(++seq) });
+      await f.start();
+      assert.equal(f.history()[0].reason, "context", text + " / " + cmd);
+    }
+  }
+  assert.equal(f.responses.length, 0);
+  assert.equal(f.reviews.length, 0);
+  await assert.rejects(cli.calls(), { code: "ENOENT" });
+  f.user.text = "请只列出 server";
+  f.setRequest({ ...command("ls server"), id: "matched" });
+  await f.start();
+  assert.equal(f.responses.length, 1);
+  assert.equal(f.history()[0].backend, "guardian");
 });

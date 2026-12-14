@@ -170,12 +170,19 @@ export function authorizedShape(text: string, op: Operation, defaultRef?: string
   if (op.kind === "inspect") {
     if (/[?？]$|^(?:请)?(?:继续|continue\b|proceed\b|go on\b)/i.test(text)) return false;
     if (text === op.command) return true;
-    if (op.path) {
-      const target = /^(?:(?:请)?(?:仅|只)?(?:检查|查看|核对|分析|排查|审查|读取|列出|看看)\s*|(?:please )?(?:only )?(?:inspect|check|review|show|read|list) +)(?:\.\/)?([\w][\w./-]*?)[。!！]?$/i.exec(text);
-      return target?.[1] === op.path;
+    const target = /^(?:(?:请)?(?:仅|只)?(?:检查|查看|核对|分析|排查|审查|读取|列出|看看)\s*|(?:please )?(?:only )?(?:inspect|check|review|show|read|list) +)(?:\.\/)?([\w][\w./-]*)[。!！]?$/i.exec(text);
+    if (target || op.path) return !!op.path && target?.[1] === op.path;
+    const task = text.replace(/^(?:请|please +)/i, "").replace(/[。.!！]$/, "").trim();
+    if (/^(?:(?:检查|查看|核对|看看)(?:当前)?(?:工作区|仓库|Git)?状态|(?:check|show|inspect) (?:the )?(?:workspace|repository|git) status)$/i.test(task)) {
+      return op.command === "pwd" || /^git status(?: |$)/.test(op.command);
     }
-    if (/[\/\\]|[\w-]+\.[\w-]+|仅限|仅查看|只看|只查看|\bonly\b/i.test(text)) return false;
-    return /检查|查看|核对|分析|排查|审查|验证|修复|实现|读取|列出|状态|看看|\b(?:inspect|check|review|investigate|show|read|list|verify|fix|implement)\b/i.test(text);
+    if (/^(?:(?:检查|查看|核对|看看)当前工作目录|(?:check|show) (?:the )?current working directory)$/i.test(task)) {
+      return op.command === "pwd";
+    }
+    if (/^(?:(?:检查|查看|核对|审查)(?:当前|本地|工作区|仓库)(?:变更|改动|修改)|(?:inspect|check|show|review) (?:local|workspace) changes)$/i.test(task)) {
+      return /^git (?:diff|status)(?: |$)/.test(op.command);
+    }
+    return false;
   }
   if (op.kind === "push" || op.kind === "pr") return publicationIntent(text, op, defaultRef);
   const task = text.replace(/^(?:请|please\s+)/i, "").replace(/[。.!！]$/, "").trim();
