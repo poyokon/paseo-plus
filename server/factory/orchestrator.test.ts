@@ -685,11 +685,17 @@ test("default factory provider session enables stage-review automatically withou
   provider.remember({ agentId: "parent", workspaceId: "w", cwd: "repo", paseo: f.paseo });
   const { send } = await connect(provider);
   await send(openRequest);
-  await send(message("默认按阶段审核启动"));
+  await send(message('默认按阶段审核启动\n\n<paseo-message kind="user-message" message-id="m1" length="9"/>'));
   const run = await waitUntil(() => f.latest());
+  assert.equal(run.requirement, "默认按阶段审核启动");
   assert.equal(run.gatePolicy, "strict-gates");
   assert.equal(run.reviewLocalChecks, true);
   assert.equal(run.reviewStageActions, true);
+  await send(message('补充说明\n\n<paseo-message kind="agent-message" message-id="m2" source-agent-id="a1" length="4"/>'));
+  assert.equal(f.latest()?.history.at(-1)?.event, "supplement");
+  assert.equal(f.latest()?.history.at(-1)?.detail, "补充说明");
+  await send(message('暂停\n\n<paseo-message kind="agent-message" message-id="m3" source-agent-id="a1" length="2"/>'));
+  assert.equal(f.latest()?.status, "paused");
 });
 
 test("cancelled provider open is silent, wrong workspace is refused and unsupported config stays unchanged", async t => {
