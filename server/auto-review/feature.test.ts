@@ -1580,6 +1580,8 @@ test("related roots allow verified read-only source files and recheck every ance
   await writeFile(join(main, "node_modules", "demo", "index.d.ts"), "export {}");
   await mkdir(sdk);
   await writeFile(join(sdk, "index.d.ts"), "export {}");
+  await writeFile(join(sdk, "screen.png"), "png");
+  await writeFile(join(sdk, "package.json"), "{}");
   await writeFile(join(sdk, ".env"), "");
   await writeFile(join(sdk, "id_rsa"), "");
   await writeFile(join(sdk, "key.pem"), "");
@@ -1595,7 +1597,7 @@ test("related roots allow verified read-only source files and recheck every ance
     assert.deepEqual(await stageRequest("test", read("../sdk/index.d.ts"), { cwd }), allowed ? [1, 1] : [0, 0], spec);
   }
   await writeFile(manifest, JSON.stringify({ devDependencies: { sdk: "file:../sdk/" } }));
-  for (const path of [relative, join(cwd, relative), "../sdk/index.d.ts", join(sdk, "index.d.ts")]) {
+  for (const path of [relative, join(cwd, relative), "../sdk/index.d.ts", join(sdk, "index.d.ts"), "../sdk/screen.png", "../sdk/package.json"]) {
     for (const name of ["view_file", "read_file", "view_file_outline"]) {
       assert.deepEqual(await stageRequest("test", read(path, name), { cwd }), [1, 1], path);
     }
@@ -1820,27 +1822,37 @@ test("read-only file tools allow non-sensitive temp build logs and normalize mac
   const logRoot = await mkdtemp(join(tmpdir(), "factory-log-check-"));
   t.after(() => rm(logRoot, { recursive: true, force: true }));
   const logFile = join(logRoot, "build.log");
+  const screenshotFile = join(logRoot, "before-main.png");
+  const plainReport = join(logRoot, "report");
   await writeFile(logFile, "ok\n");
+  await writeFile(screenshotFile, "png\n");
+  await writeFile(plainReport, "summary\n");
   await writeFile(join(logRoot, ".env"), "SECRET=1\n");
   await writeFile(join(logRoot, "key.pem"), "pem\n");
+  await writeFile(join(logRoot, "cert.p12"), "p12\n");
   await mkdir(join(logRoot, ".hidden"));
   await writeFile(join(logRoot, ".hidden", "build.log"), "hidden\n");
   await symlink(logFile, join(logRoot, "link.log"));
   const canonicalLog = await realpath(logFile);
+  const canonicalShot = await realpath(screenshotFile);
+  const canonicalReport = await realpath(plainReport);
 
   assert.deepEqual(await stageRequest("test", fileRequest("read_file", { Path: logFile }, { type: "read", filePath: canonicalLog }), { cwd }), [1, 1]);
+  assert.deepEqual(await stageRequest("test", fileRequest("read_file", { Path: screenshotFile }, { type: "read", filePath: canonicalShot }), { cwd }), [1, 1]);
+  assert.deepEqual(await stageRequest("test", fileRequest("read_file", { Path: plainReport }, { type: "read", filePath: canonicalReport }), { cwd }), [1, 1]);
   if (process.platform === "darwin") {
     const tmpDir = await mkdtemp("/tmp/factory-darwin-log-");
     t.after(() => rm(tmpDir, { recursive: true, force: true }));
-    const tmpLog = join(tmpDir, "build.log");
-    await writeFile(tmpLog, "ok\n");
-    const privateTmpLog = "/private" + tmpLog;
-    assert.deepEqual(await stageRequest("test", fileRequest("read_file", { Path: tmpLog }, { type: "read", filePath: privateTmpLog }), { cwd }), [1, 1]);
-    assert.deepEqual(await stageRequest("implement", fileRequest("write_file", { Path: tmpLog }, { type: "write", filePath: privateTmpLog }), { cwd }), [0, 0]);
+    const tmpShot = join(tmpDir, "before-main.png");
+    await writeFile(tmpShot, "png\n");
+    const privateTmpShot = "/private" + tmpShot;
+    assert.deepEqual(await stageRequest("test", fileRequest("read_file", { Path: tmpShot }, { type: "read", filePath: privateTmpShot }), { cwd }), [1, 1]);
+    assert.deepEqual(await stageRequest("implement", fileRequest("write_file", { Path: tmpShot }, { type: "write", filePath: privateTmpShot }), { cwd }), [0, 0]);
   }
   for (const blocked of [
     fileRequest("read_file", { Path: join(logRoot, ".env") }, { type: "read", filePath: join(logRoot, ".env") }),
     fileRequest("read_file", { Path: join(logRoot, "key.pem") }, { type: "read", filePath: join(logRoot, "key.pem") }),
+    fileRequest("read_file", { Path: join(logRoot, "cert.p12") }, { type: "read", filePath: join(logRoot, "cert.p12") }),
     fileRequest("read_file", { Path: join(logRoot, ".hidden", "build.log") }, { type: "read", filePath: join(logRoot, ".hidden", "build.log") }),
     fileRequest("read_file", { Path: join(logRoot, "link.log") }, { type: "read", filePath: join(logRoot, "link.log") }),
     fileRequest("write_file", { Path: logFile }, { type: "write", filePath: canonicalLog }),
