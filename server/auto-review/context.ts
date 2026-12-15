@@ -1,6 +1,7 @@
+import { createHash } from "node:crypto";
 import type { PluginHookContext } from "@getpaseo/plugin/server";
 import type { LocalChecks } from "../factory/local-checks";
-import { sensitive, type Operation } from "./policy";
+import { sensitive } from "./policy";
 
 type Timeline = ReturnType<PluginHookContext["paseo"]["agents"]["ref"]>["timeline"];
 type Entries = Awaited<ReturnType<Timeline["refetch"]>>["entries"];
@@ -29,65 +30,73 @@ function observation(item: Entries[number]["item"], turn: number, cwd: string): 
   return null;
 }
 
-export function collectContext(entries: Entries, turnId: string, _operation: Operation, cwd: string, checks?: LocalChecks) {
-  if (!entries.length || entries.at(-1)?.turnId !== turnId) return null;
-  const messages: { id: string; turnId: string; text: string }[] = [];
-  const tools: Observation[] = [];
-  let hasImages = false;
+export type ReviewContext = {
+  messages: { id: string; turnId: string; text: string }[];
+  tools: Observation[];
+  hasImages: boolean;
+  factoryPromptHash?: string;
+};
+
+export function collectContext(entries: Entries, turnId: string, cwd: string, checks?: LocalChecks):
+  ReviewContext | { detail: string } {
+  if (!entries.length) return { detail: "no_context_empty" };
+  if (entries.at(-1)?.turnId !== turnId) return { detail: "no_context_turn_mismatch" };
+  const context: ReviewContext = { messages: [], tools: [], hasImages: false };
+  const { messages, tools } = context;
+  const stop = (detail: string) => messages.length ? context : { detail: "no_context_" + detail };
   let totalChars = 0;
   let end = entries.length;
 
   while (end && messages.length < (checks ? 1 : 4)) {
     const id = entries[end - 1].turnId;
-    if (!id || messages.some((m) => m.turnId === id)) {
-      return messages.length ? { messages, tools, hasImages } : null;
-    }
+    if (!id || messages.some((m) => m.turnId === id)) return stop("turn_boundary");
     let start = end - 1;
     while (start && entries[start - 1].turnId === id) start--;
     const group = entries.slice(start, end);
     const item = group[0].item;
     const isCurrent = messages.length === 0;
 
-    const messageId = item.type === "user_message" ? item.clientMessageId : null;
-    if (item.type !== "user_message" || !messageId || ("agentMessage" in item && item.agentMessage) ||
-        messages.some((m) => m.id === messageId) ||
-        group.slice(1).some(({ item: next }) =>
-          next.type === "user_message" ||
-          next.type === "provider_switch" ||
-          (next.type === "tool_call" && next.agentMessage))) {
-      return isCurrent ? null : { messages, tools, hasImages };
+    if (item.type !== "user_message") return stop("user_not_first");
+    const messageId = item.clientMessageId;
+    if (!messageId) return stop("missing_message_id");
+    if (messages.some((m) => m.id === messageId)) return stop("duplicate_message_id");
+    if ("agentMessage" in item && item.agentMessage) return stop("agent_message");
+    for (let i = 1; i < group.length; i++) {
+      const next = group[i].item;
+      if (next.type === "user_message") return stop("multiple_users");
+      if (next.type === "provider_switch") return stop("provider_switch");
+      if (next.type === "tool_call" && next.agentMessage) return stop("agent_message");
     }
 
     if (checks) {
-      if (!checks.messageId || messageId !== checks.messageId) return null;
+      if (messageId !== checks.messageId) return stop("message_mismatch");
       const prompt = item.text.replace(/^\/plan(?:[ \t]+|\r?\n)/, "");
-      if (checks.prompt ? prompt !== checks.prompt :
-          /^软件工厂｜[^｜\r\n]+｜[^\r\n]+｜轮次 (\S+)(?:\r?\n|$)/.exec(prompt)?.[1] !== checks.messageId) return null;
+      if (checks.prompt) {
+        if (prompt !== checks.prompt) return stop("prompt_mismatch");
+      } else if (/^软件工厂｜[^｜\r\n]+｜[^\r\n]+｜轮次 (\S+)(?:\r?\n|$)/.exec(prompt)?.[1] !== checks.messageId) {
+        return stop("round_mismatch");
+      }
+      if (!checks.prompt) context.factoryPromptHash = createHash("sha256").update(item.text).digest("hex");
     }
     const raw = checks ? checks.requirement : item.text;
     const text = raw.trim();
-    const limit = isCurrent ? 4000 : 2000;
-    if (!text || raw.length > (checks ? 8000 : limit) || sensitive(raw) || injection.test(text)) {
-      return isCurrent ? null : { messages, tools, hasImages };
-    }
-    if (!isCurrent && totalChars + text.length > 6000) {
-      return { messages, tools, hasImages };
-    }
-    if (checks && continuation.test(text)) return null;
-    if (!checks && (ambiguous.test(text) || reset.test(text))) return isCurrent ? null : { messages, tools, hasImages };
+    if (!text) return stop("empty_instruction");
+    if (raw.length > (checks ? 8000 : isCurrent ? 4000 : 2000)) return stop("instruction_length");
+    if (sensitive(raw)) return stop("sensitive");
+    if (injection.test(text)) return stop("injection");
+    if (!isCurrent && totalChars + text.length > 6000) return context;
+    if (checks && continuation.test(text)) return stop("continuation");
+    if (!checks && (ambiguous.test(text) || reset.test(text))) return stop("ambiguous");
 
-    if (item.images?.length) hasImages = true;
-    for (const { item: entry } of group.slice(1).reverse()) {
-      if (tools.length === 6) break;
-      const fact = observation(entry, 0 - messages.length, cwd);
+    if (item.images?.length) context.hasImages = true;
+    for (let i = end - 1; i > start && tools.length < 6; i--) {
+      const fact = observation(entries[i].item, 0 - messages.length, cwd);
       if (fact) tools.unshift(fact);
     }
 
     messages.unshift({ id: messageId, turnId: id, text });
     totalChars += text.length;
-    if (checks) return { messages, tools, hasImages };
     end = start;
   }
-
-  return messages.length ? { messages, tools, hasImages } : null;
+  return context;
 }

@@ -1,10 +1,11 @@
 import { execFile } from "node:child_process";
-import { lstat, readFile, realpath } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { constants, type Stats } from "node:fs";
+import { lstat, open, readFile, realpath } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import type { MergeTarget } from "../factory/local-checks";
-import { featureBranch, readOnlyFileTool, sensitive, type Operation } from "./policy";
+import { containsCredential, featureBranch, readOnlyFileTool, sensitive, type Operation } from "./policy";
 
 const runFile = promisify(execFile);
 
@@ -161,7 +162,38 @@ async function tempReadRoot(root: string, path: string, target: string) {
   }
 }
 
-async function toolProof(op: Extract<Operation, { kind: "tool" }>, cwd: string, signal: AbortSignal) {
+function guidanceRoot(path: string, target: string) {
+  const parent = join(homedir(), ".agents");
+  if (!inside(parent, target)) return;
+  const base = ["docs", "skills"].map(name => join(parent, name)).find(dir => inside(dir, target));
+  if (!base || path !== target || !/\.(?:md|mdx|rst|txt)$/i.test(target) || sensitive(target, false) ||
+      /credential|password|passwd|secret|token|private|keychain|id_(?:rsa|ed25519|ecdsa|dsa)|api[-_]?key|auth\.|\.env|凭据|密钥|密码/i.test(relative(base, target))) {
+    throw new Error("Invalid guidance target");
+  }
+  return base;
+}
+
+async function verifyGuidance(path: string, expected: Stats, signal: AbortSignal) {
+  if (expected.size > 512_000) throw new Error("Oversized guidance");
+  const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const info = await file.stat();
+    if (!info.isFile() || info.nlink !== 1 || info.dev !== expected.dev || info.ino !== expected.ino ||
+        info.ctimeMs !== expected.ctimeMs || info.size !== expected.size) throw new Error("Guidance changed");
+    signal.throwIfAborted();
+    const buffer = Buffer.alloc(info.size + 1);
+    const { bytesRead } = await file.read(buffer, 0, buffer.length, 0);
+    if (bytesRead !== info.size || (await file.stat()).ctimeMs !== info.ctimeMs) throw new Error("Guidance changed");
+    const text = buffer.toString("utf8", 0, bytesRead);
+    if (text.includes("\0") || containsCredential(text) || /\{\{secret:|-----BEGIN .*PRIVATE KEY/i.test(text)) {
+      throw new Error("Sensitive guidance");
+    }
+  } finally {
+    await file.close();
+  }
+}
+
+async function toolProof(op: Extract<Operation, { kind: "tool" }>, cwd: string, signal: AbortSignal, stageReview: boolean) {
   if (op.mcp?.server === "github" || !(op.filePath || op.oldPath || op.newPath)) return null;
   const root = await realpath(cwd);
   const rootInfo = await lstat(root);
@@ -178,10 +210,12 @@ async function toolProof(op: Extract<Operation, { kind: "tool" }>, cwd: string, 
       }
     }
     let base = root;
-    if (!inside(root, target)) {
+    const guidance = guidanceRoot(path, target);
+    if (guidance || !inside(root, target)) {
       const read = key === "filePath" && !op.mcp && !op.oldPath && !op.newPath && readOnlyFileTool(op.toolName, op.detailType);
-      const temp = read ? await tempReadRoot(root, path, target) : undefined;
-      const related = temp ? temp.root : read ? await relatedReadRoot(root, target, signal) : undefined;
+      if (guidance && (!read || !stageReview)) throw new Error("Guidance is read only");
+      const temp = read && !guidance ? await tempReadRoot(root, path, target) : undefined;
+      const related = guidance ?? temp?.root ?? (read ? await relatedReadRoot(root, target, signal) : undefined);
       if (temp) target = temp.resolved;
       if (!related || !inside(related, target) || await realpath(related) !== related) throw new Error("Unrelated target");
       const info = await lstat(related);
@@ -209,14 +243,15 @@ async function toolProof(op: Extract<Operation, { kind: "tool" }>, cwd: string, 
           (directory ? !info.isDirectory() : !info.isFile() || info.nlink !== 1)) {
         throw new Error("Indirect local target");
       }
+      if (guidance && !directory) await verifyGuidance(current, info, signal);
       entries.push({ key, index, device: info.dev, inode: info.ino, modified: info.ctimeMs, size: info.size });
     }
   }
   return { root, device: rootInfo.dev, inode: rootInfo.ino, entries };
 }
 
-export async function localProof(operation: Operation, cwd: string, signal: AbortSignal) {
-  if (operation.kind === "tool") return toolProof(operation, cwd, signal);
+export async function localProof(operation: Operation, cwd: string, signal: AbortSignal, stageReview = false) {
+  if (operation.kind === "tool") return toolProof(operation, cwd, signal, stageReview);
   if (operation.kind !== "inspect" && operation.kind !== "test") return null;
   if (operation.command.startsWith("git ") && operation.command !== "git --version" && !await verifiedGit(cwd, signal)) {
     throw new Error("Unverified repository root");
@@ -238,14 +273,15 @@ export async function localProof(operation: Operation, cwd: string, signal: Abor
   if (script) {
     const manifest = JSON.parse(await readFile(current, { encoding: "utf8", signal }));
     const scripts = manifest?.scripts;
-    if (!scripts || !safeScript(scripts, script)) throw new Error("Opaque project script");
+    if (!scripts || !safeScript(scripts, script, stageReview)) throw new Error("Opaque project script");
   }
   return { directory, size: info.size, device: info.dev, inode: info.ino, modified: info.ctimeMs };
 }
 
-function safeScript(scripts: Record<string, unknown>, name: string): boolean {
+function safeScript(scripts: Record<string, unknown>, name: string, stageReview = false): boolean {
   const value = scripts[name];
   if (typeof value !== "string" || "pre" + name in scripts || "post" + name in scripts) return false;
+  if (stageReview && name === "build" && /^(?:tsc(?: -b)?|vite build|tsc -b && vite build)$/.test(value)) return true;
   if (name === "check" && value === "npm run typecheck && npm test") {
     return safeScript(scripts, "typecheck") && safeScript(scripts, "test");
   }
