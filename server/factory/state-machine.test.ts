@@ -23,7 +23,7 @@ const {
 } = await import("../../shared/factory");
 const {
   applyControlAction, applyGateDecision, applyStageFailure, applyStageResult,
-  bindStageAgent, createFactoryRun, getStageOwnerRole,
+  bindStageAgent, createFactoryRun, getStageOwnerRole, recordCompletionNote,
 } = await import("./state-machine");
 const { parseStageVerdict, formatVerdictInstruction } = await import("./verdict");
 loader.deregister();
@@ -578,4 +578,17 @@ test("Gitea submitted review URLs support comment and review anchors while closi
   const close = result(review, "approved", reviewLinks);
   assert.throws(() => approve({ ...close, reviewUrl: prUrl + "1#pullrequestreview-8" }), /评审证据/);
   assert.throws(() => approve({ ...close, reviewUrl: prUrl + "#pullrequestreview-9" }), /评审证据/);
+});
+
+test("recordCompletionNote appends post-completion archive outcome without altering terminal state", () => {
+  const closing = approve(result(approve(atRelease()), "approved", reviewLinks));
+  assert.throws(() => recordCompletionNote(closing, "workspace_archived", "done", now), /not completed/);
+  const completed = result(closing, "proceed");
+  const recorded = recordCompletionNote(completed, "workspace_archived", "已自动归档工作区并清理 Worktree", "2026-01-01T00:05:00.000Z");
+  assert.equal(recorded.status, "completed");
+  assert.equal(recorded.currentStageId, "completed");
+  assert.equal(recorded.completedAt, completed.completedAt);
+  assert.equal(recorded.revision, completed.revision + 1);
+  assert.equal(recorded.history.at(-1)?.event, "workspace_archived");
+  assert.equal(recorded.history.at(-1)?.detail, "已自动归档工作区并清理 Worktree");
 });

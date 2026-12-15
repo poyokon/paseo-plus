@@ -1,9 +1,12 @@
 import type { PluginSurfaceProps, PluginWorkspaceLayout } from "@getpaseo/plugin/client";
 import {
+  canRejectRework,
   factoryRunTitle,
+  reviewStopped,
   FACTORY_PANEL_ID, FACTORY_ROLES,
   FACTORY_ROLE_LABELS,
   FACTORY_STAGE_META,
+  type FactoryControlRunInput,
   type FactoryGateKind,
   type FactoryGate,
   type FactoryResolveGateInput,
@@ -120,12 +123,14 @@ export function stageTitle(run: Pick<FactoryRun, "issuePlatform" | "prUrl">, id:
 export function navigateFactoryAgent(
   { workspaceId, agentId, serverId }: { workspaceId: string; agentId: string; serverId?: string },
   navigation: PluginSurfaceProps["navigation"], openPanel: () => void, overview: boolean,
+  workspaceArchived = false,
 ) {
-  if (overview) {
+  if (overview || workspaceArchived) {
     if (!navigation || !serverId) throw new Error("无法定位岗位所属主机");
     try {
       navigation.openAgent({ serverId, agentId });
-    } catch {
+    } catch (error) {
+      if (workspaceArchived) throw error;
       openPanel();
       navigation.openWorkspace({ serverId, workspaceId });
     }
@@ -139,9 +144,109 @@ export function navigateFactoryAgent(
   }
 }
 
-export function permissionDisabled(run: FactoryRun, readOnly: boolean, submitting: boolean) {
-  return readOnly || submitting || run.status !== "running" || !run.pendingPermission ||
+export function permissionDisabled(
+  run: FactoryRun,
+  readOnly: boolean,
+  submitting: boolean,
+  workspaceArchived = false,
+) {
+  return readOnly || submitting || workspaceArchived || run.status !== "running" || !run.pendingPermission ||
     run.activeAgentId !== run.pendingPermission.agentId || run.currentRole !== run.pendingPermission.role;
+}
+
+export function isWorkspaceArchived(liveWorkspace: boolean | null, hostOnline: boolean) {
+  return liveWorkspace === false || (hostOnline && liveWorkspace === null);
+}
+
+export function isRunWorkspaceArchived(
+  workspaceId: string,
+  activeWorkspaceIds: ReadonlySet<string>,
+  hostOnline: boolean,
+) {
+  return hostOnline && !activeWorkspaceIds.has(workspaceId);
+}
+
+export function partitionProjectRuns(
+  runs: readonly FactoryRun[],
+  workspaceId: string,
+  projectNames: readonly (string | null | undefined)[] = [],
+) {
+  const sorted = [...runs].sort(newestRunsFirst);
+  const workspaceRuns = sorted.filter(run => run.workspaceId === workspaceId);
+  const matchedProjects = new Set(
+    [...projectNames, ...workspaceRuns.map(run => run.projectName)]
+      .map(name => name?.trim() ?? "")
+      .filter(Boolean),
+  );
+  const projectRuns = matchedProjects.size
+    ? sorted.filter(run => run.workspaceId !== workspaceId && matchedProjects.has(run.projectName.trim()))
+    : [];
+  return { workspaceRuns, projectRuns };
+}
+
+export function gateActionKinds(gate: FactoryGate, workspaceArchived = false): FactoryResolveGateInput["action"][] {
+  if (workspaceArchived) return ["cancel"];
+  const actions: FactoryResolveGateInput["action"][] = [];
+  if (!reviewStopped(gate)) actions.push("approve");
+  if (gate.kind === "issue_confirm") actions.push("skip");
+  if (canRejectRework(gate)) actions.push("reject_rework");
+  actions.push("cancel");
+  return actions;
+}
+
+export function controlActionKinds(
+  run: Pick<FactoryRun, "status" | "currentStageId" | "pendingGate">,
+  workspaceArchived = false,
+): FactoryControlRunInput["action"][] {
+  const meta = FACTORY_STAGE_META[run.currentStageId];
+  if (run.status === "completed" || run.status === "canceled" || run.pendingGate || meta.isGate || meta.isTerminal) {
+    return [];
+  }
+  if (workspaceArchived) return ["cancel"];
+  const actions: FactoryControlRunInput["action"][] = [];
+  if (run.status === "running") actions.push("pause");
+  if (run.status === "paused") actions.push("resume");
+  actions.push("retry_stage");
+  if (!["review", "closing"].includes(run.currentStageId)) actions.push("skip_stage");
+  actions.push("cancel");
+  return actions;
+}
+
+const HISTORY_EVENT_LABELS: Record<string, string> = {
+  stage_started: "开始阶段",
+  agent_bound: "分配岗位",
+  permission_requested: "请求授权",
+  waiting_gate: "等待确认",
+  approve: "已批准",
+  issue_approve: "批准建单",
+  issue_skip: "跳过建单",
+  issue_created: "已创建 Issue",
+  issue_bound: "已关联 Issue",
+  issue_skipped: "已跳过建单",
+  reject_rework: "打回返工",
+  rework: "需返工",
+  changes_requested: "评审要求修改",
+  proceed: "阶段完成",
+  pass: "验收通过",
+  ready: "交付就绪",
+  approved: "评审通过",
+  blocked: "阻塞待处理",
+  escalate: "需人工升级",
+  failed: "执行失败",
+  pause: "已暂停",
+  resume: "已恢复",
+  retry_stage: "重试阶段",
+  skip_stage: "跳过阶段",
+  supplement: "补充说明",
+  canceled: "已终止",
+  completed: "已完成",
+  workspace_archived: "已归档工作区",
+  workspace_archive_skipped: "已保留工作区",
+  workspace_archive_failed: "归档工作区失败",
+};
+
+export function historyEventLabel(event: string) {
+  return HISTORY_EVENT_LABELS[event] ?? event;
 }
 
 export function localCheckHint(tester?: FactoryProfileInfo) {

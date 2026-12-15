@@ -398,6 +398,16 @@ export const factoryControlRunRpc = defineRpc({
   ]),
   output: runOutput,
 });
+export const factoryDeleteRunsRpc = defineRpc({
+  name: "factory.delete-runs",
+  input: z.object({
+    runIds: z.array(z.string().min(1)).min(1).max(50),
+  }),
+  output: z.object({
+    deletedIds: z.array(z.string()),
+    skippedIds: z.array(z.string()),
+  }),
+});
 export const factoryRespondPermissionRpc = defineRpc({
   name: "factory.respond-permission",
   input: z.object({
@@ -411,4 +421,5 @@ export const factoryRespondPermissionRpc = defineRpc({
 export type FactoryStartRunInput = z.infer<typeof factoryStartRunRpc.input>;
 export type FactoryResolveGateInput = z.infer<typeof factoryResolveGateRpc.input>;
 export type FactoryControlRunInput = z.infer<typeof factoryControlRunRpc.input>;
+export type FactoryDeleteRunsInput = z.infer<typeof factoryDeleteRunsRpc.input>;
 export type FactoryRespondPermissionInput = z.infer<typeof factoryRespondPermissionRpc.input>;

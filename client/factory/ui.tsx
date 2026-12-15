@@ -138,6 +138,7 @@ export function useFactoryToast() {
 
 export function useOpenAgent(
   workspaceId: string, navigation: PluginSurfaceProps["navigation"], serverId?: string, overview = false,
+  workspaceArchived = false,
 ) {
   const layout = useWorkspaceLayout(workspaceId);
   const toast = useToast();
@@ -145,9 +146,9 @@ export function useOpenAgent(
     try {
       navigateFactoryAgent({ workspaceId, agentId, serverId }, navigation, () => {
         layout.open({ panelId: "paseo/agent", params: { agentId } }, { placement: { type: "beside" } });
-      }, overview);
+      }, overview, workspaceArchived);
     } catch {
-      toast.error("无法打开岗位对话");
+      toast.error(workspaceArchived ? "原工作区已归档，无法打开该岗位对话" : "无法打开岗位对话");
     }
   };
 }

@@ -1,12 +1,27 @@
-import { useWorkspaceLayout, type PluginScreenProps, type PluginSidebarItemProps } from "@getpaseo/plugin/client";
+import {
+  useHosts, useRpc, useWorkspaceLayout, useWorkspaces,
+  type PluginScreenProps, type PluginSidebarItemProps,
+} from "@getpaseo/plugin/client";
 import { ScrollView, SidebarRow, useToast } from "@getpaseo/plugin/client/ui";
-import { useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { View } from "react-native";
-import { FACTORY_ROLE_LABELS, FACTORY_SCREEN_ID, type FactoryRun } from "../../shared/factory";
-import { FactoryButton, FactoryCard, factoryStyles, FactoryTag, FactoryText, FactoryErrorBoundary, FactoryNotices, factoryReadOnly } from "./ui";
-import { needsUserAttention, stageTitle, runTitle, isActiveRun, newestRunsFirst, runStatusPresentation } from "./model";
-import { FactoryGateCard, FactoryPermissionCard } from "./panel";
+import { factoryDeleteRunsRpc, FACTORY_SCREEN_ID, type FactoryOverviewSnapshot, type FactoryRun } from "../../shared/factory";
+import {
+  FactoryButton, FactoryCard, FactoryNotices,
+  factoryReadOnly, factoryStyles, FactoryTag, FactoryText,
+} from "./ui";
+import { isRunWorkspaceArchived, needsUserAttention } from "./model";
+import {
+  DEFAULT_OVERVIEW_FILTER, deletableRunIds, filterAndSortOverviewRuns, groupOverviewRuns,
+  summarizeOverviewCounts, toggleSelectedRunId, type OverviewFilterState,
+} from "./overview-model";
+import { FactoryOverviewSection } from "./overview-row";
+import { FactoryOverviewToolbar } from "./overview-toolbar";
+import { FactoryRunRecordDetail } from "./panel";
 import { openFactoryPanel, useFactoryFeed, useFactorySnapshot } from "./store";
+
+const INITIAL_GROUP_LIMIT = 10;
+const isLiveWorkspace = (item: { readonly archivingAt: string | null }) => !item.archivingAt;
 
 export function FactorySidebarItem({ theme, currentScreen, openScreen }: PluginSidebarItemProps) {
   const snapshot = useFactorySnapshot();
@@ -16,77 +31,196 @@ export function FactorySidebarItem({ theme, currentScreen, openScreen }: PluginS
     trailing={gates > 0 ? <FactoryTag theme={theme} label={String(gates)} icon="ShieldCheck" tone="warning" /> : null} />;
 }
 
-function OverviewRun({ theme, layout, host, navigation, run, readOnly }: PluginScreenProps & { run: FactoryRun; readOnly: boolean }) {
-  const [openGate, setOpenGate] = useState<string | null>(null);
+function useOpenWorkspaceBoard(run: FactoryRun, serverId: string, navigation: PluginScreenProps["navigation"]) {
   const workspaceLayout = useWorkspaceLayout(run.workspaceId);
   const toast = useToast();
-  const gate = run.pendingGate;
-  const [label, tone] = runStatusPresentation(run);
-  const expanded = gate !== null && openGate === gate.id;
-
-  function openWorkspace() {
+  return () => {
     try {
       openFactoryPanel(workspaceLayout, run.id);
     } catch {
       toast.show("看板暂时不可用，请从工作区重试", { variant: "warning" });
     }
-    navigation?.openWorkspace({ workspaceId: run.workspaceId, serverId: host.id });
-  }
+    navigation?.openWorkspace({ workspaceId: run.workspaceId, serverId });
+  };
+}
 
+function OverviewRunDetail({
+  props, run, snapshot, readOnly, workspaceArchived, onBack,
+}: {
+  props: PluginScreenProps;
+  run: FactoryRun;
+  snapshot: FactoryOverviewSnapshot;
+  readOnly: boolean;
+  workspaceArchived: boolean;
+  onBack(): void;
+}) {
+  const { theme, host, navigation } = props;
+  const openWorkspace = useOpenWorkspaceBoard(run, host.id, navigation);
   return (
-    <FactoryCard theme={theme} compact={layout.compact} tone={needsUserAttention(run) ? tone : undefined}>
+    <View style={factoryStyles.stack}>
       <View style={factoryStyles.row}>
-        <FactoryTag theme={theme} label={label} tone={tone} />
-        <FactoryText theme={theme} kind="title">{runTitle(run)}</FactoryText>
+        <FactoryButton theme={theme} icon="ArrowLeft" label="返回总览" onPress={onBack} />
+        {!workspaceArchived && <FactoryButton theme={theme} icon="FolderOpen" label="打开工作区看板" onPress={openWorkspace} />}
+        {workspaceArchived && <FactoryTag theme={theme} icon="Archive" label="工作区已归档 · 只读记录视图" tone="muted" />}
       </View>
-      <FactoryText theme={theme} kind="small" tone="muted">{[run.projectName, run.workspaceName].filter(Boolean).join(" / ")}</FactoryText>
-      <FactoryText theme={theme}>
-        {stageTitle(run, run.currentStageId)} · {FACTORY_ROLE_LABELS[run.currentRole]}{run.reworkCount > 0 ? ` · 返工 ${run.reworkCount} / ${run.maxAutoRework}` : ""}
-      </FactoryText>
-      <FactoryText theme={theme} kind="small" tone="muted">更新于 {new Date(run.updatedAt).toLocaleString()}</FactoryText>
-      <View style={factoryStyles.row}>
-        <FactoryButton theme={theme} icon="FolderOpen" label="打开看板" onPress={openWorkspace} />
-        {gate && <FactoryButton theme={theme} icon="ShieldCheck" label={expanded ? "收起审批" : gate.title}
-          onPress={() => setOpenGate(expanded ? null : gate.id)} />}
-      </View>
-      {run.pendingPermission && <FactoryErrorBoundary key={run.pendingPermission.permissionId} label="待授权" theme={theme}>
-        <FactoryPermissionCard overview host={host} theme={theme} layout={layout} navigation={navigation} run={run} readOnly={readOnly} />
-      </FactoryErrorBoundary>}
-      {expanded && gate && <FactoryErrorBoundary key={gate.id} label="待确认" theme={theme}>
-        <FactoryGateCard theme={theme} layout={layout} run={run} readOnly={readOnly} />
-      </FactoryErrorBoundary>}
-    </FactoryCard>
+      <FactoryRunRecordDetail props={props} run={run} snapshot={snapshot} readOnly={readOnly} overview workspaceArchived={workspaceArchived} />
+    </View>
   );
 }
 
 export function FactoryOverviewScreen(props: PluginScreenProps) {
-  const { theme, layout } = props;
+  const { theme, layout, host } = props;
   const feed = useFactoryFeed();
   const { snapshot } = feed;
-  const runs = [...(snapshot?.runs ?? [])].sort(newestRunsFirst);
-  const sections = [
-    { title: "待我处理（授权 / 确认 / 阻塞）", runs: runs.filter(needsUserAttention) },
-    { title: "进行中", runs: runs.filter(run => !needsUserAttention(run) && isActiveRun(run)) },
-    { title: "历史流水线", runs: runs.filter(run => !needsUserAttention(run) && !isActiveRun(run)) },
-  ];
+  const hosts = useHosts();
+  const hostOnline = hosts.some(item => item.serverId === host.id && item.status === "online") ||
+    feed.connectionState === "connected";
+  const workspaceQuery = useMemo(() => ({ hosts: [host.id], where: isLiveWorkspace }), [host.id]);
+  const liveWorkspaces = useWorkspaces(workspaceQuery);
+  const activeWorkspaceIds = useMemo(() => new Set(liveWorkspaces.map(item => item.id)), [liveWorkspaces]);
+  const paramRunId = props.params.runId?.trim() || null;
+  const [trackedParam, setTrackedParam] = useState<string | null>(paramRunId);
+  const [selectedRunId, setSelectedRunId] = useState<string | null>(paramRunId);
+  if (trackedParam !== paramRunId) {
+    setTrackedParam(paramRunId);
+    setSelectedRunId(paramRunId);
+  }
+  const [filter, setFilter] = useState<OverviewFilterState>(DEFAULT_OVERVIEW_FILTER);
+  const [managing, setManaging] = useState(false);
+  const [selectedRunIds, setSelectedRunIds] = useState<string[]>([]);
+  const [deleting, setDeleting] = useState(false);
+  const deletingRef = useRef(false);
+  const [collapsedOverrides, setCollapsedOverrides] = useState<Record<string, boolean>>({});
+  const [groupLimits, setGroupLimits] = useState<Record<string, number>>({});
+  const requestDelete = useRpc(factoryDeleteRunsRpc);
+  const toast = useToast();
+  const runs = snapshot?.runs ?? [];
+  const selectedRun = selectedRunId ? runs.find(run => run.id === selectedRunId) ?? null : null;
+  const readOnly = factoryReadOnly(feed);
+  const counts = summarizeOverviewCounts(runs, activeWorkspaceIds, hostOnline);
+  const filteredRuns = filterAndSortOverviewRuns(runs, filter, activeWorkspaceIds, hostOnline);
+  const groups = groupOverviewRuns(filteredRuns, filter.groupBy);
+  const deletableIds = new Set(deletableRunIds(filteredRuns));
+  const selectedIds = new Set(selectedRunIds.filter(id => deletableIds.has(id)));
+  if (selectedIds.size !== selectedRunIds.length) setSelectedRunIds([...selectedIds]);
+
+  function openRun(runId: string | null) {
+    setSelectedRunId(runId);
+    feed.openOverview(runId ?? undefined);
+  }
+
+  function resetFilter() {
+    setFilter(DEFAULT_OVERVIEW_FILTER);
+  }
+
+  function toggleSelect(runId: string) {
+    if (!managing || readOnly || deletingRef.current || !deletableIds.has(runId)) return;
+    setSelectedRunIds(ids => toggleSelectedRunId(ids, runId));
+  }
+
+  async function deleteRuns(runIds: string[]) {
+    if (readOnly || deletingRef.current || !runIds.length || !runIds.every(id => deletableIds.has(id))) return;
+    deletingRef.current = true;
+    setDeleting(true);
+    try {
+      const result = await requestDelete({ runIds });
+      feed.removeRuns(result.deletedIds);
+      const deleted = new Set(result.deletedIds);
+      setSelectedRunIds(ids => ids.filter(id => !deleted.has(id)));
+      const skipped = result.skippedIds.length;
+      toast.show(`已清理 ${deleted.size} 条历史记录${skipped ? `，跳过 ${skipped} 条` : ""}`, {
+        variant: skipped ? "warning" : "success",
+      });
+    } catch (error) {
+      toast.error(error instanceof Error ? `清理历史记录失败：${error.message}` : "清理历史记录失败");
+      void feed.refreshFactoryFeed();
+    } finally {
+      deletingRef.current = false;
+      setDeleting(false);
+    }
+  }
 
   return (
     <ScrollView style={{ flex: 1, backgroundColor: theme.colors.surface0 }} contentContainerStyle={{
-      padding: layout.compact ? 12 : 24, width: "100%", maxWidth: 1000, alignSelf: "center", gap: 20,
+      padding: layout.compact ? 12 : 20, width: "100%", maxWidth: 1280, alignSelf: "center", gap: 20,
     }}>
       <FactoryNotices theme={theme} feed={feed} />
-      {snapshot && runs.length === 0 && <FactoryText theme={theme} tone="muted">
-        暂无流水线。在工作区中打开「软件工厂」开始任务。
-      </FactoryText>}
-      {sections.filter(section => section.runs.length > 0).map(section => (
-        <View key={section.title} style={factoryStyles.stack}>
-          <View style={factoryStyles.row}>
-            <FactoryText theme={theme} kind="title">{section.title}</FactoryText>
-            <FactoryTag theme={theme} label={String(section.runs.length)} tone="muted" />
-          </View>
-          {section.runs.map(run => <OverviewRun key={run.id} {...props} run={run} readOnly={factoryReadOnly(feed)} />)}
-        </View>
-      ))}
+      {snapshot && selectedRunId ? (
+        selectedRun ? (
+          <OverviewRunDetail
+            key={selectedRun.id}
+            props={props}
+            run={selectedRun}
+            snapshot={snapshot}
+            readOnly={readOnly}
+            workspaceArchived={isRunWorkspaceArchived(selectedRun.workspaceId, activeWorkspaceIds, hostOnline)}
+            onBack={() => openRun(null)}
+          />
+        ) : (
+          <FactoryCard theme={theme} compact={layout.compact} tone="warning">
+            <FactoryText theme={theme} tone="warning">未找到对应的流水线记录（可能已被历史保留上限清理）。</FactoryText>
+            <FactoryButton theme={theme} icon="ArrowLeft" label="返回总览" onPress={() => openRun(null)} />
+          </FactoryCard>
+        )
+      ) : (
+        <>
+          {snapshot && runs.length === 0 && <FactoryText theme={theme} tone="muted">
+            暂无流水线。在工作区中打开「软件工厂」开始任务。
+          </FactoryText>}
+          {runs.length > 0 && <FactoryOverviewToolbar
+            theme={theme}
+            layout={layout}
+            counts={counts}
+            filter={filter}
+            filteredCount={filteredRuns.length}
+            deletableFilteredCount={deletableIds.size}
+            managing={managing}
+            selectedCount={selectedIds.size}
+            deleting={deleting}
+            readOnly={readOnly}
+            onChangeFilter={patch => setFilter(current => ({ ...current, ...patch }))}
+            onResetFilter={resetFilter}
+            onToggleManaging={() => {
+              setManaging(value => !value);
+              setSelectedRunIds([]);
+            }}
+            onSelectAllDeletable={() => setSelectedRunIds([...deletableIds])}
+            onClearSelection={() => setSelectedRunIds([])}
+            onDeleteSelected={() => void deleteRuns([...selectedIds])}
+          />}
+          {runs.length > 0 && filteredRuns.length === 0 && (
+            <FactoryCard theme={theme} compact={layout.compact}>
+              <FactoryText theme={theme} kind="title">没有匹配的流水线记录</FactoryText>
+              <FactoryButton theme={theme} label="重置筛选" onPress={resetFilter} />
+            </FactoryCard>
+          )}
+          {groups.map(group => {
+            const key = `${filter.groupBy}:${group.key}`;
+            return <FactoryOverviewSection
+              key={key}
+              screenProps={props}
+              group={group}
+              activeWorkspaceIds={activeWorkspaceIds}
+              hostOnline={hostOnline}
+              density={filter.density}
+              readOnly={readOnly || deleting}
+              managing={managing}
+              selectedIds={selectedIds}
+              collapsed={collapsedOverrides[key] ?? group.defaultCollapsed}
+              visibleLimit={groupLimits[key] ?? INITIAL_GROUP_LIMIT}
+              onToggleCollapse={() => setCollapsedOverrides(current => ({
+                ...current, [key]: !(current[key] ?? group.defaultCollapsed),
+              }))}
+              onShowMore={() => setGroupLimits(current => ({
+                ...current, [key]: (current[key] ?? INITIAL_GROUP_LIMIT) + 20,
+              }))}
+              onInspect={run => openRun(run.id)}
+              onToggleSelect={toggleSelect}
+              onDeleteRun={runId => deleteRuns([runId])}
+            />;
+          })}
+        </>
+      )}
     </ScrollView>
   );
 }
