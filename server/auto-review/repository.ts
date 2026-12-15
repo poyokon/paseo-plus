@@ -123,7 +123,7 @@ function inside(root: string, path: string) {
 }
 
 async function relatedReadRoot(root: string, target: string, signal: AbortSignal) {
-  if (sensitive(target, false) || !/\.(?:[cm]?[jt]sx?|py|rs|go|java|vue|css|html|md)$/i.test(target)) return;
+  if (sensitive(target, false)) return;
   const repo = await verifiedGit(root, signal);
   if (!repo) return;
   const common = await repo.git("rev-parse", "--path-format=absolute", "--git-common-dir");
@@ -149,10 +149,8 @@ async function relatedReadRoot(root: string, target: string, signal: AbortSignal
   if (declared) return join(parent, sibling);
 }
 
-const TEMP_READ_EXTENSION = /\.(?:[cm]?[jt]sx?|py|rs|go|java|swift|kt|rb|php|sh|sql|vue|svelte|css|scss|html|md|txt|log|out|err|json|jsonl|xml|csv|tsv|yaml|yml|toml|diff|patch|ini|cfg)$/i;
-
 async function tempReadRoot(root: string, path: string, target: string) {
-  if (!isAbsolute(path) || sensitive(target, false) || !TEMP_READ_EXTENSION.test(target)) return;
+  if (!isAbsolute(path) || sensitive(target, false)) return;
   const resolved = process.platform === "darwin" && /^\/(?:tmp|var)(?:\/|$)/.test(target) ? "/private" + target : target;
   if (inside(dirname(root), resolved)) return;
   const candidates = new Set<string>([tmpdir()]);
