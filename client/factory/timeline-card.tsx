@@ -1,19 +1,21 @@
 import { useHosts, useWorkspace, useWorkspaceLayout, type PluginTimelineItemProps } from "@getpaseo/plugin/client";
 import { useToast } from "@getpaseo/plugin/client/ui";
+import { useState } from "react";
 import { View } from "react-native";
 import { FACTORY_ROLE_LABELS, FACTORY_STAGE_META, type FactoryTimelineData } from "../../shared/factory";
-import { FactoryButton, FactoryCard, factoryStyles, FactoryTag, FactoryText } from "./ui";
-import { isWorkspaceArchived, runStatusPresentation, stageTitle } from "./model";
+import { FactoryButton, FactoryCard, FactoryGhostButton, factoryStyles, FactoryTag, FactoryText } from "./ui";
+import { IMPERIAL_COPY, isWorkspaceArchived, needsUserAttention, runStatusPresentation, stageTitle } from "./model";
 import { openFactoryPanel, useFactoryFeed } from "./store";
 
 const isLiveWorkspace = (item: { readonly archivingAt: string | null }) => !item.archivingAt;
 
-export function FactoryTimelineCard({ item, theme, layout, host }: PluginTimelineItemProps<FactoryTimelineData>) {
+export function FactoryTimelineCard({ item, theme, host }: PluginTimelineItemProps<FactoryTimelineData>) {
   const data = item.data;
   const workspaceLayout = useWorkspaceLayout(data.workspaceId);
   const toast = useToast();
   const feed = useFactoryFeed();
   const hosts = useHosts();
+  const [showSummary, setShowSummary] = useState(false);
   const liveWorkspace = useWorkspace(data.workspaceId, isLiveWorkspace);
   const hostOnline = hosts.some(entry => entry.serverId === host.id && entry.status === "online") ||
     feed.connectionState === "connected";
@@ -21,6 +23,17 @@ export function FactoryTimelineCard({ item, theme, layout, host }: PluginTimelin
   const run = feed.snapshot?.runs.find(entry => entry.id === data.runId && entry.workspaceId === data.workspaceId);
   const stage = run ? stageTitle(run, data.currentStageId) : FACTORY_STAGE_META[data.currentStageId].title;
   const [label, tone] = runStatusPresentation(data);
+  const attention = needsUserAttention(data);
+  const summary = data.summary?.trim() || "";
+  const urgentLabel = data.pendingPermission
+    ? `${FACTORY_ROLE_LABELS[data.pendingPermission.role]}待授权：${data.pendingPermission.title}`
+    : data.pendingGateTitle ?? null;
+  const metaParts = [
+    stage,
+    FACTORY_ROLE_LABELS[data.currentRole],
+    data.reworkCount > 0 ? `返工 ${data.reworkCount}/${data.maxAutoRework}` : null,
+    urgentLabel,
+  ].filter(Boolean).join(" · ");
 
   function openRecord() {
     if (archived) {
@@ -39,23 +52,41 @@ export function FactoryTimelineCard({ item, theme, layout, host }: PluginTimelin
   }
 
   return (
-    <FactoryCard theme={theme} compact={layout.compact} tone={tone === "danger" || tone === "warning" ? tone : undefined}>
-      <View style={factoryStyles.row}>
-        <FactoryTag theme={theme} icon="Factory" label={label} tone={tone} />
-        {archived && <FactoryTag theme={theme} icon="Archive" label="工作区已归档" tone="muted" />}
-        <FactoryText theme={theme}>{data.title}</FactoryText>
+    <FactoryCard theme={theme} compact tone={tone === "danger" || tone === "warning" ? tone : undefined}>
+      <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+        <View style={{ flex: 1, minWidth: 0, flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
+          <FactoryTag theme={theme} icon="Factory" label={label} tone={tone} />
+          {archived && <FactoryTag theme={theme} icon="Archive" label="已归档" tone="muted" />}
+          <FactoryText theme={theme} lines={1}>{data.title}</FactoryText>
+        </View>
+        <FactoryButton
+          theme={theme}
+          size="sm"
+          variant={attention ? "primary" : undefined}
+          icon={attention ? "ShieldCheck" : archived ? "FileText" : "Factory"}
+          label={attention ? IMPERIAL_COPY.ctaReview : IMPERIAL_COPY.ctaBoard}
+          onPress={openRecord}
+        />
       </View>
-      <FactoryText theme={theme} kind="small" tone="muted">
-        {stage} · {FACTORY_ROLE_LABELS[data.currentRole]}
-        {data.reworkCount > 0 ? ` · 返工 ${data.reworkCount} / ${data.maxAutoRework}` : ""}
-      </FactoryText>
-      {data.summary && <FactoryText theme={theme} lines={layout.compact ? 3 : 4}>{data.summary}</FactoryText>}
-      {data.pendingPermission && <FactoryTag theme={theme} icon="ShieldCheck" tone="warning"
-        label={`${FACTORY_ROLE_LABELS[data.pendingPermission.role]}待授权 · ${data.pendingPermission.title}`} />}
-      {data.pendingGateTitle && <FactoryTag theme={theme} label={data.pendingGateTitle} tone="warning" icon="ShieldCheck" />}
-      <View style={factoryStyles.row}>
-        <FactoryButton theme={theme} icon={archived ? "FileText" : "Factory"} label={archived ? "查看工厂记录" : "打开工厂看板"} onPress={openRecord} />
+      <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+        <View style={{ flex: 1, minWidth: 0 }}>
+          <FactoryText theme={theme} kind="small" tone="muted" lines={1}>{metaParts}</FactoryText>
+        </View>
+        {summary ? (
+          <FactoryGhostButton
+            theme={theme}
+            label={showSummary ? "收起摘要" : "展开摘要"}
+            icon={showSummary ? "ChevronUp" : "ChevronDown"}
+            active={showSummary}
+            onPress={() => setShowSummary(!showSummary)}
+          />
+        ) : null}
       </View>
+      {showSummary && summary ? (
+        <View style={factoryStyles.stack}>
+          <FactoryText theme={theme} kind="small" selectable>{summary}</FactoryText>
+        </View>
+      ) : null}
     </FactoryCard>
   );
 }

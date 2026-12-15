@@ -14,13 +14,15 @@ import {
 import { FactoryFlowchart } from "./flowchart";
 import { extractGateChoices, formatGateChoiceNote, type GateChoice } from "./format";
 import {
-  FactoryButton, FactoryCard, FactoryErrorBoundary, FactoryFormattedText, FactoryLink, FactoryNotices, factoryReadOnly, factoryStyles,
-  FactoryTag, FactoryText, useFactoryToast, useOpenAgent, type FactoryTheme,
+  FactoryButton, FactoryCard, FactoryErrorBoundary, FactoryFactPill, FactoryFormattedText, FactoryGhostButton,
+  FactoryLink, FactoryNotices, FactoryProgressBar, factoryReadOnly, factoryStyles, FactoryTag, FactoryText,
+  useFactoryToast, useOpenAgent, type FactoryTheme,
 } from "./ui";
 import {
-  controlActionKinds, formatElapsed, gateActionKinds, gateDecision, gateKindLabel, historyEventLabel, isActiveRun,
-  isRunWorkspaceArchived, localCheckHint, partitionProjectRuns, permissionDisabled, pickWorkspaceRun,
-  runStatusPresentation, runTitle, stageStatusPresentation, stageTitle,
+  buildDecisionBrief, controlActionKinds, formatElapsed, gateActionKinds, gateDecision, gateKindLabel,
+  historyEventLabel, IMPERIAL_COPY, isActiveRun, isRunWorkspaceArchived, localCheckHint, needsUserAttention,
+  partitionProjectRuns, permissionDisabled, pickWorkspaceRun, runProgressFraction, runStatusPresentation, runTitle,
+  stageStatusPresentation, stageTitle,
 } from "./model";
 import { FactoryRoster } from "./roster";
 import { factoryPanelRunId, useFactoryClock, useFactoryDraft, useFactoryFeed } from "./store";
@@ -39,10 +41,12 @@ function inputStyle(theme: FactoryTheme) {
 type Operation = {
   action: string;
   label: string;
+  hint?: string;
   progress: string;
   success: string;
   icon?: string;
   variant?: "primary" | "danger";
+  size?: "default" | "sm";
   confirm?: string;
 };
 
@@ -75,25 +79,33 @@ function useFactoryAction() {
 }
 
 const terminate = {
-  action: "cancel", label: "终止流水线", icon: "XCircle", variant: "danger",
-  progress: "正在终止…", success: "流水线已终止",
-  confirm: "终止后无法恢复这条流水线，已执行的操作不会撤销。",
+  action: "cancel", label: IMPERIAL_COPY.cancel, icon: "XCircle", variant: "danger",
+  progress: "正在撤案…", success: "已撤案终止",
+  confirm: "撤案终止后无法恢复这条流水线，已执行的操作不会撤销。",
 } as const;
 const retryWarning = "将重新执行当前阶段，可能重复写入或触发外部操作。请先核对上次执行结果。";
 
-function ActionBar<A extends string>({ theme, operations, disabled, onAction, pendingAction }: {
+function ActionBar<A extends string>({ theme, operations, disabled, onAction, pendingAction, confirming, onConfirming }: {
   theme: FactoryTheme;
   operations: (Operation & { action: A })[];
   disabled: boolean;
   onAction(action: A, success: string): void;
   pendingAction: string | null;
+  confirming?: A | null;
+  onConfirming?: (action: A | null) => void;
 }) {
-  const [confirming, setConfirming] = useState<A | null>(null);
-  const selected = operations.find(item => item.action === confirming);
+  const [localConfirming, setLocalConfirming] = useState<A | null>(null);
+  const controlled = onConfirming !== undefined;
+  const activeConfirming = controlled ? (confirming ?? null) : localConfirming;
+  const setConfirming = controlled ? onConfirming : setLocalConfirming;
+  const selected = operations.find(item => item.action === activeConfirming);
+  const anyConfirming = activeConfirming !== null;
+  if (!operations.length) return null;
   return <View style={factoryStyles.stack}>
     <View style={factoryStyles.row}>
       {operations.map(item => <FactoryButton key={item.action} theme={theme} icon={item.icon} variant={item.variant}
-        disabled={disabled || Boolean(selected)} label={pendingAction === item.action ? item.progress : item.label}
+        hint={item.hint} size={item.size}
+        disabled={disabled || anyConfirming} label={pendingAction === item.action ? item.progress : item.label}
         onPress={() => item.confirm ? setConfirming(item.action) : onAction(item.action, item.success)} />)}
     </View>
     {selected?.confirm && <FactoryCard theme={theme} tone="danger" compact>
@@ -142,27 +154,31 @@ function FactoryStartForm({ theme, layout, workspaceId, settings, tester, blocke
     <TextInput accessibilityLabel="任务需求" value={requirement} onChangeText={value => update({ requirement: value })}
       placeholder="写下目标、范围和验收要求" placeholderTextColor={theme.colors.foregroundMuted}
       multiline editable={!disabled} style={[inputStyle(theme), { minHeight: 116, textAlignVertical: "top" }]} />
-    <FactoryText theme={theme}>执行方式速选</FactoryText>
     <View style={factoryStyles.row}>
-      {FACTORY_TEMPLATES.map(template => <FactoryButton key={template.id} theme={theme}
+      {FACTORY_TEMPLATES.map(template => <FactoryButton key={template.id} theme={theme} size="sm"
         label={template.label} selected={template.id === templateId} disabled={disabled}
         onPress={() => update({ templateId: template.id })} />)}
     </View>
-    <FactoryText theme={theme} kind="small" tone="muted">
+    <FactoryText theme={theme} kind="small" tone="muted" lines={1}>
       {FACTORY_GATE_POLICY_LABELS[gatePolicy]} · {FACTORY_TEMPLATES.find(template => template.id === templateId)?.description}
     </FactoryText>
-    {gatePolicy === "strict-gates" && <SettingsSwitch label="授权审核本地 Git 检查与项目测试"
-      hint={reviewStageActions && reviewLocalChecks ? "本轮按阶段审核，范围见下方说明。" : localCheckHint(tester) + "限单条命令 " + FACTORY_LOCAL_CHECKS.join("、") + "。"}
-      value={reviewLocalChecks} disabled={disabled} onValueChange={value => {
-        if (!value) setReviewStageActions(false);
-        update({ reviewLocalChecks: value });
-      }} />}
-    {gatePolicy === "strict-gates" && reviewLocalChecks && <SettingsSwitch label="扩展为按阶段审核"
-      hint="仅用于可信项目。允许 Gemini 在 Plan 等模式下按阶段审核复合命令、文件和工具操作，包括实现阶段的编辑与依赖安装。发布和合并仍需人工门禁。"
-      value={reviewStageActions} disabled={disabled} onValueChange={setReviewStageActions} />}
-    <FactoryButton theme={theme} label={advanced ? "收起高级选项" : "高级选项"} icon={advanced ? "ChevronUp" : "ChevronDown"}
-      onPress={() => setAdvanced(!advanced)} />
-    {advanced && <>
+    {invalid && <FactoryText theme={theme} tone="danger">请在高级选项中填写有效的正整数 Issue 编号。</FactoryText>}
+    <View style={factoryStyles.row}>
+      <FactoryButton theme={theme} label={pendingAction === "start" ? "正在启动…" : "启动流水线"} icon="Play" variant="primary"
+        disabled={disabled || !requirement.trim() || invalid} onPress={startRun} />
+      <FactoryGhostButton theme={theme} label={advanced ? "收起高级选项" : "高级选项"}
+        icon={advanced ? "ChevronUp" : "ChevronDown"} active={advanced} onPress={() => setAdvanced(!advanced)} />
+    </View>
+    {advanced && <View style={factoryStyles.stack}>
+      {gatePolicy === "strict-gates" && <SettingsSwitch label="授权审核本地 Git 检查与项目测试"
+        hint={reviewStageActions && reviewLocalChecks ? "本轮按阶段审核，范围见下方说明。" : localCheckHint(tester) + "限单条命令 " + FACTORY_LOCAL_CHECKS.join("、") + "。"}
+        value={reviewLocalChecks} disabled={disabled} onValueChange={value => {
+          if (!value) setReviewStageActions(false);
+          update({ reviewLocalChecks: value });
+        }} />}
+      {gatePolicy === "strict-gates" && reviewLocalChecks && <SettingsSwitch label="扩展为按阶段审核"
+        hint="仅用于可信项目。允许 Gemini 在 Plan 等模式下按阶段审核复合命令、文件和工具操作，包括实现阶段的编辑与依赖安装。发布和合并仍需人工门禁。"
+        value={reviewStageActions} disabled={disabled} onValueChange={setReviewStageActions} />}
       <FactoryText theme={theme}>工厂名称</FactoryText>
       <TextInput accessibilityLabel="工厂名称" value={factoryName} onChangeText={value => update({ factoryName: value })}
         maxLength={48} placeholder="留空使用工作区名和任务编号" placeholderTextColor={theme.colors.foregroundMuted}
@@ -172,7 +188,7 @@ function FactoryStartForm({ theme, layout, workspaceId, settings, tester, blocke
         editable={!disabled} style={inputStyle(theme)} />
       <FactoryText theme={theme}>确认策略</FactoryText>
       <View style={factoryStyles.row}>
-        {FACTORY_GATE_POLICIES.map(policy => <FactoryButton key={policy} theme={theme}
+        {FACTORY_GATE_POLICIES.map(policy => <FactoryButton key={policy} theme={theme} size="sm"
           label={FACTORY_GATE_POLICY_LABELS[policy]} selected={policy === gatePolicy} disabled={disabled}
           onPress={() => update({ gatePolicy: policy })} />)}
       </View>
@@ -183,10 +199,7 @@ function FactoryStartForm({ theme, layout, workspaceId, settings, tester, blocke
       {!issueNumber && <SettingsSwitch label="需求分析后自动创建 Issue"
         hint={settings.confirmPublicRepoIssue ? "公开仓库或可见性未知时先确认。" : "将向代码托管平台发送任务信息。"}
         value={createIssue} disabled={disabled} onValueChange={value => update({ createIssue: value })} />}
-    </>}
-    {invalid && <FactoryText theme={theme} tone="danger">请在高级选项中填写有效的正整数 Issue 编号。</FactoryText>}
-    <FactoryButton theme={theme} label={pendingAction === "start" ? "正在启动…" : "启动流水线"} icon="Play" variant="primary"
-      disabled={disabled || !requirement.trim() || invalid} onPress={startRun} />
+    </View>}
   </FactoryCard>;
 }
 
@@ -202,27 +215,48 @@ export function FactoryPermissionCard({
   const respond = useRpc(factoryRespondPermissionRpc);
   const openAgent = useOpenAgent(run.workspaceId, navigation, host.id, overview, workspaceArchived);
   const { pendingAction, submit } = useFactoryAction();
+  const [showDetails, setShowDetails] = useState(false);
   if (!permission) return null;
   const { agentId, permissionId } = permission;
+  const brief = buildDecisionBrief(run, workspaceArchived);
   const options: (Operation & { action: "allow" | "deny" })[] = [
-    { action: "allow", label: "允许执行", variant: "primary", icon: "CheckCircle2", progress: "正在允许…", success: "已授权执行" },
-    { action: "deny", label: "拒绝", variant: "danger", icon: "XCircle", progress: "正在拒绝…", success: "已拒绝授权",
-      confirm: "拒绝后本次工具调用不会执行，当前岗位可能无法继续任务。" },
+    { action: "allow", label: IMPERIAL_COPY.allow, variant: "primary", icon: "CheckCircle2", progress: "正在准行…", success: "已准行授权" },
+    {
+      action: "deny", label: IMPERIAL_COPY.deny, variant: "danger", icon: "XCircle", progress: "正在驳回…", success: "已驳回授权",
+      confirm: "驳回后本次工具调用不会执行，当前岗位可能无法继续任务。",
+    },
   ];
   return <FactoryCard theme={theme} tone="warning" compact={layout.compact}>
     <View style={factoryStyles.row}>
       <FactoryTag theme={theme} label={`${FACTORY_ROLE_LABELS[permission.role]}待授权`} icon="ShieldCheck" tone="warning" />
       {workspaceArchived && <FactoryTag theme={theme} label="工作区已归档" icon="Archive" tone="muted" />}
     </View>
-    <FactoryText theme={theme} kind="title">{permission.title}</FactoryText>
-    <FactoryText theme={theme} selectable>{permission.name}{permission.description ? ` · ${permission.description}` : ""}</FactoryText>
+    <FactoryText theme={theme} kind="title">{brief.headline}</FactoryText>
+    {brief.facts.length > 0 && <View style={factoryStyles.row}>
+      {brief.facts.map((fact, index) => (
+        <FactoryFactPill key={`${fact.label}:${index}`} theme={theme} label={fact.label} tone={fact.tone} />
+      ))}
+    </View>}
+    {brief.summary ? <FactoryText theme={theme} lines={2}>{brief.summary}</FactoryText> : null}
     {workspaceArchived && <FactoryText theme={theme} kind="small" tone="warning">原工作区已归档，无法继续响应该授权请求。</FactoryText>}
-    {(!(overview || workspaceArchived) || navigation) && <FactoryButton theme={theme} icon="MessageSquare" label="打开岗位对话"
-      onPress={() => openAgent(agentId)} />}
     <ActionBar key={run.revision + ":" + readOnly + ":" + workspaceArchived} theme={theme} operations={options} pendingAction={pendingAction}
       disabled={permissionDisabled(run, Boolean(readOnly), Boolean(pendingAction), workspaceArchived)}
       onAction={(behavior, success) => void submit(behavior, success,
         () => respond({ runId: run.id, agentId, permissionId, behavior }))} />
+    <View style={factoryStyles.row}>
+      <FactoryGhostButton theme={theme}
+        label={showDetails ? IMPERIAL_COPY.detailsOpen : IMPERIAL_COPY.detailsClosed}
+        icon={showDetails ? "ChevronUp" : "ChevronDown"} active={showDetails}
+        onPress={() => setShowDetails(!showDetails)} />
+      {(!(overview || workspaceArchived) || navigation) && (
+        <FactoryGhostButton theme={theme} icon="MessageSquare" label="打开岗位对话"
+          onPress={() => openAgent(agentId)} />
+      )}
+    </View>
+    {showDetails && <View style={factoryStyles.stack}>
+      <FactoryText theme={theme} kind="small" tone="muted" selectable>{permission.name}</FactoryText>
+      {permission.description ? <FactoryFormattedText theme={theme} text={permission.description} boxed /> : null}
+    </View>}
   </FactoryCard>;
 }
 
@@ -236,12 +270,12 @@ function GateChoiceList({ theme, compact, choices, selectedId, disabled, onSelec
 }) {
   if (choices.length < 2) return null;
   return (
-    <View style={{ gap: 8 }}>
+    <View style={{ gap: 6 }}>
       <View style={factoryStyles.row}>
         <FactoryText theme={theme} kind="small" tone="muted">可选方案</FactoryText>
-        <FactoryText theme={theme} kind="small" tone="muted">· 点击可自动填入处理意见</FactoryText>
+        <FactoryText theme={theme} kind="small" tone="muted">· 点击即选定并自动填入朱批</FactoryText>
       </View>
-      <View style={{ gap: 8 }}>
+      <View style={{ gap: 6 }}>
         {choices.map(choice => {
           const active = selectedId === choice.id;
           return (
@@ -256,8 +290,8 @@ function GateChoiceList({ theme, compact, choices, selectedId, disabled, onSelec
                 borderColor: active ? theme.colors.accent : theme.colors.border,
                 borderWidth: active ? 1.5 : 1,
                 borderRadius: 10,
-                padding: compact ? 10 : 12,
-                gap: 6,
+                padding: compact ? 8 : 10,
+                gap: 5,
                 opacity: disabled ? 0.5 : pressed ? 0.82 : 1,
               })}
             >
@@ -269,7 +303,7 @@ function GateChoiceList({ theme, compact, choices, selectedId, disabled, onSelec
                 />
                 <FactoryTag theme={theme} label={choice.label} tone={active ? "info" : "muted"} />
               </View>
-              <FactoryFormattedText theme={theme} text={choice.detail} />
+              <FactoryFormattedText theme={theme} text={choice.detail} kind="small" />
             </Pressable>
           );
         })}
@@ -286,55 +320,105 @@ export function FactoryGateCard({
   const { pendingAction, submit } = useFactoryAction();
   const [note, setNote] = useState("");
   const [selectedChoiceId, setSelectedChoiceId] = useState<string | null>(null);
-  const [showFindings, setShowFindings] = useState(false);
   const [publicNote, setPublicNote] = useState("");
   const [cleanup, setCleanup] = useState(run.cleanupWorktreeOnClose);
+  const [showDetails, setShowDetails] = useState(false);
+  const [showNote, setShowNote] = useState(false);
+  const [showPublicNote, setShowPublicNote] = useState(false);
+  const [showMore, setShowMore] = useState(false);
+  const [confirmState, setConfirmState] = useState<{ key: string; action: FactoryResolveGateInput["action"] } | null>(null);
   if (!gate) return null;
+  const activeGate = gate;
   const disabled = Boolean(pendingAction || readOnly);
   const issue = gate.kind === "issue_confirm";
   const target = gate.issueTarget;
   const retry = gate.kind === "manual_intervention";
   const close = gate.kind === "close";
-  const closeLabel = gate.mergeTarget?.issue === undefined ? "进入人工核对"
-    : gate.mergeTarget.platform === "gitea" ? "确认只读核验收尾" : "批准合并收尾";
-  const tone = issue || retry || close || gate.kind === "release" ? "danger" : "warning";
+  const release = gate.kind === "release";
+  const tone = issue || retry || close || release ? "danger" : "warning";
+  const brief = buildDecisionBrief(run, workspaceArchived);
   const parsed = extractGateChoices(gate.summary);
   const stageFindings = run.stages.find(stage => stage.id === gate.stageId)?.findings ?? [];
   const manualTarget = manualCompleteTarget(run);
   const allowed = new Set(gateActionKinds(gate, workspaceArchived, Boolean(manualTarget)));
-  const options: (Operation & { action: FactoryResolveGateInput["action"] })[] = [];
-  if (allowed.has("approve")) {
-    options.push({
-      action: "approve", variant: "primary", icon: "CheckCircle2",
-      label: close ? closeLabel : issue ? target ? "确认创建 Issue 并继续" : "重新核对建单目标" :
-        retry ? "重试当前阶段" : gate.kind === "rework_escalation" ? "批准再返工一次" : "批准推进",
-      progress: retry ? "正在重试…" : issue ? "正在建单…" : "正在批准…",
-      success: retry ? "已开始重试" : issue ? "Issue 已创建" : "已批准推进",
-      confirm: retry ? retryWarning : close ? mergeConfirmation(gate.mergeTarget) +
-        (cleanup ? "\n收尾完成后将清理工作树和分支。请确认无需保留这些内容。" : "") : undefined,
-    });
-  }
-  if (allowed.has("complete_verified") && manualTarget) {
-    const willCleanup = !workspaceArchived && (close ? cleanup : run.cleanupWorktreeOnClose);
-    options.push({
+
+  const approveOption: (Operation & { action: "approve" }) | null = allowed.has("approve") ? {
+    action: "approve",
+    variant: "primary",
+    icon: retry ? "RotateCcw" : "CheckCircle2",
+    label: release ? IMPERIAL_COPY.approveRelease
+      : issue ? (target ? IMPERIAL_COPY.approveIssue : "重核立案目标")
+      : close ? (gate.mergeTarget?.issue === undefined ? IMPERIAL_COPY.approveCloseUnverified
+        : gate.mergeTarget.platform === "gitea" ? IMPERIAL_COPY.approveCloseGitea : IMPERIAL_COPY.approveClose)
+      : gate.kind === "rework_escalation" ? IMPERIAL_COPY.approveReworkEscalation
+      : gate.kind === "stage_approval" ? IMPERIAL_COPY.approveStage
+      : IMPERIAL_COPY.retryStage,
+    hint: release ? "推送分支并创建 PR，进入评审"
+      : issue ? "外发创建 Issue 并推进"
+      : close ? "核对 PR 并执行收尾"
+      : gate.kind === "rework_escalation" ? "批准额外返工一轮"
+      : gate.kind === "stage_approval" ? "启动下一阶段岗位"
+      : undefined,
+    progress: retry ? "正在重办…" : issue ? "正在立案…" : release ? "正在呈送…" : "正在准奏…",
+    success: retry ? "已开始重办本阶" : issue ? "Issue 已创建" : "已准奏推进",
+    confirm: retry ? retryWarning : close ? mergeConfirmation(gate.mergeTarget) +
+      (!workspaceArchived && cleanup ? "\n收尾完成后将清理工作树和分支。请确认无需保留这些内容。" : "") : undefined,
+  } : null;
+
+  const completeVerifiedOption: (Operation & { action: "complete_verified" }) | null =
+    allowed.has("complete_verified") && manualTarget ? {
       action: "complete_verified",
-      label: "核验合并并完成",
+      label: IMPERIAL_COPY.completeVerified,
       icon: "CheckCircle2",
       variant: workspaceArchived ? "primary" : undefined,
       progress: "正在核验合并…",
-      success: "已核验合并并完成",
+      success: "已核验合并并结案",
       confirm: mergeConfirmation(manualTarget) +
         "\n将向代码托管平台核验该 PR 已按已审提交合并；核验通过后将流水线标记为已完成。" +
-        (willCleanup ? "\n核验完成后将清理工作树和分支。请确认无需保留这些内容。" : ""),
-    });
+        (!workspaceArchived && (close ? cleanup : run.cleanupWorktreeOnClose)
+          ? "\n核验完成后将清理工作树和分支。请确认无需保留这些内容。" : ""),
+    } : null;
+
+  const skipOption: (Operation & { action: "skip" }) | null = allowed.has("skip") ? {
+    action: "skip",
+    label: IMPERIAL_COPY.skipIssue,
+    hint: "不建单，直接进入下阶段",
+    icon: "SkipForward",
+    progress: "正在跳过…",
+    success: "已免立案并续办",
+  } : null;
+
+  const rejectOption: (Operation & { action: "reject_rework" }) | null = allowed.has("reject_rework") ? {
+    action: "reject_rework",
+    label: IMPERIAL_COPY.rejectRework,
+    hint: release ? "退回研发返工修复" : undefined,
+    icon: "RotateCcw",
+    progress: "正在发回…",
+    success: "已发回重议",
+  } : null;
+
+  const constructiveOptions: (Operation & { action: FactoryResolveGateInput["action"] })[] = [];
+  if (retry) {
+    if (completeVerifiedOption) constructiveOptions.push(completeVerifiedOption);
+    if (approveOption) constructiveOptions.push(approveOption);
+    if (rejectOption) constructiveOptions.push(rejectOption);
+  } else {
+    if (approveOption) constructiveOptions.push(approveOption);
+    if (completeVerifiedOption) constructiveOptions.push(completeVerifiedOption);
+    if (skipOption) constructiveOptions.push(skipOption);
+    if (rejectOption) constructiveOptions.push(rejectOption);
   }
-  if (allowed.has("skip")) {
-    options.push({ action: "skip", label: "跳过建单继续", icon: "SkipForward", progress: "正在跳过…", success: "已跳过建单" });
-  }
-  if (allowed.has("reject_rework")) {
-    options.push({ action: "reject_rework", label: "打回返工", icon: "RotateCcw", progress: "正在打回…", success: "已打回返工" });
-  }
-  if (allowed.has("cancel")) options.push(terminate);
+
+  const cancelOnly = allowed.has("cancel") && constructiveOptions.length === 0;
+  const hasSecondaryCancel = allowed.has("cancel") && constructiveOptions.length > 0;
+  const mainOptions: (Operation & { action: FactoryResolveGateInput["action"] })[] =
+    cancelOnly ? [terminate] : constructiveOptions;
+  const actionKey = `${run.revision}:${cleanup}:${readOnly}:${workspaceArchived}`;
+  const confirmingAction = confirmState?.key === actionKey &&
+    (!hasSecondaryCancel || confirmState.action !== "cancel" || showMore)
+    ? confirmState.action : null;
+  const hasDetails = Boolean(close || (issue && target) || (release && run.deliveryReport) ||
+    parsed.lead || parsed.tail || stageFindings.length > 0);
 
   function selectChoice(choice: GateChoice) {
     const preset = formatGateChoiceNote(choice);
@@ -355,36 +439,30 @@ export function FactoryGateCard({
     }
   }
 
+  function submitGate(action: FactoryResolveGateInput["action"], success: string) {
+    void submit(action, success, () => resolve(gateDecision(run.id, activeGate, action, note, publicNote, cleanup)));
+  }
+
   return <FactoryCard theme={theme} tone={tone} compact={layout.compact}>
     <View style={factoryStyles.row}>
       <FactoryTag theme={theme} label={gateKindLabel(gate.kind)} icon={tone === "danger" ? "AlertTriangle" : "ShieldCheck"} tone={tone} />
       {workspaceArchived && <FactoryTag theme={theme} label="工作区已归档" icon="Archive" tone="muted" />}
     </View>
-    <FactoryText theme={theme} kind="title">{gate.title}</FactoryText>
+    <FactoryText theme={theme} kind="title">{brief.headline}</FactoryText>
+    {brief.facts.length > 0 && <View style={factoryStyles.row}>
+      {brief.facts.map((fact, index) => (
+        <FactoryFactPill key={`${fact.label}:${index}`} theme={theme} label={fact.label} tone={fact.tone} />
+      ))}
+    </View>}
+    {brief.summary ? <FactoryText theme={theme} lines={2}>{brief.summary}</FactoryText> : null}
     {workspaceArchived && (
-      <FactoryText theme={theme} tone="warning">
+      <FactoryText theme={theme} kind="small" tone="warning">
         {allowed.has("complete_verified")
-          ? "原工作区已归档，无法继续执行或重试；可核验远端 PR 合并状态并完成收尾，或终止流水线。"
-          : "原工作区已归档，无法继续执行或重试，仅可查看记录或终止流水线。"}
+          ? "原工作区已归档，可核验远端 PR 合并状态结案，或撤案终止。"
+          : "原工作区已归档，无法续办，仅可查阅卷宗或撤案终止。"}
       </FactoryText>
     )}
-    {close && <FactoryText theme={theme} selectable>{mergeConfirmation(gate.mergeTarget)}</FactoryText>}
-    {issue && target ? <>
-      <FactoryText theme={theme} selectable>
-        {target.issuePlatform === "github" ? "GitHub" : "Gitea"} · {target.host}/{target.slug}
-      </FactoryText>
-      <FactoryTag theme={theme} tone={target.repoVisibility === "private" ? "warning" : "danger"}
-        label={{ public: "公开仓库", private: "私有仓库", unknown: "可见性未知" }[target.repoVisibility]} />
-      <FactoryText theme={theme} selectable>拟发标题 · {target.title}</FactoryText>
-      <FactoryText theme={theme} kind="small" tone="muted">正文预览</FactoryText>
-      <FactoryFormattedText theme={theme} text={target.body} boxed />
-      {!workspaceArchived && <>
-        <FactoryText theme={theme} tone="danger">公开追加到 Issue 正文（可选，会外发）</FactoryText>
-        <TextInput accessibilityLabel="公开追加到 Issue 正文" value={publicNote} onChangeText={setPublicNote}
-          multiline editable={!disabled} style={[inputStyle(theme), { minHeight: 58, textAlignVertical: "top" }]} />
-      </>}
-    </> : <View style={factoryStyles.stack}>
-      {parsed.lead && <FactoryFormattedText theme={theme} text={parsed.lead} />}
+    {!issue && parsed.choices.length >= 2 && (
       <GateChoiceList
         theme={theme}
         compact={layout.compact}
@@ -393,27 +471,81 @@ export function FactoryGateCard({
         disabled={disabled}
         onSelect={selectChoice}
       />
-      {parsed.tail && <FactoryFormattedText theme={theme} text={parsed.tail} kind="small" tone="muted" />}
-      {stageFindings.length > 0 && <View style={{ gap: 8 }}>
-        <FactoryButton
-          theme={theme}
-          icon={showFindings ? "ChevronUp" : "ChevronDown"}
-          label={showFindings ? `收起本阶段发现（${stageFindings.length} 项）` : `查看本阶段发现（${stageFindings.length} 项）`}
-          onPress={() => setShowFindings(!showFindings)}
-        />
-        {showFindings && <FactoryFormattedText theme={theme} text={stageFindings.join("\n")} boxed />}
-      </View>}
-    </View>}
-    <FactoryText theme={theme}>{issue ? "内部备注（仅本地留档，不外发）" : "处理意见（可选）"}</FactoryText>
-    <TextInput accessibilityLabel={issue ? "内部备注" : "处理意见"} value={note} onChangeText={updateNote}
-      placeholder={parsed.choices.length >= 2 ? "点击上方方案自动填入，或补充自定义要求" : undefined}
-      placeholderTextColor={theme.colors.foregroundMuted}
-      multiline editable={!disabled} style={[inputStyle(theme), { minHeight: 64, textAlignVertical: "top" }]} />
+    )}
     {gate.allowCleanupToggle && !workspaceArchived && <SettingsSwitch label="合并后清理工作树与分支" value={cleanup}
       disabled={disabled} onValueChange={setCleanup} />}
-    <ActionBar key={run.revision + ":" + cleanup + ":" + readOnly + ":" + workspaceArchived} theme={theme} operations={options} pendingAction={pendingAction} disabled={disabled}
-      onAction={(action, success) => void submit(action, success,
-        () => resolve(gateDecision(run.id, gate, action, note, publicNote, cleanup)))} />
+    <ActionBar key={actionKey}
+      theme={theme} operations={mainOptions} pendingAction={pendingAction} disabled={disabled}
+      confirming={confirmingAction}
+      onConfirming={action => setConfirmState(action ? { key: actionKey, action } : null)}
+      onAction={submitGate} />
+    <View style={factoryStyles.row}>
+      {hasDetails && (
+        <FactoryGhostButton theme={theme}
+          label={showDetails ? IMPERIAL_COPY.detailsOpen : IMPERIAL_COPY.detailsClosed}
+          icon={showDetails ? "ChevronUp" : "ChevronDown"} active={showDetails}
+          onPress={() => setShowDetails(!showDetails)} />
+      )}
+      <FactoryGhostButton theme={theme}
+        label={note.trim() ? `${IMPERIAL_COPY.note}（已填）` : IMPERIAL_COPY.note}
+        icon="FileText" active={showNote || Boolean(note.trim())}
+        onPress={() => setShowNote(!showNote)} />
+      {issue && target && !workspaceArchived && (
+        <FactoryGhostButton theme={theme}
+          label={publicNote.trim() ? `${IMPERIAL_COPY.publicNote}（已填）` : IMPERIAL_COPY.publicNote}
+          icon="MessageSquare" active={showPublicNote || Boolean(publicNote.trim())}
+          tone={publicNote.trim() ? "danger" : undefined}
+          onPress={() => setShowPublicNote(!showPublicNote)} />
+      )}
+      {hasSecondaryCancel && (
+        <FactoryGhostButton theme={theme}
+          label={IMPERIAL_COPY.more}
+          icon={showMore ? "ChevronUp" : "ChevronDown"} active={showMore}
+          onPress={() => {
+            const next = !showMore;
+            setShowMore(next);
+            if (!next && confirmState?.action === "cancel") setConfirmState(null);
+          }} />
+      )}
+    </View>
+    {hasDetails && showDetails && <View style={factoryStyles.stack}>
+      {close && <FactoryFormattedText theme={theme} text={mergeConfirmation(gate.mergeTarget)} boxed />}
+      {issue && target ? <View style={factoryStyles.stack}>
+        <FactoryText theme={theme} kind="small" tone="muted" selectable>拟发标题 · {target.title}</FactoryText>
+        <FactoryFormattedText theme={theme} text={target.body} boxed />
+        {gate.summary.startsWith("自动建单失败") && (
+          <FactoryFormattedText theme={theme} text={gate.summary} tone="danger" kind="small" />
+        )}
+      </View> : <View style={factoryStyles.stack}>
+        {release && run.deliveryReport && <FactoryFormattedText theme={theme} text={run.deliveryReport} boxed />}
+        {parsed.lead && <FactoryFormattedText theme={theme} text={parsed.lead} boxed />}
+        {parsed.tail && <FactoryFormattedText theme={theme} text={parsed.tail} kind="small" tone="muted" />}
+      </View>}
+      {stageFindings.length > 0 && (
+        <FactoryLines theme={theme} label={`本阶段发现（${stageFindings.length} 项）`} values={stageFindings} />
+      )}
+    </View>}
+    {showNote && <View style={{ gap: 6 }}>
+      <FactoryText theme={theme} kind="small" tone="muted">
+        {issue ? "内部朱批（仅本地留档，不外发）" : "处理朱批（可选）"}
+      </FactoryText>
+      <TextInput accessibilityLabel={issue ? "内部备注" : "处理意见"} value={note} onChangeText={updateNote}
+        placeholder={parsed.choices.length >= 2 ? "点击上方方案自动填入，或补充自定义要求" : "补充处理意见（可选）"}
+        placeholderTextColor={theme.colors.foregroundMuted}
+        multiline editable={!disabled} style={[inputStyle(theme), { minHeight: 64, textAlignVertical: "top" }]} />
+    </View>}
+    {showPublicNote && issue && target && !workspaceArchived && <View style={{ gap: 6 }}>
+      <FactoryText theme={theme} kind="small" tone="danger">公开追加到 Issue 正文（可选，会外发）</FactoryText>
+      <TextInput accessibilityLabel="公开追加到 Issue 正文" value={publicNote} onChangeText={setPublicNote}
+        multiline editable={!disabled} style={[inputStyle(theme), { minHeight: 58, textAlignVertical: "top" }]} />
+    </View>}
+    {hasSecondaryCancel && showMore && (
+      <ActionBar key={actionKey + ":more"}
+        theme={theme} operations={[terminate]} pendingAction={pendingAction} disabled={disabled}
+        confirming={confirmingAction}
+        onConfirming={action => setConfirmState(action ? { key: actionKey, action } : null)}
+        onAction={submitGate} />
+    )}
   </FactoryCard>;
 }
 
@@ -422,47 +554,148 @@ function FactoryRunControls({
 }: { theme: FactoryTheme; run: FactoryRun; readOnly: boolean; workspaceArchived?: boolean }) {
   const control = useRpc(factoryControlRunRpc);
   const { pendingAction, submit } = useFactoryAction();
+  const [showMore, setShowMore] = useState(false);
+  const [confirmState, setConfirmState] = useState<{ key: string; action: FactoryControlRunInput["action"] } | null>(null);
   const manualTarget = manualCompleteTarget(run);
   const allowed = controlActionKinds(run, workspaceArchived, Boolean(manualTarget));
   if (!allowed.length) return null;
+
+  const hasResume = allowed.includes("resume");
+  const hasCompleteVerified = allowed.includes("complete_verified");
+  const primaryActions: FactoryControlRunInput["action"][] = [];
+  if (allowed.includes("pause")) primaryActions.push("pause");
+  if (hasResume) primaryActions.push("resume");
+  if (hasCompleteVerified) primaryActions.push("complete_verified");
+  if (run.status === "failed" && !hasResume && !hasCompleteVerified && allowed.includes("retry_stage")) {
+    primaryActions.push("retry_stage");
+  }
+  const primarySet = new Set(primaryActions);
+  let secondaryActions = allowed.filter(action => !primarySet.has(action));
+  if (primaryActions.length === 0) {
+    primaryActions.push(...secondaryActions);
+    secondaryActions = [];
+  }
+
   const catalog: Record<FactoryControlRunInput["action"], Operation & { action: FactoryControlRunInput["action"] }> = {
-    pause: { action: "pause", label: "暂停", icon: "Pause", progress: "正在暂停…", success: "已暂停" },
-    resume: { action: "resume", label: "恢复", icon: "Play", progress: "正在恢复…", success: "已恢复" },
-    retry_stage: { action: "retry_stage", label: "重试当前阶段", icon: "RotateCcw", progress: "正在重试…", success: "已开始重试", confirm: retryWarning },
+    pause: { action: "pause", label: IMPERIAL_COPY.pause, icon: "Pause", progress: "正在暂缓…", success: "已暂缓督办" },
+    resume: {
+      action: "resume", label: IMPERIAL_COPY.resume, icon: "Play", variant: "primary",
+      progress: "正在恢复…", success: "已恢复督办",
+    },
+    retry_stage: {
+      action: "retry_stage", label: IMPERIAL_COPY.retryStage, icon: "RotateCcw",
+      variant: primarySet.has("retry_stage") ? "primary" : undefined,
+      progress: "正在重办…", success: "已开始重办本阶", confirm: retryWarning,
+    },
     complete_verified: {
       action: "complete_verified",
-      label: "核验合并并完成",
+      label: IMPERIAL_COPY.completeVerified,
       icon: "CheckCircle2",
-      variant: workspaceArchived ? "primary" : undefined,
+      variant: workspaceArchived || !hasResume ? "primary" : undefined,
       progress: "正在核验合并…",
-      success: "已核验合并并完成",
+      success: "已核验合并并结案",
       confirm: mergeConfirmation(manualTarget) +
         "\n将向代码托管平台核验该 PR 已按已审提交合并；核验通过后将流水线标记为已完成。" +
         (!workspaceArchived && run.cleanupWorktreeOnClose ? "\n核验完成后将清理工作树和分支。请确认无需保留这些内容。" : ""),
     },
     skip_stage: {
-      action: "skip_stage", label: "跳过当前阶段", icon: "SkipForward", progress: "正在跳过…", success: "已跳过当前阶段",
+      action: "skip_stage", label: IMPERIAL_COPY.skipStage, icon: "SkipForward", progress: "正在跳过…", success: "已跳过当前阶段",
       confirm: `将跳过「${stageTitle(run, run.currentStageId)}」并推进，可能缺少实现或测试证据。`,
     },
     cancel: terminate,
   };
-  const options = allowed.map(action => catalog[action]);
+
+  const primaryOptions = primaryActions.map(action => catalog[action]);
+  const secondaryOptions = secondaryActions.map(action => catalog[action]);
+  const disabled = Boolean(pendingAction || readOnly);
+  const controlKey = `${run.revision}:${readOnly}:${workspaceArchived}`;
+  const confirmingAction = confirmState?.key === controlKey &&
+    (primarySet.has(confirmState.action) || (showMore && secondaryActions.includes(confirmState.action)))
+    ? confirmState.action : null;
+
+  function executeControl(action: FactoryControlRunInput["action"], success: string) {
+    const base = { runId: run.id, expectedStageId: run.currentStageId, expectedRevision: run.revision };
+    const input: FactoryControlRunInput = action === "skip_stage"
+      ? { ...base, action, stageId: run.currentStageId, version: run.history.length }
+      : { ...base, action };
+    void submit(action, success, () => control(input));
+  }
 
   return <View style={factoryStyles.stack}>
     {workspaceArchived && <FactoryText theme={theme} kind="small" tone="muted">
       {allowed.includes("complete_verified")
-        ? "原工作区已归档，无法继续执行或重试；可核验远端 PR 合并状态并完成收尾，或终止流水线。"
-        : "原工作区已归档，仅可终止流水线。"}
+        ? "原工作区已归档，可核验远端 PR 合并状态结案，或撤案终止。"
+        : "原工作区已归档，仅可撤案终止。"}
     </FactoryText>}
-    <ActionBar key={run.revision + ":" + readOnly + ":" + workspaceArchived} theme={theme} operations={options} pendingAction={pendingAction} disabled={Boolean(pendingAction || readOnly)}
-      onAction={(action, success) => {
-        const base = { runId: run.id, expectedStageId: run.currentStageId, expectedRevision: run.revision };
-        const input: FactoryControlRunInput = action === "skip_stage"
-          ? { ...base, action, stageId: run.currentStageId, version: run.history.length }
-          : { ...base, action };
-        void submit(action, success, () => control(input));
-      }} />
+    <ActionBar key={controlKey}
+      theme={theme} operations={primaryOptions} pendingAction={pendingAction} disabled={disabled}
+      confirming={confirmingAction}
+      onConfirming={action => setConfirmState(action ? { key: controlKey, action } : null)}
+      onAction={executeControl} />
+    {secondaryOptions.length > 0 && <View style={factoryStyles.stack}>
+      <View style={factoryStyles.row}>
+        <FactoryGhostButton theme={theme}
+          label={IMPERIAL_COPY.more}
+          icon={showMore ? "ChevronUp" : "ChevronDown"} active={showMore}
+          onPress={() => {
+            const next = !showMore;
+            setShowMore(next);
+            if (!next && confirmState && !primarySet.has(confirmState.action)) setConfirmState(null);
+          }} />
+      </View>
+      {showMore && (
+        <ActionBar key={controlKey + ":more"}
+          theme={theme} operations={secondaryOptions} pendingAction={pendingAction} disabled={disabled}
+          confirming={confirmingAction}
+          onConfirming={action => setConfirmState(action ? { key: controlKey, action } : null)}
+          onAction={executeControl} />
+      )}
+    </View>}
   </View>;
+}
+
+function FactoryInterruptedCard({
+  theme, layout, run, readOnly, workspaceArchived = false,
+}: Surface & { run: FactoryRun; readOnly: boolean; workspaceArchived?: boolean }) {
+  const [showDetails, setShowDetails] = useState(false);
+  const stage = run.stages.find(item => item.id === run.currentStageId);
+  const failed = run.status === "failed";
+  const tone = failed ? "danger" : "warning";
+  const brief = buildDecisionBrief(run, workspaceArchived);
+  const hasDetailContent = Boolean(stage?.error || stage?.summary || (stage?.findings.length ?? 0) > 0 || brief.detailLines.length > 0);
+  return <FactoryCard theme={theme} tone={tone} compact={layout.compact}>
+    <View style={factoryStyles.row}>
+      <FactoryTag theme={theme} icon={failed ? "AlertTriangle" : "Pause"} tone={tone}
+        label={failed ? `${stageTitle(run, run.currentStageId)}受阻` : "已暂缓督办"} />
+      {workspaceArchived && <FactoryTag theme={theme} label="工作区已归档" icon="Archive" tone="muted" />}
+    </View>
+    <FactoryText theme={theme} kind="title">{brief.headline}</FactoryText>
+    {brief.facts.length > 0 && <View style={factoryStyles.row}>
+      {brief.facts.map((fact, index) => (
+        <FactoryFactPill key={`${fact.label}:${index}`} theme={theme} label={fact.label} tone={fact.tone} />
+      ))}
+    </View>}
+    {brief.summary ? <FactoryText theme={theme} lines={2}>{brief.summary}</FactoryText> : null}
+    <FactoryRunControls theme={theme} run={run} readOnly={readOnly} workspaceArchived={workspaceArchived} />
+    {hasDetailContent && <View style={factoryStyles.stack}>
+      <View style={factoryStyles.row}>
+        <FactoryGhostButton theme={theme}
+          label={showDetails ? IMPERIAL_COPY.detailsOpen : IMPERIAL_COPY.detailsClosed}
+          icon={showDetails ? "ChevronUp" : "ChevronDown"} active={showDetails}
+          onPress={() => setShowDetails(!showDetails)} />
+      </View>
+      {showDetails && <View style={factoryStyles.stack}>
+        {stage?.error && <FactoryFormattedText theme={theme} text={stage.error} tone="danger" boxed />}
+        {stage?.summary && stage.summary !== stage.error && <FactoryFormattedText theme={theme} text={stage.summary} boxed />}
+        {(stage?.findings.length ?? 0) > 0 && (
+          <FactoryLines theme={theme} label={`本阶段发现（${stage!.findings.length} 项）`} values={stage!.findings} />
+        )}
+        {!stage?.error && !stage?.summary && brief.detailLines.length > 0 && (
+          <FactoryFormattedText theme={theme} text={brief.detailLines.join("\n")} boxed />
+        )}
+      </View>}
+    </View>}
+  </FactoryCard>;
 }
 
 function FactoryLines({ theme, label, values }: { theme: FactoryTheme; label: string; values: readonly string[] }) {
@@ -568,6 +801,11 @@ export function FactoryWorkspacePanel(props: PluginWorkspacePanelProps) {
   return <FactoryPanelContent key={props.workspaceId + ":" + (target ? target + ":" + props.revision : "current")} {...props} target={target} />;
 }
 
+function isInterruptedUrgent(run: FactoryRun) {
+  return !run.pendingPermission && !run.pendingGate &&
+    (run.status === "paused" || run.status === "failed");
+}
+
 export function FactoryUrgentActions({
   props, run, readOnly, overview = false, workspaceArchived = false,
 }: {
@@ -578,20 +816,77 @@ export function FactoryUrgentActions({
   workspaceArchived?: boolean;
 }) {
   const { theme, layout, navigation } = props;
-  const stage = run.stages.find(item => item.id === run.currentStageId);
-  const failed = run.status === "failed" || stage?.status === "failed";
+  const interrupted = isInterruptedUrgent(run);
   return <>
     {run.pendingPermission && <FactoryErrorBoundary theme={theme} label="待授权" key={run.pendingPermission.permissionId}>
       <FactoryPermissionCard overview={overview} workspaceArchived={workspaceArchived} host={props.host} theme={theme} layout={layout} navigation={navigation} run={run} readOnly={readOnly} />
     </FactoryErrorBoundary>}
-    {failed && !run.pendingGate && <FactoryCard theme={theme} compact tone="danger">
-      <FactoryTag theme={theme} icon="AlertTriangle" tone="danger" label={stageTitle(run, run.currentStageId) + "失败"} />
-      <FactoryText theme={theme} selectable>{stage?.error || stage?.summary || "请查看阶段详情，处理失败原因。"}</FactoryText>
-    </FactoryCard>}
+    {interrupted && <FactoryErrorBoundary theme={theme} label="受阻与暂缓" key={`${run.id}:${run.status}:${run.currentStageId}`}>
+      <FactoryInterruptedCard theme={theme} layout={layout} run={run} readOnly={readOnly} workspaceArchived={workspaceArchived} />
+    </FactoryErrorBoundary>}
     {run.pendingGate && <FactoryErrorBoundary theme={theme} label="待确认" key={run.pendingGate.id}>
       <FactoryGateCard theme={theme} layout={layout} run={run} readOnly={readOnly} workspaceArchived={workspaceArchived} />
     </FactoryErrorBoundary>}
   </>;
+}
+
+function RunSummaryCard({
+  props, run, readOnly, onStart, overview = false, workspaceArchived = false, showControls = true,
+}: {
+  props: PluginSurfaceProps;
+  run: FactoryRun;
+  readOnly: boolean;
+  onStart?: () => void;
+  overview?: boolean;
+  workspaceArchived?: boolean;
+  showControls?: boolean;
+}) {
+  const { theme, layout, navigation, host } = props;
+  const [expanded, setExpanded] = useState(false);
+  const openAgent = useOpenAgent(run.workspaceId, navigation, host.id, overview, workspaceArchived);
+  const agentId = run.pendingPermission?.agentId ?? run.activeAgentId ??
+    run.stages.find(stage => stage.id === run.currentStageId)?.agentId ?? run.roleAgents[run.currentRole]?.agentId;
+  const [label, tone] = runStatusPresentation(run);
+  const progress = runProgressFraction(run);
+  const result = !isActiveRun(run) && (run.deliveryReport || run.history.at(-1)?.detail);
+  const location = [run.projectName, run.workspaceName].filter(Boolean).join(" / ");
+  const renderControls = showControls && !isInterruptedUrgent(run);
+  return <FactoryCard theme={theme} compact={layout.compact}>
+    <View style={factoryStyles.row}>
+      <FactoryTag theme={theme} label={label} tone={tone} />
+      {workspaceArchived && <FactoryTag theme={theme} label="工作区已归档" icon="Archive" tone="muted" />}
+      <FactoryText theme={theme} kind="title">{runTitle(run)}</FactoryText>
+    </View>
+    {(overview || workspaceArchived) && location && <FactoryText theme={theme} kind="small" tone="muted">{location}</FactoryText>}
+    <FactoryProgressBar theme={theme} ratio={progress.ratio} tone={tone} />
+    <View style={factoryStyles.row}>
+      <FactoryText theme={theme} kind="small">
+        {progress.completed} / {progress.total} 阶段 · {stageTitle(run, run.currentStageId)} · {FACTORY_ROLE_LABELS[run.currentRole]}
+      </FactoryText>
+      <StageElapsed theme={theme} run={run} id={run.currentStageId} />
+      {run.reworkCount > 0 && <FactoryTag theme={theme} label={`返工 ${run.reworkCount} / ${run.maxAutoRework}`} tone="warning" />}
+    </View>
+    <FactoryText theme={theme} kind="small" tone="muted">
+      创建于 {new Date(run.createdAt).toLocaleString()} · 更新于 {new Date(run.updatedAt).toLocaleString()}
+      {run.completedAt ? ` · 结束于 ${new Date(run.completedAt).toLocaleString()}` : ""}
+    </FactoryText>
+    {result && <FactoryText theme={theme} selectable lines={4}>{result}</FactoryText>}
+    <View style={factoryStyles.row}>
+      {onStart && <FactoryButton theme={theme} label="发起新差事" variant="primary" icon="Plus" onPress={onStart} />}
+      {agentId && (!(overview || workspaceArchived) || navigation) && (
+        <FactoryButton theme={theme} size="sm" icon="MessageSquare" label="当前岗位对话" onPress={() => openAgent(agentId)} />
+      )}
+      <FactoryGhostButton theme={theme} label={expanded ? "收起原始需求" : "原始需求"} icon={expanded ? "ChevronUp" : "ChevronDown"}
+        active={expanded} onPress={() => setExpanded(!expanded)} />
+      {run.issueNumber !== null && (run.issueUrl
+        ? <FactoryLink theme={theme} label={`Issue #${run.issueNumber}`} url={run.issueUrl} />
+        : <FactoryTag theme={theme} label={`Issue #${run.issueNumber}`} icon="FileText" tone="info" />)}
+      {run.prUrl && <FactoryLink theme={theme} label="打开 PR" url={run.prUrl} />}
+      {run.reviewUrl && <FactoryLink theme={theme} label="打开评审" url={run.reviewUrl} />}
+    </View>
+    {expanded && <FactoryFormattedText theme={theme} text={run.requirement} boxed />}
+    {renderControls && <FactoryRunControls theme={theme} run={run} readOnly={readOnly} workspaceArchived={workspaceArchived} />}
+  </FactoryCard>;
 }
 
 export function FactoryRunSummary({
@@ -604,47 +899,8 @@ export function FactoryRunSummary({
   overview?: boolean;
   workspaceArchived?: boolean;
 }) {
-  const { theme, layout, navigation, host } = props;
-  const [expanded, setExpanded] = useState(false);
-  const openAgent = useOpenAgent(run.workspaceId, navigation, host.id, overview, workspaceArchived);
-  const agentId = run.pendingPermission?.agentId ?? run.activeAgentId ??
-    run.stages.find(stage => stage.id === run.currentStageId)?.agentId ?? run.roleAgents[run.currentRole]?.agentId;
-  const [label, tone] = runStatusPresentation(run);
-  const result = !isActiveRun(run) && (run.deliveryReport || run.history.at(-1)?.detail);
-  const location = [run.projectName, run.workspaceName].filter(Boolean).join(" / ");
-  return <FactoryCard theme={theme} compact={layout.compact}>
-    <View style={factoryStyles.row}>
-      <FactoryTag theme={theme} label={label} tone={tone} />
-      {workspaceArchived && <FactoryTag theme={theme} label="工作区已归档" icon="Archive" tone="muted" />}
-      <FactoryText theme={theme} kind="title">{runTitle(run)}</FactoryText>
-    </View>
-    {(overview || workspaceArchived) && location && <FactoryText theme={theme} kind="small" tone="muted">{location}</FactoryText>}
-    <View style={factoryStyles.row}>
-      <FactoryText theme={theme}>{stageTitle(run, run.currentStageId)} · {FACTORY_ROLE_LABELS[run.currentRole]}</FactoryText>
-      <StageElapsed theme={theme} run={run} id={run.currentStageId} />
-      {run.reworkCount > 0 && <FactoryTag theme={theme} label={`返工 ${run.reworkCount} / ${run.maxAutoRework}`} tone="warning" />}
-    </View>
-    <FactoryText theme={theme} kind="small" tone="muted">
-      创建于 {new Date(run.createdAt).toLocaleString()} · 更新于 {new Date(run.updatedAt).toLocaleString()}
-      {run.completedAt ? ` · 结束于 ${new Date(run.completedAt).toLocaleString()}` : ""}
-    </FactoryText>
-    {result && <FactoryText theme={theme} selectable lines={4}>{result}</FactoryText>}
-    <View style={factoryStyles.row}>
-      {onStart && <FactoryButton theme={theme} label="发起新任务" variant="primary" icon="Plus" onPress={onStart} />}
-      {agentId && (!(overview || workspaceArchived) || navigation) && (
-        <FactoryButton theme={theme} icon="MessageSquare" label="当前岗位对话" onPress={() => openAgent(agentId)} />
-      )}
-      <FactoryButton theme={theme} label={expanded ? "收起原始需求" : "原始需求"} icon={expanded ? "ChevronUp" : "ChevronDown"}
-        onPress={() => setExpanded(!expanded)} />
-      {run.issueNumber !== null && (run.issueUrl
-        ? <FactoryLink theme={theme} label={`Issue #${run.issueNumber}`} url={run.issueUrl} />
-        : <FactoryTag theme={theme} label={`Issue #${run.issueNumber}`} icon="FileText" tone="info" />)}
-      {run.prUrl && <FactoryLink theme={theme} label="打开 PR" url={run.prUrl} />}
-      {run.reviewUrl && <FactoryLink theme={theme} label="打开评审" url={run.reviewUrl} />}
-    </View>
-    {expanded && <FactoryFormattedText theme={theme} text={run.requirement} boxed />}
-    <FactoryRunControls theme={theme} run={run} readOnly={readOnly} workspaceArchived={workspaceArchived} />
-  </FactoryCard>;
+  return <RunSummaryCard props={props} run={run} readOnly={readOnly} onStart={onStart}
+    overview={overview} workspaceArchived={workspaceArchived} />;
 }
 
 const detailSections = ["进度与流程", "阶段详情", "团队岗位", "完整时间线"] as const;
@@ -758,6 +1014,87 @@ function RunHistory({ theme, workspaceRuns, projectRuns, activeWorkspaceIds, hos
   </View>;
 }
 
+function ActiveRunStrip({
+  theme, run, workspaceArchived, drawerOpen, onToggleDrawer, onStart, onReturnBoard,
+}: {
+  theme: FactoryTheme;
+  run: FactoryRun;
+  workspaceArchived: boolean;
+  drawerOpen: boolean;
+  onToggleDrawer(): void;
+  onStart?: () => void;
+  onReturnBoard?: () => void;
+}) {
+  const [label, tone] = runStatusPresentation(run);
+  return <FactoryCard theme={theme} compact>
+    <View style={factoryStyles.row}>
+      <FactoryTag theme={theme} label={label} tone={tone} />
+      {workspaceArchived && <FactoryTag theme={theme} label="工作区已归档" icon="Archive" tone="muted" />}
+      <View style={{ flex: 1, minWidth: 120 }}>
+        <FactoryText theme={theme} lines={1}>{runTitle(run)}</FactoryText>
+      </View>
+      <FactoryText theme={theme} kind="small" tone="muted">
+        {stageTitle(run, run.currentStageId)} · {FACTORY_ROLE_LABELS[run.currentRole]}
+      </FactoryText>
+      <StageElapsed theme={theme} run={run} id={run.currentStageId} />
+      {onStart && <FactoryButton theme={theme} size="sm" icon="Plus" label="发起新差事" onPress={onStart} />}
+      {onReturnBoard && <FactoryGhostButton theme={theme} label="返回看板" onPress={onReturnBoard} />}
+      <FactoryGhostButton theme={theme}
+        label={drawerOpen ? IMPERIAL_COPY.detailsOpen : IMPERIAL_COPY.detailsClosed}
+        icon={drawerOpen ? "ChevronUp" : "ChevronDown"} active={drawerOpen}
+        onPress={onToggleDrawer} />
+    </View>
+  </FactoryCard>;
+}
+
+function CompactOverseeCard({
+  theme, run, readOnly, workspaceArchived, drawerOpen, onToggleDrawer, onStart, onReturnBoard,
+}: {
+  theme: FactoryTheme;
+  run: FactoryRun;
+  readOnly: boolean;
+  workspaceArchived: boolean;
+  drawerOpen: boolean;
+  onToggleDrawer(): void;
+  onStart?: () => void;
+  onReturnBoard?: () => void;
+}) {
+  const [label, tone] = runStatusPresentation(run);
+  const progress = runProgressFraction(run);
+  const runningControls = controlActionKinds(run, workspaceArchived, Boolean(manualCompleteTarget(run))).length > 0;
+  return <FactoryCard theme={theme} compact>
+    <View style={factoryStyles.row}>
+      <FactoryTag theme={theme} label={label} tone={tone} />
+      {workspaceArchived && <FactoryTag theme={theme} label="工作区已归档" icon="Archive" tone="muted" />}
+      <View style={{ flex: 1, minWidth: 120 }}>
+        <FactoryText theme={theme} kind="title" lines={1}>{runTitle(run)}</FactoryText>
+      </View>
+    </View>
+    <FactoryProgressBar theme={theme} ratio={progress.ratio} tone={tone} />
+    <View style={factoryStyles.row}>
+      <FactoryText theme={theme} kind="small" tone="muted">
+        {progress.completed} / {progress.total} 阶段 · {stageTitle(run, run.currentStageId)} · {FACTORY_ROLE_LABELS[run.currentRole]}
+      </FactoryText>
+      <StageElapsed theme={theme} run={run} id={run.currentStageId} />
+      {run.reworkCount > 0 && <FactoryTag theme={theme} label={`返工 ${run.reworkCount} / ${run.maxAutoRework}`} tone="warning" />}
+    </View>
+    {runningControls && <FactoryRunControls theme={theme} run={run} readOnly={readOnly} workspaceArchived={workspaceArchived} />}
+    <View style={factoryStyles.row}>
+      {onStart && <FactoryButton theme={theme} size="sm" variant="primary" icon="Plus" label="发起新差事" onPress={onStart} />}
+      {run.issueNumber !== null && (run.issueUrl
+        ? <FactoryLink theme={theme} label={`Issue #${run.issueNumber}`} url={run.issueUrl} />
+        : <FactoryTag theme={theme} label={`Issue #${run.issueNumber}`} icon="FileText" tone="info" />)}
+      {run.prUrl && <FactoryLink theme={theme} label="打开 PR" url={run.prUrl} />}
+      {run.reviewUrl && <FactoryLink theme={theme} label="打开评审" url={run.reviewUrl} />}
+      {onReturnBoard && <FactoryGhostButton theme={theme} label="返回看板" onPress={onReturnBoard} />}
+      <FactoryGhostButton theme={theme}
+        label={drawerOpen ? IMPERIAL_COPY.detailsOpen : IMPERIAL_COPY.detailsClosed}
+        icon={drawerOpen ? "ChevronUp" : "ChevronDown"} active={drawerOpen}
+        onPress={onToggleDrawer} />
+    </View>
+  </FactoryCard>;
+}
+
 function FactoryPanelContent(props: PluginWorkspacePanelProps & { target: string | null }) {
   const { workspaceId, theme, layout, target, host } = props;
   const feed = useFactoryFeed();
@@ -773,6 +1110,7 @@ function FactoryPanelContent(props: PluginWorkspacePanelProps & { target: string
   const settings = useSettings(factorySettings);
   const [creating, setCreating] = useState(false);
   const [historyId, setHistoryId] = useState(target);
+  const [drawerOpen, setDrawerOpen] = useState(false);
   const [section, setSection] = useState<PanelSection>("进度与流程");
   const [selection, setSelection] = useState<{ runId: string; stageId: FactoryStageId; current: FactoryStageId } | null>(null);
   const { workspaceRuns, projectRuns } = partitionProjectRuns(snapshot?.runs ?? [], workspaceId, [currentProjectName]);
@@ -792,10 +1130,14 @@ function FactoryPanelContent(props: PluginWorkspacePanelProps & { target: string
   const stageId = selected?.stageId ?? visible?.currentStageId;
   const otherActive = hasActive && current !== visible ? current : null;
   const totalHistory = workspaceRuns.length + projectRuns.length;
+  const panelReadOnly = readOnly || Boolean(otherActive) || foreignWorkspace;
+  const attention = Boolean(visible && needsUserAttention(visible));
+  const canReturnBoard = Boolean(historyId && !otherActive && !foreignWorkspace);
 
   function showBoard(id: string | null = null) {
     setCreating(false);
     setHistoryId(id);
+    setDrawerOpen(false);
     setSelection(null);
     setSection("进度与流程");
   }
@@ -803,6 +1145,7 @@ function FactoryPanelContent(props: PluginWorkspacePanelProps & { target: string
   function showHistory() {
     setCreating(false);
     setHistoryId(current?.id ?? projectRuns[0]?.id ?? null);
+    setDrawerOpen(true);
     setSelection(null);
     setSection("历史记录");
   }
@@ -832,54 +1175,96 @@ function FactoryPanelContent(props: PluginWorkspacePanelProps & { target: string
           <FactoryButton theme={theme} icon="ExternalLink" label="在总览中打开" onPress={() => { feed.openOverview(visible.id); }} />
         </View>
       </FactoryCard>}
-      {visible && !form && <FactoryErrorBoundary theme={theme} key={visible.id} label="待处理任务">
-        <FactoryUrgentActions props={props} run={visible} readOnly={readOnly || Boolean(otherActive) || foreignWorkspace}
-          overview={foreignWorkspace} workspaceArchived={visibleArchived} />
-      </FactoryErrorBoundary>}
-      <View style={factoryStyles.row}>
-        <View style={{ flexGrow: 1 }}><FactoryText theme={theme} kind="title">软件工厂</FactoryText></View>
-        {((historyId && !otherActive && !foreignWorkspace) || (form && current)) && <FactoryButton theme={theme} label="返回看板" onPress={() => showBoard()} />}
-        {form && totalHistory > 0 && <FactoryButton theme={theme} label={`历史记录（${totalHistory}）`} onPress={showHistory} />}
-        {!form && (reason || !visible) && <FactoryButton theme={theme} label="新建任务" icon="Plus"
-          disabled={Boolean(reason)} onPress={() => setCreating(true)} />}
-        {reason && <FactoryText theme={theme} kind="small" tone="muted">{reason}</FactoryText>}
-      </View>
-      {form ? <FactoryStartForm theme={theme} layout={layout} workspaceId={workspaceId}
-        tester={snapshot.profiles.find(profile => profile.id === snapshot.roleBindings.tester)}
-        settings={settings.status === "ready" ? settings.values : defaultSettings} blocked={Boolean(reason)}
-        onStarted={() => showBoard()} /> : visible && stageId ? <>
-        <FactoryRunSummary key={visible.id} props={props} run={visible} readOnly={readOnly || Boolean(otherActive) || foreignWorkspace}
-          overview={foreignWorkspace} workspaceArchived={visibleArchived}
-          onStart={reason ? undefined : () => setCreating(true)} />
-        <View style={factoryStyles.row}>
-          {panelSections.map(name => <FactoryButton key={name} theme={theme} label={name} selected={section === name}
-            onPress={() => {
-              if (name === "阶段详情" && !selected) {
-                setSelection({ runId: visible.id, stageId, current: visible.currentStageId });
-              }
-              setSection(name);
-            }} />)}
-        </View>
-        {selected && stageId !== visible.currentStageId && <FactoryButton theme={theme} variant="primary"
-          label={`${selected.current !== visible.currentStageId ? "已推进到" : "当前为"}${stageTitle(visible, visible.currentStageId)} · 回到当前阶段`}
-          onPress={() => {
-            setSelection({ runId: visible.id, stageId: visible.currentStageId, current: visible.currentStageId });
-            setSection("阶段详情");
-          }} />}
-        <FactoryErrorBoundary theme={theme} label={section} key={visible.id + section + (section === "阶段详情" ? stageId : "")}>
-          {section === "进度与流程" && <FactoryFlowchart theme={theme} layout={layout} run={visible} selected={stageId}
-            onSelect={next => {
-              setSelection({ runId: visible.id, stageId: next, current: visible.currentStageId });
-              setSection("阶段详情");
-            }} />}
-          {section === "阶段详情" && <FactoryStageDetail theme={theme} layout={layout} run={visible} selected={stageId} />}
-          {section === "团队岗位" && <FactoryRoster {...props} run={visible} snapshot={snapshot} hostId={host.id}
-            overview={foreignWorkspace} workspaceArchived={visibleArchived} />}
-          {section === "完整时间线" && <FactoryRunTimeline theme={theme} layout={layout} run={visible} />}
-          {section === "历史记录" && <RunHistory theme={theme} workspaceRuns={workspaceRuns} projectRuns={projectRuns}
-            activeWorkspaceIds={activeWorkspaceIds} hostOnline={hostOnline} onSelect={run => showBoard(run.id)} />}
-        </FactoryErrorBoundary>
-      </> : <FactoryText theme={theme} tone="warning">该任务已不在当前快照中，请返回看板。</FactoryText>}
+      {form || !visible ? (
+        <>
+          <View style={factoryStyles.row}>
+            <View style={{ flexGrow: 1 }}><FactoryText theme={theme} kind="title">软件工厂</FactoryText></View>
+            {((historyId && !otherActive && !foreignWorkspace) || (form && current)) && (
+              <FactoryButton theme={theme} size="sm" label="返回看板" onPress={() => showBoard()} />
+            )}
+            {form && totalHistory > 0 && (
+              <FactoryButton theme={theme} size="sm" label={`历史记录（${totalHistory}）`} onPress={showHistory} />
+            )}
+            {!form && !visible && (
+              <FactoryButton theme={theme} size="sm" label="发起新差事" icon="Plus"
+                disabled={Boolean(reason)} onPress={() => setCreating(true)} />
+            )}
+            {reason && <FactoryText theme={theme} kind="small" tone="muted">{reason}</FactoryText>}
+          </View>
+          {form ? (
+            <FactoryStartForm theme={theme} layout={layout} workspaceId={workspaceId}
+              tester={snapshot.profiles.find(profile => profile.id === snapshot.roleBindings.tester)}
+              settings={settings.status === "ready" ? settings.values : defaultSettings} blocked={Boolean(reason)}
+              onStarted={() => showBoard()} />
+          ) : (
+            <FactoryText theme={theme} tone="warning">该任务已不在当前快照中，请返回看板。</FactoryText>
+          )}
+        </>
+      ) : stageId ? (
+        <>
+          {attention && (
+            <FactoryErrorBoundary theme={theme} key={visible.id} label="待处理任务">
+              <FactoryUrgentActions props={props} run={visible} readOnly={panelReadOnly}
+                overview={foreignWorkspace} workspaceArchived={visibleArchived} />
+            </FactoryErrorBoundary>
+          )}
+          {attention ? (
+            <ActiveRunStrip
+              theme={theme}
+              run={visible}
+              workspaceArchived={visibleArchived}
+              drawerOpen={drawerOpen}
+              onToggleDrawer={() => setDrawerOpen(!drawerOpen)}
+              onStart={reason ? undefined : () => setCreating(true)}
+              onReturnBoard={canReturnBoard ? () => showBoard() : undefined}
+            />
+          ) : (
+            <CompactOverseeCard
+              key={visible.id}
+              theme={theme}
+              run={visible}
+              readOnly={panelReadOnly}
+              workspaceArchived={visibleArchived}
+              drawerOpen={drawerOpen}
+              onToggleDrawer={() => setDrawerOpen(!drawerOpen)}
+              onStart={reason ? undefined : () => setCreating(true)}
+              onReturnBoard={canReturnBoard ? () => showBoard() : undefined}
+            />
+          )}
+          {drawerOpen && <>
+            <RunSummaryCard key={visible.id} props={props} run={visible} readOnly={panelReadOnly}
+              overview={foreignWorkspace} workspaceArchived={visibleArchived} showControls={attention} />
+            <View style={factoryStyles.row}>
+              {panelSections.map(name => <FactoryButton key={name} theme={theme} size="sm" label={name} selected={section === name}
+                onPress={() => {
+                  if (name === "阶段详情" && !selected) {
+                    setSelection({ runId: visible.id, stageId, current: visible.currentStageId });
+                  }
+                  setSection(name);
+                }} />)}
+            </View>
+            {selected && stageId !== visible.currentStageId && <FactoryButton theme={theme} variant="primary"
+              label={`${selected.current !== visible.currentStageId ? "已推进到" : "当前为"}${stageTitle(visible, visible.currentStageId)} · 回到当前阶段`}
+              onPress={() => {
+                setSelection({ runId: visible.id, stageId: visible.currentStageId, current: visible.currentStageId });
+                setSection("阶段详情");
+              }} />}
+            <FactoryErrorBoundary theme={theme} label={section} key={visible.id + section + (section === "阶段详情" ? stageId : "")}>
+              {section === "进度与流程" && <FactoryFlowchart theme={theme} layout={layout} run={visible} selected={stageId}
+                onSelect={next => {
+                  setSelection({ runId: visible.id, stageId: next, current: visible.currentStageId });
+                  setSection("阶段详情");
+                }} />}
+              {section === "阶段详情" && <FactoryStageDetail theme={theme} layout={layout} run={visible} selected={stageId} />}
+              {section === "团队岗位" && <FactoryRoster {...props} run={visible} snapshot={snapshot} hostId={host.id}
+                overview={foreignWorkspace} workspaceArchived={visibleArchived} />}
+              {section === "完整时间线" && <FactoryRunTimeline theme={theme} layout={layout} run={visible} />}
+              {section === "历史记录" && <RunHistory theme={theme} workspaceRuns={workspaceRuns} projectRuns={projectRuns}
+                activeWorkspaceIds={activeWorkspaceIds} hostOnline={hostOnline} onSelect={run => showBoard(run.id)} />}
+            </FactoryErrorBoundary>
+          </>}
+        </>
+      ) : <FactoryText theme={theme} tone="warning">该任务已不在当前快照中，请返回看板。</FactoryText>}
     </>}
   </ScrollView>;
 }

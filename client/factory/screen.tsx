@@ -2,23 +2,31 @@ import {
   useHosts, useRpc, useWorkspaceLayout, useWorkspaces,
   type PluginScreenProps, type PluginSidebarItemProps,
 } from "@getpaseo/plugin/client";
-import { ScrollView, SidebarRow, useToast } from "@getpaseo/plugin/client/ui";
+import { Icon, ScrollView, SidebarRow, useToast } from "@getpaseo/plugin/client/ui";
 import { useMemo, useRef, useState } from "react";
-import { View } from "react-native";
-import { factoryDeleteRunsRpc, FACTORY_SCREEN_ID, type FactoryOverviewSnapshot, type FactoryRun } from "../../shared/factory";
+import { Pressable, Text, View } from "react-native";
 import {
-  FactoryButton, FactoryCard, FactoryNotices,
-  factoryReadOnly, factoryStyles, FactoryTag, FactoryText,
+  FACTORY_ROLE_LABELS, factoryDeleteRunsRpc, FACTORY_SCREEN_ID,
+  type FactoryOverviewSnapshot, type FactoryRun,
+} from "../../shared/factory";
+import {
+  FactoryButton, FactoryCard, FactoryErrorBoundary, FactoryGhostButton, FactoryNotices,
+  FactoryProgressBar, factoryReadOnly, factoryStyles, FactoryTag, FactoryText, type FactoryTheme,
 } from "./ui";
-import { isRunWorkspaceArchived, needsUserAttention } from "./model";
 import {
-  DEFAULT_OVERVIEW_FILTER, deletableRunIds, filterAndSortOverviewRuns, groupOverviewRuns,
+  IMPERIAL_COPY, isRunWorkspaceArchived, needsUserAttention, runProgressFraction, runTitle, stageTitle,
+} from "./model";
+import {
+  activeRunningRuns, attentionQueueRuns, DEFAULT_OVERVIEW_FILTER, deletableRunIds,
+  filterAndSortOverviewRuns, groupOverviewRuns, hasActiveOverviewFilters,
   summarizeOverviewCounts, toggleSelectedRunId, type OverviewFilterState,
 } from "./overview-model";
 import { FactoryOverviewSection } from "./overview-row";
 import { FactoryOverviewToolbar } from "./overview-toolbar";
-import { FactoryRunRecordDetail } from "./panel";
+import { FactoryRunRecordDetail, FactoryUrgentActions } from "./panel";
 import { openFactoryPanel, useFactoryFeed, useFactorySnapshot } from "./store";
+
+type OverviewMode = "desk" | "all";
 
 const INITIAL_GROUP_LIMIT = 10;
 const isLiveWorkspace = (item: { readonly archivingAt: string | null }) => !item.archivingAt;
@@ -45,13 +53,14 @@ function useOpenWorkspaceBoard(run: FactoryRun, serverId: string, navigation: Pl
 }
 
 function OverviewRunDetail({
-  props, run, snapshot, readOnly, workspaceArchived, onBack,
+  props, run, snapshot, readOnly, workspaceArchived, backLabel, onBack,
 }: {
   props: PluginScreenProps;
   run: FactoryRun;
   snapshot: FactoryOverviewSnapshot;
   readOnly: boolean;
   workspaceArchived: boolean;
+  backLabel: string;
   onBack(): void;
 }) {
   const { theme, host, navigation } = props;
@@ -59,12 +68,281 @@ function OverviewRunDetail({
   return (
     <View style={factoryStyles.stack}>
       <View style={factoryStyles.row}>
-        <FactoryButton theme={theme} icon="ArrowLeft" label="返回总览" onPress={onBack} />
+        <FactoryButton theme={theme} icon="ArrowLeft" label={backLabel} onPress={onBack} />
         {!workspaceArchived && <FactoryButton theme={theme} icon="FolderOpen" label="打开工作区看板" onPress={openWorkspace} />}
         {workspaceArchived && <FactoryTag theme={theme} icon="Archive" label="工作区已归档 · 只读记录视图" tone="muted" />}
       </View>
       <FactoryRunRecordDetail props={props} run={run} snapshot={snapshot} readOnly={readOnly} overview workspaceArchived={workspaceArchived} />
     </View>
+  );
+}
+
+function StatusCounter({ theme, label, count, warning, active, onPress }: {
+  theme: FactoryTheme;
+  label: string;
+  count: number;
+  warning?: boolean;
+  active?: boolean;
+  onPress(): void;
+}) {
+  const { colors } = theme;
+  const textColor = warning ? colors.statusWarning : active ? colors.foreground : colors.foregroundMuted;
+  const fontSize = theme.fontSize?.sm ?? 12;
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={`${label} ${count}`}
+      accessibilityState={{ selected: active }}
+      onPress={onPress}
+      style={({ pressed }) => ({
+        flexDirection: "row",
+        alignItems: "center",
+        gap: 5,
+        minHeight: 30,
+        paddingHorizontal: 9,
+        paddingVertical: 4,
+        borderRadius: 7,
+        borderWidth: 1,
+        borderColor: active ? colors.accent : warning ? colors.statusWarning : colors.border,
+        backgroundColor: active ? colors.surface2 : colors.surface0,
+        opacity: pressed ? 0.75 : 1,
+      })}
+    >
+      <Text style={{ color: textColor, fontSize, fontWeight: warning || active ? "600" : "500" }}>{label}</Text>
+      <Text style={{
+        color: warning ? colors.statusWarning : colors.foreground,
+        fontSize,
+        fontWeight: "700",
+        fontVariant: ["tabular-nums"],
+      }}>{count}</Text>
+    </Pressable>
+  );
+}
+
+function ModeSwitch({ theme, mode, onChange }: {
+  theme: FactoryTheme;
+  mode: OverviewMode;
+  onChange(mode: OverviewMode): void;
+}) {
+  const { colors } = theme;
+  const fontSize = theme.fontSize?.sm ?? 12;
+  const options: readonly (readonly [OverviewMode, string])[] = [
+    ["desk", IMPERIAL_COPY.desk],
+    ["all", IMPERIAL_COPY.all],
+  ];
+  return (
+    <View style={{
+      flexDirection: "row",
+      alignItems: "center",
+      padding: 2,
+      borderRadius: 8,
+      borderWidth: 1,
+      borderColor: colors.border,
+      backgroundColor: colors.surface0,
+      gap: 2,
+    }}>
+      {options.map(([value, label]) => {
+        const selected = mode === value;
+        return (
+          <Pressable
+            key={value}
+            accessibilityRole="button"
+            accessibilityState={{ selected }}
+            onPress={() => onChange(value)}
+            style={({ pressed }) => ({
+              minHeight: 28,
+              paddingHorizontal: 10,
+              paddingVertical: 4,
+              borderRadius: 6,
+              alignItems: "center",
+              justifyContent: "center",
+              backgroundColor: selected ? colors.accent : "transparent",
+              opacity: pressed ? 0.8 : 1,
+            })}
+          >
+            <Text style={{
+              color: selected ? colors.accentForeground : colors.foregroundMuted,
+              fontSize,
+              fontWeight: selected ? "600" : "500",
+            }}>{label}</Text>
+          </Pressable>
+        );
+      })}
+    </View>
+  );
+}
+
+function DeskMemorialView({
+  props, run, queue, currentIndex, readOnly, workspaceArchived, runningCount,
+  onSelectRun, onPrev, onNext, onInspect, onShowAll,
+}: {
+  props: PluginScreenProps;
+  run: FactoryRun;
+  queue: readonly FactoryRun[];
+  currentIndex: number;
+  readOnly: boolean;
+  workspaceArchived: boolean;
+  runningCount: number;
+  onSelectRun(runId: string): void;
+  onPrev(): void;
+  onNext(): void;
+  onInspect(run: FactoryRun): void;
+  onShowAll(): void;
+}) {
+  const { theme, host, navigation } = props;
+  const { colors } = theme;
+  const openWorkspace = useOpenWorkspaceBoard(run, host.id, navigation);
+  const location = [run.projectName.trim(), run.workspaceName.trim()]
+    .filter((value, index, list) => value && list.indexOf(value) === index)
+    .join(" / ");
+
+  return (
+    <View style={factoryStyles.stack}>
+      <View style={[factoryStyles.row, { justifyContent: "space-between", gap: 8 }]}>
+        <View style={[factoryStyles.row, { gap: 8 }]}>
+          <FactoryTag theme={theme} icon="ShieldCheck" tone="warning"
+            label={`${IMPERIAL_COPY.pending} ${currentIndex + 1} / ${queue.length}`} />
+          {queue.length > 1 && (
+            <View style={[factoryStyles.row, { gap: 5 }]}>
+              {queue.map((item, index) => {
+                const active = index === currentIndex;
+                return (
+                  <Pressable
+                    key={item.id}
+                    accessibilityRole="button"
+                    accessibilityLabel={`${IMPERIAL_COPY.pending} ${index + 1}：${runTitle(item)}`}
+                    accessibilityState={{ selected: active }}
+                    hitSlop={4}
+                    onPress={() => onSelectRun(item.id)}
+                    style={({ pressed }) => ({
+                      width: active ? 20 : 8,
+                      height: 8,
+                      borderRadius: 4,
+                      backgroundColor: active ? colors.statusWarning : colors.border,
+                      opacity: pressed ? 0.7 : 1,
+                    })}
+                  />
+                );
+              })}
+            </View>
+          )}
+        </View>
+        <View style={[factoryStyles.row, { gap: 2 }]}>
+          <FactoryGhostButton theme={theme} label={`‹ ${IMPERIAL_COPY.prev}`}
+            disabled={currentIndex <= 0} onPress={onPrev} />
+          <FactoryGhostButton theme={theme} label={`${IMPERIAL_COPY.next} ›`}
+            disabled={currentIndex >= queue.length - 1} onPress={onNext} />
+        </View>
+      </View>
+
+      <View style={{
+        flexDirection: "row",
+        flexWrap: "wrap",
+        alignItems: "center",
+        justifyContent: "space-between",
+        gap: 8,
+        paddingHorizontal: 12,
+        paddingVertical: 10,
+        borderRadius: 10,
+        borderWidth: 1,
+        borderColor: colors.border,
+        backgroundColor: colors.surface1,
+      }}>
+        <View style={{ flex: 1, minWidth: 200, gap: 2 }}>
+          {location ? <FactoryText theme={theme} kind="small" tone="muted" lines={1}>{location}</FactoryText> : null}
+          <View style={[factoryStyles.row, { gap: 6 }]}>
+            <FactoryText theme={theme} kind="title" lines={2}>{runTitle(run)}</FactoryText>
+            {workspaceArchived && <FactoryTag theme={theme} label="已归档" icon="Archive" tone="muted" />}
+          </View>
+        </View>
+        <View style={[factoryStyles.row, { gap: 4 }]}>
+          <FactoryGhostButton theme={theme} icon="FileText" label={IMPERIAL_COPY.ctaBoard}
+            onPress={() => onInspect(run)} />
+          {!workspaceArchived && (
+            <FactoryGhostButton theme={theme} icon="FolderOpen" label="工作区看板" onPress={openWorkspace} />
+          )}
+        </View>
+      </View>
+
+      <FactoryErrorBoundary theme={theme} key={run.id + ":desk"} label={IMPERIAL_COPY.pending}>
+        <FactoryUrgentActions
+          props={props}
+          run={run}
+          readOnly={readOnly}
+          overview
+          workspaceArchived={workspaceArchived}
+        />
+      </FactoryErrorBoundary>
+
+      {runningCount > 0 && (
+        <View style={[factoryStyles.row, { justifyContent: "space-between", paddingHorizontal: 2 }]}>
+          <FactoryText theme={theme} kind="small" tone="muted">另有 {runningCount} 项差事司局督办中</FactoryText>
+          <FactoryGhostButton theme={theme} label={`查看${IMPERIAL_COPY.all}`} onPress={onShowAll} />
+        </View>
+      )}
+    </View>
+  );
+}
+
+function DeskEmptyView({ theme, compact, runningList, totalRuns, onInspect, onShowAll }: {
+  theme: FactoryTheme;
+  compact: boolean;
+  runningList: readonly FactoryRun[];
+  totalRuns: number;
+  onInspect(run: FactoryRun): void;
+  onShowAll(): void;
+}) {
+  const { colors } = theme;
+  return (
+    <FactoryCard theme={theme} compact={compact} tone="success">
+      <View style={factoryStyles.row}>
+        <Icon name="Check" size={18} color={colors.statusSuccess} />
+        <FactoryText theme={theme} kind="title">{IMPERIAL_COPY.emptyTitle}</FactoryText>
+      </View>
+      <FactoryText theme={theme} tone="muted">
+        {runningList.length > 0
+          ? `尚有 ${runningList.length} 项差事正在司局自动推进，遇关隘再报御前。`
+          : "暂无待批奏折，可在工作区打开「软件工厂」发起新差事。"}
+      </FactoryText>
+      {runningList.length > 0 && (
+        <View style={{ gap: 6 }}>
+          {runningList.map(run => {
+            const progress = runProgressFraction(run);
+            const stageRole = `${stageTitle(run, run.currentStageId)} · ${FACTORY_ROLE_LABELS[run.currentRole]}`;
+            return (
+              <View key={run.id} style={{
+                flexDirection: "row",
+                flexWrap: compact ? "wrap" : "nowrap",
+                alignItems: "center",
+                gap: 8,
+                paddingHorizontal: 10,
+                paddingVertical: 8,
+                borderRadius: 8,
+                borderWidth: 1,
+                borderColor: colors.border,
+                backgroundColor: colors.surface0,
+              }}>
+                <View style={{ flex: 1, minWidth: 160, gap: 2 }}>
+                  <FactoryText theme={theme} lines={1}>{runTitle(run)}</FactoryText>
+                  <FactoryText theme={theme} kind="small" tone="muted" lines={1}>{stageRole}</FactoryText>
+                </View>
+                <View style={{ width: compact ? "100%" : 120, flexShrink: 0 }}>
+                  <FactoryProgressBar theme={theme} ratio={progress.ratio}
+                    tone={run.currentStageId === "rework" ? "warning" : "info"} />
+                </View>
+                <FactoryGhostButton theme={theme} icon="FileText" label={IMPERIAL_COPY.ctaBoard}
+                  onPress={() => onInspect(run)} />
+              </View>
+            );
+          })}
+        </View>
+      )}
+      {totalRuns > 0 && (
+        <View style={factoryStyles.row}>
+          <FactoryButton theme={theme} size="sm" label={`查看${IMPERIAL_COPY.all}`} onPress={onShowAll} />
+        </View>
+      )}
+    </FactoryCard>
   );
 }
 
@@ -85,6 +363,9 @@ export function FactoryOverviewScreen(props: PluginScreenProps) {
     setTrackedParam(paramRunId);
     setSelectedRunId(paramRunId);
   }
+  const [mode, setMode] = useState<OverviewMode>("desk");
+  const [deskRunId, setDeskRunId] = useState<string | null>(null);
+  const [showToolbar, setShowToolbar] = useState(false);
   const [filter, setFilter] = useState<OverviewFilterState>(DEFAULT_OVERVIEW_FILTER);
   const [managing, setManaging] = useState(false);
   const [selectedRunIds, setSelectedRunIds] = useState<string[]>([]);
@@ -98,11 +379,22 @@ export function FactoryOverviewScreen(props: PluginScreenProps) {
   const selectedRun = selectedRunId ? runs.find(run => run.id === selectedRunId) ?? null : null;
   const readOnly = factoryReadOnly(feed);
   const counts = summarizeOverviewCounts(runs, activeWorkspaceIds, hostOnline);
+  const queue = attentionQueueRuns(runs);
+  const runningList = activeRunningRuns(runs);
+  const rawDeskIndex = deskRunId ? queue.findIndex(run => run.id === deskRunId) : -1;
+  const nextDeskId = rawDeskIndex >= 0 ? deskRunId : (queue[0]?.id ?? null);
+  if (deskRunId !== nextDeskId) setDeskRunId(nextDeskId);
+  const currentDeskIndex = rawDeskIndex >= 0 ? rawDeskIndex : 0;
+  const currentDeskRun = queue[currentDeskIndex] ?? null;
+  const activeFilters = hasActiveOverviewFilters(filter);
+  const toolbarForced = activeFilters || managing;
+  const toolbarExpanded = showToolbar || toolbarForced;
   const filteredRuns = filterAndSortOverviewRuns(runs, filter, activeWorkspaceIds, hostOnline);
   const groups = groupOverviewRuns(filteredRuns, filter.groupBy);
   const deletableIds = new Set(deletableRunIds(filteredRuns));
   const selectedIds = new Set(selectedRunIds.filter(id => deletableIds.has(id)));
   if (selectedIds.size !== selectedRunIds.length) setSelectedRunIds([...selectedIds]);
+  const detailBackLabel = mode === "desk" ? "返回案头" : "返回卷宗";
 
   function openRun(runId: string | null) {
     setSelectedRunId(runId);
@@ -111,6 +403,24 @@ export function FactoryOverviewScreen(props: PluginScreenProps) {
 
   function resetFilter() {
     setFilter(DEFAULT_OVERVIEW_FILTER);
+  }
+
+  function reviewOnDesk(run: FactoryRun) {
+    setDeskRunId(run.id);
+    setMode("desk");
+  }
+
+  function showAllArchive(status: OverviewFilterState["status"] = "all") {
+    setFilter(current => ({ ...current, status }));
+    setMode("all");
+  }
+
+  function selectStatusCounter(status: "active" | "completed") {
+    setFilter(current => ({
+      ...current,
+      status: mode === "all" && current.status === status ? "all" : status,
+    }));
+    setMode("all");
   }
 
   function toggleSelect(runId: string) {
@@ -142,7 +452,7 @@ export function FactoryOverviewScreen(props: PluginScreenProps) {
 
   return (
     <ScrollView style={{ flex: 1, backgroundColor: theme.colors.surface0 }} contentContainerStyle={{
-      padding: layout.compact ? 12 : 20, width: "100%", maxWidth: 1280, alignSelf: "center", gap: 20,
+      padding: layout.compact ? 12 : 20, width: "100%", maxWidth: 1280, alignSelf: "center", gap: 16,
     }}>
       <FactoryNotices theme={theme} feed={feed} />
       {snapshot && selectedRunId ? (
@@ -154,73 +464,156 @@ export function FactoryOverviewScreen(props: PluginScreenProps) {
             snapshot={snapshot}
             readOnly={readOnly}
             workspaceArchived={isRunWorkspaceArchived(selectedRun.workspaceId, activeWorkspaceIds, hostOnline)}
+            backLabel={detailBackLabel}
             onBack={() => openRun(null)}
           />
         ) : (
           <FactoryCard theme={theme} compact={layout.compact} tone="warning">
             <FactoryText theme={theme} tone="warning">未找到对应的流水线记录（可能已被历史保留上限清理）。</FactoryText>
-            <FactoryButton theme={theme} icon="ArrowLeft" label="返回总览" onPress={() => openRun(null)} />
+            <FactoryButton theme={theme} icon="ArrowLeft" label={detailBackLabel} onPress={() => openRun(null)} />
           </FactoryCard>
         )
-      ) : (
+      ) : snapshot ? (
         <>
-          {snapshot && runs.length === 0 && <FactoryText theme={theme} tone="muted">
-            暂无流水线。在工作区中打开「软件工厂」开始任务。
-          </FactoryText>}
-          {runs.length > 0 && <FactoryOverviewToolbar
-            theme={theme}
-            layout={layout}
-            counts={counts}
-            filter={filter}
-            filteredCount={filteredRuns.length}
-            deletableFilteredCount={deletableIds.size}
-            managing={managing}
-            selectedCount={selectedIds.size}
-            deleting={deleting}
-            readOnly={readOnly}
-            onChangeFilter={patch => setFilter(current => ({ ...current, ...patch }))}
-            onResetFilter={resetFilter}
-            onToggleManaging={() => {
-              setManaging(value => !value);
-              setSelectedRunIds([]);
-            }}
-            onSelectAllDeletable={() => setSelectedRunIds([...deletableIds])}
-            onClearSelection={() => setSelectedRunIds([])}
-            onDeleteSelected={() => void deleteRuns([...selectedIds])}
-          />}
-          {runs.length > 0 && filteredRuns.length === 0 && (
-            <FactoryCard theme={theme} compact={layout.compact}>
-              <FactoryText theme={theme} kind="title">没有匹配的流水线记录</FactoryText>
-              <FactoryButton theme={theme} label="重置筛选" onPress={resetFilter} />
-            </FactoryCard>
+          <FactoryCard theme={theme} compact>
+            <View style={[factoryStyles.row, { justifyContent: "space-between", gap: 10 }]}>
+              <View style={[factoryStyles.row, { gap: 6 }]}>
+                <StatusCounter
+                  theme={theme}
+                  label={IMPERIAL_COPY.pending}
+                  count={counts.attention}
+                  warning={counts.attention > 0}
+                  active={mode === "desk"}
+                  onPress={() => setMode("desk")}
+                />
+                <StatusCounter
+                  theme={theme}
+                  label={IMPERIAL_COPY.running}
+                  count={counts.active}
+                  active={mode === "all" && filter.status === "active"}
+                  onPress={() => selectStatusCounter("active")}
+                />
+                <StatusCounter
+                  theme={theme}
+                  label={IMPERIAL_COPY.done}
+                  count={counts.completed}
+                  active={mode === "all" && filter.status === "completed"}
+                  onPress={() => selectStatusCounter("completed")}
+                />
+              </View>
+              <ModeSwitch theme={theme} mode={mode} onChange={setMode} />
+            </View>
+          </FactoryCard>
+
+          {mode === "desk" ? (
+            currentDeskRun ? (
+              <DeskMemorialView
+                key={currentDeskRun.id}
+                props={props}
+                run={currentDeskRun}
+                queue={queue}
+                currentIndex={currentDeskIndex}
+                readOnly={readOnly}
+                workspaceArchived={isRunWorkspaceArchived(currentDeskRun.workspaceId, activeWorkspaceIds, hostOnline)}
+                runningCount={runningList.length}
+                onSelectRun={setDeskRunId}
+                onPrev={() => setDeskRunId(queue[currentDeskIndex - 1]?.id ?? null)}
+                onNext={() => setDeskRunId(queue[currentDeskIndex + 1]?.id ?? null)}
+                onInspect={run => openRun(run.id)}
+                onShowAll={() => showAllArchive("all")}
+              />
+            ) : (
+              <DeskEmptyView
+                theme={theme}
+                compact={layout.compact}
+                runningList={runningList}
+                totalRuns={runs.length}
+                onInspect={run => openRun(run.id)}
+                onShowAll={() => showAllArchive("all")}
+              />
+            )
+          ) : (
+            <>
+              {runs.length === 0 && (
+                <FactoryText theme={theme} tone="muted">
+                  暂无流水线。在工作区中打开「软件工厂」开始任务。
+                </FactoryText>
+              )}
+              {runs.length > 0 && (
+                <View style={[factoryStyles.row, { justifyContent: "space-between", paddingHorizontal: 2 }]}>
+                  <FactoryText theme={theme} kind="small" tone="muted">
+                    {activeFilters ? `显示 ${filteredRuns.length} / ${counts.total} 份` : `共 ${counts.total} 份卷宗`}
+                  </FactoryText>
+                  <View style={[factoryStyles.row, { gap: 4 }]}>
+                    {activeFilters && <FactoryGhostButton theme={theme} label="重置筛选" onPress={resetFilter} />}
+                    <FactoryGhostButton
+                      theme={theme}
+                      icon="Search"
+                      active={toolbarExpanded}
+                      disabled={toolbarForced}
+                      label={`${IMPERIAL_COPY.filterToggle} ${toolbarExpanded ? "▴" : "▾"}`}
+                      onPress={() => setShowToolbar(value => !value)}
+                    />
+                  </View>
+                </View>
+              )}
+              {runs.length > 0 && toolbarExpanded && <FactoryOverviewToolbar
+                theme={theme}
+                layout={layout}
+                counts={counts}
+                filter={filter}
+                filteredCount={filteredRuns.length}
+                deletableFilteredCount={deletableIds.size}
+                managing={managing}
+                selectedCount={selectedIds.size}
+                deleting={deleting}
+                readOnly={readOnly}
+                onChangeFilter={patch => setFilter(current => ({ ...current, ...patch }))}
+                onResetFilter={resetFilter}
+                onToggleManaging={() => {
+                  setManaging(value => !value);
+                  setSelectedRunIds([]);
+                }}
+                onSelectAllDeletable={() => setSelectedRunIds([...deletableIds])}
+                onClearSelection={() => setSelectedRunIds([])}
+                onDeleteSelected={() => void deleteRuns([...selectedIds])}
+              />}
+              {runs.length > 0 && filteredRuns.length === 0 && (
+                <FactoryCard theme={theme} compact={layout.compact}>
+                  <FactoryText theme={theme} kind="title">没有匹配的流水线记录</FactoryText>
+                  <FactoryButton theme={theme} label="重置筛选" onPress={resetFilter} />
+                </FactoryCard>
+              )}
+              {groups.map(group => {
+                const key = `${filter.groupBy}:${group.key}`;
+                return <FactoryOverviewSection
+                  key={key}
+                  screenProps={props}
+                  group={group}
+                  activeWorkspaceIds={activeWorkspaceIds}
+                  hostOnline={hostOnline}
+                  density={filter.density}
+                  readOnly={readOnly || deleting}
+                  managing={managing}
+                  selectedIds={selectedIds}
+                  collapsed={collapsedOverrides[key] ?? group.defaultCollapsed}
+                  visibleLimit={groupLimits[key] ?? INITIAL_GROUP_LIMIT}
+                  onToggleCollapse={() => setCollapsedOverrides(current => ({
+                    ...current, [key]: !(current[key] ?? group.defaultCollapsed),
+                  }))}
+                  onShowMore={() => setGroupLimits(current => ({
+                    ...current, [key]: (current[key] ?? INITIAL_GROUP_LIMIT) + 20,
+                  }))}
+                  onInspect={run => openRun(run.id)}
+                  onReviewOnDesk={reviewOnDesk}
+                  onToggleSelect={toggleSelect}
+                  onDeleteRun={runId => deleteRuns([runId])}
+                />;
+              })}
+            </>
           )}
-          {groups.map(group => {
-            const key = `${filter.groupBy}:${group.key}`;
-            return <FactoryOverviewSection
-              key={key}
-              screenProps={props}
-              group={group}
-              activeWorkspaceIds={activeWorkspaceIds}
-              hostOnline={hostOnline}
-              density={filter.density}
-              readOnly={readOnly || deleting}
-              managing={managing}
-              selectedIds={selectedIds}
-              collapsed={collapsedOverrides[key] ?? group.defaultCollapsed}
-              visibleLimit={groupLimits[key] ?? INITIAL_GROUP_LIMIT}
-              onToggleCollapse={() => setCollapsedOverrides(current => ({
-                ...current, [key]: !(current[key] ?? group.defaultCollapsed),
-              }))}
-              onShowMore={() => setGroupLimits(current => ({
-                ...current, [key]: (current[key] ?? INITIAL_GROUP_LIMIT) + 20,
-              }))}
-              onInspect={run => openRun(run.id)}
-              onToggleSelect={toggleSelect}
-              onDeleteRun={runId => deleteRuns([runId])}
-            />;
-          })}
         </>
-      )}
+      ) : null}
     </ScrollView>
   );
 }

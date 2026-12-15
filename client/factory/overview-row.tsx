@@ -4,8 +4,8 @@ import { useRef, useState } from "react";
 import { Pressable, View } from "react-native";
 import { FACTORY_ROLE_LABELS, manualCompleteTarget, type FactoryRun } from "../../shared/factory";
 import {
-  isRunWorkspaceArchived, needsUserAttention, runStatusPresentation, runTitle, safeFactoryUrl, stageTitle,
-  type FactoryTone,
+  IMPERIAL_COPY, isRunWorkspaceArchived, needsUserAttention, runStatusPresentation, runTitle, safeFactoryUrl,
+  stageTitle, type FactoryTone,
 } from "./model";
 import {
   formatOverviewSubtitle,
@@ -75,7 +75,7 @@ function OverviewPrAction({ theme, url, compact }: { theme: FactoryTheme; url: s
 }
 
 function OverviewRun({ screenProps, run, workspaceArchived, density, readOnly, managing, selected,
-  onInspect, onToggleSelect, onDeleteRun }: {
+  onInspect, onReviewOnDesk, onToggleSelect, onDeleteRun }: {
   screenProps: PluginScreenProps;
   run: FactoryRun;
   workspaceArchived: boolean;
@@ -84,6 +84,7 @@ function OverviewRun({ screenProps, run, workspaceArchived, density, readOnly, m
   managing: boolean;
   selected: boolean;
   onInspect(run: FactoryRun): void;
+  onReviewOnDesk?: (run: FactoryRun) => void;
   onToggleSelect(runId: string): void;
   onDeleteRun(runId: string): Promise<void>;
 }) {
@@ -96,13 +97,16 @@ function OverviewRun({ screenProps, run, workspaceArchived, density, readOnly, m
   const deleteInFlight = useRef(false);
   const compact = density === "compact";
   const inlineActions = compact && !layout.compact;
+  const attention = needsUserAttention(run);
   const deletable = isDeletableRun(run);
   const selectable = managing && deletable;
   const canDelete = !managing && !readOnly && deletable;
   const confirmingDelete = (canDelete || deleting) && deleteRevision === run.revision;
   if (deleteRevision !== null && !confirmingDelete) setDeleteRevision(null);
   const gate = run.pendingGate;
-  const gateExpanded = gate !== null && openGateId === gate.id;
+  const showDeskAction = Boolean(onReviewOnDesk && attention && !managing);
+  const showInlineGate = !onReviewOnDesk && gate !== null;
+  const gateExpanded = showInlineGate && openGateId === gate.id;
   const [label, tone] = runStatusPresentation(run);
   const title = runTitle(run);
   const subtitle = formatOverviewSubtitle(run);
@@ -174,8 +178,12 @@ function OverviewRun({ screenProps, run, workspaceArchived, density, readOnly, m
   const gateLabel = gateExpanded ? "收起确认" : "处理确认";
   const toggleGate = () => setOpenGateId(gateExpanded ? null : gate?.id ?? null);
   const actions = <>
-    {!compact && !managing && <FactoryButton theme={theme} icon="FileText" label="查看记录" onPress={() => onInspect(run)} />}
-    {gate && (compact || gateExpanded || readOnly || (workspaceArchived && !manualCompleteTarget(run)) ? (
+    {!compact && !managing && <FactoryButton theme={theme} icon="FileText" label={IMPERIAL_COPY.ctaBoard} onPress={() => onInspect(run)} />}
+    {showDeskAction && onReviewOnDesk && (
+      <FactoryButton theme={theme} size={compact ? "sm" : "default"} variant="primary" icon="ShieldCheck"
+        label={IMPERIAL_COPY.ctaReview} onPress={() => onReviewOnDesk(run)} />
+    )}
+    {showInlineGate && (compact || gateExpanded || readOnly || (workspaceArchived && !manualCompleteTarget(run)) ? (
       <OverviewAction theme={theme} label={gateLabel} icon="ShieldCheck" tone="warning"
         expanded={gateExpanded} onPress={toggleGate} />
     ) : <FactoryButton theme={theme} label={gateLabel} icon="ShieldCheck" variant="primary" onPress={toggleGate} />)}
@@ -185,8 +193,8 @@ function OverviewRun({ screenProps, run, workspaceArchived, density, readOnly, m
       disabled={deleting} onPress={() => setDeleteRevision(run.revision)} />}
   </>;
 
-  const actionBar = (!compact && !managing) || gate || !workspaceArchived || run.prUrl || (canDelete && !confirmingDelete) ? (
-    <View style={{ ...factoryStyles.row, gap: compact ? 2 : 8, maxWidth: inlineActions ? "46%" : undefined }}>{actions}</View>
+  const actionBar = (!compact && !managing) || showDeskAction || showInlineGate || !workspaceArchived || run.prUrl || (canDelete && !confirmingDelete) ? (
+    <View style={{ ...factoryStyles.row, gap: compact ? 4 : 8, maxWidth: inlineActions ? "46%" : undefined }}>{actions}</View>
   ) : null;
   const content = <>
     {inlineActions ? <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>{main}{actionBar}</View> : <>{main}{actionBar}</>}
@@ -198,7 +206,7 @@ function OverviewRun({ screenProps, run, workspaceArchived, density, readOnly, m
         <FactoryButton theme={theme} label="取消" disabled={deleting} onPress={() => setDeleteRevision(null)} />
       </View>
     </FactoryCard>}
-    {run.pendingPermission && <FactoryErrorBoundary key={run.pendingPermission.permissionId} label="待授权" theme={theme}>
+    {!onReviewOnDesk && run.pendingPermission && <FactoryErrorBoundary key={run.pendingPermission.permissionId} label="待授权" theme={theme}>
       <FactoryPermissionCard overview workspaceArchived={workspaceArchived} host={host} theme={theme} layout={layout}
         navigation={navigation} run={run} readOnly={readOnly} />
     </FactoryErrorBoundary>}
@@ -208,9 +216,8 @@ function OverviewRun({ screenProps, run, workspaceArchived, density, readOnly, m
   </>;
 
   if (!compact) return <FactoryCard theme={theme} compact={layout.compact}
-    tone={gate || run.pendingPermission ? "warning" : undefined}>{content}</FactoryCard>;
+    tone={attention ? "warning" : undefined}>{content}</FactoryCard>;
 
-  const attention = needsUserAttention(run);
   return <View style={{
     backgroundColor: colors.surface1, borderWidth: 1, borderColor: selected ? colors.accent : colors.border,
     borderLeftWidth: attention ? 3 : 1,
@@ -222,7 +229,7 @@ function OverviewRun({ screenProps, run, workspaceArchived, density, readOnly, m
 export function FactoryOverviewSection({
   screenProps, group, activeWorkspaceIds, hostOnline, density, readOnly,
   managing, selectedIds, collapsed, visibleLimit,
-  onToggleCollapse, onShowMore, onInspect, onToggleSelect, onDeleteRun,
+  onToggleCollapse, onShowMore, onInspect, onReviewOnDesk, onToggleSelect, onDeleteRun,
 }: {
   screenProps: PluginScreenProps;
   group: OverviewGroup;
@@ -237,6 +244,7 @@ export function FactoryOverviewSection({
   onToggleCollapse(): void;
   onShowMore(): void;
   onInspect(run: FactoryRun): void;
+  onReviewOnDesk?: (run: FactoryRun) => void;
   onToggleSelect(runId: string): void;
   onDeleteRun(runId: string): Promise<void>;
 }) {
@@ -255,7 +263,7 @@ export function FactoryOverviewSection({
         <OverviewRun key={run.id} screenProps={screenProps} run={run} density={density} readOnly={readOnly}
           workspaceArchived={isRunWorkspaceArchived(run.workspaceId, activeWorkspaceIds, hostOnline)}
           managing={managing} selected={selectedIds.has(run.id)} onInspect={onInspect}
-          onToggleSelect={onToggleSelect} onDeleteRun={onDeleteRun} />
+          onReviewOnDesk={onReviewOnDesk} onToggleSelect={onToggleSelect} onDeleteRun={onDeleteRun} />
       ))}
       {remaining > 0 && <OverviewAction theme={theme} icon="ChevronDown"
         label={`展开更多（剩余 ${remaining} 条）`} onPress={onShowMore} />}
