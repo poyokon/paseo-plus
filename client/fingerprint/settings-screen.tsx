@@ -49,11 +49,11 @@ export function FingerprintSettingsScreen({ theme, layout }: PluginSurfaceProps)
     try {
       const ok = await settings.save(next, settings.revision);
       if (!ok) {
-        setDraft(settings.values);
+        setSyncedRev(null);
         toast.error("设置已被其他窗口更新，请重试");
       }
     } catch (error) {
-      setDraft(settings.values);
+      setSyncedRev(null);
       toast.error(error instanceof Error ? error.message : "保存会话指纹设置失败");
     } finally {
       setSaving(false);
