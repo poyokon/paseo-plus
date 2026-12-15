@@ -10,6 +10,8 @@ export const StageVerdictSchema = z.object({
   ]),
   summary: z.string(),
   acceptanceCriteria: optionalStrings,
+  issueTitle: optionalText,
+  issueBody: optionalText,
   implementerRole: FactoryImplementerRoleSchema.optional(),
   skipDesign: z.boolean().optional(),
   designNotes: optionalText,
@@ -62,7 +64,7 @@ export function isAutomatic(id: FactoryStageId): id is AutomaticStage {
 const implementation = "提供 changedFiles、verificationCommands 字符串数组和 commitSha（字符串或 null）。";
 const humanGate = "等待人工决定，禁止代为放行。";
 const instructions: Record<FactoryStageId, string> = {
-  intake: "提供 acceptanceCriteria 字符串数组、implementerRole（developer 或 lead）和布尔值 skipDesign。",
+  intake: "提供 acceptanceCriteria 字符串数组、implementerRole（developer 或 lead）和布尔值 skipDesign；若需创建远端 Issue，同时提供提炼且脱敏的 issueTitle 与 issueBody（严禁原样复制用户提示词，不得包含本地路径、内网地址、凭据或 AI/工具署名）。",
   design: "用 designNotes 记录设计，需要人工裁决时返回 escalate。",
   implement: implementation,
   test: "通过时 verificationCommands 必须列出至少一条实际执行的验证命令，缺少证据返回 blocked。验收不通过返回 rework，用 findings 字符串数组列出问题。",
@@ -80,7 +82,7 @@ export function formatVerdictInstruction(stageId: FactoryStageId): string {
   return [
     "当前阶段：" + FACTORY_STAGE_META[stageId].title + "。" + instructions[stageId],
     decision === "blocked" ? "仅可返回 blocked。" : "成功时 decision 为 " + decision + "。",
-    "无法继续时返回 blocked 并说明原因。请在回复末尾附一个 ```factory-result JSON 代码块，保留 decision 和 summary 字段，按实际结果填写：",
+    "无法继续时返回 blocked 并说明原因。summary 建议分段并使用要点列表，若需人工在多个方案中选择请分行列出（如「选项 A：…」）。请在回复末尾附一个 ```factory-result JSON 代码块，保留 decision 和 summary 字段，按实际结果填写：",
     "```factory-result",
     JSON.stringify({ decision, summary: "阶段结论与依据" }),
     "```",

@@ -458,13 +458,14 @@ test("direct provider handshake, prompt, replay, native approval and dashboard r
   const { connection, events, last, send } = await connect(provider);
   assert.equal(connection.version, 1);
   assert.ok(connection.capabilities.includes("permission"));
+  assert.ok(!connection.capabilities.includes("timeline.plugin"));
   assert.ok(!connection.capabilities.includes("prompt.image"));
   await send({ type: "catalog", requestId: "catalog" });
   const catalog = last("catalog")!.catalog;
   assert.equal(catalog.defaultModel, "standard-delivery");
   assert.equal(catalog.defaultMode, "strict-gates");
   assert.deepEqual(catalog.models.map(m => m.id), ["standard-delivery", "quick-fix"]);
-  assert.deepEqual(catalog.modes.map(m => m.id), ["strict-gates", "step-by-step", "local-checks"]);
+  assert.deepEqual(catalog.modes.map(m => m.id), ["strict-gates", "step-by-step", "local-checks", "stage-review"]);
   await send(openRequest);
   assert.deepEqual(events.slice(1).map(e => e.type), ["session.opened", "session.config", "session.ready"]);
   await send({ type: "session.configure", sessionId: "session", requestId: "c", changes: { model: "quick-fix", mode: "local-checks" } });
@@ -480,7 +481,9 @@ test("direct provider handshake, prompt, replay, native approval and dashboard r
   assert.equal(release.templateId, "quick-fix");
   assert.equal(events.filter(e => e.type === "session.prompt_result").length, 1);
   assert.equal(last("session.turn")?.state, "completed");
-  const card = f.cards.at(-1)!;
+  assert.ok(!events.some(e => e.type === "timeline.item" && e.item.type === "plugin"));
+  const card = await waitUntil(() => f.cards.findLast(item =>
+    (item.data as { pendingGateTitle?: string | null }).pendingGateTitle));
   assert.ok(!("pluginId" in card));
   assert.ok(card.type === "plugin" && card.kind === FACTORY_TIMELINE_KIND);
   assert.equal(FactoryTimelineDataSchema.parse(card.data).runId, release.id);
@@ -776,6 +779,7 @@ test("child agent permission waits in-place, resolves via respondPermission and 
   }];
   const listeners = new Set<(update: { kind: "upsert"; agent: { pendingPermissions: typeof pendingPermissions } }) => void>();
   const responses: unknown[] = [];
+  const appendedTimeline: Record<string, unknown>[] = [];
   let waitCount = 0;
   let latestPrompt = "";
   const agent = {
@@ -797,6 +801,10 @@ test("child agent permission waits in-place, resolves via respondPermission and 
       for (const listener of listeners) listener({ kind: "upsert", agent: { pendingPermissions } });
     },
     timeline: {
+      async append(item: Record<string, unknown>) {
+        appendedTimeline.push(item);
+        return { seq: appendedTimeline.length, epoch: "e" };
+      },
       async refetch() {
         return {
           entries: [
@@ -841,8 +849,10 @@ test("child agent permission waits in-place, resolves via respondPermission and 
   const provider = createFactoryProvider(engine);
   t.after(() => provider.close());
   provider.remember({ agentId: "parent", workspaceId: "w", cwd: "repo", paseo });
-  const { send, last } = await connect(provider);
+  const { send } = await connect(provider);
+  const legacy = await connect(provider, false);
   await send(openRequest);
+  await legacy.send(openRequest);
   const started = await engine.startRun({ ...input, providerAgentId: "parent", gatePolicy: "step-by-step" }, paseo);
   const waiting = await waitUntil(() => {
     const latest = snapshots.at(-1);
@@ -851,9 +861,17 @@ test("child agent permission waits in-place, resolves via respondPermission and 
   assert.equal(waiting.status, "running");
   assert.equal(waiting.pendingGate, null);
   assert.equal(waiting.roleAgents.supervisor?.status, "permission");
-  const card = last("timeline.item")!.item;
-  assert.ok(card.type === "notification");
-  assert.match(card.message, /授权/);
+  const card = await waitUntil(() => appendedTimeline.findLast(item =>
+    (item.data as { pendingPermission?: { permissionId?: string } | null })?.pendingPermission?.permissionId === "perm-1"));
+  assert.equal(card.type, "plugin");
+  assert.equal("pluginId" in card, false);
+  const timeline = FactoryTimelineDataSchema.parse(card.data);
+  assert.equal(timeline.pendingPermission?.permissionId, "perm-1");
+  assert.equal(timeline.runId, started.id);
+  assert.match(timeline.summary, /授权/);
+  const notice = legacy.last("timeline.item")!.item;
+  assert.ok(notice.type === "notification");
+  assert.match(notice.message, /授权/);
   const request = { runId: started.id, agentId: agent.id, permissionId: "perm-1", behavior: "allow" } as const;
   await assert.rejects(engine.respondPermission({ ...request, agentId: "stale" }, paseo), /失效/);
   await assert.rejects(engine.respondPermission({ ...request, permissionId: "stale" }, paseo), /失效/);
@@ -886,7 +904,12 @@ test("intake auto-creates issue on private repos, confirms on public repos, and 
     throw new Error("unexpected command: " + cmd);
   };
 
-  const privateApi = fakePaseo([proceed, proceed, proceed, pass, ready]);
+  const intakeWithDraft = verdict("proceed", {
+    issueTitle: "Add search endpoint and UI filter",
+    issueBody: "## Scope\n\nImplement search filtering with full test coverage.",
+    acceptanceCriteria: ["Search endpoint returns filtered results"],
+  });
+  const privateApi = fakePaseo([intakeWithDraft, proceed, proceed, pass, ready]);
   const privateEngine = new FactoryOrchestrator({
     store: new FactoryStore(path + ".priv"),
     settings: async () => FactorySettingsSchema.parse({}),
@@ -898,7 +921,7 @@ test("intake auto-creates issue on private repos, confirms on public repos, and 
   const privAbort = new AbortController();
   t.after(() => privAbort.abort());
   await privateEngine.subscribe("w", async s => { if (s.runs[0]) privSnaps.push(s.runs[0]); }, privAbort.signal, privateApi.paseo);
-  await privateEngine.startRun(input, privateApi.paseo);
+  await privateEngine.startRun({ ...input, requirement: "帮我随便加个搜索功能，参考我本地的笔记" }, privateApi.paseo);
   const privRelease = await waitUntil(() => {
     const latest = privSnaps.at(-1);
     return latest?.pendingGate?.kind === "release" ? latest : undefined;
@@ -906,6 +929,11 @@ test("intake auto-creates issue on private repos, confirms on public repos, and 
   assert.equal(privRelease.issueNumber, 88);
   assert.equal(privRelease.issueUrl, "https://github.com/acme/demo/issues/88");
   assert.match(privRelease.prBody ?? "", /Closes #88/);
+  const createCmd = commands.find(line => line.startsWith("gh issue create")) ?? "";
+  assert.match(createCmd, /Add search endpoint and UI filter/);
+  assert.match(createCmd, /Implement search filtering with full test coverage/);
+  assert.doesNotMatch(createCmd, /帮我随便加个搜索功能/);
+  assert.doesNotMatch(createCmd, /Created by Paseo Software Factory/);
 
   const publicApi = fakePaseo([proceed, proceed, proceed, pass, ready]);
   const publicEngine = new FactoryOrchestrator({
@@ -1032,6 +1060,48 @@ test("factory check authorization follows the current dispatch and stops on new 
   assert.equal(localChecksFor(id), undefined);
   testing.resolve(pass);
   await f.gate("release");
+});
+
+test("stage review is paused on restart until the original dispatch is resumed", async t => {
+  const f = await fixture(t, [deferred().promise]);
+  const run = await f.engine.startRun({ ...input, reviewLocalChecks: true, reviewStageActions: true }, f.paseo);
+  const { agentId } = await waitUntil(() => f.calls[0]);
+  await f.engine.close();
+  const restarted = f.openEngine();
+  assert.equal(await restarted.resolveWorkerContext(agentId, run.id), undefined);
+  await restarted.controlRun({ runId: run.id, action: "resume" }, f.paseo);
+  const checks = await restarted.resolveWorkerContext(agentId, run.id);
+  assert.ok(checks);
+  assert.equal(checks.messageId, f.created[0].clientMessageId);
+  assert.equal(f.calls.length, 1);
+  await restarted.controlRun({ runId: run.id, action: "cancel" }, f.paseo);
+  assert.equal(checks.current(), false);
+});
+
+test("stage review recovery requires opt-in and the active unsuperseded worker round", async t => {
+  for (const enabled of [false, true]) {
+    const testing = deferred();
+    const f = await fixture(t, [proceed, proceed, proceed, testing.promise, ready]);
+    const run = await f.engine.startRun({ ...input, reviewLocalChecks: true, reviewStageActions: enabled }, f.paseo);
+    const current = await f.waitFor(item => item.currentStageId === "test" && !!item.activeAgentId);
+    const id = current.activeAgentId!;
+    const recovered = await f.engine.resolveWorkerContext(id, run.id);
+    assert.equal(Boolean(recovered), enabled);
+    if (enabled) {
+      assert.ok(recovered);
+      assert.ok(recovered.current());
+      assert.equal(recovered.messageId, f.created.at(-1)!.clientMessageId);
+      assert.equal(recovered.stageId, "test");
+    }
+    assert.equal(await f.engine.resolveWorkerContext(f.created[2].agentId!, run.id), undefined);
+    assert.equal(await f.engine.resolveWorkerContext(id, "another-run"), undefined);
+    await f.engine.supplement(run.id, "暂缓测试");
+    assert.ok(!recovered?.current());
+    assert.equal(await f.engine.resolveWorkerContext(id, run.id), undefined);
+    testing.resolve(pass);
+    await f.gate("release");
+    assert.equal(await f.engine.resolveWorkerContext(id, run.id), undefined);
+  }
 });
 
 test("partially corrupt storage keeps valid runs readable without restart or action overwrites", async t => {
@@ -1190,6 +1260,74 @@ test("legacy issue confirmations require a new preview and damaged storage block
   }, api.paseo), /禁止写入/);
   assert.equal(sends, 0);
   assert.equal(await readFile(path, "utf8"), damaged);
+});
+
+test("provider appends plugin cards without hardcoded pluginId, survives append failure, and falls back to notification", async t => {
+  const f = await fixture(t, [deferred().promise]);
+  const provider = createFactoryProvider(f.engine);
+  t.after(() => provider.close());
+
+  const appended: Record<string, unknown>[] = [];
+  let failNext = true;
+  const fallbackPaseo = {
+    ...f.paseo,
+    agents: {
+      ...f.paseo.agents,
+      ref: (id: string) => id === "parent" ? {
+        id,
+        refresh: async () => null,
+        timeline: {
+          async append(item: Record<string, unknown>) {
+            if (failNext) {
+              failNext = false;
+              throw new Error("append failed");
+            }
+            appended.push(item);
+            return { seq: appended.length, epoch: "e" };
+          },
+        },
+      } : f.paseo.agents.ref(id),
+    },
+  } as unknown as PaseoApi;
+
+  provider.remember({ agentId: "parent", workspaceId: "w", cwd: "repo", paseo: fallbackPaseo });
+  const { connection, events, send } = await connect(provider);
+  assert.ok(!connection.capabilities.includes("timeline.plugin"));
+  await send(openRequest);
+  await send(message("排查工厂启动报错"));
+  await waitUntil(() => f.calls[0]);
+  await f.engine.controlRun({ runId: f.latest()!.id, action: "pause" }, fallbackPaseo);
+  const paused = await waitUntil(() => appended.find(item =>
+    (item.data as { status?: string })?.status === "paused"));
+  assert.equal(paused.type, "plugin");
+  assert.equal(paused.kind, FACTORY_TIMELINE_KIND);
+  assert.equal("pluginId" in paused, false);
+  assert.ok(!events.some(event => event.type === "timeline.item" && event.item.type === "plugin"));
+  assert.ok(!events.some(event => event.type === "session.runtime_failed"));
+
+  const noAppendPaseo = {
+    ...f.paseo,
+    agents: {
+      ...f.paseo.agents,
+      ref: (id: string) => id === "legacy" ? undefined : f.paseo.agents.ref(id),
+    },
+  } as unknown as PaseoApi;
+  const f2 = await fixture(t, [deferred().promise]);
+  const legacyProvider = createFactoryProvider(f2.engine);
+  t.after(() => legacyProvider.close());
+  legacyProvider.remember({ agentId: "legacy", workspaceId: "w", cwd: "repo", paseo: noAppendPaseo });
+  const legacy = await connect(legacyProvider);
+  await legacy.send({
+    ...openRequest,
+    sessionId: "legacy-session",
+    config: { ...openRequest.config, env: { [FACTORY_AGENT_ENV]: "legacy" } },
+  });
+  await legacy.send(message("兼容旧宿主", "legacy-session"));
+  const notice = await waitUntil(() => legacy.events.find(event =>
+    event.type === "timeline.item" && event.item.type === "notification"));
+  assert.equal(notice.type, "timeline.item");
+  assert.equal(notice.item.type, "notification");
+  assert.ok(!legacy.events.some(event => event.type === "timeline.item" && event.item.type === "plugin"));
 });
 
 const correction = "[genui] Your last reply has ```ui blocks the user sees as errors:\n\nBlock 1:\ninvalid\n\n" +

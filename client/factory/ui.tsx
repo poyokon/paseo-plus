@@ -1,13 +1,21 @@
 import { openExternalUrl, useWorkspaceLayout, type PluginHostProps, type PluginSurfaceProps } from "@getpaseo/plugin/client";
 import { Icon, useToast } from "@getpaseo/plugin/client/ui";
 import { Component, type ReactNode } from "react";
-import { Pressable, StyleSheet, Text, View } from "react-native";
+import { Platform, Pressable, StyleSheet, Text, View } from "react-native";
+import { parseFormattedBlocks, parseInlineSegments, type FormattedBlock } from "./format";
 import { navigateFactoryAgent, safeFactoryUrl, type FactoryTone } from "./model";
 import type { FactoryFeed } from "./store";
 
 export type FactoryTheme = PluginHostProps["theme"] & {
-  readonly fontSize?: { readonly base?: number; readonly sm?: number; readonly lg?: number };
+  readonly fontSize?: {
+    readonly base?: number;
+    readonly sm?: number;
+    readonly lg?: number;
+    readonly code?: number;
+  };
 };
+
+const MONOSPACE_FONT = Platform.select({ ios: "Menlo", android: "monospace", default: "monospace" });
 
 export const factoryStyles = StyleSheet.create({
   row: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 },
@@ -33,14 +41,177 @@ export function FactoryText({ theme, children, kind = "body", tone, lines, selec
   lines?: number;
   selectable?: boolean;
 }) {
+  const fontSize = kind === "title" ? theme.fontSize?.lg ?? 18 : kind === "small" ?
+    theme.fontSize?.sm ?? 12 : theme.fontSize?.base ?? 14;
   return (
     <Text selectable={selectable} numberOfLines={lines} style={{
       color: tone ? toneColor(theme, tone) : theme.colors.foreground,
-      fontSize: kind === "title" ? theme.fontSize?.lg ?? 18 : kind === "small" ?
-        theme.fontSize?.sm ?? 12 : theme.fontSize?.base ?? 14,
+      fontSize,
+      lineHeight: Math.round(fontSize * (kind === "title" ? 1.35 : 1.55)),
       fontWeight: kind === "title" ? "700" : "400",
       flexShrink: 1,
     }}>{children}</Text>
+  );
+}
+
+function FormattedInline({ theme, text, tone, kind = "body", bold }: {
+  theme: FactoryTheme;
+  text: string;
+  tone?: FactoryTone;
+  kind?: "body" | "small";
+  bold?: boolean;
+}) {
+  const baseSize = kind === "small" ? theme.fontSize?.sm ?? 12 : theme.fontSize?.base ?? 14;
+  const codeSize = Math.max(11, Math.min(baseSize, theme.fontSize?.code ?? baseSize - 1));
+  const color = tone ? toneColor(theme, tone) : theme.colors.foreground;
+  const segments = parseInlineSegments(text);
+  return (
+    <Text selectable style={{
+      color,
+      fontSize: baseSize,
+      lineHeight: Math.round(baseSize * 1.6),
+      fontWeight: bold ? "700" : "400",
+      flexShrink: 1,
+    }}>
+      {segments.map((segment, index) => {
+        if (segment.kind === "bold") {
+          return <Text key={index} style={{ fontWeight: "700", color }}>{segment.text}</Text>;
+        }
+        if (segment.kind === "code") {
+          return (
+            <Text key={index} style={{
+              fontFamily: MONOSPACE_FONT,
+              fontSize: codeSize,
+              color: theme.colors.accent,
+              backgroundColor: theme.colors.surface0,
+            }}>{" "}{segment.text}{" "}</Text>
+          );
+        }
+        return segment.text;
+      })}
+    </Text>
+  );
+}
+
+function FormattedBlockView({ theme, block, tone, kind = "body", index }: {
+  theme: FactoryTheme;
+  block: FormattedBlock;
+  tone?: FactoryTone;
+  kind?: "body" | "small";
+  index: number;
+}) {
+  const baseSize = kind === "small" ? theme.fontSize?.sm ?? 12 : theme.fontSize?.base ?? 14;
+  const codeSize = theme.fontSize?.code ?? theme.fontSize?.sm ?? 12;
+
+  if (block.kind === "heading") {
+    const headingSize = block.level === 1 ? (theme.fontSize?.lg ?? 17) : block.level === 2 ? baseSize + 1 : baseSize;
+    return (
+      <Text selectable style={{
+        color: tone ? toneColor(theme, tone) : theme.colors.foreground,
+        fontSize: headingSize,
+        lineHeight: Math.round(headingSize * 1.4),
+        fontWeight: "700",
+        marginTop: index > 0 ? 4 : 0,
+        flexShrink: 1,
+      }}>{block.text}</Text>
+    );
+  }
+
+  if (block.kind === "code") {
+    return (
+      <View style={{
+        backgroundColor: theme.colors.surface0,
+        borderColor: theme.colors.border,
+        borderWidth: 1,
+        borderRadius: 8,
+        padding: 10,
+      }}>
+        <Text selectable style={{
+          color: theme.colors.foreground,
+          fontFamily: MONOSPACE_FONT,
+          fontSize: codeSize,
+          lineHeight: Math.round(codeSize * 1.5),
+        }}>{block.text}</Text>
+      </View>
+    );
+  }
+
+  if (block.kind === "kv") {
+    return (
+      <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "baseline", gap: 6 }}>
+        <Text style={{
+          color: theme.colors.foregroundMuted,
+          fontSize: theme.fontSize?.sm ?? 12,
+          lineHeight: Math.round((theme.fontSize?.sm ?? 12) * 1.5),
+          fontWeight: "600",
+        }}>{block.label}</Text>
+        <View style={{ flex: 1, minWidth: 140 }}>
+          <FormattedInline theme={theme} text={block.value} tone={tone} kind={kind} />
+        </View>
+      </View>
+    );
+  }
+
+  if (block.kind === "bullet") {
+    return (
+      <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 8 }}>
+        {block.badgeTone ? (
+          <View style={{
+            backgroundColor: theme.colors.surface0,
+            borderColor: toneColor(theme, block.badgeTone),
+            borderWidth: 1,
+            borderRadius: 6,
+            paddingHorizontal: 6,
+            paddingVertical: 1,
+            marginTop: 2,
+          }}>
+            <Text style={{
+              color: toneColor(theme, block.badgeTone),
+              fontSize: Math.max(10, (theme.fontSize?.sm ?? 12) - 1),
+              fontWeight: "700",
+            }}>{block.marker}</Text>
+          </View>
+        ) : (
+          <Text style={{
+            color: theme.colors.foregroundMuted,
+            fontSize: baseSize,
+            lineHeight: Math.round(baseSize * 1.6),
+            fontWeight: "600",
+            minWidth: block.marker === "•" ? 10 : 20,
+          }}>{block.marker}</Text>
+        )}
+        <View style={{ flex: 1 }}>
+          <FormattedInline theme={theme} text={block.text} tone={tone} kind={kind} />
+        </View>
+      </View>
+    );
+  }
+
+  return <FormattedInline theme={theme} text={block.text} tone={tone} kind={kind} />;
+}
+
+export function FactoryFormattedText({ theme, text, tone, kind = "body", boxed }: {
+  theme: FactoryTheme;
+  text: string;
+  tone?: FactoryTone;
+  kind?: "body" | "small";
+  boxed?: boolean;
+}) {
+  const blocks = parseFormattedBlocks(text);
+  if (!blocks.length) return null;
+  return (
+    <View style={boxed ? {
+      backgroundColor: theme.colors.surface0,
+      borderColor: theme.colors.border,
+      borderWidth: 1,
+      borderRadius: 10,
+      padding: 12,
+      gap: 8,
+    } : { gap: 7 }}>
+      {blocks.map((block, index) => (
+        <FormattedBlockView key={index} theme={theme} block={block} tone={tone} kind={kind} index={index} />
+      ))}
+    </View>
   );
 }
 

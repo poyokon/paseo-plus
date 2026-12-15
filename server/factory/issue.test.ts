@@ -14,8 +14,10 @@ const loader = registerHooks({
   },
 });
 const {
-  createRemoteIssue, detectIssueTarget, ensureClosesClause, parseGitRemote, resolveExistingIssue,
+  createRemoteIssue, detectIssueTarget, ensureClosesClause, formatIssueDraft, parseGitRemote, resolveExistingIssue,
+  sanitizePublicIssueText,
 } = await import("./issue");
+const { createFactoryRun } = await import("./state-machine");
 loader.deregister();
 
 test("parseGitRemote classifies GitHub and self-hosted Gitea remotes across SSH and HTTPS", () => {
@@ -97,4 +99,60 @@ test("createRemoteIssue and resolveExistingIssue handle gh and gt outputs cleanl
   assert.deepEqual(await createRemoteIssue("repo", gtTarget, "Title", "Body", gtRunner), {
     platform: "gitea", number: 9, url: "https://git.example.com/acme/app/issues/9", visibility: "private",
   });
+});
+
+test("formatIssueDraft uses distilled intake issue fields and never dumps raw prompts or factory attribution", () => {
+  const localPath = ["", "Users", "demo", "worktrees", "feature"].join("/");
+  const volumePath = ["", "Volumes", "Disk", "projects", "demo"].join("/");
+  const privateHost = [192, 168, 41, 50].join(".");
+  const otherHost = [10, 0, 0, 8].join(".");
+  const rawPrompt = `帮我排查下 ${localPath} 里的问题，参考上次 ${privateHost} 跑过的工厂任务，列出修复计划`;
+  const run = createFactoryRun({
+    id: "run-12345678",
+    workspaceId: "w1",
+    workspaceName: "demo",
+    projectName: "acme/app",
+    cwd: "repo",
+    requirement: rawPrompt,
+  }, "2026-12-14T14:00:00.000Z");
+  run.acceptanceCriteria = [
+    "Fix runtime pluginId resolution without hardcoding.",
+    `Verify tests cleanly outside ${volumePath} on ${otherHost}.`,
+  ];
+
+  const drafted = formatIssueDraft(run, {
+    title: "Fix runtime pluginId resolution in factory provider",
+    body: "## Background\n\nResolve pluginId dynamically when appending timeline cards.",
+    summary: "Scoped to provider pluginId resolution and regression tests.",
+  });
+  assert.equal(drafted.title, "Fix runtime pluginId resolution in factory provider");
+  assert.match(drafted.body, /## Background/);
+  assert.match(drafted.body, /## Acceptance Criteria/);
+  assert.doesNotMatch(drafted.body, /帮我排查下/);
+  assert.doesNotMatch(drafted.body, /Created by Paseo Software Factory/);
+  assert.doesNotMatch(drafted.body, /192\.168\.41\.50|10\.0\.0\.8/);
+  assert.ok(!drafted.body.includes(localPath));
+  assert.ok(!drafted.body.includes(volumePath));
+
+  const fallback = formatIssueDraft(run, {
+    title: rawPrompt,
+    body: rawPrompt,
+    summary: "Distilled scope: fix provider timeline append and add regression tests.",
+  });
+  assert.equal(fallback.title, "Distilled scope: fix provider timeline append and add regression tests.");
+  assert.match(fallback.body, /## Summary/);
+  assert.match(fallback.body, /Distilled scope/);
+  assert.doesNotMatch(fallback.body, /帮我排查下/);
+  assert.doesNotMatch(fallback.body, /Created by Paseo Software Factory/);
+
+  const multiline = "原始需求第一行\n后续说明";
+  const safe = formatIssueDraft({ ...run, requirement: multiline, title: "原始需求第一行" },
+    { title: multiline, body: multiline, summary: "Fix timeline startup" });
+  assert.equal(safe.title, "Fix timeline startup");
+  assert.doesNotMatch(safe.body, /原始需求/);
+
+  const sanitized = sanitizePublicIssueText(
+    `See ${localPath} at ${privateHost}\nCreated by Paseo Software Factory (standard-delivery, run 12345678).\nCo-Authored-By: Bot <bot@example.com>`,
+  );
+  assert.equal(sanitized, "See [local-path] at [private-ip]");
 });

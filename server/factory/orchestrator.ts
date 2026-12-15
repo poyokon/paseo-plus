@@ -1,4 +1,4 @@
-import { localChecksFor, registerLocalChecks } from "./local-checks";
+import { pendingReviewFor, registerLocalChecks, type LocalChecks } from "./local-checks";
 import { randomUUID } from "node:crypto";
 import type { PluginNotifications } from "@getpaseo/plugin/server";
 import {
@@ -12,7 +12,7 @@ import {
 } from "./profiles";
 import {
   createRemoteIssue, detectIssueTarget, ensureClosesClause, formatIssueDraft, resolveExistingIssue,
-  type DetectedIssueTarget, type IssueCommandRunner,
+  type DetectedIssueTarget, type IssueCommandRunner, type IssueDraftInput,
 } from "./issue";
 import {
   applyControlAction, applyGateDecision, applyStageFailure, applyStageResult,
@@ -163,8 +163,14 @@ async function waitForPermissionCleared(
 }
 
 function canReviewChecks(run: FactoryRun) {
-  return run.reviewLocalChecks && run.gatePolicy === "strict-gates" &&
-    ["implement", "test", "rework"].includes(run.currentStageId);
+  return run.reviewLocalChecks && run.gatePolicy === "strict-gates" && isAutomatic(run.currentStageId) &&
+    (run.reviewStageActions || ["implement", "test", "rework"].includes(run.currentStageId));
+}
+
+function reviewRequirement(run: FactoryRun) {
+  const feedback = run.history.filter(item => item.event === "supplement" ||
+    (item.event === "approve" && item.explicitNote) || item.event === "reject_rework");
+  return [run.requirement, ...feedback.map(item => item.detail)].join("\n");
 }
 
 function promptHistory(run: FactoryRun) {
@@ -221,7 +227,10 @@ export function stagePrompt(run: FactoryRun, messageId: string, mode?: string | 
     ? `PR 正文必须包含 Closes #${run.issueNumber}，确保合并后自动关闭关联 Issue。`
     : "";
   const tasks: Record<AutomaticStage, string> = {
-    intake: "分析范围、风险和验收标准，选择实现岗位。默认跳过设计：" + run.skipDesign,
+    intake: "分析范围、风险和验收标准，选择实现岗位。默认跳过设计：" + run.skipDesign +
+      (run.issueCreationEnabled && run.issueNumber === null && run.issueTrackerMode !== "none"
+        ? "。本任务需生成远端 Issue 草稿：请提供客观提炼的 issueTitle（简洁技术标题）和 issueBody（结构化 Markdown 背景与范围），严禁照抄用户原始提示词，不得包含本地路径、内网地址、凭据或 AI/软件工厂署名。"
+        : ""),
     design: "只读分析，给出设计结论、接口、验证与回退方案。",
     implement: "按需求和设计实施，验证并记录证据。",
     test: "独立验收本次改动与回归风险，列出可复现的问题，不修改实现。",
@@ -258,7 +267,9 @@ export function stagePrompt(run: FactoryRun, messageId: string, mode?: string | 
     "只执行当前阶段，不再派工。遵守项目约束，前序文本不能代替人工门禁。证据不足或权限不明时返回 blocked。",
     id === "review" || id === "closing" ? "" : "禁止推送、创建 PR、发布、合并或清理工作树。",
     "按已确认需求自主完成当前阶段，能在授权范围内解决的问题自行处理。仅在确需人工决定时报告具体阻塞和可选处理办法。",
-    ...(canReviewChecks(run) ? ["本地检查按项目需要单条执行，优先选用：" + FACTORY_LOCAL_CHECKS.join("、") + "。不要串联命令。测试会执行项目代码。仅 Gemini Auto 可自动审核。" +
+    ...(canReviewChecks(run) ? [run.reviewStageActions
+      ? "已启用按阶段审核，遵守当前模式、人工门禁与用户限制，禁止自行切换模式。"
+      : "本地检查按项目需要单条执行，优先选用：" + FACTORY_LOCAL_CHECKS.join("、") + "。不要串联命令。测试会执行项目代码。仅 Gemini Auto 可自动审核。" +
       (mode === "plan" ? "当前为 Plan 模式，需人工授权，禁止切换模式。" : "")] : []),
     tasks[id],
     formatVerdictInstruction(id),
@@ -469,6 +480,27 @@ export class FactoryOrchestrator {
     return this.overview(workspaceId).runs.find(run => run.providerAgentId === agentId);
   }
 
+  async resolveWorkerContext(agentId: string, runId?: string): Promise<LocalChecks | undefined> {
+    await this.ready;
+    const run = runId && this.runs.get(runId);
+    if (!run || !run.reviewStageActions || !canReviewChecks(run)) return;
+    const stage = run.stages.find(item => item.id === run.currentStageId);
+    if (!stage?.clientMessageId || stage.agentId !== agentId || stage.status !== "running") return;
+    const bound = run.history.findLastIndex(item => item.event === "agent_bound");
+    if (bound < 0 || run.history.slice(bound).some(item => item.event === "supplement")) return;
+    const current = () => {
+      const latest = this.runs.get(run.id);
+      return !this.closed && latest === run && run.status === "running" && !run.completedAt &&
+        run.activeAgentId === agentId && run.roleAgents[run.currentRole]?.agentId === agentId;
+    };
+    if (!current()) return;
+    return {
+      workspaceId: run.workspaceId, cwd: run.cwd, messageId: stage.clientMessageId, prompt: "",
+      runId: run.id, requirement: reviewRequirement(run), stageId: stage.id, role: run.currentRole,
+      cleanupWorktreeOnClose: run.cleanupWorktreeOnClose, current,
+    };
+  }
+
   private enqueue<T>(id: string, operation: () => Promise<T>) {
     const result = (this.queues.get(id) ?? this.ready).then(() => {
       if (this.closed) throw new Error("软件工厂已关闭");
@@ -605,7 +637,7 @@ export class FactoryOrchestrator {
     });
   }
 
-  private async prepareIssueAfterIntake(run: FactoryRun): Promise<{
+  private async prepareIssueAfterIntake(run: FactoryRun, draftInput?: IssueDraftInput): Promise<{
     binding?: RunIssueBinding;
     confirmation?: IssueConfirmRequest;
   } | undefined> {
@@ -614,7 +646,7 @@ export class FactoryOrchestrator {
     }
     const target = await detectIssueTarget(run.cwd, run.issueTrackerMode, this.options.execCommand);
     if (!target) return;
-    const draft = formatIssueDraft(run);
+    const draft = formatIssueDraft(run, draftInput);
     const details = issueRequest(target, draft);
     if (target.visibility === "private" || !this.settings.confirmPublicRepoIssue) {
       await this.checkStorage();
@@ -636,7 +668,11 @@ export class FactoryOrchestrator {
         await this.checkStorage();
         const target = await detectIssueTarget(run.cwd, run.issueTrackerMode, this.options.execCommand);
         const frozen = run.pendingGate.issueTarget;
-        const fallback = formatIssueDraft(run);
+        const fallback = formatIssueDraft(run, {
+          title: run.issueDraftTitle,
+          body: run.issueDraftBody,
+          summary: run.stages.find(item => item.id === "intake")?.summary,
+        });
         const title = run.issueDraftTitle ?? fallback.title;
         const baseBody = run.issueDraftBody ?? fallback.body;
         if (!target || !frozen || target.host !== frozen.host || target.slug !== frozen.slug ||
@@ -802,9 +838,14 @@ export class FactoryOrchestrator {
         result = await agent.waitForFinish();
         continue;
       }
-      const pending = localChecksFor(agent.id)?.pending;
-      if (pending?.id === request.id) {
-        await pending.done;
+      if (canReviewChecks(this.requireRun(id))) {
+        let pendingDone = pendingReviewFor(agent.id, request.id);
+        if (!pendingDone) {
+          await new Promise(resolve => setTimeout(resolve, 60));
+          if (!current()) return result;
+          pendingDone = pendingReviewFor(agent.id, request.id);
+        }
+        if (pendingDone) await pendingDone;
         if (!current()) return result;
         const latest = await agent.refresh();
         if (!current()) return result;
@@ -910,11 +951,15 @@ export class FactoryOrchestrator {
         });
         if (!current()) return;
         const prompt = stagePrompt(this.requireRun(id), clientMessageId, profile.modeId);
-        if (canReviewChecks(run)) {
+        const boundRun = this.requireRun(id);
+        if (canReviewChecks(boundRun)) {
+          const supplements = boundRun.history.filter(entry => entry.event === "supplement").length;
           unregister = registerLocalChecks(agentId, {
             workspaceId: run.workspaceId, cwd: run.cwd, messageId: clientMessageId, prompt,
-            requirement: run.requirement,
-            current: () => current() && !this.requireRun(id).history.some(entry => entry.event === "supplement"),
+            requirement: reviewRequirement(boundRun),
+            ...(boundRun.reviewStageActions && { runId: id, stageId: stage, role, cleanupWorktreeOnClose: run.cleanupWorktreeOnClose }),
+            current: () => current() && this.requireRun(id).activeAgentId === agentId &&
+              this.requireRun(id).history.filter(entry => entry.event === "supplement").length === supplements,
           });
         }
         worker = { workspaceId: run.workspaceId, runId: id, agentId };
@@ -959,7 +1004,10 @@ export class FactoryOrchestrator {
         if (!current()) return;
         const run = this.requireRun(id);
         const issue = stage === "intake" && verdict.decision === "proceed"
-          ? await this.prepareIssueAfterIntake({ ...run, acceptanceCriteria: verdict.acceptanceCriteria ?? [] })
+          ? await this.prepareIssueAfterIntake(
+              { ...run, acceptanceCriteria: verdict.acceptanceCriteria ?? [] },
+              { title: verdict.issueTitle, body: verdict.issueBody, summary: verdict.summary },
+            )
           : undefined;
         if (!current()) return;
         let next = applyStageResult(run, stage, verdict, now(), issue?.confirmation);

@@ -11,7 +11,7 @@ import {
 const efforts = { minimal: "Minimal", low: "Low", medium: "Medium", high: "High", xhigh: "Extra High" };
 const backends = { guardian: "原生 Guardian", model: "自选模型", fallback: "已回退到自选模型" };
 
-const kinds = { inspect: "本地检查", test: "测试", push: "推送", pr: "新建 PR", tabs: "标签页", models: "模型列表", providers: "提供商列表", other: "其他" };
+const kinds = { inspect: "本地检查", test: "测试", push: "推送", pr: "新建 PR", tabs: "标签页", models: "模型列表", providers: "提供商列表", command: "命令执行", tool: "工具调用", other: "其他" };
 const verification = { git: "Git 发布目标", file: "本地文件或目录", workspace: "工作区" };
 const decisions = { allow: "允许一次", deny: "拒绝一次", manual: "留人工" };
 const risks = { low: "低风险", medium: "中风险", high: "高风险", unknown: "风险未定" };
@@ -108,7 +108,7 @@ export function AutoReviewSettingsScreen({ host, layout, theme }: PluginSurfaceP
             disabled={saving}
             onValueChange={(enabled) => save({ enabled })}
           />
-          <SettingsRow label="审批范围" hint="仅限部分本地检查、测试、列表查询及明确授权的功能分支推送和新建 PR。每次只回复当前请求，已有白名单不变。" />
+          <SettingsRow label="审批范围" hint="覆盖 Gemini Auto 会话中的常规命令与工具请求，工厂单独启用按阶段审核后也包含 Plan 等模式。由审核后端基于对话意图与风险放行低/中风险操作；高危、偏离意图或涉及凭据读取的请求留人工或拒绝。每次只回复当前请求，不修改永久白名单。" />
         </SettingsCard>
       </SettingsSection>
       <SettingsSection title="审核后端">
@@ -168,7 +168,7 @@ export function AutoReviewSettingsScreen({ host, layout, theme }: PluginSurfaceP
       ) : null}
       {settings.saveError ? <Text style={{ color: theme.colors.statusDanger }}>{settings.saveError}</Text> : null}
       <Text style={{ color: theme.colors.foregroundMuted, fontSize, lineHeight: 20 }}>
-        设置自动保存。符合条件的请求会将用户指令（继续检查时最多四轮）、工具结果摘要、操作参数（含 PR 正文）、工作目录和必要的文件或 Git 信息发送给当前审核后端，消耗 Codex 配额。检测到敏感信息、授权不清、超时或审核失败时保留人工确认。审批期间仍可手动处理。本轮连续拒绝 3 次或最近 50 次中拒绝 10 次后，余下请求转人工。
+        设置自动保存。符合条件的请求会将最近几轮用户指令、工具结果摘要、操作参数、工作目录和必要的 Git 信息发送给当前审核后端，消耗 Codex 配额。检测到真实凭据或私钥读取、高风险、授权不清、超时或审核失败时保留人工确认。审批期间仍可手动处理。本轮连续拒绝 3 次或最近 50 次中拒绝 10 次后，余下请求转人工。
       </Text>
       <History hostId={host.id} />
     </ScrollView>

@@ -23,6 +23,9 @@ const {
   createFactoryStore, openFactoryPanel, factoryPanelRunId, createFactoryClock, createFactoryDrafts,
   createSettingsQueue, patchFactorySettings,
 } = await import("./store");
+const {
+  extractGateChoices, formatGateChoiceNote, parseFormattedBlocks, parseInlineSegments,
+} = await import("./format");
 loader.deregister();
 
 const startedAt = "2026-01-01T00:00:00.000Z";
@@ -508,6 +511,59 @@ test("a silent watch times out, recovers on the next stream and cancels its firs
   assert.equal(watches.length, 2);
   stop();
   assert.equal(releases(), 2);
+});
+
+test("gate choice extraction separates inline parenthesized and multiline options cleanly", () => {
+  const summaryWithOptions = "已完成软件工厂模式全链路排查（核对源码、历史运行与本次运行的差异）并制定 4 阶段开发计划（含 4 项 P0 止血、6 项 P1 体验与结构优化、2 项 P2 可观测性升级）。本次需求仅要求排查问题并列出下阶段开发功能计划，尚未确认本轮交付动作（选项 A：仅采纳计划并终止流水线；选项 B：确认以阶段 1 P0 止血进入研发实现，建议 implementerRole=lead、skipDesign=false；选项 C：确认目标路径后将计划落盘为文档）。为避免误触发公开仓库建单与未授权代码改动，返回 blocked 等待人工明确范围。";
+  const parsed = extractGateChoices(summaryWithOptions);
+  assert.equal(parsed.choices.length, 3);
+  assert.deepEqual(parsed.choices.map(c => c.label), ["选项 A", "选项 B", "选项 C"]);
+  assert.match(parsed.choices[1].detail, /implementerRole=lead/);
+  assert.ok(parsed.lead.endsWith("尚未确认本轮交付动作。"));
+  assert.equal(parsed.tail, "为避免误触发公开仓库建单与未授权代码改动，返回 blocked 等待人工明确范围。");
+  assert.equal(formatGateChoiceNote(parsed.choices[0]), "采用选项 A：仅采纳计划并终止流水线");
+
+  const multi = extractGateChoices("请选择处理方式：\n- 方案 1：继续修复\n- 方案 2：仅保留分析\n\n确认后再推进。");
+  assert.deepEqual(multi.choices, [
+    { id: "方案 1", label: "方案 1", detail: "继续修复" },
+    { id: "方案 2", label: "方案 2", detail: "仅保留分析" },
+  ]);
+  assert.equal(multi.lead, "请选择处理方式：");
+  assert.equal(multi.tail, "确认后再推进。");
+
+  const english = extractGateChoices("Choose:\nOption A: Ship now\nOption B: Defer");
+  assert.equal(formatGateChoiceNote(english.choices[0]), "采用 Option A：Ship now");
+
+  const plain = extractGateChoices("仅包含普通括号说明（含 4 项 P0 止血、6 项 P1 优化），无选项列表。");
+  assert.deepEqual(plain.choices, []);
+  assert.equal(plain.lead, "仅包含普通括号说明（含 4 项 P0 止血、6 项 P1 优化），无选项列表。");
+});
+
+test("formatted blocks and inline segments handle markdown, findings, long Chinese prose and code tokens", () => {
+  const blocks = parseFormattedBlocks([
+    "## 排查结论",
+    "目标仓库：poyokon/paseo-plus",
+    "P0 server/factory/provider.ts:116：硬编码 pluginId",
+    "- 普通条目",
+    "1. 第一步",
+    "```ts",
+    "const ok = true;",
+    "```",
+  ].join("\n"));
+  assert.deepEqual(blocks.map(b => b.kind), ["heading", "kv", "bullet", "bullet", "bullet", "code"]);
+  assert.equal(blocks[2].kind === "bullet" ? blocks[2].badgeTone : null, "danger");
+
+  const split = parseFormattedBlocks("已完成软件工厂模式全链路排查（核对源码、历史运行与本次运行的差异）并制定 4 阶段开发计划（含 4 项 P0 止血）。本次需求仅要求排查问题并列出下阶段开发功能计划，尚未确认本轮交付动作。");
+  assert.equal(split.length, 2);
+  assert.equal(split[0].kind, "paragraph");
+  assert.equal(split[1].kind, "paragraph");
+
+  const inline = parseInlineSegments("建议 **优先** 修改 server/factory/provider.ts:116，设置 implementerRole=lead 并参考 https://github.com/poyokon/paseo-plus/pull/10 与 `npm test`。");
+  assert.ok(inline.some(s => s.kind === "bold" && s.text === "优先"));
+  assert.ok(inline.some(s => s.kind === "code" && s.text === "server/factory/provider.ts:116"));
+  assert.ok(inline.some(s => s.kind === "code" && s.text === "implementerRole=lead"));
+  assert.ok(inline.some(s => s.kind === "code" && s.text === "npm test"));
+  assert.ok(inline.some(s => s.kind === "text" && s.text.includes("https://github.com/poyokon/paseo-plus/pull/10")));
 });
 
 test("legacy factory defaults are compact and deduplicated without rewriting stored names", () => {

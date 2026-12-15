@@ -103,7 +103,7 @@ class Connection {
     });
   }
 
-  async assess(evidence: Evidence, command: string) {
+  async assess(evidence: Evidence, command: string, workdir: string, outsideSandbox: boolean) {
     const fresh = !this.threadId;
     if (fresh) {
       await this.call("initialize", {
@@ -128,14 +128,17 @@ class Connection {
     const result = nativeResult.parse(await this.call("thread/guardianReview", {
       threadId: this.threadId,
       toolCall: { type: "function_call", call_id: callId, name: "exec_command",
-        arguments: JSON.stringify({ cmd: command, workdir: evidence.cwd, sandbox_permissions: "require_escalated" }) },
+        arguments: JSON.stringify({
+          cmd: command, workdir,
+          sandbox_permissions: outsideSandbox ? "require_escalated" : "use_default",
+        }) },
     }));
     if (result.callId !== callId) throw new Error("Unmatched Guardian decision");
     const { outcome, riskLevel, userAuthorization } = result.assessment;
     const risk = riskLevel === "critical" ? "high" : riskLevel;
     if (outcome === "deny") return { decision: "deny", authorization: "forbidden", risk };
     const authorization = userAuthorization === "high" ? "explicit"
-      : userAuthorization === "medium" && evidence.operation.kind === "inspect" && risk === "low" ? "necessary" : "unclear";
+      : userAuthorization === "medium" ? "necessary" : "unclear";
     return { decision: "allow", risk, authorization };
   }
 }
@@ -195,7 +198,10 @@ export function guardianBackend(binary?: string, model: Reviewer = reviewWithCod
       }
       clearTimeout(slot.timer);
       slot.timer = undefined;
-      const result = await slot.connection.assess(evidence, evidence.operation.command);
+      const workdir = "cwd" in evidence.operation && evidence.operation.cwd ? evidence.operation.cwd : evidence.cwd;
+      const result = await slot.connection.assess(
+        evidence, evidence.operation.command, workdir, evidence.operation.outsideSandbox,
+      );
       signal.throwIfAborted();
       slot.timer = setTimeout(abort, 60_000);
       return result;

@@ -178,6 +178,8 @@ export function createFactoryRun(input: CreateFactoryRunInput, nowIso: string): 
     cwd: input.cwd,
     factoryName: request.factoryName || defaultFactoryName({ ...input, title }),
     reviewLocalChecks: request.reviewLocalChecks ?? false,
+    reviewStageActions: request.reviewLocalChecks === true && request.reviewStageActions === true &&
+      (request.gatePolicy ?? defaults.defaultGatePolicy) === "strict-gates",
     title,
     requirement: request.requirement,
     templateId,
