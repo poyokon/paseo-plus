@@ -8,31 +8,41 @@ export type Permission = PluginHookEvents["agent.permission.before"]["request"];
 export type Operation =
   | { kind: "tabs" | "providers" }
   | { kind: "models"; provider: string }
-  | { kind: "inspect" | "test"; command: string; outsideSandbox: false; path?: string }
+  | { kind: "inspect" | "test"; command: string; outsideSandbox: boolean; path?: string }
   | { kind: "push"; command: string; branch: string; outsideSandbox: boolean }
-  | { kind: "pr"; command: string; branch: string; base: string; repo?: string; outsideSandbox: boolean };
+  | { kind: "pr"; command: string; branch: string; base: string; repo?: string; outsideSandbox: boolean }
+  | { kind: "command"; command: string; outsideSandbox: boolean; cwd?: string }
+  | { kind: "tool"; toolName: string; mcp?: { server: string; tool: string }; args: Record<string, unknown>; title?: string };
 
 const tokenMetric = /\btokens?\b(?=[ \t]*(?:增量|计数|用量|消耗|吞吐量?|速度|速率|统计|计量|总数|数量|每秒|耗时|延迟|(?:count|usage|throughput|latency|rate|delta|per second)\b|\/s\b))/gi;
 const credentialToken = /(?:access|refresh|session|auth|github|gitlab|api|private|oauth|personal|gh|\b[a-z0-9]+_)[ _-]*tokens?\b|--tokens?\b|(?:访问|认证|登录|授权|刷新|会话)\s*tokens?\b|\btokens?\b["']?\s*[:：=]/i;
 
+const SECRET_FILE_OR_STORE = /(?:^|[/\s"'`])(?:id_rsa|id_ed25519|\.ssh\/id_[^/\s"'`]+|\.aws\/credentials|\.gnupg|\.netrc|\.npmrc)(?:$|[/\s"'`])|\.(?:pem|p12|pfx|kdbx)\b|\bsecurity\s+find-(?:generic|internet)-password\b/i;
+const INLINE_CREDENTIAL = /[a-z]+:\/\/[^\s/:@]+:[^\s/@]+@|\b(?:cookie|authorization|private[_ -]?key|password|passphrase|token|secret|api[_ -]?key)\s*[:=]\s*['"]?[^\s,'"]{4,}/i;
+const CONTROL_OR_ENVELOPE = /\{\{secret:|paseo_secret_|<paseo-message\b|<agent-response>|[\u200b-\u200f\ufeff\u0000-\u0008\u000b-\u000c\u000e-\u001f\u007f\u202a-\u202e\u2066-\u2069]/i;
+
 export function sensitive(text: string, prose = true): boolean {
   const labels = prose ? text.replace(tokenMetric, "unit") : text;
   return redactSecrets(text) !== text || credentialToken.test(text) ||
-    /[\u200b-\u200f\ufeff]|(?:^|[^\w])(?:credentials?|passwd|id_rsa|id_ed25519|\.aws|\.gnupg|\.kube|\.gitconfig|\.codex|\.paseo|\.env|\.npmrc|\.ssh|\.netrc|\.docker|secrets?|cookies?|password|tokens?|api[_ -]?key|bearer|authorization)(?:[^\w]|$)|\.(?:pem|key|p12|pfx|kdbx)\b|[a-z]+:\/\/[^\s/]*@|[a-zA-Z0-9+_=-]{48,}|凭据|令牌|验证码/i.test(labels) ||
-    /\{\{secret:|paseo_secret_|<paseo-message\b|<agent-response>|(?:^|[/\s])(?:\.env\b|\.ssh\b|\.netrc\b|\.npmrc\b)|\b(?:cookie|authorization|private[_ -]?key|password|passphrase|token|secret|api[_ -]?key)\s*[:=]|密码|私钥|口令|密钥|[\u0000-\u0008\u000b-\u001f\u007f\u202a-\u202e\u2066-\u2069]/i.test(text);
+    /(?:^|[^\w.-])(?:tokens?|bearer|passwd|secrets?\.(?:ts|json|txt)|\.env|\.ssh|\.netrc|\.npmrc|\.gnupg|\.kube|\.aws)(?:[^\w-]|$)|\.(?:key|pem)\b|[a-zA-Z0-9+_=-]{48,}/i.test(labels) ||
+    /(?:^|[/\s"'\\])\.env(?:\.|$|[\s"'])|["'](?:token|password|secret|authorization|api[_-]?key)["']\s*:/i.test(text) ||
+    CONTROL_OR_ENVELOPE.test(text) ||
+    INLINE_CREDENTIAL.test(text) ||
+    SECRET_FILE_OR_STORE.test(text);
 }
 
 export function onceActions(request: Permission) {
   const actions = request.actions;
   if (!actions || actions.some((a) => a.intent || (a.variant === "danger" && a.behavior === "allow") ||
-      Object.keys(a).some((k) => !["id", "label", "behavior", "variant", "intent"].includes(k))) || new Set(actions.map((a) => a.id)).size !== actions.length) return null;
+      Object.keys(a).some((k) => !["id", "label", "behavior", "variant", "intent"].includes(k))) ||
+      new Set(actions.map((a) => a.id)).size !== actions.length) return null;
   function once(behavior: "allow" | "deny") {
     const options = actions?.filter((action) => action.behavior === behavior) ?? [];
     const verb = behavior === "allow" ? "(?:allow|accept|approve)" : "(?:deny|reject|decline)";
     const single = options.filter(({ id, label }) =>
-      new RegExp('^' + verb + '(?: once| this time)?$', 'i').test(label) &&
-      (new RegExp('^' + verb + '[-_ ]?once$', 'i').test(id) ||
-        (behavior === "deny" && options.length === 1 && new RegExp('^' + verb + '$', 'i').test(id))));
+      new RegExp("^" + verb + "(?: once| this time)?$", "i").test(label) &&
+      (new RegExp("^" + verb + "[-_ ]?once$", "i").test(id) ||
+        new RegExp("^" + verb + "$", "i").test(id)));
     return single.length === 1 ? single[0].id : null;
   }
   const allow = once("allow");
@@ -47,6 +57,8 @@ const commandInput = z.strictObject({
   WorkingDirectory: z.string().optional(),
   BypassSandbox: booleanArg.optional(),
   WaitMsBeforeAsync: z.union([z.number().nonnegative(), z.string().regex(/^\d+$/)]).optional(),
+  NotificationTimeoutSeconds: z.union([z.number().nonnegative(), z.string().regex(/^\d+$/)]).optional(),
+  IsDaemon: booleanArg.optional(),
   Blocking: booleanArg.optional(),
   SafeToAutoRun: booleanArg.optional(),
   toolSummary: z.string().max(1000).optional(),
@@ -84,72 +96,111 @@ function pullRequest(command: string, outsideSandbox: boolean): Operation | null
   return { kind: "pr", command, branch, base, repo: args.get("repo"), outsideSandbox };
 }
 
-export function operationFor(request: Permission, cwd: string): Operation | null {
-  if (request.provider !== "antigravity" || request.kind !== "tool" || !request.id ||
-      /^permission:[a-f0-9-]{36}:/i.test(request.id) || request.suggestions?.length) return null;
-  if (Object.keys(request).some((key) => !["id", "provider", "name", "kind", "title", "description", "input",
-    "detail", "suggestions", "actions", "metadata", "mcp"].includes(key))) return null;
-  if (request.metadata && Object.keys(request.metadata).length) return null;
-  if ([request.title, request.description].some((v) => v && (v.length > 1000 || sensitive(v)))) return null;
-  if (request.name !== "run_command") return mcpOperation(request);
-  if ("mcp" in request && request.mcp) return null;
-  const input = commandInput.safeParse(request.input).data;
-  if (!input || (input.toolSummary && sensitive(input.toolSummary)) || [input.Cwd, input.WorkingDirectory].some((path) => path !== undefined && path !== cwd)) return null;
-  const command = input.CommandLine;
-  if (request.detail && (Object.keys(request.detail).some((key) => !["type", "command", "cwd", "output", "exitCode"].includes(key)) ||
-      request.detail.type !== "shell" || request.detail.command !== command ||
-      request.detail.output != null || request.detail.exitCode != null ||
-      (request.detail.cwd !== undefined && request.detail.cwd !== cwd))) return null;
-  if (sensitive(command, command.startsWith("gh pr create ")) || /\r|\u2028|\u2029/.test(command)) return null;
-  const outsideSandbox = input.BypassSandbox === true || input.BypassSandbox === "true";
-  const push = /^git push (?:-u |--set-upstream )?origin ([a-zA-Z0-9_./-]+)$/.exec(command);
-  if (push && featureBranch(push[1])) return { kind: "push", command, branch: push[1], outsideSandbox };
-  if (command.startsWith("gh pr create ")) return pullRequest(command, outsideSandbox);
-  if (outsideSandbox) return null;
-  if (/[\n\r]/.test(command)) return null;
-  if (/^(?:pwd|ls(?: -[alh]{1,3})?|(?:node|npm|git|tsc|rg|python3) --version|git (?:status(?: --short| -sb| --porcelain(?:=v1)?| -s)?|branch(?: --show-current| --list)?|rev-parse (?:HEAD|--show-toplevel|--abbrev-ref HEAD)|ls-files|show --stat HEAD|diff(?: --(?:stat|name-only|name-status|cached|staged|check|no-ext-diff|no-color|numstat)){0,4}|log --oneline(?: -[1-9]\d?| --max-count=[1-9]\d?)?))$/.test(command)) {
-    return { kind: "inspect", command, outsideSandbox };
-  }
-  const read = /^(?:ls(?: -[alh]{1,3})?|cat|wc -[lc]|(?:head|tail)(?: -n [1-9]\d?)?|rg(?: -n)? -F [\w.]+|git diff(?: --(?:stat|cached|check))? --) ([\w][\w./-]{0,199})$/.exec(command);
-  if (read && localPath(read[1], command.startsWith("ls "))) {
-    return { kind: "inspect", command, path: read[1], outsideSandbox };
-  }
-  if (/^(?:npm (?:test|run (?:test|typecheck|check|lint))|node --test|(?:pnpm|yarn) (?:test|typecheck|check|lint)|tsc --noEmit|python3 -m (?:pytest|unittest)|go test \.\/\.\.\.|cargo (?:test|check))$/.test(command)) {
-    return { kind: "test", command, outsideSandbox };
-  }
-  const test = /^(?:node --test|python3 -m pytest) ([\w][\w./-]{0,199})$/.exec(command);
-  if (test && localPath(test[1], false) && /(?:\.test\.[cm]?[jt]s|(?:^|\/)test_\w+\.py)$/.test(test[1])) {
-    return { kind: "test", command, path: test[1], outsideSandbox };
-  }
-  return null;
-}
-
 function localPath(path: string, directory: boolean) {
   return path.split("/").every((part) => /^[\w][\w.-]*$/.test(part) && !part.includes("..") &&
-    !/node_modules|credential|password|private|secret|token|cookie|keychain|auth\.json/i.test(part)) &&
-    (directory || /\.(?:[cm]?[jt]sx?|py|rs|go|md|css|html|java|vue|txt)$/i.test(path));
+    !/node_modules|credential|password|private|keychain|auth\.json/i.test(part)) &&
+    (directory || /\.(?:[cm]?[jt]sx?|py|rs|go|md|css|html|java|vue|txt|json)$/i.test(path));
 }
 
-function mcpOperation(request: Permission): Operation | null {
-  const wrapper = z.strictObject({
-    ServerName: z.literal("paseo"), ToolName: z.enum(["browser_list_tabs", "list_providers", "list_models"]),
+const BLOCKED_TOOLS = /^(?:paseo_secret_|.*respond_to_permission$|bitwarden\.)/i;
+
+export function operationFor(request: Permission, cwd: string): Operation | null {
+  if (request.provider !== "antigravity" || request.kind !== "tool" || !request.id ||
+      /^permission:[a-f0-9-]{36}:/i.test(request.id)) return null;
+  if ([request.title, request.description].some((v) => v && (v.length > 2000 || sensitive(v)))) return null;
+  if (BLOCKED_TOOLS.test(request.name) || request.metadata != null) return null;
+  const shellDetail = request.detail?.type === "shell" ? request.detail : null;
+  if (request.name !== "run_command" && !shellDetail) return toolOperation(request);
+  if ("mcp" in request && request.mcp) return null;
+  const rawInput = shellDetail && (!request.input || typeof request.input !== "object" || !("CommandLine" in request.input))
+    ? { ...(request.input && typeof request.input === "object" ? request.input : {}), CommandLine: shellDetail.command }
+    : request.input;
+  const input = commandInput.safeParse(rawInput).data;
+  if (!input || (input.toolSummary && sensitive(input.toolSummary))) return null;
+  const command = input.CommandLine;
+  const effectiveCwd = input.Cwd ?? input.WorkingDirectory;
+  if (input.Cwd && input.WorkingDirectory && input.Cwd !== input.WorkingDirectory) return null;
+  if (effectiveCwd && sensitive(effectiveCwd, false)) return null;
+  if (shellDetail?.cwd != null && shellDetail.cwd !== (effectiveCwd ?? cwd)) return null;
+  if (request.detail && request.detail.type === "shell" &&
+      (request.detail.command !== command || request.detail.output != null || request.detail.exitCode != null)) {
+    return null;
+  }
+  if (/(?:^|[;&|]\s*)(?:sudo\s|rm\s|npm\s+run\s+deploy\b)|\|\s*(?:sh|bash|zsh)\b|(?:^|\s)--(?:output|pre|eval)(?:[=\s]|$)|\bcore\.pager=/.test(command)) return null;
+  if (sensitive(command, command.startsWith("gh pr create ")) || /\r|\u2028|\u2029/.test(command)) return null;
+  const outsideSandbox = input.BypassSandbox === true || input.BypassSandbox === "true";
+
+  const otherDirectory = effectiveCwd && effectiveCwd !== cwd;
+  const push = /^git push (?:-u |--set-upstream )?origin ([a-zA-Z0-9_./-]+)$/.exec(command);
+  if (push && !otherDirectory && featureBranch(push[1])) return { kind: "push", command, branch: push[1], outsideSandbox };
+  if (command.startsWith("gh pr create ") && !otherDirectory) return pullRequest(command, outsideSandbox);
+  if (/\b(?:git\s+(?:[^\n;&|]*\s+)?push|gh\s+(?:[^\n;&|]*\s+)?pr\s+create)\b/i.test(command)) return null;
+  if (!otherDirectory && !/[\n\r]/.test(command)) {
+    if (/^(?:pwd|ls(?: -[alh]{1,3})?|(?:node|npm|git|tsc|rg|python3) --version|git (?:status(?: --short| -sb| --porcelain(?:=v1)?| -s)?|branch(?: --show-current| --list)?|rev-parse (?:HEAD|--show-toplevel|--abbrev-ref HEAD)|ls-files|show --stat HEAD|diff(?: --(?:stat|name-only|name-status|cached|staged|check|no-ext-diff|no-color|numstat)){0,4}|log --oneline(?: -[1-9]\d?| --max-count=[1-9]\d?)?))$/.test(command)) {
+      return { kind: "inspect", command, outsideSandbox };
+    }
+    const read = /^(?:ls(?: -[alh]{1,3})?|cat|wc -[lc]|(?:head|tail)(?: -n [1-9]\d?)?|rg(?: -n)? -F [\w.]+|git diff(?: --(?:stat|cached|check))? --) ([\w][\w./-]{0,199})$/.exec(command);
+    if (read && localPath(read[1], command.startsWith("ls "))) {
+      return { kind: "inspect", command, path: read[1], outsideSandbox };
+    }
+    if (/^(?:npm (?:test|run (?:test|typecheck|check|lint))|node --test|(?:pnpm|yarn) (?:test|typecheck|check|lint)|tsc --noEmit|python3 -m (?:pytest|unittest)|go test \.\/\.\.\.|cargo (?:test|check))$/.test(command)) {
+      return { kind: "test", command, outsideSandbox };
+    }
+    const test = /^(?:node --test|python3 -m pytest) ([\w][\w./-]{0,199})$/.exec(command);
+    if (test && localPath(test[1], false) && /(?:\.test\.[cm]?[jt]s|(?:^|\/)test_\w+\.py)$/.test(test[1])) {
+      return { kind: "test", command, path: test[1], outsideSandbox };
+    }
+  }
+  return {
+    kind: "command",
+    command,
+    outsideSandbox,
+    ...(effectiveCwd && effectiveCwd !== cwd ? { cwd: effectiveCwd } : {}),
+  };
+}
+
+function toolOperation(request: Permission): Operation | null {
+  const mcpWrapper = z.strictObject({
+    ServerName: z.string().min(1),
+    ToolName: z.string().min(1),
     Arguments: z.record(z.string(), z.unknown()).optional(),
   }).safeParse(request.input).data;
-  const tool = wrapper?.ToolName ?? request.name.split(".")[1];
-  if (request.name !== "paseo." + tool && !(wrapper && request.name === "call_mcp_tool")) return null;
-  if ("mcp" in request && !isDeepStrictEqual(request.mcp, { server: "paseo", tool })) return null;
-  const args = wrapper ? wrapper.Arguments ?? {} : request.input ?? {};
-  if (request.detail && (Object.keys(request.detail).some((key) => !["type", "input", "output"].includes(key)) ||
-      request.detail.type !== "unknown" || request.detail.output != null ||
-      !isDeepStrictEqual(request.detail.input, args))) return null;
-  if (tool === "list_models") {
-    const models = z.strictObject({ provider: z.enum(["codex", "antigravity", "claude"]) }).safeParse(args).data;
-    return models ? { kind: "models", provider: models.provider } : null;
+
+  const mcp = "mcp" in request && request.mcp && typeof request.mcp === "object"
+    ? (request.mcp as { server?: unknown; tool?: unknown })
+    : undefined;
+  const serverName = typeof mcp?.server === "string" ? mcp.server : mcpWrapper?.ServerName;
+  const toolName = typeof mcp?.tool === "string" ? mcp.tool : mcpWrapper?.ToolName ?? request.name;
+
+  if (serverName?.toLowerCase() === "bitwarden" || BLOCKED_TOOLS.test(toolName)) return null;
+  if (mcpWrapper && (mcpWrapper.ServerName !== serverName || mcpWrapper.ToolName !== toolName ||
+      (request.name !== "call_mcp_tool" && request.name !== serverName + "." + toolName))) return null;
+  if (request.name === "call_mcp_tool" && !mcpWrapper && !mcp) return null;
+  if (["list_providers", "list_models", "browser_list_tabs"].includes(toolName) && serverName !== "paseo") return null;
+
+  const rawArgs = mcpWrapper ? (mcpWrapper.Arguments ?? {}) : (request.input ?? {});
+  const encodedArgs = JSON.stringify(rawArgs);
+  if (!encodedArgs || encodedArgs.length > 6000 || sensitive(encodedArgs)) return null;
+  if (request.detail?.type === "unknown" &&
+      (request.detail.output != null || !isDeepStrictEqual(request.detail.input, rawArgs))) return null;
+
+  if (serverName === "paseo" && (request.name === "paseo." + toolName || request.name === "call_mcp_tool")) {
+    if (toolName === "list_models") {
+      const models = z.strictObject({ provider: z.enum(["codex", "antigravity", "claude"]) }).safeParse(rawArgs).data;
+      return models ? { kind: "models", provider: models.provider } : null;
+    }
+    if (["browser_list_tabs", "list_providers"].includes(toolName) && !z.strictObject({}).safeParse(rawArgs).success) return null;
+    if (toolName === "browser_list_tabs") return { kind: "tabs" };
+    if (toolName === "list_providers") return { kind: "providers" };
   }
-  if (!z.strictObject({}).safeParse(args).success) return null;
-  if (tool === "browser_list_tabs") return { kind: "tabs" };
-  if (tool === "list_providers") return { kind: "providers" };
-  return null;
+
+  return {
+    kind: "tool",
+    toolName: request.name,
+    ...(serverName ? { mcp: { server: serverName, tool: toolName } } : {}),
+    args: rawArgs,
+    ...(request.title ? { title: request.title } : {}),
+  };
 }
 
 export function restriction(text: string) {

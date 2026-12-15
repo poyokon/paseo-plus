@@ -2,7 +2,7 @@ import {
   useHosts, useRpc, useSettings, useWorkspace, useWorkspaceLayout, useWorkspaces,
   type PluginHostProps, type PluginSurfaceProps, type PluginWorkspacePanelProps,
 } from "@getpaseo/plugin/client";
-import { ScrollView, SettingsSwitch, TextInput } from "@getpaseo/plugin/client/ui";
+import { Icon, ScrollView, SettingsSwitch, TextInput } from "@getpaseo/plugin/client/ui";
 import { useMemo, useRef, useState } from "react";
 import { Pressable, View } from "react-native";
 import {
@@ -12,8 +12,9 @@ import {
   type FactoryProfileInfo, type FactorySettings, type FactoryStageId,
 } from "../../shared/factory";
 import { FactoryFlowchart } from "./flowchart";
+import { extractGateChoices, formatGateChoiceNote, type GateChoice } from "./format";
 import {
-  FactoryButton, FactoryCard, FactoryErrorBoundary, FactoryLink, FactoryNotices, factoryReadOnly, factoryStyles,
+  FactoryButton, FactoryCard, FactoryErrorBoundary, FactoryFormattedText, FactoryLink, FactoryNotices, factoryReadOnly, factoryStyles,
   FactoryTag, FactoryText, useFactoryToast, useOpenAgent, type FactoryTheme,
 } from "./ui";
 import {
@@ -119,6 +120,7 @@ function FactoryStartForm({ theme, layout, workspaceId, settings, tester, blocke
     templateId = settings.defaultTemplateId, gatePolicy = settings.defaultGatePolicy,
     createIssue = settings.createIssueByDefault } = draft;
   const [advanced, setAdvanced] = useState(false);
+  const [reviewStageActions, setReviewStageActions] = useState(false);
   const start = useRpc(factoryStartRunRpc);
   const { pendingAction, submit } = useFactoryAction();
   const disabled = blocked || Boolean(pendingAction);
@@ -128,7 +130,7 @@ function FactoryStartForm({ theme, layout, workspaceId, settings, tester, blocke
   function startRun() {
     if (disabled || !requirement.trim() || invalid) return;
     void submit("start", "流水线已启动", () => start({
-      workspaceId, factoryName: factoryName.trim(), reviewLocalChecks: reviewLocalChecks && gatePolicy === "strict-gates",
+      workspaceId, factoryName: factoryName.trim(), reviewStageActions, reviewLocalChecks: reviewLocalChecks && gatePolicy === "strict-gates",
       title: title.trim() || undefined, requirement: requirement.trim(),
       templateId, gatePolicy, maxAutoRework: settings.maxAutoRework,
       createIssue: issueNumber ? false : createIssue, issueTrackerMode: settings.issueTrackerMode, issueNumber,
@@ -150,8 +152,14 @@ function FactoryStartForm({ theme, layout, workspaceId, settings, tester, blocke
       {FACTORY_GATE_POLICY_LABELS[gatePolicy]} · {FACTORY_TEMPLATES.find(template => template.id === templateId)?.description}
     </FactoryText>
     {gatePolicy === "strict-gates" && <SettingsSwitch label="授权审核本地 Git 检查与项目测试"
-      hint={localCheckHint(tester) + "限单条命令 " + FACTORY_LOCAL_CHECKS.join("、") + "。"}
-      value={reviewLocalChecks} disabled={disabled} onValueChange={value => update({ reviewLocalChecks: value })} />}
+      hint={reviewStageActions && reviewLocalChecks ? "本轮按阶段审核，范围见下方说明。" : localCheckHint(tester) + "限单条命令 " + FACTORY_LOCAL_CHECKS.join("、") + "。"}
+      value={reviewLocalChecks} disabled={disabled} onValueChange={value => {
+        if (!value) setReviewStageActions(false);
+        update({ reviewLocalChecks: value });
+      }} />}
+    {gatePolicy === "strict-gates" && reviewLocalChecks && <SettingsSwitch label="扩展为按阶段审核"
+      hint="仅用于可信项目。允许 Gemini 在 Plan 等模式下按阶段审核复合命令、文件和工具操作，包括实现阶段的编辑与依赖安装。发布和合并仍需人工门禁。"
+      value={reviewStageActions} disabled={disabled} onValueChange={setReviewStageActions} />}
     <FactoryButton theme={theme} label={advanced ? "收起高级选项" : "高级选项"} icon={advanced ? "ChevronUp" : "ChevronDown"}
       onPress={() => setAdvanced(!advanced)} />
     {advanced && <>
@@ -218,6 +226,58 @@ export function FactoryPermissionCard({
   </FactoryCard>;
 }
 
+function GateChoiceList({ theme, compact, choices, selectedId, disabled, onSelect }: {
+  theme: FactoryTheme;
+  compact: boolean;
+  choices: readonly GateChoice[];
+  selectedId: string | null;
+  disabled: boolean;
+  onSelect(choice: GateChoice): void;
+}) {
+  if (choices.length < 2) return null;
+  return (
+    <View style={{ gap: 8 }}>
+      <View style={factoryStyles.row}>
+        <FactoryText theme={theme} kind="small" tone="muted">可选方案</FactoryText>
+        <FactoryText theme={theme} kind="small" tone="muted">· 点击可自动填入处理意见</FactoryText>
+      </View>
+      <View style={{ gap: 8 }}>
+        {choices.map(choice => {
+          const active = selectedId === choice.id;
+          return (
+            <Pressable
+              key={choice.id}
+              accessibilityRole="button"
+              accessibilityState={{ selected: active, disabled }}
+              disabled={disabled}
+              onPress={() => onSelect(choice)}
+              style={({ pressed }) => ({
+                backgroundColor: active ? theme.colors.surface1 : theme.colors.surface0,
+                borderColor: active ? theme.colors.accent : theme.colors.border,
+                borderWidth: active ? 1.5 : 1,
+                borderRadius: 10,
+                padding: compact ? 10 : 12,
+                gap: 6,
+                opacity: disabled ? 0.5 : pressed ? 0.82 : 1,
+              })}
+            >
+              <View style={factoryStyles.row}>
+                <Icon
+                  name={active ? "CheckCircle2" : "Circle"}
+                  size={15}
+                  color={active ? theme.colors.accent : theme.colors.foregroundMuted}
+                />
+                <FactoryTag theme={theme} label={choice.label} tone={active ? "info" : "muted"} />
+              </View>
+              <FactoryFormattedText theme={theme} text={choice.detail} />
+            </Pressable>
+          );
+        })}
+      </View>
+    </View>
+  );
+}
+
 export function FactoryGateCard({
   theme, layout, run, readOnly, workspaceArchived = false,
 }: Surface & { run: FactoryRun; readOnly: boolean; workspaceArchived?: boolean }) {
@@ -225,6 +285,8 @@ export function FactoryGateCard({
   const resolve = useRpc(factoryResolveGateRpc);
   const { pendingAction, submit } = useFactoryAction();
   const [note, setNote] = useState("");
+  const [selectedChoiceId, setSelectedChoiceId] = useState<string | null>(null);
+  const [showFindings, setShowFindings] = useState(false);
   const [publicNote, setPublicNote] = useState("");
   const [cleanup, setCleanup] = useState(run.cleanupWorktreeOnClose);
   if (!gate) return null;
@@ -234,6 +296,8 @@ export function FactoryGateCard({
   const retry = gate.kind === "manual_intervention";
   const close = gate.kind === "close";
   const tone = issue || retry || close || gate.kind === "release" ? "danger" : "warning";
+  const parsed = extractGateChoices(gate.summary);
+  const stageFindings = run.stages.find(stage => stage.id === gate.stageId)?.findings ?? [];
   const allowed = new Set(gateActionKinds(gate, workspaceArchived));
   const options: (Operation & { action: FactoryResolveGateInput["action"] })[] = [];
   if (allowed.has("approve")) {
@@ -254,6 +318,25 @@ export function FactoryGateCard({
   }
   if (allowed.has("cancel")) options.push(terminate);
 
+  function selectChoice(choice: GateChoice) {
+    const preset = formatGateChoiceNote(choice);
+    if (selectedChoiceId === choice.id && note.trim() === preset) {
+      setSelectedChoiceId(null);
+      setNote("");
+      return;
+    }
+    setSelectedChoiceId(choice.id);
+    setNote(preset);
+  }
+
+  function updateNote(value: string) {
+    setNote(value);
+    if (selectedChoiceId) {
+      const active = parsed.choices.find(item => item.id === selectedChoiceId);
+      if (!active || value.trim() !== formatGateChoiceNote(active)) setSelectedChoiceId(null);
+    }
+  }
+
   return <FactoryCard theme={theme} tone={tone} compact={layout.compact}>
     <View style={factoryStyles.row}>
       <FactoryTag theme={theme} label={gateKindLabel(gate.kind)} icon={tone === "danger" ? "AlertTriangle" : "ShieldCheck"} tone={tone} />
@@ -271,16 +354,38 @@ export function FactoryGateCard({
         label={{ public: "公开仓库", private: "私有仓库", unknown: "可见性未知" }[target.repoVisibility]} />
       <FactoryText theme={theme} selectable>拟发标题 · {target.title}</FactoryText>
       <FactoryText theme={theme} kind="small" tone="muted">正文预览</FactoryText>
-      <FactoryText theme={theme} selectable>{target.body}</FactoryText>
+      <FactoryFormattedText theme={theme} text={target.body} boxed />
       {!workspaceArchived && <>
         <FactoryText theme={theme} tone="danger">公开追加到 Issue 正文（可选，会外发）</FactoryText>
         <TextInput accessibilityLabel="公开追加到 Issue 正文" value={publicNote} onChangeText={setPublicNote}
           multiline editable={!disabled} style={[inputStyle(theme), { minHeight: 58, textAlignVertical: "top" }]} />
       </>}
-    </> : <FactoryText theme={theme} selectable>{gate.summary}</FactoryText>}
+    </> : <View style={factoryStyles.stack}>
+      {parsed.lead && <FactoryFormattedText theme={theme} text={parsed.lead} />}
+      <GateChoiceList
+        theme={theme}
+        compact={layout.compact}
+        choices={parsed.choices}
+        selectedId={selectedChoiceId}
+        disabled={disabled}
+        onSelect={selectChoice}
+      />
+      {parsed.tail && <FactoryFormattedText theme={theme} text={parsed.tail} kind="small" tone="muted" />}
+      {stageFindings.length > 0 && <View style={{ gap: 8 }}>
+        <FactoryButton
+          theme={theme}
+          icon={showFindings ? "ChevronUp" : "ChevronDown"}
+          label={showFindings ? `收起本阶段发现（${stageFindings.length} 项）` : `查看本阶段发现（${stageFindings.length} 项）`}
+          onPress={() => setShowFindings(!showFindings)}
+        />
+        {showFindings && <FactoryFormattedText theme={theme} text={stageFindings.join("\n")} boxed />}
+      </View>}
+    </View>}
     <FactoryText theme={theme}>{issue ? "内部备注（仅本地留档，不外发）" : "处理意见（可选）"}</FactoryText>
-    <TextInput accessibilityLabel={issue ? "内部备注" : "处理意见"} value={note} onChangeText={setNote}
-      multiline editable={!disabled} style={[inputStyle(theme), { minHeight: 58, textAlignVertical: "top" }]} />
+    <TextInput accessibilityLabel={issue ? "内部备注" : "处理意见"} value={note} onChangeText={updateNote}
+      placeholder={parsed.choices.length >= 2 ? "点击上方方案自动填入，或补充自定义要求" : undefined}
+      placeholderTextColor={theme.colors.foregroundMuted}
+      multiline editable={!disabled} style={[inputStyle(theme), { minHeight: 64, textAlignVertical: "top" }]} />
     {gate.allowCleanupToggle && !workspaceArchived && <SettingsSwitch label="合并后清理工作树与分支" value={cleanup}
       disabled={disabled} onValueChange={setCleanup} />}
     <ActionBar key={run.revision + ":" + cleanup + ":" + readOnly + ":" + workspaceArchived} theme={theme} operations={options} pendingAction={pendingAction} disabled={disabled}
@@ -323,10 +428,11 @@ function FactoryRunControls({
 
 function FactoryLines({ theme, label, values }: { theme: FactoryTheme; label: string; values: readonly string[] }) {
   if (!values.length) return null;
+  const formatted = values.map(item => /^([-*•]|\d+[.)]|P[0-3]\b)/.test(item.trim()) ? item.trim() : `• ${item.trim()}`).join("\n");
   return (
-    <View style={{ gap: 4 }}>
+    <View style={{ gap: 6 }}>
       <FactoryText theme={theme} kind="small" tone="muted">{label}</FactoryText>
-      {values.map((item, index) => <FactoryText key={index} theme={theme} selectable>• {item}</FactoryText>)}
+      <FactoryFormattedText theme={theme} text={formatted} />
     </View>
   );
 }
@@ -360,11 +466,11 @@ export function FactoryStageDetail({ theme, layout, run, selected }: Surface & {
       </View>
       <StageElapsed theme={theme} run={run} id={selected} />
       {selected === "intake" && <FactoryLines theme={theme} label="验收标准" values={run.acceptanceCriteria} />}
-      {selected === "design" && run.designNotes && <FactoryText theme={theme} selectable>{run.designNotes}</FactoryText>}
-      {selected === "deliver" && run.deliveryReport && <FactoryText theme={theme} selectable>{run.deliveryReport}</FactoryText>}
+      {selected === "design" && run.designNotes && <FactoryFormattedText theme={theme} text={run.designNotes} boxed />}
+      {selected === "deliver" && run.deliveryReport && <FactoryFormattedText theme={theme} text={run.deliveryReport} boxed />}
       {stage?.summary && stage.summary !== (selected === "design" ? run.designNotes : selected === "deliver" ? run.deliveryReport : null) &&
-        <FactoryText theme={theme} selectable>{stage.summary}</FactoryText>}
-      {stage?.error && <FactoryText theme={theme} tone="danger" selectable>{stage.error}</FactoryText>}
+        <FactoryFormattedText theme={theme} text={stage.summary} />}
+      {stage?.error && <FactoryFormattedText theme={theme} text={stage.error} tone="danger" />}
       <FactoryLines theme={theme} label="检查发现" values={stage?.findings ?? []} />
       <FactoryLines theme={theme} label="产物文件" values={stage?.artifacts.changedFiles ?? []} />
       <FactoryLines theme={theme} label="验证命令" values={stage?.artifacts.verificationCommands ?? []} />
@@ -378,9 +484,9 @@ export function FactoryStageDetail({ theme, layout, run, selected }: Surface & {
         <View style={factoryStyles.stack}>
           <FactoryText theme={theme} kind="small" tone="muted">执行时间线</FactoryText>
           {history.map(entry => (
-            <View key={entry.id} style={{ borderLeftWidth: 2, borderLeftColor: theme.colors.border, paddingLeft: 10, gap: 3 }}>
+            <View key={entry.id} style={{ borderLeftWidth: 2, borderLeftColor: theme.colors.border, paddingLeft: 10, gap: 4 }}>
               <FactoryText theme={theme} kind="small" tone="muted">{new Date(entry.at).toLocaleString()} · {FACTORY_ROLE_LABELS[entry.role]}</FactoryText>
-              <FactoryText theme={theme} selectable>{entry.detail}</FactoryText>
+              <FactoryFormattedText theme={theme} text={entry.detail} />
             </View>
           ))}
         </View>
@@ -497,7 +603,7 @@ export function FactoryRunSummary({
       {run.prUrl && <FactoryLink theme={theme} label="打开 PR" url={run.prUrl} />}
       {run.reviewUrl && <FactoryLink theme={theme} label="打开评审" url={run.reviewUrl} />}
     </View>
-    {expanded && <FactoryText theme={theme} selectable>{run.requirement}</FactoryText>}
+    {expanded && <FactoryFormattedText theme={theme} text={run.requirement} boxed />}
     <FactoryRunControls theme={theme} run={run} readOnly={readOnly} workspaceArchived={workspaceArchived} />
   </FactoryCard>;
 }

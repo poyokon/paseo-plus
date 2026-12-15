@@ -3,6 +3,7 @@ import {
   FACTORY_PROVIDER_ID, factoryControlRunRpc, factoryDeleteRunsRpc, factoryResolveGateRpc, factoryRespondPermissionRpc,
   factorySettings, factorySnapshotRpc, factoryStartRunRpc, factoryWatchSubscription,
 } from "../../shared/factory";
+import { registerFactoryWorkerResolver } from "./local-checks";
 import { FactoryOrchestrator } from "./orchestrator";
 import { createFactoryProvider, FACTORY_AGENT_ENV } from "./provider";
 
@@ -19,6 +20,7 @@ export function registerFactory(server: PluginServerContext) {
   const removeSettings = settings.subscribe(state => {
     if (state.status === "ready") engine.updateSettings(state.values);
   });
+  const removeWorkerResolver = registerFactoryWorkerResolver((agentId, runId) => engine.resolveWorkerContext(agentId, runId));
   const provider = createFactoryProvider(engine);
   server.registerProvider(provider);
   const removeOpen = server.addHook("agent.open.before", async ({ request }, { paseo }) => {
@@ -50,6 +52,7 @@ export function registerFactory(server: PluginServerContext) {
   });
 
   return async () => {
+    removeWorkerResolver();
     await removeSettings();
     removeOpen();
     removeCreate();

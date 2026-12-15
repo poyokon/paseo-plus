@@ -15,9 +15,9 @@ import type { PaseoApi } from "./profiles";
 
 export const FACTORY_AGENT_ENV = "PASEO_PLUS_FACTORY_AGENT_ID";
 const supported = [
-  "prompt.message", "session.persistence", "session.configure", "permission", "timeline.plugin", "request.cancel",
+  "prompt.message", "session.persistence", "session.configure", "permission", "request.cancel",
 ];
-const providerMode = z.union([FactoryGatePolicySchema, z.literal("local-checks")]);
+const providerMode = z.union([FactoryGatePolicySchema, z.literal("local-checks"), z.literal("stage-review")]);
 const catalog = {
   models: FACTORY_TEMPLATES.map(({ id, label, description }) => ({
     id, label, description, isDefault: id === "standard-delivery",
@@ -25,6 +25,7 @@ const catalog = {
   modes: [
     ...FACTORY_GATE_POLICIES.map(id => ({ id, label: FACTORY_GATE_POLICY_LABELS[id] })),
     { id: "local-checks", label: "自动开发 · 授权本地 Git 检查和项目测试（仅 Gemini Auto 自动审核，Plan 需人工授权）" },
+    { id: "stage-review", label: "自动开发 · 按阶段审核开发操作（含 Gemini Plan 与复合命令）" },
   ],
   defaultModel: "standard-delivery", defaultMode: "strict-gates",
 };
@@ -39,6 +40,7 @@ type Session = Context & {
   revision?: string;
   expectedStageId?: FactoryRun["currentStageId"];
   expectedRevision?: number;
+  timelineQueue: Promise<void>;
 };
 type Prompt = Extract<ProviderInput, { type: "session.prompt" }>;
 type Open = Extract<ProviderInput, { type: "session.open" }>;
@@ -92,6 +94,26 @@ export function createFactoryProvider(engine: FactoryOrchestrator) {
         });
       }
 
+      function publishTimeline(session: Session, revision: string, run: FactoryRun) {
+        const data = timelineData(run);
+        const current = () => !closed && sessions.get(session.id) === session;
+        session.timelineQueue = session.timelineQueue.then(async () => {
+          if (!current()) return;
+          if (request.capabilities.includes("timeline.plugin")) {
+            try {
+              await session.paseo.agents.ref(session.agentId).timeline.append({
+                type: "plugin", id: "run:" + run.id, kind: FACTORY_TIMELINE_KIND,
+                version: FACTORY_TIMELINE_VERSION, data,
+              });
+              return;
+            } catch {}
+          }
+          if (current()) emit({ type: "timeline.item", sessionId: session.id, item: {
+            type: "notification", id: revision, level: "info", message: data.summary,
+          } });
+        }).catch(error => console.warn("[factory] notification", error));
+      }
+
       function sync(session: Session, run: FactoryRun, replay = true) {
         const sessionId = session.id;
         if (session.runId !== run.id) {
@@ -109,24 +131,7 @@ export function createFactoryProvider(engine: FactoryOrchestrator) {
         session.expectedRevision = run.revision;
         const revision = [run.id, run.pendingPermission?.permissionId, run.pendingPermission?.agentId, run.status, run.currentStageId, run.reworkCount, gate?.id,
           run.stages.find(stage => stage.id === run.currentStageId)?.attempt].join(":");
-        if (replay && revision !== session.revision) {
-          const data = timelineData(run);
-          const notify = () => {
-            if (!closed && sessions.get(sessionId) === session) {
-              emit({ type: "timeline.item", sessionId, item: {
-                type: "notification", id: revision, level: "info", message: data.summary,
-              } });
-            }
-          };
-          if (capabilities.includes("timeline.plugin")) {
-            void Promise.resolve().then(() => session.paseo.agents.ref(session.agentId).timeline.append({
-              type: "plugin", id: "run:" + run.id,
-              kind: FACTORY_TIMELINE_KIND, version: FACTORY_TIMELINE_VERSION, data,
-            })).catch(notify).catch(error => console.warn("[factory] notification", error));
-          } else {
-            notify();
-          }
-        }
+        if (replay && revision !== session.revision) publishTimeline(session, revision, run);
         session.revision = revision;
         if (gate && !session.permissionGate && capabilities.includes("permission")) {
           session.permissionGate = gate;
@@ -173,7 +178,9 @@ export function createFactoryProvider(engine: FactoryOrchestrator) {
         const session: Session = {
           ...context, id: sessionId, runId: run?.id ?? null,
           model: run?.templateId ?? FactoryTemplateIdSchema.parse(config.model ?? catalog.defaultModel),
-          mode: run?.reviewLocalChecks ? "local-checks" : run?.gatePolicy ?? providerMode.parse(config.mode ?? catalog.defaultMode),
+          mode: run ? (run.reviewStageActions ? "stage-review" : run.reviewLocalChecks ? "local-checks" : run.gatePolicy)
+            : providerMode.parse(config.mode ?? catalog.defaultMode),
+          timelineQueue: Promise.resolve(),
         };
         sessions.set(sessionId, session);
         emit({
@@ -192,8 +199,9 @@ export function createFactoryProvider(engine: FactoryOrchestrator) {
           const run = await engine.startRun({
             workspaceId, factoryName: named?.[1], requirement: named?.[2] ?? text,
             templateId: session.model, providerAgentId: agentId,
-            gatePolicy: session.mode === "local-checks" ? "strict-gates" : session.mode,
-            reviewLocalChecks: session.mode === "local-checks",
+            gatePolicy: session.mode === "step-by-step" ? "step-by-step" : "strict-gates",
+            reviewLocalChecks: session.mode === "local-checks" || session.mode === "stage-review",
+            reviewStageActions: session.mode === "stage-review",
           }, paseo);
           return "已启动软件工厂「" + run.factoryName + "」，可在看板追踪进度和处理门禁。";
         }

@@ -5,6 +5,7 @@ import type {
   FactoryRepoVisibility,
   FactoryRun,
 } from "../../shared/factory";
+import { redactSecrets } from "../next-prompt/predictor";
 
 export type IssueCommandRunner = (
   command: string,
@@ -61,21 +62,101 @@ export function parseGitRemote(remoteUrl: string): ParsedGitRemote | null {
   return { host, owner, repo, slug: `${owner}/${repo}`, platform };
 }
 
-export function formatIssueDraft(run: FactoryRun): { title: string; body: string } {
-  const title = run.title.trim() || run.requirement.trim().split("\n")[0].slice(0, 120);
-  const sections = [
-    "## Requirement",
-    "",
-    run.requirement.trim(),
-  ];
-  if (run.acceptanceCriteria.length) {
-    sections.push("", "## Acceptance Criteria", "", ...run.acceptanceCriteria.map(item => `- [ ] ${item}`));
+export type IssueDraftInput = {
+  title?: string | null;
+  body?: string | null;
+  summary?: string | null;
+};
+
+const LOCAL_PATH_PATTERN = /(?:\/(?:Users|Volumes|home)\/[^\s"'`<>)\]]+|[A-Za-z]:\\Users\\[^\s"'`<>)\]]+)/g;
+const PRIVATE_IP_PATTERN = /\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})\b/g;
+const ATTRIBUTION_LINE_PATTERN = /^\s*(?:Created by Paseo Software Factory\b.*|Co-Authored-By:\s*.*|Generated (?:by|with)\s+(?:AI|Claude|Codex|Gemini|Antigravity|Paseo)\b.*)$/gim;
+
+export function sanitizePublicIssueText(text: string): string {
+  return redactSecrets(text)
+    .replace(ATTRIBUTION_LINE_PATTERN, "")
+    .replace(LOCAL_PATH_PATTERN, "[local-path]")
+    .replace(PRIVATE_IP_PATTERN, "[private-ip]")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
+function normalizeWhitespace(text: string): string {
+  return text.replace(/\s+/g, " ").trim();
+}
+
+function echoesRawPrompt(candidate: string, requirement: string): boolean {
+  const text = normalizeWhitespace(candidate);
+  if (!text) return false;
+  const firstLine = requirement.trim().split(/\r?\n/)[0];
+  for (const source of [requirement, sanitizePublicIssueText(requirement), firstLine, sanitizePublicIssueText(firstLine)]) {
+    const raw = normalizeWhitespace(source);
+    if (!raw) continue;
+    if (text === raw || (raw.length >= 24 && text.includes(raw))) return true;
   }
-  sections.push(
-    "",
-    "---",
-    `Created by Paseo Software Factory (\`${run.templateId}\`, run \`${run.id.slice(0, 8)}\`).`,
-  );
+  return false;
+}
+
+function firstCleanClause(text: string, maxLength = 80): string {
+  const single = sanitizePublicIssueText(text)
+    .replace(/^#+\s*/, "")
+    .replace(/^[-*]\s*(?:\[[ xX]\]\s*)?/, "")
+    .split(/\r?\n/)[0]
+    ?.trim() ?? "";
+  const sentence = single.split(/[。！？!?\n]/)[0]?.trim() || single;
+  if (sentence.length <= maxLength) return sentence;
+  return sentence.slice(0, maxLength - 1).trimEnd() + "…";
+}
+
+function deriveIssueTitle(run: FactoryRun, draft?: IssueDraftInput): string {
+  const fromDraft = draft?.title && !echoesRawPrompt(draft.title, run.requirement)
+    ? firstCleanClause(draft.title, 100) : "";
+  if (fromDraft && !echoesRawPrompt(fromDraft, run.requirement)) return fromDraft;
+
+  const explicitTitle = run.title.trim();
+  if (explicitTitle && !echoesRawPrompt(explicitTitle, run.requirement)) {
+    const cleaned = firstCleanClause(explicitTitle, 100);
+    if (cleaned) return cleaned;
+  }
+
+  const fromSummary = firstCleanClause(draft?.summary ?? run.stages.find(s => s.id === "intake")?.summary ?? "", 80);
+  if (fromSummary && !echoesRawPrompt(fromSummary, run.requirement)) return fromSummary;
+
+  const firstCriterion = run.acceptanceCriteria
+    .map(item => firstCleanClause(item, 80))
+    .find(item => item && !echoesRawPrompt(item, run.requirement));
+  if (firstCriterion) return firstCriterion;
+
+  const project = sanitizePublicIssueText(run.projectName || "Project");
+  return `${project}: task tracking`;
+}
+
+export function formatIssueDraft(run: FactoryRun, draft?: IssueDraftInput): { title: string; body: string } {
+  const title = deriveIssueTitle(run, draft);
+  const criteria = run.acceptanceCriteria
+    .map(item => sanitizePublicIssueText(item))
+    .filter(item => item && !echoesRawPrompt(item, run.requirement));
+  const draftBody = sanitizePublicIssueText(draft?.body ?? "");
+  if (draftBody && !echoesRawPrompt(draftBody, run.requirement)) {
+    const hasCriteriaSection = /##\s*(?:Acceptance Criteria|验收标准)/i.test(draftBody);
+    const body = criteria.length && !hasCriteriaSection
+      ? [draftBody, "", "## Acceptance Criteria", "", ...criteria.map(item => `- [ ] ${item}`)].join("\n")
+      : draftBody;
+    return { title, body };
+  }
+
+  const sections: string[] = [];
+  const summary = sanitizePublicIssueText(draft?.summary ?? run.stages.find(s => s.id === "intake")?.summary ?? "");
+  if (summary && !echoesRawPrompt(summary, run.requirement)) {
+    sections.push("## Summary", "", summary);
+  }
+  if (criteria.length) {
+    if (sections.length) sections.push("");
+    sections.push("## Acceptance Criteria", "", ...criteria.map(item => `- [ ] ${item}`));
+  }
+  if (!sections.length) {
+    sections.push("## Summary", "", title);
+  }
   return { title, body: sections.join("\n") };
 }
 
