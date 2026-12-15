@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import { lstat, readFile, realpath } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import type { MergeTarget } from "../factory/local-checks";
@@ -148,6 +149,20 @@ async function relatedReadRoot(root: string, target: string, signal: AbortSignal
   if (declared) return join(parent, sibling);
 }
 
+const TEMP_READ_EXTENSION = /\.(?:[cm]?[jt]sx?|py|rs|go|java|swift|kt|rb|php|sh|sql|vue|svelte|css|scss|html|md|txt|log|out|err|json|jsonl|xml|csv|tsv|yaml|yml|toml|diff|patch|ini|cfg)$/i;
+
+async function tempReadRoot(root: string, path: string, target: string) {
+  if (!isAbsolute(path) || sensitive(target, false) || !TEMP_READ_EXTENSION.test(target)) return;
+  const resolved = process.platform === "darwin" && /^\/(?:tmp|var)(?:\/|$)/.test(target) ? "/private" + target : target;
+  if (inside(dirname(root), resolved)) return;
+  const candidates = new Set<string>([tmpdir()]);
+  if (process.platform === "darwin") candidates.add("/private/tmp");
+  for (const dir of candidates) {
+    const canonical = await realpath(dir).catch(() => null);
+    if (canonical && inside(canonical, resolved)) return { root: canonical, resolved };
+  }
+}
+
 async function toolProof(op: Extract<Operation, { kind: "tool" }>, cwd: string, signal: AbortSignal) {
   if (op.mcp?.server === "github" || !(op.filePath || op.oldPath || op.newPath)) return null;
   const root = await realpath(cwd);
@@ -167,7 +182,9 @@ async function toolProof(op: Extract<Operation, { kind: "tool" }>, cwd: string, 
     let base = root;
     if (!inside(root, target)) {
       const read = key === "filePath" && !op.mcp && !op.oldPath && !op.newPath && readOnlyFileTool(op.toolName, op.detailType);
-      const related = read && await relatedReadRoot(root, target, signal);
+      const temp = read ? await tempReadRoot(root, path, target) : undefined;
+      const related = temp ? temp.root : read ? await relatedReadRoot(root, target, signal) : undefined;
+      if (temp) target = temp.resolved;
       if (!related || !inside(related, target) || await realpath(related) !== related) throw new Error("Unrelated target");
       const info = await lstat(related);
       if (!info.isDirectory()) throw new Error("Invalid related root");

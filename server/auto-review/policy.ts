@@ -1,5 +1,5 @@
 import type { PluginHookEvents } from "@getpaseo/plugin/server";
-import { resolve } from "node:path";
+import { isAbsolute, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { redactSecrets } from "../next-prompt/predictor";
@@ -209,6 +209,11 @@ export function readOnlyFileTool(name: string, detailType?: string) {
   return /^(?:view_file|read_file|view_file_outline)$/.test(name) && (!detailType || detailType === "read");
 }
 
+function canonicalTarget(cwd: string, value: string) {
+  const resolved = resolve(cwd, value);
+  return process.platform === "darwin" ? resolved.replace(/^\/private(\/(?:tmp|var)(?:\/|$))/, "$1") : resolved;
+}
+
 function fileTargets(data: object, cwd: string, readOnly: boolean): FileTargets | null {
   const targets: FileTargets = {};
   for (const [key, value] of Object.entries(data)) {
@@ -220,7 +225,7 @@ function fileTargets(data: object, cwd: string, readOnly: boolean): FileTargets 
     const path = readOnly && field === "filePath" ? value.replace(/^(?:(?:\.|\.\.)\/)+/, "") : value;
     if (path.split(/[\\/]/).includes("..")) return null;
     const prior = targets[field];
-    if (prior && resolve(cwd, prior) !== resolve(cwd, value)) return null;
+    if (prior && canonicalTarget(cwd, prior) !== canonicalTarget(cwd, value)) return null;
     targets[field] = value;
   }
   return targets;
@@ -231,11 +236,14 @@ function verifiedTargets(args: object, detail: Permission["detail"], cwd: string
   const described = fileTargets(detail ?? {}, cwd, readOnly);
   if (!input || !described) return null;
   const normalize = (paths: FileTargets) => Object.fromEntries(
-    Object.entries(paths).map(([key, value]) => [key, resolve(cwd, value)]),
+    Object.entries(paths).map(([key, value]) => [key, canonicalTarget(cwd, value)]),
   );
   if (Object.keys(input).length && Object.keys(described).length &&
       !isDeepStrictEqual(normalize(input), normalize(described))) return null;
-  const paths = { ...input, ...described };
+  const paths: FileTargets = { ...input, ...described };
+  for (const [key, value] of Object.entries(input) as [keyof FileTargets, string | undefined][]) {
+    if (value && isAbsolute(value) && paths[key] && !isAbsolute(paths[key]!)) paths[key] = value;
+  }
   if (detail && ["read", "write", "edit"].includes(detail.type) && !Object.keys(paths).length) return null;
   return paths;
 }
