@@ -1,12 +1,35 @@
 import { basename } from "node:path";
 import {
-  createTokenParserState, defaultNativeLogRoots, LogScanner, parseCodexLine, parsePiLine,
-  resetLogPosition, scanLogRoot, statLogFile,
-  type LogFile, type NativeLogCall, type NativeLogPosition, type NativeLogRoot, type ParserState,
+  AntigravityParentIndex,
+  createTokenParserState,
+  defaultNativeLogRoots,
+  LogScanner,
+  parseAntigravityNativeLine,
+  parseCodexLine,
+  parsePiLine,
+  resetLogPosition,
+  scanLogRoot,
+  statLogFile,
+  type LogFile,
+  type NativeLogCall,
+  type NativeLogPosition,
+  type NativeLogRoot,
+  type ParserState,
 } from "../token-stats/parsers";
 
-export { defaultNativeLogRoots, parseCodexLine, parsePiLine } from "../token-stats/parsers";
+export {
+  defaultNativeLogRoots,
+  parseAntigravityNativeLine,
+  parseCodexLine,
+  parsePiLine,
+} from "../token-stats/parsers";
 export type { NativeLogCall, NativeLogRoot, NativeLogSource, ParserState } from "../token-stats/parsers";
+
+export interface NativeParentLink {
+  provider: string;
+  sessionId: string;
+  parentSessionId: string;
+}
 
 interface TrackedFile extends NativeLogPosition {
   state: ParserState;
@@ -29,18 +52,23 @@ export class NativeLogTailer {
   private readonly roots: NativeLogRoot[];
   private readonly files = new Map<string, TrackedFile>();
   private readonly reader = new LogScanner();
+  private readonly agyParents = new AntigravityParentIndex();
   private readonly onCall: (call: NativeLogCall, previous: NativeLogCall | null) => void;
+  private readonly onParentLinks?: (links: readonly NativeParentLink[]) => void;
   private readonly now: () => number;
   private polling: Promise<boolean> | null = null;
+  private latestAgyParents = new Map<string, string>();
 
   constructor(options: {
     roots?: NativeLogRoot[];
     now?: () => number;
     onCall: (call: NativeLogCall, previous: NativeLogCall | null) => void;
+    onParentLinks?: (links: readonly NativeParentLink[]) => void;
   }) {
     this.roots = options.roots ?? defaultNativeLogRoots();
     this.now = options.now ?? Date.now;
     this.onCall = options.onCall;
+    this.onParentLinks = options.onParentLinks;
   }
 
   async poll(rescan: boolean): Promise<boolean> {
@@ -64,7 +92,30 @@ export class NativeLogTailer {
     return changed;
   }
 
+  private emitParentLinks(): void {
+    if (!this.onParentLinks) return;
+    const links = new Map<string, NativeParentLink>();
+    for (const [sessionId, parentSessionId] of this.latestAgyParents) {
+      if (sessionId && parentSessionId && sessionId !== parentSessionId) {
+        links.set(`antigravity:${sessionId}`, { provider: "antigravity", sessionId, parentSessionId });
+      }
+    }
+    for (const file of this.files.values()) {
+      const { sessionId, parentSessionId } = file.state;
+      if (sessionId && parentSessionId && sessionId !== parentSessionId) {
+        const key = `${file.source}:${sessionId}`;
+        if (!links.has(key)) {
+          links.set(key, { provider: file.source, sessionId, parentSessionId });
+        }
+      }
+    }
+    this.onParentLinks([...links.values()]);
+  }
+
   private async scan(now: number): Promise<void> {
+    const agyRoots = this.roots.filter((r) => r.source === "antigravity").map((r) => r.path);
+    this.latestAgyParents = agyRoots.length > 0 ? await this.agyParents.resolve(agyRoots) : new Map();
+
     const found = new Map<string, LogFile>();
     for (const root of this.roots) {
       const { files } = await scanLogRoot({ ...root, archived: false }, {
@@ -107,15 +158,38 @@ export class NativeLogTailer {
       }
       this.files.set(file.path, track(file));
     }
+
+    for (const file of this.files.values()) {
+      if (file.source === "antigravity" && !file.state.parentSessionId) {
+        const dbParent = this.latestAgyParents.get(file.state.sessionId) ?? null;
+        if (dbParent && dbParent !== file.state.sessionId) {
+          file.state.parentSessionId = dbParent;
+          file.state.agyLeadingSystem = false;
+        }
+      }
+    }
+    this.emitParentLinks();
   }
 
   private async tail(file: TrackedFile): Promise<boolean> {
     const current = await statLogFile(file.path, file.source).catch(() => null);
     if (!current) return false;
-    Object.assign(file, resetLogPosition(file, current) ? track(current) : current);
+    if (resetLogPosition(file, current)) {
+      Object.assign(file, track(current));
+      if (file.source === "antigravity" && !file.state.parentSessionId) {
+        const dbParent = this.latestAgyParents.get(file.state.sessionId) ?? null;
+        if (dbParent && dbParent !== file.state.sessionId) {
+          file.state.parentSessionId = dbParent;
+          file.state.agyLeadingSystem = false;
+        }
+      }
+    } else {
+      Object.assign(file, current);
+    }
     if (file.size <= file.offset) return false;
 
     let emitted = false;
+    const prevParent = file.state.parentSessionId;
     const sink = (call: NativeLogCall, previous: NativeLogCall | null) => {
       emitted = true;
       this.onCall(call, previous);
@@ -123,7 +197,11 @@ export class NativeLogTailer {
     await this.reader.readNative(file, (line) => {
       if (file.source === "codex") parseCodexLine(line, file.state, sink);
       else if (file.source === "pi" || file.source === "omp") parsePiLine(line, file.source, file.state, sink);
+      else if (file.source === "antigravity") parseAntigravityNativeLine(line, file.state, sink);
     });
+    if (file.state.parentSessionId && file.state.parentSessionId !== prevParent) {
+      this.emitParentLinks();
+    }
     return emitted;
   }
 }

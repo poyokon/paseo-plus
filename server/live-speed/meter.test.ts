@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { setImmediate } from "node:timers/promises";
 import test from "node:test";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
@@ -2226,4 +2227,183 @@ test("point-event live spans at exact startAt and min10 left boundaries stay con
   assert.equal(row.lastOutputAt, base + 11_000);
   assert.ok(sharedMod.resolveAgentDisplayRate(row, snap.generatedAt).rate > 0, "must not falsely report idle at 11s");
   assert.equal(row.output10m, 150, "all 3 out-of-order bursts conserve 150 tokens");
+});
+
+test("NativeLogTailer and UnifiedSpeedLedger capture Antigravity /swarm workers, support multi-hop parents, and avoid double-counting live-stream coordinators", async (t) => {
+  const home = await mkdtemp(join(await realpath(tmpdir()), "live-speed-agy-swarm-"));
+  const dataDir = join(home, "data");
+  const agyHome = join(home, "agy");
+  const brain = join(agyHome, "brain");
+  const originalDataDir = process.env.PASEO_PLUS_DATA_DIR;
+  const originalAgyHome = process.env.ANTIGRAVITY_HOME;
+  const originalCodexHome = process.env.CODEX_HOME;
+  const originalPiDir = process.env.PI_CODING_AGENT_DIR;
+  const originalPiSessionDir = process.env.PI_CODING_AGENT_SESSION_DIR;
+  t.after(async () => {
+    if (originalDataDir === undefined) delete process.env.PASEO_PLUS_DATA_DIR;
+    else process.env.PASEO_PLUS_DATA_DIR = originalDataDir;
+    if (originalAgyHome === undefined) delete process.env.ANTIGRAVITY_HOME;
+    else process.env.ANTIGRAVITY_HOME = originalAgyHome;
+    if (originalCodexHome === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = originalCodexHome;
+    if (originalPiDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = originalPiDir;
+    if (originalPiSessionDir === undefined) delete process.env.PI_CODING_AGENT_SESSION_DIR;
+    else process.env.PI_CODING_AGENT_SESSION_DIR = originalPiSessionDir;
+    await rm(home, { recursive: true, force: true });
+  });
+
+  const now = Date.now();
+  const coordId = "4aeab8fd-872a-4ef7-9cc4-9830baf6a415";
+  const workerId = "b9b36d7e-4c97-4929-849b-be7ac880c3d0";
+  const forkedHelperId = "918f77d0-2c07-4764-80ab-d08c8d0b791d";
+
+  const writeTranscript = async (id: string, rows: unknown[]) => {
+    const file = join(brain, id, ".system_generated", "logs", "transcript.jsonl");
+    await mkdir(dirname(file), { recursive: true });
+    await writeFile(file, rows.map((r) => JSON.stringify(r)).join("\n") + "\n");
+  };
+
+  // Coordinator transcript (already tracked by Paseo live-stream, must NOT be double-counted!)
+  await writeTranscript(coordId, [
+    { step_index: 0, type: "USER_INPUT", status: "DONE", created_at: new Date(now - 20_000).toISOString(), content: "/swarm run" },
+    { step_index: 1, type: "PLANNER_RESPONSE", status: "DONE", created_at: new Date(now - 15_000).toISOString(), model: "gemini-4-neon-high", input_tokens: 10_000, cache_read_tokens: 0, output_tokens: 999 },
+    { step_index: 2, type: "SYSTEM_MESSAGE", status: "DONE", created_at: new Date(now - 5_000).toISOString(), content: `sender=${workerId} done` },
+  ]);
+
+  // Swarm worker transcript: L0 sender=system, L1 sender=<coordId>
+  await writeTranscript(workerId, [
+    { step_index: 0, type: "SYSTEM_MESSAGE", status: "DONE", created_at: new Date(now - 12_000).toISOString(), content: "sender=system [swarm] #1" },
+    { step_index: 1, type: "SYSTEM_MESSAGE", status: "DONE", created_at: new Date(now - 12_000).toISOString(), content: `sender=${coordId} assignment` },
+    { step_index: 2, type: "PLANNER_RESPONSE", status: "DONE", created_at: new Date(now - 8_000).toISOString(), model: "gemini-4-neon-high", input_tokens: 4_000, cache_read_tokens: 12_000, output_tokens: 600 },
+  ]);
+
+  // Multi-hop forked helper (parent is workerId via conversation_summaries.db)
+  await writeTranscript(forkedHelperId, [
+    { step_index: 0, type: "USER_INPUT", status: "DONE", created_at: new Date(now - 10_000).toISOString(), content: "copied" },
+    { step_index: 1, type: "PLANNER_RESPONSE", status: "DONE", created_at: new Date(now - 4_000).toISOString(), model: "gemini-4-neon-high", input_tokens: 1_500, cache_read_tokens: 3_500, output_tokens: 250 },
+  ]);
+
+  const db = new DatabaseSync(join(agyHome, "conversation_summaries.db"));
+  db.exec(`CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, parent_conversation_id TEXT);`);
+  db.prepare("INSERT INTO conversation_summaries VALUES (?, ?)").run(forkedHelperId, workerId);
+  db.close();
+
+  // 1. Unit test NativeLogTailer + UnifiedSpeedLedger directly
+  const ledger = new ledgerMod.UnifiedSpeedLedger(now);
+  ledger.updateDirectory({
+    agentId: "agent-coord",
+    sessionId: coordId,
+    workspaceId: "ws-1",
+    provider: "antigravity",
+    model: "gemini-4-neon-high",
+    title: "Swarm Coordinator",
+    status: "idle",
+  });
+  const tailedCalls: Array<{ sid: string; parent: string | null; output: number }> = [];
+  const tailer = new nativeMod.NativeLogTailer({
+    roots: [{ source: "antigravity", path: brain }],
+    now: () => now,
+    onParentLinks: (links) => ledger.updateParentLinks(links),
+    onCall: (call) => {
+      tailedCalls.push({ sid: call.sessionId, parent: call.parentSessionId, output: call.output });
+      ledger.upsertCall({
+        key: `native:${call.source}:${call.key}`,
+        provider: call.source,
+        source: "native-log",
+        sessionId: call.sessionId,
+        parentSessionId: call.parentSessionId,
+        agentId: null,
+        model: call.model,
+        start: call.start,
+        at: call.at,
+        input: call.input,
+        cacheRead: call.cacheRead,
+        cacheWrite: call.cacheWrite,
+        output: call.output,
+      }, now);
+    },
+  });
+  assert.equal(await tailer.poll(true), true);
+  assert.equal(tailedCalls.find((c) => c.sid === coordId)?.parent, null, "coordinator must not inherit worker as parent");
+  assert.equal(tailedCalls.find((c) => c.sid === workerId)?.parent, coordId);
+  assert.equal(tailedCalls.find((c) => c.sid === forkedHelperId)?.parent, workerId);
+
+  // Evicting direct native calls for the Paseo-managed coordinator preserves all swarm worker & helper calls.
+  assert.equal(ledger.removeDirectNativeCalls("antigravity", coordId), true);
+  assert.equal(ledger.removeDirectNativeCalls("antigravity", coordId), false);
+  const unitSnap = sharedMod.LiveSpeedSnapshotSchema.parse(ledger.buildSnapshot(now, 30, []));
+  assert.equal(unitSnap.agents.length, 1);
+  assert.equal(unitSnap.agents[0]?.agentId, "agent-coord");
+  assert.equal(unitSnap.agents[0]?.title, "Swarm Coordinator");
+  assert.equal(unitSnap.agents[0]?.output10m, 850);
+  assert.equal(unitSnap.agents[0]?.calls10m, 2);
+  assert.equal(unitSnap.agents[0]?.decodeTokPerSec, null, "antigravity history logs must not fabricate single-call decode speed");
+  assert.equal(unitSnap.now.inputPerMin, 21_000);
+  assert.equal(unitSnap.now.callsPerMin, 2);
+  assert.equal(unitSnap.buckets.reduce((s, b) => s + b.outputTokens, 0), 850);
+
+  // 2. End-to-end registerLiveSpeed collector test: ensureAgentFeed evicts coordinator native-log calls while keeping swarm workers.
+  process.env.PASEO_PLUS_DATA_DIR = dataDir;
+  process.env.ANTIGRAVITY_HOME = agyHome;
+  process.env.CODEX_HOME = join(home, "empty-codex");
+  process.env.PI_CODING_AGENT_DIR = join(home, "empty-pi");
+  process.env.PI_CODING_AGENT_SESSION_DIR = join(home, "empty-pi-sessions");
+
+  let watchHandler:
+    | ((input: { windowMinutes: 30 | 60 }, ctx: { paseo: unknown; push: (s: unknown) => Promise<void>; signal: AbortSignal }) => void)
+    | null = null;
+  const server = {
+    addHook: () => () => {},
+    handle(contract: { name?: string }, handler: unknown) {
+      if (contract?.name === "livespeed.updates") watchHandler = handler as typeof watchHandler;
+    },
+  } as unknown as PluginServerContext;
+
+  const coordAgent = {
+    id: "agent-coord",
+    provider: "antigravity",
+    model: "gemini-4-neon-high",
+    title: "Swarm Coordinator",
+    workspaceId: "ws-1",
+    status: "idle",
+    runtimeInfo: { sessionId: `plugin:${JSON.stringify({ version: 1, data: { sessionId: coordId } })}` },
+  };
+  const paseo = {
+    agents: {
+      list: async () => ({ entries: [{ agent: coordAgent }], subscription: { release: async () => {} } }),
+      subscribe: () => () => {},
+      ref: () => ({
+        refresh: async () => ({ agent: coordAgent }),
+        subscribe: () => () => {},
+        timeline: { subscribe: () => Object.assign(() => {}, { ready: Promise.resolve() }) },
+      }),
+    },
+  };
+
+  let activityHits = 0;
+  const cleanup = registerLiveSpeed(server, { onActivity: () => { activityHits++; } });
+  try {
+    const snap = await new Promise<ReturnType<typeof sharedMod.LiveSpeedSnapshotSchema.parse>>((resolve) => {
+      const controller = new AbortController();
+      watchHandler!(
+        { windowMinutes: 30 },
+        {
+          paseo,
+          signal: controller.signal,
+          push: async (s) => {
+            controller.abort();
+            resolve(sharedMod.LiveSpeedSnapshotSchema.parse(s));
+          },
+        },
+      );
+    });
+    const row = snap.agents.find((a) => a.agentId === "agent-coord");
+    assert.ok(row, "coordinator row should exist with rolled-up swarm worker output");
+    assert.equal(row.output10m, 850, "must include worker (600) + forked helper (250) and NOT coordinator's 999 native call");
+    assert.equal(row.calls10m, 2);
+    assert.ok(activityHits > 0, "swarm worker native calls must notify activity");
+  } finally {
+    await cleanup();
+  }
 });

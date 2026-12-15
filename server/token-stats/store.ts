@@ -992,6 +992,7 @@ export class TokenStatsStore {
   private agents = new Map<string, DirectoryAgentEntry>();
   private sessions = new Map<string, DirectoryAgentEntry | null>();
   private providerSessions = new Map<string, DirectoryAgentEntry>();
+  private externalParentLinks = new Map<string, string>();
   private coverage: Coverage = {
     earliestAt: null,
     latestAt: null,
@@ -1104,6 +1105,32 @@ export class TokenStatsStore {
     for (const binding of previousBindings) {
       bindSession(binding.provider, binding.sessionId, binding.record, false);
     }
+  }
+
+  updateParentLinks(
+    links: ReadonlyArray<{ source: TokenSource; sessionId: string; parentSessionId: string }>,
+  ): boolean {
+    const next = new Map<string, string>();
+    for (const link of links) {
+      if (!TOKEN_SOURCE_SET.has(link.source)) continue;
+      const sid = clip(link.sessionId, 256);
+      const pid = clip(link.parentSessionId, 256);
+      if (!sid || !pid || sid === pid) continue;
+      next.set(sessionKey(link.source, sid), pid);
+    }
+    if (next.size === this.externalParentLinks.size) {
+      let same = true;
+      for (const [k, v] of next) {
+        if (this.externalParentLinks.get(k) !== v) {
+          same = false;
+          break;
+        }
+      }
+      if (same) return false;
+    }
+    this.externalParentLinks = next;
+    this.dirVersion++;
+    return true;
   }
 
   setCoverage(update: CoverageUpdate): void {
@@ -1278,7 +1305,7 @@ export class TokenStatsStore {
       addTokenCounts(allTime, counts);
       project(entry, summary, counts, slot);
     };
-    const parentLinks = new Map<string, string>();
+    const parentLinks = new Map<string, string>(this.externalParentLinks);
     const collectParent = (bucket: IndexedRollup) => {
       if (bucket.parentSessionId && bucket.parentSessionId !== bucket.sessionId) {
         parentLinks.set(sessionKey(bucket.source, bucket.sessionId), bucket.parentSessionId);
@@ -1327,14 +1354,16 @@ export class TokenStatsStore {
         }
         return;
       }
-      const sessionId = resolveRootSession(bucket.source, bucket.parentSessionId ?? bucket.sessionId);
+      const directParent = bucket.parentSessionId ?? parentLinks.get(sessionKey(bucket.source, bucket.sessionId)) ?? null;
+      const sessionId = resolveRootSession(bucket.source, directParent ?? bucket.sessionId);
       const session = sessionKey(bucket.source, sessionId);
       const agent = hasAgents
         ? (this.providerSessions.get(session) ?? this.sessions.get(sessionId) ?? undefined)
         : undefined;
       const entry = {
         at: bucket.lastAt, source: bucket.source, sessionId, session, agent, project: bucket.project,
-        subagent: bucket.subagent, model: bucket.model ?? clip(agent?.model, 240),
+        subagent: bucket.subagent || directParent !== null || sessionId !== bucket.sessionId,
+        model: bucket.model ?? clip(agent?.model, 240),
       };
       if (bucket.lastAt <= now && (bucket.lastAt < (previousFirstDay - 1) * DAY_MS || clock.hour(bucket.firstAt) === last)) {
         addUsage(entry, bucket, last);

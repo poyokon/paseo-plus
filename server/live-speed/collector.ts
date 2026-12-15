@@ -227,6 +227,7 @@ export function registerLiveSpeed(
   const ledger = new UnifiedSpeedLedger(Date.now());
   const observers = new Map<string, LiveObserver>();
   const subscribers = new Set<Subscriber>();
+  const liveStreamSessions = new Set<string>();
 
   let disposed = false;
   let dirty = false;
@@ -238,8 +239,50 @@ export function registerLiveSpeed(
   let agentFeedStarting: Promise<void> | null = null;
   let globalAgentUnsub: (() => void) | null = null;
 
+  function recordLiveStreamSession(provider: string, sessionId: string | null): void {
+    if (!sessionId || NATIVE_LOG_PROVIDERS.has(provider)) return;
+    liveStreamSessions.add(`${provider}:${sessionId}`);
+    if (ledger.removeDirectNativeCalls(provider, sessionId)) {
+      scheduleBroadcast();
+    }
+  }
+
+  function registerAgentSessionDirectory(agent: AgentSnapshot): void {
+    const sid = sessionIdOf(agent);
+    recordLiveStreamSession(agent.provider, sid);
+    const prev = (agent as unknown as { previousSessions?: unknown }).previousSessions;
+    if (Array.isArray(prev)) {
+      for (const item of prev) {
+        if (!item || typeof item !== "object") continue;
+        const rec = item as { provider?: unknown; sessionId?: unknown };
+        const prevProvider = typeof rec.provider === "string" && rec.provider.trim() ? rec.provider.trim() : agent.provider;
+        const prevSid = extractSessionId(rec.sessionId);
+        recordLiveStreamSession(prevProvider, prevSid);
+      }
+    }
+    if (agent.archivedAt || agent.status === "closed") return;
+    ledger.updateDirectory({
+      agentId: agent.id,
+      sessionId: sid,
+      workspaceId: agent.workspaceId ?? null,
+      provider: agent.provider,
+      model: agent.model ?? null,
+      title: agent.title ?? null,
+      status: agent.status,
+    });
+  }
+
   const nativeTailer = new NativeLogTailer({
+    onParentLinks(links) {
+      if (ledger.updateParentLinks(links)) {
+        scheduleBroadcast();
+      }
+    },
     onCall(call) {
+      if (!NATIVE_LOG_PROVIDERS.has(call.source) && !call.parentSessionId && liveStreamSessions.has(`${call.source}:${call.sessionId}`)) {
+        options.onNativeCall?.(call);
+        return;
+      }
       const changed = ledger.upsertCall(
         {
           key: `native:${call.source}:${call.key}`,
@@ -565,6 +608,7 @@ export function registerLiveSpeed(
 
   function reconcileAgentSnapshot(obs: LiveObserver, snapshot: AgentSnapshot, allowSeed: boolean): void {
     const now = Date.now();
+    registerAgentSessionDirectory(snapshot);
     obs.tracker.setIdentity({
       provider: snapshot.provider,
       model: snapshot.model ?? null,
@@ -869,19 +913,12 @@ export function registerLiveSpeed(
   function ingestAgentSnapshot(agent: AgentSnapshot, paseo: PaseoApi): void {
     if (disposed) return;
     if (agent.archivedAt || agent.status === "closed") {
+      recordLiveStreamSession(agent.provider, sessionIdOf(agent));
       ledger.removeDirectory(agent.id);
       detachObserver(agent.id);
       return;
     }
-    ledger.updateDirectory({
-      agentId: agent.id,
-      sessionId: sessionIdOf(agent),
-      workspaceId: agent.workspaceId ?? null,
-      provider: agent.provider,
-      model: agent.model ?? null,
-      title: agent.title ?? null,
-      status: agent.status,
-    });
+    registerAgentSessionDirectory(agent);
     const obs = attachLiveObserver(
       {
         agentId: agent.id,
@@ -1001,17 +1038,7 @@ export function registerLiveSpeed(
       try {
         const refreshed = await context.paseo.agents.ref(agent.id).refresh();
         if (refreshed?.agent) {
-          if (isNativeLog) {
-            ledger.updateDirectory({
-              agentId: refreshed.agent.id,
-              sessionId: sessionIdOf(refreshed.agent),
-              workspaceId: refreshed.agent.workspaceId ?? null,
-              provider: refreshed.agent.provider,
-              model: refreshed.agent.model ?? null,
-              title: refreshed.agent.title ?? null,
-              status: refreshed.agent.status,
-            });
-          }
+          registerAgentSessionDirectory(refreshed.agent);
           obs.tracker.setIdentity({
             model: refreshed.agent.model ?? null,
             title: refreshed.agent.title ?? null,
@@ -1107,15 +1134,15 @@ export function registerLiveSpeed(
         stopNativePolling();
       }
     }
-    subscribers.add(sub);
     signal.addEventListener("abort", stop, { once: true });
-    startNativePolling();
 
-    void loadReady
-      .then(() => ensureAgentFeed(paseo))
+    const feedReady = ensureAgentFeed(paseo);
+    void Promise.all([loadReady, feedReady])
       .then(() => nativeTailer.poll(true).catch(() => {}))
       .then(() => {
         if (stopped || signal.aborted || disposed) return;
+        subscribers.add(sub);
+        startNativePolling();
         send(ledger.buildSnapshot(Date.now(), windowMinutes, liveTrackers()));
         scheduleBroadcast();
       })

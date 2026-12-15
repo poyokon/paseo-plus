@@ -235,6 +235,9 @@ export function createTokenStatsService({
         onRawCalls?.(callsToIngest);
       }
       const mutated = callsToIngest.length > 0 && store.ingestCalls(callsToIngest, lastScanAt);
+      if (result.parentLinks) {
+        store.updateParentLinks(result.parentLinks);
+      }
       store.setCoverage({ roots: result.roots, backfill: result.backfill });
       if (mutated || result.changed) schedulePersist();
       return result.backfill.status !== "scanning";
