@@ -541,6 +541,338 @@ function stageTool(stage: FactoryStageId, op: Extract<Operation, { kind: "tool" 
     !!(op.filePath || (op.oldPath && op.newPath));
 }
 
+const WRAPPER_SHELLS = new Set(["sh", "bash", "zsh", "dash", "ksh", "fish"]);
+
+function extractSubshells(text: string): string[] {
+  const found: string[] = [];
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] === "\\" && i + 1 < text.length) {
+      i++;
+      continue;
+    }
+    if (text[i] === "`") {
+      const start = i + 1;
+      i++;
+      while (i < text.length && text[i] !== "`") {
+        if (text[i] === "\\" && i + 1 < text.length) i++;
+        i++;
+      }
+      const inner = text.slice(start, i).trim();
+      if (inner) found.push(inner);
+      continue;
+    }
+    if (text[i] === "$" && text[i + 1] === "(") {
+      const start = i + 2;
+      let depth = 1;
+      let q = "";
+      i += 2;
+      while (i < text.length && depth > 0) {
+        const c = text[i];
+        if (q === "'") {
+          if (c === "'") q = "";
+        } else if (c === "\\" && i + 1 < text.length) {
+          i++;
+        } else if (q === '"') {
+          if (c === '"') q = "";
+        } else if (c === "'" || c === '"') {
+          q = c;
+        } else if (c === "(") {
+          depth++;
+        } else if (c === ")") {
+          depth--;
+          if (depth === 0) break;
+        }
+        i++;
+      }
+      const inner = text.slice(start, i).trim();
+      if (inner) found.push(inner);
+    }
+  }
+  return found;
+}
+
+function extractShellInvocations(command: string): string[][] {
+  const result: string[][] = [];
+  const documents: { end: string; tabs: boolean; expand: boolean }[] = [];
+  type Frame = { words: string[]; skipTarget: boolean; word: string; started: boolean; quote: string; parenDepth: number };
+  const stack: Frame[] = [];
+  let frame: Frame = { words: [], skipTarget: false, word: "", started: false, quote: "", parenDepth: 0 };
+
+  function finishWord() {
+    if (!frame.started) return;
+    if (!frame.skipTarget) frame.words.push(frame.word);
+    frame.word = "";
+    frame.started = false;
+    frame.skipTarget = false;
+  }
+
+  function flush() {
+    finishWord();
+    if (frame.words.length) result.push(frame.words);
+    frame.words = [];
+    frame.skipTarget = false;
+  }
+
+  for (let i = 0; i < command.length; i++) {
+    const ch = command[i];
+    const next = command[i + 1];
+    if (frame.quote === "'") {
+      if (ch === "'") frame.quote = "";
+      else frame.word += ch;
+      continue;
+    }
+    if (ch === "\\" && next) {
+      i++;
+      if (next !== "\n") {
+        frame.started = true;
+        frame.word += next;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      frame.quote = frame.quote ? "" : ch;
+      frame.started = true;
+      continue;
+    }
+    if (ch === "`") {
+      const start = i + 1;
+      i++;
+      while (i < command.length && command[i] !== "`") {
+        if (command[i] === "\\" && i + 1 < command.length) i++;
+        i++;
+      }
+      const inner = command.slice(start, i).trim();
+      if (inner) result.push(...extractShellInvocations(inner));
+      frame.started = true;
+      frame.word += "$()";
+      continue;
+    }
+    if (ch === "$" && next === "(") {
+      stack.push(frame);
+      frame = { words: [], skipTarget: false, word: "", started: false, quote: "", parenDepth: 0 };
+      i++;
+      continue;
+    }
+    if (frame.quote) {
+      frame.word += ch;
+      continue;
+    }
+    if (ch === "'") {
+      frame.quote = ch;
+      frame.started = true;
+      continue;
+    }
+    if (ch === "#" && !frame.started) {
+      const end = command.indexOf("\n", i);
+      i = end < 0 ? command.length : end - 1;
+      continue;
+    }
+    if (ch === "\n") {
+      flush();
+      for (const doc of documents) {
+        while (i < command.length) {
+          const end = command.indexOf("\n", i + 1);
+          const line = command.slice(i + 1, end < 0 ? command.length : end);
+          i = end < 0 ? command.length : end;
+          if ((doc.tabs ? line.replace(/^\t+/, "") : line) === doc.end) break;
+          if (doc.expand) {
+            for (const sub of extractSubshells(line)) result.push(...extractShellInvocations(sub));
+          }
+        }
+      }
+      documents.length = 0;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      finishWord();
+      continue;
+    }
+    if (ch === "<" && next === "<" && command[i + 2] !== "<") {
+      const doc = /^<<(-?)[ \t]*(['"]?)([\w.-]+)\2/.exec(command.slice(i));
+      if (doc) {
+        finishWord();
+        documents.push({ end: doc[3], tabs: !!doc[1], expand: !doc[2] });
+        i += doc[0].length - 1;
+        continue;
+      }
+    }
+    if ((ch === "<" || ch === ">") && next === "(") {
+      finishWord();
+      stack.push(frame);
+      frame = { words: [], skipTarget: false, word: "", started: false, quote: "", parenDepth: 0 };
+      i++;
+      continue;
+    }
+    if (ch === "(") {
+      flush();
+      if (stack.length) frame.parenDepth++;
+      continue;
+    }
+    if (ch === ")") {
+      flush();
+      if (stack.length) {
+        if (frame.parenDepth > 0) {
+          frame.parenDepth--;
+        } else {
+          frame = stack.pop()!;
+          frame.started = true;
+          frame.word += "$()";
+        }
+      }
+      continue;
+    }
+    if (ch === ">" || ch === "<" || (ch === "&" && next === ">")) {
+      if (frame.started && /^\d+$/.test(frame.word)) {
+        frame.word = "";
+        frame.started = false;
+      }
+      finishWord();
+      if (ch === "&") i++;
+      if (command[i + 1] === ">" || command[i + 1] === "<") i++;
+      if (command[i + 1] === "<") i++;
+      if (command[i + 1] === "&") {
+        i++;
+        while (i + 1 < command.length && /[\d-]/.test(command[i + 1])) i++;
+      } else {
+        frame.skipTarget = true;
+      }
+      continue;
+    }
+    if (ch === ";" || ch === "|" || ch === "&") {
+      flush();
+      if ((ch === "&" && next === "&") || (ch === "|" && (next === "|" || next === "&")) || (ch === ";" && next === ";")) i++;
+      continue;
+    }
+    frame.started = true;
+    frame.word += ch;
+  }
+  while (stack.length) {
+    flush();
+    frame = stack.pop()!;
+  }
+  flush();
+  return result;
+}
+
+function extractGitSubcommand(args: string[]): { subcommand: string; rest: string[] } | null {
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === "--") return null;
+    if (arg === "-C" || arg === "-c" || arg === "--git-dir" || arg === "--work-tree" || arg === "--namespace" || arg === "--config-env") {
+      i++;
+      continue;
+    }
+    if (arg.startsWith("-")) continue;
+    return { subcommand: arg, rest: args.slice(i + 1) };
+  }
+  return null;
+}
+
+function isExternalGateCommand(bin: string, args: string[]): boolean {
+  if (bin === "git") {
+    const parsed = extractGitSubcommand(args);
+    if (!parsed) return false;
+    const { subcommand, rest } = parsed;
+    if (subcommand === "push" || subcommand === "commit") return true;
+    if (subcommand === "worktree" && rest[0] !== "list") return true;
+    if (subcommand === "branch" && rest.some(arg =>
+      /^-[a-zA-Z]*[dDmMf]/.test(arg) || /^--(?:delete|move|copy|force|set-upstream|unset-upstream|edit-description)(?:=|$)/.test(arg),
+    )) return true;
+    if (subcommand === "tag" && rest.some(arg => /^-[a-zA-Z]*[df]/.test(arg) || /^--(?:delete|force)(?:=|$)/.test(arg))) {
+      return true;
+    }
+    if (subcommand === "remote" && rest.some(arg => ["set-url", "add", "remove", "rm", "rename", "prune", "set-head"].includes(arg))) {
+      return true;
+    }
+    if (subcommand === "symbolic-ref" && (rest.includes("--delete") || rest.includes("-d") || rest.filter(arg => !arg.startsWith("-")).length > 1)) {
+      return true;
+    }
+    return false;
+  }
+  if (bin === "gh") {
+    const sub = args[0];
+    if (sub === "pr") return !READ_ONLY_GH_PR_SUBCOMMANDS.has(args[1] ?? "");
+    if (sub === "release") return !["view", "list"].includes(args[1] ?? "");
+    if (sub === "issue") return !["view", "list", "status"].includes(args[1] ?? "");
+    if (sub === "api") return ghApiMutates(args.slice(1));
+    if (sub === "repo") return ["delete", "archive", "rename", "create", "edit", "fork"].includes(args[1] ?? "");
+    return false;
+  }
+  if (PACKAGE_MANAGERS.has(bin)) {
+    const positional = args.filter(arg => !arg.startsWith("-"));
+    const first = positional[0];
+    if (!first) return false;
+    if (["publish", "unpublish", "deploy", "login", "logout"].includes(first)) return true;
+    if ((first === "run" || first === "run-script") && (positional[1] === "deploy" || positional[1] === "publish")) return true;
+    return false;
+  }
+  if (bin === "cargo" && args[0] === "publish") return true;
+  if (bin === "twine" && args[0] === "upload") return true;
+  if (bin === "poetry" && args[0] === "publish") return true;
+  if (bin === "gem" && args[0] === "push") return true;
+  if (bin === "docker" && args[0] === "push") return true;
+  return false;
+}
+
+function hasExternalGate(command: string, depth = 0): boolean {
+  if (depth > 4) return true;
+  for (const words of extractShellInvocations(command)) {
+    let tokens = words;
+    while (tokens.length) {
+      const [first, ...args] = tokens;
+      const bin = first.split("/").pop()!;
+      if (/^[A-Za-z_]\w*=/.test(first) || SHELL_KEYWORDS.has(first)) {
+        tokens = args;
+      } else if (bin === "xargs") {
+        tokens = xargsTarget(args);
+      } else if (["command", "env", "time", "builtin", "nohup", "exec"].includes(bin)) {
+        while (args[0]?.startsWith("-")) {
+          const flag = args.shift()!;
+          if (flag === "--") break;
+          if (bin === "env" && (flag === "-S" || flag === "--split-string")) {
+            const splitArg = args.shift();
+            if (splitArg && hasExternalGate(splitArg, depth + 1)) return true;
+          } else if (bin === "env" && flag.startsWith("--split-string=")) {
+            if (hasExternalGate(flag.slice("--split-string=".length), depth + 1)) return true;
+          } else if (bin === "env" && (flag === "-u" || flag === "--unset" || flag === "-C" || flag === "--chdir")) {
+            args.shift();
+          } else if (bin === "exec" && flag === "-a") {
+            args.shift();
+          }
+        }
+        tokens = args;
+      } else break;
+    }
+    if (!tokens.length) continue;
+    const [program, ...args] = tokens;
+    const bin = program.split("/").pop()!;
+    if (WRAPPER_SHELLS.has(bin)) {
+      for (let i = 0; i < args.length; i++) {
+        const arg = args[i];
+        if (arg === "--") break;
+        if (!arg.startsWith("-")) break;
+        if (/^-[a-zA-Z]*c$/.test(arg) || arg === "--command") {
+          const inner = args[i + 1];
+          if (inner && hasExternalGate(inner, depth + 1)) return true;
+          break;
+        }
+      }
+      continue;
+    }
+    if (bin === "eval" && args.length) {
+      if (hasExternalGate(args.join(" "), depth + 1)) return true;
+      continue;
+    }
+    if (bin === "trap") {
+      const rest = args.filter(arg => !arg.startsWith("-"));
+      if (rest.length >= 2 && hasExternalGate(rest[0], depth + 1)) return true;
+      continue;
+    }
+    if (isExternalGateCommand(bin, args)) return true;
+  }
+  return false;
+}
+
 export function factoryOperations(checks: LocalChecks, op: Operation): Operation[] | null {
   const stage = checks.stageId;
   if (!stage || !Object.hasOwn(STAGE_POLICIES, stage)) return null;
@@ -549,13 +881,17 @@ export function factoryOperations(checks: LocalChecks, op: Operation): Operation
     case "inspect": case "models": case "tabs": case "providers":
       return [op];
     case "test":
-      return TEST_STAGES.has(stage) && !(stage === "deliver" && op.command.endsWith(" build")) ? [op] : null;
+      if (!TEST_STAGES.has(stage)) return null;
+      return [{ kind: "command", command: op.command, outsideSandbox: op.outsideSandbox }];
     case "pr": case "push":
       return stage === "review" ? [op] : null;
     case "tool":
       return stageTool(stage, op) ? [op] : null;
     case "command": {
       if (op.cwd) return null;
+      if (TEST_STAGES.has(stage)) {
+        return hasExternalGate(op.command) ? null : [op];
+      }
       return commandProofs(stage, op);
     }
   }
@@ -586,7 +922,7 @@ export function formatFactoryStagePolicy(checks: LocalChecks): string {
   return [
     `软件工厂自动执行授权（${stageTitle} · ${roleLabel}）。用户在可信工作区启动了软件工厂流水线，目标是日常研发与测试全自动运行。请按意图和实际风险审核：放行低/中风险且符合本阶段目标的只读、构建、测试与开发操作（含读取同一 Git 仓库下的关联工作树、主仓及声明为本地依赖的兄弟目录里的非敏感源码、SDK 类型定义和文档）；仅拦截高危、破坏性、敏感凭据访问、越权写入或明显偏离本阶段目标的操作。`,
     policy,
-    ...(TEST_STAGES.has(stageId) ? ["审核完整脚本，包括内联代码、变量展开、子命令、管道、重定向和脚本实际作用。允许临时目录中的测试产物。不得因命令自称检查而放行越权行为，无法确认作用范围时交人工。"] : []),
+    ...(TEST_STAGES.has(stageId) ? ["审核完整脚本，包括内联代码、变量展开、子命令、管道、重定向和脚本实际作用。允许在 /tmp 等临时目录创建、赋予可执行权限、测试及清理本次创建的临时产物，允许在子 shell 中测试仓库脚本；仅拦截修改或删除工作区外持久文件、破坏性系统变更、凭据读取或明显越权操作。"] : []),
     ...(stageId === "closing" ? [mergeConfirmation(checks.approvedMerge)] : []),
     ...(cleanupLine ? [cleanupLine] : []),
     `用户原始需求：${requirement}`,
