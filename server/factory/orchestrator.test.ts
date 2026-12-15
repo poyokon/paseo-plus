@@ -2233,3 +2233,23 @@ test("workspace archive errors after closing keep the run completed and log fail
     assert.equal((await f.store.load())[0]?.status, "completed");
   }
 });
+
+test("live and recovered rework authorization only includes explicit user feedback", async t => {
+  for (const note of [undefined, "请补测试"]) {
+    const pending = deferred();
+    const f = await fixture(t, [proceed, proceed, proceed, pass,
+      verdict("ready", { summary: "worker suggested publication", prTitle: "test PR" }), pending.promise]);
+    const run = await f.engine.startRun({ ...input, reviewLocalChecks: true, reviewStageActions: true }, f.paseo);
+    const gate = (await f.gate("release")).pendingGate!;
+    assert.match(gate.summary, /worker suggested/);
+    await f.engine.supplement(run.id, "只改当前项目");
+    await f.engine.resolveGate({ runId: run.id, gateId: gate.id, action: "reject_rework", note }, f.paseo);
+    const current = await f.waitFor(item => item.currentStageId === "rework" && !!item.activeAgentId);
+    const id = current.activeAgentId!;
+    const expected = [input.requirement, "只改当前项目", note].filter(Boolean).join("\n");
+    assert.equal(localChecksFor(id)?.requirement, expected);
+    assert.equal((await f.engine.resolveWorkerContext(id, run.id))?.requirement, expected);
+    await f.engine.controlRun({ runId: run.id, action: "cancel" }, f.paseo);
+    pending.resolve(proceed);
+  }
+});

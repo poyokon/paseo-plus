@@ -1289,3 +1289,127 @@ test("factory workers across modes and post-reload recovery submit stage-scoped 
     await f.dispose();
   }
 });
+
+function fileRequest(name: string, input: Record<string, string>, detail: Record<string, string>): Permission {
+  return { ...command(""), name, input, detail } as Permission;
+}
+
+test("non-shell targets are checked across detail and input before review", async () => {
+  const f = fixture();
+  let blocked = 0;
+  const read = (filePath: string) => fileRequest("view_file", {}, { type: "read", filePath });
+  for (const req of [
+    read(".env"), read("src/.env.local"), read("config\\.env.production"),
+    fileRequest("write_to_file", { TargetFile: "notes.txt" }, { type: "write", filePath: "../other.txt", content: "example" }),
+    fileRequest("view_file", { file_path: "notes.txt" }, { type: "read", path: "other.txt" }),
+    fileRequest("edit_file", {}, { type: "edit", oldPath: "notes.txt", newPath: ".env.test" }),
+    fileRequest("edit_file", {}, { type: "edit", oldPath: ".env", newPath: "notes.txt" }),
+    fileRequest("edit_file", {}, { type: "edit", filePath: "notes.txt", newString: "https://DEMO_ONLY@example.org/task" }),
+    fileRequest("write_to_file", {}, { type: "write", filePath: "notes.txt", content: "password=sample" }),
+    fileRequest("view_file", {}, { type: "read", filePath: "notes.txt", path: "different.txt" }),
+    fileRequest("edit_file", { oldPath: "old", newPath: "new" }, { type: "edit", oldPath: "old", newPath: "other" }),
+    fileRequest("view_file", { AbsolutePath: "notes.txt" }, { type: "read", filePath: "other.txt" }),
+    fileRequest("write_to_file", {}, { type: "write", filePath: "notes.txt", content: "text\u0000" }),
+  ]) {
+    assert.equal(operationFor(req, project), null);
+    f.setRequest({ ...req, id: "blocked-" + blocked++ });
+    await f.start();
+  }
+  assert.equal(f.reviews.length, 0);
+  assert.equal(f.responses.length, 0);
+  for (const req of [read("notes.txt"),
+    fileRequest("write_to_file", { TargetFile: "./notes.txt" }, { type: "write", filePath: join(project, "notes.txt"), content: "example" }),
+    fileRequest("view_file", {}, { type: "read", path: "notes.txt" }),
+  ]) {
+    f.setRequest({ ...req, id: "safe-" + f.reviews.length });
+    await f.start();
+    const op = f.reviews.at(-1)?.operation;
+    assert.ok(op?.kind === "tool");
+    assert.equal(op.detailType, req.detail?.type);
+    assert.equal(op.filePath, req.detail?.type === "write" ? join(project, "notes.txt") : "notes.txt");
+  }
+  assert.equal(f.responses.length, 3);
+  const rename = operationFor(fileRequest("edit_file", { oldPath: "./old", newPath: "./new" },
+    { type: "edit", oldPath: "old", newPath: "new" }), project);
+  assert.ok(rename?.kind === "tool");
+  assert.deepEqual([rename.oldPath, rename.newPath], ["old", "new"]);
+  await f.dispose();
+});
+
+test("sensitive recognizes credential-only URL authorities without matching URL paths or ordinary prose", () => {
+  for (const value of [".env", "cat .env.local", "https://DEMO_ONLY@example.org/task", "git+https://abc@host/repo"]) {
+    assert.ok(sensitive(value), value);
+  }
+  for (const value of ["process.env.NODE_ENV", "environment.ts", "https://example.org/@team/task", "https://example.org/?q=a@b"]) {
+    assert.ok(!sensitive(value), value);
+  }
+});
+
+test("factory stage boundaries precede even a permissive medium-risk reviewer", async () => {
+  const mcp = (ToolName: string): Permission => ({
+    ...command(""), name: "call_mcp_tool", input: { ServerName: "github", ToolName, Arguments: {} },
+    detail: { type: "unknown", input: {}, output: null },
+  });
+  const edit = fileRequest("write_to_file", { TargetFile: "src.ts" }, { type: "write", filePath: "src.ts", content: "example" });
+  for (const scenario of ["intake", "design", "test", "deliver", "implement", "rework", "review", "closing", "closing-cleanup"] as const) {
+    const cleanupWorktreeOnClose = scenario === "closing-cleanup";
+    const stageId = scenario === "closing-cleanup" ? "closing" : scenario;
+    const f = fixture(async () => ({ decision: "allow", authorization: "necessary", risk: "medium" }));
+    f.event.agent = { ...f.event.agent, background: true };
+    f.snapshot.background = true;
+    f.snapshot.labels = { "paseo-plus.factory-run": "run", "paseo-plus.factory-role": "tester" };
+    const remove = registerLocalChecks("agent", {
+      cwd: project, workspaceId: "ws", runId: "run", requirement: "添加筛选", stageId, role: "tester",
+      messageId: f.user.clientMessageId, prompt: f.user.text, current: () => true, cleanupWorktreeOnClose,
+    });
+    let seq = 0;
+    async function check(request: Permission, allowed: boolean) {
+      const count = f.reviews.length;
+      const label = stageId + " " + JSON.stringify(request.input);
+      f.setRequest({ ...request, id: "stage-" + seq++ });
+      await f.start();
+      assert.equal(f.reviews.length, count + Number(allowed), label);
+      assert.equal(f.responses.length, count + Number(allowed), label);
+    }
+    try {
+      for (const req of [
+        command("git worktree remove ."), command("git branch -D feat/demo"), command("gh pr merge 42 --delete-branch"),
+        command("npm publish"), command("gh release create v1"), command("gh api -X PUT repos/org/repo/pulls/42/merge"),
+        mcp("delete_branch"), mcp("remove_worktree"), mcp("create_release"),
+        command("git status && sh -c 'git worktree remove .'"), command("git log --ou=src.ts"),
+        command("git diff | tee src.ts"), command("gh pr merge 42 -d"), command("git push origin :feat/demo"),
+        fileRequest("write_to_file", {}, { type: "write", filePath: "../src.ts" }),
+        { ...mcp("create_pull_request"), input: { ServerName: "github", ToolName: "create_pull_request", extra: true },
+          mcp: { server: "github", tool: "get_file_contents" } } as Permission,
+      ]) await check(req, false);
+      if (stageId !== "review") {
+        for (const req of [command(examplePush), command(examplePr), command("gh pr edit 42 --title test"), mcp("create_pull_request"),
+          mcp("update_pull_request"), mcp("push_files")]) await check(req, false);
+      }
+      if (stageId !== "closing") {
+        for (const req of [command("gh pr merge 42 --squash"), mcp("merge_pull_request"),
+          command("git status && gh pr merge 42 --squash")]) await check(req, false);
+      }
+      if (["intake", "design", "test", "deliver"].includes(stageId)) {
+        for (const req of [command("echo test > src.ts"), command("sed -i 's/a/b/' src.ts"), mcp("create_or_update_file"),
+          fileRequest("view_file", {}, { type: "edit", filePath: "src.ts" })]) await check(req, false);
+      }
+      await check(edit, stageId === "implement" || stageId === "rework");
+      await check(command("git status"), true);
+      await check(fileRequest("view_file", {}, { type: "read", filePath: "../sdk/index.d.ts" }), true);
+      await check(command("sed -n '1,20p' ../sdk/index.d.ts"), true);
+      if (stageId === "closing") {
+        await check(command("gh pr merge 42 --squash"), true);
+        assert.match(f.reviews.at(-1)!.instruction, /严禁在当前会话中删除/);
+        assert.match(f.reviews.at(-1)!.instruction, cleanupWorktreeOnClose ? /由编排器在落盘后执行/ : /保留工作树和分支/);
+      }
+      if (stageId === "review") {
+        await check(command("gh pr edit 42 --title test"), true);
+        await check(mcp("update_pull_request"), true);
+      }
+    } finally {
+      remove();
+      await f.dispose();
+    }
+  }
+});

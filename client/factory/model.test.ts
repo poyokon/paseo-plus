@@ -776,3 +776,16 @@ test("history event labels map known lifecycle events and preserve unknown names
   assert.equal(historyEventLabel("workspace_archive_failed"), "归档工作区失败");
   assert.equal(historyEventLabel("custom_event"), "custom_event");
 });
+
+test("gate choices ignore fenced examples and preserve them around real choices", () => {
+  for (const fence of ["```", "~~~~", "````"]) {
+    const example = [fence + "text", "选项 A：例一", "选项 B：例二", "（A: fake; B: example）", fence].join("\n");
+    assert.deepEqual(extractGateChoices(example), { lead: example, choices: [], tail: "" });
+    const parsed = extractGateChoices(example + "\n选项 A：继续\n选项 B：停止\n" + example);
+    assert.deepEqual(parsed.choices.map(item => item.detail), ["继续", "停止"]);
+    assert.equal(parsed.lead, example);
+    assert.equal(parsed.tail, example);
+    assert.equal(extractGateChoices(example + "\n（A: yes; B: no）").choices[0]?.detail, "yes");
+  }
+  assert.deepEqual(extractGateChoices("````text\n```\n选项 A：示例\n选项 B：示例").choices, []);
+});

@@ -72,8 +72,11 @@ const LOCAL_PATH_PATTERN = /(?:\/(?:Users|Volumes|home)\/[^\s"'`<>)\]]+|[A-Za-z]
 const PRIVATE_IP_PATTERN = /\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})\b/g;
 const ATTRIBUTION_LINE_PATTERN = /^\s*(?:Created by Paseo Software Factory\b.*|Co-Authored-By:\s*.*|Generated (?:by|with)\s+(?:AI|Claude|Codex|Gemini|Antigravity|Paseo)\b.*)$/gim;
 
+const CREDENTIAL_HEADER = /\b((?:set-)?cookie|(?:proxy-)?authorization|(?:x-)?(?:api-key|auth-token|access-token|csrf-token|session-token)|private-token|x-amz-security-token)["']?[ \t]*:[^\r\n]*/gi;
+
 export function sanitizePublicIssueText(text: string): string {
   return redactSecrets(text)
+    .replace(CREDENTIAL_HEADER, "$1: [REDACTED]")
     .replace(ATTRIBUTION_LINE_PATTERN, "")
     .replace(LOCAL_PATH_PATTERN, "[local-path]")
     .replace(PRIVATE_IP_PATTERN, "[private-ip]")

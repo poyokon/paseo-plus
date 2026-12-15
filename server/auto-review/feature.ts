@@ -1,5 +1,5 @@
 import {
-  isLocalCheck, formatFactoryStagePolicy, localChecksFor, resolveFactoryWorker, trackPendingReview, type LocalChecks,
+  allowsFactoryOperation, isLocalCheck, formatFactoryStagePolicy, localChecksFor, resolveFactoryWorker, trackPendingReview, type LocalChecks,
 } from "../factory/local-checks";
 import { isDeepStrictEqual } from "node:util";
 import type { PluginHookContext, PluginHookEvents, PluginServerContext } from "@getpaseo/plugin/server";
@@ -257,7 +257,7 @@ export function registerAutoReview(
         if (!checks.stageId && (restriction(instruction) ||
             (operation.kind !== "inspect" && operation.kind !== "test") || operation.outsideSandbox ||
             !isLocalCheck(operation.command) || localChecksFor(agent.id) !== checks)) return;
-        if (publishing && checks.stageId !== "review") return;
+        if (checks.stageId && !allowsFactoryOperation(checks, operation)) return;
       } else if ((publishing || ["models", "providers", "tabs"].includes(operation.kind)) &&
           !authorizedShape(instruction, operation)) return;
       if (!checks && operation.kind === "inspect" &&

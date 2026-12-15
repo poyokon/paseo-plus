@@ -156,3 +156,21 @@ test("formatIssueDraft uses distilled intake issue fields and never dumps raw pr
   );
   assert.equal(sanitized, "See [local-path] at [private-ip]");
 });
+
+test("public issue fields redact complete authentication headers including multi-value cookies", () => {
+  const run = createFactoryRun({
+    id: "headers", workspaceId: "w", projectName: "app", workspaceName: "demo", cwd: "repo", requirement: "检查记录",
+  }, "2026-12-15T00:00:00Z");
+  run.acceptanceCriteria = ["Set-Cookie: session=DEMO_ONLY; Secure; SameSite=Lax"];
+  for (const header of [
+    "Cookie: sid=DEMO_ONLY; second=MORE_DATA", "Authorization: Basic DEMO_ONLY",
+    "Authorization: Bearer DEMO_ONLY", "authorization : Token DEMO_ONLY",
+    "Proxy-Authorization: Digest username=DEMO_ONLY, nonce=MORE_DATA",
+    "curl -H 'X-Api-Key: DEMO_ONLY'", "X-Auth-Token: DEMO_ONLY", '"Cookie": "DEMO_ONLY"',
+  ]) {
+    const draft = formatIssueDraft(run, { title: "Trace Cookie: sid=DEMO_ONLY", body: "## 记录\n" + header + "\n下一行" });
+    assert.doesNotMatch(JSON.stringify(draft), /DEMO_ONLY|MORE_DATA|SameSite/, header);
+    assert.match(draft.body, /## 记录[\s\S]*下一行/);
+  }
+  assert.equal(sanitizePublicIssueText("Check Cookie parsing and Authorization handling"), "Check Cookie parsing and Authorization handling");
+});

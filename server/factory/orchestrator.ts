@@ -187,7 +187,7 @@ function canReviewChecks(run: FactoryRun) {
 
 function reviewRequirement(run: FactoryRun) {
   const feedback = run.history.filter(item => item.event === "supplement" ||
-    (item.event === "approve" && item.explicitNote) || item.event === "reject_rework");
+    ((item.event === "approve" || item.event === "reject_rework") && item.explicitNote));
   return [run.requirement, ...feedback.map(item => item.detail)].join("\n");
 }
 
@@ -199,7 +199,7 @@ function promptHistory(run: FactoryRun) {
   const history: typeof feedback = [];
   for (const { stageId, event, detail, explicitNote } of run.history) {
     if (event === "waiting_gate") gates.set(stageId, detail.slice(detail.indexOf("：") + 1));
-    if (event === "approve" && !explicitNote && gates.get(stageId) === detail) continue;
+    if ((event === "approve" || event === "reject_rework") && !explicitNote && gates.get(stageId) === detail) continue;
     if (!detail.trim()) continue;
     if (human.has(event)) feedback.push({ stageId, event, detail });
     if (summaries.has(event)) history.push({ stageId, event, detail });

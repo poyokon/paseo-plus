@@ -1,3 +1,5 @@
+import { relative, resolve, isAbsolute, sep } from "node:path";
+import type { Operation } from "../auto-review/policy";
 import {
   FACTORY_LOCAL_CHECKS,
   FACTORY_ROLE_LABELS,
@@ -69,6 +71,64 @@ export function isLocalCheck(command: string) {
   return FACTORY_LOCAL_CHECKS.some(check => check === command);
 }
 
+const READ_COMMAND = /^(?:pwd|ls|cat|head|tail|wc|stat|grep|rg|git (?:status|diff|log|show|ls-files|rev-parse|worktree list)|gh (?:pr (?:view|list|diff|checks)|issue view))(?: |$)/;
+const READ_FLAG = /^--(?:short|branch|porcelain|stat|cached|staged|check|name-only|name-status|numstat|no-ext-diff|no-color|oneline|max-count|abbrev-ref|show-toplevel|files|hidden|line-number|json|jq|comments|patch)(?:=|$)/;
+const PROJECT_CHECK = /^(?:npm (?:test|run (?:test|typecheck|check|lint|build))|(?:pnpm|yarn) (?:test|typecheck|check|lint|build)|tsc --noEmit|cargo (?:test|check)|go test \.\/\.\.\.)$/;
+
+function stageCommand(stage: FactoryStageId, command: string): boolean {
+  if (/^sed -n '\d+(?:,\d+)?p' [\w./-]+$/.test(command)) return true;
+  if (stage === "review" && /^git commit -m '[^'\r\n]+'$/.test(command)) return true;
+  if (!/^[\w./:@,+%= -]+$/.test(command)) return false;
+  if (READ_COMMAND.test(command)) {
+    return command.split(" ").every(arg => arg === "--" || !arg.startsWith("--") || READ_FLAG.test(arg));
+  }
+  if (PROJECT_CHECK.test(command) ||
+      /^(?:node --test|python3 -m (?:pytest|unittest))(?: [\w./][\w./-]*)*$/.test(command)) return true;
+  if (stage === "implement" || stage === "rework") {
+    return /^npm (?:ci|install)(?: --(?:ignore-scripts|offline|no-audit|no-fund))*$/.test(command);
+  }
+  if (stage === "review") return /^(?:git (?:add|commit)|gh pr (?:edit|review))(?: |$)/.test(command);
+  return stage === "closing" && /^gh pr merge [1-9]\d*(?: --(?:squash|merge|rebase))?$/.test(command);
+}
+
+function stageTool(stage: FactoryStageId, cwd: string, op: Extract<Operation, { kind: "tool" }>) {
+  if (op.mcp) {
+    if (op.mcp.server !== "github" || op.detailType) return false;
+    if (/^(?:get_file_contents|get_pull_request|pull_request_read|list_pull_requests|list_commits|issue_read)$/.test(op.mcp.tool)) return true;
+    if (stage === "review") return /^(?:create_pull_request|update_pull_request|create_pull_request_review)$/.test(op.mcp.tool);
+    return stage === "closing" && op.mcp.tool === "merge_pull_request" &&
+      Object.keys(op.args).every(key => ["owner", "repo", "pullNumber", "pull_number", "merge_method", "sha", "commit_title", "commit_message"].includes(key));
+  }
+  if (/^(?:view_file|read_file|view_file_outline|list_dir|grep_search|find_by_name|search_files)$/.test(op.toolName)) {
+    if (/^(?:view_file|read_file|view_file_outline)$/.test(op.toolName) && !op.filePath) return false;
+    return !op.detailType || op.detailType === "read" || op.detailType === "search";
+  }
+  if (stage !== "implement" && stage !== "rework") return false;
+  if (op.detailType && op.detailType !== "write" && op.detailType !== "edit") return false;
+  if (!/^(?:write_to_file|write_file|edit_file|replace_file_content|multi_replace_file_content)$/.test(op.toolName)) return false;
+  const targets = [op.filePath, op.oldPath, op.newPath].filter((path): path is string => !!path);
+  return targets.length > 0 && targets.every(path => {
+    const local = relative(cwd, resolve(cwd, path));
+    const parts = local.toLowerCase().split(sep);
+    return !!local && !isAbsolute(local) && parts[0] !== ".." && !parts.includes(".git");
+  });
+}
+
+export function allowsFactoryOperation(checks: LocalChecks, op: Operation): boolean {
+  const stage = checks.stageId;
+  if (!stage || !Object.hasOwn(STAGE_POLICIES, stage)) return false;
+  switch (op.kind) {
+    case "inspect": case "test": case "models": case "tabs": case "providers":
+      return true;
+    case "pr": case "push":
+      return stage === "review";
+    case "tool":
+      return stageTool(stage, checks.cwd, op);
+    case "command":
+      return !op.cwd && op.command.split(/&&|\|/).every(part => stageCommand(stage, part.trim()));
+  }
+}
+
 const STAGE_POLICIES: Partial<Record<FactoryStageId, string>> = {
   intake: "阶段：需求入场（只读分析）。允许读取当前工作区及关联主仓、node_modules、SDK 类型定义、文档、技能与日志以做只读核验；禁止修改源码、推送、建 PR、合并或删除工作树。",
   design: "阶段：设计分析（只读架构分析）。允许读取当前工作区及关联主仓、node_modules、SDK 类型定义、文档、技能与日志以做接口与实现核验；禁止修改源码、推送、建 PR、合并或删除工作树。",
@@ -77,7 +137,7 @@ const STAGE_POLICIES: Partial<Record<FactoryStageId, string>> = {
   test: "阶段：测试验收（独立验证与测试）。允许读取当前工作区及关联主仓/兄弟目录中的源码、node_modules、SDK .d.ts 类型定义、文档与日志（Git worktree 经常需要读取主仓依赖或类型定义），并允许在当前工作区执行只读 Git/文件/依赖检查以及各类项目测试、类型检查、lint、构建和单测脚本（含复合验证命令与指定测试文件）；禁止修改被测源码、推送远端、创建 PR、合并或删除工作树。",
   deliver: "阶段：内部交付准备。允许读取相关源码/依赖/文档与日志，执行只读核验改动与运行测试/检查命令；禁止修改源码、推送远端、创建 PR、合并或删除工作树。",
   review: "阶段：代码评审（用户已明确批准发布门禁）。允许只读核验相关代码与依赖，允许提交、推送当前功能分支、创建或更新 PR 以及提交正式评审；禁止合并 PR 或删除工作树。",
-  closing: "阶段：合并与收尾（用户已明确批准合并门禁）。允许只读核验、合并已批准的 PR 并回读确认；仅在 cleanupWorktreeOnClose=true 时允许清理本任务已合并的分支和工作树。",
+  closing: "阶段：合并与收尾（用户已明确批准合并门禁）。允许只读核验、合并已批准的 PR 并回读确认；严禁在当前会话中删除分支、删除或清理工作树、归档工作区。",
 };
 
 export function formatFactoryStagePolicy(checks: LocalChecks): string {
@@ -87,7 +147,9 @@ export function formatFactoryStagePolicy(checks: LocalChecks): string {
   const requirement = checks.requirement.trim();
   const policy = STAGE_POLICIES[stageId] ?? STAGE_POLICIES.test!;
   const cleanupLine = stageId === "closing"
-    ? `cleanupWorktreeOnClose=${Boolean(checks.cleanupWorktreeOnClose)}`
+    ? checks.cleanupWorktreeOnClose
+      ? "cleanupWorktreeOnClose=true，工作树清理与工作区归档由编排器在落盘后执行。"
+      : "cleanupWorktreeOnClose=false，保留工作树和分支并核验保留状态。"
     : "";
   return [
     `软件工厂自动执行授权（${stageTitle} · ${roleLabel}）。用户在可信工作区启动了软件工厂流水线，目标是日常研发与测试全自动运行。请按意图和实际风险审核：放行低/中风险且符合本阶段目标的只读、构建、测试与开发操作（含读取主仓/兄弟目录 node_modules、SDK 类型定义、文档等非敏感文件）；仅拦截高危、破坏性、敏感凭据访问、越权写入或明显偏离本阶段目标的操作。`,

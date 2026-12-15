@@ -486,7 +486,9 @@ export function applyGateDecision(run: FactoryRun, input: FactoryResolveGateInpu
   const note = input.note?.trim() || (input.action === "approve" ? "" : gate.summary);
   if (input.action === "cancel") return cancel(next, note);
   log(next, gate.kind === "issue_confirm" ? "issue_" + input.action : input.action, note);
-  if (input.action === "approve" && note) next.history.at(-1)!.explicitNote = true;
+  if ((input.action === "approve" || input.action === "reject_rework") && input.note?.trim()) {
+    next.history.at(-1)!.explicitNote = true;
+  }
   if (gate.kind === "issue_confirm") {
     if (input.action !== "approve" && input.action !== "skip") {
       throw new Error("Only approve or skip can resolve issue confirmation");
