@@ -2,7 +2,7 @@ import { pendingReviewFor, registerLocalChecks, type LocalChecks, type MergeTarg
 import { workspaceGithubRepo } from "../auto-review/repository";
 import { isDeepStrictEqual } from "node:util";
 import { randomUUID } from "node:crypto";
-import type { PluginNotifications } from "@getpaseo/plugin/server";
+import { execCommand, type PluginNotifications } from "@getpaseo/plugin/server";
 import {
   factoryDisplayName, FACTORY_LOCAL_CHECKS, FACTORY_ROLE_LABELS, FactorySettingsSchema,
   type FactoryAgentPermission, type FactoryControlRunInput, type FactoryDeleteRunsInput, type FactoryOverviewSnapshot,
@@ -218,8 +218,9 @@ function reviewTarget(run: FactoryRun): MergeTarget | undefined {
   const sha = review.commitSha;
   if (!pr || !Number.isSafeInteger(Number(pr[2])) || !sha || !/^[a-f0-9]{40}$/.test(sha) ||
       id?.length !== 2 || id[0] !== run.prUrl || !/^[1-9]\d*$/.test(id[1])) return;
-  if (run.issueUrl && run.issueUrl !== "https://github.com/" + pr[1] + "/issues/" + run.issueNumber) return;
-  if (run.issuePlatform && run.issuePlatform !== "github") return;
+  if (run.issueNumber !== null) {
+    if (run.issuePlatform !== "github" || run.issueUrl !== "https://github.com/" + pr[1] + "/issues/" + run.issueNumber) return;
+  } else if (run.issueUrl || (run.issuePlatform && run.issuePlatform !== "github")) return;
   return { repo: pr[1], number: Number(pr[2]), sha, reviewId: id[1] };
 }
 
@@ -547,6 +548,23 @@ export class FactoryOrchestrator {
     if (run.currentStageId !== "closing") return;
     const target = run.stages.find(s => s.id === "close_gate" && s.status === "passed")?.confirmedMerge;
     if (target && isDeepStrictEqual(target, await this.verifiedTarget(run))) return { ...target };
+  }
+
+  private async verifiedMergeResult(run: FactoryRun) {
+    const target = await this.approvedMerge(run);
+    if (!target) return false;
+    const args = ["pr", "view", String(target.number), "--repo", "github.com/" + target.repo,
+      "--json", "url,number,state,headRefOid"];
+    try {
+      const { stdout } = this.options.execCommand
+        ? await this.options.execCommand("gh", args, run.cwd)
+        : await execCommand("gh", args, { cwd: run.cwd, timeout: 15_000 });
+      const pr = JSON.parse(stdout);
+      return pr.state === "MERGED" && pr.url === run.prUrl && pr.number === target.number &&
+        pr.headRefOid === target.sha && isDeepStrictEqual(target, await this.approvedMerge(run));
+    } catch {
+      return false;
+    }
   }
 
   async resolveWorkerContext(agentId: string, runId?: string): Promise<LocalChecks | undefined> {
@@ -1121,7 +1139,7 @@ export class FactoryOrchestrator {
           throw new Error("原岗位仍有未完成任务，请核对会话");
         }
       }
-      let completedForCleanup: FactoryRun | null = null;
+      let closingForCleanup: FactoryRun | null = null;
       await this.enqueue(id, async () => {
         if (!current()) return;
         const run = this.requireRun(id);
@@ -1132,6 +1150,12 @@ export class FactoryOrchestrator {
             )
           : undefined;
         if (!current()) return;
+        if (stage === "closing" && verdict.decision === "proceed") {
+          if (!await this.verifiedMergeResult(run)) {
+            throw new Error("无法确认已批准的 PR 已按已审提交合并，已保留工作区，请人工核对合并状态与目标");
+          }
+          if (!current()) return;
+        }
         let next = applyStageResult(run, stage, verdict, now(), issue?.confirmation);
         if (next.pendingGate?.kind === "close") {
           next.pendingGate.mergeTarget = await this.verifiedTarget(next);
@@ -1143,11 +1167,11 @@ export class FactoryOrchestrator {
         }
         const committed = await this.commit(next, paseo);
         if (stage === "closing" && committed.status === "completed" && committed.cleanupWorktreeOnClose) {
-          completedForCleanup = committed;
+          closingForCleanup = run;
         }
       });
-      if (completedForCleanup && !this.closed) {
-        await this.archiveCompletedWorkspace(completedForCleanup, paseo);
+      if (closingForCleanup && !this.closed) {
+        await this.archiveCompletedWorkspace(closingForCleanup, paseo);
       }
     } catch (error) {
       if (!current()) return;
@@ -1167,9 +1191,9 @@ export class FactoryOrchestrator {
     }
   }
 
-  private async archiveCompletedWorkspace(completedRun: FactoryRun, paseo: PaseoApi) {
-    await this.enqueue(completedRun.id, async () => {
-      const latest = this.runs.get(completedRun.id);
+  private async archiveCompletedWorkspace(closing: FactoryRun, paseo: PaseoApi) {
+    await this.enqueue(closing.id, async () => {
+      const latest = this.runs.get(closing.id);
       if (!latest || latest.status !== "completed" || !latest.cleanupWorktreeOnClose) return;
       const workspaceRef = paseo.workspaces.ref(latest.workspaceId);
       let event: "workspace_archived" | "workspace_archive_skipped" | "workspace_archive_failed" = "workspace_archived";
@@ -1182,17 +1206,30 @@ export class FactoryOrchestrator {
         } else if (workspace.workspaceKind !== "worktree") {
           event = "workspace_archive_skipped";
           detail = `当前工作区非 Worktree（${workspace.workspaceKind ?? "unknown"}），已保留工作区`;
-        } else if (await hasBusyForeignAgent(paseo, latest)) {
-          event = "workspace_archive_skipped";
-          detail = "检测到工作区存在其他运行中的非工厂会话，已保留工作区避免中断";
         } else if (typeof workspaceRef.archive !== "function") {
           event = "workspace_archive_skipped";
           detail = "当前 Paseo 宿主不支持自动归档工作区，请手动清理 Worktree";
         } else {
-          const result = await workspaceRef.archive();
-          if (result?.error) {
-            event = "workspace_archive_failed";
-            detail = "PR 已合并完成，但自动归档工作区失败，请手动清理：" + result.error;
+          const verified = workspace.id === latest.workspaceId &&
+            (workspace.workspaceDirectory ?? workspace.projectRootPath) === latest.cwd &&
+            await this.verifiedMergeResult(closing);
+          if (this.closed || this.runs.get(latest.id) !== latest) return;
+          if (!verified) {
+            const paused = applyStageFailure({ ...closing, revision: latest.revision }, "closing",
+              "归档前无法再次核实工作区及已审提交的合并状态，已保留工作区，请人工核对", now());
+            await this.commit(paused, paseo);
+            return;
+          }
+          if (await hasBusyForeignAgent(paseo, latest)) {
+            event = "workspace_archive_skipped";
+            detail = "检测到工作区存在其他运行中的非工厂会话，已保留工作区避免中断";
+          } else {
+            if (this.closed || this.runs.get(latest.id) !== latest) return;
+            const result = await workspaceRef.archive();
+            if (result?.error) {
+              event = "workspace_archive_failed";
+              detail = "PR 已合并完成，但自动归档工作区失败，请手动清理：" + result.error;
+            }
           }
         }
       } catch (error) {

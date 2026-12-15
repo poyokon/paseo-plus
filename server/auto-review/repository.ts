@@ -132,7 +132,8 @@ async function relatedReadRoot(root: string, target: string, signal: AbortSignal
   if (!info.isFile() || info.nlink !== 1 || info.size > 512_000) return;
   const pkg = JSON.parse(await readFile(manifest, { encoding: "utf8", signal }));
   const declared = [pkg.dependencies, pkg.devDependencies, pkg.optionalDependencies].some(group =>
-    group && Object.values(group).some(value => value === "file:../" + sibling || value === "link:../" + sibling));
+    group && Object.values(group).some(value =>
+      typeof value === "string" && /^(?:file|link):\.\.\/([\w-][\w.-]*)\/?$/.exec(value)?.[1] === sibling));
   if (declared) return join(parent, sibling);
 }
 

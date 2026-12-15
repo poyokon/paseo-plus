@@ -1,3 +1,5 @@
+import { closesFence, openingFence, type MarkdownFence } from "../../shared/markdown-fence";
+
 export type InlineSegment =
   | { kind: "text"; text: string }
   | { kind: "bold"; text: string }
@@ -150,34 +152,19 @@ export function extractGateChoices(text: string): ParsedGateContent {
   const normalized = text.replace(/\r\n?/g, "\n").trim();
   if (!normalized) return { lead: "", choices: [], tail: "" };
   const lines = normalized.split("\n");
-  let fence: { marker: string; containers: string[] } | undefined;
+  let fence: MarkdownFence | undefined;
   let start = 0;
   for (let i = 0; i <= lines.length; i++) {
-    let line = lines[i] ?? "";
+    const line = lines[i] ?? "";
     if (fence) {
-      let matches = true;
-      for (const prefix of fence.containers) {
-        if (line.startsWith(prefix)) line = line.slice(prefix.length);
-        else if (prefix.trim() === ">" && line.trimStart().startsWith(">")) line = line.trimStart().slice(1);
-        else if (prefix.trim() !== ">" && line.startsWith(" ".repeat(prefix.length))) line = line.slice(prefix.length);
-        else { matches = false; break; }
-      }
-      const end = line.trim();
-      if (matches && end.startsWith(fence.marker) && /^(?:`+|~+)$/.test(end)) {
+      if (closesFence(line, fence)) {
         fence = undefined;
         start = i + 1;
       }
       continue;
     }
-    const containers: string[] = [];
-    for (;;) {
-      const prefix = /^\s*(?:> ?|(?:[-+*]|\d+[.)])\s+)/.exec(line)?.[0];
-      if (!prefix) break;
-      containers.push(prefix);
-      line = line.slice(prefix.length);
-    }
-    const marker = /^(`{3,}|~{3,})/.exec(line.trimStart());
-    if (!marker && i < lines.length) continue;
+    fence = openingFence(line);
+    if (!fence && i < lines.length) continue;
     const prose = lines.slice(start, i).join("\n");
     const group = extractInlineParenthesizedChoices(prose) ?? extractMultilineChoices(prose);
     if (group) return {
@@ -185,7 +172,6 @@ export function extractGateChoices(text: string): ParsedGateContent {
       choices: group.choices,
       tail: [group.tail, ...lines.slice(i)].join("\n").trim(),
     };
-    if (marker) fence = { marker: marker[1], containers };
   }
   return { lead: normalized, choices: [], tail: "" };
 }

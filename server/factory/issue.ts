@@ -1,3 +1,4 @@
+import { closesFence, fenceContent, openingFence } from "../../shared/markdown-fence";
 import { execCommand } from "@getpaseo/plugin/server";
 import type {
   FactoryIssuePlatform,
@@ -74,6 +75,14 @@ const ATTRIBUTION_LINE_PATTERN = /^\s*(?:Created by Paseo Software Factory\b.*|C
 
 const CREDENTIAL_HEADER = /\b_*((?:set-)?cookie|(?:proxy-)?authorization|(?:x-)?(?:api-key|auth-token|access-token|csrf-token|session-token)|private-token|x-amz-security-token)["'`*_~ \t]*[:：][ \t]*/i;
 
+function credentialLiteral(text: string) {
+  let value = text.trim();
+  while (value.length > 1 && /^[`*_~"']/.test(value) && value.at(-1) === value[0]) {
+    value = value.slice(1, -1).trim();
+  }
+  return value;
+}
+
 function redactHeaders(text: string) {
   const lines = text.replace(/\r\n?/g, "\n")
     .replace(/("[\w-]+")[ \t]*\n[ \t]*:/g, (match, key) => CREDENTIAL_HEADER.test(key + ":") ? key + ":" : match)
@@ -99,28 +108,30 @@ function redactHeaders(text: string) {
     const closing = [...opening].reverse().join("");
     if (closing && value.startsWith(closing)) value = value.slice(closing.length).trim();
     if (/^[`*_~]+$/.test(value) && !/^(?:`{3,}|~{3,})$/.test(value)) value = "";
-    if (!value) value = unquote(lines[++i] ?? "");
+    if (!value) value = lines[++i] ?? "";
     for (let continuation = 0; ; continuation++) {
       if (!value || continuation > 1 || CREDENTIAL_HEADER.test(value)) uncertain();
-      const fence = /^(`{3,}|~{3,})/.exec(value)?.[1];
+      const fence = openingFence(value);
       if (fence) {
-        const start = i;
-        while (++i < lines.length) {
-          const end = unquote(lines[i]);
-          if (end.startsWith(fence) && /^(?:`+|~+)$/.test(end)) break;
+        let hasValue = false;
+        while (++i < lines.length && !closesFence(lines[i], fence)) {
+          const content = fenceContent(lines[i], fence);
+          if (content === undefined) return uncertain();
+          const part = credentialLiteral(unquote(content));
+          if (/^(?:`{3,}|~{3,})/.test(unquote(content))) uncertain();
+          if (part) hasValue = !scheme.test(part);
         }
-        if (i === lines.length || !lines.slice(start + 1, i).some(item => {
-          const part = unquote(item);
-          return part && !scheme.test(part);
-        })) uncertain();
+        if (i === lines.length || !hasValue) uncertain();
         break;
       }
+      value = unquote(value);
+      if (/^(?:`{3,}|~{3,})/.test(value)) uncertain();
       if (value !== "[REDACTED]" && (/^(?:\{|\[|[|>])/.test(value) ||
           /^"(?:[^"\\]|\\.)*$/.test(value) || /^'(?:[^'\\]|\\.)*$/.test(value))) uncertain();
-      const plain = value.replace(/^[`*_~"']+|[`*_~"']+$/g, "").trim();
-      if (!plain) uncertain();
+      const plain = credentialLiteral(value);
+      if (!plain || /^[`*_~"']+$/.test(plain)) uncertain();
       if (!scheme.test(plain)) break;
-      value = unquote(lines[++i] ?? "");
+      value = lines[++i] ?? "";
     }
     while (i + 1 < lines.length) {
       const next = lines[i + 1].replace(/^(?:[ \t]*> ?)+/, "");
@@ -314,11 +325,11 @@ export async function resolveExistingIssue(
   try {
     if (target.platform === "github") {
       const { stdout } = await runCommand(
-        "gh", ["issue", "view", String(issueNumber), "--json", "number,url"], cwd,
+        "gh", ["issue", "view", String(issueNumber), "--repo", "github.com/" + target.slug, "--json", "number,url"], cwd,
       );
-      const parsed = parseIssueUrlAndNumber(stdout);
-      if (parsed) {
-        return { platform: target.platform, number: parsed.number, url: parsed.url, visibility: target.visibility };
+      const issue = JSON.parse(stdout);
+      if (issue.number === issueNumber && issue.url === "https://github.com/" + target.slug + "/issues/" + issueNumber) {
+        return { platform: target.platform, number: issueNumber, url: issue.url, visibility: target.visibility };
       }
     } else {
       const { stdout } = await runCommand("gt", ["api", `repos/${target.slug}/issues/${issueNumber}`], cwd);

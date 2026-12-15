@@ -1584,7 +1584,13 @@ test("related roots allow verified read-only source files and recheck every ance
   const relative = "../main/node_modules/demo/index.d.ts";
   assert.deepEqual(await stageRequest("test", read("../sdk/index.d.ts"), { cwd }), [0, 0]);
   const manifest = join(cwd, "package.json");
-  await writeFile(manifest, JSON.stringify({ devDependencies: { sdk: "file:../sdk" } }));
+  for (const spec of ["file:../sdk", "file:../sdk/", "link:../sdk", "link:../sdk/", "file:../sdk//",
+    "file:../sdk/../sdk", "workspace:../sdk/", "https://example.org/sdk/"]) {
+    await writeFile(manifest, JSON.stringify({ devDependencies: { sdk: spec } }));
+    const allowed = ["file:../sdk", "file:../sdk/", "link:../sdk", "link:../sdk/"].includes(spec);
+    assert.deepEqual(await stageRequest("test", read("../sdk/index.d.ts"), { cwd }), allowed ? [1, 1] : [0, 0], spec);
+  }
+  await writeFile(manifest, JSON.stringify({ devDependencies: { sdk: "file:../sdk/" } }));
   for (const path of [relative, join(cwd, relative), "../sdk/index.d.ts", join(sdk, "index.d.ts")]) {
     for (const name of ["view_file", "read_file", "view_file_outline"]) {
       assert.deepEqual(await stageRequest("test", read(path, name), { cwd }), [1, 1], path);

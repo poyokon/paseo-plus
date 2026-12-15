@@ -813,3 +813,16 @@ test("fence closing respects the opening container context", () => {
     assert.equal(result.lead, example);
   }
 });
+
+test("gate choice fences preserve content indentation after matching each container", () => {
+  for (const marker of ["```", "~~~~"]) {
+    for (const [open, prefix] of [["", ""], ["> ", "> "], ["- ", "  "], ["> 1. ", ">    "]]) {
+      const example = [open + marker + "text", prefix + "    " + marker, prefix + "\t" + marker,
+        prefix + marker + " tail", prefix + marker.slice(1), "选项 A：示例", "选项 B：样本",
+        prefix + "   " + marker + marker[0] + "\t"].join("\n");
+      const result = extractGateChoices(example + "\n选项 A：继续\n选项 B：停止");
+      assert.deepEqual(result.choices.map(choice => choice.detail), ["继续", "停止"]);
+      assert.equal(result.lead, example.trimEnd());
+    }
+  }
+});

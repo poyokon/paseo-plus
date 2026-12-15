@@ -243,3 +243,36 @@ test("Markdown header delimiters and fenced values never reach issue command arg
   }
   assert.equal(calls.length, 0);
 });
+
+test("ambiguous credential fences and decorated schemes stop before issue submission", async () => {
+  const run = createFactoryRun({
+    id: "fenced", workspaceId: "w", projectName: "app", workspaceName: "demo", cwd: "repo", requirement: "记录故障",
+  }, "now");
+  const target = { ...parseGitRemote("https://github.com/example/demo")!, visibility: "public" as const };
+  const sent: string[][] = [];
+  const send = async (lines: string[]) => {
+    const draft = formatIssueDraft(run, { body: ["## Trace", ...lines, "", "Keep this paragraph."].join("\n") });
+    await createRemoteIssue("repo", target, draft.title, draft.body, async (_, args) => {
+      sent.push(args);
+      return { stdout: "https://github.com/example/demo/issues/3", stderr: "" };
+    });
+  };
+  for (const marker of ["```", "~~~"]) {
+    for (const fake of ["> " + marker, "    " + marker, "\t" + marker, marker + " extra", marker.slice(1)]) {
+      await assert.rejects(send(["Authorization:", marker, "Basic DEMO_ONLY", fake, "MORE_DATA"]), /停止建单/);
+    }
+    await assert.rejects(send(["Authorization:", marker, "Basic DEMO_ONLY", "> " + marker, "MORE_DATA", marker]), /停止建单/);
+    await assert.rejects(send(["> Authorization:", "> " + marker, "> Basic DEMO_ONLY", marker, "MORE_DATA"]), /停止建单/);
+    for (const scheme of ["`Basic`", "**Bearer**", "_Token_", "~~Cookie~~", "` **Basic** `"]) {
+      await assert.rejects(send(["Authorization:", marker, scheme, marker, "MORE_DATA"]), /停止建单/);
+    }
+    assert.equal(sent.length, 0);
+    for (const [open, prefix] of [["", ""], ["> ", "> "], ["- ", "  "], ["> 1. ", ">    "]]) {
+      await send(["Authorization:", open + marker + "text", prefix + "Basic DEMO_ONLY", prefix + "MORE_DATA",
+        prefix + "   " + marker + marker[0] + "\t"]);
+      const args = sent.pop()!;
+      assert.doesNotMatch(args.join("\n"), /DEMO_ONLY|MORE_DATA/);
+      assert.match(args.join("\n"), /Keep this paragraph/);
+    }
+  }
+});
