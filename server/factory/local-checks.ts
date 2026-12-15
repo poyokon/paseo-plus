@@ -282,6 +282,34 @@ function parseGitCommand(args: string[]): { subcommand: string; rest: string[] }
   return null;
 }
 
+function isResolveReviewThreadApi(args: string[]): boolean {
+  if (args[0] !== "graphql") return false;
+  let query = "";
+  for (let i = 1; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === "-f" || arg === "-F" || arg === "--field" || arg === "--raw-field") {
+      const value = args[++i] ?? "";
+      if (value.startsWith("query=")) query = value.slice("query=".length);
+      else if (!/^(?:threadId|id)=[A-Za-z0-9_=-]+$/.test(value)) return false;
+      continue;
+    }
+    if (arg.startsWith("--field=") || arg.startsWith("--raw-field=")) {
+      const value = arg.slice(arg.indexOf("=") + 1);
+      if (value.startsWith("query=")) query = value.slice("query=".length);
+      else if (!/^(?:threadId|id)=[A-Za-z0-9_=-]+$/.test(value)) return false;
+      continue;
+    }
+    if (arg === "-q" || arg === "--jq") {
+      i++;
+      continue;
+    }
+    if (arg.startsWith("--jq=")) continue;
+    return false;
+  }
+  const normalized = query.replace(/\s+/g, " ").trim();
+  return /^mutation(?:\s*\([^)]*\))?\s*\{\s*resolveReviewThread\s*\(\s*input\s*:\s*\{\s*threadId\s*:\s*(?:"[A-Za-z0-9_=-]+"|\$\w+)\s*\}\s*\)\s*\{\s*thread\s*\{[A-Za-z0-9_\s]*\}\s*\}\s*\}$/.test(normalized);
+}
+
 function ghApiMutates(args: string[]): boolean {
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
@@ -466,7 +494,11 @@ function stageCommandAllowed(stage: FactoryStageId, bin: string, args: string[])
     if (sub === "issue") return ["view", "list", "status"].includes(args[1] ?? "");
     if (sub === "run") return ["view", "list"].includes(args[1] ?? "");
     if (sub === "repo") return args[1] === "view";
-    if (sub === "api") return !ghApiMutates(args.slice(1));
+    if (sub === "api") {
+      const rest = args.slice(1);
+      if (!ghApiMutates(rest)) return true;
+      return (stage === "review" || stage === "closing") && isResolveReviewThreadApi(rest);
+    }
     return false;
   }
   if (PACKAGE_MANAGERS.has(bin)) {
