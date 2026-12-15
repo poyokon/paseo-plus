@@ -1,6 +1,8 @@
+import { SettingsPage, SettingsFeedback } from "./ui/settings-page";
+import { Notice } from "./ui/primitives";
 import { type PluginSurfaceProps, usePaseo, useRpc, useSettings } from "@getpaseo/plugin/client";
 import {
-  Loading, ScrollView, SettingsAction, SettingsCard, SettingsRow, SettingsSection, SettingsSelect, SettingsSwitch,
+  SettingsAction, SettingsCard, SettingsRow, SettingsSection, SettingsSelect, SettingsSwitch,
 } from "@getpaseo/plugin/client/ui";
 import { useQuery } from "@tanstack/react-query";
 import { Text } from "react-native";
@@ -28,7 +30,7 @@ function History({ hostId }: { hostId: string }) {
     <SettingsSection title="最近审核">
       <SettingsCard>
         <SettingsAction
-          label={history.isError ? "无法读取记录" : history.data?.length ? "本机最近 50 条" : "暂无记录"}
+          label={history.isPending ? "正在读取记录…" : history.isError ? "无法读取记录" : history.data?.length ? "本机最近 50 条" : "暂无记录"}
           hint="仅在内存保存，卸载后清空。会话和轮次按首次审核顺序编号。"
           actionLabel="刷新"
           disabled={history.isFetching}
@@ -60,23 +62,9 @@ export function AutoReviewSettingsScreen({ host, layout, theme }: PluginSurfaceP
     staleTime: 60_000,
     retry: false,
   });
-  if (settings.status === "loading") return <Loading />;
-  if (settings.status !== "ready") {
-    const invalid = settings.status === "invalid";
-    return (
-      <SettingsSection title="自动审批">
-        <SettingsCard>
-          <SettingsAction
-            label="无法读取设置，保留人工确认"
-            error={settings.saveError ?? settings.error}
-            actionLabel={invalid ? "恢复默认并启用" : "重试"}
-            disabled={settings.saving}
-            onPress={() => void (invalid ? settings.reset() : settings.reload())}
-          />
-        </SettingsCard>
-      </SettingsSection>
-    );
-  }
+  if (settings.status !== "ready") return <SettingsPage theme={theme} layout={layout}>
+    <SettingsFeedback theme={theme} source={settings} context="保留人工确认" resetLabel="恢复默认并启用" />
+  </SettingsPage>;
 
   const { values, revision, saving } = settings;
   const fontSize = (theme as { fontSize?: { sm?: number } }).fontSize?.sm ?? 13;
@@ -93,12 +81,7 @@ export function AutoReviewSettingsScreen({ host, layout, theme }: PluginSurfaceP
   const save = (changes: Partial<AutoReviewSettings>) => void settings.save({ ...values, ...changes }, revision);
 
   return (
-    <ScrollView
-      style={{ flex: 1, backgroundColor: theme.colors.surface0 }}
-      contentContainerStyle={{
-        alignSelf: "center", width: "100%", maxWidth: 720, gap: 18, padding: layout.compact ? 14 : 24,
-      }}
-    >
+    <SettingsPage theme={theme} layout={layout}>
       <SettingsSection title="自动审批">
         <SettingsCard>
           <SettingsSwitch
@@ -173,11 +156,11 @@ export function AutoReviewSettingsScreen({ host, layout, theme }: PluginSurfaceP
           </SettingsCard>
         </SettingsSection>
       ) : null}
-      {settings.saveError ? <Text style={{ color: theme.colors.statusDanger }}>{settings.saveError}</Text> : null}
+      {settings.saveError ? <Notice theme={theme} tone="danger" message={settings.saveError} /> : null}
       <Text style={{ color: theme.colors.foregroundMuted, fontSize, lineHeight: 20 }}>
         设置自动保存。符合条件的请求会将最近几轮用户指令、工具结果摘要、操作参数、工作目录和必要的 Git 信息发送给当前审核后端，消耗 Codex 配额。检测到真实凭据或私钥读取、严重风险、未开启放行的高风险、授权不清、超时或审核失败时保留人工确认。审批期间仍可手动处理。本轮连续拒绝 3 次或最近 50 次中拒绝 10 次后，余下请求转人工。
       </Text>
       <History hostId={host.id} />
-    </ScrollView>
+    </SettingsPage>
   );
 }

@@ -1,3 +1,4 @@
+import { Card } from "../ui/primitives";
 import type { PluginTheme } from "@getpaseo/plugin";
 import { Icon } from "@getpaseo/plugin/client/ui";
 import { memo, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
@@ -34,7 +35,7 @@ import {
   providerDisplayName,
   withAlpha,
 } from "./format";
-import { createLiveSpeedPalette, hueColor, linearGradient } from "./palette";
+import { createLiveSpeedPalette, hueColor } from "./palette";
 
 const WEB = Platform.OS === "web";
 const HAIRLINE = WEB ? 1 : StyleSheet.hairlineWidth;
@@ -226,7 +227,7 @@ const LiveRateChart = memo(function LiveRateChart({
                     height: barHeight,
                   },
                   isLast
-                    ? [linearGradient([pink, orange], 180, orange), { opacity: 1 }]
+                    ? { backgroundColor: orange, opacity: 1 }
                     : { backgroundColor: orange, opacity: 0.3 + 0.7 * (index / Math.max(1, count)) },
                 ]}
               />
@@ -438,7 +439,6 @@ export function LiveRateCard({
   const { dark } = palette;
   const orange = hueColor(theme, "orange");
   const orangeText = hueColor(theme, "orange", "text");
-  const pink = hueColor(theme, "pink");
   const visibleAgents = useMemo(
     () => (snapshot?.agents ?? []).slice(0, MAX_VISIBLE_AGENTS),
     [snapshot?.agents],
@@ -466,17 +466,7 @@ export function LiveRateCard({
     : [];
 
   return (
-    <View
-      style={[
-        styles.card,
-        {
-          borderColor: withAlpha(orange, dark ? 0.28 : 0.22),
-          backgroundColor: dark ? colors.surface1 : colors.surface0,
-        },
-      ]}
-    >
-      <View style={[styles.accentBar, linearGradient([orange, pink], 90, orange)]} />
-      <View style={[styles.cardInner, { padding: compact ? 14 : 18 }]}>
+    <Card theme={theme} compact={compact}>
         <View style={styles.headerRow}>
           <View style={[styles.iconBox, { backgroundColor: hueColor(theme, "orange", "soft") }]}>
             <Icon name="Zap" size={14} color={orange} />
@@ -573,23 +563,11 @@ export function LiveRateCard({
             )}
           </>
         )}
-      </View>
-    </View>
+    </Card>
   );
 }
 
 const styles = StyleSheet.create({
-  card: {
-    borderRadius: 16,
-    borderWidth: HAIRLINE,
-    overflow: "hidden",
-  },
-  accentBar: {
-    height: 3,
-  },
-  cardInner: {
-    gap: 14,
-  },
   headerRow: {
     flexDirection: "row",
     flexWrap: "wrap",
@@ -625,7 +603,7 @@ const styles = StyleSheet.create({
     alignItems: "center",
   },
   windowText: {
-    fontSize: 11,
+    fontSize: 12,
   },
   windowTextSelected: {
     fontWeight: "700",
@@ -644,7 +622,7 @@ const styles = StyleSheet.create({
     rowGap: 10,
   },
   metricLabel: {
-    fontSize: 11,
+    fontSize: 12,
     fontWeight: "600",
   },
   heroRate: {
@@ -662,7 +640,7 @@ const styles = StyleSheet.create({
     fontWeight: "800",
   },
   metricSub: {
-    fontSize: 11,
+    fontSize: 12,
   },
   tabular: {
     fontVariant: ["tabular-nums"],
@@ -761,7 +739,7 @@ const styles = StyleSheet.create({
     flexShrink: 1,
   },
   agentMeta: {
-    fontSize: 11,
+    fontSize: 12,
   },
   miniBars: {
     flexDirection: "row",

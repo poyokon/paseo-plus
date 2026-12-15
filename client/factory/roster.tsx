@@ -1,3 +1,4 @@
+import { SectionHeader } from "../ui/primitives";
 import { useSettings, type PluginSurfaceProps } from "@getpaseo/plugin/client";
 import { Icon } from "@getpaseo/plugin/client/ui";
 import { useCallback, useState } from "react";
@@ -74,7 +75,9 @@ export function FactoryRoster({
 
   return (
     <FactoryCard theme={theme} compact={layout.compact}>
-      <FactoryText theme={theme} kind="title">团队岗位</FactoryText>
+      <SectionHeader theme={theme} title="团队岗位">
+        <FactoryTag theme={theme} label={`显示 ${visible.length} / ${cards.length}`} tone="muted" />
+      </SectionHeader>
       <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "stretch", gap: 8 }}>
         {visible.map(card => {
           const agentId = card.agentId;
@@ -91,7 +94,7 @@ export function FactoryRoster({
           return (
             <View key={card.role} style={{
               flexBasis: layout.compact ? "100%" : 208, flexGrow: 1, flexShrink: 1, maxWidth: "100%", minWidth: 0,
-              gap: 7, padding: 10, borderRadius: 9, borderWidth: card.current ? 2 : 1,
+              gap: 8, padding: 12, borderRadius: 8, borderLeftWidth: card.current ? 3 : 0,
               borderColor: card.current ? toneColor(theme, tone) : theme.colors.border,
               backgroundColor: card.current ? theme.colors.surface2 : theme.colors.surface0,
             }}>
@@ -102,7 +105,7 @@ export function FactoryRoster({
                 <FactoryTag theme={theme} label={label} tone={tone} />
               </View>
               <FactoryText theme={theme} kind="small" lines={1} tone="muted">
-                岗位预设 · {card.profileName ?? card.binding}
+                预设 · {card.profileName ?? card.binding}
               </FactoryText>
               {card.model && <FactoryText theme={theme} kind="small" lines={2} selectable>
                 {card.provider ? `${card.provider} / ` : ""}{card.model}
@@ -111,7 +114,7 @@ export function FactoryRoster({
                 {stageTitle(run, card.stageId)}{elapsedLabel ? ` · ${elapsedLabel}` : ""}
               </FactoryText>}
               {agentId && !workspaceArchived && (!overview || Boolean(navigation)) && (
-                <FactoryButton theme={theme} label="查看对话" icon="MessagesSquare" onPress={() => openAgent(agentId)} />
+                <FactoryButton theme={theme} size="sm" label="查看对话" icon="MessagesSquare" onPress={() => openAgent(agentId)} />
               )}
             </View>
           );

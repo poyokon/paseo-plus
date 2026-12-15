@@ -1,3 +1,5 @@
+import { fieldStyle, font } from "../ui/tokens";
+import { ConfirmBar, SegmentedControl } from "../ui/primitives";
 import {
   useHosts, useRpc, useSettings, useWorkspace, useWorkspaceLayout, useWorkspaces,
   type PluginHostProps, type PluginSurfaceProps, type PluginWorkspacePanelProps,
@@ -24,7 +26,7 @@ import {
 import {
   buildDecisionBrief, controlActionKinds, formatDetailSubtitle, formatRunElapsed,
   formatRunProgressSummary, formatStageElapsedLabel, gateActionKinds, gateDecision, gateKindLabel, historyEventLabel,
-  IMPERIAL_COPY, isActiveRun, isRunWorkspaceArchived, localCheckHint, needsUserAttention, partitionProjectRuns,
+  FACTORY_COPY, isActiveRun, isRunWorkspaceArchived, localCheckHint, needsUserAttention, partitionProjectRuns,
   permissionDisabled, pickWorkspaceRun, runProgressFraction, runStatusPresentation, runTitle, stageStatusPresentation,
   stageTitle,
 } from "./model";
@@ -36,10 +38,7 @@ const defaultSettings = FactorySettingsSchema.parse({});
 const isLiveWorkspace = (item: { readonly archivingAt: string | null }) => !item.archivingAt;
 
 function inputStyle(theme: FactoryTheme) {
-  return {
-    color: theme.colors.foreground, backgroundColor: theme.colors.surface0, borderColor: theme.colors.border,
-    fontSize: theme.fontSize?.base ?? 14, borderWidth: 1, borderRadius: 8, padding: 10,
-  };
+  return { ...fieldStyle(theme), fontSize: theme.fontSize?.base ?? font.body };
 }
 
 type Operation = {
@@ -83,9 +82,9 @@ function useFactoryAction() {
 }
 
 const terminate = {
-  action: "cancel", label: IMPERIAL_COPY.cancel, icon: "XCircle", variant: "danger",
-  progress: "正在撤案…", success: "已撤案终止",
-  confirm: "撤案终止后无法恢复这条流水线，已执行的操作不会撤销。",
+  action: "cancel", label: FACTORY_COPY.cancel, icon: "XCircle", variant: "danger",
+  progress: "正在终止…", success: "已终止任务",
+  confirm: "终止任务后无法恢复这条流水线，已执行的操作不会撤销。",
 } as const;
 const retryWarning = "将重新执行当前阶段，可能重复写入或触发外部操作。请先核对上次执行结果。";
 
@@ -112,15 +111,9 @@ function ActionBar<A extends string>({ theme, operations, disabled, onAction, pe
         disabled={disabled || anyConfirming} label={pendingAction === item.action ? item.progress : item.label}
         onPress={() => item.confirm ? setConfirming(item.action) : onAction(item.action, item.success)} />)}
     </View>
-    {selected?.confirm && <FactoryCard theme={theme} tone="danger" compact>
-      <FactoryTag theme={theme} tone="danger" icon="AlertTriangle" label={selected.label} />
-      <FactoryText theme={theme}>{selected.confirm}</FactoryText>
-      <View style={factoryStyles.row}>
-        <FactoryButton theme={theme} label="确认执行" variant="danger" disabled={disabled}
-          onPress={() => { setConfirming(null); onAction(selected.action, selected.success); }} />
-        <FactoryButton theme={theme} label="取消" onPress={() => setConfirming(null)} />
-      </View>
-    </FactoryCard>}
+    {selected?.confirm && <ConfirmBar theme={theme} label={selected.label}
+      message={selected.confirm} disabled={disabled} onCancel={() => setConfirming(null)}
+      onConfirm={() => { setConfirming(null); onAction(selected.action, selected.success); }} />}
   </View>;
 }
 
@@ -220,16 +213,26 @@ export function FactoryPermissionCard({
   const openAgent = useOpenAgent(run.workspaceId, navigation, host.id, overview, workspaceArchived);
   const { pendingAction, submit } = useFactoryAction();
   const [showDetails, setShowDetails] = useState(false);
+  const [confirmingDenial, setConfirmingDenial] = useState<string | null>(null);
   if (!permission) return null;
   const { agentId, permissionId } = permission;
+  const disabled = permissionDisabled(run, Boolean(readOnly), Boolean(pendingAction), workspaceArchived);
+  const actionKey = JSON.stringify([run.id, run.revision, agentId, permissionId, disabled]);
+  const confirming = confirmingDenial === actionKey;
+  if (confirmingDenial !== null && !confirming) setConfirmingDenial(null);
   const brief = buildDecisionBrief(run, workspaceArchived);
   const options: (Operation & { action: "allow" | "deny" })[] = [
-    { action: "allow", label: IMPERIAL_COPY.allow, variant: "primary", icon: "CheckCircle2", progress: "正在准行…", success: "已准行授权" },
+    { action: "allow", label: FACTORY_COPY.allow, variant: "primary", icon: "CheckCircle2", progress: "正在授权…", success: "已允许本次调用" },
     {
-      action: "deny", label: IMPERIAL_COPY.deny, variant: "danger", icon: "XCircle", progress: "正在驳回…", success: "已驳回授权",
-      confirm: "驳回后本次工具调用不会执行，当前岗位可能无法继续任务。",
+      action: "deny", label: FACTORY_COPY.deny, variant: "danger", icon: "XCircle", progress: "正在拒绝…", success: "已拒绝授权",
+      confirm: "拒绝后本次工具调用不会执行，当前岗位可能无法继续任务。",
     },
   ];
+  function respondToPermission(behavior: "allow" | "deny", success: string) {
+    if (disabled) return;
+    void submit(behavior, success, () => respond({ runId: run.id, agentId, permissionId, behavior }));
+  }
+
   return <FactoryCard theme={theme} tone="warning" compact={layout.compact}>
     <View style={factoryStyles.row}>
       <FactoryTag theme={theme} label={`${FACTORY_ROLE_LABELS[permission.role]}待授权`} icon="ShieldCheck" tone="warning" />
@@ -250,22 +253,24 @@ export function FactoryPermissionCard({
         run={run}
         targetKey={"perm:" + permissionId}
         workspaceArchived={workspaceArchived}
-        disabled={permissionDisabled(run, Boolean(readOnly), Boolean(pendingAction), workspaceArchived)}
+        operations={options}
+        disabled={disabled || confirming}
         onApply={action => {
-          if (action !== "allow" && action !== "deny") return;
+          if (disabled || confirming) return;
           const matched = options.find(item => item.action === action);
           if (!matched) return;
-          void submit(action, matched.success, () => respond({ runId: run.id, agentId, permissionId, behavior: action }));
+          if (matched.confirm) setConfirmingDenial(actionKey);
+          else respondToPermission(matched.action, matched.success);
         }}
       />
     )}
-    <ActionBar key={run.revision + ":" + readOnly + ":" + workspaceArchived} theme={theme} operations={options} pendingAction={pendingAction}
-      disabled={permissionDisabled(run, Boolean(readOnly), Boolean(pendingAction), workspaceArchived)}
-      onAction={(behavior, success) => void submit(behavior, success,
-        () => respond({ runId: run.id, agentId, permissionId, behavior }))} />
+    <ActionBar key={actionKey} theme={theme} operations={options} pendingAction={pendingAction}
+      disabled={disabled} confirming={confirming ? "deny" : null}
+      onConfirming={action => setConfirmingDenial(action === "deny" ? actionKey : null)}
+      onAction={respondToPermission} />
     <View style={factoryStyles.row}>
       <FactoryGhostButton theme={theme}
-        label={showDetails ? IMPERIAL_COPY.detailsOpen : IMPERIAL_COPY.detailsClosed}
+        label={showDetails ? FACTORY_COPY.detailsOpen : FACTORY_COPY.detailsClosed}
         icon={showDetails ? "ChevronUp" : "ChevronDown"} active={showDetails}
         onPress={() => setShowDetails(!showDetails)} />
       {!workspaceArchived && (!overview || Boolean(navigation)) && (
@@ -293,7 +298,7 @@ function GateChoiceList({ theme, compact, choices, selectedId, disabled, onSelec
     <View style={{ gap: 6 }}>
       <View style={factoryStyles.row}>
         <FactoryText theme={theme} kind="small" tone="muted">可选方案</FactoryText>
-        <FactoryText theme={theme} kind="small" tone="muted">· 点击即选定并自动填入朱批</FactoryText>
+        <FactoryText theme={theme} kind="small" tone="muted">· 选择方案后自动填入处理意见</FactoryText>
       </View>
       <View style={{ gap: 6 }}>
         {choices.map(choice => {
@@ -308,8 +313,8 @@ function GateChoiceList({ theme, compact, choices, selectedId, disabled, onSelec
               style={({ pressed }) => ({
                 backgroundColor: active ? theme.colors.surface1 : theme.colors.surface0,
                 borderColor: active ? theme.colors.accent : theme.colors.border,
-                borderWidth: active ? 1.5 : 1,
-                borderRadius: 10,
+                borderWidth: active ? 1 : 0,
+                borderRadius: 8,
                 padding: compact ? 8 : 10,
                 gap: 5,
                 opacity: disabled ? 0.5 : pressed ? 0.82 : 1,
@@ -371,7 +376,7 @@ export function FactoryGateCard({
     action: "resume",
     variant: timeoutGate && !allowed.has("complete_verified") ? "primary" : undefined,
     icon: "Play",
-    label: IMPERIAL_COPY.resumeWorker,
+    label: FACTORY_COPY.resumeWorker,
     hint: "不中断当前岗位，接回原轮次继续等待或读取结果",
     progress: "正在接回原岗位…",
     success: "已接回原岗位继续等待",
@@ -381,21 +386,21 @@ export function FactoryGateCard({
     action: "approve",
     variant: timeoutGate ? undefined : "primary",
     icon: retry ? "RotateCcw" : "CheckCircle2",
-    label: release ? IMPERIAL_COPY.approveRelease
-      : issue ? (target ? IMPERIAL_COPY.approveIssue : "重核立案目标")
-      : close ? (gate.mergeTarget?.issue === undefined ? IMPERIAL_COPY.approveCloseUnverified
-        : gate.mergeTarget.platform === "gitea" ? IMPERIAL_COPY.approveCloseGitea : IMPERIAL_COPY.approveClose)
-      : gate.kind === "rework_escalation" ? IMPERIAL_COPY.approveReworkEscalation
-      : gate.kind === "stage_approval" ? IMPERIAL_COPY.approveStage
-      : IMPERIAL_COPY.retryStage,
+    label: release ? FACTORY_COPY.approveRelease
+      : issue ? (target ? FACTORY_COPY.approveIssue : "重新核对目标仓库")
+      : close ? (gate.mergeTarget?.issue === undefined ? FACTORY_COPY.approveCloseUnverified
+        : gate.mergeTarget.platform === "gitea" ? FACTORY_COPY.approveCloseGitea : FACTORY_COPY.approveClose)
+      : gate.kind === "rework_escalation" ? FACTORY_COPY.approveReworkEscalation
+      : gate.kind === "stage_approval" ? FACTORY_COPY.approveStage
+      : FACTORY_COPY.retryStage,
     hint: release ? "推送分支并创建 PR，进入评审"
       : issue ? "外发创建 Issue 并推进"
       : close ? "核对 PR 并执行收尾"
       : gate.kind === "rework_escalation" ? "批准额外返工一轮"
       : gate.kind === "stage_approval" ? "启动下一阶段岗位"
       : undefined,
-    progress: retry ? "正在重办…" : issue ? "正在立案…" : release ? "正在呈送…" : "正在准奏…",
-    success: retry ? "已开始重办本阶" : issue ? "Issue 已创建" : "已准奏推进",
+    progress: retry ? "正在重试…" : issue ? "正在创建 Issue…" : release ? "正在推送并创建 PR…" : "正在提交…",
+    success: retry ? "已开始重试当前阶段" : issue ? "Issue 已创建" : "已批准，继续执行",
     confirm: retry ? retryWarning : close ? mergeConfirmation(gate.mergeTarget) +
       (!workspaceArchived && cleanup ? "\n收尾完成后将清理工作树和分支。请确认无需保留这些内容。" : "") : undefined,
   } : null;
@@ -403,11 +408,11 @@ export function FactoryGateCard({
   const completeVerifiedOption: (Operation & { action: "complete_verified" }) | null =
     allowed.has("complete_verified") && manualTarget ? {
       action: "complete_verified",
-      label: IMPERIAL_COPY.completeVerified,
+      label: FACTORY_COPY.completeVerified,
       icon: "CheckCircle2",
       variant: workspaceArchived ? "primary" : undefined,
       progress: "正在核验合并…",
-      success: "已核验合并并结案",
+      success: "已核验合并并完成任务",
       confirm: mergeConfirmation(manualTarget) +
         "\n将向代码托管平台核验该 PR 已按已审提交合并；核验通过后将流水线标记为已完成。" +
         (!workspaceArchived && (close ? cleanup : run.cleanupWorktreeOnClose)
@@ -416,20 +421,20 @@ export function FactoryGateCard({
 
   const skipOption: (Operation & { action: "skip" }) | null = allowed.has("skip") ? {
     action: "skip",
-    label: IMPERIAL_COPY.skipIssue,
+    label: FACTORY_COPY.skipIssue,
     hint: "不建单，直接进入下阶段",
     icon: "SkipForward",
     progress: "正在跳过…",
-    success: "已免立案并续办",
+    success: "已跳过建单，继续执行",
   } : null;
 
   const rejectOption: (Operation & { action: "reject_rework" }) | null = allowed.has("reject_rework") ? {
     action: "reject_rework",
-    label: IMPERIAL_COPY.rejectRework,
+    label: FACTORY_COPY.rejectRework,
     hint: release ? "退回研发返工修复" : undefined,
     icon: "RotateCcw",
-    progress: "正在发回…",
-    success: "已发回重议",
+    progress: "正在退回…",
+    success: "已退回返工",
   } : null;
 
   const constructiveOptions: (Operation & { action: FactoryResolveGateInput["action"] })[] = [];
@@ -450,7 +455,9 @@ export function FactoryGateCard({
   const hasSecondaryCancel = allowed.has("cancel") && constructiveOptions.length > 0;
   const mainOptions: (Operation & { action: FactoryResolveGateInput["action"] })[] =
     cancelOnly ? [terminate] : constructiveOptions;
-  const actionKey = `${run.revision}:${cleanup}:${readOnly}:${workspaceArchived}`;
+  const advisoryOptions = hasSecondaryCancel ? [...mainOptions, terminate] : mainOptions;
+  const actionKey = JSON.stringify([run.id, activeGate.id, run.revision, cleanup, readOnly, workspaceArchived]);
+  if (confirmState && confirmState.key !== actionKey) setConfirmState(null);
   const confirmingAction = confirmState?.key === actionKey &&
     (!hasSecondaryCancel || confirmState.action !== "cancel" || showMore)
     ? confirmState.action : null;
@@ -482,17 +489,16 @@ export function FactoryGateCard({
   }
 
   function applyAdvisory(action: FactoryAdvisoryAction, suggestedNote?: string | null) {
-    if (action === "allow" || action === "deny") return;
+    if (disabled || confirmingAction || action === "allow" || action === "deny") return;
     if (!allowed.has(action)) return;
-    const allOptions = hasSecondaryCancel ? [...mainOptions, terminate] : mainOptions;
-    const matched = allOptions.find(item => item.action === action);
+    const matched = advisoryOptions.find(item => item.action === action);
     if (!matched) return;
     const nextNote = suggestedNote?.trim() ? suggestedNote.trim() : note;
     if (suggestedNote?.trim()) {
       setNote(nextNote);
       setSelectedChoiceId(null);
     }
-    if (action === "cancel" || action === "complete_verified" || (action === "approve" && close)) {
+    if (matched.confirm) {
       if (action === "cancel" && hasSecondaryCancel) setShowMore(true);
       setConfirmState({ key: actionKey, action });
       return;
@@ -521,8 +527,8 @@ export function FactoryGateCard({
     {workspaceArchived && (
       <FactoryText theme={theme} kind="small" tone="warning">
         {allowed.has("complete_verified")
-          ? "原工作区已归档，可核验远端 PR 合并状态结案，或撤案终止。"
-          : "原工作区已归档，无法续办，仅可查阅卷宗或撤案终止。"}
+          ? "原工作区已归档，可核验远端 PR 合并状态并完成任务，或终止任务。"
+          : "原工作区已归档，无法继续，仅可查看详情或终止任务。"}
       </FactoryText>
     )}
     {!issue && parsed.choices.length >= 2 && (
@@ -543,7 +549,8 @@ export function FactoryGateCard({
       run={run}
       targetKey={"gate:" + activeGate.id}
       workspaceArchived={workspaceArchived}
-      disabled={disabled}
+      operations={advisoryOptions}
+      disabled={disabled || Boolean(confirmingAction)}
       onApply={applyAdvisory}
       onFillNote={fillAdvisoryNote}
     />
@@ -555,24 +562,24 @@ export function FactoryGateCard({
     <View style={factoryStyles.row}>
       {hasDetails && (
         <FactoryGhostButton theme={theme}
-          label={showDetails ? IMPERIAL_COPY.detailsOpen : IMPERIAL_COPY.detailsClosed}
+          label={showDetails ? FACTORY_COPY.detailsOpen : FACTORY_COPY.detailsClosed}
           icon={showDetails ? "ChevronUp" : "ChevronDown"} active={showDetails}
           onPress={() => setShowDetails(!showDetails)} />
       )}
       <FactoryGhostButton theme={theme}
-        label={note.trim() ? `${IMPERIAL_COPY.note}（已填）` : IMPERIAL_COPY.note}
+        label={note.trim() ? `${FACTORY_COPY.note}（已填）` : FACTORY_COPY.note}
         icon="FileText" active={showNote || Boolean(note.trim())}
         onPress={() => setShowNote(!showNote)} />
       {issue && target && !workspaceArchived && (
         <FactoryGhostButton theme={theme}
-          label={publicNote.trim() ? `${IMPERIAL_COPY.publicNote}（已填）` : IMPERIAL_COPY.publicNote}
+          label={publicNote.trim() ? `${FACTORY_COPY.publicNote}（已填）` : FACTORY_COPY.publicNote}
           icon="MessageSquare" active={showPublicNote || Boolean(publicNote.trim())}
           tone={publicNote.trim() ? "danger" : undefined}
           onPress={() => setShowPublicNote(!showPublicNote)} />
       )}
       {hasSecondaryCancel && (
         <FactoryGhostButton theme={theme}
-          label={IMPERIAL_COPY.more}
+          label={FACTORY_COPY.more}
           icon={showMore ? "ChevronUp" : "ChevronDown"} active={showMore}
           onPress={() => {
             const next = !showMore;
@@ -584,7 +591,7 @@ export function FactoryGateCard({
     {hasDetails && showDetails && <View style={factoryStyles.stack}>
       {close && <FactoryFormattedText theme={theme} text={mergeConfirmation(gate.mergeTarget)} boxed />}
       {issue && target ? <View style={factoryStyles.stack}>
-        <FactoryText theme={theme} kind="small" tone="muted" selectable>拟发标题 · {target.title}</FactoryText>
+        <FactoryText theme={theme} kind="small" tone="muted" selectable>Issue 标题 · {target.title}</FactoryText>
         <FactoryFormattedText theme={theme} text={target.body} boxed />
         {gate.summary.startsWith("自动建单失败") && (
           <FactoryFormattedText theme={theme} text={gate.summary} tone="danger" kind="small" />
@@ -600,7 +607,7 @@ export function FactoryGateCard({
     </View>}
     {showNote && <View style={{ gap: 6 }}>
       <FactoryText theme={theme} kind="small" tone="muted">
-        {issue ? "内部朱批（仅本地留档，不外发）" : "处理朱批（可选）"}
+        {issue ? "内部意见（仅本地留档，不外发）" : "处理意见（可选）"}
       </FactoryText>
       <TextInput accessibilityLabel={issue ? "内部备注" : "处理意见"} value={note} onChangeText={updateNote}
         placeholder={parsed.choices.length >= 2 ? "点击上方方案自动填入，或补充自定义要求" : "补充处理意见（可选）"}
@@ -650,29 +657,29 @@ function FactoryRunControls({
   }
 
   const catalog: Record<FactoryControlRunInput["action"], Operation & { action: FactoryControlRunInput["action"] }> = {
-    pause: { action: "pause", label: IMPERIAL_COPY.pause, icon: "Pause", progress: "正在暂缓…", success: "已暂缓督办" },
+    pause: { action: "pause", label: FACTORY_COPY.pause, icon: "Pause", progress: "正在暂停…", success: "已暂停任务" },
     resume: {
-      action: "resume", label: IMPERIAL_COPY.resume, icon: "Play", variant: "primary",
-      progress: "正在恢复…", success: "已恢复督办",
+      action: "resume", label: FACTORY_COPY.resume, icon: "Play", variant: "primary",
+      progress: "正在恢复…", success: "已继续任务",
     },
     retry_stage: {
-      action: "retry_stage", label: IMPERIAL_COPY.retryStage, icon: "RotateCcw",
+      action: "retry_stage", label: FACTORY_COPY.retryStage, icon: "RotateCcw",
       variant: primarySet.has("retry_stage") ? "primary" : undefined,
-      progress: "正在重办…", success: "已开始重办本阶", confirm: retryWarning,
+      progress: "正在重试…", success: "已开始重试当前阶段", confirm: retryWarning,
     },
     complete_verified: {
       action: "complete_verified",
-      label: IMPERIAL_COPY.completeVerified,
+      label: FACTORY_COPY.completeVerified,
       icon: "CheckCircle2",
       variant: workspaceArchived || !hasResume ? "primary" : undefined,
       progress: "正在核验合并…",
-      success: "已核验合并并结案",
+      success: "已核验合并并完成任务",
       confirm: mergeConfirmation(manualTarget) +
         "\n将向代码托管平台核验该 PR 已按已审提交合并；核验通过后将流水线标记为已完成。" +
         (!workspaceArchived && run.cleanupWorktreeOnClose ? "\n核验完成后将清理工作树和分支。请确认无需保留这些内容。" : ""),
     },
     skip_stage: {
-      action: "skip_stage", label: IMPERIAL_COPY.skipStage, icon: "SkipForward", progress: "正在跳过…", success: "已跳过当前阶段",
+      action: "skip_stage", label: FACTORY_COPY.skipStage, icon: "SkipForward", progress: "正在跳过…", success: "已跳过当前阶段",
       confirm: `将跳过「${stageTitle(run, run.currentStageId)}」并推进，可能缺少实现或测试证据。`,
     },
     cancel: terminate,
@@ -697,8 +704,8 @@ function FactoryRunControls({
   return <View style={factoryStyles.stack}>
     {workspaceArchived && <FactoryText theme={theme} kind="small" tone="muted">
       {allowed.includes("complete_verified")
-        ? "原工作区已归档，可核验远端 PR 合并状态结案，或撤案终止。"
-        : "原工作区已归档，仅可撤案终止。"}
+        ? "原工作区已归档，可核验远端 PR 合并状态并完成任务，或终止任务。"
+        : "原工作区已归档，仅可终止任务。"}
     </FactoryText>}
     <ActionBar key={controlKey}
       theme={theme} operations={primaryOptions} pendingAction={pendingAction} disabled={disabled}
@@ -708,7 +715,7 @@ function FactoryRunControls({
     {secondaryOptions.length > 0 && <View style={factoryStyles.stack}>
       <View style={factoryStyles.row}>
         <FactoryGhostButton theme={theme}
-          label={IMPERIAL_COPY.more}
+          label={FACTORY_COPY.more}
           icon={showMore ? "ChevronUp" : "ChevronDown"} active={showMore}
           onPress={() => {
             const next = !showMore;
@@ -739,7 +746,7 @@ function FactoryInterruptedCard({
   return <FactoryCard theme={theme} tone={tone} compact={layout.compact}>
     <View style={factoryStyles.row}>
       <FactoryTag theme={theme} icon={failed ? "AlertTriangle" : "Pause"} tone={tone}
-        label={failed ? "执行受阻" : "已暂缓督办"} />
+        label={failed ? "执行受阻" : "已暂停任务"} />
       {workspaceArchived && <FactoryTag theme={theme} label="工作区已归档" icon="Archive" tone="muted" />}
     </View>
     <FactoryText theme={theme} kind="title">{brief.headline}</FactoryText>
@@ -753,7 +760,7 @@ function FactoryInterruptedCard({
     {hasDetailContent && <View style={factoryStyles.stack}>
       <View style={factoryStyles.row}>
         <FactoryGhostButton theme={theme}
-          label={showDetails ? IMPERIAL_COPY.detailsOpen : IMPERIAL_COPY.detailsClosed}
+          label={showDetails ? FACTORY_COPY.detailsOpen : FACTORY_COPY.detailsClosed}
           icon={showDetails ? "ChevronUp" : "ChevronDown"} active={showDetails}
           onPress={() => setShowDetails(!showDetails)} />
       </View>
@@ -976,7 +983,7 @@ function RunSummaryCard({
     </FactoryText>
     {resultSummary ? <FactoryText theme={theme} selectable lines={2}>{resultSummary}</FactoryText> : null}
     <View style={factoryStyles.row}>
-      {onStart && <FactoryButton theme={theme} label="发起新差事" variant="primary" icon="Plus" onPress={onStart} />}
+      {onStart && <FactoryButton theme={theme} label="新建任务" variant="primary" icon="Plus" onPress={onStart} />}
       {showAgentAction && agentId && (
         <FactoryButton theme={theme} size="sm" icon="MessageSquare" label="当前岗位对话" onPress={() => openAgent(agentId)} />
       )}
@@ -995,7 +1002,7 @@ function RunSummaryCard({
       {onReturnBoard && <FactoryGhostButton theme={theme} label="返回看板" onPress={onReturnBoard} />}
       {onToggleDrawer && (
         <FactoryGhostButton theme={theme}
-          label={drawerOpen ? IMPERIAL_COPY.detailsOpen : IMPERIAL_COPY.detailsClosed}
+          label={drawerOpen ? FACTORY_COPY.detailsOpen : FACTORY_COPY.detailsClosed}
           icon={drawerOpen ? "ChevronUp" : "ChevronDown"} active={Boolean(drawerOpen)}
           onPress={onToggleDrawer} />
       )}
@@ -1053,19 +1060,19 @@ export function FactoryRunRecordDetail({
         theme={theme}
         icon={showArchiveTabs ? "ChevronUp" : "ChevronDown"}
         active={showArchiveTabs}
-        label={showArchiveTabs ? "收起完整卷宗" : "查阅完整卷宗（流程 · 阶段 · 岗位 · 时间线）"}
+        label={showArchiveTabs ? "收起任务详情" : "查看流程、岗位和时间线"}
         onPress={() => setShowArchiveTabs(!showArchiveTabs)}
       />
     </View>
     {showArchiveTabs && <>
       <View style={factoryStyles.row}>
-        {detailSections.map(name => <FactoryButton key={name} theme={theme} size="sm" label={name} selected={section === name}
-          onPress={() => {
+        <SegmentedControl theme={theme} options={detailSections.map(name => [name, name] as const)}
+            value={section} onChange={name => {
             if (name === "阶段详情" && !selected) {
               setSelection({ runId: run.id, stageId, current: run.currentStageId });
             }
             setSection(name);
-          }} />)}
+          }} />
       </View>
       {selected && stageId !== run.currentStageId && <FactoryButton theme={theme} variant="primary"
         label={`${selected.current !== run.currentStageId ? "已推进到" : "当前为"}${stageTitle(run, run.currentStageId)} · 回到当前阶段`}
@@ -1167,10 +1174,10 @@ function ActiveRunStrip({
         {stageTitle(run, run.currentStageId)} · {FACTORY_ROLE_LABELS[run.currentRole]}
       </FactoryText>
       <RunElapsed theme={theme} run={run} />
-      {onStart && <FactoryButton theme={theme} size="sm" icon="Plus" label="发起新差事" onPress={onStart} />}
+      {onStart && <FactoryButton theme={theme} size="sm" icon="Plus" label="新建任务" onPress={onStart} />}
       {onReturnBoard && <FactoryGhostButton theme={theme} label="返回看板" onPress={onReturnBoard} />}
       <FactoryGhostButton theme={theme}
-        label={drawerOpen ? IMPERIAL_COPY.detailsOpen : IMPERIAL_COPY.detailsClosed}
+        label={drawerOpen ? FACTORY_COPY.detailsOpen : FACTORY_COPY.detailsClosed}
         icon={drawerOpen ? "ChevronUp" : "ChevronDown"} active={drawerOpen}
         onPress={onToggleDrawer} />
     </View>
@@ -1214,7 +1221,7 @@ function CompactOverseeCard({
     </View>
     {runningControls && <FactoryRunControls theme={theme} run={run} readOnly={readOnly} workspaceArchived={workspaceArchived} />}
     <View style={factoryStyles.row}>
-      {onStart && <FactoryButton theme={theme} size="sm" variant="primary" icon="Plus" label="发起新差事" onPress={onStart} />}
+      {onStart && <FactoryButton theme={theme} size="sm" variant="primary" icon="Plus" label="新建任务" onPress={onStart} />}
       {run.issueNumber !== null && (run.issueUrl
         ? <FactoryLink theme={theme} label={`Issue #${run.issueNumber}`} url={run.issueUrl} />
         : <FactoryTag theme={theme} label={`Issue #${run.issueNumber}`} icon="FileText" tone="info" />)}
@@ -1222,7 +1229,7 @@ function CompactOverseeCard({
       {run.reviewUrl && <FactoryLink theme={theme} label="打开评审" url={run.reviewUrl} />}
       {onReturnBoard && <FactoryGhostButton theme={theme} label="返回看板" onPress={onReturnBoard} />}
       <FactoryGhostButton theme={theme}
-        label={drawerOpen ? IMPERIAL_COPY.detailsOpen : IMPERIAL_COPY.detailsClosed}
+        label={drawerOpen ? FACTORY_COPY.detailsOpen : FACTORY_COPY.detailsClosed}
         icon={drawerOpen ? "ChevronUp" : "ChevronDown"} active={drawerOpen}
         onPress={onToggleDrawer} />
     </View>
@@ -1320,7 +1327,7 @@ function FactoryPanelContent(props: PluginWorkspacePanelProps & { target: string
               <FactoryButton theme={theme} size="sm" label={`历史记录（${totalHistory}）`} onPress={showHistory} />
             )}
             {!form && !visible && (
-              <FactoryButton theme={theme} size="sm" label="发起新差事" icon="Plus"
+              <FactoryButton theme={theme} size="sm" label="新建任务" icon="Plus"
                 disabled={Boolean(reason)} onPress={() => setCreating(true)} />
             )}
             {reason && <FactoryText theme={theme} kind="small" tone="muted">{reason}</FactoryText>}
@@ -1374,13 +1381,13 @@ function FactoryPanelContent(props: PluginWorkspacePanelProps & { target: string
               drawerOpen={!attention ? drawerOpen : undefined}
               onToggleDrawer={!attention ? () => setDrawerOpen(!drawerOpen) : undefined} />
             <View style={factoryStyles.row}>
-              {panelSections.map(name => <FactoryButton key={name} theme={theme} size="sm" label={name} selected={section === name}
-                onPress={() => {
+              <SegmentedControl theme={theme} options={panelSections.map(name => [name, name] as const)}
+            value={section} onChange={name => {
                   if (name === "阶段详情" && !selected) {
                     setSelection({ runId: visible.id, stageId, current: visible.currentStageId });
                   }
                   setSection(name);
-                }} />)}
+                }} />
             </View>
             {selected && stageId !== visible.currentStageId && <FactoryButton theme={theme} variant="primary"
               label={`${selected.current !== visible.currentStageId ? "已推进到" : "当前为"}${stageTitle(visible, visible.currentStageId)} · 回到当前阶段`}

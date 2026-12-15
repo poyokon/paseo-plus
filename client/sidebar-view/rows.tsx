@@ -10,7 +10,7 @@ import { Icon } from "@getpaseo/plugin/client/ui";
 import { memo, useCallback, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import type { SidebarGroupingMode } from "../../shared/sidebar-view";
-import { isDarkSurface } from "../live-speed/palette";
+import { font, isDarkSurface, radius, space } from "../ui/tokens";
 import { parseProjectGroup } from "./model";
 
 export const SIDEBAR_MAX_INDENT_DEPTH = 4;
@@ -122,10 +122,10 @@ export const GroupHeaderRow = memo(function GroupHeaderRow({
         minHeight: compact ? 38 : depth > 0 ? 30 : 32,
         paddingLeft: leftPadding,
         paddingRight: 10,
-        paddingVertical: compact ? 7 : depth > 0 ? 4 : 5,
+        paddingVertical: compact ? space.sm : 6,
         marginTop: depth === 0 ? 6 : 2,
-        gap: 6,
-        borderRadius: 6,
+        gap: space.sm,
+        borderRadius: radius.medium,
         marginHorizontal: 4,
         backgroundColor: pressed
           ? colors.surface2
@@ -155,7 +155,7 @@ export const GroupHeaderRow = memo(function GroupHeaderRow({
           numberOfLines={1}
           style={{
             color: colors.foreground,
-            fontSize: 13,
+            fontSize: font.body,
             fontWeight: depth === 0 ? "600" : "500",
             lineHeight: 18,
           }}
@@ -167,7 +167,7 @@ export const GroupHeaderRow = memo(function GroupHeaderRow({
             numberOfLines={1}
             style={{
               color: colors.foregroundMuted,
-              fontSize: 11,
+              fontSize: font.small,
               lineHeight: 14,
             }}
           >
@@ -175,7 +175,7 @@ export const GroupHeaderRow = memo(function GroupHeaderRow({
           </Text>
         ) : null}
       </View>
-      <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 0 }}>
+      <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm, flexShrink: 0 }}>
         {collapsed && indicator ? (
           <IndicatorDot indicator={indicator} colors={colors} size={7} />
         ) : null}
@@ -184,7 +184,7 @@ export const GroupHeaderRow = memo(function GroupHeaderRow({
             minWidth: 20,
             paddingHorizontal: 6,
             height: 18,
-            borderRadius: 999,
+            borderRadius: radius.medium,
             backgroundColor: colors.surface1,
             alignItems: "center",
             justifyContent: "center",
@@ -193,7 +193,7 @@ export const GroupHeaderRow = memo(function GroupHeaderRow({
           <Text
             style={{
               color: colors.foregroundMuted,
-              fontSize: 11,
+              fontSize: font.small,
               fontWeight: "600",
               fontVariant: ["tabular-nums"],
             }}
@@ -262,7 +262,7 @@ export const ProjectHeaderRow = memo(function ProjectHeaderRow({
         minHeight: compact ? 34 : 26,
         marginLeft,
         marginRight: 6,
-        borderRadius: 6,
+        borderRadius: radius.medium,
         backgroundColor:
           headerHovered || (!isEmpty && collapsed && containsActive)
             ? colors.surface2
@@ -286,9 +286,9 @@ export const ProjectHeaderRow = memo(function ProjectHeaderRow({
           alignItems: "center",
           paddingLeft: 7,
           paddingRight: 4,
-          paddingVertical: compact ? 6 : 3,
+          paddingVertical: compact ? space.sm : 6,
           gap: 5,
-          borderRadius: 6,
+          borderRadius: radius.medium,
           backgroundColor: pressed ? colors.surface2 : "transparent",
         })}
       >
@@ -318,7 +318,7 @@ export const ProjectHeaderRow = memo(function ProjectHeaderRow({
             minWidth: 0,
             color:
               !isEmpty && containsActive ? colors.foreground : colors.foregroundMuted,
-            fontSize: 12,
+            fontSize: font.small,
             fontWeight: isEmpty ? "500" : "600",
             lineHeight: 16,
             letterSpacing: 0.15,
@@ -331,7 +331,7 @@ export const ProjectHeaderRow = memo(function ProjectHeaderRow({
             numberOfLines={1}
             style={{
               color: colors.foregroundMuted,
-              fontSize: 11,
+              fontSize: font.small,
               maxWidth: 72,
             }}
           >
@@ -342,14 +342,14 @@ export const ProjectHeaderRow = memo(function ProjectHeaderRow({
           <IndicatorDot indicator={indicator} colors={colors} size={7} />
         ) : null}
         {isEmpty && pinnedCount > 0 ? (
-          <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>
+          <Text style={{ color: colors.foregroundMuted, fontSize: font.small }}>
             仅置顶 ({pinnedCount})
           </Text>
         ) : !isEmpty && collapsed ? (
           <Text
             style={{
               color: colors.foregroundMuted,
-              fontSize: 11,
+              fontSize: font.small,
               fontVariant: ["tabular-nums"],
             }}
           >
@@ -368,7 +368,7 @@ export const ProjectHeaderRow = memo(function ProjectHeaderRow({
         style={({ pressed }) => ({
           width: compact ? 32 : 24,
           height: compact ? 32 : 24,
-          borderRadius: 5,
+          borderRadius: radius.medium,
           alignItems: "center",
           justifyContent: "center",
           marginRight: 2,
@@ -475,7 +475,7 @@ export const WorkspaceItemRow = memo(function WorkspaceItemRow({
         marginLeft: nested ? 0 : 6,
         marginRight: 6,
         marginVertical: 1,
-        borderRadius: 6,
+        borderRadius: radius.medium,
         overflow: "hidden",
         borderWidth: hitstopActive ? 1 : 0,
         borderColor: hitstopActive ? colors.accent : "transparent",
@@ -512,7 +512,7 @@ export const WorkspaceItemRow = memo(function WorkspaceItemRow({
           minHeight: compact ? 44 : 34,
           paddingLeft: impactRailColor ? Math.max(6, leftPadding - 3) : leftPadding,
           paddingRight: 4,
-          paddingVertical: compact ? 7 : 5,
+          paddingVertical: compact ? space.sm : 6,
           gap: 8,
           backgroundColor: pressed && !active ? colors.surface1 : "transparent",
         })}
@@ -525,7 +525,7 @@ export const WorkspaceItemRow = memo(function WorkspaceItemRow({
               style={{
                 flexShrink: 1,
                 color: colors.foreground,
-                fontSize: 14,
+                fontSize: font.body,
                 lineHeight: 20,
                 fontWeight: active || isUrgentFailed || isUrgentInput ? "500" : "400",
               }}
@@ -547,9 +547,9 @@ export const WorkspaceItemRow = memo(function WorkspaceItemRow({
                 <Text
                   style={{
                     color: isUrgentFailed ? colors.statusDanger : colors.statusWarning,
-                    fontSize: 10,
+                    fontSize: font.small,
                     fontWeight: "700",
-                    lineHeight: 13,
+                    lineHeight: 16,
                   }}
                 >
                   {isUrgentFailed ? "出错" : "待确认"}
@@ -566,7 +566,7 @@ export const WorkspaceItemRow = memo(function WorkspaceItemRow({
                   : isUrgentInput || workspace.indicator === "attention"
                     ? colors.statusWarning
                     : colors.foregroundMuted,
-                fontSize: 12,
+                fontSize: font.small,
                 lineHeight: 16,
               }}
             >
@@ -596,7 +596,7 @@ export const WorkspaceItemRow = memo(function WorkspaceItemRow({
           style={({ pressed }) => ({
             width: actionButtonSize,
             height: actionButtonSize,
-            borderRadius: 6,
+            borderRadius: radius.medium,
             alignItems: "center",
             justifyContent: "center",
             backgroundColor: pressed ? colors.surface2 : "transparent",
@@ -627,7 +627,7 @@ export const WorkspaceItemRow = memo(function WorkspaceItemRow({
           style={({ pressed }) => ({
             width: actionButtonSize,
             height: actionButtonSize,
-            borderRadius: 6,
+            borderRadius: radius.medium,
             alignItems: "center",
             justifyContent: "center",
             backgroundColor: pressed ? colors.surface2 : "transparent",

@@ -1,3 +1,5 @@
+import { Card, Badge } from "../ui/primitives";
+import { createUiTokens, font, space } from "../ui/tokens";
 import { useMemo, useState, type ReactNode } from "react";
 import { Platform, Pressable, StyleSheet, Text, View } from "react-native";
 import type { PluginTheme } from "@getpaseo/plugin";
@@ -20,7 +22,7 @@ import {
 } from "../../shared/token-stats";
 import { CompositionBar, DeltaChip, Donut, InlineBar, Ring, Sparkline, StackedColumns, TrendChart } from "./charts";
 import { formatRate, formatTokens, providerColor, providerDisplayName, withAlpha } from "./format";
-import { createLiveSpeedPalette, hueColor, linearGradient, type HueName } from "./palette";
+import { createLiveSpeedPalette, hueColor, type HueName } from "./palette";
 
 type StatsProps = { theme: PluginTheme; tokenStats: TokenStatsSnapshot };
 type BreakdownKind = "models" | "sources" | "providers" | "projects";
@@ -106,89 +108,31 @@ function IconDisk({
           alignItems: "center",
           justifyContent: "center",
         },
-        linearGradient([hueColor(theme, hues[0]), hueColor(theme, hues[1])], 135),
+        { backgroundColor: hueColor(theme, hues[0], "soft") },
       ]}
     >
-      <Icon name={icon} size={Math.round(size * 0.54)} color="#ffffff" />
+      <Icon name={icon} size={Math.round(size * 0.54)} color={hueColor(theme, hues[0], "text")} />
     </View>
   );
 }
 
-function SectionCard({ theme, title, icon, accent, accentEnd, children }: {
-  theme: PluginTheme;
-  title: string;
-  icon: string;
-  accent?: string;
-  accentEnd?: string;
-  children: ReactNode;
+function SectionCard({ theme, title, icon, accent, children }: {
+  theme: PluginTheme; title: string; icon: string; accent?: string; children: ReactNode;
 }) {
-  const p = createLiveSpeedPalette(theme);
-  const color = accent ?? p.accent;
-  const endColor = accentEnd ?? hueColor(theme, "violet");
-  return (
-    <View
-      style={[
-        styles.card,
-        {
-          backgroundColor: p.dark ? theme.colors.surface1 : theme.colors.surface0,
-          borderColor: accent ? withAlpha(color, p.dark ? 0.28 : 0.2) : theme.colors.border,
-          padding: 0,
-          overflow: "hidden",
-        },
-      ]}
-    >
-      {accent ? (
-        <View style={[{ height: 3 }, linearGradient([color, endColor], 90)]} />
-      ) : null}
-      <View style={{ padding: 16, gap: 14 }}>
-        <View style={styles.heading}>
-          <View
-            style={{
-              width: 26,
-              height: 26,
-              borderRadius: 8,
-              alignItems: "center",
-              justifyContent: "center",
-              backgroundColor: withAlpha(color, p.dark ? 0.2 : 0.12),
-            }}
-          >
-            <Icon name={icon} size={14} color={color} />
-          </View>
-          <Text accessibilityRole="header" style={[figure(theme), styles.headingText]}>{title}</Text>
-        </View>
-        {children}
-      </View>
+  return <Card theme={theme}>
+    <View style={styles.heading}>
+      <Icon name={icon} size={16} color={accent ?? theme.colors.accent} />
+      <Text accessibilityRole="header" style={[figure(theme), styles.headingText]}>{title}</Text>
     </View>
-  );
-}
-
-function GlassPill({ label, value, icon }: { label: string; value: string; icon: string }) {
-  return (
-    <View
-      style={{
-        flexDirection: "row",
-        alignItems: "center",
-        gap: 5,
-        minHeight: 30,
-        paddingHorizontal: 11,
-        borderRadius: 999,
-        backgroundColor: withAlpha("#ffffff", 0.18),
-        borderWidth: 1,
-        borderColor: withAlpha("#ffffff", 0.28),
-      }}
-    >
-      <Icon name={icon} size={13} color="#ffffff" />
-      <Text style={{ color: "#ffffff", fontSize: 13, fontWeight: "600" }}>{label}</Text>
-      <Text style={{ color: "#ffffff", fontSize: 13, fontWeight: "800", fontVariant: ["tabular-nums"] }}>{value}</Text>
-    </View>
-  );
+    {children}
+  </Card>;
 }
 
 export function HeroSummaryCard({ theme, tokenStats, live, compact }: StatsProps & {
   live?: LiveSpeedSnapshot | null;
   compact: boolean;
 }) {
-  const p = createLiveSpeedPalette(theme);
+  const t = createUiTokens(theme);
   const { totals } = tokenStats;
   const today = tokenStats.daily.find((day) => day.day === tokenStats.to);
   const todayTotal = today ? tokenTotal(today) : 0;
@@ -212,90 +156,33 @@ export function HeroSummaryCard({ theme, tokenStats, live, compact }: StatsProps
   const todaySub = todayTotal > 0
     ? `输出 ${formatTokens(todayOutput)} · 调用 ${todayCalls.toLocaleString()} 次${hitText !== "—" ? ` · 缓存命中 ${hitText}` : ""}`
     : "今日暂无 Token 消耗";
-  const overview = [
-    { label: `近 ${days} 天`, value: formatTokens(total), icon: "Coins" },
-    { label: "日均", value: formatTokens(total / days), icon: "CalendarDays" },
-    ...(tokenStats.speed.p50 !== null ? [{ label: "中位速率", value: rate(tokenStats.speed.p50), icon: "Gauge" }] : []),
-    ...(tokenStats.paseoShare !== null ? [{ label: "Paseo 会话", value: percent(tokenStats.paseoShare), icon: "Orbit" }] : []),
-  ];
-
-  return (
-    <View
-      style={[
-        {
-          borderRadius: 20,
-          padding: compact ? 16 : 20,
-          gap: 12,
-          overflow: "hidden",
-        },
-        linearGradient(p.heroGradient, 125),
-      ]}
-    >
-      <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 12 }}>
-        <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-          <Text style={{ color: withAlpha("#ffffff", 0.88), fontSize: 13, fontWeight: "700" }}>
-            今天已消耗
-          </Text>
-          <View style={{ flexDirection: "row", alignItems: "baseline", gap: 5 }}>
-            <Text
-              numberOfLines={1}
-              adjustsFontSizeToFit
-              style={{
-                color: "#ffffff",
-                fontSize: compact ? 30 : 38,
-                lineHeight: compact ? 36 : 44,
-                fontWeight: "900",
-                letterSpacing: -1,
-                fontVariant: ["tabular-nums"],
-              }}
-            >
-              {formatTokens(todayTotal)}
-            </Text>
-            <Text style={{ color: "#ffffff", fontSize: 16, fontWeight: "800" }}>tokens</Text>
-          </View>
-          <Text numberOfLines={2} style={{ color: withAlpha("#ffffff", 0.85), fontSize: 12, lineHeight: 18, fontVariant: ["tabular-nums"] }}>
-            {todaySub}
-          </Text>
-        </View>
-
-        <View
-          accessibilityLabel={`实时输出速率每秒 ${hasRate ? formatRate(headline.rate) : "0"} 个 token`}
-          style={{
-            alignItems: "flex-end",
-            gap: 2,
-            minWidth: 92,
-          }}
-        >
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
-            <View
-              style={{
-                width: 7,
-                height: 7,
-                borderRadius: 4,
-                backgroundColor: streaming ? "#ffffff" : hasRate ? withAlpha("#ffffff", 0.78) : withAlpha("#ffffff", 0.5),
-              }}
-            />
-            <Icon name="Zap" size={18} color="#FFF3B0" />
-            <Text style={{ color: "#ffffff", fontSize: 26, fontWeight: "900", fontVariant: ["tabular-nums"] }}>
-              {hasRate ? formatRate(headline.rate) : "0"}
-            </Text>
-          </View>
-          <Text style={{ color: withAlpha("#ffffff", 0.88), fontSize: 12, fontWeight: "700" }}>
-            tok/s · 实时
-          </Text>
-          <Text style={{ color: withAlpha("#ffffff", 0.8), fontSize: 11 }}>
-            {rateStatus}
-          </Text>
-        </View>
+  return <Card theme={theme} compact={compact}>
+    <View style={{ flexDirection: "row", flexWrap: "wrap", gap: space.lg }}>
+      <View style={{ flexGrow: 1, flexBasis: 142, gap: space.xs }}>
+        <Text style={minor(theme)}>近 {days} 天 · Token 总用量</Text>
+        <Text adjustsFontSizeToFit numberOfLines={1} style={[figure(theme), {
+          fontSize: font.metric, fontWeight: "700", fontVariant: ["tabular-nums"],
+        }]}>{formatTokens(total)}</Text>
+        <Text style={minor(theme)}>日均 {formatTokens(total / days)}</Text>
       </View>
-
-      <View style={styles.wrap}>
-        {overview.map(({ label, value, icon }) => (
-          <GlassPill key={label} label={label} value={value} icon={icon} />
-        ))}
+      <View style={{ flexGrow: 1, flexBasis: 110, gap: space.xs }}>
+        <Text style={minor(theme)}>实时输出 · tok/s</Text>
+        <Text numberOfLines={1} adjustsFontSizeToFit style={{ color: streaming ? t.success : t.foreground,
+          fontSize: font.metric, fontWeight: "700", fontVariant: ["tabular-nums"] }}>
+          {hasRate ? formatRate(headline.rate) : "0"}
+        </Text>
+        <Text style={minor(theme)}>{rateStatus}</Text>
       </View>
     </View>
-  );
+    <View style={{ borderTopColor: t.border, borderTopWidth: 1, paddingTop: space.sm, gap: space.xs }}>
+      <Text style={[figure(theme), { fontWeight: "600" }]}>今日 {formatTokens(todayTotal)} Token</Text>
+      <Text style={minor(theme)}>{todaySub}</Text>
+    </View>
+    {(tokenStats.speed.p50 !== null || tokenStats.paseoShare !== null) && <View style={styles.wrap}>
+      {tokenStats.speed.p50 !== null && <Badge theme={theme} label={`中位速率 ${rate(tokenStats.speed.p50)}`} />}
+      {tokenStats.paseoShare !== null && <Badge theme={theme} label={`Paseo 会话 ${percent(tokenStats.paseoShare)}`} />}
+    </View>}
+  </Card>;
 }
 
 type Kpi = {
@@ -326,7 +213,7 @@ export function KpiTileGrid({ theme, tokenStats, width }: StatsProps & { width: 
   const p = createLiveSpeedPalette(theme);
   const { totals, previous, speed } = tokenStats;
   const recent = recentDays(tokenStats);
-  const columns = width >= 920 ? 4 : width >= 640 ? 3 : 2;
+  const columns = width >= 900 ? 4 : width >= 560 ? 3 : 2;
   const kpis: Kpi[] = [
     { label: "总 Token", hues: ["amber", "orange"], icon: "Coins", pick: tokenTotal, format: tokenFigure },
     { label: "↓ 输出（含思考）", hues: ["pink", "fuchsia"], icon: "PenLine", pick: (counts) => counts.output, format: tokenFigure },
@@ -351,33 +238,13 @@ export function KpiTileGrid({ theme, tokenStats, width }: StatsProps & { width: 
           {kpis.slice(row * columns, (row + 1) * columns).map((kpi) => {
             const current = kpi.pick(totals);
             const main = hueColor(theme, kpi.hues[0]);
-            const secondary = hueColor(theme, kpi.hues[1]);
             return (
-              <View
-                key={kpi.label}
-                style={[
-                  {
-                    flex: 1,
-                    minWidth: 0,
-                    borderRadius: 16,
-                    padding: 14,
-                    gap: 8,
-                    borderWidth: 1,
-                    borderColor: withAlpha(main, p.dark ? 0.3 : 0.2),
-                    overflow: "hidden",
-                  },
-                  linearGradient(
-                    [withAlpha(main, p.dark ? 0.22 : 0.1), withAlpha(secondary, p.dark ? 0.05 : 0.02)],
-                    150,
-                    p.dark ? theme.colors.surface1 : theme.colors.surface0,
-                  ),
-                ]}
-              >
+              <Card theme={theme} key={kpi.label} compact style={{ flex: 1, gap: space.sm }}>
                 <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-                  <IconDisk theme={theme} icon={kpi.icon} hues={kpi.hues} size={26} />
-                  <Text numberOfLines={1} style={[minor(theme), { flex: 1, fontWeight: "600" }]}>{kpi.label}</Text>
-                  <DeltaChip theme={theme} current={current} previous={kpi.pick(previous)} />
+                  {width >= 560 && <IconDisk theme={theme} icon={kpi.icon} hues={kpi.hues} size={24} />}
+                  <Text numberOfLines={2} style={[minor(theme), { flex: 1, fontWeight: "600" }]}>{kpi.label}</Text>
                 </View>
+                <DeltaChip theme={theme} current={current} previous={kpi.pick(previous)} />
                 <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
                   <Text
                     numberOfLines={1}
@@ -400,7 +267,7 @@ export function KpiTileGrid({ theme, tokenStats, width }: StatsProps & { width: 
                   muted={p.track}
                   height={24}
                 />
-              </View>
+              </Card>
             );
           })}
           {Array.from({ length: Math.max(0, (row + 1) * columns - kpis.length) }, (_, index) => (
@@ -445,7 +312,7 @@ export function DailyTrendCard({ theme, tokenStats }: StatsProps) {
   }));
 
   return (
-    <SectionCard theme={theme} title="每日用量趋势" icon="BarChart3" accent={hueColor(theme, "amber")} accentEnd={hueColor(theme, "orange")}>
+    <SectionCard theme={theme} title="每日用量趋势" icon="BarChart3" accent={hueColor(theme, "amber")}>
       <View style={[styles.wrap, { gap: 4 }]}>
         {TREND_MODES.map(({ key, label }) => (
           <Pressable
@@ -486,7 +353,7 @@ export function TokenCompositionCard({ theme, counts }: { theme: PluginTheme; co
   const hit = cacheHitRate(counts);
   const total = tokenTotal(counts);
   return (
-    <SectionCard theme={theme} title="Token 构成" icon="PieChart" accent={hueColor(theme, "green")} accentEnd={hueColor(theme, "teal")}>
+    <SectionCard theme={theme} title="Token 构成" icon="PieChart" accent={hueColor(theme, "green")}>
       <View style={[styles.wrap, { alignItems: "center", justifyContent: "center", gap: 18 }]}>
         <Donut
           size={130} stroke={15} gap={3} track={p.track}
@@ -621,7 +488,7 @@ export function TopSessionsCard({ theme, tokenStats, onOpenAgent }: StatsProps &
   const p = createLiveSpeedPalette(theme);
   const accent = hueColor(theme, "red");
   return (
-    <SectionCard theme={theme} title="用量最高的 20 个会话" icon="Flame" accent={accent} accentEnd={hueColor(theme, "pink")}>
+    <SectionCard theme={theme} title="用量最高的 20 个会话" icon="Flame" accent={accent}>
       {!ordered.length && <Text style={minor(theme)}>该范围暂无会话。</Text>}
       {ordered.map((session, index) => {
         const { agentId } = session;
@@ -696,7 +563,7 @@ export function HoursAndRecordsCard({ theme, tokenStats }: StatsProps) {
   }));
 
   return (
-    <SectionCard theme={theme} title="24 小时分布与纪录" icon="Clock" accent={accent} accentEnd={hueColor(theme, "blue")}>
+    <SectionCard theme={theme} title="24 小时分布与纪录" icon="Clock" accent={accent}>
       <Text style={minor(theme)}>
         所选范围 · 本地小时{tokenStats.timeZone ? `（${tokenStats.timeZone}）` : ""}
         {peakIndex !== undefined ? ` · 峰值 ${hour(peakIndex)}–${hour(peakIndex + 1)} · ${formatTokens(peak)} Token` : ""}
@@ -728,7 +595,6 @@ export function BackfillProgress({ theme, tokenStats }: StatsProps) {
 
   const p = createLiveSpeedPalette(theme);
   const amber = hueColor(theme, "amber");
-  const pink = hueColor(theme, "pink");
   const byteProgress = backfill.bytes > 0 ? Math.min(1, backfill.bytesDone / backfill.bytes) : 0;
   const progressLabel = percent(byteProgress);
   return (
@@ -760,11 +626,11 @@ export function BackfillProgress({ theme, tokenStats }: StatsProps) {
         <View
           style={[
             { height: 6, width: `${Math.max(3, byteProgress * 100)}%`, borderRadius: 3 },
-            linearGradient([amber, pink], 90, amber),
+            { backgroundColor: amber },
           ]}
         />
       </View>
-      <Text style={[minor(theme), { fontSize: 11 }]}>导入过程中统计数值会持续增长，完成后自动缓存。</Text>
+      <Text style={[minor(theme), { fontSize: 12 }]}>导入过程中统计数值会持续增长，完成后自动缓存。</Text>
     </View>
   );
 }
@@ -793,13 +659,11 @@ export function CoverageFooter({ theme, tokenStats }: StatsProps) {
 }
 
 const styles = StyleSheet.create({
-  card: { borderRadius: 16, borderWidth: 1, padding: 16, gap: 14, minWidth: 0 },
   heading: { flexDirection: "row", alignItems: "center", gap: 8 },
   headingText: { fontSize: 16, fontWeight: "700", flexShrink: 1 },
   minor: { fontSize: 12, fontVariant: ["tabular-nums"] },
   figure: { fontSize: 14, fontWeight: "700", fontVariant: ["tabular-nums"] },
   wrap: { flexDirection: "row", flexWrap: "wrap", gap: 8 },
-  tile: { flex: 1, padding: 12, gap: 8 },
   dot: { width: 9, height: 9, borderRadius: 4.5 },
   control: {
     borderWidth: 1, minHeight: CONTROL_HEIGHT, borderRadius: 9, paddingHorizontal: 10,

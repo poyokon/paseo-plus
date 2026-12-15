@@ -1,7 +1,10 @@
+import { SettingsPage } from "./ui/settings-page";
+import { Button, Notice, row } from "./ui/primitives";
+import { fieldStyle } from "./ui/tokens";
 import { useState } from "react";
 import type { RpcOutput } from "@getpaseo/plugin";
 import { type PluginSurfaceProps, useRpc } from "@getpaseo/plugin/client";
-import { SettingsAction, SettingsCard, SettingsSection, TextInput } from "@getpaseo/plugin/client/ui";
+import { SettingsCard, SettingsSection, TextInput } from "@getpaseo/plugin/client/ui";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Text, View } from "react-native";
 import { locationPath, readLocation, writeLocation } from "../shared/location";
@@ -31,7 +34,8 @@ export function LocationSettings({ host, theme, layout }: PluginSurfaceProps) {
   });
 
   return (
-    <SettingsSection title="新建 worktree 的默认目录">
+    <SettingsPage theme={theme} layout={layout}>
+    <SettingsSection title="新建工作树的默认目录">
       {location.data ? (
         <LocationForm
           key={location.data.root ?? ""}
@@ -43,20 +47,18 @@ export function LocationSettings({ host, theme, layout }: PluginSurfaceProps) {
           save={(root) => save.mutate(root)}
         />
       ) : location.isError ? (
-        <SettingsCard>
-          <SettingsAction label="读取目录失败" error={location.error.message}
-            actionLabel="重试" onPress={() => { void location.refetch(); }} />
-        </SettingsCard>
+        <Notice theme={theme} tone="danger" message={`读取目录失败 · ${location.error.message}`}>
+          <Button theme={theme} label="重试" onPress={() => void location.refetch()} />
+        </Notice>
       ) : (
-        <Text style={{ color: theme.colors.foregroundMuted }} accessibilityLiveRegion="polite">
-          正在读取目录…
-        </Text>
+        <Notice theme={theme} message="正在读取目录…" />
       )}
       <Text style={{ color: theme.colors.foregroundMuted, marginTop: 12 }} accessibilityLiveRegion="polite">
         {save.data?.changed ? "已保存。重启 Paseo daemon 后生效。" : "保存后需重启 Paseo daemon。"}
         {" 此设置适用于新建的 worktree。"}
       </Text>
     </SettingsSection>
+    </SettingsPage>
   );
 }
 
@@ -105,15 +107,8 @@ function LocationForm({ location, saving, error, theme, layout, save }: {
             if (!saving && canSave) save(parsed.data);
           }}
           style={{
-            width: "100%",
-            paddingHorizontal: 12,
-            paddingVertical: 9,
-            borderRadius: 8,
-            borderWidth: 1,
+            ...fieldStyle(theme), width: "100%",
             borderColor: inputError ? theme.colors.statusDanger : theme.colors.border,
-            backgroundColor: theme.colors.surface2,
-            color: theme.colors.foreground,
-            fontSize: 13,
             opacity: saving ? 0.6 : 1,
           }}
         />
@@ -126,18 +121,12 @@ function LocationForm({ location, saving, error, theme, layout, save }: {
           </Text>
         ) : null}
       </View>
-      <SettingsAction
-        label="保存自定义路径"
-        actionLabel={saving ? "正在保存…" : "保存"}
-        disabled={saving || !canSave}
-        onPress={() => { if (canSave) save(parsed.data); }}
-      />
-      <SettingsAction
-        label="使用系统默认目录"
-        actionLabel="恢复默认"
-        disabled={saving || location.root === null}
-        onPress={() => save(null)}
-      />
+      <View style={{ ...row, paddingHorizontal: 16, paddingBottom: 12 }}>
+        <Button theme={theme} label="恢复默认目录" disabled={saving || location.root === null}
+          onPress={() => save(null)} />
+        <Button theme={theme} variant="primary" label={saving ? "保存中…" : "保存"}
+          disabled={saving || !canSave} onPress={() => { if (canSave) save(parsed.data); }} />
+      </View>
     </SettingsCard>
   );
 }

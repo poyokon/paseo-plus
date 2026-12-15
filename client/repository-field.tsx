@@ -3,7 +3,7 @@ import { Combobox, Select } from "@getpaseo/plugin/client/ui";
 import { skipToken, useQuery } from "@tanstack/react-query";
 import { isolationKey, listRepositories, repositoryKey } from "../shared/repositories";
 
-const projectDirectory = { id: "", label: "项目目录" };
+const projectDirectory = { id: "", label: "使用项目根目录" };
 
 export function RepositoryField() {
   const workspace = useNewWorkspace();
@@ -26,7 +26,7 @@ export function RepositoryField() {
 
   return (
     <Combobox
-      title="仓库"
+      title="工作仓库"
       icon="GitBranch"
       value={value}
       disabled={workspace.isolation !== "local"}
@@ -52,12 +52,12 @@ export function RepositoryIsolationField() {
 
   return (
     <Select<"local" | "worktree">
-      title="仓库隔离方式"
+      title="工作区隔离"
       icon="Layers"
       value={workspace.metadata[isolationKey] === "worktree" ? "worktree" : "local"}
       options={[
-        { value: "local", label: "使用现有检出", description: "使用仓库目录和当前分支" },
-        { value: "worktree", label: "新建 Worktree", description: "由 Paseo 创建独立检出和分支" },
+        { value: "local", label: "当前分支", description: "直接在所选仓库目录中工作" },
+        { value: "worktree", label: "独立工作树", description: "由 Paseo 新建 worktree 和分支，保留当前目录" },
       ]}
       onValueChange={({ value }) => workspace.setMetadata({ [isolationKey]: value })}
     />

@@ -19,7 +19,7 @@ const {
   canRejectRework, canResumeGateWorker, isTimeoutGate, manualCompleteTarget,
 } = await import("../../shared/factory");
 const {
-  showStartedFactory, FLOW_MAIN_STAGES, IMPERIAL_COPY, buildDecisionBrief, buildFlowView, buildRosterCards,
+  showStartedFactory, FLOW_MAIN_STAGES, FACTORY_COPY, buildDecisionBrief, buildFlowView, buildRosterCards,
   formatDetailSubtitle, formatElapsed, formatRunElapsed, formatRunProgressSummary, formatRunStageSummary,
   formatStageElapsedLabel, pickWorkspaceRun,
   runProgressFraction, summarizeWorkspaceBadge, navigateFactoryAgent, permissionDisabled, localCheckHint,
@@ -1088,7 +1088,7 @@ test("buildDecisionBrief summarizes permissions, all gate kinds, paused and fail
   stageApprovalRun.stages.find(s => s.id === "test")!.artifacts.changedFiles = ["x.ts"];
   stageApprovalRun.stages.find(s => s.id === "test")!.artifacts.verificationCommands = ["npm test"];
   const stageBrief = buildDecisionBrief(stageApprovalRun, true);
-  assert.equal(stageBrief.headline, "准予进入内部交付");
+  assert.equal(stageBrief.headline, "确认进入内部交付");
   assert.deepEqual(stageBrief.facts, [
     { label: "主管", tone: "muted" },
     { label: "改动 1 文件", tone: "info" },
@@ -1150,7 +1150,7 @@ test("buildDecisionBrief summarizes permissions, all gate kinds, paused and fail
   }
 });
 
-test("runProgressFraction tracks completed, skipped and current stages cleanly and IMPERIAL_COPY is populated", () => {
+test("runProgressFraction tracks completed, skipped and current stages cleanly and FACTORY_COPY is populated", () => {
   const fresh = factoryRun();
   assert.deepEqual(runProgressFraction(fresh), { completed: 0, total: 10, ratio: 0 });
 
@@ -1174,11 +1174,16 @@ test("runProgressFraction tracks completed, skipped and current stages cleanly a
   const sparseMid = factoryRun({ currentStageId: "deliver", stages: [] });
   assert.deepEqual(runProgressFraction(sparseMid), { completed: 4, total: 10, ratio: 4 / 10 });
 
-  assert.equal(IMPERIAL_COPY.desk, "御批案头");
-  assert.equal(IMPERIAL_COPY.openWorkspace, "进工作区");
-  assert.equal(IMPERIAL_COPY.approveClose, "准奏 · 合并结案");
-  assert.equal(IMPERIAL_COPY.completeVerified, "核验已合并 · 结案");
-  assert.ok(Object.values(IMPERIAL_COPY).every(value => value.trim().length > 0));
+  assert.equal(FACTORY_COPY.desk, "待处理");
+  assert.equal(FACTORY_COPY.approveIssue, "创建 Issue 并继续");
+  assert.equal(FACTORY_COPY.approveRelease, "推送并创建 PR");
+  assert.equal(FACTORY_COPY.note, "添加处理意见");
+  assert.equal(FACTORY_COPY.publicNote, "添加公开说明");
+  assert.equal(FACTORY_COPY.cancel, "终止任务");
+  assert.equal(FACTORY_COPY.openWorkspace, "打开工作区");
+  assert.equal(FACTORY_COPY.approveClose, "合并 PR 并完成");
+  assert.equal(FACTORY_COPY.completeVerified, "核验合并并完成");
+  assert.ok(Object.values(FACTORY_COPY).every(value => value.trim().length > 0));
   assert.deepEqual(runStatusPresentation(factoryRun({ status: "canceled" })), ["已终止", "muted"]);
 });
 
@@ -1273,7 +1278,7 @@ test("formatRunProgressSummary and formatRunElapsed stay consistent with 10 flow
   });
   completedRun.stages.find(s => s.id === "completed")!.startedAt = completedAt;
   completedRun.stages.find(s => s.id === "completed")!.finishedAt = completedAt;
-  assert.equal(formatRunProgressSummary(completedRun), "已办结 · 共历经 10 阶段");
+  assert.equal(formatRunProgressSummary(completedRun), "已完成 · 共历经 10 阶段");
   assert.equal(formatRunElapsed(completedRun, Date.parse(completedAt)), "总耗时 22 小时 36 分 15 秒");
 
   const skippedDone = factoryRun({
@@ -1284,7 +1289,7 @@ test("formatRunProgressSummary and formatRunElapsed stay consistent with 10 flow
     updatedAt,
     completedAt: updatedAt,
   });
-  assert.equal(formatRunProgressSummary(skippedDone), "已办结 · 共通过 9 / 9 阶段（跳过 1 阶）");
+  assert.equal(formatRunProgressSummary(skippedDone), "已完成 · 共通过 9 / 9 阶段（跳过 1 阶）");
 
   const canceledRun = factoryRun({
     status: "canceled",
@@ -1369,16 +1374,16 @@ test("formatRunStageSummary omits terminal role noise and formats rework concise
     status: "completed", currentStageId: "completed",
     createdAt: updatedAt, updatedAt: startedAt, completedAt: startedAt, reworkCount: 2,
   });
-  assert.equal(formatRunStageSummary(completedInvalidElapsed), "已办结 · 历史返工 2 轮");
-  assert.equal(formatRunStageSummary({ ...completedInvalidElapsed, reworkCount: 0 }), "已办结");
+  assert.equal(formatRunStageSummary(completedInvalidElapsed), "已完成 · 历史返工 2 轮");
+  assert.equal(formatRunStageSummary({ ...completedInvalidElapsed, reworkCount: 0 }), "已完成");
 
   const timelineBase: FactoryTimelineData = {
     runId: "r1", workspaceId: "w1", title: "测试任务", status: "completed",
     currentStageId: "completed", currentRole: "supervisor", reworkCount: 0, maxAutoRework: 3,
     summary: "", pendingPermission: null, skippedCoreStages: [], pendingGateTitle: null,
   };
-  assert.equal(formatRunStageSummary(timelineBase), "已办结");
-  assert.equal(formatRunStageSummary({ ...timelineBase, reworkCount: 3 }), "已办结 · 历史返工 3 轮");
+  assert.equal(formatRunStageSummary(timelineBase), "已完成");
+  assert.equal(formatRunStageSummary({ ...timelineBase, reworkCount: 3 }), "已完成 · 历史返工 3 轮");
   assert.equal(formatRunStageSummary({ ...timelineBase, status: "canceled", currentStageId: "review", reworkCount: 0 }), "终止于 代码评审");
   assert.equal(formatRunStageSummary({ ...timelineBase, status: "canceled", currentStageId: "review", reworkCount: 2 }), "终止于 代码评审 · 返工 2 轮");
   assert.equal(formatRunStageSummary({ ...timelineBase, status: "running", currentStageId: "implement", currentRole: "developer", reworkCount: 1 }), "研发实现 · 开发 · 返工 1/3");

@@ -524,42 +524,42 @@ export type DecisionBrief = {
   hasMoreDetails: boolean;
 };
 
-export const IMPERIAL_COPY = {
-  desk: "御批案头",
-  all: "全部卷宗",
-  pending: "待批奏折",
-  running: "督办中",
-  done: "已办结",
-  emptyTitle: "今日奏折已批毕",
-  detailsOpen: "合上卷宗",
-  detailsClosed: "查阅卷宗",
-  note: "加朱批",
-  publicNote: "附公开谕旨",
-  more: "其他处置",
-  prev: "上一折",
-  next: "下一折",
-  filterToggle: "检索与清理",
-  ctaReview: "呈御批",
-  ctaBoard: "看案卷",
-  openWorkspace: "进工作区",
-  cancel: "撤案终止",
-  skipStage: "跳过此阶",
-  pause: "暂缓督办",
-  resume: "恢复督办",
+export const FACTORY_COPY = {
+  desk: "待处理",
+  all: "全部任务",
+  pending: "待处理",
+  running: "进行中",
+  done: "已完成",
+  emptyTitle: "暂无待处理任务",
+  detailsOpen: "收起详情",
+  detailsClosed: "展开详情",
+  note: "添加处理意见",
+  publicNote: "添加公开说明",
+  more: "更多操作",
+  prev: "上一项",
+  next: "下一项",
+  filterToggle: "筛选与清理",
+  ctaReview: "去处理",
+  ctaBoard: "查看详情",
+  openWorkspace: "打开工作区",
+  cancel: "终止任务",
+  skipStage: "跳过当前阶段",
+  pause: "暂停任务",
+  resume: "继续任务",
   resumeWorker: "继续等待原岗位",
-  retryStage: "重办本阶",
-  allow: "准行",
-  deny: "驳回",
-  approveRelease: "准奏 · 呈送外审",
-  approveIssue: "准奏 · 立案建单",
-  approveClose: "准奏 · 合并结案",
-  approveCloseGitea: "准奏 · 核验收尾",
-  approveCloseUnverified: "入案人工核对",
-  approveReworkEscalation: "准奏 · 再议一回",
-  approveStage: "准奏 · 续办",
-  skipIssue: "免立案 · 续办",
-  rejectRework: "发回重议",
-  completeVerified: "核验已合并 · 结案",
+  retryStage: "重试当前阶段",
+  allow: "允许本次",
+  deny: "拒绝",
+  approveRelease: "推送并创建 PR",
+  approveIssue: "创建 Issue 并继续",
+  approveClose: "合并 PR 并完成",
+  approveCloseGitea: "核验合并并完成",
+  approveCloseUnverified: "人工核对合并状态",
+  approveReworkEscalation: "允许再返工一轮",
+  approveStage: "批准并继续",
+  skipIssue: "跳过建单并继续",
+  rejectRework: "退回返工",
+  completeVerified: "核验合并并完成",
 } as const;
 
 function dedupeLines(values: readonly (string | null | undefined)[]): string[] {
@@ -740,7 +740,7 @@ export function buildDecisionBrief(run: FactoryRun, _workspaceArchived = false):
       const gateSummary = summarizeDecisionText(gate.summary);
       const detailLines = dedupeLines([gate.summary, ...(stage?.findings ?? [])]);
       return {
-        headline: `准予进入${stageTitle(run, gate.stageId)}`,
+        headline: `确认进入${stageTitle(run, gate.stageId)}`,
         facts,
         summary: gateSummary.brief,
         detailLines,
@@ -813,8 +813,8 @@ export function formatRunProgressSummary(run: FactoryRun): string {
   if (run.status === "completed") {
     const skipped = FLOW_MAIN_STAGES.length - progress.total;
     return skipped > 0
-      ? `已办结 · 共通过 ${progress.completed} / ${progress.total} 阶段（跳过 ${skipped} 阶）`
-      : `已办结 · 共历经 ${progress.total} 阶段`;
+      ? `已完成 · 共通过 ${progress.completed} / ${progress.total} 阶段（跳过 ${skipped} 阶）`
+      : `已完成 · 共历经 ${progress.total} 阶段`;
   }
   if (run.status === "canceled") {
     return `已终止于 ${stageTitle(run, run.currentStageId)} · ${progress.completed} / ${progress.total} 阶段`;
@@ -846,7 +846,7 @@ export function formatRunStageSummary(
           : `总耗时 ${total} · 一次通过`;
       }
     }
-    return run.reworkCount > 0 ? `已办结 · 历史返工 ${run.reworkCount} 轮` : "已办结";
+    return run.reworkCount > 0 ? `已完成 · 历史返工 ${run.reworkCount} 轮` : "已完成";
   }
   const stage = stageTitle("issuePlatform" in run ? run : { issuePlatform: null, prUrl: null }, run.currentStageId);
   if (run.status === "canceled") {

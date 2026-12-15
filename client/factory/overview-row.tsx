@@ -1,10 +1,11 @@
+import { Button, ConfirmBar } from "../ui/primitives";
 import { openExternalUrl, useWorkspaceLayout, type PluginScreenProps } from "@getpaseo/plugin/client";
 import { Icon, useToast } from "@getpaseo/plugin/client/ui";
 import { useRef, useState } from "react";
 import { Pressable, View } from "react-native";
 import type { FactoryRun } from "../../shared/factory";
 import {
-  deriveRunStatus, formatRunStageSummary, IMPERIAL_COPY, isRunWorkspaceArchived, needsUserAttention,
+  deriveRunStatus, formatRunStageSummary, FACTORY_COPY, isRunWorkspaceArchived, needsUserAttention,
   runStatusPresentation, runTitle, safeFactoryUrl, type FactoryTone,
 } from "./model";
 import {
@@ -16,7 +17,7 @@ import {
 import { openFactoryPanel } from "./store";
 import {
   FactoryButton, FactoryCard, FactoryLink, FactoryTag, FactoryText,
-  factoryStyles, toneColor, type FactoryTheme,
+  factoryStyles, type FactoryTheme,
 } from "./ui";
 
 function OverviewAction({ theme, label, icon, tone = "muted", onPress, disabled, expanded }: {
@@ -28,15 +29,8 @@ function OverviewAction({ theme, label, icon, tone = "muted", onPress, disabled,
   disabled?: boolean;
   expanded?: boolean;
 }) {
-  return <Pressable accessibilityRole="button" accessibilityState={{ disabled, expanded }} disabled={disabled}
-    onPress={onPress} style={({ pressed }) => ({
-      flexDirection: "row", alignItems: "center", alignSelf: "flex-start", gap: 5, maxWidth: "100%",
-      minHeight: 30, paddingHorizontal: 6, borderRadius: 6,
-      backgroundColor: pressed ? theme.colors.surface2 : undefined, opacity: disabled ? 0.45 : 1,
-    })}>
-    <Icon name={icon} size={14} color={toneColor(theme, tone)} />
-    <FactoryText theme={theme} kind="small" tone={tone}>{label}</FactoryText>
-  </Pressable>;
+  return <Button theme={theme} variant="ghost" size="sm" label={label} icon={icon} tone={tone}
+    onPress={onPress} disabled={disabled} expanded={expanded} />;
 }
 
 function OverviewBoardAction({ screenProps, run }: { screenProps: PluginScreenProps; run: FactoryRun }) {
@@ -53,7 +47,7 @@ function OverviewBoardAction({ screenProps, run }: { screenProps: PluginScreenPr
     navigation?.openWorkspace({ workspaceId: run.workspaceId, serverId: host.id });
   }
 
-  return <OverviewAction theme={theme} label={IMPERIAL_COPY.openWorkspace} icon="FolderOpen" onPress={openBoard} />;
+  return <OverviewAction theme={theme} label={FACTORY_COPY.openWorkspace} icon="FolderOpen" onPress={openBoard} />;
 }
 
 function OverviewPrAction({ theme, url, compact }: { theme: FactoryTheme; url: string; compact: boolean }) {
@@ -165,7 +159,7 @@ function OverviewRun({ screenProps, run, workspaceArchived, density, readOnly, m
   const infoStyle = { flexDirection: "row", alignItems: "center", gap: 8, flex: inlineActions ? 1 : undefined, minWidth: 0 } as const;
   const main = compact || managing ? (
     <Pressable accessibilityRole={managing ? "checkbox" : "button"}
-      accessibilityLabel={managing && !deletable ? `${title} · 仅可选择终态记录` : undefined}
+      accessibilityLabel={managing && !deletable ? `${title} · 仅可选择已完成或已终止的任务` : undefined}
       accessibilityState={managing ? { checked: selectable && selected, disabled: !selectable } : undefined}
       disabled={managing && !selectable}
       onPress={() => {
@@ -177,10 +171,10 @@ function OverviewRun({ screenProps, run, workspaceArchived, density, readOnly, m
   ) : <View style={infoStyle}>{info}</View>;
 
   const actions = <>
-    {!compact && !managing && <FactoryButton theme={theme} icon="FileText" label={IMPERIAL_COPY.ctaBoard} onPress={() => onInspect(run)} />}
+    {!compact && !managing && <FactoryButton theme={theme} icon="FileText" label={FACTORY_COPY.ctaBoard} onPress={() => onInspect(run)} />}
     {showDeskAction && (
       <FactoryButton theme={theme} size={compact ? "sm" : "default"} variant="primary" icon="ShieldCheck"
-        label={IMPERIAL_COPY.ctaReview} onPress={() => onReviewOnDesk(run)} />
+        label={FACTORY_COPY.ctaReview} onPress={() => onReviewOnDesk(run)} />
     )}
     {!workspaceArchived && <OverviewBoardAction screenProps={screenProps} run={run} />}
     {run.prUrl && <OverviewPrAction theme={theme} url={run.prUrl} compact={compact} />}
@@ -193,24 +187,19 @@ function OverviewRun({ screenProps, run, workspaceArchived, density, readOnly, m
   ) : null;
   const content = <>
     {inlineActions ? <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>{main}{actionBar}</View> : <>{main}{actionBar}</>}
-    {confirmingDelete && <FactoryCard theme={theme} compact tone="danger">
-      <FactoryText theme={theme} kind="small" tone="danger">确认删除这份历史记录？</FactoryText>
-      <View style={factoryStyles.row}>
-        <FactoryButton theme={theme} label={deleting ? "正在删除…" : "确认删除"} variant="danger" disabled={deleting}
-          onPress={() => void confirmDelete()} />
-        <FactoryButton theme={theme} label="取消" disabled={deleting} onPress={() => setDeleteRevision(null)} />
-      </View>
-    </FactoryCard>}
+    {confirmingDelete && <ConfirmBar theme={theme} message="永久删除这条历史记录？此操作不可撤销。"
+      label={deleting ? "正在删除…" : "确认删除"} disabled={deleting}
+      onConfirm={() => void confirmDelete()} onCancel={() => setDeleteRevision(null)} />}
   </>;
 
   if (!compact) return <FactoryCard theme={theme} compact={layout.compact}
     tone={attention ? "warning" : undefined}>{content}</FactoryCard>;
 
   return <View style={{
-    backgroundColor: colors.surface1, borderWidth: 1, borderColor: selected ? colors.accent : colors.border,
-    borderLeftWidth: attention ? 3 : 1,
+    backgroundColor: colors.surface1, borderWidth: selected ? 1 : 0, borderColor: selected ? colors.accent : colors.border,
+    borderLeftWidth: attention ? 3 : selected ? 1 : 0,
     borderLeftColor: attention ? colors.statusWarning : selected ? colors.accent : colors.border,
-    borderRadius: 10, paddingVertical: 10, paddingHorizontal: 12, gap: 4,
+    borderRadius: 8, paddingVertical: 12, paddingHorizontal: 12, gap: 4,
   }}>{content}</View>;
 }
 

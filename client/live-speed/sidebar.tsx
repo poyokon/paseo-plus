@@ -1,3 +1,4 @@
+import { font } from "../ui/tokens";
 import { type PluginSidebarItemProps, useSubscription } from "@getpaseo/plugin/client";
 import { SidebarRow } from "@getpaseo/plugin/client/ui";
 import { useCallback, useMemo, useState } from "react";
@@ -42,7 +43,7 @@ export function LiveSpeedSidebarItem({ theme, currentScreen, openScreen }: Plugi
         <Text
           style={{
             color: accent,
-            fontSize: 11,
+            fontSize: font.small,
             fontWeight: "700",
             fontVariant: ["tabular-nums"],
           }}

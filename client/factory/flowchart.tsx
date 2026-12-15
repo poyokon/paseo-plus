@@ -1,3 +1,4 @@
+import { SectionHeader } from "../ui/primitives";
 import type { PluginHostProps } from "@getpaseo/plugin/client";
 import { Icon } from "@getpaseo/plugin/client/ui";
 import { Fragment, useState } from "react";
@@ -26,8 +27,8 @@ function StageTile({ theme, item, index, selected, onSelect, width }: {
       accessibilityLabel={`${item.title}，${FACTORY_ROLE_LABELS[item.role]}，${item.label}`}
       style={({ pressed }) => ({
         gap: 8, width, flexGrow: width ? 0 : 1, borderColor: border,
-        borderWidth: item.current || selected ? 2 : 1, borderRadius: 9,
-        padding: 10, opacity: pressed ? 0.8 : 1,
+        borderWidth: selected ? 1 : 0, borderLeftWidth: item.current ? 3 : selected ? 1 : 0, borderRadius: 8,
+        padding: 8, opacity: pressed ? 0.8 : 1,
         backgroundColor: selected || item.current ? colors.surface2 : colors.surface0,
       })}>
       <View style={factoryStyles.row}>
@@ -63,7 +64,9 @@ export function FactoryFlowchart({ theme, layout, run, selected, onSelect }: Pic
 
   return (
     <FactoryCard theme={theme} compact={layout.compact}>
-      <FactoryText theme={theme} kind="title">交付进度</FactoryText>
+      <SectionHeader theme={theme} title="交付进度">
+        <FactoryText theme={theme} tone="muted" kind="small">选择阶段查看详情</FactoryText>
+      </SectionHeader>
       <View onLayout={({ nativeEvent }) => setWidth(nativeEvent.layout.width)} style={{ paddingBottom: 8 }}>
         {width <= 0 ? <FactoryText theme={theme} tone="muted">正在布局交付进度…</FactoryText> :
           rows.map(({ items, nextRowConnector }) => (
@@ -96,7 +99,7 @@ export function FactoryFlowchart({ theme, layout, run, selected, onSelect }: Pic
           </View>
           <StageTile theme={theme} item={flow.rework}
             selected={selected === "rework"} onSelect={() => onSelect("rework")} />
-          {flow.rework.summary && <FactoryText theme={theme} tone="warning">最近驳回 · {flow.rework.summary}</FactoryText>}
+          {flow.rework.summary && <FactoryText theme={theme} tone="warning">最近拒绝 · {flow.rework.summary}</FactoryText>}
         </View>
       ) : (
         <View style={factoryStyles.stack}>

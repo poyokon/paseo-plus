@@ -1,3 +1,5 @@
+import { Button } from "../ui/primitives";
+import { space, radius, font } from "../ui/tokens";
 import { settingsRpc } from "@getpaseo/plugin";
 import {
   type PluginButton,
@@ -6,9 +8,9 @@ import {
   type PluginClientContext,
   useRpc,
 } from "@getpaseo/plugin/client";
-import { Icon } from "@getpaseo/plugin/client/ui";
+import { ScrollView } from "@getpaseo/plugin/client/ui";
 import { type ComponentType, useEffect, useState } from "react";
-import { ActivityIndicator, Pressable, StyleSheet, Text, View } from "react-native";
+import { ActivityIndicator, StyleSheet, Text, View } from "react-native";
 import {
   DEFAULT_FINGERPRINT_SETTINGS,
   FINGERPRINT_PANEL_ID,
@@ -88,7 +90,7 @@ function createPopoverComponent(
     };
 
     return (
-      <View style={[styles.popover, { backgroundColor: colors.surface1 }]}>
+      <ScrollView style={{ maxHeight: 420, backgroundColor: colors.surface1 }} contentContainerStyle={styles.popover}>
         {current ? (
           <>
             <View style={styles.headerRow}>
@@ -102,19 +104,25 @@ function createPopoverComponent(
             <View style={[styles.box, { backgroundColor: colors.surface0, borderColor: colors.border }]}>
               <View style={styles.kvRow}>
                 <Text style={[styles.kvLabel, { color: colors.foregroundMuted }]}>本轮预期</Text>
-                <Text numberOfLines={1} style={[styles.kvValue, { color: colors.foreground }]}>
+                <Text selectable style={[styles.kvValue, { color: colors.foreground }]}>
                   {current.expectedModel ?? "—"}
                 </Text>
               </View>
               <View style={styles.kvRow}>
                 <Text style={[styles.kvLabel, { color: colors.foregroundMuted }]}>Paseo 快照</Text>
-                <Text numberOfLines={1} style={[styles.kvValue, { color: colors.foreground }]}>
+                <Text selectable style={[styles.kvValue, { color: colors.foreground }]}>
                   {current.snapshotModel ?? "—"}
                 </Text>
               </View>
               <View style={styles.kvRow}>
+                <Text style={[styles.kvLabel, { color: colors.foregroundMuted }]}>运行时上报</Text>
+                <Text selectable style={[styles.kvValue, { color: colors.foreground }]}>
+                  {current.runtimeModel ?? "—"}
+                </Text>
+              </View>
+              <View style={styles.kvRow}>
                 <Text style={[styles.kvLabel, { color: colors.foregroundMuted }]}>原生日志</Text>
-                <Text numberOfLines={1} style={[styles.kvValue, { color: colors.foreground }]}>
+                <Text selectable style={[styles.kvValue, { color: colors.foreground }]}>
                   {current.logModel ?? "未匹配"}
                 </Text>
               </View>
@@ -148,26 +156,12 @@ function createPopoverComponent(
               </View>
             ) : null}
 
-            <Pressable
-              accessibilityRole="button"
-              onPress={openPanel}
-              style={({ pressed }) => [
-                styles.actionBtn,
-                {
-                  backgroundColor: colors.surface2,
-                  borderColor: colors.border,
-                  opacity: pressed ? 0.72 : 1,
-                },
-              ]}
-            >
-              <Icon name="Gauge" size={13} color={colors.foreground} />
-              <Text style={[styles.actionText, { color: colors.foreground }]}>打开完整指纹面板</Text>
-            </Pressable>
+            <Button theme={theme} label="查看完整指纹" icon="Gauge" onPress={openPanel} />
           </>
         ) : (
           <Text style={[styles.hint, { color: colors.foregroundMuted }]}>暂无此会话的指纹数据。</Text>
         )}
-      </View>
+      </ScrollView>
     );
   };
 }
@@ -291,7 +285,7 @@ export function mountFingerprintPills(client: PluginClientContext): () => void {
 
 const styles = StyleSheet.create({
   popover: {
-    width: 300,
+    width: 360,
     maxWidth: "100%",
     padding: 12,
     gap: 10,
@@ -300,10 +294,10 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
-    gap: 8,
+    gap: space.sm,
   },
   stamp: {
-    fontSize: 11,
+    fontSize: font.small,
     fontVariant: ["tabular-nums"],
   },
   reason: {
@@ -311,21 +305,21 @@ const styles = StyleSheet.create({
     lineHeight: 17,
   },
   box: {
-    borderRadius: 8,
-    borderWidth: 1,
+    borderRadius: radius.medium,
+    borderWidth: 0,
     padding: 9,
     gap: 5,
   },
   kvRow: {
     flexDirection: "row",
     justifyContent: "space-between",
-    gap: 8,
+    gap: space.sm,
   },
   kvLabel: {
-    fontSize: 11,
+    fontSize: font.small,
   },
   kvValue: {
-    fontSize: 11,
+    fontSize: font.small,
     fontWeight: "600",
     flex: 1,
     textAlign: "right",
@@ -336,7 +330,7 @@ const styles = StyleSheet.create({
     fontVariant: ["tabular-nums"],
   },
   trail: {
-    fontSize: 11,
+    fontSize: font.small,
     fontWeight: "600",
   },
   loadingRow: {
@@ -345,25 +339,11 @@ const styles = StyleSheet.create({
     gap: 6,
   },
   hintBold: {
-    fontSize: 11,
+    fontSize: font.small,
     fontWeight: "600",
   },
   hint: {
-    fontSize: 11,
+    fontSize: font.small,
     lineHeight: 16,
-  },
-  actionBtn: {
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "center",
-    gap: 6,
-    borderRadius: 8,
-    borderWidth: 1,
-    paddingVertical: 8,
-    paddingHorizontal: 10,
-  },
-  actionText: {
-    fontSize: 12,
-    fontWeight: "600",
   },
 });

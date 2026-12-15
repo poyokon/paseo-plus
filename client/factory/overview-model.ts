@@ -1,6 +1,6 @@
 import { FACTORY_ROLE_LABELS, type FactoryRun } from "../../shared/factory";
 import {
-  IMPERIAL_COPY, deriveRunStatus, formatDetailSubtitle, isActiveRun, isRunWorkspaceArchived,
+  FACTORY_COPY, deriveRunStatus, formatDetailSubtitle, isActiveRun, isRunWorkspaceArchived,
   needsUserAttention, newestRunsFirst, runTitle, stageTitle, type FactoryTone,
 } from "./model";
 
@@ -53,9 +53,9 @@ export type OverviewGroup = {
 type OverviewRunStatus = Exclude<OverviewStatusFilter, "all">;
 
 const STATUS_GROUPS = {
-  attention: { title: IMPERIAL_COPY.pending, tone: "warning", priority: 0 },
-  active: { title: IMPERIAL_COPY.running, tone: "info", priority: 1 },
-  completed: { title: IMPERIAL_COPY.done, tone: "success", priority: 2 },
+  attention: { title: FACTORY_COPY.pending, tone: "warning", priority: 0 },
+  active: { title: FACTORY_COPY.running, tone: "info", priority: 1 },
+  completed: { title: FACTORY_COPY.done, tone: "success", priority: 2 },
   canceled: { title: "已终止", tone: "muted", priority: 3 },
 } satisfies Record<OverviewRunStatus, { title: string; tone: FactoryTone; priority: number }>;
 
@@ -203,7 +203,7 @@ function groupByProject(runs: readonly FactoryRun[]): OverviewGroup[] {
 export function groupOverviewRuns(runs: readonly FactoryRun[], groupBy: OverviewGroupBy): OverviewGroup[] {
   if (groupBy === "status") return groupByStatus(runs);
   if (groupBy === "project") return groupByProject(runs);
-  return runs.length ? [{ key: "all", title: IMPERIAL_COPY.all, tone: "muted", defaultCollapsed: false, runs: [...runs] }] : [];
+  return runs.length ? [{ key: "all", title: FACTORY_COPY.all, tone: "muted", defaultCollapsed: false, runs: [...runs] }] : [];
 }
 
 export function formatOverviewSubtitle(run: FactoryRun): string {
@@ -227,4 +227,11 @@ export function activeRunningRuns(runs: readonly FactoryRun[]): FactoryRun[] {
   return runs
     .filter(run => !needsUserAttention(run) && isActiveRun(run))
     .sort(newestRunsFirst);
+}
+
+export function deletionSnapshot(runs: readonly FactoryRun[], ids: readonly string[], readOnly: boolean) {
+  if (readOnly || !ids.length || new Set(ids).size !== ids.length) return null;
+  const eligible = new Map(runs.filter(isDeletableRun).map(run => [run.id, run.revision]));
+  if (!ids.every(id => eligible.has(id))) return null;
+  return JSON.stringify([...ids].sort().map(id => [id, eligible.get(id)]));
 }
