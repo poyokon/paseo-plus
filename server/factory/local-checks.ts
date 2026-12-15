@@ -1,5 +1,4 @@
-import { relative, resolve, isAbsolute, sep } from "node:path";
-import type { Operation } from "../auto-review/policy";
+import { operationFor, type Operation } from "../auto-review/policy";
 import {
   FACTORY_LOCAL_CHECKS,
   FACTORY_ROLE_LABELS,
@@ -8,7 +7,10 @@ import {
   type FactoryStageId,
 } from "../../shared/factory";
 
+export type MergeTarget = { repo: string; number: number; sha: string; reviewId: string };
+
 export type LocalChecks = {
+  approvedMerge?: MergeTarget;
   workspaceId: string;
   runId?: string;
   cwd: string;
@@ -73,31 +75,50 @@ export function isLocalCheck(command: string) {
 
 const READ_COMMAND = /^(?:pwd|ls|cat|head|tail|wc|stat|grep|rg|git (?:status|diff|log|show|ls-files|rev-parse|worktree list)|gh (?:pr (?:view|list|diff|checks)|issue view))(?: |$)/;
 const READ_FLAG = /^--(?:short|branch|porcelain|stat|cached|staged|check|name-only|name-status|numstat|no-ext-diff|no-color|oneline|max-count|abbrev-ref|show-toplevel|files|hidden|line-number|json|jq|comments|patch)(?:=|$)/;
-const PROJECT_CHECK = /^(?:npm (?:test|run (?:test|typecheck|check|lint|build))|(?:pnpm|yarn) (?:test|typecheck|check|lint|build)|tsc --noEmit|cargo (?:test|check)|go test \.\/\.\.\.)$/;
+const TEST_STAGES = new Set<FactoryStageId>(["implement", "rework", "test", "deliver"]);
+
+function quotedQuery(command: string) {
+  return /^(?:rg|grep)(?: -[niFw]+)* '(?!-)[\p{L}\p{N} _./:+,=-]+'(?: [\w./][\w./-]*)*$/u.test(command);
+}
 
 function stageCommand(stage: FactoryStageId, command: string): boolean {
-  if (/^sed -n '\d+(?:,\d+)?p' [\w./-]+$/.test(command)) return true;
-  if (stage === "review" && /^git commit -m '[^'\r\n]+'$/.test(command)) return true;
+  if (quotedQuery(command) || /^sed -n '\d+(?:,\d+)?p' [\w./][\w./-]*$/.test(command)) return true;
+  if (stage === "review" && /^git commit -m (['"])[\p{L}\p{N} _.,:()/#=+-]+\1$/u.test(command)) return true;
   if (!/^[\w./:@,+%= -]+$/.test(command)) return false;
   if (READ_COMMAND.test(command)) {
     return command.split(" ").every(arg => arg === "--" || !arg.startsWith("--") || READ_FLAG.test(arg));
   }
-  if (PROJECT_CHECK.test(command) ||
-      /^(?:node --test|python3 -m (?:pytest|unittest))(?: [\w./][\w./-]*)*$/.test(command)) return true;
   if (stage === "implement" || stage === "rework") {
-    return /^npm (?:ci|install)(?: --(?:ignore-scripts|offline|no-audit|no-fund))*$/.test(command);
+    return /^npm (?:ci|install)(?: --(?:ignore-scripts|offline|no-audit|no-fund))*$/.test(command) &&
+      command.split(" ").includes("--ignore-scripts");
   }
-  if (stage === "review") return /^(?:git (?:add|commit)|gh pr (?:edit|review))(?: |$)/.test(command);
-  return stage === "closing" && /^gh pr merge [1-9]\d*(?: --(?:squash|merge|rebase))?$/.test(command);
+  return stage === "review" && /^(?:git add |git commit -m [\w.:/-]+$|gh pr (?:edit|review) )/.test(command);
 }
 
-function stageTool(stage: FactoryStageId, cwd: string, op: Extract<Operation, { kind: "tool" }>) {
+export function matchesMerge(op: Operation, target: MergeTarget) {
+  const { repo, number, sha } = target;
+  if (op.kind === "command" && !op.cwd) {
+    const match = /^gh pr merge (\S+)(?: --repo ([\w./-]+))?(?: --(?:squash|merge|rebase))? --match-head-commit ([0-9a-f]{40})$/.exec(op.command);
+    if (!match || match[3] !== sha) return false;
+    if (match[2]) return match[1] === String(number) && (match[2] === "github.com/" + repo ||
+      (match[2] === repo && (!process.env.GH_HOST || process.env.GH_HOST === "github.com")));
+    return match[1] === "https://github.com/" + repo + "/pull/" + number;
+  }
+  if (op.kind !== "tool" || op.detailType || op.mcp?.server !== "github" || op.mcp.tool !== "merge_pull_request") return false;
+  const args = op.args;
+  const [owner, name] = repo.split("/");
+  return args.owner === owner && args.repo === name && args.sha === sha &&
+    ("pullNumber" in args) !== ("pull_number" in args) && (args.pullNumber ?? args.pull_number) === number &&
+    (args.merge_method === undefined || ["merge", "squash", "rebase"].some(value => value === args.merge_method)) &&
+    Object.keys(args).every(key => ["owner", "repo", "pullNumber", "pull_number", "merge_method", "sha"].includes(key));
+}
+
+function stageTool(stage: FactoryStageId, op: Extract<Operation, { kind: "tool" }>) {
   if (op.mcp) {
     if (op.mcp.server !== "github" || op.detailType) return false;
     if (/^(?:get_file_contents|get_pull_request|pull_request_read|list_pull_requests|list_commits|issue_read)$/.test(op.mcp.tool)) return true;
     if (stage === "review") return /^(?:create_pull_request|update_pull_request|create_pull_request_review)$/.test(op.mcp.tool);
-    return stage === "closing" && op.mcp.tool === "merge_pull_request" &&
-      Object.keys(op.args).every(key => ["owner", "repo", "pullNumber", "pull_number", "merge_method", "sha", "commit_title", "commit_message"].includes(key));
+    return false;
   }
   if (/^(?:view_file|read_file|view_file_outline|list_dir|grep_search|find_by_name|search_files)$/.test(op.toolName)) {
     if (/^(?:view_file|read_file|view_file_outline)$/.test(op.toolName) && !op.filePath) return false;
@@ -105,27 +126,41 @@ function stageTool(stage: FactoryStageId, cwd: string, op: Extract<Operation, { 
   }
   if (stage !== "implement" && stage !== "rework") return false;
   if (op.detailType && op.detailType !== "write" && op.detailType !== "edit") return false;
-  if (!/^(?:write_to_file|write_file|edit_file|replace_file_content|multi_replace_file_content)$/.test(op.toolName)) return false;
-  const targets = [op.filePath, op.oldPath, op.newPath].filter((path): path is string => !!path);
-  return targets.length > 0 && targets.every(path => {
-    const local = relative(cwd, resolve(cwd, path));
-    const parts = local.toLowerCase().split(sep);
-    return !!local && !isAbsolute(local) && parts[0] !== ".." && !parts.includes(".git");
-  });
+  if (/^(?:rename_file|move_file)$/.test(op.toolName)) return !!op.oldPath && !!op.newPath;
+  return /^(?:write_to_file|write_file|edit_file|replace_file_content|multi_replace_file_content)$/.test(op.toolName) &&
+    !!(op.filePath || (op.oldPath && op.newPath));
 }
 
-export function allowsFactoryOperation(checks: LocalChecks, op: Operation): boolean {
+export function factoryOperations(checks: LocalChecks, op: Operation): Operation[] | null {
   const stage = checks.stageId;
-  if (!stage || !Object.hasOwn(STAGE_POLICIES, stage)) return false;
+  if (!stage || !Object.hasOwn(STAGE_POLICIES, stage)) return null;
+  if (stage === "closing" && checks.approvedMerge && matchesMerge(op, checks.approvedMerge)) return [op];
   switch (op.kind) {
-    case "inspect": case "test": case "models": case "tabs": case "providers":
-      return true;
+    case "inspect": case "models": case "tabs": case "providers":
+      return [op];
+    case "test":
+      return TEST_STAGES.has(stage) && !(stage === "deliver" && op.command.endsWith(" build")) ? [op] : null;
     case "pr": case "push":
-      return stage === "review";
+      return stage === "review" ? [op] : null;
     case "tool":
-      return stageTool(stage, checks.cwd, op);
-    case "command":
-      return !op.cwd && op.command.split(/&&|\|/).every(part => stageCommand(stage, part.trim()));
+      return stageTool(stage, op) ? [op] : null;
+    case "command": {
+      if (op.cwd) return null;
+      const parts = op.command.split(/&&|\|/);
+      if (parts.length === 1) return stageCommand(stage, op.command) ? [op] : null;
+      if (parts.length > 12 || /[\r\n]/.test(op.command)) return null;
+      const operations: Operation[] = [];
+      for (const part of parts) {
+        const segment = operationFor({
+          id: "segment", provider: "antigravity", kind: "tool", name: "run_command",
+          input: { CommandLine: part.trim(), BypassSandbox: op.outsideSandbox },
+        }, checks.cwd);
+        if (!segment || (segment.kind !== "inspect" && segment.kind !== "test") ||
+            !factoryOperations(checks, segment)) return null;
+        operations.push(segment);
+      }
+      return operations;
+    }
   }
 }
 

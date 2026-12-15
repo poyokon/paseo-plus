@@ -141,14 +141,14 @@ export function operationFor(request: Permission, cwd: string): Operation | null
   if (command.startsWith("gh pr create ") && !otherDirectory) return pullRequest(command, outsideSandbox);
   if (/\b(?:git\s+(?:[^\n;&|]*\s+)?push|gh\s+(?:[^\n;&|]*\s+)?pr\s+create)\b/i.test(command)) return null;
   if (!otherDirectory && !/[\n\r]/.test(command)) {
-    if (/^(?:pwd|ls(?: -[alh]{1,3})?|(?:node|npm|git|tsc|rg|python3) --version|git (?:status(?: --short| -sb| --porcelain(?:=v1)?| -s)?|branch(?: --show-current| --list)?|rev-parse (?:HEAD|--show-toplevel|--abbrev-ref HEAD)|ls-files|show --stat HEAD|diff(?: --(?:stat|name-only|name-status|cached|staged|check|no-ext-diff|no-color|numstat)){0,4}|log --oneline(?: -[1-9]\d?| --max-count=[1-9]\d?)?))$/.test(command)) {
+    if (/^(?:pwd|ls(?: -[alh]{1,3})?|(?:node|npm|git|tsc|rg|python3) --version|git (?:status(?: --short --branch| --short| -sb| --porcelain(?:=v1)?| -s)?|branch(?: --show-current| --list)?|rev-parse (?:HEAD|--show-toplevel|--abbrev-ref HEAD)|ls-files|show --stat HEAD|diff(?: --(?:stat|name-only|name-status|cached|staged|check|no-ext-diff|no-color|numstat)){0,4}|log --oneline(?: -[1-9]\d?| --max-count=[1-9]\d?)?))$/.test(command)) {
       return { kind: "inspect", command, outsideSandbox };
     }
     const read = /^(?:ls(?: -[alh]{1,3})?|cat|wc -[lc]|(?:head|tail)(?: -n [1-9]\d?)?|rg(?: -n)? -F [\w.]+|git diff(?: --(?:stat|cached|check))? --) ([\w][\w./-]{0,199})$/.exec(command);
     if (read && localPath(read[1], command.startsWith("ls "))) {
       return { kind: "inspect", command, path: read[1], outsideSandbox };
     }
-    if (/^(?:npm (?:test|run (?:test|typecheck|check|lint))|node --test|(?:pnpm|yarn) (?:test|typecheck|check|lint)|tsc --noEmit|python3 -m (?:pytest|unittest)|go test \.\/\.\.\.|cargo (?:test|check))$/.test(command)) {
+    if (/^(?:npm (?:test|run (?:test|typecheck|check|lint|build))|node --test|(?:pnpm|yarn) (?:run )?(?:test|typecheck|check|lint|build)|tsc --noEmit|python3 -m (?:pytest|unittest)|go test \.\/\.\.\.|cargo (?:test|check))$/.test(command)) {
       return { kind: "test", command, outsideSandbox };
     }
     const test = /^(?:node --test|python3 -m pytest) ([\w][\w./-]{0,199})$/.exec(command);
@@ -184,6 +184,7 @@ function fileTargets(data: object, cwd: string): FileTargets | null {
       /^(?:path|filepath|targetfile|targetpath|targetfilepath|absolutepath|relativepath|filename|file)$/.test(name) ? "filePath" : null;
     if (!field) continue;
     if (typeof value !== "string" || !value.trim() || sensitive(value, false)) return null;
+    if (value.split(/[\\/]/).includes("..")) return null;
     const prior = targets[field];
     if (prior && resolve(cwd, prior) !== resolve(cwd, value)) return null;
     targets[field] = value;

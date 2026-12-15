@@ -1524,7 +1524,7 @@ test("history excludes echoed approvals and keeps recent human context within it
   run.acceptanceCriteria = ["重要验收"];
   const event = (event: string, detail: string) => ({ ...run.history[0], event, detail });
   run.history.push(event("waiting_gate", "失败：系统错误"), event("approve", "系统错误"),
-    event("reject_rework", "请保留原因"), event("supplement", "额外要求"));
+    { ...event("reject_rework", "请保留原因"), explicitNote: true }, event("supplement", "额外要求"));
   const prompt = stagePrompt(run, "message", "plan");
   assert.doesNotMatch(prompt, /系统错误/);
   assert.match(prompt, /Plan 模式，需人工授权/);
@@ -2252,4 +2252,106 @@ test("live and recovered rework authorization only includes explicit user feedba
     await f.engine.controlRun({ runId: run.id, action: "cancel" }, f.paseo);
     pending.resolve(proceed);
   }
+});
+
+test("approved merge evidence is identical on live dispatch and after restart", async t => {
+  const url = "https://github.com/example/demo/pull/7";
+  const sha = "a".repeat(40);
+  const reviewed = verdict("approved", { prUrl: url, reviewUrl: url + "#pullrequestreview-8", commitSha: sha });
+  const f = await fixture(t, [proceed, proceed, proceed, pass, ready, reviewed, deferred().promise]);
+  const { id: runId } = await f.engine.startRun({ ...input, reviewLocalChecks: true, reviewStageActions: true }, f.paseo);
+  for (const kind of ["release", "close"]) {
+    const gate = (await f.gate(kind)).pendingGate!;
+    await f.engine.resolveGate({ runId, gateId: gate.id, action: "approve" }, f.paseo);
+  }
+  const { agentId } = await waitUntil(() => f.calls[6]);
+  const expected = { repo: "example/demo", number: 7, sha, reviewId: "8" };
+  assert.deepEqual(localChecksFor(agentId)?.approvedMerge, expected);
+  assert.deepEqual((await f.engine.resolveWorkerContext(agentId, runId))?.approvedMerge, expected);
+  await f.engine.close();
+  const restarted = f.openEngine();
+  await restarted.controlRun({ runId, action: "resume" }, f.paseo);
+  assert.deepEqual((await restarted.resolveWorkerContext(agentId, runId))?.approvedMerge, expected);
+  await restarted.controlRun({ runId, action: "cancel" }, f.paseo);
+});
+
+test("legacy rework feedback survives reload and retry without granting authority from summaries", async t => {
+  for (const scenario of ["explicit", "fallback", "unknown"]) {
+    const f = await fixture(t, [deferred().promise]);
+    await f.engine.close();
+    const run = createFactoryRun({ ...input, id: "legacy", cwd: "repo", projectName: "proj", workspaceName: "test",
+      reviewLocalChecks: true, reviewStageActions: true }, "now");
+    const summary = "worker suggested publication";
+    const limit = "禁止安装依赖";
+    run.status = "paused";
+    run.currentStageId = "rework";
+    run.currentRole = "developer";
+    const event = (event: string, detail: string) => ({ ...run.history[0], event, detail, stageId: "release_gate" as const });
+    if (scenario !== "unknown") run.history.push(event("waiting_gate", "确认发布：" + summary));
+    run.history.push(event("reject_rework", scenario === "fallback" ? summary : limit));
+    await writeFile(f.path, JSON.stringify([run]));
+    const engine = f.openEngine();
+    await engine.controlRun({ runId: run.id, action: "retry_stage" }, f.paseo);
+    const { agentId, prompt } = await waitUntil(() => f.calls[0]);
+    const expected = scenario === "unknown" ? undefined : scenario === "explicit" ? input.requirement + "\n" + limit : input.requirement;
+    assert.equal(localChecksFor(agentId)?.requirement, expected);
+    assert.equal((await engine.resolveWorkerContext(agentId, run.id))?.requirement, expected);
+    if (scenario === "unknown") assert.match(prompt, /暂停自动授权/);
+    if (scenario === "explicit") assert.match(prompt, /禁止安装依赖/);
+    await engine.controlRun({ runId: run.id, action: "cancel" }, f.paseo);
+  }
+});
+
+test("re-sanitize frozen drafts and public additions after reload and require a new confirmation", async t => {
+  const engines: InstanceType<typeof FactoryOrchestrator>[] = [];
+  const path = await temporary(t, async () => {
+    for (const engine of engines) await engine.close();
+  });
+  const api = fakePaseo([proceed, deferred().promise]);
+  const sent: string[][] = [];
+  const open = () => {
+    const engine = new FactoryOrchestrator({
+      store: new FactoryStore(path), settings: async () => FactorySettingsSchema.parse({}),
+      notifications: { send: async () => ({ status: "sent" }) } as unknown as PluginNotifications,
+      execCommand: async (cmd, args) => {
+        if (cmd === "git") return { stdout: "https://github.com/org/app", stderr: "" };
+        if (args[1] === "create") {
+          sent.push(args);
+          return { stdout: "https://github.com/org/app/issues/15", stderr: "" };
+        }
+        return { stdout: '{"isPrivate":false}', stderr: "" };
+      },
+    });
+    engines.push(engine);
+    return engine;
+  };
+  const engine = open();
+  let latest: FactoryRun | undefined;
+  await engine.subscribe(undefined, async snapshot => { latest = snapshot.runs[0]; }, new AbortController().signal, api.paseo);
+  const { id: runId } = await engine.startRun(input, api.paseo);
+  const original = await waitUntil(() => latest?.pendingGate ? latest : undefined);
+  await engine.close();
+  const title = "Report Cookie: sid=OLD_ONLY";
+  const body = "Report\nAuthorization: Basic DRAFT_ONLY\n\nKeep this";
+  const gate = original.pendingGate!;
+  await writeFile(path, JSON.stringify([{ ...original, issueDraftTitle: title, issueDraftBody: body,
+    pendingGate: { ...gate, issueTarget: { ...gate.issueTarget, title, body } } }]));
+  const restarted = open();
+  const confirm = (gateId: string, publicNote?: string) => restarted.resolveGate({ runId, gateId, action: "approve", publicNote }, api.paseo);
+  const preview = async () => (await restarted.snapshot(undefined, api.paseo)).runs[0].pendingGate!;
+  await assert.rejects(confirm(gate.id), /重新确认/);
+  const refreshed = await preview();
+  assert.notEqual(refreshed.id, gate.id);
+  assert.doesNotMatch(JSON.stringify(refreshed), /OLD_ONLY|DRAFT_ONLY/);
+  await assert.rejects(confirm(gate.id), /失效/);
+  await assert.rejects(confirm(refreshed.id, "**Cookie**: sid=NOTE_ONLY"), /重新确认/);
+  const last = await preview();
+  assert.doesNotMatch(JSON.stringify(last), /NOTE_ONLY/);
+  assert.equal(sent.length, 0);
+  await confirm(last.id);
+  await waitUntil(() => api.calls[1]);
+  await restarted.controlRun({ runId, action: "cancel" }, api.paseo);
+  assert.equal(sent.length, 1);
+  assert.doesNotMatch(JSON.stringify(sent), /OLD_ONLY|DRAFT_ONLY|NOTE_ONLY/);
+  assert.match(sent[0].join(" "), /Keep this/);
 });

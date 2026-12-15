@@ -1,7 +1,8 @@
 import { execFile } from "node:child_process";
 import { lstat, readFile, realpath } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
+import type { MergeTarget } from "../factory/local-checks";
 import { featureBranch, sensitive, type Operation } from "./policy";
 
 const runFile = promisify(execFile);
@@ -80,12 +81,64 @@ export async function publicationTarget(operation: Operation, cwd: string, signa
   return { repo, branch, head, defaultRef, base, commits, cachedHead };
 }
 
+export async function verifyApprovedMerge(target: MergeTarget, signal: AbortSignal) {
+  const path = "repos/" + target.repo + "/pulls/" + target.number;
+  async function check(suffix: string, query: string, expected: string[]) {
+    const { stdout } = await runFile("gh", ["api", "--hostname", "github.com", path + suffix, "--jq", query], {
+      signal, timeout: 5000, maxBuffer: 4096,
+    });
+    if (stdout.trimEnd() !== expected.join("\t")) throw new Error("Unverified merge target");
+  }
+  await check("/reviews/" + target.reviewId, "[.pull_request_url,.state,.commit_id] | @tsv",
+    ["https://api.github.com/" + path, "APPROVED", target.sha]);
+  await check("", "[.url,.state,.head.sha] | @tsv", ["https://api.github.com/" + path, "open", target.sha]);
+}
+
+async function toolProof(op: Extract<Operation, { kind: "tool" }>, cwd: string, signal: AbortSignal) {
+  if (op.mcp?.server === "github" || !(op.filePath || op.oldPath || op.newPath)) return null;
+  const root = await realpath(cwd);
+  const rootInfo = await lstat(root);
+  if (!rootInfo.isDirectory()) throw new Error("Invalid workspace");
+  const entries = [];
+  for (const key of ["filePath", "oldPath", "newPath"] as const) {
+    const path = op[key];
+    if (!path) continue;
+    const base = isAbsolute(path) && path.startsWith(root + sep) ? root : cwd;
+    const local = relative(base, resolve(base, path));
+    const parts = local.split(sep);
+    if (!local || isAbsolute(local) || parts[0] === ".." ||
+        parts.some(part => part.toLowerCase() === ".git") || path.split(/[\\/]/).includes("..")) {
+      throw new Error("Invalid local target");
+    }
+    const create = key === "newPath" || (key === "filePath" &&
+      (op.detailType === "write" || /^(?:write_to_file|write_file)$/.test(op.toolName)));
+    let current = root;
+    for (const [index, part] of parts.entries()) {
+      signal.throwIfAborted();
+      current = join(current, part);
+      const info = await lstat(current).catch(error => {
+        if (create && error.code === "ENOENT") return null;
+        throw error;
+      });
+      if (!info) break;
+      const directory = index < parts.length - 1 || op.toolName === "list_dir";
+      if (info.isSymbolicLink() || await realpath(current) !== current ||
+          (directory ? !info.isDirectory() : !info.isFile() || info.nlink !== 1)) {
+        throw new Error("Indirect local target");
+      }
+      entries.push({ key, index, device: info.dev, inode: info.ino, modified: info.ctimeMs, size: info.size });
+    }
+  }
+  return { root, device: rootInfo.dev, inode: rootInfo.ino, entries };
+}
+
 export async function localProof(operation: Operation, cwd: string, signal: AbortSignal) {
+  if (operation.kind === "tool") return toolProof(operation, cwd, signal);
   if (operation.kind !== "inspect" && operation.kind !== "test") return null;
   if (operation.command.startsWith("git ") && operation.command !== "git --version" && !await verifiedGit(cwd, signal)) {
     throw new Error("Unverified repository root");
   }
-  const script = /^(?:npm|pnpm|yarn) (?:run )?(test|check|typecheck|lint)$/.exec(operation.command)?.[1];
+  const script = /^(?:npm|pnpm|yarn) (?:run )?(test|check|typecheck|lint|build)$/.exec(operation.command)?.[1];
   const path = script ? "package.json" : operation.path;
   if (!path) return null;
   let current = await realpath(cwd);

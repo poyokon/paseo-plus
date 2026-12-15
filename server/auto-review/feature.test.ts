@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { access, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import type { PluginHookContext, PluginHookEvents, PluginServerContext } from "@getpaseo/plugin/server";
+import type { LocalChecks } from "../factory/local-checks";
 import type { ReviewRecord } from "../../shared/auto-review";
 import type { Evidence, Reviewer } from "./reviewer";
 import type { Permission } from "./policy";
@@ -1317,6 +1318,7 @@ test("non-shell targets are checked across detail and input before review", asyn
   }
   assert.equal(f.reviews.length, 0);
   assert.equal(f.responses.length, 0);
+  await writeFile(join(project, "notes.txt"), "example");
   for (const req of [read("notes.txt"),
     fileRequest("write_to_file", { TargetFile: "./notes.txt" }, { type: "write", filePath: join(project, "notes.txt"), content: "example" }),
     fileRequest("view_file", {}, { type: "read", path: "notes.txt" }),
@@ -1396,10 +1398,10 @@ test("factory stage boundaries precede even a permissive medium-risk reviewer", 
       }
       await check(edit, stageId === "implement" || stageId === "rework");
       await check(command("git status"), true);
-      await check(fileRequest("view_file", {}, { type: "read", filePath: "../sdk/index.d.ts" }), true);
+      await check(fileRequest("view_file", {}, { type: "read", filePath: "../sdk/index.d.ts" }), false);
       await check(command("sed -n '1,20p' ../sdk/index.d.ts"), true);
       if (stageId === "closing") {
-        await check(command("gh pr merge 42 --squash"), true);
+        await check(command("gh pr merge 42 --squash"), false);
         assert.match(f.reviews.at(-1)!.instruction, /严禁在当前会话中删除/);
         assert.match(f.reviews.at(-1)!.instruction, cleanupWorktreeOnClose ? /由编排器在落盘后执行/ : /保留工作树和分支/);
       }
@@ -1411,5 +1413,142 @@ test("factory stage boundaries precede even a permissive medium-risk reviewer", 
       remove();
       await f.dispose();
     }
+  }
+});
+
+async function stageRequest(stageId: LocalChecks["stageId"], request: Permission, options: {
+  cwd?: string; during?: () => Promise<void>; approvedMerge?: LocalChecks["approvedMerge"];
+} = {}) {
+  const cwd = options.cwd ?? project;
+  const f = fixture(async () => {
+    await options.during?.();
+    return { decision: "allow", authorization: "necessary", risk: "medium" };
+  }, 5000, cwd);
+  f.event.agent = { ...f.event.agent, background: true };
+  f.snapshot.background = true;
+  f.snapshot.labels = { "paseo-plus.factory-run": "run", "paseo-plus.factory-role": "tester" };
+  const remove = registerLocalChecks("agent", {
+    cwd, workspaceId: "ws", runId: "run", requirement: "添加筛选", stageId, role: "tester",
+    messageId: f.user.clientMessageId, prompt: f.user.text, current: () => true, approvedMerge: options.approvedMerge,
+  });
+  try {
+    f.setRequest(request);
+    await f.start();
+    return [f.reviews.length, f.responses.length];
+  } finally {
+    remove();
+    await f.dispose();
+  }
+}
+
+test("closing pins both merge transports to the reviewed PR and rechecks live evidence", async () => {
+  const sha = "a".repeat(40);
+  const approvedMerge = { repo: "example/demo", number: 7, sha, reviewId: "8" };
+  const url = "https://github.com/example/demo/pull/7";
+  const cli = "gh pr merge " + url + " --squash --match-head-commit " + sha;
+  const mcp = (other: Record<string, unknown> = {}): Permission => {
+    const args = { owner: "example", repo: "demo", pullNumber: 7, sha, ...other };
+    return { ...command(""), name: "call_mcp_tool",
+      input: { ServerName: "github", ToolName: "merge_pull_request", Arguments: args },
+      detail: { type: "unknown", input: args, output: null } };
+  };
+  const fake = join(gitBin, "gh");
+  const install = async (head = sha, reviewed = sha) => writeFile(fake, [
+    "#!/bin/sh", 'test "$1" = api || exit 3', 'case "$4" in',
+    "repos/example/demo/pulls/7/reviews/8) printf 'https://api.github.com/repos/example/demo/pulls/7\\tAPPROVED\\t" + reviewed + "\\n' ;;",
+    "repos/example/demo/pulls/7) printf 'https://api.github.com/repos/example/demo/pulls/7\\topen\\t" + head + "\\n' ;;",
+    "*) exit 4 ;;", "esac",
+  ].join("\n"), { mode: 0o700 });
+  const other = "b".repeat(40);
+  try {
+    await install();
+    for (const req of [command(cli.replace("/7 ", "/8 ")), command(cli.replace("demo", "other")),
+      command(cli.replace(sha, other)), command(cli.replace(url, "7 --repo example/other")), command("gh pr merge " + url), command(cli + " --delete-branch"),
+      mcp({ owner: "other" }), mcp({ repo: "other" }), mcp({ pullNumber: 8 }), mcp({ sha: other }),
+      mcp({ sha: "" }), mcp({ pull_number: 7 }), mcp({ delete_branch: true })]) {
+      assert.deepEqual(await stageRequest("closing", req, { approvedMerge }), [0, 0]);
+    }
+    for (const req of [command(cli), command(cli.replace(url, "7 --repo github.com/example/demo")), mcp()]) {
+      await install();
+      assert.deepEqual(await stageRequest("closing", req), [0, 0]);
+      assert.deepEqual(await stageRequest("closing", req, { approvedMerge }), [1, 1]);
+      assert.deepEqual(await stageRequest("closing", req, { approvedMerge, during: () => install(other) }), [1, 0]);
+      assert.deepEqual(await stageRequest("closing", req, { approvedMerge }), [0, 0]);
+      await install(sha, other);
+      assert.deepEqual(await stageRequest("closing", req, { approvedMerge }), [0, 0]);
+    }
+  } finally {
+    await rm(fake, { force: true });
+  }
+});
+
+test("project checks reuse script and lifecycle proof for every segment before and after review", async () => {
+  const manifest = join(project, "package.json");
+  const original = await readFile(manifest);
+  const setScripts = (scripts: Record<string, string>) => writeFile(manifest, JSON.stringify({ scripts }));
+  try {
+    for (const scripts of [
+      { test: "node --test", pretest: "other" }, { test: "node --test", posttest: "other" },
+      { test: "unknown" }, { build: "unknown" }, {},
+    ] as Record<string, string>[]) {
+      await setScripts(scripts);
+      for (const script of ["npm test", "pnpm test", "yarn test", "npm run build"]) {
+        for (const cmd of [script, "git status && " + script, script + " | cat"]) {
+          assert.deepEqual(await stageRequest("test", command(cmd)), [0, 0], cmd);
+        }
+      }
+    }
+    await setScripts({ test: "node --test" });
+    const compound = command("git status && npm test");
+    assert.deepEqual(await stageRequest("test", compound), [1, 1]);
+    assert.deepEqual(await stageRequest("test", compound, {
+      during: () => setScripts({ test: "node --test", posttest: "other" }),
+    }), [1, 0]);
+  } finally {
+    await writeFile(manifest, original);
+  }
+});
+
+test("intake and design reject all project executions while literal queries and review messages work", async () => {
+  for (const stage of ["intake", "design"] as const) {
+    for (const cmd of ["npm test", "npm run build", "pnpm run check", "yarn test", "git status && npm test",
+      "git status && node --test server/factory/state-machine.test.ts", "node --test server/factory/state-machine.test.ts",
+      "python3 -m pytest", "cargo check", "tsc --noEmit"]) {
+      assert.deepEqual(await stageRequest(stage, command(cmd)), [0, 0], cmd);
+    }
+    assert.deepEqual(await stageRequest(stage, command("rg -n 'normal query' src")), [1, 1]);
+  }
+  for (const cmd of ["git commit -m 'fix: update search'", 'git commit -m "fix: update search"']) {
+    assert.deepEqual(await stageRequest("review", command(cmd)), [1, 1]);
+  }
+  for (const cmd of ["rg 'word' src; npm test", 'git commit -m "$HOME"', 'git commit -m "$(pwd)"',
+    "rg '--pre' src", "git commit -m 'ok' && gh pr merge 42"]) {
+    assert.deepEqual(await stageRequest("review", command(cmd)), [0, 0], cmd);
+  }
+});
+
+test("implement and rework verify existing ancestors and both rename paths again at response", async t => {
+  const outside = await temp(t);
+  const write = (filePath: string) => fileRequest("write_to_file", {}, { type: "write", filePath });
+  const edit = (filePath: string) => fileRequest("edit_file", {}, { type: "edit", filePath });
+  const move = (oldPath: string, newPath: string) => fileRequest("rename_file", {}, { type: "edit", oldPath, newPath });
+  for (const stage of ["implement", "rework"] as const) {
+    const cwd = await temp(t);
+    await mkdir(join(cwd, "src"));
+    await writeFile(join(cwd, "src", "a.ts"), "example");
+    await symlink(outside, join(cwd, "link"));
+    await symlink(join(cwd, "src", "a.ts"), join(cwd, "file.ts"));
+    for (const req of [write("src/new/entry.ts"), edit("src/a.ts"), move("src/a.ts", "src/b.ts")]) {
+      assert.deepEqual(await stageRequest(stage, req, { cwd }), [1, 1]);
+    }
+    for (const req of [write("link/new.ts"), edit("file.ts"), edit("link/a.ts"), move("file.ts", "src/b.ts"),
+      move("src/a.ts", "link/b.ts"), write("link/../a.ts"), write(join(outside, "file.ts")),
+      fileRequest("view_file", {}, { type: "read", filePath: "file.ts" })]) {
+      assert.deepEqual(await stageRequest(stage, req, { cwd }), [0, 0]);
+    }
+    assert.deepEqual(await stageRequest(stage, write("src/new.ts"), { cwd, during: async () => {
+      await rename(join(cwd, "src"), join(cwd, "old"));
+      await symlink(outside, join(cwd, "src"));
+    } }), [1, 0]);
   }
 });

@@ -72,11 +72,49 @@ const LOCAL_PATH_PATTERN = /(?:\/(?:Users|Volumes|home)\/[^\s"'`<>)\]]+|[A-Za-z]
 const PRIVATE_IP_PATTERN = /\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})\b/g;
 const ATTRIBUTION_LINE_PATTERN = /^\s*(?:Created by Paseo Software Factory\b.*|Co-Authored-By:\s*.*|Generated (?:by|with)\s+(?:AI|Claude|Codex|Gemini|Antigravity|Paseo)\b.*)$/gim;
 
-const CREDENTIAL_HEADER = /\b((?:set-)?cookie|(?:proxy-)?authorization|(?:x-)?(?:api-key|auth-token|access-token|csrf-token|session-token)|private-token|x-amz-security-token)["']?[ \t]*:[^\r\n]*/gi;
+const CREDENTIAL_HEADER = /\b_*((?:set-)?cookie|(?:proxy-)?authorization|(?:x-)?(?:api-key|auth-token|access-token|csrf-token|session-token)|private-token|x-amz-security-token)["'`*_~ \t]*[:：][*_~ \t]*/i;
+
+function redactHeaders(text: string) {
+  const lines = text.replace(/\r\n?/g, "\n")
+    .replace(/("[\w-]+")[ \t]*\n[ \t]*:/g, (match, key) => CREDENTIAL_HEADER.test(key + ":") ? key + ":" : match)
+    .split("\n");
+  const result: string[] = [];
+  const uncertain = () => { throw new Error("无法确认认证信息边界，已停止建单，请人工核对草稿"); };
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const header = CREDENTIAL_HEADER.exec(line);
+    if (!header) {
+      result.push(line);
+      continue;
+    }
+    const prefix = line.slice(0, header.index).replace(/["'`*_~]+$/, "");
+    result.push(prefix + "[REDACTED HEADER]");
+    let value = line.slice(header.index + header[0].length).trim();
+    if (!value && i + 1 < lines.length) {
+      value = lines[++i].replace(/^\s*(?:>\s*)*/, "").trim();
+      if (!value) uncertain();
+    }
+    if (value !== "[REDACTED]" && (/^(?:\{|\[|[|>]|`{3})/.test(value) ||
+        /^"(?:[^"\\]|\\.)*$/.test(value) || /^'(?:[^'\\]|\\.)*$/.test(value) ||
+        CREDENTIAL_HEADER.test(value))) uncertain();
+    if (/^(?:Basic|Bearer|Token|Digest|Negotiate)$/i.test(value)) {
+      if (!lines[i + 1]?.trim()) uncertain();
+      i++;
+    }
+    while (i + 1 < lines.length) {
+      const next = lines[i + 1].replace(/^(?:[ \t]*> ?)+/, "");
+      if (!next.trim() || CREDENTIAL_HEADER.test(next) || /^\s*(?:[}\]]|#{1,6} |`{3}|~{3})/.test(next)) break;
+      if (/^\s*"[^"]+"\s*:/.test(next)) break;
+      if (!/^[ \t]/.test(next) && !(/cookie/i.test(header[1]) && /^;?\s*[-\w.]+\s*=/.test(next))) break;
+      i++;
+    }
+  }
+  return result.join("\n");
+}
 
 export function sanitizePublicIssueText(text: string): string {
-  return redactSecrets(text)
-    .replace(CREDENTIAL_HEADER, "$1: [REDACTED]")
+  return redactSecrets(redactHeaders(text))
+    .replace(/\[REDACTED\]\]+/g, "[REDACTED]")
     .replace(ATTRIBUTION_LINE_PATTERN, "")
     .replace(LOCAL_PATH_PATTERN, "[local-path]")
     .replace(PRIVATE_IP_PATTERN, "[private-ip]")
@@ -281,6 +319,9 @@ export async function createRemoteIssue(
   body: string,
   runCommand: IssueCommandRunner = defaultRunner,
 ): Promise<CreatedIssue> {
+  if (!title.trim() || !body.trim() || title !== sanitizePublicIssueText(title) || body !== sanitizePublicIssueText(body)) {
+    throw new Error("建单内容需重新脱敏并确认");
+  }
   const command = target.platform === "github" ? "gh" : "gt";
   const args = target.platform === "github"
     ? ["issue", "create", "--title", title, "--body", body]

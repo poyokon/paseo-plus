@@ -1,4 +1,4 @@
-import { pendingReviewFor, registerLocalChecks, type LocalChecks } from "./local-checks";
+import { pendingReviewFor, registerLocalChecks, type LocalChecks, type MergeTarget } from "./local-checks";
 import { randomUUID } from "node:crypto";
 import type { PluginNotifications } from "@getpaseo/plugin/server";
 import {
@@ -11,7 +11,7 @@ import {
   buildAgentConfigFromProfile, profileInfo, readProfiles, resolveRoleBindings, type PaseoApi,
 } from "./profiles";
 import {
-  createRemoteIssue, detectIssueTarget, ensureClosesClause, formatIssueDraft, resolveExistingIssue,
+  createRemoteIssue, detectIssueTarget, ensureClosesClause, formatIssueDraft, resolveExistingIssue, sanitizePublicIssueText,
   type DetectedIssueTarget, type IssueCommandRunner, type IssueDraftInput,
 } from "./issue";
 import {
@@ -181,14 +181,43 @@ async function waitForPermissionCleared(
 }
 
 function canReviewChecks(run: FactoryRun) {
-  return run.reviewLocalChecks && run.gatePolicy === "strict-gates" && isAutomatic(run.currentStageId) &&
+  return run.reviewLocalChecks && reviewRequirement(run) !== null && run.gatePolicy === "strict-gates" && isAutomatic(run.currentStageId) &&
     (run.reviewStageActions || ["implement", "test", "rework"].includes(run.currentStageId));
 }
 
 function reviewRequirement(run: FactoryRun) {
-  const feedback = run.history.filter(item => item.event === "supplement" ||
-    ((item.event === "approve" || item.event === "reject_rework") && item.explicitNote));
-  return [run.requirement, ...feedback.map(item => item.detail)].join("\n");
+  const messages = [run.requirement];
+  let gate: { stage: string; summary: string } | undefined;
+  for (const { event, detail, stageId, explicitNote } of run.history) {
+    if (event === "waiting_gate") {
+      const split = detail.indexOf("：");
+      gate = split > 0 ? { stage: stageId, summary: detail.slice(split + 1) } : undefined;
+    } else if (event === "supplement") {
+      messages.push(detail);
+    } else if (event === "reject_rework" || event === "approve") {
+      if (explicitNote) messages.push(detail);
+      if (event === "reject_rework" && explicitNote === undefined) {
+        if (!gate || gate.stage !== stageId || !detail.trim()) return null;
+        if (gate.summary !== detail) messages.push(detail);
+      }
+      gate = undefined;
+    } else {
+      gate = undefined;
+    }
+  }
+  return messages.join("\n");
+}
+
+function approvedMerge(run: FactoryRun): MergeTarget | undefined {
+  if (run.currentStageId !== "closing" || run.stages.find(s => s.id === "close_gate")?.status !== "passed") return;
+  const review = run.stages.find(s => s.id === "review" && s.status === "passed")?.artifacts;
+  if (!review || review.prUrl !== run.prUrl || review.reviewUrl !== run.reviewUrl) return;
+  const pr = /^https:\/\/github\.com\/([a-zA-Z0-9_-]+\/[a-zA-Z0-9_][\w.-]*)\/pull\/([1-9]\d*)$/.exec(run.prUrl ?? "");
+  const id = run.reviewUrl?.split("#pullrequestreview-");
+  const sha = review.commitSha;
+  if (!pr || !Number.isSafeInteger(Number(pr[2])) || !sha || !/^[a-f0-9]{40}$/.test(sha) ||
+      id?.length !== 2 || id[0] !== run.prUrl || !/^[1-9]\d*$/.test(id[1])) return;
+  return { repo: pr[1], number: Number(pr[2]), sha, reviewId: id[1] };
 }
 
 function promptHistory(run: FactoryRun) {
@@ -255,7 +284,7 @@ export function stagePrompt(run: FactoryRun, messageId: string, mode?: string | 
     rework: "根据上轮问题和打回意见修复，逐项验证。",
     deliver: "复核全部产物、测试结果和残留风险，准备交付报告及 PR 草稿。" + closesClause,
     review: "发布门禁已批准。先核验已有 PR 是否开放及最新 HEAD。已合并或关闭立即停止，返回 blocked 并填写 reviewState 为 merged 或 closed。仅在确认可继续后核实分支和改动范围，按项目规则提交、推送并创建或更新 PR，独立评审并回读结果。禁止合并或清理。" + closesClause,
-    closing: "合并门禁已批准。核对 PR、评审和检查结果及最新提交，执行 PR 合并并回读核验。" +
+    closing: "合并门禁已批准。核对 PR、评审和检查结果及最新提交，执行 PR 合并并回读核验。自动审核仅接受获批的完整 GitHub PR URL 和 --match-head-commit 指定的已审完整 SHA，或同目标且带 sha 的 GitHub MCP 合并请求。" +
       (run.issueNumber ? `合并后核验关联 Issue #${run.issueNumber} 已自动关闭。` : "") +
       "cleanupWorktreeOnClose=" + run.cleanupWorktreeOnClose + "。" +
       (run.cleanupWorktreeOnClose
@@ -269,7 +298,7 @@ export function stagePrompt(run: FactoryRun, messageId: string, mode?: string | 
     acceptanceCriteria: run.acceptanceCriteria, designNotes: run.designNotes,
     ...(id === "review" || id === "closing" ? { deliveryReport: run.deliveryReport } : {}),
     ...(id === "review" ? { prTitle: run.prTitle, prBody: run.prBody } : {}),
-    prUrl: run.prUrl, reviewUrl: run.reviewUrl, reworkCount: run.reworkCount,
+    prUrl: run.prUrl, reviewUrl: run.reviewUrl, approvedMerge: approvedMerge(run), reworkCount: run.reworkCount,
     stages: run.stages.filter(stage => (stage.findings.length && (stage.id === id || stage.status === "rework")) ||
       (["test", "rework", "deliver", "review", "closing"].includes(id) && stage.finishedAt &&
        ["implement", "rework", "test", "review"].includes(stage.id)))
@@ -289,6 +318,7 @@ export function stagePrompt(run: FactoryRun, messageId: string, mode?: string | 
       ? "已启用按阶段审核，遵守当前模式、人工门禁与用户限制，禁止自行切换模式。"
       : "本地检查按项目需要单条执行，优先选用：" + FACTORY_LOCAL_CHECKS.join("、") + "。不要串联命令。测试会执行项目代码。仅 Gemini Auto 可自动审核。" +
       (mode === "plan" ? "当前为 Plan 模式，需人工授权，禁止切换模式。" : "")] : []),
+    ...(run.reviewLocalChecks && reviewRequirement(run) === null ? ["旧打回意见来源不明，暂停自动授权，操作需人工确认。"] : []),
     tasks[id],
     formatVerdictInstruction(id),
   ].join("\n");
@@ -517,7 +547,7 @@ export class FactoryOrchestrator {
     if (!current()) return;
     return {
       workspaceId: run.workspaceId, cwd: run.cwd, messageId: stage.clientMessageId, prompt: "",
-      runId: run.id, requirement: reviewRequirement(run), stageId: stage.id, role: run.currentRole,
+      runId: run.id, requirement: reviewRequirement(run)!, approvedMerge: approvedMerge(run), stageId: stage.id, role: run.currentRole,
       cleanupWorktreeOnClose: run.cleanupWorktreeOnClose, current,
     };
   }
@@ -733,17 +763,23 @@ export class FactoryOrchestrator {
           body: run.issueDraftBody,
           summary: run.stages.find(item => item.id === "intake")?.summary,
         });
-        const title = run.issueDraftTitle ?? fallback.title;
-        const baseBody = run.issueDraftBody ?? fallback.body;
-        if (!target || !frozen || target.host !== frozen.host || target.slug !== frozen.slug ||
+        const rawTitle = run.issueDraftTitle ?? fallback.title;
+        const rawBody = run.issueDraftBody ?? fallback.body;
+        const title = sanitizePublicIssueText(rawTitle);
+        const baseBody = sanitizePublicIssueText(rawBody);
+        const extra = input.publicNote?.trim();
+        const rawFinal = extra ? [baseBody, "## 补充说明", extra].join("\n\n") : baseBody;
+        const cleaned = sanitizePublicIssueText(rawFinal);
+        const addition = cleaned.slice(baseBody.length);
+        const body = addition && baseBody.endsWith(addition) ? baseBody : cleaned;
+        const changed = title !== rawTitle || baseBody !== rawBody || (body !== baseBody && cleaned !== rawFinal);
+        if (changed || !target || !frozen || target.host !== frozen.host || target.slug !== frozen.slug ||
             target.platform !== frozen.issuePlatform || target.visibility !== frozen.repoVisibility ||
             title !== frozen.title || baseBody !== frozen.body) {
-          const request = target ? issueRequest(target, { title, body: baseBody }) : null;
+          const request = target ? issueRequest(target, { title, body: changed ? body : baseBody }) : null;
           await this.commit(refreshIssueConfirmation(run, request, now()));
           throw new Error("建单目标或草稿已变化，未创建 Issue，请核对新门禁并重新确认");
         }
-        const extra = input.publicNote?.trim();
-        const body = extra ? [baseBody, "## 补充说明", extra].join("\n\n") : baseBody;
         const created = await createRemoteIssue(run.cwd, target, title, body, this.options.execCommand);
         run = bindRunIssue(run, { ...created, created: true }, now());
       }
@@ -1016,7 +1052,7 @@ export class FactoryOrchestrator {
           const supplements = boundRun.history.filter(entry => entry.event === "supplement").length;
           unregister = registerLocalChecks(agentId, {
             workspaceId: run.workspaceId, cwd: run.cwd, messageId: clientMessageId, prompt,
-            requirement: reviewRequirement(boundRun),
+            requirement: reviewRequirement(boundRun)!, approvedMerge: approvedMerge(boundRun),
             ...(boundRun.reviewStageActions && { runId: id, stageId: stage, role, cleanupWorktreeOnClose: run.cleanupWorktreeOnClose }),
             current: () => current() && this.requireRun(id).activeAgentId === agentId &&
               this.requireRun(id).history.filter(entry => entry.event === "supplement").length === supplements,

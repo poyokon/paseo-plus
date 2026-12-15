@@ -153,7 +153,8 @@ export function extractGateChoices(text: string): ParsedGateContent {
   let fence = "";
   let start = 0;
   for (let i = 0; i <= lines.length; i++) {
-    const marker = /^\s*(`{3,}|~{3,})(.*)$/.exec(lines[i] ?? "");
+    const line = (lines[i] ?? "").trimStart().replace(/^(?:(?:>|(?:[-+*]|\d+[.)])(?=\s))\s*)+/, "");
+    const marker = /^(`{3,}|~{3,})(.*)$/.exec(line);
     if (fence) {
       if (marker?.[1].startsWith(fence) && !marker[2].trim()) {
         fence = "";

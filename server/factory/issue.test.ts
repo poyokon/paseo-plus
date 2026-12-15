@@ -174,3 +174,40 @@ test("public issue fields redact complete authentication headers including multi
   }
   assert.equal(sanitizePublicIssueText("Check Cookie parsing and Authorization handling"), "Check Cookie parsing and Authorization handling");
 });
+
+test("credential headers span Markdown, quoted text, split JSON values and folded cookies", () => {
+  const run = createFactoryRun({
+    id: "split", workspaceId: "w", projectName: "app", workspaceName: "demo", cwd: "repo", requirement: "检查记录",
+  }, "now");
+  for (const text of [
+    '"Authorization"\n :\n  "Basic DEMO_ONLY",', "__Authorization__: Basic DEMO_ONLY",
+    '"Authorization":\n  "Basic DEMO_ONLY",', "**Authorization**: Basic DEMO_ONLY",
+    "> **Authorization:** Bearer DEMO_ONLY", "`Authorization`: Token DEMO_ONLY",
+    "Cookie: sid=DEMO_ONLY;\n  user=MORE_DATA;\nother=MORE_DATA", "> Cookie:\n> sid=DEMO_ONLY;\n>  second=MORE_DATA",
+    "Authorization: Basic\nDEMO_ONLY", 'Set-Cookie: sid=DEMO_ONLY;\n  Secure; Extra=MORE_DATA',
+  ]) {
+    const draft = formatIssueDraft(run, { body: "## Trace\n" + text + "\n\nKeep this paragraph." });
+    assert.doesNotMatch(draft.body, /DEMO_ONLY|MORE_DATA/);
+    assert.match(draft.body, /Keep this paragraph/);
+    assert.equal(sanitizePublicIssueText(draft.body), draft.body);
+  }
+});
+
+test("ambiguous header values halt draft generation", () => {
+  for (const value of ['"Authorization":\n [\n "Basic TEST"\n ]', 'Cookie: "unfinished', "Authorization:\n\nopaque"]) {
+    assert.throws(() => sanitizePublicIssueText(value), /停止建单/);
+  }
+});
+
+test("final issue command refuses ambiguous or unsanitized data without calling the runner", async () => {
+  const target = { host: "github.com", owner: "example", repo: "demo", slug: "example/demo",
+    platform: "github" as const, visibility: "public" as const };
+  let sends = 0;
+  for (const [title, body] of [["Cookie: value", "Details"], ["Trace", "Authorization:\n[\n\"Basic DEMO\"\n]"]]) {
+    await assert.rejects(createRemoteIssue("repo", target, title, body, async () => {
+      sends++;
+      return { stdout: "", stderr: "" };
+    }), /脱敏|停止建单/);
+  }
+  assert.equal(sends, 0);
+});

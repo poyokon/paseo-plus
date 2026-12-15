@@ -1,5 +1,5 @@
 import {
-  allowsFactoryOperation, isLocalCheck, formatFactoryStagePolicy, localChecksFor, resolveFactoryWorker, trackPendingReview, type LocalChecks,
+  factoryOperations, matchesMerge, isLocalCheck, formatFactoryStagePolicy, localChecksFor, resolveFactoryWorker, trackPendingReview, type LocalChecks,
 } from "../factory/local-checks";
 import { isDeepStrictEqual } from "node:util";
 import type { PluginHookContext, PluginHookEvents, PluginServerContext } from "@getpaseo/plugin/server";
@@ -7,7 +7,7 @@ import { autoReviewSettings, readReviews, type ReviewRecord } from "../../shared
 import { withAbort } from "../next-prompt/predictor";
 import { collectContext, continuation, injection } from "./context";
 import { authorizedShape, explicitProhibition, restriction, onceActions, operationFor, sensitive, type Operation } from "./policy";
-import { localProof, publicationTarget } from "./repository";
+import { localProof, publicationTarget, verifyApprovedMerge } from "./repository";
 import { assessment, verdict, type Reviewer } from "./reviewer";
 import { guardianBackend } from "./guardian";
 
@@ -257,7 +257,6 @@ export function registerAutoReview(
         if (!checks.stageId && (restriction(instruction) ||
             (operation.kind !== "inspect" && operation.kind !== "test") || operation.outsideSandbox ||
             !isLocalCheck(operation.command) || localChecksFor(agent.id) !== checks)) return;
-        if (checks.stageId && !allowsFactoryOperation(checks, operation)) return;
       } else if ((publishing || ["models", "providers", "tabs"].includes(operation.kind)) &&
           !authorizedShape(instruction, operation)) return;
       if (!checks && operation.kind === "inspect" &&
@@ -267,6 +266,11 @@ export function registerAutoReview(
       if (!checks && continuation.test(instruction) &&
           (operation.kind !== "inspect" || !context.messages.slice(0, -1).some(item =>
             /检查|查看|核对|分析|排查|审查|\b(?:inspect|check|review|investigate|show)\b/i.test(item.text)))) return;
+      const operations = () => checks?.stageId ? factoryOperations(checks, operation) : [operation];
+      const segments = operations();
+      if (!segments) return;
+      const merge = checks?.stageId === "closing" && checks.approvedMerge && matchesMerge(operation, checks.approvedMerge)
+        ? structuredClone(checks.approvedMerge) : undefined;
       const prohibited = explicitProhibition(instruction, operation);
       record.reason = "target";
       const workspaceId = agent.workspaceId;
@@ -275,7 +279,15 @@ export function registerAutoReview(
       if (publishing && (!target || (!checks && !authorizedShape(instruction, operation, target.defaultRef)))) return;
       if (target && context.tools.some(({ scope, check, value }) => scope === "workspace" &&
         ((check === "branch" && value !== target.branch) || (check === "revision" && value !== target.head)))) return;
-      const proof = await withAbort(localProof(operation, agent.cwd, signal), signal);
+      const verifyMerge = async () => {
+        if (!merge) return;
+        if (!isDeepStrictEqual(merge, checks?.approvedMerge)) throw new Error("Merge target changed");
+        await verifyApprovedMerge(merge, signal);
+      };
+      const collectProofs = () => Promise.all(segments.map(segment => localProof(segment, agent.cwd, signal)));
+      await withAbort(verifyMerge(), signal);
+      const proofs = await withAbort(collectProofs(), signal);
+      const proof = proofs.find(value => value !== null);
       const evidence = {
         instruction: checks?.stageId ? formatFactoryStagePolicy(checks) :
           checks && "command" in operation ? instruction + "\n用户在工厂中仅授权本地检查单条命令 " + operation.command : instruction,
@@ -283,7 +295,7 @@ export function registerAutoReview(
         ...(context.hasImages && { hasImages: true }),
         ...(context.messages.length > 1 && { priorInstructions: context.messages.slice(0, -1).map((m) => m.text) }),
         ...(context.tools.length && { untrustedChecks: context.tools }),
-        ...(proof && { local: { directory: proof.directory, size: proof.size } }),
+        ...(proof && "directory" in proof && { local: { directory: proof.directory, size: proof.size } }),
       };
       signal.throwIfAborted();
       record.reason = "error";
@@ -303,16 +315,18 @@ export function registerAutoReview(
       if (decision === "manual" || (!nativeDenial && (decision === "deny") !== prohibited)) return;
       record.reason = "changed";
       if (target && !isDeepStrictEqual(target, await withAbort(publicationTarget(operation, agent.cwd, signal), signal).catch(() => null))) return;
-      if (!isDeepStrictEqual(proof, await withAbort(localProof(operation, agent.cwd, signal), signal))) return;
       if (!await trustedWorkspace(paseo, workspaceId, agent.cwd, signal)) return;
       const latestContext = await contextFor(handle, turn.turnId, operation, agent.cwd, signal, checks);
       if (!latestContext || latestContext.hasImages !== context.hasImages ||
           !isDeepStrictEqual(context.messages, latestContext.messages) ||
           (target && !isDeepStrictEqual(context.tools, latestContext.tools))) return;
+      await withAbort(verifyMerge(), signal);
       const latest = await withAbort(settings.read(), signal);
       if (latest.status !== "ready" || latest.revision !== revision || !isDeepStrictEqual(latest.values, values)) return;
       const recheck = await currentTurn(handle, event, signal, checks);
       if (!isDeepStrictEqual(recheck, turn)) return;
+      if (!isDeepStrictEqual(segments, operations()) ||
+          !isDeepStrictEqual(proofs, await withAbort(collectProofs(), signal))) return;
       signal.throwIfAborted();
       if (closed || !isDeepStrictEqual(incoming, event) || state.id !== turn.turnId || limited(state)) return;
       if (checks && (!checks.current() || (checks.prompt && localChecksFor(agent.id) !== checks))) return;
