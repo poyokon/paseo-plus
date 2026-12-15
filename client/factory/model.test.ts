@@ -14,7 +14,10 @@ const loader = registerHooks({
   },
 });
 
-const { FACTORY_SCREEN_ID, FACTORY_STAGE_IDS, FACTORY_STAGE_META, FactoryRunSchema, FactorySettingsSchema, canRejectRework, manualCompleteTarget } = await import("../../shared/factory");
+const {
+  FACTORY_SCREEN_ID, FACTORY_STAGE_IDS, FACTORY_STAGE_META, FactoryRunSchema, FactorySettingsSchema,
+  canRejectRework, canResumeGateWorker, isTimeoutGate, manualCompleteTarget,
+} = await import("../../shared/factory");
 const {
   showStartedFactory, FLOW_MAIN_STAGES, IMPERIAL_COPY, buildDecisionBrief, buildFlowView, buildRosterCards,
   formatDetailSubtitle, formatElapsed, formatRunElapsed, formatRunProgressSummary, formatRunStageSummary,
@@ -1477,4 +1480,44 @@ test("waiting gate elapsed ticks live, instant gates stay silent, and roster fil
   const supervisorOnly = buildRosterCards(terminalOnlyRun, [], {}, Date.parse(completedAt)).find(card => card.role === "supervisor")!;
   assert.equal(supervisorOnly.stageId, null);
   assert.equal(supervisorOnly.elapsed, "—");
+});
+
+test("gateActionKinds prioritizes resume on timeout manual_intervention gates", () => {
+  const timeoutGate: FactoryGate = {
+    id: "g-timeout",
+    kind: "manual_intervention",
+    stageId: "implement",
+    nextStageId: "implement",
+    title: "阶段失败，请人工处理",
+    summary: "岗位未完成：timeout",
+    createdAt: "2026-12-15T13:40:02.638Z",
+    allowCleanupToggle: false,
+  };
+  const normalManual: FactoryGate = { ...timeoutGate, id: "g-err", summary: "构建失败" };
+  assert.equal(isTimeoutGate(timeoutGate), true);
+  assert.equal(isTimeoutGate(normalManual), false);
+  assert.deepEqual(gateActionKinds(timeoutGate, false, false, true), ["resume", "approve", "reject_rework", "cancel"]);
+  assert.deepEqual(gateActionKinds(normalManual, false, false, true), ["approve", "resume", "reject_rework", "cancel"]);
+  assert.deepEqual(gateActionKinds(timeoutGate, true, false, true), ["cancel"]);
+  assert.deepEqual(gateActionKinds({ ...timeoutGate, reviewState: "merged" }, false, false, true), ["reject_rework", "cancel"]);
+
+  const run = factoryRun({
+    status: "waiting_gate",
+    currentStageId: "implement",
+    currentRole: "lead",
+    pendingGate: timeoutGate,
+    roleAgents: {
+      lead: {
+        role: "lead", agentId: "lead-1", profileId: "p-lead", profileName: "主程",
+        provider: "codex", model: "gpt", status: "failed", updatedAt: "2026-12-15T13:40:02.638Z",
+      },
+    },
+  });
+  const impl = run.stages.find(s => s.id === "implement")!;
+  impl.role = "lead";
+  impl.agentId = "lead-1";
+  impl.clientMessageId = "msg-1";
+  assert.equal(canResumeGateWorker(run), true);
+  impl.clientMessageId = undefined;
+  assert.equal(canResumeGateWorker(run), false);
 });

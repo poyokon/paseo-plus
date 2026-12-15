@@ -1042,6 +1042,25 @@ export class FactoryOrchestrator {
     };
   }
 
+  private async resumeOriginalWorker(previous: FactoryRun, next: FactoryRun, paseo: PaseoApi) {
+    const record = previous.stages.find(item => item.id === previous.currentStageId);
+    if (!record?.clientMessageId || !record.agentId || record.role !== previous.currentRole ||
+        previous.roleAgents[previous.currentRole]?.agentId !== record.agentId) {
+      throw new Error("缺少原岗位或轮次标识，请核对后显式重试");
+    }
+    const agent = paseo.agents.ref(record.agentId);
+    let queued: number;
+    try {
+      verifyResumeWorker(previous, record.agentId, (await agent.refresh())?.agent);
+      queued = (await agent.queue.list()).items.length;
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "无法核实原岗位状态，请核对会话";
+      return this.commit(applyStageFailure(next, next.currentStageId, message, now()), paseo);
+    }
+    if (queued) throw new Error("原岗位仍有排队任务，请核对后恢复");
+    return this.commit(next, paseo, true);
+  }
+
   async resolveGate(input: FactoryResolveGateInput, paseo: PaseoApi) {
     let cleanup: FactoryRun | null = null;
     const committed = await this.enqueue(input.runId, async () => {
@@ -1092,6 +1111,10 @@ export class FactoryOrchestrator {
           "收尾目标未确认，已暂停执行。请核对仓库、关联 Issue 和评审证据，再重试以重新确认目标", now()), paseo);
       }
       if (next.status === "canceled") return this.commitAndStop(run, next, paseo);
+      if (input.action === "resume") {
+        await this.checkStorage();
+        return this.resumeOriginalWorker(run, next, paseo);
+      }
       if (run.pendingGate?.kind === "manual_intervention") {
         await this.checkStorage();
         await this.stopWorker(run, paseo);
@@ -1117,22 +1140,7 @@ export class FactoryOrchestrator {
       const next = applyControlAction(previous, input, now());
       await this.checkStorage();
       if (input.action === "resume") {
-        const record = previous.stages.find(item => item.id === previous.currentStageId);
-        if (!record?.clientMessageId || !record.agentId || record.role !== previous.currentRole ||
-            previous.roleAgents[previous.currentRole]?.agentId !== record.agentId) {
-          throw new Error("缺少原岗位或轮次标识，请核对后显式重试");
-        }
-        const agent = paseo.agents.ref(record.agentId);
-        let queued: number;
-        try {
-          verifyResumeWorker(previous, record.agentId, (await agent.refresh())?.agent);
-          queued = (await agent.queue.list()).items.length;
-        } catch (error) {
-          const message = error instanceof Error ? error.message : "无法核实原岗位状态，请核对会话";
-          return this.commit(applyStageFailure(next, next.currentStageId, message, now()), paseo);
-        }
-        if (queued) throw new Error("原岗位仍有排队任务，请核对后恢复");
-        return this.commit(next, paseo, true);
+        return this.resumeOriginalWorker(previous, next, paseo);
       }
       if (input.action === "pause" || input.action === "cancel") {
         return this.commitAndStop(previous, next, paseo);
@@ -1254,9 +1262,30 @@ export class FactoryOrchestrator {
   ) {
     const current = () => this.current(id, token);
     let result: Pick<WaitResult, "status" | "error"> = initial;
-    while (result.status === "permission" && current()) {
+    while ((result.status === "permission" || result.status === "timeout") && current()) {
       const snap = await agent.refresh();
       if (!current()) return result;
+      if (result.status === "timeout") {
+        const refreshed = snap?.agent;
+        if (!refreshed || refreshed.archivedAt || refreshed.status === "closed") {
+          return { status: "error", error: "岗位会话已关闭或归档，本轮未产出回复" };
+        }
+        if (refreshed.lastError) {
+          return { status: "error", error: refreshed.lastError };
+        }
+        if (refreshed.pendingPermissions?.length) {
+          result = { status: "permission", error: null };
+          continue;
+        }
+        if (busy(refreshed)) {
+          result = await agent.waitForFinish();
+          continue;
+        }
+        if (refreshed.status === "idle") {
+          return { status: "idle", error: null };
+        }
+        return { status: "error", error: "岗位状态异常：" + refreshed.status };
+      }
       const request = snap?.agent.pendingPermissions?.[0];
       if (!request) {
         result = await agent.waitForFinish();
@@ -1342,6 +1371,8 @@ export class FactoryOrchestrator {
         const original = verifyResumeWorker(run, record.agentId, (await agent.refresh())?.agent);
         if (!current()) return;
         this.unconfirmed.delete(agent.id);
+        worker = { workspaceId: run.workspaceId, runId: id, agentId: record.agentId };
+        this.dispatchWorkers.add(worker);
         initialResult = original.pendingPermissions?.length ? { status: "permission", error: null }
           : busy(original) ? await agent.waitForFinish() : { status: "idle", error: null };
       } else {

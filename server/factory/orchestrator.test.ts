@@ -3903,3 +3903,244 @@ test("manual complete_verified supports archived close_gate, paused closing, Git
     }
   });
 });
+
+test("orchestrator continues waiting across waitForFinish timeouts while worker is still running", async t => {
+  await t.test("survives repeated timeouts, permission handoff, and idle-at-boundary finish", async sub => {
+    const engines: InstanceType<typeof FactoryOrchestrator>[] = [];
+    const path = await temporary(sub, async () => {
+      for (const engine of engines) await engine.close();
+    });
+    const api = fakePaseo([proceed, pass, ready]);
+    let waitCalls = 0;
+    let status: "running" | "idle" = "running";
+    const baseWs = api.paseo.workspaces.ref;
+    api.paseo.workspaces.ref = (workspaceId: string) => ({
+      ...baseWs(workspaceId),
+      agents: {
+        async create(options: Create) {
+          const agent = await baseWs(workspaceId).agents.create(options);
+          if (options.labels?.["paseo-plus.factory-role"] === "developer") {
+            let replyText = "";
+            agent.waitForFinish = (async () => {
+              waitCalls++;
+              if (waitCalls <= 2) return { status: "timeout", error: null };
+              status = "idle";
+              replyText = proceed;
+              return { status: "timeout", error: null };
+            }) as unknown as typeof agent.waitForFinish;
+            agent.refresh = (async () => ({
+              agent: {
+                id: agent.id, workspaceId, labels: options.labels,
+                status, archivedAt: null, pendingPermissions: [],
+              },
+            })) as unknown as typeof agent.refresh;
+            agent.timeline.refetch = (async () => ({
+              entries: [
+                { item: { type: "user_message", text: options.prompt ?? "", clientMessageId: options.clientMessageId } },
+                ...(replyText ? [{ item: { type: "assistant_message", text: replyText } }] : []),
+              ],
+            })) as unknown as typeof agent.timeline.refetch;
+          }
+          return agent;
+        },
+      },
+    });
+    const engine = new FactoryOrchestrator({
+      store: new FactoryStore(path),
+      wait: async () => {},
+      settings: async () => FactorySettingsSchema.parse({ createIssueByDefault: false }),
+      notifications: { send: async () => ({ status: "sent", notificationId: "n" }) } as unknown as PluginNotifications,
+    });
+    engines.push(engine);
+    let latest: FactoryRun | undefined;
+    engine.notifyRunUpdated = updated => { latest = updated; };
+    const run = await engine.startRun({
+      workspaceId: "w", requirement: "long implement turn", templateId: "quick-fix",
+    }, api.paseo);
+    const settled = await waitUntil(() =>
+      latest?.id === run.id && latest.currentStageId === "release_gate" ? latest : undefined);
+    assert.equal(waitCalls, 3);
+    assert.equal(settled.status, "waiting_gate");
+    assert.equal(settled.currentStageId, "release_gate");
+  });
+
+  await t.test("fails fast with clear error when agent closed or errored at timeout", async sub => {
+    const engines: InstanceType<typeof FactoryOrchestrator>[] = [];
+    const path = await temporary(sub, async () => {
+      for (const engine of engines) await engine.close();
+    });
+    const api = fakePaseo([proceed]);
+    const baseWs = api.paseo.workspaces.ref;
+    api.paseo.workspaces.ref = (workspaceId: string) => ({
+      ...baseWs(workspaceId),
+      agents: {
+        async create(options: Create) {
+          const agent = await baseWs(workspaceId).agents.create(options);
+          agent.waitForFinish = (async () => ({ status: "timeout", error: null })) as unknown as typeof agent.waitForFinish;
+          agent.refresh = (async () => ({
+            agent: {
+              id: agent.id, workspaceId, labels: options.labels,
+              status: "idle", archivedAt: null, lastError: "upstream crashed", pendingPermissions: [],
+            },
+          })) as unknown as typeof agent.refresh;
+          return agent;
+        },
+      },
+    });
+    const engine = new FactoryOrchestrator({
+      store: new FactoryStore(path),
+      wait: async () => {},
+      settings: async () => FactorySettingsSchema.parse({ createIssueByDefault: false }),
+      notifications: { send: async () => ({ status: "sent", notificationId: "n" }) } as unknown as PluginNotifications,
+    });
+    engines.push(engine);
+    let latest: FactoryRun | undefined;
+    engine.notifyRunUpdated = updated => { latest = updated; };
+    const run = await engine.startRun({
+      workspaceId: "w", requirement: "errored timeout", templateId: "quick-fix",
+    }, api.paseo);
+    const failed = await waitUntil(() =>
+      latest?.id === run.id && latest.status === "waiting_gate" ? latest : undefined);
+    assert.equal(failed.pendingGate?.kind, "manual_intervention");
+    assert.equal(failed.pendingGate?.summary, "upstream crashed");
+  });
+
+  await t.test("resolveGate resume re-attaches stuck timeout run without killing running or finished worker and provider offers resume", async sub => {
+    for (const mode of ["still-running", "already-idle"] as const) {
+      await sub.test(mode, async () => {
+        const engines: InstanceType<typeof FactoryOrchestrator>[] = [];
+        const path = await temporary(sub, async () => {
+          for (const engine of engines) await engine.close();
+        });
+        const nowIso = "2026-12-15T13:40:02.638Z";
+        const baseRun = createFactoryRun({
+          id: "timeout-run-" + mode,
+          workspaceId: "w",
+          workspaceName: "Workspace",
+          projectName: "Project",
+          cwd: "repo",
+          requirement: "long task",
+          templateId: "quick-fix",
+          providerAgentId: "provider-agent",
+        }, "2026-12-15T13:30:02.425Z");
+        const bound = bindStageAgent(baseRun, "intake", {
+          agentId: "orig-worker",
+          profileId: "p-Supervisor",
+          profileName: "Supervisor",
+          provider: "codex",
+          model: "gpt",
+          status: "running",
+        }, "2026-12-15T13:30:02.431Z", "orig-msg-id");
+        const stuck = applyStageFailure(bound, "intake", "岗位未完成：timeout", nowIso);
+        await writeFile(path, JSON.stringify([stuck], null, 2) + "\n");
+
+        const api = fakePaseo([proceed, pass, ready]);
+        let workerStatus: "running" | "idle" = mode === "still-running" ? "running" : "idle";
+        let reloadCalls = 0;
+        let sendCalls = 0;
+        let waitCalls = 0;
+        let sentDeliverPrompt = "";
+        let sentDeliverMsgId = "";
+        const baseAgentRef = api.paseo.agents.ref;
+        api.paseo.agents.ref = (agentId: string) => {
+          if (agentId !== "orig-worker") return baseAgentRef(agentId);
+          return {
+            id: "orig-worker",
+            refresh: async () => ({
+              agent: {
+                id: "orig-worker",
+                workspaceId: "w",
+                status: workerStatus,
+                archivedAt: null,
+                lastError: null,
+                pendingPermissions: [],
+                labels: { "paseo-plus.factory-run": stuck.id, "paseo-plus.factory-role": "supervisor" },
+              },
+            }),
+            queue: { list: async () => ({ items: [] }) },
+            reload: async () => { reloadCalls++; return null; },
+            send: async (prompt: string, options: { messageId: string }) => {
+              sendCalls++;
+              sentDeliverPrompt = prompt;
+              sentDeliverMsgId = options.messageId;
+              workerStatus = "idle";
+            },
+            waitForFinish: async () => {
+              waitCalls++;
+              workerStatus = "idle";
+              return { status: "idle", error: null };
+            },
+            timeline: {
+              refetch: async () => ({
+                entries: [
+                  { item: { type: "user_message", text: "软件工厂｜主管｜long task｜轮次 orig-msg-id", clientMessageId: "orig-msg-id" } },
+                  { item: { type: "assistant_message", text: proceed } },
+                  ...(sentDeliverMsgId ? [
+                    { item: { type: "user_message", text: sentDeliverPrompt, clientMessageId: sentDeliverMsgId } },
+                    { item: { type: "assistant_message", text: ready } },
+                  ] : []),
+                ],
+              }),
+            },
+          } as unknown as ReturnType<PaseoApi["agents"]["ref"]>;
+        };
+
+        const engine = new FactoryOrchestrator({
+          store: new FactoryStore(path),
+          wait: async () => {},
+          settings: async () => FactorySettingsSchema.parse({ createIssueByDefault: false }),
+          notifications: { send: async () => ({ status: "sent", notificationId: "n" }) } as unknown as PluginNotifications,
+        });
+        engines.push(engine);
+        await engine.snapshot("w", api.paseo);
+
+        const provider = createFactoryProvider(engine);
+        provider.remember({ agentId: "provider-agent", workspaceId: "w", cwd: "repo", paseo: api.paseo });
+        const events: unknown[] = [];
+        const conn = await provider.connect({
+          versions: [1],
+          capabilities: ["prompt.message", "session.persistence", "session.configure", "permission", "request.cancel"],
+        });
+        conn.onEvent(event => events.push(event));
+        await conn.send({
+          type: "session.open",
+          requestId: "req-open",
+          sessionId: "sess-1",
+          history: "skip",
+          config: { cwd: "repo", env: { [FACTORY_AGENT_ENV]: "provider-agent" }, mcpServers: {}, settings: {}, persist: true },
+        });
+        const permEvent = events.find(e => (e as { type?: string }).type === "session.permission") as {
+          request: { id: string; actions: { id: string; label: string; variant?: string }[] };
+        };
+        assert.ok(permEvent);
+        assert.equal(permEvent.request.actions[0]?.id, "resume");
+        assert.equal(permEvent.request.actions[0]?.label, "继续等待");
+        assert.equal(permEvent.request.actions[0]?.variant, "primary");
+        assert.equal(permEvent.request.actions[1]?.id, "approve");
+
+        let latest: FactoryRun | undefined;
+        const origNotify = engine.notifyRunUpdated;
+        engine.notifyRunUpdated = updated => {
+          latest = updated;
+          origNotify?.(updated);
+        };
+        await conn.send({
+          type: "session.permission",
+          sessionId: "sess-1",
+          permissionId: permEvent.request.id,
+          response: { behavior: "allow", selectedActionId: "resume" },
+        });
+
+        const settled = await waitUntil(() =>
+          latest?.id === stuck.id && latest.currentStageId === "release_gate" ? latest : undefined);
+        assert.equal(reloadCalls, 0);
+        assert.equal(sendCalls, 1);
+        assert.equal(waitCalls, mode === "still-running" ? 2 : 1);
+        assert.equal(settled.currentStageId, "release_gate");
+        assert.equal(settled.stages.find(s => s.id === "intake")?.attempt, 1);
+        await conn.close();
+        await provider.close();
+      });
+    }
+  });
+});

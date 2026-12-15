@@ -179,6 +179,10 @@ export function canRejectRework(gate: FactoryGate) {
     gate.stageId !== "intake" && gate.stageId !== "design";
 }
 
+export function isTimeoutGate(gate: Pick<FactoryGate, "kind" | "summary"> | null | undefined) {
+  return gate?.kind === "manual_intervention" && /\btimeout\b/i.test(gate.summary);
+}
+
 export const FactoryAgentPermissionSchema = z.object({
   permissionId: z.string(),
   agentId: z.string(),
@@ -385,6 +389,22 @@ export function manualCompleteTarget(run: FactoryRun): MergeTarget | undefined {
   return candidate;
 }
 
+export function canResumeGateWorker(run: FactoryRun): boolean {
+  if (run.status !== "waiting_gate" || run.pendingGate?.kind !== "manual_intervention" ||
+      run.pendingGate.stageId !== run.currentStageId || reviewStopped(run.pendingGate)) {
+    return false;
+  }
+  const meta = FACTORY_STAGE_META[run.currentStageId];
+  if (meta.isGate || meta.isTerminal) return false;
+  const record = run.stages.find(item => item.id === run.currentStageId);
+  return Boolean(
+    record?.agentId &&
+    record.clientMessageId &&
+    record.role === run.currentRole &&
+    run.roleAgents[run.currentRole]?.agentId === record.agentId,
+  );
+}
+
 export function defaultFactoryName(run: Pick<FactoryRun, "workspaceName" | "projectName" | "title" | "id">) {
   const suffix = " · " + run.id.slice(0, 6);
   const base = [run.workspaceName, run.projectName].map(value => value.trim())
@@ -485,7 +505,7 @@ export const factoryResolveGateRpc = defineRpc({
   input: z.object({
     runId: z.string(),
     gateId: z.string().min(1),
-    action: z.enum(["approve", "reject_rework", "skip", "cancel", "complete_verified"]),
+    action: z.enum(["approve", "reject_rework", "skip", "cancel", "complete_verified", "resume"]),
     note: z.string().optional(),
     publicNote: z.string().optional(),
     cleanupWorktree: z.boolean().optional(),
