@@ -1,6 +1,6 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
-  FACTORY_PROVIDER_ID, factoryControlRunRpc, factoryResolveGateRpc, factoryRespondPermissionRpc,
+  FACTORY_PROVIDER_ID, factoryControlRunRpc, factoryDeleteRunsRpc, factoryResolveGateRpc, factoryRespondPermissionRpc,
   factorySettings, factorySnapshotRpc, factoryStartRunRpc, factoryWatchSubscription,
 } from "../../shared/factory";
 import { FactoryOrchestrator } from "./orchestrator";
@@ -36,6 +36,7 @@ export function registerFactory(server: PluginServerContext) {
   server.handle(factoryStartRunRpc, async (input, { paseo }) => ({ run: await engine.startRun(input, paseo) }));
   server.handle(factoryResolveGateRpc, async (input, { paseo }) => ({ run: await engine.resolveGate(input, paseo) }));
   server.handle(factoryControlRunRpc, async (input, { paseo }) => ({ run: await engine.controlRun(input, paseo) }));
+  server.handle(factoryDeleteRunsRpc, input => engine.deleteRuns(input));
   server.handle(factoryRespondPermissionRpc, async (input, { paseo }) => ({
     run: await engine.respondPermission(input, paseo),
   }));
