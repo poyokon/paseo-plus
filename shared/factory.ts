@@ -287,6 +287,7 @@ export const FactoryRunSchema = z.object({
   issueCreationEnabled: z.boolean().default(true),
   issueTrackerMode: FactoryIssueTrackerModeSchema.default("auto"),
   issuePlatform: FactoryIssuePlatformSchema.nullable().default(null),
+  requestedIssueNumber: z.number().int().positive().nullable().optional(),
   issueNumber: z.number().int().positive().nullable().default(null),
   issueUrl: nullableString.default(null),
   issueRepoVisibility: FactoryRepoVisibilitySchema.nullable().default(null),

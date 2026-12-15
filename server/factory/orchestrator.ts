@@ -13,13 +13,14 @@ import {
   buildAgentConfigFromProfile, profileInfo, readProfiles, resolveRoleBindings, type PaseoApi,
 } from "./profiles";
 import {
-  createRemoteIssue, detectIssueTarget, ensureClosesClause, formatIssueDraft, resolveExistingIssue, sanitizePublicIssueText,
+  createRemoteIssue, detectIssueTarget, ensureClosesClause, formatIssueDraft, requestedIssueUrl, resolveExistingIssue,
+  sanitizePublicIssueText,
   type DetectedIssueTarget, type IssueCommandRunner, type IssueDraftInput,
 } from "./issue";
 import {
   applyControlAction, applyGateDecision, applyStageFailure, applyStageResult,
-  bindRunIssue, bindStageAgent, createFactoryRun, getStageOwnerRole,
-  recordCompletionNote, refreshIssueConfirmation, refreshClosingConfirmation, reviewTarget, setPendingPermission,
+  bindRunIssue, bindStageAgent, canLookupIssue, createFactoryRun, getStageOwnerRole,
+  recordCompletionNote, refreshIssueConfirmation, refreshClosingConfirmation, reviewPullTarget, reviewTarget, setPendingPermission,
   type IssueConfirmRequest, type RunIssueBinding,
 } from "./state-machine";
 import { FactoryStore, retainRuns } from "./store";
@@ -554,7 +555,7 @@ export class FactoryOrchestrator {
           (gitea ? pr.head?.sha : pr.headRefOid) !== target.sha ||
           !isDeepStrictEqual(target, await this.verifiedTarget(run))) return;
       if (gitea) {
-        if (pr.merged === true && pr.state !== "open") return "merged";
+        if (pr.merged === true && typeof pr.state === "string" && pr.state.toLowerCase() === "closed") return "merged";
         if (pr.merged === false && pr.state === "open") return "open";
       } else {
         if (pr.state === "MERGED") return "merged";
@@ -570,8 +571,28 @@ export class FactoryOrchestrator {
     return !!target && await this.readPullState(run, target) === "merged";
   }
 
+  private async lookupRequestedIssue(run: FactoryRun): Promise<RunIssueBinding | undefined> {
+    if (!run.issueNumber || run.issueUrl || run.issueTrackerMode === "none") return;
+    const target = await detectIssueTarget(run.cwd, run.issueTrackerMode, this.options.execCommand);
+    if (!target) return;
+    const expectedUrl = requestedIssueUrl(target, run.issueNumber);
+    if (!expectedUrl || !canLookupIssue(run, target.platform, expectedUrl)) return;
+    if (run.currentStageId === "closing") {
+      const pull = reviewPullTarget(run);
+      if (!pull || pull.platform !== target.platform || pull.repo !== target.slug ||
+          expectedUrl !== pull.origin + "/" + pull.repo + "/issues/" + run.issueNumber) return;
+      const repo = await workspaceMergeRepo(run.cwd, AbortSignal.timeout(5000), this.options.execCommand, pull.origin)
+        .catch(() => undefined);
+      if (repo !== pull.repo) return;
+    }
+    const resolved = await resolveExistingIssue(run.cwd, target, run.issueNumber, this.options.execCommand);
+    return { ...resolved, created: false, expectedUrl };
+  }
+
   private async prepareRetry(next: FactoryRun) {
     if (next.currentStageId !== "closing" || next.status !== "running") return next;
+    const binding = await this.lookupRequestedIssue(next);
+    if (binding) next = bindRunIssue(next, binding, now());
     const target = await this.verifiedTarget(next);
     const confirmed = next.stages.find(s => s.id === "close_gate" && s.status === "passed")?.confirmedMerge;
     if (target && isDeepStrictEqual(confirmed, target)) return next;
@@ -1079,12 +1100,12 @@ export class FactoryOrchestrator {
       } else {
         const { profiles, bindings } = await this.refresh(paseo);
         if (!current()) return;
-        if (stage === "intake" && run.issueNumber !== null && !run.issueUrl && run.issueTrackerMode !== "none") {
-          const target = await detectIssueTarget(run.cwd, run.issueTrackerMode, this.options.execCommand);
-          if (target && current()) {
-            const resolved = await resolveExistingIssue(run.cwd, target, run.issueNumber, this.options.execCommand);
+        if (stage === "intake") {
+          const binding = await this.lookupRequestedIssue(run);
+          if (!current()) return;
+          if (binding) {
             await this.enqueue(id, async () => {
-              if (current()) await this.commit(bindRunIssue(this.requireRun(id), { ...resolved, created: false }, now()));
+              if (current()) await this.commit(bindRunIssue(this.requireRun(id), binding, now()));
             });
             if (!current()) return;
           }

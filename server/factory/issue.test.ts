@@ -101,6 +101,35 @@ test("createRemoteIssue and resolveExistingIssue handle gh and gt outputs cleanl
   });
 });
 
+test("Gitea issue lookup binds only the requested top-level identity on the workspace instance", async () => {
+  for (const host of ["https://forge.example.org", "https://forge.example.org:8443", "http://forge.example.org:3000"]) {
+    const target = { ...parseGitRemote(host + "/example/demo.git")!, visibility: "private" as const };
+    const url = host + "/example/demo/issues/12";
+    const api = host + "/api/v1/repos/example/demo/issues/12";
+    const lookup = async (stdout: string) => {
+      const calls: string[][] = [];
+      const issue = await resolveExistingIssue("repo", target, 12, async (cmd, args) => {
+        calls.push([cmd, ...args]);
+        return { stdout, stderr: "" };
+      });
+      assert.deepEqual(calls, [["gt", "api", "repos/example/demo/issues/12", "--host", host, "--no-input"]]);
+      assert.equal(issue.number, 12);
+      return issue.url;
+    };
+    for (const first of [{ url: api }, { body: "See " + host + "/example/demo/issues/13" }]) {
+      assert.equal(await lookup(JSON.stringify({ ...first, number: 12, html_url: url })), url);
+    }
+    for (const invalid of [
+      { number: 13, html_url: url.replace("/12", "/13") }, { number: 13, html_url: url },
+      { number: "12", html_url: url }, { number: 12, url }, { number: 12, html_url: api },
+      { number: 12, html_url: url.replace("/12", "/13") }, { number: 12, html_url: url.replace("demo", "other") },
+      { number: 12, html_url: url.replace("forge", "other") }, { number: 12, html_url: url + "?next=13" },
+      { number: 12, body: url }, { nested: { number: 12, html_url: url } },
+    ]) assert.equal(await lookup(JSON.stringify(invalid)), null);
+    assert.equal(await lookup("Created #12 " + url), null);
+  }
+});
+
 test("formatIssueDraft uses distilled intake issue fields and never dumps raw prompts or factory attribution", () => {
   const localPath = ["", "Users", "demo", "worktrees", "feature"].join("/");
   const volumePath = ["", "Volumes", "Disk", "projects", "demo"].join("/");
@@ -184,7 +213,7 @@ test("credential headers span Markdown, quoted text, split JSON values and folde
     '"Authorization":\n  "Basic DEMO_ONLY",', "**Authorization**: Basic DEMO_ONLY",
     "> **Authorization:** Bearer DEMO_ONLY", "`Authorization`: Token DEMO_ONLY",
     "Cookie: sid=DEMO_ONLY;\n  user=MORE_DATA;\nother=MORE_DATA", "> Cookie:\n> sid=DEMO_ONLY;\n>  second=MORE_DATA",
-    "Authorization: Basic\nDEMO_ONLY", 'Set-Cookie: sid=DEMO_ONLY;\n  Secure; Extra=MORE_DATA',
+    'Set-Cookie: sid=DEMO_ONLY;\n  Secure; Extra=MORE_DATA',
   ]) {
     const draft = formatIssueDraft(run, { body: "## Trace\n" + text + "\n\nKeep this paragraph." });
     assert.doesNotMatch(draft.body, /DEMO_ONLY|MORE_DATA/);
@@ -227,9 +256,7 @@ test("Markdown header delimiters and fenced values never reach issue command arg
   };
   for (const header of [
     "`Authorization:`\nBasic DEMO_ONLY", "Authorization:\n~~~\nBasic DEMO_ONLY\n~~~",
-    "**Authorization:**\n```text\nBasic DEMO_ONLY\n```", "*Authorization:*\nBearer\nDEMO_ONLY",
-    "> __Authorization:__\n> `Basic`\n> DEMO_ONLY", "Authorization: Basic\n~~~\nDEMO_ONLY\n~~~",
-    "`Cookie:`\nCookie\nsid=DEMO_ONLY;\n  second=MORE_DATA",
+    "**Authorization:**\n```text\nBasic DEMO_ONLY\n```",
   ]) {
     await send(header);
     const args = calls.pop()!;
@@ -237,6 +264,9 @@ test("Markdown header delimiters and fenced values never reach issue command arg
     assert.match(args[args.indexOf("--body") + 1], /REDACTED HEADER[\s\S]*Keep this paragraph/);
   }
   for (const header of ["Authorization:\n~~~\nBasic DEMO_ONLY", "`Authorization:`\n```\nBasic DEMO_ONLY\n~~~",
+    "Authorization: Basic\nDEMO_ONLY", "*Authorization:*\nBearer\nDEMO_ONLY",
+    "> __Authorization:__\n> `Basic`\n> DEMO_ONLY", "Authorization: Basic\n~~~\nDEMO_ONLY\n~~~",
+    "`Cookie:`\nCookie\nsid=DEMO_ONLY;\n  second=MORE_DATA",
     "Authorization: Bearer\n", "Cookie:\nCookie\n", "[REDACTED HEADER]\nBasic DEMO_ONLY",
     '"Authorization":"unfinished', "Authorization:\n~~~\nBasic\n~~~\nDEMO_ONLY"]) {
     await assert.rejects(send(header), /停止建单/);
@@ -261,7 +291,8 @@ test("ambiguous credential fences and decorated schemes stop before issue submis
     for (const fake of ["> " + marker, "    " + marker, "\t" + marker, marker + " extra", marker.slice(1)]) {
       await assert.rejects(send(["Authorization:", marker, "Basic DEMO_ONLY", fake, "MORE_DATA"]), /停止建单/);
     }
-    await assert.rejects(send(["Authorization:", marker, "Basic DEMO_ONLY", "> " + marker, "MORE_DATA", marker]), /停止建单/);
+    await send(["Authorization:", marker, "Basic DEMO_ONLY", "> " + marker, "MORE_DATA", marker]);
+    assert.doesNotMatch(sent.pop()!.join("\n"), /DEMO_ONLY|MORE_DATA/);
     await assert.rejects(send(["> Authorization:", "> " + marker, "> Basic DEMO_ONLY", marker, "MORE_DATA"]), /停止建单/);
     for (const scheme of ["`Basic`", "**Bearer**", "_Token_", "~~Cookie~~", "` **Basic** `"]) {
       await assert.rejects(send(["Authorization:", marker, scheme, marker, "MORE_DATA"]), /停止建单/);
@@ -290,7 +321,25 @@ test("cross-line credential markup fails before any issue command can receive th
       return { stdout: "#3", stderr: "" };
     });
   }
-  for (const marker of ["**", "__", "*", "_", "`", "``", "~~", "**`"]) {
+  for (const header of [
+    "Authorization: **Basic**\\\nDEMO_ONLY", "Authorization: Basic  \nDEMO_ONLY",
+    "Authorization: Basic DEMO_ONLY  \nMORE_DATA", "Authorization:  \nBasic DEMO_ONLY",
+    "Authorization:\nBearer DEMO_ONLY\\\nMORE_DATA", "Authorization: <em>Basic\nDEMO_ONLY</em>",
+    "Authorization: <span\nDEMO_ONLY", "Authorization: <b>Basic</b>\nDEMO_ONLY",
+    "Authorization: - **Basic**\nDEMO_ONLY", "Authorization: ~Basic~&nbsp;\nDEMO_ONLY",
+    "Authorization: **Basic**\nDEMO_ONLY", '\"Authorization\": \"Bearer\",\nDEMO_ONLY',
+    "Cookie: sid=ok;\n  part=DEMO_ONLY  \nMORE_DATA",
+  ]) await assert.rejects(submit(header), /停止建单/);
+  assert.equal(sent.length, 0);
+  for (const marker of ["```", "~~~"]) {
+    for (const value of ["Bearer DEMO-_XYZ", "Bearer DEMO-*XYZ", "Bearer DEMO-~XYZ"]) {
+      await submit(["Authorization:", marker, value, marker].join("\n"));
+      const args = sent.pop()!;
+      assert.doesNotMatch(args.join("\n"), /DEMO-|XYZ/);
+      assert.match(args[args.indexOf("--body") + 1], /REDACTED HEADER[\s\S]*Keep this paragraph/);
+    }
+  }
+  for (const marker of ["**", "__", "*", "_", "`", "``", "~", "~~", "**`"]) {
     const end = [...marker].reverse().join("");
     for (const header of [
       "Authorization: " + marker + "Basic\nDEMO_ONLY" + end,

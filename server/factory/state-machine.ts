@@ -31,8 +31,7 @@ export type RunIssueBinding = {
   number: number;
   url: string | null;
   visibility?: FactoryRepoVisibility | null;
-  created?: boolean;
-};
+} & ({ created: true } | { created: false; expectedUrl: string });
 
 export type IssueConfirmRequest = {
   host: string;
@@ -214,6 +213,7 @@ export function createFactoryRun(input: CreateFactoryRunInput, nowIso: string): 
     issueCreationEnabled: request.createIssue ?? defaults.createIssueByDefault,
     issueTrackerMode: request.issueTrackerMode ?? defaults.issueTrackerMode,
     issuePlatform: null,
+    requestedIssueNumber: request.issueNumber ?? null,
     issueNumber: request.issueNumber ?? null,
     issueUrl: null,
     issueRepoVisibility: null,
@@ -224,9 +224,37 @@ export function createFactoryRun(input: CreateFactoryRunInput, nowIso: string): 
   return start(run, "intake");
 }
 
+function legacyLookupFailure(run: FactoryRun, entry: FactoryRun["history"][number]) {
+  return run.requestedIssueNumber === undefined && run.issueNumber !== null &&
+    entry.event === "issue_bound" && entry.detail === "#" + run.issueNumber;
+}
+
+export function canLookupIssue(run: FactoryRun, platform: FactoryIssuePlatform, expectedUrl: string) {
+  if (!run.issueNumber || run.issueUrl !== null || stage(run, "close_gate").confirmedMerge ||
+      (run.issuePlatform && run.issuePlatform !== platform) ||
+      (run.issueTrackerMode !== "auto" && run.issueTrackerMode !== platform)) return false;
+  if (run.requestedIssueNumber === undefined) {
+    if (!run.history.some(entry => legacyLookupFailure(run, entry))) return false;
+  } else if (run.issueNumber !== run.requestedIssueNumber) return false;
+  return run.history.every(entry => {
+    if (entry.event === "issue_lookup_failed") return entry.detail === expectedUrl;
+    if (entry.event === "issue_bound") return legacyLookupFailure(run, entry);
+    return entry.event !== "issue_created";
+  });
+}
+
 export function bindRunIssue(run: FactoryRun, binding: RunIssueBinding, nowIso: string): FactoryRun {
   const next = draft(run, nowIso);
+  if (!binding.created && (!binding.platform || binding.number !== run.issueNumber ||
+      !canLookupIssue(run, binding.platform, binding.expectedUrl) ||
+      (binding.url !== null && binding.url !== binding.expectedUrl))) {
+    throw new Error("关联 Issue 与原请求不一致，请人工核对");
+  }
   next.issuePlatform = binding.platform;
+  if (!binding.created && !binding.url) {
+    log(next, "issue_lookup_failed", binding.expectedUrl);
+    return next;
+  }
   next.issueNumber = binding.number;
   next.issueUrl = binding.url;
   if (binding.visibility !== undefined) next.issueRepoVisibility = binding.visibility;
@@ -377,7 +405,7 @@ function requireReviewEvidence(artifacts: { prUrl?: string | null; reviewUrl?: s
   }
 }
 
-export function reviewTarget(run: FactoryRun): MergeTarget | undefined {
+export function reviewPullTarget(run: FactoryRun) {
   const review = stage(run, "review");
   const { prUrl, reviewUrl, commitSha } = review.artifacts;
   if (review.status !== "passed" || !prUrl || !reviewUrl || prUrl !== run.prUrl || reviewUrl !== run.reviewUrl ||
@@ -390,17 +418,28 @@ export function reviewTarget(run: FactoryRun): MergeTarget | undefined {
       !/^[\w-][\w.-]*$/.test(name) || name.includes("..")) return;
   const repo = owner + "/" + name;
   const reviewId = reviewUrl.split("-").at(-1)!;
-  const history = run.history.filter(entry => entry.event === "issue_bound" || entry.event === "issue_created");
+  return { platform, origin, repo, number: Number(number), sha: commitSha, reviewId, reviewUrl } as const;
+}
+
+export function reviewTarget(run: FactoryRun): MergeTarget | undefined {
+  const pull = reviewPullTarget(run);
+  if (!pull) return;
+  const { platform, origin, repo } = pull;
+  if (run.requestedIssueNumber != null && run.issueNumber !== run.requestedIssueNumber) return;
+  const history = run.history.filter(entry => entry.event === "issue_created" ||
+    (entry.event === "issue_bound" && !legacyLookupFailure(run, entry)));
+  const failures = run.history.filter(entry => entry.event === "issue_lookup_failed");
   let issue: MergeTarget["issue"] = null;
   if (run.issueNumber !== null) {
     const url = origin + "/" + repo + "/issues/" + run.issueNumber;
     if (run.issuePlatform !== platform || run.issueUrl !== url || !history.length ||
+        failures.some(entry => entry.detail !== url) ||
         history.some(entry => entry.detail !== "#" + run.issueNumber + " · " + url)) return;
     issue = { platform, repo, number: run.issueNumber, url };
-  } else if (history.length || run.issueUrl || (run.issuePlatform && run.issuePlatform !== platform)) return;
+  } else if (history.length || failures.length || run.issueUrl || (run.issuePlatform && run.issuePlatform !== platform)) return;
   const frozen = stage(run, "close_gate").confirmedMerge;
   if (frozen?.issue !== undefined && !isDeepStrictEqual(frozen.issue, issue)) return;
-  return { platform, origin, repo, number: Number(number), sha: commitSha, reviewId, reviewUrl, issue };
+  return { ...pull, issue };
 }
 
 export function applyStageResult(
