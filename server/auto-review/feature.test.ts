@@ -1383,14 +1383,19 @@ test("factory stage boundaries precede even a permissive medium-risk reviewer", 
         command("git worktree remove ."), command("git branch -D feat/demo"), command("gh pr merge 42 --delete-branch"),
         command("npm publish"), command("gh release create v1"), command("gh api -X PUT repos/org/repo/pulls/42/merge"),
         mcp("delete_branch"), mcp("remove_worktree"), mcp("create_release"),
-        command("git status && sh -c 'git worktree remove .'"), command("git log --ou=src.ts"),
-        command("git diff | tee src.ts"), command("gh pr merge 42 -d"), command("git push origin :feat/demo"),
-        command("sudo systemctl restart demo.service"), command("rm -f dist/app.js"), command("npm run deploy"),
-        command("git diff --output=x"), command("rg -F --pre file.ts"), command("node --test --eval code"),
+        command("git status && sh -c 'git worktree remove .'"),
+        command("gh pr merge 42 -d"), command("git push origin :feat/demo"), command("npm run deploy"),
         fileRequest("write_to_file", {}, { type: "write", filePath: "../src.ts" }),
         { ...mcp("create_pull_request"), input: { ServerName: "github", ToolName: "create_pull_request", extra: true },
           mcp: { server: "github", tool: "get_file_contents" } } as Permission,
       ]) await check(req, false);
+      const localShellRedlines = [
+        command("git log --ou=src.ts"), command("git diff | tee src.ts"),
+        command("sudo systemctl restart demo.service"), command("rm -f dist/app.js"),
+        command("git diff --output=x"), command("rg -F --pre file.ts"), command("node --test --eval code"),
+      ];
+      const executableStage = ["implement", "rework", "test", "deliver"].includes(stageId);
+      for (const req of localShellRedlines) await check(req, executableStage);
       if (stageId !== "review") {
         for (const req of [command(examplePush), command(examplePr), command("gh pr edit 42 --title test"), mcp("create_pull_request"),
           mcp("update_pull_request"), mcp("push_files")]) await check(req, false);
@@ -1400,8 +1405,11 @@ test("factory stage boundaries precede even a permissive medium-risk reviewer", 
           command("git status && gh pr merge 42 --squash")]) await check(req, false);
       }
       if (["intake", "design", "test", "deliver"].includes(stageId)) {
-        for (const req of [command("echo test > src.ts"), command("sed -i 's/a/b/' src.ts"), mcp("create_or_update_file"),
+        for (const req of [mcp("create_or_update_file"),
           fileRequest("view_file", {}, { type: "edit", filePath: "src.ts" })]) await check(req, false);
+      }
+      if (["intake", "design", "review", "closing"].includes(stageId)) {
+        for (const req of [command("echo test > src.ts"), command("sed -i 's/a/b/' src.ts")]) await check(req, false);
       }
       await check(edit, stageId === "implement" || stageId === "rework");
       await check(command("git status"), true);
@@ -1499,28 +1507,25 @@ test("closing pins both merge transports to the reviewed PR and rechecks live ev
   }
 });
 
-test("project checks reuse script and lifecycle proof for every segment before and after review", async () => {
+test("ordinary chat keeps strict package script proof while factory executable stages forward project scripts to Guardian", async () => {
   const manifest = join(project, "package.json");
   const original = await readFile(manifest);
   const setScripts = (scripts: Record<string, string>) => writeFile(manifest, JSON.stringify({ scripts }));
   try {
-    for (const scripts of [
-      { test: "node --test", pretest: "other" }, { test: "node --test", posttest: "other" },
-      { test: "unknown" }, { build: "unknown" }, {},
-    ] as Record<string, string>[]) {
-      await setScripts(scripts);
-      for (const script of ["npm test", "pnpm test", "yarn test", "npm run build"]) {
-        for (const cmd of [script, "git status && " + script, script + " | cat"]) {
-          assert.deepEqual(await stageRequest("test", command(cmd)), [0, 0], cmd);
-        }
-      }
+    await setScripts({ test: "vitest run --coverage", build: "esbuild src/index.ts --bundle" });
+    const chat = fixture(async () => allow);
+    chat.user.text = "运行 npm test";
+    chat.setRequest(command("npm test"));
+    await chat.start();
+    assert.equal(chat.reviews.length, 0);
+    await chat.dispose();
+
+    for (const cmd of ["npm test", "pnpm test", "yarn test", "npm run build", "git status && npm test", "npm test | cat"]) {
+      assert.deepEqual(await stageRequest("test", command(cmd)), [1, 1], cmd);
     }
-    await setScripts({ test: "node --test" });
-    const compound = command("git status && npm test");
-    assert.deepEqual(await stageRequest("test", compound), [1, 1]);
-    assert.deepEqual(await stageRequest("test", compound, {
-      during: () => setScripts({ test: "node --test", posttest: "other" }),
-    }), [1, 0]);
+    for (const stage of ["intake", "design", "review", "closing"] as const) {
+      assert.deepEqual(await stageRequest(stage, command("npm test")), [0, 0], stage);
+    }
   } finally {
     await writeFile(manifest, original);
   }
@@ -1767,7 +1772,7 @@ test("allowExplicitHighRisk approves only explicit interactive high-risk decisio
   }
 });
 
-test("factory stages delegate ordinary compound shell and runner commands to semantic review while enforcing red lines", async () => {
+test("factory stages delegate executable commands to semantic review while enforcing external publication gates", async () => {
   const compoundInspect = "git status --short && git log -n 3 --oneline && ls -la /tmp/review-check 2>&1 || true";
   for (const stage of ["intake", "design", "implement", "rework", "test", "deliver", "review", "closing"] as const) {
     for (const cmd of [
@@ -1780,17 +1785,27 @@ test("factory stages delegate ordinary compound shell and runner commands to sem
       assert.deepEqual(await stageRequest(stage, command(cmd)), [1, 1], stage + " " + cmd);
     }
     for (const blocked of [
-      "git status && rm -f dist/app.js",
       "git status || gh pr merge 42 --squash",
       "git --no-pager worktree remove .",
+      "gh api -X POST repos/org/repo/issues",
+    ]) {
+      assert.deepEqual(await stageRequest(stage, command(blocked)), [0, 0], stage + " " + blocked);
+    }
+  }
+
+  for (const stage of ["intake", "design", "review", "closing"] as const) {
+    for (const blocked of [
+      "git status && rm -f dist/app.js",
       "git diff -o patch.diff",
       "find src -delete",
       "find src -exec cat {} +",
       "ls -la && sh -c 'id'",
       "git status && cd ..",
       "NODE_OPTIONS=--require=x.js node --test",
-      "gh api -X POST repos/org/repo/issues",
       "git status && ls &",
+      "swift test 2>&1 | tail -n 20",
+      "vitest run src/app.test.ts",
+      "cargo test --lib",
     ]) {
       assert.deepEqual(await stageRequest(stage, command(blocked)), [0, 0], stage + " " + blocked);
     }
@@ -1802,19 +1817,14 @@ test("factory stages delegate ordinary compound shell and runner commands to sem
       "vitest run src/app.test.ts",
       "cargo test --lib",
       "CI=1 pytest tests/test_app.py",
+      "swift build",
+      "git status && rm -f dist/app.js",
+      "ls -la && bash -c 'echo ok'",
+      "git status && ls &",
     ]) {
       assert.deepEqual(await stageRequest(stage, command(cmd)), [1, 1], stage + " " + cmd);
     }
   }
-  for (const stage of ["intake", "design", "review", "closing"] as const) {
-    for (const cmd of ["swift test 2>&1 | tail -n 20", "vitest run src/app.test.ts", "cargo test --lib"]) {
-      assert.deepEqual(await stageRequest(stage, command(cmd)), [0, 0], stage + " " + cmd);
-    }
-  }
-  assert.deepEqual(await stageRequest("test", command("swift build")), [1, 1]);
-  assert.deepEqual(await stageRequest("deliver", command("swift build")), [0, 0]);
-  assert.deepEqual(await stageRequest("test", command("echo hi > src.ts 2>&1")), [0, 0]);
-  assert.deepEqual(await stageRequest("implement", command("echo hi > src.ts 2>&1")), [1, 1]);
   assert.deepEqual(await stageRequest("test", command("git status && git commit -m 'msg'")), [0, 0]);
   assert.deepEqual(await stageRequest("review", command("git status && git commit -m 'msg'")), [1, 1]);
 });
@@ -2042,42 +2052,67 @@ test("stage reads restrict global guidance to verified documentation and recheck
   } }), [1, 0]);
 });
 
-test("stage syntax checks require exactly -n and a verified local script in every segment", async t => {
+test("read-only stage syntax checks require verified local scripts while executable stages delegate shell scripts to Guardian", async t => {
   const cwd = await temp(t);
   await mkdir(join(cwd, "scripts"));
   const path = join(cwd, "scripts", "verify.sh");
   await writeFile(path, "echo example");
   await symlink(path, join(cwd, "link.sh"));
-  for (const cmd of ["bash -n scripts/verify.sh && sh -n scripts/verify.sh && zsh -n ./scripts/verify.sh && node --check app.js && echo OK",
+  for (const cmd of ["bash -n scripts/verify.sh && sh -n scripts/verify.sh && zsh -n ./scripts/verify.sh && echo OK",
     "sh -n scripts/verify.sh", "zsh -n scripts/verify.sh"]) {
-    assert.deepEqual(await stageRequest("test", command(cmd), { cwd }), [1, 1], cmd);
+    assert.deepEqual(await stageRequest("intake", command(cmd), { cwd }), [1, 1], cmd);
   }
   for (const cmd of ["bash -c id", "sh -c id", "zsh -e scripts/verify.sh", "bash -n -c id", "sh -ne scripts/verify.sh",
     "bash -n", "sh -n -", "bash -n link.sh", "sh -n ../verify.sh", "sh -n /dev/stdin", "bash -n scripts/verify.sh extra",
     "env sh -c id", "env -S 'sh -c id'", "cat scripts/verify.sh | sh", "bash -n scripts/verify.sh > out", "sh -n scripts/verify.sh && bash -c id",
     "bash -n scripts/verify.sh && rm out", "BASH_ENV=eval bash -n scripts/verify.sh", "./bash -n scripts/verify.sh"]) {
-    assert.deepEqual(await stageRequest("implement", command(cmd), { cwd }), [0, 0], cmd);
+    assert.deepEqual(await stageRequest("intake", command(cmd), { cwd }), [0, 0], cmd);
   }
-  assert.deepEqual(await stageRequest("test", command("bash -n scripts/verify.sh"), {
+  assert.deepEqual(await stageRequest("intake", command("bash -n scripts/verify.sh"), {
     cwd, during: () => writeFile(path, "echo changed"),
   }), [1, 0]);
+  assert.deepEqual(await stageRequest("implement", command("cat scripts/verify.sh | sh"), { cwd }), [0, 0]);
+  assert.deepEqual(await stageRequest("implement", command("bash -c 'source scripts/verify.sh'"), { cwd }), [1, 1]);
 });
 
-test("stage builds recognize standard scripts without granting opaque commands or lifecycle hooks", async t => {
+test("executable stages forward installer QA scripts, subshells, temp redirects, chmod, trap cleanup and custom npm scripts to Guardian", async t => {
   const cwd = await temp(t);
-  const manifest = (scripts: Record<string, unknown>) => writeFile(join(cwd, "package.json"), JSON.stringify({ scripts }));
-  for (const build of ["tsc", "tsc -b", "vite build", "tsc -b && vite build"]) {
-    await manifest({ build });
-    assert.deepEqual(await stageRequest("test", command("npm run build"), { cwd }), [1, 1]);
-    assert.deepEqual(await stageRequest("deliver", command("npm run build"), { cwd }), [0, 0]);
+  const installerQa = [
+    "set -euo pipefail",
+    "TMP=$(mktemp -d /tmp/example-install-check.XXXXXX)",
+    "trap 'rm -rf \"$TMP\"' EXIT",
+    'GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -o "$TMP/agent-amd64" ./cmd/agent',
+    'SHA_AMD64=$(shasum -a 256 "$TMP/agent-amd64" | awk \'{print $1}\')',
+    "# verify shell helper with temp shim",
+    'mkdir -p "$TMP/bin"',
+    'printf \'#!/usr/bin/env bash\\nexec shasum -a 256 "$@"\\n\' > "$TMP/bin/sha256sum"',
+    'chmod +x "$TMP/bin/sha256sum"',
+    "bash -c '",
+    "  source deploy/native/agent-lib.sh",
+    '  PATH="\'"$TMP/bin"\':$PATH"',
+    '  verify "\'"$TMP/agent-amd64"\'" "\'"$SHA_AMD64"\'"',
+    "  if (verify \"a\" \"0000000000000000000000000000000000000000000000000000000000000000\") 2>/dev/null; then exit 1; fi",
+    "'",
+  ].join("\n");
+  const bgServerTest = [
+    "./server --port 18080 > \"$TMP/server.log\" 2>&1 &",
+    "PID=$!",
+    "trap 'kill \"$PID\" 2>/dev/null || true; rm -rf \"$TMP\"' EXIT",
+    "curl -sf http://127.0.0.1:18080/health",
+  ].join("\n");
+  const nestedSubshell = "go test $(go list $(pwd))";
+  const literalMention = 'rg -n "git push" server/factory/local-checks.ts';
+  for (const stage of ["implement", "rework", "test", "deliver"] as const) {
+    for (const cmd of [installerQa, bgServerTest, nestedSubshell, literalMention, "npm run build", "npm test"]) {
+      assert.deepEqual(await stageRequest(stage, command(cmd), { cwd }), [1, 1], stage + " " + cmd.slice(0, 40));
+    }
   }
-  for (const scripts of [{ build: "vite build && sh -c id" }, { build: "tsc", prebuild: "other" }, { build: "tsc", postbuild: "other" }]) {
-    await manifest(scripts);
-    assert.deepEqual(await stageRequest("test", command("npm run build"), { cwd }), [0, 0]);
+  for (const stage of ["intake", "design", "review", "closing"] as const) {
+    assert.deepEqual(await stageRequest(stage, command(installerQa), { cwd }), [0, 0], stage);
   }
 });
 
-test("test stages allow verified read-only command substitutions and single-quoted multiline scripts while blocking escapes", async () => {
+test("test stages allow verified read-only command substitutions and single-quoted multiline scripts while blocking external gates", async () => {
   const goRace = "go test -race -count=1 $(go list ./... | grep -v '/internal/verify/modelcheck$')";
   const pyCheck = "python3 -c '\nimport re\nprint(len(re.findall(r\"a\", \"aa\")))\n'";
   for (const stage of ["implement", "rework", "test", "deliver"] as const) {
@@ -2089,19 +2124,17 @@ test("test stages allow verified read-only command substitutions and single-quot
     assert.deepEqual(await stageRequest(stage, command(pyCheck)), [0, 0], stage + " pyCheck");
   }
   for (const blocked of [
-    "go test $(rm -f dist/app.js)",
-    "go test $(sh -c 'id')",
     "go test $(gh pr merge 42 --squash)",
-    "go test $(echo hi > src.ts)",
-    "go test $(go list $(pwd))",
-    "git status\nrm -f dist/app.js",
+    "go test $(git push origin main)",
+    "go test $(git worktree remove .)",
+    "git status\nnpm publish",
   ]) {
     assert.deepEqual(await stageRequest("test", command(blocked)), [0, 0], blocked);
   }
   assert.deepEqual(await stageRequest("review", command('git commit -m "$(pwd)"')), [0, 0]);
 });
 
-test("factory stage review forwards heredocs, loops, variables, temp redirects, xargs inspect and token-named files to Guardian while enforcing hard red lines", async t => {
+test("factory stage review forwards heredocs, loops, variables, temp redirects, xargs inspect and token-named files to Guardian while blocking secrets and external gates", async t => {
   const cwd = await temp(t);
   await mkdir(join(cwd, "src"));
   await writeFile(join(cwd, "src", "token.ts"), "export const count = 1;\n");
@@ -2130,11 +2163,7 @@ test("factory stage review forwards heredocs, loops, variables, temp redirects, 
   }
 
   for (const blocked of [
-    command("find src | xargs rm -f"),
-    command("echo id | xargs sh -c"),
-    command("cd .. && ls"),
-    command("cd /etc && ls"),
-    command("go test ./... > src/out.log 2>&1"),
+    command("echo 42 | xargs gh pr merge"),
     command("echo API_TOKEN=ghp_123456789012345678901234567890123456"),
     command("cat .env"),
     fileRequest("read_file", { Path: ".env" }, { type: "read", filePath: ".env" }),
@@ -2181,48 +2210,27 @@ for (const m of text.matchAll(/event/g)) console.log(m[0]);
   assert.equal(f.responses.length, 1);
 });
 
-test("compound project checks verify real script shapes and never skip lifecycle proof", async t => {
-  const cwd = await temp(t);
-  const manifest = join(cwd, "package.json");
-  execFileSync("git", ["init", "-q"], { cwd });
-  const check = "npm run check && echo STRICT && ./node_modules/.bin/tsc --noEmit --noUnusedLocals && git diff --check && git diff --cached --check";
-  const lint = "npm run lint && npm run typecheck && npm run test && node scripts/check.mjs && git apply --reverse --check /tmp/demo.patch";
-  const scripts = {
-    check: "npm run typecheck && npm test", typecheck: "tsc --noEmit", lint: "eslint src --max-warnings 0",
-    test: "node --test server/invariants.property.test.ts client/ui/tokens.test.ts",
-  };
-  const set = (extra: Record<string, string>) => writeFile(manifest, JSON.stringify({ scripts: { ...scripts, ...extra } }));
-  for (const cmd of [check, lint, "CI=1 npm test -- --test-only", "env npm run check | head"]) {
-    assert.deepEqual(await stageRequest("test", command(cmd), { cwd }), [0, 0]);
-  }
-  await set({});
-  for (const cmd of [check, lint]) assert.deepEqual(await stageRequest("test", command(cmd), { cwd }), [1, 1], cmd);
-  for (const test of ["node --test ../outside.test.ts", "node --test a.test.ts && rm file", "node --test --eval code", "node --test /outside.test.ts"]) {
-    await set({ test });
-    assert.deepEqual(await stageRequest("test", command(check), { cwd }), [0, 0]);
-  }
-  const composed = { check: "npm run lint && npm run typecheck && npm test" };
-  await set(composed);
-  assert.deepEqual(await stageRequest("test", command(check), { cwd }), [1, 1]);
-  const invalidScripts: Record<string, string>[] = [{ lint: "npm run check" }, { postlint: "unknown" }, { lint: "eslint src && sudo id" }];
-  for (const invalid of invalidScripts) {
-    await set({ ...composed, ...invalid });
-    assert.deepEqual(await stageRequest("test", command(check), { cwd }), [0, 0]);
-  }
-  await set({});
-  assert.deepEqual(await stageRequest("test", command(check), { cwd, during: () => set({ posttest: "unknown" }) }), [1, 0]);
-});
-
-test("execution stage red lines survive wrappers, substitutions, continuations and control flow", async () => {
+test("execution stage external publication gates survive wrappers, substitutions, continuations, traps and control flow", async () => {
   for (const cmd of [
-    "echo ok\nr\\\nm output", "set -e; (sudo id)", "for f in *; do rm \"$f\"; done",
-    "if true; then git worktree remove .; fi", 'echo "$(git branch -D feature)"',
-    "cat <<END\n$(rm output)\nEND", "diff <(rm x) <(echo x)", "echo ok | env bash -c id",
-    "env CI=1 git push origin fix/demo", "command gh pr edit 1", "env npm publish",
-    "npm --silent run deploy", "git apply --check --apply x", "git apply x", "gh api repos/demo -fkey=value",
-    "node -e code --test", "node --test -ecode", "node --test --eval=code", "node --test -r hidden",
-    "git diff \\\n --output=result", "find . -exec echo {} +", "rg --pre=runner a", "cat file | tee /tmp/out",
-    "echo hi > ../outside", "echo hi > /etc/example", "echo ok && bash -c id",
+    "echo ok\ng\\\nit push origin feat/demo",
+    "if true; then git worktree remove .; fi",
+    'echo "$(git branch -D feature)"',
+    "echo `git push origin main`",
+    "cat <<END\n$(gh pr merge 42 --squash)\nEND",
+    "diff <(gh release create v1) <(echo x)",
+    "echo ok | env bash -c 'git worktree remove .'",
+    "env -S 'git push origin main'",
+    "env CI=1 git push origin fix/demo",
+    "git -c user.name=bot push origin fix/demo",
+    "command gh pr edit 1 --title x",
+    "env npm publish",
+    "npm --silent run deploy",
+    "cargo publish",
+    "docker push example/app:latest",
+    "gh api repos/demo -fkey=value",
+    "trap 'git push origin main' EXIT",
+    "eval 'gh pr merge 42'",
+    "echo ok && bash -c 'gh pr close 1'",
   ]) {
     for (const stage of ["test", "implement", "rework", "deliver"] as const) {
       assert.deepEqual(await stageRequest(stage, command(cmd)), [0, 0], stage + " " + cmd);
@@ -2263,29 +2271,10 @@ test("factory review preserves bounded tool identity and full command metadata",
   const text = "echo ok\n".repeat(540);
   assert.deepEqual(await stageRequest("test", { ...command(text), title: text }), [1, 1]);
   assert.deepEqual(await stageRequest("test", { ...command(text), title: text + "cat .env" }), [0, 0]);
-  assert.deepEqual(await stageRequest("test", command(text + "rm file")), [0, 0]);
+  assert.deepEqual(await stageRequest("test", command(text + "git push origin feat/demo")), [0, 0]);
   for (const stage of ["intake", "design", "review", "closing"] as const) {
     for (const cmd of ["node -e 'console.log(1)'", "git branch new", "git stash", "git tag v1", "go env -w X=Y", "echo hi > out"]) {
       assert.deepEqual(await stageRequest(stage, command(cmd)), [0, 0], stage + " " + cmd);
     }
-  }
-});
-
-test("compound proof binds package checks to the selected directory", async t => {
-  const cwd = await temp(t);
-  const sub = join(cwd, "client");
-  await mkdir(sub);
-  const write = (dir: string, test: string) => writeFile(join(dir, "package.json"), JSON.stringify({ scripts: { test } }));
-  const request = command("cd client && npm test");
-  await write(cwd, "node --test");
-  assert.deepEqual(await stageRequest("test", request, { cwd }), [0, 0]);
-  await write(sub, "unknown");
-  assert.deepEqual(await stageRequest("test", request, { cwd }), [0, 0]);
-  await write(sub, "node --test");
-  assert.deepEqual(await stageRequest("test", request, { cwd }), [1, 1]);
-  assert.deepEqual(await stageRequest("test", request, { cwd, during: () => write(sub, "unknown") }), [1, 0]);
-  await symlink(sub, join(cwd, "linked"));
-  for (const cmd of ["cd linked && npm test", "env -u CI rm out", "<input rm output", "git apply -- --stat", "env -C client npm test"]) {
-    assert.deepEqual(await stageRequest("test", command(cmd), { cwd }), [0, 0], cmd);
   }
 });

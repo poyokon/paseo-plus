@@ -175,7 +175,7 @@ export function classifyOperation(request: Permission, cwd: string, stageReview 
     const pr = pullRequest(command, outsideSandbox);
     return pr ? { operation: pr } : { reject: "publication_blocked" };
   }
-  if (/\b(?:git\s+(?:[^\n;&|]*\s+)?push|gh\s+(?:[^\n;&|]*\s+)?pr\s+create)\b/i.test(command)) return { reject: "publication_blocked" };
+  if (!stageReview && /\b(?:git\s+(?:[^\n;&|]*\s+)?push|gh\s+(?:[^\n;&|]*\s+)?pr\s+create)\b/i.test(command)) return { reject: "publication_blocked" };
   const local = !otherDirectory && localOperation(command, outsideSandbox);
   if (local) return { operation: local };
   return {
