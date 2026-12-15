@@ -6,23 +6,24 @@ import { Icon, ScrollView, SettingsSwitch, TextInput } from "@getpaseo/plugin/cl
 import { useMemo, useRef, useState } from "react";
 import { Pressable, View } from "react-native";
 import {
-  FACTORY_LOCAL_CHECKS, FACTORY_GATE_POLICIES, FACTORY_GATE_POLICY_LABELS, FACTORY_ROLE_LABELS, FACTORY_TEMPLATES,
-  FactorySettingsSchema, factoryControlRunRpc, factoryResolveGateRpc, factoryRespondPermissionRpc, factorySettings,
-  factoryStartRunRpc, manualCompleteTarget, mergeConfirmation, type FactoryControlRunInput, type FactoryOverviewSnapshot,
-  type FactoryResolveGateInput, type FactoryRun, type FactoryProfileInfo, type FactorySettings, type FactoryStageId,
+  FACTORY_LOCAL_CHECKS, FACTORY_GATE_POLICIES, FACTORY_GATE_POLICY_LABELS, FACTORY_ROLE_LABELS, FACTORY_STAGE_META,
+  FACTORY_TEMPLATES, FactorySettingsSchema, factoryControlRunRpc, factoryResolveGateRpc, factoryRespondPermissionRpc,
+  factorySettings, factoryStartRunRpc, manualCompleteTarget, mergeConfirmation, type FactoryControlRunInput,
+  type FactoryOverviewSnapshot, type FactoryResolveGateInput, type FactoryRun, type FactoryProfileInfo,
+  type FactorySettings, type FactoryStageId,
 } from "../../shared/factory";
 import { FactoryFlowchart } from "./flowchart";
-import { extractGateChoices, formatGateChoiceNote, type GateChoice } from "./format";
+import { extractGateChoices, formatGateChoiceNote, summarizeDecisionText, type GateChoice } from "./format";
 import {
   FactoryButton, FactoryCard, FactoryErrorBoundary, FactoryFactPill, FactoryFormattedText, FactoryGhostButton,
   FactoryLink, FactoryNotices, FactoryProgressBar, factoryReadOnly, factoryStyles, FactoryTag, FactoryText,
   useFactoryToast, useOpenAgent, type FactoryTheme,
 } from "./ui";
 import {
-  buildDecisionBrief, controlActionKinds, formatElapsed, gateActionKinds, gateDecision, gateKindLabel,
-  historyEventLabel, IMPERIAL_COPY, isActiveRun, isRunWorkspaceArchived, localCheckHint, needsUserAttention,
-  partitionProjectRuns, permissionDisabled, pickWorkspaceRun, runProgressFraction, runStatusPresentation, runTitle,
-  stageStatusPresentation, stageTitle,
+  buildDecisionBrief, controlActionKinds, formatDetailSubtitle, formatElapsed, formatRunElapsed,
+  formatRunProgressSummary, gateActionKinds, gateDecision, gateKindLabel, historyEventLabel, IMPERIAL_COPY,
+  isActiveRun, isRunWorkspaceArchived, localCheckHint, needsUserAttention, partitionProjectRuns, permissionDisabled,
+  pickWorkspaceRun, runProgressFraction, runStatusPresentation, runTitle, stageStatusPresentation, stageTitle,
 } from "./model";
 import { FactoryRoster } from "./roster";
 import { factoryPanelRunId, useFactoryClock, useFactoryDraft, useFactoryFeed } from "./store";
@@ -711,12 +712,27 @@ function FactoryLines({ theme, label, values }: { theme: FactoryTheme; label: st
 
 function StageElapsed({ theme, run, id }: { theme: FactoryTheme; run: FactoryRun; id: FactoryStageId }) {
   const stage = run.stages.find(item => item.id === id);
-  const running = run.status === "running" && run.currentStageId === id && !stage?.finishedAt;
+  const terminal = Boolean(FACTORY_STAGE_META[id].isTerminal);
+  const running = !terminal && run.status === "running" && run.currentStageId === id && !stage?.finishedAt;
   const now = useFactoryClock(running);
+  if (terminal) {
+    if (run.status !== "completed" && run.status !== "canceled") return null;
+    const total = formatElapsed(run.createdAt, run.completedAt ?? run.updatedAt, Date.parse(run.updatedAt));
+    return total === "—" ? null : <FactoryText theme={theme} kind="small" tone="muted">总耗时 {total}</FactoryText>;
+  }
   if (!stage?.startedAt) return null;
   return <FactoryText theme={theme} kind="small" tone="muted">
     耗时 {formatElapsed(stage.startedAt, stage.finishedAt, running ? now : Date.parse(run.updatedAt))}
   </FactoryText>;
+}
+
+function RunElapsed({ theme, run }: { theme: FactoryTheme; run: FactoryRun }) {
+  const stage = run.stages.find(item => item.id === run.currentStageId);
+  const running = run.status === "running" && !stage?.finishedAt;
+  const now = useFactoryClock(running);
+  const label = formatRunElapsed(run, running ? now : Date.parse(run.updatedAt));
+  if (!label) return null;
+  return <FactoryText theme={theme} kind="small" tone="muted">{label}</FactoryText>;
 }
 
 export function FactoryStageDetail({ theme, layout, run, selected }: Surface & { run: FactoryRun; selected: FactoryStageId }) {
@@ -843,47 +859,62 @@ function RunSummaryCard({
 }) {
   const { theme, layout, navigation, host } = props;
   const [expanded, setExpanded] = useState(false);
+  const [showReport, setShowReport] = useState(false);
   const openAgent = useOpenAgent(run.workspaceId, navigation, host.id, overview, workspaceArchived);
+  const active = isActiveRun(run);
   const agentId = run.pendingPermission?.agentId ?? run.activeAgentId ??
     run.stages.find(stage => stage.id === run.currentStageId)?.agentId ?? run.roleAgents[run.currentRole]?.agentId;
+  const showAgentAction = Boolean(active && !workspaceArchived && agentId && (!overview || navigation));
   const [label, tone] = runStatusPresentation(run);
   const progress = runProgressFraction(run);
-  const result = !isActiveRun(run) && (run.deliveryReport || run.history.at(-1)?.detail);
-  const location = [run.projectName, run.workspaceName].filter(Boolean).join(" / ");
+  const rawResult = !active ? (run.deliveryReport || run.history.at(-1)?.detail || null) : null;
+  const resultSummary = rawResult ? summarizeDecisionText(rawResult, 160).brief : "";
+  const deliveryReport = run.deliveryReport?.trim() ? run.deliveryReport : null;
+  const location = formatDetailSubtitle(run);
   const renderControls = showControls && !isInterruptedUrgent(run);
+  const reworkTagLabel = run.status === "completed"
+    ? `历史返工 ${run.reworkCount} 轮`
+    : run.status === "canceled"
+      ? `返工 ${run.reworkCount} 轮`
+      : `返工 ${run.reworkCount} / ${run.maxAutoRework}`;
+  const reworkTagTone = run.status === "completed" || run.status === "canceled" ? "muted" : "warning";
   return <FactoryCard theme={theme} compact={layout.compact}>
     <View style={factoryStyles.row}>
       <FactoryTag theme={theme} label={label} tone={tone} />
       {workspaceArchived && <FactoryTag theme={theme} label="工作区已归档" icon="Archive" tone="muted" />}
       <FactoryText theme={theme} kind="title">{runTitle(run)}</FactoryText>
     </View>
-    {(overview || workspaceArchived) && location && <FactoryText theme={theme} kind="small" tone="muted">{location}</FactoryText>}
+    {(overview || workspaceArchived) && location ? <FactoryText theme={theme} kind="small" tone="muted">{location}</FactoryText> : null}
     <FactoryProgressBar theme={theme} ratio={progress.ratio} tone={tone} />
     <View style={factoryStyles.row}>
-      <FactoryText theme={theme} kind="small">
-        {progress.completed} / {progress.total} 阶段 · {stageTitle(run, run.currentStageId)} · {FACTORY_ROLE_LABELS[run.currentRole]}
-      </FactoryText>
-      <StageElapsed theme={theme} run={run} id={run.currentStageId} />
-      {run.reworkCount > 0 && <FactoryTag theme={theme} label={`返工 ${run.reworkCount} / ${run.maxAutoRework}`} tone="warning" />}
+      <FactoryText theme={theme} kind="small">{formatRunProgressSummary(run)}</FactoryText>
+      <RunElapsed theme={theme} run={run} />
+      {run.reworkCount > 0 && <FactoryTag theme={theme} label={reworkTagLabel} tone={reworkTagTone} />}
     </View>
     <FactoryText theme={theme} kind="small" tone="muted">
       创建于 {new Date(run.createdAt).toLocaleString()} · 更新于 {new Date(run.updatedAt).toLocaleString()}
       {run.completedAt ? ` · 结束于 ${new Date(run.completedAt).toLocaleString()}` : ""}
     </FactoryText>
-    {result && <FactoryText theme={theme} selectable lines={4}>{result}</FactoryText>}
+    {resultSummary ? <FactoryText theme={theme} selectable lines={2}>{resultSummary}</FactoryText> : null}
     <View style={factoryStyles.row}>
       {onStart && <FactoryButton theme={theme} label="发起新差事" variant="primary" icon="Plus" onPress={onStart} />}
-      {agentId && (!(overview || workspaceArchived) || navigation) && (
+      {showAgentAction && agentId && (
         <FactoryButton theme={theme} size="sm" icon="MessageSquare" label="当前岗位对话" onPress={() => openAgent(agentId)} />
       )}
-      <FactoryGhostButton theme={theme} label={expanded ? "收起原始需求" : "原始需求"} icon={expanded ? "ChevronUp" : "ChevronDown"}
-        active={expanded} onPress={() => setExpanded(!expanded)} />
+      {run.prUrl && <FactoryLink theme={theme} label="打开 PR" url={run.prUrl} />}
+      {run.reviewUrl && <FactoryLink theme={theme} label="打开评审" url={run.reviewUrl} />}
       {run.issueNumber !== null && (run.issueUrl
         ? <FactoryLink theme={theme} label={`Issue #${run.issueNumber}`} url={run.issueUrl} />
         : <FactoryTag theme={theme} label={`Issue #${run.issueNumber}`} icon="FileText" tone="info" />)}
-      {run.prUrl && <FactoryLink theme={theme} label="打开 PR" url={run.prUrl} />}
-      {run.reviewUrl && <FactoryLink theme={theme} label="打开评审" url={run.reviewUrl} />}
+      {deliveryReport && (
+        <FactoryGhostButton theme={theme} label={showReport ? "收起交付报告" : "查阅交付报告"}
+          icon={showReport ? "ChevronUp" : "ChevronDown"} active={showReport}
+          onPress={() => setShowReport(!showReport)} />
+      )}
+      <FactoryGhostButton theme={theme} label={expanded ? "收起原始需求" : "原始需求"} icon={expanded ? "ChevronUp" : "ChevronDown"}
+        active={expanded} onPress={() => setExpanded(!expanded)} />
     </View>
+    {showReport && deliveryReport && <FactoryFormattedText theme={theme} text={deliveryReport} boxed />}
     {expanded && <FactoryFormattedText theme={theme} text={run.requirement} boxed />}
     {renderControls && <FactoryRunControls theme={theme} run={run} readOnly={readOnly} workspaceArchived={workspaceArchived} />}
   </FactoryCard>;
@@ -919,6 +950,7 @@ export function FactoryRunRecordDetail({
   workspaceArchived?: boolean;
 }) {
   const { theme, layout, host } = props;
+  const [showArchiveTabs, setShowArchiveTabs] = useState(false);
   const [section, setSection] = useState<DetailSection>("进度与流程");
   const [selection, setSelection] = useState<{ runId: string; stageId: FactoryStageId; current: FactoryStageId } | null>(null);
   const selected = selection?.runId === run.id ? selection : null;
@@ -929,30 +961,41 @@ export function FactoryRunRecordDetail({
     </FactoryErrorBoundary>
     <FactoryRunSummary key={run.id} props={props} run={run} readOnly={readOnly} overview={overview} workspaceArchived={workspaceArchived} />
     <View style={factoryStyles.row}>
-      {detailSections.map(name => <FactoryButton key={name} theme={theme} label={name} selected={section === name}
-        onPress={() => {
-          if (name === "阶段详情" && !selected) {
-            setSelection({ runId: run.id, stageId, current: run.currentStageId });
-          }
-          setSection(name);
-        }} />)}
+      <FactoryGhostButton
+        theme={theme}
+        icon={showArchiveTabs ? "ChevronUp" : "ChevronDown"}
+        active={showArchiveTabs}
+        label={showArchiveTabs ? "收起完整卷宗" : "查阅完整卷宗（流程 · 阶段 · 岗位 · 时间线）"}
+        onPress={() => setShowArchiveTabs(!showArchiveTabs)}
+      />
     </View>
-    {selected && stageId !== run.currentStageId && <FactoryButton theme={theme} variant="primary"
-      label={`${selected.current !== run.currentStageId ? "已推进到" : "当前为"}${stageTitle(run, run.currentStageId)} · 回到当前阶段`}
-      onPress={() => {
-        setSelection({ runId: run.id, stageId: run.currentStageId, current: run.currentStageId });
-        setSection("阶段详情");
-      }} />}
-    <FactoryErrorBoundary theme={theme} label={section} key={run.id + section + (section === "阶段详情" ? stageId : "")}>
-      {section === "进度与流程" && <FactoryFlowchart theme={theme} layout={layout} run={run} selected={stageId}
-        onSelect={next => {
-          setSelection({ runId: run.id, stageId: next, current: run.currentStageId });
+    {showArchiveTabs && <>
+      <View style={factoryStyles.row}>
+        {detailSections.map(name => <FactoryButton key={name} theme={theme} size="sm" label={name} selected={section === name}
+          onPress={() => {
+            if (name === "阶段详情" && !selected) {
+              setSelection({ runId: run.id, stageId, current: run.currentStageId });
+            }
+            setSection(name);
+          }} />)}
+      </View>
+      {selected && stageId !== run.currentStageId && <FactoryButton theme={theme} variant="primary"
+        label={`${selected.current !== run.currentStageId ? "已推进到" : "当前为"}${stageTitle(run, run.currentStageId)} · 回到当前阶段`}
+        onPress={() => {
+          setSelection({ runId: run.id, stageId: run.currentStageId, current: run.currentStageId });
           setSection("阶段详情");
         }} />}
-      {section === "阶段详情" && <FactoryStageDetail theme={theme} layout={layout} run={run} selected={stageId} />}
-      {section === "团队岗位" && <FactoryRoster {...props} run={run} snapshot={snapshot} hostId={host.id} overview={overview} workspaceArchived={workspaceArchived} />}
-      {section === "完整时间线" && <FactoryRunTimeline theme={theme} layout={layout} run={run} />}
-    </FactoryErrorBoundary>
+      <FactoryErrorBoundary theme={theme} label={section} key={run.id + section + (section === "阶段详情" ? stageId : "")}>
+        {section === "进度与流程" && <FactoryFlowchart theme={theme} layout={layout} run={run} selected={stageId}
+          onSelect={next => {
+            setSelection({ runId: run.id, stageId: next, current: run.currentStageId });
+            setSection("阶段详情");
+          }} />}
+        {section === "阶段详情" && <FactoryStageDetail theme={theme} layout={layout} run={run} selected={stageId} />}
+        {section === "团队岗位" && <FactoryRoster {...props} run={run} snapshot={snapshot} hostId={host.id} overview={overview} workspaceArchived={workspaceArchived} />}
+        {section === "完整时间线" && <FactoryRunTimeline theme={theme} layout={layout} run={run} />}
+      </FactoryErrorBoundary>
+    </>}
   </>;
 }
 
@@ -1036,7 +1079,7 @@ function ActiveRunStrip({
       <FactoryText theme={theme} kind="small" tone="muted">
         {stageTitle(run, run.currentStageId)} · {FACTORY_ROLE_LABELS[run.currentRole]}
       </FactoryText>
-      <StageElapsed theme={theme} run={run} id={run.currentStageId} />
+      <RunElapsed theme={theme} run={run} />
       {onStart && <FactoryButton theme={theme} size="sm" icon="Plus" label="发起新差事" onPress={onStart} />}
       {onReturnBoard && <FactoryGhostButton theme={theme} label="返回看板" onPress={onReturnBoard} />}
       <FactoryGhostButton theme={theme}
@@ -1062,6 +1105,12 @@ function CompactOverseeCard({
   const [label, tone] = runStatusPresentation(run);
   const progress = runProgressFraction(run);
   const runningControls = controlActionKinds(run, workspaceArchived, Boolean(manualCompleteTarget(run))).length > 0;
+  const reworkTagLabel = run.status === "completed"
+    ? `历史返工 ${run.reworkCount} 轮`
+    : run.status === "canceled"
+      ? `返工 ${run.reworkCount} 轮`
+      : `返工 ${run.reworkCount} / ${run.maxAutoRework}`;
+  const reworkTagTone = run.status === "completed" || run.status === "canceled" ? "muted" : "warning";
   return <FactoryCard theme={theme} compact>
     <View style={factoryStyles.row}>
       <FactoryTag theme={theme} label={label} tone={tone} />
@@ -1072,11 +1121,9 @@ function CompactOverseeCard({
     </View>
     <FactoryProgressBar theme={theme} ratio={progress.ratio} tone={tone} />
     <View style={factoryStyles.row}>
-      <FactoryText theme={theme} kind="small" tone="muted">
-        {progress.completed} / {progress.total} 阶段 · {stageTitle(run, run.currentStageId)} · {FACTORY_ROLE_LABELS[run.currentRole]}
-      </FactoryText>
-      <StageElapsed theme={theme} run={run} id={run.currentStageId} />
-      {run.reworkCount > 0 && <FactoryTag theme={theme} label={`返工 ${run.reworkCount} / ${run.maxAutoRework}`} tone="warning" />}
+      <FactoryText theme={theme} kind="small" tone="muted">{formatRunProgressSummary(run)}</FactoryText>
+      <RunElapsed theme={theme} run={run} />
+      {run.reworkCount > 0 && <FactoryTag theme={theme} label={reworkTagLabel} tone={reworkTagTone} />}
     </View>
     {runningControls && <FactoryRunControls theme={theme} run={run} readOnly={readOnly} workspaceArchived={workspaceArchived} />}
     <View style={factoryStyles.row}>

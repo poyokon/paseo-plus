@@ -4,7 +4,10 @@ import { Fragment, useState } from "react";
 import { Pressable, View } from "react-native";
 import { FACTORY_ROLE_LABELS, type FactoryRun, type FactoryStageId } from "../../shared/factory";
 import { buildFlowGrid, buildFlowView, stageTitle } from "./model";
-import { FactoryCard, factoryStyles, FactoryTag, FactoryText, toneColor, type FactoryTheme } from "./ui";
+import {
+  FactoryCard, FactoryFormattedText, FactoryGhostButton, factoryStyles, FactoryTag, FactoryText, toneColor,
+  type FactoryTheme,
+} from "./ui";
 
 type FlowNode = ReturnType<typeof buildFlowView>["nodes"][number];
 
@@ -47,59 +50,106 @@ export function FactoryFlowchart({ theme, layout, run, selected, onSelect }: Pic
   onSelect(id: FactoryStageId): void;
 }) {
   const [width, setWidth] = useState(0);
+  const [expandedReworkRunId, setExpandedReworkRunId] = useState<string | null>(null);
   const flow = buildFlowView(run);
   const { rows, tileWidth, connectorWidth, columns } = buildFlowGrid(flow, width, layout.compact);
+  const hasRework = run.reworkCount > 0 || run.currentStageId === "rework";
+  const showReworkHistory = expandedReworkRunId === run.id;
+  const historicalReworkLabel = run.status === "completed"
+    ? `历史返工 ${run.reworkCount} 轮（均已闭环）`
+    : run.status === "canceled"
+      ? `曾经历返工 ${run.reworkCount} 轮`
+      : `历史返工 ${run.reworkCount} 轮（已处理）`;
 
   return (
     <FactoryCard theme={theme} compact={layout.compact}>
       <FactoryText theme={theme} kind="title">交付进度</FactoryText>
       <View onLayout={({ nativeEvent }) => setWidth(nativeEvent.layout.width)} style={{ paddingBottom: 8 }}>
         {width <= 0 ? <FactoryText theme={theme} tone="muted">正在布局交付进度…</FactoryText> :
-          rows.map(({ items, nextRowConnector }, row) => (
+          rows.map(({ items, nextRowConnector }) => (
           <Fragment key={items[0].node.id}>
-            <View style={{ flexDirection: row % 2 ? "row-reverse" : "row", alignItems: "stretch" }}>
+            <View style={{ flexDirection: "row", alignItems: "stretch" }}>
               {items.map(({ node, index, connector }) => (
                 <Fragment key={node.id}>
                   <StageTile theme={theme} item={node} index={index} width={tileWidth}
                     selected={node.id === selected} onSelect={() => onSelect(node.id)} />
                   {connector && <View style={{ width: connectorWidth, alignItems: "center", justifyContent: "center" }}>
-                    <Icon name={row % 2 ? "ArrowLeft" : "ArrowRight"} size={16} color={toneColor(theme, connector.tone)} />
+                    <Icon name="ArrowRight" size={16} color={toneColor(theme, connector.tone)} />
                   </View>}
                 </Fragment>
               ))}
             </View>
-            {nextRowConnector && <FlowRowConnector color={toneColor(theme, nextRowConnector.tone)}
-              tileWidth={tileWidth} right={columns > 1 && row % 2 === 0} />}
+            {nextRowConnector && <FlowRowConnector color={toneColor(theme, nextRowConnector.tone)} columns={columns} />}
           </Fragment>
         ))}
       </View>
-      {(run.reworkCount > 0 || run.currentStageId === "rework") && <View style={factoryStyles.stack}>
-        <View style={factoryStyles.row}>
-          <FactoryTag theme={theme} label={`返工轮次 ${flow.rework.round}`}
-            icon="RotateCcw" tone={run.reworkCount ? "warning" : "muted"} />
-          {flow.rework.loops.map(loop => (
-            <FactoryTag key={loop.from} theme={theme}
-              label={`${stageTitle(run, loop.from)} ↺ ${stageTitle(run, loop.via)} → ${stageTitle(run, loop.to)}`}
-              tone={loop.active ? "warning" : loop.used ? "info" : "muted"} />
-          ))}
+      {hasRework && (flow.rework.active ? (
+        <View style={factoryStyles.stack}>
+          <View style={factoryStyles.row}>
+            <FactoryTag theme={theme} label={`返工轮次 ${flow.rework.round}`}
+              icon="RotateCcw" tone={run.reworkCount ? "warning" : "muted"} />
+            {flow.rework.loops.map(loop => (
+              <FactoryTag key={loop.from} theme={theme}
+                label={`${stageTitle(run, loop.from)} ↺ ${stageTitle(run, loop.via)} → ${stageTitle(run, loop.to)}`}
+                tone={loop.active ? "warning" : loop.used ? "info" : "muted"} />
+            ))}
+          </View>
+          <StageTile theme={theme} item={flow.rework}
+            selected={selected === "rework"} onSelect={() => onSelect("rework")} />
+          {flow.rework.summary && <FactoryText theme={theme} tone="warning">最近驳回 · {flow.rework.summary}</FactoryText>}
         </View>
-        <StageTile theme={theme} item={flow.rework}
-          selected={selected === "rework"} onSelect={() => onSelect("rework")} />
-        {flow.rework.summary && <FactoryText theme={theme} tone="warning">最近驳回 · {flow.rework.summary}</FactoryText>}
-      </View>}
+      ) : (
+        <View style={factoryStyles.stack}>
+          <View style={factoryStyles.row}>
+            <FactoryText theme={theme} kind="small" tone="muted">{historicalReworkLabel}</FactoryText>
+            <FactoryGhostButton
+              theme={theme}
+              label={showReworkHistory ? "收起返工记录" : "展开返工记录"}
+              icon={showReworkHistory ? "ChevronUp" : "ChevronDown"}
+              active={showReworkHistory}
+              onPress={() => setExpandedReworkRunId(showReworkHistory ? null : run.id)}
+            />
+          </View>
+          {showReworkHistory && (
+            <View style={factoryStyles.stack}>
+              <View style={factoryStyles.row}>
+                <FactoryTag theme={theme} label={`返工轮次 ${flow.rework.round}`} icon="RotateCcw" tone="muted" />
+                {flow.rework.loops.filter(loop => loop.used).map(loop => (
+                  <FactoryTag key={loop.from} theme={theme}
+                    label={`${stageTitle(run, loop.from)} ↺ ${stageTitle(run, loop.via)} → ${stageTitle(run, loop.to)}`}
+                    tone="muted" />
+                ))}
+              </View>
+              <StageTile theme={theme} item={flow.rework}
+                selected={selected === "rework"} onSelect={() => onSelect("rework")} />
+              {flow.rework.summary && (
+                <FactoryFormattedText theme={theme} kind="small" tone="muted" text={flow.rework.summary} boxed />
+              )}
+            </View>
+          )}
+        </View>
+      ))}
     </FactoryCard>
   );
 }
 
-function FlowRowConnector({ color, tileWidth, right }: {
+function FlowRowConnector({ color, columns }: {
   color: string;
-  tileWidth: number | undefined;
-  right: boolean;
+  columns: number;
 }) {
+  if (columns <= 1) {
+    return (
+      <View pointerEvents="none" style={{ alignItems: "center", paddingVertical: 2 }}>
+        <View style={{ width: 2, height: 6, backgroundColor: color }} />
+        <Icon name="ArrowDown" size={16} color={color} />
+      </View>
+    );
+  }
   return (
-    <View pointerEvents="none" style={{ width: tileWidth, alignSelf: right ? "flex-end" : "flex-start", alignItems: "center" }}>
-      <View style={{ width: 2, height: 6, backgroundColor: color }} />
-      <Icon name="ArrowDown" size={18} color={color} />
+    <View pointerEvents="none" style={{ flexDirection: "row", alignItems: "center", gap: 8, paddingVertical: 4 }}>
+      <View style={{ flex: 1, height: 1, backgroundColor: color, opacity: 0.35 }} />
+      <Icon name="ChevronDown" size={14} color={color} />
+      <View style={{ flex: 1, height: 1, backgroundColor: color, opacity: 0.35 }} />
     </View>
   );
 }
