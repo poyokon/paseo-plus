@@ -1,4 +1,5 @@
 import { basename } from "node:path";
+import { validStart } from "./buckets";
 import {
   AntigravityParentIndex,
   createTokenParserState,
@@ -31,6 +32,11 @@ export interface NativeParentLink {
   parentSessionId: string;
 }
 
+export interface NativeActiveSession {
+  provider: string;
+  sessionId: string;
+}
+
 interface TrackedFile extends NativeLogPosition {
   state: ParserState;
 }
@@ -55,20 +61,24 @@ export class NativeLogTailer {
   private readonly agyParents = new AntigravityParentIndex();
   private readonly onCall: (call: NativeLogCall, previous: NativeLogCall | null) => void;
   private readonly onParentLinks?: (links: readonly NativeParentLink[]) => void;
+  private readonly onActiveSessions?: (sessions: readonly NativeActiveSession[]) => void;
   private readonly now: () => number;
   private polling: Promise<boolean> | null = null;
   private latestAgyParents = new Map<string, string>();
+  private latestAgyActive = new Set<string>();
 
   constructor(options: {
     roots?: NativeLogRoot[];
     now?: () => number;
     onCall: (call: NativeLogCall, previous: NativeLogCall | null) => void;
     onParentLinks?: (links: readonly NativeParentLink[]) => void;
+    onActiveSessions?: (sessions: readonly NativeActiveSession[]) => void;
   }) {
     this.roots = options.roots ?? defaultNativeLogRoots();
     this.now = options.now ?? Date.now;
     this.onCall = options.onCall;
     this.onParentLinks = options.onParentLinks;
+    this.onActiveSessions = options.onActiveSessions;
   }
 
   async poll(rescan: boolean): Promise<boolean> {
@@ -80,9 +90,35 @@ export class NativeLogTailer {
     return run;
   }
 
+  private async refreshAgyMetadata(now: number): Promise<void> {
+    const agyRoots = this.roots.filter((r) => r.source === "antigravity").map((r) => r.path);
+    if (agyRoots.length === 0) return;
+    const snap = await this.agyParents.resolveSnapshot(agyRoots, now);
+    this.latestAgyParents = snap.parents;
+    this.latestAgyActive = snap.activeSessions;
+    for (const file of this.files.values()) {
+      if (file.source === "antigravity" && !file.state.parentSessionId) {
+        const dbParent = this.latestAgyParents.get(file.state.sessionId) ?? null;
+        if (dbParent && dbParent !== file.state.sessionId) {
+          file.state.parentSessionId = dbParent;
+          file.state.agyLeadingSystem = false;
+        }
+      }
+    }
+    this.emitParentLinks();
+    if (this.onActiveSessions) {
+      const sessions: NativeActiveSession[] = [];
+      for (const sessionId of this.latestAgyActive) {
+        sessions.push({ provider: "antigravity", sessionId });
+      }
+      this.onActiveSessions(sessions);
+    }
+  }
+
   private async pollInner(rescan: boolean): Promise<boolean> {
     const now = this.now();
     if (rescan) await this.scan(now);
+    else await this.refreshAgyMetadata(now);
     let changed = false;
     for (const file of this.files.values()) {
       if (rescan || file.mtimeMs >= now - HOT_FILE_MS) {
@@ -113,8 +149,7 @@ export class NativeLogTailer {
   }
 
   private async scan(now: number): Promise<void> {
-    const agyRoots = this.roots.filter((r) => r.source === "antigravity").map((r) => r.path);
-    this.latestAgyParents = agyRoots.length > 0 ? await this.agyParents.resolve(agyRoots) : new Map();
+    await this.refreshAgyMetadata(now);
 
     const found = new Map<string, LogFile>();
     for (const root of this.roots) {
@@ -199,6 +234,24 @@ export class NativeLogTailer {
       else if (file.source === "pi" || file.source === "omp") parsePiLine(line, file.source, file.state, sink);
       else if (file.source === "antigravity") parseAntigravityNativeLine(line, file.state, sink);
     });
+    if (
+      file.source === "antigravity" &&
+      file.state.open &&
+      file.state.open.start === null &&
+      file.state.openInputAt !== null
+    ) {
+      const observedEnd = Math.min(this.now(), Math.trunc(file.mtimeMs));
+      if (validStart(file.state.openInputAt, observedEnd) !== null) {
+        const previous = file.state.open;
+        const next: NativeLogCall = {
+          ...previous,
+          start: file.state.openInputAt,
+          at: observedEnd,
+        };
+        file.state.open = next;
+        sink(next, previous);
+      }
+    }
     if (file.state.parentSessionId && file.state.parentSessionId !== prevParent) {
       this.emitParentLinks();
     }

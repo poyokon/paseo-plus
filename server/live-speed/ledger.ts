@@ -301,6 +301,7 @@ export class UnifiedSpeedLedger {
   private readonly agentsById = new Map<string, AgentDirectoryMeta>();
   private readonly agentsBySession = new Map<string, AgentDirectoryMeta>();
   private parentLinks = new Map<string, string>();
+  private activeExternalSessions = new Set<string>();
   private minCallAt = Infinity;
   private maxCallAt = -Infinity;
 
@@ -531,6 +532,35 @@ export class UnifiedSpeedLedger {
     return true;
   }
 
+  updateActiveExternalSessions(
+    sessions: ReadonlyArray<{ provider: string; sessionId: string }>,
+  ): boolean {
+    const next = new Set<string>();
+    for (const item of sessions) {
+      if (!item.provider || !item.sessionId) continue;
+      next.add(`${item.provider}:${item.sessionId}`);
+    }
+    if (next.size === this.activeExternalSessions.size) {
+      let same = true;
+      for (const key of next) {
+        if (!this.activeExternalSessions.has(key)) {
+          same = false;
+          break;
+        }
+      }
+      if (same) return false;
+    }
+    this.activeExternalSessions = next;
+    return true;
+  }
+
+  hasActiveExternalSessions(): boolean {
+    for (const key of this.activeExternalSessions) {
+      if (this.parentLinks.has(key)) return true;
+    }
+    return false;
+  }
+
   removeDirectNativeCalls(provider: string, sessionId: string): boolean {
     let deleted = false;
     let boundsAffected = false;
@@ -718,6 +748,7 @@ export class UnifiedSpeedLedger {
     interface AgentAccum {
       row: LiveSpeedAgent;
       output120s: number;
+      childOutput60s: number;
       genTokens: number;
       genMs: number;
     }
@@ -767,6 +798,7 @@ export class UnifiedSpeedLedger {
             lastOutputAt: null,
           },
           output120s: 0,
+          childOutput60s: 0,
           genTokens: 0,
           genMs: 0,
         };
@@ -944,6 +976,13 @@ export class UnifiedSpeedLedger {
             acc.row.output10m += call.output;
             if (!untimedLivePulse) {
               acc.output120s += portion(timedSpan, min120, now);
+              if (
+                call.source === "native-log" &&
+                call.at > min60 &&
+                (call.parentSessionId !== null || (dir?.sessionId && call.sessionId !== dir.sessionId))
+              ) {
+                acc.childOutput60s += portion(timedSpan, min60, now);
+              }
             }
             if (genQualified) {
               acc.genTokens += call.output;
@@ -1099,6 +1138,59 @@ export class UnifiedSpeedLedger {
       pRow.activeAgents += 1;
       const existing = agentMap.get(`agent:${meta.agentId}`);
       if (existing) existing.row.status = "running";
+    }
+
+    const activeExternalRows = new Map<
+      string,
+      { provider: string; rootSession: string; dir: AgentDirectoryMeta | undefined }
+    >();
+    for (const key of this.activeExternalSessions) {
+      const parent = this.parentLinks.get(key);
+      if (!parent) continue;
+      const sep = key.indexOf(":");
+      if (sep <= 0) continue;
+      const provider = key.slice(0, sep);
+      const sid = key.slice(sep + 1);
+      const rootSession = this.resolveRootSession(provider, sid, parent);
+      const dir = this.agentsBySession.get(rootSession) ?? this.agentsBySession.get(parent);
+      const rowKey = dir ? `agent:${dir.agentId}` : `session:${provider}:${rootSession}`;
+      if (!activeExternalRows.has(rowKey)) {
+        activeExternalRows.set(rowKey, { provider: dir?.provider ?? provider, rootSession, dir });
+      }
+    }
+    for (const [rowKey, info] of activeExternalRows) {
+      let acc = agentMap.get(rowKey);
+      if (!acc && info.dir) {
+        acc = ensureAgent(rowKey, {
+          agentId: info.dir.agentId,
+          sessionId: info.rootSession,
+          workspaceId: info.dir.workspaceId,
+          provider: info.dir.provider,
+          source: "native-log",
+          model: info.dir.model,
+          title: info.dir.title,
+          at: now,
+        });
+      }
+      if (!acc) continue;
+      const pRow = ensureProvider(info.provider, acc.row.source);
+      const countKey = info.dir?.agentId ?? rowKey;
+      if (!countedRunningAgents.has(countKey)) {
+        countedRunningAgents.add(countKey);
+        activeAgents += 1;
+        pRow.activeAgents += 1;
+      }
+      acc.row.status = "running";
+      if (acc.row.waiting === "delegated") {
+        acc.row.waiting = null;
+      }
+      const childRate60s = acc.childOutput60s / 60;
+      if (childRate60s > 0 && acc.row.waiting !== "permission") {
+        acc.row.liveTokPerSec = round1((acc.row.liveTokPerSec ?? 0) + childRate60s);
+        acc.row.lastOutputAt = now;
+        liveTotalPerSec += childRate60s;
+        pRow.liveTokPerSec += childRate60s;
+      }
     }
 
     let peak: LiveSpeedSnapshot["peak"] = null;

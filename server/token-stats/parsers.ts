@@ -285,9 +285,12 @@ export function parseAntigravityLine(line: string, state: TokenParserState): Lin
 
 export function parseAntigravityNativeLine(line: string, state: ParserState, onCall: CallSink): void {
   const needLeading = state.agyLeadingSystem !== false && !state.parentSessionId;
-  if (!needLeading && !line.includes("PLANNER_RESPONSE")) return;
+  if (!needLeading && !state.open && !line.includes("PLANNER_RESPONSE")) return;
   const row = json(line);
   if (row.type === "SYSTEM_MESSAGE") {
+    state.open = null;
+    state.openInputAt = null;
+    state.pendingRecord = false;
     if (needLeading) {
       const content = str(row.content, 4096);
       if (content) {
@@ -303,8 +306,36 @@ export function parseAntigravityNativeLine(line: string, state: ParserState, onC
   if (typeof row.type === "string" && state.agyLeadingSystem !== false) {
     state.agyLeadingSystem = false;
   }
+  if (row.type === "GENERIC") {
+    if (state.open && state.openInputAt !== null) {
+      const genericAt = stamp(row.created_at);
+      if (genericAt !== null && validStart(state.openInputAt, genericAt) !== null) {
+        const nextAt = state.pendingRecord ? Math.max(state.open.at, genericAt) : genericAt;
+        state.pendingRecord = true;
+        if (nextAt !== state.open.at || state.open.start !== state.openInputAt) {
+          const previous = state.open;
+          const next: NativeLogCall = {
+            ...previous,
+            start: state.openInputAt,
+            at: nextAt,
+          };
+          state.open = next;
+          onCall(next, previous);
+        }
+      }
+    }
+    return;
+  }
+  state.open = null;
+  state.openInputAt = null;
+  state.pendingRecord = false;
   const call = antigravityCallFromRow(row, state);
-  if (call) onCall(call, null);
+  if (call) {
+    state.open = call;
+    state.openInputAt = call.at;
+    state.pendingRecord = false;
+    onCall(call, null);
+  }
 }
 
 function emitCall(
@@ -914,9 +945,26 @@ async function readOpenCodeDatabase(filePath: string): Promise<ParsedTokenCall[]
   }
 }
 
-function readAntigravityParentDatabase(filePath: string): Map<string, string> {
+interface AntigravityDbSnapshot {
+  parents: Map<string, string>;
+  runningUpdatedAt: Map<string, number>;
+}
+
+const AGY_ACTIVE_MAX_AGE_MS = 10 * 60_000;
+
+function parseSqliteTimestamp(value: unknown): number | null {
+  if (typeof value === "number" && Number.isFinite(value) && value > 0) return Math.trunc(value);
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.startsWith("0001-")) return null;
+  const parsed = Date.parse(trimmed.includes("T") ? trimmed : trimmed.replace(" ", "T"));
+  return Number.isFinite(parsed) && parsed > 0 ? Math.trunc(parsed) : null;
+}
+
+function readAntigravityParentDatabase(filePath: string): AntigravityDbSnapshot {
   const parents = new Map<string, string>();
-  if (typeof DatabaseSync !== "function") return parents;
+  const runningUpdatedAt = new Map<string, number>();
+  if (typeof DatabaseSync !== "function") return { parents, runningUpdatedAt };
   const db = new DatabaseSync(filePath, { readOnly: true });
   try {
     const addPair = (childRaw: unknown, parentRaw: unknown) => {
@@ -930,11 +978,25 @@ function readAntigravityParentDatabase(filePath: string): Map<string, string> {
     );
     if (hasSummaries) {
       const cols = db.prepare("PRAGMA table_info(conversation_summaries)").all() as Array<{ name?: unknown }>;
-      if (cols.some((c) => c.name === "conversation_id") && cols.some((c) => c.name === "parent_conversation_id")) {
+      const colNames = new Set(cols.map((c) => c.name));
+      if (colNames.has("conversation_id") && colNames.has("parent_conversation_id")) {
         const rows = db.prepare(
           "SELECT conversation_id, parent_conversation_id FROM conversation_summaries WHERE parent_conversation_id IS NOT NULL AND parent_conversation_id != ''",
         ).all() as Array<{ conversation_id?: unknown; parent_conversation_id?: unknown }>;
         for (const row of rows) addPair(row.conversation_id, row.parent_conversation_id);
+      }
+      if (colNames.has("conversation_id") && colNames.has("status") && colNames.has("last_modified_time")) {
+        const rows = db.prepare(
+          "SELECT conversation_id, last_modified_time FROM conversation_summaries WHERE status = 'CASCADE_RUN_STATUS_RUNNING'",
+        ).all() as Array<{ conversation_id?: unknown; last_modified_time?: unknown }>;
+        for (const row of rows) {
+          const cid = str(row.conversation_id, 256);
+          const updatedAt = parseSqliteTimestamp(row.last_modified_time);
+          if (cid && updatedAt !== null) {
+            const prev = runningUpdatedAt.get(cid);
+            if (prev === undefined || updatedAt > prev) runningUpdatedAt.set(cid, updatedAt);
+          }
+        }
       }
     }
     const hasParents = Boolean(
@@ -955,14 +1017,25 @@ function readAntigravityParentDatabase(filePath: string): Map<string, string> {
   } finally {
     db.close();
   }
-  return parents;
+  return { parents, runningUpdatedAt };
 }
 
 export class AntigravityParentIndex {
-  private readonly cache = new Map<string, { fileId: string; size: number; mtimeMs: number; parents: Map<string, string> }>();
+  private readonly cache = new Map<
+    string,
+    { fileId: string; size: number; mtimeMs: number; snapshot: AntigravityDbSnapshot }
+  >();
 
   async resolve(brainRoots: readonly string[]): Promise<Map<string, string>> {
-    const merged = new Map<string, string>();
+    return (await this.resolveSnapshot(brainRoots)).parents;
+  }
+
+  async resolveSnapshot(
+    brainRoots: readonly string[],
+    now = Date.now(),
+  ): Promise<{ parents: Map<string, string>; activeSessions: Set<string> }> {
+    const parents = new Map<string, string>();
+    const activeSessions = new Set<string>();
     const seen = new Set<string>();
     for (const root of brainRoots) {
       const dbPath = join(dirname(resolve(root)), "conversation_summaries.db");
@@ -981,19 +1054,24 @@ export class AntigravityParentIndex {
         }
         const fileId = fileIdentity(st);
         const cached = this.cache.get(dbPath);
-        let parents: Map<string, string>;
+        let snapshot: AntigravityDbSnapshot;
         if (cached && cached.fileId === fileId && cached.size === size && cached.mtimeMs === mtimeMs) {
-          parents = cached.parents;
+          snapshot = cached.snapshot;
         } else {
           try {
-            parents = readAntigravityParentDatabase(dbPath);
-            this.cache.set(dbPath, { fileId, size, mtimeMs, parents });
+            snapshot = readAntigravityParentDatabase(dbPath);
+            this.cache.set(dbPath, { fileId, size, mtimeMs, snapshot });
           } catch {
-            parents = cached?.parents ?? new Map();
+            snapshot = cached?.snapshot ?? { parents: new Map(), runningUpdatedAt: new Map() };
           }
         }
-        for (const [child, parent] of parents) {
-          if (!merged.has(child)) merged.set(child, parent);
+        for (const [child, parent] of snapshot.parents) {
+          if (!parents.has(child)) parents.set(child, parent);
+        }
+        for (const [cid, updatedAt] of snapshot.runningUpdatedAt) {
+          if (now - updatedAt <= AGY_ACTIVE_MAX_AGE_MS && updatedAt <= now + 60_000) {
+            activeSessions.add(cid);
+          }
         }
       } catch {
         this.cache.delete(dbPath);
@@ -1002,7 +1080,7 @@ export class AntigravityParentIndex {
     for (const path of this.cache.keys()) {
       if (!seen.has(path)) this.cache.delete(path);
     }
-    return merged;
+    return { parents, activeSessions };
   }
 }
 
