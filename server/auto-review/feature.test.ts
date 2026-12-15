@@ -2076,3 +2076,27 @@ test("stage builds recognize standard scripts without granting opaque commands o
     assert.deepEqual(await stageRequest("test", command("npm run build"), { cwd }), [0, 0]);
   }
 });
+
+test("test stages allow verified read-only command substitutions and single-quoted multiline scripts while blocking escapes", async () => {
+  const goRace = "go test -race -count=1 $(go list ./... | grep -v '/internal/verify/modelcheck$')";
+  const pyCheck = "python3 -c '\nimport re\nprint(len(re.findall(r\"a\", \"aa\")))\n'";
+  for (const stage of ["implement", "rework", "test", "deliver"] as const) {
+    assert.deepEqual(await stageRequest(stage, command(goRace)), [1, 1], stage + " goRace");
+    assert.deepEqual(await stageRequest(stage, command(pyCheck)), [1, 1], stage + " pyCheck");
+  }
+  for (const stage of ["intake", "design", "review", "closing"] as const) {
+    assert.deepEqual(await stageRequest(stage, command(goRace)), [0, 0], stage + " goRace");
+    assert.deepEqual(await stageRequest(stage, command(pyCheck)), [0, 0], stage + " pyCheck");
+  }
+  for (const blocked of [
+    "go test $(rm -f dist/app.js)",
+    "go test $(sh -c 'id')",
+    "go test $(gh pr merge 42 --squash)",
+    "go test $(echo hi > src.ts)",
+    "go test $(go list $(pwd))",
+    "git status\nrm -f dist/app.js",
+  ]) {
+    assert.deepEqual(await stageRequest("test", command(blocked)), [0, 0], blocked);
+  }
+  assert.deepEqual(await stageRequest("review", command('git commit -m "$(pwd)"')), [0, 0]);
+});
