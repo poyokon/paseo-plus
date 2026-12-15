@@ -213,8 +213,13 @@ export function FactoryPermissionCard({
   const openAgent = useOpenAgent(run.workspaceId, navigation, host.id, overview, workspaceArchived);
   const { pendingAction, submit } = useFactoryAction();
   const [showDetails, setShowDetails] = useState(false);
+  const [confirmingDenial, setConfirmingDenial] = useState<string | null>(null);
   if (!permission) return null;
   const { agentId, permissionId } = permission;
+  const disabled = permissionDisabled(run, Boolean(readOnly), Boolean(pendingAction), workspaceArchived);
+  const actionKey = JSON.stringify([run.id, run.revision, agentId, permissionId, disabled]);
+  const confirming = confirmingDenial === actionKey;
+  if (confirmingDenial !== null && !confirming) setConfirmingDenial(null);
   const brief = buildDecisionBrief(run, workspaceArchived);
   const options: (Operation & { action: "allow" | "deny" })[] = [
     { action: "allow", label: FACTORY_COPY.allow, variant: "primary", icon: "CheckCircle2", progress: "正在授权…", success: "已允许本次调用" },
@@ -223,6 +228,11 @@ export function FactoryPermissionCard({
       confirm: "拒绝后本次工具调用不会执行，当前岗位可能无法继续任务。",
     },
   ];
+  function respondToPermission(behavior: "allow" | "deny", success: string) {
+    if (disabled) return;
+    void submit(behavior, success, () => respond({ runId: run.id, agentId, permissionId, behavior }));
+  }
+
   return <FactoryCard theme={theme} tone="warning" compact={layout.compact}>
     <View style={factoryStyles.row}>
       <FactoryTag theme={theme} label={`${FACTORY_ROLE_LABELS[permission.role]}待授权`} icon="ShieldCheck" tone="warning" />
@@ -243,19 +253,21 @@ export function FactoryPermissionCard({
         run={run}
         targetKey={"perm:" + permissionId}
         workspaceArchived={workspaceArchived}
-        disabled={permissionDisabled(run, Boolean(readOnly), Boolean(pendingAction), workspaceArchived)}
+        operations={options}
+        disabled={disabled || confirming}
         onApply={action => {
-          if (action !== "allow" && action !== "deny") return;
+          if (disabled || confirming) return;
           const matched = options.find(item => item.action === action);
           if (!matched) return;
-          void submit(action, matched.success, () => respond({ runId: run.id, agentId, permissionId, behavior: action }));
+          if (matched.confirm) setConfirmingDenial(actionKey);
+          else respondToPermission(matched.action, matched.success);
         }}
       />
     )}
-    <ActionBar key={run.revision + ":" + readOnly + ":" + workspaceArchived} theme={theme} operations={options} pendingAction={pendingAction}
-      disabled={permissionDisabled(run, Boolean(readOnly), Boolean(pendingAction), workspaceArchived)}
-      onAction={(behavior, success) => void submit(behavior, success,
-        () => respond({ runId: run.id, agentId, permissionId, behavior }))} />
+    <ActionBar key={actionKey} theme={theme} operations={options} pendingAction={pendingAction}
+      disabled={disabled} confirming={confirming ? "deny" : null}
+      onConfirming={action => setConfirmingDenial(action === "deny" ? actionKey : null)}
+      onAction={respondToPermission} />
     <View style={factoryStyles.row}>
       <FactoryGhostButton theme={theme}
         label={showDetails ? FACTORY_COPY.detailsOpen : FACTORY_COPY.detailsClosed}
@@ -443,7 +455,9 @@ export function FactoryGateCard({
   const hasSecondaryCancel = allowed.has("cancel") && constructiveOptions.length > 0;
   const mainOptions: (Operation & { action: FactoryResolveGateInput["action"] })[] =
     cancelOnly ? [terminate] : constructiveOptions;
-  const actionKey = `${run.revision}:${cleanup}:${readOnly}:${workspaceArchived}`;
+  const advisoryOptions = hasSecondaryCancel ? [...mainOptions, terminate] : mainOptions;
+  const actionKey = JSON.stringify([run.id, activeGate.id, run.revision, cleanup, readOnly, workspaceArchived]);
+  if (confirmState && confirmState.key !== actionKey) setConfirmState(null);
   const confirmingAction = confirmState?.key === actionKey &&
     (!hasSecondaryCancel || confirmState.action !== "cancel" || showMore)
     ? confirmState.action : null;
@@ -475,17 +489,16 @@ export function FactoryGateCard({
   }
 
   function applyAdvisory(action: FactoryAdvisoryAction, suggestedNote?: string | null) {
-    if (action === "allow" || action === "deny") return;
+    if (disabled || confirmingAction || action === "allow" || action === "deny") return;
     if (!allowed.has(action)) return;
-    const allOptions = hasSecondaryCancel ? [...mainOptions, terminate] : mainOptions;
-    const matched = allOptions.find(item => item.action === action);
+    const matched = advisoryOptions.find(item => item.action === action);
     if (!matched) return;
     const nextNote = suggestedNote?.trim() ? suggestedNote.trim() : note;
     if (suggestedNote?.trim()) {
       setNote(nextNote);
       setSelectedChoiceId(null);
     }
-    if (action === "cancel" || action === "complete_verified" || (action === "approve" && close)) {
+    if (matched.confirm) {
       if (action === "cancel" && hasSecondaryCancel) setShowMore(true);
       setConfirmState({ key: actionKey, action });
       return;
@@ -536,7 +549,8 @@ export function FactoryGateCard({
       run={run}
       targetKey={"gate:" + activeGate.id}
       workspaceArchived={workspaceArchived}
-      disabled={disabled}
+      operations={advisoryOptions}
+      disabled={disabled || Boolean(confirmingAction)}
       onApply={applyAdvisory}
       onFillNote={fillAdvisoryNote}
     />
