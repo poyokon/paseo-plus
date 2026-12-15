@@ -73,26 +73,342 @@ export function isLocalCheck(command: string) {
   return FACTORY_LOCAL_CHECKS.some(check => check === command);
 }
 
-const READ_COMMAND = /^(?:pwd|ls|cat|head|tail|wc|stat|grep|rg|git (?:status|diff|log|show|ls-files|rev-parse|worktree list)|gh (?:pr (?:view|list|diff|checks)|issue view))(?: |$)/;
-const READ_FLAG = /^--(?:short|branch|porcelain|stat|cached|staged|check|name-only|name-status|numstat|no-ext-diff|no-color|oneline|max-count|abbrev-ref|show-toplevel|files|hidden|line-number|json|jq|comments|patch)(?:=|$)/;
 const TEST_STAGES = new Set<FactoryStageId>(["implement", "rework", "test", "deliver"]);
+const WRITE_STAGES = new Set<FactoryStageId>(["implement", "rework"]);
+const BLOCKED_ENV_ASSIGNMENT = /^(?:GIT_|GH_|LD_|DYLD_|NODE_OPTIONS=|PATH=|HOME=|PYTHONPATH=|RUBYOPT=|PERL|ENV=|BASH_ENV=|SHELLOPTS=|[A-Z0-9_]*PROXY=)/;
+const BLOCKED_BINARIES = new Set([
+  "sh", "bash", "zsh", "dash", "ksh", "fish", "csh", "tcsh", "eval", "exec", "source", ".",
+  "sudo", "su", "doas", "tee", "xargs", "rm", "rmdir", "unlink", "shred", "dd", "mkfs",
+  "fdisk", "diskutil", "kill", "pkill", "killall", "systemctl", "launchctl", "service",
+  "shutdown", "reboot", "halt", "chmod", "chown", "chgrp", "crontab", "at", "ssh", "scp",
+  "sftp", "rsync", "nc", "ncat", "netcat", "telnet", "ftp", "osascript", "cd", "pushd", "popd",
+]);
+const WRITE_BINARIES = new Set([
+  "mv", "cp", "touch", "mkdir", "ln", "install", "truncate", "patch",
+]);
+const READ_ONLY_BINARIES = new Set([
+  "pwd", "ls", "tree", "cat", "head", "tail", "wc", "stat", "file", "which", "dirname",
+  "basename", "realpath", "readlink", "date", "uname", "id", "whoami", "true", "false",
+  "echo", "printf", "test", "[", "sort", "uniq", "cut", "tr", "diff", "cmp", "comm",
+  "grep", "egrep", "fgrep", "rg", "fd", "find", "sed", "jq", "du", "df",
+]);
+const VERSION_BINARIES = new Set([
+  "node", "npm", "pnpm", "yarn", "bun", "git", "tsc", "python3", "python", "swift", "cargo", "go", "rustc",
+]);
+const READ_ONLY_GIT_SUBCOMMANDS = new Set([
+  "status", "diff", "log", "show", "ls-files", "ls-tree", "rev-parse", "rev-list", "branch",
+  "tag", "describe", "shortlog", "blame", "grep", "cat-file", "merge-base", "for-each-ref",
+  "symbolic-ref", "remote", "worktree", "stash", "check-ignore", "version",
+]);
+const BLOCKED_GIT_SUBCOMMANDS = new Set([
+  "push", "reset", "clean", "config", "filter-branch", "filter-repo", "gc", "rebase", "merge", "cherry-pick",
+]);
+const READ_ONLY_GH_PR_SUBCOMMANDS = new Set(["view", "list", "diff", "checks", "status"]);
+const REVIEW_GH_PR_SUBCOMMANDS = new Set(["edit", "review", "comment"]);
+const PACKAGE_MANAGERS = new Set(["npm", "pnpm", "yarn", "bun"]);
 
-function quotedQuery(command: string) {
-  return /^(?:rg|grep)(?: -[niFw]+)* '(?!-)[\p{L}\p{N} _./:+,=-]+'(?: [\w./][\w./-]*)*$/u.test(command);
+function splitShellSegments(command: string): string[] | null {
+  if (/[\r\n]/.test(command)) return null;
+  const parts: string[] = [];
+  let current = "";
+  let quote: "'" | '"' | null = null;
+  let escape = false;
+  for (let i = 0; i < command.length; i++) {
+    const ch = command[i];
+    const next = command[i + 1] ?? "";
+    if (quote === "'") {
+      current += ch;
+      if (ch === "'") quote = null;
+      continue;
+    }
+    if (escape) {
+      current += ch;
+      escape = false;
+      continue;
+    }
+    if (ch === "\\") {
+      current += ch;
+      escape = true;
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === "`") return null;
+      if (ch === "$" && /[({A-Za-z_0-9@*#?!]/.test(next)) return null;
+      current += ch;
+      if (ch === '"') quote = null;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      current += ch;
+      continue;
+    }
+    if (ch === "`") return null;
+    if (ch === "$" && /[({A-Za-z_0-9@*#?!]/.test(next)) return null;
+    if ((ch === "<" || ch === ">") && next === "(") return null;
+    if ((ch === "&" && next === "&") || (ch === "|" && next === "|")) {
+      parts.push(current.trim());
+      current = "";
+      i++;
+      continue;
+    }
+    if (ch === "|" || ch === ";") {
+      parts.push(current.trim());
+      current = "";
+      continue;
+    }
+    if (ch === "&") {
+      const prev = i > 0 ? command[i - 1] : "";
+      if (prev !== ">" && next !== ">") return null;
+    }
+    current += ch;
+  }
+  if (quote !== null || escape) return null;
+  parts.push(current.trim());
+  if (!parts.length || parts.length > 12 || parts.some(part => !part)) return null;
+  return parts;
 }
 
-function stageCommand(stage: FactoryStageId, command: string): boolean {
-  if (quotedQuery(command) || /^sed -n '\d+(?:,\d+)?p' [\w./][\w./-]*$/.test(command)) return true;
-  if (stage === "review" && /^git commit -m (['"])[\p{L}\p{N} _.,:()/#=+-]+\1$/u.test(command)) return true;
-  if (!/^[\w./:@,+%= -]+$/.test(command)) return false;
-  if (READ_COMMAND.test(command)) {
-    return command.split(" ").every(arg => arg === "--" || !arg.startsWith("--") || READ_FLAG.test(arg));
+function stripSafeRedirects(segment: string): { text: string; hasWriteRedirect: boolean } {
+  let text = "";
+  let hasWriteRedirect = false;
+  let quote: "'" | '"' | null = null;
+  let escape = false;
+  for (let i = 0; i < segment.length; i++) {
+    const ch = segment[i];
+    if (quote === "'") {
+      text += ch;
+      if (ch === "'") quote = null;
+      continue;
+    }
+    if (escape) {
+      text += ch;
+      escape = false;
+      continue;
+    }
+    if (ch === "\\") {
+      text += ch;
+      escape = true;
+      continue;
+    }
+    if (quote === '"') {
+      text += ch;
+      if (ch === '"') quote = null;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      text += ch;
+      continue;
+    }
+    const rest = segment.slice(i);
+    const prev = i > 0 ? segment[i - 1] : " ";
+    if (/\s/.test(prev) || i === 0) {
+      const safeFd = /^(?:[12]?>&[12]|[12&]?>\s*\/dev\/null)(?=$|\s)/.exec(rest);
+      if (safeFd) {
+        i += safeFd[0].length - 1;
+        continue;
+      }
+    }
+    if (ch === ">") hasWriteRedirect = true;
+    text += ch;
   }
-  if (stage === "implement" || stage === "rework") {
-    return /^npm (?:ci|install)(?: --(?:ignore-scripts|offline|no-audit|no-fund))*$/.test(command) &&
-      command.split(" ").includes("--ignore-scripts");
+  return { text: text.trim().replace(/\s+/g, " "), hasWriteRedirect };
+}
+
+function shellTokens(text: string): string[] | null {
+  const tokens: string[] = [];
+  let current = "";
+  let hasToken = false;
+  let quote: "'" | '"' | null = null;
+  let escape = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (quote === "'") {
+      if (ch === "'") quote = null;
+      else current += ch;
+      hasToken = true;
+      continue;
+    }
+    if (escape) {
+      current += ch;
+      escape = false;
+      hasToken = true;
+      continue;
+    }
+    if (ch === "\\") {
+      escape = true;
+      hasToken = true;
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === '"') quote = null;
+      else current += ch;
+      hasToken = true;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      hasToken = true;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (hasToken) {
+        tokens.push(current);
+        current = "";
+        hasToken = false;
+      }
+      continue;
+    }
+    current += ch;
+    hasToken = true;
   }
-  return stage === "review" && /^(?:git add |git commit -m [\w.:/-]+$|gh pr (?:edit|review) )/.test(command);
+  if (quote !== null || escape) return null;
+  if (hasToken) tokens.push(current);
+  return tokens;
+}
+
+function parseGitCommand(args: string[]): { subcommand: string; rest: string[] } | null {
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === "--no-pager" || arg === "--no-optional-locks" || arg === "--paginate") continue;
+    if (arg === "--version" || arg === "-v") return { subcommand: "version", rest: args.slice(i + 1) };
+    if (arg === "-C") {
+      const target = args[i + 1];
+      if (!target || target.startsWith("/") || target.split("/").includes("..")) return null;
+      i++;
+      continue;
+    }
+    if (arg.startsWith("-")) return null;
+    return { subcommand: arg, rest: args.slice(i + 1) };
+  }
+  return null;
+}
+
+function ghApiMutates(args: string[]): boolean {
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg.includes("/merge")) return true;
+    if (arg === "-X" || arg === "--method") {
+      const method = args[i + 1]?.toUpperCase();
+      if (method !== "GET" && method !== "HEAD") return true;
+      i++;
+      continue;
+    }
+    if (arg.startsWith("--method=")) {
+      const method = arg.slice("--method=".length).toUpperCase();
+      if (method !== "GET" && method !== "HEAD") return true;
+      continue;
+    }
+    if (arg.startsWith("-X") && arg.length > 2) {
+      const method = arg.slice(2).toUpperCase();
+      if (method !== "GET" && method !== "HEAD") return true;
+      continue;
+    }
+    if (/^(?:-f|-F|--field|--raw-field|--input)(?:=|$)/.test(arg)) return true;
+  }
+  return false;
+}
+
+function hasSedInPlace(args: string[]): boolean {
+  for (const arg of args) {
+    if (arg === "--") break;
+    if (arg === "--in-place" || arg.startsWith("--in-place=") || /^-[a-zA-Z]*i/.test(arg)) return true;
+  }
+  return false;
+}
+
+function isDeliverBuild(bin: string, args: string[]): boolean {
+  if (args.at(-1) === "build") return true;
+  if (PACKAGE_MANAGERS.has(bin)) return args.includes("build");
+  if ((bin === "swift" || bin === "cargo" || bin === "go" || bin === "vite" || bin === "next") && args[0] === "build") return true;
+  return bin === "tsc" && args.some(arg => arg === "-b" || arg === "--build");
+}
+
+function stageCommandAllowed(stage: FactoryStageId, text: string, hasWriteRedirect: boolean): boolean {
+  const rawTokens = shellTokens(text);
+  if (!rawTokens?.length) return false;
+  let index = 0;
+  while (index < rawTokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(rawTokens[index])) {
+    if (BLOCKED_ENV_ASSIGNMENT.test(rawTokens[index])) return false;
+    index++;
+  }
+  if (index >= rawTokens.length) return false;
+  const tokens = rawTokens.slice(index);
+  const bin = tokens[0].includes("/") ? tokens[0].split("/").pop()! : tokens[0];
+  const args = tokens.slice(1);
+  const canWrite = WRITE_STAGES.has(stage);
+  const canTest = TEST_STAGES.has(stage);
+
+  if (BLOCKED_BINARIES.has(bin)) return false;
+  if (!canWrite && (hasWriteRedirect || WRITE_BINARIES.has(bin))) return false;
+  if (bin === "git") {
+    const parsed = parseGitCommand(args);
+    if (!parsed) return false;
+    const { subcommand, rest } = parsed;
+    if (BLOCKED_GIT_SUBCOMMANDS.has(subcommand)) return false;
+    if (rest.some(arg => /^--ou(?:t(?:p(?:u(?:t)?)?)?)?(?:=|$)/.test(arg))) return false;
+    if (["diff", "log", "show", "format-patch"].includes(subcommand) && rest.some(arg => arg === "-o" || arg.startsWith("-o"))) {
+      return false;
+    }
+    if (subcommand === "worktree" && rest[0] !== "list") return false;
+    if (subcommand === "branch" && rest.some(arg =>
+      /^-[a-zA-Z]*[dDmMf]/.test(arg) || /^--(?:delete|move|copy|force|set-upstream|unset-upstream|edit-description)(?:=|$)/.test(arg),
+    )) return false;
+    if (subcommand === "tag" && rest.some(arg => /^-[a-zA-Z]*[df]/.test(arg) || /^--(?:delete|force)(?:=|$)/.test(arg))) {
+      return false;
+    }
+    if (subcommand === "remote" && rest.some(arg => ["set-url", "add", "remove", "rm", "rename", "prune", "set-head"].includes(arg))) {
+      return false;
+    }
+    if (subcommand === "stash" && rest[0] && rest[0] !== "list" && rest[0] !== "show") return false;
+    if (subcommand === "add" || subcommand === "commit") return stage === "review";
+    if (!READ_ONLY_GIT_SUBCOMMANDS.has(subcommand)) return false;
+    return true;
+  }
+  if (bin === "gh") {
+    const sub = args[0];
+    if (sub === "pr") {
+      const action = args[1];
+      if (!action) return false;
+      if (READ_ONLY_GH_PR_SUBCOMMANDS.has(action)) return true;
+      return stage === "review" && REVIEW_GH_PR_SUBCOMMANDS.has(action);
+    }
+    if (sub === "issue") return ["view", "list", "status"].includes(args[1] ?? "");
+    if (sub === "run") return ["view", "list"].includes(args[1] ?? "");
+    if (sub === "repo") return args[1] === "view";
+    if (sub === "api") return !ghApiMutates(args.slice(1));
+    return false;
+  }
+  if (PACKAGE_MANAGERS.has(bin)) {
+    if (args.length === 1 && args[0] === "--version") return true;
+    const action = args[0];
+    if (!action || action === "publish" || action === "deploy" || action === "login" || action === "logout" ||
+        action === "config" || action === "set" || action === "link" || action === "pack" || action === "dlx") return false;
+    if (action === "run" && args[1] === "deploy") return false;
+    if (["install", "ci", "i", "add", "remove", "rm", "uninstall", "update", "upgrade"].includes(action)) {
+      return canWrite && (action === "ci" || action === "install") && args.includes("--ignore-scripts");
+    }
+    if (!canTest) return false;
+    return !(stage === "deliver" && isDeliverBuild(bin, args));
+  }
+  if (bin === "cargo" && args[0] === "publish") return false;
+  if ((bin === "twine" && args[0] === "upload") || (bin === "poetry" && args[0] === "publish") ||
+      (bin === "gem" && args[0] === "push") || (bin === "docker" && args[0] === "push")) return false;
+  if ((bin === "rg" || bin === "grep" || bin === "egrep" || bin === "fgrep") &&
+      args.some(arg => /^--pre(?:-glob)?(?:=|$)/.test(arg))) return false;
+  if (bin === "node" && args.some(arg =>
+    arg === "-e" || arg === "-p" || arg === "-r" || /^--(?:eval|print|require|import)(?:=|$)/.test(arg),
+  )) return false;
+  if (bin === "find" && args.some(arg => /^-(?:exec|execdir|ok|okdir|delete|fprint|fprintf|fls)$/.test(arg))) return false;
+  if (bin === "sed" && !canWrite && hasSedInPlace(args)) return false;
+  if ((bin === "perl" || bin === "ruby") && !canWrite && args.some(arg => arg === "-i" || arg.startsWith("-i"))) return false;
+  if (!canTest) {
+    if (READ_ONLY_BINARIES.has(bin)) return true;
+    return VERSION_BINARIES.has(bin) && (args.length === 1 && (args[0] === "--version" || args[0] === "version"));
+  }
+  if (stage === "deliver" && isDeliverBuild(bin, args)) return false;
+  return true;
 }
 
 export function matchesMerge(op: Operation, target: MergeTarget) {
@@ -147,18 +463,24 @@ export function factoryOperations(checks: LocalChecks, op: Operation): Operation
       return stageTool(stage, op) ? [op] : null;
     case "command": {
       if (op.cwd) return null;
-      const parts = op.command.split(/&&|\|/);
-      if (parts.length === 1) return stageCommand(stage, op.command) ? [op] : null;
-      if (parts.length > 12 || /[\r\n]/.test(op.command)) return null;
+      const parts = splitShellSegments(op.command);
+      if (!parts) return null;
       const operations: Operation[] = [];
       for (const part of parts) {
+        const { text, hasWriteRedirect } = stripSafeRedirects(part);
+        if (!text) return null;
         const segment = operationFor({
           id: "segment", provider: "antigravity", kind: "tool", name: "run_command",
-          input: { CommandLine: part.trim(), BypassSandbox: op.outsideSandbox },
+          input: { CommandLine: text, BypassSandbox: op.outsideSandbox },
         }, checks.cwd);
-        if (!segment || (segment.kind !== "inspect" && segment.kind !== "test") ||
-            !factoryOperations(checks, segment)) return null;
-        operations.push(segment);
+        if (!segment || segment.kind === "push" || segment.kind === "pr") return null;
+        if (!hasWriteRedirect && (segment.kind === "inspect" || segment.kind === "test")) {
+          if (!factoryOperations(checks, segment)) return null;
+          operations.push(segment);
+          continue;
+        }
+        if (!stageCommandAllowed(stage, text, hasWriteRedirect)) return null;
+        operations.push({ kind: "command", command: part, outsideSandbox: op.outsideSandbox });
       }
       return operations;
     }

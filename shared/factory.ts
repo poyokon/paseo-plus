@@ -405,16 +405,35 @@ export function canResumeGateWorker(run: FactoryRun): boolean {
   );
 }
 
+function duplicatesTitle(candidate: string, title: string) {
+  const clean = candidate.replace(/(?:\.\.\.|…)+$/, "").trim();
+  return Boolean(clean && title && (clean === title || title.startsWith(clean)));
+}
+
 export function defaultFactoryName(run: Pick<FactoryRun, "workspaceName" | "projectName" | "title" | "id">) {
   const suffix = " · " + run.id.slice(0, 6);
-  const base = [run.workspaceName, run.projectName].map(value => value.trim())
-    .find(value => value && value !== run.title.trim()) || "软件工厂";
+  const title = run.title.trim();
+  const workspace = run.workspaceName.trim();
+  const project = run.projectName.trim();
+  const base =
+    (workspace && workspace !== title && (workspace === project || !duplicatesTitle(workspace, title)) ? workspace : "") ||
+    (project && project !== title ? project : "") ||
+    "软件工厂";
   return base.slice(0, 48 - suffix.length).replace(/[\uD800-\uDBFF]$/, "").trimEnd() + suffix;
 }
 
 export function factoryDisplayName(run: FactoryRun) {
-  const legacy = (run.workspaceName || run.projectName) + " · " + run.id.slice(0, 6);
-  return !run.factoryName?.trim() || run.factoryName === legacy ? defaultFactoryName(run) : run.factoryName.trim();
+  const suffix = " · " + run.id.slice(0, 6);
+  const legacy = (run.workspaceName || run.projectName) + suffix;
+  const stored = run.factoryName?.trim();
+  if (!stored || stored === legacy) return defaultFactoryName(run);
+  if (stored.endsWith(suffix)) {
+    const prefix = stored.slice(0, -suffix.length);
+    if (prefix !== run.projectName.trim() && duplicatesTitle(prefix, run.title.trim())) {
+      return defaultFactoryName(run);
+    }
+  }
+  return stored;
 }
 
 export function factoryRunTitle(run: FactoryRun) {

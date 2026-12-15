@@ -1760,3 +1760,55 @@ test("allowExplicitHighRisk approves only explicit interactive high-risk decisio
     await factoryHigh.dispose();
   }
 });
+
+test("factory stages delegate ordinary compound shell and runner commands to semantic review while enforcing red lines", async () => {
+  const compoundInspect = "git status --short && git log -n 3 --oneline && ls -la /tmp/review-check 2>&1 || true";
+  for (const stage of ["intake", "design", "implement", "rework", "test", "deliver", "review", "closing"] as const) {
+    for (const cmd of [
+      compoundInspect,
+      'find src -name "*.ts" | head -n 20',
+      'rg "needle" src 2>/dev/null || true',
+      "git --no-pager log -n 5 --oneline",
+      "gh api repos/org/repo/pulls/42 --jq '.state'",
+    ]) {
+      assert.deepEqual(await stageRequest(stage, command(cmd)), [1, 1], stage + " " + cmd);
+    }
+    for (const blocked of [
+      "git status && rm -f dist/app.js",
+      "git status || gh pr merge 42 --squash",
+      "git --no-pager worktree remove .",
+      "git diff -o patch.diff",
+      "find src -delete",
+      "find src -exec cat {} +",
+      "ls -la && sh -c 'id'",
+      "git status && cd ..",
+      "NODE_OPTIONS=--require=x.js node --test",
+      "gh api -X POST repos/org/repo/issues",
+      "git status && ls &",
+    ]) {
+      assert.deepEqual(await stageRequest(stage, command(blocked)), [0, 0], stage + " " + blocked);
+    }
+  }
+
+  for (const stage of ["implement", "rework", "test", "deliver"] as const) {
+    for (const cmd of [
+      "swift test 2>&1 | tail -n 20",
+      "vitest run src/app.test.ts",
+      "cargo test --lib",
+      "CI=1 pytest tests/test_app.py",
+    ]) {
+      assert.deepEqual(await stageRequest(stage, command(cmd)), [1, 1], stage + " " + cmd);
+    }
+  }
+  for (const stage of ["intake", "design", "review", "closing"] as const) {
+    for (const cmd of ["swift test 2>&1 | tail -n 20", "vitest run src/app.test.ts", "cargo test --lib"]) {
+      assert.deepEqual(await stageRequest(stage, command(cmd)), [0, 0], stage + " " + cmd);
+    }
+  }
+  assert.deepEqual(await stageRequest("test", command("swift build")), [1, 1]);
+  assert.deepEqual(await stageRequest("deliver", command("swift build")), [0, 0]);
+  assert.deepEqual(await stageRequest("test", command("echo hi > src.ts 2>&1")), [0, 0]);
+  assert.deepEqual(await stageRequest("implement", command("echo hi > src.ts 2>&1")), [1, 1]);
+  assert.deepEqual(await stageRequest("test", command("git status && git commit -m 'msg'")), [0, 0]);
+  assert.deepEqual(await stageRequest("review", command("git status && git commit -m 'msg'")), [1, 1]);
+});
