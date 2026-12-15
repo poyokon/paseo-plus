@@ -2637,7 +2637,8 @@ test("Gitea confirms a pinned target for read-only merge verification without gr
 });
 
 test("Gitea requires a closed merged PR on both reads and binds only the requested issue", async t => {
-  for (const mode of ["missing", "unknown", "archive-missing", "open", "not-merged", "non-string", "wrong-issue", "valid"]) {
+  for (const mode of ["missing", "unknown", "archive-missing", "mixed-case", "archive-mixed-case",
+    "open", "not-merged", "non-string", "wrong-issue", "valid"]) {
     const host = "https://forge.example.org";
     const url = host + "/example/demo/pulls/7";
     const f = await closingFixture(t, verdict("approved", { prUrl: url, reviewUrl: url + "#pullreview-8", commitSha: reviewedSha }));
@@ -2649,9 +2650,10 @@ test("Gitea requires a closed merged PR on both reads and binds only the request
       body: host + "/example/demo/issues/13", number, html_url: issueUrl });
     f.merge.reply = () => {
       const missing = mode === "missing" || (mode === "archive-missing" && f.merge.reads === 2);
+      const mixedCase = (mode === "mixed-case" && f.merge.reads === 1) || (mode === "archive-mixed-case" && f.merge.reads === 2);
       return JSON.stringify({ number: 7, merged: mode !== "not-merged", html_url: url, head: { sha: reviewedSha },
         state: missing ? undefined : mode === "unknown" ? "UNKNOWN" : mode === "open" ? "open" :
-          mode === "non-string" ? 1 : "ClOsEd" });
+          mode === "non-string" ? 1 : mixedCase ? "ClOsEd" : "closed" });
     };
     const { id: runId } = await f.engine.startRun({ ...input, templateId: "quick-fix", issueNumber: 12,
       issueTrackerMode: "gitea" }, f.paseo);
@@ -2673,7 +2675,7 @@ test("Gitea requires a closed merged PR on both reads and binds only the request
       assert.equal(blocked.completedAt, null, mode);
       assert.equal((await f.store.load())[0].status, "waiting_gate", mode);
       assert.equal(archives(), 0, mode);
-      assert.equal(f.merge.reads, mode === "archive-missing" ? 2 : mode === "wrong-issue" ? 0 : 1, mode);
+      assert.equal(f.merge.reads, mode.startsWith("archive-") ? 2 : mode === "wrong-issue" ? 0 : 1, mode);
     }
   }
 });

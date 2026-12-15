@@ -555,7 +555,7 @@ export class FactoryOrchestrator {
           (gitea ? pr.head?.sha : pr.headRefOid) !== target.sha ||
           !isDeepStrictEqual(target, await this.verifiedTarget(run))) return;
       if (gitea) {
-        if (pr.merged === true && typeof pr.state === "string" && pr.state.toLowerCase() === "closed") return "merged";
+        if (pr.merged === true && pr.state === "closed") return "merged";
         if (pr.merged === false && pr.state === "open") return "open";
       } else {
         if (pr.state === "MERGED") return "merged";
