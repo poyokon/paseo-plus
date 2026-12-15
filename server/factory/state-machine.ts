@@ -1,4 +1,6 @@
+import { isDeepStrictEqual } from "node:util";
 import {
+  type MergeTarget,
   canRejectRework, defaultFactoryName, reviewStopped,
   FACTORY_STAGE_IDS,
   FACTORY_STAGE_META,
@@ -375,6 +377,32 @@ function requireReviewEvidence(artifacts: { prUrl?: string | null; reviewUrl?: s
   }
 }
 
+export function reviewTarget(run: FactoryRun): MergeTarget | undefined {
+  const review = stage(run, "review");
+  const { prUrl, reviewUrl, commitSha } = review.artifacts;
+  if (review.status !== "passed" || !prUrl || !reviewUrl || prUrl !== run.prUrl || reviewUrl !== run.reviewUrl ||
+      !commitSha || !/^[a-f0-9]{40}$/.test(commitSha) || pullRequest(prUrl) !== prUrl ||
+      pullRequest(reviewUrl, true) !== prUrl) return;
+  const { origin, pathname } = new URL(prUrl);
+  const [, owner, name, kind, number] = pathname.split("/");
+  const platform = origin === "https://github.com" ? "github" : "gitea";
+  if (kind !== (platform === "github" ? "pull" : "pulls") || !/^[\w-]+$/.test(owner) ||
+      !/^[\w-][\w.-]*$/.test(name) || name.includes("..")) return;
+  const repo = owner + "/" + name;
+  const reviewId = reviewUrl.split("-").at(-1)!;
+  const history = run.history.filter(entry => entry.event === "issue_bound" || entry.event === "issue_created");
+  let issue: MergeTarget["issue"] = null;
+  if (run.issueNumber !== null) {
+    const url = origin + "/" + repo + "/issues/" + run.issueNumber;
+    if (run.issuePlatform !== platform || run.issueUrl !== url || !history.length ||
+        history.some(entry => entry.detail !== "#" + run.issueNumber + " · " + url)) return;
+    issue = { platform, repo, number: run.issueNumber, url };
+  } else if (history.length || run.issueUrl || (run.issuePlatform && run.issuePlatform !== platform)) return;
+  const frozen = stage(run, "close_gate").confirmedMerge;
+  if (frozen?.issue !== undefined && !isDeepStrictEqual(frozen.issue, issue)) return;
+  return { platform, origin, repo, number: Number(number), sha: commitSha, reviewId, reviewUrl, issue };
+}
+
 export function applyStageResult(
   run: FactoryRun, stageId: FactoryStageId, verdict: StageVerdict, nowIso: string, issueConfirmation?: IssueConfirmRequest,
 ): FactoryRun {
@@ -442,6 +470,18 @@ export function applyStageResult(
     if (verdict.prUrl) next.prUrl = verdict.prUrl;
   }
   return finishStage(next, id, summary, issueConfirmation);
+}
+
+export function refreshClosingConfirmation(run: FactoryRun, target: MergeTarget, nowIso: string) {
+  runningStage(run, "closing");
+  if (!isDeepStrictEqual(target, reviewTarget(run))) throw new Error("收尾目标与评审证据不一致");
+  const next = draft(run, nowIso);
+  const closing = stage(next);
+  closing.status = "pending";
+  closing.startedAt = null;
+  mandatoryGate(next, "close_gate", "已重新核验仓库与 PR，请再次确认收尾目标");
+  next.pendingGate!.mergeTarget = structuredClone(target);
+  return next;
 }
 
 export function applyStageFailure(
@@ -527,12 +567,9 @@ export function applyGateDecision(run: FactoryRun, input: FactoryResolveGateInpu
         const review = stage(next, "review");
         if (review.status !== "passed") throw new Error("缺少本轮评审证据：评审尚未通过");
         requireReviewEvidence(review.artifacts, next.prUrl);
-        if (gate.mergeTarget) {
-          const { repo, number, sha, reviewId } = gate.mergeTarget;
-          const url = "https://github.com/" + repo + "/pull/" + number;
-          if (next.prUrl !== url || review.artifacts.prUrl !== url || review.artifacts.commitSha !== sha ||
-              next.reviewUrl !== url + "#pullrequestreview-" + reviewId) throw new Error("收尾目标已变化，请人工核对");
-          record.confirmedMerge = { ...gate.mergeTarget };
+        if (gate.mergeTarget?.issue !== undefined) {
+          if (!isDeepStrictEqual(gate.mergeTarget, reviewTarget(next))) throw new Error("收尾目标已变化，请人工核对");
+          record.confirmedMerge = structuredClone(gate.mergeTarget);
         }
         if (next.reviewUrl !== null && next.reviewUrl !== review.artifacts.reviewUrl) {
           throw new Error("本轮评审证据与收尾记录不一致，请核对评审链接");

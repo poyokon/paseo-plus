@@ -81,18 +81,29 @@ export async function publicationTarget(operation: Operation, cwd: string, signa
   return { repo, branch, head, defaultRef, base, commits, cachedHead };
 }
 
-export async function workspaceGithubRepo(cwd: string, signal: AbortSignal,
-  run?: (cmd: string, args: string[], cwd: string) => Promise<{ stdout: string }>) {
+export async function workspaceMergeRepo(cwd: string, signal: AbortSignal,
+  run?: (cmd: string, args: string[], cwd: string) => Promise<{ stdout: string }>, origin = "https://github.com") {
+  function repository(remote: string) {
+    if (origin === "https://github.com") return githubRepo(remote);
+    const url = new URL(origin);
+    if (url.hostname === "github.com" || !/^https?:$/.test(url.protocol) || url.origin !== origin) return;
+    const prefixes = [origin + "/"];
+    if (url.protocol === "https:" && !url.port) {
+      prefixes.push("git@" + url.hostname + ":", "ssh://git@" + url.hostname + "/");
+    }
+    const prefix = prefixes.find(value => remote.startsWith(value));
+    if (prefix) return remote.slice(prefix.length).replace(/\.git$/, "");
+  }
   const git = run ? async (...args: string[]) => (await run("git", args, cwd)).stdout.trimEnd()
     : (await verifiedGit(cwd, signal))?.git;
   if (!git) return;
-  const fetch = githubRepo(await git("remote", "get-url", "--all", "origin"));
-  const push = githubRepo(await git("remote", "get-url", "--push", "--all", "origin"));
+  const fetch = repository(await git("remote", "get-url", "--all", "origin"));
+  const push = repository(await git("remote", "get-url", "--push", "--all", "origin"));
   return fetch && fetch === push ? fetch : undefined;
 }
 
 export async function verifyApprovedMerge(target: MergeTarget, cwd: string, signal: AbortSignal) {
-  if (await workspaceGithubRepo(cwd, signal) !== target.repo) throw new Error("Workspace repository changed");
+  if (target.platform !== "github" || await workspaceMergeRepo(cwd, signal) !== target.repo) throw new Error("Workspace repository changed");
   const path = "repos/" + target.repo + "/pulls/" + target.number;
   async function check(suffix: string, query: string, expected: string[]) {
     const { stdout } = await runFile("gh", ["api", "--hostname", "github.com", path + suffix, "--jq", query], {

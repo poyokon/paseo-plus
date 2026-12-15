@@ -1,5 +1,5 @@
 import { pendingReviewFor, registerLocalChecks, type LocalChecks, type MergeTarget } from "./local-checks";
-import { workspaceGithubRepo } from "../auto-review/repository";
+import { workspaceMergeRepo } from "../auto-review/repository";
 import { isDeepStrictEqual } from "node:util";
 import { randomUUID } from "node:crypto";
 import { execCommand, type PluginNotifications } from "@getpaseo/plugin/server";
@@ -19,7 +19,7 @@ import {
 import {
   applyControlAction, applyGateDecision, applyStageFailure, applyStageResult,
   bindRunIssue, bindStageAgent, createFactoryRun, getStageOwnerRole,
-  recordCompletionNote, refreshIssueConfirmation, setPendingPermission,
+  recordCompletionNote, refreshIssueConfirmation, refreshClosingConfirmation, reviewTarget, setPendingPermission,
   type IssueConfirmRequest, type RunIssueBinding,
 } from "./state-machine";
 import { FactoryStore, retainRuns } from "./store";
@@ -210,20 +210,6 @@ function reviewRequirement(run: FactoryRun) {
   return messages.join("\n");
 }
 
-function reviewTarget(run: FactoryRun): MergeTarget | undefined {
-  const review = run.stages.find(s => s.id === "review" && s.status === "passed")?.artifacts;
-  if (!review || review.prUrl !== run.prUrl || review.reviewUrl !== run.reviewUrl) return;
-  const pr = /^https:\/\/github\.com\/([a-zA-Z0-9_-]+\/[a-zA-Z0-9_][\w.-]*)\/pull\/([1-9]\d*)$/.exec(run.prUrl ?? "");
-  const id = run.reviewUrl?.split("#pullrequestreview-");
-  const sha = review.commitSha;
-  if (!pr || !Number.isSafeInteger(Number(pr[2])) || !sha || !/^[a-f0-9]{40}$/.test(sha) ||
-      id?.length !== 2 || id[0] !== run.prUrl || !/^[1-9]\d*$/.test(id[1])) return;
-  if (run.issueNumber !== null) {
-    if (run.issuePlatform !== "github" || run.issueUrl !== "https://github.com/" + pr[1] + "/issues/" + run.issueNumber) return;
-  } else if (run.issueUrl || (run.issuePlatform && run.issuePlatform !== "github")) return;
-  return { repo: pr[1], number: Number(pr[2]), sha, reviewId: id[1] };
-}
-
 function promptHistory(run: FactoryRun) {
   const human = new Set(["approve", "reject_rework", "supplement"]);
   const summaries = new Set(["proceed", "pass", "rework", "changes_requested", "ready", "approved", "failed", "blocked", "escalate"]);
@@ -270,7 +256,7 @@ function promptHistory(run: FactoryRun) {
   return { history: keptHistory.reverse(), feedback: keptFeedback.reverse() };
 }
 
-export function stagePrompt(run: FactoryRun, messageId: string, mode?: string | null, approvedMerge?: MergeTarget) {
+export function stagePrompt(run: FactoryRun, messageId: string, mode?: string | null, confirmedTarget?: MergeTarget) {
   const issueClause = run.issueNumber
     ? `关联 Issue #${run.issueNumber}${run.issueUrl ? "（" + run.issueUrl + "）" : ""}。`
     : "";
@@ -288,12 +274,13 @@ export function stagePrompt(run: FactoryRun, messageId: string, mode?: string | 
     rework: "根据上轮问题和打回意见修复，逐项验证。",
     deliver: "复核全部产物、测试结果和残留风险，准备交付报告及 PR 草稿。" + closesClause,
     review: "发布门禁已批准。先核验已有 PR 是否开放及最新 HEAD。已合并或关闭立即停止，返回 blocked 并填写 reviewState 为 merged 或 closed。仅在确认可继续后核实分支和改动范围，按项目规则提交、推送并创建或更新 PR，独立评审并回读结果。禁止合并或清理。" + closesClause,
-    closing: (approvedMerge ? "合并门禁已批准。核对 PR、评审和检查结果及最新提交，执行 PR 合并并回读核验。自动审核仅接受获批的完整 GitHub PR URL 和 --match-head-commit 指定的已审完整 SHA，或同目标且带 sha 的 GitHub MCP 合并请求。"
+    closing: (confirmedTarget?.platform === "gitea" ? "Gitea 收尾仅允许只读核对已确认的 PR 和已审提交。禁止自动合并，未合并时返回 blocked 等待人工合并。"
+      : confirmedTarget ? "合并门禁已批准。核对 PR、评审和检查结果及最新提交，执行 PR 合并并回读核验。自动审核仅接受获批的完整 GitHub PR URL 和 --match-head-commit 指定的已审完整 SHA，或同目标且带 sha 的 GitHub MCP 合并请求。"
       : "未核实已确认的合并目标。禁止自动合并，请先请求人工核对和授权。") +
       (run.issueNumber ? `合并后核验关联 Issue #${run.issueNumber} 已自动关闭。` : "") +
       "cleanupWorktreeOnClose=" + run.cleanupWorktreeOnClose + "。" +
       (run.cleanupWorktreeOnClose
-        ? "严禁在当前会话中删除、清理或归档本 Worktree 或 Paseo 工作区（避免提前中断自身会话）；只需完成 PR 合并与核验并返回 factory-result，Worktree 清理与工作区归档将由编排器在落盘完成后自动执行。"
+        ? "严禁在当前会话中删除、清理或归档本 Worktree 或 Paseo 工作区（避免提前中断自身会话）；按上述权限核验合并结果并返回 factory-result，Worktree 清理与工作区归档将由编排器在落盘完成后自动执行。"
         : "保留 Worktree 和分支并核验保留状态，禁止清理或归档工作区。"),
   };
   const id = run.currentStageId;
@@ -303,7 +290,7 @@ export function stagePrompt(run: FactoryRun, messageId: string, mode?: string | 
     acceptanceCriteria: run.acceptanceCriteria, designNotes: run.designNotes,
     ...(id === "review" || id === "closing" ? { deliveryReport: run.deliveryReport } : {}),
     ...(id === "review" ? { prTitle: run.prTitle, prBody: run.prBody } : {}),
-    prUrl: run.prUrl, reviewUrl: run.reviewUrl, approvedMerge, reworkCount: run.reworkCount,
+    prUrl: run.prUrl, reviewUrl: run.reviewUrl, confirmedTarget, reworkCount: run.reworkCount,
     stages: run.stages.filter(stage => (stage.findings.length && (stage.id === id || stage.status === "rework")) ||
       (["test", "rework", "deliver", "review", "closing"].includes(id) && stage.finishedAt &&
        ["implement", "rework", "test", "review"].includes(stage.id)))
@@ -539,32 +526,59 @@ export class FactoryOrchestrator {
   private async verifiedTarget(run: FactoryRun) {
     const candidate = reviewTarget(run);
     if (!candidate) return;
-    const repo = await workspaceGithubRepo(run.cwd, AbortSignal.timeout(5000), this.options.execCommand)
+    const repo = await workspaceMergeRepo(run.cwd, AbortSignal.timeout(5000), this.options.execCommand, candidate.origin)
       .catch(() => undefined);
     return repo === candidate.repo ? candidate : undefined;
   }
 
-  private async approvedMerge(run: FactoryRun) {
+  private async confirmedTarget(run: FactoryRun) {
     if (run.currentStageId !== "closing") return;
     const target = run.stages.find(s => s.id === "close_gate" && s.status === "passed")?.confirmedMerge;
-    if (target && isDeepStrictEqual(target, await this.verifiedTarget(run))) return { ...target };
+    if (target && isDeepStrictEqual(target, await this.verifiedTarget(run))) return structuredClone(target);
+  }
+
+  private async readPullState(run: FactoryRun, target: MergeTarget) {
+    if (!target.origin || !target.platform) return;
+    const gitea = target.platform === "gitea";
+    const command = gitea ? "gt" : "gh";
+    const args = gitea
+      ? ["api", "repos/" + target.repo + "/pulls/" + target.number, "--host", target.origin, "--no-input"]
+      : ["pr", "view", String(target.number), "--repo", "github.com/" + target.repo,
+        "--json", "url,number,state,headRefOid"];
+    try {
+      const { stdout } = this.options.execCommand
+        ? await this.options.execCommand(command, args, run.cwd)
+        : await execCommand(command, args, { cwd: run.cwd, timeout: 15_000 });
+      const pr = JSON.parse(stdout);
+      if (pr.number !== target.number || (gitea ? pr.html_url : pr.url) !== run.prUrl ||
+          (gitea ? pr.head?.sha : pr.headRefOid) !== target.sha ||
+          !isDeepStrictEqual(target, await this.verifiedTarget(run))) return;
+      if (gitea) {
+        if (pr.merged === true && pr.state !== "open") return "merged";
+        if (pr.merged === false && pr.state === "open") return "open";
+      } else {
+        if (pr.state === "MERGED") return "merged";
+        if (pr.state === "OPEN") return "open";
+      }
+    } catch {
+      return;
+    }
   }
 
   private async verifiedMergeResult(run: FactoryRun) {
-    const target = await this.approvedMerge(run);
-    if (!target) return false;
-    const args = ["pr", "view", String(target.number), "--repo", "github.com/" + target.repo,
-      "--json", "url,number,state,headRefOid"];
-    try {
-      const { stdout } = this.options.execCommand
-        ? await this.options.execCommand("gh", args, run.cwd)
-        : await execCommand("gh", args, { cwd: run.cwd, timeout: 15_000 });
-      const pr = JSON.parse(stdout);
-      return pr.state === "MERGED" && pr.url === run.prUrl && pr.number === target.number &&
-        pr.headRefOid === target.sha && isDeepStrictEqual(target, await this.approvedMerge(run));
-    } catch {
-      return false;
+    const target = await this.confirmedTarget(run);
+    return !!target && await this.readPullState(run, target) === "merged";
+  }
+
+  private async prepareRetry(next: FactoryRun) {
+    if (next.currentStageId !== "closing" || next.status !== "running") return next;
+    const target = await this.verifiedTarget(next);
+    const confirmed = next.stages.find(s => s.id === "close_gate" && s.status === "passed")?.confirmedMerge;
+    if (target && isDeepStrictEqual(confirmed, target)) return next;
+    if (!target || !await this.readPullState(next, target)) {
+      return applyStageFailure(next, "closing", "无法重新核验仓库、关联 Issue 或已审 PR，请人工核对后重试或打回返工", now());
     }
+    return refreshClosingConfirmation(next, target, now());
   }
 
   async resolveWorkerContext(agentId: string, runId?: string): Promise<LocalChecks | undefined> {
@@ -580,7 +594,8 @@ export class FactoryOrchestrator {
       return !this.closed && latest === run && run.status === "running" && !run.completedAt &&
         run.activeAgentId === agentId && run.roleAgents[run.currentRole]?.agentId === agentId;
     };
-    const approvedMerge = await this.approvedMerge(run);
+    const target = await this.confirmedTarget(run);
+    const approvedMerge = target?.platform === "github" ? target : undefined;
     if (!current()) return;
     return {
       workspaceId: run.workspaceId, cwd: run.cwd, messageId: stage.clientMessageId, prompt: "",
@@ -791,7 +806,8 @@ export class FactoryOrchestrator {
     return this.enqueue(input.runId, async () => {
       let run = this.requireRun(input.runId);
       if (run.status !== "waiting_gate" || !input.gateId || run.pendingGate?.id !== input.gateId || run.pendingGate.stageId !== run.currentStageId) throw new Error("门禁已失效");
-      if (run.pendingGate.kind === "close" && input.action === "approve" && run.pendingGate.mergeTarget &&
+      if (run.pendingGate.kind === "close" && input.action === "approve" &&
+          run.pendingGate.mergeTarget?.issue !== undefined &&
           !isDeepStrictEqual(run.pendingGate.mergeTarget, await this.verifiedTarget(run))) {
         throw new Error("收尾目标或工作区仓库已变化，请人工核对并重新评审");
       }
@@ -825,10 +841,15 @@ export class FactoryOrchestrator {
         run = bindRunIssue(run, { ...created, created: true }, now());
       }
       const next = applyGateDecision(run, input, now());
+      if (run.pendingGate?.kind === "close" && input.action === "approve" && run.pendingGate.mergeTarget?.issue === undefined) {
+        return this.commit(applyStageFailure(next, "closing",
+          "收尾目标未确认，已暂停执行。请核对仓库、关联 Issue 和评审证据，再重试以重新确认目标", now()), paseo);
+      }
       if (next.status === "canceled") return this.commitAndStop(run, next, paseo);
       if (run.pendingGate?.kind === "manual_intervention") {
         await this.checkStorage();
         await this.stopWorker(run, paseo);
+        if (input.action === "approve") return this.commit(await this.prepareRetry(next), paseo);
       }
       return this.commit(next, paseo);
     });
@@ -862,7 +883,7 @@ export class FactoryOrchestrator {
       }
       if (previous.status !== "running") {
         await this.stopWorker(previous, paseo);
-        return this.commit(next, paseo);
+        return this.commit(input.action === "retry_stage" ? await this.prepareRetry(next) : next, paseo);
       }
       const paused = await this.commit(applyControlAction(previous, {
         runId: input.runId, action: "pause", note: "等待原岗位结束",
@@ -872,7 +893,8 @@ export class FactoryOrchestrator {
       const confirmed = input.action === "skip_stage"
         ? { ...input, ...expected, version: paused.history.length }
         : { ...input, ...expected };
-      return this.commit(applyControlAction(this.requireRun(input.runId), confirmed, now()), paseo);
+      const restarted = applyControlAction(this.requireRun(input.runId), confirmed, now());
+      return this.commit(input.action === "retry_stage" ? await this.prepareRetry(restarted) : restarted, paseo);
     });
   }
 
@@ -1087,18 +1109,25 @@ export class FactoryOrchestrator {
           if (current()) await this.commit(bindStageAgent(this.requireRun(id), stage, info, now(), clientMessageId));
         });
         if (!current()) return;
-        const approvedMerge = await this.approvedMerge(this.requireRun(id));
+        const target = await this.confirmedTarget(this.requireRun(id));
+        const approvedMerge = target?.platform === "github" ? target : undefined;
         if (!current()) return;
         const boundRun = this.requireRun(id);
-        const prompt = stagePrompt(boundRun, clientMessageId, profile.modeId, approvedMerge);
+        if (stage === "closing" && !target) throw new Error("收尾目标已失效，请人工核对后重新确认");
+        const prompt = stagePrompt(boundRun, clientMessageId, profile.modeId, target);
         if (canReviewChecks(boundRun)) {
           const supplements = boundRun.history.filter(entry => entry.event === "supplement").length;
           unregister = registerLocalChecks(agentId, {
             workspaceId: run.workspaceId, cwd: run.cwd, messageId: clientMessageId, prompt,
             requirement: reviewRequirement(boundRun)!, approvedMerge,
             ...(boundRun.reviewStageActions && { runId: id, stageId: stage, role, cleanupWorktreeOnClose: run.cleanupWorktreeOnClose }),
-            current: () => current() && this.requireRun(id).activeAgentId === agentId &&
-              this.requireRun(id).history.filter(entry => entry.event === "supplement").length === supplements,
+            current: () => {
+              const latest = this.runs.get(id);
+              return current() && latest?.activeAgentId === agentId &&
+                latest.history.filter(entry => entry.event === "supplement").length === supplements &&
+                (!target || (isDeepStrictEqual(target, reviewTarget(latest)) &&
+                  isDeepStrictEqual(target, latest.stages.find(s => s.id === "close_gate" && s.status === "passed")?.confirmedMerge)));
+            },
           });
         }
         worker = { workspaceId: run.workspaceId, runId: id, agentId };

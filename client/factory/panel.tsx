@@ -295,6 +295,8 @@ export function FactoryGateCard({
   const target = gate.issueTarget;
   const retry = gate.kind === "manual_intervention";
   const close = gate.kind === "close";
+  const closeLabel = gate.mergeTarget?.issue === undefined ? "进入人工核对"
+    : gate.mergeTarget.platform === "gitea" ? "确认只读核验收尾" : "批准合并收尾";
   const tone = issue || retry || close || gate.kind === "release" ? "danger" : "warning";
   const parsed = extractGateChoices(gate.summary);
   const stageFindings = run.stages.find(stage => stage.id === gate.stageId)?.findings ?? [];
@@ -303,7 +305,7 @@ export function FactoryGateCard({
   if (allowed.has("approve")) {
     options.push({
       action: "approve", variant: "primary", icon: "CheckCircle2",
-      label: close ? (gate.mergeTarget ? "批准合并收尾" : "进入人工核对") : issue ? target ? "确认创建 Issue 并继续" : "重新核对建单目标" :
+      label: close ? closeLabel : issue ? target ? "确认创建 Issue 并继续" : "重新核对建单目标" :
         retry ? "重试当前阶段" : gate.kind === "rework_escalation" ? "批准再返工一次" : "批准推进",
       progress: retry ? "正在重试…" : issue ? "正在建单…" : "正在批准…",
       success: retry ? "已开始重试" : issue ? "Issue 已创建" : "已批准推进",

@@ -276,3 +276,34 @@ test("ambiguous credential fences and decorated schemes stop before issue submis
     }
   }
 });
+
+test("cross-line credential markup fails before any issue command can receive the continuation", async () => {
+  const run = createFactoryRun({
+    id: "inline", workspaceId: "w", projectName: "app", workspaceName: "demo", cwd: "repo", requirement: "记录故障",
+  }, "now");
+  const target = { ...parseGitRemote("https://github.com/example/demo")!, visibility: "public" as const };
+  const sent: string[][] = [];
+  async function submit(header: string) {
+    const draft = formatIssueDraft(run, { body: "## Trace\n" + header + "\n\nKeep this paragraph." });
+    await createRemoteIssue("repo", target, draft.title, draft.body, async (_, args) => {
+      sent.push(args);
+      return { stdout: "#3", stderr: "" };
+    });
+  }
+  for (const marker of ["**", "__", "*", "_", "`", "``", "~~", "**`"]) {
+    const end = [...marker].reverse().join("");
+    for (const header of [
+      "Authorization: " + marker + "Basic\nDEMO_ONLY" + end,
+      "Authorization: " + marker + "Bearer\nDEMO_ONLY",
+      "> **Authorization**: " + marker + "Token\n> DEMO_ONLY" + end,
+      "Cookie: sid=" + marker + "part\nDEMO_ONLY" + end,
+      "Authorization:\n" + marker + "Basic\nDEMO_ONLY" + end,
+      "Authorization: Basic " + marker + "part\nDEMO_ONLY" + end,
+    ]) await assert.rejects(submit(header), /停止建单/);
+    assert.equal(sent.length, 0);
+    await submit("**Authorization**: " + marker + "Basic DEMO_ONLY" + end);
+    const args = sent.pop()!;
+    assert.doesNotMatch(args.join("\n"), /DEMO_ONLY/);
+    assert.match(args[args.indexOf("--body") + 1], /Keep this paragraph/);
+  }
+});

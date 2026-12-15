@@ -75,6 +75,18 @@ const ATTRIBUTION_LINE_PATTERN = /^\s*(?:Created by Paseo Software Factory\b.*|C
 
 const CREDENTIAL_HEADER = /\b_*((?:set-)?cookie|(?:proxy-)?authorization|(?:x-)?(?:api-key|auth-token|access-token|csrf-token|session-token)|private-token|x-amz-security-token)["'`*_~ \t]*[:：][ \t]*/i;
 
+function checkInlineCredential(text: string) {
+  const stack: string[] = [];
+  for (const match of text.matchAll(/`+|\*+|_+|~{2,}/g)) {
+    const marker = match[0];
+    const index = match.index;
+    if (marker[0] === "_" && /\w/.test(text[index - 1] ?? "") && /\w/.test(text[index + marker.length] ?? "")) continue;
+    if (stack.at(-1) === marker) stack.pop();
+    else stack.push(marker);
+  }
+  if (stack.length) throw new Error("认证字段的行内修饰未闭合，已停止建单，请人工核对草稿");
+}
+
 function credentialLiteral(text: string) {
   let value = text.trim();
   while (value.length > 1 && /^[`*_~"']/.test(value) && value.at(-1) === value[0]) {
@@ -106,8 +118,12 @@ function redactHeaders(text: string) {
     let value = line.slice(header.index + header[0].length).trim();
     const opening = before.slice(prefix.length).replace(/["']/g, "") + (header[0].match(/^_+/)?.[0] ?? "");
     const closing = [...opening].reverse().join("");
-    if (closing && value.startsWith(closing)) value = value.slice(closing.length).trim();
-    if (/^[`*_~]+$/.test(value) && !/^(?:`{3,}|~{3,})$/.test(value)) value = "";
+    const key = header[0].trimEnd().slice(0, -1).trimEnd();
+    if (closing && !key.endsWith(closing)) {
+      if (value.startsWith(closing)) value = value.slice(closing.length).trim();
+      else if (value.endsWith(closing)) value = value.slice(0, -closing.length).trim();
+      else uncertain();
+    }
     if (!value) value = lines[++i] ?? "";
     for (let continuation = 0; ; continuation++) {
       if (!value || continuation > 1 || CREDENTIAL_HEADER.test(value)) uncertain();
@@ -117,6 +133,7 @@ function redactHeaders(text: string) {
         while (++i < lines.length && !closesFence(lines[i], fence)) {
           const content = fenceContent(lines[i], fence);
           if (content === undefined) return uncertain();
+          checkInlineCredential(content);
           const part = credentialLiteral(unquote(content));
           if (/^(?:`{3,}|~{3,})/.test(unquote(content))) uncertain();
           if (part) hasValue = !scheme.test(part);
@@ -128,6 +145,7 @@ function redactHeaders(text: string) {
       if (/^(?:`{3,}|~{3,})/.test(value)) uncertain();
       if (value !== "[REDACTED]" && (/^(?:\{|\[|[|>])/.test(value) ||
           /^"(?:[^"\\]|\\.)*$/.test(value) || /^'(?:[^'\\]|\\.)*$/.test(value))) uncertain();
+      checkInlineCredential(value);
       const plain = credentialLiteral(value);
       if (!plain || /^[`*_~"']+$/.test(plain)) uncertain();
       if (!scheme.test(plain)) break;
@@ -138,6 +156,7 @@ function redactHeaders(text: string) {
       if (!next.trim() || CREDENTIAL_HEADER.test(next) || /^\s*(?:[}\]]|#{1,6} |`{3}|~{3})/.test(next)) break;
       if (/^\s*"[^"]+"\s*:/.test(next)) break;
       if (!/^[ \t]/.test(next) && !(/cookie/i.test(header[1]) && /^;?\s*[-\w.]+\s*=/.test(next))) break;
+      checkInlineCredential(next);
       i++;
     }
   }

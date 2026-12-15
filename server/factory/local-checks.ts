@@ -96,6 +96,7 @@ function stageCommand(stage: FactoryStageId, command: string): boolean {
 }
 
 export function matchesMerge(op: Operation, target: MergeTarget) {
+  if (target.platform !== "github" || target.origin !== "https://github.com" || target.issue === undefined) return false;
   const { repo, number, sha } = target;
   if (op.kind === "command" && !op.cwd) {
     const match = /^gh pr merge (\S+)(?: --repo ([\w./-]+))?(?: --(?:squash|merge|rebase))? --match-head-commit ([0-9a-f]{40})$/.exec(op.command);

@@ -1447,7 +1447,8 @@ test("closing pins both merge transports to the reviewed PR and rechecks live ev
   git("init", "-q");
   git("remote", "add", "origin", "https://github.com/example/demo.git");
   const sha = "a".repeat(40);
-  const approvedMerge = { repo: "example/demo", number: 7, sha, reviewId: "8" };
+  const approvedMerge = { repo: "example/demo", number: 7, sha, reviewId: "8", issue: null,
+    platform: "github" as const, origin: "https://github.com", reviewUrl: "https://github.com/example/demo/pull/7#pullrequestreview-8" };
   const url = "https://github.com/example/demo/pull/7";
   const cli = "gh pr merge " + url + " --squash --match-head-commit " + sha;
   const mcp = (other: Record<string, unknown> = {}): Permission => {

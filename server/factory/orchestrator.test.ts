@@ -179,14 +179,19 @@ async function fixture(t: TestContext, replies: Reply[], transformTimeline?: Tim
   const outcomes = ["sent", "suppressed", "deduplicated", "rate_limited"];
   const store = new FactoryStore(path);
   const waits: number[] = [];
-  const origin = { repo: "", push: "", issue: "", issueReply: undefined as string | Error | undefined };
+  const origin = { host: "https://github.com", repo: "", push: "", issue: "", issueReply: undefined as string | Error | undefined };
   const merge = {
     reads: 0, reply: () => JSON.stringify({ url: prUrl, number: 7, state: "MERGED", headRefOid: reviewedSha }),
   };
   const options = {
     async execCommand(cmd: string, args: string[]) {
       const repo = (args.includes("--push") && origin.push) || origin.repo;
-      if (cmd === "git" && repo) return { stdout: "https://github.com/" + repo + ".git", stderr: "" };
+      if (cmd === "git" && repo) return { stdout: origin.host + "/" + repo + ".git", stderr: "" };
+      if (cmd === "gt" && args[0] === "api" && args[1] === "repos/example/demo/pulls/7") {
+        assert.deepEqual(args, ["api", "repos/example/demo/pulls/7", "--host", origin.host, "--no-input"]);
+        merge.reads++;
+        return { stdout: merge.reply(), stderr: "" };
+      }
       if (cmd === "gh" && args[0] === "issue" && args[1] === "view") {
         if (origin.issueReply instanceof Error) throw origin.issueReply;
         return { stdout: origin.issueReply ?? JSON.stringify({ number: Number(args[2]),
@@ -629,7 +634,8 @@ test("direct provider handshake, prompt, replay, native approval and dashboard r
   assert.equal(last("session.permission_resolved")?.permissionId, permissionId);
   const request = last("session.permission")!.request;
   for (const part of ["github.com/example/demo", "PR #7", sha, "评审 ID 8"]) assert.ok(request.description?.includes(part));
-  assert.deepEqual(close.pendingGate?.mergeTarget, { repo: "example/demo", number: 7, sha, reviewId: "8" });
+  assert.deepEqual(close.pendingGate?.mergeTarget, { repo: "example/demo", number: 7, sha, reviewId: "8",
+    platform: "github", origin: "https://github.com", reviewUrl: url + "#pullrequestreview-8", issue: null });
   assert.ok(f.calls[4].prompt.includes("补充边界情况"));
   await send({ type: "session.permission", sessionId: "restored", permissionId, response: { behavior: "allow" } });
   assert.equal(f.latest()?.pendingGate?.id, close.pendingGate?.id);
@@ -2311,7 +2317,8 @@ test("approved merge evidence is identical on live dispatch and after restart", 
     await f.engine.resolveGate({ runId, gateId: gate.id, action: "approve" }, f.paseo);
   }
   const { agentId } = await waitUntil(() => f.calls[6]);
-  const expected = { repo: "example/demo", number: 7, sha, reviewId: "8" };
+  const expected = { repo: "example/demo", number: 7, sha, reviewId: "8",
+    platform: "github", origin: "https://github.com", reviewUrl: url + "#pullrequestreview-8", issue: null };
   assert.deepEqual(localChecksFor(agentId)?.approvedMerge, expected);
   assert.deepEqual((await f.engine.resolveWorkerContext(agentId, runId))?.approvedMerge, expected);
   await f.engine.close();
@@ -2436,15 +2443,15 @@ test("closing never promotes an unverified review repository or a changed origin
     }
     assert.equal(gate.mergeTarget, undefined);
     await approve();
-    const { agentId, prompt } = await waitUntil(() => f.calls[6]);
-    assert.match(prompt, /禁止自动合并/);
-    assert.equal(localChecksFor(agentId)?.approvedMerge, undefined);
-    assert.equal((await f.engine.resolveWorkerContext(agentId, runId))?.approvedMerge, undefined);
-    f.origin.repo = "example/demo";
+    const paused = await f.gate("manual_intervention");
+    assert.equal(paused.currentStageId, "closing");
+    assert.equal(paused.stages.find(stage => stage.id === "close_gate")?.confirmedMerge, undefined);
+    assert.equal(f.calls.length, 6);
     await f.engine.close();
     const restarted = f.openEngine();
-    await restarted.controlRun({ runId, action: "resume" }, f.paseo);
-    assert.equal((await restarted.resolveWorkerContext(agentId, runId))?.approvedMerge, undefined);
+    const retry = await restarted.controlRun({ runId, action: "retry_stage" }, f.paseo);
+    assert.equal(retry.pendingGate?.kind, "manual_intervention");
+    assert.equal(f.calls.length, 6);
     await restarted.controlRun({ runId, action: "cancel" }, f.paseo);
   }
 });
@@ -2484,7 +2491,8 @@ test("closing proceed requires independent merge evidence before completion and 
       const gate = (await f.gate(kind)).pendingGate!;
       await f.engine.resolveGate({ runId, gateId: gate.id, action: "approve", cleanupWorktree: scenario !== "disabled" }, f.paseo);
     }
-    await waitUntil(() => f.calls[5]);
+    if (scenario !== "missing") await waitUntil(() => f.calls[5]);
+    else assert.equal(f.calls.length, 5);
     if (scenario === "origin") f.origin.repo = "example/other";
     finish.resolve(verdict("proceed", { summary: "未执行合并" }));
     const blocked = await f.gate("manual_intervention");
@@ -2498,7 +2506,7 @@ test("closing proceed requires independent merge evidence before completion and 
 });
 
 test("a restored closing target cannot substitute for missing or mismatched linked issue evidence", async t => {
-  for (const missing of ["url", "platform", "number"]) {
+  for (const missing of ["url", "platform", "number", "both", "all", "changed", "history", "snapshot", "created"]) {
     const f = await closingFixture(t, approved, deferred().promise);
     const { id: runId } = await f.engine.startRun({ ...input, templateId: "quick-fix", issueNumber: 12,
       issueTrackerMode: "github", reviewLocalChecks: true, reviewStageActions: true }, f.paseo);
@@ -2510,7 +2518,24 @@ test("a restored closing target cannot substitute for missing or mismatched link
     assert.equal(localChecksFor(agentId)?.approvedMerge?.sha, reviewedSha);
     await f.engine.close();
     const [saved] = await f.store.load();
-    assert.equal(saved.stages.find(stage => stage.id === "close_gate")?.confirmedMerge?.sha, reviewedSha);
+    const frozen = saved.stages.find(stage => stage.id === "close_gate")!.confirmedMerge!;
+    assert.equal(frozen.sha, reviewedSha);
+    assert.deepEqual(frozen.issue, { platform: "github", repo: "example/demo", number: 12,
+      url: "https://github.com/example/demo/issues/12" });
+    const binding = saved.history.find(entry => entry.event === "issue_bound")!;
+    if (missing === "history") binding.detail = "#13 · https://github.com/example/demo/issues/13";
+    if (missing === "snapshot") delete frozen.issue;
+    if (missing === "created") binding.event = "issue_created";
+    if (["both", "all", "created"].includes(missing)) {
+      saved.issueUrl = null;
+      saved.issueNumber = null;
+      if (missing !== "both") saved.issuePlatform = null;
+    }
+    if (missing === "changed") {
+      saved.issueNumber = 13;
+      saved.issueUrl = "https://github.com/example/demo/issues/13";
+      binding.detail = "#13 · " + saved.issueUrl;
+    }
     if (missing === "url") saved.issueUrl = null;
     if (missing === "platform") saved.issuePlatform = null;
     if (missing === "number") saved.issueNumber = 13;
@@ -2521,5 +2546,81 @@ test("a restored closing target cannot substitute for missing or mismatched link
     assert.equal(context?.stageId, "closing");
     assert.equal(context?.approvedMerge, undefined);
     await resumed.controlRun({ runId, action: "cancel" }, f.paseo);
+  }
+});
+
+test("retry after an unavailable origin reads the PR and requires a new matching close confirmation", async t => {
+  for (const retry of ["gate", "control", "drift"]) {
+    const f = await closingFixture(t);
+    f.origin.repo = "";
+    const { id: runId } = await f.engine.startRun({ ...input, templateId: "quick-fix", reviewLocalChecks: true,
+      reviewStageActions: true }, f.paseo);
+    const approve = (gateId: string) => f.engine.resolveGate({ runId, gateId, action: "approve", cleanupWorktree: false }, f.paseo);
+    await approve((await f.gate("release")).pendingGate!.id);
+    const old = (await f.gate("close")).pendingGate!;
+    assert.equal(old.mergeTarget, undefined);
+    const manual = await approve(old.id);
+    assert.equal(manual.pendingGate?.kind, "manual_intervention");
+    assert.equal(f.calls.length, 5);
+    f.origin.repo = "example/demo";
+    if (retry === "drift") f.merge.reply = () => JSON.stringify({ number: 7, url: prUrl,
+      state: "OPEN", headRefOid: "b".repeat(40) });
+    const fresh = retry === "control" ? await f.engine.controlRun({ runId, action: "retry_stage" }, f.paseo)
+      : await approve(manual.pendingGate!.id);
+    assert.equal(f.merge.reads, 1);
+    assert.equal(f.calls.length, 5);
+    if (retry === "drift") {
+      assert.equal(fresh.pendingGate?.kind, "manual_intervention");
+      assert.equal(fresh.pendingGate?.mergeTarget, undefined);
+      continue;
+    }
+    assert.equal(fresh.pendingGate?.kind, "close");
+    assert.notEqual(fresh.pendingGate!.id, old.id);
+    assert.equal(fresh.pendingGate!.mergeTarget?.sha, reviewedSha);
+    assert.equal(fresh.pendingGate!.mergeTarget?.issue, null);
+    assert.equal(fresh.stages.find(stage => stage.id === "close_gate")?.confirmedMerge, undefined);
+    await assert.rejects(approve(old.id), /失效/);
+    await approve(fresh.pendingGate!.id);
+    const done = await f.waitFor(run => run.status === "completed");
+    assert.deepEqual(done.stages.find(stage => stage.id === "close_gate")?.confirmedMerge, fresh.pendingGate!.mergeTarget);
+    assert.equal(f.calls.length, 6);
+    assert.equal(f.merge.reads, 2);
+  }
+});
+
+test("Gitea confirms a pinned target for read-only merge verification without granting automatic merges", async t => {
+  for (const mode of ["merged", "open", "wrong-head", "wrong-host", "wrong-number", "unavailable"]) {
+    const host = "https://forge.example.org";
+    const url = host + "/example/demo/pulls/7";
+    const finish = deferred();
+    const f = await closingFixture(t, verdict("approved", { prUrl: url, reviewUrl: url + "#pullreview-8",
+      commitSha: reviewedSha }), finish.promise);
+    f.origin.host = host;
+    f.merge.reply = () => {
+      if (mode === "unavailable") throw new Error("offline");
+      return JSON.stringify({ number: mode === "wrong-number" ? 8 : 7, merged: mode !== "open",
+        state: mode === "open" ? "open" : "closed", html_url: mode === "wrong-host" ? prUrl : url,
+        head: { sha: mode === "wrong-head" ? "b".repeat(40) : reviewedSha } });
+    };
+    const { id: runId } = await f.engine.startRun({ ...input, templateId: "quick-fix", reviewLocalChecks: true,
+      reviewStageActions: true }, f.paseo);
+    for (const kind of ["release", "close"]) {
+      const gate = (await f.gate(kind)).pendingGate!;
+      if (kind === "close") {
+        assert.equal(gate.mergeTarget?.platform, "gitea");
+        assert.equal(gate.mergeTarget?.origin, host);
+        assert.equal(gate.mergeTarget?.reviewId, "8");
+      }
+      await f.engine.resolveGate({ runId, gateId: gate.id, action: "approve", cleanupWorktree: false }, f.paseo);
+    }
+    const { agentId, prompt } = await waitUntil(() => f.calls[5]);
+    assert.match(prompt, /Gitea 收尾仅允许只读/);
+    assert.equal(localChecksFor(agentId)?.approvedMerge, undefined);
+    assert.equal((await f.engine.resolveWorkerContext(agentId, runId))?.approvedMerge, undefined);
+    finish.resolve(proceed);
+    const result = await f.waitFor(run => run.status === "completed" || run.pendingGate?.kind === "manual_intervention");
+    assert.equal(result.status, mode === "merged" ? "completed" : "waiting_gate", mode);
+    assert.equal(result.cleanupWorktreeOnClose, false);
+    assert.equal(f.merge.reads, 1);
   }
 });

@@ -133,6 +133,15 @@ export const FactoryIssueTargetSchema = z.object({
 export type FactoryIssueTarget = z.infer<typeof FactoryIssueTargetSchema>;
 export const FactoryReviewStateSchema = z.enum(["open", "closed", "merged"]);
 const MergeTargetSchema = z.object({
+  platform: FactoryIssuePlatformSchema.optional(),
+  origin: z.string().optional(),
+  reviewUrl: z.string().optional(),
+  issue: z.object({
+    platform: FactoryIssuePlatformSchema,
+    repo: z.string(),
+    number: z.number().int().positive(),
+    url: z.string(),
+  }).nullable().optional(),
   repo: z.string().regex(/^[\w-]+\/[\w-][\w.-]*$/),
   number: z.number().int().positive(),
   sha: z.string().regex(/^[a-f0-9]{40}$/),
@@ -141,9 +150,10 @@ const MergeTargetSchema = z.object({
 export type MergeTarget = z.infer<typeof MergeTargetSchema>;
 
 export function mergeConfirmation(target?: MergeTarget) {
-  if (!target) return "未核实合并目标，仅可进入人工核对，不授权自动合并。";
-  return ["仓库 github.com/" + target.repo, "PR #" + target.number, "Head SHA " + target.sha,
-    "评审 ID " + target.reviewId].join("\n");
+  if (!target?.origin || target.issue === undefined) return "未核实合并目标，仅可进入人工核对，不授权自动合并。";
+  return ["仓库 " + target.origin + "/" + target.repo, "PR #" + target.number, "Head SHA " + target.sha,
+    "评审 ID " + target.reviewId, target.issue ? "关联 Issue " + target.issue.url : "无关联 Issue",
+    ...(target.platform === "gitea" ? ["Gitea 仅回读合并状态，合并操作须人工执行。"] : [])].join("\n");
 }
 
 export const FactoryGateSchema = z.object({
