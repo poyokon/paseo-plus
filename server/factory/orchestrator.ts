@@ -765,13 +765,24 @@ export class FactoryOrchestrator {
     if (!stage?.clientMessageId || stage.agentId !== agentId || stage.status !== "running") return;
     const bound = run.history.findLastIndex(item => item.event === "agent_bound");
     if (bound < 0 || run.history.slice(bound).some(item => item.event === "supplement")) return;
-    const current = () => {
-      const latest = this.runs.get(run.id);
-      return !this.closed && latest === run && run.status === "running" && !run.completedAt &&
-        run.activeAgentId === agentId && run.roleAgents[run.currentRole]?.agentId === agentId;
-    };
+    const supplements = run.history.filter(entry => entry.event === "supplement").length;
     const target = await this.confirmedTarget(run);
     const approvedMerge = target?.platform === "github" ? target : undefined;
+    const current = () => {
+      const latest = this.runs.get(run.id);
+      const latestStage = latest?.stages.find(item => item.id === stage.id);
+      return Boolean(
+        !this.closed && latest && latest.status === "running" && !latest.completedAt &&
+        latest.currentStageId === stage.id && latest.currentRole === run.currentRole &&
+        latest.reviewStageActions === true && canReviewChecks(latest) &&
+        latest.activeAgentId === agentId && latest.roleAgents[latest.currentRole]?.agentId === agentId &&
+        latestStage?.status === "running" && latestStage.agentId === agentId &&
+        latestStage.clientMessageId === stage.clientMessageId &&
+        latest.history.filter(entry => entry.event === "supplement").length === supplements &&
+        (!target || (isDeepStrictEqual(target, reviewTarget(latest)) &&
+          isDeepStrictEqual(target, latest.stages.find(s => s.id === "close_gate" && s.status === "passed")?.confirmedMerge))),
+      );
+    };
     if (!current()) return;
     return {
       workspaceId: run.workspaceId, cwd: run.cwd, messageId: stage.clientMessageId, prompt: "",

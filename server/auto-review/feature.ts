@@ -338,22 +338,30 @@ export function registerAutoReview(
       const nativeDenial = decision === "deny" && record.backend === "guardian";
       if (decision === "manual" || (!nativeDenial && (decision === "deny") !== prohibited)) return;
       record.reason = "changed";
-      if (target && !isDeepStrictEqual(target, await withAbort(publicationTarget(operation, agent.cwd, signal), signal).catch(() => null))) return;
-      if (!await trustedWorkspace(paseo, workspaceId, agent.cwd, signal)) return;
+      if (target && !isDeepStrictEqual(target, await withAbort(publicationTarget(operation, agent.cwd, signal), signal).catch(() => null))) {
+        detail = "target_changed"; return;
+      }
+      if (!await trustedWorkspace(paseo, workspaceId, agent.cwd, signal)) { detail = "untrusted_workspace"; return; }
       const latestContext = await contextFor(handle, turn.turnId, operation, agent.cwd, signal, checks);
       if (!latestContext || latestContext.hasImages !== context.hasImages ||
           !isDeepStrictEqual(context.messages, latestContext.messages) ||
-          (target && !isDeepStrictEqual(context.tools, latestContext.tools))) return;
+          (target && !isDeepStrictEqual(context.tools, latestContext.tools))) { detail = "context_changed"; return; }
       await withAbort(verifyMerge(), signal);
       const latest = await withAbort(settings.read(), signal);
-      if (latest.status !== "ready" || latest.revision !== revision || !isDeepStrictEqual(latest.values, values)) return;
+      if (latest.status !== "ready" || latest.revision !== revision || !isDeepStrictEqual(latest.values, values)) {
+        detail = "settings_changed"; return;
+      }
       const recheck = await currentTurn(handle, event, signal, checks);
-      if (!isDeepStrictEqual(recheck, turn)) return;
+      if (!isDeepStrictEqual(recheck, turn)) { detail = "turn_changed"; return; }
       if (!isDeepStrictEqual(segments, operations()) ||
-          !isDeepStrictEqual(proofs, await withAbort(collectProofs(), signal))) return;
+          !isDeepStrictEqual(proofs, await withAbort(collectProofs(), signal))) { detail = "proof_changed"; return; }
       signal.throwIfAborted();
-      if (closed || !isDeepStrictEqual(incoming, event) || state.id !== turn.turnId || limited(state)) return;
-      if (checks && (!checks.current() || (checks.prompt && localChecksFor(agent.id) !== checks))) return;
+      if (closed || !isDeepStrictEqual(incoming, event) || state.id !== turn.turnId || limited(state)) {
+        detail = "state_changed"; return;
+      }
+      if (checks && (!checks.current() || (checks.prompt && localChecksFor(agent.id) !== checks))) {
+        detail = "checks_inactive"; return;
+      }
       const received = new Promise<Resolution>((resolve) => { if (job) job.confirm = resolve; });
       record.reason = "unknown";
       const response: Resolution = decision === "allow"

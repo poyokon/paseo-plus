@@ -1247,6 +1247,21 @@ test("stage review recovery requires opt-in and the active unsuperseded worker r
     }
     assert.equal(await f.engine.resolveWorkerContext(f.created[2].agentId!, run.id), undefined);
     assert.equal(await f.engine.resolveWorkerContext(id, "another-run"), undefined);
+    if (enabled && recovered) {
+      const runs = (f.engine as unknown as { runs: Map<string, FactoryRun> }).runs;
+      const latest = runs.get(run.id)!;
+      runs.set(run.id, {
+        ...latest,
+        revision: latest.revision + 1,
+        pendingPermission: {
+          permissionId: "perm-1", agentId: id, role: "tester",
+          name: "read_file", title: "Read temp log", description: null,
+        },
+      });
+      assert.equal(recovered.current(), true);
+      runs.set(run.id, { ...runs.get(run.id)!, revision: runs.get(run.id)!.revision + 1, pendingPermission: null });
+      assert.equal(recovered.current(), true);
+    }
     await f.engine.supplement(run.id, "暂缓测试");
     assert.ok(!recovered?.current());
     assert.equal(await f.engine.resolveWorkerContext(id, run.id), undefined);
