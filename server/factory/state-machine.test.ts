@@ -713,6 +713,23 @@ test("manual_intervention gate resume re-attaches to original worker without res
   assert.throws(() => applyGateDecision(release, {
     runId: release.id, gateId: release.pendingGate!.id, action: "resume",
   }, now), /仅可在人工处理门禁继续等待原岗位/);
+
+  const blocked = applyStageResult(bound, "intake", {
+    decision: "blocked",
+    summary: "已通过全量 go test -race -timeout 35m ./...，但缺少外部环境",
+  }, now);
+  assert.equal(blocked.pendingGate?.kind, "manual_intervention");
+  assert.equal(isTimeoutGate(blocked.pendingGate), false);
+  assert.equal(canResumeGateWorker(blocked), false);
+  assert.throws(() => applyGateDecision(blocked, {
+    runId: blocked.id, gateId: blocked.pendingGate!.id, action: "resume",
+  }, now), /不能继续等待原轮次/);
+
+  const escalated = applyStageResult(bound, "intake", {
+    decision: "escalate",
+    summary: "需要架构确认边界",
+  }, now);
+  assert.equal(canResumeGateWorker(escalated), false);
 });
 
 test("defaultFactoryName and factoryDisplayName deduplicate truncated prompt workspace prefixes", () => {

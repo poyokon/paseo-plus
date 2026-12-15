@@ -1515,9 +1515,16 @@ test("gateActionKinds prioritizes resume on timeout manual_intervention gates", 
   });
   const impl = run.stages.find(s => s.id === "implement")!;
   impl.role = "lead";
+  impl.status = "failed";
+  impl.error = "岗位未完成：timeout";
   impl.agentId = "lead-1";
   impl.clientMessageId = "msg-1";
   assert.equal(canResumeGateWorker(run), true);
+  impl.status = "waiting_gate";
+  impl.error = null;
+  assert.equal(canResumeGateWorker(run), false);
+  impl.status = "failed";
+  impl.error = "岗位未完成：timeout";
   impl.clientMessageId = undefined;
   assert.equal(canResumeGateWorker(run), false);
 });
