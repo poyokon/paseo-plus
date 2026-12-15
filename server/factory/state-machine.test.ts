@@ -18,7 +18,8 @@ const loader = registerHooks({
 const {
   FACTORY_PANEL_ID, FACTORY_PROVIDER_ID, FACTORY_ROLES, FACTORY_SCREEN_ID, FACTORY_SETTINGS_ID,
   FACTORY_STAGE_IDS, FACTORY_TIMELINE_KIND, FactoryOverviewSnapshotSchema, FactoryRunSchema,
-  FactorySettingsSchema, FactoryTimelineDataSchema, canResumeGateWorker, factorySettings, factorySnapshotRpc,
+  FactorySettingsSchema, FactoryTimelineDataSchema, canResumeGateWorker, defaultFactoryName, factoryDisplayName,
+  factoryRunTitle, factorySettings, factorySnapshotRpc,
   factoryWatchSubscription, factoryStartRunRpc, factoryResolveGateRpc, factoryControlRunRpc, isTimeoutGate,
 } = await import("../../shared/factory");
 const {
@@ -712,4 +713,37 @@ test("manual_intervention gate resume re-attaches to original worker without res
   assert.throws(() => applyGateDecision(release, {
     runId: release.id, gateId: release.pendingGate!.id, action: "resume",
   }, now), /仅可在人工处理门禁继续等待原岗位/);
+});
+
+test("defaultFactoryName and factoryDisplayName deduplicate truncated prompt workspace prefixes", () => {
+  const longTitle = "Review all screens and align the UI layout with the design system so clients get a clean product";
+  const truncatedWorkspace = longTitle.slice(0, 59);
+  const run = create({
+    id: "abcdef123456",
+    workspaceName: truncatedWorkspace,
+    projectName: "org/demo-app",
+    requirement: longTitle,
+  });
+  assert.equal(defaultFactoryName(run), "org/demo-app · abcdef");
+  assert.equal(run.factoryName, "org/demo-app · abcdef");
+  assert.equal(factoryDisplayName(run), "org/demo-app · abcdef");
+  assert.equal(factoryRunTitle(run), "org/demo-app · abcdef · " + longTitle);
+
+  const legacyDuplicated: FactoryRun = {
+    ...run,
+    factoryName: truncatedWorkspace.slice(0, 39) + " · abcdef",
+  };
+  assert.equal(factoryDisplayName(legacyDuplicated), "org/demo-app · abcdef");
+  assert.equal(factoryRunTitle(legacyDuplicated), "org/demo-app · abcdef · " + longTitle);
+
+  const customNamed: FactoryRun = { ...run, factoryName: "UI Refresh" };
+  assert.equal(factoryDisplayName(customNamed), "UI Refresh");
+
+  const projectPrefixed = create({
+    id: "123456abcdef",
+    workspaceName: "demo-app",
+    projectName: "demo-app",
+    requirement: "demo-app fix header spacing",
+  });
+  assert.equal(defaultFactoryName(projectPrefixed), "demo-app · 123456");
 });
