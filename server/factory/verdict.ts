@@ -73,7 +73,7 @@ const instructions: Record<FactoryStageId, string> = {
   release_gate: humanGate,
   review: "提供 prUrl 和正式评审记录返回的 reviewUrl。回读评审状态、所属 PR 和最新 HEAD，禁止用普通评论代替正式评审。若 PR 已关闭或合并，返回 blocked 和 reviewState（closed 或 merged），禁止重复评审。需要修改时返回 changes_requested 和 findings 字符串数组。",
   close_gate: humanGate,
-  closing: "总结已获授权并实际执行的合并与清理结果。",
+  closing: "总结已获授权并实际执行的 PR 合并与核验结果。",
   completed: "流程已结束，不再执行任务。",
 };
 

@@ -14,10 +14,11 @@ const loader = registerHooks({
   },
 });
 
-const { FACTORY_STAGE_IDS, FACTORY_STAGE_META, FactoryRunSchema, FactorySettingsSchema, canRejectRework } = await import("../../shared/factory");
+const { FACTORY_SCREEN_ID, FACTORY_STAGE_IDS, FACTORY_STAGE_META, FactoryRunSchema, FactorySettingsSchema, canRejectRework } = await import("../../shared/factory");
 const {
   showStartedFactory, FLOW_MAIN_STAGES, buildFlowView, buildRosterCards, formatElapsed, pickWorkspaceRun, summarizeWorkspaceBadge,
   navigateFactoryAgent, permissionDisabled, localCheckHint, buildFlowGrid, deriveRunStatus, deriveStageStatus, needsUserAttention, runStatusPresentation, factoryPlatformName, gateDecision, stageTitle, safeFactoryUrl, runTitle,
+  isWorkspaceArchived, isRunWorkspaceArchived, partitionProjectRuns, gateActionKinds, controlActionKinds, historyEventLabel,
 } = await import("./model");
 const {
   createFactoryStore, openFactoryPanel, factoryPanelRunId, createFactoryClock, createFactoryDrafts,
@@ -293,6 +294,49 @@ test("authoritative writes, snapshots and refreshes merge by revision then times
   assert.equal(store.read().snapshot?.runs[0].revision, 4);
   assert.equal(store.read().error, null);
   release();
+});
+
+test("removing history drops it immediately and keeps it out of delayed snapshots", t => {
+  const deletedAt = "2026-01-01T00:02:00.000Z";
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse(updatedAt) });
+  const { store, watches } = testStore();
+  const release = store.subscribe(() => {});
+  t.after(release);
+  const removed = factoryRun({ id: "deleted", status: "completed" });
+  const retained = factoryRun({ id: "retained", status: "completed" });
+  watches[0].send(snapshot(removed, retained));
+
+  t.mock.timers.setTime(Date.parse(deletedAt));
+  store.read().removeRuns([removed.id, ""]);
+  assert.deepEqual(store.read().snapshot?.runs, [retained]);
+  assert.equal(store.read().lastSyncedAt, deletedAt);
+
+  watches[0].send({ ...snapshot(retained), updatedAt: "2026-01-01T00:01:45.000Z" });
+  watches[0].send({ ...snapshot(removed, retained), updatedAt: "2026-01-01T00:01:50.000Z" });
+  assert.deepEqual(store.read().snapshot?.runs, [retained]);
+  watches[0].send({ ...snapshot(removed, retained), updatedAt: deletedAt });
+  assert.deepEqual(store.read().snapshot?.runs, [retained]);
+
+  const updated = { ...retained, revision: 1 };
+  watches[0].send({ ...snapshot(updated), updatedAt: "2026-01-01T00:02:01.000Z" });
+  watches[0].send({ ...snapshot(removed, retained), updatedAt: deletedAt });
+  assert.deepEqual(store.read().snapshot?.runs, [updated]);
+});
+
+test("an authoritative run write can reuse a removed id", t => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse(updatedAt) });
+  const { store, watches } = testStore();
+  t.after(store.subscribe(() => {}));
+  const removed = factoryRun({ status: "completed" });
+  store.removeRuns([removed.id]);
+  watches[0].send(snapshot(removed));
+  assert.deepEqual(store.read().snapshot?.runs, []);
+
+  const recreated = factoryRun({ id: removed.id, status: "paused", updatedAt });
+  store.applyRun(recreated);
+  const confirmed = { ...recreated, revision: 1 };
+  watches[0].send(snapshot(confirmed));
+  assert.deepEqual(store.read().snapshot?.runs, [confirmed]);
 });
 
 test("watch backs off exponentially, ignores old callbacks and stops after last unsubscribe", t => {
@@ -610,4 +654,125 @@ test("permission navigation opens the correct server from overview and keeps boa
   assert.deepEqual(calls.splice(0), [["agent", { agentId: "worker", serverId: "remote" }]]);
   assert.throws(() => navigateFactoryAgent(ref, undefined, openPanel, true));
   assert.deepEqual(calls, []);
+});
+
+test("archived workspace detection avoids offline false positives and handles archiving state", () => {
+  assert.equal(isWorkspaceArchived(true, true), false);
+  assert.equal(isWorkspaceArchived(true, false), false);
+  assert.equal(isWorkspaceArchived(false, true), true);
+  assert.equal(isWorkspaceArchived(false, false), true);
+  assert.equal(isWorkspaceArchived(null, true), true);
+  assert.equal(isWorkspaceArchived(null, false), false);
+
+  const live = new Set(["wks-live"]);
+  assert.equal(isRunWorkspaceArchived("wks-live", live, true), false);
+  assert.equal(isRunWorkspaceArchived("wks-archived", live, true), true);
+  assert.equal(isRunWorkspaceArchived("wks-archived", live, false), false);
+});
+
+test("project run partitioning exposes archived sibling worktree runs while isolating other projects", () => {
+  const older = "2026-01-01T00:00:30.000Z";
+  const newer = "2026-01-01T00:02:00.000Z";
+  const currentRun = factoryRun({ id: "cur", workspaceId: "wks-cur", projectName: "poyokon/dev/paseo-plus", updatedAt: older });
+  const archivedA = factoryRun({ id: "arch-a", workspaceId: "wks-old-a", projectName: "poyokon/dev/paseo-plus", status: "completed", updatedAt: newer });
+  const archivedB = factoryRun({ id: "arch-b", workspaceId: "wks-old-b", projectName: "poyokon/dev/paseo-plus", status: "canceled", updatedAt });
+  const otherProj = factoryRun({ id: "other", workspaceId: "wks-other", projectName: "poyokon/dev/other", updatedAt: newer });
+  const emptyProj = factoryRun({ id: "empty", workspaceId: "wks-empty", projectName: "", updatedAt: newer });
+
+  const fromNewWorktree = partitionProjectRuns([archivedB, otherProj, archivedA, emptyProj], "wks-fresh", ["poyokon/dev/paseo-plus"]);
+  assert.deepEqual(fromNewWorktree.workspaceRuns, []);
+  assert.deepEqual(fromNewWorktree.projectRuns.map(run => run.id), ["arch-a", "arch-b"]);
+
+  const fromExisting = partitionProjectRuns([archivedB, currentRun, otherProj, archivedA], "wks-cur");
+  assert.deepEqual(fromExisting.workspaceRuns.map(run => run.id), ["cur"]);
+  assert.deepEqual(fromExisting.projectRuns.map(run => run.id), ["arch-a", "arch-b"]);
+
+  const unmatchedEmpty = partitionProjectRuns([emptyProj, archivedA], "wks-blank", [""]);
+  assert.deepEqual(unmatchedEmpty.workspaceRuns, []);
+  assert.deepEqual(unmatchedEmpty.projectRuns, []);
+});
+
+test("archived workspaces restrict gate, control and permission mutations to safe termination", () => {
+  const issueGate: FactoryGate = { ...gate, kind: "issue_confirm", stageId: "intake", nextStageId: "design" };
+  const closeGate: FactoryGate = { ...gate, kind: "close", stageId: "close_gate", nextStageId: "closing", allowCleanupToggle: true };
+  const manualGate: FactoryGate = { ...gate, kind: "manual_intervention", stageId: "closing", nextStageId: "closing" };
+
+  assert.deepEqual(gateActionKinds(gate, false), ["approve", "reject_rework", "cancel"]);
+  assert.deepEqual(gateActionKinds(issueGate, false), ["approve", "skip", "cancel"]);
+  assert.deepEqual(gateActionKinds(closeGate, false), ["approve", "reject_rework", "cancel"]);
+  assert.deepEqual(gateActionKinds({ ...manualGate, reviewState: "merged" }, false), ["reject_rework", "cancel"]);
+  for (const item of [gate, issueGate, closeGate, manualGate]) {
+    assert.deepEqual(gateActionKinds(item, true), ["cancel"]);
+  }
+
+  const running = factoryRun({ status: "running", currentStageId: "implement" });
+  const paused = factoryRun({ status: "paused", currentStageId: "closing" });
+  const completed = factoryRun({ status: "completed", currentStageId: "completed" });
+  assert.deepEqual(controlActionKinds(running, false), ["pause", "retry_stage", "skip_stage", "cancel"]);
+  assert.deepEqual(controlActionKinds(paused, false), ["resume", "retry_stage", "cancel"]);
+  assert.deepEqual(controlActionKinds(running, true), ["cancel"]);
+  assert.deepEqual(controlActionKinds(paused, true), ["cancel"]);
+  assert.deepEqual(controlActionKinds(completed, true), []);
+
+  const pendingPermission = { permissionId: "p", agentId: "worker", role: "tester", name: "shell", title: "check", description: null } as const;
+  const waitingPerm = factoryRun({ activeAgentId: "worker", currentRole: "tester", pendingPermission });
+  assert.equal(permissionDisabled(waitingPerm, false, false, false), false);
+  assert.equal(permissionDisabled(waitingPerm, false, false, true), true);
+});
+
+test("archived workspace agent navigation does not fall back to opening an archived workspace", () => {
+  const calls: unknown[] = [];
+  const openPanel = () => { calls.push("panel"); };
+  const navigation = {
+    openAgent: (ref: unknown) => { calls.push(["agent", ref]); },
+    openWorkspace: (ref: unknown) => { calls.push(["workspace", ref]); },
+  };
+  const ref = { agentId: "worker", workspaceId: "wks-archived", serverId: "local" };
+  navigateFactoryAgent(ref, navigation, openPanel, false, true);
+  assert.deepEqual(calls.splice(0), [["agent", { agentId: "worker", serverId: "local" }]]);
+
+  assert.throws(() => navigateFactoryAgent(ref, {
+    ...navigation,
+    openAgent() { throw new Error("archived"); },
+  }, openPanel, false, true));
+  assert.deepEqual(calls, []);
+});
+
+test("factory store openOverview routes to the overview screen with optional runId and handles fallbacks", () => {
+  const opened: unknown[] = [];
+  const client = {
+    subscribe: () => ({ ready: Promise.resolve(), release: async () => {} }),
+    rpc: async () => snapshot(),
+    openScreen: (input: unknown) => { opened.push(input); },
+  };
+  const store = createFactoryStore(client as unknown as Parameters<typeof createFactoryStore>[0]);
+  assert.equal(store.openOverview("run-123"), true);
+  assert.equal(store.openOverview(), true);
+  assert.deepEqual(opened, [
+    { screenId: FACTORY_SCREEN_ID, params: { runId: "run-123" } },
+    { screenId: FACTORY_SCREEN_ID },
+  ]);
+
+  const legacyStore = createFactoryStore({
+    subscribe: () => ({ ready: Promise.resolve(), release: async () => {} }),
+    rpc: async () => snapshot(),
+  } as unknown as Parameters<typeof createFactoryStore>[0]);
+  assert.equal(legacyStore.openOverview("run-123"), false);
+
+  const throwingStore = createFactoryStore({
+    subscribe: () => ({ ready: Promise.resolve(), release: async () => {} }),
+    rpc: async () => snapshot(),
+    openScreen() { throw new Error("unavailable"); },
+  } as unknown as Parameters<typeof createFactoryStore>[0]);
+  assert.equal(throwingStore.openOverview("run-123"), false);
+});
+
+test("history event labels map known lifecycle events and preserve unknown names", () => {
+  assert.equal(historyEventLabel("stage_started"), "开始阶段");
+  assert.equal(historyEventLabel("waiting_gate"), "等待确认");
+  assert.equal(historyEventLabel("completed"), "已完成");
+  assert.equal(historyEventLabel("workspace_archived"), "已归档工作区");
+  assert.equal(historyEventLabel("workspace_archive_skipped"), "已保留工作区");
+  assert.equal(historyEventLabel("workspace_archive_failed"), "归档工作区失败");
+  assert.equal(historyEventLabel("custom_event"), "custom_event");
 });

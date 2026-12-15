@@ -25,7 +25,7 @@ const loader = registerHooks({
 });
 const {
   FACTORY_PROVIDER_ID, FACTORY_TIMELINE_KIND, FactoryTimelineDataSchema, FactoryOverviewSnapshotSchema,
-  FactorySettingsSchema, factoryResolveGateRpc,
+  FactorySettingsSchema, factoryDeleteRunsRpc, factoryResolveGateRpc,
 } = await import("../../shared/factory");
 const { localChecksFor } = await import("./local-checks");
 const { FactoryOrchestrator, stagePrompt } = await import("./orchestrator");
@@ -358,6 +358,7 @@ test("late success after retry and late errors after pause or cancel cannot muta
   await setImmediate();
   assert.equal(f.latest()?.status, "running");
   await f.engine.controlRun({ runId, action: "cancel" }, f.paseo);
+  assert.deepEqual(await f.engine.deleteRuns({ runIds: [runId] }), { deletedIds: [], skippedIds: [runId] });
   resumed.resolve(proceed);
   await setImmediate();
   assert.equal(f.reads(), 0);
@@ -392,6 +393,99 @@ test("parallel workspace commits persist, abort unsubscribes, restart pauses exa
   assert.equal(resumed.activeAgentId, paused.stages[0].agentId);
   assert.equal(resumed.stages[0].attempt, 1);
   assert.equal(resumed.roleAgents.supervisor?.status, "running");
+});
+
+async function historyFixture(t: TestContext) {
+  const path = await temporary(t);
+  const store = new FactoryStore(path);
+  const base = createFactoryRun({ ...input, id: "done", cwd: "repo", projectName: "p", workspaceName: "w" }, "now");
+  await store.save([
+    { ...base, status: "completed", completedAt: "now" },
+    { ...base, id: "cancel", status: "canceled", completedAt: "now" },
+    { ...base, id: "failed", status: "failed" },
+  ]);
+  const engine = new FactoryOrchestrator({
+    store, settings: async () => FactorySettingsSchema.parse({}), notifications: {} as PluginNotifications,
+  });
+  t.after(() => engine.close());
+  const api = fakePaseo([]);
+  const snapshots: FactoryOverviewSnapshot[] = [];
+  await engine.subscribe(undefined, async snapshot => { snapshots.push(snapshot); }, new AbortController().signal, api.paseo);
+  return { ...api, engine, store, path, snapshots };
+}
+
+test("delete-runs validates batch bounds and broadcasts only persisted deletions in input order", async t => {
+  for (const runIds of [[], [""], Array(51).fill("done")]) {
+    assert.equal(factoryDeleteRunsRpc.input.safeParse({ runIds }).success, false);
+  }
+  assert.equal(factoryDeleteRunsRpc.input.safeParse({ runIds: Array(50).fill("done") }).success, true);
+  const { engine, store, snapshots } = await historyFixture(t);
+  const runIds = ["cancel", "missing", "failed", "cancel", "done", "missing"];
+  const result = await engine.deleteRuns({ runIds });
+  assert.deepEqual(result, { deletedIds: ["cancel", "done"], skippedIds: ["missing", "failed"] });
+  const remaining = await store.load();
+  assert.deepEqual(remaining.map(run => run.id), ["failed"]);
+  assert.deepEqual(snapshots.at(-1)?.runs, remaining);
+  await engine.close();
+  await assert.rejects(engine.deleteRuns({ runIds }), /已关闭/);
+});
+
+test("delete-runs skips live, gated, paused and missing runs without touching storage", async t => {
+  const f = await fixture(t, [proceed, deferred().promise, deferred().promise]);
+  const gated = await f.engine.startRun({ ...input, gatePolicy: "step-by-step" }, f.paseo);
+  await f.gate("stage_approval");
+  const paused = await f.engine.startRun({ ...input, workspaceId: "paused" }, f.paseo);
+  await waitUntil(() => f.calls[1]);
+  await f.engine.controlRun({ runId: paused.id, action: "pause" }, f.paseo);
+  const running = await f.engine.startRun({ ...input, workspaceId: "running" }, f.paseo);
+  await waitUntil(() => f.calls[2]);
+  const runIds = [running.id, gated.id, "missing", paused.id];
+  const before = (await f.engine.snapshot(undefined, f.paseo)).runs;
+  assert.deepEqual(before.map(run => run.status).sort(), ["paused", "running", "waiting_gate"]);
+  f.store.assertWritable = async () => assert.fail("unexpected write check");
+  f.store.save = async () => assert.fail("unexpected save");
+  assert.deepEqual(await f.engine.deleteRuns({ runIds }), { deletedIds: [], skippedIds: runIds });
+  assert.deepEqual((await f.engine.snapshot(undefined, f.paseo)).runs, before);
+});
+
+test("delete-runs protects directory workers and serializes overlapping batches", async t => {
+  const f = await historyFixture(t);
+  const worker = { id: "busy", workspaceId: "w", labels: { "paseo-plus.factory-run": "done" }, status: "running" };
+  f.directoryAgents.push(worker);
+  await f.engine.snapshot(undefined, f.paseo);
+  const batch = { runIds: ["done", "cancel"] };
+  assert.deepEqual(await Promise.all([f.engine.deleteRuns(batch), f.engine.deleteRuns(batch)]), [
+    { deletedIds: ["cancel"], skippedIds: ["done"] },
+    { deletedIds: [], skippedIds: ["done", "cancel"] },
+  ]);
+  worker.status = "idle";
+  await f.engine.snapshot(undefined, f.paseo);
+  assert.deepEqual(await f.engine.deleteRuns(batch), { deletedIds: ["done"], skippedIds: ["cancel"] });
+  assert.deepEqual((await f.store.load()).map(run => run.id), ["failed"]);
+});
+
+test("delete-runs leaves memory intact after a failed save or external corruption and broadcasts the warning", async t => {
+  const { engine, store, path, snapshots, paseo } = await historyFixture(t);
+  const before = (await engine.snapshot(undefined, paseo)).runs;
+  const batch = { runIds: ["done", "cancel"] };
+  const save = store.save.bind(store);
+  store.save = async () => { throw new Error("disk full"); };
+  await assert.rejects(engine.deleteRuns(batch), /disk full/);
+  assert.deepEqual((await engine.snapshot(undefined, paseo)).runs, before);
+  assert.deepEqual(await store.load(), before);
+  store.save = save;
+  await writeFile(path, "{");
+  await assert.rejects(engine.deleteRuns(batch), /外部变更/);
+  assert.match(snapshots.at(-1)?.storageWarning ?? "", /外部变更/);
+  assert.deepEqual(snapshots.at(-1)?.runs, before);
+  assert.deepEqual((await engine.snapshot(undefined, paseo)).runs, before);
+  assert.equal(await readFile(path, "utf8"), "{");
+  const damaged = JSON.stringify([...before, {}]);
+  await writeFile(path, damaged);
+  assert.deepEqual(await store.load(), before);
+  await assert.rejects(engine.deleteRuns(batch), /禁止写入/);
+  assert.deepEqual((await engine.snapshot(undefined, paseo)).runs, before);
+  assert.equal(await readFile(path, "utf8"), damaged);
 });
 
 test("corruption fallback and bounded retention prefer live work", async t => {
@@ -600,7 +694,7 @@ test("service captures hook identity, registers contracts and releases hooks", a
   try {
     assert.equal(provider.id, FACTORY_PROVIDER_ID);
     assert.deepEqual(contracts.sort(), [
-      "factory.control-run", "factory.resolve-gate", "factory.respond-permission",
+      "factory.control-run", "factory.delete-runs", "factory.resolve-gate", "factory.respond-permission",
       "factory.snapshot", "factory.start-run", "factory.watch",
     ]);
     const snapshots: FactoryOverviewSnapshot[] = [];
@@ -1726,6 +1820,7 @@ test("cancel after a resume disconnect guards the workspace during reload and ch
     const snapshot = await f.engine.snapshot("w", f.paseo);
     assert.equal(snapshot.runs[0].status, "canceled");
     assert.deepEqual(snapshot.unfinishedWorkers, [{ workspaceId: "w", runId: f.run.id, agentId: f.agent.id }]);
+    assert.deepEqual(await f.engine.deleteRuns({ runIds: [f.run.id] }), { deletedIds: [], skippedIds: [f.run.id] });
     assert.deepEqual((await f.engine.snapshot("other", f.paseo)).unfinishedWorkers, []);
     await assert.rejects(f.engine.startRun(input, f.paseo), /旧岗位|已有进行中/);
   } finally {
@@ -1734,6 +1829,7 @@ test("cancel after a resume disconnect guards the workspace during reload and ch
   }
   assert.deepEqual(f.interrupted, [f.agent.id]);
   assert.equal((await f.engine.snapshot("w", f.paseo)).unfinishedWorkers[0]?.agentId, f.agent.id);
+  assert.deepEqual(await f.engine.deleteRuns({ runIds: [f.run.id] }), { deletedIds: [], skippedIds: [f.run.id] });
   await assert.rejects(f.engine.startRun(input, f.paseo), /旧岗位/);
   f.queues.clear();
   assert.deepEqual((await f.engine.snapshot("w", f.paseo)).unfinishedWorkers, []);
@@ -1994,5 +2090,146 @@ test("plan prefixes cannot hide a foreign round or turn a quoted prompt into a f
     await f.engine.startRun({ ...input, gatePolicy: "step-by-step" }, f.paseo);
     const gate = await f.waitFor(run => run.status === "waiting_gate");
     assert.equal(gate.pendingGate?.kind, "manual_intervention");
+  }
+});
+
+test("closing persists completed state before orchestrator archives a worktree and forbids self-archiving in prompt", async t => {
+  const f = await fixture(t, [proceed, proceed, pass, ready, approved, proceed]);
+  let persistedStatusDuringArchive: string | undefined;
+  const archivedWorkspaces: string[] = [];
+  const baseRef = f.paseo.workspaces.ref;
+  f.paseo.workspaces.ref = (workspaceId: string) => {
+    const handle = baseRef(workspaceId);
+    return {
+      ...handle,
+      refresh: async () => ({
+        ...(await handle.refresh())!,
+        workspaceKind: "worktree" as const,
+      }),
+      archive: async () => {
+        persistedStatusDuringArchive = (await f.store.load())[0]?.status;
+        archivedWorkspaces.push(workspaceId);
+        return { requestId: "req", workspaceId, archivedAt: "2026-01-01T00:10:00.000Z", error: null };
+      },
+    };
+  };
+  const { id: runId } = await f.engine.startRun({ ...input, templateId: "quick-fix" }, f.paseo);
+  const release = await f.gate("release");
+  await f.engine.resolveGate({ runId, gateId: release.pendingGate!.id, action: "approve" }, f.paseo);
+  const close = await f.gate("close");
+  await f.engine.resolveGate({ runId, gateId: close.pendingGate!.id, action: "approve", cleanupWorktree: true }, f.paseo);
+  const finalRun = await f.waitFor(run => run.status === "completed" && run.history.some(e => e.event === "workspace_archived"));
+  assert.equal(persistedStatusDuringArchive, "completed");
+  assert.deepEqual(archivedWorkspaces, ["w"]);
+  assert.match(f.calls[5].prompt, /cleanupWorktreeOnClose=true/);
+  assert.match(f.calls[5].prompt, /严禁在当前会话中删除、清理或归档/);
+  assert.equal(finalRun.status, "completed");
+  assert.equal(finalRun.history.at(-1)?.event, "workspace_archived");
+  assert.equal((await f.store.load())[0]?.history.at(-1)?.event, "workspace_archived");
+});
+
+test("delete-runs cannot be undone by an archive note queued during the save", async t => {
+  const f = await fixture(t, [proceed, proceed, pass, ready, approved, proceed]);
+  const finishArchive = deferred();
+  const baseRef = f.paseo.workspaces.ref;
+  let archiving = false;
+  f.paseo.workspaces.ref = (workspaceId: string) => {
+    const handle = baseRef(workspaceId);
+    return {
+      ...handle,
+      refresh: async () => ({ ...(await handle.refresh())!, workspaceKind: "worktree" as const }),
+      archive: async () => {
+        archiving = true;
+        await finishArchive.promise;
+        return { requestId: "req", workspaceId, archivedAt: "2026-01-01T00:10:00.000Z", error: null };
+      },
+    };
+  };
+  const { id: runId } = await f.engine.startRun({ ...input, templateId: "quick-fix" }, f.paseo);
+  for (const kind of ["release", "close"]) {
+    const gate = await f.gate(kind);
+    await f.engine.resolveGate({ runId, gateId: gate.pendingGate!.id, action: "approve", cleanupWorktree: true }, f.paseo);
+  }
+  await waitUntil(() => archiving || undefined);
+  const save = f.store.save.bind(f.store);
+  f.store.save = async runs => {
+    finishArchive.resolve("");
+    await setImmediate();
+    await save(runs);
+  };
+  assert.deepEqual(await f.engine.deleteRuns({ runIds: [runId] }), { deletedIds: [runId], skippedIds: [] });
+  await f.engine.close();
+  assert.deepEqual(await f.store.load(), []);
+  assert.deepEqual(f.snapshots.at(-1)?.runs, []);
+});
+
+test("closing skips archive when cleanup is disabled, workspace is not a worktree, or a foreign agent is busy", async t => {
+  for (const scenario of ["disabled", "local_checkout", "busy_foreign"] as const) {
+    const f = await fixture(t, [proceed, proceed, pass, ready, approved, proceed]);
+    const archivedWorkspaces: string[] = [];
+    const baseRef = f.paseo.workspaces.ref;
+    f.paseo.workspaces.ref = (workspaceId: string) => {
+      const handle = baseRef(workspaceId);
+      return {
+        ...handle,
+        refresh: async () => ({
+          ...(await handle.refresh())!,
+          workspaceKind: scenario === "local_checkout" ? "local_checkout" as const : "worktree" as const,
+        }),
+        archive: async () => {
+          archivedWorkspaces.push(workspaceId);
+          return { requestId: "req", workspaceId, archivedAt: "2026-01-01T00:10:00.000Z", error: null };
+        },
+      };
+    };
+    if (scenario === "busy_foreign") {
+      f.directoryAgents.push({ workspaceId: "w", labels: {}, status: "running" });
+    }
+    const { id: runId } = await f.engine.startRun({ ...input, templateId: "quick-fix" }, f.paseo);
+    const release = await f.gate("release");
+    await f.engine.resolveGate({ runId, gateId: release.pendingGate!.id, action: "approve" }, f.paseo);
+    const close = await f.gate("close");
+    await f.engine.resolveGate({
+      runId, gateId: close.pendingGate!.id, action: "approve", cleanupWorktree: scenario !== "disabled",
+    }, f.paseo);
+    const done = scenario === "disabled"
+      ? await f.waitFor(run => run.status === "completed")
+      : await f.waitFor(run => run.status === "completed" && run.history.some(e => e.event === "workspace_archive_skipped"));
+    assert.deepEqual(archivedWorkspaces, []);
+    assert.equal(done.status, "completed");
+    if (scenario !== "disabled") {
+      assert.equal(done.history.at(-1)?.event, "workspace_archive_skipped");
+    }
+  }
+});
+
+test("workspace archive errors after closing keep the run completed and log failure in history", async t => {
+  for (const mode of ["error-result", "throw"] as const) {
+    const f = await fixture(t, [proceed, proceed, pass, ready, approved, proceed]);
+    const baseRef = f.paseo.workspaces.ref;
+    f.paseo.workspaces.ref = (workspaceId: string) => {
+      const handle = baseRef(workspaceId);
+      return {
+        ...handle,
+        refresh: async () => ({
+          ...(await handle.refresh())!,
+          workspaceKind: "worktree" as const,
+        }),
+        archive: async () => {
+          if (mode === "throw") throw new Error("worktree locked");
+          return { requestId: "req", workspaceId, archivedAt: null, error: "uncommitted files" };
+        },
+      };
+    };
+    const { id: runId } = await f.engine.startRun({ ...input, templateId: "quick-fix" }, f.paseo);
+    const release = await f.gate("release");
+    await f.engine.resolveGate({ runId, gateId: release.pendingGate!.id, action: "approve" }, f.paseo);
+    const close = await f.gate("close");
+    await f.engine.resolveGate({ runId, gateId: close.pendingGate!.id, action: "approve", cleanupWorktree: true }, f.paseo);
+    const done = await f.waitFor(run => run.status === "completed" && run.history.some(e => e.event === "workspace_archive_failed"));
+    assert.equal(done.status, "completed");
+    assert.equal(done.pendingGate, null);
+    assert.match(done.history.at(-1)?.detail ?? "", mode === "throw" ? /worktree locked/ : /uncommitted files/);
+    assert.equal((await f.store.load())[0]?.status, "completed");
   }
 });

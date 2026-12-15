@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import type { PluginNotifications } from "@getpaseo/plugin/server";
 import {
   factoryDisplayName, FACTORY_LOCAL_CHECKS, FACTORY_ROLE_LABELS, FactorySettingsSchema,
-  type FactoryAgentPermission, type FactoryControlRunInput, type FactoryOverviewSnapshot,
+  type FactoryAgentPermission, type FactoryControlRunInput, type FactoryDeleteRunsInput, type FactoryOverviewSnapshot,
   type FactoryResolveGateInput, type FactoryRespondPermissionInput, type FactoryRole,
   type FactoryUnfinishedWorker, type FactoryRun, type FactorySettings, type FactoryStartRunInput,
 } from "../../shared/factory";
@@ -17,7 +17,8 @@ import {
 import {
   applyControlAction, applyGateDecision, applyStageFailure, applyStageResult,
   bindRunIssue, bindStageAgent, createFactoryRun, getStageOwnerRole,
-  refreshIssueConfirmation, setPendingPermission, type IssueConfirmRequest, type RunIssueBinding,
+  recordCompletionNote, refreshIssueConfirmation, setPendingPermission,
+  type IssueConfirmRequest, type RunIssueBinding,
 } from "./state-machine";
 import { FactoryStore, retainRuns } from "./store";
 import { formatVerdictInstruction, isAutomatic, parseStageVerdict, type AutomaticStage } from "./verdict";
@@ -81,6 +82,23 @@ function verifyResumeWorker(run: FactoryRun, agentId: string, snapshot: Worker |
 
 async function occupied(agent: Agent, worker: Worker) {
   return Boolean(busy(worker) || (await agent.queue.list()).items.length);
+}
+
+async function hasBusyForeignAgent(paseo: PaseoApi, run: FactoryRun) {
+  let cursor: string | undefined;
+  do {
+    const { entries, pageInfo } = await paseo.agents.list({
+      includeBackground: true,
+      page: { limit: 200, cursor },
+    });
+    for (const { agent } of entries) {
+      if (agent.workspaceId !== run.workspaceId || agent.archivedAt) continue;
+      if (agent.labels?.[FACTORY_RUN_LABEL] === run.id || agent.id === run.providerAgentId) continue;
+      if (busy(agent)) return true;
+    }
+    cursor = pageInfo.nextCursor ?? undefined;
+  } while (cursor);
+  return false;
 }
 
 async function unfinishedWorkers(paseo: PaseoApi, check?: { runId: string; missingAgentId?: string }) {
@@ -241,8 +259,8 @@ export function stagePrompt(run: FactoryRun, messageId: string, mode?: string | 
       (run.issueNumber ? `合并后核验关联 Issue #${run.issueNumber} 已自动关闭。` : "") +
       "cleanupWorktreeOnClose=" + run.cleanupWorktreeOnClose + "。" +
       (run.cleanupWorktreeOnClose
-        ? "确认合并成功后仅清理本任务已合并的分支和 Worktree，核验清理结果。保护未提交内容、保护分支和其他会话资产。"
-        : "保留 Worktree 和分支并核验保留状态，禁止清理。"),
+        ? "严禁在当前会话中删除、清理或归档本 Worktree 或 Paseo 工作区（避免提前中断自身会话）；只需完成 PR 合并与核验并返回 factory-result，Worktree 清理与工作区归档将由编排器在落盘完成后自动执行。"
+        : "保留 Worktree 和分支并核验保留状态，禁止清理或归档工作区。"),
   };
   const id = run.currentStageId;
   if (!isAutomatic(id)) throw new Error("门禁阶段不可自动执行");
@@ -414,12 +432,15 @@ export class FactoryOrchestrator {
     return workers;
   }
 
+  private trackedWorkers() {
+    return [
+      ...this.directoryWorkers, ...this.dispatchWorkers, ...this.unconfirmed.values(), ...this.stoppingWorkspaces.values(),
+    ].filter(worker => worker !== null);
+  }
+
   private overview(workspaceId?: string): FactoryOverviewSnapshot {
     const workers = new Map<string, FactoryUnfinishedWorker>();
-    for (const worker of [
-      ...this.directoryWorkers, ...this.dispatchWorkers, ...this.unconfirmed.values(), ...this.stoppingWorkspaces.values(),
-    ]) {
-      if (!worker) continue;
+    for (const worker of this.trackedWorkers()) {
       const run = this.runs.get(worker.runId);
       if ((!workspaceId || worker.workspaceId === workspaceId) &&
           !(run?.status === "running" && run.activeAgentId === worker.agentId)) {
@@ -532,9 +553,50 @@ export class FactoryOrchestrator {
     return check;
   }
 
+  private queueWrite<T>(operation: () => Promise<T>) {
+    const write = this.writes.then(operation);
+    this.writes = write.then(() => {}, () => {});
+    return write;
+  }
+
+  async deleteRuns(input: FactoryDeleteRunsInput): Promise<{ deletedIds: string[]; skippedIds: string[] }> {
+    await this.ready;
+    if (this.closed) throw new Error("软件工厂已关闭");
+    return this.queueWrite(async () => {
+      if (this.closed) throw new Error("软件工厂已关闭");
+      const busyIds = new Set(this.trackedWorkers().map(worker => worker.runId));
+      const deletedIds: string[] = [];
+      const skippedIds: string[] = [];
+      for (const id of new Set(input.runIds)) {
+        const run = this.runs.get(id);
+        if (run && (run.status === "completed" || run.status === "canceled") && !busyIds.has(id)) {
+          deletedIds.push(id);
+        } else {
+          skippedIds.push(id);
+        }
+      }
+      if (!deletedIds.length) return { deletedIds, skippedIds };
+      try {
+        await this.store.assertWritable();
+        const next = new Map(this.runs);
+        for (const id of deletedIds) next.delete(id);
+        await this.store.save(next.values());
+        this.runs = next;
+      } catch (error) {
+        this.broadcast();
+        throw error;
+      }
+      for (const id of deletedIds) this.executionToken.delete(id);
+      this.broadcast();
+      return { deletedIds, skippedIds };
+    });
+  }
+
   private commit(run: FactoryRun, schedule?: PaseoApi, resume = false) {
-    const write = this.writes.then(async () => {
+    const isUpdate = this.runs.has(run.id);
+    return this.queueWrite(async () => {
       const previous = this.runs.get(run.id);
+      if (isUpdate && !previous) throw new Error("未找到流水线");
       const candidate = new Map(this.runs);
       candidate.set(run.id, run);
       const retained = retainRuns(candidate.values());
@@ -580,8 +642,6 @@ export class FactoryOrchestrator {
       }
       return run;
     });
-    this.writes = write.then(() => {}, () => {});
-    return write;
   }
 
   private async notifyGate(run: FactoryRun, gate: NonNullable<FactoryRun["pendingGate"]>) {
@@ -1000,6 +1060,7 @@ export class FactoryOrchestrator {
           throw new Error("原岗位仍有未完成任务，请核对会话");
         }
       }
+      let completedForCleanup: FactoryRun | null = null;
       await this.enqueue(id, async () => {
         if (!current()) return;
         const run = this.requireRun(id);
@@ -1015,8 +1076,14 @@ export class FactoryOrchestrator {
         if (stage === "deliver" && next.issueNumber !== null) {
           next = { ...next, prBody: ensureClosesClause(next.prBody, next.issueNumber) };
         }
-        await this.commit(next, paseo);
+        const committed = await this.commit(next, paseo);
+        if (stage === "closing" && committed.status === "completed" && committed.cleanupWorktreeOnClose) {
+          completedForCleanup = committed;
+        }
       });
+      if (completedForCleanup && !this.closed) {
+        await this.archiveCompletedWorkspace(completedForCleanup, paseo);
+      }
     } catch (error) {
       if (!current()) return;
       const message = error instanceof Error ? error.message : String(error);
@@ -1033,6 +1100,48 @@ export class FactoryOrchestrator {
         }
       }
     }
+  }
+
+  private async archiveCompletedWorkspace(completedRun: FactoryRun, paseo: PaseoApi) {
+    await this.enqueue(completedRun.id, async () => {
+      const latest = this.runs.get(completedRun.id);
+      if (!latest || latest.status !== "completed" || !latest.cleanupWorktreeOnClose) return;
+      const workspaceRef = paseo.workspaces.ref(latest.workspaceId);
+      let event: "workspace_archived" | "workspace_archive_skipped" | "workspace_archive_failed" = "workspace_archived";
+      let detail = "已自动归档工作区并清理 Worktree";
+      try {
+        const workspace = await workspaceRef.refresh();
+        if (!workspace || workspace.archivingAt) {
+          event = "workspace_archive_skipped";
+          detail = "工作区已归档或正在归档，跳过重复清理";
+        } else if (workspace.workspaceKind !== "worktree") {
+          event = "workspace_archive_skipped";
+          detail = `当前工作区非 Worktree（${workspace.workspaceKind ?? "unknown"}），已保留工作区`;
+        } else if (await hasBusyForeignAgent(paseo, latest)) {
+          event = "workspace_archive_skipped";
+          detail = "检测到工作区存在其他运行中的非工厂会话，已保留工作区避免中断";
+        } else if (typeof workspaceRef.archive !== "function") {
+          event = "workspace_archive_skipped";
+          detail = "当前 Paseo 宿主不支持自动归档工作区，请手动清理 Worktree";
+        } else {
+          const result = await workspaceRef.archive();
+          if (result?.error) {
+            event = "workspace_archive_failed";
+            detail = "PR 已合并完成，但自动归档工作区失败，请手动清理：" + result.error;
+          }
+        }
+      } catch (error) {
+        event = "workspace_archive_failed";
+        detail = "PR 已合并完成，但自动归档工作区失败，请手动清理：" +
+          (error instanceof Error ? error.message : String(error));
+      }
+      const current = this.runs.get(latest.id);
+      if (!current) return;
+      const recorded = recordCompletionNote(current, event, detail, now());
+      await this.commit(recorded).catch(error => {
+        if (this.runs.has(latest.id)) console.warn("[factory] archive history", error);
+      });
+    }).catch(error => console.warn("[factory] archive workspace", error));
   }
 
   async close() {

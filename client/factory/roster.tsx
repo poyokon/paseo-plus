@@ -50,11 +50,16 @@ function RolePulse({ color, native }: { color: string; native: boolean }) {
   return <Animated.View ref={attach} style={{ width: 7, height: 7, borderRadius: 4, backgroundColor: color, opacity }} />;
 }
 
-export function FactoryRoster({ theme, layout, navigation, run, snapshot }: Pick<PluginSurfaceProps, "theme" | "layout" | "navigation"> & {
+export function FactoryRoster({
+  theme, layout, navigation, run, snapshot, hostId, overview = false, workspaceArchived = false,
+}: Pick<PluginSurfaceProps, "theme" | "layout" | "navigation"> & {
   run: FactoryRun;
   snapshot: FactoryOverviewSnapshot;
+  hostId?: string;
+  overview?: boolean;
+  workspaceArchived?: boolean;
 }) {
-  const openAgent = useOpenAgent(run.workspaceId, navigation);
+  const openAgent = useOpenAgent(run.workspaceId, navigation, hostId, overview, workspaceArchived);
   const settings = useSettings(factorySettings);
   const [expanded, setExpanded] = useState(false);
   const now = useFactoryClock(run.status === "running");
@@ -96,7 +101,9 @@ export function FactoryRoster({ theme, layout, navigation, run, snapshot }: Pick
               {card.stageId && <FactoryText theme={theme} kind="small" tone="muted">
                 {stageTitle(run, card.stageId)}{card.elapsed === "—" ? "" : ` · ${card.elapsed}`}
               </FactoryText>}
-              {agentId && <FactoryButton theme={theme} label="查看对话" icon="MessagesSquare" onPress={() => openAgent(agentId)} />}
+              {agentId && (!(overview || workspaceArchived) || navigation) && (
+                <FactoryButton theme={theme} label="查看对话" icon="MessagesSquare" onPress={() => openAgent(agentId)} />
+              )}
             </View>
           );
         })}

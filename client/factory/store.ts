@@ -3,6 +3,7 @@ import type { PluginClientContext, PluginWorkspaceLayout } from "@getpaseo/plugi
 import { createContext, createElement, useContext, useSyncExternalStore, type ComponentType } from "react";
 import {
   FACTORY_PANEL_ID,
+  FACTORY_SCREEN_ID,
   FactorySettingsSchema,
   factorySettings,
   factorySnapshotRpc,
@@ -21,11 +22,13 @@ export type FactoryFeed = {
   connectionState: FactoryConnectionState;
   lastSyncedAt: string | null;
   applyRun(run: FactoryRun): void;
+  removeRuns(runIds: readonly string[]): void;
   refreshFactoryFeed(): Promise<void>;
+  openOverview(runId?: string): boolean;
 };
 const emptyFeed: FactoryFeed = {
   snapshot: null, error: null, connectionState: "connecting", lastSyncedAt: null,
-  applyRun() {}, async refreshFactoryFeed() {},
+  applyRun() {}, removeRuns() {}, async refreshFactoryFeed() {}, openOverview: () => false,
 };
 const readEmpty = () => emptyFeed;
 const subscribeEmpty = () => () => {};
@@ -45,13 +48,24 @@ export function createFactoryStore(client: PluginClientContext) {
   const unconfirmed = new Set<string>();
   const known = new Set<string>();
   const newRuns = new Set<string>();
+  const removed = new Map<string, string>();
   let initialized = false;
   let generation = 0;
   let refreshId = 0;
   let failures = 0;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let handle: ReturnType<PluginClientContext["subscribe"]> | undefined;
-  let feed: FactoryFeed = { ...emptyFeed, applyRun, refreshFactoryFeed };
+  let feed: FactoryFeed = { ...emptyFeed, applyRun, removeRuns, refreshFactoryFeed, openOverview };
+
+  function openOverview(runId?: string) {
+    if (typeof client.openScreen !== "function") return false;
+    try {
+      client.openScreen(runId ? { screenId: FACTORY_SCREEN_ID, params: { runId } } : { screenId: FACTORY_SCREEN_ID });
+      return true;
+    } catch {
+      return false;
+    }
+  }
 
   function publish(patch: Partial<FactoryFeed>) {
     feed = { ...feed, ...patch };
@@ -59,6 +73,7 @@ export function createFactoryStore(client: PluginClientContext) {
   }
 
   function applyRun(run: FactoryRun) {
+    removed.delete(run.id);
     const current = feed.snapshot ?? {
       profiles: [], unfinishedWorkers: [], storageWarning: null, updatedAt: "",
       roleBindings: { supervisor: null, architect: null, lead: null, developer: null, tester: null, reviewer: null, ops: null },
@@ -67,6 +82,23 @@ export function createFactoryStore(client: PluginClientContext) {
     if (!current.runs.some(item => item.id === run.id)) unconfirmed.add(run.id);
     const runs = mergeRuns(current.runs, [run]);
     publish({ snapshot: { ...current, runs }, lastSyncedAt: new Date().toISOString() });
+  }
+
+  function removeRuns(runIds: readonly string[]): void {
+    const ids = new Set(runIds.filter(id => id.trim()));
+    if (!ids.size) return;
+    const removedAt = new Date().toISOString();
+    for (const id of ids) {
+      removed.set(id, removedAt);
+      unconfirmed.delete(id);
+      known.delete(id);
+      newRuns.delete(id);
+    }
+    const snapshot = feed.snapshot;
+    if (snapshot) {
+      const runs = snapshot.runs.filter(run => !ids.has(run.id));
+      publish({ snapshot: { ...snapshot, runs }, lastSyncedAt: removedAt });
+    }
   }
 
   async function maybeOpen(run: FactoryRun, token: number) {
@@ -86,10 +118,17 @@ export function createFactoryStore(client: PluginClientContext) {
     const current = feed.snapshot;
     const older = current && snapshot.updatedAt < current.updatedAt;
     const ids = new Set(snapshot.runs.map(run => run.id));
+    for (const [id, removedAt] of removed) {
+      if (!ids.has(id) && snapshot.updatedAt > removedAt) removed.delete(id);
+    }
     for (const id of ids) unconfirmed.delete(id);
     const previous = current?.runs.filter(run =>
       older || ids.has(run.id) || unconfirmed.has(run.id) || run.updatedAt >= snapshot.updatedAt) ?? [];
-    const incoming = older ? snapshot.runs.filter(run => previous.some(item => item.id === run.id)) : snapshot.runs;
+    const incoming = snapshot.runs.filter(run => {
+      const removedAt = removed.get(run.id);
+      return (removedAt === undefined || snapshot.updatedAt > removedAt) &&
+        (!older || previous.some(item => item.id === run.id));
+    });
     const runs = mergeRuns(previous, incoming);
     publish({
       snapshot: { ...(older ? current : snapshot), runs },
@@ -171,7 +210,7 @@ export function createFactoryStore(client: PluginClientContext) {
     };
   }
 
-  return { read: () => feed, subscribe, applyRun, refreshFactoryFeed };
+  return { read: () => feed, subscribe, applyRun, removeRuns, refreshFactoryFeed, openOverview };
 }
 
 const installations = new WeakMap<PluginClientContext, ReturnType<typeof createFactoryStore>>();

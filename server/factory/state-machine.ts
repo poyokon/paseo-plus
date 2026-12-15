@@ -544,6 +544,18 @@ export function applyGateDecision(run: FactoryRun, input: FactoryResolveGateInpu
   }
 }
 
+export function recordCompletionNote(
+  run: FactoryRun,
+  event: "workspace_archived" | "workspace_archive_skipped" | "workspace_archive_failed",
+  detail: string,
+  nowIso: string,
+): FactoryRun {
+  if (run.status !== "completed") throw new Error("Run is not completed");
+  const next = { ...structuredClone(run), revision: run.revision + 1, updatedAt: nowIso };
+  log(next, event, detail);
+  return next;
+}
+
 export function applyControlAction(run: FactoryRun, input: FactoryControlRunInput, nowIso: string): FactoryRun {
   if ((input.expectedStageId !== undefined && input.expectedStageId !== run.currentStageId) ||
       (input.expectedRevision !== undefined && input.expectedRevision !== run.revision)) {
