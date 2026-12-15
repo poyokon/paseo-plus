@@ -207,9 +207,9 @@ test("status groups preserve incoming order, omit empty groups and use the speci
   const completed = factoryRun("completed", { status: "completed", skippedCoreStages: ["implement"] });
   const runs = Object.freeze([canceled, active, attention, completed, attentionLater]);
   assert.deepEqual(groupOverviewRuns(runs, "status"), [
-    { key: "attention", title: "待我处理（授权 / 确认 / 阻塞）", tone: "warning", defaultCollapsed: false, runs: [attention, attentionLater] },
-    { key: "active", title: "进行中", tone: "info", defaultCollapsed: false, runs: [active] },
-    { key: "completed", title: "已完成", tone: "success", defaultCollapsed: false, runs: [completed] },
+    { key: "attention", title: "待批奏折", tone: "warning", defaultCollapsed: false, runs: [attention, attentionLater] },
+    { key: "active", title: "督办中", tone: "info", defaultCollapsed: false, runs: [active] },
+    { key: "completed", title: "已办结", tone: "success", defaultCollapsed: false, runs: [completed] },
     { key: "canceled", title: "已终止", tone: "muted", defaultCollapsed: false, runs: [canceled] },
   ]);
   assert.deepEqual(groupOverviewRuns([active], "status").map(group => group.key), ["active"]);
@@ -247,7 +247,7 @@ test("project groups rank by attention count and latest update while preserving 
 test("ungrouped overview returns a copied list and every grouping handles an empty list", () => {
   const runs = Object.freeze([factoryRun("first"), factoryRun("second", { updatedAt: recent })]);
   const groups = groupOverviewRuns(runs, "none");
-  assert.deepEqual(groups, [{ key: "all", title: "全部流水线", tone: "muted", defaultCollapsed: false, runs }]);
+  assert.deepEqual(groups, [{ key: "all", title: "全部卷宗", tone: "muted", defaultCollapsed: false, runs }]);
   assert.notEqual(groups[0].runs, runs);
   for (const grouping of ["none", "status", "project"] as const) assert.deepEqual(groupOverviewRuns([], grouping), []);
 });
@@ -264,6 +264,16 @@ test("subtitle omits title matches, duplicate metadata and blank names", () => {
   })), "Shared");
   assert.equal(formatOverviewSubtitle(factoryRun("abc123", { projectName: " ", workspaceName: "\t" })), "");
   assert.equal(formatOverviewSubtitle(factoryRun("abc123", { title: "Workspace", factoryName: "Workspace · abc123" })), "");
+  assert.equal(formatOverviewSubtitle(factoryRun("abc123", {
+    projectName: "poyokon/dev/paseo-plus",
+    workspaceName: "审查软件工厂列表页并优化重复标题和副标题去重展示",
+    title: "审查软件工厂列表页并优化…",
+  })), "poyokon/dev/paseo-plus");
+  assert.equal(formatOverviewSubtitle(factoryRun("abc123", {
+    projectName: "poyokon/dev/paseo-plus",
+    workspaceName: "这是一个超过三十九个字符的超长工作区名称用来验证总览副标题也复用前缀截断去重逻辑",
+    title: "短标题",
+  })), "poyokon/dev/paseo-plus");
 });
 
 test("attentionQueueRuns orders permission and gate first, then failed, then paused, breaking ties by recency", () => {

@@ -2,9 +2,9 @@ import { useHosts, useWorkspace, useWorkspaceLayout, type PluginTimelineItemProp
 import { useToast } from "@getpaseo/plugin/client/ui";
 import { useState } from "react";
 import { View } from "react-native";
-import { FACTORY_ROLE_LABELS, FACTORY_STAGE_META, type FactoryTimelineData } from "../../shared/factory";
-import { FactoryButton, FactoryCard, FactoryGhostButton, factoryStyles, FactoryTag, FactoryText } from "./ui";
-import { IMPERIAL_COPY, isWorkspaceArchived, needsUserAttention, runStatusPresentation, stageTitle } from "./model";
+import { FACTORY_ROLE_LABELS, type FactoryTimelineData } from "../../shared/factory";
+import { FactoryButton, FactoryCard, FactoryFormattedText, FactoryGhostButton, factoryStyles, FactoryTag, FactoryText } from "./ui";
+import { formatRunStageSummary, IMPERIAL_COPY, isWorkspaceArchived, needsUserAttention, runStatusPresentation } from "./model";
 import { openFactoryPanel, useFactoryFeed } from "./store";
 
 const isLiveWorkspace = (item: { readonly archivingAt: string | null }) => !item.archivingAt;
@@ -21,19 +21,25 @@ export function FactoryTimelineCard({ item, theme, host }: PluginTimelineItemPro
     feed.connectionState === "connected";
   const archived = isWorkspaceArchived(liveWorkspace, hostOnline);
   const run = feed.snapshot?.runs.find(entry => entry.id === data.runId && entry.workspaceId === data.workspaceId);
-  const stage = run ? stageTitle(run, data.currentStageId) : FACTORY_STAGE_META[data.currentStageId].title;
   const [label, tone] = runStatusPresentation(data);
   const attention = needsUserAttention(data);
   const summary = data.summary?.trim() || "";
   const urgentLabel = data.pendingPermission
     ? `${FACTORY_ROLE_LABELS[data.pendingPermission.role]}待授权：${data.pendingPermission.title}`
     : data.pendingGateTitle ?? null;
-  const metaParts = [
-    stage,
-    FACTORY_ROLE_LABELS[data.currentRole],
-    data.reworkCount > 0 ? `返工 ${data.reworkCount}/${data.maxAutoRework}` : null,
-    urgentLabel,
-  ].filter(Boolean).join(" · ");
+  const stageSummary = formatRunStageSummary(
+    run
+      ? {
+        ...data,
+        issuePlatform: run.issuePlatform,
+        prUrl: run.prUrl,
+        createdAt: run.createdAt,
+        updatedAt: run.updatedAt,
+        completedAt: run.completedAt,
+      }
+      : data,
+  );
+  const metaParts = [stageSummary, urgentLabel].filter(Boolean).join(" · ");
 
   function openRecord() {
     if (archived) {
@@ -84,7 +90,7 @@ export function FactoryTimelineCard({ item, theme, host }: PluginTimelineItemPro
       </View>
       {showSummary && summary ? (
         <View style={factoryStyles.stack}>
-          <FactoryText theme={theme} kind="small" selectable>{summary}</FactoryText>
+          <FactoryFormattedText theme={theme} text={summary} kind="small" />
         </View>
       ) : null}
     </FactoryCard>

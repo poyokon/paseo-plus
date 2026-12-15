@@ -47,7 +47,7 @@ const STAGE_STATUS: Record<DerivedStageStatus, [string, FactoryTone]> = {
   waiting_gate: ["待确认", "warning"],
   skipped: ["已跳过", "muted"],
   failed: ["失败", "danger"],
-  canceled: ["已终止", "danger"],
+  canceled: ["已终止", "muted"],
 };
 
 const RUN_STATUS: Record<DerivedRunStatus, [string, FactoryTone]> = {
@@ -59,7 +59,7 @@ const RUN_STATUS: Record<DerivedRunStatus, [string, FactoryTone]> = {
   paused: ["已暂停", "warning"],
   completed: ["已完成", "success"],
   failed: ["失败", "danger"],
-  canceled: ["已终止", "danger"],
+  canceled: ["已终止", "muted"],
 };
 
 const GATE_LABELS: Record<FactoryGateKind, string> = {
@@ -281,14 +281,28 @@ export function formatDetailSubtitle(run: FactoryRun): string {
   const title = runTitle(run);
   const rawTitle = run.title.trim();
   const titleStem = rawTitle.replace(/(?:…|\.{3})$/, "").trim();
+  const suffix = run.id ? " · " + run.id.slice(0, 6) : "";
+  const suffixIndex = suffix ? title.indexOf(suffix) : -1;
+  const prefixBase = suffixIndex > 0 ? title.slice(0, suffixIndex).trim() : "";
+  const maxBaseLength = 48 - suffix.length;
+  const matchesDefaultPrefix = (name: string) => {
+    if (!name || !prefixBase) return false;
+    if (name === prefixBase) return true;
+    if (maxBaseLength > 0 && name.length > maxBaseLength) {
+      const truncated = name.slice(0, maxBaseLength).replace(/[\uD800-\uDBFF]$/, "").trimEnd();
+      if (truncated && prefixBase === truncated) return true;
+    }
+    return false;
+  };
   const project = run.projectName.trim();
   const workspace = run.workspaceName.trim();
   const parts: string[] = [];
-  if (project && !title.includes(project)) parts.push(project);
+  if (project && !title.includes(project) && !matchesDefaultPrefix(project)) parts.push(project);
   const workspaceDuplicatesTitle = Boolean(
     workspace && (
       workspace === rawTitle ||
       title.includes(workspace) ||
+      matchesDefaultPrefix(workspace) ||
       (titleStem.length >= 8 && workspace.startsWith(titleStem))
     ),
   );
@@ -350,13 +364,15 @@ export function buildRosterCards(
     const profile = configured ?? profiles.find(item => item.id === (resolvedBindings[role] ?? agent?.profileId));
     const current = isActiveRun(run) && role === run.currentRole;
     const records = run.stages.filter(record =>
-      record.role === role && (record.startedAt || record.agentId),
+      !FACTORY_STAGE_META[record.id].isTerminal && record.role === role && (record.startedAt || record.agentId),
     ).sort((left, right) => {
       const timestamp = (value: string | null) => value ? Date.parse(value) : 0;
       return timestamp(right.startedAt) - timestamp(left.startedAt);
     });
     const latest = records.find(record => current && record.id === run.currentStageId) ?? records[0];
-    const historical = run.history.findLast(entry => entry.role === role && entry.agentId);
+    const historical = run.history.findLast(entry =>
+      !FACTORY_STAGE_META[entry.stageId].isTerminal && entry.role === role && entry.agentId,
+    );
     return {
       role,
       label: FACTORY_ROLE_LABELS[role],
@@ -370,7 +386,7 @@ export function buildRosterCards(
       status: current ? deriveRunStatus(run) : agent?.status ?? null,
       stageId: current ? run.currentStageId : latest?.id ?? historical?.stageId ?? null,
       elapsed: formatElapsed(latest?.startedAt ?? null, latest?.finishedAt ?? null,
-        current && run.status === "running" ? nowMs : Date.parse(run.updatedAt)),
+        current && run.status === "running" && latest?.id === run.currentStageId ? nowMs : Date.parse(run.updatedAt)),
     };
   });
 }
@@ -520,6 +536,7 @@ export const IMPERIAL_COPY = {
   filterToggle: "检索与清理",
   ctaReview: "呈御批",
   ctaBoard: "看案卷",
+  openWorkspace: "进工作区",
   cancel: "撤案终止",
   skipStage: "跳过此阶",
   pause: "暂缓督办",
@@ -569,15 +586,14 @@ function previousStageRecord(run: FactoryRun, stageId: FactoryStageId) {
   return null;
 }
 
-export function buildDecisionBrief(run: FactoryRun, workspaceArchived = false): DecisionBrief {
+export function buildDecisionBrief(run: FactoryRun, _workspaceArchived = false): DecisionBrief {
   if (run.pendingPermission) {
     const perm = run.pendingPermission;
     const desc = summarizeDecisionText(perm.description);
-    const facts: DecisionFact[] = [{ label: `${FACTORY_ROLE_LABELS[perm.role]}请求授权`, tone: "warning" }];
+    const facts: DecisionFact[] = [];
     if (perm.name.trim() && perm.name.trim() !== perm.title.trim()) {
       facts.push({ label: perm.name.trim(), tone: "muted" });
     }
-    if (workspaceArchived) facts.push({ label: "工作区已归档", tone: "muted" });
     return {
       headline: perm.title,
       facts,
@@ -605,7 +621,6 @@ export function buildDecisionBrief(run: FactoryRun, workspaceArchived = false): 
       }
       const autoFailed = gate.summary.startsWith("自动建单失败");
       if (autoFailed) facts.push({ label: "自动建单失败", tone: "danger" });
-      if (workspaceArchived) facts.push({ label: "工作区已归档", tone: "muted" });
       const gateSummary = summarizeDecisionText(gate.summary);
       const summary = autoFailed ? gateSummary.brief : target ? (
         target.repoVisibility === "public" ? "拟在公开仓库创建关联 Issue，确认后继续推进。"
@@ -650,7 +665,6 @@ export function buildDecisionBrief(run: FactoryRun, workspaceArchived = false): 
           : { label: "未附验证命令", tone: "warning" });
       }
       if (run.issueNumber !== null) facts.push({ label: `Issue #${run.issueNumber}`, tone: "info" });
-      if (workspaceArchived) facts.push({ label: "工作区已归档", tone: "muted" });
       const gateSummary = summarizeDecisionText(gate.summary);
       const detailLines = dedupeLines([run.deliveryReport, gate.summary, ...(stage?.findings ?? [])]);
       return {
@@ -679,7 +693,6 @@ export function buildDecisionBrief(run: FactoryRun, workspaceArchived = false): 
       } else {
         facts.push({ label: "未核实合并目标", tone: "danger" });
       }
-      if (workspaceArchived) facts.push({ label: "工作区已归档", tone: "muted" });
       const gateSummary = summarizeDecisionText(gate.summary);
       const summary = !verified
         ? "未核实合并目标，仅可进入人工核对，不授权自动合并。"
@@ -698,7 +711,6 @@ export function buildDecisionBrief(run: FactoryRun, workspaceArchived = false): 
 
     if (gate.kind === "rework_escalation") {
       const facts: DecisionFact[] = [{ label: `返工 ${run.reworkCount} / ${run.maxAutoRework}`, tone: "warning" }];
-      if (workspaceArchived) facts.push({ label: "工作区已归档", tone: "muted" });
       const gateSummary = summarizeDecisionText(gate.summary);
       const detailLines = dedupeLines([gate.summary, ...(stage?.findings ?? [])]);
       return {
@@ -719,7 +731,6 @@ export function buildDecisionBrief(run: FactoryRun, workspaceArchived = false): 
       if (prevFiles > 0) facts.push({ label: `改动 ${prevFiles} 文件`, tone: "info" });
       if (prevVerifications > 0) facts.push({ label: `${prevVerifications} 条验证`, tone: "success" });
       if (run.reworkCount > 0) facts.push({ label: `返工 ${run.reworkCount} / ${run.maxAutoRework}`, tone: "warning" });
-      if (workspaceArchived) facts.push({ label: "工作区已归档", tone: "muted" });
       const gateSummary = summarizeDecisionText(gate.summary);
       const detailLines = dedupeLines([gate.summary, ...(stage?.findings ?? [])]);
       return {
@@ -736,7 +747,6 @@ export function buildDecisionBrief(run: FactoryRun, workspaceArchived = false): 
     const facts: DecisionFact[] = [{ label: stageTitle(run, gate.stageId), tone: "muted" }];
     if (reviewStopped(gate)) facts.push({ label: "PR 已关闭或合并", tone: "danger" });
     if ((stage?.attempt ?? 0) > 1) facts.push({ label: `第 ${stage!.attempt} 次`, tone: "warning" });
-    if (workspaceArchived) facts.push({ label: "工作区已归档", tone: "muted" });
     if (target) {
       facts.push({ label: `PR #${target.number}`, tone: "info" });
       facts.push({ label: `SHA ${target.sha.slice(0, 8)}`, tone: "muted" });
@@ -755,13 +765,13 @@ export function buildDecisionBrief(run: FactoryRun, workspaceArchived = false): 
 
   const stage = run.stages.find(item => item.id === run.currentStageId);
   const target = manualCompleteTarget(run);
-  const headline = run.status === "paused"
-    ? `差事已暂缓 · ${stageTitle(run, run.currentStageId)}`
-    : run.status === "failed"
-      ? `${stageTitle(run, run.currentStageId)}受阻失败`
-      : runTitle(run);
-  const facts: DecisionFact[] = [{ label: FACTORY_ROLE_LABELS[run.currentRole], tone: "muted" }];
-  if (workspaceArchived) facts.push({ label: "工作区已归档", tone: "muted" });
+  const interrupted = run.status === "paused" || run.status === "failed";
+  const headline = interrupted
+    ? `${stageTitle(run, run.currentStageId)} · ${FACTORY_ROLE_LABELS[run.currentRole]}`
+    : runTitle(run);
+  const facts: DecisionFact[] = interrupted
+    ? []
+    : [{ label: FACTORY_ROLE_LABELS[run.currentRole], tone: "muted" }];
   if (target) facts.push({ label: `PR #${target.number}`, tone: "info" });
   const rawSummary = stage?.error || stage?.summary || run.history.at(-1)?.detail || "";
   const summarized = summarizeDecisionText(rawSummary);
@@ -806,14 +816,78 @@ export function formatRunProgressSummary(run: FactoryRun): string {
   return `${progress.completed} / ${progress.total} 阶段 · ${stageTitle(run, run.currentStageId)} · ${FACTORY_ROLE_LABELS[run.currentRole]}`;
 }
 
+export function formatRunStageSummary(
+  run: Pick<
+    FactoryRun,
+    | "status"
+    | "currentStageId"
+    | "currentRole"
+    | "reworkCount"
+    | "maxAutoRework"
+    | "issuePlatform"
+    | "prUrl"
+    | "createdAt"
+    | "updatedAt"
+    | "completedAt"
+  > | FactoryTimelineData,
+): string {
+  if (run.status === "completed") {
+    if ("createdAt" in run) {
+      const total = formatElapsed(run.createdAt, run.completedAt ?? run.updatedAt, Date.parse(run.updatedAt));
+      if (total !== "—") {
+        return run.reworkCount > 0
+          ? `总耗时 ${total} · 历史返工 ${run.reworkCount} 轮`
+          : `总耗时 ${total} · 一次通过`;
+      }
+    }
+    return run.reworkCount > 0 ? `已办结 · 历史返工 ${run.reworkCount} 轮` : "已办结";
+  }
+  const stage = stageTitle("issuePlatform" in run ? run : { issuePlatform: null, prUrl: null }, run.currentStageId);
+  if (run.status === "canceled") {
+    return run.reworkCount > 0 ? `终止于 ${stage} · 返工 ${run.reworkCount} 轮` : `终止于 ${stage}`;
+  }
+  const base = `${stage} · ${FACTORY_ROLE_LABELS[run.currentRole]}`;
+  return run.reworkCount > 0 ? `${base} · 返工 ${run.reworkCount}/${run.maxAutoRework}` : base;
+}
+
 export function formatRunElapsed(run: FactoryRun, nowMs: number): string | null {
   if (run.status === "completed" || run.status === "canceled") {
     const total = formatElapsed(run.createdAt, run.completedAt ?? run.updatedAt, Date.parse(run.updatedAt));
     return total === "—" ? null : `总耗时 ${total}`;
   }
   const stage = run.stages.find(item => item.id === run.currentStageId);
+  if (run.status === "waiting_gate" || (FACTORY_STAGE_META[run.currentStageId].isGate && !stage?.finishedAt)) {
+    const waitingSince = run.pendingGate?.createdAt ?? stage?.startedAt ?? run.updatedAt;
+    const elapsed = formatElapsed(waitingSince, null, nowMs);
+    return elapsed === "—" ? null : `已等待 ${elapsed}`;
+  }
   if (!stage?.startedAt) return null;
   const running = run.status === "running" && !stage.finishedAt;
   const elapsed = formatElapsed(stage.startedAt, stage.finishedAt, running ? nowMs : Date.parse(run.updatedAt));
   return elapsed === "—" ? null : `耗时 ${elapsed}`;
+}
+
+export function formatStageElapsedLabel(run: FactoryRun, stageId: FactoryStageId, nowMs: number): string | null {
+  const meta = FACTORY_STAGE_META[stageId];
+  if (meta.isTerminal) {
+    if (run.status !== "completed" && run.status !== "canceled") return null;
+    const total = formatElapsed(run.createdAt, run.completedAt ?? run.updatedAt, Date.parse(run.updatedAt));
+    return total === "—" ? null : `总耗时 ${total}`;
+  }
+  const stage = run.stages.find(item => item.id === stageId);
+  if (
+    run.currentStageId === stageId &&
+    (run.status === "waiting_gate" ||
+      (meta.isGate && run.status !== "completed" && run.status !== "canceled" && !stage?.finishedAt))
+  ) {
+    const waitingSince = run.pendingGate?.createdAt ?? stage?.startedAt ?? run.updatedAt;
+    const elapsed = formatElapsed(waitingSince, null, nowMs);
+    return elapsed === "—" ? null : `已等待 ${elapsed}`;
+  }
+  if (!stage?.startedAt) return null;
+  const running = run.status === "running" && run.currentStageId === stageId && !stage.finishedAt;
+  const elapsed = formatElapsed(stage.startedAt, stage.finishedAt, running ? nowMs : Date.parse(run.updatedAt));
+  if (elapsed === "—") return null;
+  if (meta.isGate && elapsed === "0 秒") return null;
+  return `耗时 ${elapsed}`;
 }

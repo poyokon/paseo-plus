@@ -1,7 +1,7 @@
 import { FACTORY_ROLE_LABELS, type FactoryRun } from "../../shared/factory";
 import {
-  deriveRunStatus, isActiveRun, isRunWorkspaceArchived, needsUserAttention, newestRunsFirst, runTitle, stageTitle,
-  type FactoryTone,
+  IMPERIAL_COPY, deriveRunStatus, formatDetailSubtitle, isActiveRun, isRunWorkspaceArchived,
+  needsUserAttention, newestRunsFirst, runTitle, stageTitle, type FactoryTone,
 } from "./model";
 
 export type OverviewStatusFilter = "all" | "attention" | "active" | "completed" | "canceled";
@@ -53,9 +53,9 @@ export type OverviewGroup = {
 type OverviewRunStatus = Exclude<OverviewStatusFilter, "all">;
 
 const STATUS_GROUPS = {
-  attention: { title: "待我处理（授权 / 确认 / 阻塞）", tone: "warning", priority: 0 },
-  active: { title: "进行中", tone: "info", priority: 1 },
-  completed: { title: "已完成", tone: "success", priority: 2 },
+  attention: { title: IMPERIAL_COPY.pending, tone: "warning", priority: 0 },
+  active: { title: IMPERIAL_COPY.running, tone: "info", priority: 1 },
+  completed: { title: IMPERIAL_COPY.done, tone: "success", priority: 2 },
   canceled: { title: "已终止", tone: "muted", priority: 3 },
 } satisfies Record<OverviewRunStatus, { title: string; tone: FactoryTone; priority: number }>;
 
@@ -203,13 +203,11 @@ function groupByProject(runs: readonly FactoryRun[]): OverviewGroup[] {
 export function groupOverviewRuns(runs: readonly FactoryRun[], groupBy: OverviewGroupBy): OverviewGroup[] {
   if (groupBy === "status") return groupByStatus(runs);
   if (groupBy === "project") return groupByProject(runs);
-  return runs.length ? [{ key: "all", title: "全部流水线", tone: "muted", defaultCollapsed: false, runs: [...runs] }] : [];
+  return runs.length ? [{ key: "all", title: IMPERIAL_COPY.all, tone: "muted", defaultCollapsed: false, runs: [...runs] }] : [];
 }
 
 export function formatOverviewSubtitle(run: FactoryRun): string {
-  const title = runTitle(run);
-  const names = new Set([run.projectName.trim(), run.workspaceName.trim()]);
-  return [...names].filter(name => name && !title.includes(name)).join(" / ");
+  return formatDetailSubtitle(run);
 }
 
 function attentionPriority(run: FactoryRun): number {
