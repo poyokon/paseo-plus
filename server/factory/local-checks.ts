@@ -107,9 +107,53 @@ const READ_ONLY_GH_PR_SUBCOMMANDS = new Set(["view", "list", "diff", "checks", "
 const REVIEW_GH_PR_SUBCOMMANDS = new Set(["edit", "review", "comment"]);
 const PACKAGE_MANAGERS = new Set(["npm", "pnpm", "yarn", "bun"]);
 
-function splitShellSegments(command: string): string[] | null {
-  if (/[\r\n]/.test(command)) return null;
+function extractSubshell(command: string, start: number): { inner: string; end: number } | null {
+  let quote: "'" | '"' | null = null;
+  let escape = false;
+  let depth = 1;
+  for (let i = start; i < command.length; i++) {
+    const ch = command[i];
+    const next = command[i + 1] ?? "";
+    if (ch === "\r") return null;
+    if (quote === "'") {
+      if (ch === "'") quote = null;
+      continue;
+    }
+    if (escape) {
+      escape = false;
+      continue;
+    }
+    if (ch === "\\") {
+      escape = true;
+      continue;
+    }
+    if (ch === "\n" || ch === "`") return null;
+    if (quote === '"') {
+      if (ch === "$" && /[({A-Za-z_0-9@*#?!]/.test(next)) return null;
+      if (ch === '"') quote = null;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (ch === "$" && next === "(") return null;
+    if (ch === "(") depth++;
+    if (ch === ")") {
+      depth--;
+      if (depth === 0) {
+        const inner = command.slice(start, i).trim();
+        return inner ? { inner, end: i } : null;
+      }
+    }
+  }
+  return null;
+}
+
+function splitShellSegments(command: string, allowSubshell = false): { parts: string[]; subcommands: string[] } | null {
+  if (command.includes("\r")) return null;
   const parts: string[] = [];
+  const subcommands: string[] = [];
   let current = "";
   let quote: "'" | '"' | null = null;
   let escape = false;
@@ -121,6 +165,7 @@ function splitShellSegments(command: string): string[] | null {
       if (ch === "'") quote = null;
       continue;
     }
+    if (ch === "\n") return null;
     if (escape) {
       current += ch;
       escape = false;
@@ -144,6 +189,14 @@ function splitShellSegments(command: string): string[] | null {
       continue;
     }
     if (ch === "`") return null;
+    if (ch === "$" && next === "(" && allowSubshell) {
+      const extracted = extractSubshell(command, i + 2);
+      if (!extracted || subcommands.length >= 4) return null;
+      subcommands.push(extracted.inner);
+      current += "__sub__";
+      i = extracted.end;
+      continue;
+    }
     if (ch === "$" && /[({A-Za-z_0-9@*#?!]/.test(next)) return null;
     if ((ch === "<" || ch === ">") && next === "(") return null;
     if ((ch === "&" && next === "&") || (ch === "|" && next === "|")) {
@@ -166,7 +219,7 @@ function splitShellSegments(command: string): string[] | null {
   if (quote !== null || escape) return null;
   parts.push(current.trim());
   if (!parts.length || parts.length > 12 || parts.some(part => !part)) return null;
-  return parts;
+  return { parts, subcommands };
 }
 
 function stripSafeRedirects(segment: string): { text: string; hasWriteRedirect: boolean } {
@@ -407,6 +460,7 @@ function stageCommandAllowed(stage: FactoryStageId, text: string, hasWriteRedire
   if ((bin === "perl" || bin === "ruby") && !canWrite && args.some(arg => arg === "-i" || arg.startsWith("-i"))) return false;
   if (!canTest) {
     if (READ_ONLY_BINARIES.has(bin)) return true;
+    if (bin === "go" && ["list", "env", "version"].includes(args[0] ?? "")) return true;
     return VERSION_BINARIES.has(bin) && (args.length === 1 && (args[0] === "--version" || args[0] === "version"));
   }
   if (stage === "deliver" && isDeliverBuild(bin, args)) return false;
@@ -465,10 +519,18 @@ export function factoryOperations(checks: LocalChecks, op: Operation): Operation
       return stageTool(stage, op) ? [op] : null;
     case "command": {
       if (op.cwd) return null;
-      const parts = splitShellSegments(op.command);
-      if (!parts) return null;
+      const split = splitShellSegments(op.command, TEST_STAGES.has(stage));
+      if (!split) return null;
       const operations: Operation[] = [];
-      for (const part of parts) {
+      for (const sub of split.subcommands) {
+        const verified = factoryOperations(
+          { ...checks, stageId: "intake" },
+          { kind: "command", command: sub, outsideSandbox: op.outsideSandbox },
+        );
+        if (!verified) return null;
+        operations.push(...verified);
+      }
+      for (const part of split.parts) {
         const syntax = /^(?:bash|sh|zsh)[ \t]+-n[ \t]+(?:\.\/)?([\w][\w.-]*(?:\/[\w][\w.-]*)*)$/.exec(part);
         if (syntax) {
           if (/credential|password|private|keychain|auth\.json/i.test(syntax[1])) return null;
