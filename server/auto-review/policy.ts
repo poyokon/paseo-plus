@@ -18,20 +18,24 @@ export type Operation =
       args: Record<string, unknown>; title?: string; detailType?: string;
     });
 
-const tokenMetric = /\btokens?\b(?=[ \t]*(?:增量|计数|用量|消耗|吞吐量?|速度|速率|统计|计量|总数|数量|每秒|耗时|延迟|(?:count|usage|throughput|latency|rate|delta|per second)\b|\/s\b))/gi;
+const tokenMetric = /\btokens?\b(?=[ \t]*(?:与[ \t]*速度|增量|计数|用量|消耗|吞吐量?|速度|速率|统计|计量|总数|数量|每秒|耗时|延迟|(?:count|usage|throughput|latency|rate|delta|per second)\b|\/s\b))/gi;
 const credentialToken = /(?:access|refresh|session|auth|github|gitlab|api|private|oauth|personal|gh|\b[a-z0-9]+_)[ _-]*tokens?\b|--tokens?\b|(?:访问|认证|登录|授权|刷新|会话)\s*tokens?\b|\btokens?\b["']?\s*[:：=]/i;
 
 const SECRET_FILE_OR_STORE = /(?:^|[/\s"'`])(?:\.env(?:\.[^/\\\s"']*)?|id_rsa|id_ed25519|\.ssh\/id_[^/\s"'`]+|\.aws\/credentials|\.gnupg|\.netrc|\.npmrc)(?:$|[/\s"'`])|\.(?:pem|p12|pfx|kdbx)\b|\bsecurity\s+find-(?:generic|internet)-password\b/i;
 const INLINE_CREDENTIAL = /\b[a-z][a-z0-9+.-]*:\/\/[^\s/?#@]+@(?=[^\s/?#@])|\b(?:cookie|authorization|private[_ -]?key|password|passphrase|token|secret|api[_ -]?key)\s*[:=]\s*['"]?[^\s,'"]{4,}/i;
 const CONTROL_OR_ENVELOPE = /\{\{secret:|paseo_secret_|<paseo-message\b|<agent-response>|[\u200b-\u200f\ufeff\u0000-\u0008\u000b-\u000c\u000e-\u001f\u007f\u202a-\u202e\u2066-\u2069]/i;
 
+export function containsCredential(text: string) {
+  return redactSecrets(text) !== text || INLINE_CREDENTIAL.test(text) ||
+    /["'](?:token|password|secret|authorization|api[_-]?key)["']\s*:/i.test(text);
+}
+
 export function sensitive(text: string, prose = true): boolean {
   const labels = prose ? text.replace(tokenMetric, "unit") : text;
-  return redactSecrets(text) !== text || credentialToken.test(text) ||
+  return containsCredential(text) || credentialToken.test(text) ||
     /(?:^|[^\w.-])(?:tokens?|bearer|passwd|secrets?\.(?:ts|json|txt)|\.env|\.ssh|\.netrc|\.npmrc|\.gnupg|\.kube|\.aws)(?:[^\w-]|$)|\.(?:key|pem)\b|[a-zA-Z0-9+_=-]{48,}/i.test(labels) ||
-    /(?:^|[/\s"'\\])\.env(?:\.|$|[\s"'])|["'](?:token|password|secret|authorization|api[_-]?key)["']\s*:/i.test(text) ||
+    /(?:^|[/\s"'\\])\.env(?:\.|$|[\s"'])/i.test(text) ||
     CONTROL_OR_ENVELOPE.test(text) ||
-    INLINE_CREDENTIAL.test(text) ||
     SECRET_FILE_OR_STORE.test(text);
 }
 

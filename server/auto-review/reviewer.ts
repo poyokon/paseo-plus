@@ -6,14 +6,14 @@ import { join } from "node:path";
 import { z } from "zod";
 import { autoReviewSchema, type AutoReviewSettings } from "../../shared/auto-review";
 import type { Operation } from "./policy";
-import type { collectContext } from "./context";
+import type { ReviewContext } from "./context";
 import type { publicationTarget } from "./repository";
 
 export type Evidence = {
   instruction: string;
   priorInstructions?: string[];
   hasImages?: boolean;
-  untrustedChecks?: NonNullable<ReturnType<typeof collectContext>>["tools"];
+  untrustedChecks?: ReviewContext["tools"];
   local?: { directory: boolean; size: number };
   cwd: string;
   operation: Operation;

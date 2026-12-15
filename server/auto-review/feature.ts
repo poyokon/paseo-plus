@@ -6,7 +6,7 @@ import type { PluginHookContext, PluginHookEvents, PluginServerContext } from "@
 import { autoReviewSettings, readReviews, type ReviewRecord } from "../../shared/auto-review";
 import { withAbort } from "../next-prompt/predictor";
 import { collectContext, continuation, injection } from "./context";
-import { authorizedShape, classifyOperation, explicitProhibition, restriction, onceActions, sensitive, type Operation } from "./policy";
+import { authorizedShape, classifyOperation, explicitProhibition, restriction, onceActions, sensitive } from "./policy";
 import { localProof, publicationTarget, verifyApprovedMerge } from "./repository";
 import { assessment, verdict, type Reviewer } from "./reviewer";
 import { guardianBackend } from "./guardian";
@@ -71,9 +71,23 @@ async function currentTurn(handle: Handle, { agent, request }: Event, signal: Ab
   return { ok: true, turnId, model: snapshot.model, mode: snapshot.currentModeId ?? null };
 }
 
-async function contextFor(handle: Handle, turn: string, operation: Operation, cwd: string, signal: AbortSignal, checks?: LocalChecks) {
-  const page = await withAbort(handle.timeline.refetch({ direction: "tail", limit: 256, wholeTurns: true }), signal);
-  return collectContext(page.entries, turn, operation, cwd, checks);
+async function contextFor(handle: Handle, turn: string, cwd: string, signal: AbortSignal, checks?: LocalChecks) {
+  let page = await withAbort(handle.timeline.refetch({ direction: "tail", limit: 256, wholeTurns: true }), signal);
+  let entries = page.entries;
+  for (let depth = 0; ; depth++) {
+    if (page.error) return { detail: "no_context_timeline_error" };
+    if (page.agent?.activeTurn && page.agent.activeTurn.turnId !== turn) return { detail: "no_context_turn_mismatch" };
+    if (!checks?.stageId || !page.hasOlder || !entries.length ||
+        !entries.every(entry => entry.turnId === turn && entry.item.type !== "user_message")) break;
+    if (!page.startCursor || depth >= 3) return { detail: "no_context_truncated" };
+    const older = await withAbort(handle.timeline.refetch({
+      direction: "before", cursor: page.startCursor, limit: 256, wholeTurns: true,
+    }), signal);
+    if (page.epoch == null || older.epoch !== page.epoch || !older.entries.length) return { detail: "no_context_page_changed" };
+    entries = [...older.entries, ...entries];
+    page = older;
+  }
+  return collectContext(entries, turn, cwd, checks);
 }
 
 function logReview(payload: Record<string, unknown>) {
@@ -252,8 +266,8 @@ export function registerAutoReview(
       if (!actions) { detail = "once_actions"; return; }
       if ("command" in operation && injection.test(operation.command)) { detail = "command_injection"; return; }
       record.reason = "context";
-      const context = await contextFor(handle, turn.turnId, operation, agent.cwd, signal, checks);
-      if (!context) { detail = "no_context"; return; }
+      const context = await contextFor(handle, turn.turnId, agent.cwd, signal, checks);
+      if ("detail" in context) { detail = context.detail; return; }
       const instruction = context.messages.at(-1)!.text;
       const publishing = operation.kind === "push" || operation.kind === "pr";
       if (checks) {
@@ -306,9 +320,11 @@ export function registerAutoReview(
         if (!isDeepStrictEqual(merge, checks?.approvedMerge)) throw new Error("Merge target changed");
         await verifyApprovedMerge(merge, agent.cwd, signal);
       };
-      const collectProofs = () => Promise.all(segments.map(segment => localProof(segment, agent.cwd, signal)));
+      const collectProofs = () => Promise.all(segments.map(segment => localProof(segment, agent.cwd, signal, !!checks?.stageId)));
       await withAbort(verifyMerge(), signal);
+      detail = "local_proof";
       const proofs = await withAbort(collectProofs(), signal);
+      detail = null;
       const proof = proofs.find(value => value !== null);
       const evidence = {
         instruction: checks?.stageId ? formatFactoryStagePolicy(checks) :
@@ -342,8 +358,9 @@ export function registerAutoReview(
         detail = "target_changed"; return;
       }
       if (!await trustedWorkspace(paseo, workspaceId, agent.cwd, signal)) { detail = "untrusted_workspace"; return; }
-      const latestContext = await contextFor(handle, turn.turnId, operation, agent.cwd, signal, checks);
-      if (!latestContext || latestContext.hasImages !== context.hasImages ||
+      const latestContext = await contextFor(handle, turn.turnId, agent.cwd, signal, checks);
+      if ("detail" in latestContext) { detail = latestContext.detail; return; }
+      if (latestContext.factoryPromptHash !== context.factoryPromptHash || latestContext.hasImages !== context.hasImages ||
           !isDeepStrictEqual(context.messages, latestContext.messages) ||
           (target && !isDeepStrictEqual(context.tools, latestContext.tools))) { detail = "context_changed"; return; }
       await withAbort(verifyMerge(), signal);

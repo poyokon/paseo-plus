@@ -341,6 +341,8 @@ function stageCommandAllowed(stage: FactoryStageId, text: string, hasWriteRedire
   const canTest = TEST_STAGES.has(stage);
 
   if (BLOCKED_BINARIES.has(bin)) return false;
+  if (bin !== "git" && !READ_ONLY_BINARIES.has(bin) &&
+      args.some(arg => /^(?:.*\/)?(?:bash|sh|zsh)(?:\s|$)/.test(arg))) return false;
   if (!canWrite && (hasWriteRedirect || WRITE_BINARIES.has(bin))) return false;
   if (bin === "git") {
     const parsed = parseGitCommand(args);
@@ -467,6 +469,12 @@ export function factoryOperations(checks: LocalChecks, op: Operation): Operation
       if (!parts) return null;
       const operations: Operation[] = [];
       for (const part of parts) {
+        const syntax = /^(?:bash|sh|zsh)[ \t]+-n[ \t]+(?:\.\/)?([\w][\w.-]*(?:\/[\w][\w.-]*)*)$/.exec(part);
+        if (syntax) {
+          if (/credential|password|private|keychain|auth\.json/i.test(syntax[1])) return null;
+          operations.push({ kind: "inspect", command: part, path: syntax[1], outsideSandbox: op.outsideSandbox });
+          continue;
+        }
         const { text, hasWriteRedirect } = stripSafeRedirects(part);
         if (!text) return null;
         const segment = operationFor({
