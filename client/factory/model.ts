@@ -184,10 +184,19 @@ export function partitionProjectRuns(
   return { workspaceRuns, projectRuns };
 }
 
-export function gateActionKinds(gate: FactoryGate, workspaceArchived = false): FactoryResolveGateInput["action"][] {
-  if (workspaceArchived) return ["cancel"];
+export function gateActionKinds(
+  gate: FactoryGate,
+  workspaceArchived = false,
+  canManualComplete = false,
+): FactoryResolveGateInput["action"][] {
+  const allowManualComplete = canManualComplete &&
+    (gate.kind === "close" || (gate.kind === "manual_intervention" && gate.stageId === "closing"));
+  if (workspaceArchived) {
+    return allowManualComplete ? ["complete_verified", "cancel"] : ["cancel"];
+  }
   const actions: FactoryResolveGateInput["action"][] = [];
   if (!reviewStopped(gate)) actions.push("approve");
+  if (allowManualComplete && gate.kind === "manual_intervention") actions.push("complete_verified");
   if (gate.kind === "issue_confirm") actions.push("skip");
   if (canRejectRework(gate)) actions.push("reject_rework");
   actions.push("cancel");
@@ -197,16 +206,22 @@ export function gateActionKinds(gate: FactoryGate, workspaceArchived = false): F
 export function controlActionKinds(
   run: Pick<FactoryRun, "status" | "currentStageId" | "pendingGate">,
   workspaceArchived = false,
+  canManualComplete = false,
 ): FactoryControlRunInput["action"][] {
   const meta = FACTORY_STAGE_META[run.currentStageId];
   if (run.status === "completed" || run.status === "canceled" || run.pendingGate || meta.isGate || meta.isTerminal) {
     return [];
   }
-  if (workspaceArchived) return ["cancel"];
+  const allowManualComplete = canManualComplete && run.currentStageId === "closing" &&
+    (run.status === "paused" || run.status === "failed" || (workspaceArchived && run.status === "running"));
+  if (workspaceArchived) {
+    return allowManualComplete ? ["complete_verified", "cancel"] : ["cancel"];
+  }
   const actions: FactoryControlRunInput["action"][] = [];
   if (run.status === "running") actions.push("pause");
   if (run.status === "paused") actions.push("resume");
   actions.push("retry_stage");
+  if (allowManualComplete) actions.push("complete_verified");
   if (!["review", "closing"].includes(run.currentStageId)) actions.push("skip_stage");
   actions.push("cancel");
   return actions;
@@ -240,6 +255,7 @@ const HISTORY_EVENT_LABELS: Record<string, string> = {
   skip_stage: "跳过阶段",
   supplement: "补充说明",
   canceled: "已终止",
+  manual_complete: "人工核验完成",
   completed: "已完成",
   workspace_archived: "已归档工作区",
   workspace_archive_skipped: "已保留工作区",
@@ -447,6 +463,6 @@ export function gateDecision(runId: string, gate: FactoryGate, action: FactoryRe
   note: string, publicNote: string, cleanup: boolean): FactoryResolveGateInput {
   const input: FactoryResolveGateInput = { runId, gateId: gate.id, action, note: note.trim() || undefined };
   if (action === "approve" && gate.kind === "issue_confirm" && publicNote.trim()) input.publicNote = publicNote.trim();
-  if (action === "approve" && gate.allowCleanupToggle) input.cleanupWorktree = cleanup;
+  if ((action === "approve" || action === "complete_verified") && gate.allowCleanupToggle) input.cleanupWorktree = cleanup;
   return input;
 }

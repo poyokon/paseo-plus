@@ -2,7 +2,7 @@ import { openExternalUrl, useWorkspaceLayout, type PluginScreenProps } from "@ge
 import { Icon, useToast } from "@getpaseo/plugin/client/ui";
 import { useRef, useState } from "react";
 import { Pressable, View } from "react-native";
-import { FACTORY_ROLE_LABELS, type FactoryRun } from "../../shared/factory";
+import { FACTORY_ROLE_LABELS, manualCompleteTarget, type FactoryRun } from "../../shared/factory";
 import {
   isRunWorkspaceArchived, needsUserAttention, runStatusPresentation, runTitle, safeFactoryUrl, stageTitle,
   type FactoryTone,
@@ -175,7 +175,7 @@ function OverviewRun({ screenProps, run, workspaceArchived, density, readOnly, m
   const toggleGate = () => setOpenGateId(gateExpanded ? null : gate?.id ?? null);
   const actions = <>
     {!compact && !managing && <FactoryButton theme={theme} icon="FileText" label="查看记录" onPress={() => onInspect(run)} />}
-    {gate && (compact || gateExpanded || readOnly || workspaceArchived ? (
+    {gate && (compact || gateExpanded || readOnly || (workspaceArchived && !manualCompleteTarget(run)) ? (
       <OverviewAction theme={theme} label={gateLabel} icon="ShieldCheck" tone="warning"
         expanded={gateExpanded} onPress={toggleGate} />
     ) : <FactoryButton theme={theme} label={gateLabel} icon="ShieldCheck" variant="primary" onPress={toggleGate} />)}

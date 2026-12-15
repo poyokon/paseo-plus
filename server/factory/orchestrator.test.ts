@@ -30,7 +30,7 @@ const {
 const { localChecksFor } = await import("./local-checks");
 const { FactoryOrchestrator, stagePrompt } = await import("./orchestrator");
 const { FactoryStore, retainRuns } = await import("./store");
-const { createFactoryRun } = await import("./state-machine");
+const { createFactoryRun, applyStageResult, applyGateDecision, applyStageFailure, bindStageAgent } = await import("./state-machine");
 const { buildAgentConfigFromProfile, profileInfo, resolveRoleBindings } = await import("./profiles");
 const { createFactoryProvider, FACTORY_AGENT_ENV } = await import("./provider");
 const { registerFactory } = await import("./service");
@@ -76,7 +76,7 @@ async function waitUntil<T>(read: () => T | undefined) {
 }
 
 type Create = Parameters<ReturnType<PaseoApi["workspaces"]["ref"]>["agents"]["create"]>[0];
-type TimelineEntry = { item: { type: string; text: string; clientMessageId?: string } };
+type TimelineEntry = { item: { type: string; text: string; message?: string; clientMessageId?: string } };
 type TimelineTransform = (entries: TimelineEntry[]) => TimelineEntry[];
 
 function fakePaseo(replies: Reply[], transformTimeline: TimelineTransform = entries => entries) {
@@ -2756,4 +2756,1150 @@ test("closing retries recover an offline requested issue before reading the PR a
     assert.equal(f.merge.reads, 3);
     assert.equal(archives(), 1);
   }
+});
+
+function enoentError(cwd: string) {
+  return Object.assign(new Error("spawn ENOENT " + cwd), { code: "ENOENT" });
+}
+
+test("closing completes after Paseo auto-archives worktree mid-turn or after proceed across cleanup modes and reloads cleanly", async t => {
+  type Scenario = {
+    name: string;
+    cleanupWorktree: boolean;
+    workspaceMode: "archived-null" | "archiving-project-root";
+    trigger: "proceed" | "mid-turn-idle-empty" | "mid-turn-wait-error" | "mid-turn-wait-throw" | "mid-check-race" | "gitea-archived";
+  };
+  const scenarios: Scenario[] = [
+    { name: "proceed-archived-cleanup", cleanupWorktree: true, workspaceMode: "archived-null", trigger: "proceed" },
+    { name: "proceed-archiving-keep", cleanupWorktree: false, workspaceMode: "archiving-project-root", trigger: "proceed" },
+    { name: "mid-turn-idle-empty-cleanup", cleanupWorktree: true, workspaceMode: "archived-null", trigger: "mid-turn-idle-empty" },
+    { name: "mid-turn-idle-empty-keep", cleanupWorktree: false, workspaceMode: "archiving-project-root", trigger: "mid-turn-idle-empty" },
+    { name: "mid-turn-wait-error", cleanupWorktree: true, workspaceMode: "archived-null", trigger: "mid-turn-wait-error" },
+    { name: "mid-turn-wait-throw", cleanupWorktree: false, workspaceMode: "archived-null", trigger: "mid-turn-wait-throw" },
+    { name: "mid-check-race", cleanupWorktree: true, workspaceMode: "archived-null", trigger: "mid-check-race" },
+    { name: "gitea-archived", cleanupWorktree: true, workspaceMode: "archived-null", trigger: "gitea-archived" },
+  ];
+
+  for (const scenario of scenarios) {
+    await t.test(scenario.name, async sub => {
+      const engines: InstanceType<typeof FactoryOrchestrator>[] = [];
+      const path = await temporary(sub, async () => {
+        for (const engine of engines) await engine.close();
+      });
+      const isGitea = scenario.trigger === "gitea-archived";
+      const host = isGitea ? "https://forge.example.org" : "https://github.com";
+      const url = isGitea ? host + "/example/demo/pulls/7" : prUrl;
+      const reviewVerdict = isGitea
+        ? verdict("approved", { prUrl: url, reviewUrl: url + "#pullreview-8", commitSha: reviewedSha })
+        : approved;
+      const closingReply = deferred();
+      let dropClosingAssistant = false;
+      const api = fakePaseo([proceed, proceed, pass, ready, reviewVerdict, closingReply.promise], entries =>
+        dropClosingAssistant ? entries.filter(({ item }) => item.type !== "assistant_message") : entries);
+      let workspaceArchived = false;
+      let archiveCalls = 0;
+      const projectRootPath = "/projects/demo";
+      const worktreeDir = "repo";
+      const baseWorkspaceRef = api.paseo.workspaces.ref;
+      api.paseo.workspaces.ref = (workspaceId: string) => {
+        const handle = baseWorkspaceRef(workspaceId);
+        return {
+          ...handle,
+          refresh: async () => {
+            if (workspaceArchived) {
+              if (scenario.workspaceMode === "archived-null") return null;
+              return {
+                ...(await handle.refresh())!,
+                projectRootPath,
+                workspaceKind: "worktree" as const,
+                archivingAt: "2026-01-01T00:05:00.000Z",
+              };
+            }
+            return {
+              ...(await handle.refresh())!,
+              projectRootPath,
+              workspaceKind: "worktree" as const,
+              archivingAt: null,
+            };
+          },
+          archive: async () => {
+            archiveCalls++;
+            return { requestId: "req", workspaceId, archivedAt: "2026-01-01T00:10:00.000Z", error: null };
+          },
+        };
+      };
+
+      const settings = FactorySettingsSchema.parse({ createIssueByDefault: false });
+      const store = new FactoryStore(path);
+      const waits: number[] = [];
+      let worktreeDeleted = false;
+      let gitCallsAfterDelete = 0;
+      const pullCwds: string[] = [];
+      let liveCheckTriggeredRace = false;
+
+      const options = {
+        async execCommand(cmd: string, args: string[], cwd: string) {
+          if (cmd === "git") {
+            if (scenario.trigger === "mid-check-race" && !liveCheckTriggeredRace && api.calls.length === 6) {
+              liveCheckTriggeredRace = true;
+              workspaceArchived = true;
+              worktreeDeleted = true;
+            }
+            if (worktreeDeleted && cwd === worktreeDir) {
+              gitCallsAfterDelete++;
+              throw enoentError(cwd);
+            }
+            return { stdout: host + "/example/demo.git", stderr: "" };
+          }
+          if (cmd === "gh" || cmd === "gt") {
+            pullCwds.push(cwd);
+            if (worktreeDeleted && cwd === worktreeDir) throw enoentError(cwd);
+            if (isGitea) {
+              assert.deepEqual(args, ["api", "repos/example/demo/pulls/7", "--host", host, "--no-input"]);
+              return {
+                stdout: JSON.stringify({ number: 7, merged: true, state: "closed", html_url: url, head: { sha: reviewedSha } }),
+                stderr: "",
+              };
+            }
+            assert.deepEqual(args.slice(0, 5), ["pr", "view", "7", "--repo", "github.com/example/demo"]);
+            return {
+              stdout: JSON.stringify({ url, number: 7, state: "MERGED", headRefOid: reviewedSha }),
+              stderr: "",
+            };
+          }
+          throw new Error("Unexpected command: " + cmd);
+        },
+        wait: async (ms: number) => { waits.push(ms); },
+        store,
+        settings: async () => settings,
+        notifications: { send: async () => ({ status: "sent", notificationId: "n" }) } as unknown as PluginNotifications,
+      };
+      const openEngine = () => {
+        const instance = new FactoryOrchestrator(options);
+        engines.push(instance);
+        return instance;
+      };
+      const engine = openEngine();
+      const snapshots: FactoryOverviewSnapshot[] = [];
+      const abort = new AbortController();
+      await engine.subscribe(undefined, async snapshot => {
+        snapshots.push(FactoryOverviewSnapshotSchema.parse(snapshot));
+      }, abort.signal, api.paseo);
+      const waitFor = (check: (run: FactoryRun) => boolean) => waitUntil(() => snapshots.at(-1)?.runs.find(check));
+      const gate = (kind: string) => waitFor(run => run.pendingGate?.kind === kind);
+
+      const { id: runId } = await engine.startRun({ ...input, templateId: "quick-fix" }, api.paseo);
+      const release = await gate("release");
+      await engine.resolveGate({ runId, gateId: release.pendingGate!.id, action: "approve" }, api.paseo);
+      const close = await gate("close");
+      let waitErrorReturned = 0;
+      if (scenario.trigger === "mid-turn-wait-error") {
+        const supervisor = api.paseo.agents.ref(api.calls[0].agentId);
+        supervisor.waitForFinish = async () => {
+          await waitUntil(() => api.calls[5]);
+          workspaceArchived = true;
+          worktreeDeleted = true;
+          waitErrorReturned++;
+          return { status: "error", final: null, error: "agent closed", lastMessage: null };
+        };
+      }
+      await engine.resolveGate({
+        runId, gateId: close.pendingGate!.id, action: "approve", cleanupWorktree: scenario.cleanupWorktree,
+      }, api.paseo);
+
+      const closingCall = await waitUntil(() => api.calls[5]);
+      const closingAgent = api.paseo.agents.ref(closingCall.agentId);
+
+      if (scenario.trigger === "proceed") {
+        workspaceArchived = true;
+        worktreeDeleted = true;
+        closingReply.resolve(proceed);
+      } else if (scenario.trigger === "mid-check-race") {
+        closingReply.resolve(proceed);
+      } else if (scenario.trigger === "mid-turn-idle-empty" || scenario.trigger === "gitea-archived") {
+        dropClosingAssistant = true;
+        workspaceArchived = true;
+        worktreeDeleted = true;
+        api.archived.add(closingCall.agentId);
+        const origRefresh = closingAgent.refresh.bind(closingAgent);
+        closingAgent.refresh = async () => {
+          const snap = await origRefresh();
+          return snap ? { ...snap, agent: { ...snap.agent, status: "closed", archivedAt: "2026-01-01T00:05:00.000Z" } } : null;
+        };
+        closingReply.resolve("");
+      } else if (scenario.trigger === "mid-turn-wait-throw") {
+        workspaceArchived = true;
+        worktreeDeleted = true;
+        closingReply.reject(new Error("session closed"));
+      }
+
+      const done = await waitFor(run => run.status === "completed");
+      if (scenario.trigger === "mid-turn-wait-error") {
+        assert.equal(waitErrorReturned, 1);
+        closingReply.resolve("");
+      }
+      assert.equal(done.status, "completed");
+      assert.ok(done.completedAt);
+      assert.equal(done.pendingGate, null);
+      assert.equal(archiveCalls, 0);
+      assert.deepEqual(waits, []);
+      assert.deepEqual(snapshots.at(-1)?.unfinishedWorkers, []);
+      assert.equal(done.history.at(-1)?.event, "workspace_archive_skipped");
+      assert.match(done.history.at(-1)?.detail ?? "", /自动归档/);
+      const expectedFallbackCwd = scenario.workspaceMode === "archiving-project-root" ? projectRootPath : tmpdir();
+      assert.ok(pullCwds.includes(expectedFallbackCwd), `expected fallback cwd ${expectedFallbackCwd} in ${JSON.stringify(pullCwds)}`);
+      if (scenario.trigger !== "mid-check-race") {
+        assert.equal(gitCallsAfterDelete, 0);
+      }
+
+      await engine.close();
+      const reloaded = openEngine();
+      const reloadedSnap = await reloaded.snapshot(undefined, api.paseo);
+      assert.equal(reloadedSnap.runs.length, 1);
+      assert.equal(reloadedSnap.runs[0].status, "completed");
+      assert.equal(reloadedSnap.runs[0].completedAt, done.completedAt);
+      assert.equal(reloadedSnap.runs[0].history.at(-1)?.event, "workspace_archive_skipped");
+    });
+  }
+});
+
+test("archived closing fallback rejects unmerged, mismatched, blocked, or live-workspace failures", async t => {
+  const cases = [
+    "live-enoent",
+    "live-refresh-error",
+    "live-agent-closed",
+    "archived-open",
+    "archived-closed-unmerged",
+    "archived-wrong-sha",
+    "archived-wrong-number",
+    "archived-wrong-url",
+    "archived-missing-confirmed",
+    "archived-explicit-blocked",
+    "non-closing-archived",
+  ] as const;
+
+  for (const mode of cases) {
+    await t.test(mode, async sub => {
+      const engines: InstanceType<typeof FactoryOrchestrator>[] = [];
+      const path = await temporary(sub, async () => {
+        for (const engine of engines) await engine.close();
+      });
+      const pending = deferred();
+      const reviewReply = mode === "archived-missing-confirmed"
+        ? verdict("approved", { prUrl, reviewUrl: prUrl + "#pullrequestreview-8" })
+        : approved;
+      const replies: Reply[] = mode === "non-closing-archived"
+        ? [proceed, proceed, pass, pending.promise]
+        : [proceed, proceed, pass, ready, reviewReply, pending.promise];
+      let dropAssistant = false;
+      const api = fakePaseo(replies, entries =>
+        dropAssistant ? entries.filter(({ item }) => item.type !== "assistant_message") : entries);
+      let workspaceMode: "live" | "archived" | "refresh-error" = "live";
+      let archiveCalls = 0;
+      const baseWorkspaceRef = api.paseo.workspaces.ref;
+      api.paseo.workspaces.ref = (workspaceId: string) => {
+        const handle = baseWorkspaceRef(workspaceId);
+        return {
+          ...handle,
+          refresh: async () => {
+            if (workspaceMode === "refresh-error") throw new Error("daemon disconnected");
+            if (workspaceMode === "archived") return null;
+            return { ...(await handle.refresh())!, workspaceKind: "worktree" as const, archivingAt: null };
+          },
+          archive: async () => {
+            archiveCalls++;
+            return { requestId: "req", workspaceId, archivedAt: "now", error: null };
+          },
+        };
+      };
+      const store = new FactoryStore(path);
+      const waits: number[] = [];
+      let worktreeDeleted = false;
+      const pullCwds: string[] = [];
+      const options = {
+        async execCommand(cmd: string, args: string[], cwd: string) {
+          if (cmd === "git") {
+            if (worktreeDeleted && cwd === "repo") throw enoentError(cwd);
+            return { stdout: "https://github.com/example/demo.git", stderr: "" };
+          }
+          if (cmd === "gh" && args[0] === "pr" && args[1] === "view") {
+            pullCwds.push(cwd);
+            if (worktreeDeleted && cwd === "repo") throw enoentError(cwd);
+            return {
+              stdout: JSON.stringify({
+                url: mode === "archived-wrong-url" ? "https://github.com/example/other/pull/7" : prUrl,
+                number: mode === "archived-wrong-number" ? 8 : 7,
+                state: mode === "archived-open" ? "OPEN" : mode === "archived-closed-unmerged" ? "CLOSED" : "MERGED",
+                headRefOid: mode === "archived-wrong-sha" ? "b".repeat(40) : reviewedSha,
+              }),
+              stderr: "",
+            };
+          }
+          throw new Error("Unexpected command: " + cmd);
+        },
+        wait: async (ms: number) => { waits.push(ms); },
+        store,
+        settings: async () => FactorySettingsSchema.parse({ createIssueByDefault: false }),
+        notifications: { send: async () => ({ status: "sent", notificationId: "n" }) } as unknown as PluginNotifications,
+      };
+      const engine = new FactoryOrchestrator(options);
+      engines.push(engine);
+      const snapshots: FactoryOverviewSnapshot[] = [];
+      await engine.subscribe(undefined, async snapshot => {
+        snapshots.push(FactoryOverviewSnapshotSchema.parse(snapshot));
+      }, new AbortController().signal, api.paseo);
+      const waitFor = (check: (run: FactoryRun) => boolean) => waitUntil(() => snapshots.at(-1)?.runs.find(check));
+      const gate = (kind: string) => waitFor(run => run.pendingGate?.kind === kind);
+
+      const { id: runId } = await engine.startRun({ ...input, templateId: "quick-fix" }, api.paseo);
+      if (mode === "non-closing-archived") {
+        await waitUntil(() => api.calls[3]);
+        dropAssistant = true;
+        workspaceMode = "archived";
+        worktreeDeleted = true;
+        pending.resolve("");
+        const blocked = await gate("manual_intervention");
+        assert.equal(blocked.currentStageId, "deliver");
+        assert.equal(blocked.status, "waiting_gate");
+        assert.equal(blocked.completedAt, null);
+        assert.deepEqual(waits, []);
+        return;
+      }
+
+      const release = await gate("release");
+      await engine.resolveGate({ runId, gateId: release.pendingGate!.id, action: "approve" }, api.paseo);
+      const close = await gate("close");
+      if (mode === "archived-missing-confirmed") {
+        workspaceMode = "archived";
+        worktreeDeleted = true;
+        await engine.resolveGate({ runId, gateId: close.pendingGate!.id, action: "approve", cleanupWorktree: true }, api.paseo);
+        const blocked = await gate("manual_intervention");
+        assert.equal(blocked.currentStageId, "closing");
+        assert.equal(blocked.completedAt, null);
+        assert.equal(archiveCalls, 0);
+        return;
+      }
+      await engine.resolveGate({ runId, gateId: close.pendingGate!.id, action: "approve", cleanupWorktree: true }, api.paseo);
+      const closingCall = await waitUntil(() => api.calls[5]);
+      const closingAgent = api.paseo.agents.ref(closingCall.agentId);
+
+      if (mode === "live-enoent") {
+        worktreeDeleted = true;
+        pending.resolve(proceed);
+      } else if (mode === "live-refresh-error") {
+        workspaceMode = "refresh-error";
+        worktreeDeleted = true;
+        pending.resolve(proceed);
+      } else if (mode === "live-agent-closed") {
+        dropAssistant = true;
+        const origRefresh = closingAgent.refresh.bind(closingAgent);
+        closingAgent.refresh = async () => {
+          const snap = await origRefresh();
+          return snap ? { ...snap, agent: { ...snap.agent, status: "closed" } } : null;
+        };
+        pending.resolve("");
+      } else if (mode === "archived-explicit-blocked") {
+        workspaceMode = "archived";
+        worktreeDeleted = true;
+        pending.resolve(verdict("blocked", { summary: "发现合并冲突，需人工处理" }));
+      } else {
+        dropAssistant = true;
+        workspaceMode = "archived";
+        worktreeDeleted = true;
+        const origRefresh = closingAgent.refresh.bind(closingAgent);
+        closingAgent.refresh = async () => {
+          const snap = await origRefresh();
+          return snap ? { ...snap, agent: { ...snap.agent, status: "closed", archivedAt: "now" } } : null;
+        };
+        pending.resolve("");
+      }
+
+      const blocked = await gate("manual_intervention");
+      assert.equal(blocked.currentStageId, "closing");
+      assert.equal(blocked.status, "waiting_gate");
+      assert.equal(blocked.completedAt, null);
+      assert.equal(archiveCalls, 0);
+      assert.ok(!snapshots.some(s => s.runs.some(r => r.status === "completed")));
+      assert.equal((await store.load())[0].status, "waiting_gate");
+      if (mode === "live-enoent" || mode === "live-refresh-error") {
+        assert.ok(!pullCwds.includes(tmpdir()));
+      }
+      if (mode === "live-agent-closed") {
+        assert.deepEqual(waits, []);
+      }
+      if (mode === "archived-explicit-blocked") {
+        assert.match(blocked.pendingGate?.summary ?? "", /发现合并冲突/);
+      }
+    });
+  }
+});
+
+test("readTimeline surfaces turn error items and readVerdict fails fast on terminal agent states while preserving lag retries", async t => {
+  await t.test("timeline error item with zero assistant_message fails fast without backoff", async sub => {
+    const f = await fixture(sub, [proceed], ([, user]) => [
+      user,
+      { item: { type: "error", text: "", message: "provider rate limited" } },
+    ]);
+    await f.engine.startRun({ ...input, gatePolicy: "step-by-step" }, f.paseo);
+    const blocked = await f.gate("manual_intervention");
+    assert.equal(blocked.pendingGate?.summary, "provider rate limited");
+    assert.deepEqual(f.waits, []);
+  });
+
+  await t.test("assistant_message takes precedence over earlier or same-turn timeline error items", async sub => {
+    const f = await fixture(sub, [proceed], ([, user, reply]) => [
+      { item: { type: "error", text: "", message: "stale prior turn error" } },
+      user,
+      { item: { type: "error", text: "", message: "transient tool warning" } },
+      reply,
+    ]);
+    await f.engine.startRun({ ...input, gatePolicy: "step-by-step" }, f.paseo);
+    const next = await f.gate("stage_approval");
+    assert.equal(next.currentStageId, "design");
+    assert.deepEqual(f.waits, []);
+  });
+
+  const terminalCases = [
+    { name: "agent-missing", refresh: () => null, expected: /不存在|归档/ },
+    { name: "agent-archived", refresh: (base: Record<string, unknown>) => ({ agent: { ...base, archivedAt: "2026-01-01T00:00:00.000Z" } }), expected: /归档/ },
+    { name: "agent-closed", refresh: (base: Record<string, unknown>) => ({ agent: { ...base, status: "closed" } }), expected: /关闭/ },
+    { name: "agent-error-lastError", refresh: (base: Record<string, unknown>) => ({ agent: { ...base, status: "error", lastError: "upstream 502" } }), expected: /upstream 502/ },
+    { name: "agent-idle-lastError", refresh: (base: Record<string, unknown>) => ({ agent: { ...base, status: "idle", lastError: "context limit" } }), expected: /context limit/ },
+  ] as const;
+
+  for (const tc of terminalCases) {
+    await t.test(tc.name, async sub => {
+      const answer = deferred();
+      const f = await fixture(sub, [answer.promise], ([, user]) => [user]);
+      await f.engine.startRun({ ...input, gatePolicy: "step-by-step" }, f.paseo);
+      const call = await waitUntil(() => f.calls[0]);
+      const agent = f.paseo.agents.ref(call.agentId);
+      const origRefresh = agent.refresh.bind(agent);
+      agent.refresh = async () => {
+        const snap = await origRefresh();
+        return tc.refresh(snap!.agent as unknown as Record<string, unknown>) as Awaited<ReturnType<typeof origRefresh>>;
+      };
+      answer.resolve("");
+      const blocked = await f.gate("manual_intervention");
+      assert.match(blocked.pendingGate?.summary ?? "", tc.expected);
+      assert.doesNotMatch(blocked.pendingGate?.summary ?? "", /本轮未收到岗位回复/);
+      assert.deepEqual(f.waits, []);
+    });
+  }
+
+  await t.test("reply written right before agent archive is still read on first attempt", async sub => {
+    const answer = deferred();
+    const f = await fixture(sub, [answer.promise]);
+    await f.engine.startRun({ ...input, gatePolicy: "step-by-step" }, f.paseo);
+    const call = await waitUntil(() => f.calls[0]);
+    f.archived.add(call.agentId);
+    answer.resolve(proceed);
+    const next = await f.gate("stage_approval");
+    assert.equal(next.currentStageId, "design");
+    assert.deepEqual(f.waits, []);
+  });
+
+  await t.test("live idle agent with lagging timeline still retries with backoff and recovers", async sub => {
+    let fetches = 0;
+    const f = await fixture(sub, [proceed], entries =>
+      ++fetches <= 2 ? entries.filter(({ item }) => item.type !== "assistant_message") : entries);
+    await f.engine.startRun({ ...input, gatePolicy: "step-by-step" }, f.paseo);
+    const next = await f.gate("stage_approval");
+    assert.equal(next.currentStageId, "design");
+    assert.deepEqual(f.waits, [100, 300]);
+  });
+});
+
+test("archiveCompletedWorkspace keeps completed state on mid-cleanup auto-archive and reverts when remote proof fails", async t => {
+  for (const mode of ["merged", "wrong-sha"] as const) {
+    await t.test(mode, async sub => {
+      const engines: InstanceType<typeof FactoryOrchestrator>[] = [];
+      const path = await temporary(sub, async () => {
+        for (const engine of engines) await engine.close();
+      });
+      const api = fakePaseo([proceed, proceed, pass, ready, approved, proceed]);
+      let workspaceArchived = false;
+      let worktreeDeleted = false;
+      let archiveCalls = 0;
+      let pullReads = 0;
+      const pullCwds: string[] = [];
+      const baseWorkspaceRef = api.paseo.workspaces.ref;
+      api.paseo.workspaces.ref = (workspaceId: string) => {
+        const handle = baseWorkspaceRef(workspaceId);
+        return {
+          ...handle,
+          refresh: async () => workspaceArchived ? null : {
+            ...(await handle.refresh())!,
+            workspaceKind: "worktree" as const,
+            archivingAt: null,
+          },
+          archive: async () => {
+            archiveCalls++;
+            return { requestId: "req", workspaceId, archivedAt: "now", error: null };
+          },
+        };
+      };
+      const store = new FactoryStore(path);
+      let gitReadsAfterClosing = 0;
+      const options = {
+        async execCommand(cmd: string, args: string[], cwd: string) {
+          if (cmd === "git") {
+            if (api.calls.length === 6) {
+              gitReadsAfterClosing++;
+              if (gitReadsAfterClosing === 5) {
+                workspaceArchived = true;
+                worktreeDeleted = true;
+              }
+            }
+            if (worktreeDeleted && cwd === "repo") throw enoentError(cwd);
+            return { stdout: "https://github.com/example/demo.git", stderr: "" };
+          }
+          if (cmd === "gh" && args[0] === "pr" && args[1] === "view") {
+            pullCwds.push(cwd);
+            if (worktreeDeleted && cwd === "repo") throw enoentError(cwd);
+            pullReads++;
+            return {
+              stdout: JSON.stringify({
+                url: prUrl,
+                number: 7,
+                state: "MERGED",
+                headRefOid: mode === "wrong-sha" && pullReads >= 2 ? "b".repeat(40) : reviewedSha,
+              }),
+              stderr: "",
+            };
+          }
+          throw new Error("Unexpected command: " + cmd);
+        },
+        wait: async () => {},
+        store,
+        settings: async () => FactorySettingsSchema.parse({ createIssueByDefault: false }),
+        notifications: { send: async () => ({ status: "sent", notificationId: "n" }) } as unknown as PluginNotifications,
+      };
+      const openEngine = () => {
+        const instance = new FactoryOrchestrator(options);
+        engines.push(instance);
+        return instance;
+      };
+      const engine = openEngine();
+      const snapshots: FactoryOverviewSnapshot[] = [];
+      await engine.subscribe(undefined, async snapshot => {
+        snapshots.push(FactoryOverviewSnapshotSchema.parse(snapshot));
+      }, new AbortController().signal, api.paseo);
+      const waitFor = (check: (run: FactoryRun) => boolean) => waitUntil(() => snapshots.at(-1)?.runs.find(check));
+      const gate = (kind: string) => waitFor(run => run.pendingGate?.kind === kind);
+
+      const { id: runId } = await engine.startRun({ ...input, templateId: "quick-fix" }, api.paseo);
+      const release = await gate("release");
+      await engine.resolveGate({ runId, gateId: release.pendingGate!.id, action: "approve" }, api.paseo);
+      const close = await gate("close");
+      await engine.resolveGate({ runId, gateId: close.pendingGate!.id, action: "approve", cleanupWorktree: true }, api.paseo);
+
+      if (mode === "merged") {
+        const done = await waitFor(run =>
+          run.status === "completed" && run.history.some(entry => entry.event === "workspace_archive_skipped"));
+        assert.equal(done.status, "completed");
+        assert.equal(archiveCalls, 0);
+        assert.ok(pullCwds.includes(tmpdir()));
+        assert.match(done.history.at(-1)?.detail ?? "", /自动归档/);
+        await engine.close();
+        const reloaded = openEngine();
+        const persisted = (await reloaded.snapshot(undefined, api.paseo)).runs[0];
+        assert.equal(persisted.status, "completed");
+        assert.equal(persisted.history.at(-1)?.event, "workspace_archive_skipped");
+      } else {
+        const reverted = await gate("manual_intervention");
+        assert.equal(reverted.status, "waiting_gate");
+        assert.equal(reverted.currentStageId, "closing");
+        assert.equal(archiveCalls, 0);
+      }
+    });
+  }
+});
+
+test("resume recovery after closing auto-archive clears directoryWorkers and allows deleteRuns", async t => {
+  const engines: InstanceType<typeof FactoryOrchestrator>[] = [];
+  const path = await temporary(t, async () => {
+    for (const engine of engines) await engine.close();
+  });
+  const closingReply = deferred();
+  const api = fakePaseo([proceed, proceed, pass, ready, approved, closingReply.promise]);
+  let workspaceArchived = false;
+  let worktreeDeleted = false;
+  const baseWorkspaceRef = api.paseo.workspaces.ref;
+  api.paseo.workspaces.ref = (workspaceId: string) => {
+    const handle = baseWorkspaceRef(workspaceId);
+    return {
+      ...handle,
+      refresh: async () => workspaceArchived ? null : {
+        ...(await handle.refresh())!,
+        workspaceKind: "worktree" as const,
+        archivingAt: null,
+      },
+    };
+  };
+  const store = new FactoryStore(path);
+  const options = {
+    async execCommand(cmd: string, args: string[], cwd: string) {
+      if (cmd === "git") {
+        if (worktreeDeleted && cwd === "repo") throw enoentError(cwd);
+        return { stdout: "https://github.com/example/demo.git", stderr: "" };
+      }
+      if (cmd === "gh" && args[0] === "pr" && args[1] === "view") {
+        if (worktreeDeleted && cwd === "repo") throw enoentError(cwd);
+        return { stdout: JSON.stringify({ url: prUrl, number: 7, state: "MERGED", headRefOid: reviewedSha }), stderr: "" };
+      }
+      throw new Error("Unexpected command: " + cmd);
+    },
+    wait: async () => {},
+    store,
+    settings: async () => FactorySettingsSchema.parse({ createIssueByDefault: false }),
+    notifications: { send: async () => ({ status: "sent", notificationId: "n" }) } as unknown as PluginNotifications,
+  };
+  const openEngine = () => {
+    const instance = new FactoryOrchestrator(options);
+    engines.push(instance);
+    return instance;
+  };
+  const engine = openEngine();
+  const snapshots: FactoryOverviewSnapshot[] = [];
+  await engine.subscribe(undefined, async snapshot => {
+    snapshots.push(FactoryOverviewSnapshotSchema.parse(snapshot));
+  }, new AbortController().signal, api.paseo);
+  const waitFor = (check: (run: FactoryRun) => boolean) => waitUntil(() => snapshots.at(-1)?.runs.find(check));
+  const gate = (kind: string) => waitFor(run => run.pendingGate?.kind === kind);
+
+  const { id: runId } = await engine.startRun({ ...input, templateId: "quick-fix" }, api.paseo);
+  const release = await gate("release");
+  await engine.resolveGate({ runId, gateId: release.pendingGate!.id, action: "approve" }, api.paseo);
+  const close = await gate("close");
+  await engine.resolveGate({ runId, gateId: close.pendingGate!.id, action: "approve", cleanupWorktree: true }, api.paseo);
+  const closingCall = await waitUntil(() => api.calls[5]);
+  await engine.close();
+
+  const restarted = openEngine();
+  const restartedSnapshots: FactoryOverviewSnapshot[] = [];
+  api.directoryAgents.push({
+    id: closingCall.agentId,
+    workspaceId: "w",
+    labels: { "paseo-plus.factory-run": runId, "paseo-plus.factory-role": "supervisor" },
+    status: "running",
+  } as unknown as typeof api.directoryAgents[number]);
+  await restarted.subscribe(undefined, async snapshot => {
+    restartedSnapshots.push(FactoryOverviewSnapshotSchema.parse(snapshot));
+  }, new AbortController().signal, api.paseo);
+  await waitUntil(() => restartedSnapshots.at(-1)?.unfinishedWorkers.some(w => w.agentId === closingCall.agentId) || undefined);
+
+  const supervisor = api.paseo.agents.ref(closingCall.agentId);
+  supervisor.waitForFinish = async () => {
+    workspaceArchived = true;
+    worktreeDeleted = true;
+    api.directoryAgents.length = 0;
+    return { status: "error", final: null, error: "agent closed", lastMessage: null };
+  };
+  await restarted.controlRun({ runId, action: "resume" }, api.paseo);
+  const completedSnap = await waitUntil(() => {
+    const snap = restartedSnapshots.at(-1);
+    return snap?.runs.some(run => run.id === runId && run.status === "completed") ? snap : undefined;
+  });
+  closingReply.resolve("");
+  assert.deepEqual(completedSnap.unfinishedWorkers, []);
+  assert.equal(completedSnap.runs[0].history.at(-1)?.event, "workspace_archive_skipped");
+  assert.deepEqual(await restarted.deleteRuns({ runIds: [runId] }), { deletedIds: [runId], skippedIds: [] });
+});
+
+test("manual complete_verified completes legacy archived closing runs without confirmedMerge and persists across reload", async t => {
+  const engines: InstanceType<typeof FactoryOrchestrator>[] = [];
+  const path = await temporary(t, async () => {
+    for (const engine of engines) await engine.close();
+  });
+  const nowIso = "2026-01-01T00:05:00.000Z";
+  const agentInfo = {
+    agentId: "archived-sup", profileId: "supervisor", profileName: "Supervisor",
+    provider: "test-provider", model: "test-model", status: "running",
+  };
+  let legacy = createFactoryRun({
+    id: "legacy-closing-1", workspaceId: "wks-archived", workspaceName: "old-wt", projectName: "demo",
+    cwd: "missing-wt", requirement: "修复收尾", templateId: "quick-fix",
+  }, nowIso);
+  legacy = applyStageResult(bindStageAgent(legacy, "intake", agentInfo, nowIso, "m1"), "intake", { decision: "proceed", summary: "ok" }, nowIso);
+  legacy = applyStageResult(bindStageAgent(legacy, "implement", agentInfo, nowIso, "m2"), "implement", { decision: "proceed", summary: "ok" }, nowIso);
+  legacy = applyStageResult(bindStageAgent(legacy, "test", agentInfo, nowIso, "m3"), "test", { decision: "pass", summary: "ok", verificationCommands: ["npm test"] }, nowIso);
+  legacy = applyStageResult(bindStageAgent(legacy, "deliver", agentInfo, nowIso, "m4"), "deliver", { decision: "ready", summary: "ok" }, nowIso);
+  legacy = applyGateDecision(legacy, { runId: legacy.id, gateId: legacy.pendingGate!.id, action: "approve" }, nowIso);
+  legacy = applyStageResult(bindStageAgent(legacy, "review", agentInfo, nowIso, "m5"), "review", {
+    decision: "approved", summary: "ok", prUrl, reviewUrl: prUrl + "#pullrequestreview-8", commitSha: reviewedSha,
+  }, nowIso);
+  legacy = applyGateDecision(legacy, { runId: legacy.id, gateId: legacy.pendingGate!.id, action: "approve", cleanupWorktree: true }, nowIso);
+  legacy = applyStageFailure(bindStageAgent(legacy, "closing", agentInfo, nowIso, "m6"), "closing", "工作区已归档，未收到有效回复", nowIso);
+  assert.equal(legacy.stages.find(s => s.id === "close_gate")?.confirmedMerge, undefined);
+  await writeFile(path, JSON.stringify([legacy], null, 2) + "\n");
+
+  const api = fakePaseo([]);
+  let archiveCalls = 0;
+  const gitCalls: string[][] = [];
+  const ghCwds: string[] = [];
+  const baseWorkspaceRef = api.paseo.workspaces.ref;
+  api.paseo.workspaces.ref = (workspaceId: string) => ({
+    ...baseWorkspaceRef(workspaceId),
+    refresh: async () => null,
+    archive: async () => {
+      archiveCalls++;
+      return { requestId: "req", workspaceId, archivedAt: nowIso, error: null };
+    },
+  });
+  const baseAgentRef = api.paseo.agents.ref;
+  api.paseo.agents.ref = (agentId: string) => {
+    const handle = baseAgentRef(agentId);
+    return {
+      ...handle,
+      refresh: async () => ({
+        agent: {
+          id: agentId, workspaceId: "wks-archived", status: "closed", archivedAt: nowIso,
+          labels: { "paseo-plus.factory-run": "legacy-closing-1", "paseo-plus.factory-role": "supervisor" },
+          pendingPermissions: [],
+        },
+      }) as unknown as ReturnType<ReturnType<PaseoApi["agents"]["ref"]>["refresh"]>,
+      queue: { ...handle.queue, list: async () => { throw new Error("archived agent"); } },
+    };
+  };
+
+  const makeOptions = () => ({
+    store: new FactoryStore(path),
+    wait: async () => {},
+    settings: async () => FactorySettingsSchema.parse({ createIssueByDefault: false }),
+    notifications: { send: async () => ({ status: "sent", notificationId: "n" }) } as unknown as PluginNotifications,
+    async execCommand(cmd: string, args: string[], cwd: string) {
+      if (cmd === "git") {
+        gitCalls.push(args);
+        throw enoentError(cwd);
+      }
+      if (cmd === "gh" && args[0] === "pr" && args[1] === "view") {
+        ghCwds.push(cwd);
+        if (cwd === "missing-wt") throw enoentError(cwd);
+        return {
+          stdout: JSON.stringify({ url: prUrl, number: 7, state: "MERGED", headRefOid: reviewedSha }),
+          stderr: "",
+        };
+      }
+      throw new Error("Unexpected command: " + cmd);
+    },
+  });
+  const engine = new FactoryOrchestrator(makeOptions());
+  engines.push(engine);
+  await engine.snapshot(undefined, api.paseo);
+
+  const completed = await engine.resolveGate({
+    runId: legacy.id, gateId: legacy.pendingGate!.id, action: "complete_verified",
+  }, api.paseo);
+  assert.equal(completed.status, "completed");
+  assert.equal(completed.currentStageId, "completed");
+  assert.equal(completed.pendingGate, null);
+  assert.equal(archiveCalls, 0);
+  assert.deepEqual(gitCalls, []);
+  assert.ok(ghCwds.includes(tmpdir()));
+  assert.equal(completed.history.at(-1)?.event, "workspace_archive_skipped");
+  assert.match(completed.history.at(-1)?.detail ?? "", /人工核验远端 PR/);
+  assert.equal(completed.history.some(entry => entry.event === "manual_complete"), true);
+  assert.deepEqual((await engine.snapshot(undefined, api.paseo)).unfinishedWorkers, []);
+
+  await engine.close();
+  const reloaded = new FactoryOrchestrator(makeOptions());
+  engines.push(reloaded);
+  const persisted = (await reloaded.snapshot(undefined, api.paseo)).runs.find(r => r.id === legacy.id);
+  assert.equal(persisted?.status, "completed");
+  assert.equal(persisted?.pendingGate, null);
+  assert.equal(persisted?.history.at(-1)?.event, "workspace_archive_skipped");
+  assert.deepEqual(await reloaded.deleteRuns({ runIds: [legacy.id] }), { deletedIds: [legacy.id], skippedIds: [] });
+});
+
+test("manual complete_verified supports archived close_gate, paused closing, Gitea PRs, live archive, and enforces security gates", async t => {
+  const nowIso = "2026-01-01T00:05:00.000Z";
+  const agentInfo = {
+    agentId: "sup-1", profileId: "supervisor", profileName: "Supervisor",
+    provider: "test-provider", model: "test-model", status: "running",
+  };
+  function makeReviewedRun(id: string, url = prUrl, reviewAnchor = "#pullrequestreview-8") {
+    let run = createFactoryRun({
+      id, workspaceId: "w", workspaceName: "wt", projectName: "demo",
+      cwd: "repo", requirement: "收尾核验", templateId: "quick-fix",
+    }, nowIso);
+    run = applyStageResult(bindStageAgent(run, "intake", agentInfo, nowIso, "m1"), "intake", { decision: "proceed", summary: "ok" }, nowIso);
+    run = applyStageResult(bindStageAgent(run, "implement", agentInfo, nowIso, "m2"), "implement", { decision: "proceed", summary: "ok" }, nowIso);
+    run = applyStageResult(bindStageAgent(run, "test", agentInfo, nowIso, "m3"), "test", { decision: "pass", summary: "ok", verificationCommands: ["npm test"] }, nowIso);
+    run = applyStageResult(bindStageAgent(run, "deliver", agentInfo, nowIso, "m4"), "deliver", { decision: "ready", summary: "ok" }, nowIso);
+    run = applyGateDecision(run, { runId: run.id, gateId: run.pendingGate!.id, action: "approve" }, nowIso);
+    run = applyStageResult(bindStageAgent(run, "review", agentInfo, nowIso, "m5"), "review", {
+      decision: "approved", summary: "ok", prUrl: url, reviewUrl: url + reviewAnchor, commitSha: reviewedSha,
+    }, nowIso);
+    return run;
+  }
+
+  await t.test("archived close_gate and paused closing with confirmedMerge succeed", async sub => {
+    const engines: InstanceType<typeof FactoryOrchestrator>[] = [];
+    const path = await temporary(sub, async () => {
+      for (const engine of engines) await engine.close();
+    });
+    const atCloseGate = makeReviewedRun("close-gate-run");
+    const target = {
+      platform: "github" as const, origin: "https://github.com", repo: "example/demo",
+      number: 7, sha: reviewedSha, reviewId: "8", reviewUrl: prUrl + "#pullrequestreview-8", issue: null,
+    };
+    atCloseGate.pendingGate!.mergeTarget = target;
+    let atPausedClosing = applyGateDecision(makeReviewedRun("paused-closing-run"), {
+      runId: "paused-closing-run", gateId: makeReviewedRun("paused-closing-run").pendingGate!.id, action: "approve",
+    }, nowIso);
+    atPausedClosing.stages.find(s => s.id === "close_gate")!.confirmedMerge = target;
+    atPausedClosing = { ...atPausedClosing, status: "paused" };
+    await writeFile(path, JSON.stringify([atCloseGate, atPausedClosing], null, 2) + "\n");
+
+    const api = fakePaseo([]);
+    const baseWs = api.paseo.workspaces.ref;
+    api.paseo.workspaces.ref = (id: string) => ({ ...baseWs(id), refresh: async () => null });
+    const engine = new FactoryOrchestrator({
+      store: new FactoryStore(path),
+      wait: async () => {},
+      settings: async () => FactorySettingsSchema.parse({ createIssueByDefault: false }),
+      notifications: { send: async () => ({ status: "sent", notificationId: "n" }) } as unknown as PluginNotifications,
+      async execCommand(cmd: string, args: string[], cwd: string) {
+        if (cmd === "gh" && args[0] === "pr" && args[1] === "view") {
+          if (cwd === "repo") throw enoentError(cwd);
+          return { stdout: JSON.stringify({ url: prUrl, number: 7, state: "MERGED", headRefOid: reviewedSha }), stderr: "" };
+        }
+        throw new Error("Unexpected command: " + cmd);
+      },
+    });
+    engines.push(engine);
+    await engine.snapshot(undefined, api.paseo);
+
+    const doneGate = await engine.resolveGate({
+      runId: atCloseGate.id, gateId: atCloseGate.pendingGate!.id, action: "complete_verified",
+    }, api.paseo);
+    assert.equal(doneGate.status, "completed");
+    assert.equal(doneGate.history.at(-1)?.event, "workspace_archive_skipped");
+
+    const donePaused = await engine.controlRun({
+      runId: atPausedClosing.id, action: "complete_verified",
+    }, api.paseo);
+    assert.equal(donePaused.status, "completed");
+    assert.equal(donePaused.history.at(-1)?.event, "workspace_archive_skipped");
+  });
+
+  await t.test("archived Gitea PR completes when gt api reports merged and closed", async sub => {
+    const engines: InstanceType<typeof FactoryOrchestrator>[] = [];
+    const path = await temporary(sub, async () => {
+      for (const engine of engines) await engine.close();
+    });
+    const giteaUrl = "https://forge.example.org/team/app/pulls/123";
+    const giteaCloseGate = makeReviewedRun("gitea-run", giteaUrl, "#pullreview-45");
+    await writeFile(path, JSON.stringify([giteaCloseGate], null, 2) + "\n");
+
+    const api = fakePaseo([]);
+    const baseWs = api.paseo.workspaces.ref;
+    api.paseo.workspaces.ref = (id: string) => ({ ...baseWs(id), refresh: async () => null });
+    const engine = new FactoryOrchestrator({
+      store: new FactoryStore(path),
+      wait: async () => {},
+      settings: async () => FactorySettingsSchema.parse({ createIssueByDefault: false }),
+      notifications: { send: async () => ({ status: "sent", notificationId: "n" }) } as unknown as PluginNotifications,
+      async execCommand(cmd: string, args: string[], cwd: string) {
+        if (cmd === "gt" && args[0] === "api") {
+          if (cwd === "repo") throw enoentError(cwd);
+          assert.equal(args[1], "repos/team/app/pulls/123");
+          assert.equal(args[3], "https://forge.example.org");
+          return {
+            stdout: JSON.stringify({ html_url: giteaUrl, number: 123, merged: true, state: "closed", head: { sha: reviewedSha } }),
+            stderr: "",
+          };
+        }
+        throw new Error("Unexpected command: " + cmd);
+      },
+    });
+    engines.push(engine);
+    await engine.snapshot(undefined, api.paseo);
+    const done = await engine.resolveGate({
+      runId: giteaCloseGate.id, gateId: giteaCloseGate.pendingGate!.id, action: "complete_verified",
+    }, api.paseo);
+    assert.equal(done.status, "completed");
+    assert.equal(done.history.at(-1)?.event, "workspace_archive_skipped");
+  });
+
+  await t.test("live workspace manual complete verifies repo, archives worktree, and blocks tampered or unmerged states", async sub => {
+    const engines: InstanceType<typeof FactoryOrchestrator>[] = [];
+    const path = await temporary(sub, async () => {
+      for (const engine of engines) await engine.close();
+    });
+    const liveRun = applyStageFailure(
+      applyGateDecision(makeReviewedRun("live-run"), {
+        runId: "live-run", gateId: makeReviewedRun("live-run").pendingGate!.id, action: "approve", cleanupWorktree: true,
+      }, nowIso),
+      "closing", "上次执行中断", nowIso,
+    );
+    await writeFile(path, JSON.stringify([liveRun], null, 2) + "\n");
+
+    let workspaceMode: "live" | "refresh-error" = "live";
+    let gitRemote = "https://github.com/example/demo.git";
+    let prState: { state: string; sha: string } = { state: "OPEN", sha: reviewedSha };
+    let archiveCalls = 0;
+    const api = fakePaseo([]);
+    const baseWs = api.paseo.workspaces.ref;
+    api.paseo.workspaces.ref = (workspaceId: string) => ({
+      ...baseWs(workspaceId),
+      refresh: async () => {
+        if (workspaceMode === "refresh-error") throw new Error("network error");
+        return {
+          ...(await baseWs(workspaceId).refresh())!,
+          workspaceKind: "worktree" as const,
+          archivingAt: null,
+        };
+      },
+      archive: async () => {
+        archiveCalls++;
+        return { requestId: "req", workspaceId, archivedAt: nowIso, error: null };
+      },
+    });
+    const engine = new FactoryOrchestrator({
+      store: new FactoryStore(path),
+      wait: async () => {},
+      settings: async () => FactorySettingsSchema.parse({ createIssueByDefault: false }),
+      notifications: { send: async () => ({ status: "sent", notificationId: "n" }) } as unknown as PluginNotifications,
+      async execCommand(cmd: string, args: string[]) {
+        if (cmd === "git") return { stdout: gitRemote, stderr: "" };
+        if (cmd === "gh" && args[0] === "pr" && args[1] === "view") {
+          return { stdout: JSON.stringify({ url: prUrl, number: 7, state: prState.state, headRefOid: prState.sha }), stderr: "" };
+        }
+        throw new Error("Unexpected command: " + cmd);
+      },
+    });
+    engines.push(engine);
+    await engine.snapshot(undefined, api.paseo);
+
+    workspaceMode = "refresh-error";
+    await assert.rejects(
+      engine.resolveGate({ runId: liveRun.id, gateId: liveRun.pendingGate!.id, action: "complete_verified" }, api.paseo),
+      /无法确认工作区状态/,
+    );
+    workspaceMode = "live";
+
+    gitRemote = "https://github.com/attacker/other.git";
+    await assert.rejects(
+      engine.resolveGate({ runId: liveRun.id, gateId: liveRun.pendingGate!.id, action: "complete_verified" }, api.paseo),
+      /工作区仓库与已审目标不一致/,
+    );
+    gitRemote = "https://github.com/example/demo.git";
+
+    prState = { state: "OPEN", sha: reviewedSha };
+    await assert.rejects(
+      engine.resolveGate({ runId: liveRun.id, gateId: liveRun.pendingGate!.id, action: "complete_verified" }, api.paseo),
+      /远端核验未确认/,
+    );
+
+    prState = { state: "MERGED", sha: "f".repeat(40) };
+    await assert.rejects(
+      engine.resolveGate({ runId: liveRun.id, gateId: liveRun.pendingGate!.id, action: "complete_verified" }, api.paseo),
+      /远端核验未确认/,
+    );
+    assert.equal((await engine.snapshot(undefined, api.paseo)).runs[0].status, "waiting_gate");
+
+    prState = { state: "MERGED", sha: reviewedSha };
+    const completed = await engine.resolveGate({
+      runId: liveRun.id, gateId: liveRun.pendingGate!.id, action: "complete_verified",
+    }, api.paseo);
+    assert.equal(completed.status, "completed");
+    assert.equal(archiveCalls, 1);
+    assert.equal(completed.history.at(-1)?.event, "workspace_archived");
+  });
+
+  await t.test("orchestrator rejects missing review evidence or mismatched confirmedMerge before remote calls", async sub => {
+    const engines: InstanceType<typeof FactoryOrchestrator>[] = [];
+    const path = await temporary(sub, async () => {
+      for (const engine of engines) await engine.close();
+    });
+    const badReview = applyStageFailure(
+      applyGateDecision(makeReviewedRun("bad-review"), {
+        runId: "bad-review", gateId: makeReviewedRun("bad-review").pendingGate!.id, action: "approve",
+      }, nowIso),
+      "closing", "中断", nowIso,
+    );
+    badReview.stages.find(s => s.id === "review")!.status = "failed";
+
+    const badConfirmed = applyGateDecision(makeReviewedRun("bad-confirmed"), {
+      runId: "bad-confirmed", gateId: makeReviewedRun("bad-confirmed").pendingGate!.id, action: "approve",
+    }, nowIso);
+    badConfirmed.stages.find(s => s.id === "close_gate")!.confirmedMerge = {
+      platform: "github", origin: "https://github.com", repo: "example/demo",
+      number: 7, sha: "d".repeat(40), reviewId: "8", reviewUrl: prUrl + "#pullrequestreview-8", issue: null,
+    };
+    const pausedBad = { ...badConfirmed, status: "paused" as const };
+    await writeFile(path, JSON.stringify([badReview, pausedBad], null, 2) + "\n");
+
+    let remoteCalls = 0;
+    const api = fakePaseo([]);
+    const baseWs = api.paseo.workspaces.ref;
+    api.paseo.workspaces.ref = (id: string) => ({ ...baseWs(id), refresh: async () => null });
+    const engine = new FactoryOrchestrator({
+      store: new FactoryStore(path),
+      wait: async () => {},
+      settings: async () => FactorySettingsSchema.parse({ createIssueByDefault: false }),
+      notifications: { send: async () => ({ status: "sent", notificationId: "n" }) } as unknown as PluginNotifications,
+      async execCommand() {
+        remoteCalls++;
+        throw new Error("should not call remote");
+      },
+    });
+    engines.push(engine);
+    await engine.snapshot(undefined, api.paseo);
+
+    await assert.rejects(
+      engine.resolveGate({ runId: badReview.id, gateId: badReview.pendingGate!.id, action: "complete_verified" }, api.paseo),
+      /缺少已审 PR 证据/,
+    );
+    await assert.rejects(
+      engine.controlRun({ runId: pausedBad.id, action: "complete_verified" }, api.paseo),
+      /缺少已审 PR 证据/,
+    );
+    assert.equal(remoteCalls, 0);
+  });
+
+  await t.test("live complete_verified skips worktree archive when a factory worker fails to stop", async sub => {
+    const engines: InstanceType<typeof FactoryOrchestrator>[] = [];
+    const path = await temporary(sub, async () => {
+      for (const engine of engines) await engine.close();
+    });
+    const busyClosing = applyStageFailure(
+      bindStageAgent(
+        applyGateDecision(makeReviewedRun("busy-closing"), {
+          runId: "busy-closing", gateId: makeReviewedRun("busy-closing").pendingGate!.id, action: "approve", cleanupWorktree: true,
+        }, nowIso),
+        "closing",
+        { ...agentInfo, agentId: "busy-worker" },
+        nowIso,
+        "m-busy",
+      ),
+      "closing", "中断", nowIso,
+    );
+    await writeFile(path, JSON.stringify([busyClosing], null, 2) + "\n");
+
+    let archiveCalls = 0;
+    const api = fakePaseo([]);
+    const baseWs = api.paseo.workspaces.ref;
+    api.paseo.workspaces.ref = (workspaceId: string) => ({
+      ...baseWs(workspaceId),
+      refresh: async () => ({
+        ...(await baseWs(workspaceId).refresh())!,
+        workspaceKind: "worktree" as const,
+        archivingAt: null,
+      }),
+      archive: async () => {
+        archiveCalls++;
+        return { requestId: "req", workspaceId, archivedAt: nowIso, error: null };
+      },
+    });
+    const baseAgentRef = api.paseo.agents.ref;
+    api.paseo.agents.ref = (agentId: string) => {
+      const handle = baseAgentRef(agentId);
+      return {
+        ...handle,
+        refresh: async () => ({
+          agent: {
+            id: agentId, workspaceId: "w", status: "running", archivedAt: null,
+            labels: { "paseo-plus.factory-run": "busy-closing", "paseo-plus.factory-role": "supervisor" },
+            pendingPermissions: [],
+          },
+        }) as unknown as ReturnType<ReturnType<PaseoApi["agents"]["ref"]>["refresh"]>,
+        reload: async () => null,
+      };
+    };
+    const engine = new FactoryOrchestrator({
+      store: new FactoryStore(path),
+      wait: async () => {},
+      settings: async () => FactorySettingsSchema.parse({ createIssueByDefault: false }),
+      notifications: { send: async () => ({ status: "sent", notificationId: "n" }) } as unknown as PluginNotifications,
+      async execCommand(cmd: string, args: string[]) {
+        if (cmd === "git") return { stdout: "https://github.com/example/demo.git", stderr: "" };
+        if (cmd === "gh" && args[0] === "pr" && args[1] === "view") {
+          return { stdout: JSON.stringify({ url: prUrl, number: 7, state: "MERGED", headRefOid: reviewedSha }), stderr: "" };
+        }
+        throw new Error("Unexpected command: " + cmd);
+      },
+    });
+    engines.push(engine);
+    await engine.snapshot(undefined, api.paseo);
+
+    const completed = await engine.resolveGate({
+      runId: busyClosing.id, gateId: busyClosing.pendingGate!.id, action: "complete_verified",
+    }, api.paseo);
+    assert.equal(completed.status, "completed");
+    assert.equal(archiveCalls, 0);
+    assert.equal(completed.history.at(-1)?.event, "workspace_archive_skipped");
+    assert.match(completed.history.at(-1)?.detail ?? "", /工厂岗位/);
+  });
+
+  await t.test("live close_gate complete_verified respects cleanupWorktree override on archive and rollback", async sub => {
+    for (const mode of ["archive", "rollback"] as const) {
+      await sub.test(mode, async inner => {
+        const engines: InstanceType<typeof FactoryOrchestrator>[] = [];
+        const path = await temporary(inner, async () => {
+          for (const engine of engines) await engine.close();
+        });
+        const atClose = { ...makeReviewedRun("live-close-" + mode), cleanupWorktreeOnClose: false };
+        await writeFile(path, JSON.stringify([atClose], null, 2) + "\n");
+
+        let archiveCalls = 0;
+        let ghCalls = 0;
+        const api = fakePaseo([]);
+        const baseWs = api.paseo.workspaces.ref;
+        api.paseo.workspaces.ref = (workspaceId: string) => ({
+          ...baseWs(workspaceId),
+          refresh: async () => ({
+            ...(await baseWs(workspaceId).refresh())!,
+            workspaceKind: "worktree" as const,
+            archivingAt: null,
+          }),
+          archive: async () => {
+            archiveCalls++;
+            return { requestId: "req", workspaceId, archivedAt: nowIso, error: null };
+          },
+        });
+        const engine = new FactoryOrchestrator({
+          store: new FactoryStore(path),
+          wait: async () => {},
+          settings: async () => FactorySettingsSchema.parse({ createIssueByDefault: false }),
+          notifications: { send: async () => ({ status: "sent", notificationId: "n" }) } as unknown as PluginNotifications,
+          async execCommand(cmd: string, args: string[]) {
+            if (cmd === "git") return { stdout: "https://github.com/example/demo.git", stderr: "" };
+            if (cmd === "gh" && args[0] === "pr" && args[1] === "view") {
+              ghCalls++;
+              return {
+                stdout: JSON.stringify({
+                  url: prUrl,
+                  number: 7,
+                  state: "MERGED",
+                  headRefOid: mode === "rollback" && ghCalls >= 2 ? "e".repeat(40) : reviewedSha,
+                }),
+                stderr: "",
+              };
+            }
+            throw new Error("Unexpected command: " + cmd);
+          },
+        });
+        engines.push(engine);
+        await engine.snapshot(undefined, api.paseo);
+
+        const result = await engine.resolveGate({
+          runId: atClose.id, gateId: atClose.pendingGate!.id, action: "complete_verified", cleanupWorktree: true,
+        }, api.paseo);
+        if (mode === "archive") {
+          assert.equal(result.status, "completed");
+          assert.equal(result.cleanupWorktreeOnClose, true);
+          assert.equal(archiveCalls, 1);
+          assert.equal(result.history.at(-1)?.event, "workspace_archived");
+        } else {
+          assert.equal(result.status, "waiting_gate");
+          assert.equal(result.currentStageId, "closing");
+          assert.equal(result.cleanupWorktreeOnClose, true);
+          assert.equal(archiveCalls, 0);
+        }
+      });
+    }
+  });
 });

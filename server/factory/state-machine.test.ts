@@ -23,7 +23,7 @@ const {
 } = await import("../../shared/factory");
 const {
   applyControlAction, applyGateDecision, applyStageFailure, applyStageResult,
-  bindStageAgent, createFactoryRun, getStageOwnerRole, recordCompletionNote,
+  bindStageAgent, createFactoryRun, getStageOwnerRole, manualCompleteTarget, recordCompletionNote,
 } = await import("./state-machine");
 const { parseStageVerdict, formatVerdictInstruction } = await import("./verdict");
 loader.deregister();
@@ -591,4 +591,83 @@ test("recordCompletionNote appends post-completion archive outcome without alter
   assert.equal(recorded.revision, completed.revision + 1);
   assert.equal(recorded.history.at(-1)?.event, "workspace_archived");
   assert.equal(recorded.history.at(-1)?.detail, "已自动归档工作区并清理 Worktree");
+});
+
+test("complete_verified transitions eligible closing and close_gate runs to completed and rejects invalid targets", () => {
+  const ghPrUrl = "https://github.com/org/repo/pull/7";
+  const ghReviewUrl = ghPrUrl + "#pullrequestreview-8";
+  const sha = "a".repeat(40);
+  const closeGateRun = result(approve(atRelease()), "approved", { prUrl: ghPrUrl, reviewUrl: ghReviewUrl, commitSha: sha });
+  const target = manualCompleteTarget(closeGateRun);
+  assert.deepEqual(target, {
+    platform: "github", origin: "https://github.com", repo: "org/repo",
+    number: 7, sha, reviewId: "8", reviewUrl: ghReviewUrl, issue: null,
+  });
+
+  const completedFromCloseGate = applyGateDecision(closeGateRun, {
+    runId: closeGateRun.id, gateId: closeGateRun.pendingGate!.id, action: "complete_verified",
+    note: "远端已合并", cleanupWorktree: false,
+  }, now);
+  check(completedFromCloseGate, "completed");
+  assert.equal(completedFromCloseGate.cleanupWorktreeOnClose, false);
+  assert.equal(record(completedFromCloseGate, "close_gate").status, "passed");
+  assert.deepEqual(record(completedFromCloseGate, "close_gate").confirmedMerge, target);
+  assert.equal(record(completedFromCloseGate, "closing").status, "passed");
+  assert.equal(record(completedFromCloseGate, "closing").artifacts.commitSha, sha);
+  assert.equal(record(completedFromCloseGate, "closing").artifacts.prUrl, ghPrUrl);
+  assert.equal(completedFromCloseGate.history.some(entry => entry.event === "manual_complete" && entry.explicitNote === true), true);
+
+  const legacyClosing = applyStageFailure(approve(closeGateRun), "closing", "原工作区已归档", now);
+  assert.equal(record(legacyClosing, "close_gate").confirmedMerge, undefined);
+  assert.deepEqual(manualCompleteTarget(legacyClosing), target);
+  const completedFromLegacy = applyGateDecision(legacyClosing, {
+    runId: legacyClosing.id, gateId: legacyClosing.pendingGate!.id, action: "complete_verified",
+  }, now);
+  check(completedFromLegacy, "completed");
+  assert.equal(record(completedFromLegacy, "closing").error, null);
+  assert.deepEqual(record(completedFromLegacy, "close_gate").confirmedMerge, target);
+
+  const pausedClosing = control(approve(closeGateRun), "pause");
+  const completedFromPaused = control(pausedClosing, "complete_verified");
+  check(completedFromPaused, "completed");
+  assert.equal(completedFromPaused.history.some(entry => entry.event === "manual_complete"), true);
+
+  assert.throws(() => control(closeGateRun, "complete_verified"), /mandatory gate/);
+  const release = atRelease();
+  assert.throws(() => applyGateDecision(release, {
+    runId: release.id, gateId: release.pendingGate!.id, action: "complete_verified",
+  }, now), /仅可在合并确认或收尾阶段/);
+  assert.throws(() => control(atTest(), "complete_verified"), /收尾阶段/);
+  assert.throws(() => control(completedFromPaused, "complete_verified"), /ended/);
+
+  const wrongSha = structuredClone(legacyClosing);
+  record(wrongSha, "close_gate").confirmedMerge = { ...target!, sha: "b".repeat(40) };
+  assert.equal(manualCompleteTarget(wrongSha), undefined);
+  assert.throws(() => applyGateDecision(wrongSha, {
+    runId: wrongSha.id, gateId: wrongSha.pendingGate!.id, action: "complete_verified",
+  }, now), /缺少已审 PR 证据/);
+
+  const unreviewed = structuredClone(legacyClosing);
+  record(unreviewed, "review").status = "failed";
+  assert.equal(manualCompleteTarget(unreviewed), undefined);
+  assert.throws(() => applyGateDecision(unreviewed, {
+    runId: unreviewed.id, gateId: unreviewed.pendingGate!.id, action: "complete_verified",
+  }, now), /缺少已审 PR 证据/);
+
+  assert.throws(() => applyControlAction(pausedClosing, {
+    runId: pausedClosing.id, action: "complete_verified", expectedStageId: "review", expectedRevision: pausedClosing.revision,
+  }, now), /closing.*版本/);
+
+  const skippedRun = result(
+    approve(result(control(control(result(create({ templateId: "quick-fix" }), "proceed"), "skip_stage"), "skip_stage"), "ready")),
+    "approved",
+    { prUrl: ghPrUrl, reviewUrl: ghReviewUrl, commitSha: sha },
+  );
+  const completedWithSkips = applyGateDecision(skippedRun, {
+    runId: skippedRun.id, gateId: skippedRun.pendingGate!.id, action: "complete_verified",
+  }, now);
+  check(completedWithSkips, "completed");
+  assert.deepEqual(completedWithSkips.skippedCoreStages, ["implement", "test"]);
+  assert.equal(record(completedWithSkips, "completed").status, "skipped");
+  assert.equal(record(completedWithSkips, "completed").title, "已完成（跳过关键阶段）");
 });
