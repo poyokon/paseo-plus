@@ -1,4 +1,5 @@
 import type { PluginHookEvents } from "@getpaseo/plugin/server";
+import { resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { redactSecrets } from "../next-prompt/predictor";
@@ -12,13 +13,16 @@ export type Operation =
   | { kind: "push"; command: string; branch: string; outsideSandbox: boolean }
   | { kind: "pr"; command: string; branch: string; base: string; repo?: string; outsideSandbox: boolean }
   | { kind: "command"; command: string; outsideSandbox: boolean; cwd?: string }
-  | { kind: "tool"; toolName: string; mcp?: { server: string; tool: string }; args: Record<string, unknown>; title?: string };
+  | (FileTargets & {
+      kind: "tool"; toolName: string; mcp?: { server: string; tool: string };
+      args: Record<string, unknown>; title?: string; detailType?: string;
+    });
 
 const tokenMetric = /\btokens?\b(?=[ \t]*(?:增量|计数|用量|消耗|吞吐量?|速度|速率|统计|计量|总数|数量|每秒|耗时|延迟|(?:count|usage|throughput|latency|rate|delta|per second)\b|\/s\b))/gi;
 const credentialToken = /(?:access|refresh|session|auth|github|gitlab|api|private|oauth|personal|gh|\b[a-z0-9]+_)[ _-]*tokens?\b|--tokens?\b|(?:访问|认证|登录|授权|刷新|会话)\s*tokens?\b|\btokens?\b["']?\s*[:：=]/i;
 
-const SECRET_FILE_OR_STORE = /(?:^|[/\s"'`])(?:id_rsa|id_ed25519|\.ssh\/id_[^/\s"'`]+|\.aws\/credentials|\.gnupg|\.netrc|\.npmrc)(?:$|[/\s"'`])|\.(?:pem|p12|pfx|kdbx)\b|\bsecurity\s+find-(?:generic|internet)-password\b/i;
-const INLINE_CREDENTIAL = /[a-z]+:\/\/[^\s/:@]+:[^\s/@]+@|\b(?:cookie|authorization|private[_ -]?key|password|passphrase|token|secret|api[_ -]?key)\s*[:=]\s*['"]?[^\s,'"]{4,}/i;
+const SECRET_FILE_OR_STORE = /(?:^|[/\s"'`])(?:\.env(?:\.[^/\\\s"']*)?|id_rsa|id_ed25519|\.ssh\/id_[^/\s"'`]+|\.aws\/credentials|\.gnupg|\.netrc|\.npmrc)(?:$|[/\s"'`])|\.(?:pem|p12|pfx|kdbx)\b|\bsecurity\s+find-(?:generic|internet)-password\b/i;
+const INLINE_CREDENTIAL = /\b[a-z][a-z0-9+.-]*:\/\/[^\s/?#@]+@(?=[^\s/?#@])|\b(?:cookie|authorization|private[_ -]?key|password|passphrase|token|secret|api[_ -]?key)\s*[:=]\s*['"]?[^\s,'"]{4,}/i;
 const CONTROL_OR_ENVELOPE = /\{\{secret:|paseo_secret_|<paseo-message\b|<agent-response>|[\u200b-\u200f\ufeff\u0000-\u0008\u000b-\u000c\u000e-\u001f\u007f\u202a-\u202e\u2066-\u2069]/i;
 
 export function sensitive(text: string, prose = true): boolean {
@@ -110,7 +114,8 @@ export function operationFor(request: Permission, cwd: string): Operation | null
   if ([request.title, request.description].some((v) => v && (v.length > 2000 || sensitive(v)))) return null;
   if (BLOCKED_TOOLS.test(request.name) || request.metadata != null) return null;
   const shellDetail = request.detail?.type === "shell" ? request.detail : null;
-  if (request.name !== "run_command" && !shellDetail) return toolOperation(request);
+  if (request.name !== "run_command") return shellDetail ? null : toolOperation(request, cwd);
+  if (request.detail && !shellDetail) return null;
   if ("mcp" in request && request.mcp) return null;
   const rawInput = shellDetail && (!request.input || typeof request.input !== "object" || !("CommandLine" in request.input))
     ? { ...(request.input && typeof request.input === "object" ? request.input : {}), CommandLine: shellDetail.command }
@@ -136,14 +141,14 @@ export function operationFor(request: Permission, cwd: string): Operation | null
   if (command.startsWith("gh pr create ") && !otherDirectory) return pullRequest(command, outsideSandbox);
   if (/\b(?:git\s+(?:[^\n;&|]*\s+)?push|gh\s+(?:[^\n;&|]*\s+)?pr\s+create)\b/i.test(command)) return null;
   if (!otherDirectory && !/[\n\r]/.test(command)) {
-    if (/^(?:pwd|ls(?: -[alh]{1,3})?|(?:node|npm|git|tsc|rg|python3) --version|git (?:status(?: --short| -sb| --porcelain(?:=v1)?| -s)?|branch(?: --show-current| --list)?|rev-parse (?:HEAD|--show-toplevel|--abbrev-ref HEAD)|ls-files|show --stat HEAD|diff(?: --(?:stat|name-only|name-status|cached|staged|check|no-ext-diff|no-color|numstat)){0,4}|log --oneline(?: -[1-9]\d?| --max-count=[1-9]\d?)?))$/.test(command)) {
+    if (/^(?:pwd|ls(?: -[alh]{1,3})?|(?:node|npm|git|tsc|rg|python3) --version|git (?:status(?: --short --branch| --short| -sb| --porcelain(?:=v1)?| -s)?|branch(?: --show-current| --list)?|rev-parse (?:HEAD|--show-toplevel|--abbrev-ref HEAD)|ls-files|show --stat HEAD|diff(?: --(?:stat|name-only|name-status|cached|staged|check|no-ext-diff|no-color|numstat)){0,4}|log --oneline(?: -[1-9]\d?| --max-count=[1-9]\d?)?))$/.test(command)) {
       return { kind: "inspect", command, outsideSandbox };
     }
     const read = /^(?:ls(?: -[alh]{1,3})?|cat|wc -[lc]|(?:head|tail)(?: -n [1-9]\d?)?|rg(?: -n)? -F [\w.]+|git diff(?: --(?:stat|cached|check))? --) ([\w][\w./-]{0,199})$/.exec(command);
     if (read && localPath(read[1], command.startsWith("ls "))) {
       return { kind: "inspect", command, path: read[1], outsideSandbox };
     }
-    if (/^(?:npm (?:test|run (?:test|typecheck|check|lint))|node --test|(?:pnpm|yarn) (?:test|typecheck|check|lint)|tsc --noEmit|python3 -m (?:pytest|unittest)|go test \.\/\.\.\.|cargo (?:test|check))$/.test(command)) {
+    if (/^(?:npm (?:test|run (?:test|typecheck|check|lint|build))|node --test|(?:pnpm|yarn) (?:run )?(?:test|typecheck|check|lint|build)|tsc --noEmit|python3 -m (?:pytest|unittest)|go test \.\/\.\.\.|cargo (?:test|check))$/.test(command)) {
       return { kind: "test", command, outsideSandbox };
     }
     const test = /^(?:node --test|python3 -m pytest) ([\w][\w./-]{0,199})$/.exec(command);
@@ -159,7 +164,54 @@ export function operationFor(request: Permission, cwd: string): Operation | null
   };
 }
 
-function toolOperation(request: Permission): Operation | null {
+function safeToolData(value: unknown) {
+  const encoded = JSON.stringify(value);
+  if (!encoded || encoded.length > 6000 || sensitive(encoded)) return false;
+  function safeFields(item: unknown): boolean {
+    if (typeof item === "string") return !sensitive(item);
+    return !item || typeof item !== "object" || Object.values(item).every(safeFields);
+  }
+  return safeFields(value);
+}
+
+type FileTargets = { filePath?: string; oldPath?: string; newPath?: string };
+
+export function readOnlyFileTool(name: string, detailType?: string) {
+  return /^(?:view_file|read_file|view_file_outline)$/.test(name) && (!detailType || detailType === "read");
+}
+
+function fileTargets(data: object, cwd: string, readOnly: boolean): FileTargets | null {
+  const targets: FileTargets = {};
+  for (const [key, value] of Object.entries(data)) {
+    const name = key.replace(/[_-]/g, "").toLowerCase();
+    const field = name === "oldpath" ? "oldPath" : name === "newpath" ? "newPath" :
+      /^(?:path|filepath|targetfile|targetpath|targetfilepath|absolutepath|relativepath|filename|file)$/.test(name) ? "filePath" : null;
+    if (!field) continue;
+    if (typeof value !== "string" || !value.trim() || sensitive(value, false)) return null;
+    const path = readOnly && field === "filePath" ? value.replace(/^(?:(?:\.|\.\.)\/)+/, "") : value;
+    if (path.split(/[\\/]/).includes("..")) return null;
+    const prior = targets[field];
+    if (prior && resolve(cwd, prior) !== resolve(cwd, value)) return null;
+    targets[field] = value;
+  }
+  return targets;
+}
+
+function verifiedTargets(args: object, detail: Permission["detail"], cwd: string, readOnly: boolean): FileTargets | null {
+  const input = fileTargets(args, cwd, readOnly);
+  const described = fileTargets(detail ?? {}, cwd, readOnly);
+  if (!input || !described) return null;
+  const normalize = (paths: FileTargets) => Object.fromEntries(
+    Object.entries(paths).map(([key, value]) => [key, resolve(cwd, value)]),
+  );
+  if (Object.keys(input).length && Object.keys(described).length &&
+      !isDeepStrictEqual(normalize(input), normalize(described))) return null;
+  const paths = { ...input, ...described };
+  if (detail && ["read", "write", "edit"].includes(detail.type) && !Object.keys(paths).length) return null;
+  return paths;
+}
+
+function toolOperation(request: Permission, cwd: string): Operation | null {
   const mcpWrapper = z.strictObject({
     ServerName: z.string().min(1),
     ToolName: z.string().min(1),
@@ -172,6 +224,9 @@ function toolOperation(request: Permission): Operation | null {
   const serverName = typeof mcp?.server === "string" ? mcp.server : mcpWrapper?.ServerName;
   const toolName = typeof mcp?.tool === "string" ? mcp.tool : mcpWrapper?.ToolName ?? request.name;
 
+  if (!mcpWrapper && request.input && ("ToolName" in request.input || "ServerName" in request.input)) return null;
+  if (mcp && (!serverName || !toolName || (request.name !== "call_mcp_tool" && request.name !== serverName + "." + toolName))) return null;
+  if (sensitive(toolName) || (serverName && sensitive(serverName))) return null;
   if (serverName?.toLowerCase() === "bitwarden" || BLOCKED_TOOLS.test(toolName)) return null;
   if (mcpWrapper && (mcpWrapper.ServerName !== serverName || mcpWrapper.ToolName !== toolName ||
       (request.name !== "call_mcp_tool" && request.name !== serverName + "." + toolName))) return null;
@@ -179,12 +234,16 @@ function toolOperation(request: Permission): Operation | null {
   if (["list_providers", "list_models", "browser_list_tabs"].includes(toolName) && serverName !== "paseo") return null;
 
   const rawArgs = mcpWrapper ? (mcpWrapper.Arguments ?? {}) : (request.input ?? {});
-  const encodedArgs = JSON.stringify(rawArgs);
-  if (!encodedArgs || encodedArgs.length > 6000 || sensitive(encodedArgs)) return null;
-  if (request.detail?.type === "unknown" &&
-      (request.detail.output != null || !isDeepStrictEqual(request.detail.input, rawArgs))) return null;
+  const detail = request.detail;
+  if (!safeToolData(rawArgs) || (detail && !safeToolData(detail))) return null;
+  const paths = verifiedTargets(rawArgs, detail, cwd, !serverName && readOnlyFileTool(request.name, detail?.type));
+  if (!paths) return null;
+  if (detail?.type === "unknown" &&
+      (detail.output != null || !isDeepStrictEqual(detail.input, rawArgs))) return null;
 
   if (serverName === "paseo" && (request.name === "paseo." + toolName || request.name === "call_mcp_tool")) {
+    if (["list_models", "list_providers", "browser_list_tabs"].includes(toolName) &&
+        (Object.keys(paths).length || (detail && detail.type !== "unknown"))) return null;
     if (toolName === "list_models") {
       const models = z.strictObject({ provider: z.enum(["codex", "antigravity", "claude"]) }).safeParse(rawArgs).data;
       return models ? { kind: "models", provider: models.provider } : null;
@@ -199,6 +258,8 @@ function toolOperation(request: Permission): Operation | null {
     toolName: request.name,
     ...(serverName ? { mcp: { server: serverName, tool: toolName } } : {}),
     args: rawArgs,
+    ...(detail && detail.type !== "unknown" ? { detailType: detail.type } : {}),
+    ...paths,
     ...(request.title ? { title: request.title } : {}),
   };
 }

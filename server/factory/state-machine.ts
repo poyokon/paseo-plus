@@ -1,4 +1,6 @@
+import { isDeepStrictEqual } from "node:util";
 import {
+  type MergeTarget,
   canRejectRework, defaultFactoryName, reviewStopped,
   FACTORY_STAGE_IDS,
   FACTORY_STAGE_META,
@@ -29,8 +31,7 @@ export type RunIssueBinding = {
   number: number;
   url: string | null;
   visibility?: FactoryRepoVisibility | null;
-  created?: boolean;
-};
+} & ({ created: true } | { created: false; expectedUrl: string });
 
 export type IssueConfirmRequest = {
   host: string;
@@ -212,6 +213,7 @@ export function createFactoryRun(input: CreateFactoryRunInput, nowIso: string): 
     issueCreationEnabled: request.createIssue ?? defaults.createIssueByDefault,
     issueTrackerMode: request.issueTrackerMode ?? defaults.issueTrackerMode,
     issuePlatform: null,
+    requestedIssueNumber: request.issueNumber ?? null,
     issueNumber: request.issueNumber ?? null,
     issueUrl: null,
     issueRepoVisibility: null,
@@ -222,9 +224,37 @@ export function createFactoryRun(input: CreateFactoryRunInput, nowIso: string): 
   return start(run, "intake");
 }
 
+function legacyLookupFailure(run: FactoryRun, entry: FactoryRun["history"][number]) {
+  return run.requestedIssueNumber === undefined && run.issueNumber !== null &&
+    entry.event === "issue_bound" && entry.detail === "#" + run.issueNumber;
+}
+
+export function canLookupIssue(run: FactoryRun, platform: FactoryIssuePlatform, expectedUrl: string) {
+  if (!run.issueNumber || run.issueUrl !== null || stage(run, "close_gate").confirmedMerge ||
+      (run.issuePlatform && run.issuePlatform !== platform) ||
+      (run.issueTrackerMode !== "auto" && run.issueTrackerMode !== platform)) return false;
+  if (run.requestedIssueNumber === undefined) {
+    if (!run.history.some(entry => legacyLookupFailure(run, entry))) return false;
+  } else if (run.issueNumber !== run.requestedIssueNumber) return false;
+  return run.history.every(entry => {
+    if (entry.event === "issue_lookup_failed") return entry.detail === expectedUrl;
+    if (entry.event === "issue_bound") return legacyLookupFailure(run, entry);
+    return entry.event !== "issue_created";
+  });
+}
+
 export function bindRunIssue(run: FactoryRun, binding: RunIssueBinding, nowIso: string): FactoryRun {
   const next = draft(run, nowIso);
+  if (!binding.created && (!binding.platform || binding.number !== run.issueNumber ||
+      !canLookupIssue(run, binding.platform, binding.expectedUrl) ||
+      (binding.url !== null && binding.url !== binding.expectedUrl))) {
+    throw new Error("关联 Issue 与原请求不一致，请人工核对");
+  }
   next.issuePlatform = binding.platform;
+  if (!binding.created && !binding.url) {
+    log(next, "issue_lookup_failed", binding.expectedUrl);
+    return next;
+  }
   next.issueNumber = binding.number;
   next.issueUrl = binding.url;
   if (binding.visibility !== undefined) next.issueRepoVisibility = binding.visibility;
@@ -375,6 +405,43 @@ function requireReviewEvidence(artifacts: { prUrl?: string | null; reviewUrl?: s
   }
 }
 
+export function reviewPullTarget(run: FactoryRun) {
+  const review = stage(run, "review");
+  const { prUrl, reviewUrl, commitSha } = review.artifacts;
+  if (review.status !== "passed" || !prUrl || !reviewUrl || prUrl !== run.prUrl || reviewUrl !== run.reviewUrl ||
+      !commitSha || !/^[a-f0-9]{40}$/.test(commitSha) || pullRequest(prUrl) !== prUrl ||
+      pullRequest(reviewUrl, true) !== prUrl) return;
+  const { origin, pathname } = new URL(prUrl);
+  const [, owner, name, kind, number] = pathname.split("/");
+  const platform = origin === "https://github.com" ? "github" : "gitea";
+  if (kind !== (platform === "github" ? "pull" : "pulls") || !/^[\w-]+$/.test(owner) ||
+      !/^[\w-][\w.-]*$/.test(name) || name.includes("..")) return;
+  const repo = owner + "/" + name;
+  const reviewId = reviewUrl.split("-").at(-1)!;
+  return { platform, origin, repo, number: Number(number), sha: commitSha, reviewId, reviewUrl } as const;
+}
+
+export function reviewTarget(run: FactoryRun): MergeTarget | undefined {
+  const pull = reviewPullTarget(run);
+  if (!pull) return;
+  const { platform, origin, repo } = pull;
+  if (run.requestedIssueNumber != null && run.issueNumber !== run.requestedIssueNumber) return;
+  const history = run.history.filter(entry => entry.event === "issue_created" ||
+    (entry.event === "issue_bound" && !legacyLookupFailure(run, entry)));
+  const failures = run.history.filter(entry => entry.event === "issue_lookup_failed");
+  let issue: MergeTarget["issue"] = null;
+  if (run.issueNumber !== null) {
+    const url = origin + "/" + repo + "/issues/" + run.issueNumber;
+    if (run.issuePlatform !== platform || run.issueUrl !== url || !history.length ||
+        failures.some(entry => entry.detail !== url) ||
+        history.some(entry => entry.detail !== "#" + run.issueNumber + " · " + url)) return;
+    issue = { platform, repo, number: run.issueNumber, url };
+  } else if (history.length || failures.length || run.issueUrl || (run.issuePlatform && run.issuePlatform !== platform)) return;
+  const frozen = stage(run, "close_gate").confirmedMerge;
+  if (frozen?.issue !== undefined && !isDeepStrictEqual(frozen.issue, issue)) return;
+  return { ...pull, issue };
+}
+
 export function applyStageResult(
   run: FactoryRun, stageId: FactoryStageId, verdict: StageVerdict, nowIso: string, issueConfirmation?: IssueConfirmRequest,
 ): FactoryRun {
@@ -444,6 +511,18 @@ export function applyStageResult(
   return finishStage(next, id, summary, issueConfirmation);
 }
 
+export function refreshClosingConfirmation(run: FactoryRun, target: MergeTarget, nowIso: string) {
+  runningStage(run, "closing");
+  if (!isDeepStrictEqual(target, reviewTarget(run))) throw new Error("收尾目标与评审证据不一致");
+  const next = draft(run, nowIso);
+  const closing = stage(next);
+  closing.status = "pending";
+  closing.startedAt = null;
+  mandatoryGate(next, "close_gate", "已重新核验仓库与 PR，请再次确认收尾目标");
+  next.pendingGate!.mergeTarget = structuredClone(target);
+  return next;
+}
+
 export function applyStageFailure(
   run: FactoryRun, stageId: FactoryStageId, errorMessage: string, nowIso: string,
 ): FactoryRun {
@@ -486,7 +565,9 @@ export function applyGateDecision(run: FactoryRun, input: FactoryResolveGateInpu
   const note = input.note?.trim() || (input.action === "approve" ? "" : gate.summary);
   if (input.action === "cancel") return cancel(next, note);
   log(next, gate.kind === "issue_confirm" ? "issue_" + input.action : input.action, note);
-  if (input.action === "approve" && note) next.history.at(-1)!.explicitNote = true;
+  if (input.action === "reject_rework" || (input.action === "approve" && note)) {
+    next.history.at(-1)!.explicitNote = !!input.note?.trim();
+  }
   if (gate.kind === "issue_confirm") {
     if (input.action !== "approve" && input.action !== "skip") {
       throw new Error("Only approve or skip can resolve issue confirmation");
@@ -525,6 +606,10 @@ export function applyGateDecision(run: FactoryRun, input: FactoryResolveGateInpu
         const review = stage(next, "review");
         if (review.status !== "passed") throw new Error("缺少本轮评审证据：评审尚未通过");
         requireReviewEvidence(review.artifacts, next.prUrl);
+        if (gate.mergeTarget?.issue !== undefined) {
+          if (!isDeepStrictEqual(gate.mergeTarget, reviewTarget(next))) throw new Error("收尾目标已变化，请人工核对");
+          record.confirmedMerge = structuredClone(gate.mergeTarget);
+        }
         if (next.reviewUrl !== null && next.reviewUrl !== review.artifacts.reviewUrl) {
           throw new Error("本轮评审证据与收尾记录不一致，请核对评审链接");
         }

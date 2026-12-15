@@ -776,3 +776,53 @@ test("history event labels map known lifecycle events and preserve unknown names
   assert.equal(historyEventLabel("workspace_archive_failed"), "归档工作区失败");
   assert.equal(historyEventLabel("custom_event"), "custom_event");
 });
+
+test("gate choices ignore fenced examples and preserve them around real choices", () => {
+  for (const fence of ["```", "~~~~", "````"]) {
+    const example = [fence + "text", "选项 A：例一", "选项 B：例二", "（A: fake; B: example）", fence].join("\n");
+    assert.deepEqual(extractGateChoices(example), { lead: example, choices: [], tail: "" });
+    const parsed = extractGateChoices(example + "\n选项 A：继续\n选项 B：停止\n" + example);
+    assert.deepEqual(parsed.choices.map(item => item.detail), ["继续", "停止"]);
+    assert.equal(parsed.lead, example);
+    assert.equal(parsed.tail, example);
+    assert.equal(extractGateChoices(example + "\n（A: yes; B: no）").choices[0]?.detail, "yes");
+  }
+  assert.deepEqual(extractGateChoices("````text\n```\n选项 A：示例\n选项 B：示例").choices, []);
+});
+
+test("fenced examples inside list and quote containers stay verbatim around real choices", () => {
+  for (const prefix of ["- ", "* ", "1. ", "> ", "> - ", "1. > ", "> > "]) {
+    const example = [prefix + "```text", "选项 A：示例", "选项 B：样本", "> （A: fake; B: example）",
+      prefix.replace(/[-*]|\d\./g, token => " ".repeat(token.length)) + "```"].join("\n");
+    assert.deepEqual(extractGateChoices(example).choices, []);
+    const parsed = extractGateChoices(example + "\n选项 A：继续\n选项 B：停止\n" + example);
+    assert.equal(parsed.lead, example);
+    assert.equal(parsed.tail, example);
+    assert.deepEqual(parsed.choices.map(choice => choice.detail), ["继续", "停止"]);
+  }
+});
+
+test("fence closing respects the opening container context", () => {
+  for (const [open, inner, close] of [
+    ["```", "> ```", "```"], ["```", "- ```", "```"], ["> ~~~", "> > ~~~", "> ~~~"],
+    ["- ```", "  > ```", "  ```"], ["> 1. ```", "> ```", ">    ```"],
+  ]) {
+    const example = [open + "text", inner, "选项 A：示例", "选项 B：样本", close].join("\n");
+    const result = extractGateChoices(example + "\n选项 A：继续\n选项 B：停止");
+    assert.deepEqual(result.choices.map(c => c.detail), ["继续", "停止"]);
+    assert.equal(result.lead, example);
+  }
+});
+
+test("gate choice fences preserve content indentation after matching each container", () => {
+  for (const marker of ["```", "~~~~"]) {
+    for (const [open, prefix] of [["", ""], ["> ", "> "], ["- ", "  "], ["> 1. ", ">    "]]) {
+      const example = [open + marker + "text", prefix + "    " + marker, prefix + "\t" + marker,
+        prefix + marker + " tail", prefix + marker.slice(1), "选项 A：示例", "选项 B：样本",
+        prefix + "   " + marker + marker[0] + "\t"].join("\n");
+      const result = extractGateChoices(example + "\n选项 A：继续\n选项 B：停止");
+      assert.deepEqual(result.choices.map(choice => choice.detail), ["继续", "停止"]);
+      assert.equal(result.lead, example.trimEnd());
+    }
+  }
+});

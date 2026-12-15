@@ -8,7 +8,7 @@ import { Pressable, View } from "react-native";
 import {
   FACTORY_LOCAL_CHECKS, FACTORY_GATE_POLICIES, FACTORY_GATE_POLICY_LABELS, FACTORY_ROLE_LABELS, FACTORY_TEMPLATES,
   FactorySettingsSchema, factoryControlRunRpc, factoryResolveGateRpc, factoryRespondPermissionRpc, factorySettings,
-  factoryStartRunRpc, type FactoryControlRunInput, type FactoryOverviewSnapshot, type FactoryResolveGateInput, type FactoryRun,
+  factoryStartRunRpc, mergeConfirmation, type FactoryControlRunInput, type FactoryOverviewSnapshot, type FactoryResolveGateInput, type FactoryRun,
   type FactoryProfileInfo, type FactorySettings, type FactoryStageId,
 } from "../../shared/factory";
 import { FactoryFlowchart } from "./flowchart";
@@ -295,6 +295,8 @@ export function FactoryGateCard({
   const target = gate.issueTarget;
   const retry = gate.kind === "manual_intervention";
   const close = gate.kind === "close";
+  const closeLabel = gate.mergeTarget?.issue === undefined ? "进入人工核对"
+    : gate.mergeTarget.platform === "gitea" ? "确认只读核验收尾" : "批准合并收尾";
   const tone = issue || retry || close || gate.kind === "release" ? "danger" : "warning";
   const parsed = extractGateChoices(gate.summary);
   const stageFindings = run.stages.find(stage => stage.id === gate.stageId)?.findings ?? [];
@@ -303,11 +305,12 @@ export function FactoryGateCard({
   if (allowed.has("approve")) {
     options.push({
       action: "approve", variant: "primary", icon: "CheckCircle2",
-      label: close ? "批准合并收尾" : issue ? target ? "确认创建 Issue 并继续" : "重新核对建单目标" :
+      label: close ? closeLabel : issue ? target ? "确认创建 Issue 并继续" : "重新核对建单目标" :
         retry ? "重试当前阶段" : gate.kind === "rework_escalation" ? "批准再返工一次" : "批准推进",
       progress: retry ? "正在重试…" : issue ? "正在建单…" : "正在批准…",
       success: retry ? "已开始重试" : issue ? "Issue 已创建" : "已批准推进",
-      confirm: retry ? retryWarning : close && cleanup ? "将合并变更，并在合并后清理工作树和分支。请确认无需保留这些内容。" : undefined,
+      confirm: retry ? retryWarning : close ? mergeConfirmation(gate.mergeTarget) +
+        (cleanup ? "\n收尾完成后将清理工作树和分支。请确认无需保留这些内容。" : "") : undefined,
     });
   }
   if (allowed.has("skip")) {
@@ -346,6 +349,7 @@ export function FactoryGateCard({
     {workspaceArchived && (
       <FactoryText theme={theme} tone="warning">原工作区已归档，无法继续执行或重试，仅可查看记录或终止流水线。</FactoryText>
     )}
+    {close && <FactoryText theme={theme} selectable>{mergeConfirmation(gate.mergeTarget)}</FactoryText>}
     {issue && target ? <>
       <FactoryText theme={theme} selectable>
         {target.issuePlatform === "github" ? "GitHub" : "Gitea"} · {target.host}/{target.slug}

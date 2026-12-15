@@ -1,3 +1,4 @@
+import { closesFence, fenceContent, openingFence } from "../../shared/markdown-fence";
 import { execCommand } from "@getpaseo/plugin/server";
 import type {
   FactoryIssuePlatform,
@@ -14,6 +15,7 @@ export type IssueCommandRunner = (
 ) => Promise<{ stdout: string; stderr: string }>;
 
 export type ParsedGitRemote = {
+  protocol?: "http:" | "https:";
   host: string;
   owner: string;
   repo: string;
@@ -39,6 +41,7 @@ export function parseGitRemote(remoteUrl: string): ParsedGitRemote | null {
   const trimmed = remoteUrl.trim();
   if (!trimmed) return null;
   let host = "";
+  let protocol: ParsedGitRemote["protocol"];
   let path = "";
   const scp = /^(?:[^@/\s]+@)?([^:/\s]+):(.+)$/.exec(trimmed);
   if (scp && !trimmed.includes("://")) {
@@ -47,7 +50,8 @@ export function parseGitRemote(remoteUrl: string): ParsedGitRemote | null {
   } else {
     try {
       const parsed = new URL(trimmed);
-      host = parsed.hostname;
+      if (parsed.protocol === "http:") protocol = "http:";
+      host = /^https?:$/.test(parsed.protocol) ? parsed.host : parsed.hostname;
       path = parsed.pathname;
     } catch {
       return null;
@@ -59,7 +63,7 @@ export function parseGitRemote(remoteUrl: string): ParsedGitRemote | null {
   const repo = parts[parts.length - 1];
   const owner = parts.slice(0, -1).join("/");
   const platform: FactoryIssuePlatform = host.toLowerCase() === "github.com" ? "github" : "gitea";
-  return { host, owner, repo, slug: `${owner}/${repo}`, platform };
+  return { ...(protocol ? { protocol } : {}), host, owner, repo, slug: `${owner}/${repo}`, platform };
 }
 
 export type IssueDraftInput = {
@@ -72,8 +76,94 @@ const LOCAL_PATH_PATTERN = /(?:\/(?:Users|Volumes|home)\/[^\s"'`<>)\]]+|[A-Za-z]
 const PRIVATE_IP_PATTERN = /\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})\b/g;
 const ATTRIBUTION_LINE_PATTERN = /^\s*(?:Created by Paseo Software Factory\b.*|Co-Authored-By:\s*.*|Generated (?:by|with)\s+(?:AI|Claude|Codex|Gemini|Antigravity|Paseo)\b.*)$/gim;
 
+const CREDENTIAL_HEADER = /\b_*((?:set-)?cookie|(?:proxy-)?authorization|(?:x-)?(?:api-key|auth-token|access-token|csrf-token|session-token)|private-token|x-amz-security-token)["'`*_~ \t]*[:：][ \t]*/i;
+
+function checkInlineCredential(text: string) {
+  if (/[<>]|&(?:#\d+|#x[\da-f]+|\w+);/i.test(text) || !hasCredentialValue(text)) {
+    throw new Error("无法确认认证信息边界，已停止建单，请人工核对草稿");
+  }
+  const stack: string[] = [];
+  for (const match of text.matchAll(/`+|\*+|_+|~+/g)) {
+    const marker = match[0];
+    const index = match.index;
+    if (marker[0] === "_" && /\w/.test(text[index - 1] ?? "") && /\w/.test(text[index + marker.length] ?? "")) continue;
+    if (stack.at(-1) === marker) stack.pop();
+    else stack.push(marker);
+  }
+  if (stack.length) throw new Error("认证字段的行内修饰未闭合，已停止建单，请人工核对草稿");
+}
+
+function hasCredentialValue(text: string) {
+  const plain = text.replace(/[`*_~"']/g, "").trim();
+  return /[\p{L}\p{N}]/u.test(plain) &&
+    !/^[^\p{L}\p{N}]*(?:Basic|Bearer|Token|Digest|Negotiate|Cookie|Set-Cookie|NTLM|OAuth|ApiKey)[^\p{L}\p{N}]*$/iu.test(plain);
+}
+
+function redactHeaders(text: string) {
+  const lines = text.replace(/\r\n?/g, "\n")
+    .replace(/("[\w-]+")[ \t]*\n[ \t]*:/g, (match, key) => CREDENTIAL_HEADER.test(key + ":") ? key + ":" : match)
+    .split("\n");
+  const result: string[] = [];
+  const unquote = (line: string) => line.replace(/^\s*(?:>\s*)*/, "").trim();
+  const hardBreak = /\\[ \t]*$| {2}$/;
+  const uncertain = () => { throw new Error("无法确认认证信息边界，已停止建单，请人工核对草稿"); };
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const header = CREDENTIAL_HEADER.exec(line);
+    if (!header) {
+      if (/\[REDACTED HEADER\]\s*$/.test(line) && /^(?:Basic|Bearer|Token|Digest|Negotiate|Cookie)\b|^(?:`{3,}|~{3,})/i
+        .test(unquote(lines[i + 1] ?? ""))) uncertain();
+      result.push(line);
+      continue;
+    }
+    if (hardBreak.test(line)) uncertain();
+    const before = line.slice(0, header.index);
+    const prefix = before.replace(/["'`*_~]+$/, "");
+    result.push(prefix + "[REDACTED HEADER]");
+    let value = line.slice(header.index + header[0].length).trim();
+    const opening = before.slice(prefix.length).replace(/["']/g, "") + (header[0].match(/^_+/)?.[0] ?? "");
+    const closing = [...opening].reverse().join("");
+    const key = header[0].trimEnd().slice(0, -1).trimEnd();
+    if (closing && !key.endsWith(closing)) {
+      if (value.startsWith(closing)) value = value.slice(closing.length).trim();
+      else if (value.endsWith(closing)) value = value.slice(0, -closing.length).trim();
+      else uncertain();
+    }
+    if (!value) value = lines[++i] ?? "";
+    if (!value || CREDENTIAL_HEADER.test(value)) uncertain();
+    const fence = openingFence(value);
+    if (fence) {
+      let complete = false;
+      while (++i < lines.length && !closesFence(lines[i], fence)) {
+        const content = fenceContent(lines[i], fence);
+        if (content === undefined) return uncertain();
+        complete ||= hasCredentialValue(content);
+      }
+      if (i === lines.length || !complete) uncertain();
+      continue;
+    }
+    if (hardBreak.test(value)) uncertain();
+    value = unquote(value);
+    if (/^(?:`{3,}|~{3,})/.test(value)) uncertain();
+    if (value !== "[REDACTED]" && (/^(?:\{|\[|[|>])/.test(value) ||
+        /^"(?:[^"\\]|\\.)*$/.test(value) || /^'(?:[^'\\]|\\.)*$/.test(value))) uncertain();
+    checkInlineCredential(value);
+    while (i + 1 < lines.length) {
+      const next = lines[i + 1].replace(/^(?:[ \t]*> ?)+/, "");
+      if (!next.trim() || CREDENTIAL_HEADER.test(next) || /^\s*(?:[}\]]|#{1,6} |`{3}|~{3})/.test(next)) break;
+      if (/^\s*"[^"]+"\s*:/.test(next)) break;
+      if (!/^[ \t]/.test(next) && !(/cookie/i.test(header[1]) && /^;?\s*[-\w.]+\s*=/.test(next))) break;
+      if (hardBreak.test(next)) uncertain();
+      checkInlineCredential(next);
+      i++;
+    }
+  }
+  return result.join("\n");
+}
+
 export function sanitizePublicIssueText(text: string): string {
-  return redactSecrets(text)
+  return redactSecrets(redactHeaders(text))
+    .replace(/\[REDACTED\]\]+/g, "[REDACTED]")
     .replace(ATTRIBUTION_LINE_PATTERN, "")
     .replace(LOCAL_PATH_PATTERN, "[local-path]")
     .replace(PRIVATE_IP_PATTERN, "[private-ip]")
@@ -193,6 +283,22 @@ function parseIssueUrlAndNumber(output: string): { number: number; url: string |
   return null;
 }
 
+function issueOrigin(target: ParsedGitRemote) {
+  return (target.protocol ?? "https:") + "//" + target.host;
+}
+
+export function requestedIssueUrl(target: ParsedGitRemote, number: number) {
+  if (!Number.isSafeInteger(number) || number <= 0 || target.slug !== target.owner + "/" + target.repo ||
+      !/^[\w-]+\/[\w-][\w.-]*$/.test(target.slug) || target.slug.includes("..")) return;
+  const origin = issueOrigin(target);
+  try {
+    if (new URL(origin).origin !== origin || (target.platform === "github") !== (origin === "https://github.com")) return;
+    return origin + "/" + target.slug + "/issues/" + number;
+  } catch {
+    return;
+  }
+}
+
 async function detectVisibility(
   cwd: string,
   remote: ParsedGitRemote,
@@ -213,7 +319,7 @@ async function detectVisibility(
       }
       return "unknown";
     }
-    const { stdout } = await runCommand("gt", ["api", `repos/${remote.slug}`], cwd);
+    const { stdout } = await runCommand("gt", ["api", "repos/" + remote.slug, "--host", issueOrigin(remote), "--no-input"], cwd);
     const parsed = JSON.parse(stdout) as Record<string, unknown>;
     if (parsed.private === true) return "private";
     if (parsed.private === false) return "public";
@@ -249,26 +355,24 @@ export async function resolveExistingIssue(
   issueNumber: number,
   runCommand: IssueCommandRunner = defaultRunner,
 ): Promise<CreatedIssue> {
+  const result = { platform: target.platform, number: issueNumber, visibility: target.visibility, url: null };
+  const expected = requestedIssueUrl(target, issueNumber);
+  if (!expected) return result;
   try {
-    if (target.platform === "github") {
-      const { stdout } = await runCommand(
-        "gh", ["issue", "view", String(issueNumber), "--json", "number,url"], cwd,
-      );
-      const parsed = parseIssueUrlAndNumber(stdout);
-      if (parsed) {
-        return { platform: target.platform, number: parsed.number, url: parsed.url, visibility: target.visibility };
-      }
-    } else {
-      const { stdout } = await runCommand("gt", ["api", `repos/${target.slug}/issues/${issueNumber}`], cwd);
-      const parsed = parseIssueUrlAndNumber(stdout);
-      if (parsed) {
-        return { platform: target.platform, number: parsed.number, url: parsed.url, visibility: target.visibility };
-      }
+    const github = target.platform === "github";
+    const { stdout } = github
+      ? await runCommand("gh", ["issue", "view", String(issueNumber), "--repo", "github.com/" + target.slug,
+        "--json", "number,url"], cwd)
+      : await runCommand("gt", ["api", "repos/" + target.slug + "/issues/" + issueNumber,
+        "--host", issueOrigin(target), "--no-input"], cwd);
+    const issue = JSON.parse(stdout);
+    if (issue.number === issueNumber && (github ? issue.url : issue.html_url) === expected) {
+      return { ...result, url: expected };
     }
   } catch {
-    return { platform: target.platform, number: issueNumber, url: null, visibility: target.visibility };
+    return result;
   }
-  return { platform: target.platform, number: issueNumber, url: null, visibility: target.visibility };
+  return result;
 }
 
 export async function createRemoteIssue(
@@ -278,6 +382,9 @@ export async function createRemoteIssue(
   body: string,
   runCommand: IssueCommandRunner = defaultRunner,
 ): Promise<CreatedIssue> {
+  if (!title.trim() || !body.trim() || title !== sanitizePublicIssueText(title) || body !== sanitizePublicIssueText(body)) {
+    throw new Error("建单内容需重新脱敏并确认");
+  }
   const command = target.platform === "github" ? "gh" : "gt";
   const args = target.platform === "github"
     ? ["issue", "create", "--title", title, "--body", body]

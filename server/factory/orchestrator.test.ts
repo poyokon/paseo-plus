@@ -52,8 +52,9 @@ const proceed = verdict("proceed");
 const pass = verdict("pass", { verificationCommands: ["npm test"] });
 const ready = verdict("ready", { prTitle: "test PR" });
 const rework = verdict("rework", { findings: ["回归用例失败"] });
-const prUrl = "https://example.com/org/repo/pull/7";
-const approved = verdict("approved", { prUrl, reviewUrl: prUrl + "#pullrequestreview-8" });
+const prUrl = "https://github.com/example/demo/pull/7";
+const reviewedSha = "a".repeat(40);
+const approved = verdict("approved", { prUrl, reviewUrl: prUrl + "#pullrequestreview-8", commitSha: reviewedSha });
 
 async function temporary(t: TestContext, cleanup?: () => Promise<void>) {
   const dir = await mkdtemp(join(tmpdir(), "factory-"));
@@ -178,7 +179,37 @@ async function fixture(t: TestContext, replies: Reply[], transformTimeline?: Tim
   const outcomes = ["sent", "suppressed", "deduplicated", "rate_limited"];
   const store = new FactoryStore(path);
   const waits: number[] = [];
+  const origin = { host: "https://github.com", repo: "", push: "", issue: "", issueReads: 0, issueReply: undefined as string | Error | undefined };
+  const merge = {
+    reads: 0, reply: () => JSON.stringify({ url: prUrl, number: 7, state: "MERGED", headRefOid: reviewedSha }),
+  };
   const options = {
+    async execCommand(cmd: string, args: string[]) {
+      const repo = (args.includes("--push") && origin.push) || origin.repo;
+      if (cmd === "git" && repo) return { stdout: origin.host + "/" + repo + ".git", stderr: "" };
+      if (cmd === "gt" && args[0] === "api" && args[1] === "repos/example/demo/pulls/7") {
+        assert.deepEqual(args, ["api", "repos/example/demo/pulls/7", "--host", origin.host, "--no-input"]);
+        merge.reads++;
+        return { stdout: merge.reply(), stderr: "" };
+      }
+      if (cmd === "gt" && args[1] === "repos/example/demo/issues/12") {
+        origin.issueReads++;
+        assert.deepEqual(args, ["api", "repos/example/demo/issues/12", "--host", origin.host, "--no-input"]);
+        return { stdout: String(origin.issueReply), stderr: "" };
+      }
+      if (cmd === "gh" && args[0] === "issue" && args[1] === "view") {
+        origin.issueReads++;
+        if (origin.issueReply instanceof Error) throw origin.issueReply;
+        return { stdout: origin.issueReply ?? JSON.stringify({ number: Number(args[2]),
+          url: "https://github.com/" + (origin.issue || origin.repo) + "/issues/" + args[2] }), stderr: "" };
+      }
+      if (cmd === "gh" && args[0] === "pr" && args[1] === "view") {
+        assert.deepEqual(args.slice(2, 5), ["7", "--repo", "github.com/example/demo"]);
+        merge.reads++;
+        return { stdout: merge.reply(), stderr: "" };
+      }
+      throw new Error("Unexpected command");
+    },
     wait: async (ms: number) => { waits.push(ms); await delay?.(); },
     store, settings: async () => settings,
     notifications: {
@@ -202,7 +233,7 @@ async function fixture(t: TestContext, replies: Reply[], transformTimeline?: Tim
   const latest = () => snapshots.at(-1)?.runs[0];
   const waitFor = (check: (run: FactoryRun) => boolean) => waitUntil(() => snapshots.at(-1)?.runs.find(check));
   const gate = (kind: string) => waitFor(run => run.pendingGate?.kind === kind);
-  return { ...api, waits, engine, settings, path, store, openEngine, snapshots, abort, notices, latest, waitFor, gate };
+  return { ...api, origin, merge, waits, engine, settings, path, store, openEngine, snapshots, abort, notices, latest, waitFor, gate };
 }
 
 test("profile keywords, overrides, deleted profiles and private config", async t => {
@@ -234,6 +265,8 @@ test("full delivery reuses developer and supervisor, gates dispatch, closing res
     verdict("proceed", { acceptanceCriteria: ["按标题筛选"] }), verdict("proceed", { designNotes: "复用索引" }),
     verdict("proceed", { changedFiles: ["search.ts"] }), rework, proceed, pass, ready, approved, proceed,
   ]);
+  f.origin.repo = "example/demo";
+  f.settings.createIssueByDefault = false;
   const { engine, paseo, calls, created } = f;
   const { id: runId } = await engine.startRun({ ...input, title: "长".repeat(80) }, paseo);
   const release = await f.gate("release");
@@ -261,6 +294,7 @@ test("full delivery reuses developer and supervisor, gates dispatch, closing res
   await engine.resolveGate({ runId, gateId: close.pendingGate!.id, action: "approve", cleanupWorktree: false }, paseo);
   const completed = await f.waitFor(run => run.status === "completed");
   assert.equal(completed.cleanupWorktreeOnClose, false);
+  assert.equal(f.merge.reads, 1);
   assert.equal(calls[8].agentId, calls[0].agentId);
   assert.match(calls[8].prompt, /cleanupWorktreeOnClose=false/);
   assert.ok(calls[8].prompt.includes(prUrl));
@@ -543,7 +577,12 @@ async function connect(provider: ProviderRegistration, pluginTimeline = true) {
 }
 
 test("direct provider handshake, prompt, replay, native approval and dashboard resolution", async t => {
-  const f = await fixture(t, [proceed, proceed, pass, ready, approved, proceed]);
+  const url = "https://github.com/example/demo/pull/7";
+  const sha = "a".repeat(40);
+  const reviewed = verdict("approved", { prUrl: url, reviewUrl: url + "#pullrequestreview-8", commitSha: sha });
+  const f = await fixture(t, [proceed, proceed, pass, ready, reviewed, proceed]);
+  f.origin.repo = "example/demo";
+  f.settings.createIssueByDefault = false;
   const provider = createFactoryProvider(f.engine);
   t.after(() => provider.close());
   provider.remember({ agentId: "parent", workspaceId: "w", cwd: "repo", paseo: f.paseo });
@@ -599,6 +638,10 @@ test("direct provider handshake, prompt, replay, native approval and dashboard r
   });
   const close = await f.gate("close");
   assert.equal(last("session.permission_resolved")?.permissionId, permissionId);
+  const request = last("session.permission")!.request;
+  for (const part of ["github.com/example/demo", "PR #7", sha, "评审 ID 8"]) assert.ok(request.description?.includes(part));
+  assert.deepEqual(close.pendingGate?.mergeTarget, { repo: "example/demo", number: 7, sha, reviewId: "8",
+    platform: "github", origin: "https://github.com", reviewUrl: url + "#pullrequestreview-8", issue: null });
   assert.ok(f.calls[4].prompt.includes("补充边界情况"));
   await send({ type: "session.permission", sessionId: "restored", permissionId, response: { behavior: "allow" } });
   assert.equal(f.latest()?.pendingGate?.id, close.pendingGate?.id);
@@ -1524,7 +1567,7 @@ test("history excludes echoed approvals and keeps recent human context within it
   run.acceptanceCriteria = ["重要验收"];
   const event = (event: string, detail: string) => ({ ...run.history[0], event, detail });
   run.history.push(event("waiting_gate", "失败：系统错误"), event("approve", "系统错误"),
-    event("reject_rework", "请保留原因"), event("supplement", "额外要求"));
+    { ...event("reject_rework", "请保留原因"), explicitNote: true }, event("supplement", "额外要求"));
   const prompt = stagePrompt(run, "message", "plan");
   assert.doesNotMatch(prompt, /系统错误/);
   assert.match(prompt, /Plan 模式，需人工授权/);
@@ -2093,8 +2136,15 @@ test("plan prefixes cannot hide a foreign round or turn a quoted prompt into a f
   }
 });
 
+async function closingFixture(t: TestContext, review = approved, result: Reply = proceed) {
+  const f = await fixture(t, [proceed, proceed, pass, ready, review, result]);
+  f.origin.repo = "example/demo";
+  f.settings.createIssueByDefault = false;
+  return f;
+}
+
 test("closing persists completed state before orchestrator archives a worktree and forbids self-archiving in prompt", async t => {
-  const f = await fixture(t, [proceed, proceed, pass, ready, approved, proceed]);
+  const f = await closingFixture(t);
   let persistedStatusDuringArchive: string | undefined;
   const archivedWorkspaces: string[] = [];
   const baseRef = f.paseo.workspaces.ref;
@@ -2120,6 +2170,7 @@ test("closing persists completed state before orchestrator archives a worktree a
   await f.engine.resolveGate({ runId, gateId: close.pendingGate!.id, action: "approve", cleanupWorktree: true }, f.paseo);
   const finalRun = await f.waitFor(run => run.status === "completed" && run.history.some(e => e.event === "workspace_archived"));
   assert.equal(persistedStatusDuringArchive, "completed");
+  assert.equal(f.merge.reads, 2);
   assert.deepEqual(archivedWorkspaces, ["w"]);
   assert.match(f.calls[5].prompt, /cleanupWorktreeOnClose=true/);
   assert.match(f.calls[5].prompt, /严禁在当前会话中删除、清理或归档/);
@@ -2129,7 +2180,7 @@ test("closing persists completed state before orchestrator archives a worktree a
 });
 
 test("delete-runs cannot be undone by an archive note queued during the save", async t => {
-  const f = await fixture(t, [proceed, proceed, pass, ready, approved, proceed]);
+  const f = await closingFixture(t);
   const finishArchive = deferred();
   const baseRef = f.paseo.workspaces.ref;
   let archiving = false;
@@ -2164,8 +2215,8 @@ test("delete-runs cannot be undone by an archive note queued during the save", a
 });
 
 test("closing skips archive when cleanup is disabled, workspace is not a worktree, or a foreign agent is busy", async t => {
-  for (const scenario of ["disabled", "local_checkout", "busy_foreign"] as const) {
-    const f = await fixture(t, [proceed, proceed, pass, ready, approved, proceed]);
+  for (const scenario of ["disabled", "local_checkout", "busy_foreign", "busy_during_read"] as const) {
+    const f = await closingFixture(t);
     const archivedWorkspaces: string[] = [];
     const baseRef = f.paseo.workspaces.ref;
     f.paseo.workspaces.ref = (workspaceId: string) => {
@@ -2184,6 +2235,12 @@ test("closing skips archive when cleanup is disabled, workspace is not a worktre
     };
     if (scenario === "busy_foreign") {
       f.directoryAgents.push({ workspaceId: "w", labels: {}, status: "running" });
+    } else if (scenario === "busy_during_read") {
+      const reply = f.merge.reply;
+      f.merge.reply = () => {
+        if (f.merge.reads === 2) f.directoryAgents.push({ workspaceId: "w", labels: {}, status: "running" });
+        return reply();
+      };
     }
     const { id: runId } = await f.engine.startRun({ ...input, templateId: "quick-fix" }, f.paseo);
     const release = await f.gate("release");
@@ -2205,7 +2262,7 @@ test("closing skips archive when cleanup is disabled, workspace is not a worktre
 
 test("workspace archive errors after closing keep the run completed and log failure in history", async t => {
   for (const mode of ["error-result", "throw"] as const) {
-    const f = await fixture(t, [proceed, proceed, pass, ready, approved, proceed]);
+    const f = await closingFixture(t);
     const baseRef = f.paseo.workspaces.ref;
     f.paseo.workspaces.ref = (workspaceId: string) => {
       const handle = baseRef(workspaceId);
@@ -2231,5 +2288,472 @@ test("workspace archive errors after closing keep the run completed and log fail
     assert.equal(done.pendingGate, null);
     assert.match(done.history.at(-1)?.detail ?? "", mode === "throw" ? /worktree locked/ : /uncommitted files/);
     assert.equal((await f.store.load())[0]?.status, "completed");
+  }
+});
+
+test("live and recovered rework authorization only includes explicit user feedback", async t => {
+  for (const note of [undefined, "请补测试"]) {
+    const pending = deferred();
+    const f = await fixture(t, [proceed, proceed, proceed, pass,
+      verdict("ready", { summary: "worker suggested publication", prTitle: "test PR" }), pending.promise]);
+    const run = await f.engine.startRun({ ...input, reviewLocalChecks: true, reviewStageActions: true }, f.paseo);
+    const gate = (await f.gate("release")).pendingGate!;
+    assert.match(gate.summary, /worker suggested/);
+    await f.engine.supplement(run.id, "只改当前项目");
+    await f.engine.resolveGate({ runId: run.id, gateId: gate.id, action: "reject_rework", note }, f.paseo);
+    const current = await f.waitFor(item => item.currentStageId === "rework" && !!item.activeAgentId);
+    const id = current.activeAgentId!;
+    const expected = [input.requirement, "只改当前项目", note].filter(Boolean).join("\n");
+    assert.equal(localChecksFor(id)?.requirement, expected);
+    assert.equal((await f.engine.resolveWorkerContext(id, run.id))?.requirement, expected);
+    await f.engine.controlRun({ runId: run.id, action: "cancel" }, f.paseo);
+    pending.resolve(proceed);
+  }
+});
+
+test("approved merge evidence is identical on live dispatch and after restart", async t => {
+  const url = "https://github.com/example/demo/pull/7";
+  const sha = "a".repeat(40);
+  const reviewed = verdict("approved", { prUrl: url, reviewUrl: url + "#pullrequestreview-8", commitSha: sha });
+  const f = await fixture(t, [proceed, proceed, proceed, pass, ready, reviewed, deferred().promise]);
+  f.origin.repo = "example/demo";
+  const { id: runId } = await f.engine.startRun({ ...input, createIssue: false, reviewLocalChecks: true, reviewStageActions: true }, f.paseo);
+  for (const kind of ["release", "close"]) {
+    const gate = (await f.gate(kind)).pendingGate!;
+    await f.engine.resolveGate({ runId, gateId: gate.id, action: "approve" }, f.paseo);
+  }
+  const { agentId } = await waitUntil(() => f.calls[6]);
+  const expected = { repo: "example/demo", number: 7, sha, reviewId: "8",
+    platform: "github", origin: "https://github.com", reviewUrl: url + "#pullrequestreview-8", issue: null };
+  assert.deepEqual(localChecksFor(agentId)?.approvedMerge, expected);
+  assert.deepEqual((await f.engine.resolveWorkerContext(agentId, runId))?.approvedMerge, expected);
+  await f.engine.close();
+  const restarted = f.openEngine();
+  await restarted.controlRun({ runId, action: "resume" }, f.paseo);
+  assert.deepEqual((await restarted.resolveWorkerContext(agentId, runId))?.approvedMerge, expected);
+  f.origin.repo = "example/other";
+  assert.equal((await restarted.resolveWorkerContext(agentId, runId))?.approvedMerge, undefined);
+  await restarted.controlRun({ runId, action: "cancel" }, f.paseo);
+});
+
+test("legacy rework feedback survives reload and retry without granting authority from summaries", async t => {
+  for (const scenario of ["explicit", "fallback", "unknown"]) {
+    const f = await fixture(t, [deferred().promise]);
+    await f.engine.close();
+    const run = createFactoryRun({ ...input, id: "legacy", cwd: "repo", projectName: "proj", workspaceName: "test",
+      reviewLocalChecks: true, reviewStageActions: true }, "now");
+    const summary = "worker suggested publication";
+    const limit = "禁止安装依赖";
+    run.status = "paused";
+    run.currentStageId = "rework";
+    run.currentRole = "developer";
+    const event = (event: string, detail: string) => ({ ...run.history[0], event, detail, stageId: "release_gate" as const });
+    if (scenario !== "unknown") run.history.push(event("waiting_gate", "确认发布：" + summary));
+    run.history.push(event("reject_rework", scenario === "fallback" ? summary : limit));
+    await writeFile(f.path, JSON.stringify([run]));
+    const engine = f.openEngine();
+    await engine.controlRun({ runId: run.id, action: "retry_stage" }, f.paseo);
+    const { agentId, prompt } = await waitUntil(() => f.calls[0]);
+    const expected = scenario === "unknown" ? undefined : scenario === "explicit" ? input.requirement + "\n" + limit : input.requirement;
+    assert.equal(localChecksFor(agentId)?.requirement, expected);
+    assert.equal((await engine.resolveWorkerContext(agentId, run.id))?.requirement, expected);
+    if (scenario === "unknown") assert.match(prompt, /暂停自动授权/);
+    if (scenario === "explicit") assert.match(prompt, /禁止安装依赖/);
+    await engine.controlRun({ runId: run.id, action: "cancel" }, f.paseo);
+  }
+});
+
+test("re-sanitize frozen drafts and public additions after reload and require a new confirmation", async t => {
+  const engines: InstanceType<typeof FactoryOrchestrator>[] = [];
+  const path = await temporary(t, async () => {
+    for (const engine of engines) await engine.close();
+  });
+  const api = fakePaseo([proceed, deferred().promise]);
+  const sent: string[][] = [];
+  const open = () => {
+    const engine = new FactoryOrchestrator({
+      store: new FactoryStore(path), settings: async () => FactorySettingsSchema.parse({}),
+      notifications: { send: async () => ({ status: "sent" }) } as unknown as PluginNotifications,
+      execCommand: async (cmd, args) => {
+        if (cmd === "git") return { stdout: "https://github.com/org/app", stderr: "" };
+        if (args[1] === "create") {
+          sent.push(args);
+          return { stdout: "https://github.com/org/app/issues/15", stderr: "" };
+        }
+        return { stdout: '{"isPrivate":false}', stderr: "" };
+      },
+    });
+    engines.push(engine);
+    return engine;
+  };
+  const engine = open();
+  let latest: FactoryRun | undefined;
+  await engine.subscribe(undefined, async snapshot => { latest = snapshot.runs[0]; }, new AbortController().signal, api.paseo);
+  const { id: runId } = await engine.startRun(input, api.paseo);
+  const original = await waitUntil(() => latest?.pendingGate ? latest : undefined);
+  await engine.close();
+  const title = "Report Cookie: sid=OLD_ONLY";
+  const body = "Report\nAuthorization: Basic DRAFT_ONLY\n\nKeep this";
+  const gate = original.pendingGate!;
+  await writeFile(path, JSON.stringify([{ ...original, issueDraftTitle: title, issueDraftBody: body,
+    pendingGate: { ...gate, issueTarget: { ...gate.issueTarget, title, body } } }]));
+  const restarted = open();
+  const confirm = (gateId: string, publicNote?: string) => restarted.resolveGate({ runId, gateId, action: "approve", publicNote }, api.paseo);
+  const preview = async () => (await restarted.snapshot(undefined, api.paseo)).runs[0].pendingGate!;
+  await assert.rejects(confirm(gate.id), /重新确认/);
+  const refreshed = await preview();
+  assert.notEqual(refreshed.id, gate.id);
+  assert.doesNotMatch(JSON.stringify(refreshed), /OLD_ONLY|DRAFT_ONLY/);
+  await assert.rejects(confirm(gate.id), /失效/);
+  await assert.rejects(confirm(refreshed.id, "**Cookie**: sid=NOTE_ONLY"), /重新确认/);
+  const last = await preview();
+  assert.doesNotMatch(JSON.stringify(last), /NOTE_ONLY/);
+  assert.equal(sent.length, 0);
+  await confirm(last.id);
+  await waitUntil(() => api.calls[1]);
+  await restarted.controlRun({ runId, action: "cancel" }, api.paseo);
+  assert.equal(sent.length, 1);
+  assert.doesNotMatch(JSON.stringify(sent), /OLD_ONLY|DRAFT_ONLY|NOTE_ONLY/);
+  assert.match(sent[0].join(" "), /Keep this/);
+});
+
+test("closing never promotes an unverified review repository or a changed origin", async t => {
+  for (const scenario of ["foreign", "issue", "push", "changed", "missing", "failed", "empty", "no-url", "wrong-number"]) {
+    const url = "https://github.com/example/demo/pull/7";
+    const reviewed = verdict("approved", { prUrl: url, reviewUrl: url + "#pullrequestreview-8",
+      commitSha: scenario === "missing" ? undefined : "a".repeat(40) });
+    const f = await fixture(t, [proceed, proceed, proceed, pass, ready, reviewed, deferred().promise]);
+    f.origin.repo = scenario === "foreign" ? "example/current" : "example/demo";
+    if (scenario === "issue") f.origin.issue = "example/current";
+    if (scenario === "failed") f.origin.issueReply = new Error("offline");
+    if (scenario === "empty") f.origin.issueReply = "";
+    if (scenario === "no-url") f.origin.issueReply = JSON.stringify({ number: 12, url: null });
+    if (scenario === "wrong-number") f.origin.issueReply = JSON.stringify({ number: 13, url: "https://github.com/example/demo/issues/12" });
+    if (scenario === "push") f.origin.push = "example/current";
+    const { id: runId } = await f.engine.startRun({ ...input, issueNumber: 12, issueTrackerMode: "github",
+      reviewLocalChecks: true, reviewStageActions: true }, f.paseo);
+    const release = await f.gate("release");
+    assert.equal(release.prUrl, null);
+    assert.equal(release.issueNumber, 12);
+    assert.equal(release.issueUrl, f.origin.issue || f.origin.issueReply !== undefined
+      ? null : "https://github.com/" + f.origin.repo + "/issues/12");
+    await f.engine.resolveGate({ runId, gateId: release.pendingGate!.id, action: "approve" }, f.paseo);
+    const gate = (await f.gate("close")).pendingGate!;
+    const approve = () => f.engine.resolveGate({ runId, gateId: gate.id, action: "approve" }, f.paseo);
+    if (scenario === "changed") {
+      assert.equal(gate.mergeTarget?.repo, "example/demo");
+      f.origin.repo = "example/current";
+      await assert.rejects(approve(), /仓库已变化/);
+      assert.equal(f.calls.length, 6);
+      continue;
+    }
+    assert.equal(gate.mergeTarget, undefined);
+    await approve();
+    const paused = await f.gate("manual_intervention");
+    assert.equal(paused.currentStageId, "closing");
+    assert.equal(paused.stages.find(stage => stage.id === "close_gate")?.confirmedMerge, undefined);
+    assert.equal(f.calls.length, 6);
+    await f.engine.close();
+    const restarted = f.openEngine();
+    const retry = await restarted.controlRun({ runId, action: "retry_stage" }, f.paseo);
+    assert.equal(retry.pendingGate?.kind, "manual_intervention");
+    assert.equal(f.calls.length, 6);
+    await restarted.controlRun({ runId, action: "cancel" }, f.paseo);
+  }
+});
+
+function trackArchives(f: Awaited<ReturnType<typeof closingFixture>>) {
+  let archives = 0;
+  const baseRef = f.paseo.workspaces.ref;
+  f.paseo.workspaces.ref = (workspaceId: string) => {
+    const handle = baseRef(workspaceId);
+    return {
+      ...handle,
+      refresh: async () => ({ ...(await handle.refresh())!, workspaceKind: "worktree" as const }),
+      archive: async () => {
+        archives++;
+        return { requestId: "req", workspaceId, archivedAt: "now", error: null };
+      },
+    };
+  };
+  return () => archives;
+}
+
+test("closing proceed requires independent merge evidence before completion and again before archive", async t => {
+  for (const scenario of ["open", "closed", "missing", "no-head", "different-head", "wrong-url", "wrong-number",
+    "malformed", "offline", "origin", "archive-drift", "archive-offline", "disabled"]) {
+    const missing = verdict("approved", { prUrl, reviewUrl: prUrl + "#pullrequestreview-8" });
+    const finish = deferred();
+    const f = await closingFixture(t, scenario === "missing" ? missing : approved, finish.promise);
+    const archives = trackArchives(f);
+    f.merge.reply = () => {
+      if (scenario === "offline" || (scenario === "archive-offline" && f.merge.reads === 2)) throw new Error("offline");
+      if (scenario === "malformed") return "invalid";
+      const drift = scenario === "archive-drift" && f.merge.reads === 2;
+      return JSON.stringify({
+        url: scenario === "wrong-url" ? "https://github.com/example/other/pull/7" : prUrl,
+        number: scenario === "wrong-number" ? 8 : 7,
+        state: scenario === "closed" ? "CLOSED" : ["open", "disabled"].includes(scenario) ? "OPEN" : "MERGED",
+        headRefOid: scenario === "no-head" ? undefined : drift || scenario === "different-head" ? "b".repeat(40) : reviewedSha,
+      });
+    };
+    const { id: runId } = await f.engine.startRun({ ...input, templateId: "quick-fix" }, f.paseo);
+    for (const kind of ["release", "close"]) {
+      const gate = (await f.gate(kind)).pendingGate!;
+      await f.engine.resolveGate({ runId, gateId: gate.id, action: "approve", cleanupWorktree: scenario !== "disabled" }, f.paseo);
+    }
+    if (scenario !== "missing") await waitUntil(() => f.calls[5]);
+    else assert.equal(f.calls.length, 5);
+    if (scenario === "origin") f.origin.repo = "example/other";
+    finish.resolve(verdict("proceed", { summary: "未执行合并" }));
+    const blocked = await f.gate("manual_intervention");
+    assert.equal(blocked.currentStageId, "closing", scenario);
+    assert.equal(blocked.completedAt, null, scenario);
+    assert.equal(archives(), 0, scenario);
+    assert.equal((await f.store.load())[0].status, "waiting_gate", scenario);
+    if (scenario.startsWith("archive-")) assert.equal(f.merge.reads, 2);
+    else assert.ok(!f.snapshots.some(snapshot => snapshot.runs.some(run => run.status === "completed")), scenario);
+  }
+});
+
+test("a restored closing target cannot substitute for missing or mismatched linked issue evidence", async t => {
+  for (const missing of ["url", "platform", "number", "both", "all", "changed", "history", "snapshot", "created"]) {
+    const f = await closingFixture(t, approved, deferred().promise);
+    const { id: runId } = await f.engine.startRun({ ...input, templateId: "quick-fix", issueNumber: 12,
+      issueTrackerMode: "github", reviewLocalChecks: true, reviewStageActions: true }, f.paseo);
+    for (const kind of ["release", "close"]) {
+      const gate = (await f.gate(kind)).pendingGate!;
+      await f.engine.resolveGate({ runId, gateId: gate.id, action: "approve" }, f.paseo);
+    }
+    const { agentId } = await waitUntil(() => f.calls[5]);
+    assert.equal(localChecksFor(agentId)?.approvedMerge?.sha, reviewedSha);
+    await f.engine.close();
+    const [saved] = await f.store.load();
+    const frozen = saved.stages.find(stage => stage.id === "close_gate")!.confirmedMerge!;
+    assert.equal(frozen.sha, reviewedSha);
+    assert.deepEqual(frozen.issue, { platform: "github", repo: "example/demo", number: 12,
+      url: "https://github.com/example/demo/issues/12" });
+    const binding = saved.history.find(entry => entry.event === "issue_bound")!;
+    if (missing === "history") binding.detail = "#13 · https://github.com/example/demo/issues/13";
+    if (missing === "snapshot") delete frozen.issue;
+    if (missing === "created") binding.event = "issue_created";
+    if (["both", "all", "created"].includes(missing)) {
+      saved.issueUrl = null;
+      saved.issueNumber = null;
+      if (missing !== "both") saved.issuePlatform = null;
+    }
+    if (missing === "changed") {
+      saved.issueNumber = 13;
+      saved.issueUrl = "https://github.com/example/demo/issues/13";
+      binding.detail = "#13 · " + saved.issueUrl;
+    }
+    if (missing === "url") saved.issueUrl = null;
+    if (missing === "platform") saved.issuePlatform = null;
+    if (missing === "number") saved.issueNumber = 13;
+    await f.store.save([saved]);
+    const resumed = f.openEngine();
+    await resumed.controlRun({ runId, action: "resume" }, f.paseo);
+    const context = await resumed.resolveWorkerContext(agentId, runId);
+    assert.equal(context?.stageId, "closing");
+    assert.equal(context?.approvedMerge, undefined);
+    await resumed.controlRun({ runId, action: "cancel" }, f.paseo);
+  }
+});
+
+test("retry after an unavailable origin reads the PR and requires a new matching close confirmation", async t => {
+  for (const retry of ["gate", "control", "drift"]) {
+    const f = await closingFixture(t);
+    f.origin.repo = "";
+    const { id: runId } = await f.engine.startRun({ ...input, templateId: "quick-fix", reviewLocalChecks: true,
+      reviewStageActions: true }, f.paseo);
+    const approve = (gateId: string) => f.engine.resolveGate({ runId, gateId, action: "approve", cleanupWorktree: false }, f.paseo);
+    await approve((await f.gate("release")).pendingGate!.id);
+    const old = (await f.gate("close")).pendingGate!;
+    assert.equal(old.mergeTarget, undefined);
+    const manual = await approve(old.id);
+    assert.equal(manual.pendingGate?.kind, "manual_intervention");
+    assert.equal(f.calls.length, 5);
+    f.origin.repo = "example/demo";
+    if (retry === "drift") f.merge.reply = () => JSON.stringify({ number: 7, url: prUrl,
+      state: "OPEN", headRefOid: "b".repeat(40) });
+    const fresh = retry === "control" ? await f.engine.controlRun({ runId, action: "retry_stage" }, f.paseo)
+      : await approve(manual.pendingGate!.id);
+    assert.equal(f.merge.reads, 1);
+    assert.equal(f.calls.length, 5);
+    if (retry === "drift") {
+      assert.equal(fresh.pendingGate?.kind, "manual_intervention");
+      assert.equal(fresh.pendingGate?.mergeTarget, undefined);
+      continue;
+    }
+    assert.equal(fresh.pendingGate?.kind, "close");
+    assert.notEqual(fresh.pendingGate!.id, old.id);
+    assert.equal(fresh.pendingGate!.mergeTarget?.sha, reviewedSha);
+    assert.equal(fresh.pendingGate!.mergeTarget?.issue, null);
+    assert.equal(fresh.stages.find(stage => stage.id === "close_gate")?.confirmedMerge, undefined);
+    await assert.rejects(approve(old.id), /失效/);
+    await approve(fresh.pendingGate!.id);
+    const done = await f.waitFor(run => run.status === "completed");
+    assert.deepEqual(done.stages.find(stage => stage.id === "close_gate")?.confirmedMerge, fresh.pendingGate!.mergeTarget);
+    assert.equal(f.calls.length, 6);
+    assert.equal(f.merge.reads, 2);
+  }
+});
+
+test("Gitea confirms a pinned target for read-only merge verification without granting automatic merges", async t => {
+  for (const mode of ["merged", "open", "wrong-head", "wrong-host", "wrong-number", "unavailable"]) {
+    const host = "https://forge.example.org";
+    const url = host + "/example/demo/pulls/7";
+    const finish = deferred();
+    const f = await closingFixture(t, verdict("approved", { prUrl: url, reviewUrl: url + "#pullreview-8",
+      commitSha: reviewedSha }), finish.promise);
+    f.origin.host = host;
+    f.merge.reply = () => {
+      if (mode === "unavailable") throw new Error("offline");
+      return JSON.stringify({ number: mode === "wrong-number" ? 8 : 7, merged: mode !== "open",
+        state: mode === "open" ? "open" : "closed", html_url: mode === "wrong-host" ? prUrl : url,
+        head: { sha: mode === "wrong-head" ? "b".repeat(40) : reviewedSha } });
+    };
+    const { id: runId } = await f.engine.startRun({ ...input, templateId: "quick-fix", reviewLocalChecks: true,
+      reviewStageActions: true }, f.paseo);
+    for (const kind of ["release", "close"]) {
+      const gate = (await f.gate(kind)).pendingGate!;
+      if (kind === "close") {
+        assert.equal(gate.mergeTarget?.platform, "gitea");
+        assert.equal(gate.mergeTarget?.origin, host);
+        assert.equal(gate.mergeTarget?.reviewId, "8");
+      }
+      await f.engine.resolveGate({ runId, gateId: gate.id, action: "approve", cleanupWorktree: false }, f.paseo);
+    }
+    const { agentId, prompt } = await waitUntil(() => f.calls[5]);
+    assert.match(prompt, /Gitea 收尾仅允许只读/);
+    assert.equal(localChecksFor(agentId)?.approvedMerge, undefined);
+    assert.equal((await f.engine.resolveWorkerContext(agentId, runId))?.approvedMerge, undefined);
+    finish.resolve(proceed);
+    const result = await f.waitFor(run => run.status === "completed" || run.pendingGate?.kind === "manual_intervention");
+    assert.equal(result.status, mode === "merged" ? "completed" : "waiting_gate", mode);
+    assert.equal(result.cleanupWorktreeOnClose, false);
+    assert.equal(f.merge.reads, 1);
+  }
+});
+
+test("Gitea requires a closed merged PR on both reads and binds only the requested issue", async t => {
+  for (const mode of ["missing", "unknown", "archive-missing", "mixed-case", "archive-mixed-case",
+    "open", "not-merged", "non-string", "wrong-issue", "valid"]) {
+    const host = "https://forge.example.org";
+    const url = host + "/example/demo/pulls/7";
+    const f = await closingFixture(t, verdict("approved", { prUrl: url, reviewUrl: url + "#pullreview-8", commitSha: reviewedSha }));
+    const archives = trackArchives(f);
+    f.origin.host = host;
+    const number = mode === "wrong-issue" ? 13 : 12;
+    const issueUrl = host + "/example/demo/issues/" + number;
+    f.origin.issueReply = JSON.stringify({ url: host + "/api/v1/repos/example/demo/issues/12",
+      body: host + "/example/demo/issues/13", number, html_url: issueUrl });
+    f.merge.reply = () => {
+      const missing = mode === "missing" || (mode === "archive-missing" && f.merge.reads === 2);
+      const mixedCase = (mode === "mixed-case" && f.merge.reads === 1) || (mode === "archive-mixed-case" && f.merge.reads === 2);
+      return JSON.stringify({ number: 7, merged: mode !== "not-merged", html_url: url, head: { sha: reviewedSha },
+        state: missing ? undefined : mode === "unknown" ? "UNKNOWN" : mode === "open" ? "open" :
+          mode === "non-string" ? 1 : mixedCase ? "ClOsEd" : "closed" });
+    };
+    const { id: runId } = await f.engine.startRun({ ...input, templateId: "quick-fix", issueNumber: 12,
+      issueTrackerMode: "gitea" }, f.paseo);
+    for (const kind of ["release", "close"]) {
+      const run = await f.gate(kind);
+      assert.equal(run.issueNumber, 12);
+      assert.equal(run.issueUrl, mode === "wrong-issue" ? null : issueUrl);
+      if (kind === "close") assert.equal(run.pendingGate?.mergeTarget?.issue?.number, mode === "wrong-issue" ? undefined : 12);
+      await f.engine.resolveGate({ runId, gateId: run.pendingGate!.id, action: "approve", cleanupWorktree: true }, f.paseo);
+    }
+    assert.equal(f.origin.issueReads, 1);
+    if (mode === "valid") {
+      const done = await f.waitFor(run => run.history.some(entry => entry.event === "workspace_archived"));
+      assert.equal(done.status, "completed");
+      assert.equal(archives(), 1);
+      assert.equal(f.merge.reads, 2);
+    } else {
+      const blocked = await f.gate("manual_intervention");
+      assert.equal(blocked.completedAt, null, mode);
+      assert.equal((await f.store.load())[0].status, "waiting_gate", mode);
+      assert.equal(archives(), 0, mode);
+      assert.equal(f.merge.reads, mode.startsWith("archive-") ? 2 : mode === "wrong-issue" ? 0 : 1, mode);
+    }
+  }
+});
+
+test("closing retries recover an offline requested issue before reading the PR and asking again", async t => {
+  for (const mode of ["gate", "restart", "legacy", "prior-binding", "prior-creation", "changed-number", "changed-origin", "drift"]) {
+    const f = await closingFixture(t);
+    const archives = trackArchives(f);
+    f.origin.issueReply = new Error("offline");
+    if (mode === "changed-origin") f.origin.repo = "example/other";
+    const { id: runId } = await f.engine.startRun({ ...input, templateId: "quick-fix", issueNumber: 12,
+      issueTrackerMode: "github", reviewLocalChecks: true, reviewStageActions: true }, f.paseo);
+    const release = await f.gate("release");
+    assert.equal(release.issueUrl, null);
+    assert.equal(release.requestedIssueNumber, 12);
+    assert.equal(release.history.some(entry => entry.event === "issue_bound"), false);
+    await f.engine.resolveGate({ runId, gateId: release.pendingGate!.id, action: "approve" }, f.paseo);
+    const old = (await f.gate("close")).pendingGate!;
+    assert.equal(old.mergeTarget, undefined);
+    const manual = await f.engine.resolveGate({ runId, gateId: old.id, action: "approve", cleanupWorktree: true }, f.paseo);
+    assert.equal(manual.pendingGate?.kind, "manual_intervention");
+    assert.equal(f.origin.issueReads, 1);
+    assert.equal(f.merge.reads, 0);
+    const issueUrl = "https://github.com/example/demo/issues/12";
+    f.origin.repo = "example/demo";
+    f.origin.issueReply = undefined;
+    f.merge.reply = () => JSON.stringify({ url: prUrl, number: 7, state: "OPEN",
+      headRefOid: mode === "drift" ? "b".repeat(40) : reviewedSha });
+    let engine = f.engine;
+    if (mode !== "gate") {
+      await engine.close();
+      const [saved] = await f.store.load();
+      const entry = saved.history.find(item => item.event === "issue_lookup_failed")!;
+      if (mode === "legacy") {
+        delete saved.requestedIssueNumber;
+        entry.event = "issue_bound";
+        entry.detail = "#12";
+      }
+      if (mode === "prior-binding" || mode === "prior-creation") {
+        entry.event = mode === "prior-binding" ? "issue_bound" : "issue_created";
+        entry.detail = "#12 · " + issueUrl;
+      }
+      if (mode === "changed-number") saved.issueNumber = 13;
+      await f.store.save([saved]);
+      engine = f.openEngine();
+      await engine.subscribe(undefined, async snapshot => { f.snapshots.push(snapshot); }, new AbortController().signal, f.paseo);
+    }
+    const fresh = mode === "gate"
+      ? await engine.resolveGate({ runId, gateId: manual.pendingGate!.id, action: "approve" }, f.paseo)
+      : await engine.controlRun({ runId, action: "retry_stage" }, f.paseo);
+    assert.equal(archives(), 0);
+    assert.equal(f.calls.length, 5);
+    assert.equal(fresh.stages.find(stage => stage.id === "close_gate")?.confirmedMerge, undefined);
+    if (["prior-binding", "prior-creation", "changed-number", "changed-origin"].includes(mode)) {
+      assert.equal(fresh.pendingGate?.kind, "manual_intervention", mode);
+      assert.equal(f.origin.issueReads, 1, mode);
+      assert.equal(f.merge.reads, 0, mode);
+      continue;
+    }
+    assert.equal(f.origin.issueReads, 2, mode);
+    assert.equal(f.merge.reads, 1, mode);
+    assert.equal(fresh.issueUrl, issueUrl);
+    assert.ok(fresh.history.some(entry => entry.event === "issue_bound" && entry.detail === "#12 · " + issueUrl));
+    if (mode === "drift") {
+      assert.equal(fresh.pendingGate?.kind, "manual_intervention");
+      continue;
+    }
+    assert.equal(fresh.pendingGate?.kind, "close");
+    assert.notEqual(fresh.pendingGate!.id, old.id);
+    assert.deepEqual(fresh.pendingGate!.mergeTarget?.issue, { platform: "github", number: 12, repo: "example/demo", url: issueUrl });
+    assert.equal(fresh.pendingGate!.mergeTarget?.sha, reviewedSha);
+    f.merge.reply = () => JSON.stringify({ url: prUrl, number: 7, state: "MERGED", headRefOid: reviewedSha });
+    await engine.resolveGate({ runId, gateId: fresh.pendingGate!.id, action: "approve", cleanupWorktree: true }, f.paseo);
+    const done = await f.waitFor(run => run.history.some(entry => entry.event === "workspace_archived"));
+    assert.equal(done.status, "completed");
+    assert.deepEqual(done.stages.find(stage => stage.id === "close_gate")?.confirmedMerge, fresh.pendingGate!.mergeTarget);
+    assert.equal(f.calls.length, 6);
+    assert.equal(f.merge.reads, 3);
+    assert.equal(archives(), 1);
   }
 });

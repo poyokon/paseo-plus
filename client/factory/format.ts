@@ -1,3 +1,5 @@
+import { closesFence, openingFence, type MarkdownFence } from "../../shared/markdown-fence";
+
 export type InlineSegment =
   | { kind: "text"; text: string }
   | { kind: "bold"; text: string }
@@ -149,9 +151,29 @@ function extractMultilineChoices(text: string): ParsedGateContent | null {
 export function extractGateChoices(text: string): ParsedGateContent {
   const normalized = text.replace(/\r\n?/g, "\n").trim();
   if (!normalized) return { lead: "", choices: [], tail: "" };
-  return extractInlineParenthesizedChoices(normalized)
-    ?? extractMultilineChoices(normalized)
-    ?? { lead: normalized, choices: [], tail: "" };
+  const lines = normalized.split("\n");
+  let fence: MarkdownFence | undefined;
+  let start = 0;
+  for (let i = 0; i <= lines.length; i++) {
+    const line = lines[i] ?? "";
+    if (fence) {
+      if (closesFence(line, fence)) {
+        fence = undefined;
+        start = i + 1;
+      }
+      continue;
+    }
+    fence = openingFence(line);
+    if (!fence && i < lines.length) continue;
+    const prose = lines.slice(start, i).join("\n");
+    const group = extractInlineParenthesizedChoices(prose) ?? extractMultilineChoices(prose);
+    if (group) return {
+      lead: [...lines.slice(0, start), group.lead].join("\n").trim(),
+      choices: group.choices,
+      tail: [group.tail, ...lines.slice(i)].join("\n").trim(),
+    };
+  }
+  return { lead: normalized, choices: [], tail: "" };
 }
 
 export function formatGateChoiceNote(choice: GateChoice): string {

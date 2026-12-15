@@ -222,6 +222,7 @@ const HISTORY_EVENT_LABELS: Record<string, string> = {
   issue_skip: "跳过建单",
   issue_created: "已创建 Issue",
   issue_bound: "已关联 Issue",
+  issue_lookup_failed: "关联 Issue 核验失败",
   issue_skipped: "已跳过建单",
   reject_rework: "打回返工",
   rework: "需返工",
