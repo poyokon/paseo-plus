@@ -30,6 +30,7 @@ const catalog = {
   ],
   defaultModel: "standard-delivery", defaultMode: "stage-review",
 };
+const PASEO_MESSAGE_FOOTER = /(?:\r?\n)+<paseo-message\s+kind="(?:user|agent)-message"(?:\s+[a-z-]+="[^"\r\n]*")*\s*\/>\s*$/i;
 const persisted = z.object({ agentId: z.string(), workspaceId: z.string(), runId: z.string().nullable() });
 type Context = { agentId: string; workspaceId: string; cwd: string; paseo: PaseoApi };
 type Session = Context & {
@@ -241,8 +242,9 @@ export function createFactoryProvider(engine: FactoryOrchestrator) {
 
       async function prompt(session: Session, { sessionId, prompt }: Prompt) {
         const { input, clientMessageId } = prompt;
-        const text = input.type === "message"
-          ? input.content.map(part => part.type === "text" ? part.text : "").join("\n").trim() : "";
+        const text = (input.type === "message"
+          ? input.content.map(part => part.type === "text" ? part.text : "").join("\n").trim() : "")
+          .replace(PASEO_MESSAGE_FOOTER, "").trim();
         if (!text) throw new Error("请提供文字需求");
         const turnId = randomUUID();
         emit({ type: "timeline.item", sessionId, item: { type: "user_message", id: "user:" + turnId, text, clientMessageId } });

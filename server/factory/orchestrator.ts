@@ -200,27 +200,33 @@ function canReviewChecks(run: FactoryRun) {
     (run.reviewStageActions || ["implement", "test", "rework"].includes(run.currentStageId));
 }
 
+const PASEO_MESSAGE_FOOTER = /(?:\r?\n)+<paseo-message\s+kind="(?:user|agent)-message"(?:\s+[a-z-]+="[^"\r\n]*")*\s*\/>\s*$/i;
+
+function stripPaseoFooter(text: string) {
+  return text.replace(PASEO_MESSAGE_FOOTER, "").trim();
+}
+
 function reviewRequirement(run: FactoryRun) {
-  const messages = [run.requirement];
+  const messages = [stripPaseoFooter(run.requirement)];
   let gate: { stage: string; summary: string } | undefined;
   for (const { event, detail, stageId, explicitNote } of run.history) {
     if (event === "waiting_gate") {
       const split = detail.indexOf("：");
       gate = split > 0 ? { stage: stageId, summary: detail.slice(split + 1) } : undefined;
     } else if (event === "supplement") {
-      messages.push(detail);
+      messages.push(stripPaseoFooter(detail));
     } else if (event === "reject_rework" || event === "approve") {
-      if (explicitNote) messages.push(detail);
+      if (explicitNote) messages.push(stripPaseoFooter(detail));
       if (event === "reject_rework" && explicitNote === undefined) {
         if (!gate || gate.stage !== stageId || !detail.trim()) return null;
-        if (gate.summary !== detail) messages.push(detail);
+        if (gate.summary !== detail) messages.push(stripPaseoFooter(detail));
       }
       gate = undefined;
     } else {
       gate = undefined;
     }
   }
-  return messages.join("\n");
+  return messages.filter(Boolean).join("\n");
 }
 
 function promptHistory(run: FactoryRun) {
