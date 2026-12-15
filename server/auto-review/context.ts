@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import type { PluginHookContext } from "@getpaseo/plugin/server";
 import type { LocalChecks } from "../factory/local-checks";
-import { sensitive } from "./policy";
+import { factorySensitive, sensitive } from "./policy";
 
 type Timeline = ReturnType<PluginHookContext["paseo"]["agents"]["ref"]>["timeline"];
 type Entries = Awaited<ReturnType<Timeline["refetch"]>>["entries"];
@@ -82,7 +82,7 @@ export function collectContext(entries: Entries, turnId: string, cwd: string, ch
     const text = raw.trim();
     if (!text) return stop("empty_instruction");
     if (raw.length > (checks ? 8000 : isCurrent ? 4000 : 2000)) return stop("instruction_length");
-    if (sensitive(raw)) return stop("sensitive");
+    if (checks?.stageId ? factorySensitive(raw) : sensitive(raw)) return stop("sensitive");
     if (injection.test(text)) return stop("injection");
     if (!isCurrent && totalChars + text.length > 6000) return context;
     if (checks && continuation.test(text)) return stop("continuation");
