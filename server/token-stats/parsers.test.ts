@@ -639,3 +639,190 @@ test("Antigravity subagent transcripts extract step-0 sender parent UUID without
   assert.equal(res.calls[0]?.isSubagent, true);
   assert.equal(JSON.stringify(ingester.exportState()).includes(secretPrompt), false);
 });
+
+test("Antigravity /swarm workers extract parent UUID past leading system board notices across byte-limited restarts without false-matching coordinator replies", async (t) => {
+  const home = await fixture(t);
+  const brain = join(home, "brain");
+  const coordinatorId = "4aeab8fd-872a-4ef7-9cc4-9830baf6a415";
+  const workerId = "b9b36d7e-4c97-4929-849b-be7ac880c3d0";
+  const secretPrompt = "SWARM_SECRET_BRIEF_MUST_NOT_LEAK";
+
+  // 1. Swarm worker: step 0 is sender=system board notice, step 1 is sender=<coordinator>, step 2 is PLANNER_RESPONSE.
+  const workerFile = join(brain, workerId, ".system_generated", "logs", "transcript.jsonl");
+  const workerData = lines(
+    {
+      step_index: 0,
+      source: "SYSTEM",
+      type: "SYSTEM_MESSAGE",
+      status: "DONE",
+      created_at: time(0),
+      content: `[Message] timestamp=${time(0)} sender=system priority=MESSAGE_PRIORITY_HIGH content=[swarm] new board message #17`,
+    },
+    {
+      step_index: 1,
+      source: "SYSTEM",
+      type: "SYSTEM_MESSAGE",
+      status: "DONE",
+      created_at: time(100),
+      content: `[Message] timestamp=${time(100)} sender=${coordinatorId} priority=MESSAGE_PRIORITY_HIGH content=You have just started. ${secretPrompt}`,
+    },
+    {
+      step_index: 2,
+      type: "PLANNER_RESPONSE",
+      status: "DONE",
+      created_at: time(1_000),
+      model: "gemini-4-neon-high",
+      input_tokens: 15_000,
+      cache_read_tokens: 5_000,
+      output_tokens: 420,
+    },
+  );
+  await log(workerFile, workerData);
+
+  // 2. Coordinator: step 0 is USER_INPUT, later step has SYSTEM_MESSAGE with sender=<workerId>.
+  // Coordinator must NEVER treat a worker's reply as its own parent!
+  const coordFile = join(brain, coordinatorId, ".system_generated", "logs", "transcript.jsonl");
+  await log(coordFile, lines(
+    {
+      step_index: 0,
+      source: "USER_EXPLICIT",
+      type: "USER_INPUT",
+      status: "DONE",
+      created_at: time(0),
+      content: "<USER_REQUEST>/swarm fix bug</USER_REQUEST>",
+    },
+    {
+      step_index: 1,
+      type: "PLANNER_RESPONSE",
+      status: "DONE",
+      created_at: time(500),
+      model: "gemini-4-neon-high",
+      input_tokens: 10_000,
+      cache_read_tokens: 0,
+      output_tokens: 200,
+    },
+    {
+      step_index: 2,
+      source: "SYSTEM",
+      type: "SYSTEM_MESSAGE",
+      status: "DONE",
+      created_at: time(2_000),
+      content: `[Message] timestamp=${time(2_000)} sender=${workerId} priority=MESSAGE_PRIORITY_HIGH content=Worker finished`,
+    },
+    {
+      step_index: 3,
+      type: "PLANNER_RESPONSE",
+      status: "DONE",
+      created_at: time(3_000),
+      model: "gemini-4-neon-high",
+      input_tokens: 2_000,
+      cache_read_tokens: 10_000,
+      output_tokens: 150,
+    },
+  ));
+
+  const roots: DiscoveredLogRoot[] = [{ source: "antigravity", path: brain, archived: false }];
+
+  // Byte-limited scan (17B per batch) with mid-line restart verifies streaming sender detection + zero prompt leak.
+  let ingester = new TokenLogIngester({ roots });
+  const collected = [];
+  let latestParentLinks: Array<{ source: string; sessionId: string; parentSessionId: string }> = [];
+  let restarted = false;
+  let guard = 0;
+  while (guard++ < 2_000) {
+    const res = await ingester.scanStep({ maxFilesPerBatch: 2, maxBytesPerBatch: 17 });
+    collected.push(...res.calls);
+    if (res.parentLinks) latestParentLinks = res.parentLinks;
+    const checkpoint = JSON.stringify(ingester.exportState());
+    assert.equal(checkpoint.includes(secretPrompt), false, "checkpoint must never retain swarm brief text");
+    if (!restarted && res.backfill.bytesDone > 120) {
+      ingester = new TokenLogIngester({ roots });
+      ingester.importState(JSON.parse(checkpoint));
+      restarted = true;
+    }
+    if (res.backfill.status === "complete") break;
+  }
+  assert.ok(restarted);
+  const workerCall = collected.find((c) => c.sessionId === workerId);
+  assert.ok(workerCall, "expected worker PLANNER_RESPONSE call");
+  assert.equal(workerCall.parentSessionId, coordinatorId);
+  assert.equal(workerCall.isSubagent, true);
+  assert.equal(workerCall.output, 420);
+
+  const coordCalls = collected.filter((c) => c.sessionId === coordinatorId);
+  assert.equal(coordCalls.length, 2);
+  for (const call of coordCalls) {
+    assert.equal(call.parentSessionId, null);
+    assert.equal(call.isSubagent, undefined);
+  }
+  assert.deepEqual(latestParentLinks, [
+    { source: "antigravity", sessionId: workerId, parentSessionId: coordinatorId },
+  ]);
+});
+
+test("Antigravity ingester resolves forked /swarm parents from conversation_summaries.db and migrates legacy cursors", async (t) => {
+  const home = await fixture(t);
+  const brain = join(home, "brain");
+  const coordinatorId = "b27cd53d-eb91-4dba-b9fc-0a05b33eb8f8";
+  const forkedWorkerId = "5c92a640-a182-4186-95da-76a7d63f375a";
+  const legacyWorkerId = "97bc8ed1-63a2-4f8b-aec6-5a537f562d69";
+  const secretPrompt = "LEGACY_MIGRATION_SECRET_TEXT";
+
+  // Forked worker starts with copied USER_INPUT (no leading SYSTEM_MESSAGE), parent only in conversation_summaries.db.
+  await log(join(brain, forkedWorkerId, ".system_generated", "logs", "transcript.jsonl"), lines(
+    { step_index: 0, type: "USER_INPUT", status: "DONE", created_at: time(0), content: "copied parent prompt" },
+    { step_index: 1, type: "PLANNER_RESPONSE", status: "DONE", created_at: time(1_000), model: "gemini-4-neon-high", input_tokens: 1_000, output_tokens: 250 },
+  ));
+
+  // Legacy worker has L0 sender=system, L1 sender=<coordinator>, simulating an already-scanned pre-fix cursor.
+  const legacyFile = join(brain, legacyWorkerId, ".system_generated", "logs", "transcript.jsonl");
+  await log(legacyFile, lines(
+    { step_index: 0, type: "SYSTEM_MESSAGE", status: "DONE", created_at: time(0), content: `sender=system [swarm] #6` },
+    { step_index: 1, type: "SYSTEM_MESSAGE", status: "DONE", created_at: time(100), content: `sender=${coordinatorId} ${secretPrompt}` },
+    { step_index: 2, type: "PLANNER_RESPONSE", status: "DONE", created_at: time(2_000), model: "gemini-4-neon-high", input_tokens: 2_000, output_tokens: 300 },
+  ));
+
+  // 1. Write sibling conversation_summaries.db with forked worker's parent_conversation_id.
+  const dbPath = join(home, "conversation_summaries.db");
+  const db = new DatabaseSync(dbPath);
+  db.exec(`
+    CREATE TABLE conversation_summaries (
+      conversation_id TEXT PRIMARY KEY,
+      parent_conversation_id TEXT
+    );
+  `);
+  db.prepare("INSERT INTO conversation_summaries VALUES (?, ?)").run(forkedWorkerId, coordinatorId);
+  db.close();
+
+  const roots: DiscoveredLogRoot[] = [{ source: "antigravity", path: brain, archived: false }];
+  const initial = new TokenLogIngester({ roots });
+  const first = await initial.scanStep();
+  const forkedCall = first.calls.find((c) => c.sessionId === forkedWorkerId);
+  assert.equal(forkedCall?.parentSessionId, coordinatorId);
+  assert.equal(forkedCall?.isSubagent, true);
+
+  // 2. Simulate pre-fix persisted state WITHOUT conversation_summaries.db: legacy cursor at EOF with parentSessionId: null
+  //    and agyLeadingSystem: undefined. Migration must recover parentSessionId via bounded head peek without leaking prompt.
+  await rm(dbPath);
+  const legacyState = initial.exportState();
+  const legacyCursor = legacyState.files.find((f) => f.parserState.sessionId === legacyWorkerId)!;
+  legacyCursor.parserState.parentSessionId = null;
+  delete legacyCursor.parserState.agyLeadingSystem;
+
+  const migrated = new TokenLogIngester({ roots });
+  migrated.importState(legacyState);
+  const migratedRes = await migrated.scanStep();
+  assert.equal(migratedRes.calls.length, 0, "migrated EOF file should not re-emit historical calls");
+  assert.ok(
+    migratedRes.parentLinks?.some((l) => l.sessionId === legacyWorkerId && l.parentSessionId === coordinatorId),
+    "legacy swarm cursor must emit recovered parent link",
+  );
+  assert.equal(JSON.stringify(migrated.exportState()).includes(secretPrompt), false);
+
+  // 3. Corrupt conversation_summaries.db degrades gracefully without failing scan coverage.
+  await writeFile(dbPath, "not-a-sqlite-db");
+  const resilient = new TokenLogIngester({ roots });
+  const res = await resilient.scanStep();
+  assert.equal(res.roots[0]?.error, null);
+  assert.equal(res.calls.find((c) => c.sessionId === legacyWorkerId)?.parentSessionId, coordinatorId);
+});

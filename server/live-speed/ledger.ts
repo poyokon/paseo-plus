@@ -300,6 +300,7 @@ export class UnifiedSpeedLedger {
   private readonly calibrations = new Map<string, number>();
   private readonly agentsById = new Map<string, AgentDirectoryMeta>();
   private readonly agentsBySession = new Map<string, AgentDirectoryMeta>();
+  private parentLinks = new Map<string, string>();
   private minCallAt = Infinity;
   private maxCallAt = -Infinity;
 
@@ -506,6 +507,50 @@ export class UnifiedSpeedLedger {
     }
   }
 
+  updateParentLinks(
+    links: ReadonlyArray<{ provider: string; sessionId: string; parentSessionId: string }>,
+  ): boolean {
+    const next = new Map<string, string>();
+    for (const link of links) {
+      if (!link.provider || !link.sessionId || !link.parentSessionId || link.sessionId === link.parentSessionId) {
+        continue;
+      }
+      next.set(`${link.provider}:${link.sessionId}`, link.parentSessionId);
+    }
+    if (next.size === this.parentLinks.size) {
+      let same = true;
+      for (const [k, v] of next) {
+        if (this.parentLinks.get(k) !== v) {
+          same = false;
+          break;
+        }
+      }
+      if (same) return false;
+    }
+    this.parentLinks = next;
+    return true;
+  }
+
+  removeDirectNativeCalls(provider: string, sessionId: string): boolean {
+    let deleted = false;
+    let boundsAffected = false;
+    for (const entry of [...this.calls.values()]) {
+      if (
+        entry.call.source === "native-log" &&
+        entry.call.provider === provider &&
+        entry.call.sessionId === sessionId
+      ) {
+        if (entry.call.at === this.minCallAt || entry.call.at === this.maxCallAt) {
+          boundsAffected = true;
+        }
+        this.deleteIndexedCall(entry);
+        deleted = true;
+      }
+    }
+    if (boundsAffected) this.recomputeBounds();
+    return deleted;
+  }
+
   learnedCalibration(model: string): number | undefined {
     return this.calibrations.get(model);
   }
@@ -590,6 +635,16 @@ export class UnifiedSpeedLedger {
     if (deleted) this.recomputeBounds();
   }
 
+  private resolveRootSession(provider: string, sessionId: string, directParent: string | null): string {
+    let current = directParent ?? sessionId;
+    for (let hop = 0; hop < 8; hop++) {
+      const next = this.parentLinks.get(`${provider}:${current}`);
+      if (!next || next === current) break;
+      current = next;
+    }
+    return current;
+  }
+
   private resolveDirectory(call: LedgerCall): AgentDirectoryMeta | undefined {
     if (call.agentId) {
       const byId = this.agentsById.get(call.agentId);
@@ -599,9 +654,13 @@ export class UnifiedSpeedLedger {
       const bySession = this.agentsBySession.get(call.sessionId);
       if (bySession) return bySession;
     }
-    if (call.parentSessionId) {
-      const byParent = this.agentsBySession.get(call.parentSessionId);
+    let current = call.parentSessionId ?? this.parentLinks.get(`${call.provider}:${call.sessionId}`) ?? null;
+    for (let hop = 0; hop < 8 && current; hop++) {
+      const byParent = this.agentsBySession.get(current);
       if (byParent) return byParent;
+      const next = this.parentLinks.get(`${call.provider}:${current}`) ?? null;
+      if (!next || next === current) break;
+      current = next;
     }
     return undefined;
   }
@@ -852,7 +911,7 @@ export class UnifiedSpeedLedger {
 
         if (call.at >= min10) {
           const dir = this.resolveDirectory(call);
-          const rootSession = call.parentSessionId ?? call.sessionId;
+          const rootSession = this.resolveRootSession(call.provider, call.sessionId, call.parentSessionId);
           const rowKey = dir ? `agent:${dir.agentId}` : `session:${call.provider}:${rootSession}`;
           const acc = ensureAgent(rowKey, {
             agentId: dir?.agentId ?? call.agentId,

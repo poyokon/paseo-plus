@@ -595,3 +595,67 @@ test("previousSessions and multi-hop subagents resolve to the root Paseo agent",
   assert.equal(snapshot.projects[0]?.label, "opyc");
   assert.ok(snapshot.sessions.every((s) => s.agentId === "agent-switched" && s.title === "Switched Paseo Session"));
 });
+
+test("external parentLinks repair both folded and hot legacy /swarm calls, conserve totals, and survive cycles", () => {
+  const store = new TokenStatsStore();
+  // Folded call (>24h ago) + hot call (<24h ago) both ingested WITHOUT parentSessionId (pre-fix bug state)
+  const foldedAt = NOW - 2 * DAY;
+  const hotAt = NOW - 60_000;
+  store.ingestCalls([
+    call("coord-folded", foldedAt, { source: "antigravity", sessionId: "coord", cwd: null, input: 1_000, output: 200 }),
+    call("worker-folded", foldedAt + 500, { source: "antigravity", sessionId: "worker-1", cwd: null, input: 2_000, output: 300 }),
+    call("worker-hot", hotAt, { source: "antigravity", sessionId: "worker-2", cwd: null, input: 3_000, output: 400 }),
+    call("helper-hot", hotAt + 100, { source: "antigravity", sessionId: "helper-1", cwd: null, input: 500, output: 100 }),
+  ], NOW);
+
+  // Reload from serialized envelope to ensure folded calls live in hourlyRollups and foldedKeys.
+  const reloaded = new TokenStatsStore();
+  assert.equal(reloaded.hydrate(store.serializeEnvelope(), NOW), true);
+  reloaded.updateDirectory([
+    agent({
+      agentId: "paseo-coord",
+      provider: "antigravity",
+      sessionId: "coord",
+      title: "Swarm Coordinator",
+      projectName: "paseo-plus",
+    }),
+  ]);
+
+  const before = reloaded.buildSnapshot(options);
+  assert.equal(before.sessions.find((s) => s.sessionId === "coord")?.subagentCalls, 0);
+  assert.ok(before.providers.some((p) => p.key === TOKEN_UNMATCHED));
+  assert.ok(before.paseoShare! < 0.5);
+
+  // Applying external parent links (including multi-hop helper-1 -> worker-2 -> coord) repairs everything.
+  assert.equal(reloaded.updateParentLinks([
+    { source: "antigravity", sessionId: "worker-1", parentSessionId: "coord" },
+    { source: "antigravity", sessionId: "worker-2", parentSessionId: "coord" },
+    { source: "antigravity", sessionId: "helper-1", parentSessionId: "worker-2" },
+  ]), true);
+  assert.equal(reloaded.updateParentLinks([
+    { source: "antigravity", sessionId: "worker-1", parentSessionId: "coord" },
+    { source: "antigravity", sessionId: "worker-2", parentSessionId: "coord" },
+    { source: "antigravity", sessionId: "helper-1", parentSessionId: "worker-2" },
+  ]), false, "identical parent links must not invalidate snapshot cache");
+
+  const after = reloaded.buildSnapshot(options);
+  assert.deepEqual(after.totals, before.totals, "totals must be strictly conserved");
+  assert.deepEqual(after.allTime, before.allTime, "allTime must be strictly conserved");
+  assert.equal(after.paseoShare, 1);
+  assert.equal(after.providers.some((p) => p.key === TOKEN_UNMATCHED), false);
+  assert.equal(after.projects.length, 1);
+  assert.equal(after.projects[0]?.label, "paseo-plus");
+  assert.equal(after.sessions.length, 1);
+  assert.equal(after.sessions[0]?.sessionId, "coord");
+  assert.equal(after.sessions[0]?.calls, 4);
+  assert.equal(after.sessions[0]?.subagentCalls, 3);
+  assert.equal(after.sessions[0]?.title, "Swarm Coordinator");
+
+  // Cyclic external links must never hang and must still conserve totals.
+  reloaded.updateParentLinks([
+    { source: "antigravity", sessionId: "worker-1", parentSessionId: "worker-2" },
+    { source: "antigravity", sessionId: "worker-2", parentSessionId: "worker-1" },
+  ]);
+  const cyclic = reloaded.buildSnapshot(options);
+  assert.deepEqual(cyclic.totals, before.totals);
+});

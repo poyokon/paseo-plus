@@ -11,12 +11,13 @@ import { validStart } from "../live-speed/buckets";
 type Obj = Record<string, unknown>;
 type Env = Readonly<Record<string, string | undefined>>;
 
-export type NativeLogSource = "codex" | "pi" | "omp";
+export type NativeLogSource = "antigravity" | "codex" | "pi" | "omp";
 export type NativeLogCall = ParsedTokenCall & { source: NativeLogSource; cwd: string };
 export type NativeLogRoot = Pick<DiscoveredLogRoot, "path"> & { source: NativeLogSource };
 export interface ParserState {
   sessionId: string;
   parentSessionId: string | null;
+  agyLeadingSystem?: boolean;
   cwd: string;
   model: string | null;
   effort?: string | null;
@@ -77,6 +78,16 @@ function keyOf(parts: readonly unknown[], length = 32): string {
   return createHash("sha256").update(JSON.stringify(parts)).digest("hex").slice(0, length);
 }
 
+function antigravityRoots(env: Env, home: string): Array<NativeLogRoot & { archived: boolean }> {
+  const agy = resolve(env.ANTIGRAVITY_HOME || join(home, ".gemini", "antigravity-cli"));
+  return [
+    { source: "antigravity", path: basename(agy) === "brain" ? agy : join(agy, "brain"), archived: false },
+    ...(env.ANTIGRAVITY_HOME ? [] : [
+      { source: "antigravity" as const, path: join(home, ".gemini", "antigravity", "brain"), archived: false },
+    ]),
+  ];
+}
+
 function nativeRoots(env: Env, home: string, live: boolean): Array<NativeLogRoot & { archived: boolean }> {
   const codex = env.CODEX_HOME || join(home, ".codex");
   const pi = join(home, ".pi", "agent", "sessions");
@@ -97,23 +108,20 @@ function nativeRoots(env: Env, home: string, live: boolean): Array<NativeLogRoot
 
 export function defaultNativeLogRoots(home = homedir(), env: Env = process.env): NativeLogRoot[] {
   const seen = new Set<string>();
-  return nativeRoots(env, home, true).flatMap(({ source, path }) => {
+  return [...antigravityRoots(env, home), ...nativeRoots(env, home, true)].flatMap(({ source, path }) => {
     const normalized = resolve(path);
-    if (seen.has(normalized)) return [];
-    seen.add(normalized);
+    const key = source + ":" + normalized;
+    if (seen.has(key)) return [];
+    seen.add(key);
     return [{ source, path }];
   });
 }
 
 export function discoverTokenLogRoots(env: Env = process.env, homeDir = homedir()): DiscoveredLogRoot[] {
-  const agy = resolve(env.ANTIGRAVITY_HOME || join(homeDir, ".gemini", "antigravity-cli"));
   const claude = env.CLAUDE_CONFIG_DIR || join(homeDir, ".claude");
   const opencode = env.OPENCODE_DATA_DIR || join(homeDir, ".local", "share", "opencode");
   return uniqueRoots([
-    { source: "antigravity", path: basename(agy) === "brain" ? agy : join(agy, "brain"), archived: false },
-    ...(env.ANTIGRAVITY_HOME ? [] : [
-      { source: "antigravity" as const, path: join(homeDir, ".gemini", "antigravity", "brain"), archived: false },
-    ]),
+    ...antigravityRoots(env, homeDir),
     ...nativeRoots(env, homeDir, false),
     { source: "claude", path: join(claude, "projects"), archived: false },
     { source: "claude", path: join(homeDir, ".config", "claude", "projects"), archived: false },
@@ -150,6 +158,7 @@ export function createTokenParserState(source: TokenSource, path: string): Token
   sessionId = sessionId.slice(0, 256);
   return {
     source, sessionId, parentSessionId,
+    ...(source === "antigravity" ? { agyLeadingSystem: true } : {}),
     cwd: "", model: null, inputAt: null, lastTotal: null, lastCountTotal: null, pendingRecord: false,
     open: null, openInputAt: null,
   };
@@ -167,47 +176,135 @@ function callInfo(state: TokenParserState) {
   };
 }
 
-const AGY_SENDER_UUID_RE = /sender=([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i;
+const AGY_SENDER_PREFIX = "sender=";
+const AGY_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const AGY_SENDER_UUID_GLOBAL_RE = /sender=([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/gi;
 
-function extractAntigravityParentFromHead(head: string, sessionId: string): string | null {
-  if (!/"type"\s*:\s*"SYSTEM_MESSAGE"/.test(head)) return null;
-  const match = AGY_SENDER_UUID_RE.exec(head);
-  const parent = match?.[1]?.toLowerCase() ?? null;
-  return parent && parent !== sessionId.toLowerCase() ? parent : null;
+function extractAntigravityParentFromText(text: string, sessionId: string): string | null {
+  const selfLower = sessionId.toLowerCase();
+  AGY_SENDER_UUID_GLOBAL_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = AGY_SENDER_UUID_GLOBAL_RE.exec(text)) !== null) {
+    const parent = match[1]!.toLowerCase();
+    if (parent !== selfLower) return parent;
+  }
+  return null;
 }
 
-export function parseAntigravityLine(line: string, state: TokenParserState): LineResult {
-  const row = json(line);
-  if (row.type === "SYSTEM_MESSAGE" && !state.parentSessionId) {
-    const content = str(row.content, 4096);
-    if (content) {
-      const match = AGY_SENDER_UUID_RE.exec(content);
-      const parent = match?.[1]?.toLowerCase() ?? null;
-      if (parent && parent !== state.sessionId.toLowerCase()) {
-        return { state: { ...state, parentSessionId: parent } };
+function scanAgySenderChunk(projection: LineProjection, bytes: Buffer, sessionId: string): void {
+  if (projection.agySenderParent) return;
+  const selfLower = sessionId.toLowerCase();
+  let buf = projection.agySenderMatch ?? "";
+  for (let i = 0; i < bytes.length; i++) {
+    const code = bytes[i]!;
+    const ch = String.fromCharCode(code);
+    if (buf.length < AGY_SENDER_PREFIX.length) {
+      if (ch.toLowerCase() === AGY_SENDER_PREFIX[buf.length]) {
+        buf += AGY_SENDER_PREFIX[buf.length]!;
+      } else {
+        buf = ch.toLowerCase() === "s" ? "s" : "";
       }
+      continue;
     }
-    return { state };
+    const uuidPos = buf.length - AGY_SENDER_PREFIX.length;
+    const expectHyphen = uuidPos === 8 || uuidPos === 13 || uuidPos === 18 || uuidPos === 23;
+    const validChar = expectHyphen
+      ? ch === "-"
+      : (code >= 48 && code <= 57) || (code >= 65 && code <= 70) || (code >= 97 && code <= 102);
+    if (validChar) {
+      buf += ch.toLowerCase();
+      if (buf.length === AGY_SENDER_PREFIX.length + 36) {
+        const candidate = buf.slice(AGY_SENDER_PREFIX.length);
+        if (AGY_UUID_RE.test(candidate) && candidate !== selfLower) {
+          projection.agySenderParent = candidate;
+          projection.agySenderMatch = undefined;
+          return;
+        }
+        buf = "";
+      }
+    } else {
+      buf = ch.toLowerCase() === "s" ? "s" : "";
+    }
   }
+  projection.agySenderMatch = buf || undefined;
+}
+
+function antigravityCallFromRow(
+  row: Obj,
+  state: Pick<ParserState, "sessionId" | "parentSessionId" | "cwd" | "model" | "effort">,
+): NativeLogCall | undefined {
   const at = stamp(row.created_at);
-  if (row.type !== "PLANNER_RESPONSE" || row.status !== "DONE" || at === null) return { state };
+  if (row.type !== "PLANNER_RESPONSE" || row.status !== "DONE" || at === null) return undefined;
   const input = count(row.input_tokens);
   const cacheRead = count(row.cache_read_tokens);
   const output = count(row.output_tokens);
-  if (!input && !cacheRead && !output) return { state };
+  if (!input && !cacheRead && !output) return undefined;
   const step = typeof row.step_index === "number" && Number.isSafeInteger(row.step_index)
     ? row.step_index
     : str(row.step_index, 64);
   return {
-    state,
+    source: "antigravity",
+    sessionId: state.sessionId,
+    parentSessionId: state.parentSessionId,
+    ...(state.effort ? { effort: state.effort } : {}),
+    ...(state.parentSessionId ? { isSubagent: true } : {}),
+    key: `agy:${state.sessionId}:${step ?? `${at}:${output}:${input}:${cacheRead}`}`,
+    model: str(row.model, 240),
+    cwd: str(row.cwd, 4096) ?? state.cwd,
+    at, start: null, input, cacheRead, output, cacheWrite: 0, reasoning: 0,
+  };
+}
+
+export function parseAntigravityLine(line: string, state: TokenParserState): LineResult {
+  const row = json(line);
+  if (row.type === "SYSTEM_MESSAGE") {
+    if (state.agyLeadingSystem !== false && !state.parentSessionId) {
+      const content = str(row.content, 4096);
+      if (content) {
+        const parent = extractAntigravityParentFromText(content, state.sessionId);
+        if (parent) {
+          return { state: { ...state, parentSessionId: parent, agyLeadingSystem: false } };
+        }
+      }
+    }
+    return { state };
+  }
+  const nextState = typeof row.type === "string" && state.agyLeadingSystem !== false
+    ? { ...state, agyLeadingSystem: false }
+    : state;
+  const call = antigravityCallFromRow(row, nextState);
+  if (!call) return { state: nextState };
+  return {
+    state: nextState,
     call: {
-      ...callInfo(state),
-      key: `agy:${state.sessionId}:${step ?? `${at}:${output}:${input}:${cacheRead}`}`,
-      model: str(row.model, 240),
-      cwd: str(row.cwd, 4096) ?? (state.cwd || null),
-      at, start: null, input, cacheRead, output, cacheWrite: 0, reasoning: 0,
+      ...call,
+      cwd: call.cwd || null,
     },
   };
+}
+
+export function parseAntigravityNativeLine(line: string, state: ParserState, onCall: CallSink): void {
+  const needLeading = state.agyLeadingSystem !== false && !state.parentSessionId;
+  if (!needLeading && !line.includes("PLANNER_RESPONSE")) return;
+  const row = json(line);
+  if (row.type === "SYSTEM_MESSAGE") {
+    if (needLeading) {
+      const content = str(row.content, 4096);
+      if (content) {
+        const parent = extractAntigravityParentFromText(content, state.sessionId);
+        if (parent) {
+          state.parentSessionId = parent;
+          state.agyLeadingSystem = false;
+        }
+      }
+    }
+    return;
+  }
+  if (typeof row.type === "string" && state.agyLeadingSystem !== false) {
+    state.agyLeadingSystem = false;
+  }
+  const call = antigravityCallFromRow(row, state);
+  if (call) onCall(call, null);
 }
 
 function emitCall(
@@ -499,6 +596,8 @@ interface LineProjection {
   fields: Obj;
   stack: Frame[];
   root: "first" | "complete" | "invalid";
+  agySenderMatch?: string;
+  agySenderParent?: string;
   token: {
     kind: "key" | "string" | "scalar";
     path: string | null;
@@ -815,6 +914,146 @@ async function readOpenCodeDatabase(filePath: string): Promise<ParsedTokenCall[]
   }
 }
 
+function readAntigravityParentDatabase(filePath: string): Map<string, string> {
+  const parents = new Map<string, string>();
+  if (typeof DatabaseSync !== "function") return parents;
+  const db = new DatabaseSync(filePath, { readOnly: true });
+  try {
+    const addPair = (childRaw: unknown, parentRaw: unknown) => {
+      const child = str(childRaw, 256);
+      const parent = str(parentRaw, 256);
+      if (!child || !parent || child.toLowerCase() === parent.toLowerCase()) return;
+      parents.set(child, parent);
+    };
+    const hasSummaries = Boolean(
+      db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'conversation_summaries'").get(),
+    );
+    if (hasSummaries) {
+      const cols = db.prepare("PRAGMA table_info(conversation_summaries)").all() as Array<{ name?: unknown }>;
+      if (cols.some((c) => c.name === "conversation_id") && cols.some((c) => c.name === "parent_conversation_id")) {
+        const rows = db.prepare(
+          "SELECT conversation_id, parent_conversation_id FROM conversation_summaries WHERE parent_conversation_id IS NOT NULL AND parent_conversation_id != ''",
+        ).all() as Array<{ conversation_id?: unknown; parent_conversation_id?: unknown }>;
+        for (const row of rows) addPair(row.conversation_id, row.parent_conversation_id);
+      }
+    }
+    const hasParents = Boolean(
+      db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'conversation_parents'").get(),
+    );
+    if (hasParents) {
+      const cols = db.prepare("PRAGMA table_info(conversation_parents)").all() as Array<{ name?: unknown }>;
+      if (cols.some((c) => c.name === "conversation_id") && cols.some((c) => c.name === "parent_id")) {
+        const rows = db.prepare(
+          "SELECT conversation_id, parent_id FROM conversation_parents WHERE parent_id IS NOT NULL AND parent_id != ''",
+        ).all() as Array<{ conversation_id?: unknown; parent_id?: unknown }>;
+        for (const row of rows) {
+          const child = str(row.conversation_id, 256);
+          if (child && !parents.has(child)) addPair(child, row.parent_id);
+        }
+      }
+    }
+  } finally {
+    db.close();
+  }
+  return parents;
+}
+
+export class AntigravityParentIndex {
+  private readonly cache = new Map<string, { fileId: string; size: number; mtimeMs: number; parents: Map<string, string> }>();
+
+  async resolve(brainRoots: readonly string[]): Promise<Map<string, string>> {
+    const merged = new Map<string, string>();
+    const seen = new Set<string>();
+    for (const root of brainRoots) {
+      const dbPath = join(dirname(resolve(root)), "conversation_summaries.db");
+      if (seen.has(dbPath)) continue;
+      seen.add(dbPath);
+      try {
+        if (!(await checkDirectory(dirname(dbPath)))) continue;
+        const st = await lstat(dbPath);
+        if (!st.isFile() || st.isSymbolicLink()) continue;
+        let size = st.size;
+        let mtimeMs = st.mtimeMs;
+        const wal = await lstat(`${dbPath}-wal`).catch(() => null);
+        if (wal?.isFile() && !wal.isSymbolicLink()) {
+          size += wal.size;
+          mtimeMs = Math.max(mtimeMs, wal.mtimeMs);
+        }
+        const fileId = fileIdentity(st);
+        const cached = this.cache.get(dbPath);
+        let parents: Map<string, string>;
+        if (cached && cached.fileId === fileId && cached.size === size && cached.mtimeMs === mtimeMs) {
+          parents = cached.parents;
+        } else {
+          try {
+            parents = readAntigravityParentDatabase(dbPath);
+            this.cache.set(dbPath, { fileId, size, mtimeMs, parents });
+          } catch {
+            parents = cached?.parents ?? new Map();
+          }
+        }
+        for (const [child, parent] of parents) {
+          if (!merged.has(child)) merged.set(child, parent);
+        }
+      } catch {
+        this.cache.delete(dbPath);
+      }
+    }
+    for (const path of this.cache.keys()) {
+      if (!seen.has(path)) this.cache.delete(path);
+    }
+    return merged;
+  }
+}
+
+const AGY_LEGACY_PEEK_MAX_BYTES = 64 * 1024;
+
+async function peekAntigravityLeadingParent(filePath: string, expectedFileId: string, sessionId: string): Promise<string | null> {
+  try {
+    if (!(await checkDirectory(dirname(filePath)))) return null;
+    const handle = await open(filePath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      const stat = await handle.stat();
+      if (!stat.isFile() || fileIdentity(stat) !== expectedFileId || !(await checkDirectory(dirname(filePath)))) {
+        return null;
+      }
+      const limit = Math.min(stat.size, AGY_LEGACY_PEEK_MAX_BYTES);
+      if (limit <= 0) return null;
+      const buf = Buffer.allocUnsafe(limit);
+      let read = 0;
+      while (read < limit) {
+        const { bytesRead } = await handle.read(buf, read, limit - read, read);
+        if (!bytesRead) break;
+        read += bytesRead;
+      }
+      let start = 0;
+      while (start < read) {
+        const lf = buf.indexOf(10, start);
+        const end = lf === -1 ? read : lf;
+        const slice = buf.subarray(start, end);
+        const proj = newProjection();
+        scanAgySenderChunk(proj, slice, sessionId);
+        projectChunk(proj, slice);
+        const line = projectedLine(proj);
+        if (line !== null) {
+          if (json(line).type === "SYSTEM_MESSAGE") {
+            if (proj.agySenderParent) return proj.agySenderParent;
+          } else {
+            return null;
+          }
+        }
+        if (lf === -1) break;
+        start = lf + 1;
+      }
+      return null;
+    } finally {
+      await handle.close();
+    }
+  } catch {
+    return null;
+  }
+}
+
 export async function scanLogRoot(
   root: DiscoveredLogRoot,
   { maxDepth = Infinity, cutoff = -Infinity, compressed = false } = {},
@@ -913,25 +1152,37 @@ export class LogScanner {
     if (cursor.path.endsWith(".zst")) {
       return this.readZstd(cursor, onLine);
     }
-    const inspectAgyParent =
-      cursor.source === "antigravity" && cursor.offset === 0 && !cursor.parserState.parentSessionId;
-    let agyHead: string | null = inspectAgyParent ? "" : null;
     return this.readSegments(cursor, maxBytes, (bytes, newline, eof) => {
-      if (agyHead !== null) {
-        const remaining = 2_048 - agyHead.length;
-        if (remaining > 0) agyHead += bytes.subarray(0, remaining).toString("utf8");
-        if (newline || eof || agyHead.length >= 2_048) {
-          const parent = extractAntigravityParentFromHead(agyHead, cursor.parserState.sessionId);
-          if (parent) cursor.parserState.parentSessionId = parent;
-          agyHead = null;
-        }
-      }
       cursor.partial ??= newProjection();
+      if (
+        cursor.source === "antigravity" &&
+        cursor.parserState.agyLeadingSystem !== false &&
+        !cursor.parserState.parentSessionId
+      ) {
+        scanAgySenderChunk(cursor.partial, bytes, cursor.parserState.sessionId);
+      }
       projectChunk(cursor.partial, bytes);
       if (newline || eof) {
+        const candidateParent = cursor.partial.agySenderParent ?? null;
         const line = projectedLine(cursor.partial);
         if (newline || line !== null) cursor.partial = null;
-        if (line !== null) onLine(line);
+        if (line !== null) {
+          if (
+            cursor.source === "antigravity" &&
+            cursor.parserState.agyLeadingSystem !== false &&
+            !cursor.parserState.parentSessionId
+          ) {
+            if (json(line).type === "SYSTEM_MESSAGE") {
+              if (candidateParent) {
+                cursor.parserState.parentSessionId = candidateParent;
+                cursor.parserState.agyLeadingSystem = false;
+              }
+            } else {
+              cursor.parserState.agyLeadingSystem = false;
+            }
+          }
+          onLine(line);
+        }
       }
     });
   }
@@ -1084,9 +1335,16 @@ export interface TokenLogScanOptions {
   maxBytesPerBatch?: number;
 }
 
+export interface TokenParentLink {
+  source: TokenSource;
+  sessionId: string;
+  parentSessionId: string;
+}
+
 export interface TokenLogScanResult {
   calls: ParsedTokenCall[];
   replacedKeys: Array<{ prevKey: string; next: ParsedTokenCall }>;
+  parentLinks?: TokenParentLink[];
   roots: TokenRootCoverage[];
   backfill: {
     status: "empty" | "scanning" | "complete";
@@ -1121,6 +1379,7 @@ function mergeClaude(previous: ParsedTokenCall, candidate: ParsedTokenCall): Par
 export class TokenLogIngester {
   private readonly roots: DiscoveredLogRoot[];
   private readonly reader = new LogScanner();
+  private readonly agyParents = new AntigravityParentIndex();
   private files = new Map<string, Cursor>();
   private claudeCalls = new Map<string, ParsedTokenCall>();
   private queue: Promise<void> = Promise.resolve();
@@ -1169,6 +1428,8 @@ export class TokenLogIngester {
         if (!discovered.has(key)) discovered.set(key, { file, coverage });
       }
     }
+    const agyRoots = this.roots.filter((r) => r.source === "antigravity").map((r) => r.path);
+    const agyParentMap = agyRoots.length > 0 ? await this.agyParents.resolve(agyRoots) : new Map<string, string>();
     const ordered = [...discovered.values()].sort((a, b) =>
       b.file.mtimeMs - a.file.mtimeMs || a.file.path.localeCompare(b.file.path));
     const calls = new Map<string, ParsedTokenCall>();
@@ -1192,10 +1453,33 @@ export class TokenLogIngester {
         Object.assign(cursor, file);
         changed = true;
       }
+      if (cursor && file.source === "antigravity" && !cursor.parserState.parentSessionId) {
+        const dbParent = agyParentMap.get(cursor.parserState.sessionId) ?? null;
+        if (dbParent && dbParent !== cursor.parserState.sessionId) {
+          cursor.parserState.parentSessionId = dbParent;
+          cursor.parserState.agyLeadingSystem = false;
+          changed = true;
+        } else if (cursor.offset > 0 && cursor.parserState.agyLeadingSystem === undefined) {
+          const peeked = await peekAntigravityLeadingParent(file.path, file.fileId, cursor.parserState.sessionId);
+          if (peeked && peeked !== cursor.parserState.sessionId) {
+            cursor.parserState.parentSessionId = peeked;
+          }
+          cursor.parserState.agyLeadingSystem = false;
+          changed = true;
+        }
+      }
       if ((cursor?.offset ?? 0) < file.size && processed < maxFiles && readBytes < maxBytes) {
         processed++;
         if (!cursor) {
-          cursor = { ...file, offset: 0, parserState: createTokenParserState(file.source, file.path), partial: null };
+          const parserState = createTokenParserState(file.source, file.path);
+          if (file.source === "antigravity") {
+            const dbParent = agyParentMap.get(parserState.sessionId) ?? null;
+            if (dbParent && dbParent !== parserState.sessionId) {
+              parserState.parentSessionId = dbParent;
+              parserState.agyLeadingSystem = false;
+            }
+          }
+          cursor = { ...file, offset: 0, parserState, partial: null };
           this.files.set(key, cursor);
         }
         const pending = cursor;
@@ -1256,6 +1540,21 @@ export class TokenLogIngester {
         }
       }
     }
+    const parentLinksMap = new Map<string, TokenParentLink>();
+    for (const [sessionId, parentSessionId] of agyParentMap) {
+      if (sessionId && parentSessionId && sessionId !== parentSessionId) {
+        parentLinksMap.set(`antigravity:${sessionId}`, { source: "antigravity", sessionId, parentSessionId });
+      }
+    }
+    for (const cursor of this.files.values()) {
+      const { source, sessionId, parentSessionId } = cursor.parserState;
+      if (parentSessionId && sessionId && parentSessionId !== sessionId) {
+        const key = `${source}:${sessionId}`;
+        if (!parentLinksMap.has(key)) {
+          parentLinksMap.set(key, { source, sessionId, parentSessionId });
+        }
+      }
+    }
     backfill.status = backfill.files === 0 ? "empty"
       : backfill.filesDone < backfill.files ? "scanning" : "complete";
     const coverage = JSON.stringify({ roots, backfill });
@@ -1264,6 +1563,7 @@ export class TokenLogIngester {
     return {
       calls: [...calls.values()],
       replacedKeys: [...replaced.values()],
+      parentLinks: [...parentLinksMap.values()],
       roots,
       backfill,
       changed,

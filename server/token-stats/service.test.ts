@@ -295,3 +295,73 @@ test("directory sync maps custom project names and paginated workspace entries v
   assert.equal(refreshed.sessions[0]?.agentId, "agent-ws");
   assert.equal(refreshed.sessions[0]?.project, "Custom Display");
 });
+
+test("service rolls up /swarm worker tokens into the coordinator session and project across persisted restarts", async (t) => {
+  const root = await mkdtemp(join(await realpath(tmpdir()), "paseo-token-swarm-service-"));
+  const filePath = join(root, "token-stats.json");
+  const brain = join(root, "brain");
+  const coordId = "4aeab8fd-872a-4ef7-9cc4-9830baf6a415";
+  const workerId = "b9b36d7e-4c97-4929-849b-be7ac880c3d0";
+
+  const coordLog = join(brain, coordId, ".system_generated", "logs", "transcript.jsonl");
+  const workerLog = join(brain, workerId, ".system_generated", "logs", "transcript.jsonl");
+  await mkdir(dirname(coordLog), { recursive: true });
+  await mkdir(dirname(workerLog), { recursive: true });
+  await writeFile(coordLog, [
+    JSON.stringify({ step_index: 0, type: "USER_INPUT", status: "DONE", created_at: new Date().toISOString(), content: "/swarm go" }),
+    logRow(1, 100).trim(),
+  ].join("\n") + "\n");
+  await writeFile(workerLog, [
+    JSON.stringify({ step_index: 0, type: "SYSTEM_MESSAGE", status: "DONE", created_at: new Date().toISOString(), content: "sender=system [swarm] #1" }),
+    JSON.stringify({ step_index: 1, type: "SYSTEM_MESSAGE", status: "DONE", created_at: new Date().toISOString(), content: `sender=${coordId} assignment` }),
+    logRow(2, 400).trim(),
+  ].join("\n") + "\n");
+
+  const paseo = host(async () => ({
+    entries: [{
+      agent: {
+        id: "agent-coord",
+        provider: "antigravity",
+        title: "Swarm Main",
+        cwd: "/repos/paseo-plus",
+        runtimeInfo: { sessionId: coordId },
+      },
+    }] as AgentPage["entries"],
+  }));
+
+  const service1 = createTokenStatsService({
+    filePath,
+    store: new TokenStatsStore(),
+    ingester: new TokenLogIngester({ roots: [{ source: "antigravity", path: brain, archived: false }] }),
+  });
+  let service2: ReturnType<typeof createTokenStatsService> | null = null;
+  t.after(async () => {
+    await service1.close();
+    if (service2) await service2.close();
+    await rm(root, { recursive: true, force: true });
+  });
+
+  const snap1 = await service1.read({ ...query, forceRefresh: true }, paseo);
+  assert.equal(snap1.paseoShare, 1);
+  assert.equal(snap1.sessions.length, 1);
+  assert.equal(snap1.sessions[0]?.sessionId, coordId);
+  assert.equal(snap1.sessions[0]?.output, 500);
+  assert.equal(snap1.sessions[0]?.subagentCalls, 1);
+  assert.equal(snap1.projects.length, 1);
+  assert.equal(snap1.projects[0]?.label, "paseo-plus");
+  await service1.close();
+
+  // Reload in a fresh service instance to verify persistence + parentLinks round-trip.
+  service2 = createTokenStatsService({
+    filePath,
+    store: new TokenStatsStore(),
+    ingester: new TokenLogIngester({ roots: [{ source: "antigravity", path: brain, archived: false }] }),
+  });
+  const snap2 = await service2.read({ ...query, forceRefresh: true }, paseo);
+  assert.equal(snap2.paseoShare, 1);
+  assert.equal(snap2.sessions.length, 1);
+  assert.equal(snap2.sessions[0]?.output, 500);
+  assert.equal(snap2.sessions[0]?.subagentCalls, 1);
+  await service2.close();
+  service2 = null;
+});
