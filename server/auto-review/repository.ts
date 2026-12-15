@@ -5,7 +5,7 @@ import { homedir, tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import type { MergeTarget } from "../factory/local-checks";
-import { containsCredential, featureBranch, readOnlyFileTool, sensitive, type Operation } from "./policy";
+import { containsCredential, factorySensitive, featureBranch, readOnlyFileTool, sensitive, type Operation } from "./policy";
 
 const runFile = promisify(execFile);
 
@@ -124,7 +124,6 @@ function inside(root: string, path: string) {
 }
 
 async function relatedReadRoot(root: string, target: string, signal: AbortSignal) {
-  if (sensitive(target, false)) return;
   const repo = await verifiedGit(root, signal);
   if (!repo) return;
   const common = await repo.git("rev-parse", "--path-format=absolute", "--git-common-dir");
@@ -151,7 +150,7 @@ async function relatedReadRoot(root: string, target: string, signal: AbortSignal
 }
 
 async function tempReadRoot(root: string, path: string, target: string) {
-  if (!isAbsolute(path) || sensitive(target, false)) return;
+  if (!isAbsolute(path)) return;
   const resolved = process.platform === "darwin" && /^\/(?:tmp|var)(?:\/|$)/.test(target) ? "/private" + target : target;
   if (inside(dirname(root), resolved)) return;
   const candidates = new Set<string>([tmpdir()]);
@@ -210,11 +209,14 @@ async function toolProof(op: Extract<Operation, { kind: "tool" }>, cwd: string, 
       }
     }
     let base = root;
-    const guidance = guidanceRoot(path, target);
+    const read = key === "filePath" && !op.mcp && !op.oldPath && !op.newPath && readOnlyFileTool(op.toolName, op.detailType);
+    const stageRead = stageReview && read;
+    const requested = stageRead && !isAbsolute(path) ? target : path;
+    const guidance = guidanceRoot(requested, target);
     if (guidance || !inside(root, target)) {
-      const read = key === "filePath" && !op.mcp && !op.oldPath && !op.newPath && readOnlyFileTool(op.toolName, op.detailType);
-      if (guidance && (!read || !stageReview)) throw new Error("Guidance is read only");
-      const temp = read && !guidance ? await tempReadRoot(root, path, target) : undefined;
+      if (guidance && !stageRead) throw new Error("Guidance is read only");
+      if (stageRead ? factorySensitive(target) : sensitive(target, false)) throw new Error("Sensitive target");
+      const temp = read && !guidance ? await tempReadRoot(root, requested, target) : undefined;
       const related = guidance ?? temp?.root ?? (read ? await relatedReadRoot(root, target, signal) : undefined);
       if (temp) target = temp.resolved;
       if (!related || !inside(related, target) || await realpath(related) !== related) throw new Error("Unrelated target");
@@ -244,7 +246,8 @@ async function toolProof(op: Extract<Operation, { kind: "tool" }>, cwd: string, 
         throw new Error("Indirect local target");
       }
       if (guidance && !directory) await verifyGuidance(current, info, signal);
-      entries.push({ key, index, device: info.dev, inode: info.ino, modified: info.ctimeMs, size: info.size });
+      const identity = { key, index, device: info.dev, inode: info.ino, mode: info.mode, uid: info.uid, gid: info.gid };
+      entries.push(stageRead && directory ? identity : { ...identity, modified: info.ctimeMs, size: info.size });
     }
   }
   return { root, device: rootInfo.dev, inode: rootInfo.ino, entries };
@@ -256,8 +259,8 @@ export async function localProof(operation: Operation, cwd: string, signal: Abor
   if (operation.command.startsWith("git ") && operation.command !== "git --version" && !await verifiedGit(cwd, signal)) {
     throw new Error("Unverified repository root");
   }
-  const script = /^(?:npm|pnpm|yarn) (?:run )?(test|check|typecheck|lint|build)$/.exec(operation.command)?.[1];
-  const path = script ? "package.json" : operation.path;
+  const script = /^(?:npm|pnpm|yarn|bun) (?:run )?(test|check|typecheck|lint|build)$/.exec(operation.command)?.[1];
+  const path = operation.path ?? (script ? "package.json" : undefined);
   if (!path) return null;
   let current = await realpath(cwd);
   for (const part of path.split("/")) {
@@ -278,12 +281,32 @@ export async function localProof(operation: Operation, cwd: string, signal: Abor
   return { directory, size: info.size, device: info.dev, inode: info.ino, modified: info.ctimeMs };
 }
 
-function safeScript(scripts: Record<string, unknown>, name: string, stageReview = false): boolean {
+const basicScript = /^(?:tsc --noEmit|eslint \.|vitest run|jest|node --test(?: [\w][\w/-]*\.test\.[cm]?[jt]s)*)$/;
+
+function safeScript(scripts: Record<string, unknown>, name: string, stageReview = false, verified = new Map<string, boolean>()): boolean {
   const value = scripts[name];
   if (typeof value !== "string" || "pre" + name in scripts || "post" + name in scripts) return false;
-  if (stageReview && name === "build" && /^(?:tsc(?: -b)?|vite build|tsc -b && vite build)$/.test(value)) return true;
-  if (name === "check" && value === "npm run typecheck && npm test") {
-    return safeScript(scripts, "typecheck") && safeScript(scripts, "test");
+  if (!stageReview) {
+    if (name === "check" && value === "npm run typecheck && npm test") {
+      return safeScript(scripts, "typecheck") && safeScript(scripts, "test");
+    }
+    return basicScript.test(value);
   }
-  return /^(?:tsc --noEmit|eslint \.|vitest run|jest|node --test(?: [\w][\w/-]*\.test\.[cm]?[jt]s)*)$/.test(value);
+  if (/[\r\n]/.test(value)) return false;
+  if (verified.has(name)) return verified.get(name)!;
+  verified.set(name, false);
+  const valid = value.split("&&").every(part => {
+    const step = part.trim().replace(/[ \t]+/g, " ");
+    const child = /^npm (?:run )?(typecheck|lint|test|check)$/.exec(step);
+    if (child) return safeScript(scripts, child[1], true, verified);
+    if (name === "build" && /^(?:tsc(?: -b)?|vite build)$/.test(step)) return true;
+    if (step.startsWith("node --test ")) {
+      return step.slice("node --test ".length).split(" ").every(path =>
+        /^(?:\.\/)?(?:[\w][\w.-]*\/)*[\w][\w.-]*\.test\.[cm]?[jt]s$/.test(path));
+    }
+    if (/^eslint (?:\.|[\w][\w.-]*(?:\/[\w][\w.-]*)*)(?: --max-warnings 0)?$/.test(step)) return true;
+    return basicScript.test(step);
+  });
+  verified.set(name, valid);
+  return valid;
 }

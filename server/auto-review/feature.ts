@@ -6,7 +6,7 @@ import type { PluginHookContext, PluginHookEvents, PluginServerContext } from "@
 import { autoReviewSettings, readReviews, type ReviewRecord } from "../../shared/auto-review";
 import { withAbort } from "../next-prompt/predictor";
 import { collectContext, continuation, injection } from "./context";
-import { authorizedShape, classifyOperation, explicitProhibition, restriction, onceActions, sensitive } from "./policy";
+import { authorizedShape, classifyOperation, explicitProhibition, factorySensitive, restriction, onceActions, sensitive } from "./policy";
 import { localProof, publicationTarget, verifyApprovedMerge } from "./repository";
 import { assessment, verdict, type Reviewer } from "./reviewer";
 import { guardianBackend } from "./guardian";
@@ -155,7 +155,7 @@ export function registerAutoReview(
     const { agent, request } = event;
     if (closed || ctx.signal.aborted || agent.provider !== "antigravity" ||
         agent.parentAgentId || !agent.workspaceId || !agent.cwd || agent.cwd.length > 1024 ||
-        sensitive(agent.cwd, false) || injection.test(agent.cwd)) {
+        (checks?.stageId ? factorySensitive(agent.cwd) : sensitive(agent.cwd, false)) || injection.test(agent.cwd)) {
       if (!closed && !ctx.signal.aborted) {
         logReview({
           event: "skip", skip: "enqueue_guard", agent: agent.id.slice(0, 8),
@@ -296,9 +296,9 @@ export function registerAutoReview(
         detail = "continuation";
         return;
       }
-      const operations = () => checks?.stageId ? factoryOperations(checks, operation) : [operation];
-      const segments = operations();
-      if (!segments) { detail = "factory_stage"; return; }
+      const proofTargets = () => checks?.stageId ? factoryOperations(checks, operation) : [operation];
+      const targets = proofTargets();
+      if (!targets) { detail = "factory_stage"; return; }
       const merge = checks?.stageId === "closing" && checks.approvedMerge && matchesMerge(operation, checks.approvedMerge)
         ? structuredClone(checks.approvedMerge) : undefined;
       const prohibited = explicitProhibition(instruction, operation);
@@ -320,7 +320,7 @@ export function registerAutoReview(
         if (!isDeepStrictEqual(merge, checks?.approvedMerge)) throw new Error("Merge target changed");
         await verifyApprovedMerge(merge, agent.cwd, signal);
       };
-      const collectProofs = () => Promise.all(segments.map(segment => localProof(segment, agent.cwd, signal, !!checks?.stageId)));
+      const collectProofs = () => Promise.all(targets.map(item => localProof(item, agent.cwd, signal, !!checks?.stageId)));
       await withAbort(verifyMerge(), signal);
       detail = "local_proof";
       const proofs = await withAbort(collectProofs(), signal);
@@ -369,9 +369,12 @@ export function registerAutoReview(
         detail = "settings_changed"; return;
       }
       const recheck = await currentTurn(handle, event, signal, checks);
+      if (!recheck.ok) { detail = "turn_" + recheck.skip; return; }
       if (!isDeepStrictEqual(recheck, turn)) { detail = "turn_changed"; return; }
-      if (!isDeepStrictEqual(segments, operations()) ||
-          !isDeepStrictEqual(proofs, await withAbort(collectProofs(), signal))) { detail = "proof_changed"; return; }
+      detail = "proof_changed";
+      if (!isDeepStrictEqual(targets, proofTargets()) ||
+          !isDeepStrictEqual(proofs, await withAbort(collectProofs(), signal))) return;
+      detail = null;
       signal.throwIfAborted();
       if (closed || !isDeepStrictEqual(incoming, event) || state.id !== turn.turnId || limited(state)) {
         detail = "state_changed"; return;
@@ -400,7 +403,7 @@ export function registerAutoReview(
       if (record && !job?.confirm) {
         if (timeout.aborted) record.reason = "timeout";
         else if (signal.aborted) record.reason = "canceled";
-        else if (record.reason !== "target") record.reason = "error";
+        else if (record.reason !== "target" && record.reason !== "changed") record.reason = "error";
       }
     } finally {
       if (job && jobs.get(jobKey) === job) jobs.delete(jobKey);
