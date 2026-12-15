@@ -10,6 +10,7 @@ export const autoReviewSchema = z.strictObject({
   fallback: z.boolean().default(true),
   model: reviewModelId.default(REVIEW_MODEL),
   effort: reviewEffort.default("medium"),
+  allowExplicitHighRisk: z.boolean().default(false),
 });
 export type AutoReviewSettings = z.infer<typeof autoReviewSchema>;
 
@@ -52,7 +53,7 @@ const reviewRecord = z.strictObject({
   turn: z.number(),
   kind: z.enum(["inspect", "test", "push", "pr", "tabs", "providers", "models", "command", "tool", "other"]),
   decision: z.enum(["allow", "deny", "manual"]),
-  risk: z.enum(["low", "medium", "high", "unknown"]),
+  risk: z.enum(["low", "medium", "high", "critical", "unknown"]),
   reason: z.enum(Object.keys(reviewReasons) as [keyof typeof reviewReasons, ...(keyof typeof reviewReasons)[]]),
 });
 export type ReviewRecord = z.infer<typeof reviewRecord>;

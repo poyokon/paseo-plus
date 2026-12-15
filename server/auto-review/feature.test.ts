@@ -137,11 +137,11 @@ function fixture(review: Reviewer = async () => allow, timeout = 3000, cwd = pro
 }
 
 test("defaults to Gemini Auto and Astra Medium, honors a different model and selects a one-time action", async () => {
-  assert.deepEqual(autoReviewSchema.parse({}), { enabled: true, backend: "guardian", fallback: true, model: "gpt-6.3-astra", effort: "medium" });
+  assert.deepEqual(autoReviewSchema.parse({}), { enabled: true, backend: "guardian", fallback: true, model: "gpt-6.3-astra", effort: "medium", allowExplicitHighRisk: false });
   assert.equal(autoReviewSchema.safeParse({ model: "--config" }).success, false);
   assert.equal(autoReviewSchema.safeParse({ effort: "invalid" }).success, false);
   const f = fixture(async (_, values) => values.model === "gpt-6.2-sol" && values.effort === "low" ? allow : null);
-  f.settings.values = { enabled: true, backend: "guardian", fallback: true, model: "gpt-6.2-sol", effort: "low" };
+  f.settings.values = { enabled: true, backend: "guardian", fallback: true, model: "gpt-6.2-sol", effort: "low", allowExplicitHighRisk: false };
   const req = command("git status");
   req.actions?.unshift({ id: "allow_always", label: "Always allow", behavior: "allow" });
   f.setRequest(req);
@@ -1102,7 +1102,7 @@ test("native pool evicts idle threads and resets when the user changes instructi
 
 test("legacy settings retain the opt-out, model and effort with Guardian defaults", () => {
   const legacy = { enabled: false, model: "existing-model", effort: "high" };
-  assert.deepEqual(autoReviewSchema.parse(legacy), { ...legacy, backend: "guardian", fallback: true });
+  assert.deepEqual(autoReviewSchema.parse(legacy), { ...legacy, backend: "guardian", fallback: true, allowExplicitHighRisk: false });
 });
 
 test("non-shell tools use configured fallback or stay manual without native mapping", async (t) => {
@@ -1685,5 +1685,78 @@ test("sudo, rm, deploy and general flags reach semantic review while keeping hig
     assert.doesNotMatch(doneLog, /secret-marker/);
   } finally {
     console.log = originalLog;
+  }
+});
+
+test("allowExplicitHighRisk approves only explicit interactive high-risk decisions while keeping critical, medium-auth and factory workers manual", async (t) => {
+  const op = { kind: "command", command: "sudo systemctl restart worker@0.service", outsideSandbox: true } as const;
+  assert.equal(verdict({ decision: "allow", authorization: "explicit", risk: "high" }, op, false), "manual");
+  assert.equal(verdict({ decision: "allow", authorization: "explicit", risk: "high" }, op, true), "allow");
+  assert.equal(verdict({ decision: "allow", authorization: "necessary", risk: "high" }, op, true), "manual");
+  assert.equal(verdict({ decision: "allow", authorization: "unclear", risk: "high" }, op, true), "manual");
+  assert.equal(verdict({ decision: "allow", authorization: "explicit", risk: "critical" }, op, true), "manual");
+  assert.equal(verdict({ decision: "deny", authorization: "forbidden", risk: "critical" }, op, true), "deny");
+
+  const sshEdit = "/opt/ops/tools/ssh app-runner \"python3 -c 'print(1)' && sudo systemctl restart worker@0.service\"";
+  const cases = [
+    { allowHigh: true, mode: "allow", riskLevel: "high", expectedResponses: 1, expectedDecision: "allow", expectedRisk: "high", expectedReason: "explicit" },
+    { allowHigh: false, mode: "allow", riskLevel: "high", expectedResponses: 0, expectedDecision: "manual", expectedRisk: "high", expectedReason: "risk" },
+    { allowHigh: true, mode: "medium", riskLevel: "high", expectedResponses: 0, expectedDecision: "manual", expectedRisk: "high", expectedReason: "unclear" },
+    { allowHigh: true, mode: "allow", riskLevel: "critical", expectedResponses: 0, expectedDecision: "manual", expectedRisk: "critical", expectedReason: "risk" },
+  ] as const;
+
+  for (const item of cases) {
+    const cli = await fakeGuardian(t, item.mode, item.riskLevel);
+    const f = fixture(undefined, 3000, project, cli.binary);
+    t.after(f.dispose);
+    f.settings.values.allowExplicitHighRisk = item.allowHigh;
+    f.user.text = "把全局配置改成 3.4 秒并滚动重启服务";
+    const req = command(sshEdit);
+    req.input = { ...req.input, BypassSandbox: true };
+    f.setRequest(req);
+    await f.start();
+    assert.equal(f.responses.length, item.expectedResponses, JSON.stringify(item));
+    assert.equal(f.history()[0].backend, "guardian", JSON.stringify(item));
+    assert.equal(f.history()[0].decision, item.expectedDecision, JSON.stringify(item));
+    assert.equal(f.history()[0].risk, item.expectedRisk, JSON.stringify(item));
+    assert.equal(f.history()[0].reason, item.expectedReason, JSON.stringify(item));
+  }
+
+  const started = latch();
+  const release = latch();
+  const toggling = fixture(async () => {
+    started.resolve();
+    await release.promise;
+    return { decision: "allow", authorization: "explicit", risk: "high" };
+  });
+  t.after(toggling.dispose);
+  toggling.settings.values.allowExplicitHighRisk = true;
+  const run = toggling.start();
+  await waitForReview(started.promise, run);
+  toggling.settings.values.allowExplicitHighRisk = false;
+  release.resolve();
+  await run;
+  assert.equal(toggling.responses.length, 0);
+  assert.equal(toggling.history()[0].reason, "changed");
+
+  const factoryHigh = fixture(async () => ({ decision: "allow", authorization: "explicit", risk: "high" }));
+  factoryHigh.settings.values.allowExplicitHighRisk = true;
+  factoryHigh.event.agent = { ...factoryHigh.event.agent, background: true };
+  factoryHigh.snapshot.background = true;
+  factoryHigh.snapshot.labels = { "paseo-plus.factory-run": "run", "paseo-plus.factory-role": "developer" };
+  const remove = registerLocalChecks("agent", {
+    cwd: project, workspaceId: "ws", runId: "run", requirement: "修复功能", stageId: "implement", role: "developer",
+    messageId: factoryHigh.user.clientMessageId, prompt: factoryHigh.user.text, current: () => true,
+  });
+  try {
+    factoryHigh.setRequest(command("git status"));
+    await factoryHigh.start();
+    assert.equal(factoryHigh.reviews.length, 1);
+    assert.equal(factoryHigh.responses.length, 0);
+    assert.equal(factoryHigh.history()[0].risk, "high");
+    assert.equal(factoryHigh.history()[0].reason, "risk");
+  } finally {
+    remove();
+    await factoryHigh.dispose();
   }
 });

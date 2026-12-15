@@ -331,8 +331,10 @@ export function registerAutoReview(
       if (!result.success) return;
       const { risk, authorization } = result.data;
       record.risk = risk;
-      const decision = verdict(result.data, operation);
-      record.reason = risk === "high" ? "risk" : "unclear";
+      const allowHigh = !checks && values.allowExplicitHighRisk;
+      const decision = verdict(result.data, operation, allowHigh);
+      record.reason = risk === "critical" || (risk === "high" && (!allowHigh || authorization === "explicit"))
+        ? "risk" : "unclear";
       const nativeDenial = decision === "deny" && record.backend === "guardian";
       if (decision === "manual" || (!nativeDenial && (decision === "deny") !== prohibited)) return;
       record.reason = "changed";
