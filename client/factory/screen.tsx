@@ -14,7 +14,8 @@ import {
   FactoryProgressBar, factoryReadOnly, factoryStyles, FactoryTag, FactoryText, type FactoryTheme,
 } from "./ui";
 import {
-  IMPERIAL_COPY, isRunWorkspaceArchived, needsUserAttention, runProgressFraction, runTitle, stageTitle,
+  formatDetailSubtitle, IMPERIAL_COPY, isRunWorkspaceArchived, needsUserAttention, runProgressFraction, runTitle,
+  stageTitle,
 } from "./model";
 import {
   activeRunningRuns, attentionQueueRuns, DEFAULT_OVERVIEW_FILTER, deletableRunIds,
@@ -70,7 +71,6 @@ function OverviewRunDetail({
       <View style={factoryStyles.row}>
         <FactoryButton theme={theme} icon="ArrowLeft" label={backLabel} onPress={onBack} />
         {!workspaceArchived && <FactoryButton theme={theme} icon="FolderOpen" label="打开工作区看板" onPress={openWorkspace} />}
-        {workspaceArchived && <FactoryTag theme={theme} icon="Archive" label="工作区已归档 · 只读记录视图" tone="muted" />}
       </View>
       <FactoryRunRecordDetail props={props} run={run} snapshot={snapshot} readOnly={readOnly} overview workspaceArchived={workspaceArchived} />
     </View>
@@ -192,9 +192,7 @@ function DeskMemorialView({
   const { theme, host, navigation } = props;
   const { colors } = theme;
   const openWorkspace = useOpenWorkspaceBoard(run, host.id, navigation);
-  const location = [run.projectName.trim(), run.workspaceName.trim()]
-    .filter((value, index, list) => value && list.indexOf(value) === index)
-    .join(" / ");
+  const location = formatDetailSubtitle(run);
 
   return (
     <View style={factoryStyles.stack}>

@@ -16,9 +16,12 @@ const loader = registerHooks({
 
 const { FACTORY_SCREEN_ID, FACTORY_STAGE_IDS, FACTORY_STAGE_META, FactoryRunSchema, FactorySettingsSchema, canRejectRework, manualCompleteTarget } = await import("../../shared/factory");
 const {
-  showStartedFactory, FLOW_MAIN_STAGES, IMPERIAL_COPY, buildDecisionBrief, buildFlowView, buildRosterCards, formatElapsed, pickWorkspaceRun, runProgressFraction, summarizeWorkspaceBadge,
-  navigateFactoryAgent, permissionDisabled, localCheckHint, buildFlowGrid, deriveRunStatus, deriveStageStatus, needsUserAttention, runStatusPresentation, factoryPlatformName, gateDecision, stageTitle, safeFactoryUrl, runTitle,
-  isWorkspaceArchived, isRunWorkspaceArchived, partitionProjectRuns, gateActionKinds, controlActionKinds, historyEventLabel,
+  showStartedFactory, FLOW_MAIN_STAGES, IMPERIAL_COPY, buildDecisionBrief, buildFlowView, buildRosterCards,
+  formatDetailSubtitle, formatElapsed, formatRunElapsed, formatRunProgressSummary, pickWorkspaceRun,
+  runProgressFraction, summarizeWorkspaceBadge, navigateFactoryAgent, permissionDisabled, localCheckHint,
+  buildFlowGrid, deriveRunStatus, deriveStageStatus, needsUserAttention, runStatusPresentation, factoryPlatformName,
+  gateDecision, stageTitle, safeFactoryUrl, runTitle, isWorkspaceArchived, isRunWorkspaceArchived,
+  partitionProjectRuns, gateActionKinds, controlActionKinds, historyEventLabel,
 } = await import("./model");
 const {
   createFactoryStore, openFactoryPanel, factoryPanelRunId, createFactoryClock, createFactoryDrafts,
@@ -1148,27 +1151,174 @@ test("buildDecisionBrief summarizes permissions, all gate kinds, paused and fail
 
 test("runProgressFraction tracks completed, skipped and current stages cleanly and IMPERIAL_COPY is populated", () => {
   const fresh = factoryRun();
-  assert.deepEqual(runProgressFraction(fresh), { completed: 0, total: 9, ratio: 0 });
+  assert.deepEqual(runProgressFraction(fresh), { completed: 0, total: 10, ratio: 0 });
 
   const quickFix = factoryRun({ skipDesign: true, currentStageId: "implement" });
   quickFix.stages.find(s => s.id === "intake")!.status = "passed";
-  assert.deepEqual(runProgressFraction(quickFix), { completed: 1, total: 8, ratio: 1 / 8 });
+  assert.deepEqual(runProgressFraction(quickFix), { completed: 1, total: 9, ratio: 1 / 9 });
 
   const inRework = factoryRun({ currentStageId: "rework", reworkCount: 1 });
   for (const id of ["intake", "design", "implement"] as const) {
     inRework.stages.find(s => s.id === id)!.status = "passed";
   }
   inRework.stages.find(s => s.id === "test")!.status = "rework";
-  assert.deepEqual(runProgressFraction(inRework), { completed: 3, total: 9, ratio: 3 / 9 });
+  assert.deepEqual(runProgressFraction(inRework), { completed: 3, total: 10, ratio: 3 / 10 });
+
+  const doneStandard = factoryRun({ status: "completed", currentStageId: "completed" });
+  assert.deepEqual(runProgressFraction(doneStandard), { completed: 10, total: 10, ratio: 1 });
 
   const done = factoryRun({ status: "completed", currentStageId: "completed", skipDesign: true, stages: [] });
-  assert.deepEqual(runProgressFraction(done), { completed: 8, total: 8, ratio: 1 });
+  assert.deepEqual(runProgressFraction(done), { completed: 9, total: 9, ratio: 1 });
 
   const sparseMid = factoryRun({ currentStageId: "deliver", stages: [] });
-  assert.deepEqual(runProgressFraction(sparseMid), { completed: 4, total: 9, ratio: 4 / 9 });
+  assert.deepEqual(runProgressFraction(sparseMid), { completed: 4, total: 10, ratio: 4 / 10 });
 
   assert.equal(IMPERIAL_COPY.desk, "御批案头");
   assert.equal(IMPERIAL_COPY.approveClose, "准奏 · 合并结案");
   assert.equal(IMPERIAL_COPY.completeVerified, "核验已合并 · 结案");
   assert.ok(Object.values(IMPERIAL_COPY).every(value => value.trim().length > 0));
+});
+
+test("formatDetailSubtitle omits project and workspace names already present in runTitle or run.title", () => {
+  const longPrompt = "审查软件工厂详情页并优化重复标题和返工提示展示";
+  const sameAsTitle = factoryRun({
+    id: "683dfd99",
+    projectName: "poyokon/dev/paseo-plus",
+    workspaceName: longPrompt,
+    title: longPrompt,
+  });
+  assert.equal(formatDetailSubtitle(sameAsTitle), "");
+
+  const ellipsizedTitle = factoryRun({
+    id: "683dfd99",
+    projectName: "poyokon/dev/paseo-plus",
+    workspaceName: longPrompt,
+    title: "审查软件工厂详情页并优化…",
+  });
+  assert.equal(formatDetailSubtitle(ellipsizedTitle), "poyokon/dev/paseo-plus");
+
+  const ellipsizedWithProjectPrefix = factoryRun({
+    id: "683dfd99",
+    factoryName: "poyokon/dev/paseo-plus · 683dfd",
+    projectName: "poyokon/dev/paseo-plus",
+    workspaceName: longPrompt,
+    title: "审查软件工厂详情页并优化…",
+  });
+  assert.equal(formatDetailSubtitle(ellipsizedWithProjectPrefix), "");
+
+  const distinctWorkspace = factoryRun({
+    id: "683dfd99",
+    projectName: "poyokon/dev/paseo-plus",
+    workspaceName: "feat-detail-ux",
+    title: "优化详情页",
+  });
+  assert.equal(formatDetailSubtitle(distinctWorkspace), "poyokon/dev/paseo-plus");
+
+  const customFactory = factoryRun({
+    id: "683dfd99",
+    factoryName: "自定义流水线",
+    projectName: "poyokon/dev/paseo-plus",
+    workspaceName: "feat-detail-ux",
+    title: "优化详情页",
+  });
+  assert.equal(formatDetailSubtitle(customFactory), "poyokon/dev/paseo-plus / feat-detail-ux");
+
+  const sameProjectAndWorkspace = factoryRun({
+    id: "683dfd99",
+    factoryName: "自定义流水线",
+    projectName: "poyokon/dev/paseo-plus",
+    workspaceName: "poyokon/dev/paseo-plus",
+    title: "优化详情页",
+  });
+  assert.equal(formatDetailSubtitle(sameProjectAndWorkspace), "poyokon/dev/paseo-plus");
+});
+
+test("formatRunProgressSummary and formatRunElapsed stay consistent with 10 flowchart tiles and show total elapsed on terminal runs", () => {
+  const completedAt = "2026-01-01T22:36:15.000Z";
+  const completedRun = factoryRun({
+    status: "completed",
+    currentStageId: "completed",
+    createdAt: startedAt,
+    updatedAt: completedAt,
+    completedAt,
+  });
+  completedRun.stages.find(s => s.id === "completed")!.startedAt = completedAt;
+  completedRun.stages.find(s => s.id === "completed")!.finishedAt = completedAt;
+  assert.equal(formatRunProgressSummary(completedRun), "已办结 · 共历经 10 阶段");
+  assert.equal(formatRunElapsed(completedRun, Date.parse(completedAt)), "总耗时 22 小时 36 分 15 秒");
+
+  const skippedDone = factoryRun({
+    status: "completed",
+    currentStageId: "completed",
+    skipDesign: true,
+    createdAt: startedAt,
+    updatedAt,
+    completedAt: updatedAt,
+  });
+  assert.equal(formatRunProgressSummary(skippedDone), "已办结 · 共通过 9 / 9 阶段（跳过 1 阶）");
+
+  const canceledRun = factoryRun({
+    status: "canceled",
+    currentStageId: "implement",
+    createdAt: startedAt,
+    updatedAt,
+    completedAt: null,
+  });
+  canceledRun.stages.find(s => s.id === "intake")!.status = "passed";
+  canceledRun.stages.find(s => s.id === "design")!.status = "passed";
+  assert.equal(formatRunProgressSummary(canceledRun), "已终止于 研发实现 · 2 / 10 阶段");
+  assert.equal(formatRunElapsed(canceledRun, Date.parse(updatedAt)), "总耗时 1 分 30 秒");
+
+  const activeRun = factoryRun({
+    status: "running",
+    currentStageId: "test",
+    currentRole: "tester",
+    createdAt: startedAt,
+    updatedAt,
+  });
+  for (const id of ["intake", "design", "implement"] as const) {
+    activeRun.stages.find(s => s.id === id)!.status = "passed";
+  }
+  activeRun.stages.find(s => s.id === "test")!.startedAt = startedAt;
+  assert.equal(formatRunProgressSummary(activeRun), "3 / 10 阶段 · 测试验收 · 测试");
+  assert.equal(formatRunElapsed(activeRun, Date.parse(updatedAt)), "耗时 1 分 30 秒");
+  assert.equal(formatRunElapsed(factoryRun(), Date.parse(updatedAt)), null);
+});
+
+test("buildFlowView marks rework active only while rework is live, paused, waiting or failed on rework", () => {
+  const completedWithRework = factoryRun({
+    status: "completed",
+    currentStageId: "completed",
+    reworkCount: 3,
+  });
+  completedWithRework.history.push({
+    id: "r1", at: updatedAt, event: "changes_requested", detail: "状态 CHANGES_REQUESTED", stageId: "review", role: "reviewer", agentId: null,
+  });
+  const completedFlow = buildFlowView(completedWithRework);
+  assert.equal(completedFlow.rework.active, false);
+  assert.equal(completedFlow.rework.summary, "状态 CHANGES_REQUESTED");
+  assert.ok(completedFlow.rework.loops.every(loop => !loop.active));
+
+  const canceledOnRework = factoryRun({ status: "canceled", currentStageId: "rework", reworkCount: 1 });
+  assert.equal(buildFlowView(canceledOnRework).rework.active, false);
+
+  const pastRework = factoryRun({ status: "running", currentStageId: "closing", reworkCount: 2 });
+  assert.equal(buildFlowView(pastRework).rework.active, false);
+
+  const failedOnRework = factoryRun({ status: "failed", currentStageId: "rework", reworkCount: 1 });
+  assert.equal(buildFlowView(failedOnRework).rework.active, true);
+
+  const pausedOnRework = factoryRun({ status: "paused", currentStageId: "rework", reworkCount: 1 });
+  assert.equal(buildFlowView(pausedOnRework).rework.active, true);
+
+  const escalatedRework = factoryRun({
+    status: "waiting_gate",
+    currentStageId: "review",
+    reworkCount: 3,
+    pendingGate: {
+      id: "esc", kind: "rework_escalation", stageId: "review", nextStageId: "rework",
+      title: "返工超限", summary: "确认是否继续", createdAt: updatedAt, allowCleanupToggle: false,
+    },
+  });
+  assert.equal(buildFlowView(escalatedRework).rework.active, true);
 });

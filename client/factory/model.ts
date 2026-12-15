@@ -277,6 +277,25 @@ export function runTitle(run: FactoryRun) {
   return factoryRunTitle(run);
 }
 
+export function formatDetailSubtitle(run: FactoryRun): string {
+  const title = runTitle(run);
+  const rawTitle = run.title.trim();
+  const titleStem = rawTitle.replace(/(?:…|\.{3})$/, "").trim();
+  const project = run.projectName.trim();
+  const workspace = run.workspaceName.trim();
+  const parts: string[] = [];
+  if (project && !title.includes(project)) parts.push(project);
+  const workspaceDuplicatesTitle = Boolean(
+    workspace && (
+      workspace === rawTitle ||
+      title.includes(workspace) ||
+      (titleStem.length >= 8 && workspace.startsWith(titleStem))
+    ),
+  );
+  if (workspace && workspace !== project && !workspaceDuplicatesTitle) parts.push(workspace);
+  return parts.join(" / ");
+}
+
 export function safeFactoryUrl(value: string) {
   if (!/^https?:\/\/[^/?#]/i.test(value) || /[\s<>\\\u0000-\u001f\u007f]/.test(value)) return null;
   try {
@@ -378,6 +397,7 @@ export function buildFlowView(run: FactoryRun) {
   const onRework = run.currentStageId === "rework" || run.pendingGate?.nextStageId === "rework" ||
     (run.currentStageId === "test" && reworkRecord?.status === "passed" &&
       testRecord?.reworkRound === run.reworkCount && run.reworkCount > 0);
+  const reworkActive = run.status !== "completed" && run.status !== "canceled" && onRework;
   const loops = FLOW_REWORK_LOOPS.map(([from, via, to]) => {
     const rejection = run.history.findLast(entry =>
       entry.stageId === from && ["rework", "changes_requested", "reject_rework"].includes(entry.event),
@@ -385,7 +405,7 @@ export function buildFlowView(run: FactoryRun) {
     const source = stages.get(from);
     return {
       from, via, to,
-      active: onRework && isActiveRun(run) &&
+      active: reworkActive &&
         (lastRejection ? lastRejection.stageId === from : source?.status === "rework"),
       used: Boolean(rejection || source?.status === "rework"),
       summary: rejection?.detail ?? (source?.status === "rework" ? source.summary ?? source.findings[0] : null),
@@ -401,6 +421,7 @@ export function buildFlowView(run: FactoryRun) {
     }),
     rework: {
       ...node("rework"),
+      active: reworkActive,
       loops,
       round: `${run.reworkCount} / ${run.maxAutoRework}`,
       summary: lastRejection?.detail ?? loops.find(loop => loop.active)?.summary ??
@@ -755,8 +776,7 @@ export function buildDecisionBrief(run: FactoryRun, workspaceArchived = false): 
 }
 
 export function runProgressFraction(run: FactoryRun): { completed: number; total: number; ratio: number } {
-  const workStages = FLOW_MAIN_STAGES.filter(id => !FACTORY_STAGE_META[id].isTerminal);
-  const activeStages = workStages.filter(id => deriveStageStatus(run, id) !== "skipped");
+  const activeStages = FLOW_MAIN_STAGES.filter(id => deriveStageStatus(run, id) !== "skipped");
   const total = Math.max(1, activeStages.length);
   if (run.status === "completed") {
     return { completed: total, total, ratio: 1 };
@@ -770,4 +790,30 @@ export function runProgressFraction(run: FactoryRun): { completed: number; total
   }
   const bounded = Math.min(total, Math.max(0, completed));
   return { completed: bounded, total, ratio: bounded / total };
+}
+
+export function formatRunProgressSummary(run: FactoryRun): string {
+  const progress = runProgressFraction(run);
+  if (run.status === "completed") {
+    const skipped = FLOW_MAIN_STAGES.length - progress.total;
+    return skipped > 0
+      ? `已办结 · 共通过 ${progress.completed} / ${progress.total} 阶段（跳过 ${skipped} 阶）`
+      : `已办结 · 共历经 ${progress.total} 阶段`;
+  }
+  if (run.status === "canceled") {
+    return `已终止于 ${stageTitle(run, run.currentStageId)} · ${progress.completed} / ${progress.total} 阶段`;
+  }
+  return `${progress.completed} / ${progress.total} 阶段 · ${stageTitle(run, run.currentStageId)} · ${FACTORY_ROLE_LABELS[run.currentRole]}`;
+}
+
+export function formatRunElapsed(run: FactoryRun, nowMs: number): string | null {
+  if (run.status === "completed" || run.status === "canceled") {
+    const total = formatElapsed(run.createdAt, run.completedAt ?? run.updatedAt, Date.parse(run.updatedAt));
+    return total === "—" ? null : `总耗时 ${total}`;
+  }
+  const stage = run.stages.find(item => item.id === run.currentStageId);
+  if (!stage?.startedAt) return null;
+  const running = run.status === "running" && !stage.finishedAt;
+  const elapsed = formatElapsed(stage.startedAt, stage.finishedAt, running ? nowMs : Date.parse(run.updatedAt));
+  return elapsed === "—" ? null : `耗时 ${elapsed}`;
 }
