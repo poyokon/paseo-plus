@@ -7,8 +7,9 @@ import { useMemo, useRef, useState } from "react";
 import { Pressable, View } from "react-native";
 import {
   FACTORY_LOCAL_CHECKS, FACTORY_GATE_POLICIES, FACTORY_GATE_POLICY_LABELS, FACTORY_ROLE_LABELS, FACTORY_STAGE_META,
-  FACTORY_TEMPLATES, FactorySettingsSchema, factoryControlRunRpc, factoryResolveGateRpc, factoryRespondPermissionRpc,
-  factorySettings, factoryStartRunRpc, manualCompleteTarget, mergeConfirmation, type FactoryControlRunInput,
+  FACTORY_TEMPLATES, FactorySettingsSchema, canResumeGateWorker, factoryControlRunRpc, factoryResolveGateRpc,
+  factoryRespondPermissionRpc, factorySettings, factoryStartRunRpc, isTimeoutGate, manualCompleteTarget,
+  mergeConfirmation, type FactoryControlRunInput,
   type FactoryOverviewSnapshot, type FactoryResolveGateInput, type FactoryRun, type FactoryProfileInfo,
   type FactorySettings, type FactoryStageId,
 } from "../../shared/factory";
@@ -345,11 +346,23 @@ export function FactoryGateCard({
   const parsed = extractGateChoices(gate.summary);
   const stageFindings = run.stages.find(stage => stage.id === gate.stageId)?.findings ?? [];
   const manualTarget = manualCompleteTarget(run);
-  const allowed = new Set(gateActionKinds(gate, workspaceArchived, Boolean(manualTarget)));
+  const resumable = canResumeGateWorker(run);
+  const timeoutGate = resumable && isTimeoutGate(gate);
+  const allowed = new Set(gateActionKinds(gate, workspaceArchived, Boolean(manualTarget), resumable));
+
+  const resumeOption: (Operation & { action: "resume" }) | null = allowed.has("resume") ? {
+    action: "resume",
+    variant: timeoutGate && !allowed.has("complete_verified") ? "primary" : undefined,
+    icon: "Play",
+    label: IMPERIAL_COPY.resumeWorker,
+    hint: "不中断当前岗位，接回原轮次继续等待或读取结果",
+    progress: "正在接回原岗位…",
+    success: "已接回原岗位继续等待",
+  } : null;
 
   const approveOption: (Operation & { action: "approve" }) | null = allowed.has("approve") ? {
     action: "approve",
-    variant: "primary",
+    variant: timeoutGate ? undefined : "primary",
     icon: retry ? "RotateCcw" : "CheckCircle2",
     label: release ? IMPERIAL_COPY.approveRelease
       : issue ? (target ? IMPERIAL_COPY.approveIssue : "重核立案目标")
@@ -405,7 +418,9 @@ export function FactoryGateCard({
   const constructiveOptions: (Operation & { action: FactoryResolveGateInput["action"] })[] = [];
   if (retry) {
     if (completeVerifiedOption) constructiveOptions.push(completeVerifiedOption);
+    if (timeoutGate && resumeOption) constructiveOptions.push(resumeOption);
     if (approveOption) constructiveOptions.push(approveOption);
+    if (!timeoutGate && resumeOption) constructiveOptions.push(resumeOption);
     if (rejectOption) constructiveOptions.push(rejectOption);
   } else {
     if (approveOption) constructiveOptions.push(approveOption);

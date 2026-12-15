@@ -2,6 +2,7 @@ import type { PluginSurfaceProps, PluginWorkspaceLayout } from "@getpaseo/plugin
 import {
   canRejectRework,
   factoryRunTitle,
+  isTimeoutGate,
   manualCompleteTarget,
   reviewStopped,
   FACTORY_PANEL_ID, FACTORY_ROLES,
@@ -190,14 +191,18 @@ export function gateActionKinds(
   gate: FactoryGate,
   workspaceArchived = false,
   canManualComplete = false,
+  canResumeWorker = false,
 ): FactoryResolveGateInput["action"][] {
   const allowManualComplete = canManualComplete &&
     (gate.kind === "close" || (gate.kind === "manual_intervention" && gate.stageId === "closing"));
   if (workspaceArchived) {
     return allowManualComplete ? ["complete_verified", "cancel"] : ["cancel"];
   }
+  const allowResume = canResumeWorker && gate.kind === "manual_intervention" && !reviewStopped(gate);
   const actions: FactoryResolveGateInput["action"][] = [];
+  if (allowResume && isTimeoutGate(gate)) actions.push("resume");
   if (!reviewStopped(gate)) actions.push("approve");
+  if (allowResume && !isTimeoutGate(gate)) actions.push("resume");
   if (allowManualComplete && gate.kind === "manual_intervention") actions.push("complete_verified");
   if (gate.kind === "issue_confirm") actions.push("skip");
   if (canRejectRework(gate)) actions.push("reject_rework");
@@ -541,6 +546,7 @@ export const IMPERIAL_COPY = {
   skipStage: "跳过此阶",
   pause: "暂缓督办",
   resume: "恢复督办",
+  resumeWorker: "继续等待原岗位",
   retryStage: "重办本阶",
   allow: "准行",
   deny: "驳回",

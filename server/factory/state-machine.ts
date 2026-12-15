@@ -557,8 +557,28 @@ export function applyGateDecision(run: FactoryRun, input: FactoryResolveGateInpu
     }
     return completeVerified(next, target, input.note?.trim() || MANUAL_COMPLETE_SUMMARY, !!input.note?.trim());
   }
-  const note = input.note?.trim() || (input.action === "approve" ? "" : gate.summary);
+  const note = input.note?.trim() || (input.action === "approve" ? "" : input.action === "resume" ? "继续等待原岗位" : gate.summary);
   if (input.action === "cancel") return cancel(next, note);
+  if (input.action === "resume") {
+    if (gate.kind !== "manual_intervention" || !isAutomatic(record.id)) {
+      throw new Error("仅可在人工处理门禁继续等待原岗位");
+    }
+    if (!record.agentId || !record.clientMessageId || record.role !== next.currentRole ||
+        next.roleAgents[next.currentRole]?.agentId !== record.agentId) {
+      throw new Error("缺少原岗位或轮次标识，请核对后显式重试");
+    }
+    next.status = "running";
+    next.pendingGate = null;
+    next.pendingPermission = null;
+    next.activeAgentId = record.agentId;
+    record.status = "running";
+    record.error = null;
+    record.finishedAt = null;
+    setRoleStatus(next, next.currentRole, "running");
+    log(next, "resume", note);
+    if (input.note?.trim()) next.history.at(-1)!.explicitNote = true;
+    return next;
+  }
   log(next, gate.kind === "issue_confirm" ? "issue_" + input.action : input.action, note);
   if (input.action === "reject_rework" || (input.action === "approve" && note)) {
     next.history.at(-1)!.explicitNote = !!input.note?.trim();

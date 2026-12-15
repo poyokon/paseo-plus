@@ -7,7 +7,8 @@ import { z } from "zod";
 import {
   FACTORY_GATE_POLICIES, FACTORY_GATE_POLICY_LABELS, FACTORY_PROVIDER_ID, FACTORY_STAGE_META,
   FACTORY_TEMPLATES, FACTORY_TIMELINE_KIND, FACTORY_TIMELINE_VERSION,
-  factoryRunTitle, mergeConfirmation, reviewStopped, canRejectRework, FactoryGatePolicySchema, FactoryTemplateIdSchema,
+  canResumeGateWorker, factoryRunTitle, isTimeoutGate, mergeConfirmation, reviewStopped, canRejectRework,
+  FactoryGatePolicySchema, FactoryTemplateIdSchema,
   type FactoryGate, type FactoryRun, type FactoryTemplateId, type FactoryTimelineData,
 } from "../../shared/factory";
 import type { FactoryOrchestrator } from "./orchestrator";
@@ -37,6 +38,7 @@ type Session = Context & {
   mode: z.infer<typeof providerMode>;
   runId: string | null;
   permissionGate?: FactoryGate;
+  permissionResumeDefault?: boolean;
   revision?: string;
   expectedStageId?: FactoryRun["currentStageId"];
   expectedRevision?: number;
@@ -126,6 +128,7 @@ export function createFactoryProvider(engine: FactoryOrchestrator) {
         if (session.permissionGate && session.permissionGate.id !== gate?.id) {
           emit({ type: "session.permission_resolved", sessionId, permissionId: session.permissionGate.id });
           session.permissionGate = undefined;
+          session.permissionResumeDefault = undefined;
         }
         session.expectedStageId = run.currentStageId;
         session.expectedRevision = run.revision;
@@ -134,7 +137,10 @@ export function createFactoryProvider(engine: FactoryOrchestrator) {
         if (replay && revision !== session.revision) publishTimeline(session, revision, run);
         session.revision = revision;
         if (gate && !session.permissionGate && capabilities.includes("permission")) {
+          const resumable = canResumeGateWorker(run);
+          const timeoutGate = resumable && isTimeoutGate(gate);
           session.permissionGate = gate;
+          session.permissionResumeDefault = timeoutGate;
           const issue = gate.kind === "issue_confirm";
           const cleanup = gate.allowCleanupToggle
             ? (run.cleanupWorktreeOnClose ? "批准后清理 Worktree 和分支。" : "批准后保留 Worktree 和分支。") : "";
@@ -144,9 +150,18 @@ export function createFactoryProvider(engine: FactoryOrchestrator) {
               .filter(Boolean).join("\n"),
             input: { runId: run.id, stage: gate.stageId, ...(gate.mergeTarget && { mergeTarget: gate.mergeTarget }) },
             actions: [
-              ...(reviewStopped(gate) ? [{ id: "cancel", label: "终止", behavior: "deny", variant: "secondary" } as const]
-                : [{ id: "approve", label: issue ? "创建 Issue" : gate.kind === "manual_intervention" ? "重试" : "批准",
-                behavior: "allow", variant: "primary" } as const]),
+              ...(reviewStopped(gate)
+                ? [{ id: "cancel", label: "终止", behavior: "deny", variant: "secondary" } as const]
+                : timeoutGate
+                  ? [
+                      { id: "resume", label: "继续等待", behavior: "allow", variant: "primary" } as const,
+                      { id: "approve", label: "重试", behavior: "allow", variant: "secondary" } as const,
+                    ]
+                  : [
+                      { id: "approve", label: issue ? "创建 Issue" : gate.kind === "manual_intervention" ? "重试" : "批准",
+                        behavior: "allow", variant: "primary" } as const,
+                      ...(resumable ? [{ id: "resume", label: "继续等待", behavior: "allow", variant: "secondary" } as const] : []),
+                    ]),
               ...(issue ? [{ id: "skip", label: "跳过建单", behavior: "deny", variant: "secondary" } as const]
                 : canRejectRework(gate) ? [{ id: "reject_rework", label: "打回", behavior: "deny", variant: "secondary" } as const]
                 : []),
@@ -269,12 +284,15 @@ export function createFactoryProvider(engine: FactoryOrchestrator) {
             const gate = session.permissionGate;
             if (!runId || gate?.id !== input.permissionId) return;
             const response = input.response;
-            const approve = response.behavior === "allow" &&
+            const resume = response.behavior === "allow" &&
+              (response.selectedActionId === "resume" ||
+                (!response.selectedActionId && Boolean(session.permissionResumeDefault)));
+            const approve = response.behavior === "allow" && !resume &&
               (!response.selectedActionId || response.selectedActionId === "approve");
             if (reviewStopped(gate) && (response.behavior !== "deny" || !["cancel", "reject_rework"].includes(response.selectedActionId ?? ""))) return;
             await engine.resolveGate({
               runId, gateId: gate.id, action: reviewStopped(gate) && response.selectedActionId === "cancel" ? "cancel" :
-                approve ? "approve" : gate.kind === "issue_confirm" ? "skip" : "reject_rework",
+                resume ? "resume" : approve ? "approve" : gate.kind === "issue_confirm" ? "skip" : "reject_rework",
               note: response.behavior === "deny" ? response.message : undefined,
             }, paseo);
             return;

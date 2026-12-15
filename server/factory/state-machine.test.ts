@@ -18,8 +18,8 @@ const loader = registerHooks({
 const {
   FACTORY_PANEL_ID, FACTORY_PROVIDER_ID, FACTORY_ROLES, FACTORY_SCREEN_ID, FACTORY_SETTINGS_ID,
   FACTORY_STAGE_IDS, FACTORY_TIMELINE_KIND, FactoryOverviewSnapshotSchema, FactoryRunSchema,
-  FactorySettingsSchema, FactoryTimelineDataSchema, factorySettings, factorySnapshotRpc,
-  factoryWatchSubscription, factoryStartRunRpc, factoryResolveGateRpc, factoryControlRunRpc,
+  FactorySettingsSchema, FactoryTimelineDataSchema, canResumeGateWorker, factorySettings, factorySnapshotRpc,
+  factoryWatchSubscription, factoryStartRunRpc, factoryResolveGateRpc, factoryControlRunRpc, isTimeoutGate,
 } = await import("../../shared/factory");
 const {
   applyControlAction, applyGateDecision, applyStageFailure, applyStageResult,
@@ -670,4 +670,46 @@ test("complete_verified transitions eligible closing and close_gate runs to comp
   assert.deepEqual(completedWithSkips.skippedCoreStages, ["implement", "test"]);
   assert.equal(record(completedWithSkips, "completed").status, "skipped");
   assert.equal(record(completedWithSkips, "completed").title, "已完成（跳过关键阶段）");
+});
+
+test("manual_intervention gate resume re-attaches to original worker without restarting", () => {
+  const created = create({ templateId: "quick-fix" });
+  const bound = bindStageAgent(created, "intake", agent, now, "msg-intake-1");
+  const timedOut = applyStageFailure(bound, "intake", "岗位未完成：timeout", now);
+  assert.equal(timedOut.status, "waiting_gate");
+  assert.equal(timedOut.pendingGate?.kind, "manual_intervention");
+  assert.equal(isTimeoutGate(timedOut.pendingGate), true);
+  assert.equal(canResumeGateWorker(timedOut), true);
+
+  const resumed = applyGateDecision(timedOut, {
+    runId: timedOut.id,
+    gateId: timedOut.pendingGate!.id,
+    action: "resume",
+  }, now);
+  check(resumed, "intake");
+  assert.equal(resumed.status, "running");
+  assert.equal(resumed.pendingGate, null);
+  assert.equal(resumed.currentStageId, "intake");
+  assert.equal(resumed.activeAgentId, agent.agentId);
+  assert.equal(record(resumed, "intake").status, "running");
+  assert.equal(record(resumed, "intake").attempt, 1);
+  assert.equal(record(resumed, "intake").clientMessageId, "msg-intake-1");
+  assert.equal(record(resumed, "intake").error, null);
+  assert.equal(record(resumed, "intake").finishedAt, null);
+  assert.equal(resumed.roleAgents.supervisor?.status, "running");
+  assert.equal(resumed.history.at(-1)?.event, "resume");
+
+  const withoutMsg = structuredClone(timedOut);
+  delete record(withoutMsg, "intake").clientMessageId;
+  assert.equal(canResumeGateWorker(withoutMsg), false);
+  assert.throws(() => applyGateDecision(withoutMsg, {
+    runId: withoutMsg.id, gateId: withoutMsg.pendingGate!.id, action: "resume",
+  }, now), /缺少原岗位或轮次标识/);
+
+  const release = atRelease();
+  assert.equal(isTimeoutGate(release.pendingGate), false);
+  assert.equal(canResumeGateWorker(release), false);
+  assert.throws(() => applyGateDecision(release, {
+    runId: release.id, gateId: release.pendingGate!.id, action: "resume",
+  }, now), /仅可在人工处理门禁继续等待原岗位/);
 });
