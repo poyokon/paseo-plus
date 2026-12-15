@@ -2338,7 +2338,7 @@ test("NativeLogTailer and UnifiedSpeedLedger capture Antigravity /swarm workers,
   assert.equal(unitSnap.agents[0]?.title, "Swarm Coordinator");
   assert.equal(unitSnap.agents[0]?.output10m, 850);
   assert.equal(unitSnap.agents[0]?.calls10m, 2);
-  assert.equal(unitSnap.agents[0]?.decodeTokPerSec, null, "antigravity history logs must not fabricate single-call decode speed");
+  assert.ok(unitSnap.agents[0]?.decodeTokPerSec !== null && unitSnap.agents[0]!.decodeTokPerSec! < 200);
   assert.equal(unitSnap.now.inputPerMin, 21_000);
   assert.equal(unitSnap.now.callsPerMin, 2);
   assert.equal(unitSnap.buckets.reduce((s, b) => s + b.outputTokens, 0), 850);
@@ -2406,4 +2406,121 @@ test("NativeLogTailer and UnifiedSpeedLedger capture Antigravity /swarm workers,
   } finally {
     await cleanup();
   }
+});
+
+test("Antigravity parallel GENERIC tool calls spread large step output smoothly, untimed history never spikes buckets, and running swarm children surface live tok/s on idle coordinators", async (t) => {
+  const home = await mkdtemp(join(await realpath(tmpdir()), "live-speed-agy-peak-and-active-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const agyHome = join(home, "agy");
+  const brain = join(agyHome, "brain");
+
+  const now = Date.now();
+  const coordId = "4aeab8fd-872a-4ef7-9cc4-9830baf6a415";
+  const workerId = "5c92a640-a182-4186-95da-76a7d63f375a";
+  const zombieId = "87938231-f859-4e7b-ba86-03f0174f4218";
+
+  const writeTranscript = async (id: string, rows: unknown[]) => {
+    const file = join(brain, id, ".system_generated", "logs", "transcript.jsonl");
+    await mkdir(dirname(file), { recursive: true });
+    await writeFile(file, rows.map((r) => JSON.stringify(r)).join("\n") + "\n");
+  };
+
+  // Reproduces real 21,848-token step with 5 parallel GENERIC tool calls spanning 118s (true rate ~185 tok/s, NOT 2,185 tok/s)
+  // plus a mid-file untimed final reply (8,000 tokens followed by USER_INPUT) that must not spike any 10s bucket.
+  const bigStart = now - 130_000;
+  await writeTranscript(workerId, [
+    { step_index: 0, type: "SYSTEM_MESSAGE", status: "DONE", created_at: new Date(bigStart - 10_000).toISOString(), content: "sender=system [swarm] #1" },
+    { step_index: 1, type: "SYSTEM_MESSAGE", status: "DONE", created_at: new Date(bigStart - 10_000).toISOString(), content: `sender=${coordId} work` },
+    { step_index: 2, type: "PLANNER_RESPONSE", status: "DONE", created_at: new Date(bigStart - 8_000).toISOString(), model: "gemini-4-neon-high", input_tokens: 1_000, output_tokens: 8_000 },
+    { step_index: 3, type: "USER_INPUT", status: "DONE", created_at: new Date(bigStart - 1_000).toISOString(), content: "continue" },
+    { step_index: 114, type: "PLANNER_RESPONSE", status: "DONE", created_at: new Date(bigStart).toISOString(), model: "gemini-4-neon-high", input_tokens: 10_000, cache_read_tokens: 50_000, output_tokens: 21_848 },
+    { step_index: 115, type: "GENERIC", status: "DONE", created_at: new Date(bigStart + 41_000).toISOString() },
+    { step_index: 116, type: "GENERIC", status: "DONE", created_at: new Date(bigStart + 53_000).toISOString() },
+    { step_index: 117, type: "GENERIC", status: "DONE", created_at: new Date(bigStart + 68_000).toISOString() },
+    { step_index: 118, type: "GENERIC", status: "DONE", created_at: new Date(bigStart + 87_000).toISOString() },
+    { step_index: 119, type: "GENERIC", status: "DONE", created_at: new Date(bigStart + 118_000).toISOString() },
+  ]);
+
+  const dbPath = join(agyHome, "conversation_summaries.db");
+  const writeDb = (workerStatus: string) => {
+    const db = new DatabaseSync(dbPath);
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS conversation_summaries (
+        conversation_id TEXT PRIMARY KEY,
+        parent_conversation_id TEXT,
+        status TEXT,
+        last_modified_time TEXT
+      );
+      DELETE FROM conversation_summaries;
+    `);
+    const insert = db.prepare("INSERT INTO conversation_summaries VALUES (?, ?, ?, ?)");
+    insert.run(workerId, coordId, workerStatus, new Date(now - 2_000).toISOString().replace("T", " ").replace("Z", "+00:00"));
+    insert.run(zombieId, coordId, "CASCADE_RUN_STATUS_RUNNING", "0001-01-01 00:00:00+00:00");
+    db.close();
+  };
+  writeDb("CASCADE_RUN_STATUS_RUNNING");
+
+  const ledger = new ledgerMod.UnifiedSpeedLedger(now);
+  ledger.updateDirectory({
+    agentId: "agent-coord",
+    sessionId: coordId,
+    workspaceId: "ws-1",
+    provider: "antigravity",
+    model: "gemini-4-neon-high",
+    title: "Swarm Coordinator",
+    status: "idle",
+  });
+  const tailer = new nativeMod.NativeLogTailer({
+    roots: [{ source: "antigravity", path: brain }],
+    now: () => now,
+    onParentLinks: (links) => ledger.updateParentLinks(links),
+    onActiveSessions: (sessions) => ledger.updateActiveExternalSessions(sessions),
+    onCall: (call) => {
+      const untimed =
+        call.source === "antigravity" && call.start === null && call.output > 0
+          ? [{ at: call.at, output: call.output }]
+          : undefined;
+      ledger.upsertCall({
+        key: `native:${call.source}:${call.key}`,
+        provider: call.source,
+        source: "native-log",
+        sessionId: call.sessionId,
+        parentSessionId: call.parentSessionId,
+        agentId: null,
+        model: call.model,
+        start: call.start,
+        at: call.at,
+        input: call.input,
+        cacheRead: call.cacheRead,
+        cacheWrite: call.cacheWrite,
+        output: call.output,
+        ...(untimed !== undefined ? { untimed } : {}),
+      }, now);
+    },
+  });
+
+  assert.equal(await tailer.poll(true), true);
+  const activeSnap = sharedMod.LiveSpeedSnapshotSchema.parse(ledger.buildSnapshot(now, 30, []));
+
+  // 1. Peak must reflect real ~185 tok/s spread over 118s, NEVER a 2,000+ tok/s spike, and untimed 8,000 must not enter buckets.
+  assert.ok(activeSnap.peak !== null && activeSnap.peak.outputPerSec >= 170 && activeSnap.peak.outputPerSec <= 210,
+    `expected smooth peak ~185 tok/s, got ${activeSnap.peak?.outputPerSec}`);
+  assert.equal(activeSnap.buckets.reduce((s, b) => s + b.outputTokens, 0), 21_848);
+  assert.equal(activeSnap.agents[0]?.output10m, 29_848, "output10m still conserves both timed (21,848) and untimed (8,000) calls");
+
+  // 2. While worker is CASCADE_RUN_STATUS_RUNNING, idle coordinator surfaces live swarm tok/s in headline and row.
+  assert.equal(activeSnap.agents[0]?.status, "running");
+  assert.equal(activeSnap.now.activeAgents, 1);
+  const headline = sharedMod.resolveHeadlineRate(activeSnap);
+  assert.equal(headline.mode, "live");
+  assert.ok(headline.rate >= 100 && headline.rate <= 200, `expected live swarm headline rate ~148 tok/s, got ${headline.rate}`);
+  assert.equal(sharedMod.resolveAgentDisplayRate(activeSnap.agents[0]!, now).rate, headline.rate);
+
+  // 3. Once worker transitions to CASCADE_RUN_STATUS_IDLE (zombie 0001 row still present), coordinator returns to idle / 0 tok/s.
+  writeDb("CASCADE_RUN_STATUS_IDLE");
+  await tailer.poll(false);
+  const idleSnap = sharedMod.LiveSpeedSnapshotSchema.parse(ledger.buildSnapshot(now, 30, []));
+  assert.equal(idleSnap.agents[0]?.status, "idle");
+  assert.equal(idleSnap.now.activeAgents, 0);
+  assert.deepEqual(sharedMod.resolveHeadlineRate(idleSnap), { rate: 0, mode: "idle" });
 });

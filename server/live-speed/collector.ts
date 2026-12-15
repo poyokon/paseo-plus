@@ -278,11 +278,21 @@ export function registerLiveSpeed(
         scheduleBroadcast();
       }
     },
+    onActiveSessions(sessions) {
+      if (ledger.updateActiveExternalSessions(sessions)) {
+        broadcastNow();
+        scheduleBroadcast();
+      }
+    },
     onCall(call) {
       if (!NATIVE_LOG_PROVIDERS.has(call.source) && !call.parentSessionId && liveStreamSessions.has(`${call.source}:${call.sessionId}`)) {
         options.onNativeCall?.(call);
         return;
       }
+      const untimed =
+        call.source === "antigravity" && call.start === null && call.output > 0
+          ? [{ at: call.at, output: call.output }]
+          : undefined;
       const changed = ledger.upsertCall(
         {
           key: `native:${call.source}:${call.key}`,
@@ -298,6 +308,7 @@ export function registerLiveSpeed(
           cacheRead: call.cacheRead,
           cacheWrite: call.cacheWrite,
           output: call.output,
+          ...(untimed !== undefined ? { untimed } : {}),
         },
         Date.now(),
       );
@@ -344,7 +355,7 @@ export function registerLiveSpeed(
     for (const obs of observers.values()) {
       if (obs.tracker.state.phase === "running") return true;
     }
-    return false;
+    return ledger.hasActiveExternalSessions();
   }
 
   function liveTrackers(): AgentTurnTracker[] {
