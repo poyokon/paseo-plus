@@ -137,7 +137,7 @@ export type OperationResult = { operation: Operation } | { reject: OperationReje
 
 export function classifyOperation(request: Permission, cwd: string, stageReview = false): OperationResult {
   const hasSecret = (value: string, prose = true) => stageReview ? factorySensitive(value) : sensitive(value, prose);
-  const titleLimit = stageReview ? 4000 : 2000;
+  const titleLimit = stageReview ? 6000 : 2000;
   if (request.provider !== "antigravity" || request.kind !== "tool" || !request.id ||
       /^permission:[a-f0-9-]{36}:/i.test(request.id)) return { reject: "invalid_request" };
   if ([request.title, request.description].some((v) => v && (v.length > titleLimit || hasSecret(v)))) return { reject: "sensitive_meta" };
@@ -176,22 +176,8 @@ export function classifyOperation(request: Permission, cwd: string, stageReview 
     return pr ? { operation: pr } : { reject: "publication_blocked" };
   }
   if (/\b(?:git\s+(?:[^\n;&|]*\s+)?push|gh\s+(?:[^\n;&|]*\s+)?pr\s+create)\b/i.test(command)) return { reject: "publication_blocked" };
-  if (!otherDirectory && !/[\n\r]/.test(command)) {
-    if (/^(?:pwd|ls(?: -[alh]{1,3})?|(?:node|npm|git|tsc|rg|python3) --version|git (?:status(?: --short --branch| --short| -sb| --porcelain(?:=v1)?| -s)?|branch(?: --show-current| --list)?|rev-parse (?:HEAD|--show-toplevel|--abbrev-ref HEAD)|ls-files|show --stat HEAD|diff(?: --(?:stat|name-only|name-status|cached|staged|check|no-ext-diff|no-color|numstat)){0,4}|log --oneline(?: -[1-9]\d?| --max-count=[1-9]\d?)?))$/.test(command)) {
-      return { operation: { kind: "inspect", command, outsideSandbox } };
-    }
-    const read = /^(?:ls(?: -[alh]{1,3})?|cat|wc -[lc]|(?:head|tail)(?: -n [1-9]\d?)?|rg(?: -n)? -F [\w.]+|git diff(?: --(?:stat|cached|check))? --) ([\w][\w./-]{0,199})$/.exec(command);
-    if (read && localPath(read[1], command.startsWith("ls "))) {
-      return { operation: { kind: "inspect", command, path: read[1], outsideSandbox } };
-    }
-    if (/^(?:npm (?:test|run (?:test|typecheck|check|lint|build))|node --test|(?:pnpm|yarn) (?:run )?(?:test|typecheck|check|lint|build)|tsc --noEmit|python3 -m (?:pytest|unittest)|go test \.\/\.\.\.|cargo (?:test|check))$/.test(command)) {
-      return { operation: { kind: "test", command, outsideSandbox } };
-    }
-    const test = /^(?:node --test|python3 -m pytest) ([\w][\w./-]{0,199})$/.exec(command);
-    if (test && localPath(test[1], false) && /(?:\.test\.[cm]?[jt]s|(?:^|\/)test_\w+\.py)$/.test(test[1])) {
-      return { operation: { kind: "test", command, path: test[1], outsideSandbox } };
-    }
-  }
+  const local = !otherDirectory && localOperation(command, outsideSandbox);
+  if (local) return { operation: local };
   return {
     operation: {
       kind: "command",
@@ -200,6 +186,24 @@ export function classifyOperation(request: Permission, cwd: string, stageReview 
       ...(effectiveCwd && effectiveCwd !== cwd ? { cwd: effectiveCwd } : {}),
     },
   };
+}
+
+export function localOperation(command: string, outsideSandbox: boolean): Extract<Operation, { kind: "inspect" | "test" }> | undefined {
+  if (/[\n\r]/.test(command)) return;
+  if (/^(?:pwd|ls(?: -[alh]{1,3})?|(?:node|npm|git|tsc|rg|python3) --version|git (?:status(?: --short --branch| --short| -sb| --porcelain(?:=v1)?| -s)?|branch(?: --show-current| --list)?|rev-parse (?:HEAD|--show-toplevel|--abbrev-ref HEAD)|ls-files|show --stat HEAD|diff(?: --(?:stat|name-only|name-status|cached|staged|check|no-ext-diff|no-color|numstat)){0,4}|log --oneline(?: -[1-9]\d?| --max-count=[1-9]\d?)?))$/.test(command)) {
+    return { kind: "inspect", command, outsideSandbox };
+  }
+  const read = /^(?:ls(?: -[alh]{1,3})?|cat|wc -[lc]|(?:head|tail)(?: -n [1-9]\d?)?|rg(?: -n)? -F [\w.]+|git diff(?: --(?:stat|cached|check))? --) ([\w][\w./-]{0,199})$/.exec(command);
+  if (read && localPath(read[1], command.startsWith("ls "))) {
+    return { kind: "inspect", command, path: read[1], outsideSandbox };
+  }
+  if (/^(?:npm (?:test|run (?:test|typecheck|check|lint|build))|node --test|(?:pnpm|yarn) (?:run )?(?:test|typecheck|check|lint|build)|tsc --noEmit|python3 -m (?:pytest|unittest)|go test \.\/\.\.\.|cargo (?:test|check))$/.test(command)) {
+    return { kind: "test", command, outsideSandbox };
+  }
+  const test = /^(?:node --test|python3 -m pytest) ([\w][\w./-]{0,199})$/.exec(command);
+  if (test && localPath(test[1], false) && /(?:\.test\.[cm]?[jt]s|(?:^|\/)test_\w+\.py)$/.test(test[1])) {
+    return { kind: "test", command, path: test[1], outsideSandbox };
+  }
 }
 
 export function operationFor(request: Permission, cwd: string, stageReview = false): Operation | null {

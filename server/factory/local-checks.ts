@@ -1,4 +1,4 @@
-import { operationFor, type Operation } from "../auto-review/policy";
+import { localOperation, type Operation } from "../auto-review/policy";
 import {
   FACTORY_LOCAL_CHECKS, mergeConfirmation, type MergeTarget,
   FACTORY_ROLE_LABELS,
@@ -75,7 +75,7 @@ export function isLocalCheck(command: string) {
 
 const TEST_STAGES = new Set<FactoryStageId>(["implement", "rework", "test", "deliver"]);
 const WRITE_STAGES = new Set<FactoryStageId>(["implement", "rework"]);
-const BLOCKED_ENV_ASSIGNMENT = /^(?:GIT_|GH_|LD_|DYLD_|NODE_OPTIONS=|PATH=|HOME=|PYTHONPATH=|RUBYOPT=|PERL|ENV=|BASH_ENV=|SHELLOPTS=|[A-Z0-9_]*PROXY=)/;
+const BLOCKED_ENV_ASSIGNMENT = /^(?:CDPATH=|GIT_|GH_|LD_|DYLD_|NODE_OPTIONS=|PATH=|HOME=|PYTHONPATH=|RUBYOPT=|PERL|ENV=|BASH_ENV=|SHELLOPTS=|[A-Z0-9_]*PROXY=)/;
 const BLOCKED_BINARIES = new Set([
   "sh", "bash", "zsh", "dash", "ksh", "fish", "csh", "tcsh", "eval", "exec", "source", ".",
   "sudo", "su", "doas", "tee", "rm", "rmdir", "unlink", "shred", "dd", "mkfs",
@@ -83,7 +83,7 @@ const BLOCKED_BINARIES = new Set([
   "shutdown", "reboot", "halt", "chmod", "chown", "chgrp", "crontab", "at", "ssh", "scp",
   "sftp", "rsync", "nc", "ncat", "netcat", "telnet", "ftp", "osascript", "pushd", "popd",
 ]);
-const SHELL_KEYWORDS = new Set(["for", "while", "until", "if", "elif", "then", "else", "do", "done", "fi", "in", "!"]);
+const SHELL_KEYWORDS = new Set(["for", "while", "until", "if", "elif", "then", "else", "do", "done", "fi", "in", "!", "{", "}"]);
 const WRITE_BINARIES = new Set([
   "mv", "cp", "touch", "mkdir", "ln", "install", "truncate", "patch",
 ]);
@@ -108,279 +108,161 @@ const READ_ONLY_GH_PR_SUBCOMMANDS = new Set(["view", "list", "diff", "checks", "
 const REVIEW_GH_PR_SUBCOMMANDS = new Set(["edit", "review", "comment"]);
 const PACKAGE_MANAGERS = new Set(["npm", "pnpm", "yarn", "bun"]);
 
-function extractSubshell(command: string, start: number, allowVars: boolean): { inner: string; end: number } | null {
-  let quote: "'" | '"' | null = null;
-  let escape = false;
-  let depth = 1;
-  for (let i = start; i < command.length; i++) {
-    const ch = command[i];
-    const next = command[i + 1] ?? "";
-    if (ch === "\r") return null;
-    if (quote === "'") {
-      if (ch === "'") quote = null;
-      continue;
-    }
-    if (escape) {
-      escape = false;
-      continue;
-    }
-    if (ch === "\\") {
-      escape = true;
-      continue;
-    }
-    if (ch === "\n" || ch === "`") return null;
-    if (quote === '"') {
-      if (ch === "$" && !allowVars && /[({A-Za-z_0-9@*#?!]/.test(next)) return null;
-      if (ch === "$" && next === "(") return null;
-      if (ch === '"') quote = null;
-      continue;
-    }
-    if (ch === "'" || ch === '"') {
-      quote = ch;
-      continue;
-    }
-    if (ch === "$" && next === "(") return null;
-    if (ch === "(") depth++;
-    if (ch === ")") {
-      depth--;
-      if (depth === 0) {
-        const inner = command.slice(start, i).trim();
-        return inner ? { inner, end: i } : null;
-      }
-    }
-  }
-  return null;
-}
+type Invocation = { words: string[]; redirects: string[]; chained: boolean };
 
-function skipHeredocBody(command: string, afterNewline: number, delimiter: string, stripTabs: boolean): number | null {
-  let pos = afterNewline;
-  while (pos <= command.length) {
-    const end = command.indexOf("\n", pos);
-    const lineEnd = end < 0 ? command.length : end;
-    const rawLine = command.slice(pos, lineEnd);
-    const line = stripTabs ? rawLine.replace(/^\t+/, "") : rawLine;
-    if (line === delimiter) return end < 0 ? command.length : end;
-    if (end < 0) return null;
-    pos = end + 1;
-  }
-  return null;
-}
+function scanInvocations(command: string, executable: boolean): Invocation[] | null {
+  const result: Invocation[] = [];
+  const documents: { end: string; tabs: boolean; expand: boolean }[] = [];
+  let words: string[] = [];
+  let redirects: string[] = [];
+  let output = false;
+  let input = false;
+  let word = "";
+  let started = false;
+  let quote = "";
+  let substitution: { words: string[]; redirects: string[]; output: boolean; input: boolean; word: string; quote: string } | undefined;
+  let depth = 0;
 
-function splitShellSegments(command: string, allowExtended = false): { parts: string[]; subcommands: string[] } | null {
-  if (command.includes("\r")) return null;
-  const parts: string[] = [];
-  const subcommands: string[] = [];
-  let current = "";
-  let quote: "'" | '"' | null = null;
-  let escape = false;
-  const heredocs: { delimiter: string; stripTabs: boolean }[] = [];
-  const pushCurrent = () => {
-    const trimmed = current.trim();
-    if (trimmed) parts.push(trimmed);
-    current = "";
-  };
+  function finishWord() {
+    if (!started) return;
+    if (output) redirects.push(word);
+    else if (!input) words.push(word);
+    word = "";
+    started = output = input = false;
+  }
+
+  function flush(chained = false) {
+    finishWord();
+    if (output) redirects.push("");
+    if (words.length || redirects.length) result.push({ words, redirects, chained });
+    words = [];
+    redirects = [];
+    output = input = false;
+  }
+
   for (let i = 0; i < command.length; i++) {
     const ch = command[i];
-    const next = command[i + 1] ?? "";
+    const next = command[i + 1];
     if (quote === "'") {
-      current += ch;
-      if (ch === "'") quote = null;
+      if (ch === quote) quote = "";
+      else word += ch;
       continue;
     }
-    if (ch === "\n") {
-      if (!allowExtended) return null;
-      pushCurrent();
-      if (heredocs.length) {
-        let pos = i + 1;
-        while (heredocs.length) {
-          const doc = heredocs.shift()!;
-          const nextPos = skipHeredocBody(command, pos, doc.delimiter, doc.stripTabs);
-          if (nextPos === null) return null;
-          pos = nextPos + 1;
-        }
-        i = pos - 1;
+    if (ch === "\\" && next) {
+      i++;
+      if (next !== "\n") {
+        started = true;
+        word += next;
       }
       continue;
     }
-    if (escape) {
-      current += ch;
-      escape = false;
+    if (ch === '"') {
+      quote = quote ? "" : ch;
+      started = true;
       continue;
     }
-    if (ch === "\\") {
-      current += ch;
-      escape = true;
-      continue;
-    }
-    if (quote === '"') {
-      if (ch === "`") return null;
-      if (ch === "$" && next === "(") {
-        if (!allowExtended) return null;
-        const extracted = extractSubshell(command, i + 2, allowExtended);
-        if (!extracted || subcommands.length >= 6) return null;
-        subcommands.push(extracted.inner);
-        current += "__sub__";
-        i = extracted.end;
-        continue;
-      }
-      if (ch === "$" && !allowExtended && /[({A-Za-z_0-9@*#?!]/.test(next)) return null;
-      current += ch;
-      if (ch === '"') quote = null;
-      continue;
-    }
-    if (ch === "'" || ch === '"') {
-      quote = ch;
-      current += ch;
-      continue;
-    }
-    if (ch === "`") return null;
-    if (ch === "<" && next === "<" && command[i + 2] !== "<") {
-      if (!allowExtended) return null;
-      const match = /^<<(-?)[ \t]*(?:'([\w-]+)'|"([\w-]+)"|([\w-]+))/.exec(command.slice(i));
-      if (!match) return null;
-      heredocs.push({ delimiter: match[2] ?? match[3] ?? match[4], stripTabs: match[1] === "-" });
-      i += match[0].length - 1;
-      continue;
-    }
+    if (ch === "\x60" || (!executable && ch === "$" && /[({A-Za-z_0-9@*#?!]/.test(next ?? ""))) return null;
     if (ch === "$" && next === "(") {
-      if (!allowExtended) return null;
-      const extracted = extractSubshell(command, i + 2, allowExtended);
-      if (!extracted || subcommands.length >= 6) return null;
-      subcommands.push(extracted.inner);
-      current += "__sub__";
-      i = extracted.end;
-      continue;
-    }
-    if (ch === "$" && !allowExtended && /[({A-Za-z_0-9@*#?!]/.test(next)) return null;
-    if ((ch === "<" || ch === ">") && next === "(") return null;
-    if ((ch === "&" && next === "&") || (ch === "|" && next === "|")) {
-      if (!current.trim()) return null;
-      pushCurrent();
+      if (substitution) return null;
+      substitution = { words, redirects, output, input, word, quote };
+      words = [];
+      redirects = [];
+      output = input = started = false;
+      quote = word = "";
+      depth = 0;
       i++;
       continue;
     }
-    if (ch === "|" || ch === ";") {
-      if (!current.trim()) return null;
-      pushCurrent();
+    if (quote) {
+      word += ch;
       continue;
     }
-    if (ch === "&") {
-      const prev = i > 0 ? command[i - 1] : "";
-      if (prev !== ">" && next !== ">") return null;
-    }
-    current += ch;
-  }
-  if (quote !== null || escape || heredocs.length) return null;
-  if (current.trim()) parts.push(current.trim());
-  const maxParts = allowExtended ? 32 : 12;
-  if (!parts.length || parts.length > maxParts) return null;
-  return { parts, subcommands };
-}
-
-function stripSafeRedirects(segment: string, allowTempRedirect = false): { text: string; hasWriteRedirect: boolean } {
-  let text = "";
-  let hasWriteRedirect = false;
-  let quote: "'" | '"' | null = null;
-  let escape = false;
-  for (let i = 0; i < segment.length; i++) {
-    const ch = segment[i];
-    if (quote === "'") {
-      text += ch;
-      if (ch === "'") quote = null;
-      continue;
-    }
-    if (escape) {
-      text += ch;
-      escape = false;
-      continue;
-    }
-    if (ch === "\\") {
-      text += ch;
-      escape = true;
-      continue;
-    }
-    if (quote === '"') {
-      text += ch;
-      if (ch === '"') quote = null;
-      continue;
-    }
-    if (ch === "'" || ch === '"') {
+    if (ch === "'") {
       quote = ch;
-      text += ch;
+      started = true;
       continue;
     }
-    const rest = segment.slice(i);
-    const prev = i > 0 ? segment[i - 1] : " ";
-    if (/\s/.test(prev) || i === 0) {
-      const safeFd = /^(?:[12]?>&[12]|[12&]?>\s*\/dev\/null)(?=$|\s)/.exec(rest);
-      if (safeFd) {
-        i += safeFd[0].length - 1;
-        continue;
-      }
-      if (allowTempRedirect) {
-        const safeTemp = /^(?:[12&]?>{1,2})\s*(?:\/(?:private\/)?tmp\/[\w./-]+|"(?:\/(?:private\/)?tmp|\$TMPDIR|\$\{TMPDIR\})\/[^"\r\n]+"|'(?:\/(?:private\/)?tmp)\/[^'\r\n]+')(?=$|\s)/.exec(rest);
-        if (safeTemp && !safeTemp[0].includes("..")) {
-          i += safeTemp[0].length - 1;
-          continue;
+    if (executable && ch === "#" && !started) {
+      const end = command.indexOf("\n", i);
+      i = end < 0 ? command.length : end - 1;
+      continue;
+    }
+    if (ch === "\n") {
+      if (!executable) return null;
+      flush();
+      for (const doc of documents) {
+        while (i < command.length) {
+          const end = command.indexOf("\n", i + 1);
+          const line = command.slice(i + 1, end < 0 ? command.length : end);
+          i = end < 0 ? command.length : end;
+          if ((doc.tabs ? line.replace(/^\t+/, "") : line) === doc.end) break;
+          if (doc.expand && /\$\(|\x60/.test(line)) return null;
         }
       }
-    }
-    if (ch === ">") hasWriteRedirect = true;
-    text += ch;
-  }
-  return { text: text.trim().replace(/\s+/g, " "), hasWriteRedirect };
-}
-
-function shellTokens(text: string): string[] | null {
-  const tokens: string[] = [];
-  let current = "";
-  let hasToken = false;
-  let quote: "'" | '"' | null = null;
-  let escape = false;
-  for (let i = 0; i < text.length; i++) {
-    const ch = text[i];
-    if (quote === "'") {
-      if (ch === "'") quote = null;
-      else current += ch;
-      hasToken = true;
-      continue;
-    }
-    if (escape) {
-      current += ch;
-      escape = false;
-      hasToken = true;
-      continue;
-    }
-    if (ch === "\\") {
-      escape = true;
-      hasToken = true;
-      continue;
-    }
-    if (quote === '"') {
-      if (ch === '"') quote = null;
-      else current += ch;
-      hasToken = true;
-      continue;
-    }
-    if (ch === "'" || ch === '"') {
-      quote = ch;
-      hasToken = true;
+      documents.length = 0;
       continue;
     }
     if (/\s/.test(ch)) {
-      if (hasToken) {
-        tokens.push(current);
-        current = "";
-        hasToken = false;
+      finishWord();
+      continue;
+    }
+    if (ch === "<" && next === "<" && command[i + 2] !== "<") {
+      if (!executable) return null;
+      const doc = /^<<(-?)[ \t]*(['"]?)([\w.-]+)\2/.exec(command.slice(i));
+      if (doc) {
+        finishWord();
+        documents.push({ end: doc[3], tabs: !!doc[1], expand: !doc[2] });
+        i += doc[0].length - 1;
+        continue;
+      }
+    }
+    if (ch === "(" || ch === ")") {
+      if (!executable) return null;
+      flush();
+      if (substitution && ch === ")" && !depth) {
+        ({ words, redirects, output, input, word, quote } = substitution);
+        substitution = undefined;
+        word += "$()";
+        started = true;
+      } else if (substitution) depth += ch === "(" ? 1 : -1;
+      continue;
+    }
+    if ((ch === "<" || ch === ">") && next === "(") {
+      if (!executable) return null;
+      finishWord();
+      continue;
+    }
+    if (ch === ">" || ch === "<" || (ch === "&" && next === ">")) {
+      if (started && /^\d+$/.test(word)) {
+        word = "";
+        started = false;
+      }
+      finishWord();
+      if (ch === "&") i++;
+      if (ch === "<") input = true;
+      else {
+        output = true;
+        if (command[i + 1] === ">") i++;
+        if (command[i + 1] === "&") {
+          word = "&";
+          started = true;
+          i++;
+        }
       }
       continue;
     }
-    current += ch;
-    hasToken = true;
+    if (ch === ";" || ch === "|" || ch === "&") {
+      if (ch === "&" && next !== "&") return null;
+      flush(ch === "&" && next === "&");
+      if (ch === next || (ch === "|" && next === "&")) i++;
+      continue;
+    }
+    started = true;
+    word += ch;
   }
-  if (quote !== null || escape) return null;
-  if (hasToken) tokens.push(current);
-  return tokens;
+  flush();
+  if (!executable && (quote || result.length > 12)) return null;
+  return result;
 }
 
 function parseGitCommand(args: string[]): { subcommand: string; rest: string[] } | null {
@@ -420,7 +302,7 @@ function ghApiMutates(args: string[]): boolean {
       if (method !== "GET" && method !== "HEAD") return true;
       continue;
     }
-    if (/^(?:-f|-F|--field|--raw-field|--input)(?:=|$)/.test(arg)) return true;
+    if (/^(?:-[fF]|--(?:field|raw-field|input)(?:=|$))/.test(arg)) return true;
   }
   return false;
 }
@@ -434,7 +316,6 @@ function hasSedInPlace(args: string[]): boolean {
 }
 
 function isDeliverBuild(bin: string, args: string[]): boolean {
-  if (args.at(-1) === "build") return true;
   if (PACKAGE_MANAGERS.has(bin)) return args.includes("build");
   if ((bin === "swift" || bin === "cargo" || bin === "go" || bin === "vite" || bin === "next") && args[0] === "build") return true;
   return bin === "tsc" && args.some(arg => arg === "-b" || arg === "--build");
@@ -457,36 +338,91 @@ function xargsTarget(args: string[]): string[] {
   return i < args.length ? args.slice(i) : ["echo"];
 }
 
-function stageCommandAllowed(stage: FactoryStageId, text: string, hasWriteRedirect: boolean): boolean {
-  const rawTokens = shellTokens(text);
-  if (!rawTokens?.length) return false;
+function safeRedirect(path: string, stage: FactoryStageId) {
+  if (/^(?:&[12]|\/dev\/null)$/.test(path)) return true;
+  if (!TEST_STAGES.has(stage) || !path || path.split("/").includes("..")) return false;
+  if (/^(?:\/(?:private\/)?tmp|\$TMPDIR|\$\{TMPDIR\})\/[\w./-]+$/.test(path)) return true;
+  return WRITE_STAGES.has(stage) && !/^(?:[~/$]|\.git(?:\/|$))/.test(path);
+}
+
+function commandProofs(stage: FactoryStageId, op: Extract<Operation, { kind: "command" }>): Operation[] | null {
+  const executable = TEST_STAGES.has(stage);
+  const invocations = scanInvocations(op.command, executable);
+  if (!invocations?.length) return null;
+  const proofs = new Map<string, Operation>();
+  let directory: string | undefined = "";
+  for (const { words, redirects, chained } of invocations) {
+    const prefix = directory;
+    if (!chained && directory) directory = undefined;
+    if (!redirects.every(path => safeRedirect(path, stage))) return null;
+    const syntax = /^(?:bash|sh|zsh) -n (?:\.\/)?([\w][\w.-]*(?:\/[\w][\w.-]*)*)$/.exec(words.join(" "));
+    if (syntax && words.length === 3 && words[1] === "-n") {
+      if (prefix === undefined || redirects.length || /credential|password|private|keychain|auth\.json/i.test(syntax[1])) return null;
+      proofs.set(prefix + syntax[0], { kind: "inspect", command: syntax[0], path: prefix + syntax[1], outsideSandbox: op.outsideSandbox });
+      continue;
+    }
+    let tokens = words;
+    while (tokens.length) {
+      const [first, ...args] = tokens;
+      const bin = first.split("/").pop()!;
+      if (/^[A-Za-z_]\w*=/.test(first)) {
+        if (BLOCKED_ENV_ASSIGNMENT.test(first)) return null;
+        tokens = args;
+      } else if (executable && SHELL_KEYWORDS.has(first)) {
+        tokens = args;
+      } else if (executable && bin === "xargs") {
+        tokens = xargsTarget(args);
+      } else if (executable && ["command", "env", "time", "builtin", "nohup"].includes(bin)) {
+        while (args[0]?.startsWith("-")) {
+          const flag = args.shift()!;
+          if (flag === "--") break;
+          if (bin === "env" && /^(-[SC]|--(?:split-string|chdir))/.test(flag)) return null;
+          if (bin === "env" && (flag === "-u" || flag === "--unset")) args.shift();
+        }
+        tokens = args;
+      } else break;
+    }
+    if (!tokens.length) {
+      if (!executable) return null;
+      continue;
+    }
+    const [program, ...args] = tokens;
+    const bin = program.split("/").pop()!;
+    if (!stageCommandAllowed(stage, bin, args)) return null;
+    if (bin === "cd") {
+      directory = prefix !== undefined && chained && words[0] === "cd" &&
+        /^(?:\.\/)?[\w][\w.-]*(?:\/[\w][\w.-]*)*\/?$/.test(args[0]) &&
+        !/[()|;\n]/.test(op.command) ? prefix + args[0].replace(/^\.\//, "").replace(/\/$/, "") + "/" : undefined;
+      continue;
+    }
+    const command = tokens.join(" ");
+    if (PACKAGE_MANAGERS.has(bin)) {
+      const positional = args.filter(arg => !arg.startsWith("-"));
+      const name = ["run", "run-script"].includes(positional[0]) ? positional[1] : positional[0];
+      if (name && /^(?:test|typecheck|check|lint|build)$/.test(name)) {
+        if (prefix === undefined || args.some(arg => /^(?:--(?:prefix|workspace|cwd|dir|script-shell)|-[wC])/.test(arg))) return null;
+        const script = bin + " run " + name;
+        proofs.set(prefix + script, { kind: "test", command: script, path: prefix + "package.json", outsideSandbox: op.outsideSandbox });
+        continue;
+      }
+    }
+    const candidate = localOperation(command, op.outsideSandbox);
+    if (candidate?.path) {
+      if (prefix === undefined) return null;
+      proofs.set(prefix + command, { ...candidate, path: prefix + candidate.path });
+    } else if (candidate && command.startsWith("git ")) proofs.set("git", candidate);
+  }
+  return [...proofs.values()];
+}
+
+function stageCommandAllowed(stage: FactoryStageId, bin: string, args: string[]): boolean {
   const canWrite = WRITE_STAGES.has(stage);
   const canTest = TEST_STAGES.has(stage);
-  let index = 0;
-  if (canTest) {
-    if (rawTokens[0] === "for" && rawTokens.length >= 3 && rawTokens[2] === "in") return !hasWriteRedirect || canWrite;
-    while (index < rawTokens.length && SHELL_KEYWORDS.has(rawTokens[index])) index++;
-    if (index >= rawTokens.length) return !hasWriteRedirect || canWrite;
-  }
-  while (index < rawTokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(rawTokens[index])) {
-    if (BLOCKED_ENV_ASSIGNMENT.test(rawTokens[index])) return false;
-    index++;
-  }
-  if (index >= rawTokens.length) return canTest && (!hasWriteRedirect || canWrite);
-  const tokens = rawTokens.slice(index);
-  const bin = tokens[0].includes("/") ? tokens[0].split("/").pop()! : tokens[0];
-  const args = tokens.slice(1);
-
   if (BLOCKED_BINARIES.has(bin)) return false;
   if (bin === "cd") return canTest && safeCdTarget(args);
-  if (bin === "xargs") {
-    if (!canTest) return false;
-    const wrapped = xargsTarget(args);
-    return stageCommandAllowed(stage, wrapped.join(" "), hasWriteRedirect);
-  }
+  if (!canWrite && WRITE_BINARIES.has(bin)) return false;
   if (bin !== "git" && !READ_ONLY_BINARIES.has(bin) &&
       args.some(arg => /^(?:.*\/)?(?:bash|sh|zsh)(?:\s|$)/.test(arg))) return false;
-  if (!canWrite && (hasWriteRedirect || WRITE_BINARIES.has(bin))) return false;
   if (bin === "git") {
     const parsed = parseGitCommand(args);
     if (!parsed) return false;
@@ -495,6 +431,11 @@ function stageCommandAllowed(stage: FactoryStageId, text: string, hasWriteRedire
     if (rest.some(arg => /^--ou(?:t(?:p(?:u(?:t)?)?)?)?(?:=|$)/.test(arg))) return false;
     if (["diff", "log", "show", "format-patch"].includes(subcommand) && rest.some(arg => arg === "-o" || arg.startsWith("-o"))) {
       return false;
+    }
+    if (subcommand === "apply") {
+      const reports = ["--check", "--stat", "--numstat", "--summary"];
+      return rest.some(arg => reports.includes(arg)) &&
+        rest.every(arg => !arg.startsWith("-") || reports.includes(arg) || arg === "--reverse" || arg === "-R");
     }
     if (subcommand === "worktree" && rest[0] !== "list") return false;
     if (subcommand === "branch" && rest.some(arg =>
@@ -506,7 +447,10 @@ function stageCommandAllowed(stage: FactoryStageId, text: string, hasWriteRedire
     if (subcommand === "remote" && rest.some(arg => ["set-url", "add", "remove", "rm", "rename", "prune", "set-head"].includes(arg))) {
       return false;
     }
-    if (subcommand === "stash" && rest[0] && rest[0] !== "list" && rest[0] !== "show") return false;
+    if (["branch", "tag"].includes(subcommand) && rest.some(arg => !arg.startsWith("-")) &&
+        !rest.some(arg => ["--list", "-l", "--contains", "--merged", "--no-merged", "--points-at"].includes(arg))) return false;
+    if (subcommand === "symbolic-ref" && (rest.includes("--delete") || rest.includes("-d") || rest.filter(arg => !arg.startsWith("-")).length > 1)) return false;
+    if (subcommand === "stash" && rest[0] !== "list" && rest[0] !== "show") return false;
     if (subcommand === "add" || subcommand === "commit") return stage === "review";
     if (!READ_ONLY_GIT_SUBCOMMANDS.has(subcommand)) return false;
     return true;
@@ -527,10 +471,10 @@ function stageCommandAllowed(stage: FactoryStageId, text: string, hasWriteRedire
   }
   if (PACKAGE_MANAGERS.has(bin)) {
     if (args.length === 1 && args[0] === "--version") return true;
-    const action = args[0];
-    if (!action || action === "publish" || action === "deploy" || action === "login" || action === "logout" ||
+    if (args.some(arg => /^(?:publish|deploy|unpublish)$/.test(arg))) return false;
+    const action = args.find(arg => !arg.startsWith("-"));
+    if (!action || action === "login" || action === "logout" ||
         action === "config" || action === "set" || action === "link" || action === "pack" || action === "dlx") return false;
-    if (action === "run" && args[1] === "deploy") return false;
     if (["install", "ci", "i", "add", "remove", "rm", "uninstall", "update", "upgrade"].includes(action)) {
       return canWrite && (action === "ci" || action === "install") && args.includes("--ignore-scripts");
     }
@@ -542,13 +486,16 @@ function stageCommandAllowed(stage: FactoryStageId, text: string, hasWriteRedire
       (bin === "gem" && args[0] === "push") || (bin === "docker" && args[0] === "push")) return false;
   if ((bin === "rg" || bin === "grep" || bin === "egrep" || bin === "fgrep") &&
       args.some(arg => /^--pre(?:-glob)?(?:=|$)/.test(arg))) return false;
-  if (bin === "node" && args.some(arg =>
-    arg === "-e" || arg === "-p" || arg === "-r" || /^--(?:eval|print|require|import)(?:=|$)/.test(arg),
-  )) return false;
+  if (bin === "node") {
+    const test = args.some(arg => /^--test(?:=|$)/.test(arg));
+    if (args.some(arg => /^-r|^--(?:require|import)(?:=|$)/.test(arg))) return false;
+    if ((!canTest || test) && args.some(arg => /^-[ep]|^--(?:eval|print)(?:=|$)/.test(arg))) return false;
+  }
   if (bin === "find" && args.some(arg => /^-(?:exec|execdir|ok|okdir|delete|fprint|fprintf|fls)$/.test(arg))) return false;
   if (bin === "sed" && !canWrite && hasSedInPlace(args)) return false;
   if ((bin === "perl" || bin === "ruby") && !canWrite && args.some(arg => arg === "-i" || arg.startsWith("-i"))) return false;
   if (!canTest) {
+    if (bin === "go" && args[0] === "env" && args.some(arg => /^-[wu]/.test(arg))) return false;
     if (READ_ONLY_BINARIES.has(bin)) return true;
     if (bin === "go" && ["list", "env", "version"].includes(args[0] ?? "")) return true;
     return VERSION_BINARIES.has(bin) && (args.length === 1 && (args[0] === "--version" || args[0] === "version"));
@@ -609,40 +556,7 @@ export function factoryOperations(checks: LocalChecks, op: Operation): Operation
       return stageTool(stage, op) ? [op] : null;
     case "command": {
       if (op.cwd) return null;
-      const split = splitShellSegments(op.command, TEST_STAGES.has(stage));
-      if (!split) return null;
-      const operations: Operation[] = [];
-      for (const sub of split.subcommands) {
-        const verified = factoryOperations(
-          { ...checks, stageId: "intake" },
-          { kind: "command", command: sub, outsideSandbox: op.outsideSandbox },
-        );
-        if (!verified) return null;
-        operations.push(...verified);
-      }
-      for (const part of split.parts) {
-        const syntax = /^(?:bash|sh|zsh)[ \t]+-n[ \t]+(?:\.\/)?([\w][\w.-]*(?:\/[\w][\w.-]*)*)$/.exec(part);
-        if (syntax) {
-          if (/credential|password|private|keychain|auth\.json/i.test(syntax[1])) return null;
-          operations.push({ kind: "inspect", command: part, path: syntax[1], outsideSandbox: op.outsideSandbox });
-          continue;
-        }
-        const { text, hasWriteRedirect } = stripSafeRedirects(part, TEST_STAGES.has(stage));
-        if (!text) return null;
-        const segment = operationFor({
-          id: "segment", provider: "antigravity", kind: "tool", name: "run_command",
-          input: { CommandLine: text, BypassSandbox: op.outsideSandbox },
-        }, checks.cwd, true);
-        if (!segment || segment.kind === "push" || segment.kind === "pr") return null;
-        if (!hasWriteRedirect && (segment.kind === "inspect" || segment.kind === "test")) {
-          if (!factoryOperations(checks, segment)) return null;
-          operations.push(segment);
-          continue;
-        }
-        if (!stageCommandAllowed(stage, text, hasWriteRedirect)) return null;
-        operations.push({ kind: "command", command: part, outsideSandbox: op.outsideSandbox });
-      }
-      return operations;
+      return commandProofs(stage, op);
     }
   }
 }
@@ -672,6 +586,7 @@ export function formatFactoryStagePolicy(checks: LocalChecks): string {
   return [
     `软件工厂自动执行授权（${stageTitle} · ${roleLabel}）。用户在可信工作区启动了软件工厂流水线，目标是日常研发与测试全自动运行。请按意图和实际风险审核：放行低/中风险且符合本阶段目标的只读、构建、测试与开发操作（含读取同一 Git 仓库下的关联工作树、主仓及声明为本地依赖的兄弟目录里的非敏感源码、SDK 类型定义和文档）；仅拦截高危、破坏性、敏感凭据访问、越权写入或明显偏离本阶段目标的操作。`,
     policy,
+    ...(TEST_STAGES.has(stageId) ? ["审核完整脚本，包括内联代码、变量展开、子命令、管道、重定向和脚本实际作用。允许临时目录中的测试产物。不得因命令自称检查而放行越权行为，无法确认作用范围时交人工。"] : []),
     ...(stageId === "closing" ? [mergeConfirmation(checks.approvedMerge)] : []),
     ...(cleanupLine ? [cleanupLine] : []),
     `用户原始需求：${requirement}`,

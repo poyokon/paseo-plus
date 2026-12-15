@@ -2145,3 +2145,147 @@ test("factory stage review forwards heredocs, loops, variables, temp redirects, 
   assert.deepEqual(await stageRequest("intake", command(heredoc), { cwd }), [0, 0]);
   assert.deepEqual(await stageRequest("intake", command(loopCmd), { cwd }), [0, 0]);
 });
+
+test("execution stages send whole scripts to the reviewer without a shell grammar allowlist", async t => {
+  const qa = [
+    "set -euo pipefail",
+    "QA_DIR=$(mktemp -d /tmp/example.XXXXXX)",
+    'go build -o "$QA_DIR/center" ./cmd/center',
+    'go run ./scripts/catalog --out "$QA_DIR/catalog"',
+    'FAKE=1 node scripts/qa-ui-browser.mjs \\',
+    '  --center-bin "$QA_DIR/center" \\',
+    '  --out-dir "$QA_DIR/qa"',
+    'cat "$QA_DIR/qa/report.json" | head -n 40',
+  ].join("\n");
+  const inline = `node -e '
+const fs = require("fs");
+const text = fs.readFileSync("src/index.ts", "utf8");
+for (const m of text.matchAll(/event/g)) console.log(m[0]);
+'`;
+  const long = Array.from({ length: 45 }, (_, index) => 'runner --case ' + index).join("\n");
+  const examples = [
+    inline, "node --eval 'console.log(1)'", long, "set -eu\n( cd src && runner verify )",
+    "for file in *.ts; do\n if test -f \"$file\"; then wc -l \"$file\"; fi\ndone",
+    'echo "$(git rev-parse HEAD)" | head', 'diff <(sort a) <(sort b)',
+    "python3 - <<'PY'\nprint('a > b')\nPY",
+    "git apply --stat /tmp/example.patch", "git apply --reverse --check /tmp/example.patch",
+    "set -e\n# verify the artifact\ncheck-artifact --mode=browser",
+  ];
+  for (const stage of ["test", "implement", "rework", "deliver"] as const) {
+    for (const cmd of examples) assert.deepEqual(await stageRequest(stage, command(cmd)), [1, 1], cmd);
+  }
+  const { f } = planWorker(t);
+  f.setRequest(command(qa));
+  await f.start();
+  assert.deepEqual(f.reviews.map(item => item.operation), [{ kind: "command", command: qa, outsideSandbox: false }]);
+  assert.equal(f.responses.length, 1);
+});
+
+test("compound project checks verify real script shapes and never skip lifecycle proof", async t => {
+  const cwd = await temp(t);
+  const manifest = join(cwd, "package.json");
+  execFileSync("git", ["init", "-q"], { cwd });
+  const check = "npm run check && echo STRICT && ./node_modules/.bin/tsc --noEmit --noUnusedLocals && git diff --check && git diff --cached --check";
+  const lint = "npm run lint && npm run typecheck && npm run test && node scripts/check.mjs && git apply --reverse --check /tmp/demo.patch";
+  const scripts = {
+    check: "npm run typecheck && npm test", typecheck: "tsc --noEmit", lint: "eslint src --max-warnings 0",
+    test: "node --test server/invariants.property.test.ts client/ui/tokens.test.ts",
+  };
+  const set = (extra: Record<string, string>) => writeFile(manifest, JSON.stringify({ scripts: { ...scripts, ...extra } }));
+  for (const cmd of [check, lint, "CI=1 npm test -- --test-only", "env npm run check | head"]) {
+    assert.deepEqual(await stageRequest("test", command(cmd), { cwd }), [0, 0]);
+  }
+  await set({});
+  for (const cmd of [check, lint]) assert.deepEqual(await stageRequest("test", command(cmd), { cwd }), [1, 1], cmd);
+  for (const test of ["node --test ../outside.test.ts", "node --test a.test.ts && rm file", "node --test --eval code", "node --test /outside.test.ts"]) {
+    await set({ test });
+    assert.deepEqual(await stageRequest("test", command(check), { cwd }), [0, 0]);
+  }
+  const composed = { check: "npm run lint && npm run typecheck && npm test" };
+  await set(composed);
+  assert.deepEqual(await stageRequest("test", command(check), { cwd }), [1, 1]);
+  const invalidScripts: Record<string, string>[] = [{ lint: "npm run check" }, { postlint: "unknown" }, { lint: "eslint src && sudo id" }];
+  for (const invalid of invalidScripts) {
+    await set({ ...composed, ...invalid });
+    assert.deepEqual(await stageRequest("test", command(check), { cwd }), [0, 0]);
+  }
+  await set({});
+  assert.deepEqual(await stageRequest("test", command(check), { cwd, during: () => set({ posttest: "unknown" }) }), [1, 0]);
+});
+
+test("execution stage red lines survive wrappers, substitutions, continuations and control flow", async () => {
+  for (const cmd of [
+    "echo ok\nr\\\nm output", "set -e; (sudo id)", "for f in *; do rm \"$f\"; done",
+    "if true; then git worktree remove .; fi", 'echo "$(git branch -D feature)"',
+    "cat <<END\n$(rm output)\nEND", "diff <(rm x) <(echo x)", "echo ok | env bash -c id",
+    "env CI=1 git push origin fix/demo", "command gh pr edit 1", "env npm publish",
+    "npm --silent run deploy", "git apply --check --apply x", "git apply x", "gh api repos/demo -fkey=value",
+    "node -e code --test", "node --test -ecode", "node --test --eval=code", "node --test -r hidden",
+    "git diff \\\n --output=result", "find . -exec echo {} +", "rg --pre=runner a", "cat file | tee /tmp/out",
+    "echo hi > ../outside", "echo hi > /etc/example", "echo ok && bash -c id",
+  ]) {
+    for (const stage of ["test", "implement", "rework", "deliver"] as const) {
+      assert.deepEqual(await stageRequest(stage, command(cmd)), [0, 0], stage + " " + cmd);
+    }
+  }
+});
+
+test("stage read proof ignores sibling creation but rechecks file identity, content and linked parents", async t => {
+  const cwd = await temp(t);
+  const dir = join(cwd, "reports");
+  const path = join(dir, "result.log");
+  await mkdir(dir);
+  await writeFile(path, "first");
+  const read = fileRequest("read_file", { Path: path }, { type: "read", filePath: "reports/result.log" });
+  assert.deepEqual(await stageRequest("test", read, {
+    cwd, during: () => writeFile(join(dir, "another.log"), "second"),
+  }), [1, 1]);
+  assert.deepEqual(await stageRequest("test", read, {
+    cwd, during: () => writeFile(path, "changed"),
+  }), [1, 0]);
+  assert.deepEqual(await stageRequest("test", read, { cwd, during: async () => {
+    await rename(dir, join(cwd, "old"));
+    await symlink(join(cwd, "old"), dir);
+  } }), [1, 0]);
+});
+
+test("factory review preserves bounded tool identity and full command metadata", async () => {
+  const args = { owner: "demo", repo: "app", path: "src/token.ts" };
+  const mcp: Permission = {
+    ...command(""), name: "call_mcp_tool",
+    input: { ServerName: "github", ToolName: "get_file_contents", Arguments: args },
+    detail: { type: "unknown", input: args, output: null },
+  };
+  assert.deepEqual(await stageRequest("test", mcp), [1, 1]);
+  for (const ToolName of ["merge_pull_request", "push_files", "respond_to_permission"]) {
+    assert.deepEqual(await stageRequest("test", { ...mcp, input: { ...mcp.input, ToolName } }), [0, 0]);
+  }
+  const text = "echo ok\n".repeat(540);
+  assert.deepEqual(await stageRequest("test", { ...command(text), title: text }), [1, 1]);
+  assert.deepEqual(await stageRequest("test", { ...command(text), title: text + "cat .env" }), [0, 0]);
+  assert.deepEqual(await stageRequest("test", command(text + "rm file")), [0, 0]);
+  for (const stage of ["intake", "design", "review", "closing"] as const) {
+    for (const cmd of ["node -e 'console.log(1)'", "git branch new", "git stash", "git tag v1", "go env -w X=Y", "echo hi > out"]) {
+      assert.deepEqual(await stageRequest(stage, command(cmd)), [0, 0], stage + " " + cmd);
+    }
+  }
+});
+
+test("compound proof binds package checks to the selected directory", async t => {
+  const cwd = await temp(t);
+  const sub = join(cwd, "client");
+  await mkdir(sub);
+  const write = (dir: string, test: string) => writeFile(join(dir, "package.json"), JSON.stringify({ scripts: { test } }));
+  const request = command("cd client && npm test");
+  await write(cwd, "node --test");
+  assert.deepEqual(await stageRequest("test", request, { cwd }), [0, 0]);
+  await write(sub, "unknown");
+  assert.deepEqual(await stageRequest("test", request, { cwd }), [0, 0]);
+  await write(sub, "node --test");
+  assert.deepEqual(await stageRequest("test", request, { cwd }), [1, 1]);
+  assert.deepEqual(await stageRequest("test", request, { cwd, during: () => write(sub, "unknown") }), [1, 0]);
+  await symlink(sub, join(cwd, "linked"));
+  for (const cmd of ["cd linked && npm test", "env -u CI rm out", "<input rm output", "git apply -- --stat", "env -C client npm test"]) {
+    assert.deepEqual(await stageRequest("test", command(cmd), { cwd }), [0, 0], cmd);
+  }
+});
