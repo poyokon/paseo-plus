@@ -135,7 +135,7 @@ class Connection {
     }));
     if (result.callId !== callId) throw new Error("Unmatched Guardian decision");
     const { outcome, riskLevel, userAuthorization } = result.assessment;
-    const risk = riskLevel === "critical" ? "high" : riskLevel;
+    const risk = riskLevel;
     if (outcome === "deny") return { decision: "deny", authorization: "forbidden", risk };
     const authorization = userAuthorization === "high" ? "explicit"
       : userAuthorization === "medium" ? "necessary" : "unclear";
