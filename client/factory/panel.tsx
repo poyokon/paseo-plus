@@ -8,8 +8,8 @@ import { Pressable, View } from "react-native";
 import {
   FACTORY_LOCAL_CHECKS, FACTORY_GATE_POLICIES, FACTORY_GATE_POLICY_LABELS, FACTORY_ROLE_LABELS, FACTORY_TEMPLATES,
   FactorySettingsSchema, factoryControlRunRpc, factoryResolveGateRpc, factoryRespondPermissionRpc, factorySettings,
-  factoryStartRunRpc, mergeConfirmation, type FactoryControlRunInput, type FactoryOverviewSnapshot, type FactoryResolveGateInput, type FactoryRun,
-  type FactoryProfileInfo, type FactorySettings, type FactoryStageId,
+  factoryStartRunRpc, manualCompleteTarget, mergeConfirmation, type FactoryControlRunInput, type FactoryOverviewSnapshot,
+  type FactoryResolveGateInput, type FactoryRun, type FactoryProfileInfo, type FactorySettings, type FactoryStageId,
 } from "../../shared/factory";
 import { FactoryFlowchart } from "./flowchart";
 import { extractGateChoices, formatGateChoiceNote, type GateChoice } from "./format";
@@ -300,7 +300,8 @@ export function FactoryGateCard({
   const tone = issue || retry || close || gate.kind === "release" ? "danger" : "warning";
   const parsed = extractGateChoices(gate.summary);
   const stageFindings = run.stages.find(stage => stage.id === gate.stageId)?.findings ?? [];
-  const allowed = new Set(gateActionKinds(gate, workspaceArchived));
+  const manualTarget = manualCompleteTarget(run);
+  const allowed = new Set(gateActionKinds(gate, workspaceArchived, Boolean(manualTarget)));
   const options: (Operation & { action: FactoryResolveGateInput["action"] })[] = [];
   if (allowed.has("approve")) {
     options.push({
@@ -311,6 +312,20 @@ export function FactoryGateCard({
       success: retry ? "已开始重试" : issue ? "Issue 已创建" : "已批准推进",
       confirm: retry ? retryWarning : close ? mergeConfirmation(gate.mergeTarget) +
         (cleanup ? "\n收尾完成后将清理工作树和分支。请确认无需保留这些内容。" : "") : undefined,
+    });
+  }
+  if (allowed.has("complete_verified") && manualTarget) {
+    const willCleanup = !workspaceArchived && (close ? cleanup : run.cleanupWorktreeOnClose);
+    options.push({
+      action: "complete_verified",
+      label: "核验合并并完成",
+      icon: "CheckCircle2",
+      variant: workspaceArchived ? "primary" : undefined,
+      progress: "正在核验合并…",
+      success: "已核验合并并完成",
+      confirm: mergeConfirmation(manualTarget) +
+        "\n将向代码托管平台核验该 PR 已按已审提交合并；核验通过后将流水线标记为已完成。" +
+        (willCleanup ? "\n核验完成后将清理工作树和分支。请确认无需保留这些内容。" : ""),
     });
   }
   if (allowed.has("skip")) {
@@ -347,7 +362,11 @@ export function FactoryGateCard({
     </View>
     <FactoryText theme={theme} kind="title">{gate.title}</FactoryText>
     {workspaceArchived && (
-      <FactoryText theme={theme} tone="warning">原工作区已归档，无法继续执行或重试，仅可查看记录或终止流水线。</FactoryText>
+      <FactoryText theme={theme} tone="warning">
+        {allowed.has("complete_verified")
+          ? "原工作区已归档，无法继续执行或重试；可核验远端 PR 合并状态并完成收尾，或终止流水线。"
+          : "原工作区已归档，无法继续执行或重试，仅可查看记录或终止流水线。"}
+      </FactoryText>
     )}
     {close && <FactoryText theme={theme} selectable>{mergeConfirmation(gate.mergeTarget)}</FactoryText>}
     {issue && target ? <>
@@ -403,12 +422,24 @@ function FactoryRunControls({
 }: { theme: FactoryTheme; run: FactoryRun; readOnly: boolean; workspaceArchived?: boolean }) {
   const control = useRpc(factoryControlRunRpc);
   const { pendingAction, submit } = useFactoryAction();
-  const allowed = controlActionKinds(run, workspaceArchived);
+  const manualTarget = manualCompleteTarget(run);
+  const allowed = controlActionKinds(run, workspaceArchived, Boolean(manualTarget));
   if (!allowed.length) return null;
   const catalog: Record<FactoryControlRunInput["action"], Operation & { action: FactoryControlRunInput["action"] }> = {
     pause: { action: "pause", label: "暂停", icon: "Pause", progress: "正在暂停…", success: "已暂停" },
     resume: { action: "resume", label: "恢复", icon: "Play", progress: "正在恢复…", success: "已恢复" },
     retry_stage: { action: "retry_stage", label: "重试当前阶段", icon: "RotateCcw", progress: "正在重试…", success: "已开始重试", confirm: retryWarning },
+    complete_verified: {
+      action: "complete_verified",
+      label: "核验合并并完成",
+      icon: "CheckCircle2",
+      variant: workspaceArchived ? "primary" : undefined,
+      progress: "正在核验合并…",
+      success: "已核验合并并完成",
+      confirm: mergeConfirmation(manualTarget) +
+        "\n将向代码托管平台核验该 PR 已按已审提交合并；核验通过后将流水线标记为已完成。" +
+        (!workspaceArchived && run.cleanupWorktreeOnClose ? "\n核验完成后将清理工作树和分支。请确认无需保留这些内容。" : ""),
+    },
     skip_stage: {
       action: "skip_stage", label: "跳过当前阶段", icon: "SkipForward", progress: "正在跳过…", success: "已跳过当前阶段",
       confirm: `将跳过「${stageTitle(run, run.currentStageId)}」并推进，可能缺少实现或测试证据。`,
@@ -418,7 +449,11 @@ function FactoryRunControls({
   const options = allowed.map(action => catalog[action]);
 
   return <View style={factoryStyles.stack}>
-    {workspaceArchived && <FactoryText theme={theme} kind="small" tone="muted">原工作区已归档，仅可终止流水线。</FactoryText>}
+    {workspaceArchived && <FactoryText theme={theme} kind="small" tone="muted">
+      {allowed.includes("complete_verified")
+        ? "原工作区已归档，无法继续执行或重试；可核验远端 PR 合并状态并完成收尾，或终止流水线。"
+        : "原工作区已归档，仅可终止流水线。"}
+    </FactoryText>}
     <ActionBar key={run.revision + ":" + readOnly + ":" + workspaceArchived} theme={theme} operations={options} pendingAction={pendingAction} disabled={Boolean(pendingAction || readOnly)}
       onAction={(action, success) => {
         const base = { runId: run.id, expectedStageId: run.currentStageId, expectedRevision: run.revision };
@@ -510,7 +545,7 @@ export function FactoryRunTimeline({ theme, layout, run }: Surface & { run: Fact
       {entries.length > 0 ? entries.map(entry => {
         const tone = entry.event === "failed" || entry.event === "canceled" || entry.event === "workspace_archive_failed" ? "danger"
           : ["rework", "changes_requested", "blocked", "waiting_gate", "escalate", "permission_requested", "workspace_archive_skipped"].includes(entry.event) ? "warning"
-          : ["completed", "pass", "approved", "ready", "proceed", "workspace_archived"].includes(entry.event) ? "success" : "muted";
+          : ["completed", "manual_complete", "pass", "approved", "ready", "proceed", "workspace_archived"].includes(entry.event) ? "success" : "muted";
         return (
           <View key={entry.id} style={{ borderLeftWidth: 2, borderLeftColor: theme.colors.border, paddingLeft: 10, gap: 4 }}>
             <View style={factoryStyles.row}>

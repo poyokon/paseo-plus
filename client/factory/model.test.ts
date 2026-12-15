@@ -14,7 +14,7 @@ const loader = registerHooks({
   },
 });
 
-const { FACTORY_SCREEN_ID, FACTORY_STAGE_IDS, FACTORY_STAGE_META, FactoryRunSchema, FactorySettingsSchema, canRejectRework } = await import("../../shared/factory");
+const { FACTORY_SCREEN_ID, FACTORY_STAGE_IDS, FACTORY_STAGE_META, FactoryRunSchema, FactorySettingsSchema, canRejectRework, manualCompleteTarget } = await import("../../shared/factory");
 const {
   showStartedFactory, FLOW_MAIN_STAGES, buildFlowView, buildRosterCards, formatElapsed, pickWorkspaceRun, summarizeWorkspaceBadge,
   navigateFactoryAgent, permissionDisabled, localCheckHint, buildFlowGrid, deriveRunStatus, deriveStageStatus, needsUserAttention, runStatusPresentation, factoryPlatformName, gateDecision, stageTitle, safeFactoryUrl, runTitle,
@@ -825,4 +825,73 @@ test("gate choice fences preserve content indentation after matching each contai
       assert.equal(result.lead, example.trimEnd());
     }
   }
+});
+
+test("manualCompleteTarget, gateActionKinds and controlActionKinds expose manual verified completion only when eligible", () => {
+  const ghPrUrl = "https://github.com/org/repo/pull/16";
+  const ghReviewUrl = ghPrUrl + "#pullrequestreview-99";
+  const sha = "c".repeat(40);
+  const manualGate: FactoryGate = {
+    id: "g-close", kind: "manual_intervention", stageId: "closing", nextStageId: "closing",
+    title: "阶段失败", summary: "原工作区已归档", createdAt: updatedAt, allowCleanupToggle: false,
+  };
+  const closeGate: FactoryGate = {
+    id: "g-close-gate", kind: "close", stageId: "close_gate", nextStageId: "closing",
+    title: "合并与收尾", summary: "评审通过", createdAt: updatedAt, allowCleanupToggle: true,
+  };
+  const legacyClosing = factoryRun({
+    status: "waiting_gate", currentStageId: "closing", pendingGate: manualGate,
+    prUrl: ghPrUrl, reviewUrl: ghReviewUrl,
+  });
+  legacyClosing.stages.find(s => s.id === "review")!.status = "passed";
+  legacyClosing.stages.find(s => s.id === "review")!.artifacts = {
+    changedFiles: [], verificationCommands: [], commitSha: sha, prUrl: ghPrUrl, reviewUrl: ghReviewUrl,
+  };
+  legacyClosing.stages.find(s => s.id === "close_gate")!.status = "passed";
+
+  const expected = {
+    platform: "github", origin: "https://github.com", repo: "org/repo",
+    number: 16, sha, reviewId: "99", reviewUrl: ghReviewUrl, issue: null,
+  } as const;
+  assert.deepEqual(manualCompleteTarget(legacyClosing), expected);
+
+  const newerClosing = structuredClone(legacyClosing);
+  newerClosing.stages.find(s => s.id === "close_gate")!.confirmedMerge = { ...expected };
+  assert.deepEqual(manualCompleteTarget(newerClosing), expected);
+
+  const mismatchedClosing = structuredClone(legacyClosing);
+  mismatchedClosing.stages.find(s => s.id === "close_gate")!.confirmedMerge = { ...expected, sha: "d".repeat(40) };
+  assert.equal(manualCompleteTarget(mismatchedClosing), undefined);
+
+  const onCloseGate = factoryRun({
+    status: "waiting_gate", currentStageId: "close_gate", pendingGate: closeGate,
+    prUrl: ghPrUrl, reviewUrl: ghReviewUrl,
+  });
+  onCloseGate.stages.find(s => s.id === "review")!.status = "passed";
+  onCloseGate.stages.find(s => s.id === "review")!.artifacts = {
+    changedFiles: [], verificationCommands: [], commitSha: sha, prUrl: ghPrUrl, reviewUrl: ghReviewUrl,
+  };
+  assert.deepEqual(manualCompleteTarget(onCloseGate), expected);
+  assert.equal(manualCompleteTarget({ ...legacyClosing, status: "completed" }), undefined);
+  assert.equal(manualCompleteTarget({ ...legacyClosing, currentStageId: "review" }), undefined);
+
+  assert.deepEqual(gateActionKinds(manualGate, true, true), ["complete_verified", "cancel"]);
+  assert.deepEqual(gateActionKinds(closeGate, true, true), ["complete_verified", "cancel"]);
+  assert.deepEqual(gateActionKinds(gate, true, true), ["cancel"]);
+  assert.deepEqual(gateActionKinds(manualGate, false, true), ["approve", "complete_verified", "reject_rework", "cancel"]);
+  assert.deepEqual(gateActionKinds(closeGate, false, true), ["approve", "reject_rework", "cancel"]);
+
+  const pausedClosing = factoryRun({ status: "paused", currentStageId: "closing" });
+  const failedClosing = factoryRun({ status: "failed", currentStageId: "closing" });
+  const runningClosing = factoryRun({ status: "running", currentStageId: "closing" });
+  assert.deepEqual(controlActionKinds(pausedClosing, true, true), ["complete_verified", "cancel"]);
+  assert.deepEqual(controlActionKinds(failedClosing, true, true), ["complete_verified", "cancel"]);
+  assert.deepEqual(controlActionKinds(runningClosing, true, true), ["complete_verified", "cancel"]);
+  assert.deepEqual(controlActionKinds(pausedClosing, false, true), ["resume", "retry_stage", "complete_verified", "cancel"]);
+  assert.deepEqual(controlActionKinds(failedClosing, false, true), ["retry_stage", "complete_verified", "cancel"]);
+  assert.deepEqual(controlActionKinds(runningClosing, false, true), ["pause", "retry_stage", "cancel"]);
+  assert.deepEqual(controlActionKinds(factoryRun({ status: "paused", currentStageId: "implement" }), true, true), ["cancel"]);
+
+  assert.equal(historyEventLabel("manual_complete"), "人工核验完成");
+  assert.equal(gateDecision("r", closeGate, "complete_verified", " ok ", "", false).cleanupWorktree, false);
 });

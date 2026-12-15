@@ -1,7 +1,8 @@
 import { isDeepStrictEqual } from "node:util";
 import {
   type MergeTarget,
-  canRejectRework, defaultFactoryName, reviewStopped,
+  canRejectRework, defaultFactoryName, legacyLookupFailure, manualCompleteTarget,
+  pullRequest, reviewPullTarget, reviewStopped, reviewTarget,
   FACTORY_STAGE_IDS,
   FACTORY_STAGE_META,
   FACTORY_TEMPLATES,
@@ -21,6 +22,8 @@ import {
   type FactoryStartRunInput,
 } from "../../shared/factory";
 import { STAGE_SUCCESS_DECISIONS, isAutomatic, type AutomaticStage, type StageVerdict } from "./verdict";
+
+export { manualCompleteTarget, reviewPullTarget, reviewTarget };
 
 export type CreateFactoryRunInput = FactoryStartRunInput &
   Pick<FactoryRun, "id" | "workspaceName" | "projectName" | "cwd"> &
@@ -224,11 +227,6 @@ export function createFactoryRun(input: CreateFactoryRunInput, nowIso: string): 
   return start(run, "intake");
 }
 
-function legacyLookupFailure(run: FactoryRun, entry: FactoryRun["history"][number]) {
-  return run.requestedIssueNumber === undefined && run.issueNumber !== null &&
-    entry.event === "issue_bound" && entry.detail === "#" + run.issueNumber;
-}
-
 export function canLookupIssue(run: FactoryRun, platform: FactoryIssuePlatform, expectedUrl: string) {
   if (!run.issueNumber || run.issueUrl !== null || stage(run, "close_gate").confirmedMerge ||
       (run.issuePlatform && run.issuePlatform !== platform) ||
@@ -381,17 +379,6 @@ function finishStage(run: FactoryRun, id: AutomaticStage, summary: string, issue
   }
 }
 
-function pullRequest(value: string, review = false) {
-  if (!/^https?:\/\/[^/?#@]+\/[^?#]+(?:#[^?#]+)?$/i.test(value) ||
-      /[\s\\%\u0000-\u001f\u007f]|\/\.{1,2}\//.test(value) || !URL.canParse(value)) return null;
-  const url = new URL(value);
-  const match = /^\/([\w.-]+)\/([\w.-]+)\/(pulls?)\/([1-9]\d*)$/.exec(url.pathname);
-  if (!match || !Number.isSafeInteger(Number(match[4])) || url.username || url.password) return null;
-  const anchor = match[3] === "pull" ? /^#pullrequestreview-[1-9]\d*$/ : /^#(?:issuecomment|pullrequestreview|pullreview|review)-[1-9]\d*$/;
-  if (review ? !anchor.test(url.hash) : url.hash) return null;
-  return url.origin + url.pathname;
-}
-
 function samePullRequest(bound: string, candidate: string) {
   const target = pullRequest(bound);
   return target && target === pullRequest(candidate);
@@ -403,43 +390,6 @@ function requireReviewEvidence(artifacts: { prUrl?: string | null; reviewUrl?: s
       (bound !== null && target !== pullRequest(bound))) {
     throw new Error("缺少本轮评审证据：需要同一仓库、同一 PR 的有效评审链接");
   }
-}
-
-export function reviewPullTarget(run: FactoryRun) {
-  const review = stage(run, "review");
-  const { prUrl, reviewUrl, commitSha } = review.artifacts;
-  if (review.status !== "passed" || !prUrl || !reviewUrl || prUrl !== run.prUrl || reviewUrl !== run.reviewUrl ||
-      !commitSha || !/^[a-f0-9]{40}$/.test(commitSha) || pullRequest(prUrl) !== prUrl ||
-      pullRequest(reviewUrl, true) !== prUrl) return;
-  const { origin, pathname } = new URL(prUrl);
-  const [, owner, name, kind, number] = pathname.split("/");
-  const platform = origin === "https://github.com" ? "github" : "gitea";
-  if (kind !== (platform === "github" ? "pull" : "pulls") || !/^[\w-]+$/.test(owner) ||
-      !/^[\w-][\w.-]*$/.test(name) || name.includes("..")) return;
-  const repo = owner + "/" + name;
-  const reviewId = reviewUrl.split("-").at(-1)!;
-  return { platform, origin, repo, number: Number(number), sha: commitSha, reviewId, reviewUrl } as const;
-}
-
-export function reviewTarget(run: FactoryRun): MergeTarget | undefined {
-  const pull = reviewPullTarget(run);
-  if (!pull) return;
-  const { platform, origin, repo } = pull;
-  if (run.requestedIssueNumber != null && run.issueNumber !== run.requestedIssueNumber) return;
-  const history = run.history.filter(entry => entry.event === "issue_created" ||
-    (entry.event === "issue_bound" && !legacyLookupFailure(run, entry)));
-  const failures = run.history.filter(entry => entry.event === "issue_lookup_failed");
-  let issue: MergeTarget["issue"] = null;
-  if (run.issueNumber !== null) {
-    const url = origin + "/" + repo + "/issues/" + run.issueNumber;
-    if (run.issuePlatform !== platform || run.issueUrl !== url || !history.length ||
-        failures.some(entry => entry.detail !== url) ||
-        history.some(entry => entry.detail !== "#" + run.issueNumber + " · " + url)) return;
-    issue = { platform, repo, number: run.issueNumber, url };
-  } else if (history.length || failures.length || run.issueUrl || (run.issuePlatform && run.issuePlatform !== platform)) return;
-  const frozen = stage(run, "close_gate").confirmedMerge;
-  if (frozen?.issue !== undefined && !isDeepStrictEqual(frozen.issue, issue)) return;
-  return { ...pull, issue };
 }
 
 export function applyStageResult(
@@ -538,6 +488,40 @@ export function applyStageFailure(
   return waitForGate(next, "manual_intervention", id, "阶段失败，请人工处理", errorMessage);
 }
 
+const MANUAL_COMPLETE_SUMMARY = "经人工核验远端 PR 已按已审提交合并，完成收尾";
+
+function completeVerified(run: FactoryRun, target: MergeTarget, summary: string, explicitNote: boolean) {
+  setRoleStatus(run, run.currentRole, "idle");
+  run.activeAgentId = null;
+  run.pendingGate = null;
+  run.pendingPermission = null;
+  const closeGate = stage(run, "close_gate");
+  const closing = stage(run, "closing");
+  if (run.currentStageId === "close_gate") {
+    closeGate.status = "passed";
+    closeGate.confirmedMerge = structuredClone(target);
+    closeGate.finishedAt = run.updatedAt;
+    closeGate.summary = summary;
+    closing.startedAt = closing.finishedAt = run.updatedAt;
+    closing.attempt = Math.max(1, closing.attempt);
+  } else {
+    if (!closeGate.confirmedMerge) closeGate.confirmedMerge = structuredClone(target);
+    if (!closing.startedAt) closing.startedAt = run.updatedAt;
+    closing.finishedAt = run.updatedAt;
+  }
+  closing.status = "passed";
+  closing.summary = summary;
+  closing.error = null;
+  closing.artifacts = {
+    ...closing.artifacts,
+    prUrl: run.prUrl,
+    commitSha: target.sha,
+  };
+  log(run, "manual_complete", summary);
+  if (explicitNote) run.history.at(-1)!.explicitNote = true;
+  return finishStage(run, "closing", summary);
+}
+
 function cancel(run: FactoryRun, note: string) {
   log(run, "canceled", note);
   setRoleStatus(run, run.currentRole, "idle");
@@ -561,6 +545,17 @@ export function applyGateDecision(run: FactoryRun, input: FactoryResolveGateInpu
   const record = stage(next);
   if (reviewStopped(gate) && input.action !== "reject_rework" && input.action !== "cancel") {
     throw new Error("PR 已关闭或合并，仅可打回或终止");
+  }
+  if (input.action === "complete_verified") {
+    if (gate.kind !== "close" && !(gate.kind === "manual_intervention" && next.currentStageId === "closing")) {
+      throw new Error("仅可在合并确认或收尾阶段人工核验完成");
+    }
+    const target = manualCompleteTarget(run);
+    if (!target) throw new Error("缺少已审 PR 证据或收尾目标不一致，无法人工核验完成");
+    if (gate.kind === "close" && input.cleanupWorktree !== undefined) {
+      next.cleanupWorktreeOnClose = input.cleanupWorktree;
+    }
+    return completeVerified(next, target, input.note?.trim() || MANUAL_COMPLETE_SUMMARY, !!input.note?.trim());
   }
   const note = input.note?.trim() || (input.action === "approve" ? "" : gate.summary);
   if (input.action === "cancel") return cancel(next, note);
@@ -652,8 +647,14 @@ export function applyControlAction(run: FactoryRun, input: FactoryControlRunInpu
   const id = next.currentStageId;
   if (!isAutomatic(id)) throw new Error("Cannot bypass a mandatory gate");
   if (next.pendingGate && reviewStopped(next.pendingGate)) throw new Error("PR 已关闭或合并，仅可打回或终止");
-  if (next.pendingGate && !(input.action === "retry_stage" && next.pendingGate.kind === "manual_intervention")) {
+  if (next.pendingGate && !((input.action === "retry_stage" || input.action === "complete_verified") && next.pendingGate.kind === "manual_intervention")) {
     throw new Error("Resolve the pending gate first");
+  }
+  if (input.action === "complete_verified") {
+    if (id !== "closing") throw new Error("仅可在收尾阶段人工核验完成");
+    const target = manualCompleteTarget(run);
+    if (!target) throw new Error("缺少已审 PR 证据或收尾目标不一致，无法人工核验完成");
+    return completeVerified(next, target, input.note?.trim() || MANUAL_COMPLETE_SUMMARY, !!input.note?.trim());
   }
   log(next, input.action, note);
   switch (input.action) {

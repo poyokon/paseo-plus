@@ -296,6 +296,95 @@ export const FactoryRunSchema = z.object({
 });
 export type FactoryRun = z.infer<typeof FactoryRunSchema>;
 
+function sameMergeIssue(a: MergeTarget["issue"], b: MergeTarget["issue"]): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.platform === b.platform && a.repo === b.repo && a.number === b.number && a.url === b.url;
+}
+
+export function sameMergeTarget(a: MergeTarget | undefined, b: MergeTarget | undefined): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.platform === b.platform && a.origin === b.origin && a.reviewUrl === b.reviewUrl &&
+    a.repo === b.repo && a.number === b.number && a.sha === b.sha && a.reviewId === b.reviewId &&
+    sameMergeIssue(a.issue, b.issue);
+}
+
+export function pullRequest(value: string, review = false) {
+  if (!/^https?:\/\/[^/?#@]+\/[^?#]+(?:#[^?#]+)?$/i.test(value) ||
+      /[\s\\%\u0000-\u001f\u007f]|\/\.{1,2}\//.test(value)) return null;
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    return null;
+  }
+  const match = /^\/([\w.-]+)\/([\w.-]+)\/(pulls?)\/([1-9]\d*)$/.exec(url.pathname);
+  if (!match || !Number.isSafeInteger(Number(match[4])) || url.username || url.password) return null;
+  const anchor = match[3] === "pull" ? /^#pullrequestreview-[1-9]\d*$/ : /^#(?:issuecomment|pullrequestreview|pullreview|review)-[1-9]\d*$/;
+  if (review ? !anchor.test(url.hash) : url.hash) return null;
+  return url.origin + url.pathname;
+}
+
+export function legacyLookupFailure(run: FactoryRun, entry: FactoryRun["history"][number]) {
+  return run.requestedIssueNumber === undefined && run.issueNumber !== null &&
+    entry.event === "issue_bound" && entry.detail === "#" + run.issueNumber;
+}
+
+export function reviewPullTarget(run: FactoryRun) {
+  const review = run.stages.find(item => item.id === "review");
+  if (!review) return;
+  const { prUrl, reviewUrl, commitSha } = review.artifacts;
+  if (review.status !== "passed" || !prUrl || !reviewUrl || prUrl !== run.prUrl || reviewUrl !== run.reviewUrl ||
+      !commitSha || !/^[a-f0-9]{40}$/.test(commitSha) || pullRequest(prUrl) !== prUrl ||
+      pullRequest(reviewUrl, true) !== prUrl) return;
+  const { origin, pathname } = new URL(prUrl);
+  const [, owner, name, kind, number] = pathname.split("/");
+  const platform = origin === "https://github.com" ? "github" : "gitea";
+  if (kind !== (platform === "github" ? "pull" : "pulls") || !/^[\w-]+$/.test(owner) ||
+      !/^[\w-][\w.-]*$/.test(name) || name.includes("..")) return;
+  const repo = owner + "/" + name;
+  const reviewId = reviewUrl.split("-").at(-1)!;
+  return { platform, origin, repo, number: Number(number), sha: commitSha, reviewId, reviewUrl } as const;
+}
+
+export function reviewTarget(run: FactoryRun): MergeTarget | undefined {
+  const pull = reviewPullTarget(run);
+  if (!pull) return;
+  const { platform, origin, repo } = pull;
+  if (run.requestedIssueNumber != null && run.issueNumber !== run.requestedIssueNumber) return;
+  const history = run.history.filter(entry => entry.event === "issue_created" ||
+    (entry.event === "issue_bound" && !legacyLookupFailure(run, entry)));
+  const failures = run.history.filter(entry => entry.event === "issue_lookup_failed");
+  let issue: MergeTarget["issue"] = null;
+  if (run.issueNumber !== null) {
+    const url = origin + "/" + repo + "/issues/" + run.issueNumber;
+    if (run.issuePlatform !== platform || run.issueUrl !== url || !history.length ||
+        failures.some(entry => entry.detail !== url) ||
+        history.some(entry => entry.detail !== "#" + run.issueNumber + " · " + url)) return;
+    issue = { platform, repo, number: run.issueNumber, url };
+  } else if (history.length || failures.length || run.issueUrl || (run.issuePlatform && run.issuePlatform !== platform)) return;
+  const frozen = run.stages.find(item => item.id === "close_gate")?.confirmedMerge;
+  if (frozen?.issue !== undefined && !sameMergeIssue(frozen.issue, issue)) return;
+  return { ...pull, issue };
+}
+
+export function manualCompleteTarget(run: FactoryRun): MergeTarget | undefined {
+  if (run.status === "completed" || run.status === "canceled") return;
+  const closeGate = run.stages.find(item => item.id === "close_gate");
+  const onClosing = run.currentStageId === "closing" && closeGate?.status === "passed" &&
+    (!run.pendingGate || (run.pendingGate.kind === "manual_intervention" && run.pendingGate.stageId === "closing"));
+  const onCloseGate = run.currentStageId === "close_gate" && run.status === "waiting_gate" &&
+    run.pendingGate?.kind === "close" && run.pendingGate.stageId === "close_gate";
+  if (!onClosing && !onCloseGate) return;
+  const candidate = reviewTarget(run);
+  if (!candidate) return;
+  if (closeGate?.confirmedMerge && !sameMergeTarget(closeGate.confirmedMerge, candidate)) return;
+  if (onCloseGate && run.pendingGate?.mergeTarget?.issue !== undefined &&
+      !sameMergeTarget(run.pendingGate.mergeTarget, candidate)) return;
+  return candidate;
+}
+
 export function defaultFactoryName(run: Pick<FactoryRun, "workspaceName" | "projectName" | "title" | "id">) {
   const suffix = " · " + run.id.slice(0, 6);
   const base = [run.workspaceName, run.projectName].map(value => value.trim())
@@ -396,7 +485,7 @@ export const factoryResolveGateRpc = defineRpc({
   input: z.object({
     runId: z.string(),
     gateId: z.string().min(1),
-    action: z.enum(["approve", "reject_rework", "skip", "cancel"]),
+    action: z.enum(["approve", "reject_rework", "skip", "cancel", "complete_verified"]),
     note: z.string().optional(),
     publicNote: z.string().optional(),
     cleanupWorktree: z.boolean().optional(),
@@ -413,7 +502,7 @@ export const factoryControlRunRpc = defineRpc({
     z.object({
       ...controlExpectation,
       runId: z.string(),
-      action: z.enum(["pause", "resume", "retry_stage", "cancel"]),
+      action: z.enum(["pause", "resume", "retry_stage", "cancel", "complete_verified"]),
       note: z.string().optional(),
     }),
     z.object({
