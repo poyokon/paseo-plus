@@ -1,10 +1,12 @@
+import { createDetailRequests } from "./detail-request";
+import { Button, Card, Notice, SectionHeader } from "../ui/primitives";
 import {
   type PluginAgentPanelProps,
   useRpc,
 } from "@getpaseo/plugin/client";
 import { Icon, ScrollView } from "@getpaseo/plugin/client/ui";
 import { useCallback, useEffect, useState } from "react";
-import { ActivityIndicator, Pressable, StyleSheet, Text, View } from "react-native";
+import { ActivityIndicator, StyleSheet, Text, View } from "react-native";
 import {
   formatEffortTierLabel,
   readFingerprintDetailRpc,
@@ -13,7 +15,6 @@ import {
 import { providerDisplayName } from "../live-speed/format";
 import {
   FingerprintStatusBadge,
-  fingerprintPresentation,
   formatMs,
   formatRateVal,
   formatStamp,
@@ -34,14 +35,19 @@ function DetailRow({
   return (
     <View style={styles.detailRow}>
       <Text style={[styles.detailLabel, { color: muted }]}>{label}</Text>
-      <Text numberOfLines={2} style={[styles.detailValue, styles.tabular, { color: foreground }]}>
+      <Text selectable style={[styles.detailValue, styles.tabular, { color: foreground }]}>
         {value}
       </Text>
     </View>
   );
 }
 
-export function FingerprintAgentPanel({ theme, layout, params }: PluginAgentPanelProps) {
+export function FingerprintAgentPanel(props: PluginAgentPanelProps) {
+  return <SessionPanel key={props.params.agentId} {...props} />;
+}
+
+function SessionPanel({ theme, layout, params }: PluginAgentPanelProps) {
+  const [requests] = useState(createDetailRequests);
   const agentId = params.agentId;
   const liveSummary = useFingerprintSummary(agentId);
   const readDetail = useRpc(readFingerprintDetailRpc);
@@ -53,23 +59,20 @@ export function FingerprintAgentPanel({ theme, layout, params }: PluginAgentPane
   const load = useCallback(async () => {
     setLoading(true);
     setError(null);
-    try {
-      const next = await readDetail({ agentId });
-      setDetail(next);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setLoading(false);
-    }
-  }, [agentId, readDetail]);
+    await requests.load<SessionFingerprintDetail>(agentId, readDetail, {
+      success: setDetail,
+      failure: setError,
+      finish: () => setLoading(false),
+    });
+  }, [agentId, readDetail, requests]);
 
   useEffect(() => {
     void load();
-  }, [load, liveSummary?.updatedAt]);
+    return requests.cancel;
+  }, [requests, load, liveSummary?.updatedAt]);
 
   const { colors } = theme;
   const pad = layout.compact ? 12 : 18;
-  const cardBg = colors.surface1;
 
   if (loading && !detail) {
     return (
@@ -83,17 +86,9 @@ export function FingerprintAgentPanel({ theme, layout, params }: PluginAgentPane
   if (error && !detail) {
     return (
       <View style={[styles.center, { backgroundColor: colors.surface0 }]}>
-        <Icon name="TriangleAlert" size={20} color={colors.statusDanger} />
-        <Text style={[styles.title, { color: colors.foreground }]}>读取失败</Text>
-        <Text style={[styles.muted, { color: colors.foregroundMuted }]}>{error}</Text>
-        <Pressable
-          accessibilityRole="button"
-          onPress={() => void load()}
-          style={[styles.button, { backgroundColor: colors.surface2, borderColor: colors.border }]}
-        >
-          <Icon name="RefreshCw" size={13} color={colors.foreground} />
-          <Text style={[styles.buttonText, { color: colors.foreground }]}>重试</Text>
-        </Pressable>
+        <Notice theme={theme} message={error} tone="danger">
+          <Button theme={theme} label="重试" icon="RefreshCw" onPress={() => void load()} />
+        </Notice>
       </View>
     );
   }
@@ -104,13 +99,12 @@ export function FingerprintAgentPanel({ theme, layout, params }: PluginAgentPane
         <Icon name="Clock" size={20} color={colors.foregroundMuted} />
         <Text style={[styles.title, { color: colors.foreground }]}>暂无此会话的指纹记录</Text>
         <Text style={[styles.muted, { color: colors.foregroundMuted }]}>
-          会话完成首轮交互并匹配本机日志后，这里会展示模型核对与动力学参考画像。
+          会话完成首轮交互并匹配本机日志后，这里会展示模型核对与速度与延迟。
         </Text>
       </View>
     );
   }
 
-  const meta = fingerprintPresentation(detail.status, theme);
   const dynamics = detail.dynamics;
   const baseline = dynamics?.baseline ?? null;
 
@@ -119,7 +113,7 @@ export function FingerprintAgentPanel({ theme, layout, params }: PluginAgentPane
       style={{ flex: 1, backgroundColor: colors.surface0 }}
       contentContainerStyle={{ padding: pad, gap: 12, maxWidth: 820, width: "100%", alignSelf: "center" }}
     >
-      <View style={[styles.card, { backgroundColor: cardBg, borderColor: meta.border }]}>
+      <Card theme={theme} compact={layout.compact}>
         <View style={styles.headerRow}>
           <View style={styles.headerLeft}>
             <FingerprintStatusBadge status={detail.status} theme={theme} />
@@ -127,23 +121,10 @@ export function FingerprintAgentPanel({ theme, layout, params }: PluginAgentPane
               {detail.title || "未命名会话"}
             </Text>
           </View>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="刷新会话指纹"
-            onPress={() => void load()}
-            style={({ pressed }) => [
-              styles.button,
-              {
-                backgroundColor: colors.surface0,
-                borderColor: colors.border,
-                opacity: pressed || loading ? 0.6 : 1,
-              },
-            ]}
-          >
-            <Icon name="RefreshCw" size={12} color={colors.foreground} />
-            <Text style={[styles.buttonText, { color: colors.foreground }]}>刷新</Text>
-          </Pressable>
+          <Button theme={theme} size="sm" accessibilityLabel="刷新会话指纹" label={loading ? "刷新中…" : "刷新"}
+            icon="RefreshCw" onPress={() => void load()} busy={loading} disabled={loading} />
         </View>
+        {error && <Notice theme={theme} message={`刷新失败，显示上次记录 · ${error}`} tone="warning" />}
         <Text style={[styles.reason, { color: colors.foreground }]}>{detail.reason}</Text>
         {detail.observedModels.length > 1 && (
           <View style={[styles.trailBox, { backgroundColor: colors.surface0, borderColor: colors.border }]}>
@@ -153,10 +134,11 @@ export function FingerprintAgentPanel({ theme, layout, params }: PluginAgentPane
             </Text>
           </View>
         )}
-      </View>
+      </Card>
 
-      <View style={[styles.card, { backgroundColor: cardBg, borderColor: colors.border }]}>
-        <Text style={[styles.sectionTitle, { color: colors.foreground }]}>三方模型记录核对（硬证据）</Text>
+      <Card theme={theme} compact={layout.compact}>
+        <SectionHeader theme={theme} title="三方模型记录核对" />
+        <Text style={[styles.muted, { color: colors.foregroundMuted }]}>仅核对本地记录，无法证明服务端实际使用的模型。</Text>
         <DetailRow
           label="Provider"
           value={providerDisplayName(detail.provider)}
@@ -209,11 +191,11 @@ export function FingerprintAgentPanel({ theme, layout, params }: PluginAgentPane
           muted={colors.foregroundMuted}
           foreground={colors.foreground}
         />
-      </View>
+      </Card>
 
-      <View style={[styles.card, { backgroundColor: cardBg, borderColor: colors.border }]}>
+      <Card theme={theme} compact={layout.compact}>
         <View style={styles.headerRow}>
-          <Text style={[styles.sectionTitle, { color: colors.foreground }]}>动力学参考画像（只读观测）</Text>
+          <Text style={[styles.sectionTitle, { color: colors.foreground }]}>速度与延迟</Text>
           <Text style={[styles.smallTag, { color: colors.foregroundMuted, borderColor: colors.border }]}>
             仅作观测参考
           </Text>
@@ -295,9 +277,9 @@ export function FingerprintAgentPanel({ theme, layout, params }: PluginAgentPane
         <Text style={[styles.footnote, { color: colors.foregroundMuted }]}>
           说明：订阅模式下无服务端 logprobs，动力学速率会受云端排队、缓存与提示长度影响，仅作行为观测参考；不落盘任何对话原文。
         </Text>
-      </View>
+      </Card>
 
-      <View style={[styles.card, { backgroundColor: cardBg, borderColor: colors.border }]}>
+      <Card theme={theme} compact={layout.compact}>
         <Text style={[styles.sectionTitle, { color: colors.foreground }]}>
           回合核对历史（最近 {detail.recentTurns.length} 轮）
         </Text>
@@ -322,7 +304,7 @@ export function FingerprintAgentPanel({ theme, layout, params }: PluginAgentPane
             </View>
           ))
         )}
-      </View>
+      </Card>
     </ScrollView>
   );
 }
@@ -333,12 +315,6 @@ const styles = StyleSheet.create({
     alignItems: "center",
     justifyContent: "center",
     padding: 24,
-    gap: 10,
-  },
-  card: {
-    borderRadius: 12,
-    borderWidth: 1,
-    padding: 14,
     gap: 10,
   },
   headerRow: {
@@ -373,16 +349,16 @@ const styles = StyleSheet.create({
     lineHeight: 18,
   },
   note: {
-    fontSize: 11,
+    fontSize: 12,
     lineHeight: 16,
   },
   footnote: {
-    fontSize: 11,
+    fontSize: 12,
     lineHeight: 16,
     marginTop: 2,
   },
   trailBox: {
-    borderWidth: 1,
+    borderWidth: 0,
     borderRadius: 8,
     padding: 8,
     gap: 4,
@@ -416,7 +392,7 @@ const styles = StyleSheet.create({
     flex: 1,
     minWidth: 110,
     borderRadius: 8,
-    borderWidth: 1,
+    borderWidth: 0,
     padding: 10,
     gap: 4,
   },
@@ -425,28 +401,15 @@ const styles = StyleSheet.create({
     fontWeight: "700",
   },
   smallLabel: {
-    fontSize: 11,
+    fontSize: 12,
   },
   smallTag: {
-    fontSize: 10,
+    fontSize: 12,
     fontWeight: "600",
     paddingHorizontal: 6,
     paddingVertical: 2,
     borderRadius: 6,
-    borderWidth: 1,
-  },
-  button: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 5,
-    paddingHorizontal: 10,
-    paddingVertical: 5,
-    borderRadius: 8,
-    borderWidth: 1,
-  },
-  buttonText: {
-    fontSize: 12,
-    fontWeight: "600",
+    borderWidth: 0,
   },
   turnRow: {
     paddingTop: 8,

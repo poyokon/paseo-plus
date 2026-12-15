@@ -1,3 +1,5 @@
+import { Button, Notice, SearchField, SectionHeader, row } from "./ui/primitives";
+import { fieldStyle, font, popoverSize, space } from "./ui/tokens";
 import { useMemo, useState } from "react";
 import {
   type PluginButtonContentProps,
@@ -5,7 +7,7 @@ import {
   type PluginClientContext,
   useComposers,
 } from "@getpaseo/plugin/client";
-import { Icon, Modal, TextInput, useToast } from "@getpaseo/plugin/client/ui";
+import { Icon, Modal, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import { Pressable, Text, View } from "react-native";
 import type { PromptBookmark } from "../shared/prompt-bookmarks";
 import {
@@ -119,77 +121,11 @@ function PromptBookmarkPopover(props: PluginButtonContentProps) {
 
   const styles = useMemo(
     () => ({
-      root: { gap: 10, width: layout.compact ? ("100%" as const) : 396 },
-      row: { flexDirection: "row" as const, alignItems: "center" as const, gap: 8 },
-      searchWrap: {
-        flex: 1,
-        flexDirection: "row" as const,
-        alignItems: "center" as const,
-        gap: 6,
-        paddingHorizontal: 10,
-        paddingVertical: 6,
-        borderRadius: 8,
-        borderWidth: 1,
-        borderColor: theme.colors.border,
-        backgroundColor: theme.colors.surface1,
-      },
-      searchInput: {
-        flex: 1,
-        minHeight: 20,
-        padding: 0,
-        color: theme.colors.foreground,
-        fontSize: 13,
-      },
-      primaryBtn: {
-        flexDirection: "row" as const,
-        alignItems: "center" as const,
-        justifyContent: "center" as const,
-        gap: 4,
-        paddingHorizontal: 10,
-        paddingVertical: 7,
-        borderRadius: 8,
-        backgroundColor: theme.colors.accent,
-      },
-      primaryBtnText: {
-        color: theme.colors.accentForeground,
-        fontSize: 13,
-        fontWeight: "600" as const,
-      },
-      secondaryBtn: {
-        flexDirection: "row" as const,
-        alignItems: "center" as const,
-        justifyContent: "center" as const,
-        gap: 6,
-        paddingHorizontal: 10,
-        paddingVertical: 7,
-        borderRadius: 8,
-        borderWidth: 1,
-        borderColor: theme.colors.border,
-        backgroundColor: theme.colors.surface1,
-      },
-      secondaryBtnText: {
-        color: theme.colors.foreground,
-        fontSize: 12,
-        fontWeight: "500" as const,
-      },
-      mutedText: {
-        color: theme.colors.foregroundMuted,
-        fontSize: 12,
-      },
-      errorText: {
-        color: theme.colors.statusDanger,
-        fontSize: 12,
-      },
-      list: { gap: 6 },
+      root: { gap: space.md, padding: space.md, ...popoverSize(layout.compact) },
+      list: { gap: space.sm },
       itemCard: {
-        flexDirection: "row" as const,
-        alignItems: "center" as const,
-        gap: 8,
-        padding: 8,
-        borderRadius: 8,
-        borderWidth: 1,
-        borderColor: theme.colors.border,
-        backgroundColor: theme.colors.surface1,
+        flexDirection: "row" as const, alignItems: "center" as const,
+        gap: space.sm, padding: space.md, borderRadius: 8, backgroundColor: theme.colors.surface1,
       },
       itemMain: {
         flex: 1,
@@ -197,57 +133,24 @@ function PromptBookmarkPopover(props: PluginButtonContentProps) {
       },
       itemTitle: {
         color: theme.colors.foreground,
-        fontSize: 13,
+        fontSize: font.body,
         fontWeight: "600" as const,
       },
       itemPreview: {
         color: theme.colors.foregroundMuted,
         fontSize: 12,
       },
-      editBtn: {
-        paddingHorizontal: 8,
-        paddingVertical: 5,
-        borderRadius: 6,
-        backgroundColor: theme.colors.surface2,
-      },
-      editBtnText: {
-        color: theme.colors.foreground,
-        fontSize: 12,
-      },
-      emptyBox: {
-        paddingVertical: 14,
-        paddingHorizontal: 8,
-        alignItems: "center" as const,
-        gap: 6,
-      },
     }),
     [theme, layout.compact],
   );
 
-  if (store.status === "loading") {
-    return (
-      <View style={styles.root}>
-        <Text style={styles.mutedText}>正在读取提示词…</Text>
-      </View>
-    );
-  }
-
   if (store.status !== "ready") {
-    return (
-      <View style={styles.root}>
-        <Text style={styles.errorText}>读取提示词失败：{store.error}</Text>
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel="重试读取提示词"
-          onPress={() => {
-            void store.reload();
-          }}
-          style={styles.secondaryBtn}
-        >
-          <Text style={styles.secondaryBtnText}>重试</Text>
-        </Pressable>
-      </View>
-    );
+    return <View style={styles.root}>
+      {store.status === "loading" ? <Notice theme={theme} message="正在读取提示词…" /> :
+        <Notice theme={theme} message={store.error} tone="danger">
+          <Button theme={theme} label="重试" onPress={() => void store.reload()} />
+        </Notice>}
+    </View>;
   }
 
   const needle = query.trim().toLowerCase();
@@ -271,61 +174,19 @@ function PromptBookmarkPopover(props: PluginButtonContentProps) {
 
   return (
     <View style={styles.root}>
-      <View style={styles.row}>
-        <View style={styles.searchWrap}>
-          <Icon name="Search" size={14} color={theme.colors.foregroundMuted} />
-          <TextInput
-            accessibilityLabel="搜索提示词"
-            placeholder="搜索提示词名称或内容…"
-            placeholderTextColor={theme.colors.foregroundMuted}
-            value={query}
-            onChangeText={setQuery}
-            style={styles.searchInput}
-          />
-          {query.length > 0 ? (
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="清空搜索"
-              onPress={() => setQuery("")}
-            >
-              <Icon name="X" size={14} color={theme.colors.foregroundMuted} />
-            </Pressable>
-          ) : null}
-        </View>
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel="新增提示词"
-          onPress={() => setEditor({ kind: "new", initialText: "" })}
-          style={styles.primaryBtn}
-        >
-          <Icon name="Plus" size={14} color={theme.colors.accentForeground} />
-          <Text style={styles.primaryBtnText}>新增</Text>
-        </Pressable>
-      </View>
-
-      {currentPrompt.trim().length > 0 ? (
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel="将当前输入框内容存为提示词"
-          onPress={() => setEditor({ kind: "new", initialText: currentPrompt })}
-          style={styles.secondaryBtn}
-        >
-          <Icon name="BookmarkPlus" size={14} color={theme.colors.foregroundMuted} />
-          <Text style={styles.secondaryBtnText}>将当前输入框内容存为提示词</Text>
-        </Pressable>
-      ) : null}
-
-      {bookmarks.length === 0 ? (
-        <View style={styles.emptyBox}>
-          <Text style={styles.mutedText}>还没有收藏的提示词。</Text>
-          <Text style={styles.mutedText}>点右上角「新增」收藏常用提示词片段。</Text>
-        </View>
-      ) : filtered.length === 0 ? (
-        <View style={styles.emptyBox}>
-          <Text style={styles.mutedText}>没有匹配的提示词。</Text>
-        </View>
+      <SectionHeader theme={theme} title="常用提示词">
+        <Button theme={theme} variant="primary" size="sm" label="新增" icon="Plus"
+          accessibilityLabel="新增提示词" onPress={() => setEditor({ kind: "new", initialText: "" })} />
+      </SectionHeader>
+      <SearchField theme={theme} accessibilityLabel="搜索提示词" placeholder="搜索名称或内容"
+        value={query} onChangeText={setQuery} />
+      {currentPrompt.trim().length > 0 && <Button theme={theme} label="收藏当前输入" icon="BookmarkPlus"
+        onPress={() => setEditor({ kind: "new", initialText: currentPrompt })} />}
+      {filtered.length === 0 ? (
+        <Notice theme={theme} message={bookmarks.length ? "没有匹配的提示词。" : "还没有提示词，点击新增即可收藏。"} />
       ) : (
-        <View style={styles.list}>
+        <ScrollView keyboardShouldPersistTaps="handled" style={{ maxHeight: layout.compact ? 260 : 320 }}
+          contentContainerStyle={styles.list}>
           {filtered.map((bookmark) => (
             <View key={bookmark.id} style={styles.itemCard}>
               <Pressable
@@ -341,17 +202,11 @@ function PromptBookmarkPopover(props: PluginButtonContentProps) {
                   {bookmarkPreview(bookmark.text)}
                 </Text>
               </Pressable>
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel={`编辑提示词：${bookmark.title}`}
-                onPress={() => setEditor({ kind: "edit", bookmark })}
-                style={styles.editBtn}
-              >
-                <Text style={styles.editBtnText}>编辑</Text>
-              </Pressable>
+              <Button theme={theme} label="编辑" size="sm" accessibilityLabel={`编辑提示词：${bookmark.title}`}
+                onPress={() => setEditor({ kind: "edit", bookmark })} />
             </View>
           ))}
-        </View>
+        </ScrollView>
       )}
 
       <Modal
@@ -411,7 +266,7 @@ function ModalBookmarkEditor({
       },
       label: {
         color: theme.colors.foreground,
-        fontSize: 13,
+        fontSize: font.body,
         fontWeight: "500" as const,
       },
       linkBtn: {
@@ -422,86 +277,16 @@ function ModalBookmarkEditor({
         color: theme.colors.foregroundMuted,
         fontSize: 12,
       },
-      input: {
-        paddingHorizontal: 12,
-        paddingVertical: 10,
-        borderRadius: 8,
-        borderWidth: 1,
-        borderColor: theme.colors.border,
-        backgroundColor: theme.colors.surface1,
-        color: theme.colors.foreground,
-        fontSize: 14,
-      },
+      input: fieldStyle(theme),
       textarea: {
-        minHeight: 260,
-        maxHeight: 420,
-        paddingHorizontal: 12,
-        paddingVertical: 10,
-        borderRadius: 8,
-        borderWidth: 1,
-        borderColor: theme.colors.border,
-        backgroundColor: theme.colors.surface1,
-        color: theme.colors.foreground,
-        fontSize: 14,
-        lineHeight: 21,
-        textAlignVertical: "top" as const,
+        ...fieldStyle(theme), minHeight: 140, maxHeight: 320, lineHeight: 21, textAlignVertical: "top" as const,
       },
       pathHint: {
         color: theme.colors.foregroundMuted,
         fontSize: 12,
       },
-      errorText: {
-        color: theme.colors.statusDanger,
-        fontSize: 13,
-      },
-      actions: {
-        flexDirection: "row" as const,
-        alignItems: "center" as const,
-        gap: 10,
-        paddingTop: 4,
-      },
-      spacer: { flex: 1 },
-      primaryBtn: {
-        paddingHorizontal: 16,
-        paddingVertical: 9,
-        borderRadius: 8,
-        backgroundColor: theme.colors.accent,
-        opacity: store.saving ? 0.6 : 1,
-      },
-      primaryBtnText: {
-        color: theme.colors.accentForeground,
-        fontSize: 14,
-        fontWeight: "600" as const,
-      },
-      secondaryBtn: {
-        paddingHorizontal: 14,
-        paddingVertical: 9,
-        borderRadius: 8,
-        borderWidth: 1,
-        borderColor: theme.colors.border,
-        backgroundColor: theme.colors.surface1,
-        opacity: store.saving ? 0.6 : 1,
-      },
-      secondaryBtnText: {
-        color: theme.colors.foreground,
-        fontSize: 14,
-      },
-      dangerBtn: {
-        paddingHorizontal: 14,
-        paddingVertical: 9,
-        borderRadius: 8,
-        borderWidth: 1,
-        borderColor: theme.colors.statusDanger,
-        backgroundColor: confirmDelete ? theme.colors.statusDanger : "transparent",
-        opacity: store.saving ? 0.6 : 1,
-      },
-      dangerBtnText: {
-        color: confirmDelete ? theme.colors.accentForeground : theme.colors.statusDanger,
-        fontSize: 14,
-        fontWeight: "500" as const,
-      },
     }),
-    [theme, store.saving, confirmDelete],
+    [theme],
   );
 
   async function submit(remove = false) {
@@ -567,44 +352,13 @@ function ModalBookmarkEditor({
         <Text style={styles.pathHint}>保存位置：{store.path}</Text>
       </View>
 
-      {displayError ? <Text style={styles.errorText}>{displayError}</Text> : null}
-
-      <View style={styles.actions}>
-        {original ? (
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={confirmDelete ? "确认删除提示词" : "删除提示词"}
-            disabled={store.saving}
-            onPress={() => {
-              if (confirmDelete) void submit(true);
-              else setConfirmDelete(true);
-            }}
-            style={styles.dangerBtn}
-          >
-            <Text style={styles.dangerBtnText}>{confirmDelete ? "确认删除" : "删除"}</Text>
-          </Pressable>
-        ) : null}
-        <View style={styles.spacer} />
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel="取消编辑提示词"
-          disabled={store.saving}
-          onPress={onClose}
-          style={styles.secondaryBtn}
-        >
-          <Text style={styles.secondaryBtnText}>取消</Text>
-        </Pressable>
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel="保存提示词"
-          disabled={store.saving}
-          onPress={() => {
-            void submit();
-          }}
-          style={styles.primaryBtn}
-        >
-          <Text style={styles.primaryBtnText}>{store.saving ? "保存中…" : "保存"}</Text>
-        </Pressable>
+      {displayError && <Notice theme={theme} tone="danger" message={displayError} />}
+      <View style={{ ...row, justifyContent: "flex-end" }}>
+        {original && <Button theme={theme} variant="danger" label={confirmDelete ? "确认删除" : "删除"}
+          disabled={store.saving} onPress={() => confirmDelete ? void submit(true) : setConfirmDelete(true)} />}
+        <Button theme={theme} label="取消" disabled={store.saving} onPress={onClose} />
+        <Button theme={theme} variant="primary" label={store.saving ? "保存中…" : "保存"}
+          disabled={store.saving} onPress={() => void submit()} />
       </View>
     </View>
   );

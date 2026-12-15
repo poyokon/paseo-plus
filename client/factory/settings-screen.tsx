@@ -1,13 +1,14 @@
+import { SettingsPage, SettingsFeedback } from "../ui/settings-page";
+import { Button, Notice } from "../ui/primitives";
 import { useRpc, useSettings, type PluginSurfaceProps } from "@getpaseo/plugin/client";
-import { ScrollView, SettingsCard, SettingsSection, SettingsSelect, SettingsSwitch } from "@getpaseo/plugin/client/ui";
+import { SettingsCard, SettingsSection, SettingsSelect, SettingsSwitch } from "@getpaseo/plugin/client/ui";
 import { useState } from "react";
-import { View } from "react-native";
 import {
   FACTORY_GATE_POLICIES, FACTORY_GATE_POLICY_LABELS, FACTORY_ISSUE_TRACKERS, FACTORY_ISSUE_TRACKER_LABELS,
   FACTORY_ADVISOR_TONES, FACTORY_ADVISOR_TONE_LABELS,
   FactorySettingsSchema, FACTORY_ROLES, FACTORY_ROLE_LABELS, FACTORY_TEMPLATES, factorySettings, type FactorySettings,
 } from "../../shared/factory";
-import { FactoryButton, factoryStyles, FactoryText, FactoryNotices, useFactoryToast } from "./ui";
+import { FactoryNotices, useFactoryToast } from "./ui";
 import { useFactoryFeed, createSettingsQueue, patchFactorySettings, factorySettingsRpc } from "./store";
 
 const GATE_OPTIONS = FACTORY_GATE_POLICIES.map(value => ({ value, label: FACTORY_GATE_POLICY_LABELS[value] }));
@@ -41,23 +42,12 @@ export function FactorySettingsScreen({ theme, layout }: PluginSurfaceProps) {
   }
 
   return (
-    <ScrollView style={{ flex: 1, backgroundColor: theme.colors.surface0 }} contentContainerStyle={{
-      padding: layout.compact ? 12 : 24, gap: 16, width: "100%", maxWidth: 720, alignSelf: "center",
-    }}>
+    <SettingsPage theme={theme} layout={layout}>
       <FactoryNotices theme={theme} feed={feed} reload={() => void settings.reload()} />
-      {settings.status === "loading" ? <FactoryText theme={theme} tone="muted">正在加载设置…</FactoryText> :
-        settings.status !== "ready" ? <>
-        <FactoryText theme={theme} tone="danger">{settings.error}</FactoryText>
-        <View style={factoryStyles.row}>
-          <FactoryButton theme={theme} label="重新加载" onPress={() => void settings.reload()} />
-          {settings.status === "invalid" && <FactoryButton theme={theme} label="恢复默认设置"
-            disabled={settings.saving} onPress={() => void settings.reset()} />}
-        </View>
-      </> : <>
-        {settings.saveError && <View style={factoryStyles.stack}>
-          <FactoryText theme={theme} tone="danger">保存失败 · {settings.saveError}</FactoryText>
-          <FactoryButton theme={theme} label="重新加载设置" onPress={() => void settings.reload()} />
-        </View>}
+      {settings.status !== "ready" ? <SettingsFeedback theme={theme} source={settings} /> : <>
+        {settings.saveError && <Notice theme={theme} tone="danger" message={settings.saveError}>
+          <Button theme={theme} label="重新加载设置" onPress={() => void settings.reload()} />
+        </Notice>}
         <SettingsSection title="流水线默认值">
           <SettingsCard>
             <SettingsSelect label="默认模板" value={values.defaultTemplateId} options={TEMPLATE_OPTIONS}
@@ -118,6 +108,6 @@ export function FactorySettingsScreen({ theme, layout }: PluginSurfaceProps) {
           </SettingsCard>
         </SettingsSection>
       </>}
-    </ScrollView>
+    </SettingsPage>
   );
 }

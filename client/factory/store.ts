@@ -256,6 +256,10 @@ export function useFactoryFeed(): FactoryFeed {
   return useSyncExternalStore(store?.subscribe ?? subscribeEmpty, store?.read ?? readEmpty, readEmpty);
 }
 
+export function useFactoryFeedReader() {
+  return useContext(StoreContext)?.read ?? readEmpty;
+}
+
 export function useFactorySnapshot(): FactoryOverviewSnapshot | null {
   return useFactoryFeed().snapshot;
 }

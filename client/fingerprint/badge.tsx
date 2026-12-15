@@ -1,7 +1,7 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import { Icon } from "@getpaseo/plugin/client/ui";
 import type { ComponentProps } from "react";
-import { StyleSheet, Text, View } from "react-native";
+import { Badge } from "../ui/primitives";
 import type { FingerprintStatus } from "../../shared/fingerprint";
 import { withAlpha } from "../live-speed/format";
 
@@ -26,7 +26,7 @@ export function fingerprintStatusMeta(status: FingerprintStatus): FingerprintSta
       return {
         label: "记录一致",
         shortLabel: "一致",
-        pillLabel: "指纹一致",
+        pillLabel: "记录一致",
         icon: "Check",
       };
     case "mismatch":
@@ -102,30 +102,10 @@ export function FingerprintStatusBadge({
   theme: PluginTheme;
   compact?: boolean;
 }) {
-  const meta = fingerprintPresentation(status, theme);
-  return (
-    <View
-      style={[
-        styles.badge,
-        compact && styles.compactBadge,
-        {
-          backgroundColor: meta.background,
-          borderColor: meta.border,
-        },
-      ]}
-    >
-      <Icon name={meta.icon} size={compact ? 10 : 12} color={meta.color} />
-      <Text
-        numberOfLines={1}
-        style={[
-          compact ? styles.compactText : styles.text,
-          { color: meta.color },
-        ]}
-      >
-        {compact ? meta.shortLabel : meta.label}
-      </Text>
-    </View>
-  );
+  const meta = fingerprintStatusMeta(status);
+  const tone = status === "consistent" ? "success" : status === "mismatch" ? "danger" :
+    status === "switched" ? "warning" : "muted";
+  return <Badge theme={theme} label={compact ? meta.shortLabel : meta.label} icon={meta.icon} tone={tone} />;
 }
 
 export function formatStamp(ms: number | null): string {
@@ -152,29 +132,3 @@ export function formatRateVal(tps: number | null): string {
   if (tps === null) return "—";
   return `${tps.toFixed(1)} tok/s`;
 }
-
-const styles = StyleSheet.create({
-  badge: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 4,
-    paddingHorizontal: 8,
-    paddingVertical: 3,
-    borderRadius: 999,
-    borderWidth: 1,
-    alignSelf: "flex-start",
-  },
-  compactBadge: {
-    paddingHorizontal: 6,
-    paddingVertical: 1.5,
-    gap: 3,
-  },
-  text: {
-    fontSize: 11,
-    fontWeight: "600",
-  },
-  compactText: {
-    fontSize: 10,
-    fontWeight: "600",
-  },
-});

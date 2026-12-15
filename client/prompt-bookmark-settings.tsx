@@ -1,3 +1,6 @@
+import { SettingsPage, SettingsFeedback } from "./ui/settings-page";
+import { Button, Notice, row } from "./ui/primitives";
+import { fieldStyle } from "./ui/tokens";
 import { useState } from "react";
 import type { PluginSurfaceProps } from "@getpaseo/plugin/client";
 import {
@@ -18,27 +21,16 @@ import {
 
 type Theme = PluginSurfaceProps["theme"];
 
-export function PromptBookmarkSettings({ theme }: PluginSurfaceProps) {
+export function PromptBookmarkSettings({ theme, layout }: PluginSurfaceProps) {
   const store = usePromptBookmarks();
   const [editing, setEditing] = useState<PromptBookmark | null | undefined>(undefined);
 
   return (
+    <SettingsPage theme={theme} layout={layout}>
     <SettingsSection title="常用提示词">
-      {store.status === "loading" ? (
-        <Text style={{ color: theme.colors.foregroundMuted }}>正在读取提示词…</Text>
-      ) : store.status !== "ready" ? (
+      {store.status !== "ready" ? <SettingsFeedback theme={theme} source={store} /> : editing === undefined ? (
         <SettingsCard>
-          <SettingsAction
-            label="读取提示词失败"
-            error={store.error}
-            actionLabel="重试"
-            onPress={() => {
-              void store.reload();
-            }}
-          />
-        </SettingsCard>
-      ) : editing === undefined ? (
-        <SettingsCard>
+          {store.bookmarks.length === 0 && <SettingsRow label="暂无提示词" hint="新增后可在会话输入区快速插入。" />}
           <SettingsRow
             label="存储位置"
             hint={`${store.path}（独立保存，卸载或重装插件不会删除）`}
@@ -67,6 +59,7 @@ export function PromptBookmarkSettings({ theme }: PluginSurfaceProps) {
         />
       )}
     </SettingsSection>
+    </SettingsPage>
   );
 }
 
@@ -101,7 +94,7 @@ function BookmarkEditor({
       <SettingsInput
         label="提示词名称"
         initialValue={title}
-        onChangeText={setTitle}
+        onChangeText={value => { setTitle(value); setConfirmDelete(false); }}
         disabled={store.saving}
       />
       <View style={{ padding: 12, gap: 8 }}>
@@ -111,45 +104,20 @@ function BookmarkEditor({
           multiline
           editable={!store.saving}
           value={text}
-          onChangeText={setText}
+          onChangeText={value => { setText(value); setConfirmDelete(false); }}
           style={{
-            minHeight: 104,
-            padding: 10,
-            borderRadius: 8,
-            borderWidth: 1,
-            borderColor: theme.colors.border,
-            backgroundColor: theme.colors.surface1,
-            color: theme.colors.foreground,
+            ...fieldStyle(theme), minHeight: 104,
             textAlignVertical: "top",
           }}
         />
       </View>
-      <SettingsAction
-        label={original ? "编辑提示词" : "新增提示词"}
-        actionLabel="保存提示词"
-        error={error ?? store.saveError}
-        disabled={store.saving}
-        onPress={() => {
-          void save();
-        }}
-      />
-      {original ? (
-        <SettingsAction
-          label="移除此提示词"
-          actionLabel={confirmDelete ? "确认删除" : "删除提示词"}
-          disabled={store.saving}
-          onPress={() => {
-            if (confirmDelete) void save(true);
-            else setConfirmDelete(true);
-          }}
-        />
-      ) : null}
-      <SettingsAction
-        label="返回提示词列表"
-        actionLabel="取消"
-        disabled={store.saving}
-        onPress={close}
-      />
+      {(error || store.saveError) && <Notice theme={theme} tone="danger" message={error ?? store.saveError ?? ""} />}
+      <View style={{ ...row, padding: 12 }}>
+        {original && <Button theme={theme} variant="danger" label={confirmDelete ? "确认删除" : "删除提示词"}
+          disabled={store.saving} onPress={() => confirmDelete ? void save(true) : setConfirmDelete(true)} />}
+        <Button theme={theme} label="取消" disabled={store.saving} onPress={close} />
+        <Button theme={theme} label="保存提示词" variant="primary" disabled={store.saving} onPress={() => void save()} />
+      </View>
     </SettingsCard>
   );
 }

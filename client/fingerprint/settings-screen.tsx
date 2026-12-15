@@ -1,8 +1,7 @@
+import { SettingsPage, SettingsFeedback } from "../ui/settings-page";
+import { Button, Notice } from "../ui/primitives";
 import { type PluginSurfaceProps, useRpc, useSettings } from "@getpaseo/plugin/client";
 import {
-  Icon,
-  Loading,
-  ScrollView,
   SettingsCard,
   SettingsSection,
   SettingsSelect,
@@ -10,7 +9,7 @@ import {
   useToast,
 } from "@getpaseo/plugin/client/ui";
 import { useState } from "react";
-import { Pressable, StyleSheet, Text, View } from "react-native";
+import { StyleSheet, Text, View } from "react-native";
 import {
   DEFAULT_FINGERPRINT_SETTINGS,
   fingerprintSettings,
@@ -21,7 +20,7 @@ import {
 
 const PILL_MODE_OPTIONS: readonly { value: FingerprintPillMode; label: string }[] = [
   { value: "mismatch", label: "仅记录差异或切模型时显示（推荐）" },
-  { value: "always", label: "所有活跃会话常驻极简胶囊" },
+  { value: "always", label: "所有活跃会话均显示" },
   { value: "off", label: "关闭胶囊（仅通过详情面板与大盘查看）" },
 ];
 
@@ -44,15 +43,17 @@ export function FingerprintSettingsScreen({ theme, layout }: PluginSurfaceProps)
   const { colors } = theme;
 
   const commit = async (next: FingerprintSettingsValues) => {
+    if (settings.status !== "ready" || saving) return;
     setDraft(next);
-    if (settings.status !== "ready") return;
     setSaving(true);
     try {
       const ok = await settings.save(next, settings.revision);
       if (!ok) {
+        setDraft(settings.values);
         toast.error("设置已被其他窗口更新，请重试");
       }
     } catch (error) {
+      setDraft(settings.values);
       toast.error(error instanceof Error ? error.message : "保存会话指纹设置失败");
     } finally {
       setSaving(false);
@@ -77,25 +78,15 @@ export function FingerprintSettingsScreen({ theme, layout }: PluginSurfaceProps)
     }
   };
 
-  if (settings.status === "loading") {
-    return (
-      <View style={[styles.center, { backgroundColor: colors.surface0 }]}>
-        <Loading />
-      </View>
-    );
-  }
+  if (settings.status !== "ready") return <SettingsPage theme={theme} layout={layout}>
+    <SettingsFeedback theme={theme} source={settings} />
+  </SettingsPage>;
 
   return (
-    <ScrollView
-      style={{ flex: 1, backgroundColor: colors.surface0 }}
-      contentContainerStyle={{
-        padding: layout.compact ? 14 : 24,
-        gap: 16,
-        maxWidth: 720,
-        width: "100%",
-        alignSelf: "center",
-      }}
-    >
+    <SettingsPage theme={theme} layout={layout}>
+      {settings.saveError && <Notice theme={theme} tone="danger" message={settings.saveError}>
+        <Button theme={theme} label="重新加载" onPress={() => void settings.reload()} />
+      </Notice>}
       <SettingsSection title="会话指纹显示">
         <SettingsCard>
           <SettingsSelect
@@ -120,60 +111,30 @@ export function FingerprintSettingsScreen({ theme, layout }: PluginSurfaceProps)
         <SettingsCard>
           <View style={styles.infoBox}>
             <Text style={[styles.infoText, { color: colors.foreground }]}>
-              核心算法采用纯 TypeScript 实现：
+              本地记录无法证明服务端实际使用的模型。
             </Text>
             <Text style={[styles.mutedText, { color: colors.foregroundMuted }]}>
-              1. 硬证据层：核对本轮预期模型、Paseo 快照、运行时模型与本机原生日志实录，以及会话中途切模型轨迹。
+              核对本轮预期模型、Paseo 快照、运行时模型与本机原生日志实录，以及会话中途切模型轨迹。
             </Text>
             <Text style={[styles.mutedText, { color: colors.foregroundMuted }]}>
-              2. 软观测层：按「Provider × 声明模型 × 推理档 × 测量口径」维护 14 天动力学分位数，仅供详情面板中性对照，不触发异常告警。
+              按「Provider × 声明模型 × 推理档 × 测量口径」维护 14 天动力学分位数，仅供详情面板中性对照，不触发异常告警。
             </Text>
             <Text style={[styles.mutedText, { color: colors.foregroundMuted }]}>
-              3. 隐私边界：仅在 ~/.paseo-plus/session-fingerprint.json 保存数值统计摘要，不落盘任何对话原文。
+              仅在 ~/.paseo-plus/session-fingerprint.json 保存数值统计摘要，不落盘任何对话原文。
             </Text>
             <View style={styles.actions}>
-              <Pressable
-                accessibilityRole="button"
-                disabled={resetting}
-                onPress={() => void handleResetBaseline()}
-                style={({ pressed }) => [
-                  styles.resetBtn,
-                  {
-                    borderColor: confirmReset ? colors.statusDanger : colors.border,
-                    backgroundColor: colors.surface0,
-                    opacity: pressed || resetting ? 0.65 : 1,
-                  },
-                ]}
-              >
-                <Icon
-                  name={confirmReset ? "TriangleAlert" : "RotateCcw"}
-                  size={13}
-                  color={confirmReset ? colors.statusDanger : colors.foreground}
-                />
-                <Text
-                  style={[
-                    styles.resetText,
-                    { color: confirmReset ? colors.statusDanger : colors.foreground },
-                  ]}
-                >
-                  {resetting ? "清空中…" : confirmReset ? "再次点击确认清空基线" : "清空 14 天动力学基线"}
-                </Text>
-              </Pressable>
+              <Button theme={theme} variant={confirmReset ? "danger" : "secondary"}
+                disabled={resetting} onPress={() => void handleResetBaseline()}
+                label={resetting ? "清空中…" : confirmReset ? "再次点击确认清空基线" : "清空 14 天参考基线"} />
             </View>
           </View>
         </SettingsCard>
       </SettingsSection>
-    </ScrollView>
+    </SettingsPage>
   );
 }
 
 const styles = StyleSheet.create({
-  center: {
-    flex: 1,
-    alignItems: "center",
-    justifyContent: "center",
-    padding: 24,
-  },
   infoBox: {
     padding: 14,
     gap: 8,
@@ -189,18 +150,5 @@ const styles = StyleSheet.create({
   actions: {
     flexDirection: "row",
     paddingTop: 6,
-  },
-  resetBtn: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 6,
-    borderWidth: 1,
-    borderRadius: 8,
-    paddingHorizontal: 12,
-    paddingVertical: 7,
-  },
-  resetText: {
-    fontSize: 12,
-    fontWeight: "600",
   },
 });

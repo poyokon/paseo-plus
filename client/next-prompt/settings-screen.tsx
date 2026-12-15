@@ -1,8 +1,8 @@
+import { SettingsPage, SettingsFeedback } from "../ui/settings-page";
+import { Button, Notice, row } from "../ui/primitives";
+import { fieldStyle, font } from "../ui/tokens";
 import { type PluginSurfaceProps, useSettings } from "@getpaseo/plugin/client";
 import {
-  Icon,
-  Loading,
-  ScrollView,
   SettingsCard,
   SettingsInput,
   type SettingsInputHandle,
@@ -13,8 +13,8 @@ import {
   TextInput,
   useToast,
 } from "@getpaseo/plugin/client/ui";
-import { useEffect, useMemo, useRef, useState } from "react";
-import { ActivityIndicator, Pressable, Text, View } from "react-native";
+import { useEffect, useRef, useState } from "react";
+import { Text, View } from "react-native";
 import {
   DEFAULT_NEXT_PROMPT_SETTINGS,
   nextPromptSettings,
@@ -123,231 +123,9 @@ export function NextPromptSettingsScreen({ theme, layout }: PluginSurfaceProps) 
     setValidationError(null);
   };
 
-  const styles = useMemo(
-    () => ({
-      root: {
-        flex: 1,
-        backgroundColor: theme.colors.surface0,
-      },
-      scrollContent: {
-        padding: layout.compact ? 14 : 24,
-        gap: 16,
-        maxWidth: 720,
-        width: "100%" as const,
-        alignSelf: "center" as const,
-      },
-      centerState: {
-        flex: 1,
-        alignItems: "center" as const,
-        justifyContent: "center" as const,
-        padding: 24,
-        gap: 12,
-        backgroundColor: theme.colors.surface0,
-      },
-      mutedText: {
-        color: theme.colors.foregroundMuted,
-        fontSize: 13,
-        lineHeight: 19,
-      },
-      bannerBase: {
-        borderRadius: 10,
-        borderWidth: 1,
-        paddingHorizontal: 12,
-        paddingVertical: 10,
-        gap: 6,
-      },
-      errorBanner: {
-        backgroundColor: theme.colors.surface1,
-        borderColor: theme.colors.statusDanger,
-      },
-      errorTitle: {
-        color: theme.colors.statusDanger,
-        fontSize: 13,
-        fontWeight: "600" as const,
-      },
-      errorText: {
-        color: theme.colors.statusDanger,
-        fontSize: 12,
-        lineHeight: 18,
-      },
-      warningBanner: {
-        backgroundColor: theme.colors.surface1,
-        borderColor: theme.colors.statusWarning,
-      },
-      warningTitle: {
-        color: theme.colors.statusWarning,
-        fontSize: 13,
-        fontWeight: "600" as const,
-      },
-      successBanner: {
-        backgroundColor: theme.colors.surface1,
-        borderColor: theme.colors.statusSuccess,
-      },
-      successText: {
-        color: theme.colors.statusSuccess,
-        fontSize: 13,
-        fontWeight: "500" as const,
-      },
-      multilineInput: {
-        minHeight: 88,
-        borderRadius: 8,
-        borderWidth: 1,
-        borderColor: theme.colors.border,
-        backgroundColor: theme.colors.surface0,
-        color: theme.colors.foreground,
-        paddingHorizontal: 10,
-        paddingVertical: 8,
-        fontSize: 13,
-        lineHeight: 19,
-        textAlignVertical: "top" as const,
-        marginTop: 6,
-      },
-      actionBar: {
-        flexDirection: layout.compact ? ("column" as const) : ("row" as const),
-        alignItems: layout.compact ? ("stretch" as const) : ("center" as const),
-        justifyContent: "space-between" as const,
-        gap: 10,
-        paddingTop: 4,
-        paddingBottom: 16,
-      },
-      statusRow: {
-        flexDirection: "row" as const,
-        alignItems: "center" as const,
-        gap: 6,
-      },
-      buttonGroup: {
-        flexDirection: "row" as const,
-        alignItems: "center" as const,
-        justifyContent: layout.compact ? ("space-between" as const) : ("flex-end" as const),
-        gap: 10,
-      },
-      primaryButton: {
-        flexDirection: "row" as const,
-        alignItems: "center" as const,
-        justifyContent: "center" as const,
-        gap: 6,
-        backgroundColor: theme.colors.accent,
-        borderRadius: 8,
-        paddingHorizontal: 16,
-        paddingVertical: 10,
-        flex: layout.compact ? 1 : undefined,
-      },
-      primaryButtonText: {
-        color: theme.colors.accentForeground,
-        fontSize: 13,
-        fontWeight: "600" as const,
-      },
-      secondaryButton: {
-        flexDirection: "row" as const,
-        alignItems: "center" as const,
-        justifyContent: "center" as const,
-        gap: 6,
-        backgroundColor: theme.colors.surface1,
-        borderColor: theme.colors.border,
-        borderWidth: 1,
-        borderRadius: 8,
-        paddingHorizontal: 14,
-        paddingVertical: 10,
-        flex: layout.compact ? 1 : undefined,
-      },
-      secondaryButtonText: {
-        color: theme.colors.foreground,
-        fontSize: 13,
-        fontWeight: "500" as const,
-      },
-      helperHint: {
-        color: theme.colors.foregroundMuted,
-        fontSize: 12,
-        lineHeight: 17,
-      },
-    }),
-    [theme, layout.compact],
-  );
-
-  if (settings.status === "loading") {
-    return (
-      <View style={styles.centerState}>
-        <Loading />
-        <Text style={styles.mutedText}>正在加载 Next Prompt 设置...</Text>
-      </View>
-    );
-  }
-
-  if (settings.status === "error") {
-    return (
-      <View style={styles.root}>
-        <ScrollView contentContainerStyle={styles.scrollContent}>
-          <View style={[styles.bannerBase, styles.errorBanner]}>
-            <Text style={styles.errorTitle}>无法加载设置</Text>
-            <Text style={styles.errorText}>{settings.error}</Text>
-          </View>
-          <View style={styles.buttonGroup}>
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="重新加载设置"
-              onPress={() => {
-                void settings.reload();
-              }}
-              style={({ pressed }) => [
-                styles.primaryButton,
-                { opacity: pressed ? 0.85 : 1 },
-              ]}
-            >
-              <Icon name="RefreshCw" size={14} color={theme.colors.accentForeground} />
-              <Text style={styles.primaryButtonText}>重新加载</Text>
-            </Pressable>
-          </View>
-        </ScrollView>
-      </View>
-    );
-  }
-
-  if (settings.status === "invalid") {
-    return (
-      <View style={styles.root}>
-        <ScrollView contentContainerStyle={styles.scrollContent}>
-          <View style={[styles.bannerBase, styles.warningBanner]}>
-            <Text style={styles.warningTitle}>已保存的设置格式无效</Text>
-            <Text style={styles.mutedText}>{settings.error}</Text>
-          </View>
-          <View style={styles.buttonGroup}>
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="恢复默认设置"
-              disabled={settings.saving}
-              onPress={() => {
-                void settings.reset().then((ok) => {
-                  if (ok) {
-                    toast.show("已恢复默认设置", { variant: "success" });
-                  }
-                });
-              }}
-              style={({ pressed }) => [
-                styles.primaryButton,
-                { opacity: settings.saving ? 0.55 : pressed ? 0.85 : 1 },
-              ]}
-            >
-              <Text style={styles.primaryButtonText}>恢复默认设置</Text>
-            </Pressable>
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="重新加载设置"
-              disabled={settings.saving}
-              onPress={() => {
-                void settings.reload();
-              }}
-              style={({ pressed }) => [
-                styles.secondaryButton,
-                { opacity: settings.saving ? 0.55 : pressed ? 0.85 : 1 },
-              ]}
-            >
-              <Text style={styles.secondaryButtonText}>重新加载</Text>
-            </Pressable>
-          </View>
-        </ScrollView>
-      </View>
-    );
-  }
+  if (settings.status !== "ready") return <SettingsPage theme={theme} layout={layout}>
+    <SettingsFeedback theme={theme} source={settings} />
+  </SettingsPage>;
 
   const handleSave = async () => {
     setValidationError(null);
@@ -393,21 +171,7 @@ export function NextPromptSettingsScreen({ theme, layout }: PluginSurfaceProps) 
     (DEFAULT_NEXT_PROMPT_SETTINGS.model || "gemini-4-hydrogen-low");
 
   return (
-    <View style={styles.root}>
-      <ScrollView contentContainerStyle={styles.scrollContent}>
-        {combinedError ? (
-          <View style={[styles.bannerBase, styles.errorBanner]}>
-            <Text style={styles.errorTitle}>保存失败</Text>
-            <Text style={styles.errorText}>{combinedError}</Text>
-          </View>
-        ) : null}
-
-        {savedNotice && !isDirty ? (
-          <View style={[styles.bannerBase, styles.successBanner]}>
-            <Text style={styles.successText}>设置已保存并立即生效。</Text>
-          </View>
-        ) : null}
-
+    <SettingsPage theme={theme} layout={layout}>
         <SettingsSection title="基础行为">
           <SettingsCard>
             <SettingsSwitch
@@ -476,10 +240,11 @@ export function NextPromptSettingsScreen({ theme, layout }: PluginSurfaceProps) 
             <SettingsInput
               ref={apiBaseUrlInputRef}
               label="接口地址（API Base URL）"
+              error={draft.backend === "openai-compatible" && !draft.apiBaseUrl.trim() ? "请填写接口地址" : null}
               hint={
                 draft.backend === "openai-compatible"
                   ? "当前生效：请求将发送到此地址的 /chat/completions。"
-                  : "当前使用本机 CLI；切换为 OpenAI 兼容接口后生效。"
+                  : "切换为 OpenAI 兼容接口后生效。"
               }
               initialValue={draft.apiBaseUrl}
               placeholder={DEFAULT_NEXT_PROMPT_SETTINGS.apiBaseUrl}
@@ -513,64 +278,23 @@ export function NextPromptSettingsScreen({ theme, layout }: PluginSurfaceProps) 
                 placeholder="例如：优先用中文生成简短、可直接执行的后续指令"
                 placeholderTextColor={theme.colors.foregroundMuted}
                 maxLength={500}
-                style={styles.multilineInput}
+                style={{ ...fieldStyle(theme), minHeight: 108, textAlignVertical: "top" }}
               />
             </SettingsRow>
           </SettingsCard>
         </SettingsSection>
 
-        <View style={styles.actionBar}>
-          <View style={styles.statusRow}>
-            {settings.saving ? (
-              <>
-                <ActivityIndicator size="small" color={theme.colors.accent} />
-                <Text style={styles.helperHint}>正在保存设置...</Text>
-              </>
-            ) : isDirty ? (
-              <Text style={styles.helperHint}>有未保存的更改</Text>
-            ) : savedNotice ? (
-              <Text style={styles.successText}>已保存</Text>
-            ) : (
-              <Text style={styles.helperHint}>所有更改已同步</Text>
-            )}
-          </View>
-
-          <View style={styles.buttonGroup}>
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="恢复默认设置"
-              disabled={settings.saving}
-              onPress={() => {
-                void handleReset();
-              }}
-              style={({ pressed }) => [
-                styles.secondaryButton,
-                { opacity: settings.saving ? 0.55 : pressed ? 0.85 : 1 },
-              ]}
-            >
-              <Text style={styles.secondaryButtonText}>恢复默认</Text>
-            </Pressable>
-
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="保存设置"
-              disabled={settings.saving}
-              onPress={() => {
-                void handleSave();
-              }}
-              style={({ pressed }) => [
-                styles.primaryButton,
-                { opacity: settings.saving ? 0.55 : pressed ? 0.85 : 1 },
-              ]}
-            >
-              <Icon name="Sparkles" size={14} color={theme.colors.accentForeground} />
-              <Text style={styles.primaryButtonText}>
-                {settings.saving ? "保存中..." : "保存设置"}
-              </Text>
-            </Pressable>
+        {combinedError && <Notice theme={theme} tone="danger" message={combinedError} />}
+        <View style={{ ...row, justifyContent: "space-between" }}>
+          <Text accessibilityLiveRegion="polite" style={{ color: theme.colors.foregroundMuted, fontSize: font.small }}>
+            {settings.saving ? "正在保存…" : isDirty ? "有未保存的更改" : savedNotice ? "已保存" : "已同步"}
+          </Text>
+          <View style={row}>
+            <Button theme={theme} label="恢复默认" disabled={settings.saving} onPress={() => void handleReset()} />
+            <Button theme={theme} label={settings.saving ? "保存中…" : "保存设置"} variant="primary"
+              disabled={settings.saving} onPress={() => void handleSave()} />
           </View>
         </View>
-      </ScrollView>
-    </View>
+    </SettingsPage>
   );
 }

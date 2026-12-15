@@ -1,3 +1,5 @@
+import { createDetailRequests } from "./detail-request";
+import { Button, Card, Notice, SectionHeader } from "../ui/primitives";
 import type { PluginTheme } from "@getpaseo/plugin";
 import { useRpc } from "@getpaseo/plugin/client";
 import { Icon, useToast } from "@getpaseo/plugin/client/ui";
@@ -16,7 +18,7 @@ import {
 } from "../../shared/fingerprint";
 import { CompositionBar, InlineBar } from "../live-speed/charts";
 import { formatDuration, formatRate, formatRelative, providerColor, providerDisplayName, withAlpha } from "../live-speed/format";
-import { createLiveSpeedPalette, hueColor, linearGradient, type HueName } from "../live-speed/palette";
+import { createLiveSpeedPalette, hueColor, type HueName } from "../live-speed/palette";
 import { FingerprintStatusBadge, fingerprintPresentation, formatStamp } from "./badge";
 import { useAllFingerprintSummaries } from "./store";
 
@@ -39,7 +41,7 @@ const FILTER_OPTIONS: readonly { key: StatusFilter; label: string }[] = [
   { key: "all", label: "全部" },
   { key: "attention", label: "异常与切换" },
   { key: "mismatch", label: "记录有差异" },
-  { key: "switched", label: "中途切模型" },
+  { key: "switched", label: "中途切换" },
   { key: "consistent", label: "记录一致" },
   { key: "insufficient", label: "证据不足" },
 ];
@@ -94,35 +96,15 @@ function KpiTile({
   compact: boolean;
   item: KpiItem;
 }) {
-  const palette = createLiveSpeedPalette(theme);
-  const tint = hueColor(theme, item.hue, "solid");
   const textTint = hueColor(theme, item.hue, "text");
   const soft = hueColor(theme, item.hue, "soft");
-  const line = hueColor(theme, item.hue, "line");
-
   return (
-    <View
-      style={[
-        styles.tile,
-        compact && styles.tileCompact,
-        {
-          borderColor: item.highlight ? line : withAlpha(tint, palette.dark ? 0.24 : 0.16),
-          overflow: "hidden",
-        },
-        linearGradient(
-          [
-            withAlpha(tint, item.highlight ? (palette.dark ? 0.24 : 0.13) : palette.dark ? 0.14 : 0.07),
-            withAlpha(tint, palette.dark ? 0.04 : 0.015),
-          ],
-          150,
-          palette.dark ? theme.colors.surface1 : theme.colors.surface0,
-        ),
-      ]}
-    >
+    <View style={[styles.tile, compact && styles.tileCompact,
+      { backgroundColor: item.highlight ? soft : theme.colors.surface1 }]}>
       <View style={[styles.rowCenterBetween, styles.gap6]}>
         <Text
-          style={[styles.text11, styles.semibold, styles.fill, { color: theme.colors.foregroundMuted }]}
-          numberOfLines={1}
+          style={[styles.text12, styles.semibold, styles.fill, { color: theme.colors.foregroundMuted }]}
+          numberOfLines={2}
         >
           {item.label}
         </Text>
@@ -141,7 +123,7 @@ function KpiTile({
       >
         {item.value}
       </Text>
-      <Text style={[styles.text11, { color: theme.colors.foregroundMuted }]} numberOfLines={compact ? 2 : 1}>
+      <Text style={[styles.text12, { color: theme.colors.foregroundMuted }]} numberOfLines={compact ? 2 : 1}>
         {item.note}
       </Text>
     </View>
@@ -163,13 +145,13 @@ function DetailEvidenceRow({
 }) {
   return (
     <View style={styles.detailEvidenceRow}>
-      <Text style={[styles.text11, { color: theme.colors.foregroundMuted, width: compact ? 74 : 92 }]}>{label}</Text>
+      <Text style={[styles.text12, { color: theme.colors.foregroundMuted, width: compact ? 74 : 92 }]}>{label}</Text>
       <View style={styles.fill}>
-        <Text style={[styles.text12, styles.semibold, { color: theme.colors.foreground }]} selectable numberOfLines={2}>
+        <Text style={[styles.text12, styles.semibold, { color: theme.colors.foreground }]} selectable>
           {value}
         </Text>
         {!!sub && (
-          <Text style={[styles.text10, { color: theme.colors.foregroundMuted }]} numberOfLines={2}>
+          <Text style={[styles.text12, { color: theme.colors.foregroundMuted }]} numberOfLines={2}>
             {sub}
           </Text>
         )}
@@ -230,9 +212,11 @@ function SessionDetailInline({
         },
       ]}
     >
+      {error && <Notice theme={theme} tone="warning" message={`刷新失败，显示上次记录 · ${error}`} />}
       <View style={compact ? styles.gap10 : styles.detailSplit}>
         <View style={[styles.detailSection, !compact && styles.fill, { borderColor: palette.divider, backgroundColor: theme.colors.surface1 }]}>
-          <Text style={[styles.text11, styles.bold, { color: theme.colors.foreground }]}>三方硬证据明细</Text>
+          <SectionHeader theme={theme} title="三方记录核对" />
+          <Text style={[styles.text12, { color: theme.colors.foregroundMuted }]}>本地记录无法证明服务端实际使用的模型。</Text>
           <DetailEvidenceRow
             theme={theme}
             compact={compact}
@@ -269,9 +253,9 @@ function SessionDetailInline({
 
         <View style={[styles.detailSection, !compact && styles.fill, { borderColor: palette.divider, backgroundColor: theme.colors.surface1 }]}>
           <View style={[styles.rowCenterBetween, styles.rowWrap, styles.gap6]}>
-            <Text style={[styles.text11, styles.bold, { color: theme.colors.foreground }]}>动力学参考（不判假）</Text>
+            <Text style={[styles.text12, styles.bold, { color: theme.colors.foreground }]}>动力学参考（不判假）</Text>
             {dynamics && (
-              <Text style={[styles.text10, { color: theme.colors.foregroundMuted }]}>
+              <Text style={[styles.text12, { color: theme.colors.foregroundMuted }]}>
                 {sourceLabel(dynamics.source)} · {formatEffortTierLabel(dynamics.effortTier)}
               </Text>
             )}
@@ -280,7 +264,7 @@ function SessionDetailInline({
             <>
               <View style={[styles.row, styles.gap8]}>
                 <View style={[styles.miniStat, styles.fill, { backgroundColor: theme.colors.surface2 }]}>
-                  <Text style={[styles.text10, { color: theme.colors.foregroundMuted }]} numberOfLines={1}>
+                  <Text style={[styles.text12, { color: theme.colors.foregroundMuted }]} numberOfLines={1}>
                     本会话中位
                   </Text>
                   <Text
@@ -292,7 +276,7 @@ function SessionDetailInline({
                   </Text>
                 </View>
                 <View style={[styles.miniStat, styles.fill, { backgroundColor: theme.colors.surface2 }]}>
-                  <Text style={[styles.text10, { color: theme.colors.foregroundMuted }]} numberOfLines={1}>
+                  <Text style={[styles.text12, { color: theme.colors.foregroundMuted }]} numberOfLines={1}>
                     14 天 P50
                   </Text>
                   <Text
@@ -306,7 +290,7 @@ function SessionDetailInline({
                   </Text>
                 </View>
                 <View style={[styles.miniStat, styles.fill, { backgroundColor: theme.colors.surface2 }]}>
-                  <Text style={[styles.text10, { color: theme.colors.foregroundMuted }]} numberOfLines={1}>
+                  <Text style={[styles.text12, { color: theme.colors.foregroundMuted }]} numberOfLines={1}>
                     P25–P75
                   </Text>
                   <Text
@@ -320,21 +304,21 @@ function SessionDetailInline({
                   </Text>
                 </View>
               </View>
-              <Text style={[styles.text11, { color: theme.colors.foregroundMuted }]}>
+              <Text style={[styles.text12, { color: theme.colors.foregroundMuted }]}>
                 合格样本 {dynamics.sampleCount} 条（{dynamics.outputTokens.toLocaleString("zh-CN")} tok）
                 {dynamics.firstTextMs !== null ? ` · 首字 ${formatDuration(dynamics.firstTextMs)}` : ""}
                 {dynamics.reasoningShare !== null ? ` · 思考 ${Math.round(dynamics.reasoningShare * 100)}%` : ""}
               </Text>
               {baseline?.note ? (
-                <Text style={[styles.text11, { color: theme.colors.foregroundMuted }]}>{baseline.note}</Text>
+                <Text style={[styles.text12, { color: theme.colors.foregroundMuted }]}>{baseline.note}</Text>
               ) : baseline && baseline.scope !== "none" ? (
-                <Text style={[styles.text11, { color: theme.colors.foregroundMuted }]}>
+                <Text style={[styles.text12, { color: theme.colors.foregroundMuted }]}>
                   近 {baseline.windowDays} 天精确桶：{baseline.sampleCount} 条样本 / {baseline.sessionCount} 个历史会话
                 </Text>
               ) : null}
             </>
           ) : (
-            <Text style={[styles.text11, { color: theme.colors.foregroundMuted }]}>
+            <Text style={[styles.text12, { color: theme.colors.foregroundMuted }]}>
               尚无满足 ≥150 输出 Token 且 ≥500ms 的合格输出步，继续积累中。
             </Text>
           )}
@@ -343,7 +327,7 @@ function SessionDetailInline({
 
       {detail.recentTurns.length > 0 && (
         <View style={[styles.detailSection, { borderColor: palette.divider, backgroundColor: theme.colors.surface1 }]}>
-          <Text style={[styles.text11, styles.bold, { color: theme.colors.foreground }]}>
+          <Text style={[styles.text12, styles.bold, { color: theme.colors.foreground }]}>
             最近回合记录（{Math.min(detail.recentTurns.length, 6)} / {detail.turnCount}）
           </Text>
           {detail.recentTurns.slice(0, 6).map((turn, idx) => (
@@ -356,14 +340,14 @@ function SessionDetailInline({
             >
               <View style={[styles.rowCenterBetween, styles.gap8]}>
                 <FingerprintStatusBadge status={turn.status} theme={theme} compact />
-                <Text style={[styles.text11, styles.tabular, { color: theme.colors.foregroundMuted }]}>
+                <Text style={[styles.text12, styles.tabular, { color: theme.colors.foregroundMuted }]}>
                   {formatStamp(turn.at)}
                 </Text>
               </View>
-              <Text style={[styles.text11, { color: theme.colors.foreground }]} numberOfLines={2}>
+              <Text style={[styles.text12, { color: theme.colors.foreground }]} numberOfLines={2}>
                 快照 {formatModel(turn.snapshotModel)} · 日志 {formatModel(turn.logModel, turn.logEffort)}
               </Text>
-              <Text style={[styles.text11, { color: theme.colors.foregroundMuted }]} numberOfLines={2}>
+              <Text style={[styles.text12, { color: theme.colors.foregroundMuted }]} numberOfLines={2}>
                 {turn.reason}
               </Text>
             </View>
@@ -400,8 +384,10 @@ export function FingerprintOverviewTab({
   const [providerFilter, setProviderFilter] = useState<string | null>(null);
   const [expandedAgentId, setExpandedAgentId] = useState<string | null>(null);
   const [detailsByAgent, setDetailsByAgent] = useState<Record<string, SessionFingerprintDetail | null>>({});
+  const [requests] = useState(createDetailRequests);
   const [detailLoadingId, setDetailLoadingId] = useState<string | null>(null);
   const [detailErrors, setDetailErrors] = useState<Record<string, string>>({});
+  const [showDistribution, setShowDistribution] = useState(false);
   const [showAllBaselines, setShowAllBaselines] = useState(false);
   const [resetDeadline, setResetDeadline] = useState(0);
   const [resettingBaseline, setResettingBaseline] = useState(false);
@@ -451,21 +437,13 @@ export function FingerprintOverviewTab({
         delete copy[agentId];
         return copy;
       });
-      try {
-        const result = await readDetail({ agentId });
-        if (!mountedRef.current) return;
-        setDetailsByAgent((prev) => ({ ...prev, [agentId]: result }));
-      } catch (err) {
-        if (!mountedRef.current) return;
-        const message = err instanceof Error ? err.message : String(err);
-        setDetailErrors((prev) => ({ ...prev, [agentId]: message }));
-      } finally {
-        if (mountedRef.current) {
-          setDetailLoadingId((current) => (current === agentId ? null : current));
-        }
-      }
+      await requests.load<SessionFingerprintDetail>(agentId, readDetail, {
+        success: result => setDetailsByAgent(prev => ({ ...prev, [agentId]: result })),
+        failure: message => setDetailErrors(prev => ({ ...prev, [agentId]: message })),
+        finish: () => setDetailLoadingId(null),
+      });
     },
-    [readDetail],
+    [readDetail, requests],
   );
 
   const expandedLiveUpdatedAt = useMemo(
@@ -473,9 +451,13 @@ export function FingerprintOverviewTab({
     [expandedAgentId, liveSummaries],
   );
   useEffect(() => {
-    if (!expandedAgentId) return;
+    if (!expandedAgentId) {
+      setDetailLoadingId(null);
+      return;
+    }
     void loadDetail(expandedAgentId);
-  }, [expandedAgentId, expandedLiveUpdatedAt, refreshVersion, loadDetail]);
+    return requests.cancel;
+  }, [requests, expandedAgentId, expandedLiveUpdatedAt, refreshVersion, loadDetail]);
 
   const handleResetBaseline = useCallback(async () => {
     if (resettingBaseline) return;
@@ -616,24 +598,16 @@ export function FingerprintOverviewTab({
       key: "switched",
       icon: "Repeat2",
       hue: "amber",
-      label: "中途切模型",
+      label: "中途切换",
       value: String(stats.switched),
       note: `切换 ${stats.totalSwitches} 次 · 待核对 ${stats.insufficient}`,
       highlight: stats.switched > 0,
     },
   ];
-  const kpiColumns = compact ? 2 : 4;
+  const kpiColumns = wide ? 4 : 2;
 
   const palette = createLiveSpeedPalette(theme);
   const { colors } = theme;
-  const cardStyle = [
-    styles.card,
-    {
-      borderColor: palette.dark ? palette.divider : colors.border,
-      backgroundColor: palette.dark ? colors.surface1 : colors.surface0,
-      padding: compact ? 14 : 18,
-    },
-  ];
   const now = Date.now();
   const confirmingReset = resetDeadline > 0;
 
@@ -656,22 +630,9 @@ export function FingerprintOverviewTab({
 
   return (
     <View style={styles.gap14}>
-      {error && (
-        <View
-          style={[
-            styles.alert,
-            {
-              borderColor: withAlpha(palette.danger, 0.4),
-              borderLeftColor: palette.danger,
-              backgroundColor: withAlpha(palette.danger, palette.dark ? 0.14 : 0.08),
-            },
-          ]}
-        >
-          <Text accessibilityRole="alert" style={[styles.text12, styles.semibold, { color: palette.danger }]}>
-            读取会话指纹总览失败：{error}
-          </Text>
-        </View>
-      )}
+      {error && <Notice theme={theme} message={`读取会话指纹失败 · ${error}`} tone="danger">
+        <Button theme={theme} label="重试" onPress={() => void fetchOverview()} disabled={loading} />
+      </Notice>}
 
       <View style={styles.gap10}>
         {Array.from({ length: Math.ceil(kpiItems.length / kpiColumns) }, (_, rowIdx) => (
@@ -685,86 +646,58 @@ export function FingerprintOverviewTab({
         ))}
       </View>
 
-      <View style={cardStyle}>
+      <Card theme={theme} compact={compact}>
         <View style={[styles.rowCenterBetween, styles.rowWrap, styles.gap8]}>
-          <View style={[styles.rowCenter, styles.gap8, styles.shrink]}>
-            <View style={[styles.iconDisk, { backgroundColor: hueColor(theme, "violet", "soft") }]}>
-              <Icon name="Layers" size={14} color={hueColor(theme, "violet", "text")} />
-            </View>
-            <Text style={[styles.text14, styles.bold, { color: colors.foreground }]} numberOfLines={1}>
-              核对状态与 Provider 分布
-            </Text>
-          </View>
+          <Button theme={theme} label="核对状态分布" size="sm" expanded={showDistribution}
+            icon={showDistribution ? "ChevronUp" : "ChevronDown"}
+            onPress={() => setShowDistribution(open => !open)} />
           {overview?.generatedAt ? (
-            <Text style={[styles.text11, styles.tabular, { color: colors.foregroundMuted }]}>
+            <Text style={[styles.text12, styles.tabular, { color: colors.foregroundMuted }]}>
               同步于 {formatStamp(overview.generatedAt)}
             </Text>
           ) : null}
         </View>
 
-        <CompositionBar
-          track={palette.track}
-          height={10}
-          segments={[
-            { key: "consistent", value: stats.consistent, color: hueColor(theme, "green", "solid") },
-            { key: "switched", value: stats.switched, color: hueColor(theme, "amber", "solid") },
-            { key: "mismatch", value: stats.mismatch, color: hueColor(theme, "red", "solid") },
-            { key: "insufficient", value: stats.insufficient, color: hueColor(theme, "gray", "solid") },
-          ]}
-        />
+        {showDistribution && <>
+          <CompositionBar
+            track={palette.track}
+            height={10}
+            segments={[
+              { key: "consistent", value: stats.consistent, color: hueColor(theme, "green", "solid") },
+              { key: "switched", value: stats.switched, color: hueColor(theme, "amber", "solid") },
+              { key: "mismatch", value: stats.mismatch, color: hueColor(theme, "red", "solid") },
+              { key: "insufficient", value: stats.insufficient, color: hueColor(theme, "gray", "solid") },
+            ]}
+          />
 
-        <View style={[styles.rowWrap, styles.gap10]}>
-          {(
-            [
-              ["consistent", "记录一致", stats.consistent, "green"],
-              ["switched", "中途切模型", stats.switched, "amber"],
-              ["mismatch", "记录有差异", stats.mismatch, "red"],
-              ["insufficient", "证据不足", stats.insufficient, "gray"],
-            ] as const
-          ).map(([key, label, count, hue]) => {
-            const pct = stats.total > 0 ? Math.round((count / stats.total) * 100) : 0;
-            return (
-              <View key={key} style={[styles.rowCenter, styles.gap6]}>
-                <View style={[styles.dot, { backgroundColor: hueColor(theme, hue, "solid") }]} />
-                <Text style={[styles.text12, { color: colors.foregroundMuted }]}>{label}</Text>
-                <Text style={[styles.text12, styles.bold, styles.tabular, { color: colors.foreground }]}>
-                  {count}
-                </Text>
-                <Text style={[styles.text11, styles.tabular, { color: colors.foregroundMuted }]}>({pct}%)</Text>
-              </View>
-            );
-          })}
-        </View>
-
+          <View style={[styles.rowWrap, styles.gap10]}>
+            {(
+              [
+                ["consistent", "记录一致", stats.consistent, "green"],
+                ["switched", "中途切换", stats.switched, "amber"],
+                ["mismatch", "记录有差异", stats.mismatch, "red"],
+                ["insufficient", "证据不足", stats.insufficient, "gray"],
+              ] as const
+            ).map(([key, label, count, hue]) => {
+              const pct = stats.total > 0 ? Math.round((count / stats.total) * 100) : 0;
+              return (
+                <View key={key} style={[styles.rowCenter, styles.gap6]}>
+                  <View style={[styles.dot, { backgroundColor: hueColor(theme, hue, "solid") }]} />
+                  <Text style={[styles.text12, { color: colors.foregroundMuted }]}>{label}</Text>
+                  <Text style={[styles.text12, styles.bold, styles.tabular, { color: colors.foreground }]}>
+                    {count}
+                  </Text>
+                  <Text style={[styles.text12, styles.tabular, { color: colors.foregroundMuted }]}>({pct}%)</Text>
+                </View>
+              );
+            })}
+          </View>
+        </>}
         {stats.providers.length > 0 && (
           <View style={[styles.providerStrip, { borderTopColor: palette.divider }]}>
-            <Text style={[styles.text11, styles.semibold, { color: colors.foregroundMuted }]}>
-              按 Provider 筛选：
-            </Text>
             <View style={[styles.rowWrap, styles.gap6]}>
-              <Pressable
-                accessibilityRole="button"
-                accessibilityState={{ selected: providerFilter === null }}
-                onPress={() => setProviderFilter(null)}
-                style={({ pressed }) => [
-                  styles.filterChip,
-                  {
-                    backgroundColor: providerFilter === null ? colors.surface2 : "transparent",
-                    borderColor: providerFilter === null ? colors.foreground : palette.divider,
-                    opacity: pressed ? 0.7 : 1,
-                  },
-                ]}
-              >
-                <Text
-                  style={[
-                    styles.text11,
-                    providerFilter === null ? styles.bold : styles.medium,
-                    { color: providerFilter === null ? colors.foreground : colors.foregroundMuted },
-                  ]}
-                >
-                  全部
-                </Text>
-              </Pressable>
+              <Button theme={theme} label="全部服务商" size="sm" variant="ghost"
+                selected={providerFilter === null} onPress={() => setProviderFilter(null)} />
               {stats.providers.map((entry) => {
                 const selected = providerFilter === entry.provider;
                 const pColor = providerColor(entry.provider, palette.dark);
@@ -787,7 +720,7 @@ export function FingerprintOverviewTab({
                     <View style={[styles.dot, { backgroundColor: pColor }]} />
                     <Text
                       style={[
-                        styles.text11,
+                        styles.text12,
                         selected ? styles.bold : styles.medium,
                         { color: selected ? colors.foreground : colors.foregroundMuted },
                       ]}
@@ -797,7 +730,7 @@ export function FingerprintOverviewTab({
                     {alertCount > 0 && (
                       <Text
                         style={[
-                          styles.text10,
+                          styles.text12,
                           styles.bold,
                           styles.tabular,
                           { color: entry.mismatch > 0 ? palette.danger : palette.warning },
@@ -812,80 +745,20 @@ export function FingerprintOverviewTab({
             </View>
           </View>
         )}
-      </View>
+      </Card>
 
-      <View style={cardStyle}>
-        <View style={[styles.rowCenterBetween, styles.rowWrap, styles.gap6]}>
-          <View style={[styles.rowCenter, styles.gap8]}>
-            <View style={[styles.iconDisk, { backgroundColor: hueColor(theme, "sky", "soft") }]}>
-              <Icon name="Fingerprint" size={14} color={hueColor(theme, "sky", "text")} />
-            </View>
-            <Text style={[styles.text14, styles.bold, { color: colors.foreground }]}>会话指纹列表</Text>
-            <View style={[styles.countPill, { backgroundColor: colors.surface2 }]}>
-              <Text style={[styles.text11, styles.bold, styles.tabular, { color: colors.foregroundMuted }]}>
-                {filteredSessions.length} / {stats.total}
-              </Text>
-            </View>
-          </View>
-          <Text style={[styles.text11, { color: colors.foregroundMuted }]}>
-            点击会话行展开详情
-          </Text>
-        </View>
+      <Card theme={theme} compact={compact}>
+        <SectionHeader theme={theme} title={`会话 · ${filteredSessions.length} / ${stats.total}`}>
+          <Text style={[styles.text12, { color: colors.foregroundMuted }]}>展开查看核对记录</Text>
+        </SectionHeader>
 
         <View style={[styles.rowWrap, styles.gap6]}>
-          {FILTER_OPTIONS.map((opt) => {
+          {FILTER_OPTIONS.map(opt => {
             const count = filterCount(opt.key);
-            const selected = statusFilter === opt.key;
-            const isAlertChip = opt.key === "attention" || opt.key === "mismatch";
-            const accentColor =
-              opt.key === "mismatch"
-                ? palette.danger
-                : opt.key === "switched" || opt.key === "attention"
-                  ? palette.warning
-                  : opt.key === "consistent"
-                    ? palette.positive
-                    : palette.accent;
-            return (
-              <Pressable
-                key={opt.key}
-                accessibilityRole="button"
-                accessibilityState={{ selected }}
-                onPress={() => setStatusFilter(opt.key)}
-                style={({ pressed }) => [
-                  styles.filterChip,
-                  {
-                    backgroundColor: selected
-                      ? withAlpha(accentColor, palette.dark ? 0.2 : 0.12)
-                      : colors.surface2,
-                    borderColor: selected ? accentColor : isAlertChip && count > 0 ? withAlpha(accentColor, 0.35) : "transparent",
-                    opacity: pressed ? 0.72 : 1,
-                  },
-                ]}
-              >
-                <Text
-                  style={[
-                    styles.text12,
-                    selected ? styles.bold : styles.medium,
-                    { color: selected ? accentColor : colors.foregroundMuted },
-                  ]}
-                >
-                  {opt.label}
-                </Text>
-                <Text
-                  style={[
-                    styles.text11,
-                    styles.bold,
-                    styles.tabular,
-                    {
-                      color:
-                        selected || (isAlertChip && count > 0) ? accentColor : colors.foregroundMuted,
-                    },
-                  ]}
-                >
-                  {count}
-                </Text>
-              </Pressable>
-            );
+            return <Button key={opt.key} theme={theme} size="sm" variant="ghost"
+              selected={statusFilter === opt.key} label={`${opt.label}  ${count}`}
+              tone={count && opt.key === "mismatch" ? "danger" : count && opt.key === "attention" ? "warning" : undefined}
+              onPress={() => setStatusFilter(opt.key)} />;
           })}
         </View>
 
@@ -911,24 +784,13 @@ export function FingerprintOverviewTab({
               const tone = fingerprintPresentation(session.status, theme);
               const pColor = providerColor(session.provider, palette.dark);
               const highlightRow = session.status === "mismatch" || session.status === "switched";
-              const modelFields: readonly { label: string; value: string; danger?: boolean; muted?: boolean }[] = [
-                { label: "预期", value: formatModel(session.expectedModel, session.expectedEffort) },
-                { label: "快照", value: formatModel(session.snapshotModel) },
-                ...(session.runtimeModel ? [{ label: "运行时", value: session.runtimeModel }] : []),
-                {
-                  label: session.logSource ? `日志(${session.logSource})` : "原生日志",
-                  value: formatModel(session.logModel, session.logEffort),
-                  danger: Boolean(session.logModel && session.status === "mismatch"),
-                  muted: !session.logModel,
-                },
-              ];
-
               return (
                 <View
                   key={session.agentId}
                   style={[
                     styles.sessionCard,
                     {
+                      borderWidth: expanded || highlightRow ? 1 : 0,
                       borderColor: expanded
                         ? tone.border
                         : highlightRow
@@ -936,7 +798,7 @@ export function FingerprintOverviewTab({
                           : palette.divider,
                       backgroundColor: expanded
                         ? withAlpha(tone.color, palette.dark ? 0.08 : 0.04)
-                        : colors.surface1,
+                        : colors.surface0,
                     },
                   ]}
                 >
@@ -958,11 +820,11 @@ export function FingerprintOverviewTab({
                         <>
                           <View style={[styles.providerBadge, { backgroundColor: withAlpha(pColor, palette.dark ? 0.18 : 0.1) }]}>
                             <View style={[styles.dotSmall, { backgroundColor: pColor }]} />
-                            <Text style={[styles.text11, styles.semibold, { color: pColor }]}>
+                            <Text style={[styles.text12, styles.semibold, { color: pColor }]}>
                               {providerDisplayName(session.provider)}
                             </Text>
                           </View>
-                          <Text style={[styles.text11, styles.tabular, { color: colors.foregroundMuted }]}>
+                          <Text style={[styles.text12, styles.tabular, { color: colors.foregroundMuted }]}>
                             {session.turnCount} 轮 · {formatRelative(session.updatedAt, now)}
                           </Text>
                           {onOpenAgent && (
@@ -982,7 +844,7 @@ export function FingerprintOverviewTab({
                                 },
                               ]}
                             >
-                              <Text style={[styles.text11, styles.semibold, { color: colors.foreground }]}>打开</Text>
+                              <Text style={[styles.text12, styles.semibold, { color: colors.foreground }]}>打开</Text>
                               <Icon name="ChevronRight" size={12} color={colors.foregroundMuted} />
                             </Pressable>
                           )}
@@ -1000,11 +862,11 @@ export function FingerprintOverviewTab({
                         <View style={[styles.rowCenter, styles.rowWrap, styles.gap6, styles.fill]}>
                           <View style={[styles.providerBadge, { backgroundColor: withAlpha(pColor, palette.dark ? 0.18 : 0.1) }]}>
                             <View style={[styles.dotSmall, { backgroundColor: pColor }]} />
-                            <Text style={[styles.text11, styles.semibold, { color: pColor }]}>
+                            <Text style={[styles.text12, styles.semibold, { color: pColor }]}>
                               {providerDisplayName(session.provider)}
                             </Text>
                           </View>
-                          <Text style={[styles.text11, styles.tabular, { color: colors.foregroundMuted }]}>
+                          <Text style={[styles.text12, styles.tabular, { color: colors.foregroundMuted }]}>
                             {session.turnCount} 轮 · {formatRelative(session.updatedAt, now)}
                           </Text>
                         </View>
@@ -1026,63 +888,20 @@ export function FingerprintOverviewTab({
                               },
                             ]}
                           >
-                            <Text style={[styles.text11, styles.semibold, { color: colors.foreground }]}>打开</Text>
+                            <Text style={[styles.text12, styles.semibold, { color: colors.foreground }]}>打开</Text>
                             <Icon name="ChevronRight" size={12} color={colors.foregroundMuted} />
                           </Pressable>
                         )}
                       </View>
                     )}
 
-                    <View
-                      style={
-                        compact
-                          ? [styles.modelStripCompact, { backgroundColor: withAlpha(colors.surface2, palette.dark ? 0.6 : 0.8) }]
-                          : [styles.row, styles.gap12]
-                      }
-                    >
-                      {modelFields.map((field) => (
-                        <View
-                          key={field.label}
-                          style={compact ? [styles.rowCenter, styles.gap8] : [styles.fill, styles.gap2]}
-                        >
-                          <Text
-                            style={[
-                              compact ? styles.text11 : styles.text10,
-                              compact ? styles.modelLabelCompact : null,
-                              { color: colors.foregroundMuted },
-                            ]}
-                            numberOfLines={1}
-                          >
-                            {field.label}
-                          </Text>
-                          <Text
-                            style={[
-                              styles.text12,
-                              styles.semibold,
-                              compact ? styles.fill : null,
-                              {
-                                color: field.danger
-                                  ? palette.danger
-                                  : field.muted
-                                    ? colors.foregroundMuted
-                                    : colors.foreground,
-                              },
-                            ]}
-                            numberOfLines={1}
-                          >
-                            {field.value}
-                          </Text>
-                        </View>
-                      ))}
-                    </View>
-
-                    {session.observedModels.length > 1 && (
-                      <Text style={[styles.text11, styles.semibold, { color: palette.warning }]}>
+                    {expanded && session.observedModels.length > 1 && (
+                      <Text style={[styles.text12, styles.semibold, { color: palette.warning }]}>
                         切换轨迹：{session.observedModels.join(" → ")}（共 {session.modelSwitchCount} 次）
                       </Text>
                     )}
 
-                    <Text style={[styles.text11, { color: colors.foregroundMuted }]} numberOfLines={2}>
+                    <Text style={[styles.text12, { color: colors.foregroundMuted }]} numberOfLines={expanded ? undefined : 2}>
                       {session.reason}
                     </Text>
                   </Pressable>
@@ -1101,9 +920,9 @@ export function FingerprintOverviewTab({
             })}
           </View>
         )}
-      </View>
+      </Card>
 
-      <View style={cardStyle}>
+      <Card theme={theme} compact={compact}>
         <View style={[styles.rowCenterBetween, styles.rowWrap, styles.gap10]}>
           <View style={[styles.rowCenter, styles.gap8, styles.fill]}>
             <View style={[styles.iconDisk, { backgroundColor: hueColor(theme, "cyan", "soft") }]}>
@@ -1113,7 +932,7 @@ export function FingerprintOverviewTab({
               <Text style={[styles.text14, styles.bold, { color: colors.foreground }]} numberOfLines={1}>
                 近 {overview?.baselineWindowDays ?? 14} 天模型动力学基线
               </Text>
-              <Text style={[styles.text11, { color: colors.foregroundMuted }]} numberOfLines={2}>
+              <Text style={[styles.text12, { color: colors.foregroundMuted }]} numberOfLines={2}>
                 {baselines.length} 个分层桶 · 共 {overview?.baselineSampleTotal ?? 0} 条合格样本（仅辅助参考，不判假）
               </Text>
             </View>
@@ -1141,7 +960,7 @@ export function FingerprintOverviewTab({
             />
             <Text
               style={[
-                styles.text11,
+                styles.text12,
                 styles.semibold,
                 { color: confirmingReset ? palette.warning : colors.foregroundMuted },
               ]}
@@ -1184,28 +1003,28 @@ export function FingerprintOverviewTab({
 
                   <View style={[styles.rowCenterBetween, styles.rowWrap, styles.gap6]}>
                     <View style={[styles.rowCenter, styles.gap6]}>
-                      <Text style={[styles.text11, styles.semibold, { color: pColor }]}>
+                      <Text style={[styles.text12, styles.semibold, { color: pColor }]}>
                         {providerDisplayName(bucket.provider)}
                       </Text>
                       <View style={[styles.miniTag, { backgroundColor: colors.surface2 }]}>
-                        <Text style={[styles.text10, { color: colors.foregroundMuted }]}>
+                        <Text style={[styles.text12, { color: colors.foregroundMuted }]}>
                           {formatEffortTierLabel(bucket.effortTier)} · {sourceLabel(bucket.source)}
                         </Text>
                       </View>
                     </View>
                     <View style={[styles.rowWrap, styles.gap8]}>
-                      <Text style={[styles.text11, styles.tabular, { color: colors.foregroundMuted }]}>
+                      <Text style={[styles.text12, styles.tabular, { color: colors.foregroundMuted }]}>
                         P25–P75{" "}
                         {bucket.decodeP25 !== null && bucket.decodeP75 !== null
                           ? `${formatRate(bucket.decodeP25)}–${formatRate(bucket.decodeP75)}`
                           : "—"}
                       </Text>
                       {bucket.firstTextP50 !== null && (
-                        <Text style={[styles.text11, styles.tabular, { color: colors.foregroundMuted }]}>
+                        <Text style={[styles.text12, styles.tabular, { color: colors.foregroundMuted }]}>
                           首字 {formatDuration(bucket.firstTextP50)}
                         </Text>
                       )}
-                      <Text style={[styles.text11, styles.tabular, { color: colors.foregroundMuted }]}>
+                      <Text style={[styles.text12, styles.tabular, { color: colors.foregroundMuted }]}>
                         {bucket.sampleCount} 样本 / {bucket.sessionCount} 会话
                       </Text>
                     </View>
@@ -1233,26 +1052,21 @@ export function FingerprintOverviewTab({
             )}
           </View>
         )}
-      </View>
+      </Card>
     </View>
   );
 }
 
 const styles = StyleSheet.create({
-  gap2: { gap: 2 },
   gap6: { gap: 6 },
   gap8: { gap: 8 },
   gap10: { gap: 10 },
-  gap12: { gap: 12 },
   gap14: { gap: 14 },
   fill: { flex: 1, minWidth: 0 },
-  shrink: { flexShrink: 1, minWidth: 0 },
   row: { flexDirection: "row" },
   rowCenter: { flexDirection: "row", alignItems: "center" },
   rowCenterBetween: { flexDirection: "row", alignItems: "center", justifyContent: "space-between" },
   rowWrap: { flexDirection: "row", flexWrap: "wrap", alignItems: "center" },
-  text10: { fontSize: 10 },
-  text11: { fontSize: 11 },
   text12: { fontSize: 12 },
   text13: { fontSize: 13 },
   text14: { fontSize: 14 },
@@ -1260,9 +1074,7 @@ const styles = StyleSheet.create({
   semibold: { fontWeight: "600" },
   bold: { fontWeight: "700" },
   tabular: { fontVariant: ["tabular-nums"] },
-  alert: { padding: 10, borderRadius: 10, borderWidth: HAIRLINE, borderLeftWidth: 3 },
-  card: { borderRadius: 16, borderWidth: HAIRLINE, gap: 12 },
-  tile: { flex: 1, borderRadius: 14, borderWidth: HAIRLINE, padding: 14, gap: 6 },
+  tile: { flex: 1, borderRadius: 12, padding: 14, gap: 6 },
   tileCompact: { padding: 12, gap: 5 },
   kpiValue: { fontSize: 24, fontWeight: "800", lineHeight: 28 },
   kpiValueCompact: { fontSize: 22, fontWeight: "800", lineHeight: 26 },
@@ -1274,22 +1086,20 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     gap: 5,
-    minHeight: 30,
+    minHeight: 36,
     paddingHorizontal: 10,
     paddingVertical: 4,
-    borderRadius: 999,
+    borderRadius: 8,
     borderWidth: HAIRLINE,
   },
-  countPill: { paddingHorizontal: 8, paddingVertical: 2, borderRadius: 999 },
   emptyBox: {
     borderWidth: HAIRLINE,
-    borderStyle: "dashed",
     borderRadius: 12,
     padding: 18,
     alignItems: "center",
     gap: 6,
   },
-  sessionCard: { borderRadius: 12, borderWidth: HAIRLINE, overflow: "hidden" },
+  sessionCard: { borderRadius: 8, overflow: "hidden" },
   sessionHeader: { padding: 12, gap: 8 },
   providerBadge: {
     flexDirection: "row",
@@ -1297,7 +1107,7 @@ const styles = StyleSheet.create({
     gap: 5,
     paddingHorizontal: 8,
     paddingVertical: 3,
-    borderRadius: 999,
+    borderRadius: 8,
   },
   openBtn: {
     flexDirection: "row",
@@ -1309,11 +1119,9 @@ const styles = StyleSheet.create({
     borderWidth: HAIRLINE,
   },
   openBtnCompact: { minHeight: 28, paddingHorizontal: 10 },
-  modelStripCompact: { borderRadius: 8, paddingHorizontal: 10, paddingVertical: 8, gap: 5 },
-  modelLabelCompact: { width: 70 },
   detailBox: { padding: 12, borderTopWidth: HAIRLINE, gap: 10 },
   detailSplit: { flexDirection: "row", gap: 10, alignItems: "stretch" },
-  detailSection: { borderRadius: 10, borderWidth: HAIRLINE, padding: 10, gap: 8 },
+  detailSection: { borderRadius: 12, padding: 10, gap: 8 },
   detailEvidenceRow: { flexDirection: "row", alignItems: "flex-start", gap: 8 },
   miniStat: { paddingHorizontal: 8, paddingVertical: 6, borderRadius: 8, gap: 2 },
   turnRow: { paddingTop: 6, gap: 4 },
@@ -1326,7 +1134,7 @@ const styles = StyleSheet.create({
     borderRadius: 8,
     borderWidth: HAIRLINE,
   },
-  baselineRow: { borderRadius: 10, borderWidth: HAIRLINE, padding: 10, gap: 8 },
+  baselineRow: { borderRadius: 12, padding: 10, gap: 8 },
   miniTag: { paddingHorizontal: 6, paddingVertical: 2, borderRadius: 6 },
   expandMoreBtn: {
     flexDirection: "row",

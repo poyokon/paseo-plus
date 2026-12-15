@@ -1,3 +1,5 @@
+import { Badge, Button, Notice, SectionHeader, row } from "../ui/primitives";
+import { font, popoverSize, space } from "../ui/tokens";
 import { settingsRpc } from "@getpaseo/plugin";
 import type {
   PluginButton,
@@ -152,57 +154,12 @@ function NextPromptPopoverBody({
     () => ({
       container: {
         backgroundColor: theme.colors.surface0,
-        padding: layout.compact ? 12 : 14,
-        gap: 10,
-        minWidth: layout.compact ? undefined : 320,
-        maxWidth: layout.compact ? undefined : 420,
-      },
-      header: {
-        flexDirection: "row" as const,
-        alignItems: "center" as const,
-        justifyContent: "space-between" as const,
-        gap: 8,
-      },
-      headerTitleRow: {
-        flexDirection: "row" as const,
-        alignItems: "center" as const,
-        gap: 6,
-        flex: 1,
-      },
-      headerTitle: {
-        color: theme.colors.foreground,
-        fontSize: 14,
-        fontWeight: "600" as const,
-      },
-      countBadge: {
-        backgroundColor: theme.colors.surface2,
-        borderRadius: 999,
-        paddingHorizontal: 8,
-        paddingVertical: 2,
-      },
-      countBadgeText: {
-        color: theme.colors.foregroundMuted,
-        fontSize: 11,
-        fontWeight: "500" as const,
-      },
-      errorBox: {
-        backgroundColor: theme.colors.surface1,
-        borderColor: theme.colors.statusDanger,
-        borderWidth: 1,
-        borderRadius: 8,
-        paddingHorizontal: 10,
-        paddingVertical: 8,
-      },
-      errorText: {
-        color: theme.colors.statusDanger,
-        fontSize: 12,
-        lineHeight: 17,
+        padding: space.md, gap: space.md, ...popoverSize(layout.compact),
       },
       stateBox: {
         backgroundColor: theme.colors.surface1,
         borderColor: theme.colors.border,
-        borderWidth: 1,
-        borderRadius: 10,
+        borderRadius: 8,
         paddingVertical: 18,
         paddingHorizontal: 12,
         flexDirection: "row" as const,
@@ -212,7 +169,7 @@ function NextPromptPopoverBody({
       },
       stateText: {
         color: theme.colors.foregroundMuted,
-        fontSize: 13,
+        fontSize: font.body,
       },
       list: {
         maxHeight: layout.compact ? 260 : 320,
@@ -222,12 +179,12 @@ function NextPromptPopoverBody({
       },
       cardBase: {
         borderColor: theme.colors.border,
-        borderWidth: 1,
-        borderRadius: 10,
+        borderRadius: 8,
         padding: layout.compact ? 10 : 12,
         gap: 6,
       },
       cardActive: {
+        borderLeftWidth: 3,
         borderColor: theme.colors.accent,
       },
       cardHeader: {
@@ -245,61 +202,19 @@ function NextPromptPopoverBody({
       },
       indexBadgeText: {
         color: theme.colors.foregroundMuted,
-        fontSize: 11,
+        fontSize: font.small,
         fontWeight: "600" as const,
       },
       cardLabel: {
         color: theme.colors.foreground,
-        fontSize: 13,
+        fontSize: font.body,
         fontWeight: "600" as const,
         flex: 1,
-      },
-      activeTag: {
-        backgroundColor: theme.colors.accent,
-        borderRadius: 999,
-        paddingHorizontal: 7,
-        paddingVertical: 2,
-      },
-      activeTagText: {
-        color: theme.colors.accentForeground,
-        fontSize: 10,
-        fontWeight: "600" as const,
       },
       cardPrompt: {
         color: theme.colors.foregroundMuted,
         fontSize: 12,
         lineHeight: 18,
-      },
-      footer: {
-        flexDirection: "row" as const,
-        alignItems: "center" as const,
-        justifyContent: "space-between" as const,
-        borderTopWidth: 1,
-        borderTopColor: theme.colors.border,
-        paddingTop: 10,
-        gap: 8,
-      },
-      footerButtonBase: {
-        flex: 1,
-        flexDirection: "row" as const,
-        alignItems: "center" as const,
-        justifyContent: "center" as const,
-        gap: 6,
-        borderRadius: 8,
-        borderWidth: 1,
-        borderColor: theme.colors.border,
-        paddingVertical: 8,
-        paddingHorizontal: 10,
-      },
-      footerButtonText: {
-        color: theme.colors.foreground,
-        fontSize: 12,
-        fontWeight: "500" as const,
-      },
-      footerMutedText: {
-        color: theme.colors.foregroundMuted,
-        fontSize: 12,
-        fontWeight: "500" as const,
       },
     }),
     [theme, layout.compact],
@@ -307,28 +222,15 @@ function NextPromptPopoverBody({
 
   return (
     <View style={styles.container}>
-      <View style={styles.header}>
-        <View style={styles.headerTitleRow}>
-          <Icon name="Sparkles" size={15} color={theme.colors.accent} />
-          <Text style={styles.headerTitle}>下一步提示词建议</Text>
-        </View>
-        {suggestions.length > 0 ? (
-          <View style={styles.countBadge}>
-            <Text style={styles.countBadgeText}>{suggestions.length} 条</Text>
-          </View>
-        ) : null}
-      </View>
-
-      {displayError ? (
-        <View style={styles.errorBox}>
-          <Text style={styles.errorText}>{displayError}</Text>
-        </View>
-      ) : null}
+      <SectionHeader theme={theme} title="下一步建议">
+        {suggestions.length > 0 && <Badge theme={theme} label={`${suggestions.length} 条`} />}
+      </SectionHeader>
+      {displayError && <Notice theme={theme} tone="danger" message={displayError} />}
 
       {isLoading ? (
         <View style={styles.stateBox}>
           <ActivityIndicator size="small" color={theme.colors.accent} />
-          <Text style={styles.stateText}>正在预测下一步提示词...</Text>
+          <Text style={styles.stateText}>正在预测下一步提示词…</Text>
         </View>
       ) : suggestions.length === 0 ? (
         <View style={styles.stateBox}>
@@ -359,11 +261,7 @@ function NextPromptPopoverBody({
                     <Text style={styles.indexBadgeText}>{index + 1}</Text>
                   </View>
                   <Text style={styles.cardLabel}>{suggestion.label}</Text>
-                  {isCurrentPrefill ? (
-                    <View style={styles.activeTag}>
-                      <Text style={styles.activeTagText}>已预填</Text>
-                    </View>
-                  ) : null}
+                  {isCurrentPrefill && <Badge theme={theme} label="已预填" tone="info" />}
                   <Icon name="CornerDownLeft" size={14} color={theme.colors.foregroundMuted} />
                 </View>
                 <Text style={styles.cardPrompt}>{suggestion.prompt}</Text>
@@ -373,40 +271,11 @@ function NextPromptPopoverBody({
         </ScrollView>
       )}
 
-      <View style={styles.footer}>
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel="重新预测下一步提示词"
-          disabled={isLoading || dismissMutation.isPending}
-          onPress={() => refreshMutation.mutate()}
-          style={({ pressed }) => [
-            styles.footerButtonBase,
-            {
-              backgroundColor: pressed ? theme.colors.surface2 : theme.colors.surface1,
-              opacity: isLoading || dismissMutation.isPending ? 0.55 : 1,
-            },
-          ]}
-        >
-          <Icon name="RefreshCw" size={14} color={theme.colors.foreground} />
-          <Text style={styles.footerButtonText}>{isLoading ? "预测中..." : "重新预测"}</Text>
-        </Pressable>
-
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel="关闭本轮提示词建议"
-          disabled={dismissMutation.isPending}
-          onPress={() => dismissMutation.mutate()}
-          style={({ pressed }) => [
-            styles.footerButtonBase,
-            {
-              backgroundColor: pressed ? theme.colors.surface2 : theme.colors.surface1,
-              opacity: dismissMutation.isPending ? 0.55 : 1,
-            },
-          ]}
-        >
-          <Icon name="X" size={14} color={theme.colors.foregroundMuted} />
-          <Text style={styles.footerMutedText}>关闭</Text>
-        </Pressable>
+      <View style={row}>
+        <Button theme={theme} icon="RefreshCw" label={isLoading ? "预测中…" : "重新预测"}
+          disabled={isLoading || dismissMutation.isPending} onPress={() => refreshMutation.mutate()} />
+        <Button theme={theme} variant="ghost" label="关闭" accessibilityLabel="关闭本轮提示词建议"
+          disabled={dismissMutation.isPending} onPress={() => dismissMutation.mutate()} />
       </View>
     </View>
   );

@@ -17,7 +17,7 @@ const loader = registerHooks({
 
 const { FactoryRunSchema, FactoryRunStatusSchema } = await import("../../shared/factory");
 const {
-  DEFAULT_OVERVIEW_FILTER, activeRunningRuns, attentionQueueRuns, deletableRunIds, filterAndSortOverviewRuns, formatOverviewSubtitle,
+  DEFAULT_OVERVIEW_FILTER, activeRunningRuns, attentionQueueRuns, deletionSnapshot, deletableRunIds, filterAndSortOverviewRuns, formatOverviewSubtitle,
   groupOverviewRuns, hasActiveOverviewFilters, isDeletableRun, summarizeOverviewCounts, toggleSelectedRunId,
 } = await import("./overview-model");
 loader.deregister();
@@ -207,9 +207,9 @@ test("status groups preserve incoming order, omit empty groups and use the speci
   const completed = factoryRun("completed", { status: "completed", skippedCoreStages: ["implement"] });
   const runs = Object.freeze([canceled, active, attention, completed, attentionLater]);
   assert.deepEqual(groupOverviewRuns(runs, "status"), [
-    { key: "attention", title: "待批奏折", tone: "warning", defaultCollapsed: false, runs: [attention, attentionLater] },
-    { key: "active", title: "督办中", tone: "info", defaultCollapsed: false, runs: [active] },
-    { key: "completed", title: "已办结", tone: "success", defaultCollapsed: false, runs: [completed] },
+    { key: "attention", title: "待处理", tone: "warning", defaultCollapsed: false, runs: [attention, attentionLater] },
+    { key: "active", title: "进行中", tone: "info", defaultCollapsed: false, runs: [active] },
+    { key: "completed", title: "已完成", tone: "success", defaultCollapsed: false, runs: [completed] },
     { key: "canceled", title: "已终止", tone: "muted", defaultCollapsed: false, runs: [canceled] },
   ]);
   assert.deepEqual(groupOverviewRuns([active], "status").map(group => group.key), ["active"]);
@@ -247,7 +247,7 @@ test("project groups rank by attention count and latest update while preserving 
 test("ungrouped overview returns a copied list and every grouping handles an empty list", () => {
   const runs = Object.freeze([factoryRun("first"), factoryRun("second", { updatedAt: recent })]);
   const groups = groupOverviewRuns(runs, "none");
-  assert.deepEqual(groups, [{ key: "all", title: "全部卷宗", tone: "muted", defaultCollapsed: false, runs }]);
+  assert.deepEqual(groups, [{ key: "all", title: "全部任务", tone: "muted", defaultCollapsed: false, runs }]);
   assert.notEqual(groups[0].runs, runs);
   for (const grouping of ["none", "status", "project"] as const) assert.deepEqual(groupOverviewRuns([], grouping), []);
 });
@@ -316,4 +316,34 @@ test("activeRunningRuns returns non-attention active runs sorted newest first wi
   ]);
   assert.deepEqual(activeRunningRuns(input).map(run => run.id), ["run-new", "rework-mid", "run-old"]);
   assert.deepEqual(activeRunningRuns([gateRun, pausedRun, failedRun, completedRun, canceledRun]), []);
+});
+
+test("delete confirmation is bound to exact eligible records and revisions", () => {
+  const a = factoryRun("a", { status: "completed" });
+  const b = factoryRun("b", { status: "canceled" });
+  const runs = [a, b];
+  const key = deletionSnapshot(runs, ["a"], false);
+  assert.ok(key);
+  assert.equal(deletionSnapshot(runs, [], false), null);
+  assert.equal(deletionSnapshot(runs, ["a", "a"], false), null);
+  assert.notEqual(key, deletionSnapshot(runs, ["b"], false));
+  assert.notEqual(key, deletionSnapshot([{ ...a, revision: a.revision + 1 }], ["a"], false));
+  assert.equal(deletionSnapshot(runs, ["a"], true), null);
+  assert.equal(deletionSnapshot([factoryRun("a")], ["a"], false), null);
+  assert.equal(deletionSnapshot(runs, ["a", "missing"], false), null);
+  assert.equal(deletionSnapshot(runs, ["a", "b"], false), deletionSnapshot(runs, ["b", "a"], false));
+});
+
+test("a feed update before cleanup invalidates only affected confirmations", () => {
+  const a = factoryRun("a", { status: "completed" });
+  const b = factoryRun("b", { status: "canceled" });
+  const other = factoryRun("other");
+  const ids = ["a", "b"];
+  const confirmed = deletionSnapshot([a, b], ids, false);
+  assert.ok(confirmed);
+  assert.equal(deletionSnapshot([other, b, a], ids, false), confirmed);
+  assert.notEqual(deletionSnapshot([a, { ...b, revision: b.revision + 1 }], ids, false), confirmed);
+  assert.equal(deletionSnapshot([a, factoryRun("b", { status: "running" })], ids, false), null);
+  assert.equal(deletionSnapshot([a, other], ids, false), null);
+  assert.equal(deletionSnapshot([a, b], ids, true), null);
 });

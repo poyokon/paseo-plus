@@ -4,7 +4,7 @@ import { useState } from "react";
 import { View } from "react-native";
 import { FACTORY_ROLE_LABELS, type FactoryTimelineData } from "../../shared/factory";
 import { FactoryButton, FactoryCard, FactoryFormattedText, FactoryGhostButton, factoryStyles, FactoryTag, FactoryText } from "./ui";
-import { formatRunStageSummary, IMPERIAL_COPY, isWorkspaceArchived, needsUserAttention, runStatusPresentation } from "./model";
+import { formatRunStageSummary, FACTORY_COPY, isWorkspaceArchived, needsUserAttention, runStatusPresentation } from "./model";
 import { openFactoryPanel, useFactoryFeed } from "./store";
 
 const isLiveWorkspace = (item: { readonly archivingAt: string | null }) => !item.archivingAt;
@@ -59,24 +59,24 @@ export function FactoryTimelineCard({ item, theme, host }: PluginTimelineItemPro
 
   return (
     <FactoryCard theme={theme} compact tone={tone === "danger" || tone === "warning" ? tone : undefined}>
-      <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+      <FactoryText theme={theme} kind="title" lines={2}>{data.title}</FactoryText>
+      <View style={factoryStyles.row}>
         <View style={{ flex: 1, minWidth: 0, flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
           <FactoryTag theme={theme} icon="Factory" label={label} tone={tone} />
           {archived && <FactoryTag theme={theme} icon="Archive" label="已归档" tone="muted" />}
-          <FactoryText theme={theme} lines={1}>{data.title}</FactoryText>
         </View>
         <FactoryButton
           theme={theme}
           size="sm"
           variant={attention ? "primary" : undefined}
           icon={attention ? "ShieldCheck" : archived ? "FileText" : "Factory"}
-          label={attention ? IMPERIAL_COPY.ctaReview : IMPERIAL_COPY.ctaBoard}
+          label={attention ? FACTORY_COPY.ctaReview : FACTORY_COPY.ctaBoard}
           onPress={openRecord}
         />
       </View>
       <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
         <View style={{ flex: 1, minWidth: 0 }}>
-          <FactoryText theme={theme} kind="small" tone="muted" lines={1}>{metaParts}</FactoryText>
+          <FactoryText theme={theme} kind="small" tone={attention ? "warning" : "muted"} lines={3}>{metaParts}</FactoryText>
         </View>
         {summary ? (
           <FactoryGhostButton
