@@ -108,60 +108,89 @@ function localPath(path: string, directory: boolean) {
 
 const BLOCKED_TOOLS = /^(?:paseo_secret_|.*respond_to_permission$|bitwarden\.)/i;
 
-export function operationFor(request: Permission, cwd: string): Operation | null {
+export type OperationReject =
+  | "invalid_request"
+  | "sensitive_meta"
+  | "blocked_tool"
+  | "shell_mismatch"
+  | "command_input"
+  | "cwd_mismatch"
+  | "shell_detail"
+  | "blocked_shell"
+  | "sensitive_command"
+  | "publication_blocked"
+  | "tool_rejected";
+
+export type OperationResult = { operation: Operation } | { reject: OperationReject };
+
+export function classifyOperation(request: Permission, cwd: string): OperationResult {
   if (request.provider !== "antigravity" || request.kind !== "tool" || !request.id ||
-      /^permission:[a-f0-9-]{36}:/i.test(request.id)) return null;
-  if ([request.title, request.description].some((v) => v && (v.length > 2000 || sensitive(v)))) return null;
-  if (BLOCKED_TOOLS.test(request.name) || request.metadata != null) return null;
+      /^permission:[a-f0-9-]{36}:/i.test(request.id)) return { reject: "invalid_request" };
+  if ([request.title, request.description].some((v) => v && (v.length > 2000 || sensitive(v)))) return { reject: "sensitive_meta" };
+  if (BLOCKED_TOOLS.test(request.name) || request.metadata != null) return { reject: "blocked_tool" };
   const shellDetail = request.detail?.type === "shell" ? request.detail : null;
-  if (request.name !== "run_command") return shellDetail ? null : toolOperation(request, cwd);
-  if (request.detail && !shellDetail) return null;
-  if ("mcp" in request && request.mcp) return null;
+  if (request.name !== "run_command") {
+    if (shellDetail) return { reject: "shell_mismatch" };
+    const operation = toolOperation(request, cwd);
+    return operation ? { operation } : { reject: "tool_rejected" };
+  }
+  if (request.detail && !shellDetail) return { reject: "shell_mismatch" };
+  if ("mcp" in request && request.mcp) return { reject: "shell_mismatch" };
   const rawInput = shellDetail && (!request.input || typeof request.input !== "object" || !("CommandLine" in request.input))
     ? { ...(request.input && typeof request.input === "object" ? request.input : {}), CommandLine: shellDetail.command }
     : request.input;
   const input = commandInput.safeParse(rawInput).data;
-  if (!input || (input.toolSummary && sensitive(input.toolSummary))) return null;
+  if (!input || (input.toolSummary && sensitive(input.toolSummary))) return { reject: "command_input" };
   const command = input.CommandLine;
   const effectiveCwd = input.Cwd ?? input.WorkingDirectory;
-  if (input.Cwd && input.WorkingDirectory && input.Cwd !== input.WorkingDirectory) return null;
-  if (effectiveCwd && sensitive(effectiveCwd, false)) return null;
-  if (shellDetail?.cwd != null && shellDetail.cwd !== (effectiveCwd ?? cwd)) return null;
+  if (input.Cwd && input.WorkingDirectory && input.Cwd !== input.WorkingDirectory) return { reject: "cwd_mismatch" };
+  if (effectiveCwd && sensitive(effectiveCwd, false)) return { reject: "cwd_mismatch" };
+  if (shellDetail?.cwd != null && shellDetail.cwd !== (effectiveCwd ?? cwd)) return { reject: "cwd_mismatch" };
   if (request.detail && request.detail.type === "shell" &&
       (request.detail.command !== command || request.detail.output != null || request.detail.exitCode != null)) {
-    return null;
+    return { reject: "shell_detail" };
   }
-  if (/(?:^|[;&|]\s*)(?:sudo\s|rm\s|npm\s+run\s+deploy\b)|\|\s*(?:sh|bash|zsh)\b|(?:^|\s)--(?:output|pre|eval)(?:[=\s]|$)|\bcore\.pager=/.test(command)) return null;
-  if (sensitive(command, command.startsWith("gh pr create ")) || /\r|\u2028|\u2029/.test(command)) return null;
+  if (/\|\s*(?:sh|bash|zsh)\b|\bcore\.pager=/.test(command)) return { reject: "blocked_shell" };
+  if (sensitive(command, command.startsWith("gh pr create ")) || /\r|\u2028|\u2029/.test(command)) return { reject: "sensitive_command" };
   const outsideSandbox = input.BypassSandbox === true || input.BypassSandbox === "true";
 
   const otherDirectory = effectiveCwd && effectiveCwd !== cwd;
   const push = /^git push (?:-u |--set-upstream )?origin ([a-zA-Z0-9_./-]+)$/.exec(command);
-  if (push && !otherDirectory && featureBranch(push[1])) return { kind: "push", command, branch: push[1], outsideSandbox };
-  if (command.startsWith("gh pr create ") && !otherDirectory) return pullRequest(command, outsideSandbox);
-  if (/\b(?:git\s+(?:[^\n;&|]*\s+)?push|gh\s+(?:[^\n;&|]*\s+)?pr\s+create)\b/i.test(command)) return null;
+  if (push && !otherDirectory && featureBranch(push[1])) return { operation: { kind: "push", command, branch: push[1], outsideSandbox } };
+  if (command.startsWith("gh pr create ") && !otherDirectory) {
+    const pr = pullRequest(command, outsideSandbox);
+    return pr ? { operation: pr } : { reject: "publication_blocked" };
+  }
+  if (/\b(?:git\s+(?:[^\n;&|]*\s+)?push|gh\s+(?:[^\n;&|]*\s+)?pr\s+create)\b/i.test(command)) return { reject: "publication_blocked" };
   if (!otherDirectory && !/[\n\r]/.test(command)) {
     if (/^(?:pwd|ls(?: -[alh]{1,3})?|(?:node|npm|git|tsc|rg|python3) --version|git (?:status(?: --short --branch| --short| -sb| --porcelain(?:=v1)?| -s)?|branch(?: --show-current| --list)?|rev-parse (?:HEAD|--show-toplevel|--abbrev-ref HEAD)|ls-files|show --stat HEAD|diff(?: --(?:stat|name-only|name-status|cached|staged|check|no-ext-diff|no-color|numstat)){0,4}|log --oneline(?: -[1-9]\d?| --max-count=[1-9]\d?)?))$/.test(command)) {
-      return { kind: "inspect", command, outsideSandbox };
+      return { operation: { kind: "inspect", command, outsideSandbox } };
     }
     const read = /^(?:ls(?: -[alh]{1,3})?|cat|wc -[lc]|(?:head|tail)(?: -n [1-9]\d?)?|rg(?: -n)? -F [\w.]+|git diff(?: --(?:stat|cached|check))? --) ([\w][\w./-]{0,199})$/.exec(command);
     if (read && localPath(read[1], command.startsWith("ls "))) {
-      return { kind: "inspect", command, path: read[1], outsideSandbox };
+      return { operation: { kind: "inspect", command, path: read[1], outsideSandbox } };
     }
     if (/^(?:npm (?:test|run (?:test|typecheck|check|lint|build))|node --test|(?:pnpm|yarn) (?:run )?(?:test|typecheck|check|lint|build)|tsc --noEmit|python3 -m (?:pytest|unittest)|go test \.\/\.\.\.|cargo (?:test|check))$/.test(command)) {
-      return { kind: "test", command, outsideSandbox };
+      return { operation: { kind: "test", command, outsideSandbox } };
     }
     const test = /^(?:node --test|python3 -m pytest) ([\w][\w./-]{0,199})$/.exec(command);
     if (test && localPath(test[1], false) && /(?:\.test\.[cm]?[jt]s|(?:^|\/)test_\w+\.py)$/.test(test[1])) {
-      return { kind: "test", command, path: test[1], outsideSandbox };
+      return { operation: { kind: "test", command, path: test[1], outsideSandbox } };
     }
   }
   return {
-    kind: "command",
-    command,
-    outsideSandbox,
-    ...(effectiveCwd && effectiveCwd !== cwd ? { cwd: effectiveCwd } : {}),
+    operation: {
+      kind: "command",
+      command,
+      outsideSandbox,
+      ...(effectiveCwd && effectiveCwd !== cwd ? { cwd: effectiveCwd } : {}),
+    },
   };
+}
+
+export function operationFor(request: Permission, cwd: string): Operation | null {
+  const result = classifyOperation(request, cwd);
+  return "operation" in result ? result.operation : null;
 }
 
 function safeToolData(value: unknown) {

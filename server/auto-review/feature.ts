@@ -6,7 +6,7 @@ import type { PluginHookContext, PluginHookEvents, PluginServerContext } from "@
 import { autoReviewSettings, readReviews, type ReviewRecord } from "../../shared/auto-review";
 import { withAbort } from "../next-prompt/predictor";
 import { collectContext, continuation, injection } from "./context";
-import { authorizedShape, explicitProhibition, restriction, onceActions, operationFor, sensitive, type Operation } from "./policy";
+import { authorizedShape, classifyOperation, explicitProhibition, restriction, onceActions, sensitive, type Operation } from "./policy";
 import { localProof, publicationTarget, verifyApprovedMerge } from "./repository";
 import { assessment, verdict, type Reviewer } from "./reviewer";
 import { guardianBackend } from "./guardian";
@@ -197,6 +197,7 @@ export function registerAutoReview(
     let record: ReviewRecord | undefined;
     let state: Session | undefined;
     let reviewed = false;
+    let detail: string | null = null;
     try {
       const start = await withAbort(settings.read(), signal);
       if (closed || start.status !== "ready" || !start.values.enabled) {
@@ -239,46 +240,67 @@ export function registerAutoReview(
       }
       if (state.seen.has(request.id) || state.seen.size >= 512) return;
       state.seen.add(request.id);
-      const operation = operationFor(event.request, agent.cwd);
+      const classified = classifyOperation(event.request, agent.cwd);
+      const operation = "operation" in classified ? classified.operation : null;
       const actions = onceActions(event.request);
       record = { time: Date.now(), session: state.number, turn: state.turn, decision: "manual",
         risk: "unknown", kind: operation?.kind ?? "other", reason: "unsupported" };
       if (busy) { record.reason = "busy"; return; }
       if (state.uncertain) { record.reason = "pending"; return; }
       if (limited(state)) { record.reason = "limit"; return; }
-      if (!operation || !actions || ("command" in operation && injection.test(operation.command))) return;
+      if (!operation) { detail = "reject" in classified ? classified.reject : "unsupported"; return; }
+      if (!actions) { detail = "once_actions"; return; }
+      if ("command" in operation && injection.test(operation.command)) { detail = "command_injection"; return; }
       record.reason = "context";
       const context = await contextFor(handle, turn.turnId, operation, agent.cwd, signal, checks);
-      if (!context) return;
+      if (!context) { detail = "no_context"; return; }
       const instruction = context.messages.at(-1)!.text;
       const publishing = operation.kind === "push" || operation.kind === "pr";
       if (checks) {
-        if (!checks.current()) return;
+        if (!checks.current()) { detail = "factory_inactive"; return; }
         if (!checks.stageId && (restriction(instruction) ||
             (operation.kind !== "inspect" && operation.kind !== "test") || operation.outsideSandbox ||
-            !isLocalCheck(operation.command) || localChecksFor(agent.id) !== checks)) return;
+            !isLocalCheck(operation.command) || localChecksFor(agent.id) !== checks)) {
+          detail = "factory_local_check";
+          return;
+        }
       } else if ((publishing || ["models", "providers", "tabs"].includes(operation.kind)) &&
-          !authorizedShape(instruction, operation)) return;
+          !authorizedShape(instruction, operation)) {
+        detail = "unauthorized_shape";
+        return;
+      }
       if (!checks && operation.kind === "inspect" &&
           /^(?:请)?(?:仅|只)?(?:检查|查看|列出|读取|看看)|^(?:please )?(?:only )?(?:list|read|show|inspect|check)\s/i.test(instruction) &&
           /(?:只看|只列出|只查看|仅检查)|(?:查看|列出|读取|检查)\s+[\w./-]|^(?:please )?(?:only )?(?:list|read|show|inspect|check)\s+[\w./-]+[.!]?$/i.test(instruction) &&
-          !authorizedShape(instruction, operation)) return;
+          !authorizedShape(instruction, operation)) {
+        detail = "narrow_inspect";
+        return;
+      }
       if (!checks && continuation.test(instruction) &&
           (operation.kind !== "inspect" || !context.messages.slice(0, -1).some(item =>
-            /检查|查看|核对|分析|排查|审查|\b(?:inspect|check|review|investigate|show)\b/i.test(item.text)))) return;
+            /检查|查看|核对|分析|排查|审查|\b(?:inspect|check|review|investigate|show)\b/i.test(item.text)))) {
+        detail = "continuation";
+        return;
+      }
       const operations = () => checks?.stageId ? factoryOperations(checks, operation) : [operation];
       const segments = operations();
-      if (!segments) return;
+      if (!segments) { detail = "factory_stage"; return; }
       const merge = checks?.stageId === "closing" && checks.approvedMerge && matchesMerge(operation, checks.approvedMerge)
         ? structuredClone(checks.approvedMerge) : undefined;
       const prohibited = explicitProhibition(instruction, operation);
       record.reason = "target";
       const workspaceId = agent.workspaceId;
-      if (!workspaceId || !await trustedWorkspace(paseo, workspaceId, agent.cwd, signal)) return;
+      if (!workspaceId || !await trustedWorkspace(paseo, workspaceId, agent.cwd, signal)) { detail = "untrusted_workspace"; return; }
       const target = await withAbort(publicationTarget(operation, agent.cwd, signal), signal).catch(() => null);
-      if (publishing && (!target || (!checks && !authorizedShape(instruction, operation, target.defaultRef)))) return;
+      if (publishing && (!target || (!checks && !authorizedShape(instruction, operation, target.defaultRef)))) {
+        detail = "publication_target";
+        return;
+      }
       if (target && context.tools.some(({ scope, check, value }) => scope === "workspace" &&
-        ((check === "branch" && value !== target.branch) || (check === "revision" && value !== target.head)))) return;
+        ((check === "branch" && value !== target.branch) || (check === "revision" && value !== target.head)))) {
+        detail = "check_mismatch";
+        return;
+      }
       const verifyMerge = async () => {
         if (!merge) return;
         if (!isDeepStrictEqual(merge, checks?.approvedMerge)) throw new Error("Merge target changed");
@@ -367,7 +389,7 @@ export function registerAutoReview(
           event: "done", agent: agent.id.slice(0, 8), hasChecks: Boolean(checks),
           detailType: request.detail?.type ?? null,
           kind: record.kind, decision: record.decision, risk: record.risk,
-          reason: record.reason, backend: record.backend ?? null, ms: Date.now() - startedAt,
+          reason: record.reason, ...(detail ? { detail } : {}), backend: record.backend ?? null, ms: Date.now() - startedAt,
         });
       }
     }
