@@ -150,18 +150,33 @@ export function extractGateChoices(text: string): ParsedGateContent {
   const normalized = text.replace(/\r\n?/g, "\n").trim();
   if (!normalized) return { lead: "", choices: [], tail: "" };
   const lines = normalized.split("\n");
-  let fence = "";
+  let fence: { marker: string; containers: string[] } | undefined;
   let start = 0;
   for (let i = 0; i <= lines.length; i++) {
-    const line = (lines[i] ?? "").trimStart().replace(/^(?:(?:>|(?:[-+*]|\d+[.)])(?=\s))\s*)+/, "");
-    const marker = /^(`{3,}|~{3,})(.*)$/.exec(line);
+    let line = lines[i] ?? "";
     if (fence) {
-      if (marker?.[1].startsWith(fence) && !marker[2].trim()) {
-        fence = "";
+      let matches = true;
+      for (const prefix of fence.containers) {
+        if (line.startsWith(prefix)) line = line.slice(prefix.length);
+        else if (prefix.trim() === ">" && line.trimStart().startsWith(">")) line = line.trimStart().slice(1);
+        else if (prefix.trim() !== ">" && line.startsWith(" ".repeat(prefix.length))) line = line.slice(prefix.length);
+        else { matches = false; break; }
+      }
+      const end = line.trim();
+      if (matches && end.startsWith(fence.marker) && /^(?:`+|~+)$/.test(end)) {
+        fence = undefined;
         start = i + 1;
       }
       continue;
     }
+    const containers: string[] = [];
+    for (;;) {
+      const prefix = /^\s*(?:> ?|(?:[-+*]|\d+[.)])\s+)/.exec(line)?.[0];
+      if (!prefix) break;
+      containers.push(prefix);
+      line = line.slice(prefix.length);
+    }
+    const marker = /^(`{3,}|~{3,})/.exec(line.trimStart());
     if (!marker && i < lines.length) continue;
     const prose = lines.slice(start, i).join("\n");
     const group = extractInlineParenthesizedChoices(prose) ?? extractMultilineChoices(prose);
@@ -170,7 +185,7 @@ export function extractGateChoices(text: string): ParsedGateContent {
       choices: group.choices,
       tail: [group.tail, ...lines.slice(i)].join("\n").trim(),
     };
-    fence = marker?.[1] ?? "";
+    if (marker) fence = { marker: marker[1], containers };
   }
   return { lead: normalized, choices: [], tail: "" };
 }

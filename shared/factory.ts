@@ -132,6 +132,20 @@ export const FactoryIssueTargetSchema = z.object({
 });
 export type FactoryIssueTarget = z.infer<typeof FactoryIssueTargetSchema>;
 export const FactoryReviewStateSchema = z.enum(["open", "closed", "merged"]);
+const MergeTargetSchema = z.object({
+  repo: z.string().regex(/^[\w-]+\/[\w-][\w.-]*$/),
+  number: z.number().int().positive(),
+  sha: z.string().regex(/^[a-f0-9]{40}$/),
+  reviewId: z.string().regex(/^[1-9]\d*$/),
+});
+export type MergeTarget = z.infer<typeof MergeTargetSchema>;
+
+export function mergeConfirmation(target?: MergeTarget) {
+  if (!target) return "未核实合并目标，仅可进入人工核对，不授权自动合并。";
+  return ["仓库 github.com/" + target.repo, "PR #" + target.number, "Head SHA " + target.sha,
+    "评审 ID " + target.reviewId].join("\n");
+}
+
 export const FactoryGateSchema = z.object({
   id: z.string(),
   kind: FactoryGateKindSchema,
@@ -140,6 +154,7 @@ export const FactoryGateSchema = z.object({
   title: z.string(),
   summary: z.string(),
   createdAt: z.string(),
+  mergeTarget: MergeTargetSchema.optional(),
   issueTarget: FactoryIssueTargetSchema.optional(),
   reviewState: FactoryReviewStateSchema.optional(),
   allowCleanupToggle: z.boolean(),
@@ -188,6 +203,7 @@ export const FactoryStageRecordSchema = z.object({
   finishedAt: nullableString,
   summary: nullableString,
   findings: strings,
+  confirmedMerge: MergeTargetSchema.optional(),
   artifacts: FactoryArtifactsSchema,
   error: nullableString,
 });

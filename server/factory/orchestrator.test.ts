@@ -178,7 +178,16 @@ async function fixture(t: TestContext, replies: Reply[], transformTimeline?: Tim
   const outcomes = ["sent", "suppressed", "deduplicated", "rate_limited"];
   const store = new FactoryStore(path);
   const waits: number[] = [];
+  const origin = { repo: "", push: "", issue: "" };
   const options = {
+    async execCommand(cmd: string, args: string[]) {
+      const repo = (args.includes("--push") && origin.push) || origin.repo;
+      if (cmd === "git" && repo) return { stdout: "https://github.com/" + repo + ".git", stderr: "" };
+      if (cmd === "gh" && args[0] === "issue" && args[1] === "view") {
+        return { stdout: "https://github.com/" + (origin.issue || origin.repo) + "/issues/" + args[2], stderr: "" };
+      }
+      throw new Error("Unexpected command");
+    },
     wait: async (ms: number) => { waits.push(ms); await delay?.(); },
     store, settings: async () => settings,
     notifications: {
@@ -202,7 +211,7 @@ async function fixture(t: TestContext, replies: Reply[], transformTimeline?: Tim
   const latest = () => snapshots.at(-1)?.runs[0];
   const waitFor = (check: (run: FactoryRun) => boolean) => waitUntil(() => snapshots.at(-1)?.runs.find(check));
   const gate = (kind: string) => waitFor(run => run.pendingGate?.kind === kind);
-  return { ...api, waits, engine, settings, path, store, openEngine, snapshots, abort, notices, latest, waitFor, gate };
+  return { ...api, origin, waits, engine, settings, path, store, openEngine, snapshots, abort, notices, latest, waitFor, gate };
 }
 
 test("profile keywords, overrides, deleted profiles and private config", async t => {
@@ -543,7 +552,12 @@ async function connect(provider: ProviderRegistration, pluginTimeline = true) {
 }
 
 test("direct provider handshake, prompt, replay, native approval and dashboard resolution", async t => {
-  const f = await fixture(t, [proceed, proceed, pass, ready, approved, proceed]);
+  const url = "https://github.com/example/demo/pull/7";
+  const sha = "a".repeat(40);
+  const reviewed = verdict("approved", { prUrl: url, reviewUrl: url + "#pullrequestreview-8", commitSha: sha });
+  const f = await fixture(t, [proceed, proceed, pass, ready, reviewed, proceed]);
+  f.origin.repo = "example/demo";
+  f.settings.createIssueByDefault = false;
   const provider = createFactoryProvider(f.engine);
   t.after(() => provider.close());
   provider.remember({ agentId: "parent", workspaceId: "w", cwd: "repo", paseo: f.paseo });
@@ -599,6 +613,9 @@ test("direct provider handshake, prompt, replay, native approval and dashboard r
   });
   const close = await f.gate("close");
   assert.equal(last("session.permission_resolved")?.permissionId, permissionId);
+  const request = last("session.permission")!.request;
+  for (const part of ["github.com/example/demo", "PR #7", sha, "评审 ID 8"]) assert.ok(request.description?.includes(part));
+  assert.deepEqual(close.pendingGate?.mergeTarget, { repo: "example/demo", number: 7, sha, reviewId: "8" });
   assert.ok(f.calls[4].prompt.includes("补充边界情况"));
   await send({ type: "session.permission", sessionId: "restored", permissionId, response: { behavior: "allow" } });
   assert.equal(f.latest()?.pendingGate?.id, close.pendingGate?.id);
@@ -2259,7 +2276,8 @@ test("approved merge evidence is identical on live dispatch and after restart", 
   const sha = "a".repeat(40);
   const reviewed = verdict("approved", { prUrl: url, reviewUrl: url + "#pullrequestreview-8", commitSha: sha });
   const f = await fixture(t, [proceed, proceed, proceed, pass, ready, reviewed, deferred().promise]);
-  const { id: runId } = await f.engine.startRun({ ...input, reviewLocalChecks: true, reviewStageActions: true }, f.paseo);
+  f.origin.repo = "example/demo";
+  const { id: runId } = await f.engine.startRun({ ...input, createIssue: false, reviewLocalChecks: true, reviewStageActions: true }, f.paseo);
   for (const kind of ["release", "close"]) {
     const gate = (await f.gate(kind)).pendingGate!;
     await f.engine.resolveGate({ runId, gateId: gate.id, action: "approve" }, f.paseo);
@@ -2272,6 +2290,8 @@ test("approved merge evidence is identical on live dispatch and after restart", 
   const restarted = f.openEngine();
   await restarted.controlRun({ runId, action: "resume" }, f.paseo);
   assert.deepEqual((await restarted.resolveWorkerContext(agentId, runId))?.approvedMerge, expected);
+  f.origin.repo = "example/other";
+  assert.equal((await restarted.resolveWorkerContext(agentId, runId))?.approvedMerge, undefined);
   await restarted.controlRun({ runId, action: "cancel" }, f.paseo);
 });
 
@@ -2354,4 +2374,42 @@ test("re-sanitize frozen drafts and public additions after reload and require a 
   assert.equal(sent.length, 1);
   assert.doesNotMatch(JSON.stringify(sent), /OLD_ONLY|DRAFT_ONLY|NOTE_ONLY/);
   assert.match(sent[0].join(" "), /Keep this/);
+});
+
+test("closing never promotes an unverified review repository or a changed origin", async t => {
+  for (const scenario of ["foreign", "issue", "push", "changed", "missing"]) {
+    const url = "https://github.com/example/demo/pull/7";
+    const reviewed = verdict("approved", { prUrl: url, reviewUrl: url + "#pullrequestreview-8",
+      commitSha: scenario === "missing" ? undefined : "a".repeat(40) });
+    const f = await fixture(t, [proceed, proceed, proceed, pass, ready, reviewed, deferred().promise]);
+    f.origin.repo = scenario === "foreign" ? "example/current" : "example/demo";
+    if (scenario === "issue") f.origin.issue = "example/current";
+    if (scenario === "push") f.origin.push = "example/current";
+    const { id: runId } = await f.engine.startRun({ ...input, issueNumber: 12, issueTrackerMode: "github",
+      reviewLocalChecks: true, reviewStageActions: true }, f.paseo);
+    const release = await f.gate("release");
+    assert.equal(release.prUrl, null);
+    assert.equal(release.issueUrl, "https://github.com/" + (f.origin.issue || f.origin.repo) + "/issues/12");
+    await f.engine.resolveGate({ runId, gateId: release.pendingGate!.id, action: "approve" }, f.paseo);
+    const gate = (await f.gate("close")).pendingGate!;
+    const approve = () => f.engine.resolveGate({ runId, gateId: gate.id, action: "approve" }, f.paseo);
+    if (scenario === "changed") {
+      assert.equal(gate.mergeTarget?.repo, "example/demo");
+      f.origin.repo = "example/current";
+      await assert.rejects(approve(), /仓库已变化/);
+      assert.equal(f.calls.length, 6);
+      continue;
+    }
+    assert.equal(gate.mergeTarget, undefined);
+    await approve();
+    const { agentId, prompt } = await waitUntil(() => f.calls[6]);
+    assert.match(prompt, /禁止自动合并/);
+    assert.equal(localChecksFor(agentId)?.approvedMerge, undefined);
+    f.origin.repo = "example/demo";
+    await f.engine.close();
+    const restarted = f.openEngine();
+    await restarted.controlRun({ runId, action: "resume" }, f.paseo);
+    assert.equal((await restarted.resolveWorkerContext(agentId, runId))?.approvedMerge, undefined);
+    await restarted.controlRun({ runId, action: "cancel" }, f.paseo);
+  }
 });

@@ -72,34 +72,55 @@ const LOCAL_PATH_PATTERN = /(?:\/(?:Users|Volumes|home)\/[^\s"'`<>)\]]+|[A-Za-z]
 const PRIVATE_IP_PATTERN = /\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})\b/g;
 const ATTRIBUTION_LINE_PATTERN = /^\s*(?:Created by Paseo Software Factory\b.*|Co-Authored-By:\s*.*|Generated (?:by|with)\s+(?:AI|Claude|Codex|Gemini|Antigravity|Paseo)\b.*)$/gim;
 
-const CREDENTIAL_HEADER = /\b_*((?:set-)?cookie|(?:proxy-)?authorization|(?:x-)?(?:api-key|auth-token|access-token|csrf-token|session-token)|private-token|x-amz-security-token)["'`*_~ \t]*[:：][*_~ \t]*/i;
+const CREDENTIAL_HEADER = /\b_*((?:set-)?cookie|(?:proxy-)?authorization|(?:x-)?(?:api-key|auth-token|access-token|csrf-token|session-token)|private-token|x-amz-security-token)["'`*_~ \t]*[:：][ \t]*/i;
 
 function redactHeaders(text: string) {
   const lines = text.replace(/\r\n?/g, "\n")
     .replace(/("[\w-]+")[ \t]*\n[ \t]*:/g, (match, key) => CREDENTIAL_HEADER.test(key + ":") ? key + ":" : match)
     .split("\n");
   const result: string[] = [];
+  const unquote = (line: string) => line.replace(/^\s*(?:>\s*)*/, "").trim();
+  const scheme = /^(?:Basic|Bearer|Token|Digest|Negotiate|Cookie|Set-Cookie)$/i;
   const uncertain = () => { throw new Error("无法确认认证信息边界，已停止建单，请人工核对草稿"); };
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
     const header = CREDENTIAL_HEADER.exec(line);
     if (!header) {
+      if (/\[REDACTED HEADER\]\s*$/.test(line) && /^(?:Basic|Bearer|Token|Digest|Negotiate|Cookie)\b|^(?:`{3,}|~{3,})/i
+        .test(unquote(lines[i + 1] ?? ""))) uncertain();
       result.push(line);
       continue;
     }
-    const prefix = line.slice(0, header.index).replace(/["'`*_~]+$/, "");
+    const before = line.slice(0, header.index);
+    const prefix = before.replace(/["'`*_~]+$/, "");
     result.push(prefix + "[REDACTED HEADER]");
     let value = line.slice(header.index + header[0].length).trim();
-    if (!value && i + 1 < lines.length) {
-      value = lines[++i].replace(/^\s*(?:>\s*)*/, "").trim();
-      if (!value) uncertain();
-    }
-    if (value !== "[REDACTED]" && (/^(?:\{|\[|[|>]|`{3})/.test(value) ||
-        /^"(?:[^"\\]|\\.)*$/.test(value) || /^'(?:[^'\\]|\\.)*$/.test(value) ||
-        CREDENTIAL_HEADER.test(value))) uncertain();
-    if (/^(?:Basic|Bearer|Token|Digest|Negotiate)$/i.test(value)) {
-      if (!lines[i + 1]?.trim()) uncertain();
-      i++;
+    const opening = before.slice(prefix.length).replace(/["']/g, "") + (header[0].match(/^_+/)?.[0] ?? "");
+    const closing = [...opening].reverse().join("");
+    if (closing && value.startsWith(closing)) value = value.slice(closing.length).trim();
+    if (/^[`*_~]+$/.test(value) && !/^(?:`{3,}|~{3,})$/.test(value)) value = "";
+    if (!value) value = unquote(lines[++i] ?? "");
+    for (let continuation = 0; ; continuation++) {
+      if (!value || continuation > 1 || CREDENTIAL_HEADER.test(value)) uncertain();
+      const fence = /^(`{3,}|~{3,})/.exec(value)?.[1];
+      if (fence) {
+        const start = i;
+        while (++i < lines.length) {
+          const end = unquote(lines[i]);
+          if (end.startsWith(fence) && /^(?:`+|~+)$/.test(end)) break;
+        }
+        if (i === lines.length || !lines.slice(start + 1, i).some(item => {
+          const part = unquote(item);
+          return part && !scheme.test(part);
+        })) uncertain();
+        break;
+      }
+      if (value !== "[REDACTED]" && (/^(?:\{|\[|[|>])/.test(value) ||
+          /^"(?:[^"\\]|\\.)*$/.test(value) || /^'(?:[^'\\]|\\.)*$/.test(value))) uncertain();
+      const plain = value.replace(/^[`*_~"']+|[`*_~"']+$/g, "").trim();
+      if (!plain) uncertain();
+      if (!scheme.test(plain)) break;
+      value = unquote(lines[++i] ?? "");
     }
     while (i + 1 < lines.length) {
       const next = lines[i + 1].replace(/^(?:[ \t]*> ?)+/, "");

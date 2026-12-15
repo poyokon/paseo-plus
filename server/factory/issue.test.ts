@@ -211,3 +211,35 @@ test("final issue command refuses ambiguous or unsanitized data without calling 
   }
   assert.equal(sends, 0);
 });
+
+test("Markdown header delimiters and fenced values never reach issue command arguments", async () => {
+  const run = createFactoryRun({
+    id: "markdown", workspaceId: "w", projectName: "app", workspaceName: "demo", cwd: "repo", requirement: "记录故障",
+  }, "now");
+  const target = { ...parseGitRemote("https://github.com/example/demo")!, visibility: "public" as const };
+  const calls: string[][] = [];
+  const send = async (text: string) => {
+    const draft = formatIssueDraft(run, { body: "## Trace\n" + text + "\n\nKeep this paragraph." });
+    await createRemoteIssue("repo", target, draft.title, draft.body, async (_, args) => {
+      calls.push(args);
+      return { stdout: "https://github.com/example/demo/issues/3", stderr: "" };
+    });
+  };
+  for (const header of [
+    "`Authorization:`\nBasic DEMO_ONLY", "Authorization:\n~~~\nBasic DEMO_ONLY\n~~~",
+    "**Authorization:**\n```text\nBasic DEMO_ONLY\n```", "*Authorization:*\nBearer\nDEMO_ONLY",
+    "> __Authorization:__\n> `Basic`\n> DEMO_ONLY", "Authorization: Basic\n~~~\nDEMO_ONLY\n~~~",
+    "`Cookie:`\nCookie\nsid=DEMO_ONLY;\n  second=MORE_DATA",
+  ]) {
+    await send(header);
+    const args = calls.pop()!;
+    assert.doesNotMatch(args.join("\n"), /DEMO_ONLY|MORE_DATA/);
+    assert.match(args[args.indexOf("--body") + 1], /REDACTED HEADER[\s\S]*Keep this paragraph/);
+  }
+  for (const header of ["Authorization:\n~~~\nBasic DEMO_ONLY", "`Authorization:`\n```\nBasic DEMO_ONLY\n~~~",
+    "Authorization: Bearer\n", "Cookie:\nCookie\n", "[REDACTED HEADER]\nBasic DEMO_ONLY",
+    '"Authorization":"unfinished', "Authorization:\n~~~\nBasic\n~~~\nDEMO_ONLY"]) {
+    await assert.rejects(send(header), /停止建单/);
+  }
+  assert.equal(calls.length, 0);
+});

@@ -1,4 +1,6 @@
 import { pendingReviewFor, registerLocalChecks, type LocalChecks, type MergeTarget } from "./local-checks";
+import { workspaceGithubRepo } from "../auto-review/repository";
+import { isDeepStrictEqual } from "node:util";
 import { randomUUID } from "node:crypto";
 import type { PluginNotifications } from "@getpaseo/plugin/server";
 import {
@@ -208,8 +210,7 @@ function reviewRequirement(run: FactoryRun) {
   return messages.join("\n");
 }
 
-function approvedMerge(run: FactoryRun): MergeTarget | undefined {
-  if (run.currentStageId !== "closing" || run.stages.find(s => s.id === "close_gate")?.status !== "passed") return;
+function reviewTarget(run: FactoryRun): MergeTarget | undefined {
   const review = run.stages.find(s => s.id === "review" && s.status === "passed")?.artifacts;
   if (!review || review.prUrl !== run.prUrl || review.reviewUrl !== run.reviewUrl) return;
   const pr = /^https:\/\/github\.com\/([a-zA-Z0-9_-]+\/[a-zA-Z0-9_][\w.-]*)\/pull\/([1-9]\d*)$/.exec(run.prUrl ?? "");
@@ -217,6 +218,8 @@ function approvedMerge(run: FactoryRun): MergeTarget | undefined {
   const sha = review.commitSha;
   if (!pr || !Number.isSafeInteger(Number(pr[2])) || !sha || !/^[a-f0-9]{40}$/.test(sha) ||
       id?.length !== 2 || id[0] !== run.prUrl || !/^[1-9]\d*$/.test(id[1])) return;
+  if (run.issueUrl && run.issueUrl !== "https://github.com/" + pr[1] + "/issues/" + run.issueNumber) return;
+  if (run.issuePlatform && run.issuePlatform !== "github") return;
   return { repo: pr[1], number: Number(pr[2]), sha, reviewId: id[1] };
 }
 
@@ -266,7 +269,7 @@ function promptHistory(run: FactoryRun) {
   return { history: keptHistory.reverse(), feedback: keptFeedback.reverse() };
 }
 
-export function stagePrompt(run: FactoryRun, messageId: string, mode?: string | null) {
+export function stagePrompt(run: FactoryRun, messageId: string, mode?: string | null, approvedMerge?: MergeTarget) {
   const issueClause = run.issueNumber
     ? `关联 Issue #${run.issueNumber}${run.issueUrl ? "（" + run.issueUrl + "）" : ""}。`
     : "";
@@ -284,7 +287,8 @@ export function stagePrompt(run: FactoryRun, messageId: string, mode?: string | 
     rework: "根据上轮问题和打回意见修复，逐项验证。",
     deliver: "复核全部产物、测试结果和残留风险，准备交付报告及 PR 草稿。" + closesClause,
     review: "发布门禁已批准。先核验已有 PR 是否开放及最新 HEAD。已合并或关闭立即停止，返回 blocked 并填写 reviewState 为 merged 或 closed。仅在确认可继续后核实分支和改动范围，按项目规则提交、推送并创建或更新 PR，独立评审并回读结果。禁止合并或清理。" + closesClause,
-    closing: "合并门禁已批准。核对 PR、评审和检查结果及最新提交，执行 PR 合并并回读核验。自动审核仅接受获批的完整 GitHub PR URL 和 --match-head-commit 指定的已审完整 SHA，或同目标且带 sha 的 GitHub MCP 合并请求。" +
+    closing: (approvedMerge ? "合并门禁已批准。核对 PR、评审和检查结果及最新提交，执行 PR 合并并回读核验。自动审核仅接受获批的完整 GitHub PR URL 和 --match-head-commit 指定的已审完整 SHA，或同目标且带 sha 的 GitHub MCP 合并请求。"
+      : "未核实已确认的合并目标。禁止自动合并，请先请求人工核对和授权。") +
       (run.issueNumber ? `合并后核验关联 Issue #${run.issueNumber} 已自动关闭。` : "") +
       "cleanupWorktreeOnClose=" + run.cleanupWorktreeOnClose + "。" +
       (run.cleanupWorktreeOnClose
@@ -298,7 +302,7 @@ export function stagePrompt(run: FactoryRun, messageId: string, mode?: string | 
     acceptanceCriteria: run.acceptanceCriteria, designNotes: run.designNotes,
     ...(id === "review" || id === "closing" ? { deliveryReport: run.deliveryReport } : {}),
     ...(id === "review" ? { prTitle: run.prTitle, prBody: run.prBody } : {}),
-    prUrl: run.prUrl, reviewUrl: run.reviewUrl, approvedMerge: approvedMerge(run), reworkCount: run.reworkCount,
+    prUrl: run.prUrl, reviewUrl: run.reviewUrl, approvedMerge, reworkCount: run.reworkCount,
     stages: run.stages.filter(stage => (stage.findings.length && (stage.id === id || stage.status === "rework")) ||
       (["test", "rework", "deliver", "review", "closing"].includes(id) && stage.finishedAt &&
        ["implement", "rework", "test", "review"].includes(stage.id)))
@@ -531,6 +535,20 @@ export class FactoryOrchestrator {
     return this.overview(workspaceId).runs.find(run => run.providerAgentId === agentId);
   }
 
+  private async verifiedTarget(run: FactoryRun) {
+    const candidate = reviewTarget(run);
+    if (!candidate) return;
+    const repo = await workspaceGithubRepo(run.cwd, AbortSignal.timeout(5000), this.options.execCommand)
+      .catch(() => undefined);
+    return repo === candidate.repo ? candidate : undefined;
+  }
+
+  private async approvedMerge(run: FactoryRun) {
+    if (run.currentStageId !== "closing") return;
+    const target = run.stages.find(s => s.id === "close_gate" && s.status === "passed")?.confirmedMerge;
+    if (target && isDeepStrictEqual(target, await this.verifiedTarget(run))) return { ...target };
+  }
+
   async resolveWorkerContext(agentId: string, runId?: string): Promise<LocalChecks | undefined> {
     await this.ready;
     const run = runId && this.runs.get(runId);
@@ -544,10 +562,11 @@ export class FactoryOrchestrator {
       return !this.closed && latest === run && run.status === "running" && !run.completedAt &&
         run.activeAgentId === agentId && run.roleAgents[run.currentRole]?.agentId === agentId;
     };
+    const approvedMerge = await this.approvedMerge(run);
     if (!current()) return;
     return {
       workspaceId: run.workspaceId, cwd: run.cwd, messageId: stage.clientMessageId, prompt: "",
-      runId: run.id, requirement: reviewRequirement(run)!, approvedMerge: approvedMerge(run), stageId: stage.id, role: run.currentRole,
+      runId: run.id, requirement: reviewRequirement(run)!, approvedMerge, stageId: stage.id, role: run.currentRole,
       cleanupWorktreeOnClose: run.cleanupWorktreeOnClose, current,
     };
   }
@@ -754,6 +773,10 @@ export class FactoryOrchestrator {
     return this.enqueue(input.runId, async () => {
       let run = this.requireRun(input.runId);
       if (run.status !== "waiting_gate" || !input.gateId || run.pendingGate?.id !== input.gateId || run.pendingGate.stageId !== run.currentStageId) throw new Error("门禁已失效");
+      if (run.pendingGate.kind === "close" && input.action === "approve" && run.pendingGate.mergeTarget &&
+          !isDeepStrictEqual(run.pendingGate.mergeTarget, await this.verifiedTarget(run))) {
+        throw new Error("收尾目标或工作区仓库已变化，请人工核对并重新评审");
+      }
       if (run.pendingGate.kind === "issue_confirm" && input.action === "approve") {
         await this.checkStorage();
         const target = await detectIssueTarget(run.cwd, run.issueTrackerMode, this.options.execCommand);
@@ -1046,13 +1069,15 @@ export class FactoryOrchestrator {
           if (current()) await this.commit(bindStageAgent(this.requireRun(id), stage, info, now(), clientMessageId));
         });
         if (!current()) return;
-        const prompt = stagePrompt(this.requireRun(id), clientMessageId, profile.modeId);
+        const approvedMerge = await this.approvedMerge(this.requireRun(id));
+        if (!current()) return;
         const boundRun = this.requireRun(id);
+        const prompt = stagePrompt(boundRun, clientMessageId, profile.modeId, approvedMerge);
         if (canReviewChecks(boundRun)) {
           const supplements = boundRun.history.filter(entry => entry.event === "supplement").length;
           unregister = registerLocalChecks(agentId, {
             workspaceId: run.workspaceId, cwd: run.cwd, messageId: clientMessageId, prompt,
-            requirement: reviewRequirement(boundRun)!, approvedMerge: approvedMerge(boundRun),
+            requirement: reviewRequirement(boundRun)!, approvedMerge,
             ...(boundRun.reviewStageActions && { runId: id, stageId: stage, role, cleanupWorktreeOnClose: run.cleanupWorktreeOnClose }),
             current: () => current() && this.requireRun(id).activeAgentId === agentId &&
               this.requireRun(id).history.filter(entry => entry.event === "supplement").length === supplements,
@@ -1108,6 +1133,10 @@ export class FactoryOrchestrator {
           : undefined;
         if (!current()) return;
         let next = applyStageResult(run, stage, verdict, now(), issue?.confirmation);
+        if (next.pendingGate?.kind === "close") {
+          next.pendingGate.mergeTarget = await this.verifiedTarget(next);
+          if (!current()) return;
+        }
         if (issue?.binding) next = bindRunIssue(next, issue.binding, now());
         if (stage === "deliver" && next.issueNumber !== null) {
           next = { ...next, prBody: ensureClosesClause(next.prBody, next.issueNumber) };

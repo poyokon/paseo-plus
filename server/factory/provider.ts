@@ -7,7 +7,7 @@ import { z } from "zod";
 import {
   FACTORY_GATE_POLICIES, FACTORY_GATE_POLICY_LABELS, FACTORY_PROVIDER_ID, FACTORY_STAGE_META,
   FACTORY_TEMPLATES, FACTORY_TIMELINE_KIND, FACTORY_TIMELINE_VERSION,
-  factoryRunTitle, reviewStopped, canRejectRework, FactoryGatePolicySchema, FactoryTemplateIdSchema,
+  factoryRunTitle, mergeConfirmation, reviewStopped, canRejectRework, FactoryGatePolicySchema, FactoryTemplateIdSchema,
   type FactoryGate, type FactoryRun, type FactoryTemplateId, type FactoryTimelineData,
 } from "../../shared/factory";
 import type { FactoryOrchestrator } from "./orchestrator";
@@ -140,8 +140,9 @@ export function createFactoryProvider(engine: FactoryOrchestrator) {
             ? (run.cleanupWorktreeOnClose ? "批准后清理 Worktree 和分支。" : "批准后保留 Worktree 和分支。") : "";
           emit({ type: "session.permission", sessionId, request: {
             id: gate.id, name: "factory.gate", kind: "other", title: gate.title,
-            description: gate.summary + "\n" + cleanup,
-            input: { runId: run.id, stage: gate.stageId },
+            description: [gate.kind === "close" ? mergeConfirmation(gate.mergeTarget) : "", cleanup, gate.summary]
+              .filter(Boolean).join("\n"),
+            input: { runId: run.id, stage: gate.stageId, ...(gate.mergeTarget && { mergeTarget: gate.mergeTarget }) },
             actions: [
               ...(reviewStopped(gate) ? [{ id: "cancel", label: "终止", behavior: "deny", variant: "secondary" } as const]
                 : [{ id: "approve", label: issue ? "创建 Issue" : gate.kind === "manual_intervention" ? "重试" : "批准",

@@ -1,9 +1,9 @@
 import { execFile } from "node:child_process";
 import { lstat, readFile, realpath } from "node:fs/promises";
-import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import type { MergeTarget } from "../factory/local-checks";
-import { featureBranch, sensitive, type Operation } from "./policy";
+import { featureBranch, readOnlyFileTool, sensitive, type Operation } from "./policy";
 
 const runFile = promisify(execFile);
 
@@ -81,7 +81,18 @@ export async function publicationTarget(operation: Operation, cwd: string, signa
   return { repo, branch, head, defaultRef, base, commits, cachedHead };
 }
 
-export async function verifyApprovedMerge(target: MergeTarget, signal: AbortSignal) {
+export async function workspaceGithubRepo(cwd: string, signal: AbortSignal,
+  run?: (cmd: string, args: string[], cwd: string) => Promise<{ stdout: string }>) {
+  const git = run ? async (...args: string[]) => (await run("git", args, cwd)).stdout.trimEnd()
+    : (await verifiedGit(cwd, signal))?.git;
+  if (!git) return;
+  const fetch = githubRepo(await git("remote", "get-url", "--all", "origin"));
+  const push = githubRepo(await git("remote", "get-url", "--push", "--all", "origin"));
+  return fetch && fetch === push ? fetch : undefined;
+}
+
+export async function verifyApprovedMerge(target: MergeTarget, cwd: string, signal: AbortSignal) {
+  if (await workspaceGithubRepo(cwd, signal) !== target.repo) throw new Error("Workspace repository changed");
   const path = "repos/" + target.repo + "/pulls/" + target.number;
   async function check(suffix: string, query: string, expected: string[]) {
     const { stdout } = await runFile("gh", ["api", "--hostname", "github.com", path + suffix, "--jq", query], {
@@ -94,6 +105,37 @@ export async function verifyApprovedMerge(target: MergeTarget, signal: AbortSign
   await check("", "[.url,.state,.head.sha] | @tsv", ["https://api.github.com/" + path, "open", target.sha]);
 }
 
+function inside(root: string, path: string) {
+  const local = relative(root, path);
+  return !!local && !isAbsolute(local) && local.split(sep)[0] !== "..";
+}
+
+async function relatedReadRoot(root: string, target: string, signal: AbortSignal) {
+  if (sensitive(target, false) || !/\.(?:[cm]?[jt]sx?|py|rs|go|java|vue|css|html|md)$/i.test(target)) return;
+  const repo = await verifiedGit(root, signal);
+  if (!repo) return;
+  const common = await repo.git("rev-parse", "--path-format=absolute", "--git-common-dir");
+  const listed = await repo.git("worktree", "list", "--porcelain", "-z");
+  for (const field of listed.split("\0")) {
+    if (!field.startsWith("worktree ")) continue;
+    const path = field.slice("worktree ".length);
+    if (path === root || !inside(path, target) || await realpath(path) !== path) continue;
+    const linked = await verifiedGit(path, signal);
+    if (linked && await linked.git("rev-parse", "--path-format=absolute", "--git-common-dir") === common) return path;
+  }
+  const parent = dirname(root);
+  if (!inside(parent, target)) return;
+  const sibling = relative(parent, target).split(sep)[0];
+  if (!/^[\w-][\w.-]*$/.test(sibling)) return;
+  const manifest = join(root, "package.json");
+  const info = await lstat(manifest);
+  if (!info.isFile() || info.nlink !== 1 || info.size > 512_000) return;
+  const pkg = JSON.parse(await readFile(manifest, { encoding: "utf8", signal }));
+  const declared = [pkg.dependencies, pkg.devDependencies, pkg.optionalDependencies].some(group =>
+    group && Object.values(group).some(value => value === "file:../" + sibling || value === "link:../" + sibling));
+  if (declared) return join(parent, sibling);
+}
+
 async function toolProof(op: Extract<Operation, { kind: "tool" }>, cwd: string, signal: AbortSignal) {
   if (op.mcp?.server === "github" || !(op.filePath || op.oldPath || op.newPath)) return null;
   const root = await realpath(cwd);
@@ -103,16 +145,30 @@ async function toolProof(op: Extract<Operation, { kind: "tool" }>, cwd: string, 
   for (const key of ["filePath", "oldPath", "newPath"] as const) {
     const path = op[key];
     if (!path) continue;
-    const base = isAbsolute(path) && path.startsWith(root + sep) ? root : cwd;
-    const local = relative(base, resolve(base, path));
-    const parts = local.split(sep);
-    if (!local || isAbsolute(local) || parts[0] === ".." ||
-        parts.some(part => part.toLowerCase() === ".git") || path.split(/[\\/]/).includes("..")) {
+    let target = resolve(root, path);
+    if (isAbsolute(path) && cwd !== root) {
+      if (inside(cwd, path)) target = resolve(root, relative(cwd, path));
+      else if (inside(dirname(cwd), path) && await realpath(dirname(cwd)) === dirname(root)) {
+        target = resolve(dirname(root), relative(dirname(cwd), path));
+      }
+    }
+    let base = root;
+    if (!inside(root, target)) {
+      const read = key === "filePath" && !op.mcp && !op.oldPath && !op.newPath && readOnlyFileTool(op.toolName, op.detailType);
+      const related = read && await relatedReadRoot(root, target, signal);
+      if (!related || !inside(related, target) || await realpath(related) !== related) throw new Error("Unrelated target");
+      const info = await lstat(related);
+      if (!info.isDirectory()) throw new Error("Invalid related root");
+      base = related;
+      entries.push({ base, device: info.dev, inode: info.ino });
+    }
+    const parts = relative(base, target).split(sep);
+    if (parts.some(part => part.toLowerCase() === ".git" || (base !== root && part.startsWith(".")))) {
       throw new Error("Invalid local target");
     }
     const create = key === "newPath" || (key === "filePath" &&
       (op.detailType === "write" || /^(?:write_to_file|write_file)$/.test(op.toolName)));
-    let current = root;
+    let current = base;
     for (const [index, part] of parts.entries()) {
       signal.throwIfAborted();
       current = join(current, part);

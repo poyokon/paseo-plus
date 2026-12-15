@@ -176,7 +176,11 @@ function safeToolData(value: unknown) {
 
 type FileTargets = { filePath?: string; oldPath?: string; newPath?: string };
 
-function fileTargets(data: object, cwd: string): FileTargets | null {
+export function readOnlyFileTool(name: string, detailType?: string) {
+  return /^(?:view_file|read_file|view_file_outline)$/.test(name) && (!detailType || detailType === "read");
+}
+
+function fileTargets(data: object, cwd: string, readOnly: boolean): FileTargets | null {
   const targets: FileTargets = {};
   for (const [key, value] of Object.entries(data)) {
     const name = key.replace(/[_-]/g, "").toLowerCase();
@@ -184,7 +188,8 @@ function fileTargets(data: object, cwd: string): FileTargets | null {
       /^(?:path|filepath|targetfile|targetpath|targetfilepath|absolutepath|relativepath|filename|file)$/.test(name) ? "filePath" : null;
     if (!field) continue;
     if (typeof value !== "string" || !value.trim() || sensitive(value, false)) return null;
-    if (value.split(/[\\/]/).includes("..")) return null;
+    const path = readOnly && field === "filePath" ? value.replace(/^(?:(?:\.|\.\.)\/)+/, "") : value;
+    if (path.split(/[\\/]/).includes("..")) return null;
     const prior = targets[field];
     if (prior && resolve(cwd, prior) !== resolve(cwd, value)) return null;
     targets[field] = value;
@@ -192,9 +197,9 @@ function fileTargets(data: object, cwd: string): FileTargets | null {
   return targets;
 }
 
-function verifiedTargets(args: object, detail: Permission["detail"], cwd: string): FileTargets | null {
-  const input = fileTargets(args, cwd);
-  const described = fileTargets(detail ?? {}, cwd);
+function verifiedTargets(args: object, detail: Permission["detail"], cwd: string, readOnly: boolean): FileTargets | null {
+  const input = fileTargets(args, cwd, readOnly);
+  const described = fileTargets(detail ?? {}, cwd, readOnly);
   if (!input || !described) return null;
   const normalize = (paths: FileTargets) => Object.fromEntries(
     Object.entries(paths).map(([key, value]) => [key, resolve(cwd, value)]),
@@ -231,7 +236,7 @@ function toolOperation(request: Permission, cwd: string): Operation | null {
   const rawArgs = mcpWrapper ? (mcpWrapper.Arguments ?? {}) : (request.input ?? {});
   const detail = request.detail;
   if (!safeToolData(rawArgs) || (detail && !safeToolData(detail))) return null;
-  const paths = verifiedTargets(rawArgs, detail, cwd);
+  const paths = verifiedTargets(rawArgs, detail, cwd, !serverName && readOnlyFileTool(request.name, detail?.type));
   if (!paths) return null;
   if (detail?.type === "unknown" &&
       (detail.output != null || !isDeepStrictEqual(detail.input, rawArgs))) return null;

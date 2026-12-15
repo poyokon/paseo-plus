@@ -527,6 +527,13 @@ export function applyGateDecision(run: FactoryRun, input: FactoryResolveGateInpu
         const review = stage(next, "review");
         if (review.status !== "passed") throw new Error("缺少本轮评审证据：评审尚未通过");
         requireReviewEvidence(review.artifacts, next.prUrl);
+        if (gate.mergeTarget) {
+          const { repo, number, sha, reviewId } = gate.mergeTarget;
+          const url = "https://github.com/" + repo + "/pull/" + number;
+          if (next.prUrl !== url || review.artifacts.prUrl !== url || review.artifacts.commitSha !== sha ||
+              next.reviewUrl !== url + "#pullrequestreview-" + reviewId) throw new Error("收尾目标已变化，请人工核对");
+          record.confirmedMerge = { ...gate.mergeTarget };
+        }
         if (next.reviewUrl !== null && next.reviewUrl !== review.artifacts.reviewUrl) {
           throw new Error("本轮评审证据与收尾记录不一致，请核对评审链接");
         }

@@ -1441,7 +1441,11 @@ async function stageRequest(stageId: LocalChecks["stageId"], request: Permission
   }
 }
 
-test("closing pins both merge transports to the reviewed PR and rechecks live evidence", async () => {
+test("closing pins both merge transports to the reviewed PR and rechecks live evidence", async t => {
+  const cwd = await temp(t);
+  const git = (...args: string[]) => execFileSync("git", args, { cwd });
+  git("init", "-q");
+  git("remote", "add", "origin", "https://github.com/example/demo.git");
   const sha = "a".repeat(40);
   const approvedMerge = { repo: "example/demo", number: 7, sha, reviewId: "8" };
   const url = "https://github.com/example/demo/pull/7";
@@ -1466,17 +1470,22 @@ test("closing pins both merge transports to the reviewed PR and rechecks live ev
       command(cli.replace(sha, other)), command(cli.replace(url, "7 --repo example/other")), command("gh pr merge " + url), command(cli + " --delete-branch"),
       mcp({ owner: "other" }), mcp({ repo: "other" }), mcp({ pullNumber: 8 }), mcp({ sha: other }),
       mcp({ sha: "" }), mcp({ pull_number: 7 }), mcp({ delete_branch: true })]) {
-      assert.deepEqual(await stageRequest("closing", req, { approvedMerge }), [0, 0]);
+      assert.deepEqual(await stageRequest("closing", req, { cwd, approvedMerge }), [0, 0]);
     }
     for (const req of [command(cli), command(cli.replace(url, "7 --repo github.com/example/demo")), mcp()]) {
       await install();
       assert.deepEqual(await stageRequest("closing", req), [0, 0]);
-      assert.deepEqual(await stageRequest("closing", req, { approvedMerge }), [1, 1]);
-      assert.deepEqual(await stageRequest("closing", req, { approvedMerge, during: () => install(other) }), [1, 0]);
-      assert.deepEqual(await stageRequest("closing", req, { approvedMerge }), [0, 0]);
+      assert.deepEqual(await stageRequest("closing", req, { cwd, approvedMerge }), [1, 1]);
+      assert.deepEqual(await stageRequest("closing", req, { cwd, approvedMerge, during: () => install(other) }), [1, 0]);
+      assert.deepEqual(await stageRequest("closing", req, { cwd, approvedMerge }), [0, 0]);
       await install(sha, other);
-      assert.deepEqual(await stageRequest("closing", req, { approvedMerge }), [0, 0]);
+      assert.deepEqual(await stageRequest("closing", req, { cwd, approvedMerge }), [0, 0]);
     }
+    await install();
+    assert.deepEqual(await stageRequest("closing", mcp(), { cwd, approvedMerge, during: async () => {
+      git("remote", "set-url", "origin", "https://github.com/example/current.git");
+    } }), [1, 0]);
+    assert.deepEqual(await stageRequest("closing", command(cli), { cwd, approvedMerge }), [0, 0]);
   } finally {
     await rm(fake, { force: true });
   }
@@ -1551,4 +1560,47 @@ test("implement and rework verify existing ancestors and both rename paths again
       await symlink(outside, join(cwd, "src"));
     } }), [1, 0]);
   }
+});
+
+test("related roots allow verified read-only source files and recheck every ancestor", async t => {
+  const dir = await temp(t);
+  const main = join(dir, "main");
+  const cwd = join(dir, "task");
+  const sdk = join(dir, "sdk");
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: main });
+  await mkdir(main);
+  git("init", "-q");
+  git("-c", "user.name=Tester", "-c", "user.email=test@example.org", "commit", "--allow-empty", "-qm", "init");
+  git("worktree", "add", "-q", "--detach", cwd);
+  await mkdir(join(main, "node_modules", "demo"), { recursive: true });
+  await writeFile(join(main, "node_modules", "demo", "index.d.ts"), "export {}");
+  await mkdir(sdk);
+  await writeFile(join(sdk, "index.d.ts"), "export {}");
+  await writeFile(join(sdk, ".env"), "");
+  await writeFile(join(sdk, "id_rsa"), "");
+  await writeFile(join(sdk, "key.pem"), "");
+  await symlink(join(sdk, "index.d.ts"), join(sdk, "link.ts"));
+  const read = (filePath: string, name = "view_file") => fileRequest(name, {}, { type: "read", filePath });
+  const relative = "../main/node_modules/demo/index.d.ts";
+  assert.deepEqual(await stageRequest("test", read("../sdk/index.d.ts"), { cwd }), [0, 0]);
+  const manifest = join(cwd, "package.json");
+  await writeFile(manifest, JSON.stringify({ devDependencies: { sdk: "file:../sdk" } }));
+  for (const path of [relative, join(cwd, relative), "../sdk/index.d.ts", join(sdk, "index.d.ts")]) {
+    for (const name of ["view_file", "read_file", "view_file_outline"]) {
+      assert.deepEqual(await stageRequest("test", read(path, name), { cwd }), [1, 1], path);
+    }
+    assert.deepEqual(await stageRequest("implement", fileRequest("write_file", {}, { type: "write", filePath: path }), { cwd }), [0, 0]);
+    assert.deepEqual(await stageRequest("rework", fileRequest("rename_file", {},
+      { type: "edit", oldPath: "package.json", newPath: path }), { cwd }), [0, 0]);
+  }
+  for (const name of [".env", "id_rsa", "key.pem", "link.ts", "missing.ts", "link/../index.d.ts"]) {
+    assert.deepEqual(await stageRequest("design", read("../sdk/" + name), { cwd }), [0, 0]);
+  }
+  assert.deepEqual(await stageRequest("test", read("../sdk/index.d.ts"), {
+    cwd, during: () => writeFile(manifest, "{}"),
+  }), [1, 0]);
+  assert.deepEqual(await stageRequest("test", read(relative), { cwd, during: async () => {
+    await rename(join(main, "node_modules", "demo"), join(main, "old"));
+    await symlink(sdk, join(main, "node_modules", "demo"));
+  } }), [1, 0]);
 });

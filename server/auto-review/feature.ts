@@ -282,7 +282,7 @@ export function registerAutoReview(
       const verifyMerge = async () => {
         if (!merge) return;
         if (!isDeepStrictEqual(merge, checks?.approvedMerge)) throw new Error("Merge target changed");
-        await verifyApprovedMerge(merge, signal);
+        await verifyApprovedMerge(merge, agent.cwd, signal);
       };
       const collectProofs = () => Promise.all(segments.map(segment => localProof(segment, agent.cwd, signal)));
       await withAbort(verifyMerge(), signal);

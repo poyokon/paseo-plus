@@ -792,11 +792,24 @@ test("gate choices ignore fenced examples and preserve them around real choices"
 
 test("fenced examples inside list and quote containers stay verbatim around real choices", () => {
   for (const prefix of ["- ", "* ", "1. ", "> ", "> - ", "1. > ", "> > "]) {
-    const example = [prefix + "```text", "选项 A：示例", "选项 B：样本", "> （A: fake; B: example）", "> ```"].join("\n");
+    const example = [prefix + "```text", "选项 A：示例", "选项 B：样本", "> （A: fake; B: example）",
+      prefix.replace(/[-*]|\d\./g, token => " ".repeat(token.length)) + "```"].join("\n");
     assert.deepEqual(extractGateChoices(example).choices, []);
     const parsed = extractGateChoices(example + "\n选项 A：继续\n选项 B：停止\n" + example);
     assert.equal(parsed.lead, example);
     assert.equal(parsed.tail, example);
     assert.deepEqual(parsed.choices.map(choice => choice.detail), ["继续", "停止"]);
+  }
+});
+
+test("fence closing respects the opening container context", () => {
+  for (const [open, inner, close] of [
+    ["```", "> ```", "```"], ["```", "- ```", "```"], ["> ~~~", "> > ~~~", "> ~~~"],
+    ["- ```", "  > ```", "  ```"], ["> 1. ```", "> ```", ">    ```"],
+  ]) {
+    const example = [open + "text", inner, "选项 A：示例", "选项 B：样本", close].join("\n");
+    const result = extractGateChoices(example + "\n选项 A：继续\n选项 B：停止");
+    assert.deepEqual(result.choices.map(c => c.detail), ["继续", "停止"]);
+    assert.equal(result.lead, example);
   }
 });
