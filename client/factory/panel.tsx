@@ -135,7 +135,7 @@ function FactoryStartForm({ theme, layout, workspaceId, settings, tester, blocke
     templateId = settings.defaultTemplateId, gatePolicy = settings.defaultGatePolicy,
     createIssue = settings.createIssueByDefault } = draft;
   const [advanced, setAdvanced] = useState(false);
-  const [reviewStageActions, setReviewStageActions] = useState(false);
+  const [reviewStageActions, setReviewStageActions] = useState(true);
   const start = useRpc(factoryStartRunRpc);
   const { pendingAction, submit } = useFactoryAction();
   const disabled = blocked || Boolean(pendingAction);

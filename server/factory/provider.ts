@@ -28,7 +28,7 @@ const catalog = {
     { id: "local-checks", label: "自动开发 · 授权本地 Git 检查和项目测试（仅 Gemini Auto 自动审核，Plan 需人工授权）" },
     { id: "stage-review", label: "自动开发 · 按阶段审核开发操作（含 Gemini Plan 与复合命令）" },
   ],
-  defaultModel: "standard-delivery", defaultMode: "strict-gates",
+  defaultModel: "standard-delivery", defaultMode: "stage-review",
 };
 const persisted = z.object({ agentId: z.string(), workspaceId: z.string(), runId: z.string().nullable() });
 type Context = { agentId: string; workspaceId: string; cwd: string; paseo: PaseoApi };

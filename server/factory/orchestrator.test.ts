@@ -596,7 +596,7 @@ test("direct provider handshake, prompt, replay, native approval and dashboard r
   await send({ type: "catalog", requestId: "catalog" });
   const catalog = last("catalog")!.catalog;
   assert.equal(catalog.defaultModel, "standard-delivery");
-  assert.equal(catalog.defaultMode, "strict-gates");
+  assert.equal(catalog.defaultMode, "stage-review");
   assert.deepEqual(catalog.models.map(m => m.id), ["standard-delivery", "quick-fix"]);
   assert.deepEqual(catalog.modes.map(m => m.id), ["strict-gates", "step-by-step", "local-checks", "stage-review"]);
   await send(openRequest);
@@ -675,6 +675,21 @@ test("interrupt pauses, explicit retry waits for stage approval, denial sends wo
   assert.equal(f.latest()?.currentStageId, "rework");
   assert.equal(f.latest()?.reworkCount, 1);
   assert.notEqual(last("session.permission")?.request.id, gate.pendingGate!.id);
+});
+
+test("default factory provider session enables stage-review automatically without explicit mode switch", async t => {
+  const f = await fixture(t, [deferred().promise]);
+  f.settings.createIssueByDefault = false;
+  const provider = createFactoryProvider(f.engine);
+  t.after(() => provider.close());
+  provider.remember({ agentId: "parent", workspaceId: "w", cwd: "repo", paseo: f.paseo });
+  const { send } = await connect(provider);
+  await send(openRequest);
+  await send(message("默认按阶段审核启动"));
+  const run = await waitUntil(() => f.latest());
+  assert.equal(run.gatePolicy, "strict-gates");
+  assert.equal(run.reviewLocalChecks, true);
+  assert.equal(run.reviewStageActions, true);
 });
 
 test("cancelled provider open is silent, wrong workspace is refused and unsupported config stays unchanged", async t => {

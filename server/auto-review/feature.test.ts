@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { access, mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readFile, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -1811,4 +1811,47 @@ test("factory stages delegate ordinary compound shell and runner commands to sem
   assert.deepEqual(await stageRequest("implement", command("echo hi > src.ts 2>&1")), [1, 1]);
   assert.deepEqual(await stageRequest("test", command("git status && git commit -m 'msg'")), [0, 0]);
   assert.deepEqual(await stageRequest("review", command("git status && git commit -m 'msg'")), [1, 1]);
+});
+
+test("read-only file tools allow non-sensitive temp build logs and normalize macOS /tmp aliases while blocking writes and symlinks", async t => {
+  const dir = await temp(t);
+  const cwd = join(dir, "workspace");
+  await mkdir(cwd);
+  const logRoot = await mkdtemp(join(tmpdir(), "factory-log-check-"));
+  t.after(() => rm(logRoot, { recursive: true, force: true }));
+  const logFile = join(logRoot, "build.log");
+  await writeFile(logFile, "ok\n");
+  await writeFile(join(logRoot, ".env"), "SECRET=1\n");
+  await writeFile(join(logRoot, "key.pem"), "pem\n");
+  await mkdir(join(logRoot, ".hidden"));
+  await writeFile(join(logRoot, ".hidden", "build.log"), "hidden\n");
+  await symlink(logFile, join(logRoot, "link.log"));
+  const canonicalLog = await realpath(logFile);
+
+  assert.deepEqual(await stageRequest("test", fileRequest("read_file", { Path: logFile }, { type: "read", filePath: canonicalLog }), { cwd }), [1, 1]);
+  if (process.platform === "darwin") {
+    const tmpDir = await mkdtemp("/tmp/factory-darwin-log-");
+    t.after(() => rm(tmpDir, { recursive: true, force: true }));
+    const tmpLog = join(tmpDir, "build.log");
+    await writeFile(tmpLog, "ok\n");
+    const privateTmpLog = "/private" + tmpLog;
+    assert.deepEqual(await stageRequest("test", fileRequest("read_file", { Path: tmpLog }, { type: "read", filePath: privateTmpLog }), { cwd }), [1, 1]);
+    assert.deepEqual(await stageRequest("implement", fileRequest("write_file", { Path: tmpLog }, { type: "write", filePath: privateTmpLog }), { cwd }), [0, 0]);
+  }
+  for (const blocked of [
+    fileRequest("read_file", { Path: join(logRoot, ".env") }, { type: "read", filePath: join(logRoot, ".env") }),
+    fileRequest("read_file", { Path: join(logRoot, "key.pem") }, { type: "read", filePath: join(logRoot, "key.pem") }),
+    fileRequest("read_file", { Path: join(logRoot, ".hidden", "build.log") }, { type: "read", filePath: join(logRoot, ".hidden", "build.log") }),
+    fileRequest("read_file", { Path: join(logRoot, "link.log") }, { type: "read", filePath: join(logRoot, "link.log") }),
+    fileRequest("write_file", { Path: logFile }, { type: "write", filePath: canonicalLog }),
+    fileRequest("edit_file", { Path: logFile }, { type: "edit", filePath: canonicalLog }),
+  ]) {
+    assert.deepEqual(await stageRequest("implement", blocked, { cwd }), [0, 0], JSON.stringify(blocked.input));
+  }
+  assert.deepEqual(await stageRequest("test", fileRequest("read_file", { Path: logFile }, { type: "read", filePath: canonicalLog }), {
+    cwd, during: async () => {
+      await rename(logFile, join(logRoot, "old.log"));
+      await symlink(join(logRoot, "old.log"), logFile);
+    },
+  }), [1, 0]);
 });
