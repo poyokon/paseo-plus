@@ -1,6 +1,6 @@
 import { FACTORY_ROLE_LABELS, type FactoryRun } from "../../shared/factory";
 import {
-  isActiveRun, isRunWorkspaceArchived, needsUserAttention, newestRunsFirst, runTitle, stageTitle,
+  deriveRunStatus, isActiveRun, isRunWorkspaceArchived, needsUserAttention, newestRunsFirst, runTitle, stageTitle,
   type FactoryTone,
 } from "./model";
 
@@ -210,4 +210,23 @@ export function formatOverviewSubtitle(run: FactoryRun): string {
   const title = runTitle(run);
   const names = new Set([run.projectName.trim(), run.workspaceName.trim()]);
   return [...names].filter(name => name && !title.includes(name)).join(" / ");
+}
+
+function attentionPriority(run: FactoryRun): number {
+  const status = deriveRunStatus(run);
+  if (status === "permission" || status === "waiting_gate") return 0;
+  if (status === "failed") return 1;
+  return 2;
+}
+
+export function attentionQueueRuns(runs: readonly FactoryRun[]): FactoryRun[] {
+  return runs
+    .filter(needsUserAttention)
+    .sort((left, right) => attentionPriority(left) - attentionPriority(right) || newestRunsFirst(left, right));
+}
+
+export function activeRunningRuns(runs: readonly FactoryRun[]): FactoryRun[] {
+  return runs
+    .filter(run => !needsUserAttention(run) && isActiveRun(run))
+    .sort(newestRunsFirst);
 }

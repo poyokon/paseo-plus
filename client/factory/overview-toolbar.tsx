@@ -2,6 +2,7 @@ import type { PluginHostProps } from "@getpaseo/plugin/client";
 import { Icon, TextInput } from "@getpaseo/plugin/client/ui";
 import { useState } from "react";
 import { Pressable, Text, View } from "react-native";
+import { IMPERIAL_COPY } from "./model";
 import {
   hasActiveOverviewFilters,
   type OverviewCounts,
@@ -138,9 +139,9 @@ export function FactoryOverviewToolbar({
   const deleteDisabled = readOnly || deleting || selectedCount === 0;
   const metrics: readonly (readonly [OverviewStatusFilter, string, number])[] = [
     ["all", "全部", counts.total],
-    ["attention", "待我处理", counts.attention],
-    ["active", "进行中", counts.active],
-    ["completed", "已完成", counts.completed],
+    ["attention", IMPERIAL_COPY.pending, counts.attention],
+    ["active", IMPERIAL_COPY.running, counts.active],
+    ["completed", IMPERIAL_COPY.done, counts.completed],
     ["canceled", "已终止", counts.canceled],
   ];
 
@@ -205,7 +206,7 @@ export function FactoryOverviewToolbar({
             onPress={() => changeFilter({ project: null })} />
           {counts.projects.map(({ name, count, attention }) => (
             <ToolbarChip key={name} theme={theme} label={name} count={count} attention={attention}
-              accessibilityLabel={`${name} ${count} 条${attention > 0 ? `，${attention} 条待我处理` : ""}`}
+              accessibilityLabel={`${name} ${count} 条${attention > 0 ? `，${attention} 条${IMPERIAL_COPY.pending}` : ""}`}
               selected={filter.project === name} onPress={() => changeFilter({ project: name })} />
           ))}
         </View>

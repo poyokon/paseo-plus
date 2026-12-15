@@ -250,31 +250,142 @@ export function FactoryTag({ theme, label, tone, icon }: {
   );
 }
 
-export function FactoryButton({ theme, label, onPress, icon, variant, disabled, selected }: {
+export function FactoryButton({ theme, label, hint, onPress, icon, variant, disabled, selected, size = "default" }: {
   theme: FactoryTheme;
   label: string;
+  hint?: string;
   onPress(): void;
   icon?: string;
   variant?: "primary" | "danger";
   disabled?: boolean;
   selected?: boolean;
+  size?: "default" | "sm";
 }) {
   const { colors } = theme;
+  const small = size === "sm";
   const color = variant === "primary" ? colors.accentForeground :
     variant === "danger" ? colors.statusDanger : colors.foreground;
+  const hintColor = variant === "primary" ? colors.accentForeground : colors.foregroundMuted;
+  const labelSize = small ? (theme.fontSize?.sm ?? 12) : (theme.fontSize?.base ?? 14);
+  const hintSize = Math.max(10, (theme.fontSize?.sm ?? 12) - 1);
   return (
     <Pressable accessibilityRole="button" accessibilityState={{ disabled, selected }} disabled={disabled}
       onPress={onPress} style={({ pressed }) => ({
-        flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 6,
-        maxWidth: "100%", minHeight: 40, paddingHorizontal: 12, paddingVertical: 8, borderRadius: 8, borderWidth: 1,
+        flexDirection: "row", alignItems: "center", justifyContent: "center", gap: small ? 5 : 6,
+        maxWidth: "100%", minHeight: small ? 32 : 40,
+        paddingHorizontal: small ? 10 : 12, paddingVertical: small ? 5 : 8,
+        borderRadius: 8, borderWidth: 1,
         borderColor: variant === "primary" || selected ? colors.accent :
           variant === "danger" ? colors.statusDanger : colors.border,
         backgroundColor: variant === "primary" ? colors.accent : selected ? colors.surface2 : colors.surface0,
         opacity: disabled ? 0.45 : pressed ? 0.75 : 1,
       })}>
-      {icon && <Icon name={icon} size={15} color={color} />}
-      <Text style={{ color, fontSize: theme.fontSize?.base ?? 14, fontWeight: "600", flexShrink: 1 }}>{label}</Text>
+      {icon && <Icon name={icon} size={small ? 13 : 15} color={color} />}
+      {hint ? (
+        <View style={{ flexShrink: 1, gap: 1 }}>
+          <Text style={{ color, fontSize: labelSize, fontWeight: "600", flexShrink: 1 }}>{label}</Text>
+          <Text style={{ color: hintColor, fontSize: hintSize, opacity: variant === "primary" ? 0.85 : 1, flexShrink: 1 }}>{hint}</Text>
+        </View>
+      ) : (
+        <Text style={{ color, fontSize: labelSize, fontWeight: "600", flexShrink: 1 }}>{label}</Text>
+      )}
     </Pressable>
+  );
+}
+
+export function FactoryGhostButton({ theme, label, onPress, icon, active, disabled, tone }: {
+  theme: FactoryTheme;
+  label: string;
+  onPress(): void;
+  icon?: string;
+  active?: boolean;
+  disabled?: boolean;
+  tone?: FactoryTone;
+}) {
+  const color = tone ? toneColor(theme, tone) : active ? theme.colors.accent : theme.colors.foregroundMuted;
+  const fontSize = theme.fontSize?.sm ?? 12;
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityState={{ disabled, selected: active }}
+      disabled={disabled}
+      onPress={onPress}
+      style={({ pressed }) => ({
+        flexDirection: "row",
+        alignItems: "center",
+        justifyContent: "center",
+        gap: 5,
+        maxWidth: "100%",
+        minHeight: 30,
+        paddingHorizontal: 8,
+        paddingVertical: 4,
+        borderRadius: 6,
+        backgroundColor: pressed ? theme.colors.surface2 : active ? theme.colors.surface0 : "transparent",
+        opacity: disabled ? 0.45 : pressed ? 0.85 : 1,
+      })}
+    >
+      {icon && <Icon name={icon} size={13} color={color} />}
+      <Text style={{ color, fontSize, fontWeight: active ? "600" : "500", flexShrink: 1 }}>{label}</Text>
+    </Pressable>
+  );
+}
+
+export function FactoryFactPill({ theme, label, tone }: {
+  theme: FactoryTheme;
+  label: string;
+  tone?: FactoryTone;
+}) {
+  const color = tone ? toneColor(theme, tone) : theme.colors.foregroundMuted;
+  const borderColor = tone && tone !== "muted" ? color : theme.colors.border;
+  return (
+    <View style={{
+      alignSelf: "flex-start",
+      flexDirection: "row",
+      alignItems: "center",
+      backgroundColor: theme.colors.surface0,
+      borderColor,
+      borderWidth: 1,
+      borderRadius: 6,
+      paddingVertical: 2,
+      paddingHorizontal: 7,
+      maxWidth: "100%",
+    }}>
+      <Text style={{
+        color: tone ? color : theme.colors.foreground,
+        fontSize: theme.fontSize?.sm ?? 12,
+        fontWeight: tone && tone !== "muted" ? "600" : "500",
+        flexShrink: 1,
+      }}>{label}</Text>
+    </View>
+  );
+}
+
+export function FactoryProgressBar({ theme, ratio, tone = "info" }: {
+  theme: FactoryTheme;
+  ratio: number;
+  tone?: FactoryTone;
+}) {
+  const clamped = Number.isFinite(ratio) ? Math.min(1, Math.max(0, ratio)) : 0;
+  const widthPercent = `${Math.round(clamped * 100)}%` as `${number}%`;
+  return (
+    <View style={{
+      width: "100%",
+      height: 6,
+      borderRadius: 3,
+      backgroundColor: theme.colors.surface0,
+      borderColor: theme.colors.border,
+      borderWidth: 1,
+      overflow: "hidden",
+    }}>
+      {clamped > 0 && (
+        <View style={{
+          height: "100%",
+          width: widthPercent,
+          borderRadius: 3,
+          backgroundColor: toneColor(theme, tone),
+        }} />
+      )}
+    </View>
   );
 }
 

@@ -17,7 +17,7 @@ const loader = registerHooks({
 
 const { FactoryRunSchema, FactoryRunStatusSchema } = await import("../../shared/factory");
 const {
-  DEFAULT_OVERVIEW_FILTER, deletableRunIds, filterAndSortOverviewRuns, formatOverviewSubtitle,
+  DEFAULT_OVERVIEW_FILTER, activeRunningRuns, attentionQueueRuns, deletableRunIds, filterAndSortOverviewRuns, formatOverviewSubtitle,
   groupOverviewRuns, hasActiveOverviewFilters, isDeletableRun, summarizeOverviewCounts, toggleSelectedRunId,
 } = await import("./overview-model");
 loader.deregister();
@@ -264,4 +264,46 @@ test("subtitle omits title matches, duplicate metadata and blank names", () => {
   })), "Shared");
   assert.equal(formatOverviewSubtitle(factoryRun("abc123", { projectName: " ", workspaceName: "\t" })), "");
   assert.equal(formatOverviewSubtitle(factoryRun("abc123", { title: "Workspace", factoryName: "Workspace · abc123" })), "");
+});
+
+test("attentionQueueRuns orders permission and gate first, then failed, then paused, breaking ties by recency", () => {
+  const pausedNewest = factoryRun("paused-new", { status: "paused", updatedAt: latest });
+  const failedOlder = factoryRun("failed-old", { status: "failed", updatedAt: start });
+  const failedNewer = factoryRun("failed-new", { status: "failed", updatedAt: recent });
+  const gateOlder = factoryRun("gate-old", { status: "waiting_gate", pendingGate: gate, updatedAt: middle });
+  const permNewer = factoryRun("perm-new", { pendingPermission: permission, updatedAt: recent });
+  const running = factoryRun("running", { updatedAt: latest });
+  const rework = factoryRun("rework", { currentStageId: "rework", updatedAt: latest });
+  const completed = factoryRun("completed", { status: "completed", updatedAt: latest });
+  const canceled = factoryRun("canceled", { status: "canceled", updatedAt: latest });
+
+  const input = Object.freeze([
+    pausedNewest, failedOlder, running, gateOlder, completed, failedNewer, permNewer, rework, canceled,
+  ]);
+  assert.deepEqual(
+    attentionQueueRuns(input).map(run => run.id),
+    ["perm-new", "gate-old", "failed-new", "failed-old", "paused-new"],
+  );
+  assert.deepEqual(input.map(run => run.id), [
+    "paused-new", "failed-old", "running", "gate-old", "completed", "failed-new", "perm-new", "rework", "canceled",
+  ]);
+  assert.deepEqual(attentionQueueRuns([running, completed, canceled]), []);
+});
+
+test("activeRunningRuns returns non-attention active runs sorted newest first without mutating input", () => {
+  const runningOld = factoryRun("run-old", { updatedAt: start });
+  const runningNew = factoryRun("run-new", { updatedAt: latest });
+  const reworkMid = factoryRun("rework-mid", { currentStageId: "rework", updatedAt: recent });
+  const gateRun = factoryRun("gate", { pendingGate: gate, updatedAt: latest });
+  const permRun = factoryRun("perm", { pendingPermission: permission, updatedAt: latest });
+  const pausedRun = factoryRun("paused", { status: "paused", updatedAt: latest });
+  const failedRun = factoryRun("failed", { status: "failed", updatedAt: latest });
+  const completedRun = factoryRun("completed", { status: "completed", updatedAt: latest });
+  const canceledRun = factoryRun("canceled", { status: "canceled", updatedAt: latest });
+
+  const input = Object.freeze([
+    runningOld, gateRun, reworkMid, permRun, pausedRun, runningNew, failedRun, completedRun, canceledRun,
+  ]);
+  assert.deepEqual(activeRunningRuns(input).map(run => run.id), ["run-new", "rework-mid", "run-old"]);
+  assert.deepEqual(activeRunningRuns([gateRun, pausedRun, failedRun, completedRun, canceledRun]), []);
 });

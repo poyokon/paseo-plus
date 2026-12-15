@@ -2,6 +2,7 @@ import type { PluginSurfaceProps, PluginWorkspaceLayout } from "@getpaseo/plugin
 import {
   canRejectRework,
   factoryRunTitle,
+  manualCompleteTarget,
   reviewStopped,
   FACTORY_PANEL_ID, FACTORY_ROLES,
   FACTORY_ROLE_LABELS,
@@ -18,6 +19,7 @@ import {
   type FactoryStageId,
   type FactoryStageStatus,
 } from "../../shared/factory";
+import { extractGateChoices, summarizeDecisionText } from "./format";
 
 export const FLOW_MAIN_STAGES = [
   "intake", "design", "implement", "test", "deliver",
@@ -465,4 +467,307 @@ export function gateDecision(runId: string, gate: FactoryGate, action: FactoryRe
   if (action === "approve" && gate.kind === "issue_confirm" && publicNote.trim()) input.publicNote = publicNote.trim();
   if ((action === "approve" || action === "complete_verified") && gate.allowCleanupToggle) input.cleanupWorktree = cleanup;
   return input;
+}
+
+export type DecisionFact = {
+  label: string;
+  tone?: FactoryTone;
+};
+
+export type DecisionBrief = {
+  headline: string;
+  facts: DecisionFact[];
+  summary: string;
+  detailLines: string[];
+  hasMoreDetails: boolean;
+};
+
+export const IMPERIAL_COPY = {
+  desk: "御批案头",
+  all: "全部卷宗",
+  pending: "待批奏折",
+  running: "督办中",
+  done: "已办结",
+  emptyTitle: "今日奏折已批毕",
+  detailsOpen: "合上卷宗",
+  detailsClosed: "查阅卷宗",
+  note: "加朱批",
+  publicNote: "附公开谕旨",
+  more: "其他处置",
+  prev: "上一折",
+  next: "下一折",
+  filterToggle: "检索与清理",
+  ctaReview: "呈御批",
+  ctaBoard: "看案卷",
+  cancel: "撤案终止",
+  skipStage: "跳过此阶",
+  pause: "暂缓督办",
+  resume: "恢复督办",
+  retryStage: "重办本阶",
+  allow: "准行",
+  deny: "驳回",
+  approveRelease: "准奏 · 呈送外审",
+  approveIssue: "准奏 · 立案建单",
+  approveClose: "准奏 · 合并结案",
+  approveCloseGitea: "准奏 · 核验收尾",
+  approveCloseUnverified: "入案人工核对",
+  approveReworkEscalation: "准奏 · 再议一回",
+  approveStage: "准奏 · 续办",
+  skipIssue: "免立案 · 续办",
+  rejectRework: "发回重议",
+  completeVerified: "核验已合并 · 结案",
+} as const;
+
+function dedupeLines(values: readonly (string | null | undefined)[]): string[] {
+  const seen = new Set<string>();
+  const lines: string[] = [];
+  for (const value of values) {
+    const trimmed = value?.trim();
+    if (trimmed && !seen.has(trimmed)) {
+      seen.add(trimmed);
+      lines.push(trimmed);
+    }
+  }
+  return lines;
+}
+
+function previousStageRecord(run: FactoryRun, stageId: FactoryStageId) {
+  if (stageId === "rework") {
+    return run.stages.find(item => item.id === "review" && item.status === "rework") ??
+      run.stages.find(item => item.id === "test" && item.status === "rework") ??
+      run.stages.find(item => item.id === "test") ?? null;
+  }
+  const index = FLOW_MAIN_STAGES.indexOf(stageId);
+  if (index <= 0) return null;
+  for (let i = index - 1; i >= 0; i--) {
+    const id = FLOW_MAIN_STAGES[i];
+    if (deriveStageStatus(run, id) === "skipped") continue;
+    const record = run.stages.find(item => item.id === id);
+    if (record) return record;
+  }
+  return null;
+}
+
+export function buildDecisionBrief(run: FactoryRun, workspaceArchived = false): DecisionBrief {
+  if (run.pendingPermission) {
+    const perm = run.pendingPermission;
+    const desc = summarizeDecisionText(perm.description);
+    const facts: DecisionFact[] = [{ label: `${FACTORY_ROLE_LABELS[perm.role]}请求授权`, tone: "warning" }];
+    if (perm.name.trim() && perm.name.trim() !== perm.title.trim()) {
+      facts.push({ label: perm.name.trim(), tone: "muted" });
+    }
+    if (workspaceArchived) facts.push({ label: "工作区已归档", tone: "muted" });
+    return {
+      headline: perm.title,
+      facts,
+      summary: desc.brief,
+      detailLines: dedupeLines([perm.name, perm.description]),
+      hasMoreDetails: desc.truncated || Boolean(perm.description?.trim()),
+    };
+  }
+
+  if (run.pendingGate) {
+    const gate = run.pendingGate;
+    const stage = run.stages.find(item => item.id === gate.stageId);
+
+    if (gate.kind === "issue_confirm") {
+      const target = gate.issueTarget;
+      const facts: DecisionFact[] = [];
+      if (target) {
+        facts.push({ label: target.issuePlatform === "github" ? "GitHub" : "Gitea", tone: "info" });
+        facts.push({ label: `${target.host}/${target.slug}`, tone: "muted" });
+        facts.push(
+          target.repoVisibility === "private" ? { label: "私有仓库", tone: "warning" }
+            : target.repoVisibility === "public" ? { label: "公开仓库", tone: "danger" }
+              : { label: "可见性未知", tone: "danger" },
+        );
+      }
+      const autoFailed = gate.summary.startsWith("自动建单失败");
+      if (autoFailed) facts.push({ label: "自动建单失败", tone: "danger" });
+      if (workspaceArchived) facts.push({ label: "工作区已归档", tone: "muted" });
+      const gateSummary = summarizeDecisionText(gate.summary);
+      const summary = autoFailed ? gateSummary.brief : target ? (
+        target.repoVisibility === "public" ? "拟在公开仓库创建关联 Issue，确认后继续推进。"
+          : target.repoVisibility === "private" ? "拟在私有仓库创建关联 Issue，确认后继续推进。"
+            : "目标仓库可见性未知，确认创建关联 Issue 后继续推进。"
+      ) : gateSummary.brief;
+      const detailLines = dedupeLines([target?.body]);
+      return {
+        headline: target ? target.title : gate.title,
+        facts,
+        summary,
+        detailLines,
+        hasMoreDetails: detailLines.length > 0 || gateSummary.truncated,
+      };
+    }
+
+    if (gate.kind === "release") {
+      const changedFiles = new Set<string>();
+      for (const item of run.stages) {
+        if (item.id === "implement" || item.id === "rework" || item.id === "deliver") {
+          for (const file of item.artifacts.changedFiles) {
+            const trimmed = file.trim();
+            if (trimmed) changedFiles.add(trimmed);
+          }
+        }
+      }
+      const facts: DecisionFact[] = [];
+      if (changedFiles.size > 0) facts.push({ label: `改动 ${changedFiles.size} 文件`, tone: "info" });
+      const testStage = run.stages.find(item => item.id === "test");
+      const verifications = testStage?.artifacts.verificationCommands.filter(cmd => cmd.trim()).length ?? 0;
+      const skippedCore = run.skippedCoreStages.length > 0 ||
+        run.stages.some(item => item.status === "skipped" && (item.id === "implement" || item.id === "test"));
+      if (skippedCore) facts.push({ label: "已跳过关键阶段", tone: "warning" });
+      if (testStage?.status === "passed") {
+        facts.push(verifications > 0
+          ? { label: `测试通过 · ${verifications} 条验证`, tone: "success" }
+          : { label: "未附验证命令", tone: "warning" });
+      } else if (testStage && testStage.status !== "skipped" && testStage.status !== "pending") {
+        const [label, tone] = STAGE_STATUS[deriveStageStatus(run, "test")];
+        facts.push(verifications > 0
+          ? { label: `${label} · ${verifications} 条验证`, tone }
+          : { label: "未附验证命令", tone: "warning" });
+      }
+      if (run.issueNumber !== null) facts.push({ label: `Issue #${run.issueNumber}`, tone: "info" });
+      if (workspaceArchived) facts.push({ label: "工作区已归档", tone: "muted" });
+      const gateSummary = summarizeDecisionText(gate.summary);
+      const detailLines = dedupeLines([run.deliveryReport, gate.summary, ...(stage?.findings ?? [])]);
+      return {
+        headline: run.prTitle?.trim() || run.title,
+        facts,
+        summary: gateSummary.brief,
+        detailLines,
+        hasMoreDetails: gateSummary.truncated || Boolean(run.deliveryReport?.trim() || run.prBody?.trim()) ||
+          (stage?.findings.length ?? 0) > 0,
+      };
+    }
+
+    if (gate.kind === "close") {
+      const target = gate.mergeTarget;
+      const verified = Boolean(target?.origin && target.issue !== undefined);
+      const facts: DecisionFact[] = [];
+      if (verified && target) {
+        const platform = target.platform === "gitea" ? "Gitea"
+          : target.platform === "github" ? "GitHub" : factoryPlatformName(run);
+        facts.push({ label: platform, tone: "info" });
+        facts.push({ label: `SHA ${target.sha.slice(0, 8)}`, tone: "muted" });
+        facts.push({ label: `评审 #${target.reviewId}`, tone: "success" });
+        facts.push(target.issue
+          ? { label: `关联 #${target.issue.number}`, tone: "info" }
+          : { label: "无关联 Issue", tone: "muted" });
+      } else {
+        facts.push({ label: "未核实合并目标", tone: "danger" });
+      }
+      if (workspaceArchived) facts.push({ label: "工作区已归档", tone: "muted" });
+      const gateSummary = summarizeDecisionText(gate.summary);
+      const summary = !verified
+        ? "未核实合并目标，仅可进入人工核对，不授权自动合并。"
+        : target?.platform === "gitea"
+          ? "Gitea 仅回读合并状态，合并操作须人工执行。"
+          : gateSummary.brief || "评审已通过并核实合并目标，确认后执行合并与收尾。";
+      const detailLines = dedupeLines([gate.summary]);
+      return {
+        headline: target ? `PR #${target.number} · ${target.repo}` : gate.title,
+        facts,
+        summary,
+        detailLines,
+        hasMoreDetails: gateSummary.truncated || detailLines.length > 0,
+      };
+    }
+
+    if (gate.kind === "rework_escalation") {
+      const facts: DecisionFact[] = [{ label: `返工 ${run.reworkCount} / ${run.maxAutoRework}`, tone: "warning" }];
+      if (workspaceArchived) facts.push({ label: "工作区已归档", tone: "muted" });
+      const gateSummary = summarizeDecisionText(gate.summary);
+      const detailLines = dedupeLines([gate.summary, ...(stage?.findings ?? [])]);
+      return {
+        headline: gate.title,
+        facts,
+        summary: gateSummary.brief,
+        detailLines,
+        hasMoreDetails: gateSummary.truncated || (stage?.findings.length ?? 0) > 0,
+      };
+    }
+
+    if (gate.kind === "stage_approval") {
+      const role = stage?.role ?? run.currentRole;
+      const facts: DecisionFact[] = [{ label: FACTORY_ROLE_LABELS[role], tone: "muted" }];
+      const prev = previousStageRecord(run, gate.stageId);
+      const prevFiles = prev?.artifacts.changedFiles.filter(file => file.trim()).length ?? 0;
+      const prevVerifications = prev?.artifacts.verificationCommands.filter(cmd => cmd.trim()).length ?? 0;
+      if (prevFiles > 0) facts.push({ label: `改动 ${prevFiles} 文件`, tone: "info" });
+      if (prevVerifications > 0) facts.push({ label: `${prevVerifications} 条验证`, tone: "success" });
+      if (run.reworkCount > 0) facts.push({ label: `返工 ${run.reworkCount} / ${run.maxAutoRework}`, tone: "warning" });
+      if (workspaceArchived) facts.push({ label: "工作区已归档", tone: "muted" });
+      const gateSummary = summarizeDecisionText(gate.summary);
+      const detailLines = dedupeLines([gate.summary, ...(stage?.findings ?? [])]);
+      return {
+        headline: `准予进入${stageTitle(run, gate.stageId)}`,
+        facts,
+        summary: gateSummary.brief,
+        detailLines,
+        hasMoreDetails: gateSummary.truncated || (stage?.findings.length ?? 0) > 0,
+      };
+    }
+
+    const parsed = extractGateChoices(gate.summary);
+    const target = manualCompleteTarget(run);
+    const facts: DecisionFact[] = [{ label: stageTitle(run, gate.stageId), tone: "muted" }];
+    if (reviewStopped(gate)) facts.push({ label: "PR 已关闭或合并", tone: "danger" });
+    if ((stage?.attempt ?? 0) > 1) facts.push({ label: `第 ${stage!.attempt} 次`, tone: "warning" });
+    if (workspaceArchived) facts.push({ label: "工作区已归档", tone: "muted" });
+    if (target) {
+      facts.push({ label: `PR #${target.number}`, tone: "info" });
+      facts.push({ label: `SHA ${target.sha.slice(0, 8)}`, tone: "muted" });
+    }
+    const leadSummary = summarizeDecisionText(parsed.lead || gate.summary);
+    const detailLines = dedupeLines([gate.summary, ...(stage?.findings ?? [])]);
+    return {
+      headline: gate.title,
+      facts,
+      summary: leadSummary.brief,
+      detailLines,
+      hasMoreDetails: leadSummary.truncated || parsed.choices.length > 0 ||
+        Boolean(parsed.tail.trim()) || (stage?.findings.length ?? 0) > 0,
+    };
+  }
+
+  const stage = run.stages.find(item => item.id === run.currentStageId);
+  const target = manualCompleteTarget(run);
+  const headline = run.status === "paused"
+    ? `差事已暂缓 · ${stageTitle(run, run.currentStageId)}`
+    : run.status === "failed"
+      ? `${stageTitle(run, run.currentStageId)}受阻失败`
+      : runTitle(run);
+  const facts: DecisionFact[] = [{ label: FACTORY_ROLE_LABELS[run.currentRole], tone: "muted" }];
+  if (workspaceArchived) facts.push({ label: "工作区已归档", tone: "muted" });
+  if (target) facts.push({ label: `PR #${target.number}`, tone: "info" });
+  const rawSummary = stage?.error || stage?.summary || run.history.at(-1)?.detail || "";
+  const summarized = summarizeDecisionText(rawSummary);
+  const detailLines = dedupeLines([stage?.error, stage?.summary, ...(stage?.findings ?? [])]);
+  return {
+    headline,
+    facts,
+    summary: summarized.brief,
+    detailLines,
+    hasMoreDetails: summarized.truncated || (stage?.findings.length ?? 0) > 0 || detailLines.length > 1,
+  };
+}
+
+export function runProgressFraction(run: FactoryRun): { completed: number; total: number; ratio: number } {
+  const workStages = FLOW_MAIN_STAGES.filter(id => !FACTORY_STAGE_META[id].isTerminal);
+  const activeStages = workStages.filter(id => deriveStageStatus(run, id) !== "skipped");
+  const total = Math.max(1, activeStages.length);
+  if (run.status === "completed") {
+    return { completed: total, total, ratio: 1 };
+  }
+  const passed = activeStages.filter(id => deriveStageStatus(run, id) === "passed").length;
+  let completed = passed;
+  if (completed === 0 && run.stages.length === 0) {
+    const currentId = run.currentStageId === "rework" ? "test" : run.currentStageId;
+    const index = activeStages.indexOf(currentId as typeof activeStages[number]);
+    if (index > 0) completed = index;
+  }
+  const bounded = Math.min(total, Math.max(0, completed));
+  return { completed: bounded, total, ratio: bounded / total };
 }

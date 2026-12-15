@@ -315,3 +315,131 @@ export function parseInlineSegments(text: string): InlineSegment[] {
   if (lastIndex < text.length) pushText(text.slice(lastIndex));
   return segments;
 }
+
+export type DecisionTextSummary = {
+  brief: string;
+  truncated: boolean;
+};
+
+function stripInlineMarkdown(line: string): string {
+  return line
+    .replace(/`([^`\n]+)`/g, "$1")
+    .replace(/\*\*([^*\n]+)\*\*/g, "$1")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function joinCleanSegments(segments: readonly string[]): string {
+  let result = "";
+  for (const segment of segments) {
+    if (!segment) continue;
+    if (!result) {
+      result = segment;
+    } else if (/[。！？；：]$/.test(result)) {
+      result += segment;
+    } else {
+      result += " " + segment;
+    }
+  }
+  return result;
+}
+
+function splitDecisionSentences(text: string): string[] {
+  const sentences: string[] = [];
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (OPEN_BRACKETS.has(ch)) depth++;
+    else if (CLOSE_BRACKETS.has(ch) && depth > 0) depth--;
+    else if (depth === 0) {
+      const isCjkEnd = ch === "。" || ch === "！" || ch === "？";
+      const isAsciiEnd = (ch === "." || ch === "!" || ch === "?") &&
+        (i + 1 === text.length || /\s/.test(text[i + 1]));
+      if (isCjkEnd || isAsciiEnd) {
+        const piece = text.slice(start, i + 1).trim();
+        if (piece) sentences.push(piece);
+        start = i + 1;
+      }
+    }
+  }
+  const rest = text.slice(start).trim();
+  if (rest) sentences.push(rest);
+  return sentences;
+}
+
+export function summarizeDecisionText(text: string | null | undefined, maxChars = 140): DecisionTextSummary {
+  if (!text) return { brief: "", truncated: false };
+  const normalized = text.replace(/\r\n?/g, "\n").trim();
+  if (!normalized) return { brief: "", truncated: false };
+
+  const lines = normalized.split("\n");
+  let fence: MarkdownFence | undefined;
+  let hadCodeBlock = false;
+  let hadBullets = false;
+  let paragraphCount = 0;
+  let inParagraph = false;
+  const proseSegments: string[] = [];
+  const codeFallback: string[] = [];
+
+  for (const rawLine of lines) {
+    if (fence) {
+      if (closesFence(rawLine, fence)) {
+        fence = undefined;
+      } else {
+        const codeText = rawLine.trim();
+        if (codeText) codeFallback.push(codeText);
+      }
+      continue;
+    }
+
+    const opened = openingFence(rawLine);
+    if (opened) {
+      fence = opened;
+      hadCodeBlock = true;
+      inParagraph = false;
+      continue;
+    }
+
+    const trimmed = rawLine.trim();
+    if (!trimmed) {
+      inParagraph = false;
+      continue;
+    }
+
+    if (!inParagraph) {
+      paragraphCount++;
+      inParagraph = true;
+    }
+
+    let cleaned = trimmed.replace(/^(?:>\s*)+/, "");
+    cleaned = cleaned.replace(/^#{1,6}\s+/, "");
+    const bulletMatch = /^(?:[-*•]|\d+[.)])\s+(.*)$/.exec(cleaned);
+    if (bulletMatch) {
+      hadBullets = true;
+      cleaned = bulletMatch[1];
+    }
+    cleaned = stripInlineMarkdown(cleaned);
+    if (cleaned) proseSegments.push(cleaned);
+  }
+
+  const collapsed = joinCleanSegments(proseSegments.length > 0 ? proseSegments : codeFallback);
+  if (!collapsed) return { brief: "", truncated: hadCodeBlock };
+
+  let truncated = hadCodeBlock || hadBullets || paragraphCount > 1;
+  const sentences = splitDecisionSentences(collapsed);
+  let brief = collapsed;
+  if (sentences.length > 2) {
+    brief = joinCleanSegments(sentences.slice(0, 2));
+    truncated = true;
+  }
+
+  const limit = Math.max(1, Math.floor(maxChars));
+  if (brief.length > limit) {
+    const cut = limit <= 1 ? "" : brief.slice(0, limit - 1).replace(/[\uD800-\uDBFF]$/, "").trimEnd();
+    brief = cut + "…";
+    truncated = true;
+  }
+
+  return { brief, truncated };
+}

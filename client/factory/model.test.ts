@@ -16,7 +16,7 @@ const loader = registerHooks({
 
 const { FACTORY_SCREEN_ID, FACTORY_STAGE_IDS, FACTORY_STAGE_META, FactoryRunSchema, FactorySettingsSchema, canRejectRework, manualCompleteTarget } = await import("../../shared/factory");
 const {
-  showStartedFactory, FLOW_MAIN_STAGES, buildFlowView, buildRosterCards, formatElapsed, pickWorkspaceRun, summarizeWorkspaceBadge,
+  showStartedFactory, FLOW_MAIN_STAGES, IMPERIAL_COPY, buildDecisionBrief, buildFlowView, buildRosterCards, formatElapsed, pickWorkspaceRun, runProgressFraction, summarizeWorkspaceBadge,
   navigateFactoryAgent, permissionDisabled, localCheckHint, buildFlowGrid, deriveRunStatus, deriveStageStatus, needsUserAttention, runStatusPresentation, factoryPlatformName, gateDecision, stageTitle, safeFactoryUrl, runTitle,
   isWorkspaceArchived, isRunWorkspaceArchived, partitionProjectRuns, gateActionKinds, controlActionKinds, historyEventLabel,
 } = await import("./model");
@@ -25,7 +25,7 @@ const {
   createSettingsQueue, patchFactorySettings,
 } = await import("./store");
 const {
-  extractGateChoices, formatGateChoiceNote, parseFormattedBlocks, parseInlineSegments,
+  extractGateChoices, formatGateChoiceNote, parseFormattedBlocks, parseInlineSegments, summarizeDecisionText,
 } = await import("./format");
 loader.deregister();
 
@@ -894,4 +894,281 @@ test("manualCompleteTarget, gateActionKinds and controlActionKinds expose manual
 
   assert.equal(historyEventLabel("manual_complete"), "人工核验完成");
   assert.equal(gateDecision("r", closeGate, "complete_verified", " ok ", "", false).cleanupWorktree, false);
+});
+
+test("summarizeDecisionText strips markdown structures, preserves crisp sentences and caps length", () => {
+  assert.deepEqual(summarizeDecisionText(null), { brief: "", truncated: false });
+  assert.deepEqual(summarizeDecisionText("   \n\t  "), { brief: "", truncated: false });
+  assert.deepEqual(summarizeDecisionText("  交付验收通过，可呈送评审。 "), {
+    brief: "交付验收通过，可呈送评审。",
+    truncated: false,
+  });
+
+  const threeSentences = summarizeDecisionText("第一句完成检查。第二句测试通过。第三句补充日志。");
+  assert.deepEqual(threeSentences, { brief: "第一句完成检查。第二句测试通过。", truncated: true });
+
+  const withMarkdown = summarizeDecisionText([
+    "## 交付摘要",
+    "- 修改 `client/factory/model.ts` 并补充 **单测**。",
+    "1. 运行 npm test 全部通过。",
+    "```ts",
+    "const hidden = 1;",
+    "```",
+  ].join("\n"));
+  assert.equal(withMarkdown.truncated, true);
+  assert.ok(!withMarkdown.brief.includes("##"));
+  assert.ok(!withMarkdown.brief.includes("hidden"));
+  assert.match(withMarkdown.brief, /client\/factory\/model\.ts/);
+  assert.match(withMarkdown.brief, /单测/);
+
+  const multiParagraph = summarizeDecisionText("第一段结论。\n\n第二段说明。");
+  assert.equal(multiParagraph.brief, "第一段结论。第二段说明。");
+  assert.equal(multiParagraph.truncated, true);
+
+  const codeOnly = summarizeDecisionText("```sh\nnpm run check\n```");
+  assert.equal(codeOnly.brief, "npm run check");
+  assert.equal(codeOnly.truncated, true);
+
+  const long = summarizeDecisionText("甲".repeat(200), 20);
+  assert.equal(long.truncated, true);
+  assert.equal(long.brief.length, 20);
+  assert.ok(long.brief.endsWith("…"));
+
+  const withDottedPath = summarizeDecisionText("Updated client/factory/model.ts for v1.2 release. All tests pass.");
+  assert.equal(withDottedPath.brief, "Updated client/factory/model.ts for v1.2 release. All tests pass.");
+  assert.equal(withDottedPath.truncated, false);
+});
+
+test("buildDecisionBrief summarizes permissions, all gate kinds, paused and failed runs", () => {
+  const sha = "a1b2c3d4" + "0".repeat(32);
+  const ghPrUrl = "https://github.com/org/repo/pull/28";
+  const ghReviewUrl = ghPrUrl + "#pullrequestreview-77";
+
+  const permRun = factoryRun({
+    pendingPermission: {
+      permissionId: "p1", agentId: "a1", role: "tester", name: "shell",
+      title: "运行本地测试", description: "执行 `npm test` 验证改动。",
+    },
+  });
+  const permBrief = buildDecisionBrief(permRun);
+  assert.equal(permBrief.headline, "运行本地测试");
+  assert.deepEqual(permBrief.facts, [
+    { label: "测试请求授权", tone: "warning" },
+    { label: "shell", tone: "muted" },
+  ]);
+  assert.equal(permBrief.summary, "执行 npm test 验证改动。");
+  assert.equal(permBrief.hasMoreDetails, true);
+  assert.deepEqual(permBrief.detailLines, ["shell", "执行 `npm test` 验证改动。"]);
+
+  const sameNamePerm = buildDecisionBrief(factoryRun({
+    pendingPermission: {
+      permissionId: "p2", agentId: "a1", role: "developer", name: "edit", title: "edit", description: null,
+    },
+  }));
+  assert.deepEqual(sameNamePerm.facts, [{ label: "开发请求授权", tone: "warning" }]);
+  assert.equal(sameNamePerm.summary, "");
+  assert.equal(sameNamePerm.hasMoreDetails, false);
+
+  const issueGate: FactoryGate = {
+    id: "g-issue", kind: "issue_confirm", stageId: "intake", nextStageId: "design",
+    title: "立项建单确认", summary: "自动建单失败：缺少权限", createdAt: updatedAt, allowCleanupToggle: false,
+    issueTarget: {
+      issuePlatform: "github", host: "github.com", slug: "org/repo",
+      repoVisibility: "public", title: "feat: 决策案头", body: "## 需求\n优化界面",
+    },
+  };
+  const issueBrief = buildDecisionBrief(factoryRun({ status: "waiting_gate", pendingGate: issueGate }));
+  assert.equal(issueBrief.headline, "feat: 决策案头");
+  assert.deepEqual(issueBrief.facts, [
+    { label: "GitHub", tone: "info" },
+    { label: "github.com/org/repo", tone: "muted" },
+    { label: "公开仓库", tone: "danger" },
+    { label: "自动建单失败", tone: "danger" },
+  ]);
+  assert.equal(issueBrief.summary, "自动建单失败：缺少权限");
+  assert.deepEqual(issueBrief.detailLines, ["## 需求\n优化界面"]);
+  assert.equal(issueBrief.hasMoreDetails, true);
+
+  const privateIssue = buildDecisionBrief(factoryRun({
+    status: "waiting_gate",
+    pendingGate: {
+      ...issueGate,
+      summary: "等待确认",
+      issueTarget: { ...issueGate.issueTarget!, issuePlatform: "gitea", repoVisibility: "private" },
+    },
+  }));
+  assert.deepEqual(privateIssue.facts[2], { label: "私有仓库", tone: "warning" });
+  assert.match(privateIssue.summary, /私有仓库/);
+
+  const releaseRun = factoryRun({
+    status: "waiting_gate", currentStageId: "release_gate",
+    prTitle: "feat(factory): decision-first desk", issueNumber: 42,
+    pendingGate: { ...gate, summary: "实现与测试已就绪。" },
+  });
+  releaseRun.stages.find(s => s.id === "implement")!.artifacts.changedFiles = ["a.ts", "b.ts"];
+  releaseRun.stages.find(s => s.id === "deliver")!.artifacts.changedFiles = ["b.ts", "c.ts"];
+  const testStage = releaseRun.stages.find(s => s.id === "test")!;
+  testStage.status = "passed";
+  testStage.artifacts.verificationCommands = ["npm run typecheck", "npm test"];
+  const releaseBrief = buildDecisionBrief(releaseRun);
+  assert.equal(releaseBrief.headline, "feat(factory): decision-first desk");
+  assert.deepEqual(releaseBrief.facts, [
+    { label: "改动 3 文件", tone: "info" },
+    { label: "测试通过 · 2 条验证", tone: "success" },
+    { label: "Issue #42", tone: "info" },
+  ]);
+  assert.equal(releaseBrief.summary, "实现与测试已就绪。");
+
+  const releaseWarnRun = factoryRun({
+    status: "waiting_gate", currentStageId: "release_gate",
+    skippedCoreStages: ["test"],
+    pendingGate: { ...gate, summary: "已跳过测试。" },
+  });
+  releaseWarnRun.stages.find(s => s.id === "test")!.status = "passed";
+  const releaseWarnBrief = buildDecisionBrief(releaseWarnRun);
+  assert.ok(releaseWarnBrief.facts.some(f => f.label === "已跳过关键阶段" && f.tone === "warning"));
+  assert.ok(releaseWarnBrief.facts.some(f => f.label === "未附验证命令" && f.tone === "warning"));
+
+  const closeGate: FactoryGate = {
+    id: "g-close", kind: "close", stageId: "close_gate", nextStageId: "closing",
+    title: "合并与收尾", summary: "评审通过", createdAt: updatedAt, allowCleanupToggle: true,
+    mergeTarget: {
+      platform: "github", origin: "https://github.com", repo: "org/repo",
+      number: 28, sha, reviewId: "77",
+      issue: { platform: "github", repo: "org/repo", number: 42, url: "https://github.com/org/repo/issues/42" },
+    },
+  };
+  const closeBrief = buildDecisionBrief(factoryRun({ status: "waiting_gate", currentStageId: "close_gate", pendingGate: closeGate }));
+  assert.equal(closeBrief.headline, "PR #28 · org/repo");
+  assert.deepEqual(closeBrief.facts, [
+    { label: "GitHub", tone: "info" },
+    { label: "SHA a1b2c3d4", tone: "muted" },
+    { label: "评审 #77", tone: "success" },
+    { label: "关联 #42", tone: "info" },
+  ]);
+
+  const giteaClose = buildDecisionBrief(factoryRun({
+    status: "waiting_gate", currentStageId: "close_gate",
+    pendingGate: { ...closeGate, mergeTarget: { ...closeGate.mergeTarget!, platform: "gitea", issue: null } },
+  }));
+  assert.ok(giteaClose.facts.some(f => f.label === "无关联 Issue"));
+  assert.match(giteaClose.summary, /Gitea 仅回读合并状态/);
+
+  const unverifiedClose = buildDecisionBrief(factoryRun({
+    status: "waiting_gate", currentStageId: "close_gate",
+    pendingGate: { ...closeGate, mergeTarget: undefined },
+  }));
+  assert.deepEqual(unverifiedClose.facts, [{ label: "未核实合并目标", tone: "danger" }]);
+  assert.match(unverifiedClose.summary, /未核实合并目标/);
+
+  const reworkGate: FactoryGate = {
+    id: "g-rework", kind: "rework_escalation", stageId: "test", nextStageId: "rework",
+    title: "返工次数超限，确认继续一次", summary: "测试连续失败", createdAt: updatedAt, allowCleanupToggle: false,
+  };
+  const reworkBrief = buildDecisionBrief(factoryRun({
+    status: "waiting_gate", reworkCount: 3, maxAutoRework: 3, pendingGate: reworkGate,
+  }));
+  assert.equal(reworkBrief.headline, "返工次数超限，确认继续一次");
+  assert.deepEqual(reworkBrief.facts, [{ label: "返工 3 / 3", tone: "warning" }]);
+
+  const stageApprovalRun = factoryRun({
+    status: "waiting_gate", currentStageId: "deliver", currentRole: "supervisor", reworkCount: 1,
+    pendingGate: {
+      id: "g-stage", kind: "stage_approval", stageId: "deliver", nextStageId: "deliver",
+      title: "确认进入内部交付", summary: "验收完成", createdAt: updatedAt, allowCleanupToggle: false,
+    },
+  });
+  stageApprovalRun.stages.find(s => s.id === "test")!.status = "passed";
+  stageApprovalRun.stages.find(s => s.id === "test")!.artifacts.changedFiles = ["x.ts"];
+  stageApprovalRun.stages.find(s => s.id === "test")!.artifacts.verificationCommands = ["npm test"];
+  const stageBrief = buildDecisionBrief(stageApprovalRun);
+  assert.equal(stageBrief.headline, "准予进入内部交付");
+  assert.deepEqual(stageBrief.facts, [
+    { label: "主管", tone: "muted" },
+    { label: "改动 1 文件", tone: "info" },
+    { label: "1 条验证", tone: "success" },
+    { label: "返工 1 / 3", tone: "warning" },
+  ]);
+
+  const manualRun = factoryRun({
+    status: "waiting_gate", currentStageId: "closing", prUrl: ghPrUrl, reviewUrl: ghReviewUrl,
+    pendingGate: {
+      id: "g-manual", kind: "manual_intervention", stageId: "closing", nextStageId: "closing",
+      title: "阶段失败，请人工处理", summary: "合并受阻（选项 A：重试；选项 B：终止）。",
+      createdAt: updatedAt, allowCleanupToggle: false, reviewState: "merged",
+    },
+  });
+  manualRun.stages.find(s => s.id === "review")!.status = "passed";
+  manualRun.stages.find(s => s.id === "review")!.artifacts = {
+    changedFiles: [], verificationCommands: [], commitSha: sha, prUrl: ghPrUrl, reviewUrl: ghReviewUrl,
+  };
+  manualRun.stages.find(s => s.id === "close_gate")!.status = "passed";
+  manualRun.stages.find(s => s.id === "closing")!.attempt = 2;
+  const manualBrief = buildDecisionBrief(manualRun, true);
+  assert.equal(manualBrief.headline, "阶段失败，请人工处理");
+  assert.deepEqual(manualBrief.facts, [
+    { label: "执行合并清理", tone: "muted" },
+    { label: "PR 已关闭或合并", tone: "danger" },
+    { label: "第 2 次", tone: "warning" },
+    { label: "工作区已归档", tone: "muted" },
+    { label: "PR #28", tone: "info" },
+    { label: "SHA a1b2c3d4", tone: "muted" },
+  ]);
+  assert.equal(manualBrief.summary, "合并受阻。");
+  assert.equal(manualBrief.hasMoreDetails, true);
+
+  const pausedRun = factoryRun({ status: "paused", currentStageId: "implement", currentRole: "developer" });
+  pausedRun.stages.find(s => s.id === "implement")!.summary = "等待上游接口确认";
+  const pausedBrief = buildDecisionBrief(pausedRun, true);
+  assert.equal(pausedBrief.headline, "差事已暂缓 · 研发实现");
+  assert.deepEqual(pausedBrief.facts, [
+    { label: "开发", tone: "muted" },
+    { label: "工作区已归档", tone: "muted" },
+  ]);
+  assert.equal(pausedBrief.summary, "等待上游接口确认");
+
+  const failedRun = factoryRun({
+    status: "failed", currentStageId: "closing", currentRole: "supervisor",
+    prUrl: ghPrUrl, reviewUrl: ghReviewUrl,
+  });
+  failedRun.stages.find(s => s.id === "review")!.status = "passed";
+  failedRun.stages.find(s => s.id === "review")!.artifacts = {
+    changedFiles: [], verificationCommands: [], commitSha: sha, prUrl: ghPrUrl, reviewUrl: ghReviewUrl,
+  };
+  failedRun.stages.find(s => s.id === "close_gate")!.status = "passed";
+  failedRun.stages.find(s => s.id === "closing")!.error = "远端分支保护拒绝推送";
+  const failedBrief = buildDecisionBrief(failedRun);
+  assert.equal(failedBrief.headline, "执行合并清理受阻失败");
+  assert.deepEqual(failedBrief.facts, [
+    { label: "主管", tone: "muted" },
+    { label: "PR #28", tone: "info" },
+  ]);
+  assert.equal(failedBrief.summary, "远端分支保护拒绝推送");
+});
+
+test("runProgressFraction tracks completed, skipped and current stages cleanly and IMPERIAL_COPY is populated", () => {
+  const fresh = factoryRun();
+  assert.deepEqual(runProgressFraction(fresh), { completed: 0, total: 9, ratio: 0 });
+
+  const quickFix = factoryRun({ skipDesign: true, currentStageId: "implement" });
+  quickFix.stages.find(s => s.id === "intake")!.status = "passed";
+  assert.deepEqual(runProgressFraction(quickFix), { completed: 1, total: 8, ratio: 1 / 8 });
+
+  const inRework = factoryRun({ currentStageId: "rework", reworkCount: 1 });
+  for (const id of ["intake", "design", "implement"] as const) {
+    inRework.stages.find(s => s.id === id)!.status = "passed";
+  }
+  inRework.stages.find(s => s.id === "test")!.status = "rework";
+  assert.deepEqual(runProgressFraction(inRework), { completed: 3, total: 9, ratio: 3 / 9 });
+
+  const done = factoryRun({ status: "completed", currentStageId: "completed", skipDesign: true, stages: [] });
+  assert.deepEqual(runProgressFraction(done), { completed: 8, total: 8, ratio: 1 });
+
+  const sparseMid = factoryRun({ currentStageId: "deliver", stages: [] });
+  assert.deepEqual(runProgressFraction(sparseMid), { completed: 4, total: 9, ratio: 4 / 9 });
+
+  assert.equal(IMPERIAL_COPY.desk, "御批案头");
+  assert.equal(IMPERIAL_COPY.approveClose, "准奏 · 合并结案");
+  assert.equal(IMPERIAL_COPY.completeVerified, "核验已合并 · 结案");
+  assert.ok(Object.values(IMPERIAL_COPY).every(value => value.trim().length > 0));
 });
