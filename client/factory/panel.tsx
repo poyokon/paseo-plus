@@ -9,10 +9,11 @@ import {
   FACTORY_LOCAL_CHECKS, FACTORY_GATE_POLICIES, FACTORY_GATE_POLICY_LABELS, FACTORY_ROLE_LABELS, FACTORY_STAGE_META,
   FACTORY_TEMPLATES, FactorySettingsSchema, canResumeGateWorker, factoryControlRunRpc, factoryResolveGateRpc,
   factoryRespondPermissionRpc, factorySettings, factoryStartRunRpc, isTimeoutGate, manualCompleteTarget,
-  mergeConfirmation, type FactoryControlRunInput,
+  mergeConfirmation, type FactoryAdvisoryAction, type FactoryControlRunInput,
   type FactoryOverviewSnapshot, type FactoryResolveGateInput, type FactoryRun, type FactoryProfileInfo,
   type FactorySettings, type FactoryStageId,
 } from "../../shared/factory";
+import { FactoryAdvisorCard } from "./advisor-card";
 import { FactoryFlowchart } from "./flowchart";
 import { extractGateChoices, formatGateChoiceNote, summarizeDecisionText, type GateChoice } from "./format";
 import {
@@ -242,6 +243,22 @@ export function FactoryPermissionCard({
     </View>}
     {brief.summary ? <FactoryText theme={theme} lines={2}>{brief.summary}</FactoryText> : null}
     {workspaceArchived && <FactoryText theme={theme} kind="small" tone="warning">原工作区已归档，无法继续响应该授权请求。</FactoryText>}
+    {!workspaceArchived && (
+      <FactoryAdvisorCard
+        theme={theme}
+        compact={layout.compact}
+        run={run}
+        targetKey={"perm:" + permissionId}
+        workspaceArchived={workspaceArchived}
+        disabled={permissionDisabled(run, Boolean(readOnly), Boolean(pendingAction), workspaceArchived)}
+        onApply={action => {
+          if (action !== "allow" && action !== "deny") return;
+          const matched = options.find(item => item.action === action);
+          if (!matched) return;
+          void submit(action, matched.success, () => respond({ runId: run.id, agentId, permissionId, behavior: action }));
+        }}
+      />
+    )}
     <ActionBar key={run.revision + ":" + readOnly + ":" + workspaceArchived} theme={theme} operations={options} pendingAction={pendingAction}
       disabled={permissionDisabled(run, Boolean(readOnly), Boolean(pendingAction), workspaceArchived)}
       onAction={(behavior, success) => void submit(behavior, success,
@@ -459,8 +476,34 @@ export function FactoryGateCard({
     }
   }
 
-  function submitGate(action: FactoryResolveGateInput["action"], success: string) {
-    void submit(action, success, () => resolve(gateDecision(run.id, activeGate, action, note, publicNote, cleanup)));
+  function submitGate(action: FactoryResolveGateInput["action"], success: string, overrideNote?: string) {
+    const finalNote = overrideNote !== undefined ? overrideNote : note;
+    void submit(action, success, () => resolve(gateDecision(run.id, activeGate, action, finalNote, publicNote, cleanup)));
+  }
+
+  function applyAdvisory(action: FactoryAdvisoryAction, suggestedNote?: string | null) {
+    if (action === "allow" || action === "deny") return;
+    if (!allowed.has(action)) return;
+    const allOptions = hasSecondaryCancel ? [...mainOptions, terminate] : mainOptions;
+    const matched = allOptions.find(item => item.action === action);
+    if (!matched) return;
+    const nextNote = suggestedNote?.trim() ? suggestedNote.trim() : note;
+    if (suggestedNote?.trim()) {
+      setNote(nextNote);
+      setSelectedChoiceId(null);
+    }
+    if (action === "cancel" || action === "complete_verified" || (action === "approve" && close)) {
+      if (action === "cancel" && hasSecondaryCancel) setShowMore(true);
+      setConfirmState({ key: actionKey, action });
+      return;
+    }
+    submitGate(action, matched.success, nextNote);
+  }
+
+  function fillAdvisoryNote(text: string) {
+    setNote(text);
+    setSelectedChoiceId(null);
+    setShowNote(true);
   }
 
   return <FactoryCard theme={theme} tone={tone} compact={layout.compact}>
@@ -494,6 +537,16 @@ export function FactoryGateCard({
     )}
     {gate.allowCleanupToggle && !workspaceArchived && <SettingsSwitch label="合并后清理工作树与分支" value={cleanup}
       disabled={disabled} onValueChange={setCleanup} />}
+    <FactoryAdvisorCard
+      theme={theme}
+      compact={layout.compact}
+      run={run}
+      targetKey={"gate:" + activeGate.id}
+      workspaceArchived={workspaceArchived}
+      disabled={disabled}
+      onApply={applyAdvisory}
+      onFillNote={fillAdvisoryNote}
+    />
     <ActionBar key={actionKey}
       theme={theme} operations={mainOptions} pendingAction={pendingAction} disabled={disabled}
       confirming={confirmingAction}

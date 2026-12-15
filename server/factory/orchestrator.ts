@@ -627,6 +627,11 @@ export class FactoryOrchestrator {
     }
   }
 
+  async getRun(id: string) {
+    await this.ready;
+    return this.runs.get(id) ?? null;
+  }
+
   async providerRun(agentId: string, workspaceId: string) {
     await this.ready;
     return this.overview(workspaceId).runs.find(run => run.providerAgentId === agentId);

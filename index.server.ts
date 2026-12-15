@@ -12,6 +12,7 @@ import { registerSecretInput } from "./server/secret-input/service";
 import { childRepository, directoryProjectRoot, listProjectRepositories } from "./server/repositories";
 import { registerTokenStats } from "./server/token-stats/service";
 import { readLocation, writeLocation } from "./shared/location";
+import { DEFAULT_NEXT_PROMPT_SETTINGS, type NextPromptSettingsValues } from "./shared/next-prompt";
 import {
   readPromptBookmarks,
   watchPromptBookmarks,
@@ -24,13 +25,18 @@ export default function contribute(server: PluginServerContext) {
   const fingerprint = registerFingerprint(server, {
     onTurnActivity: () => tokenStats?.notifyActivity(),
   });
-  const cleanupNextPrompt = registerNextPrompt(server);
+  let readAdvisorBackendSettings: () => Promise<NextPromptSettingsValues> = async () => DEFAULT_NEXT_PROMPT_SETTINGS;
+  const cleanupNextPrompt = registerNextPrompt(server, {
+    onSettingsReader: (reader) => { readAdvisorBackendSettings = reader; },
+  });
   const cleanupAutoReview = registerAutoReview(server);
   tokenStats = registerTokenStats(server, {
     onRawCalls: (calls) => fingerprint.ingestRawLogCalls(calls),
   });
   const cleanupQuota = registerQuota(server);
-  const cleanupFactory = registerFactory(server);
+  const cleanupFactory = registerFactory(server, {
+    readAdvisorBackendSettings: () => readAdvisorBackendSettings(),
+  });
   const cleanupSecretInput = registerSecretInput(server);
   const cleanupLiveSpeed = registerLiveSpeed(server, {
     onLiveTiming: (entry) => tokenStats?.recordLiveTiming(entry),

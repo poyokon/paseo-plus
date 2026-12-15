@@ -1,14 +1,23 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
-  FACTORY_PROVIDER_ID, factoryControlRunRpc, factoryDeleteRunsRpc, factoryResolveGateRpc, factoryRespondPermissionRpc,
-  factorySettings, factorySnapshotRpc, factoryStartRunRpc, factoryWatchSubscription,
+  FACTORY_PROVIDER_ID, factoryAdviseRpc, factoryControlRunRpc, factoryDeleteRunsRpc, factoryResolveGateRpc,
+  factoryRespondPermissionRpc, factorySettings, factorySnapshotRpc, factoryStartRunRpc, factoryWatchSubscription,
 } from "../../shared/factory";
+import { DEFAULT_NEXT_PROMPT_SETTINGS, type NextPromptSettingsValues } from "../../shared/next-prompt";
+import { FactoryAdvisor } from "./advisor";
 import { registerFactoryWorkerResolver } from "./local-checks";
 import { FactoryOrchestrator } from "./orchestrator";
 import { createFactoryProvider, FACTORY_AGENT_ENV } from "./provider";
 
-export function registerFactory(server: PluginServerContext) {
+export function registerFactory(
+  server: PluginServerContext,
+  options?: { readAdvisorBackendSettings?: () => Promise<NextPromptSettingsValues> },
+) {
   const settings = server.registerSettings(factorySettings);
+  const advisor = new FactoryAdvisor({
+    readBackendSettings: options?.readAdvisorBackendSettings ?? (async () => DEFAULT_NEXT_PROMPT_SETTINGS),
+  });
+  const advisoryShutdown = new AbortController();
   const engine = new FactoryOrchestrator({
     notifications: server.notifications,
     async settings() {
@@ -42,6 +51,22 @@ export function registerFactory(server: PluginServerContext) {
   server.handle(factoryRespondPermissionRpc, async (input, { paseo }) => ({
     run: await engine.respondPermission(input, paseo),
   }));
+  server.handle(factoryAdviseRpc, async (input) => {
+    const state = await settings.read();
+    const values = state.status === "ready" ? state.values : factorySettings.schema.parse({});
+    if (!values.advisorEnabled) return { advisory: null };
+    const run = await engine.getRun(input.runId);
+    if (!run) return { advisory: null };
+    const advisory = await advisor.advise({
+      run,
+      tone: values.advisorTone,
+      targetKey: input.targetKey,
+      force: input.force,
+      workspaceArchived: input.workspaceArchived,
+      signal: advisoryShutdown.signal,
+    });
+    return { advisory };
+  });
   server.handle(factoryWatchSubscription, ({ workspaceId }, { push, signal, paseo }) => {
     return new Promise<void>((resolve, reject) => {
       void engine.subscribe(workspaceId, push, signal, paseo, error => {
@@ -52,6 +77,7 @@ export function registerFactory(server: PluginServerContext) {
   });
 
   return async () => {
+    advisoryShutdown.abort();
     removeWorkerResolver();
     await removeSettings();
     removeOpen();

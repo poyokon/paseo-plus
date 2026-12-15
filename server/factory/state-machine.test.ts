@@ -104,6 +104,7 @@ test("settings defaults, partial role configuration, complete overview bindings 
     defaultTemplateId: "standard-delivery", defaultGatePolicy: "strict-gates",
     maxAutoRework: 3, autoOpenPanel: true, cleanupWorktreeByDefault: true,
     createIssueByDefault: true, issueTrackerMode: "auto", confirmPublicRepoIssue: true,
+    advisorEnabled: true, advisorAutoTrigger: true, advisorTone: "imperial",
     roleProfileIds: {},
   });
   const roleProfileIds = { lead: "p", tester: null };
