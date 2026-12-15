@@ -2100,3 +2100,48 @@ test("test stages allow verified read-only command substitutions and single-quot
   }
   assert.deepEqual(await stageRequest("review", command('git commit -m "$(pwd)"')), [0, 0]);
 });
+
+test("factory stage review forwards heredocs, loops, variables, temp redirects, xargs inspect and token-named files to Guardian while enforcing hard red lines", async t => {
+  const cwd = await temp(t);
+  await mkdir(join(cwd, "src"));
+  await writeFile(join(cwd, "src", "token.ts"), "export const count = 1;\n");
+  await writeFile(join(cwd, "src", "secrets.ts"), "export const x = 1;\n");
+  await writeFile(join(cwd, ".env"), "API_KEY=1\n");
+
+  const sha64 = "a".repeat(64);
+  const heredoc = "python3 - << 'EOF'\nimport json\nprint(json.dumps({'ok': True}))\nEOF";
+  const loopCmd = 'for f in src/*.ts; do wc -l "$f"; done';
+  const tempVarCmd = 'DIR=$(mktemp -d)\ngo test ./... > /tmp/factory-test.log 2>&1\nwc -l "$DIR"';
+  const subDirCmd = "cd src && ls -la | xargs wc -l";
+  const tokenDiff = {
+    ...command("git diff src/token.ts && echo " + sha64),
+    title: "git diff client/live-speed/token-sections.tsx " + sha64,
+  };
+
+  for (const req of [
+    command(heredoc),
+    command(loopCmd),
+    command(tempVarCmd),
+    command(subDirCmd),
+    tokenDiff,
+    fileRequest("read_file", { Path: "src/token.ts" }, { type: "read", filePath: "src/token.ts" }),
+  ]) {
+    assert.deepEqual(await stageRequest("test", req, { cwd }), [1, 1], JSON.stringify(req.input));
+  }
+
+  for (const blocked of [
+    command("find src | xargs rm -f"),
+    command("echo id | xargs sh -c"),
+    command("cd .. && ls"),
+    command("cd /etc && ls"),
+    command("go test ./... > src/out.log 2>&1"),
+    command("echo API_TOKEN=ghp_123456789012345678901234567890123456"),
+    command("cat .env"),
+    fileRequest("read_file", { Path: ".env" }, { type: "read", filePath: ".env" }),
+    fileRequest("read_file", { Path: "src/secrets.ts" }, { type: "read", filePath: "src/secrets.ts" }),
+  ]) {
+    assert.deepEqual(await stageRequest("test", blocked, { cwd }), [0, 0], JSON.stringify(blocked.input));
+  }
+  assert.deepEqual(await stageRequest("intake", command(heredoc), { cwd }), [0, 0]);
+  assert.deepEqual(await stageRequest("intake", command(loopCmd), { cwd }), [0, 0]);
+});

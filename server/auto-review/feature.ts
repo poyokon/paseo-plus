@@ -254,7 +254,7 @@ export function registerAutoReview(
       }
       if (state.seen.has(request.id) || state.seen.size >= 512) return;
       state.seen.add(request.id);
-      const classified = classifyOperation(event.request, agent.cwd);
+      const classified = classifyOperation(event.request, agent.cwd, Boolean(checks?.stageId));
       const operation = "operation" in classified ? classified.operation : null;
       const actions = onceActions(event.request);
       record = { time: Date.now(), session: state.number, turn: state.turn, decision: "manual",

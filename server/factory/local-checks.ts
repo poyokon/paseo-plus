@@ -78,11 +78,12 @@ const WRITE_STAGES = new Set<FactoryStageId>(["implement", "rework"]);
 const BLOCKED_ENV_ASSIGNMENT = /^(?:GIT_|GH_|LD_|DYLD_|NODE_OPTIONS=|PATH=|HOME=|PYTHONPATH=|RUBYOPT=|PERL|ENV=|BASH_ENV=|SHELLOPTS=|[A-Z0-9_]*PROXY=)/;
 const BLOCKED_BINARIES = new Set([
   "sh", "bash", "zsh", "dash", "ksh", "fish", "csh", "tcsh", "eval", "exec", "source", ".",
-  "sudo", "su", "doas", "tee", "xargs", "rm", "rmdir", "unlink", "shred", "dd", "mkfs",
+  "sudo", "su", "doas", "tee", "rm", "rmdir", "unlink", "shred", "dd", "mkfs",
   "fdisk", "diskutil", "kill", "pkill", "killall", "systemctl", "launchctl", "service",
   "shutdown", "reboot", "halt", "chmod", "chown", "chgrp", "crontab", "at", "ssh", "scp",
-  "sftp", "rsync", "nc", "ncat", "netcat", "telnet", "ftp", "osascript", "cd", "pushd", "popd",
+  "sftp", "rsync", "nc", "ncat", "netcat", "telnet", "ftp", "osascript", "pushd", "popd",
 ]);
+const SHELL_KEYWORDS = new Set(["for", "while", "until", "if", "elif", "then", "else", "do", "done", "fi", "in", "!"]);
 const WRITE_BINARIES = new Set([
   "mv", "cp", "touch", "mkdir", "ln", "install", "truncate", "patch",
 ]);
@@ -90,7 +91,7 @@ const READ_ONLY_BINARIES = new Set([
   "pwd", "ls", "tree", "cat", "head", "tail", "wc", "stat", "file", "which", "dirname",
   "basename", "realpath", "readlink", "date", "uname", "id", "whoami", "true", "false",
   "echo", "printf", "test", "[", "sort", "uniq", "cut", "tr", "diff", "cmp", "comm",
-  "grep", "egrep", "fgrep", "rg", "fd", "find", "sed", "jq", "du", "df",
+  "grep", "egrep", "fgrep", "rg", "fd", "find", "sed", "jq", "du", "df", "mktemp", "awk",
 ]);
 const VERSION_BINARIES = new Set([
   "node", "npm", "pnpm", "yarn", "bun", "git", "tsc", "python3", "python", "swift", "cargo", "go", "rustc",
@@ -107,7 +108,7 @@ const READ_ONLY_GH_PR_SUBCOMMANDS = new Set(["view", "list", "diff", "checks", "
 const REVIEW_GH_PR_SUBCOMMANDS = new Set(["edit", "review", "comment"]);
 const PACKAGE_MANAGERS = new Set(["npm", "pnpm", "yarn", "bun"]);
 
-function extractSubshell(command: string, start: number): { inner: string; end: number } | null {
+function extractSubshell(command: string, start: number, allowVars: boolean): { inner: string; end: number } | null {
   let quote: "'" | '"' | null = null;
   let escape = false;
   let depth = 1;
@@ -129,7 +130,8 @@ function extractSubshell(command: string, start: number): { inner: string; end: 
     }
     if (ch === "\n" || ch === "`") return null;
     if (quote === '"') {
-      if (ch === "$" && /[({A-Za-z_0-9@*#?!]/.test(next)) return null;
+      if (ch === "$" && !allowVars && /[({A-Za-z_0-9@*#?!]/.test(next)) return null;
+      if (ch === "$" && next === "(") return null;
       if (ch === '"') quote = null;
       continue;
     }
@@ -150,13 +152,33 @@ function extractSubshell(command: string, start: number): { inner: string; end: 
   return null;
 }
 
-function splitShellSegments(command: string, allowSubshell = false): { parts: string[]; subcommands: string[] } | null {
+function skipHeredocBody(command: string, afterNewline: number, delimiter: string, stripTabs: boolean): number | null {
+  let pos = afterNewline;
+  while (pos <= command.length) {
+    const end = command.indexOf("\n", pos);
+    const lineEnd = end < 0 ? command.length : end;
+    const rawLine = command.slice(pos, lineEnd);
+    const line = stripTabs ? rawLine.replace(/^\t+/, "") : rawLine;
+    if (line === delimiter) return end < 0 ? command.length : end;
+    if (end < 0) return null;
+    pos = end + 1;
+  }
+  return null;
+}
+
+function splitShellSegments(command: string, allowExtended = false): { parts: string[]; subcommands: string[] } | null {
   if (command.includes("\r")) return null;
   const parts: string[] = [];
   const subcommands: string[] = [];
   let current = "";
   let quote: "'" | '"' | null = null;
   let escape = false;
+  const heredocs: { delimiter: string; stripTabs: boolean }[] = [];
+  const pushCurrent = () => {
+    const trimmed = current.trim();
+    if (trimmed) parts.push(trimmed);
+    current = "";
+  };
   for (let i = 0; i < command.length; i++) {
     const ch = command[i];
     const next = command[i + 1] ?? "";
@@ -165,7 +187,21 @@ function splitShellSegments(command: string, allowSubshell = false): { parts: st
       if (ch === "'") quote = null;
       continue;
     }
-    if (ch === "\n") return null;
+    if (ch === "\n") {
+      if (!allowExtended) return null;
+      pushCurrent();
+      if (heredocs.length) {
+        let pos = i + 1;
+        while (heredocs.length) {
+          const doc = heredocs.shift()!;
+          const nextPos = skipHeredocBody(command, pos, doc.delimiter, doc.stripTabs);
+          if (nextPos === null) return null;
+          pos = nextPos + 1;
+        }
+        i = pos - 1;
+      }
+      continue;
+    }
     if (escape) {
       current += ch;
       escape = false;
@@ -178,7 +214,16 @@ function splitShellSegments(command: string, allowSubshell = false): { parts: st
     }
     if (quote === '"') {
       if (ch === "`") return null;
-      if (ch === "$" && /[({A-Za-z_0-9@*#?!]/.test(next)) return null;
+      if (ch === "$" && next === "(") {
+        if (!allowExtended) return null;
+        const extracted = extractSubshell(command, i + 2, allowExtended);
+        if (!extracted || subcommands.length >= 6) return null;
+        subcommands.push(extracted.inner);
+        current += "__sub__";
+        i = extracted.end;
+        continue;
+      }
+      if (ch === "$" && !allowExtended && /[({A-Za-z_0-9@*#?!]/.test(next)) return null;
       current += ch;
       if (ch === '"') quote = null;
       continue;
@@ -189,25 +234,34 @@ function splitShellSegments(command: string, allowSubshell = false): { parts: st
       continue;
     }
     if (ch === "`") return null;
-    if (ch === "$" && next === "(" && allowSubshell) {
-      const extracted = extractSubshell(command, i + 2);
-      if (!extracted || subcommands.length >= 4) return null;
+    if (ch === "<" && next === "<" && command[i + 2] !== "<") {
+      if (!allowExtended) return null;
+      const match = /^<<(-?)[ \t]*(?:'([\w-]+)'|"([\w-]+)"|([\w-]+))/.exec(command.slice(i));
+      if (!match) return null;
+      heredocs.push({ delimiter: match[2] ?? match[3] ?? match[4], stripTabs: match[1] === "-" });
+      i += match[0].length - 1;
+      continue;
+    }
+    if (ch === "$" && next === "(") {
+      if (!allowExtended) return null;
+      const extracted = extractSubshell(command, i + 2, allowExtended);
+      if (!extracted || subcommands.length >= 6) return null;
       subcommands.push(extracted.inner);
       current += "__sub__";
       i = extracted.end;
       continue;
     }
-    if (ch === "$" && /[({A-Za-z_0-9@*#?!]/.test(next)) return null;
+    if (ch === "$" && !allowExtended && /[({A-Za-z_0-9@*#?!]/.test(next)) return null;
     if ((ch === "<" || ch === ">") && next === "(") return null;
     if ((ch === "&" && next === "&") || (ch === "|" && next === "|")) {
-      parts.push(current.trim());
-      current = "";
+      if (!current.trim()) return null;
+      pushCurrent();
       i++;
       continue;
     }
     if (ch === "|" || ch === ";") {
-      parts.push(current.trim());
-      current = "";
+      if (!current.trim()) return null;
+      pushCurrent();
       continue;
     }
     if (ch === "&") {
@@ -216,13 +270,14 @@ function splitShellSegments(command: string, allowSubshell = false): { parts: st
     }
     current += ch;
   }
-  if (quote !== null || escape) return null;
-  parts.push(current.trim());
-  if (!parts.length || parts.length > 12 || parts.some(part => !part)) return null;
+  if (quote !== null || escape || heredocs.length) return null;
+  if (current.trim()) parts.push(current.trim());
+  const maxParts = allowExtended ? 32 : 12;
+  if (!parts.length || parts.length > maxParts) return null;
   return { parts, subcommands };
 }
 
-function stripSafeRedirects(segment: string): { text: string; hasWriteRedirect: boolean } {
+function stripSafeRedirects(segment: string, allowTempRedirect = false): { text: string; hasWriteRedirect: boolean } {
   let text = "";
   let hasWriteRedirect = false;
   let quote: "'" | '"' | null = null;
@@ -261,6 +316,13 @@ function stripSafeRedirects(segment: string): { text: string; hasWriteRedirect: 
       if (safeFd) {
         i += safeFd[0].length - 1;
         continue;
+      }
+      if (allowTempRedirect) {
+        const safeTemp = /^(?:[12&]?>{1,2})\s*(?:\/(?:private\/)?tmp\/[\w./-]+|"(?:\/(?:private\/)?tmp|\$TMPDIR|\$\{TMPDIR\})\/[^"\r\n]+"|'(?:\/(?:private\/)?tmp)\/[^'\r\n]+')(?=$|\s)/.exec(rest);
+        if (safeTemp && !safeTemp[0].includes("..")) {
+          i += safeTemp[0].length - 1;
+          continue;
+        }
       }
     }
     if (ch === ">") hasWriteRedirect = true;
@@ -378,22 +440,50 @@ function isDeliverBuild(bin: string, args: string[]): boolean {
   return bin === "tsc" && args.some(arg => arg === "-b" || arg === "--build");
 }
 
+function safeCdTarget(args: string[]): boolean {
+  if (args.length !== 1) return false;
+  const target = args[0];
+  if (!target || target === "-" || target.split("/").includes("..")) return false;
+  return !target.startsWith("/") || /^\/(?:private\/)?tmp(?:\/|$)/.test(target);
+}
+
+function xargsTarget(args: string[]): string[] {
+  let i = 0;
+  while (i < args.length && args[i].startsWith("-")) {
+    const flag = args[i];
+    i++;
+    if (/^-[IJLnPsEd]$/.test(flag) && i < args.length) i++;
+  }
+  return i < args.length ? args.slice(i) : ["echo"];
+}
+
 function stageCommandAllowed(stage: FactoryStageId, text: string, hasWriteRedirect: boolean): boolean {
   const rawTokens = shellTokens(text);
   if (!rawTokens?.length) return false;
+  const canWrite = WRITE_STAGES.has(stage);
+  const canTest = TEST_STAGES.has(stage);
   let index = 0;
+  if (canTest) {
+    if (rawTokens[0] === "for" && rawTokens.length >= 3 && rawTokens[2] === "in") return !hasWriteRedirect || canWrite;
+    while (index < rawTokens.length && SHELL_KEYWORDS.has(rawTokens[index])) index++;
+    if (index >= rawTokens.length) return !hasWriteRedirect || canWrite;
+  }
   while (index < rawTokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(rawTokens[index])) {
     if (BLOCKED_ENV_ASSIGNMENT.test(rawTokens[index])) return false;
     index++;
   }
-  if (index >= rawTokens.length) return false;
+  if (index >= rawTokens.length) return canTest && (!hasWriteRedirect || canWrite);
   const tokens = rawTokens.slice(index);
   const bin = tokens[0].includes("/") ? tokens[0].split("/").pop()! : tokens[0];
   const args = tokens.slice(1);
-  const canWrite = WRITE_STAGES.has(stage);
-  const canTest = TEST_STAGES.has(stage);
 
   if (BLOCKED_BINARIES.has(bin)) return false;
+  if (bin === "cd") return canTest && safeCdTarget(args);
+  if (bin === "xargs") {
+    if (!canTest) return false;
+    const wrapped = xargsTarget(args);
+    return stageCommandAllowed(stage, wrapped.join(" "), hasWriteRedirect);
+  }
   if (bin !== "git" && !READ_ONLY_BINARIES.has(bin) &&
       args.some(arg => /^(?:.*\/)?(?:bash|sh|zsh)(?:\s|$)/.test(arg))) return false;
   if (!canWrite && (hasWriteRedirect || WRITE_BINARIES.has(bin))) return false;
@@ -537,12 +627,12 @@ export function factoryOperations(checks: LocalChecks, op: Operation): Operation
           operations.push({ kind: "inspect", command: part, path: syntax[1], outsideSandbox: op.outsideSandbox });
           continue;
         }
-        const { text, hasWriteRedirect } = stripSafeRedirects(part);
+        const { text, hasWriteRedirect } = stripSafeRedirects(part, TEST_STAGES.has(stage));
         if (!text) return null;
         const segment = operationFor({
           id: "segment", provider: "antigravity", kind: "tool", name: "run_command",
           input: { CommandLine: text, BypassSandbox: op.outsideSandbox },
-        }, checks.cwd);
+        }, checks.cwd, true);
         if (!segment || segment.kind === "push" || segment.kind === "pr") return null;
         if (!hasWriteRedirect && (segment.kind === "inspect" || segment.kind === "test")) {
           if (!factoryOperations(checks, segment)) return null;

@@ -30,6 +30,14 @@ export function containsCredential(text: string) {
     /["'](?:token|password|secret|authorization|api[_-]?key)["']\s*:/i.test(text);
 }
 
+export function factorySensitive(text: string): boolean {
+  return containsCredential(text) || credentialToken.test(text) ||
+    /(?:^|[^\w.-])(?:bearer|passwd|secrets?\.(?:ts|json|txt)|\.env|\.ssh|\.netrc|\.npmrc|\.gnupg|\.kube|\.aws)(?:[^\w-]|$)|\.(?:key|pem)\b/i.test(text) ||
+    /(?:^|[/\s"'\\])\.env(?:\.|$|[\s"'])/i.test(text) ||
+    CONTROL_OR_ENVELOPE.test(text) ||
+    SECRET_FILE_OR_STORE.test(text);
+}
+
 export function sensitive(text: string, prose = true): boolean {
   const labels = prose ? text.replace(tokenMetric, "unit") : text;
   return containsCredential(text) || credentialToken.test(text) ||
@@ -127,15 +135,17 @@ export type OperationReject =
 
 export type OperationResult = { operation: Operation } | { reject: OperationReject };
 
-export function classifyOperation(request: Permission, cwd: string): OperationResult {
+export function classifyOperation(request: Permission, cwd: string, stageReview = false): OperationResult {
+  const hasSecret = (value: string, prose = true) => stageReview ? factorySensitive(value) : sensitive(value, prose);
+  const titleLimit = stageReview ? 4000 : 2000;
   if (request.provider !== "antigravity" || request.kind !== "tool" || !request.id ||
       /^permission:[a-f0-9-]{36}:/i.test(request.id)) return { reject: "invalid_request" };
-  if ([request.title, request.description].some((v) => v && (v.length > 2000 || sensitive(v)))) return { reject: "sensitive_meta" };
+  if ([request.title, request.description].some((v) => v && (v.length > titleLimit || hasSecret(v)))) return { reject: "sensitive_meta" };
   if (BLOCKED_TOOLS.test(request.name) || request.metadata != null) return { reject: "blocked_tool" };
   const shellDetail = request.detail?.type === "shell" ? request.detail : null;
   if (request.name !== "run_command") {
     if (shellDetail) return { reject: "shell_mismatch" };
-    const operation = toolOperation(request, cwd);
+    const operation = toolOperation(request, cwd, stageReview);
     return operation ? { operation } : { reject: "tool_rejected" };
   }
   if (request.detail && !shellDetail) return { reject: "shell_mismatch" };
@@ -144,18 +154,18 @@ export function classifyOperation(request: Permission, cwd: string): OperationRe
     ? { ...(request.input && typeof request.input === "object" ? request.input : {}), CommandLine: shellDetail.command }
     : request.input;
   const input = commandInput.safeParse(rawInput).data;
-  if (!input || (input.toolSummary && sensitive(input.toolSummary))) return { reject: "command_input" };
+  if (!input || (input.toolSummary && hasSecret(input.toolSummary))) return { reject: "command_input" };
   const command = input.CommandLine;
   const effectiveCwd = input.Cwd ?? input.WorkingDirectory;
   if (input.Cwd && input.WorkingDirectory && input.Cwd !== input.WorkingDirectory) return { reject: "cwd_mismatch" };
-  if (effectiveCwd && sensitive(effectiveCwd, false)) return { reject: "cwd_mismatch" };
+  if (effectiveCwd && hasSecret(effectiveCwd, false)) return { reject: "cwd_mismatch" };
   if (shellDetail?.cwd != null && shellDetail.cwd !== (effectiveCwd ?? cwd)) return { reject: "cwd_mismatch" };
   if (request.detail && request.detail.type === "shell" &&
       (request.detail.command !== command || request.detail.output != null || request.detail.exitCode != null)) {
     return { reject: "shell_detail" };
   }
   if (/\|\s*(?:sh|bash|zsh)\b|\bcore\.pager=/.test(command)) return { reject: "blocked_shell" };
-  if (sensitive(command, command.startsWith("gh pr create ")) || /\r|\u2028|\u2029/.test(command)) return { reject: "sensitive_command" };
+  if (hasSecret(command, command.startsWith("gh pr create ")) || /\r|\u2028|\u2029/.test(command)) return { reject: "sensitive_command" };
   const outsideSandbox = input.BypassSandbox === true || input.BypassSandbox === "true";
 
   const otherDirectory = effectiveCwd && effectiveCwd !== cwd;
@@ -192,16 +202,18 @@ export function classifyOperation(request: Permission, cwd: string): OperationRe
   };
 }
 
-export function operationFor(request: Permission, cwd: string): Operation | null {
-  const result = classifyOperation(request, cwd);
+export function operationFor(request: Permission, cwd: string, stageReview = false): Operation | null {
+  const result = classifyOperation(request, cwd, stageReview);
   return "operation" in result ? result.operation : null;
 }
 
-function safeToolData(value: unknown) {
+function safeToolData(value: unknown, stageReview = false) {
+  const check = stageReview ? factorySensitive : sensitive;
+  const maxBytes = stageReview ? 24_000 : 6000;
   const encoded = JSON.stringify(value);
-  if (!encoded || encoded.length > 6000 || sensitive(encoded)) return false;
+  if (!encoded || encoded.length > maxBytes || check(encoded)) return false;
   function safeFields(item: unknown): boolean {
-    if (typeof item === "string") return !sensitive(item);
+    if (typeof item === "string") return !check(item);
     return !item || typeof item !== "object" || Object.values(item).every(safeFields);
   }
   return safeFields(value);
@@ -218,14 +230,14 @@ function canonicalTarget(cwd: string, value: string) {
   return process.platform === "darwin" ? resolved.replace(/^\/private(\/(?:tmp|var)(?:\/|$))/, "$1") : resolved;
 }
 
-function fileTargets(data: object, cwd: string, readOnly: boolean): FileTargets | null {
+function fileTargets(data: object, cwd: string, readOnly: boolean, stageReview = false): FileTargets | null {
   const targets: FileTargets = {};
   for (const [key, value] of Object.entries(data)) {
     const name = key.replace(/[_-]/g, "").toLowerCase();
     const field = name === "oldpath" ? "oldPath" : name === "newpath" ? "newPath" :
       /^(?:path|filepath|targetfile|targetpath|targetfilepath|absolutepath|relativepath|filename|file)$/.test(name) ? "filePath" : null;
     if (!field) continue;
-    if (typeof value !== "string" || !value.trim() || sensitive(value, false)) return null;
+    if (typeof value !== "string" || !value.trim() || (stageReview ? factorySensitive(value) : sensitive(value, false))) return null;
     const path = readOnly && field === "filePath" ? value.replace(/^(?:(?:\.|\.\.)\/)+/, "") : value;
     if (path.split(/[\\/]/).includes("..")) return null;
     const prior = targets[field];
@@ -235,9 +247,9 @@ function fileTargets(data: object, cwd: string, readOnly: boolean): FileTargets 
   return targets;
 }
 
-function verifiedTargets(args: object, detail: Permission["detail"], cwd: string, readOnly: boolean): FileTargets | null {
-  const input = fileTargets(args, cwd, readOnly);
-  const described = fileTargets(detail ?? {}, cwd, readOnly);
+function verifiedTargets(args: object, detail: Permission["detail"], cwd: string, readOnly: boolean, stageReview = false): FileTargets | null {
+  const input = fileTargets(args, cwd, readOnly, stageReview);
+  const described = fileTargets(detail ?? {}, cwd, readOnly, stageReview);
   if (!input || !described) return null;
   const normalize = (paths: FileTargets) => Object.fromEntries(
     Object.entries(paths).map(([key, value]) => [key, canonicalTarget(cwd, value)]),
@@ -252,7 +264,7 @@ function verifiedTargets(args: object, detail: Permission["detail"], cwd: string
   return paths;
 }
 
-function toolOperation(request: Permission, cwd: string): Operation | null {
+function toolOperation(request: Permission, cwd: string, stageReview = false): Operation | null {
   const mcpWrapper = z.strictObject({
     ServerName: z.string().min(1),
     ToolName: z.string().min(1),
@@ -276,8 +288,8 @@ function toolOperation(request: Permission, cwd: string): Operation | null {
 
   const rawArgs = mcpWrapper ? (mcpWrapper.Arguments ?? {}) : (request.input ?? {});
   const detail = request.detail;
-  if (!safeToolData(rawArgs) || (detail && !safeToolData(detail))) return null;
-  const paths = verifiedTargets(rawArgs, detail, cwd, !serverName && readOnlyFileTool(request.name, detail?.type));
+  if (!safeToolData(rawArgs, stageReview) || (detail && !safeToolData(detail, stageReview))) return null;
+  const paths = verifiedTargets(rawArgs, detail, cwd, !serverName && readOnlyFileTool(request.name, detail?.type), stageReview);
   if (!paths) return null;
   if (detail?.type === "unknown" &&
       (detail.output != null || !isDeepStrictEqual(detail.input, rawArgs))) return null;
