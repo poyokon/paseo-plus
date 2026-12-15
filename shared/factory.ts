@@ -179,8 +179,10 @@ export function canRejectRework(gate: FactoryGate) {
     gate.stageId !== "intake" && gate.stageId !== "design";
 }
 
-export function isTimeoutGate(gate: Pick<FactoryGate, "kind" | "summary"> | null | undefined) {
-  return gate?.kind === "manual_intervention" && /\btimeout\b/i.test(gate.summary);
+export function isTimeoutGate(gate: Pick<FactoryGate, "kind" | "title" | "summary"> | null | undefined) {
+  return gate?.kind === "manual_intervention" &&
+    gate.title === "阶段失败，请人工处理" &&
+    /(?:^|[\s：:])timeout(?:\b|$)/i.test(gate.summary);
 }
 
 export const FactoryAgentPermissionSchema = z.object({
@@ -398,7 +400,9 @@ export function canResumeGateWorker(run: FactoryRun): boolean {
   if (meta.isGate || meta.isTerminal) return false;
   const record = run.stages.find(item => item.id === run.currentStageId);
   return Boolean(
-    record?.agentId &&
+    record?.status === "failed" &&
+    record.error &&
+    record.agentId &&
     record.clientMessageId &&
     record.role === run.currentRole &&
     run.roleAgents[run.currentRole]?.agentId === record.agentId,

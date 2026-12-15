@@ -563,6 +563,9 @@ export function applyGateDecision(run: FactoryRun, input: FactoryResolveGateInpu
     if (gate.kind !== "manual_intervention" || !isAutomatic(record.id)) {
       throw new Error("仅可在人工处理门禁继续等待原岗位");
     }
+    if (record.status !== "failed" || !record.error) {
+      throw new Error("当前阶段已返回阻断或人工介入结论，不能继续等待原轮次，请补充说明后重办本阶或打回");
+    }
     if (!record.agentId || !record.clientMessageId || record.role !== next.currentRole ||
         next.roleAgents[next.currentRole]?.agentId !== record.agentId) {
       throw new Error("缺少原岗位或轮次标识，请核对后显式重试");
