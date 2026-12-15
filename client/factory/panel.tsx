@@ -20,10 +20,11 @@ import {
   useFactoryToast, useOpenAgent, type FactoryTheme,
 } from "./ui";
 import {
-  buildDecisionBrief, controlActionKinds, formatDetailSubtitle, formatElapsed, formatRunElapsed,
-  formatRunProgressSummary, gateActionKinds, gateDecision, gateKindLabel, historyEventLabel, IMPERIAL_COPY,
-  isActiveRun, isRunWorkspaceArchived, localCheckHint, needsUserAttention, partitionProjectRuns, permissionDisabled,
-  pickWorkspaceRun, runProgressFraction, runStatusPresentation, runTitle, stageStatusPresentation, stageTitle,
+  buildDecisionBrief, controlActionKinds, formatDetailSubtitle, formatRunElapsed,
+  formatRunProgressSummary, formatStageElapsedLabel, gateActionKinds, gateDecision, gateKindLabel, historyEventLabel,
+  IMPERIAL_COPY, isActiveRun, isRunWorkspaceArchived, localCheckHint, needsUserAttention, partitionProjectRuns,
+  permissionDisabled, pickWorkspaceRun, runProgressFraction, runStatusPresentation, runTitle, stageStatusPresentation,
+  stageTitle,
 } from "./model";
 import { FactoryRoster } from "./roster";
 import { factoryPanelRunId, useFactoryClock, useFactoryDraft, useFactoryFeed } from "./store";
@@ -249,7 +250,7 @@ export function FactoryPermissionCard({
         label={showDetails ? IMPERIAL_COPY.detailsOpen : IMPERIAL_COPY.detailsClosed}
         icon={showDetails ? "ChevronUp" : "ChevronDown"} active={showDetails}
         onPress={() => setShowDetails(!showDetails)} />
-      {(!(overview || workspaceArchived) || navigation) && (
+      {!workspaceArchived && (!overview || Boolean(navigation)) && (
         <FactoryGhostButton theme={theme} icon="MessageSquare" label="打开岗位对话"
           onPress={() => openAgent(agentId)} />
       )}
@@ -314,8 +315,8 @@ function GateChoiceList({ theme, compact, choices, selectedId, disabled, onSelec
 }
 
 export function FactoryGateCard({
-  theme, layout, run, readOnly, workspaceArchived = false,
-}: Surface & { run: FactoryRun; readOnly: boolean; workspaceArchived?: boolean }) {
+  theme, layout, run, readOnly, overview = false, workspaceArchived = false,
+}: Surface & { run: FactoryRun; readOnly: boolean; overview?: boolean; workspaceArchived?: boolean }) {
   const gate = run.pendingGate;
   const resolve = useRpc(factoryResolveGateRpc);
   const { pendingAction, submit } = useFactoryAction();
@@ -338,6 +339,9 @@ export function FactoryGateCard({
   const release = gate.kind === "release";
   const tone = issue || retry || close || release ? "danger" : "warning";
   const brief = buildDecisionBrief(run, workspaceArchived);
+  const headline = brief.headline.trim();
+  const duplicateHeadline = overview && Boolean(headline) &&
+    (headline === run.title.trim() || headline === runTitle(run).trim());
   const parsed = extractGateChoices(gate.summary);
   const stageFindings = run.stages.find(stage => stage.id === gate.stageId)?.findings ?? [];
   const manualTarget = manualCompleteTarget(run);
@@ -449,7 +453,7 @@ export function FactoryGateCard({
       <FactoryTag theme={theme} label={gateKindLabel(gate.kind)} icon={tone === "danger" ? "AlertTriangle" : "ShieldCheck"} tone={tone} />
       {workspaceArchived && <FactoryTag theme={theme} label="工作区已归档" icon="Archive" tone="muted" />}
     </View>
-    <FactoryText theme={theme} kind="title">{brief.headline}</FactoryText>
+    {headline && !duplicateHeadline && <FactoryText theme={theme} kind="title">{brief.headline}</FactoryText>}
     {brief.facts.length > 0 && <View style={factoryStyles.row}>
       {brief.facts.map((fact, index) => (
         <FactoryFactPill key={`${fact.label}:${index}`} theme={theme} label={fact.label} tone={fact.tone} />
@@ -667,7 +671,7 @@ function FactoryInterruptedCard({
   return <FactoryCard theme={theme} tone={tone} compact={layout.compact}>
     <View style={factoryStyles.row}>
       <FactoryTag theme={theme} icon={failed ? "AlertTriangle" : "Pause"} tone={tone}
-        label={failed ? `${stageTitle(run, run.currentStageId)}受阻` : "已暂缓督办"} />
+        label={failed ? "执行受阻" : "已暂缓督办"} />
       {workspaceArchived && <FactoryTag theme={theme} label="工作区已归档" icon="Archive" tone="muted" />}
     </View>
     <FactoryText theme={theme} kind="title">{brief.headline}</FactoryText>
@@ -712,25 +716,26 @@ function FactoryLines({ theme, label, values }: { theme: FactoryTheme; label: st
 
 function StageElapsed({ theme, run, id }: { theme: FactoryTheme; run: FactoryRun; id: FactoryStageId }) {
   const stage = run.stages.find(item => item.id === id);
-  const terminal = Boolean(FACTORY_STAGE_META[id].isTerminal);
-  const running = !terminal && run.status === "running" && run.currentStageId === id && !stage?.finishedAt;
-  const now = useFactoryClock(running);
-  if (terminal) {
-    if (run.status !== "completed" && run.status !== "canceled") return null;
-    const total = formatElapsed(run.createdAt, run.completedAt ?? run.updatedAt, Date.parse(run.updatedAt));
-    return total === "—" ? null : <FactoryText theme={theme} kind="small" tone="muted">总耗时 {total}</FactoryText>;
-  }
-  if (!stage?.startedAt) return null;
-  return <FactoryText theme={theme} kind="small" tone="muted">
-    耗时 {formatElapsed(stage.startedAt, stage.finishedAt, running ? now : Date.parse(run.updatedAt))}
-  </FactoryText>;
+  const meta = FACTORY_STAGE_META[id];
+  const running = !meta.isTerminal && run.status === "running" && run.currentStageId === id && !stage?.finishedAt;
+  const waitingGate = run.currentStageId === id &&
+    (run.status === "waiting_gate" ||
+      (Boolean(meta.isGate) && run.status !== "completed" && run.status !== "canceled" && !stage?.finishedAt));
+  const live = running || waitingGate;
+  const now = useFactoryClock(live);
+  const label = formatStageElapsedLabel(run, id, live ? now : Date.parse(run.updatedAt));
+  if (!label) return null;
+  return <FactoryText theme={theme} kind="small" tone="muted">{label}</FactoryText>;
 }
 
 function RunElapsed({ theme, run }: { theme: FactoryTheme; run: FactoryRun }) {
   const stage = run.stages.find(item => item.id === run.currentStageId);
-  const running = run.status === "running" && !stage?.finishedAt;
-  const now = useFactoryClock(running);
-  const label = formatRunElapsed(run, running ? now : Date.parse(run.updatedAt));
+  const live = (run.status === "running" && !stage?.finishedAt) ||
+    run.status === "waiting_gate" ||
+    (Boolean(FACTORY_STAGE_META[run.currentStageId].isGate) &&
+      run.status !== "completed" && run.status !== "canceled" && !stage?.finishedAt);
+  const now = useFactoryClock(live);
+  const label = formatRunElapsed(run, live ? now : Date.parse(run.updatedAt));
   if (!label) return null;
   return <FactoryText theme={theme} kind="small" tone="muted">{label}</FactoryText>;
 }
@@ -762,7 +767,8 @@ export function FactoryStageDetail({ theme, layout, run, selected }: Surface & {
       <FactoryLines theme={theme} label="检查发现" values={stage?.findings ?? []} />
       <FactoryLines theme={theme} label="产物文件" values={stage?.artifacts.changedFiles ?? []} />
       <FactoryLines theme={theme} label="验证命令" values={stage?.artifacts.verificationCommands ?? []} />
-      {selected === "test" && !stage?.artifacts.verificationCommands.some(command => command.trim()) &&
+      {selected === "test" && stage && (stage.status === "passed" || stage.status === "rework" || stage.status === "failed") &&
+        !stage.artifacts.verificationCommands.some(command => command.trim()) &&
         <FactoryTag theme={theme} tone="warning" icon="AlertTriangle" label="未附验证命令证据" />}
       {commitUrl ? <FactoryLink theme={theme} label={`提交 ${commit}`} url={commitUrl} /> :
         commit && <FactoryText theme={theme} selectable>提交 · {commit}</FactoryText>}
@@ -803,7 +809,7 @@ export function FactoryRunTimeline({ theme, layout, run }: Surface & { run: Fact
                 {stageTitle(run, entry.stageId)} · {FACTORY_ROLE_LABELS[entry.role]} · {new Date(entry.at).toLocaleString()}
               </FactoryText>
             </View>
-            <FactoryText theme={theme} selectable>{entry.detail}</FactoryText>
+            <FactoryFormattedText theme={theme} text={entry.detail} kind="small" />
           </View>
         );
       }) : <FactoryText theme={theme} tone="muted">暂无执行时间线记录。</FactoryText>}
@@ -841,13 +847,14 @@ export function FactoryUrgentActions({
       <FactoryInterruptedCard theme={theme} layout={layout} run={run} readOnly={readOnly} workspaceArchived={workspaceArchived} />
     </FactoryErrorBoundary>}
     {run.pendingGate && <FactoryErrorBoundary theme={theme} label="待确认" key={run.pendingGate.id}>
-      <FactoryGateCard theme={theme} layout={layout} run={run} readOnly={readOnly} workspaceArchived={workspaceArchived} />
+      <FactoryGateCard theme={theme} layout={layout} run={run} readOnly={readOnly} overview={overview} workspaceArchived={workspaceArchived} />
     </FactoryErrorBoundary>}
   </>;
 }
 
 function RunSummaryCard({
   props, run, readOnly, onStart, overview = false, workspaceArchived = false, showControls = true,
+  showArchivedTag = true, onReturnBoard, drawerOpen, onToggleDrawer,
 }: {
   props: PluginSurfaceProps;
   run: FactoryRun;
@@ -856,6 +863,10 @@ function RunSummaryCard({
   overview?: boolean;
   workspaceArchived?: boolean;
   showControls?: boolean;
+  showArchivedTag?: boolean;
+  onReturnBoard?: () => void;
+  drawerOpen?: boolean;
+  onToggleDrawer?: () => void;
 }) {
   const { theme, layout, navigation, host } = props;
   const [expanded, setExpanded] = useState(false);
@@ -881,7 +892,7 @@ function RunSummaryCard({
   return <FactoryCard theme={theme} compact={layout.compact}>
     <View style={factoryStyles.row}>
       <FactoryTag theme={theme} label={label} tone={tone} />
-      {workspaceArchived && <FactoryTag theme={theme} label="工作区已归档" icon="Archive" tone="muted" />}
+      {workspaceArchived && showArchivedTag && <FactoryTag theme={theme} label="工作区已归档" icon="Archive" tone="muted" />}
       <FactoryText theme={theme} kind="title">{runTitle(run)}</FactoryText>
     </View>
     {(overview || workspaceArchived) && location ? <FactoryText theme={theme} kind="small" tone="muted">{location}</FactoryText> : null}
@@ -913,6 +924,13 @@ function RunSummaryCard({
       )}
       <FactoryGhostButton theme={theme} label={expanded ? "收起原始需求" : "原始需求"} icon={expanded ? "ChevronUp" : "ChevronDown"}
         active={expanded} onPress={() => setExpanded(!expanded)} />
+      {onReturnBoard && <FactoryGhostButton theme={theme} label="返回看板" onPress={onReturnBoard} />}
+      {onToggleDrawer && (
+        <FactoryGhostButton theme={theme}
+          label={drawerOpen ? IMPERIAL_COPY.detailsOpen : IMPERIAL_COPY.detailsClosed}
+          icon={drawerOpen ? "ChevronUp" : "ChevronDown"} active={Boolean(drawerOpen)}
+          onPress={onToggleDrawer} />
+      )}
     </View>
     {showReport && deliveryReport && <FactoryFormattedText theme={theme} text={deliveryReport} boxed />}
     {expanded && <FactoryFormattedText theme={theme} text={run.requirement} boxed />}
@@ -921,7 +939,7 @@ function RunSummaryCard({
 }
 
 export function FactoryRunSummary({
-  props, run, readOnly, onStart, overview = false, workspaceArchived = false,
+  props, run, readOnly, onStart, overview = false, workspaceArchived = false, showArchivedTag = true,
 }: {
   props: PluginSurfaceProps;
   run: FactoryRun;
@@ -929,9 +947,10 @@ export function FactoryRunSummary({
   onStart?: () => void;
   overview?: boolean;
   workspaceArchived?: boolean;
+  showArchivedTag?: boolean;
 }) {
   return <RunSummaryCard props={props} run={run} readOnly={readOnly} onStart={onStart}
-    overview={overview} workspaceArchived={workspaceArchived} />;
+    overview={overview} workspaceArchived={workspaceArchived} showArchivedTag={showArchivedTag} />;
 }
 
 const detailSections = ["进度与流程", "阶段详情", "团队岗位", "完整时间线"] as const;
@@ -959,7 +978,8 @@ export function FactoryRunRecordDetail({
     <FactoryErrorBoundary theme={theme} key={run.id + ":urgent"} label="待处理任务">
       <FactoryUrgentActions props={props} run={run} readOnly={readOnly} overview={overview} workspaceArchived={workspaceArchived} />
     </FactoryErrorBoundary>
-    <FactoryRunSummary key={run.id} props={props} run={run} readOnly={readOnly} overview={overview} workspaceArchived={workspaceArchived} />
+    <FactoryRunSummary key={run.id} props={props} run={run} readOnly={readOnly} overview={overview}
+      workspaceArchived={workspaceArchived} showArchivedTag={!needsUserAttention(run)} />
     <View style={factoryStyles.row}>
       <FactoryGhostButton
         theme={theme}
@@ -1017,6 +1037,7 @@ function HistoryList({ theme, title, runs, activeWorkspaceIds, hostOnline, showW
     {runs.map(run => {
       const [label, tone] = runStatusPresentation(run);
       const archived = isRunWorkspaceArchived(run.workspaceId, activeWorkspaceIds, hostOnline);
+      const subtitle = showWorkspace ? formatDetailSubtitle(run) : "";
       return <Pressable accessibilityRole="button" key={run.id} onPress={() => onSelect(run)}
         style={({ pressed }) => ({
           paddingVertical: 8, borderBottomWidth: 1, borderColor: theme.colors.border,
@@ -1026,9 +1047,9 @@ function HistoryList({ theme, title, runs, activeWorkspaceIds, hostOnline, showW
         <View style={factoryStyles.row}>
           <FactoryTag theme={theme} label={label} tone={tone} />
           {archived && <FactoryTag theme={theme} label="工作区已归档" icon="Archive" tone="muted" />}
-          {showWorkspace && run.workspaceName && (
-            <FactoryText theme={theme} kind="small" tone="muted" lines={1}>{run.workspaceName}</FactoryText>
-          )}
+          {subtitle ? (
+            <FactoryText theme={theme} kind="small" tone="muted" lines={1}>{subtitle}</FactoryText>
+          ) : null}
           <FactoryText theme={theme} kind="small" tone="muted">{new Date(run.createdAt).toLocaleString()}</FactoryText>
         </View>
       </Pressable>;
@@ -1058,11 +1079,10 @@ function RunHistory({ theme, workspaceRuns, projectRuns, activeWorkspaceIds, hos
 }
 
 function ActiveRunStrip({
-  theme, run, workspaceArchived, drawerOpen, onToggleDrawer, onStart, onReturnBoard,
+  theme, run, drawerOpen, onToggleDrawer, onStart, onReturnBoard,
 }: {
   theme: FactoryTheme;
   run: FactoryRun;
-  workspaceArchived: boolean;
   drawerOpen: boolean;
   onToggleDrawer(): void;
   onStart?: () => void;
@@ -1072,7 +1092,6 @@ function ActiveRunStrip({
   return <FactoryCard theme={theme} compact>
     <View style={factoryStyles.row}>
       <FactoryTag theme={theme} label={label} tone={tone} />
-      {workspaceArchived && <FactoryTag theme={theme} label="工作区已归档" icon="Archive" tone="muted" />}
       <View style={{ flex: 1, minWidth: 120 }}>
         <FactoryText theme={theme} lines={1}>{runTitle(run)}</FactoryText>
       </View>
@@ -1180,6 +1199,7 @@ function FactoryPanelContent(props: PluginWorkspacePanelProps & { target: string
   const panelReadOnly = readOnly || Boolean(otherActive) || foreignWorkspace;
   const attention = Boolean(visible && needsUserAttention(visible));
   const canReturnBoard = Boolean(historyId && !otherActive && !foreignWorkspace);
+  const foreignSubtitle = foreignWorkspace && visible ? formatDetailSubtitle(visible) : "";
 
   function showBoard(id: string | null = null) {
     setCreating(false);
@@ -1214,9 +1234,8 @@ function FactoryPanelContent(props: PluginWorkspacePanelProps & { target: string
       {foreignWorkspace && visible && !form && <FactoryCard theme={theme} compact tone="info">
         <View style={factoryStyles.row}>
           <FactoryTag theme={theme} icon="Folder" label="同项目其他工作区记录" tone="info" />
-          {visibleArchived && <FactoryTag theme={theme} icon="Archive" label="工作区已归档" tone="muted" />}
         </View>
-        <FactoryText theme={theme} kind="small" tone="muted">{visible.workspaceName}</FactoryText>
+        {foreignSubtitle ? <FactoryText theme={theme} kind="small" tone="muted">{foreignSubtitle}</FactoryText> : null}
         <View style={factoryStyles.row}>
           <FactoryButton theme={theme} label={current ? "返回本工作区看板" : "返回新建任务"} onPress={() => showBoard()} />
           <FactoryButton theme={theme} icon="ExternalLink" label="在总览中打开" onPress={() => { feed.openOverview(visible.id); }} />
@@ -1259,13 +1278,12 @@ function FactoryPanelContent(props: PluginWorkspacePanelProps & { target: string
             <ActiveRunStrip
               theme={theme}
               run={visible}
-              workspaceArchived={visibleArchived}
               drawerOpen={drawerOpen}
               onToggleDrawer={() => setDrawerOpen(!drawerOpen)}
               onStart={reason ? undefined : () => setCreating(true)}
               onReturnBoard={canReturnBoard ? () => showBoard() : undefined}
             />
-          ) : (
+          ) : !drawerOpen ? (
             <CompactOverseeCard
               key={visible.id}
               theme={theme}
@@ -1277,10 +1295,16 @@ function FactoryPanelContent(props: PluginWorkspacePanelProps & { target: string
               onStart={reason ? undefined : () => setCreating(true)}
               onReturnBoard={canReturnBoard ? () => showBoard() : undefined}
             />
-          )}
+          ) : null}
           {drawerOpen && <>
             <RunSummaryCard key={visible.id} props={props} run={visible} readOnly={panelReadOnly}
-              overview={foreignWorkspace} workspaceArchived={visibleArchived} showControls={attention} />
+              overview={foreignWorkspace} workspaceArchived={visibleArchived}
+              showArchivedTag={!attention}
+              showControls
+              onStart={!attention && !reason ? () => setCreating(true) : undefined}
+              onReturnBoard={!attention && canReturnBoard ? () => showBoard() : undefined}
+              drawerOpen={!attention ? drawerOpen : undefined}
+              onToggleDrawer={!attention ? () => setDrawerOpen(!drawerOpen) : undefined} />
             <View style={factoryStyles.row}>
               {panelSections.map(name => <FactoryButton key={name} theme={theme} size="sm" label={name} selected={section === name}
                 onPress={() => {

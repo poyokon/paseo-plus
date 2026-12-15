@@ -4,7 +4,6 @@ import { useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import { IMPERIAL_COPY } from "./model";
 import {
-  hasActiveOverviewFilters,
   type OverviewCounts,
   type OverviewDensity,
   type OverviewFilterState,
@@ -67,67 +66,38 @@ function ToolbarChip({ theme, label, onPress, selected, disabled, danger, count,
 function ToolbarOptions<T extends string>({ theme, label, options, value, onSelect }: {
   theme: FactoryTheme;
   label: string;
-  options: readonly (readonly [T, string])[];
+  options: readonly (readonly [T, string, number?, number?])[];
   value: T;
   onSelect(value: T): void;
 }) {
   return (
     <View style={[factoryStyles.row, { gap: 4, maxWidth: "100%" }]}>
       <FactoryText theme={theme} kind="small" tone="muted">{label}</FactoryText>
-      {options.map(([option, title]) => (
-        <ToolbarChip key={option} theme={theme} label={title} accessibilityLabel={`${label}：${title}`}
+      {options.map(([option, title, count, attention]) => (
+        <ToolbarChip key={option} theme={theme} label={title} count={count} attention={attention}
+          accessibilityLabel={count !== undefined ? `${label}：${title} ${count} 份` : `${label}：${title}`}
           selected={option === value} onPress={() => onSelect(option)} />
       ))}
     </View>
   );
 }
 
-function OverviewMetric({ theme, compact, label, count, selected, warning, onPress }: {
-  theme: FactoryTheme;
-  compact: boolean;
-  label: string;
-  count: number;
-  selected: boolean;
-  warning?: boolean;
-  onPress(): void;
-}) {
-  const { colors } = theme;
-  const color = warning ? colors.statusWarning : colors.foreground;
-  return (
-    <Pressable accessibilityRole="button" accessibilityLabel={`${label} ${count} 条`}
-      accessibilityState={{ selected }} onPress={onPress} style={({ pressed }) => ({
-        flexBasis: compact ? 78 : 96, flexGrow: 1, gap: 2, paddingHorizontal: 10, paddingVertical: 6,
-        borderRadius: 8, borderWidth: 1, borderColor: selected ? colors.accent : colors.border,
-        backgroundColor: selected ? colors.surface2 : colors.surface0, opacity: pressed ? 0.75 : 1,
-      })}>
-      <Text style={{ color, fontSize: theme.fontSize?.lg ?? 18, fontWeight: "700", fontVariant: ["tabular-nums"] }}>
-        {count}
-      </Text>
-      <Text style={{ color: warning ? color : colors.foregroundMuted, fontSize: theme.fontSize?.sm ?? 12 }}>
-        {label}
-      </Text>
-    </Pressable>
-  );
-}
-
 export function FactoryOverviewToolbar({
-  theme, layout, counts, filter, filteredCount, deletableFilteredCount,
+  theme, layout, counts, filter, deletableFilteredCount,
   managing, selectedCount, deleting, readOnly,
-  onChangeFilter, onResetFilter, onToggleManaging, onSelectAllDeletable,
+  onChangeFilter, onToggleManaging, onSelectAllDeletable,
   onClearSelection, onDeleteSelected,
 }: {
   theme: FactoryTheme;
   layout: PluginHostProps["layout"];
   counts: OverviewCounts;
   filter: OverviewFilterState;
-  filteredCount: number;
   deletableFilteredCount: number;
   managing: boolean;
   selectedCount: number;
   deleting: boolean;
   readOnly: boolean;
   onChangeFilter(patch: Partial<OverviewFilterState>): void;
-  onResetFilter(): void;
   onToggleManaging(): void;
   onSelectAllDeletable(): void;
   onClearSelection(): void;
@@ -137,12 +107,12 @@ export function FactoryOverviewToolbar({
   const { colors } = theme;
   const { compact } = layout;
   const deleteDisabled = readOnly || deleting || selectedCount === 0;
-  const metrics: readonly (readonly [OverviewStatusFilter, string, number])[] = [
-    ["all", "全部", counts.total],
-    ["attention", IMPERIAL_COPY.pending, counts.attention],
-    ["active", IMPERIAL_COPY.running, counts.active],
-    ["completed", IMPERIAL_COPY.done, counts.completed],
-    ["canceled", "已终止", counts.canceled],
+  const statusOptions: readonly (readonly [OverviewStatusFilter, string, number, number])[] = [
+    ["all", "全部", counts.total, 0],
+    ["attention", IMPERIAL_COPY.pending, counts.attention, counts.attention],
+    ["active", IMPERIAL_COPY.running, counts.active, 0],
+    ["completed", IMPERIAL_COPY.done, counts.completed, 0],
+    ["canceled", "已终止", counts.canceled, 0],
   ];
 
   if (confirmingDelete && (!managing || deleteDisabled)) setConfirmingDelete(false);
@@ -158,17 +128,6 @@ export function FactoryOverviewToolbar({
 
   return (
     <FactoryCard theme={theme} compact={compact}>
-      <View style={[factoryStyles.row, { gap: 6, alignItems: "stretch" }]}>
-        {metrics.map(([status, label, count]) => (
-          <OverviewMetric key={status} theme={theme} compact={compact} label={label} count={count}
-            selected={filter.status === status} warning={status === "attention" && count > 0}
-            onPress={() => changeFilter({ status: filter.status === status ? "all" : status })} />
-        ))}
-        <OverviewMetric theme={theme} compact={compact} label="已归档" count={counts.archived}
-          selected={filter.workspaceScope === "archived"}
-          onPress={() => changeFilter({ workspaceScope: filter.workspaceScope === "archived" ? "all" : "archived" })} />
-      </View>
-
       <View style={[factoryStyles.row, { gap: 6 }]}>
         <View style={{
           flexDirection: "row", alignItems: "center", flexBasis: compact ? "100%" : 300, flexGrow: 1,
@@ -191,14 +150,12 @@ export function FactoryOverviewToolbar({
             </Pressable>
           )}
         </View>
-        {hasActiveOverviewFilters(filter) && <ToolbarChip theme={theme} label="重置筛选"
-          onPress={() => dismissConfirmation(onResetFilter)} />}
-        {counts.deletable > 0 && !readOnly && <ToolbarChip theme={theme} label={managing ? "退出清理" : "批量清理"}
+        {(managing || (counts.deletable > 0 && !readOnly)) && <ToolbarChip theme={theme} label={managing ? "退出清理" : "批量清理"}
           selected={managing} disabled={deleting} onPress={() => dismissConfirmation(onToggleManaging)} />}
-        <View style={{ marginLeft: "auto" }}>
-          <FactoryText theme={theme} kind="small" tone="muted">显示 {filteredCount} / {counts.total} 条</FactoryText>
-        </View>
       </View>
+
+      <ToolbarOptions theme={theme} label="状态" options={statusOptions} value={filter.status}
+        onSelect={status => changeFilter({ status: filter.status === status ? "all" : status })} />
 
       {(counts.projects.length > 1 || filter.project !== null) && (
         <View style={[factoryStyles.row, { gap: 4 }]}>
@@ -206,7 +163,7 @@ export function FactoryOverviewToolbar({
             onPress={() => changeFilter({ project: null })} />
           {counts.projects.map(({ name, count, attention }) => (
             <ToolbarChip key={name} theme={theme} label={name} count={count} attention={attention}
-              accessibilityLabel={`${name} ${count} 条${attention > 0 ? `，${attention} 条${IMPERIAL_COPY.pending}` : ""}`}
+              accessibilityLabel={`${name} ${count} 份${attention > 0 ? `，${attention} 份${IMPERIAL_COPY.pending}` : ""}`}
               selected={filter.project === name} onPress={() => changeFilter({ project: name })} />
           ))}
         </View>
@@ -226,7 +183,7 @@ export function FactoryOverviewToolbar({
       {managing && (
         <View style={{ gap: 6, paddingTop: 8, borderTopWidth: 1, borderColor: colors.border }}>
           <View style={[factoryStyles.row, { gap: 6 }]}>
-            <FactoryText theme={theme} kind="small">已选 {selectedCount} 条终态记录</FactoryText>
+            <FactoryText theme={theme} kind="small">已选 {selectedCount} 份终态记录</FactoryText>
             <ToolbarChip theme={theme} label={`全选当前可清理（${deletableFilteredCount}）`}
               disabled={readOnly || deleting || deletableFilteredCount === 0}
               onPress={() => dismissConfirmation(onSelectAllDeletable)} />
@@ -234,8 +191,6 @@ export function FactoryOverviewToolbar({
               onPress={() => dismissConfirmation(onClearSelection)} />
             <ToolbarChip theme={theme} label={deleting ? "正在删除…" : "删除已选"} danger disabled={deleteDisabled}
               onPress={() => setConfirmingDelete(true)} />
-            <ToolbarChip theme={theme} label="完成" disabled={deleting}
-              onPress={() => dismissConfirmation(onToggleManaging)} />
           </View>
           {confirmingDelete && !deleteDisabled && (
             <View style={[factoryStyles.row, {
@@ -244,7 +199,7 @@ export function FactoryOverviewToolbar({
             }]}>
               <Icon name="AlertTriangle" size={14} color={colors.statusDanger} />
               <FactoryText theme={theme} kind="small" tone="danger">
-                确认永久删除这 {selectedCount} 条已结束记录？此操作不可撤销。
+                确认永久删除这 {selectedCount} 份已结束记录？此操作不可撤销。
               </FactoryText>
               <ToolbarChip theme={theme} label="确认删除" danger onPress={() => dismissConfirmation(onDeleteSelected)} />
               <ToolbarChip theme={theme} label="取消" onPress={() => setConfirmingDelete(false)} />

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
 import test from "node:test";
-import type { FactoryOverviewSnapshot, FactoryGate, FactoryProfileInfo, FactoryRun, FactorySettings } from "../../shared/factory";
+import type { FactoryOverviewSnapshot, FactoryGate, FactoryProfileInfo, FactoryRun, FactorySettings, FactoryTimelineData } from "../../shared/factory";
 
 const sourceDir = new URL("../../", import.meta.url).href;
 const loader = registerHooks({
@@ -17,7 +17,8 @@ const loader = registerHooks({
 const { FACTORY_SCREEN_ID, FACTORY_STAGE_IDS, FACTORY_STAGE_META, FactoryRunSchema, FactorySettingsSchema, canRejectRework, manualCompleteTarget } = await import("../../shared/factory");
 const {
   showStartedFactory, FLOW_MAIN_STAGES, IMPERIAL_COPY, buildDecisionBrief, buildFlowView, buildRosterCards,
-  formatDetailSubtitle, formatElapsed, formatRunElapsed, formatRunProgressSummary, pickWorkspaceRun,
+  formatDetailSubtitle, formatElapsed, formatRunElapsed, formatRunProgressSummary, formatRunStageSummary,
+  formatStageElapsedLabel, pickWorkspaceRun,
   runProgressFraction, summarizeWorkspaceBadge, navigateFactoryAgent, permissionDisabled, localCheckHint,
   buildFlowGrid, deriveRunStatus, deriveStageStatus, needsUserAttention, runStatusPresentation, factoryPlatformName,
   gateDecision, stageTitle, safeFactoryUrl, runTitle, isWorkspaceArchived, isRunWorkspaceArchived,
@@ -953,10 +954,9 @@ test("buildDecisionBrief summarizes permissions, all gate kinds, paused and fail
       title: "运行本地测试", description: "执行 `npm test` 验证改动。",
     },
   });
-  const permBrief = buildDecisionBrief(permRun);
+  const permBrief = buildDecisionBrief(permRun, true);
   assert.equal(permBrief.headline, "运行本地测试");
   assert.deepEqual(permBrief.facts, [
-    { label: "测试请求授权", tone: "warning" },
     { label: "shell", tone: "muted" },
   ]);
   assert.equal(permBrief.summary, "执行 npm test 验证改动。");
@@ -967,8 +967,8 @@ test("buildDecisionBrief summarizes permissions, all gate kinds, paused and fail
     pendingPermission: {
       permissionId: "p2", agentId: "a1", role: "developer", name: "edit", title: "edit", description: null,
     },
-  }));
-  assert.deepEqual(sameNamePerm.facts, [{ label: "开发请求授权", tone: "warning" }]);
+  }), true);
+  assert.deepEqual(sameNamePerm.facts, []);
   assert.equal(sameNamePerm.summary, "");
   assert.equal(sameNamePerm.hasMoreDetails, false);
 
@@ -980,7 +980,7 @@ test("buildDecisionBrief summarizes permissions, all gate kinds, paused and fail
       repoVisibility: "public", title: "feat: 决策案头", body: "## 需求\n优化界面",
     },
   };
-  const issueBrief = buildDecisionBrief(factoryRun({ status: "waiting_gate", pendingGate: issueGate }));
+  const issueBrief = buildDecisionBrief(factoryRun({ status: "waiting_gate", pendingGate: issueGate }), true);
   assert.equal(issueBrief.headline, "feat: 决策案头");
   assert.deepEqual(issueBrief.facts, [
     { label: "GitHub", tone: "info" },
@@ -1013,7 +1013,7 @@ test("buildDecisionBrief summarizes permissions, all gate kinds, paused and fail
   const testStage = releaseRun.stages.find(s => s.id === "test")!;
   testStage.status = "passed";
   testStage.artifacts.verificationCommands = ["npm run typecheck", "npm test"];
-  const releaseBrief = buildDecisionBrief(releaseRun);
+  const releaseBrief = buildDecisionBrief(releaseRun, true);
   assert.equal(releaseBrief.headline, "feat(factory): decision-first desk");
   assert.deepEqual(releaseBrief.facts, [
     { label: "改动 3 文件", tone: "info" },
@@ -1041,7 +1041,7 @@ test("buildDecisionBrief summarizes permissions, all gate kinds, paused and fail
       issue: { platform: "github", repo: "org/repo", number: 42, url: "https://github.com/org/repo/issues/42" },
     },
   };
-  const closeBrief = buildDecisionBrief(factoryRun({ status: "waiting_gate", currentStageId: "close_gate", pendingGate: closeGate }));
+  const closeBrief = buildDecisionBrief(factoryRun({ status: "waiting_gate", currentStageId: "close_gate", pendingGate: closeGate }), true);
   assert.equal(closeBrief.headline, "PR #28 · org/repo");
   assert.deepEqual(closeBrief.facts, [
     { label: "GitHub", tone: "info" },
@@ -1070,7 +1070,7 @@ test("buildDecisionBrief summarizes permissions, all gate kinds, paused and fail
   };
   const reworkBrief = buildDecisionBrief(factoryRun({
     status: "waiting_gate", reworkCount: 3, maxAutoRework: 3, pendingGate: reworkGate,
-  }));
+  }), true);
   assert.equal(reworkBrief.headline, "返工次数超限，确认继续一次");
   assert.deepEqual(reworkBrief.facts, [{ label: "返工 3 / 3", tone: "warning" }]);
 
@@ -1084,7 +1084,7 @@ test("buildDecisionBrief summarizes permissions, all gate kinds, paused and fail
   stageApprovalRun.stages.find(s => s.id === "test")!.status = "passed";
   stageApprovalRun.stages.find(s => s.id === "test")!.artifacts.changedFiles = ["x.ts"];
   stageApprovalRun.stages.find(s => s.id === "test")!.artifacts.verificationCommands = ["npm test"];
-  const stageBrief = buildDecisionBrief(stageApprovalRun);
+  const stageBrief = buildDecisionBrief(stageApprovalRun, true);
   assert.equal(stageBrief.headline, "准予进入内部交付");
   assert.deepEqual(stageBrief.facts, [
     { label: "主管", tone: "muted" },
@@ -1113,7 +1113,6 @@ test("buildDecisionBrief summarizes permissions, all gate kinds, paused and fail
     { label: "执行合并清理", tone: "muted" },
     { label: "PR 已关闭或合并", tone: "danger" },
     { label: "第 2 次", tone: "warning" },
-    { label: "工作区已归档", tone: "muted" },
     { label: "PR #28", tone: "info" },
     { label: "SHA a1b2c3d4", tone: "muted" },
   ]);
@@ -1123,11 +1122,8 @@ test("buildDecisionBrief summarizes permissions, all gate kinds, paused and fail
   const pausedRun = factoryRun({ status: "paused", currentStageId: "implement", currentRole: "developer" });
   pausedRun.stages.find(s => s.id === "implement")!.summary = "等待上游接口确认";
   const pausedBrief = buildDecisionBrief(pausedRun, true);
-  assert.equal(pausedBrief.headline, "差事已暂缓 · 研发实现");
-  assert.deepEqual(pausedBrief.facts, [
-    { label: "开发", tone: "muted" },
-    { label: "工作区已归档", tone: "muted" },
-  ]);
+  assert.equal(pausedBrief.headline, "研发实现 · 开发");
+  assert.deepEqual(pausedBrief.facts, []);
   assert.equal(pausedBrief.summary, "等待上游接口确认");
 
   const failedRun = factoryRun({
@@ -1140,13 +1136,15 @@ test("buildDecisionBrief summarizes permissions, all gate kinds, paused and fail
   };
   failedRun.stages.find(s => s.id === "close_gate")!.status = "passed";
   failedRun.stages.find(s => s.id === "closing")!.error = "远端分支保护拒绝推送";
-  const failedBrief = buildDecisionBrief(failedRun);
-  assert.equal(failedBrief.headline, "执行合并清理受阻失败");
+  const failedBrief = buildDecisionBrief(failedRun, true);
+  assert.equal(failedBrief.headline, "执行合并清理 · 主管");
   assert.deepEqual(failedBrief.facts, [
-    { label: "主管", tone: "muted" },
     { label: "PR #28", tone: "info" },
   ]);
   assert.equal(failedBrief.summary, "远端分支保护拒绝推送");
+  for (const brief of [permBrief, sameNamePerm, issueBrief, releaseBrief, closeBrief, reworkBrief, stageBrief, manualBrief, pausedBrief, failedBrief]) {
+    assert.ok(!brief.facts.some(fact => fact.label === "工作区已归档"));
+  }
 });
 
 test("runProgressFraction tracks completed, skipped and current stages cleanly and IMPERIAL_COPY is populated", () => {
@@ -1174,9 +1172,11 @@ test("runProgressFraction tracks completed, skipped and current stages cleanly a
   assert.deepEqual(runProgressFraction(sparseMid), { completed: 4, total: 10, ratio: 4 / 10 });
 
   assert.equal(IMPERIAL_COPY.desk, "御批案头");
+  assert.equal(IMPERIAL_COPY.openWorkspace, "进工作区");
   assert.equal(IMPERIAL_COPY.approveClose, "准奏 · 合并结案");
   assert.equal(IMPERIAL_COPY.completeVerified, "核验已合并 · 结案");
   assert.ok(Object.values(IMPERIAL_COPY).every(value => value.trim().length > 0));
+  assert.deepEqual(runStatusPresentation(factoryRun({ status: "canceled" })), ["已终止", "muted"]);
 });
 
 test("formatDetailSubtitle omits project and workspace names already present in runTitle or run.title", () => {
@@ -1231,6 +1231,32 @@ test("formatDetailSubtitle omits project and workspace names already present in 
     title: "优化详情页",
   });
   assert.equal(formatDetailSubtitle(sameProjectAndWorkspace), "poyokon/dev/paseo-plus");
+
+  const longWorkspace = "这是一个超过三十九个字符的超长工作区名称用来验证默认流水线前缀截断后仍可去重";
+  const truncatedWorkspace = factoryRun({
+    id: "683dfd99",
+    projectName: "poyokon/dev/paseo-plus",
+    workspaceName: longWorkspace,
+    title: "短标题",
+  });
+  assert.equal(formatDetailSubtitle(truncatedWorkspace), "poyokon/dev/paseo-plus");
+
+  const longProject = "very-long-organization-name/very-long-repository-name-exceeding-39-chars";
+  const truncatedProject = factoryRun({
+    id: "683dfd99",
+    projectName: longProject,
+    workspaceName: "短标题",
+    title: "短标题",
+  });
+  assert.equal(formatDetailSubtitle(truncatedProject), "");
+
+  const shortWorkspacePrefixOfProject = factoryRun({
+    id: "683dfd99",
+    projectName: "app-server",
+    workspaceName: "app",
+    title: "修复接口",
+  });
+  assert.equal(formatDetailSubtitle(shortWorkspacePrefixOfProject), "app-server");
 });
 
 test("formatRunProgressSummary and formatRunElapsed stay consistent with 10 flowchart tiles and show total elapsed on terminal runs", () => {
@@ -1321,4 +1347,134 @@ test("buildFlowView marks rework active only while rework is live, paused, waiti
     },
   });
   assert.equal(buildFlowView(escalatedRework).rework.active, true);
+});
+
+test("formatRunStageSummary omits terminal role noise and formats rework concisely across runs and timeline cards", () => {
+  const completedClean = factoryRun({
+    status: "completed", currentStageId: "completed", currentRole: "supervisor",
+    createdAt: startedAt, updatedAt, completedAt: updatedAt, reworkCount: 0,
+  });
+  assert.equal(formatRunStageSummary(completedClean), "总耗时 1 分 30 秒 · 一次通过");
+
+  const completedWithRework = factoryRun({
+    status: "completed", currentStageId: "completed", currentRole: "supervisor",
+    createdAt: startedAt, updatedAt, completedAt: updatedAt, reworkCount: 3, maxAutoRework: 3,
+  });
+  assert.equal(formatRunStageSummary(completedWithRework), "总耗时 1 分 30 秒 · 历史返工 3 轮");
+
+  const completedInvalidElapsed = factoryRun({
+    status: "completed", currentStageId: "completed",
+    createdAt: updatedAt, updatedAt: startedAt, completedAt: startedAt, reworkCount: 2,
+  });
+  assert.equal(formatRunStageSummary(completedInvalidElapsed), "已办结 · 历史返工 2 轮");
+  assert.equal(formatRunStageSummary({ ...completedInvalidElapsed, reworkCount: 0 }), "已办结");
+
+  const timelineBase: FactoryTimelineData = {
+    runId: "r1", workspaceId: "w1", title: "测试任务", status: "completed",
+    currentStageId: "completed", currentRole: "supervisor", reworkCount: 0, maxAutoRework: 3,
+    summary: "", pendingPermission: null, skippedCoreStages: [], pendingGateTitle: null,
+  };
+  assert.equal(formatRunStageSummary(timelineBase), "已办结");
+  assert.equal(formatRunStageSummary({ ...timelineBase, reworkCount: 3 }), "已办结 · 历史返工 3 轮");
+  assert.equal(formatRunStageSummary({ ...timelineBase, status: "canceled", currentStageId: "review", reworkCount: 0 }), "终止于 代码评审");
+  assert.equal(formatRunStageSummary({ ...timelineBase, status: "canceled", currentStageId: "review", reworkCount: 2 }), "终止于 代码评审 · 返工 2 轮");
+  assert.equal(formatRunStageSummary({ ...timelineBase, status: "running", currentStageId: "implement", currentRole: "developer", reworkCount: 1 }), "研发实现 · 开发 · 返工 1/3");
+
+  const canceledGithub = factoryRun({
+    status: "canceled", currentStageId: "review", currentRole: "reviewer",
+    issuePlatform: "github", reworkCount: 2, maxAutoRework: 3,
+  });
+  assert.equal(formatRunStageSummary(canceledGithub), "终止于 GitHub 评审 · 返工 2 轮");
+  assert.equal(formatRunStageSummary({ ...canceledGithub, reworkCount: 0 }), "终止于 GitHub 评审");
+
+  const activeRun = factoryRun({
+    status: "waiting_gate", currentStageId: "release_gate", currentRole: "supervisor", reworkCount: 1, maxAutoRework: 3,
+  });
+  assert.equal(formatRunStageSummary(activeRun), "确认发布 · 主管 · 返工 1/3");
+  assert.equal(formatRunStageSummary({ ...activeRun, reworkCount: 0 }), "确认发布 · 主管");
+});
+
+test("waiting gate elapsed ticks live, instant gates stay silent, and roster filters out terminal completed stage", () => {
+  const gateOpenedAt = "2026-01-01T00:01:30.000Z";
+  const twoMinutesLater = Date.parse("2026-01-01T00:03:30.000Z");
+  const waitingRelease = factoryRun({
+    status: "waiting_gate",
+    currentStageId: "release_gate",
+    currentRole: "supervisor",
+    createdAt: startedAt,
+    updatedAt: gateOpenedAt,
+    pendingGate: { ...gate, createdAt: gateOpenedAt },
+  });
+  waitingRelease.stages.find(s => s.id === "release_gate")!.startedAt = gateOpenedAt;
+  assert.equal(formatRunElapsed(waitingRelease, twoMinutesLater), "已等待 2 分 0 秒");
+  assert.equal(formatStageElapsedLabel(waitingRelease, "release_gate", twoMinutesLater), "已等待 2 分 0 秒");
+  assert.equal(formatStageElapsedLabel(waitingRelease, "completed", twoMinutesLater), null);
+
+  const waitingWithoutGateObject = factoryRun({
+    status: "waiting_gate",
+    currentStageId: "close_gate",
+    createdAt: startedAt,
+    updatedAt: gateOpenedAt,
+    pendingGate: null,
+  });
+  waitingWithoutGateObject.stages.find(s => s.id === "close_gate")!.startedAt = gateOpenedAt;
+  assert.equal(formatRunElapsed(waitingWithoutGateObject, twoMinutesLater), "已等待 2 分 0 秒");
+  assert.equal(formatStageElapsedLabel(waitingWithoutGateObject, "close_gate", twoMinutesLater), "已等待 2 分 0 秒");
+
+  const completedAt = "2026-01-01T00:05:00.000Z";
+  const finishedRun = factoryRun({
+    status: "completed",
+    currentStageId: "completed",
+    currentRole: "supervisor",
+    createdAt: startedAt,
+    updatedAt: completedAt,
+    completedAt,
+  });
+  const releaseStage = finishedRun.stages.find(s => s.id === "release_gate")!;
+  releaseStage.startedAt = gateOpenedAt;
+  releaseStage.finishedAt = gateOpenedAt;
+  releaseStage.status = "passed";
+  const closeGateStage = finishedRun.stages.find(s => s.id === "close_gate")!;
+  closeGateStage.startedAt = "2026-01-01T00:02:00.000Z";
+  closeGateStage.finishedAt = "2026-01-01T00:02:45.000Z";
+  closeGateStage.status = "passed";
+  const closingStage = finishedRun.stages.find(s => s.id === "closing")!;
+  closingStage.startedAt = "2026-01-01T00:03:00.000Z";
+  closingStage.finishedAt = "2026-01-01T00:04:10.000Z";
+  closingStage.status = "passed";
+  const completedStage = finishedRun.stages.find(s => s.id === "completed")!;
+  completedStage.startedAt = completedAt;
+  completedStage.finishedAt = completedAt;
+  completedStage.status = "passed";
+  finishedRun.history.push({
+    id: "h-term", at: completedAt, stageId: "completed", role: "supervisor", event: "completed", detail: "完成", agentId: "sup-agent",
+  });
+
+  assert.equal(formatStageElapsedLabel(finishedRun, "release_gate", Date.parse(completedAt)), null);
+  assert.equal(formatStageElapsedLabel(finishedRun, "close_gate", Date.parse(completedAt)), "耗时 45 秒");
+  assert.equal(formatStageElapsedLabel(finishedRun, "closing", Date.parse(completedAt)), "耗时 1 分 10 秒");
+  assert.equal(formatStageElapsedLabel(finishedRun, "completed", Date.parse(completedAt)), "总耗时 5 分 0 秒");
+  assert.equal(formatStageElapsedLabel(finishedRun, "design", Date.parse(completedAt)), null);
+
+  const roster = buildRosterCards(finishedRun, [], {}, Date.parse(completedAt));
+  const supervisor = roster.find(card => card.role === "supervisor")!;
+  assert.equal(supervisor.stageId, "closing");
+  assert.equal(supervisor.elapsed, "1 分 10 秒");
+
+  const terminalOnlyRun = factoryRun({
+    status: "completed",
+    currentStageId: "completed",
+    currentRole: "supervisor",
+    createdAt: startedAt,
+    updatedAt: completedAt,
+    completedAt,
+  });
+  terminalOnlyRun.stages.find(s => s.id === "completed")!.startedAt = completedAt;
+  terminalOnlyRun.stages.find(s => s.id === "completed")!.finishedAt = completedAt;
+  terminalOnlyRun.history.push({
+    id: "h-term-only", at: completedAt, stageId: "completed", role: "supervisor", event: "completed", detail: "完成", agentId: "sup-agent",
+  });
+  const supervisorOnly = buildRosterCards(terminalOnlyRun, [], {}, Date.parse(completedAt)).find(card => card.role === "supervisor")!;
+  assert.equal(supervisorOnly.stageId, null);
+  assert.equal(supervisorOnly.elapsed, "—");
 });

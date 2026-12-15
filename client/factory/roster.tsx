@@ -2,10 +2,12 @@ import { useSettings, type PluginSurfaceProps } from "@getpaseo/plugin/client";
 import { Icon } from "@getpaseo/plugin/client/ui";
 import { useCallback, useState } from "react";
 import { AccessibilityInfo, Animated, View } from "react-native";
-import { factorySettings, type FactoryOverviewSnapshot, type FactoryRun } from "../../shared/factory";
+import { FACTORY_STAGE_META, factorySettings, type FactoryOverviewSnapshot, type FactoryRun } from "../../shared/factory";
 import { FactoryButton, FactoryCard, factoryStyles, FactoryTag, FactoryText, toneColor, useOpenAgent } from "./ui";
 import { useFactoryClock } from "./store";
-import { buildRosterCards, stageTitle, runStatusPresentation, type FactoryTone } from "./model";
+import {
+  buildRosterCards, formatStageElapsedLabel, runStatusPresentation, stageTitle, type FactoryTone,
+} from "./model";
 
 const AGENT_STATUS: Record<string, [string, FactoryTone]> = {
   initializing: ["启动中", "info"],
@@ -62,7 +64,7 @@ export function FactoryRoster({
   const openAgent = useOpenAgent(run.workspaceId, navigation, hostId, overview, workspaceArchived);
   const settings = useSettings(factorySettings);
   const [expanded, setExpanded] = useState(false);
-  const now = useFactoryClock(run.status === "running");
+  const now = useFactoryClock(run.status === "running" || run.status === "waiting_gate");
   const cards = buildRosterCards(run, snapshot.profiles,
     settings.status === "ready" ? settings.values.roleProfileIds : {}, now, snapshot.roleBindings);
   const active = cards.filter(card => card.current || card.stageId || card.agentId)
@@ -79,6 +81,13 @@ export function FactoryRoster({
           const [label, tone] = card.current
             ? runStatusPresentation(run)
             : card.status ? AGENT_STATUS[card.status] ?? [card.status, "muted"] as const : ["待分派", "muted"] as const;
+          const elapsedLabel = !card.stageId
+            ? null
+            : card.current && card.stageId === run.currentStageId && run.status === "waiting_gate"
+              ? formatStageElapsedLabel(run, card.stageId, now)
+              : card.elapsed === "—" || (FACTORY_STAGE_META[card.stageId].isGate && card.elapsed === "0 秒")
+                ? null
+                : card.elapsed;
           return (
             <View key={card.role} style={{
               flexBasis: layout.compact ? "100%" : 208, flexGrow: 1, flexShrink: 1, maxWidth: "100%", minWidth: 0,
@@ -99,9 +108,9 @@ export function FactoryRoster({
                 {card.provider ? `${card.provider} / ` : ""}{card.model}
               </FactoryText>}
               {card.stageId && <FactoryText theme={theme} kind="small" tone="muted">
-                {stageTitle(run, card.stageId)}{card.elapsed === "—" ? "" : ` · ${card.elapsed}`}
+                {stageTitle(run, card.stageId)}{elapsedLabel ? ` · ${elapsedLabel}` : ""}
               </FactoryText>}
-              {agentId && (!(overview || workspaceArchived) || navigation) && (
+              {agentId && !workspaceArchived && (!overview || Boolean(navigation)) && (
                 <FactoryButton theme={theme} label="查看对话" icon="MessagesSquare" onPress={() => openAgent(agentId)} />
               )}
             </View>
