@@ -1413,7 +1413,8 @@ test("factory stage boundaries precede even a permissive medium-risk reviewer", 
       }
       await check(edit, stageId === "implement" || stageId === "rework");
       await check(command("git status"), true);
-      await check(fileRequest("view_file", {}, { type: "read", filePath: "../sdk/index.d.ts" }), false);
+      await check(fileRequest("view_file", {}, { type: "read", filePath: "../sdk/index.d.ts" }), true);
+      await check(fileRequest("view_file", {}, { type: "read", filePath: "../.env" }), false);
       await check(command("sed -n '1,20p' ../sdk/index.d.ts"), true);
       if (stageId === "closing") {
         await check(command("gh pr merge 42 --squash"), false);
@@ -1575,11 +1576,12 @@ test("implement and rework verify existing ancestors and both rename paths again
   }
 });
 
-test("related roots allow verified read-only source files and recheck every ancestor", async t => {
+test("stage read-only file tools allow non-sensitive external artifacts and nonexistent paths while blocking secrets, symlinks and external writes", async t => {
   const dir = await temp(t);
   const main = join(dir, "main");
   const cwd = join(dir, "task");
   const sdk = join(dir, "sdk");
+  const evidence = join(dir, "runtime", "tmp", "render", "job1", "evidence");
   const git = (...args: string[]) => execFileSync("git", args, { cwd: main });
   await mkdir(main);
   git("init", "-q");
@@ -1595,18 +1597,14 @@ test("related roots allow verified read-only source files and recheck every ance
   await writeFile(join(sdk, "id_rsa"), "");
   await writeFile(join(sdk, "key.pem"), "");
   await symlink(join(sdk, "index.d.ts"), join(sdk, "link.ts"));
+  await mkdir(evidence, { recursive: true });
+  await writeFile(join(evidence, "README.md"), "verified");
   const read = (filePath: string, name = "view_file") => fileRequest(name, {}, { type: "read", filePath });
   const relative = "../main/node_modules/demo/index.d.ts";
-  assert.deepEqual(await stageRequest("test", read("../sdk/index.d.ts"), { cwd }), [0, 0]);
-  const manifest = join(cwd, "package.json");
-  for (const spec of ["file:../sdk", "file:../sdk/", "link:../sdk", "link:../sdk/", "file:../sdk//",
-    "file:../sdk/../sdk", "workspace:../sdk/", "https://example.org/sdk/"]) {
-    await writeFile(manifest, JSON.stringify({ devDependencies: { sdk: spec } }));
-    const allowed = ["file:../sdk", "file:../sdk/", "link:../sdk", "link:../sdk/"].includes(spec);
-    assert.deepEqual(await stageRequest("test", read("../sdk/index.d.ts"), { cwd }), allowed ? [1, 1] : [0, 0], spec);
-  }
-  await writeFile(manifest, JSON.stringify({ devDependencies: { sdk: "file:../sdk/" } }));
-  for (const path of [relative, join(cwd, relative), "../sdk/index.d.ts", join(sdk, "index.d.ts"), "../sdk/screen.png", "../sdk/package.json"]) {
+  for (const path of [
+    relative, join(cwd, relative), "../sdk/index.d.ts", join(sdk, "index.d.ts"), "../sdk/screen.png",
+    "../sdk/package.json", "../runtime/tmp/render/job1/evidence/README.md", "../sdk/missing.ts",
+  ]) {
     for (const name of ["view_file", "read_file", "view_file_outline"]) {
       assert.deepEqual(await stageRequest("test", read(path, name), { cwd }), [1, 1], path);
     }
@@ -1614,12 +1612,9 @@ test("related roots allow verified read-only source files and recheck every ance
     assert.deepEqual(await stageRequest("rework", fileRequest("rename_file", {},
       { type: "edit", oldPath: "package.json", newPath: path }), { cwd }), [0, 0]);
   }
-  for (const name of [".env", "id_rsa", "key.pem", "link.ts", "missing.ts", "link/../index.d.ts"]) {
-    assert.deepEqual(await stageRequest("design", read("../sdk/" + name), { cwd }), [0, 0]);
+  for (const name of [".env", "id_rsa", "key.pem", "link.ts", "link/../index.d.ts"]) {
+    assert.deepEqual(await stageRequest("design", read("../sdk/" + name), { cwd }), [0, 0], name);
   }
-  assert.deepEqual(await stageRequest("test", read("../sdk/index.d.ts"), {
-    cwd, during: () => writeFile(manifest, "{}"),
-  }), [1, 0]);
   assert.deepEqual(await stageRequest("test", read(relative), { cwd, during: async () => {
     await rename(join(main, "node_modules", "demo"), join(main, "old"));
     await symlink(sdk, join(main, "node_modules", "demo"));
@@ -2042,10 +2037,11 @@ test("stage reads restrict global guidance to verified documentation and recheck
   await symlink(file, join(docs, "linked.md"));
   await symlink(skill, join(docs, "linked"));
   await link(file, join(docs, "hard.md"));
-  for (const target of [join(agents, "other.md"), join(home, "other.md"), join(docs, ".internal", "guide.md"),
+  for (const target of [join(agents, "other.md"), join(docs, ".internal", "guide.md"),
     join(docs, "large.md"), join(docs, "config.md"), join(docs, "sample.md"), join(docs, "linked.md"), join(docs, "linked", "SKILL.md"), join(docs, "hard.md")]) {
     assert.deepEqual(await stageRequest("test", read(target), { cwd }), [0, 0], target);
   }
+  assert.deepEqual(await stageRequest("test", read(join(home, "other.md")), { cwd }), [1, 1]);
   assert.deepEqual(await stageRequest("test", read(guide), { cwd, during: async () => {
     await rename(docs, join(agents, "old"));
     await symlink(join(agents, "old"), docs);
@@ -2276,5 +2272,14 @@ test("factory review preserves bounded tool identity and full command metadata",
     for (const cmd of ["node -e 'console.log(1)'", "git branch new", "git stash", "git tag v1", "go env -w X=Y", "echo hi > out"]) {
       assert.deepEqual(await stageRequest(stage, command(cmd)), [0, 0], stage + " " + cmd);
     }
+  }
+  const resolveThread = `gh api graphql -f query='mutation { resolveReviewThread(input: {threadId: "PRRT_kwDOExample123"}) { thread { id isResolved } } }'`;
+  const otherMutation = `gh api graphql -f query='mutation { mergePullRequest(input: {pullRequestId: "PR_1"}) { pullRequest { merged } } }'`;
+  for (const stage of ["review", "closing"] as const) {
+    assert.deepEqual(await stageRequest(stage, command(resolveThread)), [1, 1], stage + " resolveThread");
+    assert.deepEqual(await stageRequest(stage, command(otherMutation)), [0, 0], stage + " otherMutation");
+  }
+  for (const stage of ["intake", "design", "implement", "rework", "test", "deliver"] as const) {
+    assert.deepEqual(await stageRequest(stage, command(resolveThread)), [0, 0], stage + " resolveThread");
   }
 });

@@ -192,6 +192,49 @@ async function verifyGuidance(path: string, expected: Stats, signal: AbortSignal
   }
 }
 
+const BLOCKED_STAGE_READ_PREFIXES = [
+  "/etc", "/private/etc", "/var/db", "/private/var/db", "/System/Library/Keychains",
+];
+
+function blockedStageReadPath(target: string): boolean {
+  const normalized = process.platform === "darwin" && /^\/(?:tmp|var)(?:\/|$)/.test(target) ? "/private" + target : target;
+  if (factorySensitive(normalized)) return true;
+  if (BLOCKED_STAGE_READ_PREFIXES.some(prefix => inside(prefix, normalized))) return true;
+  const library = join(homedir(), "Library");
+  if (["Keychains", "Cookies", "Application Support"].some(sub => inside(join(library, sub), normalized))) return true;
+  const segments = normalized.split(sep).filter(Boolean);
+  return segments.some(part =>
+    part.startsWith(".") ||
+    /^(?:Keychains?|Cookies|Login Data|auth\.json)$/i.test(part) ||
+    /(?:credential|password|passwd|keychain|id_(?:rsa|ed25519|ecdsa|dsa))/i.test(part),
+  );
+}
+
+async function stageReadProof(target: string, key: string, signal: AbortSignal) {
+  const resolved = process.platform === "darwin" && /^\/(?:tmp|var)(?:\/|$)/.test(target) ? "/private" + target : target;
+  if (blockedStageReadPath(resolved)) throw new Error("Sensitive target");
+  signal.throwIfAborted();
+  const info = await lstat(resolved).catch(error => {
+    if (error && typeof error === "object" && "code" in error && error.code === "ENOENT") return null;
+    throw error;
+  });
+  if (!info) return { key, target: resolved, missing: true };
+  if (info.isSymbolicLink() || !info.isFile() || info.nlink !== 1) throw new Error("Indirect local target");
+  const canonical = await realpath(resolved);
+  if (canonical !== resolved || blockedStageReadPath(canonical)) throw new Error("Indirect local target");
+  return {
+    key,
+    target: resolved,
+    device: info.dev,
+    inode: info.ino,
+    mode: info.mode,
+    uid: info.uid,
+    gid: info.gid,
+    modified: info.ctimeMs,
+    size: info.size,
+  };
+}
+
 async function toolProof(op: Extract<Operation, { kind: "tool" }>, cwd: string, signal: AbortSignal, stageReview: boolean) {
   if (op.mcp?.server === "github" || !(op.filePath || op.oldPath || op.newPath)) return null;
   const root = await realpath(cwd);
@@ -215,6 +258,10 @@ async function toolProof(op: Extract<Operation, { kind: "tool" }>, cwd: string, 
     const guidance = guidanceRoot(requested, target);
     if (guidance || !inside(root, target)) {
       if (guidance && !stageRead) throw new Error("Guidance is read only");
+      if (stageRead && !guidance) {
+        entries.push(await stageReadProof(target, key, signal));
+        continue;
+      }
       if (stageRead ? factorySensitive(target) : sensitive(target, false)) throw new Error("Sensitive target");
       const temp = read && !guidance ? await tempReadRoot(root, requested, target) : undefined;
       const related = guidance ?? temp?.root ?? (read ? await relatedReadRoot(root, target, signal) : undefined);
@@ -236,7 +283,7 @@ async function toolProof(op: Extract<Operation, { kind: "tool" }>, cwd: string, 
       signal.throwIfAborted();
       current = join(current, part);
       const info = await lstat(current).catch(error => {
-        if (create && error.code === "ENOENT") return null;
+        if ((create || (stageRead && !guidance)) && error.code === "ENOENT") return null;
         throw error;
       });
       if (!info) break;

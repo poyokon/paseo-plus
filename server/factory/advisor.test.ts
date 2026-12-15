@@ -138,9 +138,9 @@ test("invalid model action falls back to smart deterministic advisory for enviro
     readBackendSettings: async () => DEFAULT_NEXT_PROMPT_SETTINGS,
     complete: async () => [JSON.stringify({
       verdict: "bad action",
-      recommendedAction: "allow",
+      recommendedAction: "skip",
       recommendedLabel: "非法动作",
-      reason: "gate cannot use permission allow",
+      reason: "manual_intervention gate cannot use skip",
     })],
   });
   const envResult = await advisor.advise({
@@ -208,4 +208,26 @@ test("pending permission advisory supports read_file allow recommendation and re
     signal: new AbortController().signal,
   });
   assert.equal(archived, null);
+
+  let permInstruction = "";
+  const normalizingAdvisor = new FactoryAdvisor({
+    readBackendSettings: async () => DEFAULT_NEXT_PROMPT_SETTINGS,
+    complete: async (instruction) => {
+      permInstruction = instruction;
+      return [JSON.stringify({
+        verdict: "启奏皇上，主管欲将已修毕的 PR 评审讨论标为已解决。",
+        recommendedAction: "approve",
+        recommendedLabel: "准行标记已解决",
+        reason: "此属正常收尾动作，无损代码与分支。",
+        risk: null,
+        suggestedNote: null,
+        alternatives: [{ action: "reject_rework", label: "驳回", reason: "暂不标为已解决。" }],
+      })];
+    },
+  });
+  const normalized = await normalizingAdvisor.advise({ run, tone: "imperial", signal: new AbortController().signal });
+  assert.match(permInstruction, /allow 或 deny/);
+  assert.equal(normalized?.source, "model");
+  assert.equal(normalized?.recommendedAction, "allow");
+  assert.equal(normalized?.alternatives[0]?.action, "deny");
 });
