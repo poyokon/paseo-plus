@@ -349,14 +349,16 @@ async function runAntigravity(
   }
 }
 
-async function runCodex(model: string, prompt: string, signal: AbortSignal): Promise<string> {
+async function runCodex(
+  model: string, prompt: string, signal: AbortSignal, schema: Record<string, unknown> = SUGGESTION_SCHEMA,
+): Promise<string> {
   const deadline = AbortSignal.timeout(CODEX_TIMEOUT_MS);
   const requestSignal = AbortSignal.any([signal, deadline]);
   const directory = await mkdtemp(join(tmpdir(), "paseo-next-prompt-"));
   try {
     const schemaFile = join(directory, "schema.json");
     const outputFile = join(directory, "output.json");
-    await writeFile(schemaFile, JSON.stringify(SUGGESTION_SCHEMA));
+    await writeFile(schemaFile, JSON.stringify(schema));
     const executable = await localExecutable("/opt/homebrew/bin/codex", "codex");
     requestSignal.throwIfAborted();
     await new Promise<void>((resolve, reject) => {
@@ -447,6 +449,36 @@ async function runCompatible(
   }
 }
 
+export function extractJsonCandidates(text: string): unknown[] {
+  const parsed: unknown[] = [];
+  for (const candidate of jsonCandidates(text)) {
+    const value = parseJson(candidate);
+    if (value !== undefined) parsed.push(value);
+  }
+  return parsed;
+}
+
+export async function runStructuredCompletion(
+  instruction: string,
+  payload: string,
+  schema: Record<string, unknown>,
+  settings: NextPromptSettingsValues,
+  signal: AbortSignal,
+  antigravityOptions: AntigravityOptions = {},
+): Promise<string[]> {
+  signal.throwIfAborted();
+  if (!settings.model) throw new PredictionError("Set a prediction model in Next Prompt settings.");
+  const prompt = instruction + "\n\n" + payload;
+  switch (settings.backend) {
+    case "antigravity-cli":
+      return runAntigravity(settings.model, prompt, signal, antigravityOptions);
+    case "codex-cli":
+      return [await runCodex(settings.model, prompt, signal, schema)];
+    case "openai-compatible":
+      return [await runCompatible(settings, instruction, payload, signal)];
+  }
+}
+
 export async function predictNextPrompts(
   messages: ConversationMessage[], settings: NextPromptSettingsValues, signal: AbortSignal,
   antigravityOptions: AntigravityOptions = {},
@@ -461,19 +493,9 @@ export async function predictNextPrompts(
     stylePreference: redactConfiguredKey(redactSecrets(settings.customInstruction), apiKey),
     conversation: messages.map(({ role, text }) => ({ role, text: redactConfiguredKey(text, apiKey) })),
   });
-  const prompt = instruction + "\n\n" + conversation;
-  let responses: string[];
-  switch (settings.backend) {
-    case "antigravity-cli":
-      responses = await runAntigravity(settings.model, prompt, signal, antigravityOptions);
-      break;
-    case "codex-cli":
-      responses = [await runCodex(settings.model, prompt, signal)];
-      break;
-    case "openai-compatible":
-      responses = [await runCompatible(settings, instruction, conversation, signal)];
-      break;
-  }
+  const responses = await runStructuredCompletion(
+    instruction, conversation, SUGGESTION_SCHEMA, settings, signal, antigravityOptions,
+  );
   signal.throwIfAborted();
   for (const response of responses) {
     const suggestions = parseSuggestions(response, settings.maxSuggestions, apiKey);

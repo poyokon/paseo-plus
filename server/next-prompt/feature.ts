@@ -1,10 +1,12 @@
 import type { RpcOutput } from "@getpaseo/plugin";
 import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
 import {
+  DEFAULT_NEXT_PROMPT_SETTINGS,
   dismissNextPromptRpc,
   nextPromptSettings,
   nextPromptSubscription,
   refreshNextPromptRpc,
+  type NextPromptSettingsValues,
 } from "../../shared/next-prompt";
 import type { AgentSuggestionState, NextPromptEvent } from "../../shared/next-prompt";
 import { hasActiveChildAgent, PredictionError, predictNextPrompts, readRecentConversation, redactSecrets, withAbort } from "./predictor";
@@ -46,8 +48,15 @@ function modelForLog(model: string, apiKey: string): string {
   return model;
 }
 
-export function registerNextPrompt(server: PluginServerContext) {
+export function registerNextPrompt(
+  server: PluginServerContext,
+  options?: { onSettingsReader?: (read: () => Promise<NextPromptSettingsValues>) => void },
+) {
   const settings = server.registerSettings(nextPromptSettings);
+  options?.onSettingsReader?.(async () => {
+    const state = await settings.read();
+    return state.status === "ready" ? state.values : DEFAULT_NEXT_PROMPT_SETTINGS;
+  });
   const pending = new Map<string, {
     automatic?: AutomaticPrediction;
     controller: AbortController;

@@ -474,6 +474,39 @@ export const FactoryTimelineDataSchema = z.object({
 });
 export type FactoryTimelineData = z.infer<typeof FactoryTimelineDataSchema>;
 
+export const FACTORY_ADVISOR_TONES = ["imperial", "plain"] as const;
+export const FactoryAdvisorToneSchema = z.enum(FACTORY_ADVISOR_TONES);
+export type FactoryAdvisorTone = z.infer<typeof FactoryAdvisorToneSchema>;
+export const FACTORY_ADVISOR_TONE_LABELS: Record<FactoryAdvisorTone, string> = {
+  imperial: "司礼监崇祯风（拟票 / 朱批 / 启奏）",
+  plain: "现代参谋风（直白简洁）",
+};
+export const FactoryAdvisoryActionSchema = z.enum([
+  "approve", "reject_rework", "skip", "cancel", "complete_verified", "resume", "allow", "deny",
+]);
+export type FactoryAdvisoryAction = z.infer<typeof FactoryAdvisoryActionSchema>;
+export const FactoryAdvisoryOptionSchema = z.object({
+  action: FactoryAdvisoryActionSchema,
+  label: z.string().min(1).max(80),
+  reason: z.string().min(1).max(240),
+  note: z.string().max(400).nullable().optional(),
+});
+export type FactoryAdvisoryOption = z.infer<typeof FactoryAdvisoryOptionSchema>;
+export const FactoryAdvisorySchema = z.object({
+  targetKey: z.string().min(1),
+  tone: FactoryAdvisorToneSchema,
+  verdict: z.string().min(1).max(240),
+  recommendedAction: FactoryAdvisoryActionSchema,
+  recommendedLabel: z.string().min(1).max(80),
+  reason: z.string().min(1).max(320),
+  risk: z.string().max(240).nullable().default(null),
+  suggestedNote: z.string().max(400).nullable().default(null),
+  alternatives: z.array(FactoryAdvisoryOptionSchema).max(2).default([]),
+  source: z.enum(["model", "fallback"]),
+  generatedAt: z.string(),
+});
+export type FactoryAdvisory = z.infer<typeof FactoryAdvisorySchema>;
+
 export const FactorySettingsSchema = z.object({
   defaultTemplateId: FactoryTemplateIdSchema.default("standard-delivery"),
   defaultGatePolicy: FactoryGatePolicySchema.default("strict-gates"),
@@ -483,6 +516,9 @@ export const FactorySettingsSchema = z.object({
   createIssueByDefault: z.boolean().default(true),
   issueTrackerMode: FactoryIssueTrackerModeSchema.default("auto"),
   confirmPublicRepoIssue: z.boolean().default(true),
+  advisorEnabled: z.boolean().default(true),
+  advisorAutoTrigger: z.boolean().default(true),
+  advisorTone: FactoryAdvisorToneSchema.default("imperial"),
   roleProfileIds: z.partialRecord(FactoryRoleSchema, nullableString).default({}),
 });
 export type FactorySettings = z.infer<typeof FactorySettingsSchema>;
@@ -579,8 +615,21 @@ export const factoryRespondPermissionRpc = defineRpc({
   }),
   output: runOutput,
 });
+export const factoryAdviseRpc = defineRpc({
+  name: "factory.advise",
+  input: z.object({
+    runId: z.string(),
+    targetKey: z.string().min(1).optional(),
+    force: z.boolean().optional(),
+    workspaceArchived: z.boolean().optional(),
+  }),
+  output: z.object({
+    advisory: FactoryAdvisorySchema.nullable(),
+  }),
+});
 export type FactoryStartRunInput = z.infer<typeof factoryStartRunRpc.input>;
 export type FactoryResolveGateInput = z.infer<typeof factoryResolveGateRpc.input>;
 export type FactoryControlRunInput = z.infer<typeof factoryControlRunRpc.input>;
 export type FactoryDeleteRunsInput = z.infer<typeof factoryDeleteRunsRpc.input>;
 export type FactoryRespondPermissionInput = z.infer<typeof factoryRespondPermissionRpc.input>;
+export type FactoryAdviseInput = z.infer<typeof factoryAdviseRpc.input>;
