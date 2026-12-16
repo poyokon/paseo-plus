@@ -419,12 +419,19 @@ export function FactoryOverviewScreen(props: PluginScreenProps) {
   }
 
   function openArchiveView() {
+    if (!wide) setSelectedRunId(null);
     setFilter(current => ({ ...current, status: "all", groupBy: "status" }));
     setCollapsedOverrides(current => ({
       ...current,
       "status:completed": false,
       "status:canceled": false,
     }));
+    setMode("all");
+  }
+
+  function searchInAllRuns() {
+    setSelectedRunId(null);
+    setFilter(current => ({ ...current, status: "all" }));
     setMode("all");
   }
 
@@ -661,10 +668,7 @@ export function FactoryOverviewScreen(props: PluginScreenProps) {
                       size="sm"
                       variant="primary"
                       label="在全部任务中搜索"
-                      onPress={() => {
-                        setFilter(current => ({ ...current, status: "all" }));
-                        setMode("all");
-                      }}
+                      onPress={searchInAllRuns}
                     />
                   </View>
                 </FactoryCard>
@@ -772,10 +776,7 @@ export function FactoryOverviewScreen(props: PluginScreenProps) {
                           size="sm"
                           variant="primary"
                           label="在全部任务中搜索"
-                          onPress={() => {
-                            setFilter(current => ({ ...current, status: "all" }));
-                            setMode("all");
-                          }}
+                          onPress={searchInAllRuns}
                         />
                       </View>
                     </FactoryCard>
