@@ -14,6 +14,7 @@ import {
   describeReleaseStatus,
   describeTestReport,
   hasPreviewDecisionContent,
+  safeVncEndpoint,
 } from "./preview-model";
 import { useFactoryFeed } from "./store";
 import {
@@ -91,6 +92,8 @@ export function FactoryPreviewDecisionCard({
     }
   }
 
+  const previewVnc = env?.previewUrl && env.status !== "released" ? safeVncEndpoint(env.previewUrl) : null;
+  const cleanVnc = safeVncEndpoint(env?.cleanVncUrl);
   const body = (
     <View style={factoryStyles.stack}>
       <View style={factoryStyles.row}>
@@ -112,11 +115,15 @@ export function FactoryPreviewDecisionCard({
 
       <View style={factoryStyles.row}>
         {env?.previewUrl && env.status !== "released" && (
-          <FactoryLink
-            theme={theme}
-            label={env.kind === "vnc" ? "打开远程桌面预览" : "打开开发预览"}
-            url={env.previewUrl}
-          />
+          previewVnc
+            ? <FactoryTag theme={theme} label={`远程桌面 ${previewVnc}`} tone="info" icon="Laptop" />
+            : (
+              <FactoryLink
+                theme={theme}
+                label={env.kind === "vnc" ? "打开远程桌面预览" : "打开开发预览"}
+                url={env.previewUrl}
+              />
+            )
         )}
         {env?.localLaunchTarget && !workspaceArchived && (
           <FactoryButton
@@ -130,7 +137,9 @@ export function FactoryPreviewDecisionCard({
           />
         )}
         {env?.cleanVncUrl && (
-          <FactoryLink theme={theme} label="Lume 干净画面" url={env.cleanVncUrl} />
+          cleanVnc
+            ? <FactoryTag theme={theme} label={`Lume VNC ${cleanVnc}`} tone="info" icon="Laptop" />
+            : <FactoryLink theme={theme} label="Lume 干净画面" url={env.cleanVncUrl} />
         )}
         {report?.reportUrl && (
           <FactoryLink theme={theme} label="测试报告 / 回放" url={report.reportUrl} />

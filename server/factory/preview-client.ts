@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join, resolve, sep } from "node:path";
 import {
   FactoryPreviewEnvSchema,
   FactoryReleaseStatusSchema,
@@ -108,6 +108,65 @@ export async function collectWorkspaceBundle(
   }
 }
 
+function isHostEnvFile(relPath: string): boolean {
+  const base = relPath.split("/").at(-1) ?? "";
+  if (base === ".env") return true;
+  if (!base.startsWith(".env.")) return false;
+  return !/^\.env\.(?:example|sample|template|defaults)$/i.test(base);
+}
+
+export async function resolveContainedPath(cwd: string, candidate: string): Promise<string> {
+  const rootReal = await realpath(cwd);
+  const resolvedPath = resolve(rootReal, candidate);
+  const targetReal = await realpath(resolvedPath);
+  if (targetReal !== rootReal && !targetReal.startsWith(rootReal + sep)) {
+    throw new Error("路径超出当前项目工作区范围");
+  }
+  return targetReal;
+}
+
+export async function collectCommitBundle(
+  cwd: string,
+  commitRef: string,
+  extraExcludes: readonly string[] = [],
+  runExec: RemoteExecFn = defaultRemoteExec,
+): Promise<WorkspaceSyncBundle> {
+  const ref = commitRef.trim();
+  if (!/^(?:[a-fA-F0-9]{7,40}|HEAD)$/.test(ref)) {
+    throw new Error("无效的发布提交引用");
+  }
+  const excludes = [...new Set([...DEFAULT_SYNC_EXCLUDES, ...extraExcludes])];
+  const listed = await runExec("git", ["ls-tree", "-r", "--name-only", "-z", ref], {
+    cwd,
+    timeout: 15_000,
+  });
+  const files = listed.stdout
+    .split("\0")
+    .filter(item => item.length > 0 && !isExcludedPath(item, excludes) && !isHostEnvFile(item))
+    .sort();
+  if (files.length === 0) {
+    throw new Error("目标提交中没有可发布的文件");
+  }
+  const stageDir = await mkdtemp(join(tmpdir(), "paseo-release-sync-"));
+  try {
+    const archivePath = join(stageDir, "release.tar.gz");
+    await runExec("git", ["archive", "--format=tar.gz", "--output", archivePath, ref, "--", ...files], {
+      cwd,
+      timeout: 60_000,
+    });
+    const archiveBytes = await readFile(archivePath);
+    const contentHash = createHash("sha256").update(archiveBytes).digest("hex").slice(0, 16);
+    return {
+      files,
+      archiveBytes,
+      contentHash,
+      fileCount: files.length,
+    };
+  } finally {
+    await rm(stageDir, { recursive: true, force: true });
+  }
+}
+
 function trimBaseUrl(raw: string): string {
   return raw.trim().replace(/\/+$/, "");
 }
@@ -182,6 +241,7 @@ export class FactoryPreviewClient {
     });
     this.remoteDocker = new RemoteDockerRuntime({
       execFile: this.execImpl,
+      fetch: deps.fetch ?? (deps.execFile ? undefined : this.fetchImpl),
       now: this.now,
     });
   }
@@ -241,7 +301,7 @@ export class FactoryPreviewClient {
       await this.execImpl("/bin/sh", ["-lc", buildCommand], { cwd: run.cwd, timeout: 180_000 });
     }
     const appPath = plan.config.preview?.appBundlePath
-      ? resolve(run.cwd, plan.config.preview.appBundlePath)
+      ? await resolveContainedPath(run.cwd, plan.config.preview.appBundlePath)
       : null;
     return FactoryPreviewEnvSchema.parse({
       target: "mac-local",
@@ -263,7 +323,8 @@ export class FactoryPreviewClient {
   async openLocalPreview(run: Pick<FactoryRun, "cwd" | "previewEnv">): Promise<void> {
     const target = run.previewEnv?.localLaunchTarget?.trim();
     if (!target) throw new Error("未配置本机预览应用路径（preview.appBundlePath）");
-    await this.execImpl("open", [target], { cwd: run.cwd, timeout: 15_000 });
+    const safeTarget = await resolveContainedPath(run.cwd, target);
+    await this.execImpl("open", [safeTarget], { cwd: run.cwd, timeout: 15_000 });
   }
 
   async runVerify(
@@ -274,6 +335,10 @@ export class FactoryPreviewClient {
   ): Promise<FactoryTestReport> {
     const started = Date.now();
     const resolved = plan ?? await this.resolvePlan(run, settings.previewRuntimeMode);
+    if (tier === "clean-vm") {
+      const outcome = await this.runLumeCleanVerify(settings, run, resolved);
+      return outcome.testReport;
+    }
     if (resolved.target === "remote-docker") {
       return this.remoteDocker.verify(settings, run, resolved, tier, this.localRuntime.reports);
     }
@@ -321,7 +386,7 @@ export class FactoryPreviewClient {
     const baseImage = resolved.config.verify?.cleanVmBase || "base-macos";
     const vmName = `paseo-verify-${run.id.slice(0, 12).replace(/[^a-zA-Z0-9-]/g, "")}`;
     const artifactRel = resolved.config.verify?.cleanVmArtifact || resolved.config.preview?.appBundlePath;
-    const hostShare = artifactRel ? resolve(run.cwd, artifactRel) : run.cwd;
+    const hostShare = artifactRel ? await resolveContainedPath(run.cwd, artifactRel) : await realpath(run.cwd);
 
     await requestJson(this.fetchImpl, `${baseUrl}/lume/vms/clone`, {
       method: "POST",
@@ -351,13 +416,13 @@ export class FactoryPreviewClient {
       lastError: null,
     });
     const testReport = FactoryTestReportSchema.parse({
-      status: "passed",
+      status: "running",
       tier: "clean-vm",
-      passed: 1,
+      passed: 0,
       failed: 0,
       durationMs,
-      summary: `Lume 干净环境 ${vmName} 已启动并挂载只读产物`,
-      reportUrl: vncUrl,
+      summary: `Lume 干净环境 ${vmName} 已启动并挂载只读产物，待人工验收`,
+      reportUrl: null,
       updatedAt: this.now(),
     });
     return { previewEnv, testReport };
@@ -370,7 +435,7 @@ export class FactoryPreviewClient {
   ): Promise<{ previewEnv: FactoryPreviewEnv | null; logsTail: string }> {
     const resolved = plan ?? await this.resolvePlan(run, settings.previewRuntimeMode);
     if (resolved.target === "remote-docker") {
-      const logsTail = await this.remoteDocker.getLogsTail(settings, run.id);
+      const logsTail = await this.remoteDocker.getLogsTail(settings, run);
       return { previewEnv: run.previewEnv, logsTail };
     }
     return { previewEnv: run.previewEnv, logsTail: this.localRuntime.getLogsTail(run.id) };
@@ -396,21 +461,37 @@ export class FactoryPreviewClient {
     this.localRuntime.stopPreview(run.id);
     await this.localRuntime.reports.removeRunReports(run.id);
     if (!env) return null;
+    const cleanupErrors: string[] = [];
     if (env.cleanVmId) {
       const lumeBase = trimBaseUrl(settings.lumeApiUrl);
       if (lumeBase) {
-        await requestJson(this.fetchImpl, `${lumeBase}/lume/vms/${encodeURIComponent(env.cleanVmId)}/stop`, {
-          method: "POST",
-          timeoutMs: 20_000,
-        }).catch(() => undefined);
-        await requestJson(this.fetchImpl, `${lumeBase}/lume/vms/${encodeURIComponent(env.cleanVmId)}`, {
-          method: "DELETE",
-          timeoutMs: 20_000,
-        }).catch(() => undefined);
+        try {
+          await requestJson(this.fetchImpl, `${lumeBase}/lume/vms/${encodeURIComponent(env.cleanVmId)}/stop`, {
+            method: "POST",
+            timeoutMs: 20_000,
+          });
+          await requestJson(this.fetchImpl, `${lumeBase}/lume/vms/${encodeURIComponent(env.cleanVmId)}`, {
+            method: "DELETE",
+            timeoutMs: 20_000,
+          });
+        } catch (error) {
+          cleanupErrors.push(error instanceof Error ? error.message : String(error));
+        }
       }
     }
     if (env.target === "remote-docker") {
-      await this.remoteDocker.release(settings, run);
+      try {
+        await this.remoteDocker.release(settings, run);
+      } catch (error) {
+        cleanupErrors.push(error instanceof Error ? error.message : String(error));
+      }
+    }
+    if (cleanupErrors.length > 0) {
+      return FactoryPreviewEnvSchema.parse({
+        ...env,
+        status: "failed",
+        lastError: ("释放预览环境失败：" + cleanupErrors.join("；")).slice(0, 300),
+      });
     }
     return FactoryPreviewEnvSchema.parse({
       ...env,
@@ -418,12 +499,13 @@ export class FactoryPreviewClient {
       cleanVmId: null,
       cleanVncUrl: null,
       expiresAt: null,
+      lastError: null,
     });
   }
 
   async promoteRelease(
     settings: FactorySettings,
-    run: Pick<FactoryRun, "id" | "cwd" | "projectName" | "envTarget">,
+    run: Pick<FactoryRun, "id" | "cwd" | "projectName" | "envTarget" | "previewEnv">,
     targetSha: string | null,
     plan?: ResolvedPreviewPlan,
   ): Promise<FactoryReleaseStatus> {
@@ -434,7 +516,12 @@ export class FactoryPreviewClient {
       releaseCfg?.kind !== "download-url" &&
       (resolved.hasComposeFile || Boolean(releaseCfg?.composeFile))
     ) {
-      const bundle = await collectWorkspaceBundle(run.cwd, resolved.config.preview?.syncExclude ?? [], this.execImpl);
+      const bundle = await collectCommitBundle(
+        run.cwd,
+        targetSha ?? "HEAD",
+        resolved.config.preview?.syncExclude ?? [],
+        this.execImpl,
+      );
       return this.remoteDocker.deployRelease(
         settings,
         run,
@@ -459,8 +546,8 @@ export class FactoryPreviewClient {
       return FactoryReleaseStatusSchema.parse({
         kind: releaseCfg.kind,
         url: releaseCfg.url ?? null,
-        status: "live",
-        deployedSha: targetSha,
+        status: releaseCfg.healthUrl ? "promoting" : "live",
+        deployedSha: releaseCfg.healthUrl ? null : targetSha,
         targetSha,
         versionLabel: targetSha ? targetSha.slice(0, 7) : null,
         durationMs: safeDuration(started),

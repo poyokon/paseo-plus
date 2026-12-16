@@ -70,6 +70,13 @@ export function describeReleaseStatus(release: FactoryReleaseStatus): { label: s
   }
 }
 
+export function safeVncEndpoint(raw: string | null | undefined): string | null {
+  const trimmed = raw?.trim();
+  if (!trimmed) return null;
+  if (!/^vnc:\/\/[a-zA-Z0-9._-]+(?::\d{1,5})?$/.test(trimmed)) return null;
+  return trimmed;
+}
+
 export function hasPreviewDecisionContent(run: FactoryRun, previewEnabled: boolean): boolean {
   return Boolean(
     run.previewEnv ||

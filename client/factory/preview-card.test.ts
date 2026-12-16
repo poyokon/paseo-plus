@@ -22,6 +22,7 @@ const {
   describeTestReport,
   formatDurationCompact,
   hasPreviewDecisionContent,
+  safeVncEndpoint,
 } = await import("./preview-model");
 
 test.after(() => loader.deregister());
@@ -114,6 +115,9 @@ test("preview card formatting and status helpers summarize speed and outcomes", 
       cleanVmId: null,
       cleanVncUrl: null,
       hotReload: true,
+      remoteHost: null,
+      remoteBaseDir: null,
+      composeFile: null,
       durationMs: 1800,
       syncedAt: "2026-12-16T12:00:00.000Z",
       expiresAt: null,
@@ -192,6 +196,9 @@ test("buildDecisionBrief surfaces preview readiness and test report facts on rel
       cleanVmId: null,
       cleanVncUrl: null,
       hotReload: true,
+      remoteHost: null,
+      remoteBaseDir: null,
+      composeFile: null,
       durationMs: 2100,
       syncedAt: "2026-12-16T12:02:30.000Z",
       expiresAt: null,
@@ -217,7 +224,33 @@ test("buildDecisionBrief surfaces preview readiness and test report facts on rel
   const brief = buildDecisionBrief(run, false);
   const labels = brief.facts.map(item => item.label);
   assert.ok(labels.includes("热预览已就绪"));
-  assert.ok(labels.includes("验证通过 16"));
+  assert.ok(labels.some(item => item.includes("测试通过 16")));
   assert.equal(historyEventLabel("preview_synced"), "开发预览已同步");
   assert.equal(historyEventLabel("demo_deployed"), "主干演示已更新");
+
+  const skippedRun = makeRun({
+    testReport: {
+      status: "skipped",
+      tier: "fast",
+      passed: 0,
+      failed: 0,
+      skipped: 0,
+      durationMs: 0,
+      summary: "no test command",
+      failedCases: [],
+      consoleErrors: 0,
+      http5xxCount: 0,
+      reportUrl: null,
+      videoUrl: null,
+      updatedAt: "2026-12-16T12:03:00.000Z",
+    },
+  });
+  const skippedBrief = buildDecisionBrief(skippedRun, false);
+  assert.ok(skippedBrief.facts.some(item => item.label === "未执行验证" && item.tone === "muted"));
+  assert.ok(!skippedBrief.facts.some(item => item.label.includes("验证通过 0")));
+
+  assert.equal(safeVncEndpoint("vnc://127.0.0.1:5901"), "vnc://127.0.0.1:5901");
+  assert.equal(safeVncEndpoint("vnc://user:pass@127.0.0.1:5901"), null);
+  assert.equal(safeVncEndpoint("https://127.0.0.1:5901"), null);
+  assert.equal(safeVncEndpoint("javascript:alert(1)"), null);
 });

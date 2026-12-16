@@ -86,17 +86,30 @@ function buildScriptCommand(pm: "pnpm" | "yarn" | "bun" | "npm", scriptName: str
   return `${pm} run ${scriptName}${suffix}`;
 }
 
-function inferDevPortAndArgs(scriptBody: string): { port: number; extraArgs: string } {
+function inferDevPortAndArgs(
+  scriptBody: string,
+  bindHost: "127.0.0.1" | "0.0.0.0" = "127.0.0.1",
+): { port: number; extraArgs: string } {
+  const isRemote = bindHost === "0.0.0.0";
   if (/\b(?:vite|astro|nuxt|svelte-kit)\b/i.test(scriptBody)) {
-    return { port: 5173, extraArgs: "--port $PORT --host 127.0.0.1" };
+    return {
+      port: 5173,
+      extraArgs: isRemote ? "--port ${PORT:-5173} --host 0.0.0.0" : "--port $PORT --host 127.0.0.1",
+    };
   }
   if (/\bnext\b/i.test(scriptBody)) {
-    return { port: 3000, extraArgs: "-p $PORT -H 127.0.0.1" };
+    return {
+      port: 3000,
+      extraArgs: isRemote ? "-p ${PORT:-3000} -H 0.0.0.0" : "-p $PORT -H 127.0.0.1",
+    };
   }
   return { port: 3000, extraArgs: "" };
 }
 
-async function detectPackageJson(cwd: string): Promise<{
+async function detectPackageJson(
+  cwd: string,
+  bindHost: "127.0.0.1" | "0.0.0.0" = "127.0.0.1",
+): Promise<{
   devCommand?: string;
   port: number;
   fastCommand?: string;
@@ -117,7 +130,7 @@ async function detectPackageJson(cwd: string): Promise<{
   const scripts = parsed.scripts ?? {};
   const pm = await detectPackageManager(cwd);
   const devKey = scripts.dev ? "dev" : scripts.preview ? "preview" : scripts.start ? "start" : null;
-  const inferred = devKey ? inferDevPortAndArgs(scripts[devKey] ?? "") : { port: 3000, extraArgs: "" };
+  const inferred = devKey ? inferDevPortAndArgs(scripts[devKey] ?? "", bindHost) : { port: 3000, extraArgs: "" };
   const devCommand = devKey ? buildScriptCommand(pm, devKey, inferred.extraArgs) : undefined;
   const fastCommand = scripts.test ? buildScriptCommand(pm, "test") : scripts.check ? buildScriptCommand(pm, "check") : undefined;
   const e2eKey = scripts["test:e2e"] ? "test:e2e" : scripts.e2e ? "e2e" : null;
@@ -133,7 +146,7 @@ async function detectZeroConfig(
   const hasComposeYml = await fileExists(join(cwd, "compose.yml"));
   const hasDockerCompose = await fileExists(join(cwd, "docker-compose.yml"));
   const hasCompose = hasComposeYml || hasDockerCompose;
-  const pkg = await detectPackageJson(cwd);
+  const pkg = await detectPackageJson(cwd, preferredMode === "remote-docker" && hasCompose ? "0.0.0.0" : "127.0.0.1");
 
   if (preferredMode === "remote-docker" && hasCompose) {
     const composeFile = hasComposeYml ? "compose.yml" : "docker-compose.yml";

@@ -22,6 +22,7 @@ import {
   type FactoryStageStatus,
 } from "../../shared/factory";
 import { extractGateChoices, summarizeDecisionText } from "./format";
+import { describeTestReport } from "./preview-model";
 
 export const FLOW_MAIN_STAGES = [
   "intake", "design", "implement", "test", "deliver",
@@ -710,9 +711,7 @@ export function buildDecisionBrief(run: FactoryRun, _workspaceArchived = false):
         facts.push({ label: "预览异常", tone: "danger" });
       }
       if (run.testReport) {
-        facts.push(run.testReport.failed > 0 || run.testReport.status === "failed"
-          ? { label: `验证失败 ${run.testReport.failed}`, tone: "danger" }
-          : { label: `验证通过 ${run.testReport.passed}`, tone: "success" });
+        facts.push(describeTestReport(run.testReport));
       }
       const gateSummary = summarizeDecisionText(gate.summary);
       const detailLines = dedupeLines([run.deliveryReport, gate.summary, ...(stage?.findings ?? [])]);

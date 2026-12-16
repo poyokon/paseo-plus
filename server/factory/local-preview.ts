@@ -271,7 +271,9 @@ export class LocalPreviewRuntime {
           lastError: null,
         });
       }
-      this.stopPreview(runId);
+      await this.stopPreviewAndWait(runId);
+    } else if (existing) {
+      await this.stopPreviewAndWait(runId);
     }
 
     const port = await allocateEphemeralPort();
@@ -344,6 +346,25 @@ export class LocalPreviewRuntime {
     this.processes.delete(runId);
     entry.exited = true;
     killProcessTree(entry.child);
+    return true;
+  }
+
+  async stopPreviewAndWait(runId: string): Promise<boolean> {
+    const entry = this.processes.get(runId);
+    if (!entry) return false;
+    this.processes.delete(runId);
+    const waitExit = entry.exited
+      ? Promise.resolve()
+      : new Promise<void>(resolveExit => {
+        const timer = setTimeout(resolveExit, 1500);
+        entry.child.once("exit", () => {
+          clearTimeout(timer);
+          resolveExit();
+        });
+      });
+    entry.exited = true;
+    killProcessTree(entry.child);
+    await waitExit;
     return true;
   }
 

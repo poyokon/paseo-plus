@@ -1,6 +1,7 @@
+import type { PluginNotifications } from "@getpaseo/plugin/server";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { registerHooks } from "node:module";
 import type { AddressInfo } from "node:net";
@@ -22,8 +23,9 @@ const loader = registerHooks({
 
 const { FactorySettingsSchema } = await import("../../shared/factory");
 const { factoryOperations } = await import("./local-checks");
-const { collectWorkspaceBundle, FactoryPreviewClient } = await import("./preview-client");
+const { collectCommitBundle, collectWorkspaceBundle, FactoryPreviewClient, resolveContainedPath } = await import("./preview-client");
 const { loadFactoryProjectConfig } = await import("./preview-config");
+const { FactoryOrchestrator } = await import("./orchestrator");
 const { buildReleaseComposeOverride, buildRemoteComposeOverride, defaultRemoteExec, parseRemoteDockerTarget } = await import("./remote-docker");
 const { applyPreviewEnv, applyReleaseStatus, applyTestReport, createFactoryRun } = await import("./state-machine");
 const { FactoryStore } = await import("./store");
@@ -119,7 +121,22 @@ test("built-in local engine launches zero-config preview, reuses warm process, s
     const second = await client.syncPreview(settings, { ...run, previewEnv: first });
     assert.equal(second.previewUrl, first.previewUrl);
 
-    const report = await client.runVerify(settings, { ...run, previewEnv: second }, "fast");
+    const switchedPlan = {
+      source: "config" as const,
+      target: "local" as const,
+      hasPreviewServer: true,
+      hasComposeFile: false,
+      config: {
+        version: 1 as const,
+        target: "local" as const,
+        preview: { mode: "hot" as const, composeFile: "docker-compose.yml", service: "web", port: 3000, healthPath: "/", readyTimeoutSec: 15, devCommand: "node server.mjs --alt", syncExclude: [] },
+      },
+    };
+    const replaced = await client.syncPreview(settings, { ...run, previewEnv: second }, switchedPlan);
+    assert.notEqual(replaced.previewUrl, first.previewUrl);
+    await assert.rejects(() => fetch(first.previewUrl!));
+
+    const report = await client.runVerify(settings, { ...run, previewEnv: replaced }, "fast");
     assert.equal(report.status, "passed");
     assert.equal(report.passed, 6);
     assert.ok(report.reportUrl?.startsWith("http://127.0.0.1:"));
@@ -127,7 +144,7 @@ test("built-in local engine launches zero-config preview, reuses warm process, s
     assert.equal(reportResp.status, 200);
     assert.ok((await reportResp.text()).includes("6 passed"));
 
-    const released = await client.releaseLease(settings, { ...run, previewEnv: second });
+    const released = await client.releaseLease(settings, { ...run, previewEnv: replaced });
     assert.equal(released?.status, "released");
   } finally {
     await client.close();
@@ -281,9 +298,21 @@ test("release-only .paseo-factory.json inherits zero-config preview/verify and d
     version: 1,
     release: {
       hostPort: 8080,
+      healthUrl: "http://203.0.113.50:8080/api/version",
     },
   }));
+  await writeFile(join(repo, ".env"), "SECRET_FROM_REPO=should-not-ship\n");
+  await execFileAsync("git", ["add", "package.json", "docker-compose.yml", ".paseo-factory.json", ".env"], { cwd: repo });
+  await execFileAsync("git", ["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "init"], { cwd: repo });
+  const { stdout: committedShaOut } = await execFileAsync("git", ["rev-parse", "HEAD"], { cwd: repo });
+  const committedSha = committedShaOut.trim();
+  await writeFile(join(repo, "untracked-dirty.txt"), "dirty-uncommitted\n");
   await writeFile(join(libRepo, "package.json"), JSON.stringify({ name: "pure-lib", scripts: { test: "node -v" } }));
+
+  const commitBundle = await collectCommitBundle(repo, committedSha);
+  assert.ok(!commitBundle.files.includes(".env"));
+  assert.ok(!commitBundle.files.includes("untracked-dirty.txt"));
+  assert.ok(commitBundle.files.includes("docker-compose.yml"));
 
   const inherited = await loadFactoryProjectConfig(repo, "auto", "remote-docker");
   assert.equal(inherited.source, "config");
@@ -301,6 +330,11 @@ test("release-only .paseo-factory.json inherits zero-config preview/verify and d
   const client = new FactoryPreviewClient({
     reportsRoot,
     now: () => "2026-12-16T16:00:00.000Z",
+    fetch: async () => ({
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify({ commitSha: committedSha }),
+    }),
     execFile: async (file, args, options) => {
       if (file === "git" || file === "tar") return execFileAsync(file, [...args], { cwd: options?.cwd });
       assert.notEqual(file, "docker", "release SSH deploy must not invoke local docker CLI");
@@ -327,20 +361,302 @@ test("release-only .paseo-factory.json inherits zero-config preview/verify and d
   }, "2026-12-16T15:55:00.000Z");
 
   try {
-    const release = await client.promoteRelease(settings, run, "abcdef1234567890");
+    const release = await client.promoteRelease(settings, run, committedSha);
     assert.equal(release.status, "live");
     assert.equal(release.url, "http://203.0.113.50:8080");
-    assert.equal(release.versionLabel, "abcdef1");
-    assert.ok(calls.some(item => item.includes('"$HOME/paseo-factory-releases/portal"')));
+    assert.equal(release.deployedSha, committedSha);
+    assert.equal(release.versionLabel, committedSha.slice(0, 7));
+    assert.ok(calls.some(item => item.includes('"$HOME/paseo-factory-releases/portal/releases/')));
+    assert.ok(calls.some(item => item.includes('"$HOME/paseo-factory-releases/portal/shared"')));
+    assert.ok(calls.some(item => item.includes('"$HOME/paseo-factory-releases/portal/current"')));
     assert.ok(calls.some(item => item.includes("docker compose -p 'paseo-demo-portal'")));
     assert.ok(!calls.some(item => item.includes("down -v")));
 
     const libRelease = await client.promoteRelease(
       settings,
       { ...run, id: "lib-1", cwd: libRepo, projectName: "pure-lib" },
-      "abcdef1234567890",
+      committedSha,
     );
     assert.equal(libRelease.status, "unknown");
+  } finally {
+    await client.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("review security and concurrency regressions: R1-R12", async () => {
+  const root = await mkdtemp(join(tmpdir(), "paseo-review-reg-"));
+  const repo = join(root, "app");
+  const outside = join(root, "outside");
+  const reportsRoot = join(root, "reports");
+  await Promise.all([mkdir(repo), mkdir(outside)]);
+  await execFileAsync("git", ["init"], { cwd: repo });
+  await writeFile(join(outside, "secret.txt"), "top-secret\n");
+  await symlink(outside, join(repo, "escape-link"));
+  await writeFile(join(repo, "package.json"), JSON.stringify({
+    name: "app",
+    scripts: { dev: "vite", test: "echo '$HOME $(id)'" },
+  }));
+  await writeFile(join(repo, "docker-compose.yml"), "services:\n  web:\n    image: node:22\n");
+
+  const remoteVite = await loadFactoryProjectConfig(repo, "auto", "remote-docker");
+  assert.ok(remoteVite.config.preview?.devCommand?.includes("--host 0.0.0.0"));
+
+  await assert.rejects(() => resolveContainedPath(repo, "../outside/secret.txt"));
+  await assert.rejects(() => resolveContainedPath(repo, "/etc/hosts"));
+  await assert.rejects(() => resolveContainedPath(repo, "escape-link/secret.txt"));
+
+  const stdinPayloads: string[] = [];
+  const sshCmds: string[] = [];
+  let failRelease = false;
+  let emptyPort = false;
+  let reachable = true;
+  const client = new FactoryPreviewClient({
+    reportsRoot,
+    now: () => "2026-12-16T16:10:00.000Z",
+    fetch: async (url) => {
+      if (url.includes("/lume/vms/")) {
+        return { ok: true, status: 200, text: async () => JSON.stringify({ vncUrl: "vnc://127.0.0.1:5901" }) };
+      }
+      if (!reachable) throw new Error("ECONNREFUSED");
+      return { ok: true, status: 200, text: async () => "ok" };
+    },
+    execFile: async (file, args, options) => {
+      if (file === "git" || file === "tar") return execFileAsync(file, [...args], { cwd: options?.cwd });
+      const joined = `${file} ${args.join(" ")}`;
+      sshCmds.push(joined);
+      if (options?.input) stdinPayloads.push(options.input.toString("utf8"));
+      if (file === "ssh" && args[0] === "-G") return { stdout: "hostname 203.0.113.30\n", stderr: "" };
+      if (file === "ssh" && args.some(arg => arg.includes(" port "))) {
+        return { stdout: emptyPort ? "\n" : "0.0.0.0:32999\n", stderr: "" };
+      }
+      if (file === "ssh" && args.some(arg => arg.includes("down -v")) && failRelease) {
+        throw new Error("ssh connection lost");
+      }
+      if (file === "ssh" && args.some(arg => arg.includes("/bin/sh -s"))) {
+        return { stdout: "2 passed, 0 failed\n", stderr: "" };
+      }
+      return { stdout: "ok\n", stderr: "" };
+    },
+  });
+
+  const settings = FactorySettingsSchema.parse({
+    previewEnabled: true,
+    previewRuntimeMode: "remote-docker",
+    remoteDockerHost: "ssh://dev@preview-a",
+    remoteBaseDir: "/var/tmp/paseo-a",
+  });
+  const run = createFactoryRun({
+    id: "reg-1",
+    workspaceId: "ws-1",
+    workspaceName: "app",
+    projectName: "app",
+    cwd: repo,
+    requirement: "regression checks",
+  }, "2026-12-16T16:00:00.000Z");
+
+  try {
+    emptyPort = true;
+    await assert.rejects(() => client.syncPreview(settings, run), /未映射端口/);
+    emptyPort = false;
+    sshCmds.length = 0;
+
+    const first = await client.syncPreview(settings, run);
+    assert.equal(first.remoteHost, "ssh://dev@preview-a");
+    assert.equal(first.remoteBaseDir, "/var/tmp/paseo-a");
+    assert.equal(sshCmds.filter(c => c.includes("up -d --build")).length, 1);
+
+    const second = await client.syncPreview(settings, { ...run, previewEnv: { ...first, status: "syncing" } });
+    assert.equal(second.status, "ready");
+    assert.equal(sshCmds.filter(c => c.includes("up -d --build")).length, 1);
+
+    const maliciousPlan = {
+      ...remoteVite,
+      config: {
+        ...remoteVite.config,
+        verify: { ...remoteVite.config.verify, fastCommand: "echo \"$(touch /tmp/pwn)\" '$HOME'", cleanVmBase: "base-macos", timeoutSec: 60 },
+      },
+    };
+    await client.runVerify(settings, { ...run, previewEnv: second }, "fast", maliciousPlan);
+    const verifySsh = sshCmds.find(c => c.includes("/bin/sh -s"));
+    assert.ok(verifySsh);
+    assert.ok(!verifySsh.includes("touch /tmp/pwn"));
+    assert.ok(stdinPayloads.some(p => p.includes("touch /tmp/pwn")));
+
+    await assert.rejects(() => client.syncPreview(settings, run, {
+      ...remoteVite,
+      config: { ...remoteVite.config, preview: { ...remoteVite.config.preview!, composeFile: "../escape.yml" } },
+    }));
+
+    const cleanReport = await client.runVerify(settings, { ...run, previewEnv: second }, "clean-vm");
+    assert.equal(cleanReport.tier, "clean-vm");
+    assert.equal(cleanReport.status, "running");
+    assert.equal(cleanReport.passed, 0);
+
+    failRelease = true;
+    const switchedSettings = FactorySettingsSchema.parse({
+      ...settings,
+      remoteDockerHost: "ssh://dev@preview-b",
+      remoteBaseDir: "/var/tmp/paseo-b",
+    });
+    const failedRel = await client.releaseLease(switchedSettings, { ...run, previewEnv: second });
+    assert.equal(failedRel?.status, "failed");
+    assert.equal(failedRel?.remoteHost, "ssh://dev@preview-a");
+    assert.ok(sshCmds.some(c => c.includes("dev@preview-a") && c.includes("/var/tmp/paseo-a/reg-1") && c.includes("down -v")));
+
+    failRelease = false;
+    const okRel = await client.releaseLease(switchedSettings, { ...run, previewEnv: failedRel! });
+    assert.equal(okRel?.status, "released");
+
+    const storeFile = join(root, "runs.json");
+    let promoteCalls = 0;
+    let releaseCalls = 0;
+    let releaseDelay: (() => void) | null = null;
+    const fakePreviewClient = {
+      resolvePlan: async () => ({
+        source: "detected" as const,
+        target: "remote-docker" as const,
+        hasPreviewServer: true,
+        hasComposeFile: true,
+        config: { version: 1 as const, target: "remote-docker" as const, preview: { mode: "hot" as const, composeFile: "docker-compose.yml", service: "web", port: 3000, healthPath: "/", readyTimeoutSec: 15, syncExclude: [] } },
+      }),
+      syncPreview: async () => {
+        await new Promise<void>(resolveSync => { releaseDelay = resolveSync; });
+        return {
+          target: "remote-docker" as const,
+          kind: "url" as const,
+          status: "ready" as const,
+          leaseId: "orch-1",
+          previewUrl: "http://203.0.113.30:32000",
+          localLaunchTarget: null,
+          cleanVmId: null,
+          cleanVncUrl: null,
+          hotReload: true,
+          remoteHost: "ssh://dev@preview-a",
+          remoteBaseDir: "/var/tmp/paseo-a",
+          composeFile: "docker-compose.yml",
+          durationMs: 10,
+          syncedAt: "2026-12-16T16:10:00.000Z",
+          expiresAt: "2026-12-16T10:00:00.000Z",
+          lastError: null,
+        };
+      },
+      promoteRelease: async () => {
+        promoteCalls++;
+        return { kind: "demo-url" as const, url: null, status: "live" as const, deployedSha: null, targetSha: null, versionLabel: null, durationMs: 1, checkedAt: "2026-12-16T16:10:00.000Z", lastError: null };
+      },
+      releaseLease: async (_s: unknown, r: { previewEnv: { leaseId: string | null } | null }) => {
+        releaseCalls++;
+        return {
+          target: "remote-docker" as const,
+          kind: "url" as const,
+          status: "released" as const,
+          leaseId: r.previewEnv?.leaseId ?? "orch-1",
+          previewUrl: null,
+          localLaunchTarget: null,
+          cleanVmId: null,
+          cleanVncUrl: null,
+          hotReload: true,
+          remoteHost: "ssh://dev@preview-a",
+          remoteBaseDir: "/var/tmp/paseo-a",
+          composeFile: "docker-compose.yml",
+          durationMs: 1,
+          syncedAt: null,
+          expiresAt: null,
+          lastError: null,
+        };
+      },
+      getStatus: async () => ({ previewEnv: null, logsTail: "" }),
+      runVerify: async () => ({ status: "passed" as const, tier: "fast" as const, passed: 1, failed: 0, skipped: 0, durationMs: 1, summary: "", failedCases: [], consoleErrors: 0, http5xxCount: 0, reportUrl: null, videoUrl: null, updatedAt: "2026-12-16T16:10:00.000Z" }),
+      runLumeCleanVerify: async () => ({ previewEnv: second, testReport: cleanReport }),
+      openLocalPreview: async () => undefined,
+      extendLease: async () => second,
+      checkReleaseStatus: async () => ({ kind: "demo-url" as const, url: null, status: "unknown" as const, deployedSha: null, targetSha: null, versionLabel: null, durationMs: 1, checkedAt: "2026-12-16T16:10:00.000Z", lastError: null }),
+      probeEnvironment: async () => ({ ok: true, summary: "ok", details: [] }),
+      close: async () => undefined,
+    };
+
+    const seedRun = createFactoryRun({
+      id: "orch-1",
+      workspaceId: "ws-1",
+      workspaceName: "app",
+      projectName: "app",
+      cwd: repo,
+      requirement: "orch checks",
+    }, "2026-12-16T16:00:00.000Z");
+    const completedLocal = {
+      ...seedRun,
+      status: "completed" as const,
+      currentStageId: "completed" as const,
+      activeAgentId: null,
+      roleAgents: { developer: { role: "developer" as const, agentId: "old-agent", profileId: null, profileName: "dev", provider: "codex", model: "m", status: "idle", updatedAt: "2026-12-16T16:00:00.000Z" } },
+      previewEnv: { ...second, leaseId: "orch-1", expiresAt: "2020-01-01T00:00:00.000Z" },
+    };
+    const store = new FactoryStore(storeFile);
+    await store.save([completedLocal]);
+    const orch = new FactoryOrchestrator({
+      store,
+      notifications: { send: async () => ({ status: "sent" }) } as unknown as PluginNotifications,
+      previewClient: fakePreviewClient as unknown as InstanceType<typeof FactoryPreviewClient>,
+      settings: async () => FactorySettingsSchema.parse({
+        previewEnabled: true,
+        previewRuntimeMode: "remote-docker",
+        remoteDockerHost: "ssh://dev@preview-a",
+        releaseDockerHost: "ssh://dev@demo-a",
+        releaseAutoPromote: true,
+      }),
+    });
+    try {
+      await orch.reapExpiredPreviews();
+      assert.ok(releaseCalls >= 1);
+      await assert.rejects(() => orch.runWorkerPreviewTool("old-agent", "sync"), /仅当前活跃阶段/);
+      await (orch as unknown as { finalizePreviewAndRelease(id: string): Promise<void> }).finalizePreviewAndRelease("orch-1");
+      assert.equal(promoteCalls, 0);
+
+      const runningRun = {
+        ...seedRun,
+        id: "orch-2",
+        status: "running" as const,
+        currentStageId: "test" as const,
+        activeAgentId: "active-agent",
+        stages: seedRun.stages.map(stage =>
+          stage.id === "test"
+            ? { ...stage, status: "running" as const }
+            : stage.id === "intake"
+              ? { ...stage, status: "passed" as const }
+              : stage,
+        ),
+        previewEnv: { ...second, leaseId: "orch-2" },
+      };
+      const storeFile2 = join(root, "runs-2.json");
+      const store2 = new FactoryStore(storeFile2);
+      await store2.save([runningRun]);
+      const orch2 = new FactoryOrchestrator({
+        store: new FactoryStore(storeFile2),
+        notifications: { send: async () => ({ status: "sent" }) } as unknown as PluginNotifications,
+        previewClient: fakePreviewClient as unknown as InstanceType<typeof FactoryPreviewClient>,
+        settings: async () => FactorySettingsSchema.parse({ previewEnabled: true }),
+      });
+      try {
+        assert.ok(await orch2.getRun("orch-2"));
+        const autoSync = (orch2 as unknown as { autoSyncPreviewBeforeTest(id: string, c: () => boolean): Promise<void> })
+          .autoSyncPreviewBeforeTest("orch-2", () => true);
+        const waitStart = Date.now();
+        while (!releaseDelay && Date.now() - waitStart < 5_000) await new Promise(r => setTimeout(r, 10));
+        assert.ok(releaseDelay, "delayed syncPreview should have started");
+        await orch2.previewAction({ runId: "orch-2", action: "release" });
+        const releaseCountBefore = releaseCalls;
+        (releaseDelay as () => void)();
+        await autoSync;
+        const after = await orch2.getRun("orch-2");
+        assert.equal(after?.previewEnv?.status, "released");
+        assert.ok(releaseCalls > releaseCountBefore);
+      } finally {
+        await orch2.close();
+      }
+    } finally {
+      await orch.close();
+    }
   } finally {
     await client.close();
     await rm(root, { recursive: true, force: true });
@@ -425,6 +741,9 @@ test("FactoryStore remains backward compatible with legacy runs and local-checks
       cleanVmId: null,
       cleanVncUrl: null,
       hotReload: true,
+      remoteHost: null,
+      remoteBaseDir: null,
+      composeFile: null,
       durationMs: 900,
       syncedAt: "2026-12-16T12:05:00.000Z",
       expiresAt: null,
