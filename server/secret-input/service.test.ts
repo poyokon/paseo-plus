@@ -290,6 +290,14 @@ test("registerSecretInput wires hooks idempotently and purges secrets on agent c
     assert.ok(!limited.tools.some((tool) => tool.name === "paseo_secret_exec"));
     assert.equal(limited.appendSystemPrompt, undefined);
     assert.ok(openRes.appendSystemPrompt?.some((chunk) => chunk.includes(SECRET_INPUT_PROMPT_MARKER)));
+    assert.ok(
+      openRes.appendSystemPrompt?.some((chunk) =>
+        chunk.includes("Never probe paseo_secret_list during read-only diagnostics or after unrelated authentication failures."),
+      ),
+    );
+    const listTool = openRes.tools.find((item) => item.name === "paseo_secret_list") as
+      import("@getpaseo/plugin/server").AgentToolDefinition;
+    assert.match(listTool.description, /do not probe during read-only diagnostics or after unrelated authentication failures/i);
 
     createHandler(
       {
