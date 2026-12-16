@@ -300,6 +300,8 @@ export const FactoryReleaseStatusSchema = z.object({
   releaseHost: nullableString.default(null),
   releaseBaseDir: nullableString.default(null),
   releaseProjectSlug: nullableString.default(null),
+  healthUrl: nullableString.default(null),
+  shaField: nullableString.default(null),
   durationMs: count.nullable().default(null),
   checkedAt: nullableString.default(null),
   lastError: nullableString.default(null),

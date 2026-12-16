@@ -656,6 +656,10 @@ export class FactoryPreviewClient {
     const releaseCfg = resolved.config.release;
     const prev = run.releaseStatus ?? null;
     const effectiveTarget = targetSha ?? prev?.targetSha ?? null;
+    const effectiveHealthUrl = releaseCfg?.healthUrl?.trim() || prev?.healthUrl?.trim() || null;
+    const effectiveShaField = releaseCfg?.healthUrl?.trim()
+      ? releaseCfg.shaField
+      : (prev?.shaField || releaseCfg?.shaField || "commitSha");
     const preservePending = prev && prev.pendingReleaseId && (!effectiveTarget || prev.targetSha === effectiveTarget)
       ? {
           pendingReleaseId: prev.pendingReleaseId,
@@ -669,7 +673,7 @@ export class FactoryPreviewClient {
           releaseBaseDir: null,
           releaseProjectSlug: null,
         };
-    if (!releaseCfg?.healthUrl) {
+    if (!effectiveHealthUrl) {
       return FactoryReleaseStatusSchema.parse({
         kind: releaseCfg?.kind ?? prev?.kind ?? "demo-url",
         url: releaseCfg?.url ?? prev?.url ?? null,
@@ -678,24 +682,26 @@ export class FactoryPreviewClient {
         targetSha: effectiveTarget,
         versionLabel: prev?.versionLabel ?? null,
         ...preservePending,
+        healthUrl: null,
+        shaField: null,
         checkedAt: this.now(),
         lastError: prev?.lastError ?? null,
       });
     }
     try {
-      const payload = await requestJson(this.fetchImpl, releaseCfg.healthUrl, {
+      const payload = await requestJson(this.fetchImpl, effectiveHealthUrl, {
         method: "GET",
         timeoutMs: 10_000,
       });
-      const deployedSha = readNestedField(payload, releaseCfg.shaField);
+      const deployedSha = readNestedField(payload, effectiveShaField);
       const matched = Boolean(effectiveTarget && deployedSha && (deployedSha === effectiveTarget || effectiveTarget.startsWith(deployedSha)));
       const nowLive = !effectiveTarget || matched;
       if (nowLive && prev?.pendingReleaseId && preservePending.pendingReleaseId) {
         await this.remoteDocker.activatePendingRelease(prev);
       }
       return FactoryReleaseStatusSchema.parse({
-        kind: releaseCfg.kind,
-        url: releaseCfg.url ?? prev?.url ?? null,
+        kind: releaseCfg?.kind ?? prev?.kind ?? "demo-url",
+        url: releaseCfg?.url ?? prev?.url ?? null,
         status: nowLive ? "live" : "promoting",
         deployedSha,
         targetSha: effectiveTarget,
@@ -703,18 +709,22 @@ export class FactoryPreviewClient {
         ...(nowLive
           ? { pendingReleaseId: null, releaseHost: null, releaseBaseDir: null, releaseProjectSlug: null }
           : preservePending),
+        healthUrl: effectiveHealthUrl,
+        shaField: effectiveShaField,
         durationMs: safeDuration(started),
         checkedAt: this.now(),
         lastError: null,
       });
     } catch (error) {
       return FactoryReleaseStatusSchema.parse({
-        kind: releaseCfg.kind,
-        url: releaseCfg.url ?? prev?.url ?? null,
+        kind: releaseCfg?.kind ?? prev?.kind ?? "demo-url",
+        url: releaseCfg?.url ?? prev?.url ?? null,
         status: "failed",
         deployedSha: null,
         targetSha: effectiveTarget,
         ...preservePending,
+        healthUrl: effectiveHealthUrl,
+        shaField: effectiveShaField,
         durationMs: safeDuration(started),
         checkedAt: this.now(),
         lastError: error instanceof Error ? error.message : String(error),

@@ -2490,12 +2490,14 @@ export class FactoryOrchestrator {
                 url: fallbackPlan?.config.release?.url ?? null,
                 status: "failed",
                 deployedSha: null,
-                targetSha: verifiedMerge.sha,
+                targetSha: null,
                 versionLabel: null,
                 pendingReleaseId: null,
                 releaseHost: null,
                 releaseBaseDir: null,
                 releaseProjectSlug: null,
+                healthUrl: fallbackPlan?.config.release?.healthUrl?.trim() || null,
+                shaField: fallbackPlan?.config.release?.healthUrl?.trim() ? fallbackPlan.config.release.shaField : null,
                 durationMs: null,
                 checkedAt: now(),
                 lastError: merged.error,
@@ -2522,6 +2524,8 @@ export class FactoryOrchestrator {
                 releaseHost: null,
                 releaseBaseDir: null,
                 releaseProjectSlug: null,
+                healthUrl: plan.config.release?.healthUrl?.trim() || null,
+                shaField: plan.config.release?.healthUrl?.trim() ? plan.config.release.shaField : null,
                 durationMs: null,
                 checkedAt: now(),
                 lastError: error instanceof Error ? error.message : String(error),
@@ -2609,10 +2613,27 @@ export class FactoryOrchestrator {
             releaseRun = { ...run, cwd: merged.sourceCwd };
           } else if (input.action === "refresh_release" && !targetSha && closedViaMerge && verifiedMerge) {
             const merged = await this.resolveMergedMainCommit(run, verifiedMerge);
-            if (!("error" in merged)) {
-              targetSha = merged.mergeSha;
-              releaseRun = { ...run, cwd: merged.sourceCwd };
+            if ("error" in merged) {
+              return this.commit(applyReleaseStatus(run, {
+                kind: run.releaseStatus?.kind ?? "demo-url",
+                url: run.releaseStatus?.url ?? null,
+                status: "failed",
+                deployedSha: null,
+                targetSha: null,
+                versionLabel: null,
+                pendingReleaseId: null,
+                releaseHost: null,
+                releaseBaseDir: null,
+                releaseProjectSlug: null,
+                healthUrl: run.releaseStatus?.healthUrl ?? null,
+                shaField: run.releaseStatus?.shaField ?? null,
+                durationMs: null,
+                checkedAt: now(),
+                lastError: merged.error,
+              }, now(), { event: "demo_deploy_failed", detail: "无法核实主干合并提交：" + merged.error }));
             }
+            targetSha = merged.mergeSha;
+            releaseRun = { ...run, cwd: merged.sourceCwd };
           }
           const releasePlan = targetSha && typeof this.previewClient.resolveCommitPlan === "function"
             ? await this.previewClient.resolveCommitPlan(releaseRun.cwd, targetSha, settings.previewRuntimeMode)

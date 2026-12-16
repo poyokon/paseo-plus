@@ -1127,6 +1127,67 @@ test("final re-review regressions: R3 refresh/promote, R17 resync, R18 up failur
       await orch.close();
     }
 
+    let ghShouldFail = true;
+    const deletedWorktreeRun = {
+      ...mergedRun,
+      id: "fin-deleted-wt",
+      cwd: join(root, "removed-worktree"),
+      releaseStatus: promoting,
+    };
+    const retryMergeRun = {
+      ...mergedRun,
+      id: "fin-retry-merge",
+      releaseStatus: null,
+    };
+    const r3r21Store = join(root, "r3r21-runs.json");
+    await new FactoryStore(r3r21Store).save([deletedWorktreeRun, retryMergeRun]);
+    const r3r21Orch = new FactoryOrchestrator({
+      store: new FactoryStore(r3r21Store),
+      notifications: { send: async () => ({ status: "sent" }) } as unknown as PluginNotifications,
+      previewClient: client,
+      execCommand: async (command, args, cwd) => {
+        if (command === "gh") {
+          if (ghShouldFail) throw new Error("gh temporary error");
+          return {
+            stdout: JSON.stringify({
+              state: "MERGED",
+              baseRefName: "main",
+              headRefOid: prHeadSha,
+              mergeCommit: { oid: mergedMainSha },
+            }),
+            stderr: "",
+          };
+        }
+        return execFileAsync(command, [...args], { cwd });
+      },
+      settings: async () => settings,
+    });
+    try {
+      sshCmds.length = 0;
+      healthSha = mergedMainSha;
+      const activatedAfterArchive = await r3r21Orch.previewAction({ runId: "fin-deleted-wt", action: "refresh_release" });
+      assert.equal(activatedAfterArchive.releaseStatus?.status, "live");
+      assert.equal(activatedAfterArchive.releaseStatus?.pendingReleaseId, null);
+      assert.ok(sshCmds.some(c => c.includes("ln -sfn") && c.includes("/current")));
+
+      await (r3r21Orch as unknown as { finalizePreviewAndRelease(id: string): Promise<void> })
+        .finalizePreviewAndRelease("fin-retry-merge");
+      const failedMerge = await r3r21Orch.getRun("fin-retry-merge");
+      assert.equal(failedMerge?.releaseStatus?.status, "failed");
+      assert.equal(failedMerge?.releaseStatus?.targetSha, null);
+
+      const stillFailed = await r3r21Orch.previewAction({ runId: "fin-retry-merge", action: "refresh_release" });
+      assert.equal(stillFailed.releaseStatus?.status, "failed");
+      assert.equal(stillFailed.releaseStatus?.targetSha, null);
+
+      ghShouldFail = false;
+      const recovered = await r3r21Orch.previewAction({ runId: "fin-retry-merge", action: "refresh_release" });
+      assert.equal(recovered.releaseStatus?.status, "live");
+      assert.equal(recovered.releaseStatus?.targetSha, mergedMainSha);
+    } finally {
+      await r3r21Orch.close();
+    }
+
     let firstSyncHold: (() => void) | null = null;
     const releasedLeases: string[] = [];
     const r17r20Client = {
@@ -1358,6 +1419,8 @@ test("FactoryStore remains backward compatible with legacy runs and local-checks
       releaseHost: null,
       releaseBaseDir: null,
       releaseProjectSlug: null,
+      healthUrl: null,
+      shaField: null,
       durationMs: 6100,
       checkedAt: "2026-12-16T12:07:00.000Z",
       lastError: null,

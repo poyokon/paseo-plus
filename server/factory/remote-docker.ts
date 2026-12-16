@@ -709,6 +709,8 @@ export class RemoteDockerRuntime {
       releaseHost: status === "promoting" ? target.sshUri : null,
       releaseBaseDir: status === "promoting" ? (settings.releaseBaseDir.trim() || "~/paseo-factory-releases") : null,
       releaseProjectSlug: status === "promoting" ? slug : null,
+      healthUrl: releaseCfg?.healthUrl?.trim() || null,
+      shaField: releaseCfg?.healthUrl?.trim() ? releaseCfg.shaField : null,
       durationMs: Math.max(0, Date.now() - started),
       checkedAt: this.now(),
       lastError: null,
