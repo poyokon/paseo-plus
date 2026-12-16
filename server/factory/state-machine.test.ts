@@ -108,6 +108,11 @@ test("settings defaults, partial role configuration, complete overview bindings 
     createIssueByDefault: true, issueTrackerMode: "auto", confirmPublicRepoIssue: true, deduplicatePermissionNotifications: false,
     advisorEnabled: true, advisorAutoTrigger: true, advisorTone: "imperial",
     roleProfileIds: {},
+    previewEnabled: true, previewRuntimeMode: "local", remoteDockerHost: "", remotePreviewDomain: "",
+    remoteBaseDir: "/var/tmp/paseo-factory-runs", releaseDockerHost: "",
+    releaseBaseDir: "~/paseo-factory-releases", releaseAutoPromote: true,
+    lumeApiUrl: "http://127.0.0.1:7777",
+    previewAutoSync: true, previewTtlMinutes: 120,
   });
   const roleProfileIds = { lead: "p", tester: null };
   assert.deepEqual(FactorySettingsSchema.parse({ roleProfileIds }).roleProfileIds, roleProfileIds);

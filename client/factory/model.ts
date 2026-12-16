@@ -22,6 +22,7 @@ import {
   type FactoryStageStatus,
 } from "../../shared/factory";
 import { extractGateChoices, summarizeDecisionText } from "./format";
+import { describeTestReport } from "./preview-model";
 
 export const FLOW_MAIN_STAGES = [
   "intake", "design", "implement", "test", "deliver",
@@ -285,6 +286,12 @@ const HISTORY_EVENT_LABELS: Record<string, string> = {
   workspace_archived: "已归档工作区",
   workspace_archive_skipped: "已保留工作区",
   workspace_archive_failed: "归档工作区失败",
+  preview_synced: "开发预览已同步",
+  preview_verified: "预览验证完成",
+  preview_failed: "开发预览异常",
+  preview_released: "已释放预览环境",
+  demo_deployed: "主干演示已更新",
+  demo_deploy_failed: "主干演示更新异常",
 };
 
 export function historyEventLabel(event: string) {
@@ -698,6 +705,14 @@ export function buildDecisionBrief(run: FactoryRun, _workspaceArchived = false):
           : { label: "未附验证命令", tone: "warning" });
       }
       if (run.issueNumber !== null) facts.push({ label: `Issue #${run.issueNumber}`, tone: "info" });
+      if (run.previewEnv?.status === "ready") {
+        facts.push({ label: run.previewEnv.hotReload ? "热预览已就绪" : "预览已就绪", tone: "success" });
+      } else if (run.previewEnv?.status === "failed") {
+        facts.push({ label: "预览异常", tone: "danger" });
+      }
+      if (run.testReport) {
+        facts.push(describeTestReport(run.testReport));
+      }
       const gateSummary = summarizeDecisionText(gate.summary);
       const detailLines = dedupeLines([run.deliveryReport, gate.summary, ...(stage?.findings ?? [])]);
       return {

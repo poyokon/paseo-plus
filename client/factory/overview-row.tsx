@@ -15,6 +15,7 @@ import {
   type OverviewDensity,
   type OverviewGroup,
 } from "./overview-model";
+import { describeTestReport } from "./preview-model";
 import { openFactoryPanel } from "./store";
 import {
   FactoryButton, FactoryCard, FactoryLink, FactoryTag, FactoryText,
@@ -101,6 +102,9 @@ function OverviewRun({ screenProps, run, workspaceArchived, density, readOnly, m
   const derived = deriveRunStatus(run);
   const showStatusTag = !(hideRedundantStatusTag && (derived === "completed" || derived === "canceled"));
   const [label, tone] = runStatusPresentation(run);
+  const reportBadge = run.testReport ? describeTestReport(run.testReport) : null;
+  const previewUrl = run.previewEnv && run.previewEnv.status !== "released" ? run.previewEnv.previewUrl : null;
+  const releaseUrl = run.releaseStatus?.url ?? null;
   const title = runTitle(run);
   const subtitle = formatOverviewSubtitle(run);
   const stageDetail = supervisorHeadline(run);
@@ -137,6 +141,7 @@ function OverviewRun({ screenProps, run, workspaceArchived, density, readOnly, m
     <View style={{ flex: 1, minWidth: 0, gap: compact ? 4 : 8 }}>
       <View style={{ flexDirection: "row", flexWrap: compact ? "nowrap" : "wrap", alignItems: "center", gap: 6 }}>
         {showStatusTag && <FactoryTag theme={theme} label={label} tone={tone} />}
+        {reportBadge && <FactoryTag theme={theme} label={reportBadge.label} tone={reportBadge.tone} />}
         {workspaceArchived && <FactoryTag theme={theme} label="已归档" icon="Archive" tone="muted" />}
         <FactoryText theme={theme} kind={compact ? "body" : "title"} lines={compact ? 1 : undefined}>{title}</FactoryText>
       </View>
@@ -178,12 +183,14 @@ function OverviewRun({ screenProps, run, workspaceArchived, density, readOnly, m
         label={FACTORY_COPY.ctaReview} onPress={() => onReviewOnDesk(run)} />
     )}
     {!workspaceArchived && <OverviewBoardAction screenProps={screenProps} run={run} />}
+    {previewUrl && <FactoryLink theme={theme} label="预览" url={previewUrl} />}
+    {releaseUrl && <FactoryLink theme={theme} label="main 演示" url={releaseUrl} />}
     {run.prUrl && <OverviewPrAction theme={theme} url={run.prUrl} compact={compact} />}
     {canDelete && !confirmingDelete && <OverviewAction theme={theme} label="删除" icon="Trash2" tone="muted"
       disabled={deleting} onPress={() => setDeleteRevision(run.revision)} />}
   </>;
 
-  const actionBar = (!compact && !managing) || showDeskAction || !workspaceArchived || run.prUrl || (canDelete && !confirmingDelete) ? (
+  const actionBar = (!compact && !managing) || showDeskAction || !workspaceArchived || previewUrl || releaseUrl || run.prUrl || (canDelete && !confirmingDelete) ? (
     <View style={{ ...factoryStyles.row, gap: compact ? 4 : 8, maxWidth: inlineActions ? "46%" : undefined }}>{actions}</View>
   ) : null;
   const content = <>

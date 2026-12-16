@@ -9,16 +9,19 @@ import { Icon, ScrollView, SettingsSwitch, TextInput } from "@getpaseo/plugin/cl
 import { useMemo, useRef, useState } from "react";
 import { Pressable, View } from "react-native";
 import {
-  FACTORY_LOCAL_CHECKS, FACTORY_GATE_POLICIES, FACTORY_GATE_POLICY_LABELS, FACTORY_ROLE_LABELS, FACTORY_STAGE_META,
-  FACTORY_TEMPLATES, FactorySettingsSchema, canCompleteLocalDelivery, canResumeGateWorker, factoryControlRunRpc,
-  factoryResolveGateRpc, factoryPermissionShownRpc, factoryRespondPermissionRpc, factorySettings, factoryStartRunRpc, isTimeoutGate,
-  factoryManageRpc, appointedProfile, effectiveAppointment, manualCompleteTarget, mergeConfirmation, reviewRetryRound, type FactoryAdvisoryAction, type FactoryControlRunInput,
+  FACTORY_ENV_TARGETS, FACTORY_ENV_TARGET_LABELS, FACTORY_LOCAL_CHECKS, FACTORY_GATE_POLICIES,
+  FACTORY_GATE_POLICY_LABELS, FACTORY_ROLE_LABELS, FACTORY_STAGE_META, FACTORY_TEMPLATES, FactorySettingsSchema,
+  canCompleteLocalDelivery, canResumeGateWorker, factoryControlRunRpc, factoryResolveGateRpc,
+  factoryPermissionShownRpc, factoryRespondPermissionRpc, factorySettings, factoryStartRunRpc, isTimeoutGate,
+  factoryManageRpc, appointedProfile, effectiveAppointment, manualCompleteTarget, mergeConfirmation, reviewRetryRound,
+  type FactoryAdvisoryAction, type FactoryControlRunInput,
   type FactoryOverviewSnapshot, type FactoryResolveGateInput, type FactoryRun, type FactoryProfileInfo,
   type FactorySettings, type FactoryStageId,
 } from "../../shared/factory";
 import { FactoryAdvisorCard } from "./advisor-card";
 import { FactoryFlowchart } from "./flowchart";
 import { extractGateChoices, formatGateChoiceNote, summarizeDecisionText, type GateChoice } from "./format";
+import { FactoryPreviewDecisionCard } from "./preview-card";
 import {
   FactoryButton, FactoryCard, FactoryErrorBoundary, FactoryFactPill, FactoryFormattedText, FactoryGhostButton,
   FactoryLink, FactoryNotices, FactoryProgressBar, factoryReadOnly, factoryStyles, FactoryTag, FactoryText,
@@ -194,7 +197,7 @@ function FactoryStartForm({ theme, layout, workspaceId, settings, tester, blocke
   const { draft, update, clear } = useFactoryDraft(workspaceId);
   const { factoryName, title, requirement, issueNumberText, reviewLocalChecks = true,
     templateId = settings.defaultTemplateId, gatePolicy = settings.defaultGatePolicy,
-    createIssue = settings.createIssueByDefault } = draft;
+    createIssue = settings.createIssueByDefault, envTarget = "auto" } = draft;
   const [advanced, setAdvanced] = useState(false);
   const [reviewStageActions, setReviewStageActions] = useState(true);
   const start = useRpc(factoryStartRunRpc);
@@ -210,6 +213,7 @@ function FactoryStartForm({ theme, layout, workspaceId, settings, tester, blocke
       title: title.trim() || undefined, requirement: requirement.trim(),
       templateId, gatePolicy, maxAutoRework: settings.maxAutoRework,
       createIssue: issueNumber ? false : createIssue, issueTrackerMode: settings.issueTrackerMode, issueNumber,
+      envTarget,
     }), run => { clear(); onStarted(run); });
   }
 
@@ -255,6 +259,12 @@ function FactoryStartForm({ theme, layout, workspaceId, settings, tester, blocke
         {FACTORY_GATE_POLICIES.map(policy => <FactoryButton key={policy} theme={theme} size="sm"
           label={FACTORY_GATE_POLICY_LABELS[policy]} selected={policy === gatePolicy} disabled={disabled}
           onPress={() => update({ gatePolicy: policy })} />)}
+      </View>
+      <FactoryText theme={theme}>预览与验证轨道</FactoryText>
+      <View style={factoryStyles.row}>
+        {FACTORY_ENV_TARGETS.map(target => <FactoryButton key={target} theme={theme} size="sm"
+          label={FACTORY_ENV_TARGET_LABELS[target]} selected={target === envTarget} disabled={disabled}
+          onPress={() => update({ envTarget: target })} />)}
       </View>
       <FactoryText theme={theme}>关联已有 Issue 编号（可选）</FactoryText>
       <TextInput accessibilityLabel="已有 Issue 编号" value={issueNumberText} onChangeText={value => update({ issueNumberText: value })}
@@ -644,6 +654,13 @@ export function FactoryGateCard({
       disabled={disabled} onValueChange={setCleanup} />}
     {gate.kind === "rework_escalation" && !readOnly && !workspaceArchived &&
       <CommandBar key={gate.id} theme={theme} run={run} />}
+    <FactoryPreviewDecisionCard
+      theme={theme}
+      compact
+      run={run}
+      readOnly={readOnly}
+      workspaceArchived={workspaceArchived}
+    />
     <FactoryAdvisorCard
       theme={theme}
       compact={layout.compact}
@@ -966,6 +983,9 @@ export function FactoryStageDetail({ theme, layout, run, selected }: Surface & {
         commit && <FactoryText theme={theme} selectable>提交 · {commit}</FactoryText>}
       {prUrl && <FactoryLink theme={theme} label="打开 PR" url={prUrl} />}
       {reviewUrl && <FactoryLink theme={theme} label="打开评审" url={reviewUrl} />}
+      {stage?.artifacts.previewUrl && <FactoryLink theme={theme} label="打开开发预览" url={stage.artifacts.previewUrl} />}
+      {stage?.artifacts.reportUrl && <FactoryLink theme={theme} label="测试报告 / 回放" url={stage.artifacts.reportUrl} />}
+      {stage?.artifacts.videoUrl && <FactoryLink theme={theme} label="验证录屏" url={stage.artifacts.videoUrl} />}
       {history.length > 0 ? (
         <View style={factoryStyles.stack}>
           <FactoryText theme={theme} kind="small" tone="muted">执行时间线</FactoryText>
@@ -1128,6 +1148,13 @@ function RunSummaryCard({
     </View>
     {showReport && deliveryReport && <FactoryFormattedText theme={theme} text={deliveryReport} boxed />}
     {expanded && <FactoryFormattedText theme={theme} text={run.requirement} boxed />}
+    <FactoryPreviewDecisionCard
+      theme={theme}
+      compact
+      run={run}
+      readOnly={readOnly}
+      workspaceArchived={workspaceArchived}
+    />
     {renderControls && <FactoryRunControls theme={theme} run={run} readOnly={readOnly} workspaceArchived={workspaceArchived} />}
   </FactoryCard>;
 }

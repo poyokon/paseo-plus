@@ -13,6 +13,8 @@ import {
   type FactoryControlRunInput,
   type FactoryGateKind,
   type FactoryIssuePlatform,
+  type FactoryPreviewEnv,
+  type FactoryReleaseStatus,
   type FactoryRepoVisibility,
   type FactoryResolveGateInput,
   type FactoryRole,
@@ -21,6 +23,7 @@ import {
   type FactoryStageId,
   type FactoryStageRecord,
   type FactoryStartRunInput,
+  type FactoryTestReport,
 } from "../../shared/factory";
 import { STAGE_SUCCESS_DECISIONS, isAutomatic, type AutomaticStage, type StageVerdict } from "./verdict";
 
@@ -270,6 +273,10 @@ export function createFactoryRun(input: CreateFactoryRunInput, nowIso: string): 
     issueRepoVisibility: null,
     issueDraftTitle: null,
     issueDraftBody: null,
+    envTarget: request.envTarget ?? "auto",
+    previewEnv: null,
+    testReport: null,
+    releaseStatus: null,
   };
   if (run.skipDesign) stage(run, "design").status = "skipped";
   return start(run, "intake");
@@ -759,9 +766,58 @@ export function applyGateDecision(run: FactoryRun, input: FactoryResolveGateInpu
   }
 }
 
+export function applyPreviewEnv(
+  run: FactoryRun,
+  previewEnv: FactoryPreviewEnv | null,
+  nowIso: string,
+  note?: { event: string; detail: string },
+): FactoryRun {
+  const next = { ...structuredClone(run), revision: run.revision + 1, updatedAt: nowIso };
+  next.previewEnv = previewEnv ? structuredClone(previewEnv) : null;
+  if (previewEnv?.previewUrl) {
+    const testStage = stage(next, "test");
+    testStage.artifacts.previewUrl = previewEnv.previewUrl;
+  }
+  if (note) log(next, note.event, note.detail);
+  return next;
+}
+
+export function applyTestReport(
+  run: FactoryRun,
+  testReport: FactoryTestReport,
+  nowIso: string,
+  detail?: string,
+): FactoryRun {
+  const next = { ...structuredClone(run), revision: run.revision + 1, updatedAt: nowIso };
+  next.testReport = structuredClone(testReport);
+  const testStage = stage(next, "test");
+  if (testReport.reportUrl) testStage.artifacts.reportUrl = testReport.reportUrl;
+  if (testReport.videoUrl) testStage.artifacts.videoUrl = testReport.videoUrl;
+  if (detail) log(next, "preview_verified", detail);
+  return next;
+}
+
+export function applyReleaseStatus(
+  run: FactoryRun,
+  releaseStatus: FactoryReleaseStatus,
+  nowIso: string,
+  note?: { event: string; detail: string },
+): FactoryRun {
+  const next = { ...structuredClone(run), revision: run.revision + 1, updatedAt: nowIso };
+  next.releaseStatus = structuredClone(releaseStatus);
+  if (note) log(next, note.event, note.detail);
+  return next;
+}
+
 export function recordCompletionNote(
   run: FactoryRun,
-  event: "workspace_archived" | "workspace_archive_skipped" | "workspace_archive_failed",
+  event:
+    | "workspace_archived"
+    | "workspace_archive_skipped"
+    | "workspace_archive_failed"
+    | "preview_released"
+    | "demo_deployed"
+    | "demo_deploy_failed",
   detail: string,
   nowIso: string,
 ): FactoryRun {
