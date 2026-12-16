@@ -273,6 +273,16 @@ type RemoteFetchFn = (
   init?: { method?: string; headers?: Record<string, string>; body?: string; signal?: AbortSignal },
 ) => Promise<{ ok: boolean; status: number; text(): Promise<string> }>;
 
+export class RemoteLeaseError extends Error {
+  readonly lease: FactoryPreviewEnv;
+
+  constructor(message: string, lease: FactoryPreviewEnv) {
+    super(message);
+    this.name = "RemoteLeaseError";
+    this.lease = lease;
+  }
+}
+
 export class RemoteDockerRuntime {
   private readonly execImpl: RemoteExecFn;
   private readonly fetchImpl?: RemoteFetchFn;
@@ -408,6 +418,21 @@ export class RemoteDockerRuntime {
     const needsRebuild = !hadReady || mode === "compose" || prevHash !== depHash;
 
     const project = `paseo-${slug}`;
+    const candidateLease = FactoryPreviewEnvSchema.parse({
+      target: "remote-docker",
+      kind: "url",
+      status: "failed",
+      leaseId: slug,
+      previewUrl: null,
+      hotReload: mode === "hot",
+      remoteHost: target.sshUri,
+      remoteBaseDir: baseDir,
+      composeFile,
+      durationMs: null,
+      syncedAt: run.previewEnv?.syncedAt ?? null,
+      expiresAt: new Date(Date.now() + settings.previewTtlMinutes * 60_000).toISOString(),
+      lastError: null,
+    });
     if (needsRebuild) {
       await this.execImpl(
         "ssh",
@@ -419,36 +444,55 @@ export class RemoteDockerRuntime {
       );
     }
 
+    let previewUrl: string | null = null;
+    try {
+      const domain = settings.remotePreviewDomain.trim().replace(/^\.+|\.+$/g, "");
+      if (domain) {
+        previewUrl = `http://${slug}.${domain}`;
+      } else {
+        const portRes = await this.execImpl(
+          "ssh",
+          sshArgs(
+            target,
+            `cd '${remoteDir}' && docker compose -p '${project}' -f '${composeFile}' -f compose.paseo.override.yml port '${service}' '${port}'`,
+          ),
+          { timeout: 15_000 },
+        );
+        const mapped = parseMappedPort(portRes.stdout);
+        if (!mapped) {
+          throw new Error(`远端容器服务 ${service} 未映射端口 ${port}，请检查 Compose 配置`);
+        }
+        const browserHost = await this.resolveBrowserHost(target);
+        previewUrl = `http://${browserHost}:${mapped}`;
+      }
+
+      const healthPath = plan.config.preview?.healthPath || "/";
+      const checkUrl = `${previewUrl}${healthPath.startsWith("/") ? healthPath : "/" + healthPath}`;
+      const reachable = await this.waitUntilReachable(checkUrl, plan.config.preview?.readyTimeoutSec ?? 15);
+      if (!reachable) {
+        throw new Error(`远端预览地址不可达（${checkUrl}），请确认容器内服务监听 0.0.0.0:${port}`);
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (!hadReady) {
+        try {
+          await this.release(settings, { id: run.id, previewEnv: candidateLease });
+        } catch (cleanupError) {
+          const cleanupMsg = cleanupError instanceof Error ? cleanupError.message : String(cleanupError);
+          throw new RemoteLeaseError(
+            `${message}（自动回收失败：${cleanupMsg}）`,
+            FactoryPreviewEnvSchema.parse({
+              ...candidateLease,
+              lastError: `${message}；回收失败：${cleanupMsg}`.slice(0, 300),
+            }),
+          );
+        }
+      }
+      throw error;
+    }
+
     this.depHashes.set(slug, depHash);
     this.syncedFiles.set(slug, [...bundle.files]);
-
-    let previewUrl: string | null = null;
-    const domain = settings.remotePreviewDomain.trim().replace(/^\.+|\.+$/g, "");
-    if (domain) {
-      previewUrl = `http://${slug}.${domain}`;
-    } else {
-      const portRes = await this.execImpl(
-        "ssh",
-        sshArgs(
-          target,
-          `cd '${remoteDir}' && docker compose -p '${project}' -f '${composeFile}' -f compose.paseo.override.yml port '${service}' '${port}'`,
-        ),
-        { timeout: 15_000 },
-      );
-      const mapped = parseMappedPort(portRes.stdout);
-      if (!mapped) {
-        throw new Error(`远端容器服务 ${service} 未映射端口 ${port}，请检查 Compose 配置`);
-      }
-      const browserHost = await this.resolveBrowserHost(target);
-      previewUrl = `http://${browserHost}:${mapped}`;
-    }
-
-    const healthPath = plan.config.preview?.healthPath || "/";
-    const checkUrl = `${previewUrl}${healthPath.startsWith("/") ? healthPath : "/" + healthPath}`;
-    const reachable = await this.waitUntilReachable(checkUrl, plan.config.preview?.readyTimeoutSec ?? 15);
-    if (!reachable) {
-      throw new Error(`远端预览地址不可达（${checkUrl}），请确认容器内服务监听 0.0.0.0:${port}`);
-    }
     this.readyLeases.add(slug);
 
     const expiresAt = new Date(Date.now() + settings.previewTtlMinutes * 60_000).toISOString();
@@ -600,7 +644,7 @@ export class RemoteDockerRuntime {
       "ssh",
       sshArgs(
         target,
-        `if [ -f ${rootDirExpr}/.env ] && [ ! -f ${sharedDirExpr}/.env ]; then mv ${rootDirExpr}/.env ${sharedDirExpr}/.env; fi && if [ -f ${sharedDirExpr}/.env ]; then ln -sfn ${sharedDirExpr}/.env ${releaseDirExpr}/.env; fi && ln -sfn ${releaseDirExpr} ${currentLinkExpr} && cd ${currentLinkExpr} && DOCKER_BUILDKIT=1 COMPOSE_DOCKER_CLI_BUILD=1 docker compose -p '${project}' -f '${composeFile}' -f compose.paseo.release.override.yml up -d --build --remove-orphans && (ls -1dt ${releasesParentExpr}/* 2>/dev/null | tail -n +4 | xargs -r rm -rf || true)`,
+        `if [ -f ${rootDirExpr}/.env ] && [ ! -f ${sharedDirExpr}/.env ]; then mv ${rootDirExpr}/.env ${sharedDirExpr}/.env; fi && if [ -f ${sharedDirExpr}/.env ]; then ln -sfn ${sharedDirExpr}/.env ${releaseDirExpr}/.env; fi && cd ${releaseDirExpr} && DOCKER_BUILDKIT=1 COMPOSE_DOCKER_CLI_BUILD=1 docker compose -p '${project}' -f '${composeFile}' -f compose.paseo.release.override.yml up -d --build --remove-orphans`,
       ),
       { timeout: 180_000 },
     );
@@ -625,7 +669,7 @@ export class RemoteDockerRuntime {
         "ssh",
         sshArgs(
           target,
-          `cd ${currentLinkExpr} && docker compose -p '${project}' -f '${composeFile}' -f compose.paseo.release.override.yml port '${service}' '${port}'`,
+          `cd ${releaseDirExpr} && docker compose -p '${project}' -f '${composeFile}' -f compose.paseo.release.override.yml port '${service}' '${port}'`,
         ),
         { timeout: 15_000 },
       ).catch(() => null);
@@ -647,6 +691,17 @@ export class RemoteDockerRuntime {
       deployedSha = reportedSha;
       const matched = Boolean(!targetSha || (reportedSha && (reportedSha === targetSha || targetSha.startsWith(reportedSha))));
       status = matched ? "live" : "promoting";
+    }
+
+    if (status === "live") {
+      await this.execImpl(
+        "ssh",
+        sshArgs(
+          target,
+          `ln -sfn ${releaseDirExpr} ${currentLinkExpr} && active=$(readlink -f ${currentLinkExpr} 2>/dev/null || true) && keep=0 && for d in $(ls -1dt ${releasesParentExpr}/* 2>/dev/null); do real=$(readlink -f "$d" 2>/dev/null || printf '%s' "$d"); if [ "$real" = "$active" ]; then continue; fi; keep=$((keep + 1)); if [ "$keep" -gt 3 ]; then rm -rf "$d"; fi; done`,
+        ),
+        { timeout: 20_000 },
+      );
     }
 
     const shortSha = deployedSha ? deployedSha.slice(0, 7) : targetSha ? targetSha.slice(0, 7) : null;

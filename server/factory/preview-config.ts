@@ -244,7 +244,6 @@ export async function loadFactoryProjectConfig(
   overrideTarget: FactoryEnvTarget = "auto",
   preferredMode: FactoryPreviewMode = "local",
 ): Promise<ResolvedPreviewPlan> {
-  const detected = await detectZeroConfig(cwd, preferredMode);
   const configPath = join(cwd, ".paseo-factory.json");
   let raw: string | null = null;
   try {
@@ -252,9 +251,13 @@ export async function loadFactoryProjectConfig(
   } catch {
     raw = null;
   }
-  if (raw !== null) {
-    const parsed = FactoryProjectConfigSchema.parse(JSON.parse(raw));
-    const explicit = overrideTarget !== "auto" ? overrideTarget : parsed.target;
+  const parsed = raw !== null ? FactoryProjectConfigSchema.parse(JSON.parse(raw)) : null;
+  const explicit = overrideTarget !== "auto" ? overrideTarget : (parsed?.target ?? "auto");
+  const effectivePreferredMode: FactoryPreviewMode =
+    explicit === "remote-docker" ? "remote-docker" : explicit === "local" ? "local" : preferredMode;
+  const detected = await detectZeroConfig(cwd, effectivePreferredMode);
+
+  if (parsed !== null) {
     const resolved = explicit === "auto" ? detected.target : explicit;
     const mergedPreview = parsed.preview ?? detected.config.preview;
     const mergedVerify = parsed.verify ?? detected.config.verify;

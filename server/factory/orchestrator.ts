@@ -18,6 +18,7 @@ import {
   type FactoryTestReport, type FactoryUnfinishedWorker, type FactoryRun, type FactorySettings, type FactoryStartRunInput,
 } from "../../shared/factory";
 import { FactoryPreviewClient } from "./preview-client";
+import { RemoteLeaseError } from "./remote-docker";
 import {
   buildAgentConfigFromProfile, profileInfo, readProfiles, resolveRoleBindings, type PaseoApi,
 } from "./profiles";
@@ -553,6 +554,7 @@ export class FactoryOrchestrator {
   private profiles: FactoryOverviewSnapshot["profiles"] = [];
   private settings = FactorySettingsSchema.parse({});
   private readonly previewEpochs = new Map<string, number>();
+  private readonly previewQueues = new Map<string, Promise<void>>();
   private previewReaper: ReturnType<typeof setInterval> | null = null;
   private closed = false;
   notifyRunUpdated?: (run: FactoryRun) => void;
@@ -583,15 +585,49 @@ export class FactoryOrchestrator {
     return next;
   }
 
+  private enqueuePreview<T>(runId: string, work: () => Promise<T>): Promise<T> {
+    const prior = this.previewQueues.get(runId) ?? Promise.resolve();
+    const run = prior.catch(() => undefined).then(work);
+    const tail = run.then(() => undefined, () => undefined);
+    this.previewQueues.set(runId, tail);
+    void tail.finally(() => {
+      if (this.previewQueues.get(runId) === tail) this.previewQueues.delete(runId);
+    });
+    return run;
+  }
+
   async reapExpiredPreviews(): Promise<number> {
     await this.ready;
     return this.runExpiredPreviewSweep();
   }
 
+  private async releaseExpiredIfStillDue(runId: string): Promise<boolean> {
+    return this.enqueuePreview(runId, async () => {
+      const settings = await this.options.settings().catch(() => this.settings);
+      this.settings = settings;
+      return this.enqueue(runId, async () => {
+        const run = this.runs.get(runId);
+        const env = run?.previewEnv;
+        if (!run || !env || env.status === "released" || env.status === "idle") return false;
+        const nowMs = Date.now();
+        const stillExpired = env.expiresAt ? Date.parse(env.expiresAt) <= nowMs : false;
+        const terminalRetry = (run.status === "completed" || run.status === "canceled") && env.status === "failed";
+        if (!stillExpired && !terminalRetry) return false;
+        this.bumpPreviewEpoch(run.id);
+        const released = await this.previewClient.releaseLease(settings, run);
+        await this.commit(applyPreviewEnv(run, released, now(), {
+          event: released?.status === "released" ? "preview_released" : "preview_failed",
+          detail: released?.status === "released"
+            ? "已自动回收过期预览环境"
+            : (released?.lastError ?? "自动回收过期预览环境失败"),
+        }));
+        return released?.status === "released";
+      });
+    });
+  }
+
   private async runExpiredPreviewSweep(): Promise<number> {
     if (this.closed) return 0;
-    const settings = await this.options.settings().catch(() => this.settings);
-    this.settings = settings;
     const nowMs = Date.now();
     let reaped = 0;
     for (const run of [...this.runs.values()]) {
@@ -600,8 +636,8 @@ export class FactoryOrchestrator {
       const expired = env.expiresAt ? Date.parse(env.expiresAt) <= nowMs : false;
       const terminalRetry = (run.status === "completed" || run.status === "canceled") && env.status === "failed";
       if (!expired && !terminalRetry) continue;
-      await this.previewAction({ runId: run.id, action: "release" }).catch(() => undefined);
-      reaped++;
+      const released = await this.releaseExpiredIfStillDue(run.id).catch(() => false);
+      if (released) reaped++;
     }
     return reaped;
   }
@@ -836,6 +872,78 @@ export class FactoryOrchestrator {
   private async verifiedMergeResult(run: FactoryRun, archived?: ArchivedMergeContext) {
     const target = archived ? this.confirmedArchivedTarget(run) : await this.confirmedTarget(run);
     return !!target && await this.readPullState(run, target, archived) === "merged";
+  }
+
+  private async resolveMergedMainCommit(
+    run: FactoryRun,
+    target: MergeTarget,
+    fallbackCwd?: string,
+  ): Promise<{ sourceCwd: string; mergeSha: string; baseRef: string } | { error: string }> {
+    const sourceCwd = (await directoryExists(run.cwd))
+      ? run.cwd
+      : (fallbackCwd && await directoryExists(fallbackCwd))
+        ? fallbackCwd
+        : null;
+    if (!sourceCwd) {
+      return { error: "无法访问工作区或项目根目录，无法构建主干发布快照" };
+    }
+    if (!target.origin || !target.platform) {
+      return { error: "缺少远端合并平台信息，无法核实主干合并提交" };
+    }
+    const gitea = target.platform === "gitea";
+    const command = gitea ? "gt" : "gh";
+    const args = gitea
+      ? ["api", "repos/" + target.repo + "/pulls/" + target.number, "--host", target.origin, "--no-input"]
+      : ["pr", "view", String(target.number), "--repo", "github.com/" + target.repo,
+        "--json", "state,baseRefName,mergeCommit,headRefOid"];
+    let mergeSha: string | null = null;
+    let baseRef = "";
+    try {
+      const { stdout } = await this.runPullCommand(command, args, sourceCwd, { fallbackCwd });
+      const pr = JSON.parse(stdout) as Record<string, unknown>;
+      const headSha = gitea
+        ? (typeof (pr.head as { sha?: unknown } | undefined)?.sha === "string" ? (pr.head as { sha: string }).sha : null)
+        : (typeof pr.headRefOid === "string" ? pr.headRefOid : null);
+      if (headSha && headSha !== target.sha) {
+        return { error: "远端 PR 头提交与已审提交不一致，已拒绝自动发布" };
+      }
+      if (gitea) {
+        if (pr.merged !== true || pr.state !== "closed") {
+          return { error: "远端 PR 尚未确认合入目标分支，无法自动发布" };
+        }
+        baseRef = typeof (pr.base as { ref?: unknown } | undefined)?.ref === "string"
+          ? (pr.base as { ref: string }).ref
+          : "";
+        mergeSha = typeof pr.merged_commit_sha === "string" ? pr.merged_commit_sha : null;
+      } else {
+        if (pr.state !== "MERGED") {
+          return { error: "远端 PR 尚未确认合入目标分支，无法自动发布" };
+        }
+        baseRef = typeof pr.baseRefName === "string" ? pr.baseRefName : "";
+        mergeSha = typeof (pr.mergeCommit as { oid?: unknown } | undefined)?.oid === "string"
+          ? (pr.mergeCommit as { oid: string }).oid
+          : null;
+      }
+    } catch (error) {
+      return { error: "核实主干合并提交失败：" + (error instanceof Error ? error.message : String(error)) };
+    }
+    if (!/^(?:main|master)$/.test(baseRef)) {
+      return { error: `PR 合入目标分支为 ${baseRef || "unknown"}（非主干分支），已跳过自动发布` };
+    }
+    if (!mergeSha || !/^[a-fA-F0-9]{40}$/.test(mergeSha)) {
+      return { error: "未能获取已合入主干的完整提交 SHA，无法自动发布" };
+    }
+    try {
+      await this.runPullCommand("git", ["rev-parse", "--verify", `${mergeSha}^{commit}`], sourceCwd);
+    } catch {
+      try {
+        await this.runPullCommand("git", ["fetch", "origin", baseRef, "--no-tags"], sourceCwd);
+        await this.runPullCommand("git", ["rev-parse", "--verify", `${mergeSha}^{commit}`], sourceCwd);
+      } catch (error) {
+        return { error: `本地仓库缺少主干合并提交 ${mergeSha.slice(0, 7)}：` + (error instanceof Error ? error.message : String(error)) };
+      }
+    }
+    return { sourceCwd, mergeSha, baseRef };
   }
 
   private async lookupRequestedIssue(run: FactoryRun): Promise<RunIssueBinding | undefined> {
@@ -1149,13 +1257,14 @@ export class FactoryOrchestrator {
     previous: FactoryRun,
     transition: (timestamp: string) => FactoryRun,
     paseo: PaseoApi,
-  ): Promise<{ committed: FactoryRun; cleanup: FactoryRun | null }> {
+  ): Promise<{ committed: FactoryRun; cleanup: FactoryRun | null; fallbackCwd?: string }> {
     transition(now());
     await this.checkStorage();
     const target = manualCompleteTarget(previous);
     if (!target) throw new Error("缺少已审 PR 证据或收尾目标不一致，无法人工核验完成");
     const archiveState = await this.inspectWorkspaceArchiveState(previous.workspaceId, paseo);
     if (archiveState === null) throw new Error("无法确认工作区状态，请稍后重试");
+    const fallbackCwd = archiveState.workspace?.projectRootPath;
     if (!archiveState.archived) {
       if (!isDeepStrictEqual(target, await this.verifiedTarget(previous))) {
         throw new Error("工作区仓库与已审目标不一致，无法核验完成");
@@ -1164,7 +1273,7 @@ export class FactoryOrchestrator {
         throw new Error("远端核验未确认 PR 已按已审提交合并，无法标记完成");
       }
     } else if (await this.readPullState(previous, target, {
-      fallbackCwd: archiveState.workspace?.projectRootPath,
+      fallbackCwd,
       manual: true,
     }) !== "merged") {
       throw new Error("远端核验未确认 PR 已按已审提交合并，无法标记完成");
@@ -1180,7 +1289,7 @@ export class FactoryOrchestrator {
       );
       const committed = await this.commit(next, paseo);
       await this.cleanupArchivedWorker(previous, paseo);
-      return { committed, cleanup: null };
+      return { committed, cleanup: null, fallbackCwd };
     }
     const committed = await this.commitAndStop(previous, next, paseo);
     return {
@@ -1188,6 +1297,7 @@ export class FactoryOrchestrator {
       cleanup: committed.cleanupWorktreeOnClose
         ? closingSnapshotForArchive(previous, target, committed.cleanupWorktreeOnClose)
         : null,
+      fallbackCwd,
     };
   }
 
@@ -1214,6 +1324,7 @@ export class FactoryOrchestrator {
 
   async resolveGate(input: FactoryResolveGateInput, paseo: PaseoApi) {
     let cleanup: FactoryRun | null = null;
+    let fallbackCwd: string | undefined;
     const committed = await this.enqueue(input.runId, async () => {
       let run = this.requireRun(input.runId);
       if (input.expectedRevision !== undefined && run.revision !== input.expectedRevision) throw new Error("门禁版本已更新，请刷新后重试");
@@ -1221,6 +1332,7 @@ export class FactoryOrchestrator {
       if (input.action === "complete_verified") {
         const outcome = await this.completeVerifiedRun(run, timestamp => applyGateDecision(run, input, timestamp), paseo);
         cleanup = outcome.cleanup;
+        fallbackCwd = outcome.fallbackCwd;
         return outcome.committed;
       }
       if (input.action === "recheck_delivery") {
@@ -1306,7 +1418,7 @@ export class FactoryOrchestrator {
     const latestBeforeArchive = this.runs.get(committed.id) ?? committed;
     if (!this.closed && (latestBeforeArchive.status === "completed" || latestBeforeArchive.status === "canceled")) {
       this.bumpPreviewEpoch(latestBeforeArchive.id);
-      await this.finalizePreviewAndRelease(latestBeforeArchive.id);
+      await this.finalizePreviewAndRelease(latestBeforeArchive.id, fallbackCwd);
     }
     if (cleanup && !this.closed) {
       await this.archiveCompletedWorkspace(cleanup, paseo);
@@ -1462,6 +1574,7 @@ export class FactoryOrchestrator {
 
   async controlRun(input: FactoryControlRunInput, paseo: PaseoApi, command?: FactoryCommandReceipt) {
     let cleanup: FactoryRun | null = null;
+    let fallbackCwd: string | undefined;
     const committed = await this.enqueue(input.runId, async () => {
       const previous = this.requireRun(input.runId);
       if (command && alreadyApplied(previous, command)) return previous;
@@ -1493,6 +1606,7 @@ export class FactoryOrchestrator {
       if (input.action === "complete_verified") {
         const outcome = await this.completeVerifiedRun(previous, timestamp => transition(previous, input, timestamp), paseo);
         cleanup = outcome.cleanup;
+        fallbackCwd = outcome.fallbackCwd;
         return outcome.committed;
       }
       const next = transition(previous, input, now());
@@ -1522,7 +1636,7 @@ export class FactoryOrchestrator {
     const latestBeforeArchive = this.runs.get(committed.id) ?? committed;
     if (!this.closed && (latestBeforeArchive.status === "completed" || latestBeforeArchive.status === "canceled")) {
       this.bumpPreviewEpoch(latestBeforeArchive.id);
-      await this.finalizePreviewAndRelease(latestBeforeArchive.id);
+      await this.finalizePreviewAndRelease(latestBeforeArchive.id, fallbackCwd);
     }
     if (cleanup && !this.closed) {
       await this.archiveCompletedWorkspace(cleanup, paseo);
@@ -2209,90 +2323,97 @@ export class FactoryOrchestrator {
 
   private async autoSyncPreviewBeforeTest(id: string, current: () => boolean) {
     let epoch = 0;
-    try {
-      const initial = this.runs.get(id);
-      if (!initial || !current()) return;
-      const plan = await this.previewClient.resolvePlan(initial, this.settings.previewRuntimeMode);
-      if (!plan.hasPreviewServer || !current()) return;
-      let runSnapshot: FactoryRun | null = null;
-      await this.enqueue(id, async () => {
-        if (!current()) return;
-        const latest = this.requireRun(id);
-        if (latest.status === "completed" || latest.status === "canceled") return;
-        epoch = this.bumpPreviewEpoch(id);
-        runSnapshot = await this.commit(applyPreviewEnv(latest, {
-          target: plan.target,
-          kind: plan.target === "mac-local" ? "local-app" : "url",
-          status: "syncing",
-          leaseId: latest.previewEnv?.leaseId ?? latest.id,
-          previewUrl: latest.previewEnv?.previewUrl ?? null,
-          localLaunchTarget: latest.previewEnv?.localLaunchTarget ?? null,
-          cleanVmId: latest.previewEnv?.cleanVmId ?? null,
-          cleanVncUrl: latest.previewEnv?.cleanVncUrl ?? null,
-          hotReload: plan.config.preview?.mode !== "compose",
-          remoteHost: latest.previewEnv?.remoteHost ?? null,
-          remoteBaseDir: latest.previewEnv?.remoteBaseDir ?? null,
-          composeFile: latest.previewEnv?.composeFile ?? null,
-          durationMs: null,
-          syncedAt: latest.previewEnv?.syncedAt ?? null,
-          expiresAt: latest.previewEnv?.expiresAt ?? null,
-          lastError: null,
-        }, now()));
-      });
-      if (!runSnapshot || !epoch) return;
-      const synced = await this.previewClient.syncPreview(this.settings, runSnapshot, plan);
-      const stale = this.closed || !current() || this.previewEpochs.get(id) !== epoch;
-      if (stale) {
-        const latest = this.runs.get(id) ?? runSnapshot;
-        await this.previewClient.releaseLease(this.settings, { ...latest, previewEnv: synced }).catch(() => undefined);
-        return;
+    await this.enqueuePreview(id, async () => {
+      try {
+        const initial = this.runs.get(id);
+        if (!initial || !current()) return;
+        const plan = await this.previewClient.resolvePlan(initial, this.settings.previewRuntimeMode);
+        if (!plan.hasPreviewServer || !current()) return;
+        const runSnapshot = await this.enqueue<FactoryRun | null>(id, async () => {
+          if (!current()) return null;
+          const latest = this.requireRun(id);
+          if (latest.status === "completed" || latest.status === "canceled") return null;
+          epoch = this.bumpPreviewEpoch(id);
+          return this.commit(applyPreviewEnv(latest, {
+            target: plan.target,
+            kind: plan.target === "mac-local" ? "local-app" : "url",
+            status: "syncing",
+            leaseId: latest.previewEnv?.leaseId ?? latest.id,
+            previewUrl: latest.previewEnv?.previewUrl ?? null,
+            localLaunchTarget: latest.previewEnv?.localLaunchTarget ?? null,
+            cleanVmId: latest.previewEnv?.cleanVmId ?? null,
+            cleanVncUrl: latest.previewEnv?.cleanVncUrl ?? null,
+            hotReload: plan.config.preview?.mode !== "compose",
+            remoteHost: latest.previewEnv?.remoteHost ?? null,
+            remoteBaseDir: latest.previewEnv?.remoteBaseDir ?? null,
+            composeFile: latest.previewEnv?.composeFile ?? null,
+            durationMs: null,
+            syncedAt: latest.previewEnv?.syncedAt ?? null,
+            expiresAt: latest.previewEnv?.expiresAt ?? null,
+            lastError: null,
+          }, now()));
+        });
+        if (!runSnapshot || !epoch) return;
+        const synced = await this.previewClient.syncPreview(this.settings, runSnapshot, plan);
+        const epochChanged = this.previewEpochs.get(id) !== epoch;
+        if (this.closed || epochChanged) {
+          return;
+        }
+        if (!current()) {
+          await this.previewClient.releaseLease(this.settings, { ...runSnapshot, previewEnv: synced }).catch(() => undefined);
+          return;
+        }
+        await this.enqueue(id, async () => {
+          const latest = this.runs.get(id);
+          if (!latest || this.closed || this.previewEpochs.get(id) !== epoch ||
+              latest.status === "completed" || latest.status === "canceled" || latest.previewEnv?.status === "released") {
+            return;
+          }
+          if (!current()) {
+            await this.previewClient.releaseLease(this.settings, { ...latest, previewEnv: synced }).catch(() => undefined);
+            return;
+          }
+          const detail = synced.previewUrl
+            ? `开发预览已就绪：${synced.previewUrl}`
+            : synced.localLaunchTarget
+              ? `本机构建已就绪：${synced.localLaunchTarget}`
+              : "开发预览已同步";
+          await this.commit(applyPreviewEnv(latest, synced, now(), {
+            event: "preview_synced",
+            detail,
+          }));
+        });
+      } catch (error) {
+        if (!current() || (epoch && this.previewEpochs.get(id) !== epoch)) return;
+        const message = error instanceof Error ? error.message : String(error);
+        const failedEnv = error instanceof RemoteLeaseError ? error.lease : null;
+        await this.enqueue(id, async () => {
+          const latest = this.runs.get(id);
+          if (!latest || !current() || (epoch && this.previewEpochs.get(id) !== epoch) ||
+              latest.status === "completed" || latest.status === "canceled" || latest.previewEnv?.status === "released") {
+            return;
+          }
+          await this.commit(applyPreviewEnv(latest, failedEnv ?? {
+            target: latest.previewEnv?.target ?? (latest.envTarget === "auto" ? this.settings.previewRuntimeMode : latest.envTarget),
+            kind: latest.previewEnv?.kind ?? "url",
+            status: "failed",
+            leaseId: latest.previewEnv?.leaseId ?? latest.id,
+            previewUrl: latest.previewEnv?.previewUrl ?? null,
+            localLaunchTarget: latest.previewEnv?.localLaunchTarget ?? null,
+            cleanVmId: latest.previewEnv?.cleanVmId ?? null,
+            cleanVncUrl: latest.previewEnv?.cleanVncUrl ?? null,
+            hotReload: latest.previewEnv?.hotReload ?? false,
+            remoteHost: latest.previewEnv?.remoteHost ?? null,
+            remoteBaseDir: latest.previewEnv?.remoteBaseDir ?? null,
+            composeFile: latest.previewEnv?.composeFile ?? null,
+            durationMs: null,
+            syncedAt: latest.previewEnv?.syncedAt ?? null,
+            expiresAt: latest.previewEnv?.expiresAt ?? null,
+            lastError: message.slice(0, 300),
+          }, now(), { event: "preview_failed", detail: "自动同步预览失败：" + message.slice(0, 200) }));
+        }).catch(() => undefined);
       }
-      await this.enqueue(id, async () => {
-        const latest = this.runs.get(id);
-        if (!latest || this.closed || !current() || this.previewEpochs.get(id) !== epoch ||
-            latest.status === "completed" || latest.status === "canceled" || latest.previewEnv?.status === "released") {
-          await this.previewClient.releaseLease(this.settings, { ...(latest ?? runSnapshot!), previewEnv: synced }).catch(() => undefined);
-          return;
-        }
-        const detail = synced.previewUrl
-          ? `开发预览已就绪：${synced.previewUrl}`
-          : synced.localLaunchTarget
-            ? `本机构建已就绪：${synced.localLaunchTarget}`
-            : "开发预览已同步";
-        await this.commit(applyPreviewEnv(latest, synced, now(), {
-          event: "preview_synced",
-          detail,
-        }));
-      });
-    } catch (error) {
-      if (!current() || (epoch && this.previewEpochs.get(id) !== epoch)) return;
-      const message = error instanceof Error ? error.message : String(error);
-      await this.enqueue(id, async () => {
-        const latest = this.runs.get(id);
-        if (!latest || !current() || (epoch && this.previewEpochs.get(id) !== epoch) ||
-            latest.status === "completed" || latest.status === "canceled" || latest.previewEnv?.status === "released") {
-          return;
-        }
-        await this.commit(applyPreviewEnv(latest, {
-          target: latest.previewEnv?.target ?? (latest.envTarget === "auto" ? this.settings.previewRuntimeMode : latest.envTarget),
-          kind: latest.previewEnv?.kind ?? "url",
-          status: "failed",
-          leaseId: latest.previewEnv?.leaseId ?? latest.id,
-          previewUrl: latest.previewEnv?.previewUrl ?? null,
-          localLaunchTarget: latest.previewEnv?.localLaunchTarget ?? null,
-          cleanVmId: latest.previewEnv?.cleanVmId ?? null,
-          cleanVncUrl: latest.previewEnv?.cleanVncUrl ?? null,
-          hotReload: latest.previewEnv?.hotReload ?? false,
-          remoteHost: latest.previewEnv?.remoteHost ?? null,
-          remoteBaseDir: latest.previewEnv?.remoteBaseDir ?? null,
-          composeFile: latest.previewEnv?.composeFile ?? null,
-          durationMs: null,
-          syncedAt: latest.previewEnv?.syncedAt ?? null,
-          expiresAt: latest.previewEnv?.expiresAt ?? null,
-          lastError: message.slice(0, 300),
-        }, now(), { event: "preview_failed", detail: "自动同步预览失败：" + message.slice(0, 200) }));
-      }).catch(() => undefined);
-    }
+    });
   }
 
   private async finalizePreviewAndRelease(runId: string, fallbackCwd?: string) {
@@ -2308,46 +2429,68 @@ export class FactoryOrchestrator {
         current.stages.find(item => item.id === "close_gate")?.status === "passed" &&
         current.stages.find(item => item.id === "closing")?.status === "passed",
       );
-      if (closedViaMerge && verifiedMerge) {
-        const sourceCwd = (await directoryExists(current.cwd))
-          ? current.cwd
-          : (fallbackCwd && await directoryExists(fallbackCwd))
-            ? fallbackCwd
-            : current.cwd;
-        const releaseRun = { ...current, cwd: sourceCwd };
-        const plan = await this.previewClient.resolvePlan(releaseRun, settings.previewRuntimeMode).catch(() => null);
-        const shouldPromote = settings.releaseAutoPromote && (
-          Boolean(plan?.config.release) ||
-          (Boolean(settings.releaseDockerHost.trim()) && Boolean(plan?.hasComposeFile))
-        );
-        if (plan && shouldPromote) {
-          const release = await this.previewClient.promoteRelease(settings, releaseRun, verifiedMerge.sha, plan)
-            .catch(error => ({
-              kind: plan.config.release?.kind ?? "demo-url" as const,
-              url: plan.config.release?.url ?? null,
-              status: "failed" as const,
-              deployedSha: null,
-              targetSha: verifiedMerge.sha,
-              versionLabel: null,
-              durationMs: null,
-              checkedAt: now(),
-              lastError: error instanceof Error ? error.message : String(error),
-            }));
-          await this.enqueue(runId, async () => {
-            const latest = this.runs.get(runId);
-            if (!latest || this.closed) return;
-            const event = release.status === "failed" ? "demo_deploy_failed" : "demo_deployed";
-            const detail = release.status === "failed"
-              ? "主干演示状态核验失败：" + (release.lastError ?? "未知错误")
-              : release.url
-                ? `主干演示已更新：${release.url}`
-                : "主干演示状态已更新";
-            await this.commit(applyReleaseStatus(latest, release, now(), { event, detail }));
-          }).catch(() => undefined);
+      if (closedViaMerge && verifiedMerge && settings.releaseAutoPromote) {
+        const merged = await this.resolveMergedMainCommit(current, verifiedMerge, fallbackCwd);
+        if ("error" in merged) {
+          const fallbackPlan = (await directoryExists(current.cwd))
+            ? await this.previewClient.resolvePlan(current, settings.previewRuntimeMode).catch(() => null)
+            : (fallbackCwd && await directoryExists(fallbackCwd))
+              ? await this.previewClient.resolvePlan({ ...current, cwd: fallbackCwd }, settings.previewRuntimeMode).catch(() => null)
+              : null;
+          if (settings.releaseDockerHost.trim() || fallbackPlan?.config.release) {
+            await this.enqueue(runId, async () => {
+              const latest = this.runs.get(runId);
+              if (!latest || this.closed) return;
+              await this.commit(applyReleaseStatus(latest, {
+                kind: fallbackPlan?.config.release?.kind ?? "demo-url",
+                url: fallbackPlan?.config.release?.url ?? null,
+                status: "failed",
+                deployedSha: null,
+                targetSha: verifiedMerge.sha,
+                versionLabel: null,
+                durationMs: null,
+                checkedAt: now(),
+                lastError: merged.error,
+              }, now(), { event: "demo_deploy_failed", detail: "主干演示自动发布中止：" + merged.error }));
+            }).catch(() => undefined);
+          }
+        } else {
+          const releaseRun = { ...current, cwd: merged.sourceCwd };
+          const plan = typeof this.previewClient.resolveCommitPlan === "function"
+            ? await this.previewClient.resolveCommitPlan(merged.sourceCwd, merged.mergeSha, settings.previewRuntimeMode).catch(() => null)
+            : await this.previewClient.resolvePlan(releaseRun, settings.previewRuntimeMode).catch(() => null);
+          const shouldPromote = Boolean(plan?.config.release) ||
+            (Boolean(settings.releaseDockerHost.trim()) && Boolean(plan?.hasComposeFile));
+          if (plan && shouldPromote) {
+            const release = await this.previewClient.promoteRelease(settings, releaseRun, merged.mergeSha, plan)
+              .catch(error => ({
+                kind: plan.config.release?.kind ?? "demo-url" as const,
+                url: plan.config.release?.url ?? null,
+                status: "failed" as const,
+                deployedSha: null,
+                targetSha: merged.mergeSha,
+                versionLabel: null,
+                durationMs: null,
+                checkedAt: now(),
+                lastError: error instanceof Error ? error.message : String(error),
+              }));
+            await this.enqueue(runId, async () => {
+              const latest = this.runs.get(runId);
+              if (!latest || this.closed) return;
+              const event = release.status === "failed" ? "demo_deploy_failed" : "demo_deployed";
+              const detail = release.status === "failed"
+                ? "主干演示状态核验失败：" + (release.lastError ?? "未知错误")
+                : release.url
+                  ? `主干演示已更新：${release.url}`
+                  : "主干演示状态已更新";
+              await this.commit(applyReleaseStatus(latest, release, now(), { event, detail }));
+            }).catch(() => undefined);
+          }
         }
       }
-      const latestBeforeRelease = this.runs.get(runId);
-      if (latestBeforeRelease?.previewEnv && latestBeforeRelease.previewEnv.status !== "released") {
+      await this.enqueuePreview(runId, async () => {
+        const latestBeforeRelease = this.runs.get(runId);
+        if (!latestBeforeRelease?.previewEnv || latestBeforeRelease.previewEnv.status === "released") return;
         this.bumpPreviewEpoch(runId);
         const released = await this.previewClient.releaseLease(settings, latestBeforeRelease);
         if (released) {
@@ -2362,7 +2505,7 @@ export class FactoryOrchestrator {
             }));
           }).catch(() => undefined);
         }
-      }
+      });
     } catch (error) {
       console.warn("[factory] preview finalize", error);
     }
@@ -2370,67 +2513,82 @@ export class FactoryOrchestrator {
 
   async previewAction(input: FactoryPreviewActionInput): Promise<FactoryRun> {
     await this.ready;
-    const settings = await this.options.settings().catch(() => this.settings);
-    this.settings = settings;
-    return this.enqueue(input.runId, async () => {
-      const run = this.requireRun(input.runId);
-      const plan = await this.previewClient.resolvePlan(run, settings.previewRuntimeMode);
-      if (input.action === "open_local") {
-        await this.previewClient.openLocalPreview(run);
-        return run;
-      }
-      if (input.action === "sync") {
-        const epoch = this.bumpPreviewEpoch(run.id);
-        const synced = await this.previewClient.syncPreview(settings, run, plan);
-        if (this.previewEpochs.get(run.id) !== epoch) {
-          await this.previewClient.releaseLease(settings, { ...run, previewEnv: synced }).catch(() => undefined);
-          return this.requireRun(run.id);
+    if (input.action === "release") {
+      this.bumpPreviewEpoch(input.runId);
+    }
+    return this.enqueuePreview(input.runId, async () => {
+      const settings = await this.options.settings().catch(() => this.settings);
+      this.settings = settings;
+      return this.enqueue(input.runId, async () => {
+        const run = this.requireRun(input.runId);
+        if (input.action === "open_local") {
+          await this.previewClient.openLocalPreview(run);
+          return run;
         }
-        const detail = synced.previewUrl
-          ? `开发预览已刷新：${synced.previewUrl}`
-          : "本机构建预览已刷新";
-        return this.commit(applyPreviewEnv(run, synced, now(), { event: "preview_synced", detail }));
-      }
-      if (input.action === "verify") {
-        if (input.tier === "clean-vm") {
+        if (input.action === "extend") {
+          const extended = await this.previewClient.extendLease(settings, run);
+          return this.commit(applyPreviewEnv(run, extended, now()));
+        }
+        if (input.action === "release") {
+          this.bumpPreviewEpoch(run.id);
+          const released = await this.previewClient.releaseLease(settings, run);
+          return this.commit(applyPreviewEnv(run, released, now(), {
+            event: released?.status === "released" ? "preview_released" : "preview_failed",
+            detail: released?.status === "released"
+              ? "已手动释放临时预览环境"
+              : (released?.lastError ?? "释放临时预览环境失败"),
+          }));
+        }
+        const plan = await this.previewClient.resolvePlan(run, settings.previewRuntimeMode);
+        if (input.action === "sync") {
+          const epoch = this.bumpPreviewEpoch(run.id);
+          let synced: FactoryRun["previewEnv"];
+          try {
+            synced = await this.previewClient.syncPreview(settings, run, plan);
+          } catch (error) {
+            if (error instanceof RemoteLeaseError) {
+              await this.commit(applyPreviewEnv(run, error.lease, now(), {
+                event: "preview_failed",
+                detail: "同步预览失败：" + error.message.slice(0, 200),
+              }));
+            }
+            throw error;
+          }
+          if (this.previewEpochs.get(run.id) !== epoch) {
+            return this.requireRun(run.id);
+          }
+          const detail = synced.previewUrl
+            ? `开发预览已刷新：${synced.previewUrl}`
+            : "本机构建预览已刷新";
+          return this.commit(applyPreviewEnv(run, synced, now(), { event: "preview_synced", detail }));
+        }
+        if (input.action === "verify") {
+          if (input.tier === "clean-vm") {
+            const { previewEnv, testReport } = await this.previewClient.runLumeCleanVerify(settings, run, plan);
+            const withEnv = applyPreviewEnv(run, previewEnv, now());
+            return this.commit(applyTestReport(withEnv, testReport, now(), testReport.summary));
+          }
+          const report = await this.previewClient.runVerify(settings, run, input.tier ?? "fast", plan);
+          const detail = `测试完成：通过 ${report.passed} · 失败 ${report.failed}${report.summary ? " · " + report.summary.slice(0, 120) : ""}`;
+          return this.commit(applyTestReport(run, report, now(), detail));
+        }
+        if (input.action === "clean_verify") {
           const { previewEnv, testReport } = await this.previewClient.runLumeCleanVerify(settings, run, plan);
           const withEnv = applyPreviewEnv(run, previewEnv, now());
           return this.commit(applyTestReport(withEnv, testReport, now(), testReport.summary));
         }
-        const report = await this.previewClient.runVerify(settings, run, input.tier ?? "fast", plan);
-        const detail = `测试完成：通过 ${report.passed} · 失败 ${report.failed}${report.summary ? " · " + report.summary.slice(0, 120) : ""}`;
-        return this.commit(applyTestReport(run, report, now(), detail));
-      }
-      if (input.action === "clean_verify") {
-        const { previewEnv, testReport } = await this.previewClient.runLumeCleanVerify(settings, run, plan);
-        const withEnv = applyPreviewEnv(run, previewEnv, now());
-        return this.commit(applyTestReport(withEnv, testReport, now(), testReport.summary));
-      }
-      if (input.action === "extend") {
-        const extended = await this.previewClient.extendLease(settings, run);
-        return this.commit(applyPreviewEnv(run, extended, now()));
-      }
-      if (input.action === "release") {
-        this.bumpPreviewEpoch(run.id);
-        const released = await this.previewClient.releaseLease(settings, run);
-        return this.commit(applyPreviewEnv(run, released, now(), {
-          event: released?.status === "released" ? "preview_released" : "preview_failed",
-          detail: released?.status === "released"
-            ? "已手动释放临时预览环境"
-            : (released?.lastError ?? "释放临时预览环境失败"),
-        }));
-      }
-      const targetSha = reviewTarget(run)?.sha ?? run.stages.find(item => item.id === "review")?.artifacts.commitSha ?? null;
-      const releaseStatus = input.action === "promote_demo"
-        ? await this.previewClient.promoteRelease(settings, run, targetSha, plan)
-        : await this.previewClient.checkReleaseStatus(run, targetSha, plan, settings.previewRuntimeMode);
-      const event = releaseStatus.status === "failed" ? "demo_deploy_failed" : "demo_deployed";
-      const detail = releaseStatus.status === "failed"
-        ? "主干演示更新失败：" + (releaseStatus.lastError ?? "未知错误")
-        : releaseStatus.url
-          ? `主干演示状态已刷新：${releaseStatus.url}`
-          : "主干演示状态已刷新";
-      return this.commit(applyReleaseStatus(run, releaseStatus, now(), { event, detail }));
+        const targetSha = reviewTarget(run)?.sha ?? run.stages.find(item => item.id === "review")?.artifacts.commitSha ?? null;
+        const releaseStatus = input.action === "promote_demo"
+          ? await this.previewClient.promoteRelease(settings, run, targetSha, plan)
+          : await this.previewClient.checkReleaseStatus(run, targetSha, plan, settings.previewRuntimeMode);
+        const event = releaseStatus.status === "failed" ? "demo_deploy_failed" : "demo_deployed";
+        const detail = releaseStatus.status === "failed"
+          ? "主干演示更新失败：" + (releaseStatus.lastError ?? "未知错误")
+          : releaseStatus.url
+            ? `主干演示状态已刷新：${releaseStatus.url}`
+            : "主干演示状态已刷新";
+        return this.commit(applyReleaseStatus(run, releaseStatus, now(), { event, detail }));
+      });
     });
   }
 
@@ -2440,66 +2598,78 @@ export class FactoryOrchestrator {
     tier?: FactoryTestReport["tier"],
   ): Promise<{ text: string; structuredContent: Record<string, unknown> }> {
     await this.ready;
-    const settings = await this.options.settings().catch(() => this.settings);
-    this.settings = settings;
-    if (!settings.previewEnabled) {
-      throw new Error("当前已关闭软件工厂开发预览与验证功能");
-    }
     const candidate = [...this.runs.values()].find(item => item.activeAgentId === agentId);
     if (!candidate) {
       throw new Error("仅当前活跃阶段的岗位会话可调用预览工具");
     }
-    return this.enqueue(candidate.id, async () => {
-      const run = this.requireRun(candidate.id);
-      if (run.status !== "running" || run.activeAgentId !== agentId) {
-        throw new Error("当前任务状态或岗位轮次已变更，禁止历史会话操作预览环境");
-      }
-      const allowedStages = action === "status"
-        ? ["implement", "rework", "test", "deliver", "review"]
-        : ["implement", "rework", "test"];
-      if (!allowedStages.includes(run.currentStageId)) {
-        throw new Error(`当前阶段（${run.currentStageId}）不允许调用预览工具 ${action}`);
-      }
-      const plan = await this.previewClient.resolvePlan(run, settings.previewRuntimeMode);
-      if (action === "status") {
-        const status = await this.previewClient.getStatus(settings, run, plan);
-        return {
-          text: JSON.stringify({ previewEnv: status.previewEnv, testReport: run.testReport, logsTail: status.logsTail }),
-          structuredContent: { previewEnv: status.previewEnv, testReport: run.testReport, logsTail: status.logsTail },
-        };
-      }
-      if (action === "sync") {
-        const epoch = this.bumpPreviewEpoch(run.id);
-        const synced = await this.previewClient.syncPreview(settings, run, plan);
-        if (this.previewEpochs.get(run.id) !== epoch) {
-          await this.previewClient.releaseLease(settings, { ...run, previewEnv: synced }).catch(() => undefined);
-          throw new Error("预览租约已变更，本次同步结果已回收");
+    return this.enqueuePreview(candidate.id, async () => {
+      return this.enqueue(candidate.id, async () => {
+        const settings = await this.options.settings().catch(() => this.settings);
+        this.settings = settings;
+        if (!settings.previewEnabled) {
+          throw new Error("当前已关闭软件工厂开发预览与验证功能");
         }
-        const detail = synced.previewUrl
-          ? `开发预览已刷新：${synced.previewUrl}`
-          : "本机构建预览已刷新";
-        const updated = await this.commit(applyPreviewEnv(run, synced, now(), { event: "preview_synced", detail }));
+        const run = this.requireRun(candidate.id);
+        if (run.status !== "running" || run.activeAgentId !== agentId) {
+          throw new Error("当前任务状态或岗位轮次已变更，禁止历史会话操作预览环境");
+        }
+        const allowedStages = action === "status"
+          ? ["implement", "rework", "test", "deliver", "review"]
+          : ["implement", "rework", "test"];
+        if (!allowedStages.includes(run.currentStageId)) {
+          throw new Error(`当前阶段（${run.currentStageId}）不允许调用预览工具 ${action}`);
+        }
+        const plan = await this.previewClient.resolvePlan(run, settings.previewRuntimeMode);
+        if (action === "status") {
+          const status = await this.previewClient.getStatus(settings, run, plan);
+          return {
+            text: JSON.stringify({ previewEnv: status.previewEnv, testReport: run.testReport, logsTail: status.logsTail }),
+            structuredContent: { previewEnv: status.previewEnv, testReport: run.testReport, logsTail: status.logsTail },
+          };
+        }
+        if (action === "sync") {
+          const epoch = this.bumpPreviewEpoch(run.id);
+          let synced: FactoryRun["previewEnv"];
+          try {
+            synced = await this.previewClient.syncPreview(settings, run, plan);
+          } catch (error) {
+            if (error instanceof RemoteLeaseError) {
+              await this.commit(applyPreviewEnv(run, error.lease, now(), {
+                event: "preview_failed",
+                detail: "同步预览失败：" + error.message.slice(0, 200),
+              }));
+            }
+            throw error;
+          }
+          if (this.previewEpochs.get(run.id) !== epoch) {
+            throw new Error("预览租约已变更，本次同步结果已回收");
+          }
+          const detail = synced.previewUrl
+            ? `开发预览已刷新：${synced.previewUrl}`
+            : "本机构建预览已刷新";
+          const updated = await this.commit(applyPreviewEnv(run, synced, now(), { event: "preview_synced", detail }));
+          return {
+            text: JSON.stringify({ previewEnv: updated.previewEnv, testReport: updated.testReport }),
+            structuredContent: { previewEnv: updated.previewEnv, testReport: updated.testReport },
+          };
+        }
+        if (tier === "clean-vm") {
+          const { previewEnv, testReport } = await this.previewClient.runLumeCleanVerify(settings, run, plan);
+          const withEnv = applyPreviewEnv(run, previewEnv, now());
+          const updated = await this.commit(applyTestReport(withEnv, testReport, now(), testReport.summary));
+          return {
+            text: JSON.stringify({ previewEnv: updated.previewEnv, testReport: updated.testReport }),
+            structuredContent: { previewEnv: updated.previewEnv, testReport: updated.testReport },
+          };
+        }
+        const report = await this.previewClient.runVerify(settings, run, tier ?? "fast", plan);
+        const detail = `测试完成：通过 ${report.passed} · 失败 ${report.failed}${report.summary ? " · " + report.summary.slice(0, 120) : ""}`;
+        const updated = await this.commit(applyTestReport(run, report, now(), detail));
         return {
           text: JSON.stringify({ previewEnv: updated.previewEnv, testReport: updated.testReport }),
           structuredContent: { previewEnv: updated.previewEnv, testReport: updated.testReport },
         };
-      }
-      if (tier === "clean-vm") {
-        const { previewEnv, testReport } = await this.previewClient.runLumeCleanVerify(settings, run, plan);
-        const withEnv = applyPreviewEnv(run, previewEnv, now());
-        const updated = await this.commit(applyTestReport(withEnv, testReport, now(), testReport.summary));
-        return {
-          text: JSON.stringify({ previewEnv: updated.previewEnv, testReport: updated.testReport }),
-          structuredContent: { previewEnv: updated.previewEnv, testReport: updated.testReport },
-        };
-      }
-      const report = await this.previewClient.runVerify(settings, run, tier ?? "fast", plan);
-      const detail = `测试完成：通过 ${report.passed} · 失败 ${report.failed}${report.summary ? " · " + report.summary.slice(0, 120) : ""}`;
-      const updated = await this.commit(applyTestReport(run, report, now(), detail));
-      return {
-        text: JSON.stringify({ previewEnv: updated.previewEnv, testReport: updated.testReport }),
-        structuredContent: { previewEnv: updated.previewEnv, testReport: updated.testReport },
-      };
+      });
     });
   }
 
@@ -2529,7 +2699,12 @@ export class FactoryOrchestrator {
     this.notifyRunUpdated = undefined;
     for (const wake of this.permissionWakers) wake();
     for (const sub of this.subscribers) sub.stop();
-    await Promise.allSettled([this.ready, ...this.queues.values(), this.previewClient.close()]);
+    await Promise.allSettled([
+      this.ready,
+      ...this.previewQueues.values(),
+      ...this.queues.values(),
+      this.previewClient.close(),
+    ]);
     await this.writes;
     this.executionToken.clear();
   }

@@ -26,7 +26,7 @@ const { factoryOperations } = await import("./local-checks");
 const { collectCommitBundle, collectWorkspaceBundle, FactoryPreviewClient, resolveContainedPath } = await import("./preview-client");
 const { loadFactoryProjectConfig } = await import("./preview-config");
 const { FactoryOrchestrator } = await import("./orchestrator");
-const { buildReleaseComposeOverride, buildRemoteComposeOverride, defaultRemoteExec, parseRemoteDockerTarget } = await import("./remote-docker");
+const { buildReleaseComposeOverride, buildRemoteComposeOverride, defaultRemoteExec, parseRemoteDockerTarget, RemoteLeaseError } = await import("./remote-docker");
 const { applyPreviewEnv, applyReleaseStatus, applyTestReport, createFactoryRun } = await import("./state-machine");
 const { FactoryStore } = await import("./store");
 
@@ -644,10 +644,10 @@ test("review security and concurrency regressions: R1-R12", async () => {
         const waitStart = Date.now();
         while (!releaseDelay && Date.now() - waitStart < 5_000) await new Promise(r => setTimeout(r, 10));
         assert.ok(releaseDelay, "delayed syncPreview should have started");
-        await orch2.previewAction({ runId: "orch-2", action: "release" });
         const releaseCountBefore = releaseCalls;
+        const releasePromise = orch2.previewAction({ runId: "orch-2", action: "release" });
         (releaseDelay as () => void)();
-        await autoSync;
+        await Promise.all([autoSync, releasePromise]);
         const after = await orch2.getRun("orch-2");
         assert.equal(after?.previewEnv?.status, "released");
         assert.ok(releaseCalls > releaseCountBefore);
@@ -656,6 +656,301 @@ test("review security and concurrency regressions: R1-R12", async () => {
       }
     } finally {
       await orch.close();
+    }
+  } finally {
+    await client.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("re-review regressions: R3, R6, R7, R8, R10, R15, R16, R17, R18", async () => {
+  const root = await mkdtemp(join(tmpdir(), "paseo-rereview-"));
+  const repo = join(root, "app");
+  const reportsRoot = join(root, "reports");
+  await mkdir(repo);
+  await execFileAsync("git", ["init"], { cwd: repo });
+  await writeFile(join(repo, "package.json"), JSON.stringify({
+    name: "app",
+    scripts: { dev: "vite", test: "node -v" },
+  }));
+  await writeFile(join(repo, "docker-compose.yml"), "services:\n  web:\n    image: node:22-alpine\n");
+  await execFileAsync("git", ["add", "package.json", "docker-compose.yml"], { cwd: repo });
+  await execFileAsync("git", ["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "v1"], { cwd: repo });
+  const prHeadSha = (await execFileAsync("git", ["rev-parse", "HEAD"], { cwd: repo })).stdout.trim();
+  await writeFile(join(repo, ".paseo-factory.json"), JSON.stringify({
+    version: 1,
+    release: { hostPort: 9090, healthUrl: "http://203.0.113.50:9090/api/version" },
+  }));
+  await execFileAsync("git", ["add", ".paseo-factory.json"], { cwd: repo });
+  await execFileAsync("git", ["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "merge-main"], { cwd: repo });
+  const mergedMainSha = (await execFileAsync("git", ["rev-parse", "HEAD"], { cwd: repo })).stdout.trim();
+  assert.notEqual(prHeadSha, mergedMainSha);
+
+  const remoteExplicit = await loadFactoryProjectConfig(repo, "remote-docker", "local");
+  assert.equal(remoteExplicit.target, "remote-docker");
+  assert.ok(remoteExplicit.config.preview?.devCommand?.includes("--host 0.0.0.0"));
+
+  const localExplicit = await loadFactoryProjectConfig(repo, "local", "remote-docker");
+  assert.equal(localExplicit.target, "local");
+  assert.ok(localExplicit.config.preview?.devCommand?.includes("--host 127.0.0.1"));
+
+  const sshOrder: string[] = [];
+  const lumeCalls: string[] = [];
+  let failHealth = true;
+  let failRollbackDown = false;
+  let emptyPort = false;
+  const client = new FactoryPreviewClient({
+    reportsRoot,
+    now: () => "2026-12-16T16:30:00.000Z",
+    fetch: async (url, init) => {
+      if (url.includes("/lume/vms")) {
+        lumeCalls.push(`${init?.method ?? "GET"} ${url}`);
+        return { ok: true, status: 200, text: async () => JSON.stringify({ vncUrl: "vnc://127.0.0.1:5901" }) };
+      }
+      if (url.includes("/api/version")) {
+        if (failHealth) return { ok: false, status: 500, text: async () => "boom" };
+        return { ok: true, status: 200, text: async () => JSON.stringify({ commitSha: mergedMainSha }) };
+      }
+      return { ok: true, status: 200, text: async () => "ok" };
+    },
+    execFile: async (file, args, options) => {
+      if (file === "git" || file === "tar") return execFileAsync(file, [...args], { cwd: options?.cwd });
+      const cmd = args.at(-1) ?? "";
+      sshOrder.push(cmd);
+      if (file === "ssh" && args[0] === "-G") return { stdout: "hostname 203.0.113.50\n", stderr: "" };
+      if (file === "ssh" && cmd.includes(" port ")) return { stdout: emptyPort ? "\n" : "0.0.0.0:32888\n", stderr: "" };
+      if (file === "ssh" && cmd.includes("down -v") && failRollbackDown) throw new Error("down failed");
+      return { stdout: "ok\n", stderr: "" };
+    },
+  });
+
+  const baseSettings = FactorySettingsSchema.parse({
+    previewEnabled: true,
+    previewRuntimeMode: "remote-docker",
+    remoteDockerHost: "ssh://dev@preview-a",
+    releaseDockerHost: "ssh://dev@demo-a",
+    releaseAutoPromote: true,
+  });
+  const baseRun = createFactoryRun({
+    id: "rr-1",
+    workspaceId: "ws-1",
+    workspaceName: "app",
+    projectName: "app",
+    cwd: repo,
+    requirement: "re-review checks",
+  }, "2026-12-16T16:20:00.000Z");
+
+  try {
+    await assert.rejects(() => client.promoteRelease(baseSettings, baseRun, mergedMainSha), /health check HTTP 500/);
+    assert.ok(!sshOrder.some(c => c.includes("ln -sfn") && c.includes("/current")), "current symlink must not switch on failed health check");
+
+    failHealth = false;
+    sshOrder.length = 0;
+    const liveRelease = await client.promoteRelease(baseSettings, baseRun, mergedMainSha);
+    assert.equal(liveRelease.status, "live");
+    const upIdx = sshOrder.findIndex(c => c.includes("up -d --build"));
+    const linkIdx = sshOrder.findIndex(c => c.includes("ln -sfn") && c.includes("/current"));
+    assert.ok(upIdx >= 0 && linkIdx > upIdx, "current symlink must switch only after build and health check");
+
+    sshOrder.length = 0;
+    emptyPort = true;
+    await assert.rejects(() => client.syncPreview(baseSettings, baseRun), /未映射端口/);
+    assert.ok(sshOrder.some(c => c.includes("down -v")), "failed first sync must roll back newly started container");
+
+    failRollbackDown = true;
+    let caughtLeaseErr: unknown = null;
+    try {
+      await client.syncPreview(baseSettings, baseRun);
+    } catch (error) {
+      caughtLeaseErr = error;
+    }
+    assert.ok(caughtLeaseErr instanceof RemoteLeaseError);
+    assert.equal(caughtLeaseErr.lease.remoteHost, "ssh://dev@preview-a");
+    failRollbackDown = false;
+    emptyPort = false;
+
+    const syncedRemote = await client.syncPreview(baseSettings, baseRun);
+    assert.equal(syncedRemote.target, "remote-docker");
+    const withCleanVm = await client.runLumeCleanVerify(baseSettings, { ...baseRun, previewEnv: syncedRemote });
+    assert.equal(withCleanVm.previewEnv.target, "remote-docker");
+    assert.ok(withCleanVm.previewEnv.cleanVmId);
+    sshOrder.length = 0;
+    lumeCalls.length = 0;
+    const releasedBoth = await client.releaseLease(baseSettings, { ...baseRun, previewEnv: withCleanVm.previewEnv });
+    assert.equal(releasedBoth?.status, "released");
+    assert.ok(lumeCalls.some(c => c.startsWith("DELETE ")));
+    assert.ok(sshOrder.some(c => c.includes("down -v")));
+
+    const brokenRepo = join(root, "broken-cfg");
+    await mkdir(brokenRepo);
+    await writeFile(join(brokenRepo, ".paseo-factory.json"), "{ invalid json");
+    let syncHold: (() => void) | null = null;
+    let syncInvocations = 0;
+    let releaseInvocations = 0;
+    let previewEnabledFlag = true;
+    const futureExpiry = new Date(Date.now() + 30 * 60_000).toISOString();
+    const orchFakeClient = {
+      resolvePlan: async (r: { cwd: string }) => loadFactoryProjectConfig(r.cwd, "auto", "remote-docker"),
+      resolveCommitPlan: async (cwd: string, ref: string, mode: "local" | "remote-docker") => client.resolveCommitPlan(cwd, ref, mode),
+      syncPreview: async () => {
+        syncInvocations++;
+        if (syncInvocations === 1) {
+          await new Promise<void>(resolveHold => { syncHold = resolveHold; });
+        }
+        return {
+          ...syncedRemote,
+          leaseId: "orch-rr",
+          status: "ready" as const,
+          expiresAt: futureExpiry,
+        };
+      },
+      releaseLease: async () => {
+        releaseInvocations++;
+        return { ...syncedRemote, leaseId: "orch-rr", status: "released" as const, expiresAt: null };
+      },
+      promoteRelease: async (_s: unknown, r: { cwd: string }, sha: string | null) => {
+        assert.equal(r.cwd, repo);
+        assert.equal(sha, mergedMainSha);
+        return { kind: "demo-url" as const, url: "http://203.0.113.50:9090", status: "live" as const, deployedSha: sha, targetSha: sha, versionLabel: sha?.slice(0, 7) ?? null, durationMs: 1, checkedAt: "2026-12-16T16:30:00.000Z", lastError: null };
+      },
+      getStatus: async () => ({ previewEnv: null, logsTail: "" }),
+      runVerify: async () => ({ status: "passed" as const, tier: "fast" as const, passed: 1, failed: 0, skipped: 0, durationMs: 1, summary: "", failedCases: [], consoleErrors: 0, http5xxCount: 0, reportUrl: null, videoUrl: null, updatedAt: "2026-12-16T16:30:00.000Z" }),
+      runLumeCleanVerify: async () => withCleanVm,
+      openLocalPreview: async () => undefined,
+      extendLease: async () => syncedRemote,
+      checkReleaseStatus: async () => ({ kind: "demo-url" as const, url: null, status: "unknown" as const, deployedSha: null, targetSha: null, versionLabel: null, durationMs: 1, checkedAt: "2026-12-16T16:30:00.000Z", lastError: null }),
+      probeEnvironment: async () => ({ ok: true, summary: "ok", details: [] }),
+      close: async () => undefined,
+    };
+
+    const brokenRun = {
+      ...baseRun,
+      id: "rr-broken",
+      cwd: brokenRepo,
+      status: "running" as const,
+      currentStageId: "test" as const,
+      activeAgentId: "agent-b",
+      stages: baseRun.stages.map(s => s.id === "test" ? { ...s, status: "running" as const } : s.id === "intake" ? { ...s, status: "passed" as const } : s),
+      previewEnv: { ...syncedRemote, leaseId: "rr-broken", expiresAt: "2020-01-01T00:00:00.000Z" },
+    };
+    const brokenStoreFile = join(root, "broken-runs.json");
+    await new FactoryStore(brokenStoreFile).save([brokenRun]);
+    const brokenOrch = new FactoryOrchestrator({
+      store: new FactoryStore(brokenStoreFile),
+      notifications: { send: async () => ({ status: "sent" }) } as unknown as PluginNotifications,
+      previewClient: orchFakeClient as unknown as InstanceType<typeof FactoryPreviewClient>,
+      settings: async () => FactorySettingsSchema.parse({ previewEnabled: true }),
+    });
+    try {
+      await brokenOrch.reapExpiredPreviews();
+      assert.equal(releaseInvocations, 1);
+      assert.equal((await brokenOrch.getRun("rr-broken"))?.previewEnv?.status, "released");
+    } finally {
+      await brokenOrch.close();
+    }
+
+    releaseInvocations = 0;
+    const soonExpiry = new Date(Date.now() + 80).toISOString();
+    const raceRun = {
+      ...baseRun,
+      id: "rr-race",
+      cwd: repo,
+      status: "running" as const,
+      currentStageId: "test" as const,
+      activeAgentId: "agent-race",
+      stages: baseRun.stages.map(s => s.id === "test" ? { ...s, status: "running" as const } : s.id === "intake" ? { ...s, status: "passed" as const } : s),
+      previewEnv: { ...syncedRemote, leaseId: "orch-rr", expiresAt: soonExpiry },
+    };
+    const raceStoreFile = join(root, "race-runs.json");
+    const raceOrch = new FactoryOrchestrator({
+      store: new FactoryStore(raceStoreFile),
+      notifications: { send: async () => ({ status: "sent" }) } as unknown as PluginNotifications,
+      previewClient: orchFakeClient as unknown as InstanceType<typeof FactoryPreviewClient>,
+      settings: async () => FactorySettingsSchema.parse({ previewEnabled: previewEnabledFlag }),
+    });
+    try {
+      await raceOrch.reapExpiredPreviews();
+      (raceOrch as unknown as { runs: Map<string, typeof raceRun> }).runs.set("rr-race", raceRun);
+      assert.ok(await raceOrch.getRun("rr-race"));
+      const autoSync = (raceOrch as unknown as { autoSyncPreviewBeforeTest(id: string, c: () => boolean): Promise<void> })
+        .autoSyncPreviewBeforeTest("rr-race", () => true);
+      const waitT = Date.now();
+      while (!syncHold && Date.now() - waitT < 5_000) await new Promise(r => setTimeout(r, 10));
+      assert.ok(syncHold);
+      await new Promise(r => setTimeout(r, 100));
+      const manualSync = raceOrch.previewAction({ runId: "rr-race", action: "sync" });
+      const sweepPromise = raceOrch.reapExpiredPreviews();
+      const queuedWorker = raceOrch.runWorkerPreviewTool("agent-race", "sync");
+      previewEnabledFlag = false;
+      (syncHold as () => void)();
+      const [, manualRes, reapedCount] = await Promise.all([autoSync, manualSync, sweepPromise]);
+      assert.equal(manualRes.previewEnv?.status, "ready");
+      assert.equal(reapedCount, 0);
+      assert.equal(releaseInvocations, 0);
+      await assert.rejects(() => queuedWorker, /已关闭/);
+      assert.equal((await raceOrch.getRun("rr-race"))?.previewEnv?.status, "ready");
+    } finally {
+      await raceOrch.close();
+    }
+
+    const archivedMergedRun = {
+      ...baseRun,
+      id: "rr-merged",
+      cwd: join(root, "deleted-worktree"),
+      status: "completed" as const,
+      currentStageId: "completed" as const,
+      prUrl: "https://github.com/example/app/pull/7",
+      reviewUrl: "https://github.com/example/app/pull/7#pullrequestreview-99",
+      stages: baseRun.stages.map(s => {
+        if (s.id === "review") {
+          return {
+            ...s,
+            status: "passed" as const,
+            artifacts: {
+              ...s.artifacts,
+              commitSha: prHeadSha,
+              prUrl: "https://github.com/example/app/pull/7",
+              reviewUrl: "https://github.com/example/app/pull/7#pullrequestreview-99",
+            },
+          };
+        }
+        if (s.id === "close_gate" || s.id === "closing") {
+          return { ...s, status: "passed" as const };
+        }
+        return s;
+      }),
+    };
+    const mergeStoreFile = join(root, "merge-runs.json");
+    await new FactoryStore(mergeStoreFile).save([archivedMergedRun]);
+    const mergeOrch = new FactoryOrchestrator({
+      store: new FactoryStore(mergeStoreFile),
+      notifications: { send: async () => ({ status: "sent" }) } as unknown as PluginNotifications,
+      previewClient: orchFakeClient as unknown as InstanceType<typeof FactoryPreviewClient>,
+      execCommand: async (command, args, cwd) => {
+        if (command === "gh") {
+          return {
+            stdout: JSON.stringify({
+              state: "MERGED",
+              baseRefName: "main",
+              headRefOid: prHeadSha,
+              mergeCommit: { oid: mergedMainSha },
+            }),
+            stderr: "",
+          };
+        }
+        return execFileAsync(command, [...args], { cwd });
+      },
+      settings: async () => baseSettings,
+    });
+    try {
+      assert.ok(await mergeOrch.getRun("rr-merged"));
+      await (mergeOrch as unknown as { finalizePreviewAndRelease(id: string, fallbackCwd?: string): Promise<void> })
+        .finalizePreviewAndRelease("rr-merged", repo);
+      const done = await mergeOrch.getRun("rr-merged");
+      assert.equal(done?.releaseStatus?.status, "live");
+      assert.equal(done?.releaseStatus?.deployedSha, mergedMainSha);
+    } finally {
+      await mergeOrch.close();
     }
   } finally {
     await client.close();

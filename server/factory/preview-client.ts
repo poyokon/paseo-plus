@@ -17,7 +17,11 @@ import {
   LocalPreviewRuntime,
   parseStructuredTestOutput,
 } from "./local-preview";
-import { loadFactoryProjectConfig, type ResolvedPreviewPlan } from "./preview-config";
+import {
+  FactoryProjectConfigSchema,
+  loadFactoryProjectConfig,
+  type ResolvedPreviewPlan,
+} from "./preview-config";
 import { defaultRemoteExec, RemoteDockerRuntime, type RemoteExecFn } from "./remote-docker";
 
 const DEFAULT_SYNC_EXCLUDES = [
@@ -253,6 +257,56 @@ export class FactoryPreviewClient {
     return loadFactoryProjectConfig(run.cwd, run.envTarget, preferredMode);
   }
 
+  async resolveCommitPlan(
+    cwd: string,
+    commitRef: string,
+    preferredMode: FactoryPreviewMode = "local",
+  ): Promise<ResolvedPreviewPlan> {
+    const ref = commitRef.trim();
+    if (!/^(?:[a-fA-F0-9]{7,40}|HEAD)$/.test(ref)) {
+      throw new Error("无效的发布提交引用");
+    }
+    const listed = await this.execImpl("git", ["ls-tree", "-r", "--name-only", "-z", ref], {
+      cwd,
+      timeout: 15_000,
+    });
+    const fileSet = new Set(listed.stdout.split("\0").filter(Boolean));
+    const hasComposeYml = fileSet.has("compose.yml");
+    const hasDockerCompose = fileSet.has("docker-compose.yml");
+    const defaultCompose = hasComposeYml ? "compose.yml" : "docker-compose.yml";
+    if (fileSet.has(".paseo-factory.json")) {
+      const cfgOut = await this.execImpl("git", ["show", `${ref}:.paseo-factory.json`], {
+        cwd,
+        timeout: 15_000,
+      });
+      const parsed = FactoryProjectConfigSchema.parse(JSON.parse(cfgOut.stdout));
+      const explicitCompose = parsed.release?.composeFile ?? parsed.preview?.composeFile;
+      const hasComposeFile = explicitCompose ? fileSet.has(explicitCompose) : (hasComposeYml || hasDockerCompose);
+      const target = parsed.target === "auto"
+        ? (preferredMode === "remote-docker" && hasComposeFile ? "remote-docker" : "local")
+        : parsed.target;
+      return {
+        source: "config",
+        target,
+        hasPreviewServer: Boolean(parsed.preview?.devCommand || parsed.preview?.mode === "compose" || parsed.preview?.appBundlePath || (target === "remote-docker" && hasComposeFile)),
+        hasComposeFile,
+        config: parsed,
+      };
+    }
+    const hasComposeFile = hasComposeYml || hasDockerCompose;
+    const target = preferredMode === "remote-docker" && hasComposeFile ? "remote-docker" : "local";
+    return {
+      source: hasComposeFile ? "detected" : "none",
+      target,
+      hasPreviewServer: hasComposeFile,
+      hasComposeFile,
+      config: FactoryProjectConfigSchema.parse({
+        target,
+        ...(hasComposeFile ? { preview: { mode: "compose", composeFile: defaultCompose } } : {}),
+      }),
+    };
+  }
+
   async probeEnvironment(
     mode: FactoryPreviewMode,
     remoteDockerHost = "",
@@ -404,11 +458,12 @@ export class FactoryPreviewClient {
     const record = typeof runPayload === "object" && runPayload !== null ? runPayload as Record<string, unknown> : {};
     const vncUrl = typeof record.vncUrl === "string" ? record.vncUrl : null;
     const durationMs = safeDuration(started);
+    const existingActive = run.previewEnv && run.previewEnv.status !== "released" ? run.previewEnv : null;
     const previewEnv = FactoryPreviewEnvSchema.parse({
-      ...(run.previewEnv ?? { target: "mac-local", kind: "local-app", status: "ready" }),
-      target: "mac-local",
-      status: "ready",
-      leaseId: run.previewEnv?.leaseId ?? run.id,
+      ...(existingActive ?? { target: "mac-local", kind: "local-app", status: "ready" }),
+      target: existingActive ? existingActive.target : "mac-local",
+      status: existingActive ? existingActive.status : "ready",
+      leaseId: existingActive?.leaseId ?? run.id,
       cleanVmId: vmName,
       cleanVncUrl: vncUrl,
       durationMs,
@@ -462,6 +517,8 @@ export class FactoryPreviewClient {
     await this.localRuntime.reports.removeRunReports(run.id);
     if (!env) return null;
     const cleanupErrors: string[] = [];
+    let remainingCleanVmId = env.cleanVmId;
+    let remainingCleanVncUrl = env.cleanVncUrl;
     if (env.cleanVmId) {
       const lumeBase = trimBaseUrl(settings.lumeApiUrl);
       if (lumeBase) {
@@ -474,6 +531,8 @@ export class FactoryPreviewClient {
             method: "DELETE",
             timeoutMs: 20_000,
           });
+          remainingCleanVmId = null;
+          remainingCleanVncUrl = null;
         } catch (error) {
           cleanupErrors.push(error instanceof Error ? error.message : String(error));
         }
@@ -490,6 +549,8 @@ export class FactoryPreviewClient {
       return FactoryPreviewEnvSchema.parse({
         ...env,
         status: "failed",
+        cleanVmId: remainingCleanVmId,
+        cleanVncUrl: remainingCleanVncUrl,
         lastError: ("释放预览环境失败：" + cleanupErrors.join("；")).slice(0, 300),
       });
     }
