@@ -1777,3 +1777,163 @@ test("screen.tsx clears stale wide selection when unmatched query comes from all
   assert.ok(rowSelects.has("alpha"));
   assert.ok(rowSelects.has("beta"));
 });
+
+test("screen.tsx clears stale selectedRunId when live progress evicts narrow match and user jumps to all-runs search or archive", () => {
+  const beta = makeRun("beta", { title: "Beta 功能", status: "running", currentStageId: "implement", currentRole: "developer" });
+  const done = makeRun("done-1", { title: "已完成归档", status: "completed", currentStageId: "completed", completedAt: "2026-01-02T00:00:00.000Z" });
+  let snapshotRuns = [beta, done];
+  const state: unknown[] = [];
+  let cursor = 0;
+  let onRootLayout: ((event: { nativeEvent: { layout: { width: number } } }) => void) | undefined;
+  let searchChange: ((q: string) => void) | undefined;
+  let archivePress: (() => void) | undefined;
+  const toolbarSlot: { props: Record<string, unknown> | null } = { props: null };
+  const rowSelects = new Map<string, () => void>();
+  const buttons = new Map<string, () => void>();
+  const renderedWorkspaceRunIds: string[] = [];
+
+  function jsx(type: unknown, props: Record<string, unknown>) {
+    if (type === "View" && typeof props.onLayout === "function") {
+      onRootLayout = props.onLayout as typeof onRootLayout;
+    }
+    if (type === "SearchField" && typeof props.onChangeText === "function") {
+      searchChange = props.onChangeText as (q: string) => void;
+    }
+    if (type === "FactoryOverviewToolbar") {
+      toolbarSlot.props = props;
+    }
+    if (type === "Pressable" && typeof props.onPress === "function" && props.accessibilityRole === "button") {
+      archivePress = props.onPress as () => void;
+    }
+    if (type === "FactoryWorkbenchRow" && props.run && typeof props.onSelect === "function") {
+      const run = props.run as FactoryRun;
+      rowSelects.set(run.id, () => (props.onSelect as (r: FactoryRun) => void)(run));
+    }
+    if (type === "FactoryButton" && typeof props.label === "string" && typeof props.onPress === "function") {
+      buttons.set(props.label, props.onPress as () => void);
+    }
+    if (type === "FactoryRunWorkspace" && props.run) {
+      renderedWorkspaceRunIds.push((props.run as FactoryRun).id);
+    }
+    if (typeof type === "function") return type(props);
+  }
+
+  const Modal = ({ open, children }: { open: boolean; children: unknown }) => (open ? children : null);
+  Modal.Content = ({ children }: { children: unknown }) => children;
+
+  const screenExports: Record<string, (props: unknown) => void> = {};
+  loadScreen(screenExports, (name: string) => {
+    if (name === "../../shared/factory") return factory;
+    if (name === "./model") return model;
+    if (name === "./overview-model") return overview;
+    if (name === "./overview-row") return { FactoryOverviewSection: "FactoryOverviewSection", FactoryWorkbenchRow: "FactoryWorkbenchRow" };
+    if (name === "./overview-toolbar") return { FactoryOverviewToolbar: "FactoryOverviewToolbar" };
+    if (name === "./run-workspace") return { FactoryRunWorkspace: "FactoryRunWorkspace" };
+    if (name === "./settings-screen") return { FactorySettingsScreen: "FactorySettingsScreen" };
+    if (name === "./start-form") return { FactoryStartForm: "FactoryStartForm" };
+    if (name === "./store") {
+      return {
+        openFactoryPanel() {},
+        useFactoryFeed: () => ({
+          snapshot: {
+            runs: snapshotRuns, profiles: [], roleBindings: {}, appointments: [],
+            unfinishedWorkers: [], storageWarning: null, updatedAt: "2026-01-01T00:00:00Z",
+          },
+          connectionState: "connected", error: null, lastSyncedAt: "2026-01-01T00:00:00Z",
+          applyRun() {}, removeRuns() {}, async refreshFactoryFeed() {}, openOverview: () => true,
+        }),
+        useFactoryFeedReader: () => () => ({ snapshot: { runs: snapshotRuns }, connectionState: "connected", error: null }),
+        useFactorySnapshot: () => null,
+      };
+    }
+    if (name === "./ui") {
+      return {
+        FactoryButton: "FactoryButton", FactoryCard: "FactoryCard",
+        FactoryErrorBoundary: ({ children }: { children: unknown }) => children,
+        FactoryGhostButton: "FactoryGhostButton", FactoryNotices: "FactoryNotices",
+        factoryReadOnly: () => false, factoryStyles: {}, FactoryTag: "FactoryTag", FactoryText: "FactoryText",
+      };
+    }
+    if (name === "../ui/primitives") return { SearchField: "SearchField", SegmentedControl: "SegmentedControl" };
+    if (name === "../ui/tokens") return { radius: { medium: 8 }, space: { xs: 4, sm: 8, md: 12 } };
+    if (name === "@getpaseo/plugin/client") {
+      return {
+        useHosts: () => [{ serverId: "h1", status: "online" }],
+        useRpc: () => async () => ({ deletedIds: [], skippedIds: [] }),
+        useSettings: () => ({ status: "ready", values: factory.FactorySettingsSchema.parse({}) }),
+        useWorkspace: () => null,
+        useWorkspaceLayout: () => ({ open() {} }),
+        useWorkspaces: () => [],
+      };
+    }
+    if (name === "@getpaseo/plugin/client/ui") return { Icon: "Icon", Modal, ScrollView: "ScrollView", SidebarRow: "SidebarRow", useToast: () => ({ show() {}, error() {} }) };
+    if (name === "react") {
+      return {
+        useMemo: (fn: () => unknown) => fn(),
+        useRef: (v: unknown) => ({ current: v }),
+        useState(value: unknown) {
+          const i = cursor++;
+          if (!(i in state)) state[i] = typeof value === "function" ? (value as () => unknown)() : value;
+          return [state[i], (next: unknown) => {
+            state[i] = typeof next === "function" ? (next as (prev: unknown) => unknown)(state[i]) : next;
+          }];
+        },
+      };
+    }
+    if (name === "react-native") return { Pressable: "Pressable", View: "View" };
+    if (name === "react/jsx-runtime") return { jsx, jsxs: jsx, Fragment: "Fragment" };
+    return {};
+  });
+
+  function render() {
+    cursor = 0;
+    toolbarSlot.props = null;
+    archivePress = undefined;
+    rowSelects.clear();
+    buttons.clear();
+    renderedWorkspaceRunIds.length = 0;
+    screenExports.FactoryOverviewScreen({
+      theme: baseTheme,
+      layout: { compact: false },
+      host: { id: "h1" },
+      params: {},
+      navigation: { openWorkspace() {} },
+    });
+  }
+
+  for (const exitAction of ["search-all", "archive"] as const) {
+    state.length = 0;
+    snapshotRuns = [beta, done];
+    render();
+    onRootLayout!({ nativeEvent: { layout: { width: 1200 } } });
+    render();
+    searchChange!("Beta 研发实现");
+    render();
+    rowSelects.get("beta")!();
+    render();
+    assert.deepEqual(renderedWorkspaceRunIds, ["beta"]);
+
+    onRootLayout!({ nativeEvent: { layout: { width: 640 } } });
+    render();
+    assert.deepEqual(renderedWorkspaceRunIds, ["beta"]);
+
+    snapshotRuns = [makeRun("beta", { title: "Beta 功能", status: "running", currentStageId: "test", currentRole: "tester" }), done];
+    render();
+    assert.deepEqual(renderedWorkspaceRunIds, [], "advanced run exits search queue and leaves narrow detail");
+    assert.ok(buttons.has("在全部任务中搜索"));
+
+    if (exitAction === "search-all") {
+      buttons.get("在全部任务中搜索")!();
+    } else {
+      assert.ok(archivePress);
+      archivePress!();
+    }
+    render();
+    assert.deepEqual(renderedWorkspaceRunIds, [], `${exitAction} must not reopen stale beta detail`);
+    const currentToolbar = ((): Record<string, unknown> | null => toolbarSlot.props)();
+    assert.ok(currentToolbar, `${exitAction} must render all-runs search list`);
+    const toolbarFilter = currentToolbar.filter as { query: string; status: string };
+    assert.equal(toolbarFilter.query, "Beta 研发实现");
+    assert.equal(toolbarFilter.status, "all");
+  }
+});
