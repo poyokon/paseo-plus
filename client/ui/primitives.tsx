@@ -36,21 +36,27 @@ export function Button({ theme, label, onPress, hint, icon, variant = "secondary
     selected ? t.accent : variant === "ghost" ? t.muted : t.foreground;
   const backgroundColor = primary ? t.accent : danger ? t.tint(t.danger) :
     selected ? t.accentSoft : variant === "ghost" ? "transparent" : t.surface2;
+  const hasLabel = label.length > 0;
+  const hasHint = Boolean(hint);
+  const iconOnly = !hasLabel && !hasHint;
   return <Pressable accessibilityRole="button" accessibilityLabel={accessibilityLabel}
     accessibilityState={{ busy, disabled, selected, expanded }} disabled={disabled} onPress={onPress}
     style={({ pressed }) => ({
       flexDirection: "row", alignItems: "center", justifyContent: "center", gap: space.xs,
-      maxWidth: "100%", minHeight: small ? 36 : 44, borderRadius: radius.medium,
+      maxWidth: "100%", minHeight: small ? 36 : 44, minWidth: iconOnly ? (small ? 36 : 44) : undefined,
+      borderRadius: radius.medium,
       paddingHorizontal: small ? space.sm : space.md, paddingVertical: small ? space.xs : space.sm,
       backgroundColor, opacity: disabled ? 0.48 : pressed ? 0.72 : 1,
       borderWidth: selected || danger ? t.stroke.thin : t.stroke.none,
       borderColor: danger ? t.danger : t.accent,
     })}>
-    {icon && <Icon name={icon} size={small ? 14 : 16} color={color} />}
-    <View style={{ flexShrink: 1 }}>
-      <Text style={{ color, fontSize: small ? font.small : font.body, fontWeight: "600" }}>{label}</Text>
-      {hint && <Text style={{ color: primary ? color : t.muted, fontSize: font.small }}>{hint}</Text>}
-    </View>
+    {icon ? <Icon name={icon} size={small ? 14 : 16} color={color} /> : null}
+    {(hasLabel || hasHint) ? (
+      <View style={{ flexShrink: 1 }}>
+        {hasLabel ? <Text style={{ color, fontSize: small ? font.small : font.body, fontWeight: "600" }}>{label}</Text> : null}
+        {hasHint ? <Text style={{ color: primary ? color : t.muted, fontSize: font.small }}>{hint}</Text> : null}
+      </View>
+    ) : null}
   </Pressable>;
 }
 
@@ -65,8 +71,18 @@ export function Badge({ theme, label, icon, tone = "muted" }: Themed & {
     backgroundColor: tone === "muted" ? t.surface2 : t.tint(color),
   }}>
     {icon && <Icon name={icon} size={13} color={color} />}
-    <Text style={{ color, flexShrink: 1, fontSize: font.small, fontWeight: "600" }}>{label}</Text>
+    <Text numberOfLines={1} style={{ color, flexShrink: 1, fontSize: font.small, fontWeight: "600" }}>{label}</Text>
   </View>;
+}
+
+export function StatusDot({ theme, tone = "muted", size = 8 }: Themed & {
+  tone?: Tone; size?: number;
+}) {
+  const t = createUiTokens(theme);
+  return <View style={{
+    width: size, height: size, borderRadius: size / 2,
+    backgroundColor: t.tones[tone], flexShrink: 0,
+  }} />;
 }
 
 export function SegmentedControl<T extends string>({ theme, options, value, onChange }: Themed & {

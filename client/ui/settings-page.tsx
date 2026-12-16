@@ -26,8 +26,8 @@ type Unavailable = {
   | { status: "invalid"; error: string; reset(): Promise<boolean> }
 );
 
-export function SettingsFeedback({ theme, source, resetLabel = "恢复默认设置", context }: {
-  theme: PageProps["theme"]; source: Unavailable; resetLabel?: string; context?: string;
+export function SettingsFeedback({ theme, source, resetLabel = "恢复默认设置", context, readOnly = false }: {
+  theme: PageProps["theme"]; source: Unavailable; resetLabel?: string; context?: string; readOnly?: boolean;
 }) {
   if (source.status === "loading") return <Notice theme={theme} message="正在读取设置…" />;
   const invalid = source.status === "invalid";
@@ -36,6 +36,6 @@ export function SettingsFeedback({ theme, source, resetLabel = "恢复默认设�
     message={[title, context, source.saveError ?? source.error].filter(Boolean).join(" · ")}>
     <Button theme={theme} label="重新加载" disabled={source.saving} onPress={() => void source.reload()} />
     {invalid && <Button theme={theme} variant="danger" label={resetLabel}
-      disabled={source.saving} onPress={() => void source.reset()} />}
+      disabled={source.saving || readOnly} onPress={() => { if (!readOnly) void source.reset(); }} />}
   </Notice>;
 }

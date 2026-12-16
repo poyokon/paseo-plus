@@ -75,10 +75,10 @@ function withReworkEnvBlocker(): FactoryRun {
   return run;
 }
 
-test("advisor settings default to enabled auto-trigger imperial tone", () => {
+test("advisor settings default to enabled manual-trigger imperial tone", () => {
   const values = FactorySettingsSchema.parse({});
   assert.equal(values.advisorEnabled, true);
-  assert.equal(values.advisorAutoTrigger, true);
+  assert.equal(values.advisorAutoTrigger, false);
   assert.equal(values.advisorTone, "imperial");
 });
 

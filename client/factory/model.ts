@@ -22,7 +22,6 @@ import {
   type FactoryStageStatus,
 } from "../../shared/factory";
 import { extractGateChoices, summarizeDecisionText } from "./format";
-import { describeTestReport } from "./preview-model";
 
 export const FLOW_MAIN_STAGES = [
   "intake", "design", "implement", "test", "deliver",
@@ -104,7 +103,7 @@ export function deriveRunStatus(run: StatusSource): DerivedRunStatus {
 }
 
 export function needsUserAttention(run: StatusSource) {
-  return ["permission", "waiting_gate", "stopping", "stop_unconfirmed", "paused", "failed"].includes(deriveRunStatus(run));
+  return ["permission", "waiting_gate", "stop_unconfirmed", "paused", "failed"].includes(deriveRunStatus(run));
 }
 
 export function deriveStageStatus(run: FactoryRun, stageId: FactoryStageId): DerivedStageStatus {
@@ -705,14 +704,6 @@ export function buildDecisionBrief(run: FactoryRun, _workspaceArchived = false):
           : { label: "未附验证命令", tone: "warning" });
       }
       if (run.issueNumber !== null) facts.push({ label: `Issue #${run.issueNumber}`, tone: "info" });
-      if (run.previewEnv?.status === "ready") {
-        facts.push({ label: run.previewEnv.hotReload ? "热预览已就绪" : "预览已就绪", tone: "success" });
-      } else if (run.previewEnv?.status === "failed") {
-        facts.push({ label: "预览异常", tone: "danger" });
-      }
-      if (run.testReport) {
-        facts.push(describeTestReport(run.testReport));
-      }
       const gateSummary = summarizeDecisionText(gate.summary);
       const detailLines = dedupeLines([run.deliveryReport, gate.summary, ...(stage?.findings ?? [])]);
       return {

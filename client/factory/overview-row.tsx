@@ -1,226 +1,352 @@
-import { supervisorHeadline } from "../../shared/factory-report";
-import { Button, ConfirmBar } from "../ui/primitives";
-import { openExternalUrl, useWorkspaceLayout, type PluginScreenProps } from "@getpaseo/plugin/client";
-import { Icon, useToast } from "@getpaseo/plugin/client/ui";
-import { useRef, useState } from "react";
-import { Pressable, View } from "react-native";
+import { type PluginScreenProps } from "@getpaseo/plugin/client";
+import { Icon } from "@getpaseo/plugin/client/ui";
+import { Pressable, Text, View } from "react-native";
 import type { FactoryRun } from "../../shared/factory";
+import { Button } from "../ui/primitives";
+import { font, radius, space } from "../ui/tokens";
 import {
-  deriveRunStatus, FACTORY_COPY, isRunWorkspaceArchived, needsUserAttention,
-  runStatusPresentation, runTitle, safeFactoryUrl, type FactoryTone,
+  deriveRunStatus,
+  FACTORY_COPY,
+  formatRunStageSummary,
+  gateKindLabel,
+  isRunWorkspaceArchived,
+  needsUserAttention,
+  runStatusPresentation,
+  runTitle,
+  safeFactoryUrl,
+  stageTitle,
+  type FactoryTone,
 } from "./model";
 import {
-  formatOverviewSubtitle,
+  cleanProjectLabel,
+  formatCompactTime,
   isDeletableRun,
   type OverviewDensity,
   type OverviewGroup,
 } from "./overview-model";
-import { describeTestReport } from "./preview-model";
-import { openFactoryPanel } from "./store";
+import { isPreviewReady, isReleasePromoting } from "./preview-model";
 import {
-  FactoryButton, FactoryCard, FactoryLink, FactoryTag, FactoryText,
-  factoryStyles, type FactoryTheme,
+  FactoryButton,
+  FactoryLink,
+  FactoryTag,
+  FactoryText,
+  StatusDot,
+  factoryStyles,
+  type FactoryTheme,
 } from "./ui";
 
-function OverviewAction({ theme, label, icon, tone = "muted", onPress, disabled, expanded }: {
+function pureRunTitle(run: FactoryRun): string {
+  const trimmed = run.title.trim();
+  return trimmed || runTitle(run);
+}
+
+function rowDotTone(run: FactoryRun): FactoryTone {
+  const [, statusTone] = runStatusPresentation(run);
+  if (!needsUserAttention(run) && isPreviewReady(run)) return "success";
+  return statusTone;
+}
+
+function formatRowStatusText(run: FactoryRun): string {
+  if (run.pendingPermission) {
+    const title = run.pendingPermission.title.trim();
+    return title ? `待授权 · ${title}` : "待授权";
+  }
+  if (run.pendingGate) {
+    return run.pendingGate.title.trim() || gateKindLabel(run.pendingGate.kind);
+  }
+  if (run.detached) return "待接回";
+  if (run.status === "stopping") return "停止中";
+  if (run.status === "stop_unconfirmed") return "停止未确认";
+  if (run.status === "paused") return `已暂停 · ${stageTitle(run, run.currentStageId)}`;
+  if (run.status === "failed") return `失败 · ${stageTitle(run, run.currentStageId)}`;
+  if (isReleasePromoting(run)) return "测试机上线中";
+  if (isPreviewReady(run)) {
+    const report = run.testReport;
+    if (report && (report.status === "failed" || report.failed > 0)) {
+      return `预览就绪 · 失败 ${report.failed}`;
+    }
+    if (report && report.status === "passed") {
+      return `预览就绪 · 通过 ${report.passed}`;
+    }
+    return "预览就绪";
+  }
+  return formatRunStageSummary(run);
+}
+
+function resolveDirectLink(run: FactoryRun): { label: string; url: string } | null {
+  if (isPreviewReady(run) && run.previewEnv?.previewUrl) {
+    const previewUrl = safeFactoryUrl(run.previewEnv.previewUrl);
+    if (previewUrl) return { label: "打开预览", url: previewUrl };
+  }
+  if (run.releaseStatus?.url) {
+    const releaseUrl = safeFactoryUrl(run.releaseStatus.url);
+    if (releaseUrl) return { label: "打开测试机", url: releaseUrl };
+  }
+  return null;
+}
+
+export function FactoryWorkbenchRow({
+  theme,
+  run,
+  selected = false,
+  showAction = false,
+  onSelect,
+  onReview,
+}: {
   theme: FactoryTheme;
-  label: string;
-  icon: string;
-  tone?: FactoryTone;
-  onPress(): void;
-  disabled?: boolean;
-  expanded?: boolean;
+  run: FactoryRun;
+  selected?: boolean;
+  showAction?: boolean;
+  onSelect(run: FactoryRun): void;
+  onReview?(run: FactoryRun): void;
 }) {
-  return <Button theme={theme} variant="ghost" size="sm" label={label} icon={icon} tone={tone}
-    onPress={onPress} disabled={disabled} expanded={expanded} />;
-}
+  const { colors } = theme;
+  const attention = needsUserAttention(run);
+  const dotTone = rowDotTone(run);
+  const title = pureRunTitle(run);
+  const timeText = formatCompactTime(run.updatedAt);
+  const subtitle = [cleanProjectLabel(run), formatRowStatusText(run)].filter(Boolean).join(" · ");
+  const directLink = showAction && !attention ? resolveDirectLink(run) : null;
+  const hasRightAction = showAction && (attention || Boolean(directLink));
+  const titleSize = theme.fontSize?.base ?? font.body;
 
-function OverviewBoardAction({ screenProps, run }: { screenProps: PluginScreenProps; run: FactoryRun }) {
-  const { host, navigation, theme } = screenProps;
-  const workspaceLayout = useWorkspaceLayout(run.workspaceId);
-  const toast = useToast();
+  const body = (
+    <View style={{ flex: 1, minWidth: 0, gap: space.xs }}>
+      <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm, minWidth: 0 }}>
+        <StatusDot theme={theme} tone={dotTone} size={8} />
+        <Text
+          numberOfLines={1}
+          style={{
+            flex: 1,
+            minWidth: 0,
+            color: colors.foreground,
+            fontSize: titleSize,
+            lineHeight: Math.round(titleSize * 1.35),
+            fontWeight: "600",
+          }}
+        >
+          {title}
+        </Text>
+        {timeText ? <FactoryText theme={theme} kind="small" tone="muted" lines={1}>{timeText}</FactoryText> : null}
+      </View>
+      <View style={{ paddingLeft: 16, minWidth: 0 }}>
+        <FactoryText theme={theme} kind="small" tone="muted" lines={1}>{subtitle}</FactoryText>
+      </View>
+    </View>
+  );
 
-  function openBoard() {
-    try {
-      openFactoryPanel(workspaceLayout, run.id);
-    } catch {
-      toast.show("看板暂时不可用，请从工作区重试", { variant: "warning" });
-    }
-    navigation?.openWorkspace({ workspaceId: run.workspaceId, serverId: host.id });
+  const containerStyle = {
+    flexDirection: "row" as const,
+    alignItems: "center" as const,
+    gap: space.sm,
+    minHeight: 60,
+    backgroundColor: selected ? colors.surface2 : colors.surface1,
+    borderLeftWidth: selected ? 2 : 0,
+    borderLeftColor: selected ? colors.accent : "transparent",
+    borderRadius: radius.medium,
+    paddingHorizontal: space.md,
+    paddingVertical: 10,
+  };
+
+  if (!hasRightAction) {
+    return (
+      <Pressable
+        accessibilityRole="button"
+        accessibilityState={{ selected }}
+        onPress={() => onSelect(run)}
+        style={({ pressed }) => ({ ...containerStyle, opacity: pressed ? 0.72 : 1 })}
+      >
+        {body}
+      </Pressable>
+    );
   }
 
-  return <OverviewAction theme={theme} label={FACTORY_COPY.openWorkspace} icon="FolderOpen" onPress={openBoard} />;
+  return (
+    <View style={containerStyle}>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityState={{ selected }}
+        onPress={() => onSelect(run)}
+        style={({ pressed }) => ({ flex: 1, minWidth: 0, opacity: pressed ? 0.72 : 1 })}
+      >
+        {body}
+      </Pressable>
+      <View style={{ flexShrink: 0 }}>
+        {attention ? (
+          <FactoryButton
+            theme={theme}
+            size="sm"
+            variant="primary"
+            label={FACTORY_COPY.ctaReview}
+            onPress={() => (onReview ?? onSelect)(run)}
+          />
+        ) : directLink ? (
+          <FactoryLink theme={theme} label={directLink.label} url={directLink.url} />
+        ) : null}
+      </View>
+    </View>
+  );
 }
 
-function OverviewPrAction({ theme, url, compact }: { theme: FactoryTheme; url: string; compact: boolean }) {
-  const toast = useToast();
-
-  async function openPr() {
-    try {
-      const safe = safeFactoryUrl(url);
-      if (!safe) throw new Error("链接无效，仅支持不含登录信息的 HTTP 或 HTTPS 地址");
-      await openExternalUrl(safe);
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : "无法打开链接");
-    }
-  }
-
-  return compact ? <OverviewAction theme={theme} label="PR" icon="ExternalLink" onPress={() => void openPr()} /> :
-    <FactoryLink theme={theme} label="PR" url={url} />;
-}
-
-function OverviewRun({ screenProps, run, workspaceArchived, density, readOnly, managing, selected,
-  hideRedundantStatusTag, onInspect, onReviewOnDesk, onToggleSelect, onDeleteRun }: {
+function OverviewRun({
+  screenProps,
+  run,
+  workspaceArchived,
+  managing,
+  selected,
+  hideRedundantStatusTag,
+  onInspect,
+  onReviewOnDesk,
+  onToggleSelect,
+}: {
   screenProps: PluginScreenProps;
   run: FactoryRun;
   workspaceArchived: boolean;
-  density: OverviewDensity;
-  readOnly: boolean;
   managing: boolean;
   selected: boolean;
   hideRedundantStatusTag?: boolean;
   onInspect(run: FactoryRun): void;
   onReviewOnDesk(run: FactoryRun): void;
   onToggleSelect(runId: string): void;
-  onDeleteRun(runId: string): Promise<void>;
 }) {
-  const { theme, layout } = screenProps;
+  const theme: FactoryTheme = screenProps.theme;
   const { colors } = theme;
-  const toast = useToast();
-  const [deleteRevision, setDeleteRevision] = useState<number | null>(null);
-  const [deleting, setDeleting] = useState(false);
-  const deleteInFlight = useRef(false);
-  const compact = density === "compact";
-  const inlineActions = compact && !layout.compact;
   const attention = needsUserAttention(run);
   const deletable = isDeletableRun(run);
   const selectable = managing && deletable;
-  const canDelete = !managing && !readOnly && deletable;
-  const confirmingDelete = (canDelete || deleting) && deleteRevision === run.revision;
-  if (deleteRevision !== null && !confirmingDelete) setDeleteRevision(null);
   const showDeskAction = attention && !managing;
   const derived = deriveRunStatus(run);
   const showStatusTag = !(hideRedundantStatusTag && (derived === "completed" || derived === "canceled"));
   const [label, tone] = runStatusPresentation(run);
-  const reportBadge = run.testReport ? describeTestReport(run.testReport) : null;
-  const previewUrl = run.previewEnv && run.previewEnv.status !== "released" ? run.previewEnv.previewUrl : null;
-  const releaseUrl = run.releaseStatus?.url ?? null;
-  const title = runTitle(run);
-  const subtitle = formatOverviewSubtitle(run);
-  const stageDetail = supervisorHeadline(run);
-  const updatedAt = new Date(run.updatedAt).toLocaleString(undefined, compact ? {
-    month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hourCycle: "h23",
-  } : undefined);
-  const completedAt = run.completedAt ? new Date(run.completedAt).toLocaleString() : null;
-  const timestampText = completedAt
-    ? (run.completedAt === run.updatedAt || completedAt === updatedAt
-      ? `结束于 ${completedAt}`
-      : `更新于 ${updatedAt} · 结束于 ${completedAt}`)
-    : `更新于 ${updatedAt}`;
+  const title = pureRunTitle(run);
+  const timeText = formatCompactTime(run.updatedAt);
+  const metaText = [
+    cleanProjectLabel(run),
+    workspaceArchived ? "已归档" : null,
+    formatRowStatusText(run),
+  ].filter(Boolean).join(" · ");
+  const directLink = !managing && !attention ? resolveDirectLink(run) : null;
+  const hasAction = showDeskAction || Boolean(directLink);
+  const titleSize = theme.fontSize?.base ?? font.body;
 
-  async function confirmDelete() {
-    if (!confirmingDelete || deleteInFlight.current) return;
-    deleteInFlight.current = true;
-    setDeleting(true);
-    try {
-      await onDeleteRun(run.id);
-      setDeleteRevision(null);
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : "无法删除历史记录");
-    } finally {
-      deleteInFlight.current = false;
-      setDeleting(false);
-    }
-  }
-
-  const info = <>
-    {managing && <View style={{ opacity: selectable ? 1 : 0.35 }}>
-      <Icon name={selectable && selected ? "CheckSquare" : "Square"} size={17}
-        color={selectable && selected ? colors.accent : colors.foregroundMuted} />
-    </View>}
-    <View style={{ flex: 1, minWidth: 0, gap: compact ? 4 : 8 }}>
-      <View style={{ flexDirection: "row", flexWrap: compact ? "nowrap" : "wrap", alignItems: "center", gap: 6 }}>
-        {showStatusTag && <FactoryTag theme={theme} label={label} tone={tone} />}
-        {reportBadge && <FactoryTag theme={theme} label={reportBadge.label} tone={reportBadge.tone} />}
-        {workspaceArchived && <FactoryTag theme={theme} label="已归档" icon="Archive" tone="muted" />}
-        <FactoryText theme={theme} kind={compact ? "body" : "title"} lines={compact ? 1 : undefined}>{title}</FactoryText>
-      </View>
-      {compact ? (
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-          {subtitle ? <View style={{ flexShrink: 1, minWidth: 0, maxWidth: "42%" }}>
-            <FactoryText theme={theme} kind="small" tone="muted" lines={1}>{subtitle}</FactoryText>
-          </View> : null}
-          <View style={{ flex: 1, minWidth: 0 }}>
-            <FactoryText theme={theme} kind="small" tone="muted" lines={1}>{stageDetail}</FactoryText>
-          </View>
-          <FactoryText theme={theme} kind="small" tone="muted" lines={1}>{updatedAt}</FactoryText>
+  const info = (
+    <>
+      {managing && (
+        <View style={{ opacity: selectable ? 1 : 0.35 }}>
+          <Icon
+            name={selectable && selected ? "CheckSquare" : "Square"}
+            size={17}
+            color={selectable && selected ? colors.accent : colors.foregroundMuted}
+          />
         </View>
-      ) : <>
-        {subtitle ? <FactoryText theme={theme} kind="small" tone="muted">{subtitle}</FactoryText> : null}
-        <FactoryText theme={theme}>{stageDetail}</FactoryText>
-        <FactoryText theme={theme} kind="small" tone="muted">{timestampText}</FactoryText>
-      </>}
+      )}
+      <View style={{ flex: 1, minWidth: 0, gap: space.xs }}>
+        <View style={{ flexDirection: "row", flexWrap: "nowrap", alignItems: "center", gap: space.sm, minWidth: 0 }}>
+          {showStatusTag ? (
+            <FactoryTag theme={theme} label={label} tone={tone} />
+          ) : (
+            <StatusDot theme={theme} tone={rowDotTone(run)} size={8} />
+          )}
+          <Text
+            numberOfLines={1}
+            style={{
+              flex: 1,
+              minWidth: 0,
+              color: colors.foreground,
+              fontSize: titleSize,
+              lineHeight: Math.round(titleSize * 1.35),
+              fontWeight: "600",
+            }}
+          >
+            {title}
+          </Text>
+          {timeText ? <FactoryText theme={theme} kind="small" tone="muted" lines={1}>{timeText}</FactoryText> : null}
+        </View>
+        <View style={{ minWidth: 0 }}>
+          <FactoryText theme={theme} kind="small" tone="muted" lines={1}>{metaText}</FactoryText>
+        </View>
+      </View>
+    </>
+  );
+
+  return (
+    <View
+      style={{
+        flexDirection: "row",
+        alignItems: "center",
+        gap: space.sm,
+        minHeight: 60,
+        backgroundColor: colors.surface1,
+        borderWidth: selected ? 1 : 0,
+        borderColor: selected ? colors.accent : colors.border,
+        borderLeftWidth: attention ? 3 : selected ? 1 : 0,
+        borderLeftColor: attention ? colors.statusWarning : selected ? colors.accent : colors.border,
+        borderRadius: radius.medium,
+        paddingVertical: 10,
+        paddingHorizontal: space.md,
+      }}
+    >
+      <Pressable
+        accessibilityRole={managing ? "checkbox" : "button"}
+        accessibilityLabel={managing && !deletable ? `${title} · 仅可选择已完成或已终止的任务` : undefined}
+        accessibilityState={managing ? { checked: selectable && selected, disabled: !selectable } : undefined}
+        disabled={managing && !selectable}
+        onPress={() => {
+          if (!managing) onInspect(run);
+          else if (selectable) onToggleSelect(run.id);
+        }}
+        style={({ pressed }) => ({
+          flexDirection: "row",
+          alignItems: "center",
+          gap: space.sm,
+          flex: 1,
+          minWidth: 0,
+          opacity: pressed ? 0.72 : 1,
+        })}
+      >
+        {info}
+      </Pressable>
+      {hasAction && (
+        <View style={{ flexShrink: 0 }}>
+          {showDeskAction ? (
+            <FactoryButton
+              theme={theme}
+              size="sm"
+              variant="primary"
+              icon="ShieldCheck"
+              label={FACTORY_COPY.ctaReview}
+              onPress={() => onReviewOnDesk(run)}
+            />
+          ) : directLink ? (
+            <FactoryLink theme={theme} label={directLink.label} url={directLink.url} />
+          ) : null}
+        </View>
+      )}
     </View>
-  </>;
-  const infoStyle = { flexDirection: "row", alignItems: "center", gap: 8, flex: inlineActions ? 1 : undefined, minWidth: 0 } as const;
-  const main = compact || managing ? (
-    <Pressable accessibilityRole={managing ? "checkbox" : "button"}
-      accessibilityLabel={managing && !deletable ? `${title} · 仅可选择已完成或已终止的任务` : undefined}
-      accessibilityState={managing ? { checked: selectable && selected, disabled: !selectable } : undefined}
-      disabled={managing && !selectable}
-      onPress={() => {
-        if (!managing) onInspect(run);
-        else if (selectable) onToggleSelect(run.id);
-      }} style={({ pressed }) => ({ ...infoStyle, opacity: pressed ? 0.7 : 1 })}>
-      {info}
-    </Pressable>
-  ) : <View style={infoStyle}>{info}</View>;
-
-  const actions = <>
-    {!compact && !managing && <FactoryButton theme={theme} icon="FileText" label={FACTORY_COPY.ctaBoard} onPress={() => onInspect(run)} />}
-    {showDeskAction && (
-      <FactoryButton theme={theme} size={compact ? "sm" : "default"} variant="primary" icon="ShieldCheck"
-        label={FACTORY_COPY.ctaReview} onPress={() => onReviewOnDesk(run)} />
-    )}
-    {!workspaceArchived && <OverviewBoardAction screenProps={screenProps} run={run} />}
-    {previewUrl && <FactoryLink theme={theme} label="预览" url={previewUrl} />}
-    {releaseUrl && <FactoryLink theme={theme} label="main 演示" url={releaseUrl} />}
-    {run.prUrl && <OverviewPrAction theme={theme} url={run.prUrl} compact={compact} />}
-    {canDelete && !confirmingDelete && <OverviewAction theme={theme} label="删除" icon="Trash2" tone="muted"
-      disabled={deleting} onPress={() => setDeleteRevision(run.revision)} />}
-  </>;
-
-  const actionBar = (!compact && !managing) || showDeskAction || !workspaceArchived || previewUrl || releaseUrl || run.prUrl || (canDelete && !confirmingDelete) ? (
-    <View style={{ ...factoryStyles.row, gap: compact ? 4 : 8, maxWidth: inlineActions ? "46%" : undefined }}>{actions}</View>
-  ) : null;
-  const content = <>
-    {inlineActions ? <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>{main}{actionBar}</View> : <>{main}{actionBar}</>}
-    {confirmingDelete && <ConfirmBar theme={theme} message="永久删除这条历史记录？此操作不可撤销。"
-      label={deleting ? "正在删除…" : "确认删除"} disabled={deleting}
-      onConfirm={() => void confirmDelete()} onCancel={() => setDeleteRevision(null)} />}
-  </>;
-
-  if (!compact) return <FactoryCard theme={theme} compact={layout.compact}
-    tone={attention ? "warning" : undefined}>{content}</FactoryCard>;
-
-  return <View style={{
-    backgroundColor: colors.surface1, borderWidth: selected ? 1 : 0, borderColor: selected ? colors.accent : colors.border,
-    borderLeftWidth: attention ? 3 : selected ? 1 : 0,
-    borderLeftColor: attention ? colors.statusWarning : selected ? colors.accent : colors.border,
-    borderRadius: 8, paddingVertical: 12, paddingHorizontal: 12, gap: 4,
-  }}>{content}</View>;
+  );
 }
 
 export function FactoryOverviewSection({
-  screenProps, group, activeWorkspaceIds, hostOnline, density, readOnly,
-  managing, selectedIds, collapsed, visibleLimit, hideRedundantStatusTag,
-  onToggleCollapse, onShowMore, onInspect, onReviewOnDesk, onToggleSelect, onDeleteRun,
+  screenProps,
+  group,
+  activeWorkspaceIds,
+  hostOnline,
+  managing,
+  selectedIds,
+  collapsed,
+  visibleLimit,
+  hideRedundantStatusTag,
+  onToggleCollapse,
+  onShowMore,
+  onInspect,
+  onReviewOnDesk,
+  onToggleSelect,
 }: {
   screenProps: PluginScreenProps;
   group: OverviewGroup;
   activeWorkspaceIds: ReadonlySet<string>;
   hostOnline: boolean;
-  density: OverviewDensity;
+  density?: OverviewDensity;
   readOnly: boolean;
   managing: boolean;
   selectedIds: ReadonlySet<string>;
@@ -232,28 +358,52 @@ export function FactoryOverviewSection({
   onInspect(run: FactoryRun): void;
   onReviewOnDesk(run: FactoryRun): void;
   onToggleSelect(runId: string): void;
-  onDeleteRun(runId: string): Promise<void>;
+  onDeleteRun?(runId: string): Promise<void>;
 }) {
   const { theme } = screenProps;
   const remaining = group.runs.length - visibleLimit;
 
-  return <View style={{ gap: density === "compact" ? 6 : 10 }}>
-    <Pressable accessibilityRole="button" accessibilityState={{ expanded: !collapsed }} onPress={onToggleCollapse}
-      style={({ pressed }) => ({ ...factoryStyles.row, minHeight: 32, opacity: pressed ? 0.7 : 1 })}>
-      <Icon name={collapsed ? "ChevronRight" : "ChevronDown"} size={16} color={theme.colors.foregroundMuted} />
-      <FactoryText theme={theme} kind="title">{group.title}</FactoryText>
-      <FactoryTag theme={theme} label={String(group.runs.length)} tone={group.tone} />
-    </Pressable>
-    {!collapsed && <>
-      {group.runs.slice(0, visibleLimit).map(run => (
-        <OverviewRun key={run.id} screenProps={screenProps} run={run} density={density} readOnly={readOnly}
-          workspaceArchived={isRunWorkspaceArchived(run.workspaceId, activeWorkspaceIds, hostOnline)}
-          managing={managing} selected={selectedIds.has(run.id)}
-          hideRedundantStatusTag={hideRedundantStatusTag} onInspect={onInspect}
-          onReviewOnDesk={onReviewOnDesk} onToggleSelect={onToggleSelect} onDeleteRun={onDeleteRun} />
-      ))}
-      {remaining > 0 && <OverviewAction theme={theme} icon="ChevronDown"
-        label={`展开更多（剩余 ${remaining} 份）`} onPress={onShowMore} />}
-    </>}
-  </View>;
+  return (
+    <View style={{ gap: 6 }}>
+      <Pressable
+        accessibilityRole="button"
+        accessibilityState={{ expanded: !collapsed }}
+        onPress={onToggleCollapse}
+        style={({ pressed }) => ({ ...factoryStyles.row, minHeight: 32, opacity: pressed ? 0.7 : 1 })}
+      >
+        <Icon name={collapsed ? "ChevronRight" : "ChevronDown"} size={16} color={theme.colors.foregroundMuted} />
+        <FactoryText theme={theme} kind="title">{group.title}</FactoryText>
+        <FactoryTag theme={theme} label={String(group.runs.length)} tone={group.tone} />
+      </Pressable>
+      {!collapsed && (
+        <>
+          {group.runs.slice(0, visibleLimit).map(run => (
+            <OverviewRun
+              key={run.id}
+              screenProps={screenProps}
+              run={run}
+              workspaceArchived={isRunWorkspaceArchived(run.workspaceId, activeWorkspaceIds, hostOnline)}
+              managing={managing}
+              selected={selectedIds.has(run.id)}
+              hideRedundantStatusTag={hideRedundantStatusTag}
+              onInspect={onInspect}
+              onReviewOnDesk={onReviewOnDesk}
+              onToggleSelect={onToggleSelect}
+            />
+          ))}
+          {remaining > 0 && (
+            <Button
+              theme={theme}
+              variant="ghost"
+              size="sm"
+              icon="ChevronDown"
+              tone="muted"
+              label={`展开更多（剩余 ${remaining} 份）`}
+              onPress={onShowMore}
+            />
+          )}
+        </>
+      )}
+    </View>
+  );
 }
