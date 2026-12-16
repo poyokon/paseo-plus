@@ -482,7 +482,7 @@ export const FACTORY_ADVISOR_TONE_LABELS: Record<FactoryAdvisorTone, string> = {
   plain: "现代参谋风（直白简洁）",
 };
 export const FactoryAdvisoryActionSchema = z.enum([
-  "approve", "reject_rework", "skip", "cancel", "complete_verified", "resume", "allow", "deny",
+  "approve", "reject_rework", "skip", "cancel", "complete_verified", "complete_local", "resume", "allow", "deny",
 ]);
 export type FactoryAdvisoryAction = z.infer<typeof FactoryAdvisoryActionSchema>;
 export const FactoryAdvisoryOptionSchema = z.object({
@@ -559,12 +559,23 @@ export const factoryStartRunRpc = defineRpc({
   }),
   output: runOutput,
 });
+export function canCompleteLocalDelivery(
+  run: Pick<FactoryRun, "pendingGate" | "currentStageId" | "stages" | "prUrl">,
+): boolean {
+  const gate = run.pendingGate;
+  if (!gate || gate.stageId !== run.currentStageId) return false;
+  const delivered = run.stages.find(item => item.id === "deliver")?.status === "passed";
+  if (!delivered) return false;
+  if (gate.kind === "release" && gate.stageId === "release_gate") return true;
+  return gate.kind === "manual_intervention" && gate.stageId === "review" && !run.prUrl;
+}
+
 export const factoryResolveGateRpc = defineRpc({
   name: "factory.resolve-gate",
   input: z.object({
     runId: z.string(),
     gateId: z.string().min(1),
-    action: z.enum(["approve", "reject_rework", "skip", "cancel", "complete_verified", "resume"]),
+    action: z.enum(["approve", "reject_rework", "skip", "cancel", "complete_verified", "complete_local", "resume"]),
     note: z.string().optional(),
     publicNote: z.string().optional(),
     cleanupWorktree: z.boolean().optional(),

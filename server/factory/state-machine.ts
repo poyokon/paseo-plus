@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 import {
   type MergeTarget,
-  canRejectRework, defaultFactoryName, legacyLookupFailure, manualCompleteTarget,
+  canCompleteLocalDelivery, canRejectRework, defaultFactoryName, legacyLookupFailure, manualCompleteTarget,
   pullRequest, reviewPullTarget, reviewStopped, reviewTarget,
   FACTORY_STAGE_IDS,
   FACTORY_STAGE_META,
@@ -489,6 +489,40 @@ export function applyStageFailure(
 }
 
 const MANUAL_COMPLETE_SUMMARY = "经人工核验远端 PR 已按已审提交合并，完成收尾";
+const LOCAL_COMPLETE_SUMMARY = "已确认本地交付完成，跳过远端推送与 PR 评审结案";
+
+function completeLocal(run: FactoryRun, summary: string, explicitNote: boolean) {
+  setRoleStatus(run, run.currentRole, "idle");
+  run.activeAgentId = null;
+  run.pendingGate = null;
+  run.pendingPermission = null;
+  const skippedIds: FactoryStageId[] = run.currentStageId === "release_gate"
+    ? ["release_gate", "review", "close_gate", "closing"]
+    : ["review", "close_gate", "closing"];
+  for (const id of skippedIds) {
+    const item = stage(run, id);
+    item.status = "skipped";
+    item.error = null;
+    item.finishedAt = run.updatedAt;
+    if (id === run.currentStageId) item.summary = summary;
+  }
+  log(run, "local_complete", summary);
+  if (explicitNote) run.history.at(-1)!.explicitNote = true;
+  const completed = selectStage(run, "completed");
+  if (run.skippedCoreStages.length) {
+    completed.title = "已完成（跳过关键阶段）";
+    completed.summary = "已跳过：" + run.skippedCoreStages.map(item => FACTORY_STAGE_META[item].title).join("、");
+    completed.status = "skipped";
+  } else {
+    completed.status = "passed";
+    completed.summary = summary;
+  }
+  completed.startedAt = completed.finishedAt = run.completedAt = run.updatedAt;
+  completed.attempt++;
+  run.status = "completed";
+  log(run, "completed", completed.summary ?? summary);
+  return run;
+}
 
 function completeVerified(run: FactoryRun, target: MergeTarget, summary: string, explicitNote: boolean) {
   setRoleStatus(run, run.currentRole, "idle");
@@ -545,6 +579,12 @@ export function applyGateDecision(run: FactoryRun, input: FactoryResolveGateInpu
   const record = stage(next);
   if (reviewStopped(gate) && input.action !== "reject_rework" && input.action !== "cancel") {
     throw new Error("PR 已关闭或合并，仅可打回或终止");
+  }
+  if (input.action === "complete_local") {
+    if (!canCompleteLocalDelivery(run)) {
+      throw new Error("仅可在内部交付通过后的发布确认或无 PR 评审阻塞阶段本地交付结案");
+    }
+    return completeLocal(next, input.note?.trim() || LOCAL_COMPLETE_SUMMARY, !!input.note?.trim());
   }
   if (input.action === "complete_verified") {
     if (gate.kind !== "close" && !(gate.kind === "manual_intervention" && next.currentStageId === "closing")) {

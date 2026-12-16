@@ -1533,3 +1533,33 @@ test("gateActionKinds prioritizes resume on timeout manual_intervention gates", 
   impl.clientMessageId = undefined;
   assert.equal(canResumeGateWorker(run), false);
 });
+
+test("gateActionKinds exposes complete_local on release and no-remote review gates only when workspace is active", () => {
+  const releaseGate: FactoryGate = {
+    id: "g-release",
+    kind: "release",
+    stageId: "release_gate",
+    nextStageId: "review",
+    title: "确认发布",
+    summary: "ready",
+    createdAt: "2026-12-16T00:00:00.000Z",
+    allowCleanupToggle: false,
+  };
+  const reviewGate: FactoryGate = {
+    id: "g-review",
+    kind: "manual_intervention",
+    stageId: "review",
+    nextStageId: "review",
+    title: "需要人工介入",
+    summary: "本地未配置 Git 远端",
+    createdAt: "2026-12-16T00:00:00.000Z",
+    allowCleanupToggle: false,
+  };
+  const implGate: FactoryGate = { ...reviewGate, id: "g-impl", stageId: "implement", nextStageId: "implement" };
+  assert.deepEqual(gateActionKinds(releaseGate, false, false, false, true), ["approve", "complete_local", "reject_rework", "cancel"]);
+  assert.deepEqual(gateActionKinds(releaseGate, false, false, false, false), ["approve", "reject_rework", "cancel"]);
+  assert.deepEqual(gateActionKinds(releaseGate, true, false, false, true), ["cancel"]);
+  assert.deepEqual(gateActionKinds(reviewGate, false, false, false, true), ["approve", "complete_local", "reject_rework", "cancel"]);
+  assert.deepEqual(gateActionKinds(implGate, false, false, false, true), ["approve", "reject_rework", "cancel"]);
+  assert.equal(historyEventLabel("local_complete"), "本地交付结案");
+});

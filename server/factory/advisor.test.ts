@@ -15,7 +15,7 @@ const loader = registerHooks({
 });
 const { FactorySettingsSchema } = await import("../../shared/factory");
 const { DEFAULT_NEXT_PROMPT_SETTINGS } = await import("../../shared/next-prompt");
-const { createFactoryRun, applyStageFailure, applyStageResult } = await import("./state-machine");
+const { createFactoryRun, applyGateDecision, applyStageFailure, applyStageResult } = await import("./state-machine");
 const {
   advisoryTargetKey,
   buildFallbackAdvisory,
@@ -230,4 +230,32 @@ test("pending permission advisory supports read_file allow recommendation and re
   assert.equal(normalized?.source, "model");
   assert.equal(normalized?.recommendedAction, "allow");
   assert.equal(normalized?.alternatives[0]?.action, "deny");
+});
+
+test("advisor recommends complete_local for no-remote review gates and offers it as a release_gate alternative", () => {
+  let run = makeRun();
+  run = applyStageResult(run, "intake", { decision: "proceed", summary: "done", acceptanceCriteria: ["ok"], skipDesign: true }, NOW);
+  run = applyStageResult(run, "implement", { decision: "proceed", summary: "done", changedFiles: ["a.ts"], verificationCommands: ["npm test"] }, NOW);
+  run = applyStageResult(run, "test", { decision: "pass", summary: "pass", verificationCommands: ["npm test"] }, NOW);
+  run = applyStageResult(run, "deliver", { decision: "ready", summary: "ready", deliveryReport: "report" }, NOW);
+
+  const releaseActions = legalAdvisoryActions(run, false);
+  assert.ok(releaseActions.includes("complete_local"));
+  const releaseFallback = buildFallbackAdvisory(run, advisoryTargetKey(run)!, releaseActions, "imperial", false);
+  assert.equal(releaseFallback.recommendedAction, "approve");
+  assert.ok(releaseFallback.alternatives.some(item => item.action === "complete_local"));
+
+  const inReview = applyGateDecision(run, { runId: run.id, gateId: run.pendingGate!.id, action: "approve" }, NOW);
+  const blockedNoRemote = applyStageResult(inReview, "review", {
+    decision: "blocked",
+    summary: "本地未配置 Git 远端，无法创建 PR",
+  }, NOW);
+  const reviewActions = legalAdvisoryActions(blockedNoRemote, false);
+  assert.ok(reviewActions.includes("complete_local"));
+  const reviewFallback = buildFallbackAdvisory(blockedNoRemote, advisoryTargetKey(blockedNoRemote)!, reviewActions, "imperial", false);
+  assert.equal(reviewFallback.recommendedAction, "complete_local");
+
+  const withPr: FactoryRun = { ...blockedNoRemote, prUrl: "https://github.com/org/demo/pull/1" };
+  assert.ok(!legalAdvisoryActions(withPr, false).includes("complete_local"));
+  assert.ok(!legalAdvisoryActions(blockedNoRemote, true).includes("complete_local"));
 });

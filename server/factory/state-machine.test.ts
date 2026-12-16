@@ -18,8 +18,8 @@ const loader = registerHooks({
 const {
   FACTORY_PANEL_ID, FACTORY_PROVIDER_ID, FACTORY_ROLES, FACTORY_SCREEN_ID, FACTORY_SETTINGS_ID,
   FACTORY_STAGE_IDS, FACTORY_TIMELINE_KIND, FactoryOverviewSnapshotSchema, FactoryRunSchema,
-  FactorySettingsSchema, FactoryTimelineDataSchema, canResumeGateWorker, defaultFactoryName, factoryDisplayName,
-  factoryRunTitle, factorySettings, factorySnapshotRpc,
+  FactorySettingsSchema, FactoryTimelineDataSchema, canCompleteLocalDelivery, canResumeGateWorker, defaultFactoryName,
+  factoryDisplayName, factoryRunTitle, factorySettings, factorySnapshotRpc,
   factoryWatchSubscription, factoryStartRunRpc, factoryResolveGateRpc, factoryControlRunRpc, isTimeoutGate,
 } = await import("../../shared/factory");
 const {
@@ -764,4 +764,61 @@ test("defaultFactoryName and factoryDisplayName deduplicate truncated prompt wor
     requirement: "demo-app fix header spacing",
   });
   assert.equal(defaultFactoryName(projectPrefixed), "demo-app · 123456");
+});
+
+test("complete_local finishes local-only runs at release_gate and no-remote review gates while rejecting other states", () => {
+  const atRel = atRelease();
+  assert.equal(canCompleteLocalDelivery(atRel), true);
+  const completedFromRelease = applyGateDecision(atRel, {
+    runId: atRel.id,
+    gateId: atRel.pendingGate!.id,
+    action: "complete_local",
+    note: "纯本地仓库交付验收完毕",
+  }, now);
+  assert.equal(completedFromRelease.status, "completed");
+  assert.equal(completedFromRelease.currentStageId, "completed");
+  assert.equal(completedFromRelease.pendingGate, null);
+  assert.deepEqual(completedFromRelease.skippedCoreStages, []);
+  for (const id of ["release_gate", "review", "close_gate", "closing"] as const) {
+    assert.equal(completedFromRelease.stages.find(s => s.id === id)?.status, "skipped", id);
+  }
+  assert.equal(completedFromRelease.stages.find(s => s.id === "deliver")?.status, "passed");
+  assert.equal(completedFromRelease.stages.find(s => s.id === "completed")?.status, "passed");
+  assert.equal(completedFromRelease.history.some(e => e.event === "local_complete" && e.explicitNote), true);
+
+  const inReview = applyGateDecision(atRel, {
+    runId: atRel.id, gateId: atRel.pendingGate!.id, action: "approve",
+  }, now);
+  const reviewBlocked = applyStageResult(inReview, "review", {
+    decision: "blocked",
+    summary: "本地未配置 Git 远端，无法推送或创建 PR",
+  }, now);
+  assert.equal(canCompleteLocalDelivery(reviewBlocked), true);
+  const completedFromReview = applyGateDecision(reviewBlocked, {
+    runId: reviewBlocked.id,
+    gateId: reviewBlocked.pendingGate!.id,
+    action: "complete_local",
+  }, now);
+  assert.equal(completedFromReview.status, "completed");
+  assert.equal(completedFromReview.currentStageId, "completed");
+  assert.equal(completedFromReview.stages.find(s => s.id === "release_gate")?.status, "passed");
+  for (const id of ["review", "close_gate", "closing"] as const) {
+    assert.equal(completedFromReview.stages.find(s => s.id === id)?.status, "skipped", id);
+  }
+
+  const reviewWithPr: FactoryRun = { ...reviewBlocked, prUrl };
+  assert.equal(canCompleteLocalDelivery(reviewWithPr), false);
+  assert.throws(() => applyGateDecision(reviewWithPr, {
+    runId: reviewWithPr.id,
+    gateId: reviewWithPr.pendingGate!.id,
+    action: "complete_local",
+  }, now));
+
+  const earlyBlocked = applyStageResult(atTest(), "test", { decision: "blocked", summary: "blocked" }, now);
+  assert.equal(canCompleteLocalDelivery(earlyBlocked), false);
+  assert.throws(() => applyGateDecision(earlyBlocked, {
+    runId: earlyBlocked.id,
+    gateId: earlyBlocked.pendingGate!.id,
+    action: "complete_local",
+  }, now));
 });

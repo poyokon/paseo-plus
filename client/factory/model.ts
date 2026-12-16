@@ -192,6 +192,7 @@ export function gateActionKinds(
   workspaceArchived = false,
   canManualComplete = false,
   canResumeWorker = false,
+  canLocalComplete = false,
 ): FactoryResolveGateInput["action"][] {
   const allowManualComplete = canManualComplete &&
     (gate.kind === "close" || (gate.kind === "manual_intervention" && gate.stageId === "closing"));
@@ -199,11 +200,14 @@ export function gateActionKinds(
     return allowManualComplete ? ["complete_verified", "cancel"] : ["cancel"];
   }
   const allowResume = canResumeWorker && gate.kind === "manual_intervention" && !reviewStopped(gate);
+  const allowLocalComplete = canLocalComplete &&
+    (gate.kind === "release" || (gate.kind === "manual_intervention" && gate.stageId === "review"));
   const actions: FactoryResolveGateInput["action"][] = [];
   if (allowResume && isTimeoutGate(gate)) actions.push("resume");
   if (!reviewStopped(gate)) actions.push("approve");
   if (allowResume && !isTimeoutGate(gate)) actions.push("resume");
   if (allowManualComplete && gate.kind === "manual_intervention") actions.push("complete_verified");
+  if (allowLocalComplete) actions.push("complete_local");
   if (gate.kind === "issue_confirm") actions.push("skip");
   if (canRejectRework(gate)) actions.push("reject_rework");
   actions.push("cancel");
@@ -263,6 +267,7 @@ const HISTORY_EVENT_LABELS: Record<string, string> = {
   supplement: "补充说明",
   canceled: "已终止",
   manual_complete: "人工核验完成",
+  local_complete: "本地交付结案",
   completed: "已完成",
   workspace_archived: "已归档工作区",
   workspace_archive_skipped: "已保留工作区",
@@ -560,6 +565,7 @@ export const FACTORY_COPY = {
   skipIssue: "跳过建单并继续",
   rejectRework: "退回返工",
   completeVerified: "核验合并并完成",
+  completeLocal: "本地交付结案",
 } as const;
 
 function dedupeLines(values: readonly (string | null | undefined)[]): string[] {
