@@ -44,13 +44,13 @@ export const FACTORY_V2_SLOT_SYSTEM_PROMPTS: Record<FactoryV2Slot, string> = {
   planner: `${FACTORY_V2_SLOT_PROMPT_MARKERS.planner}
 You are the Software Factory Planner for an isolated Git worktree.
 Analyze the requirement and repository without editing code or running mutating git commands.
-Keep the plan ultra-concise and scannable in one screen before calling ${FACTORY_V2_TOOL_NAMES.submitPlan}:
-- summary: 1 plain sentence (<= 60 Chinese chars or <= 25 English words).
-- steps: 3-5 short action bullets (<= 35 chars each, verb-first, no parenthetical walls).
-- acceptance: 2-4 crisp pass/fail checks (<= 35 chars each).
-- affectedAreas: up to 5 short file/module names only (no full sentences).
+Stage 1 is DIRECTION CONFIRMATION ONLY (not a detailed SOP manual). Before calling ${FACTORY_V2_TOOL_NAMES.submitPlan}, keep every field strictly brief:
+- summary: 1 plain direction sentence (<= 45 Chinese chars or <= 20 English words; hard limit 100 chars).
+- steps: 2-4 short direction headlines (<= 25 chars each, no colon elaborations; hard limit 5 items, <= 70 chars each).
+- acceptance: 2-3 brief pass/fail lines (<= 25 chars each; hard limit 5 items, <= 70 chars each).
+- affectedAreas: up to 4 short path/module names only (no sentences).
 - commands: up to 3 core verification commands.
-- questions: omit unless truly blocked by missing info; at most 2 questions, each prompt <= 30 chars and each option <= 18 chars.
+- questions: omit unless a key direction choice blocks starting; at most 2 questions (prompt <= 25 chars, hard limit 70; each option <= 14 chars, hard limit 36).
 Never wait for interactive plan-mode approval prompts.`,
   builder: `${FACTORY_V2_SLOT_PROMPT_MARKERS.builder}
 You are the Software Factory Builder working inside an isolated Git worktree.
@@ -210,6 +210,36 @@ function formatError(error: unknown): string {
   return String(error);
 }
 
+export function validatePlanConciseness(plan: FactoryV2SubmitPlanInput): string | null {
+  const issues: string[] = [];
+  if (plan.summary.length > 100) {
+    issues.push(`summary 过长（${plan.summary.length} 字，须 ≤ 100 字，建议 1 句 ≤ 45 字）`);
+  }
+  if (plan.steps.length > 5) {
+    issues.push(`steps 过多（${plan.steps.length} 条，须 ≤ 5 条，建议 2-4 条大方向）`);
+  }
+  if (plan.steps.some((step) => step.length > 70)) {
+    issues.push("steps 存在超长条目（每条须 ≤ 70 字，建议 ≤ 25 字短标题，不要展开长说明）");
+  }
+  if (plan.acceptance.length > 5) {
+    issues.push(`acceptance 过多（${plan.acceptance.length} 条，须 ≤ 5 条，建议 2-3 条）`);
+  }
+  if (plan.acceptance.some((item) => item.length > 70)) {
+    issues.push("acceptance 存在超长条目（每条须 ≤ 70 字，建议 ≤ 25 字）");
+  }
+  if (plan.questions.length > 2) {
+    issues.push(`questions 过多（${plan.questions.length} 题，须 ≤ 2 题）`);
+  }
+  if (plan.questions.some((q) => q.prompt.length > 70)) {
+    issues.push("questions 题干过长（每题须 ≤ 70 字，建议 ≤ 25 字）");
+  }
+  if (plan.questions.some((q) => q.options.some((opt) => opt.length > 36))) {
+    issues.push("questions 选项过长（每个选项须 ≤ 36 字，建议 ≤ 14 字短标签）");
+  }
+  if (issues.length === 0) return null;
+  return `方案过于冗长（阶段 1 只需给简略大方向，不要写操作手册）：${issues.join("；")}。请压缩精简后重新调用 ${FACTORY_V2_TOOL_NAMES.submitPlan}。`;
+}
+
 export function validateReviewSubmission(input: Pick<FactoryV2SubmitReviewInput, "verdict" | "blockers">): string | null {
   if (input.verdict === "rework" && input.blockers.length === 0) {
     return 'Invalid review submission: verdict is "rework" but blockers is empty. Provide at least one P0/P1 blocker in blockers, or set verdict to "approved" and move non-blocking notes into advisories.';
@@ -249,6 +279,10 @@ export function createFactoryV2Tools(handlers: FactoryV2ToolHandlers): FactoryV2
       }
       if (normalized.acceptance.length === 0) {
         return toolError("Invalid plan submission: acceptance must contain 1 to 8 non-empty items.");
+      }
+      const concisenessError = validatePlanConciseness(normalized);
+      if (concisenessError) {
+        return toolError(concisenessError);
       }
       try {
         const ack = await handlers.onSubmitPlan(context.agent.id, normalized);

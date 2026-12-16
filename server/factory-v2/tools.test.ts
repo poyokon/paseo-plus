@@ -294,6 +294,25 @@ describe("factory_submit_plan", () => {
     });
   });
 
+  test("rejects verbose essay-length plans so planner compresses to brief direction", async () => {
+    const { handlers, planCalls } = makeRecordingHandlers();
+    const { submitPlan } = createFactoryV2Tools(handlers);
+    const parsed = submitPlan.input.parse({
+      summary: "长".repeat(120),
+      steps: ["s1", "s2", "s3", "s4", "s5", "s6"],
+      acceptance: ["a1"],
+      questions: [
+        { id: "q1", prompt: "问".repeat(80), options: ["选".repeat(40)] },
+      ],
+    });
+    const result = await submitPlan.execute(parsed, makeToolContext("planner-1"));
+    assert.equal(result.isError, true);
+    assert.match(result.text ?? "", /过于冗长/);
+    assert.match(result.text ?? "", /summary/);
+    assert.match(result.text ?? "", /steps/);
+    assert.equal(planCalls.length, 0);
+  });
+
   test("returns error without calling handler when whitespace-only plan fields are submitted", async () => {
     const { handlers, planCalls } = makeRecordingHandlers();
     const { submitPlan } = createFactoryV2Tools(handlers);

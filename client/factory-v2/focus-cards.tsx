@@ -153,6 +153,15 @@ export function FactoryV2PhaseStepper({
   );
 }
 
+function compactPlanHeadline(text: string): string {
+  const trimmed = text.trim();
+  const colonIdx = trimmed.search(/：|:\s/);
+  if (colonIdx > 4 && colonIdx <= 36) {
+    return trimmed.slice(0, colonIdx);
+  }
+  return trimmed;
+}
+
 function PlanConfirmationCard({
   theme,
   run,
@@ -169,6 +178,7 @@ function PlanConfirmationCard({
   const toast = useToast();
   const plan = run.plan;
   const [answers, setAnswers] = useState<Record<string, string>>(() => ({ ...run.planAnswers }));
+  const [customInputs, setCustomInputs] = useState<Record<string, boolean>>({});
   const [note, setNote] = useState("");
   const [showNote, setShowNote] = useState(false);
   const [showDetails, setShowDetails] = useState(false);
@@ -271,37 +281,48 @@ function PlanConfirmationCard({
     );
   }
 
-  const hiddenStepCount = showDetails ? 0 : Math.max(0, plan.steps.length - 4);
-  const visibleSteps = showDetails ? plan.steps : plan.steps.slice(0, 4);
+  const hiddenStepCount = showDetails ? 0 : Math.max(0, plan.steps.length - 3);
+  const visibleSteps = showDetails ? plan.steps : plan.steps.slice(0, 3);
+  const hasTruncatedCopy =
+    plan.summary.length > 75 ||
+    plan.steps.some((step) => step.length > 42 || compactPlanHeadline(step) !== step.trim());
   const detailMetaParts: string[] = [];
-  if (hiddenStepCount > 0) detailMetaParts.push(`其余 ${hiddenStepCount} 步`);
+  if (hiddenStepCount > 0) detailMetaParts.push(`共 ${plan.steps.length} 步`);
   if (plan.acceptance.length > 0) detailMetaParts.push(`验收 ${plan.acceptance.length} 条`);
   if (plan.affectedAreas.length > 0) detailMetaParts.push(`区域 ${plan.affectedAreas.length} 个`);
   if (plan.commands.length > 0) detailMetaParts.push(`命令 ${plan.commands.length} 条`);
-  const hasCollapsibleDetails = detailMetaParts.length > 0;
+  const hasCollapsibleDetails = hasTruncatedCopy || detailMetaParts.length > 0;
 
   return (
     <Card theme={theme} tone="warning">
       <View style={{ ...row, justifyContent: "space-between" }}>
-        <Badge theme={theme} label="阶段 1 · 待你确认方案" icon="ClipboardCheck" tone="warning" />
+        <Badge theme={theme} label="阶段 1 · 确认方向" icon="ClipboardCheck" tone="warning" />
         <Text style={{ color: t.muted, fontSize: font.small }}>
-          确认后自动进入编码、宿主实跑验证与独立复核
+          拍板后自动编码、实跑验证并交叉复核
         </Text>
       </View>
 
-      <Text selectable style={{ color: t.foreground, fontSize: font.body, lineHeight: 22, fontWeight: "500" }}>
+      <Text
+        selectable
+        numberOfLines={showDetails ? undefined : 2}
+        style={{ color: t.foreground, fontSize: font.body, lineHeight: 21, fontWeight: "600" }}
+      >
         {plan.summary}
       </Text>
 
       <View style={{ gap: space.xs }}>
-        <Text style={{ color: t.muted, fontSize: font.small, fontWeight: "700" }}>实施步骤</Text>
+        <Text style={{ color: t.muted, fontSize: font.small, fontWeight: "700" }}>核心方向</Text>
         {visibleSteps.map((step, index) => (
           <View key={`${index}:${step}`} style={{ flexDirection: "row", alignItems: "flex-start", gap: space.sm }}>
-            <Text style={{ color: t.accent, fontSize: font.body, fontWeight: "700", minWidth: 20 }}>
+            <Text style={{ color: t.accent, fontSize: font.body, fontWeight: "700", minWidth: 18 }}>
               {index + 1}.
             </Text>
-            <Text selectable style={{ color: t.foreground, fontSize: font.body, lineHeight: 21, flex: 1 }}>
-              {step}
+            <Text
+              selectable
+              numberOfLines={showDetails ? undefined : 1}
+              style={{ color: t.foreground, fontSize: font.body, lineHeight: 20, flex: 1 }}
+            >
+              {showDetails ? step : compactPlanHeadline(step)}
             </Text>
           </View>
         ))}
@@ -326,7 +347,11 @@ function PlanConfirmationCard({
             })}
           >
             <Text style={{ color: t.muted, fontSize: font.small, fontWeight: "600", flex: 1 }}>
-              {showDetails ? "收起方案明细" : `查看方案明细（${detailMetaParts.join(" · ")}）`}
+              {showDetails
+                ? "收起详细方案"
+                : detailMetaParts.length > 0
+                  ? `展开详细方案（${detailMetaParts.join(" · ")}）`
+                  : "展开详细方案"}
             </Text>
             <Icon name={showDetails ? "ChevronUp" : "ChevronDown"} size={14} color={t.muted} />
           </Pressable>
@@ -390,20 +415,27 @@ function PlanConfirmationCard({
       {plan.questions.length > 0 ? (
         <View
           style={{
-            gap: space.md,
+            gap: space.sm,
             paddingTop: space.sm,
             borderTopWidth: stroke.thin,
             borderTopColor: t.border,
           }}
         >
           <Text style={{ color: t.foreground, fontSize: font.small, fontWeight: "700" }}>
-            需要澄清的问题（可选）
+            待定项（可选）
           </Text>
           {plan.questions.map((question) => {
             const currentAnswer = answers[question.id] ?? "";
+            const hasCustomAnswer =
+              currentAnswer.length > 0 && !question.options.includes(currentAnswer);
+            const showInput =
+              question.options.length === 0 || Boolean(customInputs[question.id]) || hasCustomAnswer;
             return (
               <View key={question.id} style={{ gap: space.xs }}>
-                <Text style={{ color: t.foreground, fontSize: font.body, lineHeight: 20 }}>
+                <Text
+                  numberOfLines={showDetails ? undefined : 2}
+                  style={{ color: t.foreground, fontSize: font.small, lineHeight: 19, fontWeight: "500" }}
+                >
                   {question.prompt}
                 </Text>
                 {question.options.length > 0 ? (
@@ -417,25 +449,39 @@ function PlanConfirmationCard({
                         label={option}
                         selected={currentAnswer === option}
                         disabled={disabled}
-                        onPress={() =>
+                        onPress={() => {
                           setAnswers((prev) => ({
                             ...prev,
                             [question.id]: prev[question.id] === option ? "" : option,
-                          }))
-                        }
+                          }));
+                          setCustomInputs((prev) => ({ ...prev, [question.id]: false }));
+                        }}
                       />
                     ))}
+                    <Button
+                      theme={theme}
+                      size="sm"
+                      variant="ghost"
+                      label={showInput ? "收起输入" : "自定义"}
+                      selected={showInput}
+                      disabled={disabled}
+                      onPress={() =>
+                        setCustomInputs((prev) => ({ ...prev, [question.id]: !prev[question.id] }))
+                      }
+                    />
                   </View>
                 ) : null}
-                <TextInput
-                  accessibilityLabel={question.prompt}
-                  value={currentAnswer}
-                  onChangeText={(value) => setAnswers((prev) => ({ ...prev, [question.id]: value }))}
-                  placeholder="可直接点选上方选项，或输入自定义答复"
-                  placeholderTextColor={t.muted}
-                  editable={!disabled}
-                  style={fieldStyle(theme)}
-                />
+                {showInput ? (
+                  <TextInput
+                    accessibilityLabel={question.prompt}
+                    value={currentAnswer}
+                    onChangeText={(value) => setAnswers((prev) => ({ ...prev, [question.id]: value }))}
+                    placeholder="输入你的补充答复"
+                    placeholderTextColor={t.muted}
+                    editable={!disabled}
+                    style={fieldStyle(theme)}
+                  />
+                ) : null}
               </View>
             );
           })}

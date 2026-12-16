@@ -176,7 +176,7 @@ function buildSlotPrompt(
       lines.push(`用户修改意见：\n${revisionFeedback}`);
     }
     lines.push(
-      `请只读调研仓库，不要修改代码，完成后必须调用工具 ${FACTORY_V2_TOOL_NAMES.submitPlan} 提交极简方案（让人 5 秒扫完即可拍板）：summary 限 1 句话（≤60 字）；steps 限 3-5 条短动作（每条 ≤35 字）；acceptance 限 2-4 条短标准（每条 ≤35 字）；affectedAreas 只写 ≤5 个短路径或模块名；commands 限 ≤3 条核心验证命令；如无关键缺口不要提问，确需澄清最多 2 题（题干 ≤30 字，选项 ≤18 字）。`,
+      `请只读调研仓库，不要修改代码，完成后必须调用工具 ${FACTORY_V2_TOOL_NAMES.submitPlan} 给出极简大方向（不要写详细操作手册，工具会拒绝超长方案）：summary 限 1 句话（≤45 字）；steps 限 2-4 条短标题（每条 ≤25 字，不写冒号后长展开）；acceptance 限 2-3 条短标准（≤25 字）；affectedAreas ≤4 个短模块名；commands ≤3 条核心命令；仅在缺关键方向决策时提 ≤2 题（题干 ≤25 字，选项 ≤14 字）。`,
     );
     return lines.join("\n\n");
   }
