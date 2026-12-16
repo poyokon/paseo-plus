@@ -285,12 +285,23 @@ export class FactoryPreviewClient {
       const target = parsed.target === "auto"
         ? (preferredMode === "remote-docker" && hasComposeFile ? "remote-docker" : "local")
         : parsed.target;
+      const mergedConfig = !parsed.preview && (hasComposeYml || hasDockerCompose)
+        ? FactoryProjectConfigSchema.parse({
+            ...parsed,
+            preview: { mode: "compose", composeFile: defaultCompose },
+          })
+        : parsed;
       return {
         source: "config",
         target,
-        hasPreviewServer: Boolean(parsed.preview?.devCommand || parsed.preview?.mode === "compose" || parsed.preview?.appBundlePath || (target === "remote-docker" && hasComposeFile)),
+        hasPreviewServer: Boolean(
+          mergedConfig.preview?.devCommand ||
+          mergedConfig.preview?.mode === "compose" ||
+          mergedConfig.preview?.appBundlePath ||
+          (target === "remote-docker" && hasComposeFile),
+        ),
         hasComposeFile,
-        config: parsed,
+        config: mergedConfig,
       };
     }
     const hasComposeFile = hasComposeYml || hasDockerCompose;
@@ -593,7 +604,22 @@ export class FactoryPreviewClient {
       );
     }
     if (resolved.target === "remote-docker" && (releaseCfg?.promoteImage || releaseCfg?.webhookUrl)) {
-      return this.remoteDocker.promote(settings, run, targetSha, resolved, this.fetchImpl);
+      const bundle = releaseCfg.promoteImage
+        ? await collectCommitBundle(
+            run.cwd,
+            targetSha ?? "HEAD",
+            resolved.config.preview?.syncExclude ?? [],
+            this.execImpl,
+          )
+        : undefined;
+      return this.remoteDocker.promote(
+        settings,
+        run,
+        targetSha,
+        resolved,
+        this.fetchImpl,
+        bundle ? { files: bundle.files, archiveBytes: bundle.archiveBytes } : undefined,
+      );
     }
     if (releaseCfg?.webhookUrl?.trim()) {
       const started = Date.now();
@@ -620,7 +646,7 @@ export class FactoryPreviewClient {
   }
 
   async checkReleaseStatus(
-    run: Pick<FactoryRun, "cwd" | "envTarget">,
+    run: Pick<FactoryRun, "cwd" | "envTarget"> & { releaseStatus?: FactoryReleaseStatus | null },
     targetSha: string | null,
     plan?: ResolvedPreviewPlan,
     preferredMode: FactoryPreviewMode = "local",
@@ -628,15 +654,32 @@ export class FactoryPreviewClient {
     const started = Date.now();
     const resolved = plan ?? await this.resolvePlan(run, preferredMode);
     const releaseCfg = resolved.config.release;
+    const prev = run.releaseStatus ?? null;
+    const effectiveTarget = targetSha ?? prev?.targetSha ?? null;
+    const preservePending = prev && prev.pendingReleaseId && (!effectiveTarget || prev.targetSha === effectiveTarget)
+      ? {
+          pendingReleaseId: prev.pendingReleaseId,
+          releaseHost: prev.releaseHost,
+          releaseBaseDir: prev.releaseBaseDir,
+          releaseProjectSlug: prev.releaseProjectSlug,
+        }
+      : {
+          pendingReleaseId: null,
+          releaseHost: null,
+          releaseBaseDir: null,
+          releaseProjectSlug: null,
+        };
     if (!releaseCfg?.healthUrl) {
       return FactoryReleaseStatusSchema.parse({
-        kind: releaseCfg?.kind ?? "demo-url",
-        url: releaseCfg?.url ?? null,
-        status: "unknown",
-        deployedSha: null,
-        targetSha,
+        kind: releaseCfg?.kind ?? prev?.kind ?? "demo-url",
+        url: releaseCfg?.url ?? prev?.url ?? null,
+        status: prev?.status ?? "unknown",
+        deployedSha: prev?.deployedSha ?? null,
+        targetSha: effectiveTarget,
+        versionLabel: prev?.versionLabel ?? null,
+        ...preservePending,
         checkedAt: this.now(),
-        lastError: null,
+        lastError: prev?.lastError ?? null,
       });
     }
     try {
@@ -645,14 +688,21 @@ export class FactoryPreviewClient {
         timeoutMs: 10_000,
       });
       const deployedSha = readNestedField(payload, releaseCfg.shaField);
-      const matched = Boolean(targetSha && deployedSha && (deployedSha === targetSha || targetSha.startsWith(deployedSha)));
+      const matched = Boolean(effectiveTarget && deployedSha && (deployedSha === effectiveTarget || effectiveTarget.startsWith(deployedSha)));
+      const nowLive = !effectiveTarget || matched;
+      if (nowLive && prev?.pendingReleaseId && preservePending.pendingReleaseId) {
+        await this.remoteDocker.activatePendingRelease(prev);
+      }
       return FactoryReleaseStatusSchema.parse({
         kind: releaseCfg.kind,
-        url: releaseCfg.url ?? null,
-        status: !targetSha || matched ? "live" : "promoting",
+        url: releaseCfg.url ?? prev?.url ?? null,
+        status: nowLive ? "live" : "promoting",
         deployedSha,
-        targetSha,
+        targetSha: effectiveTarget,
         versionLabel: deployedSha ? deployedSha.slice(0, 7) : null,
+        ...(nowLive
+          ? { pendingReleaseId: null, releaseHost: null, releaseBaseDir: null, releaseProjectSlug: null }
+          : preservePending),
         durationMs: safeDuration(started),
         checkedAt: this.now(),
         lastError: null,
@@ -660,10 +710,11 @@ export class FactoryPreviewClient {
     } catch (error) {
       return FactoryReleaseStatusSchema.parse({
         kind: releaseCfg.kind,
-        url: releaseCfg.url ?? null,
+        url: releaseCfg.url ?? prev?.url ?? null,
         status: "failed",
         deployedSha: null,
-        targetSha,
+        targetSha: effectiveTarget,
+        ...preservePending,
         durationMs: safeDuration(started),
         checkedAt: this.now(),
         lastError: error instanceof Error ? error.message : String(error),

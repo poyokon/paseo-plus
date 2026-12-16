@@ -433,19 +433,19 @@ export class RemoteDockerRuntime {
       expiresAt: new Date(Date.now() + settings.previewTtlMinutes * 60_000).toISOString(),
       lastError: null,
     });
-    if (needsRebuild) {
-      await this.execImpl(
-        "ssh",
-        sshArgs(
-          target,
-          `cd '${remoteDir}' && DOCKER_BUILDKIT=1 COMPOSE_DOCKER_CLI_BUILD=1 docker compose -p '${project}' -f '${composeFile}' -f compose.paseo.override.yml up -d --build --remove-orphans`,
-        ),
-        { timeout: 180_000 },
-      );
-    }
-
     let previewUrl: string | null = null;
     try {
+      if (needsRebuild) {
+        await this.execImpl(
+          "ssh",
+          sshArgs(
+            target,
+            `cd '${remoteDir}' && DOCKER_BUILDKIT=1 COMPOSE_DOCKER_CLI_BUILD=1 docker compose -p '${project}' -f '${composeFile}' -f compose.paseo.override.yml up -d --build --remove-orphans`,
+          ),
+          { timeout: 180_000 },
+        );
+      }
+
       const domain = settings.remotePreviewDomain.trim().replace(/^\.+|\.+$/g, "");
       if (domain) {
         previewUrl = `http://${slug}.${domain}`;
@@ -694,14 +694,7 @@ export class RemoteDockerRuntime {
     }
 
     if (status === "live") {
-      await this.execImpl(
-        "ssh",
-        sshArgs(
-          target,
-          `ln -sfn ${releaseDirExpr} ${currentLinkExpr} && active=$(readlink -f ${currentLinkExpr} 2>/dev/null || true) && keep=0 && for d in $(ls -1dt ${releasesParentExpr}/* 2>/dev/null); do real=$(readlink -f "$d" 2>/dev/null || printf '%s' "$d"); if [ "$real" = "$active" ]; then continue; fi; keep=$((keep + 1)); if [ "$keep" -gt 3 ]; then rm -rf "$d"; fi; done`,
-        ),
-        { timeout: 20_000 },
-      );
+      await this.activateReleaseDir(target, rootDirExpr, releaseId);
     }
 
     const shortSha = deployedSha ? deployedSha.slice(0, 7) : targetSha ? targetSha.slice(0, 7) : null;
@@ -712,10 +705,47 @@ export class RemoteDockerRuntime {
       deployedSha,
       targetSha,
       versionLabel: shortSha,
+      pendingReleaseId: status === "promoting" ? releaseId : null,
+      releaseHost: status === "promoting" ? target.sshUri : null,
+      releaseBaseDir: status === "promoting" ? (settings.releaseBaseDir.trim() || "~/paseo-factory-releases") : null,
+      releaseProjectSlug: status === "promoting" ? slug : null,
       durationMs: Math.max(0, Date.now() - started),
       checkedAt: this.now(),
       lastError: null,
     });
+  }
+
+  private async activateReleaseDir(
+    target: RemoteDockerTarget,
+    rootDirExpr: string,
+    releaseId: string,
+  ): Promise<void> {
+    const safeId = sanitizeSlug(releaseId);
+    const releaseDirExpr = rootDirExpr.startsWith('"')
+      ? `${rootDirExpr.slice(0, -1)}/releases/${safeId}"`
+      : `${rootDirExpr.slice(0, -1)}/releases/${safeId}'`;
+    const currentLinkExpr = rootDirExpr.startsWith('"')
+      ? `${rootDirExpr.slice(0, -1)}/current"`
+      : `${rootDirExpr.slice(0, -1)}/current'`;
+    const releasesParentExpr = rootDirExpr.startsWith('"')
+      ? `${rootDirExpr.slice(0, -1)}/releases"`
+      : `${rootDirExpr.slice(0, -1)}/releases'`;
+    await this.execImpl(
+      "ssh",
+      sshArgs(
+        target,
+        `ln -sfn ${releaseDirExpr} ${currentLinkExpr} && active=$(readlink -f ${currentLinkExpr} 2>/dev/null || true) && keep=0 && for d in $(ls -1dt ${releasesParentExpr}/* 2>/dev/null); do real=$(readlink -f "$d" 2>/dev/null || printf '%s' "$d"); if [ "$real" = "$active" ]; then continue; fi; keep=$((keep + 1)); if [ "$keep" -gt 3 ]; then rm -rf "$d"; fi; done`,
+      ),
+      { timeout: 20_000 },
+    );
+  }
+
+  async activatePendingRelease(release: FactoryReleaseStatus): Promise<void> {
+    if (!release.pendingReleaseId || !release.releaseHost || !release.releaseProjectSlug) return;
+    const target = parseRemoteDockerTarget(release.releaseHost);
+    const slug = sanitizeSlug(release.releaseProjectSlug);
+    const rootDirExpr = resolveRemoteDirExpr(release.releaseBaseDir || "~/paseo-factory-releases", "~/paseo-factory-releases", slug);
+    await this.activateReleaseDir(target, rootDirExpr, release.pendingReleaseId);
   }
 
   async promote(
@@ -724,22 +754,25 @@ export class RemoteDockerRuntime {
     targetSha: string | null,
     plan: ResolvedPreviewPlan,
     fetchImpl: RemoteFetchFn,
+    bundle?: { files: readonly string[]; archiveBytes: Buffer },
   ): Promise<FactoryReleaseStatus> {
     const started = Date.now();
     const releaseCfg = plan.config.release;
     const target = parseRemoteDockerTarget(run.previewEnv?.remoteHost || settings.remoteDockerHost);
-    const slug = sanitizeSlug(run.previewEnv?.leaseId ?? run.id);
-    const remoteDir = this.remoteRunDir(run.previewEnv?.remoteBaseDir || settings.remoteBaseDir, slug);
     const shortSha = targetSha ? targetSha.slice(0, 12) : "latest";
     if (releaseCfg?.promoteImage && releaseCfg.registryHost && releaseCfg.imageName) {
+      if (!bundle) {
+        throw new Error("缺少已核实提交的构建快照，拒绝从工作区直接推送镜像");
+      }
       const registry = releaseCfg.registryHost.replace(/^https?:\/\/|\/+$/g, "");
       const imageBase = releaseCfg.imageName.replace(/^\/+|\/+$/g, "");
       assertSafeImageRef(registry, imageBase, shortSha);
       const tagged = `${registry}/${imageBase}:${shortSha}`;
       const latestTag = `${registry}/${imageBase}:latest`;
       await this.execImpl("ssh", sshArgs(target,
-        `cd '${remoteDir}' && DOCKER_BUILDKIT=1 docker build -t '${tagged}' -t '${latestTag}' . && docker push '${tagged}' && docker push '${latestTag}'`), {
+        `tmp=$(mktemp -d) && trap 'rm -rf "$tmp"' EXIT && tar -xzf - -C "$tmp" && cd "$tmp" && DOCKER_BUILDKIT=1 docker build -t '${tagged}' -t '${latestTag}' . && docker push '${tagged}' && docker push '${latestTag}'`), {
         timeout: 180_000,
+        input: bundle.archiveBytes,
       });
     }
     if (releaseCfg?.webhookUrl?.trim()) {

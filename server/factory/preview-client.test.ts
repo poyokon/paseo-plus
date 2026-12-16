@@ -958,6 +958,294 @@ test("re-review regressions: R3, R6, R7, R8, R10, R15, R16, R17, R18", async () 
   }
 });
 
+test("final re-review regressions: R3 refresh/promote, R17 resync, R18 up failure, R19 compose.yml, R20 first-sync release, R21 delayed health activation", async () => {
+  const root = await mkdtemp(join(tmpdir(), "paseo-final-reg-"));
+  const repo = join(root, "app");
+  const reportsRoot = join(root, "reports");
+  await mkdir(repo);
+  await execFileAsync("git", ["init"], { cwd: repo });
+  await writeFile(join(repo, "compose.yml"), "services:\n  web:\n    image: node:22-alpine\n");
+  await writeFile(join(repo, ".paseo-factory.json"), JSON.stringify({
+    version: 1,
+    release: {
+      hostPort: 9191,
+      healthUrl: "http://203.0.113.50:9191/api/version",
+    },
+  }));
+  await execFileAsync("git", ["add", "compose.yml", ".paseo-factory.json"], { cwd: repo });
+  await execFileAsync("git", ["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "pr-head"], { cwd: repo });
+  const prHeadSha = (await execFileAsync("git", ["rev-parse", "HEAD"], { cwd: repo })).stdout.trim();
+  await writeFile(join(repo, "main-only.txt"), "from-main\n");
+  await execFileAsync("git", ["add", "main-only.txt"], { cwd: repo });
+  await execFileAsync("git", ["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "main-merge"], { cwd: repo });
+  const mergedMainSha = (await execFileAsync("git", ["rev-parse", "HEAD"], { cwd: repo })).stdout.trim();
+
+  const sshCmds: string[] = [];
+  let healthSha = prHeadSha;
+  let failUp = false;
+  const client = new FactoryPreviewClient({
+    reportsRoot,
+    now: () => "2026-12-16T16:50:00.000Z",
+    fetch: async (url) => {
+      if (url.includes("/api/version")) {
+        return { ok: true, status: 200, text: async () => JSON.stringify({ commitSha: healthSha }) };
+      }
+      if (url.includes("/lume/vms")) {
+        return { ok: true, status: 200, text: async () => JSON.stringify({ vncUrl: "vnc://127.0.0.1:5901" }) };
+      }
+      return { ok: true, status: 200, text: async () => "ok" };
+    },
+    execFile: async (file, args, options) => {
+      if (file === "git" || file === "tar") return execFileAsync(file, [...args], { cwd: options?.cwd });
+      const cmd = args.at(-1) ?? "";
+      sshCmds.push(cmd);
+      if (file === "ssh" && args[0] === "-G") return { stdout: "hostname 203.0.113.50\n", stderr: "" };
+      if (file === "ssh" && cmd.includes("up -d --build") && failUp) throw new Error("partial compose startup failure");
+      if (file === "ssh" && cmd.includes(" port ")) return { stdout: "0.0.0.0:9191\n", stderr: "" };
+      return { stdout: "ok\n", stderr: "" };
+    },
+  });
+
+  const settings = FactorySettingsSchema.parse({
+    previewEnabled: true,
+    previewRuntimeMode: "remote-docker",
+    remoteDockerHost: "ssh://dev@preview-a",
+    releaseDockerHost: "ssh://dev@demo-a",
+    releaseAutoPromote: true,
+  });
+  const baseRun = createFactoryRun({
+    id: "fin-1",
+    workspaceId: "ws-1",
+    workspaceName: "app",
+    projectName: "app",
+    cwd: repo,
+    requirement: "final reg",
+  }, "2026-12-16T16:40:00.000Z");
+
+  try {
+    const commitPlan = await client.resolveCommitPlan(repo, mergedMainSha, "remote-docker");
+    assert.equal(commitPlan.config.preview?.composeFile, "compose.yml");
+
+    sshCmds.length = 0;
+    const promoting = await client.promoteRelease(settings, baseRun, mergedMainSha, commitPlan);
+    assert.equal(promoting.status, "promoting");
+    assert.ok(promoting.pendingReleaseId);
+    assert.ok(sshCmds.some(c => c.includes("-f 'compose.yml'")));
+    assert.ok(!sshCmds.some(c => c.includes("ln -sfn") && c.includes("/current")));
+
+    healthSha = mergedMainSha;
+    sshCmds.length = 0;
+    const activated = await client.checkReleaseStatus(
+      { ...baseRun, releaseStatus: promoting },
+      mergedMainSha,
+      commitPlan,
+      "remote-docker",
+    );
+    assert.equal(activated.status, "live");
+    assert.equal(activated.pendingReleaseId, null);
+    assert.ok(sshCmds.some(c => c.includes("ln -sfn") && c.includes("/current")));
+
+    sshCmds.length = 0;
+    const imagePlan = {
+      ...commitPlan,
+      config: {
+        ...commitPlan.config,
+        release: {
+          ...commitPlan.config.release!,
+          promoteImage: true,
+          registryHost: "registry.example.com",
+          imageName: "team/app",
+        },
+      },
+    };
+    const imgSettings = FactorySettingsSchema.parse({ ...settings, releaseDockerHost: "" });
+    await client.promoteRelease(imgSettings, baseRun, mergedMainSha, imagePlan);
+    assert.ok(sshCmds.some(c => c.includes("mktemp -d") && c.includes(`registry.example.com/team/app:${mergedMainSha.slice(0, 12)}`)));
+
+    sshCmds.length = 0;
+    failUp = true;
+    await assert.rejects(() => client.syncPreview(settings, baseRun), /partial compose startup failure/);
+    assert.ok(sshCmds.some(c => c.includes("down -v")), "up failure must trigger rollback cleanup");
+    failUp = false;
+
+    const mergedRun = {
+      ...baseRun,
+      id: "fin-merged",
+      status: "completed" as const,
+      currentStageId: "completed" as const,
+      prUrl: "https://github.com/example/app/pull/8",
+      reviewUrl: "https://github.com/example/app/pull/8#pullrequestreview-10",
+      releaseStatus: activated,
+      stages: baseRun.stages.map(s => {
+        if (s.id === "review") {
+          return {
+            ...s,
+            status: "passed" as const,
+            artifacts: {
+              ...s.artifacts,
+              commitSha: prHeadSha,
+              prUrl: "https://github.com/example/app/pull/8",
+              reviewUrl: "https://github.com/example/app/pull/8#pullrequestreview-10",
+            },
+          };
+        }
+        if (s.id === "close_gate" || s.id === "closing") return { ...s, status: "passed" as const };
+        return s;
+      }),
+    };
+    const storeFile = join(root, "fin-runs.json");
+    await new FactoryStore(storeFile).save([mergedRun]);
+    const orch = new FactoryOrchestrator({
+      store: new FactoryStore(storeFile),
+      notifications: { send: async () => ({ status: "sent" }) } as unknown as PluginNotifications,
+      previewClient: client,
+      execCommand: async (command, args, cwd) => {
+        if (command === "gh") {
+          return {
+            stdout: JSON.stringify({
+              state: "MERGED",
+              baseRefName: "main",
+              headRefOid: prHeadSha,
+              mergeCommit: { oid: mergedMainSha },
+            }),
+            stderr: "",
+          };
+        }
+        return execFileAsync(command, [...args], { cwd });
+      },
+      settings: async () => settings,
+    });
+    try {
+      const refreshed = await orch.previewAction({ runId: "fin-merged", action: "refresh_release" });
+      assert.equal(refreshed.releaseStatus?.status, "live");
+      assert.equal(refreshed.releaseStatus?.targetSha, mergedMainSha);
+
+      const repromoted = await orch.previewAction({ runId: "fin-merged", action: "promote_demo" });
+      assert.equal(repromoted.releaseStatus?.status, "live");
+      assert.equal(repromoted.releaseStatus?.targetSha, mergedMainSha);
+    } finally {
+      await orch.close();
+    }
+
+    let firstSyncHold: (() => void) | null = null;
+    const releasedLeases: string[] = [];
+    const r17r20Client = {
+      resolvePlan: async () => commitPlan,
+      syncPreview: async (_s: unknown, r: { id: string }) => {
+        if (r.id === "fin-r20") {
+          await new Promise<void>(resolveHold => { firstSyncHold = resolveHold; });
+        }
+        return {
+          target: "remote-docker" as const,
+          kind: "url" as const,
+          status: "ready" as const,
+          leaseId: r.id,
+          previewUrl: "http://203.0.113.50:32777",
+          localLaunchTarget: null,
+          cleanVmId: null,
+          cleanVncUrl: null,
+          hotReload: true,
+          remoteHost: "ssh://dev@preview-a",
+          remoteBaseDir: "/var/tmp/paseo-factory-runs",
+          composeFile: "compose.yml",
+          durationMs: 5,
+          syncedAt: "2026-12-16T16:50:00.000Z",
+          expiresAt: new Date(Date.now() + 600_000).toISOString(),
+          lastError: null,
+        };
+      },
+      runLumeCleanVerify: async (_s: unknown, r: { previewEnv: { leaseId: string | null } | null }) => ({
+        previewEnv: {
+          target: "remote-docker" as const,
+          kind: "url" as const,
+          status: "ready" as const,
+          leaseId: r.previewEnv?.leaseId ?? "fin-r17",
+          previewUrl: "http://203.0.113.50:32777",
+          localLaunchTarget: null,
+          cleanVmId: "paseo-verify-fin",
+          cleanVncUrl: "vnc://127.0.0.1:5901",
+          hotReload: true,
+          remoteHost: "ssh://dev@preview-a",
+          remoteBaseDir: "/var/tmp/paseo-factory-runs",
+          composeFile: "compose.yml",
+          durationMs: 5,
+          syncedAt: "2026-12-16T16:50:00.000Z",
+          expiresAt: new Date(Date.now() + 600_000).toISOString(),
+          lastError: null,
+        },
+        testReport: { status: "running" as const, tier: "clean-vm" as const, passed: 0, failed: 0, skipped: 0, durationMs: 5, summary: "started", failedCases: [], consoleErrors: 0, http5xxCount: 0, reportUrl: null, videoUrl: null, updatedAt: "2026-12-16T16:50:00.000Z" },
+      }),
+      releaseLease: async (_s: unknown, r: { previewEnv: { leaseId: string | null; cleanVmId: string | null } | null }) => {
+        if (!r.previewEnv) return null;
+        releasedLeases.push(`${r.previewEnv.leaseId}:${r.previewEnv.cleanVmId ?? "none"}`);
+        return { ...r.previewEnv, target: "remote-docker" as const, kind: "url" as const, status: "released" as const, previewUrl: null, localLaunchTarget: null, cleanVmId: null, cleanVncUrl: null, hotReload: true, remoteHost: null, remoteBaseDir: null, composeFile: null, durationMs: 1, syncedAt: null, expiresAt: null, lastError: null };
+      },
+      getStatus: async () => ({ previewEnv: null, logsTail: "" }),
+      runVerify: async () => ({ status: "passed" as const, tier: "fast" as const, passed: 1, failed: 0, skipped: 0, durationMs: 1, summary: "", failedCases: [], consoleErrors: 0, http5xxCount: 0, reportUrl: null, videoUrl: null, updatedAt: "2026-12-16T16:50:00.000Z" }),
+      openLocalPreview: async () => undefined,
+      extendLease: async () => { throw new Error("unused"); },
+      promoteRelease: async () => activated,
+      checkReleaseStatus: async () => activated,
+      probeEnvironment: async () => ({ ok: true, summary: "ok", details: [] }),
+      close: async () => undefined,
+    };
+
+    const r17Store = join(root, "r17-runs.json");
+    const r17Orch = new FactoryOrchestrator({
+      store: new FactoryStore(r17Store),
+      notifications: { send: async () => ({ status: "sent" }) } as unknown as PluginNotifications,
+      previewClient: r17r20Client as unknown as InstanceType<typeof FactoryPreviewClient>,
+      settings: async () => settings,
+    });
+    try {
+      await r17Orch.reapExpiredPreviews();
+      const r17Run = {
+        ...baseRun,
+        id: "fin-r17",
+        status: "running" as const,
+        currentStageId: "test" as const,
+        activeAgentId: "agent-r17",
+        stages: baseRun.stages.map(s => s.id === "test" ? { ...s, status: "running" as const } : s.id === "intake" ? { ...s, status: "passed" as const } : s),
+      };
+      const r20Run = {
+        ...baseRun,
+        id: "fin-r20",
+        status: "running" as const,
+        currentStageId: "test" as const,
+        activeAgentId: "agent-r20",
+        previewEnv: null,
+        stages: baseRun.stages.map(s => s.id === "test" ? { ...s, status: "running" as const } : s.id === "intake" ? { ...s, status: "passed" as const } : s),
+      };
+      const runsMap = (r17Orch as unknown as { runs: Map<string, typeof r17Run> }).runs;
+      runsMap.set("fin-r17", r17Run);
+      runsMap.set("fin-r20", r20Run);
+
+      await r17Orch.previewAction({ runId: "fin-r17", action: "sync" });
+      await r17Orch.previewAction({ runId: "fin-r17", action: "clean_verify" });
+      const resynced = await r17Orch.previewAction({ runId: "fin-r17", action: "sync" });
+      assert.equal(resynced.previewEnv?.cleanVmId, "paseo-verify-fin");
+      await r17Orch.previewAction({ runId: "fin-r17", action: "release" });
+      assert.ok(releasedLeases.includes("fin-r17:paseo-verify-fin"));
+
+      const workerSync = r17Orch.runWorkerPreviewTool("agent-r20", "sync");
+      const waitT = Date.now();
+      while (!firstSyncHold && Date.now() - waitT < 5_000) await new Promise(r => setTimeout(r, 10));
+      assert.ok(firstSyncHold);
+      const releaseQueued = r17Orch.previewAction({ runId: "fin-r20", action: "release" });
+      (firstSyncHold as () => void)();
+      await assert.rejects(() => workerSync, /预览租约已变更/);
+      const r20After = await releaseQueued;
+      assert.equal(r20After.previewEnv?.status, "released");
+      assert.ok(releasedLeases.includes("fin-r20:none"));
+    } finally {
+      await r17Orch.close();
+    }
+  } finally {
+    await client.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("collectWorkspaceBundle excludes node_modules and Lume clean verify calls REST API", async () => {
   const repo = await mkdtemp(join(tmpdir(), "paseo-preview-bundle-"));
   const lumeCalls: string[] = [];
@@ -1066,6 +1354,10 @@ test("FactoryStore remains backward compatible with legacy runs and local-checks
       deployedSha: "abcdef1234567890",
       targetSha: "abcdef1234567890",
       versionLabel: "abcdef1",
+      pendingReleaseId: null,
+      releaseHost: null,
+      releaseBaseDir: null,
+      releaseProjectSlug: null,
       durationMs: 6100,
       checkedAt: "2026-12-16T12:07:00.000Z",
       lastError: null,
