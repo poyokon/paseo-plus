@@ -555,7 +555,7 @@ test("automatic 1-time reminder recovers when agent skips tool on turn 1, and fa
   });
 
   const run1 = await runner.startRun(
-    { projectId: "proj-1", title: "Recoverable", requirement: "Test reminder recovery" },
+    { projectId: "proj-1", title: "Recoverable", requirement: "Test reminder recovery", skipPlanConfirm: false },
     paseo,
   );
   await runner.waitForIdle(run1.id);
@@ -571,7 +571,7 @@ test("automatic 1-time reminder recovers when agent skips tool on turn 1, and fa
   sentPrompts.length = 0;
   mode = "ignore-reminder";
   const run2 = await runner.startRun(
-    { projectId: "proj-2", title: "Still ignores tool", requirement: "Test failure after 1 reminder" },
+    { projectId: "proj-2", title: "Still ignores tool", requirement: "Test failure after 1 reminder", skipPlanConfirm: false },
     paseo,
   );
   await runner.waitForIdle(run2.id);
@@ -1010,7 +1010,7 @@ test("pause followed immediately by resume while agent turn is still blocked doe
   });
 
   const started = await runner.startRun(
-    { projectId: "proj-1", requirement: "Pause and immediate resume race" },
+    { projectId: "proj-1", requirement: "Pause and immediate resume race", skipPlanConfirm: false },
     paseo,
   );
   await turn1Started;
@@ -1155,7 +1155,7 @@ test("revisePlan loops back to planner with user feedback and real createFactory
   });
 
   const started = await runner.startRun(
-    { projectId: "proj-1", requirement: "Export CSV" },
+    { projectId: "proj-1", requirement: "Export CSV", skipPlanConfirm: false },
     paseo,
   );
   await runner.waitForIdle(started.id);
@@ -1285,7 +1285,7 @@ test("status=permission from waitForFinish waits cleanly without failing, and re
   });
 
   const started = await runner.startRun(
-    { projectId: "proj-1", requirement: "Handle permission and retry cleanly" },
+    { projectId: "proj-1", requirement: "Handle permission and retry cleanly", skipPlanConfirm: false },
     fakePaseo,
   );
   await runner.waitForIdle(started.id);
@@ -1347,7 +1347,7 @@ test("switching slot profile in settings spawns a fresh agent session on next di
   });
 
   const started = await runner.startRun(
-    { projectId: "proj-1", requirement: "Model switch test" },
+    { projectId: "proj-1", requirement: "Model switch test", skipPlanConfirm: false },
     paseo,
   );
   await runner.waitForIdle(started.id);
@@ -2003,4 +2003,99 @@ test("blocked review refuses merge-local unless allowBlockedAccept=true, and dis
     paseo,
   );
   assert.deepEqual(discardedWorkspaces, ["ws-proj-2"], "isolated Stage 2 worktree should be cleaned on discard");
+});
+
+test("default startRun skips static plan card when questions are empty, pauses when questions exist, and populates diffStats", async (t) => {
+  const dir = await makeTempDir(t);
+  const store = new FactoryV2Store(join(dir, "v2.json"), join(dir, "v1.json"));
+  const hostChecks = createFakeHostChecks({
+    collectWorktreeDiff: async ({ baseSha }) => ({
+      branch: "factory/direct-1",
+      baseSha: baseSha ?? null,
+      stat: " 2 files changed, 84 insertions(+), 12 deletions(-)",
+      files: [
+        { path: "client/factory-v2/screen.tsx", status: "M", insertions: 50, deletions: 12 },
+        { path: "client/factory-v2/artifact-bench.tsx", status: "A", insertions: 34, deletions: 0 },
+      ],
+      patch: "+export const ok = true;\n",
+      truncated: false,
+    }),
+  });
+
+  let runner!: InstanceType<typeof FactoryV2Runner>;
+  let askQuestion = false;
+
+  const { paseo } = createFakePaseo(
+    () => runner.getToolHandlers(),
+    async ({ agentId, slot, handlers }) => {
+      if (slot === "planner") {
+        await handlers.onSubmitPlan(agentId, {
+          summary: "Direct execution plan",
+          steps: ["Implement Kanban and Artifact Bench"],
+          acceptance: ["Checks pass"],
+          commands: ["npm test"],
+          affectedAreas: ["client/factory-v2/screen.tsx"],
+          questions: askQuestion
+            ? [{ id: "q1", prompt: "是否迁移现有数据库？", options: ["保留现有库", "迁到新库"], recommended: "保留现有库" }]
+            : [],
+        });
+      } else if (slot === "builder") {
+        await handlers.onRunChecks(agentId, { command: "npm test", withPreview: false });
+        await handlers.onSubmitBuild(agentId, {
+          summary: "Built Kanban and Artifact Bench",
+          changedFiles: ["client/factory-v2/screen.tsx", "client/factory-v2/artifact-bench.tsx"],
+          commitSha: "c".repeat(40),
+        });
+      } else if (slot === "reviewer") {
+        await handlers.onSubmitReview(agentId, {
+          verdict: "approved",
+          summary: "Looks solid",
+          blockers: [],
+          advisories: [],
+          unverified: [],
+          commitSha: "c".repeat(40),
+        });
+      }
+    },
+  );
+
+  runner = new FactoryV2Runner({
+    settings: async () => DEFAULT_FACTORY_V2_SETTINGS,
+    store,
+    hostChecks: hostChecks.manager,
+    prepareInvestigation: makeFakePrepareInvestigation(dir),
+    prepareWorktree: makeFakePrepareWorktree(dir),
+    now: makeClock(),
+  });
+  t.after(async () => {
+    await runner.close();
+  });
+
+  const direct = await runner.startRun(
+    { projectId: "proj-1", requirement: "Build zero-paragraph bench" },
+    paseo,
+  );
+  assert.equal(direct.skipPlanConfirm, true, "default startRun should skip Stage 1 static plan confirmation");
+  await runner.waitForIdle(direct.id);
+
+  const ready = await runner.getRun(direct.id);
+  assert.ok(ready);
+  assert.equal(ready.phase, "review");
+  assert.equal(ready.status, "ready");
+  assert.equal(ready.diffStats?.fileCount, 2);
+  assert.equal(ready.diffStats?.insertions, 84);
+  assert.equal(ready.diffStats?.deletions, 12);
+  assert.equal(ready.diffStats?.files.length, 2);
+
+  askQuestion = true;
+  const withQuestion = await runner.startRun(
+    { projectId: "proj-2", requirement: "Ambiguous migration task" },
+    paseo,
+  );
+  await runner.waitForIdle(withQuestion.id);
+
+  const paused = await runner.getRun(withQuestion.id);
+  assert.ok(paused);
+  assert.equal(paused.phase, "prepare");
+  assert.equal(paused.status, "needs_input", "planner questions must still pause for user input even when skipPlanConfirm=true");
 });

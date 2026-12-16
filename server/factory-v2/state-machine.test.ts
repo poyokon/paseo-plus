@@ -45,6 +45,7 @@ const {
   pauseRun,
   recordBuild,
   recordCheckRun,
+  recordDiffStats,
   recordPlan,
   recordPreview,
   recordProgress,
@@ -310,7 +311,11 @@ test("double confirmation enforcement: Stage 1 needs_input unless skipPlanConfir
   assert.equal(replanned.plan?.summary, "Streaming CSV exporter");
 
   const skipRun = makeRun({ skipPlanConfirm: true });
-  const autoEnteredBuild = assertValid(recordPlan(skipRun, makePlan(), T1), 1);
+  const pausedBecauseQuestions = assertValid(recordPlan(skipRun, makePlan(), T1), 1);
+  assert.equal(pausedBecauseQuestions.phase, "prepare");
+  assert.equal(pausedBecauseQuestions.status, "needs_input");
+
+  const autoEnteredBuild = assertValid(recordPlan(skipRun, makePlan({ questions: [] }), T1), 1);
   assert.equal(autoEnteredBuild.phase, "build");
   assert.equal(autoEnteredBuild.status, "running");
   assert.equal(autoEnteredBuild.activeSlot, "builder");
@@ -728,7 +733,7 @@ test("loadLegacyV1Summaries reads v1 factory-runs.json strictly read-only withou
 
 test("recordReview enforces Vacuously True guard when checkRuns is empty and recordProgress records live events", () => {
   const created = makeRun({ skipPlanConfirm: true });
-  const planned = recordPlan(created, makePlan(), T1);
+  const planned = recordPlan(created, makePlan({ questions: [] }), T1);
   const builtNoChecks = recordBuild(planned, makeBuild(), T2);
   assert.equal(builtNoChecks.checkRuns.length, 0);
 
@@ -749,7 +754,7 @@ test("recordReview enforces Vacuously True guard when checkRuns is empty and rec
   assert.equal(approvedNoChecks.status, "ready");
   assert.deepEqual(approvedNoChecks.review?.unverified, [NO_CHECK_RUNS_UNVERIFIED_NOTE]);
 
-  const builtAlreadyNoted = recordBuild(recordPlan(makeRun({ skipPlanConfirm: true }), makePlan(), T1), makeBuild(), T2);
+  const builtAlreadyNoted = recordBuild(recordPlan(makeRun({ skipPlanConfirm: true }), makePlan({ questions: [] }), T1), makeBuild(), T2);
   const approvedDeduped = recordReview(
     builtAlreadyNoted,
     makeReview({ verdict: "approved", unverified: [NO_CHECK_RUNS_UNVERIFIED_NOTE] }),
@@ -762,7 +767,7 @@ test("recordReview enforces Vacuously True guard when checkRuns is empty and rec
   );
 
   const builtZeroCap = recordBuild(
-    recordPlan(makeRun({ skipPlanConfirm: true, maxRework: 0 }), makePlan(), T1),
+    recordPlan(makeRun({ skipPlanConfirm: true, maxRework: 0 }), makePlan({ questions: [] }), T1),
     makeBuild(),
     T2,
   );
@@ -891,4 +896,32 @@ test("persists planNote and confirmedConstraints, preserves leadAgentId across g
   const opsRun = makeRun({ branch: null, baseSha: null, worktreeIsolated: false, executionKind: "git-code" });
   const opsPlanned = recordPlan(opsRun, makePlan({ executionKind: "git-code" }), T1, { isGitRepo: false });
   assert.equal(opsPlanned.executionKind, "ops-local", "non-Git repos must force ops-local executionKind");
+});
+
+test("recordDiffStats persists file counts and line totals cleanly across revisions", () => {
+  const created = makeRun({ skipPlanConfirm: true });
+  assert.equal(created.diffStats, null);
+  const withStats = assertValid(
+    recordDiffStats(
+      created,
+      {
+        fileCount: 2,
+        insertions: 48,
+        deletions: 9,
+        files: [
+          { path: "client/factory-v2/screen.tsx", status: "M", insertions: 30, deletions: 9 },
+          { path: "client/factory-v2/artifact-bench.tsx", status: "A", insertions: 18, deletions: 0 },
+        ],
+      },
+      T1,
+    ),
+    1,
+  );
+  assert.equal(withStats.diffStats?.fileCount, 2);
+  assert.equal(withStats.diffStats?.insertions, 48);
+  assert.equal(withStats.diffStats?.deletions, 9);
+  assert.equal(withStats.diffStats?.files.length, 2);
+
+  const cleared = assertValid(recordDiffStats(withStats, null, T2), 2);
+  assert.equal(cleared.diffStats, null);
 });

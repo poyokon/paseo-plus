@@ -13,6 +13,7 @@ import {
   type FactoryV2ControlRunInput,
   type FactoryV2DeleteRunsInput,
   type FactoryV2Diff,
+  type FactoryV2DiffStats,
   type FactoryV2DiscardRunInput,
   type FactoryV2GetDiffInput,
   type FactoryV2Preview,
@@ -54,6 +55,7 @@ import {
   pauseRun,
   recordBuild,
   recordCheckRun,
+  recordDiffStats,
   recordPlan,
   recordPreview,
   recordProgress,
@@ -729,7 +731,7 @@ export class FactoryV2Runner {
         leadAgentId: input.sourceAgentId ?? null,
         title: input.title,
         requirement: input.requirement,
-        skipPlanConfirm: input.skipPlanConfirm,
+        skipPlanConfirm: input.skipPlanConfirm ?? true,
       },
       this.now(),
     );
@@ -1096,6 +1098,33 @@ export class FactoryV2Runner {
     };
   }
 
+  private async collectDiffStatsSafe(run: FactoryRunV2): Promise<FactoryV2DiffStats | null> {
+    const meta = this.worktreeMeta.get(run.id);
+    if (run.executionKind === "ops-local" || (meta && !meta.isGitRepo)) {
+      return null;
+    }
+    try {
+      const diff = await this.hostChecks.collectWorktreeDiff({
+        cwd: run.cwd,
+        baseSha: run.baseSha,
+      });
+      let insertions = 0;
+      let deletions = 0;
+      for (const file of diff.files) {
+        insertions += file.insertions;
+        deletions += file.deletions;
+      }
+      return {
+        fileCount: diff.files.length,
+        insertions,
+        deletions,
+        files: diff.files.slice(0, 60),
+      };
+    } catch {
+      return null;
+    }
+  }
+
   private async handleToolSubmitBuild(agentId: string, input: FactoryV2SubmitBuildInput): Promise<FactoryV2ToolAck> {
     await this.ensureLoaded();
     const binding = this.resolveAgentBinding(agentId);
@@ -1104,7 +1133,8 @@ export class FactoryV2Runner {
     }
     const saved = await this.enqueue(binding.runId, async () => {
       const current = this.requireRun(binding.runId);
-      const next = recordBuild(
+      const diffStats = await this.collectDiffStatsSafe(current);
+      let next = recordBuild(
         current,
         {
           summary: input.summary,
@@ -1114,6 +1144,9 @@ export class FactoryV2Runner {
         },
         this.now(),
       );
+      if (diffStats) {
+        next = recordDiffStats(next, diffStats, this.now());
+      }
       this.markSubmissionReceived(binding.runId, "builder");
       return this.commitRun(next);
     });
@@ -1131,7 +1164,8 @@ export class FactoryV2Runner {
     }
     const saved = await this.enqueue(binding.runId, async () => {
       const current = this.requireRun(binding.runId);
-      const next = recordReview(
+      const diffStats = await this.collectDiffStatsSafe(current);
+      let next = recordReview(
         current,
         {
           verdict: input.verdict,
@@ -1144,6 +1178,9 @@ export class FactoryV2Runner {
         },
         this.now(),
       );
+      if (diffStats) {
+        next = recordDiffStats(next, diffStats, this.now());
+      }
       this.markSubmissionReceived(binding.runId, "reviewer");
       return this.commitRun(next);
     });

@@ -12,6 +12,7 @@ import {
   type FactoryV2BuildReport,
   type FactoryV2CheckRun,
   type FactoryV2Delivery,
+  type FactoryV2DiffStats,
   type FactoryV2EventActor,
   type FactoryV2ExecutionKind,
   type FactoryV2Plan,
@@ -265,7 +266,7 @@ export function recordPlan(
       ? "ops-local"
       : (parsed.executionKind ?? run.executionKind ?? "git-code");
   next.lastError = null;
-  if (run.skipPlanConfirm) {
+  if (run.skipPlanConfirm && parsed.questions.length === 0) {
     next.phase = "build";
     next.status = "running";
     next.activeSlot = "builder";
@@ -348,6 +349,24 @@ export function revisePlan(
   next.activeAgentId = null;
   next.lastError = null;
   appendEvent(next, "user", "plan_revised", trimmed, nowIso);
+  return next;
+}
+
+export function recordDiffStats(
+  run: FactoryRunV2,
+  diffStats: FactoryV2DiffStats | null,
+  nowIso: string,
+): FactoryRunV2 {
+  assertNotTerminal(run);
+  const next = cloneNext(run, nowIso);
+  next.diffStats = diffStats
+    ? {
+      fileCount: diffStats.fileCount,
+      insertions: diffStats.insertions,
+      deletions: diffStats.deletions,
+      files: diffStats.files.slice(0, 60),
+    }
+    : null;
   return next;
 }
 

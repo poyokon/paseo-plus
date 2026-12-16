@@ -302,6 +302,22 @@ export const FactoryV2EventSchema = z.object({
 });
 export type FactoryV2Event = z.infer<typeof FactoryV2EventSchema>;
 
+export const FactoryV2DiffFileSchema = z.object({
+  path: z.string(),
+  status: z.string(),
+  insertions: nonNegativeInt,
+  deletions: nonNegativeInt,
+});
+export type FactoryV2DiffFile = z.infer<typeof FactoryV2DiffFileSchema>;
+
+export const FactoryV2DiffStatsSchema = z.object({
+  fileCount: nonNegativeInt,
+  insertions: nonNegativeInt,
+  deletions: nonNegativeInt,
+  files: z.array(FactoryV2DiffFileSchema).default([]),
+});
+export type FactoryV2DiffStats = z.infer<typeof FactoryV2DiffStatsSchema>;
+
 export const FactoryRunV2Schema = z.object({
   id: z.string().min(1),
   revision: nonNegativeInt.default(0),
@@ -323,6 +339,7 @@ export const FactoryRunV2Schema = z.object({
   planNote: nullableString.default(null),
   confirmedConstraints: strings.default([]),
   build: FactoryV2BuildReportSchema.nullable().default(null),
+  diffStats: FactoryV2DiffStatsSchema.nullable().default(null),
   checkRuns: z.array(FactoryV2CheckRunSchema).default([]),
   preview: FactoryV2PreviewSchema.nullable().default(null),
   review: FactoryV2ReviewReportSchema.nullable().default(null),
@@ -363,14 +380,6 @@ export const FactoryV2SnapshotSchema = z.object({
   updatedAt: z.string().optional(),
 });
 export type FactoryV2Snapshot = z.infer<typeof FactoryV2SnapshotSchema>;
-
-export const FactoryV2DiffFileSchema = z.object({
-  path: z.string(),
-  status: z.string(),
-  insertions: nonNegativeInt,
-  deletions: nonNegativeInt,
-});
-export type FactoryV2DiffFile = z.infer<typeof FactoryV2DiffFileSchema>;
 
 export const FactoryV2DiffSchema = z.object({
   branch: z.string(),

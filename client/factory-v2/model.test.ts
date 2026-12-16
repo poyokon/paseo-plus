@@ -42,7 +42,9 @@ const {
   HUMAN_PHASE_LABELS,
   buildAcceptanceProofBriefV2,
   buildAcceptanceSummary,
+  buildArtifactStatsV2,
   buildInboxBucketsV2,
+  buildKanbanColumnsV2,
   buildPhaseStepper,
   buildPlanDecisionBriefV2,
   buildTriageQueue,
@@ -1308,4 +1310,123 @@ test("createFactoryV2Store supports workspace-attached startRun, optimistic plan
   assert.ok(rpcCalls.some((call) => call.name === "factory-v2.start-run"));
 
   unsub();
+});
+
+test("buildArtifactStatsV2 computes file metrics, Vacuously True check badge, preview URL, and team pulse", () => {
+  const readyChecked = makeRun("art-ready", {
+    phase: "review",
+    status: "ready",
+    createdAt: T1,
+    updatedAt: T3,
+    diffStats: {
+      fileCount: 3,
+      insertions: 84,
+      deletions: 12,
+      files: [
+        { path: "client/factory-v2/screen.tsx", status: "M", insertions: 50, deletions: 12 },
+        { path: "client/factory-v2/artifact-bench.tsx", status: "A", insertions: 34, deletions: 0 },
+      ],
+    },
+    checkRuns: [
+      {
+        id: "chk-1",
+        command: "npm test",
+        kind: "test",
+        exitCode: 0,
+        passed: 431,
+        failed: 0,
+        skipped: 0,
+        durationMs: 12000,
+        summary: "431 passed",
+        logUrl: "http://127.0.0.1:49999/logs/chk-1",
+        at: T2,
+        source: "local-host",
+      },
+    ],
+    preview: {
+      status: "ready",
+      source: "local-host",
+      url: "http://127.0.0.1:4321",
+      note: "Local preview",
+      updatedAt: T2,
+    },
+    review: {
+      verdict: "approved",
+      summary: "Clean diff",
+      blockers: [],
+      advisories: ["P2: optional tweak"],
+      unverified: [],
+      commitSha: "b".repeat(40),
+      at: T3,
+    },
+  });
+
+  const stats = buildArtifactStatsV2(readyChecked, Date.parse(T4));
+  assert.equal(stats.fileCount, 3);
+  assert.equal(stats.insertions, 84);
+  assert.equal(stats.deletions, 12);
+  assert.equal(stats.checkBadgeLabel, "431 ✓");
+  assert.equal(stats.checkBadgeTone, "success");
+  assert.equal(stats.previewUrl, "http://127.0.0.1:4321/");
+  assert.equal(stats.blockerCount, 0);
+  assert.equal(stats.advisoryCount, 1);
+  assert.equal(stats.teamPulse.dotTone, "success");
+  assert.equal(stats.teamPulse.roleLabel, "可验收");
+  assert.equal(stats.hasTextNotes, true);
+
+  const unchecked = makeRun("art-unchecked", {
+    phase: "review",
+    status: "ready",
+    checkRuns: [],
+    diffStats: null,
+    build: {
+      summary: "Changed 1 file",
+      changedFiles: ["src/a.ts"],
+      commitSha: "c".repeat(40),
+      at: T2,
+    },
+  });
+  const uncheckedStats = buildArtifactStatsV2(unchecked, Date.parse(T4));
+  assert.equal(uncheckedStats.fileCount, 1);
+  assert.equal(uncheckedStats.checkBadgeLabel, "未检查");
+  assert.equal(uncheckedStats.checkBadgeTone, "muted");
+  assert.equal(uncheckedStats.teamPulse.dotTone, "warning");
+  assert.equal(uncheckedStats.teamPulse.roleLabel, "未检查");
+
+  const coding = makeRun("art-coding", {
+    phase: "build",
+    status: "running",
+    activeSlot: "builder",
+    reworkRound: 1,
+    diffStats: {
+      fileCount: 2,
+      insertions: 10,
+      deletions: 2,
+      files: [{ path: "src/b.ts", status: "M", insertions: 10, deletions: 2 }],
+    },
+  });
+  const codingStats = buildArtifactStatsV2(coding, Date.parse(T4));
+  assert.equal(codingStats.teamPulse.dotTone, "info");
+  assert.equal(codingStats.teamPulse.roleLabel, "修复 #1");
+  assert.equal(codingStats.teamPulse.stateLabel, "2 文件");
+});
+
+test("buildKanbanColumnsV2 organizes runs into active, attention, and done columns with search", () => {
+  const nowMs = Date.parse(T4);
+  const running = makeRun("kb-active", { phase: "build", status: "running", activeSlot: "builder", updatedAt: T4 });
+  const ready = makeRun("kb-ready", { phase: "review", status: "ready", updatedAt: T3 });
+  const done = makeRun("kb-done", { phase: "done", status: "done", updatedAt: T2 });
+  const legacy = makeLegacy("kb-v1");
+
+  const board = buildKanbanColumnsV2([done, ready, running], [legacy], "", nowMs);
+  assert.deepEqual(
+    board.columns.map((col) => [col.key, col.title, col.runs.map((r) => r.id)]),
+    [
+      ["active", "进行中", ["kb-active"]],
+      ["attention", "待处理 / 验收", ["kb-ready"]],
+      ["done", "已完成", ["kb-done"]],
+    ],
+  );
+  assert.equal(board.legacy.length, 1);
+  assert.equal(board.totalCount, 3);
 });

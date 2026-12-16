@@ -9,6 +9,7 @@ import {
   type FactoryRunV2,
   type FactoryV2CheckRun,
   type FactoryV2DeliveryMode,
+  type FactoryV2DiffFile,
   type FactoryV2ExecutionKind,
   type FactoryV2ExecutionSource,
   type FactoryV2Plan,
@@ -1396,5 +1397,185 @@ export function buildAcceptanceProofBriefV2(run: FactoryRunV2): AcceptanceProofB
     previewUrl: summary.previewState.status === "ready" ? summary.previewState.url : null,
     criticalBlockerCount: summary.blockers.length,
     hiddenDetailSummary: detailParts.join(" · "),
+  };
+}
+
+export type TeamPulseV2 = {
+  dotTone: FactoryV2Tone;
+  roleLabel: string;
+  stateLabel: string;
+  elapsedLabel: string;
+};
+
+export type ArtifactStatsV2 = {
+  fileCount: number;
+  insertions: number;
+  deletions: number;
+  files: FactoryV2DiffFile[];
+  checksPassed: number;
+  checksFailed: number;
+  totalChecks: number;
+  totalTestsPassed: number | null;
+  totalTestsFailed: number;
+  checkBadgeLabel: string;
+  checkBadgeTone: FactoryV2Tone;
+  previewUrl: string | null;
+  questionCount: number;
+  blockerCount: number;
+  advisoryCount: number;
+  teamPulse: TeamPulseV2;
+  hasTextNotes: boolean;
+};
+
+export type KanbanColumnKeyV2 = "active" | "attention" | "done";
+
+export type KanbanColumnV2 = {
+  key: KanbanColumnKeyV2;
+  title: string;
+  tone: FactoryV2Tone;
+  runs: FactoryRunV2[];
+};
+
+export type KanbanBoardV2 = {
+  columns: [KanbanColumnV2, KanbanColumnV2, KanbanColumnV2];
+  legacy: FactoryLegacyRunSummary[];
+  totalCount: number;
+};
+
+export function buildArtifactStatsV2(run: FactoryRunV2, nowMs = Date.now()): ArtifactStatsV2 {
+  const acceptance = buildAcceptanceSummary(run);
+  const files: FactoryV2DiffFile[] =
+    run.diffStats && run.diffStats.files.length > 0
+      ? run.diffStats.files
+      : (run.build?.changedFiles ?? []).map((path) => ({
+          path,
+          status: "M",
+          insertions: 0,
+          deletions: 0,
+        }));
+  const fileCount = run.diffStats ? run.diffStats.fileCount : files.length;
+  const insertions = run.diffStats?.insertions ?? 0;
+  const deletions = run.diffStats?.deletions ?? 0;
+
+  const checksPassed = acceptance.verifiedChecks.length;
+  const checksFailed = acceptance.failedChecks.length;
+  const totalChecks = checksPassed + checksFailed;
+
+  let testsPassedSum = 0;
+  let hasTestCounts = false;
+  let testsFailedSum = 0;
+  for (const check of [...acceptance.verifiedChecks, ...acceptance.failedChecks]) {
+    if (typeof check.passed === "number") {
+      testsPassedSum += check.passed;
+      hasTestCounts = true;
+    }
+    if (typeof check.failed === "number") {
+      testsFailedSum += check.failed;
+      hasTestCounts = true;
+    }
+  }
+
+  let checkBadgeLabel = "未检查";
+  let checkBadgeTone: FactoryV2Tone = "muted";
+  if (checksFailed > 0 || testsFailedSum > 0) {
+    checkBadgeLabel = testsFailedSum > 0 ? `${testsFailedSum} ✗` : `${checksFailed} ✗`;
+    checkBadgeTone = "danger";
+  } else if (checksPassed > 0) {
+    checkBadgeLabel = hasTestCounts && testsPassedSum > 0 ? `${testsPassedSum} ✓` : `${checksPassed}/${totalChecks} ✓`;
+    checkBadgeTone = "success";
+  }
+
+  const questionCount = run.phase === "prepare" && run.status === "needs_input" ? (run.plan?.questions.length ?? 0) : 0;
+  const blockerCount = acceptance.blockers.length;
+  const advisoryCount = acceptance.advisories.length;
+  const previewUrl = acceptance.previewState.status === "ready" ? acceptance.previewState.url : null;
+
+  const startMs = Date.parse(run.createdAt);
+  const endMs = run.completedAt ? Date.parse(run.completedAt) : nowMs;
+  const elapsedMs = Number.isFinite(startMs) && Number.isFinite(endMs) ? Math.max(0, endMs - startMs) : 0;
+  const elapsedLabel = elapsedMs > 0 ? formatDurationMs(elapsedMs) : "";
+
+  let dotTone: FactoryV2Tone = "muted";
+  let roleLabel = "待命";
+  let stateLabel = "";
+
+  if (run.phase === "done") {
+    dotTone = "success";
+    roleLabel = "已完成";
+    stateLabel = run.delivery ? HUMAN_DELIVERY_LABELS[run.delivery.mode] : "";
+  } else if (run.phase === "canceled") {
+    dotTone = "muted";
+    roleLabel = "已丢弃";
+  } else if (run.status === "failed" || run.status === "interrupted") {
+    dotTone = "danger";
+    roleLabel = run.status === "failed" ? "出错" : "已暂停";
+  } else if (run.phase === "prepare" && run.status === "needs_input") {
+    dotTone = "warning";
+    roleLabel = questionCount > 0 ? `待回复 · ${questionCount} 问` : "待启动";
+  } else if (run.phase === "review" && run.status === "ready") {
+    dotTone = blockerCount > 0 ? "danger" : checksPassed > 0 ? "success" : "warning";
+    roleLabel = blockerCount > 0 ? `${blockerCount} 阻塞` : checksPassed > 0 ? "可验收" : "未检查";
+  } else if (run.status === "running") {
+    dotTone = "info";
+    if (run.activeSlot === "planner") {
+      roleLabel = "调研中";
+    } else if (run.activeSlot === "reviewer") {
+      roleLabel = "复核中";
+    } else {
+      roleLabel = run.reworkRound > 0 ? `修复 #${run.reworkRound}` : "编码中";
+    }
+    stateLabel = fileCount > 0 ? `${fileCount} 文件` : "";
+  }
+
+  const hasTextNotes = Boolean(
+    run.plan?.summary ||
+    (run.plan?.steps.length ?? 0) > 0 ||
+    run.build?.summary ||
+    run.review?.summary ||
+    run.confirmedConstraints.length > 0 ||
+    run.events.length > 0,
+  );
+
+  return {
+    fileCount,
+    insertions,
+    deletions,
+    files,
+    checksPassed,
+    checksFailed,
+    totalChecks,
+    totalTestsPassed: hasTestCounts ? testsPassedSum : null,
+    totalTestsFailed: testsFailedSum,
+    checkBadgeLabel,
+    checkBadgeTone,
+    previewUrl,
+    questionCount,
+    blockerCount,
+    advisoryCount,
+    teamPulse: {
+      dotTone,
+      roleLabel,
+      stateLabel,
+      elapsedLabel,
+    },
+    hasTextNotes,
+  };
+}
+
+export function buildKanbanColumnsV2(
+  runs: readonly FactoryRunV2[],
+  legacyRuns: readonly FactoryLegacyRunSummary[] = [],
+  query = "",
+  nowMs = Date.now(),
+): KanbanBoardV2 {
+  const inbox = buildInboxBucketsV2(runs, legacyRuns, query, nowMs);
+  return {
+    columns: [
+      { key: "active", title: "进行中", tone: "info", runs: inbox.inProgress },
+      { key: "attention", title: "待处理 / 验收", tone: "warning", runs: inbox.exceptions },
+      { key: "done", title: "已完成", tone: "success", runs: inbox.completed },
+    ],
+    legacy: inbox.legacy,
+    totalCount: inbox.counts.matched,
   };
 }

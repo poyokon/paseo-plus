@@ -6,21 +6,10 @@ import {
 import { Icon, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
 import { useState } from "react";
 import { Text, View } from "react-native";
-import { Button, Card, Notice, StatusDot, row } from "../ui/primitives";
+import { Button, Card, Notice, row } from "../ui/primitives";
 import { createUiTokens, font, space, stroke } from "../ui/tokens";
-import { FactoryV2Drawers } from "./drawers";
-import {
-  FactoryV2ConstraintsStrip,
-  FactoryV2FocusCard,
-  FactoryV2PhaseStepper,
-} from "./focus-cards";
-import {
-  HUMAN_EXECUTION_KIND_LABELS,
-  pickWorkspaceRunV2,
-  primaryConversationAgentId,
-  runStatusBadgeV2,
-  runTitleV2,
-} from "./model";
+import { FactoryV2ArtifactBench } from "./artifact-bench";
+import { pickWorkspaceRunV2, runTitleV2 } from "./model";
 import { FactoryV2StartModal } from "./start-modal";
 import { factoryV2PanelRunId, useFactoryV2Feed } from "./store";
 
@@ -52,8 +41,6 @@ function FactoryV2PanelContent(
   const workspaceRun = pickWorkspaceRunV2(feed.runs, workspaceId);
   const run = targetRun ?? workspaceRun;
   const readOnly = feed.connectionState !== "connected" || Boolean(feed.error);
-  const status = run ? runStatusBadgeV2(run) : null;
-  const conversationAgentId = run ? primaryConversationAgentId(run) : null;
 
   function handleOpenAgent(agentId: string) {
     if (navigation) {
@@ -83,7 +70,7 @@ function FactoryV2PanelContent(
         }}
       >
         {feed.error ? (
-          <Notice theme={theme} tone="warning" message={`连接状态异常：${feed.error}`}>
+          <Notice theme={theme} tone="warning" message={`连接异常：${feed.error}`}>
             <Button theme={theme} size="sm" icon="RefreshCw" label="刷新" onPress={() => void feed.refresh()} />
           </Notice>
         ) : null}
@@ -96,51 +83,30 @@ function FactoryV2PanelContent(
 
         {!feed.snapshot && !feed.error ? (
           <Card theme={theme} compact style={{ borderWidth: stroke.thin, borderColor: t.border }}>
-            <Text style={{ color: t.muted, fontSize: font.body }}>正在加载任务…</Text>
+            <Text style={{ color: t.muted, fontSize: font.body }}>加载中…</Text>
           </Card>
-        ) : run && status ? (
+        ) : run ? (
           <>
             <View style={{ ...row, justifyContent: "space-between" }}>
-              <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-                <Text
-                  numberOfLines={1}
-                  style={{
-                    color: t.foreground,
-                    fontSize: font.title,
-                    fontWeight: "700",
-                    flexShrink: 1,
-                  }}
-                >
-                  {runTitleV2(run)}
-                </Text>
-                <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs }}>
-                  <StatusDot theme={theme} tone={status.tone} size={6} />
-                  <Text numberOfLines={1} style={{ color: t.muted, fontSize: font.small, flexShrink: 1 }}>
-                    {[
-                      status.label,
-                      HUMAN_EXECUTION_KIND_LABELS[run.executionKind],
-                      run.projectName || workspace?.projectDisplayName || "项目",
-                    ].join(" · ")}
-                  </Text>
-                </View>
-              </View>
+              <Text
+                numberOfLines={1}
+                style={{
+                  color: t.foreground,
+                  fontSize: font.title,
+                  fontWeight: "700",
+                  flex: 1,
+                  minWidth: 0,
+                }}
+              >
+                {runTitleV2(run)}
+              </Text>
               <View style={row}>
-                {conversationAgentId ? (
-                  <Button
-                    theme={theme}
-                    size="sm"
-                    variant="secondary"
-                    icon="MessageSquare"
-                    label="回到对话"
-                    onPress={() => handleOpenAgent(conversationAgentId)}
-                  />
-                ) : null}
                 <Button
                   theme={theme}
                   size="sm"
                   variant="ghost"
                   icon="ExternalLink"
-                  label="总览"
+                  label="看板"
                   onPress={() => {
                     feed.openOverview(run.id);
                   }}
@@ -157,18 +123,13 @@ function FactoryV2PanelContent(
               </View>
             </View>
 
-            <FactoryV2PhaseStepper theme={theme} run={run} compact={layout.compact} />
-
-            <FactoryV2FocusCard
+            <FactoryV2ArtifactBench
+              key={run.id}
               theme={theme}
               run={run}
               readOnly={readOnly}
               onOpenAgent={handleOpenAgent}
             />
-
-            <FactoryV2ConstraintsStrip theme={theme} run={run} />
-
-            <FactoryV2Drawers key={run.id} theme={theme} run={run} />
           </>
         ) : (
           <Card theme={theme} style={{ borderWidth: stroke.thin, borderColor: t.border }}>
@@ -176,18 +137,18 @@ function FactoryV2PanelContent(
               <View style={row}>
                 <Icon name="Factory" size={18} color={t.muted} />
                 <Text style={{ color: t.foreground, fontSize: font.title, fontWeight: "700" }}>
-                  这个工作区还没有委托任务
+                  当前工作区暂无任务
                 </Text>
               </View>
-              <Text style={{ color: t.muted, fontSize: font.body, lineHeight: 21 }}>
-                可在对话框输入 /factory 委托任务，或点击下方按钮在{workspace?.projectDisplayName ? `「${workspace.projectDisplayName}」` : "当前项目"}发起只读调查（支持代码改动与运维调研）。
+              <Text style={{ color: t.muted, fontSize: font.small }}>
+                输入 /factory 委托任务，或点下方直接开始。
               </Text>
               <View style={row}>
                 <Button
                   theme={theme}
                   variant="primary"
                   icon="Plus"
-                  label="为当前项目新建任务"
+                  label="新建任务"
                   disabled={readOnly}
                   onPress={() => setStartOpen(true)}
                 />
@@ -195,7 +156,7 @@ function FactoryV2PanelContent(
                   theme={theme}
                   variant="ghost"
                   icon="ExternalLink"
-                  label="打开总览"
+                  label="打开看板"
                   onPress={() => {
                     feed.openOverview();
                   }}
