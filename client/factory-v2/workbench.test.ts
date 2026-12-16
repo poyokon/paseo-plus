@@ -1298,3 +1298,55 @@ test("Workspace panel and badge reflect workspace-bound v2 run cleanly", () => {
   assert.ok(panelText.includes("2. 开发自证"));
   assert.ok(panelText.includes("3. 验收交付"));
 });
+
+test("FactoryV2SidebarItem renders colored dot counters for running, waiting, and completed runs", () => {
+  const h = createWorkbenchHarness({
+    runs: [
+      makeRun("sb-run", { phase: "build", status: "running", activeSlot: "builder" }),
+      makeRun("sb-wait-1", { phase: "prepare", status: "needs_input" }),
+      makeRun("sb-wait-2", { phase: "review", status: "ready" }),
+      makeRun("sb-done", { phase: "done", status: "done" }),
+      makeRun("sb-cancel", { phase: "canceled", status: "canceled" }),
+    ],
+  });
+  const { FactoryV2SidebarItem } = h.screenMod as {
+    FactoryV2SidebarItem: (props: Record<string, unknown>) => unknown;
+  };
+
+  const tree = h.renderer.render({
+    type: FactoryV2SidebarItem,
+    key: null,
+    props: {
+      theme: baseTheme,
+      layout: { compact: false },
+      host: { id: "host-1" },
+      currentScreen: null,
+      openScreen() {},
+    },
+  });
+  const rowNode = findAll(tree, (vnode) => vnode.type === "SidebarRow")[0];
+  assert.ok(rowNode, "Expected SidebarRow");
+  const trailingNode = rowNode.props.trailing as { props: { accessibilityLabel?: string } };
+  assert.equal(trailingNode.props.accessibilityLabel, "软件工厂，进行中 1，等待确认 2，已完成 1");
+  const trailingText = collectText(rowNode.props.trailing);
+  assert.equal(trailingText.replace(/\s+/g, ""), "121");
+
+  const emptyH = createWorkbenchHarness({ runs: [] });
+  const { FactoryV2SidebarItem: EmptySidebarItem } = emptyH.screenMod as {
+    FactoryV2SidebarItem: (props: Record<string, unknown>) => unknown;
+  };
+  const emptyTree = emptyH.renderer.render({
+    type: EmptySidebarItem,
+    key: null,
+    props: {
+      theme: baseTheme,
+      layout: { compact: false },
+      host: { id: "host-1" },
+      currentScreen: null,
+      openScreen() {},
+    },
+  });
+  const emptyRow = findAll(emptyTree, (vnode) => vnode.type === "SidebarRow")[0];
+  assert.ok(emptyRow);
+  assert.equal(emptyRow.props.trailing, null);
+});

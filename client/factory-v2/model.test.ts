@@ -49,6 +49,7 @@ const {
   runTitleV2,
   safeUrlV2,
   slotBindingSummaryV2,
+  summarizeSidebarIndicatorsV2,
   summarizeWorkspaceBadgeV2,
 } = await import("./model");
 const {
@@ -687,4 +688,33 @@ test("openFactoryV2Panel records and clears panel run target per workspace layou
 
   openFactoryV2Panel(layout);
   assert.equal(factoryV2PanelRunId(layout, "tab-42"), null);
+});
+
+test("summarizeSidebarIndicatorsV2 counts running, waiting, and completed runs and omits zeros and canceled runs", () => {
+  const empty = summarizeSidebarIndicatorsV2([]);
+  assert.deepEqual(empty.items, []);
+  assert.equal(empty.accessibilityLabel, "软件工厂");
+
+  const mixed = summarizeSidebarIndicatorsV2([
+    makeRun("r-run", { phase: "build", status: "running", activeSlot: "builder" }),
+    makeRun("r-plan", { phase: "prepare", status: "needs_input" }),
+    makeRun("r-review", { phase: "review", status: "ready" }),
+    makeRun("r-fail", { phase: "prepare", status: "failed", lastError: "boom" }),
+    makeRun("r-done-1", { phase: "done", status: "done" }),
+    makeRun("r-done-2", { phase: "done", status: "done" }),
+    makeRun("r-cancel", { phase: "canceled", status: "canceled" }),
+  ]);
+
+  assert.equal(mixed.running, 1);
+  assert.equal(mixed.waiting, 3);
+  assert.equal(mixed.completed, 2);
+  assert.deepEqual(
+    mixed.items.map((item) => [item.key, item.count, item.tone]),
+    [
+      ["running", 1, "info"],
+      ["waiting", 3, "warning"],
+      ["completed", 2, "success"],
+    ],
+  );
+  assert.equal(mixed.accessibilityLabel, "软件工厂，进行中 1，等待确认 3，已完成 2");
 });

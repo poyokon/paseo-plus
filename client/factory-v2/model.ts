@@ -777,6 +777,61 @@ export function formatDurationMs(durationMs: number): string {
   return `${minutes}m ${remSeconds}s`;
 }
 
+export type SidebarIndicatorKey = "running" | "waiting" | "completed";
+
+export type SidebarIndicatorItem = {
+  key: SidebarIndicatorKey;
+  label: string;
+  count: number;
+  tone: "info" | "warning" | "success";
+};
+
+export type SidebarIndicatorSummary = {
+  running: number;
+  waiting: number;
+  completed: number;
+  items: SidebarIndicatorItem[];
+  accessibilityLabel: string;
+};
+
+export function summarizeSidebarIndicatorsV2(
+  runs: readonly FactoryRunV2[],
+): SidebarIndicatorSummary {
+  let running = 0;
+  let waiting = 0;
+  let completed = 0;
+
+  for (const run of runs) {
+    if (run.phase === "done") {
+      completed += 1;
+    } else if (run.phase === "canceled") {
+      continue;
+    } else if (needsUserAttentionV2(run)) {
+      waiting += 1;
+    } else if (isActiveRunV2(run)) {
+      running += 1;
+    }
+  }
+
+  const items: SidebarIndicatorItem[] = [];
+  if (running > 0) {
+    items.push({ key: "running", label: "进行中", count: running, tone: "info" });
+  }
+  if (waiting > 0) {
+    items.push({ key: "waiting", label: "等待确认", count: waiting, tone: "warning" });
+  }
+  if (completed > 0) {
+    items.push({ key: "completed", label: "已完成", count: completed, tone: "success" });
+  }
+
+  const accessibilityLabel =
+    items.length > 0
+      ? `软件工厂，${items.map((item) => `${item.label} ${item.count}`).join("，")}`
+      : "软件工厂";
+
+  return { running, waiting, completed, items, accessibilityLabel };
+}
+
 export function patchFactoryV2Settings(
   values: FactoryV2Settings,
   patch: Partial<FactoryV2Settings>,

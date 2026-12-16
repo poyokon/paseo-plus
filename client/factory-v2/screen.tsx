@@ -21,12 +21,12 @@ import {
   buildTriageQueue,
   formatCompactTimeV2,
   legacySelectionId,
-  needsUserAttentionV2,
   parseLegacySelectionId,
   resolveSelectedRunId,
   runStatusBadgeV2,
   runTitleV2,
   safeUrlV2,
+  summarizeSidebarIndicatorsV2,
   type TriageGroupKey,
   type TriageQueue,
 } from "./model";
@@ -47,7 +47,8 @@ export function FactoryV2SidebarItem({
   openScreen,
 }: PluginSidebarItemProps) {
   const feed = useFactoryV2Feed();
-  const attentionCount = feed.runs.filter(needsUserAttentionV2).length;
+  const t = createUiTokens(theme);
+  const summary = summarizeSidebarIndicatorsV2(feed.runs);
   return (
     <SidebarRow
       icon="Factory"
@@ -55,8 +56,40 @@ export function FactoryV2SidebarItem({
       active={currentScreen?.screenId === FACTORY_V2_SCREEN_ID}
       onPress={() => openScreen({ screenId: FACTORY_V2_SCREEN_ID })}
       trailing={
-        attentionCount > 0 ? (
-          <Badge theme={theme} label={String(attentionCount)} icon="ShieldCheck" tone="warning" />
+        summary.items.length > 0 ? (
+          <View
+            accessibilityLabel={summary.accessibilityLabel}
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 6,
+              flexShrink: 0,
+            }}
+          >
+            {summary.items.map((item) => (
+              <View
+                key={item.key}
+                accessibilityLabel={`${item.label} ${item.count}`}
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 3,
+                }}
+              >
+                <StatusDot theme={theme} tone={item.tone} size={6} />
+                <Text
+                  style={{
+                    color: item.key === "waiting" ? t.warning : t.muted,
+                    fontSize: 11,
+                    fontWeight: item.key === "waiting" ? "600" : "500",
+                    fontVariant: ["tabular-nums"],
+                  }}
+                >
+                  {item.count}
+                </Text>
+              </View>
+            ))}
+          </View>
         ) : null
       }
     />
