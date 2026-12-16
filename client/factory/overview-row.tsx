@@ -1,3 +1,4 @@
+import { supervisorHeadline } from "../../shared/factory-report";
 import { Button, ConfirmBar } from "../ui/primitives";
 import { openExternalUrl, useWorkspaceLayout, type PluginScreenProps } from "@getpaseo/plugin/client";
 import { Icon, useToast } from "@getpaseo/plugin/client/ui";
@@ -5,7 +6,7 @@ import { useRef, useState } from "react";
 import { Pressable, View } from "react-native";
 import type { FactoryRun } from "../../shared/factory";
 import {
-  deriveRunStatus, formatRunStageSummary, FACTORY_COPY, isRunWorkspaceArchived, needsUserAttention,
+  deriveRunStatus, FACTORY_COPY, isRunWorkspaceArchived, needsUserAttention,
   runStatusPresentation, runTitle, safeFactoryUrl, type FactoryTone,
 } from "./model";
 import {
@@ -102,7 +103,7 @@ function OverviewRun({ screenProps, run, workspaceArchived, density, readOnly, m
   const [label, tone] = runStatusPresentation(run);
   const title = runTitle(run);
   const subtitle = formatOverviewSubtitle(run);
-  const stageDetail = formatRunStageSummary(run);
+  const stageDetail = supervisorHeadline(run);
   const updatedAt = new Date(run.updatedAt).toLocaleString(undefined, compact ? {
     month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hourCycle: "h23",
   } : undefined);

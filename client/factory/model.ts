@@ -1,3 +1,4 @@
+import { unresolvedWarning } from "../../shared/factory-report";
 import type { PluginSurfaceProps, PluginWorkspaceLayout } from "@getpaseo/plugin/client";
 import {
   canRejectRework,
@@ -35,15 +36,18 @@ export const FLOW_REWORK_LOOPS = [
 export type FactoryTone = "muted" | "success" | "warning" | "danger" | "info";
 
 export type DerivedRunStatus = FactoryRunStatus | "permission" | "rework" | "completed_with_skips";
-export type DerivedStageStatus = FactoryStageStatus | "permission" | "paused" | "completed_with_skips";
+export type DerivedStageStatus = FactoryStageStatus | "unverified" | "stopping" | "stop_unconfirmed" | "permission" | "paused" | "completed_with_skips";
 
 const STAGE_STATUS: Record<DerivedStageStatus, [string, FactoryTone]> = {
+  stopping: ["停止中", "warning"],
+  stop_unconfirmed: ["停止未确认", "danger"],
   permission: ["等待授权", "warning"],
   paused: ["已暂停", "warning"],
   completed_with_skips: ["已完成（跳过关键阶段）", "warning"],
   pending: ["待开始", "muted"],
   running: ["执行中", "info"],
   passed: ["已通过", "success"],
+  unverified: ["待核验", "warning"],
   rework: ["需返工", "warning"],
   waiting_gate: ["待确认", "warning"],
   skipped: ["已跳过", "muted"],
@@ -52,6 +56,8 @@ const STAGE_STATUS: Record<DerivedStageStatus, [string, FactoryTone]> = {
 };
 
 const RUN_STATUS: Record<DerivedRunStatus, [string, FactoryTone]> = {
+  stopping: ["停止中", "warning"],
+  stop_unconfirmed: ["停止未确认", "danger"],
   permission: STAGE_STATUS.permission,
   rework: ["返工中", "warning"],
   completed_with_skips: STAGE_STATUS.completed_with_skips,
@@ -97,7 +103,7 @@ export function deriveRunStatus(run: StatusSource): DerivedRunStatus {
 }
 
 export function needsUserAttention(run: StatusSource) {
-  return ["permission", "waiting_gate", "paused", "failed"].includes(deriveRunStatus(run));
+  return ["permission", "waiting_gate", "stopping", "stop_unconfirmed", "paused", "failed"].includes(deriveRunStatus(run));
 }
 
 export function deriveStageStatus(run: FactoryRun, stageId: FactoryStageId): DerivedStageStatus {
@@ -107,6 +113,7 @@ export function deriveStageStatus(run: FactoryRun, stageId: FactoryStageId): Der
     return derived === "completed" ? "passed" : derived;
   }
   if (stageId === "design" && run.skipDesign && (!record || record.status === "pending")) return "skipped";
+  if (stageId === "test" && record?.status === "passed" && unresolvedWarning(run)) return "unverified";
   return record?.status ?? "pending";
 }
 
@@ -215,10 +222,13 @@ export function gateActionKinds(
 }
 
 export function controlActionKinds(
-  run: Pick<FactoryRun, "status" | "currentStageId" | "pendingGate">,
+  run: Pick<FactoryRun, "status" | "currentStageId" | "pendingGate" | "stopIntent" | "stoppedAttempt" | "detached" | "pendingHandoff">,
   workspaceArchived = false,
   canManualComplete = false,
 ): FactoryControlRunInput["action"][] {
+  if (run.status === "stopping") return [];
+  if (run.status === "stop_unconfirmed") return [run.stopIntent ?? "pause"];
+  if (run.pendingHandoff && run.status === "paused") return ["finish_handoff", "abandon_handoff"];
   const meta = FACTORY_STAGE_META[run.currentStageId];
   if (run.status === "completed" || run.status === "canceled" || run.pendingGate || meta.isGate || meta.isTerminal) {
     return [];
@@ -229,9 +239,9 @@ export function controlActionKinds(
     return allowManualComplete ? ["complete_verified", "cancel"] : ["cancel"];
   }
   const actions: FactoryControlRunInput["action"][] = [];
-  if (run.status === "running") actions.push("pause");
-  if (run.status === "paused") actions.push("resume");
-  actions.push("retry_stage");
+  if (run.status === "running" || run.detached) actions.push("pause");
+  if (run.status === "paused" && !run.stoppedAttempt) actions.push("resume");
+  if (run.currentStageId !== "review" || run.stoppedAttempt) actions.push("retry_stage");
   if (allowManualComplete) actions.push("complete_verified");
   if (!["review", "closing"].includes(run.currentStageId)) actions.push("skip_stage");
   actions.push("cancel");
@@ -239,6 +249,9 @@ export function controlActionKinds(
 }
 
 const HISTORY_EVENT_LABELS: Record<string, string> = {
+  stopping: "停止中",
+  stop_unconfirmed: "停止未确认",
+  detached: "等待接回",
   stage_started: "开始阶段",
   agent_bound: "分配岗位",
   permission_requested: "请求授权",
@@ -330,13 +343,15 @@ export function safeFactoryUrl(value: string) {
   }
 }
 
-export const stageStatusPresentation = (run: FactoryRun, id: FactoryStageId) => STAGE_STATUS[deriveStageStatus(run, id)];
-export const runStatusPresentation = (run: StatusSource) => RUN_STATUS[deriveRunStatus(run)];
+const detachedStatus: [string, FactoryTone] = ["待接回", "warning"];
+export const stageStatusPresentation = (run: FactoryRun, id: FactoryStageId) =>
+  run.detached && id === run.currentStageId ? detachedStatus : STAGE_STATUS[deriveStageStatus(run, id)];
+export const runStatusPresentation = (run: StatusSource) => run.detached ? detachedStatus : RUN_STATUS[deriveRunStatus(run)];
 export const gateKindLabel = (kind: FactoryGateKind) => GATE_LABELS[kind];
 export const roleIcon = (role: FactoryRole) => ROLE_ICONS[role];
 
 export function isActiveRun(run: FactoryRun): boolean {
-  return ["permission", "waiting_gate", "paused", "running", "rework"].includes(deriveRunStatus(run));
+  return ["permission", "waiting_gate", "stopping", "stop_unconfirmed", "paused", "running", "rework"].includes(deriveRunStatus(run));
 }
 
 export function newestRunsFirst(left: FactoryRun, right: FactoryRun): number {
@@ -491,8 +506,11 @@ export function summarizeWorkspaceBadge(run: FactoryRun | null | undefined) {
   if (derived === "waiting_gate") {
     return { label: "工厂 · 待确认", tone: "warning" as const, icon: "ShieldCheck" };
   }
+  if (derived === "stopping" || derived === "stop_unconfirmed") {
+    return { label: "工厂 · " + RUN_STATUS[derived][0], tone: RUN_STATUS[derived][1], icon: "AlertTriangle" };
+  }
   if (derived === "paused") {
-    return { label: "工厂 · 已暂停", tone: "warning" as const, icon: "Pause" };
+    return { label: run.detached ? "工厂 · 待接回" : "工厂 · 已暂停", tone: "warning" as const, icon: "Pause" };
   }
   if (derived === "rework") {
     return { label: `工厂 · 返工 ${run.reworkCount}/${run.maxAutoRework}`, tone: "warning" as const, icon: "RotateCcw" };
@@ -666,7 +684,10 @@ export function buildDecisionBrief(run: FactoryRun, _workspaceArchived = false):
       const skippedCore = run.skippedCoreStages.length > 0 ||
         run.stages.some(item => item.status === "skipped" && (item.id === "implement" || item.id === "test"));
       if (skippedCore) facts.push({ label: "已跳过关键阶段", tone: "warning" });
-      if (testStage?.status === "passed") {
+      const warning = unresolvedWarning(run);
+      if (warning) {
+        facts.push({ label: warning, tone: "warning" });
+      } else if (testStage?.status === "passed") {
         facts.push(verifications > 0
           ? { label: `测试通过 · ${verifications} 条验证`, tone: "success" }
           : { label: "未附验证命令", tone: "warning" });
@@ -682,7 +703,7 @@ export function buildDecisionBrief(run: FactoryRun, _workspaceArchived = false):
       return {
         headline: run.prTitle?.trim() || run.title,
         facts,
-        summary: gateSummary.brief,
+        summary: warning ?? gateSummary.brief,
         detailLines,
         hasMoreDetails: gateSummary.truncated || Boolean(run.deliveryReport?.trim() || run.prBody?.trim()) ||
           (stage?.findings.length ?? 0) > 0,

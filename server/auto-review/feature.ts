@@ -6,8 +6,9 @@ import type { PluginHookContext, PluginHookEvents, PluginServerContext } from "@
 import { autoReviewSettings, readReviews, type ReviewRecord } from "../../shared/auto-review";
 import { withAbort } from "../next-prompt/predictor";
 import { collectContext, continuation, injection } from "./context";
-import { authorizedShape, classifyOperation, explicitProhibition, factorySensitive, restriction, onceActions, sensitive } from "./policy";
-import { localProof, publicationTarget, verifyApprovedMerge } from "./repository";
+import type { TestAssessment } from "../../shared/factory";
+import { testReadTarget, testCategory, authorizedShape, classifyOperation, explicitProhibition, factorySensitive, restriction, onceActions, sensitive } from "./policy";
+import { testFileProof, localProof, publicationTarget, verifyApprovedMerge } from "./repository";
 import { assessment, verdict, type Reviewer } from "./reviewer";
 import { guardianBackend } from "./guardian";
 
@@ -17,9 +18,9 @@ type Resolution = PluginHookEvents["agent.permission.after"]["resolution"];
 type Job = { agentId: string; request: string; controller: AbortController; confirm?: (resolution: Resolution) => void };
 type Session = { number: number; turn: number; id: string; denied: boolean[]; seen: Set<string>; uncertain: boolean };
 
-async function trustedWorkspace(paseo: PluginHookContext["paseo"], id: string, cwd: string, signal: AbortSignal) {
+async function trustedWorkspace(paseo: PluginHookContext["paseo"], id: string, cwd: string, signal: AbortSignal, projectId?: string) {
   const workspace = await withAbort(paseo.workspaces.ref(id).refresh(), signal);
-  return workspace && workspace.id === id && !workspace.internal && !workspace.background &&
+  return workspace && workspace.id === id && (!projectId || workspace.projectId === projectId) && !workspace.internal && !workspace.background &&
     (workspace.workspaceDirectory ?? workspace.projectRootPath) === cwd &&
     !workspace.archivingAt && (!workspace.setupStatus || workspace.setupStatus === "completed") &&
     !("untrusted" in workspace && workspace.untrusted);
@@ -162,6 +163,7 @@ export function registerAutoReview(
           provider: agent.provider, hasParent: Boolean(agent.parentAgentId),
           hasWorkspace: Boolean(agent.workspaceId),
         });
+        checks?.reportReview?.(request.id, "skipped", "enqueue_guard");
       }
       return Promise.resolve();
     }
@@ -211,6 +213,7 @@ export function registerAutoReview(
     let record: ReviewRecord | undefined;
     let state: Session | undefined;
     let reviewed = false;
+    let test: TestAssessment | undefined;
     let detail: string | null = null;
     try {
       const start = await withAbort(settings.read(), signal);
@@ -254,6 +257,9 @@ export function registerAutoReview(
       }
       if (state.seen.has(request.id) || state.seen.size >= 512) return;
       state.seen.add(request.id);
+      const policy = checks?.stageId === "test" && checks.role === "tester" && checks.runId ? checks.testPolicy : undefined;
+      const mode = policy && await withAbort(policy.read(), signal);
+      if (mode && mode !== "off") test = { mode, category: "other", eligible: false };
       const classified = classifyOperation(event.request, agent.cwd, Boolean(checks?.stageId));
       const operation = "operation" in classified ? classified.operation : null;
       const actions = onceActions(event.request);
@@ -296,6 +302,19 @@ export function registerAutoReview(
         detail = "continuation";
         return;
       }
+      const readTarget = test && testReadTarget(operation, agent.cwd);
+      const candidate = readTarget ?? operation;
+      const active = mode === "reads" || mode === "verify";
+      if (test) {
+        const trustedPrompt = Boolean(checks?.prompt || (policy?.promptHash && policy.promptHash === context.factoryPromptHash));
+        const category = trustedPrompt && turn.mode === "auto" && !context.hasImages && (readTarget || request.name === "run_command")
+          ? testCategory(candidate, instruction, request.input) : "other";
+        test.category = category;
+        if (active && (category === "other" || (category === "verification" && mode !== "verify"))) {
+          detail = "test_scope";
+          return;
+        }
+      }
       const proofTargets = () => checks?.stageId ? factoryOperations(checks, operation) : [operation];
       const targets = proofTargets();
       if (!targets) { detail = "factory_stage"; return; }
@@ -304,7 +323,7 @@ export function registerAutoReview(
       const prohibited = explicitProhibition(instruction, operation);
       record.reason = "target";
       const workspaceId = agent.workspaceId;
-      if (!workspaceId || !await trustedWorkspace(paseo, workspaceId, agent.cwd, signal)) { detail = "untrusted_workspace"; return; }
+      if (!workspaceId || !await trustedWorkspace(paseo, workspaceId, agent.cwd, signal, active ? policy?.projectId : undefined)) { detail = "untrusted_workspace"; return; }
       const target = await withAbort(publicationTarget(operation, agent.cwd, signal), signal).catch(() => null);
       if (publishing && (!target || (!checks && !authorizedShape(instruction, operation, target.defaultRef)))) {
         detail = "publication_target";
@@ -320,14 +339,20 @@ export function registerAutoReview(
         if (!isDeepStrictEqual(merge, checks?.approvedMerge)) throw new Error("Merge target changed");
         await verifyApprovedMerge(merge, agent.cwd, signal);
       };
-      const collectProofs = () => Promise.all(targets.map(item => localProof(item, agent.cwd, signal, !!checks?.stageId)));
+      const collectProofs = () => active ? Promise.all([testFileProof(candidate, agent.cwd, signal)]) :
+        Promise.all(targets.map(item => localProof(item, agent.cwd, signal, !!checks?.stageId)));
       await withAbort(verifyMerge(), signal);
       detail = "local_proof";
       const proofs = await withAbort(collectProofs(), signal);
       detail = null;
+      if (test && test.category !== "other") {
+        test.eligible = active || Boolean(await withAbort(trustedWorkspace(paseo, workspaceId, agent.cwd, signal, policy?.projectId), signal)
+          .catch(() => false)) && await withAbort(testFileProof(candidate, agent.cwd, signal), signal).then(() => true, () => false);
+      }
       const proof = proofs.find(value => value !== null);
       const evidence = {
-        instruction: checks?.stageId ? formatFactoryStagePolicy(checks) :
+        instruction: checks?.stageId ? formatFactoryStagePolicy(checks) +
+          (active && test?.category === "verification" ? "\n项目允许单条本地测试、检查和构建。须独立核验实际风险与用户限制，不能扩大授权。" : "") :
           checks && "command" in operation ? instruction + "\n用户在工厂中仅授权本地检查单条命令 " + operation.command : instruction,
         cwd: agent.cwd, operation, target,
         ...(context.hasImages && { hasImages: true }),
@@ -342,7 +367,8 @@ export function registerAutoReview(
       record.unverifiedChecks = context.tools.filter((fact) => fact.scope === "unverified").length;
       record.verified = target ? "git" : proof ? "file" : "workspace";
       reviewed = true;
-      const result = assessment.safeParse(await withAbort(review ? review(evidence, values, signal)
+      const directRead = active && test?.eligible && ["git", "source", "evidence"].includes(test.category) && !prohibited;
+      const result = assessment.safeParse(directRead ? { decision: "allow", risk: "low", authorization: "explicit" } : await withAbort(review ? review(evidence, values, signal)
         : backend.review(agent.id, turn.turnId, evidence, values, signal, record), signal));
       if (!result.success) return;
       const { risk, authorization } = result.data;
@@ -357,7 +383,7 @@ export function registerAutoReview(
       if (target && !isDeepStrictEqual(target, await withAbort(publicationTarget(operation, agent.cwd, signal), signal).catch(() => null))) {
         detail = "target_changed"; return;
       }
-      if (!await trustedWorkspace(paseo, workspaceId, agent.cwd, signal)) { detail = "untrusted_workspace"; return; }
+      if (!await trustedWorkspace(paseo, workspaceId, agent.cwd, signal, active ? policy?.projectId : undefined)) { detail = "untrusted_workspace"; return; }
       const latestContext = await contextFor(handle, turn.turnId, agent.cwd, signal, checks);
       if ("detail" in latestContext) { detail = latestContext.detail; return; }
       if (latestContext.factoryPromptHash !== context.factoryPromptHash || latestContext.hasImages !== context.hasImages ||
@@ -374,6 +400,7 @@ export function registerAutoReview(
       detail = "proof_changed";
       if (!isDeepStrictEqual(targets, proofTargets()) ||
           !isDeepStrictEqual(proofs, await withAbort(collectProofs(), signal))) return;
+      if (policy && await withAbort(policy.read(), signal) !== mode) { detail = "test_policy_changed"; return; }
       detail = null;
       signal.throwIfAborted();
       if (closed || !isDeepStrictEqual(incoming, event) || state.id !== turn.turnId || limited(state)) {
@@ -407,6 +434,10 @@ export function registerAutoReview(
       }
     } finally {
       if (job && jobs.get(jobKey) === job) jobs.delete(jobKey);
+      const factoryReason = detail && (["factory_stage", "local_proof"].includes(detail) ||
+        (test && ["test_scope", "test_policy_changed", "proof_changed", "untrusted_workspace", "checks_inactive"].includes(detail)));
+      if (!closed) checks?.reportReview?.(request.id, record?.decision ?? "skipped",
+        factoryReason && detail ? detail : record?.reason ?? "unavailable", test);
       if (!closed && record && state) {
         if (reviewed && state.turn === record.turn) {
           if (record.reason === "unknown") state.uncertain = true;

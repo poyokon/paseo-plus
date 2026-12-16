@@ -1,7 +1,7 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
-  FACTORY_PROVIDER_ID, factoryAdviseRpc, factoryControlRunRpc, factoryDeleteRunsRpc, factoryResolveGateRpc,
-  factoryRespondPermissionRpc, factorySettings, factorySnapshotRpc, factoryStartRunRpc, factoryWatchSubscription,
+  FACTORY_PROVIDER_ID, factoryAdviseRpc, factoryAppointRpc, factoryManageRpc, factoryControlRunRpc, factoryDeleteRunsRpc, factoryResolveGateRpc,
+  factoryRespondPermissionRpc, factoryPermissionShownRpc, factorySettings, factorySnapshotRpc, factoryStartRunRpc, factoryWatchSubscription,
 } from "../../shared/factory";
 import { DEFAULT_NEXT_PROMPT_SETTINGS, type NextPromptSettingsValues } from "../../shared/next-prompt";
 import { FactoryAdvisor } from "./advisor";
@@ -43,11 +43,26 @@ export function registerFactory(
     provider.remember({ agentId: agent.id, workspaceId: agent.workspaceId, cwd: agent.cwd, paseo });
   });
 
+  server.handle(factoryManageRpc, (input, { paseo }) => engine.manage(input, paseo));
+  server.handle(factoryAppointRpc, async (input, { paseo }) => {
+    if (input.action === "hire" && (!input.provider || !input.model)) throw new Error("请核对 Bot 模型");
+    return engine.appoint(input, paseo);
+  });
   server.handle(factorySnapshotRpc, ({ workspaceId }, { paseo }) => engine.snapshot(workspaceId, paseo));
   server.handle(factoryStartRunRpc, async (input, { paseo }) => ({ run: await engine.startRun(input, paseo) }));
-  server.handle(factoryResolveGateRpc, async (input, { paseo }) => ({ run: await engine.resolveGate(input, paseo) }));
-  server.handle(factoryControlRunRpc, async (input, { paseo }) => ({ run: await engine.controlRun(input, paseo) }));
+  server.handle(factoryResolveGateRpc, async (input, { paseo }) => {
+    if (input.expectedRevision === undefined) throw new Error("缺少门禁版本，请刷新看板");
+    return { run: await engine.resolveGate(input, paseo) };
+  });
+  server.handle(factoryControlRunRpc, async (input, { paseo }) => {
+    if (input.expectedRevision === undefined || !input.expectedStageId) throw new Error("缺少阶段或版本，请刷新看板");
+    const id = "panel:" + input.expectedRevision + ":" + input.action;
+    return { run: await engine.controlRun(input, paseo, { id, source: "panel", action: input.action }) };
+  });
   server.handle(factoryDeleteRunsRpc, input => engine.deleteRuns(input));
+  server.handle(factoryPermissionShownRpc, async input => ({
+    recorded: await engine.permissionShown(input.runId, input.key, input.surface),
+  }));
   server.handle(factoryRespondPermissionRpc, async (input, { paseo }) => ({
     run: await engine.respondPermission(input, paseo),
   }));

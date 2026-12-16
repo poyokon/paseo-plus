@@ -1563,3 +1563,67 @@ test("gateActionKinds exposes complete_local on release and no-remote review gat
   assert.deepEqual(gateActionKinds(implGate, false, false, false, true), ["approve", "reject_rework", "cancel"]);
   assert.equal(historyEventLabel("local_complete"), "本地交付结案");
 });
+
+test("M4 controls restrict unconfirmed stops to their original intent", () => {
+  const stopping = factoryRun({ status: "stopping", stopIntent: "pause" });
+  assert.deepEqual(controlActionKinds(stopping), []);
+  assert.equal(deriveStageStatus(stopping, "intake"), "stopping");
+  for (const stopIntent of ["pause", "cancel"] as const) {
+    const blocked = factoryRun({ status: "stop_unconfirmed", stopIntent });
+    assert.equal(needsUserAttention(blocked), true);
+    assert.deepEqual(controlActionKinds(blocked), [stopIntent]);
+    assert.equal(deriveRunStatus(blocked), "stop_unconfirmed");
+  }
+  assert.ok(!controlActionKinds(factoryRun({ status: "paused", stoppedAttempt: true })).includes("resume"));
+});
+
+test("M7 project test settings preserve neighboring policies and default to simulation", () => {
+  const defaults = FactorySettingsSchema.parse({});
+  assert.equal(defaults.projectTestModes, undefined);
+  const first = patchFactorySettings(defaults, { projectTestModes: { A: "reads" } });
+  const second = patchFactorySettings(first, { projectTestModes: { B: "verify" } });
+  assert.deepEqual(patchFactorySettings(second, { projectTestModes: { A: "off" } }).projectTestModes, { A: "off", B: "verify" });
+  assert.equal(FactorySettingsSchema.safeParse({ projectTestModes: { A: "all" } }).success, false);
+});
+
+test("M8 two feeds converge on appointment, intervention and permission receipts even after a delayed snapshot", t => {
+  const desktop = testStore();
+  const mobile = testStore();
+  for (const client of [desktop, mobile]) t.after(client.store.subscribe(() => {}));
+  const initial = { ...snapshot(factoryRun()), appointments: [] };
+  const updated = snapshot(factoryRun({ revision: 2, status: "paused", stoppedAttempt: true, permissionVersion: 1 }));
+  updated.appointments = [{ id: "vacant", role: "supervisor", scope: "factory", target: "*", action: "dismiss",
+    timing: "next", at: updatedAt, automatic: false, bot: null }];
+  updated.updatedAt = "2026-01-01T00:02:00.000Z";
+  const receipt = structuredClone(updated);
+  receipt.runs[0].permissionVersion = 2;
+  receipt.runs[0].permissionEvents = [{ key: "b".repeat(64), stage: "test", role: "tester", observedAt: updatedAt, panelAt: updatedAt }];
+  for (const event of [initial, updated, receipt]) desktop.watches[0].send(event);
+  for (const event of [receipt, initial, updated]) mobile.watches[0].send(event);
+  assert.deepEqual(desktop.store.read().snapshot, receipt);
+  assert.deepEqual(mobile.store.read().snapshot, receipt);
+  mobile.watches[0].close();
+  assert.equal(mobile.store.read().connectionState, "reconnecting");
+  assert.deepEqual(mobile.store.read().snapshot, receipt);
+});
+
+test("P1-02 release brief and stage flag unresolved defects until verified", () => {
+  const run = factoryRun({ status: "waiting_gate", currentStageId: "release_gate", pendingGate: gate });
+  const stage = run.stages.find(s => s.id === "test")!;
+  stage.status = "passed";
+  stage.artifacts.verificationCommands = ["test A"];
+  run.issueRounds = [{ stage: "test", at: run.updatedAt, found: ["B"], closed: [], evidence: [] }];
+  assert.notEqual(deriveStageStatus(run, "test"), "passed");
+  assert.ok(buildDecisionBrief(run).facts.some(f => f.tone === "warning" && f.label.includes("待核验")));
+  assert.ok(!buildDecisionBrief(run).facts.some(f => f.label.includes("测试通过")));
+  run.issueRounds.push({ stage: "test", at: run.updatedAt, found: [], closed: ["B"], evidence: ["test B"] });
+  assert.equal(deriveStageStatus(run, "test"), "passed");
+});
+
+test("P2-03 handoff controls only permit recovery after stop confirmation", () => {
+  const run = factoryRun({ status: "paused", stoppedAttempt: true, pendingHandoff: {
+    id: "replacement", role: "supervisor", version: 1, action: "dismiss",
+  } });
+  assert.deepEqual(controlActionKinds(run), ["finish_handoff", "abandon_handoff"]);
+  assert.deepEqual(controlActionKinds({ ...run, status: "stop_unconfirmed", stopIntent: "pause" }), ["pause"]);
+});

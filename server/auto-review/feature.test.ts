@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { access, link, mkdir, mkdtemp, readFile, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { registerHooks } from "node:module";
@@ -1203,7 +1204,9 @@ test("only the exact live factory turn may submit authorized local checks for re
     f.event.agent = { ...f.event.agent, background: true };
     f.snapshot.background = true;
     f.user.text = "factory prompt with untrusted stage output";
+    const decisions: string[] = [];
     const remove = registerLocalChecks("agent", {
+      reportReview: (_id, decision) => { decisions.push(decision); },
       cwd: project, workspaceId: scenario === "foreign" ? "another" : "ws",
       requirement: scenario === "restricted" ? "不要运行检查" : "添加筛选",
       messageId: f.user.clientMessageId, prompt: f.user.text, current: () => active,
@@ -1217,6 +1220,8 @@ test("only the exact live factory turn may submit authorized local checks for re
       await f.start();
       assert.equal(f.responses.length, scenario === "valid" ? 1 : 0, scenario);
       assert.equal(f.reviews.length, ["valid", "expired"].includes(scenario) ? 1 : 0, scenario);
+      if (scenario === "valid") assert.deepEqual(decisions, ["allow"]);
+      if (scenario === "push") assert.ok(!decisions.includes("allow"));
     } finally {
       remove();
       await f.dispose();
@@ -2281,5 +2286,95 @@ test("factory review preserves bounded tool identity and full command metadata",
   }
   for (const stage of ["intake", "design", "implement", "rework", "test", "deliver"] as const) {
     assert.deepEqual(await stageRequest(stage, command(resolveThread)), [0, 0], stage + " resolveThread");
+  }
+});
+
+test("M7 project test policy simulates without changing outcomes, isolates reads and rechecks scripts", async () => {
+  const script = join(project, "package.json");
+  const original = await readFile(script);
+  const source = "server/factory/state-machine.test.ts";
+  for (const [scenario, cmd, expected, calls] of [
+    ["shadow", "git status --short", 0, 1],
+    ["reads", "git status --short", 1, 0],
+    ["restored", "git status", 1, 0],
+    ["drift", "git status", 0, 0],
+    ["legacy", "git status", 0, 0],
+    ["reads", "cat " + source, 1, 0],
+    ["tool", source, 1, 0],
+    ["tool", join(project, source), 1, 0],
+    ["tool", "../server/other.ts", 0, 0],
+    ["report", "cat test-results/summary.json", 1, 0],
+    ["sensitive", "cat test-results/summary.json", 0, 0],
+    ["secret", "cat .env", 0, 0],
+    ["release", "git push origin feature", 0, 0],
+    ["plan", "git status", 0, 0],
+    ["off", "git status", 1, 1],
+    ["reads", "npm test", 0, 0],
+    ["verify", "npm test", 1, 1],
+    ["verify", "npm run check", 1, 1],
+    ["verify", "npm run build", 1, 1],
+    ["verify", "node --test " + source, 1, 1],
+    ["unsafe", "npm test", 0, 0],
+    ["compound", "git status && npm test", 0, 0],
+    ["foreign", "git status", 0, 0],
+    ["outside", "git status", 0, 0],
+    ["restricted", "git status", 0, 0],
+    ["changed", "npm test", 0, 1],
+    ["test_changed", "npm test", 0, 1],
+    ["test_added", "npm run check", 0, 1],
+    ["revoked", "npm test", 0, 1],
+    ["stale", "npm test", 0, 1],
+    ["deny", "npm test", 0, 1],
+    ["unknown", "cat /tmp/result.txt", 0, 0],
+  ] as const) {
+    let current = true;
+    let mode: "off" | "shadow" | "reads" | "verify" = scenario === "off" || scenario === "shadow" || scenario === "reads" ? scenario : "verify";
+    const f = fixture(async () => {
+      if (scenario === "test_changed") await writeFile(join(project, source), "// changed");
+      if (scenario === "test_added") await writeFile(join(project, "another.test.ts"), "");
+      if (scenario === "changed") await writeFile(script, JSON.stringify({ scripts: { test: "jest" } }));
+      if (scenario === "revoked") mode = "shadow";
+      if (scenario === "stale") current = false;
+      return scenario === "shadow" || scenario === "deny" ? { decision: "manual", risk: "high", authorization: "unclear" } : allow;
+    });
+    Object.assign(f.workspace, { projectId: scenario === "foreign" ? "other" : "p" });
+    f.event.agent = { ...f.event.agent, background: true };
+    f.snapshot.background = true;
+    f.snapshot.labels = { "paseo-plus.factory-run": "run", "paseo-plus.factory-role": "tester" };
+    f.user.text = "软件工厂｜测试｜验证｜轮次 msg_1\n任务需求：验证";
+    const reports: unknown[] = [];
+    const remove = registerLocalChecks("agent", {
+      cwd: project, workspaceId: "ws", runId: "run", stageId: "test", role: "tester",
+      messageId: f.user.clientMessageId,
+      prompt: ["restored", "drift", "legacy"].includes(scenario) ? "" : f.user.text, current: () => current,
+      requirement: scenario === "restricted" ? "禁止运行 git status" : "执行本地验证",
+      testPolicy: { projectId: "p", read: async () => mode, promptHash: scenario === "legacy" ? undefined :
+        createHash("sha256").update(f.user.text).digest("hex") },
+      reportReview: (_id, _review, _reason, test) => reports.push(test),
+    });
+    try {
+      if (scenario === "drift") f.user.text += " changed";
+      if (scenario === "plan") f.snapshot.currentModeId = "plan";
+      if (scenario === "report" || scenario === "sensitive") {
+        await mkdir(join(project, "test-results"), { recursive: true });
+        await writeFile(join(project, "test-results", "summary.json"), scenario === "report" ? "{}" : JSON.stringify({ password: "fixture" }));
+      }
+      const req = scenario === "tool" ? fileRequest("view_file", {}, { type: "read", filePath: cmd }) : command(cmd);
+      if (scenario === "outside") req.input = { ...req.input, BypassSandbox: true };
+      if (scenario === "unsafe") await writeFile(script, JSON.stringify({ scripts: { test: "jest", pretest: "other" } }));
+      if (cmd === "npm run build") await writeFile(script, JSON.stringify({ scripts: { build: "tsc" } }));
+      f.setRequest(req);
+      await f.start();
+      assert.equal(f.responses.length, expected, scenario + " " + cmd);
+      assert.equal(f.reviews.length, calls, scenario + " " + cmd);
+      if (scenario === "shadow") assert.deepEqual(reports, [{ mode: "shadow", category: "git", eligible: true }]);
+      assert.ok(!JSON.stringify(reports).includes(cmd));
+    } finally {
+      remove();
+      await f.dispose();
+      if (scenario === "test_changed") await writeFile(join(project, source), "");
+      if (scenario === "test_added") await rm(join(project, "another.test.ts"), { force: true });
+      await writeFile(script, original);
+    }
   }
 });

@@ -1,4 +1,4 @@
-import { SegmentedControl } from "../ui/primitives";
+import { centers, ManagementView, type Center as OverviewMode } from "./management";
 import {
   useHosts, useRpc, useWorkspaceLayout, useWorkspaces,
   type PluginScreenProps, type PluginSidebarItemProps,
@@ -28,7 +28,7 @@ import { FactoryOverviewToolbar } from "./overview-toolbar";
 import { FactoryRunRecordDetail, FactoryUrgentActions } from "./panel";
 import { openFactoryPanel, useFactoryFeed, useFactoryFeedReader, useFactorySnapshot } from "./store";
 
-type OverviewMode = "desk" | "all";
+
 
 const INITIAL_GROUP_LIMIT = 10;
 const isLiveWorkspace = (item: { readonly archivingAt: string | null }) => !item.archivingAt;
@@ -102,8 +102,10 @@ function ModeSwitch({ theme, mode, count, onChange }: {
   count: number;
   onChange(mode: OverviewMode): void;
 }) {
-  return <SegmentedControl theme={theme} value={mode} onChange={onChange}
-    options={[["desk", `${FACTORY_COPY.desk}  ${count}`], ["all", FACTORY_COPY.all]]} />;
+  return <View style={factoryStyles.row}>
+    {(Object.keys(centers) as OverviewMode[]).map(key => <FactoryGhostButton key={key} theme={theme}
+      active={mode === key} label={centers[key] + (key === "desk" ? " " + count : "")} onPress={() => onChange(key)} />)}
+  </View>;
 }
 
 function PendingTaskView({
@@ -276,7 +278,7 @@ export function FactoryOverviewScreen(props: PluginScreenProps) {
     setTrackedParam(paramRunId);
     setSelectedRunId(paramRunId);
   }
-  const [mode, setMode] = useState<OverviewMode>("desk");
+  const [mode, setMode] = useState<OverviewMode>(paramRunId ? "all" : "home");
   const [deskRunId, setDeskRunId] = useState<string | null>(null);
   const [showToolbar, setShowToolbar] = useState(false);
   const [filter, setFilter] = useState<OverviewFilterState>(DEFAULT_OVERVIEW_FILTER);
@@ -312,7 +314,7 @@ export function FactoryOverviewScreen(props: PluginScreenProps) {
   const deletableIds = new Set(deletableRunIds(filteredRuns));
   const selectedIds = new Set(selectedRunIds.filter(id => deletableIds.has(id)));
   if (!autoExitManaging && selectedIds.size !== selectedRunIds.length) setSelectedRunIds([...selectedIds]);
-  const detailBackLabel = mode === "desk" ? "返回待处理" : "返回全部任务";
+  const detailBackLabel = "返回" + centers[mode];
 
   function openRun(runId: string | null) {
     setSelectedRunId(runId);
@@ -399,8 +401,13 @@ export function FactoryOverviewScreen(props: PluginScreenProps) {
       ) : snapshot ? (
         <>
           <FactoryCard theme={theme} compact>
+            <FactoryText theme={theme} kind="title">软件工厂管理中心</FactoryText>
             <View style={[factoryStyles.row, { justifyContent: "space-between", gap: 10 }]}>
-              <ModeSwitch theme={theme} mode={mode} count={counts.attention} onChange={setMode} />
+              <ModeSwitch theme={theme} mode={mode} count={counts.attention} onChange={next => {
+                if (deleting) return;
+                if (next !== "all") { setManaging(false); setSelectedRunIds([]); }
+                setMode(next);
+              }} />
               <View style={factoryStyles.row}>
                 <FactoryGhostButton theme={theme} label={`${FACTORY_COPY.running}  ${counts.active}`}
                   active={mode === "all" && filter.status === "active"} onPress={() => selectStatusCounter("active")} />
@@ -410,7 +417,12 @@ export function FactoryOverviewScreen(props: PluginScreenProps) {
             </View>
           </FactoryCard>
 
-          {mode === "desk" ? (
+          {mode !== "desk" && mode !== "all" ? (
+            <FactoryErrorBoundary theme={theme} label={centers[mode]} key={mode}>
+              <ManagementView props={props} snapshot={snapshot} mode={mode} readOnly={readOnly || !hostOnline || deleting}
+                archived={id => isRunWorkspaceArchived(id, activeWorkspaceIds, hostOnline)} inspect={openRun} />
+            </FactoryErrorBoundary>
+          ) : mode === "desk" ? (
             currentDeskRun ? (
               <PendingTaskView
                 key={currentDeskRun.id}

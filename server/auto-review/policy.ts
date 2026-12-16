@@ -321,6 +321,30 @@ function toolOperation(request: Permission, cwd: string, stageReview = false): O
   };
 }
 
+export function testReadTarget(operation: Operation, cwd: string) {
+  if (operation.kind !== "tool" || operation.mcp || operation.detailType !== "read" ||
+      !["view_file", "read_file"].includes(operation.toolName) || !operation.filePath || operation.oldPath || operation.newPath ||
+      !Object.keys(operation.args).every(key => ["AbsolutePath", "file_path", "path", "StartLine", "EndLine"].includes(key))) return;
+  const path = operation.filePath.startsWith(cwd + "/") ? operation.filePath.slice(cwd.length + 1) : operation.filePath;
+  if (!localPath(path, false)) return;
+  return localOperation("cat " + path, false);
+}
+
+export function testCategory(operation: Operation, instruction: string, input: unknown) {
+  if (restriction(instruction) || /(?:仅限|只允许|只准|仅允许|只看|只查|只做|只修|禁止|不读|不看|不能|请勿|限于|\bonly\b|\bexcept\b)/i.test(instruction) ||
+      !input || typeof input !== "object" || ("IsDaemon" in input && (input.IsDaemon === true || input.IsDaemon === "true")) ||
+      (operation.kind !== "inspect" && operation.kind !== "test") || operation.outsideSandbox) return "other";
+  const { command, path } = operation;
+  if (path && /secret|token|session|passwd|auth|cookie|keychain|config|credential|\.env/i.test(path)) return "other";
+  if (operation.kind === "test" && /^(?:npm (?:test|run (?:test|check|typecheck|lint|build))|node --test [\w./-]+\.test\.[cm]?[jt]s)$/.test(command)) return "verification";
+  if (operation.kind !== "inspect") return "other";
+  if (/^git (?:status(?: --short(?: --branch)?| -sb| --porcelain)?|diff --(?:check|stat|name-only)|rev-parse HEAD|branch --show-current)$/.test(command)) return "git";
+  if (!path || !/^(?:cat|head|tail|wc -[lc]) /.test(command)) return "other";
+  if (/^(?:server|client|shared|src|tests?)\/.+\.[cm]?[jt]sx?$/.test(path)) return "source";
+  if (/^(?:test-results|coverage)\/(?:summary|coverage-summary|results)\.(?:json|txt)$/.test(path)) return "evidence";
+  return "other";
+}
+
 export function restriction(text: string) {
   return /禁止|不要|不许|不准|不得|别|先不|暂不|无需|不可|不能|不再|不允许|不执行|拒绝|勿|只读|仅本地|只在本地|\b(?:never|don['’]t|not|no|without|avoid|read.only|local only|forbid\w*)\b/i.test(text);
 }

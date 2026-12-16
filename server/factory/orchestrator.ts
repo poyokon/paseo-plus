@@ -3,11 +3,17 @@ import { workspaceMergeRepo } from "../auto-review/repository";
 import { stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { isDeepStrictEqual } from "node:util";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { ownsTurn, revokeTerm, stopState } from "./handoff";
+import { queryReport, issueReport } from "../../shared/factory-report";
+import type { FactoryManageInput } from "../../shared/factory";
+import { alreadyApplied, commandId, parseCommand } from "./commands";
+import { observePermission, permissionKey, recordPermission, shouldNotify } from "./permission-events";
 import { execCommand, type PluginNotifications } from "@getpaseo/plugin/server";
 import {
-  factoryDisplayName, FACTORY_LOCAL_CHECKS, FACTORY_ROLE_LABELS, FactorySettingsSchema,
-  type FactoryAgentPermission, type FactoryControlRunInput, type FactoryDeleteRunsInput, type FactoryOverviewSnapshot,
+  canCompleteLocalDelivery, appointedProfile, effectiveAppointment, FACTORY_ROLES, type FactoryAppointInput,
+  factoryDisplayName, reviewRetryRound, FACTORY_LOCAL_CHECKS, FACTORY_ROLE_LABELS, FactorySettingsSchema,
+  type FactoryAgentPermission, type FactoryCommandReceipt, type FactoryControlRunInput, type FactoryDeleteRunsInput, type FactoryOverviewSnapshot,
   type FactoryResolveGateInput, type FactoryRespondPermissionInput, type FactoryRole,
   type FactoryUnfinishedWorker, type FactoryRun, type FactorySettings, type FactoryStartRunInput,
 } from "../../shared/factory";
@@ -20,12 +26,14 @@ import {
   type DetectedIssueTarget, type IssueCommandRunner, type IssueDraftInput,
 } from "./issue";
 import {
-  applyControlAction, applyGateDecision, applyStageFailure, applyStageResult,
+  intervene, applyControlAction, applyGateDecision, applyStageFailure, applyStageResult,
   bindRunIssue, bindStageAgent, canLookupIssue, createFactoryRun, getStageOwnerRole,
   manualCompleteTarget, recordCompletionNote, refreshIssueConfirmation, refreshClosingConfirmation,
   reviewPullTarget, reviewTarget, setPendingPermission,
   type IssueConfirmRequest, type RunIssueBinding,
 } from "./state-machine";
+import { bindReviewRepository, checkLocalDelivery } from "./local-delivery";
+import { AppointmentBook } from "./appointments";
 import { FactoryStore, retainRuns } from "./store";
 import { formatVerdictInstruction, isAutomatic, parseStageVerdict, type AutomaticStage } from "./verdict";
 
@@ -54,6 +62,15 @@ type Options = {
 };
 
 const now = () => new Date().toISOString();
+
+function handoffIntent(run: FactoryRun, version: number, action: FactoryAppointInput["action"],
+  profile?: ReturnType<typeof profileInfo>): NonNullable<FactoryRun["pendingHandoff"]> {
+  const role = run.currentRole;
+  return {
+    id: randomUUID(), role, action, version, termId: run.roleAgents[role]?.termId,
+    candidate: profile && { id: profile.id, name: profile.name, provider: profile.provider, model: profile.model },
+  };
+}
 const FACTORY_RUN_LABEL = "paseo-plus.factory-run";
 
 function issueRequest(target: DetectedIssueTarget, draft: { title: string; body: string }): IssueConfirmRequest {
@@ -196,7 +213,7 @@ async function waitForPermissionCleared(
 }
 
 function canReviewChecks(run: FactoryRun) {
-  return run.reviewLocalChecks && reviewRequirement(run) !== null && run.gatePolicy === "strict-gates" && isAutomatic(run.currentStageId) &&
+  return !run.specialist && !run.limitedFix && run.reviewLocalChecks && reviewRequirement(run) !== null && run.gatePolicy === "strict-gates" && isAutomatic(run.currentStageId) &&
     (run.reviewStageActions || ["implement", "test", "rework"].includes(run.currentStageId));
 }
 
@@ -214,6 +231,7 @@ function reviewRequirement(run: FactoryRun) {
       const split = detail.indexOf("：");
       gate = split > 0 ? { stage: stageId, summary: detail.slice(split + 1) } : undefined;
     } else if (event === "supplement") {
+      if (!explicitNote) return null;
       messages.push(stripPaseoFooter(detail));
     } else if (event === "reject_rework" || event === "approve") {
       if (explicitNote) messages.push(stripPaseoFooter(detail));
@@ -239,6 +257,10 @@ function promptHistory(run: FactoryRun) {
     if (event === "waiting_gate") gates.set(stageId, detail.slice(detail.indexOf("：") + 1));
     if ((event === "approve" || event === "reject_rework") && !explicitNote && gates.get(stageId) === detail) continue;
     if (!detail.trim()) continue;
+    if (event === "supplement" && !explicitNote) {
+      history.push({ stageId, event: "unverified_supplement", detail });
+      continue;
+    }
     if (human.has(event)) feedback.push({ stageId, event, detail });
     if (summaries.has(event)) history.push({ stageId, event, detail });
   }
@@ -310,10 +332,11 @@ export function stagePrompt(run: FactoryRun, messageId: string, mode?: string | 
     ...(id === "review" || id === "closing" ? { deliveryReport: run.deliveryReport } : {}),
     ...(id === "review" ? { prTitle: run.prTitle, prBody: run.prBody } : {}),
     prUrl: run.prUrl, reviewUrl: run.reviewUrl, confirmedTarget, reworkCount: run.reworkCount,
-    stages: run.stages.filter(stage => (stage.findings.length && (stage.id === id || stage.status === "rework")) ||
+    stages: run.limitedFix && id === "rework" ? [{ id, findings: run.limitedFix }] : run.stages.filter(stage => (stage.findings.length && (stage.id === id || stage.status === "rework")) ||
       (["test", "rework", "deliver", "review", "closing"].includes(id) && stage.finishedAt &&
        ["implement", "rework", "test", "review"].includes(stage.id)))
       .map(({ id, findings, artifacts }) => ({ id, findings, artifacts })),
+    ...(id === "test" || run.specialist ? { unresolved: issueReport(run).items } : {}),
     ...promptHistory(run),
   };
   return [
@@ -329,8 +352,9 @@ export function stagePrompt(run: FactoryRun, messageId: string, mode?: string | 
       ? "已启用按阶段审核，遵守当前模式、人工门禁与用户限制，禁止自行切换模式。"
       : "本地检查按项目需要单条执行，优先选用：" + FACTORY_LOCAL_CHECKS.join("、") + "。不要串联命令。测试会执行项目代码。仅 Gemini Auto 可自动审核。" +
       (mode === "plan" ? "当前为 Plan 模式，需人工授权，禁止切换模式。" : "")] : []),
-    ...(run.reviewLocalChecks && reviewRequirement(run) === null ? ["旧打回意见来源不明，暂停自动授权，操作需人工确认。"] : []),
-    tasks[id],
+    ...(run.reviewLocalChecks && reviewRequirement(run) === null ? ["旧意见来源不明，暂停自动授权，操作需人工确认。"] : []),
+    run.specialist ? "架构专项复核：只读分析问题根因、继续投入价值与验证建议，不修改文件，结论写入 designNotes。" :
+      run.limitedFix && id === "rework" ? "仅允许修复以下问题，其他问题保持原状，逐项验证：" + JSON.stringify(run.limitedFix) : tasks[id],
     formatVerdictInstruction(id),
   ].join("\n");
 }
@@ -489,6 +513,7 @@ async function readTimeline(agent: Agent, messageId: string, current: () => bool
 export class FactoryOrchestrator {
   private readonly options: Options;
   private readonly store: FactoryStore;
+  private readonly staff: AppointmentBook;
   private readonly ready: Promise<void>;
   private runs = new Map<string, FactoryRun>();
   private readonly subscribers = new Set<Subscriber>();
@@ -512,7 +537,9 @@ export class FactoryOrchestrator {
   constructor(options: Options) {
     this.options = options;
     this.store = options.store ?? new FactoryStore();
-    this.ready = this.store.load().then(runs => {
+    this.staff = new AppointmentBook(this.store.appointmentPath);
+    this.ready = Promise.all([this.store.load(), this.staff.load()]).then(([runs]) => {
+      this.staff.verifyAssignments(runs);
       for (const run of runs) this.runs.set(run.id, run);
     });
     void this.ready.catch(error => console.warn("[factory] load", error));
@@ -578,13 +605,20 @@ export class FactoryOrchestrator {
         workers.set(worker.agentId, worker);
       }
     }
+    const roleBindings = resolveRoleBindings(this.profiles, this.settings.roleProfileIds);
+    for (const role of FACTORY_ROLES) {
+      const entry = effectiveAppointment(this.staff.history, role);
+      if (this.staff.warning) roleBindings[role] = null;
+      else if (entry) roleBindings[role] = appointedProfile(entry, this.profiles)?.id ?? null;
+    }
     return {
+      appointments: this.staff.history, appointmentWarning: this.staff.warning,
       storageWarning: this.store.storageWarning,
       unfinishedWorkers: [...workers.values()],
       runs: [...this.runs.values()].filter(run => !workspaceId || run.workspaceId === workspaceId)
         .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)),
       profiles: this.profiles,
-      roleBindings: resolveRoleBindings(this.profiles, this.settings.roleProfileIds),
+      roleBindings,
       updatedAt: now(),
     };
   }
@@ -630,6 +664,12 @@ export class FactoryOrchestrator {
   async getRun(id: string) {
     await this.ready;
     return this.runs.get(id) ?? null;
+  }
+
+  async workspaceReportRuns(workspaceId: string) {
+    await this.ready;
+    return this.overview(workspaceId).runs.filter(run => !run.providerAgentId &&
+      ["running", "paused", "waiting_gate", "stopping", "stop_unconfirmed"].includes(run.status));
   }
 
   async providerRun(agentId: string, workspaceId: string) {
@@ -755,23 +795,35 @@ export class FactoryOrchestrator {
     return { ...resolved, created: false, expectedUrl };
   }
 
+  private checkReviewRetry(run: FactoryRun, checked?: string) {
+    const round = reviewRetryRound(run);
+    if (round && !run.stoppedAttempt) {
+      throw new Error("请先停止原评审岗位，再核对推送、PR 和评审结果");
+    }
+    if (round && round !== checked) throw new Error("请在看板核对本轮远端提交结果后确认重试");
+  }
+
   private async prepareRetry(next: FactoryRun) {
     if (next.currentStageId !== "closing" || next.status !== "running") return next;
     const binding = await this.lookupRequestedIssue(next);
     if (binding) next = bindRunIssue(next, binding, now());
     const target = await this.verifiedTarget(next);
     const confirmed = next.stages.find(s => s.id === "close_gate" && s.status === "passed")?.confirmedMerge;
-    if (target && isDeepStrictEqual(confirmed, target)) return next;
-    if (!target || !await this.readPullState(next, target)) {
+    const remote = target && await this.readPullState(next, target);
+    if (remote === "merged") {
+      return applyStageFailure(next, "closing", "远端 PR 已合并，请人工核验完成，禁止重复执行合并", now());
+    }
+    if (!target || remote !== "open") {
       return applyStageFailure(next, "closing", "无法重新核验仓库、关联 Issue 或已审 PR，请人工核对后重试或打回返工", now());
     }
+    if (isDeepStrictEqual(confirmed, target)) return next;
     return refreshClosingConfirmation(next, target, now());
   }
 
   async resolveWorkerContext(agentId: string, runId?: string): Promise<LocalChecks | undefined> {
     await this.ready;
     const run = runId && this.runs.get(runId);
-    if (!run || !run.reviewStageActions || !canReviewChecks(run)) return;
+    if (this.staff.warning || !run || !run.reviewStageActions || !canReviewChecks(run)) return;
     const stage = run.stages.find(item => item.id === run.currentStageId);
     if (!stage?.clientMessageId || stage.agentId !== agentId || stage.status !== "running") return;
     const bound = run.history.findLastIndex(item => item.event === "agent_bound");
@@ -781,14 +833,9 @@ export class FactoryOrchestrator {
     const approvedMerge = target?.platform === "github" ? target : undefined;
     const current = () => {
       const latest = this.runs.get(run.id);
-      const latestStage = latest?.stages.find(item => item.id === stage.id);
       return Boolean(
-        !this.closed && latest && latest.status === "running" && !latest.completedAt &&
-        latest.currentStageId === stage.id && latest.currentRole === run.currentRole &&
+        !this.closed && latest && ownsTurn(latest, run, agentId) && !latest.completedAt &&
         latest.reviewStageActions === true && canReviewChecks(latest) &&
-        latest.activeAgentId === agentId && latest.roleAgents[latest.currentRole]?.agentId === agentId &&
-        latestStage?.status === "running" && latestStage.agentId === agentId &&
-        latestStage.clientMessageId === stage.clientMessageId &&
         latest.history.filter(entry => entry.event === "supplement").length === supplements &&
         (!target || (isDeepStrictEqual(target, reviewTarget(latest)) &&
           isDeepStrictEqual(target, latest.stages.find(s => s.id === "close_gate" && s.status === "passed")?.confirmedMerge))),
@@ -797,6 +844,7 @@ export class FactoryOrchestrator {
     if (!current()) return;
     return {
       workspaceId: run.workspaceId, cwd: run.cwd, messageId: stage.clientMessageId, prompt: "",
+      testPolicy: this.testPolicy(run), reportReview: this.reviewReporter(run, agentId),
       runId: run.id, requirement: reviewRequirement(run)!, approvedMerge, stageId: stage.id, role: run.currentRole,
       cleanupWorktreeOnClose: run.cleanupWorktreeOnClose, current,
     };
@@ -872,7 +920,11 @@ export class FactoryOrchestrator {
     });
   }
 
-  private commit(run: FactoryRun, schedule?: PaseoApi, resume = false) {
+  private async commit(run: FactoryRun, schedule?: PaseoApi, resume = false) {
+    if (schedule && run.pendingGate && (run.pendingGate.kind === "release" ||
+        (run.currentStageId === "review" && run.pendingGate.kind === "manual_intervention"))) {
+      run = await checkLocalDelivery(run, this.options.execCommand);
+    }
     const isUpdate = this.runs.has(run.id);
     return this.queueWrite(async () => {
       const previous = this.runs.get(run.id);
@@ -882,7 +934,7 @@ export class FactoryOrchestrator {
       const retained = retainRuns(candidate.values());
       const next = new Map(retained.map(item => [item.id, item]));
       for (const item of candidate.values()) {
-        if (!next.has(item.id) && ["running", "paused", "waiting_gate"].includes(item.status)) {
+        if (!next.has(item.id) && ["running", "paused", "waiting_gate", "stopping", "stop_unconfirmed"].includes(item.status)) {
           throw new Error("最多同时保留 50 条未结束流水线，请先结束部分任务");
         }
       }
@@ -943,14 +995,19 @@ export class FactoryOrchestrator {
     }
   }
 
-  async startRun(input: StartInput, paseo: PaseoApi) {
+  async startRun(input: StartInput, paseo: PaseoApi, command?: FactoryCommandReceipt) {
     const id = randomUUID();
     return this.enqueue("workspace:" + input.workspaceId, async () => {
-      if (input.providerAgentId && await this.providerRun(input.providerAgentId, input.workspaceId)) {
+      if (this.staff.warning) throw new Error(this.staff.warning);
+      const existing = input.providerAgentId && await this.providerRun(input.providerAgentId, input.workspaceId);
+      if (existing) {
+        if (command && alreadyApplied(existing, command)) return existing;
         throw new Error("此会话已关联流水线");
       }
       const active = [...this.runs.values()].some(run => run.workspaceId === input.workspaceId &&
         ["running", "waiting_gate", "paused"].includes(run.status));
+      if ([...this.runs.values()].some(run => run.workspaceId === input.workspaceId &&
+          (run.status === "stopping" || run.status === "stop_unconfirmed"))) throw new Error("旧岗位停止未确认");
       if (active) throw new Error("此工作区已有进行中的流水线");
       if (this.workspaceDispatches.has(input.workspaceId) || this.stoppingWorkspaces.has(input.workspaceId) ||
           (await this.scanWorkers(paseo)).some(worker => worker.workspaceId === input.workspaceId) ||
@@ -973,8 +1030,15 @@ export class FactoryOrchestrator {
         issueTrackerMode: input.issueTrackerMode ?? settings.issueTrackerMode,
         issueNumber: input.issueNumber,
       }, now());
-      return this.commit(run, paseo);
+      if (workspace.projectId) run.projectId = workspace.projectId;
+      if (command) run.history[0].command = command;
+      return this.commit(await checkLocalDelivery(run, this.options.execCommand), paseo);
     });
+  }
+
+  private async reserveIssueSubmission(run: FactoryRun) {
+    if (run.issueSubmissionPending) throw new Error("建单结果未知，请人工核对，禁止重复提交");
+    await this.commit({ ...run, issueSubmissionPending: true, revision: run.revision + 1, updatedAt: now() });
   }
 
   private async prepareIssueAfterIntake(run: FactoryRun, draftInput?: IssueDraftInput): Promise<{
@@ -990,6 +1054,8 @@ export class FactoryOrchestrator {
     const details = issueRequest(target, draft);
     if (target.visibility === "private" || !this.settings.confirmPublicRepoIssue) {
       await this.checkStorage();
+      if (run.issueSubmissionPending) return { confirmation: { ...details, summary: "建单结果未知，请核对后跳过建单" } };
+      await this.reserveIssueSubmission(this.requireRun(run.id));
       try {
         const created = await createRemoteIssue(run.cwd, target, draft.title, draft.body, this.options.execCommand);
         return { binding: { ...created, created: true } };
@@ -1065,11 +1131,13 @@ export class FactoryOrchestrator {
   }
 
   private async resumeOriginalWorker(previous: FactoryRun, next: FactoryRun, paseo: PaseoApi) {
+    if (this.staff.warning) throw new Error(this.staff.warning);
     const record = previous.stages.find(item => item.id === previous.currentStageId);
     if (!record?.clientMessageId || !record.agentId || record.role !== previous.currentRole ||
         previous.roleAgents[previous.currentRole]?.agentId !== record.agentId) {
       throw new Error("缺少原岗位或轮次标识，请核对后显式重试");
     }
+    if (!ownsTurn(next, previous, record.agentId)) throw new Error("原岗位任期已失效，禁止恢复");
     const agent = paseo.agents.ref(record.agentId);
     let queued: number;
     try {
@@ -1087,19 +1155,31 @@ export class FactoryOrchestrator {
     let cleanup: FactoryRun | null = null;
     const committed = await this.enqueue(input.runId, async () => {
       let run = this.requireRun(input.runId);
+      if (input.expectedRevision !== undefined && run.revision !== input.expectedRevision) throw new Error("门禁版本已更新，请刷新后重试");
       if (run.status !== "waiting_gate" || !input.gateId || run.pendingGate?.id !== input.gateId || run.pendingGate.stageId !== run.currentStageId) throw new Error("门禁已失效");
       if (input.action === "complete_verified") {
         const outcome = await this.completeVerifiedRun(run, timestamp => applyGateDecision(run, input, timestamp), paseo);
         cleanup = outcome.cleanup;
         return outcome.committed;
       }
-      if (input.action === "complete_local") {
-        const next = applyGateDecision(run, input, now());
-        await this.checkStorage();
-        if (run.pendingGate.kind === "manual_intervention") {
-          await this.stopWorker(run, paseo);
+      if (input.action === "recheck_delivery") {
+        if (input.expectedRevision !== run.revision || !(run.pendingGate.kind === "release" ||
+            (run.pendingGate.kind === "manual_intervention" && run.currentStageId === "review"))) {
+          throw new Error("请在当前交付或评审门禁重新核验");
         }
-        return this.commit(next, paseo);
+        const checked = await checkLocalDelivery(run, this.options.execCommand);
+        return this.commit({ ...checked, revision: run.revision + 1, updatedAt: now() });
+      }
+      if (input.action === "complete_local") {
+        if (!canCompleteLocalDelivery(run)) throw new Error("无法确认远端 PR 状态，不能本地结案");
+        await this.checkStorage();
+        if (run.pendingGate.kind === "manual_intervention") await this.stopWorker(run, paseo);
+        const checked = await checkLocalDelivery(run, this.options.execCommand);
+        if (!canCompleteLocalDelivery(checked) || (run.localDelivery === "local" && checked.localDelivery !== "local")) {
+          await this.commit({ ...checked, revision: run.revision + 1, updatedAt: now() });
+          throw new Error("远端状态变化或无法确认无 PR，已保留任务，请重新核验");
+        }
+        return this.commit(applyGateDecision(checked, input, now()), paseo);
       }
       if (run.pendingGate.kind === "close" && input.action === "approve" &&
           run.pendingGate.mergeTarget?.issue !== undefined &&
@@ -1107,6 +1187,7 @@ export class FactoryOrchestrator {
         throw new Error("收尾目标或工作区仓库已变化，请人工核对并重新评审");
       }
       if (run.pendingGate.kind === "issue_confirm" && input.action === "approve") {
+        if (run.issueSubmissionPending) throw new Error("建单结果未知，请人工核对，禁止重复提交");
         await this.checkStorage();
         const target = await detectIssueTarget(run.cwd, run.issueTrackerMode, this.options.execCommand);
         const frozen = run.pendingGate.issueTarget;
@@ -1132,10 +1213,14 @@ export class FactoryOrchestrator {
           await this.commit(refreshIssueConfirmation(run, request, now()));
           throw new Error("建单目标或草稿已变化，未创建 Issue，请核对新门禁并重新确认");
         }
+        await this.reserveIssueSubmission(run);
+        run = this.requireRun(run.id);
         const created = await createRemoteIssue(run.cwd, target, title, body, this.options.execCommand);
         run = bindRunIssue(run, { ...created, created: true }, now());
+        delete run.issueSubmissionPending;
       }
       const next = applyGateDecision(run, input, now());
+      if (run.pendingGate?.kind === "issue_confirm" && input.action === "skip") delete next.issueSubmissionPending;
       if (run.pendingGate?.kind === "close" && input.action === "approve" && run.pendingGate.mergeTarget?.issue === undefined) {
         return this.commit(applyStageFailure(next, "closing",
           "收尾目标未确认，已暂停执行。请核对仓库、关联 Issue 和评审证据，再重试以重新确认目标", now()), paseo);
@@ -1147,7 +1232,12 @@ export class FactoryOrchestrator {
       }
       if (run.pendingGate?.kind === "manual_intervention") {
         await this.checkStorage();
+        if (input.action === "approve" && reviewRetryRound(run)) {
+          const paused: FactoryRun = { ...run, status: "paused", pendingGate: null, stoppedAttempt: true };
+          return this.commitAndStop(run, paused, paseo);
+        }
         await this.stopWorker(run, paseo);
+        revokeTerm(next, run.currentRole);
         if (input.action === "approve") return this.commit(await this.prepareRetry(next), paseo);
       }
       return this.commit(next, paseo);
@@ -1158,16 +1248,188 @@ export class FactoryOrchestrator {
     return this.runs.get(committed.id) ?? committed;
   }
 
-  async controlRun(input: FactoryControlRunInput, paseo: PaseoApi) {
+  async manage(input: FactoryManageInput, paseo: PaseoApi, receipt?: FactoryCommandReceipt): Promise<{ message: string; confirmation?: string }> {
+    await this.ready;
+    const { runId, expectedRevision, text, confirmation } = input;
+    const run = this.requireRun(runId);
+    if (run.revision !== expectedRevision) throw new Error("任务已更新，请重新确认");
+    const plan = parseCommand(text, run);
+    if (plan.action === "reply") return { message: plan.text };
+    if (run.pendingHandoff) throw new Error("请先在看板处理待办交接");
+    if (run.completedAt || run.stopIntent || run.issueSubmissionPending) throw new Error("已结束或正在核验停止及外部提交");
+    if (plan.action === "start") throw new Error("已有任务");
+    const { action } = plan;
+    const command = receipt ?? { action, id: commandId(runId, JSON.stringify([expectedRevision, text])), source: "panel" as const };
+    const preview = (detail: string, identity = "") => {
+      const message = run.title + " · " + run.id + " · v" + expectedRevision + "\n" + detail;
+      const key = commandId(runId, JSON.stringify([message, text, identity]));
+      if (!confirmation) return { message, confirmation: key };
+      if (confirmation !== key) throw new Error("指令或候选人已变化，请重新确认");
+    };
+    const result = (updated: FactoryRun) => ({ message: "已记录「" + text + "」 · v" + updated.revision + "\n" + queryReport(updated, "主管汇报") });
+    if (plan.action === "supplement") {
+      const proposal = preview("下一轮派发生效：" + plan.detail);
+      return proposal ?? result(await this.supplement(runId, plan.detail, expectedRevision, command));
+    }
+    if (!("findings" in plan)) {
+      if (plan.action === "retry_stage" && reviewRetryRound(run)) throw new Error("请在看板核验远端提交");
+      const proposal = preview(text);
+      return proposal ?? result(await this.controlRun({ runId, expectedRevision, expectedStageId: run.currentStageId, action: plan.action }, paseo, command));
+    }
+    const escalation = run.pendingGate?.kind === "rework_escalation";
+    if (plan.action !== "hold" && (run.specialist || (!escalation &&
+        (run.pendingGate || !["running", "paused"].includes(run.status) || !["implement", "test", "rework", "deliver"].includes(run.currentStageId))))) {
+      throw new Error("请先处理当前门禁或完成专项复核");
+    }
+    if (plan.action === "scope" && !escalation && run.currentStageId !== "rework") throw new Error("仅在返工阶段或返工超限时可限定修复范围");
+    if (plan.action === "retest" && !escalation && run.currentStageId !== "test") throw new Error("仅测试阶段或返工超限时可换人复测");
+    let bot: ReturnType<typeof profileInfo> | undefined;
+    const version = this.staff.history.length;
+    if (plan.action === "retest") {
+      const { profiles } = await this.refresh(paseo);
+      const candidates = profiles.map(profileInfo).filter(p => p.model && p.id !== run.roleAgents.tester?.profileId &&
+        (plan.detail ? p.name === plan.detail : /测试|tester|\bqa\b/i.test(p.name)));
+      if (candidates.length !== 1) throw new Error("请指定唯一的新测试预设，例如「换个测试重新检查：预设名」");
+      bot = candidates[0];
+    }
+    const selected = bot;
+    const detail = selected ? "本任务换人复测：" + selected.name + " / " + selected.provider + " / " + selected.model : plan.detail;
+    const proposal = preview((run.status === "running" || run.detached ? "先确认原岗位停止。 " : "") + detail,
+      selected ? JSON.stringify([version, selected]) : "");
+    if (proposal) return proposal;
+    return this.enqueue(runId, async () => {
+      let current = this.requireRun(runId);
+      if (alreadyApplied(current, command)) return result(current);
+      if (current.revision !== expectedRevision) throw new Error("任务已更新，请重新确认");
+      await this.checkStorage();
+      if (current.status === "running" || current.detached) {
+        if (selected) await this.enqueue("appointments", () => this.staff.check(version));
+        const paused = applyControlAction(current, { runId, action: "pause", note: "管理干预" }, now());
+        if (selected) paused.pendingHandoff = handoffIntent(current, version, "hire", selected);
+        current = await this.commitAndStop(current, paused, paseo);
+      }
+      if (selected) {
+        await this.enqueue("appointments", async () => {
+          await this.staff.check(version);
+          await this.staff.append({ scope: "run", target: runId, role: "tester", timing: "now", action: "hire", automatic: false }, selected, current.pendingHandoff?.id);
+        });
+        this.broadcast();
+      }
+      const next = intervene(current, plan.action, detail, plan.findings, now());
+      if (selected) delete next.pendingHandoff;
+      next.history[current.history.length].command = command;
+      return result(await this.commit(next, paseo));
+    });
+  }
+
+  async appoint(input: FactoryAppointInput, paseo: PaseoApi) {
+    const { role, scope, action, timing, runId } = input;
+    if (scope === "factory" ? runId !== undefined : !runId) throw new Error("任命范围不匹配");
+    if (timing === "now" && scope !== "run") throw new Error("立即换人仅适用于指定任务");
+    if ((action === "hire") !== Boolean(input.profileId)) throw new Error("请核对任命的 Bot");
+    return this.enqueue(runId ?? "factory-defaults", async () => {
+      const previous = runId ? this.requireRun(runId) : undefined;
+      if (previous && (previous.revision !== input.expectedRevision ||
+          (scope === "run" && (previous.completedAt || previous.stopIntent)))) {
+        throw new Error("任务已更新、已结束或正在停止，请刷新后核对");
+      }
+      if (previous?.pendingHandoff) throw new Error("请先处理待办交接");
+      const target = scope === "factory" ? "*" : scope === "run" ? previous?.id : previous?.projectId;
+      if (scope === "project" && previous && (await paseo.workspaces.ref(previous.workspaceId).refresh())?.projectId !== target) {
+        throw new Error("工作区项目已变化，请刷新并核对");
+      }
+      if (!target) throw new Error("无法确认项目身份，不能修改项目任命");
+      await this.enqueue("appointments", () => this.staff.check(input.expectedVersion));
+      await this.checkStorage();
+      let profile;
+      if (action === "hire") {
+        const { profiles } = await this.refresh(paseo);
+        profile = profiles.find(item => item.id === input.profileId);
+        if (!profile || (input.provider !== undefined && profile.provider !== input.provider) ||
+            (input.model !== undefined && profile.model !== input.model)) throw new Error("所选 Bot 预设不可用或已变化，请重新选择");
+      }
+      const candidate = profile && profileInfo(profile);
+      let parked: FactoryRun | undefined;
+      if (previous && previous.currentRole === role && timing === "now") {
+        if (previous.status === "running" || previous.detached) {
+          const paused = applyControlAction(previous, { runId: previous.id, action: "pause", note: "岗位交接" }, now());
+          paused.pendingHandoff = handoffIntent(previous, input.expectedVersion, action, candidate);
+          parked = await this.commitAndStop(previous, paused, paseo);
+        } else if (previous.pendingGate?.kind === "manual_intervention" &&
+            previous.stages.find(stage => stage.id === previous.currentStageId)?.agentId) {
+          if (previous.pendingGate.reviewState === "merged" || previous.pendingGate.reviewState === "closed") {
+            throw new Error("原评审已结束，请先处理门禁");
+          }
+          const paused: FactoryRun = { ...previous, status: "paused", pendingGate: null };
+          paused.pendingHandoff = handoffIntent(previous, input.expectedVersion, action, candidate);
+          parked = await this.commitAndStop(previous, paused, paseo);
+        }
+      }
+      const appointment = await this.enqueue("appointments", async () => {
+        if (this.staff.history.slice(input.expectedVersion).some(entry => entry.role === role &&
+            ((entry.scope === scope && entry.target === target) || action === "inherit"))) {
+          throw new Error("任职记录已更新，请刷新后重试");
+        }
+        return this.staff.append({ scope, target, role, action, timing, automatic: false }, candidate, parked?.pendingHandoff?.id);
+      });
+      this.broadcast();
+      let message = action === "dismiss" ? "已解聘，岗位保留空缺" :
+        action === "inherit" ? "已恢复上级或默认安排" : "已任命 " + appointment.bot!.name;
+      if (parked) {
+        parked = { ...parked, revision: parked.revision + 1, updatedAt: now() };
+        delete parked.pendingHandoff;
+      }
+      if (parked && action === "hire" && previous?.status === "running" &&
+          !["review", "closing"].includes(parked.currentStageId) && !parked.issueSubmissionPending) {
+        const next = applyControlAction(parked, { runId: parked.id, action: "retry_stage", note: "交接后重新执行当前阶段" }, now());
+        await this.commit(next, paseo);
+        message += "，已安排重试当前阶段";
+      } else if (parked) {
+        await this.commit(parked, paseo);
+        message += "，已确认停止，请核对成果后重试";
+      } else {
+        message += "，下次派工生效";
+      }
+      return { appointment, message };
+    });
+  }
+
+  async controlRun(input: FactoryControlRunInput, paseo: PaseoApi, command?: FactoryCommandReceipt) {
     let cleanup: FactoryRun | null = null;
     const committed = await this.enqueue(input.runId, async () => {
       const previous = this.requireRun(input.runId);
+      if (command && alreadyApplied(previous, command)) return previous;
+      if (previous.status === "stop_unconfirmed" && input.action === (previous.stopIntent ?? "pause")) {
+        if ((input.expectedRevision !== undefined && input.expectedRevision !== previous.revision) ||
+            (input.expectedStageId !== undefined && input.expectedStageId !== previous.currentStageId)) {
+          throw new Error("停止版本已更新，请刷新");
+        }
+        const paused: FactoryRun = { ...previous, status: "paused" };
+        const next = previous.stopIntent === "cancel"
+          ? applyControlAction(paused, { runId: previous.id, action: "cancel" }, now())
+          : structuredClone(paused);
+        return this.commitAndStop(previous, next, paseo, command);
+      }
+      const transition = (run: FactoryRun, action: FactoryControlRunInput, timestamp: string) => {
+        const next = applyControlAction(run, action, timestamp);
+        if (command) next.history[run.history.length].command = command;
+        return next;
+      };
+      if (input.action === "finish_handoff" || input.action === "abandon_handoff") {
+        const next = transition(previous, input, now());
+        await this.checkStorage();
+        const finish = input.action === "finish_handoff";
+        const profiles = finish && previous.pendingHandoff?.candidate ? (await this.refresh(paseo)).profiles.map(profileInfo) : [];
+        await this.enqueue("appointments", () => this.staff.recover(previous, profiles, finish));
+        return this.commit(next, paseo);
+      }
+      if (previous.pendingHandoff) throw new Error("请先处理待办交接");
       if (input.action === "complete_verified") {
-        const outcome = await this.completeVerifiedRun(previous, timestamp => applyControlAction(previous, input, timestamp), paseo);
+        const outcome = await this.completeVerifiedRun(previous, timestamp => transition(previous, input, timestamp), paseo);
         cleanup = outcome.cleanup;
         return outcome.committed;
       }
-      const next = applyControlAction(previous, input, now());
+      const next = transition(previous, input, now());
       await this.checkStorage();
       if (input.action === "resume") {
         return this.resumeOriginalWorker(previous, next, paseo);
@@ -1175,19 +1437,20 @@ export class FactoryOrchestrator {
       if (input.action === "pause" || input.action === "cancel") {
         return this.commitAndStop(previous, next, paseo);
       }
-      if (previous.status !== "running") {
+      if (input.action === "retry_stage") this.checkReviewRetry(previous, input.checkedReviewRound);
+      if (previous.status !== "running" && !previous.detached) {
         await this.stopWorker(previous, paseo);
+        revokeTerm(next, previous.currentRole);
         return this.commit(input.action === "retry_stage" ? await this.prepareRetry(next) : next, paseo);
       }
-      const paused = await this.commit(applyControlAction(previous, {
+      const paused = await this.commitAndStop(previous, applyControlAction(previous, {
         runId: input.runId, action: "pause", note: "等待原岗位结束",
       }, now()), paseo);
-      await this.stopWorker(paused, paseo);
       const expected = { expectedStageId: paused.currentStageId, expectedRevision: paused.revision };
       const confirmed = input.action === "skip_stage"
         ? { ...input, ...expected, version: paused.history.length }
         : { ...input, ...expected };
-      const restarted = applyControlAction(this.requireRun(input.runId), confirmed, now());
+      const restarted = transition(this.requireRun(input.runId), confirmed, now());
       return this.commit(input.action === "retry_stage" ? await this.prepareRetry(restarted) : restarted, paseo);
     });
     if (cleanup && !this.closed) {
@@ -1196,15 +1459,42 @@ export class FactoryOrchestrator {
     return this.runs.get(committed.id) ?? committed;
   }
 
-  private async commitAndStop(previous: FactoryRun, next: FactoryRun, paseo: PaseoApi) {
+  private async commitAndStop(previous: FactoryRun, next: FactoryRun, paseo: PaseoApi, command?: FactoryCommandReceipt) {
     if (previous.status === "waiting_gate" && previous.pendingGate?.kind !== "manual_intervention") {
       return this.commit(next, paseo);
     }
     this.stoppingWorkspaces.set(previous.workspaceId, stageWorker(previous));
     try {
-      await this.commit(next, paseo);
-      await this.stopWorker(previous, paseo).catch(error => console.warn("[factory] stop", error));
-      return next;
+      const intent = next.status === "canceled" ? "cancel" : "pause";
+      const stopping = await this.commit(stopState({ ...previous, pendingHandoff: next.pendingHandoff }, intent, now()), paseo);
+      try {
+        await this.stopWorker(previous, paseo);
+      } catch (error) {
+        await this.commit(stopState(stopping, intent, now(), true));
+        throw error;
+      }
+      const confirmed = structuredClone(next);
+      delete confirmed.stopIntent;
+      confirmed.revision = stopping.revision + 1;
+      confirmed.updatedAt = now();
+      revokeTerm(confirmed, previous.currentRole);
+      delete confirmed.detached;
+      if (confirmed.status === "paused") {
+        confirmed.stoppedAttempt = true;
+        const role = confirmed.roleAgents[confirmed.currentRole];
+        if (role) role.status = "idle";
+      }
+      const tail = confirmed.history.splice(previous.history.length);
+      confirmed.history = [...stopping.history];
+      for (const event of tail) {
+        confirmed.history.push({ ...event, id: confirmed.id + ":" + confirmed.history.length, at: confirmed.updatedAt });
+      }
+      if (!tail.length) confirmed.history.push({
+        id: confirmed.id + ":" + confirmed.history.length, at: confirmed.updatedAt, event: "pause",
+        stageId: confirmed.currentStageId, role: confirmed.currentRole, detail: "已确认停止", agentId: null,
+      });
+      if (command) confirmed.history.at(-1)!.command = command;
+      return this.commit(confirmed, paseo);
     } finally {
       this.stoppingWorkspaces.delete(previous.workspaceId);
       this.broadcast();
@@ -1219,6 +1509,7 @@ export class FactoryOrchestrator {
   private async stopWorker(run: FactoryRun, paseo: PaseoApi) {
     const entry = stageWorker(run);
     if (!entry) {
+      if (run.activeAgentId || this.launching.has(run.id)) throw new Error("旧岗位身份不完整，停止未确认");
       const workers = await this.scanWorkers(paseo, { runId: run.id });
       if (workers.some(worker => worker.workspaceId === run.workspaceId)) {
         this.broadcast();
@@ -1228,6 +1519,10 @@ export class FactoryOrchestrator {
     }
     const { agentId } = entry;
     try {
+      const stage = run.stages.find(item => item.id === run.currentStageId);
+      const role = run.roleAgents[run.currentRole];
+      if ((run.activeAgentId && run.activeAgentId !== agentId) ||
+          (role && (role.agentId !== agentId || role.termId !== stage?.termId))) throw new Error("岗位任期不匹配");
       const launched = await this.launching.get(run.id)?.catch(() => null);
       const agent = launched ?? paseo.agents.ref(agentId);
       if (agent.id !== agentId) throw new Error("岗位标识不匹配");
@@ -1238,12 +1533,14 @@ export class FactoryOrchestrator {
         if (workers.some(worker => worker.workspaceId === run.workspaceId)) throw new Error("工作区仍有旧岗位");
       } else {
         const worker = verifyWorker(run, agentId, snapshot.agent);
-        if (busy(worker) || (!worker.archivedAt && worker.status !== "closed" && (await agent.queue.list()).items.length)) {
+        if (await occupied(agent, worker)) {
           await agent.reload();
           const stopped = verifyWorker(run, agentId, (await agent.refresh())?.agent);
-          if (busy(stopped) || (!stopped.archivedAt && stopped.status !== "closed" && (await agent.queue.list()).items.length)) {
-            throw new Error("岗位仍在执行或存在排队任务");
-          }
+          if (await occupied(agent, stopped)) throw new Error("岗位仍在执行或存在排队任务");
+        }
+        const others = await this.scanWorkers(paseo, { runId: run.id });
+        if (others.some(item => item.runId === run.id && item.agentId !== agentId)) {
+          throw new Error("同一任务还有其他岗位未停止");
         }
       }
       this.unconfirmed.delete(agentId);
@@ -1256,41 +1553,103 @@ export class FactoryOrchestrator {
     }
   }
 
-  supplement(runId: string, detail: string) {
+  supplement(runId: string, detail: string, expectedRevision?: number, command?: FactoryCommandReceipt) {
     return this.enqueue(runId, async () => {
       const run = structuredClone(this.requireRun(runId));
+      if (command && alreadyApplied(run, command)) return run;
+      if (expectedRevision !== undefined && expectedRevision !== run.revision) throw new Error("任务版本已更新，请重新确认补充内容");
+      if (run.stopIntent) throw new Error("停止未确认，请先重新检查");
       if (run.completedAt) throw new Error("流水线已结束，请新建会话");
       run.revision++;
       run.updatedAt = now();
+      if (run.pendingGate) run.pendingGate.id = run.id + ":gate:" + run.history.length;
       run.history.push({
         id: run.id + ":" + run.history.length, at: run.updatedAt, stageId: run.currentStageId,
-        role: run.currentRole, event: "supplement", detail, agentId: run.activeAgentId,
+        role: run.currentRole, event: "supplement", detail, explicitNote: true, agentId: run.activeAgentId, ...(command && { command }),
       });
       return this.commit(run);
     });
   }
 
-  private async notifyPermission(run: FactoryRun, permission: FactoryAgentPermission) {
-    const result: { status: string } = await this.options.notifications.send({
-      title: factoryDisplayName(run) + "等待权限：" + FACTORY_ROLE_LABELS[permission.role],
-      body: run.title + " · " + permission.title,
-      key: "factory:perm:" + run.id + ":" + permission.permissionId,
-      open: { type: "workspace", workspaceId: run.workspaceId },
-      data: { runId: run.id, permissionId: permission.permissionId },
+  private testPolicy(run: FactoryRun): LocalChecks["testPolicy"] {
+    const projectId = run.projectId;
+    if (!projectId || run.currentStageId !== "test" || run.currentRole !== "tester" || !run.reviewStageActions ||
+        !run.roleAgents.tester?.termId || !canReviewChecks(run)) return;
+    const promptHash = run.stages.find(stage => stage.id === "test")?.testPromptHash;
+    return { projectId, promptHash, read: async () => {
+      const version = this.settingsVersion;
+      const settings = await this.options.settings();
+      if (version !== this.settingsVersion || this.staff.warning || this.runs.get(run.id)?.projectId !== projectId) {
+        throw new Error("测试授权上下文已变化");
+      }
+      const modes = settings.projectTestModes;
+      return modes && Object.hasOwn(modes, projectId) ? modes[projectId] : "shadow";
+    } };
+  }
+
+  private reviewReporter(bound: FactoryRun, agentId: string): NonNullable<LocalChecks["reportReview"]> {
+    return (requestId, review, reason, test) => {
+      const key = permissionKey(bound, agentId, requestId);
+      void this.enqueue(bound.id, async () => {
+        const run = this.runs.get(bound.id);
+        if (!run || !ownsTurn(run, bound, agentId)) return;
+        const prior = run.permissionEvents?.find(e => e.key === key) ?? observePermission(bound, key, now());
+        if (prior.review === "allow" || prior.review === "deny" ||
+            (prior.review === review && prior.reason === reason && isDeepStrictEqual(prior.test, test))) return;
+        await this.commit(recordPermission(run, { ...prior, review, reason, ...(test && { test }) }));
+      }).catch(() => console.warn("[factory] permission review record unavailable"));
+    };
+  }
+
+  permissionShown(id: string, key: string, surface: "panel" | "timeline") {
+    return this.enqueue(id, async () => {
+      const run = this.runs.get(id);
+      const event = run?.permissionEvents?.find(item => item.key === key);
+      if (!run || !event?.manualAt || run.pendingPermission?.eventKey !== key) return false;
+      const field = surface === "panel" ? "panelAt" : "timelineAt";
+      if (!event[field]) await this.commit(recordPermission(run, { ...event, [field]: now() }));
+      return true;
     });
-    if (result.status !== "sent" && result.status !== "suppressed" && result.status !== "deduplicated") {
-      console.warn("[factory] permission notification", result.status);
-    }
+  }
+
+  private async notifyPermission(run: FactoryRun, key: string) {
+    const attempt = run.permissionEvents?.find(e => e.key === key)?.notificationAttempts;
+    if (this.closed || !attempt || run.pendingPermission?.eventKey !== key) return;
+    const result: { status: string } = await this.options.notifications.send({
+      title: factoryDisplayName(run) + "等待权限：" + FACTORY_ROLE_LABELS[run.currentRole],
+      body: "请在工厂看板核对本次请求",
+      key: "factory:perm:" + key,
+      open: { type: "workspace", workspaceId: run.workspaceId },
+      data: { runId: run.id, eventKey: key },
+    }).catch(() => ({ status: "failed" as const }));
+    const notification = result.status === "sent" || result.status === "suppressed" || result.status === "deduplicated"
+      ? result.status : "failed";
+    await this.enqueue(run.id, async () => {
+      const latest = this.runs.get(run.id);
+      const event = latest?.permissionEvents?.find(e => e.key === key);
+      if (!this.closed && latest && event?.notification === "claimed" && event.notificationAttempts === attempt) {
+        await this.commit(recordPermission(latest, { ...event, notification }));
+      }
+    });
+    if (notification !== "failed" || this.closed || attempt >= 3) return;
+    await new Promise(resolve => setTimeout(resolve, attempt * 250));
+    const retry = await this.enqueue(run.id, async () => {
+      const latest = this.runs.get(run.id);
+      const event = latest?.permissionEvents?.find(e => e.key === key);
+      if (this.closed || latest?.status !== "running" || latest.pendingPermission?.eventKey !== key ||
+          event?.notification !== "failed" || event.notificationAttempts !== attempt || !shouldNotify(event, true)) return;
+      return this.commit(recordPermission(latest, { ...event, notification: "claimed", notificationAttempts: attempt + 1 }));
+    });
+    if (retry) await this.notifyPermission(retry, key);
   }
 
   private async awaitTurnWithPermissions(
     id: string,
-    token: number,
+    current: () => boolean,
     role: FactoryRole,
     agent: Agent,
     initial: Pick<WaitResult, "status" | "error">,
   ) {
-    const current = () => this.current(id, token);
     let result: Pick<WaitResult, "status" | "error"> = initial;
     while ((result.status === "permission" || result.status === "timeout") && current()) {
       const snap = await agent.refresh();
@@ -1337,17 +1696,32 @@ export class FactoryOrchestrator {
           continue;
         }
       }
-      const permission = toAgentPermission(agent.id, role, request);
-      await this.enqueue(id, async () => {
-        if (current()) await this.commit(setPendingPermission(this.requireRun(id), permission, now()));
+      const key = permissionKey(this.requireRun(id), agent.id, request.id);
+      const settings = await this.options.settings().catch(() => this.settings);
+      if (!current()) return result;
+      const permission = { ...toAgentPermission(agent.id, role, request), eventKey: key };
+      const notify = await this.enqueue(id, async () => {
+        if (!current()) return false;
+        const run = this.requireRun(id);
+        const at = now();
+        const event = observePermission(run, key, at);
+        const notify = shouldNotify(event, settings.deduplicatePermissionNotifications);
+        const next = setPendingPermission(run, permission, at, Boolean(event.manualAt));
+        await this.commit(recordPermission(next, {
+          ...event, manualAt: event.manualAt ?? at, notification: notify ? "claimed" : event.notification,
+          notificationAttempts: (event.notificationAttempts ?? 0) + Number(notify),
+        }));
+        return notify;
       });
       if (!current()) return result;
-      void this.notifyPermission(this.requireRun(id), permission)
-        .catch(error => console.warn("[factory] permission notification", error));
+      if (notify) void this.notifyPermission(this.requireRun(id), key)
+        .catch(() => console.warn("[factory] permission notification unavailable"));
       await waitForPermissionCleared(agent, request.id, current, this.permissionWakers);
       if (!current()) return result;
       await this.enqueue(id, async () => {
-        if (current()) await this.commit(setPendingPermission(this.requireRun(id), null, now()));
+        if (current() && this.requireRun(id).pendingPermission?.eventKey === key) {
+          await this.commit(setPendingPermission(this.requireRun(id), null, now()));
+        }
       });
       if (!current()) return result;
       result = await agent.waitForFinish();
@@ -1360,7 +1734,9 @@ export class FactoryOrchestrator {
     return this.enqueue(input.runId, async () => {
       const run = this.requireRun(input.runId);
       const pending = run.pendingPermission;
-      if (run.status !== "running" || run.activeAgentId !== input.agentId || pending?.role !== run.currentRole ||
+      if (!ownsTurn(run, run, input.agentId) ||
+          permissionKey(run, input.agentId, input.permissionId) !== input.eventKey || pending?.role !== run.currentRole ||
+          pending.eventKey !== input.eventKey ||
           pending.permissionId !== input.permissionId || pending.agentId !== input.agentId) {
         throw new Error("权限请求已失效或已处理");
       }
@@ -1374,7 +1750,10 @@ export class FactoryOrchestrator {
           ? { behavior: "allow" }
           : { behavior: "deny", message: "用户在软件工厂看板拒绝了权限请求" },
       });
-      return this.commit(setPendingPermission(this.requireRun(input.runId), null, now()));
+      const at = now();
+      const next = setPendingPermission(run, null, at);
+      const event = run.permissionEvents?.find(e => e.key === pending.eventKey);
+      return this.commit(event ? recordPermission(next, { ...event, response: input.behavior, respondedAt: at }) : next);
     });
   }
 
@@ -1383,7 +1762,9 @@ export class FactoryOrchestrator {
     const run = this.requireRun(id);
     const stage = run.currentStageId;
     const role = getStageOwnerRole(run, stage);
-    const current = () => this.current(id, token);
+    let binding: FactoryRun | undefined = resume ? run : undefined;
+    const current = () => this.current(id, token) && (!binding ||
+      (!!binding.activeAgentId && ownsTurn(this.runs.get(id), binding, binding.activeAgentId)));
     let worker: FactoryUnfinishedWorker | undefined;
     let activeAgentId: string | undefined;
     let unregister: (() => void) | undefined;
@@ -1418,27 +1799,47 @@ export class FactoryOrchestrator {
             if (!current()) return;
           }
         }
-        const profile = profiles.find(p => p.id === bindings[role]);
-        if (!profile) throw new Error("没有可用的岗位预设，请先配置模型后重试");
+        const projectId = run.projectId ?? (await paseo.workspaces.ref(run.workspaceId).refresh())?.projectId;
+        const selected = await this.enqueue("appointments", async () => {
+          if (!current()) return;
+          return this.staff.select({ ...run, projectId }, role, profiles.map(profileInfo), bindings[role]);
+        });
+        if (!selected || !current()) return;
+        const { appointmentId, bot } = selected;
+        const profile = profiles.find(p => p.id === bot.profileId)!;
         const previous = run.roleAgents[role];
         const existing = previous && paseo.agents.ref(previous.agentId);
         const snapshot = await existing?.refresh();
         if (!current()) return;
-        const reuse = existing && snapshot && !snapshot.agent.archivedAt;
-        if (reuse && await occupied(existing, verifyWorker(run, existing.id, snapshot.agent))) {
+        const available = existing && snapshot && !snapshot.agent.archivedAt;
+        const reuse = available && (!snapshot.agent.model || snapshot.agent.model === profile.model) &&
+          (!snapshot.agent.provider || snapshot.agent.provider === profile.provider) &&
+          previous.appointmentId === appointmentId && previous.botId === bot.id &&
+          previous.profileId === profile.id && previous.provider === profile.provider && previous.model === profile.model;
+        if (available && await occupied(existing, verifyWorker(run, existing.id, snapshot.agent))) {
           throw new Error("原岗位仍在执行，请核对会话");
         }
         clientMessageId = randomUUID();
         const agentId = reuse ? existing.id : randomUUID();
         const info = reuse ? previous : {
-          agentId, profileId: profile.id, profileName: profile.name,
+          agentId, appointmentId, botId: bot.id, profileId: profile.id, profileName: profile.name,
           provider: profile.provider, model: profile.model ?? "", status: "running",
         };
         await this.enqueue(id, async () => {
-          if (current()) await this.commit(bindStageAgent(this.requireRun(id), stage, info, now(), clientMessageId));
+          if (!current()) return;
+          const bound = bindStageAgent(this.requireRun(id), stage, info, now(), clientMessageId);
+          if (projectId) bound.projectId = projectId;
+          if (stage === "review") await bindReviewRepository(bound, this.options.execCommand);
+          if (stage === "test" && this.testPolicy(bound)) {
+            const prompt = stagePrompt(bound, clientMessageId, profile.modeId);
+            bound.stages.find(item => item.id === stage)!.testPromptHash = createHash("sha256").update(prompt).digest("hex");
+          }
+          await this.commit(bound);
         });
         if (!current()) return;
-        const target = await this.confirmedTarget(this.requireRun(id));
+        binding = this.requireRun(id);
+        if (!current()) return;
+        const target = await this.confirmedTarget(binding);
         const approvedMerge = target?.platform === "github" ? target : undefined;
         if (!current()) return;
         const boundRun = this.requireRun(id);
@@ -1447,6 +1848,7 @@ export class FactoryOrchestrator {
         if (canReviewChecks(boundRun)) {
           const supplements = boundRun.history.filter(entry => entry.event === "supplement").length;
           unregister = registerLocalChecks(agentId, {
+            testPolicy: this.testPolicy(boundRun), reportReview: this.reviewReporter(boundRun, agentId),
             workspaceId: run.workspaceId, cwd: run.cwd, messageId: clientMessageId, prompt,
             requirement: reviewRequirement(boundRun)!, approvedMerge,
             ...(boundRun.reviewStageActions && { runId: id, stageId: stage, role, cleanupWorktreeOnClose: run.cleanupWorktreeOnClose }),
@@ -1468,7 +1870,8 @@ export class FactoryOrchestrator {
               agentId, background: true,
               config: buildAgentConfigFromProfile(profile),
               title: ("工厂｜" + FACTORY_ROLE_LABELS[role] + "·" + run.title).slice(0, 60),
-              labels: { [FACTORY_RUN_LABEL]: id, "paseo-plus.factory-role": role },
+              labels: { [FACTORY_RUN_LABEL]: id, "paseo-plus.factory-role": role,
+                "paseo-plus.factory-bot": bot.id, "paseo-plus.factory-appointment": appointmentId },
               prompt, clientMessageId,
             });
         this.launching.set(id, launch);
@@ -1479,10 +1882,24 @@ export class FactoryOrchestrator {
         }
         if (!current()) return;
         if (agent.id !== agentId) throw new Error("岗位返回身份与预分配标识不匹配");
+        if (!reuse) {
+          const actual = (await agent.refresh())?.agent;
+          if (!current()) return;
+          if (actual && ((actual.model && actual.model !== bot.model) || (actual.provider && actual.provider !== bot.provider))) {
+            await this.enqueue(id, async () => {
+              if (!current()) return;
+              const latest = this.requireRun(id);
+              await this.commitAndStop(latest, applyControlAction(latest, {
+                action: "pause", runId: id, note: "宿主实际模型与任命不符，请核对岗位预设",
+              }, now()), paseo);
+            });
+            return;
+          }
+        }
         initialResult = await agent.waitForFinish();
       }
       if (!current()) return;
-      const result = await this.awaitTurnWithPermissions(id, token, role, agent, initialResult);
+      const result = await this.awaitTurnWithPermissions(id, current, role, agent, initialResult);
       if (!current()) return;
       if (result.status !== "idle" || result.error) {
         throw new Error(result.error || "岗位未完成：" + result.status);
@@ -1540,7 +1957,8 @@ export class FactoryOrchestrator {
           }
         }
         const timestamp = now();
-        let next = applyStageResult(run, stage, verdict, timestamp, issue?.confirmation);
+        let next = applyStageResult(this.requireRun(id), stage, verdict, timestamp, issue?.confirmation);
+        if (issue?.binding) delete next.issueSubmissionPending;
         if (next.pendingGate?.kind === "close") {
           next.pendingGate.mergeTarget = await this.verifiedTarget(next);
           if (!current()) return;

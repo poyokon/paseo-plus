@@ -115,7 +115,7 @@ export const FactoryStageStatusSchema = z.enum([
 ]);
 export type FactoryStageStatus = z.infer<typeof FactoryStageStatusSchema>;
 export const FactoryRunStatusSchema = z.enum([
-  "running", "waiting_gate", "paused", "completed", "failed", "canceled",
+  "running", "waiting_gate", "stopping", "stop_unconfirmed", "paused", "completed", "failed", "canceled",
 ]);
 export type FactoryRunStatus = z.infer<typeof FactoryRunStatusSchema>;
 export const FactoryGateKindSchema = z.enum([
@@ -186,6 +186,7 @@ export function isTimeoutGate(gate: Pick<FactoryGate, "kind" | "title" | "summar
 }
 
 export const FactoryAgentPermissionSchema = z.object({
+  eventKey: z.string().optional(),
   permissionId: z.string(),
   agentId: z.string(),
   role: FactoryRoleSchema,
@@ -194,6 +195,31 @@ export const FactoryAgentPermissionSchema = z.object({
   description: nullableString,
 });
 export type FactoryAgentPermission = z.infer<typeof FactoryAgentPermissionSchema>;
+
+const testMode = z.enum(["off", "shadow", "reads", "verify"]);
+export type TestMode = z.infer<typeof testMode>;
+const testAssessment = z.object({
+  mode: testMode, category: z.enum(["git", "source", "evidence", "verification", "other"]), eligible: z.boolean(),
+});
+export type TestAssessment = z.infer<typeof testAssessment>;
+
+const permissionEvent = z.object({
+  test: testAssessment.optional(),
+  key: z.string().regex(/^[a-f0-9]{64}$/),
+  stage: FactoryStageIdSchema,
+  role: FactoryRoleSchema,
+  observedAt: z.string(),
+  review: z.enum(["allow", "deny", "manual", "skipped"]).optional(),
+  reason: z.string().regex(/^[a-z_]{1,40}$/).optional(),
+  manualAt: z.string().optional(),
+  notificationAttempts: z.number().int().nonnegative().optional(),
+  notification: z.enum(["unknown", "claimed", "sent", "suppressed", "deduplicated", "failed"]).optional(),
+  panelAt: z.string().optional(),
+  timelineAt: z.string().optional(),
+  response: z.enum(["allow", "deny"]).optional(),
+  respondedAt: z.string().optional(),
+});
+export type PermissionEvent = z.infer<typeof permissionEvent>;
 
 export const FactoryArtifactsSchema = z.object({
   changedFiles: strings,
@@ -206,12 +232,14 @@ export type FactoryArtifacts = z.infer<typeof FactoryArtifactsSchema>;
 const count = z.number().int().nonnegative();
 const reworkLimit = z.number().int().min(1).max(10);
 export const FactoryStageRecordSchema = z.object({
+  termId: z.string().min(1).optional(),
   id: FactoryStageIdSchema,
   title: z.string(),
   role: FactoryRoleSchema,
   status: FactoryStageStatusSchema,
   attempt: count,
   clientMessageId: z.string().optional(),
+  testPromptHash: z.string().regex(/^[a-f0-9]{64}$/).optional(),
   reworkRound: count,
   agentId: nullableString,
   profileName: nullableString,
@@ -226,6 +254,9 @@ export const FactoryStageRecordSchema = z.object({
 export type FactoryStageRecord = z.infer<typeof FactoryStageRecordSchema>;
 
 export const FactoryRoleAgentSchema = z.object({
+  botId: z.string().min(1).optional(),
+  appointmentId: z.string().min(1).optional(),
+  termId: z.string().min(1).optional(),
   role: FactoryRoleSchema,
   agentId: z.string(),
   profileId: nullableString,
@@ -236,7 +267,15 @@ export const FactoryRoleAgentSchema = z.object({
   updatedAt: z.string(),
 });
 export type FactoryRoleAgent = z.infer<typeof FactoryRoleAgentSchema>;
+const commandReceipt = z.object({
+  id: z.string().min(1),
+  source: z.enum(["panel", "confirmed_prompt", "interrupt"]),
+  action: z.enum(["start", "supplement", "specialist", "scope", "redirect", "hold", "retest", "pause", "resume", "retry_stage", "cancel", "skip_stage", "complete_verified", "finish_handoff", "abandon_handoff"]),
+});
+export type FactoryCommandReceipt = z.infer<typeof commandReceipt>;
 export const FactoryHistoryEntrySchema = z.object({
+  command: commandReceipt.optional(),
+  termId: z.string().min(1).optional(),
   id: z.string(),
   at: z.string(),
   stageId: FactoryStageIdSchema,
@@ -250,13 +289,22 @@ export type FactoryHistoryEntry = z.infer<typeof FactoryHistoryEntrySchema>;
 
 export const FactoryImplementerRoleSchema = z.enum(["developer", "lead"]);
 export type FactoryImplementerRole = z.infer<typeof FactoryImplementerRoleSchema>;
+const appointmentAction = z.enum(["hire", "dismiss", "inherit"]);
 export const FactoryRunSchema = z.object({
+  pendingHandoff: z.object({
+    id: z.string().min(1), role: FactoryRoleSchema, action: appointmentAction, version: count,
+    termId: z.string().optional(),
+    candidate: FactoryProfileInfoSchema.pick({ id: true, name: true, provider: true, model: true }).optional(),
+  }).optional(),
+  permissionEvents: z.array(permissionEvent).optional(),
+  permissionVersion: count.optional(),
   revision: count.default(0),
   skippedCoreStages: z.array(z.enum(["implement", "test"])).default([]),
   id: z.string(),
   workspaceId: z.string(),
   workspaceName: z.string(),
   projectName: z.string(),
+  projectId: z.string().min(1).optional(),
   cwd: z.string(),
   factoryName: z.string().optional(),
   reviewLocalChecks: z.boolean().optional(),
@@ -281,6 +329,23 @@ export const FactoryRunSchema = z.object({
   prBody: nullableString,
   prUrl: nullableString,
   reviewUrl: nullableString,
+  specialist: z.object({
+    stage: FactoryStageIdSchema, design: FactoryStageRecordSchema, gate: FactoryGateSchema.nullable(),
+  }).optional(),
+  issueRounds: z.array(z.object({
+    stage: FactoryStageIdSchema, at: z.string(), found: z.array(z.string()),
+    source: z.literal("manual").optional(),
+    closed: z.array(z.string()), evidence: z.array(z.string()),
+  })).optional(),
+  limitedFix: z.array(z.string()).optional(),
+  remotePrObserved: z.boolean().optional(),
+  reviewRepository: z.union([z.literal("local"), z.literal("unknown"), z.string().regex(/^[a-f0-9]{64}$/)]).optional(),
+  localDelivery: z.enum(["local", "remote", "clear", "unknown"]).optional(),
+  stopIntent: z.enum(["pause", "cancel"]).optional(),
+  revokedTerms: z.array(z.string().min(1)).optional(),
+  stoppedAttempt: z.boolean().optional(),
+  detached: z.boolean().optional(),
+  issueSubmissionPending: z.boolean().optional(),
   pendingGate: FactoryGateSchema.nullable(),
   pendingPermission: FactoryAgentPermissionSchema.nullable().default(null),
   stages: z.array(FactoryStageRecordSchema),
@@ -391,6 +456,12 @@ export function manualCompleteTarget(run: FactoryRun): MergeTarget | undefined {
   return candidate;
 }
 
+export function reviewRetryRound(run: FactoryRun) {
+  if (run.currentStageId !== "review") return;
+  const stage = run.stages.find(item => item.id === "review");
+  if (stage?.agentId) return stage.clientMessageId ?? stage.agentId;
+}
+
 export function canResumeGateWorker(run: FactoryRun): boolean {
   if (run.status !== "waiting_gate" || run.pendingGate?.kind !== "manual_intervention" ||
       run.pendingGate.stageId !== run.currentStageId || reviewStopped(run.pendingGate)) {
@@ -449,7 +520,50 @@ const unfinishedWorker = z.object({
   workspaceId: z.string(), runId: z.string(), agentId: z.string(),
 });
 export type FactoryUnfinishedWorker = z.infer<typeof unfinishedWorker>;
+const appointmentScope = z.enum(["factory", "project", "run"]);
+const appointmentTiming = z.enum(["now", "next"]);
+const bot = z.object({
+  id: z.string().min(1), profileId: z.string().min(1), name: z.string(),
+  provider: z.string().min(1), model: z.string().min(1),
+});
+export const FactoryAppointmentSchema = z.object({
+  id: z.string().min(1), at: z.string().min(1), role: FactoryRoleSchema,
+  scope: appointmentScope, target: z.string().min(1), action: appointmentAction,
+  timing: appointmentTiming, automatic: z.boolean(), bot: bot.nullable(),
+}).refine(item => (item.action === "hire") === Boolean(item.bot));
+export type FactoryAppointment = z.infer<typeof FactoryAppointmentSchema>;
+
+export function effectiveAppointment(
+  history: readonly FactoryAppointment[], role: FactoryRole, run?: Pick<FactoryRun, "id" | "projectId">,
+) {
+  const latest = (scope: FactoryAppointment["scope"], target?: string) => {
+    const entry = history.findLast(a => a.role === role && a.scope === scope && a.target === target);
+    return entry?.action === "inherit" ? undefined : entry;
+  };
+  return latest("run", run?.id) ?? latest("project", run?.projectId) ?? latest("factory", "*");
+}
+
+export function appointedProfile(entry: FactoryAppointment, profiles: readonly FactoryProfileInfo[]) {
+  const selected = entry.bot;
+  return selected && profiles.find(p => p.id === selected.profileId &&
+    p.provider === selected.provider && p.model === selected.model);
+}
+
+export const factoryAppointRpc = defineRpc({
+  name: "factory.appoint",
+  input: z.object({
+    role: FactoryRoleSchema, scope: appointmentScope, action: appointmentAction, timing: appointmentTiming,
+    provider: z.string().optional(), model: z.string().optional(),
+    profileId: z.string().min(1).optional(), runId: z.string().min(1).optional(),
+    expectedRevision: count.optional(), expectedVersion: count,
+  }),
+  output: z.object({ appointment: FactoryAppointmentSchema, message: z.string() }),
+});
+export type FactoryAppointInput = z.infer<typeof factoryAppointRpc.input>;
+
 export const FactoryOverviewSnapshotSchema = z.object({
+  appointments: z.array(FactoryAppointmentSchema).optional(),
+  appointmentWarning: nullableString.optional(),
   storageWarning: nullableString.default(null),
   unfinishedWorkers: z.array(unfinishedWorker).default([]),
   runs: z.array(FactoryRunSchema),
@@ -470,6 +584,7 @@ export const FactoryTimelineDataSchema = z.object({
   summary: z.string(),
   pendingPermission: FactoryAgentPermissionSchema.nullable().default(null),
   skippedCoreStages: FactoryRunSchema.shape.skippedCoreStages,
+  detached: z.boolean().optional(),
   pendingGateTitle: nullableString,
 });
 export type FactoryTimelineData = z.infer<typeof FactoryTimelineDataSchema>;
@@ -516,6 +631,8 @@ export const FactorySettingsSchema = z.object({
   createIssueByDefault: z.boolean().default(true),
   issueTrackerMode: FactoryIssueTrackerModeSchema.default("auto"),
   confirmPublicRepoIssue: z.boolean().default(true),
+  projectTestModes: z.record(z.string().min(1), testMode).optional(),
+  deduplicatePermissionNotifications: z.boolean().default(false),
   advisorEnabled: z.boolean().default(true),
   advisorAutoTrigger: z.boolean().default(true),
   advisorTone: FactoryAdvisorToneSchema.default("imperial"),
@@ -560,22 +677,40 @@ export const factoryStartRunRpc = defineRpc({
   output: runOutput,
 });
 export function canCompleteLocalDelivery(
-  run: Pick<FactoryRun, "pendingGate" | "currentStageId" | "stages" | "prUrl">,
+  run: Pick<FactoryRun, "pendingGate" | "currentStageId" | "stages" | "prUrl"> & Partial<Pick<FactoryRun, "reviewUrl" | "remotePrObserved" | "history" | "localDelivery" | "reviewRepository">>,
 ): boolean {
   const gate = run.pendingGate;
   if (!gate || gate.stageId !== run.currentStageId) return false;
   const delivered = run.stages.find(item => item.id === "deliver")?.status === "passed";
-  if (!delivered) return false;
+  if (!delivered || run.localDelivery === "unknown" || run.prUrl || run.reviewUrl || run.remotePrObserved || gate.reviewState ||
+      run.stages.some(item => item.artifacts?.prUrl || item.artifacts?.reviewUrl)) return false;
+  const review = run.stages.find(item => item.id === "review");
+  if (!review) return false;
+  const reviewDispatched = review.attempt > 0 || review.agentId || review.clientMessageId ||
+    run.history?.some(item => item.stageId === "review" && item.event === "agent_bound");
+  if (reviewDispatched || run.reviewRepository || review.status === "failed") {
+    const local = run.localDelivery === "local" && run.reviewRepository === "local";
+    const clear = run.localDelivery === "clear" && run.reviewRepository?.length === 64;
+    if (!local && !clear) return false;
+  }
   if (gate.kind === "release" && gate.stageId === "release_gate") return true;
   return gate.kind === "manual_intervention" && gate.stageId === "review" && !run.prUrl;
 }
 
+export const factoryManageRpc = defineRpc({
+  name: "factory.manage",
+  input: z.object({ runId: z.string(), expectedRevision: count, text: z.string().trim().min(1).max(4000), confirmation: z.string().optional() }),
+  output: z.object({ message: z.string(), confirmation: z.string().optional() }),
+});
+export type FactoryManageInput = z.infer<typeof factoryManageRpc.input>;
+
 export const factoryResolveGateRpc = defineRpc({
   name: "factory.resolve-gate",
   input: z.object({
+    expectedRevision: count.optional(),
     runId: z.string(),
     gateId: z.string().min(1),
-    action: z.enum(["approve", "reject_rework", "skip", "cancel", "complete_verified", "complete_local", "resume"]),
+    action: z.enum(["approve", "reject_rework", "skip", "cancel", "complete_verified", "complete_local", "resume", "recheck_delivery"]),
     note: z.string().optional(),
     publicNote: z.string().optional(),
     cleanupWorktree: z.boolean().optional(),
@@ -592,7 +727,8 @@ export const factoryControlRunRpc = defineRpc({
     z.object({
       ...controlExpectation,
       runId: z.string(),
-      action: z.enum(["pause", "resume", "retry_stage", "cancel", "complete_verified"]),
+      checkedReviewRound: z.string().min(1).optional(),
+      action: z.enum(["pause", "resume", "retry_stage", "cancel", "complete_verified", "finish_handoff", "abandon_handoff"]),
       note: z.string().optional(),
     }),
     z.object({
@@ -619,12 +755,18 @@ export const factoryDeleteRunsRpc = defineRpc({
 export const factoryRespondPermissionRpc = defineRpc({
   name: "factory.respond-permission",
   input: z.object({
+    eventKey: z.string().optional(),
     runId: z.string(),
     agentId: z.string(),
     permissionId: z.string().min(1),
     behavior: z.enum(["allow", "deny"]),
   }),
   output: runOutput,
+});
+export const factoryPermissionShownRpc = defineRpc({
+  name: "factory.permission-shown",
+  input: z.object({ runId: z.string(), key: z.string().regex(/^[a-f0-9]{64}$/), surface: z.enum(["panel", "timeline"]) }),
+  output: z.object({ recorded: z.boolean() }),
 });
 export const factoryAdviseRpc = defineRpc({
   name: "factory.advise",

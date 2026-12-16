@@ -27,6 +27,8 @@ const {
   bindStageAgent, createFactoryRun, getStageOwnerRole, manualCompleteTarget, recordCompletionNote,
 } = await import("./state-machine");
 const { parseStageVerdict, formatVerdictInstruction } = await import("./verdict");
+const { issueReport, supervisorReport } = await import("../../shared/factory-report");
+const { parseCommand } = await import("./commands");
 loader.deregister();
 
 const created = "2026-01-01T00:00:00.000Z";
@@ -103,7 +105,7 @@ test("settings defaults, partial role configuration, complete overview bindings 
   assert.deepEqual(factorySettings.schema.parse({}), {
     defaultTemplateId: "standard-delivery", defaultGatePolicy: "strict-gates",
     maxAutoRework: 3, autoOpenPanel: true, cleanupWorktreeByDefault: true,
-    createIssueByDefault: true, issueTrackerMode: "auto", confirmPublicRepoIssue: true,
+    createIssueByDefault: true, issueTrackerMode: "auto", confirmPublicRepoIssue: true, deduplicatePermissionNotifications: false,
     advisorEnabled: true, advisorAutoTrigger: true, advisorTone: "imperial",
     roleProfileIds: {},
   });
@@ -151,7 +153,14 @@ test("standard delivery binds the selected lead and requires both approvals befo
   const before = structuredClone(run);
   const bound = bindStageAgent(run, "implement", agent, now);
   assert.deepEqual(run, before);
-  assert.deepEqual(bound.roleAgents.lead, { ...agent, role: "lead", updatedAt: now });
+  const termId = record(bound).termId;
+  assert.ok(termId);
+  assert.deepEqual(bound.roleAgents.lead, { ...agent, role: "lead", updatedAt: now, termId });
+  assert.equal(bound.history.at(-1)?.termId, termId);
+  const rebound = bindStageAgent(bound, "implement", agent, now, "second");
+  assert.equal(record(rebound).termId, termId);
+  const replacement = bindStageAgent(rebound, "implement", { ...agent, agentId: "replacement" }, now, "third");
+  assert.notEqual(record(replacement).termId, termId);
   assert.equal(bound.activeAgentId, "agent");
   assert.equal(bound.providerAgentId, "parent");
   assert.equal(record(bound).profileName, "profile");
@@ -821,4 +830,59 @@ test("complete_local finishes local-only runs at release_gate and no-remote revi
     gateId: earlyBlocked.pendingGate!.id,
     action: "complete_local",
   }, now));
+});
+
+test("M6 only verified closures resolve issues and a regression reopens a closed item", () => {
+  const first = result(atTest(), "rework", { findings: ["A", "B", "A"] });
+  assert.match(issueReport(first).summary, /新增 2/);
+  const next = result(result(first, "proceed"), "rework", { findings: ["B"], resolvedFindings: ["A"] });
+  assert.deepEqual(issueReport(next).items, ["A", "B"]);
+  const closed = result(result(next, "proceed"), "rework", { findings: ["B"], resolvedFindings: ["A"], verificationCommands: ["test A"] });
+  assert.deepEqual(issueReport(closed).items, ["B"]);
+  const again = result(result(closed, "proceed"), "rework", { findings: ["A", "B"] });
+  assert.match(issueReport(FactoryRunSchema.parse(again)).summary, /重复 1 · 关闭 0 · 重现 1/);
+});
+
+test("M6 release with PR evidence cannot be completed locally", () => {
+  const run = atRelease();
+  run.prUrl = "https://github.com/example/repo/pull/1";
+  assert.equal(canCompleteLocalDelivery(run), false);
+  assert.throws(() => applyGateDecision(run, { runId: run.id, gateId: run.pendingGate!.id, action: "complete_local" }, now));
+  run.prUrl = null;
+  run.remotePrObserved = true;
+  assert.equal(canCompleteLocalDelivery(run), false);
+});
+
+test("P1-01 missing review receipt blocks local completion across reload and rework", () => {
+  const dispatched = bindStageAgent(approve(atRelease()), "review", agent, now, "review-round");
+  const lost = FactoryRunSchema.parse(applyStageFailure(dispatched, "review", "response lost", now));
+  const blocked = result(dispatched, "blocked", { summary: "远端结果未知" });
+  for (const run of [lost, blocked, atRelease(result(reject(lost, "fix"), "proceed"))]) {
+    assert.equal(canCompleteLocalDelivery(run), false);
+    assert.throws(() => applyGateDecision(run, { runId: run.id, gateId: run.pendingGate!.id, action: "complete_local" }, now));
+  }
+});
+
+test("P1-03 manual rejection survives earlier closures, reload, escalation and targeted repair", () => {
+  for (const limit of [1, 3]) {
+    const first = result(atTest(limit), "rework", { findings: ["A"] });
+    const passed = result(result(first, "proceed"), "pass", { resolvedFindings: ["A"] });
+    const release = result(passed, "ready", { deliveryReport: "done" });
+    const rejected = FactoryRunSchema.parse(reject(release, " C "));
+    assert.deepEqual(issueReport(rejected).items, ["C"]);
+    assert.match(issueReport(rejected).text, /人工打回/);
+    assert.deepEqual(parseCommand("只修第1项", rejected), { action: "scope", detail: "仅修复：C", findings: ["C"] });
+    const retry = rejected.pendingGate ? approve(rejected) : rejected;
+    const retest = result(retry, "proceed");
+    assert.deepEqual(issueReport(result(retest, "pass")).items, ["C"]);
+    assert.deepEqual(issueReport(result(retest, "pass", { resolvedFindings: ["C"] })).items, []);
+  }
+});
+
+test("P1-02 a pass with new findings warns the supervisor and keeps manual release control", () => {
+  const partial = result(atTest(), "pass", { findings: ["B"] });
+  const release = result(partial, "ready", { deliveryReport: "artifact" });
+  assert.match(supervisorReport(release).text, /1 项问题待核验.*暂不建议发布/);
+  assert.deepEqual(issueReport(reject(release, "C")).items, ["B", "C"]);
+  assert.equal(approve(release).currentStageId, "review");
 });

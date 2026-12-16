@@ -1,3 +1,4 @@
+import { issueReport, unresolvedWarning } from "../../shared/factory-report";
 import { z } from "zod";
 import {
   canCompleteLocalDelivery,
@@ -148,8 +149,22 @@ function environmentBlocked(text: string): boolean {
     /(?:实机|真机|物理多屏|原生\s*Tauri|WH_KEYBOARD_LL|systemd|Docker).{0,24}(?:无法完成|未验证|验收|缺失|环境)/i.test(text);
 }
 
+function hasFailedChecks(text: string) {
+  return /(?:未通过|不通过|没通过|未完成|未执行|未修复|未解决|失败|仍存在|仍可|仍有|未关闭|未跑|不合格|fail(?:ed|ure|ing)?\b|not passed)/i.test(text);
+}
+
 function testsLookGreen(text: string): boolean {
-  return /(?:通过|passed|完成|已解决|已修复|成功)/i.test(text);
+  return !hasFailedChecks(text) &&
+    /(?:测试|检查|回归|验证|tests?|checks?)[^。；\n]{0,30}(?:通过|passed)/i.test(text);
+}
+
+function needsVerification(run: FactoryRun) {
+  const gate = run.pendingGate;
+  if (gate?.kind === "release") return Boolean(unresolvedWarning(run));
+  if (gate?.kind !== "manual_intervention" || isTimeoutGate(gate)) return false;
+  const stage = run.stages.find(s => s.id === gate.stageId);
+  const evidence = [gate.summary, ...(stage?.findings ?? [])].join("\n");
+  return hasFailedChecks(evidence) || (environmentBlocked(evidence) && !testsLookGreen(evidence));
 }
 
 export function buildFallbackAdvisory(
@@ -222,6 +237,16 @@ export function buildFallbackAdvisory(
     };
   }
 
+  if (run.localDelivery === "local" && has("complete_local") && !unresolvedWarning(run) && !needsVerification(run)) {
+    return {
+      targetKey, tone, generatedAt, source: "fallback",
+      verdict: "服务端已核实此 Git 仓库没有配置远端。",
+      recommendedAction: "complete_local", recommendedLabel: labels.complete_local,
+      reason: "请验收本地成果，确认后保留工作区改动并结案。",
+      risk: "不推送、不创建 PR，也不执行合并。", suggestedNote: null, alternatives: [],
+    };
+  }
+
   if (gate.kind === "manual_intervention") {
     if (isTimeoutGate(gate) && has("resume")) {
       return {
@@ -261,30 +286,17 @@ export function buildFallbackAdvisory(
       };
     }
 
-    if (gate.stageId === "review" && has("complete_local") &&
-        /(?:未配置\s*Git\s*远端|没有远端|无远端|no.*remote|未发现远端)/i.test(summary)) {
+    if (needsVerification(run)) {
+      const recommended = has("reject_rework") ? "reject_rework" : has("approve") ? "approve" : allowed[0];
       return {
-        targetKey,
-        tone,
-        verdict: imperial
-          ? "启奏皇上，内部研发、测试与交付均已告成，本仓纯属本地无远端仓库，无法外推 PR。"
-          : "内部交付已通过，但当前仓库未配置 Git 远端，无法推送或创建 PR。",
-        recommendedAction: "complete_local",
-        recommendedLabel: labels.complete_local,
-        reason: imperial
-          ? "既无远端可推，臣拟直接本地交付结案，完整保留工作区改动。"
-          : "建议直接本地交付结案，跳过远端 PR 评审并保留当前工作区改动。",
-        risk: imperial ? "本次不推送远端、不建 PR，后续如需归档可自行本地提交。" : "不会推送到远端仓库，本地改动保留在当前工作区。",
-        suggestedNote: null,
-        alternatives: has("approve") ? [{
-          action: "approve", label: labels.approve,
-          reason: imperial ? "若拟先建远端仓库再走 PR 评审，配好远端后重办本阶。" : "如计划先配置远端仓库，完成后可重试评审阶段。",
-        }] : [],
-        source: "fallback",
-        generatedAt,
+        targetKey, tone, generatedAt, source: "fallback",
+        verdict: "测试未通过或缺少通过证据，暂不能放行。",
+        recommendedAction: recommended, recommendedLabel: labels[recommended],
+        reason: "请先修复失败项或补齐环境，再复测并提供结果。",
+        risk: "环境缺口和代码缺陷可能同时存在。",
+        suggestedNote: null, alternatives: [],
       };
     }
-
     if (environmentBlocked(summary) && testsLookGreen(summary) && has("approve")) {
       const nextStageTitle = gate.stageId === "rework" || gate.stageId === "implement" ? "测试验收" : "下一阶段";
       const note = imperial
@@ -314,6 +326,16 @@ export function buildFallbackAdvisory(
   }
 
   if (gate.kind === "release" && has("approve")) {
+    const warning = unresolvedWarning(run);
+    if (warning && has("reject_rework")) {
+      return {
+        targetKey, tone, generatedAt, source: "fallback",
+        verdict: warning + "，暂不建议发布。",
+        recommendedAction: "reject_rework", recommendedLabel: labels.reject_rework,
+        reason: "请核对返工清单，逐项复测并提供关闭证据。",
+        risk: "本轮验证未覆盖全部未结问题。", suggestedNote: null, alternatives: [],
+      };
+    }
     const releaseAlts: FactoryAdvisoryOption[] = [];
     if (has("complete_local")) {
       releaseAlts.push({
@@ -395,7 +417,7 @@ export function buildFallbackAdvisory(
       : `${stageMeta.title}需要人工确认：${gate.title}。`,
     recommendedAction: recommended,
     recommendedLabel: labels[recommended],
-    reason: imperial
+    reason: gate.kind === "rework_escalation" ? issueReport(run).summary : imperial
       ? "臣已核对当前案卷摘要，按默认流程建议依此办理；如有额外旨意，可加朱批后再行批红。"
       : "建议按当前主推操作继续推进，需要补充约束时可填写备注后提交。",
     risk: null,
@@ -430,9 +452,9 @@ function buildInstruction(tone: FactoryAdvisorTone, isPermission: boolean): stri
     : [
         "仔细区分「本轮摘要（gate.summary / currentStageSummary）」与「历史遗留 findings」：如果本轮摘要已明确说前几项问题已修复并通过测试，只卡在外部环境/实机缺口，不要把已修完的旧 findings 当作未解决阻塞，要明确告诉用户哪些已修完、真正卡在哪里。",
         "recommendedAction 与 alternatives[*].action 必须严格从 allowedActions 中选取。",
-        "如果当前是 manual_intervention 且属于缺少实机/物理多屏/Docker/systemd 等外部环境阻塞（而代码与现有测试均已通过），优先推荐 approve（重办本阶），并在 suggestedNote 中直接拟好一条精准、可直接发送的朱批（例如明确豁免哪些实机项、要求按现有证据直接 proceed 进入下一阶段）。",
+        "测试未通过、存在未关闭问题或无法确认测试结果时严禁建议豁免。如果当前是 manual_intervention 且属于缺少实机/物理多屏/Docker/systemd 等外部环境阻塞（而代码与现有测试均已通过），优先推荐 approve（重办本阶），并在 suggestedNote 中直接拟好一条精准、可直接发送的朱批（例如明确豁免哪些实机项、要求按现有证据直接 proceed 进入下一阶段）。",
         "如果当前是原岗位状态异常（closed）或已归档，不可推荐 resume，应推荐 approve（重办本阶）。",
-        "如果当前是 review 门禁且摘要明确提示未配置 Git 远端/纯本地项目、且 allowedActions 包含 complete_local，应直接推荐 complete_local（本地交付结案）。",
+        "禁止仅凭岗位摘要判断没有远端或建议本地结案。",
         "如果是普通批准/准行且不需要附加说明，将 suggestedNote 设为 null。",
       ];
   return [
@@ -459,7 +481,7 @@ function buildPayload(
       id: run.currentStageId,
       title: FACTORY_STAGE_META[run.currentStageId].title,
       role: FACTORY_ROLE_LABELS[run.currentRole],
-      reworkCount: run.reworkCount,
+      reworkCount: run.reworkCount, issueTrend: issueReport(run).summary,
       maxAutoRework: run.maxAutoRework,
       workspaceArchived,
       cleanupWorktreeOnClose: run.cleanupWorktreeOnClose,
@@ -613,6 +635,10 @@ export class FactoryAdvisor {
     if (options.targetKey && options.targetKey !== targetKey) return null;
     const allowed = legalAdvisoryActions(run, workspaceArchived);
     if (!allowed.length) return null;
+    if (!workspaceArchived && (needsVerification(run) ||
+        (run.localDelivery === "local" && allowed.includes("complete_local")))) {
+      return buildFallbackAdvisory(run, targetKey, allowed, tone, workspaceArchived);
+    }
 
     const cacheKey = `${run.id}:${run.revision}:${targetKey}:${tone}:${workspaceArchived ? 1 : 0}`;
     if (!force) {

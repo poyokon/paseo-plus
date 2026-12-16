@@ -1,3 +1,4 @@
+import { issueReport } from "../../shared/factory-report";
 import { useRpc, useSettings } from "@getpaseo/plugin/client";
 import { skipToken, useQuery } from "@tanstack/react-query";
 import { useState } from "react";
@@ -36,7 +37,8 @@ export function FactoryAdvisorCard({
   const [refreshState, setRefreshState] = useState({ key: "", nonce: 0 });
   const [expandedKey, setExpandedKey] = useState<string | null>(null);
   const refreshNonce = refreshState.key === requestKey ? refreshState.nonce : 0;
-  const requested = values?.advisorEnabled && (values.advisorAutoTrigger || manualKey === requestKey);
+  const escalation = run.pendingGate?.kind === "rework_escalation";
+  const requested = !escalation && values?.advisorEnabled && (values.advisorAutoTrigger || manualKey === requestKey);
   const query = useQuery({
     queryKey: ["factory-advisor", requestKey, refreshNonce],
     queryFn: requested && !disabled
@@ -47,6 +49,9 @@ export function FactoryAdvisorCard({
   });
 
   if (!values?.advisorEnabled) return null;
+  if (escalation) return <FactoryText theme={theme} kind="small" tone="warning">
+    {issueReport(run).summary}。批准将再执行一轮。
+  </FactoryText>;
   if (!requested) {
     return <View style={row}>
       <Button theme={theme} size="sm" variant="ghost" icon="Sparkles" label="生成决策建议"

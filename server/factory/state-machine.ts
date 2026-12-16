@@ -80,6 +80,7 @@ function log(run: FactoryRun, event: string, detail: string) {
     event,
     detail,
     agentId: run.activeAgentId,
+    ...(run.activeAgentId && run.roleAgents[run.currentRole]?.termId && { termId: run.roleAgents[run.currentRole]?.termId }),
   });
 }
 
@@ -103,6 +104,8 @@ function setRoleStatus(run: FactoryRun, role: FactoryRole, status: string) {
 }
 
 function selectStage(run: FactoryRun, id: FactoryStageId, findings: string[] = []) {
+  delete run.stoppedAttempt;
+  delete run.detached;
   run.currentStageId = id;
   run.currentRole = getStageOwnerRole(run, id);
   run.activeAgentId = null;
@@ -125,6 +128,41 @@ function start(run: FactoryRun, id: AutomaticStage, findings?: string[]) {
   record.startedAt = run.updatedAt;
   run.status = "running";
   log(run, "stage_started", record.title);
+  return run;
+}
+
+export function intervene(run: FactoryRun, action: "hold" | "scope" | "specialist" | "redirect" | "retest",
+  detail: string, findings: string[], at: string) {
+  const next = draft(run, at);
+  log(next, action === "redirect" ? "supplement" : action, detail);
+  next.history.at(-1)!.explicitNote = true;
+  if (action === "hold") {
+    if (next.pendingGate) next.pendingGate.id = next.id + ":gate:" + next.history.length;
+    return next;
+  }
+  if (action === "specialist") {
+    next.specialist = { stage: next.currentStageId, design: stage(next, "design"), gate: next.pendingGate };
+    return start(next, "design");
+  }
+  next.deliveryReport = null;
+  next.reviewUrl = null;
+  if (action === "scope") next.limitedFix = findings;
+  else delete next.limitedFix;
+  return start(next, action === "retest" ? "test" : action === "scope" || next.currentStageId === "rework" ? "rework" : "implement", findings);
+}
+
+function finishSpecialist(run: FactoryRun, outcome: string, detail: string) {
+  const { stage: original, design, gate } = run.specialist!;
+  log(run, outcome, "架构专项复核 · " + detail);
+  run.stages[run.stages.findIndex(item => item.id === "design")] = design;
+  delete run.specialist;
+  run.currentStageId = original;
+  run.currentRole = getStageOwnerRole(run, original);
+  run.activeAgentId = null;
+  run.pendingGate = gate;
+  if (gate) gate.id = run.id + ":gate:" + run.history.length;
+  else run.stoppedAttempt = true;
+  run.status = gate ? "waiting_gate" : "paused";
   return run;
 }
 
@@ -299,8 +337,11 @@ export function bindStageAgent(run: FactoryRun, stageId: FactoryStageId, info: S
   const next = draft(run, nowIso);
   next.activeAgentId = info.agentId;
   next.pendingPermission = null;
-  next.roleAgents[role] = { ...info, role, status: "running", updatedAt: nowIso };
+  const prior = next.roleAgents[role];
+  const termId = prior?.agentId === info.agentId && prior.appointmentId === info.appointmentId && prior.termId && !run.revokedTerms?.includes(prior.termId) ? prior.termId : [run.id, role, next.revision].join(":");
+  next.roleAgents[role] = { ...info, role, termId, status: "running", updatedAt: nowIso };
   const record = stage(next);
+  record.termId = termId;
   record.attempt++;
   if (clientMessageId) record.clientMessageId = clientMessageId;
   record.agentId = info.agentId;
@@ -310,13 +351,13 @@ export function bindStageAgent(run: FactoryRun, stageId: FactoryStageId, info: S
 }
 
 export function setPendingPermission(
-  run: FactoryRun, permission: FactoryAgentPermission | null, nowIso: string,
+  run: FactoryRun, permission: FactoryAgentPermission | null, nowIso: string, restored = false,
 ): FactoryRun {
   const next = draft(run, nowIso);
   next.pendingPermission = permission ? { ...permission } : null;
   if (permission) {
     setRoleStatus(next, permission.role, "permission");
-    log(next, "permission_requested", permission.title || permission.name);
+    if (!restored) log(next, "permission_requested", "等待岗位权限确认");
   } else if (next.status === "running") {
     setRoleStatus(next, next.currentRole, "running");
   }
@@ -401,6 +442,8 @@ export function applyStageResult(
   setRoleStatus(next, getStageOwnerRole(next, id), "idle");
   const record = stage(next);
   const { decision, summary } = verdict;
+  if (verdict.prUrl || verdict.reviewUrl || verdict.reviewState) next.remotePrObserved = true;
+  if (next.specialist) return finishSpecialist(next, decision === "proceed" ? "proceed" : "blocked", verdict.designNotes || summary);
   if (id === "review" && (verdict.reviewState === "closed" || verdict.reviewState === "merged")) {
     record.status = "waiting_gate";
     record.finishedAt = nowIso;
@@ -416,6 +459,16 @@ export function applyStageResult(
     record.finishedAt = nowIso;
     log(next, "blocked", record.summary);
     return waitForGate(next, "manual_intervention", id, "测试证据不足", record.summary);
+  }
+  if (id === "rework" && decision === "proceed") delete next.limitedFix;
+  const reported = decision === "rework" || decision === "changes_requested";
+  if (reported || (id === "test" && decision === "pass" && (next.issueRounds?.length || verdict.findings?.length))) {
+    const found = [...new Set((verdict.findings ?? []).map(v => v.trim()).filter(Boolean))];
+    if (reported && !found.length) found.push(summary);
+    const evidence = (verdict.verificationCommands ?? []).filter(v => v.trim());
+    const closed = id === "test" && evidence.length ?
+      (verdict.resolvedFindings ?? []).map(v => v.trim()).filter(v => !found.includes(v)) : [];
+    (next.issueRounds ??= []).push({ stage: id, at: nowIso, found, closed, evidence });
   }
   log(next, decision, summary);
   record.summary = summary;
@@ -482,6 +535,7 @@ export function applyStageFailure(
   setRoleStatus(next, getStageOwnerRole(next, id), "failed");
   const record = stage(next);
   record.status = "failed";
+  if (next.specialist) return finishSpecialist(next, "failed", errorMessage);
   record.error = errorMessage;
   record.finishedAt = nowIso;
   log(next, "failed", errorMessage);
@@ -557,6 +611,7 @@ function completeVerified(run: FactoryRun, target: MergeTarget, summary: string,
 }
 
 function cancel(run: FactoryRun, note: string) {
+  delete run.detached;
   log(run, "canceled", note);
   setRoleStatus(run, run.currentRole, "idle");
   const record = stage(run);
@@ -582,7 +637,7 @@ export function applyGateDecision(run: FactoryRun, input: FactoryResolveGateInpu
   }
   if (input.action === "complete_local") {
     if (!canCompleteLocalDelivery(run)) {
-      throw new Error("仅可在内部交付通过后的发布确认或无 PR 评审阻塞阶段本地交付结案");
+      throw new Error("内部交付未通过或无法确认远端无 PR，不能本地结案");
     }
     return completeLocal(next, input.note?.trim() || LOCAL_COMPLETE_SUMMARY, !!input.note?.trim());
   }
@@ -651,6 +706,9 @@ export function applyGateDecision(run: FactoryRun, input: FactoryResolveGateInpu
     if (!canRejectRework(gate)) {
       throw new Error("需求或设计阶段不可打回返工，请确认、重试或终止流水线");
     }
+    (next.issueRounds ??= []).push({
+      stage: gate.stageId, at: nowIso, source: "manual", found: [note], closed: [], evidence: [],
+    });
     return requestRework(next, note);
   }
   if (input.action === "skip") throw new Error("Only issue confirmation can be skipped");
@@ -704,7 +762,20 @@ export function applyControlAction(run: FactoryRun, input: FactoryControlRunInpu
       (input.expectedRevision !== undefined && input.expectedRevision !== run.revision)) {
     throw new Error(`阶段已更新，当前 ${run.currentStageId} / ${run.status}，版本 ${run.revision}，请刷新后重试`);
   }
+  if (run.status === "stopping" || run.status === "stop_unconfirmed") throw new Error("停止未确认，请先重新检查");
   const next = draft(run, nowIso, input.runId);
+  if (input.action === "finish_handoff" || input.action === "abandon_handoff") {
+    const pending = run.pendingHandoff;
+    if (!pending || run.status !== "paused" || !run.stoppedAttempt || run.stopIntent || run.detached ||
+        input.expectedRevision !== run.revision || input.expectedStageId !== run.currentStageId ||
+        run.currentRole !== pending.role || run.roleAgents[pending.role]?.termId !== pending.termId) {
+      throw new Error("交接状态已变化或原岗位停止未确认");
+    }
+    delete next.pendingHandoff;
+    log(next, input.action, input.action === "finish_handoff" ? "交接已完成，等待人工重试" : "已撤销待办交接，保持暂停");
+    return next;
+  }
+  if (run.pendingHandoff) throw new Error("请先完成或撤销待办交接");
   const note = input.note?.trim() || input.action;
   if (input.action === "cancel") return cancel(next, note);
   const id = next.currentStageId;
@@ -722,7 +793,8 @@ export function applyControlAction(run: FactoryRun, input: FactoryControlRunInpu
   log(next, input.action, note);
   switch (input.action) {
     case "pause":
-      if (next.status !== "running") throw new Error("Only a running stage can be paused");
+      if (next.status !== "running" && !(next.status === "paused" && next.detached)) throw new Error("Only a running stage can be paused");
+      delete next.detached;
       next.status = "paused";
       next.activeAgentId = null;
       next.pendingPermission = null;
@@ -730,6 +802,8 @@ export function applyControlAction(run: FactoryRun, input: FactoryControlRunInpu
       return next;
     case "resume":
       if (next.status !== "paused") throw new Error("Run is not paused");
+      delete next.detached;
+      if (run.stoppedAttempt) throw new Error("原岗位任期已撤销，请先核对成果、排队任务及远端结果，再显式重试");
       next.status = "running";
       next.activeAgentId = stage(next).agentId;
       if (next.activeAgentId) setRoleStatus(next, next.currentRole, "running");
@@ -738,6 +812,7 @@ export function applyControlAction(run: FactoryRun, input: FactoryControlRunInpu
       setRoleStatus(next, next.currentRole, "idle");
       return start(next, id, stage(next).findings);
     case "skip_stage": {
+      if (run.specialist) throw new Error("专项复核不可跳过");
       if (input.stageId !== id || input.version !== run.history.length) throw new Error("阶段已更新，请刷新后重试");
       if (id === "closing") throw new Error("必须完成合并收尾，禁止跳过");
       if ((id === "implement" || id === "test") && !next.skippedCoreStages.includes(id)) {

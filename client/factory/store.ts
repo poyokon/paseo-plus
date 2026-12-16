@@ -38,7 +38,8 @@ function mergeRuns(previous: FactoryRun[], incoming: FactoryRun[]) {
   for (const run of incoming) {
     const old = runs.get(run.id);
     if (!old || run.revision > old.revision ||
-        (run.revision === old.revision && run.updatedAt > old.updatedAt)) runs.set(run.id, run);
+        (run.revision === old.revision && ((run.permissionVersion ?? 0) > (old.permissionVersion ?? 0) ||
+          (run.permissionVersion === old.permissionVersion && run.updatedAt > old.updatedAt)))) runs.set(run.id, run);
   }
   return [...runs.values()].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
 }
@@ -131,7 +132,10 @@ export function createFactoryStore(client: PluginClientContext) {
     });
     const runs = mergeRuns(previous, incoming);
     publish({
-      snapshot: { ...(older ? current : snapshot), runs },
+      snapshot: { ...(older ? current : snapshot), runs,
+        appointments: (current?.appointments?.length ?? 0) > (snapshot.appointments?.length ?? 0)
+          ? current?.appointments : snapshot.appointments,
+      },
       lastSyncedAt: new Date().toISOString(), error: null,
       connectionState: live || (handle && !failures) ? "connected" : "reconnecting",
     });
@@ -346,6 +350,7 @@ export function patchFactorySettings(values: FactorySettings, patch: Partial<Fac
   return {
     ...values,
     ...patch,
+    ...(patch.projectTestModes && { projectTestModes: { ...values.projectTestModes, ...patch.projectTestModes } }),
     roleProfileIds: { ...values.roleProfileIds, ...patch.roleProfileIds },
   };
 }

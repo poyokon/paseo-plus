@@ -7,12 +7,14 @@ import { z } from "zod";
 import {
   FACTORY_GATE_POLICIES, FACTORY_GATE_POLICY_LABELS, FACTORY_PROVIDER_ID, FACTORY_STAGE_META,
   FACTORY_TEMPLATES, FACTORY_TIMELINE_KIND, FACTORY_TIMELINE_VERSION,
-  canResumeGateWorker, factoryRunTitle, isTimeoutGate, mergeConfirmation, reviewStopped, canRejectRework,
+  reviewRetryRound, canResumeGateWorker, factoryRunTitle, isTimeoutGate, mergeConfirmation, reviewStopped, canRejectRework,
   FactoryGatePolicySchema, FactoryTemplateIdSchema,
   type FactoryGate, type FactoryRun, type FactoryTemplateId, type FactoryTimelineData,
 } from "../../shared/factory";
 import type { FactoryOrchestrator } from "./orchestrator";
 import type { PaseoApi } from "./profiles";
+import { commandId, isReportQuery, parseCommand } from "./commands";
+import { queryReport, supervisorReport, unresolvedWarning } from "../../shared/factory-report";
 
 export const FACTORY_AGENT_ENV = "PASEO_PLUS_FACTORY_AGENT_ID";
 const supported = [
@@ -39,6 +41,7 @@ type Session = Context & {
   mode: z.infer<typeof providerMode>;
   runId: string | null;
   permissionGate?: FactoryGate;
+  proposal?: { id: string; apply: () => Promise<string> };
   permissionResumeDefault?: boolean;
   revision?: string;
   expectedStageId?: FactoryRun["currentStageId"];
@@ -56,10 +59,12 @@ function timelineData(run: FactoryRun): FactoryTimelineData {
   const { id, workspaceId, status: runStatus, currentStageId, currentRole, reworkCount, maxAutoRework } = run;
   return {
     runId: id, workspaceId, title: factoryRunTitle(run), status: runStatus, currentStageId, currentRole, reworkCount, maxAutoRework,
-    pendingPermission: run.pendingPermission,
+    pendingPermission: run.pendingPermission && {
+      ...run.pendingPermission, title: "请在看板核对操作", description: null,
+    },
     skippedCoreStages: run.skippedCoreStages,
-    summary: run.pendingPermission ? "等待授权 · " + run.pendingPermission.title :
-      run.pendingGate?.summary ?? run.history.at(-1)?.detail ?? FACTORY_STAGE_META[currentStageId].title,
+    ...(run.detached && { detached: true }),
+    summary: supervisorReport(run).text,
     pendingGateTitle: run.pendingGate?.title ?? null,
   };
 }
@@ -72,6 +77,7 @@ export function createFactoryProvider(engine: FactoryOrchestrator) {
   const contexts = new Map<string, Context>();
   const updates = new Set<(run: FactoryRun) => void>();
   const connections = new Set<ProviderConnection>();
+  const published = new Map<string, number>();
 
   const provider: ProviderRegistration = {
     id: FACTORY_PROVIDER_ID, label: "软件工厂",
@@ -103,13 +109,17 @@ export function createFactoryProvider(engine: FactoryOrchestrator) {
         session.timelineQueue = session.timelineQueue.then(async () => {
           if (!current()) return;
           if (request.capabilities.includes("timeline.plugin")) {
+            if ((published.get(run.id) ?? -1) >= run.revision) return;
+            published.set(run.id, run.revision);
             try {
               await session.paseo.agents.ref(session.agentId).timeline.append({
                 type: "plugin", id: "run:" + run.id, kind: FACTORY_TIMELINE_KIND,
                 version: FACTORY_TIMELINE_VERSION, data,
               });
               return;
-            } catch {}
+            } catch {
+              if (published.get(run.id) === run.revision) published.delete(run.id);
+            }
           }
           if (current()) emit({ type: "timeline.item", sessionId: session.id, item: {
             type: "notification", id: revision, level: "info", message: data.summary,
@@ -133,8 +143,7 @@ export function createFactoryProvider(engine: FactoryOrchestrator) {
         }
         session.expectedStageId = run.currentStageId;
         session.expectedRevision = run.revision;
-        const revision = [run.id, run.pendingPermission?.permissionId, run.pendingPermission?.agentId, run.status, run.currentStageId, run.reworkCount, gate?.id,
-          run.stages.find(stage => stage.id === run.currentStageId)?.attempt].join(":");
+        const revision = [run.id, run.revision, run.status, run.currentStageId, gate?.id].join(":");
         if (replay && revision !== session.revision) publishTimeline(session, revision, run);
         session.revision = revision;
         if (gate && !session.permissionGate && capabilities.includes("permission")) {
@@ -143,23 +152,26 @@ export function createFactoryProvider(engine: FactoryOrchestrator) {
           session.permissionGate = gate;
           session.permissionResumeDefault = timeoutGate;
           const issue = gate.kind === "issue_confirm";
+          const releaseRisk = gate.kind === "release" && unresolvedWarning(run);
+          const retryLabel = reviewRetryRound(run) ? "停止并核对远端结果" : "重试";
           const cleanup = gate.allowCleanupToggle
             ? (run.cleanupWorktreeOnClose ? "批准后清理 Worktree 和分支。" : "批准后保留 Worktree 和分支。") : "";
           emit({ type: "session.permission", sessionId, request: {
             id: gate.id, name: "factory.gate", kind: "other", title: gate.title,
-            description: [gate.kind === "close" ? mergeConfirmation(gate.mergeTarget) : "", cleanup, gate.summary]
+            description: [gate.kind === "close" ? mergeConfirmation(gate.mergeTarget) : "", cleanup,
+              releaseRisk ? releaseRisk + "，请先核对返工清单，暂不建议发布" : gate.summary]
               .filter(Boolean).join("\n"),
             input: { runId: run.id, stage: gate.stageId, ...(gate.mergeTarget && { mergeTarget: gate.mergeTarget }) },
             actions: [
-              ...(reviewStopped(gate)
+              ...(issue && run.issueSubmissionPending ? [] : reviewStopped(gate)
                 ? [{ id: "cancel", label: "终止", behavior: "deny", variant: "secondary" } as const]
                 : timeoutGate
                   ? [
                       { id: "resume", label: "继续等待", behavior: "allow", variant: "primary" } as const,
-                      { id: "approve", label: "重试", behavior: "allow", variant: "secondary" } as const,
+                      { id: "approve", label: retryLabel, behavior: "allow", variant: "secondary" } as const,
                     ]
                   : [
-                      { id: "approve", label: issue ? "创建 Issue" : gate.kind === "manual_intervention" ? "重试" : "批准",
+                      { id: "approve", label: issue ? "创建 Issue" : gate.kind === "manual_intervention" ? retryLabel : "批准",
                         behavior: "allow", variant: "primary" } as const,
                       ...(resumable ? [{ id: "resume", label: "继续等待", behavior: "allow", variant: "secondary" } as const] : []),
                     ]),
@@ -209,49 +221,89 @@ export function createFactoryProvider(engine: FactoryOrchestrator) {
         emit({ type: "session.ready", sessionId, requestId });
       }
 
-      async function handleText(session: Session, text: string) {
-        const { workspaceId, agentId, paseo, runId } = session;
-        if (!runId) {
-          const named = /^(?:工厂名称|Factory name)[：:]([^\r\n]{1,48})\r?\n([\s\S]+)$/.exec(text);
-          const run = await engine.startRun({
-            workspaceId, factoryName: named?.[1], requirement: named?.[2] ?? text,
-            templateId: session.model, providerAgentId: agentId,
-            gatePolicy: session.mode === "step-by-step" ? "step-by-step" : "strict-gates",
-            reviewLocalChecks: session.mode === "local-checks" || session.mode === "stage-review",
-            reviewStageActions: session.mode === "stage-review",
-          }, paseo);
-          return "已启动软件工厂「" + run.factoryName + "」，可在看板追踪进度和处理门禁。";
+      async function handleText(session: Session, text: string, messageId: string, fromAgent: boolean) {
+        const { workspaceId, agentId, paseo, model, mode } = session;
+        let run = await engine.providerRun(agentId, workspaceId);
+        const target = /^任务\s*([\w-]+)[：:]\s*([\s\S]+)$/.exec(text);
+        if (target) {
+          if (fromAgent) return "岗位消息不能下达管理指令。";
+          const matches = (await engine.workspaceReportRuns(workspaceId)).filter(item => item.id.startsWith(target[1]));
+          if (matches.length !== 1) return "未找到唯一的本工作区看板任务，请核对任务 ID。";
+          run = matches[0];
+          text = target[2].trim();
         }
-        const controls = new Map([
-          ["暂停", "pause"], ["继续", "resume"], ["重试", "retry_stage"], ["取消", "cancel"],
-        ] as const);
-        const action = [...controls].find(([key]) => key === text)?.[1];
-        if (action) {
-          await engine.controlRun({
-            runId, action, expectedStageId: session.expectedStageId, expectedRevision: session.expectedRevision,
-          }, paseo);
-          return "已执行「" + text + "」。";
+        if (!run && !fromAgent && isReportQuery(text)) {
+          const tasks = await engine.workspaceReportRuns(workspaceId);
+          if (tasks.length === 1) return queryReport(tasks[0], text);
+          if (tasks.length > 1) return "本工作区有多个看板任务，请打开对应看板查看。";
         }
-        if (text !== "看板" && text !== "状态") {
-          await engine.supplement(runId, text);
-          return "已记录补充信息，下一轮岗位执行时会收到。门禁请通过审批卡或看板处理。";
+        const intent = parseCommand(text, run);
+        if (intent.action === "reply") return intent.text;
+        if (fromAgent) {
+          return "岗位消息不能下达管理指令。";
         }
-        const run = await engine.providerRun(agentId, workspaceId);
-        return "当前阶段：" + (run ? FACTORY_STAGE_META[run.currentStageId].title : "未知") + "。请在软件工厂看板查看详情。";
+        if (!capabilities.includes("permission") || !messageId.trim()) return "无法确认指令，请从软件工厂看板操作。";
+        if (session.proposal) return "请先处理上一张指令确认卡。";
+        const command = { id: commandId(agentId, messageId), source: "confirmed_prompt" as const, action: intent.action };
+        if (run?.history.some(entry => entry.command?.id === command.id)) return "这条指令已处理。";
+        if (run?.stopIntent && intent.action !== run.stopIntent) return "停止未确认，请在看板重新检查。";
+        if (run?.stoppedAttempt && intent.action === "resume") return "原任期已撤销，请核对成果后显式重试。";
+        if (run && intent.action === "retry_stage" && reviewRetryRound(run)) return "请先停止原岗位，在看板核对远端提交结果后重试。";
+        const request = run && { runId: run.id, expectedRevision: run.revision, text };
+        const preview = request && "findings" in intent ? await engine.manage(request, paseo, command) : undefined;
+        const id = "command:" + randomUUID();
+        const title = intent.action === "start" ? "启动软件工厂" : intent.action === "supplement" ? "补充下一轮需求" : text;
+        session.proposal = { id, apply: async () => {
+          if (intent.action === "start") {
+            const started = await engine.startRun({
+              workspaceId, factoryName: intent.factoryName, requirement: intent.requirement,
+              templateId: model, providerAgentId: agentId,
+              gatePolicy: mode === "step-by-step" ? "step-by-step" : "strict-gates",
+              reviewLocalChecks: mode === "local-checks" || mode === "stage-review",
+              reviewStageActions: mode === "stage-review",
+            }, paseo, command);
+            return "已启动软件工厂「" + started.factoryName + "」。";
+          }
+          if (!run || (!target && session.runId !== run.id) || (target &&
+              !(await engine.workspaceReportRuns(workspaceId)).some(item => item.id === run.id))) throw new Error("关联任务已变更，请重新确认");
+          if ("findings" in intent) {
+            if (!request || !preview?.confirmation) throw new Error("缺少管理指令预览");
+            return (await engine.manage({ ...request, confirmation: preview.confirmation }, paseo, command)).message;
+          }
+          if (intent.action === "supplement") {
+            await engine.supplement(run.id, intent.detail, run.revision, command);
+            return "已记录补充内容，下一轮派发时生效。";
+          }
+          const applied = await engine.controlRun({
+            runId: run.id, action: intent.action, expectedStageId: run.currentStageId, expectedRevision: run.revision,
+          }, paseo, command);
+          return "已提交「" + text + "」 · v" + applied.revision + "\n" + supervisorReport(applied).text;
+        } };
+        emit({ type: "session.permission", sessionId: session.id, request: {
+          id, name: "factory.command", kind: "other", title: "确认" + title,
+          description: preview?.message ?? [run ? run.id + " · " + run.title + " · " + FACTORY_STAGE_META[run.currentStageId].title : workspaceId, text].join("\n"),
+          input: { action: intent.action, workspaceId, ...(run && { runId: run.id, revision: run.revision }) },
+          actions: [
+            { id: "confirm_command", label: "确认" + title, behavior: "allow", variant: "primary" },
+            { id: "discard", label: "放弃指令", behavior: "deny", variant: "secondary" },
+          ],
+        } });
+        return "请核对指令确认卡。确认前不会更改任务。";
       }
 
       async function prompt(session: Session, { sessionId, prompt }: Prompt) {
         const { input, clientMessageId } = prompt;
-        const text = (input.type === "message"
-          ? input.content.map(part => part.type === "text" ? part.text : "").join("\n").trim() : "")
-          .replace(PASEO_MESSAGE_FOOTER, "").trim();
+        const raw = input.type === "message"
+          ? input.content.map(part => part.type === "text" ? part.text : "").join("\n").trim() : "";
+        const text = raw.replace(PASEO_MESSAGE_FOOTER, "").trim();
         if (!text) throw new Error("请提供文字需求");
         const turnId = randomUUID();
         emit({ type: "timeline.item", sessionId, item: { type: "user_message", id: "user:" + turnId, text, clientMessageId } });
         emit({ type: "session.prompt_result", sessionId, clientMessageId, result: { type: "turn", turnId } });
         emit({ type: "session.turn", sessionId, turnId, state: "started" });
         try {
-          const reply = await handleText(session, text);
+          const fromAgent = /<paseo-message\b[^>]*\b(?:agent-message|source-agent-id)\b/i.test(raw);
+          const reply = await handleText(session, text, clientMessageId, fromAgent);
           emit({ type: "timeline.item", sessionId, item: { type: "assistant_message", id: "answer:" + turnId, text: reply } });
           emit({ type: "session.turn", sessionId, turnId, state: "completed" });
         } catch (error) {
@@ -273,7 +325,7 @@ export function createFactoryProvider(engine: FactoryOrchestrator) {
             return prompt(session, input);
           case "session.configure": {
             const changes = input.changes;
-            if (runId || changes.thinkingOption || Object.keys(changes.providerOptions ?? changes.settings ?? {}).length) {
+            if (runId || session.proposal || changes.thinkingOption || Object.keys(changes.providerOptions ?? changes.settings ?? {}).length) {
               throw new Error("仅可在启动前设置模板和门禁策略");
             }
             const model = changes.model === undefined ? session.model : FactoryTemplateIdSchema.parse(changes.model ?? catalog.defaultModel);
@@ -283,9 +335,27 @@ export function createFactoryProvider(engine: FactoryOrchestrator) {
             break;
           }
           case "session.permission": {
+            const proposal = session.proposal;
+            if (proposal && proposal.id === input.permissionId) {
+              session.proposal = undefined;
+              emit({ type: "session.permission_resolved", sessionId: session.id, permissionId: proposal.id });
+              const confirmed = input.response.behavior === "allow" && input.response.selectedActionId === "confirm_command";
+              let message = "指令未确认，已放弃。";
+              try {
+                if (confirmed) message = await proposal.apply();
+              } catch (error) {
+                message = "指令未完成，" + errorInfo(error).message;
+              }
+              emit({ type: "timeline.item", sessionId: session.id, item: {
+                type: "notification", id: proposal.id, level: "info", message,
+              } });
+              return;
+            }
             const gate = session.permissionGate;
             if (!runId || gate?.id !== input.permissionId) return;
             const response = input.response;
+            const selected = response.selectedActionId;
+            if (selected && !(response.behavior === "allow" ? ["approve", "resume"] : ["cancel", "skip", "reject_rework"]).includes(selected)) return;
             const resume = response.behavior === "allow" &&
               (response.selectedActionId === "resume" ||
                 (!response.selectedActionId && Boolean(session.permissionResumeDefault)));
@@ -295,15 +365,18 @@ export function createFactoryProvider(engine: FactoryOrchestrator) {
             await engine.resolveGate({
               runId, gateId: gate.id, action: reviewStopped(gate) && response.selectedActionId === "cancel" ? "cancel" :
                 resume ? "resume" : approve ? "approve" : gate.kind === "issue_confirm" ? "skip" : "reject_rework",
+              expectedRevision: session.expectedRevision,
               note: response.behavior === "deny" ? response.message : undefined,
             }, paseo);
             return;
           }
           case "session.interrupt":
-            if (runId && (await engine.providerRun(session.agentId, session.workspaceId))?.status === "running") {
+            if (runId) {
+              const current = await engine.providerRun(session.agentId, session.workspaceId);
+              if (current?.status !== "running" && !current?.detached) break;
               await engine.controlRun({
                 runId, action: "pause", expectedStageId: session.expectedStageId, expectedRevision: session.expectedRevision,
-              }, paseo);
+              }, paseo, { id: commandId(session.agentId, input.requestId), source: "interrupt", action: "pause" });
             }
             break;
           case "session.close":

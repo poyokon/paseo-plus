@@ -243,6 +243,8 @@ test("advisor recommends complete_local for no-remote review gates and offers it
   assert.ok(releaseActions.includes("complete_local"));
   const releaseFallback = buildFallbackAdvisory(run, advisoryTargetKey(run)!, releaseActions, "imperial", false);
   assert.equal(releaseFallback.recommendedAction, "approve");
+  const local = { ...run, localDelivery: "local" as const };
+  assert.equal(buildFallbackAdvisory(local, advisoryTargetKey(local)!, releaseActions, "plain").recommendedAction, "complete_local");
   assert.ok(releaseFallback.alternatives.some(item => item.action === "complete_local"));
 
   const inReview = applyGateDecision(run, { runId: run.id, gateId: run.pendingGate!.id, action: "approve" }, NOW);
@@ -252,10 +254,50 @@ test("advisor recommends complete_local for no-remote review gates and offers it
   }, NOW);
   const reviewActions = legalAdvisoryActions(blockedNoRemote, false);
   assert.ok(reviewActions.includes("complete_local"));
+  assert.notEqual(buildFallbackAdvisory(blockedNoRemote, advisoryTargetKey(blockedNoRemote)!, reviewActions, "plain").recommendedAction, "complete_local");
+  blockedNoRemote.localDelivery = "local";
   const reviewFallback = buildFallbackAdvisory(blockedNoRemote, advisoryTargetKey(blockedNoRemote)!, reviewActions, "imperial", false);
   assert.equal(reviewFallback.recommendedAction, "complete_local");
 
   const withPr: FactoryRun = { ...blockedNoRemote, prUrl: "https://github.com/org/demo/pull/1" };
   assert.ok(!legalAdvisoryActions(withPr, false).includes("complete_local"));
   assert.ok(!legalAdvisoryActions(blockedNoRemote, true).includes("complete_local"));
+});
+
+test("M2 failed or missing checks cannot be waived by advisor or model", async () => {
+  let calls = 0;
+  const advisor = new FactoryAdvisor({
+    readBackendSettings: async () => DEFAULT_NEXT_PROMPT_SETTINGS,
+    complete: async () => { calls++; return []; },
+  });
+  for (const result of ["测试未通过", "构建未完成", "检查通过，隔离验证失败", "检查通过，仍可重复请求", "修复完成"]) {
+    const run = withReworkEnvBlocker();
+    run.pendingGate!.summary = result + "，缺少实机环境";
+    const advisory = await advisor.advise({ run, tone: "plain", signal: new AbortController().signal });
+    assert.equal(advisory?.suggestedNote, null);
+    assert.match(advisory!.verdict, /不能放行/);
+  }
+  assert.equal(calls, 0);
+});
+
+test("P1-02 partial retest cannot recommend release via model or fallback", async () => {
+  let run = makeRun();
+  run = applyStageResult(run, "intake", { decision: "proceed", summary: "ok", skipDesign: true }, NOW);
+  run = applyStageResult(run, "implement", { decision: "proceed", summary: "ok" }, NOW);
+  run = applyStageResult(run, "test", { decision: "rework", summary: "fix", findings: ["A", "B"] }, NOW);
+  run = applyStageResult(run, "rework", { decision: "proceed", summary: "fixed A" }, NOW);
+  run = applyStageResult(run, "test", { decision: "pass", summary: "ok", verificationCommands: ["test A"], resolvedFindings: ["A"] }, NOW);
+  run = applyStageResult(run, "deliver", { decision: "ready", summary: "ready" }, NOW);
+  let calls = 0;
+  const advisor = new FactoryAdvisor({
+    readBackendSettings: async () => DEFAULT_NEXT_PROMPT_SETTINGS,
+    complete: async () => { calls++; return []; },
+  });
+  const fallback = buildFallbackAdvisory(run, advisoryTargetKey(run)!, legalAdvisoryActions(run), "plain", false);
+  const actual = await advisor.advise({ run, tone: "plain", force: true, signal: new AbortController().signal });
+  for (const advice of [fallback, actual]) {
+    assert.equal(advice?.recommendedAction, "reject_rework");
+    assert.match(advice!.verdict, /1 项/);
+  }
+  assert.equal(calls, 0);
 });

@@ -1,3 +1,4 @@
+import { issueReport, permissionSummary, supervisorReport } from "../../shared/factory-report";
 import { fieldStyle, font } from "../ui/tokens";
 import { ConfirmBar, SegmentedControl } from "../ui/primitives";
 import {
@@ -10,8 +11,8 @@ import { Pressable, View } from "react-native";
 import {
   FACTORY_LOCAL_CHECKS, FACTORY_GATE_POLICIES, FACTORY_GATE_POLICY_LABELS, FACTORY_ROLE_LABELS, FACTORY_STAGE_META,
   FACTORY_TEMPLATES, FactorySettingsSchema, canCompleteLocalDelivery, canResumeGateWorker, factoryControlRunRpc,
-  factoryResolveGateRpc, factoryRespondPermissionRpc, factorySettings, factoryStartRunRpc, isTimeoutGate,
-  manualCompleteTarget, mergeConfirmation, type FactoryAdvisoryAction, type FactoryControlRunInput,
+  factoryResolveGateRpc, factoryPermissionShownRpc, factoryRespondPermissionRpc, factorySettings, factoryStartRunRpc, isTimeoutGate,
+  factoryManageRpc, appointedProfile, effectiveAppointment, manualCompleteTarget, mergeConfirmation, reviewRetryRound, type FactoryAdvisoryAction, type FactoryControlRunInput,
   type FactoryOverviewSnapshot, type FactoryResolveGateInput, type FactoryRun, type FactoryProfileInfo,
   type FactorySettings, type FactoryStageId,
 } from "../../shared/factory";
@@ -36,6 +37,70 @@ import { factoryPanelRunId, useFactoryClock, useFactoryDraft, useFactoryFeed } f
 type Surface = Pick<PluginHostProps, "theme" | "layout">;
 const defaultSettings = FactorySettingsSchema.parse({});
 const isLiveWorkspace = (item: { readonly archivingAt: string | null }) => !item.archivingAt;
+
+export function CommandBar({ theme, run }: { theme: FactoryTheme; run: FactoryRun }) {
+  const manage = useRpc(factoryManageRpc);
+  const feed = useFactoryFeed();
+  const [text, setText] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [reply, setReply] = useState<{ message: string; confirmation?: string; revision: number }>();
+  const [open, setOpen] = useState(run.pendingGate?.kind === "rework_escalation");
+  const escalation = run.pendingGate?.kind === "rework_escalation";
+  const canInterrupt = !run.specialist && !run.issueSubmissionPending && (escalation || (!run.pendingGate &&
+    ["implement", "test", "rework", "deliver"].includes(run.currentStageId) && ["paused", "running"].includes(run.status)));
+  const actions = [
+    ...(canInterrupt ? ["让架构先分析一下"] : []),
+    ...(canInterrupt && (escalation || run.currentStageId === "test") ? ["换个测试重新检查"] : []),
+    ...(canInterrupt && (escalation || run.currentStageId === "rework") && issueReport(run).items.length ? ["只修第1项"] : []),
+    "先别继续，等我决定",
+  ];
+  const confirmation = reply?.revision === run.revision ? reply.confirmation : undefined;
+  function update(value: string) {
+    setText(value);
+    setReply(undefined);
+  }
+  async function submit() {
+    setBusy(true);
+    try {
+      const result = await manage({ runId: run.id, expectedRevision: run.revision, text, confirmation });
+      setReply({ ...result, revision: run.revision });
+    } catch (error) {
+      setReply({ message: error instanceof Error ? error.message : "指令未完成，请刷新核对", revision: run.revision });
+    } finally {
+      setBusy(false);
+      if (confirmation) void feed.refreshFactoryFeed();
+    }
+  }
+  return <View style={factoryStyles.stack}>
+    <FactoryGhostButton theme={theme} label={open ? "收起指挥栏" : "向主管下达指令"} onPress={() => setOpen(!open)} />
+    {open && <>
+      <FactoryText theme={theme} kind="small">本任务 · {run.id}</FactoryText>
+      {!!run.reworkCount && <FactoryText theme={theme} kind="small">{issueReport(run).text}</FactoryText>}
+      <View style={factoryStyles.row}>
+        {actions.map(value =>
+          <FactoryButton key={value} theme={theme} size="sm" variant="ghost" label={value} disabled={busy} onPress={() => update(value)} />)}
+      </View>
+      <TextInput accessibilityLabel="管理指令" style={inputStyle(theme)} value={text} editable={!busy}
+        placeholder="下一轮补充：具体要求" placeholderTextColor={theme.colors.foregroundMuted} onChangeText={update} />
+      {confirmation && reply ? <ConfirmBar theme={theme} message={reply.message} label="确认执行" disabled={busy}
+        onConfirm={() => void submit()} onCancel={() => setReply(undefined)} /> : <>
+        <FactoryButton theme={theme} size="sm" label="预览指令" disabled={busy || !text.trim()} onPress={() => void submit()} />
+        {reply && <FactoryText theme={theme}>{reply.confirmation ? "任务已更新，请重新预览" : reply.message}</FactoryText>}
+      </>}
+    </>}
+  </View>;
+}
+
+function SupervisorBrief({ theme, run }: { theme: FactoryTheme; run: FactoryRun }) {
+  const [expanded, setExpanded] = useState(false);
+  const report = supervisorReport(run);
+  return <View>
+    <FactoryText theme={theme}>{expanded ? report.text : report.headline}</FactoryText>
+    {expanded && <FactoryText theme={theme} kind="small">{permissionSummary([run])}</FactoryText>}
+    <FactoryGhostButton theme={theme} label={expanded ? "收起主管汇报" : "主管汇报与权限统计"}
+      onPress={() => setExpanded(!expanded)} />
+  </View>;
+}
 
 function inputStyle(theme: FactoryTheme) {
   return { ...fieldStyle(theme), fontSize: theme.fontSize?.base ?? font.body };
@@ -86,7 +151,9 @@ const terminate = {
   progress: "正在终止…", success: "已终止任务",
   confirm: "终止任务后无法恢复这条流水线，已执行的操作不会撤销。",
 } as const;
-const retryWarning = "将重新执行当前阶段，可能重复写入或触发外部操作。请先核对上次执行结果。";
+const retryWarning = (run: FactoryRun) => reviewRetryRound(run)
+  ? "请核对上一轮推送、PR 和评审结果。仅在已确认没有未决提交且可以安全重试时继续。"
+  : "将重新执行当前阶段，可能重复写入或触发外部操作。请先核对上次执行结果。";
 
 function ActionBar<A extends string>({ theme, operations, disabled, onAction, pendingAction, confirming, onConfirming }: {
   theme: FactoryTheme;
@@ -210,6 +277,7 @@ export function FactoryPermissionCard({
 }) {
   const permission = run.pendingPermission;
   const respond = useRpc(factoryRespondPermissionRpc);
+  const shown = useRpc(factoryPermissionShownRpc);
   const openAgent = useOpenAgent(run.workspaceId, navigation, host.id, overview, workspaceArchived);
   const { pendingAction, submit } = useFactoryAction();
   const [showDetails, setShowDetails] = useState(false);
@@ -217,7 +285,7 @@ export function FactoryPermissionCard({
   if (!permission) return null;
   const { agentId, permissionId } = permission;
   const disabled = permissionDisabled(run, Boolean(readOnly), Boolean(pendingAction), workspaceArchived);
-  const actionKey = JSON.stringify([run.id, run.revision, agentId, permissionId, disabled]);
+  const actionKey = JSON.stringify([run.id, run.revision, agentId, permissionId, permission.eventKey, disabled]);
   const confirming = confirmingDenial === actionKey;
   if (confirmingDenial !== null && !confirming) setConfirmingDenial(null);
   const brief = buildDecisionBrief(run, workspaceArchived);
@@ -230,11 +298,16 @@ export function FactoryPermissionCard({
   ];
   function respondToPermission(behavior: "allow" | "deny", success: string) {
     if (disabled) return;
-    void submit(behavior, success, () => respond({ runId: run.id, agentId, permissionId, behavior }));
+    void submit(behavior, success, () => respond({ runId: run.id, agentId, permissionId, behavior, ...(permission?.eventKey && { eventKey: permission.eventKey }) }));
   }
 
   return <FactoryCard theme={theme} tone="warning" compact={layout.compact}>
-    <View style={factoryStyles.row}>
+    <View style={factoryStyles.row} key={permission.eventKey} onLayout={() => {
+      const key = permission.eventKey;
+      if (!readOnly && !workspaceArchived && key && !run.permissionEvents?.some(e => e.key === key && e.panelAt)) {
+        void shown({ runId: run.id, key, surface: "panel" }).catch(() => {});
+      }
+    }}>
       <FactoryTag theme={theme} label={`${FACTORY_ROLE_LABELS[permission.role]}待授权`} icon="ShieldCheck" tone="warning" />
       {workspaceArchived && <FactoryTag theme={theme} label="工作区已归档" icon="Archive" tone="muted" />}
     </View>
@@ -373,6 +446,7 @@ export function FactoryGateCard({
   const timeoutGate = resumable && isTimeoutGate(gate);
   const allowed = new Set(gateActionKinds(gate, workspaceArchived, Boolean(manualTarget), resumable, localCompletable));
 
+  if (issue && run.issueSubmissionPending) allowed.delete("approve");
   const resumeOption: (Operation & { action: "resume" }) | null = allowed.has("resume") ? {
     action: "resume",
     variant: timeoutGate && !allowed.has("complete_verified") ? "primary" : undefined,
@@ -387,7 +461,7 @@ export function FactoryGateCard({
     action: "approve",
     variant: timeoutGate ? undefined : "primary",
     icon: retry ? "RotateCcw" : "CheckCircle2",
-    label: release ? FACTORY_COPY.approveRelease
+    label: retry && reviewRetryRound(run) ? "停止并核对远端结果" : release ? FACTORY_COPY.approveRelease
       : issue ? (target ? FACTORY_COPY.approveIssue : "重新核对目标仓库")
       : close ? (gate.mergeTarget?.issue === undefined ? FACTORY_COPY.approveCloseUnverified
         : gate.mergeTarget.platform === "gitea" ? FACTORY_COPY.approveCloseGitea : FACTORY_COPY.approveClose)
@@ -401,8 +475,8 @@ export function FactoryGateCard({
       : gate.kind === "stage_approval" ? "启动下一阶段岗位"
       : undefined,
     progress: retry ? "正在重试…" : issue ? "正在创建 Issue…" : release ? "正在推送并创建 PR…" : "正在提交…",
-    success: retry ? "已开始重试当前阶段" : issue ? "Issue 已创建" : "已批准，继续执行",
-    confirm: retry ? retryWarning : close ? mergeConfirmation(gate.mergeTarget) +
+    success: retry && reviewRetryRound(run) ? "已停止，请核对远端结果" : retry ? "已开始重试当前阶段" : issue ? "Issue 已创建" : "已批准，继续执行",
+    confirm: retry && reviewRetryRound(run) ? "将停止原岗位并保留成果，核对远端结果后可另行重试。" : retry ? retryWarning(run) : close ? mergeConfirmation(gate.mergeTarget) +
       (!workspaceArchived && cleanup ? "\n收尾完成后将清理工作树和分支。请确认无需保留这些内容。" : "") : undefined,
   } : null;
 
@@ -424,7 +498,8 @@ export function FactoryGateCard({
     allowed.has("complete_local") ? {
       action: "complete_local",
       label: FACTORY_COPY.completeLocal,
-      hint: "无需远端推送与 PR，保留本地改动并结案",
+      hint: run.localDelivery === "local" ? "已核实没有 Git 远端，保留本地改动并结案" :
+        run.localDelivery === "clear" ? "当前分支未查到 PR，结案前将再次核验" : "无需远端推送与 PR，保留本地改动并结案",
       icon: "CheckCircle2",
       progress: "正在本地结案…",
       success: "已完成本地交付并结案",
@@ -449,7 +524,7 @@ export function FactoryGateCard({
     success: "已退回返工",
   } : null;
 
-  const constructiveOptions: (Operation & { action: FactoryResolveGateInput["action"] })[] = [];
+  const constructiveOptions: (Operation & { action: Exclude<FactoryResolveGateInput["action"], "recheck_delivery"> })[] = [];
   if (retry) {
     if (completeVerifiedOption) constructiveOptions.push(completeVerifiedOption);
     if (completeLocalOption) constructiveOptions.push(completeLocalOption);
@@ -467,7 +542,7 @@ export function FactoryGateCard({
 
   const cancelOnly = allowed.has("cancel") && constructiveOptions.length === 0;
   const hasSecondaryCancel = allowed.has("cancel") && constructiveOptions.length > 0;
-  const mainOptions: (Operation & { action: FactoryResolveGateInput["action"] })[] =
+  const mainOptions: (Operation & { action: Exclude<FactoryResolveGateInput["action"], "recheck_delivery"> })[] =
     cancelOnly ? [terminate] : constructiveOptions;
   const advisoryOptions = hasSecondaryCancel ? [...mainOptions, terminate] : mainOptions;
   const actionKey = JSON.stringify([run.id, activeGate.id, run.revision, cleanup, readOnly, workspaceArchived]);
@@ -499,7 +574,9 @@ export function FactoryGateCard({
 
   function submitGate(action: FactoryResolveGateInput["action"], success: string, overrideNote?: string) {
     const finalNote = overrideNote !== undefined ? overrideNote : note;
-    void submit(action, success, () => resolve(gateDecision(run.id, activeGate, action, finalNote, publicNote, cleanup)));
+    void submit(action, success, () => resolve({
+      ...gateDecision(run.id, activeGate, action, finalNote, publicNote, cleanup), expectedRevision: run.revision,
+    }));
   }
 
   function applyAdvisory(action: FactoryAdvisoryAction, suggestedNote?: string | null) {
@@ -538,6 +615,14 @@ export function FactoryGateCard({
       ))}
     </View>}
     {brief.summary ? <FactoryText theme={theme} lines={2}>{brief.summary}</FactoryText> : null}
+    {!workspaceArchived && (release || (retry && gate.stageId === "review")) && <View style={factoryStyles.row}>
+      <FactoryText theme={theme} kind="small" tone={localCompletable ? "muted" : "warning"}>
+        {run.remotePrObserved || run.prUrl || gate.reviewState ? "已有 PR 记录，不能本地结案" :
+          localCompletable ? "提交结案时会再次核验" : "尚未确认远端状态，请核对 Git 配置和访问权限"}
+      </FactoryText>
+      <FactoryGhostButton theme={theme} label="重新核验远端" icon="RotateCcw" disabled={disabled}
+        onPress={() => submitGate("recheck_delivery", "已更新远端核验结果")} />
+    </View>}
     {workspaceArchived && (
       <FactoryText theme={theme} kind="small" tone="warning">
         {allowed.has("complete_verified")
@@ -557,6 +642,8 @@ export function FactoryGateCard({
     )}
     {gate.allowCleanupToggle && !workspaceArchived && <SettingsSwitch label="合并后清理工作树与分支" value={cleanup}
       disabled={disabled} onValueChange={setCleanup} />}
+    {gate.kind === "rework_escalation" && !readOnly && !workspaceArchived &&
+      <CommandBar key={gate.id} theme={theme} run={run} />}
     <FactoryAdvisorCard
       theme={theme}
       compact={layout.compact}
@@ -671,7 +758,18 @@ function FactoryRunControls({
   }
 
   const catalog: Record<FactoryControlRunInput["action"], Operation & { action: FactoryControlRunInput["action"] }> = {
-    pause: { action: "pause", label: FACTORY_COPY.pause, icon: "Pause", progress: "正在暂停…", success: "已暂停任务" },
+    finish_handoff: {
+      action: "finish_handoff", label: "完成交接", icon: "CheckCircle2", progress: "正在核对任命…",
+      success: "交接完成，任务保持暂停", confirm: "核对并完成原任免操作，暂不派发任务。",
+    },
+    abandon_handoff: {
+      action: "abandon_handoff", label: "撤销交接", icon: "RotateCcw", progress: "正在撤销…",
+      success: "已撤销待办交接", confirm: "放弃未写入的任免操作，任务保持暂停。已写入的任命不会撤回。",
+    },
+    pause: run.status === "stop_unconfirmed" ? {
+      action: "pause", label: "重新检查并停止",
+      icon: "Pause", progress: "正在核对…", success: "已确认停止",
+    } : { action: "pause", label: FACTORY_COPY.pause, icon: "Pause", progress: "正在暂停…", success: "已暂停任务" },
     resume: {
       action: "resume", label: FACTORY_COPY.resume, icon: "Play", variant: "primary",
       progress: "正在恢复…", success: "已继续任务",
@@ -679,7 +777,7 @@ function FactoryRunControls({
     retry_stage: {
       action: "retry_stage", label: FACTORY_COPY.retryStage, icon: "RotateCcw",
       variant: primarySet.has("retry_stage") ? "primary" : undefined,
-      progress: "正在重试…", success: "已开始重试当前阶段", confirm: retryWarning,
+      progress: "正在重试…", success: "已开始重试当前阶段", confirm: retryWarning(run),
     },
     complete_verified: {
       action: "complete_verified",
@@ -696,7 +794,7 @@ function FactoryRunControls({
       action: "skip_stage", label: FACTORY_COPY.skipStage, icon: "SkipForward", progress: "正在跳过…", success: "已跳过当前阶段",
       confirm: `将跳过「${stageTitle(run, run.currentStageId)}」并推进，可能缺少实现或测试证据。`,
     },
-    cancel: terminate,
+    cancel: run.status === "stop_unconfirmed" ? { ...terminate, label: "重新停止并终止" } : terminate,
   };
 
   const primaryOptions = primaryActions.map(action => catalog[action]);
@@ -711,7 +809,7 @@ function FactoryRunControls({
     const base = { runId: run.id, expectedStageId: run.currentStageId, expectedRevision: run.revision };
     const input: FactoryControlRunInput = action === "skip_stage"
       ? { ...base, action, stageId: run.currentStageId, version: run.history.length }
-      : { ...base, action };
+      : { ...base, action, ...(action === "retry_stage" && reviewRetryRound(run) && { checkedReviewRound: reviewRetryRound(run) }) };
     void submit(action, success, () => control(input));
   }
 
@@ -720,6 +818,11 @@ function FactoryRunControls({
       {allowed.includes("complete_verified")
         ? "原工作区已归档，可核验远端 PR 合并状态并完成任务，或终止任务。"
         : "原工作区已归档，仅可终止任务。"}
+    </FactoryText>}
+    {run.pendingHandoff && <FactoryText theme={theme} tone="warning">
+      待处理交接 · {FACTORY_ROLE_LABELS[run.pendingHandoff.role]} · {run.pendingHandoff.candidate
+        ? "任命 " + run.pendingHandoff.candidate.name + " / " + run.pendingHandoff.candidate.model
+        : run.pendingHandoff.action === "dismiss" ? "解聘" : "恢复默认安排"}
     </FactoryText>}
     <ActionBar key={controlKey}
       theme={theme} operations={primaryOptions} pendingAction={pendingAction} disabled={disabled}
@@ -753,14 +856,14 @@ function FactoryInterruptedCard({
 }: Surface & { run: FactoryRun; readOnly: boolean; workspaceArchived?: boolean }) {
   const [showDetails, setShowDetails] = useState(false);
   const stage = run.stages.find(item => item.id === run.currentStageId);
-  const failed = run.status === "failed";
+  const failed = run.status === "failed" || run.status === "stop_unconfirmed";
   const tone = failed ? "danger" : "warning";
   const brief = buildDecisionBrief(run, workspaceArchived);
   const hasDetailContent = Boolean(stage?.error || stage?.summary || (stage?.findings.length ?? 0) > 0 || brief.detailLines.length > 0);
   return <FactoryCard theme={theme} tone={tone} compact={layout.compact}>
     <View style={factoryStyles.row}>
       <FactoryTag theme={theme} icon={failed ? "AlertTriangle" : "Pause"} tone={tone}
-        label={failed ? "执行受阻" : "已暂停任务"} />
+        label={run.detached ? "待接回 · 岗位可能仍在运行" : run.status === "stop_unconfirmed" ? "停止未确认" : run.status === "stopping" ? "停止中" : failed ? "执行受阻" : "已暂停任务"} />
       {workspaceArchived && <FactoryTag theme={theme} label="工作区已归档" icon="Archive" tone="muted" />}
     </View>
     <FactoryText theme={theme} kind="title">{brief.headline}</FactoryText>
@@ -914,7 +1017,7 @@ export function FactoryWorkspacePanel(props: PluginWorkspacePanelProps) {
 
 function isInterruptedUrgent(run: FactoryRun) {
   return !run.pendingPermission && !run.pendingGate &&
-    (run.status === "paused" || run.status === "failed");
+    ["paused", "failed", "stopping", "stop_unconfirmed"].includes(run.status);
 }
 
 export function FactoryUrgentActions({
@@ -986,6 +1089,8 @@ function RunSummaryCard({
     </View>
     {(overview || workspaceArchived) && location ? <FactoryText theme={theme} kind="small" tone="muted">{location}</FactoryText> : null}
     <FactoryProgressBar theme={theme} ratio={progress.ratio} tone={tone} />
+    <SupervisorBrief theme={theme} run={run} />
+    {!readOnly && !workspaceArchived && !run.completedAt && run.pendingGate?.kind !== "rework_escalation" && <CommandBar key={run.id} theme={theme} run={run} />}
     <View style={factoryStyles.row}>
       <FactoryText theme={theme} kind="small">{formatRunProgressSummary(run)}</FactoryText>
       <RunElapsed theme={theme} run={run} />
@@ -1101,7 +1206,7 @@ export function FactoryRunRecordDetail({
             setSection("阶段详情");
           }} />}
         {section === "阶段详情" && <FactoryStageDetail theme={theme} layout={layout} run={run} selected={stageId} />}
-        {section === "团队岗位" && <FactoryRoster {...props} run={run} snapshot={snapshot} hostId={host.id} overview={overview} workspaceArchived={workspaceArchived} />}
+        {section === "团队岗位" && <FactoryRoster {...props} readOnly={readOnly} run={run} snapshot={snapshot} hostId={host.id} overview={overview} workspaceArchived={workspaceArchived} />}
         {section === "完整时间线" && <FactoryRunTimeline theme={theme} layout={layout} run={run} />}
       </FactoryErrorBoundary>
     </>}
@@ -1228,6 +1333,8 @@ function CompactOverseeCard({
       </View>
     </View>
     <FactoryProgressBar theme={theme} ratio={progress.ratio} tone={tone} />
+    <SupervisorBrief theme={theme} run={run} />
+    {!readOnly && !workspaceArchived && !run.completedAt && run.pendingGate?.kind !== "rework_escalation" && <CommandBar key={run.id} theme={theme} run={run} />}
     <View style={factoryStyles.row}>
       <FactoryText theme={theme} kind="small" tone="muted">{formatRunProgressSummary(run)}</FactoryText>
       <RunElapsed theme={theme} run={run} />
@@ -1260,6 +1367,7 @@ function FactoryPanelContent(props: PluginWorkspacePanelProps & { target: string
   const workspaceQuery = useMemo(() => ({ hosts: [host.id], where: isLiveWorkspace }), [host.id]);
   const liveWorkspaces = useWorkspaces(workspaceQuery);
   const activeWorkspaceIds = useMemo(() => new Set(liveWorkspaces.map(item => item.id)), [liveWorkspaces]);
+  const projectId = useWorkspace(workspaceId, item => item.projectId);
   const currentProjectName = useWorkspace(workspaceId, item => item.projectDisplayName);
   const openAgent = useOpenAgent(workspaceId, props.navigation, host.id);
   const settings = useSettings(factorySettings);
@@ -1269,6 +1377,7 @@ function FactoryPanelContent(props: PluginWorkspacePanelProps & { target: string
   const [section, setSection] = useState<PanelSection>("进度与流程");
   const [selection, setSelection] = useState<{ runId: string; stageId: FactoryStageId; current: FactoryStageId } | null>(null);
   const { workspaceRuns, projectRuns } = partitionProjectRuns(snapshot?.runs ?? [], workspaceId, [currentProjectName]);
+  const tester = effectiveAppointment(snapshot?.appointments ?? [], "tester", { id: "", projectId: projectId ?? undefined });
   const current = pickWorkspaceRun(workspaceRuns, workspaceId);
   const visible = historyId
     ? workspaceRuns.find(run => run.id === historyId) ?? projectRuns.find(run => run.id === historyId)
@@ -1279,7 +1388,7 @@ function FactoryPanelContent(props: PluginWorkspacePanelProps & { target: string
   const workers = snapshot?.unfinishedWorkers.filter(item => item.workspaceId === workspaceId) ?? [];
   const readOnly = factoryReadOnly(feed);
   const reason = hasActive ? "当前流水线结束后可新建任务" : workers.length ? "旧岗位结束后可新建任务" :
-    readOnly ? "只读期间无法启动任务" : null;
+    readOnly ? "只读期间无法启动任务" : snapshot?.appointmentWarning ?? null;
   const form = !hasActive && (creating || (!current && !historyId));
   const selected = visible && selection?.runId === visible.id ? selection : null;
   const stageId = selected?.stageId ?? visible?.currentStageId;
@@ -1348,7 +1457,7 @@ function FactoryPanelContent(props: PluginWorkspacePanelProps & { target: string
           </View>
           {form ? (
             <FactoryStartForm theme={theme} layout={layout} workspaceId={workspaceId}
-              tester={snapshot.profiles.find(profile => profile.id === snapshot.roleBindings.tester)}
+              tester={tester ? appointedProfile(tester, snapshot.profiles) ?? undefined : snapshot.profiles.find(profile => profile.id === snapshot.roleBindings.tester)}
               settings={settings.status === "ready" ? settings.values : defaultSettings} blocked={Boolean(reason)}
               onStarted={() => showBoard()} />
           ) : (
@@ -1416,7 +1525,7 @@ function FactoryPanelContent(props: PluginWorkspacePanelProps & { target: string
                   setSection("阶段详情");
                 }} />}
               {section === "阶段详情" && <FactoryStageDetail theme={theme} layout={layout} run={visible} selected={stageId} />}
-              {section === "团队岗位" && <FactoryRoster {...props} run={visible} snapshot={snapshot} hostId={host.id}
+              {section === "团队岗位" && <FactoryRoster {...props} readOnly={panelReadOnly} run={visible} snapshot={snapshot} hostId={host.id}
                 overview={foreignWorkspace} workspaceArchived={visibleArchived} />}
               {section === "完整时间线" && <FactoryRunTimeline theme={theme} layout={layout} run={visible} />}
               {section === "历史记录" && <RunHistory theme={theme} workspaceRuns={workspaceRuns} projectRuns={projectRuns}

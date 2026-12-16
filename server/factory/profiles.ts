@@ -40,8 +40,9 @@ export function resolveRoleBindings(
   profiles: readonly FactoryProfileInfo[], overrides: FactorySettings["roleProfileIds"],
 ): FactoryOverviewSnapshot["roleBindings"] {
   return Object.fromEntries(FACTORY_ROLES.map(role => {
-    const profile = profiles.find(p => p.id === overrides[role]) ??
-      profiles.find(p => patterns[role].test(p.name)) ?? profiles[0];
+    const id = overrides[role];
+    const profile = id != null ? profiles.find(p => p.id === id)
+      : profiles.find(p => patterns[role].test(p.name)) ?? profiles[0];
     return [role, profile?.id ?? null];
   })) as FactoryOverviewSnapshot["roleBindings"];
 }
