@@ -171,6 +171,7 @@ function PlanConfirmationCard({
   const [answers, setAnswers] = useState<Record<string, string>>(() => ({ ...run.planAnswers }));
   const [note, setNote] = useState("");
   const [showNote, setShowNote] = useState(false);
+  const [showDetails, setShowDetails] = useState(false);
   const [revising, setRevising] = useState(false);
   const [feedback, setFeedback] = useState("");
   const [confirmDiscard, setConfirmDiscard] = useState(false);
@@ -270,6 +271,15 @@ function PlanConfirmationCard({
     );
   }
 
+  const hiddenStepCount = showDetails ? 0 : Math.max(0, plan.steps.length - 4);
+  const visibleSteps = showDetails ? plan.steps : plan.steps.slice(0, 4);
+  const detailMetaParts: string[] = [];
+  if (hiddenStepCount > 0) detailMetaParts.push(`其余 ${hiddenStepCount} 步`);
+  if (plan.acceptance.length > 0) detailMetaParts.push(`验收 ${plan.acceptance.length} 条`);
+  if (plan.affectedAreas.length > 0) detailMetaParts.push(`区域 ${plan.affectedAreas.length} 个`);
+  if (plan.commands.length > 0) detailMetaParts.push(`命令 ${plan.commands.length} 条`);
+  const hasCollapsibleDetails = detailMetaParts.length > 0;
+
   return (
     <Card theme={theme} tone="warning">
       <View style={{ ...row, justifyContent: "space-between" }}>
@@ -285,7 +295,7 @@ function PlanConfirmationCard({
 
       <View style={{ gap: space.xs }}>
         <Text style={{ color: t.muted, fontSize: font.small, fontWeight: "700" }}>实施步骤</Text>
-        {plan.steps.map((step, index) => (
+        {visibleSteps.map((step, index) => (
           <View key={`${index}:${step}`} style={{ flexDirection: "row", alignItems: "flex-start", gap: space.sm }}>
             <Text style={{ color: t.accent, fontSize: font.body, fontWeight: "700", minWidth: 20 }}>
               {index + 1}.
@@ -297,51 +307,83 @@ function PlanConfirmationCard({
         ))}
       </View>
 
-      <View style={{ gap: space.xs }}>
-        <Text style={{ color: t.muted, fontSize: font.small, fontWeight: "700" }}>验收标准</Text>
-        {plan.acceptance.map((item, index) => (
-          <View key={`${index}:${item}`} style={{ flexDirection: "row", alignItems: "flex-start", gap: space.sm }}>
-            <Icon name="Check" size={14} color={t.success} />
-            <Text selectable style={{ color: t.foreground, fontSize: font.body, lineHeight: 20, flex: 1 }}>
-              {item}
+      {hasCollapsibleDetails ? (
+        <View style={{ gap: space.sm }}>
+          <Pressable
+            accessibilityRole="button"
+            onPress={() => setShowDetails((open) => !open)}
+            style={({ pressed }) => ({
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "space-between",
+              paddingHorizontal: space.sm,
+              paddingVertical: space.xs,
+              borderRadius: radius.small,
+              backgroundColor: pressed ? t.surface2 : t.surface0,
+              borderWidth: stroke.thin,
+              borderColor: t.border,
+              gap: space.sm,
+            })}
+          >
+            <Text style={{ color: t.muted, fontSize: font.small, fontWeight: "600", flex: 1 }}>
+              {showDetails ? "收起方案明细" : `查看方案明细（${detailMetaParts.join(" · ")}）`}
             </Text>
-          </View>
-        ))}
-      </View>
+            <Icon name={showDetails ? "ChevronUp" : "ChevronDown"} size={14} color={t.muted} />
+          </Pressable>
 
-      {plan.affectedAreas.length > 0 ? (
-        <View style={{ gap: space.xs }}>
-          <Text style={{ color: t.muted, fontSize: font.small, fontWeight: "700" }}>涉及区域</Text>
-          <View style={row}>
-            {plan.affectedAreas.map((area) => (
-              <Badge key={area} theme={theme} label={area} tone="muted" />
-            ))}
-          </View>
-        </View>
-      ) : null}
+          {showDetails ? (
+            <View style={{ gap: space.md, paddingLeft: space.xs }}>
+              {plan.acceptance.length > 0 ? (
+                <View style={{ gap: space.xs }}>
+                  <Text style={{ color: t.muted, fontSize: font.small, fontWeight: "700" }}>验收标准</Text>
+                  {plan.acceptance.map((item, index) => (
+                    <View key={`${index}:${item}`} style={{ flexDirection: "row", alignItems: "flex-start", gap: space.sm }}>
+                      <Icon name="Check" size={14} color={t.success} />
+                      <Text selectable style={{ color: t.foreground, fontSize: font.small, lineHeight: 20, flex: 1 }}>
+                        {item}
+                      </Text>
+                    </View>
+                  ))}
+                </View>
+              ) : null}
 
-      {plan.commands.length > 0 ? (
-        <View style={{ gap: space.xs }}>
-          <Text style={{ color: t.muted, fontSize: font.small, fontWeight: "700" }}>检测到的宿主验证命令</Text>
-          <View style={row}>
-            {plan.commands.map((command) => (
-              <View
-                key={command}
-                style={{
-                  backgroundColor: t.surface0,
-                  borderColor: t.border,
-                  borderWidth: stroke.thin,
-                  borderRadius: radius.small,
-                  paddingHorizontal: space.sm,
-                  paddingVertical: space.xs,
-                }}
-              >
-                <Text selectable style={{ color: t.foreground, fontFamily: MONO_FONT, fontSize: font.small }}>
-                  {command}
-                </Text>
-              </View>
-            ))}
-          </View>
+              {plan.affectedAreas.length > 0 ? (
+                <View style={{ gap: space.xs }}>
+                  <Text style={{ color: t.muted, fontSize: font.small, fontWeight: "700" }}>涉及区域</Text>
+                  <View style={row}>
+                    {plan.affectedAreas.map((area) => (
+                      <Badge key={area} theme={theme} label={area} tone="muted" />
+                    ))}
+                  </View>
+                </View>
+              ) : null}
+
+              {plan.commands.length > 0 ? (
+                <View style={{ gap: space.xs }}>
+                  <Text style={{ color: t.muted, fontSize: font.small, fontWeight: "700" }}>宿主验证命令</Text>
+                  <View style={row}>
+                    {plan.commands.map((command) => (
+                      <View
+                        key={command}
+                        style={{
+                          backgroundColor: t.surface0,
+                          borderColor: t.border,
+                          borderWidth: stroke.thin,
+                          borderRadius: radius.small,
+                          paddingHorizontal: space.sm,
+                          paddingVertical: space.xs,
+                        }}
+                      >
+                        <Text selectable style={{ color: t.foreground, fontFamily: MONO_FONT, fontSize: font.small }}>
+                          {command}
+                        </Text>
+                      </View>
+                    ))}
+                  </View>
+                </View>
+              ) : null}
+            </View>
+          ) : null}
         </View>
       ) : null}
 

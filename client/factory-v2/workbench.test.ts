@@ -881,8 +881,13 @@ test("Stage 1 Plan Confirmation Card supports answering questions, approving pla
   let tree = renderCard();
   const cardText = collectText(tree);
   assert.ok(cardText.includes("实现三阶段软件工厂工作台"));
-  assert.ok(cardText.includes("npm run check"));
+  assert.ok(cardText.includes("查看方案明细"));
+  assert.ok(!cardText.includes("npm run check"));
   assert.ok(cardText.includes("是否默认开启交付后清理 Worktree"));
+
+  (findPressableByText(tree, "查看方案明细").props.onPress as () => void)();
+  tree = renderCard();
+  assert.ok(collectText(tree).includes("npm run check"));
 
   const optBtn = findPressableByText(tree, "默认开启");
   (optBtn.props.onPress as () => void)();
