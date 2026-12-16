@@ -18,8 +18,10 @@ const loader = registerHooks({
 const { FactoryRunSchema, FactoryRunStatusSchema } = await import("../../shared/factory");
 const {
   manualReasons, managementGroups, deliveryEvidence, managementQueue, roleAssignment,
-  DEFAULT_OVERVIEW_FILTER, activeRunningRuns, attentionQueueRuns, deletionSnapshot, deletableRunIds, filterAndSortOverviewRuns, formatOverviewSubtitle,
+  DEFAULT_OVERVIEW_FILTER, activeRunningRuns, attentionQueueRuns, cleanProjectLabel, deletionSnapshot, deletableRunIds,
+  filterAndSortOverviewRuns, formatCompactTime, formatOverviewSubtitle,
   groupOverviewRuns, hasActiveOverviewFilters, isDeletableRun, summarizeOverviewCounts, toggleSelectedRunId,
+  workbenchActiveRuns,
 } = await import("./overview-model");
 const { issueReport } = await import("../../shared/factory-report");
 loader.deregister();
@@ -211,21 +213,22 @@ test("status groups preserve incoming order, omit empty groups and use the speci
   assert.deepEqual(groupOverviewRuns(runs, "status"), [
     { key: "attention", title: "待处理", tone: "warning", defaultCollapsed: false, runs: [attention, attentionLater] },
     { key: "active", title: "进行中", tone: "info", defaultCollapsed: false, runs: [active] },
-    { key: "completed", title: "已完成", tone: "success", defaultCollapsed: false, runs: [completed] },
-    { key: "canceled", title: "已终止", tone: "muted", defaultCollapsed: false, runs: [canceled] },
+    { key: "completed", title: "已完成", tone: "success", defaultCollapsed: true, runs: [completed] },
+    { key: "canceled", title: "已终止", tone: "muted", defaultCollapsed: true, runs: [canceled] },
   ]);
   assert.deepEqual(groupOverviewRuns([active], "status").map(group => group.key), ["active"]);
 });
 
-test("the canceled group collapses only above five with at least one active or attention run", () => {
-  const canceled = Array.from({ length: 6 }, (_, index) => factoryRun(`canceled-${index}`, { status: "canceled" }));
+test("terminal groups default-collapse whenever open work exists and expand when only terminal runs exist", () => {
+  const canceled = Array.from({ length: 2 }, (_, index) => factoryRun(`canceled-${index}`, { status: "canceled" }));
   const active = factoryRun("active");
   const failed = factoryRun("failed", { status: "failed" });
   const completed = factoryRun("completed", { status: "completed" });
-  assert.equal(groupOverviewRuns([...canceled, active], "status").at(-1)?.defaultCollapsed, true);
-  assert.equal(groupOverviewRuns([...canceled, failed], "status").at(-1)?.defaultCollapsed, true);
-  assert.equal(groupOverviewRuns([...canceled.slice(1), active], "status").at(-1)?.defaultCollapsed, false);
-  assert.equal(groupOverviewRuns([...canceled, completed], "status").at(-1)?.defaultCollapsed, false);
+  assert.equal(groupOverviewRuns([completed, active], "status").find(g => g.key === "completed")?.defaultCollapsed, true);
+  assert.equal(groupOverviewRuns([...canceled, active], "status").find(g => g.key === "canceled")?.defaultCollapsed, true);
+  assert.equal(groupOverviewRuns([completed, failed], "status").find(g => g.key === "completed")?.defaultCollapsed, true);
+  assert.equal(groupOverviewRuns([...canceled, completed], "status").find(g => g.key === "completed")?.defaultCollapsed, false);
+  assert.equal(groupOverviewRuns([...canceled, completed], "status").find(g => g.key === "canceled")?.defaultCollapsed, false);
 });
 
 test("project groups rank by attention count and latest update while preserving member order", () => {
@@ -441,4 +444,46 @@ test("P1-02 delivery evidence distinguishes partial and complete retests", () =>
   assert.match(deliveryEvidence(run).verification, /待核验/);
   run.issueRounds.push({ stage: "test", at: recent, found: [], closed: ["B"], evidence: ["test B"] });
   assert.equal(deliveryEvidence(run).verified, true);
+});
+
+test("formatCompactTime, cleanProjectLabel and workbenchActiveRuns support the Linear workbench queue", () => {
+  const now = Date.parse("2026-01-04T12:00:00.000Z");
+  assert.equal(formatCompactTime("2026-01-04T11:59:30.000Z", now), "刚刚");
+  assert.equal(formatCompactTime("2026-01-04T12:01:00.000Z", now), "刚刚");
+  assert.equal(formatCompactTime("2026-01-04T11:54:00.000Z", now), "6m");
+  assert.equal(formatCompactTime("2026-01-04T10:00:00.000Z", now), "2h");
+  assert.equal(formatCompactTime("2026-01-01T12:00:00.000Z", now), "3d");
+  assert.equal(formatCompactTime("not-a-timestamp", now), "");
+
+  assert.equal(cleanProjectLabel({ projectName: " paseo-plus ", workspaceName: "ws-raw" }), "paseo-plus");
+  assert.equal(cleanProjectLabel({ projectName: "  ", workspaceName: " web-app " }), "web-app");
+  assert.equal(cleanProjectLabel({ projectName: "", workspaceName: "" }), "");
+
+  const plainNewest = factoryRun("plain-newest", { updatedAt: latest });
+  const previewReady = factoryRun("preview-ready", {
+    updatedAt: middle,
+    previewEnv: {
+      target: "remote-docker", kind: "url", status: "ready", leaseId: "l1",
+      previewUrl: "http://192.168.48.50:32770", localLaunchTarget: null, cleanVmId: null,
+      cleanVncUrl: null, hotReload: true, remoteHost: null, remoteBaseDir: null,
+      composeFile: null, durationMs: 1200, syncedAt: middle, expiresAt: null, lastError: null,
+    },
+  });
+  const promoting = factoryRun("promoting", {
+    updatedAt: recent,
+    releaseStatus: {
+      kind: "demo-url", url: "https://demo.lan", status: "promoting",
+      deployedSha: null, targetSha: "abc1234", versionLabel: null, pendingReleaseId: "rel-1",
+      releaseHost: null, releaseBaseDir: null, releaseProjectSlug: null, healthUrl: null,
+      shaField: null, durationMs: null, checkedAt: recent, lastError: null,
+    },
+  });
+  const stopping = factoryRun("stopping", { status: "stopping", updatedAt: start });
+  const attention = factoryRun("attention", { pendingGate: gate, updatedAt: latest });
+  const done = factoryRun("done", { status: "completed", updatedAt: latest });
+
+  assert.deepEqual(
+    workbenchActiveRuns([plainNewest, stopping, previewReady, attention, promoting, done]).map(run => run.id),
+    ["promoting", "preview-ready", "plain-newest", "stopping"],
+  );
 });

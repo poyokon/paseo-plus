@@ -11,6 +11,9 @@ import {
   FactorySettingsSchema, FACTORY_ROLES, FACTORY_ROLE_LABELS, FACTORY_TEMPLATES, factoryPreviewProbeRpc,
   factorySettings, type FactorySettings,
 } from "../../shared/factory";
+import { permissionSummary } from "../../shared/factory-report";
+import { runTitle } from "./model";
+import { managementGroups, manualReasons } from "./overview-model";
 import { PersonnelEditor } from "./personnel";
 import { FactoryButton, factoryReadOnly, FactoryNotices, FactoryTag, FactoryText, factoryStyles, useFactoryToast } from "./ui";
 import { useFactoryFeed, createSettingsQueue, patchFactorySettings, factorySettingsRpc } from "./store";
@@ -41,12 +44,26 @@ const PREVIEW_TTL_OPTIONS = [
   { value: "480", label: "8 小时" },
 ];
 
+function diagnosticGroupTitle(
+  group: ReturnType<typeof managementGroups>[number],
+  nameCounts: ReadonlyMap<string, number>,
+): string {
+  const first = group.runs[0];
+  const base = first?.projectName.trim() || group.label;
+  if (!first || (nameCounts.get(base) ?? 0) <= 1) return base;
+  if (first.projectId) return `${base} · ${first.projectId.slice(0, 8)}`;
+  const workspace = first.workspaceName.trim();
+  return workspace ? `${base} · ${workspace}` : `${base} · ${first.workspaceId.slice(0, 8)}`;
+}
+
 export function FactorySettingsScreen({ theme, layout }: PluginSurfaceProps) {
   const settings = useSettings(factorySettings);
   const feed = useFactoryFeed();
   const { snapshot } = feed;
   const toast = useFactoryToast();
   const [editing, setEditing] = useState<typeof FACTORY_ROLES[number] | null>(null);
+  const [showDiagnostics, setShowDiagnostics] = useState(false);
+  const [expandedDiagnostic, setExpandedDiagnostic] = useState<string | null>(null);
   const read = useRpc(factorySettingsRpc.read);
   const probe = useRpc(factoryPreviewProbeRpc);
   const [pending, setPending] = useState<Partial<FactorySettings>[]>([]);
@@ -65,10 +82,34 @@ export function FactorySettingsScreen({ theme, layout }: PluginSurfaceProps) {
   const values = pending.reduce<FactorySettings>(patchFactorySettings,
     settings.status === "ready" ? settings.values : FactorySettingsSchema.parse({}));
 
-  const projects = new Map(Object.keys(values.projectTestModes ?? {}).map(id => [id, id]));
-  for (const run of snapshot?.runs ?? []) {
-    if (run.projectId) projects.set(run.projectId, run.projectName + " · " + run.projectId);
+  const projectNames = new Map<string, string>();
+  for (const id of Object.keys(values.projectTestModes ?? {})) {
+    projectNames.set(id, id);
   }
+  const runs = snapshot?.runs ?? [];
+  for (const run of runs) {
+    if (run.projectId) {
+      const name = run.projectName.trim();
+      projectNames.set(run.projectId, name || run.projectId);
+    }
+  }
+  const projectNameCounts = new Map<string, number>();
+  for (const name of projectNames.values()) {
+    projectNameCounts.set(name, (projectNameCounts.get(name) ?? 0) + 1);
+  }
+  const projects = Array.from(projectNames, ([id, name]): readonly [string, string] => [
+    id,
+    (projectNameCounts.get(name) ?? 0) > 1 && name !== id ? `${name} · ${id.slice(0, 8)}` : name,
+  ]);
+  const diagnosticGroups = managementGroups(runs);
+  const diagnosticNameCounts = new Map<string, number>();
+  for (const group of diagnosticGroups) {
+    const base = group.runs[0]?.projectName.trim() || group.label;
+    diagnosticNameCounts.set(base, (diagnosticNameCounts.get(base) ?? 0) + 1);
+  }
+  const legacyPermissionCount = runs
+    .filter(run => !run.permissionEvents?.length)
+    .reduce((count, run) => count + run.history.filter(h => h.event === "permission_requested").length, 0);
 
   function update(patch: Partial<FactorySettings>) {
     if (settings.status === "ready") void enqueue(patch, save);
@@ -152,11 +193,71 @@ export function FactorySettingsScreen({ theme, layout }: PluginSurfaceProps) {
         </SettingsSection>
         <SettingsSection title="测试权限 · 按项目">
           <Notice theme={theme} tone="info" message="仅适用于启用阶段审核的测试岗位和 Gemini Auto。只读范围限本工作区 Git、源码和测试报告。本地验证会执行项目代码，需通过脚本与风险审核。其他操作交给人工。项目首次派工后可配置。" />
-          {Array.from(projects, ([id, label]) => <SettingsCard key={id}>
+          {projects.map(([id, label]) => <SettingsCard key={id}>
             <SettingsSelect label={label} options={TEST_OPTIONS} value={values.projectTestModes?.[id] ?? "shadow"}
               disabled={factoryReadOnly(feed)}
               onValueChange={value => update({ projectTestModes: { [id]: value as TestMode } })} />
           </SettingsCard>)}
+          {snapshot && (
+            <SettingsCard>
+              <View style={{ gap: 8, paddingHorizontal: 14, paddingVertical: 8 }}>
+                <View style={factoryStyles.row}>
+                  <FactoryButton
+                    theme={theme}
+                    size="sm"
+                    variant="ghost"
+                    icon={showDiagnostics ? "ChevronUp" : "ChevronDown"}
+                    expanded={showDiagnostics}
+                    label={showDiagnostics ? "收起权限审核与展示诊断" : "权限审核与展示诊断"}
+                    onPress={() => setShowDiagnostics(open => !open)}
+                  />
+                </View>
+                {showDiagnostics && (
+                  <View style={factoryStyles.stack}>
+                    {legacyPermissionCount > 0 && (
+                      <FactoryText theme={theme} kind="small" tone="muted">
+                        旧记录有 {legacyPermissionCount} 条请求日志，缺少展示回执，不计入弹窗统计。
+                      </FactoryText>
+                    )}
+                    {diagnosticGroups.length === 0 ? (
+                      <FactoryText theme={theme} kind="small" tone="muted">暂无流水线权限诊断记录。</FactoryText>
+                    ) : diagnosticGroups.map(group => {
+                      const reasons = manualReasons(group.runs);
+                      const label = diagnosticGroupTitle(group, diagnosticNameCounts);
+                      const groupExpanded = expandedDiagnostic === group.key;
+                      return (
+                        <View key={group.key} style={{
+                          gap: 6, paddingTop: 8, borderTopWidth: 1, borderColor: theme.colors.border,
+                        }}>
+                          <FactoryText theme={theme} kind="title">{label}</FactoryText>
+                          <FactoryText theme={theme} kind="small">{permissionSummary(group.runs)}</FactoryText>
+                          {reasons ? <FactoryText theme={theme} kind="small" tone="warning">转人工原因 · {reasons}</FactoryText> : null}
+                          <View style={factoryStyles.row}>
+                            <FactoryButton
+                              theme={theme}
+                              size="sm"
+                              variant="ghost"
+                              expanded={groupExpanded}
+                              label={groupExpanded ? "收起逐任务统计" : `逐任务统计（${group.runs.length}）`}
+                              onPress={() => setExpandedDiagnostic(groupExpanded ? null : group.key)}
+                            />
+                          </View>
+                          {groupExpanded && group.runs.map(run => (
+                            <View key={run.id} style={{
+                              gap: 2, paddingLeft: 8, borderLeftWidth: 2, borderColor: theme.colors.border,
+                            }}>
+                              <FactoryText theme={theme} kind="small">{runTitle(run)} · {run.id.slice(0, 8)}</FactoryText>
+                              <FactoryText theme={theme} kind="small" tone="muted">{permissionSummary([run])}</FactoryText>
+                            </View>
+                          ))}
+                        </View>
+                      );
+                    })}
+                  </View>
+                )}
+              </View>
+            </SettingsCard>
+          )}
         </SettingsSection>
         <SettingsSection title="决策顾问">
           <SettingsCard>
@@ -271,12 +372,12 @@ export function FactorySettingsScreen({ theme, layout }: PluginSurfaceProps) {
             </View>
           </SettingsCard>
         </SettingsSection>
-        <SettingsSection title="Bot 人事 · 全厂默认">
+        <SettingsSection title="岗位模型配置 · 全厂默认">
           {snapshot && FACTORY_ROLES.map(role => {
             const profile = snapshot.profiles.find(item => item.id === snapshot.roleBindings[role]);
             return <SettingsCard key={role}>
               <FactoryButton theme={theme} label={FACTORY_ROLE_LABELS[role] + " · " +
-                (profile ? profile.name + " / " + profile.model : "岗位空缺")}
+                (profile ? profile.name + " / " + profile.model : "未配置默认模型")}
                 expanded={editing === role} onPress={() => setEditing(editing === role ? null : role)} />
               {editing === role && <PersonnelEditor key={role} theme={theme} role={role} snapshot={snapshot}
                 disabled={factoryReadOnly(feed)} />}

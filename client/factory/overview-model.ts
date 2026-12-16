@@ -4,6 +4,7 @@ import {
   FACTORY_COPY, deriveRunStatus, formatDetailSubtitle, isActiveRun, isRunWorkspaceArchived,
   needsUserAttention, newestRunsFirst, runTitle, stageTitle, type FactoryTone,
 } from "./model";
+import { isPreviewReady, isReleasePromoting } from "./preview-model";
 
 export type OverviewStatusFilter = "all" | "attention" | "active" | "completed" | "canceled";
 export type OverviewWorkspaceScope = "all" | "live" | "archived";
@@ -173,12 +174,12 @@ function groupByStatus(runs: readonly FactoryRun[]): OverviewGroup[] {
   };
   for (const run of runs) groups[overviewRunStatus(run)].push(run);
 
-  const collapseCanceled = groups.canceled.length > 5 && (groups.attention.length > 0 || groups.active.length > 0);
+  const hasOpenWork = groups.attention.length > 0 || groups.active.length > 0;
   return (Object.keys(groups) as OverviewRunStatus[]).filter(key => groups[key].length > 0).map(key => ({
     key,
     title: STATUS_GROUPS[key].title,
     tone: STATUS_GROUPS[key].tone,
-    defaultCollapsed: key === "canceled" && collapseCanceled,
+    defaultCollapsed: hasOpenWork && (key === "completed" || key === "canceled"),
     runs: groups[key],
   }));
 }
@@ -213,6 +214,22 @@ export function formatOverviewSubtitle(run: FactoryRun): string {
   return formatDetailSubtitle(run);
 }
 
+export function cleanProjectLabel(run: Pick<FactoryRun, "projectName" | "workspaceName">): string {
+  return run.projectName.trim() || run.workspaceName.trim();
+}
+
+export function formatCompactTime(iso: string, nowMs = Date.now()): string {
+  const parsed = Date.parse(iso);
+  if (!Number.isFinite(parsed) || !Number.isFinite(nowMs)) return "";
+  const diffSeconds = Math.floor((nowMs - parsed) / 1000);
+  if (diffSeconds < 60) return "刚刚";
+  const minutes = Math.floor(diffSeconds / 60);
+  if (minutes < 60) return `${minutes}m`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `${hours}h`;
+  return `${Math.floor(hours / 24)}d`;
+}
+
 function attentionPriority(run: FactoryRun): number {
   const status = deriveRunStatus(run);
   if (status === "permission" || status === "waiting_gate") return 0;
@@ -230,6 +247,19 @@ export function activeRunningRuns(runs: readonly FactoryRun[]): FactoryRun[] {
   return runs
     .filter(run => !needsUserAttention(run) && isActiveRun(run))
     .sort(newestRunsFirst);
+}
+
+function isPriorityActiveRun(run: FactoryRun): boolean {
+  return isPreviewReady(run) || isReleasePromoting(run);
+}
+
+export function workbenchActiveRuns(runs: readonly FactoryRun[]): FactoryRun[] {
+  return runs
+    .filter(run => !needsUserAttention(run) && isActiveRun(run))
+    .sort((left, right) =>
+      Number(isPriorityActiveRun(right)) - Number(isPriorityActiveRun(left)) ||
+      newestRunsFirst(left, right),
+    );
 }
 
 export function deletionSnapshot(runs: readonly FactoryRun[], ids: readonly string[], readOnly: boolean) {

@@ -77,6 +77,22 @@ export function safeVncEndpoint(raw: string | null | undefined): string | null {
   return trimmed;
 }
 
+export function hasRealPreviewData(run: FactoryRun): boolean {
+  return Boolean(run.previewEnv || run.testReport || run.releaseStatus);
+}
+
+export function isPreviewReady(run: FactoryRun): boolean {
+  return Boolean(
+    run.previewEnv &&
+    run.previewEnv.status === "ready" &&
+    (run.previewEnv.previewUrl?.trim() || run.previewEnv.localLaunchTarget?.trim()),
+  );
+}
+
+export function isReleasePromoting(run: FactoryRun): boolean {
+  return run.releaseStatus?.status === "promoting";
+}
+
 export function hasPreviewDecisionContent(run: FactoryRun, previewEnabled: boolean): boolean {
   return Boolean(
     run.previewEnv ||

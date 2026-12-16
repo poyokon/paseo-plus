@@ -22,6 +22,9 @@ const {
   describeTestReport,
   formatDurationCompact,
   hasPreviewDecisionContent,
+  hasRealPreviewData,
+  isPreviewReady,
+  isReleasePromoting,
   safeVncEndpoint,
 } = await import("./preview-model");
 
@@ -186,10 +189,13 @@ test("preview card formatting and status helpers summarize speed and outcomes", 
   );
 });
 
-test("buildDecisionBrief surfaces preview readiness and test report facts on release gate", () => {
+test("preview readiness helpers separate real preview data from Tab 2 console visibility and avoid duplicating release facts", () => {
   const emptyRun = makeRun();
   assert.equal(hasPreviewDecisionContent(emptyRun, false), false);
   assert.equal(hasPreviewDecisionContent(emptyRun, true), true);
+  assert.equal(hasRealPreviewData(emptyRun), false);
+  assert.equal(isPreviewReady(emptyRun), false);
+  assert.equal(isReleasePromoting(emptyRun), false);
 
   const run = makeRun({
     previewEnv: {
@@ -227,10 +233,56 @@ test("buildDecisionBrief surfaces preview readiness and test report facts on rel
     },
   });
 
+  assert.equal(hasRealPreviewData(run), true);
+  assert.equal(isPreviewReady(run), true);
+  assert.equal(isReleasePromoting(run), false);
+
+  const localReady = makeRun({
+    previewEnv: {
+      ...run.previewEnv!,
+      previewUrl: null,
+      localLaunchTarget: "/Applications/Demo.app",
+    },
+  });
+  assert.equal(isPreviewReady(localReady), true);
+
+  const readyWithoutTarget = makeRun({
+    previewEnv: {
+      ...run.previewEnv!,
+      previewUrl: null,
+      localLaunchTarget: null,
+    },
+  });
+  assert.equal(isPreviewReady(readyWithoutTarget), false);
+
+  const promotingRun = makeRun({
+    releaseStatus: {
+      kind: "demo-url",
+      url: "https://demo.lan",
+      status: "promoting",
+      deployedSha: null,
+      targetSha: "abcdef1234567890",
+      versionLabel: "abcdef1",
+      pendingReleaseId: "rel-1",
+      releaseHost: null,
+      releaseBaseDir: null,
+      releaseProjectSlug: null,
+      healthUrl: null,
+      shaField: null,
+      durationMs: null,
+      checkedAt: "2026-12-16T12:03:00.000Z",
+      lastError: null,
+    },
+  });
+  assert.equal(hasRealPreviewData(promotingRun), true);
+  assert.equal(isReleasePromoting(promotingRun), true);
+
   const brief = buildDecisionBrief(run, false);
   const labels = brief.facts.map(item => item.label);
-  assert.ok(labels.includes("热预览已就绪"));
-  assert.ok(labels.some(item => item.includes("测试通过 16")));
+  assert.ok(labels.includes("改动 1 文件"));
+  assert.ok(labels.includes("测试通过 · 1 条验证"));
+  assert.ok(!labels.includes("热预览已就绪"));
+  assert.ok(!labels.some(item => item.includes("测试通过 16")));
   assert.equal(historyEventLabel("preview_synced"), "开发预览已同步");
   assert.equal(historyEventLabel("demo_deployed"), "主干演示已更新");
 
@@ -251,8 +303,9 @@ test("buildDecisionBrief surfaces preview readiness and test report facts on rel
       updatedAt: "2026-12-16T12:03:00.000Z",
     },
   });
+  assert.equal(hasRealPreviewData(skippedRun), true);
   const skippedBrief = buildDecisionBrief(skippedRun, false);
-  assert.ok(skippedBrief.facts.some(item => item.label === "未执行验证" && item.tone === "muted"));
+  assert.ok(!skippedBrief.facts.some(item => item.label === "未执行验证"));
   assert.ok(!skippedBrief.facts.some(item => item.label.includes("验证通过 0")));
 
   assert.equal(safeVncEndpoint("vnc://127.0.0.1:5901"), "vnc://127.0.0.1:5901");

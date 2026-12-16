@@ -79,9 +79,7 @@ export function FactoryRoster({
 
   return (
     <FactoryCard theme={theme} compact={layout.compact}>
-      <SectionHeader theme={theme} title="团队岗位">
-        <FactoryTag theme={theme} label={`显示 ${visible.length} / ${cards.length}`} tone="muted" />
-      </SectionHeader>
+      <SectionHeader theme={theme} title="团队岗位" />
       <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "stretch", gap: 8 }}>
         {visible.map(card => {
           const agentId = card.agentId;
@@ -95,7 +93,7 @@ export function FactoryRoster({
           const provider = showActor ? actor?.provider : profile?.provider;
           const [label, tone] = card.current
             ? runStatusPresentation(run)
-            : !profile && !run.completedAt ? ["岗位空缺", "warning"] as const : card.status ? AGENT_STATUS[card.status] ?? [card.status, "muted"] as const : ["待分派", "muted"] as const;
+            : !profile && !run.completedAt ? ["未配置", "warning"] as const : card.status ? AGENT_STATUS[card.status] ?? [card.status, "muted"] as const : ["待分派", "muted"] as const;
           const elapsedLabel = !card.stageId
             ? null
             : card.current && card.stageId === run.currentStageId && run.status === "waiting_gate"
@@ -103,10 +101,13 @@ export function FactoryRoster({
               : card.elapsed === "—" || (FACTORY_STAGE_META[card.stageId].isGate && card.elapsed === "0 秒")
                 ? null
                 : card.elapsed;
+          const canOpenChat = Boolean(agentId && !workspaceArchived && (!overview || Boolean(navigation)));
+          const canEditModel = !run.completedAt;
+          const nextModel = [profile?.name ?? "未配置", profile?.model].filter(Boolean).join(" / ");
           return (
             <View key={card.role} style={{
               flexBasis: layout.compact ? "100%" : 208, flexGrow: 1, flexShrink: 1, maxWidth: "100%", minWidth: 0,
-              gap: 8, padding: 12, borderRadius: 8, borderLeftWidth: card.current ? 3 : 0,
+              gap: 6, padding: 12, borderRadius: 8, borderLeftWidth: card.current ? 3 : 0,
               borderColor: card.current ? toneColor(theme, tone) : theme.colors.border,
               backgroundColor: card.current ? theme.colors.surface2 : theme.colors.surface0,
             }}>
@@ -117,29 +118,38 @@ export function FactoryRoster({
                 <FactoryTag theme={theme} label={label} tone={tone} />
               </View>
               <FactoryText theme={theme} kind="small" lines={1} tone="muted">
-                {showActor ? (run.detached ? "待接回" : activeTurn ? "本轮" : "上次执行") : "任命"} · {showActor ? actor?.profileName : profile?.name ?? "岗位空缺"}
+                {showActor ? (run.detached ? "待接回" : activeTurn ? "本轮" : "已执行") : "默认"} · {showActor ? actor?.profileName : profile?.name ?? "未配置默认模型"}
               </FactoryText>
-              {model && <FactoryText theme={theme} kind="small" lines={2} selectable>
+              {model && <FactoryText theme={theme} kind="small" lines={1} selectable>
                 {provider} / {model}
               </FactoryText>}
-              {activeTurn && assigned?.id !== actor?.appointmentId && <FactoryText theme={theme} kind="small" tone="warning">
-                下轮 · {profile?.name ?? "岗位空缺"} {profile?.model}
+              {activeTurn && assigned?.id !== actor?.appointmentId && <FactoryText theme={theme} kind="small" tone="warning" lines={1}>
+                下轮 · {nextModel}
               </FactoryText>}
-              {!run.completedAt && <FactoryButton theme={theme} size="sm" label={editing === card.role ? "收起任免" : "管理 Bot"}
-                onPress={() => setEditing(editing === card.role ? null : card.role)} />}
-              {editing === card.role && <PersonnelEditor theme={theme} role={card.role} snapshot={snapshot}
-                run={run} disabled={readOnly || workspaceArchived || Boolean(run.stopIntent)} />}
-              {card.stageId && <FactoryText theme={theme} kind="small" tone="muted">
+              {card.stageId && <FactoryText theme={theme} kind="small" tone="muted" lines={1}>
                 {stageTitle(run, card.stageId)}{elapsedLabel ? ` · ${elapsedLabel}` : ""}
               </FactoryText>}
-              {agentId && !workspaceArchived && (!overview || Boolean(navigation)) && (
-                <FactoryButton theme={theme} size="sm" label={showActor || actor?.appointmentId === assigned?.id ? "查看对话" : "查看上任对话"} icon="MessagesSquare" onPress={() => openAgent(agentId)} />
+              {(canOpenChat || canEditModel) && (
+                <View style={factoryStyles.row}>
+                  {canOpenChat && agentId && (
+                    <FactoryButton theme={theme} size="sm" label="查看对话" icon="MessagesSquare" onPress={() => openAgent(agentId)} />
+                  )}
+                  {canEditModel && (
+                    <FactoryButton theme={theme} size="sm" variant="ghost"
+                      label={editing === card.role ? "收起" : "更换模型"}
+                      expanded={editing === card.role}
+                      onPress={() => setEditing(editing === card.role ? null : card.role)} />
+                  )}
+                </View>
               )}
+              {editing === card.role && <PersonnelEditor theme={theme} role={card.role} snapshot={snapshot}
+                run={run} disabled={readOnly || workspaceArchived || Boolean(run.stopIntent)} />}
             </View>
           );
         })}
       </View>
-      {idle.length > 0 && <FactoryButton theme={theme} label={expanded ? "收起待命岗位" : `展开待命岗位（${idle.length}）`}
+      {idle.length > 0 && <FactoryButton theme={theme} size="sm" variant="ghost"
+        label={expanded ? "收起待命岗位" : `展开待命岗位（${idle.length}）`}
         onPress={() => setExpanded(!expanded)} />}
     </FactoryCard>
   );

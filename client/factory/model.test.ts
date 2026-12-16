@@ -1568,6 +1568,7 @@ test("M4 controls restrict unconfirmed stops to their original intent", () => {
   const stopping = factoryRun({ status: "stopping", stopIntent: "pause" });
   assert.deepEqual(controlActionKinds(stopping), []);
   assert.equal(deriveStageStatus(stopping, "intake"), "stopping");
+  assert.equal(needsUserAttention(stopping), false);
   for (const stopIntent of ["pause", "cancel"] as const) {
     const blocked = factoryRun({ status: "stop_unconfirmed", stopIntent });
     assert.equal(needsUserAttention(blocked), true);

@@ -714,7 +714,7 @@ export const FactorySettingsSchema = z.object({
   projectTestModes: z.record(z.string().min(1), testMode).optional(),
   deduplicatePermissionNotifications: z.boolean().default(false),
   advisorEnabled: z.boolean().default(true),
-  advisorAutoTrigger: z.boolean().default(true),
+  advisorAutoTrigger: z.boolean().default(false),
   advisorTone: FactoryAdvisorToneSchema.default("imperial"),
   roleProfileIds: z.partialRecord(FactoryRoleSchema, nullableString).default({}),
   previewEnabled: z.boolean().default(true),
