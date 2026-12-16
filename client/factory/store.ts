@@ -273,7 +273,7 @@ export function useWorkspaceFactoryRun(workspaceId: string): FactoryRun | null {
   return snapshot ? pickWorkspaceRun(snapshot.runs, workspaceId) : null;
 }
 
-export type FactoryDraft = Pick<FactoryStartRunInput, "templateId" | "gatePolicy" | "createIssue" | "reviewLocalChecks" | "envTarget"> & {
+export type FactoryDraft = Pick<FactoryStartRunInput, "templateId" | "gatePolicy" | "createIssue" | "reviewLocalChecks" | "reviewStageActions" | "envTarget"> & {
   requirement: string;
   title: string;
   factoryName: string;

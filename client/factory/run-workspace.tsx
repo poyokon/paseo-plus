@@ -6,7 +6,7 @@ import {
   FACTORY_ROLE_LABELS, FactorySettingsSchema, factorySettings,
   type FactoryOverviewSnapshot, type FactoryRun,
 } from "../../shared/factory";
-import { FactoryUrgentActions } from "./decision-cards";
+import { FactoryUrgentActions, type GateDraft } from "./decision-cards";
 import { FactoryDeliveryView } from "./delivery-view";
 import { summarizeDecisionText } from "./format";
 import {
@@ -55,8 +55,11 @@ export function FactoryRunWorkspace({
   const settingsValues = settings.status === "ready" ? settings.values : defaultSettings;
   const [tabState, setTabState] = useState<{ runId: string; tab: WorkspaceTab }>({ runId: run.id, tab: "overview" });
   const [menuState, setMenuState] = useState<{ runId: string; open: boolean }>({ runId: run.id, open: false });
+  const [gateDrafts, setGateDrafts] = useState<Record<string, GateDraft>>({});
   const tab: WorkspaceTab = tabState.runId === run.id ? tabState.tab : "overview";
   const moreOpen = menuState.runId === run.id ? menuState.open : false;
+  const gateDraftKey = run.pendingGate ? `${run.id}:${run.pendingGate.id}` : null;
+  const gateDraft = gateDraftKey ? gateDrafts[gateDraftKey] : undefined;
   const setTab = (next: WorkspaceTab) => setTabState({ runId: run.id, tab: next });
   const toggleMore = () => setMenuState({ runId: run.id, open: !moreOpen });
 
@@ -187,6 +190,20 @@ export function FactoryRunWorkspace({
                 overview={overview}
                 workspaceArchived={workspaceArchived}
                 onOpenPreviewTab={() => setTab("preview")}
+                gateDraft={gateDraft}
+                onChangeGateDraft={next => {
+                  if (!gateDraftKey) return;
+                  setGateDrafts(current => ({ ...current, [gateDraftKey]: next }));
+                }}
+                onClearGateDraft={() => {
+                  if (!gateDraftKey) return;
+                  setGateDrafts(current => {
+                    if (!(gateDraftKey in current)) return current;
+                    const next = { ...current };
+                    delete next[gateDraftKey];
+                    return next;
+                  });
+                }}
               />
             </FactoryErrorBoundary>
           ) : (

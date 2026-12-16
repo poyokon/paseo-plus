@@ -436,6 +436,10 @@ test("M8 settings screen folds permission diagnostics until explicitly expanded"
         snapshot: { runs: [run], profiles: [], roleBindings: {}, appointments: [] },
         connectionState: "connected", error: null, lastSyncedAt: null, refreshFactoryFeed() {},
       }),
+      useFactoryFeedReader: () => () => ({
+        snapshot: { runs: [run], profiles: [], roleBindings: {}, appointments: [] },
+        connectionState: "connected", error: null, lastSyncedAt: null, refreshFactoryFeed() {},
+      }),
       createSettingsQueue: () => () => {},
       patchFactorySettings: (v: unknown) => v,
       factorySettingsRpc: { read: "read" },

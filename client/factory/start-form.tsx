@@ -26,11 +26,11 @@ export function FactoryStartForm({
   const { draft, update, clear } = useFactoryDraft(workspaceId);
   const {
     factoryName, title, requirement, issueNumberText, reviewLocalChecks = true,
-    templateId = settings.defaultTemplateId, gatePolicy = settings.defaultGatePolicy,
-    createIssue = settings.createIssueByDefault, envTarget = "auto",
+    reviewStageActions = true, templateId = settings.defaultTemplateId,
+    gatePolicy = settings.defaultGatePolicy, createIssue = settings.createIssueByDefault,
+    envTarget = "auto",
   } = draft;
   const [advanced, setAdvanced] = useState(false);
-  const [reviewStageActions, setReviewStageActions] = useState(true);
   const start = useRpc(factoryStartRunRpc);
   const { pendingAction, submit } = useFactoryAction();
   const disabled = blocked || Boolean(pendingAction);
@@ -42,7 +42,7 @@ export function FactoryStartForm({
     void submit("start", "流水线已启动", () => start({
       workspaceId,
       factoryName: factoryName.trim(),
-      reviewStageActions,
+      reviewStageActions: reviewStageActions && reviewLocalChecks && gatePolicy === "strict-gates",
       reviewLocalChecks: reviewLocalChecks && gatePolicy === "strict-gates",
       title: title.trim() || undefined,
       requirement: requirement.trim(),
@@ -119,8 +119,7 @@ export function FactoryStartForm({
               value={reviewLocalChecks}
               disabled={disabled}
               onValueChange={value => {
-                if (!value) setReviewStageActions(false);
-                update({ reviewLocalChecks: value });
+                update(value ? { reviewLocalChecks: true } : { reviewLocalChecks: false, reviewStageActions: false });
               }}
             />
           )}
@@ -130,7 +129,7 @@ export function FactoryStartForm({
               hint="仅用于可信项目。允许 Gemini 在 Plan 等模式下按阶段审核复合命令、文件和工具操作，包括实现阶段的编辑与依赖安装。发布和合并仍需人工门禁。"
               value={reviewStageActions}
               disabled={disabled}
-              onValueChange={setReviewStageActions}
+              onValueChange={value => update({ reviewStageActions: value })}
             />
           )}
           <FactoryText theme={theme} kind="small" tone="muted">工厂名称</FactoryText>

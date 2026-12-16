@@ -320,6 +320,12 @@ export function FactoryOverviewScreen(props: PluginScreenProps) {
   const workbenchQueue = [...attentionList, ...activeList];
   const selectedRun = selectedRunId ? runs.find(run => run.id === selectedRunId) ?? null : null;
   const missingParamRun = Boolean(paramRunId && selectedRunId === paramRunId && !selectedRun);
+  const narrowDetailRun = selectedRunId
+    ? (mode === "workbench" && hasWorkbenchSearch
+      ? workbenchQueue.find(run => run.id === selectedRunId) ?? null
+      : selectedRun)
+    : null;
+  const showNarrowDetail = Boolean(snapshot && !wide && (narrowDetailRun || missingParamRun));
   const activeRun = hasWorkbenchSearch
     ? (selectedRunId ? workbenchQueue.find(run => run.id === selectedRunId) ?? null : null) ?? workbenchQueue[0] ?? null
     : selectedRun ?? pickDefaultWorkbenchRun(runs);
@@ -344,15 +350,20 @@ export function FactoryOverviewScreen(props: PluginScreenProps) {
     ...(snapshot?.unfinishedWorkers ?? []).map(worker => worker.workspaceId),
   ]);
   const defaultWorkspace = liveWorkspaces.find(item => !busyWorkspaceIds.has(item.id)) ?? liveWorkspaces[0] ?? null;
-  const selectedWorkspace = liveWorkspaces.find(item => item.id === startWorkspaceId) ?? defaultWorkspace;
+  const selectedWorkspace = startWorkspaceId
+    ? liveWorkspaces.find(item => item.id === startWorkspaceId) ?? null
+    : null;
+  const startWorkspaceInvalid = Boolean(startWorkspaceId && !selectedWorkspace);
   const selectedWorkspaceBusy = Boolean(selectedWorkspace && busyWorkspaceIds.has(selectedWorkspace.id));
-  const startBlockedReason = !selectedWorkspace
-    ? null
-    : selectedWorkspaceBusy
-      ? "该工作区已有在办任务，请切换其他工作区或等待当前任务结束。"
-      : readOnly
-        ? "只读期间无法启动任务。"
-        : snapshot?.appointmentWarning ?? null;
+  const startBlockedReason = startWorkspaceInvalid
+    ? "原选中的工作区已失效或已归档，请重新选择目标工作区后再启动。"
+    : !selectedWorkspace
+      ? "请先选择一个目标工作区。"
+      : selectedWorkspaceBusy
+        ? "该工作区已有在办任务，请切换其他工作区或等待当前任务结束。"
+        : readOnly
+          ? "只读期间无法启动任务。"
+          : snapshot?.appointmentWarning ?? null;
   const hasNotice = !snapshot || readOnly || Boolean(feed.error || snapshot.appointmentWarning);
 
   function openRun(runId: string | null) {
@@ -377,8 +388,30 @@ export function FactoryOverviewScreen(props: PluginScreenProps) {
     setNewTaskOpen(true);
   }
 
+  function updateWorkbenchSearch(query: string) {
+    setFilter(current => ({ ...current, query }));
+    const trimmed = query.trim();
+    if (!trimmed) {
+      if (!wide) setSelectedRunId(null);
+      return;
+    }
+    if (selectedRunId) {
+      const nextMatches = filterAndSortOverviewRuns(
+        runs,
+        { ...DEFAULT_OVERVIEW_FILTER, query },
+        activeWorkspaceIds,
+        hostOnline,
+      );
+      const nextQueue = [...attentionQueueRuns(nextMatches), ...workbenchActiveRuns(nextMatches)];
+      if (!nextQueue.some(item => item.id === selectedRunId)) {
+        setSelectedRunId(null);
+      }
+    }
+  }
+
   function resetFilter() {
     setFilter(DEFAULT_OVERVIEW_FILTER);
+    if (!wide) setSelectedRunId(null);
   }
 
   function openArchiveView() {
@@ -472,7 +505,7 @@ export function FactoryOverviewScreen(props: PluginScreenProps) {
                   theme={theme}
                   accessibilityLabel="搜索任务"
                   value={filter.query}
-                  onChangeText={query => setFilter(current => ({ ...current, query }))}
+                  onChangeText={updateWorkbenchSearch}
                   placeholder="搜索任务、项目或 Issue"
                 />
               </View>
@@ -495,7 +528,7 @@ export function FactoryOverviewScreen(props: PluginScreenProps) {
         </View>
       )}
 
-      {snapshot && !wide && selectedRunId ? (
+      {showNarrowDetail ? (
         <ScrollView
           style={{ flex: 1 }}
           contentContainerStyle={{
@@ -515,14 +548,14 @@ export function FactoryOverviewScreen(props: PluginScreenProps) {
               onPress={() => openRun(null)}
             />
           </View>
-          {selectedRun ? (
+          {narrowDetailRun ? (
             <WorkspaceRunPane
-              key={selectedRun.id}
+              key={narrowDetailRun.id}
               props={props}
-              run={selectedRun}
-              snapshot={snapshot}
+              run={narrowDetailRun}
+              snapshot={snapshot!}
               readOnly={readOnly}
-              workspaceArchived={isRunWorkspaceArchived(selectedRun.workspaceId, activeWorkspaceIds, hostOnline)}
+              workspaceArchived={isRunWorkspaceArchived(narrowDetailRun.workspaceId, activeWorkspaceIds, hostOnline)}
             />
           ) : (
             <FactoryCard theme={theme} compact={layout.compact} tone="warning">
@@ -585,7 +618,7 @@ export function FactoryOverviewScreen(props: PluginScreenProps) {
                       <FactoryGhostButton
                         theme={theme}
                         label="清空搜索"
-                        onPress={() => setFilter(current => ({ ...current, query: "" }))}
+                        onPress={() => updateWorkbenchSearch("")}
                       />
                     ) : null}
                   </View>
@@ -613,7 +646,7 @@ export function FactoryOverviewScreen(props: PluginScreenProps) {
                       theme={theme}
                       size="sm"
                       label="清空搜索"
-                      onPress={() => setFilter(current => ({ ...current, query: "" }))}
+                      onPress={() => updateWorkbenchSearch("")}
                     />
                     <FactoryButton
                       theme={theme}
@@ -661,6 +694,25 @@ export function FactoryOverviewScreen(props: PluginScreenProps) {
               <WorkbenchEmptyState theme={theme} onCreate={openNewTask} />
             ) : (
               <>
+                <SearchField
+                  theme={theme}
+                  accessibilityLabel="搜索任务"
+                  value={filter.query}
+                  onChangeText={updateWorkbenchSearch}
+                  placeholder="搜索任务、项目或 Issue"
+                />
+                {hasWorkbenchSearch && (
+                  <View style={[factoryStyles.row, { justifyContent: "space-between", paddingHorizontal: 2 }]}>
+                    <FactoryText theme={theme} kind="small" tone="muted">
+                      搜索「{filter.query.trim()}」· 匹配 {workbenchQueue.length} 项在办任务
+                    </FactoryText>
+                    <FactoryGhostButton
+                      theme={theme}
+                      label="清空搜索"
+                      onPress={() => updateWorkbenchSearch("")}
+                    />
+                  </View>
+                )}
                 {attentionList.length > 0 && (
                   <View style={{ gap: 6 }}>
                     <QueueSectionHeader theme={theme} title="待我拍板" count={attentionList.length} tone="warning" />
@@ -694,21 +746,48 @@ export function FactoryOverviewScreen(props: PluginScreenProps) {
                   </View>
                 )}
                 {attentionList.length === 0 && activeList.length === 0 && (
-                  <View style={{
-                    backgroundColor: theme.colors.surface1,
-                    borderColor: theme.colors.border,
-                    borderWidth: 1,
-                    borderRadius: radius.medium,
-                    padding: 14,
-                    flexDirection: "row",
-                    flexWrap: "wrap",
-                    alignItems: "center",
-                    justifyContent: "space-between",
-                    gap: 8,
-                  }}>
-                    <FactoryText theme={theme} tone="muted">当前无待拍板或进行中任务。</FactoryText>
-                    <FactoryButton theme={theme} size="sm" variant="primary" icon="Plus" label="新建任务" onPress={openNewTask} />
-                  </View>
+                  hasWorkbenchSearch ? (
+                    <FactoryCard theme={theme} compact={layout.compact}>
+                      <FactoryText theme={theme} kind="title">没有匹配的在办任务</FactoryText>
+                      <FactoryText theme={theme} tone="muted">
+                        「{filter.query.trim()}」在待拍板与进行中任务里没有匹配项。
+                      </FactoryText>
+                      <View style={factoryStyles.row}>
+                        <FactoryButton
+                          theme={theme}
+                          size="sm"
+                          label="清空搜索"
+                          onPress={() => setFilter(current => ({ ...current, query: "" }))}
+                        />
+                        <FactoryButton
+                          theme={theme}
+                          size="sm"
+                          variant="primary"
+                          label="在全部任务中搜索"
+                          onPress={() => {
+                            setFilter(current => ({ ...current, status: "all" }));
+                            setMode("all");
+                          }}
+                        />
+                      </View>
+                    </FactoryCard>
+                  ) : (
+                    <View style={{
+                      backgroundColor: theme.colors.surface1,
+                      borderColor: theme.colors.border,
+                      borderWidth: 1,
+                      borderRadius: radius.medium,
+                      padding: 14,
+                      flexDirection: "row",
+                      flexWrap: "wrap",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 8,
+                    }}>
+                      <FactoryText theme={theme} tone="muted">当前无待拍板或进行中任务。</FactoryText>
+                      <FactoryButton theme={theme} size="sm" variant="primary" icon="Plus" label="新建任务" onPress={openNewTask} />
+                    </View>
+                  )
                 )}
                 <ArchiveFooterRow
                   theme={theme}
@@ -812,10 +891,15 @@ export function FactoryOverviewScreen(props: PluginScreenProps) {
       <Modal title="新建任务" open={newTaskOpen} onOpenChange={setNewTaskOpen}>
         <Modal.Content>
           {newTaskOpen && (liveWorkspaces.length === 0 ? (
-            <FactoryText theme={theme} tone="muted">
-              当前主机暂无活跃工作区，请先在侧边栏创建或打开一个工作区后再新建任务。
-            </FactoryText>
-          ) : selectedWorkspace ? (
+            <View style={factoryStyles.stack}>
+              {startWorkspaceInvalid && (
+                <FactoryText theme={theme} kind="small" tone="warning">{startBlockedReason}</FactoryText>
+              )}
+              <FactoryText theme={theme} tone="muted">
+                当前主机暂无活跃工作区，请先在侧边栏创建或打开一个工作区后再新建任务。
+              </FactoryText>
+            </View>
+          ) : (
             <View style={factoryStyles.stack}>
               <View style={{ gap: 6 }}>
                 <FactoryText theme={theme} kind="small" tone="muted">目标工作区</FactoryText>
@@ -825,7 +909,7 @@ export function FactoryOverviewScreen(props: PluginScreenProps) {
                       key={workspace.id}
                       theme={theme}
                       workspaceId={workspace.id}
-                      selected={workspace.id === selectedWorkspace.id}
+                      selected={workspace.id === selectedWorkspace?.id}
                       busy={busyWorkspaceIds.has(workspace.id)}
                       onSelect={() => setStartWorkspaceId(workspace.id)}
                     />
@@ -835,23 +919,25 @@ export function FactoryOverviewScreen(props: PluginScreenProps) {
               {startBlockedReason && (
                 <FactoryText theme={theme} kind="small" tone="warning">{startBlockedReason}</FactoryText>
               )}
-              <NewTaskWorkspaceForm
-                key={selectedWorkspace.id}
-                theme={theme}
-                layout={layout}
-                workspaceId={selectedWorkspace.id}
-                snapshot={snapshot}
-                settings={settingsValues}
-                blockedReason={startBlockedReason}
-                onStarted={run => {
-                  setNewTaskOpen(false);
-                  setFilter(current => (current.query ? { ...current, query: "" } : current));
-                  setMode("workbench");
-                  setSelectedRunId(run.id);
-                }}
-              />
+              {selectedWorkspace && (
+                <NewTaskWorkspaceForm
+                  key={selectedWorkspace.id}
+                  theme={theme}
+                  layout={layout}
+                  workspaceId={selectedWorkspace.id}
+                  snapshot={snapshot}
+                  settings={settingsValues}
+                  blockedReason={startBlockedReason}
+                  onStarted={run => {
+                    setNewTaskOpen(false);
+                    setFilter(current => (current.query ? { ...current, query: "" } : current));
+                    setMode("workbench");
+                    setSelectedRunId(run.id);
+                  }}
+                />
+              )}
             </View>
-          ) : null)}
+          ))}
         </Modal.Content>
       </Modal>
 

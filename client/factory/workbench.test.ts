@@ -36,6 +36,11 @@ const loadScreen = compile("./screen.tsx");
 const loadRunWorkspace = compile("./run-workspace.tsx");
 const loadPreviewCard = compile("./preview-card.tsx");
 const loadOverviewRow = compile("./overview-row.tsx");
+const loadStartForm = compile("./start-form.tsx");
+const loadSettingsScreen = compile("./settings-screen.tsx");
+const loadDecisionCards = compile("./decision-cards.tsx");
+const loadRunControls = compile("./run-controls.tsx");
+const loadStore = compile("./store.ts");
 
 const baseTheme = {
   colors: {
@@ -74,7 +79,7 @@ function makePreviewEnv(
     kind: "url",
     status: "ready",
     leaseId: "lease-1",
-    previewUrl: "http://192.168.48.50:32770",
+    previewUrl: "https://preview.example.test",
     localLaunchTarget: null,
     cleanVmId: null,
     cleanVncUrl: null,
@@ -769,4 +774,716 @@ test("FactoryWorkbenchRow enforces zero inline buttons on wide left rail and at 
   assert.deepEqual(renderRow(plainRunningRun, true), { buttons: [], links: [] });
   assert.deepEqual(renderRow(attentionRun, true), { buttons: [model.FACTORY_COPY.ctaReview], links: [] });
   assert.deepEqual(renderRow(previewRun, true), { buttons: [], links: ["打开预览"] });
+});
+
+test("start-form.tsx preserves reviewStageActions=false in workspace draft across remounts", async () => {
+  const storeExports: Record<string, unknown> = {};
+  loadStore(storeExports, (name: string) => {
+    if (name === "../../shared/factory") return factory;
+    if (name === "./model") return model;
+    if (name === "@getpaseo/plugin") return { settingsRpc: () => ({ read: {}, write: {} }) };
+    if (name === "react") {
+      return {
+        createContext: () => ({}),
+        createElement: () => null,
+        useContext: () => null,
+        useSyncExternalStore: (_sub: () => () => void, snap: () => unknown) => snap(),
+      };
+    }
+    return {};
+  });
+  const drafts = (storeExports.createFactoryDrafts as () => {
+    read(id: string): Record<string, unknown>;
+    update(id: string, patch: Record<string, unknown>): void;
+    clear(id: string, submitted: Record<string, unknown>): void;
+  })();
+
+  const starts: Record<string, unknown>[] = [];
+  function mountForm(workspaceId: string) {
+    const state: unknown[] = [];
+    let cursor = 0;
+    const switches = new Map<string, { value: boolean; onValueChange: (v: boolean) => void }>();
+    const buttons = new Map<string, { disabled: boolean; onPress: () => void }>();
+    const ghostButtons = new Map<string, () => void>();
+    const inputs = new Map<string, (v: string) => void>();
+
+    function jsx(type: unknown, props: Record<string, unknown>) {
+      if (type === "SettingsSwitch" && typeof props.label === "string") {
+        switches.set(props.label, {
+          value: Boolean(props.value),
+          onValueChange: props.onValueChange as (v: boolean) => void,
+        });
+      }
+      if (type === "FactoryButton" && typeof props.label === "string" && typeof props.onPress === "function") {
+        buttons.set(props.label, { disabled: Boolean(props.disabled), onPress: props.onPress as () => void });
+      }
+      if (type === "FactoryGhostButton" && typeof props.label === "string" && typeof props.onPress === "function") {
+        ghostButtons.set(props.label, props.onPress as () => void);
+      }
+      if (type === "TextInput" && typeof props.accessibilityLabel === "string" && typeof props.onChangeText === "function") {
+        inputs.set(props.accessibilityLabel, props.onChangeText as (v: string) => void);
+      }
+      if (typeof type === "function") return type(props);
+    }
+
+    const startExports: Record<string, (props: unknown) => void> = {};
+    const modules: Record<string, unknown> = {
+      "../../shared/factory": factory,
+      "./model": model,
+      "./run-controls": {
+        inputStyle: () => ({}),
+        useFactoryAction: () => ({
+          pendingAction: null,
+          submit: async (_a: string, _s: string, fn: () => Promise<{ run: FactoryRun }>, onOk?: (r: FactoryRun) => void) => {
+            const res = await fn();
+            onOk?.(res.run);
+          },
+        }),
+      },
+      "./store": {
+        useFactoryDraft(id: string) {
+          const draft = drafts.read(id);
+          return {
+            draft,
+            update: (patch: Record<string, unknown>) => drafts.update(id, patch),
+            clear: () => drafts.clear(id, draft),
+          };
+        },
+      },
+      "./ui": {
+        FactoryButton: "FactoryButton", FactoryGhostButton: "FactoryGhostButton",
+        factoryStyles: {}, FactoryText: "FactoryText",
+      },
+      "@getpaseo/plugin/client": {
+        useRpc: () => async (input: Record<string, unknown>) => {
+          starts.push(input);
+          return { run: makeRun("started", { workspaceId }) };
+        },
+      },
+      "@getpaseo/plugin/client/ui": { SettingsSwitch: "SettingsSwitch", TextInput: "TextInput" },
+      "react": {
+        useState(value: unknown) {
+          const i = cursor++;
+          if (!(i in state)) state[i] = typeof value === "function" ? (value as () => unknown)() : value;
+          return [state[i], (next: unknown) => {
+            state[i] = typeof next === "function" ? (next as (prev: unknown) => unknown)(state[i]) : next;
+          }];
+        },
+      },
+      "react-native": { View: "View" },
+      "react/jsx-runtime": { jsx, jsxs: jsx, Fragment: "Fragment" },
+    };
+    loadStartForm(startExports, (name: string) => modules[name] ?? {});
+
+    function render() {
+      cursor = 0;
+      switches.clear();
+      buttons.clear();
+      ghostButtons.clear();
+      inputs.clear();
+      startExports.FactoryStartForm({
+        theme: baseTheme,
+        layout: { compact: false },
+        workspaceId,
+        settings: factory.FactorySettingsSchema.parse({}),
+        blocked: false,
+        onStarted() {},
+      });
+      return { switches, buttons, ghostButtons, inputs };
+    }
+
+    return { render };
+  }
+
+  const formA = mountForm("ws-A");
+  let view = formA.render();
+  view.inputs.get("任务需求")!("仅修复局部样式");
+  view.ghostButtons.get("高级选项")!();
+  view = formA.render();
+  assert.equal(view.switches.get("扩展为按阶段审核")?.value, true);
+  view.switches.get("扩展为按阶段审核")!.onValueChange(false);
+
+  const formB = mountForm("ws-B");
+  formB.render();
+
+  const remountedA = mountForm("ws-A");
+  let viewA = remountedA.render();
+  viewA.ghostButtons.get("高级选项")!();
+  viewA = remountedA.render();
+  assert.equal(viewA.switches.get("扩展为按阶段审核")?.value, false);
+  viewA.buttons.get("启动流水线")!.onPress();
+  await Promise.resolve();
+  assert.equal(starts.length, 1);
+  assert.equal(starts[0]?.workspaceId, "ws-A");
+  assert.equal(starts[0]?.reviewStageActions, false);
+  assert.equal(starts[0]?.reviewLocalChecks, true);
+});
+
+test("settings-screen.tsx disables write controls and blocks saves when read-only protection is active", async () => {
+  const saved: unknown[] = [];
+  const errors: string[] = [];
+  let storageWarning: string | null = "存储损坏，已只读保护";
+  const pendingRead: { resolve: ((value: unknown) => void) | null } = { resolve: null };
+  const state: unknown[] = [];
+  let cursor = 0;
+  const switches: { label: string; disabled: boolean; onValueChange: (v: boolean) => void }[] = [];
+  const selects: { label: string; disabled: boolean; onValueChange: (v: string) => void }[] = [];
+  const textInputs: { label: string; editable: boolean }[] = [];
+
+  function jsx(type: unknown, props: Record<string, unknown>) {
+    if (type === "SettingsSwitch" && typeof props.label === "string") {
+      switches.push({
+        label: props.label,
+        disabled: Boolean(props.disabled),
+        onValueChange: props.onValueChange as (v: boolean) => void,
+      });
+    }
+    if (type === "SettingsSelect" && typeof props.label === "string") {
+      selects.push({
+        label: props.label,
+        disabled: Boolean(props.disabled),
+        onValueChange: props.onValueChange as (v: string) => void,
+      });
+    }
+    if (type === "TextInput" && typeof props.accessibilityLabel === "string") {
+      textInputs.push({
+        label: props.accessibilityLabel,
+        editable: props.editable !== false,
+      });
+    }
+    if (typeof type === "function") return type(props);
+  }
+
+  const storeExports: Record<string, unknown> = {};
+  loadStore(storeExports, (name: string) => {
+    if (name === "../../shared/factory") return factory;
+    if (name === "./model") return model;
+    if (name === "@getpaseo/plugin") return { settingsRpc: () => ({ read: {}, write: {} }) };
+    if (name === "react") {
+      return {
+        createContext: () => ({}),
+        createElement: () => null,
+        useContext: () => null,
+        useSyncExternalStore: (_sub: () => () => void, snap: () => unknown) => snap(),
+      };
+    }
+    return {};
+  });
+
+  const currentFeed = () => ({
+    connectionState: "connected" as const,
+    error: null,
+    lastSyncedAt: "2026-01-01T00:00:00Z",
+    snapshot: {
+      runs: [],
+      profiles: [],
+      roleBindings: {},
+      appointments: [],
+      unfinishedWorkers: [],
+      storageWarning,
+      updatedAt: "2026-01-01T00:00:00Z",
+    },
+    applyRun() {},
+    removeRuns() {},
+    async refreshFactoryFeed() {},
+    openOverview: () => true,
+  });
+
+  const settingsExports: Record<string, (props: unknown) => void> = {};
+  const parsedValues = factory.FactorySettingsSchema.parse({ previewRuntimeMode: "remote-docker" });
+  const modules: Record<string, unknown> = {
+    "../../shared/factory": factory,
+    "../../shared/factory-report": { permissionSummary: () => "" },
+    "./model": model,
+    "./overview-model": overview,
+    "./personnel": { PersonnelEditor: "PersonnelEditor" },
+    "./store": {
+      useFactoryFeed: () => currentFeed(),
+      useFactoryFeedReader: () => currentFeed,
+      createSettingsQueue: storeExports.createSettingsQueue,
+      patchFactorySettings: storeExports.patchFactorySettings,
+      factorySettingsRpc: { read: "read" },
+    },
+    "./ui": {
+      FactoryButton: "FactoryButton",
+      FactoryNotices: "FactoryNotices",
+      FactoryTag: "FactoryTag",
+      FactoryText: "FactoryText",
+      factoryReadOnly: (f: { connectionState: string; error: string | null; snapshot: { storageWarning: string | null } | null }) =>
+        f.connectionState !== "connected" || Boolean(f.error || f.snapshot?.storageWarning),
+      factoryStyles: {},
+      useFactoryToast: () => ({ success() {}, error: (msg: string) => errors.push(msg) }),
+    },
+    "../ui/primitives": { Button: "Button", Notice: "Notice" },
+    "../ui/settings-page": {
+      SettingsPage: ({ children }: { children: unknown }) => children,
+      SettingsFeedback: "SettingsFeedback",
+    },
+    "../ui/tokens": { fieldStyle: () => ({}), font: { body: 14 } },
+    "@getpaseo/plugin/client": {
+      useSettings: () => ({
+        status: "ready",
+        values: parsedValues,
+        saveError: null,
+        reload: async () => {},
+        save: async (next: unknown) => {
+          saved.push(next);
+          return true;
+        },
+      }),
+      useRpc: () => () => new Promise(resolve => { pendingRead.resolve = resolve; }),
+    },
+    "@getpaseo/plugin/client/ui": {
+      SettingsCard: ({ children }: { children: unknown }) => children,
+      SettingsSection: ({ children }: { children: unknown }) => children,
+      SettingsSelect: "SettingsSelect",
+      SettingsSwitch: "SettingsSwitch",
+      TextInput: "TextInput",
+    },
+    "react": {
+      useState(value: unknown) {
+        const i = cursor++;
+        if (!(i in state)) state[i] = typeof value === "function" ? (value as () => unknown)() : value;
+        return [state[i], (next: unknown) => {
+          state[i] = typeof next === "function" ? (next as (prev: unknown) => unknown)(state[i]) : next;
+        }];
+      },
+    },
+    "react-native": { View: "View" },
+    "react/jsx-runtime": { jsx, jsxs: jsx, Fragment: "Fragment" },
+  };
+  loadSettingsScreen(settingsExports, (name: string) => modules[name] ?? {});
+
+  function render() {
+    cursor = 0;
+    switches.length = 0;
+    selects.length = 0;
+    textInputs.length = 0;
+    settingsExports.FactorySettingsScreen({ theme: baseTheme, layout: { compact: false } });
+  }
+
+  render();
+  assert.ok(switches.length > 0);
+  assert.ok(selects.length > 0);
+  assert.ok(textInputs.length > 0);
+  for (const item of switches) assert.equal(item.disabled, true, `switch ${item.label} must be disabled in read-only mode`);
+  for (const item of selects) assert.equal(item.disabled, true, `select ${item.label} must be disabled in read-only mode`);
+  for (const item of textInputs) assert.equal(item.editable, false, `input ${item.label} must not be editable in read-only mode`);
+
+  const confirmPublic = switches.find(item => item.label === "公开仓库建单前人工确认")!;
+  confirmPublic.onValueChange(false);
+  await Promise.resolve();
+  assert.equal(saved.length, 0);
+
+  storageWarning = null;
+  render();
+  const writableSwitch = switches.find(item => item.label === "公开仓库建单前人工确认")!;
+  assert.equal(writableSwitch.disabled, false);
+  writableSwitch.onValueChange(false);
+  storageWarning = "中途只读保护";
+  pendingRead.resolve?.({ status: "ready", values: parsedValues, revision: 1 });
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(saved.length, 0);
+  assert.ok(errors.some(msg => msg.includes("只读期间无法修改设置")));
+});
+
+test("screen.tsx never auto-switches new-task target when selected workspace disappears and handles narrow search cleanly", () => {
+  const runA = makeRun("alpha", { title: "Alpha 修复", status: "waiting_gate", pendingGate: makeGate("g-a") });
+  const runB = makeRun("beta", { title: "Beta 功能", status: "running" });
+  let liveWorkspaces = [
+    { id: "ws-a", archivingAt: null, name: "Workspace A", projectDisplayName: "Proj A" },
+    { id: "ws-b", archivingAt: null, name: "Workspace B", projectDisplayName: "Proj B" },
+  ];
+  const state: unknown[] = [];
+  let cursor = 0;
+  let onRootLayout: ((event: { nativeEvent: { layout: { width: number } } }) => void) | undefined;
+  let searchChange: ((q: string) => void) | undefined;
+  const searchFields: { value: string }[] = [];
+  const startFormWorkspaces: string[] = [];
+  const workspaceChips = new Map<string, () => void>();
+  const buttons = new Map<string, () => void>();
+  const ghostButtons = new Map<string, () => void>();
+  const rowSelects = new Map<string, () => void>();
+  const renderedWorkspaceRunIds: string[] = [];
+  const texts: string[] = [];
+
+  function jsx(type: unknown, props: Record<string, unknown>) {
+    if (type === "View" && typeof props.onLayout === "function") {
+      onRootLayout = props.onLayout as typeof onRootLayout;
+    }
+    if (type === "SearchField") {
+      searchFields.push({ value: String(props.value ?? "") });
+      if (typeof props.onChangeText === "function") {
+        searchChange = props.onChangeText as (q: string) => void;
+      }
+    }
+    if (type === "FactoryStartForm" && typeof props.workspaceId === "string") {
+      startFormWorkspaces.push(props.workspaceId);
+    }
+    if (type === "FactoryButton" && typeof props.label === "string" && typeof props.onPress === "function") {
+      buttons.set(props.label, props.onPress as () => void);
+      if (props.label === "Proj A · Workspace A" || props.label === "Proj B · Workspace B") {
+        workspaceChips.set(props.label, props.onPress as () => void);
+      }
+    }
+    if (type === "FactoryGhostButton" && typeof props.label === "string" && typeof props.onPress === "function") {
+      ghostButtons.set(props.label, props.onPress as () => void);
+    }
+    if (type === "FactoryWorkbenchRow" && props.run) {
+      const run = props.run as FactoryRun;
+      if (typeof props.onSelect === "function") {
+        rowSelects.set(run.id, () => (props.onSelect as (r: FactoryRun) => void)(run));
+      }
+    }
+    if (type === "FactoryRunWorkspace" && props.run) {
+      renderedWorkspaceRunIds.push((props.run as FactoryRun).id);
+    }
+    if (type === "FactoryText" && typeof props.children === "string") {
+      texts.push(props.children);
+    }
+    if (typeof type === "function") return type(props);
+  }
+
+  const Modal = ({ open, children }: { open: boolean; children: unknown }) => (open ? children : null);
+  Modal.Content = ({ children }: { children: unknown }) => children;
+
+  const screenExports: Record<string, (props: unknown) => void> = {};
+  const modules: Record<string, unknown> = {
+    "../../shared/factory": factory,
+    "./model": model,
+    "./overview-model": overview,
+    "./overview-row": { FactoryOverviewSection: "FactoryOverviewSection", FactoryWorkbenchRow: "FactoryWorkbenchRow" },
+    "./overview-toolbar": { FactoryOverviewToolbar: "FactoryOverviewToolbar" },
+    "./run-workspace": { FactoryRunWorkspace: "FactoryRunWorkspace" },
+    "./settings-screen": { FactorySettingsScreen: "FactorySettingsScreen" },
+    "./start-form": { FactoryStartForm: "FactoryStartForm" },
+    "./store": {
+      openFactoryPanel() {},
+      useFactoryFeed: () => ({
+        snapshot: {
+          runs: [runA, runB],
+          profiles: [],
+          roleBindings: {},
+          appointments: [],
+          unfinishedWorkers: [],
+          storageWarning: null,
+          updatedAt: "2026-01-01T00:00:00Z",
+        },
+        connectionState: "connected",
+        error: null,
+        lastSyncedAt: "2026-01-01T00:00:00Z",
+        applyRun() {},
+        removeRuns() {},
+        async refreshFactoryFeed() {},
+        openOverview: () => true,
+      }),
+      useFactoryFeedReader: () => () => ({ snapshot: { runs: [runA, runB] }, connectionState: "connected", error: null }),
+      useFactorySnapshot: () => null,
+    },
+    "./ui": {
+      FactoryButton: "FactoryButton", FactoryCard: "FactoryCard",
+      FactoryErrorBoundary: ({ children }: { children: unknown }) => children,
+      FactoryGhostButton: "FactoryGhostButton", FactoryNotices: "FactoryNotices",
+      factoryReadOnly: () => false, factoryStyles: {}, FactoryTag: "FactoryTag", FactoryText: "FactoryText",
+    },
+    "../ui/primitives": { SearchField: "SearchField", SegmentedControl: "SegmentedControl" },
+    "../ui/tokens": { radius: { medium: 8 }, space: { xs: 4, sm: 8, md: 12 } },
+    "@getpaseo/plugin/client": {
+      useHosts: () => [{ serverId: "h1", status: "online" }],
+      useRpc: () => async () => ({ deletedIds: [], skippedIds: [] }),
+      useSettings: () => ({ status: "ready", values: factory.FactorySettingsSchema.parse({}) }),
+      useWorkspace: (id: string, select?: (w: Record<string, unknown>) => unknown) => {
+        const ws = liveWorkspaces.find(item => item.id === id) ?? null;
+        if (!ws) return select ? undefined : null;
+        return typeof select === "function" ? select(ws) : ws;
+      },
+      useWorkspaceLayout: () => ({ open() {} }),
+      useWorkspaces: () => liveWorkspaces,
+    },
+    "@getpaseo/plugin/client/ui": { Icon: "Icon", Modal, ScrollView: "ScrollView", SidebarRow: "SidebarRow", useToast: () => ({ show() {}, error() {} }) },
+    "react": {
+      useMemo: (fn: () => unknown) => fn(),
+      useRef: (v: unknown) => ({ current: v }),
+      useState(value: unknown) {
+        const i = cursor++;
+        if (!(i in state)) state[i] = typeof value === "function" ? (value as () => unknown)() : value;
+        return [state[i], (next: unknown) => {
+          state[i] = typeof next === "function" ? (next as (prev: unknown) => unknown)(state[i]) : next;
+        }];
+      },
+    },
+    "react-native": { Pressable: "Pressable", View: "View" },
+    "react/jsx-runtime": { jsx, jsxs: jsx, Fragment: "Fragment" },
+  };
+  loadScreen(screenExports, (name: string) => modules[name] ?? {});
+
+  function render() {
+    cursor = 0;
+    searchFields.length = 0;
+    startFormWorkspaces.length = 0;
+    workspaceChips.clear();
+    buttons.clear();
+    ghostButtons.clear();
+    rowSelects.clear();
+    renderedWorkspaceRunIds.length = 0;
+    texts.length = 0;
+    screenExports.FactoryOverviewScreen({
+      theme: baseTheme,
+      layout: { compact: false },
+      host: { id: "h1" },
+      params: {},
+      navigation: { openWorkspace() {} },
+    });
+  }
+
+  render();
+  onRootLayout!({ nativeEvent: { layout: { width: 1200 } } });
+  render();
+  buttons.get("新建任务")!();
+  render();
+  assert.deepEqual(startFormWorkspaces, ["ws-a"]);
+
+  liveWorkspaces = [liveWorkspaces[1]!];
+  render();
+  assert.deepEqual(startFormWorkspaces, [], "archived target must not silently fall back to ws-b");
+  assert.ok(texts.some(t => t.includes("已失效或已归档")));
+  workspaceChips.get("Proj B · Workspace B")!();
+  render();
+  assert.deepEqual(startFormWorkspaces, ["ws-b"]);
+
+  rowSelects.get("alpha")!();
+  render();
+  assert.deepEqual(renderedWorkspaceRunIds, ["alpha"]);
+  searchChange!("Beta");
+  render();
+  assert.deepEqual(renderedWorkspaceRunIds, ["beta"]);
+
+  onRootLayout!({ nativeEvent: { layout: { width: 640 } } });
+  render();
+  assert.deepEqual(renderedWorkspaceRunIds, [], "shrinking to narrow must not reopen unmatched run alpha");
+  assert.equal(searchFields.length, 1);
+  assert.equal(searchFields[0]?.value, "Beta");
+  assert.ok(ghostButtons.has("清空搜索"));
+  assert.ok(rowSelects.has("beta"));
+  assert.equal(rowSelects.has("alpha"), false);
+
+  searchChange!("不存在任务");
+  render();
+  assert.ok(buttons.has("清空搜索"));
+  assert.ok(buttons.has("在全部任务中搜索"));
+
+  buttons.get("清空搜索")!();
+  render();
+  assert.deepEqual(renderedWorkspaceRunIds, [], "clearing search on narrow screen stays on queue");
+  assert.ok(rowSelects.has("alpha"));
+  assert.ok(rowSelects.has("beta"));
+});
+
+test("run-workspace.tsx preserves gate draft across tab switches while invalidating confirmation on revision bump", () => {
+  const gateRun = makeRun("close-1", {
+    status: "waiting_gate",
+    currentStageId: "close_gate",
+    cleanupWorktreeOnClose: true,
+    pendingGate: {
+      id: "gate-close-1",
+      kind: "close",
+      stageId: "close_gate",
+      nextStageId: "closing",
+      title: "合并与清理确认",
+      summary: "确认合并",
+      createdAt: "2026-01-01T00:00:00.000Z",
+      allowCleanupToggle: true,
+    },
+  });
+
+  const wsState: unknown[] = [];
+  let wsCursor = 0;
+  let tabChange: ((next: string) => void) | undefined;
+  const gateSlot: { props: Record<string, unknown> | null } = { props: null };
+
+  function makeHooks(bucket: unknown[]) {
+    let idx = 0;
+    return {
+      reset: () => { idx = 0; },
+      useState(value: unknown) {
+        const i = idx++;
+        if (!(i in bucket)) bucket[i] = typeof value === "function" ? (value as () => unknown)() : value;
+        return [bucket[i], (next: unknown) => {
+          bucket[i] = typeof next === "function" ? (next as (prev: unknown) => unknown)(bucket[i]) : next;
+        }];
+      },
+      useRef: (v: unknown) => ({ current: v }),
+    };
+  }
+
+  const gateBucket: unknown[] = [];
+  const gateHooks = makeHooks(gateBucket);
+  let cleanupSwitch: { value: boolean; onValueChange: (v: boolean) => void } | undefined;
+  let noteInput: { value: string; onChangeText: (v: string) => void } | undefined;
+  const gateButtons = new Map<string, () => void>();
+  const gateGhostButtons = new Map<string, () => void>();
+  let confirmBarCount = 0;
+
+  function gateJsx(type: unknown, props: Record<string, unknown>) {
+    if (type === "SettingsSwitch" && props.label === "合并后清理工作树与分支") {
+      cleanupSwitch = { value: Boolean(props.value), onValueChange: props.onValueChange as (v: boolean) => void };
+    }
+    if (type === "TextInput" && props.accessibilityLabel === "处理意见") {
+      noteInput = { value: String(props.value ?? ""), onChangeText: props.onChangeText as (v: string) => void };
+    }
+    if ((type === "Button" || type === "FactoryButton") && typeof props.label === "string" && typeof props.onPress === "function") {
+      gateButtons.set(props.label, props.onPress as () => void);
+    }
+    if (type === "FactoryGhostButton" && typeof props.label === "string" && typeof props.onPress === "function") {
+      gateGhostButtons.set(props.label, props.onPress as () => void);
+    }
+    if (type === "ConfirmBar") confirmBarCount += 1;
+    if (typeof type === "function") return type(props);
+  }
+
+  const runControlsExports: Record<string, unknown> = {};
+  const sharedUi = {
+    FactoryButton: "FactoryButton", FactoryErrorBoundary: ({ children }: { children: unknown }) => children,
+    FactoryFactRow: "FactoryFactRow", FactoryFormattedText: "FactoryFormattedText",
+    FactoryGhostButton: "FactoryGhostButton", FactoryLink: "FactoryLink",
+    FactoryProgressBar: "FactoryProgressBar", factoryStyles: {}, FactoryTag: "FactoryTag",
+    FactoryText: "FactoryText", toneColor: () => "#EF4444", useOpenAgent: () => () => {},
+    useFactoryToast: () => ({ success() {}, error() {} }), factoryReadOnly: () => false,
+  };
+  loadRunControls(runControlsExports, (name: string) => {
+    if (name === "../../shared/factory") return factory;
+    if (name === "./model") return model;
+    if (name === "./store") return { useFactoryFeed: () => ({ applyRun() {} }), useFactoryClock: () => 0 };
+    if (name === "./ui") return sharedUi;
+    if (name === "../ui/primitives") return { Button: "Button", ConfirmBar: "ConfirmBar" };
+    if (name === "../ui/tokens") return { fieldStyle: () => ({}), font: { body: 14 } };
+    if (name === "@getpaseo/plugin/client") return { useRpc: () => async () => ({ run: gateRun }) };
+    if (name === "@getpaseo/plugin/client/ui") return { TextInput: "TextInput" };
+    if (name === "react") return { useState: gateHooks.useState, useRef: gateHooks.useRef };
+    if (name === "react-native") return { View: "View" };
+    if (name === "react/jsx-runtime") return { jsx: gateJsx, jsxs: gateJsx, Fragment: "Fragment" };
+    return {};
+  });
+
+  const decisionExports: Record<string, (props: unknown) => void> = {};
+  loadDecisionCards(decisionExports, (name: string) => {
+    if (name === "../../shared/factory") return factory;
+    if (name === "./advisor-card") return { FactoryAdvisorCard: () => null };
+    if (name === "./format") return format;
+    if (name === "./model") return model;
+    if (name === "./preview-card") return { FactoryPreviewInlineStrip: () => null };
+    if (name === "./run-controls") return runControlsExports;
+    if (name === "./store") return { useFactoryFeed: () => ({ applyRun() {} }) };
+    if (name === "./ui") return sharedUi;
+    if (name === "@getpaseo/plugin/client") return { useRpc: () => async () => ({ run: gateRun }) };
+    if (name === "@getpaseo/plugin/client/ui") return { Icon: "Icon", SettingsSwitch: "SettingsSwitch", TextInput: "TextInput" };
+    if (name === "react") return { useState: gateHooks.useState, useRef: gateHooks.useRef };
+    if (name === "react-native") return { Pressable: "Pressable", View: "View" };
+    if (name === "react/jsx-runtime") return { jsx: gateJsx, jsxs: gateJsx, Fragment: "Fragment" };
+    return {};
+  });
+
+  function wsJsx(type: unknown, props: Record<string, unknown>) {
+    if (type === "SegmentedControl" && typeof props.onChange === "function") {
+      tabChange = props.onChange as (next: string) => void;
+    }
+    if (type === "FactoryUrgentActions") {
+      gateSlot.props = props;
+    }
+    if (typeof type === "function") return type(props);
+  }
+
+  const workspaceExports: Record<string, (props: unknown) => void> = {};
+  loadRunWorkspace(workspaceExports, (name: string) => {
+    if (name === "../../shared/factory") return factory;
+    if (name === "./decision-cards") return { FactoryUrgentActions: "FactoryUrgentActions" };
+    if (name === "./delivery-view") return { FactoryDeliveryView: "FactoryDeliveryView" };
+    if (name === "./format") return format;
+    if (name === "./model") return model;
+    if (name === "./overview-model") return overview;
+    if (name === "./preview-card") return { FactoryPreviewDecisionCard: "FactoryPreviewDecisionCard", FactoryPreviewInlineStrip: () => null };
+    if (name === "./preview-model") return previewModel;
+    if (name === "./run-controls") return { CommandBar: "CommandBar", FactoryRunControls: "FactoryRunControls", isInterruptedUrgent: () => false, RunElapsed: "RunElapsed" };
+    if (name === "./stage-views") return { FactoryStageWorkspace: "FactoryStageWorkspace" };
+    if (name === "./ui") return sharedUi;
+    if (name === "../ui/primitives") return { SegmentedControl: "SegmentedControl" };
+    if (name === "@getpaseo/plugin/client") return { useSettings: () => ({ status: "ready", values: factory.FactorySettingsSchema.parse({}) }) };
+    if (name === "react") {
+      return {
+        useState(value: unknown) {
+          const i = wsCursor++;
+          if (!(i in wsState)) wsState[i] = typeof value === "function" ? (value as () => unknown)() : value;
+          return [wsState[i], (next: unknown) => {
+            wsState[i] = typeof next === "function" ? (next as (prev: unknown) => unknown)(wsState[i]) : next;
+          }];
+        },
+      };
+    }
+    if (name === "react-native") return { View: "View" };
+    if (name === "react/jsx-runtime") return { jsx: wsJsx, jsxs: wsJsx, Fragment: "Fragment" };
+    return {};
+  });
+
+  function renderAll(remountGate = false) {
+    wsCursor = 0;
+    gateSlot.props = null;
+    workspaceExports.FactoryRunWorkspace({
+      props: { theme: baseTheme, layout: { compact: false }, host: { id: "h1" }, navigation: {} },
+      run: gateRun,
+      snapshot: { runs: [gateRun], profiles: [], roleBindings: {}, appointments: [], unfinishedWorkers: [], storageWarning: null, updatedAt: "" },
+      readOnly: false,
+    });
+    if (remountGate) gateBucket.length = 0;
+    cleanupSwitch = undefined;
+    noteInput = undefined;
+    gateButtons.clear();
+    gateGhostButtons.clear();
+    confirmBarCount = 0;
+    const currentGateProps = ((): Record<string, unknown> | null => gateSlot.props)();
+    if (currentGateProps) {
+      gateHooks.reset();
+      decisionExports.FactoryGateCard({
+        theme: baseTheme,
+        layout: { compact: false },
+        run: gateRun,
+        readOnly: false,
+        overview: true,
+        workspaceArchived: false,
+        gateDraft: currentGateProps.gateDraft,
+        onChangeGateDraft: currentGateProps.onChangeGateDraft,
+        onClearGateDraft: currentGateProps.onClearGateDraft,
+      });
+    }
+  }
+
+  renderAll(true);
+  assert.equal(cleanupSwitch?.value, true);
+  cleanupSwitch!.onValueChange(false);
+  gateGhostButtons.get(model.FACTORY_COPY.note)!();
+  renderAll();
+  assert.equal(cleanupSwitch?.value, false);
+  noteInput!.onChangeText("保留工作树排查");
+  renderAll();
+  gateButtons.get(model.FACTORY_COPY.approveCloseUnverified)!();
+  renderAll();
+  assert.equal(confirmBarCount, 1);
+
+  tabChange!("preview");
+  renderAll(true);
+  assert.equal(gateSlot.props, null);
+
+  tabChange!("overview");
+  renderAll(true);
+  assert.equal(cleanupSwitch?.value, false, "cleanup toggle must survive tab round-trip");
+  assert.equal(noteInput?.value, "保留工作树排查", "note draft must survive tab round-trip");
+  assert.equal(confirmBarCount, 0, "tab remount must clear stale confirmation");
+
+  gateButtons.get(model.FACTORY_COPY.approveCloseUnverified)!();
+  renderAll();
+  assert.equal(confirmBarCount, 1);
+  gateRun.revision += 1;
+  renderAll();
+  assert.equal(confirmBarCount, 0, "revision bump must invalidate confirmation");
+  assert.equal(cleanupSwitch?.value, false, "revision bump keeps user draft on same gate");
+  assert.equal(noteInput?.value, "保留工作树排查");
 });

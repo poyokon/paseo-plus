@@ -200,27 +200,47 @@ function GateChoiceList({ theme, compact, choices, selectedId, disabled, onSelec
   );
 }
 
+export type GateDraft = {
+  note: string;
+  publicNote: string;
+  cleanup: boolean;
+  selectedChoiceId: string | null;
+};
+
 export function FactoryGateCard({
   theme, layout, run, readOnly, overview = false, workspaceArchived = false, onOpenPreviewTab,
+  gateDraft, onChangeGateDraft, onClearGateDraft,
 }: Surface & {
   run: FactoryRun;
   readOnly: boolean;
   overview?: boolean;
   workspaceArchived?: boolean;
   onOpenPreviewTab?: () => void;
+  gateDraft?: GateDraft;
+  onChangeGateDraft?(next: GateDraft): void;
+  onClearGateDraft?(): void;
 }) {
   const gate = run.pendingGate;
   const resolve = useRpc(factoryResolveGateRpc);
   const { pendingAction, submit } = useFactoryAction();
-  const [note, setNote] = useState("");
-  const [selectedChoiceId, setSelectedChoiceId] = useState<string | null>(null);
-  const [publicNote, setPublicNote] = useState("");
-  const [cleanup, setCleanup] = useState(run.cleanupWorktreeOnClose);
+  const [localDraft, setLocalDraft] = useState<GateDraft>(gateDraft ?? {
+    note: "",
+    publicNote: "",
+    cleanup: run.cleanupWorktreeOnClose,
+    selectedChoiceId: null,
+  });
+  const currentDraft = gateDraft ?? localDraft;
+  const { note, publicNote, cleanup, selectedChoiceId } = currentDraft;
   const [showDetails, setShowDetails] = useState(false);
-  const [showNote, setShowNote] = useState(false);
-  const [showPublicNote, setShowPublicNote] = useState(false);
+  const [showNote, setShowNote] = useState(Boolean(currentDraft.note.trim()));
+  const [showPublicNote, setShowPublicNote] = useState(Boolean(currentDraft.publicNote.trim()));
   const [showMore, setShowMore] = useState(false);
   const [confirmState, setConfirmState] = useState<{ key: string; action: FactoryResolveGateInput["action"] } | null>(null);
+  function patchDraft(patch: Partial<GateDraft>) {
+    const next = { ...currentDraft, ...patch };
+    setLocalDraft(next);
+    onChangeGateDraft?.(next);
+  }
   if (!gate) return null;
   const activeGate = gate;
   const disabled = Boolean(pendingAction || readOnly);
@@ -352,27 +372,31 @@ export function FactoryGateCard({
   function selectChoice(choice: GateChoice) {
     const preset = formatGateChoiceNote(choice);
     if (selectedChoiceId === choice.id && note.trim() === preset) {
-      setSelectedChoiceId(null);
-      setNote("");
+      patchDraft({ selectedChoiceId: null, note: "" });
       return;
     }
-    setSelectedChoiceId(choice.id);
-    setNote(preset);
+    patchDraft({ selectedChoiceId: choice.id, note: preset });
   }
 
   function updateNote(value: string) {
-    setNote(value);
+    let nextChoice = selectedChoiceId;
     if (selectedChoiceId) {
       const active = parsed.choices.find(item => item.id === selectedChoiceId);
-      if (!active || value.trim() !== formatGateChoiceNote(active)) setSelectedChoiceId(null);
+      if (!active || value.trim() !== formatGateChoiceNote(active)) nextChoice = null;
     }
+    patchDraft({ note: value, selectedChoiceId: nextChoice });
   }
 
   function submitGate(action: FactoryResolveGateInput["action"], success: string, overrideNote?: string) {
     const finalNote = overrideNote !== undefined ? overrideNote : note;
-    void submit(action, success, () => resolve({
-      ...gateDecision(run.id, activeGate, action, finalNote, publicNote, cleanup), expectedRevision: run.revision,
-    }));
+    void submit(
+      action,
+      success,
+      () => resolve({
+        ...gateDecision(run.id, activeGate, action, finalNote, publicNote, cleanup), expectedRevision: run.revision,
+      }),
+      action === "recheck_delivery" ? undefined : () => onClearGateDraft?.(),
+    );
   }
 
   function applyAdvisory(action: FactoryAdvisoryAction, suggestedNote?: string | null) {
@@ -382,8 +406,7 @@ export function FactoryGateCard({
     if (!matched) return;
     const nextNote = suggestedNote?.trim() ? suggestedNote.trim() : note;
     if (suggestedNote?.trim()) {
-      setNote(nextNote);
-      setSelectedChoiceId(null);
+      patchDraft({ note: nextNote, selectedChoiceId: null });
     }
     if (matched.confirm) {
       if (action === "cancel" && hasSecondaryCancel) setShowMore(true);
@@ -394,8 +417,7 @@ export function FactoryGateCard({
   }
 
   function fillAdvisoryNote(text: string) {
-    setNote(text);
-    setSelectedChoiceId(null);
+    patchDraft({ note: text, selectedChoiceId: null });
     setShowNote(true);
   }
 
@@ -454,7 +476,7 @@ export function FactoryGateCard({
           label="合并后清理工作树与分支"
           value={cleanup}
           disabled={disabled}
-          onValueChange={setCleanup}
+          onValueChange={value => patchDraft({ cleanup: value })}
         />
       )}
       <FactoryPreviewInlineStrip
@@ -570,7 +592,7 @@ export function FactoryGateCard({
           <TextInput
             accessibilityLabel="公开追加到 Issue 正文"
             value={publicNote}
-            onChangeText={setPublicNote}
+            onChangeText={value => patchDraft({ publicNote: value })}
             multiline
             editable={!disabled}
             style={[inputStyle(theme), { minHeight: 58, textAlignVertical: "top" }]}
@@ -595,6 +617,7 @@ export function FactoryGateCard({
 
 export function FactoryUrgentActions({
   props, run, readOnly, overview = false, workspaceArchived = false, onOpenPreviewTab,
+  gateDraft, onChangeGateDraft, onClearGateDraft,
 }: {
   props: PluginSurfaceProps;
   run: FactoryRun;
@@ -602,6 +625,9 @@ export function FactoryUrgentActions({
   overview?: boolean;
   workspaceArchived?: boolean;
   onOpenPreviewTab?: () => void;
+  gateDraft?: GateDraft;
+  onChangeGateDraft?(next: GateDraft): void;
+  onClearGateDraft?(): void;
 }) {
   const { theme, layout, navigation } = props;
   const interrupted = isInterruptedUrgent(run);
@@ -642,6 +668,9 @@ export function FactoryUrgentActions({
             overview={overview}
             workspaceArchived={workspaceArchived}
             onOpenPreviewTab={onOpenPreviewTab}
+            gateDraft={gateDraft}
+            onChangeGateDraft={onChangeGateDraft}
+            onClearGateDraft={onClearGateDraft}
           />
         </FactoryErrorBoundary>
       )}
