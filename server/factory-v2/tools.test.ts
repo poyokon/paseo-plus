@@ -137,8 +137,24 @@ function makeRecordingHandlers() {
   };
 }
 
+function assertNoArraySchemaTypes(node: unknown, path = "$"): void {
+  if (!node || typeof node !== "object") {
+    return;
+  }
+  if (Array.isArray(node)) {
+    node.forEach((item, index) => assertNoArraySchemaTypes(item, `${path}[${index}]`));
+    return;
+  }
+  for (const [key, value] of Object.entries(node as Record<string, unknown>)) {
+    if (key === "type") {
+      assert.equal(typeof value, "string", `${path}.type must be a string, not union array`);
+    }
+    assertNoArraySchemaTypes(value, `${path}.${key}`);
+  }
+}
+
 describe("createFactoryV2Tools definitions & JSON schema export", () => {
-  test("creates 4 valid agent tools with slot mappings and JSON Schema compatibility", () => {
+  test("creates 4 valid agent tools with slot mappings and cross-provider MCP JSON Schema compatibility", () => {
     const { handlers } = makeRecordingHandlers();
     const tools = createFactoryV2Tools(handlers);
 
@@ -168,7 +184,17 @@ describe("createFactoryV2Tools definitions & JSON schema export", () => {
       const jsonSchema = z.toJSONSchema(tool.input);
       assert.equal(jsonSchema.type, "object");
       assert.ok(jsonSchema.properties);
+      assertNoArraySchemaTypes(jsonSchema, tool.name);
     }
+
+    const planSchema = z.toJSONSchema(tools.submitPlan.input);
+    assert.deepEqual(planSchema.required, ["summary", "steps", "acceptance"]);
+    const buildSchema = z.toJSONSchema(tools.submitBuild.input);
+    assert.deepEqual(buildSchema.required, ["summary"]);
+    const reviewSchema = z.toJSONSchema(tools.submitReview.input);
+    assert.deepEqual(reviewSchema.required, ["verdict", "summary"]);
+    const checksSchema = z.toJSONSchema(tools.runChecks.input);
+    assert.equal(checksSchema.required, undefined);
   });
 });
 
@@ -245,6 +271,27 @@ describe("factory_submit_plan", () => {
       }).success,
       false,
     );
+  });
+
+  test("accepts minimal plan omitting optional arrays and defaults them to []", async () => {
+    const { handlers, planCalls } = makeRecordingHandlers();
+    const { submitPlan } = createFactoryV2Tools(handlers);
+
+    const parsed = submitPlan.input.parse({
+      summary: "Minimal plan",
+      steps: ["Do work"],
+      acceptance: ["Tests pass"],
+    });
+    const result = await submitPlan.execute(parsed, makeToolContext("planner-min"));
+    assert.equal(result.isError, undefined);
+    assert.deepEqual(planCalls[0]?.input, {
+      summary: "Minimal plan",
+      steps: ["Do work"],
+      acceptance: ["Tests pass"],
+      commands: [],
+      affectedAreas: [],
+      questions: [],
+    });
   });
 
   test("returns error without calling handler when whitespace-only plan fields are submitted", async () => {
@@ -407,9 +454,6 @@ describe("factory_submit_review verdict/blocker invariant enforcement", () => {
       verdict: "rework",
       summary: "Found a race condition",
       blockers: ["P1: missing lock on state write"],
-      advisories: [],
-      unverified: [],
-      commitSha: null,
     });
     const r2 = await submitReview.execute(reworkInput, makeToolContext("reviewer-2"));
     assert.equal(r2.isError, undefined);

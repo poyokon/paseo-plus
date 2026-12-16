@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import type { PluginNotifications } from "@getpaseo/plugin/server";
+import type { PluginNotificationSendInput, PluginNotifications } from "@getpaseo/plugin/server";
 import {
   DEFAULT_FACTORY_V2_SETTINGS,
   FACTORY_V2_RUN_LABEL,
@@ -79,6 +79,8 @@ import {
 } from "./workspace-prep";
 
 type AgentHandle = ReturnType<PaseoApi["agents"]["ref"]>;
+type AgentSnapshot = NonNullable<Awaited<ReturnType<AgentHandle["refresh"]>>>["agent"];
+type TurnOutcome = { status: "idle" | "error"; error: string | null };
 
 type WorktreeMeta = {
   projectCwd: string;
@@ -113,6 +115,16 @@ export type FactoryV2RunnerOptions = {
 };
 
 const DEFAULT_TURN_TIMEOUT_MS = 15 * 60_000;
+
+function isAgentBusy(agent: AgentSnapshot): boolean {
+  return Boolean(
+    agent.status === "initializing" ||
+      agent.status === "running" ||
+      agent.activeTurn ||
+      agent.pendingPermissions?.length ||
+      (agent.backgroundWork?.runningCount ?? agent.backgroundWork?.count),
+  );
+}
 
 function formatError(error: unknown): string {
   if (error instanceof Error && error.message.trim().length > 0) {
@@ -404,6 +416,112 @@ export class FactoryV2Runner {
     }
   }
 
+  private async waitForPermissionCleared(
+    agent: AgentHandle,
+    permissionId: string,
+    signal: AbortSignal,
+    isCurrent: () => boolean,
+  ): Promise<void> {
+    let wake: (() => void) | null = null;
+    const trigger = () => {
+      const resolve = wake;
+      wake = null;
+      resolve?.();
+    };
+    const onAbort = () => trigger();
+    signal.addEventListener("abort", onAbort, { once: true });
+    const unsubscribe =
+      typeof agent.subscribe === "function"
+        ? agent.subscribe((update) => {
+            if (
+              update.kind !== "upsert" ||
+              !update.agent.pendingPermissions?.some((item) => item.id === permissionId)
+            ) {
+              trigger();
+            }
+          })
+        : () => {};
+    try {
+      while (isCurrent() && !signal.aborted) {
+        const snap = await agent.refresh().catch(() => null);
+        if (!isCurrent() || signal.aborted) return;
+        if (!snap || snap.agent.archivedAt || snap.agent.status === "closed") return;
+        if (!snap.agent.pendingPermissions?.some((item) => item.id === permissionId)) return;
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(() => {
+            wake = null;
+            resolve();
+          }, 1_000);
+          wake = () => {
+            clearTimeout(timer);
+            resolve();
+          };
+        });
+      }
+    } finally {
+      signal.removeEventListener("abort", onAbort);
+      unsubscribe();
+    }
+  }
+
+  private async awaitAgentTurn(
+    run: FactoryRunV2,
+    slot: FactoryV2Slot,
+    agent: AgentHandle,
+    signal: AbortSignal,
+    isCurrent: () => boolean,
+  ): Promise<TurnOutcome | null> {
+    let waitResult = await this.raceWaitForFinish(agent, signal);
+    while (waitResult && (waitResult.status === "permission" || waitResult.status === "timeout") && isCurrent()) {
+      const snap = await agent.refresh().catch(() => null);
+      if (!isCurrent() || signal.aborted) return null;
+      if (waitResult.status === "timeout") {
+        const refreshed = snap?.agent;
+        if (!refreshed || refreshed.archivedAt || refreshed.status === "closed") {
+          return { status: "error", error: "岗位会话已关闭或归档，本轮未产出回复" };
+        }
+        if (refreshed.lastError) {
+          return { status: "error", error: refreshed.lastError };
+        }
+        if (refreshed.pendingPermissions?.length) {
+          waitResult = { ...waitResult, status: "permission", error: null };
+          continue;
+        }
+        if (isAgentBusy(refreshed)) {
+          waitResult = await this.raceWaitForFinish(agent, signal);
+          continue;
+        }
+        if (refreshed.status === "idle") {
+          return { status: "idle", error: null };
+        }
+        return { status: "error", error: `岗位会话状态异常（${refreshed.status}）` };
+      }
+
+      const pending = snap?.agent.pendingPermissions?.[0];
+      if (!pending) {
+        waitResult = await this.raceWaitForFinish(agent, signal);
+        continue;
+      }
+      void this.notify({
+        title: "软件工厂｜等待会话权限",
+        body: `「${run.title}」的${FACTORY_V2_SLOT_LABELS[slot]}岗位正在等待权限确认：${pending.title ?? pending.name}`,
+        key: `factory-v2-perm:${run.id}:${pending.id}`,
+        open: { type: "agent", agentId: agent.id },
+      });
+      await this.waitForPermissionCleared(agent, pending.id, signal, isCurrent);
+      if (!isCurrent() || signal.aborted) return null;
+      waitResult = await this.raceWaitForFinish(agent, signal);
+    }
+    if (!waitResult || !isCurrent()) return null;
+    if (waitResult.status === "idle" && !waitResult.error) {
+      return { status: "idle", error: null };
+    }
+    return {
+      status: "error",
+      error: waitResult.error || `岗位会话异常结束（${waitResult.status}）`,
+    };
+  }
+
   private requireRun(runId: string): FactoryRunV2 {
     const run = this.runs.get(runId);
     if (!run) {
@@ -419,9 +537,9 @@ export class FactoryV2Runner {
     return structuredClone(next);
   }
 
-  private async notify(title: string, body: string): Promise<void> {
+  private async notify(input: PluginNotificationSendInput): Promise<void> {
     if (!this.notifications) return;
-    await this.notifications.send({ title, body }).catch(() => {});
+    await this.notifications.send(input).catch(() => {});
   }
 
   private async buildSnapshot(filter: FactoryV2SnapshotInput, paseo?: PaseoApi | null): Promise<FactoryV2Snapshot> {
@@ -847,7 +965,12 @@ export class FactoryV2Runner {
       return this.commitRun(next);
     });
     if (saved.status === "needs_input") {
-      void this.notify("软件工厂｜方案待确认", `「${saved.title}」已生成实现方案，等待你确认后开始开发。`);
+      void this.notify({
+        title: "软件工厂｜方案待确认",
+        body: `「${saved.title}」已生成实现方案，等待你确认后开始开发。`,
+        key: `factory-v2-plan:${saved.id}:${saved.revision}`,
+        open: { type: "workspace", workspaceId: saved.workspaceId },
+      });
     } else if (saved.status === "running" && this.lastPaseo && !this.activeLoops.has(saved.id)) {
       this.scheduleDrive(saved.id, this.lastPaseo);
     }
@@ -934,7 +1057,12 @@ export class FactoryV2Runner {
       return this.commitRun(next);
     });
     if (saved.phase === "review" && saved.status === "ready") {
-      void this.notify("软件工厂｜等待验收交付", `「${saved.title}」已完成开发与独立复核，请验收交付。`);
+      void this.notify({
+        title: "软件工厂｜等待验收交付",
+        body: `「${saved.title}」已完成开发与独立复核，请验收交付。`,
+        key: `factory-v2-review:${saved.id}:${saved.revision}`,
+        open: { type: "workspace", workspaceId: saved.workspaceId },
+      });
     } else if (saved.status === "running" && this.lastPaseo && !this.activeLoops.has(saved.id)) {
       this.scheduleDrive(saved.id, this.lastPaseo);
     }
@@ -993,20 +1121,6 @@ export class FactoryV2Runner {
     prompt: string,
     paseo: PaseoApi,
   ): Promise<AgentHandle> {
-    const existingId = run.slotAgentIds?.[slot];
-    if (existingId) {
-      const existing = paseo.agents.ref(existingId);
-      const snapshot = await existing.refresh().catch(() => null);
-      if (snapshot && !snapshot.agent.archivedAt && !snapshot.agent.lastError) {
-        this.agentBindings.set(existingId, { runId: run.id, slot });
-        await existing.send(prompt, {
-          activeTurnBehavior: "queue",
-          messageId: randomUUID(),
-        });
-        return existing;
-      }
-    }
-
     const settings = await this.readSettings();
     const rawProfiles = await readV2Profiles(paseo);
     const profileInfos = rawProfiles.map(toV2ProfileInfo);
@@ -1014,6 +1128,31 @@ export class FactoryV2Runner {
     const profile = resolveSlotProfile(rawProfiles, slotBindings, slot);
     if (!profile) {
       throw new Error(`未找到「${FACTORY_V2_SLOT_LABELS[slot]}」对应的可用模型预设，请在软件工厂设置中配置`);
+    }
+
+    const existingId = run.slotAgentIds?.[slot];
+    if (existingId) {
+      const existing = paseo.agents.ref(existingId);
+      const snapshot = await existing.refresh().catch(() => null);
+      const agent = snapshot?.agent;
+      const matchesProfile =
+        (!agent?.provider || agent.provider === profile.provider) &&
+        (!agent?.model || agent.model === profile.model);
+      if (
+        agent &&
+        !agent.archivedAt &&
+        !agent.lastError &&
+        agent.status !== "closed" &&
+        agent.status !== "error" &&
+        matchesProfile
+      ) {
+        this.agentBindings.set(existingId, { runId: run.id, slot });
+        await existing.send(prompt, {
+          activeTurnBehavior: "queue",
+          messageId: randomUUID(),
+        });
+        return existing;
+      }
     }
 
     const agentId = randomUUID();
@@ -1108,7 +1247,7 @@ export class FactoryV2Runner {
           });
         }
 
-        let waitResult = await this.raceWaitForFinish(agent, turnAbort.signal);
+        let waitResult = await this.awaitAgentTurn(current, slot, agent, turnAbort.signal, isCurrent);
         await (this.runQueues.get(runId) ?? Promise.resolve()).catch(() => {});
         if (!isCurrent() || waitResult === null) return;
 
@@ -1119,7 +1258,7 @@ export class FactoryV2Runner {
               activeTurnBehavior: "queue",
               messageId: randomUUID(),
             });
-            waitResult = await this.raceWaitForFinish(agent, turnAbort.signal);
+            waitResult = await this.awaitAgentTurn(latestBeforeReminder, slot, agent, turnAbort.signal, isCurrent);
             await (this.runQueues.get(runId) ?? Promise.resolve()).catch(() => {});
             if (!isCurrent() || waitResult === null) return;
           }

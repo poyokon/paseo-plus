@@ -10,7 +10,6 @@ import { z } from "zod";
 import {
   FACTORY_V2_RUN_LABEL,
   FACTORY_V2_SLOT_LABEL,
-  FactoryV2PlanSchema,
   FactoryV2ReviewVerdictSchema,
   FactoryV2SlotSchema,
   type FactoryV2CheckRun,
@@ -58,7 +57,20 @@ Put P0/P1 defects in blockers, P2 non-blocking suggestions in advisories, and un
 Finish by calling ${FACTORY_V2_TOOL_NAMES.submitReview}. If verdict is "rework", blockers must be non-empty; if verdict is "approved", blockers must be empty.`,
 };
 
-export const FactoryV2SubmitPlanInputSchema = FactoryV2PlanSchema;
+const FactoryV2ToolQuestionSchema = z.object({
+  id: z.string().min(1),
+  prompt: z.string().min(1),
+  options: z.array(z.string().min(1)).optional(),
+});
+
+export const FactoryV2SubmitPlanInputSchema = z.object({
+  summary: z.string().min(1),
+  steps: z.array(z.string().min(1)).min(1).max(8),
+  acceptance: z.array(z.string().min(1)).min(1).max(8),
+  commands: z.array(z.string().min(1)).max(6).optional(),
+  affectedAreas: z.array(z.string().min(1)).max(12).optional(),
+  questions: z.array(FactoryV2ToolQuestionSchema).max(3).optional(),
+});
 export type FactoryV2SubmitPlanInput = FactoryV2Plan;
 
 export const FactoryV2RunChecksInputSchema = z.object({
@@ -69,8 +81,8 @@ export type FactoryV2RunChecksInput = z.output<typeof FactoryV2RunChecksInputSch
 
 export const FactoryV2SubmitBuildInputSchema = z.object({
   summary: z.string().trim().min(1),
-  changedFiles: z.array(z.string()).default([]),
-  commitSha: z.string().nullable().optional(),
+  changedFiles: z.array(z.string()).optional(),
+  commitSha: z.string().optional(),
 });
 export type FactoryV2SubmitBuildInput = {
   summary: string;
@@ -81,10 +93,10 @@ export type FactoryV2SubmitBuildInput = {
 export const FactoryV2SubmitReviewInputSchema = z.object({
   verdict: FactoryV2ReviewVerdictSchema,
   summary: z.string().trim().min(1),
-  blockers: z.array(z.string()).default([]),
-  advisories: z.array(z.string()).default([]),
-  unverified: z.array(z.string()).default([]),
-  commitSha: z.string().nullable().optional(),
+  blockers: z.array(z.string()).optional(),
+  advisories: z.array(z.string()).optional(),
+  unverified: z.array(z.string()).optional(),
+  commitSha: z.string().optional(),
 });
 export type FactoryV2SubmitReviewInput = {
   verdict: FactoryV2ReviewVerdict;
@@ -179,7 +191,7 @@ function formatAck(ack: FactoryV2ToolAck, defaultMessage: string): AgentToolResu
   }
   const payload = { ok: ack.ok ?? true, message: ack.message ?? defaultMessage, ...ack };
   return {
-    isError: payload.ok === false ? true : undefined,
+    ...(payload.ok === false ? { isError: true } : {}),
     text: JSON.stringify(payload),
     structuredContent: payload,
   };
@@ -213,13 +225,13 @@ export function createFactoryV2Tools(handlers: FactoryV2ToolHandlers): FactoryV2
         summary: input.summary.trim(),
         steps: cleanStringList(input.steps),
         acceptance: cleanStringList(input.acceptance),
-        commands: cleanStringList(input.commands),
-        affectedAreas: cleanStringList(input.affectedAreas),
-        questions: input.questions
+        commands: cleanStringList(input.commands ?? []),
+        affectedAreas: cleanStringList(input.affectedAreas ?? []),
+        questions: (input.questions ?? [])
           .map((question) => ({
             id: question.id.trim(),
             prompt: question.prompt.trim(),
-            options: cleanStringList(question.options),
+            options: cleanStringList(question.options ?? []),
           }))
           .filter((question) => question.id.length > 0 && question.prompt.length > 0),
       };
@@ -284,7 +296,7 @@ export function createFactoryV2Tools(handlers: FactoryV2ToolHandlers): FactoryV2
     execute: async (input, context) => {
       const normalized: FactoryV2SubmitBuildInput = {
         summary: input.summary.trim(),
-        changedFiles: cleanStringList(input.changedFiles),
+        changedFiles: cleanStringList(input.changedFiles ?? []),
         commitSha: cleanOptionalSha(input.commitSha),
       };
       if (!normalized.summary) {
@@ -308,9 +320,9 @@ export function createFactoryV2Tools(handlers: FactoryV2ToolHandlers): FactoryV2
       const normalized: FactoryV2SubmitReviewInput = {
         verdict: input.verdict,
         summary: input.summary.trim(),
-        blockers: cleanStringList(input.blockers),
-        advisories: cleanStringList(input.advisories),
-        unverified: cleanStringList(input.unverified),
+        blockers: cleanStringList(input.blockers ?? []),
+        advisories: cleanStringList(input.advisories ?? []),
+        unverified: cleanStringList(input.unverified ?? []),
         commitSha: cleanOptionalSha(input.commitSha),
       };
       if (!normalized.summary) {

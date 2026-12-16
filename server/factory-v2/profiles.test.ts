@@ -237,8 +237,8 @@ describe("resolveSlotBindings & dual-model cross-review", () => {
   });
 });
 
-describe("buildSlotAgentConfig plan_mode: false enforcement", () => {
-  test("always forces options.plan_mode = false even when profile.options has plan_mode: true", () => {
+describe("buildSlotAgentConfig provider-safe options & modeId handling", () => {
+  test("forces options.plan_mode = false for codex when plan_mode is present and overrides modeId='plan' to 'auto'", () => {
     const originalOptions = { plan_mode: true, fast: true };
     const profile = makeProfile({
       id: "arch",
@@ -254,7 +254,7 @@ describe("buildSlotAgentConfig plan_mode: false enforcement", () => {
     const config = buildSlotAgentConfig(profile, "planner");
     assert.deepEqual(config, {
       provider: "codex/gpt-5.4",
-      modeId: "plan",
+      modeId: "auto",
       thinkingOptionId: "high",
       options: { fast: true, plan_mode: false },
       systemPrompt: "Think carefully.",
@@ -262,7 +262,7 @@ describe("buildSlotAgentConfig plan_mode: false enforcement", () => {
     assert.equal(originalOptions.plan_mode, true);
   });
 
-  test("forces options.plan_mode = false when falling back to legacy profile.featureValues", () => {
+  test("forces options.plan_mode = false for codex when falling back to legacy profile.featureValues", () => {
     const profile = makeProfile({
       id: "planner-legacy",
       name: "Planner",
@@ -281,23 +281,98 @@ describe("buildSlotAgentConfig plan_mode: false enforcement", () => {
     });
   });
 
-  test("injects options: { plan_mode: false } even when neither options nor featureValues is present", () => {
-    const profile = makeProfile({
-      id: "minimal",
-      name: "Reviewer",
-      provider: "claude",
-      model: "claude-sonnet-4-6",
+  test("omits options for codex when no options are configured and does not inject absent plan_mode", () => {
+    const bareCodex = makeProfile({
+      id: "codex-bare",
+      name: "Codex Dev",
+      provider: "codex",
+      model: "gpt-5.4",
       options: undefined,
       featureValues: undefined,
       modeId: undefined,
       thinkingOptionId: undefined,
     });
+    const bareConfig = buildSlotAgentConfig(bareCodex, "builder");
+    assert.deepEqual(bareConfig, { provider: "codex/gpt-5.4" });
+    assert.equal("options" in bareConfig, false);
 
-    const config = buildSlotAgentConfig(profile, "reviewer");
-    assert.deepEqual(config, {
-      provider: "claude/claude-sonnet-4-6",
-      options: { plan_mode: false },
+    const fastOnlyCodex = makeProfile({
+      id: "codex-fast",
+      name: "Codex Fast",
+      provider: "codex",
+      model: "gpt-5.4",
+      options: { fast: true },
+      modeId: undefined,
+      thinkingOptionId: undefined,
     });
+    assert.deepEqual(buildSlotAgentConfig(fastOnlyCodex, "builder"), {
+      provider: "codex/gpt-5.4",
+      options: { fast: true },
+    });
+  });
+
+  test("never injects plan_mode for antigravity, claude, or pi, strips stray plan_mode, and maps modeId='plan' to 'auto'", () => {
+    const antigravity = makeProfile({
+      id: "ag-planner",
+      name: "主管",
+      provider: "antigravity",
+      model: "gemini-4-neon",
+      modeId: "plan",
+      options: undefined,
+      featureValues: undefined,
+      thinkingOptionId: undefined,
+    });
+    const agConfig = buildSlotAgentConfig(antigravity, "planner");
+    assert.deepEqual(agConfig, {
+      provider: "antigravity/gemini-4-neon",
+      modeId: "auto",
+    });
+    assert.equal("options" in agConfig, false);
+
+    const antigravityWithStrayPlanMode = makeProfile({
+      id: "ag-stray",
+      name: "Antigravity Stray",
+      provider: "antigravity",
+      model: "gemini-4-neon",
+      modeId: "Plan",
+      options: { plan_mode: true },
+      thinkingOptionId: undefined,
+    });
+    const agStrayConfig = buildSlotAgentConfig(antigravityWithStrayPlanMode, "planner");
+    assert.deepEqual(agStrayConfig, {
+      provider: "antigravity/gemini-4-neon",
+      modeId: "auto",
+    });
+    assert.equal("options" in agStrayConfig, false);
+
+    const claude = makeProfile({
+      id: "claude-rev",
+      name: "Reviewer",
+      provider: "claude",
+      model: "claude-sonnet-4-6",
+      options: { plan_mode: true, verbose: "summary" },
+      featureValues: undefined,
+      modeId: "default",
+      thinkingOptionId: undefined,
+    });
+    assert.deepEqual(buildSlotAgentConfig(claude, "reviewer"), {
+      provider: "claude/claude-sonnet-4-6",
+      modeId: "default",
+      options: { verbose: "summary" },
+    });
+
+    const pi = makeProfile({
+      id: "pi-dev",
+      name: "Pi Dev",
+      provider: "pi",
+      model: "pi-1",
+      options: {},
+      modeId: undefined,
+      thinkingOptionId: undefined,
+    });
+    const piConfig = buildSlotAgentConfig(pi, "builder");
+    assert.deepEqual(piConfig, { provider: "pi/pi-1" });
+    assert.equal("options" in piConfig, false);
   });
 
   test("throws a clear error when profile model is missing or blank", () => {

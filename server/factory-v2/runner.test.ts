@@ -127,6 +127,8 @@ function createFakePaseo(
   type FakeAgentState = {
     id: string;
     slot: FactoryV2Slot;
+    provider: string;
+    model: string;
     turnCount: number;
     pendingTurn: Promise<TurnOutcome>;
     archivedAt: string | null;
@@ -160,9 +162,13 @@ function createFakePaseo(
       refresh: async () => ({
         agent: {
           id: state.id,
+          provider: state.provider,
+          model: state.model,
+          status: "idle",
           archivedAt: state.archivedAt,
           lastError: state.lastError,
         },
+        pendingPermissions: [],
       }),
       send: async (prompt: string) => {
         startTurn(state, prompt, true);
@@ -211,9 +217,12 @@ function createFakePaseo(
             prompt: string;
           }) => {
             const slot = options.labels[FACTORY_V2_SLOT_LABEL] as FactoryV2Slot;
+            const [provider, ...modelParts] = options.config.provider.split("/");
             const state: FakeAgentState = {
               id: options.agentId,
               slot,
+              provider: provider ?? "",
+              model: modelParts.join("/"),
               turnCount: 0,
               pendingTurn: Promise.resolve({ status: "idle" }),
               archivedAt: null,
@@ -452,7 +461,11 @@ test("end-to-end structured tool flow with double confirmation, plan_mode=false,
   assert.equal(createdAgents.length, 3);
   for (const agent of createdAgents) {
     assert.equal(agent.labels[FACTORY_V2_RUN_LABEL], started.id);
-    assert.equal(agent.config.options?.plan_mode, false, `plan_mode must be forced false for ${agent.slot}`);
+    if (agent.config.provider.startsWith("codex/")) {
+      assert.equal(agent.config.options?.plan_mode, false, `plan_mode must be forced false for codex ${agent.slot}`);
+    } else {
+      assert.equal(agent.config.options, undefined, `non-codex ${agent.slot} must omit unsupported plan_mode option`);
+    }
   }
   const builderAgent = createdAgents.find((a) => a.slot === "builder");
   const reviewerAgent = createdAgents.find((a) => a.slot === "reviewer");
@@ -1135,4 +1148,191 @@ test("revisePlan loops back to planner with user feedback and real createFactory
   assert.equal(revised.plan?.summary, "Revised streaming plan");
   assert.equal(createdAgents.filter((a) => a.slot === "planner").length, 1, "planner session should be reused");
   assert.match(sentPrompts[1]!.prompt, /Please stream rows instead of buffering/);
+});
+
+test("status=permission from waitForFinish waits cleanly without failing, and retry after Stage 1 failure reuses existing worktree", async (t) => {
+  const dir = await makeTempDir(t);
+  const store = new FactoryV2Store(join(dir, "v2.json"), join(dir, "v1.json"));
+  const hostChecks = createFakeHostChecks();
+
+  let prepareCalls = 0;
+  let createCalls = 0;
+  let waitCalls = 0;
+  let runner!: InstanceType<typeof FactoryV2Runner>;
+
+  const fakePaseo = {
+    config: {
+      get: async () => ({
+        config: {
+          agentProfiles: [
+            {
+              id: "prof-antigravity",
+              name: "主管规划",
+              provider: "antigravity",
+              model: "gemini-4-neon",
+              modeId: "plan",
+            },
+            {
+              id: "prof-codex",
+              name: "主程开发",
+              provider: "codex",
+              model: "gpt-5-codex",
+              options: { plan_mode: true },
+            },
+          ],
+        },
+      }),
+    },
+    agents: {
+      ref: () => ({
+        id: "ag-perm",
+        refresh: async () => ({
+          agent: { id: "ag-perm", provider: "antigravity", model: "gemini-4-neon", status: "idle", archivedAt: null, lastError: null },
+          pendingPermissions: [],
+        }),
+        send: async () => {},
+        waitForFinish: async () => ({ status: "idle" }),
+        reload: async () => null,
+      }),
+    },
+    workspaces: {
+      ref: () => ({
+        agents: {
+          create: async (options: { agentId: string; config: { modeId?: string; options?: Record<string, unknown> } }) => {
+            createCalls += 1;
+            assert.equal(options.config.modeId, "auto", "plan modeId must be overridden to auto");
+            assert.equal(options.config.options, undefined, "antigravity must never receive bool plan_mode option");
+            if (createCalls === 1) {
+              throw new Error("transient startup failure");
+            }
+            return {
+              id: options.agentId,
+              refresh: async () => ({
+                agent: { id: options.agentId, provider: "antigravity", model: "gemini-4-neon", status: "idle", archivedAt: null, lastError: null },
+                pendingPermissions: [],
+              }),
+              send: async () => {},
+              waitForFinish: async () => {
+                waitCalls += 1;
+                if (waitCalls === 1) {
+                  return { status: "permission" };
+                }
+                await runner.getToolHandlers().onSubmitPlan(options.agentId, {
+                  summary: "Recovered after permission and retry",
+                  steps: ["Step 1"],
+                  acceptance: ["Pass"],
+                  commands: ["npm test"],
+                  affectedAreas: [],
+                  questions: [],
+                });
+                return { status: "idle" };
+              },
+              reload: async () => null,
+            };
+          },
+        },
+      }),
+    },
+  } as unknown as PaseoApi;
+
+  const basePrepare = makeFakePrepareWorktree(dir);
+  runner = new FactoryV2Runner({
+    settings: async () => DEFAULT_FACTORY_V2_SETTINGS,
+    store,
+    hostChecks: hostChecks.manager,
+    prepareWorktree: async (input) => {
+      prepareCalls += 1;
+      return basePrepare(input);
+    },
+    now: makeClock(),
+  });
+  t.after(async () => {
+    await runner.close();
+  });
+
+  const started = await runner.startRun(
+    { projectId: "proj-1", requirement: "Handle permission and retry cleanly" },
+    fakePaseo,
+  );
+  await runner.waitForIdle(started.id);
+
+  const failedRun = await runner.getRun(started.id);
+  assert.ok(failedRun);
+  assert.equal(failedRun.status, "failed");
+  assert.equal(failedRun.activeAgentId, null);
+  assert.equal(prepareCalls, 1);
+
+  await runner.controlRun(
+    { runId: started.id, expectedRevision: failedRun.revision, action: "retry" },
+    fakePaseo,
+  );
+  await runner.waitForIdle(started.id);
+
+  const recovered = await runner.getRun(started.id);
+  assert.ok(recovered);
+  assert.equal(recovered.status, "needs_input");
+  assert.equal(recovered.plan?.summary, "Recovered after permission and retry");
+  assert.equal(prepareCalls, 1, "retry must reuse existing worktree without recreating it");
+  assert.equal(waitCalls, 2, "must loop back to waitForFinish after permission clears");
+});
+
+test("switching slot profile in settings spawns a fresh agent session on next dispatch instead of reusing old model", async (t) => {
+  const dir = await makeTempDir(t);
+  const store = new FactoryV2Store(join(dir, "v2.json"), join(dir, "v1.json"));
+  const hostChecks = createFakeHostChecks();
+
+  let runner!: InstanceType<typeof FactoryV2Runner>;
+  let planCall = 0;
+
+  const { paseo, createdAgents } = createFakePaseo(
+    () => runner.getToolHandlers(),
+    async ({ agentId, slot, handlers }) => {
+      if (slot !== "planner") return;
+      planCall += 1;
+      await handlers.onSubmitPlan(agentId, {
+        summary: `Plan v${planCall}`,
+        steps: ["Step 1"],
+        acceptance: ["Pass"],
+        commands: ["npm test"],
+        affectedAreas: [],
+        questions: [],
+      });
+    },
+  );
+
+  runner = new FactoryV2Runner({
+    settings: async () => DEFAULT_FACTORY_V2_SETTINGS,
+    store,
+    hostChecks: hostChecks.manager,
+    prepareWorktree: makeFakePrepareWorktree(dir),
+    now: makeClock(),
+  });
+  t.after(async () => {
+    await runner.close();
+  });
+
+  const started = await runner.startRun(
+    { projectId: "proj-1", requirement: "Model switch test" },
+    paseo,
+  );
+  await runner.waitForIdle(started.id);
+
+  const afterFirst = await runner.getRun(started.id);
+  assert.ok(afterFirst);
+  assert.equal(createdAgents.length, 1);
+  assert.equal(createdAgents[0]?.config.provider, "codex/gpt-5-codex");
+
+  runner.updateSettings({
+    ...DEFAULT_FACTORY_V2_SETTINGS,
+    slotProfileIds: { planner: "prof-reviewer" },
+  });
+
+  await runner.revisePlan(
+    { runId: started.id, expectedRevision: afterFirst.revision, feedback: "Re-plan with Claude" },
+    paseo,
+  );
+  await runner.waitForIdle(started.id);
+
+  assert.equal(createdAgents.length, 2, "must spawn fresh session when slot profile changes");
+  assert.equal(createdAgents[1]?.config.provider, "claude/claude-opus-4");
 });

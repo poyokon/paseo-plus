@@ -144,17 +144,42 @@ export function isDualModelCrossReview(
   return isDifferentModel(builder, reviewer);
 }
 
+function buildSlotOptions(profile: PaseoAgentProfile): Record<string, unknown> | undefined {
+  const rawOptions = profile.options ?? profile.featureValues;
+  if (!rawOptions) {
+    return undefined;
+  }
+  const nextOptions: Record<string, unknown> = { ...rawOptions };
+  if (profile.provider === "codex") {
+    if (Object.hasOwn(nextOptions, "plan_mode")) {
+      nextOptions.plan_mode = false;
+    }
+  } else {
+    delete nextOptions.plan_mode;
+  }
+  return Object.keys(nextOptions).length > 0 ? nextOptions : undefined;
+}
+
+function resolveSlotModeId(modeId: string | undefined): string | undefined {
+  const trimmed = modeId?.trim();
+  if (!trimmed) {
+    return undefined;
+  }
+  return trimmed.toLowerCase() === "plan" ? "auto" : trimmed;
+}
+
 export function buildSlotAgentConfig(profile: PaseoAgentProfile, slot: FactoryV2Slot): PaseoAgentConfig {
   const model = profile.model?.trim();
   if (!model) {
     throw new Error(`岗位预设缺少模型（${slot}）`);
   }
-  const baseOptions = profile.options ?? profile.featureValues ?? {};
+  const modeId = resolveSlotModeId(profile.modeId);
+  const options = buildSlotOptions(profile);
   return {
     provider: `${profile.provider}/${model}`,
-    ...(profile.modeId ? { modeId: profile.modeId } : {}),
+    ...(modeId ? { modeId } : {}),
     ...(profile.thinkingOptionId ? { thinkingOptionId: profile.thinkingOptionId } : {}),
-    options: { ...baseOptions, plan_mode: false },
+    ...(options ? { options } : {}),
     ...(profile.systemPrompt ? { systemPrompt: profile.systemPrompt } : {}),
   };
 }
