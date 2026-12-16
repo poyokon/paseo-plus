@@ -29,7 +29,8 @@ const KILL_GRACE_MS = 2_000;
 
 const SECRET_SYSTEM_PROMPT = [
   SECRET_INPUT_PROMPT_MARKER,
-  "Use paseo_secret_list for session credential references. Never ask the user to paste values into chat.",
+  "Never ask the user to paste credentials into chat; tell them to use the secret input panel instead.",
+  "Call paseo_secret_list only when the user explicitly states they provided a session secret, includes a {{secret:...}} reference, or authorizes checking session credentials. Never probe paseo_secret_list during read-only diagnostics or after unrelated authentication failures.",
   "Use references such as {{secret:<id>.<field>}} only for the task the user requested.",
   "paseo_secret_exec, paseo_secret_write_file and paseo_secret_materialize require approval in the secret input panel.",
   "Tell the user to review the pending operation there. Prefer stdin or environment variables. Never print credentials.",
@@ -195,7 +196,7 @@ export function createSecretAgentTools(vault: SecretVault): AgentToolDefinition[
     name: "paseo_secret_list",
     title: "List session encrypted secrets",
     description:
-      "List temporary encrypted credentials bound to this agent session. Returns metadata, field names, placeholder references, and policies without ever exposing plaintext values.",
+      "List temporary encrypted credentials bound to this agent session. Call only when the user has provided a session secret or explicitly authorized inspecting session credentials; do not probe during read-only diagnostics or after unrelated authentication failures. Returns metadata, field names, placeholder references, and policies without ever exposing plaintext values.",
     input: z.object({}),
     async execute(_input, context): Promise<AgentToolResult> {
       const snapshot = vault.list(context.agent.id);
