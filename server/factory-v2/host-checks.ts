@@ -1,0 +1,1598 @@
+import { execFile, spawn, type ChildProcess } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
+import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { promisify } from "node:util";
+import {
+  FactorySettingsSchema,
+  type FactoryPreviewEnv,
+  type FactorySettings,
+} from "../../shared/factory";
+import {
+  FactoryV2CheckRunSchema,
+  FactoryV2DiffSchema,
+  FactoryV2PreviewSchema,
+  type FactoryV2CheckKind,
+  type FactoryV2CheckRun,
+  type FactoryV2Diff,
+  type FactoryV2DiffFile,
+  type FactoryV2Preview,
+  type FactoryV2Settings,
+} from "../../shared/factory-v2";
+import {
+  LocalPreviewRuntime,
+  parseStructuredTestOutput,
+  type LocalReportServer,
+} from "../factory/local-preview";
+import {
+  loadFactoryProjectConfig,
+  type ResolvedPreviewPlan,
+} from "../factory/preview-config";
+import {
+  defaultRemoteExec,
+  RemoteDockerRuntime,
+  RemoteLeaseError,
+  type RemoteExecFn,
+} from "../factory/remote-docker";
+
+const execFileAsync = promisify(execFile);
+
+const DEFAULT_CHECK_TIMEOUT_MS = 180_000;
+const DEFAULT_MAX_PATCH_BYTES = 64 * 1024;
+const MAX_CAPTURE_BYTES = 256 * 1024;
+const MAX_UNTRACKED_PREVIEW_BYTES = 64 * 1024;
+const MAX_COMMAND_LENGTH = 2000;
+const MAX_CHAINED_SEGMENTS = 6;
+
+const PREVIEW_UNAVAILABLE_NOTE = "本项目未配置预览服务，已使用本地构建与测试证据";
+
+const DEFAULT_SYNC_EXCLUDES = [
+  "node_modules",
+  ".git",
+  ".venv",
+  "venv",
+  "target",
+  ".next",
+  ".nuxt",
+  "dist",
+  "build",
+  ".turbo",
+  "__pycache__",
+];
+
+const BLOCKED_ENV_NAME = /^(?:PATH|HOME|SHELL|CDPATH|ENV|BASH_ENV|SHELLOPTS|PS4|NODE_OPTIONS|NODE_EXTRA_CA_CERTS|PYTHONPATH|PYTHONSTARTUP|RUBYOPT|PERL5OPT|PERL5LIB|HTTP_PROXY|HTTPS_PROXY|ALL_PROXY|NO_PROXY|LD_.*|DYLD_.*|GIT_.*|GH_.*|SSH_.*|NPM_CONFIG_.*|npm_config_.*|.*_PROXY)$/;
+
+const HARD_BLOCKED_BINARIES = new Set([
+  "sh",
+  "bash",
+  "zsh",
+  "dash",
+  "fish",
+  "csh",
+  "tcsh",
+  "ksh",
+  "eval",
+  "exec",
+  "source",
+  ".",
+  "sudo",
+  "su",
+  "doas",
+  "rm",
+  "rmdir",
+  "unlink",
+  "shred",
+  "dd",
+  "mkfs",
+  "fdisk",
+  "diskutil",
+  "curl",
+  "wget",
+  "nc",
+  "ncat",
+  "netcat",
+  "telnet",
+  "ftp",
+  "ssh",
+  "scp",
+  "sftp",
+  "rsync",
+  "chmod",
+  "chown",
+  "chgrp",
+  "kill",
+  "pkill",
+  "killall",
+  "shutdown",
+  "reboot",
+  "halt",
+  "launchctl",
+  "systemctl",
+  "service",
+  "osascript",
+  "crontab",
+  "at",
+  "tee",
+  "env",
+  "xargs",
+  "find",
+]);
+
+const PACKAGE_MANAGERS = new Set(["npm", "pnpm", "yarn", "bun"]);
+const BLOCKED_PM_ACTIONS = new Set([
+  "publish",
+  "unpublish",
+  "deploy",
+  "login",
+  "logout",
+  "adduser",
+  "config",
+  "set",
+  "link",
+  "pack",
+  "install",
+  "i",
+  "ci",
+  "add",
+  "remove",
+  "rm",
+  "uninstall",
+  "update",
+  "upgrade",
+  "dlx",
+  "exec",
+  "x",
+  "create",
+  "init",
+  "star",
+  "owner",
+  "access",
+  "token",
+]);
+const BLOCKED_SCRIPT_NAMES = /^(?:publish|unpublish|prepublish|postpublish|prepublishOnly|deploy|release)$/i;
+const SAFE_SCRIPT_NAME = /^[a-zA-Z0-9:._-]+$/;
+const SAFE_DIRECT_PM_SCRIPTS = new Set([
+  "test",
+  "typecheck",
+  "check",
+  "lint",
+  "build",
+  "vitest",
+  "jest",
+  "tsc",
+  "eslint",
+  "biome",
+  "playwright",
+]);
+const ALLOWED_NPX_TOOLS = new Set([
+  "tsc",
+  "vitest",
+  "jest",
+  "playwright",
+  "eslint",
+  "biome",
+  "prettier",
+  "oxlint",
+  "svelte-check",
+  "vue-tsc",
+  "astro",
+  "next",
+  "tsx",
+]);
+const ALLOWED_DIRECT_RUNNERS = new Set([
+  "tsc",
+  "vitest",
+  "jest",
+  "pytest",
+  "eslint",
+  "biome",
+  "oxlint",
+  "ruff",
+  "mypy",
+  "flake8",
+]);
+const ALLOWED_LOCAL_BIN_TOOLS = new Set([
+  "tsc",
+  "vitest",
+  "jest",
+  "eslint",
+  "biome",
+  "oxlint",
+  "playwright",
+  "prettier",
+  "svelte-check",
+  "vue-tsc",
+]);
+const BLOCKED_GIT_SUBCOMMANDS = new Set([
+  "push",
+  "reset",
+  "clean",
+  "checkout",
+  "switch",
+  "commit",
+  "merge",
+  "rebase",
+  "cherry-pick",
+  "config",
+  "remote",
+  "gc",
+  "filter-branch",
+  "filter-repo",
+  "stash",
+  "branch",
+  "tag",
+  "worktree",
+  "apply",
+  "am",
+  "pull",
+  "fetch",
+]);
+
+export type HostCommandSegment = {
+  env: Record<string, string>;
+  file: string;
+  args: string[];
+};
+
+export type CommandValidationResult =
+  | {
+      ok: true;
+      normalized: string;
+      kind: FactoryV2CheckKind;
+      segments: HostCommandSegment[];
+      matchedDeclared: boolean;
+    }
+  | {
+      ok: false;
+      reason: string;
+    };
+
+export type ParsedCheckCounts = {
+  passed?: number;
+  failed?: number;
+  skipped?: number;
+  summary: string;
+};
+
+export type HostCheckOptions = {
+  runId: string;
+  cwd: string;
+  command?: string;
+  kind?: FactoryV2CheckKind;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+  previewUrl?: string | null;
+  declaredCommands?: readonly string[];
+  reports?: LocalReportServer;
+  now?: () => string;
+};
+
+export type HybridPreviewOptions = {
+  runId: string;
+  cwd: string;
+  settings: FactoryV2Settings;
+  signal?: AbortSignal;
+};
+
+export type WorktreeDiffOptions = {
+  cwd: string;
+  baseSha?: string | null;
+  maxPatchBytes?: number;
+};
+
+export type HostChecksFetch = (
+  url: string,
+  init?: { method?: string; headers?: Record<string, string>; body?: string; signal?: AbortSignal },
+) => Promise<{ ok: boolean; status: number; text(): Promise<string> }>;
+
+export type HostChecksManagerDeps = {
+  now?: () => string;
+  reportsRoot?: string;
+  fetch?: HostChecksFetch;
+  execFile?: RemoteExecFn;
+  defaultTimeoutMs?: number;
+};
+
+type RemoteLeaseRecord = {
+  env: FactoryPreviewEnv;
+  settings: FactorySettings;
+};
+
+export class HostCheckRejectedError extends Error {
+  readonly command: string;
+  readonly reason: string;
+
+  constructor(command: string, reason: string) {
+    super(`命令未通过安全白名单校验（${reason}）：${command}`);
+    this.name = "HostCheckRejectedError";
+    this.command = command;
+    this.reason = reason;
+  }
+}
+
+function stripAnsi(input: string): string {
+  return input.replace(/\x1b\[[0-9;?]*[a-zA-Z]/g, "");
+}
+
+function normalizeWhitespace(command: string): string {
+  return command.trim().replace(/\s+/g, " ");
+}
+
+function splitAndTokenizeCommand(raw: string): { ok: true; segments: string[][] } | { ok: false; reason: string } {
+  const trimmed = raw.trim();
+  if (!trimmed) return { ok: false, reason: "命令不能为空" };
+  if (trimmed.length > MAX_COMMAND_LENGTH) return { ok: false, reason: "命令长度超过限制" };
+  if (/[\0\r\n]/.test(trimmed)) return { ok: false, reason: "命令禁止包含换行或控制字符" };
+  if (trimmed.includes("`") || trimmed.includes("$(")) {
+    return { ok: false, reason: "禁止使用命令替换" };
+  }
+
+  const segments: string[][] = [];
+  let tokens: string[] = [];
+  let current = "";
+  let started = false;
+  let quote: "" | "'" | '"' = "";
+
+  const pushToken = () => {
+    if (!started) return;
+    tokens.push(current);
+    current = "";
+    started = false;
+  };
+
+  for (let i = 0; i < trimmed.length; i++) {
+    const ch = trimmed[i]!;
+    const next = trimmed[i + 1];
+
+    if (quote === "'") {
+      if (ch === "'") {
+        quote = "";
+      } else {
+        current += ch;
+      }
+      continue;
+    }
+
+    if (ch === "`") {
+      return { ok: false, reason: "禁止使用反引号命令替换" };
+    }
+    if (ch === "$" && next && /[({A-Za-z_0-9@*#?!]/.test(next)) {
+      return { ok: false, reason: "禁止使用命令替换或变量展开" };
+    }
+
+    if (quote === '"') {
+      if (ch === '"') {
+        quote = "";
+        continue;
+      }
+      if (ch === "\\") {
+        if (!next) return { ok: false, reason: "命令结尾存在未完成转义" };
+        if (next === '"' || next === "\\" || next === "$" || next === "`") {
+          current += next;
+          i++;
+          continue;
+        }
+      }
+      current += ch;
+      continue;
+    }
+
+    if (ch === "\\") {
+      if (!next) return { ok: false, reason: "命令结尾存在未完成转义" };
+      started = true;
+      current += next;
+      i++;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      started = true;
+      continue;
+    }
+    if (ch === ";") {
+      return { ok: false, reason: "禁止使用分号串联任意命令" };
+    }
+    if (ch === "|") {
+      return { ok: false, reason: "禁止使用管道或 || 链式执行" };
+    }
+    if (ch === ">" || ch === "<") {
+      return { ok: false, reason: "禁止使用重定向或进程替换" };
+    }
+    if (ch === "(" || ch === ")") {
+      return { ok: false, reason: "禁止使用子 Shell" };
+    }
+    if (ch === "&") {
+      if (next !== "&" || trimmed[i + 2] === "&") {
+        return { ok: false, reason: "禁止使用后台执行符 &" };
+      }
+      pushToken();
+      if (tokens.length === 0) {
+        return { ok: false, reason: "命令存在空的 && 片段" };
+      }
+      segments.push(tokens);
+      if (segments.length >= MAX_CHAINED_SEGMENTS) {
+        return { ok: false, reason: "串联命令段数超过上限" };
+      }
+      tokens = [];
+      i++;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      pushToken();
+      continue;
+    }
+    started = true;
+    current += ch;
+  }
+
+  if (quote) {
+    return { ok: false, reason: "命令存在未闭合的引号" };
+  }
+  pushToken();
+  if (tokens.length === 0) {
+    return { ok: false, reason: "命令存在空的 && 片段" };
+  }
+  segments.push(tokens);
+  return { ok: true, segments };
+}
+
+function parseSegmentTokens(tokens: readonly string[]): { ok: true; segment: HostCommandSegment } | { ok: false; reason: string } {
+  const env: Record<string, string> = {};
+  let index = 0;
+  while (index < tokens.length) {
+    const token = tokens[index]!;
+    const eqIndex = token.indexOf("=");
+    if (eqIndex > 0 && /^[A-Za-z_][A-Za-z0-9_]*$/.test(token.slice(0, eqIndex))) {
+      const envName = token.slice(0, eqIndex);
+      if (BLOCKED_ENV_NAME.test(envName)) {
+        return { ok: false, reason: `禁止覆盖敏感环境变量 ${envName}` };
+      }
+      env[envName] = token.slice(eqIndex + 1);
+      index++;
+      continue;
+    }
+    break;
+  }
+
+  const remaining = tokens.slice(index);
+  if (remaining.length === 0) {
+    return { ok: false, reason: "缺少可执行命令" };
+  }
+  const [file, ...args] = remaining;
+  return {
+    ok: true,
+    segment: { env, file: file!, args },
+  };
+}
+
+function baseCommandName(file: string): string {
+  const parts = file.split("/");
+  return parts[parts.length - 1] ?? file;
+}
+
+function checkHardSafety(file: string, args: readonly string[]): string | null {
+  if (file.includes("..")) {
+    return "命令路径禁止包含 ..";
+  }
+  const bin = baseCommandName(file);
+  if (HARD_BLOCKED_BINARIES.has(bin)) {
+    return `禁止执行危险命令 ${bin}`;
+  }
+  if (bin === "git") {
+    const sub = args.find(arg => !arg.startsWith("-")) ?? "";
+    if (BLOCKED_GIT_SUBCOMMANDS.has(sub)) {
+      return `禁止执行变更型 git 子命令 ${sub}`;
+    }
+  }
+  if (PACKAGE_MANAGERS.has(bin)) {
+    if (args.some(arg => arg === "publish" || arg === "unpublish" || arg === "deploy")) {
+      return `禁止执行发布型 ${bin} 命令`;
+    }
+  }
+  if (bin === "cargo" && args[0] === "publish") {
+    return "禁止执行 cargo publish";
+  }
+  if (bin === "docker" && (args[0] === "push" || args[0] === "rm" || args[0] === "rmi" || args[0] === "system")) {
+    return `禁止执行危险 docker 子命令 ${args[0]}`;
+  }
+  return null;
+}
+
+function isAllowedPackageManager(bin: string, args: readonly string[]): string | null {
+  if (args.length === 0) return `${bin} 缺少子命令`;
+  if (args.some(arg => arg === "--script-shell" || arg.startsWith("--script-shell="))) {
+    return `${bin} 禁止覆盖 script-shell`;
+  }
+  const separatorIdx = args.indexOf("--");
+  const headArgs = separatorIdx >= 0 ? args.slice(0, separatorIdx) : args;
+  if (headArgs.some(arg => /^(?:--(?:prefix|cwd|dir|workspace)|-[C])$/.test(arg) || /^--(?:prefix|cwd|dir)=/.test(arg))) {
+    return `${bin} 包含不允许的目录参数`;
+  }
+  const positional = headArgs.filter(arg => !arg.startsWith("-"));
+  const first = positional[0];
+  if (!first) return `${bin} 缺少可执行动作`;
+  if (BLOCKED_PM_ACTIONS.has(first)) {
+    return `禁止执行 ${bin} ${first}`;
+  }
+  if (first === "run" || first === "run-script") {
+    const scriptName = positional[1];
+    if (!scriptName || !SAFE_SCRIPT_NAME.test(scriptName)) {
+      return `${bin} run 缺少合法脚本名`;
+    }
+    if (BLOCKED_SCRIPT_NAMES.test(scriptName)) {
+      return `禁止执行发布型脚本 ${scriptName}`;
+    }
+    return null;
+  }
+  if (first === "test" || first === "t") {
+    return null;
+  }
+  if (bin !== "npm" && SAFE_DIRECT_PM_SCRIPTS.has(first)) {
+    return null;
+  }
+  return `${bin} ${first} 不在验证白名单内`;
+}
+
+function isAllowedNpx(args: readonly string[]): string | null {
+  let index = 0;
+  while (index < args.length && args[index]!.startsWith("-")) {
+    const flag = args[index]!;
+    if (flag === "--no-install" || flag === "--no" || flag === "-q" || flag === "--quiet") {
+      index++;
+      continue;
+    }
+    return `npx 参数 ${flag} 不在允许列表内`;
+  }
+  const tool = args[index];
+  if (!tool) return "npx 缺少目标工具名";
+  const rest = args.slice(index + 1);
+  if (!ALLOWED_NPX_TOOLS.has(tool)) {
+    return `npx ${tool} 不在允许的验证工具白名单内`;
+  }
+  if (tool === "playwright" && rest[0] !== "test") {
+    return "npx playwright 仅允许 test 子命令";
+  }
+  if (tool === "prettier" && !rest.includes("--check") && !rest.includes("-c")) {
+    return "npx prettier 仅允许 --check 模式";
+  }
+  if (tool === "astro" && rest[0] !== "check") {
+    return "npx astro 仅允许 check 子命令";
+  }
+  if (tool === "next" && rest[0] !== "lint" && rest[0] !== "typegen") {
+    return "npx next 仅允许 lint 或 typegen 子命令";
+  }
+  if (tool === "tsx" && !rest.includes("--test")) {
+    return "npx tsx 仅允许 --test 模式";
+  }
+  return null;
+}
+
+function isAllowedNode(args: readonly string[]): string | null {
+  if (args.some(arg => /^(?:-e|-p|-r|--eval|--print|--require|--import|--loader)(?:=|$)/.test(arg))) {
+    return "node 禁止使用 eval/print/require/import/loader 参数";
+  }
+  const hasTest = args.some(arg => arg === "--test" || arg.startsWith("--test="));
+  const hasCheck = args.includes("--check") || args.includes("-c");
+  if (!hasTest && !hasCheck) {
+    return "node 仅允许 --test 或 --check 验证模式";
+  }
+  return null;
+}
+
+function isAllowedGit(args: readonly string[]): string | null {
+  if (args.some(arg => /^(?:-c|-C|--exec-path|--git-dir|--work-tree|--output|-o)(?:=|$)/.test(arg))) {
+    return "git 禁止使用危险全局参数或输出重定向";
+  }
+  const sub = args[0];
+  if (sub === "diff") {
+    const rest = args.slice(1);
+    const hasSafeMode = rest.includes("--check") || rest.includes("--stat") || rest.includes("--numstat") || rest.includes("--name-only") || rest.includes("--name-status");
+    if (!hasSafeMode) return "git diff 仅允许 --check / --stat / --numstat / --name-only / --name-status";
+    return null;
+  }
+  if (sub === "status") {
+    return null;
+  }
+  return `git ${sub ?? ""} 不在允许的只读验证子命令内`;
+}
+
+function isAllowedSegment(file: string, args: readonly string[]): string | null {
+  const safetyErr = checkHardSafety(file, args);
+  if (safetyErr) return safetyErr;
+
+  if (file.includes("/")) {
+    const localBinMatch = /^\.\/node_modules\/\.bin\/([a-zA-Z0-9._-]+)$/.exec(file);
+    if (!localBinMatch || !ALLOWED_LOCAL_BIN_TOOLS.has(localBinMatch[1]!)) {
+      return `不允许通过路径执行 ${file}`;
+    }
+    const localTool = localBinMatch[1]!;
+    if (localTool === "playwright" && args[0] !== "test") {
+      return "playwright 仅允许 test 子命令";
+    }
+    if (localTool === "prettier" && !args.includes("--check") && !args.includes("-c")) {
+      return "prettier 仅允许 --check 模式";
+    }
+    return null;
+  }
+
+  if (PACKAGE_MANAGERS.has(file)) {
+    return isAllowedPackageManager(file, args);
+  }
+  if (file === "npx") {
+    return isAllowedNpx(args);
+  }
+  if (file === "node") {
+    return isAllowedNode(args);
+  }
+  if (ALLOWED_DIRECT_RUNNERS.has(file)) {
+    return null;
+  }
+  if (file === "python" || file === "python3") {
+    if (args[0] !== "-m" || !["pytest", "unittest", "mypy", "ruff", "py_compile"].includes(args[1] ?? "")) {
+      return `${file} 仅允许 -m pytest / unittest / mypy / ruff / py_compile`;
+    }
+    return null;
+  }
+  if (file === "uv") {
+    if (args[0] !== "run") return "uv 仅允许 uv run 验证命令";
+    const target = args[1];
+    if (target === "pytest" || target === "mypy" || target === "ruff") return null;
+    if ((target === "python" || target === "python3") && args[2] === "-m" && ["pytest", "unittest"].includes(args[3] ?? "")) {
+      return null;
+    }
+    return `uv run ${target ?? ""} 不在允许列表内`;
+  }
+  if (file === "go") {
+    if (!["test", "vet", "build"].includes(args[0] ?? "")) {
+      return "go 仅允许 test / vet / build 子命令";
+    }
+    if (args.some(arg => /^(?:-exec|-toolexec)(?:=|$)/.test(arg))) {
+      return "go 禁止使用 -exec 或 -toolexec 参数";
+    }
+    return null;
+  }
+  if (file === "cargo") {
+    const sub = args[0];
+    if (["test", "check", "clippy", "build"].includes(sub ?? "")) return null;
+    if (sub === "fmt" && args.includes("--check")) return null;
+    return "cargo 仅允许 test / check / clippy / build / fmt --check";
+  }
+  if (file === "swift") {
+    if (args[0] === "test" || args[0] === "build") return null;
+    return "swift 仅允许 test 或 build 子命令";
+  }
+  if (file === "git") {
+    return isAllowedGit(args);
+  }
+  return `命令 ${file} 不在宿主验证白名单内`;
+}
+
+export function inferCheckKind(commandOrSegments: string | readonly HostCommandSegment[]): FactoryV2CheckKind {
+  const target = typeof commandOrSegments === "string"
+    ? commandOrSegments.toLowerCase()
+    : commandOrSegments.map(seg => [seg.file, ...seg.args].join(" ")).join(" ").toLowerCase();
+  if (/\b(?:vitest|jest|pytest|playwright|unittest|rspec|test)\b|--test\b/.test(target)) {
+    return "test";
+  }
+  if (/\bbuild\b/.test(target)) {
+    return "build";
+  }
+  return "check";
+}
+
+export function validateHostCheckCommand(
+  rawCommand: string,
+  declaredCommands: readonly string[] = [],
+): CommandValidationResult {
+  const tokenized = splitAndTokenizeCommand(rawCommand);
+  if (!tokenized.ok) return tokenized;
+
+  const parsedSegments: HostCommandSegment[] = [];
+  for (const tokens of tokenized.segments) {
+    const parsed = parseSegmentTokens(tokens);
+    if (!parsed.ok) return parsed;
+    parsedSegments.push(parsed.segment);
+  }
+
+  const normalized = normalizeWhitespace(rawCommand);
+  const declaredSet = new Set(
+    declaredCommands.map(normalizeWhitespace).filter(Boolean),
+  );
+  const matchedDeclared = declaredSet.has(normalized);
+
+  for (const seg of parsedSegments) {
+    if (matchedDeclared) {
+      const safetyErr = checkHardSafety(seg.file, seg.args);
+      if (safetyErr) return { ok: false, reason: safetyErr };
+    } else {
+      const allowErr = isAllowedSegment(seg.file, seg.args);
+      if (allowErr) return { ok: false, reason: allowErr };
+    }
+  }
+
+  return {
+    ok: true,
+    normalized,
+    kind: inferCheckKind(parsedSegments),
+    segments: parsedSegments,
+    matchedDeclared,
+  };
+}
+
+export async function resolveDeclaredProjectCommands(
+  cwd: string,
+): Promise<{ defaultCommand: string | null; declaredCommands: string[] }> {
+  let plan: ResolvedPreviewPlan;
+  try {
+    plan = await loadFactoryProjectConfig(cwd, "auto", "local");
+  } catch {
+    return { defaultCommand: null, declaredCommands: [] };
+  }
+  const declared: string[] = [];
+  if (plan.source === "config") {
+    const candidates = [
+      plan.config.verify?.fastCommand,
+      plan.config.verify?.e2eCommand,
+      plan.config.verify?.visualCommand,
+      plan.config.preview?.buildCommand,
+    ];
+    for (const item of candidates) {
+      if (item && item.trim()) declared.push(item.trim());
+    }
+  }
+  const defaultCommand =
+    plan.config.verify?.fastCommand?.trim() ||
+    plan.config.preview?.buildCommand?.trim() ||
+    null;
+  return { defaultCommand, declaredCommands: declared };
+}
+
+function extractInlineCounts(line: string): { passed: number; failed: number; skipped: number } | null {
+  const passedMatch = /(\d+)\s+passed\b/i.exec(line);
+  const failedMatch = /(\d+)\s+failed\b/i.exec(line);
+  const skippedMatch = /(\d+)\s+(?:skipped|ignored|todo|pending)\b/i.exec(line);
+  if (!passedMatch && !failedMatch && !skippedMatch) return null;
+  return {
+    passed: passedMatch ? Number(passedMatch[1]) : 0,
+    failed: failedMatch ? Number(failedMatch[1]) : 0,
+    skipped: skippedMatch ? Number(skippedMatch[1]) : 0,
+  };
+}
+
+export function parseHostCheckOutput(
+  rawOutput: string,
+  exitCode: number,
+  durationMs: number,
+  nowIso: string,
+): ParsedCheckCounts {
+  const clean = stripAnsi(rawOutput || "");
+  const lines = clean.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+  const baseReport = parseStructuredTestOutput(clean, exitCode, "fast", durationMs, nowIso, null, null);
+
+  let passed: number | undefined;
+  let failed: number | undefined;
+  let skipped: number | undefined;
+
+  const cargoMatches = [...clean.matchAll(/test result:\s*\w+\.\s*(\d+)\s+passed;\s*(\d+)\s+failed;\s*(\d+)\s+ignored/gi)];
+  const vitestTestsLine = [...clean.matchAll(/^\s*Tests\s+(.+)$/gim)].at(-1)?.[1];
+  const jestTestsLine = [...clean.matchAll(/^\s*Tests:\s*(.+)$/gim)].at(-1)?.[1];
+  const pytestBanner = [...clean.matchAll(/^=+\s+(.+?)\s+in\s+[\d.]+s(?:\s*\([^)]*\))?\s*=+$/gim)].at(-1)?.[1];
+  const nodeFooterPass = [...clean.matchAll(/^\s*(?:ℹ|#)\s*pass\s+(\d+)\b/gim)].at(-1)?.[1];
+  const nodeFooterFail = [...clean.matchAll(/^\s*(?:ℹ|#)\s*fail\s+(\d+)\b/gim)].at(-1)?.[1];
+  const nodeFooterSkip = [...clean.matchAll(/^\s*(?:ℹ|#)\s*skipped\s+(\d+)\b/gim)].at(-1)?.[1];
+  const goVerbosePass = [...clean.matchAll(/^---\s+PASS:/gm)].length;
+  const goVerboseFail = [...clean.matchAll(/^---\s+FAIL:/gm)].length;
+  const goVerboseSkip = [...clean.matchAll(/^---\s+SKIP:/gm)].length;
+  const goPkgPass = [...clean.matchAll(/^ok\s+\S+/gm)].length;
+  const goPkgFail = [...clean.matchAll(/^FAIL\s+\S+/gm)].length;
+
+  const hasStandardCounts =
+    /(\d+)\s+(?:passed|failed)\b/i.test(clean) ||
+    /\b(?:pass|fail)\s+\d+\b/i.test(clean);
+
+  if (cargoMatches.length > 0) {
+    passed = cargoMatches.reduce((sum, m) => sum + Number(m[1]), 0);
+    failed = cargoMatches.reduce((sum, m) => sum + Number(m[2]), 0);
+    skipped = cargoMatches.reduce((sum, m) => sum + Number(m[3]), 0);
+  } else if (jestTestsLine) {
+    const counts = extractInlineCounts(jestTestsLine);
+    if (counts) {
+      passed = counts.passed;
+      failed = counts.failed;
+      skipped = counts.skipped;
+    }
+  } else if (vitestTestsLine) {
+    const counts = extractInlineCounts(vitestTestsLine);
+    if (counts) {
+      passed = counts.passed;
+      failed = counts.failed;
+      skipped = counts.skipped;
+    }
+  } else if (pytestBanner) {
+    const counts = extractInlineCounts(pytestBanner);
+    if (counts) {
+      passed = counts.passed;
+      failed = counts.failed;
+      skipped = counts.skipped;
+    }
+  } else if (nodeFooterPass !== undefined || nodeFooterFail !== undefined) {
+    passed = nodeFooterPass !== undefined ? Number(nodeFooterPass) : 0;
+    failed = nodeFooterFail !== undefined ? Number(nodeFooterFail) : 0;
+    skipped = nodeFooterSkip !== undefined ? Number(nodeFooterSkip) : 0;
+  } else if (goVerbosePass + goVerboseFail + goVerboseSkip > 0) {
+    passed = goVerbosePass;
+    failed = goVerboseFail;
+    skipped = goVerboseSkip;
+  } else if (goPkgPass + goPkgFail > 0 && !hasStandardCounts) {
+    passed = goPkgPass;
+    failed = goPkgFail;
+    skipped = 0;
+  } else if (hasStandardCounts) {
+    passed = baseReport.passed;
+    failed = baseReport.failed;
+    skipped = baseReport.skipped;
+  }
+
+  let summary = lines.slice(-3).join(" | ").slice(0, 400);
+  if (!summary) {
+    summary = exitCode === 0 ? "验证通过" : `验证失败 (exitCode=${exitCode})`;
+  } else if (passed !== undefined && failed !== undefined) {
+    const countPrefix = `${passed} passed, ${failed} failed${skipped ? `, ${skipped} skipped` : ""}`;
+    if (!summary.toLowerCase().includes("passed") && !summary.toLowerCase().includes("pass ")) {
+      summary = `${countPrefix} | ${summary}`.slice(0, 400);
+    }
+  }
+
+  return {
+    ...(passed !== undefined ? { passed } : {}),
+    ...(failed !== undefined ? { failed } : {}),
+    ...(skipped !== undefined ? { skipped } : {}),
+    summary,
+  };
+}
+
+function unrefTimer(timer: unknown): void {
+  if (typeof timer === "object" && timer !== null && "unref" in timer && typeof (timer as { unref?: unknown }).unref === "function") {
+    (timer as { unref: () => void }).unref();
+  }
+}
+
+function killProcessGroup(child: ChildProcess, signal: NodeJS.Signals): void {
+  if (!child.pid) return;
+  try {
+    process.kill(-child.pid, signal);
+  } catch {
+    try {
+      child.kill(signal);
+    } catch {}
+  }
+}
+
+function appendBounded(chunks: Buffer[], totalRef: { bytes: number }, chunk: Buffer, limit: number): void {
+  chunks.push(chunk);
+  totalRef.bytes += chunk.length;
+  while (totalRef.bytes > limit && chunks.length > 1) {
+    const dropped = chunks.shift()!;
+    totalRef.bytes -= dropped.length;
+  }
+}
+
+async function runSingleSegment(
+  segment: HostCommandSegment,
+  options: {
+    cwd: string;
+    timeoutMs: number;
+    signal?: AbortSignal;
+    extraEnv: Record<string, string | undefined>;
+  },
+): Promise<{ exitCode: number; output: string; timedOut: boolean; aborted: boolean }> {
+  if (options.signal?.aborted) {
+    return { exitCode: 130, output: "命令已取消\n", timedOut: false, aborted: true };
+  }
+
+  return new Promise((resolveRun) => {
+    const chunks: Buffer[] = [];
+    const totalRef = { bytes: 0 };
+    let timedOut = false;
+    let aborted = false;
+    let settled = false;
+    let killEscalation: ReturnType<typeof setTimeout> | null = null;
+
+    const childEnv: NodeJS.ProcessEnv = {
+      ...process.env,
+      ...options.extraEnv,
+      ...segment.env,
+    };
+    delete childEnv.NODE_TEST_CONTEXT;
+
+    const child = spawn(segment.file, segment.args, {
+      cwd: options.cwd,
+      shell: false,
+      detached: true,
+      stdio: ["ignore", "pipe", "pipe"],
+      env: childEnv,
+    });
+
+    const terminate = () => {
+      killProcessGroup(child, "SIGTERM");
+      if (killEscalation === null) {
+        killEscalation = setTimeout(() => {
+          killProcessGroup(child, "SIGKILL");
+        }, 1000);
+        unrefTimer(killEscalation);
+      }
+    };
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      terminate();
+    }, Math.max(200, options.timeoutMs));
+    unrefTimer(timer);
+
+    const onAbort = () => {
+      aborted = true;
+      terminate();
+    };
+    options.signal?.addEventListener("abort", onAbort, { once: true });
+
+    const cleanup = () => {
+      clearTimeout(timer);
+      if (killEscalation !== null) {
+        clearTimeout(killEscalation);
+        killEscalation = null;
+      }
+      options.signal?.removeEventListener("abort", onAbort);
+    };
+
+    const finish = (exitCode: number, trailingNote?: string) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      let output = Buffer.concat(chunks).toString("utf8");
+      if (trailingNote) {
+        output = output ? `${output}\n${trailingNote}` : trailingNote;
+      }
+      resolveRun({ exitCode, output, timedOut, aborted });
+    };
+
+    child.stdout?.on("data", (chunk: Buffer) => {
+      appendBounded(chunks, totalRef, chunk, MAX_CAPTURE_BYTES);
+    });
+    child.stderr?.on("data", (chunk: Buffer) => {
+      appendBounded(chunks, totalRef, chunk, MAX_CAPTURE_BYTES);
+    });
+
+    child.once("error", (error: Error) => {
+      const code = (error as NodeJS.ErrnoException).code === "ENOENT" ? 127 : 1;
+      finish(code, error.message);
+    });
+
+    child.once("close", (code, sig) => {
+      if (timedOut) {
+        finish(124, `命令执行超时（>${options.timeoutMs}ms）并已终止进程树`);
+        return;
+      }
+      if (aborted) {
+        finish(130, "命令已取消并终止进程树");
+        return;
+      }
+      if (typeof code === "number") {
+        finish(code);
+        return;
+      }
+      finish(sig ? 128 : 1, sig ? `进程因信号 ${sig} 终止` : undefined);
+    });
+  });
+}
+
+export async function runHostCheck(options: HostCheckOptions): Promise<FactoryV2CheckRun> {
+  const now = options.now ?? (() => new Date().toISOString());
+  const startedAt = Date.now();
+  const projectCmds = await resolveDeclaredProjectCommands(options.cwd);
+  const requestedCommand = options.command?.trim() || projectCmds.defaultCommand || "git diff --check";
+  const allDeclared = [...projectCmds.declaredCommands, ...(options.declaredCommands ?? [])];
+
+  const validation = validateHostCheckCommand(requestedCommand, allDeclared);
+  if (!validation.ok) {
+    throw new HostCheckRejectedError(requestedCommand, validation.reason);
+  }
+
+  const totalTimeoutMs = Math.max(500, options.timeoutMs ?? DEFAULT_CHECK_TIMEOUT_MS);
+  const extraEnv: Record<string, string | undefined> = {
+    CI: "1",
+    ...(options.previewUrl ? { PREVIEW_URL: options.previewUrl } : {}),
+  };
+
+  const combinedOutputs: string[] = [];
+  let finalExitCode = 0;
+
+  for (const segment of validation.segments) {
+    const elapsed = Date.now() - startedAt;
+    const remainingMs = Math.max(200, totalTimeoutMs - elapsed);
+    const result = await runSingleSegment(segment, {
+      cwd: options.cwd,
+      timeoutMs: remainingMs,
+      signal: options.signal,
+      extraEnv,
+    });
+    if (result.output) combinedOutputs.push(result.output);
+    finalExitCode = result.exitCode;
+    if (finalExitCode !== 0 || result.timedOut || result.aborted) {
+      break;
+    }
+  }
+
+  const durationMs = Math.max(0, Date.now() - startedAt);
+  const finishedIso = now();
+  const combinedText = combinedOutputs.join("\n");
+  const checkId = `chk_${randomUUID().slice(0, 12)}`;
+  const kind = options.kind ?? validation.kind;
+
+  let logUrl: string | null = null;
+  if (options.reports) {
+    const header = `$ ${validation.normalized}\nexitCode=${finalExitCode} durationMs=${durationMs}\n\n`;
+    logUrl = await options.reports.writeTextReport(
+      options.runId,
+      `${checkId}.txt`,
+      `${header}${combinedText}`.slice(-MAX_CAPTURE_BYTES),
+    );
+  }
+
+  const parsed = parseHostCheckOutput(combinedText, finalExitCode, durationMs, finishedIso);
+
+  return FactoryV2CheckRunSchema.parse({
+    id: checkId,
+    command: validation.normalized,
+    kind,
+    exitCode: finalExitCode,
+    ...(parsed.passed !== undefined ? { passed: parsed.passed } : {}),
+    ...(parsed.failed !== undefined ? { failed: parsed.failed } : {}),
+    ...(parsed.skipped !== undefined ? { skipped: parsed.skipped } : {}),
+    durationMs,
+    summary: parsed.summary,
+    logUrl,
+    at: finishedIso,
+    source: "local-host",
+  });
+}
+
+function isExcludedSyncPath(relPath: string, excludes: readonly string[]): boolean {
+  const parts = relPath.split("/");
+  return excludes.some(pattern => {
+    const clean = pattern.replace(/^\/+|\/+$/g, "");
+    if (!clean) return false;
+    return relPath === clean || relPath.startsWith(clean + "/") || parts.includes(clean);
+  });
+}
+
+async function collectSyncBundle(
+  cwd: string,
+  extraExcludes: readonly string[],
+  execImpl: RemoteExecFn,
+): Promise<{ files: string[]; archiveBytes: Buffer; contentHash: string }> {
+  const excludes = [...new Set([...DEFAULT_SYNC_EXCLUDES, ...extraExcludes])];
+  const listed = await execImpl("git", ["ls-files", "--cached", "--others", "--exclude-standard", "-z"], {
+    cwd,
+    timeout: 15_000,
+  });
+  const files = listed.stdout
+    .split("\0")
+    .filter(item => item.length > 0 && !isExcludedSyncPath(item, excludes))
+    .sort();
+  const stageDir = await mkdtemp(join(tmpdir(), "paseo-v2-sync-"));
+  try {
+    const listFile = join(stageDir, "files.lst");
+    const archivePath = join(stageDir, "bundle.tar.gz");
+    await writeFile(listFile, files.join("\0"), "utf8");
+    if (files.length > 0) {
+      await execImpl("tar", ["-czf", archivePath, "--null", "-T", listFile], {
+        cwd,
+        timeout: 45_000,
+        env: { COPYFILE_DISABLE: "1" },
+      });
+    } else {
+      await writeFile(archivePath, Buffer.alloc(0));
+    }
+    const archiveBytes = await readFile(archivePath);
+    const contentHash = createHash("sha256").update(archiveBytes).digest("hex").slice(0, 16);
+    return { files, archiveBytes, contentHash };
+  } finally {
+    await rm(stageDir, { recursive: true, force: true });
+  }
+}
+
+function toLegacyRemoteSettings(settings: FactoryV2Settings): FactorySettings {
+  return FactorySettingsSchema.parse({
+    previewEnabled: true,
+    previewRuntimeMode: "remote-docker",
+    remoteDockerHost: settings.remoteDockerHost,
+    remotePreviewDomain: settings.remotePreviewDomain,
+    remoteBaseDir: settings.remoteBaseDir,
+    previewTtlMinutes: settings.previewTtlMinutes,
+  });
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function truncateUtf8Buffer(buf: Buffer, maxBytes: number): string {
+  if (buf.length <= maxBytes) return buf.toString("utf8");
+  let end = maxBytes;
+  while (end > 0 && (buf[end]! & 0xc0) === 0x80) {
+    end--;
+  }
+  return buf.subarray(0, end).toString("utf8");
+}
+
+function parseNumstatZ(raw: string): Map<string, { insertions: number; deletions: number }> {
+  const map = new Map<string, { insertions: number; deletions: number }>();
+  const parts = raw.split("\0");
+  for (let i = 0; i < parts.length; i++) {
+    const entry = parts[i];
+    if (!entry) continue;
+    const match = /^(\d+|-)\t(\d+|-)\t(.*)$/.exec(entry);
+    if (!match) continue;
+    const insertions = match[1] === "-" ? 0 : Number(match[1]);
+    const deletions = match[2] === "-" ? 0 : Number(match[2]);
+    let filePath = match[3]!;
+    if (filePath === "") {
+      filePath = parts[i + 2] ?? parts[i + 1] ?? "";
+      i += 2;
+    }
+    if (filePath) {
+      map.set(filePath, { insertions, deletions });
+    }
+  }
+  return map;
+}
+
+function parseNameStatusZ(raw: string): Map<string, string> {
+  const map = new Map<string, string>();
+  const parts = raw.split("\0");
+  for (let i = 0; i < parts.length; i++) {
+    const statusToken = parts[i];
+    if (!statusToken) continue;
+    const code = statusToken[0] ?? "M";
+    if (code === "R" || code === "C") {
+      const nextPath = parts[i + 2] ?? parts[i + 1] ?? "";
+      if (nextPath) map.set(nextPath, code);
+      i += 2;
+    } else {
+      const filePath = parts[i + 1] ?? "";
+      if (filePath) map.set(filePath, code);
+      i += 1;
+    }
+  }
+  return map;
+}
+
+function parseUntrackedFromPorcelainZ(raw: string): string[] {
+  const untracked: string[] = [];
+  const parts = raw.split("\0");
+  for (let i = 0; i < parts.length; i++) {
+    const entry = parts[i];
+    if (!entry || entry.length < 4) continue;
+    const xy = entry.slice(0, 2);
+    const filePath = entry.slice(3);
+    if (xy === "??" && filePath) {
+      untracked.push(filePath);
+    } else if (xy.includes("R") || xy.includes("C")) {
+      i += 1;
+    }
+  }
+  return untracked;
+}
+
+async function runGitCapture(cwd: string, args: readonly string[]): Promise<{ ok: boolean; stdout: string }> {
+  try {
+    const res = await execFileAsync("git", [...args], {
+      cwd,
+      timeout: 15_000,
+      maxBuffer: 8 * 1024 * 1024,
+    });
+    return { ok: true, stdout: res.stdout };
+  } catch {
+    return { ok: false, stdout: "" };
+  }
+}
+
+async function streamBoundedGitDiff(
+  cwd: string,
+  args: readonly string[],
+  maxBytes: number,
+): Promise<{ patch: string; truncated: boolean }> {
+  return new Promise((resolveDiff) => {
+    const chunks: Buffer[] = [];
+    let received = 0;
+    let truncated = false;
+    let settled = false;
+
+    const child = spawn("git", [...args], {
+      cwd,
+      shell: false,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+
+    const timer = setTimeout(() => {
+      truncated = true;
+      try {
+        child.kill("SIGTERM");
+      } catch {}
+    }, 15_000);
+    unrefTimer(timer);
+
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      const merged = Buffer.concat(chunks);
+      if (merged.length > maxBytes) {
+        truncated = true;
+      }
+      resolveDiff({
+        patch: truncateUtf8Buffer(merged, maxBytes),
+        truncated,
+      });
+    };
+
+    child.stdout?.on("data", (chunk: Buffer) => {
+      if (truncated) return;
+      const remaining = maxBytes + 1 - received;
+      if (chunk.length >= remaining) {
+        chunks.push(chunk.subarray(0, remaining));
+        received += remaining;
+        truncated = true;
+        try {
+          child.kill("SIGTERM");
+        } catch {}
+      } else {
+        chunks.push(chunk);
+        received += chunk.length;
+      }
+    });
+
+    child.once("error", finish);
+    child.once("close", finish);
+  });
+}
+
+async function inspectUntrackedFile(
+  cwd: string,
+  relPath: string,
+): Promise<{ lines: number; previewBlock: string | null }> {
+  try {
+    const fullPath = join(cwd, relPath);
+    const info = await stat(fullPath);
+    if (!info.isFile()) return { lines: 0, previewBlock: null };
+    if (info.size === 0) {
+      return {
+        lines: 0,
+        previewBlock: `diff --git a/${relPath} b/${relPath}\nnew file mode 100644\n--- /dev/null\n+++ b/${relPath}\n`,
+      };
+    }
+    if (info.size > MAX_UNTRACKED_PREVIEW_BYTES) {
+      return { lines: 0, previewBlock: null };
+    }
+    const raw = await readFile(fullPath);
+    if (raw.includes(0)) {
+      return {
+        lines: 0,
+        previewBlock: `diff --git a/${relPath} b/${relPath}\nnew file mode 100644\nBinary file ${relPath} added\n`,
+      };
+    }
+    const text = raw.toString("utf8");
+    const split = text.endsWith("\n") ? text.slice(0, -1).split("\n") : text.split("\n");
+    const body = split.map(line => `+${line}`).join("\n");
+    return {
+      lines: split.length,
+      previewBlock: `diff --git a/${relPath} b/${relPath}\nnew file mode 100644\n--- /dev/null\n+++ b/${relPath}\n@@ -0,0 +1,${split.length} @@\n${body}\n`,
+    };
+  } catch {
+    return { lines: 0, previewBlock: null };
+  }
+}
+
+export async function collectWorktreeDiff(options: WorktreeDiffOptions): Promise<FactoryV2Diff> {
+  const maxPatchBytes = Math.max(1024, options.maxPatchBytes ?? DEFAULT_MAX_PATCH_BYTES);
+  const cwd = options.cwd;
+
+  const branchRes = await runGitCapture(cwd, ["rev-parse", "--abbrev-ref", "HEAD"]);
+  let branch = branchRes.ok ? branchRes.stdout.trim() : "";
+  if (!branch || branch === "HEAD") {
+    const symbolic = await runGitCapture(cwd, ["symbolic-ref", "--short", "HEAD"]);
+    if (symbolic.ok && symbolic.stdout.trim()) {
+      branch = symbolic.stdout.trim();
+    } else {
+      const shortSha = await runGitCapture(cwd, ["rev-parse", "--short", "HEAD"]);
+      branch = shortSha.ok && shortSha.stdout.trim() ? shortSha.stdout.trim() : "HEAD";
+    }
+  }
+
+  let resolvedBaseSha: string | null = null;
+  const candidateBase = options.baseSha?.trim() ?? "";
+  if (candidateBase && !candidateBase.startsWith("-") && /^[a-zA-Z0-9._/@^~-]+$/.test(candidateBase)) {
+    const verified = await runGitCapture(cwd, ["rev-parse", "--verify", `${candidateBase}^{commit}`]);
+    if (verified.ok && verified.stdout.trim()) {
+      resolvedBaseSha = verified.stdout.trim();
+    }
+  }
+
+  const headCheck = await runGitCapture(cwd, ["rev-parse", "--verify", "HEAD^{commit}"]);
+  const hasHead = headCheck.ok && headCheck.stdout.trim().length > 0;
+  const diffRefArgs = resolvedBaseSha ? [resolvedBaseSha] : hasHead ? ["HEAD"] : ["--cached"];
+
+  const [statRes, numstatRes, nameStatusRes, statusRes, patchRes] = await Promise.all([
+    runGitCapture(cwd, ["diff", "--stat", ...diffRefArgs]),
+    runGitCapture(cwd, ["diff", "--numstat", "-z", ...diffRefArgs]),
+    runGitCapture(cwd, ["diff", "--name-status", "-z", ...diffRefArgs]),
+    runGitCapture(cwd, ["status", "--porcelain=v1", "--untracked-files=all", "-z"]),
+    streamBoundedGitDiff(cwd, ["diff", ...diffRefArgs], maxPatchBytes),
+  ]);
+
+  const numstatMap = parseNumstatZ(numstatRes.stdout);
+  const statusMap = parseNameStatusZ(nameStatusRes.stdout);
+  const untrackedPaths = parseUntrackedFromPorcelainZ(statusRes.stdout);
+
+  const fileOrder = new Set<string>([...statusMap.keys(), ...numstatMap.keys()]);
+  const files: FactoryV2DiffFile[] = [];
+
+  for (const filePath of fileOrder) {
+    const counts = numstatMap.get(filePath) ?? { insertions: 0, deletions: 0 };
+    files.push({
+      path: filePath,
+      status: statusMap.get(filePath) ?? "M",
+      insertions: counts.insertions,
+      deletions: counts.deletions,
+    });
+  }
+
+  let patch = patchRes.patch;
+  let truncated = patchRes.truncated;
+  let patchByteLen = Buffer.byteLength(patch, "utf8");
+  const untrackedStatLines: string[] = [];
+
+  for (const relPath of untrackedPaths) {
+    if (fileOrder.has(relPath)) continue;
+    const inspected = await inspectUntrackedFile(cwd, relPath);
+    files.push({
+      path: relPath,
+      status: "??",
+      insertions: inspected.lines,
+      deletions: 0,
+    });
+    untrackedStatLines.push(` ${relPath} | ${inspected.lines} ${"+".repeat(Math.min(20, inspected.lines))} (untracked)`);
+    if (inspected.previewBlock) {
+      const separator = patch.length > 0 && !patch.endsWith("\n") ? "\n" : "";
+      const addition = `${separator}${inspected.previewBlock}`;
+      const addBytes = Buffer.byteLength(addition, "utf8");
+      if (!truncated && patchByteLen + addBytes <= maxPatchBytes) {
+        patch += addition;
+        patchByteLen += addBytes;
+      } else {
+        truncated = true;
+      }
+    }
+  }
+
+  const statParts = [statRes.stdout.trimEnd(), ...untrackedStatLines].filter(Boolean);
+  const statText = statParts.join("\n");
+
+  return FactoryV2DiffSchema.parse({
+    branch,
+    baseSha: resolvedBaseSha,
+    stat: statText,
+    files,
+    patch,
+    truncated,
+  });
+}
+
+export class HostChecksManager {
+  private readonly now: () => string;
+  private readonly execImpl: RemoteExecFn;
+  private readonly defaultTimeoutMs: number;
+  private readonly localRuntime: LocalPreviewRuntime;
+  private readonly remoteDocker: RemoteDockerRuntime;
+  private readonly remoteLeases = new Map<string, RemoteLeaseRecord>();
+
+  constructor(deps: HostChecksManagerDeps = {}) {
+    this.now = deps.now ?? (() => new Date().toISOString());
+    this.execImpl = deps.execFile ?? defaultRemoteExec;
+    this.defaultTimeoutMs = deps.defaultTimeoutMs ?? DEFAULT_CHECK_TIMEOUT_MS;
+    this.localRuntime = new LocalPreviewRuntime({
+      now: this.now,
+      reportsRoot: deps.reportsRoot,
+      fetch: deps.fetch,
+    });
+    this.remoteDocker = new RemoteDockerRuntime({
+      execFile: this.execImpl,
+      fetch: deps.fetch,
+      now: this.now,
+    });
+  }
+
+  get reports(): LocalReportServer {
+    return this.localRuntime.reports;
+  }
+
+  async runHostCheck(
+    options: Omit<HostCheckOptions, "reports" | "now"> & { now?: () => string },
+  ): Promise<FactoryV2CheckRun> {
+    return runHostCheck({
+      ...options,
+      timeoutMs: options.timeoutMs ?? this.defaultTimeoutMs,
+      reports: this.localRuntime.reports,
+      now: options.now ?? this.now,
+    });
+  }
+
+  async syncHybridPreview(options: HybridPreviewOptions): Promise<FactoryV2Preview> {
+    let plan: ResolvedPreviewPlan;
+    try {
+      plan = await loadFactoryProjectConfig(options.cwd, "auto", "local");
+    } catch (error) {
+      return FactoryV2PreviewSchema.parse({
+        status: "failed",
+        source: "local-host",
+        url: null,
+        note: `读取项目预览配置失败：${errorMessage(error).slice(0, 260)}`,
+        updatedAt: this.now(),
+      });
+    }
+
+    const wantsRemoteDocker =
+      plan.source === "config" &&
+      plan.target === "remote-docker" &&
+      options.settings.remoteDockerEnabled &&
+      options.settings.remoteDockerHost.trim().length > 0;
+
+    if (wantsRemoteDocker) {
+      const legacySettings = toLegacyRemoteSettings(options.settings);
+      const existingLease = this.remoteLeases.get(options.runId);
+      try {
+        const bundle = await collectSyncBundle(
+          options.cwd,
+          plan.config.preview?.syncExclude ?? [],
+          this.execImpl,
+        );
+        const env = await this.remoteDocker.sync(
+          legacySettings,
+          { id: options.runId, cwd: options.cwd, previewEnv: existingLease?.env ?? null },
+          plan,
+          { files: bundle.files, archiveBytes: bundle.archiveBytes },
+        );
+        this.remoteLeases.set(options.runId, { env, settings: legacySettings });
+        return FactoryV2PreviewSchema.parse({
+          status: "ready",
+          source: "remote-docker",
+          url: env.previewUrl,
+          note: "远端 Docker 预览已就绪",
+          updatedAt: this.now(),
+        });
+      } catch (error) {
+        if (error instanceof RemoteLeaseError) {
+          this.remoteLeases.set(options.runId, { env: error.lease, settings: legacySettings });
+        }
+        return FactoryV2PreviewSchema.parse({
+          status: "failed",
+          source: "remote-docker",
+          url: null,
+          note: `远端 Docker 预览启动失败（不阻断验收）：${errorMessage(error).slice(0, 260)}`,
+          updatedAt: this.now(),
+        });
+      }
+    }
+
+    let localPlan = plan;
+    if (plan.target === "remote-docker") {
+      try {
+        localPlan = await loadFactoryProjectConfig(options.cwd, "local", "local");
+      } catch {
+        localPlan = plan;
+      }
+    }
+
+    const devCommand = localPlan.config.preview?.devCommand?.trim();
+    if (!devCommand) {
+      return FactoryV2PreviewSchema.parse({
+        status: "unavailable",
+        source: "local-host",
+        url: null,
+        note: PREVIEW_UNAVAILABLE_NOTE,
+        updatedAt: this.now(),
+      });
+    }
+
+    try {
+      const env = await this.localRuntime.syncLocalPreview(options.runId, options.cwd, localPlan);
+      return FactoryV2PreviewSchema.parse({
+        status: "ready",
+        source: "local-host",
+        url: env.previewUrl,
+        note: "本地预览服务已就绪",
+        updatedAt: this.now(),
+      });
+    } catch (error) {
+      return FactoryV2PreviewSchema.parse({
+        status: "failed",
+        source: "local-host",
+        url: null,
+        note: `本地预览启动失败（不阻断验收）：${errorMessage(error).slice(0, 260)}`,
+        updatedAt: this.now(),
+      });
+    }
+  }
+
+  async releaseRunPreview(runId: string): Promise<void> {
+    await this.localRuntime.stopPreviewAndWait(runId);
+    await this.localRuntime.reports.removeRunReports(runId);
+    const remoteLease = this.remoteLeases.get(runId);
+    if (remoteLease) {
+      this.remoteLeases.delete(runId);
+      try {
+        await this.remoteDocker.release(remoteLease.settings, {
+          id: runId,
+          previewEnv: remoteLease.env,
+        });
+      } catch {}
+    }
+  }
+
+  async collectWorktreeDiff(options: WorktreeDiffOptions): Promise<FactoryV2Diff> {
+    return collectWorktreeDiff(options);
+  }
+
+  async close(): Promise<void> {
+    for (const [runId, lease] of [...this.remoteLeases.entries()]) {
+      this.remoteLeases.delete(runId);
+      try {
+        await this.remoteDocker.release(lease.settings, {
+          id: runId,
+          previewEnv: lease.env,
+        });
+      } catch {}
+    }
+    await this.localRuntime.close();
+  }
+}
+
+let defaultManager: HostChecksManager | null = null;
+
+function getDefaultManager(): HostChecksManager {
+  if (!defaultManager) {
+    defaultManager = new HostChecksManager();
+  }
+  return defaultManager;
+}
+
+export async function syncHybridPreview(
+  options: HybridPreviewOptions,
+  manager?: HostChecksManager,
+): Promise<FactoryV2Preview> {
+  return (manager ?? getDefaultManager()).syncHybridPreview(options);
+}
+
+export async function releaseRunPreview(
+  runId: string,
+  manager?: HostChecksManager,
+): Promise<void> {
+  if (manager) {
+    await manager.releaseRunPreview(runId);
+    return;
+  }
+  if (!defaultManager) return;
+  await defaultManager.releaseRunPreview(runId);
+}
+
+export async function close(manager?: HostChecksManager): Promise<void> {
+  if (manager) {
+    await manager.close();
+    return;
+  }
+  if (!defaultManager) return;
+  const active = defaultManager;
+  defaultManager = null;
+  await active.close();
+}

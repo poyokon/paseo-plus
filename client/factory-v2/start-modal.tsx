@@ -1,0 +1,423 @@
+import type { PluginProjectSnapshot, PluginTheme } from "@getpaseo/plugin";
+import { useProject, useProjects, type ProjectRef } from "@getpaseo/plugin/client";
+import { Icon, Modal, TextInput, useToast } from "@getpaseo/plugin/client/ui";
+import { useMemo, useState } from "react";
+import { Pressable, Text, View } from "react-native";
+import type { FactoryRunV2 } from "../../shared/factory-v2";
+import { Badge, Button, Notice, SearchField, row } from "../ui/primitives";
+import { createUiTokens, fieldStyle, font, radius, space, stroke } from "../ui/tokens";
+import { useFactoryV2Feed } from "./store";
+
+export function projectMatchesPickerQuery(
+  project: Pick<PluginProjectSnapshot, "displayName" | "rootPath">,
+  query: string,
+): boolean {
+  const words = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  if (words.length === 0) return true;
+  const haystacks = [project.displayName.toLowerCase(), project.rootPath.toLowerCase()];
+  return words.every((word) => haystacks.some((value) => value.includes(word)));
+}
+
+export function resolvePickerProjectSelection(
+  selectedProjectId: string | null,
+  availableProjectIds: readonly string[],
+): {
+  resolvedProjectId: string | null;
+  invalidated: boolean;
+} {
+  if (selectedProjectId) {
+    if (availableProjectIds.includes(selectedProjectId)) {
+      return { resolvedProjectId: selectedProjectId, invalidated: false };
+    }
+    return { resolvedProjectId: null, invalidated: true };
+  }
+  if (availableProjectIds.length === 1) {
+    return { resolvedProjectId: availableProjectIds[0] ?? null, invalidated: false };
+  }
+  return { resolvedProjectId: null, invalidated: false };
+}
+
+function ProjectPickerRow({
+  theme,
+  projectRef,
+  selected,
+  disabled,
+  onSelect,
+}: {
+  theme: PluginTheme;
+  projectRef: ProjectRef;
+  selected: boolean;
+  disabled: boolean;
+  onSelect(projectId: string): void;
+}) {
+  const project = useProject(projectRef);
+  const t = createUiTokens(theme);
+  if (!project) return null;
+  const isGit = project.kind === "git";
+
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityState={{ selected, disabled }}
+      disabled={disabled}
+      onPress={() => onSelect(projectRef.id)}
+      style={({ pressed }) => ({
+        flexDirection: "row",
+        alignItems: "center",
+        justifyContent: "space-between",
+        gap: space.sm,
+        paddingHorizontal: space.md,
+        paddingVertical: space.sm,
+        minHeight: 48,
+        borderRadius: radius.medium,
+        borderWidth: stroke.thin,
+        borderColor: selected ? t.accent : t.border,
+        backgroundColor: selected ? t.accentSoft : pressed ? t.surface2 : t.surface0,
+        opacity: disabled ? 0.5 : 1,
+      })}
+    >
+      <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm, flex: 1, minWidth: 0 }}>
+        <Icon name={isGit ? "GitBranch" : "Folder"} size={15} color={selected ? t.accent : t.muted} />
+        <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+          <Text
+            numberOfLines={1}
+            style={{
+              color: selected ? t.accent : t.foreground,
+              fontSize: font.body,
+              fontWeight: selected ? "700" : "600",
+            }}
+          >
+            {project.displayName}
+          </Text>
+          <Text numberOfLines={1} style={{ color: t.muted, fontSize: font.small }}>
+            {project.rootPath}
+          </Text>
+        </View>
+      </View>
+      <Badge
+        theme={theme}
+        label={isGit ? (selected ? "已选" : "Git") : "非 Git"}
+        tone={selected ? "info" : isGit ? "muted" : "warning"}
+      />
+    </Pressable>
+  );
+}
+
+function SelectedProjectSubmitBar({
+  theme,
+  projectRef,
+  canSubmitForm,
+  submitting,
+  readOnly,
+  onSubmit,
+  onCancel,
+}: {
+  theme: PluginTheme;
+  projectRef: ProjectRef;
+  canSubmitForm: boolean;
+  submitting: boolean;
+  readOnly: boolean;
+  onSubmit(projectId: string): void;
+  onCancel(): void;
+}) {
+  const project = useProject(projectRef);
+  const t = createUiTokens(theme);
+  const isUnavailable = !project;
+  const isNonGit = Boolean(project && project.kind !== "git");
+  const blocked = readOnly || submitting || isUnavailable || isNonGit || !canSubmitForm;
+
+  return (
+    <View style={{ gap: space.sm }}>
+      {isUnavailable ? (
+        <Notice theme={theme} tone="warning" message="所选项目当前不可用，请重新选择其他 Git 项目。" />
+      ) : isNonGit ? (
+        <Notice
+          theme={theme}
+          tone="warning"
+          message={`「${project.displayName}」不是 Git 仓库，无法创建隔离 Worktree，请选择 Git 项目。`}
+        />
+      ) : (
+        <Text style={{ color: t.muted, fontSize: font.small }}>
+          已选项目：{project.displayName}
+        </Text>
+      )}
+      <View style={{ ...row, justifyContent: "flex-end" }}>
+        <Button theme={theme} variant="ghost" label="取消" disabled={submitting} onPress={onCancel} />
+        <Button
+          theme={theme}
+          variant="primary"
+          icon="Play"
+          label={submitting ? "正在创建 Worktree 并启动…" : "创建隔离 Worktree 并启动"}
+          busy={submitting}
+          disabled={blocked}
+          onPress={() => onSubmit(projectRef.id)}
+        />
+      </View>
+    </View>
+  );
+}
+
+function StartModalForm({
+  theme,
+  hostId,
+  initialProjectId,
+  readOnly,
+  onClose,
+  onStarted,
+}: {
+  theme: PluginTheme;
+  hostId: string;
+  initialProjectId?: string | null;
+  readOnly: boolean;
+  onClose(): void;
+  onStarted(run: FactoryRunV2): void;
+}) {
+  const t = createUiTokens(theme);
+  const feed = useFactoryV2Feed();
+  const toast = useToast();
+  const [search, setSearch] = useState("");
+  const [selectedProjectId, setSelectedProjectId] = useState<string | null>(initialProjectId ?? null);
+  const [title, setTitle] = useState("");
+  const [requirement, setRequirement] = useState("");
+  const [baseBranch, setBaseBranch] = useState("");
+  const [submitError, setSubmitError] = useState<string | null>(null);
+
+  const allProjectsQuery = useMemo(
+    () => ({
+      hosts: [hostId],
+      orderBy: (left: PluginProjectSnapshot, right: PluginProjectSnapshot) =>
+        left.displayName.localeCompare(right.displayName),
+    }),
+    [hostId],
+  );
+  const filteredProjectsQuery = useMemo(
+    () => ({
+      hosts: [hostId],
+      where: (project: PluginProjectSnapshot) => projectMatchesPickerQuery(project, search),
+      orderBy: (left: PluginProjectSnapshot, right: PluginProjectSnapshot) =>
+        left.displayName.localeCompare(right.displayName),
+    }),
+    [hostId, search],
+  );
+
+  const allProjectRefs = useProjects(allProjectsQuery);
+  const filteredProjectRefs = useProjects(filteredProjectsQuery);
+  const availableIds = useMemo(() => allProjectRefs.map((ref) => ref.id), [allProjectRefs]);
+  const { resolvedProjectId, invalidated } = resolvePickerProjectSelection(selectedProjectId, availableIds);
+  const selectedRef = resolvedProjectId
+    ? allProjectRefs.find((ref) => ref.id === resolvedProjectId) ?? null
+    : null;
+
+  const submitting = feed.starting;
+  const disabled = readOnly || submitting;
+  const hasRequirement = requirement.trim().length > 0;
+
+  async function handleStart(projectId: string) {
+    if (disabled || !hasRequirement) return;
+    setSubmitError(null);
+    try {
+      const run = await feed.startRun({
+        projectId,
+        title: title.trim() || undefined,
+        requirement: requirement.trim(),
+        baseBranch: baseBranch.trim() || undefined,
+      });
+      toast.show("已创建隔离 Worktree，开始立项规划", { variant: "success", durationMs: 2000 });
+      onStarted(run);
+    } catch (error) {
+      const message = error instanceof Error && error.message.trim() ? error.message : "启动任务失败";
+      setSubmitError(message);
+      toast.error(message);
+    }
+  }
+
+  return (
+    <View style={{ gap: space.md }}>
+      <Notice
+        theme={theme}
+        tone="info"
+        message="启动后将自动为所选项目创建独立的 Git Worktree 工作区，全程不修改主工作区文件。"
+      />
+
+      {readOnly ? (
+        <Notice theme={theme} tone="warning" message="主机连接未就绪，暂时无法新建任务。" />
+      ) : null}
+
+      <View style={{ gap: space.sm }}>
+        <View style={{ ...row, justifyContent: "space-between" }}>
+          <Text style={{ color: t.foreground, fontSize: font.small, fontWeight: "700" }}>
+            选择目标项目
+          </Text>
+          <Text style={{ color: t.muted, fontSize: font.small }}>
+            共 {allProjectRefs.length} 个项目
+          </Text>
+        </View>
+
+        {allProjectRefs.length > 4 ? (
+          <SearchField
+            theme={theme}
+            value={search}
+            onChangeText={setSearch}
+            placeholder="搜索项目名称或路径…"
+            editable={!disabled}
+          />
+        ) : null}
+
+        {invalidated ? (
+          <Notice
+            theme={theme}
+            tone="warning"
+            message="之前选中的项目已不在当前主机列表中，请重新选择一个项目。"
+          />
+        ) : null}
+
+        {allProjectRefs.length === 0 ? (
+          <Notice
+            theme={theme}
+            tone="muted"
+            message="当前主机暂无可用项目，请先在 Paseo 侧边栏添加 Git 项目后再启动任务。"
+          />
+        ) : filteredProjectRefs.length === 0 ? (
+          <Notice theme={theme} tone="muted" message={`没有匹配「${search.trim()}」的项目。`}>
+            <Button theme={theme} size="sm" label="清空搜索" onPress={() => setSearch("")} />
+          </Notice>
+        ) : (
+          <View style={{ gap: space.xs }}>
+            {filteredProjectRefs.map((ref) => (
+              <ProjectPickerRow
+                key={ref.key}
+                theme={theme}
+                projectRef={ref}
+                selected={ref.id === resolvedProjectId}
+                disabled={disabled}
+                onSelect={(id) => {
+                  setSelectedProjectId(id);
+                  setSubmitError(null);
+                }}
+              />
+            ))}
+          </View>
+        )}
+      </View>
+
+      <View style={{ gap: space.xs }}>
+        <Text style={{ color: t.foreground, fontSize: font.small, fontWeight: "700" }}>
+          任务需求
+        </Text>
+        <TextInput
+          accessibilityLabel="任务需求"
+          value={requirement}
+          onChangeText={(value) => {
+            setRequirement(value);
+            if (submitError) setSubmitError(null);
+          }}
+          placeholder="描述目标、范围和期望的验收效果…"
+          placeholderTextColor={t.muted}
+          multiline
+          editable={!disabled}
+          style={[fieldStyle(theme), { minHeight: 112, textAlignVertical: "top" }]}
+        />
+      </View>
+
+      <View style={{ gap: space.sm }}>
+        <View style={{ gap: space.xs }}>
+          <Text style={{ color: t.muted, fontSize: font.small, fontWeight: "600" }}>
+            任务标题（可选）
+          </Text>
+          <TextInput
+            accessibilityLabel="任务标题"
+            value={title}
+            onChangeText={setTitle}
+            maxLength={120}
+            placeholder="留空自动从需求摘要生成"
+            placeholderTextColor={t.muted}
+            editable={!disabled}
+            style={fieldStyle(theme)}
+          />
+        </View>
+
+        <View style={{ gap: space.xs }}>
+          <Text style={{ color: t.muted, fontSize: font.small, fontWeight: "600" }}>
+            基线分支（可选）
+          </Text>
+          <TextInput
+            accessibilityLabel="基线分支"
+            value={baseBranch}
+            onChangeText={setBaseBranch}
+            autoCapitalize="none"
+            autoCorrect={false}
+            placeholder="留空使用项目默认分支"
+            placeholderTextColor={t.muted}
+            editable={!disabled}
+            style={fieldStyle(theme)}
+          />
+        </View>
+      </View>
+
+      {submitError ? <Notice theme={theme} tone="danger" message={submitError} /> : null}
+
+      {selectedRef ? (
+        <SelectedProjectSubmitBar
+          theme={theme}
+          projectRef={selectedRef}
+          canSubmitForm={hasRequirement}
+          submitting={submitting}
+          readOnly={readOnly}
+          onSubmit={(projectId) => void handleStart(projectId)}
+          onCancel={onClose}
+        />
+      ) : (
+        <View style={{ ...row, justifyContent: "flex-end" }}>
+          <Button theme={theme} variant="ghost" label="取消" disabled={submitting} onPress={onClose} />
+          <Button
+            theme={theme}
+            variant="primary"
+            icon="Play"
+            label="创建隔离 Worktree 并启动"
+            disabled
+            onPress={() => {}}
+          />
+        </View>
+      )}
+    </View>
+  );
+}
+
+export function FactoryV2StartModal({
+  theme,
+  hostId,
+  open,
+  initialProjectId,
+  readOnly = false,
+  onOpenChange,
+  onStarted,
+}: {
+  theme: PluginTheme;
+  hostId: string;
+  open: boolean;
+  initialProjectId?: string | null;
+  readOnly?: boolean;
+  onOpenChange(open: boolean): void;
+  onStarted(run: FactoryRunV2): void;
+}) {
+  return (
+    <Modal title="新建任务" open={open} onOpenChange={onOpenChange}>
+      <Modal.Content>
+        {open ? (
+          <StartModalForm
+            key={`${hostId}:${initialProjectId ?? ""}`}
+            theme={theme}
+            hostId={hostId}
+            initialProjectId={initialProjectId}
+            readOnly={readOnly}
+            onClose={() => onOpenChange(false)}
+            onStarted={(run) => {
+              onOpenChange(false);
+              onStarted(run);
+            }}
+          />
+        ) : null}
+      </Modal.Content>
+    </Modal>
+  );
+}

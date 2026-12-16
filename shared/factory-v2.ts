@@ -1,0 +1,538 @@
+import { defineRpc, defineSettings, defineSubscription } from "@getpaseo/plugin";
+import { z } from "zod";
+
+export const FACTORY_V2_SCREEN_ID = "software-factory-hub";
+export const FACTORY_V2_PANEL_ID = "software-factory";
+export const FACTORY_V2_SETTINGS_ID = "software-factory";
+export const FACTORY_V2_PROVIDER_ID = "software-factory";
+export const FACTORY_V2_TIMELINE_KIND = "software-factory-run";
+export const FACTORY_V2_TIMELINE_VERSION = 1;
+export const FACTORY_V2_RUN_LABEL = "paseo-plus.factory-v2-run";
+export const FACTORY_V2_SLOT_LABEL = "paseo-plus.factory-v2-slot";
+
+export const FACTORY_V2_MAX_REWORK = 2;
+
+export const FACTORY_V2_SLOTS = ["planner", "builder", "reviewer"] as const;
+export const FactoryV2SlotSchema = z.enum(FACTORY_V2_SLOTS);
+export type FactoryV2Slot = z.infer<typeof FactoryV2SlotSchema>;
+export const FACTORY_V2_SLOT_LABELS: Record<FactoryV2Slot, string> = {
+  planner: "规划",
+  builder: "编码",
+  reviewer: "独立复核",
+};
+
+export const FACTORY_V2_PHASES = ["prepare", "build", "review", "done", "canceled"] as const;
+export const FactoryV2PhaseSchema = z.enum(FACTORY_V2_PHASES);
+export type FactoryV2Phase = z.infer<typeof FactoryV2PhaseSchema>;
+export const FACTORY_V2_PHASE_LABELS: Record<FactoryV2Phase, string> = {
+  prepare: "立项规划",
+  build: "开发自证",
+  review: "验收交付",
+  done: "已完成",
+  canceled: "已放弃",
+};
+
+export const FACTORY_V2_STATUSES = [
+  "running",
+  "needs_input",
+  "ready",
+  "interrupted",
+  "failed",
+  "done",
+  "canceled",
+] as const;
+export const FactoryV2StatusSchema = z.enum(FACTORY_V2_STATUSES);
+export type FactoryV2Status = z.infer<typeof FactoryV2StatusSchema>;
+export const FACTORY_V2_STATUS_LABELS: Record<FactoryV2Status, string> = {
+  running: "执行中",
+  needs_input: "待确认方案",
+  ready: "待验收交付",
+  interrupted: "已中断",
+  failed: "执行失败",
+  done: "已完成",
+  canceled: "已放弃",
+};
+
+export const FACTORY_V2_DELIVERY_MODES = ["merge-local", "push-pr", "keep-branch"] as const;
+export const FactoryV2DeliveryModeSchema = z.enum(FACTORY_V2_DELIVERY_MODES);
+export type FactoryV2DeliveryMode = z.infer<typeof FactoryV2DeliveryModeSchema>;
+export const FACTORY_V2_DELIVERY_MODE_LABELS: Record<FactoryV2DeliveryMode, string> = {
+  "merge-local": "合并到本地分支",
+  "push-pr": "推送分支并创建 PR",
+  "keep-branch": "仅保留分支",
+};
+
+export const FACTORY_V2_CONTROL_ACTIONS = ["pause", "resume", "retry"] as const;
+export const FactoryV2ControlActionSchema = z.enum(FACTORY_V2_CONTROL_ACTIONS);
+export type FactoryV2ControlAction = z.infer<typeof FactoryV2ControlActionSchema>;
+
+export const FactoryV2CheckKindSchema = z.enum(["check", "test", "build", "preview"]);
+export type FactoryV2CheckKind = z.infer<typeof FactoryV2CheckKindSchema>;
+
+export const FactoryV2ExecutionSourceSchema = z.enum(["local-host", "remote-docker"]);
+export type FactoryV2ExecutionSource = z.infer<typeof FactoryV2ExecutionSourceSchema>;
+
+export const FactoryV2PreviewStatusSchema = z.enum(["ready", "unavailable", "failed"]);
+export type FactoryV2PreviewStatus = z.infer<typeof FactoryV2PreviewStatusSchema>;
+
+export const FactoryV2ReviewVerdictSchema = z.enum(["approved", "rework"]);
+export type FactoryV2ReviewVerdict = z.infer<typeof FactoryV2ReviewVerdictSchema>;
+
+export const FactoryV2EventActorSchema = z.enum([...FACTORY_V2_SLOTS, "host", "user"]);
+export type FactoryV2EventActor = z.infer<typeof FactoryV2EventActorSchema>;
+
+const nullableString = z.string().nullable();
+const strings = z.array(z.string());
+const nonNegativeInt = z.number().int().nonnegative();
+
+export const FactoryV2ProfileInfoSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  provider: z.string(),
+  model: z.string(),
+  modeId: nullableString,
+  thinkingOptionId: nullableString,
+  notes: nullableString,
+});
+export type FactoryV2ProfileInfo = z.infer<typeof FactoryV2ProfileInfoSchema>;
+
+export const FactoryV2SettingsSchema = z.object({
+  slotProfileIds: z.partialRecord(FactoryV2SlotSchema, nullableString).default({}),
+  autoOpenPanel: z.boolean().default(true),
+  cleanupWorktreeOnFinish: z.boolean().default(true),
+  remoteDockerEnabled: z.boolean().default(false),
+  remoteDockerHost: z.string().default(""),
+  remotePreviewDomain: z.string().default(""),
+  remoteBaseDir: z.string().default("/var/tmp/paseo-factory-runs"),
+  previewTtlMinutes: z.number().int().min(10).max(1440).default(120),
+});
+export type FactoryV2Settings = z.infer<typeof FactoryV2SettingsSchema>;
+export const DEFAULT_FACTORY_V2_SETTINGS: FactoryV2Settings = FactoryV2SettingsSchema.parse({});
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function readOptionalProfileId(value: unknown): string | null | undefined {
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    return trimmed.length > 0 ? trimmed : null;
+  }
+  if (value === null) return null;
+  return undefined;
+}
+
+export function migrateFactoryV2Settings(values: unknown, fromVersion: number): FactoryV2Settings {
+  if (!isRecord(values)) return DEFAULT_FACTORY_V2_SETTINGS;
+  if (fromVersion >= 2) {
+    const parsed = FactoryV2SettingsSchema.safeParse(values);
+    if (parsed.success) return parsed.data;
+  }
+
+  const slotProfileIds: Partial<Record<FactoryV2Slot, string | null>> = {};
+  if (isRecord(values.slotProfileIds)) {
+    for (const slot of FACTORY_V2_SLOTS) {
+      const id = readOptionalProfileId(values.slotProfileIds[slot]);
+      if (id !== undefined) slotProfileIds[slot] = id;
+    }
+  } else if (isRecord(values.roleProfileIds)) {
+    const planner = readOptionalProfileId(values.roleProfileIds.architect) ??
+      readOptionalProfileId(values.roleProfileIds.supervisor);
+    const builder = readOptionalProfileId(values.roleProfileIds.developer) ??
+      readOptionalProfileId(values.roleProfileIds.lead);
+    const reviewer = readOptionalProfileId(values.roleProfileIds.reviewer) ??
+      readOptionalProfileId(values.roleProfileIds.tester);
+    if (planner !== undefined) slotProfileIds.planner = planner;
+    if (builder !== undefined) slotProfileIds.builder = builder;
+    if (reviewer !== undefined) slotProfileIds.reviewer = reviewer;
+  }
+
+  const previewTtlCandidate = typeof values.previewTtlMinutes === "number" &&
+      Number.isInteger(values.previewTtlMinutes) &&
+      values.previewTtlMinutes >= 10 &&
+      values.previewTtlMinutes <= 1440
+    ? values.previewTtlMinutes
+    : undefined;
+
+  return FactoryV2SettingsSchema.parse({
+    slotProfileIds,
+    autoOpenPanel: typeof values.autoOpenPanel === "boolean" ? values.autoOpenPanel : undefined,
+    cleanupWorktreeOnFinish: typeof values.cleanupWorktreeOnFinish === "boolean"
+      ? values.cleanupWorktreeOnFinish
+      : typeof values.cleanupWorktreeByDefault === "boolean"
+        ? values.cleanupWorktreeByDefault
+        : undefined,
+    remoteDockerEnabled: typeof values.remoteDockerEnabled === "boolean"
+      ? values.remoteDockerEnabled
+      : values.previewRuntimeMode === "remote-docker",
+    remoteDockerHost: typeof values.remoteDockerHost === "string" ? values.remoteDockerHost : undefined,
+    remotePreviewDomain: typeof values.remotePreviewDomain === "string" ? values.remotePreviewDomain : undefined,
+    remoteBaseDir: typeof values.remoteBaseDir === "string" && values.remoteBaseDir.trim().length > 0
+      ? values.remoteBaseDir
+      : undefined,
+    previewTtlMinutes: previewTtlCandidate,
+  });
+}
+
+export const factoryV2Settings = defineSettings({
+  id: FACTORY_V2_SETTINGS_ID,
+  scope: "host",
+  version: 2,
+  schema: FactoryV2SettingsSchema,
+  migrate: migrateFactoryV2Settings,
+});
+
+export const FactoryV2QuestionSchema = z.object({
+  id: z.string().min(1),
+  prompt: z.string().min(1),
+  options: z.array(z.string().min(1)).default([]),
+});
+export type FactoryV2Question = z.infer<typeof FactoryV2QuestionSchema>;
+
+export const FactoryV2PlanSchema = z.object({
+  summary: z.string().min(1),
+  steps: z.array(z.string().min(1)).min(1).max(8),
+  acceptance: z.array(z.string().min(1)).min(1).max(8),
+  commands: z.array(z.string().min(1)).max(6).default([]),
+  affectedAreas: z.array(z.string().min(1)).max(12).default([]),
+  questions: z.array(FactoryV2QuestionSchema).max(3).default([]),
+});
+export type FactoryV2Plan = z.infer<typeof FactoryV2PlanSchema>;
+
+export const FactoryV2CheckRunSchema = z.object({
+  id: z.string().min(1),
+  command: z.string().min(1),
+  kind: FactoryV2CheckKindSchema,
+  exitCode: z.number().int(),
+  passed: nonNegativeInt.optional(),
+  failed: nonNegativeInt.optional(),
+  skipped: nonNegativeInt.optional(),
+  durationMs: nonNegativeInt,
+  summary: z.string(),
+  logUrl: nullableString,
+  at: z.string(),
+  source: FactoryV2ExecutionSourceSchema,
+});
+export type FactoryV2CheckRun = z.infer<typeof FactoryV2CheckRunSchema>;
+
+export const FactoryV2PreviewSchema = z.object({
+  status: FactoryV2PreviewStatusSchema,
+  source: FactoryV2ExecutionSourceSchema,
+  url: nullableString,
+  note: nullableString,
+  updatedAt: z.string(),
+});
+export type FactoryV2Preview = z.infer<typeof FactoryV2PreviewSchema>;
+
+export const FactoryV2BuildReportSchema = z.object({
+  summary: z.string().min(1),
+  changedFiles: strings,
+  commitSha: nullableString,
+  at: z.string(),
+});
+export type FactoryV2BuildReport = z.infer<typeof FactoryV2BuildReportSchema>;
+
+export const FactoryV2ReviewReportSchema = z.object({
+  verdict: FactoryV2ReviewVerdictSchema,
+  summary: z.string().min(1),
+  blockers: strings,
+  advisories: strings,
+  unverified: strings,
+  commitSha: nullableString,
+  at: z.string(),
+}).superRefine((value, ctx) => {
+  if (value.verdict === "rework" && value.blockers.length === 0) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["blockers"],
+      message: "verdict 为 rework 时必须至少包含一条 P0/P1 阻断项（blockers）",
+    });
+  }
+  if (value.verdict === "approved" && value.blockers.length > 0) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["blockers"],
+      message: "verdict 为 approved 时 blockers 必须为空，非阻断建议请放入 advisories",
+    });
+  }
+});
+export type FactoryV2ReviewReport = z.infer<typeof FactoryV2ReviewReportSchema>;
+
+export const FactoryV2DeliverySchema = z.object({
+  mode: FactoryV2DeliveryModeSchema,
+  targetBranch: nullableString,
+  prUrl: nullableString,
+  commitSha: nullableString,
+  worktreeCleaned: z.boolean(),
+  summary: z.string(),
+  at: z.string(),
+});
+export type FactoryV2Delivery = z.infer<typeof FactoryV2DeliverySchema>;
+
+export const FactoryV2EventSchema = z.object({
+  id: z.string().min(1),
+  at: z.string(),
+  phase: FactoryV2PhaseSchema,
+  slot: FactoryV2EventActorSchema,
+  kind: z.string().min(1),
+  detail: z.string(),
+});
+export type FactoryV2Event = z.infer<typeof FactoryV2EventSchema>;
+
+export const FactoryRunV2Schema = z.object({
+  id: z.string().min(1),
+  revision: nonNegativeInt.default(0),
+  projectId: z.string().min(1),
+  projectName: z.string(),
+  workspaceId: z.string().min(1),
+  workspaceName: z.string(),
+  cwd: z.string().min(1),
+  branch: z.string().min(1),
+  baseSha: nullableString,
+  title: z.string(),
+  requirement: z.string(),
+  phase: FactoryV2PhaseSchema,
+  status: FactoryV2StatusSchema,
+  plan: FactoryV2PlanSchema.nullable().default(null),
+  planAnswers: z.record(z.string(), z.string()).default({}),
+  build: FactoryV2BuildReportSchema.nullable().default(null),
+  checkRuns: z.array(FactoryV2CheckRunSchema).default([]),
+  preview: FactoryV2PreviewSchema.nullable().default(null),
+  review: FactoryV2ReviewReportSchema.nullable().default(null),
+  reworkRound: nonNegativeInt.default(0),
+  maxRework: z.number().int().min(0).max(5).default(FACTORY_V2_MAX_REWORK),
+  activeSlot: FactoryV2SlotSchema.nullable().default(null),
+  activeAgentId: nullableString.default(null),
+  lastError: nullableString.default(null),
+  delivery: FactoryV2DeliverySchema.nullable().default(null),
+  events: z.array(FactoryV2EventSchema).default([]),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+  completedAt: nullableString.default(null),
+  skipPlanConfirm: z.boolean().optional(),
+  slotAgentIds: z.partialRecord(FactoryV2SlotSchema, z.string()).optional(),
+});
+export type FactoryRunV2 = z.infer<typeof FactoryRunV2Schema>;
+
+export const FactoryLegacyRunSummarySchema = z.object({
+  id: z.string(),
+  title: z.string(),
+  projectName: z.string(),
+  status: z.string(),
+  currentStageId: z.string(),
+  updatedAt: z.string(),
+  prUrl: nullableString,
+  summary: nullableString,
+});
+export type FactoryLegacyRunSummary = z.infer<typeof FactoryLegacyRunSummarySchema>;
+
+export const FactoryV2SnapshotSchema = z.object({
+  runs: z.array(FactoryRunV2Schema),
+  legacyRuns: z.array(FactoryLegacyRunSummarySchema).default([]),
+  profiles: z.array(FactoryV2ProfileInfoSchema),
+  slotBindings: z.record(FactoryV2SlotSchema, nullableString),
+  settings: FactoryV2SettingsSchema,
+  updatedAt: z.string().optional(),
+});
+export type FactoryV2Snapshot = z.infer<typeof FactoryV2SnapshotSchema>;
+
+export const FactoryV2DiffFileSchema = z.object({
+  path: z.string(),
+  status: z.string(),
+  insertions: nonNegativeInt,
+  deletions: nonNegativeInt,
+});
+export type FactoryV2DiffFile = z.infer<typeof FactoryV2DiffFileSchema>;
+
+export const FactoryV2DiffSchema = z.object({
+  branch: z.string(),
+  baseSha: nullableString,
+  stat: z.string(),
+  files: z.array(FactoryV2DiffFileSchema),
+  patch: z.string(),
+  truncated: z.boolean().optional(),
+});
+export type FactoryV2Diff = z.infer<typeof FactoryV2DiffSchema>;
+
+export const FactoryV2TimelineDataSchema = z.object({
+  runId: z.string(),
+  workspaceId: z.string(),
+  title: z.string(),
+  phase: FactoryV2PhaseSchema,
+  status: FactoryV2StatusSchema,
+  activeSlot: FactoryV2SlotSchema.nullable().default(null),
+  reworkRound: nonNegativeInt.default(0),
+  maxRework: nonNegativeInt.default(FACTORY_V2_MAX_REWORK),
+  summary: z.string(),
+});
+export type FactoryV2TimelineData = z.infer<typeof FactoryV2TimelineDataSchema>;
+
+export function isFactoryV2TerminalPhase(phase: FactoryV2Phase): boolean {
+  return phase === "done" || phase === "canceled";
+}
+
+export function isFactoryV2ActiveStatus(status: FactoryV2Status): boolean {
+  return status !== "done" && status !== "canceled";
+}
+
+export function factoryV2PhaseIndex(phase: FactoryV2Phase): number {
+  switch (phase) {
+    case "prepare":
+      return 0;
+    case "build":
+      return 1;
+    case "review":
+      return 2;
+    case "done":
+      return 3;
+    case "canceled":
+      return -1;
+  }
+}
+
+const snapshotFilter = z.object({
+  workspaceId: z.string().optional(),
+  projectId: z.string().optional(),
+});
+const runOutput = z.object({ run: FactoryRunV2Schema });
+
+export const factoryV2SnapshotRpc = defineRpc({
+  name: "factory-v2.snapshot",
+  input: snapshotFilter,
+  output: FactoryV2SnapshotSchema,
+});
+
+export const factoryV2WatchSubscription = defineSubscription({
+  name: "factory-v2.watch",
+  input: snapshotFilter,
+  event: FactoryV2SnapshotSchema,
+});
+
+export const factoryV2StartRunRpc = defineRpc({
+  name: "factory-v2.start-run",
+  input: z.object({
+    projectId: z.string().min(1),
+    title: z.string().trim().max(120).optional(),
+    requirement: z.string().refine((value) => value.trim().length > 0, "请提供文字需求"),
+    baseBranch: z.string().trim().min(1).optional(),
+    skipPlanConfirm: z.boolean().optional(),
+  }),
+  output: runOutput,
+});
+
+export const factoryV2ApprovePlanRpc = defineRpc({
+  name: "factory-v2.approve-plan",
+  input: z.object({
+    runId: z.string().min(1),
+    expectedRevision: nonNegativeInt,
+    answers: z.record(z.string(), z.string()).optional(),
+    note: z.string().max(4000).optional(),
+  }),
+  output: runOutput,
+});
+
+export const factoryV2RevisePlanRpc = defineRpc({
+  name: "factory-v2.revise-plan",
+  input: z.object({
+    runId: z.string().min(1),
+    expectedRevision: nonNegativeInt,
+    feedback: z.string().trim().min(1, "请提供方案修改意见").max(4000),
+  }),
+  output: runOutput,
+});
+
+export const factoryV2AcceptRunRpc = defineRpc({
+  name: "factory-v2.accept-run",
+  input: z.object({
+    runId: z.string().min(1),
+    expectedRevision: nonNegativeInt,
+    mode: FactoryV2DeliveryModeSchema,
+    targetBranch: z.string().trim().min(1).optional(),
+    prTitle: z.string().trim().max(200).optional(),
+    prBody: z.string().max(16000).optional(),
+    cleanupWorktree: z.boolean().optional(),
+    note: z.string().max(4000).optional(),
+  }),
+  output: runOutput,
+});
+
+export const factoryV2RequestChangesRpc = defineRpc({
+  name: "factory-v2.request-changes",
+  input: z.object({
+    runId: z.string().min(1),
+    expectedRevision: nonNegativeInt,
+    feedback: z.string().trim().max(4000).default(""),
+    selectedAdvisories: z.array(z.string().min(1)).default([]),
+  }).refine(
+    (value) => value.feedback.length > 0 || value.selectedAdvisories.length > 0,
+    "请填写修改意见或勾选至少一条建议",
+  ),
+  output: runOutput,
+});
+
+export const factoryV2DiscardRunRpc = defineRpc({
+  name: "factory-v2.discard-run",
+  input: z.object({
+    runId: z.string().min(1),
+    expectedRevision: nonNegativeInt,
+    reason: z.string().trim().max(1000).optional(),
+    cleanupWorktree: z.boolean().optional(),
+  }),
+  output: runOutput,
+});
+
+export const factoryV2ControlRunRpc = defineRpc({
+  name: "factory-v2.control-run",
+  input: z.object({
+    runId: z.string().min(1),
+    expectedRevision: nonNegativeInt,
+    action: FactoryV2ControlActionSchema,
+    note: z.string().max(2000).optional(),
+  }),
+  output: runOutput,
+});
+
+export const factoryV2RunChecksRpc = defineRpc({
+  name: "factory-v2.run-checks",
+  input: z.object({
+    runId: z.string().min(1),
+    command: z.string().trim().min(1).optional(),
+    withPreview: z.boolean().optional(),
+  }),
+  output: z.object({
+    run: FactoryRunV2Schema,
+    checkRun: FactoryV2CheckRunSchema.nullable().optional(),
+  }),
+});
+
+export const factoryV2DeleteRunsRpc = defineRpc({
+  name: "factory-v2.delete-runs",
+  input: z.object({
+    runIds: z.array(z.string().min(1)).min(1).max(50),
+  }),
+  output: z.object({
+    deletedIds: strings,
+    skippedIds: strings,
+  }),
+});
+
+export const factoryV2GetDiffRpc = defineRpc({
+  name: "factory-v2.get-diff",
+  input: z.object({
+    runId: z.string().min(1),
+  }),
+  output: FactoryV2DiffSchema,
+});
+
+export type FactoryV2SnapshotInput = z.infer<typeof factoryV2SnapshotRpc.input>;
+export type FactoryV2WatchInput = z.infer<typeof factoryV2WatchSubscription.input>;
+export type FactoryV2StartRunInput = z.infer<typeof factoryV2StartRunRpc.input>;
+export type FactoryV2ApprovePlanInput = z.infer<typeof factoryV2ApprovePlanRpc.input>;
+export type FactoryV2RevisePlanInput = z.infer<typeof factoryV2RevisePlanRpc.input>;
+export type FactoryV2AcceptRunInput = z.infer<typeof factoryV2AcceptRunRpc.input>;
+export type FactoryV2RequestChangesInput = z.infer<typeof factoryV2RequestChangesRpc.input>;
+export type FactoryV2DiscardRunInput = z.infer<typeof factoryV2DiscardRunRpc.input>;
+export type FactoryV2ControlRunInput = z.infer<typeof factoryV2ControlRunRpc.input>;
+export type FactoryV2RunChecksInput = z.infer<typeof factoryV2RunChecksRpc.input>;
+export type FactoryV2DeleteRunsInput = z.infer<typeof factoryV2DeleteRunsRpc.input>;
+export type FactoryV2GetDiffInput = z.infer<typeof factoryV2GetDiffRpc.input>;

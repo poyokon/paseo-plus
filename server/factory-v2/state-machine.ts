@@ -1,0 +1,549 @@
+import {
+  FACTORY_V2_MAX_REWORK,
+  FactoryRunV2Schema,
+  FactoryV2BuildReportSchema,
+  FactoryV2CheckRunSchema,
+  FactoryV2DeliverySchema,
+  FactoryV2PlanSchema,
+  FactoryV2PreviewSchema,
+  FactoryV2ReviewReportSchema,
+  isFactoryV2TerminalPhase,
+  type FactoryRunV2,
+  type FactoryV2BuildReport,
+  type FactoryV2CheckRun,
+  type FactoryV2Delivery,
+  type FactoryV2EventActor,
+  type FactoryV2Plan,
+  type FactoryV2Preview,
+  type FactoryV2ReviewReport,
+  type FactoryV2Slot,
+} from "../../shared/factory-v2";
+
+const MAX_EVENTS = 200;
+const MAX_CHECK_RUNS = 50;
+
+export type CreateRunV2Input = {
+  id: string;
+  projectId: string;
+  projectName: string;
+  workspaceId: string;
+  workspaceName: string;
+  cwd: string;
+  branch: string;
+  baseSha?: string | null;
+  title?: string;
+  requirement: string;
+  maxRework?: number;
+  skipPlanConfirm?: boolean;
+};
+
+export type ApprovePlanOptions = {
+  answers?: Record<string, string>;
+  note?: string;
+};
+
+function deriveTitle(title: string | undefined, requirement: string): string {
+  const explicit = title?.trim();
+  if (explicit) return explicit.slice(0, 120);
+  const firstLine = requirement
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .find((line) => line.length > 0);
+  return (firstLine ?? "未命名任务").slice(0, 80);
+}
+
+function assertExpectedRevision(run: FactoryRunV2, expectedRevision: number): void {
+  if (run.revision !== expectedRevision) {
+    throw new Error(
+      `任务状态已变更（当前版本 v${run.revision}，请求版本 v${expectedRevision}），请刷新后重试`,
+    );
+  }
+}
+
+function assertNotTerminal(run: FactoryRunV2): void {
+  if (isFactoryV2TerminalPhase(run.phase)) {
+    throw new Error(`任务已处于终态（${run.phase}），无法继续变更`);
+  }
+}
+
+function cloneNext(run: FactoryRunV2, nowIso: string): FactoryRunV2 {
+  const next = structuredClone(run);
+  next.revision = run.revision + 1;
+  next.updatedAt = nowIso;
+  return next;
+}
+
+function appendEvent(
+  run: FactoryRunV2,
+  slot: FactoryV2EventActor,
+  kind: string,
+  detail: string,
+  nowIso: string,
+): void {
+  const id = `${run.id}:e${run.revision}:${run.events.length}`;
+  run.events.push({
+    id,
+    at: nowIso,
+    phase: run.phase,
+    slot,
+    kind,
+    detail,
+  });
+  if (run.events.length > MAX_EVENTS) {
+    run.events.splice(0, run.events.length - MAX_EVENTS);
+  }
+}
+
+function defaultSlotForPhase(run: FactoryRunV2): FactoryV2Slot | null {
+  if (run.phase === "prepare") return "planner";
+  if (run.phase === "build") return "builder";
+  return null;
+}
+
+export function createRunV2(input: CreateRunV2Input, nowIso: string): FactoryRunV2 {
+  const requirement = input.requirement.trim();
+  if (!requirement) {
+    throw new Error("请提供文字需求");
+  }
+  const title = deriveTitle(input.title, requirement);
+  const maxRework = input.maxRework ?? FACTORY_V2_MAX_REWORK;
+  const run = FactoryRunV2Schema.parse({
+    id: input.id,
+    revision: 0,
+    projectId: input.projectId,
+    projectName: input.projectName,
+    workspaceId: input.workspaceId,
+    workspaceName: input.workspaceName,
+    cwd: input.cwd,
+    branch: input.branch,
+    baseSha: input.baseSha ?? null,
+    title,
+    requirement,
+    phase: "prepare",
+    status: "running",
+    plan: null,
+    planAnswers: {},
+    build: null,
+    checkRuns: [],
+    preview: null,
+    review: null,
+    reworkRound: 0,
+    maxRework,
+    activeSlot: "planner",
+    activeAgentId: null,
+    lastError: null,
+    delivery: null,
+    events: [
+      {
+        id: `${input.id}:e0:0`,
+        at: nowIso,
+        phase: "prepare",
+        slot: "user",
+        kind: "run_created",
+        detail: `创建任务：${title}`,
+      },
+    ],
+    createdAt: nowIso,
+    updatedAt: nowIso,
+    completedAt: null,
+    ...(input.skipPlanConfirm ? { skipPlanConfirm: true } : {}),
+    slotAgentIds: {},
+  });
+  return run;
+}
+
+export function bindSlotAgent(
+  run: FactoryRunV2,
+  slot: FactoryV2Slot,
+  agentId: string,
+  nowIso: string,
+): FactoryRunV2 {
+  assertNotTerminal(run);
+  if (run.status !== "running") {
+    throw new Error(`任务当前状态为 ${run.status}，无法绑定执行会话`);
+  }
+  const next = cloneNext(run, nowIso);
+  next.activeSlot = slot;
+  next.activeAgentId = agentId;
+  next.slotAgentIds = { ...next.slotAgentIds, [slot]: agentId };
+  appendEvent(next, slot, "agent_bound", `已分配会话 ${agentId}`, nowIso);
+  return next;
+}
+
+export function recordPlan(
+  run: FactoryRunV2,
+  plan: FactoryV2Plan,
+  nowIso: string,
+): FactoryRunV2 {
+  assertNotTerminal(run);
+  if (run.phase !== "prepare" || run.status !== "running" || run.activeSlot !== "planner") {
+    throw new Error(`当前阶段（${run.phase}/${run.status}/${run.activeSlot ?? "none"}）不能提交规划方案`);
+  }
+  const parsed = FactoryV2PlanSchema.parse(plan);
+  const next = cloneNext(run, nowIso);
+  next.plan = parsed;
+  next.lastError = null;
+  if (run.skipPlanConfirm) {
+    next.phase = "build";
+    next.status = "running";
+    next.activeSlot = "builder";
+    next.activeAgentId = null;
+    appendEvent(next, "planner", "plan_submitted", `方案已生成并自动进入开发：${parsed.summary}`, nowIso);
+    return next;
+  }
+  next.phase = "prepare";
+  next.status = "needs_input";
+  next.activeSlot = null;
+  next.activeAgentId = null;
+  appendEvent(next, "planner", "plan_submitted", `方案待确认：${parsed.summary}`, nowIso);
+  return next;
+}
+
+export function approvePlan(
+  run: FactoryRunV2,
+  expectedRevision: number,
+  options: ApprovePlanOptions | undefined,
+  nowIso: string,
+): FactoryRunV2 {
+  assertExpectedRevision(run, expectedRevision);
+  assertNotTerminal(run);
+  if (run.phase !== "prepare" || run.status !== "needs_input" || !run.plan) {
+    throw new Error(`当前状态（${run.phase}/${run.status}）无法批准方案`);
+  }
+  const next = cloneNext(run, nowIso);
+  if (options?.answers) {
+    next.planAnswers = { ...next.planAnswers, ...options.answers };
+  }
+  next.phase = "build";
+  next.status = "running";
+  next.activeSlot = "builder";
+  next.activeAgentId = null;
+  next.lastError = null;
+  const note = options?.note?.trim();
+  appendEvent(
+    next,
+    "user",
+    "plan_approved",
+    note ? `已批准方案并进入开发：${note}` : "已批准方案并进入开发",
+    nowIso,
+  );
+  return next;
+}
+
+export function revisePlan(
+  run: FactoryRunV2,
+  expectedRevision: number,
+  feedback: string,
+  nowIso: string,
+): FactoryRunV2 {
+  assertExpectedRevision(run, expectedRevision);
+  assertNotTerminal(run);
+  if (run.phase !== "prepare" || !["needs_input", "interrupted", "failed"].includes(run.status)) {
+    throw new Error(`当前状态（${run.phase}/${run.status}）无法重新规划`);
+  }
+  const trimmed = feedback.trim();
+  if (!trimmed) {
+    throw new Error("请提供方案修改意见");
+  }
+  const next = cloneNext(run, nowIso);
+  next.phase = "prepare";
+  next.status = "running";
+  next.activeSlot = "planner";
+  next.activeAgentId = null;
+  next.lastError = null;
+  appendEvent(next, "user", "plan_revised", trimmed, nowIso);
+  return next;
+}
+
+export function recordCheckRun(
+  run: FactoryRunV2,
+  checkRun: FactoryV2CheckRun,
+  preview: FactoryV2Preview | null | undefined,
+  nowIso: string,
+): FactoryRunV2 {
+  assertNotTerminal(run);
+  const parsedCheck = FactoryV2CheckRunSchema.parse(checkRun);
+  const next = cloneNext(run, nowIso);
+  next.checkRuns.push(parsedCheck);
+  if (next.checkRuns.length > MAX_CHECK_RUNS) {
+    next.checkRuns.splice(0, next.checkRuns.length - MAX_CHECK_RUNS);
+  }
+  if (preview !== undefined) {
+    next.preview = preview ? FactoryV2PreviewSchema.parse(preview) : null;
+  }
+  const verdictText = parsedCheck.exitCode === 0 ? "通过" : `失败 (exit ${parsedCheck.exitCode})`;
+  appendEvent(
+    next,
+    "host",
+    "check_run",
+    `${parsedCheck.command} ${verdictText}：${parsedCheck.summary}`,
+    nowIso,
+  );
+  return next;
+}
+
+export function recordPreview(
+  run: FactoryRunV2,
+  preview: FactoryV2Preview,
+  nowIso: string,
+): FactoryRunV2 {
+  assertNotTerminal(run);
+  const parsedPreview = FactoryV2PreviewSchema.parse(preview);
+  const next = cloneNext(run, nowIso);
+  next.preview = parsedPreview;
+  appendEvent(
+    next,
+    "host",
+    "preview_updated",
+    parsedPreview.url
+      ? `预览就绪 (${parsedPreview.source})：${parsedPreview.url}`
+      : `预览状态：${parsedPreview.status}${parsedPreview.note ? `（${parsedPreview.note}）` : ""}`,
+    nowIso,
+  );
+  return next;
+}
+
+export function recordBuild(
+  run: FactoryRunV2,
+  buildReport: FactoryV2BuildReport,
+  nowIso: string,
+): FactoryRunV2 {
+  assertNotTerminal(run);
+  if (run.phase !== "build" || run.status !== "running" || run.activeSlot !== "builder") {
+    throw new Error(`当前状态（${run.phase}/${run.status}/${run.activeSlot ?? "none"}）不能提交开发结果`);
+  }
+  const parsed = FactoryV2BuildReportSchema.parse(buildReport);
+  const next = cloneNext(run, nowIso);
+  next.build = parsed;
+  next.phase = "build";
+  next.status = "running";
+  next.activeSlot = "reviewer";
+  next.activeAgentId = null;
+  next.lastError = null;
+  appendEvent(next, "builder", "build_submitted", `提交开发结果：${parsed.summary}`, nowIso);
+  return next;
+}
+
+export function recordReview(
+  run: FactoryRunV2,
+  reviewReport: FactoryV2ReviewReport,
+  nowIso: string,
+): FactoryRunV2 {
+  assertNotTerminal(run);
+  if (run.phase !== "build" || run.status !== "running" || run.activeSlot !== "reviewer") {
+    throw new Error(`当前状态（${run.phase}/${run.status}/${run.activeSlot ?? "none"}）不能提交复核结果`);
+  }
+  const parsed = FactoryV2ReviewReportSchema.parse(reviewReport);
+  const next = cloneNext(run, nowIso);
+  next.review = parsed;
+  next.lastError = null;
+  if (parsed.verdict === "rework" && parsed.blockers.length > 0 && run.reworkRound < run.maxRework) {
+    next.reworkRound = run.reworkRound + 1;
+    next.phase = "build";
+    next.status = "running";
+    next.activeSlot = "builder";
+    next.activeAgentId = null;
+    appendEvent(
+      next,
+      "reviewer",
+      "review_rework",
+      `发现 ${parsed.blockers.length} 项阻断问题，自动返工（第 ${next.reworkRound}/${next.maxRework} 轮）：${parsed.summary}`,
+      nowIso,
+    );
+    return next;
+  }
+  next.phase = "review";
+  next.status = "ready";
+  next.activeSlot = null;
+  next.activeAgentId = null;
+  const hitCap = parsed.verdict === "rework" && parsed.blockers.length > 0;
+  appendEvent(
+    next,
+    "reviewer",
+    hitCap ? "review_cap_reached" : "review_ready",
+    hitCap
+      ? `已达自动返工上限（${run.reworkRound}/${run.maxRework}），转交人工验收裁决：${parsed.summary}`
+      : `独立复核通过，等待验收交付：${parsed.summary}`,
+    nowIso,
+  );
+  return next;
+}
+
+export function requestChangesFromReview(
+  run: FactoryRunV2,
+  expectedRevision: number,
+  feedback: string,
+  selectedAdvisories: readonly string[],
+  nowIso: string,
+): FactoryRunV2 {
+  assertExpectedRevision(run, expectedRevision);
+  assertNotTerminal(run);
+  if (run.phase !== "review" || !["ready", "interrupted", "failed"].includes(run.status)) {
+    throw new Error(`当前状态（${run.phase}/${run.status}）无法发起修改`);
+  }
+  const trimmedFeedback = feedback.trim();
+  const advisories = selectedAdvisories.map((item) => item.trim()).filter((item) => item.length > 0);
+  if (!trimmedFeedback && advisories.length === 0) {
+    throw new Error("请填写修改意见或勾选至少一条建议");
+  }
+  const next = cloneNext(run, nowIso);
+  next.phase = "build";
+  next.status = "running";
+  next.reworkRound = 0;
+  next.activeSlot = "builder";
+  next.activeAgentId = null;
+  next.lastError = null;
+  const parts: string[] = [];
+  if (trimmedFeedback) parts.push(trimmedFeedback);
+  if (advisories.length > 0) parts.push(`采纳建议：${advisories.join("；")}`);
+  appendEvent(next, "user", "changes_requested", parts.join("\n"), nowIso);
+  return next;
+}
+
+export function completeDelivery(
+  run: FactoryRunV2,
+  expectedRevision: number,
+  delivery: FactoryV2Delivery,
+  nowIso: string,
+): FactoryRunV2 {
+  assertExpectedRevision(run, expectedRevision);
+  assertNotTerminal(run);
+  if (run.phase !== "review" || !["ready", "interrupted", "failed"].includes(run.status)) {
+    throw new Error(`当前状态（${run.phase}/${run.status}）无法完成交付`);
+  }
+  const parsed = FactoryV2DeliverySchema.parse(delivery);
+  const next = cloneNext(run, nowIso);
+  next.delivery = parsed;
+  next.phase = "done";
+  next.status = "done";
+  next.activeSlot = null;
+  next.activeAgentId = null;
+  next.lastError = null;
+  next.completedAt = nowIso;
+  appendEvent(next, "user", "delivery_completed", parsed.summary, nowIso);
+  return next;
+}
+
+export function discardRun(
+  run: FactoryRunV2,
+  expectedRevision: number,
+  reason: string | undefined,
+  nowIso: string,
+): FactoryRunV2 {
+  assertExpectedRevision(run, expectedRevision);
+  assertNotTerminal(run);
+  const next = cloneNext(run, nowIso);
+  next.phase = "canceled";
+  next.status = "canceled";
+  next.activeSlot = null;
+  next.activeAgentId = null;
+  next.completedAt = nowIso;
+  const trimmed = reason?.trim();
+  appendEvent(next, "user", "run_discarded", trimmed ? `已放弃任务：${trimmed}` : "已放弃任务", nowIso);
+  return next;
+}
+
+export function pauseRun(
+  run: FactoryRunV2,
+  expectedRevision: number,
+  note: string | undefined,
+  nowIso: string,
+): FactoryRunV2 {
+  assertExpectedRevision(run, expectedRevision);
+  assertNotTerminal(run);
+  if (run.status !== "running") {
+    throw new Error(`当前状态（${run.status}）无法暂停`);
+  }
+  const next = cloneNext(run, nowIso);
+  next.status = "interrupted";
+  next.activeSlot = run.activeSlot ?? defaultSlotForPhase(run);
+  next.activeAgentId = null;
+  const trimmed = note?.trim();
+  appendEvent(next, "user", "run_paused", trimmed ? `已暂停：${trimmed}` : "用户暂停执行", nowIso);
+  return next;
+}
+
+export function markInterrupted(
+  run: FactoryRunV2,
+  reason: string,
+  nowIso: string,
+): FactoryRunV2 {
+  assertNotTerminal(run);
+  if (run.status !== "running") {
+    throw new Error(`当前状态（${run.status}）无需标记中断`);
+  }
+  const next = cloneNext(run, nowIso);
+  next.status = "interrupted";
+  next.activeSlot = run.activeSlot ?? defaultSlotForPhase(run);
+  next.activeAgentId = null;
+  next.lastError = reason.trim() || "服务重启导致任务中断，可一键续跑";
+  appendEvent(next, "host", "run_interrupted", next.lastError, nowIso);
+  return next;
+}
+
+export function resumeRun(
+  run: FactoryRunV2,
+  expectedRevision: number,
+  note: string | undefined,
+  nowIso: string,
+): FactoryRunV2 {
+  assertExpectedRevision(run, expectedRevision);
+  assertNotTerminal(run);
+  if (run.status !== "interrupted") {
+    throw new Error(`当前状态（${run.status}）无法续跑`);
+  }
+  const next = cloneNext(run, nowIso);
+  next.lastError = null;
+  next.activeAgentId = null;
+  if (run.phase === "review") {
+    next.status = "ready";
+    next.activeSlot = null;
+  } else {
+    next.status = "running";
+    next.activeSlot = run.activeSlot ?? defaultSlotForPhase(run);
+  }
+  const trimmed = note?.trim();
+  appendEvent(next, "user", "run_resumed", trimmed ? `续跑任务：${trimmed}` : "一键续跑任务", nowIso);
+  return next;
+}
+
+export function failRun(
+  run: FactoryRunV2,
+  error: string,
+  nowIso: string,
+): FactoryRunV2 {
+  assertNotTerminal(run);
+  const next = cloneNext(run, nowIso);
+  next.status = "failed";
+  next.activeSlot = run.activeSlot ?? defaultSlotForPhase(run);
+  next.activeAgentId = null;
+  next.lastError = error.trim() || "执行失败";
+  appendEvent(next, "host", "run_failed", next.lastError, nowIso);
+  return next;
+}
+
+export function retryRun(
+  run: FactoryRunV2,
+  expectedRevision: number,
+  note: string | undefined,
+  nowIso: string,
+): FactoryRunV2 {
+  assertExpectedRevision(run, expectedRevision);
+  assertNotTerminal(run);
+  if (run.status !== "failed" && run.status !== "interrupted") {
+    throw new Error(`当前状态（${run.status}）无法重试`);
+  }
+  const next = cloneNext(run, nowIso);
+  next.lastError = null;
+  next.activeAgentId = null;
+  if (run.phase === "review") {
+    next.status = "ready";
+    next.activeSlot = null;
+  } else {
+    next.status = "running";
+    next.activeSlot = run.activeSlot ?? defaultSlotForPhase(run);
+  }
+  const trimmed = note?.trim();
+  appendEvent(next, "user", "run_retried", trimmed ? `重试当前阶段：${trimmed}` : "重试当前阶段", nowIso);
+  return next;
+}

@@ -1,11 +1,10 @@
 import type { PluginButtonRegistration, PluginClientContext, PluginText } from "@getpaseo/plugin/client";
 import { AutoReviewSettingsScreen } from "./client/auto-review-settings";
-import { FactoryWorkspacePanel } from "./client/factory/panel";
-import { FactoryOverviewScreen, FactorySidebarItem } from "./client/factory/screen";
-import { FactorySettingsScreen } from "./client/factory/settings-screen";
-import { connectFactoryStore, openFactoryPanel, withFactoryStore } from "./client/factory/store";
-import { FactoryTimelineCard } from "./client/factory/timeline-card";
-import { FactoryWorkspaceBadge } from "./client/factory/workspace-badge";
+import { FactoryV2WorkspacePanel } from "./client/factory-v2/panel";
+import { FactoryV2OverviewScreen, FactoryV2SidebarItem } from "./client/factory-v2/screen";
+import { FactoryV2SettingsScreen } from "./client/factory-v2/settings";
+import { connectFactoryV2Store, openFactoryV2Panel, withFactoryV2Store } from "./client/factory-v2/store";
+import { FactoryV2WorkspaceBadge } from "./client/factory-v2/workspace-badge";
 import { FingerprintAgentPanel } from "./client/fingerprint/panel";
 import { mountFingerprintPills } from "./client/fingerprint/pills";
 import { FingerprintSettingsScreen } from "./client/fingerprint/settings-screen";
@@ -26,9 +25,10 @@ import {
 import { GroupedSidebarView } from "./client/sidebar-view/view";
 import { autoReviewSettings } from "./shared/auto-review";
 import {
-  FACTORY_PANEL_ID, FACTORY_SCREEN_ID, FACTORY_SETTINGS_ID, FACTORY_TIMELINE_KIND,
-  FACTORY_TIMELINE_VERSION, FactoryTimelineDataSchema,
-} from "./shared/factory";
+  FACTORY_V2_PANEL_ID,
+  FACTORY_V2_SCREEN_ID,
+  FACTORY_V2_SETTINGS_ID,
+} from "./shared/factory-v2";
 import {
   FINGERPRINT_PANEL_ID,
   FINGERPRINT_SETTINGS_ID,
@@ -50,7 +50,7 @@ function registerFactoryHeaderButtons(client: PluginClientContext) {
       workspaceId,
       button: {
         title: "打开软件工厂看板", icon: "Factory",
-        behavior: { kind: "action", onPress: () => openFactoryPanel(client.workspaceLayout(workspaceId)) },
+        behavior: { kind: "action", onPress: () => openFactoryV2Panel(client.workspaceLayout(workspaceId)) },
       },
     }));
   }
@@ -128,39 +128,35 @@ function registerFactoryHeaderButtons(client: PluginClientContext) {
 
 export default function contribute(client: PluginClientContext) {
   const removeFactoryPanel = client.addWorkspacePanel({
-    id: FACTORY_PANEL_ID, title: "软件工厂", icon: "Factory", locations: ["workspace", "explorer"],
-    Component: withFactoryStore(client, FactoryWorkspacePanel),
+    id: FACTORY_V2_PANEL_ID, title: "软件工厂", icon: "Factory", locations: ["workspace", "explorer"],
+    Component: withFactoryV2Store(client, FactoryV2WorkspacePanel),
   });
   const removeFactoryScreen = client.addScreen({
-    id: FACTORY_SCREEN_ID, title: "软件工厂总览", Component: withFactoryStore(client, FactoryOverviewScreen),
+    id: FACTORY_V2_SCREEN_ID, title: "软件工厂总览", Component: withFactoryV2Store(client, FactoryV2OverviewScreen),
   });
   const removeFactorySidebar = client.addSidebarHeaderItem({
-    id: FACTORY_SCREEN_ID, title: "软件工厂", Component: withFactoryStore(client, FactorySidebarItem),
+    id: FACTORY_V2_SCREEN_ID, title: "软件工厂", Component: withFactoryV2Store(client, FactoryV2SidebarItem),
   });
   const removeFactoryBadge = client.addWorkspaceRowBadgeItem({
-    id: FACTORY_PANEL_ID, title: "软件工厂", icon: "Factory", Component: withFactoryStore(client, FactoryWorkspaceBadge),
+    id: FACTORY_V2_PANEL_ID, title: "软件工厂", icon: "Factory", Component: withFactoryV2Store(client, FactoryV2WorkspaceBadge),
   });
   const removeFactorySettings = client.addSettingsScreen({
-    id: FACTORY_SETTINGS_ID, title: "软件工厂", icon: "Factory", Component: withFactoryStore(client, FactorySettingsScreen),
+    id: FACTORY_V2_SETTINGS_ID, title: "软件工厂", icon: "Factory", Component: withFactoryV2Store(client, FactoryV2SettingsScreen),
   });
   const removeFactoryWorkspaceCommand = client.addCommandCenterItem({
     id: "open-software-factory-panel", title: "打开软件工厂看板", icon: "Factory", context: "workspace",
-    onSelect: ({ workspaceLayout }) => openFactoryPanel(workspaceLayout),
+    onSelect: ({ workspaceLayout }) => openFactoryV2Panel(workspaceLayout),
   });
   const removeFactoryOverviewCommand = client.addCommandCenterItem({
     id: "open-software-factory-overview", title: "打开软件工厂总览", icon: "Factory", context: "global",
-    onSelect: ({ openScreen }) => openScreen({ screenId: FACTORY_SCREEN_ID }),
+    onSelect: ({ openScreen }) => openScreen({ screenId: FACTORY_V2_SCREEN_ID }),
   });
   const removeFactorySlashCommand = client.addSlashCommand({
     name: "factory", description: "打开当前 Workspace 软件工厂看板", argumentHint: "", context: "workspace",
-    onSubmit: ({ workspaceLayout }) => openFactoryPanel(workspaceLayout),
-  });
-  const removeFactoryTimeline = client.addTimelineRenderer({
-    kind: FACTORY_TIMELINE_KIND, version: FACTORY_TIMELINE_VERSION,
-    schema: FactoryTimelineDataSchema, Component: withFactoryStore(client, FactoryTimelineCard),
+    onSubmit: ({ workspaceLayout }) => openFactoryV2Panel(workspaceLayout),
   });
   const removeFactoryHeaderButtons = registerFactoryHeaderButtons(client);
-  const stopFactoryStore = connectFactoryStore(client);
+  const stopFactoryStore = connectFactoryV2Store(client);
   const removeRepository = client.addNewWorkspaceItem({ id: "repository", Component: RepositoryField });
   const removeIsolation = client.addNewWorkspaceItem({ id: "repository-isolation", Component: RepositoryIsolationField });
   const removeSettings = client.addSettingsScreen({
@@ -300,7 +296,6 @@ export default function contribute(client: PluginClientContext) {
   return () => {
     stopFactoryStore();
     removeFactoryHeaderButtons();
-    removeFactoryTimeline();
     removeFactorySlashCommand();
     removeFactoryOverviewCommand();
     removeFactoryWorkspaceCommand();

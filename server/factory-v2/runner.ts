@@ -1,0 +1,1162 @@
+import { randomUUID } from "node:crypto";
+import type { PluginNotifications } from "@getpaseo/plugin/server";
+import {
+  DEFAULT_FACTORY_V2_SETTINGS,
+  FACTORY_V2_RUN_LABEL,
+  FACTORY_V2_SLOT_LABEL,
+  FACTORY_V2_SLOT_LABELS,
+  FactoryV2SnapshotSchema,
+  type FactoryRunV2,
+  type FactoryV2AcceptRunInput,
+  type FactoryV2ApprovePlanInput,
+  type FactoryV2CheckRun,
+  type FactoryV2ControlRunInput,
+  type FactoryV2DeleteRunsInput,
+  type FactoryV2Diff,
+  type FactoryV2DiscardRunInput,
+  type FactoryV2GetDiffInput,
+  type FactoryV2Preview,
+  type FactoryV2ProfileInfo,
+  type FactoryV2RequestChangesInput,
+  type FactoryV2RevisePlanInput,
+  type FactoryV2RunChecksInput,
+  type FactoryV2Settings,
+  type FactoryV2Slot,
+  type FactoryV2Snapshot,
+  type FactoryV2SnapshotInput,
+  type FactoryV2StartRunInput,
+  type FactoryV2WatchInput,
+} from "../../shared/factory-v2";
+import {
+  deliverRun,
+  discardDelivery,
+  resolveProjectRepoRoot,
+  type DeliveryCommandRunner,
+} from "./delivery";
+import { HostChecksManager } from "./host-checks";
+import {
+  buildSlotAgentConfig,
+  readV2Profiles,
+  resolveSlotBindings,
+  resolveSlotProfile,
+  toV2ProfileInfo,
+  type PaseoApi,
+} from "./profiles";
+import {
+  approvePlan as applyApprovePlan,
+  bindSlotAgent,
+  completeDelivery,
+  createRunV2,
+  discardRun as applyDiscardRun,
+  failRun,
+  markInterrupted,
+  pauseRun,
+  recordBuild,
+  recordCheckRun,
+  recordPlan,
+  recordPreview,
+  recordReview,
+  requestChangesFromReview,
+  resumeRun,
+  retryRun,
+  revisePlan as applyRevisePlan,
+} from "./state-machine";
+import { FactoryV2Store, retainRunsV2 } from "./store";
+import {
+  FACTORY_V2_TOOL_NAMES,
+  type FactoryV2RunChecksInput as ToolRunChecksInput,
+  type FactoryV2RunChecksResult,
+  type FactoryV2SubmitBuildInput,
+  type FactoryV2SubmitPlanInput,
+  type FactoryV2SubmitReviewInput,
+  type FactoryV2ToolAck,
+  type FactoryV2ToolHandlers,
+  type FactoryV2ToolName,
+} from "./tools";
+import {
+  detectVerificationCommands,
+  prepareProjectWorktree,
+} from "./workspace-prep";
+
+type AgentHandle = ReturnType<PaseoApi["agents"]["ref"]>;
+
+type WorktreeMeta = {
+  projectCwd: string;
+  ownershipToken: string;
+  detectedCommands: string[];
+};
+
+type Subscriber = {
+  filter: FactoryV2WatchInput;
+  push: (snapshot: FactoryV2Snapshot) => Promise<void>;
+  stop: () => void;
+};
+
+type SubmissionTracker = {
+  slot: FactoryV2Slot;
+  expectedTool: FactoryV2ToolName;
+  received: boolean;
+};
+
+export type FactoryV2RunnerOptions = {
+  settings: () => Promise<FactoryV2Settings>;
+  notifications?: PluginNotifications;
+  store?: FactoryV2Store;
+  hostChecks?: HostChecksManager;
+  prepareWorktree?: typeof prepareProjectWorktree;
+  deliver?: typeof deliverRun;
+  discard?: typeof discardDelivery;
+  detectCommands?: typeof detectVerificationCommands;
+  now?: () => string;
+  exec?: DeliveryCommandRunner;
+  turnTimeoutMs?: number;
+};
+
+const DEFAULT_TURN_TIMEOUT_MS = 15 * 60_000;
+
+function formatError(error: unknown): string {
+  if (error instanceof Error && error.message.trim().length > 0) {
+    return error.message.trim();
+  }
+  return String(error);
+}
+
+function expectedToolForSlot(slot: FactoryV2Slot): FactoryV2ToolName {
+  if (slot === "planner") return FACTORY_V2_TOOL_NAMES.submitPlan;
+  if (slot === "builder") return FACTORY_V2_TOOL_NAMES.submitBuild;
+  return FACTORY_V2_TOOL_NAMES.submitReview;
+}
+
+function latestUserFeedback(run: FactoryRunV2, kind: string): string | null {
+  for (let index = run.events.length - 1; index >= 0; index -= 1) {
+    const event = run.events[index];
+    if (event.kind === kind && event.detail.trim().length > 0) {
+      return event.detail.trim();
+    }
+  }
+  return null;
+}
+
+function buildSlotPrompt(
+  run: FactoryRunV2,
+  slot: FactoryV2Slot,
+  detectedCommands: readonly string[],
+): string {
+  const header = [
+    `任务标题：${run.title}`,
+    `项目：${run.projectName}`,
+    `隔离分支：${run.branch}`,
+    `用户需求：\n${run.requirement}`,
+  ];
+
+  if (slot === "planner") {
+    const revisionFeedback = latestUserFeedback(run, "plan_revised");
+    const lines = [
+      ...header,
+      detectedCommands.length > 0
+        ? `自动探测到的候选校验命令：${detectedCommands.join(" , ")}`
+        : "未自动探测到校验命令，请根据仓库结构补充合理命令。",
+    ];
+    if (run.plan) {
+      lines.push(`上一版方案摘要：${run.plan.summary}`);
+    }
+    if (revisionFeedback) {
+      lines.push(`用户修改意见：\n${revisionFeedback}`);
+    }
+    lines.push(
+      `请只读调研仓库，不要修改代码，完成后必须调用工具 ${FACTORY_V2_TOOL_NAMES.submitPlan} 提交结构化实现方案。`,
+    );
+    return lines.join("\n\n");
+  }
+
+  if (slot === "builder") {
+    const lines = [...header];
+    if (run.plan) {
+      lines.push(
+        `已批准方案摘要：${run.plan.summary}`,
+        `实现步骤：\n${run.plan.steps.map((step, index) => `${index + 1}. ${step}`).join("\n")}`,
+        `验收标准：\n${run.plan.acceptance.map((item) => `- ${item}`).join("\n")}`,
+      );
+      if (run.plan.commands.length > 0) {
+        lines.push(`推荐验证命令：${run.plan.commands.join(" , ")}`);
+      }
+    }
+    const answerEntries = Object.entries(run.planAnswers);
+    if (answerEntries.length > 0) {
+      lines.push(
+        `用户澄清答复：\n${answerEntries.map(([key, value]) => `- ${key}: ${value}`).join("\n")}`,
+      );
+    }
+    if (run.reworkRound > 0 && run.review && run.review.blockers.length > 0) {
+      lines.push(
+        `独立复核返工要求（第 ${run.reworkRound}/${run.maxRework} 轮，请逐项修复以下 P0/P1 阻断项）：\n${run.review.blockers.map((item, index) => `${index + 1}. ${item}`).join("\n")}`,
+      );
+    } else {
+      const userChanges = latestUserFeedback(run, "changes_requested");
+      if (userChanges) {
+        lines.push(`用户验收阶段新增修改要求：\n${userChanges}`);
+      }
+    }
+    lines.push(
+      `请在隔离工作树中完成实现，并调用 ${FACTORY_V2_TOOL_NAMES.runChecks} 由宿主直接执行构建与测试验证；完成后必须调用 ${FACTORY_V2_TOOL_NAMES.submitBuild} 提交开发报告。`,
+    );
+    return lines.join("\n\n");
+  }
+
+  const lines = [...header];
+  if (run.plan) {
+    lines.push(
+      `已批准方案摘要：${run.plan.summary}`,
+      `验收标准：\n${run.plan.acceptance.map((item) => `- ${item}`).join("\n")}`,
+    );
+  }
+  if (run.build) {
+    lines.push(
+      `编码提交摘要：${run.build.summary}`,
+      run.build.changedFiles.length > 0
+        ? `变更文件：${run.build.changedFiles.join(", ")}`
+        : "变更文件列表为空，请通过 git diff 核实。",
+    );
+  }
+  const recentChecks = run.checkRuns.slice(-5);
+  if (recentChecks.length > 0) {
+    lines.push(
+      `最近宿主实跑检查记录：\n${recentChecks.map((check) => `- ${check.command} (exit ${check.exitCode}): ${check.summary}`).join("\n")}`,
+    );
+  }
+  lines.push(
+    `当前返工轮次：${run.reworkRound}/${run.maxRework}。请以独立复核视角审查代码变更，可调用 ${FACTORY_V2_TOOL_NAMES.runChecks} 复验测试；切勿直接改动业务代码。`,
+    `完成后必须调用 ${FACTORY_V2_TOOL_NAMES.submitReview}：仅将 P0/P1 真实缺陷放入 blockers（若 verdict="rework" 则 blockers 必须非空）；P2 建议放入 advisories（若 verdict="approved" 则 blockers 必须为空）。`,
+  );
+  return lines.join("\n\n");
+}
+
+function buildReminderPrompt(slot: FactoryV2Slot, expectedTool: FactoryV2ToolName): string {
+  return `你作为「${FACTORY_V2_SLOT_LABELS[slot]}」结束了本轮输出，但尚未调用结构化工具 ${expectedTool}。请立即调用 ${expectedTool} 提交本阶段结构化结果，不要只回复纯文本。`;
+}
+
+export class FactoryV2Runner {
+  private readonly store: FactoryV2Store;
+  private readonly hostChecks: HostChecksManager;
+  private readonly prepareWorktreeImpl: typeof prepareProjectWorktree;
+  private readonly deliverImpl: typeof deliverRun;
+  private readonly discardImpl: typeof discardDelivery;
+  private readonly detectCommandsImpl: typeof detectVerificationCommands;
+  private readonly readSettingsImpl: () => Promise<FactoryV2Settings>;
+  private readonly notifications?: PluginNotifications;
+  private readonly now: () => string;
+  private readonly exec?: DeliveryCommandRunner;
+  private readonly turnTimeoutMs: number;
+
+  private readonly runs = new Map<string, FactoryRunV2>();
+  private readonly runQueues = new Map<string, Promise<unknown>>();
+  private readonly worktreeMeta = new Map<string, WorktreeMeta>();
+  private readonly agentBindings = new Map<string, { runId: string; slot: FactoryV2Slot }>();
+  private readonly pendingSubmissions = new Map<string, SubmissionTracker>();
+  private readonly turnTokens = new Map<string, number>();
+  private readonly turnAborts = new Map<string, AbortController>();
+  private readonly activeLoops = new Map<string, Promise<void>>();
+  private readonly subscribers = new Set<Subscriber>();
+
+  private loaded = false;
+  private loadingPromise: Promise<void> | null = null;
+  private lastPaseo: PaseoApi | null = null;
+  private cachedSettings: FactoryV2Settings | null = null;
+  private closed = false;
+
+  constructor(options: FactoryV2RunnerOptions) {
+    this.readSettingsImpl = options.settings;
+    this.notifications = options.notifications;
+    this.store = options.store ?? new FactoryV2Store();
+    this.hostChecks = options.hostChecks ?? new HostChecksManager({ now: options.now });
+    this.prepareWorktreeImpl = options.prepareWorktree ?? prepareProjectWorktree;
+    this.deliverImpl = options.deliver ?? deliverRun;
+    this.discardImpl = options.discard ?? discardDelivery;
+    this.detectCommandsImpl = options.detectCommands ?? detectVerificationCommands;
+    this.now = options.now ?? (() => new Date().toISOString());
+    this.exec = options.exec;
+    this.turnTimeoutMs = options.turnTimeoutMs ?? DEFAULT_TURN_TIMEOUT_MS;
+  }
+
+  getToolHandlers(): FactoryV2ToolHandlers {
+    return {
+      onSubmitPlan: (agentId, input) => this.handleToolSubmitPlan(agentId, input),
+      onRunChecks: (agentId, input) => this.handleToolRunChecks(agentId, input),
+      onSubmitBuild: (agentId, input) => this.handleToolSubmitBuild(agentId, input),
+      onSubmitReview: (agentId, input) => this.handleToolSubmitReview(agentId, input),
+    };
+  }
+
+  updateSettings(next: FactoryV2Settings): void {
+    this.cachedSettings = next;
+    void this.broadcast();
+  }
+
+  async getRun(runId: string): Promise<FactoryRunV2 | null> {
+    await this.ensureLoaded();
+    const run = this.runs.get(runId);
+    return run ? structuredClone(run) : null;
+  }
+
+  async waitForIdle(runId?: string): Promise<void> {
+    if (runId) {
+      const loop = this.activeLoops.get(runId);
+      if (loop) await loop;
+      const queued = this.runQueues.get(runId);
+      if (queued) await queued.catch(() => {});
+      return;
+    }
+    while (this.activeLoops.size > 0) {
+      await Promise.all([...this.activeLoops.values()]);
+    }
+    await Promise.all([...this.runQueues.values()].map((task) => task.catch(() => {})));
+  }
+
+  private async ensureLoaded(): Promise<void> {
+    if (this.loaded) return;
+    if (!this.loadingPromise) {
+      this.loadingPromise = this.loadFromDisk();
+    }
+    await this.loadingPromise;
+  }
+
+  private async loadFromDisk(): Promise<void> {
+    const loadedRuns = await this.store.load();
+    let recovered = false;
+    const timestamp = this.now();
+    for (const loadedRun of loadedRuns) {
+      const next =
+        loadedRun.status === "running"
+          ? markInterrupted(loadedRun, "服务重启导致任务中断，点击「一键续跑」可从当前阶段继续", timestamp)
+          : loadedRun;
+      if (next !== loadedRun) {
+        recovered = true;
+      }
+      this.runs.set(next.id, next);
+      if (next.slotAgentIds) {
+        for (const [slot, agentId] of Object.entries(next.slotAgentIds)) {
+          if (agentId && (slot === "planner" || slot === "builder" || slot === "reviewer")) {
+            this.agentBindings.set(agentId, { runId: next.id, slot });
+          }
+        }
+      }
+    }
+    if (recovered && !this.store.storageWarning) {
+      await this.store.save(this.runs.values());
+    }
+    this.loaded = true;
+  }
+
+  private async readSettings(): Promise<FactoryV2Settings> {
+    if (this.cachedSettings) return this.cachedSettings;
+    try {
+      const loaded = await this.readSettingsImpl();
+      this.cachedSettings = loaded;
+      return loaded;
+    } catch {
+      return DEFAULT_FACTORY_V2_SETTINGS;
+    }
+  }
+
+  private enqueue<T>(runId: string, operation: () => Promise<T>): Promise<T> {
+    const previous = this.runQueues.get(runId) ?? Promise.resolve();
+    const current = previous.catch(() => {}).then(operation);
+    const tracked = current.finally(() => {
+      if (this.runQueues.get(runId) === tracked) {
+        this.runQueues.delete(runId);
+      }
+    });
+    this.runQueues.set(runId, tracked);
+    return current;
+  }
+
+  private currentTurnToken(runId: string): number {
+    return this.turnTokens.get(runId) ?? 0;
+  }
+
+  private bumpTurnToken(runId: string): number {
+    const next = this.currentTurnToken(runId) + 1;
+    this.turnTokens.set(runId, next);
+    const controller = this.turnAborts.get(runId);
+    if (controller) {
+      this.turnAborts.delete(runId);
+      controller.abort();
+    }
+    return next;
+  }
+
+  private async raceWaitForFinish(
+    agent: AgentHandle,
+    signal: AbortSignal,
+  ): Promise<Awaited<ReturnType<AgentHandle["waitForFinish"]>> | null> {
+    if (signal.aborted) return null;
+    let onAbort: (() => void) | null = null;
+    const aborted = new Promise<null>((resolve) => {
+      onAbort = () => resolve(null);
+      signal.addEventListener("abort", onAbort, { once: true });
+    });
+    const waitPromise = agent.waitForFinish(this.turnTimeoutMs);
+    waitPromise.catch(() => {});
+    try {
+      return await Promise.race([waitPromise, aborted]);
+    } finally {
+      if (onAbort) signal.removeEventListener("abort", onAbort);
+    }
+  }
+
+  private requireRun(runId: string): FactoryRunV2 {
+    const run = this.runs.get(runId);
+    if (!run) {
+      throw new Error(`未找到工厂任务：${runId}`);
+    }
+    return run;
+  }
+
+  private async commitRun(next: FactoryRunV2): Promise<FactoryRunV2> {
+    this.runs.set(next.id, next);
+    await this.store.save(this.runs.values());
+    void this.broadcast();
+    return structuredClone(next);
+  }
+
+  private async notify(title: string, body: string): Promise<void> {
+    if (!this.notifications) return;
+    await this.notifications.send({ title, body }).catch(() => {});
+  }
+
+  private async buildSnapshot(filter: FactoryV2SnapshotInput, paseo?: PaseoApi | null): Promise<FactoryV2Snapshot> {
+    await this.ensureLoaded();
+    const activePaseo = paseo ?? this.lastPaseo;
+    const settings = await this.readSettings();
+    let profiles: FactoryV2ProfileInfo[] = [];
+    if (activePaseo) {
+      try {
+        const rawProfiles = await readV2Profiles(activePaseo);
+        profiles = rawProfiles.map(toV2ProfileInfo);
+      } catch {
+        profiles = [];
+      }
+    }
+    const slotBindings = resolveSlotBindings(profiles, settings.slotProfileIds);
+    const legacyRuns = await this.store.loadLegacySummaries();
+    const filteredRuns = retainRunsV2(this.runs.values()).filter((run) => {
+      if (filter.workspaceId && run.workspaceId !== filter.workspaceId) return false;
+      if (filter.projectId && run.projectId !== filter.projectId) return false;
+      return true;
+    });
+    return FactoryV2SnapshotSchema.parse({
+      runs: filteredRuns,
+      legacyRuns,
+      profiles,
+      slotBindings,
+      settings,
+      updatedAt: this.now(),
+    });
+  }
+
+  private async broadcast(): Promise<void> {
+    if (this.closed || this.subscribers.size === 0) return;
+    const targets = [...this.subscribers];
+    await Promise.all(
+      targets.map(async (subscriber) => {
+        try {
+          const snap = await this.buildSnapshot(subscriber.filter, this.lastPaseo);
+          await subscriber.push(snap);
+        } catch {
+          this.subscribers.delete(subscriber);
+          subscriber.stop();
+        }
+      }),
+    );
+  }
+
+  async snapshot(filter: FactoryV2SnapshotInput = {}, paseo?: PaseoApi): Promise<FactoryV2Snapshot> {
+    if (paseo) this.lastPaseo = paseo;
+    return this.buildSnapshot(filter, paseo);
+  }
+
+  async subscribe(
+    filter: FactoryV2WatchInput,
+    push: (snapshot: FactoryV2Snapshot) => Promise<void>,
+    signal: AbortSignal,
+    paseo: PaseoApi,
+    onDone?: (error?: unknown) => void,
+  ): Promise<void> {
+    this.lastPaseo = paseo;
+    let settled = false;
+    const finish = (error?: unknown) => {
+      if (settled) return;
+      settled = true;
+      this.subscribers.delete(subscriber);
+      onDone?.(error);
+    };
+    const subscriber: Subscriber = {
+      filter,
+      push,
+      stop: () => finish(),
+    };
+    if (signal.aborted) {
+      finish();
+      return;
+    }
+    this.subscribers.add(subscriber);
+    signal.addEventListener("abort", () => finish(), { once: true });
+    try {
+      const initial = await this.buildSnapshot(filter, paseo);
+      if (!signal.aborted) {
+        await push(initial);
+      }
+    } catch (error) {
+      finish(error);
+    }
+  }
+
+  async startRun(input: FactoryV2StartRunInput, paseo: PaseoApi): Promise<FactoryRunV2> {
+    await this.ensureLoaded();
+    this.lastPaseo = paseo;
+    const runId = randomUUID();
+    const rawTitle =
+      input.title?.trim() ||
+      input.requirement
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .find((line) => line.length > 0)
+        ?.slice(0, 80) ||
+      "factory-task";
+
+    const prepared = await this.prepareWorktreeImpl({
+      projectId: input.projectId,
+      title: rawTitle,
+      baseBranch: input.baseBranch,
+      paseo,
+      runId,
+    });
+
+    this.worktreeMeta.set(runId, {
+      projectCwd: prepared.projectCwd,
+      ownershipToken: prepared.ownershipToken,
+      detectedCommands: prepared.verificationCommands,
+    });
+
+    const created = createRunV2(
+      {
+        id: runId,
+        projectId: prepared.projectId,
+        projectName: prepared.projectName,
+        workspaceId: prepared.workspaceId,
+        workspaceName: prepared.workspaceName,
+        cwd: prepared.cwd,
+        branch: prepared.branch,
+        baseSha: prepared.baseSha,
+        title: input.title,
+        requirement: input.requirement,
+        skipPlanConfirm: input.skipPlanConfirm,
+      },
+      this.now(),
+    );
+
+    const saved = await this.commitRun(created);
+    this.scheduleDrive(created.id, paseo);
+    return saved;
+  }
+
+  async approvePlan(input: FactoryV2ApprovePlanInput, paseo: PaseoApi): Promise<FactoryRunV2> {
+    await this.ensureLoaded();
+    this.lastPaseo = paseo;
+    const updated = await this.enqueue(input.runId, async () => {
+      const current = this.requireRun(input.runId);
+      const next = applyApprovePlan(
+        current,
+        input.expectedRevision,
+        { answers: input.answers, note: input.note },
+        this.now(),
+      );
+      return this.commitRun(next);
+    });
+    this.scheduleDrive(input.runId, paseo);
+    return updated;
+  }
+
+  async revisePlan(input: FactoryV2RevisePlanInput, paseo: PaseoApi): Promise<FactoryRunV2> {
+    await this.ensureLoaded();
+    this.lastPaseo = paseo;
+    const updated = await this.enqueue(input.runId, async () => {
+      const current = this.requireRun(input.runId);
+      const next = applyRevisePlan(current, input.expectedRevision, input.feedback, this.now());
+      return this.commitRun(next);
+    });
+    this.scheduleDrive(input.runId, paseo);
+    return updated;
+  }
+
+  async acceptRun(input: FactoryV2AcceptRunInput, paseo: PaseoApi): Promise<FactoryRunV2> {
+    await this.ensureLoaded();
+    this.lastPaseo = paseo;
+    return this.enqueue(input.runId, async () => {
+      const current = this.requireRun(input.runId);
+      if (current.revision !== input.expectedRevision) {
+        throw new Error(
+          `任务状态已变更（当前版本 v${current.revision}，请求版本 v${input.expectedRevision}），请刷新后重试`,
+        );
+      }
+      if (current.phase !== "review" || !["ready", "interrupted", "failed"].includes(current.status)) {
+        throw new Error(`当前状态（${current.phase}/${current.status}）无法采纳交付`);
+      }
+
+      const settings = await this.readSettings();
+      const shouldCleanup =
+        input.cleanupWorktree ?? (input.mode === "keep-branch" ? false : settings.cleanupWorktreeOnFinish);
+      if (shouldCleanup) {
+        await this.hostChecks.releaseRunPreview(current.id).catch(() => {});
+      }
+
+      const meta = this.worktreeMeta.get(current.id);
+      const delivery = await this.deliverImpl({
+        run: current,
+        mode: input.mode,
+        projectCwd: meta?.projectCwd,
+        targetBranch: input.targetBranch,
+        prTitle: input.prTitle,
+        prBody: input.prBody,
+        note: input.note,
+        cleanupWorktree: shouldCleanup,
+        ownershipToken: meta?.ownershipToken,
+        paseo,
+        exec: this.exec,
+        now: this.now,
+      });
+
+      await this.hostChecks.releaseRunPreview(current.id).catch(() => {});
+      const next = completeDelivery(current, input.expectedRevision, delivery, this.now());
+      return this.commitRun(next);
+    });
+  }
+
+  async requestChanges(input: FactoryV2RequestChangesInput, paseo: PaseoApi): Promise<FactoryRunV2> {
+    await this.ensureLoaded();
+    this.lastPaseo = paseo;
+    const updated = await this.enqueue(input.runId, async () => {
+      const current = this.requireRun(input.runId);
+      const next = requestChangesFromReview(
+        current,
+        input.expectedRevision,
+        input.feedback,
+        input.selectedAdvisories,
+        this.now(),
+      );
+      return this.commitRun(next);
+    });
+    this.scheduleDrive(input.runId, paseo);
+    return updated;
+  }
+
+  async discardRun(input: FactoryV2DiscardRunInput, paseo: PaseoApi): Promise<FactoryRunV2> {
+    await this.ensureLoaded();
+    this.lastPaseo = paseo;
+    return this.enqueue(input.runId, async () => {
+      const current = this.requireRun(input.runId);
+      const canceled = applyDiscardRun(current, input.expectedRevision, input.reason, this.now());
+      this.bumpTurnToken(current.id);
+      this.pendingSubmissions.delete(current.id);
+      await this.interruptActiveAgent(current, paseo);
+      await this.hostChecks.releaseRunPreview(current.id).catch(() => {});
+
+      const settings = await this.readSettings();
+      const shouldCleanup = input.cleanupWorktree ?? settings.cleanupWorktreeOnFinish;
+      if (shouldCleanup) {
+        const meta = this.worktreeMeta.get(current.id);
+        const projectCwd =
+          meta?.projectCwd ?? (await resolveProjectRepoRoot(current.cwd, this.exec).catch(() => null));
+        if (projectCwd) {
+          await this.discardImpl({
+            workspaceId: current.workspaceId,
+            cwd: current.cwd,
+            projectCwd,
+            branch: current.branch,
+            ownershipToken: meta?.ownershipToken,
+            paseo,
+            exec: this.exec,
+          }).catch(() => {});
+        }
+      }
+      return this.commitRun(canceled);
+    });
+  }
+
+  async controlRun(input: FactoryV2ControlRunInput, paseo: PaseoApi): Promise<FactoryRunV2> {
+    await this.ensureLoaded();
+    this.lastPaseo = paseo;
+    const updated = await this.enqueue(input.runId, async () => {
+      const current = this.requireRun(input.runId);
+      if (input.action === "pause") {
+        const paused = pauseRun(current, input.expectedRevision, input.note, this.now());
+        this.bumpTurnToken(current.id);
+        this.pendingSubmissions.delete(current.id);
+        await this.interruptActiveAgent(current, paseo);
+        return this.commitRun(paused);
+      }
+      if (input.action === "resume") {
+        const resumed = resumeRun(current, input.expectedRevision, input.note, this.now());
+        return this.commitRun(resumed);
+      }
+      const retried = retryRun(current, input.expectedRevision, input.note, this.now());
+      this.bumpTurnToken(current.id);
+      this.pendingSubmissions.delete(current.id);
+      return this.commitRun(retried);
+    });
+
+    if (updated.status === "running" && updated.activeSlot) {
+      this.scheduleDrive(updated.id, paseo);
+    }
+    return updated;
+  }
+
+  async runChecks(
+    input: FactoryV2RunChecksInput,
+    paseo?: PaseoApi,
+  ): Promise<{ run: FactoryRunV2; checkRun: FactoryV2CheckRun | null }> {
+    await this.ensureLoaded();
+    if (paseo) this.lastPaseo = paseo;
+    return this.enqueue(input.runId, async () => {
+      const current = this.requireRun(input.runId);
+      const command = await this.resolveCheckCommand(current, input.command);
+      let checkRun: FactoryV2CheckRun | null = null;
+      let preview: FactoryV2Preview | undefined;
+
+      if (command) {
+        checkRun = await this.hostChecks.runHostCheck({
+          runId: current.id,
+          cwd: current.cwd,
+          command,
+        });
+      } else if (!input.withPreview) {
+        throw new Error("未配置或探测到可执行的验证命令，请显式指定 command");
+      }
+
+      if (input.withPreview) {
+        const settings = await this.readSettings();
+        preview = await this.hostChecks.syncHybridPreview({
+          runId: current.id,
+          cwd: current.cwd,
+          settings,
+        });
+      }
+
+      const next = checkRun
+        ? recordCheckRun(current, checkRun, preview, this.now())
+        : recordPreview(current, preview!, this.now());
+      const saved = await this.commitRun(next);
+      return { run: saved, checkRun };
+    });
+  }
+
+  async deleteRuns(input: FactoryV2DeleteRunsInput): Promise<{ deletedIds: string[]; skippedIds: string[] }> {
+    await this.ensureLoaded();
+    const deletedIds: string[] = [];
+    const skippedIds: string[] = [];
+    for (const runId of input.runIds) {
+      const existing = this.runs.get(runId);
+      if (!existing || existing.status === "running") {
+        skippedIds.push(runId);
+        continue;
+      }
+      this.runs.delete(runId);
+      this.worktreeMeta.delete(runId);
+      this.pendingSubmissions.delete(runId);
+      for (const [agentId, binding] of [...this.agentBindings.entries()]) {
+        if (binding.runId === runId) {
+          this.agentBindings.delete(agentId);
+        }
+      }
+      await this.hostChecks.releaseRunPreview(runId).catch(() => {});
+      deletedIds.push(runId);
+    }
+    if (deletedIds.length > 0) {
+      await this.store.save(this.runs.values());
+      void this.broadcast();
+    }
+    return { deletedIds, skippedIds };
+  }
+
+  async getDiff(input: FactoryV2GetDiffInput): Promise<FactoryV2Diff> {
+    await this.ensureLoaded();
+    const current = this.requireRun(input.runId);
+    return this.hostChecks.collectWorktreeDiff({
+      cwd: current.cwd,
+      baseSha: current.baseSha,
+    });
+  }
+
+  async releaseWorkspacePreviews(workspaceId: string): Promise<void> {
+    await this.ensureLoaded();
+    for (const run of this.runs.values()) {
+      if (run.workspaceId === workspaceId) {
+        await this.hostChecks.releaseRunPreview(run.id).catch(() => {});
+      }
+    }
+  }
+
+  async close(): Promise<void> {
+    this.closed = true;
+    for (const controller of this.turnAborts.values()) {
+      controller.abort();
+    }
+    this.turnAborts.clear();
+    for (const subscriber of [...this.subscribers]) {
+      subscriber.stop();
+    }
+    this.subscribers.clear();
+    await this.hostChecks.close();
+  }
+
+  private resolveAgentBinding(agentId: string): { runId: string; slot: FactoryV2Slot } {
+    const direct = this.agentBindings.get(agentId);
+    if (direct) return direct;
+    for (const run of this.runs.values()) {
+      if (run.activeAgentId === agentId && run.activeSlot) {
+        return { runId: run.id, slot: run.activeSlot };
+      }
+      if (run.slotAgentIds) {
+        for (const [slot, mappedId] of Object.entries(run.slotAgentIds)) {
+          if (mappedId === agentId && (slot === "planner" || slot === "builder" || slot === "reviewer")) {
+            return { runId: run.id, slot };
+          }
+        }
+      }
+    }
+    throw new Error(`未找到与会话 ${agentId} 绑定的工厂任务`);
+  }
+
+  private markSubmissionReceived(runId: string, slot: FactoryV2Slot): void {
+    const tracker = this.pendingSubmissions.get(runId);
+    if (tracker && tracker.slot === slot) {
+      tracker.received = true;
+    }
+  }
+
+  private async handleToolSubmitPlan(agentId: string, input: FactoryV2SubmitPlanInput): Promise<FactoryV2ToolAck> {
+    await this.ensureLoaded();
+    const binding = this.resolveAgentBinding(agentId);
+    if (binding.slot !== "planner") {
+      throw new Error(`仅规划岗位可调用 ${FACTORY_V2_TOOL_NAMES.submitPlan}`);
+    }
+    const saved = await this.enqueue(binding.runId, async () => {
+      const current = this.requireRun(binding.runId);
+      const next = recordPlan(current, input, this.now());
+      this.markSubmissionReceived(binding.runId, "planner");
+      return this.commitRun(next);
+    });
+    if (saved.status === "needs_input") {
+      void this.notify("软件工厂｜方案待确认", `「${saved.title}」已生成实现方案，等待你确认后开始开发。`);
+    } else if (saved.status === "running" && this.lastPaseo && !this.activeLoops.has(saved.id)) {
+      this.scheduleDrive(saved.id, this.lastPaseo);
+    }
+    return { ok: true, phase: saved.phase, status: saved.status };
+  }
+
+  private async handleToolRunChecks(agentId: string, input: ToolRunChecksInput): Promise<FactoryV2RunChecksResult> {
+    await this.ensureLoaded();
+    const binding = this.resolveAgentBinding(agentId);
+    if (binding.slot !== "builder" && binding.slot !== "reviewer") {
+      throw new Error(`当前岗位（${binding.slot}）不支持执行检查命令`);
+    }
+    const { checkRun, run } = await this.runChecks({
+      runId: binding.runId,
+      command: input.command,
+      withPreview: input.withPreview,
+    });
+    const preview = run.preview;
+    return {
+      exitCode: checkRun ? checkRun.exitCode : 0,
+      command: checkRun?.command,
+      passed: checkRun?.passed,
+      failed: checkRun?.failed,
+      skipped: checkRun?.skipped,
+      durationMs: checkRun?.durationMs,
+      summary: checkRun ? checkRun.summary : preview?.note ?? "已刷新预览状态",
+      logUrl: checkRun?.logUrl ?? null,
+      source: checkRun?.source ?? preview?.source,
+      previewUrl: preview?.url ?? null,
+      previewStatus: preview?.status ?? null,
+      previewNote: preview?.note ?? null,
+    };
+  }
+
+  private async handleToolSubmitBuild(agentId: string, input: FactoryV2SubmitBuildInput): Promise<FactoryV2ToolAck> {
+    await this.ensureLoaded();
+    const binding = this.resolveAgentBinding(agentId);
+    if (binding.slot !== "builder") {
+      throw new Error(`仅编码岗位可调用 ${FACTORY_V2_TOOL_NAMES.submitBuild}`);
+    }
+    const saved = await this.enqueue(binding.runId, async () => {
+      const current = this.requireRun(binding.runId);
+      const next = recordBuild(
+        current,
+        {
+          summary: input.summary,
+          changedFiles: input.changedFiles,
+          commitSha: input.commitSha,
+          at: this.now(),
+        },
+        this.now(),
+      );
+      this.markSubmissionReceived(binding.runId, "builder");
+      return this.commitRun(next);
+    });
+    if (saved.status === "running" && this.lastPaseo && !this.activeLoops.has(saved.id)) {
+      this.scheduleDrive(saved.id, this.lastPaseo);
+    }
+    return { ok: true, phase: saved.phase, status: saved.status, activeSlot: saved.activeSlot };
+  }
+
+  private async handleToolSubmitReview(agentId: string, input: FactoryV2SubmitReviewInput): Promise<FactoryV2ToolAck> {
+    await this.ensureLoaded();
+    const binding = this.resolveAgentBinding(agentId);
+    if (binding.slot !== "reviewer") {
+      throw new Error(`仅独立复核岗位可调用 ${FACTORY_V2_TOOL_NAMES.submitReview}`);
+    }
+    const saved = await this.enqueue(binding.runId, async () => {
+      const current = this.requireRun(binding.runId);
+      const next = recordReview(
+        current,
+        {
+          verdict: input.verdict,
+          summary: input.summary,
+          blockers: input.blockers,
+          advisories: input.advisories,
+          unverified: input.unverified,
+          commitSha: input.commitSha,
+          at: this.now(),
+        },
+        this.now(),
+      );
+      this.markSubmissionReceived(binding.runId, "reviewer");
+      return this.commitRun(next);
+    });
+    if (saved.phase === "review" && saved.status === "ready") {
+      void this.notify("软件工厂｜等待验收交付", `「${saved.title}」已完成开发与独立复核，请验收交付。`);
+    } else if (saved.status === "running" && this.lastPaseo && !this.activeLoops.has(saved.id)) {
+      this.scheduleDrive(saved.id, this.lastPaseo);
+    }
+    return {
+      ok: true,
+      phase: saved.phase,
+      status: saved.status,
+      reworkRound: saved.reworkRound,
+    };
+  }
+
+  private async resolveCheckCommand(run: FactoryRunV2, explicitCommand?: string): Promise<string | null> {
+    const trimmed = explicitCommand?.trim();
+    if (trimmed) return trimmed;
+    const planCommand = run.plan?.commands.find((cmd) => cmd.trim().length > 0);
+    if (planCommand) return planCommand.trim();
+    const cached = this.worktreeMeta.get(run.id)?.detectedCommands;
+    if (cached && cached.length > 0) return cached[0];
+    const detected = await this.detectCommandsImpl(run.cwd).catch(() => []);
+    if (detected.length > 0) {
+      const meta = this.worktreeMeta.get(run.id);
+      if (meta) meta.detectedCommands = detected;
+      return detected[0];
+    }
+    return null;
+  }
+
+  private async interruptActiveAgent(run: FactoryRunV2, paseo: PaseoApi): Promise<void> {
+    if (!run.activeAgentId) return;
+    const agent = paseo.agents.ref(run.activeAgentId);
+    if (typeof agent.reload === "function") {
+      await agent.reload().catch(() => null);
+    }
+  }
+
+  private scheduleDrive(runId: string, paseo: PaseoApi): void {
+    if (this.closed || this.activeLoops.has(runId)) return;
+    const loop = this.driveRun(runId, paseo).finally(() => {
+      if (this.activeLoops.get(runId) === loop) {
+        this.activeLoops.delete(runId);
+      }
+      if (!this.closed) {
+        const latest = this.runs.get(runId);
+        const activePaseo = this.lastPaseo ?? paseo;
+        if (latest && latest.status === "running" && latest.activeSlot !== null && activePaseo) {
+          this.scheduleDrive(runId, activePaseo);
+        }
+      }
+    });
+    this.activeLoops.set(runId, loop);
+  }
+
+  private async resolveOrCreateSlotAgent(
+    run: FactoryRunV2,
+    slot: FactoryV2Slot,
+    prompt: string,
+    paseo: PaseoApi,
+  ): Promise<AgentHandle> {
+    const existingId = run.slotAgentIds?.[slot];
+    if (existingId) {
+      const existing = paseo.agents.ref(existingId);
+      const snapshot = await existing.refresh().catch(() => null);
+      if (snapshot && !snapshot.agent.archivedAt && !snapshot.agent.lastError) {
+        this.agentBindings.set(existingId, { runId: run.id, slot });
+        await existing.send(prompt, {
+          activeTurnBehavior: "queue",
+          messageId: randomUUID(),
+        });
+        return existing;
+      }
+    }
+
+    const settings = await this.readSettings();
+    const rawProfiles = await readV2Profiles(paseo);
+    const profileInfos = rawProfiles.map(toV2ProfileInfo);
+    const slotBindings = resolveSlotBindings(profileInfos, settings.slotProfileIds);
+    const profile = resolveSlotProfile(rawProfiles, slotBindings, slot);
+    if (!profile) {
+      throw new Error(`未找到「${FACTORY_V2_SLOT_LABELS[slot]}」对应的可用模型预设，请在软件工厂设置中配置`);
+    }
+
+    const agentId = randomUUID();
+    this.agentBindings.set(agentId, { runId: run.id, slot });
+    try {
+      const created = await paseo.workspaces.ref(run.workspaceId).agents.create({
+        agentId,
+        background: true,
+        config: buildSlotAgentConfig(profile, slot),
+        title: `工厂｜${FACTORY_V2_SLOT_LABELS[slot]}·${run.title}`.slice(0, 60),
+        labels: {
+          [FACTORY_V2_RUN_LABEL]: run.id,
+          [FACTORY_V2_SLOT_LABEL]: slot,
+        },
+        prompt,
+        clientMessageId: randomUUID(),
+      });
+      if (created.id !== agentId) {
+        this.agentBindings.delete(agentId);
+        this.agentBindings.set(created.id, { runId: run.id, slot });
+      }
+      return created;
+    } catch (error) {
+      this.agentBindings.delete(agentId);
+      throw error;
+    }
+  }
+
+  private async syncPreviewIfNeeded(runId: string): Promise<void> {
+    const current = this.runs.get(runId);
+    if (!current || current.phase !== "review" || current.status !== "ready" || current.preview !== null) {
+      return;
+    }
+    const settings = await this.readSettings();
+    const preview = await this.hostChecks
+      .syncHybridPreview({
+        runId: current.id,
+        cwd: current.cwd,
+        settings,
+      })
+      .catch(
+        (error): FactoryV2Preview => ({
+          status: "failed",
+          source: "local-host",
+          url: null,
+          note: `预览探测失败（不阻断验收）：${formatError(error).slice(0, 240)}`,
+          updatedAt: this.now(),
+        }),
+      );
+    await this.enqueue(runId, async () => {
+      const latest = this.runs.get(runId);
+      if (!latest || latest.phase !== "review" || latest.status !== "ready") return;
+      await this.commitRun(recordPreview(latest, preview, this.now()));
+    });
+  }
+
+  private async driveRun(runId: string, paseo: PaseoApi): Promise<void> {
+    while (!this.closed) {
+      const current = this.runs.get(runId);
+      if (!current || current.status !== "running" || !current.activeSlot) {
+        if (current && current.phase === "review" && current.status === "ready" && current.preview === null) {
+          await this.syncPreviewIfNeeded(runId);
+        }
+        return;
+      }
+
+      const slot = current.activeSlot;
+      const expectedTool = expectedToolForSlot(slot);
+      const token = this.currentTurnToken(runId);
+      const isCurrent = () => !this.closed && this.currentTurnToken(runId) === token;
+      const turnAbort = new AbortController();
+      this.turnAborts.set(runId, turnAbort);
+
+      try {
+        const meta = this.worktreeMeta.get(runId);
+        const detectedCommands =
+          meta?.detectedCommands ?? (await this.detectCommandsImpl(current.cwd).catch(() => []));
+        const prompt = buildSlotPrompt(current, slot, detectedCommands);
+        const tracker: SubmissionTracker = { slot, expectedTool, received: false };
+        this.pendingSubmissions.set(runId, tracker);
+
+        const agent = await this.resolveOrCreateSlotAgent(current, slot, prompt, paseo);
+        if (!isCurrent()) return;
+
+        this.agentBindings.set(agent.id, { runId, slot });
+        if (!tracker.received) {
+          await this.enqueue(runId, async () => {
+            if (!isCurrent() || tracker.received) return;
+            const latest = this.runs.get(runId);
+            if (!latest || latest.status !== "running" || latest.activeSlot !== slot) return;
+            await this.commitRun(bindSlotAgent(latest, slot, agent.id, this.now()));
+          });
+        }
+
+        let waitResult = await this.raceWaitForFinish(agent, turnAbort.signal);
+        await (this.runQueues.get(runId) ?? Promise.resolve()).catch(() => {});
+        if (!isCurrent() || waitResult === null) return;
+
+        if (!tracker.received && waitResult.status === "idle" && !waitResult.error) {
+          const latestBeforeReminder = this.runs.get(runId);
+          if (latestBeforeReminder?.status === "running" && latestBeforeReminder.activeSlot === slot) {
+            await agent.send(buildReminderPrompt(slot, expectedTool), {
+              activeTurnBehavior: "queue",
+              messageId: randomUUID(),
+            });
+            waitResult = await this.raceWaitForFinish(agent, turnAbort.signal);
+            await (this.runQueues.get(runId) ?? Promise.resolve()).catch(() => {});
+            if (!isCurrent() || waitResult === null) return;
+          }
+        }
+
+        if (this.pendingSubmissions.get(runId) === tracker) {
+          this.pendingSubmissions.delete(runId);
+        }
+
+        if (!tracker.received) {
+          const failureReason =
+            waitResult.status !== "idle" || waitResult.error
+              ? waitResult.error || `岗位会话异常结束（${waitResult.status}）`
+              : `「${FACTORY_V2_SLOT_LABELS[slot]}」未调用结构化工具 ${expectedTool}，已停止并可重试`;
+          await this.enqueue(runId, async () => {
+            if (!isCurrent()) return;
+            const latest = this.runs.get(runId);
+            if (!latest || latest.status !== "running") return;
+            await this.commitRun(failRun(latest, failureReason, this.now()));
+          });
+          return;
+        }
+      } catch (error) {
+        this.pendingSubmissions.delete(runId);
+        if (!isCurrent()) return;
+        await this.enqueue(runId, async () => {
+          if (!isCurrent()) return;
+          const latest = this.runs.get(runId);
+          if (!latest || latest.status !== "running") return;
+          await this.commitRun(failRun(latest, formatError(error), this.now()));
+        });
+        return;
+      } finally {
+        if (this.turnAborts.get(runId) === turnAbort) {
+          this.turnAborts.delete(runId);
+        }
+      }
+    }
+  }
+}
