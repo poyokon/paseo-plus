@@ -564,6 +564,12 @@ function stageTool(stage: FactoryStageId, op: Extract<Operation, { kind: "tool" 
     if (stage === "review") return /^(?:create_pull_request|update_pull_request|create_pull_request_review)$/.test(op.mcp.tool);
     return false;
   }
+  if (op.toolName === "factory_preview_status") {
+    return !op.detailType && TEST_STAGES.has(stage);
+  }
+  if (op.toolName === "factory_preview_sync" || op.toolName === "factory_preview_verify") {
+    return !op.detailType && (stage === "implement" || stage === "rework" || stage === "test");
+  }
   if (/^(?:view_file|read_file|view_file_outline|list_dir|grep_search|find_by_name|search_files)$/.test(op.toolName)) {
     if (/^(?:view_file|read_file|view_file_outline)$/.test(op.toolName) && !op.filePath) return false;
     return !op.detailType || op.detailType === "read" || op.detailType === "search";

@@ -785,8 +785,9 @@ test("service captures hook identity, registers contracts and releases hooks", a
   try {
     assert.equal(provider.id, FACTORY_PROVIDER_ID);
     assert.deepEqual(contracts.sort(), [
-      "factory.advise", "factory.appoint", "factory.control-run", "factory.delete-runs", "factory.manage", "factory.permission-shown",
-      "factory.resolve-gate", "factory.respond-permission", "factory.snapshot", "factory.start-run", "factory.watch",
+      "factory.advise", "factory.appoint", "factory.control-run", "factory.delete-runs", "factory.manage",
+      "factory.permission-shown", "factory.preview-action", "factory.preview-probe", "factory.resolve-gate",
+      "factory.respond-permission", "factory.snapshot", "factory.start-run", "factory.watch",
     ]);
     const snapshots: FactoryOverviewSnapshot[] = [];
     const controller = new AbortController();

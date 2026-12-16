@@ -221,16 +221,83 @@ const permissionEvent = z.object({
 });
 export type PermissionEvent = z.infer<typeof permissionEvent>;
 
+export const FACTORY_ENV_TARGETS = ["auto", "local", "remote-docker", "mac-local"] as const;
+export const FactoryEnvTargetSchema = z.enum(FACTORY_ENV_TARGETS);
+export type FactoryEnvTarget = z.infer<typeof FactoryEnvTargetSchema>;
+export const FACTORY_ENV_TARGET_LABELS: Record<FactoryEnvTarget, string> = {
+  auto: "自动按项目识别",
+  local: "本机内置引擎",
+  "remote-docker": "远端 Docker (SSH)",
+  "mac-local": "Mac 本机 / Lume",
+};
+export const FACTORY_PREVIEW_MODES = ["local", "remote-docker"] as const;
+export const FactoryPreviewModeSchema = z.enum(FACTORY_PREVIEW_MODES);
+export type FactoryPreviewMode = z.infer<typeof FactoryPreviewModeSchema>;
+export const FACTORY_PREVIEW_MODE_LABELS: Record<FactoryPreviewMode, string> = {
+  local: "本机内置引擎（默认 · 零配置）",
+  "remote-docker": "远端 Docker 主机（原生 SSH 直连）",
+};
+
 export const FactoryArtifactsSchema = z.object({
   changedFiles: strings,
   verificationCommands: strings,
   commitSha: nullableString,
   prUrl: nullableString,
   reviewUrl: nullableString,
+  previewUrl: nullableString.optional(),
+  reportUrl: nullableString.optional(),
+  videoUrl: nullableString.optional(),
 });
 export type FactoryArtifacts = z.infer<typeof FactoryArtifactsSchema>;
 const count = z.number().int().nonnegative();
 const reworkLimit = z.number().int().min(1).max(10);
+
+export const FactoryPreviewEnvSchema = z.object({
+  target: FactoryEnvTargetSchema,
+  kind: z.enum(["url", "vnc", "local-app"]).default("url"),
+  status: z.enum(["idle", "syncing", "building", "ready", "failed", "released"]),
+  leaseId: nullableString.default(null),
+  previewUrl: nullableString.default(null),
+  localLaunchTarget: nullableString.default(null),
+  cleanVmId: nullableString.default(null),
+  cleanVncUrl: nullableString.default(null),
+  hotReload: z.boolean().default(false),
+  durationMs: count.nullable().default(null),
+  syncedAt: nullableString.default(null),
+  expiresAt: nullableString.default(null),
+  lastError: nullableString.default(null),
+});
+export type FactoryPreviewEnv = z.infer<typeof FactoryPreviewEnvSchema>;
+
+export const FactoryTestReportSchema = z.object({
+  status: z.enum(["passed", "failed", "running", "skipped"]),
+  tier: z.enum(["fast", "e2e", "visual", "clean-vm"]).default("fast"),
+  passed: count.default(0),
+  failed: count.default(0),
+  skipped: count.default(0),
+  durationMs: count.nullable().default(null),
+  summary: z.string().default(""),
+  failedCases: z.array(z.string()).max(10).default([]),
+  consoleErrors: count.default(0),
+  http5xxCount: count.default(0),
+  reportUrl: nullableString.default(null),
+  videoUrl: nullableString.default(null),
+  updatedAt: z.string(),
+});
+export type FactoryTestReport = z.infer<typeof FactoryTestReportSchema>;
+
+export const FactoryReleaseStatusSchema = z.object({
+  kind: z.enum(["demo-url", "download-url"]).default("demo-url"),
+  url: nullableString.default(null),
+  status: z.enum(["unknown", "promoting", "live", "failed"]).default("unknown"),
+  deployedSha: nullableString.default(null),
+  targetSha: nullableString.default(null),
+  versionLabel: nullableString.default(null),
+  durationMs: count.nullable().default(null),
+  checkedAt: nullableString.default(null),
+  lastError: nullableString.default(null),
+});
+export type FactoryReleaseStatus = z.infer<typeof FactoryReleaseStatusSchema>;
 export const FactoryStageRecordSchema = z.object({
   termId: z.string().min(1).optional(),
   id: FactoryStageIdSchema,
@@ -364,6 +431,10 @@ export const FactoryRunSchema = z.object({
   issueRepoVisibility: FactoryRepoVisibilitySchema.nullable().default(null),
   issueDraftTitle: nullableString.default(null),
   issueDraftBody: nullableString.default(null),
+  envTarget: FactoryEnvTargetSchema.default("auto"),
+  previewEnv: FactoryPreviewEnvSchema.nullable().default(null),
+  testReport: FactoryTestReportSchema.nullable().default(null),
+  releaseStatus: FactoryReleaseStatusSchema.nullable().default(null),
 });
 export type FactoryRun = z.infer<typeof FactoryRunSchema>;
 
@@ -637,6 +708,17 @@ export const FactorySettingsSchema = z.object({
   advisorAutoTrigger: z.boolean().default(true),
   advisorTone: FactoryAdvisorToneSchema.default("imperial"),
   roleProfileIds: z.partialRecord(FactoryRoleSchema, nullableString).default({}),
+  previewEnabled: z.boolean().default(true),
+  previewRuntimeMode: FactoryPreviewModeSchema.default("local"),
+  remoteDockerHost: z.string().default(""),
+  remotePreviewDomain: z.string().default(""),
+  remoteBaseDir: z.string().default("/var/tmp/paseo-factory-runs"),
+  releaseDockerHost: z.string().default(""),
+  releaseBaseDir: z.string().default("~/paseo-factory-releases"),
+  releaseAutoPromote: z.boolean().default(true),
+  lumeApiUrl: z.string().default("http://127.0.0.1:7777"),
+  previewAutoSync: z.boolean().default(true),
+  previewTtlMinutes: z.number().int().min(10).max(1440).default(120),
 });
 export type FactorySettings = z.infer<typeof FactorySettingsSchema>;
 export const factorySettings = defineSettings({
@@ -673,6 +755,7 @@ export const factoryStartRunRpc = defineRpc({
     createIssue: z.boolean().optional(),
     issueTrackerMode: FactoryIssueTrackerModeSchema.optional(),
     issueNumber: z.number().int().positive().optional(),
+    envTarget: FactoryEnvTargetSchema.optional(),
   }),
   output: runOutput,
 });
@@ -780,9 +863,32 @@ export const factoryAdviseRpc = defineRpc({
     advisory: FactoryAdvisorySchema.nullable(),
   }),
 });
+export const factoryPreviewActionRpc = defineRpc({
+  name: "factory.preview-action",
+  input: z.object({
+    runId: z.string(),
+    action: z.enum(["sync", "verify", "clean_verify", "open_local", "promote_demo", "extend", "release", "refresh_release"]),
+    tier: z.enum(["fast", "e2e", "visual", "clean-vm"]).optional(),
+  }),
+  output: runOutput,
+});
+export const factoryPreviewProbeRpc = defineRpc({
+  name: "factory.preview-probe",
+  input: z.object({
+    mode: FactoryPreviewModeSchema,
+    remoteDockerHost: z.string().optional(),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    summary: z.string(),
+    details: strings,
+  }),
+});
 export type FactoryStartRunInput = z.infer<typeof factoryStartRunRpc.input>;
 export type FactoryResolveGateInput = z.infer<typeof factoryResolveGateRpc.input>;
 export type FactoryControlRunInput = z.infer<typeof factoryControlRunRpc.input>;
 export type FactoryDeleteRunsInput = z.infer<typeof factoryDeleteRunsRpc.input>;
 export type FactoryRespondPermissionInput = z.infer<typeof factoryRespondPermissionRpc.input>;
 export type FactoryAdviseInput = z.infer<typeof factoryAdviseRpc.input>;
+export type FactoryPreviewActionInput = z.infer<typeof factoryPreviewActionRpc.input>;
+export type FactoryPreviewProbeInput = z.infer<typeof factoryPreviewProbeRpc.input>;

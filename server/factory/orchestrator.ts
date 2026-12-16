@@ -14,9 +14,10 @@ import {
   canCompleteLocalDelivery, appointedProfile, effectiveAppointment, FACTORY_ROLES, type FactoryAppointInput,
   factoryDisplayName, reviewRetryRound, FACTORY_LOCAL_CHECKS, FACTORY_ROLE_LABELS, FactorySettingsSchema,
   type FactoryAgentPermission, type FactoryCommandReceipt, type FactoryControlRunInput, type FactoryDeleteRunsInput, type FactoryOverviewSnapshot,
-  type FactoryResolveGateInput, type FactoryRespondPermissionInput, type FactoryRole,
-  type FactoryUnfinishedWorker, type FactoryRun, type FactorySettings, type FactoryStartRunInput,
+  type FactoryPreviewActionInput, type FactoryPreviewProbeInput, type FactoryResolveGateInput, type FactoryRespondPermissionInput, type FactoryRole,
+  type FactoryTestReport, type FactoryUnfinishedWorker, type FactoryRun, type FactorySettings, type FactoryStartRunInput,
 } from "../../shared/factory";
+import { FactoryPreviewClient } from "./preview-client";
 import {
   buildAgentConfigFromProfile, profileInfo, readProfiles, resolveRoleBindings, type PaseoApi,
 } from "./profiles";
@@ -26,8 +27,8 @@ import {
   type DetectedIssueTarget, type IssueCommandRunner, type IssueDraftInput,
 } from "./issue";
 import {
-  restoreStoppedSpecialist, intervene, applyControlAction, applyGateDecision, applyStageFailure, applyStageResult,
-  bindRunIssue, bindStageAgent, canLookupIssue, createFactoryRun, getStageOwnerRole,
+  restoreStoppedSpecialist, intervene, applyControlAction, applyGateDecision, applyPreviewEnv, applyReleaseStatus,
+  applyStageFailure, applyStageResult, applyTestReport, bindRunIssue, bindStageAgent, canLookupIssue, createFactoryRun, getStageOwnerRole,
   manualCompleteTarget, recordCompletionNote, refreshIssueConfirmation, refreshClosingConfirmation,
   reviewPullTarget, reviewTarget, setPendingPermission,
   type IssueConfirmRequest, type RunIssueBinding,
@@ -59,6 +60,7 @@ type Options = {
   settings: () => Promise<FactorySettings>;
   notifications: PluginNotifications;
   execCommand?: IssueCommandRunner;
+  previewClient?: FactoryPreviewClient;
 };
 
 const now = () => new Date().toISOString();
@@ -313,8 +315,8 @@ export function stagePrompt(run: FactoryRun, messageId: string, mode?: string | 
     implement: "按需求和设计实施，验证并记录证据。",
     test: "独立验收本次改动与回归风险，列出可复现的问题，不修改实现。",
     rework: "根据上轮问题和打回意见修复，逐项验证。",
-    deliver: "复核全部产物、测试结果和残留风险，准备交付报告及 PR 草稿。" + closesClause,
-    review: "发布门禁已批准。先核验已有 PR 是否开放及最新 HEAD。已合并或关闭立即停止，返回 blocked 并填写 reviewState 为 merged 或 closed。仅在确认可继续后核实分支和改动范围，按项目规则提交、推送并创建或更新 PR，独立评审并回读结果。禁止合并或清理。" + closesClause,
+    deliver: "复核全部产物、测试结果和残留风险，准备交付报告及 PR 草稿。严禁将内网预览地址写入公开 PR 或 Issue 正文。" + closesClause,
+    review: "发布门禁已批准。先核验已有 PR 是否开放及最新 HEAD。已合并或关闭立即停止，返回 blocked 并填写 reviewState 为 merged 或 closed。仅在确认可继续后核实分支和改动范围，按项目规则提交、推送并创建或更新 PR，独立评审并回读结果。禁止合并或清理。严禁将内网预览地址写入公开 PR 正文。" + closesClause,
     closing: (confirmedTarget?.platform === "gitea" ? "Gitea 收尾仅允许只读核对已确认的 PR 和已审提交。禁止自动合并，未合并时返回 blocked 等待人工合并。"
       : confirmedTarget ? "合并门禁已批准。核对 PR、评审和检查结果及最新提交，执行 PR 合并并回读核验。自动审核仅接受获批的完整 GitHub PR URL 和 --match-head-commit 指定的已审完整 SHA，或同目标且带 sha 的 GitHub MCP 合并请求。"
       : "未核实已确认的合并目标。禁止自动合并，请先请求人工核对和授权。") +
@@ -332,6 +334,24 @@ export function stagePrompt(run: FactoryRun, messageId: string, mode?: string | 
     ...(id === "review" || id === "closing" ? { deliveryReport: run.deliveryReport } : {}),
     ...(id === "review" ? { prTitle: run.prTitle, prBody: run.prBody } : {}),
     prUrl: run.prUrl, reviewUrl: run.reviewUrl, confirmedTarget, reworkCount: run.reworkCount,
+    ...(run.previewEnv ? {
+      previewEnv: {
+        target: run.previewEnv.target,
+        status: run.previewEnv.status,
+        previewUrl: run.previewEnv.previewUrl,
+        hotReload: run.previewEnv.hotReload,
+      },
+    } : {}),
+    ...(run.testReport ? {
+      testReport: {
+        status: run.testReport.status,
+        tier: run.testReport.tier,
+        passed: run.testReport.passed,
+        failed: run.testReport.failed,
+        summary: run.testReport.summary,
+        reportUrl: run.testReport.reportUrl,
+      },
+    } : {}),
     stages: run.limitedFix && id === "rework" ? [{ id, findings: run.limitedFix }] : run.stages.filter(stage => (stage.findings.length && (stage.id === id || stage.status === "rework")) ||
       (["test", "rework", "deliver", "review", "closing"].includes(id) && stage.finishedAt &&
        ["implement", "rework", "test", "review"].includes(stage.id)))
@@ -514,6 +534,7 @@ export class FactoryOrchestrator {
   private readonly options: Options;
   private readonly store: FactoryStore;
   private readonly staff: AppointmentBook;
+  private readonly previewClient: FactoryPreviewClient;
   private readonly ready: Promise<void>;
   private runs = new Map<string, FactoryRun>();
   private readonly subscribers = new Set<Subscriber>();
@@ -538,6 +559,7 @@ export class FactoryOrchestrator {
     this.options = options;
     this.store = options.store ?? new FactoryStore();
     this.staff = new AppointmentBook(this.store.appointmentPath);
+    this.previewClient = options.previewClient ?? new FactoryPreviewClient();
     this.ready = Promise.all([this.store.load(), this.staff.load()]).then(([runs]) => {
       this.staff.verifyAssignments(runs);
       for (const run of runs) this.runs.set(run.id, run);
@@ -1245,6 +1267,10 @@ export class FactoryOrchestrator {
     if (cleanup && !this.closed) {
       await this.archiveCompletedWorkspace(cleanup, paseo);
     }
+    const latestAfterAction = this.runs.get(committed.id) ?? committed;
+    if (!this.closed && (latestAfterAction.status === "completed" || latestAfterAction.status === "canceled")) {
+      void this.finalizePreviewAndRelease(latestAfterAction.id);
+    }
     return this.runs.get(committed.id) ?? committed;
   }
 
@@ -1455,6 +1481,10 @@ export class FactoryOrchestrator {
     });
     if (cleanup && !this.closed) {
       await this.archiveCompletedWorkspace(cleanup, paseo);
+    }
+    const latestAfterAction = this.runs.get(committed.id) ?? committed;
+    if (!this.closed && (latestAfterAction.status === "completed" || latestAfterAction.status === "canceled")) {
+      void this.finalizePreviewAndRelease(latestAfterAction.id);
     }
     return this.runs.get(committed.id) ?? committed;
   }
@@ -1789,6 +1819,10 @@ export class FactoryOrchestrator {
       } else {
         const { profiles, bindings } = await this.refresh(paseo);
         if (!current()) return;
+        if (stage === "test" && this.settings.previewEnabled && this.settings.previewAutoSync) {
+          await this.autoSyncPreviewBeforeTest(id, current);
+          if (!current()) return;
+        }
         if (stage === "intake") {
           const binding = await this.lookupRequestedIssue(run);
           if (!current()) return;
@@ -1984,6 +2018,10 @@ export class FactoryOrchestrator {
       if (closingForCleanup && !this.closed) {
         await this.archiveCompletedWorkspace(closingForCleanup, paseo);
       }
+      const postStage = this.runs.get(id);
+      if (!this.closed && postStage && (postStage.status === "completed" || postStage.status === "canceled")) {
+        void this.finalizePreviewAndRelease(id);
+      }
     } catch (error) {
       if (!current()) return;
       if (stage === "closing" && !skipArchiveRecovery) {
@@ -2120,12 +2158,235 @@ export class FactoryOrchestrator {
     }).catch(error => console.warn("[factory] archive workspace", error));
   }
 
+  private async autoSyncPreviewBeforeTest(id: string, current: () => boolean) {
+    try {
+      const initial = this.runs.get(id);
+      if (!initial || !current()) return;
+      const plan = await this.previewClient.resolvePlan(initial, this.settings.previewRuntimeMode);
+      if (!plan.hasPreviewServer || !current()) return;
+      await this.enqueue(id, async () => {
+        if (!current()) return;
+        const latest = this.requireRun(id);
+        await this.commit(applyPreviewEnv(latest, {
+          target: plan.target,
+          kind: plan.target === "mac-local" ? "local-app" : "url",
+          status: "syncing",
+          leaseId: latest.previewEnv?.leaseId ?? latest.id,
+          previewUrl: latest.previewEnv?.previewUrl ?? null,
+          localLaunchTarget: latest.previewEnv?.localLaunchTarget ?? null,
+          cleanVmId: latest.previewEnv?.cleanVmId ?? null,
+          cleanVncUrl: latest.previewEnv?.cleanVncUrl ?? null,
+          hotReload: plan.config.preview?.mode !== "compose",
+          durationMs: null,
+          syncedAt: latest.previewEnv?.syncedAt ?? null,
+          expiresAt: latest.previewEnv?.expiresAt ?? null,
+          lastError: null,
+        }, now()));
+      });
+      if (!current()) return;
+      const synced = await this.previewClient.syncPreview(this.settings, this.requireRun(id), plan);
+      if (!current()) return;
+      await this.enqueue(id, async () => {
+        if (!current()) return;
+        const detail = synced.previewUrl
+          ? `开发预览已就绪：${synced.previewUrl}`
+          : synced.localLaunchTarget
+            ? `本机构建已就绪：${synced.localLaunchTarget}`
+            : "开发预览已同步";
+        await this.commit(applyPreviewEnv(this.requireRun(id), synced, now(), {
+          event: "preview_synced",
+          detail,
+        }));
+      });
+    } catch (error) {
+      if (!current()) return;
+      const message = error instanceof Error ? error.message : String(error);
+      await this.enqueue(id, async () => {
+        if (!current()) return;
+        const latest = this.requireRun(id);
+        await this.commit(applyPreviewEnv(latest, {
+          target: latest.previewEnv?.target ?? (latest.envTarget === "auto" ? this.settings.previewRuntimeMode : latest.envTarget),
+          kind: latest.previewEnv?.kind ?? "url",
+          status: "failed",
+          leaseId: latest.previewEnv?.leaseId ?? latest.id,
+          previewUrl: latest.previewEnv?.previewUrl ?? null,
+          localLaunchTarget: latest.previewEnv?.localLaunchTarget ?? null,
+          cleanVmId: latest.previewEnv?.cleanVmId ?? null,
+          cleanVncUrl: latest.previewEnv?.cleanVncUrl ?? null,
+          hotReload: latest.previewEnv?.hotReload ?? false,
+          durationMs: null,
+          syncedAt: latest.previewEnv?.syncedAt ?? null,
+          expiresAt: latest.previewEnv?.expiresAt ?? null,
+          lastError: message.slice(0, 300),
+        }, now(), { event: "preview_failed", detail: "自动同步预览失败：" + message.slice(0, 200) }));
+      }).catch(() => undefined);
+    }
+  }
+
+  private async finalizePreviewAndRelease(runId: string) {
+    try {
+      const current = this.runs.get(runId);
+      if (!current || this.closed) return;
+      if (current.status === "completed") {
+        const targetSha = reviewTarget(current)?.sha ?? current.stages.find(item => item.id === "review")?.artifacts.commitSha ?? null;
+        const plan = await this.previewClient.resolvePlan(current, this.settings.previewRuntimeMode).catch(() => null);
+        const shouldPromote = this.settings.releaseAutoPromote && (
+          Boolean(plan?.config.release) ||
+          (Boolean(this.settings.releaseDockerHost.trim()) && Boolean(plan?.hasComposeFile))
+        );
+        if (plan && shouldPromote) {
+          const release = await this.previewClient.promoteRelease(this.settings, current, targetSha, plan)
+            .catch(error => ({
+              kind: plan.config.release?.kind ?? "demo-url" as const,
+              url: plan.config.release?.url ?? null,
+              status: "failed" as const,
+              deployedSha: null,
+              targetSha,
+              versionLabel: null,
+              durationMs: null,
+              checkedAt: now(),
+              lastError: error instanceof Error ? error.message : String(error),
+            }));
+          await this.enqueue(runId, async () => {
+            const latest = this.runs.get(runId);
+            if (!latest || this.closed) return;
+            const event = release.status === "failed" ? "demo_deploy_failed" : "demo_deployed";
+            const detail = release.status === "failed"
+              ? "主干演示状态核验失败：" + (release.lastError ?? "未知错误")
+              : release.url
+                ? `主干演示已更新：${release.url}`
+                : "主干演示状态已更新";
+            await this.commit(applyReleaseStatus(latest, release, now(), { event, detail }));
+          }).catch(() => undefined);
+        }
+      }
+      const latestBeforeRelease = this.runs.get(runId);
+      if (latestBeforeRelease?.previewEnv && latestBeforeRelease.previewEnv.status !== "released") {
+        const released = await this.previewClient.releaseLease(this.settings, latestBeforeRelease);
+        if (released) {
+          await this.enqueue(runId, async () => {
+            const latest = this.runs.get(runId);
+            if (!latest || this.closed) return;
+            await this.commit(applyPreviewEnv(latest, released, now(), {
+              event: "preview_released",
+              detail: "已自动释放临时预览环境",
+            }));
+          }).catch(() => undefined);
+        }
+      }
+    } catch (error) {
+      console.warn("[factory] preview finalize", error);
+    }
+  }
+
+  async previewAction(input: FactoryPreviewActionInput): Promise<FactoryRun> {
+    await this.ready;
+    const settings = await this.options.settings().catch(() => this.settings);
+    this.settings = settings;
+    return this.enqueue(input.runId, async () => {
+      const run = this.requireRun(input.runId);
+      const plan = await this.previewClient.resolvePlan(run, settings.previewRuntimeMode);
+      if (input.action === "open_local") {
+        await this.previewClient.openLocalPreview(run);
+        return run;
+      }
+      if (input.action === "sync") {
+        const synced = await this.previewClient.syncPreview(settings, run, plan);
+        const detail = synced.previewUrl
+          ? `开发预览已刷新：${synced.previewUrl}`
+          : "本机构建预览已刷新";
+        return this.commit(applyPreviewEnv(run, synced, now(), { event: "preview_synced", detail }));
+      }
+      if (input.action === "verify") {
+        const report = await this.previewClient.runVerify(settings, run, input.tier ?? "fast", plan);
+        const detail = `测试完成：通过 ${report.passed} · 失败 ${report.failed}${report.summary ? " · " + report.summary.slice(0, 120) : ""}`;
+        return this.commit(applyTestReport(run, report, now(), detail));
+      }
+      if (input.action === "clean_verify") {
+        const { previewEnv, testReport } = await this.previewClient.runLumeCleanVerify(settings, run, plan);
+        const withEnv = applyPreviewEnv(run, previewEnv, now());
+        return this.commit(applyTestReport(withEnv, testReport, now(), testReport.summary));
+      }
+      if (input.action === "extend") {
+        const extended = await this.previewClient.extendLease(settings, run);
+        return this.commit(applyPreviewEnv(run, extended, now()));
+      }
+      if (input.action === "release") {
+        const released = await this.previewClient.releaseLease(settings, run);
+        return this.commit(applyPreviewEnv(run, released, now(), {
+          event: "preview_released",
+          detail: "已手动释放临时预览环境",
+        }));
+      }
+      const targetSha = reviewTarget(run)?.sha ?? run.stages.find(item => item.id === "review")?.artifacts.commitSha ?? null;
+      const releaseStatus = input.action === "promote_demo"
+        ? await this.previewClient.promoteRelease(settings, run, targetSha, plan)
+        : await this.previewClient.checkReleaseStatus(run, targetSha, plan, settings.previewRuntimeMode);
+      const event = releaseStatus.status === "failed" ? "demo_deploy_failed" : "demo_deployed";
+      const detail = releaseStatus.status === "failed"
+        ? "主干演示更新失败：" + (releaseStatus.lastError ?? "未知错误")
+        : releaseStatus.url
+          ? `主干演示状态已刷新：${releaseStatus.url}`
+          : "主干演示状态已刷新";
+      return this.commit(applyReleaseStatus(run, releaseStatus, now(), { event, detail }));
+    });
+  }
+
+  async runWorkerPreviewTool(
+    agentId: string,
+    action: "sync" | "verify" | "status",
+    tier?: FactoryTestReport["tier"],
+  ): Promise<{ text: string; structuredContent: Record<string, unknown> }> {
+    await this.ready;
+    const run = [...this.runs.values()].find(item =>
+      item.activeAgentId === agentId || Object.values(item.roleAgents).some(agent => agent?.agentId === agentId),
+    );
+    if (!run) throw new Error("未找到当前岗位关联的软件工厂任务");
+    if (action === "status") {
+      const settings = await this.options.settings().catch(() => this.settings);
+      this.settings = settings;
+      const status = await this.previewClient.getStatus(settings, run);
+      return {
+        text: JSON.stringify({ previewEnv: status.previewEnv, testReport: run.testReport, logsTail: status.logsTail }),
+        structuredContent: { previewEnv: status.previewEnv, testReport: run.testReport, logsTail: status.logsTail },
+      };
+    }
+    const updated = await this.previewAction({ runId: run.id, action, tier });
+    return {
+      text: JSON.stringify({
+        previewEnv: updated.previewEnv,
+        testReport: updated.testReport,
+      }),
+      structuredContent: {
+        previewEnv: updated.previewEnv,
+        testReport: updated.testReport,
+      },
+    };
+  }
+
+  async releaseWorkspacePreviews(workspaceId: string) {
+    await this.ready;
+    const targets = [...this.runs.values()].filter(run =>
+      run.workspaceId === workspaceId && run.previewEnv && run.previewEnv.status !== "released",
+    );
+    for (const run of targets) {
+      await this.previewAction({ runId: run.id, action: "release" }).catch(() => undefined);
+    }
+  }
+
+  async probePreviewEnvironment(input: FactoryPreviewProbeInput) {
+    await this.ready;
+    const settings = await this.options.settings().catch(() => this.settings);
+    this.settings = settings;
+    return this.previewClient.probeEnvironment(input.mode, input.remoteDockerHost ?? settings.remoteDockerHost);
+  }
+
   async close() {
     this.closed = true;
     this.notifyRunUpdated = undefined;
     for (const wake of this.permissionWakers) wake();
     for (const sub of this.subscribers) sub.stop();
-    await Promise.allSettled([this.ready, ...this.queues.values()]);
+    await Promise.allSettled([this.ready, ...this.queues.values(), this.previewClient.close()]);
     await this.writes;
     this.executionToken.clear();
   }

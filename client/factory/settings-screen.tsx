@@ -1,15 +1,18 @@
+import { fieldStyle, font } from "../ui/tokens";
 import { SettingsPage, SettingsFeedback } from "../ui/settings-page";
 import { Button, Notice } from "../ui/primitives";
 import { useRpc, useSettings, type PluginSurfaceProps } from "@getpaseo/plugin/client";
-import { SettingsCard, SettingsSection, SettingsSelect, SettingsSwitch } from "@getpaseo/plugin/client/ui";
+import { SettingsCard, SettingsSection, SettingsSelect, SettingsSwitch, TextInput } from "@getpaseo/plugin/client/ui";
 import { useState } from "react";
+import { View } from "react-native";
 import {
   FACTORY_GATE_POLICIES, FACTORY_GATE_POLICY_LABELS, FACTORY_ISSUE_TRACKERS, FACTORY_ISSUE_TRACKER_LABELS,
-  type TestMode, FACTORY_ADVISOR_TONES,
-  FactorySettingsSchema, FACTORY_ROLES, FACTORY_ROLE_LABELS, FACTORY_TEMPLATES, factorySettings, type FactorySettings,
+  type TestMode, FACTORY_ADVISOR_TONES, FACTORY_PREVIEW_MODES, FACTORY_PREVIEW_MODE_LABELS,
+  FactorySettingsSchema, FACTORY_ROLES, FACTORY_ROLE_LABELS, FACTORY_TEMPLATES, factoryPreviewProbeRpc,
+  factorySettings, type FactorySettings,
 } from "../../shared/factory";
 import { PersonnelEditor } from "./personnel";
-import { FactoryButton, factoryReadOnly, FactoryNotices, useFactoryToast } from "./ui";
+import { FactoryButton, factoryReadOnly, FactoryNotices, FactoryTag, FactoryText, factoryStyles, useFactoryToast } from "./ui";
 import { useFactoryFeed, createSettingsQueue, patchFactorySettings, factorySettingsRpc } from "./store";
 
 const TEST_OPTIONS: { value: TestMode; label: string }[] = [
@@ -23,10 +26,20 @@ const ISSUE_TRACKER_OPTIONS = FACTORY_ISSUE_TRACKERS.map(value => ({ value, labe
 const ADVISOR_TONE_OPTIONS = FACTORY_ADVISOR_TONES.map(value => ({
   value, label: value === "imperial" ? "古典风格" : "简明直述",
 }));
+const PREVIEW_MODE_OPTIONS = FACTORY_PREVIEW_MODES.map(value => ({
+  value, label: FACTORY_PREVIEW_MODE_LABELS[value],
+}));
 const TEMPLATE_OPTIONS = FACTORY_TEMPLATES.map(({ id, label }) => ({ value: id, label }));
 const REWORK_OPTIONS = Array.from({ length: 10 }, (_, index) => ({
   value: String(index + 1), label: `${index + 1} 轮`,
 }));
+const PREVIEW_TTL_OPTIONS = [
+  { value: "30", label: "30 分钟" },
+  { value: "60", label: "1 小时" },
+  { value: "120", label: "2 小时" },
+  { value: "240", label: "4 小时" },
+  { value: "480", label: "8 小时" },
+];
 
 export function FactorySettingsScreen({ theme, layout }: PluginSurfaceProps) {
   const settings = useSettings(factorySettings);
@@ -35,8 +48,13 @@ export function FactorySettingsScreen({ theme, layout }: PluginSurfaceProps) {
   const toast = useFactoryToast();
   const [editing, setEditing] = useState<typeof FACTORY_ROLES[number] | null>(null);
   const read = useRpc(factorySettingsRpc.read);
+  const probe = useRpc(factoryPreviewProbeRpc);
   const [pending, setPending] = useState<Partial<FactorySettings>[]>([]);
   const [enqueue] = useState(() => createSettingsQueue(setPending, toast));
+  const [probing, setProbing] = useState(false);
+  const [probeResult, setProbeResult] = useState<{ ok: boolean; summary: string; details: string[] } | null>(null);
+  const [probingRelease, setProbingRelease] = useState(false);
+  const [releaseProbeResult, setReleaseProbeResult] = useState<{ ok: boolean; summary: string; details: string[] } | null>(null);
 
   async function save(patch: Partial<FactorySettings>) {
     const latest = await read({});
@@ -55,6 +73,48 @@ export function FactorySettingsScreen({ theme, layout }: PluginSurfaceProps) {
   function update(patch: Partial<FactorySettings>) {
     if (settings.status === "ready") void enqueue(patch, save);
   }
+
+  async function runProbe() {
+    if (probing) return;
+    setProbing(true);
+    try {
+      const outcome = await probe({
+        mode: values.previewRuntimeMode,
+        remoteDockerHost: values.remoteDockerHost,
+      });
+      setProbeResult(outcome);
+      if (outcome.ok) toast.success(outcome.summary);
+      else toast.error(outcome.summary);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      setProbeResult({ ok: false, summary: message, details: [] });
+      toast.error(message);
+    } finally {
+      setProbing(false);
+    }
+  }
+
+  async function runReleaseProbe() {
+    if (probingRelease) return;
+    setProbingRelease(true);
+    try {
+      const outcome = await probe({
+        mode: "remote-docker",
+        remoteDockerHost: values.releaseDockerHost,
+      });
+      setReleaseProbeResult(outcome);
+      if (outcome.ok) toast.success(outcome.summary);
+      else toast.error(outcome.summary);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      setReleaseProbeResult({ ok: false, summary: message, details: [] });
+      toast.error(message);
+    } finally {
+      setProbingRelease(false);
+    }
+  }
+
+  const inputStyle = { ...fieldStyle(theme), fontSize: font.body };
 
   return (
     <SettingsPage theme={theme} layout={layout}>
@@ -110,6 +170,105 @@ export function FactorySettingsScreen({ theme, layout }: PluginSurfaceProps) {
             <SettingsSelect label="建议文风" value={values.advisorTone} options={ADVISOR_TONE_OPTIONS}
               disabled={!values.advisorEnabled}
               onValueChange={value => update({ advisorTone: value })} />
+          </SettingsCard>
+        </SettingsSection>
+        <SettingsSection title="开发预览与验证引擎">
+          <SettingsCard>
+            <SettingsSwitch label="启用看板开发预览与测试摘要" value={values.previewEnabled}
+              hint="默认零配置启用本机内置引擎，无需任何外部服务即可拉起预览与展示测试结果。"
+              onValueChange={value => update({ previewEnabled: value })} />
+            <SettingsSelect label="预览运行引擎" value={values.previewRuntimeMode} options={PREVIEW_MODE_OPTIONS}
+              disabled={!values.previewEnabled}
+              onValueChange={value => {
+                setProbeResult(null);
+                update({ previewRuntimeMode: value });
+              }} />
+            <SettingsSwitch label="测试前自动拉起开发预览" value={values.previewAutoSync}
+              disabled={!values.previewEnabled}
+              hint="检测到项目存在 dev/Compose 入口时自动拉起热预览，纯单测库不会启动额外进程。"
+              onValueChange={value => update({ previewAutoSync: value })} />
+            {values.previewRuntimeMode === "remote-docker" && (
+              <View style={{ gap: 8, paddingHorizontal: 14, paddingVertical: 8 }}>
+                <FactoryText theme={theme} kind="small">远端 Docker SSH 地址（免本机装 Docker，目标机通 SSH + Docker 即可）</FactoryText>
+                <TextInput accessibilityLabel="远端 Docker SSH 地址" value={values.remoteDockerHost}
+                  placeholder="例如 ssh://dev@pve-preview 或 SSH 别名" placeholderTextColor={theme.colors.foregroundMuted}
+                  editable={values.previewEnabled} style={inputStyle}
+                  onChangeText={value => update({ remoteDockerHost: value })} />
+                <FactoryText theme={theme} kind="small">可选泛域名（留空则自动使用远端 IP + 动态端口）</FactoryText>
+                <TextInput accessibilityLabel="远端预览泛域名" value={values.remotePreviewDomain}
+                  placeholder="如 preview.lan（可选，已配 Traefik 时填写）" placeholderTextColor={theme.colors.foregroundMuted}
+                  editable={values.previewEnabled} style={inputStyle}
+                  onChangeText={value => update({ remotePreviewDomain: value })} />
+                <FactoryText theme={theme} kind="small">远端临时同步目录</FactoryText>
+                <TextInput accessibilityLabel="远端临时同步目录" value={values.remoteBaseDir}
+                  placeholder="/var/tmp/paseo-factory-runs" placeholderTextColor={theme.colors.foregroundMuted}
+                  editable={values.previewEnabled} style={inputStyle}
+                  onChangeText={value => update({ remoteBaseDir: value })} />
+                <SettingsSelect label="预览环境默认保留时长" value={String(values.previewTtlMinutes)}
+                  options={PREVIEW_TTL_OPTIONS} disabled={!values.previewEnabled}
+                  onValueChange={value => update({ previewTtlMinutes: Number(value) })} />
+              </View>
+            )}
+            <View style={{ gap: 8, paddingHorizontal: 14, paddingVertical: 8 }}>
+              <View style={factoryStyles.row}>
+                <Button theme={theme} size="sm"
+                  label={probing ? "正在检测…" : values.previewRuntimeMode === "remote-docker" ? "检测远端 Docker 连接" : "检测本机预览引擎"}
+                  disabled={!values.previewEnabled || probing}
+                  onPress={() => void runProbe()} />
+                {probeResult && (
+                  <FactoryTag theme={theme} label={probeResult.ok ? "已就绪" : "连接失败"}
+                    tone={probeResult.ok ? "success" : "danger"} />
+                )}
+              </View>
+              {probeResult && (
+                <FactoryText theme={theme} kind="small" tone={probeResult.ok ? "muted" : "danger"}>
+                  {probeResult.summary}
+                </FactoryText>
+              )}
+              <FactoryText theme={theme} kind="small" tone="muted">本机 Lume API 地址（可选 · Mac App 干净 VM 验收）</FactoryText>
+              <TextInput accessibilityLabel="本机 Lume API 地址" value={values.lumeApiUrl}
+                placeholder="http://127.0.0.1:7777" placeholderTextColor={theme.colors.foregroundMuted}
+                editable={values.previewEnabled} style={inputStyle}
+                onChangeText={value => update({ lumeApiUrl: value })} />
+            </View>
+          </SettingsCard>
+        </SettingsSection>
+        <SettingsSection title="长期测试 / 演示环境（独立测试机）">
+          <SettingsCard>
+            <SettingsSwitch label="合入 main 后自动更新长期测试机" value={values.releaseAutoPromote}
+              hint="仅针对独立部署的长期展示机，不会影响开发验证机上的临时分支预览。"
+              onValueChange={value => update({ releaseAutoPromote: value })} />
+            <View style={{ gap: 8, paddingHorizontal: 14, paddingVertical: 8 }}>
+              <FactoryText theme={theme} kind="small">长期测试机 Docker SSH 地址（纯原生 SSH 直连，与验证机物理隔离）</FactoryText>
+              <TextInput accessibilityLabel="长期测试机 Docker SSH 地址" value={values.releaseDockerHost}
+                placeholder="例如 ssh://dev@pve-demo 或 SSH 别名（留空则仅用项目 Webhook / 核验）"
+                placeholderTextColor={theme.colors.foregroundMuted}
+                style={inputStyle}
+                onChangeText={value => {
+                  setReleaseProbeResult(null);
+                  update({ releaseDockerHost: value });
+                }} />
+              <FactoryText theme={theme} kind="small">长期部署根目录（持久化保存项目代码，保留容器卷与宿主机 .env）</FactoryText>
+              <TextInput accessibilityLabel="长期部署根目录" value={values.releaseBaseDir}
+                placeholder="~/paseo-factory-releases" placeholderTextColor={theme.colors.foregroundMuted}
+                style={inputStyle}
+                onChangeText={value => update({ releaseBaseDir: value })} />
+              <View style={factoryStyles.row}>
+                <Button theme={theme} size="sm"
+                  label={probingRelease ? "正在检测…" : "检测测试机 SSH 连接"}
+                  disabled={!values.releaseDockerHost.trim() || probingRelease}
+                  onPress={() => void runReleaseProbe()} />
+                {releaseProbeResult && (
+                  <FactoryTag theme={theme} label={releaseProbeResult.ok ? "已就绪" : "连接失败"}
+                    tone={releaseProbeResult.ok ? "success" : "danger"} />
+                )}
+              </View>
+              {releaseProbeResult && (
+                <FactoryText theme={theme} kind="small" tone={releaseProbeResult.ok ? "muted" : "danger"}>
+                  {releaseProbeResult.summary}
+                </FactoryText>
+              )}
+            </View>
           </SettingsCard>
         </SettingsSection>
         <SettingsSection title="Bot 人事 · 全厂默认">
