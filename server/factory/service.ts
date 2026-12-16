@@ -120,7 +120,7 @@ export function registerFactory(
   server.handle(factoryPermissionShownRpc, async input => ({
     recorded: await engine.permissionShown(input.runId, input.key, input.surface),
   }));
-  server.handle(factoryPreviewActionRpc, async input => ({ run: await engine.previewAction(input) }));
+  server.handle(factoryPreviewActionRpc, async (input, { paseo }) => ({ run: await engine.previewAction(input, paseo) }));
   server.handle(factoryPreviewProbeRpc, input => engine.probePreviewEnvironment(input));
   server.handle(factoryRespondPermissionRpc, async (input, { paseo }) => ({
     run: await engine.respondPermission(input, paseo),

@@ -1170,17 +1170,29 @@ test("final re-review regressions: R3 refresh/promote, R17 resync, R18 up failur
       assert.equal(activatedAfterArchive.releaseStatus?.pendingReleaseId, null);
       assert.ok(sshCmds.some(c => c.includes("ln -sfn") && c.includes("/current")));
 
-      await (r3r21Orch as unknown as { finalizePreviewAndRelease(id: string): Promise<void> })
-        .finalizePreviewAndRelease("fin-retry-merge");
+      await (r3r21Orch as unknown as { finalizePreviewAndRelease(id: string, fallbackCwd?: string): Promise<void> })
+        .finalizePreviewAndRelease("fin-retry-merge", repo);
       const failedMerge = await r3r21Orch.getRun("fin-retry-merge");
       assert.equal(failedMerge?.releaseStatus?.status, "failed");
       assert.equal(failedMerge?.releaseStatus?.targetSha, null);
+
+      const retryRunsMap = (r3r21Orch as unknown as { runs: Map<string, NonNullable<typeof failedMerge>> }).runs;
+      retryRunsMap.set("fin-retry-merge", {
+        ...failedMerge!,
+        cwd: join(root, "removed-worktree-2"),
+      });
 
       const stillFailed = await r3r21Orch.previewAction({ runId: "fin-retry-merge", action: "refresh_release" });
       assert.equal(stillFailed.releaseStatus?.status, "failed");
       assert.equal(stillFailed.releaseStatus?.targetSha, null);
 
       ghShouldFail = false;
+      healthSha = prHeadSha;
+      const notYetLive = await r3r21Orch.previewAction({ runId: "fin-retry-merge", action: "refresh_release" });
+      assert.equal(notYetLive.releaseStatus?.status, "promoting");
+      assert.equal(notYetLive.releaseStatus?.targetSha, mergedMainSha);
+
+      healthSha = mergedMainSha;
       const recovered = await r3r21Orch.previewAction({ runId: "fin-retry-merge", action: "refresh_release" });
       assert.equal(recovered.releaseStatus?.status, "live");
       assert.equal(recovered.releaseStatus?.targetSha, mergedMainSha);

@@ -878,13 +878,14 @@ export class FactoryOrchestrator {
     run: FactoryRun,
     target: MergeTarget,
     fallbackCwd?: string,
+    requireLocalCommit = true,
   ): Promise<{ sourceCwd: string; mergeSha: string; baseRef: string } | { error: string }> {
     const sourceCwd = (await directoryExists(run.cwd))
       ? run.cwd
       : (fallbackCwd && await directoryExists(fallbackCwd))
         ? fallbackCwd
         : null;
-    if (!sourceCwd) {
+    if (requireLocalCommit && !sourceCwd) {
       return { error: "无法访问工作区或项目根目录，无法构建主干发布快照" };
     }
     if (!target.origin || !target.platform) {
@@ -899,7 +900,7 @@ export class FactoryOrchestrator {
     let mergeSha: string | null = null;
     let baseRef = "";
     try {
-      const { stdout } = await this.runPullCommand(command, args, sourceCwd, { fallbackCwd });
+      const { stdout } = await this.runPullCommand(command, args, sourceCwd ?? run.cwd, { fallbackCwd });
       const pr = JSON.parse(stdout) as Record<string, unknown>;
       const headSha = gitea
         ? (typeof (pr.head as { sha?: unknown } | undefined)?.sha === "string" ? (pr.head as { sha: string }).sha : null)
@@ -933,17 +934,21 @@ export class FactoryOrchestrator {
     if (!mergeSha || !/^[a-fA-F0-9]{40}$/.test(mergeSha)) {
       return { error: "未能获取已合入主干的完整提交 SHA，无法自动发布" };
     }
+    if (!requireLocalCommit) {
+      return { sourceCwd: sourceCwd ?? run.cwd, mergeSha, baseRef };
+    }
+    const verifiedCwd = sourceCwd!;
     try {
-      await this.runPullCommand("git", ["rev-parse", "--verify", `${mergeSha}^{commit}`], sourceCwd);
+      await this.runPullCommand("git", ["rev-parse", "--verify", `${mergeSha}^{commit}`], verifiedCwd);
     } catch {
       try {
-        await this.runPullCommand("git", ["fetch", "origin", baseRef, "--no-tags"], sourceCwd);
-        await this.runPullCommand("git", ["rev-parse", "--verify", `${mergeSha}^{commit}`], sourceCwd);
+        await this.runPullCommand("git", ["fetch", "origin", baseRef, "--no-tags"], verifiedCwd);
+        await this.runPullCommand("git", ["rev-parse", "--verify", `${mergeSha}^{commit}`], verifiedCwd);
       } catch (error) {
         return { error: `本地仓库缺少主干合并提交 ${mergeSha.slice(0, 7)}：` + (error instanceof Error ? error.message : String(error)) };
       }
     }
-    return { sourceCwd, mergeSha, baseRef };
+    return { sourceCwd: verifiedCwd, mergeSha, baseRef };
   }
 
   private async lookupRequestedIssue(run: FactoryRun): Promise<RunIssueBinding | undefined> {
@@ -2567,7 +2572,7 @@ export class FactoryOrchestrator {
     }
   }
 
-  async previewAction(input: FactoryPreviewActionInput): Promise<FactoryRun> {
+  async previewAction(input: FactoryPreviewActionInput, paseo?: PaseoApi): Promise<FactoryRun> {
     await this.ready;
     if (input.action === "release") {
       this.bumpPreviewEpoch(input.runId);
@@ -2604,15 +2609,22 @@ export class FactoryOrchestrator {
             run.stages.find(item => item.id === "close_gate")?.status === "passed" &&
             run.stages.find(item => item.id === "closing")?.status === "passed",
           );
+          const archiveRoot = paseo
+            ? (await this.inspectWorkspaceArchiveState(run.workspaceId, paseo))?.workspace?.projectRootPath
+            : undefined;
           let targetSha = run.releaseStatus?.targetSha ?? null;
-          let releaseRun = run;
+          let releaseRun = (await directoryExists(run.cwd))
+            ? run
+            : archiveRoot && await directoryExists(archiveRoot)
+              ? { ...run, cwd: archiveRoot }
+              : run;
           if (input.action === "promote_demo" && closedViaMerge && verifiedMerge) {
-            const merged = await this.resolveMergedMainCommit(run, verifiedMerge);
+            const merged = await this.resolveMergedMainCommit(run, verifiedMerge, archiveRoot, true);
             if ("error" in merged) throw new Error(merged.error);
             targetSha = merged.mergeSha;
             releaseRun = { ...run, cwd: merged.sourceCwd };
           } else if (input.action === "refresh_release" && !targetSha && closedViaMerge && verifiedMerge) {
-            const merged = await this.resolveMergedMainCommit(run, verifiedMerge);
+            const merged = await this.resolveMergedMainCommit(run, verifiedMerge, archiveRoot, false);
             if ("error" in merged) {
               return this.commit(applyReleaseStatus(run, {
                 kind: run.releaseStatus?.kind ?? "demo-url",
