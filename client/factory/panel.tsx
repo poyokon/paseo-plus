@@ -9,9 +9,9 @@ import { useMemo, useRef, useState } from "react";
 import { Pressable, View } from "react-native";
 import {
   FACTORY_LOCAL_CHECKS, FACTORY_GATE_POLICIES, FACTORY_GATE_POLICY_LABELS, FACTORY_ROLE_LABELS, FACTORY_STAGE_META,
-  FACTORY_TEMPLATES, FactorySettingsSchema, canResumeGateWorker, factoryControlRunRpc, factoryResolveGateRpc,
-  factoryRespondPermissionRpc, factorySettings, factoryStartRunRpc, isTimeoutGate, manualCompleteTarget,
-  mergeConfirmation, type FactoryAdvisoryAction, type FactoryControlRunInput,
+  FACTORY_TEMPLATES, FactorySettingsSchema, canCompleteLocalDelivery, canResumeGateWorker, factoryControlRunRpc,
+  factoryResolveGateRpc, factoryRespondPermissionRpc, factorySettings, factoryStartRunRpc, isTimeoutGate,
+  manualCompleteTarget, mergeConfirmation, type FactoryAdvisoryAction, type FactoryControlRunInput,
   type FactoryOverviewSnapshot, type FactoryResolveGateInput, type FactoryRun, type FactoryProfileInfo,
   type FactorySettings, type FactoryStageId,
 } from "../../shared/factory";
@@ -368,9 +368,10 @@ export function FactoryGateCard({
   const parsed = extractGateChoices(gate.summary);
   const stageFindings = run.stages.find(stage => stage.id === gate.stageId)?.findings ?? [];
   const manualTarget = manualCompleteTarget(run);
+  const localCompletable = canCompleteLocalDelivery(run);
   const resumable = canResumeGateWorker(run);
   const timeoutGate = resumable && isTimeoutGate(gate);
-  const allowed = new Set(gateActionKinds(gate, workspaceArchived, Boolean(manualTarget), resumable));
+  const allowed = new Set(gateActionKinds(gate, workspaceArchived, Boolean(manualTarget), resumable, localCompletable));
 
   const resumeOption: (Operation & { action: "resume" }) | null = allowed.has("resume") ? {
     action: "resume",
@@ -419,6 +420,17 @@ export function FactoryGateCard({
           ? "\n核验完成后将清理工作树和分支。请确认无需保留这些内容。" : ""),
     } : null;
 
+  const completeLocalOption: (Operation & { action: "complete_local" }) | null =
+    allowed.has("complete_local") ? {
+      action: "complete_local",
+      label: FACTORY_COPY.completeLocal,
+      hint: "无需远端推送与 PR，保留本地改动并结案",
+      icon: "CheckCircle2",
+      progress: "正在本地结案…",
+      success: "已完成本地交付并结案",
+      confirm: "将跳过远端推送、PR 评审与合并收尾，保留当前工作区全部本地改动并将流水线标记为已完成。",
+    } : null;
+
   const skipOption: (Operation & { action: "skip" }) | null = allowed.has("skip") ? {
     action: "skip",
     label: FACTORY_COPY.skipIssue,
@@ -440,6 +452,7 @@ export function FactoryGateCard({
   const constructiveOptions: (Operation & { action: FactoryResolveGateInput["action"] })[] = [];
   if (retry) {
     if (completeVerifiedOption) constructiveOptions.push(completeVerifiedOption);
+    if (completeLocalOption) constructiveOptions.push(completeLocalOption);
     if (timeoutGate && resumeOption) constructiveOptions.push(resumeOption);
     if (approveOption) constructiveOptions.push(approveOption);
     if (!timeoutGate && resumeOption) constructiveOptions.push(resumeOption);
@@ -447,6 +460,7 @@ export function FactoryGateCard({
   } else {
     if (approveOption) constructiveOptions.push(approveOption);
     if (completeVerifiedOption) constructiveOptions.push(completeVerifiedOption);
+    if (completeLocalOption) constructiveOptions.push(completeLocalOption);
     if (skipOption) constructiveOptions.push(skipOption);
     if (rejectOption) constructiveOptions.push(rejectOption);
   }

@@ -1093,6 +1093,14 @@ export class FactoryOrchestrator {
         cleanup = outcome.cleanup;
         return outcome.committed;
       }
+      if (input.action === "complete_local") {
+        const next = applyGateDecision(run, input, now());
+        await this.checkStorage();
+        if (run.pendingGate.kind === "manual_intervention") {
+          await this.stopWorker(run, paseo);
+        }
+        return this.commit(next, paseo);
+      }
       if (run.pendingGate.kind === "close" && input.action === "approve" &&
           run.pendingGate.mergeTarget?.issue !== undefined &&
           !isDeepStrictEqual(run.pendingGate.mergeTarget, await this.verifiedTarget(run))) {

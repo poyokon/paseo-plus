@@ -1,5 +1,6 @@
 import { z } from "zod";
 import {
+  canCompleteLocalDelivery,
   canRejectRework,
   canResumeGateWorker,
   FACTORY_ROLE_LABELS,
@@ -33,7 +34,7 @@ const ADVISORY_JSON_SCHEMA: Record<string, unknown> = {
     verdict: { type: "string" },
     recommendedAction: {
       type: "string",
-      enum: ["approve", "reject_rework", "skip", "cancel", "complete_verified", "resume", "allow", "deny"],
+      enum: ["approve", "reject_rework", "skip", "cancel", "complete_verified", "complete_local", "resume", "allow", "deny"],
     },
     recommendedLabel: { type: "string" },
     reason: { type: "string" },
@@ -49,7 +50,7 @@ const ADVISORY_JSON_SCHEMA: Record<string, unknown> = {
         properties: {
           action: {
             type: "string",
-            enum: ["approve", "reject_rework", "skip", "cancel", "complete_verified", "resume", "allow", "deny"],
+            enum: ["approve", "reject_rework", "skip", "cancel", "complete_verified", "complete_local", "resume", "allow", "deny"],
           },
           label: { type: "string" },
           reason: { type: "string" },
@@ -107,6 +108,7 @@ export function legalAdvisoryActions(run: FactoryRun, workspaceArchived = false)
     if (!reviewStopped(gate)) actions.push("approve");
     if (allowResume && !isTimeoutGate(gate)) actions.push("resume");
     if (allowManualComplete && gate.kind === "manual_intervention") actions.push("complete_verified");
+    if (canCompleteLocalDelivery(run)) actions.push("complete_local");
     if (gate.kind === "issue_confirm") actions.push("skip");
     if (canRejectRework(gate)) actions.push("reject_rework");
     actions.push("cancel");
@@ -134,6 +136,7 @@ function actionLabelMap(run: FactoryRun, tone: FactoryAdvisorTone): Record<Facto
     skip: imperial ? "免立案续办" : "跳过建单继续",
     cancel: imperial ? "撤案终止" : "取消流水线",
     complete_verified: imperial ? "核验合并结案" : "核验已合并并完成",
+    complete_local: imperial ? "本地交付结案" : "本地交付结案",
     resume: imperial ? "继续等待原岗位" : "继续等待原岗位",
     allow: imperial ? "准行" : "允许",
     deny: imperial ? "驳回" : "拒绝",
@@ -258,6 +261,30 @@ export function buildFallbackAdvisory(
       };
     }
 
+    if (gate.stageId === "review" && has("complete_local") &&
+        /(?:未配置\s*Git\s*远端|没有远端|无远端|no.*remote|未发现远端)/i.test(summary)) {
+      return {
+        targetKey,
+        tone,
+        verdict: imperial
+          ? "启奏皇上，内部研发、测试与交付均已告成，本仓纯属本地无远端仓库，无法外推 PR。"
+          : "内部交付已通过，但当前仓库未配置 Git 远端，无法推送或创建 PR。",
+        recommendedAction: "complete_local",
+        recommendedLabel: labels.complete_local,
+        reason: imperial
+          ? "既无远端可推，臣拟直接本地交付结案，完整保留工作区改动。"
+          : "建议直接本地交付结案，跳过远端 PR 评审并保留当前工作区改动。",
+        risk: imperial ? "本次不推送远端、不建 PR，后续如需归档可自行本地提交。" : "不会推送到远端仓库，本地改动保留在当前工作区。",
+        suggestedNote: null,
+        alternatives: has("approve") ? [{
+          action: "approve", label: labels.approve,
+          reason: imperial ? "若拟先建远端仓库再走 PR 评审，配好远端后重办本阶。" : "如计划先配置远端仓库，完成后可重试评审阶段。",
+        }] : [],
+        source: "fallback",
+        generatedAt,
+      };
+    }
+
     if (environmentBlocked(summary) && testsLookGreen(summary) && has("approve")) {
       const nextStageTitle = gate.stageId === "rework" || gate.stageId === "implement" ? "测试验收" : "下一阶段";
       const note = imperial
@@ -287,6 +314,21 @@ export function buildFallbackAdvisory(
   }
 
   if (gate.kind === "release" && has("approve")) {
+    const releaseAlts: FactoryAdvisoryOption[] = [];
+    if (has("complete_local")) {
+      releaseAlts.push({
+        action: "complete_local",
+        label: labels.complete_local,
+        reason: imperial ? "若本仓为纯本地项目无需外推 PR，可直接本地交付结案。" : "若无需推送到远端或无远程仓库，可直接本地交付结案。",
+      });
+    }
+    if (has("reject_rework")) {
+      releaseAlts.push({
+        action: "reject_rework",
+        label: labels.reject_rework,
+        reason: imperial ? "若对改动尚有不满，可批注后发回研发返工。" : "如需先修改方案或实现，可打回返工。",
+      });
+    }
     return {
       targetKey,
       tone,
@@ -296,10 +338,7 @@ export function buildFallbackAdvisory(
       reason: imperial ? "未见阻塞遗漏，臣拟准奏呈送评审。" : "交付报告就绪，建议批准进入代码评审阶段。",
       risk: imperial ? "准奏后将向外推送代码并创建 PR。" : "批准后会执行 git push 并创建 PR。",
       suggestedNote: null,
-      alternatives: has("reject_rework") ? [{
-        action: "reject_rework", label: labels.reject_rework,
-        reason: imperial ? "若对改动尚有不满，可批注后发回研发返工。" : "如需先修改方案或实现，可打回返工。",
-      }] : [],
+      alternatives: releaseAlts,
       source: "fallback",
       generatedAt,
     };
@@ -393,6 +432,7 @@ function buildInstruction(tone: FactoryAdvisorTone, isPermission: boolean): stri
         "recommendedAction 与 alternatives[*].action 必须严格从 allowedActions 中选取。",
         "如果当前是 manual_intervention 且属于缺少实机/物理多屏/Docker/systemd 等外部环境阻塞（而代码与现有测试均已通过），优先推荐 approve（重办本阶），并在 suggestedNote 中直接拟好一条精准、可直接发送的朱批（例如明确豁免哪些实机项、要求按现有证据直接 proceed 进入下一阶段）。",
         "如果当前是原岗位状态异常（closed）或已归档，不可推荐 resume，应推荐 approve（重办本阶）。",
+        "如果当前是 review 门禁且摘要明确提示未配置 Git 远端/纯本地项目、且 allowedActions 包含 complete_local，应直接推荐 complete_local（本地交付结案）。",
         "如果是普通批准/准行且不需要附加说明，将 suggestedNote 设为 null。",
       ];
   return [
