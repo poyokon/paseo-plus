@@ -388,8 +388,7 @@ export function FactoryOverviewScreen(props: PluginScreenProps) {
     setNewTaskOpen(true);
   }
 
-  function updateWorkbenchSearch(query: string) {
-    setFilter(current => ({ ...current, query }));
+  function syncSelectionForQuery(query: string) {
     const trimmed = query.trim();
     if (!trimmed) {
       if (!wide) setSelectedRunId(null);
@@ -407,6 +406,11 @@ export function FactoryOverviewScreen(props: PluginScreenProps) {
         setSelectedRunId(null);
       }
     }
+  }
+
+  function updateWorkbenchSearch(query: string) {
+    setFilter(current => ({ ...current, query }));
+    syncSelectionForQuery(query);
   }
 
   function resetFilter() {
@@ -494,6 +498,10 @@ export function FactoryOverviewScreen(props: PluginScreenProps) {
                   setSelectedRunIds([]);
                 }
                 if (!wide) setSelectedRunId(null);
+                else if (next === "workbench" && hasWorkbenchSearch && selectedRunId &&
+                  !workbenchQueue.some(item => item.id === selectedRunId)) {
+                  setSelectedRunId(null);
+                }
                 setMode(next);
               }}
             />
@@ -757,7 +765,7 @@ export function FactoryOverviewScreen(props: PluginScreenProps) {
                           theme={theme}
                           size="sm"
                           label="清空搜索"
-                          onPress={() => setFilter(current => ({ ...current, query: "" }))}
+                          onPress={() => updateWorkbenchSearch("")}
                         />
                         <FactoryButton
                           theme={theme}
@@ -825,7 +833,10 @@ export function FactoryOverviewScreen(props: PluginScreenProps) {
                 selectionKey={deletionSnapshot(filteredRuns, selectedRunIds, readOnly)}
                 deleting={deleting}
                 readOnly={readOnly}
-                onChangeFilter={patch => setFilter(current => ({ ...current, ...patch }))}
+                onChangeFilter={patch => {
+                  setFilter(current => ({ ...current, ...patch }));
+                  if (patch.query !== undefined) syncSelectionForQuery(patch.query);
+                }}
                 onToggleManaging={() => {
                   setManaging(value => !value);
                   setSelectedRunIds([]);

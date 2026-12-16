@@ -162,10 +162,23 @@ export function FactorySettingsScreen({ theme, layout }: PluginSurfaceProps) {
 
   const inputStyle = { ...fieldStyle(theme), fontSize: font.body };
 
+  const feedbackSource = settings.status === "invalid"
+    ? {
+      ...settings,
+      async reset() {
+        if (readOnly || factoryReadOnly(readFeed())) {
+          toast.error("只读期间无法重置设置");
+          return false;
+        }
+        return settings.reset();
+      },
+    }
+    : settings;
+
   return (
     <SettingsPage theme={theme} layout={layout}>
       <FactoryNotices theme={theme} feed={feed} reload={() => void settings.reload()} />
-      {settings.status !== "ready" ? <SettingsFeedback theme={theme} source={settings} /> : <>
+      {feedbackSource.status !== "ready" ? <SettingsFeedback theme={theme} source={feedbackSource} readOnly={readOnly} /> : <>
         {settings.saveError && <Notice theme={theme} tone="danger" message={settings.saveError}>
           <Button theme={theme} label="重新加载设置" onPress={() => void settings.reload()} />
         </Notice>}

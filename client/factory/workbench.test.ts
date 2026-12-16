@@ -38,6 +38,7 @@ const loadPreviewCard = compile("./preview-card.tsx");
 const loadOverviewRow = compile("./overview-row.tsx");
 const loadStartForm = compile("./start-form.tsx");
 const loadSettingsScreen = compile("./settings-screen.tsx");
+const loadSettingsPage = compile("../ui/settings-page.tsx");
 const loadDecisionCards = compile("./decision-cards.tsx");
 const loadRunControls = compile("./run-controls.tsx");
 const loadStore = compile("./store.ts");
@@ -1486,4 +1487,293 @@ test("run-workspace.tsx preserves gate draft across tab switches while invalidat
   assert.equal(confirmBarCount, 0, "revision bump must invalidate confirmation");
   assert.equal(cleanupSwitch?.value, false, "revision bump keeps user draft on same gate");
   assert.equal(noteInput?.value, "保留工作树排查");
+});
+
+test("settings-screen.tsx disables invalid-settings reset in read-only mode and guards live feed state before reset", async () => {
+  let resetCalls = 0;
+  let storageWarning: string | null = "存储异常只读保护";
+  const errors: string[] = [];
+  const feedbackButtons = new Map<string, { disabled: boolean; onPress: () => void }>();
+  const feedbackSources: { reset?: () => Promise<boolean> }[] = [];
+
+  function jsx(type: unknown, props: Record<string, unknown>) {
+    if (type === "Button" && typeof props.label === "string" && typeof props.onPress === "function") {
+      feedbackButtons.set(props.label, { disabled: Boolean(props.disabled), onPress: props.onPress as () => void });
+    }
+    if (typeof type === "function") return type(props);
+  }
+
+  const settingsPageExports: Record<string, unknown> = {};
+  loadSettingsPage(settingsPageExports, (name: string) => {
+    if (name === "./primitives") return { Button: "Button", Notice: ({ children }: { children: unknown }) => children };
+    if (name === "./tokens") return { space: { lg: 16, xl: 24 } };
+    if (name === "@getpaseo/plugin/client/ui") return { ScrollView: ({ children }: { children: unknown }) => children };
+    if (name === "react/jsx-runtime") return { jsx, jsxs: jsx, Fragment: "Fragment" };
+    return {};
+  });
+
+  const currentFeed = () => ({
+    connectionState: "connected" as const,
+    error: null,
+    lastSyncedAt: "2026-01-01T00:00:00Z",
+    snapshot: {
+      runs: [],
+      profiles: [],
+      roleBindings: {},
+      appointments: [],
+      unfinishedWorkers: [],
+      storageWarning,
+      updatedAt: "2026-01-01T00:00:00Z",
+    },
+    applyRun() {},
+    removeRuns() {},
+    async refreshFactoryFeed() {},
+    openOverview: () => true,
+  });
+
+  const state: unknown[] = [];
+  let cursor = 0;
+  const settingsExports: Record<string, (props: unknown) => void> = {};
+  loadSettingsScreen(settingsExports, (name: string) => {
+    if (name === "../../shared/factory") return factory;
+    if (name === "../../shared/factory-report") return { permissionSummary: () => "" };
+    if (name === "./model") return model;
+    if (name === "./overview-model") return overview;
+    if (name === "./personnel") return { PersonnelEditor: "PersonnelEditor" };
+    if (name === "./store") {
+      return {
+        useFactoryFeed: () => currentFeed(),
+        useFactoryFeedReader: () => currentFeed,
+        createSettingsQueue: () => () => {},
+        patchFactorySettings: (v: unknown) => v,
+        factorySettingsRpc: { read: "read" },
+      };
+    }
+    if (name === "./ui") {
+      return {
+        FactoryButton: "FactoryButton",
+        FactoryNotices: "FactoryNotices",
+        FactoryTag: "FactoryTag",
+        FactoryText: "FactoryText",
+        factoryReadOnly: (f: { connectionState: string; error: string | null; snapshot: { storageWarning: string | null } | null }) =>
+          f.connectionState !== "connected" || Boolean(f.error || f.snapshot?.storageWarning),
+        factoryStyles: {},
+        useFactoryToast: () => ({ success() {}, error: (msg: string) => errors.push(msg) }),
+      };
+    }
+    if (name === "../ui/primitives") return { Button: "Button", Notice: "Notice" };
+    if (name === "../ui/settings-page") {
+      return {
+        SettingsPage: ({ children }: { children: unknown }) => children,
+        SettingsFeedback: (props: Record<string, unknown>) => {
+          feedbackSources.push(props.source as { reset?: () => Promise<boolean> });
+          return (settingsPageExports.SettingsFeedback as (p: Record<string, unknown>) => unknown)(props);
+        },
+      };
+    }
+    if (name === "../ui/tokens") return { fieldStyle: () => ({}), font: { body: 14 } };
+    if (name === "@getpaseo/plugin/client") {
+      return {
+        useSettings: () => ({
+          status: "invalid",
+          error: "invalid json",
+          saving: false,
+          saveError: null,
+          reload: async () => {},
+          reset: async () => {
+            resetCalls += 1;
+            return true;
+          },
+        }),
+        useRpc: () => async () => ({}),
+      };
+    }
+    if (name === "@getpaseo/plugin/client/ui") {
+      return {
+        SettingsCard: "SettingsCard", SettingsSection: "SettingsSection",
+        SettingsSelect: "SettingsSelect", SettingsSwitch: "SettingsSwitch", TextInput: "TextInput",
+      };
+    }
+    if (name === "react") {
+      return {
+        useState(value: unknown) {
+          const i = cursor++;
+          if (!(i in state)) state[i] = typeof value === "function" ? (value as () => unknown)() : value;
+          return [state[i], (next: unknown) => {
+            state[i] = typeof next === "function" ? (next as (prev: unknown) => unknown)(state[i]) : next;
+          }];
+        },
+      };
+    }
+    if (name === "react-native") return { View: "View" };
+    if (name === "react/jsx-runtime") return { jsx, jsxs: jsx, Fragment: "Fragment" };
+    return {};
+  });
+
+  function render() {
+    cursor = 0;
+    feedbackButtons.clear();
+    feedbackSources.length = 0;
+    settingsExports.FactorySettingsScreen({ theme: baseTheme, layout: { compact: false } });
+  }
+
+  render();
+  const resetBtn = feedbackButtons.get("恢复默认设置");
+  assert.ok(resetBtn);
+  assert.equal(resetBtn.disabled, true, "reset button must be disabled in read-only mode");
+  resetBtn.onPress();
+  await Promise.resolve();
+  assert.equal(resetCalls, 0);
+
+  storageWarning = null;
+  render();
+  const writableSource = feedbackSources[0];
+  assert.ok(writableSource?.reset);
+  assert.equal(feedbackButtons.get("恢复默认设置")?.disabled, false);
+  storageWarning = "点击前刚进入只读";
+  const ok = await writableSource.reset();
+  assert.equal(ok, false);
+  assert.equal(resetCalls, 0);
+  assert.ok(errors.some(msg => msg.includes("只读期间无法重置设置")));
+});
+
+test("screen.tsx clears stale wide selection when unmatched query comes from all tab and narrow clear button is pressed", () => {
+  const runA = makeRun("alpha", { title: "Alpha 修复", status: "waiting_gate", pendingGate: makeGate("g-a") });
+  const runB = makeRun("beta", { title: "Beta 功能", status: "running" });
+  const state: unknown[] = [];
+  let cursor = 0;
+  let onRootLayout: ((event: { nativeEvent: { layout: { width: number } } }) => void) | undefined;
+  let modeChange: ((next: string) => void) | undefined;
+  let toolbarChange: ((patch: Record<string, unknown>) => void) | undefined;
+  const rowSelects = new Map<string, () => void>();
+  const buttons = new Map<string, () => void>();
+  const renderedWorkspaceRunIds: string[] = [];
+
+  function jsx(type: unknown, props: Record<string, unknown>) {
+    if (type === "View" && typeof props.onLayout === "function") {
+      onRootLayout = props.onLayout as typeof onRootLayout;
+    }
+    if (type === "SegmentedControl" && typeof props.onChange === "function") {
+      modeChange = props.onChange as (next: string) => void;
+    }
+    if (type === "FactoryOverviewToolbar" && typeof props.onChangeFilter === "function") {
+      toolbarChange = props.onChangeFilter as (patch: Record<string, unknown>) => void;
+    }
+    if (type === "FactoryWorkbenchRow" && props.run && typeof props.onSelect === "function") {
+      const run = props.run as FactoryRun;
+      rowSelects.set(run.id, () => (props.onSelect as (r: FactoryRun) => void)(run));
+    }
+    if (type === "FactoryButton" && typeof props.label === "string" && typeof props.onPress === "function") {
+      buttons.set(props.label, props.onPress as () => void);
+    }
+    if (type === "FactoryRunWorkspace" && props.run) {
+      renderedWorkspaceRunIds.push((props.run as FactoryRun).id);
+    }
+    if (typeof type === "function") return type(props);
+  }
+
+  const Modal = ({ open, children }: { open: boolean; children: unknown }) => (open ? children : null);
+  Modal.Content = ({ children }: { children: unknown }) => children;
+
+  const screenExports: Record<string, (props: unknown) => void> = {};
+  loadScreen(screenExports, (name: string) => {
+    if (name === "../../shared/factory") return factory;
+    if (name === "./model") return model;
+    if (name === "./overview-model") return overview;
+    if (name === "./overview-row") return { FactoryOverviewSection: "FactoryOverviewSection", FactoryWorkbenchRow: "FactoryWorkbenchRow" };
+    if (name === "./overview-toolbar") return { FactoryOverviewToolbar: "FactoryOverviewToolbar" };
+    if (name === "./run-workspace") return { FactoryRunWorkspace: "FactoryRunWorkspace" };
+    if (name === "./settings-screen") return { FactorySettingsScreen: "FactorySettingsScreen" };
+    if (name === "./start-form") return { FactoryStartForm: "FactoryStartForm" };
+    if (name === "./store") {
+      return {
+        openFactoryPanel() {},
+        useFactoryFeed: () => ({
+          snapshot: {
+            runs: [runA, runB], profiles: [], roleBindings: {}, appointments: [],
+            unfinishedWorkers: [], storageWarning: null, updatedAt: "2026-01-01T00:00:00Z",
+          },
+          connectionState: "connected", error: null, lastSyncedAt: "2026-01-01T00:00:00Z",
+          applyRun() {}, removeRuns() {}, async refreshFactoryFeed() {}, openOverview: () => true,
+        }),
+        useFactoryFeedReader: () => () => ({ snapshot: { runs: [runA, runB] }, connectionState: "connected", error: null }),
+        useFactorySnapshot: () => null,
+      };
+    }
+    if (name === "./ui") {
+      return {
+        FactoryButton: "FactoryButton", FactoryCard: "FactoryCard",
+        FactoryErrorBoundary: ({ children }: { children: unknown }) => children,
+        FactoryGhostButton: "FactoryGhostButton", FactoryNotices: "FactoryNotices",
+        factoryReadOnly: () => false, factoryStyles: {}, FactoryTag: "FactoryTag", FactoryText: "FactoryText",
+      };
+    }
+    if (name === "../ui/primitives") return { SearchField: "SearchField", SegmentedControl: "SegmentedControl" };
+    if (name === "../ui/tokens") return { radius: { medium: 8 }, space: { xs: 4, sm: 8, md: 12 } };
+    if (name === "@getpaseo/plugin/client") {
+      return {
+        useHosts: () => [{ serverId: "h1", status: "online" }],
+        useRpc: () => async () => ({ deletedIds: [], skippedIds: [] }),
+        useSettings: () => ({ status: "ready", values: factory.FactorySettingsSchema.parse({}) }),
+        useWorkspace: () => null,
+        useWorkspaceLayout: () => ({ open() {} }),
+        useWorkspaces: () => [],
+      };
+    }
+    if (name === "@getpaseo/plugin/client/ui") return { Icon: "Icon", Modal, ScrollView: "ScrollView", SidebarRow: "SidebarRow", useToast: () => ({ show() {}, error() {} }) };
+    if (name === "react") {
+      return {
+        useMemo: (fn: () => unknown) => fn(),
+        useRef: (v: unknown) => ({ current: v }),
+        useState(value: unknown) {
+          const i = cursor++;
+          if (!(i in state)) state[i] = typeof value === "function" ? (value as () => unknown)() : value;
+          return [state[i], (next: unknown) => {
+            state[i] = typeof next === "function" ? (next as (prev: unknown) => unknown)(state[i]) : next;
+          }];
+        },
+      };
+    }
+    if (name === "react-native") return { Pressable: "Pressable", View: "View" };
+    if (name === "react/jsx-runtime") return { jsx, jsxs: jsx, Fragment: "Fragment" };
+    return {};
+  });
+
+  function render() {
+    cursor = 0;
+    rowSelects.clear();
+    buttons.clear();
+    renderedWorkspaceRunIds.length = 0;
+    screenExports.FactoryOverviewScreen({
+      theme: baseTheme,
+      layout: { compact: false },
+      host: { id: "h1" },
+      params: {},
+      navigation: { openWorkspace() {} },
+    });
+  }
+
+  render();
+  onRootLayout!({ nativeEvent: { layout: { width: 1200 } } });
+  render();
+  rowSelects.get("alpha")!();
+  render();
+  assert.deepEqual(renderedWorkspaceRunIds, ["alpha"]);
+
+  modeChange!("all");
+  render();
+  toolbarChange!({ query: "完全不匹配" });
+  render();
+  modeChange!("workbench");
+  render();
+
+  onRootLayout!({ nativeEvent: { layout: { width: 640 } } });
+  render();
+  assert.deepEqual(renderedWorkspaceRunIds, []);
+  assert.ok(buttons.has("清空搜索"));
+  buttons.get("清空搜索")!();
+  render();
+  assert.deepEqual(renderedWorkspaceRunIds, [], "clearing narrow empty-search must not reopen old run alpha");
+  assert.ok(rowSelects.has("alpha"));
+  assert.ok(rowSelects.has("beta"));
 });
