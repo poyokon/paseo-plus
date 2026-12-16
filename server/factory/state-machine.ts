@@ -1,3 +1,4 @@
+import { stopState } from "./handoff";
 import { isDeepStrictEqual } from "node:util";
 import {
   type MergeTarget,
@@ -151,6 +152,13 @@ export function intervene(run: FactoryRun, action: "hold" | "scope" | "specialis
   return start(next, action === "retest" ? "test" : action === "scope" || next.currentStageId === "rework" ? "rework" : "implement", findings);
 }
 
+export function restoreStoppedSpecialist(run: FactoryRun) {
+  if (run.status === "paused" && run.stoppedAttempt && run.specialist && stage(run).status === "failed") {
+    return finishSpecialist(run, "failed", stage(run).error ?? "专项复核失败");
+  }
+  return run;
+}
+
 function finishSpecialist(run: FactoryRun, outcome: string, detail: string) {
   const { stage: original, design, gate } = run.specialist!;
   log(run, outcome, "架构专项复核 · " + detail);
@@ -160,8 +168,10 @@ function finishSpecialist(run: FactoryRun, outcome: string, detail: string) {
   run.currentRole = getStageOwnerRole(run, original);
   run.activeAgentId = null;
   run.pendingGate = gate;
-  if (gate) gate.id = run.id + ":gate:" + run.history.length;
-  else run.stoppedAttempt = true;
+  if (gate) {
+    delete run.stoppedAttempt;
+    gate.id = run.id + ":gate:" + run.history.length;
+  } else run.stoppedAttempt = true;
   run.status = gate ? "waiting_gate" : "paused";
   return run;
 }
@@ -365,6 +375,7 @@ export function setPendingPermission(
 }
 
 function requestRework(run: FactoryRun, summary: string) {
+  delete run.limitedFix;
   const record = stage(run);
   record.status = "rework";
   record.finishedAt = run.updatedAt;
@@ -379,6 +390,7 @@ function requestRework(run: FactoryRun, summary: string) {
 }
 
 function finishStage(run: FactoryRun, id: AutomaticStage, summary: string, issueConfirmation?: IssueConfirmRequest) {
+  if (id === "rework") delete run.limitedFix;
   switch (id) {
     case "intake": {
       if (run.skipDesign) {
@@ -460,7 +472,6 @@ export function applyStageResult(
     log(next, "blocked", record.summary);
     return waitForGate(next, "manual_intervention", id, "测试证据不足", record.summary);
   }
-  if (id === "rework" && decision === "proceed") delete next.limitedFix;
   const reported = decision === "rework" || decision === "changes_requested";
   if (reported || (id === "test" && decision === "pass" && (next.issueRounds?.length || verdict.findings?.length))) {
     const found = [...new Set((verdict.findings ?? []).map(v => v.trim()).filter(Boolean))];
@@ -535,10 +546,13 @@ export function applyStageFailure(
   setRoleStatus(next, getStageOwnerRole(next, id), "failed");
   const record = stage(next);
   record.status = "failed";
-  if (next.specialist) return finishSpecialist(next, "failed", errorMessage);
   record.error = errorMessage;
   record.finishedAt = nowIso;
   log(next, "failed", errorMessage);
+  if (next.specialist) {
+    if (record.agentId || run.activeAgentId) return stopState(next, "pause", nowIso, true);
+    return finishSpecialist(next, "failed", errorMessage);
+  }
   return waitForGate(next, "manual_intervention", id, "阶段失败，请人工处理", errorMessage);
 }
 

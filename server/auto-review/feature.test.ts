@@ -2323,17 +2323,25 @@ test("M7 project test policy simulates without changing outcomes, isolates reads
     ["test_changed", "npm test", 0, 1],
     ["test_added", "npm run check", 0, 1],
     ["revoked", "npm test", 0, 1],
+    ["restored_policy", "npm test", 0, 1],
     ["stale", "npm test", 0, 1],
     ["deny", "npm test", 0, 1],
     ["unknown", "cat /tmp/result.txt", 0, 0],
   ] as const) {
     let current = true;
+    let revision = 0;
     let mode: "off" | "shadow" | "reads" | "verify" = scenario === "off" || scenario === "shadow" || scenario === "reads" ? scenario : "verify";
     const f = fixture(async () => {
       if (scenario === "test_changed") await writeFile(join(project, source), "// changed");
       if (scenario === "test_added") await writeFile(join(project, "another.test.ts"), "");
       if (scenario === "changed") await writeFile(script, JSON.stringify({ scripts: { test: "jest" } }));
       if (scenario === "revoked") mode = "shadow";
+      if (scenario === "restored_policy") {
+        mode = "off";
+        revision++;
+        mode = "verify";
+        revision++;
+      }
       if (scenario === "stale") current = false;
       return scenario === "shadow" || scenario === "deny" ? { decision: "manual", risk: "high", authorization: "unclear" } : allow;
     });
@@ -2348,7 +2356,7 @@ test("M7 project test policy simulates without changing outcomes, isolates reads
       messageId: f.user.clientMessageId,
       prompt: ["restored", "drift", "legacy"].includes(scenario) ? "" : f.user.text, current: () => current,
       requirement: scenario === "restricted" ? "禁止运行 git status" : "执行本地验证",
-      testPolicy: { projectId: "p", read: async () => mode, promptHash: scenario === "legacy" ? undefined :
+      testPolicy: { projectId: "p", revision: () => revision, read: async () => mode, promptHash: scenario === "legacy" ? undefined :
         createHash("sha256").update(f.user.text).digest("hex") },
       reportReview: (_id, _review, _reason, test) => reports.push(test),
     });

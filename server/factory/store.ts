@@ -90,6 +90,11 @@ export class FactoryStore {
     const retained = this.warning ? runs : retainRuns(runs);
     const recovered = retained.map(run => {
       if (run.status === "stopping") return stopState(run, run.stopIntent ?? "pause", new Date().toISOString(), true);
+      if (run.status === "paused" && !run.detached && !run.stoppedAttempt &&
+          (run.activeAgentId || run.roleAgents[run.currentRole]?.agentId ||
+            run.stages.some(stage => stage.id === run.currentStageId && stage.agentId))) {
+        return { ...run, detached: true, revision: run.revision + 1 };
+      }
       if (run.status !== "running") return run;
       const pending = run.pendingPermission;
       const at = new Date().toISOString();

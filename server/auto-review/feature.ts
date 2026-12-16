@@ -258,6 +258,7 @@ export function registerAutoReview(
       if (state.seen.has(request.id) || state.seen.size >= 512) return;
       state.seen.add(request.id);
       const policy = checks?.stageId === "test" && checks.role === "tester" && checks.runId ? checks.testPolicy : undefined;
+      const policyRevision = policy?.revision();
       const mode = policy && await withAbort(policy.read(), signal);
       if (mode && mode !== "off") test = { mode, category: "other", eligible: false };
       const classified = classifyOperation(event.request, agent.cwd, Boolean(checks?.stageId));
@@ -400,7 +401,10 @@ export function registerAutoReview(
       detail = "proof_changed";
       if (!isDeepStrictEqual(targets, proofTargets()) ||
           !isDeepStrictEqual(proofs, await withAbort(collectProofs(), signal))) return;
-      if (policy && await withAbort(policy.read(), signal) !== mode) { detail = "test_policy_changed"; return; }
+      if (policy && (await withAbort(policy.read(), signal) !== mode || policy.revision() !== policyRevision)) {
+        detail = "test_policy_changed";
+        return;
+      }
       detail = null;
       signal.throwIfAborted();
       if (closed || !isDeepStrictEqual(incoming, event) || state.id !== turn.turnId || limited(state)) {

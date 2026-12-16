@@ -4952,6 +4952,10 @@ test("M7 live and restored tester policies bind to the project, persist anonymou
   assert.equal(await checks.testPolicy?.read(), "shadow");
   f.settings.projectTestModes.A = "reads";
   assert.equal(await checks.testPolicy?.read(), "reads");
+  const initialPolicy = checks.testPolicy!.revision();
+  f.engine.updateSettings({ ...f.settings, projectTestModes: { A: "off" } });
+  f.engine.updateSettings(f.settings);
+  assert.notEqual(checks.testPolicy!.revision(), initialPolicy);
   const version = f.latest()!.revision;
   for (let i = 0; i < 2; i++) checks.reportReview?.("test-id", "allow", "explicit", { mode: "reads", category: "git", eligible: true });
   const run = await f.waitFor(run => !!run.permissionEvents?.length);
@@ -5178,4 +5182,91 @@ test("P2-03 restart between appointment write and redispatch reconciles the same
   assert.equal(done.status, "paused");
   assert.equal((await engine.snapshot("w", f.paseo)).appointments!.length, change.expectedVersion + 1);
   assert.equal(f.calls.length, 1);
+});
+
+test("PR42 legacy paused test must stop before redirecting to implementation", async t => {
+  for (const fail of [true, false]) {
+    const f = await fixture(t, [proceed, proceed, deferred().promise, deferred().promise]);
+    const { id } = await f.engine.startRun({ ...input, templateId: "quick-fix" }, f.paseo);
+    const { agentId } = await waitUntil(() => f.calls[2]);
+    const legacy = structuredClone(f.latest()!);
+    await f.engine.close();
+    legacy.status = "paused";
+    legacy.activeAgentId = null;
+    legacy.roleAgents.tester!.status = "idle";
+    for (const stage of legacy.stages) delete stage.termId;
+    for (const role of Object.values(legacy.roleAgents)) {
+      delete role!.termId;
+      delete role!.botId;
+      delete role!.appointmentId;
+    }
+    await writeFile(f.path, JSON.stringify([legacy]));
+    const engine = f.openEngine();
+    const loaded = (await engine.getRun(id))!;
+    assert.equal(loaded.detached, true);
+    const worker = f.paseo.agents.ref(agentId);
+    if (fail) worker.reload = async () => { throw new Error("offline"); };
+    const request = { runId: id, expectedRevision: loaded.revision, text: "现在就按新的要求改：更新样式" };
+    const preview = await engine.manage(request, f.paseo);
+    assert.ok(preview.confirmation);
+    const change = engine.manage({ ...request, confirmation: preview.confirmation }, f.paseo);
+    if (fail) {
+      await assert.rejects(change, /中断未确认/);
+      assert.equal((await engine.getRun(id))?.status, "stop_unconfirmed");
+      assert.equal(f.calls.length, 3);
+    } else {
+      await change;
+      await waitUntil(() => f.calls[3]);
+      assert.ok(f.interrupted.includes(agentId));
+      assert.equal((await engine.getRun(id))?.currentStageId, "implement");
+    }
+  }
+});
+
+test("PR42 lost specialist creation receipt preserves the binding until stop is verified", async t => {
+  const f = await fixture(t, [proceed, proceed, rework, proceed, rework, deferred().promise]);
+  const { id } = await f.engine.startRun({ ...input, templateId: "quick-fix", maxAutoRework: 1 }, f.paseo);
+  const original = await f.gate("rework_escalation");
+  const ref = f.paseo.workspaces.ref;
+  let architect = "";
+  f.paseo.workspaces.ref = key => {
+    const ws = ref(key);
+    return { ...ws, agents: { ...ws.agents, create: async options => {
+      const agent = await ws.agents.create(options);
+      architect = agent.id;
+      throw new Error("lost creation receipt");
+    } } };
+  };
+  await direct(f, "让架构先分析一下");
+  const failed = await f.waitFor(run => run.revision > original.revision && run.status !== "running");
+  assert.equal(failed.status, "stop_unconfirmed");
+  assert.equal(failed.pendingGate, null);
+  assert.equal(failed.stages.find(s => s.id === "design")?.agentId, architect);
+  await assert.rejects(f.engine.resolveGate({ runId: id, gateId: original.pendingGate!.id, action: "approve" }, f.paseo));
+  f.queues.set(architect, [{}]);
+  await assert.rejects(f.engine.controlRun({ runId: id, action: "pause" }, f.paseo), /中断未确认/);
+  assert.equal(f.calls.length, 5);
+  assert.ok(f.interrupted.includes(architect));
+  f.queues.delete(architect);
+  const restored = await f.engine.controlRun({ runId: id, action: "pause" }, f.paseo);
+  assert.equal(restored.pendingGate?.kind, "rework_escalation");
+  assert.notEqual(restored.pendingGate?.id, original.pendingGate!.id);
+  assert.equal(restored.specialist, undefined);
+  assert.equal(f.calls.length, 5);
+});
+
+test("PR42 scoped repair survives retry but skipping clears it before the next test and repair", async t => {
+  const f = await fixture(t, [proceed, proceed, verdict("rework", { findings: ["A", "B"] }),
+    deferred().promise, deferred().promise, deferred().promise, verdict("rework", { findings: ["B"] }), deferred().promise]);
+  const { id } = await f.engine.startRun({ ...input, templateId: "quick-fix", reviewLocalChecks: true }, f.paseo);
+  await waitUntil(() => f.calls[3]);
+  await direct(f, "只修第1项");
+  await waitUntil(() => f.calls[4]);
+  await f.engine.controlRun({ runId: id, action: "retry_stage" }, f.paseo);
+  assert.match((await waitUntil(() => f.calls[5])).prompt, /仅允许修复以下问题/);
+  const next = await f.engine.controlRun({ runId: id, action: "skip_stage", stageId: "rework", version: f.latest()!.history.length }, f.paseo);
+  assert.equal(next.limitedFix, undefined);
+  const repair = await waitUntil(() => f.calls[7]);
+  assert.doesNotMatch(repair.prompt, /仅允许修复以下问题/);
+  assert.match(repair.prompt, /"B"/);
 });

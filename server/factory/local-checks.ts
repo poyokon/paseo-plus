@@ -21,7 +21,7 @@ export type LocalChecks = {
   role?: FactoryRole;
   cleanupWorktreeOnClose?: boolean;
   current: () => boolean;
-  testPolicy?: { projectId: string; promptHash?: string; read: () => Promise<TestMode> };
+  testPolicy?: { projectId: string; promptHash?: string; revision: () => number; read: () => Promise<TestMode> };
   reportReview?: (requestId: string, decision: "allow" | "deny" | "manual" | "skipped", reason: string, test?: TestAssessment) => void;
 };
 

@@ -26,7 +26,7 @@ import {
   type DetectedIssueTarget, type IssueCommandRunner, type IssueDraftInput,
 } from "./issue";
 import {
-  intervene, applyControlAction, applyGateDecision, applyStageFailure, applyStageResult,
+  restoreStoppedSpecialist, intervene, applyControlAction, applyGateDecision, applyStageFailure, applyStageResult,
   bindRunIssue, bindStageAgent, canLookupIssue, createFactoryRun, getStageOwnerRole,
   manualCompleteTarget, recordCompletionNote, refreshIssueConfirmation, refreshClosingConfirmation,
   reviewPullTarget, reviewTarget, setPendingPermission,
@@ -1494,7 +1494,7 @@ export class FactoryOrchestrator {
         stageId: confirmed.currentStageId, role: confirmed.currentRole, detail: "已确认停止", agentId: null,
       });
       if (command) confirmed.history.at(-1)!.command = command;
-      return this.commit(confirmed, paseo);
+      return this.commit(restoreStoppedSpecialist(confirmed), paseo);
     } finally {
       this.stoppingWorkspaces.delete(previous.workspaceId);
       this.broadcast();
@@ -1576,7 +1576,7 @@ export class FactoryOrchestrator {
     if (!projectId || run.currentStageId !== "test" || run.currentRole !== "tester" || !run.reviewStageActions ||
         !run.roleAgents.tester?.termId || !canReviewChecks(run)) return;
     const promptHash = run.stages.find(stage => stage.id === "test")?.testPromptHash;
-    return { projectId, promptHash, read: async () => {
+    return { projectId, promptHash, revision: () => this.settingsVersion, read: async () => {
       const version = this.settingsVersion;
       const settings = await this.options.settings();
       if (version !== this.settingsVersion || this.staff.warning || this.runs.get(run.id)?.projectId !== projectId) {
@@ -1912,7 +1912,7 @@ export class FactoryOrchestrator {
       if (stage === "closing" && verdict.decision !== "proceed") {
         skipArchiveRecovery = true;
       }
-      if (resume) {
+      if (resume || run.specialist) {
         const original = verifyResumeWorker(run, agent.id, (await agent.refresh())?.agent);
         if (original.status !== "idle" || await occupied(agent, original)) {
           throw new Error("原岗位仍有未完成任务，请核对会话");
