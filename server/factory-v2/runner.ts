@@ -44,6 +44,7 @@ import {
 } from "./profiles";
 import {
   approvePlan as applyApprovePlan,
+  attachWorktree,
   bindSlotAgent,
   completeDelivery,
   createRunV2,
@@ -76,6 +77,7 @@ import {
 } from "./tools";
 import {
   detectVerificationCommands,
+  prepareInvestigationWorkspace,
   prepareProjectWorktree,
 } from "./workspace-prep";
 
@@ -85,7 +87,9 @@ type TurnOutcome = { status: "idle" | "error"; error: string | null };
 
 type WorktreeMeta = {
   projectCwd: string;
-  ownershipToken: string;
+  isGitRepo: boolean;
+  baseBranch?: string;
+  ownershipToken: string | null;
   detectedCommands: string[];
 };
 
@@ -106,6 +110,7 @@ export type FactoryV2RunnerOptions = {
   notifications?: PluginNotifications;
   store?: FactoryV2Store;
   hostChecks?: HostChecksManager;
+  prepareInvestigation?: typeof prepareInvestigationWorkspace;
   prepareWorktree?: typeof prepareProjectWorktree;
   deliver?: typeof deliverRun;
   discard?: typeof discardDelivery;
@@ -158,16 +163,39 @@ function latestUserFeedback(run: FactoryRunV2, kind: string): string | null {
   return null;
 }
 
+function formatUserConstraintsSection(run: FactoryRunV2): string[] {
+  const sections: string[] = [];
+  if (run.confirmedConstraints.length > 0) {
+    sections.push(
+      `用户已确认约束（必须严格遵守）：\n${run.confirmedConstraints.map((item, index) => `${index + 1}. ${item}`).join("\n")}`,
+    );
+  }
+  const note = run.planNote?.trim();
+  if (note && !run.confirmedConstraints.includes(note)) {
+    sections.push(`用户补充说明：\n${note}`);
+  }
+  const answerEntries = Object.entries(run.planAnswers).filter(([, value]) => value.trim().length > 0);
+  if (answerEntries.length > 0) {
+    sections.push(
+      `用户显式确认的问题答复：\n${answerEntries.map(([key, value]) => `- ${key}: ${value}`).join("\n")}`,
+    );
+  }
+  return sections;
+}
+
 function buildSlotPrompt(
   run: FactoryRunV2,
   slot: FactoryV2Slot,
   detectedCommands: readonly string[],
 ): string {
+  const isOpsLocal = run.executionKind === "ops-local";
   const header = [
     `任务标题：${run.title}`,
     `项目：${run.projectName}`,
-    `隔离分支：${run.branch}`,
+    `执行模式：${isOpsLocal ? "运维/调研（不建分支）" : "代码改动"}`,
+    ...(run.branch ? [`隔离分支：${run.branch}`] : []),
     `用户需求：\n${run.requirement}`,
+    ...formatUserConstraintsSection(run),
   ];
 
   if (slot === "planner") {
@@ -176,17 +204,17 @@ function buildSlotPrompt(
       ...header,
       detectedCommands.length > 0
         ? `自动探测到的候选校验命令：${detectedCommands.join(" , ")}`
-        : "未自动探测到校验命令，请根据仓库结构补充合理命令。",
+        : "未自动探测到校验命令，请根据目录结构补充合理校验命令（如无可留空）。",
     ];
     if (run.plan) {
       lines.push(`上一版方案摘要：${run.plan.summary}`);
     }
-    if (revisionFeedback) {
+    if (revisionFeedback && !run.confirmedConstraints.includes(revisionFeedback)) {
       lines.push(`用户修改意见：\n${revisionFeedback}`);
     }
     lines.push(
-      `请只读调研仓库，不要修改代码，完成后必须调用工具 ${FACTORY_V2_TOOL_NAMES.submitPlan} 提交 3 秒可拍板的极简决策卡（替人类减负，不要写实现细节或长段落，超长会被工具拒绝）：`,
-      `- summary：1 句极简大方向结论（建议 ≤40 字，硬上限 60 字）。\n- impact：1 句简短影响范围标签（≤30 字）；riskLevel：按改动风险填 "low" | "medium" | "high"。\n- steps：最多 3 条短标题（建议 ≤22 字，硬上限 45 字）；acceptance：最多 3 条可机器验证的短标准（≤45 字）。\n- questions：默认静默（优先 0 题！仅在存在不可逆/重大方向分叉时最多提 2 题；题干建议 ≤22 字/硬上限 40 字，选项建议 ≤10 字/硬上限 20 字；有 options 时必须填 recommended 且精确等于某一项，让用户可 1 键按推荐开干）。`,
+      `请先只读调研并自行核实仓库/环境事实，不要修改代码，完成后必须调用工具 ${FACTORY_V2_TOOL_NAMES.submitPlan} 提交清晰决策卡：`,
+      `- executionKind：修改 Git 源码填 "git-code"（批准后按需创建隔离工作树）；本地运维/环境/调研任务不改源码填 "ops-local"。\n- summary：1 句完整决策结论（≤80 字）；impact（≤30 字）与 riskLevel（"low" | "medium" | "high"）。\n- steps：1-4 条具体步骤（每条 ≤60 字）；acceptance：1-4 条可验证验收标准（每条 ≤60 字）。\n- questions：优先 0 题（能自己查的不要问用户）；仅在存在不可逆分叉或真正未知的用户约束时最多提 2 题（prompt ≤60 字，option ≤28 字，可选 tradeoff ≤50 字）；切勿编造用户事实，仅在有把握给出建议时填 recommended（须精确匹配某一项）。`,
     );
     return lines.join("\n\n");
   }
@@ -203,34 +231,20 @@ function buildSlotPrompt(
         lines.push(`推荐验证命令：${run.plan.commands.join(" , ")}`);
       }
     }
-    const resolvedAnswers: Record<string, string> = {};
-    if (run.plan) {
-      for (const question of run.plan.questions) {
-        const chosen = run.planAnswers[question.id] ?? question.recommended;
-        if (chosen) resolvedAnswers[question.id] = chosen;
-      }
-    }
-    for (const [key, value] of Object.entries(run.planAnswers)) {
-      resolvedAnswers[key] = value;
-    }
-    const answerEntries = Object.entries(resolvedAnswers);
-    if (answerEntries.length > 0) {
-      lines.push(
-        `用户拍板选项：\n${answerEntries.map(([key, value]) => `- ${key}: ${value}`).join("\n")}`,
-      );
-    }
     if (run.reworkRound > 0 && run.review && run.review.blockers.length > 0) {
       lines.push(
         `独立复核返工要求（第 ${run.reworkRound}/${run.maxRework} 轮，请逐项修复以下 P0/P1 阻断项）：\n${run.review.blockers.map((item, index) => `${index + 1}. ${item}`).join("\n")}`,
       );
     } else {
       const userChanges = latestUserFeedback(run, "changes_requested");
-      if (userChanges) {
+      if (userChanges && !run.confirmedConstraints.includes(userChanges)) {
         lines.push(`用户验收阶段新增修改要求：\n${userChanges}`);
       }
     }
     lines.push(
-      `请在隔离工作树中完成实现，并调用 ${FACTORY_V2_TOOL_NAMES.runChecks} 由宿主直接执行构建与测试验证；完成后必须调用 ${FACTORY_V2_TOOL_NAMES.submitBuild} 提交开发报告（summary 限 1 句精炼结果与实跑证明，≤60 字，不要写冗长过程）。`,
+      isOpsLocal
+        ? `请在当前任务目录中完成运维/调研执行（不要创建 Git 分支或无关提交），如适用可调用 ${FACTORY_V2_TOOL_NAMES.runChecks} 执行校验；完成后必须调用 ${FACTORY_V2_TOOL_NAMES.submitBuild} 提交结果报告（summary 限 1 句精炼结论与验证证明，≤60 字）。`
+        : `请在隔离工作树中完成实现，并调用 ${FACTORY_V2_TOOL_NAMES.runChecks} 由宿主直接执行构建与测试验证；完成后必须调用 ${FACTORY_V2_TOOL_NAMES.submitBuild} 提交开发报告（summary 限 1 句精炼结果与实跑证明，≤60 字）。`,
     );
     return lines.join("\n\n");
   }
@@ -244,10 +258,12 @@ function buildSlotPrompt(
   }
   if (run.build) {
     lines.push(
-      `编码提交摘要：${run.build.summary}`,
+      `执行提交摘要：${run.build.summary}`,
       run.build.changedFiles.length > 0
-        ? `变更文件：${run.build.changedFiles.join(", ")}`
-        : "变更文件列表为空，请通过 git diff 核实。",
+        ? `变更/产出文件：${run.build.changedFiles.join(", ")}`
+        : isOpsLocal
+          ? "本次为本地运维/调研任务，无 Git 源码变更列表。"
+          : "变更文件列表为空，请通过 git diff 核实。",
     );
   }
   const recentChecks = run.checkRuns.slice(-5);
@@ -257,7 +273,7 @@ function buildSlotPrompt(
     );
   }
   lines.push(
-    `当前返工轮次：${run.reworkRound}/${run.maxRework}。请以独立复核视角核验证明与关键变更，可调用 ${FACTORY_V2_TOOL_NAMES.runChecks} 复验测试；切勿直接改动业务代码。`,
+    `当前返工轮次：${run.reworkRound}/${run.maxRework}。请以独立复核视角核验结果证明与已确认约束，可调用 ${FACTORY_V2_TOOL_NAMES.runChecks} 复验测试；切勿直接改动业务代码。`,
     `完成后必须调用 ${FACTORY_V2_TOOL_NAMES.submitReview}：summary 限 1 句清晰证明与结论（≤60 字）；仅将真实 P0/P1 缺陷放入 blockers（verdict="rework" 时 blockers 必须非空，verdict="approved" 时 blockers 必须为空）；对细枝末节的 P2 保持默认静默（非高价值建议直接留空，确有价值时 advisories 最多 3 条短句）。`,
   );
   return lines.join("\n\n");
@@ -270,6 +286,7 @@ function buildReminderPrompt(slot: FactoryV2Slot, expectedTool: FactoryV2ToolNam
 export class FactoryV2Runner {
   private readonly store: FactoryV2Store;
   private readonly hostChecks: HostChecksManager;
+  private readonly prepareInvestigationImpl: typeof prepareInvestigationWorkspace;
   private readonly prepareWorktreeImpl: typeof prepareProjectWorktree;
   private readonly deliverImpl: typeof deliverRun;
   private readonly discardImpl: typeof discardDelivery;
@@ -301,6 +318,7 @@ export class FactoryV2Runner {
     this.notifications = options.notifications;
     this.store = options.store ?? new FactoryV2Store();
     this.hostChecks = options.hostChecks ?? new HostChecksManager({ now: options.now });
+    this.prepareInvestigationImpl = options.prepareInvestigation ?? prepareInvestigationWorkspace;
     this.prepareWorktreeImpl = options.prepareWorktree ?? prepareProjectWorktree;
     this.deliverImpl = options.deliver ?? deliverRun;
     this.discardImpl = options.discard ?? discardDelivery;
@@ -393,7 +411,7 @@ export class FactoryV2Runner {
   private enqueue<T>(runId: string, operation: () => Promise<T>): Promise<T> {
     const previous = this.runQueues.get(runId) ?? Promise.resolve();
     const current = previous.catch(() => {}).then(operation);
-    const tracked = current.finally(() => {
+    const tracked = current.catch(() => {}).finally(() => {
       if (this.runQueues.get(runId) === tracked) {
         this.runQueues.delete(runId);
       }
@@ -677,19 +695,24 @@ export class FactoryV2Runner {
         ?.slice(0, 80) ||
       "factory-task";
 
-    const prepared = await this.prepareWorktreeImpl({
+    const prepared = await this.prepareInvestigationImpl({
       projectId: input.projectId,
+      workspaceId: input.workspaceId,
       title: rawTitle,
-      baseBranch: input.baseBranch,
       paseo,
-      runId,
     });
 
     this.worktreeMeta.set(runId, {
       projectCwd: prepared.projectCwd,
-      ownershipToken: prepared.ownershipToken,
+      isGitRepo: prepared.isGitRepo,
+      baseBranch: input.baseBranch,
+      ownershipToken: null,
       detectedCommands: prepared.verificationCommands,
     });
+
+    const executionKind = !prepared.isGitRepo
+      ? "ops-local"
+      : (input.executionKindHint ?? "git-code");
 
     const created = createRunV2(
       {
@@ -701,6 +724,9 @@ export class FactoryV2Runner {
         cwd: prepared.cwd,
         branch: prepared.branch,
         baseSha: prepared.baseSha,
+        executionKind,
+        worktreeIsolated: false,
+        leadAgentId: input.sourceAgentId ?? null,
         title: input.title,
         requirement: input.requirement,
         skipPlanConfirm: input.skipPlanConfirm,
@@ -756,9 +782,22 @@ export class FactoryV2Runner {
         throw new Error(`当前状态（${current.phase}/${current.status}）无法采纳交付`);
       }
 
+      const blockerCount = current.review?.blockers.length ?? 0;
+      if (
+        blockerCount > 0 &&
+        (input.mode === "merge-local" || input.mode === "push-pr") &&
+        !input.allowBlockedAccept
+      ) {
+        throw new Error(
+          `存在 ${blockerCount} 项未解决阻断问题，无法直接合并或推送 PR。请先修复阻塞项，或显式确认忽略阻塞强制交付。`,
+        );
+      }
+
       const settings = await this.readSettings();
       const shouldCleanup =
-        input.cleanupWorktree ?? (input.mode === "keep-branch" ? false : settings.cleanupWorktreeOnFinish);
+        current.worktreeIsolated &&
+        input.mode !== "complete-report" &&
+        (input.cleanupWorktree ?? (input.mode === "keep-branch" ? false : settings.cleanupWorktreeOnFinish));
       if (shouldCleanup) {
         await this.hostChecks.releaseRunPreview(current.id).catch(() => {});
       }
@@ -780,7 +819,9 @@ export class FactoryV2Runner {
       });
 
       await this.hostChecks.releaseRunPreview(current.id).catch(() => {});
-      const next = completeDelivery(current, input.expectedRevision, delivery, this.now());
+      const next = completeDelivery(current, input.expectedRevision, delivery, this.now(), {
+        allowBlockedAccept: input.allowBlockedAccept,
+      });
       return this.commitRun(next);
     });
   }
@@ -815,7 +856,7 @@ export class FactoryV2Runner {
       await this.hostChecks.releaseRunPreview(current.id).catch(() => {});
 
       const settings = await this.readSettings();
-      const shouldCleanup = input.cleanupWorktree ?? settings.cleanupWorktreeOnFinish;
+      const shouldCleanup = current.worktreeIsolated && (input.cleanupWorktree ?? settings.cleanupWorktreeOnFinish);
       if (shouldCleanup) {
         const meta = this.worktreeMeta.get(current.id);
         const projectCwd =
@@ -937,6 +978,17 @@ export class FactoryV2Runner {
   async getDiff(input: FactoryV2GetDiffInput): Promise<FactoryV2Diff> {
     await this.ensureLoaded();
     const current = this.requireRun(input.runId);
+    const meta = this.worktreeMeta.get(current.id);
+    if (current.executionKind === "ops-local" || (meta && !meta.isGitRepo)) {
+      return {
+        branch: current.branch ?? "",
+        baseSha: current.baseSha ?? null,
+        stat: "",
+        files: [],
+        patch: "",
+        truncated: false,
+      };
+    }
     return this.hostChecks.collectWorktreeDiff({
       cwd: current.cwd,
       baseSha: current.baseSha,
@@ -998,7 +1050,8 @@ export class FactoryV2Runner {
     }
     const saved = await this.enqueue(binding.runId, async () => {
       const current = this.requireRun(binding.runId);
-      const next = recordPlan(current, input, this.now());
+      const isGitRepo = this.worktreeMeta.get(binding.runId)?.isGitRepo;
+      const next = recordPlan(current, input, this.now(), isGitRepo !== undefined ? { isGitRepo } : undefined);
       this.markSubmissionReceived(binding.runId, "planner");
       return this.commitRun(next);
     });
@@ -1247,9 +1300,60 @@ export class FactoryV2Runner {
     });
   }
 
+  private async ensureWorktreeForBuild(
+    run: FactoryRunV2,
+    paseo: PaseoApi,
+    isCurrent: () => boolean,
+  ): Promise<FactoryRunV2 | null> {
+    await this.enqueue(run.id, async () => {
+      if (!isCurrent()) return;
+      const latest = this.runs.get(run.id);
+      if (!latest || latest.status !== "running") return;
+      await this.commitRun(recordProgress(latest, "host", "worktree_preparing", "正在创建隔离工作树…", this.now()));
+    });
+    if (!isCurrent()) return null;
+
+    const meta = this.worktreeMeta.get(run.id);
+    const prepared = await this.prepareWorktreeImpl({
+      projectId: run.projectId,
+      title: run.title,
+      baseBranch: meta?.baseBranch,
+      paseo,
+      runId: run.id,
+    });
+    if (!isCurrent()) return null;
+
+    this.worktreeMeta.set(run.id, {
+      projectCwd: prepared.projectCwd,
+      isGitRepo: true,
+      baseBranch: meta?.baseBranch,
+      ownershipToken: prepared.ownershipToken,
+      detectedCommands: prepared.verificationCommands,
+    });
+
+    return this.enqueue(run.id, async () => {
+      if (!isCurrent()) return null;
+      const latest = this.runs.get(run.id);
+      if (!latest || latest.status !== "running") return null;
+      return this.commitRun(
+        attachWorktree(
+          latest,
+          {
+            workspaceId: prepared.workspaceId,
+            workspaceName: prepared.workspaceName,
+            cwd: prepared.cwd,
+            branch: prepared.branch,
+            baseSha: prepared.baseSha,
+          },
+          this.now(),
+        ),
+      );
+    });
+  }
+
   private async driveRun(runId: string, paseo: PaseoApi): Promise<void> {
     while (!this.closed) {
-      const current = this.runs.get(runId);
+      let current = this.runs.get(runId);
       if (!current || current.status !== "running" || !current.activeSlot) {
         if (current && current.phase === "review" && current.status === "ready" && current.preview === null) {
           await this.syncPreviewIfNeeded(runId);
@@ -1265,6 +1369,17 @@ export class FactoryV2Runner {
       this.turnAborts.set(runId, turnAbort);
 
       try {
+        if (
+          current.phase === "build" &&
+          slot === "builder" &&
+          current.executionKind === "git-code" &&
+          !current.worktreeIsolated
+        ) {
+          const attached = await this.ensureWorktreeForBuild(current, paseo, isCurrent);
+          if (!attached || !isCurrent()) return;
+          current = attached;
+        }
+
         const meta = this.worktreeMeta.get(runId);
         const detectedCommands =
           meta?.detectedCommands ?? (await this.detectCommandsImpl(current.cwd).catch(() => []));

@@ -44,6 +44,7 @@ export interface WorkspacePrepPaseoApi {
     create(options: PaseoWorkspaceCreateOptions): Promise<WorkspacePrepHandle>;
     ref(workspace: string | PaseoWorkspace): WorkspacePrepHandle;
     archive(workspace: string | WorkspacePrepHandle, requestId?: string): Promise<PaseoWorkspaceArchiveResult>;
+    open?: (input: string | { cwd: string; requestId?: string }, requestId?: string) => Promise<WorkspacePrepHandle>;
     list?: () => Promise<{ entries: readonly PaseoWorkspace[] }>;
   };
 }
@@ -51,6 +52,8 @@ export interface WorkspacePrepPaseoApi {
 export type WorkspacePrepErrorCode =
   | "INVALID_INPUT"
   | "PROJECT_NOT_FOUND"
+  | "WORKSPACE_NOT_FOUND"
+  | "INVALID_DIRECTORY"
   | "NOT_GIT_PROJECT"
   | "INVALID_GIT_REPO"
   | "INVALID_BASE_BRANCH"
@@ -77,6 +80,27 @@ export interface PrepareProjectWorktreeInput {
   paseo: WorkspacePrepPaseoApi;
   runId?: string;
   skipWarmup?: boolean;
+}
+
+export interface PrepareInvestigationWorkspaceInput {
+  projectId?: string | null;
+  workspaceId?: string | null;
+  title: string;
+  paseo: WorkspacePrepPaseoApi;
+}
+
+export interface PreparedInvestigationWorkspace {
+  projectId: string;
+  projectName: string;
+  projectCwd: string;
+  workspaceId: string;
+  workspaceName: string;
+  cwd: string;
+  isGitRepo: boolean;
+  branch: string | null;
+  baseSha: string | null;
+  worktreeIsolated: false;
+  verificationCommands: string[];
 }
 
 export interface DependencyWarmupResult {
@@ -690,6 +714,194 @@ export async function detectVerificationCommands(cwd: string): Promise<string[]>
   }
 
   return commands;
+}
+
+async function resolveExistingDirectory(rawPath: string, label: string): Promise<string> {
+  let canonical: string;
+  try {
+    canonical = await realpath(rawPath);
+  } catch (error) {
+    throw new WorkspacePrepError("INVALID_DIRECTORY", `${label}不存在或无法访问：${rawPath}`, { cause: error });
+  }
+  let dirStat: Awaited<ReturnType<typeof stat>>;
+  try {
+    dirStat = await stat(canonical);
+  } catch (error) {
+    throw new WorkspacePrepError("INVALID_DIRECTORY", `无法读取${label}状态：${canonical}`, { cause: error });
+  }
+  if (!dirStat.isDirectory()) {
+    throw new WorkspacePrepError("INVALID_DIRECTORY", `${label}不是目录：${canonical}`);
+  }
+  return canonical;
+}
+
+async function probeGitDirectory(dirPath: string): Promise<{
+  isGitRepo: boolean;
+  branch: string | null;
+  baseSha: string | null;
+}> {
+  try {
+    const inside = await runGit(dirPath, ["rev-parse", "--is-inside-work-tree"]);
+    if (inside !== "true") {
+      return { isGitRepo: false, branch: null, baseSha: null };
+    }
+    const topLevelRaw = await runGit(dirPath, ["rev-parse", "--show-toplevel"]);
+    const topLevel = await realpath(topLevelRaw);
+    if (topLevel !== dirPath) {
+      return { isGitRepo: false, branch: null, baseSha: null };
+    }
+    const [headSha, branch] = await Promise.all([
+      runGit(dirPath, ["rev-parse", "--verify", "HEAD^{commit}"]).catch(() => ""),
+      runGit(dirPath, ["symbolic-ref", "--short", "HEAD"]).catch(() => ""),
+    ]);
+    return {
+      isGitRepo: true,
+      branch: branch || null,
+      baseSha: GIT_SHA_PATTERN.test(headSha) ? headSha : null,
+    };
+  } catch {
+    return { isGitRepo: false, branch: null, baseSha: null };
+  }
+}
+
+async function findReusableProjectWorkspace(
+  paseo: WorkspacePrepPaseoApi,
+  projectId: string,
+  canonicalProjectRoot: string,
+): Promise<PaseoWorkspace | null> {
+  if (typeof paseo.workspaces.list !== "function") {
+    return null;
+  }
+  let entries: readonly PaseoWorkspace[];
+  try {
+    entries = (await paseo.workspaces.list()).entries;
+  } catch {
+    return null;
+  }
+  for (const entry of entries) {
+    if (entry.archivingAt || entry.projectId !== projectId || entry.workspaceKind === "worktree") {
+      continue;
+    }
+    const candidateDir = entry.workspaceDirectory || entry.projectRootPath;
+    const canonicalDir = await realpath(candidateDir).catch(() => null);
+    if (canonicalDir === canonicalProjectRoot) {
+      return entry;
+    }
+  }
+  return null;
+}
+
+export async function prepareInvestigationWorkspace(
+  input: PrepareInvestigationWorkspaceInput,
+): Promise<PreparedInvestigationWorkspace> {
+  const title = input.title.trim();
+  if (!title) {
+    throw new WorkspacePrepError("INVALID_INPUT", "任务标题不能为空");
+  }
+  const workspaceId = input.workspaceId?.trim() ?? "";
+  const projectId = input.projectId?.trim() ?? "";
+  if (!workspaceId && !projectId) {
+    throw new WorkspacePrepError("INVALID_INPUT", "必须指定项目（projectId）或工作区（workspaceId）");
+  }
+
+  if (workspaceId) {
+    let snapshot = await input.paseo.workspaces
+      .ref(workspaceId)
+      .refresh()
+      .catch(() => null);
+    if (!snapshot && typeof input.paseo.workspaces.list === "function") {
+      const listed = await input.paseo.workspaces.list().catch(() => null);
+      snapshot = listed?.entries.find((entry) => entry.id === workspaceId) ?? null;
+    }
+    if (!snapshot) {
+      throw new WorkspacePrepError("WORKSPACE_NOT_FOUND", `找不到工作区：${workspaceId}`);
+    }
+    if (snapshot.archivingAt) {
+      throw new WorkspacePrepError("WORKSPACE_NOT_FOUND", `工作区已归档，无法在此发起调查：${workspaceId}`);
+    }
+    const rawCwd = snapshot.workspaceDirectory || snapshot.projectRootPath;
+    if (!rawCwd) {
+      throw new WorkspacePrepError("INVALID_DIRECTORY", `工作区缺少目录路径：${workspaceId}`);
+    }
+    const cwd = await resolveExistingDirectory(rawCwd, "工作区目录");
+    const projectCwd = snapshot.projectRootPath
+      ? await resolveExistingDirectory(snapshot.projectRootPath, "项目目录").catch(() => cwd)
+      : cwd;
+    const [gitProbe, verificationCommands] = await Promise.all([
+      probeGitDirectory(cwd),
+      detectVerificationCommands(cwd),
+    ]);
+    const resolvedProjectName =
+      snapshot.projectCustomName?.trim() || snapshot.projectDisplayName || snapshot.projectId;
+    const resolvedWorkspaceName = snapshot.title?.trim() || snapshot.name || snapshot.id;
+    return {
+      projectId: snapshot.projectId,
+      projectName: resolvedProjectName,
+      projectCwd,
+      workspaceId: snapshot.id,
+      workspaceName: resolvedWorkspaceName,
+      cwd,
+      isGitRepo: gitProbe.isGitRepo,
+      branch: gitProbe.branch,
+      baseSha: gitProbe.baseSha,
+      worktreeIsolated: false,
+      verificationCommands,
+    };
+  }
+
+  const { projects } = await input.paseo.projects.list();
+  const project = projects.find((entry) => entry.projectId === projectId);
+  if (!project) {
+    throw new WorkspacePrepError("PROJECT_NOT_FOUND", `找不到项目：${projectId}`);
+  }
+  const projectName = project.projectCustomName?.trim() || project.projectDisplayName || project.projectId;
+  const projectCwd = await resolveExistingDirectory(project.projectRootPath, "项目目录");
+
+  let snapshot = await findReusableProjectWorkspace(input.paseo, project.projectId, projectCwd);
+  let resolvedWorkspaceId = snapshot?.id ?? "";
+  let resolvedWorkspaceName = snapshot?.title?.trim() || snapshot?.name || projectName;
+  let cwd = projectCwd;
+
+  if (!snapshot) {
+    const handle =
+      typeof input.paseo.workspaces.open === "function"
+        ? await input.paseo.workspaces.open({ cwd: projectCwd })
+        : await input.paseo.workspaces.create({
+            title,
+            source: {
+              kind: "directory",
+              path: projectCwd,
+              projectId: project.projectId,
+            },
+          });
+    snapshot = handle.current() ?? (await handle.refresh().catch(() => null));
+    resolvedWorkspaceId = snapshot?.id ?? handle.id;
+    if (!resolvedWorkspaceId) {
+      throw new WorkspacePrepError("WORKSPACE_NOT_FOUND", `无法为项目「${projectName}」打开调查工作区`);
+    }
+    resolvedWorkspaceName = snapshot?.title?.trim() || snapshot?.name || handle.name || projectName;
+    const rawDir = snapshot?.workspaceDirectory ?? handle.directory ?? projectCwd;
+    cwd = await resolveExistingDirectory(rawDir, "工作区目录");
+  }
+
+  const [gitProbe, verificationCommands] = await Promise.all([
+    probeGitDirectory(cwd),
+    detectVerificationCommands(cwd),
+  ]);
+
+  return {
+    projectId: project.projectId,
+    projectName,
+    projectCwd,
+    workspaceId: resolvedWorkspaceId,
+    workspaceName: resolvedWorkspaceName,
+    cwd,
+    isGitRepo: gitProbe.isGitRepo,
+    branch: gitProbe.branch,
+    baseSha: gitProbe.baseSha,
+    worktreeIsolated: false,
+    verificationCommands,
+  };
 }
 
 export async function prepareProjectWorktree(input: PrepareProjectWorktreeInput): Promise<PreparedProjectWorktree> {

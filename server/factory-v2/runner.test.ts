@@ -20,7 +20,7 @@ import type {
 import type { HostChecksManager } from "./host-checks";
 import type { PaseoApi } from "./profiles";
 import type { FactoryV2ToolHandlers } from "./tools";
-import type { PreparedProjectWorktree } from "./workspace-prep";
+import type { PreparedInvestigationWorkspace, PreparedProjectWorktree } from "./workspace-prep";
 
 const sourceDir = new URL("../../", import.meta.url).href;
 const loader = registerHooks({
@@ -307,6 +307,26 @@ function createFakeHostChecks(overrides: {
   return { manager, releasedRunIds, isClosed: () => closed };
 }
 
+function makeFakePrepareInvestigation(
+  dir: string,
+  options: { isGitRepo?: boolean } = {},
+) {
+  const isGitRepo = options.isGitRepo ?? true;
+  return async (input: { projectId?: string | null; workspaceId?: string | null; title: string }): Promise<PreparedInvestigationWorkspace> => ({
+    projectId: input.projectId ?? "proj-1",
+    projectName: "DemoProject",
+    projectCwd: join(dir, "main"),
+    workspaceId: input.workspaceId ?? `ws-inv-${input.projectId ?? "proj-1"}`,
+    workspaceName: `${input.title} (investigation)`,
+    cwd: join(dir, "main"),
+    isGitRepo,
+    branch: isGitRepo ? "main" : null,
+    baseSha: isGitRepo ? "a".repeat(40) : null,
+    worktreeIsolated: false,
+    verificationCommands: isGitRepo ? ["npm run check"] : [],
+  });
+}
+
 function makeFakePrepareWorktree(dir: string) {
   return async (input: { projectId: string; title: string }): Promise<PreparedProjectWorktree> => ({
     projectId: input.projectId,
@@ -400,6 +420,7 @@ test("end-to-end structured tool flow with double confirmation, plan_mode=false,
     notifications,
     store,
     hostChecks: hostChecks.manager,
+    prepareInvestigation: makeFakePrepareInvestigation(dir),
     prepareWorktree: makeFakePrepareWorktree(dir),
     deliver: async (input): Promise<FactoryV2Delivery> => {
       deliverCalls.push(input.mode);
@@ -525,6 +546,7 @@ test("automatic 1-time reminder recovers when agent skips tool on turn 1, and fa
     settings: async () => DEFAULT_FACTORY_V2_SETTINGS,
     store,
     hostChecks: hostChecks.manager,
+    prepareInvestigation: makeFakePrepareInvestigation(dir),
     prepareWorktree: makeFakePrepareWorktree(dir),
     now: makeClock(),
   });
@@ -632,6 +654,7 @@ test("auto-rework reuses builder session, enforces hard cap at 2, and requestCha
     settings: async () => DEFAULT_FACTORY_V2_SETTINGS,
     store,
     hostChecks: hostChecks.manager,
+    prepareInvestigation: makeFakePrepareInvestigation(dir),
     prepareWorktree: makeFakePrepareWorktree(dir),
     now: makeClock(),
   });
@@ -693,6 +716,7 @@ test("daemon restart recovery marks persisted running runs as interrupted and cl
       cwd: join(dir, "wt"),
       branch: "factory/recover-1",
       baseSha: "a".repeat(40),
+      worktreeIsolated: true,
       title: "Recoverable Task",
       requirement: "Resume after restart",
     },
@@ -822,6 +846,7 @@ test("legacy v1 read-only coexistence exposes legacyRuns in snapshot without eve
     settings: async () => DEFAULT_FACTORY_V2_SETTINGS,
     store: new FactoryV2Store(v2Path, legacyPath),
     hostChecks: hostChecks.manager,
+    prepareInvestigation: makeFakePrepareInvestigation(dir),
     prepareWorktree: makeFakePrepareWorktree(dir),
     now: makeClock(),
   });
@@ -897,6 +922,7 @@ test("preview unavailable or throwing syncHybridPreview degrades gracefully and 
     settings: async () => DEFAULT_FACTORY_V2_SETTINGS,
     store,
     hostChecks: hostChecks.manager,
+    prepareInvestigation: makeFakePrepareInvestigation(dir),
     prepareWorktree: makeFakePrepareWorktree(dir),
     deliver: async (input): Promise<FactoryV2Delivery> => ({
       mode: input.mode,
@@ -974,6 +1000,7 @@ test("pause followed immediately by resume while agent turn is still blocked doe
     settings: async () => DEFAULT_FACTORY_V2_SETTINGS,
     store,
     hostChecks: hostChecks.manager,
+    prepareInvestigation: makeFakePrepareInvestigation(dir),
     prepareWorktree: makeFakePrepareWorktree(dir),
     now: makeClock(),
   });
@@ -1046,6 +1073,7 @@ test("discardRun cleans up and cancels run, and deleteRuns skips running runs wh
     settings: async () => DEFAULT_FACTORY_V2_SETTINGS,
     store,
     hostChecks: hostChecks.manager,
+    prepareInvestigation: makeFakePrepareInvestigation(dir),
     prepareWorktree: makeFakePrepareWorktree(dir),
     discard: async (input) => {
       discardedWorkspaces.push(input.workspaceId);
@@ -1076,7 +1104,7 @@ test("discardRun cleans up and cancels run, and deleteRuns skips running runs wh
   );
   assert.equal(canceled.phase, "canceled");
   assert.equal(canceled.status, "canceled");
-  assert.deepEqual(discardedWorkspaces, ["ws-proj-1"]);
+  assert.deepEqual(discardedWorkspaces, [], "non-isolated Stage 1 workspace must never be deleted/archived on discard");
   assert.equal(hostChecks.releasedRunIds.includes(started.id), true);
 
   const deleted = await runner.deleteRuns({ runIds: [started.id] });
@@ -1118,6 +1146,7 @@ test("revisePlan loops back to planner with user feedback and real createFactory
     settings: async () => DEFAULT_FACTORY_V2_SETTINGS,
     store,
     hostChecks: hostChecks.manager,
+    prepareInvestigation: makeFakePrepareInvestigation(dir),
     prepareWorktree: makeFakePrepareWorktree(dir),
     now: makeClock(),
   });
@@ -1235,11 +1264,16 @@ test("status=permission from waitForFinish waits cleanly without failing, and re
     },
   } as unknown as PaseoApi;
 
+  const baseInvestigation = makeFakePrepareInvestigation(dir);
   const basePrepare = makeFakePrepareWorktree(dir);
   runner = new FactoryV2Runner({
     settings: async () => DEFAULT_FACTORY_V2_SETTINGS,
     store,
     hostChecks: hostChecks.manager,
+    prepareInvestigation: async (input) => {
+      prepareCalls += 1;
+      return baseInvestigation(input);
+    },
     prepareWorktree: async (input) => {
       prepareCalls += 1;
       return basePrepare(input);
@@ -1304,6 +1338,7 @@ test("switching slot profile in settings spawns a fresh agent session on next di
     settings: async () => DEFAULT_FACTORY_V2_SETTINGS,
     store,
     hostChecks: hostChecks.manager,
+    prepareInvestigation: makeFakePrepareInvestigation(dir),
     prepareWorktree: makeFakePrepareWorktree(dir),
     now: makeClock(),
   });
@@ -1399,6 +1434,7 @@ test("emits live slot_started and check_started progress events across phases an
     settings: async () => DEFAULT_FACTORY_V2_SETTINGS,
     store,
     hostChecks: hostChecks.manager,
+    prepareInvestigation: makeFakePrepareInvestigation(dir),
     prepareWorktree: makeFakePrepareWorktree(dir),
     now: makeClock(),
   });
@@ -1463,6 +1499,7 @@ test("emits live slot_started and check_started progress events across phases an
     settings: async () => DEFAULT_FACTORY_V2_SETTINGS,
     store: new FactoryV2Store(join(dir, "v2-unchecked.json"), join(dir, "v1.json")),
     hostChecks: createFakeHostChecks().manager,
+    prepareInvestigation: makeFakePrepareInvestigation(dir),
     prepareWorktree: makeFakePrepareWorktree(dir),
     now: makeClock(),
   });
@@ -1554,6 +1591,7 @@ test("permission wait emits permission_waiting progress and breaks cleanly on pa
     settings: async () => DEFAULT_FACTORY_V2_SETTINGS,
     store,
     hostChecks: hostChecks.manager,
+    prepareInvestigation: makeFakePrepareInvestigation(dir),
     prepareWorktree: makeFakePrepareWorktree(dir),
     discard: async () => ({ cleaned: true }),
     now: makeClock(),
@@ -1601,4 +1639,368 @@ test("permission wait emits permission_waiting progress and breaks cleanly on pa
   await runner.waitForIdle(started.id);
   assert.equal(unsubscribedCount >= 2, true, "discarding must cleanly break permission wait without deadlock");
   permissionPending = false;
+});
+
+test("propagates planNote/confirmedConstraints/planAnswers to builder and reviewer, keeps leadAgentId, and defers worktree until Stage 2 (#60)", async (t) => {
+  const dir = await makeTempDir(t);
+  const store = new FactoryV2Store(join(dir, "v2.json"), join(dir, "v1.json"));
+  const hostChecks = createFakeHostChecks();
+
+  let investigationCalls = 0;
+  let worktreeCalls = 0;
+  const baseInvestigation = makeFakePrepareInvestigation(dir);
+  const baseWorktree = makeFakePrepareWorktree(dir);
+
+  let runner!: InstanceType<typeof FactoryV2Runner>;
+  const { paseo, sentPrompts } = createFakePaseo(
+    () => runner.getToolHandlers(),
+    async ({ agentId, slot, handlers }) => {
+      if (slot === "planner") {
+        await handlers.onSubmitPlan(agentId, {
+          summary: "Refactor parser cleanly",
+          steps: ["Update parser", "Add tests"],
+          acceptance: ["All tests pass"],
+          commands: ["npm run check"],
+          affectedAreas: ["src/parser.ts"],
+          executionKind: "git-code",
+          questions: [
+            {
+              id: "q_confirmed",
+              prompt: "Target output format?",
+              options: ["JSON", "YAML"],
+              recommended: "JSON",
+            },
+            {
+              id: "q_unanswered",
+              prompt: "Include debug field?",
+              options: ["No", "Yes"],
+              recommended: "No",
+            },
+          ],
+        });
+        return;
+      }
+      if (slot === "builder") {
+        await handlers.onRunChecks(agentId, { command: "npm run check" });
+        await handlers.onSubmitBuild(agentId, {
+          summary: "Refactored parser",
+          changedFiles: ["src/parser.ts"],
+          commitSha: "b".repeat(40),
+        });
+        return;
+      }
+      if (slot === "reviewer") {
+        await handlers.onSubmitReview(agentId, {
+          verdict: "approved",
+          summary: "Verified constraints",
+          blockers: [],
+          advisories: [],
+          unverified: [],
+          commitSha: "b".repeat(40),
+        });
+      }
+    },
+  );
+
+  runner = new FactoryV2Runner({
+    settings: async () => DEFAULT_FACTORY_V2_SETTINGS,
+    store,
+    hostChecks: hostChecks.manager,
+    prepareInvestigation: async (input) => {
+      investigationCalls += 1;
+      return baseInvestigation(input);
+    },
+    prepareWorktree: async (input) => {
+      worktreeCalls += 1;
+      return baseWorktree(input);
+    },
+    now: makeClock(),
+  });
+  t.after(async () => {
+    await runner.close();
+  });
+
+  const started = await runner.startRun(
+    { projectId: "proj-1", requirement: "Refactor parser" },
+    paseo,
+  );
+  await runner.waitForIdle(started.id);
+
+  assert.equal(investigationCalls, 1);
+  assert.equal(worktreeCalls, 0, "git-code run must defer prepareProjectWorktree until approvePlan -> build");
+
+  const atStage1 = await runner.getRun(started.id);
+  assert.ok(atStage1);
+  assert.equal(atStage1.phase, "prepare");
+  assert.equal(atStage1.status, "needs_input");
+  assert.equal(atStage1.worktreeIsolated, false);
+  assert.ok(atStage1.leadAgentId, "leadAgentId must remain non-null at prepare/needs_input");
+  const leadId = atStage1.leadAgentId;
+
+  await runner.approvePlan(
+    {
+      runId: started.id,
+      expectedRevision: atStage1.revision,
+      answers: { q_confirmed: "YAML" },
+      note: "Do not alter public CLI flags",
+    },
+    paseo,
+  );
+  await runner.waitForIdle(started.id);
+
+  assert.equal(worktreeCalls, 1, "prepareProjectWorktree must run once when entering build for git-code");
+
+  const atStage3 = await runner.getRun(started.id);
+  assert.ok(atStage3);
+  assert.equal(atStage3.phase, "review");
+  assert.equal(atStage3.status, "ready");
+  assert.equal(atStage3.worktreeIsolated, true);
+  assert.equal(atStage3.branch, "factory/demo-task-1");
+  assert.equal(atStage3.leadAgentId, leadId, "leadAgentId must remain non-null at review/ready");
+  assert.equal(atStage3.planNote, "Do not alter public CLI flags");
+  assert.equal(atStage3.confirmedConstraints.includes("Do not alter public CLI flags"), true);
+  assert.equal(atStage3.confirmedConstraints.includes("Target output format?：YAML"), true);
+
+  const builderPrompt = sentPrompts.find((entry) => entry.slot === "builder")?.prompt ?? "";
+  const reviewerPrompt = sentPrompts.find((entry) => entry.slot === "reviewer")?.prompt ?? "";
+  for (const [label, prompt] of [["builder", builderPrompt], ["reviewer", reviewerPrompt]] as const) {
+    assert.match(prompt, /Do not alter public CLI flags/, `${label} prompt must include planNote`);
+    assert.match(prompt, /Target output format\?：YAML/, `${label} prompt must include explicit answer`);
+    assert.doesNotMatch(
+      prompt,
+      /Include debug field\?.*No/,
+      `${label} prompt must NEVER fabricate unconfirmed recommended answer as user decision`,
+    );
+  }
+});
+
+test("ops-local non-Git run never creates worktree, completes via complete-report, and discard never deletes user workspace (#60)", async (t) => {
+  const dir = await makeTempDir(t);
+  const store = new FactoryV2Store(join(dir, "v2.json"), join(dir, "v1.json"));
+  const hostChecks = createFakeHostChecks();
+
+  let worktreeCalls = 0;
+  let discardCalls = 0;
+  const baseInvestigation = makeFakePrepareInvestigation(dir, { isGitRepo: false });
+
+  let runner!: InstanceType<typeof FactoryV2Runner>;
+  const { paseo } = createFakePaseo(
+    () => runner.getToolHandlers(),
+    async ({ agentId, slot, handlers }) => {
+      if (slot === "planner") {
+        await handlers.onSubmitPlan(agentId, {
+          summary: "Audit server config",
+          steps: ["Inspect config", "Summarize findings"],
+          acceptance: ["Report verified"],
+          commands: [],
+          affectedAreas: ["config/"],
+          executionKind: "ops-local",
+          questions: [],
+        });
+        return;
+      }
+      if (slot === "builder") {
+        await handlers.onSubmitBuild(agentId, {
+          summary: "Audited server config",
+          changedFiles: [],
+          commitSha: null,
+        });
+        return;
+      }
+      if (slot === "reviewer") {
+        await handlers.onSubmitReview(agentId, {
+          verdict: "approved",
+          summary: "Report complete",
+          blockers: [],
+          advisories: [],
+          unverified: [],
+          commitSha: null,
+        });
+      }
+    },
+  );
+
+  runner = new FactoryV2Runner({
+    settings: async () => DEFAULT_FACTORY_V2_SETTINGS,
+    store,
+    hostChecks: hostChecks.manager,
+    prepareInvestigation: baseInvestigation,
+    prepareWorktree: async (input) => {
+      worktreeCalls += 1;
+      return makeFakePrepareWorktree(dir)(input);
+    },
+    discard: async () => {
+      discardCalls += 1;
+      return { cleaned: true };
+    },
+    now: makeClock(),
+  });
+  t.after(async () => {
+    await runner.close();
+  });
+
+  const started = await runner.startRun(
+    { projectId: "proj-ops", requirement: "Audit local ops directory", skipPlanConfirm: true },
+    paseo,
+  );
+  await runner.waitForIdle(started.id);
+
+  assert.equal(worktreeCalls, 0, "ops-local run must NEVER call prepareWorktree");
+  const ready = await runner.getRun(started.id);
+  assert.ok(ready);
+  assert.equal(ready.executionKind, "ops-local");
+  assert.equal(ready.worktreeIsolated, false);
+  assert.equal(ready.branch, null);
+  assert.equal(ready.phase, "review");
+  assert.equal(ready.status, "ready");
+
+  const diff = await runner.getDiff({ runId: started.id });
+  assert.deepEqual(diff.files, []);
+  assert.equal(diff.patch, "");
+
+  const done = await runner.acceptRun(
+    { runId: started.id, expectedRevision: ready.revision, mode: "complete-report", note: "Archived cleanly" },
+    paseo,
+  );
+  assert.equal(done.phase, "done");
+  assert.equal(done.delivery?.mode, "complete-report");
+  assert.equal(done.delivery?.worktreeCleaned, false);
+  assert.equal(discardCalls, 0);
+
+  const startedToDiscard = await runner.startRun(
+    { projectId: "proj-ops-2", requirement: "Cancel ops run", skipPlanConfirm: true },
+    paseo,
+  );
+  await runner.waitForIdle(startedToDiscard.id);
+  const ready2 = await runner.getRun(startedToDiscard.id);
+  assert.ok(ready2);
+  const canceled = await runner.discardRun(
+    { runId: startedToDiscard.id, expectedRevision: ready2.revision, cleanupWorktree: true },
+    paseo,
+  );
+  assert.equal(canceled.phase, "canceled");
+  assert.equal(discardCalls, 0, "discardRun on non-isolated ops-local run must NEVER archive/delete user workspace");
+});
+
+test("blocked review refuses merge-local unless allowBlockedAccept=true, and discardRun cleans isolated Stage 2 worktree (#60)", async (t) => {
+  const dir = await makeTempDir(t);
+  const store = new FactoryV2Store(join(dir, "v2.json"), join(dir, "v1.json"));
+  const hostChecks = createFakeHostChecks();
+
+  const discardedWorkspaces: string[] = [];
+  const deliveredModes: string[] = [];
+  let runner!: InstanceType<typeof FactoryV2Runner>;
+
+  const { paseo } = createFakePaseo(
+    () => runner.getToolHandlers(),
+    async ({ agentId, slot, handlers }) => {
+      if (slot === "planner") {
+        await handlers.onSubmitPlan(agentId, {
+          summary: "Risky refactor",
+          steps: ["Refactor"],
+          acceptance: ["Tests pass"],
+          commands: ["npm test"],
+          affectedAreas: ["src/core.ts"],
+          executionKind: "git-code",
+          questions: [],
+        });
+        return;
+      }
+      if (slot === "builder") {
+        await handlers.onSubmitBuild(agentId, {
+          summary: "Attempted refactor",
+          changedFiles: ["src/core.ts"],
+          commitSha: "b".repeat(40),
+        });
+        return;
+      }
+      if (slot === "reviewer") {
+        await handlers.onSubmitReview(agentId, {
+          verdict: "rework",
+          summary: "Unresolved P0 blocker",
+          blockers: ["P0: regression in auth guard"],
+          advisories: [],
+          unverified: [],
+          commitSha: "b".repeat(40),
+        });
+      }
+    },
+  );
+
+  runner = new FactoryV2Runner({
+    settings: async () => DEFAULT_FACTORY_V2_SETTINGS,
+    store,
+    hostChecks: hostChecks.manager,
+    prepareInvestigation: makeFakePrepareInvestigation(dir),
+    prepareWorktree: makeFakePrepareWorktree(dir),
+    deliver: async (input): Promise<FactoryV2Delivery> => {
+      deliveredModes.push(input.mode);
+      return {
+        mode: input.mode,
+        targetBranch: "main",
+        prUrl: null,
+        commitSha: "b".repeat(40),
+        worktreeCleaned: false,
+        summary: "Merged with explicit override",
+        at: "2026-04-01T12:00:00.000Z",
+      };
+    },
+    discard: async (input) => {
+      discardedWorkspaces.push(input.workspaceId);
+      return { cleaned: true };
+    },
+    now: makeClock(),
+  });
+  t.after(async () => {
+    await runner.close();
+  });
+
+  const started = await runner.startRun(
+    { projectId: "proj-1", requirement: "Blocked merge guard", skipPlanConfirm: true },
+    paseo,
+  );
+  await runner.waitForIdle(started.id);
+
+  const blocked = await runner.getRun(started.id);
+  assert.ok(blocked);
+  assert.equal(blocked.phase, "review");
+  assert.equal(blocked.status, "ready");
+  assert.equal(blocked.worktreeIsolated, true);
+  assert.equal(blocked.review?.blockers.length, 1);
+
+  await assert.rejects(
+    () =>
+      runner.acceptRun(
+        { runId: started.id, expectedRevision: blocked.revision, mode: "merge-local" },
+        paseo,
+      ),
+    /未解决阻断问题/,
+  );
+  assert.deepEqual(deliveredModes, [], "deliver must not run when blocked accept lacks allowBlockedAccept");
+
+  const forced = await runner.acceptRun(
+    {
+      runId: started.id,
+      expectedRevision: blocked.revision,
+      mode: "merge-local",
+      allowBlockedAccept: true,
+    },
+    paseo,
+  );
+  assert.equal(forced.phase, "done");
+  assert.deepEqual(deliveredModes, ["merge-local"]);
+
+  const started2 = await runner.startRun(
+    { projectId: "proj-2", requirement: "Discard isolated worktree", skipPlanConfirm: true },
+    paseo,
+  );
+  await runner.waitForIdle(started2.id);
+  const isolatedReady = await runner.getRun(started2.id);
+  assert.ok(isolatedReady);
+  assert.equal(isolatedReady.worktreeIsolated, true);
+  await runner.discardRun(
+    { runId: started2.id, expectedRevision: isolatedReady.revision, cleanupWorktree: true },
+    paseo,
+  );
+  assert.deepEqual(discardedWorkspaces, ["ws-proj-2"], "isolated Stage 2 worktree should be cleaned on discard");
 });

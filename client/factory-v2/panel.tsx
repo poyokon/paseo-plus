@@ -9,8 +9,18 @@ import { Text, View } from "react-native";
 import { Button, Card, Notice, StatusDot, row } from "../ui/primitives";
 import { createUiTokens, font, space, stroke } from "../ui/tokens";
 import { FactoryV2Drawers } from "./drawers";
-import { FactoryV2FocusCard, FactoryV2PhaseStepper } from "./focus-cards";
-import { pickWorkspaceRunV2, runStatusBadgeV2, runTitleV2 } from "./model";
+import {
+  FactoryV2ConstraintsStrip,
+  FactoryV2FocusCard,
+  FactoryV2PhaseStepper,
+} from "./focus-cards";
+import {
+  HUMAN_EXECUTION_KIND_LABELS,
+  pickWorkspaceRunV2,
+  primaryConversationAgentId,
+  runStatusBadgeV2,
+  runTitleV2,
+} from "./model";
 import { FactoryV2StartModal } from "./start-modal";
 import { factoryV2PanelRunId, useFactoryV2Feed } from "./store";
 
@@ -43,19 +53,20 @@ function FactoryV2PanelContent(
   const run = targetRun ?? workspaceRun;
   const readOnly = feed.connectionState !== "connected" || Boolean(feed.error);
   const status = run ? runStatusBadgeV2(run) : null;
+  const conversationAgentId = run ? primaryConversationAgentId(run) : null;
 
   function handleOpenAgent(agentId: string) {
+    if (navigation) {
+      navigation.openAgent({ agentId, serverId: host.id });
+      return;
+    }
     try {
       workspaceLayout.open(
         { panelId: "paseo/agent", params: { agentId } },
         { placement: { type: "beside" } },
       );
     } catch {
-      if (navigation) {
-        navigation.openAgent({ agentId, serverId: host.id });
-      } else {
-        toast.error("无法打开对应会话");
-      }
+      toast.error("无法打开对应会话");
     }
   }
 
@@ -105,20 +116,23 @@ function FactoryV2PanelContent(
                 <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs }}>
                   <StatusDot theme={theme} tone={status.tone} size={6} />
                   <Text numberOfLines={1} style={{ color: t.muted, fontSize: font.small, flexShrink: 1 }}>
-                    {status.label} · {run.projectName || workspace?.projectDisplayName || "项目"}
+                    {[
+                      status.label,
+                      HUMAN_EXECUTION_KIND_LABELS[run.executionKind],
+                      run.projectName || workspace?.projectDisplayName || "项目",
+                    ].join(" · ")}
                   </Text>
                 </View>
               </View>
               <View style={row}>
-                {run.activeAgentId ? (
+                {conversationAgentId ? (
                   <Button
                     theme={theme}
                     size="sm"
-                    variant="ghost"
+                    variant="secondary"
                     icon="MessageSquare"
-                    label=""
-                    accessibilityLabel="打开当前会话"
-                    onPress={() => handleOpenAgent(run.activeAgentId!)}
+                    label="回到对话"
+                    onPress={() => handleOpenAgent(conversationAgentId)}
                   />
                 ) : null}
                 <Button
@@ -152,6 +166,8 @@ function FactoryV2PanelContent(
               onOpenAgent={handleOpenAgent}
             />
 
+            <FactoryV2ConstraintsStrip theme={theme} run={run} />
+
             <FactoryV2Drawers key={run.id} theme={theme} run={run} />
           </>
         ) : (
@@ -160,11 +176,11 @@ function FactoryV2PanelContent(
               <View style={row}>
                 <Icon name="Factory" size={18} color={t.muted} />
                 <Text style={{ color: t.foreground, fontSize: font.title, fontWeight: "700" }}>
-                  这个工作区还没有任务
+                  这个工作区还没有委托任务
                 </Text>
               </View>
               <Text style={{ color: t.muted, fontSize: font.body, lineHeight: 21 }}>
-                基于{workspace?.projectDisplayName ? `「${workspace.projectDisplayName}」` : "当前项目"}自动在独立分支上完成规划、修改和检查，最后由你验收。
+                可在对话框输入 /factory 委托任务，或点击下方按钮在{workspace?.projectDisplayName ? `「${workspace.projectDisplayName}」` : "当前项目"}发起只读调查（支持代码改动与运维调研）。
               </Text>
               <View style={row}>
                 <Button

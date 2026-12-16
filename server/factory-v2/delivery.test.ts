@@ -469,3 +469,89 @@ test("ensureWorktreeCommitted excludes warmup node_modules symlink and merge-loc
   assert.equal(mergedWithExplicitTarget.targetBranch, "main");
   assert.equal(await readFile(join(mainDir, "src-change.ts"), "utf8"), "export const v = 1;\n");
 });
+
+test("complete-report delivers ops-local runs without Git commands or deleting local directory, and ops-local rejects Git modes", async (t) => {
+  const plainDir = await mkdtemp(join(tmpdir(), "factory-v2-ops-local-"));
+  t.after(async () => {
+    await rm(plainDir, { recursive: true, force: true });
+  });
+  await writeFile(join(plainDir, "report.md"), "# Ops audit\n", "utf8");
+
+  let execCalled = false;
+  const failIfGitCalled: DeliveryCommandRunner = async (command, args) => {
+    execCalled = true;
+    throw new Error(`Should not execute ${command} ${args.join(" ")}`);
+  };
+
+  const opsRun: DeliverRunInput["run"] = {
+    id: "run-ops-1",
+    title: "Inspect staging cluster",
+    workspaceId: "ws-ops-1",
+    cwd: plainDir,
+    branch: null,
+    baseSha: null,
+    executionKind: "ops-local",
+    worktreeIsolated: false,
+    build: {
+      summary: "Collected cluster metrics",
+      changedFiles: [],
+      commitSha: null,
+      at: NOW,
+    },
+    review: {
+      verdict: "approved",
+      summary: "Findings verified",
+      blockers: [],
+      advisories: [],
+      unverified: [],
+      commitSha: null,
+      at: NOW,
+    },
+    checkRuns: [
+      {
+        id: "chk-ops-1",
+        command: "node --version",
+        kind: "check",
+        exitCode: 0,
+        durationMs: 12,
+        summary: "ok",
+        logUrl: null,
+        at: NOW,
+        source: "local-host",
+      },
+    ],
+  };
+
+  const reportDelivery = await deliverRun({
+    run: opsRun,
+    mode: "complete-report",
+    cleanupWorktree: true,
+    note: "Archived for team",
+    exec: failIfGitCalled,
+    now: () => NOW,
+  });
+
+  assert.equal(execCalled, false, "complete-report must not execute git commands");
+  assert.equal(reportDelivery.mode, "complete-report");
+  assert.equal(reportDelivery.targetBranch, null);
+  assert.equal(reportDelivery.prUrl, null);
+  assert.equal(reportDelivery.commitSha, null);
+  assert.equal(reportDelivery.worktreeCleaned, false);
+  assert.match(reportDelivery.summary, /Collected cluster metrics/);
+  assert.match(reportDelivery.summary, /自动验证 1\/1 通过/);
+  assert.match(reportDelivery.summary, /Archived for team/);
+  assert.equal(await pathExists(join(plainDir, "report.md")), true, "local project directory must stay untouched");
+
+  for (const gitMode of ["keep-branch", "merge-local", "push-pr"] as const) {
+    await assert.rejects(
+      () =>
+        deliverRun({
+          run: opsRun,
+          mode: gitMode,
+          exec: failIfGitCalled,
+          now: () => NOW,
+        }),
+      /运维\/调研任务不支持 Git 交付方式/,
+    );
+  }
+});

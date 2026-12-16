@@ -196,10 +196,12 @@ describe("createFactoryV2Tools definitions & JSON schema export", () => {
       properties?: Record<string, { items?: { required?: string[]; properties?: Record<string, unknown> } }>;
     };
     assert.deepEqual(planSchema.required, ["summary", "steps", "acceptance"]);
+    assert.ok(planSchema.properties?.executionKind);
     assert.ok(planSchema.properties?.impact);
     assert.ok(planSchema.properties?.riskLevel);
     assert.deepEqual(planSchema.properties?.questions?.items?.required, ["id", "prompt"]);
     assert.ok(planSchema.properties?.questions?.items?.properties?.recommended);
+    assert.ok(planSchema.properties?.questions?.items?.properties?.tradeoff);
 
     const buildSchema = z.toJSONSchema(tools.submitBuild.input);
     assert.deepEqual(buildSchema.required, ["summary"]);
@@ -209,10 +211,14 @@ describe("createFactoryV2Tools definitions & JSON schema export", () => {
     assert.equal(checksSchema.required, undefined);
   });
 
-  test("slot system prompts encode 3-second decision card and silence-by-default rules", () => {
+  test("slot system prompts encode read-only investigation, executionKind, tradeoff/recommended distinction, and silence-by-default rules", () => {
+    assert.match(FACTORY_V2_SLOT_SYSTEM_PROMPTS.planner, /read-only/i);
+    assert.match(FACTORY_V2_SLOT_SYSTEM_PROMPTS.planner, /ops-local/);
+    assert.match(FACTORY_V2_SLOT_SYSTEM_PROMPTS.planner, /git-code/);
+    assert.match(FACTORY_V2_SLOT_SYSTEM_PROMPTS.planner, /tradeoff/);
     assert.match(FACTORY_V2_SLOT_SYSTEM_PROMPTS.planner, /recommended/);
+    assert.match(FACTORY_V2_SLOT_SYSTEM_PROMPTS.planner, /Never fabricate user facts/i);
     assert.match(FACTORY_V2_SLOT_SYSTEM_PROMPTS.planner, /prefer 0/i);
-    assert.match(FACTORY_V2_SLOT_SYSTEM_PROMPTS.planner, /riskLevel/);
     assert.match(FACTORY_V2_SLOT_SYSTEM_PROMPTS.builder, /max 60 chars/);
     assert.match(FACTORY_V2_SLOT_SYSTEM_PROMPTS.reviewer, /prefer 0/);
     assert.match(FACTORY_V2_SLOT_SYSTEM_PROMPTS.reviewer, /max 3/);
@@ -220,19 +226,34 @@ describe("createFactoryV2Tools definitions & JSON schema export", () => {
 });
 
 describe("factory_submit_plan", () => {
-  test("validates schema bounds, supports impact/riskLevel/recommended, and invokes onSubmitPlan", async () => {
+  test("validates schema bounds, supports executionKind/impact/riskLevel/recommended/tradeoff, and invokes onSubmitPlan", async () => {
     const { handlers, planCalls } = makeRecordingHandlers();
     const tools = createFactoryV2Tools(handlers);
 
     const parsed = tools.submitPlan.input.parse({
-      summary: "  Implement v2 tool layer  ",
+      summary: "  Implement v2 tool layer with on-demand worktree support  ",
+      executionKind: "git-code",
       impact: "  仅改插件服务端工具层  ",
       riskLevel: "low",
-      steps: ["  Create profiles.ts  ", "Create tools.ts"],
-      acceptance: ["plan_mode safe per provider", "Review invariants enforced"],
+      steps: ["  Create profiles.ts  ", "Create tools.ts", "Wire tests", "Verify check"],
+      acceptance: ["plan_mode safe per provider", "Review invariants enforced", "MCP schema clean", "Tests pass"],
       commands: ["npm test"],
       affectedAreas: ["server/factory-v2"],
-      questions: [{ id: "q1", prompt: "Keep branch?", options: ["Yes", "No"], recommended: " Yes " }],
+      questions: [
+        {
+          id: "q1",
+          prompt: "Keep branch after local merge?",
+          options: ["Yes, keep branch", "No, clean up branch"],
+          recommended: " Yes, keep branch ",
+          tradeoff: "  Keeping branch preserves easy rollback  ",
+        },
+        {
+          id: "q2",
+          prompt: "Which target staging environment should be used?",
+          options: ["staging-a", "staging-b"],
+          tradeoff: "Only user knows target cluster",
+        },
+      ],
     });
     const result = await tools.submitPlan.execute(parsed, makeToolContext("planner-1"));
 
@@ -241,19 +262,49 @@ describe("factory_submit_plan", () => {
     assert.deepEqual(planCalls[0], {
       agentId: "planner-1",
       input: {
-        summary: "Implement v2 tool layer",
+        summary: "Implement v2 tool layer with on-demand worktree support",
+        executionKind: "git-code",
         impact: "仅改插件服务端工具层",
         riskLevel: "low",
-        steps: ["Create profiles.ts", "Create tools.ts"],
-        acceptance: ["plan_mode safe per provider", "Review invariants enforced"],
+        steps: ["Create profiles.ts", "Create tools.ts", "Wire tests", "Verify check"],
+        acceptance: ["plan_mode safe per provider", "Review invariants enforced", "MCP schema clean", "Tests pass"],
         commands: ["npm test"],
         affectedAreas: ["server/factory-v2"],
-        questions: [{ id: "q1", prompt: "Keep branch?", options: ["Yes", "No"], recommended: "Yes" }],
+        questions: [
+          {
+            id: "q1",
+            prompt: "Keep branch after local merge?",
+            options: ["Yes, keep branch", "No, clean up branch"],
+            recommended: "Yes, keep branch",
+            tradeoff: "Keeping branch preserves easy rollback",
+          },
+          {
+            id: "q2",
+            prompt: "Which target staging environment should be used?",
+            options: ["staging-a", "staging-b"],
+            tradeoff: "Only user knows target cluster",
+          },
+        ],
       },
     });
   });
 
-  test("rejects schema boundary violations (0 steps, >3 steps, >3 acceptance, >2 questions, >6 commands, >12 areas)", () => {
+  test("supports ops-local executionKind cleanly for non-Git research/ops tasks", async () => {
+    const { handlers, planCalls } = makeRecordingHandlers();
+    const { submitPlan } = createFactoryV2Tools(handlers);
+
+    const parsed = submitPlan.input.parse({
+      summary: "盘点本机服务端口占用并输出排查报告",
+      executionKind: "ops-local",
+      steps: ["检查监听端口", "汇总冲突进程与建议"],
+      acceptance: ["给出可复核的端口占用清单"],
+    });
+    const result = await submitPlan.execute(parsed, makeToolContext("planner-ops"));
+    assert.equal(result.isError, undefined);
+    assert.equal(planCalls[0]?.input.executionKind, "ops-local");
+  });
+
+  test("rejects schema boundary violations (0 steps, >4 steps, >4 acceptance, >2 questions, >6 commands, >12 areas)", () => {
     const { handlers } = makeRecordingHandlers();
     const { submitPlan } = createFactoryV2Tools(handlers);
 
@@ -264,7 +315,7 @@ describe("factory_submit_plan", () => {
     assert.equal(
       submitPlan.input.safeParse({
         summary: "x",
-        steps: ["s1", "s2", "s3", "s4"],
+        steps: ["s1", "s2", "s3", "s4", "s5"],
         acceptance: ["ok"],
       }).success,
       false,
@@ -273,7 +324,7 @@ describe("factory_submit_plan", () => {
       submitPlan.input.safeParse({
         summary: "x",
         steps: ["s1"],
-        acceptance: ["a1", "a2", "a3", "a4"],
+        acceptance: ["a1", "a2", "a3", "a4", "a5"],
       }).success,
       false,
     );
@@ -327,17 +378,18 @@ describe("factory_submit_plan", () => {
     });
   });
 
-  test("enforces conciseness caps and requires valid recommended option when options exist", async () => {
+  test("enforces conciseness caps, tradeoff length, and recommended option consistency without forcing fabricated guesses", async () => {
     const { handlers, planCalls } = makeRecordingHandlers();
     const { submitPlan } = createFactoryV2Tools(handlers);
     const ctx = makeToolContext("planner-strict");
 
     const basePlan: FactoryV2SubmitPlanInput = {
-      summary: "精简一句结论",
+      summary: "精简且完整的一句方案结论",
+      executionKind: "git-code",
       impact: "仅影响工厂面板",
       riskLevel: "low",
       steps: ["改卡片布局"],
-      acceptance: ["3秒扫完可拍板"],
+      acceptance: ["完整展示决策与权衡"],
       commands: [],
       affectedAreas: [],
       questions: [],
@@ -399,15 +451,22 @@ describe("factory_submit_plan", () => {
     assert.equal(longOption.isError, true);
     assert.match(longOption.text ?? "", /option .* is too long/i);
 
-    const missingRecommended = await submitPlan.execute(
+    const longTradeoff = await submitPlan.execute(
       {
         ...basePlan,
-        questions: [{ id: "q1", prompt: "默认交付方式？", options: ["本地合并", "仅保留分支"] }],
+        questions: [
+          {
+            id: "q1",
+            prompt: "默认交付方式？",
+            options: ["本地合并", "仅保留分支"],
+            tradeoff: "t".repeat(FACTORY_V2_LIMITS.questionTradeoffMax + 1),
+          },
+        ],
       },
       ctx,
     );
-    assert.equal(missingRecommended.isError, true);
-    assert.match(missingRecommended.text ?? "", /must set recommended/i);
+    assert.equal(longTradeoff.isError, true);
+    assert.match(longTradeoff.text ?? "", /tradeoff is too long/i);
 
     const mismatchedRecommended = await submitPlan.execute(
       {
@@ -419,7 +478,19 @@ describe("factory_submit_plan", () => {
       ctx,
     );
     assert.equal(mismatchedRecommended.isError, true);
-    assert.match(mismatchedRecommended.text ?? "", /must set recommended/i);
+    assert.match(mismatchedRecommended.text ?? "", /recommended value must match/i);
+
+    const orphanRecommended = await submitPlan.execute(
+      {
+        ...basePlan,
+        questions: [
+          { id: "q1", prompt: "目标主机名？", options: [], recommended: "prod-1" },
+        ],
+      },
+      ctx,
+    );
+    assert.equal(orphanRecommended.isError, true);
+    assert.match(orphanRecommended.text ?? "", /recommended value must match/i);
 
     assert.equal(planCalls.length, 0);
   });

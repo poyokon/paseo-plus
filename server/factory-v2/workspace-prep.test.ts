@@ -36,6 +36,7 @@ const {
   cleanupPreparedWorktree,
   detectVerificationCommands,
   FACTORY_V2_WORKSPACE_OWNER_KEY,
+  prepareInvestigationWorkspace,
   prepareProjectWorktree,
   verifyIsolatedWorktree,
   warmupWorktreeDependencies,
@@ -1073,6 +1074,317 @@ describe("cleanupPreparedWorktree", () => {
     await assert.rejects(
       () => verifyIsolatedWorktree({ cwd: repoDir, projectCwd: repoDir }),
       (err: unknown) => err instanceof WorkspacePrepError && err.code === "WORKTREE_VALIDATION_FAILED",
+    );
+  });
+});
+
+describe("prepareInvestigationWorkspace", () => {
+  test("attaches directly to an existing Git workspaceId without creating any worktree", async () => {
+    const repoDir = await createGitRepo({
+      "package.json": JSON.stringify({ scripts: { test: "node --test" } }),
+    });
+    const headSha = await git(repoDir, "rev-parse", "HEAD");
+    let createCalls = 0;
+
+    const existingWs = makeWorkspace({
+      id: "ws-active-1",
+      projectId: "proj-git",
+      projectDisplayName: "Active Git Project",
+      projectRootPath: repoDir,
+      workspaceDirectory: repoDir,
+      workspaceKind: "local_checkout",
+      name: "main-checkout",
+    });
+
+    const paseo: WorkspacePrepPaseoApi = {
+      projects: {
+        async list() {
+          return { requestId: "p", projects: [] };
+        },
+      },
+      workspaces: {
+        async create() {
+          createCalls += 1;
+          throw new Error("must not create worktree during Stage 1 investigation");
+        },
+        ref() {
+          return makeHandle(existingWs);
+        },
+        async archive(workspace) {
+          const id = typeof workspace === "string" ? workspace : workspace.id;
+          return { requestId: "a", workspaceId: id, archivedAt: null, error: null };
+        },
+      },
+    };
+
+    const result = await prepareInvestigationWorkspace({
+      workspaceId: "ws-active-1",
+      title: "Investigate latency spike",
+      paseo,
+    });
+
+    assert.equal(createCalls, 0);
+    assert.equal(result.workspaceId, "ws-active-1");
+    assert.equal(result.projectId, "proj-git");
+    assert.equal(result.projectName, "Active Git Project");
+    assert.equal(result.projectCwd, repoDir);
+    assert.equal(result.cwd, repoDir);
+    assert.equal(result.isGitRepo, true);
+    assert.equal(result.branch, "main");
+    assert.equal(result.baseSha, headSha);
+    assert.equal(result.worktreeIsolated, false);
+    assert.deepEqual(result.verificationCommands, ["npm test"]);
+  });
+
+  test("supports non-Git directory projects via projectId and reuses or creates lightweight directory workspace", async () => {
+    const opsDir = await makeTempDir("factory-v2-ops-");
+    await writeFile(join(opsDir, "pyproject.toml"), "[project]\nname = 'ops-tools'\n", "utf8");
+    const canonicalOpsDir = await realpath(opsDir);
+    const createdOptions: PaseoWorkspaceCreateOptions[] = [];
+
+    const paseoCreateDir: WorkspacePrepPaseoApi = {
+      projects: {
+        async list() {
+          return {
+            requestId: "p",
+            projects: [
+              makeProject({
+                projectId: "proj-ops",
+                projectDisplayName: "Ops Runbooks",
+                projectRootPath: canonicalOpsDir,
+                projectKind: "non_git",
+              }),
+            ],
+          };
+        },
+      },
+      workspaces: {
+        async list() {
+          return { entries: [] };
+        },
+        async create(options) {
+          createdOptions.push(options);
+          const ws = makeWorkspace({
+            id: "ws-ops-dir",
+            projectId: "proj-ops",
+            projectDisplayName: "Ops Runbooks",
+            projectRootPath: canonicalOpsDir,
+            workspaceDirectory: canonicalOpsDir,
+            workspaceKind: "directory",
+            projectKind: "non_git",
+            name: "ops-runbooks",
+          });
+          return makeHandle(ws);
+        },
+        ref(workspace) {
+          const id = typeof workspace === "string" ? workspace : workspace.id;
+          return makeHandle(
+            makeWorkspace({
+              id,
+              projectId: "proj-ops",
+              projectRootPath: canonicalOpsDir,
+              workspaceDirectory: canonicalOpsDir,
+              workspaceKind: "directory",
+              projectKind: "non_git",
+            }),
+          );
+        },
+        async archive(workspace) {
+          const id = typeof workspace === "string" ? workspace : workspace.id;
+          return { requestId: "a", workspaceId: id, archivedAt: null, error: null };
+        },
+      },
+    };
+
+    const created = await prepareInvestigationWorkspace({
+      projectId: "proj-ops",
+      title: "Check remote staging health",
+      paseo: paseoCreateDir,
+    });
+
+    assert.equal(createdOptions.length, 1);
+    assert.equal(createdOptions[0]!.source.kind, "directory");
+    assert.equal(created.workspaceId, "ws-ops-dir");
+    assert.equal(created.cwd, canonicalOpsDir);
+    assert.equal(created.isGitRepo, false);
+    assert.equal(created.branch, null);
+    assert.equal(created.baseSha, null);
+    assert.equal(created.worktreeIsolated, false);
+    assert.deepEqual(created.verificationCommands, ["pytest"]);
+
+    let openCalls = 0;
+    const reusableRootWs = makeWorkspace({
+      id: "ws-ops-existing",
+      projectId: "proj-ops",
+      projectDisplayName: "Ops Runbooks",
+      projectRootPath: canonicalOpsDir,
+      workspaceDirectory: canonicalOpsDir,
+      workspaceKind: "directory",
+      projectKind: "non_git",
+      name: "ops-existing",
+    });
+
+    const paseoReuse: WorkspacePrepPaseoApi = {
+      projects: paseoCreateDir.projects,
+      workspaces: {
+        async list() {
+          return { entries: [reusableRootWs] };
+        },
+        async open() {
+          openCalls += 1;
+          throw new Error("should reuse listed root workspace");
+        },
+        async create() {
+          throw new Error("should reuse listed root workspace");
+        },
+        ref() {
+          return makeHandle(reusableRootWs);
+        },
+        async archive(workspace) {
+          const id = typeof workspace === "string" ? workspace : workspace.id;
+          return { requestId: "a", workspaceId: id, archivedAt: null, error: null };
+        },
+      },
+    };
+
+    const reused = await prepareInvestigationWorkspace({
+      projectId: "proj-ops",
+      title: "Reuse existing workspace",
+      paseo: paseoReuse,
+    });
+    assert.equal(openCalls, 0);
+    assert.equal(reused.workspaceId, "ws-ops-existing");
+    assert.equal(reused.worktreeIsolated, false);
+  });
+
+  test("opens lightweight workspace via paseo.workspaces.open for Git project without creating worktree and rejects invalid inputs", async () => {
+    const repoDir = await createGitRepo({ "go.mod": "module example.com/app\n" });
+    const nestedNonGit = join(repoDir, "docs-only");
+    await mkdir(nestedNonGit, { recursive: true });
+    let createCalls = 0;
+    let openCalls = 0;
+
+    const openedWs = makeWorkspace({
+      id: "ws-opened-root",
+      projectId: "proj-git",
+      projectDisplayName: "Go App",
+      projectRootPath: repoDir,
+      workspaceDirectory: repoDir,
+      workspaceKind: "local_checkout",
+      name: "go-app",
+    });
+
+    const archivedWs = makeWorkspace({
+      id: "ws-archived",
+      projectId: "proj-git",
+      projectRootPath: repoDir,
+      workspaceDirectory: repoDir,
+      archivingAt: "2026-12-16T00:00:00Z",
+    });
+
+    const nestedWs = makeWorkspace({
+      id: "ws-nested",
+      projectId: "proj-nested",
+      projectDisplayName: "Docs Subdir",
+      projectRootPath: nestedNonGit,
+      workspaceDirectory: nestedNonGit,
+      workspaceKind: "directory",
+      projectKind: "directory",
+    });
+
+    const paseo: WorkspacePrepPaseoApi = {
+      projects: {
+        async list() {
+          return {
+            requestId: "p",
+            projects: [
+              makeProject({
+                projectId: "proj-git",
+                projectDisplayName: "Go App",
+                projectRootPath: repoDir,
+                projectKind: "git",
+              }),
+              makeProject({
+                projectId: "proj-missing-dir",
+                projectDisplayName: "Missing",
+                projectRootPath: join(tmpdir(), `factory-v2-nope-${Date.now()}`),
+                projectKind: "directory",
+              }),
+            ],
+          };
+        },
+      },
+      workspaces: {
+        async list() {
+          return { entries: [] };
+        },
+        async open(input) {
+          openCalls += 1;
+          const cwd = typeof input === "string" ? input : input.cwd;
+          assert.equal(cwd, repoDir);
+          return makeHandle(openedWs);
+        },
+        async create() {
+          createCalls += 1;
+          throw new Error("should not call create when open succeeds");
+        },
+        ref(workspace) {
+          const id = typeof workspace === "string" ? workspace : workspace.id;
+          if (id === "ws-archived") return makeHandle(archivedWs);
+          if (id === "ws-nested") return makeHandle(nestedWs);
+          return makeHandle(openedWs, { onRefresh: async () => null });
+        },
+        async archive(workspace) {
+          const id = typeof workspace === "string" ? workspace : workspace.id;
+          return { requestId: "a", workspaceId: id, archivedAt: null, error: null };
+        },
+      },
+    };
+
+    const opened = await prepareInvestigationWorkspace({
+      projectId: "proj-git",
+      title: "Plan Go refactor",
+      paseo,
+    });
+    assert.equal(openCalls, 1);
+    assert.equal(createCalls, 0);
+    assert.equal(opened.workspaceId, "ws-opened-root");
+    assert.equal(opened.isGitRepo, true);
+    assert.equal(opened.worktreeIsolated, false);
+    assert.deepEqual(opened.verificationCommands, ["go test ./..."]);
+
+    const nested = await prepareInvestigationWorkspace({
+      workspaceId: "ws-nested",
+      title: "Read docs subdir",
+      paseo,
+    });
+    assert.equal(nested.isGitRepo, false);
+    assert.equal(nested.baseSha, null);
+    assert.equal(nested.worktreeIsolated, false);
+
+    await assert.rejects(
+      () => prepareInvestigationWorkspace({ title: "No target", paseo }),
+      (err: unknown) => err instanceof WorkspacePrepError && err.code === "INVALID_INPUT",
+    );
+    await assert.rejects(
+      () => prepareInvestigationWorkspace({ projectId: "proj-git", title: "  ", paseo }),
+      (err: unknown) => err instanceof WorkspacePrepError && err.code === "INVALID_INPUT",
+    );
+    await assert.rejects(
+      () => prepareInvestigationWorkspace({ workspaceId: "ws-missing", title: "Test", paseo }),
+      (err: unknown) => err instanceof WorkspacePrepError && err.code === "WORKSPACE_NOT_FOUND",
+    );
+    await assert.rejects(
+      () => prepareInvestigationWorkspace({ workspaceId: "ws-archived", title: "Test", paseo }),
+      (err: unknown) => err instanceof WorkspacePrepError && err.code === "WORKSPACE_NOT_FOUND",
+    );
+    await assert.rejects(
+      () => prepareInvestigationWorkspace({ projectId: "proj-unknown", title: "Test", paseo }),
+      (err: unknown) => err instanceof WorkspacePrepError && err.code === "PROJECT_NOT_FOUND",
+    );
+    await assert.rejects(
+      () => prepareInvestigationWorkspace({ projectId: "proj-missing-dir", title: "Test", paseo }),
+      (err: unknown) => err instanceof WorkspacePrepError && err.code === "INVALID_DIRECTORY",
     );
   });
 });

@@ -35,6 +35,7 @@ const { FACTORY_V2_MAX_REWORK, FactoryRunV2Schema } = await import("../../shared
 const {
   NO_CHECK_RUNS_UNVERIFIED_NOTE,
   approvePlan,
+  attachWorktree,
   bindSlotAgent,
   completeDelivery,
   createRunV2,
@@ -784,4 +785,110 @@ test("recordReview enforces Vacuously True guard when checkRuns is empty and rec
 
   const done = completeDelivery(readyWithChecks, readyWithChecks.revision, makeDelivery(), T6);
   assert.throws(() => recordProgress(done, "host", "slot_started", "late", T6), /终态/);
+});
+
+test("persists planNote and confirmedConstraints, preserves leadAgentId across gates, supports attachWorktree and blocked-accept guard", () => {
+  const created = assertValid(
+    makeRun({ branch: null, baseSha: null, worktreeIsolated: false }),
+    0,
+  );
+  assert.equal(created.worktreeIsolated, false);
+  assert.equal(created.leadAgentId, null);
+  assert.deepEqual(created.confirmedConstraints, []);
+  assert.equal(created.planNote, null);
+
+  const boundPlanner = assertValid(bindSlotAgent(created, "planner", "lead-agent-1", T1), 1);
+  assert.equal(boundPlanner.leadAgentId, "lead-agent-1");
+
+  const planned = assertValid(recordPlan(boundPlanner, makePlan({ executionKind: "git-code" }), T1), 2);
+  assert.equal(planned.phase, "prepare");
+  assert.equal(planned.status, "needs_input");
+  assert.equal(planned.activeAgentId, null);
+  assert.equal(planned.leadAgentId, "lead-agent-1", "leadAgentId must stay set at Stage 1 gate");
+
+  const revised = assertValid(revisePlan(planned, planned.revision, "Keep backward compatibility", T2), 3);
+  assert.deepEqual(revised.confirmedConstraints, ["Keep backward compatibility"]);
+
+  const replanned = assertValid(recordPlan(revised, makePlan({ executionKind: "git-code" }), T2), 4);
+  const approved = assertValid(
+    approvePlan(
+      replanned,
+      replanned.revision,
+      { answers: { q1: "No" }, note: "Do not change CLI flags" },
+      T3,
+    ),
+    5,
+  );
+  assert.equal(approved.planNote, "Do not change CLI flags");
+  assert.deepEqual(approved.planAnswers, { q1: "No" });
+  assert.deepEqual(approved.confirmedConstraints, [
+    "Keep backward compatibility",
+    "Include UTF-8 BOM?：No",
+    "Do not change CLI flags",
+  ]);
+
+  const attached = assertValid(
+    attachWorktree(
+      approved,
+      {
+        workspaceId: "ws-isolated-1",
+        workspaceName: "DemoRepo (isolated)",
+        cwd: "/tmp/demo-isolated",
+        branch: "factory/isolated-1",
+        baseSha: "a".repeat(40),
+      },
+      T3,
+    ),
+    6,
+  );
+  assert.equal(attached.worktreeIsolated, true);
+  assert.equal(attached.workspaceId, "ws-isolated-1");
+  assert.equal(attached.branch, "factory/isolated-1");
+
+  const built = recordBuild(attached, makeBuild(), T4);
+  const readyWithBlocker = recordReview(
+    { ...built, reworkRound: built.maxRework },
+    makeReview({ verdict: "rework", blockers: ["P0: crash on empty input"] }),
+    T5,
+  );
+  assert.equal(readyWithBlocker.phase, "review");
+  assert.equal(readyWithBlocker.status, "ready");
+  assert.equal(readyWithBlocker.leadAgentId, "lead-agent-1", "leadAgentId must stay set at Stage 3 gate");
+
+  assert.throws(
+    () =>
+      completeDelivery(
+        readyWithBlocker,
+        readyWithBlocker.revision,
+        makeDelivery({ mode: "merge-local" }),
+        T6,
+      ),
+    /未解决阻断问题/,
+  );
+  assert.throws(
+    () =>
+      completeDelivery(
+        readyWithBlocker,
+        readyWithBlocker.revision,
+        makeDelivery({ mode: "push-pr", prUrl: "https://example.com/pr/1" }),
+        T6,
+      ),
+    /未解决阻断问题/,
+  );
+
+  const forcedDone = assertValid(
+    completeDelivery(
+      readyWithBlocker,
+      readyWithBlocker.revision,
+      makeDelivery({ mode: "merge-local" }),
+      T6,
+      { allowBlockedAccept: true },
+    ),
+    readyWithBlocker.revision + 1,
+  );
+  assert.equal(forcedDone.phase, "done");
+
+  const opsRun = makeRun({ branch: null, baseSha: null, worktreeIsolated: false, executionKind: "git-code" });
+  const opsPlanned = recordPlan(opsRun, makePlan({ executionKind: "git-code" }), T1, { isGitRepo: false });
+  assert.equal(opsPlanned.executionKind, "ops-local", "non-Git repos must force ops-local executionKind");
 });

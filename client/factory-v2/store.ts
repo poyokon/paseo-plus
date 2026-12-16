@@ -522,19 +522,55 @@ export function createFactoryV2Store(
     }
   }
 
+  function appendConstraints(
+    existing: readonly string[],
+    additions: readonly (string | null | undefined)[],
+  ): string[] {
+    const seen = new Set(existing.map((item) => item.trim()).filter(Boolean));
+    const next = [...existing];
+    for (const item of additions) {
+      const trimmed = item?.trim() ?? "";
+      if (trimmed.length > 0 && !seen.has(trimmed)) {
+        seen.add(trimmed);
+        next.push(trimmed);
+      }
+    }
+    return next;
+  }
+
   async function approvePlan(input: FactoryV2ApprovePlanInput): Promise<FactoryRunV2> {
     return runOptimisticMutation(
       input.runId,
       "批准方案失败",
-      (base, nowIso) => ({
-        ...base,
-        phase: "build",
-        status: "running",
-        activeSlot: "builder",
-        planAnswers: input.answers ? { ...base.planAnswers, ...input.answers } : base.planAnswers,
-        lastError: null,
-        updatedAt: nowIso,
-      }),
+      (base, nowIso) => {
+        const mergedAnswers = input.answers
+          ? { ...base.planAnswers, ...input.answers }
+          : base.planAnswers;
+        const trimmedNote = input.note?.trim() ?? "";
+        const answerConstraints = input.answers
+          ? Object.entries(input.answers)
+              .filter(([, value]) => value.trim().length > 0)
+              .map(([key, value]) => {
+                const question = base.plan?.questions.find((item) => item.id === key);
+                const label = question?.prompt.trim() || key;
+                return `${label}：${value.trim()}`;
+              })
+          : [];
+        return {
+          ...base,
+          phase: "build",
+          status: "running",
+          activeSlot: "builder",
+          planAnswers: mergedAnswers,
+          planNote: trimmedNote.length > 0 ? trimmedNote : base.planNote,
+          confirmedConstraints: appendConstraints(base.confirmedConstraints, [
+            ...answerConstraints,
+            trimmedNote,
+          ]),
+          lastError: null,
+          updatedAt: nowIso,
+        };
+      },
       async () => (await client.rpc(factoryV2ApprovePlanRpc, input)).run,
     );
   }
@@ -548,6 +584,7 @@ export function createFactoryV2Store(
         phase: "prepare",
         status: "running",
         activeSlot: "planner",
+        confirmedConstraints: appendConstraints(base.confirmedConstraints, [input.feedback]),
         lastError: null,
         updatedAt: nowIso,
       }),
@@ -556,11 +593,23 @@ export function createFactoryV2Store(
   }
 
   async function acceptRun(input: FactoryV2AcceptRunInput): Promise<FactoryRunV2> {
+    const base = confirmedSnapshot?.runs.find((item) => item.id === input.runId) ?? null;
+    const isBlockedGitDelivery =
+      (base?.review?.blockers.length ?? 0) > 0 &&
+      (input.mode === "merge-local" || input.mode === "push-pr") &&
+      !input.allowBlockedAccept;
+    if (isBlockedGitDelivery) {
+      return runAction([input.runId], "采纳交付失败", async () => {
+        const confirmed = (await client.rpc(factoryV2AcceptRunRpc, input)).run;
+        applyRun(confirmed);
+        return confirmed;
+      });
+    }
     return runOptimisticMutation(
       input.runId,
       "采纳交付失败",
-      (base, nowIso) => ({
-        ...base,
+      (current, nowIso) => ({
+        ...current,
         phase: "done",
         status: "done",
         activeSlot: null,
@@ -569,11 +618,18 @@ export function createFactoryV2Store(
         updatedAt: nowIso,
         delivery: {
           mode: input.mode,
-          targetBranch: input.targetBranch ?? null,
+          targetBranch: input.mode === "complete-report" ? null : (input.targetBranch ?? null),
           prUrl: null,
-          commitSha: base.review?.commitSha ?? base.build?.commitSha ?? null,
-          worktreeCleaned: Boolean(input.cleanupWorktree),
-          summary: "正在完成交付…",
+          commitSha:
+            input.mode === "complete-report"
+              ? null
+              : (current.review?.commitSha ?? current.build?.commitSha ?? null),
+          worktreeCleaned:
+            input.mode === "complete-report"
+              ? false
+              : Boolean(input.cleanupWorktree && current.worktreeIsolated),
+          summary:
+            input.mode === "complete-report" ? "正在完成并归档报告…" : "正在完成交付…",
           at: nowIso,
         },
       }),
@@ -591,6 +647,10 @@ export function createFactoryV2Store(
         status: "running",
         activeSlot: "builder",
         reworkRound: 0,
+        confirmedConstraints: appendConstraints(base.confirmedConstraints, [
+          input.feedback,
+          ...(input.selectedAdvisories ?? []),
+        ]),
         lastError: null,
         updatedAt: nowIso,
       }),

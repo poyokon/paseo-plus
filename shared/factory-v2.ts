@@ -53,13 +53,22 @@ export const FACTORY_V2_STATUS_LABELS: Record<FactoryV2Status, string> = {
   canceled: "已放弃",
 };
 
-export const FACTORY_V2_DELIVERY_MODES = ["merge-local", "push-pr", "keep-branch"] as const;
+export const FACTORY_V2_EXECUTION_KINDS = ["git-code", "ops-local"] as const;
+export const FactoryV2ExecutionKindSchema = z.enum(FACTORY_V2_EXECUTION_KINDS);
+export type FactoryV2ExecutionKind = z.infer<typeof FactoryV2ExecutionKindSchema>;
+export const FACTORY_V2_EXECUTION_KIND_LABELS: Record<FactoryV2ExecutionKind, string> = {
+  "git-code": "代码改动",
+  "ops-local": "运维/调研",
+};
+
+export const FACTORY_V2_DELIVERY_MODES = ["merge-local", "push-pr", "keep-branch", "complete-report"] as const;
 export const FactoryV2DeliveryModeSchema = z.enum(FACTORY_V2_DELIVERY_MODES);
 export type FactoryV2DeliveryMode = z.infer<typeof FactoryV2DeliveryModeSchema>;
 export const FACTORY_V2_DELIVERY_MODE_LABELS: Record<FactoryV2DeliveryMode, string> = {
   "merge-local": "合并到本地分支",
   "push-pr": "推送分支并创建 PR",
   "keep-branch": "仅保留分支",
+  "complete-report": "完成并归档报告",
 };
 
 export const FACTORY_V2_CONTROL_ACTIONS = ["pause", "resume", "retry"] as const;
@@ -196,11 +205,13 @@ export const FactoryV2QuestionSchema = z.object({
   prompt: z.string().min(1),
   options: z.array(z.string().min(1)).default([]),
   recommended: z.string().optional(),
+  tradeoff: z.string().optional(),
 });
 export type FactoryV2Question = z.infer<typeof FactoryV2QuestionSchema>;
 
 export const FactoryV2PlanSchema = z.object({
   summary: z.string().min(1),
+  executionKind: FactoryV2ExecutionKindSchema.optional(),
   impact: z.string().optional(),
   riskLevel: FactoryV2RiskLevelSchema.optional(),
   steps: z.array(z.string().min(1)).min(1).max(8),
@@ -299,14 +310,18 @@ export const FactoryRunV2Schema = z.object({
   workspaceId: z.string().min(1),
   workspaceName: z.string(),
   cwd: z.string().min(1),
-  branch: z.string().min(1),
-  baseSha: nullableString,
+  executionKind: FactoryV2ExecutionKindSchema.default("git-code"),
+  worktreeIsolated: z.boolean().default(true),
+  branch: nullableString.default(null),
+  baseSha: nullableString.default(null),
   title: z.string(),
   requirement: z.string(),
   phase: FactoryV2PhaseSchema,
   status: FactoryV2StatusSchema,
   plan: FactoryV2PlanSchema.nullable().default(null),
   planAnswers: z.record(z.string(), z.string()).default({}),
+  planNote: nullableString.default(null),
+  confirmedConstraints: strings.default([]),
   build: FactoryV2BuildReportSchema.nullable().default(null),
   checkRuns: z.array(FactoryV2CheckRunSchema).default([]),
   preview: FactoryV2PreviewSchema.nullable().default(null),
@@ -315,6 +330,7 @@ export const FactoryRunV2Schema = z.object({
   maxRework: z.number().int().min(0).max(5).default(FACTORY_V2_MAX_REWORK),
   activeSlot: FactoryV2SlotSchema.nullable().default(null),
   activeAgentId: nullableString.default(null),
+  leadAgentId: nullableString.default(null),
   lastError: nullableString.default(null),
   delivery: FactoryV2DeliverySchema.nullable().default(null),
   events: z.array(FactoryV2EventSchema).default([]),
@@ -423,12 +439,18 @@ export const factoryV2WatchSubscription = defineSubscription({
 export const factoryV2StartRunRpc = defineRpc({
   name: "factory-v2.start-run",
   input: z.object({
-    projectId: z.string().min(1),
+    projectId: z.string().min(1).optional(),
+    workspaceId: z.string().min(1).optional(),
+    sourceAgentId: z.string().min(1).optional(),
+    executionKindHint: FactoryV2ExecutionKindSchema.optional(),
     title: z.string().trim().max(120).optional(),
     requirement: z.string().refine((value) => value.trim().length > 0, "请提供文字需求"),
     baseBranch: z.string().trim().min(1).optional(),
     skipPlanConfirm: z.boolean().optional(),
-  }),
+  }).refine(
+    (value) => Boolean(value.projectId || value.workspaceId),
+    "请提供项目或工作区",
+  ),
   output: runOutput,
 });
 
@@ -463,6 +485,7 @@ export const factoryV2AcceptRunRpc = defineRpc({
     prTitle: z.string().trim().max(200).optional(),
     prBody: z.string().max(16000).optional(),
     cleanupWorktree: z.boolean().optional(),
+    allowBlockedAccept: z.boolean().optional(),
     note: z.string().max(4000).optional(),
   }),
   output: runOutput,

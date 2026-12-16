@@ -25,6 +25,8 @@ const {
   FACTORY_V2_CONTROL_ACTIONS,
   FACTORY_V2_DELIVERY_MODES,
   FACTORY_V2_DELIVERY_MODE_LABELS,
+  FACTORY_V2_EXECUTION_KINDS,
+  FACTORY_V2_EXECUTION_KIND_LABELS,
   FACTORY_V2_MAX_REWORK,
   FACTORY_V2_PANEL_ID,
   FACTORY_V2_PHASES,
@@ -49,6 +51,7 @@ const {
   FactoryV2DeliverySchema,
   FactoryV2DiffSchema,
   FactoryV2EventSchema,
+  FactoryV2ExecutionKindSchema,
   FactoryV2PlanSchema,
   FactoryV2PreviewSchema,
   FactoryV2ProfileInfoSchema,
@@ -116,6 +119,21 @@ test("contribution IDs, constants, and Chinese labels match locked v2 specificat
   for (const status of FACTORY_V2_STATUSES) {
     assert.ok(FACTORY_V2_STATUS_LABELS[status].length > 0);
   }
+  assert.deepEqual(FACTORY_V2_EXECUTION_KINDS, ["git-code", "ops-local"]);
+  assert.deepEqual(FACTORY_V2_EXECUTION_KIND_LABELS, {
+    "git-code": "代码改动",
+    "ops-local": "运维/调研",
+  });
+  assert.equal(FactoryV2ExecutionKindSchema.parse("ops-local"), "ops-local");
+  assert.throws(() => FactoryV2ExecutionKindSchema.parse("unknown"));
+
+  assert.deepEqual(FACTORY_V2_DELIVERY_MODES, [
+    "merge-local",
+    "push-pr",
+    "keep-branch",
+    "complete-report",
+  ]);
+  assert.equal(FACTORY_V2_DELIVERY_MODE_LABELS["complete-report"], "完成并归档报告");
   for (const mode of FACTORY_V2_DELIVERY_MODES) {
     assert.ok(FACTORY_V2_DELIVERY_MODE_LABELS[mode].length > 0);
   }
@@ -210,9 +228,11 @@ test("FactoryV2PlanSchema and FactoryV2QuestionSchema validate structure, decisi
     prompt: "是否需要兼容旧接口？",
     options: ["保留兼容", "直接切换"],
     recommended: "保留兼容",
+    tradeoff: "保留兼容改动略多但零破坏风险",
   });
   assert.equal(questionWithRec.options.length, 2);
   assert.equal(questionWithRec.recommended, "保留兼容");
+  assert.equal(questionWithRec.tradeoff, "保留兼容改动略多但零破坏风险");
 
   const legacyQuestion = FactoryV2QuestionSchema.parse({
     id: "q-legacy",
@@ -220,9 +240,11 @@ test("FactoryV2PlanSchema and FactoryV2QuestionSchema validate structure, decisi
     options: ["A", "B"],
   });
   assert.equal(legacyQuestion.recommended, undefined);
+  assert.equal(legacyQuestion.tradeoff, undefined);
 
   const plan = FactoryV2PlanSchema.parse({
     summary: "实现三阶段软件工厂契约",
+    executionKind: "git-code",
     impact: "仅影响共享类型与单测",
     riskLevel: "low",
     steps: ["定义共享 Schema", "编写单元测试"],
@@ -231,6 +253,7 @@ test("FactoryV2PlanSchema and FactoryV2QuestionSchema validate structure, decisi
     affectedAreas: ["shared/factory-v2.ts", "shared/factory-v2.test.ts"],
     questions: [questionWithRec],
   });
+  assert.equal(plan.executionKind, "git-code");
   assert.equal(plan.impact, "仅影响共享类型与单测");
   assert.equal(plan.riskLevel, "low");
   assert.equal(plan.steps.length, 2);
@@ -244,9 +267,11 @@ test("FactoryV2PlanSchema and FactoryV2QuestionSchema validate structure, decisi
     affectedAreas: ["a.ts", "b.ts"],
     questions: [legacyQuestion],
   });
+  assert.equal(legacyPersistedPlan.executionKind, undefined);
   assert.equal(legacyPersistedPlan.impact, undefined);
   assert.equal(legacyPersistedPlan.riskLevel, undefined);
   assert.equal(legacyPersistedPlan.questions[0]?.recommended, undefined);
+  assert.equal(legacyPersistedPlan.questions[0]?.tradeoff, undefined);
 
   assert.throws(() => FactoryV2PlanSchema.parse({
     summary: "非法风险等级",
@@ -412,6 +437,51 @@ test("FactoryRunV2Schema, CheckRun, Preview, Delivery, Event, Snapshot, Diff, an
   });
   assert.equal(run.plan?.commands.length, 0);
   assert.equal(run.checkRuns[0]?.source, "local-host");
+  assert.equal(run.executionKind, "git-code");
+  assert.equal(run.worktreeIsolated, true);
+  assert.equal(run.leadAgentId, null);
+  assert.deepEqual(run.confirmedConstraints, []);
+  assert.equal(run.planNote, null);
+
+  const opsRun = FactoryRunV2Schema.parse({
+    id: "run-v2-ops",
+    projectId: "proj-ops",
+    projectName: "ops-scripts",
+    workspaceId: "ws-ops",
+    workspaceName: "ops-scripts",
+    cwd: "/tmp/ops-workspace",
+    executionKind: "ops-local",
+    worktreeIsolated: false,
+    branch: null,
+    baseSha: null,
+    title: "排查线上延迟问题",
+    requirement: "收集只读指标并输出分析报告",
+    phase: "prepare",
+    status: "needs_input",
+    leadAgentId: "agent-lead-1",
+    planNote: "禁止重启服务",
+    confirmedConstraints: ["仅执行只读检查", "禁止重启服务"],
+    createdAt: "2026-12-17T01:15:00.000Z",
+    updatedAt: "2026-12-17T01:16:00.000Z",
+  });
+  assert.equal(opsRun.executionKind, "ops-local");
+  assert.equal(opsRun.worktreeIsolated, false);
+  assert.equal(opsRun.branch, null);
+  assert.equal(opsRun.baseSha, null);
+  assert.equal(opsRun.leadAgentId, "agent-lead-1");
+  assert.equal(opsRun.planNote, "禁止重启服务");
+  assert.deepEqual(opsRun.confirmedConstraints, ["仅执行只读检查", "禁止重启服务"]);
+
+  const opsDelivery = FactoryV2DeliverySchema.parse({
+    mode: "complete-report",
+    targetBranch: null,
+    prUrl: null,
+    commitSha: null,
+    worktreeCleaned: false,
+    summary: "已完成只读排查并归档报告",
+    at: "2026-12-17T01:20:00.000Z",
+  });
+  assert.equal(opsDelivery.mode, "complete-report");
 
   const legacy = FactoryLegacyRunSummarySchema.parse({
     id: "legacy-1",
@@ -523,12 +593,25 @@ test("all v2 RPC and subscription names use factory-v2. prefix and validate inpu
     projectId: "proj-1",
     requirement: "   ",
   }));
+  assert.throws(() => factoryV2StartRunRpc.input.parse({
+    requirement: "缺少项目与工作区",
+  }));
   const validStart = factoryV2StartRunRpc.input.parse({
     projectId: "proj-1",
     requirement: "新增登录页面",
     skipPlanConfirm: false,
   });
   assert.equal(validStart.projectId, "proj-1");
+
+  const validWorkspaceStart = factoryV2StartRunRpc.input.parse({
+    workspaceId: "ws-active",
+    sourceAgentId: "agent-chat-1",
+    executionKindHint: "ops-local",
+    requirement: "分析容器启动慢的原因",
+  });
+  assert.equal(validWorkspaceStart.workspaceId, "ws-active");
+  assert.equal(validWorkspaceStart.sourceAgentId, "agent-chat-1");
+  assert.equal(validWorkspaceStart.executionKindHint, "ops-local");
 
   assert.throws(() => factoryV2RevisePlanRpc.input.parse({
     runId: "run-1",
@@ -563,8 +646,17 @@ test("all v2 RPC and subscription names use factory-v2. prefix and validate inpu
     mode: "merge-local",
     targetBranch: "main",
     cleanupWorktree: true,
+    allowBlockedAccept: true,
   });
   assert.equal(accepted.mode, "merge-local");
+  assert.equal(accepted.allowBlockedAccept, true);
+
+  const acceptedReport = factoryV2AcceptRunRpc.input.parse({
+    runId: "run-ops",
+    expectedRevision: 3,
+    mode: "complete-report",
+  });
+  assert.equal(acceptedReport.mode, "complete-report");
 
   const controlled = factoryV2ControlRunRpc.input.parse({
     runId: "run-1",

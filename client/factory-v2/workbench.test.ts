@@ -61,6 +61,7 @@ const loadSettings = compileTsx("./settings.tsx");
 const loadScreen = compileTsx("./screen.tsx");
 const loadPanel = compileTsx("./panel.tsx");
 const loadBadge = compileTsx("./workspace-badge.tsx");
+const loadClientEntry = compileTsx("../../index.client.tsx");
 
 const baseTheme = {
   colors: {
@@ -325,8 +326,14 @@ function makeRun(id: string, overrides: Partial<FactoryRunV2> = {}): FactoryRunV
     requirement: `需求描述 ${id}`,
     phase: "prepare",
     status: "needs_input",
+    executionKind: "git-code",
+    worktreeIsolated: true,
+    leadAgentId: `lead-${id}`,
+    confirmedConstraints: [],
+    planNote: null,
     plan: {
-      summary: "实现三阶段软件工厂工作台",
+      summary: "实现三阶段软件工厂工作台，保留完整语义且不截断任何选项说明",
+      executionKind: "git-code",
       impact: "影响 2 个核心模块",
       riskLevel: "low",
       steps: ["补充共享契约", "接入宿主实跑检查", "构建极简双栏聚焦视图"],
@@ -336,9 +343,10 @@ function makeRun(id: string, overrides: Partial<FactoryRunV2> = {}): FactoryRunV
       questions: [
         {
           id: "q-scope",
-          prompt: "是否默认开启交付后清理 Worktree？",
-          options: ["默认开启", "保持关闭"],
-          recommended: "默认开启",
+          prompt: "是否默认开启交付后清理临时 Worktree 目录？",
+          options: ["默认开启并在交付后自动清理临时目录", "保持关闭以便人工保留分支现场"],
+          recommended: "默认开启并在交付后自动清理临时目录",
+          tradeoff: "自动清理节省磁盘，保留目录方便事后排障",
         },
       ],
     },
@@ -450,6 +458,7 @@ function createWorkbenchHarness(options: MockEnvOptions = {}) {
     openExternalUrl: [] as string[],
     openAgent: [] as unknown[],
     openWorkspace: [] as unknown[],
+    openPanel: [] as { runId?: string }[],
     settingsSave: [] as { values: FactoryV2Settings; revision: number }[],
     toasts: [] as string[],
   };
@@ -685,7 +694,9 @@ function createWorkbenchHarness(options: MockEnvOptions = {}) {
 
   const storeStub = {
     factoryV2SettingsRpc: { read: "settings.read", write: "settings.write" },
-    openFactoryV2Panel: () => {},
+    openFactoryV2Panel: (_layout: unknown, runId?: string) => {
+      calls.openPanel.push({ runId });
+    },
     factoryV2PanelRunId: () => null,
     useFactoryV2Feed: () => feed,
     useWorkspaceFactoryV2Run: (workspaceId: string) =>
@@ -782,7 +793,7 @@ function createWorkbenchHarness(options: MockEnvOptions = {}) {
   };
 }
 
-test("Start modal enforces Project-only picker, Git guard, disappearance invalidation, and starts worktree run", async () => {
+test("Start modal allows both Git and non-Git directory projects with on-demand worktree notice and disappearance guard", async () => {
   const h = createWorkbenchHarness();
   const { FactoryV2StartModal, projectMatchesPickerQuery, resolvePickerProjectSelection } = h.startModalMod as {
     FactoryV2StartModal: (props: Record<string, unknown>) => unknown;
@@ -814,7 +825,7 @@ test("Start modal enforces Project-only picker, Git guard, disappearance invalid
 
   let tree = renderModal();
   const initialText = collectText(tree);
-  assert.ok(initialText.includes("独立分支"));
+  assert.ok(initialText.includes("先只读调查"));
   assert.ok(initialText.includes("选择项目"));
   assert.ok(initialText.includes("想做什么"));
   assert.ok(initialText.includes("paseo-plus"));
@@ -823,10 +834,26 @@ test("Start modal enforces Project-only picker, Git guard, disappearance invalid
   const nonGitRow = findPressableByText(tree, "notes-folder");
   (nonGitRow.props.onPress as () => void)();
   tree = renderModal();
-  assert.ok(collectText(tree).includes("不是 Git 仓库"));
-  const submitBlocked = findPressableByText(tree, "开始规划");
-  assert.equal(submitBlocked.props.disabled, true);
+  assert.ok(!collectText(tree).includes("不是 Git 仓库，无法创建"), "Non-Git directory projects must be allowed");
+  const nonGitReqInput = findInputByLabel(tree, "任务需求");
+  (nonGitReqInput.props.onChangeText as (v: string) => void)("梳理本地日志并输出巡检报告");
+  tree = renderModal();
+  const submitNonGit = findPressableByText(tree, "开始调查");
+  assert.equal(Boolean(submitNonGit.props.disabled), false);
+  await (submitNonGit.props.onPress as () => Promise<void>)();
+  assert.equal(h.calls.startRun.length, 1);
+  assert.deepEqual(h.calls.startRun[0], {
+    projectId: "proj-dir",
+    title: undefined,
+    requirement: "梳理本地日志并输出巡检报告",
+    baseBranch: undefined,
+    executionKindHint: "ops-local",
+  });
+  assert.equal(startedRuns.length, 1);
+  assert.equal(modalOpen, false);
 
+  modalOpen = true;
+  tree = renderModal();
   const gitRow = findPressableByText(tree, "paseo-plus");
   (gitRow.props.onPress as () => void)();
   tree = renderModal();
@@ -855,32 +882,38 @@ test("Start modal enforces Project-only picker, Git guard, disappearance invalid
   (branchInput.props.onChangeText as (v: string) => void)("main");
   tree = renderModal();
 
-  const submitBtn = findPressableByText(tree, "开始规划");
+  const submitBtn = findPressableByText(tree, "开始调查");
   assert.equal(Boolean(submitBtn.props.disabled), false);
   await (submitBtn.props.onPress as () => Promise<void>)();
 
-  assert.equal(h.calls.startRun.length, 1);
-  assert.deepEqual(h.calls.startRun[0], {
+  assert.equal(h.calls.startRun.length, 2);
+  assert.deepEqual(h.calls.startRun[1], {
     projectId: "proj-other",
     title: "v2 工作台",
     requirement: "新增极简聚焦看板",
     baseBranch: "main",
+    executionKindHint: undefined,
   });
-  assert.equal(startedRuns.length, 1);
+  assert.equal(startedRuns.length, 2);
   assert.equal(modalOpen, false);
 });
 
-test("Stage 1 Decision Card uses calm neutral palette, Coyote Time undo + Hitstop, and Progressive Disclosure", async () => {
+test("Stage 1 Decision Card enforces zero fake pre-selection, immediate positive approve, destructive undo, full text, and Lead Conversation link", async () => {
   const stage1Run = makeRun("run-plan", {
     revision: 5,
     phase: "prepare",
     status: "needs_input",
+    activeAgentId: null,
+    leadAgentId: "lead-plan-1",
+    confirmedConstraints: ["不改动已有公共 API 签名"],
   });
   const h = createWorkbenchHarness({ runs: [stage1Run] });
-  const { FactoryV2FocusCard, FactoryV2PhaseStepper } = h.focusCardsMod as {
+  const { FactoryV2FocusCard, FactoryV2PhaseStepper, FactoryV2ConstraintsStrip } = h.focusCardsMod as {
     FactoryV2FocusCard: (props: Record<string, unknown>) => unknown;
     FactoryV2PhaseStepper: (props: Record<string, unknown>) => unknown;
+    FactoryV2ConstraintsStrip: (props: Record<string, unknown>) => unknown;
   };
+  const openedAgents: string[] = [];
 
   const stepperTree = h.renderer.render({
     type: FactoryV2PhaseStepper,
@@ -893,20 +926,36 @@ test("Stage 1 Decision Card uses calm neutral palette, Coyote Time undo + Hitsto
   assert.ok(stepperText.includes("来验收"));
   assert.ok(stepperText.includes("等你拍板"));
 
+  const constraintsTree = h.renderer.render({
+    type: FactoryV2ConstraintsStrip,
+    key: null,
+    props: { theme: baseTheme, run: stage1Run },
+  });
+  assert.ok(collectText(constraintsTree).includes("不改动已有公共 API 签名"));
+
   const renderCard = () =>
     h.renderer.render({
       type: FactoryV2FocusCard,
       key: null,
-      props: { theme: baseTheme, run: stage1Run, readOnly: false },
+      props: {
+        theme: baseTheme,
+        run: stage1Run,
+        readOnly: false,
+        onOpenAgent: (agentId: string) => openedAgents.push(agentId),
+      },
     });
 
   let tree = renderCard();
   const cardText = collectText(tree);
   assert.ok(cardText.includes("等你拍板"));
+  assert.ok(cardText.includes("代码改动"));
   assert.ok(cardText.includes("低风险"));
   assert.ok(cardText.includes("影响 2 个核心模块"));
-  assert.ok(cardText.includes("实现三阶段软件工厂工作台"));
-  assert.ok(cardText.includes("默认开启 · 推荐"));
+  assert.ok(cardText.includes("实现三阶段软件工厂工作台，保留完整语义且不截断任何选项说明"));
+  assert.ok(cardText.includes("默认开启并在交付后自动清理临时目录（AI 建议）"));
+  assert.ok(cardText.includes("保持关闭以便人工保留分支现场"));
+  assert.ok(cardText.replace(/\s+/g, "").includes("权衡：自动清理节省磁盘，保留目录方便事后排障"));
+  assert.ok(cardText.includes("采纳全部 AI 建议"));
   assert.ok(cardText.includes("展开细节"));
   assert.ok(!cardText.includes("补充共享契约"));
   assert.ok(!cardText.includes("npm run check"));
@@ -920,40 +969,52 @@ test("Stage 1 Decision Card uses calm neutral palette, Coyote Time undo + Hitsto
   });
   assert.equal(coloredLeftStripeViews.length, 0, "Normal Stage 1 card must not render loud warning left stripe");
 
+  (findPressableByText(tree, "打开负责人对话").props.onPress as () => void)();
+  assert.deepEqual(openedAgents, ["lead-plan-1"]);
+
+  const approveDisabled = findPressableByText(tree, "批准并开始");
+  assert.equal(approveDisabled.props.disabled, true, "Zero fake pre-selection: approve must stay disabled until user confirms");
+
+  (findPressableByText(tree, "采纳全部 AI 建议").props.onPress as () => void)();
+  tree = renderCard();
+  (findPressableByText(tree, "补充说明").props.onPress as () => void)();
+  tree = renderCard();
+  const noteInput = findInputByLabel(tree, "补充开发说明");
+  (noteInput.props.onChangeText as (v: string) => void)("保持旧配置向后兼容");
+  tree = renderCard();
+
+  const approveReady = findPressableByText(tree, "批准并开始");
+  assert.equal(Boolean(approveReady.props.disabled), false);
+  await (approveReady.props.onPress as () => Promise<void>)();
+  tree = renderCard();
+  assert.equal(h.calls.approvePlan.length, 1, "Positive approve must execute IMMEDIATELY with zero Coyote Time delay");
+  assert.deepEqual(h.calls.approvePlan[0], {
+    runId: "run-plan",
+    expectedRevision: 5,
+    answers: { "q-scope": "默认开启并在交付后自动清理临时目录" },
+    note: "保持旧配置向后兼容",
+  });
+  assert.ok(collectText(tree).includes("✓ 已开始"));
+
+  const firstRootRef = findAll(tree, (vnode) => typeof vnode.props.ref === "function")[0]?.props.ref;
+  assert.equal(typeof firstRootRef, "function");
+
   const discardBtn = findPressableByText(tree, "不要这个改动");
   const discardStyleFn = discardBtn.props.style as ((arg: { pressed: boolean }) => Record<string, unknown>) | undefined;
   const discardRestingStyle = typeof discardStyleFn === "function" ? discardStyleFn({ pressed: false }) : {};
   assert.equal(discardRestingStyle.backgroundColor, "transparent", "Resting discard button must stay quiet ghost");
 
-  const firstRootRef = findAll(tree, (vnode) => typeof vnode.props.ref === "function")[0]?.props.ref;
-  assert.equal(typeof firstRootRef, "function");
-
-  (findPressableByText(tree, "按推荐开始").props.onPress as () => void)();
+  (discardBtn.props.onPress as () => void)();
   tree = renderCard();
   const secondRootRef = findAll(tree, (vnode) => typeof vnode.props.ref === "function")[0]?.props.ref;
-  assert.equal(secondRootRef, firstRootRef, "Coyote Time bindRootRef must remain referentially stable across re-renders");
-  assert.equal(h.calls.approvePlan.length, 0, "Coyote Time grace window must delay RPC execution");
+  assert.equal(secondRootRef, firstRootRef, "Destructive Coyote Time bindRootRef must remain referentially stable across re-renders");
+  assert.equal(h.calls.discardRun.length, 0, "Destructive discard must enter Coyote Time grace window");
   assert.ok(collectText(tree).includes("3 秒内可撤销"));
 
   (findPressableByText(tree, "撤销").props.onPress as () => void)();
   tree = renderCard();
-  assert.equal(h.calls.approvePlan.length, 0, "Clicking undo must cancel RPC execution");
+  assert.equal(h.calls.discardRun.length, 0);
   assert.ok(collectText(tree).includes("✓ 已撤销"));
-
-  (findPressableByText(tree, "按推荐开始").props.onPress as () => void)();
-  tree = renderCard();
-  (findPressableByText(tree, "立即执行").props.onPress as () => void)();
-  await Promise.resolve();
-  await Promise.resolve();
-  tree = renderCard();
-  assert.equal(h.calls.approvePlan.length, 1);
-  assert.deepEqual(h.calls.approvePlan[0], {
-    runId: "run-plan",
-    expectedRevision: 5,
-    answers: { "q-scope": "默认开启" },
-    note: undefined,
-  });
-  assert.ok(collectText(tree).includes("✓ 已开始"));
 
   (findPressableByText(tree, "展开细节").props.onPress as () => void)();
   tree = renderCard();
@@ -1064,13 +1125,13 @@ test("Stage 2 live updates preserve selection and surface Liveness stall escape 
   h.setClockNowMs(Date.parse("2026-12-16T15:05:00.000Z"));
   tree = renderScreen();
   text = collectText(tree);
-  assert.ok(text.replace(/\s+/g, "").includes("1待处理"));
+  assert.ok(text.replace(/\s+/g, "").includes("2需要你处理"));
   assert.ok(text.includes("正在做复核"));
   assert.ok(text.replace(/\s+/g, "").includes("第1/2轮修改"));
   assert.ok(text.includes("等待较久"));
   assert.ok(text.includes("重试这一步"));
 
-  const openAgentBtn = findPressableByText(tree, "查看会话");
+  const openAgentBtn = findPressableByText(tree, "打开负责人对话");
   (openAgentBtn.props.onPress as () => void)();
   assert.deepEqual(h.calls.openAgent, [{ agentId: "agent-reviewer-1", serverId: "host-1" }]);
 
@@ -1080,11 +1141,13 @@ test("Stage 2 live updates preserve selection and surface Liveness stall escape 
   ]);
 });
 
-test("Stage 3 enforces Vacuously True check guard, Coyote Time delivery/discard, and Graceful Degradation on diff errors", async () => {
+test("Stage 3 supports immediate delivery, ops-local complete-report, blocked override guard, Lead Conversation link, Vacuously True guard, destructive undo, and Graceful Degradation", async () => {
   const readyRun = makeRun("run-accept", {
     revision: 8,
     phase: "review",
     status: "ready",
+    activeAgentId: null,
+    leadAgentId: "lead-review-1",
     build: {
       summary: "已完成核心实现与测试",
       changedFiles: ["server/factory-v2/service.ts", "index.server.ts"],
@@ -1120,13 +1183,19 @@ test("Stage 3 enforces Vacuously True check guard, Coyote Time delivery/discard,
   const { FactoryV2Drawers } = h.drawersMod as {
     FactoryV2Drawers: (props: Record<string, unknown>) => unknown;
   };
+  const openedAgents: string[] = [];
 
   let currentRun = readyRun;
   const renderCard = () =>
     h.renderer.render({
       type: FactoryV2FocusCard,
       key: null,
-      props: { theme: baseTheme, run: currentRun, readOnly: false },
+      props: {
+        theme: baseTheme,
+        run: currentRun,
+        readOnly: false,
+        onOpenAgent: (agentId: string) => openedAgents.push(agentId),
+      },
     });
 
   let tree = renderCard();
@@ -1140,6 +1209,9 @@ test("Stage 3 enforces Vacuously True check guard, Coyote Time delivery/discard,
   assert.ok(!readyText.includes("npm run check"));
   assert.ok(!readyText.includes("补充窄屏空态文案微调"));
   assert.ok(!readyText.includes("未在真实移动设备验证横竖屏切换"));
+
+  (findPressableByText(tree, "打开负责人对话").props.onPress as () => void)();
+  assert.deepEqual(openedAgents, ["lead-review-1"]);
 
   await (findPressableByText(tree, "打开预览").props.onPress as () => Promise<void>)();
 
@@ -1183,16 +1255,9 @@ test("Stage 3 enforces Vacuously True check guard, Coyote Time delivery/discard,
   (prTitleInput.props.onChangeText as (v: string) => void)("feat: software factory v2");
   tree = renderCard();
 
-  (findPressableByText(tree, "采纳交付").props.onPress as () => void)();
+  await (findPressableByText(tree, "采纳交付").props.onPress as () => Promise<void>)();
   tree = renderCard();
-  assert.equal(h.calls.acceptRun.length, 0);
-  assert.ok(collectText(tree).replace(/\s+/g, "").includes("即将发PR给团队看（3秒内可撤销）"));
-
-  (findPressableByText(tree, "立即执行").props.onPress as () => void)();
-  await Promise.resolve();
-  await Promise.resolve();
-  tree = renderCard();
-  assert.equal(h.calls.acceptRun.length, 1);
+  assert.equal(h.calls.acceptRun.length, 1, "Positive delivery must execute IMMEDIATELY with zero Coyote delay");
   assert.deepEqual(h.calls.acceptRun[0], {
     runId: "run-accept",
     expectedRevision: 8,
@@ -1200,6 +1265,91 @@ test("Stage 3 enforces Vacuously True check guard, Coyote Time delivery/discard,
     targetBranch: undefined,
     prTitle: "feat: software factory v2",
     cleanupWorktree: true,
+    allowBlockedAccept: undefined,
+  });
+  assert.ok(collectText(tree).includes("✓ 已交付"));
+  h.cleanupRefs(tree);
+
+  currentRun = makeRun("run-ops", {
+    revision: 4,
+    phase: "review",
+    status: "ready",
+    executionKind: "ops-local",
+    worktreeIsolated: false,
+    branch: null,
+    baseSha: null,
+    checkRuns: [makeCheckRun({ id: "chk-ops", command: "curl -I http://127.0.0.1:8080", exitCode: 0 })],
+    review: {
+      verdict: "approved",
+      summary: "已完成环境巡检并整理诊断报告",
+      blockers: [],
+      advisories: [],
+      unverified: [],
+      commitSha: null,
+      at: "2026-12-16T15:14:00.000Z",
+    },
+  });
+  tree = renderCard();
+  const opsText = collectText(tree);
+  assert.ok(opsText.includes("完成并归档报告"));
+  assert.ok(!opsText.includes("直接合进主分支"));
+  assert.ok(!opsText.includes("发 PR 给团队看"));
+  await (findPressableByText(tree, "完成并归档报告").props.onPress as () => Promise<void>)();
+  tree = renderCard();
+  assert.equal(h.calls.acceptRun.length, 2);
+  assert.deepEqual(h.calls.acceptRun[1], {
+    runId: "run-ops",
+    expectedRevision: 4,
+    mode: "complete-report",
+    targetBranch: undefined,
+    prTitle: undefined,
+    cleanupWorktree: false,
+    allowBlockedAccept: undefined,
+  });
+  assert.ok(collectText(tree).includes("✓ 已归档"));
+  h.cleanupRefs(tree);
+
+  currentRun = makeRun("run-blocked", {
+    revision: 7,
+    phase: "review",
+    status: "ready",
+    executionKind: "git-code",
+    worktreeIsolated: true,
+    reworkRound: 2,
+    maxRework: 2,
+    checkRuns: [makeCheckRun({ id: "chk-fail", exitCode: 1, passed: 10, failed: 1 })],
+    review: {
+      verdict: "rework",
+      summary: "存在 1 项 P1 阻塞问题尚未修复",
+      blockers: ["并发写入时未锁文件"],
+      advisories: [],
+      unverified: [],
+      commitSha: "deadbeef",
+      at: "2026-12-16T15:14:30.000Z",
+    },
+  });
+  tree = renderCard();
+  assert.ok(collectText(tree).includes("忽略阻塞强制交付（我已人工核对风险）"));
+  assert.equal(findPressableByText(tree, "采纳交付").props.disabled, true, "Blocked git-code run must require explicit risk override");
+
+  const overrideCheckbox = findAll(
+    tree,
+    (vnode) => vnode.type === "Pressable" && vnode.props.accessibilityRole === "checkbox",
+  )[0]!;
+  (overrideCheckbox.props.onPress as () => void)();
+  tree = renderCard();
+  const acceptBlockedBtn = findPressableByText(tree, "采纳交付");
+  assert.equal(Boolean(acceptBlockedBtn.props.disabled), false);
+  await (acceptBlockedBtn.props.onPress as () => Promise<void>)();
+  assert.equal(h.calls.acceptRun.length, 3);
+  assert.deepEqual(h.calls.acceptRun[2], {
+    runId: "run-blocked",
+    expectedRevision: 7,
+    mode: "merge-local",
+    targetBranch: undefined,
+    prTitle: undefined,
+    cleanupWorktree: true,
+    allowBlockedAccept: true,
   });
   h.cleanupRefs(tree);
 
@@ -1264,13 +1414,15 @@ test("Stage 3 enforces Vacuously True check guard, Coyote Time delivery/discard,
   let drawersTree = renderDrawers();
   assert.equal(h.calls.getDiff.length, 0);
   const collapsedDrawerText = collectText(drawersTree);
+  const branchName = readyRun.branch ?? "";
+  assert.ok(branchName.length > 0);
   assert.ok(collapsedDrawerText.includes("技术细节（Diff · 日志 · 时间线）"));
   assert.ok(!collapsedDrawerText.includes("变更 Diff"));
-  assert.ok(!collapsedDrawerText.includes(readyRun.branch));
+  assert.ok(!collapsedDrawerText.includes(branchName));
 
   (findPressableByText(drawersTree, "技术细节（Diff · 日志 · 时间线）").props.onPress as () => void)();
   drawersTree = renderDrawers();
-  assert.ok(collectText(drawersTree).includes(readyRun.branch));
+  assert.ok(collectText(drawersTree).includes(branchName));
   assert.equal(h.calls.getDiff.length, 0);
 
   (findPressableByText(drawersTree, "变更 Diff").props.onPress as () => void)();
@@ -1387,9 +1539,153 @@ test("Legacy v1 archive renders collapsed by default and displays read-only deta
   const detailText = collectText(tree);
   assert.ok(detailText.includes("只读归档"));
   assert.ok(detailText.includes("来自 v1 factory-runs.json 的只读历史摘要"));
-  assert.ok(!detailText.includes("按推荐开始"));
+  assert.ok(!detailText.includes("批准并开始"));
   assert.ok(!detailText.includes("采纳交付"));
   assert.ok(!detailText.includes("不要这个改动"));
+});
+
+test("Inbox surfaces 进入对话处理 action and /factory slash command starts investigation + opens sidecar panel", async () => {
+  const needsDecision = makeRun("run-inbox-1", {
+    title: "等待决策的收件箱任务",
+    phase: "prepare",
+    status: "needs_input",
+    activeAgentId: null,
+    leadAgentId: "lead-inbox-1",
+    workspaceId: "ws-inbox-1",
+  });
+  const h = createWorkbenchHarness({ runs: [needsDecision] });
+  const { FactoryV2OverviewScreen } = h.screenMod as {
+    FactoryV2OverviewScreen: (props: Record<string, unknown>) => unknown;
+  };
+
+  let tree = h.renderer.render({
+    type: FactoryV2OverviewScreen,
+    key: null,
+    props: h.screenProps(),
+  });
+  const rootView = findAll(tree, (vnode) => vnode.type === "View" && typeof vnode.props.onLayout === "function")[0]!;
+  (rootView.props.onLayout as (ev: { nativeEvent: { layout: { width: number } } }) => void)({
+    nativeEvent: { layout: { width: 1200 } },
+  });
+  tree = h.renderer.render({
+    type: FactoryV2OverviewScreen,
+    key: null,
+    props: h.screenProps(),
+  });
+
+  assert.ok(collectText(tree).includes("需要你处理"));
+  const enterBtn = findPressableByText(tree, "进入对话处理");
+  (enterBtn.props.onPress as () => void)();
+  assert.deepEqual(h.calls.openPanel, [{ runId: "run-inbox-1" }]);
+  assert.deepEqual(h.calls.openAgent, [{ agentId: "lead-inbox-1", serverId: "host-1" }]);
+
+  const registeredSlashCommands: { name: string; context: string; onSubmit: (ctx: Record<string, unknown>) => unknown }[] = [];
+  const openedSidecars: { layout: unknown; runId?: string }[] = [];
+  const noop = () => () => {};
+  const stubExports: Record<string, unknown> = {};
+  const entryModules: Record<string, unknown> = {
+    "./client/auto-review-settings": { AutoReviewSettingsScreen: () => null },
+    "./client/factory-v2/panel": { FactoryV2WorkspacePanel: () => null },
+    "./client/factory-v2/screen": { FactoryV2OverviewScreen: () => null, FactoryV2SidebarItem: () => null },
+    "./client/factory-v2/settings": { FactoryV2SettingsScreen: () => null },
+    "./client/factory-v2/store": {
+      connectFactoryV2Store: () => () => {},
+      openFactoryV2Panel: (layout: unknown, runId?: string) => {
+        openedSidecars.push({ layout, runId });
+      },
+      withFactoryV2Store: (_c: unknown, Comp: unknown) => Comp,
+    },
+    "./client/factory-v2/workspace-badge": { FactoryV2WorkspaceBadge: () => null },
+    "./client/fingerprint/panel": { FingerprintAgentPanel: () => null },
+    "./client/fingerprint/pills": { mountFingerprintPills: () => () => {} },
+    "./client/fingerprint/settings-screen": { FingerprintSettingsScreen: () => null },
+    "./client/fingerprint/store": { connectFingerprintStore: () => () => {} },
+    "./client/live-speed/screen": { LiveSpeedScreen: () => null },
+    "./client/live-speed/sidebar": { LiveSpeedSidebarItem: () => null },
+    "./client/location-settings": { LocationSettings: () => null },
+    "./client/next-prompt/pills": { mountNextPromptPills: () => () => {} },
+    "./client/next-prompt/settings-screen": { NextPromptSettingsScreen: () => null },
+    "./client/next-prompt/store": { connectNextPromptStore: () => () => {} },
+    "./client/prompt-bookmark-popover": { registerPromptBookmarkPills: () => () => {} },
+    "./client/prompt-bookmark-settings": { PromptBookmarkSettings: () => null },
+    "./client/repository-field": { RepositoryField: () => null, RepositoryIsolationField: () => null },
+    "./client/secret-input/popover": { registerSecretInputPills: () => () => {}, SecretInputAgentPanel: () => null },
+    "./client/sidebar-view/view": { GroupedSidebarView: () => null },
+    "./shared/auto-review": { autoReviewSettings: { id: "auto-review" } },
+    "./shared/factory-v2": sharedV2,
+    "./shared/fingerprint": { FINGERPRINT_PANEL_ID: "fp-panel", FINGERPRINT_SETTINGS_ID: "fp-settings" },
+    "./shared/live-speed": { LIVE_SPEED_SCREEN_ID: "live-speed" },
+    "./shared/next-prompt": { SETTINGS_ID: "next-prompt", refreshNextPromptRpc: {} },
+    "./shared/secret-input": { SECRET_INPUT_PANEL_ID: "secret-panel" },
+    "./shared/sidebar-view": { SIDEBAR_VIEW_ID: "sidebar-view" },
+  };
+  loadClientEntry(stubExports, (id: string) => entryModules[id] ?? {});
+  const contribute = stubExports.default as (client: Record<string, unknown>) => () => void;
+
+  const dispose = contribute({
+    addWorkspacePanel: noop,
+    addScreen: noop,
+    addSidebarHeaderItem: noop,
+    addWorkspaceRowBadgeItem: noop,
+    addSettingsScreen: noop,
+    addCommandCenterItem: noop,
+    addNewWorkspaceItem: noop,
+    addAgentPanel: noop,
+    addSidebarView: noop,
+    addHeaderButton: () => ({ remove() {} }),
+    workspaceLayout: () => ({ open() {} }),
+    paseo: {
+      workspaces: {
+        list: async () => ({
+          subscription: {
+            ready: Promise.resolve(),
+            subscribe: () => () => {},
+            release: async () => {},
+          },
+        }),
+      },
+    },
+    addSlashCommand(cmd: { name: string; context: string; onSubmit: (ctx: Record<string, unknown>) => unknown }) {
+      registeredSlashCommands.push(cmd);
+      return () => {};
+    },
+  });
+
+  const factoryCmd = registeredSlashCommands.find((cmd) => cmd.name === "factory");
+  assert.ok(factoryCmd, "Expected /factory slash command registration in index.client.tsx");
+  assert.equal(factoryCmd.context, "workspace");
+
+  const rpcCalls: { contract: unknown; input: unknown }[] = [];
+  const fakeLayout = { id: "layout-1" };
+  await factoryCmd.onSubmit({
+    workspace: { id: "ws-slash-1" },
+    workspaceLayout: fakeLayout,
+    args: "   ",
+    rpc: async (contract: unknown, input: unknown) => {
+      rpcCalls.push({ contract, input });
+      return { run: makeRun("unused") };
+    },
+  });
+  assert.equal(rpcCalls.length, 0);
+  assert.deepEqual(openedSidecars, [{ layout: fakeLayout, runId: undefined }]);
+
+  await factoryCmd.onSubmit({
+    workspace: { id: "ws-slash-1" },
+    workspaceLayout: fakeLayout,
+    args: "  排查本地端口冲突  ",
+    rpc: async (contract: unknown, input: unknown) => {
+      rpcCalls.push({ contract, input });
+      return { run: makeRun("run-from-slash") };
+    },
+  });
+  assert.equal(rpcCalls.length, 1);
+  assert.equal(rpcCalls[0]!.contract, sharedV2.factoryV2StartRunRpc);
+  assert.deepEqual(rpcCalls[0]!.input, {
+    workspaceId: "ws-slash-1",
+    requirement: "排查本地端口冲突",
+  });
+  assert.deepEqual(openedSidecars[1], { layout: fakeLayout, runId: "run-from-slash" });
+  dispose();
 });
 
 test("Workspace panel and badge reflect workspace-bound v2 run cleanly", () => {

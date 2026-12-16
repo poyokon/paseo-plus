@@ -9,6 +9,7 @@ import {
   type FactoryRunV2,
   type FactoryV2CheckRun,
   type FactoryV2DeliveryMode,
+  type FactoryV2ExecutionKind,
   type FactoryV2ExecutionSource,
   type FactoryV2Plan,
   type FactoryV2ProfileInfo,
@@ -24,10 +25,16 @@ export const HUMAN_PHASE_LABELS: Record<"prepare" | "build" | "review", string> 
   review: "来验收",
 };
 
+export const HUMAN_EXECUTION_KIND_LABELS: Record<FactoryV2ExecutionKind, string> = {
+  "git-code": "代码改动",
+  "ops-local": "运维与调研",
+};
+
 export const HUMAN_DELIVERY_LABELS: Record<FactoryV2DeliveryMode, string> = {
   "merge-local": "直接合进主分支",
   "push-pr": "发 PR 给团队看",
   "keep-branch": "先留着分支",
+  "complete-report": "完成并归档报告",
 };
 
 export type RunStallInfoV2 = {
@@ -74,6 +81,38 @@ export type TriageQueue = {
     matched: number;
   };
 };
+
+export type InboxGroupKey = "exceptions" | "inProgress" | "completed" | "legacy";
+
+export type InboxRunGroup = {
+  key: "exceptions" | "inProgress" | "completed";
+  title: string;
+  tone: FactoryV2Tone;
+  defaultCollapsed: boolean;
+  runs: FactoryRunV2[];
+};
+
+export type InboxBucketsV2 = {
+  query: string;
+  exceptions: FactoryRunV2[];
+  inProgress: FactoryRunV2[];
+  completed: FactoryRunV2[];
+  legacy: FactoryLegacyRunSummary[];
+  groups: [InboxRunGroup, InboxRunGroup, InboxRunGroup];
+  legacyGroup: TriageLegacyGroup;
+  counts: {
+    total: number;
+    exceptions: number;
+    inProgress: number;
+    completed: number;
+    legacy: number;
+    matched: number;
+  };
+};
+
+export type SelectionQueueSource =
+  | Pick<TriageQueue, "needsYou" | "active" | "completed" | "legacy">
+  | Pick<InboxBucketsV2, "exceptions" | "inProgress" | "completed" | "legacy">;
 
 export type PhaseStepStatus = "done" | "current" | "waiting" | "error" | "pending";
 
@@ -262,11 +301,12 @@ function runMatchesWords(run: FactoryRunV2, words: readonly string[]): boolean {
   const fields = [
     run.title,
     run.projectName,
-    run.branch,
+    run.branch ?? "",
     run.requirement,
     run.workspaceName,
     run.id,
     humanPhase,
+    HUMAN_EXECUTION_KIND_LABELS[run.executionKind],
     runStatusBadgeV2(run).label,
     FACTORY_V2_PHASE_LABELS[run.phase],
     FACTORY_V2_STATUS_LABELS[run.status],
@@ -374,10 +414,140 @@ export function buildTriageQueue(
   };
 }
 
+export function primaryConversationAgentId(
+  run: Pick<FactoryRunV2, "activeAgentId" | "leadAgentId" | "slotAgentIds"> | null | undefined,
+): string | null {
+  if (!run) return null;
+  const active = run.activeAgentId?.trim();
+  if (active) return active;
+  const lead = run.leadAgentId?.trim();
+  if (lead) return lead;
+  const planner = run.slotAgentIds?.planner?.trim();
+  if (planner) return planner;
+  return null;
+}
+
+function inboxExceptionPriority(
+  run: FactoryRunV2,
+  stalled: boolean,
+): number {
+  if (run.status === "failed" || (run.review?.blockers.length ?? 0) > 0) return 0;
+  if (
+    (run.phase === "prepare" && run.status === "needs_input") ||
+    (run.phase === "review" && run.status === "ready")
+  ) {
+    return 1;
+  }
+  if (run.status === "interrupted" || stalled) return 2;
+  return 3;
+}
+
+export function buildInboxBucketsV2(
+  runs: readonly FactoryRunV2[],
+  legacyRuns: readonly FactoryLegacyRunSummary[] = [],
+  query = "",
+  nowMs = Date.now(),
+  stallThresholdMs = 180_000,
+): InboxBucketsV2 {
+  const normalizedQuery = query.trim();
+  const words = tokenizeQuery(normalizedQuery);
+
+  const exceptions: FactoryRunV2[] = [];
+  const inProgress: FactoryRunV2[] = [];
+  const completed: FactoryRunV2[] = [];
+  const stalledIds = new Set<string>();
+
+  for (const run of runs) {
+    if (!runMatchesWords(run, words)) continue;
+    if (isTerminalRunV2(run)) {
+      completed.push(run);
+      continue;
+    }
+    const stalled = detectRunStallV2(run, nowMs, stallThresholdMs).stalled;
+    if (stalled) {
+      stalledIds.add(run.id);
+    }
+    const hasBlockers = (run.review?.blockers.length ?? 0) > 0;
+    if (needsUserAttentionV2(run) || hasBlockers || stalled) {
+      exceptions.push(run);
+    } else {
+      inProgress.push(run);
+    }
+  }
+
+  exceptions.sort(
+    (left, right) =>
+      inboxExceptionPriority(left, stalledIds.has(left.id)) -
+        inboxExceptionPriority(right, stalledIds.has(right.id)) ||
+      newestRunsFirstV2(left, right),
+  );
+  inProgress.sort(newestRunsFirstV2);
+  completed.sort(newestRunsFirstV2);
+
+  const legacy = legacyRuns
+    .filter((item) => legacyMatchesWords(item, words))
+    .sort(
+      (left, right) =>
+        parseTimestamp(right.updatedAt) - parseTimestamp(left.updatedAt) ||
+        left.id.localeCompare(right.id),
+    );
+
+  const hasOpenWork = exceptions.length > 0 || inProgress.length > 0;
+  const groups: [InboxRunGroup, InboxRunGroup, InboxRunGroup] = [
+    {
+      key: "exceptions",
+      title: "需要你处理",
+      tone: "warning",
+      defaultCollapsed: false,
+      runs: exceptions,
+    },
+    {
+      key: "inProgress",
+      title: "后台推进中",
+      tone: "info",
+      defaultCollapsed: false,
+      runs: inProgress,
+    },
+    {
+      key: "completed",
+      title: "已完成",
+      tone: "success",
+      defaultCollapsed: hasOpenWork,
+      runs: completed,
+    },
+  ];
+
+  const legacyGroup: TriageLegacyGroup = {
+    key: "legacy",
+    title: "历史记录 (v1 只读)",
+    tone: "muted",
+    defaultCollapsed: true,
+    runs: legacy,
+  };
+
+  return {
+    query: normalizedQuery,
+    exceptions,
+    inProgress,
+    completed,
+    legacy,
+    groups,
+    legacyGroup,
+    counts: {
+      total: runs.length,
+      exceptions: exceptions.length,
+      inProgress: inProgress.length,
+      completed: completed.length,
+      legacy: legacy.length,
+      matched: exceptions.length + inProgress.length + completed.length,
+    },
+  };
+}
+
 export function resolveSelectedRunId(
   currentId: string | null | undefined,
   runs: readonly FactoryRunV2[],
-  queue: TriageQueue,
+  queue: SelectionQueueSource,
 ): string | null {
   if (currentId) {
     if (runs.some((run) => run.id === currentId)) {
@@ -389,9 +559,12 @@ export function resolveSelectedRunId(
     }
   }
 
+  const primary = "exceptions" in queue ? queue.exceptions : queue.needsYou;
+  const secondary = "inProgress" in queue ? queue.inProgress : queue.active;
+
   return (
-    queue.needsYou[0]?.id ??
-    queue.active[0]?.id ??
+    primary[0]?.id ??
+    secondary[0]?.id ??
     queue.completed[0]?.id ??
     null
   );
@@ -885,25 +1058,39 @@ export type PlanRiskBadge = {
   tone: FactoryV2Tone;
 };
 
+export type PlanQuestionDecisionStatus = "confirmed" | "suggested" | "unconfirmed";
+
 export type CompactPlanOption = {
   value: string;
+  label: string;
   shortLabel: string;
   isRecommended: boolean;
+  isConfirmed: boolean;
 };
 
 export type CompactPlanQuestion = {
   id: string;
+  prompt: string;
   shortPrompt: string;
   fullPrompt: string;
+  tradeoff: string | null;
   options: CompactPlanOption[];
   recommended: string | null;
+  confirmedAnswer: string | null;
+  status: PlanQuestionDecisionStatus;
 };
 
 export type PlanDecisionBriefV2 = {
+  summary: string;
   headline: string;
+  executionKind: FactoryV2ExecutionKind | null;
+  executionKindLabel: string | null;
   impactLabel: string | null;
   riskBadge: PlanRiskBadge;
+  suggestedAnswers: Record<string, string>;
   defaultAnswers: Record<string, string>;
+  unconfirmedQuestionIds: string[];
+  hasSuggestions: boolean;
   compactQuestions: CompactPlanQuestion[];
   hiddenDetailSummary: string;
 };
@@ -928,113 +1115,20 @@ function normalizeInlineText(value: string): string {
   return value
     .replace(/\r?\n+/g, " ")
     .replace(/\s+/g, " ")
-    .replace(/[`*_#]+/g, "")
     .trim();
 }
 
-function trimTrailingPunctuation(value: string): string {
-  return value.replace(/[，,、：:；;—\-–\s]+$/, "").trim();
-}
-
-function clampCrispText(value: string, maxChars: number): string {
-  const clean = normalizeInlineText(value);
-  if (clean.length <= maxChars) return clean;
-  if (maxChars <= 1) return clean.slice(0, maxChars);
-  let cut = clean.slice(0, maxChars - 1).replace(/[\uD800-\uDBFF]$/, "");
-  if (/[A-Za-z0-9]$/.test(cut) && /^[A-Za-z0-9]/.test(clean.slice(cut.length))) {
-    const lastSpace = cut.lastIndexOf(" ");
-    if (lastSpace >= Math.floor(maxChars * 0.5)) {
-      cut = cut.slice(0, lastSpace);
-    }
-  }
-  const trimmed = trimTrailingPunctuation(cut);
-  return `${trimmed || cut.trimEnd()}…`;
-}
-
-function extractCrispHeadline(raw: string, maxChars = 48): string {
-  let clean = normalizeInlineText(raw);
-  const strippedPrefix = clean.replace(
-    /^(?:方案概要|方案总结|方案说明|核心方案|任务目标|方案|总结|概要|目标|Summary|Goal|Plan)\s*[：:]\s*/i,
-    "",
-  );
-  if (strippedPrefix.length >= 6) {
-    clean = strippedPrefix;
-  }
-  const strippedLead = clean.replace(/^(?:本次任务将|本次改动将|本方案将|本轮将|计划将|我们将)\s*/, "");
-  if (strippedLead.length >= 8) {
-    clean = strippedLead;
-  }
-  if (clean.length <= maxChars) return clean;
-
-  const firstSentence = clean.split(/[。！？!?;；]/)[0]?.trim() ?? "";
-  if (firstSentence.length >= 8 && firstSentence.length <= maxChars) {
-    return trimTrailingPunctuation(firstSentence);
-  }
-  const clauseSource = firstSentence.length >= 8 ? firstSentence : clean;
-  const firstClause = clauseSource.split(/[，,]|(?:\s+[—–-]{1,2}\s+)|[（(]/)[0]?.trim() ?? "";
-  if (firstClause.length >= 10 && firstClause.length <= maxChars) {
-    return trimTrailingPunctuation(firstClause);
-  }
-  return clampCrispText(clauseSource, maxChars);
-}
-
-function extractShortPrompt(prompt: string, maxChars = 34): string {
-  let clean = normalizeInlineText(prompt);
-  const withoutPrefix = clean.replace(
-    /^(?:请确认|请问|需要确认|请拍板|请选择|是否需要确认|关于)\s*[：:]?\s*/,
-    "",
-  );
-  if (withoutPrefix.length >= 6) {
-    clean = withoutPrefix;
-  }
-  if (clean.length <= maxChars) return clean;
-
-  const withoutParens = clean.replace(/[（(][^）)]{2,}[）)]/g, "").replace(/\s+/g, " ").trim();
-  if (withoutParens.length >= 6 && withoutParens.length <= maxChars) {
-    return withoutParens;
-  }
-  const candidate = withoutParens.length >= 6 ? withoutParens : clean;
-  const firstQuestion = candidate.match(/^[^？?]+[？?]/)?.[0]?.trim() ?? "";
-  if (firstQuestion.length >= 6 && firstQuestion.length <= maxChars) {
-    return firstQuestion;
-  }
-  return clampCrispText(candidate, maxChars);
-}
-
-function extractShortOptionLabel(option: string, maxChars = 16): string {
-  let clean = normalizeInlineText(option);
-  const withoutIndex = clean.replace(/^(?:(?:方案|选项)\s*[A-Za-z0-9]|[A-Za-z0-9])\s*[.、)）:：]\s*/, "");
-  if (withoutIndex.length >= 2) {
-    clean = withoutIndex;
-  }
-  const withoutParens = clean.replace(/[（(][^）)]*[）)]/g, "").replace(/\s+/g, " ").trim();
-  if (withoutParens.length >= 2) {
-    clean = withoutParens;
-  }
-  if (clean.length > maxChars) {
-    const beforeColon = clean.split(/[：:]|(?:\s+[—–-]\s+)/)[0]?.trim() ?? "";
-    if (beforeColon.length >= 2 && beforeColon.length <= maxChars) {
-      return beforeColon;
-    }
-  }
-  return clampCrispText(clean, maxChars);
-}
-
-function resolveQuestionRecommendation(
+function resolveExplicitRecommendation(
   question: FactoryV2Question,
   options: readonly string[],
 ): string | null {
   const explicit = question.recommended?.trim() ?? "";
-  if (explicit.length > 0) {
-    if (options.length === 0 || options.includes(explicit)) {
-      return explicit;
-    }
-    const matched = options.find((item) => item.trim() === explicit);
-    if (matched) return matched;
+  if (explicit.length === 0) return null;
+  if (options.length === 0 || options.includes(explicit)) {
+    return explicit;
   }
-  const hinted = options.find((item) => /推荐|默认|recommended|default/i.test(item));
-  if (hinted) return hinted;
-  return options[0] ?? null;
+  const matched = options.find((item) => item.trim() === explicit);
+  return matched ?? null;
 }
 
 function inferPlanRiskLevel(plan: FactoryV2Plan): FactoryV2RiskLevel {
@@ -1049,17 +1143,20 @@ function inferPlanRiskLevel(plan: FactoryV2Plan): FactoryV2RiskLevel {
 function buildPlanImpactLabel(plan: FactoryV2Plan): string | null {
   const explicit = plan.impact ? normalizeInlineText(plan.impact) : "";
   if (explicit.length > 0) {
-    return clampCrispText(explicit, 30);
+    return explicit;
   }
   const areas = dedupeStrings(plan.affectedAreas);
   if (areas.length === 0) return null;
-  if (areas.length === 1 && areas[0].length <= 24) {
+  if (areas.length === 1) {
     return areas[0];
   }
   return `影响 ${areas.length} 处模块`;
 }
 
-export function buildPlanDecisionBriefV2(plan: FactoryV2Plan): PlanDecisionBriefV2 {
+export function buildPlanDecisionBriefV2(
+  plan: FactoryV2Plan,
+  existingAnswers?: Readonly<Record<string, string>>,
+): PlanDecisionBriefV2 {
   const level = inferPlanRiskLevel(plan);
   const riskBadge: PlanRiskBadge = {
     level,
@@ -1068,22 +1165,51 @@ export function buildPlanDecisionBriefV2(plan: FactoryV2Plan): PlanDecisionBrief
   };
 
   const defaultAnswers: Record<string, string> = {};
+  const suggestedAnswers: Record<string, string> = {};
+  const unconfirmedQuestionIds: string[] = [];
+
   const compactQuestions: CompactPlanQuestion[] = plan.questions.map((question) => {
     const options = dedupeStrings(question.options);
-    const recommended = resolveQuestionRecommendation(question, options);
-    if (recommended !== null) {
-      defaultAnswers[question.id] = recommended;
+    const recommended = resolveExplicitRecommendation(question, options);
+    const confirmedRaw = existingAnswers?.[question.id]?.trim() ?? "";
+    const confirmedAnswer = confirmedRaw.length > 0 ? confirmedRaw : null;
+
+    if (confirmedAnswer !== null) {
+      defaultAnswers[question.id] = confirmedAnswer;
+    } else {
+      unconfirmedQuestionIds.push(question.id);
     }
+
+    if (recommended !== null) {
+      suggestedAnswers[question.id] = recommended;
+    }
+
+    const status: PlanQuestionDecisionStatus =
+      confirmedAnswer !== null
+        ? "confirmed"
+        : recommended !== null
+          ? "suggested"
+          : "unconfirmed";
+
+    const fullPrompt = normalizeInlineText(question.prompt);
+    const tradeoff = question.tradeoff ? normalizeInlineText(question.tradeoff) || null : null;
+
     return {
       id: question.id,
-      shortPrompt: extractShortPrompt(question.prompt, 34),
-      fullPrompt: question.prompt.trim(),
+      prompt: fullPrompt,
+      shortPrompt: fullPrompt,
+      fullPrompt,
+      tradeoff,
       options: options.map((value) => ({
         value,
-        shortLabel: extractShortOptionLabel(value, 16),
+        label: value,
+        shortLabel: value,
         isRecommended: recommended !== null && value === recommended,
+        isConfirmed: confirmedAnswer !== null && value === confirmedAnswer,
       })),
       recommended,
+      confirmedAnswer,
+      status,
     };
   });
 
@@ -1093,11 +1219,20 @@ export function buildPlanDecisionBriefV2(plan: FactoryV2Plan): PlanDecisionBrief
   if (plan.commands.length > 0) detailParts.push(`${plan.commands.length} 条命令`);
   if (plan.affectedAreas.length > 0) detailParts.push(`${plan.affectedAreas.length} 处影响`);
 
+  const completeSummary = normalizeInlineText(plan.summary);
+  const executionKind = plan.executionKind ?? null;
+
   return {
-    headline: extractCrispHeadline(plan.summary, 48),
+    summary: completeSummary,
+    headline: completeSummary,
+    executionKind,
+    executionKindLabel: executionKind ? HUMAN_EXECUTION_KIND_LABELS[executionKind] : null,
     impactLabel: buildPlanImpactLabel(plan),
     riskBadge,
+    suggestedAnswers,
     defaultAnswers,
+    unconfirmedQuestionIds,
+    hasSuggestions: Object.keys(suggestedAnswers).length > 0,
     compactQuestions,
     hiddenDetailSummary: detailParts.join(" · "),
   };
@@ -1254,7 +1389,7 @@ export function buildAcceptanceProofBriefV2(run: FactoryRunV2): AcceptanceProofB
   }
 
   return {
-    headline: extractCrispHeadline(rawHeadline, 48),
+    headline: normalizeInlineText(rawHeadline),
     proofLine,
     proofTone: summary.readinessTone,
     verdictLabel,

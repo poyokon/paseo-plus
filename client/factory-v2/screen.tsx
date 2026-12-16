@@ -16,26 +16,32 @@ import {
 import { Button, Card, Notice, SearchField, StatusDot, row } from "../ui/primitives";
 import { createUiTokens, font, radius, space, stroke } from "../ui/tokens";
 import { FactoryV2Drawers } from "./drawers";
-import { FactoryV2FocusCard, FactoryV2PhaseStepper } from "./focus-cards";
 import {
-  buildTriageQueue,
+  FactoryV2ConstraintsStrip,
+  FactoryV2FocusCard,
+  FactoryV2PhaseStepper,
+} from "./focus-cards";
+import {
+  HUMAN_EXECUTION_KIND_LABELS,
+  buildInboxBucketsV2,
   formatCompactTimeV2,
   legacySelectionId,
   parseLegacySelectionId,
+  primaryConversationAgentId,
   resolveSelectedRunId,
   runStatusBadgeV2,
   runTitleV2,
   safeUrlV2,
   summarizeSidebarIndicatorsV2,
-  type TriageGroupKey,
-  type TriageQueue,
+  type InboxBucketsV2,
+  type InboxGroupKey,
 } from "./model";
 import { FactoryV2SettingsScreen } from "./settings";
 import { FactoryV2StartModal } from "./start-modal";
 import { openFactoryV2Panel, useFactoryV2Feed } from "./store";
 
 const DUAL_PANE_MIN_WIDTH = 840;
-const TRIAGE_PANE_WIDTH = 300;
+const INBOX_PANE_WIDTH = 320;
 
 export function isDualPaneWorkbench(compact: boolean, width: number): boolean {
   return !compact && Number.isFinite(width) && width >= DUAL_PANE_MIN_WIDTH;
@@ -96,7 +102,100 @@ export function FactoryV2SidebarItem({
   );
 }
 
-function TriageRunRow({
+function InboxExceptionRow({
+  theme,
+  run,
+  selected,
+  hostId,
+  navigation,
+  onSelect,
+}: {
+  theme: PluginTheme;
+  run: FactoryRunV2;
+  selected: boolean;
+  hostId: string;
+  navigation: PluginScreenProps["navigation"];
+  onSelect(): void;
+}) {
+  const t = createUiTokens(theme);
+  const workspaceLayout = useWorkspaceLayout(run.workspaceId);
+  const status = runStatusBadgeV2(run);
+  const projectLabel = run.projectName.trim() || run.workspaceName.trim() || "项目";
+  const timeLabel = formatCompactTimeV2(run.updatedAt);
+  const conversationAgentId = primaryConversationAgentId(run);
+
+  function enterConversation() {
+    try {
+      openFactoryV2Panel(workspaceLayout, run.id);
+    } catch {
+    }
+    if (conversationAgentId && navigation) {
+      navigation.openAgent({ agentId: conversationAgentId, serverId: hostId });
+      return;
+    }
+    navigation?.openWorkspace({ workspaceId: run.workspaceId, serverId: hostId });
+  }
+
+  return (
+    <View
+      style={{
+        borderRadius: radius.medium,
+        borderWidth: stroke.thin,
+        borderColor: selected ? t.border : "transparent",
+        backgroundColor: selected ? t.surface2 : "transparent",
+        padding: space.sm,
+        gap: space.xs,
+      }}
+    >
+      <Pressable
+        accessibilityRole="button"
+        accessibilityState={{ selected }}
+        onPress={onSelect}
+        style={({ pressed }) => ({
+          gap: 3,
+          opacity: pressed ? 0.78 : 1,
+        })}
+      >
+        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: space.xs }}>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs, flex: 1, minWidth: 0 }}>
+            <StatusDot theme={theme} tone={status.tone} size={6} />
+            <Text
+              numberOfLines={1}
+              style={{
+                color: t.foreground,
+                fontSize: font.body,
+                fontWeight: selected ? "600" : "500",
+                flexShrink: 1,
+              }}
+            >
+              {runTitleV2(run)}
+            </Text>
+          </View>
+          {timeLabel ? (
+            <Text style={{ color: t.muted, fontSize: 11, flexShrink: 0 }}>{timeLabel}</Text>
+          ) : null}
+        </View>
+        <Text numberOfLines={1} style={{ color: t.muted, fontSize: font.small, paddingLeft: 14 }}>
+          {[projectLabel, status.label, HUMAN_EXECUTION_KIND_LABELS[run.executionKind]].join(" · ")}
+        </Text>
+      </Pressable>
+      {navigation ? (
+        <View style={{ paddingLeft: 14, flexDirection: "row", alignItems: "center" }}>
+          <Button
+            theme={theme}
+            size="sm"
+            variant="ghost"
+            icon="MessageSquare"
+            label="进入对话处理"
+            onPress={enterConversation}
+          />
+        </View>
+      ) : null}
+    </View>
+  );
+}
+
+function InboxRunRow({
   theme,
   run,
   selected,
@@ -153,7 +252,7 @@ function TriageRunRow({
   );
 }
 
-function TriageLegacyRow({
+function InboxLegacyRow({
   theme,
   item,
   selected,
@@ -204,7 +303,7 @@ function TriageLegacyRow({
   );
 }
 
-function TriageGroupHeader({
+function InboxGroupHeader({
   theme,
   title,
   count,
@@ -242,11 +341,13 @@ function TriageGroupHeader({
   );
 }
 
-function TriageQueuePane({
+function InboxQueuePane({
   theme,
-  queue,
+  inbox,
   selectedId,
   readOnly,
+  hostId,
+  navigation,
   collapsedOverrides,
   onToggleGroup,
   onSelectId,
@@ -254,25 +355,27 @@ function TriageQueuePane({
   onCreate,
 }: {
   theme: PluginTheme;
-  queue: TriageQueue;
+  inbox: InboxBucketsV2;
   selectedId: string | null;
   readOnly: boolean;
-  collapsedOverrides: Partial<Record<TriageGroupKey, boolean>>;
-  onToggleGroup(key: TriageGroupKey, defaultCollapsed: boolean): void;
+  hostId: string;
+  navigation: PluginScreenProps["navigation"];
+  collapsedOverrides: Partial<Record<InboxGroupKey, boolean>>;
+  onToggleGroup(key: InboxGroupKey, defaultCollapsed: boolean): void;
   onSelectId(id: string): void;
   onClearSearch(): void;
   onCreate(): void;
 }) {
   const t = createUiTokens(theme);
-  const totalVisible = queue.counts.matched + queue.counts.legacy;
+  const totalVisible = inbox.counts.matched + inbox.counts.legacy;
 
   if (totalVisible === 0) {
     return (
       <View style={{ padding: space.lg, gap: space.sm }}>
         <Text style={{ color: t.muted, fontSize: font.body }}>
-          {queue.query ? `没有匹配「${queue.query}」的任务。` : "还没有任务，点下面开始第一个。"}
+          {inbox.query ? `没有匹配「${inbox.query}」的任务。` : "还没有任务，点下面开始第一个。"}
         </Text>
-        {queue.query ? (
+        {inbox.query ? (
           <Button theme={theme} size="sm" label="清空搜索" onPress={onClearSearch} />
         ) : (
           <Button
@@ -289,19 +392,19 @@ function TriageQueuePane({
     );
   }
 
-  const legacyCollapsed = collapsedOverrides.legacy ?? queue.legacyGroup.defaultCollapsed;
+  const legacyCollapsed = collapsedOverrides.legacy ?? inbox.legacyGroup.defaultCollapsed;
 
   return (
     <ScrollView
       style={{ flex: 1 }}
       contentContainerStyle={{ padding: space.sm, gap: space.md }}
     >
-      {queue.groups.map((group) => {
+      {inbox.groups.map((group) => {
         if (group.runs.length === 0) return null;
         const collapsed = collapsedOverrides[group.key] ?? group.defaultCollapsed;
         return (
           <View key={group.key} style={{ gap: 2 }}>
-            <TriageGroupHeader
+            <InboxGroupHeader
               theme={theme}
               title={group.title}
               count={group.runs.length}
@@ -309,34 +412,46 @@ function TriageQueuePane({
               onToggle={() => onToggleGroup(group.key, group.defaultCollapsed)}
             />
             {!collapsed
-              ? group.runs.map((run) => (
-                  <TriageRunRow
-                    key={run.id}
-                    theme={theme}
-                    run={run}
-                    selected={selectedId === run.id}
-                    onSelect={() => onSelectId(run.id)}
-                  />
-                ))
+              ? group.runs.map((run) =>
+                  group.key === "exceptions" ? (
+                    <InboxExceptionRow
+                      key={run.id}
+                      theme={theme}
+                      run={run}
+                      selected={selectedId === run.id}
+                      hostId={hostId}
+                      navigation={navigation}
+                      onSelect={() => onSelectId(run.id)}
+                    />
+                  ) : (
+                    <InboxRunRow
+                      key={run.id}
+                      theme={theme}
+                      run={run}
+                      selected={selectedId === run.id}
+                      onSelect={() => onSelectId(run.id)}
+                    />
+                  ),
+                )
               : null}
           </View>
         );
       })}
 
-      {queue.legacyGroup.runs.length > 0 ? (
+      {inbox.legacyGroup.runs.length > 0 ? (
         <View style={{ gap: 2 }}>
-          <TriageGroupHeader
+          <InboxGroupHeader
             theme={theme}
-            title={queue.legacyGroup.title}
-            count={queue.legacyGroup.runs.length}
+            title={inbox.legacyGroup.title}
+            count={inbox.legacyGroup.runs.length}
             collapsed={legacyCollapsed}
-            onToggle={() => onToggleGroup("legacy", queue.legacyGroup.defaultCollapsed)}
+            onToggle={() => onToggleGroup("legacy", inbox.legacyGroup.defaultCollapsed)}
           />
           {!legacyCollapsed
-            ? queue.legacyGroup.runs.map((item) => {
+            ? inbox.legacyGroup.runs.map((item) => {
                 const selection = legacySelectionId(item.id);
                 return (
-                  <TriageLegacyRow
+                  <InboxLegacyRow
                     key={item.id}
                     theme={theme}
                     item={item}
@@ -441,14 +556,19 @@ function RunFocusWorkspace({
   const workspaceLayout = useWorkspaceLayout(run.workspaceId);
   const busy = feed.isRunBusy(run.id);
   const status = runStatusBadgeV2(run);
+  const conversationAgentId = primaryConversationAgentId(run);
   const canPause = run.status === "running" && run.phase !== "review";
   const canResume = run.status === "interrupted";
 
-  function openWorkspace() {
+  function enterConversationWorkspace() {
     try {
       openFactoryV2Panel(workspaceLayout, run.id);
     } catch {
       toast.show("正在跳转到对应工作区", { variant: "default", durationMs: 1400 });
+    }
+    if (conversationAgentId && navigation) {
+      navigation.openAgent({ agentId: conversationAgentId, serverId: host.id });
+      return;
     }
     navigation?.openWorkspace({ workspaceId: run.workspaceId, serverId: host.id });
   }
@@ -513,13 +633,28 @@ function RunFocusWorkspace({
           <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs }}>
             <StatusDot theme={theme} tone={status.tone} size={6} />
             <Text numberOfLines={1} style={{ color: t.muted, fontSize: font.small, flexShrink: 1 }}>
-              {[status.label, run.projectName || "项目", formatCompactTimeV2(run.updatedAt)]
+              {[
+                status.label,
+                HUMAN_EXECUTION_KIND_LABELS[run.executionKind],
+                run.projectName || "项目",
+                formatCompactTimeV2(run.updatedAt),
+              ]
                 .filter(Boolean)
                 .join(" · ")}
             </Text>
           </View>
         </View>
         <View style={row}>
+          {navigation ? (
+            <Button
+              theme={theme}
+              size="sm"
+              variant="secondary"
+              icon="MessageSquare"
+              label="进入对话处理"
+              onPress={enterConversationWorkspace}
+            />
+          ) : null}
           {canPause || canResume ? (
             <Button
               theme={theme}
@@ -530,28 +665,6 @@ function RunFocusWorkspace({
               accessibilityLabel={canPause ? "暂停任务" : "继续任务"}
               disabled={readOnly || busy}
               onPress={() => void togglePauseResume()}
-            />
-          ) : null}
-          {run.activeAgentId ? (
-            <Button
-              theme={theme}
-              size="sm"
-              variant="ghost"
-              icon="MessageSquare"
-              label=""
-              accessibilityLabel="打开当前会话"
-              onPress={() => openAgent(run.activeAgentId!)}
-            />
-          ) : null}
-          {navigation ? (
-            <Button
-              theme={theme}
-              size="sm"
-              variant="ghost"
-              icon="FolderOpen"
-              label=""
-              accessibilityLabel="打开工作区"
-              onPress={openWorkspace}
             />
           ) : null}
         </View>
@@ -565,6 +678,8 @@ function RunFocusWorkspace({
         readOnly={readOnly}
         onOpenAgent={openAgent}
       />
+
+      <FactoryV2ConstraintsStrip theme={theme} run={run} />
 
       <FactoryV2Drawers key={run.id} theme={theme} run={run} />
     </ScrollView>
@@ -595,8 +710,8 @@ function EmptyWorkbenchPane({
       <Text style={{ color: t.foreground, fontSize: font.heading, fontWeight: "700" }}>
         软件工厂已就绪
       </Text>
-      <Text style={{ color: t.muted, fontSize: font.body, textAlign: "center", maxWidth: 400, lineHeight: 21 }}>
-        选一个项目写下需求，先和你定好方向，再自动完成改动与检查，最后由你拍板验收。
+      <Text style={{ color: t.muted, fontSize: font.body, textAlign: "center", maxWidth: 420, lineHeight: 21 }}>
+        在任意工作区输入 /factory 或点击下方新建任务：先只读调查与你定方向，代码改动按需隔离 Worktree，运维与调研直接出报告。
       </Text>
       <Button
         theme={theme}
@@ -611,7 +726,7 @@ function EmptyWorkbenchPane({
 }
 
 export function FactoryV2OverviewScreen(props: PluginScreenProps) {
-  const { theme, layout, host, params } = props;
+  const { theme, layout, host, params, navigation } = props;
   const t = createUiTokens(theme);
   const feed = useFactoryV2Feed();
 
@@ -620,7 +735,7 @@ export function FactoryV2OverviewScreen(props: PluginScreenProps) {
   const [lastParamRunId, setLastParamRunId] = useState<string | undefined>(params.runId);
   const [selectedId, setSelectedId] = useState<string | null>(params.runId ?? null);
   const [narrowDetailOpen, setNarrowDetailOpen] = useState(Boolean(params.runId));
-  const [collapsedOverrides, setCollapsedOverrides] = useState<Partial<Record<TriageGroupKey, boolean>>>({});
+  const [collapsedOverrides, setCollapsedOverrides] = useState<Partial<Record<InboxGroupKey, boolean>>>({});
   const [startOpen, setStartOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
 
@@ -633,11 +748,11 @@ export function FactoryV2OverviewScreen(props: PluginScreenProps) {
   }
 
   const readOnly = feed.connectionState !== "connected" || Boolean(feed.error);
-  const queue = useMemo(
-    () => buildTriageQueue(feed.runs, feed.legacyRuns, query),
+  const inbox = useMemo(
+    () => buildInboxBucketsV2(feed.runs, feed.legacyRuns, query),
     [feed.runs, feed.legacyRuns, query],
   );
-  const effectiveSelectedId = resolveSelectedRunId(selectedId, feed.runs, queue);
+  const effectiveSelectedId = resolveSelectedRunId(selectedId, feed.runs, inbox);
   const legacyId = parseLegacySelectionId(effectiveSelectedId);
   const selectedRun =
     effectiveSelectedId && !legacyId
@@ -663,7 +778,7 @@ export function FactoryV2OverviewScreen(props: PluginScreenProps) {
     }
   }
 
-  function handleToggleGroup(key: TriageGroupKey, defaultCollapsed: boolean) {
+  function handleToggleGroup(key: InboxGroupKey, defaultCollapsed: boolean) {
     setCollapsedOverrides((current) => ({
       ...current,
       [key]: !(current[key] ?? defaultCollapsed),
@@ -703,9 +818,9 @@ export function FactoryV2OverviewScreen(props: PluginScreenProps) {
           <Text style={{ color: t.foreground, fontSize: font.title, fontWeight: "700" }}>
             软件工厂
           </Text>
-          {queue.counts.needsYou > 0 ? (
+          {inbox.counts.exceptions > 0 ? (
             <Text style={{ color: t.muted, fontSize: font.small }}>
-              · {queue.counts.needsYou} 待处理
+              · {inbox.counts.exceptions} 需要你处理
             </Text>
           ) : null}
         </View>
@@ -773,18 +888,20 @@ export function FactoryV2OverviewScreen(props: PluginScreenProps) {
         <View style={{ flex: 1, flexDirection: "row", minHeight: 0 }}>
           <View
             style={{
-              width: TRIAGE_PANE_WIDTH,
+              width: INBOX_PANE_WIDTH,
               borderRightWidth: stroke.thin,
               borderRightColor: t.border,
               backgroundColor: t.surface1,
               minHeight: 0,
             }}
           >
-            <TriageQueuePane
+            <InboxQueuePane
               theme={theme}
-              queue={queue}
+              inbox={inbox}
               selectedId={effectiveSelectedId}
               readOnly={readOnly}
+              hostId={host.id}
+              navigation={navigation}
               collapsedOverrides={collapsedOverrides}
               onToggleGroup={handleToggleGroup}
               onSelectId={handleSelectId}
@@ -819,11 +936,13 @@ export function FactoryV2OverviewScreen(props: PluginScreenProps) {
           {detailContent}
         </View>
       ) : (
-        <TriageQueuePane
+        <InboxQueuePane
           theme={theme}
-          queue={queue}
+          inbox={inbox}
           selectedId={effectiveSelectedId}
           readOnly={readOnly}
+          hostId={host.id}
+          navigation={navigation}
           collapsedOverrides={collapsedOverrides}
           onToggleGroup={handleToggleGroup}
           onSelectId={handleSelectId}

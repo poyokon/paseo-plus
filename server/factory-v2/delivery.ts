@@ -24,7 +24,8 @@ export type DeliveryCommandRunner = (
 ) => Promise<{ stdout: string; stderr: string }>;
 
 export type DeliverRunInput = {
-  run: Pick<FactoryRunV2, "id" | "title" | "workspaceId" | "cwd" | "branch" | "baseSha" | "build" | "review">;
+  run: Pick<FactoryRunV2, "id" | "title" | "workspaceId" | "cwd" | "branch" | "baseSha" | "build" | "review"> &
+    Partial<Pick<FactoryRunV2, "executionKind" | "worktreeIsolated" | "checkRuns">>;
   mode: FactoryV2DeliveryMode;
   projectCwd?: string | null;
   targetBranch?: string | null;
@@ -248,16 +249,41 @@ export async function deliverRun(input: DeliverRunInput): Promise<FactoryV2Deliv
   const exec = input.exec ?? defaultExec;
   const nowIso = (input.now ?? (() => new Date().toISOString()))();
   const { run, mode } = input;
+
+  if (mode === "complete-report") {
+    const checks = run.checkRuns ?? [];
+    const passedCount = checks.filter((check) => check.exitCode === 0).length;
+    const summaryParts: string[] = [];
+    if (run.build?.summary) summaryParts.push(run.build.summary);
+    if (checks.length > 0) summaryParts.push(`自动验证 ${passedCount}/${checks.length} 通过`);
+    if (run.review?.summary) summaryParts.push(`复核：${run.review.summary}`);
+    if (input.note?.trim()) summaryParts.push(input.note.trim());
+    return FactoryV2DeliverySchema.parse({
+      mode,
+      targetBranch: null,
+      prUrl: null,
+      commitSha: null,
+      worktreeCleaned: false,
+      summary: summaryParts.length > 0 ? `已归档报告：${summaryParts.join("；")}` : `已归档报告：${run.title}`,
+      at: nowIso,
+    });
+  }
+
+  if (run.executionKind === "ops-local") {
+    throw new Error(`运维/调研任务不支持 Git 交付方式（${mode}），请使用「完成并归档报告」`);
+  }
+
   const projectCwd = input.projectCwd?.trim()
     ? await realpath(input.projectCwd).catch(() => resolve(input.projectCwd!))
     : await resolveProjectRepoRoot(run.cwd, exec);
   const worktreeCwd = await realpath(run.cwd).catch(() => resolve(run.cwd));
   const commitTitle = `feat: ${run.title.replace(/\s+/g, " ").trim().slice(0, 72)}`;
+  const allowCleanup = input.cleanupWorktree === true && run.worktreeIsolated !== false;
 
   if (mode === "keep-branch") {
     const { branch, commitSha } = await ensureWorktreeCommitted(worktreeCwd, commitTitle, exec);
     const cleanup = await maybeCleanupWorktree({
-      shouldCleanup: input.cleanupWorktree === true,
+      shouldCleanup: allowCleanup,
       workspaceId: run.workspaceId,
       cwd: worktreeCwd,
       projectCwd,
@@ -321,7 +347,7 @@ export async function deliverRun(input: DeliverRunInput): Promise<FactoryV2Deliv
 
     const mergedSha = await git(exec, projectCwd, ["rev-parse", "HEAD"]);
     const cleanup = await maybeCleanupWorktree({
-      shouldCleanup: input.cleanupWorktree === true,
+      shouldCleanup: allowCleanup,
       workspaceId: run.workspaceId,
       cwd: worktreeCwd,
       projectCwd,
@@ -391,7 +417,7 @@ export async function deliverRun(input: DeliverRunInput): Promise<FactoryV2Deliv
   const prUrl = extractPrUrl(`${prResult.stdout}\n${prResult.stderr}`);
 
   const cleanup = await maybeCleanupWorktree({
-    shouldCleanup: input.cleanupWorktree === true,
+    shouldCleanup: allowCleanup,
     workspaceId: run.workspaceId,
     cwd: worktreeCwd,
     projectCwd,

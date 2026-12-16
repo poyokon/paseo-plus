@@ -94,11 +94,12 @@ function ProjectPickerRow({
           </Text>
         </View>
       </View>
-      {selected ? (
-        <Icon name="Check" size={15} color={t.foreground} />
-      ) : !isGit ? (
-        <Text style={{ color: t.warning, fontSize: font.small }}>非 Git</Text>
-      ) : null}
+      <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs }}>
+        <Text style={{ color: t.muted, fontSize: font.small }}>
+          {isGit ? "Git" : "本地目录"}
+        </Text>
+        {selected ? <Icon name="Check" size={15} color={t.foreground} /> : null}
+      </View>
     </Pressable>
   );
 }
@@ -117,28 +118,22 @@ function SelectedProjectSubmitBar({
   canSubmitForm: boolean;
   submitting: boolean;
   readOnly: boolean;
-  onSubmit(projectId: string): void;
+  onSubmit(projectId: string, isGit: boolean): void;
   onCancel(): void;
 }) {
   const project = useProject(projectRef);
   const t = createUiTokens(theme);
   const isUnavailable = !project;
-  const isNonGit = Boolean(project && project.kind !== "git");
-  const blocked = readOnly || submitting || isUnavailable || isNonGit || !canSubmitForm;
+  const isGit = project?.kind === "git";
+  const blocked = readOnly || submitting || isUnavailable || !canSubmitForm;
 
   return (
     <View style={{ gap: space.sm }}>
       {isUnavailable ? (
-        <Notice theme={theme} tone="warning" message="所选项目当前不可用，请重新选择其他 Git 项目。" />
-      ) : isNonGit ? (
-        <Notice
-          theme={theme}
-          tone="warning"
-          message={`「${project.displayName}」不是 Git 仓库，请选择 Git 项目。`}
-        />
+        <Notice theme={theme} tone="warning" message="所选项目当前不可用，请重新选择。" />
       ) : (
         <Text style={{ color: t.muted, fontSize: font.small }}>
-          目标项目：{project.displayName}
+          目标项目：{project.displayName}（{isGit ? "支持代码改动与运维调研" : "本地目录 · 运维/调研模式，不建分支"}）
         </Text>
       )}
       <View style={{ ...row, justifyContent: "flex-end" }}>
@@ -146,10 +141,10 @@ function SelectedProjectSubmitBar({
         <Button
           theme={theme}
           variant="primary"
-          label={submitting ? "正在准备…" : "开始规划"}
+          label={submitting ? "正在启动…" : "开始调查"}
           busy={submitting}
           disabled={blocked}
-          onPress={() => onSubmit(projectRef.id)}
+          onPress={() => onSubmit(projectRef.id, Boolean(isGit))}
         />
       </View>
     </View>
@@ -211,7 +206,7 @@ function StartModalForm({
   const disabled = readOnly || submitting;
   const hasRequirement = requirement.trim().length > 0;
 
-  async function handleStart(projectId: string) {
+  async function handleStart(projectId: string, isGit: boolean) {
     if (disabled || !hasRequirement) return;
     setSubmitError(null);
     try {
@@ -219,9 +214,10 @@ function StartModalForm({
         projectId,
         title: title.trim() || undefined,
         requirement: requirement.trim(),
-        baseBranch: baseBranch.trim() || undefined,
+        baseBranch: isGit ? baseBranch.trim() || undefined : undefined,
+        executionKindHint: isGit ? undefined : "ops-local",
       });
-      toast.show("已开始规划方案", { variant: "default", durationMs: 1800 });
+      toast.show("已交给负责人开始只读调查", { variant: "default", durationMs: 1800 });
       onStarted(run);
     } catch (error) {
       const message = error instanceof Error && error.message.trim() ? error.message : "启动任务失败";
@@ -233,7 +229,7 @@ function StartModalForm({
   return (
     <View style={{ gap: space.md }}>
       <Text style={{ color: t.muted, fontSize: font.small, lineHeight: 19 }}>
-        会自动在独立分支上开展，不影响你正在写的代码。
+        先只读调查，确认需要改代码时再自动创建独立 Worktree，运维/调研任务不建分支。
       </Text>
 
       {readOnly ? (
@@ -270,7 +266,7 @@ function StartModalForm({
 
         {allProjectRefs.length === 0 ? (
           <Text style={{ color: t.muted, fontSize: font.small }}>
-            当前主机暂无可用项目，请先在侧边栏添加 Git 项目。
+            当前主机暂无可用项目，请先在侧边栏添加项目目录。
           </Text>
         ) : filteredProjectRefs.length === 0 ? (
           <View style={row}>
@@ -307,7 +303,7 @@ function StartModalForm({
             setRequirement(value);
             if (submitError) setSubmitError(null);
           }}
-          placeholder="写下目标、范围和希望达到的效果…"
+          placeholder="写下目标、范围和希望达到的效果（支持代码改动与运维/调研）…"
           placeholderTextColor={t.muted}
           multiline
           editable={!disabled}
@@ -334,7 +330,7 @@ function StartModalForm({
 
         <View style={{ gap: space.xs }}>
           <Text style={{ color: t.muted, fontSize: font.small, fontWeight: "500" }}>
-            基于哪个分支（可选）
+            基于哪个分支（可选，仅代码改动生效）
           </Text>
           <TextInput
             accessibilityLabel="基线分支"
@@ -359,7 +355,7 @@ function StartModalForm({
           canSubmitForm={hasRequirement}
           submitting={submitting}
           readOnly={readOnly}
-          onSubmit={(projectId) => void handleStart(projectId)}
+          onSubmit={(projectId, isGit) => void handleStart(projectId, isGit)}
           onCancel={onClose}
         />
       ) : (
@@ -368,7 +364,7 @@ function StartModalForm({
           <Button
             theme={theme}
             variant="primary"
-            label="开始规划"
+            label="开始调查"
             disabled
             onPress={() => {}}
           />

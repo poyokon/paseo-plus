@@ -13,7 +13,12 @@ import {
 } from "../../shared/factory-v2";
 import { Badge, Button, row } from "../ui/primitives";
 import { createUiTokens, font, radius, space, stroke } from "../ui/tokens";
-import { formatCompactTimeV2, formatDurationMs, safeUrlV2 } from "./model";
+import {
+  HUMAN_EXECUTION_KIND_LABELS,
+  formatCompactTimeV2,
+  formatDurationMs,
+  safeUrlV2,
+} from "./model";
 import { useFactoryV2Feed } from "./store";
 
 type DrawerKey = "diff" | "checks" | "events";
@@ -156,6 +161,7 @@ export function FactoryV2Drawers({
   const diffLoading = diffState.runId === run.id && diffState.loading;
   const diffError = diffState.runId === run.id ? diffState.error : null;
   const diffStale = Boolean(activeDiff && diffState.revision !== run.revision);
+  const branchLabel = run.branch ?? (run.executionKind === "ops-local" ? "未建分支（本地目录）" : "待按需建分支");
 
   async function loadDiff() {
     const targetRunId = run.id;
@@ -259,10 +265,16 @@ export function FactoryV2Drawers({
             }}
           >
             <View style={row}>
-              <Badge theme={theme} label={run.branch} icon="GitBranch" tone="muted" />
+              <Badge theme={theme} label={HUMAN_EXECUTION_KIND_LABELS[run.executionKind]} tone="muted" />
+              <Badge theme={theme} label={branchLabel} icon="GitBranch" tone="muted" />
               {run.baseSha ? (
                 <Badge theme={theme} label={`基线 ${run.baseSha.slice(0, 8)}`} icon="GitCommit" tone="muted" />
               ) : null}
+              <Badge
+                theme={theme}
+                label={run.worktreeIsolated ? "独立 Worktree" : "原工作区只读/本地"}
+                tone="muted"
+              />
             </View>
             <Text selectable numberOfLines={1} style={{ color: t.muted, fontFamily: MONO_FONT, fontSize: 11 }}>
               {run.cwd}
@@ -279,7 +291,7 @@ export function FactoryV2Drawers({
           >
             <View style={{ ...row, justifyContent: "space-between" }}>
               <Text style={{ color: t.muted, fontSize: font.small, flexShrink: 1 }}>
-                分支 {run.branch}
+                {branchLabel}
                 {run.baseSha ? ` · 基线 ${run.baseSha.slice(0, 8)}` : ""}
               </Text>
               <Button
@@ -314,13 +326,13 @@ export function FactoryV2Drawers({
             ) : null}
 
             {diffLoading && !activeDiff ? (
-              <Text style={{ color: t.muted, fontSize: font.small }}>正在读取工作树差异…</Text>
+              <Text style={{ color: t.muted, fontSize: font.small }}>正在读取工作区差异…</Text>
             ) : null}
 
             {activeDiff ? (
               <View style={{ gap: space.md }}>
                 {activeDiff.files.length === 0 ? (
-                  <Text style={{ color: t.muted, fontSize: font.small }}>当前工作树暂无代码变更。</Text>
+                  <Text style={{ color: t.muted, fontSize: font.small }}>当前暂无代码文件变更。</Text>
                 ) : (
                   <View style={{ gap: space.xs }}>
                     {activeDiff.files.map((file) => (
@@ -465,7 +477,7 @@ export function FactoryV2Drawers({
             ) : null}
 
             {checksDescending.length === 0 ? (
-              <Text style={{ color: t.muted, fontSize: font.small }}>暂无宿主验证命令记录。</Text>
+              <Text style={{ color: t.muted, fontSize: font.small }}>暂无自动验证命令记录。</Text>
             ) : (
               <View style={{ gap: space.sm }}>
                 {checksDescending.map((check) => {

@@ -13,6 +13,7 @@ import {
   type FactoryV2CheckRun,
   type FactoryV2Delivery,
   type FactoryV2EventActor,
+  type FactoryV2ExecutionKind,
   type FactoryV2Plan,
   type FactoryV2Preview,
   type FactoryV2ReviewReport,
@@ -30,12 +31,33 @@ export type CreateRunV2Input = {
   workspaceId: string;
   workspaceName: string;
   cwd: string;
-  branch: string;
+  branch?: string | null;
   baseSha?: string | null;
+  executionKind?: FactoryV2ExecutionKind;
+  worktreeIsolated?: boolean;
+  leadAgentId?: string | null;
+  confirmedConstraints?: string[];
+  planNote?: string | null;
   title?: string;
   requirement: string;
   maxRework?: number;
   skipPlanConfirm?: boolean;
+};
+
+export type AttachWorktreeInput = {
+  workspaceId: string;
+  workspaceName: string;
+  cwd: string;
+  branch: string;
+  baseSha?: string | null;
+};
+
+export type RecordPlanOptions = {
+  isGitRepo?: boolean;
+};
+
+export type CompleteDeliveryOptions = {
+  allowBlockedAccept?: boolean;
 };
 
 export type ApprovePlanOptions = {
@@ -95,6 +117,21 @@ function appendEvent(
   }
 }
 
+function appendConfirmedConstraints(
+  existing: readonly string[],
+  additions: readonly string[],
+): string[] {
+  const result = [...existing];
+  const seen = new Set(existing);
+  for (const item of additions) {
+    const trimmed = item.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    result.push(trimmed);
+  }
+  return result;
+}
+
 function defaultSlotForPhase(run: FactoryRunV2): FactoryV2Slot | null {
   if (run.phase === "prepare") return "planner";
   if (run.phase === "build") return "builder";
@@ -116,7 +153,9 @@ export function createRunV2(input: CreateRunV2Input, nowIso: string): FactoryRun
     workspaceId: input.workspaceId,
     workspaceName: input.workspaceName,
     cwd: input.cwd,
-    branch: input.branch,
+    executionKind: input.executionKind ?? "git-code",
+    worktreeIsolated: input.worktreeIsolated ?? false,
+    branch: input.branch ?? null,
     baseSha: input.baseSha ?? null,
     title,
     requirement,
@@ -124,6 +163,8 @@ export function createRunV2(input: CreateRunV2Input, nowIso: string): FactoryRun
     status: "running",
     plan: null,
     planAnswers: {},
+    planNote: input.planNote ?? null,
+    confirmedConstraints: appendConfirmedConstraints([], input.confirmedConstraints ?? []),
     build: null,
     checkRuns: [],
     preview: null,
@@ -132,6 +173,7 @@ export function createRunV2(input: CreateRunV2Input, nowIso: string): FactoryRun
     maxRework,
     activeSlot: "planner",
     activeAgentId: null,
+    leadAgentId: input.leadAgentId ?? null,
     lastError: null,
     delivery: null,
     events: [
@@ -167,7 +209,28 @@ export function bindSlotAgent(
   next.activeSlot = slot;
   next.activeAgentId = agentId;
   next.slotAgentIds = { ...next.slotAgentIds, [slot]: agentId };
+  if (slot === "planner" || !next.leadAgentId) {
+    next.leadAgentId = agentId;
+  }
   appendEvent(next, slot, "agent_bound", `已分配会话 ${agentId}`, nowIso);
+  return next;
+}
+
+export function attachWorktree(
+  run: FactoryRunV2,
+  worktree: AttachWorktreeInput,
+  nowIso: string,
+): FactoryRunV2 {
+  assertNotTerminal(run);
+  const next = cloneNext(run, nowIso);
+  next.workspaceId = worktree.workspaceId;
+  next.workspaceName = worktree.workspaceName;
+  next.cwd = worktree.cwd;
+  next.branch = worktree.branch;
+  next.baseSha = worktree.baseSha ?? null;
+  next.worktreeIsolated = true;
+  next.executionKind = "git-code";
+  appendEvent(next, "host", "worktree_attached", `已创建隔离工作树并切换至分支 ${worktree.branch}`, nowIso);
   return next;
 }
 
@@ -188,6 +251,7 @@ export function recordPlan(
   run: FactoryRunV2,
   plan: FactoryV2Plan,
   nowIso: string,
+  options?: RecordPlanOptions,
 ): FactoryRunV2 {
   assertNotTerminal(run);
   if (run.phase !== "prepare" || run.status !== "running" || run.activeSlot !== "planner") {
@@ -196,13 +260,17 @@ export function recordPlan(
   const parsed = FactoryV2PlanSchema.parse(plan);
   const next = cloneNext(run, nowIso);
   next.plan = parsed;
+  next.executionKind =
+    options?.isGitRepo === false
+      ? "ops-local"
+      : (parsed.executionKind ?? run.executionKind ?? "git-code");
   next.lastError = null;
   if (run.skipPlanConfirm) {
     next.phase = "build";
     next.status = "running";
     next.activeSlot = "builder";
     next.activeAgentId = null;
-    appendEvent(next, "planner", "plan_submitted", `方案已生成并自动进入开发：${parsed.summary}`, nowIso);
+    appendEvent(next, "planner", "plan_submitted", `方案已生成并自动进入执行：${parsed.summary}`, nowIso);
     return next;
   }
   next.phase = "prepare";
@@ -225,20 +293,33 @@ export function approvePlan(
     throw new Error(`当前状态（${run.phase}/${run.status}）无法批准方案`);
   }
   const next = cloneNext(run, nowIso);
+  const addedConstraints: string[] = [];
   if (options?.answers) {
-    next.planAnswers = { ...next.planAnswers, ...options.answers };
+    const questionPrompts = new Map(run.plan.questions.map((question) => [question.id, question.prompt]));
+    for (const [key, rawValue] of Object.entries(options.answers)) {
+      const value = rawValue.trim();
+      if (!value) continue;
+      next.planAnswers[key] = value;
+      const label = questionPrompts.get(key) ?? key;
+      addedConstraints.push(`${label}：${value}`);
+    }
   }
+  const note = options?.note?.trim();
+  if (note) {
+    next.planNote = note;
+    addedConstraints.push(note);
+  }
+  next.confirmedConstraints = appendConfirmedConstraints(next.confirmedConstraints, addedConstraints);
   next.phase = "build";
   next.status = "running";
   next.activeSlot = "builder";
   next.activeAgentId = null;
   next.lastError = null;
-  const note = options?.note?.trim();
   appendEvent(
     next,
     "user",
     "plan_approved",
-    note ? `已批准方案并进入开发：${note}` : "已批准方案并进入开发",
+    note ? `已批准方案并开始执行：${note}` : "已批准方案并开始执行",
     nowIso,
   );
   return next;
@@ -260,6 +341,7 @@ export function revisePlan(
     throw new Error("请提供方案修改意见");
   }
   const next = cloneNext(run, nowIso);
+  next.confirmedConstraints = appendConfirmedConstraints(next.confirmedConstraints, [trimmed]);
   next.phase = "prepare";
   next.status = "running";
   next.activeSlot = "planner";
@@ -407,6 +489,10 @@ export function requestChangesFromReview(
     throw new Error("请填写修改意见或勾选至少一条建议");
   }
   const next = cloneNext(run, nowIso);
+  next.confirmedConstraints = appendConfirmedConstraints(next.confirmedConstraints, [
+    ...(trimmedFeedback ? [trimmedFeedback] : []),
+    ...advisories,
+  ]);
   next.phase = "build";
   next.status = "running";
   next.reworkRound = 0;
@@ -425,6 +511,7 @@ export function completeDelivery(
   expectedRevision: number,
   delivery: FactoryV2Delivery,
   nowIso: string,
+  options?: CompleteDeliveryOptions,
 ): FactoryRunV2 {
   assertExpectedRevision(run, expectedRevision);
   assertNotTerminal(run);
@@ -432,6 +519,16 @@ export function completeDelivery(
     throw new Error(`当前状态（${run.phase}/${run.status}）无法完成交付`);
   }
   const parsed = FactoryV2DeliverySchema.parse(delivery);
+  const blockerCount = run.review?.blockers.length ?? 0;
+  if (
+    blockerCount > 0 &&
+    (parsed.mode === "merge-local" || parsed.mode === "push-pr") &&
+    !options?.allowBlockedAccept
+  ) {
+    throw new Error(
+      `存在 ${blockerCount} 项未解决阻断问题，无法直接合并或推送 PR。请先修复阻断项，或显式确认忽略阻塞强制交付。`,
+    );
+  }
   const next = cloneNext(run, nowIso);
   next.delivery = parsed;
   next.phase = "done";

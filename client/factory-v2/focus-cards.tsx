@@ -18,6 +18,7 @@ import {
 import { createUiTokens, fieldStyle, font, radius, space, stroke, type Tone } from "../ui/tokens";
 import {
   HUMAN_DELIVERY_LABELS,
+  HUMAN_EXECUTION_KIND_LABELS,
   buildAcceptanceProofBriefV2,
   buildAcceptanceSummary,
   buildPhaseStepper,
@@ -26,6 +27,7 @@ import {
   formatCompactTimeV2,
   formatDurationMs,
   latestProgressLabelV2,
+  primaryConversationAgentId,
   safeUrlV2,
   type PhaseStepStatus,
 } from "./model";
@@ -35,26 +37,25 @@ const MONO_FONT = Platform.select({ ios: "Menlo", android: "monospace", default:
 const COYOTE_TIME_MS = 3500;
 const HITSTOP_MS = 450;
 
-const DELIVERY_MODE_OPTIONS: readonly (readonly [FactoryV2DeliveryMode, string])[] = [
+const GIT_DELIVERY_MODE_OPTIONS: readonly (readonly [FactoryV2DeliveryMode, string])[] = [
   ["merge-local", HUMAN_DELIVERY_LABELS["merge-local"]],
   ["push-pr", HUMAN_DELIVERY_LABELS["push-pr"]],
   ["keep-branch", HUMAN_DELIVERY_LABELS["keep-branch"]],
 ];
 
-type PendingCoyoteAction = {
+type PendingDestructiveAction = {
   id: string;
   label: string;
   doneLabel: string;
-  destructive: boolean;
   execute: () => Promise<void>;
 };
 
-function useCoyoteAction() {
-  const [pending, setPending] = useState<PendingCoyoteAction | null>(null);
+function useDestructiveCoyoteAction() {
+  const [pending, setPending] = useState<PendingDestructiveAction | null>(null);
   const [hitstop, setHitstop] = useState<string | null>(null);
   const coyoteTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const hitstopTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const pendingRef = useRef<PendingCoyoteAction | null>(null);
+  const pendingRef = useRef<PendingDestructiveAction | null>(null);
   const unmountedRef = useRef(false);
 
   function clearCoyoteTimer() {
@@ -81,7 +82,7 @@ function useCoyoteAction() {
     }, HITSTOP_MS);
   }
 
-  async function runPending(action: PendingCoyoteAction) {
+  async function runPending(action: PendingDestructiveAction) {
     clearCoyoteTimer();
     pendingRef.current = null;
     if (!unmountedRef.current) setPending(null);
@@ -92,7 +93,7 @@ function useCoyoteAction() {
     }
   }
 
-  function arm(action: PendingCoyoteAction) {
+  function arm(action: PendingDestructiveAction) {
     clearCoyoteTimer();
     clearHitstopTimer();
     setHitstop(null);
@@ -137,10 +138,10 @@ function useCoyoteAction() {
     }
   }).current;
 
-  return { pending, hitstop, arm, undo, commitNow, bindRootRef };
+  return { pending, hitstop, arm, undo, commitNow, showHitstop, bindRootRef };
 }
 
-function CoyoteTimeBar({
+function DestructiveUndoBar({
   theme,
   pending,
   disabled,
@@ -148,14 +149,12 @@ function CoyoteTimeBar({
   onCommitNow,
 }: {
   theme: PluginTheme;
-  pending: PendingCoyoteAction;
+  pending: PendingDestructiveAction;
   disabled: boolean;
   onUndo(): void;
   onCommitNow(): void;
 }) {
   const t = createUiTokens(theme);
-  const borderColor = pending.destructive ? t.danger : t.border;
-  const backgroundColor = pending.destructive ? t.tint(t.danger) : t.surface0;
   return (
     <View
       style={{
@@ -164,15 +163,15 @@ function CoyoteTimeBar({
         alignItems: "center",
         justifyContent: "space-between",
         gap: space.sm,
-        backgroundColor,
-        borderColor,
+        backgroundColor: t.tint(t.danger),
+        borderColor: t.danger,
         borderWidth: stroke.thin,
         borderRadius: radius.medium,
         paddingHorizontal: space.md,
         paddingVertical: space.sm,
       }}
     >
-      <Text style={{ color: pending.destructive ? t.danger : t.foreground, fontSize: font.small, fontWeight: "600", flexShrink: 1 }}>
+      <Text style={{ color: t.danger, fontSize: font.small, fontWeight: "600", flexShrink: 1 }}>
         即将{pending.label}（3 秒内可撤销）
       </Text>
       <View style={row}>
@@ -180,7 +179,7 @@ function CoyoteTimeBar({
         <Button
           theme={theme}
           size="sm"
-          variant={pending.destructive ? "danger" : "primary"}
+          variant="danger"
           label="立即执行"
           disabled={disabled}
           onPress={onCommitNow}
@@ -221,6 +220,46 @@ function formatCheckLabel(check: FactoryV2CheckRun): string {
   if (check.passed !== undefined) counts.push(`${check.passed} 通过`);
   if (check.failed !== undefined && check.failed > 0) counts.push(`${check.failed} 未通过`);
   return counts.length > 0 ? `${check.command} (${counts.join(", ")})` : check.command;
+}
+
+export function FactoryV2ConstraintsStrip({
+  theme,
+  run,
+}: {
+  theme: PluginTheme;
+  run: FactoryRunV2;
+}) {
+  const t = createUiTokens(theme);
+  const constraints = run.confirmedConstraints;
+
+  return (
+    <View
+      style={{
+        backgroundColor: t.surface1,
+        borderColor: t.border,
+        borderWidth: stroke.thin,
+        borderRadius: radius.medium,
+        paddingHorizontal: space.md,
+        paddingVertical: space.sm,
+        gap: space.xs,
+      }}
+    >
+      <Text style={{ color: t.muted, fontSize: font.small, fontWeight: "600" }}>
+        目标与已确认约束
+      </Text>
+      {constraints.length === 0 ? (
+        <Text style={{ color: t.muted, fontSize: font.small }}>暂未添加额外约束</Text>
+      ) : (
+        <View style={{ gap: 4 }}>
+          {constraints.map((item, index) => (
+            <Text key={`${index}:${item}`} selectable style={{ color: t.foreground, fontSize: font.small, lineHeight: 19 }}>
+              • {item}
+            </Text>
+          ))}
+        </View>
+      )}
+    </View>
+  );
 }
 
 export function FactoryV2PhaseStepper({
@@ -304,36 +343,41 @@ function PlanConfirmationCard({
   run,
   readOnly,
   busy,
+  onOpenAgent,
 }: {
   theme: PluginTheme;
   run: FactoryRunV2;
   readOnly: boolean;
   busy: boolean;
+  onOpenAgent?(agentId: string): void;
 }) {
   const t = createUiTokens(theme);
   const feed = useFactoryV2Feed();
   const toast = useToast();
-  const coyote = useCoyoteAction();
+  const coyote = useDestructiveCoyoteAction();
   const plan = run.plan;
-  const brief = plan ? buildPlanDecisionBriefV2(plan) : null;
+  const brief = plan ? buildPlanDecisionBriefV2(plan, run.planAnswers) : null;
+  const leadAgentId = primaryConversationAgentId(run);
 
   const [answers, setAnswers] = useState<Record<string, string>>(() => ({
     ...(brief?.defaultAnswers ?? {}),
-    ...run.planAnswers,
   }));
   const [customInputs, setCustomInputs] = useState<Record<string, boolean>>({});
   const [showDetails, setShowDetails] = useState(false);
-  const [note, setNote] = useState("");
+  const [showNote, setShowNote] = useState(Boolean(run.planNote));
+  const [note, setNote] = useState(run.planNote ?? "");
   const [revising, setRevising] = useState(false);
   const [feedback, setFeedback] = useState("");
   const disabled = readOnly || busy;
 
-  async function executeApprove() {
+  async function handleApproveNow() {
+    if (disabled) return;
     const cleanedAnswers: Record<string, string> = {};
     for (const [key, value] of Object.entries(answers)) {
       const trimmed = value.trim();
       if (trimmed.length > 0) cleanedAnswers[key] = trimmed;
     }
+    setRevising(false);
     try {
       await feed.approvePlan({
         runId: run.id,
@@ -341,10 +385,10 @@ function PlanConfirmationCard({
         answers: Object.keys(cleanedAnswers).length > 0 ? cleanedAnswers : undefined,
         note: note.trim() || undefined,
       });
-      toast.show("已开始处理改动", { variant: "default", durationMs: 1600 });
+      coyote.showHitstop("✓ 已开始");
+      toast.show("已批准方案并开始执行", { variant: "default", durationMs: 1600 });
     } catch (error) {
       toast.error(error instanceof Error ? error.message : "提交失败");
-      throw error;
     }
   }
 
@@ -366,14 +410,14 @@ function PlanConfirmationCard({
   }
 
   async function executeDiscard() {
-    const cleanupOnDiscard = feed.settings.cleanupWorktreeOnFinish;
+    const cleanupOnDiscard = run.worktreeIsolated && feed.settings.cleanupWorktreeOnFinish;
     try {
       await feed.discardRun({
         runId: run.id,
         expectedRevision: run.revision,
         cleanupWorktree: cleanupOnDiscard,
       });
-      toast.show(cleanupOnDiscard ? "已放弃改动并清理临时目录" : "已放弃改动", {
+      toast.show(cleanupOnDiscard ? "已放弃改动并清理临时目录" : "已放弃任务", {
         variant: "default",
         durationMs: 1600,
       });
@@ -383,18 +427,6 @@ function PlanConfirmationCard({
     }
   }
 
-  function armApprove() {
-    if (disabled) return;
-    setRevising(false);
-    coyote.arm({
-      id: `approve:${run.id}:${run.revision}`,
-      label: "按当前方案开始做",
-      doneLabel: "✓ 已开始",
-      destructive: false,
-      execute: executeApprove,
-    });
-  }
-
   function armDiscard() {
     if (disabled) return;
     setRevising(false);
@@ -402,7 +434,6 @@ function PlanConfirmationCard({
       id: `discard:${run.id}:${run.revision}`,
       label: "放弃这个改动",
       doneLabel: "✓ 已放弃",
-      destructive: true,
       execute: executeDiscard,
     });
   }
@@ -413,7 +444,7 @@ function PlanConfirmationCard({
         <Card theme={theme} style={{ borderWidth: stroke.thin, borderColor: t.border }}>
           <Text style={{ color: t.muted, fontSize: font.small, fontWeight: "600" }}>等你拍板</Text>
           <Text style={{ color: t.foreground, fontSize: font.body }}>
-            还没有整理出可执行方案，可以重试一次或放弃。
+            还没有整理出可执行方案，可以重试一次、打开负责人对话或放弃。
           </Text>
           <View style={row}>
             <Button
@@ -427,6 +458,15 @@ function PlanConfirmationCard({
                 });
               }}
             />
+            {leadAgentId && onOpenAgent ? (
+              <Button
+                theme={theme}
+                variant="secondary"
+                icon="MessageSquare"
+                label="打开负责人对话"
+                onPress={() => onOpenAgent(leadAgentId)}
+              />
+            ) : null}
             <Button
               theme={theme}
               variant="ghost"
@@ -436,7 +476,7 @@ function PlanConfirmationCard({
             />
           </View>
           {coyote.pending ? (
-            <CoyoteTimeBar
+            <DestructiveUndoBar
               theme={theme}
               pending={coyote.pending}
               disabled={disabled}
@@ -450,53 +490,135 @@ function PlanConfirmationCard({
     );
   }
 
+  const executionKindLabel =
+    brief.executionKindLabel ?? HUMAN_EXECUTION_KIND_LABELS[run.executionKind];
   const metaLine = [
     "等你拍板",
+    executionKindLabel,
     brief.riskBadge.label,
     brief.impactLabel ?? "",
   ]
     .filter(Boolean)
     .join(" · ");
 
+  const unconfirmedQuestions = brief.compactQuestions.filter(
+    (question) => !(answers[question.id]?.trim().length),
+  );
+  const canApplySuggestions =
+    brief.hasSuggestions &&
+    Object.keys(brief.suggestedAnswers).some((id) => !(answers[id]?.trim().length));
+  const needsConfirmation = unconfirmedQuestions.length > 0;
+
+  function applyAllSuggestions() {
+    if (disabled || !brief) return;
+    setAnswers((prev) => {
+      const next = { ...prev };
+      for (const [id, value] of Object.entries(brief.suggestedAnswers)) {
+        if (!next[id]?.trim()) {
+          next[id] = value;
+        }
+      }
+      return next;
+    });
+  }
+
   return (
     <View ref={coyote.bindRootRef}>
       <Card theme={theme} style={{ borderWidth: stroke.thin, borderColor: t.border }}>
-        <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs }}>
-          <StatusDot theme={theme} tone={brief.riskBadge.level === "high" ? "danger" : "muted"} size={6} />
-          <Text style={{ color: t.muted, fontSize: font.small, fontWeight: "500" }}>
-            {metaLine}
-          </Text>
+        <View style={{ ...row, justifyContent: "space-between" }}>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs, flex: 1, minWidth: 0 }}>
+            <StatusDot theme={theme} tone={brief.riskBadge.level === "high" ? "danger" : "muted"} size={6} />
+            <Text style={{ color: t.muted, fontSize: font.small, fontWeight: "500", flexShrink: 1 }}>
+              {metaLine}
+            </Text>
+          </View>
+          {leadAgentId && onOpenAgent ? (
+            <Button
+              theme={theme}
+              size="sm"
+              variant="ghost"
+              icon="MessageSquare"
+              label="打开负责人对话"
+              onPress={() => onOpenAgent(leadAgentId)}
+            />
+          ) : null}
         </View>
 
         <Text
           selectable
-          numberOfLines={2}
           style={{ color: t.foreground, fontSize: font.title, lineHeight: 24, fontWeight: "700" }}
         >
-          {brief.headline}
+          {brief.summary}
         </Text>
 
         {brief.compactQuestions.length > 0 ? (
-          <View style={{ gap: space.sm }}>
+          <View style={{ gap: space.md }}>
+            {canApplySuggestions ? (
+              <View style={{ ...row, justifyContent: "space-between" }}>
+                <Text style={{ color: t.muted, fontSize: font.small }}>
+                  以下决策需要你明确确认（AI 建议不会自动替你拍板）
+                </Text>
+                <Button
+                  theme={theme}
+                  size="sm"
+                  variant="secondary"
+                  label="采纳全部 AI 建议"
+                  disabled={disabled}
+                  onPress={applyAllSuggestions}
+                />
+              </View>
+            ) : null}
+
             {brief.compactQuestions.map((question) => {
               const currentAnswer = answers[question.id] ?? "";
+              const isConfirmed = currentAnswer.trim().length > 0;
+              const statusLabel = isConfirmed
+                ? "已选"
+                : question.recommended
+                  ? "AI 建议"
+                  : "待确认";
               const hasOptions = question.options.length > 0;
               const isCustomOpen = !hasOptions || Boolean(customInputs[question.id]);
+
               return (
-                <View key={question.id} style={{ gap: space.xs }}>
-                  <Text
-                    numberOfLines={1}
-                    style={{ color: t.muted, fontSize: font.small, fontWeight: "600" }}
-                  >
-                    {question.shortPrompt}
-                  </Text>
+                <View
+                  key={question.id}
+                  style={{
+                    gap: space.xs,
+                    backgroundColor: t.surface0,
+                    borderColor: t.border,
+                    borderWidth: stroke.thin,
+                    borderRadius: radius.medium,
+                    padding: space.sm,
+                  }}
+                >
+                  <View style={{ ...row, justifyContent: "space-between" }}>
+                    <Text
+                      selectable
+                      style={{ color: t.foreground, fontSize: font.small, fontWeight: "600", flex: 1 }}
+                    >
+                      {question.prompt}
+                    </Text>
+                    <Badge
+                      theme={theme}
+                      label={statusLabel}
+                      tone={isConfirmed ? "success" : "muted"}
+                    />
+                  </View>
+
+                  {question.tradeoff ? (
+                    <Text selectable style={{ color: t.muted, fontSize: font.small, lineHeight: 18 }}>
+                      权衡：{question.tradeoff}
+                    </Text>
+                  ) : null}
+
                   {hasOptions ? (
                     <View style={row}>
                       {question.options.map((option) => {
                         const selected = currentAnswer === option.value;
                         const label = option.isRecommended
-                          ? `${option.shortLabel} · 推荐`
-                          : option.shortLabel;
+                          ? `${option.label}（AI 建议）`
+                          : option.label;
                         return (
                           <Pressable
                             key={option.value}
@@ -514,7 +636,7 @@ function PlanConfirmationCard({
                               borderRadius: radius.medium,
                               borderWidth: stroke.thin,
                               borderColor: selected ? t.foreground : t.border,
-                              backgroundColor: selected ? t.surface2 : pressed ? t.surface2 : t.surface0,
+                              backgroundColor: selected ? t.surface2 : pressed ? t.surface2 : t.surface1,
                               opacity: disabled ? 0.48 : 1,
                               justifyContent: "center",
                             })}
@@ -543,12 +665,13 @@ function PlanConfirmationCard({
                       />
                     </View>
                   ) : null}
+
                   {isCustomOpen ? (
                     <TextInput
                       accessibilityLabel={question.fullPrompt}
                       value={currentAnswer}
                       onChangeText={(value) => setAnswers((prev) => ({ ...prev, [question.id]: value }))}
-                      placeholder="输入你的偏好"
+                      placeholder="输入你的决定"
                       placeholderTextColor={t.muted}
                       editable={!disabled}
                       style={fieldStyle(theme)}
@@ -560,8 +683,32 @@ function PlanConfirmationCard({
           </View>
         ) : null}
 
+        {showNote ? (
+          <View style={{ gap: space.xs }}>
+            <Text style={{ color: t.muted, fontSize: font.small, fontWeight: "600" }}>
+              补充约束（会同步给开发与复核）
+            </Text>
+            <TextInput
+              accessibilityLabel="补充开发说明"
+              value={note}
+              onChangeText={setNote}
+              placeholder="例如：不要改动已有公开接口，优先保持向后兼容"
+              placeholderTextColor={t.muted}
+              multiline
+              editable={!disabled}
+              style={[fieldStyle(theme), { minHeight: 64, textAlignVertical: "top" }]}
+            />
+          </View>
+        ) : null}
+
+        {needsConfirmation ? (
+          <Text style={{ color: t.muted, fontSize: font.small }}>
+            请先确认上方 {unconfirmedQuestions.length} 项决策{canApplySuggestions ? "，或点「采纳全部 AI 建议」" : ""}后再开始。
+          </Text>
+        ) : null}
+
         {coyote.pending ? (
-          <CoyoteTimeBar
+          <DestructiveUndoBar
             theme={theme}
             pending={coyote.pending}
             disabled={disabled}
@@ -585,10 +732,10 @@ function PlanConfirmationCard({
             <Button
               theme={theme}
               variant="primary"
-              label={busy ? "正在开始…" : "按推荐开始"}
+              label={busy ? "正在开始…" : "批准并开始"}
               busy={busy}
-              disabled={disabled}
-              onPress={armApprove}
+              disabled={disabled || needsConfirmation}
+              onPress={() => void handleApproveNow()}
             />
             <Button
               theme={theme}
@@ -598,6 +745,14 @@ function PlanConfirmationCard({
               onPress={() => {
                 setRevising((open) => !open);
               }}
+            />
+            <Button
+              theme={theme}
+              variant="ghost"
+              size="sm"
+              label={showNote ? "收起补充说明" : "补充说明"}
+              disabled={disabled}
+              onPress={() => setShowNote((open) => !open)}
             />
             <Button
               theme={theme}
@@ -638,7 +793,7 @@ function PlanConfirmationCard({
             }}
           >
             <Text style={{ color: t.foreground, fontSize: font.small, fontWeight: "600" }}>
-              告诉它怎么调整方向
+              告诉负责人怎么调整方向
             </Text>
             <TextInput
               accessibilityLabel="方向调整意见"
@@ -682,13 +837,6 @@ function PlanConfirmationCard({
               padding: space.md,
             }}
           >
-            <View style={{ gap: space.xs }}>
-              <Text style={{ color: t.muted, fontSize: font.small, fontWeight: "600" }}>完整方案摘要</Text>
-              <Text selectable style={{ color: t.foreground, fontSize: font.small, lineHeight: 20 }}>
-                {plan.summary}
-              </Text>
-            </View>
-
             <View style={{ gap: space.xs }}>
               <Text style={{ color: t.muted, fontSize: font.small, fontWeight: "600" }}>实施步骤</Text>
               {plan.steps.map((step, index) => (
@@ -747,31 +895,6 @@ function PlanConfirmationCard({
                 </View>
               </View>
             ) : null}
-
-            {brief.compactQuestions.some((q) => q.fullPrompt !== q.shortPrompt) ? (
-              <View style={{ gap: space.xs }}>
-                <Text style={{ color: t.muted, fontSize: font.small, fontWeight: "600" }}>完整问题原文</Text>
-                {brief.compactQuestions.map((question) => (
-                  <Text key={question.id} selectable style={{ color: t.foreground, fontSize: font.small, lineHeight: 19 }}>
-                    • {question.fullPrompt}
-                  </Text>
-                ))}
-              </View>
-            ) : null}
-
-            <View style={{ gap: space.xs }}>
-              <Text style={{ color: t.muted, fontSize: font.small, fontWeight: "600" }}>补充说明（可选）</Text>
-              <TextInput
-                accessibilityLabel="补充开发说明"
-                value={note}
-                onChangeText={setNote}
-                placeholder="开始做之前顺带叮嘱的细节"
-                placeholderTextColor={t.muted}
-                multiline
-                editable={!disabled}
-                style={[fieldStyle(theme), { minHeight: 60, textAlignVertical: "top" }]}
-              />
-            </View>
           </View>
         ) : null}
       </Card>
@@ -800,6 +923,7 @@ function RunningProgressCard({
 
   const progressLabel = latestProgressLabelV2(run);
   const stall = detectRunStallV2(run, now);
+  const conversationAgentId = primaryConversationAgentId(run);
   const isDelivering = run.phase === "review";
   const recentChecks = run.checkRuns.slice(-3).reverse();
   const elapsedLabel =
@@ -841,12 +965,14 @@ function RunningProgressCard({
 
       <Text style={{ color: t.muted, fontSize: font.body, lineHeight: 21 }}>
         {run.phase === "prepare"
-          ? "正在看项目并整理一份简短方案，准备好后会通知你拍板。"
+          ? "负责人正在只读调查项目并整理方向方案，完成后会通知你拍板。"
           : isDelivering
             ? "正在按你选的方式完成交付。"
             : run.activeSlot === "reviewer"
-              ? "正在做最后把关，通过后就可以直接验收。"
-              : "正在独立分支上写改动并自动跑检查，你可以去做别的事。"}
+              ? "正在做独立把关，通过后就可以直接验收。"
+              : run.executionKind === "ops-local"
+                ? "正在本地环境中执行调查/运维步骤并记录证据。"
+                : "正在独立分支上写改动并自动跑检查，你可以去做别的事。"}
       </Text>
 
       {recentChecks.length > 0 ? (
@@ -885,14 +1011,14 @@ function RunningProgressCard({
             </Text>
           ) : null}
           <View style={row}>
-            {run.activeAgentId && onOpenAgent ? (
+            {conversationAgentId && onOpenAgent ? (
               <Button
                 theme={theme}
                 size="sm"
                 variant="secondary"
                 icon="MessageSquare"
-                label="查看会话"
-                onPress={() => onOpenAgent(run.activeAgentId!)}
+                label="打开负责人对话"
+                onPress={() => onOpenAgent(conversationAgentId)}
               />
             ) : null}
             {!isDelivering ? (
@@ -921,14 +1047,14 @@ function RunningProgressCard({
         </View>
       ) : (
         <View style={row}>
-          {run.activeAgentId && onOpenAgent ? (
+          {conversationAgentId && onOpenAgent ? (
             <Button
               theme={theme}
               variant="secondary"
               size="sm"
               icon="MessageSquare"
-              label="查看会话"
-              onPress={() => onOpenAgent(run.activeAgentId!)}
+              label="打开负责人对话"
+              onPress={() => onOpenAgent(conversationAgentId)}
             />
           ) : null}
           {!isDelivering ? (
@@ -953,21 +1079,30 @@ function AcceptanceFocusCard({
   run,
   readOnly,
   busy,
+  onOpenAgent,
 }: {
   theme: PluginTheme;
   run: FactoryRunV2;
   readOnly: boolean;
   busy: boolean;
+  onOpenAgent?(agentId: string): void;
 }) {
   const t = createUiTokens(theme);
   const feed = useFactoryV2Feed();
   const toast = useToast();
-  const coyote = useCoyoteAction();
+  const coyote = useDestructiveCoyoteAction();
   const proofBrief = buildAcceptanceProofBriefV2(run);
   const summary = buildAcceptanceSummary(run);
+  const leadAgentId = primaryConversationAgentId(run);
+  const isOpsLocal = run.executionKind === "ops-local";
 
-  const [deliveryMode, setDeliveryMode] = useState<FactoryV2DeliveryMode>("merge-local");
-  const [cleanupWorktree, setCleanupWorktree] = useState<boolean>(feed.settings.cleanupWorktreeOnFinish);
+  const [deliveryMode, setDeliveryMode] = useState<FactoryV2DeliveryMode>(() =>
+    isOpsLocal ? "complete-report" : "merge-local",
+  );
+  const [cleanupWorktree, setCleanupWorktree] = useState<boolean>(
+    run.worktreeIsolated ? feed.settings.cleanupWorktreeOnFinish : false,
+  );
+  const [allowBlockedAccept, setAllowBlockedAccept] = useState(false);
   const [targetBranch, setTargetBranch] = useState("");
   const [prTitle, setPrTitle] = useState("");
   const [selectedAdvisories, setSelectedAdvisories] = useState<readonly string[]>([]);
@@ -979,10 +1114,20 @@ function AcceptanceFocusCard({
   const disabled = readOnly || busy;
   const isBlocked = proofBrief.proofTone === "blocked";
   const needsChecks = summary.verifiedChecks.length === 0;
+  const effectiveMode: FactoryV2DeliveryMode = isOpsLocal ? "complete-report" : deliveryMode;
+  const requiresBlockedOverride =
+    !isOpsLocal &&
+    summary.blockers.length > 0 &&
+    (effectiveMode === "merge-local" || effectiveMode === "push-pr");
 
   function handleModeChange(next: FactoryV2DeliveryMode) {
     setDeliveryMode(next);
-    setCleanupWorktree(next === "keep-branch" ? false : feed.settings.cleanupWorktreeOnFinish);
+    setAllowBlockedAccept(false);
+    setCleanupWorktree(
+      !run.worktreeIsolated || next === "keep-branch" || next === "complete-report"
+        ? false
+        : feed.settings.cleanupWorktreeOnFinish,
+    );
   }
 
   function toggleAdvisory(item: string) {
@@ -1017,23 +1162,29 @@ function AcceptanceFocusCard({
     }
   }
 
-  async function executeAccept() {
+  async function handleAcceptNow() {
+    if (disabled || (requiresBlockedOverride && !allowBlockedAccept)) return;
+    setShowChangeForm(false);
     try {
       await feed.acceptRun({
         runId: run.id,
         expectedRevision: run.revision,
-        mode: deliveryMode,
-        targetBranch: targetBranch.trim() || undefined,
-        prTitle: deliveryMode === "push-pr" ? prTitle.trim() || undefined : undefined,
-        cleanupWorktree: deliveryMode === "keep-branch" ? false : cleanupWorktree,
+        mode: effectiveMode,
+        targetBranch: !isOpsLocal ? targetBranch.trim() || undefined : undefined,
+        prTitle: effectiveMode === "push-pr" ? prTitle.trim() || undefined : undefined,
+        cleanupWorktree:
+          !run.worktreeIsolated || effectiveMode === "keep-branch" || effectiveMode === "complete-report"
+            ? false
+            : cleanupWorktree,
+        allowBlockedAccept: requiresBlockedOverride ? allowBlockedAccept : undefined,
       });
-      toast.show(`已完成交付 · ${HUMAN_DELIVERY_LABELS[deliveryMode]}`, {
+      coyote.showHitstop(isOpsLocal ? "✓ 已归档" : "✓ 已交付");
+      toast.show(`已完成 · ${HUMAN_DELIVERY_LABELS[effectiveMode]}`, {
         variant: "default",
         durationMs: 1800,
       });
     } catch (error) {
       toast.error(error instanceof Error ? error.message : "交付失败");
-      throw error;
     }
   }
 
@@ -1057,7 +1208,7 @@ function AcceptanceFocusCard({
   }
 
   async function executeDiscard() {
-    const cleanupOnDiscard = feed.settings.cleanupWorktreeOnFinish;
+    const cleanupOnDiscard = run.worktreeIsolated && feed.settings.cleanupWorktreeOnFinish;
     try {
       await feed.discardRun({
         runId: run.id,
@@ -1065,25 +1216,13 @@ function AcceptanceFocusCard({
         cleanupWorktree: cleanupOnDiscard,
       });
       toast.show(
-        cleanupOnDiscard ? "已放弃改动并清理临时目录" : "已放弃改动（保留临时目录）",
+        cleanupOnDiscard ? "已放弃改动并清理临时目录" : "已放弃任务（保留原目录）",
         { variant: "default", durationMs: 1600 },
       );
     } catch (error) {
       toast.error(error instanceof Error ? error.message : "放弃失败");
       throw error;
     }
-  }
-
-  function armAccept() {
-    if (disabled) return;
-    setShowChangeForm(false);
-    coyote.arm({
-      id: `accept:${run.id}:${run.revision}:${deliveryMode}`,
-      label: HUMAN_DELIVERY_LABELS[deliveryMode],
-      doneLabel: "✓ 已交付",
-      destructive: false,
-      execute: executeAccept,
-    });
   }
 
   function armDiscard() {
@@ -1093,7 +1232,6 @@ function AcceptanceFocusCard({
       id: `discard:${run.id}:${run.revision}`,
       label: "放弃这个改动",
       doneLabel: "✓ 已放弃",
-      destructive: true,
       execute: executeDiscard,
     });
   }
@@ -1104,20 +1242,31 @@ function AcceptanceFocusCard({
   return (
     <View ref={coyote.bindRootRef}>
       <Card theme={theme} style={{ borderWidth: stroke.thin, borderColor: t.border }}>
-        <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs }}>
-          <StatusDot
-            theme={theme}
-            tone={isBlocked ? "danger" : proofBrief.proofTone === "ready" ? "success" : "warning"}
-            size={6}
-          />
-          <Text style={{ color: isBlocked ? t.danger : t.muted, fontSize: font.small, fontWeight: "600" }}>
-            {proofBrief.verdictLabel}
-          </Text>
+        <View style={{ ...row, justifyContent: "space-between" }}>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs }}>
+            <StatusDot
+              theme={theme}
+              tone={isBlocked ? "danger" : proofBrief.proofTone === "ready" ? "success" : "warning"}
+              size={6}
+            />
+            <Text style={{ color: isBlocked ? t.danger : t.muted, fontSize: font.small, fontWeight: "600" }}>
+              {proofBrief.verdictLabel} · {HUMAN_EXECUTION_KIND_LABELS[run.executionKind]}
+            </Text>
+          </View>
+          {leadAgentId && onOpenAgent ? (
+            <Button
+              theme={theme}
+              size="sm"
+              variant="ghost"
+              icon="MessageSquare"
+              label="打开负责人对话"
+              onPress={() => onOpenAgent(leadAgentId)}
+            />
+          ) : null}
         </View>
 
         <Text
           selectable
-          numberOfLines={2}
           style={{ color: t.foreground, fontSize: font.title, fontWeight: "700", lineHeight: 24 }}
         >
           {proofBrief.headline}
@@ -1198,7 +1347,7 @@ function AcceptanceFocusCard({
         ) : null}
 
         {coyote.pending ? (
-          <CoyoteTimeBar
+          <DestructiveUndoBar
             theme={theme}
             pending={coyote.pending}
             disabled={disabled}
@@ -1217,51 +1366,86 @@ function AcceptanceFocusCard({
             borderTopColor: t.border,
           }}
         >
-          <View style={row}>
-            {DELIVERY_MODE_OPTIONS.map(([modeId, modeLabel]) => {
-              const selected = deliveryMode === modeId;
-              return (
-                <Pressable
-                  key={modeId}
-                  accessibilityRole="button"
-                  accessibilityState={{ selected, disabled }}
-                  disabled={disabled}
-                  onPress={() => handleModeChange(modeId)}
-                  style={({ pressed }) => ({
-                    paddingHorizontal: space.md,
-                    paddingVertical: 7,
-                    minHeight: 34,
-                    borderRadius: radius.medium,
-                    borderWidth: stroke.thin,
-                    borderColor: selected ? t.foreground : t.border,
-                    backgroundColor: selected ? t.surface2 : pressed ? t.surface2 : t.surface0,
-                    opacity: disabled ? 0.48 : 1,
-                    justifyContent: "center",
-                  })}
-                >
-                  <Text
-                    style={{
-                      color: selected ? t.foreground : t.muted,
-                      fontSize: font.small,
-                      fontWeight: selected ? "600" : "400",
-                    }}
+          {!isOpsLocal ? (
+            <View style={row}>
+              {GIT_DELIVERY_MODE_OPTIONS.map(([modeId, modeLabel]) => {
+                const selected = deliveryMode === modeId;
+                return (
+                  <Pressable
+                    key={modeId}
+                    accessibilityRole="button"
+                    accessibilityState={{ selected, disabled }}
+                    disabled={disabled}
+                    onPress={() => handleModeChange(modeId)}
+                    style={({ pressed }) => ({
+                      paddingHorizontal: space.md,
+                      paddingVertical: 7,
+                      minHeight: 34,
+                      borderRadius: radius.medium,
+                      borderWidth: stroke.thin,
+                      borderColor: selected ? t.foreground : t.border,
+                      backgroundColor: selected ? t.surface2 : pressed ? t.surface2 : t.surface0,
+                      opacity: disabled ? 0.48 : 1,
+                      justifyContent: "center",
+                    })}
                   >
-                    {modeLabel}
-                  </Text>
-                </Pressable>
-              );
-            })}
-          </View>
+                    <Text
+                      style={{
+                        color: selected ? t.foreground : t.muted,
+                        fontSize: font.small,
+                        fontWeight: selected ? "600" : "400",
+                      }}
+                    >
+                      {modeLabel}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+          ) : null}
+
+          {requiresBlockedOverride ? (
+            <Pressable
+              accessibilityRole="checkbox"
+              accessibilityState={{ checked: allowBlockedAccept, disabled }}
+              disabled={disabled}
+              onPress={() => setAllowBlockedAccept((checked) => !checked)}
+              style={({ pressed }) => ({
+                flexDirection: "row",
+                alignItems: "center",
+                gap: space.sm,
+                paddingVertical: space.xs,
+                opacity: pressed ? 0.72 : 1,
+              })}
+            >
+              <Icon
+                name={allowBlockedAccept ? "CheckSquare" : "Square"}
+                size={16}
+                color={allowBlockedAccept ? t.danger : t.muted}
+              />
+              <Text style={{ color: t.danger, fontSize: font.small, fontWeight: "600", flex: 1 }}>
+                忽略阻塞强制交付（我已人工核对风险）
+              </Text>
+            </Pressable>
+          ) : null}
 
           <View style={{ ...row, justifyContent: "space-between" }}>
             <View style={row}>
               <Button
                 theme={theme}
                 variant="primary"
-                label={busy ? "正在交付…" : "采纳交付"}
+                label={
+                  busy
+                    ? isOpsLocal
+                      ? "正在归档…"
+                      : "正在交付…"
+                    : isOpsLocal
+                      ? "完成并归档报告"
+                      : "采纳交付"
+                }
                 busy={busy}
-                disabled={disabled}
-                onPress={armAccept}
+                disabled={disabled || (requiresBlockedOverride && !allowBlockedAccept)}
+                onPress={() => void handleAcceptNow()}
               />
               <Button
                 theme={theme}
@@ -1503,7 +1687,7 @@ function AcceptanceFocusCard({
               </View>
             ) : null}
 
-            {deliveryMode === "merge-local" || deliveryMode === "push-pr" ? (
+            {!isOpsLocal && (effectiveMode === "merge-local" || effectiveMode === "push-pr") ? (
               <View
                 style={{
                   gap: space.sm,
@@ -1522,7 +1706,7 @@ function AcceptanceFocusCard({
                   editable={!disabled}
                   style={fieldStyle(theme)}
                 />
-                {deliveryMode === "push-pr" ? (
+                {effectiveMode === "push-pr" ? (
                   <TextInput
                     accessibilityLabel="PR 标题"
                     value={prTitle}
@@ -1533,13 +1717,15 @@ function AcceptanceFocusCard({
                     style={fieldStyle(theme)}
                   />
                 ) : null}
-                <SettingsSwitch
-                  label="完成后自动清理临时目录"
-                  hint="关闭后将保留独立工作目录供手动检查。"
-                  value={cleanupWorktree}
-                  disabled={disabled}
-                  onValueChange={setCleanupWorktree}
-                />
+                {run.worktreeIsolated ? (
+                  <SettingsSwitch
+                    label="完成后自动清理临时目录"
+                    hint="关闭后将保留独立工作目录供手动检查。"
+                    value={cleanupWorktree}
+                    disabled={disabled}
+                    onValueChange={setCleanupWorktree}
+                  />
+                ) : null}
               </View>
             ) : null}
           </View>
@@ -1565,9 +1751,10 @@ function RecoveryCard({
   const t = createUiTokens(theme);
   const feed = useFactoryV2Feed();
   const toast = useToast();
-  const coyote = useCoyoteAction();
+  const coyote = useDestructiveCoyoteAction();
   const isFailed = run.status === "failed";
   const disabled = readOnly || busy;
+  const conversationAgentId = primaryConversationAgentId(run);
 
   async function handleControl(action: "resume" | "retry") {
     if (disabled) return;
@@ -1591,9 +1778,9 @@ function RecoveryCard({
       await feed.discardRun({
         runId: run.id,
         expectedRevision: run.revision,
-        cleanupWorktree: feed.settings.cleanupWorktreeOnFinish,
+        cleanupWorktree: run.worktreeIsolated && feed.settings.cleanupWorktreeOnFinish,
       });
-      toast.show("已放弃改动", { variant: "default", durationMs: 1600 });
+      toast.show("已放弃任务", { variant: "default", durationMs: 1600 });
     } catch (error) {
       toast.error(error instanceof Error ? error.message : "放弃失败");
       throw error;
@@ -1606,7 +1793,6 @@ function RecoveryCard({
       id: `discard:${run.id}:${run.revision}`,
       label: "放弃这个改动",
       doneLabel: "✓ 已放弃",
-      destructive: true,
       execute: executeDiscard,
     });
   }
@@ -1627,11 +1813,11 @@ function RecoveryCard({
         <Text selectable style={{ color: t.foreground, fontSize: font.body, lineHeight: 21 }}>
           {run.lastError?.trim() ||
             (isFailed
-              ? "这一步没有顺利完成，可以重试一次或点「查看会话」排查。"
-              : "任务已暂停，当前改动都保留在独立分支上。")}
+              ? "这一步没有顺利完成，可以重试一次或点「打开负责人对话」排查。"
+              : "任务已暂停，当前进展已保留。")}
         </Text>
         {coyote.pending ? (
-          <CoyoteTimeBar
+          <DestructiveUndoBar
             theme={theme}
             pending={coyote.pending}
             disabled={disabled}
@@ -1659,14 +1845,14 @@ function RecoveryCard({
             disabled={disabled}
             onPress={() => void handleControl("retry")}
           />
-          {run.activeAgentId && onOpenAgent ? (
+          {conversationAgentId && onOpenAgent ? (
             <Button
               theme={theme}
               variant="ghost"
               size="sm"
               icon="MessageSquare"
-              label="查看会话"
-              onPress={() => onOpenAgent(run.activeAgentId!)}
+              label="打开负责人对话"
+              onPress={() => onOpenAgent(conversationAgentId)}
             />
           ) : null}
           <Button
@@ -1688,18 +1874,21 @@ function TerminalSummaryCard({
   run,
   readOnly,
   busy,
+  onOpenAgent,
 }: {
   theme: PluginTheme;
   run: FactoryRunV2;
   readOnly: boolean;
   busy: boolean;
+  onOpenAgent?(agentId: string): void;
 }) {
   const t = createUiTokens(theme);
   const feed = useFactoryV2Feed();
   const toast = useToast();
-  const coyote = useCoyoteAction();
+  const coyote = useDestructiveCoyoteAction();
   const isDone = run.phase === "done" || run.status === "done";
   const prUrl = safeUrlV2(run.delivery?.prUrl);
+  const leadAgentId = primaryConversationAgentId(run);
   const disabled = readOnly || busy;
 
   async function openPr() {
@@ -1727,7 +1916,6 @@ function TerminalSummaryCard({
       id: `delete:${run.id}`,
       label: "删除这条记录",
       doneLabel: "✓ 已删除",
-      destructive: true,
       execute: executeDelete,
     });
   }
@@ -1757,11 +1945,11 @@ function TerminalSummaryCard({
         <Text selectable style={{ color: t.foreground, fontSize: font.body, lineHeight: 21 }}>
           {run.delivery?.summary ||
             run.lastError ||
-            (isDone ? "改动已交付完成。" : "已放弃这次改动，主分支未受影响。")}
+            (isDone ? "改动已交付完成。" : "已放弃这次任务，原项目未受影响。")}
         </Text>
 
         {coyote.pending ? (
-          <CoyoteTimeBar
+          <DestructiveUndoBar
             theme={theme}
             pending={coyote.pending}
             disabled={disabled}
@@ -1781,6 +1969,16 @@ function TerminalSummaryCard({
               icon="ExternalLink"
               label="打开 PR"
               onPress={() => void openPr()}
+            />
+          ) : null}
+          {leadAgentId && onOpenAgent ? (
+            <Button
+              theme={theme}
+              variant="ghost"
+              size="sm"
+              icon="MessageSquare"
+              label="打开负责人对话"
+              onPress={() => onOpenAgent(leadAgentId)}
             />
           ) : null}
           <Button
@@ -1812,7 +2010,16 @@ export function FactoryV2FocusCard({
   const busy = feed.isRunBusy(run.id);
 
   if (run.phase === "done" || run.phase === "canceled" || run.status === "done" || run.status === "canceled") {
-    return <TerminalSummaryCard key={`${run.id}:${run.revision}`} theme={theme} run={run} readOnly={readOnly} busy={busy} />;
+    return (
+      <TerminalSummaryCard
+        key={`${run.id}:${run.revision}`}
+        theme={theme}
+        run={run}
+        readOnly={readOnly}
+        busy={busy}
+        onOpenAgent={onOpenAgent}
+      />
+    );
   }
 
   if (run.status === "interrupted" || run.status === "failed") {
@@ -1836,6 +2043,7 @@ export function FactoryV2FocusCard({
         run={run}
         readOnly={readOnly}
         busy={busy}
+        onOpenAgent={onOpenAgent}
       />
     );
   }
@@ -1848,6 +2056,7 @@ export function FactoryV2FocusCard({
         run={run}
         readOnly={readOnly}
         busy={busy}
+        onOpenAgent={onOpenAgent}
       />
     );
   }

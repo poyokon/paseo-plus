@@ -38,9 +38,11 @@ const {
 } = await import("../../shared/factory-v2");
 const {
   HUMAN_DELIVERY_LABELS,
+  HUMAN_EXECUTION_KIND_LABELS,
   HUMAN_PHASE_LABELS,
   buildAcceptanceProofBriefV2,
   buildAcceptanceSummary,
+  buildInboxBucketsV2,
   buildPhaseStepper,
   buildPlanDecisionBriefV2,
   buildTriageQueue,
@@ -51,6 +53,7 @@ const {
   legacySelectionId,
   patchFactoryV2Settings,
   pickWorkspaceRunV2,
+  primaryConversationAgentId,
   resolveSelectedRunId,
   runStatusBadgeV2,
   runTitleV2,
@@ -727,121 +730,101 @@ test("summarizeSidebarIndicatorsV2 counts running, waiting, and completed runs a
   assert.equal(mixed.accessibilityLabel, "软件工厂，正在做 1，等你处理 3，已完成 2");
 });
 
-test("buildPlanDecisionBriefV2 distills a 2800-char legacy verbose plan into a 3-second brief with pre-selected defaults", () => {
-  const verbosePlan = FactoryV2PlanSchema.parse({
-    summary:
-      "方案概要：本次任务将在软件工厂 v2 的前端工作台中引入极简决策卡片与交付证据卡片，全面隐藏默认展示的技术细节、冗余步骤清单与冗长命令列表，确保人类操作者能够在 3 秒内扫完核心方向并通过单次点击完成拍板审批，同时保留按需展开完整实施步骤、验收清单、影响区域与 Diff 日志的二级抽屉能力，彻底消除旧版多标签页与超长说明带来的认知负担，并且兼容历史已经持久化的超长方案快照数据结构与字段回退展示逻辑。",
-    steps: [
-      "第一步：扩展 shared/factory-v2.ts 中的计划与澄清问题结构，向后兼容既有持久化运行记录并补充单元测试覆盖所有边界条件与字段组合，同时确保既有序列化数据无需手动迁移即可直接反序列化并正确呈现风险等级与推荐选项。",
-      "第二步：在 server/factory-v2/tools.ts 中收紧计划提交校验规则与系统提示词，确保规划师默认保持沉默，仅在不可逆架构分叉处提出最多 2 个精简问题，并强制校验每个含选项的问题都给出明确推荐默认值以支持单次点击审批。",
-      "第三步：更新 server/factory-v2/runner.ts 中的提示词组装逻辑，要求编码和复核阶段只输出简短结论和可验证证据，避免冗长解释和琐碎 P2 吹毛求疵，并在未手动覆盖澄清答案时自动回退到规划师给出的推荐选项。",
-      "第四步：在 client/factory-v2/model.ts 中新增 buildPlanDecisionBriefV2 与 buildAcceptanceProofBriefV2 纯投影函数，把历史超长方案与长标题、长选项也稳定压缩到 3 秒可读的极简决策摘要与机器实跑证据条。",
-      "第五步：重构 client/factory-v2/focus-cards.tsx 中的阶段一决策卡与阶段三证据验收卡，默认隐藏步骤、命令、影响区域、P2 建议和检查明细，把核心操作按钮直接置于首屏视觉焦点并支持按需一键展开完整方案与验收细节。",
-      "第六步：精简 screen.tsx、panel.tsx 与 drawers.tsx，将顶部进度条压成单行横向条并将分支与工作树路径收入技术细节，同时把底部三个技术抽屉合并为单一安静折叠开关，消除多层级卡片堆叠带来的视觉干扰。",
-      "第七步：全面更新 client/factory-v2/model.test.ts 与 workbench.test.ts，覆盖 2800 字符历史冗长方案投影、默认推荐预选、折叠展开切换与证据条状态校验，运行完整 typecheck 与全部单元测试确认零回归和零仓规违例。",
-    ],
-    acceptance: [
-      "阶段一决策卡默认只展示风险标签、影响标签、单句方向摘要、预选推荐项的极简问题与主操作栏，不直接铺开步骤和命令列表，即使面对历史 2800 字符以上的超长旧方案也能保证 3 秒内扫完核心拍板信息。",
-      "当存在澄清问题时，默认自动预选 AI 推荐选项或首个选项，人类无需逐项勾选即可一键点击批准开干，自定义输入框默认完全隐藏，仅在用户明确点击自定义按钮后才展开编辑。",
-      "点击查看详细方案后可以完整展开原始摘要、全部实施步骤、验收清单、受影响区域、验证命令与完整问题原文，保证降噪隐藏细节的同时不丢失任何可追溯的技术上下文。",
-      "阶段三验收卡默认只展示可交付或阻塞结论、机器实跑与独立复核合并证据条、预览链接入口和 P0/P1 阻断项，默认隐藏 P2 建议、未验证样板说明和逐条检查命令列表。",
-      "底部变更 Diff、检查日志与事件时间线合并在单一的技术细节折叠入口中，保持主视图极度安静和低噪音，避免多个堆叠抽屉条占据主操作区高度。",
-      "全仓库运行 npm run check 全部通过，包括 TypeScript 严格检查、零注释零 useEffect 仓规测试与所有前后端集成测试，且 git diff --check 零格式告警。",
-    ],
-    commands: [
-      "npx tsc --noEmit",
-      "node --test shared/factory-v2.test.ts",
-      "node --test server/factory-v2/tools.test.ts",
-      "node --test client/factory-v2/model.test.ts",
-      "node --test client/factory-v2/workbench.test.ts",
-      "npm run check",
-    ],
-    affectedAreas: [
-      "shared/factory-v2.ts",
-      "server/factory-v2/tools.ts",
-      "server/factory-v2/runner.ts",
-      "client/factory-v2/model.ts",
-      "client/factory-v2/focus-cards.tsx",
-      "client/factory-v2/drawers.tsx",
-    ],
+test("buildPlanDecisionBriefV2 preserves complete semantics with zero destructive truncation and zero fake pre-selection", () => {
+  const fullSummary =
+    "仅修改前端展示层与状态投影逻辑，保留后端状态机与既有持久化记录兼容，避免在用户未确认前擅自提交代码或修改默认分支策略。";
+  const promptWithContext =
+    "在阶段一决策卡片中，是否默认折叠技术实施步骤与命令列表（保留一键展开完整方案）？";
+  const optA = "方案 A：默认折叠细节（展开后可查看全部步骤与命令）";
+  const optB = "方案 B：默认展开实施步骤与验收标准清单";
+  const optDeliveryA = "本地合并：直接合并回当前主分支并清理工作树";
+  const optDeliveryB = "推送建 PR：推送远端分支并创建拉取请求供团队评审";
+
+  const plan = FactoryV2PlanSchema.parse({
+    summary: fullSummary,
+    executionKind: "git-code",
+    impact: "影响前端工作台与状态模型（不改动历史持久化格式）",
+    riskLevel: "medium",
+    steps: ["更新状态模型", "重构决策卡片", "补齐单元测试"],
+    acceptance: ["不截断关键语义", "零伪默认预选"],
+    commands: ["npx tsc --noEmit", "npm test"],
+    affectedAreas: ["client/factory-v2/model.ts", "client/factory-v2/focus-cards.tsx"],
     questions: [
       {
         id: "q-detail-default",
-        prompt: "请确认：在阶段一决策卡片中是否默认折叠全部技术实施细节与验证命令（仅在用户点击展开时显示完整方案）？",
-        options: [
-          "方案 A：默认全部折叠（推荐，3 秒扫完一键拍板）",
-          "方案 B：默认展开实施步骤与验收标准清单",
-        ],
+        prompt: promptWithContext,
+        options: [optA, optB],
+        recommended: optA,
+        tradeoff: "折叠更省心，展开则一眼看到全部技术步骤",
       },
       {
         id: "q-delivery-mode",
-        prompt: "请问最终验收交付时希望优先预设哪一种代码合并与分支处理策略以便后续一键执行？",
-        options: [
-          "本地合并：直接合并回当前主分支并清理工作树",
-          "推送建 PR：推送远端分支并创建拉取请求供团队评审",
-        ],
+        prompt: "最终验收交付时希望采用哪一种合并策略？",
+        options: [optDeliveryA, optDeliveryB],
       },
     ],
   });
 
-  const serializedLength = JSON.stringify(verbosePlan).length;
-  assert.ok(serializedLength > 1400, `expected verbose plan payload, got ${serializedLength}`);
+  const initialBrief = buildPlanDecisionBriefV2(plan);
+  assert.equal(initialBrief.summary, fullSummary);
+  assert.equal(initialBrief.headline, fullSummary);
+  assert.equal(initialBrief.executionKind, "git-code");
+  assert.equal(initialBrief.executionKindLabel, "代码改动");
+  assert.equal(initialBrief.impactLabel, "影响前端工作台与状态模型（不改动历史持久化格式）");
+  assert.deepEqual(initialBrief.riskBadge, { level: "medium", label: "中风险", tone: "warning" });
+  assert.equal(initialBrief.hiddenDetailSummary, "3 步实施 · 2 条验收 · 2 条命令 · 2 处影响");
 
-  const brief = buildPlanDecisionBriefV2(verbosePlan);
-  assert.ok(brief.headline.length > 0 && brief.headline.length <= 48, `headline too long: ${brief.headline}`);
-  assert.equal(brief.riskBadge.level, "high");
-  assert.equal(brief.riskBadge.label, "高风险");
-  assert.equal(brief.riskBadge.tone, "danger");
-  assert.equal(brief.impactLabel, "影响 6 处模块");
-  assert.equal(brief.hiddenDetailSummary, "7 步实施 · 6 条验收 · 6 条命令 · 6 处影响");
+  assert.deepEqual(initialBrief.defaultAnswers, {});
+  assert.deepEqual(initialBrief.suggestedAnswers, { "q-detail-default": optA });
+  assert.deepEqual(initialBrief.unconfirmedQuestionIds, ["q-detail-default", "q-delivery-mode"]);
+  assert.equal(initialBrief.hasSuggestions, true);
 
-  assert.equal(brief.compactQuestions.length, 2);
-  for (const question of brief.compactQuestions) {
-    assert.ok(question.shortPrompt.length > 0 && question.shortPrompt.length <= 34, `shortPrompt too long: ${question.shortPrompt}`);
-    for (const option of question.options) {
-      assert.ok(option.shortLabel.length > 0 && option.shortLabel.length <= 16, `shortLabel too long: ${option.shortLabel}`);
-    }
-  }
+  assert.equal(initialBrief.compactQuestions[0].prompt, promptWithContext);
+  assert.equal(initialBrief.compactQuestions[0].shortPrompt, promptWithContext);
+  assert.equal(initialBrief.compactQuestions[0].tradeoff, "折叠更省心，展开则一眼看到全部技术步骤");
+  assert.equal(initialBrief.compactQuestions[0].status, "suggested");
+  assert.equal(initialBrief.compactQuestions[0].recommended, optA);
+  assert.equal(initialBrief.compactQuestions[0].confirmedAnswer, null);
+  assert.equal(initialBrief.compactQuestions[0].options[0].label, optA);
+  assert.equal(initialBrief.compactQuestions[0].options[0].shortLabel, optA);
+  assert.equal(initialBrief.compactQuestions[0].options[0].isRecommended, true);
+  assert.equal(initialBrief.compactQuestions[0].options[0].isConfirmed, false);
 
-  assert.equal(brief.compactQuestions[0].recommended, "方案 A：默认全部折叠（推荐，3 秒扫完一键拍板）");
-  assert.equal(brief.compactQuestions[0].options[0].shortLabel, "默认全部折叠");
-  assert.equal(brief.compactQuestions[0].options[0].isRecommended, true);
-  assert.equal(brief.compactQuestions[1].recommended, "本地合并：直接合并回当前主分支并清理工作树");
-  assert.equal(brief.compactQuestions[1].options[0].shortLabel, "本地合并");
-  assert.deepEqual(brief.defaultAnswers, {
-    "q-detail-default": "方案 A：默认全部折叠（推荐，3 秒扫完一键拍板）",
-    "q-delivery-mode": "本地合并：直接合并回当前主分支并清理工作树",
-  });
+  assert.equal(initialBrief.compactQuestions[1].status, "unconfirmed");
+  assert.equal(initialBrief.compactQuestions[1].recommended, null);
+  assert.equal(initialBrief.compactQuestions[1].confirmedAnswer, null);
+  assert.equal(initialBrief.compactQuestions[1].options[0].label, optDeliveryA);
+  assert.equal(initialBrief.compactQuestions[1].options[0].isRecommended, false);
+
+  const partiallyConfirmed = buildPlanDecisionBriefV2(plan, { "q-delivery-mode": optDeliveryB });
+  assert.deepEqual(partiallyConfirmed.defaultAnswers, { "q-delivery-mode": optDeliveryB });
+  assert.equal(partiallyConfirmed.compactQuestions[0].status, "suggested");
+  assert.equal(partiallyConfirmed.compactQuestions[1].status, "confirmed");
+  assert.equal(partiallyConfirmed.compactQuestions[1].confirmedAnswer, optDeliveryB);
+  assert.equal(partiallyConfirmed.compactQuestions[1].options[1].isConfirmed, true);
+  assert.deepEqual(partiallyConfirmed.unconfirmedQuestionIds, ["q-detail-default"]);
 });
 
-test("buildPlanDecisionBriefV2 respects explicit impact, riskLevel, and question.recommended fields", () => {
-  const concisePlan = FactoryV2PlanSchema.parse({
-    summary: "精简阶段一与阶段三交互卡片",
-    impact: "仅改工作台前端展示",
+test("buildPlanDecisionBriefV2 supports ops-local executionKind with zero questions", () => {
+  const opsPlan = FactoryV2PlanSchema.parse({
+    summary: "排查测试机 Docker 端口冲突并整理修复方案报告",
+    executionKind: "ops-local",
+    impact: "仅只读巡检与报告输出，不修改代码仓",
     riskLevel: "low",
-    steps: ["更新投影函数", "精简卡片默认视图"],
-    acceptance: ["3 秒可扫完并一键批准"],
-    commands: ["npm run check"],
-    affectedAreas: ["client/factory-v2"],
-    questions: [
-      {
-        id: "q-drawer",
-        prompt: "技术细节抽屉默认状态？",
-        options: ["默认展开", "默认收起"],
-        recommended: "默认收起",
-      },
-    ],
+    steps: ["检查容器状态", "输出诊断报告"],
+    acceptance: ["给出明确根因与操作建议"],
+    commands: [],
+    affectedAreas: [],
+    questions: [],
   });
 
-  const brief = buildPlanDecisionBriefV2(concisePlan);
-  assert.equal(brief.headline, "精简阶段一与阶段三交互卡片");
-  assert.equal(brief.impactLabel, "仅改工作台前端展示");
-  assert.deepEqual(brief.riskBadge, { level: "low", label: "低风险", tone: "success" });
-  assert.equal(brief.compactQuestions[0].recommended, "默认收起");
-  assert.equal(brief.compactQuestions[0].options[0].isRecommended, false);
-  assert.equal(brief.compactQuestions[0].options[1].isRecommended, true);
-  assert.deepEqual(brief.defaultAnswers, { "q-drawer": "默认收起" });
-  assert.equal(brief.hiddenDetailSummary, "2 步实施 · 1 条验收 · 1 条命令 · 1 处影响");
+  const brief = buildPlanDecisionBriefV2(opsPlan);
+  assert.equal(brief.executionKind, "ops-local");
+  assert.equal(brief.executionKindLabel, "运维与调研");
+  assert.equal(brief.hasSuggestions, false);
+  assert.deepEqual(brief.defaultAnswers, {});
+  assert.deepEqual(brief.unconfirmedQuestionIds, []);
+  assert.equal(brief.hiddenDetailSummary, "2 步实施 · 1 条验收");
 });
 
 test("buildAcceptanceProofBriefV2 projects concise proof strip across ready, partial, and blocked runs", () => {
@@ -877,7 +860,7 @@ test("buildAcceptanceProofBriefV2 projects concise proof strip across ready, par
   });
 
   const readyBrief = buildAcceptanceProofBriefV2(readyRun);
-  assert.ok(readyBrief.headline.length > 0 && readyBrief.headline.length <= 48);
+  assert.equal(readyBrief.headline, "完成精简决策卡与证据验收卡重构，默认隐藏技术细节并保留展开入口。");
   assert.equal(readyBrief.proofTone, "ready");
   assert.equal(readyBrief.verdictLabel, "可以验收");
   assert.equal(readyBrief.proofLine, "自动检查 2/2 项通过 · 独立把关已通过");
@@ -950,17 +933,91 @@ test("buildAcceptanceProofBriefV2 projects concise proof strip across ready, par
   assert.equal(blockedBrief.criticalBlockerCount, 1);
 });
 
-test("information scent exposes plain human Chinese phase and delivery labels", () => {
+test("information scent exposes plain human Chinese phase, execution kind, and delivery labels", () => {
   assert.deepEqual(HUMAN_PHASE_LABELS, {
     prepare: "定方向",
     build: "正在做",
     review: "来验收",
   });
+  assert.deepEqual(HUMAN_EXECUTION_KIND_LABELS, {
+    "git-code": "代码改动",
+    "ops-local": "运维与调研",
+  });
   assert.deepEqual(HUMAN_DELIVERY_LABELS, {
     "merge-local": "直接合进主分支",
     "push-pr": "发 PR 给团队看",
     "keep-branch": "先留着分支",
+    "complete-report": "完成并归档报告",
   });
+});
+
+test("buildInboxBucketsV2 and primaryConversationAgentId power A+B hybrid inbox and stable conversation jump", () => {
+  const nowMs = Date.parse(T4);
+  const failed = makeRun("ex-fail", { phase: "build", status: "failed", updatedAt: T2 });
+  const planWait = makeRun("ex-plan", {
+    phase: "prepare",
+    status: "needs_input",
+    activeAgentId: null,
+    leadAgentId: "agent-lead-1",
+    updatedAt: T3,
+  });
+  const stalledRun = makeRun("ex-stall", {
+    phase: "build",
+    status: "running",
+    activeSlot: "builder",
+    activeAgentId: "agent-build-1",
+    leadAgentId: "agent-lead-2",
+    updatedAt: T1,
+  });
+  const activeRun = makeRun("prog-1", {
+    phase: "build",
+    status: "running",
+    activeSlot: "builder",
+    updatedAt: T4,
+    branch: null,
+    executionKind: "ops-local",
+    worktreeIsolated: false,
+  });
+  const doneRun = makeRun("done-1", {
+    phase: "done",
+    status: "done",
+    activeAgentId: null,
+    leadAgentId: null,
+    slotAgentIds: { planner: "agent-planner-fallback" },
+    updatedAt: T4,
+  });
+  const legacy = makeLegacy("v1-item", { updatedAt: T2 });
+
+  const buckets = buildInboxBucketsV2(
+    [doneRun, activeRun, stalledRun, planWait, failed],
+    [legacy],
+    "",
+    nowMs,
+    180_000,
+  );
+  assert.deepEqual(
+    buckets.exceptions.map((run) => run.id),
+    ["ex-fail", "ex-plan", "ex-stall"],
+  );
+  assert.deepEqual(buckets.inProgress.map((run) => run.id), ["prog-1"]);
+  assert.deepEqual(buckets.completed.map((run) => run.id), ["done-1"]);
+  assert.deepEqual(buckets.legacy.map((run) => run.id), ["v1-item"]);
+  assert.equal(buckets.groups[0].title, "需要你处理");
+  assert.equal(buckets.groups[1].title, "后台推进中");
+  assert.equal(buckets.groups[2].defaultCollapsed, true);
+  assert.equal(buckets.legacyGroup.defaultCollapsed, true);
+
+  assert.equal(resolveSelectedRunId(null, [doneRun, activeRun, stalledRun, planWait, failed], buckets), "ex-fail");
+  assert.equal(resolveSelectedRunId("prog-1", [doneRun, activeRun, stalledRun, planWait, failed], buckets), "prog-1");
+
+  const opsFilter = buildInboxBucketsV2([activeRun, failed], [], "运维与调研", nowMs);
+  assert.deepEqual(opsFilter.inProgress.map((run) => run.id), ["prog-1"]);
+  assert.deepEqual(opsFilter.exceptions, []);
+
+  assert.equal(primaryConversationAgentId(stalledRun), "agent-build-1");
+  assert.equal(primaryConversationAgentId(planWait), "agent-lead-1");
+  assert.equal(primaryConversationAgentId(doneRun), "agent-planner-fallback");
+  assert.equal(primaryConversationAgentId(null), null);
 });
 
 test("liveness helpers translate latest activity and detect stalled runs cleanly", () => {
@@ -1104,6 +1161,151 @@ test("createFactoryV2Store applies optimistic UI, rolls back on RPC failure, and
   await store.actions.controlRun({ runId: "run-opt", expectedRevision: 4, action: "pause" });
   assert.equal(store.read().runs[0]?.status, "interrupted");
   assert.equal(store.read().runs[0]?.revision, 5);
+
+  unsub();
+});
+
+test("createFactoryV2Store supports workspace-attached startRun, optimistic planNote/constraints, complete-report, and blocked accept guard", async () => {
+  type WatchCallback = (snapshot: FactoryV2Snapshot) => void;
+  let watchCallback: WatchCallback | null = null;
+  const rpcCalls: { name: string; input: unknown }[] = [];
+
+  const opsRun = makeRun("ops-1", {
+    executionKind: "ops-local",
+    worktreeIsolated: false,
+    branch: null,
+    baseSha: null,
+    phase: "prepare",
+    status: "needs_input",
+    leadAgentId: "lead-ops-1",
+    revision: 1,
+    plan: FactoryV2PlanSchema.parse({
+      summary: "检查并整理环境诊断报告",
+      executionKind: "ops-local",
+      steps: ["巡检状态"],
+      acceptance: ["输出报告"],
+      questions: [{ id: "q1", prompt: "排查范围？", options: ["仅本机", "含测试机"] }],
+    }),
+  });
+  const blockedCodeRun = makeRun("code-blocked", {
+    executionKind: "git-code",
+    worktreeIsolated: true,
+    phase: "review",
+    status: "ready",
+    revision: 3,
+    review: {
+      verdict: "rework",
+      summary: "仍有阻塞",
+      blockers: ["P0 内存泄漏"],
+      advisories: [],
+      unverified: [],
+      commitSha: "abc1234",
+      at: T3,
+    },
+  });
+
+  const mockClient: FactoryV2StoreClient = {
+    async rpc(contract, input) {
+      rpcCalls.push({ name: contract.name, input });
+      if (contract.name === "factory-v2.start-run") {
+        return { run: opsRun } as never;
+      }
+      if (contract.name === "factory-v2.approve-plan") {
+        return {
+          run: makeRun("ops-1", {
+            ...opsRun,
+            phase: "build",
+            status: "running",
+            revision: 2,
+            planNote: "不重启线上容器",
+            confirmedConstraints: ["排查范围？：仅本机", "不重启线上容器"],
+          }),
+        } as never;
+      }
+      if (contract.name === "factory-v2.accept-run") {
+        const payload = input as { runId: string; mode: string; allowBlockedAccept?: boolean };
+        if (payload.runId === "code-blocked" && !payload.allowBlockedAccept) {
+          throw new Error("存在未解阻塞，需显式确认强制交付");
+        }
+        return {
+          run: makeRun(payload.runId, {
+            ...(payload.runId === "ops-1" ? opsRun : blockedCodeRun),
+            phase: "done",
+            status: "done",
+            revision: 4,
+            delivery: {
+              mode: payload.mode as FactoryRunV2["delivery"] extends { mode: infer M } | null ? M : never,
+              targetBranch: null,
+              prUrl: null,
+              commitSha: null,
+              worktreeCleaned: false,
+              summary: "已归档",
+              at: T4,
+            },
+          }),
+        } as never;
+      }
+      return { run: opsRun } as never;
+    },
+    subscribe(_contract, _input, onEvent) {
+      watchCallback = onEvent as unknown as WatchCallback;
+      const handle: PluginSubscriptionHandle = Object.assign(() => {}, {
+        ready: Promise.resolve(),
+        async release() {},
+      });
+      return handle;
+    },
+  };
+
+  const store = createFactoryV2Store(mockClient);
+  const unsub = store.subscribe(() => {});
+  (watchCallback as unknown as WatchCallback)(makeSnapshot([blockedCodeRun], { updatedAt: T2 }));
+
+  const started = await store.actions.startRun({
+    workspaceId: "ws-local",
+    requirement: "排查测试环境端口占用",
+    executionKindHint: "ops-local",
+  });
+  assert.equal(started.id, "ops-1");
+  assert.equal(started.executionKind, "ops-local");
+
+  const approvePromise = store.actions.approvePlan({
+    runId: "ops-1",
+    expectedRevision: 1,
+    answers: { q1: "仅本机" },
+    note: "不重启线上容器",
+  });
+  const optimisticOps = store.read().runs.find((item) => item.id === "ops-1");
+  assert.equal(optimisticOps?.planNote, "不重启线上容器");
+  assert.deepEqual(optimisticOps?.confirmedConstraints, ["排查范围？：仅本机", "不重启线上容器"]);
+  await approvePromise;
+
+  const opsAccept = await store.actions.acceptRun({
+    runId: "ops-1",
+    expectedRevision: 2,
+    mode: "complete-report",
+  });
+  assert.equal(opsAccept.delivery?.mode, "complete-report");
+  assert.equal(opsAccept.delivery?.worktreeCleaned, false);
+
+  await assert.rejects(
+    store.actions.acceptRun({
+      runId: "code-blocked",
+      expectedRevision: 3,
+      mode: "merge-local",
+    }),
+    /存在未解阻塞/,
+  );
+  assert.equal(store.read().runs.find((item) => item.id === "code-blocked")?.phase, "review");
+
+  const forced = await store.actions.acceptRun({
+    runId: "code-blocked",
+    expectedRevision: 3,
+    mode: "merge-local",
+    allowBlockedAccept: true,
+  });
+  assert.equal(forced.phase, "done");
+  assert.ok(rpcCalls.some((call) => call.name === "factory-v2.start-run"));
 
   unsub();
 });

@@ -28,6 +28,7 @@ import {
   FACTORY_V2_PANEL_ID,
   FACTORY_V2_SCREEN_ID,
   FACTORY_V2_SETTINGS_ID,
+  factoryV2StartRunRpc,
 } from "./shared/factory-v2";
 import {
   FINGERPRINT_PANEL_ID,
@@ -152,8 +153,22 @@ export default function contribute(client: PluginClientContext) {
     onSelect: ({ openScreen }) => openScreen({ screenId: FACTORY_V2_SCREEN_ID }),
   });
   const removeFactorySlashCommand = client.addSlashCommand({
-    name: "factory", description: "打开当前 Workspace 软件工厂看板", argumentHint: "", context: "workspace",
-    onSubmit: ({ workspaceLayout }) => openFactoryV2Panel(workspaceLayout),
+    name: "factory",
+    description: "在当前工作区启动软件工厂负责人调查并打开并排成果单",
+    argumentHint: "[需求描述，留空则打开并排成果单]",
+    context: "workspace",
+    async onSubmit({ workspace, workspaceLayout, rpc, args }) {
+      const requirement = args.trim();
+      if (!requirement) {
+        openFactoryV2Panel(workspaceLayout);
+        return;
+      }
+      const { run } = await rpc(factoryV2StartRunRpc, {
+        workspaceId: workspace.id,
+        requirement,
+      });
+      openFactoryV2Panel(workspaceLayout, run.id);
+    },
   });
   const removeFactoryHeaderButtons = registerFactoryHeaderButtons(client);
   const stopFactoryStore = connectFactoryV2Store(client);

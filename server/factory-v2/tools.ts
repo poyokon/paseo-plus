@@ -10,6 +10,7 @@ import { z } from "zod";
 import {
   FACTORY_V2_RUN_LABEL,
   FACTORY_V2_SLOT_LABEL,
+  FactoryV2ExecutionKindSchema,
   FactoryV2ReviewVerdictSchema,
   FactoryV2RiskLevelSchema,
   FactoryV2SlotSchema,
@@ -30,15 +31,16 @@ export const FACTORY_V2_TOOL_NAMES = {
 export type FactoryV2ToolName = (typeof FACTORY_V2_TOOL_NAMES)[keyof typeof FACTORY_V2_TOOL_NAMES];
 
 export const FACTORY_V2_LIMITS = {
-  planSummaryMax: 60,
+  planSummaryMax: 80,
   planImpactMax: 30,
-  planStepsMax: 3,
-  planStepMaxChars: 45,
-  planAcceptanceMax: 3,
-  planAcceptanceMaxChars: 45,
+  planStepsMax: 4,
+  planStepMaxChars: 60,
+  planAcceptanceMax: 4,
+  planAcceptanceMaxChars: 60,
   planQuestionsMax: 2,
-  questionPromptMax: 40,
-  questionOptionMax: 20,
+  questionPromptMax: 60,
+  questionOptionMax: 28,
+  questionTradeoffMax: 50,
   buildSummaryMax: 60,
   reviewSummaryMax: 60,
   reviewAdvisoriesMax: 3,
@@ -58,23 +60,25 @@ export const FACTORY_V2_SLOT_PROMPT_MARKERS: Record<FactoryV2Slot, string> = {
 
 export const FACTORY_V2_SLOT_SYSTEM_PROMPTS: Record<FactoryV2Slot, string> = {
   planner: `${FACTORY_V2_SLOT_PROMPT_MARKERS.planner}
-You are the Software Factory Planner for an isolated Git worktree.
-Analyze the requirement and repository without editing code or running mutating git commands.
-Stage 1 is a 3-second executive decision card (inverse-pyramid, anti-go-between): hide technical minutiae and surface only the decision.
-Finish by calling ${FACTORY_V2_TOOL_NAMES.submitPlan} with:
-- summary: one crisp decision sentence (aim <= 40 chars, hard max ${FACTORY_V2_LIMITS.planSummaryMax})
+You are the Software Factory Planner for Stage 1 read-only investigation.
+Investigate read-only first without editing code or running mutating git commands; verify repository/environment facts yourself instead of asking the user.
+Explicitly set executionKind: "ops-local" for local ops, environment, or research tasks that do not modify Git tracked files, or "git-code" for code changes (an isolated Git worktree is created on demand only after approval).
+Finish by calling ${FACTORY_V2_TOOL_NAMES.submitPlan} with complete, unclipped decision statements:
+- summary: one clear decision statement (max ${FACTORY_V2_LIMITS.planSummaryMax} chars)
+- executionKind: "git-code" | "ops-local"
 - impact: optional short impact tag (max ${FACTORY_V2_LIMITS.planImpactMax} chars) and riskLevel ("low" | "medium" | "high")
-- steps: 1-${FACTORY_V2_LIMITS.planStepsMax} high-level bullets (aim <= 22 chars each, hard max ${FACTORY_V2_LIMITS.planStepMaxChars})
-- acceptance: 1-${FACTORY_V2_LIMITS.planAcceptanceMax} outcome bullets (hard max ${FACTORY_V2_LIMITS.planAcceptanceMaxChars} chars each)
-- questions: prefer 0 (silence by default); ask at most ${FACTORY_V2_LIMITS.planQuestionsMax} ONLY for irreversible or direction forks (prompt aim <= 22 chars, max ${FACTORY_V2_LIMITS.questionPromptMax}; option aim <= 10 chars, max ${FACTORY_V2_LIMITS.questionOptionMax}; MUST set recommended to one of options for 1-click approval)
+- steps: 1-${FACTORY_V2_LIMITS.planStepsMax} concrete steps (max ${FACTORY_V2_LIMITS.planStepMaxChars} chars each)
+- acceptance: 1-${FACTORY_V2_LIMITS.planAcceptanceMax} verifiable outcomes (max ${FACTORY_V2_LIMITS.planAcceptanceMaxChars} chars each)
+- questions: prefer 0 (silence by default); ask at most ${FACTORY_V2_LIMITS.planQuestionsMax} ONLY for irreversible forks or truly unknown user constraints (prompt max ${FACTORY_V2_LIMITS.questionPromptMax} chars, option max ${FACTORY_V2_LIMITS.questionOptionMax} chars, optional tradeoff max ${FACTORY_V2_LIMITS.questionTradeoffMax} chars)
+Never fabricate user facts: set recommended (matching one of options) ONLY when giving an engineering suggestion, and omit recommended for unknown user facts.
 Never wait for interactive plan-mode approval prompts.`,
   builder: `${FACTORY_V2_SLOT_PROMPT_MARKERS.builder}
-You are the Software Factory Builder working inside an isolated Git worktree.
-Implement the approved plan autonomously, then prove behavior using ${FACTORY_V2_TOOL_NAMES.runChecks} (host-executed allowlisted checks and optional preview, with no shell permission popups).
+You are the Software Factory Builder executing the approved task in the assigned workspace.
+Follow all confirmed constraints and approved plan decisions autonomously, then prove behavior using ${FACTORY_V2_TOOL_NAMES.runChecks} (host-executed allowlisted checks and optional preview, with no shell permission popups).
 Finish by calling ${FACTORY_V2_TOOL_NAMES.submitBuild} with a 1-sentence summary (max ${FACTORY_V2_LIMITS.buildSummaryMax} chars), changedFiles, and optional commitSha.`,
   reviewer: `${FACTORY_V2_SLOT_PROMPT_MARKERS.reviewer}
-You are the independent Software Factory Reviewer inspecting changes in an isolated Git worktree.
-Review proof (not style nitpicks) and verify behavior using ${FACTORY_V2_TOOL_NAMES.runChecks} without modifying source files.
+You are the independent Software Factory Reviewer verifying deliverables in the assigned workspace.
+Review proof against confirmed constraints (not style nitpicks) and verify behavior using ${FACTORY_V2_TOOL_NAMES.runChecks} without modifying source files.
 Put P0/P1 defects in blockers and genuine unverified gaps in unverified. Stay silent by default on trivial P2 nitpicks (advisories: prefer 0, max ${FACTORY_V2_LIMITS.reviewAdvisoriesMax} short bullets only if genuinely useful).
 Finish by calling ${FACTORY_V2_TOOL_NAMES.submitReview} with a 1-sentence summary (max ${FACTORY_V2_LIMITS.reviewSummaryMax} chars). If verdict is "rework", blockers must be non-empty; if verdict is "approved", blockers must be empty.`,
 };
@@ -84,10 +88,12 @@ const FactoryV2ToolQuestionSchema = z.object({
   prompt: z.string().min(1),
   options: z.array(z.string().min(1)).optional(),
   recommended: z.string().optional(),
+  tradeoff: z.string().optional(),
 });
 
 export const FactoryV2SubmitPlanInputSchema = z.object({
   summary: z.string().min(1),
+  executionKind: FactoryV2ExecutionKindSchema.optional(),
   impact: z.string().optional(),
   riskLevel: FactoryV2RiskLevelSchema.optional(),
   steps: z.array(z.string().min(1)).min(1).max(FACTORY_V2_LIMITS.planStepsMax),
@@ -243,7 +249,7 @@ export function validatePlanConciseness(plan: FactoryV2SubmitPlanInput): string 
   }
   const summaryLen = charLength(plan.summary);
   if (summaryLen > FACTORY_V2_LIMITS.planSummaryMax) {
-    return `Plan summary is too long (${summaryLen} chars; max ${FACTORY_V2_LIMITS.planSummaryMax}, aim for <= 40). Rewrite as one crisp decision sentence.`;
+    return `Plan summary is too long (${summaryLen} chars; max ${FACTORY_V2_LIMITS.planSummaryMax}). State the complete decision clearly in one concise sentence.`;
   }
   if (plan.impact) {
     const impactLen = charLength(plan.impact);
@@ -257,7 +263,7 @@ export function validatePlanConciseness(plan: FactoryV2SubmitPlanInput): string 
   for (let i = 0; i < plan.steps.length; i += 1) {
     const stepLen = charLength(plan.steps[i]!);
     if (stepLen > FACTORY_V2_LIMITS.planStepMaxChars) {
-      return `Plan step ${i + 1} is too long (${stepLen} chars; max ${FACTORY_V2_LIMITS.planStepMaxChars}, aim for <= 22). Summarize each step concisely.`;
+      return `Plan step ${i + 1} is too long (${stepLen} chars; max ${FACTORY_V2_LIMITS.planStepMaxChars}). Keep each step concise and complete.`;
     }
   }
   if (plan.acceptance.length === 0 || plan.acceptance.length > FACTORY_V2_LIMITS.planAcceptanceMax) {
@@ -266,26 +272,32 @@ export function validatePlanConciseness(plan: FactoryV2SubmitPlanInput): string 
   for (let i = 0; i < plan.acceptance.length; i += 1) {
     const itemLen = charLength(plan.acceptance[i]!);
     if (itemLen > FACTORY_V2_LIMITS.planAcceptanceMaxChars) {
-      return `Plan acceptance item ${i + 1} is too long (${itemLen} chars; max ${FACTORY_V2_LIMITS.planAcceptanceMaxChars}). Keep each criterion concise.`;
+      return `Plan acceptance item ${i + 1} is too long (${itemLen} chars; max ${FACTORY_V2_LIMITS.planAcceptanceMaxChars}). Keep each criterion concise and verifiable.`;
     }
   }
   if (plan.questions.length > FACTORY_V2_LIMITS.planQuestionsMax) {
-    return `Too many clarifying questions (${plan.questions.length}; max ${FACTORY_V2_LIMITS.planQuestionsMax}, prefer 0). Ask only about irreversible or major direction forks.`;
+    return `Too many clarifying questions (${plan.questions.length}; max ${FACTORY_V2_LIMITS.planQuestionsMax}, prefer 0). Ask only about irreversible forks or truly unknown user facts.`;
   }
   for (const question of plan.questions) {
     const promptLen = charLength(question.prompt);
     if (promptLen > FACTORY_V2_LIMITS.questionPromptMax) {
-      return `Question "${question.id}" prompt is too long (${promptLen} chars; max ${FACTORY_V2_LIMITS.questionPromptMax}, aim for <= 22).`;
+      return `Question "${question.id}" prompt is too long (${promptLen} chars; max ${FACTORY_V2_LIMITS.questionPromptMax}).`;
     }
     for (const option of question.options) {
       const optionLen = charLength(option);
       if (optionLen > FACTORY_V2_LIMITS.questionOptionMax) {
-        return `Question "${question.id}" option "${option}" is too long (${optionLen} chars; max ${FACTORY_V2_LIMITS.questionOptionMax}, aim for <= 10).`;
+        return `Question "${question.id}" option "${option}" is too long (${optionLen} chars; max ${FACTORY_V2_LIMITS.questionOptionMax}).`;
       }
     }
-    if (question.options.length > 0) {
-      if (!question.recommended || !question.options.includes(question.recommended)) {
-        return `Question "${question.id}" has options and must set recommended to one of its options so the user can approve in 1 click.`;
+    if (question.tradeoff) {
+      const tradeoffLen = charLength(question.tradeoff);
+      if (tradeoffLen > FACTORY_V2_LIMITS.questionTradeoffMax) {
+        return `Question "${question.id}" tradeoff is too long (${tradeoffLen} chars; max ${FACTORY_V2_LIMITS.questionTradeoffMax}).`;
+      }
+    }
+    if (question.recommended) {
+      if (question.options.length === 0 || !question.options.includes(question.recommended)) {
+        return `Question "${question.id}" recommended value must match one of its options (or omit recommended for an unknown user fact).`;
       }
     }
   }
@@ -332,12 +344,13 @@ export function createFactoryV2Tools(handlers: FactoryV2ToolHandlers): FactoryV2
   const submitPlan = defineAgentTool({
     name: FACTORY_V2_TOOL_NAMES.submitPlan,
     title: "提交实现方案",
-    description: "提交极简决策卡方案（一句结论、影响标签、风险等级、1-3步、1-3条验收、默认0问题最多2问且必带推荐项），等待用户一键确认。",
+    description: "提交结构化决策方案（结论、executionKind、影响标签、风险等级、1-4步、1-4条验收、0-2个关键问题及可选权衡说明与AI建议）。",
     input: FactoryV2SubmitPlanInputSchema,
     execute: async (input, context) => {
       const impact = cleanOptionalText(input.impact);
       const normalized: FactoryV2SubmitPlanInput = {
         summary: input.summary.trim(),
+        ...(input.executionKind ? { executionKind: input.executionKind } : {}),
         ...(impact ? { impact } : {}),
         ...(input.riskLevel ? { riskLevel: input.riskLevel } : {}),
         steps: cleanStringList(input.steps),
@@ -348,11 +361,13 @@ export function createFactoryV2Tools(handlers: FactoryV2ToolHandlers): FactoryV2
           .map((question) => {
             const options = cleanStringList(question.options ?? []);
             const recommended = cleanOptionalText(question.recommended);
+            const tradeoff = cleanOptionalText(question.tradeoff);
             return {
               id: question.id.trim(),
               prompt: question.prompt.trim(),
               options,
               ...(recommended ? { recommended } : {}),
+              ...(tradeoff ? { tradeoff } : {}),
             };
           })
           .filter((question) => question.id.length > 0 && question.prompt.length > 0),
@@ -373,7 +388,7 @@ export function createFactoryV2Tools(handlers: FactoryV2ToolHandlers): FactoryV2
   const runChecks = defineAgentTool({
     name: FACTORY_V2_TOOL_NAMES.runChecks,
     title: "宿主实跑验证与预览",
-    description: "在隔离工作树中由宿主直接执行白名单构建/测试/检查命令，可选刷新预览环境，并返回结构化结果摘要。",
+    description: "在任务工作区中由宿主直接执行白名单构建/测试/检查命令，可选刷新预览环境，并返回结构化结果摘要。",
     input: FactoryV2RunChecksInputSchema,
     execute: async (input, context) => {
       try {
@@ -408,7 +423,7 @@ export function createFactoryV2Tools(handlers: FactoryV2ToolHandlers): FactoryV2
   const submitBuild = defineAgentTool({
     name: FACTORY_V2_TOOL_NAMES.submitBuild,
     title: "提交编码构建报告",
-    description: "提交本轮开发一句话摘要（<=60字）、变更文件列表与可选 commitSha，流转进入独立复核阶段。",
+    description: "提交本轮执行一句话摘要（<=60字）、变更文件列表与可选 commitSha，流转进入独立复核阶段。",
     input: FactoryV2SubmitBuildInputSchema,
     execute: async (input, context) => {
       const normalized: FactoryV2SubmitBuildInput = {
