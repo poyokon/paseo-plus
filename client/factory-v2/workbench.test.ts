@@ -430,6 +430,8 @@ type MockEnvOptions = {
   settings?: Partial<FactoryV2Settings>;
   projects?: MockProject[];
   diff?: FactoryV2Diff;
+  diffError?: string | null;
+  clockNowMs?: number;
 };
 
 function createWorkbenchHarness(options: MockEnvOptions = {}) {
@@ -489,6 +491,9 @@ function createWorkbenchHarness(options: MockEnvOptions = {}) {
     starting: false,
     busyRunIds: new Set<string>(),
   };
+
+  let diffErrorMessage: string | null = options.diffError ?? null;
+  let currentClockMs = options.clockNowMs ?? Date.parse("2026-12-16T15:01:00.000Z");
 
   const diffResponse: FactoryV2Diff = options.diff ?? {
     branch: "factory/run-1",
@@ -591,6 +596,7 @@ function createWorkbenchHarness(options: MockEnvOptions = {}) {
     },
     async getDiff(input: unknown) {
       calls.getDiff.push(input);
+      if (diffErrorMessage) throw new Error(diffErrorMessage);
       return diffResponse;
     },
     async refresh() {
@@ -684,7 +690,7 @@ function createWorkbenchHarness(options: MockEnvOptions = {}) {
     useFactoryV2Feed: () => feed,
     useWorkspaceFactoryV2Run: (workspaceId: string) =>
       modelV2.pickWorkspaceRunV2(feedState.runs, workspaceId),
-    useFactoryV2Clock: () => Date.parse("2026-12-16T15:01:00.000Z"),
+    useFactoryV2Clock: () => currentClockMs,
   };
 
   const baseModules: Record<string, unknown> = {
@@ -744,6 +750,17 @@ function createWorkbenchHarness(options: MockEnvOptions = {}) {
       currentSettings = sharedV2.FactoryV2SettingsSchema.parse({ ...currentSettings, ...next });
       feedState.settings = currentSettings;
     },
+    setDiffError(message: string | null) {
+      diffErrorMessage = message;
+    },
+    setClockNowMs(nowMs: number) {
+      currentClockMs = nowMs;
+    },
+    cleanupRefs(tree: unknown) {
+      for (const vnode of findAll(tree, (node) => typeof node.props.ref === "function")) {
+        (vnode.props.ref as (el: unknown) => void)(null);
+      }
+    },
     screenMod,
     startModalMod,
     focusCardsMod,
@@ -797,7 +814,9 @@ test("Start modal enforces Project-only picker, Git guard, disappearance invalid
 
   let tree = renderModal();
   const initialText = collectText(tree);
-  assert.ok(initialText.includes("自动为所选项目创建独立的 Git Worktree"));
+  assert.ok(initialText.includes("独立分支"));
+  assert.ok(initialText.includes("选择项目"));
+  assert.ok(initialText.includes("想做什么"));
   assert.ok(initialText.includes("paseo-plus"));
   assert.ok(initialText.includes("notes-folder"));
 
@@ -805,7 +824,7 @@ test("Start modal enforces Project-only picker, Git guard, disappearance invalid
   (nonGitRow.props.onPress as () => void)();
   tree = renderModal();
   assert.ok(collectText(tree).includes("不是 Git 仓库"));
-  const submitBlocked = findPressableByText(tree, "创建隔离 Worktree 并启动");
+  const submitBlocked = findPressableByText(tree, "开始规划");
   assert.equal(submitBlocked.props.disabled, true);
 
   const gitRow = findPressableByText(tree, "paseo-plus");
@@ -822,7 +841,7 @@ test("Start modal enforces Project-only picker, Git guard, disappearance invalid
     },
   ]);
   tree = renderModal();
-  assert.ok(collectText(tree).includes("之前选中的项目已不在当前主机列表中"));
+  assert.ok(collectText(tree).includes("之前选中的项目已不在列表中"));
 
   const otherRow = findPressableByText(tree, "other-repo");
   (otherRow.props.onPress as () => void)();
@@ -836,7 +855,7 @@ test("Start modal enforces Project-only picker, Git guard, disappearance invalid
   (branchInput.props.onChangeText as (v: string) => void)("main");
   tree = renderModal();
 
-  const submitBtn = findPressableByText(tree, "创建隔离 Worktree 并启动");
+  const submitBtn = findPressableByText(tree, "开始规划");
   assert.equal(Boolean(submitBtn.props.disabled), false);
   await (submitBtn.props.onPress as () => Promise<void>)();
 
@@ -851,7 +870,7 @@ test("Start modal enforces Project-only picker, Git guard, disappearance invalid
   assert.equal(modalOpen, false);
 });
 
-test("Stage 1 Decision Card hides details by default, pre-selects AI recommendation for 1-click approve, and supports expanding details and revision", async () => {
+test("Stage 1 Decision Card uses calm neutral palette, Coyote Time undo + Hitstop, and Progressive Disclosure", async () => {
   const stage1Run = makeRun("run-plan", {
     revision: 5,
     phase: "prepare",
@@ -869,10 +888,10 @@ test("Stage 1 Decision Card hides details by default, pre-selects AI recommendat
     props: { theme: baseTheme, run: stage1Run },
   });
   const stepperText = collectText(stepperTree);
-  assert.ok(stepperText.includes("1. 立项规划"));
-  assert.ok(stepperText.includes("2. 开发自证"));
-  assert.ok(stepperText.includes("3. 验收交付"));
-  assert.ok(stepperText.includes("等待你确认方案"));
+  assert.ok(stepperText.includes("定方向"));
+  assert.ok(stepperText.includes("正在做"));
+  assert.ok(stepperText.includes("来验收"));
+  assert.ok(stepperText.includes("等你拍板"));
 
   const renderCard = () =>
     h.renderer.render({
@@ -883,18 +902,50 @@ test("Stage 1 Decision Card hides details by default, pre-selects AI recommendat
 
   let tree = renderCard();
   const cardText = collectText(tree);
-  assert.ok(cardText.includes("待你拍板"));
+  assert.ok(cardText.includes("等你拍板"));
   assert.ok(cardText.includes("低风险"));
   assert.ok(cardText.includes("影响 2 个核心模块"));
   assert.ok(cardText.includes("实现三阶段软件工厂工作台"));
   assert.ok(cardText.includes("默认开启 · 推荐"));
-  assert.ok(cardText.includes("查看详细方案"));
+  assert.ok(cardText.includes("展开细节"));
   assert.ok(!cardText.includes("补充共享契约"));
   assert.ok(!cardText.includes("npm run check"));
   assert.equal(findAll(tree, (vnode) => vnode.type === "TextInput").length, 0);
 
-  const approveBtn = findPressableByText(tree, "批准开干");
-  await (approveBtn.props.onPress as () => Promise<void>)();
+  const coloredLeftStripeViews = findAll(tree, (vnode) => {
+    const style = vnode.props.style as Record<string, unknown> | undefined;
+    if (!style || typeof style !== "object") return false;
+    const flat = Array.isArray(style) ? Object.assign({}, ...style.filter(Boolean)) : style;
+    return flat.borderLeftWidth === 3 && flat.borderLeftColor === baseTheme.colors.statusWarning;
+  });
+  assert.equal(coloredLeftStripeViews.length, 0, "Normal Stage 1 card must not render loud warning left stripe");
+
+  const discardBtn = findPressableByText(tree, "不要这个改动");
+  const discardStyleFn = discardBtn.props.style as ((arg: { pressed: boolean }) => Record<string, unknown>) | undefined;
+  const discardRestingStyle = typeof discardStyleFn === "function" ? discardStyleFn({ pressed: false }) : {};
+  assert.equal(discardRestingStyle.backgroundColor, "transparent", "Resting discard button must stay quiet ghost");
+
+  const firstRootRef = findAll(tree, (vnode) => typeof vnode.props.ref === "function")[0]?.props.ref;
+  assert.equal(typeof firstRootRef, "function");
+
+  (findPressableByText(tree, "按推荐开始").props.onPress as () => void)();
+  tree = renderCard();
+  const secondRootRef = findAll(tree, (vnode) => typeof vnode.props.ref === "function")[0]?.props.ref;
+  assert.equal(secondRootRef, firstRootRef, "Coyote Time bindRootRef must remain referentially stable across re-renders");
+  assert.equal(h.calls.approvePlan.length, 0, "Coyote Time grace window must delay RPC execution");
+  assert.ok(collectText(tree).includes("3 秒内可撤销"));
+
+  (findPressableByText(tree, "撤销").props.onPress as () => void)();
+  tree = renderCard();
+  assert.equal(h.calls.approvePlan.length, 0, "Clicking undo must cancel RPC execution");
+  assert.ok(collectText(tree).includes("✓ 已撤销"));
+
+  (findPressableByText(tree, "按推荐开始").props.onPress as () => void)();
+  tree = renderCard();
+  (findPressableByText(tree, "立即执行").props.onPress as () => void)();
+  await Promise.resolve();
+  await Promise.resolve();
+  tree = renderCard();
   assert.equal(h.calls.approvePlan.length, 1);
   assert.deepEqual(h.calls.approvePlan[0], {
     runId: "run-plan",
@@ -902,21 +953,22 @@ test("Stage 1 Decision Card hides details by default, pre-selects AI recommendat
     answers: { "q-scope": "默认开启" },
     note: undefined,
   });
+  assert.ok(collectText(tree).includes("✓ 已开始"));
 
-  (findPressableByText(tree, "查看详细方案").props.onPress as () => void)();
+  (findPressableByText(tree, "展开细节").props.onPress as () => void)();
   tree = renderCard();
   const expandedText = collectText(tree);
   assert.ok(expandedText.includes("补充共享契约"));
   assert.ok(expandedText.includes("npm run check"));
 
-  const openReviseBtn = findPressableByText(tree, "改方向");
+  const openReviseBtn = findPressableByText(tree, "换个方向");
   (openReviseBtn.props.onPress as () => void)();
   tree = renderCard();
 
   const sendReviseDisabled = findPressableByText(tree, "发送重规划");
   assert.equal(sendReviseDisabled.props.disabled, true);
 
-  const feedbackInput = findInputByLabel(tree, "方案修改意见");
+  const feedbackInput = findInputByLabel(tree, "方向调整意见");
   (feedbackInput.props.onChangeText as (v: string) => void)("请增加窄屏返回按钮回归测试");
   tree = renderCard();
 
@@ -929,9 +981,11 @@ test("Stage 1 Decision Card hides details by default, pre-selects AI recommendat
     expectedRevision: 5,
     feedback: "请增加窄屏返回按钮回归测试",
   });
+
+  h.cleanupRefs(tree);
 });
 
-test("Stage 2 live updates preserve the user's selected run in Dual-Pane Workbench", async () => {
+test("Stage 2 live updates preserve selection and surface Liveness stall escape strip when stalled", async () => {
   const stage2Run = makeRun("run-build", {
     title: "正在编码任务",
     phase: "build",
@@ -940,6 +994,7 @@ test("Stage 2 live updates preserve the user's selected run in Dual-Pane Workben
     activeAgentId: "agent-builder-1",
     reworkRound: 1,
     maxRework: 2,
+    updatedAt: "2026-12-16T15:00:00.000Z",
     checkRuns: [makeCheckRun({ id: "chk-live", command: "npm run typecheck", exitCode: 0 })],
   });
   const otherRun = makeRun("run-other", {
@@ -947,10 +1002,13 @@ test("Stage 2 live updates preserve the user's selected run in Dual-Pane Workben
     phase: "build",
     status: "running",
     activeSlot: "reviewer",
-    updatedAt: "2026-12-16T15:02:00.000Z",
+    updatedAt: "2026-12-16T15:00:30.000Z",
   });
 
-  const h = createWorkbenchHarness({ runs: [otherRun, stage2Run] });
+  const h = createWorkbenchHarness({
+    runs: [otherRun, stage2Run],
+    clockNowMs: Date.parse("2026-12-16T15:01:00.000Z"),
+  });
   const { FactoryV2OverviewScreen, isDualPaneWorkbench } = h.screenMod as {
     FactoryV2OverviewScreen: (props: Record<string, unknown>) => unknown;
     isDualPaneWorkbench: (compact: boolean, width: number) => boolean;
@@ -978,9 +1036,10 @@ test("Stage 2 live updates preserve the user's selected run in Dual-Pane Workben
   (buildRow.props.onPress as () => void)();
   tree = renderScreen();
   let text = collectText(tree);
-  assert.ok(text.includes("编码中"));
-  assert.ok(text.includes("返工 1/2"));
+  assert.ok(text.includes("正在写改动"));
+  assert.ok(text.replace(/\s+/g, "").includes("第1/2轮修改"));
   assert.ok(text.includes("npm run typecheck"));
+  assert.ok(!text.includes("等待较久"));
 
   h.feedState.runs = [
     makeRun("run-other", {
@@ -999,21 +1058,29 @@ test("Stage 2 live updates preserve the user's selected run in Dual-Pane Workben
       reworkRound: 1,
       maxRework: 2,
       revision: 6,
-      updatedAt: "2026-12-16T15:04:00.000Z",
+      updatedAt: "2026-12-16T15:00:00.000Z",
     }),
   ];
+  h.setClockNowMs(Date.parse("2026-12-16T15:05:00.000Z"));
   tree = renderScreen();
   text = collectText(tree);
-  assert.ok(text.includes("1 待确认"));
-  assert.ok(text.includes("独立复核中"));
-  assert.ok(text.includes("返工 1/2"));
+  assert.ok(text.replace(/\s+/g, "").includes("1待处理"));
+  assert.ok(text.includes("正在做复核"));
+  assert.ok(text.replace(/\s+/g, "").includes("第1/2轮修改"));
+  assert.ok(text.includes("等待较久"));
+  assert.ok(text.includes("重试这一步"));
 
   const openAgentBtn = findPressableByText(tree, "查看会话");
   (openAgentBtn.props.onPress as () => void)();
   assert.deepEqual(h.calls.openAgent, [{ agentId: "agent-reviewer-1", serverId: "host-1" }]);
+
+  await (findPressableByText(tree, "重试这一步").props.onPress as () => Promise<void>)();
+  assert.deepEqual(h.calls.controlRun, [
+    { runId: "run-build", expectedRevision: 6, action: "retry" },
+  ]);
 });
 
-test("Stage 3 Proof Acceptance Card stays quiet by default, reveals checks/P2 on demand, and collapses technical details behind a single drawer", async () => {
+test("Stage 3 enforces Vacuously True check guard, Coyote Time delivery/discard, and Graceful Degradation on diff errors", async () => {
   const readyRun = makeRun("run-accept", {
     revision: 8,
     phase: "review",
@@ -1043,7 +1110,10 @@ test("Stage 3 Proof Acceptance Card stays quiet by default, reveals checks/P2 on
     },
   });
 
-  const h = createWorkbenchHarness({ runs: [readyRun] });
+  const h = createWorkbenchHarness({
+    runs: [readyRun],
+    diffError: "git diff failed: lock file busy",
+  });
   const { FactoryV2FocusCard } = h.focusCardsMod as {
     FactoryV2FocusCard: (props: Record<string, unknown>) => unknown;
   };
@@ -1061,16 +1131,19 @@ test("Stage 3 Proof Acceptance Card stays quiet by default, reveals checks/P2 on
 
   let tree = renderCard();
   const readyText = collectText(tree);
-  assert.ok(readyText.includes("部分通过需留意"));
+  assert.ok(readyText.includes("部分未验证"));
   assert.ok(readyText.includes("打开预览"));
-  assert.ok(readyText.includes("查看验收细节"));
+  assert.ok(readyText.includes("直接合进主分支"));
+  assert.ok(readyText.includes("发 PR 给团队看"));
+  assert.ok(readyText.includes("先留着分支"));
+  assert.ok(readyText.includes("展开细节"));
   assert.ok(!readyText.includes("npm run check"));
   assert.ok(!readyText.includes("补充窄屏空态文案微调"));
   assert.ok(!readyText.includes("未在真实移动设备验证横竖屏切换"));
 
   await (findPressableByText(tree, "打开预览").props.onPress as () => Promise<void>)();
 
-  (findPressableByText(tree, "查看验收细节").props.onPress as () => void)();
+  (findPressableByText(tree, "展开细节").props.onPress as () => void)();
   tree = renderCard();
   const detailsText = collectText(tree);
   assert.ok(detailsText.includes("npm run check"));
@@ -1083,7 +1156,7 @@ test("Stage 3 Proof Acceptance Card stays quiet by default, reveals checks/P2 on
     "http://127.0.0.1:43120/logs/chk-1.txt",
   ]);
 
-  await (findPressableByText(tree, "重新验证").props.onPress as () => Promise<void>)();
+  await (findPressableByText(tree, "重新检查").props.onPress as () => Promise<void>)();
   assert.deepEqual(h.calls.runChecks, [{ runId: "run-accept", withPreview: true }]);
 
   const advisoryCheckbox = findAll(
@@ -1094,7 +1167,7 @@ test("Stage 3 Proof Acceptance Card stays quiet by default, reveals checks/P2 on
   tree = renderCard();
   assert.ok(collectText(tree).includes("继续改 (1)"));
 
-  await (findPressableByText(tree, "发送并返回开发").props.onPress as () => Promise<void>)();
+  await (findPressableByText(tree, "发送并返回修改").props.onPress as () => Promise<void>)();
   assert.equal(h.calls.requestChanges.length, 1);
   assert.deepEqual(h.calls.requestChanges[0], {
     runId: "run-accept",
@@ -1103,14 +1176,22 @@ test("Stage 3 Proof Acceptance Card stays quiet by default, reveals checks/P2 on
     selectedAdvisories: ["补充窄屏空态文案微调"],
   });
 
-  const pushPrTab = findPressableByText(tree, "推分支建 PR");
+  const pushPrTab = findPressableByText(tree, "发 PR 给团队看");
   (pushPrTab.props.onPress as () => void)();
   tree = renderCard();
   const prTitleInput = findInputByLabel(tree, "PR 标题");
   (prTitleInput.props.onChangeText as (v: string) => void)("feat: software factory v2");
   tree = renderCard();
 
-  await (findPressableByText(tree, "采纳交付").props.onPress as () => Promise<void>)();
+  (findPressableByText(tree, "采纳交付").props.onPress as () => void)();
+  tree = renderCard();
+  assert.equal(h.calls.acceptRun.length, 0);
+  assert.ok(collectText(tree).replace(/\s+/g, "").includes("即将发PR给团队看（3秒内可撤销）"));
+
+  (findPressableByText(tree, "立即执行").props.onPress as () => void)();
+  await Promise.resolve();
+  await Promise.resolve();
+  tree = renderCard();
   assert.equal(h.calls.acceptRun.length, 1);
   assert.deepEqual(h.calls.acceptRun[0], {
     runId: "run-accept",
@@ -1120,12 +1201,13 @@ test("Stage 3 Proof Acceptance Card stays quiet by default, reveals checks/P2 on
     prTitle: "feat: software factory v2",
     cleanupWorktree: true,
   });
+  h.cleanupRefs(tree);
 
-  currentRun = makeRun("run-no-preview", {
+  currentRun = makeRun("run-unchecked", {
     revision: 9,
     phase: "review",
     status: "ready",
-    checkRuns: [makeCheckRun({ id: "chk-ok-2", exitCode: 0 })],
+    checkRuns: [],
     preview: {
       status: "unavailable",
       source: "local-host",
@@ -1135,7 +1217,7 @@ test("Stage 3 Proof Acceptance Card stays quiet by default, reveals checks/P2 on
     },
     review: {
       verdict: "approved",
-      summary: "构建和测试已通过",
+      summary: "改动已复核",
       blockers: [],
       advisories: [],
       unverified: [],
@@ -1144,24 +1226,34 @@ test("Stage 3 Proof Acceptance Card stays quiet by default, reveals checks/P2 on
     },
   });
   tree = renderCard();
-  assert.ok(collectText(tree).includes("可交付"));
-  assert.ok(!collectText(tree).includes("本项目未配置预览服务"));
-  const adoptWhenNoPreview = findPressableByText(tree, "采纳交付");
-  assert.equal(Boolean(adoptWhenNoPreview.props.disabled), false);
+  const uncheckedText = collectText(tree);
+  assert.ok(uncheckedText.includes("未跑自动检查"), "0 checkRuns must never be vacuously ready");
+  assert.ok(uncheckedText.includes("还未运行自动检查"));
+  assert.ok(uncheckedText.includes("跑一下检查"));
+  assert.ok(!uncheckedText.includes("可以验收"));
 
-  (findPressableByText(tree, "查看验收细节").props.onPress as () => void)();
-  tree = renderCard();
-  assert.ok(collectText(tree).includes("本项目未配置预览服务"));
+  await (findPressableByText(tree, "跑一下检查").props.onPress as () => Promise<void>)();
+  assert.equal(h.calls.runChecks.length, 2);
 
-  (findPressableByText(tree, "放弃").props.onPress as () => void)();
+  (findPressableByText(tree, "不要这个改动").props.onPress as () => void)();
   tree = renderCard();
-  await (findPressableByText(tree, "确认放弃并清理 Worktree").props.onPress as () => Promise<void>)();
+  assert.equal(h.calls.discardRun.length, 0);
+  (findPressableByText(tree, "撤销").props.onPress as () => void)();
+  tree = renderCard();
+  assert.equal(h.calls.discardRun.length, 0);
+
+  (findPressableByText(tree, "不要这个改动").props.onPress as () => void)();
+  tree = renderCard();
+  (findPressableByText(tree, "立即执行").props.onPress as () => void)();
+  await Promise.resolve();
+  await Promise.resolve();
   assert.equal(h.calls.discardRun.length, 1);
   assert.deepEqual(h.calls.discardRun[0], {
-    runId: "run-no-preview",
+    runId: "run-unchecked",
     expectedRevision: 9,
     cleanupWorktree: true,
   });
+  h.cleanupRefs(tree);
 
   const renderDrawers = () =>
     h.renderer.render({
@@ -1181,12 +1273,22 @@ test("Stage 3 Proof Acceptance Card stays quiet by default, reveals checks/P2 on
   assert.ok(collectText(drawersTree).includes(readyRun.branch));
   assert.equal(h.calls.getDiff.length, 0);
 
-  const diffToggle = findPressableByText(drawersTree, "变更 Diff");
-  (diffToggle.props.onPress as () => void)();
+  (findPressableByText(drawersTree, "变更 Diff").props.onPress as () => void)();
   await Promise.resolve();
   await Promise.resolve();
   drawersTree = renderDrawers();
   assert.equal(h.calls.getDiff.length, 1);
+  const degradedText = collectText(drawersTree);
+  assert.ok(degradedText.includes("暂时无法加载改动详情"));
+  assert.ok(degradedText.includes("不影响上方验收或交付操作"));
+  assert.ok(degradedText.includes("重试加载 Diff"));
+
+  h.setDiffError(null);
+  (findPressableByText(drawersTree, "重试加载 Diff").props.onPress as () => void)();
+  await Promise.resolve();
+  await Promise.resolve();
+  drawersTree = renderDrawers();
+  assert.equal(h.calls.getDiff.length, 2);
   assert.ok(collectText(drawersTree).includes("server/factory-v2/service.ts"));
 });
 
@@ -1217,7 +1319,7 @@ test("3-slot Settings Screen displays dual-model cross-review indicator, saves p
   assert.equal(selects[2]!.props.label, "独立复核 (reviewer)");
 
   assert.ok(
-    collectText(tree).includes("双模型交叉复核已启用：主程开发 编码 / 独立复核官 复核"),
+    collectText(tree).includes("已用不同模型分工：主程开发 写代码，独立复核官 把关"),
     `Expected dual-model cross-review indicator, got: ${collectText(tree)}`,
   );
   assert.ok(!collectText(tree).includes("远端 Docker 主机（SSH Host）"));
@@ -1235,7 +1337,7 @@ test("3-slot Settings Screen displays dual-model cross-review indicator, saves p
 
   tree = renderSettings();
   assert.ok(
-    collectText(tree).includes("当前编码与复核使用同一模型（主程开发）"),
+    collectText(tree).includes("写代码和把关目前是同一个模型（主程开发）"),
     `Expected single-model warning after binding reviewer=builder, text=${collectText(tree)}`,
   );
 });
@@ -1273,21 +1375,21 @@ test("Legacy v1 archive renders collapsed by default and displays read-only deta
   });
   tree = renderScreen();
 
-  assert.ok(collectText(tree).includes("历史任务 (v1 只读)"));
+  assert.ok(collectText(tree).includes("历史记录 (v1 只读)"));
   assert.ok(!collectText(tree).includes("旧版工厂项目选择任务"));
 
-  (findPressableByText(tree, "历史任务 (v1 只读)").props.onPress as () => void)();
+  (findPressableByText(tree, "历史记录 (v1 只读)").props.onPress as () => void)();
   tree = renderScreen();
   assert.ok(collectText(tree).includes("旧版工厂项目选择任务"));
 
   (findPressableByText(tree, "旧版工厂项目选择任务").props.onPress as () => void)();
   tree = renderScreen();
   const detailText = collectText(tree);
-  assert.ok(detailText.includes("只读归档记录"));
+  assert.ok(detailText.includes("只读归档"));
   assert.ok(detailText.includes("来自 v1 factory-runs.json 的只读历史摘要"));
-  assert.ok(!detailText.includes("批准开干"));
+  assert.ok(!detailText.includes("按推荐开始"));
   assert.ok(!detailText.includes("采纳交付"));
-  assert.ok(!detailText.includes("放弃任务"));
+  assert.ok(!detailText.includes("不要这个改动"));
 });
 
 test("Workspace panel and badge reflect workspace-bound v2 run cleanly", () => {
@@ -1329,9 +1431,9 @@ test("Workspace panel and badge reflect workspace-bound v2 run cleanly", () => {
   });
   const panelText = collectText(panelTree);
   assert.ok(panelText.includes("当前工作区任务"));
-  assert.ok(panelText.includes("1. 立项规划"));
-  assert.ok(panelText.includes("2. 开发自证"));
-  assert.ok(panelText.includes("3. 验收交付"));
+  assert.ok(panelText.includes("定方向"));
+  assert.ok(panelText.includes("正在做"));
+  assert.ok(panelText.includes("来验收"));
 });
 
 test("FactoryV2SidebarItem renders colored dot counters for running, waiting, and completed runs", () => {
@@ -1362,7 +1464,7 @@ test("FactoryV2SidebarItem renders colored dot counters for running, waiting, an
   const rowNode = findAll(tree, (vnode) => vnode.type === "SidebarRow")[0];
   assert.ok(rowNode, "Expected SidebarRow");
   const trailingNode = rowNode.props.trailing as { props: { accessibilityLabel?: string } };
-  assert.equal(trailingNode.props.accessibilityLabel, "软件工厂，进行中 1，等待确认 2，已完成 1");
+  assert.equal(trailingNode.props.accessibilityLabel, "软件工厂，正在做 1，等你处理 2，已完成 1");
   const trailingText = collectText(rowNode.props.trailing);
   assert.equal(trailingText.replace(/\s+/g, ""), "121");
 

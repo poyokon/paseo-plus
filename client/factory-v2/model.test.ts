@@ -37,13 +37,17 @@ const {
   FactoryV2SnapshotSchema,
 } = await import("../../shared/factory-v2");
 const {
+  HUMAN_DELIVERY_LABELS,
+  HUMAN_PHASE_LABELS,
   buildAcceptanceProofBriefV2,
   buildAcceptanceSummary,
   buildPhaseStepper,
   buildPlanDecisionBriefV2,
   buildTriageQueue,
+  detectRunStallV2,
   formatCompactTimeV2,
   formatDurationMs,
+  latestProgressLabelV2,
   legacySelectionId,
   patchFactoryV2Settings,
   pickWorkspaceRunV2,
@@ -180,13 +184,13 @@ test("buildTriageQueue groups runs into needsYou, active, completed and collapse
     ["v1-new", "v1-old"],
   );
 
-  assert.equal(queue.groups[0].title, "待你确认");
+  assert.equal(queue.groups[0].title, "等你处理");
   assert.equal(queue.groups[0].defaultCollapsed, false);
-  assert.equal(queue.groups[1].title, "进行中");
+  assert.equal(queue.groups[1].title, "正在做");
   assert.equal(queue.groups[1].defaultCollapsed, false);
   assert.equal(queue.groups[2].title, "已完成");
   assert.equal(queue.groups[2].defaultCollapsed, true);
-  assert.equal(queue.legacyGroup.title, "历史任务 (v1 只读)");
+  assert.equal(queue.legacyGroup.title, "历史记录 (v1 只读)");
   assert.equal(queue.legacyGroup.defaultCollapsed, true);
 
   assert.deepEqual(queue.counts, {
@@ -282,9 +286,9 @@ test("buildPhaseStepper produces exactly 3 crisp steps across all phases, slots,
   assert.deepEqual(
     prepareWait.map((step) => [step.label, step.status, step.subLabel]),
     [
-      ["1. 立项规划", "waiting", "等待你确认方案"],
-      ["2. 开发自证", "pending", "待方案确认"],
-      ["3. 验收交付", "pending", "待开发自证完成"],
+      ["定方向", "waiting", "等你拍板"],
+      ["正在做", "pending", "等方向确认"],
+      ["来验收", "pending", "等改动完成"],
     ],
   );
 
@@ -300,9 +304,9 @@ test("buildPhaseStepper produces exactly 3 crisp steps across all phases, slots,
   assert.deepEqual(
     buildRework.map((step) => [step.phase, step.status, step.subLabel]),
     [
-      ["prepare", "done", "方案已确认"],
-      ["build", "current", "编码中 · 返工 1/2"],
-      ["review", "pending", "待开发自证完成"],
+      ["prepare", "done", "方向已定"],
+      ["build", "current", "正在写改动 · 修改 1/2"],
+      ["review", "pending", "等改动完成"],
     ],
   );
 
@@ -315,7 +319,7 @@ test("buildPhaseStepper produces exactly 3 crisp steps across all phases, slots,
     }),
   );
   assert.equal(buildReviewing[1].status, "current");
-  assert.equal(buildReviewing[1].subLabel, "独立复核中");
+  assert.equal(buildReviewing[1].subLabel, "正在做复核");
 
   const reviewReady = buildPhaseStepper(
     makeRun("s4", { phase: "review", status: "ready", activeSlot: null }),
@@ -323,9 +327,9 @@ test("buildPhaseStepper produces exactly 3 crisp steps across all phases, slots,
   assert.deepEqual(
     reviewReady.map((step) => [step.phase, step.status, step.subLabel]),
     [
-      ["prepare", "done", "方案已确认"],
-      ["build", "done", "自证已完成"],
-      ["review", "waiting", "等待你验收交付"],
+      ["prepare", "done", "方向已定"],
+      ["build", "done", "已完成"],
+      ["review", "waiting", "可以验收"],
     ],
   );
 
@@ -346,14 +350,14 @@ test("buildPhaseStepper produces exactly 3 crisp steps across all phases, slots,
       },
     }),
   );
-  assert.equal(reviewCapHit[1].subLabel, "已达返工上限 (2/2)");
+  assert.equal(reviewCapHit[1].subLabel, "修改已达上限 (2/2)");
   assert.equal(reviewCapHit[2].status, "waiting");
 
   const interrupted = buildPhaseStepper(
     makeRun("s6", { phase: "build", status: "interrupted", reworkRound: 1, maxRework: 2 }),
   );
   assert.equal(interrupted[1].status, "error");
-  assert.match(interrupted[1].subLabel, /已中断 · 返工 1\/2/);
+  assert.match(interrupted[1].subLabel, /已暂停 · 修改 1\/2/);
 
   const done = buildPhaseStepper(
     makeRun("s7", {
@@ -371,7 +375,7 @@ test("buildPhaseStepper produces exactly 3 crisp steps across all phases, slots,
     }),
   );
   assert.deepEqual(done.map((step) => step.status), ["done", "done", "done"]);
-  assert.equal(done[2].subLabel, "合并到本地分支");
+  assert.equal(done[2].subLabel, "直接合进主分支");
 
   const canceledInBuild = buildPhaseStepper(
     makeRun("s8", {
@@ -413,7 +417,7 @@ test("buildAcceptanceSummary honestly separates checks, preview, blockers, advis
 
   const readySummary = buildAcceptanceSummary(passingApproved);
   assert.equal(readySummary.readinessTone, "ready");
-  assert.equal(readySummary.readinessLabel, "可交付");
+  assert.equal(readySummary.readinessLabel, "可以验收");
   assert.equal(readySummary.verifiedChecks.length, 2);
   assert.equal(readySummary.failedChecks.length, 0);
   assert.equal(readySummary.advisories.length, 2);
@@ -443,8 +447,8 @@ test("buildAcceptanceSummary honestly separates checks, preview, blockers, advis
     }),
   );
   assert.equal(emptyChecks.readinessTone, "partial");
-  assert.equal(emptyChecks.readinessLabel, "部分通过需留意");
-  assert.match(emptyChecks.headline, /尚无通过的宿主验证记录/);
+  assert.equal(emptyChecks.readinessLabel, "未跑自动检查");
+  assert.equal(emptyChecks.headline, "还未运行自动检查，请人工核对或先点「跑一下检查」");
 
   const withUnverified = buildAcceptanceSummary(
     makeRun("unverified-gap", {
@@ -474,7 +478,7 @@ test("buildAcceptanceSummary honestly separates checks, preview, blockers, advis
     }),
   );
   assert.equal(failedCheck.readinessTone, "blocked");
-  assert.equal(failedCheck.readinessLabel, "存在未解阻塞");
+  assert.equal(failedCheck.readinessLabel, "有阻塞需拍板");
   assert.equal(failedCheck.verifiedChecks.length, 1);
   assert.equal(failedCheck.failedChecks.length, 1);
 
@@ -498,7 +502,7 @@ test("buildAcceptanceSummary honestly separates checks, preview, blockers, advis
   assert.equal(reworkCapBlocked.reworkCapHit, true);
   assert.equal(reworkCapBlocked.blockers.length, 2);
   assert.equal(reworkCapBlocked.advisories.length, 1);
-  assert.match(reworkCapBlocked.headline, /已达返工上限/);
+  assert.match(reworkCapBlocked.headline, /修改已达上限/);
 
   const unsafePreviewUrl = buildAcceptanceSummary(
     makeRun("unsafe-url", {
@@ -521,7 +525,8 @@ test("workspace badge, dual-model summary, URL validation and formatting helpers
   const wsRunWait = makeRun("r2", { workspaceId: "ws-1", phase: "prepare", status: "needs_input", updatedAt: T2 });
   assert.equal(pickWorkspaceRunV2([wsRunDone, wsRunWait], "ws-1")?.id, "r2");
   assert.equal(summarizeWorkspaceBadgeV2(wsRunDone), null);
-  assert.equal(summarizeWorkspaceBadgeV2(wsRunWait)?.label, "工厂 · 待确认方案");
+  assert.equal(summarizeWorkspaceBadgeV2(wsRunWait)?.label, "等你拍板");
+  assert.equal(runStatusBadgeV2(wsRunWait).label, "等你拍板");
   assert.equal(runStatusBadgeV2(wsRunWait).tone, "warning");
   assert.equal(runTitleV2(makeRun("r3", { title: "", requirement: "Add search bar\nDetails" })), "Add search bar");
 
@@ -532,11 +537,11 @@ test("workspace badge, dual-model summary, URL validation and formatting helpers
   ];
   const dual = slotBindingSummaryV2(profiles, { planner: "p-plan", builder: "p-build", reviewer: "p-rev" });
   assert.equal(dual.isDualModel, true);
-  assert.match(dual.summaryText, /双模型交叉复核已启用/);
+  assert.match(dual.summaryText, /不同模型分工/);
 
   const same = slotBindingSummaryV2(profiles, { planner: "p-plan", builder: "p-build", reviewer: "p-build" });
   assert.equal(same.isDualModel, false);
-  assert.match(same.summaryText, /同一模型/);
+  assert.match(same.summaryText, /同一个模型/);
 
   assert.equal(safeUrlV2("https://preview.example.com/app"), "https://preview.example.com/app");
   assert.equal(safeUrlV2("javascript:alert(1)"), null);
@@ -719,7 +724,7 @@ test("summarizeSidebarIndicatorsV2 counts running, waiting, and completed runs a
       ["completed", 2, "success"],
     ],
   );
-  assert.equal(mixed.accessibilityLabel, "软件工厂，进行中 1，等待确认 3，已完成 2");
+  assert.equal(mixed.accessibilityLabel, "软件工厂，正在做 1，等你处理 3，已完成 2");
 });
 
 test("buildPlanDecisionBriefV2 distills a 2800-char legacy verbose plan into a 3-second brief with pre-selected defaults", () => {
@@ -874,13 +879,13 @@ test("buildAcceptanceProofBriefV2 projects concise proof strip across ready, par
   const readyBrief = buildAcceptanceProofBriefV2(readyRun);
   assert.ok(readyBrief.headline.length > 0 && readyBrief.headline.length <= 48);
   assert.equal(readyBrief.proofTone, "ready");
-  assert.equal(readyBrief.verdictLabel, "可交付");
-  assert.equal(readyBrief.proofLine, "机器实跑 2/2 通过 · 独立复核通过");
+  assert.equal(readyBrief.verdictLabel, "可以验收");
+  assert.equal(readyBrief.proofLine, "自动检查 2/2 项通过 · 独立把关已通过");
   assert.equal(readyBrief.previewUrl, "http://127.0.0.1:4173/");
   assert.equal(readyBrief.criticalBlockerCount, 0);
-  assert.equal(readyBrief.hiddenDetailSummary, "2 个变更文件 · 2 项检查明细 · 1 条次要建议");
+  assert.equal(readyBrief.hiddenDetailSummary, "2 个变更文件 · 2 项检查明细 · 1 条可选建议");
 
-  const partialRun = makeRun("proof-partial", {
+  const vacuousUncheckedRun = makeRun("proof-vacuous", {
     ...readyRun,
     checkRuns: [],
     preview: null,
@@ -889,17 +894,36 @@ test("buildAcceptanceProofBriefV2 projects concise proof strip across ready, par
       summary: "仅完成静态审查",
       blockers: [],
       advisories: [],
+      unverified: [],
+      commitSha: "aaa1111",
+      at: T3,
+    },
+  });
+  const vacuousBrief = buildAcceptanceProofBriefV2(vacuousUncheckedRun);
+  assert.equal(vacuousBrief.proofTone, "partial");
+  assert.equal(vacuousBrief.verdictLabel, "未跑自动检查");
+  assert.equal(vacuousBrief.proofLine, "还未运行自动检查，请人工核对或先点「跑一下检查」");
+  assert.equal(vacuousBrief.previewUrl, null);
+  assert.doesNotMatch(vacuousBrief.verdictLabel, /通过|可交付|可以验收/);
+  assert.doesNotMatch(vacuousBrief.proofLine, /通过|可交付/);
+
+  const partialUnverifiedRun = makeRun("proof-partial-unverified", {
+    ...readyRun,
+    review: {
+      verdict: "approved",
+      summary: "自动检查通过，需人工复核样式",
+      blockers: [],
+      advisories: [],
       unverified: ["未执行移动端实机测试"],
       commitSha: "aaa1111",
       at: T3,
     },
   });
-  const partialBrief = buildAcceptanceProofBriefV2(partialRun);
+  const partialBrief = buildAcceptanceProofBriefV2(partialUnverifiedRun);
   assert.equal(partialBrief.proofTone, "partial");
-  assert.equal(partialBrief.verdictLabel, "部分通过需留意");
-  assert.equal(partialBrief.proofLine, "暂无机器实跑验证 · 独立复核通过 · 1 项待确认");
-  assert.equal(partialBrief.previewUrl, null);
-  assert.equal(partialBrief.hiddenDetailSummary, "2 个变更文件 · 检查明细 · 1 项未验证");
+  assert.equal(partialBrief.verdictLabel, "部分未验证");
+  assert.equal(partialBrief.proofLine, "自动检查 2/2 项通过 · 1 项待人工核对");
+  assert.equal(partialBrief.hiddenDetailSummary, "2 个变更文件 · 2 项检查明细 · 1 项待核对");
 
   const blockedRun = makeRun("proof-blocked", {
     ...readyRun,
@@ -922,6 +946,164 @@ test("buildAcceptanceProofBriefV2 projects concise proof strip across ready, par
   const blockedBrief = buildAcceptanceProofBriefV2(blockedRun);
   assert.equal(blockedBrief.proofTone, "blocked");
   assert.equal(blockedBrief.verdictLabel, "有阻塞需拍板");
-  assert.equal(blockedBrief.proofLine, "机器实跑 1/2 失败 · 已达返工上限，仍有 1 项阻塞");
+  assert.equal(blockedBrief.proofLine, "自动检查 1/2 项未通过 · 修改已达上限，仍有 1 项必须处理");
   assert.equal(blockedBrief.criticalBlockerCount, 1);
+});
+
+test("information scent exposes plain human Chinese phase and delivery labels", () => {
+  assert.deepEqual(HUMAN_PHASE_LABELS, {
+    prepare: "定方向",
+    build: "正在做",
+    review: "来验收",
+  });
+  assert.deepEqual(HUMAN_DELIVERY_LABELS, {
+    "merge-local": "直接合进主分支",
+    "push-pr": "发 PR 给团队看",
+    "keep-branch": "先留着分支",
+  });
+});
+
+test("liveness helpers translate latest activity and detect stalled runs cleanly", () => {
+  const baseMs = Date.parse(T2);
+  const preparing = makeRun("live-prep", { phase: "prepare", status: "running", activeSlot: "planner", updatedAt: T2 });
+  assert.equal(latestProgressLabelV2(preparing), "正在看代码…");
+
+  const building = makeRun("live-build", { phase: "build", status: "running", activeSlot: "builder", updatedAt: T2 });
+  assert.equal(latestProgressLabelV2(building), "正在写改动…");
+
+  const checking = makeRun("live-check", { phase: "build", status: "running", activeSlot: null, updatedAt: T2 });
+  assert.equal(latestProgressLabelV2(checking), "正在跑验证…");
+
+  const reviewing = makeRun("live-rev", { phase: "build", status: "running", activeSlot: "reviewer", updatedAt: T2 });
+  assert.equal(latestProgressLabelV2(reviewing), "正在做复核…");
+
+  const fresh = detectRunStallV2(building, baseMs + 60_000, 180_000);
+  assert.equal(fresh.stalled, false);
+  assert.equal(fresh.hint, null);
+  assert.equal(fresh.latestActivityLabel, "正在写改动…");
+
+  const stalled = detectRunStallV2(building, baseMs + 240_000, 180_000);
+  assert.equal(stalled.stalled, true);
+  assert.equal(stalled.elapsedMs, 240_000);
+  assert.ok(stalled.hint && stalled.hint.includes("4 分钟"));
+
+  const waitingPerm = makeRun("live-perm", {
+    phase: "build",
+    status: "running",
+    activeSlot: "builder",
+    updatedAt: T2,
+    events: [{ id: "e1", at: T2, phase: "build", slot: "host", kind: "permission_waiting", detail: "等待权限" }],
+  });
+  assert.equal(latestProgressLabelV2(waitingPerm), "正在等权限确认…");
+  const permStall = detectRunStallV2(waitingPerm, baseMs + 35_000, 180_000);
+  assert.equal(permStall.stalled, true);
+  assert.match(permStall.hint ?? "", /权限确认/);
+
+  const waitingHuman = makeRun("live-wait", { phase: "prepare", status: "needs_input", updatedAt: T1 });
+  assert.equal(detectRunStallV2(waitingHuman, baseMs + 900_000, 180_000).stalled, false);
+});
+
+test("createFactoryV2Store applies optimistic UI, rolls back on RPC failure, and enforces monotonic linearizability", async () => {
+  type WatchCallback = (snapshot: FactoryV2Snapshot) => void;
+  let watchCallback: WatchCallback | null = null;
+  let resolveApprove: ((value: { run: FactoryRunV2 }) => void) | null = null;
+  let rejectDiscard: ((error: Error) => void) | null = null;
+
+  const runRev3 = makeRun("run-opt", {
+    phase: "prepare",
+    status: "needs_input",
+    activeSlot: null,
+    revision: 3,
+    updatedAt: T1,
+  });
+  const runRev4 = makeRun("run-opt", {
+    phase: "build",
+    status: "running",
+    activeSlot: "builder",
+    revision: 4,
+    updatedAt: T2,
+  });
+  const staleRev2WithNewerSnapshotTs = makeRun("run-opt", {
+    phase: "prepare",
+    status: "needs_input",
+    activeSlot: null,
+    revision: 2,
+    updatedAt: T4,
+  });
+
+  const mockClient: FactoryV2StoreClient = {
+    async rpc(contract) {
+      if (contract.name === "factory-v2.approve-plan") {
+        const result = await new Promise<{ run: FactoryRunV2 }>((resolve) => {
+          resolveApprove = resolve;
+        });
+        return result as never;
+      }
+      if (contract.name === "factory-v2.discard-run") {
+        return await new Promise<never>((_resolve, reject) => {
+          rejectDiscard = reject;
+        });
+      }
+      if (contract.name === "factory-v2.control-run") {
+        return {
+          run: makeRun("run-opt", {
+            phase: "build",
+            status: "interrupted",
+            activeSlot: null,
+            revision: 5,
+            updatedAt: T3,
+          }),
+        } as never;
+      }
+      return { run: runRev4 } as never;
+    },
+    subscribe(_contract, _input, onEvent) {
+      watchCallback = onEvent as unknown as WatchCallback;
+      const handle: PluginSubscriptionHandle = Object.assign(() => {}, {
+        ready: Promise.resolve(),
+        async release() {},
+      });
+      return handle;
+    },
+  };
+
+  const store = createFactoryV2Store(mockClient);
+  const unsub = store.subscribe(() => {});
+  (watchCallback as unknown as WatchCallback)(makeSnapshot([runRev3], { updatedAt: T1 }));
+  assert.equal(store.read().runs[0]?.phase, "prepare");
+
+  const approvePromise = store.actions.approvePlan({ runId: "run-opt", expectedRevision: 3 });
+  assert.equal(store.read().runs[0]?.phase, "build");
+  assert.equal(store.read().runs[0]?.status, "running");
+
+  (watchCallback as unknown as WatchCallback)(makeSnapshot([runRev3], { updatedAt: T2 }));
+  assert.equal(store.read().runs[0]?.phase, "build");
+  assert.equal(store.read().runs[0]?.status, "running");
+
+  resolveApprove!({ run: runRev4 });
+  await approvePromise;
+  assert.equal(store.read().runs[0]?.revision, 4);
+
+  (watchCallback as unknown as WatchCallback)(
+    makeSnapshot([staleRev2WithNewerSnapshotTs], { updatedAt: T4 }),
+  );
+  assert.equal(store.read().runs[0]?.revision, 4);
+  assert.equal(store.read().runs[0]?.phase, "build");
+
+  const discardPromise = store.actions.discardRun({ runId: "run-opt", expectedRevision: 4 });
+  assert.equal(store.read().runs[0]?.phase, "canceled");
+  assert.equal(store.read().runs[0]?.status, "canceled");
+
+  rejectDiscard!(new Error("cannot discard while locked"));
+  await assert.rejects(discardPromise, /cannot discard while locked/);
+  assert.equal(store.read().runs[0]?.phase, "build");
+  assert.equal(store.read().runs[0]?.status, "running");
+  assert.equal(store.read().runs[0]?.revision, 4);
+  assert.equal(store.read().actionError, "cannot discard while locked");
+
+  await store.actions.controlRun({ runId: "run-opt", expectedRevision: 4, action: "pause" });
+  assert.equal(store.read().runs[0]?.status, "interrupted");
+  assert.equal(store.read().runs[0]?.revision, 5);
+
+  unsub();
 });

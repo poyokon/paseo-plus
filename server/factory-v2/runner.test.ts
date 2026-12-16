@@ -44,7 +44,7 @@ const {
   FactoryV2SnapshotSchema,
 } = await import("../../shared/factory-v2");
 const { FactoryV2Runner } = await import("./runner");
-const { approvePlan, createRunV2, recordPlan } = await import("./state-machine");
+const { NO_CHECK_RUNS_UNVERIFIED_NOTE, approvePlan, createRunV2, recordPlan } = await import("./state-machine");
 const { FactoryV2Store } = await import("./store");
 const { createFactoryV2Tools } = await import("./tools");
 loader.deregister();
@@ -1335,4 +1335,270 @@ test("switching slot profile in settings spawns a fresh agent session on next di
 
   assert.equal(createdAgents.length, 2, "must spawn fresh session when slot profile changes");
   assert.equal(createdAgents[1]?.config.provider, "claude/claude-opus-4");
+});
+
+test("emits live slot_started and check_started progress events across phases and flags unchecked reviews (#4/#9/#12)", async (t) => {
+  const dir = await makeTempDir(t);
+  const store = new FactoryV2Store(join(dir, "v2.json"), join(dir, "v1.json"));
+  const hostChecks = createFakeHostChecks();
+
+  let runner!: InstanceType<typeof FactoryV2Runner>;
+  let reviewRound = 0;
+
+  const { paseo } = createFakePaseo(
+    () => runner.getToolHandlers(),
+    async ({ agentId, slot, handlers }) => {
+      if (slot === "planner") {
+        await handlers.onSubmitPlan(agentId, {
+          summary: "Plan with progress tracking",
+          steps: ["Implement"],
+          acceptance: ["Tests pass"],
+          commands: ["npm run check"],
+          affectedAreas: ["src/a.ts"],
+          questions: [],
+        });
+        return;
+      }
+      if (slot === "builder") {
+        if (reviewRound === 0) {
+          await handlers.onRunChecks(agentId, { command: "npm run check" });
+        }
+        await handlers.onSubmitBuild(agentId, {
+          summary: `Build round ${reviewRound}`,
+          changedFiles: ["src/a.ts"],
+          commitSha: "b".repeat(40),
+        });
+        return;
+      }
+      if (slot === "reviewer") {
+        reviewRound += 1;
+        if (reviewRound === 1) {
+          await handlers.onSubmitReview(agentId, {
+            verdict: "rework",
+            summary: "Fix edge case",
+            blockers: ["P1: missing edge check"],
+            advisories: [],
+            unverified: [],
+            commitSha: "b".repeat(40),
+          });
+          return;
+        }
+        await handlers.onSubmitReview(agentId, {
+          verdict: "approved",
+          summary: "Looks clean",
+          blockers: [],
+          advisories: [],
+          unverified: [],
+          commitSha: "b".repeat(40),
+        });
+      }
+    },
+  );
+
+  runner = new FactoryV2Runner({
+    settings: async () => DEFAULT_FACTORY_V2_SETTINGS,
+    store,
+    hostChecks: hostChecks.manager,
+    prepareWorktree: makeFakePrepareWorktree(dir),
+    now: makeClock(),
+  });
+  t.after(async () => {
+    await runner.close();
+  });
+
+  const started = await runner.startRun(
+    { projectId: "proj-1", requirement: "Track live progress", skipPlanConfirm: true },
+    paseo,
+  );
+  await runner.waitForIdle(started.id);
+
+  const finished = await runner.getRun(started.id);
+  assert.ok(finished);
+  assert.equal(finished.phase, "review");
+  const progressEvents = finished.events
+    .filter((event) => event.kind === "slot_started" || event.kind === "check_started")
+    .map((event) => `${event.kind}:${event.slot}:${event.detail}`);
+  assert.deepEqual(progressEvents, [
+    "slot_started:planner:正在了解项目",
+    "slot_started:builder:正在实现改动",
+    "check_started:host:正在运行验证检查：npm run check",
+    "slot_started:reviewer:正在做独立复核",
+    "slot_started:builder:正在实现返工改动（第 1 轮）",
+    "slot_started:reviewer:正在做独立复核",
+  ]);
+  assert.deepEqual(finished.review?.unverified, [], "checked run must not have empty-check warning");
+
+  let uncheckedRunner!: InstanceType<typeof FactoryV2Runner>;
+  const uncheckedMock = createFakePaseo(
+    () => uncheckedRunner.getToolHandlers(),
+    async ({ agentId, slot, handlers }) => {
+      if (slot === "planner") {
+        await handlers.onSubmitPlan(agentId, {
+          summary: "Unchecked plan",
+          steps: ["Step 1"],
+          acceptance: ["Check"],
+          commands: [],
+          affectedAreas: [],
+          questions: [],
+        });
+      } else if (slot === "builder") {
+        await handlers.onSubmitBuild(agentId, {
+          summary: "Skipped checks",
+          changedFiles: ["src/a.ts"],
+          commitSha: "c".repeat(40),
+        });
+      } else if (slot === "reviewer") {
+        await handlers.onSubmitReview(agentId, {
+          verdict: "approved",
+          summary: "Code looks ok",
+          blockers: [],
+          advisories: [],
+          unverified: [],
+          commitSha: "c".repeat(40),
+        });
+      }
+    },
+  );
+  uncheckedRunner = new FactoryV2Runner({
+    settings: async () => DEFAULT_FACTORY_V2_SETTINGS,
+    store: new FactoryV2Store(join(dir, "v2-unchecked.json"), join(dir, "v1.json")),
+    hostChecks: createFakeHostChecks().manager,
+    prepareWorktree: makeFakePrepareWorktree(dir),
+    now: makeClock(),
+  });
+  t.after(async () => {
+    await uncheckedRunner.close();
+  });
+
+  const uncheckedStarted = await uncheckedRunner.startRun(
+    { projectId: "proj-2", requirement: "No checks run", skipPlanConfirm: true },
+    uncheckedMock.paseo,
+  );
+  await uncheckedRunner.waitForIdle(uncheckedStarted.id);
+  const uncheckedFinal = await uncheckedRunner.getRun(uncheckedStarted.id);
+  assert.ok(uncheckedFinal);
+  assert.equal(uncheckedFinal.phase, "review");
+  assert.equal(uncheckedFinal.checkRuns.length, 0);
+  assert.deepEqual(uncheckedFinal.review?.unverified, [NO_CHECK_RUNS_UNVERIFIED_NOTE]);
+});
+
+test("permission wait emits permission_waiting progress and breaks cleanly on pause or discard without deadlock (#10)", async (t) => {
+  const dir = await makeTempDir(t);
+  const store = new FactoryV2Store(join(dir, "v2.json"), join(dir, "v1.json"));
+  const hostChecks = createFakeHostChecks();
+
+  let unsubscribedCount = 0;
+  let permissionPending = true;
+  let markWaiting!: () => void;
+  let waitEntered = new Promise<void>((resolve) => {
+    markWaiting = resolve;
+  });
+
+  let runner!: InstanceType<typeof FactoryV2Runner>;
+  const makeAgentObj = (id: string) => ({
+    id,
+    refresh: async () => ({
+      agent: {
+        id,
+        provider: "codex",
+        model: "gpt-5-codex",
+        status: "running",
+        archivedAt: null,
+        lastError: null,
+        pendingPermissions: permissionPending ? [{ id: "perm-1", name: "shell", title: "Run npm test" }] : [],
+      },
+    }),
+    send: async () => {},
+    waitForFinish: async () => {
+      if (permissionPending) return { status: "permission" };
+      await runner.getToolHandlers().onSubmitPlan(id, {
+        summary: "Resumed after permission pause",
+        steps: ["Step 1"],
+        acceptance: ["Pass"],
+        commands: ["npm test"],
+        affectedAreas: [],
+        questions: [],
+      });
+      return { status: "idle" };
+    },
+    subscribe: () => {
+      markWaiting();
+      return () => {
+        unsubscribedCount += 1;
+      };
+    },
+    reload: async () => null,
+  });
+
+  const makePermissionPaseo = () =>
+    ({
+      config: {
+        get: async () => ({
+          config: { agentProfiles: makeFakeProfiles() },
+        }),
+      },
+      agents: {
+        ref: (id: string) => makeAgentObj(id),
+      },
+      workspaces: {
+        ref: () => ({
+          agents: {
+            create: async (options: { agentId: string }) => makeAgentObj(options.agentId),
+          },
+        }),
+      },
+    }) as unknown as PaseoApi;
+
+  const fakePaseo = makePermissionPaseo();
+  runner = new FactoryV2Runner({
+    settings: async () => DEFAULT_FACTORY_V2_SETTINGS,
+    store,
+    hostChecks: hostChecks.manager,
+    prepareWorktree: makeFakePrepareWorktree(dir),
+    discard: async () => ({ cleaned: true }),
+    now: makeClock(),
+  });
+  t.after(async () => {
+    await runner.close();
+  });
+
+  const started = await runner.startRun(
+    { projectId: "proj-1", requirement: "Permission deadlock test" },
+    fakePaseo,
+  );
+  await waitEntered;
+
+  const whileWaiting = await runner.getRun(started.id);
+  assert.ok(whileWaiting);
+  const permEvent = whileWaiting.events.find((e) => e.kind === "permission_waiting");
+  assert.ok(permEvent, "must emit permission_waiting progress event immediately");
+  assert.match(permEvent.detail, /Run npm test/);
+
+  const paused = await runner.controlRun(
+    { runId: started.id, expectedRevision: whileWaiting.revision, action: "pause", note: "stop waiting" },
+    fakePaseo,
+  );
+  assert.equal(paused.status, "interrupted");
+  await runner.waitForIdle(started.id);
+  assert.equal(unsubscribedCount >= 1, true, "pausing must abort and unsubscribe permission listener immediately");
+
+  waitEntered = new Promise<void>((resolve) => {
+    markWaiting = resolve;
+  });
+  await runner.controlRun(
+    { runId: started.id, expectedRevision: paused.revision, action: "resume" },
+    fakePaseo,
+  );
+  await waitEntered;
+
+  const waitingAgain = await runner.getRun(started.id);
+  assert.ok(waitingAgain);
+  const canceled = await runner.discardRun(
+    { runId: started.id, expectedRevision: waitingAgain.revision, reason: "abort stuck permission" },
+    fakePaseo,
+  );
+  assert.equal(canceled.phase, "canceled");
+  await runner.waitForIdle(started.id);
+  assert.equal(unsubscribedCount >= 2, true, "discarding must cleanly break permission wait without deadlock");
+  permissionPending = false;
 });

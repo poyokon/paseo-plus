@@ -13,7 +13,7 @@ import {
   type FactoryLegacyRunSummary,
   type FactoryRunV2,
 } from "../../shared/factory-v2";
-import { Badge, Button, Card, Notice, SearchField, StatusDot, row } from "../ui/primitives";
+import { Button, Card, Notice, SearchField, StatusDot, row } from "../ui/primitives";
 import { createUiTokens, font, radius, space, stroke } from "../ui/tokens";
 import { FactoryV2Drawers } from "./drawers";
 import { FactoryV2FocusCard, FactoryV2PhaseStepper } from "./focus-cards";
@@ -79,9 +79,9 @@ export function FactoryV2SidebarItem({
                 <StatusDot theme={theme} tone={item.tone} size={6} />
                 <Text
                   style={{
-                    color: item.key === "waiting" ? t.warning : t.muted,
+                    color: item.key === "waiting" ? t.foreground : t.muted,
                     fontSize: 11,
-                    fontWeight: item.key === "waiting" ? "600" : "500",
+                    fontWeight: item.key === "waiting" ? "600" : "400",
                     fontVariant: ["tabular-nums"],
                   }}
                 >
@@ -108,7 +108,7 @@ function TriageRunRow({
   onSelect(): void;
 }) {
   const t = createUiTokens(theme);
-  const badge = runStatusBadgeV2(run);
+  const status = runStatusBadgeV2(run);
   const projectLabel = run.projectName.trim() || run.workspaceName.trim() || "项目";
   const timeLabel = formatCompactTimeV2(run.updatedAt);
 
@@ -122,20 +122,20 @@ function TriageRunRow({
         paddingVertical: space.sm,
         borderRadius: radius.medium,
         borderWidth: stroke.thin,
-        borderColor: selected ? t.accent : "transparent",
-        backgroundColor: selected ? t.accentSoft : pressed ? t.surface2 : "transparent",
-        gap: space.xs,
+        borderColor: selected ? t.border : "transparent",
+        backgroundColor: selected ? t.surface2 : pressed ? t.surface2 : "transparent",
+        gap: 3,
       })}
     >
       <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: space.xs }}>
         <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs, flex: 1, minWidth: 0 }}>
-          <StatusDot theme={theme} tone={badge.tone} size={7} />
+          <StatusDot theme={theme} tone={status.tone} size={6} />
           <Text
             numberOfLines={1}
             style={{
-              color: selected ? t.accent : t.foreground,
+              color: t.foreground,
               fontSize: font.body,
-              fontWeight: selected ? "700" : "600",
+              fontWeight: selected ? "600" : "500",
               flexShrink: 1,
             }}
           >
@@ -146,12 +146,9 @@ function TriageRunRow({
           <Text style={{ color: t.muted, fontSize: 11, flexShrink: 0 }}>{timeLabel}</Text>
         ) : null}
       </View>
-      <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: space.xs }}>
-        <Text numberOfLines={1} style={{ color: t.muted, fontSize: font.small, flexShrink: 1 }}>
-          {projectLabel}
-        </Text>
-        <Badge theme={theme} label={badge.label} tone={badge.tone} />
-      </View>
+      <Text numberOfLines={1} style={{ color: t.muted, fontSize: font.small, paddingLeft: 14 }}>
+        {projectLabel} · {status.label}
+      </Text>
     </Pressable>
   );
 }
@@ -179,18 +176,18 @@ function TriageLegacyRow({
         paddingVertical: space.sm,
         borderRadius: radius.medium,
         borderWidth: stroke.thin,
-        borderColor: selected ? t.accent : "transparent",
-        backgroundColor: selected ? t.accentSoft : pressed ? t.surface2 : "transparent",
-        gap: space.xs,
+        borderColor: selected ? t.border : "transparent",
+        backgroundColor: selected ? t.surface2 : pressed ? t.surface2 : "transparent",
+        gap: 3,
       })}
     >
       <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: space.xs }}>
         <Text
           numberOfLines={1}
           style={{
-            color: selected ? t.accent : t.foreground,
+            color: t.foreground,
             fontSize: font.body,
-            fontWeight: selected ? "700" : "500",
+            fontWeight: selected ? "600" : "400",
             flexShrink: 1,
           }}
         >
@@ -200,12 +197,9 @@ function TriageLegacyRow({
           <Text style={{ color: t.muted, fontSize: 11, flexShrink: 0 }}>{timeLabel}</Text>
         ) : null}
       </View>
-      <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: space.xs }}>
-        <Text numberOfLines={1} style={{ color: t.muted, fontSize: font.small, flexShrink: 1 }}>
-          {item.projectName || "历史项目"}
-        </Text>
-        <Badge theme={theme} label="v1 只读" tone="muted" />
-      </View>
+      <Text numberOfLines={1} style={{ color: t.muted, fontSize: font.small }}>
+        {item.projectName || "历史项目"} · 只读归档
+      </Text>
     </Pressable>
   );
 }
@@ -240,8 +234,8 @@ function TriageGroupHeader({
       })}
     >
       <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs }}>
-        <Icon name={collapsed ? "ChevronRight" : "ChevronDown"} size={14} color={t.muted} />
-        <Text style={{ color: t.muted, fontSize: font.small, fontWeight: "700" }}>{title}</Text>
+        <Icon name={collapsed ? "ChevronRight" : "ChevronDown"} size={13} color={t.muted} />
+        <Text style={{ color: t.muted, fontSize: font.small, fontWeight: "600" }}>{title}</Text>
       </View>
       <Text style={{ color: t.muted, fontSize: font.small }}>{count}</Text>
     </Pressable>
@@ -276,7 +270,7 @@ function TriageQueuePane({
     return (
       <View style={{ padding: space.lg, gap: space.sm }}>
         <Text style={{ color: t.muted, fontSize: font.body }}>
-          {queue.query ? `没有匹配「${queue.query}」的任务。` : "暂无任务，点击下方按钮即可新建。"}
+          {queue.query ? `没有匹配「${queue.query}」的任务。` : "还没有任务，点下面开始第一个。"}
         </Text>
         {queue.query ? (
           <Button theme={theme} size="sm" label="清空搜索" onPress={onClearSearch} />
@@ -306,7 +300,7 @@ function TriageQueuePane({
         if (group.runs.length === 0) return null;
         const collapsed = collapsedOverrides[group.key] ?? group.defaultCollapsed;
         return (
-          <View key={group.key} style={{ gap: space.xs }}>
+          <View key={group.key} style={{ gap: 2 }}>
             <TriageGroupHeader
               theme={theme}
               title={group.title}
@@ -330,7 +324,7 @@ function TriageQueuePane({
       })}
 
       {queue.legacyGroup.runs.length > 0 ? (
-        <View style={{ gap: space.xs }}>
+        <View style={{ gap: 2 }}>
           <TriageGroupHeader
             theme={theme}
             title={queue.legacyGroup.title}
@@ -384,34 +378,31 @@ function LegacyRunDetailPane({
       contentContainerStyle={{
         padding: space.lg,
         gap: space.md,
-        maxWidth: 880,
+        maxWidth: 860,
         width: "100%",
         alignSelf: "center",
       }}
     >
       <View style={{ gap: space.xs }}>
-        <View style={row}>
-          <Badge theme={theme} label="历史任务 · v1 只读" icon="Archive" tone="muted" />
-          <Badge theme={theme} label={item.status} tone="muted" />
-          {item.currentStageId ? <Badge theme={theme} label={item.currentStageId} tone="muted" /> : null}
-        </View>
-        <Text style={{ color: t.foreground, fontSize: font.heading, fontWeight: "700" }}>
-          {item.title.trim() || item.id}
-        </Text>
         <Text style={{ color: t.muted, fontSize: font.small }}>
           {[
+            "历史记录（只读）",
             item.projectName || "历史项目",
-            item.updatedAt ? `更新于 ${new Date(item.updatedAt).toLocaleString()}` : "",
+            item.status,
+            item.updatedAt ? new Date(item.updatedAt).toLocaleString() : "",
           ]
             .filter(Boolean)
             .join(" · ")}
         </Text>
+        <Text style={{ color: t.foreground, fontSize: font.heading, fontWeight: "700" }}>
+          {item.title.trim() || item.id}
+        </Text>
       </View>
 
-      <Card theme={theme}>
-        <Text style={{ color: t.muted, fontSize: font.small, fontWeight: "700" }}>归档摘要</Text>
+      <Card theme={theme} style={{ borderWidth: stroke.thin, borderColor: t.border }}>
+        <Text style={{ color: t.muted, fontSize: font.small, fontWeight: "600" }}>归档摘要</Text>
         <Text selectable style={{ color: t.foreground, fontSize: font.body, lineHeight: 22 }}>
-          {item.summary?.trim() || "该 v1 历史记录无详细摘要。"}
+          {item.summary?.trim() || "该历史记录没有详细摘要。"}
         </Text>
         {prUrl ? (
           <View style={row}>
@@ -427,11 +418,9 @@ function LegacyRunDetailPane({
         ) : null}
       </Card>
 
-      <Notice
-        theme={theme}
-        tone="muted"
-        message="这是软件工厂 v1 留存的只读归档记录，不会自动迁移或修改原数据文件；新任务请使用 v2 流水线创建。"
-      />
+      <Text style={{ color: t.muted, fontSize: font.small, lineHeight: 19 }}>
+        这是旧版留存的只读归档记录，不会修改原有数据。
+      </Text>
     </ScrollView>
   );
 }
@@ -451,7 +440,7 @@ function RunFocusWorkspace({
   const toast = useToast();
   const workspaceLayout = useWorkspaceLayout(run.workspaceId);
   const busy = feed.isRunBusy(run.id);
-  const statusBadge = runStatusBadgeV2(run);
+  const status = runStatusBadgeV2(run);
   const canPause = run.status === "running" && run.phase !== "review";
   const canResume = run.status === "interrupted";
 
@@ -459,7 +448,7 @@ function RunFocusWorkspace({
     try {
       openFactoryV2Panel(workspaceLayout, run.id);
     } catch {
-      toast.show("正在跳转到对应工作区", { variant: "info", durationMs: 1400 });
+      toast.show("正在跳转到对应工作区", { variant: "default", durationMs: 1400 });
     }
     navigation?.openWorkspace({ workspaceId: run.workspaceId, serverId: host.id });
   }
@@ -488,7 +477,7 @@ function RunFocusWorkspace({
         expectedRevision: run.revision,
         action,
       });
-      toast.show(action === "pause" ? "任务已暂停" : "已续跑任务", {
+      toast.show(action === "pause" ? "已暂停" : "已继续执行", {
         variant: "default",
         durationMs: 1600,
       });
@@ -503,13 +492,13 @@ function RunFocusWorkspace({
       contentContainerStyle={{
         padding: layout.compact ? space.md : space.lg,
         gap: space.md,
-        maxWidth: 920,
+        maxWidth: 860,
         width: "100%",
         alignSelf: "center",
       }}
     >
       <View style={{ ...row, justifyContent: "space-between" }}>
-        <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm, flex: 1, minWidth: 0 }}>
+        <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
           <Text
             numberOfLines={1}
             style={{
@@ -521,10 +510,14 @@ function RunFocusWorkspace({
           >
             {runTitleV2(run)}
           </Text>
-          <Badge theme={theme} label={statusBadge.label} tone={statusBadge.tone} />
-          <Text numberOfLines={1} style={{ color: t.muted, fontSize: font.small, flexShrink: 1 }}>
-            {[run.projectName || "项目", formatCompactTimeV2(run.updatedAt)].filter(Boolean).join(" · ")}
-          </Text>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs }}>
+            <StatusDot theme={theme} tone={status.tone} size={6} />
+            <Text numberOfLines={1} style={{ color: t.muted, fontSize: font.small, flexShrink: 1 }}>
+              {[status.label, run.projectName || "项目", formatCompactTimeV2(run.updatedAt)]
+                .filter(Boolean)
+                .join(" · ")}
+            </Text>
+          </View>
         </View>
         <View style={row}>
           {canPause || canResume ? (
@@ -557,7 +550,7 @@ function RunFocusWorkspace({
               variant="ghost"
               icon="FolderOpen"
               label=""
-              accessibilityLabel="打开隔离工作区"
+              accessibilityLabel="打开工作区"
               onPress={openWorkspace}
             />
           ) : null}
@@ -598,12 +591,12 @@ function EmptyWorkbenchPane({
         gap: space.md,
       }}
     >
-      <Icon name="Factory" size={32} color={t.muted} />
+      <Icon name="Factory" size={28} color={t.muted} />
       <Text style={{ color: t.foreground, fontSize: font.heading, fontWeight: "700" }}>
         软件工厂已就绪
       </Text>
-      <Text style={{ color: t.muted, fontSize: font.body, textAlign: "center", maxWidth: 420, lineHeight: 21 }}>
-        选择一个项目即可自动创建隔离 Git Worktree，经历「立项规划 → 开发自证 → 验收交付」三步完成开发。
+      <Text style={{ color: t.muted, fontSize: font.body, textAlign: "center", maxWidth: 400, lineHeight: 21 }}>
+        选一个项目写下需求，先和你定好方向，再自动完成改动与检查，最后由你拍板验收。
       </Text>
       <Button
         theme={theme}
@@ -706,12 +699,14 @@ export function FactoryV2OverviewScreen(props: PluginScreenProps) {
         }}
       >
         <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm }}>
-          <Icon name="Factory" size={18} color={t.accent} />
+          <Icon name="Factory" size={17} color={t.foreground} />
           <Text style={{ color: t.foreground, fontSize: font.title, fontWeight: "700" }}>
             软件工厂
           </Text>
           {queue.counts.needsYou > 0 ? (
-            <Badge theme={theme} label={`${queue.counts.needsYou} 待确认`} tone="warning" />
+            <Text style={{ color: t.muted, fontSize: font.small }}>
+              · {queue.counts.needsYou} 待处理
+            </Text>
           ) : null}
         </View>
 
@@ -725,7 +720,7 @@ export function FactoryV2OverviewScreen(props: PluginScreenProps) {
             justifyContent: "flex-end",
           }}
         >
-          <View style={{ flex: 1, maxWidth: 260, minWidth: 140 }}>
+          <View style={{ flex: 1, maxWidth: 240, minWidth: 140 }}>
             <SearchField
               theme={theme}
               value={query}
@@ -736,7 +731,7 @@ export function FactoryV2OverviewScreen(props: PluginScreenProps) {
           <Button
             theme={theme}
             size="sm"
-            variant="primary"
+            variant="secondary"
             icon="Plus"
             label="新建任务"
             disabled={readOnly}
@@ -772,7 +767,7 @@ export function FactoryV2OverviewScreen(props: PluginScreenProps) {
 
       {!feed.snapshot && !feed.error ? (
         <View style={{ flex: 1, alignItems: "center", justifyContent: "center", padding: space.xl }}>
-          <Text style={{ color: t.muted, fontSize: font.body }}>正在连接主机，加载软件工厂数据…</Text>
+          <Text style={{ color: t.muted, fontSize: font.body }}>正在加载任务列表…</Text>
         </View>
       ) : dualPane ? (
         <View style={{ flex: 1, flexDirection: "row", minHeight: 0 }}>
@@ -817,7 +812,7 @@ export function FactoryV2OverviewScreen(props: PluginScreenProps) {
               size="sm"
               variant="ghost"
               icon="ArrowLeft"
-              label="返回任务列表"
+              label="返回列表"
               onPress={() => setNarrowDetailOpen(false)}
             />
           </View>

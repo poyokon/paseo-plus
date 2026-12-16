@@ -6,8 +6,8 @@ import {
 import { Icon, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
 import { useState } from "react";
 import { Text, View } from "react-native";
-import { Badge, Button, Card, Notice, row } from "../ui/primitives";
-import { createUiTokens, font, space } from "../ui/tokens";
+import { Button, Card, Notice, StatusDot, row } from "../ui/primitives";
+import { createUiTokens, font, space, stroke } from "../ui/tokens";
 import { FactoryV2Drawers } from "./drawers";
 import { FactoryV2FocusCard, FactoryV2PhaseStepper } from "./focus-cards";
 import { pickWorkspaceRunV2, runStatusBadgeV2, runTitleV2 } from "./model";
@@ -42,6 +42,7 @@ function FactoryV2PanelContent(
   const workspaceRun = pickWorkspaceRunV2(feed.runs, workspaceId);
   const run = targetRun ?? workspaceRun;
   const readOnly = feed.connectionState !== "connected" || Boolean(feed.error);
+  const status = run ? runStatusBadgeV2(run) : null;
 
   function handleOpenAgent(agentId: string) {
     try {
@@ -65,7 +66,7 @@ function FactoryV2PanelContent(
         contentContainerStyle={{
           gap: space.md,
           padding: layout.compact ? space.md : space.lg,
-          maxWidth: 960,
+          maxWidth: 860,
           width: "100%",
           alignSelf: "center",
         }}
@@ -83,13 +84,13 @@ function FactoryV2PanelContent(
         ) : null}
 
         {!feed.snapshot && !feed.error ? (
-          <Card theme={theme} compact>
-            <Text style={{ color: t.muted, fontSize: font.body }}>正在加载软件工厂任务…</Text>
+          <Card theme={theme} compact style={{ borderWidth: stroke.thin, borderColor: t.border }}>
+            <Text style={{ color: t.muted, fontSize: font.body }}>正在加载任务…</Text>
           </Card>
-        ) : run ? (
+        ) : run && status ? (
           <>
             <View style={{ ...row, justifyContent: "space-between" }}>
-              <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm, flex: 1, minWidth: 0 }}>
+              <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
                 <Text
                   numberOfLines={1}
                   style={{
@@ -101,14 +102,12 @@ function FactoryV2PanelContent(
                 >
                   {runTitleV2(run)}
                 </Text>
-                <Badge
-                  theme={theme}
-                  label={runStatusBadgeV2(run).label}
-                  tone={runStatusBadgeV2(run).tone}
-                />
-                <Text numberOfLines={1} style={{ color: t.muted, fontSize: font.small, flexShrink: 1 }}>
-                  {run.projectName || workspace?.projectDisplayName || "项目"}
-                </Text>
+                <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs }}>
+                  <StatusDot theme={theme} tone={status.tone} size={6} />
+                  <Text numberOfLines={1} style={{ color: t.muted, fontSize: font.small, flexShrink: 1 }}>
+                    {status.label} · {run.projectName || workspace?.projectDisplayName || "项目"}
+                  </Text>
+                </View>
               </View>
               <View style={row}>
                 {run.activeAgentId ? (
@@ -156,23 +155,23 @@ function FactoryV2PanelContent(
             <FactoryV2Drawers key={run.id} theme={theme} run={run} />
           </>
         ) : (
-          <Card theme={theme}>
+          <Card theme={theme} style={{ borderWidth: stroke.thin, borderColor: t.border }}>
             <View style={{ alignItems: "flex-start", gap: space.md, paddingVertical: space.sm }}>
               <View style={row}>
-                <Icon name="Factory" size={20} color={t.accent} />
+                <Icon name="Factory" size={18} color={t.muted} />
                 <Text style={{ color: t.foreground, fontSize: font.title, fontWeight: "700" }}>
-                  当前工作区暂无软件工厂任务
+                  这个工作区还没有任务
                 </Text>
               </View>
               <Text style={{ color: t.muted, fontSize: font.body, lineHeight: 21 }}>
-                启动任务后将基于{workspace?.projectDisplayName ? `「${workspace.projectDisplayName}」` : "所选项目"}自动创建隔离 Git Worktree，经历「立项规划 → 开发自证 → 验收交付」三步交付。
+                基于{workspace?.projectDisplayName ? `「${workspace.projectDisplayName}」` : "当前项目"}自动在独立分支上完成规划、修改和检查，最后由你验收。
               </Text>
               <View style={row}>
                 <Button
                   theme={theme}
                   variant="primary"
                   icon="Plus"
-                  label="为当前项目启动工厂任务"
+                  label="为当前项目新建任务"
                   disabled={readOnly}
                   onPress={() => setStartOpen(true)}
                 />
@@ -180,7 +179,7 @@ function FactoryV2PanelContent(
                   theme={theme}
                   variant="ghost"
                   icon="ExternalLink"
-                  label="打开软件工厂总览"
+                  label="打开总览"
                   onPress={() => {
                     feed.openOverview();
                   }}

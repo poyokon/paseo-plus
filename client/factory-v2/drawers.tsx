@@ -11,7 +11,7 @@ import {
   type FactoryV2Diff,
   type FactoryV2EventActor,
 } from "../../shared/factory-v2";
-import { Badge, Button, Notice, row } from "../ui/primitives";
+import { Badge, Button, row } from "../ui/primitives";
 import { createUiTokens, font, radius, space, stroke } from "../ui/tokens";
 import { formatCompactTimeV2, formatDurationMs, safeUrlV2 } from "./model";
 import { useFactoryV2Feed } from "./store";
@@ -294,9 +294,23 @@ export function FactoryV2Drawers({
             </View>
 
             {diffError ? (
-              <Notice theme={theme} tone="danger" message={diffError}>
-                <Button theme={theme} size="sm" label="重试" onPress={() => void loadDiff()} />
-              </Notice>
+              <View
+                style={{
+                  backgroundColor: t.surface0,
+                  borderColor: t.border,
+                  borderWidth: stroke.thin,
+                  borderRadius: radius.medium,
+                  padding: space.md,
+                  gap: space.sm,
+                }}
+              >
+                <Text selectable style={{ color: t.muted, fontSize: font.small, lineHeight: 19 }}>
+                  暂时无法加载改动详情（{diffError}），不影响上方验收或交付操作。
+                </Text>
+                <View style={row}>
+                  <Button theme={theme} size="sm" variant="secondary" label="重试加载 Diff" onPress={() => void loadDiff()} />
+                </View>
+              </View>
             ) : null}
 
             {diffLoading && !activeDiff ? (

@@ -4,7 +4,7 @@ import { Icon, Modal, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import { useMemo, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import type { FactoryRunV2 } from "../../shared/factory-v2";
-import { Badge, Button, Notice, SearchField, row } from "../ui/primitives";
+import { Button, Notice, SearchField, row } from "../ui/primitives";
 import { createUiTokens, fieldStyle, font, radius, space, stroke } from "../ui/tokens";
 import { useFactoryV2Feed } from "./store";
 
@@ -68,23 +68,23 @@ function ProjectPickerRow({
         gap: space.sm,
         paddingHorizontal: space.md,
         paddingVertical: space.sm,
-        minHeight: 48,
+        minHeight: 46,
         borderRadius: radius.medium,
         borderWidth: stroke.thin,
-        borderColor: selected ? t.accent : t.border,
-        backgroundColor: selected ? t.accentSoft : pressed ? t.surface2 : t.surface0,
+        borderColor: selected ? t.foreground : t.border,
+        backgroundColor: selected ? t.surface2 : pressed ? t.surface2 : t.surface0,
         opacity: disabled ? 0.5 : 1,
       })}
     >
       <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm, flex: 1, minWidth: 0 }}>
-        <Icon name={isGit ? "GitBranch" : "Folder"} size={15} color={selected ? t.accent : t.muted} />
+        <Icon name={isGit ? "GitBranch" : "Folder"} size={14} color={selected ? t.foreground : t.muted} />
         <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
           <Text
             numberOfLines={1}
             style={{
-              color: selected ? t.accent : t.foreground,
+              color: t.foreground,
               fontSize: font.body,
-              fontWeight: selected ? "700" : "600",
+              fontWeight: selected ? "600" : "500",
             }}
           >
             {project.displayName}
@@ -94,11 +94,11 @@ function ProjectPickerRow({
           </Text>
         </View>
       </View>
-      <Badge
-        theme={theme}
-        label={isGit ? (selected ? "已选" : "Git") : "非 Git"}
-        tone={selected ? "info" : isGit ? "muted" : "warning"}
-      />
+      {selected ? (
+        <Icon name="Check" size={15} color={t.foreground} />
+      ) : !isGit ? (
+        <Text style={{ color: t.warning, fontSize: font.small }}>非 Git</Text>
+      ) : null}
     </Pressable>
   );
 }
@@ -134,11 +134,11 @@ function SelectedProjectSubmitBar({
         <Notice
           theme={theme}
           tone="warning"
-          message={`「${project.displayName}」不是 Git 仓库，无法创建隔离 Worktree，请选择 Git 项目。`}
+          message={`「${project.displayName}」不是 Git 仓库，请选择 Git 项目。`}
         />
       ) : (
         <Text style={{ color: t.muted, fontSize: font.small }}>
-          已选项目：{project.displayName}
+          目标项目：{project.displayName}
         </Text>
       )}
       <View style={{ ...row, justifyContent: "flex-end" }}>
@@ -146,8 +146,7 @@ function SelectedProjectSubmitBar({
         <Button
           theme={theme}
           variant="primary"
-          icon="Play"
-          label={submitting ? "正在创建 Worktree 并启动…" : "创建隔离 Worktree 并启动"}
+          label={submitting ? "正在准备…" : "开始规划"}
           busy={submitting}
           disabled={blocked}
           onPress={() => onSubmit(projectRef.id)}
@@ -222,7 +221,7 @@ function StartModalForm({
         requirement: requirement.trim(),
         baseBranch: baseBranch.trim() || undefined,
       });
-      toast.show("已创建隔离 Worktree，开始立项规划", { variant: "success", durationMs: 2000 });
+      toast.show("已开始规划方案", { variant: "default", durationMs: 1800 });
       onStarted(run);
     } catch (error) {
       const message = error instanceof Error && error.message.trim() ? error.message : "启动任务失败";
@@ -233,11 +232,9 @@ function StartModalForm({
 
   return (
     <View style={{ gap: space.md }}>
-      <Notice
-        theme={theme}
-        tone="info"
-        message="启动后将自动为所选项目创建独立的 Git Worktree 工作区，全程不修改主工作区文件。"
-      />
+      <Text style={{ color: t.muted, fontSize: font.small, lineHeight: 19 }}>
+        会自动在独立分支上开展，不影响你正在写的代码。
+      </Text>
 
       {readOnly ? (
         <Notice theme={theme} tone="warning" message="主机连接未就绪，暂时无法新建任务。" />
@@ -245,8 +242,8 @@ function StartModalForm({
 
       <View style={{ gap: space.sm }}>
         <View style={{ ...row, justifyContent: "space-between" }}>
-          <Text style={{ color: t.foreground, fontSize: font.small, fontWeight: "700" }}>
-            选择目标项目
+          <Text style={{ color: t.foreground, fontSize: font.small, fontWeight: "600" }}>
+            选择项目
           </Text>
           <Text style={{ color: t.muted, fontSize: font.small }}>
             共 {allProjectRefs.length} 个项目
@@ -267,20 +264,19 @@ function StartModalForm({
           <Notice
             theme={theme}
             tone="warning"
-            message="之前选中的项目已不在当前主机列表中，请重新选择一个项目。"
+            message="之前选中的项目已不在列表中，请重新选择。"
           />
         ) : null}
 
         {allProjectRefs.length === 0 ? (
-          <Notice
-            theme={theme}
-            tone="muted"
-            message="当前主机暂无可用项目，请先在 Paseo 侧边栏添加 Git 项目后再启动任务。"
-          />
+          <Text style={{ color: t.muted, fontSize: font.small }}>
+            当前主机暂无可用项目，请先在侧边栏添加 Git 项目。
+          </Text>
         ) : filteredProjectRefs.length === 0 ? (
-          <Notice theme={theme} tone="muted" message={`没有匹配「${search.trim()}」的项目。`}>
-            <Button theme={theme} size="sm" label="清空搜索" onPress={() => setSearch("")} />
-          </Notice>
+          <View style={row}>
+            <Text style={{ color: t.muted, fontSize: font.small }}>没有匹配「{search.trim()}」的项目。</Text>
+            <Button theme={theme} size="sm" variant="ghost" label="清空搜索" onPress={() => setSearch("")} />
+          </View>
         ) : (
           <View style={{ gap: space.xs }}>
             {filteredProjectRefs.map((ref) => (
@@ -301,8 +297,8 @@ function StartModalForm({
       </View>
 
       <View style={{ gap: space.xs }}>
-        <Text style={{ color: t.foreground, fontSize: font.small, fontWeight: "700" }}>
-          任务需求
+        <Text style={{ color: t.foreground, fontSize: font.small, fontWeight: "600" }}>
+          想做什么
         </Text>
         <TextInput
           accessibilityLabel="任务需求"
@@ -311,25 +307,25 @@ function StartModalForm({
             setRequirement(value);
             if (submitError) setSubmitError(null);
           }}
-          placeholder="描述目标、范围和期望的验收效果…"
+          placeholder="写下目标、范围和希望达到的效果…"
           placeholderTextColor={t.muted}
           multiline
           editable={!disabled}
-          style={[fieldStyle(theme), { minHeight: 112, textAlignVertical: "top" }]}
+          style={[fieldStyle(theme), { minHeight: 104, textAlignVertical: "top" }]}
         />
       </View>
 
       <View style={{ gap: space.sm }}>
         <View style={{ gap: space.xs }}>
-          <Text style={{ color: t.muted, fontSize: font.small, fontWeight: "600" }}>
-            任务标题（可选）
+          <Text style={{ color: t.muted, fontSize: font.small, fontWeight: "500" }}>
+            标题（可选）
           </Text>
           <TextInput
             accessibilityLabel="任务标题"
             value={title}
             onChangeText={setTitle}
             maxLength={120}
-            placeholder="留空自动从需求摘要生成"
+            placeholder="留空自动生成"
             placeholderTextColor={t.muted}
             editable={!disabled}
             style={fieldStyle(theme)}
@@ -337,8 +333,8 @@ function StartModalForm({
         </View>
 
         <View style={{ gap: space.xs }}>
-          <Text style={{ color: t.muted, fontSize: font.small, fontWeight: "600" }}>
-            基线分支（可选）
+          <Text style={{ color: t.muted, fontSize: font.small, fontWeight: "500" }}>
+            基于哪个分支（可选）
           </Text>
           <TextInput
             accessibilityLabel="基线分支"
@@ -372,8 +368,7 @@ function StartModalForm({
           <Button
             theme={theme}
             variant="primary"
-            icon="Play"
-            label="创建隔离 Worktree 并启动"
+            label="开始规划"
             disabled
             onPress={() => {}}
           />

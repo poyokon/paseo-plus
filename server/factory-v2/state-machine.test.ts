@@ -33,6 +33,7 @@ const loader = registerHooks({
 
 const { FACTORY_V2_MAX_REWORK, FactoryRunV2Schema } = await import("../../shared/factory-v2");
 const {
+  NO_CHECK_RUNS_UNVERIFIED_NOTE,
   approvePlan,
   bindSlotAgent,
   completeDelivery,
@@ -45,6 +46,7 @@ const {
   recordCheckRun,
   recordPlan,
   recordPreview,
+  recordProgress,
   recordReview,
   requestChangesFromReview,
   resumeRun,
@@ -721,4 +723,65 @@ test("loadLegacyV1Summaries reads v1 factory-runs.json strictly read-only withou
   assert.equal(afterStat.mtimeMs, beforeStat.mtimeMs, "legacy v1 file mtime must never change");
 
   assert.deepEqual(await loadLegacyV1Summaries(join(dir, "missing.json")), []);
+});
+
+test("recordReview enforces Vacuously True guard when checkRuns is empty and recordProgress records live events", () => {
+  const created = makeRun({ skipPlanConfirm: true });
+  const planned = recordPlan(created, makePlan(), T1);
+  const builtNoChecks = recordBuild(planned, makeBuild(), T2);
+  assert.equal(builtNoChecks.checkRuns.length, 0);
+
+  const reworkNoChecks = recordReview(
+    builtNoChecks,
+    makeReview({ verdict: "rework", blockers: ["P1: needs fix"], unverified: [] }),
+    T3,
+  );
+  assert.equal(reworkNoChecks.phase, "build");
+  assert.deepEqual(reworkNoChecks.review?.unverified, [], "rework staying in build must not add review-ready note");
+
+  const rebuiltNoChecks = recordBuild(reworkNoChecks, makeBuild({ summary: "Fixed" }), T4);
+  const approvedNoChecks = assertValid(
+    recordReview(rebuiltNoChecks, makeReview({ verdict: "approved", unverified: [] }), T5),
+    rebuiltNoChecks.revision + 1,
+  );
+  assert.equal(approvedNoChecks.phase, "review");
+  assert.equal(approvedNoChecks.status, "ready");
+  assert.deepEqual(approvedNoChecks.review?.unverified, [NO_CHECK_RUNS_UNVERIFIED_NOTE]);
+
+  const builtAlreadyNoted = recordBuild(recordPlan(makeRun({ skipPlanConfirm: true }), makePlan(), T1), makeBuild(), T2);
+  const approvedDeduped = recordReview(
+    builtAlreadyNoted,
+    makeReview({ verdict: "approved", unverified: [NO_CHECK_RUNS_UNVERIFIED_NOTE] }),
+    T3,
+  );
+  assert.deepEqual(
+    approvedDeduped.review?.unverified,
+    [NO_CHECK_RUNS_UNVERIFIED_NOTE],
+    "unverified note must be deduplicated",
+  );
+
+  const builtZeroCap = recordBuild(
+    recordPlan(makeRun({ skipPlanConfirm: true, maxRework: 0 }), makePlan(), T1),
+    makeBuild(),
+    T2,
+  );
+  const capHandoffNoChecks = recordReview(
+    builtZeroCap,
+    makeReview({ verdict: "rework", blockers: ["P0: blocker"], unverified: ["Manual E2E pending"] }),
+    T3,
+  );
+  assert.equal(capHandoffNoChecks.phase, "review");
+  assert.deepEqual(capHandoffNoChecks.review?.unverified, ["Manual E2E pending", NO_CHECK_RUNS_UNVERIFIED_NOTE]);
+
+  const readyWithChecks = toStage3Ready();
+  assert.deepEqual(readyWithChecks.review?.unverified, [], "checked runs must not receive empty-check warning");
+
+  const withProgress = assertValid(recordProgress(created, "planner", "slot_started", "正在了解项目", T1), 1);
+  assert.equal(withProgress.events.at(-1)?.kind, "slot_started");
+  assert.equal(withProgress.events.at(-1)?.detail, "正在了解项目");
+  const blankDetailProgress = assertValid(recordProgress(withProgress, "host", "heartbeat", "   ", T2), 2);
+  assert.equal(blankDetailProgress.events.at(-1)?.detail, "heartbeat");
+
+  const done = completeDelivery(readyWithChecks, readyWithChecks.revision, makeDelivery(), T6);
+  assert.throws(() => recordProgress(done, "host", "slot_started", "late", T6), /终态/);
 });

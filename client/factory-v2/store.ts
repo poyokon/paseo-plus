@@ -212,7 +212,11 @@ export function createFactoryV2Store(
   const known = new Set<string>();
   const removed = new Map<string, string>();
   const busyCounts = new Map<string, number>();
+  const revisionFloor = new Map<string, number>();
+  const optimisticRuns = new Map<string, { token: number; baseRevision: number; run: FactoryRunV2 }>();
 
+  let confirmedSnapshot: FactoryV2Snapshot | null = null;
+  let optimisticSeq = 0;
   let initialized = false;
   let generation = 0;
   let refreshId = 0;
@@ -236,6 +240,36 @@ export function createFactoryV2Store(
       slotBindings: { ...EMPTY_SLOT_BINDINGS },
       settings: DEFAULT_FACTORY_V2_SETTINGS,
     };
+  }
+
+  function projectSnapshot(base: FactoryV2Snapshot | null): FactoryV2Snapshot | null {
+    if (!base) return null;
+    if (optimisticRuns.size === 0) return base;
+    let changed = false;
+    const projected = base.runs.map((run) => {
+      const optimistic = optimisticRuns.get(run.id);
+      if (optimistic && run.revision <= optimistic.baseRevision) {
+        changed = true;
+        return optimistic.run;
+      }
+      return run;
+    });
+    return changed ? { ...base, runs: projected.sort(newestRunsFirstV2) } : base;
+  }
+
+  function recordConfirmedRevision(run: FactoryRunV2): boolean {
+    const floor = revisionFloor.get(run.id);
+    if (floor !== undefined && run.revision < floor) {
+      return false;
+    }
+    if (floor === undefined || run.revision > floor) {
+      revisionFloor.set(run.id, run.revision);
+    }
+    const optimistic = optimisticRuns.get(run.id);
+    if (optimistic && run.revision > optimistic.baseRevision) {
+      optimisticRuns.delete(run.id);
+    }
+    return true;
   }
 
   function openOverview(runId?: string): boolean {
@@ -302,14 +336,18 @@ export function createFactoryV2Store(
 
   function applyRun(run: FactoryRunV2): void {
     removed.delete(run.id);
-    const current = feed.snapshot;
+    if (!recordConfirmedRevision(run)) {
+      return;
+    }
+    const current = confirmedSnapshot;
     if (!current?.runs.some((item) => item.id === run.id)) {
       unconfirmed.add(run.id);
     }
     known.add(run.id);
     const runs = mergeRunsV2(current?.runs ?? [], [run]);
+    confirmedSnapshot = snapshotWithRuns(current, runs);
     publish({
-      snapshot: snapshotWithRuns(current, runs),
+      snapshot: projectSnapshot(confirmedSnapshot),
       lastSyncedAt: new Date().toISOString(),
     });
   }
@@ -322,11 +360,14 @@ export function createFactoryV2Store(
       removed.set(id, removedAt);
       unconfirmed.delete(id);
       known.delete(id);
+      optimisticRuns.delete(id);
+      revisionFloor.delete(id);
     }
-    if (feed.snapshot) {
-      const runs = feed.snapshot.runs.filter((run) => !ids.has(run.id));
+    if (confirmedSnapshot) {
+      const runs = confirmedSnapshot.runs.filter((run) => !ids.has(run.id));
+      confirmedSnapshot = { ...confirmedSnapshot, runs };
       publish({
-        snapshot: { ...feed.snapshot, runs },
+        snapshot: projectSnapshot(confirmedSnapshot),
         lastSyncedAt: removedAt,
       });
     }
@@ -341,7 +382,7 @@ export function createFactoryV2Store(
   }
 
   function receive(snapshot: FactoryV2Snapshot, live: boolean): void {
-    const current = feed.snapshot;
+    const current = confirmedSnapshot;
     const snapshotUpdatedAt = snapshot.updatedAt ?? "";
     const currentUpdatedAt = current?.updatedAt ?? "";
     const older =
@@ -366,6 +407,7 @@ export function createFactoryV2Store(
           older ||
           incomingIds.has(run.id) ||
           unconfirmed.has(run.id) ||
+          optimisticRuns.has(run.id) ||
           (snapshotUpdatedAt.length > 0 && run.updatedAt >= snapshotUpdatedAt),
       ) ?? [];
 
@@ -374,12 +416,16 @@ export function createFactoryV2Store(
       const allowAfterRemoval =
         removedAt === undefined ||
         (snapshotUpdatedAt.length > 0 && snapshotUpdatedAt > removedAt);
-      return allowAfterRemoval && (!older || previous.some((item) => item.id === run.id));
+      if (!allowAfterRemoval || (older && !previous.some((item) => item.id === run.id))) {
+        return false;
+      }
+      return recordConfirmedRevision(run);
     });
 
     const runs = mergeRunsV2(previous, incoming);
     const baseSnapshot = older && current ? current : snapshot;
-    const nextSnapshot: FactoryV2Snapshot = { ...baseSnapshot, runs };
+    confirmedSnapshot = { ...baseSnapshot, runs };
+    const nextSnapshot = projectSnapshot(confirmedSnapshot) ?? confirmedSnapshot;
 
     publish({
       snapshot: nextSnapshot,
@@ -418,6 +464,45 @@ export function createFactoryV2Store(
     }
   }
 
+  async function runOptimisticMutation(
+    runId: string,
+    fallbackError: string,
+    buildOptimistic: (base: FactoryRunV2, nowIso: string) => FactoryRunV2,
+    executor: () => Promise<FactoryRunV2>,
+  ): Promise<FactoryRunV2> {
+    const base = confirmedSnapshot?.runs.find((item) => item.id === runId) ?? null;
+    const token = ++optimisticSeq;
+    if (base) {
+      const nowIso = new Date().toISOString();
+      optimisticRuns.set(runId, {
+        token,
+        baseRevision: base.revision,
+        run: buildOptimistic(base, nowIso),
+      });
+      publish({ snapshot: projectSnapshot(confirmedSnapshot) });
+    }
+    const clearOptimistic = () => {
+      if (optimisticRuns.get(runId)?.token === token) {
+        optimisticRuns.delete(runId);
+        return true;
+      }
+      return false;
+    };
+    return runAction([runId], fallbackError, async () => {
+      try {
+        const confirmed = await executor();
+        clearOptimistic();
+        applyRun(confirmed);
+        return confirmed;
+      } catch (error) {
+        if (clearOptimistic()) {
+          publish({ snapshot: projectSnapshot(confirmedSnapshot) });
+        }
+        throw error;
+      }
+    });
+  }
+
   async function startRun(input: FactoryV2StartRunInput): Promise<FactoryRunV2> {
     if (feed.actionError !== null) {
       publish({ actionError: null });
@@ -438,55 +523,121 @@ export function createFactoryV2Store(
   }
 
   async function approvePlan(input: FactoryV2ApprovePlanInput): Promise<FactoryRunV2> {
-    return runAction([input.runId], "批准方案失败", async () => {
-      const result = await client.rpc(factoryV2ApprovePlanRpc, input);
-      applyRun(result.run);
-      return result.run;
-    });
+    return runOptimisticMutation(
+      input.runId,
+      "批准方案失败",
+      (base, nowIso) => ({
+        ...base,
+        phase: "build",
+        status: "running",
+        activeSlot: "builder",
+        planAnswers: input.answers ? { ...base.planAnswers, ...input.answers } : base.planAnswers,
+        lastError: null,
+        updatedAt: nowIso,
+      }),
+      async () => (await client.rpc(factoryV2ApprovePlanRpc, input)).run,
+    );
   }
 
   async function revisePlan(input: FactoryV2RevisePlanInput): Promise<FactoryRunV2> {
-    return runAction([input.runId], "提交重规划意见失败", async () => {
-      const result = await client.rpc(factoryV2RevisePlanRpc, input);
-      applyRun(result.run);
-      return result.run;
-    });
+    return runOptimisticMutation(
+      input.runId,
+      "提交调整意见失败",
+      (base, nowIso) => ({
+        ...base,
+        phase: "prepare",
+        status: "running",
+        activeSlot: "planner",
+        lastError: null,
+        updatedAt: nowIso,
+      }),
+      async () => (await client.rpc(factoryV2RevisePlanRpc, input)).run,
+    );
   }
 
   async function acceptRun(input: FactoryV2AcceptRunInput): Promise<FactoryRunV2> {
-    return runAction([input.runId], "采纳交付失败", async () => {
-      const result = await client.rpc(factoryV2AcceptRunRpc, input);
-      applyRun(result.run);
-      return result.run;
-    });
+    return runOptimisticMutation(
+      input.runId,
+      "采纳交付失败",
+      (base, nowIso) => ({
+        ...base,
+        phase: "done",
+        status: "done",
+        activeSlot: null,
+        lastError: null,
+        completedAt: nowIso,
+        updatedAt: nowIso,
+        delivery: {
+          mode: input.mode,
+          targetBranch: input.targetBranch ?? null,
+          prUrl: null,
+          commitSha: base.review?.commitSha ?? base.build?.commitSha ?? null,
+          worktreeCleaned: Boolean(input.cleanupWorktree),
+          summary: "正在完成交付…",
+          at: nowIso,
+        },
+      }),
+      async () => (await client.rpc(factoryV2AcceptRunRpc, input)).run,
+    );
   }
 
   async function requestChanges(input: FactoryV2RequestChangesParams): Promise<FactoryRunV2> {
-    return runAction([input.runId], "提交修改要求失败", async () => {
-      const result = await client.rpc(factoryV2RequestChangesRpc, {
-        ...input,
-        feedback: input.feedback ?? "",
-        selectedAdvisories: input.selectedAdvisories ?? [],
-      });
-      applyRun(result.run);
-      return result.run;
-    });
+    return runOptimisticMutation(
+      input.runId,
+      "提交修改要求失败",
+      (base, nowIso) => ({
+        ...base,
+        phase: "build",
+        status: "running",
+        activeSlot: "builder",
+        reworkRound: 0,
+        lastError: null,
+        updatedAt: nowIso,
+      }),
+      async () =>
+        (
+          await client.rpc(factoryV2RequestChangesRpc, {
+            ...input,
+            feedback: input.feedback ?? "",
+            selectedAdvisories: input.selectedAdvisories ?? [],
+          })
+        ).run,
+    );
   }
 
   async function discardRun(input: FactoryV2DiscardRunInput): Promise<FactoryRunV2> {
-    return runAction([input.runId], "放弃任务失败", async () => {
-      const result = await client.rpc(factoryV2DiscardRunRpc, input);
-      applyRun(result.run);
-      return result.run;
-    });
+    return runOptimisticMutation(
+      input.runId,
+      "放弃任务失败",
+      (base, nowIso) => ({
+        ...base,
+        phase: "canceled",
+        status: "canceled",
+        activeSlot: null,
+        lastError: null,
+        completedAt: nowIso,
+        updatedAt: nowIso,
+      }),
+      async () => (await client.rpc(factoryV2DiscardRunRpc, input)).run,
+    );
   }
 
   async function controlRun(input: FactoryV2ControlRunInput): Promise<FactoryRunV2> {
-    return runAction([input.runId], "控制任务失败", async () => {
-      const result = await client.rpc(factoryV2ControlRunRpc, input);
-      applyRun(result.run);
-      return result.run;
-    });
+    return runOptimisticMutation(
+      input.runId,
+      "控制任务失败",
+      (base, nowIso) => ({
+        ...base,
+        status: input.action === "pause" ? "interrupted" : "running",
+        activeSlot:
+          input.action === "pause"
+            ? null
+            : base.activeSlot ?? (base.phase === "prepare" ? "planner" : base.phase === "build" ? "builder" : null),
+        lastError: input.action === "pause" ? base.lastError : null,
+        updatedAt: nowIso,
+      }),
+      async () => (await client.rpc(factoryV2ControlRunRpc, input)).run,
+    );
   }
 
   async function runChecks(input: FactoryV2RunChecksInput): Promise<FactoryV2RunChecksResult> {
@@ -583,6 +734,8 @@ export function createFactoryV2Store(
     refreshId += 1;
     failures = 0;
     busyCounts.clear();
+    optimisticRuns.clear();
+    revisionFloor.clear();
     startingCount = 0;
     feed = {
       ...feed,

@@ -55,6 +55,7 @@ import {
   recordCheckRun,
   recordPlan,
   recordPreview,
+  recordProgress,
   recordReview,
   requestChangesFromReview,
   resumeRun,
@@ -137,6 +138,14 @@ function expectedToolForSlot(slot: FactoryV2Slot): FactoryV2ToolName {
   if (slot === "planner") return FACTORY_V2_TOOL_NAMES.submitPlan;
   if (slot === "builder") return FACTORY_V2_TOOL_NAMES.submitBuild;
   return FACTORY_V2_TOOL_NAMES.submitReview;
+}
+
+function progressDetailForSlot(slot: FactoryV2Slot, reworkRound: number): string {
+  if (slot === "planner") return "正在了解项目";
+  if (slot === "builder") {
+    return reworkRound > 0 ? `正在实现返工改动（第 ${reworkRound} 轮）` : "正在实现改动";
+  }
+  return "正在做独立复核";
 }
 
 function latestUserFeedback(run: FactoryRunV2, kind: string): string | null {
@@ -513,6 +522,21 @@ export class FactoryV2Runner {
         waitResult = await this.raceWaitForFinish(agent, signal);
         continue;
       }
+      await this.enqueue(run.id, async () => {
+        if (!isCurrent() || signal.aborted) return;
+        const latest = this.runs.get(run.id);
+        if (!latest || latest.status !== "running") return;
+        await this.commitRun(
+          recordProgress(
+            latest,
+            slot,
+            "permission_waiting",
+            `正在等待权限确认：${pending.title ?? pending.name}`,
+            this.now(),
+          ),
+        );
+      });
+      if (!isCurrent() || signal.aborted) return null;
       void this.notify({
         title: "软件工厂｜等待会话权限",
         body: `「${run.title}」的${FACTORY_V2_SLOT_LABELS[slot]}岗位正在等待权限确认：${pending.title ?? pending.name}`,
@@ -847,12 +871,15 @@ export class FactoryV2Runner {
     await this.ensureLoaded();
     if (paseo) this.lastPaseo = paseo;
     return this.enqueue(input.runId, async () => {
-      const current = this.requireRun(input.runId);
+      let current = this.requireRun(input.runId);
       const command = await this.resolveCheckCommand(current, input.command);
       let checkRun: FactoryV2CheckRun | null = null;
       let preview: FactoryV2Preview | undefined;
 
       if (command) {
+        current = await this.commitRun(
+          recordProgress(current, "host", "check_started", `正在运行验证检查：${command}`, this.now()),
+        );
         checkRun = await this.hostChecks.runHostCheck({
           runId: current.id,
           cwd: current.cwd,
@@ -1244,6 +1271,16 @@ export class FactoryV2Runner {
         const prompt = buildSlotPrompt(current, slot, detectedCommands);
         const tracker: SubmissionTracker = { slot, expectedTool, received: false };
         this.pendingSubmissions.set(runId, tracker);
+
+        await this.enqueue(runId, async () => {
+          if (!isCurrent()) return;
+          const latest = this.runs.get(runId);
+          if (!latest || latest.status !== "running" || latest.activeSlot !== slot) return;
+          await this.commitRun(
+            recordProgress(latest, slot, "slot_started", progressDetailForSlot(slot, latest.reworkRound), this.now()),
+          );
+        });
+        if (!isCurrent()) return;
 
         const agent = await this.resolveOrCreateSlotAgent(current, slot, prompt, paseo);
         if (!isCurrent()) return;

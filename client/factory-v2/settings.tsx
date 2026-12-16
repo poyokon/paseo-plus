@@ -19,7 +19,7 @@ import {
   type FactoryV2Settings,
   type FactoryV2Slot,
 } from "../../shared/factory-v2";
-import { Button, Notice, row } from "../ui/primitives";
+import { Button, Notice, StatusDot, row } from "../ui/primitives";
 import { SettingsFeedback, SettingsPage } from "../ui/settings-page";
 import { createUiTokens, fieldStyle, font, space } from "../ui/tokens";
 import { patchFactoryV2Settings, slotBindingSummaryV2 } from "./model";
@@ -28,9 +28,9 @@ import { factoryV2SettingsRpc, useFactoryV2Feed } from "./store";
 const AUTO_SLOT_VALUE = "__auto__";
 
 const SLOT_HINTS: Record<FactoryV2Slot, string> = {
-  planner: "负责分析代码库、识别验证命令并起草实施方案（强制关闭 plan_mode 防止卡死）。",
-  builder: "负责在隔离 Worktree 中编码实现，并调用宿主实跑检查与构建。",
-  reviewer: "负责独立审查代码改动与实跑结果，建议选择与编码不同的模型实现交叉复核。",
+  planner: "负责看代码并整理一份简短方案供你拍板。",
+  builder: "负责在独立分支上写改动并跑自动检查。",
+  reviewer: "负责独立把关，建议选与写代码不同的模型。",
 };
 
 const PREVIEW_TTL_OPTIONS = [
@@ -182,6 +182,7 @@ function RemoteDockerEditor({
 }
 
 export function FactoryV2SettingsScreen({ theme, layout }: PluginSurfaceProps) {
+  const t = createUiTokens(theme);
   const settings = useSettings(factoryV2Settings);
   const readRpc = useRpc(factoryV2SettingsRpc.read);
   const feed = useFactoryV2Feed();
@@ -267,12 +268,13 @@ export function FactoryV2SettingsScreen({ theme, layout }: PluginSurfaceProps) {
             </Notice>
           ) : null}
 
-          <SettingsSection title="三角色模型绑定">
-            <Notice
-              theme={theme}
-              tone={bindingOverview.isDualModel ? "success" : "warning"}
-              message={bindingOverview.summaryText}
-            />
+          <SettingsSection title="模型分配">
+            <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs, paddingHorizontal: 2 }}>
+              <StatusDot theme={theme} tone={bindingOverview.isDualModel ? "success" : "muted"} size={6} />
+              <Text style={{ color: t.muted, fontSize: font.small, flex: 1, lineHeight: 19 }}>
+                {bindingOverview.summaryText}
+              </Text>
+            </View>
             <SettingsCard>
               {FACTORY_V2_SLOTS.map((slot) => {
                 const configured = values.slotProfileIds[slot] ?? null;
@@ -285,7 +287,7 @@ export function FactoryV2SettingsScreen({ theme, layout }: PluginSurfaceProps) {
                 const resolvedProfile = bindingOverview.slots[slot];
                 const resolvedHint =
                   configured === null && resolvedProfile
-                    ? `当前自动解析：${formatProfileOptionLabel(resolvedProfile)}。${SLOT_HINTS[slot]}`
+                    ? `当前自动选用：${formatProfileOptionLabel(resolvedProfile)}。${SLOT_HINTS[slot]}`
                     : SLOT_HINTS[slot];
                 return (
                   <SettingsSelect
@@ -308,18 +310,18 @@ export function FactoryV2SettingsScreen({ theme, layout }: PluginSurfaceProps) {
             </SettingsCard>
           </SettingsSection>
 
-          <SettingsSection title="工作台与清理">
+          <SettingsSection title="习惯与清理">
             <SettingsCard>
               <SettingsSwitch
                 label="自动打开看板"
-                hint="任务启动后自动在对应工作区旁打开软件工厂面板。"
+                hint="任务启动后自动在工作区旁打开进度面板。"
                 value={values.autoOpenPanel}
                 disabled={readOnly}
                 onValueChange={(value) => update({ autoOpenPanel: value })}
               />
               <SettingsSwitch
-                label="交付/放弃后自动清理 Worktree"
-                hint="默认开启；验收交付时也可针对单次任务覆盖此选项。"
+                label="完成后自动清理临时目录"
+                hint="交付或放弃后自动清理独立工作目录；验收时也可单次覆盖。"
                 value={values.cleanupWorktreeOnFinish}
                 disabled={readOnly}
                 onValueChange={(value) => update({ cleanupWorktreeOnFinish: value })}
@@ -345,7 +347,7 @@ export function FactoryV2SettingsScreen({ theme, layout }: PluginSurfaceProps) {
               <SettingsCard>
                 <SettingsSwitch
                   label="启用远端 Docker 预览与测试"
-                  hint="仅在项目 .paseo-factory.json 显式配置 remote-docker 时生效；本地测试与预览始终优先。"
+                  hint="仅在项目 .paseo-factory.json 显式配置 remote-docker 时生效；本地检查始终优先。"
                   value={values.remoteDockerEnabled}
                   disabled={readOnly}
                   onValueChange={(value) => update({ remoteDockerEnabled: value })}
@@ -366,15 +368,11 @@ export function FactoryV2SettingsScreen({ theme, layout }: PluginSurfaceProps) {
                 />
               </SettingsCard>
             ) : (
-              <Notice
-                theme={theme}
-                tone="muted"
-                message={
-                  values.remoteDockerEnabled && values.remoteDockerHost
-                    ? `已启用远端 Docker（${values.remoteDockerHost}），点击展开修改配置。`
-                    : "默认优先使用本机宿主实跑验证与本地预览；仅需远端 Docker 测试机时再展开配置。"
-                }
-              />
+              <Text style={{ color: t.muted, fontSize: font.small, paddingHorizontal: 2, lineHeight: 19 }}>
+                {values.remoteDockerEnabled && values.remoteDockerHost
+                  ? `已启用远端 Docker（${values.remoteDockerHost}），点右上角展开修改。`
+                  : "默认优先在本机跑检查与预览，仅需远端 Docker 测试机时再展开。"}
+              </Text>
             )}
           </SettingsSection>
         </>

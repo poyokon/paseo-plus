@@ -1,5 +1,4 @@
 import {
-  FACTORY_V2_DELIVERY_MODE_LABELS,
   FACTORY_V2_PHASE_LABELS,
   FACTORY_V2_RISK_LEVEL_LABELS,
   FACTORY_V2_SLOTS,
@@ -9,6 +8,7 @@ import {
   type FactoryLegacyRunSummary,
   type FactoryRunV2,
   type FactoryV2CheckRun,
+  type FactoryV2DeliveryMode,
   type FactoryV2ExecutionSource,
   type FactoryV2Plan,
   type FactoryV2ProfileInfo,
@@ -17,6 +17,25 @@ import {
   type FactoryV2Settings,
   type FactoryV2Slot,
 } from "../../shared/factory-v2";
+
+export const HUMAN_PHASE_LABELS: Record<"prepare" | "build" | "review", string> = {
+  prepare: "定方向",
+  build: "正在做",
+  review: "来验收",
+};
+
+export const HUMAN_DELIVERY_LABELS: Record<FactoryV2DeliveryMode, string> = {
+  "merge-local": "直接合进主分支",
+  "push-pr": "发 PR 给团队看",
+  "keep-branch": "先留着分支",
+};
+
+export type RunStallInfoV2 = {
+  stalled: boolean;
+  elapsedMs: number;
+  latestActivityLabel: string;
+  hint: string | null;
+};
 
 export type FactoryV2Tone = "muted" | "info" | "success" | "warning" | "danger";
 
@@ -191,28 +210,31 @@ export function runStatusBadgeV2(
     return { label: "已放弃", tone: "muted" };
   }
   if (run.status === "failed") {
-    return { label: "执行失败", tone: "danger" };
+    return { label: "需要处理", tone: "danger" };
   }
   if (run.status === "interrupted") {
-    return { label: "已中断", tone: "warning" };
+    return { label: "需要处理", tone: "warning" };
   }
   if (run.phase === "prepare" && run.status === "needs_input") {
-    return { label: "待确认方案", tone: "warning" };
+    return { label: "等你拍板", tone: "warning" };
   }
   if (run.phase === "review" && run.status === "ready") {
-    return { label: "待验收交付", tone: "warning" };
+    return { label: "可以验收", tone: "warning" };
   }
   if (run.phase === "build" && run.status === "running") {
     if (run.activeSlot === "reviewer") {
-      return { label: "独立复核中", tone: "info" };
+      return { label: "正在复核", tone: "info" };
     }
     if (run.reworkRound > 0) {
-      return { label: `返工 ${run.reworkRound}/${run.maxRework}`, tone: "warning" };
+      return { label: `修改中 ${run.reworkRound}/${run.maxRework}`, tone: "warning" };
     }
-    return { label: "开发中", tone: "info" };
+    return { label: "正在做", tone: "info" };
+  }
+  if (run.phase === "prepare" && run.status === "running") {
+    return { label: "正在做", tone: "info" };
   }
   return {
-    label: FACTORY_V2_STATUS_LABELS[run.status],
+    label: run.status === "running" ? "正在做" : "需要处理",
     tone: run.status === "running" ? "info" : "warning",
   };
 }
@@ -233,6 +255,10 @@ function tokenizeQuery(query: string): string[] {
 
 function runMatchesWords(run: FactoryRunV2, words: readonly string[]): boolean {
   if (words.length === 0) return true;
+  const humanPhase =
+    run.phase === "prepare" || run.phase === "build" || run.phase === "review"
+      ? HUMAN_PHASE_LABELS[run.phase]
+      : "";
   const fields = [
     run.title,
     run.projectName,
@@ -240,6 +266,8 @@ function runMatchesWords(run: FactoryRunV2, words: readonly string[]): boolean {
     run.requirement,
     run.workspaceName,
     run.id,
+    humanPhase,
+    runStatusBadgeV2(run).label,
     FACTORY_V2_PHASE_LABELS[run.phase],
     FACTORY_V2_STATUS_LABELS[run.status],
   ].map((value) => value.toLowerCase());
@@ -298,14 +326,14 @@ export function buildTriageQueue(
   const groups: [TriageRunGroup, TriageRunGroup, TriageRunGroup] = [
     {
       key: "needsYou",
-      title: "待你确认",
+      title: "等你处理",
       tone: "warning",
       defaultCollapsed: false,
       runs: needsYou,
     },
     {
       key: "active",
-      title: "进行中",
+      title: "正在做",
       tone: "info",
       defaultCollapsed: false,
       runs: active,
@@ -321,7 +349,7 @@ export function buildTriageQueue(
 
   const legacyGroup: TriageLegacyGroup = {
     key: "legacy",
-    title: "历史任务 (v1 只读)",
+    title: "历史记录 (v1 只读)",
     tone: "muted",
     defaultCollapsed: true,
     runs: legacy,
@@ -370,7 +398,7 @@ export function resolveSelectedRunId(
 }
 
 function buildReworkSuffix(run: Pick<FactoryRunV2, "reworkRound" | "maxRework">): string {
-  return run.reworkRound > 0 ? ` · 返工 ${run.reworkRound}/${run.maxRework}` : "";
+  return run.reworkRound > 0 ? ` · 修改 ${run.reworkRound}/${run.maxRework}` : "";
 }
 
 function makeStep(
@@ -379,12 +407,12 @@ function makeStep(
   status: PhaseStepStatus,
   subLabel: string,
 ): PhaseStepItem {
-  const title = FACTORY_V2_PHASE_LABELS[phase];
+  const title = HUMAN_PHASE_LABELS[phase];
   return {
     phase,
     index,
     title,
-    label: `${index}. ${title}`,
+    label: title,
     status,
     subLabel,
   };
@@ -392,54 +420,54 @@ function makeStep(
 
 export function buildPhaseStepper(run: FactoryRunV2): [PhaseStepItem, PhaseStepItem, PhaseStepItem] {
   const reworkSuffix = buildReworkSuffix(run);
-  const prepareDoneSubLabel = run.skipPlanConfirm ? "已跳过确认" : "方案已确认";
+  const prepareDoneSubLabel = run.skipPlanConfirm ? "已自动开始" : "方向已定";
 
   if (run.phase === "prepare") {
     let prepareStatus: PhaseStepStatus = "waiting";
-    let prepareSubLabel = "等待你确认方案";
+    let prepareSubLabel = "等你拍板";
     if (run.status === "running") {
       prepareStatus = "current";
-      prepareSubLabel = run.plan ? "按反馈重规划中" : "分析项目与制定方案中";
+      prepareSubLabel = run.plan ? "按意见调整方案" : "正在看代码定方案";
     } else if (run.status === "failed") {
       prepareStatus = "error";
-      prepareSubLabel = "规划失败，可重试";
+      prepareSubLabel = "需要处理";
     } else if (run.status === "interrupted") {
       prepareStatus = "error";
-      prepareSubLabel = "已中断，可一键续跑";
+      prepareSubLabel = "已暂停，可继续";
     }
     return [
       makeStep("prepare", 1, prepareStatus, prepareSubLabel),
-      makeStep("build", 2, "pending", "待方案确认"),
-      makeStep("review", 3, "pending", "待开发自证完成"),
+      makeStep("build", 2, "pending", "等方向确认"),
+      makeStep("review", 3, "pending", "等改动完成"),
     ];
   }
 
   if (run.phase === "build") {
     let buildStatus: PhaseStepStatus = "current";
-    let buildSubLabel = `编码中${reworkSuffix}`;
+    let buildSubLabel = `正在写改动${reworkSuffix}`;
     if (run.status === "running") {
       buildStatus = "current";
       if (run.activeSlot === "reviewer") {
-        buildSubLabel = `独立复核中${reworkSuffix}`;
+        buildSubLabel = `正在做复核${reworkSuffix}`;
       } else if (run.activeSlot === "builder") {
-        buildSubLabel = `编码中${reworkSuffix}`;
+        buildSubLabel = `正在写改动${reworkSuffix}`;
       } else {
-        buildSubLabel = `宿主验证中${reworkSuffix}`;
+        buildSubLabel = `正在跑验证${reworkSuffix}`;
       }
     } else if (run.status === "failed") {
       buildStatus = "error";
-      buildSubLabel = `开发自证失败${reworkSuffix}`;
+      buildSubLabel = `需要处理${reworkSuffix}`;
     } else if (run.status === "interrupted") {
       buildStatus = "error";
-      buildSubLabel = `已中断${reworkSuffix}，可一键续跑`;
+      buildSubLabel = `已暂停${reworkSuffix}`;
     } else {
       buildStatus = "waiting";
-      buildSubLabel = `等待确认${reworkSuffix}`;
+      buildSubLabel = `等你确认${reworkSuffix}`;
     }
     return [
       makeStep("prepare", 1, "done", prepareDoneSubLabel),
       makeStep("build", 2, buildStatus, buildSubLabel),
-      makeStep("review", 3, "pending", "待开发自证完成"),
+      makeStep("review", 3, "pending", "等改动完成"),
     ];
   }
 
@@ -447,22 +475,22 @@ export function buildPhaseStepper(run: FactoryRunV2): [PhaseStepItem, PhaseStepI
     const hasRemainingBlockers =
       (run.review?.blockers.length ?? 0) > 0 && run.reworkRound >= run.maxRework;
     const buildSubLabel = hasRemainingBlockers
-      ? `已达返工上限 (${run.reworkRound}/${run.maxRework})`
+      ? `修改已达上限 (${run.reworkRound}/${run.maxRework})`
       : run.reworkRound > 0
-        ? `已通过${reworkSuffix}`
-        : "自证已完成";
+        ? `已完成${reworkSuffix}`
+        : "已完成";
 
     let reviewStatus: PhaseStepStatus = "waiting";
-    let reviewSubLabel = "等待你验收交付";
+    let reviewSubLabel = "可以验收";
     if (run.status === "running") {
       reviewStatus = "current";
-      reviewSubLabel = "执行交付中";
+      reviewSubLabel = "正在交付";
     } else if (run.status === "failed") {
       reviewStatus = "error";
-      reviewSubLabel = "交付失败，可重试";
+      reviewSubLabel = "交付遇到问题";
     } else if (run.status === "interrupted") {
       reviewStatus = "error";
-      reviewSubLabel = "已中断，可一键续跑";
+      reviewSubLabel = "已暂停，可继续";
     }
     return [
       makeStep("prepare", 1, "done", prepareDoneSubLabel),
@@ -474,8 +502,8 @@ export function buildPhaseStepper(run: FactoryRunV2): [PhaseStepItem, PhaseStepI
   if (run.phase === "done") {
     const buildSubLabel = run.reworkRound > 0 ? `已完成${reworkSuffix}` : "已完成";
     const reviewSubLabel = run.delivery
-      ? FACTORY_V2_DELIVERY_MODE_LABELS[run.delivery.mode]
-      : "已完成交付";
+      ? HUMAN_DELIVERY_LABELS[run.delivery.mode]
+      : "已完成";
     return [
       makeStep("prepare", 1, "done", prepareDoneSubLabel),
       makeStep("build", 2, "done", buildSubLabel),
@@ -610,43 +638,44 @@ export function buildAcceptanceSummary(run: FactoryRunV2): AcceptanceSummary {
 
   if (blockers.length > 0 || failedChecks.length > 0 || run.review?.verdict === "rework") {
     readinessTone = "blocked";
-    readinessLabel = "存在未解阻塞";
+    readinessLabel = "有阻塞需拍板";
     const reasons: string[] = [];
     if (blockers.length > 0) {
       reasons.push(
         reworkCapHit
-          ? `已达返工上限，仍有 ${blockers.length} 项阻塞问题`
-          : `仍有 ${blockers.length} 项 P0/P1 阻塞问题`,
+          ? `修改已达上限，仍有 ${blockers.length} 项必须处理`
+          : `仍有 ${blockers.length} 项必须处理的问题`,
       );
     }
     if (failedChecks.length > 0) {
-      reasons.push(`${failedChecks.length} 项宿主验证失败`);
+      reasons.push(`${failedChecks.length} 项自动检查未通过`);
     }
     if (reasons.length === 0) {
-      reasons.push("独立复核要求继续修改");
+      reasons.push("复核建议继续修改");
     }
     headline = reasons.join(" · ");
-  } else if (verifiedChecks.length === 0 || unverified.length > 0 || run.review === null) {
+  } else if (verifiedChecks.length === 0) {
     readinessTone = "partial";
-    readinessLabel = "部分通过需留意";
+    readinessLabel = "未跑自动检查";
+    headline = "还未运行自动检查，请人工核对或先点「跑一下检查」";
+  } else if (unverified.length > 0 || run.review === null) {
+    readinessTone = "partial";
+    readinessLabel = "部分未验证";
     const caveats: string[] = [];
-    if (verifiedChecks.length === 0) {
-      caveats.push("尚无通过的宿主验证记录");
-    }
     if (unverified.length > 0) {
-      caveats.push(`${unverified.length} 项未验证项待人工确认`);
+      caveats.push(`${unverified.length} 项需要人工核对`);
     }
     if (run.review === null) {
-      caveats.push("缺少独立复核结论");
+      caveats.push("尚未完成复核把关");
     }
     headline = caveats.join(" · ");
   } else {
     readinessTone = "ready";
-    readinessLabel = "可交付";
+    readinessLabel = "可以验收";
     headline =
       advisories.length > 0
-        ? `已通过 ${verifiedChecks.length} 项宿主验证与独立复核（附 ${advisories.length} 条可选 P2 建议）`
-        : `已通过 ${verifiedChecks.length} 项宿主验证与独立复核`;
+        ? `自动检查 ${verifiedChecks.length} 项通过，把关已通过（附 ${advisories.length} 条可选建议）`
+        : `自动检查 ${verifiedChecks.length} 项通过，把关已通过`;
   }
 
   return {
@@ -687,31 +716,31 @@ export function summarizeWorkspaceBadgeV2(
 ): WorkspaceBadgeV2Summary | null {
   if (!run || isTerminalRunV2(run)) return null;
   if (run.status === "failed") {
-    return { label: "工厂 · 失败", tone: "danger", icon: "AlertTriangle" };
+    return { label: "需要处理", tone: "danger", icon: "AlertTriangle" };
   }
   if (run.status === "interrupted") {
-    return { label: "工厂 · 已中断", tone: "warning", icon: "Pause" };
+    return { label: "已暂停", tone: "warning", icon: "Pause" };
   }
   if (run.phase === "prepare" && run.status === "needs_input") {
-    return { label: "工厂 · 待确认方案", tone: "warning", icon: "ShieldCheck" };
+    return { label: "等你拍板", tone: "warning", icon: "ShieldCheck" };
   }
   if (run.phase === "review" && run.status === "ready") {
-    return { label: "工厂 · 待验收", tone: "warning", icon: "ShieldCheck" };
+    return { label: "可以验收", tone: "warning", icon: "ShieldCheck" };
   }
   if (run.phase === "build") {
     if (run.activeSlot === "reviewer") {
-      return { label: "工厂 · 独立复核中", tone: "info", icon: "GitPullRequest" };
+      return { label: "正在复核", tone: "info", icon: "GitPullRequest" };
     }
     if (run.reworkRound > 0) {
       return {
-        label: `工厂 · 返工 ${run.reworkRound}/${run.maxRework}`,
+        label: `修改中 ${run.reworkRound}/${run.maxRework}`,
         tone: "warning",
         icon: "RotateCcw",
       };
     }
-    return { label: "工厂 · 开发中", tone: "info", icon: "Factory" };
+    return { label: "正在做", tone: "info", icon: "Factory" };
   }
-  return { label: `工厂 · ${FACTORY_V2_PHASE_LABELS[run.phase]}`, tone: "info", icon: "Factory" };
+  return { label: "正在做", tone: "info", icon: "Factory" };
 }
 
 function profileModelSignature(profile: FactoryV2ProfileInfo | null): string | null {
@@ -742,11 +771,11 @@ export function slotBindingSummaryV2(
 
   let summaryText: string;
   if (!slots.builder || !slots.reviewer) {
-    summaryText = "尚未完整分配编码与独立复核模型，将按可用预设自动回退";
+    summaryText = "还没选齐写代码和把关的模型，将自动匹配可用模型";
   } else if (isDualModel) {
-    summaryText = `双模型交叉复核已启用：${slots.builder.name} 编码 / ${slots.reviewer.name} 复核`;
+    summaryText = `已用不同模型分工：${slots.builder.name} 写代码，${slots.reviewer.name} 把关`;
   } else {
-    summaryText = `当前编码与复核使用同一模型（${slots.builder.name}），建议为独立复核配置不同模型`;
+    summaryText = `写代码和把关目前是同一个模型（${slots.builder.name}），建议给把关换一个模型`;
   }
 
   return {
@@ -819,10 +848,10 @@ export function summarizeSidebarIndicatorsV2(
 
   const items: SidebarIndicatorItem[] = [];
   if (running > 0) {
-    items.push({ key: "running", label: "进行中", count: running, tone: "info" });
+    items.push({ key: "running", label: "正在做", count: running, tone: "info" });
   }
   if (waiting > 0) {
-    items.push({ key: "waiting", label: "等待确认", count: waiting, tone: "warning" });
+    items.push({ key: "waiting", label: "等你处理", count: waiting, tone: "warning" });
   }
   if (completed > 0) {
     items.push({ key: "completed", label: "已完成", count: completed, tone: "success" });
@@ -1074,6 +1103,96 @@ export function buildPlanDecisionBriefV2(plan: FactoryV2Plan): PlanDecisionBrief
   };
 }
 
+export function latestProgressLabelV2(run: FactoryRunV2): string {
+  if (run.status === "failed") return "遇到问题，需要你处理";
+  if (run.status === "interrupted") return "已暂停，随时可以继续";
+  if (run.phase === "prepare" && run.status === "needs_input") return "方案已整理好，等你拍板";
+  if (run.phase === "review" && run.status === "ready") return "改动已完成，可以验收";
+  if (run.phase === "done") return "已完成交付";
+  if (run.phase === "canceled") return "已放弃";
+
+  const latestEvent = run.events[run.events.length - 1] ?? null;
+  if (latestEvent) {
+    if (latestEvent.kind === "permission_waiting") {
+      return "正在等权限确认…";
+    }
+    if (latestEvent.kind === "check_started" || latestEvent.kind === "checks_started") {
+      return "正在跑验证…";
+    }
+    if (latestEvent.kind === "preview_started") {
+      return "正在启动预览…";
+    }
+    const detail = normalizeInlineText(latestEvent.detail);
+    if (detail.startsWith("正在") && detail.length <= 28) {
+      return detail.endsWith("…") ? detail : `${detail}…`;
+    }
+  }
+
+  if (run.phase === "prepare") {
+    return run.plan ? "正在按你的意见调整方案…" : "正在看代码…";
+  }
+  if (run.phase === "build") {
+    if (run.activeSlot === "reviewer") return "正在做复核…";
+    if (run.activeSlot === "builder") {
+      return run.reworkRound > 0 ? "正在按复核意见修改…" : "正在写改动…";
+    }
+    return "正在跑验证…";
+  }
+  return "正在完成交付…";
+}
+
+export function detectRunStallV2(
+  run: FactoryRunV2,
+  nowMs = Date.now(),
+  thresholdMs = 180_000,
+): RunStallInfoV2 {
+  const latestActivityLabel = latestProgressLabelV2(run);
+  const timestamps = [parseTimestamp(run.updatedAt), parseTimestamp(run.createdAt)];
+  const latestEvent = run.events[run.events.length - 1] ?? null;
+  if (latestEvent) {
+    timestamps.push(parseTimestamp(latestEvent.at));
+  }
+  const latestCheck = run.checkRuns[run.checkRuns.length - 1] ?? null;
+  if (latestCheck) {
+    timestamps.push(parseTimestamp(latestCheck.at));
+  }
+  const lastActivityMs = Math.max(...timestamps);
+  const elapsedMs =
+    lastActivityMs > 0 && Number.isFinite(nowMs) ? Math.max(0, nowMs - lastActivityMs) : 0;
+
+  if (isTerminalRunV2(run) || run.status !== "running") {
+    return {
+      stalled: false,
+      elapsedMs,
+      latestActivityLabel,
+      hint: null,
+    };
+  }
+
+  const waitingPermission = latestEvent?.kind === "permission_waiting";
+  const stalled = waitingPermission ? elapsedMs >= Math.min(thresholdMs, 30_000) : elapsedMs >= thresholdMs;
+  if (!stalled) {
+    return {
+      stalled: false,
+      elapsedMs,
+      latestActivityLabel,
+      hint: null,
+    };
+  }
+
+  const waitedMinutes = Math.max(1, Math.floor(elapsedMs / 60_000));
+  const hint = waitingPermission
+    ? "正在等待权限确认，点「查看会话」处理，或先暂停/重试这一步"
+    : `这一步已等待 ${waitedMinutes} 分钟，可以点「查看会话」看看进展，或重试/暂停`;
+
+  return {
+    stalled: true,
+    elapsedMs,
+    latestActivityLabel,
+    hint,
+  };
+}
+
 export function buildAcceptanceProofBriefV2(run: FactoryRunV2): AcceptanceProofBriefV2 {
   const summary = buildAcceptanceSummary(run);
   const totalChecks = summary.verifiedChecks.length + summary.failedChecks.length;
@@ -1082,54 +1201,61 @@ export function buildAcceptanceProofBriefV2(run: FactoryRunV2): AcceptanceProofB
     run.review?.summary?.trim() ||
     runTitleV2(run);
 
-  const proofSegments: string[] = [];
-  if (totalChecks > 0 && summary.failedChecks.length === 0) {
-    proofSegments.push(`机器实跑 ${summary.verifiedChecks.length}/${totalChecks} 通过`);
-  } else if (summary.failedChecks.length > 0) {
-    proofSegments.push(`机器实跑 ${summary.failedChecks.length}/${totalChecks} 失败`);
+  let proofLine: string;
+  let verdictLabel: string;
+
+  if (summary.readinessTone === "blocked") {
+    verdictLabel = "有阻塞需拍板";
+    const blockedSegments: string[] = [];
+    if (summary.failedChecks.length > 0) {
+      blockedSegments.push(`自动检查 ${summary.failedChecks.length}/${totalChecks} 项未通过`);
+    } else if (summary.verifiedChecks.length > 0) {
+      blockedSegments.push(`自动检查 ${summary.verifiedChecks.length}/${totalChecks} 项通过`);
+    } else {
+      blockedSegments.push("还未运行自动检查");
+    }
+    if (summary.blockers.length > 0) {
+      blockedSegments.push(
+        summary.reworkCapHit
+          ? `修改已达上限，仍有 ${summary.blockers.length} 项必须处理`
+          : `仍有 ${summary.blockers.length} 项必须处理`,
+      );
+    } else {
+      blockedSegments.push("复核建议继续修改");
+    }
+    proofLine = blockedSegments.join(" · ");
+  } else if (summary.verifiedChecks.length === 0) {
+    verdictLabel = "未跑自动检查";
+    proofLine = "还未运行自动检查，请人工核对或先点「跑一下检查」";
+  } else if (summary.readinessTone === "partial") {
+    verdictLabel = "部分未验证";
+    const partialSegments = [`自动检查 ${summary.verifiedChecks.length}/${totalChecks} 项通过`];
+    if (summary.unverified.length > 0) {
+      partialSegments.push(`${summary.unverified.length} 项待人工核对`);
+    }
+    if (run.review === null) {
+      partialSegments.push("尚未完成把关");
+    }
+    proofLine = partialSegments.join(" · ");
   } else {
-    proofSegments.push("暂无机器实跑验证");
+    verdictLabel = "可以验收";
+    proofLine = `自动检查 ${summary.verifiedChecks.length}/${totalChecks} 项通过 · 独立把关已通过`;
   }
-
-  if (summary.blockers.length > 0) {
-    proofSegments.push(
-      summary.reworkCapHit
-        ? `已达返工上限，仍有 ${summary.blockers.length} 项阻塞`
-        : `仍有 ${summary.blockers.length} 项阻塞`,
-    );
-  } else if (run.review?.verdict === "approved") {
-    proofSegments.push("独立复核通过");
-  } else if (run.review?.verdict === "rework") {
-    proofSegments.push("独立复核要求返工");
-  } else {
-    proofSegments.push("待独立复核");
-  }
-
-  if (summary.unverified.length > 0 && summary.readinessTone !== "blocked") {
-    proofSegments.push(`${summary.unverified.length} 项待确认`);
-  }
-
-  const verdictLabel =
-    summary.readinessTone === "ready"
-      ? "可交付"
-      : summary.readinessTone === "blocked"
-        ? "有阻塞需拍板"
-        : "部分通过需留意";
 
   const detailParts: string[] = [
     summary.changedFilesCount > 0 ? `${summary.changedFilesCount} 个变更文件` : "变更文件",
     totalChecks > 0 ? `${totalChecks} 项检查明细` : "检查明细",
   ];
   if (summary.advisories.length > 0) {
-    detailParts.push(`${summary.advisories.length} 条次要建议`);
+    detailParts.push(`${summary.advisories.length} 条可选建议`);
   }
   if (summary.unverified.length > 0) {
-    detailParts.push(`${summary.unverified.length} 项未验证`);
+    detailParts.push(`${summary.unverified.length} 项待核对`);
   }
 
   return {
     headline: extractCrispHeadline(rawHeadline, 48),
-    proofLine: proofSegments.join(" · "),
+    proofLine,
     proofTone: summary.readinessTone,
     verdictLabel,
     previewUrl: summary.previewState.status === "ready" ? summary.previewState.url : null,

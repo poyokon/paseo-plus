@@ -21,6 +21,7 @@ import {
 
 const MAX_EVENTS = 200;
 const MAX_CHECK_RUNS = 50;
+export const NO_CHECK_RUNS_UNVERIFIED_NOTE = "尚未执行自动验证命令";
 
 export type CreateRunV2Input = {
   id: string;
@@ -167,6 +168,19 @@ export function bindSlotAgent(
   next.activeAgentId = agentId;
   next.slotAgentIds = { ...next.slotAgentIds, [slot]: agentId };
   appendEvent(next, slot, "agent_bound", `已分配会话 ${agentId}`, nowIso);
+  return next;
+}
+
+export function recordProgress(
+  run: FactoryRunV2,
+  slot: FactoryV2EventActor,
+  kind: string,
+  detail: string,
+  nowIso: string,
+): FactoryRunV2 {
+  assertNotTerminal(run);
+  const next = cloneNext(run, nowIso);
+  appendEvent(next, slot, kind, detail.trim() || kind, nowIso);
   return next;
 }
 
@@ -356,6 +370,12 @@ export function recordReview(
   next.status = "ready";
   next.activeSlot = null;
   next.activeAgentId = null;
+  if (run.checkRuns.length === 0 && !next.review.unverified.includes(NO_CHECK_RUNS_UNVERIFIED_NOTE)) {
+    next.review = {
+      ...next.review,
+      unverified: [...next.review.unverified, NO_CHECK_RUNS_UNVERIFIED_NOTE],
+    };
+  }
   const hitCap = parsed.verdict === "rework" && parsed.blockers.length > 0;
   appendEvent(
     next,
