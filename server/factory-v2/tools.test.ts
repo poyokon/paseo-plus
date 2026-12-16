@@ -36,9 +36,13 @@ const { FACTORY_V2_RUN_LABEL, FACTORY_V2_SLOT_LABEL } = await import("../../shar
 const {
   createFactoryV2OpenHook,
   createFactoryV2Tools,
+  FACTORY_V2_LIMITS,
   FACTORY_V2_SLOT_PROMPT_MARKERS,
+  FACTORY_V2_SLOT_SYSTEM_PROMPTS,
   FACTORY_V2_SLOT_TOOL_NAMES,
   FACTORY_V2_TOOL_NAMES,
+  validateBuildSubmission,
+  validatePlanConciseness,
   validateReviewSubmission,
 } = await import("./tools");
 loader.deregister();
@@ -187,8 +191,16 @@ describe("createFactoryV2Tools definitions & JSON schema export", () => {
       assertNoArraySchemaTypes(jsonSchema, tool.name);
     }
 
-    const planSchema = z.toJSONSchema(tools.submitPlan.input);
+    const planSchema = z.toJSONSchema(tools.submitPlan.input) as {
+      required?: string[];
+      properties?: Record<string, { items?: { required?: string[]; properties?: Record<string, unknown> } }>;
+    };
     assert.deepEqual(planSchema.required, ["summary", "steps", "acceptance"]);
+    assert.ok(planSchema.properties?.impact);
+    assert.ok(planSchema.properties?.riskLevel);
+    assert.deepEqual(planSchema.properties?.questions?.items?.required, ["id", "prompt"]);
+    assert.ok(planSchema.properties?.questions?.items?.properties?.recommended);
+
     const buildSchema = z.toJSONSchema(tools.submitBuild.input);
     assert.deepEqual(buildSchema.required, ["summary"]);
     const reviewSchema = z.toJSONSchema(tools.submitReview.input);
@@ -196,20 +208,31 @@ describe("createFactoryV2Tools definitions & JSON schema export", () => {
     const checksSchema = z.toJSONSchema(tools.runChecks.input);
     assert.equal(checksSchema.required, undefined);
   });
+
+  test("slot system prompts encode 3-second decision card and silence-by-default rules", () => {
+    assert.match(FACTORY_V2_SLOT_SYSTEM_PROMPTS.planner, /recommended/);
+    assert.match(FACTORY_V2_SLOT_SYSTEM_PROMPTS.planner, /prefer 0/i);
+    assert.match(FACTORY_V2_SLOT_SYSTEM_PROMPTS.planner, /riskLevel/);
+    assert.match(FACTORY_V2_SLOT_SYSTEM_PROMPTS.builder, /max 60 chars/);
+    assert.match(FACTORY_V2_SLOT_SYSTEM_PROMPTS.reviewer, /prefer 0/);
+    assert.match(FACTORY_V2_SLOT_SYSTEM_PROMPTS.reviewer, /max 3/);
+  });
 });
 
 describe("factory_submit_plan", () => {
-  test("validates schema bounds, normalizes strings, and invokes onSubmitPlan", async () => {
+  test("validates schema bounds, supports impact/riskLevel/recommended, and invokes onSubmitPlan", async () => {
     const { handlers, planCalls } = makeRecordingHandlers();
     const tools = createFactoryV2Tools(handlers);
 
     const parsed = tools.submitPlan.input.parse({
       summary: "  Implement v2 tool layer  ",
+      impact: "  仅改插件服务端工具层  ",
+      riskLevel: "low",
       steps: ["  Create profiles.ts  ", "Create tools.ts"],
-      acceptance: ["plan_mode is forced false", "Review invariants enforced"],
+      acceptance: ["plan_mode safe per provider", "Review invariants enforced"],
       commands: ["npm test"],
       affectedAreas: ["server/factory-v2"],
-      questions: [{ id: "q1", prompt: "Keep branch?", options: ["Yes", "No"] }],
+      questions: [{ id: "q1", prompt: "Keep branch?", options: ["Yes", "No"], recommended: " Yes " }],
     });
     const result = await tools.submitPlan.execute(parsed, makeToolContext("planner-1"));
 
@@ -219,16 +242,18 @@ describe("factory_submit_plan", () => {
       agentId: "planner-1",
       input: {
         summary: "Implement v2 tool layer",
+        impact: "仅改插件服务端工具层",
+        riskLevel: "low",
         steps: ["Create profiles.ts", "Create tools.ts"],
-        acceptance: ["plan_mode is forced false", "Review invariants enforced"],
+        acceptance: ["plan_mode safe per provider", "Review invariants enforced"],
         commands: ["npm test"],
         affectedAreas: ["server/factory-v2"],
-        questions: [{ id: "q1", prompt: "Keep branch?", options: ["Yes", "No"] }],
+        questions: [{ id: "q1", prompt: "Keep branch?", options: ["Yes", "No"], recommended: "Yes" }],
       },
     });
   });
 
-  test("rejects schema boundary violations (0 steps, >8 steps, >3 questions, >6 commands, >12 areas)", () => {
+  test("rejects schema boundary violations (0 steps, >3 steps, >3 acceptance, >2 questions, >6 commands, >12 areas)", () => {
     const { handlers } = makeRecordingHandlers();
     const { submitPlan } = createFactoryV2Tools(handlers);
 
@@ -239,8 +264,16 @@ describe("factory_submit_plan", () => {
     assert.equal(
       submitPlan.input.safeParse({
         summary: "x",
-        steps: Array.from({ length: 9 }, (_, i) => `s${i}`),
+        steps: ["s1", "s2", "s3", "s4"],
         acceptance: ["ok"],
+      }).success,
+      false,
+    );
+    assert.equal(
+      submitPlan.input.safeParse({
+        summary: "x",
+        steps: ["s1"],
+        acceptance: ["a1", "a2", "a3", "a4"],
       }).success,
       false,
     );
@@ -267,13 +300,13 @@ describe("factory_submit_plan", () => {
         summary: "x",
         steps: ["s1"],
         acceptance: ["a1"],
-        questions: Array.from({ length: 4 }, (_, i) => ({ id: `q${i}`, prompt: `p${i}` })),
+        questions: Array.from({ length: 3 }, (_, i) => ({ id: `q${i}`, prompt: `p${i}` })),
       }).success,
       false,
     );
   });
 
-  test("accepts minimal plan omitting optional arrays and defaults them to []", async () => {
+  test("accepts minimal plan omitting optional fields and defaults arrays to []", async () => {
     const { handlers, planCalls } = makeRecordingHandlers();
     const { submitPlan } = createFactoryV2Tools(handlers);
 
@@ -294,22 +327,100 @@ describe("factory_submit_plan", () => {
     });
   });
 
-  test("rejects verbose essay-length plans so planner compresses to brief direction", async () => {
+  test("enforces conciseness caps and requires valid recommended option when options exist", async () => {
     const { handlers, planCalls } = makeRecordingHandlers();
     const { submitPlan } = createFactoryV2Tools(handlers);
-    const parsed = submitPlan.input.parse({
-      summary: "长".repeat(120),
-      steps: ["s1", "s2", "s3", "s4", "s5", "s6"],
-      acceptance: ["a1"],
-      questions: [
-        { id: "q1", prompt: "问".repeat(80), options: ["选".repeat(40)] },
-      ],
-    });
-    const result = await submitPlan.execute(parsed, makeToolContext("planner-1"));
-    assert.equal(result.isError, true);
-    assert.match(result.text ?? "", /过于冗长/);
-    assert.match(result.text ?? "", /summary/);
-    assert.match(result.text ?? "", /steps/);
+    const ctx = makeToolContext("planner-strict");
+
+    const basePlan: FactoryV2SubmitPlanInput = {
+      summary: "精简一句结论",
+      impact: "仅影响工厂面板",
+      riskLevel: "low",
+      steps: ["改卡片布局"],
+      acceptance: ["3秒扫完可拍板"],
+      commands: [],
+      affectedAreas: [],
+      questions: [],
+    };
+    assert.equal(validatePlanConciseness(basePlan), null);
+
+    const longSummary = await submitPlan.execute(
+      { ...basePlan, summary: "a".repeat(FACTORY_V2_LIMITS.planSummaryMax + 1) },
+      ctx,
+    );
+    assert.equal(longSummary.isError, true);
+    assert.match(longSummary.text ?? "", /summary is too long/i);
+
+    const longImpact = await submitPlan.execute(
+      { ...basePlan, impact: "a".repeat(FACTORY_V2_LIMITS.planImpactMax + 1) },
+      ctx,
+    );
+    assert.equal(longImpact.isError, true);
+    assert.match(longImpact.text ?? "", /impact tag is too long/i);
+
+    const longStep = await submitPlan.execute(
+      { ...basePlan, steps: ["s".repeat(FACTORY_V2_LIMITS.planStepMaxChars + 1)] },
+      ctx,
+    );
+    assert.equal(longStep.isError, true);
+    assert.match(longStep.text ?? "", /step 1 is too long/i);
+
+    const longAcceptance = await submitPlan.execute(
+      { ...basePlan, acceptance: ["a".repeat(FACTORY_V2_LIMITS.planAcceptanceMaxChars + 1)] },
+      ctx,
+    );
+    assert.equal(longAcceptance.isError, true);
+    assert.match(longAcceptance.text ?? "", /acceptance item 1 is too long/i);
+
+    const longPrompt = await submitPlan.execute(
+      {
+        ...basePlan,
+        questions: [{ id: "q1", prompt: "p".repeat(FACTORY_V2_LIMITS.questionPromptMax + 1), options: [] }],
+      },
+      ctx,
+    );
+    assert.equal(longPrompt.isError, true);
+    assert.match(longPrompt.text ?? "", /prompt is too long/i);
+
+    const longOption = await submitPlan.execute(
+      {
+        ...basePlan,
+        questions: [
+          {
+            id: "q1",
+            prompt: "存储方案？",
+            options: ["o".repeat(FACTORY_V2_LIMITS.questionOptionMax + 1)],
+            recommended: "o".repeat(FACTORY_V2_LIMITS.questionOptionMax + 1),
+          },
+        ],
+      },
+      ctx,
+    );
+    assert.equal(longOption.isError, true);
+    assert.match(longOption.text ?? "", /option .* is too long/i);
+
+    const missingRecommended = await submitPlan.execute(
+      {
+        ...basePlan,
+        questions: [{ id: "q1", prompt: "默认交付方式？", options: ["本地合并", "仅保留分支"] }],
+      },
+      ctx,
+    );
+    assert.equal(missingRecommended.isError, true);
+    assert.match(missingRecommended.text ?? "", /must set recommended/i);
+
+    const mismatchedRecommended = await submitPlan.execute(
+      {
+        ...basePlan,
+        questions: [
+          { id: "q1", prompt: "默认交付方式？", options: ["本地合并", "仅保留分支"], recommended: "推送PR" },
+        ],
+      },
+      ctx,
+    );
+    assert.equal(mismatchedRecommended.isError, true);
+    assert.match(mismatchedRecommended.text ?? "", /must set recommended/i);
+
     assert.equal(planCalls.length, 0);
   });
 
@@ -409,9 +520,21 @@ describe("factory_submit_build", () => {
       },
     ]);
   });
+
+  test("rejects overly verbose build summary (>60 chars)", async () => {
+    const { handlers, buildCalls } = makeRecordingHandlers();
+    const { submitBuild } = createFactoryV2Tools(handlers);
+
+    const tooLong = "x".repeat(FACTORY_V2_LIMITS.buildSummaryMax + 1);
+    const result = await submitBuild.execute({ summary: tooLong }, makeToolContext("builder-long"));
+    assert.equal(result.isError, true);
+    assert.match(result.text ?? "", /summary is too long/i);
+    assert.equal(buildCalls.length, 0);
+    assert.equal(validateBuildSubmission({ summary: "Short summary" }), null);
+  });
 });
 
-describe("factory_submit_review verdict/blocker invariant enforcement", () => {
+describe("factory_submit_review verdict/blocker invariant & conciseness enforcement", () => {
   test("rejects verdict='rework' when blockers is empty or whitespace-only", async () => {
     const { handlers, reviewCalls } = makeRecordingHandlers();
     const { submitReview } = createFactoryV2Tools(handlers);
@@ -454,7 +577,43 @@ describe("factory_submit_review verdict/blocker invariant enforcement", () => {
     assert.equal(reviewCalls.length, 0);
   });
 
-  test("accepts valid approved review (with P2 advisories) and valid rework review (with P0/P1 blockers)", async () => {
+  test("rejects verbose review summary (>60 chars) and more than 3 advisories", async () => {
+    const { handlers, reviewCalls } = makeRecordingHandlers();
+    const { submitReview } = createFactoryV2Tools(handlers);
+
+    assert.equal(
+      submitReview.input.safeParse({
+        verdict: "approved",
+        summary: "Looks good",
+        advisories: ["a1", "a2", "a3", "a4"],
+      }).success,
+      false,
+    );
+
+    const tooManyAdvisories = await submitReview.execute(
+      {
+        verdict: "approved",
+        summary: "Looks good",
+        advisories: ["a1", "a2", "a3", "a4"],
+      },
+      makeToolContext("reviewer-noisy"),
+    );
+    assert.equal(tooManyAdvisories.isError, true);
+    assert.match(tooManyAdvisories.text ?? "", /Too many advisories/i);
+
+    const longSummary = await submitReview.execute(
+      {
+        verdict: "approved",
+        summary: "r".repeat(FACTORY_V2_LIMITS.reviewSummaryMax + 1),
+      },
+      makeToolContext("reviewer-verbose"),
+    );
+    assert.equal(longSummary.isError, true);
+    assert.match(longSummary.text ?? "", /summary is too long/i);
+    assert.equal(reviewCalls.length, 0);
+  });
+
+  test("accepts valid approved review (silent or concise advisories) and valid rework review", async () => {
     const { handlers, reviewCalls } = makeRecordingHandlers();
     const { submitReview } = createFactoryV2Tools(handlers);
 

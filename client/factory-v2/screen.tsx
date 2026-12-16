@@ -508,66 +508,59 @@ function RunFocusWorkspace({
         alignSelf: "center",
       }}
     >
-      <View style={{ gap: space.xs }}>
-        <View style={{ ...row, justifyContent: "space-between" }}>
-          <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm, flex: 1, minWidth: 0 }}>
-            <Text
-              numberOfLines={1}
-              style={{
-                color: t.foreground,
-                fontSize: font.heading,
-                fontWeight: "700",
-                flexShrink: 1,
-              }}
-            >
-              {runTitleV2(run)}
-            </Text>
-            <Badge theme={theme} label={statusBadge.label} tone={statusBadge.tone} />
-          </View>
-          <View style={row}>
-            {canPause || canResume ? (
-              <Button
-                theme={theme}
-                size="sm"
-                variant="ghost"
-                icon={canPause ? "Pause" : "Play"}
-                label=""
-                accessibilityLabel={canPause ? "暂停任务" : "继续任务"}
-                disabled={readOnly || busy}
-                onPress={() => void togglePauseResume()}
-              />
-            ) : null}
-            {run.activeAgentId ? (
-              <Button
-                theme={theme}
-                size="sm"
-                variant="ghost"
-                icon="MessageSquare"
-                label=""
-                accessibilityLabel="打开当前会话"
-                onPress={() => openAgent(run.activeAgentId!)}
-              />
-            ) : null}
-            {navigation ? (
-              <Button
-                theme={theme}
-                size="sm"
-                variant="ghost"
-                icon="FolderOpen"
-                label=""
-                accessibilityLabel="打开隔离工作区"
-                onPress={openWorkspace}
-              />
-            ) : null}
-          </View>
-        </View>
-
-        <View style={row}>
-          <Badge theme={theme} label={run.projectName || "项目"} icon="Folder" tone="muted" />
-          <Badge theme={theme} label={run.branch} icon="GitBranch" tone="muted" />
-          <Text style={{ color: t.muted, fontSize: font.small }}>
-            更新于 {formatCompactTimeV2(run.updatedAt)}
+      <View style={{ ...row, justifyContent: "space-between" }}>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm, flex: 1, minWidth: 0 }}>
+          <Text
+            numberOfLines={1}
+            style={{
+              color: t.foreground,
+              fontSize: font.heading,
+              fontWeight: "700",
+              flexShrink: 1,
+            }}
+          >
+            {runTitleV2(run)}
           </Text>
+          <Badge theme={theme} label={statusBadge.label} tone={statusBadge.tone} />
+          <Text numberOfLines={1} style={{ color: t.muted, fontSize: font.small, flexShrink: 1 }}>
+            {[run.projectName || "项目", formatCompactTimeV2(run.updatedAt)].filter(Boolean).join(" · ")}
+          </Text>
+        </View>
+        <View style={row}>
+          {canPause || canResume ? (
+            <Button
+              theme={theme}
+              size="sm"
+              variant="ghost"
+              icon={canPause ? "Pause" : "Play"}
+              label=""
+              accessibilityLabel={canPause ? "暂停任务" : "继续任务"}
+              disabled={readOnly || busy}
+              onPress={() => void togglePauseResume()}
+            />
+          ) : null}
+          {run.activeAgentId ? (
+            <Button
+              theme={theme}
+              size="sm"
+              variant="ghost"
+              icon="MessageSquare"
+              label=""
+              accessibilityLabel="打开当前会话"
+              onPress={() => openAgent(run.activeAgentId!)}
+            />
+          ) : null}
+          {navigation ? (
+            <Button
+              theme={theme}
+              size="sm"
+              variant="ghost"
+              icon="FolderOpen"
+              label=""
+              accessibilityLabel="打开隔离工作区"
+              onPress={openWorkspace}
+            />
+          ) : null}
         </View>
       </View>
 

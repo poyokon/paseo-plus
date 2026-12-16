@@ -33,11 +33,14 @@ const {
   FACTORY_V2_SCREEN_ID,
   FactoryLegacyRunSummarySchema,
   FactoryRunV2Schema,
+  FactoryV2PlanSchema,
   FactoryV2SnapshotSchema,
 } = await import("../../shared/factory-v2");
 const {
+  buildAcceptanceProofBriefV2,
   buildAcceptanceSummary,
   buildPhaseStepper,
+  buildPlanDecisionBriefV2,
   buildTriageQueue,
   formatCompactTimeV2,
   formatDurationMs,
@@ -717,4 +720,208 @@ test("summarizeSidebarIndicatorsV2 counts running, waiting, and completed runs a
     ],
   );
   assert.equal(mixed.accessibilityLabel, "软件工厂，进行中 1，等待确认 3，已完成 2");
+});
+
+test("buildPlanDecisionBriefV2 distills a 2800-char legacy verbose plan into a 3-second brief with pre-selected defaults", () => {
+  const verbosePlan = FactoryV2PlanSchema.parse({
+    summary:
+      "方案概要：本次任务将在软件工厂 v2 的前端工作台中引入极简决策卡片与交付证据卡片，全面隐藏默认展示的技术细节、冗余步骤清单与冗长命令列表，确保人类操作者能够在 3 秒内扫完核心方向并通过单次点击完成拍板审批，同时保留按需展开完整实施步骤、验收清单、影响区域与 Diff 日志的二级抽屉能力，彻底消除旧版多标签页与超长说明带来的认知负担，并且兼容历史已经持久化的超长方案快照数据结构与字段回退展示逻辑。",
+    steps: [
+      "第一步：扩展 shared/factory-v2.ts 中的计划与澄清问题结构，向后兼容既有持久化运行记录并补充单元测试覆盖所有边界条件与字段组合，同时确保既有序列化数据无需手动迁移即可直接反序列化并正确呈现风险等级与推荐选项。",
+      "第二步：在 server/factory-v2/tools.ts 中收紧计划提交校验规则与系统提示词，确保规划师默认保持沉默，仅在不可逆架构分叉处提出最多 2 个精简问题，并强制校验每个含选项的问题都给出明确推荐默认值以支持单次点击审批。",
+      "第三步：更新 server/factory-v2/runner.ts 中的提示词组装逻辑，要求编码和复核阶段只输出简短结论和可验证证据，避免冗长解释和琐碎 P2 吹毛求疵，并在未手动覆盖澄清答案时自动回退到规划师给出的推荐选项。",
+      "第四步：在 client/factory-v2/model.ts 中新增 buildPlanDecisionBriefV2 与 buildAcceptanceProofBriefV2 纯投影函数，把历史超长方案与长标题、长选项也稳定压缩到 3 秒可读的极简决策摘要与机器实跑证据条。",
+      "第五步：重构 client/factory-v2/focus-cards.tsx 中的阶段一决策卡与阶段三证据验收卡，默认隐藏步骤、命令、影响区域、P2 建议和检查明细，把核心操作按钮直接置于首屏视觉焦点并支持按需一键展开完整方案与验收细节。",
+      "第六步：精简 screen.tsx、panel.tsx 与 drawers.tsx，将顶部进度条压成单行横向条并将分支与工作树路径收入技术细节，同时把底部三个技术抽屉合并为单一安静折叠开关，消除多层级卡片堆叠带来的视觉干扰。",
+      "第七步：全面更新 client/factory-v2/model.test.ts 与 workbench.test.ts，覆盖 2800 字符历史冗长方案投影、默认推荐预选、折叠展开切换与证据条状态校验，运行完整 typecheck 与全部单元测试确认零回归和零仓规违例。",
+    ],
+    acceptance: [
+      "阶段一决策卡默认只展示风险标签、影响标签、单句方向摘要、预选推荐项的极简问题与主操作栏，不直接铺开步骤和命令列表，即使面对历史 2800 字符以上的超长旧方案也能保证 3 秒内扫完核心拍板信息。",
+      "当存在澄清问题时，默认自动预选 AI 推荐选项或首个选项，人类无需逐项勾选即可一键点击批准开干，自定义输入框默认完全隐藏，仅在用户明确点击自定义按钮后才展开编辑。",
+      "点击查看详细方案后可以完整展开原始摘要、全部实施步骤、验收清单、受影响区域、验证命令与完整问题原文，保证降噪隐藏细节的同时不丢失任何可追溯的技术上下文。",
+      "阶段三验收卡默认只展示可交付或阻塞结论、机器实跑与独立复核合并证据条、预览链接入口和 P0/P1 阻断项，默认隐藏 P2 建议、未验证样板说明和逐条检查命令列表。",
+      "底部变更 Diff、检查日志与事件时间线合并在单一的技术细节折叠入口中，保持主视图极度安静和低噪音，避免多个堆叠抽屉条占据主操作区高度。",
+      "全仓库运行 npm run check 全部通过，包括 TypeScript 严格检查、零注释零 useEffect 仓规测试与所有前后端集成测试，且 git diff --check 零格式告警。",
+    ],
+    commands: [
+      "npx tsc --noEmit",
+      "node --test shared/factory-v2.test.ts",
+      "node --test server/factory-v2/tools.test.ts",
+      "node --test client/factory-v2/model.test.ts",
+      "node --test client/factory-v2/workbench.test.ts",
+      "npm run check",
+    ],
+    affectedAreas: [
+      "shared/factory-v2.ts",
+      "server/factory-v2/tools.ts",
+      "server/factory-v2/runner.ts",
+      "client/factory-v2/model.ts",
+      "client/factory-v2/focus-cards.tsx",
+      "client/factory-v2/drawers.tsx",
+    ],
+    questions: [
+      {
+        id: "q-detail-default",
+        prompt: "请确认：在阶段一决策卡片中是否默认折叠全部技术实施细节与验证命令（仅在用户点击展开时显示完整方案）？",
+        options: [
+          "方案 A：默认全部折叠（推荐，3 秒扫完一键拍板）",
+          "方案 B：默认展开实施步骤与验收标准清单",
+        ],
+      },
+      {
+        id: "q-delivery-mode",
+        prompt: "请问最终验收交付时希望优先预设哪一种代码合并与分支处理策略以便后续一键执行？",
+        options: [
+          "本地合并：直接合并回当前主分支并清理工作树",
+          "推送建 PR：推送远端分支并创建拉取请求供团队评审",
+        ],
+      },
+    ],
+  });
+
+  const serializedLength = JSON.stringify(verbosePlan).length;
+  assert.ok(serializedLength > 1400, `expected verbose plan payload, got ${serializedLength}`);
+
+  const brief = buildPlanDecisionBriefV2(verbosePlan);
+  assert.ok(brief.headline.length > 0 && brief.headline.length <= 48, `headline too long: ${brief.headline}`);
+  assert.equal(brief.riskBadge.level, "high");
+  assert.equal(brief.riskBadge.label, "高风险");
+  assert.equal(brief.riskBadge.tone, "danger");
+  assert.equal(brief.impactLabel, "影响 6 处模块");
+  assert.equal(brief.hiddenDetailSummary, "7 步实施 · 6 条验收 · 6 条命令 · 6 处影响");
+
+  assert.equal(brief.compactQuestions.length, 2);
+  for (const question of brief.compactQuestions) {
+    assert.ok(question.shortPrompt.length > 0 && question.shortPrompt.length <= 34, `shortPrompt too long: ${question.shortPrompt}`);
+    for (const option of question.options) {
+      assert.ok(option.shortLabel.length > 0 && option.shortLabel.length <= 16, `shortLabel too long: ${option.shortLabel}`);
+    }
+  }
+
+  assert.equal(brief.compactQuestions[0].recommended, "方案 A：默认全部折叠（推荐，3 秒扫完一键拍板）");
+  assert.equal(brief.compactQuestions[0].options[0].shortLabel, "默认全部折叠");
+  assert.equal(brief.compactQuestions[0].options[0].isRecommended, true);
+  assert.equal(brief.compactQuestions[1].recommended, "本地合并：直接合并回当前主分支并清理工作树");
+  assert.equal(brief.compactQuestions[1].options[0].shortLabel, "本地合并");
+  assert.deepEqual(brief.defaultAnswers, {
+    "q-detail-default": "方案 A：默认全部折叠（推荐，3 秒扫完一键拍板）",
+    "q-delivery-mode": "本地合并：直接合并回当前主分支并清理工作树",
+  });
+});
+
+test("buildPlanDecisionBriefV2 respects explicit impact, riskLevel, and question.recommended fields", () => {
+  const concisePlan = FactoryV2PlanSchema.parse({
+    summary: "精简阶段一与阶段三交互卡片",
+    impact: "仅改工作台前端展示",
+    riskLevel: "low",
+    steps: ["更新投影函数", "精简卡片默认视图"],
+    acceptance: ["3 秒可扫完并一键批准"],
+    commands: ["npm run check"],
+    affectedAreas: ["client/factory-v2"],
+    questions: [
+      {
+        id: "q-drawer",
+        prompt: "技术细节抽屉默认状态？",
+        options: ["默认展开", "默认收起"],
+        recommended: "默认收起",
+      },
+    ],
+  });
+
+  const brief = buildPlanDecisionBriefV2(concisePlan);
+  assert.equal(brief.headline, "精简阶段一与阶段三交互卡片");
+  assert.equal(brief.impactLabel, "仅改工作台前端展示");
+  assert.deepEqual(brief.riskBadge, { level: "low", label: "低风险", tone: "success" });
+  assert.equal(brief.compactQuestions[0].recommended, "默认收起");
+  assert.equal(brief.compactQuestions[0].options[0].isRecommended, false);
+  assert.equal(brief.compactQuestions[0].options[1].isRecommended, true);
+  assert.deepEqual(brief.defaultAnswers, { "q-drawer": "默认收起" });
+  assert.equal(brief.hiddenDetailSummary, "2 步实施 · 1 条验收 · 1 条命令 · 1 处影响");
+});
+
+test("buildAcceptanceProofBriefV2 projects concise proof strip across ready, partial, and blocked runs", () => {
+  const readyRun = makeRun("proof-ready", {
+    phase: "review",
+    status: "ready",
+    build: {
+      summary: "完成精简决策卡与证据验收卡重构，默认隐藏技术细节并保留展开入口。",
+      changedFiles: ["client/factory-v2/model.ts", "client/factory-v2/focus-cards.tsx"],
+      commitSha: "aaa1111",
+      at: T2,
+    },
+    checkRuns: [
+      makeCheck("c1", { command: "npx tsc --noEmit", exitCode: 0, at: T2 }),
+      makeCheck("c2", { command: "npm test", exitCode: 0, at: T3 }),
+    ],
+    preview: {
+      status: "ready",
+      source: "local-host",
+      url: "http://127.0.0.1:4173",
+      note: "本地预览已就绪",
+      updatedAt: T3,
+    },
+    review: {
+      verdict: "approved",
+      summary: "结构清晰，测试完整",
+      blockers: [],
+      advisories: ["可进一步抽取小组件"],
+      unverified: [],
+      commitSha: "aaa1111",
+      at: T3,
+    },
+  });
+
+  const readyBrief = buildAcceptanceProofBriefV2(readyRun);
+  assert.ok(readyBrief.headline.length > 0 && readyBrief.headline.length <= 48);
+  assert.equal(readyBrief.proofTone, "ready");
+  assert.equal(readyBrief.verdictLabel, "可交付");
+  assert.equal(readyBrief.proofLine, "机器实跑 2/2 通过 · 独立复核通过");
+  assert.equal(readyBrief.previewUrl, "http://127.0.0.1:4173/");
+  assert.equal(readyBrief.criticalBlockerCount, 0);
+  assert.equal(readyBrief.hiddenDetailSummary, "2 个变更文件 · 2 项检查明细 · 1 条次要建议");
+
+  const partialRun = makeRun("proof-partial", {
+    ...readyRun,
+    checkRuns: [],
+    preview: null,
+    review: {
+      verdict: "approved",
+      summary: "仅完成静态审查",
+      blockers: [],
+      advisories: [],
+      unverified: ["未执行移动端实机测试"],
+      commitSha: "aaa1111",
+      at: T3,
+    },
+  });
+  const partialBrief = buildAcceptanceProofBriefV2(partialRun);
+  assert.equal(partialBrief.proofTone, "partial");
+  assert.equal(partialBrief.verdictLabel, "部分通过需留意");
+  assert.equal(partialBrief.proofLine, "暂无机器实跑验证 · 独立复核通过 · 1 项待确认");
+  assert.equal(partialBrief.previewUrl, null);
+  assert.equal(partialBrief.hiddenDetailSummary, "2 个变更文件 · 检查明细 · 1 项未验证");
+
+  const blockedRun = makeRun("proof-blocked", {
+    ...readyRun,
+    reworkRound: 2,
+    maxRework: 2,
+    checkRuns: [
+      makeCheck("c1", { command: "npx tsc --noEmit", exitCode: 0, at: T2 }),
+      makeCheck("c2", { command: "npm test", exitCode: 1, failed: 2, at: T3 }),
+    ],
+    review: {
+      verdict: "rework",
+      summary: "存在未解并发竞态",
+      blockers: ["P0 状态机竞态未修复"],
+      advisories: [],
+      unverified: [],
+      commitSha: "bbb2222",
+      at: T4,
+    },
+  });
+  const blockedBrief = buildAcceptanceProofBriefV2(blockedRun);
+  assert.equal(blockedBrief.proofTone, "blocked");
+  assert.equal(blockedBrief.verdictLabel, "有阻塞需拍板");
+  assert.equal(blockedBrief.proofLine, "机器实跑 1/2 失败 · 已达返工上限，仍有 1 项阻塞");
+  assert.equal(blockedBrief.criticalBlockerCount, 1);
 });

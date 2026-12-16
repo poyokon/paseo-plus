@@ -176,7 +176,8 @@ function buildSlotPrompt(
       lines.push(`用户修改意见：\n${revisionFeedback}`);
     }
     lines.push(
-      `请只读调研仓库，不要修改代码，完成后必须调用工具 ${FACTORY_V2_TOOL_NAMES.submitPlan} 给出极简大方向（不要写详细操作手册，工具会拒绝超长方案）：summary 限 1 句话（≤45 字）；steps 限 2-4 条短标题（每条 ≤25 字，不写冒号后长展开）；acceptance 限 2-3 条短标准（≤25 字）；affectedAreas ≤4 个短模块名；commands ≤3 条核心命令；仅在缺关键方向决策时提 ≤2 题（题干 ≤25 字，选项 ≤14 字）。`,
+      `请只读调研仓库，不要修改代码，完成后必须调用工具 ${FACTORY_V2_TOOL_NAMES.submitPlan} 提交 3 秒可拍板的极简决策卡（替人类减负，不要写实现细节或长段落，超长会被工具拒绝）：`,
+      `- summary：1 句极简大方向结论（建议 ≤40 字，硬上限 60 字）。\n- impact：1 句简短影响范围标签（≤30 字）；riskLevel：按改动风险填 "low" | "medium" | "high"。\n- steps：最多 3 条短标题（建议 ≤22 字，硬上限 45 字）；acceptance：最多 3 条可机器验证的短标准（≤45 字）。\n- questions：默认静默（优先 0 题！仅在存在不可逆/重大方向分叉时最多提 2 题；题干建议 ≤22 字/硬上限 40 字，选项建议 ≤10 字/硬上限 20 字；有 options 时必须填 recommended 且精确等于某一项，让用户可 1 键按推荐开干）。`,
     );
     return lines.join("\n\n");
   }
@@ -193,10 +194,20 @@ function buildSlotPrompt(
         lines.push(`推荐验证命令：${run.plan.commands.join(" , ")}`);
       }
     }
-    const answerEntries = Object.entries(run.planAnswers);
+    const resolvedAnswers: Record<string, string> = {};
+    if (run.plan) {
+      for (const question of run.plan.questions) {
+        const chosen = run.planAnswers[question.id] ?? question.recommended;
+        if (chosen) resolvedAnswers[question.id] = chosen;
+      }
+    }
+    for (const [key, value] of Object.entries(run.planAnswers)) {
+      resolvedAnswers[key] = value;
+    }
+    const answerEntries = Object.entries(resolvedAnswers);
     if (answerEntries.length > 0) {
       lines.push(
-        `用户澄清答复：\n${answerEntries.map(([key, value]) => `- ${key}: ${value}`).join("\n")}`,
+        `用户拍板选项：\n${answerEntries.map(([key, value]) => `- ${key}: ${value}`).join("\n")}`,
       );
     }
     if (run.reworkRound > 0 && run.review && run.review.blockers.length > 0) {
@@ -210,7 +221,7 @@ function buildSlotPrompt(
       }
     }
     lines.push(
-      `请在隔离工作树中完成实现，并调用 ${FACTORY_V2_TOOL_NAMES.runChecks} 由宿主直接执行构建与测试验证；完成后必须调用 ${FACTORY_V2_TOOL_NAMES.submitBuild} 提交开发报告。`,
+      `请在隔离工作树中完成实现，并调用 ${FACTORY_V2_TOOL_NAMES.runChecks} 由宿主直接执行构建与测试验证；完成后必须调用 ${FACTORY_V2_TOOL_NAMES.submitBuild} 提交开发报告（summary 限 1 句精炼结果与实跑证明，≤60 字，不要写冗长过程）。`,
     );
     return lines.join("\n\n");
   }
@@ -237,8 +248,8 @@ function buildSlotPrompt(
     );
   }
   lines.push(
-    `当前返工轮次：${run.reworkRound}/${run.maxRework}。请以独立复核视角审查代码变更，可调用 ${FACTORY_V2_TOOL_NAMES.runChecks} 复验测试；切勿直接改动业务代码。`,
-    `完成后必须调用 ${FACTORY_V2_TOOL_NAMES.submitReview}：仅将 P0/P1 真实缺陷放入 blockers（若 verdict="rework" 则 blockers 必须非空）；P2 建议放入 advisories（若 verdict="approved" 则 blockers 必须为空）。`,
+    `当前返工轮次：${run.reworkRound}/${run.maxRework}。请以独立复核视角核验证明与关键变更，可调用 ${FACTORY_V2_TOOL_NAMES.runChecks} 复验测试；切勿直接改动业务代码。`,
+    `完成后必须调用 ${FACTORY_V2_TOOL_NAMES.submitReview}：summary 限 1 句清晰证明与结论（≤60 字）；仅将真实 P0/P1 缺陷放入 blockers（verdict="rework" 时 blockers 必须非空，verdict="approved" 时 blockers 必须为空）；对细枝末节的 P2 保持默认静默（非高价值建议直接留空，确有价值时 advisories 最多 3 条短句）。`,
   );
   return lines.join("\n\n");
 }

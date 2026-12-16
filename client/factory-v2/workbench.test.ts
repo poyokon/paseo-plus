@@ -327,6 +327,8 @@ function makeRun(id: string, overrides: Partial<FactoryRunV2> = {}): FactoryRunV
     status: "needs_input",
     plan: {
       summary: "实现三阶段软件工厂工作台",
+      impact: "影响 2 个核心模块",
+      riskLevel: "low",
       steps: ["补充共享契约", "接入宿主实跑检查", "构建极简双栏聚焦视图"],
       acceptance: ["支持双确认流程", "npm run check 全部通过"],
       commands: ["npm run check"],
@@ -336,6 +338,7 @@ function makeRun(id: string, overrides: Partial<FactoryRunV2> = {}): FactoryRunV
           id: "q-scope",
           prompt: "是否默认开启交付后清理 Worktree？",
           options: ["默认开启", "保持关闭"],
+          recommended: "默认开启",
         },
       ],
     },
@@ -848,7 +851,7 @@ test("Start modal enforces Project-only picker, Git guard, disappearance invalid
   assert.equal(modalOpen, false);
 });
 
-test("Stage 1 Plan Confirmation Card supports answering questions, approving plan, and inline revision feedback", async () => {
+test("Stage 1 Decision Card hides details by default, pre-selects AI recommendation for 1-click approve, and supports expanding details and revision", async () => {
   const stage1Run = makeRun("run-plan", {
     revision: 5,
     phase: "prepare",
@@ -880,21 +883,17 @@ test("Stage 1 Plan Confirmation Card supports answering questions, approving pla
 
   let tree = renderCard();
   const cardText = collectText(tree);
+  assert.ok(cardText.includes("待你拍板"));
+  assert.ok(cardText.includes("低风险"));
+  assert.ok(cardText.includes("影响 2 个核心模块"));
   assert.ok(cardText.includes("实现三阶段软件工厂工作台"));
-  assert.ok(cardText.includes("展开详细方案"));
+  assert.ok(cardText.includes("默认开启 · 推荐"));
+  assert.ok(cardText.includes("查看详细方案"));
+  assert.ok(!cardText.includes("补充共享契约"));
   assert.ok(!cardText.includes("npm run check"));
-  assert.ok(cardText.includes("是否默认开启交付后清理 Worktree"));
   assert.equal(findAll(tree, (vnode) => vnode.type === "TextInput").length, 0);
 
-  (findPressableByText(tree, "展开详细方案").props.onPress as () => void)();
-  tree = renderCard();
-  assert.ok(collectText(tree).includes("npm run check"));
-
-  const optBtn = findPressableByText(tree, "默认开启");
-  (optBtn.props.onPress as () => void)();
-  tree = renderCard();
-
-  const approveBtn = findPressableByText(tree, "批准方案并开始开发");
+  const approveBtn = findPressableByText(tree, "批准开干");
   await (approveBtn.props.onPress as () => Promise<void>)();
   assert.equal(h.calls.approvePlan.length, 1);
   assert.deepEqual(h.calls.approvePlan[0], {
@@ -904,18 +903,24 @@ test("Stage 1 Plan Confirmation Card supports answering questions, approving pla
     note: undefined,
   });
 
-  const openReviseBtn = findPressableByText(tree, "提修改意见重规划");
+  (findPressableByText(tree, "查看详细方案").props.onPress as () => void)();
+  tree = renderCard();
+  const expandedText = collectText(tree);
+  assert.ok(expandedText.includes("补充共享契约"));
+  assert.ok(expandedText.includes("npm run check"));
+
+  const openReviseBtn = findPressableByText(tree, "改方向");
   (openReviseBtn.props.onPress as () => void)();
   tree = renderCard();
 
-  const sendReviseDisabled = findPressableByText(tree, "发送并重新规划");
+  const sendReviseDisabled = findPressableByText(tree, "发送重规划");
   assert.equal(sendReviseDisabled.props.disabled, true);
 
   const feedbackInput = findInputByLabel(tree, "方案修改意见");
   (feedbackInput.props.onChangeText as (v: string) => void)("请增加窄屏返回按钮回归测试");
   tree = renderCard();
 
-  const sendReviseBtn = findPressableByText(tree, "发送并重新规划");
+  const sendReviseBtn = findPressableByText(tree, "发送重规划");
   assert.equal(Boolean(sendReviseBtn.props.disabled), false);
   await (sendReviseBtn.props.onPress as () => Promise<void>)();
   assert.equal(h.calls.revisePlan.length, 1);
@@ -974,7 +979,7 @@ test("Stage 2 live updates preserve the user's selected run in Dual-Pane Workben
   tree = renderScreen();
   let text = collectText(tree);
   assert.ok(text.includes("编码中"));
-  assert.ok(text.includes("第 1 / 2 轮返工"));
+  assert.ok(text.includes("返工 1/2"));
   assert.ok(text.includes("npm run typecheck"));
 
   h.feedState.runs = [
@@ -1001,14 +1006,14 @@ test("Stage 2 live updates preserve the user's selected run in Dual-Pane Workben
   text = collectText(tree);
   assert.ok(text.includes("1 待确认"));
   assert.ok(text.includes("独立复核中"));
-  assert.ok(text.includes("第 1 / 2 轮返工"));
+  assert.ok(text.includes("返工 1/2"));
 
-  const openAgentBtn = findPressableByText(tree, "查看当前会话");
+  const openAgentBtn = findPressableByText(tree, "查看会话");
   (openAgentBtn.props.onPress as () => void)();
   assert.deepEqual(h.calls.openAgent, [{ agentId: "agent-reviewer-1", serverId: "host-1" }]);
 });
 
-test("Stage 3 Focus Acceptance Card covers host checks, optional preview, P2 advisories, delivery modes, discard, and lazy drawers", async () => {
+test("Stage 3 Proof Acceptance Card stays quiet by default, reveals checks/P2 on demand, and collapses technical details behind a single drawer", async () => {
   const readyRun = makeRun("run-accept", {
     revision: 8,
     phase: "review",
@@ -1056,13 +1061,22 @@ test("Stage 3 Focus Acceptance Card covers host checks, optional preview, P2 adv
 
   let tree = renderCard();
   const readyText = collectText(tree);
-  assert.ok(readyText.includes("npm run check"));
-  assert.ok(readyText.includes("实时预览已就绪"));
-  assert.ok(readyText.includes("http://127.0.0.1:4173"));
-  assert.ok(readyText.includes("P2 可选改进建议"));
-  assert.ok(readyText.includes("未自动验证项"));
+  assert.ok(readyText.includes("部分通过需留意"));
+  assert.ok(readyText.includes("打开预览"));
+  assert.ok(readyText.includes("查看验收细节"));
+  assert.ok(!readyText.includes("npm run check"));
+  assert.ok(!readyText.includes("补充窄屏空态文案微调"));
+  assert.ok(!readyText.includes("未在真实移动设备验证横竖屏切换"));
 
   await (findPressableByText(tree, "打开预览").props.onPress as () => Promise<void>)();
+
+  (findPressableByText(tree, "查看验收细节").props.onPress as () => void)();
+  tree = renderCard();
+  const detailsText = collectText(tree);
+  assert.ok(detailsText.includes("npm run check"));
+  assert.ok(detailsText.includes("补充窄屏空态文案微调"));
+  assert.ok(detailsText.includes("未在真实移动设备验证横竖屏切换"));
+
   await (findPressableByText(tree, "日志").props.onPress as () => Promise<void>)();
   assert.deepEqual(h.calls.openExternalUrl, [
     "http://127.0.0.1:4173/",
@@ -1078,9 +1092,9 @@ test("Stage 3 Focus Acceptance Card covers host checks, optional preview, P2 adv
   )[0]!;
   (advisoryCheckbox.props.onPress as () => void)();
   tree = renderCard();
-  assert.ok(collectText(tree).includes("继续修改（已选 1 条建议）"));
+  assert.ok(collectText(tree).includes("继续改 (1)"));
 
-  await (findPressableByText(tree, "发送修改要求并返回开发").props.onPress as () => Promise<void>)();
+  await (findPressableByText(tree, "发送并返回开发").props.onPress as () => Promise<void>)();
   assert.equal(h.calls.requestChanges.length, 1);
   assert.deepEqual(h.calls.requestChanges[0], {
     runId: "run-accept",
@@ -1089,14 +1103,14 @@ test("Stage 3 Focus Acceptance Card covers host checks, optional preview, P2 adv
     selectedAdvisories: ["补充窄屏空态文案微调"],
   });
 
-  const pushPrTab = findPressableByText(tree, "推送并建 PR");
+  const pushPrTab = findPressableByText(tree, "推分支建 PR");
   (pushPrTab.props.onPress as () => void)();
   tree = renderCard();
   const prTitleInput = findInputByLabel(tree, "PR 标题");
   (prTitleInput.props.onChangeText as (v: string) => void)("feat: software factory v2");
   tree = renderCard();
 
-  await (findPressableByText(tree, "采纳交付 · 推送分支并创建 PR").props.onPress as () => Promise<void>)();
+  await (findPressableByText(tree, "采纳交付").props.onPress as () => Promise<void>)();
   assert.equal(h.calls.acceptRun.length, 1);
   assert.deepEqual(h.calls.acceptRun[0], {
     runId: "run-accept",
@@ -1130,11 +1144,16 @@ test("Stage 3 Focus Acceptance Card covers host checks, optional preview, P2 adv
     },
   });
   tree = renderCard();
-  assert.ok(collectText(tree).includes("本项目未配置预览服务"));
+  assert.ok(collectText(tree).includes("可交付"));
+  assert.ok(!collectText(tree).includes("本项目未配置预览服务"));
   const adoptWhenNoPreview = findPressableByText(tree, "采纳交付");
   assert.equal(Boolean(adoptWhenNoPreview.props.disabled), false);
 
-  (findPressableByText(tree, "放弃任务").props.onPress as () => void)();
+  (findPressableByText(tree, "查看验收细节").props.onPress as () => void)();
+  tree = renderCard();
+  assert.ok(collectText(tree).includes("本项目未配置预览服务"));
+
+  (findPressableByText(tree, "放弃").props.onPress as () => void)();
   tree = renderCard();
   await (findPressableByText(tree, "确认放弃并清理 Worktree").props.onPress as () => Promise<void>)();
   assert.equal(h.calls.discardRun.length, 1);
@@ -1152,6 +1171,16 @@ test("Stage 3 Focus Acceptance Card covers host checks, optional preview, P2 adv
     });
   let drawersTree = renderDrawers();
   assert.equal(h.calls.getDiff.length, 0);
+  const collapsedDrawerText = collectText(drawersTree);
+  assert.ok(collapsedDrawerText.includes("技术细节（Diff · 日志 · 时间线）"));
+  assert.ok(!collapsedDrawerText.includes("变更 Diff"));
+  assert.ok(!collapsedDrawerText.includes(readyRun.branch));
+
+  (findPressableByText(drawersTree, "技术细节（Diff · 日志 · 时间线）").props.onPress as () => void)();
+  drawersTree = renderDrawers();
+  assert.ok(collectText(drawersTree).includes(readyRun.branch));
+  assert.equal(h.calls.getDiff.length, 0);
+
   const diffToggle = findPressableByText(drawersTree, "变更 Diff");
   (diffToggle.props.onPress as () => void)();
   await Promise.resolve();
@@ -1256,7 +1285,7 @@ test("Legacy v1 archive renders collapsed by default and displays read-only deta
   const detailText = collectText(tree);
   assert.ok(detailText.includes("只读归档记录"));
   assert.ok(detailText.includes("来自 v1 factory-runs.json 的只读历史摘要"));
-  assert.ok(!detailText.includes("批准方案并开始开发"));
+  assert.ok(!detailText.includes("批准开干"));
   assert.ok(!detailText.includes("采纳交付"));
   assert.ok(!detailText.includes("放弃任务"));
 });

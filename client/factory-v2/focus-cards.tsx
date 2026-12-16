@@ -20,8 +20,10 @@ import {
 } from "../ui/primitives";
 import { createUiTokens, fieldStyle, font, radius, space, stroke, type Tone } from "../ui/tokens";
 import {
+  buildAcceptanceProofBriefV2,
   buildAcceptanceSummary,
   buildPhaseStepper,
+  buildPlanDecisionBriefV2,
   formatCompactTimeV2,
   formatDurationMs,
   safeUrlV2,
@@ -33,7 +35,7 @@ const MONO_FONT = Platform.select({ ios: "Menlo", android: "monospace", default:
 
 const DELIVERY_MODE_OPTIONS: readonly (readonly [FactoryV2DeliveryMode, string])[] = [
   ["merge-local", "本地合并"],
-  ["push-pr", "推送并建 PR"],
+  ["push-pr", "推分支建 PR"],
   ["keep-branch", "保留分支"],
 ];
 
@@ -100,66 +102,67 @@ export function FactoryV2PhaseStepper({
   return (
     <View
       style={{
-        flexDirection: compact ? "column" : "row",
-        gap: space.sm,
+        flexDirection: "row",
+        flexWrap: compact ? "wrap" : "nowrap",
+        alignItems: "center",
+        gap: space.xs,
+        backgroundColor: t.surface1,
+        borderColor: t.border,
+        borderWidth: stroke.thin,
+        borderRadius: radius.medium,
+        paddingHorizontal: space.md,
+        paddingVertical: space.xs,
+        minHeight: 36,
       }}
     >
-      {steps.map((step) => {
+      {steps.map((step, index) => {
         const tone = stepTone(step.status);
         const accentColor = t.tones[tone];
-        const highlighted = step.status === "current" || step.status === "waiting" || step.status === "error";
+        const active = step.status === "current" || step.status === "waiting" || step.status === "error";
         return (
           <View
             key={step.phase}
             style={{
-              flex: compact ? undefined : 1,
-              minWidth: 0,
-              backgroundColor: highlighted ? t.tint(accentColor) : t.surface1,
-              borderColor: highlighted ? accentColor : t.border,
-              borderWidth: stroke.thin,
-              borderRadius: radius.medium,
-              paddingHorizontal: space.md,
-              paddingVertical: space.sm,
+              flexDirection: "row",
+              alignItems: "center",
               gap: space.xs,
+              minWidth: 0,
             }}
           >
-            <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs }}>
-              <Icon name={stepIcon(step.status)} size={14} color={accentColor} />
+            {index > 0 ? <Icon name="ChevronRight" size={13} color={t.border} /> : null}
+            <View
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                gap: space.xs,
+                paddingHorizontal: active ? space.sm : space.xs,
+                paddingVertical: 2,
+                borderRadius: radius.small,
+                backgroundColor: active ? t.tint(accentColor) : "transparent",
+              }}
+            >
+              <Icon name={stepIcon(step.status)} size={13} color={accentColor} />
               <Text
                 numberOfLines={1}
                 style={{
-                  color: step.status === "pending" ? t.muted : t.foreground,
+                  color: active ? accentColor : step.status === "done" ? t.foreground : t.muted,
                   fontSize: font.small,
-                  fontWeight: "700",
-                  flexShrink: 1,
+                  fontWeight: active ? "700" : "500",
                 }}
               >
                 {step.label}
               </Text>
+              {active && !compact ? (
+                <Text numberOfLines={1} style={{ color: t.muted, fontSize: 11 }}>
+                  · {step.subLabel}
+                </Text>
+              ) : null}
             </View>
-            <Text
-              numberOfLines={1}
-              style={{
-                color: highlighted ? accentColor : t.muted,
-                fontSize: font.small,
-              }}
-            >
-              {step.subLabel}
-            </Text>
           </View>
         );
       })}
     </View>
   );
-}
-
-function compactPlanHeadline(text: string): string {
-  const trimmed = text.trim();
-  const colonIdx = trimmed.search(/：|:\s/);
-  if (colonIdx > 4 && colonIdx <= 36) {
-    return trimmed.slice(0, colonIdx);
-  }
-  return trimmed;
 }
 
 function PlanConfirmationCard({
@@ -177,11 +180,15 @@ function PlanConfirmationCard({
   const feed = useFactoryV2Feed();
   const toast = useToast();
   const plan = run.plan;
-  const [answers, setAnswers] = useState<Record<string, string>>(() => ({ ...run.planAnswers }));
+  const brief = plan ? buildPlanDecisionBriefV2(plan) : null;
+
+  const [answers, setAnswers] = useState<Record<string, string>>(() => ({
+    ...(brief?.defaultAnswers ?? {}),
+    ...run.planAnswers,
+  }));
   const [customInputs, setCustomInputs] = useState<Record<string, boolean>>({});
-  const [note, setNote] = useState("");
-  const [showNote, setShowNote] = useState(false);
   const [showDetails, setShowDetails] = useState(false);
+  const [note, setNote] = useState("");
   const [revising, setRevising] = useState(false);
   const [feedback, setFeedback] = useState("");
   const [confirmDiscard, setConfirmDiscard] = useState(false);
@@ -201,7 +208,7 @@ function PlanConfirmationCard({
         answers: Object.keys(cleanedAnswers).length > 0 ? cleanedAnswers : undefined,
         note: note.trim() || undefined,
       });
-      toast.show("已批准方案，进入开发自证阶段", { variant: "success", durationMs: 1800 });
+      toast.show("已批准方案，开始开发自证", { variant: "success", durationMs: 1800 });
     } catch (error) {
       toast.error(error instanceof Error ? error.message : "批准方案失败");
     }
@@ -218,7 +225,7 @@ function PlanConfirmationCard({
       });
       setFeedback("");
       setRevising(false);
-      toast.show("已提交修改意见，正在重规划", { variant: "info", durationMs: 1800 });
+      toast.show("已发送方向调整意见，正在重规划", { variant: "info", durationMs: 1800 });
     } catch (error) {
       toast.error(error instanceof Error ? error.message : "提交修改意见失败");
     }
@@ -226,25 +233,29 @@ function PlanConfirmationCard({
 
   async function handleDiscard() {
     if (disabled) return;
+    const cleanupOnDiscard = feed.settings.cleanupWorktreeOnFinish;
     try {
       await feed.discardRun({
         runId: run.id,
         expectedRevision: run.revision,
-        cleanupWorktree: feed.settings.cleanupWorktreeOnFinish,
+        cleanupWorktree: cleanupOnDiscard,
       });
       setConfirmDiscard(false);
-      toast.show("已放弃该任务", { variant: "default", durationMs: 1800 });
+      toast.show(
+        cleanupOnDiscard ? "已放弃任务并清理 Worktree" : "已放弃任务",
+        { variant: "default", durationMs: 1800 },
+      );
     } catch (error) {
       toast.error(error instanceof Error ? error.message : "放弃任务失败");
     }
   }
 
-  if (!plan) {
+  if (!plan || !brief) {
     return (
       <Card theme={theme} tone="warning">
-        <Badge theme={theme} label="等待确认方案" icon="FileText" tone="warning" />
+        <Badge theme={theme} label="待你拍板" icon="FileText" tone="warning" />
         <Text style={{ color: t.muted, fontSize: font.body }}>
-          当前任务等待确认，但尚未收到结构化方案。你可以重试规划或放弃任务。
+          尚未收到结构化方案，可重试规划或放弃任务。
         </Text>
         <View style={row}>
           <Button
@@ -261,7 +272,8 @@ function PlanConfirmationCard({
           />
           <Button
             theme={theme}
-            variant="danger"
+            variant="ghost"
+            tone="danger"
             label="放弃"
             disabled={disabled}
             onPress={() => setConfirmDiscard(true)}
@@ -270,7 +282,11 @@ function PlanConfirmationCard({
         {confirmDiscard ? (
           <ConfirmBar
             theme={theme}
-            message="确定放弃此任务？将清理隔离 Worktree。"
+            message={
+              feed.settings.cleanupWorktreeOnFinish
+                ? "确认放弃此任务并清理隔离 Worktree？"
+                : "确认放弃此任务？"
+            }
             label="确认放弃"
             disabled={disabled}
             onCancel={() => setConfirmDiscard(false)}
@@ -281,189 +297,65 @@ function PlanConfirmationCard({
     );
   }
 
-  const hiddenStepCount = showDetails ? 0 : Math.max(0, plan.steps.length - 3);
-  const visibleSteps = showDetails ? plan.steps : plan.steps.slice(0, 3);
-  const hasTruncatedCopy =
-    plan.summary.length > 75 ||
-    plan.steps.some((step) => step.length > 42 || compactPlanHeadline(step) !== step.trim());
-  const detailMetaParts: string[] = [];
-  if (hiddenStepCount > 0) detailMetaParts.push(`共 ${plan.steps.length} 步`);
-  if (plan.acceptance.length > 0) detailMetaParts.push(`验收 ${plan.acceptance.length} 条`);
-  if (plan.affectedAreas.length > 0) detailMetaParts.push(`区域 ${plan.affectedAreas.length} 个`);
-  if (plan.commands.length > 0) detailMetaParts.push(`命令 ${plan.commands.length} 条`);
-  const hasCollapsibleDetails = hasTruncatedCopy || detailMetaParts.length > 0;
-
   return (
     <Card theme={theme} tone="warning">
-      <View style={{ ...row, justifyContent: "space-between" }}>
-        <Badge theme={theme} label="阶段 1 · 确认方向" icon="ClipboardCheck" tone="warning" />
-        <Text style={{ color: t.muted, fontSize: font.small }}>
-          拍板后自动编码、实跑验证并交叉复核
-        </Text>
+      <View style={row}>
+        <Badge theme={theme} label="待你拍板" icon="ClipboardCheck" tone="warning" />
+        <Badge theme={theme} label={brief.riskBadge.label} tone={brief.riskBadge.tone} />
+        {brief.impactLabel ? <Badge theme={theme} label={brief.impactLabel} tone="muted" /> : null}
       </View>
 
       <Text
         selectable
-        numberOfLines={showDetails ? undefined : 2}
-        style={{ color: t.foreground, fontSize: font.body, lineHeight: 21, fontWeight: "600" }}
+        numberOfLines={2}
+        style={{ color: t.foreground, fontSize: font.title, lineHeight: 24, fontWeight: "700" }}
       >
-        {plan.summary}
+        {brief.headline}
       </Text>
 
-      <View style={{ gap: space.xs }}>
-        <Text style={{ color: t.muted, fontSize: font.small, fontWeight: "700" }}>核心方向</Text>
-        {visibleSteps.map((step, index) => (
-          <View key={`${index}:${step}`} style={{ flexDirection: "row", alignItems: "flex-start", gap: space.sm }}>
-            <Text style={{ color: t.accent, fontSize: font.body, fontWeight: "700", minWidth: 18 }}>
-              {index + 1}.
-            </Text>
-            <Text
-              selectable
-              numberOfLines={showDetails ? undefined : 1}
-              style={{ color: t.foreground, fontSize: font.body, lineHeight: 20, flex: 1 }}
-            >
-              {showDetails ? step : compactPlanHeadline(step)}
-            </Text>
-          </View>
-        ))}
-      </View>
-
-      {hasCollapsibleDetails ? (
+      {brief.compactQuestions.length > 0 ? (
         <View style={{ gap: space.sm }}>
-          <Pressable
-            accessibilityRole="button"
-            onPress={() => setShowDetails((open) => !open)}
-            style={({ pressed }) => ({
-              flexDirection: "row",
-              alignItems: "center",
-              justifyContent: "space-between",
-              paddingHorizontal: space.sm,
-              paddingVertical: space.xs,
-              borderRadius: radius.small,
-              backgroundColor: pressed ? t.surface2 : t.surface0,
-              borderWidth: stroke.thin,
-              borderColor: t.border,
-              gap: space.sm,
-            })}
-          >
-            <Text style={{ color: t.muted, fontSize: font.small, fontWeight: "600", flex: 1 }}>
-              {showDetails
-                ? "收起详细方案"
-                : detailMetaParts.length > 0
-                  ? `展开详细方案（${detailMetaParts.join(" · ")}）`
-                  : "展开详细方案"}
-            </Text>
-            <Icon name={showDetails ? "ChevronUp" : "ChevronDown"} size={14} color={t.muted} />
-          </Pressable>
-
-          {showDetails ? (
-            <View style={{ gap: space.md, paddingLeft: space.xs }}>
-              {plan.acceptance.length > 0 ? (
-                <View style={{ gap: space.xs }}>
-                  <Text style={{ color: t.muted, fontSize: font.small, fontWeight: "700" }}>验收标准</Text>
-                  {plan.acceptance.map((item, index) => (
-                    <View key={`${index}:${item}`} style={{ flexDirection: "row", alignItems: "flex-start", gap: space.sm }}>
-                      <Icon name="Check" size={14} color={t.success} />
-                      <Text selectable style={{ color: t.foreground, fontSize: font.small, lineHeight: 20, flex: 1 }}>
-                        {item}
-                      </Text>
-                    </View>
-                  ))}
-                </View>
-              ) : null}
-
-              {plan.affectedAreas.length > 0 ? (
-                <View style={{ gap: space.xs }}>
-                  <Text style={{ color: t.muted, fontSize: font.small, fontWeight: "700" }}>涉及区域</Text>
-                  <View style={row}>
-                    {plan.affectedAreas.map((area) => (
-                      <Badge key={area} theme={theme} label={area} tone="muted" />
-                    ))}
-                  </View>
-                </View>
-              ) : null}
-
-              {plan.commands.length > 0 ? (
-                <View style={{ gap: space.xs }}>
-                  <Text style={{ color: t.muted, fontSize: font.small, fontWeight: "700" }}>宿主验证命令</Text>
-                  <View style={row}>
-                    {plan.commands.map((command) => (
-                      <View
-                        key={command}
-                        style={{
-                          backgroundColor: t.surface0,
-                          borderColor: t.border,
-                          borderWidth: stroke.thin,
-                          borderRadius: radius.small,
-                          paddingHorizontal: space.sm,
-                          paddingVertical: space.xs,
-                        }}
-                      >
-                        <Text selectable style={{ color: t.foreground, fontFamily: MONO_FONT, fontSize: font.small }}>
-                          {command}
-                        </Text>
-                      </View>
-                    ))}
-                  </View>
-                </View>
-              ) : null}
-            </View>
-          ) : null}
-        </View>
-      ) : null}
-
-      {plan.questions.length > 0 ? (
-        <View
-          style={{
-            gap: space.sm,
-            paddingTop: space.sm,
-            borderTopWidth: stroke.thin,
-            borderTopColor: t.border,
-          }}
-        >
-          <Text style={{ color: t.foreground, fontSize: font.small, fontWeight: "700" }}>
-            待定项（可选）
-          </Text>
-          {plan.questions.map((question) => {
+          {brief.compactQuestions.map((question) => {
             const currentAnswer = answers[question.id] ?? "";
-            const hasCustomAnswer =
-              currentAnswer.length > 0 && !question.options.includes(currentAnswer);
-            const showInput =
-              question.options.length === 0 || Boolean(customInputs[question.id]) || hasCustomAnswer;
+            const hasOptions = question.options.length > 0;
+            const isCustomOpen = !hasOptions || Boolean(customInputs[question.id]);
             return (
               <View key={question.id} style={{ gap: space.xs }}>
                 <Text
-                  numberOfLines={showDetails ? undefined : 2}
-                  style={{ color: t.foreground, fontSize: font.small, lineHeight: 19, fontWeight: "500" }}
+                  numberOfLines={1}
+                  style={{ color: t.foreground, fontSize: font.small, fontWeight: "600" }}
                 >
-                  {question.prompt}
+                  {question.shortPrompt}
                 </Text>
-                {question.options.length > 0 ? (
+                {hasOptions ? (
                   <View style={row}>
-                    {question.options.map((option) => (
-                      <Button
-                        key={option}
-                        theme={theme}
-                        size="sm"
-                        variant="ghost"
-                        label={option}
-                        selected={currentAnswer === option}
-                        disabled={disabled}
-                        onPress={() => {
-                          setAnswers((prev) => ({
-                            ...prev,
-                            [question.id]: prev[question.id] === option ? "" : option,
-                          }));
-                          setCustomInputs((prev) => ({ ...prev, [question.id]: false }));
-                        }}
-                      />
-                    ))}
+                    {question.options.map((option) => {
+                      const selected = currentAnswer === option.value;
+                      const label = option.isRecommended
+                        ? `${option.shortLabel} · 推荐`
+                        : option.shortLabel;
+                      return (
+                        <Button
+                          key={option.value}
+                          theme={theme}
+                          size="sm"
+                          variant="ghost"
+                          label={label}
+                          selected={selected}
+                          disabled={disabled}
+                          onPress={() => {
+                            setAnswers((prev) => ({ ...prev, [question.id]: option.value }));
+                            setCustomInputs((prev) => ({ ...prev, [question.id]: false }));
+                          }}
+                        />
+                      );
+                    })}
                     <Button
                       theme={theme}
                       size="sm"
                       variant="ghost"
-                      label={showInput ? "收起输入" : "自定义"}
-                      selected={showInput}
+                      label="自定义"
+                      selected={Boolean(customInputs[question.id])}
                       disabled={disabled}
                       onPress={() =>
                         setCustomInputs((prev) => ({ ...prev, [question.id]: !prev[question.id] }))
@@ -471,12 +363,12 @@ function PlanConfirmationCard({
                     />
                   </View>
                 ) : null}
-                {showInput ? (
+                {isCustomOpen ? (
                   <TextInput
-                    accessibilityLabel={question.prompt}
+                    accessibilityLabel={question.fullPrompt}
                     value={currentAnswer}
                     onChangeText={(value) => setAnswers((prev) => ({ ...prev, [question.id]: value }))}
-                    placeholder="输入你的补充答复"
+                    placeholder="输入自定义偏好"
                     placeholderTextColor={t.muted}
                     editable={!disabled}
                     style={fieldStyle(theme)}
@@ -488,66 +380,65 @@ function PlanConfirmationCard({
         </View>
       ) : null}
 
-      {showNote ? (
-        <TextInput
-          accessibilityLabel="补充开发说明"
-          value={note}
-          onChangeText={setNote}
-          placeholder="可选：批准方案时给开发者的补充约束或说明"
-          placeholderTextColor={t.muted}
-          multiline
-          editable={!disabled}
-          style={[fieldStyle(theme), { minHeight: 72, textAlignVertical: "top" }]}
-        />
-      ) : null}
-
       <View
         style={{
           ...row,
+          justifyContent: "space-between",
           paddingTop: space.sm,
           borderTopWidth: stroke.thin,
           borderTopColor: t.border,
         }}
       >
-        <Button
-          theme={theme}
-          variant="primary"
-          icon="Play"
-          label={busy ? "正在提交…" : "批准方案并开始开发"}
-          busy={busy}
-          disabled={disabled}
-          onPress={() => void handleApprove()}
-        />
-        <Button
-          theme={theme}
-          variant="secondary"
-          icon="MessageSquare"
-          label="提修改意见重规划"
-          selected={revising}
-          disabled={disabled}
-          onPress={() => {
-            setRevising((open) => !open);
-            setConfirmDiscard(false);
-          }}
-        />
+        <View style={row}>
+          <Button
+            theme={theme}
+            variant="primary"
+            icon="Play"
+            label={busy ? "正在启动…" : "批准开干"}
+            busy={busy}
+            disabled={disabled}
+            onPress={() => void handleApprove()}
+          />
+          <Button
+            theme={theme}
+            variant="secondary"
+            icon="MessageSquare"
+            label="改方向"
+            selected={revising}
+            disabled={disabled}
+            onPress={() => {
+              setRevising((open) => !open);
+              setConfirmDiscard(false);
+            }}
+          />
+          <Button
+            theme={theme}
+            variant="ghost"
+            tone="danger"
+            size="sm"
+            label="放弃"
+            disabled={disabled}
+            onPress={() => {
+              setConfirmDiscard((open) => !open);
+              setRevising(false);
+            }}
+          />
+        </View>
+
         <Button
           theme={theme}
           variant="ghost"
           size="sm"
-          label={showNote ? "隐藏补充说明" : "附加说明"}
-          disabled={disabled}
-          onPress={() => setShowNote((open) => !open)}
-        />
-        <Button
-          theme={theme}
-          variant="danger"
-          size="sm"
-          label="放弃"
-          disabled={disabled}
-          onPress={() => {
-            setConfirmDiscard((open) => !open);
-            setRevising(false);
-          }}
+          icon={showDetails ? "ChevronUp" : "ChevronDown"}
+          expanded={showDetails}
+          label={
+            showDetails
+              ? "收起详细方案"
+              : brief.hiddenDetailSummary
+                ? `查看详细方案 · ${brief.hiddenDetailSummary}`
+                : "查看详细方案"
+          }
+          onPress={() => setShowDetails((open) => !open)}
         />
       </View>
 
@@ -563,24 +454,24 @@ function PlanConfirmationCard({
           }}
         >
           <Text style={{ color: t.foreground, fontSize: font.small, fontWeight: "600" }}>
-            请说明希望调整方案哪些地方
+            说明想调整的方向
           </Text>
           <TextInput
             accessibilityLabel="方案修改意见"
             value={feedback}
             onChangeText={setFeedback}
-            placeholder="例如：缩小变更范围、改用现有模块或补充某个边界场景的测试"
+            placeholder="例如：缩小改动范围、改用现有组件或换一种实现策略"
             placeholderTextColor={t.muted}
             multiline
             editable={!disabled}
-            style={[fieldStyle(theme), { minHeight: 84, textAlignVertical: "top" }]}
+            style={[fieldStyle(theme), { minHeight: 76, textAlignVertical: "top" }]}
           />
           <View style={row}>
             <Button
               theme={theme}
               variant="primary"
               size="sm"
-              label={busy ? "正在提交…" : "发送并重新规划"}
+              label={busy ? "正在提交…" : "发送重规划"}
               disabled={disabled || feedback.trim().length === 0}
               onPress={() => void handleRevise()}
             />
@@ -599,12 +490,123 @@ function PlanConfirmationCard({
       {confirmDiscard ? (
         <ConfirmBar
           theme={theme}
-          message="放弃任务后将终止流程并清理隔离 Worktree，主工作区不受影响。"
-          label="确认放弃任务"
+          message={
+            feed.settings.cleanupWorktreeOnFinish
+              ? "放弃后将终止流程并清理隔离 Worktree，主工作区不受影响。"
+              : "放弃后将终止流程并保留隔离 Worktree 供手动检查。"
+          }
+          label="确认放弃"
           disabled={disabled}
           onCancel={() => setConfirmDiscard(false)}
           onConfirm={() => void handleDiscard()}
         />
+      ) : null}
+
+      {showDetails ? (
+        <View
+          style={{
+            gap: space.md,
+            backgroundColor: t.surface0,
+            borderColor: t.border,
+            borderWidth: stroke.thin,
+            borderRadius: radius.medium,
+            padding: space.md,
+          }}
+        >
+          <View style={{ gap: space.xs }}>
+            <Text style={{ color: t.muted, fontSize: font.small, fontWeight: "700" }}>完整方案摘要</Text>
+            <Text selectable style={{ color: t.foreground, fontSize: font.small, lineHeight: 20 }}>
+              {plan.summary}
+            </Text>
+          </View>
+
+          <View style={{ gap: space.xs }}>
+            <Text style={{ color: t.muted, fontSize: font.small, fontWeight: "700" }}>实施步骤</Text>
+            {plan.steps.map((step, index) => (
+              <View key={`${index}:${step}`} style={{ flexDirection: "row", alignItems: "flex-start", gap: space.xs }}>
+                <Text style={{ color: t.accent, fontSize: font.small, fontWeight: "700", minWidth: 18 }}>
+                  {index + 1}.
+                </Text>
+                <Text selectable style={{ color: t.foreground, fontSize: font.small, lineHeight: 19, flex: 1 }}>
+                  {step}
+                </Text>
+              </View>
+            ))}
+          </View>
+
+          <View style={{ gap: space.xs }}>
+            <Text style={{ color: t.muted, fontSize: font.small, fontWeight: "700" }}>验收标准</Text>
+            {plan.acceptance.map((item, index) => (
+              <View key={`${index}:${item}`} style={{ flexDirection: "row", alignItems: "flex-start", gap: space.xs }}>
+                <Icon name="Check" size={13} color={t.success} />
+                <Text selectable style={{ color: t.foreground, fontSize: font.small, lineHeight: 19, flex: 1 }}>
+                  {item}
+                </Text>
+              </View>
+            ))}
+          </View>
+
+          {plan.affectedAreas.length > 0 ? (
+            <View style={{ gap: space.xs }}>
+              <Text style={{ color: t.muted, fontSize: font.small, fontWeight: "700" }}>涉及区域</Text>
+              <View style={row}>
+                {plan.affectedAreas.map((area) => (
+                  <Badge key={area} theme={theme} label={area} tone="muted" />
+                ))}
+              </View>
+            </View>
+          ) : null}
+
+          {plan.commands.length > 0 ? (
+            <View style={{ gap: space.xs }}>
+              <Text style={{ color: t.muted, fontSize: font.small, fontWeight: "700" }}>宿主验证命令</Text>
+              <View style={row}>
+                {plan.commands.map((command) => (
+                  <View
+                    key={command}
+                    style={{
+                      backgroundColor: t.surface1,
+                      borderColor: t.border,
+                      borderWidth: stroke.thin,
+                      borderRadius: radius.small,
+                      paddingHorizontal: space.sm,
+                      paddingVertical: space.xs,
+                    }}
+                  >
+                    <Text selectable style={{ color: t.foreground, fontFamily: MONO_FONT, fontSize: font.small }}>
+                      {command}
+                    </Text>
+                  </View>
+                ))}
+              </View>
+            </View>
+          ) : null}
+
+          {brief.compactQuestions.some((q) => q.fullPrompt !== q.shortPrompt) ? (
+            <View style={{ gap: space.xs }}>
+              <Text style={{ color: t.muted, fontSize: font.small, fontWeight: "700" }}>完整问题原文</Text>
+              {brief.compactQuestions.map((question) => (
+                <Text key={question.id} selectable style={{ color: t.foreground, fontSize: font.small, lineHeight: 19 }}>
+                  • {question.fullPrompt}
+                </Text>
+              ))}
+            </View>
+          ) : null}
+
+          <View style={{ gap: space.xs }}>
+            <Text style={{ color: t.muted, fontSize: font.small, fontWeight: "700" }}>附加开发说明（可选）</Text>
+            <TextInput
+              accessibilityLabel="补充开发说明"
+              value={note}
+              onChangeText={setNote}
+              placeholder="批准开干时顺带传达的约束或补充"
+              placeholderTextColor={t.muted}
+              multiline
+              editable={!disabled}
+              style={[fieldStyle(theme), { minHeight: 64, textAlignVertical: "top" }]}
+            />
+          </View>
+        </View>
       ) : null}
     </Card>
   );
@@ -637,7 +639,7 @@ function RunningProgressCard({
       ? { label: "执行交付中", tone: "info" as Tone, icon: "GitMerge" }
       : activeBuildStageLabel(run);
 
-  const recentChecks = run.checkRuns.slice(-4).reverse();
+  const recentChecks = run.checkRuns.slice(-3).reverse();
 
   async function handlePause() {
     if (disabled) return;
@@ -659,47 +661,40 @@ function RunningProgressCard({
         <View style={row}>
           <StatusDot theme={theme} tone="info" size={8} />
           <Badge theme={theme} label={stageBadge.label} icon={stageBadge.icon} tone={stageBadge.tone} />
-          {run.phase === "build" ? (
+          {run.phase === "build" && run.reworkRound > 0 ? (
             <Badge
               theme={theme}
-              label={
-                run.reworkRound > 0
-                  ? `第 ${run.reworkRound} / ${run.maxRework} 轮返工`
-                  : `首轮实现 · 返工上限 ${run.maxRework} 轮`
-              }
-              tone={run.reworkRound > 0 ? "warning" : "muted"}
+              label={`返工 ${run.reworkRound}/${run.maxRework}`}
+              tone="warning"
             />
           ) : null}
         </View>
         <Text style={{ color: t.muted, fontSize: font.small }}>
-          更新于 {formatCompactTimeV2(run.updatedAt, now)}
+          {formatCompactTimeV2(run.updatedAt, now)}
         </Text>
       </View>
 
       <Text style={{ color: t.foreground, fontSize: font.body, lineHeight: 21 }}>
         {isPrepare
-          ? "规划模型正在分析项目结构、检测验证命令并起草实施方案，完成后会停在方案确认卡片。"
+          ? "正在分析代码库并生成 3 秒拍板摘要，完成后通知你。"
           : isDelivering
-            ? "正在按你的交付选项执行合并/推送与清理。"
+            ? "正在按你的交付方式完成合并与清理。"
             : run.activeSlot === "reviewer"
-              ? "独立复核模型正在审查改动与宿主实跑结果；仅 P0/P1 阻塞问题会触发自动返工，完成后会进入验收交付。"
-              : "开发模型正在隔离 Worktree 中编码并调用宿主验证命令，无需人工审批命令弹窗。"}
+              ? "独立模型正在复核改动与机器实跑证据，完成后进入验收。"
+              : "正在隔离 Worktree 中编码并自动实跑验证，无需你介入。"}
       </Text>
 
       {recentChecks.length > 0 ? (
-        <View style={{ gap: space.xs }}>
-          <Text style={{ color: t.muted, fontSize: font.small, fontWeight: "700" }}>实时宿主验证结果</Text>
-          <View style={row}>
-            {recentChecks.map((check) => (
-              <Badge
-                key={check.id}
-                theme={theme}
-                icon={check.exitCode === 0 ? "Check" : "X"}
-                tone={check.exitCode === 0 ? "success" : "danger"}
-                label={formatCheckBadgeLabel(check)}
-              />
-            ))}
-          </View>
+        <View style={row}>
+          {recentChecks.map((check) => (
+            <Badge
+              key={check.id}
+              theme={theme}
+              icon={check.exitCode === 0 ? "Check" : "X"}
+              tone={check.exitCode === 0 ? "success" : "danger"}
+              label={formatCheckBadgeLabel(check)}
+            />
+          ))}
         </View>
       ) : null}
 
@@ -710,7 +705,7 @@ function RunningProgressCard({
             variant="secondary"
             size="sm"
             icon="MessageSquare"
-            label="查看当前会话"
+            label="查看会话"
             onPress={() => onOpenAgent(run.activeAgentId!)}
           />
         ) : null}
@@ -744,6 +739,7 @@ function AcceptanceFocusCard({
   const t = createUiTokens(theme);
   const feed = useFactoryV2Feed();
   const toast = useToast();
+  const proofBrief = buildAcceptanceProofBriefV2(run);
   const summary = buildAcceptanceSummary(run);
 
   const [deliveryMode, setDeliveryMode] = useState<FactoryV2DeliveryMode>("merge-local");
@@ -753,14 +749,15 @@ function AcceptanceFocusCard({
   const [selectedAdvisories, setSelectedAdvisories] = useState<readonly string[]>([]);
   const [changeFeedback, setChangeFeedback] = useState("");
   const [showChangeForm, setShowChangeForm] = useState(false);
+  const [showDetails, setShowDetails] = useState(false);
   const [confirmDiscard, setConfirmDiscard] = useState(false);
   const [runningChecks, setRunningChecks] = useState(false);
 
   const disabled = readOnly || busy;
   const cardTone: Tone =
-    summary.readinessTone === "ready"
+    proofBrief.proofTone === "ready"
       ? "success"
-      : summary.readinessTone === "partial"
+      : proofBrief.proofTone === "partial"
         ? "warning"
         : "danger";
 
@@ -834,7 +831,7 @@ function AcceptanceFocusCard({
       setChangeFeedback("");
       setSelectedAdvisories([]);
       setShowChangeForm(false);
-      toast.show("已退回开发自证阶段继续修改", { variant: "info", durationMs: 1800 });
+      toast.show("已退回开发继续修改", { variant: "info", durationMs: 1800 });
     } catch (error) {
       toast.error(error instanceof Error ? error.message : "提交修改要求失败");
     }
@@ -861,181 +858,69 @@ function AcceptanceFocusCard({
 
   const latestChecks = [...summary.failedChecks, ...summary.verifiedChecks];
   const canRequestChanges = changeFeedback.trim().length > 0 || selectedAdvisories.length > 0;
+  const proofAccent = t.tones[cardTone];
 
   return (
     <Card theme={theme} tone={cardTone}>
-      <View style={{ ...row, justifyContent: "space-between" }}>
-        <View style={row}>
-          <Badge
-            theme={theme}
-            label={summary.readinessLabel}
-            icon={
-              summary.readinessTone === "ready"
-                ? "CheckCircle2"
-                : summary.readinessTone === "partial"
-                  ? "AlertCircle"
-                  : "AlertTriangle"
-            }
-            tone={cardTone}
-          />
-          {summary.changedFilesCount > 0 ? (
-            <Badge theme={theme} label={`${summary.changedFilesCount} 个变更文件`} tone="muted" />
-          ) : null}
-          {summary.commitSha ? (
-            <Badge theme={theme} label={summary.commitSha.slice(0, 8)} icon="GitCommit" tone="muted" />
-          ) : null}
-        </View>
-        <Button
+      <View style={row}>
+        <Badge
           theme={theme}
-          size="sm"
-          variant="ghost"
-          icon="RefreshCw"
-          label={runningChecks ? "验证中…" : "重新验证"}
-          disabled={disabled || runningChecks}
-          onPress={() => void handleRunChecks()}
+          label={proofBrief.verdictLabel}
+          icon={
+            proofBrief.proofTone === "ready"
+              ? "CheckCircle2"
+              : proofBrief.proofTone === "partial"
+                ? "AlertCircle"
+                : "AlertTriangle"
+          }
+          tone={cardTone}
         />
       </View>
 
-      <View style={{ gap: space.xs }}>
-        <Text style={{ color: t.foreground, fontSize: font.title, fontWeight: "700", lineHeight: 22 }}>
-          {summary.headline}
-        </Text>
-        {run.review?.summary ? (
-          <Text selectable style={{ color: t.muted, fontSize: font.body, lineHeight: 21 }}>
-            {run.review.summary}
-          </Text>
-        ) : run.build?.summary ? (
-          <Text selectable style={{ color: t.muted, fontSize: font.body, lineHeight: 21 }}>
-            {run.build.summary}
-          </Text>
-        ) : null}
-      </View>
+      <Text
+        selectable
+        numberOfLines={2}
+        style={{ color: t.foreground, fontSize: font.title, fontWeight: "700", lineHeight: 24 }}
+      >
+        {proofBrief.headline}
+      </Text>
 
-      <View style={{ gap: space.xs }}>
-        <Text style={{ color: t.muted, fontSize: font.small, fontWeight: "700" }}>宿主实跑验证</Text>
-        {latestChecks.length === 0 ? (
-          <Text style={{ color: t.muted, fontSize: font.small }}>
-            尚无宿主验证记录，可点击右上角「重新验证」执行检测。
+      <View
+        style={{
+          flexDirection: "row",
+          flexWrap: "wrap",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: space.sm,
+          backgroundColor: t.tint(proofAccent),
+          borderColor: proofAccent,
+          borderWidth: stroke.thin,
+          borderRadius: radius.medium,
+          paddingHorizontal: space.md,
+          paddingVertical: space.sm,
+        }}
+      >
+        <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm, flex: 1, minWidth: 160 }}>
+          <Icon
+            name={proofBrief.proofTone === "ready" ? "Check" : "AlertTriangle"}
+            size={15}
+            color={proofAccent}
+          />
+          <Text style={{ color: t.foreground, fontSize: font.small, fontWeight: "600", flex: 1 }}>
+            {proofBrief.proofLine}
           </Text>
-        ) : (
-          <View style={{ gap: space.xs }}>
-            {latestChecks.map((check) => {
-              const ok = check.exitCode === 0;
-              const safeLog = safeUrlV2(check.logUrl);
-              const counts: string[] = [];
-              if (check.passed !== undefined) counts.push(`通过 ${check.passed}`);
-              if (check.failed !== undefined && check.failed > 0) counts.push(`失败 ${check.failed}`);
-              if (check.skipped !== undefined && check.skipped > 0) counts.push(`跳过 ${check.skipped}`);
-              return (
-                <View
-                  key={check.id}
-                  style={{
-                    flexDirection: "row",
-                    flexWrap: "wrap",
-                    alignItems: "center",
-                    justifyContent: "space-between",
-                    gap: space.sm,
-                    backgroundColor: t.surface0,
-                    borderColor: ok ? t.border : t.danger,
-                    borderWidth: stroke.thin,
-                    borderRadius: radius.medium,
-                    paddingHorizontal: space.sm,
-                    paddingVertical: space.xs,
-                  }}
-                >
-                  <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm, flex: 1, minWidth: 160 }}>
-                    <Badge
-                      theme={theme}
-                      label={ok ? "exit 0" : `exit ${check.exitCode}`}
-                      icon={ok ? "Check" : "X"}
-                      tone={ok ? "success" : "danger"}
-                    />
-                    <Text
-                      selectable
-                      numberOfLines={1}
-                      style={{
-                        color: t.foreground,
-                        fontFamily: MONO_FONT,
-                        fontSize: font.small,
-                        flexShrink: 1,
-                      }}
-                    >
-                      {check.command}
-                    </Text>
-                  </View>
-                  <View style={row}>
-                    <Text style={{ color: t.muted, fontSize: font.small }}>
-                      {[...counts, formatDurationMs(check.durationMs)].join(" · ")}
-                    </Text>
-                    {safeLog ? (
-                      <Button
-                        theme={theme}
-                        size="sm"
-                        variant="ghost"
-                        icon="ExternalLink"
-                        label="日志"
-                        onPress={() => void openExternal(safeLog)}
-                      />
-                    ) : null}
-                  </View>
-                </View>
-              );
-            })}
-          </View>
-        )}
-      </View>
-
-      {summary.previewState.status === "ready" && summary.previewState.url ? (
-        <View
-          style={{
-            flexDirection: "row",
-            flexWrap: "wrap",
-            alignItems: "center",
-            justifyContent: "space-between",
-            gap: space.sm,
-            backgroundColor: t.accentSoft,
-            borderColor: t.accent,
-            borderWidth: stroke.thin,
-            borderRadius: radius.medium,
-            paddingHorizontal: space.md,
-            paddingVertical: space.sm,
-          }}
-        >
-          <View style={{ flex: 1, minWidth: 180, gap: 2 }}>
-            <Text style={{ color: t.accent, fontSize: font.small, fontWeight: "700" }}>
-              实时预览已就绪 · {summary.previewState.source === "remote-docker" ? "远端 Docker" : "本机宿主"}
-            </Text>
-            <Text selectable numberOfLines={1} style={{ color: t.foreground, fontFamily: MONO_FONT, fontSize: font.small }}>
-              {summary.previewState.url}
-            </Text>
-          </View>
+        </View>
+        {proofBrief.previewUrl ? (
           <Button
             theme={theme}
             size="sm"
             variant="primary"
             icon="ExternalLink"
             label="打开预览"
-            onPress={() => void openExternal(summary.previewState.url!)}
+            onPress={() => void openExternal(proofBrief.previewUrl!)}
           />
-        </View>
-      ) : (
-        <View
-          style={{
-            flexDirection: "row",
-            alignItems: "center",
-            gap: space.sm,
-            backgroundColor: t.surface0,
-            borderRadius: radius.medium,
-            paddingHorizontal: space.md,
-            paddingVertical: space.sm,
-          }}
-        >
-          <Icon name="Info" size={14} color={t.muted} />
-          <Text style={{ color: t.muted, fontSize: font.small, flex: 1, lineHeight: 18 }}>
-            {summary.previewState.note}
-          </Text>
-        </View>
-      )}
+        ) : null}
+      </View>
 
       {summary.blockers.length > 0 ? (
         <View
@@ -1050,8 +935,8 @@ function AcceptanceFocusCard({
         >
           <Text style={{ color: t.danger, fontSize: font.small, fontWeight: "700" }}>
             {summary.reworkCapHit
-              ? `P0/P1 未解阻塞（已达 ${run.reworkRound}/${run.maxRework} 轮自动返工上限，请人工裁决）`
-              : "P0/P1 阻塞问题"}
+              ? `未解阻塞（已达 ${run.reworkRound}/${run.maxRework} 轮返工上限）`
+              : "未解阻塞"}
           </Text>
           {summary.blockers.map((item, index) => (
             <Text key={`${index}:${item}`} selectable style={{ color: t.foreground, fontSize: font.small, lineHeight: 19 }}>
@@ -1061,27 +946,77 @@ function AcceptanceFocusCard({
         </View>
       ) : null}
 
-      {summary.unverified.length > 0 ? (
-        <View
-          style={{
-            backgroundColor: t.tint(t.warning),
-            borderRadius: radius.medium,
-            padding: space.md,
-            gap: space.xs,
-          }}
-        >
-          <Text style={{ color: t.warning, fontSize: font.small, fontWeight: "700" }}>
-            未自动验证项（请人工确认）
-          </Text>
-          {summary.unverified.map((item, index) => (
-            <Text key={`${index}:${item}`} selectable style={{ color: t.foreground, fontSize: font.small, lineHeight: 19 }}>
-              • {item}
-            </Text>
-          ))}
-        </View>
-      ) : null}
+      <View
+        style={{
+          gap: space.sm,
+          paddingTop: space.sm,
+          borderTopWidth: stroke.thin,
+          borderTopColor: t.border,
+        }}
+      >
+        <SegmentedControl
+          theme={theme}
+          options={DELIVERY_MODE_OPTIONS}
+          value={deliveryMode}
+          onChange={handleModeChange}
+        />
 
-      {summary.advisories.length > 0 ? (
+        <View style={{ ...row, justifyContent: "space-between" }}>
+          <View style={row}>
+            <Button
+              theme={theme}
+              variant="primary"
+              icon="CheckCircle2"
+              label={busy ? "正在交付…" : "采纳交付"}
+              busy={busy}
+              disabled={disabled}
+              onPress={() => void handleAccept()}
+            />
+            <Button
+              theme={theme}
+              variant="secondary"
+              icon="RotateCcw"
+              label={selectedAdvisories.length > 0 ? `继续改 (${selectedAdvisories.length})` : "继续改"}
+              selected={showChangeForm}
+              disabled={disabled}
+              onPress={() => {
+                setShowChangeForm((open) => !open);
+                setConfirmDiscard(false);
+              }}
+            />
+            <Button
+              theme={theme}
+              variant="ghost"
+              tone="danger"
+              size="sm"
+              label="放弃"
+              disabled={disabled}
+              onPress={() => {
+                setConfirmDiscard((open) => !open);
+                setShowChangeForm(false);
+              }}
+            />
+          </View>
+
+          <Button
+            theme={theme}
+            variant="ghost"
+            size="sm"
+            icon={showDetails ? "ChevronUp" : "ChevronDown"}
+            expanded={showDetails}
+            label={
+              showDetails
+                ? "收起验收细节"
+                : proofBrief.hiddenDetailSummary
+                  ? `查看验收细节 · ${proofBrief.hiddenDetailSummary}`
+                  : "查看验收细节"
+            }
+            onPress={() => setShowDetails((open) => !open)}
+          />
+        </View>
+      </View>
+
+      {showChangeForm ? (
         <View
           style={{
             backgroundColor: t.surface0,
@@ -1089,66 +1024,227 @@ function AcceptanceFocusCard({
             borderWidth: stroke.thin,
             borderRadius: radius.medium,
             padding: space.md,
-            gap: space.xs,
+            gap: space.sm,
           }}
         >
-          <Text style={{ color: t.muted, fontSize: font.small, fontWeight: "700" }}>
-            P2 可选改进建议（不阻塞交付，勾选可随「继续修改」一起返工）
+          <Text style={{ color: t.foreground, fontSize: font.small, fontWeight: "600" }}>
+            退回开发修改
           </Text>
-          {summary.advisories.map((item) => {
-            const checked = selectedAdvisories.includes(item);
-            return (
-              <Pressable
-                key={item}
-                accessibilityRole="checkbox"
-                accessibilityState={{ checked, disabled }}
-                disabled={disabled}
-                onPress={() => {
-                  toggleAdvisory(item);
-                  if (!checked) setShowChangeForm(true);
-                }}
-                style={({ pressed }) => ({
-                  flexDirection: "row",
-                  alignItems: "flex-start",
-                  gap: space.sm,
-                  paddingVertical: space.xs,
-                  opacity: pressed ? 0.72 : 1,
-                })}
-              >
-                <Icon
-                  name={checked ? "CheckSquare" : "Square"}
-                  size={16}
-                  color={checked ? t.accent : t.muted}
-                />
-                <Text style={{ color: t.foreground, fontSize: font.small, lineHeight: 19, flex: 1 }}>
-                  {item}
-                </Text>
-              </Pressable>
-            );
-          })}
+          <TextInput
+            accessibilityLabel="修改要求"
+            value={changeFeedback}
+            onChangeText={setChangeFeedback}
+            placeholder="简述需要调整的地方（也可在验收细节中勾选建议）"
+            placeholderTextColor={t.muted}
+            multiline
+            editable={!disabled}
+            style={[fieldStyle(theme), { minHeight: 76, textAlignVertical: "top" }]}
+          />
+          <View style={row}>
+            <Button
+              theme={theme}
+              variant="primary"
+              size="sm"
+              label={busy ? "正在提交…" : "发送并返回开发"}
+              disabled={disabled || !canRequestChanges}
+              onPress={() => void handleRequestChanges()}
+            />
+            <Button
+              theme={theme}
+              variant="ghost"
+              size="sm"
+              label="取消"
+              disabled={disabled}
+              onPress={() => setShowChangeForm(false)}
+            />
+          </View>
         </View>
       ) : null}
 
-      <View
-        style={{
-          gap: space.md,
-          paddingTop: space.md,
-          borderTopWidth: stroke.thin,
-          borderTopColor: t.border,
-        }}
-      >
-        <View style={{ gap: space.sm }}>
-          <Text style={{ color: t.foreground, fontSize: font.small, fontWeight: "700" }}>
-            1. 采纳交付
-          </Text>
-          <SegmentedControl
-            theme={theme}
-            options={DELIVERY_MODE_OPTIONS}
-            value={deliveryMode}
-            onChange={handleModeChange}
-          />
+      {confirmDiscard ? (
+        <ConfirmBar
+          theme={theme}
+          message={
+            feed.settings.cleanupWorktreeOnFinish
+              ? "放弃任务将按设置清理隔离 Worktree，未合并改动将不再交付。"
+              : "放弃任务将终止交付并按设置保留隔离 Worktree 供手动检查。"
+          }
+          label={feed.settings.cleanupWorktreeOnFinish ? "确认放弃并清理 Worktree" : "确认放弃任务"}
+          disabled={disabled}
+          onCancel={() => setConfirmDiscard(false)}
+          onConfirm={() => void handleDiscard()}
+        />
+      ) : null}
+
+      {showDetails ? (
+        <View
+          style={{
+            gap: space.md,
+            backgroundColor: t.surface0,
+            borderColor: t.border,
+            borderWidth: stroke.thin,
+            borderRadius: radius.medium,
+            padding: space.md,
+          }}
+        >
+          <View style={{ ...row, justifyContent: "space-between" }}>
+            <View style={row}>
+              <Text style={{ color: t.muted, fontSize: font.small, fontWeight: "700" }}>宿主实跑检查</Text>
+              {summary.changedFilesCount > 0 ? (
+                <Badge theme={theme} label={`${summary.changedFilesCount} 个文件`} tone="muted" />
+              ) : null}
+              {summary.commitSha ? (
+                <Badge theme={theme} label={summary.commitSha.slice(0, 8)} icon="GitCommit" tone="muted" />
+              ) : null}
+            </View>
+            <Button
+              theme={theme}
+              size="sm"
+              variant="ghost"
+              icon="RefreshCw"
+              label={runningChecks ? "验证中…" : "重新验证"}
+              disabled={disabled || runningChecks}
+              onPress={() => void handleRunChecks()}
+            />
+          </View>
+
+          {latestChecks.length === 0 ? (
+            <Text style={{ color: t.muted, fontSize: font.small }}>尚无宿主验证记录。</Text>
+          ) : (
+            <View style={{ gap: space.xs }}>
+              {latestChecks.map((check) => {
+                const ok = check.exitCode === 0;
+                const safeLog = safeUrlV2(check.logUrl);
+                const counts: string[] = [];
+                if (check.passed !== undefined) counts.push(`通过 ${check.passed}`);
+                if (check.failed !== undefined && check.failed > 0) counts.push(`失败 ${check.failed}`);
+                if (check.skipped !== undefined && check.skipped > 0) counts.push(`跳过 ${check.skipped}`);
+                return (
+                  <View
+                    key={check.id}
+                    style={{
+                      flexDirection: "row",
+                      flexWrap: "wrap",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: space.sm,
+                      backgroundColor: t.surface1,
+                      borderColor: ok ? t.border : t.danger,
+                      borderWidth: stroke.thin,
+                      borderRadius: radius.medium,
+                      paddingHorizontal: space.sm,
+                      paddingVertical: space.xs,
+                    }}
+                  >
+                    <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm, flex: 1, minWidth: 160 }}>
+                      <Badge
+                        theme={theme}
+                        label={ok ? "exit 0" : `exit ${check.exitCode}`}
+                        icon={ok ? "Check" : "X"}
+                        tone={ok ? "success" : "danger"}
+                      />
+                      <Text
+                        selectable
+                        numberOfLines={1}
+                        style={{
+                          color: t.foreground,
+                          fontFamily: MONO_FONT,
+                          fontSize: font.small,
+                          flexShrink: 1,
+                        }}
+                      >
+                        {check.command}
+                      </Text>
+                    </View>
+                    <View style={row}>
+                      <Text style={{ color: t.muted, fontSize: font.small }}>
+                        {[...counts, formatDurationMs(check.durationMs)].join(" · ")}
+                      </Text>
+                      {safeLog ? (
+                        <Button
+                          theme={theme}
+                          size="sm"
+                          variant="ghost"
+                          icon="ExternalLink"
+                          label="日志"
+                          onPress={() => void openExternal(safeLog)}
+                        />
+                      ) : null}
+                    </View>
+                  </View>
+                );
+              })}
+            </View>
+          )}
+
+          {!proofBrief.previewUrl ? (
+            <Text style={{ color: t.muted, fontSize: font.small }}>
+              预览状态：{summary.previewState.note}
+            </Text>
+          ) : null}
+
+          {summary.unverified.length > 0 ? (
+            <View style={{ gap: space.xs }}>
+              <Text style={{ color: t.warning, fontSize: font.small, fontWeight: "700" }}>
+                未自动验证项
+              </Text>
+              {summary.unverified.map((item, index) => (
+                <Text key={`${index}:${item}`} selectable style={{ color: t.foreground, fontSize: font.small, lineHeight: 19 }}>
+                  • {item}
+                </Text>
+              ))}
+            </View>
+          ) : null}
+
+          {summary.advisories.length > 0 ? (
+            <View style={{ gap: space.xs }}>
+              <Text style={{ color: t.muted, fontSize: font.small, fontWeight: "700" }}>
+                次要建议（P2，不阻塞交付；勾选可随「继续改」返工）
+              </Text>
+              {summary.advisories.map((item) => {
+                const checked = selectedAdvisories.includes(item);
+                return (
+                  <Pressable
+                    key={item}
+                    accessibilityRole="checkbox"
+                    accessibilityState={{ checked, disabled }}
+                    disabled={disabled}
+                    onPress={() => {
+                      toggleAdvisory(item);
+                      if (!checked) setShowChangeForm(true);
+                    }}
+                    style={({ pressed }) => ({
+                      flexDirection: "row",
+                      alignItems: "flex-start",
+                      gap: space.sm,
+                      paddingVertical: space.xs,
+                      opacity: pressed ? 0.72 : 1,
+                    })}
+                  >
+                    <Icon
+                      name={checked ? "CheckSquare" : "Square"}
+                      size={16}
+                      color={checked ? t.accent : t.muted}
+                    />
+                    <Text style={{ color: t.foreground, fontSize: font.small, lineHeight: 19, flex: 1 }}>
+                      {item}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+          ) : null}
+
           {deliveryMode === "merge-local" || deliveryMode === "push-pr" ? (
-            <View style={{ gap: space.sm }}>
+            <View
+              style={{
+                gap: space.sm,
+                paddingTop: space.sm,
+                borderTopWidth: stroke.thin,
+                borderTopColor: t.border,
+              }}
+            >
+              <Text style={{ color: t.muted, fontSize: font.small, fontWeight: "700" }}>交付选项</Text>
               <TextInput
                 accessibilityLabel="目标分支"
                 value={targetBranch}
@@ -1177,130 +1273,9 @@ function AcceptanceFocusCard({
                 onValueChange={setCleanupWorktree}
               />
             </View>
-          ) : (
-            <Text style={{ color: t.muted, fontSize: font.small }}>
-              将保留分支 {run.branch}，不会修改主工作区，也不会推送远端。
-            </Text>
-          )}
-          {summary.readinessTone === "blocked" ? (
-            <Text style={{ color: t.danger, fontSize: font.small }}>
-              当前仍存在未解阻塞项或失败验证；如已人工评估风险，仍可确认采纳交付。
-            </Text>
-          ) : null}
-          <View style={row}>
-            <Button
-              theme={theme}
-              variant="primary"
-              icon="CheckCircle2"
-              label={busy ? "正在交付…" : `采纳交付 · ${FACTORY_V2_DELIVERY_MODE_LABELS[deliveryMode]}`}
-              busy={busy}
-              disabled={disabled}
-              onPress={() => void handleAccept()}
-            />
-          </View>
-        </View>
-
-        <View
-          style={{
-            gap: space.sm,
-            paddingTop: space.sm,
-            borderTopWidth: stroke.thin,
-            borderTopColor: t.border,
-          }}
-        >
-          <View style={row}>
-            <Button
-              theme={theme}
-              variant="secondary"
-              icon="RotateCcw"
-              label={
-                selectedAdvisories.length > 0
-                  ? `继续修改（已选 ${selectedAdvisories.length} 条建议）`
-                  : "继续修改"
-              }
-              selected={showChangeForm}
-              disabled={disabled}
-              onPress={() => {
-                setShowChangeForm((open) => !open);
-                setConfirmDiscard(false);
-              }}
-            />
-            <Button
-              theme={theme}
-              variant="danger"
-              icon="Trash2"
-              label="放弃任务"
-              disabled={disabled}
-              onPress={() => {
-                setConfirmDiscard((open) => !open);
-                setShowChangeForm(false);
-              }}
-            />
-          </View>
-
-          {showChangeForm ? (
-            <View
-              style={{
-                backgroundColor: t.surface0,
-                borderColor: t.border,
-                borderWidth: stroke.thin,
-                borderRadius: radius.medium,
-                padding: space.md,
-                gap: space.sm,
-              }}
-            >
-              <Text style={{ color: t.foreground, fontSize: font.small, fontWeight: "600" }}>
-                退回开发自证阶段修改
-              </Text>
-              <TextInput
-                accessibilityLabel="修改要求"
-                value={changeFeedback}
-                onChangeText={setChangeFeedback}
-                placeholder="填写需要修改的具体要求（也可仅勾选上方 P2 建议）"
-                placeholderTextColor={t.muted}
-                multiline
-                editable={!disabled}
-                style={[fieldStyle(theme), { minHeight: 84, textAlignVertical: "top" }]}
-              />
-              <View style={row}>
-                <Button
-                  theme={theme}
-                  variant="primary"
-                  size="sm"
-                  label={busy ? "正在提交…" : "发送修改要求并返回开发"}
-                  disabled={disabled || !canRequestChanges}
-                  onPress={() => void handleRequestChanges()}
-                />
-                <Button
-                  theme={theme}
-                  variant="ghost"
-                  size="sm"
-                  label="取消"
-                  disabled={disabled}
-                  onPress={() => setShowChangeForm(false)}
-                />
-              </View>
-            </View>
-          ) : null}
-
-          {confirmDiscard ? (
-            <ConfirmBar
-              theme={theme}
-              message={
-                feed.settings.cleanupWorktreeOnFinish
-                  ? "放弃任务将按设置清理该任务的隔离 Worktree，未合并的改动将不再交付。"
-                  : "放弃任务将终止交付并按设置保留隔离 Worktree 供手动检查。"
-              }
-              label={
-                feed.settings.cleanupWorktreeOnFinish ? "确认放弃并清理 Worktree" : "确认放弃任务"
-              }
-              disabled={disabled}
-              onCancel={() => setConfirmDiscard(false)}
-              onConfirm={() => void handleDiscard()}
-            />
           ) : null}
         </View>
-      </View>
+      ) : null}
     </Card>
   );
 }
@@ -1361,15 +1336,15 @@ function RecoveryCard({
     <Card theme={theme} tone={isFailed ? "danger" : "warning"}>
       <Badge
         theme={theme}
-        label={isFailed ? "执行失败 · 可重试恢复" : "任务已中断 · 可一键续跑"}
+        label={isFailed ? "执行失败 · 可重试" : "已中断 · 可一键续跑"}
         icon={isFailed ? "AlertTriangle" : "PauseCircle"}
         tone={isFailed ? "danger" : "warning"}
       />
       <Text selectable style={{ color: t.foreground, fontSize: font.body, lineHeight: 21 }}>
         {run.lastError?.trim() ||
           (isFailed
-            ? "当前阶段未能完成，你可以重试本阶段或查看对应会话排查原因。"
-            : "进程重启或用户手动暂停导致任务中断，隔离 Worktree 状态已保留。")}
+            ? "当前阶段未能完成，可重试本阶段或查看会话排查。"
+            : "进程重启或暂停导致中断，隔离工作区状态已保留。")}
       </Text>
       <View style={row}>
         {!isFailed ? (
@@ -1404,7 +1379,8 @@ function RecoveryCard({
         ) : null}
         <Button
           theme={theme}
-          variant="danger"
+          variant="ghost"
+          tone="danger"
           size="sm"
           label="放弃"
           disabled={disabled}
@@ -1414,7 +1390,11 @@ function RecoveryCard({
       {confirmDiscard ? (
         <ConfirmBar
           theme={theme}
-          message="确认放弃该任务并清理隔离 Worktree？"
+          message={
+            feed.settings.cleanupWorktreeOnFinish
+              ? "确认放弃该任务并清理隔离 Worktree？"
+              : "确认放弃该任务？"
+          }
           label="确认放弃"
           disabled={disabled}
           onCancel={() => setConfirmDiscard(false)}
@@ -1477,9 +1457,6 @@ function TerminalSummaryCard({
           {run.delivery ? (
             <Badge theme={theme} label={FACTORY_V2_DELIVERY_MODE_LABELS[run.delivery.mode]} tone="info" />
           ) : null}
-          {run.delivery?.worktreeCleaned ? (
-            <Badge theme={theme} label="Worktree 已清理" tone="muted" />
-          ) : null}
         </View>
         {run.completedAt ? (
           <Text style={{ color: t.muted, fontSize: font.small }}>
@@ -1493,17 +1470,6 @@ function TerminalSummaryCard({
           run.lastError ||
           (isDone ? "任务已交付完成。" : "该任务已被放弃，未合并到主分支。")}
       </Text>
-
-      {run.delivery?.targetBranch || run.delivery?.commitSha ? (
-        <Text style={{ color: t.muted, fontSize: font.small, fontFamily: MONO_FONT }}>
-          {[
-            run.delivery.targetBranch ? `目标分支 ${run.delivery.targetBranch}` : "",
-            run.delivery.commitSha ? `提交 ${run.delivery.commitSha.slice(0, 8)}` : "",
-          ]
-            .filter(Boolean)
-            .join(" · ")}
-        </Text>
-      ) : null}
 
       <View style={row}>
         {prUrl ? (

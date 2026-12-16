@@ -30,6 +30,8 @@ const {
   FACTORY_V2_PHASES,
   FACTORY_V2_PHASE_LABELS,
   FACTORY_V2_PROVIDER_ID,
+  FACTORY_V2_RISK_LEVELS,
+  FACTORY_V2_RISK_LEVEL_LABELS,
   FACTORY_V2_RUN_LABEL,
   FACTORY_V2_SCREEN_ID,
   FACTORY_V2_SETTINGS_ID,
@@ -52,6 +54,7 @@ const {
   FactoryV2ProfileInfoSchema,
   FactoryV2QuestionSchema,
   FactoryV2ReviewReportSchema,
+  FactoryV2RiskLevelSchema,
   FactoryV2SettingsSchema,
   FactoryV2SnapshotSchema,
   FactoryV2TimelineDataSchema,
@@ -192,25 +195,65 @@ test("factoryV2Settings defines host-scoped v2 settings with safe v1 migration",
   assert.deepEqual(migrateFactoryV2Settings("corrupt", 1), DEFAULT_FACTORY_V2_SETTINGS);
 });
 
-test("FactoryV2PlanSchema and FactoryV2QuestionSchema validate structure and limits", () => {
-  const question = FactoryV2QuestionSchema.parse({
+test("FactoryV2PlanSchema and FactoryV2QuestionSchema validate structure, decision fields, and backward compatibility", () => {
+  assert.deepEqual(FACTORY_V2_RISK_LEVELS, ["low", "medium", "high"]);
+  assert.deepEqual(FACTORY_V2_RISK_LEVEL_LABELS, {
+    low: "低风险",
+    medium: "中风险",
+    high: "高风险",
+  });
+  assert.equal(FactoryV2RiskLevelSchema.parse("medium"), "medium");
+  assert.throws(() => FactoryV2RiskLevelSchema.parse("critical"));
+
+  const questionWithRec = FactoryV2QuestionSchema.parse({
     id: "q-1",
     prompt: "是否需要兼容旧接口？",
     options: ["保留兼容", "直接切换"],
+    recommended: "保留兼容",
   });
-  assert.equal(question.options.length, 2);
+  assert.equal(questionWithRec.options.length, 2);
+  assert.equal(questionWithRec.recommended, "保留兼容");
+
+  const legacyQuestion = FactoryV2QuestionSchema.parse({
+    id: "q-legacy",
+    prompt: "旧版问题不含推荐字段",
+    options: ["A", "B"],
+  });
+  assert.equal(legacyQuestion.recommended, undefined);
 
   const plan = FactoryV2PlanSchema.parse({
     summary: "实现三阶段软件工厂契约",
+    impact: "仅影响共享类型与单测",
+    riskLevel: "low",
     steps: ["定义共享 Schema", "编写单元测试"],
     acceptance: ["类型检查通过", "所有单测通过"],
     commands: ["npm run typecheck", "node --test shared/factory-v2.test.ts"],
     affectedAreas: ["shared/factory-v2.ts", "shared/factory-v2.test.ts"],
-    questions: [question],
+    questions: [questionWithRec],
   });
+  assert.equal(plan.impact, "仅影响共享类型与单测");
+  assert.equal(plan.riskLevel, "low");
   assert.equal(plan.steps.length, 2);
   assert.equal(plan.questions.length, 1);
 
+  const legacyPersistedPlan = FactoryV2PlanSchema.parse({
+    summary: "旧版持久化方案（无 impact、riskLevel、recommended）",
+    steps: ["步骤 1", "步骤 2", "步骤 3", "步骤 4", "步骤 5", "步骤 6", "步骤 7"],
+    acceptance: ["验收 1", "验收 2", "验收 3", "验收 4", "验收 5", "验收 6"],
+    commands: ["c1", "c2", "c3", "c4", "c5", "c6"],
+    affectedAreas: ["a.ts", "b.ts"],
+    questions: [legacyQuestion],
+  });
+  assert.equal(legacyPersistedPlan.impact, undefined);
+  assert.equal(legacyPersistedPlan.riskLevel, undefined);
+  assert.equal(legacyPersistedPlan.questions[0]?.recommended, undefined);
+
+  assert.throws(() => FactoryV2PlanSchema.parse({
+    summary: "非法风险等级",
+    riskLevel: "severe",
+    steps: ["s1"],
+    acceptance: ["a1"],
+  }));
   assert.throws(() => FactoryV2PlanSchema.parse({
     summary: "空步骤非法",
     steps: [],

@@ -88,61 +88,59 @@ function FactoryV2PanelContent(
           </Card>
         ) : run ? (
           <>
-            <View style={{ gap: space.xs }}>
-              <View style={{ ...row, justifyContent: "space-between" }}>
-                <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm, flex: 1, minWidth: 0 }}>
-                  <Text
-                    numberOfLines={1}
-                    style={{
-                      color: t.foreground,
-                      fontSize: font.title,
-                      fontWeight: "700",
-                      flexShrink: 1,
-                    }}
-                  >
-                    {runTitleV2(run)}
-                  </Text>
-                  <Badge
-                    theme={theme}
-                    label={runStatusBadgeV2(run).label}
-                    tone={runStatusBadgeV2(run).tone}
-                  />
-                </View>
-                <View style={row}>
-                  <Button
-                    theme={theme}
-                    size="sm"
-                    variant="ghost"
-                    icon="ExternalLink"
-                    label="总览"
-                    onPress={() => {
-                      feed.openOverview(run.id);
-                    }}
-                  />
-                  <Button
-                    theme={theme}
-                    size="sm"
-                    variant="ghost"
-                    icon="Plus"
-                    label="新建"
-                    disabled={readOnly}
-                    onPress={() => setStartOpen(true)}
-                  />
-                </View>
+            <View style={{ ...row, justifyContent: "space-between" }}>
+              <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm, flex: 1, minWidth: 0 }}>
+                <Text
+                  numberOfLines={1}
+                  style={{
+                    color: t.foreground,
+                    fontSize: font.title,
+                    fontWeight: "700",
+                    flexShrink: 1,
+                  }}
+                >
+                  {runTitleV2(run)}
+                </Text>
+                <Badge
+                  theme={theme}
+                  label={runStatusBadgeV2(run).label}
+                  tone={runStatusBadgeV2(run).tone}
+                />
+                <Text numberOfLines={1} style={{ color: t.muted, fontSize: font.small, flexShrink: 1 }}>
+                  {run.projectName || workspace?.projectDisplayName || "项目"}
+                </Text>
               </View>
               <View style={row}>
-                <Badge theme={theme} label={run.projectName || workspace?.projectDisplayName || "项目"} icon="Folder" tone="muted" />
-                <Badge theme={theme} label={run.branch} icon="GitBranch" tone="muted" />
                 {run.activeAgentId ? (
                   <Button
                     theme={theme}
                     size="sm"
                     variant="ghost"
                     icon="MessageSquare"
-                    label="会话"
+                    label=""
+                    accessibilityLabel="打开当前会话"
                     onPress={() => handleOpenAgent(run.activeAgentId!)}
                   />
                 ) : null}
+                <Button
+                  theme={theme}
+                  size="sm"
+                  variant="ghost"
+                  icon="ExternalLink"
+                  label="总览"
+                  onPress={() => {
+                    feed.openOverview(run.id);
+                  }}
+                />
+                <Button
+                  theme={theme}
+                  size="sm"
+                  variant="ghost"
+                  icon="Plus"
+                  label="新建"
+                  disabled={readOnly}
+                  onPress={() => setStartOpen(true)}
+                />
               </View>
             </View>
 

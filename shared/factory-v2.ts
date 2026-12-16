@@ -182,15 +182,27 @@ export const factoryV2Settings = defineSettings({
   migrate: migrateFactoryV2Settings,
 });
 
+export const FACTORY_V2_RISK_LEVELS = ["low", "medium", "high"] as const;
+export const FactoryV2RiskLevelSchema = z.enum(FACTORY_V2_RISK_LEVELS);
+export type FactoryV2RiskLevel = z.infer<typeof FactoryV2RiskLevelSchema>;
+export const FACTORY_V2_RISK_LEVEL_LABELS: Record<FactoryV2RiskLevel, string> = {
+  low: "低风险",
+  medium: "中风险",
+  high: "高风险",
+};
+
 export const FactoryV2QuestionSchema = z.object({
   id: z.string().min(1),
   prompt: z.string().min(1),
   options: z.array(z.string().min(1)).default([]),
+  recommended: z.string().optional(),
 });
 export type FactoryV2Question = z.infer<typeof FactoryV2QuestionSchema>;
 
 export const FactoryV2PlanSchema = z.object({
   summary: z.string().min(1),
+  impact: z.string().optional(),
+  riskLevel: FactoryV2RiskLevelSchema.optional(),
   steps: z.array(z.string().min(1)).min(1).max(8),
   acceptance: z.array(z.string().min(1)).min(1).max(8),
   commands: z.array(z.string().min(1)).max(6).default([]),

@@ -1,6 +1,7 @@
 import {
   FACTORY_V2_DELIVERY_MODE_LABELS,
   FACTORY_V2_PHASE_LABELS,
+  FACTORY_V2_RISK_LEVEL_LABELS,
   FACTORY_V2_SLOTS,
   FACTORY_V2_STATUS_LABELS,
   isFactoryV2ActiveStatus,
@@ -9,7 +10,10 @@ import {
   type FactoryRunV2,
   type FactoryV2CheckRun,
   type FactoryV2ExecutionSource,
+  type FactoryV2Plan,
   type FactoryV2ProfileInfo,
+  type FactoryV2Question,
+  type FactoryV2RiskLevel,
   type FactoryV2Settings,
   type FactoryV2Slot,
 } from "../../shared/factory-v2";
@@ -843,5 +847,293 @@ export function patchFactoryV2Settings(
       ...values.slotProfileIds,
       ...patch.slotProfileIds,
     },
+  };
+}
+
+export type PlanRiskBadge = {
+  level: FactoryV2RiskLevel;
+  label: string;
+  tone: FactoryV2Tone;
+};
+
+export type CompactPlanOption = {
+  value: string;
+  shortLabel: string;
+  isRecommended: boolean;
+};
+
+export type CompactPlanQuestion = {
+  id: string;
+  shortPrompt: string;
+  fullPrompt: string;
+  options: CompactPlanOption[];
+  recommended: string | null;
+};
+
+export type PlanDecisionBriefV2 = {
+  headline: string;
+  impactLabel: string | null;
+  riskBadge: PlanRiskBadge;
+  defaultAnswers: Record<string, string>;
+  compactQuestions: CompactPlanQuestion[];
+  hiddenDetailSummary: string;
+};
+
+export type AcceptanceProofBriefV2 = {
+  headline: string;
+  proofLine: string;
+  proofTone: AcceptanceReadinessTone;
+  verdictLabel: string;
+  previewUrl: string | null;
+  criticalBlockerCount: number;
+  hiddenDetailSummary: string;
+};
+
+const RISK_TONES: Record<FactoryV2RiskLevel, FactoryV2Tone> = {
+  low: "success",
+  medium: "warning",
+  high: "danger",
+};
+
+function normalizeInlineText(value: string): string {
+  return value
+    .replace(/\r?\n+/g, " ")
+    .replace(/\s+/g, " ")
+    .replace(/[`*_#]+/g, "")
+    .trim();
+}
+
+function trimTrailingPunctuation(value: string): string {
+  return value.replace(/[，,、：:；;—\-–\s]+$/, "").trim();
+}
+
+function clampCrispText(value: string, maxChars: number): string {
+  const clean = normalizeInlineText(value);
+  if (clean.length <= maxChars) return clean;
+  if (maxChars <= 1) return clean.slice(0, maxChars);
+  let cut = clean.slice(0, maxChars - 1).replace(/[\uD800-\uDBFF]$/, "");
+  if (/[A-Za-z0-9]$/.test(cut) && /^[A-Za-z0-9]/.test(clean.slice(cut.length))) {
+    const lastSpace = cut.lastIndexOf(" ");
+    if (lastSpace >= Math.floor(maxChars * 0.5)) {
+      cut = cut.slice(0, lastSpace);
+    }
+  }
+  const trimmed = trimTrailingPunctuation(cut);
+  return `${trimmed || cut.trimEnd()}…`;
+}
+
+function extractCrispHeadline(raw: string, maxChars = 48): string {
+  let clean = normalizeInlineText(raw);
+  const strippedPrefix = clean.replace(
+    /^(?:方案概要|方案总结|方案说明|核心方案|任务目标|方案|总结|概要|目标|Summary|Goal|Plan)\s*[：:]\s*/i,
+    "",
+  );
+  if (strippedPrefix.length >= 6) {
+    clean = strippedPrefix;
+  }
+  const strippedLead = clean.replace(/^(?:本次任务将|本次改动将|本方案将|本轮将|计划将|我们将)\s*/, "");
+  if (strippedLead.length >= 8) {
+    clean = strippedLead;
+  }
+  if (clean.length <= maxChars) return clean;
+
+  const firstSentence = clean.split(/[。！？!?;；]/)[0]?.trim() ?? "";
+  if (firstSentence.length >= 8 && firstSentence.length <= maxChars) {
+    return trimTrailingPunctuation(firstSentence);
+  }
+  const clauseSource = firstSentence.length >= 8 ? firstSentence : clean;
+  const firstClause = clauseSource.split(/[，,]|(?:\s+[—–-]{1,2}\s+)|[（(]/)[0]?.trim() ?? "";
+  if (firstClause.length >= 10 && firstClause.length <= maxChars) {
+    return trimTrailingPunctuation(firstClause);
+  }
+  return clampCrispText(clauseSource, maxChars);
+}
+
+function extractShortPrompt(prompt: string, maxChars = 34): string {
+  let clean = normalizeInlineText(prompt);
+  const withoutPrefix = clean.replace(
+    /^(?:请确认|请问|需要确认|请拍板|请选择|是否需要确认|关于)\s*[：:]?\s*/,
+    "",
+  );
+  if (withoutPrefix.length >= 6) {
+    clean = withoutPrefix;
+  }
+  if (clean.length <= maxChars) return clean;
+
+  const withoutParens = clean.replace(/[（(][^）)]{2,}[）)]/g, "").replace(/\s+/g, " ").trim();
+  if (withoutParens.length >= 6 && withoutParens.length <= maxChars) {
+    return withoutParens;
+  }
+  const candidate = withoutParens.length >= 6 ? withoutParens : clean;
+  const firstQuestion = candidate.match(/^[^？?]+[？?]/)?.[0]?.trim() ?? "";
+  if (firstQuestion.length >= 6 && firstQuestion.length <= maxChars) {
+    return firstQuestion;
+  }
+  return clampCrispText(candidate, maxChars);
+}
+
+function extractShortOptionLabel(option: string, maxChars = 16): string {
+  let clean = normalizeInlineText(option);
+  const withoutIndex = clean.replace(/^(?:(?:方案|选项)\s*[A-Za-z0-9]|[A-Za-z0-9])\s*[.、)）:：]\s*/, "");
+  if (withoutIndex.length >= 2) {
+    clean = withoutIndex;
+  }
+  const withoutParens = clean.replace(/[（(][^）)]*[）)]/g, "").replace(/\s+/g, " ").trim();
+  if (withoutParens.length >= 2) {
+    clean = withoutParens;
+  }
+  if (clean.length > maxChars) {
+    const beforeColon = clean.split(/[：:]|(?:\s+[—–-]\s+)/)[0]?.trim() ?? "";
+    if (beforeColon.length >= 2 && beforeColon.length <= maxChars) {
+      return beforeColon;
+    }
+  }
+  return clampCrispText(clean, maxChars);
+}
+
+function resolveQuestionRecommendation(
+  question: FactoryV2Question,
+  options: readonly string[],
+): string | null {
+  const explicit = question.recommended?.trim() ?? "";
+  if (explicit.length > 0) {
+    if (options.length === 0 || options.includes(explicit)) {
+      return explicit;
+    }
+    const matched = options.find((item) => item.trim() === explicit);
+    if (matched) return matched;
+  }
+  const hinted = options.find((item) => /推荐|默认|recommended|default/i.test(item));
+  if (hinted) return hinted;
+  return options[0] ?? null;
+}
+
+function inferPlanRiskLevel(plan: FactoryV2Plan): FactoryV2RiskLevel {
+  if (plan.riskLevel) return plan.riskLevel;
+  if (plan.affectedAreas.length >= 6 || plan.steps.length >= 6) return "high";
+  if (plan.affectedAreas.length >= 3 || plan.steps.length >= 4 || plan.questions.length > 0) {
+    return "medium";
+  }
+  return "low";
+}
+
+function buildPlanImpactLabel(plan: FactoryV2Plan): string | null {
+  const explicit = plan.impact ? normalizeInlineText(plan.impact) : "";
+  if (explicit.length > 0) {
+    return clampCrispText(explicit, 30);
+  }
+  const areas = dedupeStrings(plan.affectedAreas);
+  if (areas.length === 0) return null;
+  if (areas.length === 1 && areas[0].length <= 24) {
+    return areas[0];
+  }
+  return `影响 ${areas.length} 处模块`;
+}
+
+export function buildPlanDecisionBriefV2(plan: FactoryV2Plan): PlanDecisionBriefV2 {
+  const level = inferPlanRiskLevel(plan);
+  const riskBadge: PlanRiskBadge = {
+    level,
+    label: FACTORY_V2_RISK_LEVEL_LABELS[level],
+    tone: RISK_TONES[level],
+  };
+
+  const defaultAnswers: Record<string, string> = {};
+  const compactQuestions: CompactPlanQuestion[] = plan.questions.map((question) => {
+    const options = dedupeStrings(question.options);
+    const recommended = resolveQuestionRecommendation(question, options);
+    if (recommended !== null) {
+      defaultAnswers[question.id] = recommended;
+    }
+    return {
+      id: question.id,
+      shortPrompt: extractShortPrompt(question.prompt, 34),
+      fullPrompt: question.prompt.trim(),
+      options: options.map((value) => ({
+        value,
+        shortLabel: extractShortOptionLabel(value, 16),
+        isRecommended: recommended !== null && value === recommended,
+      })),
+      recommended,
+    };
+  });
+
+  const detailParts: string[] = [];
+  if (plan.steps.length > 0) detailParts.push(`${plan.steps.length} 步实施`);
+  if (plan.acceptance.length > 0) detailParts.push(`${plan.acceptance.length} 条验收`);
+  if (plan.commands.length > 0) detailParts.push(`${plan.commands.length} 条命令`);
+  if (plan.affectedAreas.length > 0) detailParts.push(`${plan.affectedAreas.length} 处影响`);
+
+  return {
+    headline: extractCrispHeadline(plan.summary, 48),
+    impactLabel: buildPlanImpactLabel(plan),
+    riskBadge,
+    defaultAnswers,
+    compactQuestions,
+    hiddenDetailSummary: detailParts.join(" · "),
+  };
+}
+
+export function buildAcceptanceProofBriefV2(run: FactoryRunV2): AcceptanceProofBriefV2 {
+  const summary = buildAcceptanceSummary(run);
+  const totalChecks = summary.verifiedChecks.length + summary.failedChecks.length;
+  const rawHeadline =
+    run.build?.summary?.trim() ||
+    run.review?.summary?.trim() ||
+    runTitleV2(run);
+
+  const proofSegments: string[] = [];
+  if (totalChecks > 0 && summary.failedChecks.length === 0) {
+    proofSegments.push(`机器实跑 ${summary.verifiedChecks.length}/${totalChecks} 通过`);
+  } else if (summary.failedChecks.length > 0) {
+    proofSegments.push(`机器实跑 ${summary.failedChecks.length}/${totalChecks} 失败`);
+  } else {
+    proofSegments.push("暂无机器实跑验证");
+  }
+
+  if (summary.blockers.length > 0) {
+    proofSegments.push(
+      summary.reworkCapHit
+        ? `已达返工上限，仍有 ${summary.blockers.length} 项阻塞`
+        : `仍有 ${summary.blockers.length} 项阻塞`,
+    );
+  } else if (run.review?.verdict === "approved") {
+    proofSegments.push("独立复核通过");
+  } else if (run.review?.verdict === "rework") {
+    proofSegments.push("独立复核要求返工");
+  } else {
+    proofSegments.push("待独立复核");
+  }
+
+  if (summary.unverified.length > 0 && summary.readinessTone !== "blocked") {
+    proofSegments.push(`${summary.unverified.length} 项待确认`);
+  }
+
+  const verdictLabel =
+    summary.readinessTone === "ready"
+      ? "可交付"
+      : summary.readinessTone === "blocked"
+        ? "有阻塞需拍板"
+        : "部分通过需留意";
+
+  const detailParts: string[] = [
+    summary.changedFilesCount > 0 ? `${summary.changedFilesCount} 个变更文件` : "变更文件",
+    totalChecks > 0 ? `${totalChecks} 项检查明细` : "检查明细",
+  ];
+  if (summary.advisories.length > 0) {
+    detailParts.push(`${summary.advisories.length} 条次要建议`);
+  }
+  if (summary.unverified.length > 0) {
+    detailParts.push(`${summary.unverified.length} 项未验证`);
+  }
+
+  return {
+    headline: extractCrispHeadline(rawHeadline, 48),
+    proofLine: proofSegments.join(" · "),
+    proofTone: summary.readinessTone,
+    verdictLabel,
+    previewUrl: summary.previewState.status === "ready" ? summary.previewState.url : null,
+    criticalBlockerCount: summary.blockers.length,
+    hiddenDetailSummary: detailParts.join(" · "),
   };
 }
