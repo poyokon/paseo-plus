@@ -1,8 +1,8 @@
-import { useHosts, useWorkspace, useWorkspaceLayout, type PluginTimelineItemProps } from "@getpaseo/plugin/client";
+import { useRpc, useHosts, useWorkspace, useWorkspaceLayout, type PluginTimelineItemProps } from "@getpaseo/plugin/client";
 import { useToast } from "@getpaseo/plugin/client/ui";
 import { useState } from "react";
 import { View } from "react-native";
-import { FACTORY_ROLE_LABELS, type FactoryTimelineData } from "../../shared/factory";
+import { factoryPermissionShownRpc, FACTORY_ROLE_LABELS, type FactoryTimelineData } from "../../shared/factory";
 import { FactoryButton, FactoryCard, FactoryFormattedText, FactoryGhostButton, factoryStyles, FactoryTag, FactoryText } from "./ui";
 import { formatRunStageSummary, FACTORY_COPY, isWorkspaceArchived, needsUserAttention, runStatusPresentation } from "./model";
 import { openFactoryPanel, useFactoryFeed } from "./store";
@@ -11,6 +11,8 @@ const isLiveWorkspace = (item: { readonly archivingAt: string | null }) => !item
 
 export function FactoryTimelineCard({ item, theme, host }: PluginTimelineItemProps<FactoryTimelineData>) {
   const data = item.data;
+  const shown = useRpc(factoryPermissionShownRpc);
+  const eventKey = data.pendingPermission?.eventKey;
   const workspaceLayout = useWorkspaceLayout(data.workspaceId);
   const toast = useToast();
   const feed = useFactoryFeed();
@@ -60,7 +62,12 @@ export function FactoryTimelineCard({ item, theme, host }: PluginTimelineItemPro
   return (
     <FactoryCard theme={theme} compact tone={tone === "danger" || tone === "warning" ? tone : undefined}>
       <FactoryText theme={theme} kind="title" lines={2}>{data.title}</FactoryText>
-      <View style={factoryStyles.row}>
+      <View style={factoryStyles.row} key={run?.pendingPermission?.eventKey === eventKey ? eventKey : undefined} onLayout={() => {
+        const key = eventKey;
+        if (key && run?.pendingPermission?.eventKey === key && !run.permissionEvents?.some(e => e.key === key && e.timelineAt)) {
+          void shown({ runId: run.id, key, surface: "timeline" }).catch(() => {});
+        }
+      }}>
         <View style={{ flex: 1, minWidth: 0, flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
           <FactoryTag theme={theme} icon="Factory" label={label} tone={tone} />
           {archived && <FactoryTag theme={theme} icon="Archive" label="已归档" tone="muted" />}
@@ -81,7 +88,7 @@ export function FactoryTimelineCard({ item, theme, host }: PluginTimelineItemPro
         {summary ? (
           <FactoryGhostButton
             theme={theme}
-            label={showSummary ? "收起摘要" : "展开摘要"}
+            label={showSummary ? "收起汇报" : "主管汇报"}
             icon={showSummary ? "ChevronUp" : "ChevronDown"}
             active={showSummary}
             onPress={() => setShowSummary(!showSummary)}

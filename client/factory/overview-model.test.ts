@@ -17,9 +17,11 @@ const loader = registerHooks({
 
 const { FactoryRunSchema, FactoryRunStatusSchema } = await import("../../shared/factory");
 const {
+  manualReasons, managementGroups, deliveryEvidence, managementQueue, roleAssignment,
   DEFAULT_OVERVIEW_FILTER, activeRunningRuns, attentionQueueRuns, deletionSnapshot, deletableRunIds, filterAndSortOverviewRuns, formatOverviewSubtitle,
   groupOverviewRuns, hasActiveOverviewFilters, isDeletableRun, summarizeOverviewCounts, toggleSelectedRunId,
 } = await import("./overview-model");
+const { issueReport } = await import("../../shared/factory-report");
 loader.deregister();
 
 const start = "2026-01-01T00:00:00Z";
@@ -72,7 +74,7 @@ test("overview defaults and active filters ignore layout preferences and whitesp
 test("bulk cleanup only selects completed and canceled runs in input order", () => {
   const runs = FactoryRunStatusSchema.options.map(status => factoryRun(status, { status }));
   const skipped = factoryRun("completed-with-skips", { status: "completed", skippedCoreStages: ["test"] });
-  assert.deepEqual(runs.map(run => isDeletableRun({ status: run.status })), [false, false, false, true, false, true]);
+  assert.deepEqual(runs.map(run => isDeletableRun({ status: run.status })), runs.map(run => run.status === "completed" || run.status === "canceled"));
   assert.deepEqual(deletableRunIds([skipped, ...runs]), ["completed-with-skips", "completed", "canceled"]);
   assert.deepEqual(deletableRunIds([]), []);
 });
@@ -346,4 +348,97 @@ test("a feed update before cleanup invalidates only affected confirmations", () 
   assert.equal(deletionSnapshot([a, factoryRun("b", { status: "running" })], ids, false), null);
   assert.equal(deletionSnapshot([a, other], ids, false), null);
   assert.equal(deletionSnapshot([a, b], ids, true), null);
+});
+
+test("M8 overview keeps blocked and busy work ahead of terminal history without double counting", () => {
+  const done = factoryRun("done", { status: "completed", completedAt: latest, updatedAt: latest });
+  const busy = factoryRun("busy", { updatedAt: recent });
+  const permissionRun = factoryRun("permission", { pendingPermission: permission });
+  const detached = factoryRun("detached", { status: "paused", detached: true });
+  const runs = [done, busy, permissionRun, detached];
+  assert.deepEqual(managementQueue(runs).map(r => r.id), ["permission", "detached", "busy"]);
+  assert.deepEqual(managementQueue([done]), []);
+  assert.equal(runs[0].id, "done");
+});
+
+test("M8 equal project names and legacy workspaces never share permission cohorts", () => {
+  const a = factoryRun("a", { projectId: "p" });
+  const b = factoryRun("b", { projectId: "q" });
+  const groups = managementGroups([a, b, factoryRun("old"), factoryRun("old2", { workspaceId: "else" }),
+    factoryRun("other", { projectId: "p", workspaceId: "else" })]);
+  assert.deepEqual(groups.map(g => g.runs.length), [2, 1, 1, 1]);
+  assert.equal(new Set(groups.map(g => g.key)).size, 4);
+});
+
+test("M8 evidence keeps artifacts after cancellation and never promotes missing proof or a waiver to acceptance", () => {
+  const run = factoryRun("done", { status: "canceled", deliveryReport: "保留报告", acceptanceCriteria: ["交互正常"] });
+  const stage = {
+    id: "test", role: "tester", title: "测试", status: "passed", summary: "验证完成", attempt: 1, reworkRound: 0,
+    startedAt: start, finishedAt: recent, findings: [], agentId: null, profileName: null, error: null,
+    artifacts: { changedFiles: ["a.ts", "a.ts"], verificationCommands: [], commitSha: null, prUrl: null, reviewUrl: null },
+  } as FactoryRun["stages"][number];
+  run.stages = [stage];
+  assert.deepEqual(deliveryEvidence(run).files, ["a.ts"]);
+  assert.equal("commits" in deliveryEvidence(run), false);
+  assert.equal(deliveryEvidence(run).verified, false);
+  stage.artifacts.verificationCommands.push("npm test");
+  assert.equal(deliveryEvidence(run).verified, true);
+  assert.equal(deliveryEvidence(run).conclusion, "已取消 · 保留阶段成果");
+  stage.summary = "部分通过，实机豁免";
+  assert.equal(deliveryEvidence(run).verified, false);
+  stage.summary = "验证完成";
+  stage.status = "failed";
+  assert.equal(deliveryEvidence(run).verified, false);
+  stage.status = "skipped";
+  assert.equal(deliveryEvidence(run).verified, false);
+  assert.deepEqual(results([run], { query: "a.ts" }), ["done"]);
+});
+
+test("M8 rework guidance distinguishes repeated blockers from a single scoped repair and preserves legacy uncertainty", () => {
+  const run = factoryRun("repeat", { reworkCount: 3, currentStageId: "rework" });
+  assert.match(issueReport(run).summary, /架构/);
+  assert.doesNotMatch(issueReport(run).summary, /待核验 0/);
+  const round = { at: recent, stage: "test" as const, found: ["滚动失效"], closed: [], evidence: [] };
+  run.issueRounds = [round];
+  assert.match(issueReport(run).summary, /第1项/);
+  run.issueRounds.push(round);
+  assert.match(issueReport(run).summary, /架构/);
+});
+
+test("M8 explicit vacancy never displays a previous model as the next assignment", () => {
+  const run = factoryRun("task", { projectId: "p" });
+  const snapshot = {
+    appointments: [{ id: "end", role: "tester", scope: "project", target: "p", action: "dismiss", bot: null }],
+    profiles: [{ id: "test", name: "QA", model: "old" }], roleBindings: { tester: "test" },
+  } as unknown as Parameters<typeof roleAssignment>[0];
+  assert.equal(roleAssignment(snapshot, "tester", run).vacant, true);
+  assert.equal(roleAssignment(snapshot, "tester", run).profile, undefined);
+  assert.equal(roleAssignment(snapshot, "tester").profile?.name, "QA");
+});
+
+test("M8 permission analysis counts manual requests once without echoing raw inputs or decision data", () => {
+  const base = { key: "a".repeat(64), stage: "test" as const, role: "tester" as const, observedAt: recent };
+  const run = factoryRun("perm", { permissionEvents: [
+    { ...base, review: "manual", reason: "test_scope", manualAt: recent, panelAt: recent, timelineAt: recent },
+    { ...base, key: "b".repeat(64), review: "allow", reason: "explicit" },
+    { ...base, key: "c".repeat(64), review: "skipped", reason: "unrecognized", manualAt: recent },
+  ] });
+  assert.equal(manualReasons([run]), "超出测试授权范围 1 次 · 其他或未知 1 次");
+});
+
+test("P1-02 delivery evidence distinguishes partial and complete retests", () => {
+  const run = factoryRun("partial");
+  run.stages = [{
+    id: "test", role: "tester", title: "测试", status: "passed", summary: "ok", attempt: 1, reworkRound: 1,
+    startedAt: start, finishedAt: recent, findings: [], agentId: null, profileName: null, error: null,
+    artifacts: { changedFiles: [], verificationCommands: ["test A"], commitSha: null, prUrl: null, reviewUrl: null },
+  }];
+  run.issueRounds = [
+    { stage: "test", at: start, found: ["A", "B"], closed: [], evidence: [] },
+    { stage: "test", at: middle, found: [], closed: ["A"], evidence: ["test A"] },
+  ];
+  assert.equal(deliveryEvidence(run).verified, false);
+  assert.match(deliveryEvidence(run).verification, /待核验/);
+  run.issueRounds.push({ stage: "test", at: recent, found: [], closed: ["B"], evidence: ["test B"] });
+  assert.equal(deliveryEvidence(run).verified, true);
 });

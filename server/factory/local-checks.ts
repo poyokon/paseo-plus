@@ -3,7 +3,7 @@ import {
   FACTORY_LOCAL_CHECKS, mergeConfirmation, type MergeTarget,
   FACTORY_ROLE_LABELS,
   FACTORY_STAGE_META,
-  type FactoryRole,
+  type FactoryRole, type TestAssessment, type TestMode,
   type FactoryStageId,
 } from "../../shared/factory";
 
@@ -21,6 +21,8 @@ export type LocalChecks = {
   role?: FactoryRole;
   cleanupWorktreeOnClose?: boolean;
   current: () => boolean;
+  testPolicy?: { projectId: string; promptHash?: string; revision: () => number; read: () => Promise<TestMode> };
+  reportReview?: (requestId: string, decision: "allow" | "deny" | "manual" | "skipped", reason: string, test?: TestAssessment) => void;
 };
 
 export type FactoryWorkerResolver = (agentId: string, runId?: string) => Promise<LocalChecks | undefined>;

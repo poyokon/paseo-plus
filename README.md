@@ -17,7 +17,33 @@ Paseo Plus is a trusted plugin bundle for [Paseo](https://paseo.sh) (`>=0.19.1`)
 - **Session Fingerprint** compares the declared model with runtime and provider log records. It maintains a 14-day baseline of timing and token statistics.
 - **Software Factory** registers a direct **Software Factory** provider in the New workspace **What to launch** picker and adds a workspace pipeline board, team roster, sidebar overview screen, workspace status badges, and `/factory` command. Runs flow through intake, design analysis, implementation, testing with bounded automatic rework loops, internal delivery, a mandatory release confirmation gate, pull request review, and a mandatory merge and worktree cleanup gate using your configured Paseo agent profiles.
 
+Request a supervisor report or role updates in provider chat. The board shows the same evidence and tracks permission reviews, notification attempts, card layout receipts and board responses per request. Host popup counts remain unknown. Baseline measurement is on by default. Enable permission notification deduplication in Factory settings to suppress repeat notifications on recovery. Each new request gets an independent review.
+
+**Supervisor commands.** Preview a direction in the task panel or address a dashboard task by its unique ID prefix in supervisor chat. Confirm the exact task and revision. Immediate changes stop the active worker first. A specialist review returns to a decision point. Select numbered issues for a limited fix. Only explicit retest results with verification evidence close matching issues. Publication and merge still require their own approvals.
+
+**Bot appointments.** Open Software Factory settings to manage the seven default roles. The first dispatch pins a matching Paseo profile. The team roster supports task and project overrides, in that order of precedence. Dismissal leaves the position vacant. If the profile disappears or its provider or model changes, appoint a replacement. Rehiring the same profile keeps its Bot identity and starts a new term. Appointment history is stored separately from the latest 50 runs.
+
+Choose the next dispatch to finish the current turn. An immediate task replacement first verifies that the old worker stopped, then retries the stage in a new session. Review, closing and uncertain issue submissions remain paused for verification. Dismissing a Bot preserves its profile and previous conversations.
+
+Stopping revokes the current worker term. The board confirms a pause or cancellation only after checking the worker, queued messages and pending permissions. If confirmation fails or the host restarts during the stop, check the session and repeat the same stop action. After a confirmed pause, check the work and any remote changes before explicitly retrying. Resume reconnects to an uninterrupted turn after a service restart. For interrupted pull request reviews, verify any push, pull request and review submissions on the remote before confirming a retry on the board.
+
+In provider chat, status queries are read-only. Starting a named task, adding instructions for the next round, or changing execution requires a separate command confirmation. Use the workspace board if the host cannot display confirmation cards.
+
 Name the factory separately on the board, or use `Factory name: Search` on the first line of a provider prompt and put the task on the next line. Workers run in the background. The board preselects local check authorization. For direct launches, select the mode that authorizes local Git checks and tests. This allows Gemini Auto workers to request review of individual supported checks during implementation, testing and rework. Tests execute project code, so use this only in trusted workspaces. Release and merge still require confirmation.
+
+### Factory management center
+
+Open Software Factory from the sidebar. The overview prioritizes decisions and blocked work, then lists active tasks. Use the desk for pending decisions or search all tasks by project, changed file, commit or acceptance goal. People separates current workers from future appointments. Results retains reports, evidence, exceptions and rework history even for canceled tasks. Permissions opens one pending request at a time and groups measurements by project ID. Older runs without a project ID stay grouped by workspace.
+
+Closing a task does not establish that every acceptance goal passed. Historical requests without display receipts cannot establish popup counts. The center reads the existing run and appointment snapshots without a separate data migration.
+
+### Factory test permissions
+
+Open Software Factory settings after a project has dispatched a worker. Policies are keyed by project ID. They require stage review, trusted workspace identity and an active tester in Gemini Auto. Simulation is the default and keeps existing decisions. Off restores the original review path.
+
+Read access grants one-time approvals for a narrow set of Git checks, local source reads and test summaries under test-results or coverage. Verification also permits individual npm test, check, typecheck, lint or build scripts and targeted Node tests after script or file validation and risk review. These commands execute project code. Composite commands, sandbox overrides and operations outside this scope require a person in either active mode. Changing the policy invalidates pending assessments.
+
+The dashboard separates simulation and active decisions. Compare like projects and workloads. Display receipts count a request once across the panel and timeline. They cannot measure native host popups.
 
 ## Auto Review for Gemini Auto
 

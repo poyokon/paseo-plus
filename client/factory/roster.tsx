@@ -1,16 +1,19 @@
 import { SectionHeader } from "../ui/primitives";
-import { useSettings, type PluginSurfaceProps } from "@getpaseo/plugin/client";
+import { type PluginSurfaceProps } from "@getpaseo/plugin/client";
 import { Icon } from "@getpaseo/plugin/client/ui";
 import { useCallback, useState } from "react";
 import { AccessibilityInfo, Animated, View } from "react-native";
-import { FACTORY_STAGE_META, factorySettings, type FactoryOverviewSnapshot, type FactoryRun } from "../../shared/factory";
+import { effectiveAppointment, appointedProfile, FACTORY_STAGE_META, type FactoryOverviewSnapshot, type FactoryRun } from "../../shared/factory";
 import { FactoryButton, FactoryCard, factoryStyles, FactoryTag, FactoryText, toneColor, useOpenAgent } from "./ui";
+import { PersonnelEditor } from "./personnel";
 import { useFactoryClock } from "./store";
 import {
   buildRosterCards, formatStageElapsedLabel, runStatusPresentation, stageTitle, type FactoryTone,
 } from "./model";
 
 const AGENT_STATUS: Record<string, [string, FactoryTone]> = {
+  stopping: ["停止中", "warning"],
+  stop_unconfirmed: ["停止未确认", "danger"],
   initializing: ["启动中", "info"],
   starting: ["启动中", "info"],
   running: ["运行中", "info"],
@@ -54,20 +57,21 @@ function RolePulse({ color, native }: { color: string; native: boolean }) {
 }
 
 export function FactoryRoster({
-  theme, layout, navigation, run, snapshot, hostId, overview = false, workspaceArchived = false,
+  theme, layout, navigation, run, snapshot, hostId, readOnly, overview = false, workspaceArchived = false,
 }: Pick<PluginSurfaceProps, "theme" | "layout" | "navigation"> & {
   run: FactoryRun;
+  readOnly: boolean;
   snapshot: FactoryOverviewSnapshot;
   hostId?: string;
   overview?: boolean;
   workspaceArchived?: boolean;
 }) {
   const openAgent = useOpenAgent(run.workspaceId, navigation, hostId, overview, workspaceArchived);
-  const settings = useSettings(factorySettings);
+  const [editing, setEditing] = useState<string | null>(null);
   const [expanded, setExpanded] = useState(false);
   const now = useFactoryClock(run.status === "running" || run.status === "waiting_gate");
   const cards = buildRosterCards(run, snapshot.profiles,
-    settings.status === "ready" ? settings.values.roleProfileIds : {}, now, snapshot.roleBindings);
+    {}, now, snapshot.roleBindings);
   const active = cards.filter(card => card.current || card.stageId || card.agentId)
     .sort((a, b) => Number(b.current) - Number(a.current));
   const idle = cards.filter(card => !active.includes(card));
@@ -81,9 +85,17 @@ export function FactoryRoster({
       <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "stretch", gap: 8 }}>
         {visible.map(card => {
           const agentId = card.agentId;
+          const assigned = effectiveAppointment(snapshot.appointments ?? [], card.role, run);
+          const profile = assigned ? appointedProfile(assigned, snapshot.profiles) :
+            snapshot.profiles.find(item => item.id === snapshot.roleBindings[card.role]);
+          const actor = run.roleAgents[card.role];
+          const activeTurn = card.current && (run.activeAgentId === actor?.agentId || run.detached);
+          const showActor = Boolean(actor && (activeTurn || run.completedAt));
+          const model = showActor ? actor?.model : profile?.model;
+          const provider = showActor ? actor?.provider : profile?.provider;
           const [label, tone] = card.current
             ? runStatusPresentation(run)
-            : card.status ? AGENT_STATUS[card.status] ?? [card.status, "muted"] as const : ["待分派", "muted"] as const;
+            : !profile && !run.completedAt ? ["岗位空缺", "warning"] as const : card.status ? AGENT_STATUS[card.status] ?? [card.status, "muted"] as const : ["待分派", "muted"] as const;
           const elapsedLabel = !card.stageId
             ? null
             : card.current && card.stageId === run.currentStageId && run.status === "waiting_gate"
@@ -101,20 +113,27 @@ export function FactoryRoster({
               <View style={factoryStyles.row}>
                 <Icon name={card.icon} size={17} color={card.current ? toneColor(theme, tone) : theme.colors.foreground} />
                 <FactoryText theme={theme}>{card.label}</FactoryText>
-                {card.current && run.status !== "paused" && <RolePulse color={toneColor(theme, tone)} native={layout.platform !== "web"} />}
+                {card.current && run.status === "running" && <RolePulse color={toneColor(theme, tone)} native={layout.platform !== "web"} />}
                 <FactoryTag theme={theme} label={label} tone={tone} />
               </View>
               <FactoryText theme={theme} kind="small" lines={1} tone="muted">
-                预设 · {card.profileName ?? card.binding}
+                {showActor ? (run.detached ? "待接回" : activeTurn ? "本轮" : "上次执行") : "任命"} · {showActor ? actor?.profileName : profile?.name ?? "岗位空缺"}
               </FactoryText>
-              {card.model && <FactoryText theme={theme} kind="small" lines={2} selectable>
-                {card.provider ? `${card.provider} / ` : ""}{card.model}
+              {model && <FactoryText theme={theme} kind="small" lines={2} selectable>
+                {provider} / {model}
               </FactoryText>}
+              {activeTurn && assigned?.id !== actor?.appointmentId && <FactoryText theme={theme} kind="small" tone="warning">
+                下轮 · {profile?.name ?? "岗位空缺"} {profile?.model}
+              </FactoryText>}
+              {!run.completedAt && <FactoryButton theme={theme} size="sm" label={editing === card.role ? "收起任免" : "管理 Bot"}
+                onPress={() => setEditing(editing === card.role ? null : card.role)} />}
+              {editing === card.role && <PersonnelEditor theme={theme} role={card.role} snapshot={snapshot}
+                run={run} disabled={readOnly || workspaceArchived || Boolean(run.stopIntent)} />}
               {card.stageId && <FactoryText theme={theme} kind="small" tone="muted">
                 {stageTitle(run, card.stageId)}{elapsedLabel ? ` · ${elapsedLabel}` : ""}
               </FactoryText>}
               {agentId && !workspaceArchived && (!overview || Boolean(navigation)) && (
-                <FactoryButton theme={theme} size="sm" label="查看对话" icon="MessagesSquare" onPress={() => openAgent(agentId)} />
+                <FactoryButton theme={theme} size="sm" label={showActor || actor?.appointmentId === assigned?.id ? "查看对话" : "查看上任对话"} icon="MessagesSquare" onPress={() => openAgent(agentId)} />
               )}
             </View>
           );

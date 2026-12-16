@@ -1,10 +1,18 @@
+import { stopState } from "./handoff";
 import { readFile } from "node:fs/promises";
 import { FACTORY_STAGE_IDS, FactoryRunSchema, type FactoryRun } from "../../shared/factory";
 import { pluginDataFile, writeJsonAtomic } from "../data-dir";
+import { observePermission, permissionKey, recordPermission } from "./permission-events";
 import { applyControlAction } from "./state-machine";
 import { isAutomatic } from "./verdict";
 
+function validCommandIds(run: FactoryRun) {
+  const ids = run.history.flatMap(entry => entry.command ? [entry.command.id] : []);
+  return ids.length === new Set(ids).size;
+}
+
 const storedRun = FactoryRunSchema.refine(run =>
+  validCommandIds(run) &&
   run.stages.length === FACTORY_STAGE_IDS.length &&
   FACTORY_STAGE_IDS.every(id => run.stages.some(stage => stage.id === id)) &&
   (run.pendingGate !== null) === (run.status === "waiting_gate") &&
@@ -14,7 +22,7 @@ const storedRun = FactoryRunSchema.refine(run =>
 );
 
 function priority(run: FactoryRun) {
-  if (run.status === "running" || run.status === "waiting_gate") return 2;
+  if (run.pendingHandoff || ["running", "waiting_gate", "stopping", "stop_unconfirmed"].includes(run.status)) return 2;
   return run.status === "paused" ? 1 : 0;
 }
 
@@ -47,6 +55,8 @@ export class FactoryStore {
     if (this.warning) throw new Error(this.warning);
   }
 
+  get appointmentPath() { return this.path + ".appointments.json"; }
+
   constructor(path = pluginDataFile("factory-runs.json")) {
     this.path = path;
   }
@@ -78,11 +88,30 @@ export class FactoryStore {
       this.warning = "发现 " + (data.length - runs.length) + " 条异常记录，已禁止写入，请修复并重新加载。";
     }
     const retained = this.warning ? runs : retainRuns(runs);
-    const recovered = retained.map(run => run.status === "running"
-      ? applyControlAction(run, {
-          runId: run.id, action: "pause", note: "服务重启已自动暂停，可恢复继续",
-        }, new Date().toISOString())
-      : run);
+    const recovered = retained.map(run => {
+      if (run.status === "stopping") return stopState(run, run.stopIntent ?? "pause", new Date().toISOString(), true);
+      if (run.status === "paused" && !run.detached && !run.stoppedAttempt &&
+          (run.activeAgentId || run.roleAgents[run.currentRole]?.agentId ||
+            run.stages.some(stage => stage.id === run.currentStageId && stage.agentId))) {
+        return { ...run, detached: true, revision: run.revision + 1 };
+      }
+      if (run.status !== "running") return run;
+      const pending = run.pendingPermission;
+      const at = new Date().toISOString();
+      let current = run;
+      if (pending && !pending.eventKey && run.activeAgentId === pending.agentId && run.currentRole === pending.role) {
+        const key = permissionKey(run, pending.agentId, pending.permissionId);
+        if (!run.permissionEvents?.some(e => e.key === key)) {
+          current = recordPermission(run, { ...observePermission(run, key, at), manualAt: at, notification: "unknown" });
+        }
+      }
+      const detached = applyControlAction(current, {
+        runId: run.id, action: "pause", note: "服务重启，原岗位可能仍在运行，请接回或停止",
+      }, at);
+      detached.detached = true;
+      detached.history.at(-1)!.event = "detached";
+      return detached;
+    });
     if (!this.warning && (runs.length !== retained.length || recovered.some((run, i) => run !== retained[i]))) {
       await this.save(recovered);
     }

@@ -5,12 +5,19 @@ import { SettingsCard, SettingsSection, SettingsSelect, SettingsSwitch } from "@
 import { useState } from "react";
 import {
   FACTORY_GATE_POLICIES, FACTORY_GATE_POLICY_LABELS, FACTORY_ISSUE_TRACKERS, FACTORY_ISSUE_TRACKER_LABELS,
-  FACTORY_ADVISOR_TONES,
+  type TestMode, FACTORY_ADVISOR_TONES,
   FactorySettingsSchema, FACTORY_ROLES, FACTORY_ROLE_LABELS, FACTORY_TEMPLATES, factorySettings, type FactorySettings,
 } from "../../shared/factory";
-import { FactoryNotices, useFactoryToast } from "./ui";
+import { PersonnelEditor } from "./personnel";
+import { FactoryButton, factoryReadOnly, FactoryNotices, useFactoryToast } from "./ui";
 import { useFactoryFeed, createSettingsQueue, patchFactorySettings, factorySettingsRpc } from "./store";
 
+const TEST_OPTIONS: { value: TestMode; label: string }[] = [
+  { value: "off", label: "关闭 · 原审核策略" },
+  { value: "shadow", label: "模拟评估 · 不改变审批" },
+  { value: "reads", label: "授权受限只读检查" },
+  { value: "verify", label: "授权只读及经审核的本地验证" },
+];
 const GATE_OPTIONS = FACTORY_GATE_POLICIES.map(value => ({ value, label: FACTORY_GATE_POLICY_LABELS[value] }));
 const ISSUE_TRACKER_OPTIONS = FACTORY_ISSUE_TRACKERS.map(value => ({ value, label: FACTORY_ISSUE_TRACKER_LABELS[value] }));
 const ADVISOR_TONE_OPTIONS = FACTORY_ADVISOR_TONES.map(value => ({
@@ -26,6 +33,7 @@ export function FactorySettingsScreen({ theme, layout }: PluginSurfaceProps) {
   const feed = useFactoryFeed();
   const { snapshot } = feed;
   const toast = useFactoryToast();
+  const [editing, setEditing] = useState<typeof FACTORY_ROLES[number] | null>(null);
   const read = useRpc(factorySettingsRpc.read);
   const [pending, setPending] = useState<Partial<FactorySettings>[]>([]);
   const [enqueue] = useState(() => createSettingsQueue(setPending, toast));
@@ -38,6 +46,11 @@ export function FactorySettingsScreen({ theme, layout }: PluginSurfaceProps) {
   }
   const values = pending.reduce<FactorySettings>(patchFactorySettings,
     settings.status === "ready" ? settings.values : FactorySettingsSchema.parse({}));
+
+  const projects = new Map(Object.keys(values.projectTestModes ?? {}).map(id => [id, id]));
+  for (const run of snapshot?.runs ?? []) {
+    if (run.projectId) projects.set(run.projectId, run.projectName + " · " + run.projectId);
+  }
 
   function update(patch: Partial<FactorySettings>) {
     if (settings.status === "ready") void enqueue(patch, save);
@@ -69,10 +82,21 @@ export function FactorySettingsScreen({ theme, layout }: PluginSurfaceProps) {
             <SettingsSelect label="Issue 平台适配" value={values.issueTrackerMode}
               options={ISSUE_TRACKER_OPTIONS}
               onValueChange={value => update({ issueTrackerMode: value })} />
+            <SettingsSwitch label="权限通知去重" value={values.deduplicatePermissionNotifications}
+              hint="默认先记录基线。开启后，重启恢复同一待办时不再发送通知。不同请求仍需各自审批。"
+              onValueChange={value => update({ deduplicatePermissionNotifications: value })} />
             <SettingsSwitch label="公开仓库建单前人工确认" value={values.confirmPublicRepoIssue}
               hint="公开或可见性未知的仓库在创建 Issue 前暂停确认，私有仓库自动建单。"
               onValueChange={value => update({ confirmPublicRepoIssue: value })} />
           </SettingsCard>
+        </SettingsSection>
+        <SettingsSection title="测试权限 · 按项目">
+          <Notice theme={theme} tone="info" message="仅适用于启用阶段审核的测试岗位和 Gemini Auto。只读范围限本工作区 Git、源码和测试报告。本地验证会执行项目代码，需通过脚本与风险审核。其他操作交给人工。项目首次派工后可配置。" />
+          {Array.from(projects, ([id, label]) => <SettingsCard key={id}>
+            <SettingsSelect label={label} options={TEST_OPTIONS} value={values.projectTestModes?.[id] ?? "shadow"}
+              disabled={factoryReadOnly(feed)}
+              onValueChange={value => update({ projectTestModes: { [id]: value as TestMode } })} />
+          </SettingsCard>)}
         </SettingsSection>
         <SettingsSection title="决策顾问">
           <SettingsCard>
@@ -88,26 +112,17 @@ export function FactorySettingsScreen({ theme, layout }: PluginSurfaceProps) {
               onValueChange={value => update({ advisorTone: value })} />
           </SettingsCard>
         </SettingsSection>
-        <SettingsSection title="岗位预设">
-          <SettingsCard>
-            {FACTORY_ROLES.map(role => {
-              const id = values.roleProfileIds[role];
-              const profiles = snapshot?.profiles ?? [];
-              const options = [
-                { value: "auto", label: "自动匹配" },
-                ...profiles.map(profile => ({ value: `profile:${profile.id}`, label: `${profile.name} · ${profile.model}` })),
-              ];
-              if (id && !profiles.some(profile => profile.id === id)) {
-                options.push({ value: `profile:${id}`, label: snapshot ? `不可用的岗位预设（${id}）` : id });
-              }
-              return <SettingsSelect key={role} label={FACTORY_ROLE_LABELS[role]}
-                options={options} value={id ? `profile:${id}` : "auto"}
-                disabled={!snapshot || Boolean(feed.error) || feed.connectionState !== "connected"}
-                onValueChange={value => update({
-                  roleProfileIds: { [role]: value === "auto" ? null : value.slice("profile:".length) },
-                })} />;
-            })}
-          </SettingsCard>
+        <SettingsSection title="Bot 人事 · 全厂默认">
+          {snapshot && FACTORY_ROLES.map(role => {
+            const profile = snapshot.profiles.find(item => item.id === snapshot.roleBindings[role]);
+            return <SettingsCard key={role}>
+              <FactoryButton theme={theme} label={FACTORY_ROLE_LABELS[role] + " · " +
+                (profile ? profile.name + " / " + profile.model : "岗位空缺")}
+                expanded={editing === role} onPress={() => setEditing(editing === role ? null : role)} />
+              {editing === role && <PersonnelEditor key={role} theme={theme} role={role} snapshot={snapshot}
+                disabled={factoryReadOnly(feed)} />}
+            </SettingsCard>;
+          })}
         </SettingsSection>
       </>}
     </SettingsPage>

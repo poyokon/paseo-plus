@@ -57,14 +57,15 @@ export function FactoryFlowchart({ theme, layout, run, selected, onSelect }: Pic
   const hasRework = run.reworkCount > 0 || run.currentStageId === "rework";
   const showReworkHistory = expandedReworkRunId === run.id;
   const historicalReworkLabel = run.status === "completed"
-    ? `历史返工 ${run.reworkCount} 轮（均已闭环）`
+    ? `历史返工 ${run.reworkCount} 轮（请核对复测证据）`
     : run.status === "canceled"
       ? `曾经历返工 ${run.reworkCount} 轮`
-      : `历史返工 ${run.reworkCount} 轮（已处理）`;
+      : `历史返工 ${run.reworkCount} 轮`;
 
   return (
     <FactoryCard theme={theme} compact={layout.compact}>
       <SectionHeader theme={theme} title="交付进度">
+        {run.specialist && <FactoryText theme={theme} tone="warning">架构专项复核 · 结束后等待决定</FactoryText>}
         <FactoryText theme={theme} tone="muted" kind="small">选择阶段查看详情</FactoryText>
       </SectionHeader>
       <View onLayout={({ nativeEvent }) => setWidth(nativeEvent.layout.width)} style={{ paddingBottom: 8 }}>

@@ -1,6 +1,7 @@
+import { createHash } from "node:crypto";
 import { execFile } from "node:child_process";
 import { constants, type Stats } from "node:fs";
-import { lstat, open, readFile, realpath } from "node:fs/promises";
+import { lstat, open, readFile, readdir, realpath } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
@@ -298,6 +299,64 @@ async function toolProof(op: Extract<Operation, { kind: "tool" }>, cwd: string, 
     }
   }
   return { root, device: rootInfo.dev, inode: rootInfo.ino, entries };
+}
+
+async function verificationInputs(cwd: string, signal: AbortSignal) {
+  const hash = createHash("sha256");
+  let remaining = 4096;
+  let bytes = 32 * 1024 * 1024;
+  async function visit(directory: string, depth: number) {
+    signal.throwIfAborted();
+    if (depth > 32) throw new Error("Unbounded verification tree");
+    const names = (await readdir(directory)).sort();
+    for (const name of names) {
+      signal.throwIfAborted();
+      if (--remaining < 0) throw new Error("Too many verification inputs");
+      const path = join(directory, name);
+      const stat = await lstat(path);
+      hash.update(JSON.stringify([path, stat.dev, stat.ino, stat.mode, stat.ctimeMs, stat.size]));
+      if (name === ".git" || name === "node_modules") continue;
+      if (stat.isDirectory()) {
+        await visit(path, depth + 1);
+        continue;
+      }
+      if (!stat.isFile() || stat.nlink !== 1) throw new Error("Unverified project input");
+      if (!/\.[cm]?[jt]sx?$/i.test(name) || factorySensitive(name)) continue;
+      bytes -= stat.size;
+      if (bytes < 0) throw new Error("Too many verification bytes");
+      const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+      try {
+        const opened = await file.stat();
+        if (opened.dev !== stat.dev || opened.ino !== stat.ino || opened.ctimeMs !== stat.ctimeMs ||
+            opened.size !== stat.size || !opened.isFile()) throw new Error("Project input changed");
+        hash.update(await file.readFile({ signal }));
+      } finally {
+        await file.close();
+      }
+    }
+  }
+  await visit(await realpath(cwd), 0);
+  return hash.digest("hex");
+}
+
+export async function testFileProof(operation: Operation, cwd: string, signal: AbortSignal) {
+  const proof = await localProof(operation, cwd, signal, true);
+  if (operation.kind !== "inspect" && operation.kind !== "test") throw new Error("Not a test operation");
+  const path = operation.path ?? (operation.command.startsWith("npm ") ? "package.json" : undefined);
+  if (!path) return proof;
+  if (!proof || !("directory" in proof) || proof.directory) throw new Error("Missing file evidence");
+  const file = await open(join(cwd, path), constants.O_RDONLY | constants.O_NOFOLLOW);
+  try {
+    const stat = await file.stat();
+    if (stat.ino !== proof.inode || stat.dev !== proof.device || stat.ctimeMs !== proof.modified ||
+        stat.size !== proof.size || stat.nlink !== 1 || !stat.isFile()) throw new Error("Test input changed");
+    const data = await file.readFile({ signal });
+    if (factorySensitive(data.toString("utf8"))) throw new Error("Sensitive test input");
+    const inputs = operation.kind === "test" ? await verificationInputs(cwd, signal) : undefined;
+    return { ...proof, digest: createHash("sha256").update(data).digest("hex"), inputs };
+  } finally {
+    await file.close();
+  }
 }
 
 export async function localProof(operation: Operation, cwd: string, signal: AbortSignal, stageReview = false) {

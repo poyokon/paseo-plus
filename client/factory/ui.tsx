@@ -325,6 +325,7 @@ export function FactoryNotices({ theme, feed, reload }: {
       <FactoryButton theme={theme} icon="RefreshCw" label={reload ? "重新加载" : snapshot ? "立即刷新" : "立即重试"}
         onPress={() => { void refreshFactoryFeed(); reload?.(); }} />
     </FactoryCard>}
+    {snapshot?.appointmentWarning && <FactoryText theme={theme} tone="danger">{snapshot.appointmentWarning}</FactoryText>}
     {snapshot?.storageWarning && <FactoryCard theme={theme} compact tone="danger">
       <FactoryTag theme={theme} icon="AlertTriangle" label="存储异常 · 已启用只读保护" tone="danger" />
       <FactoryText theme={theme} selectable>{snapshot.storageWarning}</FactoryText>
