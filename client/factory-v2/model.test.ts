@@ -40,6 +40,7 @@ const {
   HUMAN_DELIVERY_LABELS,
   HUMAN_EXECUTION_KIND_LABELS,
   HUMAN_PHASE_LABELS,
+  applyLiveAgentToSessionV2,
   buildAcceptanceProofBriefV2,
   buildAcceptanceSummary,
   buildArtifactStatsV2,
@@ -47,19 +48,24 @@ const {
   buildKanbanColumnsV2,
   buildPhaseStepper,
   buildPlanDecisionBriefV2,
+  buildRunProgressV2,
+  buildRunSessionsV2,
   buildTriageQueue,
   detectRunStallV2,
   formatCompactTimeV2,
   formatDurationMs,
   latestProgressLabelV2,
   legacySelectionId,
+  parseSessionSelectionId,
   patchFactoryV2Settings,
   pickWorkspaceRunV2,
   primaryConversationAgentId,
   resolveSelectedRunId,
+  resolveWorkbenchSelectionV2,
   runStatusBadgeV2,
   runTitleV2,
   safeUrlV2,
+  sessionSelectionId,
   slotBindingSummaryV2,
   summarizeSidebarIndicatorsV2,
   summarizeWorkspaceBadgeV2,
@@ -1431,4 +1437,127 @@ test("buildKanbanColumnsV2 organizes runs into active, attention, and done colum
   assert.equal(board.totalCount, 3);
   assert.equal(formatDurationMs(669 * 60_000 + 6_000), "11h 9m");
   assert.equal(formatDurationMs(120 * 60_000), "2h");
+});
+
+test("buildRunProgressV2 computes accurate 4-stage pipeline progress across lifecycle states", () => {
+  const planning = buildRunProgressV2(makeRun("p-plan", { phase: "prepare", status: "running", activeSlot: "planner" }));
+  assert.equal(planning.percent, 12);
+  assert.equal(planning.completedStages, 0);
+  assert.equal(planning.stages[0].status, "active");
+
+  const waitingPlan = buildRunProgressV2(makeRun("p-wait", {
+    phase: "prepare",
+    status: "needs_input",
+    plan: {
+      summary: "Plan",
+      executionKind: "git-code",
+      steps: ["s1"],
+      acceptance: ["a1"],
+      commands: [],
+      affectedAreas: [],
+      questions: [{ id: "q1", prompt: "选哪个？", options: ["A", "B"] }],
+    },
+  }));
+  assert.equal(waitingPlan.percent, 25);
+  assert.equal(waitingPlan.stages[0].status, "waiting");
+
+  const rework = buildRunProgressV2(makeRun("p-rework", {
+    phase: "build",
+    status: "running",
+    activeSlot: "builder",
+    reworkRound: 1,
+    maxRework: 2,
+    slotAgentIds: { planner: "ag-p", builder: "ag-b", reviewer: "ag-r" },
+  }));
+  assert.equal(rework.percent, 58);
+  assert.equal(rework.completedStages, 1);
+  assert.equal(rework.stages[1].detailLabel, "返工 #1");
+  assert.equal(rework.stages[1].agentId, "ag-b");
+
+  const ready = buildRunProgressV2(makeRun("p-ready", {
+    phase: "review",
+    status: "ready",
+    review: {
+      verdict: "approved",
+      summary: "通过",
+      blockers: [],
+      advisories: [],
+      unverified: [],
+      commitSha: null,
+      at: T3,
+    },
+  }));
+  assert.equal(ready.percent, 88);
+  assert.equal(ready.completedStages, 3);
+  assert.equal(ready.stages[2].status, "done");
+  assert.equal(ready.stages[3].status, "waiting");
+
+  const done = buildRunProgressV2(makeRun("p-done", { phase: "done", status: "done" }));
+  assert.equal(done.percent, 100);
+  assert.equal(done.completedStages, 4);
+});
+
+test("buildRunSessionsV2 and resolveWorkbenchSelectionV2 manage multi-session tree selection stably", () => {
+  const run = makeRun("run-multi", {
+    phase: "review",
+    status: "ready",
+    leadAgentId: "ag-builder",
+    slotAgentIds: {
+      planner: "ag-planner",
+      builder: "ag-builder",
+      reviewer: "ag-reviewer",
+    },
+    build: {
+      summary: "双 VM 手动部署完成",
+      changedFiles: [],
+      commitSha: null,
+      at: T2,
+    },
+    review: {
+      verdict: "approved",
+      summary: "复核通过，零 Git 变更",
+      blockers: [],
+      advisories: ["切流前确认域名"],
+      unverified: ["未重跑远程测试"],
+      commitSha: null,
+      at: T3,
+    },
+  });
+
+  const sessions = buildRunSessionsV2(run, [], {}, [
+    { id: "ag-builder", status: "running", model: "gpt-6.3-astra", lastActivityAt: T4 },
+  ]);
+  assert.equal(sessions.length, 3);
+  assert.deepEqual(sessions.map((s) => [s.roleLabel, s.agentId]), [
+    ["规划", "ag-planner"],
+    ["编码", "ag-builder"],
+    ["独立复核", "ag-reviewer"],
+  ]);
+  assert.equal(sessions[1]!.status, "running");
+  assert.equal(sessions[1]!.modelLabel, "gpt-6.3-astra");
+  assert.equal(sessions[1]!.summary, "双 VM 手动部署完成");
+  assert.equal(sessions[2]!.summary, "复核通过，零 Git 变更");
+
+  const livePatched = applyLiveAgentToSessionV2(sessions[0]!, {
+    id: "ag-planner",
+    requiresAttention: true,
+    attentionReason: "permission",
+  });
+  assert.equal(livePatched.status, "waiting");
+  assert.equal(livePatched.statusLabel, "待审批");
+
+  const selId = sessionSelectionId("run-multi", "ag-builder");
+  assert.deepEqual(parseSessionSelectionId(selId), { runId: "run-multi", agentId: "ag-builder" });
+
+  const peer = makeRun("run-peer", { phase: "build", status: "running", updatedAt: T4 });
+  const queue = buildTriageQueue([peer, run]);
+  assert.deepEqual(resolveWorkbenchSelectionV2(selId, [peer, run], queue), {
+    kind: "session",
+    runId: "run-multi",
+    agentId: "ag-builder",
+  });
+  assert.deepEqual(resolveWorkbenchSelectionV2(sessionSelectionId("deleted-run", "ag-x"), [peer], buildTriageQueue([peer])), {
+    kind: "run",
+    runId: "run-peer",
+  });
 });

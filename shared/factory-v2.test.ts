@@ -59,6 +59,7 @@ const {
   FactoryV2QuestionSchema,
   FactoryV2ReviewReportSchema,
   FactoryV2RiskLevelSchema,
+  FactoryV2SessionDetailSchema,
   FactoryV2SettingsSchema,
   FactoryV2SnapshotSchema,
   FactoryV2TimelineDataSchema,
@@ -69,6 +70,7 @@ const {
   factoryV2DeployStagingRpc,
   factoryV2DiscardRunRpc,
   factoryV2GetDiffRpc,
+  factoryV2GetSessionDetailRpc,
   factoryV2PhaseIndex,
   factoryV2ProbeDockerRpc,
   factoryV2RequestChangesRpc,
@@ -597,6 +599,7 @@ test("all v2 RPC and subscription names use factory-v2. prefix and validate inpu
     factoryV2RunChecksRpc,
     factoryV2DeleteRunsRpc,
     factoryV2GetDiffRpc,
+    factoryV2GetSessionDetailRpc,
   ];
 
   const names = contracts.map((item) => item.name);
@@ -695,4 +698,41 @@ test("all v2 RPC and subscription names use factory-v2. prefix and validate inpu
 
   const diffInput = factoryV2GetDiffRpc.input.parse({ runId: "run-1" });
   assert.equal(diffInput.runId, "run-1");
+
+  const validSessionReq = factoryV2GetSessionDetailRpc.input.parse({
+    runId: "run-1",
+    agentId: "agent-builder-1",
+    limit: 50,
+  });
+  assert.equal(validSessionReq.limit, 50);
+  assert.throws(() => factoryV2GetSessionDetailRpc.input.parse({
+    runId: "",
+    agentId: "agent-1",
+  }));
+  const parsedDetail = FactoryV2SessionDetailSchema.parse({
+    runId: "run-1",
+    agentId: "agent-builder-1",
+    slot: "builder",
+    status: "running",
+    stats: {
+      totalEntries: 2,
+      toolCalls: 1,
+      shellCommands: 1,
+      fileEdits: 0,
+      assistantMessages: 1,
+      errors: 0,
+    },
+    entries: [
+      {
+        id: "e1",
+        kind: "shell",
+        title: "npm test",
+        detail: "ok",
+        status: "completed",
+        exitCode: 0,
+      },
+    ],
+  });
+  assert.equal(parsedDetail.entries.length, 1);
+  assert.equal(parsedDetail.stats.shellCommands, 1);
 });

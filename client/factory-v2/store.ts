@@ -1,6 +1,6 @@
 import { settingsRpc } from "@getpaseo/plugin";
 import type { PluginClientContext, PluginWorkspaceLayout } from "@getpaseo/plugin/client";
-import { createContext, createElement, useContext, useSyncExternalStore, type ComponentType, type ReactNode } from "react";
+import { createContext, createElement, useContext, useMemo, useSyncExternalStore, type ComponentType, type ReactNode } from "react";
 import {
   DEFAULT_FACTORY_V2_SETTINGS,
   FACTORY_V2_PANEL_ID,
@@ -12,6 +12,7 @@ import {
   factoryV2DeployStagingRpc,
   factoryV2DiscardRunRpc,
   factoryV2GetDiffRpc,
+  factoryV2GetSessionDetailRpc,
   factoryV2ProbeDockerRpc,
   factoryV2RequestChangesRpc,
   factoryV2RevisePlanRpc,
@@ -33,11 +34,13 @@ import {
   type FactoryV2DockerEnv,
   type FactoryV2DockerProbeResult,
   type FactoryV2GetDiffInput,
+  type FactoryV2GetSessionDetailInput,
   type FactoryV2Preview,
   type FactoryV2ProfileInfo,
   type FactoryV2RequestChangesInput,
   type FactoryV2RevisePlanInput,
   type FactoryV2RunChecksInput,
+  type FactoryV2SessionDetail,
   type FactoryV2Settings,
   type FactoryV2Slot,
   type FactoryV2Snapshot,
@@ -79,6 +82,7 @@ export type FactoryV2Actions = {
   runChecks(input: FactoryV2RunChecksInput): Promise<FactoryV2RunChecksResult>;
   deleteRuns(input: FactoryV2DeleteRunsInput): Promise<FactoryV2DeleteRunsResult>;
   getDiff(input: FactoryV2GetDiffInput): Promise<FactoryV2Diff>;
+  getSessionDetail(input: FactoryV2GetSessionDetailInput): Promise<FactoryV2SessionDetail>;
   probeDocker(env: FactoryV2DockerEnv): Promise<FactoryV2DockerProbeResult>;
   deployStaging(input: FactoryV2DeployStagingInput): Promise<{ run: FactoryRunV2; deployment: FactoryV2Preview }>;
   refresh(): Promise<void>;
@@ -136,6 +140,7 @@ const emptyActions: FactoryV2Actions = {
   async runChecks() { return disconnectedError(); },
   async deleteRuns() { return disconnectedError(); },
   async getDiff() { return disconnectedError(); },
+  async getSessionDetail() { return disconnectedError(); },
   async probeDocker() { return disconnectedError(); },
   async deployStaging() { return disconnectedError(); },
   async refresh() {},
@@ -730,6 +735,10 @@ export function createFactoryV2Store(
     return client.rpc(factoryV2GetDiffRpc, input);
   }
 
+  async function getSessionDetail(input: FactoryV2GetSessionDetailInput): Promise<FactoryV2SessionDetail> {
+    return client.rpc(factoryV2GetSessionDetailRpc, input);
+  }
+
   async function probeDocker(env: FactoryV2DockerEnv): Promise<FactoryV2DockerProbeResult> {
     const res = await client.rpc(factoryV2ProbeDockerRpc, { env });
     return res.result;
@@ -857,6 +866,7 @@ export function createFactoryV2Store(
     runChecks,
     deleteRuns,
     getDiff,
+    getSessionDetail,
     probeDocker,
     deployStaging,
     refresh,
@@ -872,14 +882,29 @@ export function createFactoryV2Store(
     removeRuns,
   };
 
-  return {
+  const storeApi: FactoryV2Store = {
     read: () => feed,
     subscribe,
-    dispose,
+    dispose() {
+      dispose();
+      const channels = sessionChannelsByStore.get(storeApi);
+      if (channels) {
+        for (const ch of channels.values()) {
+          if (ch.timer) {
+            clearInterval(ch.timer);
+            ch.timer = undefined;
+          }
+          ch.listeners.clear();
+          ch.pollingRefs = 0;
+        }
+        channels.clear();
+      }
+    },
     applyRun,
     removeRuns,
     actions,
   };
+  return storeApi;
 }
 
 const installations = new WeakMap<PluginClientContext, FactoryV2Store>();
@@ -978,4 +1003,142 @@ export function useFactoryV2Clock(running: boolean): number {
     clock.read,
     clock.read,
   );
+}
+
+export type FactoryV2SessionDetailState = {
+  detail: FactoryV2SessionDetail | null;
+  loading: boolean;
+  error: string | null;
+};
+
+export type FactoryV2SessionDetailHandle = FactoryV2SessionDetailState & {
+  refresh(): Promise<void>;
+};
+
+const EMPTY_SESSION_DETAIL_STATE: FactoryV2SessionDetailState = {
+  detail: null,
+  loading: false,
+  error: null,
+};
+
+type SessionDetailChannel = {
+  state: FactoryV2SessionDetailState;
+  listeners: Set<() => void>;
+  timer?: ReturnType<typeof setInterval>;
+  requestSeq: number;
+  pollingRefs: number;
+  refresh(silent?: boolean): Promise<void>;
+  subscribe(listener: () => void, poll: boolean): () => void;
+};
+
+const sessionChannelsByStore = new WeakMap<FactoryV2Store, Map<string, SessionDetailChannel>>();
+const SESSION_POLL_MS = 4_000;
+
+function getSessionChannel(
+  store: FactoryV2Store,
+  runId: string,
+  agentId: string,
+): SessionDetailChannel {
+  let map = sessionChannelsByStore.get(store);
+  if (!map) {
+    map = new Map<string, SessionDetailChannel>();
+    sessionChannelsByStore.set(store, map);
+  }
+  const key = `${runId}:${agentId}`;
+  let channel = map.get(key);
+  if (!channel) {
+    const created: SessionDetailChannel = {
+      state: EMPTY_SESSION_DETAIL_STATE,
+      listeners: new Set<() => void>(),
+      requestSeq: 0,
+      pollingRefs: 0,
+      async refresh(silent = false) {
+        const seq = ++created.requestSeq;
+        if (!silent) {
+          created.state = {
+            ...created.state,
+            loading: true,
+            error: null,
+          };
+          for (const listener of created.listeners) listener();
+        }
+        try {
+          const detail = await store.actions.getSessionDetail({
+            runId,
+            agentId,
+            limit: 80,
+          });
+          if (created.requestSeq !== seq) return;
+          created.state = {
+            detail,
+            loading: false,
+            error: detail.error ?? null,
+          };
+        } catch (error) {
+          if (created.requestSeq !== seq) return;
+          created.state = {
+            ...created.state,
+            loading: false,
+            error: toErrorMessage(error, "无法读取会话详情"),
+          };
+        }
+        for (const listener of created.listeners) listener();
+      },
+      subscribe(listener: () => void, poll: boolean) {
+        const notify = () => listener();
+        created.listeners.add(notify);
+        if (poll) {
+          created.pollingRefs += 1;
+          if (!created.timer) {
+            created.timer = setInterval(() => {
+              void created.refresh(true);
+            }, SESSION_POLL_MS);
+          }
+        }
+        if (created.listeners.size === 1) {
+          void created.refresh(Boolean(created.state.detail));
+        }
+        return () => {
+          created.listeners.delete(notify);
+          if (poll) {
+            created.pollingRefs = Math.max(0, created.pollingRefs - 1);
+            if (created.pollingRefs === 0 && created.timer) {
+              clearInterval(created.timer);
+              created.timer = undefined;
+            }
+          }
+        };
+      },
+    };
+    map.set(key, created);
+    channel = created;
+  }
+  return channel;
+}
+
+export function useFactoryV2SessionDetail(
+  runId: string,
+  agentId: string,
+  options: { enabled?: boolean; poll?: boolean } = {},
+): FactoryV2SessionDetailHandle {
+  const store = useContext(StoreContext);
+  const enabled = options.enabled ?? true;
+  const poll = options.poll ?? false;
+  const channel = useMemo(
+    () => (store && enabled ? getSessionChannel(store, runId, agentId) : null),
+    [store, enabled, runId, agentId],
+  );
+  const subscribe = useMemo(
+    () => (channel ? (listener: () => void) => channel.subscribe(listener, poll) : subscribeEmpty),
+    [channel, poll],
+  );
+  const read = useMemo(
+    () => (channel ? () => channel.state : () => EMPTY_SESSION_DETAIL_STATE),
+    [channel],
+  );
+  const state = useSyncExternalStore(subscribe, read, () => EMPTY_SESSION_DETAIL_STATE);
+  return {
+    ...state,
+    refresh: () => (channel ? channel.refresh(false) : Promise.resolve()),
+  };
 }

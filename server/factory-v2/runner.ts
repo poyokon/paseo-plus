@@ -21,11 +21,13 @@ import {
   type FactoryV2DockerEnv,
   type FactoryV2DockerProbeResult,
   type FactoryV2GetDiffInput,
+  type FactoryV2GetSessionDetailInput,
   type FactoryV2Preview,
   type FactoryV2ProfileInfo,
   type FactoryV2RequestChangesInput,
   type FactoryV2RevisePlanInput,
   type FactoryV2RunChecksInput,
+  type FactoryV2SessionDetail,
   type FactoryV2Settings,
   type FactoryV2Slot,
   type FactoryV2Snapshot,
@@ -51,6 +53,7 @@ import {
   toV2ProfileInfo,
   type PaseoApi,
 } from "./profiles";
+import { fetchRunSessionDetail } from "./session-detail";
 import {
   approvePlan as applyApprovePlan,
   attachWorktree,
@@ -1154,6 +1157,15 @@ export class FactoryV2Runner {
       cwd: current.cwd,
       baseSha: current.baseSha,
     });
+  }
+
+  async getSessionDetail(
+    input: FactoryV2GetSessionDetailInput,
+    paseo: PaseoApi,
+  ): Promise<FactoryV2SessionDetail> {
+    await this.ensureLoaded();
+    const current = this.requireRun(input.runId);
+    return fetchRunSessionDetail(current, input.agentId, paseo, input.limit ?? 80);
   }
 
   async releaseWorkspacePreviews(workspaceId: string): Promise<void> {

@@ -41,6 +41,7 @@ const {
   DEFAULT_FACTORY_V2_SETTINGS,
   FACTORY_V2_RUN_LABEL,
   FACTORY_V2_SLOT_LABEL,
+  FactoryRunV2Schema,
   FactoryV2SnapshotSchema,
 } = await import("../../shared/factory-v2");
 const { FactoryV2Runner } = await import("./runner");
@@ -2419,4 +2420,161 @@ test("headless Autopilot launched from chat skips Stage 1, auto-reworks on CI fa
   assert.match(leadMessages[0]!, /全自动交付完成/);
   assert.match(leadMessages[0]!, /https:\/\/github\.com\/org\/repo\/pull\/88/);
   assert.match(leadMessages[0]!, /factory_deploy_staging/);
+});
+
+test("getSessionDetail normalizes Paseo timeline entries, enforces run ownership, and degrades gracefully on fetch failure", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "factory-v2-session-detail-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const store = new FactoryV2Store(join(dir, "v2.json"), join(dir, "v1.json"));
+  const run = FactoryRunV2Schema.parse({
+    id: "run-sess-1",
+    revision: 4,
+    projectId: "proj-1",
+    projectName: "sample-api",
+    workspaceId: "ws-sess-1",
+    workspaceName: "ws-sess-1",
+    cwd: dir,
+    branch: "factory/sess-1",
+    baseSha: "a".repeat(40),
+    title: "双 VM 环境迁移",
+    requirement: "迁移到 preview 和 staging",
+    phase: "review",
+    status: "ready",
+    slotAgentIds: {
+      planner: "ag-plan-1",
+      builder: "ag-build-1",
+      reviewer: "ag-rev-1",
+    },
+    leadAgentId: "ag-build-1",
+    createdAt: "2026-12-17T04:00:00.000Z",
+    updatedAt: "2026-12-17T05:00:00.000Z",
+  });
+  await store.save([run]);
+
+  const runner = new FactoryV2Runner({
+    settings: async () => DEFAULT_FACTORY_V2_SETTINGS,
+    store,
+    hostChecks: createFakeHostChecks().manager,
+    prepareInvestigation: makeFakePrepareInvestigation(dir),
+    prepareWorktree: makeFakePrepareWorktree(dir),
+    now: makeClock(),
+  });
+  t.after(async () => {
+    await runner.close();
+  });
+
+  const fakePaseo = {
+    agents: {
+      ref(agentId: string) {
+        return {
+          async refresh() {
+            if (agentId === "ag-foreign") {
+              return { agent: { id: "ag-foreign", workspaceId: "ws-other", labels: {} } };
+            }
+            return { agent: { id: agentId, workspaceId: "ws-sess-1", labels: {} } };
+          },
+          timeline: {
+            async refetch() {
+              if (agentId === "ag-rev-1") {
+                throw new Error("daemon offline");
+              }
+              return {
+                agent: {
+                  id: agentId,
+                  status: "idle",
+                  provider: "codex",
+                  model: "gpt-6.3-astra",
+                  title: "编码｜双 VM 迁移",
+                  updatedAt: "2026-12-17T05:00:00.000Z",
+                  lastActivityAt: "2026-12-17T05:00:00.000Z",
+                  requiresAttention: false,
+                  attentionReason: null,
+                  lastError: null,
+                },
+                hasOlder: true,
+                error: null,
+                entries: [
+                  {
+                    seqStart: 1,
+                    timestamp: "2026-12-17T04:10:00.000Z",
+                    item: { type: "reasoning", text: "hidden internal reasoning" },
+                  },
+                  {
+                    seqStart: 2,
+                    timestamp: "2026-12-17T04:12:00.000Z",
+                    item: {
+                      type: "tool_call",
+                      callId: "c1",
+                      name: "shell",
+                      status: "completed",
+                      error: null,
+                      detail: { type: "shell", command: "docker compose ps", output: "backend Up", exitCode: 0 },
+                    },
+                  },
+                  {
+                    seqStart: 3,
+                    timestamp: "2026-12-17T04:13:00.000Z",
+                    item: {
+                      type: "tool_call",
+                      callId: "c2",
+                      name: "edit",
+                      status: "completed",
+                      error: null,
+                      detail: { type: "edit", filePath: ".env.development.local", unifiedDiff: "+DEV_INSTANCE=preview" },
+                    },
+                  },
+                  {
+                    seqStart: 4,
+                    timestamp: "2026-12-17T04:15:00.000Z",
+                    item: {
+                      type: "todo",
+                      items: [
+                        { text: "部署 preview-host", completed: true },
+                        { text: "验证健康探针", completed: false, status: "in_progress" },
+                      ],
+                    },
+                  },
+                  {
+                    seqStart: 5,
+                    timestamp: "2026-12-17T04:16:00.000Z",
+                    item: { type: "assistant_message", text: "双 VM 已完成部署并通过健康探活。" },
+                  },
+                ],
+              };
+            },
+          },
+        };
+      },
+    },
+  } as unknown as PaseoApi;
+
+  const detail = await runner.getSessionDetail(
+    { runId: "run-sess-1", agentId: "ag-build-1", limit: 40 },
+    fakePaseo,
+  );
+  assert.equal(detail.slot, "builder");
+  assert.equal(detail.model, "gpt-6.3-astra");
+  assert.equal(detail.hasOlder, true);
+  assert.equal(detail.entries.length, 4, "reasoning must be filtered out while shell/edit/todo/assistant stay");
+  assert.equal(detail.stats.shellCommands, 1);
+  assert.equal(detail.stats.fileEdits, 1);
+  assert.equal(detail.stats.assistantMessages, 1);
+  assert.equal(detail.stats.toolCalls, 2);
+  assert.equal(detail.entries[0]!.kind, "shell");
+  assert.equal(detail.entries[0]!.exitCode, 0);
+  assert.equal(detail.entries[1]!.filePath, ".env.development.local");
+
+  await assert.rejects(
+    () => runner.getSessionDetail({ runId: "run-sess-1", agentId: "ag-foreign" }, fakePaseo),
+    /不属于当前软件工厂任务/,
+  );
+
+  const degraded = await runner.getSessionDetail(
+    { runId: "run-sess-1", agentId: "ag-rev-1" },
+    fakePaseo,
+  );
+  assert.equal(degraded.slot, "reviewer");
+  assert.equal(degraded.entries.length, 0);
+  assert.equal(degraded.error, "daemon offline");
 });

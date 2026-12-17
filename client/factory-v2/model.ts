@@ -1,7 +1,9 @@
 import {
   FACTORY_V2_PHASE_LABELS,
   FACTORY_V2_RISK_LEVEL_LABELS,
+  FACTORY_V2_RUN_LABEL,
   FACTORY_V2_SLOTS,
+  FACTORY_V2_SLOT_LABELS,
   FACTORY_V2_STATUS_LABELS,
   isFactoryV2ActiveStatus,
   isFactoryV2TerminalPhase,
@@ -1583,4 +1585,556 @@ export function buildKanbanColumnsV2(
     legacy: inbox.legacy,
     totalCount: inbox.counts.matched,
   };
+}
+
+export type RunProgressStageKeyV2 = "plan" | "build" | "review" | "deliver";
+export type RunProgressStageStatusV2 = "done" | "active" | "waiting" | "error" | "pending" | "canceled";
+
+export type RunProgressStageV2 = {
+  key: RunProgressStageKeyV2;
+  index: 1 | 2 | 3 | 4;
+  label: string;
+  status: RunProgressStageStatusV2;
+  tone: FactoryV2Tone;
+  detailLabel: string;
+  slot: FactoryV2Slot | null;
+  agentId: string | null;
+};
+
+export type RunProgressV2 = {
+  percent: number;
+  completedStages: number;
+  totalStages: 4;
+  label: string;
+  tone: FactoryV2Tone;
+  stages: [RunProgressStageV2, RunProgressStageV2, RunProgressStageV2, RunProgressStageV2];
+};
+
+function stageToneForStatus(status: RunProgressStageStatusV2): FactoryV2Tone {
+  if (status === "done") return "success";
+  if (status === "active") return "info";
+  if (status === "waiting") return "warning";
+  if (status === "error") return "danger";
+  return "muted";
+}
+
+export function buildRunProgressV2(run: FactoryRunV2): RunProgressV2 {
+  const planAgentId = run.slotAgentIds?.planner ?? (run.activeSlot === "planner" ? run.activeAgentId : null);
+  const buildAgentId = run.slotAgentIds?.builder ?? (run.activeSlot === "builder" ? run.activeAgentId : null);
+  const reviewAgentId = run.slotAgentIds?.reviewer ?? (run.activeSlot === "reviewer" ? run.activeAgentId : null);
+
+  let planStatus: RunProgressStageStatusV2 = "pending";
+  let planDetail = "待开始";
+  let buildStatus: RunProgressStageStatusV2 = "pending";
+  let buildDetail = "待开始";
+  let reviewStatus: RunProgressStageStatusV2 = "pending";
+  let reviewDetail = "待开始";
+  let deliverStatus: RunProgressStageStatusV2 = "pending";
+  let deliverDetail = "待验收";
+
+  const hasPlan = Boolean(run.plan);
+  const hasBuild = Boolean(run.build);
+  const hasReview = Boolean(run.review);
+  const hasBlockers = (run.review?.blockers.length ?? 0) > 0;
+  const reworkSuffix = run.reworkRound > 0 ? ` · 返工 ${run.reworkRound}/${run.maxRework}` : "";
+
+  if (run.phase === "done") {
+    planStatus = "done";
+    planDetail = "已完成";
+    buildStatus = "done";
+    buildDetail = run.reworkRound > 0 ? `已完成${reworkSuffix}` : "已完成";
+    reviewStatus = "done";
+    reviewDetail = hasReview ? "已通过" : "已跳过";
+    deliverStatus = "done";
+    deliverDetail = run.delivery?.merged ? "已自动合并" : "已交付";
+  } else if (run.phase === "canceled") {
+    planStatus = hasPlan ? "done" : "canceled";
+    planDetail = hasPlan ? "已完成" : "已放弃";
+    buildStatus = hasBuild ? "done" : hasPlan ? "canceled" : "pending";
+    buildDetail = hasBuild ? "已完成" : hasPlan ? "已放弃" : "未开始";
+    reviewStatus = hasReview ? "done" : "pending";
+    reviewDetail = hasReview ? "已复核" : "未开始";
+    deliverStatus = "canceled";
+    deliverDetail = "已丢弃";
+  } else if (run.phase === "prepare") {
+    if (run.status === "needs_input") {
+      planStatus = "waiting";
+      planDetail = (run.plan?.questions.length ?? 0) > 0 ? `待回复 ${run.plan?.questions.length} 题` : "待启动";
+    } else if (run.status === "failed") {
+      planStatus = "error";
+      planDetail = "出错";
+    } else if (run.status === "interrupted") {
+      planStatus = "waiting";
+      planDetail = "已暂停";
+    } else {
+      planStatus = "active";
+      planDetail = "调研中";
+    }
+  } else if (run.phase === "build") {
+    planStatus = "done";
+    planDetail = "已完成";
+    const inReviewSlot = run.activeSlot === "reviewer";
+    if (inReviewSlot) {
+      buildStatus = "done";
+      buildDetail = run.reworkRound > 0 ? `已提交${reworkSuffix}` : "已提交";
+      if (run.status === "failed") {
+        reviewStatus = "error";
+        reviewDetail = "出错";
+      } else if (run.status === "interrupted") {
+        reviewStatus = "waiting";
+        reviewDetail = "已暂停";
+      } else {
+        reviewStatus = "active";
+        reviewDetail = "复核中";
+      }
+    } else {
+      if (run.status === "failed") {
+        buildStatus = "error";
+        buildDetail = "出错";
+      } else if (run.status === "interrupted") {
+        buildStatus = "waiting";
+        buildDetail = "已暂停";
+      } else {
+        buildStatus = "active";
+        buildDetail = run.reworkRound > 0 ? `返工 #${run.reworkRound}` : "编码中";
+      }
+      if (run.reworkRound > 0) {
+        reviewStatus = "waiting";
+        reviewDetail = "待复验";
+      }
+    }
+  } else if (run.phase === "review") {
+    planStatus = "done";
+    planDetail = "已完成";
+    buildStatus = "done";
+    buildDetail = run.reworkRound > 0 ? `已完成${reworkSuffix}` : "已完成";
+    if (hasBlockers) {
+      reviewStatus = "error";
+      reviewDetail = `${run.review?.blockers.length ?? 0} 项阻塞`;
+    } else {
+      reviewStatus = "done";
+      reviewDetail = "已通过";
+    }
+    if (run.status === "failed") {
+      deliverStatus = "error";
+      deliverDetail = "交付失败";
+    } else if (run.status === "running") {
+      deliverStatus = "active";
+      deliverDetail = "自动交付中";
+    } else {
+      deliverStatus = "waiting";
+      deliverDetail = hasBlockers ? "需处理阻塞" : "待验收";
+    }
+  }
+
+  const stages: [RunProgressStageV2, RunProgressStageV2, RunProgressStageV2, RunProgressStageV2] = [
+    {
+      key: "plan",
+      index: 1,
+      label: "规划",
+      status: planStatus,
+      tone: stageToneForStatus(planStatus),
+      detailLabel: planDetail,
+      slot: "planner",
+      agentId: planAgentId ?? null,
+    },
+    {
+      key: "build",
+      index: 2,
+      label: "编码",
+      status: buildStatus,
+      tone: stageToneForStatus(buildStatus),
+      detailLabel: buildDetail,
+      slot: "builder",
+      agentId: buildAgentId ?? null,
+    },
+    {
+      key: "review",
+      index: 3,
+      label: "复核",
+      status: reviewStatus,
+      tone: stageToneForStatus(reviewStatus),
+      detailLabel: reviewDetail,
+      slot: "reviewer",
+      agentId: reviewAgentId ?? null,
+    },
+    {
+      key: "deliver",
+      index: 4,
+      label: "交付",
+      status: deliverStatus,
+      tone: stageToneForStatus(deliverStatus),
+      detailLabel: deliverDetail,
+      slot: null,
+      agentId: null,
+    },
+  ];
+
+  const completedStages = stages.filter((stage) => stage.status === "done").length;
+
+  let percent = 0;
+  if (run.phase === "done") {
+    percent = 100;
+  } else if (run.phase === "canceled") {
+    percent = Math.min(85, completedStages * 25);
+  } else if (run.phase === "prepare") {
+    percent = run.status === "needs_input" ? 25 : 12;
+  } else if (run.phase === "build") {
+    if (run.activeSlot === "reviewer") {
+      percent = 75;
+    } else {
+      percent = run.reworkRound > 0 ? 58 : 48;
+    }
+  } else if (run.phase === "review") {
+    percent = run.status === "running" ? 95 : 88;
+  }
+
+  let tone: FactoryV2Tone = "info";
+  let statusSummary = "执行中";
+  if (run.phase === "done") {
+    tone = "success";
+    statusSummary = run.delivery?.merged ? "已自动合并" : "已完成";
+  } else if (run.phase === "canceled") {
+    tone = "muted";
+    statusSummary = "已丢弃";
+  } else if (run.status === "failed") {
+    tone = "danger";
+    statusSummary = "执行出错";
+  } else if (run.status === "interrupted") {
+    tone = "warning";
+    statusSummary = "已暂停";
+  } else if (run.phase === "prepare" && run.status === "needs_input") {
+    tone = "warning";
+    statusSummary = planDetail;
+  } else if (run.phase === "review" && run.status === "ready") {
+    tone = hasBlockers ? "danger" : "success";
+    statusSummary = hasBlockers ? `${run.review?.blockers.length ?? 0} 项阻塞` : "待验收";
+  } else if (run.activeSlot === "planner") {
+    tone = "info";
+    statusSummary = "规划调研中";
+  } else if (run.activeSlot === "reviewer") {
+    tone = "info";
+    statusSummary = "独立复核中";
+  } else {
+    tone = "info";
+    statusSummary = run.reworkRound > 0 ? `返工中 (${run.reworkRound}/${run.maxRework})` : "编码中";
+  }
+
+  return {
+    percent,
+    completedStages,
+    totalStages: 4,
+    label: `${completedStages}/4 · ${statusSummary}`,
+    tone,
+    stages,
+  };
+}
+
+export type LiveAgentHintV2 = {
+  id: string;
+  workspaceId?: string | null;
+  status?: "initializing" | "idle" | "running" | "error" | "closed" | string | null;
+  title?: string | null;
+  provider?: string | null;
+  model?: string | null;
+  updatedAt?: string | null;
+  lastActivityAt?: string | null;
+  requiresAttention?: boolean;
+  attentionReason?: string | null;
+  labels?: Readonly<Record<string, string>>;
+};
+
+export type RunSessionItemV2 = {
+  agentId: string;
+  slot: FactoryV2Slot | null;
+  roleLabel: string;
+  title: string;
+  status: "running" | "waiting" | "done" | "error" | "idle";
+  statusLabel: string;
+  tone: FactoryV2Tone;
+  isActive: boolean;
+  modelLabel: string | null;
+  summary: string | null;
+  updatedAt: string | null;
+  eventCount: number;
+};
+
+function latestSlotEvent(run: FactoryRunV2, slot: FactoryV2Slot): { detail: string; at: string } | null {
+  for (let index = run.events.length - 1; index >= 0; index -= 1) {
+    const ev = run.events[index];
+    if (ev && ev.slot === slot) {
+      return { detail: ev.detail, at: ev.at };
+    }
+  }
+  return null;
+}
+
+function resolveProfileModelLabel(
+  slot: FactoryV2Slot | null,
+  profiles: readonly FactoryV2ProfileInfo[],
+  slotBindings: Partial<Record<FactoryV2Slot, string | null>>,
+): string | null {
+  if (!slot) return null;
+  const profileId = slotBindings[slot];
+  if (!profileId) return null;
+  const profile = profiles.find((item) => item.id === profileId);
+  if (!profile) return null;
+  return profile.model || profile.name || null;
+}
+
+export function buildRunSessionsV2(
+  run: FactoryRunV2,
+  profiles: readonly FactoryV2ProfileInfo[] = [],
+  slotBindings: Partial<Record<FactoryV2Slot, string | null>> = {},
+  liveAgents: readonly LiveAgentHintV2[] = [],
+): RunSessionItemV2[] {
+  const liveById = new Map<string, LiveAgentHintV2>();
+  for (const agent of liveAgents) {
+    if (agent?.id) liveById.set(agent.id, agent);
+  }
+
+  const seen = new Set<string>();
+  const orderedEntries: Array<{ agentId: string; slot: FactoryV2Slot | null; fallbackRole: string }> = [];
+
+  for (const slot of FACTORY_V2_SLOTS) {
+    const slotId =
+      run.slotAgentIds?.[slot]?.trim() ||
+      (run.activeSlot === slot ? run.activeAgentId?.trim() : "") ||
+      "";
+    if (slotId && !seen.has(slotId)) {
+      seen.add(slotId);
+      orderedEntries.push({
+        agentId: slotId,
+        slot,
+        fallbackRole: FACTORY_V2_SLOT_LABELS[slot],
+      });
+    }
+  }
+
+  const leadId = run.leadAgentId?.trim() || "";
+  if (leadId && !seen.has(leadId)) {
+    seen.add(leadId);
+    orderedEntries.push({
+      agentId: leadId,
+      slot: null,
+      fallbackRole: "主会话",
+    });
+  }
+
+  const activeId = run.activeAgentId?.trim() || "";
+  if (activeId && !seen.has(activeId)) {
+    seen.add(activeId);
+    orderedEntries.push({
+      agentId: activeId,
+      slot: run.activeSlot ?? null,
+      fallbackRole: run.activeSlot ? FACTORY_V2_SLOT_LABELS[run.activeSlot] : "活跃会话",
+    });
+  }
+
+  for (const agent of liveAgents) {
+    if (!agent?.id || seen.has(agent.id)) continue;
+    const matchesRunLabel = agent.labels?.[FACTORY_V2_RUN_LABEL] === run.id;
+    const matchesIsolatedWorkspace = Boolean(run.worktreeIsolated && agent.workspaceId === run.workspaceId);
+    if (!matchesRunLabel && !matchesIsolatedWorkspace) continue;
+    seen.add(agent.id);
+    orderedEntries.push({
+      agentId: agent.id,
+      slot: null,
+      fallbackRole: "关联会话",
+    });
+  }
+
+  return orderedEntries.map(({ agentId, slot, fallbackRole }) => {
+    const live = liveById.get(agentId) ?? null;
+    const isRunActive = run.activeAgentId === agentId && run.status === "running";
+    const liveRunning = live?.status === "running" || live?.status === "initializing";
+    const liveError = live?.status === "error" || live?.attentionReason === "error";
+    const liveNeedsPermission = Boolean(live?.requiresAttention && live?.attentionReason === "permission");
+
+    let status: RunSessionItemV2["status"] = "idle";
+    let statusLabel = "已结束";
+    let tone: FactoryV2Tone = "muted";
+
+    if (liveNeedsPermission) {
+      status = "waiting";
+      statusLabel = "待审批";
+      tone = "warning";
+    } else if (isRunActive || liveRunning) {
+      status = "running";
+      statusLabel = "运行中";
+      tone = "info";
+    } else if (liveError || (run.status === "failed" && run.activeAgentId === agentId)) {
+      status = "error";
+      statusLabel = "出错";
+      tone = "danger";
+    } else if (slot === "planner") {
+      if (run.phase === "prepare" && run.status === "needs_input") {
+        status = "waiting";
+        statusLabel = "待确认";
+        tone = "warning";
+      } else if (run.plan) {
+        status = "done";
+        statusLabel = "已完成";
+        tone = "success";
+      } else if (run.status === "interrupted" && run.phase === "prepare") {
+        status = "waiting";
+        statusLabel = "已暂停";
+        tone = "warning";
+      }
+    } else if (slot === "builder") {
+      if (run.build) {
+        status = "done";
+        statusLabel = run.reworkRound > 0 ? `已提交 #${run.reworkRound}` : "已提交";
+        tone = "success";
+      } else if (run.status === "interrupted" && run.phase === "build") {
+        status = "waiting";
+        statusLabel = "已暂停";
+        tone = "warning";
+      }
+    } else if (slot === "reviewer") {
+      if (run.review) {
+        if (run.review.verdict === "rework" || run.review.blockers.length > 0) {
+          status = "error";
+          statusLabel = `${run.review.blockers.length || 1} 项阻塞`;
+          tone = "danger";
+        } else {
+          status = "done";
+          statusLabel = "已通过";
+          tone = "success";
+        }
+      } else if (run.status === "interrupted" && run.phase === "build") {
+        status = "waiting";
+        statusLabel = "已暂停";
+        tone = "warning";
+      }
+    } else if (live?.status === "closed") {
+      status = "done";
+      statusLabel = "已完成";
+      tone = "success";
+    }
+
+    const slotEvent = slot ? latestSlotEvent(run, slot) : null;
+    let summary: string | null = null;
+    if (slot === "planner") {
+      summary = run.plan?.summary?.trim() || slotEvent?.detail || null;
+    } else if (slot === "builder") {
+      summary = run.build?.summary?.trim() || slotEvent?.detail || null;
+    } else if (slot === "reviewer") {
+      summary = run.review?.summary?.trim() || slotEvent?.detail || null;
+    } else {
+      summary = live?.title?.trim() || null;
+    }
+
+    const modelLabel =
+      live?.model?.trim() ||
+      resolveProfileModelLabel(slot, profiles, slotBindings) ||
+      live?.provider?.trim() ||
+      null;
+
+    const updatedAt =
+      live?.lastActivityAt ||
+      live?.updatedAt ||
+      (slot === "builder" ? run.build?.at ?? null : null) ||
+      (slot === "reviewer" ? run.review?.at ?? null : null) ||
+      slotEvent?.at ||
+      run.updatedAt;
+
+    const eventCount = slot ? run.events.filter((ev) => ev.slot === slot).length : 0;
+
+    return {
+      agentId,
+      slot,
+      roleLabel: fallbackRole,
+      title: live?.title?.trim() || `${fallbackRole}会话`,
+      status,
+      statusLabel,
+      tone,
+      isActive: status === "running",
+      modelLabel,
+      summary,
+      updatedAt,
+      eventCount,
+    };
+  });
+}
+
+export function applyLiveAgentToSessionV2(
+  session: RunSessionItemV2,
+  live: LiveAgentHintV2 | null | undefined,
+): RunSessionItemV2 {
+  if (!live) return session;
+  const liveRunning = live.status === "running" || live.status === "initializing";
+  const liveError = live.status === "error" || live.attentionReason === "error";
+  const liveNeedsPermission = Boolean(live.requiresAttention && live.attentionReason === "permission");
+
+  let status = session.status;
+  let statusLabel = session.statusLabel;
+  let tone = session.tone;
+
+  if (liveNeedsPermission) {
+    status = "waiting";
+    statusLabel = "待审批";
+    tone = "warning";
+  } else if (liveRunning) {
+    status = "running";
+    statusLabel = "运行中";
+    tone = "info";
+  } else if (liveError) {
+    status = "error";
+    statusLabel = "出错";
+    tone = "danger";
+  }
+
+  return {
+    ...session,
+    title: live.title?.trim() || session.title,
+    status,
+    statusLabel,
+    tone,
+    isActive: status === "running",
+    modelLabel: live.model?.trim() || session.modelLabel || live.provider?.trim() || null,
+    updatedAt: live.lastActivityAt || live.updatedAt || session.updatedAt,
+  };
+}
+
+const SESSION_SELECTION_PREFIX = "session:";
+
+export function sessionSelectionId(runId: string, agentId: string): string {
+  return `${SESSION_SELECTION_PREFIX}${encodeURIComponent(runId)}:${encodeURIComponent(agentId)}`;
+}
+
+export function parseSessionSelectionId(
+  selectionId: string | null | undefined,
+): { runId: string; agentId: string } | null {
+  if (!selectionId || !selectionId.startsWith(SESSION_SELECTION_PREFIX)) return null;
+  const rest = selectionId.slice(SESSION_SELECTION_PREFIX.length);
+  const sepIndex = rest.indexOf(":");
+  if (sepIndex <= 0 || sepIndex >= rest.length - 1) return null;
+  try {
+    const runId = decodeURIComponent(rest.slice(0, sepIndex));
+    const agentId = decodeURIComponent(rest.slice(sepIndex + 1));
+    if (!runId || !agentId) return null;
+    return { runId, agentId };
+  } catch {
+    return null;
+  }
+}
+
+export function resolveWorkbenchSelectionV2(
+  selectedId: string | null,
+  runs: readonly FactoryRunV2[],
+  queue: SelectionQueueSource,
+): { kind: "run"; runId: string } | { kind: "session"; runId: string; agentId: string } | { kind: "legacy"; legacyId: string } | null {
+  const parsedSession = parseSessionSelectionId(selectedId);
+  if (parsedSession) {
+    const matchingRun = runs.find((run) => run.id === parsedSession.runId);
+    if (matchingRun) {
+      return { kind: "session", runId: matchingRun.id, agentId: parsedSession.agentId };
+    }
+  }
+  const resolved = resolveSelectedRunId(selectedId, runs, queue);
+  if (!resolved) return null;
+  const legacy = parseLegacySelectionId(resolved);
+  if (legacy) return { kind: "legacy", legacyId: legacy };
+  return { kind: "run", runId: resolved };
 }

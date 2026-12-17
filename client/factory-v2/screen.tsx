@@ -19,17 +19,25 @@ import { FactoryV2ArtifactBench } from "./artifact-bench";
 import {
   buildArtifactStatsV2,
   buildKanbanColumnsV2,
+  buildRunProgressV2,
+  buildRunSessionsV2,
   formatCompactTimeV2,
   legacySelectionId,
-  parseLegacySelectionId,
   primaryConversationAgentId,
-  resolveSelectedRunId,
+  resolveWorkbenchSelectionV2,
   runTitleV2,
   safeUrlV2,
+  sessionSelectionId,
   summarizeSidebarIndicatorsV2,
   type KanbanColumnKeyV2,
   type KanbanColumnV2,
+  type RunSessionItemV2,
 } from "./model";
+import {
+  CompactProgressBar,
+  FactoryV2SessionDetailView,
+  useLiveSessionV2,
+} from "./session-detail";
 import { FactoryV2SettingsScreen } from "./settings";
 import { FactoryV2StartModal } from "./start-modal";
 import { openFactoryV2Panel, useFactoryV2Feed } from "./store";
@@ -195,137 +203,268 @@ function MonoNewButton({
   );
 }
 
+function LiveTreeSessionRow({
+  theme,
+  session: baseSession,
+  selected,
+  onSelect,
+}: {
+  theme: PluginTheme;
+  session: RunSessionItemV2;
+  selected: boolean;
+  onSelect(): void;
+}) {
+  const t = createUiTokens(theme);
+  const sessionItem = useLiveSessionV2(baseSession);
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityState={{ selected }}
+      accessibilityLabel={`${sessionItem.roleLabel}会话 ${sessionItem.statusLabel}`}
+      onPress={onSelect}
+      style={({ pressed }) => ({
+        flexDirection: "row",
+        alignItems: "center",
+        justifyContent: "space-between",
+        gap: space.xs,
+        paddingLeft: 28,
+        paddingRight: 14,
+        paddingVertical: 6,
+        borderLeftWidth: selected ? 2 : 0,
+        borderLeftColor: selected ? t.accent : "transparent",
+        backgroundColor: selected ? t.surface2 : pressed ? t.surface2 : "transparent",
+      })}
+    >
+      <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flex: 1, minWidth: 0 }}>
+        <StatusDot theme={theme} tone={sessionItem.tone} size={6} />
+        <Text
+          numberOfLines={1}
+          style={{
+            color: selected ? t.foreground : t.muted,
+            fontSize: 12,
+            fontWeight: selected ? "600" : "500",
+          }}
+        >
+          {sessionItem.roleLabel}
+        </Text>
+        <Text numberOfLines={1} style={{ color: t.muted, fontSize: 11, flexShrink: 1 }}>
+          · {sessionItem.statusLabel}
+        </Text>
+      </View>
+      {sessionItem.updatedAt ? (
+        <Text style={{ color: t.muted, fontSize: 10, fontVariant: ["tabular-nums"], flexShrink: 0 }}>
+          {formatCompactTimeV2(sessionItem.updatedAt)}
+        </Text>
+      ) : null}
+    </Pressable>
+  );
+}
+
 function KanbanTaskCard({
   theme,
   run,
   selected,
+  selectedSessionAgentId = null,
+  sessions = [],
+  showSessionTree = false,
+  expanded = false,
   first = false,
   onSelect,
+  onSelectSession,
+  onToggleExpand,
   onOpenChat,
 }: {
   theme: PluginTheme;
   run: FactoryRunV2;
   selected: boolean;
+  selectedSessionAgentId?: string | null;
+  sessions?: readonly RunSessionItemV2[];
+  showSessionTree?: boolean;
+  expanded?: boolean;
   first?: boolean;
   onSelect(): void;
+  onSelectSession?: (agentId: string) => void;
+  onToggleExpand?: () => void;
   onOpenChat?: () => void;
 }) {
   const t = createUiTokens(theme);
   const workspaceLayout = useWorkspaceLayout(run.workspaceId);
   const stats = buildArtifactStatsV2(run);
+  const progress = buildRunProgressV2(run);
   const projectLabel = run.projectName.trim().split("/").at(-1) || run.projectName.trim() || "项目";
   const timeLabel = formatCompactTimeV2(run.updatedAt);
   const metaLabel = [stats.teamPulse.roleLabel, projectLabel, timeLabel].filter(Boolean).join(" · ");
+  const hasTreeChildren = showSessionTree && sessions.length > 0;
+  const runHeaderSelected = selected && !selectedSessionAgentId;
 
   return (
-    <Pressable
-      accessibilityRole="button"
-      accessibilityState={{ selected }}
-      onPress={onSelect}
-      style={({ pressed }) => ({
-        backgroundColor: selected ? t.surface2 : pressed ? t.surface2 : "transparent",
+    <View
+      style={{
         borderTopWidth: first ? 0 : stroke.thin,
         borderTopColor: t.border,
-        borderLeftWidth: selected ? 2 : 0,
-        borderLeftColor: selected ? alphaHex(t.foreground, 0.72) : "transparent",
-        paddingHorizontal: 14,
-        paddingVertical: 11,
-        gap: 6,
-      })}
+      }}
     >
-      <View style={{ flexDirection: "row", alignItems: "flex-start", gap: space.sm }}>
-        <View style={{ paddingTop: 6 }}>
-          <StatusDot theme={theme} tone={stats.teamPulse.dotTone} size={7} />
-        </View>
-        <Text
-          numberOfLines={2}
-          style={{
-            color: t.foreground,
-            fontSize: 13,
-            lineHeight: 19,
-            fontWeight: selected ? "700" : "600",
-            flex: 1,
-          }}
-        >
-          {runTitleV2(run)}
-        </Text>
-      </View>
-
-      <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: space.xs, paddingLeft: 15 }}>
-        <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6, flex: 1, minWidth: 0 }}>
-          <Text numberOfLines={1} style={{ color: t.muted, fontSize: 11, flexShrink: 1, fontVariant: ["tabular-nums"] }}>
-            {metaLabel}
+      <Pressable
+        accessibilityRole="button"
+        accessibilityState={{ selected: runHeaderSelected }}
+        onPress={onSelect}
+        style={({ pressed }) => ({
+          backgroundColor: runHeaderSelected ? t.surface2 : pressed ? t.surface2 : "transparent",
+          borderLeftWidth: runHeaderSelected ? 2 : 0,
+          borderLeftColor: runHeaderSelected ? alphaHex(t.foreground, 0.72) : "transparent",
+          paddingHorizontal: 14,
+          paddingVertical: 11,
+          gap: 6,
+        })}
+      >
+        <View style={{ flexDirection: "row", alignItems: "flex-start", gap: space.sm }}>
+          <View style={{ paddingTop: 6 }}>
+            <StatusDot theme={theme} tone={stats.teamPulse.dotTone} size={7} />
+          </View>
+          <Text
+            numberOfLines={2}
+            style={{
+              color: t.foreground,
+              fontSize: 13,
+              lineHeight: 19,
+              fontWeight: selected ? "700" : "600",
+              flex: 1,
+            }}
+          >
+            {runTitleV2(run)}
           </Text>
-          {run.executionKind === "git-code" && stats.fileCount > 0 ? (
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
-              <Text style={{ color: t.muted, fontSize: 11, fontVariant: ["tabular-nums"] }}>
-                {stats.fileCount}f
-              </Text>
-              {stats.insertions > 0 ? (
-                <Text style={{ color: t.success, fontSize: 11, fontWeight: "600", fontVariant: ["tabular-nums"] }}>
-                  +{stats.insertions}
-                </Text>
-              ) : null}
-              {stats.deletions > 0 ? (
-                <Text style={{ color: t.danger, fontSize: 11, fontWeight: "600", fontVariant: ["tabular-nums"] }}>
-                  -{stats.deletions}
-                </Text>
-              ) : null}
-            </View>
-          ) : null}
-          {stats.totalChecks > 0 ? (
-            <Text
+          {hasTreeChildren && onToggleExpand ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={expanded ? "收起会话列表" : "展开会话列表"}
+              onPress={(event) => {
+                event.stopPropagation?.();
+                onToggleExpand();
+              }}
               style={{
-                color: stats.checkBadgeTone === "success" ? t.success : stats.checkBadgeTone === "danger" ? t.danger : t.muted,
-                fontSize: 11,
-                fontWeight: "600",
-                fontVariant: ["tabular-nums"],
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 2,
+                paddingHorizontal: 4,
+                paddingVertical: 2,
               }}
             >
-              {stats.checkBadgeLabel}
-            </Text>
-          ) : null}
-          {stats.previewUrl ? (
-            <Text style={{ color: t.foreground, fontSize: 11, fontWeight: "600" }}>● 预览</Text>
-          ) : null}
-          {run.prNumber || run.delivery?.prNumber ? (
-            <Text style={{ color: run.delivery?.merged ? t.success : t.foreground, fontSize: 11, fontWeight: "600", fontVariant: ["tabular-nums"] }}>
-              PR #{run.delivery?.prNumber ?? run.prNumber}
-            </Text>
-          ) : run.autopilot && run.phase !== "done" && run.phase !== "canceled" ? (
-            <Text style={{ color: t.muted, fontSize: 11, fontWeight: "500" }}>全自动</Text>
+              <Text style={{ color: t.muted, fontSize: 11, fontVariant: ["tabular-nums"] }}>
+                {sessions.length}
+              </Text>
+              <Icon name={expanded ? "ChevronDown" : "ChevronRight"} size={12} color={t.muted} />
+            </Pressable>
           ) : null}
         </View>
-        {onOpenChat ? (
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="进入对话处理"
-            onPress={(event) => {
-              event.stopPropagation?.();
-              try {
-                openFactoryV2Panel(workspaceLayout, run.id);
-              } catch {
-              }
-              onOpenChat();
-            }}
-            style={({ pressed }) => ({
-              flexDirection: "row",
-              alignItems: "center",
-              gap: 4,
-              paddingHorizontal: 7,
-              paddingVertical: 3,
-              borderRadius: radius.small,
-              borderWidth: stroke.thin,
-              borderColor: t.border,
-              backgroundColor: pressed ? t.surface2 : t.surface0,
-            })}
-          >
-            <Icon name="MessageSquare" size={11} color={t.foreground} />
-            <Text style={{ color: t.foreground, fontSize: 11, fontWeight: "500" }}>对话</Text>
-          </Pressable>
-        ) : null}
-      </View>
-    </Pressable>
+
+        <View style={{ paddingLeft: 15, gap: 4 }}>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+            <View style={{ flex: 1 }}>
+              <CompactProgressBar theme={theme} percent={progress.percent} tone={progress.tone} height={3} />
+            </View>
+            <Text style={{ color: t.muted, fontSize: 10, fontVariant: ["tabular-nums"] }}>
+              {progress.percent}%
+            </Text>
+          </View>
+        </View>
+
+        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: space.xs, paddingLeft: 15 }}>
+          <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6, flex: 1, minWidth: 0 }}>
+            <Text numberOfLines={1} style={{ color: t.muted, fontSize: 11, flexShrink: 1, fontVariant: ["tabular-nums"] }}>
+              {metaLabel}
+            </Text>
+            {run.executionKind === "git-code" && stats.fileCount > 0 ? (
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+                <Text style={{ color: t.muted, fontSize: 11, fontVariant: ["tabular-nums"] }}>
+                  {stats.fileCount}f
+                </Text>
+                {stats.insertions > 0 ? (
+                  <Text style={{ color: t.success, fontSize: 11, fontWeight: "600", fontVariant: ["tabular-nums"] }}>
+                    +{stats.insertions}
+                  </Text>
+                ) : null}
+                {stats.deletions > 0 ? (
+                  <Text style={{ color: t.danger, fontSize: 11, fontWeight: "600", fontVariant: ["tabular-nums"] }}>
+                    -{stats.deletions}
+                  </Text>
+                ) : null}
+              </View>
+            ) : null}
+            {stats.totalChecks > 0 ? (
+              <Text
+                style={{
+                  color: stats.checkBadgeTone === "success" ? t.success : stats.checkBadgeTone === "danger" ? t.danger : t.muted,
+                  fontSize: 11,
+                  fontWeight: "600",
+                  fontVariant: ["tabular-nums"],
+                }}
+              >
+                {stats.checkBadgeLabel}
+              </Text>
+            ) : null}
+            {stats.previewUrl ? (
+              <Text style={{ color: t.foreground, fontSize: 11, fontWeight: "600" }}>● 预览</Text>
+            ) : null}
+            {run.prNumber || run.delivery?.prNumber ? (
+              <Text style={{ color: run.delivery?.merged ? t.success : t.foreground, fontSize: 11, fontWeight: "600", fontVariant: ["tabular-nums"] }}>
+                PR #{run.delivery?.prNumber ?? run.prNumber}
+              </Text>
+            ) : run.autopilot && run.phase !== "done" && run.phase !== "canceled" ? (
+              <Text style={{ color: t.muted, fontSize: 11, fontWeight: "500" }}>全自动</Text>
+            ) : null}
+          </View>
+          {onOpenChat ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="进入对话处理"
+              onPress={(event) => {
+                event.stopPropagation?.();
+                try {
+                  openFactoryV2Panel(workspaceLayout, run.id);
+                } catch {
+                }
+                onOpenChat();
+              }}
+              style={({ pressed }) => ({
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 4,
+                paddingHorizontal: 7,
+                paddingVertical: 3,
+                borderRadius: radius.small,
+                borderWidth: stroke.thin,
+                borderColor: t.border,
+                backgroundColor: pressed ? t.surface2 : t.surface0,
+              })}
+            >
+              <Icon name="MessageSquare" size={11} color={t.foreground} />
+              <Text style={{ color: t.foreground, fontSize: 11, fontWeight: "500" }}>对话</Text>
+            </Pressable>
+          ) : null}
+        </View>
+      </Pressable>
+
+      {hasTreeChildren && expanded && onSelectSession ? (
+        <View
+          style={{
+            borderTopWidth: stroke.thin,
+            borderTopColor: alphaHex(t.border, 0.7),
+            backgroundColor: alphaHex(t.surface0, 0.55),
+            paddingVertical: 4,
+          }}
+        >
+          {sessions.map((sessionItem) => (
+            <LiveTreeSessionRow
+              key={sessionItem.agentId}
+              theme={theme}
+              session={sessionItem}
+              selected={selected && selectedSessionAgentId === sessionItem.agentId}
+              onSelect={() => onSelectSession(sessionItem.agentId)}
+            />
+          ))}
+        </View>
+      ) : null}
+    </View>
   );
 }
 
@@ -427,11 +566,19 @@ function LegacyDetailPane({
 function SelectedRunBenchPane({
   props,
   run,
+  sessions,
+  selectedAgentId,
   readOnly,
+  onSelectOverview,
+  onSelectSession,
 }: {
   props: PluginScreenProps;
   run: FactoryRunV2;
+  sessions: readonly RunSessionItemV2[];
+  selectedAgentId: string | null;
   readOnly: boolean;
+  onSelectOverview(): void;
+  onSelectSession(agentId: string): void;
 }) {
   const { theme, layout, host, navigation } = props;
   const toast = useToast();
@@ -456,6 +603,23 @@ function SelectedRunBenchPane({
     }
   }
 
+  const activeSession = selectedAgentId
+    ? sessions.find((item) => item.agentId === selectedAgentId) ?? {
+        agentId: selectedAgentId,
+        slot: null,
+        roleLabel: "会话",
+        title: "任务会话",
+        status: "idle" as const,
+        statusLabel: "已结束",
+        tone: "muted" as const,
+        isActive: false,
+        modelLabel: null,
+        summary: null,
+        updatedAt: run.updatedAt,
+        eventCount: 0,
+      }
+    : null;
+
   return (
     <ScrollView
       style={{ flex: 1 }}
@@ -466,14 +630,30 @@ function SelectedRunBenchPane({
         alignSelf: "center",
       }}
     >
-      <FactoryV2ArtifactBench
-        key={run.id}
-        theme={theme}
-        run={run}
-        readOnly={readOnly}
-        showTitle
-        onOpenAgent={openAgent}
-      />
+      {activeSession ? (
+        <FactoryV2SessionDetailView
+          key={`${run.id}:${activeSession.agentId}`}
+          theme={theme}
+          run={run}
+          session={activeSession}
+          allSessions={sessions}
+          readOnly={readOnly}
+          onBackToRun={onSelectOverview}
+          onSelectSession={onSelectSession}
+          onOpenAgent={openAgent}
+        />
+      ) : (
+        <FactoryV2ArtifactBench
+          key={run.id}
+          theme={theme}
+          run={run}
+          readOnly={readOnly}
+          showTitle
+          sessions={sessions}
+          onSelectSession={onSelectSession}
+          onOpenAgent={openAgent}
+        />
+      )}
     </ScrollView>
   );
 }
@@ -561,6 +741,7 @@ export function FactoryV2OverviewScreen(props: PluginScreenProps) {
   const [narrowDetailOpen, setNarrowDetailOpen] = useState(Boolean(params.runId));
   const [legacyOpen, setLegacyOpen] = useState(false);
   const [collapsedCols, setCollapsedCols] = useState<Partial<Record<KanbanColumnKeyV2, boolean>>>({});
+  const [expandedRunIds, setExpandedRunIds] = useState<Record<string, boolean>>({});
   const [startOpen, setStartOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
 
@@ -587,15 +768,35 @@ export function FactoryV2OverviewScreen(props: PluginScreenProps) {
     }),
     [board],
   );
-  const effectiveSelectedId = resolveSelectedRunId(selectedId, feed.runs, fallbackQueue);
-  const legacyId = parseLegacySelectionId(effectiveSelectedId);
-  const selectedRun =
-    effectiveSelectedId && !legacyId
-      ? feed.runs.find((item) => item.id === effectiveSelectedId) ?? null
-      : null;
-  const selectedLegacy = legacyId
-    ? feed.legacyRuns.find((item) => item.id === legacyId) ?? null
+  const selection = resolveWorkbenchSelectionV2(selectedId, feed.runs, fallbackQueue);
+  const effectiveSelectedRunId =
+    selection?.kind === "run" || selection?.kind === "session" ? selection.runId : null;
+  const effectiveSelectedSessionAgentId =
+    selection?.kind === "session" ? selection.agentId : null;
+  const effectiveSelectedLegacyId =
+    selection?.kind === "legacy" ? selection.legacyId : null;
+  const effectiveSelectedId =
+    selection?.kind === "session"
+      ? sessionSelectionId(selection.runId, selection.agentId)
+      : selection?.kind === "legacy"
+        ? legacySelectionId(selection.legacyId)
+        : selection?.kind === "run"
+          ? selection.runId
+          : null;
+  const selectedRun = effectiveSelectedRunId
+    ? feed.runs.find((item) => item.id === effectiveSelectedRunId) ?? null
     : null;
+  const selectedLegacy = effectiveSelectedLegacyId
+    ? feed.legacyRuns.find((item) => item.id === effectiveSelectedLegacyId) ?? null
+    : null;
+  const sessionsByRunId = useMemo(() => {
+    const map = new Map<string, RunSessionItemV2[]>();
+    for (const run of feed.runs) {
+      map.set(run.id, buildRunSessionsV2(run, feed.profiles, feed.slotBindings));
+    }
+    return map;
+  }, [feed.runs, feed.profiles, feed.slotBindings]);
+  const selectedRunSessions = selectedRun ? sessionsByRunId.get(selectedRun.id) ?? [] : [];
 
   const dualPane = isDualPaneWorkbench(layout.compact, containerWidth);
   const canShowBoard = !layout.compact && containerWidth >= KANBAN_BOARD_MIN_WIDTH;
@@ -614,6 +815,11 @@ export function FactoryV2OverviewScreen(props: PluginScreenProps) {
     } else {
       setNarrowDetailOpen(true);
     }
+  }
+
+  function handleSelectSession(runId: string, agentId: string) {
+    setExpandedRunIds((prev) => ({ ...prev, [runId]: true }));
+    handleSelect(sessionSelectionId(runId, agentId));
   }
 
   function openRunChat(run: FactoryRunV2) {
@@ -653,17 +859,31 @@ export function FactoryV2OverviewScreen(props: PluginScreenProps) {
                   overflow: "hidden",
                 }}
               >
-                {col.runs.map((run, idx) => (
-                  <KanbanTaskCard
-                    key={run.id}
-                    theme={theme}
-                    run={run}
-                    selected={effectiveSelectedId === run.id}
-                    first={idx === 0}
-                    onSelect={() => handleSelect(run.id)}
-                    onOpenChat={() => openRunChat(run)}
-                  />
-                ))}
+                {col.runs.map((run, idx) => {
+                  const runSessions = sessionsByRunId.get(run.id) ?? [];
+                  const isRunSelected = effectiveSelectedRunId === run.id;
+                  const isExpanded =
+                    expandedRunIds[run.id] ?? (isRunSelected || run.status === "running");
+                  return (
+                    <KanbanTaskCard
+                      key={run.id}
+                      theme={theme}
+                      run={run}
+                      selected={isRunSelected}
+                      selectedSessionAgentId={isRunSelected ? effectiveSelectedSessionAgentId : null}
+                      sessions={runSessions}
+                      showSessionTree
+                      expanded={isExpanded}
+                      first={idx === 0}
+                      onSelect={() => handleSelect(run.id)}
+                      onSelectSession={(agentId) => handleSelectSession(run.id, agentId)}
+                      onToggleExpand={() =>
+                        setExpandedRunIds((prev) => ({ ...prev, [run.id]: !isExpanded }))
+                      }
+                      onOpenChat={() => openRunChat(run)}
+                    />
+                  );
+                })}
               </View>
             ) : null}
           </View>
@@ -708,7 +928,11 @@ export function FactoryV2OverviewScreen(props: PluginScreenProps) {
     <SelectedRunBenchPane
       props={props}
       run={selectedRun}
+      sessions={selectedRunSessions}
+      selectedAgentId={effectiveSelectedSessionAgentId}
       readOnly={readOnly}
+      onSelectOverview={() => handleSelect(selectedRun.id)}
+      onSelectSession={(agentId) => handleSelectSession(selectedRun.id, agentId)}
     />
   ) : selectedLegacy ? (
     <LegacyDetailPane theme={theme} item={selectedLegacy} />

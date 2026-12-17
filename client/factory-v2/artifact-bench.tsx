@@ -17,6 +17,7 @@ import {
   buildAcceptanceSummary,
   buildArtifactStatsV2,
   buildPlanDecisionBriefV2,
+  buildRunSessionsV2,
   detectRunStallV2,
   formatCompactTimeV2,
   formatDurationMs,
@@ -24,7 +25,9 @@ import {
   primaryConversationAgentId,
   runTitleV2,
   safeUrlV2,
+  type RunSessionItemV2,
 } from "./model";
+import { RunProgressTrack, useLiveSessionV2 } from "./session-detail";
 import { useFactoryV2Clock, useFactoryV2Feed } from "./store";
 
 const MONO_FONT = Platform.OS === "ios" ? "Menlo" : Platform.OS === "android" ? "monospace" : "monospace";
@@ -381,7 +384,7 @@ function calloutMetaForRun(
       icon: "CheckCircle2",
       toneColorKey: "success",
       title: "流水线已完成",
-      detail: run.delivery?.summary || "本次任务已完成交付。",
+      detail: run.delivery?.summary || run.review?.summary || run.build?.summary || "本次任务已完成交付。",
     };
   }
   if (run.phase === "canceled") {
@@ -437,7 +440,7 @@ function calloutMetaForRun(
       icon: "CheckCircle2",
       toneColorKey: "success",
       title: "独立复核已通过 · 可验收交付",
-      detail: "编码、自动检查与独立复核已完成，可直接采纳交付。",
+      detail: run.review?.summary || run.build?.summary || "编码、自动检查与独立复核已完成，可直接采纳交付。",
     };
   }
   if (stalled) {
@@ -461,17 +464,122 @@ function calloutMetaForRun(
   };
 }
 
+function ArtifactBenchSessionRow({
+  theme,
+  session: baseSession,
+  showSummary,
+  onSelectSession,
+  onOpenAgent,
+}: {
+  theme: PluginTheme;
+  session: RunSessionItemV2;
+  showSummary: boolean;
+  onSelectSession?: (agentId: string) => void;
+  onOpenAgent(agentId: string): void;
+}) {
+  const t = createUiTokens(theme);
+  const sessionItem = useLiveSessionV2(baseSession);
+  return (
+    <View
+      style={{
+        paddingHorizontal: 14,
+        paddingVertical: 10,
+        borderTopWidth: stroke.thin,
+        borderTopColor: t.border,
+        flexDirection: "row",
+        alignItems: "center",
+        justifyContent: "space-between",
+        gap: space.sm,
+      }}
+    >
+      <Pressable
+        accessibilityRole={onSelectSession ? "button" : undefined}
+        disabled={!onSelectSession}
+        onPress={() => onSelectSession?.(sessionItem.agentId)}
+        style={{ flex: 1, minWidth: 0, gap: 3 }}
+      >
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+          <StatusDot theme={theme} tone={sessionItem.tone} size={7} />
+          <Text style={{ color: t.foreground, fontSize: 13, fontWeight: "600" }}>
+            {sessionItem.roleLabel}
+          </Text>
+          <Text style={{ color: t.muted, fontSize: 11 }}>
+            {sessionItem.statusLabel}
+          </Text>
+          {sessionItem.modelLabel ? (
+            <Text numberOfLines={1} style={{ color: t.muted, fontSize: 11 }}>
+              · {sessionItem.modelLabel}
+            </Text>
+          ) : null}
+          {sessionItem.updatedAt ? (
+            <Text style={{ color: t.muted, fontSize: 11, fontVariant: ["tabular-nums"] }}>
+              · {formatCompactTimeV2(sessionItem.updatedAt)}
+            </Text>
+          ) : null}
+        </View>
+        {sessionItem.summary && showSummary ? (
+          <Text numberOfLines={2} style={{ color: t.muted, fontSize: 12, lineHeight: 17, paddingLeft: 13 }}>
+            {sessionItem.summary}
+          </Text>
+        ) : null}
+      </Pressable>
+      <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 0 }}>
+        {onSelectSession ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={`查看${sessionItem.roleLabel}会话详情`}
+            onPress={() => onSelectSession(sessionItem.agentId)}
+            style={({ pressed }) => ({
+              paddingHorizontal: 9,
+              paddingVertical: 4,
+              borderRadius: radius.small,
+              borderWidth: stroke.thin,
+              borderColor: t.border,
+              backgroundColor: pressed ? t.surface2 : t.surface1,
+            })}
+          >
+            <Text style={{ color: t.foreground, fontSize: 11, fontWeight: "600" }}>
+              看详情
+            </Text>
+          </Pressable>
+        ) : null}
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={`打开${sessionItem.roleLabel}原对话`}
+          onPress={() => onOpenAgent(sessionItem.agentId)}
+          style={({ pressed }) => ({
+            paddingHorizontal: 8,
+            paddingVertical: 4,
+            borderRadius: radius.small,
+            borderWidth: stroke.thin,
+            borderColor: t.border,
+            backgroundColor: pressed ? t.surface2 : t.surface0,
+          })}
+        >
+          <Text style={{ color: t.muted, fontSize: 11, fontWeight: "500" }}>
+            原对话 ↗
+          </Text>
+        </Pressable>
+      </View>
+    </View>
+  );
+}
+
 export function FactoryV2ArtifactBench({
   theme,
   run,
   readOnly,
   showTitle = false,
+  sessions,
+  onSelectSession,
   onOpenAgent,
 }: {
   theme: PluginTheme;
   run: FactoryRunV2;
   readOnly: boolean;
   showTitle?: boolean;
+  sessions?: readonly RunSessionItemV2[];
+  onSelectSession?: (agentId: string) => void;
   onOpenAgent(agentId: string): void;
 }) {
   const t = createUiTokens(theme);
@@ -515,6 +623,14 @@ export function FactoryV2ArtifactBench({
   const acceptance = useMemo(() => buildAcceptanceSummary(run), [run]);
   const planBrief = useMemo(() => (run.plan ? buildPlanDecisionBriefV2(run.plan, run.planAnswers) : null), [run.plan, run.planAnswers]);
   const stall = useMemo(() => detectRunStallV2(run, nowMs), [run, nowMs]);
+  const resolvedSessions = useMemo(
+    () => sessions ?? buildRunSessionsV2(run, feed.profiles, feed.slotBindings),
+    [sessions, run, feed.profiles, feed.slotBindings],
+  );
+  const builderSession = useMemo(
+    () => resolvedSessions.find((item) => item.slot === "builder") ?? null,
+    [resolvedSessions],
+  );
   const conversationAgentId = primaryConversationAgentId(run);
   const busy = feed.busyRunIds.has(run.id);
   const disabled = readOnly || busy;
@@ -796,6 +912,12 @@ export function FactoryV2ArtifactBench({
         </View>
       </View>
 
+      <RunProgressTrack
+        theme={theme}
+        run={run}
+        onSelectSession={onSelectSession}
+      />
+
       <View
         style={{
           backgroundColor:
@@ -830,10 +952,41 @@ export function FactoryV2ArtifactBench({
             />
           ) : null}
         </View>
-        <Text numberOfLines={2} style={{ color: t.muted, fontSize: 13, lineHeight: 19, paddingLeft: 22 }}>
+        <Text numberOfLines={3} style={{ color: t.muted, fontSize: 13, lineHeight: 19, paddingLeft: 22 }}>
           {callout.detail}
         </Text>
       </View>
+
+      {resolvedSessions.length > 0 ? (
+        <GenSectionBox theme={theme}>
+          <View
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "space-between",
+              paddingHorizontal: 14,
+              paddingVertical: 9,
+            }}
+          >
+            <Text style={{ color: t.muted, fontSize: 12, fontWeight: "600" }}>
+              任务会话（{resolvedSessions.length}）
+            </Text>
+            <Text style={{ color: t.muted, fontSize: 11 }}>
+              点任意会话查看执行详情与时间线
+            </Text>
+          </View>
+          {resolvedSessions.map((sessionItem) => (
+            <ArtifactBenchSessionRow
+              key={sessionItem.agentId}
+              theme={theme}
+              session={sessionItem}
+              showSummary={run.phase !== "prepare"}
+              onSelectSession={onSelectSession}
+              onOpenAgent={onOpenAgent}
+            />
+          ))}
+        </GenSectionBox>
+      ) : null}
 
       <GenSectionBox theme={theme}>
         <GenKeyValueRow
@@ -864,6 +1017,8 @@ export function FactoryV2ArtifactBench({
                   ) : null}
                   <DiffRatioBar theme={theme} insertions={stats.insertions} deletions={stats.deletions} width={36} />
                 </View>
+              ) : run.build ? (
+                builderSession && onSelectSession ? "0 个 Git 改动 · 点此看编码会话 ↗" : "0 个 Git 改动（见编码会话）"
               ) : (
                 "暂无改动"
               )
@@ -875,7 +1030,9 @@ export function FactoryV2ArtifactBench({
                     setDiffOpen(nextOpen);
                     if (nextOpen && !diffData && !diffLoading) void ensureDiffLoaded();
                   }
-                : undefined
+                : run.build && builderSession && onSelectSession
+                  ? () => onSelectSession(builderSession.agentId)
+                  : undefined
             }
           />
         ) : (
@@ -1180,6 +1337,48 @@ export function FactoryV2ArtifactBench({
               </Text>
             </View>
           ))}
+        </GenSectionBox>
+      ) : null}
+
+      {run.phase !== "prepare" && (run.build?.summary || acceptance.advisories.length > 0 || acceptance.unverified.length > 0) ? (
+        <GenSectionBox theme={theme}>
+          <View style={{ paddingHorizontal: 14, paddingVertical: 9 }}>
+            <Text style={{ color: t.muted, fontSize: 12, fontWeight: "600" }}>
+              改动摘要与验收提示
+            </Text>
+          </View>
+          {run.build?.summary ? (
+            <View style={{ paddingHorizontal: 14, paddingVertical: 10, borderTopWidth: stroke.thin, borderTopColor: t.border, gap: 3 }}>
+              <Text style={{ color: t.muted, fontSize: 11, fontWeight: "600" }}>编码结果</Text>
+              <Text selectable style={{ color: t.foreground, fontSize: 13, lineHeight: 19 }}>
+                {run.build.summary}
+              </Text>
+            </View>
+          ) : null}
+          {acceptance.unverified.length > 0 ? (
+            <View style={{ paddingHorizontal: 14, paddingVertical: 10, borderTopWidth: stroke.thin, borderTopColor: t.border, gap: 4 }}>
+              <Text style={{ color: t.warning, fontSize: 11, fontWeight: "600" }}>
+                未验证项（{acceptance.unverified.length}）
+              </Text>
+              {acceptance.unverified.map((item, idx) => (
+                <Text key={`${idx}:${item}`} selectable style={{ color: t.foreground, fontSize: 12, lineHeight: 18 }}>
+                  · {item}
+                </Text>
+              ))}
+            </View>
+          ) : null}
+          {acceptance.advisories.length > 0 ? (
+            <View style={{ paddingHorizontal: 14, paddingVertical: 10, borderTopWidth: stroke.thin, borderTopColor: t.border, gap: 4 }}>
+              <Text style={{ color: t.muted, fontSize: 11, fontWeight: "600" }}>
+                注意事项（{acceptance.advisories.length}）
+              </Text>
+              {acceptance.advisories.map((item, idx) => (
+                <Text key={`${idx}:${item}`} selectable style={{ color: t.muted, fontSize: 12, lineHeight: 18 }}>
+                  · {item}
+                </Text>
+              ))}
+            </View>
+          ) : null}
         </GenSectionBox>
       ) : null}
 

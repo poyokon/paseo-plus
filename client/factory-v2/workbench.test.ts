@@ -11,6 +11,7 @@ import type {
   FactoryV2CheckRun,
   FactoryV2Diff,
   FactoryV2ProfileInfo,
+  FactoryV2SessionDetail,
   FactoryV2Settings,
   FactoryV2Slot,
   FactoryV2Snapshot,
@@ -54,6 +55,7 @@ function compileTsx(relativePath: string): (exports: Record<string, unknown>, re
 
 const loadPrimitives = compileTsx("../ui/primitives.tsx");
 const loadSettingsPage = compileTsx("../ui/settings-page.tsx");
+const loadSessionDetail = compileTsx("./session-detail.tsx");
 const loadArtifactBench = compileTsx("./artifact-bench.tsx");
 const loadStartModal = compileTsx("./start-modal.tsx");
 const loadSettings = compileTsx("./settings.tsx");
@@ -438,6 +440,8 @@ type MockEnvOptions = {
   projects?: MockProject[];
   diff?: FactoryV2Diff;
   diffError?: string | null;
+  sessionDetails?: Record<string, FactoryV2SessionDetail>;
+  liveAgents?: Record<string, Record<string, unknown>>;
   clockNowMs?: number;
 };
 
@@ -454,6 +458,7 @@ function createWorkbenchHarness(options: MockEnvOptions = {}) {
     runChecks: [] as unknown[],
     deleteRuns: [] as unknown[],
     getDiff: [] as unknown[],
+    getSessionDetail: [] as unknown[],
     probeDocker: [] as unknown[],
     deployStaging: [] as unknown[],
     openExternalUrl: [] as string[],
@@ -609,6 +614,17 @@ function createWorkbenchHarness(options: MockEnvOptions = {}) {
       if (diffErrorMessage) throw new Error(diffErrorMessage);
       return diffResponse;
     },
+    async getSessionDetail(input: { runId: string; agentId: string; limit?: number }) {
+      calls.getSessionDetail.push(input);
+      const hit = options.sessionDetails?.[input.agentId];
+      if (hit) return hit;
+      return sharedV2.FactoryV2SessionDetailSchema.parse({
+        runId: input.runId,
+        agentId: input.agentId,
+        stats: {},
+        entries: [],
+      });
+    },
     async probeDocker(env: { id: string; mode: "local" | "ssh"; sshHost: string }) {
       calls.probeDocker.push(env);
       return {
@@ -696,6 +712,10 @@ function createWorkbenchHarness(options: MockEnvOptions = {}) {
     },
     useProject: (ref: { id: string } | null) =>
       ref ? currentProjects.find((project) => project.id === ref.id) ?? null : null,
+    useAgent: (ref: string | { id: string } | null) => {
+      const id = typeof ref === "string" ? ref : ref?.id ?? "";
+      return options.liveAgents?.[id] ?? null;
+    },
     useWorkspace: () => ({ id: "ws-1", projectId: "proj-alpha", name: "ws-1" }),
     useWorkspaceLayout: () => ({
       open() {},
@@ -735,6 +755,17 @@ function createWorkbenchHarness(options: MockEnvOptions = {}) {
     useWorkspaceFactoryV2Run: (workspaceId: string) =>
       modelV2.pickWorkspaceRunV2(feedState.runs, workspaceId),
     useFactoryV2Clock: () => currentClockMs,
+    useFactoryV2SessionDetail: (runId: string, agentId: string) => {
+      const detail = options.sessionDetails?.[agentId] ?? null;
+      return {
+        detail,
+        loading: false,
+        error: detail?.error ?? null,
+        refresh: async () => {
+          calls.getSessionDetail.push({ runId, agentId });
+        },
+      };
+    },
   };
 
   const baseModules: Record<string, unknown> = {
@@ -766,6 +797,9 @@ function createWorkbenchHarness(options: MockEnvOptions = {}) {
 
   const settingsPageMod = loadMod(loadSettingsPage);
   baseModules["../ui/settings-page"] = settingsPageMod;
+
+  const sessionDetailMod = loadMod(loadSessionDetail);
+  baseModules["./session-detail"] = sessionDetailMod;
 
   const artifactBenchMod = loadMod(loadArtifactBench);
   baseModules["./artifact-bench"] = artifactBenchMod;
@@ -1213,7 +1247,9 @@ test("Artifact Bench renders 3 visual MetricTiles, clickable file diff with Grac
   assert.ok(readyText.includes("直接合进主分支"));
   assert.ok(readyText.includes("发 PR 给团队看"));
   assert.ok(readyText.includes("先留着分支"));
-  assert.ok(!readyText.includes("独立复核通过，无 P0/P1 阻断项。"), "Review prose must stay collapsed inside AI notes by default");
+  assert.ok(readyText.includes("独立复核通过，无 P0/P1 阻断项。"), "Review summary must be directly visible for transparent acceptance");
+  assert.ok(readyText.includes("已完成核心实现与测试"), "Build summary must be directly visible for transparent acceptance");
+  assert.ok(readyText.includes("补充窄屏空态文案微调"), "Review advisories must be visible before delivery");
 
   (findPressableByText(tree, "继续对话调整").props.onPress as () => void)();
   assert.deepEqual(openedAgents, ["lead-review-1"]);
@@ -1813,5 +1849,147 @@ test("Artifact Bench displays Autopilot PR auto-merge status, 4-way cleanup rece
 
   await (findPressableByText(tree, "GitHub #88 · 已自动合并 ↗").props.onPress as () => Promise<void>)();
   assert.deepEqual(h.calls.openExternalUrl, ["https://github.com/org/repo/pull/88"]);
+  h.cleanupRefs(tree);
+});
+
+test("Factory overview supports Method A multi-session tree, progress bar, and inline session detail timeline", async () => {
+  const vmRun = makeRun("run-vm", {
+    title: "双 VM 环境拆机迁移",
+    phase: "review",
+    status: "ready",
+    executionKind: "git-code",
+    leadAgentId: "ag-builder-vm",
+    slotAgentIds: {
+      planner: "ag-planner-vm",
+      builder: "ag-builder-vm",
+      reviewer: "ag-reviewer-vm",
+    },
+    build: {
+      summary: "双VM手动部署各8测通过，未切流。",
+      changedFiles: [],
+      commitSha: null,
+      at: "2026-12-17T05:46:55.000Z",
+    },
+    diffStats: {
+      fileCount: 0,
+      insertions: 0,
+      deletions: 0,
+      files: [],
+    },
+    checkRuns: [makeCheckRun({ id: "chk-vm", command: "git status --short", exitCode: 0 })],
+    review: {
+      verdict: "approved",
+      summary: "双VM隔离部署与HTTPS探针通过，零Git变更。",
+      blockers: [],
+      advisories: ["切流前确认 app_staging 是否克隆 app_dev"],
+      unverified: ["正式域名切流后联调"],
+      commitSha: null,
+      at: "2026-12-17T05:52:01.000Z",
+    },
+  });
+
+  const builderDetail: FactoryV2SessionDetail = sharedV2.FactoryV2SessionDetailSchema.parse({
+    runId: "run-vm",
+    agentId: "ag-builder-vm",
+    slot: "builder",
+    title: "编码｜双 VM 迁移",
+    status: "idle",
+    provider: "codex",
+    model: "gpt-6.3-astra",
+    updatedAt: "2026-12-17T05:46:55.000Z",
+    lastActivityAt: "2026-12-17T05:46:55.000Z",
+    hasOlder: false,
+    stats: {
+      totalEntries: 3,
+      toolCalls: 2,
+      shellCommands: 1,
+      fileEdits: 1,
+      assistantMessages: 1,
+      errors: 0,
+    },
+    entries: [
+      {
+        id: "tl-1",
+        kind: "shell",
+        title: "ssh preview-host docker compose ps",
+        detail: "preview-backend-1 Up",
+        status: "completed",
+        timestamp: "2026-12-17T05:40:00.000Z",
+        exitCode: 0,
+      },
+      {
+        id: "tl-2",
+        kind: "edit",
+        title: "编辑 .env.development.local",
+        detail: "+DEV_INSTANCE=preview",
+        status: "completed",
+        timestamp: "2026-12-17T05:42:00.000Z",
+        filePath: ".env.development.local",
+      },
+      {
+        id: "tl-3",
+        kind: "assistant",
+        title: "已完成 preview-host 和 staging-host 隔离部署。",
+        detail: "已完成 preview-host 和 staging-host 隔离部署，旧环境未切流。",
+        timestamp: "2026-12-17T05:46:55.000Z",
+      },
+    ],
+  });
+
+  const h = createWorkbenchHarness({
+    runs: [vmRun],
+    sessionDetails: { "ag-builder-vm": builderDetail },
+  });
+  const { FactoryV2OverviewScreen } = h.screenMod as {
+    FactoryV2OverviewScreen: (props: Record<string, unknown>) => unknown;
+  };
+  const renderScreen = () =>
+    h.renderer.render({
+      type: FactoryV2OverviewScreen,
+      key: null,
+      props: h.screenProps(),
+    });
+
+  let tree = renderScreen();
+  const rootView = findAll(tree, (vnode) => vnode.type === "View" && typeof vnode.props.onLayout === "function")[0]!;
+  (rootView.props.onLayout as (ev: { nativeEvent: { layout: { width: number } } }) => void)({
+    nativeEvent: { layout: { width: 1200 } },
+  });
+  tree = renderScreen();
+
+  const overviewText = collectText(tree);
+  const compactOverviewText = overviewText.replace(/\s+/g, "");
+  assert.ok(overviewText.includes("流水线进度"), "Progress track must render on overview");
+  assert.ok(compactOverviewText.includes("88%"), "Progress percent must be visible");
+  assert.ok(compactOverviewText.includes("任务会话（3）"), "All child sessions must be listed under the run");
+  assert.ok(overviewText.includes("双VM手动部署各8测通过，未切流。"), "Build summary must be visible directly");
+  assert.ok(overviewText.includes("双VM隔离部署与HTTPS探针通过，零Git变更。"), "Review summary must be visible directly");
+  assert.ok(overviewText.includes("切流前确认 app_staging 是否克隆 app_dev"), "Review advisories must be visible");
+  assert.ok(overviewText.includes("正式域名切流后联调"), "Unverified items must be visible");
+  assert.ok(overviewText.includes("0 个 Git 改动"), "Zero git diff must guide user to builder session instead of misleading 暂无改动");
+
+  (findPressableByText(tree, "编码会话").props.onPress as () => void)();
+  tree = renderScreen();
+  const detailText = collectText(tree);
+  assert.ok(detailText.replace(/\s+/g, "").includes("编码会话"));
+  assert.ok(detailText.includes("编码阶段产出"));
+  assert.ok(detailText.includes("会话执行记录"));
+  assert.ok(detailText.includes("命令 1 · 编辑 1 · 工具 2 · 回复 1"));
+  assert.ok(detailText.includes("ssh preview-host docker compose ps"));
+  assert.ok(detailText.includes("编辑 .env.development.local"));
+  assert.ok(detailText.includes("已完成 preview-host 和 staging-host 隔离部署"));
+
+  (findPressableByText(tree, "改动与命令").props.onPress as () => void)();
+  tree = renderScreen();
+  const changesOnlyText = collectText(tree);
+  assert.ok(changesOnlyText.includes("ssh preview-host docker compose ps"));
+  assert.ok(!changesOnlyText.includes("旧环境未切流。"), "Message-only entry should be filtered out under 改动与命令");
+
+  (findPressableByText(tree, "打开原对话 ↗").props.onPress as () => void)();
+  assert.deepEqual(h.calls.openAgent, [{ agentId: "ag-builder-vm", serverId: "host-1" }]);
+
+  (findPressableByText(tree, "任务总览").props.onPress as () => void)();
+  tree = renderScreen();
+  assert.ok(collectText(tree).replace(/\s+/g, "").includes("任务会话（3）"), "Switching back to overview must restore Artifact Bench");
   h.cleanupRefs(tree);
 });

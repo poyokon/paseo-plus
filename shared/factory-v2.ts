@@ -467,6 +467,76 @@ export const FactoryV2DiffSchema = z.object({
 });
 export type FactoryV2Diff = z.infer<typeof FactoryV2DiffSchema>;
 
+export const FactoryV2SessionEntryKindSchema = z.enum([
+  "user",
+  "assistant",
+  "shell",
+  "edit",
+  "write",
+  "read",
+  "search",
+  "tool",
+  "todo",
+  "error",
+  "notice",
+]);
+export type FactoryV2SessionEntryKind = z.infer<typeof FactoryV2SessionEntryKindSchema>;
+
+export const FactoryV2SessionEntryStatusSchema = z.enum(["running", "completed", "failed", "canceled"]);
+export type FactoryV2SessionEntryStatus = z.infer<typeof FactoryV2SessionEntryStatusSchema>;
+
+export const FactoryV2SessionTimelineEntrySchema = z.object({
+  id: z.string(),
+  kind: FactoryV2SessionEntryKindSchema,
+  title: z.string(),
+  detail: nullableString.default(null),
+  status: FactoryV2SessionEntryStatusSchema.nullable().default(null),
+  timestamp: nullableString.default(null),
+  filePath: nullableString.default(null),
+  exitCode: z.number().int().nullable().default(null),
+});
+export type FactoryV2SessionTimelineEntry = z.infer<typeof FactoryV2SessionTimelineEntrySchema>;
+
+export const FactoryV2SessionStatsSchema = z.object({
+  totalEntries: nonNegativeInt.default(0),
+  toolCalls: nonNegativeInt.default(0),
+  shellCommands: nonNegativeInt.default(0),
+  fileEdits: nonNegativeInt.default(0),
+  assistantMessages: nonNegativeInt.default(0),
+  errors: nonNegativeInt.default(0),
+});
+export type FactoryV2SessionStats = z.infer<typeof FactoryV2SessionStatsSchema>;
+
+export const FactoryV2SessionAgentStatusSchema = z.enum([
+  "initializing",
+  "idle",
+  "running",
+  "error",
+  "closed",
+  "unknown",
+]);
+export type FactoryV2SessionAgentStatus = z.infer<typeof FactoryV2SessionAgentStatusSchema>;
+
+export const FactoryV2SessionDetailSchema = z.object({
+  runId: z.string(),
+  agentId: z.string(),
+  slot: FactoryV2SlotSchema.nullable().default(null),
+  title: nullableString.default(null),
+  status: FactoryV2SessionAgentStatusSchema.default("unknown"),
+  provider: nullableString.default(null),
+  model: nullableString.default(null),
+  updatedAt: nullableString.default(null),
+  lastActivityAt: nullableString.default(null),
+  requiresAttention: z.boolean().default(false),
+  attentionReason: nullableString.default(null),
+  lastError: nullableString.default(null),
+  hasOlder: z.boolean().default(false),
+  stats: FactoryV2SessionStatsSchema,
+  entries: z.array(FactoryV2SessionTimelineEntrySchema).default([]),
+  error: nullableString.default(null),
+});
+export type FactoryV2SessionDetail = z.infer<typeof FactoryV2SessionDetailSchema>;
+
 export const FactoryV2TimelineDataSchema = z.object({
   runId: z.string(),
   workspaceId: z.string(),
@@ -649,6 +719,16 @@ export const factoryV2GetDiffRpc = defineRpc({
   output: FactoryV2DiffSchema,
 });
 
+export const factoryV2GetSessionDetailRpc = defineRpc({
+  name: "factory-v2.get-session-detail",
+  input: z.object({
+    runId: z.string().min(1),
+    agentId: z.string().min(1),
+    limit: z.number().int().min(1).max(200).optional(),
+  }),
+  output: FactoryV2SessionDetailSchema,
+});
+
 export const factoryV2ProbeDockerRpc = defineRpc({
   name: "factory-v2.probe-docker",
   input: z.object({
@@ -683,5 +763,6 @@ export type FactoryV2ControlRunInput = z.infer<typeof factoryV2ControlRunRpc.inp
 export type FactoryV2RunChecksInput = z.infer<typeof factoryV2RunChecksRpc.input>;
 export type FactoryV2DeleteRunsInput = z.infer<typeof factoryV2DeleteRunsRpc.input>;
 export type FactoryV2GetDiffInput = z.infer<typeof factoryV2GetDiffRpc.input>;
+export type FactoryV2GetSessionDetailInput = z.infer<typeof factoryV2GetSessionDetailRpc.input>;
 export type FactoryV2ProbeDockerInput = z.infer<typeof factoryV2ProbeDockerRpc.input>;
 export type FactoryV2DeployStagingInput = z.infer<typeof factoryV2DeployStagingRpc.input>;

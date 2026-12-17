@@ -4,12 +4,16 @@ import {
   type PluginWorkspacePanelProps,
 } from "@getpaseo/plugin/client";
 import { Icon, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { Text, View } from "react-native";
 import { Button, Card, Notice, row } from "../ui/primitives";
 import { createUiTokens, font, space, stroke } from "../ui/tokens";
 import { FactoryV2ArtifactBench } from "./artifact-bench";
-import { pickWorkspaceRunV2, runTitleV2 } from "./model";
+import { buildRunSessionsV2, pickWorkspaceRunV2, runTitleV2 } from "./model";
+import {
+  FactoryV2SessionDetailView,
+  RunSessionSwitcherBar,
+} from "./session-detail";
 import { FactoryV2StartModal } from "./start-modal";
 import { factoryV2PanelRunId, useFactoryV2Feed } from "./store";
 
@@ -36,11 +40,19 @@ function FactoryV2PanelContent(
   const workspace = useWorkspace(workspaceId);
   const [startOpen, setStartOpen] = useState(false);
   const [pinnedRunId, setPinnedRunId] = useState<string | null>(initialTargetRunId);
+  const [selectedSessionAgentId, setSelectedSessionAgentId] = useState<string | null>(null);
 
   const targetRun = pinnedRunId ? feed.runs.find((item) => item.id === pinnedRunId) ?? null : null;
   const workspaceRun = pickWorkspaceRunV2(feed.runs, workspaceId);
   const run = targetRun ?? workspaceRun;
   const readOnly = feed.connectionState !== "connected" || Boolean(feed.error);
+  const runSessions = useMemo(
+    () => (run ? buildRunSessionsV2(run, feed.profiles, feed.slotBindings) : []),
+    [run, feed.profiles, feed.slotBindings],
+  );
+  const activeSession = selectedSessionAgentId
+    ? runSessions.find((item) => item.agentId === selectedSessionAgentId) ?? null
+    : null;
 
   function handleOpenAgent(agentId: string) {
     if (navigation) {
@@ -123,13 +135,39 @@ function FactoryV2PanelContent(
               </View>
             </View>
 
-            <FactoryV2ArtifactBench
-              key={run.id}
-              theme={theme}
-              run={run}
-              readOnly={readOnly}
-              onOpenAgent={handleOpenAgent}
-            />
+            {runSessions.length > 0 && !activeSession ? (
+              <RunSessionSwitcherBar
+                theme={theme}
+                sessions={runSessions}
+                selectedAgentId={null}
+                onSelectOverview={() => setSelectedSessionAgentId(null)}
+                onSelectSession={(agentId) => setSelectedSessionAgentId(agentId)}
+              />
+            ) : null}
+
+            {activeSession ? (
+              <FactoryV2SessionDetailView
+                key={`${run.id}:${activeSession.agentId}`}
+                theme={theme}
+                run={run}
+                session={activeSession}
+                allSessions={runSessions}
+                readOnly={readOnly}
+                onBackToRun={() => setSelectedSessionAgentId(null)}
+                onSelectSession={(agentId) => setSelectedSessionAgentId(agentId)}
+                onOpenAgent={handleOpenAgent}
+              />
+            ) : (
+              <FactoryV2ArtifactBench
+                key={run.id}
+                theme={theme}
+                run={run}
+                readOnly={readOnly}
+                sessions={runSessions}
+                onSelectSession={(agentId) => setSelectedSessionAgentId(agentId)}
+                onOpenAgent={handleOpenAgent}
+              />
+            )}
           </>
         ) : (
           <Card theme={theme} style={{ borderWidth: stroke.thin, borderColor: t.border }}>
@@ -176,6 +214,7 @@ function FactoryV2PanelContent(
         onOpenChange={setStartOpen}
         onStarted={(started) => {
           setPinnedRunId(started.id);
+          setSelectedSessionAgentId(null);
         }}
       />
     </View>
