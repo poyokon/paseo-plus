@@ -19,7 +19,7 @@ const loader = registerHooks({
   },
 });
 
-const { parseChoicesBlock } = await import("../../shared/quick-choices");
+const { formatMultiQuestionHeading, parseChoicesBlock } = await import("../../shared/quick-choices");
 const {
   buildFormSubmission,
   buildImmediateOptionSubmission,
@@ -386,4 +386,34 @@ test("formatRawChoicesFallbackMarkdown wraps raw code and avoids backtick fence 
     formatRawChoicesFallbackMarkdown("nested ``` fence"),
     "````choices\nnested ``` fence\n````",
   );
+});
+
+test("multi-question heading helper deduplicates leading numbers consistently with form submission", () => {
+  const spec = mustParse({
+    questions: [
+      { id: "q1", title: "1. 当前卡片样式", options: [{ label: "清晰" }] },
+      { id: "q2", title: "2) 接下来优先级", options: [{ label: "继续优化" }] },
+      { id: "q3", title: "1.5 倍速支持", options: [{ label: "开启" }] },
+      { id: "q4", options: [{ label: "默认" }] },
+    ],
+  });
+
+  const renderedHeadings = spec.questions.map(
+    (question, index) => `${index + 1}. ${formatMultiQuestionHeading(question.title, index)}`,
+  );
+  assert.deepEqual(renderedHeadings, [
+    "1. 当前卡片样式",
+    "2. 接下来优先级",
+    "3. 1.5 倍速支持",
+    "4. 问题 4",
+  ]);
+
+  let state = createQuickChoicesState();
+  state = toggleChoiceOption(spec, state, "q1", "A");
+  state = toggleChoiceOption(spec, state, "q2", "A");
+  const built = buildFormSubmission(spec, state);
+  assert.equal(built.ok, true);
+  if (built.ok) {
+    assert.equal(built.reply, "1. 当前卡片样式：A：清晰\n2. 接下来优先级：A：继续优化");
+  }
 });

@@ -24,6 +24,7 @@ const {
   autoChoiceKey,
   DEFAULT_QUICK_CHOICES_SETTINGS,
   formatChoicesSubmissionReply,
+  formatMultiQuestionHeading,
   formatSingleChoiceReply,
   parseChoicesBlock,
   QUICK_CHOICES_BLOCK_KIND,
@@ -367,5 +368,80 @@ test("formatChoicesSubmissionReply formats single, multi, custom other, and mult
       checks: { selectedKeys: ["A", "B"], otherText: "加上 lint" },
     }),
     "1. 部署方式：A：Docker\n2. 问题 2：A：单测；B：端到端；其他：加上 lint",
+  );
+});
+
+test("formatChoicesSubmissionReply strips duplicate leading numeric list markers in multi-question titles", () => {
+  assert.equal(formatMultiQuestionHeading("1. 当前卡片样式", 0), "当前卡片样式");
+  assert.equal(formatMultiQuestionHeading("1.5 倍速播放", 0), "1.5 倍速播放");
+  assert.equal(formatMultiQuestionHeading("1.", 0), "问题 1");
+  assert.equal(formatMultiQuestionHeading(undefined, 1), "问题 2");
+
+  const numbered = parseChoicesBlock(
+    JSON.stringify({
+      questions: [
+        { id: "q1", title: "1. 当前卡片样式", options: [{ label: "紧凑" }] },
+        { id: "q2", title: "2. 接下来优先级", options: [{ label: "性能" }] },
+        { id: "q3", title: "1) 右括号格式", options: [{ label: "保留" }] },
+        { id: "q4", title: "2、顿号格式", options: [{ label: "保留" }] },
+        { id: "q5", title: "3．全角点格式", options: [{ label: "保留" }] },
+        { id: "q6", title: "(1) 半角括号格式", options: [{ label: "保留" }] },
+        { id: "q7", title: "（2）全角括号格式", options: [{ label: "保留" }] },
+      ],
+    }),
+  );
+  assert.equal(numbered.ok, true);
+  if (!numbered.ok) return;
+
+  assert.equal(
+    formatChoicesSubmissionReply(numbered.spec, {
+      q1: { selectedKeys: ["A"] },
+      q2: { selectedKeys: ["A"] },
+      q3: { selectedKeys: ["A"] },
+      q4: { selectedKeys: ["A"] },
+      q5: { selectedKeys: ["A"] },
+      q6: { selectedKeys: ["A"] },
+      q7: { selectedKeys: ["A"] },
+    }),
+    [
+      "1. 当前卡片样式：A：紧凑",
+      "2. 接下来优先级：A：性能",
+      "3. 右括号格式：A：保留",
+      "4. 顿号格式：A：保留",
+      "5. 全角点格式：A：保留",
+      "6. 半角括号格式：A：保留",
+      "7. 全角括号格式：A：保留",
+    ].join("\n"),
+  );
+
+  const preservedAndFallback = parseChoicesBlock(
+    JSON.stringify({
+      questions: [
+        { id: "q1", title: "1.", options: [{ label: "默认回退" }] },
+        { id: "q2", title: "1.5 倍速播放", options: [{ label: "开启" }] },
+        { id: "q3", title: "2026 年规划", options: [{ label: "确认" }] },
+        { id: "q4", title: "100% 覆盖", options: [{ label: "需要" }] },
+        { id: "q5", title: "（5）", options: [{ label: "默认回退" }] },
+      ],
+    }),
+  );
+  assert.equal(preservedAndFallback.ok, true);
+  if (!preservedAndFallback.ok) return;
+
+  assert.equal(
+    formatChoicesSubmissionReply(preservedAndFallback.spec, {
+      q1: { selectedKeys: ["A"] },
+      q2: { selectedKeys: ["A"] },
+      q3: { selectedKeys: ["A"] },
+      q4: { selectedKeys: ["A"] },
+      q5: { selectedKeys: ["A"] },
+    }),
+    [
+      "1. 问题 1：A：默认回退",
+      "2. 1.5 倍速播放：A：开启",
+      "3. 2026 年规划：A：确认",
+      "4. 100% 覆盖：A：需要",
+      "5. 问题 5：A：默认回退",
+    ].join("\n"),
   );
 });
