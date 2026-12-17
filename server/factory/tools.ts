@@ -14,6 +14,7 @@ import {
   FACTORY_STOP_ATS,
   FactoryExecutionKindSchema,
   FactoryReviewVerdictSchema,
+  FactoryReviewScopeNotesSchema,
   FactoryRiskLevelSchema,
   FactorySlotSchema,
   FactoryStopAtSchema,
@@ -26,6 +27,7 @@ import {
   type FactoryProjectGroup,
   type FactoryRepoTarget,
   type FactoryReviewVerdict,
+  type FactoryReviewScopeNotes,
   type FactorySlot,
   type FactoryStopAt,
 } from "../../shared/factory";
@@ -136,7 +138,7 @@ Finish by calling ${FACTORY_TOOL_NAMES.submitBuild} with a 1-sentence summary (m
   reviewer: `${FACTORY_SLOT_PROMPT_MARKERS.reviewer}
 You are the independent Software Factory Reviewer verifying deliverables in the assigned workspace.
 Review proof against confirmed constraints (not style nitpicks) and verify behavior using ${FACTORY_TOOL_NAMES.runChecks} without modifying source files.
-Put P0/P1 defects in blockers and genuine unverified gaps in unverified. Stay silent by default on trivial P2 nitpicks (advisories: prefer 0, max ${FACTORY_LIMITS.reviewAdvisoriesMax} short bullets only if genuinely useful).
+Use the current approved acceptance criteria, confirmed constraints, and stopAt boundary from the task. Put P0/P1 defects in blockers and missing evidence required before the current delivery step in unverified. Use scopeNotes for authorized later-stage verification or explicitly agreed out-of-scope checks. The absence of a PR that delivery will create is not a review gap. Preserve every required gap even when scopeNotes are present. Keep scopeNotes out of the summary. Stay silent by default on trivial P2 nitpicks (advisories: prefer 0, max ${FACTORY_LIMITS.reviewAdvisoriesMax} short bullets only if genuinely useful).
 Finish by calling ${FACTORY_TOOL_NAMES.submitReview} with a 1-sentence summary (max ${FACTORY_LIMITS.reviewSummaryMax} chars). If verdict is "rework", blockers must be non-empty; if verdict is "approved", blockers must be empty.`,
 };
 
@@ -184,7 +186,12 @@ export const FactorySubmitReviewInputSchema = z.object({
   summary: z.string().trim().min(1),
   blockers: z.array(z.string()).optional(),
   advisories: z.array(z.string()).max(FACTORY_LIMITS.reviewAdvisoriesMax).optional(),
-  unverified: z.array(z.string()).optional(),
+  unverified: z.array(z.string()).optional().describe(
+    "Evidence gaps required before delivery by the current acceptance criteria and confirmed constraints. Every gap blocks gated delivery, even with scopeNotes.",
+  ),
+  scopeNotes: FactoryReviewScopeNotesSchema.optional().describe(
+    "Up to 4 notes of 160 characters each. Use later-stage for verification after the current review gate (e.g. external review once the PR is created), or out-of-scope for explicitly excluded checks. Use the current acceptance criteria and stopAt. Never move required evidence gaps here or repeat these notes in summary.",
+  ),
   commitSha: z.string().optional(),
 });
 export type FactorySubmitReviewInput = {
@@ -193,6 +200,7 @@ export type FactorySubmitReviewInput = {
   blockers: string[];
   advisories: string[];
   unverified: string[];
+  scopeNotes?: FactoryReviewScopeNotes;
   commitSha: string | null;
 };
 
@@ -712,7 +720,7 @@ export function createFactoryTools(handlers: FactoryToolHandlers): FactoryToolSe
   const submitReview = defineAgentTool({
     name: FACTORY_TOOL_NAMES.submitReview,
     title: "提交独立复核结论",
-    description: "提交独立复核结论（approved 或 rework）、一句话摘要（<=60字）、P0/P1 blockers、最多3条真正有价值的 advisories（默认静默留空）与未验证项 unverified。",
+    description: "提交独立复核结论（approved 或 rework）、一句话摘要（<=60字）、P0/P1 blockers、最多3条真正有价值的 advisories（默认静默留空）与本轮验收和 stopAt 所要求的交付前缺口 unverified。后续或约定范围外核验用 scopeNotes，待创建的 PR 不算缺证据。",
     input: FactorySubmitReviewInputSchema,
     execute: async (input, context) => {
       const normalized: FactorySubmitReviewInput = {
@@ -721,6 +729,7 @@ export function createFactoryTools(handlers: FactoryToolHandlers): FactoryToolSe
         blockers: cleanStringList(input.blockers ?? []),
         advisories: cleanStringList(input.advisories ?? []),
         unverified: cleanStringList(input.unverified ?? []),
+        ...(input.scopeNotes === undefined ? {} : { scopeNotes: input.scopeNotes }),
         commitSha: cleanOptionalSha(input.commitSha),
       };
       const invariantError = validateReviewSubmission(normalized);
@@ -896,6 +905,7 @@ export function createFactoryTools(handlers: FactoryToolHandlers): FactoryToolSe
                       reviewSummary: run.review.summary,
                       reviewBlockers: cleanStringList(run.review.blockers ?? []),
                       reviewUnverified: cleanStringList(run.review.unverified ?? []),
+                      ...(run.review.scopeNotes === undefined ? {} : { reviewScopeNotes: run.review.scopeNotes }),
                     }
                   : {}),
                 delivery: run.delivery,

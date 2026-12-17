@@ -5348,14 +5348,17 @@ async function setupMultiRepoDelivery(t: TestContext) {
           commitSha: "e".repeat(40),
         });
       } else if (slot === "reviewer") {
-        await handlers.onSubmitReview(agentId, {
+        const { submitReview } = createFactoryTools(handlers);
+        const result = await submitReview.execute(submitReview.input.parse({
           verdict: "approved",
           summary: "Approved",
           blockers: [],
           advisories: [],
           unverified: [],
+          scopeNotes: [{ kind: "later-stage", detail: "Verify cross-linked PRs after opening" }],
           commitSha: "e".repeat(40),
-        });
+        }), { agent: { id: agentId } } as never);
+        assert.equal(result.isError, undefined, result.text);
       }
     },
   );
@@ -5505,6 +5508,7 @@ test("multi-repo autopilot blocks PR when any changed repo lacks passing checks,
   assert.equal(prOnlyReady.phase, "review");
   assert.equal(prOnlyReady.status, "ready");
   assert.equal(openedPrCwds.length, 2);
+  assert.equal(prOnlyReady.review?.scopeNotes?.[0]?.kind, "later-stage");
   assert.equal(calls.ci, 0);
   assert.equal(calls.merges, 0, "multi-repo stopAt=pr must not auto-merge");
 });
@@ -6023,6 +6027,12 @@ test("conversation acceptance enforces review/ready, approved review, zero unver
   let runChecksInBuilder = true;
   let reviewUnverified: string[] = [];
   let prOpenCalls = 0;
+  let reviewExternalDelivery = false;
+  let omitScopeDetails = false;
+  const scopeNotes = [
+    { kind: "later-stage", detail: "Verify external PR review once the PR exists" },
+    { kind: "out-of-scope", detail: "Manual GUI verification" },
+  ];
 
   const hostChecks = createFakeHostChecks({
     runHostCheck: async (opts) => ({
@@ -6044,9 +6054,9 @@ test("conversation acceptance enforces review/ready, approved review, zero unver
   });
 
   let runner!: InstanceType<typeof FactoryRunner>;
-  const { paseo } = createFakePaseo(
+  const { paseo, sentPrompts } = createFakePaseo(
     () => runner.getToolHandlers(),
-    async ({ agentId, slot, handlers }) => {
+    async ({ agentId, slot, handlers, prompt }) => {
       if (slot === "builder") {
         if (runChecksInBuilder) {
           await handlers.onRunChecks(agentId, { command: "npm test", withPreview: false });
@@ -6057,14 +6067,21 @@ test("conversation acceptance enforces review/ready, approved review, zero unver
           commitSha: "a".repeat(40),
         });
       } else if (slot === "reviewer") {
-        await handlers.onSubmitReview(agentId, {
+        const { submitReview } = createFactoryTools(handlers);
+        const canReportScope = prompt.includes("scopeNotes");
+        const input = submitReview.input.parse({
           verdict: "approved",
           summary: "Reviewed",
           blockers: [],
           advisories: [],
-          unverified: [...reviewUnverified],
+          unverified: reviewExternalDelivery && !canReportScope
+            ? scopeNotes.map(({ detail }) => detail)
+            : reviewUnverified,
+          ...(reviewExternalDelivery && canReportScope ? { scopeNotes: omitScopeDetails ? [] : scopeNotes } : {}),
           commitSha: "a".repeat(40),
         });
+        const result = await submitReview.execute(input, { agent: { id: agentId } } as never);
+        assert.equal(result.isError, undefined, result.text);
       }
     },
   );
@@ -6259,6 +6276,79 @@ test("conversation acceptance enforces review/ready, approved review, zero unver
     paseo,
   );
   assert.equal(legacyDone.phase, "done");
+
+  runChecksInBuilder = true;
+  reviewExternalDelivery = true;
+  reviewUnverified = [];
+  const deliveryRun = await autopilot.onLaunchAutopilot(
+    {
+      sourceAgentId: "sup-v1",
+      workspaceId: "ws-v1",
+      title: "External delivery follows internal review",
+      requirement: "Verify offline, then create the PR",
+      approvedPlan: {
+        summary: "Plan",
+        executionKind: "git-code",
+        steps: ["Code"],
+        acceptance: ["Offline tests pass"],
+        commands: ["npm test"],
+        affectedAreas: ["src/a.ts"],
+        questions: [],
+      },
+      stopAt: "pr",
+    },
+    paseo,
+  );
+  await runner.waitForIdle(deliveryRun.id);
+  assert.equal(prOpenCalls, 1, "external review cannot be a prerequisite to creating its PR");
+  const reviewerPrompt = sentPrompts.findLast(({ slot }) => slot === "reviewer")?.prompt ?? "";
+  assert.match(reviewerPrompt, /stopAt=pr/);
+  assert.match(reviewerPrompt, /验收标准：\n- Offline tests pass/);
+  assert.match(reviewerPrompt, /待创建的 PR 本身不算缺证据/);
+
+  const reloaded = await new FactoryStore(store.filePath).load();
+  const firstReview = reloaded.find((run) => run.id === deliveryRun.id)!;
+  assert.deepEqual(firstReview.review?.scopeNotes, scopeNotes);
+  assert.deepEqual(firstReview.review?.unverified, []);
+  assert.equal(firstReview.prNumber, 77);
+  assert.equal(reloaded.find((run) => run.id === legacyRun.id)?.review?.scopeNotes, undefined);
+  for (const note of scopeNotes) {
+    assert.ok(firstReview.events.every(({ detail }) => !detail.includes(note.detail)));
+  }
+
+  reviewUnverified = [scopeNotes[1]!.detail];
+  const revised = await runner.requestChanges({
+    runId: firstReview.id,
+    expectedRevision: firstReview.revision,
+    feedback: "Manual GUI verification is now required",
+    selectedAdvisories: [],
+  }, paseo);
+  assert.equal(revised.review, null);
+  await runner.waitForIdle(revised.id);
+  const conflictingReview = (await runner.getRun(revised.id))!;
+  assert.deepEqual(conflictingReview.review?.scopeNotes, scopeNotes);
+  assert.deepEqual(conflictingReview.review?.unverified, reviewUnverified);
+  assert.equal(prOpenCalls, 1, "a matching scope note cannot clear a required gap");
+  await assert.rejects(
+    () => runner.acceptRun({
+      runId: revised.id, expectedRevision: conflictingReview.revision, mode: "push-pr",
+    }, paseo),
+    /未验证缺口/,
+  );
+
+  reviewUnverified = [];
+  omitScopeDetails = true;
+  await runner.requestChanges({
+    runId: revised.id,
+    expectedRevision: conflictingReview.revision,
+    feedback: "Re-review with the new evidence",
+    selectedAdvisories: [],
+  }, paseo);
+  await runner.waitForIdle(revised.id);
+  const updated = (await runner.getRun(revised.id))!;
+  assert.equal(prOpenCalls, 2);
+  assert.equal(updated.prNumber, firstReview.prNumber);
+  assert.deepEqual(updated.review?.scopeNotes, []);
 });
 
 test("conversation notifications queue delivers key transitions safely via injected storage, enforces origin workspace check, flushes on restart recovery, and closes cleanly", async (t) => {
@@ -6278,6 +6368,7 @@ test("conversation notifications queue delivers key transitions safely via injec
     },
   };
 
+  const scopeDetail = "Verify the PR in a later stage";
   const sentMessages: Array<{ agentId: string; message: string; messageId?: string }> = [];
   let supervisorOnline = true;
   let supervisorAgentIdOverride: string | undefined = undefined;
@@ -6309,6 +6400,7 @@ test("conversation notifications queue delivers key transitions safely via injec
           blockers: [],
           advisories: [],
           unverified: [],
+          scopeNotes: [{ kind: "later-stage", detail: scopeDetail }],
           commitSha: "b".repeat(40),
         });
       }
@@ -6474,6 +6566,7 @@ test("conversation notifications queue delivers key transitions safely via injec
   );
   assert.equal(sentMessages.length, 3);
   assert.match(sentMessages[2]!.message, /\[软件工厂｜完成\]/);
+  assert.ok(sentMessages.every(({ message }) => !message.includes(scopeDetail)));
 });
 
 test("all four single-repo and multi-repo PR stop exits record pr_ready with truthful CI status and notify supervisor once", async (t) => {

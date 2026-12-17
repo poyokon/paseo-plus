@@ -1128,6 +1128,16 @@ function ConversationCardContent({
               </View>
             ) : null}
 
+            {activeRun.review?.scopeNotes?.length ? (
+              <View style={{ gap: 2 }}>
+                <Text style={{ color: t.muted, fontSize: 11, fontWeight: "600" }}>后续与范围说明</Text>
+                {activeRun.review?.scopeNotes.map((note, idx) => (
+                  <Text key={idx} selectable style={{ color: t.muted, fontSize: font.small, lineHeight: 18 }}>
+                    {note.kind === "later-stage" ? "后续核验" : "约定范围外"} · {note.detail}
+                  </Text>
+                ))}
+              </View>
+            ) : null}
             {activeRun.confirmedConstraints.length > 0 ? (
               <View style={{ gap: 2 }}>
                 <Text style={{ color: t.muted, fontSize: 11, fontWeight: "600" }}>
