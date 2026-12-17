@@ -4,13 +4,13 @@ export const GITHUB_REVIEW_QUERY = `query($owner: String!, $name: String!, $numb
   repository(owner: $owner, name: $name) {
     nameWithOwner
     pullRequest(number: $number) {
-      number state headRefOid headRefName baseRefName reviewDecision
+      number state isDraft headRefOid headRefName baseRefName reviewDecision
       headRepository { nameWithOwner }
       author { __typename ... on Node { id } }
       reviews(first: 100) {
         totalCount pageInfo { hasNextPage }
         nodes {
-          id state submittedAt
+          id state submittedAt authorCanPushToRepository
           author { __typename ... on Node { id } }
           commit { oid }
         }
@@ -28,6 +28,7 @@ const review = z.object({
   id: z.string().min(1),
   state: z.enum(["APPROVED", "CHANGES_REQUESTED", "DISMISSED", "COMMENTED", "PENDING"]),
   author: identity.nullable(),
+  authorCanPushToRepository: z.unknown().optional(),
   submittedAt: z.string().nullable(),
   commit: z.object({ oid: z.string().regex(/^[a-f0-9]{40}$/i) }).nullable(),
 });
@@ -46,6 +47,7 @@ const snapshot = z.object({
       pullRequest: z.object({
         number: z.number(),
         state: z.string(),
+        isDraft: z.unknown().optional(),
         headRefOid: z.string(),
         headRefName: z.string(),
         baseRefName: z.string(),
@@ -88,6 +90,7 @@ export function evaluateGitHubReview(
   ) {
     return "评审证据与当前开放 PR 的仓库、编号、分支或 HEAD 不一致";
   }
+  if (pr.isDraft !== false) return "PR 处于草稿状态或草稿状态未知，请确认 PR 已可供评审";
 
   const threads = parseCompleteNodes(pr.reviewThreads, thread);
   if (!threads) return "讨论记录未知或分页不完整";
@@ -98,20 +101,34 @@ export function evaluateGitHubReview(
   const reviews = parseCompleteNodes(pr.reviews, review);
   if (!reviews) return "评审记录未知或分页不完整";
 
-  const latestByReviewer = new Map<string, { state: string; authorType: string; head: string | null; submittedAt: number; ambiguous: boolean }>();
-  for (const { author, state, submittedAt, commit } of reviews) {
+  const latestByReviewer = new Map<string, {
+    state: string;
+    authorType: string;
+    pushPermission: boolean | null;
+    head: string | null;
+    submittedAt: number;
+    ambiguous: boolean;
+  }>();
+  for (const { author, state, submittedAt, commit, authorCanPushToRepository } of reviews) {
     if (state === "COMMENTED" || state === "PENDING") continue;
     const time = submittedAt === null ? NaN : Date.parse(submittedAt);
     if (!author || !Number.isFinite(time)) return "正式评审缺少可核对的身份或提交时间";
     if (author.id === pr.author.id) continue;
     const head = commit?.oid.toLowerCase() ?? null;
+    const pushPermission =
+      author.__typename === "User" && typeof authorCanPushToRepository === "boolean"
+        ? authorCanPushToRepository
+        : null;
     const previous = latestByReviewer.get(author.id);
     if (previous && previous.submittedAt > time) continue;
     if (previous && previous.submittedAt === time) {
-      previous.ambiguous ||= previous.state !== state || previous.head !== head || previous.authorType !== author.__typename;
+      previous.ambiguous ||= previous.state !== state || previous.head !== head ||
+        previous.authorType !== author.__typename || previous.pushPermission !== pushPermission;
       continue;
     }
-    latestByReviewer.set(author.id, { state, authorType: author.__typename, head, submittedAt: time, ambiguous: false });
+    latestByReviewer.set(author.id, {
+      state, authorType: author.__typename, pushPermission, head, submittedAt: time, ambiguous: false,
+    });
   }
 
   const latest = [...latestByReviewer.entries()].map(([id, opinion]) => ({ id, ...opinion }));
@@ -120,7 +137,7 @@ export function evaluateGitHubReview(
   if (latest.some(({ state }) => state === "DISMISSED")) return "最新正式评审已被撤销";
   const approvals = latest.filter(({ state, head }) =>
     state === "APPROVED" && head === expected.head.toLowerCase());
-  if (approvals.some(({ authorType }) => authorType === "User")) return null;
+  if (approvals.some(({ authorType, pushPermission }) => authorType === "User" && pushPermission === true)) return null;
   const candidateBotIds = approvals.filter(({ authorType }) => authorType === "Bot").map(({ id }) => id);
   return candidateBotIds.length > 0 ? { candidateBotIds } : "当前 HEAD 缺少独立评审人的正式批准";
 }

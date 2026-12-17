@@ -4523,10 +4523,13 @@ export class FactoryRunner {
     let completed: FactoryRun | null;
     const mergeRun = mergeCheck.run;
     const strictMerge = mergeRun.stopAt === "merge";
+    const getMergedRepo = (projectId: string) =>
+      this.runs.get(runId)?.repos.find((repo) => repo.projectId === projectId && repo.merged);
     const mergeInputForRepo = ({ repo, pr }: (typeof openedPrs)[number]): Parameters<typeof mergePrAndCleanup>[0] => {
       const repoMeta = meta?.repos?.get(repo.projectId);
       const synthRun = {
         ...(this.runs.get(runId) ?? mergeRun),
+        stopAt: mergeRun.stopAt,
         workspaceId: repo.workspaceId,
         cwd: repo.cwd,
         branch: repo.branch,
@@ -4556,6 +4559,7 @@ export class FactoryRunner {
     try {
       if (strictMerge) {
         for (const entry of openedPrs) {
+          if (getMergedRepo(entry.repo.projectId)) continue;
           try {
             await this.preflightPrMergeImpl(mergeInputForRepo(entry));
           } catch (error) {
@@ -4588,8 +4592,8 @@ export class FactoryRunner {
       }
 
       for (const { repo, pr } of openedPrs) {
-        const liveRepo = this.runs.get(runId)?.repos.find((item) => item.projectId === repo.projectId);
-        if (liveRepo?.merged) {
+        const liveRepo = getMergedRepo(repo.projectId);
+        if (liveRepo) {
           repoDeliveries.push({
             projectId: liveRepo.projectId,
             projectName: liveRepo.projectName,

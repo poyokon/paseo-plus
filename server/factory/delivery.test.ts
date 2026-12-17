@@ -1415,6 +1415,7 @@ test("mergePrAndCleanup enforces strict pre-merge SHA/branch/target/CI gate and 
   const approval = {
     id: "approval",
     state: "APPROVED",
+    authorCanPushToRepository: true,
     author: reviewer,
     submittedAt: "2026-12-18T02:00:00Z",
     commit: { oid: headSha },
@@ -1470,6 +1471,7 @@ test("mergePrAndCleanup enforces strict pre-merge SHA/branch/target/CI gate and 
           nameWithOwner: "org/repo",
           pullRequest: {
             ...validSnapshot,
+            isDraft: false,
             reviewDecision: null,
             number: 101,
             headRepository: { nameWithOwner: "org/repo" },
@@ -1528,7 +1530,7 @@ test("mergePrAndCleanup enforces strict pre-merge SHA/branch/target/CI gate and 
   }
 
   const bot = { id: "BOT_trusted", __typename: "Bot", login: "review-app" };
-  const botApproval = { ...approval, author: bot };
+  const botApproval = { ...approval, author: bot, authorCanPushToRepository: false };
   const trustedVariable = { name: "PASEO_TRUSTED_REVIEWER_ID", value: bot.id };
   const botCases: Array<{
     label: string;
@@ -1553,6 +1555,12 @@ test("mergePrAndCleanup enforces strict pre-merge SHA/branch/target/CI gate and 
       label: `platform decision ${decision} overrides approval`, decision, variable: trustedVariable, skipLookup: true,
     })),
     { label: "independent User needs no App trust", approved: true, reviews: [approval, objection], skipLookup: true },
+    { label: "User without push permission cannot short-circuit trusted Bot", approved: true, variable: trustedVariable,
+      reviews: [{ ...approval, authorCanPushToRepository: false }, { ...botApproval, id: "bot-approval" }] },
+    { label: "User with push permission short-circuits Bot lookup", approved: true, skipLookup: true,
+      reviews: [approval, { ...botApproval, id: "bot-approval" }] },
+    { label: "Bot with push permission still needs repository trust",
+      reviews: [{ ...botApproval, authorCanPushToRepository: true }] },
   ];
   for (const item of botCases) {
     await t.test(item.label, async () => {
@@ -1574,6 +1582,9 @@ test("mergePrAndCleanup enforces strict pre-merge SHA/branch/target/CI gate and 
       });
       if (item.approved) {
         assert.equal((await result).merged, true);
+        const query = calls.find(({ command, args }) => command === "gh" && args[1] === "graphql")?.args[5] ?? "";
+        assert.match(query, /\bauthorCanPushToRepository\b/);
+        assert.match(query, /\bisDraft\b/);
       } else {
         await assert.rejects(result, /评审.*重试/);
       }
@@ -1585,6 +1596,18 @@ test("mergePrAndCleanup enforces strict pre-merge SHA/branch/target/CI gate and 
   }
 
   const evidenceCases: Array<[string, Record<string, unknown> | Error, RegExp]> = [
+    ["draft PR", { isDraft: true }, /草稿/],
+    ["unknown draft status", { isDraft: undefined }, /草稿/],
+    ["non-boolean draft status", { isDraft: "false" }, /草稿/],
+    ...[false, undefined, "true"].map((permission): [string, Record<string, unknown>, RegExp] =>
+      [`reject User approval with permission=${String(permission)} (${typeof permission})`,
+        { reviews: connection([{ ...approval, authorCanPushToRepository: permission }]) }, /缺少独立评审/]),
+    ["conflicting User permissions at the same second", {
+      reviews: connection([approval, { ...approval, id: "permission-conflict", authorCanPushToRepository: false }]),
+    }, /最新正式意见/],
+    ["conflicting formal states at the same second", {
+      reviews: connection([approval, { ...objection, submittedAt: approval.submittedAt }]),
+    }, /最新正式意见/],
     ["other PR", { number: 102 }, /不一致/],
     ["fork", { headRepository: { nameWithOwner: "fork/repo" } }, /不一致/],
     ["head changed after CI lookup", { headRefOid: otherSha }, /不一致/],
@@ -1610,7 +1633,7 @@ test("mergePrAndCleanup enforces strict pre-merge SHA/branch/target/CI gate and 
   ];
   for (const [label, evidence, pattern] of evidenceCases) {
     await t.test(label, async () => {
-      const { calls, exec } = makeGateExec(validSnapshot, undefined, evidence);
+      const { calls, exec } = makeGateExec(validSnapshot, new Error("unexpected simulated merge"), evidence);
       await assert.rejects(() => mergePrAndCleanup({
         run: { ...makeDeliverableRun(worktreeDir, branch, baseSha), stopAt: "merge", worktreeIsolated: true },
         platform: "github",
