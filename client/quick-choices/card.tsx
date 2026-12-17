@@ -5,6 +5,7 @@ import { Icon, Markdown, TextInput, useToast } from "@getpaseo/plugin/client/ui"
 import { useCallback, useMemo, useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import {
+  formatMultiQuestionHeading,
   parseChoicesBlock,
   type NormalizedChoiceOption,
   type NormalizedChoiceQuestion,
@@ -309,13 +310,10 @@ function ChoicesCardContent({
           const selectedSet = new Set(answer?.selectedKeys ?? []);
           const otherText = answer?.otherText ?? "";
           const otherExpanded = Boolean(state.otherOpen[question.id]) || otherText.length > 0;
-          const questionTitle = question.title
-            ? spec.questions.length > 1
-              ? `${qIndex + 1}. ${question.title}`
-              : question.title
-            : spec.questions.length > 1
-              ? `${qIndex + 1}. 问题 ${qIndex + 1}`
-              : undefined;
+          const questionTitle =
+            spec.questions.length > 1
+              ? `${qIndex + 1}. ${formatMultiQuestionHeading(question.title, qIndex)}`
+              : question.title;
 
           return (
             <View key={question.id} style={{ gap: space.sm }}>

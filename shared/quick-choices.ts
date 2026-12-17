@@ -467,6 +467,13 @@ function resolveSelectedOptions(
   return question.mode === "single" ? matched.slice(0, 1) : matched;
 }
 
+const LEADING_QUESTION_NUMBER = /^(?:\(\d+\)|（\d+）|\d+(?:[.．](?!\d)|[)）、]))\s*/;
+
+export function formatMultiQuestionHeading(title: string | undefined, index: number): string {
+  const cleaned = title?.trim().replace(LEADING_QUESTION_NUMBER, "").trim();
+  return cleaned && cleaned.length > 0 ? cleaned : `问题 ${index + 1}`;
+}
+
 export function formatChoicesSubmissionReply(
   spec: NormalizedChoicesSpec,
   answers: ChoicesAnswersMap,
@@ -508,7 +515,7 @@ export function formatChoicesSubmissionReply(
     if (otherText) {
       parts.push(`其他：${otherText}`);
     }
-    const heading = question.title ?? `问题 ${i + 1}`;
+    const heading = formatMultiQuestionHeading(question.title, i);
     lines.push(`${i + 1}. ${heading}：${parts.join("；")}`);
   }
 
