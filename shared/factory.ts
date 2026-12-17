@@ -132,6 +132,15 @@ export const FACTORY_PR_MERGE_METHOD_LABELS: Record<FactoryPrMergeMethod, string
   merge: "Merge 合并提交",
 };
 
+export const FACTORY_STOP_ATS = ["preview", "pr", "merge"] as const;
+export const FactoryStopAtSchema = z.enum(FACTORY_STOP_ATS);
+export type FactoryStopAt = z.infer<typeof FactoryStopAtSchema>;
+export const FACTORY_STOP_AT_LABELS: Record<FactoryStopAt, string> = {
+  preview: "预览后停住",
+  pr: "创建 PR 后停住",
+  merge: "自动合并并清理",
+};
+
 export const FACTORY_DOCKER_ROLES = ["preview", "staging"] as const;
 export const FactoryDockerRoleSchema = z.enum(FACTORY_DOCKER_ROLES);
 export type FactoryDockerRole = z.infer<typeof FactoryDockerRoleSchema>;
@@ -609,6 +618,7 @@ export const FactoryRunSchema = z.object({
   worktreeIsolated: z.boolean().default(true),
   autopilot: z.boolean().default(false),
   autoMergePr: z.boolean().default(true),
+  stopAt: FactoryStopAtSchema.nullable().default(null),
   previewEnvId: nullableString.default(null),
   previewEnvName: nullableString.default(null),
   stagingEnvId: nullableString.default(null),
@@ -620,6 +630,7 @@ export const FactoryRunSchema = z.object({
   baseSha: nullableString.default(null),
   title: z.string(),
   requirement: z.string(),
+  requirementRevision: z.number().int().positive().default(1),
   phase: FactoryPhaseSchema,
   status: FactoryStatusSchema,
   plan: FactoryPlanSchema.nullable().default(null),
@@ -637,6 +648,9 @@ export const FactoryRunSchema = z.object({
   activeSlot: FactorySlotSchema.nullable().default(null),
   activeAgentId: nullableString.default(null),
   leadAgentId: nullableString.default(null),
+  originAgentId: nullableString.default(null),
+  originWorkspaceId: nullableString.default(null),
+  conversationLaunchKey: z.string().regex(/^[0-9a-f]{64}$/).nullable().default(null),
   lastError: nullableString.default(null),
   delivery: FactoryDeliverySchema.nullable().default(null),
   events: z.array(FactoryEventSchema).default([]),
@@ -867,6 +881,8 @@ export const factoryStartRunRpc = defineRpc({
     repoTargets: z.array(FactoryStartRepoSpecSchema).max(8).optional(),
     workspaceId: z.string().min(1).optional(),
     sourceAgentId: z.string().min(1).optional(),
+    originAgentId: z.string().trim().min(1).optional(),
+    originWorkspaceId: z.string().trim().min(1).optional(),
     executionKindHint: FactoryExecutionKindSchema.optional(),
     title: z.string().trim().max(120).optional(),
     requirement: z.string().refine((value) => value.trim().length > 0, "请提供文字需求"),
@@ -875,6 +891,7 @@ export const factoryStartRunRpc = defineRpc({
     stagingEnvId: nullableString.optional(),
     autopilot: z.boolean().optional(),
     autoMergePr: z.boolean().optional(),
+    stopAt: FactoryStopAtSchema.optional(),
     approvedPlan: FactoryPlanSchema.optional(),
     skipPlanConfirm: z.boolean().optional(),
   }).refine(

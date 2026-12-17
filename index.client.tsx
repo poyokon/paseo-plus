@@ -1,6 +1,15 @@
-import type { PluginButtonRegistration, PluginClientContext, PluginText } from "@getpaseo/plugin/client";
+import type {
+  PluginButtonRegistration,
+  PluginClientContext,
+  PluginText,
+  PluginWorkspaceCommandContext,
+} from "@getpaseo/plugin/client";
 import { AutoReviewSettingsScreen } from "./client/auto-review-settings";
 import { AutoTitleSettingsScreen } from "./client/auto-title/settings-screen";
+import { ConversationCard } from "./client/factory/conversation-card";
+import { conversationRuns, conversationSummary } from "./client/factory/conversation-model";
+import { registerConversationPill } from "./client/factory/conversation-pill";
+import { registerConversationTimeline } from "./client/factory/conversation-timeline";
 import { FactoryPanel } from "./client/factory/panel";
 import { FactoryScreen, FactorySidebarItem } from "./client/factory/screen";
 import { FactorySettingsScreen } from "./client/factory/settings";
@@ -36,6 +45,7 @@ import {
   FACTORY_SETTINGS_ID,
   factoryStartRunRpc,
 } from "./shared/factory";
+import { parseFactoryCard } from "./shared/factory-card";
 import {
   FINGERPRINT_PANEL_ID,
   FINGERPRINT_SETTINGS_ID,
@@ -54,6 +64,38 @@ import {
 } from "./shared/quick-choices";
 import { SECRET_INPUT_PANEL_ID } from "./shared/secret-input";
 import { SIDEBAR_VIEW_ID } from "./shared/sidebar-view";
+
+type FactorySlashOrigin = {
+  originAgentId: string;
+  originWorkspaceId: string;
+};
+
+function normalizeNonEmptyId(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function resolveFactorySlashOrigin(
+  commandContext: PluginWorkspaceCommandContext,
+): FactorySlashOrigin | null {
+  const workspaceId = normalizeNonEmptyId(commandContext.workspace?.id);
+  if (!workspaceId || !("agent" in commandContext)) return null;
+  const candidate = (commandContext as { agent?: unknown }).agent;
+  if (typeof candidate !== "object" || candidate === null || Array.isArray(candidate)) {
+    return null;
+  }
+  const record = candidate as Record<string, unknown>;
+  const agentId = normalizeNonEmptyId(record.id);
+  const agentWorkspaceId = normalizeNonEmptyId(record.workspaceId);
+  if (!agentId || !agentWorkspaceId || agentWorkspaceId !== workspaceId) {
+    return null;
+  }
+  return {
+    originAgentId: agentId,
+    originWorkspaceId: workspaceId,
+  };
+}
 
 function registerFactoryHeaderButtons(client: PluginClientContext) {
   const buttons = new Map<string, PluginButtonRegistration<PluginText>>();
@@ -173,21 +215,35 @@ export default function contribute(client: PluginClientContext) {
     description: "在当前工作区启动软件工厂负责人调查并打开并排成果单",
     argumentHint: "[需求描述，留空则打开并排成果单]",
     context: "workspace",
-    async onSubmit({ workspace, workspaceLayout, rpc, args }) {
+    async onSubmit(commandContext) {
+      const { workspace, workspaceLayout, rpc, args } = commandContext;
       const requirement = args.trim();
       if (!requirement) {
         openFactoryPanel(workspaceLayout);
         return;
       }
+      const origin = resolveFactorySlashOrigin(commandContext);
       const { run } = await rpc(factoryStartRunRpc, {
         workspaceId: workspace.id,
         requirement,
+        ...(origin
+          ? {
+              originAgentId: origin.originAgentId,
+              originWorkspaceId: origin.originWorkspaceId,
+              stopAt: "preview" as const,
+            }
+          : {}),
       });
       openFactoryPanel(workspaceLayout, run.id);
     },
   });
   const removeFactoryHeaderButtons = registerFactoryHeaderButtons(client);
   const stopFactoryStore = connectFactoryStore(client);
+  const removeConversationTimeline = registerConversationTimeline(client, ConversationCard, parseFactoryCard);
+  const removeConversationPill = registerConversationPill(client, ConversationCard, {
+    conversationRuns,
+    conversationSummary,
+  });
   const removeRepository = client.addNewWorkspaceItem({ id: "repository", Component: RepositoryField });
   const removeIsolation = client.addNewWorkspaceItem({ id: "repository-isolation", Component: RepositoryIsolationField });
   const removeSettings = client.addSettingsScreen({
@@ -396,6 +452,8 @@ export default function contribute(client: PluginClientContext) {
     removeQuickChoicesTextRenderer();
     removeQuickChoicesBlockRenderer();
     removeQuickChoicesTransformer();
+    removeConversationPill();
+    removeConversationTimeline();
     stopFactoryStore();
     removeFactoryHeaderButtons();
     removeFactorySlashCommand();

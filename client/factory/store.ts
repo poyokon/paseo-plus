@@ -465,11 +465,26 @@ export function createFactoryStore(
     initialized = true;
   }
 
+  function assertWritable(): void {
+    if (feed.connectionState === "connected" && feed.error === null) {
+      return;
+    }
+    const message =
+      feed.connectionState === "reconnecting"
+        ? "软件工厂正在重连，当前为只读状态"
+        : feed.error
+          ? `软件工厂连接异常，当前为只读状态：${feed.error}`
+          : "软件工厂尚未连接到主机";
+    publish({ actionError: message });
+    throw new Error(message);
+  }
+
   async function runAction<T>(
     runIds: readonly string[],
     fallbackError: string,
     executor: () => Promise<T>,
   ): Promise<T> {
+    assertWritable();
     if (feed.actionError !== null) {
       publish({ actionError: null });
     }
@@ -490,6 +505,7 @@ export function createFactoryStore(
     buildOptimistic: (base: FactoryRun, nowIso: string) => FactoryRun,
     executor: () => Promise<FactoryRun>,
   ): Promise<FactoryRun> {
+    assertWritable();
     const base = confirmedSnapshot?.runs.find((item) => item.id === runId) ?? null;
     const token = ++optimisticSeq;
     if (base) {
@@ -508,22 +524,23 @@ export function createFactoryStore(
       }
       return false;
     };
-    return runAction([runId], fallbackError, async () => {
-      try {
+    try {
+      return await runAction([runId], fallbackError, async () => {
         const confirmed = await executor();
         clearOptimistic();
         applyRun(confirmed);
         return confirmed;
-      } catch (error) {
-        if (clearOptimistic()) {
-          publish({ snapshot: projectSnapshot(confirmedSnapshot) });
-        }
-        throw error;
+      });
+    } catch (error) {
+      if (clearOptimistic()) {
+        publish({ snapshot: projectSnapshot(confirmedSnapshot) });
       }
-    });
+      throw error;
+    }
   }
 
   async function startRun(input: FactoryStartRunInput): Promise<FactoryRun> {
+    assertWritable();
     if (feed.actionError !== null) {
       publish({ actionError: null });
     }
@@ -928,7 +945,7 @@ const installations = new WeakMap<PluginClientContext, FactoryStore>();
 const StoreContext = createContext<FactoryStore | null>(null);
 export const factorySettingsRpc = settingsRpc(factorySettings.id);
 
-function installationStore(client: PluginClientContext): FactoryStore {
+export function installationStore(client: PluginClientContext): FactoryStore {
   let store = installations.get(client);
   if (!store) {
     store = createFactoryStore(client);

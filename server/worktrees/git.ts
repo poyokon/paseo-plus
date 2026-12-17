@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { z } from "zod";
-import { parseRemotePlatform, PROTECTED_BRANCH_NAMES, type DeliveryCommandRunner } from "../factory/delivery";
+import { parseRemotePlatform, isProtectedBranchName, type DeliveryCommandRunner } from "../factory/delivery";
 
 const exec = promisify(execFile);
 const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")));
@@ -29,7 +29,7 @@ export function registrations(output: string) {
 
 export function protectedName(branch: string) {
   const name = branch.toLowerCase();
-  return PROTECTED_BRANCH_NAMES.has(name) || /^(release|production|protected|hotfix|stable|staging)(\/|$)/.test(name);
+  return isProtectedBranchName(name) || /^(production|protected|hotfix|stable|staging)(\/|$)/.test(name);
 }
 
 const sha = z.string().regex(/^[a-f0-9]{40,64}$/);

@@ -56,6 +56,7 @@ async function currentTurn(handle: Handle, { agent, request }: Event, signal: Ab
   if (snapshot.cwd !== agent.cwd) return { ok: false, skip: "cwd", ...meta };
   if (snapshot.workspaceId !== agent.workspaceId) return { ok: false, skip: "workspace", ...meta };
   if (Boolean(snapshot.background) !== Boolean(checks)) return { ok: false, skip: "background", ...meta };
+  if (!checks && snapshot.labels?.["paseo-plus.factory-run"] !== undefined) return { ok: false, skip: "no_factory_worker", ...meta };
   if (checks?.runId && (snapshot.labels["paseo-plus.factory-run"] !== checks.runId ||
       snapshot.labels["paseo-plus.factory-role"] !== checks.role)) return { ok: false, skip: "worker_identity", ...meta };
   if (snapshot.internal || snapshot.archivedAt) return { ok: false, skip: "archived_or_internal", ...meta };

@@ -1,3 +1,4 @@
+import { isCheckFailed, latestCheckRunsByCommand } from "../../shared/factory-evidence";
 import {
   FACTORY_PHASE_LABELS,
   FACTORY_RISK_LEVEL_LABELS,
@@ -20,6 +21,8 @@ import {
   type FactorySettings,
   type FactorySlot,
 } from "../../shared/factory";
+
+export { isCheckFailed };
 
 export const HUMAN_PHASE_LABELS: Record<"prepare" | "build" | "review", string> = {
   prepare: "定方向",
@@ -694,28 +697,6 @@ export function safeUrl(value: string | null | undefined): string | null {
   }
 }
 
-function latestCheckRunsByCommand(checkRuns: readonly FactoryCheckRun[]): FactoryCheckRun[] {
-  const latestByCommand = new Map<string, { run: FactoryCheckRun; timestamp: number; index: number }>();
-  for (let index = 0; index < checkRuns.length; index++) {
-    const checkRun = checkRuns[index];
-    const command = checkRun.command.trim();
-    if (!command) continue;
-    const key = `${checkRun.repoId ?? ""}::${command}`;
-    const timestamp = parseTimestamp(checkRun.at);
-    const previous = latestByCommand.get(key);
-    if (
-      !previous ||
-      timestamp > previous.timestamp ||
-      (timestamp === previous.timestamp && index > previous.index)
-    ) {
-      latestByCommand.set(key, { run: checkRun, timestamp, index });
-    }
-  }
-  return [...latestByCommand.values()]
-    .sort((left, right) => left.index - right.index)
-    .map((entry) => entry.run);
-}
-
 function buildPreviewState(run: Pick<FactoryRun, "preview">): AcceptancePreviewState {
   if (!run.preview) {
     return {
@@ -765,8 +746,8 @@ function buildPreviewState(run: Pick<FactoryRun, "preview">): AcceptancePreviewS
 
 export function buildAcceptanceSummary(run: FactoryRun): AcceptanceSummary {
   const latestChecks = latestCheckRunsByCommand(run.checkRuns);
-  const verifiedChecks = latestChecks.filter((check) => check.exitCode === 0);
-  const failedChecks = latestChecks.filter((check) => check.exitCode !== 0);
+  const verifiedChecks = latestChecks.filter((check) => !isCheckFailed(check));
+  const failedChecks = latestChecks.filter(isCheckFailed);
   const previewState = buildPreviewState(run);
   const blockers = dedupeStrings(run.review?.blockers ?? []);
   const advisories = dedupeStrings(run.review?.advisories ?? []);
@@ -1306,8 +1287,10 @@ export function detectRunStall(
   };
 }
 
-export function buildAcceptanceProofBrief(run: FactoryRun): AcceptanceProofBrief {
-  const summary = buildAcceptanceSummary(run);
+export function buildAcceptanceProofBrief(
+  run: FactoryRun,
+  summary = buildAcceptanceSummary(run),
+): AcceptanceProofBrief {
   const totalChecks = summary.verifiedChecks.length + summary.failedChecks.length;
   const rawHeadline =
     run.build?.summary?.trim() ||
@@ -1419,8 +1402,11 @@ export type KanbanBoard = {
   totalCount: number;
 };
 
-export function buildArtifactStats(run: FactoryRun, nowMs = Date.now()): ArtifactStats {
-  const acceptance = buildAcceptanceSummary(run);
+export function buildArtifactStats(
+  run: FactoryRun,
+  nowMs = Date.now(),
+  acceptance = buildAcceptanceSummary(run),
+): ArtifactStats {
   const files: FactoryDiffFile[] =
     run.diffStats && run.diffStats.files.length > 0
       ? run.diffStats.files
@@ -1490,8 +1476,15 @@ export function buildArtifactStats(run: FactoryRun, nowMs = Date.now()): Artifac
     dotTone = "warning";
     roleLabel = questionCount > 0 ? `待回复 · ${questionCount} 问` : "待启动";
   } else if (run.phase === "review" && run.status === "ready") {
-    dotTone = blockerCount > 0 ? "danger" : checksPassed > 0 ? "success" : "warning";
-    roleLabel = blockerCount > 0 ? `${blockerCount} 阻塞` : checksPassed > 0 ? "可验收" : "未检查";
+    dotTone = blockerCount > 0 || checksFailed > 0 ? "danger" : checksPassed > 0 ? "success" : "warning";
+    roleLabel =
+      blockerCount > 0
+        ? `${blockerCount} 阻塞`
+        : checksFailed > 0
+          ? "检查未通过"
+          : checksPassed > 0
+            ? "可验收"
+            : "未检查";
   } else if (run.status === "running") {
     dotTone = "info";
     if (run.activeSlot === "planner") {

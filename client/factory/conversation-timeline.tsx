@@ -1,0 +1,270 @@
+import type { PluginTimelineItem, PluginTimelineTransformResult } from "@getpaseo/plugin";
+import type {
+  PluginClientContext,
+  PluginHostProps,
+  PluginTimelineItemProps,
+} from "@getpaseo/plugin/client";
+import { Markdown } from "@getpaseo/plugin/client/ui";
+import type { ComponentType } from "react";
+import { View } from "react-native";
+import { z } from "zod";
+import {
+  QUICK_CHOICES_BLOCK_KIND,
+  QUICK_CHOICES_TIMELINE_VERSION,
+  segmentQuickChoicesMessage,
+  type QuickChoicesBlockData,
+} from "../../shared/quick-choices";
+import { withFactoryStore } from "./store";
+
+export const FACTORY_CONVERSATION_TRANSFORMER_ID = "paseo-plus-factory-conversation";
+export const FACTORY_CONVERSATION_CARD_KIND = "paseo-plus-factory-card";
+export const FACTORY_CONVERSATION_TEXT_KIND = "paseo-plus-factory-text";
+export const FACTORY_CONVERSATION_TIMELINE_VERSION = 1;
+
+const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
+
+export const factoryConversationCardDataSchema = z.object({
+  runId: z
+    .string()
+    .trim()
+    .min(1)
+    .refine((value) => !CONTROL_CHAR_RE.test(value), "runId must not contain control characters"),
+});
+export type FactoryConversationCardData = z.infer<typeof factoryConversationCardDataSchema>;
+
+export const factoryConversationTextDataSchema = z.object({
+  text: z.string(),
+});
+export type FactoryConversationTextData = z.infer<typeof factoryConversationTextDataSchema>;
+
+export type FactoryCardParseResult = {
+  runId: string;
+  before: string;
+  after: string;
+};
+
+export type ParseFactoryCard = (text: string) => FactoryCardParseResult | null;
+
+export type ConversationFactoryCardProps = {
+  agentId: string;
+  runId: string;
+  theme: PluginHostProps["theme"];
+};
+
+function normalizeRunId(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (trimmed.length === 0 || CONTROL_CHAR_RE.test(trimmed)) return null;
+  return trimmed;
+}
+
+function trimBlankEdgeLines(text: string): string {
+  const lines = text.replace(/\r\n?/g, "\n").split("\n");
+  let start = 0;
+  let end = lines.length;
+  while (start < end && lines[start].trim().length === 0) {
+    start += 1;
+  }
+  while (end > start && lines[end - 1].trim().length === 0) {
+    end -= 1;
+  }
+  return lines.slice(start, end).join("\n");
+}
+
+function parseValidatedFactoryCard(
+  text: string,
+  parseFactoryCard: ParseFactoryCard,
+): FactoryCardParseResult | null {
+  if (typeof parseFactoryCard !== "function") return null;
+  let parsed: unknown;
+  try {
+    parsed = parseFactoryCard(text);
+  } catch {
+    return null;
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    return null;
+  }
+  const candidate = parsed as Record<string, unknown>;
+  const runId = normalizeRunId(candidate.runId);
+  if (!runId) return null;
+  if (typeof candidate.before !== "string" || typeof candidate.after !== "string") {
+    return null;
+  }
+  return {
+    runId,
+    before: candidate.before,
+    after: candidate.after,
+  };
+}
+
+function appendTextOrQuickChoicesItems(
+  items: PluginTimelineItem[],
+  rawText: string,
+  messageId: string | undefined,
+  counters: { textIndex: number; choiceFenceIndex: number },
+): void {
+  if (rawText.trim().length === 0) return;
+
+  const segments = segmentQuickChoicesMessage(rawText, "complete");
+  const hasChoices = segments.some((segment) => segment.kind === "choices");
+
+  if (!hasChoices) {
+    const text = trimBlankEdgeLines(rawText);
+    if (text.length === 0) return;
+    const textIndex = counters.textIndex;
+    counters.textIndex += 1;
+    const data: FactoryConversationTextData = { text };
+    items.push({
+      type: "plugin",
+      id: messageId ? `${messageId}:factory-text:${textIndex}` : `factory-text:${textIndex}`,
+      kind: FACTORY_CONVERSATION_TEXT_KIND,
+      version: FACTORY_CONVERSATION_TIMELINE_VERSION,
+      data,
+    });
+    return;
+  }
+
+  for (const segment of segments) {
+    if (segment.kind === "choices") {
+      const fenceIndex = counters.choiceFenceIndex;
+      counters.choiceFenceIndex += 1;
+      const data: QuickChoicesBlockData = {
+        code: segment.code,
+        complete: segment.complete,
+        fenceIndex,
+        ...(messageId !== undefined ? { messageId } : {}),
+      };
+      items.push({
+        type: "plugin",
+        id: messageId ? `${messageId}:choices:${fenceIndex}` : `choices-block:${fenceIndex}`,
+        kind: QUICK_CHOICES_BLOCK_KIND,
+        version: QUICK_CHOICES_TIMELINE_VERSION,
+        data,
+      });
+      continue;
+    }
+
+    const text = trimBlankEdgeLines(segment.text);
+    if (text.length === 0) continue;
+    const textIndex = counters.textIndex;
+    counters.textIndex += 1;
+    const data: FactoryConversationTextData = { text };
+    items.push({
+      type: "plugin",
+      id: messageId ? `${messageId}:factory-text:${textIndex}` : `factory-text:${textIndex}`,
+      kind: FACTORY_CONVERSATION_TEXT_KIND,
+      version: FACTORY_CONVERSATION_TIMELINE_VERSION,
+      data,
+    });
+  }
+}
+
+export function transformConversationTimelineMessage(
+  text: string,
+  phase: "streaming" | "complete",
+  parseFactoryCard: ParseFactoryCard,
+  messageId?: string,
+): PluginTimelineTransformResult | undefined {
+  if (phase !== "complete" || typeof text !== "string" || text.length === 0) {
+    return undefined;
+  }
+
+  const parsed = parseValidatedFactoryCard(text, parseFactoryCard);
+  if (!parsed) {
+    return undefined;
+  }
+
+  const items: PluginTimelineItem[] = [];
+  const counters = { textIndex: 0, choiceFenceIndex: 0 };
+
+  appendTextOrQuickChoicesItems(items, parsed.before, messageId, counters);
+
+  const cardData: FactoryConversationCardData = { runId: parsed.runId };
+  items.push({
+    type: "plugin",
+    id: messageId ? `${messageId}:factory-card` : `factory-card:${parsed.runId}`,
+    kind: FACTORY_CONVERSATION_CARD_KIND,
+    version: FACTORY_CONVERSATION_TIMELINE_VERSION,
+    data: cardData,
+  });
+
+  appendTextOrQuickChoicesItems(items, parsed.after, messageId, counters);
+
+  return { items };
+}
+
+function FactoryConversationTextItem({
+  item,
+}: PluginTimelineItemProps<FactoryConversationTextData>) {
+  if (item.data.text.trim().length === 0) return null;
+  return (
+    <View testID="assistant-message">
+      <Markdown>{item.data.text}</Markdown>
+    </View>
+  );
+}
+
+export function registerConversationTimeline(
+  client: PluginClientContext,
+  Card: ComponentType<ConversationFactoryCardProps>,
+  parseFactoryCard: ParseFactoryCard,
+): () => void {
+  function ConversationFactoryCardItem({
+    agentId,
+    item,
+    theme,
+  }: PluginTimelineItemProps<FactoryConversationCardData>) {
+    return <Card agentId={agentId} runId={item.data.runId} theme={theme} />;
+  }
+
+  const WrappedCardItem = withFactoryStore(client, ConversationFactoryCardItem);
+  const cleanups: Array<() => void | Promise<void>> = [];
+
+  try {
+    cleanups.push(
+      client.addTimelineRenderer({
+        kind: FACTORY_CONVERSATION_CARD_KIND,
+        version: FACTORY_CONVERSATION_TIMELINE_VERSION,
+        schema: factoryConversationCardDataSchema,
+        Component: WrappedCardItem,
+      }),
+    );
+    cleanups.push(
+      client.addTimelineRenderer({
+        kind: FACTORY_CONVERSATION_TEXT_KIND,
+        version: FACTORY_CONVERSATION_TIMELINE_VERSION,
+        schema: factoryConversationTextDataSchema,
+        Component: FactoryConversationTextItem,
+      }),
+    );
+    cleanups.push(
+      client.addTimelineTransformer({
+        id: FACTORY_CONVERSATION_TRANSFORMER_ID,
+        query: { itemType: "assistant_message" },
+        transform({ item, phase }) {
+          return transformConversationTimelineMessage(
+            item.text,
+            phase,
+            parseFactoryCard,
+            item.messageId,
+          );
+        },
+      }),
+    );
+  } catch (error) {
+    while (cleanups.length > 0) {
+      void cleanups.pop()?.();
+    }
+    throw error;
+  }
+
+  let disposed = false;
+  return () => {
+    if (disposed) return;
+    disposed = true;
+    while (cleanups.length > 0) {
+      void cleanups.pop()?.();
+    }
+  };
+}

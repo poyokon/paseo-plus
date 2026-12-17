@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
-import { registerHooks } from "node:module";
+import { registerLocalTs } from "../../test-support/local-ts.mjs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -16,25 +16,16 @@ import type {
   FactorySlot,
   FactorySnapshot,
 } from "../../shared/factory";
+import type {
+  ConversationNotificationState,
+  ConversationNotificationStorage,
+} from "./conversation-notifications";
 import type { HostChecksManager } from "./host-checks";
 import type { PaseoApi } from "./profiles";
 import type { FactoryToolHandlers } from "./tools";
 import type { PreparedInvestigationWorkspace, PreparedProjectWorktree } from "./workspace-prep";
 
-const sourceDir = new URL("../../", import.meta.url).href;
-const loader = registerHooks({
-  resolve(specifier, context, next) {
-    if (
-      context.parentURL?.startsWith(sourceDir) &&
-      !context.parentURL.includes("/node_modules/") &&
-      specifier.startsWith(".") &&
-      !specifier.endsWith(".ts")
-    ) {
-      return next(specifier + ".ts", context);
-    }
-    return next(specifier, context);
-  },
-});
+const loader = registerLocalTs();
 
 const {
   DEFAULT_FACTORY_SETTINGS,
@@ -66,6 +57,7 @@ type TurnScript = (ctx: TurnContext) => Promise<TurnOutcome | void>;
 type CreatedAgentRecord = {
   agentId: string;
   slot: FactorySlot;
+  background: boolean;
   labels: Record<string, string>;
   config: {
     provider: string;
@@ -84,6 +76,28 @@ function makeClock(start = "2026-04-01T10:00:00.000Z") {
     ms += 1000;
     return iso;
   };
+}
+
+async function waitForRunCondition(
+  label: string,
+  read: () => Promise<FactoryRun | null>,
+  predicate: (run: FactoryRun) => boolean,
+  timeoutMs = 2000,
+): Promise<FactoryRun> {
+  const deadline = Date.now() + timeoutMs;
+  let latest: FactoryRun | null = null;
+  while (Date.now() < deadline) {
+    latest = await read();
+    if (latest && predicate(latest)) return latest;
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  throw new Error(
+    `Timed out after ${timeoutMs}ms waiting for ${label} (last state: ${
+      latest
+        ? `${latest.phase}/${latest.status}/slot=${latest.activeSlot ?? "none"}/agent=${latest.activeAgentId ?? "none"}/preview=${latest.preview?.url ?? "null"}`
+        : "null"
+    })`,
+  );
 }
 
 function makeFakeProfiles() {
@@ -214,6 +228,7 @@ function createFakePaseo(
         agents: {
           create: async (options: {
             agentId: string;
+            background: boolean;
             config: CreatedAgentRecord["config"];
             labels: Record<string, string>;
             prompt: string;
@@ -234,6 +249,7 @@ function createFakePaseo(
             createdAgents.push({
               agentId: state.id,
               slot,
+              background: options.background,
               labels: { ...options.labels },
               config: structuredClone(options.config),
               prompts: [],
@@ -256,6 +272,7 @@ function createFakeHostChecks(overrides: {
     command: string;
     repoId?: string;
     repoName?: string;
+    signal?: AbortSignal;
   }) => Promise<FactoryCheckRun>;
   syncHybridPreview?: (opts: {
     runId: string;
@@ -265,6 +282,7 @@ function createFakeHostChecks(overrides: {
     previewEnvId?: string | null;
     extraEnv?: Record<string, string>;
     networkAlias?: string;
+    signal?: AbortSignal;
   }) => Promise<FactoryPreview>;
   collectWorktreeDiff?: (opts: { cwd: string; baseSha?: string | null }) => Promise<FactoryDiff>;
 } = {}) {
@@ -279,6 +297,7 @@ function createFakeHostChecks(overrides: {
       command: string;
       repoId?: string;
       repoName?: string;
+      signal?: AbortSignal;
     }): Promise<FactoryCheckRun> => {
       if (overrides.runHostCheck) return overrides.runHostCheck(opts);
       checkSeq += 1;
@@ -307,6 +326,7 @@ function createFakeHostChecks(overrides: {
       previewEnvId?: string | null;
       extraEnv?: Record<string, string>;
       networkAlias?: string;
+      signal?: AbortSignal;
     }): Promise<FactoryPreview> => {
       if (overrides.syncHybridPreview) return overrides.syncHybridPreview(opts);
       return {
@@ -512,8 +532,11 @@ test("end-to-end structured tool flow with double confirmation, plan_mode=false,
   assert.deepEqual(ready.review?.advisories, ["P2: consider extracting helper"]);
 
   assert.equal(createdAgents.length, 3);
+  assert.deepEqual(createdAgents.map((agent) => agent.slot), ["planner", "builder", "reviewer"]);
   for (const agent of createdAgents) {
+    assert.equal(agent.background, false, `${agent.slot} should be visible in its workspace`);
     assert.equal(agent.labels[FACTORY_RUN_LABEL], started.id);
+    assert.equal(agent.labels[FACTORY_SLOT_LABEL], agent.slot);
     if (agent.config.provider.startsWith("codex/")) {
       assert.equal(agent.config.options?.plan_mode, false, `plan_mode must be forced false for codex ${agent.slot}`);
     } else {
@@ -798,6 +821,7 @@ test("daemon restart recovery marks persisted running runs as interrupted and cl
 
   runner = new FactoryRunner({
     settings: async () => DEFAULT_FACTORY_SETTINGS,
+    reconcileInterruptedRun: async () => ({ outcome: "no_op", reason: "no_new_commits" }),
     store: new FactoryStore(runsPath),
     hostChecks: hostChecks.manager,
     now: makeClock("2026-04-01T11:00:00.000Z"),
@@ -932,11 +956,13 @@ test("pause followed immediately by resume while agent turn is still blocked doe
   });
 
   let runner!: InstanceType<typeof FactoryRunner>;
-  const { paseo, reloadedIds } = createFakePaseo(
+  let plannerAttempts = 0;
+  const { paseo, createdAgents, reloadedIds } = createFakePaseo(
     () => runner.getToolHandlers(),
-    async ({ agentId, slot, turnNumber, handlers }) => {
+    async ({ agentId, slot, handlers }) => {
       if (slot !== "planner") return;
-      if (turnNumber === 1) {
+      plannerAttempts += 1;
+      if (plannerAttempts === 1) {
         markTurn1Started();
         await blockedTurn;
         return { status: "idle" };
@@ -999,6 +1025,7 @@ test("pause followed immediately by resume while agent turn is still blocked doe
   assert.equal(afterResume.phase, "prepare");
   assert.equal(afterResume.status, "needs_input");
   assert.equal(afterResume.plan?.summary, "Resumed cleanly without deadlock");
+  assert.equal(createdAgents.length, 2, "pause must invalidate old planner agent so resume spawns fresh agent");
 });
 
 test("discardRun cleans up and cancels run, and deleteRuns skips running runs while deleting terminal ones", async (t) => {
@@ -2255,7 +2282,9 @@ test("headless Autopilot launched from chat skips Stage 1, auto-reworks on CI fa
     if (agentId === "lead-chat-user-1") {
       return {
         id: agentId,
-        refresh: async () => ({ agent: { id: agentId, status: "idle", archivedAt: null } }),
+        refresh: async () => ({
+          agent: { id: agentId, workspaceId: "ws-user-chat", status: "idle", archivedAt: null },
+        }),
         send: async (msg: string) => {
           leadMessages.push(msg);
         },
@@ -2294,7 +2323,8 @@ test("headless Autopilot launched from chat skips Stage 1, auto-reworks on CI fa
     hostChecks: hostChecks.manager,
     prepareInvestigation: makeFakePrepareInvestigation(dir),
     prepareWorktree: makeFakePrepareWorktree(dir),
-    openOrUpdatePr: async ({ run }) => {
+    openOrUpdatePr: async ({ run, projectCwd }) => {
+      assert.equal(projectCwd, join(dir, "main"), "single-repo openOrUpdatePr must receive meta.projectCwd");
       prOpenCalls.push(prOpenCalls.length + 1);
       return {
         platform: "github",
@@ -2375,12 +2405,16 @@ test("headless Autopilot launched from chat skips Stage 1, auto-reworks on CI fa
         questions: [],
       },
       autoMergePr: true,
+      stopAt: "merge",
     },
     paseo,
   );
   assert.equal(launched.phase, "build", "Approved plan from chat must skip Stage 1 and enter build immediately");
   assert.equal(launched.autopilot, true);
   assert.equal(launched.autoMergePr, true);
+  assert.equal(launched.stopAt, "merge");
+  assert.equal(launched.originAgentId, "lead-chat-user-1");
+  assert.equal(launched.originWorkspaceId, "ws-user-chat");
   assert.equal(launched.leadAgentId, "lead-chat-user-1");
 
   await runner.waitForIdle(launched.id);
@@ -2402,10 +2436,10 @@ test("headless Autopilot launched from chat skips Stage 1, auto-reworks on CI fa
   assert.equal(finished.delivery?.worktreeCleaned, true);
   assert.equal(finished.delivery?.workspaceArchived, true);
   assert.equal(finished.delivery?.previewReleased, true);
-  assert.equal(leadMessages.length, 1, "Original user chat must receive completion receipt");
-  assert.match(leadMessages[0]!, /全自动交付完成/);
-  assert.match(leadMessages[0]!, /https:\/\/github\.com\/org\/repo\/pull\/88/);
-  assert.match(leadMessages[0]!, /factory_deploy_staging/);
+  assert.equal(leadMessages.length, 1, "Original user chat must receive single deduplicated completion notification");
+  assert.match(leadMessages[0]!, /\[软件工厂｜完成\]/);
+  assert.ok(leadMessages[0]!.includes(launched.id));
+  assert.equal(leadMessages[0]!.includes("Add /healthz endpoint"), false, "notification must not leak raw run title");
 });
 
 test("getSessionDetail normalizes Paseo timeline entries, enforces run ownership, and degrades gracefully on fetch failure", async (t) => {
@@ -3197,7 +3231,9 @@ test("multi-repo Autopilot opens cross-linked PRs in order, skips untouched repo
     if (agentId === "lead-multi-chat") {
       return {
         id: agentId,
-        refresh: async () => ({ agent: { id: agentId, status: "idle", archivedAt: null } }),
+        refresh: async () => ({
+          agent: { id: agentId, workspaceId: "ws-chat-multi", status: "idle", archivedAt: null },
+        }),
         send: async (msg: string) => {
           leadMessages.push(msg);
         },
@@ -3278,9 +3314,14 @@ test("multi-repo Autopilot opens cross-linked PRs in order, skips untouched repo
       }
       return { stdout: "", stderr: "" };
     },
-    openOrUpdatePr: async ({ run, prBody }) => {
+    openOrUpdatePr: async ({ run, prBody, projectCwd }) => {
       openedPrOrder.push({ cwd: run.cwd, prBody });
       const isBackend = run.cwd.endsWith("proj-be");
+      assert.equal(
+        projectCwd,
+        join(dir, "main", isBackend ? "proj-be" : "proj-fe"),
+        "multi-repo openOrUpdatePr must receive repoMeta.projectCwd",
+      );
       return {
         platform: "github",
         prUrl: isBackend
@@ -3360,10 +3401,14 @@ test("multi-repo Autopilot opens cross-linked PRs in order, skips untouched repo
         questions: [],
       },
       autoMergePr: true,
+      stopAt: "merge",
     },
     paseo,
   );
   assert.equal(launched.phase, "build");
+  assert.equal(launched.stopAt, "merge");
+  assert.equal(launched.originAgentId, "lead-multi-chat");
+  assert.equal(launched.originWorkspaceId, "ws-chat-multi");
   assert.equal(launched.repos.length, 3);
 
   await runner.waitForIdle(launched.id);
@@ -3414,10 +3459,10 @@ test("multi-repo Autopilot opens cross-linked PRs in order, skips untouched repo
   assert.equal(done.repos[2]?.prNumber, null);
   assert.equal(done.repos[2]?.worktreeCleaned, true);
 
-  assert.equal(leadMessages.length, 1);
-  assert.match(leadMessages[0]!, /全自动多仓交付完成/);
-  assert.match(leadMessages[0]!, /pull\/301/);
-  assert.match(leadMessages[0]!, /pull\/402/);
+  assert.equal(leadMessages.length, 1, "multi-repo conversation run must emit single deduplicated completion notification");
+  assert.match(leadMessages[0]!, /\[软件工厂｜完成\]/);
+  assert.ok(leadMessages[0]!.includes(launched.id));
+  assert.equal(leadMessages[0]!.includes("三仓自动交付"), false, "notification must not leak raw run title");
 
   // Persist & reload round-trip through FactoryStore
   const reloadedRuns = await new FactoryStore(runsPath).load();
@@ -3939,4 +3984,4753 @@ test("single-repo deployStaging falls back to projectCwd (and paseo.projects.lis
   const staged = await runner.deployStaging({ runId: started.id });
   assert.equal(staged.deployment.status, "ready");
   assert.deepEqual(deployedCwds, [mainRepo]);
+});
+
+test("conversation launch persists origin and stopAt (defaults to preview), stops at pr without merge, and enforces policy on manual delivery", async (t) => {
+  const dir = await makeTempDir(t);
+  const store = new FactoryStore(join(dir, "runs.json"));
+  const hostChecks = createFakeHostChecks();
+  const prOpenCalls: string[] = [];
+  let ciCalls = 0;
+  let mergeCalls = 0;
+  const deliveredCalls: Array<{ mode: string; cleanupWorktree?: boolean }> = [];
+
+  let runner!: InstanceType<typeof FactoryRunner>;
+  const { paseo } = createFakePaseo(
+    () => runner.getToolHandlers(),
+    async ({ agentId, slot, handlers }) => {
+      if (slot === "builder") {
+        await handlers.onRunChecks(agentId, { command: "npm test", withPreview: false });
+        await handlers.onSubmitBuild(agentId, {
+          summary: "Implemented conversation task",
+          changedFiles: ["src/app.ts"],
+          commitSha: "b".repeat(40),
+        });
+      } else if (slot === "reviewer") {
+        await handlers.onSubmitReview(agentId, {
+          verdict: "approved",
+          summary: "Approved cleanly",
+          blockers: [],
+          advisories: [],
+          unverified: [],
+          commitSha: "b".repeat(40),
+        });
+      }
+    },
+  );
+
+  runner = new FactoryRunner({
+    settings: async () => ({
+      ...DEFAULT_FACTORY_SETTINGS,
+      autoMergePr: true,
+    }),
+    store,
+    hostChecks: hostChecks.manager,
+    prepareInvestigation: makeFakePrepareInvestigation(dir),
+    prepareWorktree: makeFakePrepareWorktree(dir),
+    openOrUpdatePr: async ({ run }) => {
+      prOpenCalls.push(run.id);
+      return {
+        platform: "github",
+        prUrl: `https://github.com/org/repo/pull/${prOpenCalls.length}`,
+        prNumber: prOpenCalls.length,
+        branch: run.branch ?? "factory/conv",
+        commitSha: "b".repeat(40),
+      };
+    },
+    checkPrCiStatus: async () => {
+      ciCalls += 1;
+      return {
+        state: "passed",
+        passedCount: 1,
+        failedChecks: [],
+        pendingChecks: [],
+        summary: "CI passed",
+      };
+    },
+    mergePrAndCleanup: async (input) => {
+      mergeCalls += 1;
+      return {
+        mode: "push-pr",
+        targetBranch: "main",
+        prUrl: input.prUrl,
+        prPlatform: input.platform,
+        prNumber: input.prNumber,
+        commitSha: "b".repeat(40),
+        merged: true,
+        worktreeCleaned: true,
+        summary: "Merged",
+        at: "2026-12-17T10:00:00.000Z",
+      };
+    },
+    deliver: async (input) => {
+      deliveredCalls.push({ mode: input.mode, cleanupWorktree: input.cleanupWorktree });
+      return {
+        mode: input.mode,
+        targetBranch: input.run.branch,
+        prUrl: input.mode === "push-pr" ? "https://github.com/org/repo/pull/99" : null,
+        commitSha: "b".repeat(40),
+        worktreeCleaned: Boolean(input.cleanupWorktree),
+        summary: `Delivered (${input.mode})`,
+        at: "2026-12-17T10:01:00.000Z",
+      };
+    },
+    now: makeClock(),
+  });
+  t.after(async () => {
+    await runner.close();
+  });
+
+  const autopilot = runner.getToolHandlers().autopilot!;
+
+  // 1. Default stopAt from conversation must be "preview" — never opens PR or merges
+  const previewRun = await autopilot.onLaunchAutopilot(
+    {
+      sourceAgentId: "sup-agent-1",
+      workspaceId: "ws-sup-1",
+      title: "Default preview boundary",
+      requirement: "Build feature and stop at preview",
+      approvedPlan: {
+        summary: "Preview-only plan",
+        executionKind: "git-code",
+        steps: ["Code"],
+        acceptance: ["Tests pass"],
+        commands: ["npm test"],
+        affectedAreas: ["src/app.ts"],
+        questions: [],
+      },
+      autoMergePr: true,
+    },
+    paseo,
+  );
+  assert.equal(previewRun.stopAt, "preview");
+  assert.equal(previewRun.originAgentId, "sup-agent-1");
+  assert.equal(previewRun.originWorkspaceId, "ws-sup-1");
+
+  await runner.waitForIdle(previewRun.id);
+  const previewReady = await runner.getRun(previewRun.id);
+  assert.ok(previewReady);
+  assert.equal(previewReady.phase, "review");
+  assert.equal(previewReady.status, "ready");
+  assert.equal(prOpenCalls.length, 0, "default stopAt=preview must never auto-open PR");
+  assert.equal(mergeCalls, 0);
+
+  await assert.rejects(
+    () =>
+      runner.acceptRun(
+        { runId: previewRun.id, expectedRevision: previewReady.revision, mode: "push-pr" },
+        paseo,
+      ),
+    /stopAt=preview.*push-pr/,
+  );
+  await assert.rejects(
+    () =>
+      runner.acceptRun(
+        { runId: previewRun.id, expectedRevision: previewReady.revision, mode: "merge-local" },
+        paseo,
+      ),
+    /stopAt=preview.*merge-local/,
+  );
+
+  // Local-only accept via onConversationAction succeeds and preserves worktree
+  const acceptedLocal = await autopilot.onConversationAction!(
+    {
+      runId: previewRun.id,
+      expectedRevision: previewReady.revision,
+      originAgentId: "sup-agent-1",
+      originWorkspaceId: "ws-sup-1",
+      action: "accept",
+      feedback: "本地预览确认通过",
+    },
+    paseo,
+  );
+  assert.equal(acceptedLocal.phase, "done");
+  assert.equal(acceptedLocal.delivery?.mode, "keep-branch");
+  assert.deepEqual(deliveredCalls, [{ mode: "keep-branch", cleanupWorktree: false }]);
+
+  // 2. Explicit stopAt="pr" opens PR and stops without polling CI or merging
+  const prRun = await autopilot.onLaunchAutopilot(
+    {
+      sourceAgentId: "sup-agent-1",
+      workspaceId: "ws-sup-1",
+      title: "Explicit PR boundary",
+      requirement: "Open PR and stop",
+      approvedPlan: {
+        summary: "Open PR plan",
+        executionKind: "git-code",
+        steps: ["Code"],
+        acceptance: ["Tests pass"],
+        commands: ["npm test"],
+        affectedAreas: ["src/app.ts"],
+        questions: [],
+      },
+      stopAt: "pr",
+      autoMergePr: true,
+    },
+    paseo,
+  );
+  assert.equal(prRun.stopAt, "pr");
+
+  await runner.waitForIdle(prRun.id);
+  const prReady = await runner.getRun(prRun.id);
+  assert.ok(prReady);
+  assert.equal(prReady.phase, "review");
+  assert.equal(prReady.status, "ready");
+  assert.equal(prReady.prNumber, 1);
+  assert.equal(prOpenCalls.length, 1);
+  assert.equal(ciCalls, 0, "stopAt=pr must stop right after PR creation without polling CI");
+  assert.equal(mergeCalls, 0, "stopAt=pr must never auto-merge");
+
+  await assert.rejects(
+    () =>
+      runner.acceptRun(
+        { runId: prRun.id, expectedRevision: prReady.revision, mode: "merge-local" },
+        paseo,
+      ),
+    /stopAt=pr.*merge-local/,
+  );
+});
+
+test("onConversationAction validates origin and revision strictly, routes pause/resume/retry/approve/change/accept, and stop preserves worktree", { timeout: 10_000 }, async (t) => {
+  const dir = await makeTempDir(t);
+  const store = new FactoryStore(join(dir, "runs.json"));
+  const hostChecks = createFakeHostChecks();
+  const discardedCalls: string[] = [];
+  const deliveredModes: string[] = [];
+  let plannerTurns = 0;
+  let builderAttempts = 0;
+  let failNextBuilder = false;
+
+  let releaseBuilderTurn!: () => void;
+  let markBuilderBlocked!: () => void;
+  let builderBlocked = new Promise<void>((resolve) => {
+    markBuilderBlocked = resolve;
+  });
+  let builderGate = new Promise<void>((resolve) => {
+    releaseBuilderTurn = resolve;
+  });
+  let shouldBlockBuilder = false;
+
+  let runner!: InstanceType<typeof FactoryRunner>;
+  const { paseo, reloadedIds } = createFakePaseo(
+    () => runner.getToolHandlers(),
+    async ({ agentId, slot, handlers }) => {
+      if (slot === "planner") {
+        plannerTurns += 1;
+        await handlers.onSubmitPlan(agentId, {
+          summary: `Plan v${plannerTurns}`,
+          steps: ["Step 1"],
+          acceptance: ["Check 1"],
+          commands: ["npm test"],
+          affectedAreas: ["src/a.ts"],
+          questions: [{ id: "q1", prompt: "Mode?", options: ["Fast", "Safe"] }],
+        });
+        return;
+      }
+      if (slot === "builder") {
+        builderAttempts += 1;
+        if (shouldBlockBuilder) {
+          shouldBlockBuilder = false;
+          markBuilderBlocked();
+          await builderGate;
+          return { status: "idle" };
+        }
+        if (failNextBuilder) {
+          failNextBuilder = false;
+          return { status: "error", error: "transient builder failure" };
+        }
+        await handlers.onRunChecks(agentId, { command: "npm test", withPreview: false });
+        await handlers.onSubmitBuild(agentId, {
+          summary: `Built #${builderAttempts}`,
+          changedFiles: ["src/a.ts"],
+          commitSha: "c".repeat(40),
+        });
+        return;
+      }
+      if (slot === "reviewer") {
+        await handlers.onSubmitReview(agentId, {
+          verdict: "approved",
+          summary: "Verified",
+          blockers: [],
+          advisories: [],
+          unverified: [],
+          commitSha: "c".repeat(40),
+        });
+      }
+    },
+  );
+
+  runner = new FactoryRunner({
+    settings: async () => ({
+      ...DEFAULT_FACTORY_SETTINGS,
+      cleanupWorktreeOnFinish: true,
+    }),
+    store,
+    hostChecks: hostChecks.manager,
+    prepareInvestigation: makeFakePrepareInvestigation(dir),
+    prepareWorktree: makeFakePrepareWorktree(dir),
+    deliver: async (input) => {
+      deliveredModes.push(input.mode);
+      return {
+        mode: input.mode,
+        targetBranch: input.run.branch,
+        prUrl: null,
+        commitSha: "c".repeat(40),
+        worktreeCleaned: Boolean(input.cleanupWorktree),
+        summary: `Local delivery (${input.mode})`,
+        at: "2026-12-17T10:10:00.000Z",
+      };
+    },
+    discard: async (input) => {
+      discardedCalls.push(input.workspaceId);
+      return { cleaned: true };
+    },
+    now: makeClock(),
+  });
+  t.after(async () => {
+    releaseBuilderTurn();
+    await runner.close();
+  });
+
+  const autopilot = runner.getToolHandlers().autopilot!;
+  assert.ok(autopilot.onConversationAction, "onConversationAction must be wired on autopilot handlers");
+
+  // Legacy run without originAgentId/originWorkspaceId must be rejected by onConversationAction
+  const legacyRun = await runner.startRun(
+    { projectId: "proj-legacy", requirement: "Legacy UI run", skipPlanConfirm: false },
+    paseo,
+  );
+  await runner.waitForIdle(legacyRun.id);
+  const legacySnap = (await runner.getRun(legacyRun.id))!;
+  await assert.rejects(
+    () =>
+      autopilot.onConversationAction!(
+        {
+          runId: legacyRun.id,
+          expectedRevision: legacySnap.revision,
+          originAgentId: "sup-1",
+          originWorkspaceId: "ws-1",
+          action: "approve",
+        },
+        paseo,
+      ),
+    /缺少归属上下文|不属于当前会话与工作区/,
+  );
+
+  // Conversation run starting in prepare/needs_input
+  const started = await runner.startRun(
+    {
+      projectId: "proj-1",
+      originAgentId: "sup-1",
+      originWorkspaceId: "ws-1",
+      requirement: "Full action routing test",
+      skipPlanConfirm: false,
+    },
+    paseo,
+  );
+  assert.equal(started.stopAt, "preview", "conversation startRun must default stopAt to preview");
+  await runner.waitForIdle(started.id);
+  const needsInput = (await runner.getRun(started.id))!;
+  assert.equal(needsInput.phase, "prepare");
+  assert.equal(needsInput.status, "needs_input");
+
+  // Origin & revision rejections
+  await assert.rejects(
+    () =>
+      autopilot.onConversationAction!(
+        {
+          runId: started.id,
+          expectedRevision: needsInput.revision,
+          originAgentId: "wrong-agent",
+          originWorkspaceId: "ws-1",
+          action: "approve",
+        },
+        paseo,
+      ),
+    /不属于当前会话与工作区/,
+  );
+  await assert.rejects(
+    () =>
+      autopilot.onConversationAction!(
+        {
+          runId: started.id,
+          expectedRevision: needsInput.revision,
+          originAgentId: "sup-1",
+          originWorkspaceId: "wrong-ws",
+          action: "approve",
+        },
+        paseo,
+      ),
+    /不属于当前会话与工作区/,
+  );
+  await assert.rejects(
+    () =>
+      autopilot.onConversationAction!(
+        {
+          runId: started.id,
+          expectedRevision: needsInput.revision + 99,
+          originAgentId: "sup-1",
+          originWorkspaceId: "ws-1",
+          action: "approve",
+        },
+        paseo,
+      ),
+    /任务状态已变更/,
+  );
+
+  // 1. action="change" in prepare routes to revisePlan
+  const planBeforeRevise = needsInput.plan?.summary;
+  await autopilot.onConversationAction!(
+    {
+      runId: started.id,
+      expectedRevision: needsInput.revision,
+      originAgentId: "sup-1",
+      originWorkspaceId: "ws-1",
+      action: "change",
+      feedback: "增加超时保护",
+    },
+    paseo,
+  );
+  await runner.waitForIdle(started.id);
+  const revised = (await runner.getRun(started.id))!;
+  assert.notEqual(revised.plan?.summary, planBeforeRevise);
+  assert.equal(revised.plan?.summary, "Plan v3");
+  assert.ok(revised.confirmedConstraints.includes("增加超时保护"));
+
+  // 2. action="approve" advances to build; block builder so we can test pause -> resume -> failure -> retry
+  shouldBlockBuilder = true;
+  await autopilot.onConversationAction!(
+    {
+      runId: started.id,
+      expectedRevision: revised.revision,
+      originAgentId: "sup-1",
+      originWorkspaceId: "ws-1",
+      action: "approve",
+      answers: { q1: "Safe" },
+      feedback: "按安全模式推进",
+    },
+    paseo,
+  );
+  await builderBlocked;
+  const runningBuild = await waitForRunCondition(
+    "runningBuild.activeAgentId",
+    () => runner.getRun(started.id),
+    (run) => Boolean(run.activeAgentId),
+  );
+
+  // 3. action="pause" interrupts active builder
+  const paused = await autopilot.onConversationAction!(
+    {
+      runId: started.id,
+      expectedRevision: runningBuild.revision,
+      originAgentId: "sup-1",
+      originWorkspaceId: "ws-1",
+      action: "pause",
+      feedback: "先暂停一下",
+    },
+    paseo,
+  );
+  assert.equal(paused.status, "interrupted");
+  assert.ok(runningBuild.activeAgentId);
+  assert.ok(reloadedIds.includes(runningBuild.activeAgentId));
+  releaseBuilderTurn();
+
+  // 4. action="resume" -> trigger transient failure -> action="retry" -> completes to review/ready
+  failNextBuilder = true;
+  await autopilot.onConversationAction!(
+    {
+      runId: started.id,
+      expectedRevision: paused.revision,
+      originAgentId: "sup-1",
+      originWorkspaceId: "ws-1",
+      action: "resume",
+    },
+    paseo,
+  );
+  await runner.waitForIdle(started.id);
+  const failedBuild = (await runner.getRun(started.id))!;
+  assert.equal(failedBuild.status, "failed");
+
+  await autopilot.onConversationAction!(
+    {
+      runId: started.id,
+      expectedRevision: failedBuild.revision,
+      originAgentId: "sup-1",
+      originWorkspaceId: "ws-1",
+      action: "retry",
+      feedback: "重新执行编码",
+    },
+    paseo,
+  );
+  await runner.waitForIdle(started.id);
+  const readyForAccept = (await runner.getRun(started.id))!;
+  assert.equal(readyForAccept.phase, "review");
+  assert.equal(readyForAccept.status, "ready");
+  assert.equal(readyForAccept.worktreeIsolated, true);
+
+  // 5. action="stop" cancels run, releases preview, and PRESERVES worktree (discard not called!)
+  const stopped = await autopilot.onConversationAction!(
+    {
+      runId: started.id,
+      expectedRevision: readyForAccept.revision,
+      originAgentId: "sup-1",
+      originWorkspaceId: "ws-1",
+      action: "stop",
+      feedback: "暂时停止但保留分支与工作树",
+    },
+    paseo,
+  );
+  assert.equal(stopped.phase, "canceled");
+  assert.equal(stopped.status, "canceled");
+  assert.deepEqual(discardedCalls, [], "conversation action=stop must preserve worktree/branch resources");
+  assert.ok(hostChecks.releasedRunIds.includes(started.id));
+  assert.deepEqual(deliveredModes, []);
+
+  // 6. ops-local conversation run action="accept" routes to complete-report (local-only)
+  const opsStarted = await runner.startRun(
+    {
+      projectId: "proj-ops",
+      originAgentId: "sup-ops",
+      originWorkspaceId: "ws-ops",
+      executionKindHint: "ops-local",
+      requirement: "Check local service ports",
+      approvedPlan: {
+        summary: "Inspect ports",
+        executionKind: "ops-local",
+        steps: ["Check ports"],
+        acceptance: ["Report generated"],
+        commands: ["npm test"],
+        affectedAreas: [],
+        questions: [],
+      },
+      skipPlanConfirm: true,
+    },
+    paseo,
+  );
+  await runner.waitForIdle(opsStarted.id);
+  const opsReady = (await runner.getRun(opsStarted.id))!;
+  assert.equal(opsReady.phase, "review");
+  assert.equal(opsReady.status, "ready");
+  const opsAccepted = await autopilot.onConversationAction!(
+    {
+      runId: opsStarted.id,
+      expectedRevision: opsReady.revision,
+      originAgentId: "sup-ops",
+      originWorkspaceId: "ws-ops",
+      action: "accept",
+      feedback: "本地报告验收通过",
+    },
+    paseo,
+  );
+  assert.equal(opsAccepted.phase, "done");
+  assert.equal(opsAccepted.delivery?.mode, "complete-report");
+  assert.deepEqual(deliveredModes, ["complete-report"]);
+});
+
+test("remote delivery forbids missing checks, failed latest checks, and review blockers for both manual push-pr and single/multi-repo autopilot", async (t) => {
+  const dir = await makeTempDir(t);
+  const store = new FactoryStore(join(dir, "runs.json"));
+  let checkExitCode = 0;
+  let runBuilderChecks = false;
+  let reviewVerdict: "approved" | "rework" = "approved";
+  const prOpenCalls: string[] = [];
+  const deliverCalls: string[] = [];
+
+  const hostChecks = createFakeHostChecks({
+    runHostCheck: async (opts) => ({
+      id: `chk-${Date.now()}-${Math.random()}`,
+      command: opts.command,
+      kind: "test",
+      exitCode: checkExitCode,
+      passed: checkExitCode === 0 ? 5 : 0,
+      failed: checkExitCode === 0 ? 0 : 2,
+      skipped: 0,
+      durationMs: 50,
+      summary: checkExitCode === 0 ? "5 passed" : "2 failed",
+      logUrl: null,
+      at: "2026-12-17T10:20:00.000Z",
+      source: "local-host",
+      ...(opts.repoId ? { repoId: opts.repoId } : {}),
+      ...(opts.repoName ? { repoName: opts.repoName } : {}),
+    }),
+  });
+
+  let runner!: InstanceType<typeof FactoryRunner>;
+  const { paseo } = createFakePaseo(
+    () => runner.getToolHandlers(),
+    async ({ agentId, slot, handlers }) => {
+      if (slot === "builder") {
+        if (runBuilderChecks) {
+          await handlers.onRunChecks(agentId, { command: "npm test", withPreview: false });
+        }
+        await handlers.onSubmitBuild(agentId, {
+          summary: "Build done",
+          changedFiles: ["src/a.ts"],
+          commitSha: "d".repeat(40),
+        });
+      } else if (slot === "reviewer") {
+        await handlers.onSubmitReview(agentId, {
+          verdict: reviewVerdict,
+          summary: reviewVerdict === "approved" ? "Approved" : "Blocker found",
+          blockers: reviewVerdict === "approved" ? [] : ["P0: critical regression"],
+          advisories: [],
+          unverified: [],
+          commitSha: "d".repeat(40),
+        });
+      }
+    },
+  );
+
+  runner = new FactoryRunner({
+    settings: async () => ({
+      ...DEFAULT_FACTORY_SETTINGS,
+      autoMergePr: true,
+    }),
+    store,
+    hostChecks: hostChecks.manager,
+    prepareInvestigation: makeFakePrepareInvestigation(dir),
+    prepareWorktree: makeFakePrepareWorktree(dir),
+    openOrUpdatePr: async ({ run }) => {
+      prOpenCalls.push(run.id);
+      return {
+        platform: "github",
+        prUrl: "https://github.com/org/repo/pull/10",
+        prNumber: 10,
+        branch: run.branch ?? "factory/test",
+        commitSha: "d".repeat(40),
+      };
+    },
+    deliver: async (input) => {
+      deliverCalls.push(input.mode);
+      return {
+        mode: input.mode,
+        targetBranch: "main",
+        prUrl: "https://github.com/org/repo/pull/10",
+        commitSha: "d".repeat(40),
+        worktreeCleaned: false,
+        summary: "PR pushed",
+        at: "2026-12-17T10:25:00.000Z",
+      };
+    },
+    now: makeClock(),
+  });
+  t.after(async () => {
+    await runner.close();
+  });
+
+  const autopilot = runner.getToolHandlers().autopilot!;
+
+  // Case 1: Missing checks (checkRuns empty) blocks auto PR (stopAt=merge) AND manual push-pr
+  runBuilderChecks = false;
+  reviewVerdict = "approved";
+  const missingChecksRun = await autopilot.onLaunchAutopilot(
+    {
+      sourceAgentId: "sup-1",
+      workspaceId: "ws-1",
+      title: "Missing checks",
+      requirement: "Must block remote delivery without checks",
+      approvedPlan: {
+        summary: "Plan",
+        executionKind: "git-code",
+        steps: ["Code"],
+        acceptance: ["Checks pass"],
+        commands: ["npm test"],
+        affectedAreas: ["src/a.ts"],
+        questions: [],
+      },
+      stopAt: "merge",
+    },
+    paseo,
+  );
+  await runner.waitForIdle(missingChecksRun.id);
+  const missingReady = (await runner.getRun(missingChecksRun.id))!;
+  assert.equal(missingReady.phase, "review");
+  assert.equal(prOpenCalls.length, 0, "auto PR must be blocked when checkRuns is empty");
+  assert.ok(missingReady.events.some((e) => e.kind === "autopilot_paused" && e.detail.includes("检查")));
+
+  await assert.rejects(
+    () =>
+      runner.acceptRun(
+        { runId: missingChecksRun.id, expectedRevision: missingReady.revision, mode: "push-pr" },
+        paseo,
+      ),
+    /检查/,
+  );
+
+  // Case 2: Failed check (exitCode=1) blocks auto PR AND manual push-pr (even with allowBlockedAccept=true)
+  runBuilderChecks = true;
+  checkExitCode = 1;
+  const failedChecksRun = await autopilot.onLaunchAutopilot(
+    {
+      sourceAgentId: "sup-1",
+      workspaceId: "ws-1",
+      title: "Failed checks",
+      requirement: "Must block remote delivery on failed check",
+      approvedPlan: {
+        summary: "Plan",
+        executionKind: "git-code",
+        steps: ["Code"],
+        acceptance: ["Checks pass"],
+        commands: ["npm test"],
+        affectedAreas: ["src/a.ts"],
+        questions: [],
+      },
+      stopAt: "pr",
+    },
+    paseo,
+  );
+  await runner.waitForIdle(failedChecksRun.id);
+  const failedReady = (await runner.getRun(failedChecksRun.id))!;
+  assert.equal(failedReady.phase, "review");
+  assert.equal(prOpenCalls.length, 0, "auto PR must be blocked when latest check failed");
+
+  await assert.rejects(
+    () =>
+      runner.acceptRun(
+        {
+          runId: failedChecksRun.id,
+          expectedRevision: failedReady.revision,
+          mode: "push-pr",
+          allowBlockedAccept: true,
+        },
+        paseo,
+      ),
+    /未通过的验证检查/,
+  );
+
+  // Re-running the same check command with exitCode=0 unblocks manual push-pr
+  checkExitCode = 0;
+  const { run: afterRerun } = await runner.runChecks(
+    { runId: failedChecksRun.id, command: "npm test", withPreview: false },
+    paseo,
+  );
+  const pushed = await runner.acceptRun(
+    { runId: failedChecksRun.id, expectedRevision: afterRerun.revision, mode: "push-pr" },
+    paseo,
+  );
+  assert.equal(pushed.phase, "done");
+  assert.deepEqual(deliverCalls, ["push-pr"]);
+
+  // Case 3: Review blockers forbid manual push-pr even when checks passed and allowBlockedAccept=true
+  reviewVerdict = "rework";
+  const blockedReviewRun = await autopilot.onLaunchAutopilot(
+    {
+      sourceAgentId: "sup-1",
+      workspaceId: "ws-1",
+      title: "Blocked review",
+      requirement: "Must block remote delivery when review has blockers",
+      approvedPlan: {
+        summary: "Plan",
+        executionKind: "git-code",
+        steps: ["Code"],
+        acceptance: ["Checks pass"],
+        commands: ["npm test"],
+        affectedAreas: ["src/a.ts"],
+        questions: [],
+      },
+      stopAt: "pr",
+    },
+    paseo,
+  );
+  await runner.waitForIdle(blockedReviewRun.id);
+  const blockedReady = (await runner.getRun(blockedReviewRun.id))!;
+  assert.equal(blockedReady.phase, "review");
+  assert.equal(prOpenCalls.length, 0);
+  await assert.rejects(
+    () =>
+      runner.acceptRun(
+        {
+          runId: blockedReviewRun.id,
+          expectedRevision: blockedReady.revision,
+          mode: "push-pr",
+          allowBlockedAccept: true,
+        },
+        paseo,
+      ),
+    /阻断/,
+  );
+});
+
+async function setupMultiRepoDelivery(t: TestContext) {
+  const dir = await makeTempDir(t);
+  const store = new FactoryStore(join(dir, "runs.json"));
+  const hostChecks = createFakeHostChecks();
+  const openedPrCwds: string[] = [];
+  const calls = { merges: 0, ci: 0, deliveries: 0, pushes: 0 };
+  const checks = { frontend: true };
+
+  let runner!: InstanceType<typeof FactoryRunner>;
+  const { paseo } = createFakePaseo(
+    () => runner.getToolHandlers(),
+    async ({ agentId, slot, handlers }) => {
+      if (slot === "builder") {
+        await handlers.onRunChecks(agentId, { repoId: "backend", command: "npm test", withPreview: false });
+        if (checks.frontend) {
+          await handlers.onRunChecks(agentId, { repoId: "frontend", command: "npm test", withPreview: false });
+        }
+        await handlers.onSubmitBuild(agentId, {
+          summary: "Built multi-repo",
+          changedFiles: ["backend/a.ts", "frontend/b.ts"],
+          commitSha: "e".repeat(40),
+        });
+      } else if (slot === "reviewer") {
+        await handlers.onSubmitReview(agentId, {
+          verdict: "approved",
+          summary: "Approved",
+          blockers: [],
+          advisories: [],
+          unverified: [],
+          commitSha: "e".repeat(40),
+        });
+      }
+    },
+  );
+
+  const settings: FactorySettings = {
+    ...DEFAULT_FACTORY_SETTINGS,
+    autoMergePr: true,
+    projectGroups: [
+      {
+        id: "grp-2",
+        name: "双仓组合",
+        description: "",
+        previewEnvId: null,
+        stagingEnvId: null,
+        notes: "",
+        members: [
+          { projectId: "proj-be", alias: "backend", role: "backend", order: 0, envTemplates: {} },
+          { projectId: "proj-fe", alias: "frontend", role: "frontend", order: 1, envTemplates: {} },
+        ],
+      },
+    ],
+  };
+
+  runner = new FactoryRunner({
+    settings: async () => settings,
+    store,
+    hostChecks: hostChecks.manager,
+    prepareInvestigation: async (input) => {
+      const pid = input.projectId ?? "proj-be";
+      return {
+        projectId: pid,
+        projectName: pid === "proj-be" ? "api" : "web",
+        projectCwd: join(dir, "main", pid),
+        workspaceId: `ws-inv-${pid}`,
+        workspaceName: `${pid}-inv`,
+        cwd: join(dir, "main", pid),
+        isGitRepo: true,
+        branch: "main",
+        baseSha: "a".repeat(40),
+        worktreeIsolated: false,
+        verificationCommands: ["npm test"],
+      };
+    },
+    prepareWorktree: async (input) => ({
+      projectId: input.projectId,
+      projectName: input.projectId === "proj-be" ? "api" : "web",
+      projectCwd: join(dir, "main", input.projectId),
+      workspaceId: `ws-wt-${input.projectId}`,
+      workspaceName: `${input.projectId}-wt`,
+      cwd: join(dir, "wt", input.projectId),
+      branch: input.branchNameOverride ?? "factory/multi",
+      baseSha: "a".repeat(40),
+      ownershipToken: `tok-${input.projectId}`,
+      verificationCommands: ["npm test"],
+      warmup: { status: "skipped", reason: "no_node_modules", symlinkPath: null, targetPath: null, lockfile: null },
+    }),
+    exec: async (cmd, args) => {
+      if (cmd === "git" && args.includes("push")) calls.pushes += 1;
+      if (cmd === "git" && args.includes("status") && args.includes("--porcelain")) {
+        return { stdout: " M src/index.ts\n", stderr: "" };
+      }
+      return { stdout: "", stderr: "" };
+    },
+    openOrUpdatePr: async ({ run }) => {
+      openedPrCwds.push(run.cwd);
+      return {
+        platform: "github",
+        prUrl: `https://github.com/org/repo/pull/${openedPrCwds.length}`,
+        prNumber: openedPrCwds.length,
+        branch: run.branch ?? "factory/multi",
+        commitSha: "e".repeat(40),
+      };
+    },
+    checkPrCiStatus: async () => {
+      calls.ci += 1;
+      throw new Error("Unexpected CI poll");
+    },
+    deliver: async () => {
+      calls.deliveries += 1;
+      throw new Error("Unexpected manual delivery");
+    },
+    mergePrAndCleanup: async (input) => {
+      calls.merges += 1;
+      return {
+        mode: "push-pr",
+        targetBranch: "main",
+        prUrl: input.prUrl,
+        commitSha: "e".repeat(40),
+        merged: true,
+        worktreeCleaned: true,
+        summary: "merged",
+        at: "2026-12-17T10:30:00.000Z",
+      };
+    },
+    now: makeClock(),
+  });
+  t.after(async () => {
+    await runner.close();
+  });
+
+  const autopilot = runner.getToolHandlers().autopilot!;
+  function launch(title: string, requirement: string, policy: { stopAt?: "pr" | "merge"; autoMergePr?: boolean }) {
+    return autopilot.onLaunchAutopilot({
+      sourceAgentId: "sup-multi",
+      workspaceId: "ws-chat-origin",
+      projectGroupId: "grp-2",
+      title,
+      requirement,
+      approvedPlan: {
+        summary: title,
+        executionKind: "git-code",
+        steps: ["Backend", "Frontend"],
+        acceptance: ["Both repos checked"],
+        commands: ["npm test"],
+        affectedAreas: ["backend", "frontend"],
+        questions: [],
+      },
+      ...policy,
+    }, paseo);
+  }
+  return { runner, paseo, calls, openedPrCwds, checks, launch };
+}
+
+test("multi-repo autopilot blocks PR when any changed repo lacks passing checks, and stopAt=pr stops after opening PRs", { timeout: 10_000 }, async (t) => {
+  const { runner, paseo, calls, openedPrCwds, checks, launch } = await setupMultiRepoDelivery(t);
+  checks.frontend = false;
+  const blockedRun = await launch("Multi missing check", "Update both repos", { stopAt: "merge" });
+  assert.equal(blockedRun.originWorkspaceId, "ws-chat-origin", "originWorkspaceId must keep supervisor chat workspace");
+  await runner.waitForIdle(blockedRun.id);
+  const blockedReady = (await runner.getRun(blockedRun.id))!;
+  assert.equal(blockedReady.phase, "review");
+  assert.equal(openedPrCwds.length, 0, "must not open any PR when a changed repo lacks checks");
+
+  await assert.rejects(
+    () =>
+      runner.acceptRun(
+        { runId: blockedRun.id, expectedRevision: blockedReady.revision, mode: "push-pr" },
+        paseo,
+      ),
+    /frontend/,
+  );
+
+  checks.frontend = true;
+  const prOnlyRun = await launch("Multi stopAt pr", "Open cross-linked PRs and stop", { stopAt: "pr" });
+  await runner.waitForIdle(prOnlyRun.id);
+  const prOnlyReady = (await runner.getRun(prOnlyRun.id))!;
+  assert.equal(prOnlyReady.phase, "review");
+  assert.equal(prOnlyReady.status, "ready");
+  assert.equal(openedPrCwds.length, 2);
+  assert.equal(calls.ci, 0);
+  assert.equal(calls.merges, 0, "multi-repo stopAt=pr must not auto-merge");
+});
+
+test(
+  "multi-repo onLaunchAutopilot without stopAt defaults to preview even with autoMergePr=true, blocks auto PR/merge/git push, and rejects manual push-pr/merge-local",
+  { timeout: 10_000 },
+  async (t) => {
+    const { runner, paseo, calls, openedPrCwds, launch } = await setupMultiRepoDelivery(t);
+    const launched = await launch("Multi default preview", "Update both repos without remote push", { autoMergePr: true });
+    function assertNoDelivery() {
+      assert.deepEqual(openedPrCwds, []);
+      assert.deepEqual(calls, { merges: 0, ci: 0, deliveries: 0, pushes: 0 });
+    }
+
+    assert.equal(launched.stopAt, "preview");
+    assert.equal(launched.originAgentId, "sup-multi");
+    assert.equal(launched.originWorkspaceId, "ws-chat-origin");
+    assert.equal(launched.repos.length, 2);
+
+    await runner.waitForIdle(launched.id);
+    const ready = await runner.getRun(launched.id);
+    assert.ok(ready);
+    assert.equal(ready.stopAt, "preview");
+    assert.equal(ready.phase, "review");
+    assert.equal(ready.status, "ready");
+    assert.equal(ready.prUrl, null);
+    assert.equal(ready.delivery, null);
+    assert.deepEqual(
+      ready.repos.map((repo) => ({ alias: repo.alias, prUrl: repo.prUrl, merged: repo.merged })),
+      [
+        { alias: "backend", prUrl: null, merged: false },
+        { alias: "frontend", prUrl: null, merged: false },
+      ],
+    );
+    assertNoDelivery();
+
+    for (const mode of ["push-pr", "merge-local"] as const) {
+      await assert.rejects(
+        () => runner.acceptRun({ runId: launched.id, expectedRevision: ready.revision, mode }, paseo),
+        new RegExp(`stopAt=preview.*${mode}`),
+      );
+      assertNoDelivery();
+    }
+
+    const afterReject = await runner.getRun(launched.id);
+    assert.ok(afterReject);
+    assert.equal(afterReject.phase, "review");
+    assert.equal(afterReject.status, "ready");
+    assert.equal(afterReject.revision, ready.revision);
+    assert.equal(afterReject.prUrl, null);
+    assert.equal(afterReject.delivery, null);
+  },
+);
+
+test("in-progress requestChanges invalidates old callback tokens, rejects wrong-slot callbacks, releases old previews, and completes new revision", { timeout: 10_000 }, async (t) => {
+  const dir = await makeTempDir(t);
+  const store = new FactoryStore(join(dir, "runs.json"));
+  const hostChecks = createFakeHostChecks({
+    syncHybridPreview: async () => ({
+      status: "ready",
+      source: "remote-docker",
+      url: "http://preview.example.local",
+      note: "Preview ready",
+      updatedAt: "2026-12-17T10:35:00.000Z",
+    }),
+  });
+
+  let oldBuilderAgentId = "";
+  let oldReviewerAgentId = "";
+  let builderWave = 0;
+  let reviewerWave = 0;
+
+  let markBuilder1Blocked!: () => void;
+  const builder1Blocked = new Promise<void>((resolve) => {
+    markBuilder1Blocked = resolve;
+  });
+  let releaseBuilder1!: () => void;
+  const builder1Gate = new Promise<void>((resolve) => {
+    releaseBuilder1 = resolve;
+  });
+
+  let markReviewer1Blocked!: () => void;
+  const reviewer1Blocked = new Promise<void>((resolve) => {
+    markReviewer1Blocked = resolve;
+  });
+  let releaseReviewer1!: () => void;
+  const reviewer1Gate = new Promise<void>((resolve) => {
+    releaseReviewer1 = resolve;
+  });
+
+  const staleErrors: string[] = [];
+  const wrongSlotErrors: string[] = [];
+
+  let runner!: InstanceType<typeof FactoryRunner>;
+  const { paseo, createdAgents } = createFakePaseo(
+    () => runner.getToolHandlers(),
+    async ({ agentId, slot, handlers }) => {
+      if (slot === "builder") {
+        builderWave += 1;
+        if (builderWave === 1) {
+          oldBuilderAgentId = agentId;
+          // Run check + preview before blocking mid-turn
+          await handlers.onRunChecks(agentId, { command: "npm test", withPreview: true });
+          // Wrong-slot call from active builder must be rejected
+          try {
+            await handlers.onSubmitReview(agentId, {
+              verdict: "approved",
+              summary: "Wrong slot",
+              blockers: [],
+              advisories: [],
+              unverified: [],
+              commitSha: null,
+            });
+          } catch (error) {
+            wrongSlotErrors.push(error instanceof Error ? error.message : String(error));
+          }
+          markBuilder1Blocked();
+          await builder1Gate;
+          // Stale callbacks after in-progress requirement change must fail
+          for (const attempt of [
+            () => handlers.onRunChecks(agentId, { command: "npm test", withPreview: false }),
+            () =>
+              handlers.onSubmitBuild(agentId, {
+                summary: "Stale build from wave 1",
+                changedFiles: ["stale.ts"],
+                commitSha: "1".repeat(40),
+              }),
+          ]) {
+            try {
+              await attempt();
+            } catch (error) {
+              staleErrors.push(error instanceof Error ? error.message : String(error));
+            }
+          }
+          return { status: "idle" };
+        }
+        await handlers.onRunChecks(agentId, { command: "npm test", withPreview: true });
+        await handlers.onSubmitBuild(agentId, {
+          summary: `Fresh build wave ${builderWave}`,
+          changedFiles: [`src/v${builderWave}.ts`],
+          commitSha: String(builderWave).repeat(40),
+        });
+        return;
+      }
+      if (slot === "reviewer") {
+        reviewerWave += 1;
+        if (reviewerWave === 1) {
+          oldReviewerAgentId = agentId;
+          markReviewer1Blocked();
+          await reviewer1Gate;
+          // Stale reviewer callbacks after change moved run back to builder must fail
+          for (const attempt of [
+            () => handlers.onRunChecks(agentId, { command: "npm test", withPreview: false }),
+            () =>
+              handlers.onSubmitReview(agentId, {
+                verdict: "approved",
+                summary: "Stale review from wave 1",
+                blockers: [],
+                advisories: [],
+                unverified: [],
+                commitSha: "2".repeat(40),
+              }),
+          ]) {
+            try {
+              await attempt();
+            } catch (error) {
+              staleErrors.push(error instanceof Error ? error.message : String(error));
+            }
+          }
+          return { status: "idle" };
+        }
+        await handlers.onSubmitReview(agentId, {
+          verdict: "approved",
+          summary: "Approved final requirement revision",
+          blockers: [],
+          advisories: [],
+          unverified: [],
+          commitSha: "3".repeat(40),
+        });
+      }
+    },
+  );
+
+  runner = new FactoryRunner({
+    settings: async () => DEFAULT_FACTORY_SETTINGS,
+    store,
+    hostChecks: hostChecks.manager,
+    prepareInvestigation: makeFakePrepareInvestigation(dir),
+    prepareWorktree: makeFakePrepareWorktree(dir),
+    now: makeClock(),
+  });
+  t.after(async () => {
+    releaseBuilder1();
+    releaseReviewer1();
+    await runner.close();
+  });
+
+  const autopilot = runner.getToolHandlers().autopilot!;
+  const launched = await autopilot.onLaunchAutopilot(
+    {
+      sourceAgentId: "sup-chg",
+      workspaceId: "ws-chg",
+      title: "Mid-flight change test",
+      requirement: "Initial requirement v1",
+      approvedPlan: {
+        summary: "Initial plan",
+        executionKind: "git-code",
+        steps: ["Implement v1"],
+        acceptance: ["Tests pass"],
+        commands: ["npm test"],
+        affectedAreas: ["src/v1.ts"],
+        questions: [],
+      },
+      stopAt: "preview",
+    },
+    paseo,
+  );
+
+  // Wait until builder wave 1 is blocked mid-turn with activeAgentId bound and preview synced
+  await builder1Blocked;
+  const midBuild = await waitForRunCondition(
+    "midBuild.activeAgentId",
+    () => runner.getRun(launched.id),
+    (run) => Boolean(run.activeAgentId),
+  );
+  assert.equal(midBuild.phase, "build");
+  assert.equal(midBuild.activeSlot, "builder");
+  assert.equal(midBuild.preview?.url, "http://preview.example.local");
+
+  // Trigger in-progress requirement change while builder 1 is running
+  const changed1 = await autopilot.onConversationAction!(
+    {
+      runId: launched.id,
+      expectedRevision: midBuild.revision,
+      originAgentId: "sup-chg",
+      originWorkspaceId: "ws-chg",
+      action: "change",
+      feedback: "改为支持批量导出",
+    },
+    paseo,
+  );
+  assert.equal(changed1.requirementRevision, 2);
+  assert.equal(changed1.preview, null, "stale preview must be cleared on requirement change");
+  assert.deepEqual(changed1.checkRuns, [], "stale checkRuns must be cleared on requirement change");
+  assert.ok(hostChecks.releasedRunIds.includes(launched.id), "old preview container must be released");
+
+  // Unblock old builder 1 so it fires stale callbacks while wave 2 runs
+  releaseBuilder1();
+
+  // Wave 2 builder completes -> reviewer 1 starts and blocks
+  await reviewer1Blocked;
+  const midReviewSlot = await waitForRunCondition(
+    "midReviewSlot reviewer activeAgentId",
+    () => runner.getRun(launched.id),
+    (run) => run.activeSlot === "reviewer" && Boolean(run.activeAgentId),
+  );
+  assert.equal(midReviewSlot.phase, "build");
+  assert.equal(midReviewSlot.activeSlot, "reviewer");
+
+  // Trigger second in-progress change while reviewer 1 is running
+  const releasesBeforeSecondChange = hostChecks.releasedRunIds.length;
+  const changed2 = await autopilot.onConversationAction!(
+    {
+      runId: launched.id,
+      expectedRevision: midReviewSlot.revision,
+      originAgentId: "sup-chg",
+      originWorkspaceId: "ws-chg",
+      action: "change",
+      feedback: "导出文件带时间戳",
+    },
+    paseo,
+  );
+  assert.equal(changed2.requirementRevision, 3);
+  assert.equal(changed2.activeSlot, "builder");
+  assert.ok(hostChecks.releasedRunIds.length > releasesBeforeSecondChange, "second change must release preview again");
+
+  // Unblock old reviewer 1 -> its stale callbacks must be rejected
+  releaseReviewer1();
+  await runner.waitForIdle(launched.id);
+
+  const finalRun = (await runner.getRun(launched.id))!;
+  assert.equal(finalRun.phase, "review");
+  assert.equal(finalRun.status, "ready");
+  assert.equal(finalRun.requirementRevision, 3);
+  assert.equal(finalRun.build?.summary, "Fresh build wave 3");
+  assert.equal(finalRun.review?.summary, "Approved final requirement revision");
+  assert.equal(wrongSlotErrors.length, 1);
+  assert.match(wrongSlotErrors[0]!, /仅独立复核岗位/);
+  assert.equal(staleErrors.length, 4, "all 4 stale callbacks from old builder & reviewer must be rejected");
+  for (const err of staleErrors) {
+    assert.match(err, /失效|拒收|错岗/);
+  }
+  assert.ok(oldBuilderAgentId && oldReviewerAgentId);
+  assert.equal(
+    createdAgents.filter((a) => a.slot === "builder").length,
+    3,
+    "each requirement change must spawn a fresh builder session so invalidated agents cannot collide",
+  );
+});
+
+test("critical remote steps (pr_opening and pr_merging) forbid concurrent requirement changes and control mutations", { timeout: 10_000 }, async (t) => {
+  const dir = await makeTempDir(t);
+  const store = new FactoryStore(join(dir, "runs.json"));
+  const hostChecks = createFakeHostChecks();
+
+  let markPrOpeningEntered!: () => void;
+  const prOpeningEntered = new Promise<void>((resolve) => {
+    markPrOpeningEntered = resolve;
+  });
+  let releasePrOpening!: () => void;
+  const prOpeningGate = new Promise<void>((resolve) => {
+    releasePrOpening = resolve;
+  });
+
+  let markPrMergingEntered!: () => void;
+  const prMergingEntered = new Promise<void>((resolve) => {
+    markPrMergingEntered = resolve;
+  });
+  let releasePrMerging!: () => void;
+  const prMergingGate = new Promise<void>((resolve) => {
+    releasePrMerging = resolve;
+  });
+
+  let runner!: InstanceType<typeof FactoryRunner>;
+  const { paseo } = createFakePaseo(
+    () => runner.getToolHandlers(),
+    async ({ agentId, slot, handlers }) => {
+      if (slot === "builder") {
+        await handlers.onRunChecks(agentId, { command: "npm test", withPreview: false });
+        await handlers.onSubmitBuild(agentId, {
+          summary: "Build ready for PR",
+          changedFiles: ["src/a.ts"],
+          commitSha: "f".repeat(40),
+        });
+      } else if (slot === "reviewer") {
+        await handlers.onSubmitReview(agentId, {
+          verdict: "approved",
+          summary: "Approved",
+          blockers: [],
+          advisories: [],
+          unverified: [],
+          commitSha: "f".repeat(40),
+        });
+      }
+    },
+  );
+
+  runner = new FactoryRunner({
+    settings: async () => ({
+      ...DEFAULT_FACTORY_SETTINGS,
+      autoMergePr: true,
+    }),
+    store,
+    hostChecks: hostChecks.manager,
+    prepareInvestigation: makeFakePrepareInvestigation(dir),
+    prepareWorktree: makeFakePrepareWorktree(dir),
+    openOrUpdatePr: async ({ run }) => {
+      markPrOpeningEntered();
+      await prOpeningGate;
+      return {
+        platform: "github",
+        prUrl: "https://github.com/org/repo/pull/55",
+        prNumber: 55,
+        branch: run.branch ?? "factory/remote-guard",
+        commitSha: "f".repeat(40),
+      };
+    },
+    checkPrCiStatus: async () => ({
+      state: "passed",
+      passedCount: 2,
+      failedChecks: [],
+      pendingChecks: [],
+      summary: "CI passed",
+    }),
+    mergePrAndCleanup: async (input) => {
+      markPrMergingEntered();
+      await prMergingGate;
+      return {
+        mode: "push-pr",
+        targetBranch: "main",
+        prUrl: input.prUrl,
+        prPlatform: input.platform,
+        prNumber: input.prNumber,
+        commitSha: "f".repeat(40),
+        merged: true,
+        remoteBranchDeleted: true,
+        worktreeCleaned: true,
+        workspaceArchived: true,
+        previewReleased: true,
+        summary: "Auto-merged PR #55",
+        at: "2026-12-17T10:40:00.000Z",
+      };
+    },
+    now: makeClock(),
+  });
+  t.after(async () => {
+    releasePrOpening();
+    releasePrMerging();
+    await runner.close();
+  });
+
+  const autopilot = runner.getToolHandlers().autopilot!;
+  const launched = await autopilot.onLaunchAutopilot(
+    {
+      sourceAgentId: "sup-guard",
+      workspaceId: "ws-guard",
+      title: "Critical remote guard",
+      requirement: "Verify concurrent change rejection during PR/merge",
+      approvedPlan: {
+        summary: "Plan",
+        executionKind: "git-code",
+        steps: ["Code"],
+        acceptance: ["Tests pass"],
+        commands: ["npm test"],
+        affectedAreas: ["src/a.ts"],
+        questions: [],
+      },
+      stopAt: "merge",
+      autoMergePr: true,
+    },
+    paseo,
+  );
+
+  // 1. Block inside pr_opening and verify concurrent change/stop/pause are rejected
+  await prOpeningEntered;
+  const duringPrOpen = (await runner.getRun(launched.id))!;
+  await assert.rejects(
+    () =>
+      runner.requestChanges(
+        { runId: launched.id, expectedRevision: duringPrOpen.revision, feedback: "改需求", selectedAdvisories: [] },
+        paseo,
+      ),
+    /关键远程步骤/,
+  );
+  await assert.rejects(
+    () =>
+      autopilot.onConversationAction!(
+        {
+          runId: launched.id,
+          expectedRevision: duringPrOpen.revision,
+          originAgentId: "sup-guard",
+          originWorkspaceId: "ws-guard",
+          action: "change",
+          feedback: "并发改需求",
+        },
+        paseo,
+      ),
+    /关键远程步骤/,
+  );
+  await assert.rejects(
+    () =>
+      autopilot.onConversationAction!(
+        {
+          runId: launched.id,
+          expectedRevision: duringPrOpen.revision,
+          originAgentId: "sup-guard",
+          originWorkspaceId: "ws-guard",
+          action: "stop",
+        },
+        paseo,
+      ),
+    /关键远程步骤/,
+  );
+  await assert.rejects(
+    () =>
+      autopilot.onConversationAction!(
+        {
+          runId: launched.id,
+          expectedRevision: duringPrOpen.revision,
+          originAgentId: "sup-guard",
+          originWorkspaceId: "ws-guard",
+          action: "pause",
+        },
+        paseo,
+      ),
+    /关键远程步骤/,
+  );
+
+  releasePrOpening();
+
+  // 2. Block inside pr_merging and verify concurrent change is rejected
+  await prMergingEntered;
+  const duringMerge = (await runner.getRun(launched.id))!;
+  await assert.rejects(
+    () =>
+      autopilot.onConversationAction!(
+        {
+          runId: launched.id,
+          expectedRevision: duringMerge.revision,
+          originAgentId: "sup-guard",
+          originWorkspaceId: "ws-guard",
+          action: "change",
+          feedback: "合并中改需求",
+        },
+        paseo,
+      ),
+    /关键远程步骤/,
+  );
+
+  releasePrMerging();
+  await runner.waitForIdle(launched.id);
+
+  const completed = (await runner.getRun(launched.id))!;
+  assert.equal(completed.phase, "done");
+  assert.equal(completed.status, "done");
+  assert.equal(completed.delivery?.merged, true);
+});
+
+test("conversation acceptance enforces review/ready, approved review, zero unverified, and git checks exitCode=0 & failed<=0 while staying compatible with legacy runs", async (t) => {
+  const dir = await makeTempDir(t);
+  const store = new FactoryStore(join(dir, "runs.json"));
+  let checkExitCode = 0;
+  let checkFailedCount = 0;
+  let runChecksInBuilder = true;
+  let reviewUnverified: string[] = [];
+  let prOpenCalls = 0;
+
+  const hostChecks = createFakeHostChecks({
+    runHostCheck: async (opts) => ({
+      id: `chk-${Date.now()}-${Math.random()}`,
+      command: opts.command,
+      kind: "test",
+      exitCode: checkExitCode,
+      passed: 4,
+      failed: checkFailedCount,
+      skipped: 0,
+      durationMs: 40,
+      summary: checkFailedCount > 0 ? `${checkFailedCount} failed` : "4 passed",
+      logUrl: null,
+      at: "2026-12-17T11:00:00.000Z",
+      source: "local-host",
+      ...(opts.repoId ? { repoId: opts.repoId } : {}),
+      ...(opts.repoName ? { repoName: opts.repoName } : {}),
+    }),
+  });
+
+  let runner!: InstanceType<typeof FactoryRunner>;
+  const { paseo } = createFakePaseo(
+    () => runner.getToolHandlers(),
+    async ({ agentId, slot, handlers }) => {
+      if (slot === "builder") {
+        if (runChecksInBuilder) {
+          await handlers.onRunChecks(agentId, { command: "npm test", withPreview: false });
+        }
+        await handlers.onSubmitBuild(agentId, {
+          summary: "Built",
+          changedFiles: ["src/a.ts"],
+          commitSha: "a".repeat(40),
+        });
+      } else if (slot === "reviewer") {
+        await handlers.onSubmitReview(agentId, {
+          verdict: "approved",
+          summary: "Reviewed",
+          blockers: [],
+          advisories: [],
+          unverified: [...reviewUnverified],
+          commitSha: "a".repeat(40),
+        });
+      }
+    },
+  );
+
+  runner = new FactoryRunner({
+    settings: async () => DEFAULT_FACTORY_SETTINGS,
+    store,
+    hostChecks: hostChecks.manager,
+    prepareInvestigation: makeFakePrepareInvestigation(dir),
+    prepareWorktree: makeFakePrepareWorktree(dir),
+    openOrUpdatePr: async ({ run }) => {
+      prOpenCalls += 1;
+      return {
+        platform: "github",
+        prUrl: "https://github.com/org/repo/pull/77",
+        prNumber: 77,
+        branch: run.branch ?? "factory/v",
+        commitSha: "a".repeat(40),
+      };
+    },
+    deliver: async (input) => ({
+      mode: input.mode,
+      targetBranch: input.run.branch,
+      prUrl: null,
+      commitSha: "a".repeat(40),
+      worktreeCleaned: false,
+      summary: `Delivered ${input.mode}`,
+      at: "2026-12-17T11:05:00.000Z",
+    }),
+    now: makeClock(),
+  });
+  t.after(async () => {
+    await runner.close();
+  });
+
+  const autopilot = runner.getToolHandlers().autopilot!;
+
+  // 1. exitCode=0 but failed=1 must block BOTH auto PR and conversation local acceptance
+  runChecksInBuilder = true;
+  checkExitCode = 0;
+  checkFailedCount = 1;
+  reviewUnverified = [];
+  const failedCountRun = await autopilot.onLaunchAutopilot(
+    {
+      sourceAgentId: "sup-v1",
+      workspaceId: "ws-v1",
+      title: "Failed count check",
+      requirement: "Must reject failed > 0 even when exitCode is 0",
+      approvedPlan: {
+        summary: "Plan",
+        executionKind: "git-code",
+        steps: ["Code"],
+        acceptance: ["Tests pass"],
+        commands: ["npm test"],
+        affectedAreas: ["src/a.ts"],
+        questions: [],
+      },
+      stopAt: "pr",
+    },
+    paseo,
+  );
+  await runner.waitForIdle(failedCountRun.id);
+  const failedCountReady = (await runner.getRun(failedCountRun.id))!;
+  assert.equal(prOpenCalls, 0, "auto PR must block when check.failed > 0");
+  await assert.rejects(
+    () =>
+      runner.acceptRun(
+        { runId: failedCountRun.id, expectedRevision: failedCountReady.revision, mode: "keep-branch" },
+        paseo,
+      ),
+    /未通过的验证检查/,
+  );
+
+  // 2. Non-empty review.unverified must block conversation acceptance AND auto PR
+  checkExitCode = 0;
+  checkFailedCount = 0;
+  reviewUnverified = ["Live migration untested"];
+  const unverifiedRun = await autopilot.onLaunchAutopilot(
+    {
+      sourceAgentId: "sup-v1",
+      workspaceId: "ws-v1",
+      title: "Unverified gap",
+      requirement: "Must reject non-empty unverified",
+      approvedPlan: {
+        summary: "Plan",
+        executionKind: "git-code",
+        steps: ["Code"],
+        acceptance: ["Tests pass"],
+        commands: ["npm test"],
+        affectedAreas: ["src/a.ts"],
+        questions: [],
+      },
+      stopAt: "pr",
+    },
+    paseo,
+  );
+  await runner.waitForIdle(unverifiedRun.id);
+  const unverifiedReady = (await runner.getRun(unverifiedRun.id))!;
+  assert.equal(prOpenCalls, 0, "auto PR must block when review.unverified is non-empty");
+  await assert.rejects(
+    () =>
+      autopilot.onConversationAction!(
+        {
+          runId: unverifiedRun.id,
+          expectedRevision: unverifiedReady.revision,
+          originAgentId: "sup-v1",
+          originWorkspaceId: "ws-v1",
+          action: "accept",
+        },
+        paseo,
+      ),
+    /未验证缺口/,
+  );
+
+  // 3. Conversation run in review/failed (not review/ready) must be rejected on acceptRun
+  reviewUnverified = [];
+  const cleanConvRun = await autopilot.onLaunchAutopilot(
+    {
+      sourceAgentId: "sup-v1",
+      workspaceId: "ws-v1",
+      title: "Status check",
+      requirement: "Must require review/ready",
+      approvedPlan: {
+        summary: "Plan",
+        executionKind: "git-code",
+        steps: ["Code"],
+        acceptance: ["Tests pass"],
+        commands: ["npm test"],
+        affectedAreas: ["src/a.ts"],
+        questions: [],
+      },
+      stopAt: "preview",
+    },
+    paseo,
+  );
+  await runner.waitForIdle(cleanConvRun.id);
+  const cleanReady = (await runner.getRun(cleanConvRun.id))!;
+  // Simulate review/interrupted on conversation run -> acceptRun must reject
+  const runsMap = (runner as unknown as { runs: Map<string, FactoryRun> }).runs;
+  runsMap.set(cleanConvRun.id, { ...cleanReady, status: "interrupted" });
+  await assert.rejects(
+    () =>
+      runner.acceptRun(
+        { runId: cleanConvRun.id, expectedRevision: cleanReady.revision, mode: "keep-branch" },
+        paseo,
+      ),
+    /review\/ready/,
+  );
+
+  // 4. Legacy non-conversation run without checks and with unverified still accepts keep-branch cleanly
+  runChecksInBuilder = false;
+  reviewUnverified = ["Legacy manual check"];
+  const legacyRun = await runner.startRun(
+    {
+      projectId: "proj-legacy",
+      requirement: "Legacy keep-branch compat",
+      approvedPlan: {
+        summary: "Plan",
+        executionKind: "git-code",
+        steps: ["Code"],
+        acceptance: ["Done"],
+        commands: ["npm test"],
+        affectedAreas: ["src/a.ts"],
+        questions: [],
+      },
+      skipPlanConfirm: true,
+    },
+    paseo,
+  );
+  await runner.waitForIdle(legacyRun.id);
+  const legacyReady = (await runner.getRun(legacyRun.id))!;
+  const legacyDone = await runner.acceptRun(
+    { runId: legacyRun.id, expectedRevision: legacyReady.revision, mode: "keep-branch" },
+    paseo,
+  );
+  assert.equal(legacyDone.phase, "done");
+});
+
+test("conversation notifications queue delivers key transitions safely via injected storage, enforces origin workspace check, flushes on restart recovery, and closes cleanly", async (t) => {
+  const dir = await makeTempDir(t);
+  const runsPath = join(dir, "runs.json");
+  const store = new FactoryStore(runsPath);
+  const hostChecks = createFakeHostChecks();
+
+  let persistedNotificationState: ConversationNotificationState | null = null;
+  const readPersistedState = (): ConversationNotificationState | null => persistedNotificationState;
+  let storageWrites = 0;
+  const injectedStorage: ConversationNotificationStorage = {
+    read: async () => structuredClone(persistedNotificationState),
+    write: async (state) => {
+      storageWrites += 1;
+      persistedNotificationState = structuredClone(state);
+    },
+  };
+
+  const sentMessages: Array<{ agentId: string; message: string; messageId?: string }> = [];
+  let supervisorOnline = true;
+  let supervisorAgentIdOverride: string | undefined = undefined;
+  let supervisorWorkspaceId: string | undefined = "ws-sup-notify";
+  let supervisorIsFactoryWorker = false;
+
+  const makeRunnerPaseo = (getHandlers: () => FactoryToolHandlers) => {
+    const base = createFakePaseo(getHandlers, async ({ agentId, slot, handlers }) => {
+      if (slot === "planner") {
+        await handlers.onSubmitPlan(agentId, {
+          summary: "Plan requiring decision",
+          steps: ["Step 1"],
+          acceptance: ["Check 1"],
+          commands: ["npm test"],
+          affectedAreas: ["src/a.ts"],
+          questions: [{ id: "q1", prompt: "Pick option?", options: ["A", "B"] }],
+        });
+      } else if (slot === "builder") {
+        await handlers.onRunChecks(agentId, { command: "npm test", withPreview: false });
+        await handlers.onSubmitBuild(agentId, {
+          summary: "Built cleanly",
+          changedFiles: ["src/a.ts"],
+          commitSha: "b".repeat(40),
+        });
+      } else if (slot === "reviewer") {
+        await handlers.onSubmitReview(agentId, {
+          verdict: "approved",
+          summary: "All green",
+          blockers: [],
+          advisories: [],
+          unverified: [],
+          commitSha: "b".repeat(40),
+        });
+      }
+    });
+    const origRef = base.paseo.agents.ref.bind(base.paseo.agents);
+    (base.paseo.agents as unknown as { ref: (id: string) => unknown }).ref = (agentId: string) => {
+      if (agentId === "sup-notify-agent") {
+        return {
+          id: agentId,
+          refresh: async () =>
+            supervisorOnline
+              ? {
+                  agent: {
+                    id: supervisorAgentIdOverride ?? agentId,
+                    workspaceId: supervisorWorkspaceId,
+                    status: "idle",
+                    archivedAt: null,
+                    background: false,
+                    labels: supervisorIsFactoryWorker ? { [FACTORY_RUN_LABEL]: "other-run" } : {},
+                  },
+                }
+              : null,
+          send: async (message: string, opts?: { messageId?: string }) => {
+            sentMessages.push({ agentId, message, messageId: opts?.messageId });
+          },
+          waitForFinish: async () => ({ status: "idle" }),
+          reload: async () => null,
+        };
+      }
+      return origRef(agentId);
+    };
+    return base.paseo;
+  };
+
+  let runner1!: InstanceType<typeof FactoryRunner>;
+  const paseo1 = makeRunnerPaseo(() => runner1.getToolHandlers());
+  runner1 = new FactoryRunner({
+    settings: async () => DEFAULT_FACTORY_SETTINGS,
+    store,
+    conversationNotificationStorage: injectedStorage,
+    hostChecks: hostChecks.manager,
+    prepareInvestigation: makeFakePrepareInvestigation(dir),
+    prepareWorktree: makeFakePrepareWorktree(dir),
+    deliver: async (input) => ({
+      mode: input.mode,
+      targetBranch: input.run.branch,
+      prUrl: null,
+      commitSha: "b".repeat(40),
+      worktreeCleaned: false,
+      summary: "Kept branch",
+      at: "2026-12-17T11:10:00.000Z",
+    }),
+    now: makeClock(),
+  });
+
+  const secretTitle = "SECRET_TITLE_SHOULD_NEVER_LEAK_TOKEN_XYZ";
+  const started = await runner1.startRun(
+    {
+      projectId: "proj-1",
+      originAgentId: "sup-notify-agent",
+      originWorkspaceId: "ws-sup-notify",
+      title: secretTitle,
+      requirement: "Test conversation notifications lifecycle",
+      skipPlanConfirm: false,
+    },
+    paseo1,
+  );
+  await runner1.waitForIdle(started.id);
+
+  // 1. needs_decision delivered cleanly without raw title
+  assert.equal(sentMessages.length, 1);
+  assert.match(sentMessages[0]!.message, /\[软件工厂｜待决策\]/);
+  assert.ok(sentMessages[0]!.message.includes(started.id));
+  assert.equal(sentMessages[0]!.message.includes(secretTitle), false, "must never leak raw run title");
+  assert.ok(sentMessages[0]!.messageId, "must attach deterministic messageId");
+  assert.ok(storageWrites > 0, "must persist to injected storage");
+
+  // 2. While supervisor has mismatched workspace -> send refused and queued as pending
+  supervisorWorkspaceId = "ws-foreign-hacker";
+  const needsInput = (await runner1.getRun(started.id))!;
+  await runner1.approvePlan(
+    { runId: started.id, expectedRevision: needsInput.revision, answers: { q1: "A" } },
+    paseo1,
+  );
+  await runner1.waitForIdle(started.id);
+  assert.equal(sentMessages.length, 1, "mismatched originWorkspaceId must refuse delivery");
+  assert.equal(readPersistedState()?.pending.length, 1, "refused notification stays pending");
+  assert.equal(readPersistedState()?.pending[0]?.event, "ready_for_acceptance");
+
+  // Missing or blank workspaceId must also be refused
+  supervisorWorkspaceId = undefined;
+  await runner1.flushConversationNotifications(paseo1);
+  assert.equal(sentMessages.length, 1, "missing agent.workspaceId must refuse delivery");
+
+  supervisorWorkspaceId = "   ";
+  await runner1.flushConversationNotifications(paseo1);
+  assert.equal(sentMessages.length, 1, "blank agent.workspaceId must refuse delivery");
+
+  // Missing or mismatched agent.id must also be refused
+  supervisorWorkspaceId = "ws-sup-notify";
+  supervisorAgentIdOverride = "";
+  await runner1.flushConversationNotifications(paseo1);
+  assert.equal(sentMessages.length, 1, "blank agent.id must refuse delivery");
+
+  supervisorAgentIdOverride = "sup-other-agent";
+  await runner1.flushConversationNotifications(paseo1);
+  assert.equal(sentMessages.length, 1, "mismatched agent.id must refuse delivery");
+  supervisorAgentIdOverride = undefined;
+
+  // Factory-labeled target agent must also be refused
+  supervisorWorkspaceId = "ws-sup-notify";
+  supervisorIsFactoryWorker = true;
+  await runner1.flushConversationNotifications(paseo1);
+  assert.equal(sentMessages.length, 1, "factory worker labeled agent must be refused");
+
+  // Close runner1 cleanly (persists pending state)
+  await runner1.close();
+
+  // 3. Simulate daemon restart: runner2 loads runs & injected storage, restores valid supervisor, flushes on bind
+  supervisorIsFactoryWorker = false;
+  supervisorOnline = true;
+  let runner2!: InstanceType<typeof FactoryRunner>;
+  const paseo2 = makeRunnerPaseo(() => runner2.getToolHandlers());
+  runner2 = new FactoryRunner({
+    settings: async () => DEFAULT_FACTORY_SETTINGS,
+    store: new FactoryStore(runsPath),
+    conversationNotificationStorage: injectedStorage,
+    hostChecks: hostChecks.manager,
+    prepareInvestigation: makeFakePrepareInvestigation(dir),
+    prepareWorktree: makeFakePrepareWorktree(dir),
+    deliver: async (input) => ({
+      mode: input.mode,
+      targetBranch: input.run.branch,
+      prUrl: null,
+      commitSha: "b".repeat(40),
+      worktreeCleaned: false,
+      summary: "Kept branch",
+      at: "2026-12-17T11:15:00.000Z",
+    }),
+    now: makeClock(),
+  });
+  t.after(async () => {
+    await runner2.close();
+  });
+
+  await runner2.snapshot({}, paseo2);
+  await runner2.waitForIdle();
+  assert.equal(sentMessages.length, 2, "pending ready_for_acceptance must flush after restart recovery");
+  assert.match(sentMessages[1]!.message, /\[软件工厂｜待验收\]/);
+  assert.equal(readPersistedState()?.pending.length, 0);
+
+  // 4. Local acceptance triggers single completed notification
+  const readyAfterRestart = (await runner2.getRun(started.id))!;
+  await runner2.getToolHandlers().autopilot!.onConversationAction!(
+    {
+      runId: started.id,
+      expectedRevision: readyAfterRestart.revision,
+      originAgentId: "sup-notify-agent",
+      originWorkspaceId: "ws-sup-notify",
+      action: "accept",
+    },
+    paseo2,
+  );
+  assert.equal(sentMessages.length, 3);
+  assert.match(sentMessages[2]!.message, /\[软件工厂｜完成\]/);
+});
+
+test("all four single-repo and multi-repo PR stop exits record pr_ready with truthful CI status and notify supervisor once", async (t) => {
+  const dir = await makeTempDir(t);
+  const store = new FactoryStore(join(dir, "runs.json"));
+  const hostChecks = createFakeHostChecks();
+  const sentNotifications: string[] = [];
+  let persistedNotif: ConversationNotificationState | null = null;
+  const storage: ConversationNotificationStorage = {
+    read: async () => structuredClone(persistedNotif),
+    write: async (state) => {
+      persistedNotif = structuredClone(state);
+    },
+  };
+
+  let runner!: InstanceType<typeof FactoryRunner>;
+  const { paseo } = createFakePaseo(
+    () => runner.getToolHandlers(),
+    async ({ agentId, slot, handlers }) => {
+      if (slot === "builder") {
+        const runs = await runner.getToolHandlers().autopilot!.onGetStatus();
+        const active = runs.find((r) => r.status === "running");
+        if (active && active.repos.length > 1) {
+          await handlers.onRunChecks(agentId, { repoId: "backend", command: "npm test", withPreview: false });
+          await handlers.onRunChecks(agentId, { repoId: "frontend", command: "npm test", withPreview: false });
+        } else {
+          await handlers.onRunChecks(agentId, { command: "npm test", withPreview: false });
+        }
+        await handlers.onSubmitBuild(agentId, {
+          summary: "Built",
+          changedFiles: ["src/a.ts"],
+          commitSha: "c".repeat(40),
+        });
+      } else if (slot === "reviewer") {
+        await handlers.onSubmitReview(agentId, {
+          verdict: "approved",
+          summary: "Approved",
+          blockers: [],
+          advisories: [],
+          unverified: [],
+          commitSha: "c".repeat(40),
+        });
+      }
+    },
+  );
+  const origRef = paseo.agents.ref.bind(paseo.agents);
+  (paseo.agents as unknown as { ref: (id: string) => unknown }).ref = (agentId: string) => {
+    if (agentId === "sup-pr-stops") {
+      return {
+        id: agentId,
+        refresh: async () => ({
+          agent: { id: agentId, workspaceId: "ws-pr-stops", status: "idle", archivedAt: null, background: false, labels: {} },
+        }),
+        send: async (msg: string) => {
+          sentNotifications.push(msg);
+        },
+        waitForFinish: async () => ({ status: "idle" }),
+        reload: async () => null,
+      };
+    }
+    return origRef(agentId);
+  };
+
+  let prSeq = 0;
+  const settings: FactorySettings = {
+    ...DEFAULT_FACTORY_SETTINGS,
+    autoMergePr: true,
+    projectGroups: [
+      {
+        id: "grp-pr-stops",
+        name: "双仓停点组",
+        description: "",
+        previewEnvId: null,
+        stagingEnvId: null,
+        notes: "",
+        members: [
+          { projectId: "proj-be", alias: "backend", role: "backend", order: 0, envTemplates: {} },
+          { projectId: "proj-fe", alias: "frontend", role: "frontend", order: 1, envTemplates: {} },
+        ],
+      },
+    ],
+  };
+
+  runner = new FactoryRunner({
+    settings: async () => settings,
+    store,
+    conversationNotificationStorage: storage,
+    hostChecks: hostChecks.manager,
+    prepareInvestigation: async (input) => {
+      const pid = input.projectId ?? "proj-single";
+      return {
+        projectId: pid,
+        projectName: pid,
+        projectCwd: join(dir, "main", pid),
+        workspaceId: `ws-inv-${pid}`,
+        workspaceName: `${pid}-inv`,
+        cwd: join(dir, "main", pid),
+        isGitRepo: true,
+        branch: "main",
+        baseSha: "a".repeat(40),
+        worktreeIsolated: false,
+        verificationCommands: ["npm test"],
+      };
+    },
+    prepareWorktree: async (input) => ({
+      projectId: input.projectId,
+      projectName: input.projectId,
+      projectCwd: join(dir, "main", input.projectId),
+      workspaceId: `ws-wt-${input.projectId}`,
+      workspaceName: `${input.projectId}-wt`,
+      cwd: join(dir, "wt", input.projectId),
+      branch: input.branchNameOverride ?? `factory/${input.projectId}`,
+      baseSha: "a".repeat(40),
+      ownershipToken: `tok-${input.projectId}`,
+      verificationCommands: ["npm test"],
+      warmup: { status: "skipped", reason: "no_node_modules", symlinkPath: null, targetPath: null, lockfile: null },
+    }),
+    exec: async (cmd, args) => {
+      if (cmd === "git" && args.includes("status") && args.includes("--porcelain")) {
+        return { stdout: " M src/a.ts\n", stderr: "" };
+      }
+      return { stdout: "", stderr: "" };
+    },
+    openOrUpdatePr: async ({ run }) => {
+      prSeq += 1;
+      return {
+        platform: "github",
+        prUrl: `https://github.com/org/repo/pull/${prSeq}`,
+        prNumber: prSeq,
+        branch: run.branch ?? "factory/pr",
+        commitSha: "c".repeat(40),
+      };
+    },
+    checkPrCiStatus: async () => ({
+      state: "passed",
+      passedCount: 2,
+      failedChecks: [],
+      pendingChecks: [],
+      summary: "CI passed",
+    }),
+    now: makeClock(),
+  });
+  t.after(async () => {
+    await runner.close();
+  });
+
+  const autopilot = runner.getToolHandlers().autopilot!;
+  const plan = {
+    summary: "PR stop plan",
+    executionKind: "git-code" as const,
+    steps: ["Code"],
+    acceptance: ["Pass"],
+    commands: ["npm test"],
+    affectedAreas: ["src/a.ts"],
+    questions: [],
+  };
+
+  // Exit 1: Single-repo stopAt="pr" (CI not verified)
+  const r1 = await autopilot.onLaunchAutopilot(
+    {
+      sourceAgentId: "sup-pr-stops",
+      workspaceId: "ws-pr-stops",
+      title: "Single stopAt=pr",
+      requirement: "Exit 1",
+      approvedPlan: plan,
+      stopAt: "pr",
+    },
+    paseo,
+  );
+  await runner.waitForIdle(r1.id);
+  const done1 = (await runner.getRun(r1.id))!;
+  const ev1 = done1.events.find((e) => e.kind === "pr_ready");
+  assert.ok(ev1, "Exit 1 must record pr_ready event");
+  assert.match(ev1.detail, /未校验远程 CI/);
+
+  // Exit 2: Single-repo stopAt="merge" with autoMergePr=false (CI passed)
+  const r2 = await autopilot.onLaunchAutopilot(
+    {
+      sourceAgentId: "sup-pr-stops",
+      workspaceId: "ws-pr-stops",
+      title: "Single post-CI manual merge",
+      requirement: "Exit 2",
+      approvedPlan: plan,
+      stopAt: "merge",
+      autoMergePr: false,
+    },
+    paseo,
+  );
+  await runner.waitForIdle(r2.id);
+  const done2 = (await runner.getRun(r2.id))!;
+  const ev2 = done2.events.find((e) => e.kind === "pr_ready");
+  assert.ok(ev2, "Exit 2 must record pr_ready event");
+  assert.match(ev2.detail, /远程 CI 检查通过/);
+
+  // Exit 3: Multi-repo stopAt="pr" (CI not verified)
+  const r3 = await autopilot.onLaunchAutopilot(
+    {
+      sourceAgentId: "sup-pr-stops",
+      workspaceId: "ws-pr-stops",
+      projectGroupId: "grp-pr-stops",
+      title: "Multi stopAt=pr",
+      requirement: "Exit 3",
+      approvedPlan: plan,
+      stopAt: "pr",
+    },
+    paseo,
+  );
+  await runner.waitForIdle(r3.id);
+  const done3 = (await runner.getRun(r3.id))!;
+  const ev3 = done3.events.find((e) => e.kind === "pr_ready");
+  assert.ok(ev3, "Exit 3 must record pr_ready event");
+  assert.match(ev3.detail, /未校验远程 CI/);
+
+  // Exit 4: Multi-repo stopAt="merge" with autoMergePr=false (CI passed)
+  const r4 = await autopilot.onLaunchAutopilot(
+    {
+      sourceAgentId: "sup-pr-stops",
+      workspaceId: "ws-pr-stops",
+      projectGroupId: "grp-pr-stops",
+      title: "Multi post-CI manual merge",
+      requirement: "Exit 4",
+      approvedPlan: plan,
+      stopAt: "merge",
+      autoMergePr: false,
+    },
+    paseo,
+  );
+  await runner.waitForIdle(r4.id);
+  const done4 = (await runner.getRun(r4.id))!;
+  const ev4 = done4.events.find((e) => e.kind === "pr_ready");
+  assert.ok(ev4, "Exit 4 must record pr_ready event");
+  assert.match(ev4.detail, /远程 CI 检查全部通过/);
+
+  // Each of the 4 runs emits exactly 1 ready_for_acceptance notification without leaking raw titles
+  assert.equal(sentNotifications.length, 4);
+  for (const [idx, run] of [r1, r2, r3, r4].entries()) {
+    assert.match(sentNotifications[idx]!, /\[软件工厂｜待验收\]/);
+    assert.ok(sentNotifications[idx]!.includes(run.id));
+    assert.equal(sentNotifications[idx]!.includes(run.title), false);
+  }
+});
+
+test("conversationLaunchKey and ConversationLaunches deduplicate concurrent and post-restart launches while allowing reopen after terminal phase", async (t) => {
+  const dir = await makeTempDir(t);
+  const runsPath = join(dir, "runs.json");
+  const hostChecks = createFakeHostChecks();
+  let prepareCalls = 0;
+
+  let releasePrepare!: () => void;
+  const prepareGate = new Promise<void>((resolve) => {
+    releasePrepare = resolve;
+  });
+
+  const makeRunner = () => {
+    let instance!: InstanceType<typeof FactoryRunner>;
+    const { paseo } = createFakePaseo(
+      () => instance.getToolHandlers(),
+      async ({ agentId, slot, handlers }) => {
+        if (slot === "builder") {
+          await handlers.onRunChecks(agentId, { command: "npm test", withPreview: false });
+          await handlers.onSubmitBuild(agentId, {
+            summary: "Built",
+            changedFiles: ["src/a.ts"],
+            commitSha: "d".repeat(40),
+          });
+        } else if (slot === "reviewer") {
+          await handlers.onSubmitReview(agentId, {
+            verdict: "approved",
+            summary: "Approved",
+            blockers: [],
+            advisories: [],
+            unverified: [],
+            commitSha: "d".repeat(40),
+          });
+        }
+      },
+    );
+    instance = new FactoryRunner({
+      settings: async () => DEFAULT_FACTORY_SETTINGS,
+      store: new FactoryStore(runsPath),
+      hostChecks: hostChecks.manager,
+      prepareInvestigation: async (input) => {
+        prepareCalls += 1;
+        if (prepareCalls === 1) {
+          await prepareGate;
+        }
+        return makeFakePrepareInvestigation(dir)(input);
+      },
+      prepareWorktree: makeFakePrepareWorktree(dir),
+      now: makeClock(),
+    });
+    return { runner: instance, paseo };
+  };
+
+  const { runner: runner1, paseo: paseo1 } = makeRunner();
+  t.after(async () => {
+    releasePrepare();
+    await runner1.close();
+  });
+
+  const launchInput = {
+    projectId: "proj-dedup",
+    originAgentId: "sup-dedup",
+    originWorkspaceId: "ws-dedup",
+    title: "Idempotent feature",
+    requirement: "Implement idempotent launch",
+    approvedPlan: {
+      summary: "Plan",
+      executionKind: "git-code" as const,
+      steps: ["Code"],
+      acceptance: ["Pass"],
+      commands: ["npm test"],
+      affectedAreas: ["src/a.ts"],
+      questions: [],
+    },
+    stopAt: "preview" as const,
+    skipPlanConfirm: true,
+  };
+
+  // 1. Concurrent identical launches share one in-flight execution & create only 1 run
+  const p1 = runner1.startRun(launchInput, paseo1);
+  const p2 = runner1.startRun(launchInput, paseo1);
+  releasePrepare();
+  const [first, second] = await Promise.all([p1, p2]);
+  assert.equal(first.id, second.id, "concurrent identical launches must return the same run");
+  assert.equal(prepareCalls, 1, "prepareInvestigation must run only once for concurrent duplicates");
+  assert.match(first.conversationLaunchKey ?? "", /^[0-9a-f]{64}$/);
+  await runner1.waitForIdle(first.id);
+
+  // 2. Sequential duplicate while non-terminal (review/ready) reuses the same run
+  const third = await runner1.startRun(launchInput, paseo1);
+  assert.equal(third.id, first.id);
+  assert.equal(prepareCalls, 1);
+
+  // 3. Different originAgentId with same requirement creates a separate run
+  const otherAgentRun = await runner1.startRun(
+    { ...launchInput, originAgentId: "sup-other" },
+    paseo1,
+  );
+  assert.notEqual(otherAgentRun.id, first.id);
+  await runner1.waitForIdle(otherAgentRun.id);
+
+  await runner1.close();
+
+  // 4. After simulated daemon restart, runner2 loads persisted conversationLaunchKey and reuses non-terminal run
+  const { runner: runner2, paseo: paseo2 } = makeRunner();
+  t.after(async () => {
+    await runner2.close();
+  });
+  const prepareCallsBeforeRestart = prepareCalls;
+  const afterRestart = await runner2.startRun(launchInput, paseo2);
+  assert.equal(afterRestart.id, first.id, "must reuse persisted non-terminal run after restart");
+  assert.equal(prepareCalls, prepareCallsBeforeRestart);
+
+  // 5. After reaching terminal phase (canceled), same launch input opens a brand-new run
+  const liveBeforeStop = (await runner2.getRun(first.id))!;
+  await runner2.getToolHandlers().autopilot!.onConversationAction!(
+    {
+      runId: first.id,
+      expectedRevision: liveBeforeStop.revision,
+      originAgentId: "sup-dedup",
+      originWorkspaceId: "ws-dedup",
+      action: "stop",
+    },
+    paseo2,
+  );
+  const reopened = await runner2.startRun(launchInput, paseo2);
+  assert.notEqual(reopened.id, first.id, "terminal run must allow reopening with the same launch key");
+  assert.equal(reopened.conversationLaunchKey, first.conversationLaunchKey);
+  await runner2.waitForIdle(reopened.id);
+});
+
+test("pause and retry invalidate old agent sessions against late callback hijacking, and resolveOrCreateSlotAgent skips busy agents", { timeout: 10_000 }, async (t) => {
+  const dir = await makeTempDir(t);
+  const store = new FactoryStore(join(dir, "runs.json"));
+  const hostChecks = createFakeHostChecks();
+
+  let builderCalls = 0;
+  let firstBuilderId = "";
+  let secondBuilderId = "";
+  const lateCallbackErrors: string[] = [];
+
+  let markBuilder1Blocked!: () => void;
+  const builder1Blocked = new Promise<void>((resolve) => {
+    markBuilder1Blocked = resolve;
+  });
+  let releaseBuilder1!: () => void;
+  const builder1Gate = new Promise<void>((resolve) => {
+    releaseBuilder1 = resolve;
+  });
+
+  let markBuilder2Started!: () => void;
+  const builder2Started = new Promise<void>((resolve) => {
+    markBuilder2Started = resolve;
+  });
+  let releaseBuilder2!: () => void;
+  const builder2Gate = new Promise<void>((resolve) => {
+    releaseBuilder2 = resolve;
+  });
+
+  let markOldBuilderBusyOnRework = false;
+  let reviewCalls = 0;
+
+  let runner!: InstanceType<typeof FactoryRunner>;
+  const { paseo, createdAgents } = createFakePaseo(
+    () => runner.getToolHandlers(),
+    async ({ agentId, slot, handlers }) => {
+      if (slot === "builder") {
+        builderCalls += 1;
+        if (builderCalls === 1) {
+          firstBuilderId = agentId;
+          markBuilder1Blocked();
+          await builder1Gate;
+          // Attempt late submission AFTER pause+resume has already launched a fresh builder!
+          try {
+            await handlers.onSubmitBuild(agentId, {
+              summary: "Hijacked late build from paused agent",
+              changedFiles: ["hijack.ts"],
+              commitSha: "1".repeat(40),
+            });
+          } catch (error) {
+            lateCallbackErrors.push(error instanceof Error ? error.message : String(error));
+          }
+          return { status: "idle" };
+        }
+        if (builderCalls === 2) {
+          secondBuilderId = agentId;
+          markBuilder2Started();
+          await builder2Gate;
+          return { status: "error", error: "transient error before retry" };
+        }
+        if (builderCalls === 3) {
+          // Retried builder succeeds; reviewer will ask for 1 rework while marking this builder busy
+          await handlers.onRunChecks(agentId, { command: "npm test", withPreview: false });
+          await handlers.onSubmitBuild(agentId, {
+            summary: "Retried build #3",
+            changedFiles: ["src/a.ts"],
+            commitSha: "3".repeat(40),
+          });
+          return;
+        }
+        await handlers.onRunChecks(agentId, { command: "npm test", withPreview: false });
+        await handlers.onSubmitBuild(agentId, {
+          summary: `Fresh non-busy build #${builderCalls}`,
+          changedFiles: ["src/a.ts"],
+          commitSha: "4".repeat(40),
+        });
+        return;
+      }
+      if (slot === "reviewer") {
+        reviewCalls += 1;
+        if (reviewCalls === 1) {
+          markOldBuilderBusyOnRework = true;
+          await handlers.onSubmitReview(agentId, {
+            verdict: "rework",
+            summary: "Trigger rework to verify busy-agent guard",
+            blockers: ["P1: needs busy-check test"],
+            advisories: [],
+            unverified: [],
+            commitSha: "3".repeat(40),
+          });
+          return;
+        }
+        await handlers.onSubmitReview(agentId, {
+          verdict: "approved",
+          summary: "Approved",
+          blockers: [],
+          advisories: [],
+          unverified: [],
+          commitSha: "4".repeat(40),
+        });
+      }
+    },
+  );
+
+  // Wrap paseo.agents.ref so builder #3 reports status="running" (busy) during rework check
+  const origRef = paseo.agents.ref.bind(paseo.agents);
+  (paseo.agents as unknown as { ref: (id: string) => unknown }).ref = (agentId: string) => {
+    const handle = origRef(agentId);
+    const origRefresh = handle.refresh.bind(handle);
+    return {
+      ...handle,
+      refresh: async () => {
+        const res = await origRefresh();
+        if (
+          res &&
+          markOldBuilderBusyOnRework &&
+          agentId === createdAgents.filter((a) => a.slot === "builder")[2]?.agentId
+        ) {
+          markOldBuilderBusyOnRework = false;
+          return {
+            ...res,
+            agent: {
+              ...res.agent,
+              status: "running",
+              activeTurn: { id: "turn-busy" },
+            },
+          };
+        }
+        return res;
+      },
+    };
+  };
+
+  runner = new FactoryRunner({
+    settings: async () => DEFAULT_FACTORY_SETTINGS,
+    store,
+    hostChecks: hostChecks.manager,
+    prepareInvestigation: makeFakePrepareInvestigation(dir),
+    prepareWorktree: makeFakePrepareWorktree(dir),
+    now: makeClock(),
+  });
+  t.after(async () => {
+    releaseBuilder1();
+    releaseBuilder2();
+    await runner.close();
+  });
+
+  const started = await runner.startRun(
+    {
+      projectId: "proj-busy",
+      originAgentId: "sup-busy",
+      originWorkspaceId: "ws-busy",
+      requirement: "Test pause/retry invalidation and busy check",
+      approvedPlan: {
+        summary: "Plan",
+        executionKind: "git-code",
+        steps: ["Code"],
+        acceptance: ["Pass"],
+        commands: ["npm test"],
+        affectedAreas: ["src/a.ts"],
+        questions: [],
+      },
+      stopAt: "preview",
+      skipPlanConfirm: true,
+    },
+    paseo,
+  );
+
+  // 1. Pause while builder #1 is active -> resume -> fresh builder #2 starts
+  await builder1Blocked;
+  const live = await waitForRunCondition(
+    "builder #1 activeAgentId",
+    () => runner.getRun(started.id),
+    (run) => Boolean(run.activeAgentId),
+  );
+  const paused = await runner.controlRun(
+    { runId: started.id, expectedRevision: live.revision, action: "pause" },
+    paseo,
+  );
+  await runner.controlRun(
+    { runId: started.id, expectedRevision: paused.revision, action: "resume" },
+    paseo,
+  );
+  await builder2Started;
+  assert.notEqual(secondBuilderId, firstBuilderId, "resume after pause must spawn a fresh builder agent");
+
+  // Unblock old builder #1 WHILE builder #2 is actively running -> late callback MUST be rejected!
+  releaseBuilder1();
+  await new Promise((resolve) => setTimeout(resolve, 15));
+  assert.equal(lateCallbackErrors.length, 1, "late callback from paused agent must be rejected");
+  assert.match(lateCallbackErrors[0]!, /失效|拒收/);
+
+  // 2. Let builder #2 fail -> retry must also invalidate builder #2 and spawn fresh builder #3
+  releaseBuilder2();
+  await runner.waitForIdle(started.id);
+  const failed = (await runner.getRun(started.id))!;
+  assert.equal(failed.status, "failed");
+
+  await runner.controlRun(
+    { runId: started.id, expectedRevision: failed.revision, action: "retry" },
+    paseo,
+  );
+  await runner.waitForIdle(started.id);
+
+  // Also attempt late callback from retried builder #2 -> must be rejected
+  await assert.rejects(
+    async () => {
+      await runner.getToolHandlers().onSubmitBuild(secondBuilderId, {
+        summary: "Late from retried builder #2",
+        changedFiles: [],
+        commitSha: null,
+      });
+    },
+    /失效|拒收/,
+  );
+
+  const finalRun = (await runner.getRun(started.id))!;
+  assert.equal(finalRun.phase, "review");
+  assert.equal(finalRun.status, "ready");
+  assert.equal(finalRun.build?.summary, "Fresh non-busy build #4");
+  assert.equal(
+    createdAgents.filter((a) => a.slot === "builder").length,
+    4,
+    "pause (#2), retry (#3), and busy rework (#4) must each spawn a fresh builder instead of reusing invalidated/busy agents",
+  );
+});
+
+test("unlocked runChecks serializes per-run checks, aborts via AbortSignal on change/pause/stop without blocking mutations, writes on latest state, and prevents stale preview from releasing new preview", { timeout: 10_000 }, async (t) => {
+  const dir = await makeTempDir(t);
+  const store = new FactoryStore(join(dir, "runs.json"));
+
+  const seenSignals: AbortSignal[] = [];
+  let activeHostChecks = 0;
+  let maxConcurrentHostChecks = 0;
+  let hostCheckCall = 0;
+
+  let markCheck1Running!: () => void;
+  const check1Running = new Promise<void>((resolve) => {
+    markCheck1Running = resolve;
+  });
+  let releaseCheck1!: () => void;
+  const check1Gate = new Promise<void>((resolve) => {
+    releaseCheck1 = resolve;
+  });
+
+  let markPauseCheckRunning!: () => void;
+  const pauseCheckRunning = new Promise<void>((resolve) => {
+    markPauseCheckRunning = resolve;
+  });
+  let releasePauseCheck!: () => void;
+  const pauseCheckGate = new Promise<void>((resolve) => {
+    releasePauseCheck = resolve;
+  });
+
+  let markStalePreviewRunning!: () => void;
+  const stalePreviewRunning = new Promise<void>((resolve) => {
+    markStalePreviewRunning = resolve;
+  });
+  let releaseStalePreview!: () => void;
+  const stalePreviewGate = new Promise<void>((resolve) => {
+    releaseStalePreview = resolve;
+  });
+
+  let previewCallCount = 0;
+  let slowCheckAborted = false;
+  let pauseCheckAborted = false;
+  const staleCheckErrors: string[] = [];
+
+  const hostChecks = createFakeHostChecks({
+    runHostCheck: async (opts) => {
+      hostCheckCall += 1;
+      activeHostChecks += 1;
+      maxConcurrentHostChecks = Math.max(maxConcurrentHostChecks, activeHostChecks);
+      if (opts.signal) seenSignals.push(opts.signal);
+      try {
+        if (opts.command === "slow-change-test") {
+          markCheck1Running();
+          await new Promise<void>((resolve) => {
+            const onAbort = () => {
+              slowCheckAborted = true;
+              resolve();
+            };
+            if (opts.signal?.aborted) {
+              onAbort();
+              return;
+            }
+            opts.signal?.addEventListener("abort", onAbort, { once: true });
+            void check1Gate.then(() => resolve());
+          });
+        } else if (opts.command === "slow-pause-test") {
+          markPauseCheckRunning();
+          await new Promise<void>((resolve, reject) => {
+            const onAbort = () => {
+              pauseCheckAborted = true;
+              reject(new Error("aborted by pause"));
+            };
+            if (opts.signal?.aborted) {
+              onAbort();
+              return;
+            }
+            opts.signal?.addEventListener("abort", onAbort, { once: true });
+            void pauseCheckGate.then(() => resolve());
+          });
+        } else if (opts.command === "serial-a" || opts.command === "serial-b") {
+          await new Promise((resolve) => setTimeout(resolve, 15));
+        }
+        return {
+          id: `chk-${hostCheckCall}`,
+          command: opts.command,
+          kind: "test",
+          exitCode: 0,
+          passed: 5,
+          failed: 0,
+          skipped: 0,
+          durationMs: 25,
+          summary: `${opts.command} passed`,
+          logUrl: null,
+          at: "2026-12-17T12:00:00.000Z",
+          source: "local-host",
+        };
+      } finally {
+        activeHostChecks -= 1;
+      }
+    },
+    syncHybridPreview: async (opts) => {
+      previewCallCount += 1;
+      if (previewCallCount === 1) {
+        // Wave 1 syncPreviewIfNeeded ignores abort and resolves AFTER Wave 2 has already created a new preview!
+        markStalePreviewRunning();
+        await stalePreviewGate;
+        return {
+          status: "ready",
+          source: "remote-docker",
+          url: "http://stale-wave1.preview.local",
+          note: "Stale wave 1 preview",
+          updatedAt: "2026-12-17T12:01:00.000Z",
+        };
+      }
+      return {
+        status: "ready",
+        source: "remote-docker",
+        url: "http://fresh-wave2.preview.local",
+        note: "Fresh wave 2 preview",
+        updatedAt: "2026-12-17T12:02:00.000Z",
+      };
+    },
+  });
+
+  let builderWave = 0;
+  let runner!: InstanceType<typeof FactoryRunner>;
+  const { paseo } = createFakePaseo(
+    () => runner.getToolHandlers(),
+    async ({ agentId, slot, handlers }) => {
+      if (slot === "builder") {
+        builderWave += 1;
+        if (builderWave === 1) {
+          try {
+            await handlers.onRunChecks(agentId, { command: "slow-change-test", withPreview: false });
+          } catch (error) {
+            staleCheckErrors.push(error instanceof Error ? error.message : String(error));
+          }
+          return { status: "idle" };
+        }
+        if (builderWave === 2) {
+          try {
+            await handlers.onRunChecks(agentId, { command: "slow-pause-test", withPreview: false });
+          } catch (error) {
+            staleCheckErrors.push(error instanceof Error ? error.message : String(error));
+          }
+          return { status: "idle" };
+        }
+        if (builderWave === 3) {
+          // Run without preview so syncPreviewIfNeeded triggers at review/ready (previewCallCount=1)
+          await handlers.onRunChecks(agentId, { command: "npm test", withPreview: false });
+          await handlers.onSubmitBuild(agentId, {
+            summary: "Wave 3 build",
+            changedFiles: ["src/a.ts"],
+            commitSha: "3".repeat(40),
+          });
+          return;
+        }
+        // Wave 4 (after requirement change while wave 3 syncPreviewIfNeeded was still in flight):
+        // Creates fresh preview (previewCallCount=2)
+        await handlers.onRunChecks(agentId, { command: "npm test", withPreview: true });
+        await handlers.onSubmitBuild(agentId, {
+          summary: "Wave 4 build with fresh preview",
+          changedFiles: ["src/a.ts"],
+          commitSha: "4".repeat(40),
+        });
+        return;
+      }
+      if (slot === "reviewer") {
+        await handlers.onSubmitReview(agentId, {
+          verdict: "approved",
+          summary: `Approved wave ${builderWave}`,
+          blockers: [],
+          advisories: [],
+          unverified: [],
+          commitSha: String(builderWave).repeat(40),
+        });
+      }
+    },
+  );
+
+  runner = new FactoryRunner({
+    settings: async () => DEFAULT_FACTORY_SETTINGS,
+    store,
+    hostChecks: hostChecks.manager,
+    prepareInvestigation: makeFakePrepareInvestigation(dir),
+    prepareWorktree: makeFakePrepareWorktree(dir),
+    now: makeClock(),
+  });
+  t.after(async () => {
+    releaseCheck1();
+    releasePauseCheck();
+    releaseStalePreview();
+    await runner.close();
+  });
+
+  const autopilot = runner.getToolHandlers().autopilot!;
+  const launched = await autopilot.onLaunchAutopilot(
+    {
+      sourceAgentId: "sup-chk",
+      workspaceId: "ws-chk",
+      title: "Unlocked checks concurrency",
+      requirement: "Verify unlocked runChecks",
+      approvedPlan: {
+        summary: "Plan",
+        executionKind: "git-code",
+        steps: ["Code"],
+        acceptance: ["Pass"],
+        commands: ["npm test"],
+        affectedAreas: ["src/a.ts"],
+        questions: [],
+      },
+      stopAt: "preview",
+    },
+    paseo,
+  );
+
+  // 1. While slow-change-test is running (check1Gate still locked!), requestChanges MUST succeed immediately
+  //    at current expectedRevision WITHOUT blocking on hostChecks, and must abort via AbortSignal!
+  await check1Running;
+  const duringCheck1 = (await runner.getRun(launched.id))!;
+  const changedDuringCheck = await autopilot.onConversationAction!(
+    {
+      runId: launched.id,
+      expectedRevision: duringCheck1.revision,
+      originAgentId: "sup-chk",
+      originWorkspaceId: "ws-chk",
+      action: "change",
+      feedback: "检查运行中立即变更需求",
+    },
+    paseo,
+  );
+  assert.equal(changedDuringCheck.requirementRevision, 2);
+  assert.equal(slowCheckAborted, true, "requestChanges must abort in-flight host check via AbortSignal");
+
+  // 2. Wave 2 runs slow-pause-test -> pause must abort it immediately via AbortSignal
+  await pauseCheckRunning;
+  const duringPauseCheck = (await runner.getRun(launched.id))!;
+  const paused = await runner.controlRun(
+    { runId: launched.id, expectedRevision: duringPauseCheck.revision, action: "pause" },
+    paseo,
+  );
+  assert.equal(pauseCheckAborted, true, "pause must abort in-flight host check via AbortSignal");
+
+  // 3. Resume -> Wave 3 builds & enters review/ready -> syncPreviewIfNeeded blocks on stalePreviewGate (previewCallCount=1)
+  await runner.controlRun(
+    { runId: launched.id, expectedRevision: paused.revision, action: "resume" },
+    paseo,
+  );
+  await stalePreviewRunning;
+  const duringStalePreview = (await runner.getRun(launched.id))!;
+  assert.equal(duringStalePreview.phase, "review");
+
+  // Trigger requirement change while wave 3 syncPreviewIfNeeded is STILL blocked -> wave 4 creates fresh preview!
+  await autopilot.onConversationAction!(
+    {
+      runId: launched.id,
+      expectedRevision: duringStalePreview.revision,
+      originAgentId: "sup-chk",
+      originWorkspaceId: "ws-chk",
+      action: "change",
+      feedback: "新需求刷新预览",
+    },
+    paseo,
+  );
+
+  // Wait until wave 4 has created & committed its fresh preview (previewCallCount >= 2)
+  await waitForRunCondition(
+    "wave 4 fresh preview",
+    () => runner.getRun(launched.id),
+    (run) => run.preview?.url === "http://fresh-wave2.preview.local",
+  );
+  const releasesAfterWave4Preview = hostChecks.releasedRunIds.length;
+
+  // Now release the stale wave 3 preview -> it MUST NOT overwrite wave 4 preview AND MUST NOT call releaseRunPreview!
+  releaseStalePreview();
+  await runner.waitForIdle(launched.id);
+  const afterStaleResolves = (await runner.getRun(launched.id))!;
+  assert.equal(afterStaleResolves.phase, "review");
+  assert.equal(afterStaleResolves.status, "ready");
+  assert.equal(afterStaleResolves.preview?.url, "http://fresh-wave2.preview.local");
+  assert.equal(
+    hostChecks.releasedRunIds.length,
+    releasesAfterWave4Preview,
+    "stale preview finishing late must NOT release newer wave's preview resources",
+  );
+  assert.equal(
+    afterStaleResolves.checkRuns.some((c) => c.command === "slow-change-test" || c.command === "slow-pause-test"),
+    false,
+    "aborted/stale check results must never be written to run.checkRuns",
+  );
+
+  // 4. Two concurrent runChecks on the same run must execute strictly serially (maxConcurrentHostChecks === 1)
+  //    and preserve both results on latest state!
+  maxConcurrentHostChecks = 0;
+  const [resA, resB] = await Promise.all([
+    runner.runChecks({ runId: launched.id, command: "serial-a", withPreview: false }, paseo),
+    runner.runChecks({ runId: launched.id, command: "serial-b", withPreview: false }, paseo),
+  ]);
+  assert.equal(maxConcurrentHostChecks, 1, "per-run checks must remain strictly serialized");
+  assert.equal(resA.checkRun?.command, "serial-a");
+  assert.equal(resB.checkRun?.command, "serial-b");
+  const finalWithBoth = (await runner.getRun(launched.id))!;
+  assert.ok(finalWithBoth.checkRuns.some((c) => c.command === "serial-a"));
+  assert.ok(finalWithBoth.checkRuns.some((c) => c.command === "serial-b"));
+  assert.ok(seenSignals.length >= 2, "AbortSignal must be propagated to runHostCheck");
+  assert.equal(staleCheckErrors.length, 2, "both aborted checks must reject cleanly");
+});
+
+test("multi-repo partial merge persists each merged repo immediately, forbids rework, and never re-merges already-merged repos on retry", async (t) => {
+  const dir = await makeTempDir(t);
+  const runsPath = join(dir, "runs.json");
+  const store = new FactoryStore(runsPath);
+  const hostChecks = createFakeHostChecks();
+
+  const openedPrRepos: string[] = [];
+  const mergeAttemptRepos: string[] = [];
+  const manualDeliverRepos: string[] = [];
+  let failFrontendMerge = true;
+
+  let runner!: InstanceType<typeof FactoryRunner>;
+  const { paseo } = createFakePaseo(
+    () => runner.getToolHandlers(),
+    async ({ agentId, slot, handlers }) => {
+      if (slot === "builder") {
+        await handlers.onRunChecks(agentId, { repoId: "proj-be", command: "npm test", withPreview: false });
+        await handlers.onRunChecks(agentId, { repoId: "proj-fe", command: "npm test", withPreview: false });
+        await handlers.onSubmitBuild(agentId, {
+          summary: "Implemented backend and frontend changes",
+          changedFiles: ["backend/src/api.ts", "frontend/src/App.tsx"],
+          commitSha: "d".repeat(40),
+        });
+      } else if (slot === "reviewer") {
+        await handlers.onSubmitReview(agentId, {
+          verdict: "approved",
+          summary: "Both repos verified",
+          blockers: [],
+          advisories: [],
+          unverified: [],
+          commitSha: "d".repeat(40),
+        });
+      }
+    },
+  );
+
+  const origRef = paseo.agents.ref.bind(paseo.agents);
+  (paseo.agents as unknown as { ref: (id: string) => unknown }).ref = (agentId: string) => {
+    if (agentId === "sup-partial-merge") {
+      return {
+        id: agentId,
+        refresh: async () => ({
+          agent: {
+            id: agentId,
+            workspaceId: "ws-partial-merge",
+            status: "idle",
+            archivedAt: null,
+            background: false,
+            labels: {},
+          },
+        }),
+        send: async () => {},
+        waitForFinish: async () => ({ status: "idle" }),
+        reload: async () => null,
+      };
+    }
+    return origRef(agentId);
+  };
+
+  const settings: FactorySettings = {
+    ...DEFAULT_FACTORY_SETTINGS,
+    autoMergePr: true,
+    prMergeMethod: "squash",
+    deleteRemoteBranchOnMerge: true,
+    cleanupWorktreeOnFinish: true,
+    releasePreviewOnFinish: true,
+    projectGroups: [
+      {
+        id: "grp-partial-merge",
+        name: "双仓部分合并组",
+        description: "Backend + Frontend",
+        members: [
+          { projectId: "proj-be", alias: "backend", role: "backend", order: 0, baseBranch: "main", envTemplates: {} },
+          { projectId: "proj-fe", alias: "frontend", role: "frontend", order: 1, baseBranch: "main", envTemplates: {} },
+        ],
+        previewEnvId: null,
+        stagingEnvId: null,
+        notes: "",
+      },
+    ],
+  };
+
+  const makeRunner = (storeInstance: InstanceType<typeof FactoryStore>) =>
+    new FactoryRunner({
+      settings: async () => settings,
+      store: storeInstance,
+      hostChecks: hostChecks.manager,
+      prepareInvestigation: async (input) => {
+        const pid = input.projectId ?? "proj-be";
+        return {
+          projectId: pid,
+          projectName: pid === "proj-be" ? "Backend" : "Frontend",
+          projectCwd: join(dir, "main", pid),
+          workspaceId: `ws-inv-${pid}`,
+          workspaceName: `${pid}-inv`,
+          cwd: join(dir, "main", pid),
+          isGitRepo: true,
+          branch: "main",
+          baseSha: "a".repeat(40),
+          worktreeIsolated: false,
+          verificationCommands: ["npm test"],
+        };
+      },
+      prepareWorktree: async (input) => ({
+        projectId: input.projectId,
+        projectName: input.projectId === "proj-be" ? "Backend" : "Frontend",
+        projectCwd: join(dir, "main", input.projectId),
+        workspaceId: `ws-wt-${input.projectId}`,
+        workspaceName: `${input.projectId}-wt`,
+        cwd: join(dir, "wt", input.projectId),
+        branch: input.branchNameOverride ?? "factory/partial-merge",
+        baseSha: "a".repeat(40),
+        ownershipToken: `tok-${input.projectId}`,
+        verificationCommands: ["npm test"],
+        warmup: { status: "skipped", reason: "no_node_modules", symlinkPath: null, targetPath: null, lockfile: null },
+      }),
+      exec: async (cmd, args) => {
+        if (cmd === "git" && args.includes("status") && args.includes("--porcelain")) {
+          return { stdout: " M src/index.ts\n", stderr: "" };
+        }
+        if (cmd === "git" && args.includes("rev-parse") && args.includes("HEAD")) {
+          return { stdout: "a".repeat(40) + "\n", stderr: "" };
+        }
+        return { stdout: "", stderr: "" };
+      },
+      openOrUpdatePr: async ({ run }) => {
+        const isBackend = run.cwd.endsWith("proj-be");
+        openedPrRepos.push(isBackend ? "proj-be" : "proj-fe");
+        return {
+          platform: "github",
+          prUrl: isBackend
+            ? "https://github.com/org/backend/pull/501"
+            : "https://github.com/org/frontend/pull/602",
+          prNumber: isBackend ? 501 : 602,
+          branch: run.branch ?? "factory/partial-merge",
+          commitSha: "d".repeat(40),
+        };
+      },
+      checkPrCiStatus: async () => ({
+        state: "passed",
+        passedCount: 1,
+        failedChecks: [],
+        pendingChecks: [],
+        summary: "CI passed",
+      }),
+      mergePrAndCleanup: async (input) => {
+        const isBackend = input.prNumber === 501;
+        mergeAttemptRepos.push(isBackend ? "proj-be" : "proj-fe");
+        if (!isBackend && failFrontendMerge) {
+          throw new Error("frontend PR #602 merge conflict");
+        }
+        return {
+          mode: "push-pr",
+          targetBranch: "main",
+          prUrl: input.prUrl ?? null,
+          prPlatform: input.platform,
+          prNumber: input.prNumber,
+          commitSha: "d".repeat(40),
+          merged: true,
+          remoteBranchDeleted: true,
+          worktreeCleaned: true,
+          workspaceArchived: true,
+          previewReleased: true,
+          summary: `Merged PR #${input.prNumber}`,
+          at: "2026-12-17T12:00:00.000Z",
+        };
+      },
+      deliver: async (input) => {
+        const isBackend = input.run.cwd.endsWith("proj-be");
+        manualDeliverRepos.push(isBackend ? "proj-be" : "proj-fe");
+        return {
+          mode: input.mode,
+          targetBranch: "main",
+          prUrl: isBackend
+            ? "https://github.com/org/backend/pull/501"
+            : "https://github.com/org/frontend/pull/602",
+          prPlatform: "github",
+          prNumber: isBackend ? 501 : 602,
+          commitSha: "d".repeat(40),
+          merged: true,
+          remoteBranchDeleted: true,
+          worktreeCleaned: true,
+          workspaceArchived: true,
+          previewReleased: true,
+          summary: `Manual delivered ${isBackend ? "backend" : "frontend"}`,
+          at: "2026-12-17T12:05:00.000Z",
+        };
+      },
+      ciPollIntervalMs: 5,
+      ciPollMaxAttempts: 3,
+      now: makeClock(),
+    });
+
+  runner = makeRunner(store);
+  t.after(async () => {
+    await runner.close();
+  });
+
+  const autopilot = runner.getToolHandlers().autopilot!;
+  const launched = await autopilot.onLaunchAutopilot(
+    {
+      sourceAgentId: "sup-partial-merge",
+      workspaceId: "ws-partial-merge",
+      projectGroupId: "grp-partial-merge",
+      title: "双仓部分合并持久化测试",
+      requirement: "后端先合并，前端合并失败后保留后端回执",
+      approvedPlan: {
+        summary: "Two-repo delivery",
+        executionKind: "git-code",
+        steps: ["Update backend", "Update frontend"],
+        acceptance: ["Both PRs merged"],
+        commands: ["npm test"],
+        affectedAreas: ["backend/src/api.ts", "frontend/src/App.tsx"],
+        questions: [],
+      },
+      autoMergePr: true,
+      stopAt: "merge",
+    },
+    paseo,
+  );
+  await runner.waitForIdle(launched.id);
+
+  // 1. Run paused after repo 2 failed, while repo 1 merged receipt is ALREADY persisted both in memory and on disk
+  const pausedRun = (await runner.getRun(launched.id))!;
+  assert.equal(pausedRun.phase, "review");
+  assert.equal(pausedRun.status, "interrupted");
+  assert.match(pausedRun.lastError ?? "", /部分仓库已合并/);
+  assert.ok(pausedRun.events.some((e) => e.kind === "autopilot_paused"));
+  assert.deepEqual(mergeAttemptRepos, ["proj-be", "proj-fe"]);
+
+  const beLive = pausedRun.repos.find((r) => r.projectId === "proj-be")!;
+  const feLive = pausedRun.repos.find((r) => r.projectId === "proj-fe")!;
+  assert.equal(beLive.merged, true, "backend merged must be persisted immediately after repo 1 merge succeeds");
+  assert.equal(beLive.remoteBranchDeleted, true);
+  assert.equal(beLive.worktreeCleaned, true);
+  assert.equal(beLive.workspaceArchived, true);
+  assert.equal(beLive.previewReleased, true);
+  assert.equal(beLive.prNumber, 501);
+  assert.equal(feLive.merged, false, "failed frontend repo must remain unmerged");
+
+  // Reload directly from disk to prove commitRun flushed repo 1 receipt before repo 2 failed
+  const diskRuns = await new FactoryStore(runsPath).load();
+  const diskRun = diskRuns.find((r) => r.id === launched.id)!;
+  const beDisk = diskRun.repos.find((r) => r.projectId === "proj-be")!;
+  const feDisk = diskRun.repos.find((r) => r.projectId === "proj-fe")!;
+  assert.equal(beDisk.merged, true, "disk store must already persist backend.merged === true");
+  assert.equal(beDisk.remoteBranchDeleted, true);
+  assert.equal(beDisk.worktreeCleaned, true);
+  assert.equal(beDisk.workspaceArchived, true);
+  assert.equal(beDisk.previewReleased, true);
+  assert.equal(feDisk.merged, false);
+
+  // 2. Rework / requirement change MUST be rejected once any repo has merged
+  await assert.rejects(
+    async () => {
+      await runner.requestChanges(
+        { runId: launched.id, expectedRevision: pausedRun.revision, feedback: "想回退修改后端", selectedAdvisories: [] },
+        paseo,
+      );
+    },
+    /已合并/,
+  );
+  await assert.rejects(
+    async () => {
+      await autopilot.onConversationAction!(
+        {
+          runId: launched.id,
+          expectedRevision: pausedRun.revision,
+          originAgentId: "sup-partial-merge",
+          originWorkspaceId: "ws-partial-merge",
+          action: "change",
+          feedback: "尝试改需求返工",
+        },
+        paseo,
+      );
+    },
+    /已合并/,
+  );
+
+  // 3. Retry autopilot merge on a reloaded runner (via review/interrupted -> resume):
+  //    backend MUST NOT re-open PR or re-merge; ONLY frontend is opened & merged!
+  failFrontendMerge = false;
+  await runner.close();
+  assert.equal(diskRun.status, "interrupted");
+
+  const openedBeforeRetry = openedPrRepos.length;
+  const runner2 = makeRunner(new FactoryStore(runsPath));
+  t.after(async () => {
+    await runner2.close();
+  });
+  const loadedPaused = (await runner2.getRun(launched.id))!;
+  assert.equal(loadedPaused.repos.find((r) => r.projectId === "proj-be")?.merged, true);
+  await runner2.controlRun(
+    { runId: launched.id, expectedRevision: loadedPaused.revision, action: "resume" },
+    paseo,
+  );
+  await runner2.waitForIdle(launched.id);
+
+  const completed = (await runner2.getRun(launched.id))!;
+  assert.equal(completed.phase, "done");
+  assert.equal(completed.status, "done");
+  assert.deepEqual(
+    openedPrRepos.slice(openedBeforeRetry),
+    ["proj-fe"],
+    "retry after partial merge must skip already-merged backend PR open",
+  );
+  assert.deepEqual(
+    mergeAttemptRepos,
+    ["proj-be", "proj-fe", "proj-fe"],
+    "already-merged backend must NEVER be merged a second time",
+  );
+  assert.equal(manualDeliverRepos.length, 0);
+  assert.equal(completed.delivery?.merged, true);
+  assert.equal(completed.delivery?.repos?.find((r) => r.projectId === "proj-be")?.merged, true);
+  assert.equal(completed.delivery?.repos?.find((r) => r.projectId === "proj-fe")?.merged, true);
+});
+
+test("close() and abort break out of unresponsive signal tasks without hanging queues or writing stale previews", { timeout: 10_000 }, async (t) => {
+  const dir = await makeTempDir(t);
+  const runsPath = join(dir, "runs.json");
+  const store = new FactoryStore(runsPath);
+
+  let markUnresponsiveCheckRunning!: () => void;
+  const unresponsiveCheckRunning = new Promise<void>((resolve) => {
+    markUnresponsiveCheckRunning = resolve;
+  });
+  let releaseUnresponsiveCheck!: () => void;
+  const unresponsiveCheckGate = new Promise<void>((resolve) => {
+    releaseUnresponsiveCheck = resolve;
+  });
+
+  let markUnresponsivePreviewRunning!: () => void;
+  const unresponsivePreviewRunning = new Promise<void>((resolve) => {
+    markUnresponsivePreviewRunning = resolve;
+  });
+  let releaseUnresponsivePreview!: () => void;
+  const unresponsivePreviewGate = new Promise<void>((resolve) => {
+    releaseUnresponsivePreview = resolve;
+  });
+
+  const hostChecks = createFakeHostChecks({
+    runHostCheck: async (opts) => {
+      if (opts.command === "ignore-signal-check") {
+        // Deliberately ignores opts.signal!
+        markUnresponsiveCheckRunning();
+        await unresponsiveCheckGate;
+      }
+      return {
+        id: `chk-${opts.command}`,
+        command: opts.command,
+        kind: "test",
+        exitCode: 0,
+        passed: 1,
+        failed: 0,
+        skipped: 0,
+        durationMs: 10,
+        summary: `${opts.command} ok`,
+        logUrl: null,
+        at: "2026-12-17T13:00:00.000Z",
+        source: "local-host",
+      };
+    },
+    syncHybridPreview: async () => {
+      // Deliberately ignores opts.signal!
+      markUnresponsivePreviewRunning();
+      await unresponsivePreviewGate;
+      return {
+        status: "ready",
+        source: "remote-docker",
+        url: "http://late-after-close.preview.local",
+        note: "Should never be written after close()",
+        updatedAt: "2026-12-17T13:01:00.000Z",
+      };
+    },
+  });
+
+  let runner!: InstanceType<typeof FactoryRunner>;
+  const { paseo } = createFakePaseo(
+    () => runner.getToolHandlers(),
+    async ({ agentId, slot, handlers }) => {
+      if (slot === "builder") {
+        await handlers.onRunChecks(agentId, { command: "fast-test", withPreview: false });
+        await handlers.onSubmitBuild(agentId, {
+          summary: "Built",
+          changedFiles: ["src/a.ts"],
+          commitSha: "e".repeat(40),
+        });
+      } else if (slot === "reviewer") {
+        await handlers.onSubmitReview(agentId, {
+          verdict: "approved",
+          summary: "Approved",
+          blockers: [],
+          advisories: [],
+          unverified: [],
+          commitSha: "e".repeat(40),
+        });
+      }
+    },
+  );
+
+  runner = new FactoryRunner({
+    settings: async () => DEFAULT_FACTORY_SETTINGS,
+    store,
+    hostChecks: hostChecks.manager,
+    prepareInvestigation: makeFakePrepareInvestigation(dir),
+    prepareWorktree: makeFakePrepareWorktree(dir),
+    now: makeClock(),
+  });
+  t.after(async () => {
+    releaseUnresponsiveCheck();
+    releaseUnresponsivePreview();
+    await runner.close();
+  });
+
+  const started = await runner.startRun(
+    {
+      projectId: "proj-1",
+      title: "Close and unresponsive signal guard",
+      requirement: "Test unresponsive signal abort and close preview guard",
+      skipPlanConfirm: true,
+      approvedPlan: {
+        summary: "Plan",
+        executionKind: "git-code",
+        steps: ["Code"],
+        acceptance: ["Pass"],
+        commands: ["fast-test"],
+        affectedAreas: ["src/a.ts"],
+        questions: [],
+      },
+      stopAt: "preview",
+    },
+    paseo,
+  );
+
+  // Wait for syncPreviewIfNeeded to enter unresponsive syncHybridPreview (at review/ready)
+  await unresponsivePreviewRunning;
+
+  // 1. Start a manual runChecks that ignores AbortSignal, then close() ->
+  //    BOTH runChecks and close() must settle promptly without hanging!
+  const stuckCheckPromise = runner.runChecks(
+    { runId: started.id, command: "ignore-signal-check", withPreview: false },
+    paseo,
+  );
+  await unresponsiveCheckRunning;
+
+  const releasesBeforeClose = hostChecks.releasedRunIds.length;
+  await runner.close();
+  await assert.rejects(stuckCheckPromise, /已中止/);
+
+  // 2. Now release both unresponsive promises AFTER close() ->
+  //    old preview MUST NOT write to memory or disk AND MUST NOT trigger post-close releaseRunPreview!
+  releaseUnresponsiveCheck();
+  releaseUnresponsivePreview();
+  await new Promise((resolve) => setTimeout(resolve, 25));
+
+  const reloadedRuns = await new FactoryStore(runsPath).load();
+  const diskRun = reloadedRuns.find((r) => r.id === started.id)!;
+  assert.equal(diskRun.preview, null, "late preview resolving after close() must NOT persist to store");
+  assert.equal(
+    diskRun.checkRuns.some((c) => c.command === "ignore-signal-check"),
+    false,
+    "late check resolving after close() must NOT persist to store",
+  );
+  assert.equal(
+    hostChecks.releasedRunIds.length,
+    releasesBeforeClose,
+    "late preview after close() must NOT invoke releaseRunPreview after hostChecks.close()",
+  );
+});
+
+test("notification recovery filters deleted/canceled/finished-non-completed/stale-decision before and after refresh, keeps valid higher-revision notifications, and retries failed flush once per bind without infinite loop", { timeout: 10_000 }, async (t) => {
+  const dir = await makeTempDir(t);
+  const runsPath = join(dir, "runs.json");
+  const store = new FactoryStore(runsPath);
+  const hostChecks = createFakeHostChecks();
+
+  let persistedNotificationState: ConversationNotificationState | null = null;
+  const readPersisted = (): ConversationNotificationState | null => persistedNotificationState;
+  const injectedStorage: ConversationNotificationStorage = {
+    read: async () => structuredClone(persistedNotificationState),
+    write: async (state) => {
+      persistedNotificationState = structuredClone(state);
+    },
+  };
+
+  let supervisorOnline = false;
+  let refreshCount = 0;
+  let onRefreshHook: (() => Promise<void>) | null = null;
+  const sentMessages: Array<{ message: string; messageId?: string }> = [];
+
+  let runner!: InstanceType<typeof FactoryRunner>;
+  const { paseo } = createFakePaseo(
+    () => runner.getToolHandlers(),
+    async ({ agentId, slot, handlers }) => {
+      if (slot === "planner") {
+        await handlers.onSubmitPlan(agentId, {
+          summary: "Needs user choice",
+          steps: ["Step 1"],
+          acceptance: ["Done"],
+          commands: ["npm test"],
+          affectedAreas: ["src/a.ts"],
+          questions: [{ id: "q1", prompt: "Pick", options: ["A", "B"], recommended: "A" }],
+        });
+      } else if (slot === "builder") {
+        await handlers.onRunChecks(agentId, { command: "npm test", withPreview: false });
+        await handlers.onSubmitBuild(agentId, {
+          summary: "Built",
+          changedFiles: ["src/a.ts"],
+          commitSha: "f".repeat(40),
+        });
+      } else if (slot === "reviewer") {
+        await handlers.onSubmitReview(agentId, {
+          verdict: "approved",
+          summary: "Approved",
+          blockers: [],
+          advisories: [],
+          unverified: [],
+          commitSha: "f".repeat(40),
+        });
+      }
+    },
+  );
+  const origRef = paseo.agents.ref.bind(paseo.agents);
+  (paseo.agents as unknown as { ref: (id: string) => unknown }).ref = (agentId: string) => {
+    if (agentId === "sup-recovery-filter") {
+      return {
+        id: agentId,
+        refresh: async () => {
+          refreshCount += 1;
+          if (onRefreshHook) {
+            const hook = onRefreshHook;
+            onRefreshHook = null;
+            await hook();
+          }
+          return supervisorOnline
+            ? {
+                agent: {
+                  id: agentId,
+                  workspaceId: "ws-recovery-filter",
+                  status: "idle",
+                  archivedAt: null,
+                  background: false,
+                  labels: {},
+                },
+              }
+            : null;
+        },
+        send: async (message: string, opts?: { messageId?: string }) => {
+          sentMessages.push({ message, messageId: opts?.messageId });
+        },
+        waitForFinish: async () => ({ status: "idle" }),
+        reload: async () => null,
+      };
+    }
+    return origRef(agentId);
+  };
+
+  runner = new FactoryRunner({
+    settings: async () => DEFAULT_FACTORY_SETTINGS,
+    store,
+    conversationNotificationStorage: injectedStorage,
+    hostChecks: hostChecks.manager,
+    prepareInvestigation: makeFakePrepareInvestigation(dir),
+    prepareWorktree: makeFakePrepareWorktree(dir),
+    deliver: async (input) => ({
+      mode: input.mode,
+      targetBranch: input.run.branch,
+      prUrl: null,
+      commitSha: "f".repeat(40),
+      worktreeCleaned: false,
+      summary: "Kept",
+      at: "2026-12-17T13:10:00.000Z",
+    }),
+    now: makeClock(),
+  });
+  t.after(async () => {
+    await runner.close();
+  });
+
+  // 1. Run A starts -> needs_decision queued while supervisor is offline.
+  //    Approve plan -> Run A reaches review/ready (ready_for_acceptance queued), then runChecks advances revision!
+  const runA = await runner.startRun(
+    {
+      projectId: "proj-1",
+      originAgentId: "sup-recovery-filter",
+      originWorkspaceId: "ws-recovery-filter",
+      title: "Run A",
+      requirement: "Filter stale decision, keep higher-revision ready_for_acceptance",
+      skipPlanConfirm: false,
+    },
+    paseo,
+  );
+  await runner.waitForIdle(runA.id);
+  const runANeeds = (await runner.getRun(runA.id))!;
+  await runner.approvePlan(
+    { runId: runA.id, expectedRevision: runANeeds.revision, answers: { q1: "A" } },
+    paseo,
+  );
+  await runner.waitForIdle(runA.id);
+  // Advance revision while remaining in ready_for_acceptance state!
+  await runner.runChecks({ runId: runA.id, command: "npm test", withPreview: false }, paseo);
+  const runAHigherRev = (await runner.getRun(runA.id))!;
+  // Live drain when ready_for_acceptance was enqueued already consumed stale needs_decision without sending!
+  assert.equal(sentMessages.length, 0);
+  assert.equal(
+    readPersisted()?.pending.some((p) => p.runId === runA.id && p.event === "needs_decision"),
+    false,
+    "stale needs_decision must already be consumed once run leaves needs_decision",
+  );
+  const readyItem = readPersisted()!.pending.find((p) => p.runId === runA.id && p.event === "ready_for_acceptance")!;
+  assert.ok(readyItem, "ready_for_acceptance must stay pending while supervisor is offline");
+  assert.ok(runAHigherRev.revision > readyItem.revision, "runA revision advanced beyond queued notification revision");
+
+  // Also inject a persisted stale needs_decision item (simulating crash recovery) before restarting
+  const stateWithStaleDecision = structuredClone(readPersisted()!);
+  stateWithStaleDecision.pending.unshift({
+    key: `sup-recovery-filter:${runA.id}:0:needs_decision`,
+    messageId: "00000000-0000-5000-8000-000000000099",
+    originAgentId: "sup-recovery-filter",
+    runId: runA.id,
+    revision: 0,
+    event: "needs_decision",
+    message: `[软件工厂｜待决策] runId=${runA.id} (v0)`,
+    createdAt: "2026-12-17T13:05:00.000Z",
+    attempts: 0,
+    lastAttemptAt: null,
+    lastError: null,
+  });
+  persistedNotificationState = stateWithStaleDecision;
+
+  // 2. Restart onto recovered runner: while supervisor is STILL offline, first snapshot triggers a single recovery flush
+  //    (consuming stale needs_decision before refresh, failing ready_for_acceptance ONCE, keeping pendingRecoveryFlush=true
+  //    with NO infinite immediate retry loop!)
+  await runner.close();
+  const recoveredRunner = new FactoryRunner({
+    settings: async () => DEFAULT_FACTORY_SETTINGS,
+    store: new FactoryStore(runsPath),
+    conversationNotificationStorage: injectedStorage,
+    hostChecks: hostChecks.manager,
+    prepareInvestigation: makeFakePrepareInvestigation(dir),
+    prepareWorktree: makeFakePrepareWorktree(dir),
+    deliver: async (input) => ({
+      mode: input.mode,
+      targetBranch: input.run.branch,
+      prUrl: null,
+      commitSha: "f".repeat(40),
+      worktreeCleaned: false,
+      summary: "Kept",
+      at: "2026-12-17T13:10:00.000Z",
+    }),
+    now: makeClock(),
+  });
+  t.after(async () => {
+    await recoveredRunner.close();
+  });
+  runner = recoveredRunner;
+
+  const refreshesBeforeOfflineFlush = refreshCount;
+  await runner.snapshot({}, paseo);
+  await runner.waitForIdle();
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  const refreshesAfterOfflineFlush = refreshCount;
+  assert.equal(
+    refreshesAfterOfflineFlush - refreshesBeforeOfflineFlush,
+    1,
+    "failed recovery flush must attempt only remaining valid items once and NEVER enter an infinite retry loop",
+  );
+  assert.equal(sentMessages.length, 0);
+  // Stale needs_decision was consumed before refresh; only ready_for_acceptance stays pending
+  assert.deepEqual(
+    readPersisted()?.pending.map((p) => `${p.runId}:${p.event}`),
+    [`${runA.id}:ready_for_acceptance`],
+    "stale needs_decision must be consumed without sending while ready_for_acceptance stays pending",
+  );
+
+  // 3. Supervisor comes online -> NEXT snapshot() retries via preserved pendingRecoveryFlush and delivers ready_for_acceptance
+  //    even though runA.revision > item.revision!
+  supervisorOnline = true;
+  await runner.snapshot({}, paseo);
+  await runner.waitForIdle();
+  assert.equal(sentMessages.length, 1, "still-valid ready_for_acceptance must be sent despite higher revision");
+  assert.match(sentMessages[0]!.message, /\[软件工厂｜待验收\]/);
+  assert.equal(readPersisted()?.pending.length, 0);
+
+  // 4. Run B: queued while offline, then canceled DURING handle.refresh() -> post-refresh check consumes without send!
+  supervisorOnline = false;
+  const runB = await runner.startRun(
+    {
+      projectId: "proj-2",
+      originAgentId: "sup-recovery-filter",
+      originWorkspaceId: "ws-recovery-filter",
+      title: "Run B",
+      requirement: "Cancel mid-refresh",
+      skipPlanConfirm: false,
+    },
+    paseo,
+  );
+  await runner.waitForIdle(runB.id);
+  const runBLive = (await runner.getRun(runB.id))!;
+  supervisorOnline = true;
+  onRefreshHook = async () => {
+    await runner.discardRun(
+      { runId: runB.id, expectedRevision: runBLive.revision, reason: "canceled during refresh", cleanupWorktree: false },
+      paseo,
+    );
+  };
+  await runner.flushConversationNotifications(paseo);
+  assert.equal(sentMessages.length, 1, "run canceled during refresh() must be consumed and NOT sent");
+  assert.equal(readPersisted()?.pending.length, 0);
+
+  // 5. Run C finished (done) with BOTH pending ready_for_acceptance AND pending completed, plus a deleted run pending item
+  supervisorOnline = false;
+  const runC = await runner.startRun(
+    {
+      projectId: "proj-3",
+      originAgentId: "sup-recovery-filter",
+      originWorkspaceId: "ws-recovery-filter",
+      title: "Run C",
+      requirement: "Done run filtering",
+      skipPlanConfirm: true,
+      approvedPlan: {
+        summary: "Approved plan for Run C",
+        executionKind: "git-code",
+        steps: ["Step 1"],
+        acceptance: ["Done"],
+        commands: ["npm test"],
+        affectedAreas: ["src/a.ts"],
+        questions: [],
+      },
+    },
+    paseo,
+  );
+  await runner.waitForIdle(runC.id);
+  const runCReady = (await runner.getRun(runC.id))!;
+  await runner.acceptRun(
+    { runId: runC.id, expectedRevision: runCReady.revision, mode: "keep-branch" },
+    paseo,
+  );
+  // Inject a pending item for a deleted run directly into persisted state & reload on a fresh runner
+  const stateWithDeleted = structuredClone(readPersisted()!);
+  stateWithDeleted.pending.push({
+    key: "sup-recovery-filter:deleted-run-id:1:blocked",
+    messageId: "00000000-0000-5000-8000-000000000001",
+    originAgentId: "sup-recovery-filter",
+    runId: "deleted-run-id",
+    revision: 1,
+    event: "blocked",
+    message: "[软件工厂｜阻塞] runId=deleted-run-id (v1)",
+    createdAt: "2026-12-17T13:12:00.000Z",
+    attempts: 0,
+    lastAttemptAt: null,
+    lastError: null,
+  });
+  persistedNotificationState = stateWithDeleted;
+  await runner.close();
+
+  supervisorOnline = true;
+  const runner2 = new FactoryRunner({
+    settings: async () => DEFAULT_FACTORY_SETTINGS,
+    store: new FactoryStore(runsPath),
+    conversationNotificationStorage: injectedStorage,
+    hostChecks: hostChecks.manager,
+    prepareInvestigation: makeFakePrepareInvestigation(dir),
+    prepareWorktree: makeFakePrepareWorktree(dir),
+    now: makeClock(),
+  });
+  t.after(async () => {
+    await runner2.close();
+  });
+  await runner2.snapshot({}, paseo);
+  await runner2.waitForIdle();
+  assert.equal(sentMessages.length, 2, "finished run must drop non-completed & deleted items, and deliver only completed");
+  assert.match(sentMessages[1]!.message, /\[软件工厂｜完成\]/);
+  assert.ok(sentMessages[1]!.message.includes(runC.id));
+  assert.equal(readPersisted()?.pending.length, 0);
+});
+
+test("acceptRun consumes revision before preview release/delivery, rejects concurrent stale requests after partial failure, and stale failed RemoteLeaseError preview cleans up safely without touching newer generation", { timeout: 10_000 }, async (t) => {
+  const dir = await makeTempDir(t);
+  const store = new FactoryStore(join(dir, "runs.json"));
+
+  let previewSeq = 0;
+  let markFailedPreview1Running!: () => void;
+  const failedPreview1Running = new Promise<void>((resolve) => {
+    markFailedPreview1Running = resolve;
+  });
+  let releaseFailedPreview1!: () => void;
+  const failedPreview1Gate = new Promise<void>((resolve) => {
+    releaseFailedPreview1 = resolve;
+  });
+
+  let markFailedPreview2Running!: () => void;
+  const failedPreview2Running = new Promise<void>((resolve) => {
+    markFailedPreview2Running = resolve;
+  });
+  let releaseFailedPreview2!: () => void;
+  const failedPreview2Gate = new Promise<void>((resolve) => {
+    releaseFailedPreview2 = resolve;
+  });
+
+  let markWave2ReadyPreviewDone!: () => void;
+  const wave2ReadyPreviewDone = new Promise<void>((resolve) => {
+    markWave2ReadyPreviewDone = resolve;
+  });
+
+  const hostChecks = createFakeHostChecks({
+    syncHybridPreview: async () => {
+      previewSeq += 1;
+      if (previewSeq === 1) {
+        // Wave 1 stale failed preview (simulating RemoteLeaseError lease recorded) resolves BEFORE wave 2 starts preview
+        markFailedPreview1Running();
+        await failedPreview1Gate;
+        return {
+          status: "failed",
+          source: "remote-docker",
+          url: null,
+          note: "RemoteLeaseError: health check failed after lease allocation",
+          updatedAt: "2026-12-17T13:20:00.000Z",
+        };
+      }
+      if (previewSeq === 2) {
+        // Wave 2 stale failed preview resolves AFTER wave 3 already allocated & committed a fresh ready preview
+        markFailedPreview2Running();
+        await failedPreview2Gate;
+        return {
+          status: "failed",
+          source: "remote-docker",
+          url: null,
+          note: "RemoteLeaseError: stale wave 2 lease",
+          updatedAt: "2026-12-17T13:21:00.000Z",
+        };
+      }
+      markWave2ReadyPreviewDone();
+      return {
+        status: "ready",
+        source: "remote-docker",
+        url: "http://wave3-fresh.preview.local",
+        note: "Fresh wave 3 preview",
+        updatedAt: "2026-12-17T13:22:00.000Z",
+      };
+    },
+  });
+
+  let builderWave = 0;
+  let releaseWave2Builder!: () => void;
+  const wave2BuilderGate = new Promise<void>((resolve) => {
+    releaseWave2Builder = resolve;
+  });
+
+  let deliverCalls = 0;
+  let failFirstDeliver = true;
+  let markFirstDeliverStarted!: () => void;
+  const firstDeliverStarted = new Promise<void>((resolve) => {
+    markFirstDeliverStarted = resolve;
+  });
+  let releaseFirstDeliver!: () => void;
+  const firstDeliverGate = new Promise<void>((resolve) => {
+    releaseFirstDeliver = resolve;
+  });
+  let revisionSeenInsideDeliver = -1;
+
+  let runner!: InstanceType<typeof FactoryRunner>;
+  const { paseo } = createFakePaseo(
+    () => runner.getToolHandlers(),
+    async ({ agentId, slot, handlers }) => {
+      if (slot === "builder") {
+        builderWave += 1;
+        if (builderWave === 2) {
+          // Pause wave 2 builder before creating any new preview so stale failed preview #1 can reclaim its lease first
+          await wave2BuilderGate;
+        }
+        await handlers.onRunChecks(agentId, { command: "npm test", withPreview: builderWave === 3 });
+        await handlers.onSubmitBuild(agentId, {
+          summary: `Wave ${builderWave} build`,
+          changedFiles: ["src/a.ts"],
+          commitSha: String(builderWave).repeat(40),
+        });
+      } else if (slot === "reviewer") {
+        await handlers.onSubmitReview(agentId, {
+          verdict: "approved",
+          summary: `Wave ${builderWave} approved`,
+          blockers: [],
+          advisories: [],
+          unverified: [],
+          commitSha: String(builderWave).repeat(40),
+        });
+      }
+    },
+  );
+
+  runner = new FactoryRunner({
+    settings: async () => DEFAULT_FACTORY_SETTINGS,
+    store,
+    hostChecks: hostChecks.manager,
+    prepareInvestigation: makeFakePrepareInvestigation(dir),
+    prepareWorktree: makeFakePrepareWorktree(dir),
+    deliver: async (input) => {
+      deliverCalls += 1;
+      revisionSeenInsideDeliver = (await runner.getRun(input.run.id))!.revision;
+      if (deliverCalls === 1 && failFirstDeliver) {
+        markFirstDeliverStarted();
+        await firstDeliverGate;
+        throw new Error("partial delivery failure: remote push timeout");
+      }
+      return {
+        mode: input.mode,
+        targetBranch: input.run.branch,
+        prUrl: null,
+        commitSha: "3".repeat(40),
+        worktreeCleaned: false,
+        summary: "Delivered on retry",
+        at: "2026-12-17T13:25:00.000Z",
+      };
+    },
+    now: makeClock(),
+  });
+  t.after(async () => {
+    releaseFailedPreview1();
+    releaseFailedPreview2();
+    releaseWave2Builder();
+    releaseFirstDeliver();
+    await runner.close();
+  });
+
+  const started = await runner.startRun(
+    {
+      projectId: "proj-1",
+      title: "Accept revision consumption and failed preview lease cleanup",
+      requirement: "Test acceptRun revision consumption and RemoteLeaseError cleanup",
+      skipPlanConfirm: true,
+      approvedPlan: {
+        summary: "Plan",
+        executionKind: "git-code",
+        steps: ["Code"],
+        acceptance: ["Pass"],
+        commands: ["npm test"],
+        affectedAreas: ["src/a.ts"],
+        questions: [],
+      },
+      stopAt: "preview",
+    },
+    paseo,
+  );
+
+  // Part B.1: Wave 1 enters syncPreviewIfNeeded (previewSeq=1). Abort via requestChanges -> wave 2 pauses before preview.
+  //           Release stale failed preview #1 -> MUST call releaseRunPreview to reclaim RemoteLeaseError lease!
+  await failedPreview1Running;
+  const wave1Review = (await runner.getRun(started.id))!;
+  await runner.requestChanges(
+    { runId: started.id, expectedRevision: wave1Review.revision, feedback: "触发波次 2", selectedAdvisories: [] },
+    paseo,
+  );
+  const releasesBeforeFailed1 = hostChecks.releasedRunIds.length;
+  releaseFailedPreview1();
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  assert.equal(
+    hostChecks.releasedRunIds.length,
+    releasesBeforeFailed1 + 1,
+    "stale failed preview (RemoteLeaseError lease) must invoke releaseRunPreview when generation is still current",
+  );
+
+  // Part B.2: Unblock wave 2 -> enters syncPreviewIfNeeded (previewSeq=2). Abort via requestChanges ->
+  //           wave 3 allocates gen 3 & commits fresh ready preview (previewSeq=3).
+  //           Now release stale failed preview #2 -> MUST NOT call releaseRunPreview on wave 3!
+  releaseWave2Builder();
+  await failedPreview2Running;
+  const wave2Review = (await runner.getRun(started.id))!;
+  await runner.requestChanges(
+    { runId: started.id, expectedRevision: wave2Review.revision, feedback: "触发波次 3", selectedAdvisories: [] },
+    paseo,
+  );
+  await wave2ReadyPreviewDone;
+  await waitForRunCondition(
+    "wave 3 ready preview",
+    () => runner.getRun(started.id),
+    (run) => run.phase === "review" && run.status === "ready" && run.preview?.url === "http://wave3-fresh.preview.local",
+  );
+  const releasesAfterWave3Ready = hostChecks.releasedRunIds.length;
+  releaseFailedPreview2();
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  assert.equal(
+    hostChecks.releasedRunIds.length,
+    releasesAfterWave3Ready,
+    "stale failed preview must NEVER release newer generation preview resources",
+  );
+
+  // Part A: Fire two concurrent acceptRun requests with the SAME expectedRevision R.
+  const readyBeforeAccept = (await runner.getRun(started.id))!;
+  const origRevision = readyBeforeAccept.revision;
+  const accept1Promise = runner.acceptRun(
+    { runId: started.id, expectedRevision: origRevision, mode: "keep-branch" },
+    paseo,
+  );
+  await firstDeliverStarted;
+
+  // Verify expectedRevision was ALREADY consumed via persisted recordProgress before deliver ran
+  assert.ok(
+    revisionSeenInsideDeliver > origRevision,
+    "acceptRun must persist recordProgress and advance revision BEFORE releasing preview or executing delivery",
+  );
+  const accept2Promise = runner.acceptRun(
+    { runId: started.id, expectedRevision: origRevision, mode: "keep-branch" },
+    paseo,
+  );
+
+  releaseFirstDeliver();
+  await assert.rejects(accept1Promise, /remote push timeout/);
+  await assert.rejects(accept2Promise, /任务状态已变更/);
+  assert.equal(deliverCalls, 1, "queued duplicate same-revision acceptRun must NOT re-execute delivery");
+
+  const afterPartialFailure = (await runner.getRun(started.id))!;
+  assert.equal(afterPartialFailure.phase, "review");
+  assert.equal(afterPartialFailure.status, "ready");
+  assert.ok(afterPartialFailure.events.some((e) => e.kind === "delivery_started"));
+  assert.ok(afterPartialFailure.events.some((e) => e.kind === "delivery_failed"));
+
+  // Retry with refreshed revision succeeds cleanly
+  failFirstDeliver = false;
+  const done = await runner.acceptRun(
+    { runId: started.id, expectedRevision: afterPartialFailure.revision, mode: "keep-branch" },
+    paseo,
+  );
+  assert.equal(done.phase, "done");
+  assert.equal(deliverCalls, 2);
+});
+
+test("queued runChecks captures turnToken and requirementRevision before enqueueCheck, and multi-repo stopAt=merge halts before any merge/cleanup when Gitea PR is present without altering legacy null stopAt", { timeout: 10_000 }, async (t) => {
+  const dir = await makeTempDir(t);
+  const store = new FactoryStore(join(dir, "runs.json"));
+
+  // --- Part A: runChecksInternal captures token/requirementRevision BEFORE enqueueCheck ---
+  const executedCommands: string[] = [];
+  let markQ1Running!: () => void;
+  const q1Running = new Promise<void>((resolve) => {
+    markQ1Running = resolve;
+  });
+  let releaseQ1!: () => void;
+  const q1Gate = new Promise<void>((resolve) => {
+    releaseQ1 = resolve;
+  });
+
+  const hostChecksA = createFakeHostChecks({
+    runHostCheck: async (opts) => {
+      executedCommands.push(opts.command);
+      if (opts.command === "slow-q1") {
+        markQ1Running();
+        await q1Gate;
+      }
+      return {
+        id: `chk-${executedCommands.length}`,
+        command: opts.command,
+        kind: "test",
+        exitCode: 0,
+        passed: 1,
+        failed: 0,
+        skipped: 0,
+        durationMs: 10,
+        summary: `${opts.command} ok`,
+        logUrl: null,
+        at: "2026-12-17T13:30:00.000Z",
+        source: "local-host",
+      };
+    },
+  });
+
+  let runnerA!: InstanceType<typeof FactoryRunner>;
+  const { paseo: paseoA } = createFakePaseo(
+    () => runnerA.getToolHandlers(),
+    async ({ agentId, slot, handlers }) => {
+      if (slot === "builder") {
+        await handlers.onRunChecks(agentId, { command: "base-test", withPreview: false });
+        await handlers.onSubmitBuild(agentId, {
+          summary: "Built",
+          changedFiles: ["src/a.ts"],
+          commitSha: "a".repeat(40),
+        });
+      } else if (slot === "reviewer") {
+        await handlers.onSubmitReview(agentId, {
+          verdict: "approved",
+          summary: "Approved",
+          blockers: [],
+          advisories: [],
+          unverified: [],
+          commitSha: "a".repeat(40),
+        });
+      }
+    },
+  );
+  runnerA = new FactoryRunner({
+    settings: async () => DEFAULT_FACTORY_SETTINGS,
+    store,
+    hostChecks: hostChecksA.manager,
+    prepareInvestigation: makeFakePrepareInvestigation(dir),
+    prepareWorktree: makeFakePrepareWorktree(dir),
+    now: makeClock(),
+  });
+  t.after(async () => {
+    releaseQ1();
+    await runnerA.close();
+  });
+
+  const runA = await runnerA.startRun(
+    {
+      projectId: "proj-1",
+      title: "Queued check boundary",
+      requirement: "Do not bind queued old check to new requirement",
+      skipPlanConfirm: true,
+      approvedPlan: {
+        summary: "Plan",
+        executionKind: "git-code",
+        steps: ["Code"],
+        acceptance: ["Pass"],
+        commands: ["base-test"],
+        affectedAreas: ["src/a.ts"],
+        questions: [],
+      },
+      stopAt: "preview",
+    },
+    paseoA,
+  );
+  await runnerA.waitForIdle(runA.id);
+
+  const q1ErrorPromise = runnerA
+    .runChecks({ runId: runA.id, command: "slow-q1", withPreview: false }, paseoA)
+    .then(
+      () => null,
+      (error: unknown) => (error instanceof Error ? error.message : String(error)),
+    );
+  await q1Running;
+  // Queue q2 while q1 is holding checkQueues (captures Wave 1 token & requirementRevision=1)
+  const q2ErrorPromise = runnerA
+    .runChecks({ runId: runA.id, command: "queued-stale-q2", withPreview: false }, paseoA)
+    .then(
+      () => null,
+      (error: unknown) => (error instanceof Error ? error.message : String(error)),
+    );
+
+  // Trigger requirement change BEFORE q2 dequeues!
+  const beforeChange = (await runnerA.getRun(runA.id))!;
+  await runnerA.requestChanges(
+    { runId: runA.id, expectedRevision: beforeChange.revision, feedback: "切到新需求", selectedAdvisories: [] },
+    paseoA,
+  );
+  const [q1Err, q2Err] = await Promise.all([q1ErrorPromise, q2ErrorPromise]);
+  assert.match(q1Err ?? "", /已中止/);
+  assert.match(q2Err ?? "", /排队期间.*已失效|已变更/);
+  releaseQ1();
+  await runnerA.waitForIdle(runA.id);
+  assert.equal(
+    executedCommands.includes("queued-stale-q2"),
+    false,
+    "old queued runChecks must NEVER execute after requirement changed while waiting in checkQueues",
+  );
+
+  // --- Part B: Multi-repo stopAt=merge halts BEFORE any merge/cleanup when Gitea PR is present; legacy null stopAt still merges ---
+  const multiDir = await makeTempDir(t);
+  const multiHostChecks = createFakeHostChecks();
+  const multiSettings: FactorySettings = {
+    ...DEFAULT_FACTORY_SETTINGS,
+    autoMergePr: true,
+    deleteRemoteBranchOnMerge: true,
+    cleanupWorktreeOnFinish: true,
+    releasePreviewOnFinish: true,
+    projectGroups: [
+      {
+        id: "grp-gh-gitea",
+        name: "GitHub+Gitea 混合组",
+        description: "Mixed GitHub and Gitea repos",
+        members: [
+          { projectId: "proj-gh", alias: "gh-repo", role: "backend", order: 0, baseBranch: "main", envTemplates: {} },
+          { projectId: "proj-gt", alias: "gt-repo", role: "frontend", order: 1, baseBranch: "main", envTemplates: {} },
+        ],
+        previewEnvId: null,
+        stagingEnvId: null,
+        notes: "",
+      },
+    ],
+  };
+
+  const mergeCalls: Array<{ runId: string; platform: string; prNumber: number | null }> = [];
+  const discardCalls: string[] = [];
+
+  let runnerB!: InstanceType<typeof FactoryRunner>;
+  const { paseo: paseoB } = createFakePaseo(
+    () => runnerB.getToolHandlers(),
+    async ({ agentId, slot, handlers }) => {
+      if (slot === "builder") {
+        await handlers.onRunChecks(agentId, { repoId: "proj-gh", command: "npm test", withPreview: false });
+        await handlers.onRunChecks(agentId, { repoId: "proj-gt", command: "npm test", withPreview: false });
+        await handlers.onSubmitBuild(agentId, {
+          summary: "Built both repos",
+          changedFiles: ["gh/a.ts", "gt/b.ts"],
+          commitSha: "b".repeat(40),
+        });
+      } else if (slot === "reviewer") {
+        await handlers.onSubmitReview(agentId, {
+          verdict: "approved",
+          summary: "Approved both",
+          blockers: [],
+          advisories: [],
+          unverified: [],
+          commitSha: "b".repeat(40),
+        });
+      }
+    },
+  );
+  const origRefB = paseoB.agents.ref.bind(paseoB.agents);
+  (paseoB.agents as unknown as { ref: (id: string) => unknown }).ref = (agentId: string) => {
+    if (agentId === "sup-gitea-guard") {
+      return {
+        id: agentId,
+        refresh: async () => ({
+          agent: {
+            id: agentId,
+            workspaceId: "ws-gitea-guard",
+            status: "idle",
+            archivedAt: null,
+            background: false,
+            labels: {},
+          },
+        }),
+        send: async () => {},
+        waitForFinish: async () => ({ status: "idle" }),
+        reload: async () => null,
+      };
+    }
+    return origRefB(agentId);
+  };
+
+  runnerB = new FactoryRunner({
+    settings: async () => multiSettings,
+    store: new FactoryStore(join(multiDir, "runs.json")),
+    hostChecks: multiHostChecks.manager,
+    prepareInvestigation: async (input) => {
+      const pid = input.projectId ?? "proj-gh";
+      return {
+        projectId: pid,
+        projectName: pid === "proj-gh" ? "GitHubRepo" : "GiteaRepo",
+        projectCwd: join(multiDir, "main", pid),
+        workspaceId: `ws-inv-${pid}`,
+        workspaceName: `${pid}-inv`,
+        cwd: join(multiDir, "main", pid),
+        isGitRepo: true,
+        branch: "main",
+        baseSha: "a".repeat(40),
+        worktreeIsolated: false,
+        verificationCommands: ["npm test"],
+      };
+    },
+    prepareWorktree: async (input) => ({
+      projectId: input.projectId,
+      projectName: input.projectId === "proj-gh" ? "GitHubRepo" : "GiteaRepo",
+      projectCwd: join(multiDir, "main", input.projectId),
+      workspaceId: `ws-wt-${input.projectId}`,
+      workspaceName: `${input.projectId}-wt`,
+      cwd: join(multiDir, "wt", input.projectId),
+      branch: input.branchNameOverride ?? "factory/mixed-pr",
+      baseSha: "a".repeat(40),
+      ownershipToken: `tok-${input.projectId}`,
+      verificationCommands: ["npm test"],
+      warmup: { status: "skipped", reason: "no_node_modules", symlinkPath: null, targetPath: null, lockfile: null },
+    }),
+    exec: async (cmd, args) => {
+      if (cmd === "git" && args.includes("status") && args.includes("--porcelain")) {
+        return { stdout: " M src/file.ts\n", stderr: "" };
+      }
+      if (cmd === "git" && args.includes("rev-parse") && args.includes("HEAD")) {
+        return { stdout: "a".repeat(40) + "\n", stderr: "" };
+      }
+      return { stdout: "", stderr: "" };
+    },
+    openOrUpdatePr: async ({ run }) => {
+      const isGh = run.cwd.endsWith("proj-gh");
+      return {
+        platform: isGh ? "github" : "gitea",
+        prUrl: isGh
+          ? "https://github.com/org/gh-repo/pull/101"
+          : "https://gitea.local/org/gt-repo/pulls/202",
+        prNumber: isGh ? 101 : 202,
+        branch: run.branch ?? "factory/mixed-pr",
+        commitSha: "b".repeat(40),
+      };
+    },
+    checkPrCiStatus: async () => ({
+      state: "passed",
+      passedCount: 1,
+      failedChecks: [],
+      pendingChecks: [],
+      summary: "CI passed",
+    }),
+    mergePrAndCleanup: async (input) => {
+      mergeCalls.push({ runId: input.run.id, platform: input.platform, prNumber: input.prNumber });
+      return {
+        mode: "push-pr",
+        targetBranch: "main",
+        prUrl: input.prUrl ?? null,
+        prPlatform: input.platform,
+        prNumber: input.prNumber,
+        commitSha: "b".repeat(40),
+        merged: true,
+        remoteBranchDeleted: true,
+        worktreeCleaned: true,
+        workspaceArchived: true,
+        previewReleased: true,
+        summary: `Merged ${input.platform} #${input.prNumber}`,
+        at: "2026-12-17T13:35:00.000Z",
+      };
+    },
+    discard: async (input) => {
+      discardCalls.push(input.workspaceId);
+      return { cleaned: true };
+    },
+    ciPollIntervalMs: 5,
+    ciPollMaxAttempts: 3,
+    now: makeClock(),
+  });
+  t.after(async () => {
+    await runnerB.close();
+  });
+
+  // B.1: stopAt="merge" -> must halt BEFORE merging GitHub PR #101 or releasing preview or cleaning worktree
+  const releasesBeforeStopAtMerge = multiHostChecks.releasedRunIds.length;
+  const giteaBlockedRun = await runnerB.getToolHandlers().autopilot!.onLaunchAutopilot(
+    {
+      sourceAgentId: "sup-gitea-guard",
+      workspaceId: "ws-gitea-guard",
+      projectGroupId: "grp-gh-gitea",
+      title: "混合仓 stopAt=merge 保护",
+      requirement: "GitHub + Gitea 混合交付",
+      approvedPlan: {
+        summary: "Mixed delivery",
+        executionKind: "git-code",
+        steps: ["GH", "GT"],
+        acceptance: ["Both PRs"],
+        commands: ["npm test"],
+        affectedAreas: ["gh/a.ts", "gt/b.ts"],
+        questions: [],
+      },
+      autoMergePr: true,
+      stopAt: "merge",
+    },
+    paseoB,
+  );
+  await runnerB.waitForIdle(giteaBlockedRun.id);
+
+  const stoppedState = (await runnerB.getRun(giteaBlockedRun.id))!;
+  assert.equal(stoppedState.phase, "review");
+  assert.equal(stoppedState.status, "ready");
+  assert.equal(mergeCalls.length, 0, "stopAt=merge with Gitea PR must NOT merge GitHub PR first");
+  assert.equal(discardCalls.length, 0, "stopAt=merge with Gitea PR must NOT clean worktrees");
+  assert.equal(
+    multiHostChecks.releasedRunIds.length,
+    releasesBeforeStopAtMerge,
+    "stopAt=merge with Gitea PR must NOT release preview before halting",
+  );
+  assert.ok(
+    stoppedState.events.some((e) => e.kind === "autopilot_paused" && /Gitea.*SHA|人工处理/.test(e.detail)),
+    "must record autopilot_paused explaining Gitea SHA lock limitation for manual handling",
+  );
+
+  // B.2: Legacy multi-repo autopilot with stopAt=null (no stopAt) -> preserves historical merge behavior
+  const legacyRun = await runnerB.startRun(
+    {
+      projectGroupId: "grp-gh-gitea",
+      title: "历史无 stopAt 多仓自动合并",
+      requirement: "Legacy null stopAt merge",
+      autopilot: true,
+      autoMergePr: true,
+      skipPlanConfirm: true,
+      approvedPlan: {
+        summary: "Legacy mixed delivery",
+        executionKind: "git-code",
+        steps: ["GH", "GT"],
+        acceptance: ["Both merged"],
+        commands: ["npm test"],
+        affectedAreas: ["gh/a.ts", "gt/b.ts"],
+        questions: [],
+      },
+    },
+    paseoB,
+  );
+  await runnerB.waitForIdle(legacyRun.id);
+  const legacyDone = (await runnerB.getRun(legacyRun.id))!;
+  assert.equal(legacyDone.stopAt, null);
+  assert.equal(legacyDone.phase, "done", "legacy null stopAt multi-repo run must preserve existing merge semantics");
+  assert.deepEqual(
+    mergeCalls.filter((c) => c.runId === legacyRun.id).map((c) => c.platform),
+    ["github", "gitea"],
+  );
+});
+
+test("buildSnapshot workspaceId filter matches run.originWorkspaceId for cross-repo runs while hiding unrelated workspaces", { timeout: 10_000 }, async (t) => {
+  const dir = await makeTempDir(t);
+  const store = new FactoryStore(join(dir, "runs.json"));
+  const hostChecks = createFakeHostChecks();
+
+  const settings: FactorySettings = {
+    ...DEFAULT_FACTORY_SETTINGS,
+    projectGroups: [
+      {
+        id: "grp-origin-filter",
+        name: "跨仓来源工作区测试组",
+        description: "Backend + Frontend",
+        members: [
+          { projectId: "proj-be", alias: "backend", role: "backend", order: 0, baseBranch: "main", envTemplates: {} },
+          { projectId: "proj-fe", alias: "frontend", role: "frontend", order: 1, baseBranch: "main", envTemplates: {} },
+        ],
+        previewEnvId: null,
+        stagingEnvId: null,
+        notes: "",
+      },
+    ],
+  };
+
+  let runner!: InstanceType<typeof FactoryRunner>;
+  const { paseo } = createFakePaseo(
+    () => runner.getToolHandlers(),
+    async ({ agentId, slot, handlers }) => {
+      if (slot === "builder") {
+        await handlers.onRunChecks(agentId, { repoId: "proj-be", command: "npm test", withPreview: false });
+        await handlers.onRunChecks(agentId, { repoId: "proj-fe", command: "npm test", withPreview: false });
+        await handlers.onSubmitBuild(agentId, {
+          summary: "Built",
+          changedFiles: ["be/a.ts", "fe/b.ts"],
+          commitSha: "c".repeat(40),
+        });
+      } else if (slot === "reviewer") {
+        await handlers.onSubmitReview(agentId, {
+          verdict: "approved",
+          summary: "Approved",
+          blockers: [],
+          advisories: [],
+          unverified: [],
+          commitSha: "c".repeat(40),
+        });
+      }
+    },
+  );
+  const origRef = paseo.agents.ref.bind(paseo.agents);
+  (paseo.agents as unknown as { ref: (id: string) => unknown }).ref = (agentId: string) => {
+    if (agentId === "sup-origin-filter") {
+      return {
+        id: agentId,
+        refresh: async () => ({
+          agent: {
+            id: agentId,
+            workspaceId: "ws-origin-chat",
+            status: "idle",
+            archivedAt: null,
+            background: false,
+            labels: {},
+          },
+        }),
+        send: async () => {},
+        waitForFinish: async () => ({ status: "idle" }),
+        reload: async () => null,
+      };
+    }
+    return origRef(agentId);
+  };
+
+  runner = new FactoryRunner({
+    settings: async () => settings,
+    store,
+    hostChecks: hostChecks.manager,
+    prepareInvestigation: async (input) => {
+      const pid = input.projectId ?? "proj-be";
+      return {
+        projectId: pid,
+        projectName: pid === "proj-be" ? "Backend" : "Frontend",
+        projectCwd: join(dir, "main", pid),
+        workspaceId: `ws-inv-${pid}`,
+        workspaceName: `${pid}-inv`,
+        cwd: join(dir, "main", pid),
+        isGitRepo: true,
+        branch: "main",
+        baseSha: "a".repeat(40),
+        worktreeIsolated: false,
+        verificationCommands: ["npm test"],
+      };
+    },
+    prepareWorktree: async (input) => ({
+      projectId: input.projectId,
+      projectName: input.projectId === "proj-be" ? "Backend" : "Frontend",
+      projectCwd: join(dir, "main", input.projectId),
+      workspaceId: `ws-wt-${input.projectId}`,
+      workspaceName: `${input.projectId}-wt`,
+      cwd: join(dir, "wt", input.projectId),
+      branch: input.branchNameOverride ?? "factory/origin-filter",
+      baseSha: "a".repeat(40),
+      ownershipToken: `tok-${input.projectId}`,
+      verificationCommands: ["npm test"],
+      warmup: { status: "skipped", reason: "no_node_modules", symlinkPath: null, targetPath: null, lockfile: null },
+    }),
+    now: makeClock(),
+  });
+  t.after(async () => {
+    await runner.close();
+  });
+
+  const launched = await runner.getToolHandlers().autopilot!.onLaunchAutopilot(
+    {
+      sourceAgentId: "sup-origin-filter",
+      workspaceId: "ws-origin-chat",
+      projectGroupId: "grp-origin-filter",
+      title: "跨仓来源工作区可见性",
+      requirement: "Verify originWorkspaceId snapshot filtering",
+      approvedPlan: {
+        summary: "Plan",
+        executionKind: "git-code",
+        steps: ["BE", "FE"],
+        acceptance: ["Done"],
+        commands: ["npm test"],
+        affectedAreas: ["be/a.ts", "fe/b.ts"],
+        questions: [],
+      },
+      stopAt: "preview",
+    },
+    paseo,
+  );
+  await runner.waitForIdle(launched.id);
+
+  const ready = (await runner.getRun(launched.id))!;
+  assert.equal(ready.originWorkspaceId, "ws-origin-chat");
+  assert.notEqual(ready.workspaceId, "ws-origin-chat");
+
+  // Origin workspace sees the cross-repo run
+  const originSnap = await runner.snapshot({ workspaceId: "ws-origin-chat" }, paseo);
+  assert.deepEqual(
+    originSnap.runs.map((r) => r.id),
+    [launched.id],
+    "originWorkspaceId must see cross-repo run in snapshot",
+  );
+
+  // Repo worktree workspaces still see the run
+  const primaryRepoSnap = await runner.snapshot({ workspaceId: ready.workspaceId }, paseo);
+  assert.deepEqual(primaryRepoSnap.runs.map((r) => r.id), [launched.id]);
+  const secondaryRepoSnap = await runner.snapshot({ workspaceId: ready.repos[1]!.workspaceId }, paseo);
+  assert.deepEqual(secondaryRepoSnap.runs.map((r) => r.id), [launched.id]);
+
+  // Unrelated workspaces must NOT see the run
+  const foreignSnap = await runner.snapshot({ workspaceId: "ws-unrelated-other" }, paseo);
+  assert.deepEqual(foreignSnap.runs, [], "unrelated workspace must not see the cross-repo run");
+});
+
+test("service-interrupted git-code runs reconcile non-blockingly on load and before resume, keep legacy autopilot safe without fabricating review, and are restart-idempotent", { timeout: 10_000 }, async (t) => {
+  const dir = await makeTempDir(t);
+  const runsPath = join(dir, "runs.json");
+  const preStore = new FactoryStore(runsPath);
+  const hostChecks = createFakeHostChecks();
+
+  const buildInterruptedRun = (id: string, opts: { autop?: boolean; stopAt?: "merge" | "pr" | "preview" | null; alreadyInterrupted?: boolean } = {}) => {
+    const created = createRun(
+      {
+        id,
+        projectId: "proj-1",
+        projectName: "Demo",
+        workspaceId: `ws-wt-${id}`,
+        workspaceName: `Demo-${id}`,
+        cwd: join(dir, `wt-${id}`),
+        branch: `factory/${id}`,
+        baseSha: "6768ad0b8850ba2e700304d748b4602adfd54d0f",
+        worktreeIsolated: true,
+        autopilot: opts.autop ?? false,
+        autoMergePr: opts.autop ?? false,
+        stopAt: opts.stopAt ?? null,
+        title: `Task ${id}`,
+        requirement: "Recover after reload",
+      },
+      "2026-12-17T10:00:00.000Z",
+    );
+    const planned = recordPlan(
+      created,
+      {
+        summary: "Plan",
+        steps: ["Code"],
+        acceptance: ["Pass"],
+        commands: ["npm test"],
+        affectedAreas: ["src/a.ts"],
+        questions: [],
+      },
+      "2026-12-17T10:01:00.000Z",
+    );
+    const running = approvePlan(planned, planned.revision, undefined, "2026-12-17T10:02:00.000Z");
+    if (!opts.alreadyInterrupted) return running;
+    return FactoryRunSchema.parse({
+      ...running,
+      revision: running.revision + 1,
+      status: "interrupted",
+      activeAgentId: null,
+      lastError: "服务重启导致任务中断，点击「一键续跑」可从当前阶段继续",
+      events: [
+        ...running.events,
+        {
+          id: `ev-int-${id}`,
+          at: "2026-12-17T10:03:00.000Z",
+          phase: "build",
+          slot: "host",
+          kind: "run_interrupted",
+          detail: "服务重启导致任务中断，点击「一键续跑」可从当前阶段继续",
+        },
+      ],
+    });
+  };
+
+  // Run 1: already-interrupted legacy autopilot (stopAt=merge) matching PR #58
+  const runOldInterrupted = buildInterruptedRun("run-old-int", { autop: true, stopAt: "merge", alreadyInterrupted: true });
+  // Run 2: service-interrupted run that initially hits hold (dirty_worktree), then clears to no_op on retry
+  const runHeld = buildInterruptedRun("run-held", { autop: true, stopAt: null, alreadyInterrupted: true });
+  await preStore.save([runOldInterrupted, runHeld]);
+
+  let releaseStartupReconcile!: () => void;
+  const startupReconcileGate = new Promise<void>((resolve) => {
+    releaseStartupReconcile = resolve;
+  });
+  let markStartupReconcileStarted!: () => void;
+  const startupReconcileStarted = new Promise<void>((resolve) => {
+    markStartupReconcileStarted = resolve;
+  });
+  let reconcileCalls = 0;
+  let heldIsDirty = true;
+  let openPrCalls = 0;
+  let mergePrCalls = 0;
+  let builderSpawns = 0;
+
+  let runner1!: InstanceType<typeof FactoryRunner>;
+  const { paseo, createdAgents } = createFakePaseo(
+    () => runner1.getToolHandlers(),
+    async ({ agentId, slot, handlers }) => {
+      if (slot === "builder") {
+        builderSpawns += 1;
+        await handlers.onRunChecks(agentId, { command: "npm test", withPreview: false });
+        await handlers.onSubmitBuild(agentId, {
+          summary: "Rebuilt after user cleaned dirty worktree",
+          changedFiles: ["src/a.ts"],
+          commitSha: "e".repeat(40),
+        });
+      } else if (slot === "reviewer") {
+        await handlers.onSubmitReview(agentId, {
+          verdict: "approved",
+          summary: "Approved",
+          blockers: [],
+          advisories: [],
+          unverified: [],
+          commitSha: "e".repeat(40),
+        });
+      }
+    },
+  );
+
+  const mockReconcile: NonNullable<ConstructorParameters<typeof FactoryRunner>[0]["reconcileInterruptedRun"]> = async ({
+    run,
+  }) => {
+    reconcileCalls += 1;
+    if (run.id === "run-old-int") {
+      markStartupReconcileStarted();
+      await startupReconcileGate;
+      return {
+        outcome: "matched_open_pr",
+        evidence: {
+          platform: "github",
+          prNumber: 58,
+          prUrl: "https://github.com/poyokon/paseo-plus/pull/58",
+          branch: run.branch ?? "factory/run-old-int",
+          targetBranch: "main",
+          baseSha: "6768ad0b8850ba2e700304d748b4602adfd54d0f",
+          headSha: "742e113000000000000000000000000000000001",
+          commitCount: 1,
+          changedFiles: ["server/factory/runner.ts"],
+          mergeStateStatus: "BEHIND",
+          ciState: "passed",
+          ciSummary: "CI 全部通过（2 项）",
+          reviewDecision: null,
+          gaps: ["缺失 builder 结构化 submitBuild 回执", "缺失独立 reviewer 复核结论（未虚构通过）", "PR 暂无正式评审批准"],
+        },
+      };
+    }
+    if (run.id === "run-held") {
+      if (heldIsDirty) {
+        return {
+          outcome: "hold",
+          reason: "dirty_worktree",
+          summary: "工作树存在未提交改动，已保留现场请人工核对",
+        };
+      }
+      return { outcome: "no_op", reason: "no_new_commits" };
+    }
+    return { outcome: "no_op", reason: "worktree_missing" };
+  };
+
+  runner1 = new FactoryRunner({
+    settings: async () => DEFAULT_FACTORY_SETTINGS,
+    store: new FactoryStore(runsPath),
+    hostChecks: hostChecks.manager,
+    reconcileInterruptedRun: mockReconcile,
+    openOrUpdatePr: async () => {
+      openPrCalls += 1;
+      throw new Error("must not open PR");
+    },
+    mergePrAndCleanup: async () => {
+      mergePrCalls += 1;
+      throw new Error("must not merge PR");
+    },
+    now: makeClock("2026-12-17T12:00:00.000Z"),
+  });
+  t.after(async () => {
+    releaseStartupReconcile();
+    await runner1.close();
+  });
+
+  // 1. Global startup (getRun / ensureLoaded) MUST return immediately without blocking on slow reconciliation!
+  const beforeReconcile = await runner1.getRun("run-old-int");
+  assert.ok(beforeReconcile);
+  assert.equal(beforeReconcile.status, "interrupted");
+  await startupReconcileStarted;
+
+  // Release startup reconciliation and wait for idle
+  releaseStartupReconcile();
+  await runner1.waitForIdle();
+
+  const reconciled = (await runner1.getRun("run-old-int"))!;
+  assert.equal(reconciled.phase, "review");
+  assert.equal(reconciled.status, "ready");
+  assert.equal(reconciled.prNumber, 58);
+  assert.equal(reconciled.review, null, "must NEVER fabricate independent review");
+  assert.equal(reconciled.delivery, null, "must NEVER fabricate delivery or merged state");
+  assert.equal(reconciled.autopilot, false, "legacy autopilot must be disabled");
+  assert.equal(reconciled.autoMergePr, false);
+  assert.equal(reconciled.stopAt, "pr");
+  assert.equal(createdAgents.length, 0, "must NOT spawn duplicate builder on reconciled run");
+  assert.equal(openPrCalls, 0);
+  assert.equal(mergePrCalls, 0);
+
+  // 2. Held run stayed build/interrupted with reconcile_held; explicit resume while still dirty holds without spawning builder
+  const heldAfterBoot = (await runner1.getRun("run-held"))!;
+  assert.equal(heldAfterBoot.phase, "build");
+  assert.equal(heldAfterBoot.status, "interrupted");
+  assert.equal(heldAfterBoot.events.at(-1)?.kind, "reconcile_held");
+
+  const resumeWhileDirty = await runner1.controlRun(
+    { runId: "run-held", expectedRevision: heldAfterBoot.revision, action: "resume" },
+    paseo,
+  );
+  assert.equal(resumeWhileDirty.status, "interrupted");
+  assert.equal(resumeWhileDirty.revision, heldAfterBoot.revision, "identical hold on resume must be idempotent");
+  assert.equal(builderSpawns, 0, "resume while held must NOT spawn builder");
+
+  const retryWhileDirty = await runner1.controlRun(
+    { runId: "run-held", expectedRevision: heldAfterBoot.revision, action: "retry" },
+    paseo,
+  );
+  assert.equal(retryWhileDirty.status, "interrupted");
+  assert.equal(retryWhileDirty.revision, heldAfterBoot.revision);
+  assert.equal(builderSpawns, 0);
+
+  // 3. Once user cleans dirty worktree (reconcile returns no_op), explicit resume proceeds normally!
+  heldIsDirty = false;
+  const resumedClean = await runner1.controlRun(
+    { runId: "run-held", expectedRevision: resumeWhileDirty.revision, action: "resume" },
+    paseo,
+  );
+  assert.equal(resumedClean.status, "running");
+  await runner1.waitForIdle("run-held");
+  assert.equal(builderSpawns, 1);
+
+  // 4. Restart onto runner2 -> already-reconciled run-old-int is NOT re-reconciled (restart idempotent!)
+  const revBeforeRestart = reconciled.revision;
+  const callsBeforeRestart = reconcileCalls;
+  await runner1.close();
+  const runner2 = new FactoryRunner({
+    settings: async () => DEFAULT_FACTORY_SETTINGS,
+    store: new FactoryStore(runsPath),
+    hostChecks: hostChecks.manager,
+    reconcileInterruptedRun: mockReconcile,
+    now: makeClock("2026-12-17T12:10:00.000Z"),
+  });
+  t.after(async () => {
+    await runner2.close();
+  });
+  await runner2.snapshot({}, paseo);
+  await runner2.waitForIdle();
+  const afterRestart = (await runner2.getRun("run-old-int"))!;
+  assert.equal(afterRestart.revision, revBeforeRestart, "restart must NOT bump revision of already-reconciled run");
+  assert.equal(afterRestart.prNumber, 58);
+  assert.equal(reconcileCalls, callsBeforeRestart, "already-reconciled run must NOT invoke reconcile again on restart");
+});
+
+test("explicit resume reconciles late-pushed PR before spawning builder, while user-paused runs resume directly without reconciling", { timeout: 10_000 }, async (t) => {
+  const dir = await makeTempDir(t);
+  const runsPath = join(dir, "runs.json");
+  const preStore = new FactoryStore(runsPath);
+  const hostChecks = createFakeHostChecks();
+
+  const created = createRun(
+    {
+      id: "run-late-pr",
+      projectId: "proj-1",
+      projectName: "Demo",
+      workspaceId: "ws-wt-late",
+      workspaceName: "Demo-late",
+      cwd: join(dir, "wt-late"),
+      branch: "factory/late-pr",
+      baseSha: "6768ad0b8850ba2e700304d748b4602adfd54d0f",
+      worktreeIsolated: true,
+      autopilot: true,
+      autoMergePr: true,
+      stopAt: "merge",
+      title: "Late PR",
+      requirement: "Builder pushed PR after restart",
+    },
+    "2026-12-17T10:00:00.000Z",
+  );
+  const planned = recordPlan(
+    created,
+    { summary: "Plan", steps: ["Code"], acceptance: ["Pass"], commands: ["npm test"], affectedAreas: ["src/a.ts"], questions: [] },
+    "2026-12-17T10:01:00.000Z",
+  );
+  const running = approvePlan(planned, planned.revision, undefined, "2026-12-17T10:02:00.000Z");
+  await preStore.save([running]);
+
+  let prNowExists = false;
+  let builderSpawns = 0;
+  let reconcileCountForPaused = 0;
+  let releasePausedBuilder!: () => void;
+  const pausedBuilderGate = new Promise<void>((resolve) => {
+    releasePausedBuilder = resolve;
+  });
+  let markPausedBuilderBlocked!: () => void;
+  const pausedBuilderBlocked = new Promise<void>((resolve) => {
+    markPausedBuilderBlocked = resolve;
+  });
+  let pausedBuilderWave = 0;
+
+  let runner!: InstanceType<typeof FactoryRunner>;
+  const { paseo } = createFakePaseo(
+    () => runner.getToolHandlers(),
+    async ({ agentId, slot, handlers }) => {
+      if (slot === "builder") {
+        builderSpawns += 1;
+        pausedBuilderWave += 1;
+        if (pausedBuilderWave === 1) {
+          markPausedBuilderBlocked();
+          await pausedBuilderGate;
+          return { status: "idle" };
+        }
+        await handlers.onRunChecks(agentId, { command: "npm test", withPreview: false });
+        await handlers.onSubmitBuild(agentId, { summary: "Done", changedFiles: ["src/a.ts"], commitSha: "b".repeat(40) });
+      } else if (slot === "reviewer") {
+        await handlers.onSubmitReview(agentId, {
+          verdict: "approved",
+          summary: "Approved",
+          blockers: [],
+          advisories: [],
+          unverified: [],
+          commitSha: "b".repeat(40),
+        });
+      }
+    },
+  );
+
+  runner = new FactoryRunner({
+    settings: async () => DEFAULT_FACTORY_SETTINGS,
+    store: new FactoryStore(runsPath),
+    hostChecks: hostChecks.manager,
+    prepareInvestigation: makeFakePrepareInvestigation(dir),
+    prepareWorktree: makeFakePrepareWorktree(dir),
+    reconcileInterruptedRun: async ({ run }) => {
+      if (run.id !== "run-late-pr") {
+        reconcileCountForPaused += 1;
+      }
+      if (run.id === "run-late-pr" && prNowExists) {
+        return {
+          outcome: "matched_open_pr",
+          evidence: {
+            platform: "github",
+            prNumber: 58,
+            prUrl: "https://github.com/poyokon/paseo-plus/pull/58",
+            branch: "factory/late-pr",
+            targetBranch: "main",
+            baseSha: "6768ad0b8850ba2e700304d748b4602adfd54d0f",
+            headSha: "742e113000000000000000000000000000000002",
+            commitCount: 1,
+            changedFiles: ["src/a.ts"],
+            mergeStateStatus: "BEHIND",
+            ciState: "passed",
+            ciSummary: "CI passed",
+            reviewDecision: null,
+            gaps: ["缺失 builder 结构化 submitBuild 回执"],
+          },
+        };
+      }
+      return { outcome: "no_op", reason: "no_new_commits" };
+    },
+    now: makeClock("2026-12-17T12:00:00.000Z"),
+  });
+  t.after(async () => {
+    releasePausedBuilder();
+    await runner.close();
+  });
+
+  // Boot: PR does not exist yet -> stays build/interrupted (no_op)
+  await runner.snapshot({}, paseo);
+  await runner.waitForIdle("run-late-pr");
+  const afterBoot = (await runner.getRun("run-late-pr"))!;
+  assert.equal(afterBoot.status, "interrupted");
+
+  // Builder finishes and pushes PR #58 AFTER restart; user clicks resume -> must reconcile instead of spawning builder!
+  prNowExists = true;
+  const resumed = await runner.controlRun(
+    { runId: "run-late-pr", expectedRevision: afterBoot.revision, action: "resume" },
+    paseo,
+  );
+  assert.equal(resumed.phase, "review");
+  assert.equal(resumed.status, "ready");
+  assert.equal(resumed.prNumber, 58);
+  assert.equal(resumed.review, null);
+  assert.equal(resumed.autopilot, false);
+  assert.equal(builderSpawns, 0, "explicit resume hitting matched PR must NOT spawn builder");
+
+  // User-paused run must NOT invoke reconcile on resume
+  const manualRun = await runner.startRun(
+    {
+      projectId: "proj-1",
+      title: "User paused run",
+      requirement: "Pause and resume",
+      skipPlanConfirm: true,
+      approvedPlan: { summary: "Plan", executionKind: "git-code", steps: ["Code"], acceptance: ["Pass"], commands: ["npm test"], affectedAreas: ["src/a.ts"], questions: [] },
+      stopAt: "preview",
+    },
+    paseo,
+  );
+  await pausedBuilderBlocked;
+  const runningManual = await waitForRunCondition(
+    "manualRun activeAgentId",
+    () => runner.getRun(manualRun.id),
+    (r) => Boolean(r.activeAgentId),
+  );
+  const paused = await runner.controlRun(
+    { runId: manualRun.id, expectedRevision: runningManual.revision, action: "pause" },
+    paseo,
+  );
+  releasePausedBuilder();
+  const resumedManual = await runner.controlRun(
+    { runId: manualRun.id, expectedRevision: paused.revision, action: "resume" },
+    paseo,
+  );
+  assert.equal(resumedManual.status, "running");
+  await runner.waitForIdle(manualRun.id);
+  assert.equal(reconcileCountForPaused, 0, "user-paused run must NOT trigger service-interrupted reconciliation");
 });
