@@ -433,6 +433,8 @@ export function FactoryV2ArtifactBench({
   const displayPatch =
     selectedFile && diffData ? extractFilePatch(diffData.patch, selectedFile) || diffData.patch : diffData?.patch ?? "";
 
+  const showMetricTiles = !isWaitingReply || stats.fileCount > 0 || stats.totalChecks > 0 || Boolean(stats.previewUrl);
+
   return (
     <View ref={undo.bindRootRef} style={{ gap: space.md }}>
       <View
@@ -551,82 +553,84 @@ export function FactoryV2ArtifactBench({
         </View>
       ) : null}
 
-      <View style={{ flexDirection: "row", flexWrap: "wrap", gap: space.sm }}>
-        <MetricTile
-          theme={theme}
-          label={isOpsLocal ? "模式" : "文件改动"}
-          value={isOpsLocal ? "非 Git" : `${stats.fileCount} 文件`}
-          sub={
-            isOpsLocal ? (
-              <Text style={{ color: t.muted, fontSize: 11 }}>不改代码仓</Text>
-            ) : (
-              <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs }}>
-                <Text style={{ color: t.success, fontSize: 11, fontWeight: "700", fontVariant: ["tabular-nums"] }}>
-                  +{stats.insertions}
-                </Text>
-                <Text style={{ color: t.danger, fontSize: 11, fontWeight: "700", fontVariant: ["tabular-nums"] }}>
-                  -{stats.deletions}
-                </Text>
-                <DiffRatioBar theme={theme} insertions={stats.insertions} deletions={stats.deletions} width={44} />
-              </View>
-            )
-          }
-          onPress={
-            !isOpsLocal
-              ? () => {
-                  const nextOpen = !diffOpen;
-                  setDiffOpen(nextOpen);
-                  if (nextOpen && !diffData && !diffLoading) void ensureDiffLoaded();
-                }
-              : undefined
-          }
-        />
+      {showMetricTiles ? (
+        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: space.sm }}>
+          <MetricTile
+            theme={theme}
+            label={isOpsLocal ? "模式" : "文件改动"}
+            value={isOpsLocal ? "非 Git" : `${stats.fileCount} 文件`}
+            sub={
+              isOpsLocal ? (
+                <Text style={{ color: t.muted, fontSize: 11 }}>不改代码仓</Text>
+              ) : (
+                <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs }}>
+                  <Text style={{ color: t.success, fontSize: 11, fontWeight: "700", fontVariant: ["tabular-nums"] }}>
+                    +{stats.insertions}
+                  </Text>
+                  <Text style={{ color: t.danger, fontSize: 11, fontWeight: "700", fontVariant: ["tabular-nums"] }}>
+                    -{stats.deletions}
+                  </Text>
+                  <DiffRatioBar theme={theme} insertions={stats.insertions} deletions={stats.deletions} width={44} />
+                </View>
+              )
+            }
+            onPress={
+              !isOpsLocal
+                ? () => {
+                    const nextOpen = !diffOpen;
+                    setDiffOpen(nextOpen);
+                    if (nextOpen && !diffData && !diffLoading) void ensureDiffLoaded();
+                  }
+                : undefined
+            }
+          />
 
-        <MetricTile
-          theme={theme}
-          label="自动检查"
-          value={stats.checkBadgeLabel}
-          valueColor={
-            stats.checkBadgeTone === "success"
-              ? t.success
-              : stats.checkBadgeTone === "danger"
-                ? t.danger
-                : t.muted
-          }
-          action={
-            !isTerminal ? (
-              <Pressable
-                accessibilityRole="button"
-                disabled={disabled || checking}
-                onPress={() => void handleRunChecks()}
-                style={({ pressed }) => ({ opacity: disabled || checking ? 0.45 : pressed ? 0.7 : 1 })}
-              >
-                <Text style={{ color: t.accent, fontSize: 11, fontWeight: "600" }}>
-                  {checking ? "跑中…" : "跑检查"}
-                </Text>
-              </Pressable>
-            ) : null
-          }
-          sub={
-            <Text numberOfLines={1} style={{ color: t.muted, fontSize: 11 }}>
-              {stats.totalChecks > 0 ? `${stats.checksPassed}/${stats.totalChecks} 命令` : "0 次运行"}
-            </Text>
-          }
-        />
+          <MetricTile
+            theme={theme}
+            label="自动检查"
+            value={stats.checkBadgeLabel}
+            valueColor={
+              stats.checkBadgeTone === "success"
+                ? t.success
+                : stats.checkBadgeTone === "danger"
+                  ? t.danger
+                  : t.muted
+            }
+            action={
+              !isTerminal ? (
+                <Pressable
+                  accessibilityRole="button"
+                  disabled={disabled || checking}
+                  onPress={() => void handleRunChecks()}
+                  style={({ pressed }) => ({ opacity: disabled || checking ? 0.45 : pressed ? 0.7 : 1 })}
+                >
+                  <Text style={{ color: t.accent, fontSize: 11, fontWeight: "600" }}>
+                    {checking ? "跑中…" : "跑检查"}
+                  </Text>
+                </Pressable>
+              ) : null
+            }
+            sub={
+              <Text numberOfLines={1} style={{ color: t.muted, fontSize: 11 }}>
+                {stats.totalChecks > 0 ? `${stats.checksPassed}/${stats.totalChecks} 命令` : "0 次运行"}
+              </Text>
+            }
+          />
 
-        <MetricTile
-          theme={theme}
-          label="预览"
-          value={stats.previewUrl ? "打开 ↗" : isOpsLocal ? "本地" : "无预览"}
-          valueColor={stats.previewUrl ? t.accent : t.muted}
-          sub={
-            <Text numberOfLines={1} style={{ color: t.muted, fontSize: 11 }}>
-              {stats.previewUrl ? "预览就绪" : run.branch ? run.branch.replace(/^factory\//, "") : "未配置"}
-            </Text>
-          }
-          onPress={stats.previewUrl ? () => void handleOpenUrl(stats.previewUrl) : undefined}
-        />
-      </View>
+          <MetricTile
+            theme={theme}
+            label="预览"
+            value={stats.previewUrl ? "打开 ↗" : isOpsLocal ? "本地" : "无预览"}
+            valueColor={stats.previewUrl ? t.accent : t.muted}
+            sub={
+              <Text numberOfLines={1} style={{ color: t.muted, fontSize: 11 }}>
+                {stats.previewUrl ? "预览就绪" : run.branch ? run.branch.replace(/^factory\//, "") : "未配置"}
+              </Text>
+            }
+            onPress={stats.previewUrl ? () => void handleOpenUrl(stats.previewUrl) : undefined}
+          />
+        </View>
+      ) : null}
 
       {isWaitingReply && planBrief ? (
         <View
@@ -691,8 +695,8 @@ export function FactoryV2ArtifactBench({
                             paddingVertical: 6,
                             borderRadius: radius.small,
                             borderWidth: stroke.thin,
-                            borderColor: selected ? t.foreground : t.border,
-                            backgroundColor: selected ? t.surface2 : pressed ? t.surface2 : t.surface0,
+                            borderColor: selected ? t.accent : t.border,
+                            backgroundColor: selected ? t.tint(t.accent) : pressed ? t.surface2 : t.surface0,
                             opacity: disabled ? 0.45 : 1,
                           })}
                         >
@@ -992,8 +996,8 @@ export function FactoryV2ArtifactBench({
                       paddingVertical: 6,
                       borderRadius: radius.small,
                       borderWidth: stroke.thin,
-                      borderColor: selected ? t.foreground : t.border,
-                      backgroundColor: selected ? t.surface2 : pressed ? t.surface2 : t.surface0,
+                      borderColor: selected ? t.accent : t.border,
+                      backgroundColor: selected ? t.tint(t.accent) : pressed ? t.surface2 : t.surface0,
                     })}
                   >
                     <Text style={{ color: selected ? t.foreground : t.muted, fontSize: font.small, fontWeight: selected ? "600" : "400" }}>

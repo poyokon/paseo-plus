@@ -13,7 +13,7 @@ import {
   type FactoryLegacyRunSummary,
   type FactoryRunV2,
 } from "../../shared/factory-v2";
-import { Button, Card, Notice, SearchField, StatusDot, row } from "../ui/primitives";
+import { Button, Card, Notice, SearchField, SegmentedControl, StatusDot, row } from "../ui/primitives";
 import { createUiTokens, font, radius, space, stroke } from "../ui/tokens";
 import { FactoryV2ArtifactBench } from "./artifact-bench";
 import {
@@ -36,7 +36,8 @@ import { openFactoryV2Panel, useFactoryV2Feed } from "./store";
 
 const DUAL_PANE_MIN_WIDTH = 840;
 const KANBAN_BOARD_MIN_WIDTH = 920;
-const RAIL_WIDTH = 300;
+const RAIL_WIDTH = 320;
+const BOARD_MAX_WIDTH = 1360;
 
 export function isDualPaneWorkbench(compact: boolean, width: number): boolean {
   return !compact && Number.isFinite(width) && width >= DUAL_PANE_MIN_WIDTH;
@@ -115,6 +116,8 @@ function KanbanTaskCard({
   const stats = buildArtifactStatsV2(run);
   const projectLabel = run.projectName.trim().split("/").at(-1) || run.projectName.trim() || "项目";
   const timeLabel = formatCompactTimeV2(run.updatedAt);
+  const metaLabel = [projectLabel, timeLabel].filter(Boolean).join(" · ");
+  const pulseColor = t.tones[stats.teamPulse.dotTone];
 
   return (
     <Pressable
@@ -124,39 +127,44 @@ function KanbanTaskCard({
       style={({ pressed }) => ({
         backgroundColor: selected ? t.surface2 : pressed ? t.surface2 : t.surface1,
         borderWidth: stroke.thin,
-        borderColor: selected ? t.foreground : t.border,
+        borderColor: selected ? t.accent : t.border,
         borderRadius: radius.medium,
         paddingHorizontal: space.md,
-        paddingVertical: space.sm,
-        gap: 6,
+        paddingVertical: 11,
+        gap: 8,
       })}
     >
-      <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: space.xs }}>
-        <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs, flex: 1, minWidth: 0 }}>
-          <StatusDot theme={theme} tone={stats.teamPulse.dotTone} size={6} />
-          <Text
-            numberOfLines={1}
-            style={{
-              color: t.foreground,
-              fontSize: font.body,
-              fontWeight: selected ? "700" : "600",
-              flexShrink: 1,
-            }}
-          >
-            {runTitleV2(run)}
-          </Text>
+      <View style={{ flexDirection: "row", alignItems: "flex-start", gap: space.sm }}>
+        <View style={{ paddingTop: 6 }}>
+          <StatusDot theme={theme} tone={stats.teamPulse.dotTone} size={7} />
         </View>
-        {timeLabel ? (
-          <Text style={{ color: t.muted, fontSize: 11, flexShrink: 0, fontVariant: ["tabular-nums"] }}>
-            {timeLabel}
-          </Text>
-        ) : null}
+        <Text
+          numberOfLines={2}
+          style={{
+            color: t.foreground,
+            fontSize: font.body,
+            lineHeight: 19,
+            fontWeight: selected ? "700" : "600",
+            flex: 1,
+          }}
+        >
+          {runTitleV2(run)}
+        </Text>
       </View>
 
-      <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: space.sm }}>
-        <Text style={{ color: t.muted, fontSize: 11, fontWeight: "600" }}>
-          {stats.teamPulse.roleLabel}
-        </Text>
+      <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: space.xs }}>
+        <View
+          style={{
+            backgroundColor: stats.teamPulse.dotTone === "muted" ? t.surface0 : t.tint(pulseColor),
+            paddingHorizontal: 7,
+            paddingVertical: 2,
+            borderRadius: radius.small,
+          }}
+        >
+          <Text style={{ color: pulseColor, fontSize: 11, fontWeight: "600" }}>
+            {stats.teamPulse.roleLabel}
+          </Text>
+        </View>
         {run.executionKind === "git-code" && stats.fileCount > 0 ? (
           <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
             <Text style={{ color: t.muted, fontSize: 11, fontVariant: ["tabular-nums"] }}>
@@ -192,8 +200,8 @@ function KanbanTaskCard({
       </View>
 
       <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: space.xs }}>
-        <Text numberOfLines={1} style={{ color: t.muted, fontSize: 11, flexShrink: 1 }}>
-          {projectLabel}
+        <Text numberOfLines={1} style={{ color: t.muted, fontSize: 11, flexShrink: 1, fontVariant: ["tabular-nums"] }}>
+          {metaLabel}
         </Text>
         {onOpenChat ? (
           <Pressable
@@ -210,15 +218,17 @@ function KanbanTaskCard({
             style={({ pressed }) => ({
               flexDirection: "row",
               alignItems: "center",
-              gap: 3,
-              paddingHorizontal: 6,
-              paddingVertical: 2,
+              gap: 4,
+              paddingHorizontal: 8,
+              paddingVertical: 3,
               borderRadius: radius.small,
-              backgroundColor: pressed ? t.surface0 : "transparent",
+              borderWidth: stroke.thin,
+              borderColor: t.border,
+              backgroundColor: pressed ? t.surface2 : t.surface0,
             })}
           >
-            <Icon name="MessageSquare" size={12} color={t.muted} />
-            <Text style={{ color: t.muted, fontSize: 11, fontWeight: "600" }}>对话</Text>
+            <Icon name="MessageSquare" size={11} color={t.foreground} />
+            <Text style={{ color: t.foreground, fontSize: 11, fontWeight: "500" }}>对话</Text>
           </Pressable>
         ) : null}
       </View>
@@ -325,33 +335,30 @@ function SelectedRunBenchPane({
   props,
   run,
   readOnly,
-  onClose,
 }: {
   props: PluginScreenProps;
   run: FactoryRunV2;
   readOnly: boolean;
-  onClose?: () => void;
 }) {
   const { theme, layout, host, navigation } = props;
   const t = createUiTokens(theme);
   const toast = useToast();
   const workspaceLayout = useWorkspaceLayout(run.workspaceId);
-  const conversationAgentId = primaryConversationAgentId(run);
+  const projectLabel = run.projectName.trim().split("/").at(-1) || run.projectName.trim() || "项目";
+  const timeLabel = formatCompactTimeV2(run.updatedAt);
+  const subMeta = [
+    projectLabel,
+    run.branch ? run.branch.replace(/^factory\//, "") : null,
+    timeLabel,
+  ]
+    .filter(Boolean)
+    .join(" · ");
 
-  function enterConversation() {
+  function openAgent(agentId: string) {
     try {
       openFactoryV2Panel(workspaceLayout, run.id);
     } catch {
-      toast.show("正在跳转工作区", { variant: "default", durationMs: 1200 });
     }
-    if (conversationAgentId && navigation) {
-      navigation.openAgent({ agentId: conversationAgentId, serverId: host.id });
-      return;
-    }
-    navigation?.openWorkspace({ workspaceId: run.workspaceId, serverId: host.id });
-  }
-
-  function openAgent(agentId: string) {
     if (navigation) {
       navigation.openAgent({ agentId, serverId: host.id });
       return;
@@ -370,49 +377,30 @@ function SelectedRunBenchPane({
     <ScrollView
       style={{ flex: 1 }}
       contentContainerStyle={{
-        padding: layout.compact ? space.md : space.lg,
+        padding: layout.compact ? space.md : space.xl,
         gap: space.md,
         maxWidth: 820,
         width: "100%",
         alignSelf: "center",
       }}
     >
-      <View style={{ ...row, justifyContent: "space-between" }}>
+      <View style={{ gap: 4 }}>
         <Text
-          numberOfLines={1}
+          numberOfLines={2}
           style={{
             color: t.foreground,
             fontSize: font.heading,
+            lineHeight: 24,
             fontWeight: "700",
-            flex: 1,
-            minWidth: 0,
           }}
         >
           {runTitleV2(run)}
         </Text>
-        <View style={row}>
-          {navigation ? (
-            <Button
-              theme={theme}
-              size="sm"
-              variant="secondary"
-              icon="MessageSquare"
-              label="进入对话处理"
-              onPress={enterConversation}
-            />
-          ) : null}
-          {onClose ? (
-            <Button
-              theme={theme}
-              size="sm"
-              variant="ghost"
-              icon="X"
-              label=""
-              accessibilityLabel="关闭详情"
-              onPress={onClose}
-            />
-          ) : null}
-        </View>
+        {subMeta ? (
+          <Text numberOfLines={1} style={{ color: t.muted, fontSize: font.small, fontVariant: ["tabular-nums"] }}>
+            {subMeta}
+          </Text>
+        ) : null}
       </View>
 
       <FactoryV2ArtifactBench
@@ -429,13 +417,11 @@ function SelectedRunBenchPane({
 function KanbanColumnView({
   theme,
   column,
-  selectedId,
   onSelect,
   onOpenChat,
 }: {
   theme: PluginTheme;
   column: KanbanColumnV2;
-  selectedId: string | null;
   onSelect(id: string): void;
   onOpenChat(run: FactoryRunV2): void;
 }) {
@@ -444,12 +430,13 @@ function KanbanColumnView({
     <View
       style={{
         flex: 1,
-        minWidth: 240,
-        backgroundColor: t.surface0,
+        minWidth: 260,
+        minHeight: 320,
+        backgroundColor: t.surface1,
         borderWidth: stroke.thin,
         borderColor: t.border,
         borderRadius: radius.large,
-        padding: space.sm,
+        padding: space.md,
         gap: space.sm,
       }}
     >
@@ -457,26 +444,32 @@ function KanbanColumnView({
         style={{
           flexDirection: "row",
           alignItems: "center",
-          justifyContent: "space-between",
-          paddingHorizontal: space.xs,
-          paddingVertical: 2,
+          gap: space.xs,
+          paddingBottom: 4,
         }}
       >
-        <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs }}>
-          <StatusDot theme={theme} tone={column.tone} size={6} />
-          <Text style={{ color: t.foreground, fontSize: font.small, fontWeight: "700" }}>
-            {column.title}
+        <StatusDot theme={theme} tone={column.tone} size={7} />
+        <Text style={{ color: t.foreground, fontSize: font.body, fontWeight: "700" }}>
+          {column.title}
+        </Text>
+        <View
+          style={{
+            backgroundColor: t.surface2,
+            paddingHorizontal: 7,
+            paddingVertical: 1,
+            borderRadius: 99,
+          }}
+        >
+          <Text style={{ color: t.muted, fontSize: 11, fontWeight: "600", fontVariant: ["tabular-nums"] }}>
+            {column.runs.length}
           </Text>
         </View>
-        <Text style={{ color: t.muted, fontSize: 11, fontVariant: ["tabular-nums"] }}>
-          {column.runs.length}
-        </Text>
       </View>
 
       {column.runs.length === 0 ? (
-        <Text style={{ color: t.muted, fontSize: 11, paddingHorizontal: space.xs, paddingVertical: space.sm }}>
-          —
-        </Text>
+        <View style={{ flex: 1, alignItems: "center", justifyContent: "center", paddingVertical: space.xxl }}>
+          <Text style={{ color: t.muted, fontSize: font.small }}>暂无任务</Text>
+        </View>
       ) : (
         <View style={{ gap: space.sm }}>
           {column.runs.map((run) => (
@@ -484,7 +477,7 @@ function KanbanColumnView({
               key={run.id}
               theme={theme}
               run={run}
-              selected={selectedId === run.id}
+              selected={false}
               onSelect={() => onSelect(run.id)}
               onOpenChat={() => onOpenChat(run)}
             />
@@ -504,7 +497,7 @@ export function FactoryV2OverviewScreen(props: PluginScreenProps) {
   const [query, setQuery] = useState("");
   const [lastParamRunId, setLastParamRunId] = useState<string | undefined>(params.runId);
   const [selectedId, setSelectedId] = useState<string | null>(params.runId ?? null);
-  const [viewMode, setViewMode] = useState<"board" | "split">(params.runId ? "split" : "board");
+  const [viewMode, setViewMode] = useState<"split" | "board">("split");
   const [narrowDetailOpen, setNarrowDetailOpen] = useState(Boolean(params.runId));
   const [legacyOpen, setLegacyOpen] = useState(false);
   const [collapsedCols, setCollapsedCols] = useState<Partial<Record<KanbanColumnKeyV2, boolean>>>({});
@@ -645,14 +638,13 @@ export function FactoryV2OverviewScreen(props: PluginScreenProps) {
       props={props}
       run={selectedRun}
       readOnly={readOnly}
-      onClose={canShowBoard ? () => setViewMode("board") : undefined}
     />
   ) : selectedLegacy ? (
     <LegacyDetailPane theme={theme} item={selectedLegacy} />
   ) : (
     <View style={{ flex: 1, alignItems: "center", justifyContent: "center", padding: space.xl, gap: space.md }}>
-      <Icon name="Factory" size={26} color={t.muted} />
-      <Text style={{ color: t.foreground, fontSize: font.title, fontWeight: "700" }}>软件工厂</Text>
+      <Icon name="Factory" size={28} color={t.muted} />
+      <Text style={{ color: t.foreground, fontSize: font.title, fontWeight: "700" }}>还没有进行中的任务</Text>
       <Button
         theme={theme}
         variant="primary"
@@ -664,66 +656,75 @@ export function FactoryV2OverviewScreen(props: PluginScreenProps) {
     </View>
   );
 
+  const toolbarSummary = [
+    board.columns[0].runs.length > 0 ? `进行中 ${board.columns[0].runs.length}` : null,
+    board.columns[1].runs.length > 0 ? `待处理 ${board.columns[1].runs.length}` : null,
+    board.columns[2].runs.length > 0 ? `已完成 ${board.columns[2].runs.length}` : null,
+  ]
+    .filter(Boolean)
+    .join(" · ");
+
   return (
     <View onLayout={handleLayout} style={{ flex: 1, backgroundColor: t.surface0 }}>
       <View
         style={{
-          minHeight: 48,
-          paddingHorizontal: space.md,
-          paddingVertical: space.xs,
+          minHeight: 52,
+          paddingHorizontal: space.lg,
+          paddingVertical: space.sm,
           borderBottomWidth: stroke.thin,
           borderBottomColor: t.border,
           flexDirection: "row",
           alignItems: "center",
           justifyContent: "space-between",
-          gap: space.sm,
+          gap: space.md,
           flexWrap: layout.compact ? "wrap" : "nowrap",
         }}
       >
-        <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm, flexShrink: 0 }}>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: space.md, flexShrink: 0 }}>
           {!dualPane && narrowDetailOpen ? (
             <Button
               theme={theme}
               size="sm"
               variant="ghost"
               icon="ChevronLeft"
-              label="看板"
+              label="任务列表"
               onPress={() => setNarrowDetailOpen(false)}
             />
           ) : null}
-          <Icon name="Factory" size={16} color={t.foreground} />
-          <Text style={{ color: t.foreground, fontSize: font.title, fontWeight: "700" }}>
-            软件工厂
-          </Text>
-        </View>
-
-        <View style={{ flex: 1, maxWidth: 260, minWidth: 120 }}>
-          <SearchField
-            theme={theme}
-            value={query}
-            onChangeText={setQuery}
-            placeholder="搜索…"
-            accessibilityLabel="搜索任务"
-          />
-        </View>
-
-        <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs, flexShrink: 0 }}>
           {canShowBoard ? (
-            <Button
+            <SegmentedControl<"split" | "board">
               theme={theme}
-              size="sm"
-              variant="ghost"
-              icon={viewMode === "board" ? "PanelRight" : "Columns3"}
-              label={viewMode === "board" ? "成果台" : "三列看板"}
-              onPress={() => setViewMode((m) => (m === "board" ? "split" : "board"))}
+              options={[
+                ["split", "工作台"],
+                ["board", "看板"],
+              ]}
+              value={viewMode}
+              onChange={setViewMode}
             />
           ) : null}
+          {toolbarSummary ? (
+            <Text style={{ color: t.muted, fontSize: font.small, fontVariant: ["tabular-nums"] }}>
+              {toolbarSummary}
+            </Text>
+          ) : null}
+        </View>
+
+        <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm, flexShrink: 1 }}>
+          <View style={{ width: layout.compact ? 160 : 220 }}>
+            <SearchField
+              theme={theme}
+              value={query}
+              onChangeText={setQuery}
+              placeholder="搜索任务…"
+              accessibilityLabel="搜索任务"
+            />
+          </View>
           <Button
             theme={theme}
             size="sm"
             variant="primary"
             icon="Plus"
-            label="新建"
+            label="新建任务"
             disabled={readOnly}
             onPress={() => setStartOpen(true)}
           />
@@ -740,7 +741,7 @@ export function FactoryV2OverviewScreen(props: PluginScreenProps) {
       </View>
 
       {feed.error ? (
-        <View style={{ paddingHorizontal: space.md, paddingTop: space.sm }}>
+        <View style={{ paddingHorizontal: space.lg, paddingTop: space.sm }}>
           <Notice theme={theme} tone="warning" message={`连接异常：${feed.error}`}>
             <Button theme={theme} size="sm" icon="RefreshCw" label="重试" onPress={() => void feed.refresh()} />
           </Notice>
@@ -748,7 +749,7 @@ export function FactoryV2OverviewScreen(props: PluginScreenProps) {
       ) : null}
 
       {feed.actionError ? (
-        <View style={{ paddingHorizontal: space.md, paddingTop: space.sm }}>
+        <View style={{ paddingHorizontal: space.lg, paddingTop: space.sm }}>
           <Notice theme={theme} tone="danger" message={feed.actionError}>
             <Button theme={theme} size="sm" variant="ghost" label="关闭" onPress={feed.clearActionError} />
           </Notice>
@@ -756,7 +757,16 @@ export function FactoryV2OverviewScreen(props: PluginScreenProps) {
       ) : null}
 
       {canShowBoard && viewMode === "board" ? (
-        <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: space.md, gap: space.md }}>
+        <ScrollView
+          style={{ flex: 1 }}
+          contentContainerStyle={{
+            padding: space.lg,
+            gap: space.lg,
+            maxWidth: BOARD_MAX_WIDTH,
+            width: "100%",
+            alignSelf: "center",
+          }}
+        >
           {board.totalCount === 0 && board.legacy.length === 0 ? (
             <View style={{ alignItems: "center", justifyContent: "center", paddingVertical: space.xxl, gap: space.md }}>
               <Icon name="Factory" size={28} color={t.muted} />
@@ -773,13 +783,12 @@ export function FactoryV2OverviewScreen(props: PluginScreenProps) {
               />
             </View>
           ) : (
-            <View style={{ flexDirection: "row", alignItems: "flex-start", gap: space.md }}>
+            <View style={{ flexDirection: "row", alignItems: "stretch", gap: space.md }}>
               {board.columns.map((col) => (
                 <KanbanColumnView
                   key={col.key}
                   theme={theme}
                   column={col}
-                  selectedId={effectiveSelectedId}
                   onSelect={handleSelect}
                   onOpenChat={openRunChat}
                 />
@@ -852,9 +861,9 @@ export function FactoryV2OverviewScreen(props: PluginScreenProps) {
       />
 
       <Modal open={settingsOpen} onOpenChange={setSettingsOpen} title="软件工厂设置">
-        <View style={{ maxHeight: 540 }}>
-          <FactoryV2SettingsScreen theme={theme} layout={layout} host={host} />
-        </View>
+        <Modal.Content scrollable={false}>
+          {settingsOpen ? <FactoryV2SettingsScreen theme={theme} layout={layout} host={host} /> : null}
+        </Modal.Content>
       </Modal>
     </View>
   );

@@ -616,11 +616,18 @@ function createWorkbenchHarness(options: MockEnvOptions = {}) {
     },
   };
 
+  const ModalContent = ({ children }: { children?: unknown }) => ({ type: "ModalContent", props: { children }, key: null });
   const ModalStub = Object.assign(
-    ({ open, title, children }: { open: boolean; title?: string; children?: unknown }) =>
-      open ? { type: "Modal", props: { title, children }, key: null } : null,
+    ({ open, title, children }: { open: boolean; title?: string; children?: unknown }) => {
+      const childList = Array.isArray(children) ? children : [children];
+      const leaked = childList.filter((item) => isVNode(item) && item.type !== ModalContent);
+      if (leaked.length > 0) {
+        throw new Error(`Modal "${title ?? ""}" must wrap children inside <Modal.Content>`);
+      }
+      return open ? { type: "Modal", props: { title, children }, key: null } : null;
+    },
     {
-      Content: ({ children }: { children?: unknown }) => ({ type: "ModalContent", props: { children }, key: null }),
+      Content: ModalContent,
     },
   );
 
@@ -923,9 +930,7 @@ test("Artifact Bench question strip enforces zero fake pre-selection, immediate 
   let tree = renderBench();
   const benchText = collectText(tree);
   assert.ok(benchText.includes("需要回复 1 个问题"));
-  assert.ok(benchText.includes("文件改动"));
-  assert.ok(benchText.includes("自动检查"));
-  assert.ok(benchText.includes("预览"));
+  assert.ok(!benchText.includes("0 次运行"), "Empty placeholder metrics should stay hidden while waiting for Stage 1 replies");
   assert.ok(benchText.includes("默认开启并在交付后自动清理临时目录 · 推荐"));
   assert.ok(benchText.includes("保持关闭以便人工保留分支现场"));
   assert.ok(benchText.includes("选推荐项"));
@@ -1029,6 +1034,15 @@ test("Vibe Kanban renders 3 zero-paragraph columns, opens split Artifact Bench, 
   (rootView.props.onLayout as (ev: { nativeEvent: { layout: { width: number } } }) => void)({
     nativeEvent: { layout: { width: 1200 } },
   });
+  tree = renderScreen();
+
+  const initialSplitText = collectText(tree);
+  assert.ok(!initialSplitText.includes("模型分配"), "Closed settings modal must never leak onto main screen");
+  assert.ok(!initialSplitText.includes("习惯与清理"), "Closed settings modal must never leak onto main screen");
+  assert.ok(initialSplitText.includes("工作台"));
+  assert.ok(initialSplitText.includes("看板"));
+
+  (findPressableByText(tree, "看板").props.onPress as () => void)();
   tree = renderScreen();
 
   const boardText = collectText(tree);
