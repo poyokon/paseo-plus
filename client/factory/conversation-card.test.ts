@@ -1,0 +1,238 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { registerLocalTs } from "../../test-support/local-ts.mjs";
+import { test } from "node:test";
+import { compileFunction } from "node:vm";
+import type { PluginHostProps } from "@getpaseo/plugin/client";
+import ts from "typescript";
+import type { FactoryCheckRun, FactoryRun, FactorySnapshot } from "../../shared/factory";
+import type { ConversationCardProps } from "./conversation-card";
+import type { FactoryConnectionState } from "./store";
+
+const loader = registerLocalTs();
+const sharedFactory = await import("../../shared/factory");
+const factoryModel = await import("./model");
+const conversationModel = await import("./conversation-model");
+const uiTokens = await import("../ui/tokens");
+loader.deregister();
+
+type ModLoader = (exports: Record<string, unknown>, req: (id: string) => unknown) => unknown;
+const compileTsx = (rel: string): ModLoader =>
+  compileFunction(
+    ts.transpileModule(readFileSync(new URL(rel, import.meta.url), "utf8"), {
+      fileName: rel,
+      compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX },
+    }).outputText,
+    ["exports", "require"],
+  ) as ModLoader;
+
+const loadPrimitives = compileTsx("../ui/primitives.tsx");
+const loadConversationCard = compileTsx("./conversation-card.tsx");
+const theme: PluginHostProps["theme"] = {
+  colors: {
+    surface0: "#0D0E11", surface1: "#14161B", surface2: "#1C1F28", border: "#23262E",
+    foreground: "#F3F4F6", foregroundMuted: "#9BA1AE", accent: "#5E6AD2", accentForeground: "#FFFFFF",
+    statusWarning: "#F59E0B", statusSuccess: "#10B981", statusDanger: "#EF4444",
+  },
+};
+
+type VNode = { type: unknown; props: Record<string, unknown>; key: string | null };
+type HookBucket = { states: unknown[]; memos: { deps?: readonly unknown[]; value: unknown }[]; refs: { current: unknown }[] };
+const FRAGMENT = Symbol("Fragment");
+const isVNode = (v: unknown): v is VNode => typeof v === "object" && v !== null && "type" in v && "props" in v;
+
+function createRenderer() {
+  const buckets = new Map<string, HookBucket>();
+  let path = "root", sIdx = 0, mIdx = 0, rIdx = 0, rootEl: VNode | null = null;
+  const bucket = (p: string) => buckets.get(p) ?? (buckets.set(p, { states: [], memos: [], refs: [] }), buckets.get(p)!);
+  const mkEl = (type: unknown, props: Record<string, unknown>, key?: string | number): VNode => ({
+    type, props: props ?? {}, key: key !== undefined ? String(key) : null,
+  });
+  const reactRuntime = { Fragment: FRAGMENT, jsx: mkEl, jsxs: mkEl };
+  const react = {
+    Fragment: FRAGMENT,
+    useState<T>(init: T | (() => T)): [T, (next: T | ((prev: T) => T)) => void] {
+      const b = bucket(path), i = sIdx++;
+      if (!(i in b.states)) b.states[i] = typeof init === "function" ? (init as () => T)() : init;
+      return [b.states[i] as T, (n) => { b.states[i] = typeof n === "function" ? (n as (p: T) => T)(b.states[i] as T) : n; }];
+    },
+    useMemo<T>(fn: () => T, deps?: readonly unknown[]): T {
+      const b = bucket(path), i = mIdx++, c = b.memos[i];
+      if (c?.deps && deps && c.deps.length === deps.length && c.deps.every((v, k) => Object.is(v, deps[k]))) return c.value as T;
+      const value = fn();
+      b.memos[i] = { deps, value };
+      return value;
+    },
+    useRef<T>(init: T): { current: T } {
+      const b = bucket(path), i = rIdx++;
+      if (!(i in b.refs)) b.refs[i] = { current: init };
+      return b.refs[i] as { current: T };
+    },
+  };
+
+  function expand(node: unknown, cur: string, used: Set<string>): unknown {
+    if (node == null || typeof node !== "object") return node;
+    if (Array.isArray(node)) return node.map((c, i) => expand(c, `${cur}[${i}]`, used));
+    if (!isVNode(node)) return node;
+    const next = `${cur}/${node.key !== null ? `k:${node.key}` : typeof node.type === "function" ? node.type.name || "fn" : String(node.type)}`;
+    if (node.type === FRAGMENT) return expand(node.props.children, next, used);
+    if (typeof node.type === "function") {
+      used.add(next);
+      const saved = [path, sIdx, mIdx, rIdx] as const;
+      path = next; sIdx = mIdx = rIdx = 0;
+      try { return expand((node.type as (p: Record<string, unknown>) => unknown)(node.props), `${next}>`, used); }
+      finally { [path, sIdx, mIdx, rIdx] = saved; }
+    }
+    const props = { ...node.props };
+    if ("children" in props) props.children = expand(props.children, `${next}.c`, used);
+    return { type: node.type, props, key: node.key };
+  }
+
+  function render(el: VNode): unknown {
+    rootEl = el;
+    const used = new Set<string>();
+    const tree = expand(el, "root", used);
+    for (const k of buckets.keys()) if (!used.has(k)) buckets.delete(k);
+    return tree;
+  }
+  return { react, reactRuntime, render, rerender: () => render(rootEl!) };
+}
+
+function collectText(node: unknown): string {
+  if (node == null || typeof node === "boolean") return "";
+  if (typeof node === "string" || typeof node === "number") return String(node);
+  if (Array.isArray(node)) return node.map(collectText).join(" ");
+  if (!isVNode(node)) return "";
+  return [node.props.label, node.props.message, collectText(node.props.children)]
+    .filter((v): v is string => typeof v === "string" && v.length > 0).join(" ");
+}
+
+function findPressables(node: unknown, match: string | RegExp, out: VNode[] = []): VNode[] {
+  if (Array.isArray(node)) { for (const c of node) findPressables(c, match, out); return out; }
+  if (!isVNode(node)) return out;
+  if (node.type === "Pressable") {
+    const label = `${collectText(node)} ${typeof node.props.accessibilityLabel === "string" ? node.props.accessibilityLabel : ""}`;
+    if (typeof match === "string" ? label.includes(match) : match.test(label)) out.push(node);
+  }
+  if ("children" in node.props) findPressables(node.props.children, match, out);
+  return out;
+}
+
+const makeCheck = (overrides: Partial<FactoryCheckRun> = {}): FactoryCheckRun => ({
+  id: "chk-1", command: "npm test", kind: "test", exitCode: 0, passed: 6, failed: 0, skipped: 0,
+  durationMs: 420, summary: "6 passed", logUrl: null, at: "2026-12-16T15:00:00.000Z", source: "local-host",
+  ...overrides,
+});
+
+const makeReviewRun = (overrides: Partial<FactoryRun> = {}): FactoryRun =>
+  sharedFactory.FactoryRunSchema.parse({
+    id: "run-1", revision: 3, projectId: "proj-1", projectName: "paseo-plus",
+    workspaceId: "ws-1", workspaceName: "factory/run-1", cwd: "/workspace/paseo-plus", branch: "factory/run-1",
+    title: "修复会话卡片验收", requirement: "仅保留安全验收入口", phase: "review", status: "ready",
+    originAgentId: "agent-main",
+    review: { verdict: "approved", summary: "复核通过", blockers: [], advisories: [], unverified: [], commitSha: "abc1234", at: "2026-12-16T15:00:00.000Z" },
+    checkRuns: [makeCheck()], createdAt: "2026-12-16T14:50:00.000Z", updatedAt: "2026-12-16T15:00:00.000Z",
+    ...overrides,
+  });
+
+function createHarness(opts: {
+  runs?: FactoryRun[]; hasSnapshot?: boolean; connectionState?: FactoryConnectionState; error?: string | null;
+}) {
+  const renderer = createRenderer();
+  const calls = { acceptRun: [] as unknown[], refresh: 0 };
+  const runs = opts.runs ?? [];
+  const snapshot: FactorySnapshot | null = opts.hasSnapshot === false ? null : {
+    runs, profiles: [], slotBindings: { planner: null, builder: null, reviewer: null }, settings: sharedFactory.DEFAULT_FACTORY_SETTINGS,
+  };
+  const feed = {
+    snapshot, runs, connectionState: opts.connectionState ?? "connected", error: opts.error ?? null, actionError: null,
+    busyRunIds: new Set<string>(), isRunBusy: () => false, openOverview: () => true, clearActionError: () => {},
+    refresh: async () => { calls.refresh += 1; },
+    acceptRun: async (input: unknown) => { calls.acceptRun.push(input); return makeReviewRun({ phase: "done", status: "done" }); },
+    controlRun: async () => makeReviewRun(), approvePlan: async () => makeReviewRun(),
+    revisePlan: async () => makeReviewRun(), requestChanges: async () => makeReviewRun(),
+  };
+  const host = (type: string) => (props: Record<string, unknown>) => ({ type, props, key: null });
+  const modules: Record<string, unknown> = {
+    react: renderer.react, "react/jsx-runtime": renderer.reactRuntime,
+    "react-native": { Platform: { OS: "macos" }, Pressable: host("Pressable"), Text: host("Text"), View: host("View") },
+    "@getpaseo/plugin/client": { openExternalUrl: async () => {} },
+    "@getpaseo/plugin/client/ui": { Icon: host("Icon"), TextInput: host("TextInput"), useToast: () => ({ show() {}, error() {} }) },
+    "../../shared/factory": sharedFactory, "../ui/tokens": uiTokens, "./tokens": uiTokens,
+    "./model": factoryModel, "./conversation-model": conversationModel, "./session-detail": { CompactProgressBar: () => null },
+    "./store": { useFactoryFeed: () => feed, useFactoryClock: () => Date.parse("2026-12-16T15:01:00.000Z") },
+  };
+  const req = (id: string) => { if (id in modules) return modules[id]; throw new Error(`Unexpected require: ${id}`); };
+  const primitives: Record<string, unknown> = {};
+  loadPrimitives(primitives, req);
+  modules["../ui/primitives"] = primitives;
+  const cardMod: Record<string, unknown> = {};
+  loadConversationCard(cardMod, req);
+  const ConversationCard = cardMod.ConversationCard as (props: ConversationCardProps) => unknown;
+  return {
+    calls,
+    renderCard: (agentId: string, runId = "run-1") =>
+      renderer.render({ type: ConversationCard, props: { agentId, runId, theme }, key: null }),
+    rerender: renderer.rerender,
+  };
+}
+
+test("跨主管不渲染：仅匹配 originAgentId 时渲染卡片", () => {
+  const h = createHarness({ runs: [makeReviewRun({ originAgentId: "agent-other" })] });
+  assert.equal(h.renderCard("agent-main", "run-1"), null);
+  assert.equal(h.renderCard("  ", "run-1"), null);
+  const matched = h.renderCard("agent-other", "run-1");
+  assert.notEqual(matched, null);
+  assert.match(collectText(matched), /修复会话卡片验收/);
+});
+
+test("断线只读：重连或报错时禁点操作并拦截提交，刷新仍可用", async () => {
+  const h = createHarness({ runs: [makeReviewRun()], connectionState: "reconnecting", error: "主机连接中断" });
+  const tree = h.renderCard("agent-main");
+  assert.match(collectText(tree), /只读模式.*主机连接中断/);
+  const acceptBtn = findPressables(tree, "验收（仅保留分支）")[0];
+  const reworkBtn = findPressables(tree, "反馈返工")[0];
+  const refreshBtn = findPressables(tree, "刷新")[0];
+  assert.ok(acceptBtn && reworkBtn && refreshBtn);
+  assert.equal(acceptBtn.props.disabled, true);
+  assert.equal(reworkBtn.props.disabled, true);
+  (acceptBtn.props.onPress as () => void)();
+  (refreshBtn.props.onPress as () => void)();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(h.calls.acceptRun.length, 0);
+  assert.equal(h.calls.refresh, 1);
+
+  const noSnap = createHarness({ hasSnapshot: false, connectionState: "error", error: "连接超时" }).renderCard("agent-main");
+  assert.match(collectText(noSnap), /只读.*连接超时/);
+  assert.equal(findPressables(noSnap, /验收/).length, 0);
+});
+
+test("验收未检查与检查失败时禁止点击验收", () => {
+  const unchecked = createHarness({ runs: [makeReviewRun({ checkRuns: [] })] }).renderCard("agent-main");
+  assert.equal(findPressables(unchecked, /验收/).length, 0);
+  assert.match(collectText(unchecked), /未跑自动检查.*当前暂不可直接验收/s);
+  assert.equal(findPressables(unchecked, "反馈返工")[0]?.props.disabled, false);
+
+  const failed = createHarness({
+    runs: [makeReviewRun({ checkRuns: [makeCheck({ exitCode: 1, passed: 5, failed: 1 })] })],
+  }).renderCard("agent-main");
+  assert.equal(findPressables(failed, /验收/).length, 0);
+  assert.match(collectText(failed), /有阻塞待处理/);
+  assert.match(collectText(failed), /1 ✗/);
+  assert.match(collectText(failed), /当前暂不可直接验收/);
+});
+
+test("检查与复核通过后仅提供 keep-branch 安全验收且不清理工作树", async () => {
+  const h = createHarness({ runs: [makeReviewRun()] });
+  const tree = h.renderCard("agent-main");
+  assert.match(collectText(tree), /保留分支与工作树（不合并、不推送/);
+  assert.equal(findPressables(tree, /合并|推送|清理/).length, 0);
+  const acceptBtn = findPressables(tree, "验收（仅保留分支）")[0];
+  assert.ok(acceptBtn && acceptBtn.props.disabled === false);
+  (acceptBtn.props.onPress as () => void)();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(h.calls.acceptRun, [
+    { runId: "run-1", expectedRevision: 3, mode: "keep-branch", cleanupWorktree: false },
+  ]);
+  assert.match(collectText(h.rerender()), /已结束任务 · 已保留分支与工作树/);
+});

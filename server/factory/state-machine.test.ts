@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
-import { registerHooks } from "node:module";
+import { registerLocalTs } from "../../test-support/local-ts.mjs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -16,20 +16,7 @@ import type {
 } from "../../shared/factory";
 import type { CreateRunInput } from "./state-machine";
 
-const sourceDir = new URL("../../", import.meta.url).href;
-const loader = registerHooks({
-  resolve(specifier, context, next) {
-    if (
-      context.parentURL?.startsWith(sourceDir) &&
-      !context.parentURL.includes("/node_modules/") &&
-      specifier.startsWith(".") &&
-      !specifier.endsWith(".ts")
-    ) {
-      return next(specifier + ".ts", context);
-    }
-    return next(specifier, context);
-  },
-});
+const loader = registerLocalTs();
 
 const { FACTORY_MAX_REWORK, FactoryRunSchema } = await import("../../shared/factory");
 const {
@@ -38,12 +25,15 @@ const {
   attachRepoWorktrees,
   attachWorktree,
   bindSlotAgent,
+  changeConversationRequirement,
   completeDelivery,
   createRun,
   discardRun,
   failRun,
+  isServiceInterruptedRun,
   markInterrupted,
   pauseRun,
+  reconcileInterruptedPr,
   recordBuild,
   recordCheckRun,
   recordDiffStats,
@@ -51,7 +41,9 @@ const {
   recordPrOpened,
   recordPreview,
   recordProgress,
+  recordReconcileHold,
   recordReview,
+  recordStagingDeployment,
   requestChangesFromReview,
   resumeRun,
   retryRun,
@@ -206,6 +198,10 @@ test("createRun initializes invariants, derives title, and rejects blank require
   assert.equal(run.maxRework, FACTORY_MAX_REWORK);
   assert.equal(run.title, "Support dark mode");
   assert.equal(run.requirement, "Support dark mode  \nSecond line");
+  assert.equal(run.requirementRevision, 1);
+  assert.equal(run.originAgentId, null);
+  assert.equal(run.originWorkspaceId, null);
+  assert.equal(run.stopAt, null);
   assert.equal(run.completedAt, null);
   assert.equal(run.events.length, 1);
   assert.equal(run.events[0]?.kind, "run_created");
@@ -473,6 +469,11 @@ test("requestChangesFromReview resets reworkRound to 0 and preserves feedback an
   assert.equal(reopened.status, "running");
   assert.equal(reopened.activeSlot, "builder");
   assert.equal(reopened.reworkRound, 0, "reworkRound must reset to 0 on user-requested changes");
+  assert.equal(
+    reopened.requirementRevision,
+    readyAtCap.requirementRevision + 1,
+    "requestChangesFromReview must increment requirementRevision exactly once even with feedback and advisories",
+  );
   assert.equal(reopened.events.at(-1)?.kind, "changes_requested");
   assert.match(reopened.events.at(-1)?.detail ?? "", /Please also fix bug 3/);
   assert.match(reopened.events.at(-1)?.detail ?? "", /P2: improve naming/);
@@ -482,11 +483,16 @@ test("requestChangesFromReview resets reworkRound to 0 and preserves feedback an
     advisoryOnlySource,
     advisoryOnlySource.revision,
     "",
-    ["P2: simplify helper"],
+    ["P2: simplify helper", "P2: tighten types"],
     T6,
   );
   assert.equal(advisoryOnly.phase, "build");
   assert.equal(advisoryOnly.reworkRound, 0);
+  assert.equal(
+    advisoryOnly.requirementRevision,
+    advisoryOnlySource.requirementRevision + 1,
+    "advisory-only requestChangesFromReview must increment requirementRevision exactly once",
+  );
   assert.match(advisoryOnly.events.at(-1)?.detail ?? "", /P2: simplify helper/);
 });
 
@@ -506,6 +512,8 @@ test("stale and future expectedRevision are rejected across every revision-check
     ["resumeRun stale", () => resumeRun(paused, paused.revision - 1, "go", T4)],
     ["retryRun stale", () => retryRun(failed, failed.revision - 1, "again", T4)],
     ["requestChanges stale", () => requestChangesFromReview(ready, ready.revision - 1, "tweak", [], T6)],
+    ["changeConversationRequirement stale", () => changeConversationRequirement(ready, ready.revision - 1, "update", T6)],
+    ["changeConversationRequirement future", () => changeConversationRequirement(ready, ready.revision + 1, "update", T6)],
     ["completeDelivery stale", () => completeDelivery(ready, ready.revision - 1, makeDelivery(), T6)],
     ["discardRun stale", () => discardRun(ready, ready.revision - 1, "drop", T6)],
   ];
@@ -581,6 +589,7 @@ test("lifecycle controls: pauseRun, markInterrupted, resumeRun, failRun, retryRu
     assert.throws(() => recordBuild(terminal, makeBuild(), T6), /终态/);
     assert.throws(() => recordReview(terminal, makeReview(), T6), /终态/);
     assert.throws(() => requestChangesFromReview(terminal, terminal.revision, "fix", [], T6), /终态/);
+    assert.throws(() => changeConversationRequirement(terminal, terminal.revision, "change", T6), /终态/);
     assert.throws(() => completeDelivery(terminal, terminal.revision, makeDelivery(), T6), /终态/);
     assert.throws(() => discardRun(terminal, terminal.revision, "drop", T6), /终态/);
     assert.throws(() => pauseRun(terminal, terminal.revision, "pause", T6), /终态/);
@@ -1172,4 +1181,659 @@ test("multi-repo state transitions: createRun, attachRepoWorktrees, recordDiffSt
     assert.equal(repo.workspaceArchived, true);
     assert.equal(repo.previewReleased, true);
   }
+});
+
+test("createRun initializes optional originAgentId, originWorkspaceId, stopAt, and requirementRevision=1", () => {
+  const withOrigin = assertValid(
+    makeRun({
+      originAgentId: "  agent-sup-1  ",
+      originWorkspaceId: "  ws-sup-1  ",
+      stopAt: "preview",
+      approvedPlan: makePlan({ questions: [] }),
+    }),
+    0,
+  );
+  assert.equal(withOrigin.originAgentId, "agent-sup-1");
+  assert.equal(withOrigin.originWorkspaceId, "ws-sup-1");
+  assert.equal(withOrigin.stopAt, "preview");
+  assert.equal(withOrigin.requirementRevision, 1);
+  assert.equal(withOrigin.phase, "build");
+  assert.equal(withOrigin.activeSlot, "builder");
+
+  const blankOrigin = assertValid(
+    makeRun({
+      originAgentId: "   ",
+      originWorkspaceId: "",
+      stopAt: null,
+    }),
+    0,
+  );
+  assert.equal(blankOrigin.originAgentId, null);
+  assert.equal(blankOrigin.originWorkspaceId, null);
+  assert.equal(blankOrigin.stopAt, null);
+  assert.equal(blankOrigin.requirementRevision, 1);
+
+  const bound = assertValid(bindSlotAgent(withOrigin, "builder", "agent-builder-1", T1), 1);
+  assert.equal(bound.originAgentId, "agent-sup-1", "originAgentId must remain untouched across slot binds");
+  assert.equal(bound.originWorkspaceId, "ws-sup-1", "originWorkspaceId must remain untouched across slot binds");
+  assert.equal(bound.stopAt, "preview");
+});
+
+test("changeConversationRequirement transitions from build (builder/reviewer/interrupted/failed) and review to builder, invalidates stale evidence, and increments requirementRevision", () => {
+  const makeMultiRepoTarget = (
+    projectId: string,
+    alias: string,
+    role: "backend" | "frontend",
+    order: number,
+  ): FactoryRepoTarget => ({
+    projectId,
+    projectName: alias,
+    alias,
+    role,
+    order,
+    workspaceId: `ws-${alias}`,
+    workspaceName: `${alias}-wt`,
+    cwd: `/tmp/wt/${alias}`,
+    isGitRepo: true,
+    worktreeIsolated: true,
+    branch: "factory/multi",
+    baseSha: "a".repeat(40),
+    baseBranch: "main",
+    envTemplates: {},
+    diffStats: null,
+    preview: null,
+    stagingDeployment: null,
+    prUrl: null,
+    prNumber: null,
+    prPlatform: null,
+    merged: false,
+    remoteBranchDeleted: false,
+    worktreeCleaned: false,
+    workspaceArchived: false,
+    previewReleased: false,
+  });
+
+  // 1. In build/builder with existing checkRuns, preview, reworkRound > 0, and bound agent
+  const created = makeRun({
+    originAgentId: "agent-sup-1",
+    originWorkspaceId: "ws-sup-1",
+    stopAt: "pr",
+    approvedPlan: makePlan({ questions: [] }),
+    repos: [
+      makeMultiRepoTarget("proj-be", "backend", "backend", 0),
+      makeMultiRepoTarget("proj-fe", "frontend", "frontend", 1),
+    ],
+  });
+  const boundBuilder = bindSlotAgent(created, "builder", "agent-builder-1", T1);
+  const checked = recordCheckRun(boundBuilder, makeCheck(), undefined, T2);
+  const bePreview = makePreview({ url: "http://be.preview.local", source: "remote-docker" });
+  const fePreview = makePreview({ url: "http://fe.preview.local", source: "remote-docker" });
+  const withPreviews = recordPreview(checked, bePreview, T2, {
+    "proj-be": bePreview,
+    "proj-fe": fePreview,
+  });
+  const built = recordBuild(withPreviews, makeBuild(), T3);
+  const reworked = recordReview(
+    built,
+    makeReview({ verdict: "rework", blockers: ["P1: old blocker"] }),
+    T3,
+  );
+  assert.equal(reworked.phase, "build");
+  assert.equal(reworked.activeSlot, "builder");
+  assert.equal(reworked.reworkRound, 1);
+  assert.equal(reworked.checkRuns.length, 1);
+  assert.ok(reworked.preview);
+  assert.ok(reworked.review);
+  assert.ok(reworked.build);
+
+  const reworkedSnap = structuredClone(reworked);
+  const changedInBuild = assertValid(
+    changeConversationRequirement(reworked, reworked.revision, "  新增 JSON 导出格式支持  ", T4),
+    reworked.revision + 1,
+  );
+  assert.deepEqual(reworked, reworkedSnap, "changeConversationRequirement must not mutate input run");
+  assert.equal(changedInBuild.phase, "build");
+  assert.equal(changedInBuild.status, "running");
+  assert.equal(changedInBuild.activeSlot, "builder");
+  assert.equal(changedInBuild.activeAgentId, null);
+  assert.equal(changedInBuild.reworkRound, 0);
+  assert.equal(changedInBuild.lastError, null);
+  assert.equal(changedInBuild.requirementRevision, 2);
+  assert.deepEqual(changedInBuild.confirmedConstraints, ["新增 JSON 导出格式支持"]);
+  assert.equal(changedInBuild.build, null);
+  assert.deepEqual(changedInBuild.checkRuns, []);
+  assert.equal(changedInBuild.preview, null);
+  assert.equal(changedInBuild.review, null);
+  assert.equal(changedInBuild.repos[0]?.preview, null);
+  assert.equal(changedInBuild.repos[1]?.preview, null);
+  assert.equal(changedInBuild.originAgentId, "agent-sup-1");
+  assert.equal(changedInBuild.originWorkspaceId, "ws-sup-1");
+  assert.equal(changedInBuild.stopAt, "pr");
+  assert.equal(changedInBuild.events.at(-1)?.kind, "requirement_changed");
+  assert.equal(changedInBuild.events.at(-1)?.slot, "user");
+  assert.match(changedInBuild.events.at(-1)?.detail ?? "", /v2/);
+  assert.match(changedInBuild.events.at(-1)?.detail ?? "", /新增 JSON 导出格式支持/);
+
+  // 2. From build/reviewer (in review slot)
+  const rebuilt = recordBuild(
+    recordPreview(recordCheckRun(changedInBuild, makeCheck({ id: "chk-2" }), undefined, T4), fePreview, T4),
+    makeBuild({ summary: "Added JSON export" }),
+    T4,
+  );
+  const boundReviewer = bindSlotAgent(rebuilt, "reviewer", "agent-reviewer-2", T4);
+  assert.equal(boundReviewer.activeSlot, "reviewer");
+  const changedInReviewer = assertValid(
+    changeConversationRequirement(boundReviewer, boundReviewer.revision, "导出字段需按创建时间倒序", T5),
+    boundReviewer.revision + 1,
+  );
+  assert.equal(changedInReviewer.phase, "build");
+  assert.equal(changedInReviewer.status, "running");
+  assert.equal(changedInReviewer.activeSlot, "builder");
+  assert.equal(changedInReviewer.activeAgentId, null);
+  assert.equal(changedInReviewer.requirementRevision, 3);
+  assert.deepEqual(changedInReviewer.confirmedConstraints, [
+    "新增 JSON 导出格式支持",
+    "导出字段需按创建时间倒序",
+  ]);
+  assert.equal(changedInReviewer.build, null);
+  assert.deepEqual(changedInReviewer.checkRuns, []);
+  assert.equal(changedInReviewer.preview, null);
+  assert.equal(changedInReviewer.review, null);
+
+  // 3. From build/interrupted and build/failed
+  const pausedBuild = pauseRun(changedInReviewer, changedInReviewer.revision, "pause", T5);
+  const changedFromPaused = assertValid(
+    changeConversationRequirement(pausedBuild, pausedBuild.revision, "补充空数据提示", T5),
+    pausedBuild.revision + 1,
+  );
+  assert.equal(changedFromPaused.phase, "build");
+  assert.equal(changedFromPaused.status, "running");
+  assert.equal(changedFromPaused.requirementRevision, 4);
+
+  const failedBuild = failRun(changedFromPaused, "build failed", T5);
+  const changedFromFailed = assertValid(
+    changeConversationRequirement(failedBuild, failedBuild.revision, "改用流式写入", T5),
+    failedBuild.revision + 1,
+  );
+  assert.equal(changedFromFailed.phase, "build");
+  assert.equal(changedFromFailed.status, "running");
+  assert.equal(changedFromFailed.lastError, null);
+  assert.equal(changedFromFailed.requirementRevision, 5);
+
+  // 4. From review/ready with open PR (not merged) -> keeps PR metadata, invalidates evidence
+  const readyRun = recordReview(
+    recordBuild(
+      recordPreview(
+        recordCheckRun(changedFromFailed, makeCheck({ id: "chk-5" }), undefined, T5),
+        fePreview,
+        T5,
+        { "proj-be": bePreview, "proj-fe": fePreview },
+      ),
+      makeBuild({ summary: "Streaming export ready" }),
+      T5,
+    ),
+    makeReview(),
+    T5,
+  );
+  const withOpenPr = recordPrOpened(
+    readyRun,
+    {
+      repoId: "proj-be",
+      prUrl: "https://github.com/org/backend/pull/42",
+      prNumber: 42,
+      prPlatform: "github",
+    },
+    T5,
+  );
+  assert.equal(withOpenPr.phase, "review");
+  assert.equal(withOpenPr.status, "ready");
+  assert.equal(withOpenPr.prNumber, 42);
+
+  const changedInReview = assertValid(
+    changeConversationRequirement(withOpenPr, withOpenPr.revision, "表头改为中文列名", T6),
+    withOpenPr.revision + 1,
+  );
+  assert.equal(changedInReview.phase, "build");
+  assert.equal(changedInReview.status, "running");
+  assert.equal(changedInReview.activeSlot, "builder");
+  assert.equal(changedInReview.requirementRevision, 6);
+  assert.equal(changedInReview.build, null);
+  assert.deepEqual(changedInReview.checkRuns, []);
+  assert.equal(changedInReview.preview, null);
+  assert.equal(changedInReview.repos[0]?.preview, null);
+  assert.equal(changedInReview.repos[1]?.preview, null);
+  assert.equal(changedInReview.review, null);
+  assert.equal(changedInReview.prUrl, "https://github.com/org/backend/pull/42", "open PR reference must be kept");
+  assert.equal(changedInReview.prNumber, 42);
+
+  // After invalidating checkRuns, reviewing without new checks must record NO_CHECK_RUNS_UNVERIFIED_NOTE
+  const rebuiltNoChecks = recordBuild(changedInReview, makeBuild({ summary: "Chinese headers" }), T6);
+  const reviewedNoChecks = recordReview(rebuiltNoChecks, makeReview({ unverified: [] }), T6);
+  assert.deepEqual(reviewedNoChecks.review?.unverified, [NO_CHECK_RUNS_UNVERIFIED_NOTE]);
+
+  // Also works from review/failed
+  const failedReview = failRun(reviewedNoChecks, "preview unreachable", T6);
+  const changedFromFailedReview = assertValid(
+    changeConversationRequirement(failedReview, failedReview.revision, "修复预览端口配置", T6),
+    failedReview.revision + 1,
+  );
+  assert.equal(changedFromFailedReview.phase, "build");
+  assert.equal(changedFromFailedReview.status, "running");
+  assert.equal(changedFromFailedReview.lastError, null);
+  assert.equal(changedFromFailedReview.requirementRevision, 7);
+});
+
+test("changeConversationRequirement rejects prepare phase, blank feedback, terminal phases, and merged runs", () => {
+  // Prepare phase (plan not yet confirmed)
+  const prepareRunning = makeRun();
+  assert.throws(
+    () => changeConversationRequirement(prepareRunning, prepareRunning.revision, "改需求", T1),
+    /无法发起需求变更/,
+  );
+
+  const prepareNeedsInput = recordPlan(prepareRunning, makePlan(), T1);
+  assert.equal(prepareNeedsInput.phase, "prepare");
+  assert.equal(prepareNeedsInput.status, "needs_input");
+  assert.throws(
+    () => changeConversationRequirement(prepareNeedsInput, prepareNeedsInput.revision, "改需求", T2),
+    /无法发起需求变更/,
+  );
+
+  const prepareFailed = failRun(prepareRunning, "planner error", T1);
+  assert.throws(
+    () => changeConversationRequirement(prepareFailed, prepareFailed.revision, "改需求", T2),
+    /无法发起需求变更/,
+  );
+
+  // Blank feedback rejected in valid build/review states
+  const ready = toStage3Ready();
+  assert.throws(
+    () => changeConversationRequirement(ready, ready.revision, "   \n\t  ", T6),
+    /请提供需求变更说明/,
+  );
+
+  // Merged runs rejected even before terminal phase
+  const mergedViaDelivery: FactoryRun = {
+    ...ready,
+    delivery: makeDelivery({ merged: true }),
+  };
+  assert.throws(
+    () => changeConversationRequirement(mergedViaDelivery, mergedViaDelivery.revision, "合并后追加需求", T6),
+    /已合并/,
+  );
+
+  const mergedViaDeliveryRepo: FactoryRun = {
+    ...ready,
+    delivery: makeDelivery({
+      merged: false,
+      repos: [
+        {
+          projectId: "proj-1",
+          projectName: "DemoRepo",
+          alias: "demorepo",
+          branch: "factory/demo-1234",
+          targetBranch: "main",
+          prUrl: "https://github.com/org/repo/pull/1",
+          commitSha: "b".repeat(40),
+          merged: true,
+          worktreeCleaned: false,
+          summary: "merged",
+        },
+      ],
+    }),
+  };
+  assert.throws(
+    () => changeConversationRequirement(mergedViaDeliveryRepo, mergedViaDeliveryRepo.revision, "部分合并后追加需求", T6),
+    /已合并/,
+  );
+
+  const mergedViaRepoTarget: FactoryRun = {
+    ...ready,
+    repos: [
+      {
+        projectId: "proj-1",
+        projectName: "DemoRepo",
+        alias: "demorepo",
+        role: "service",
+        order: 0,
+        workspaceId: "ws-1",
+        workspaceName: "DemoRepo",
+        cwd: "/tmp/demo",
+        isGitRepo: true,
+        worktreeIsolated: true,
+        branch: "factory/demo-1234",
+        baseSha: "a".repeat(40),
+        baseBranch: "main",
+        envTemplates: {},
+        diffStats: null,
+        preview: null,
+        stagingDeployment: null,
+        prUrl: null,
+        prNumber: null,
+        prPlatform: null,
+        merged: true,
+        remoteBranchDeleted: false,
+        worktreeCleaned: false,
+        workspaceArchived: false,
+        previewReleased: false,
+      },
+    ],
+  };
+  assert.throws(
+    () => changeConversationRequirement(mergedViaRepoTarget, mergedViaRepoTarget.revision, "子仓已合并后追加需求", T6),
+    /已合并/,
+  );
+  assert.throws(
+    () => requestChangesFromReview(mergedViaRepoTarget, mergedViaRepoTarget.revision, "子仓已合并后退回修改", [], T6),
+    /已合并/,
+  );
+});
+
+test("requestChangesFromReview invalidates stale build, checkRuns, preview (including repos), and review evidence", () => {
+  const created = makeRun({
+    approvedPlan: makePlan({ questions: [] }),
+    repos: [
+      {
+        projectId: "proj-be",
+        projectName: "backend",
+        alias: "backend",
+        role: "backend",
+        order: 0,
+        workspaceId: "ws-be",
+        workspaceName: "backend",
+        cwd: "/tmp/be",
+        isGitRepo: true,
+        worktreeIsolated: true,
+        branch: "factory/demo",
+        baseSha: "a".repeat(40),
+        baseBranch: "main",
+        envTemplates: {},
+        diffStats: null,
+        preview: null,
+        stagingDeployment: null,
+        prUrl: null,
+        prNumber: null,
+        prPlatform: null,
+        merged: false,
+        remoteBranchDeleted: false,
+        worktreeCleaned: false,
+        workspaceArchived: false,
+        previewReleased: false,
+      },
+    ],
+  });
+  const checked = recordCheckRun(created, makeCheck(), undefined, T2);
+  const preview = makePreview({ url: "http://be.preview.local", source: "remote-docker" });
+  const withPreview = recordPreview(checked, preview, T2, { "proj-be": preview });
+  const withDiff = recordDiffStats(
+    withPreview,
+    {
+      fileCount: 1,
+      insertions: 20,
+      deletions: 2,
+      files: [{ path: "src/export.ts", status: "M", insertions: 20, deletions: 2 }],
+    },
+    T2,
+    {
+      "proj-be": {
+        fileCount: 1,
+        insertions: 20,
+        deletions: 2,
+        files: [{ path: "src/export.ts", status: "M", insertions: 20, deletions: 2 }],
+      },
+    },
+  );
+  const built = recordBuild(withDiff, makeBuild(), T3);
+  const reviewed = recordReview(built, makeReview({ advisories: ["P2: add boundary test"] }), T4);
+  const staging = makePreview({ url: "http://be.staging.local", source: "remote-docker", note: "Staging live" });
+  const withStaging = recordStagingDeployment(reviewed, staging, "env-stage", "staging-vm", T4, {
+    "proj-be": staging,
+  });
+  const withPr = recordPrOpened(
+    withStaging,
+    { repoId: "proj-be", prUrl: "https://github.com/org/backend/pull/9", prNumber: 9, prPlatform: "github" },
+    T4,
+  );
+
+  assert.equal(withPr.checkRuns.length, 1);
+  assert.ok(withPr.preview);
+  assert.ok(withPr.repos[0]?.preview);
+  assert.ok(withPr.diffStats);
+  assert.ok(withPr.repos[0]?.diffStats);
+  assert.equal(withPr.stagingDeployment?.url, staging.url);
+  assert.equal(withPr.repos[0]?.stagingDeployment?.url, staging.url);
+  assert.ok(withPr.build);
+  assert.ok(withPr.review);
+
+  const reopened = assertValid(
+    requestChangesFromReview(withPr, withPr.revision, "修正导出列顺序", ["P2: add boundary test"], T5),
+    withPr.revision + 1,
+  );
+  assert.equal(reopened.phase, "build");
+  assert.equal(reopened.status, "running");
+  assert.equal(reopened.activeSlot, "builder");
+  assert.equal(reopened.reworkRound, 0);
+  assert.equal(reopened.requirementRevision, 2);
+  assert.equal(reopened.build, null);
+  assert.equal(reopened.diffStats, null);
+  assert.equal(reopened.repos[0]?.diffStats, null);
+  assert.deepEqual(reopened.checkRuns, []);
+  assert.equal(reopened.preview, null);
+  assert.equal(reopened.repos[0]?.preview, null);
+  assert.equal(reopened.review, null);
+  assert.equal(reopened.stagingDeployment?.url, staging.url, "stagingDeployment must be preserved");
+  assert.equal(reopened.repos[0]?.stagingDeployment?.url, staging.url, "repo stagingDeployment must be preserved");
+  assert.equal(reopened.prNumber, 9, "open PR reference must remain after requestChangesFromReview");
+
+  // Re-record diffStats, then verify changeConversationRequirement also clears run & repo diffStats while preserving stagingDeployment
+  const withNewDiff = recordDiffStats(
+    reopened,
+    {
+      fileCount: 2,
+      insertions: 10,
+      deletions: 1,
+      files: [{ path: "src/order.ts", status: "M", insertions: 10, deletions: 1 }],
+    },
+    T5,
+    {
+      "proj-be": {
+        fileCount: 2,
+        insertions: 10,
+        deletions: 1,
+        files: [{ path: "src/order.ts", status: "M", insertions: 10, deletions: 1 }],
+      },
+    },
+  );
+  assert.ok(withNewDiff.diffStats);
+  assert.ok(withNewDiff.repos[0]?.diffStats);
+
+  // Subsequent changeConversationRequirement continues monotonically (+1 per change)
+  const changedAgain = assertValid(
+    changeConversationRequirement(withNewDiff, withNewDiff.revision, "导出文件名附带日期", T5),
+    withNewDiff.revision + 1,
+  );
+  assert.equal(changedAgain.requirementRevision, 3);
+  assert.equal(changedAgain.diffStats, null);
+  assert.equal(changedAgain.repos[0]?.diffStats, null);
+  assert.equal(changedAgain.stagingDeployment?.url, staging.url, "stagingDeployment must remain after requirement change");
+  assert.equal(changedAgain.repos[0]?.stagingDeployment?.url, staging.url);
+
+  // Re-submitting without new check runs must trigger Vacuously True unverified warning
+  const rebuiltNoChecks = recordBuild(changedAgain, makeBuild({ summary: "Fixed column order" }), T6);
+  const reviewedNoChecks = recordReview(rebuiltNoChecks, makeReview({ unverified: [] }), T6);
+  assert.deepEqual(reviewedNoChecks.review?.unverified, [NO_CHECK_RUNS_UNVERIFIED_NOTE]);
+  assert.equal(reviewedNoChecks.requirementRevision, 3);
+});
+
+test("recordReview adds NO_CHECK_RUNS_UNVERIFIED_NOTE only for git-code and preserves reviewer unverified/blockers for both git-code and ops-local", () => {
+  // 1. git-code without checks: auto-adds NO_CHECK_RUNS_UNVERIFIED_NOTE and keeps reviewer unverified/blockers
+  const gitBuilt = recordBuild(
+    makeRun({
+      executionKind: "git-code",
+      approvedPlan: makePlan({ executionKind: "git-code", questions: [] }),
+      maxRework: 0,
+    }),
+    makeBuild(),
+    T1,
+  );
+  assert.equal(gitBuilt.executionKind, "git-code");
+  assert.equal(gitBuilt.checkRuns.length, 0);
+
+  const gitReviewed = assertValid(
+    recordReview(
+      gitBuilt,
+      makeReview({
+        verdict: "rework",
+        blockers: ["P1: missing edge case"],
+        unverified: ["未在真实浏览器复测"],
+      }),
+      T2,
+    ),
+    gitBuilt.revision + 1,
+  );
+  assert.equal(gitReviewed.phase, "review");
+  assert.equal(gitReviewed.status, "ready");
+  assert.deepEqual(gitReviewed.review?.blockers, ["P1: missing edge case"]);
+  assert.deepEqual(gitReviewed.review?.unverified, [
+    "未在真实浏览器复测",
+    NO_CHECK_RUNS_UNVERIFIED_NOTE,
+  ]);
+
+  // 2. ops-local without checks: never auto-adds NO_CHECK_RUNS_UNVERIFIED_NOTE
+  const opsBuiltClean = recordBuild(
+    makeRun({
+      executionKind: "ops-local",
+      worktreeIsolated: false,
+      branch: null,
+      baseSha: null,
+      approvedPlan: makePlan({ executionKind: "ops-local", commands: [], questions: [] }),
+    }),
+    makeBuild({ summary: "完成只读巡检报告", changedFiles: [], commitSha: null }),
+    T1,
+  );
+  assert.equal(opsBuiltClean.executionKind, "ops-local");
+  assert.equal(opsBuiltClean.checkRuns.length, 0);
+
+  const opsApproved = assertValid(
+    recordReview(
+      opsBuiltClean,
+      makeReview({ verdict: "approved", blockers: [], unverified: [], commitSha: null }),
+      T2,
+    ),
+    opsBuiltClean.revision + 1,
+  );
+  assert.equal(opsApproved.phase, "review");
+  assert.equal(opsApproved.status, "ready");
+  assert.deepEqual(opsApproved.review?.unverified, []);
+  assert.deepEqual(opsApproved.review?.blockers, []);
+
+  // 3. ops-local with explicit reviewer unverified & blockers: preserves both without adding NO_CHECK_RUNS_UNVERIFIED_NOTE
+  const opsBuiltBlocked = recordBuild(
+    makeRun({
+      executionKind: "ops-local",
+      worktreeIsolated: false,
+      branch: null,
+      baseSha: null,
+      maxRework: 0,
+      approvedPlan: makePlan({ executionKind: "ops-local", commands: [], questions: [] }),
+    }),
+    makeBuild({ summary: "完成部分排查", changedFiles: [], commitSha: null }),
+    T1,
+  );
+  const opsReviewedWithFindings = assertValid(
+    recordReview(
+      opsBuiltBlocked,
+      makeReview({
+        verdict: "rework",
+        blockers: ["P0: 缺少关键错误日志片段"],
+        unverified: ["备机节点未在线，无法核验"],
+        commitSha: null,
+      }),
+      T2,
+    ),
+    opsBuiltBlocked.revision + 1,
+  );
+  assert.equal(opsReviewedWithFindings.phase, "review");
+  assert.equal(opsReviewedWithFindings.status, "ready");
+  assert.deepEqual(opsReviewedWithFindings.review?.blockers, ["P0: 缺少关键错误日志片段"]);
+  assert.deepEqual(opsReviewedWithFindings.review?.unverified, ["备机节点未在线，无法核验"]);
+});
+
+test("reconcileInterruptedPr and recordReconcileHold preserve safety, disable legacy autopilot merge, avoid fabricating review, and are idempotent", () => {
+  const base = createRun(
+    {
+      id: "run-reconcile-1",
+      projectId: "proj-1",
+      projectName: "Demo",
+      workspaceId: "ws-wt-1",
+      workspaceName: "Demo-wt",
+      cwd: "/tmp/demo-wt",
+      branch: "factory/fix-58",
+      baseSha: "6768ad0b8850ba2e700304d748b4602adfd54d0f",
+      worktreeIsolated: true,
+      autopilot: true,
+      autoMergePr: true,
+      stopAt: "merge",
+      requirement: "Recover PR #58 safely",
+    },
+    T0,
+  );
+  const planned = recordPlan(base, makePlan({ questions: [] }), T1);
+  const building = approvePlan(planned, planned.revision, undefined, T2);
+
+  // User pause is NOT service-interrupted
+  const userPaused = pauseRun(building, building.revision, "manual pause", T3);
+  assert.equal(isServiceInterruptedRun(userPaused), false);
+
+  // Service interruption IS eligible
+  const interrupted = markInterrupted(building, "服务重启导致任务中断", T3);
+  assert.equal(isServiceInterruptedRun(interrupted), true);
+
+  // Hold is idempotent on identical consecutive calls
+  const held1 = assertValid(
+    recordReconcileHold(interrupted, "dirty_worktree", "工作树存在未提交改动", T4),
+    interrupted.revision + 1,
+  );
+  assert.equal(held1.phase, "build");
+  assert.equal(held1.status, "interrupted");
+  assert.equal(isServiceInterruptedRun(held1), true);
+  assert.equal(held1.events.at(-1)?.kind, "reconcile_held");
+  const held2 = recordReconcileHold(held1, "dirty_worktree", "工作树存在未提交改动", T5);
+  assert.equal(held2, held1, "identical consecutive hold must be idempotent");
+
+  // Reconcile matched OPEN PR safely without fabricating review or delivery
+  const evidence = {
+    platform: "github" as const,
+    prNumber: 58,
+    prUrl: "https://github.com/poyokon/paseo-plus/pull/58",
+    branch: "factory/fix-58",
+    targetBranch: "main",
+    baseSha: "6768ad0b8850ba2e700304d748b4602adfd54d0f",
+    headSha: "742e113000000000000000000000000000000001",
+    commitCount: 1,
+    changedFiles: ["server/factory/runner.ts"],
+    mergeStateStatus: "BEHIND",
+    ciState: "passed" as const,
+    ciSummary: "CI 全部通过（2 项）",
+    reviewDecision: null,
+    gaps: ["缺失 builder 结构化 submitBuild 回执", "缺失独立 reviewer 复核结论（未虚构通过）", "PR 暂无正式评审批准"],
+  };
+  const reconciled = assertValid(reconcileInterruptedPr(interrupted, evidence, T4), interrupted.revision + 1);
+  assert.equal(reconciled.phase, "review");
+  assert.equal(reconciled.status, "ready");
+  assert.equal(reconciled.activeSlot, null);
+  assert.equal(reconciled.review, null, "must NEVER fabricate independent review");
+  assert.equal(reconciled.delivery, null, "must NEVER fabricate delivery or merged state");
+  assert.equal(reconciled.autopilot, false, "must disable autopilot on reconciled run");
+  assert.equal(reconciled.autoMergePr, false, "must disable autoMergePr on reconciled run");
+  assert.equal(reconciled.stopAt, "pr", "must downgrade stopAt=merge to pr");
+  assert.equal(reconciled.prNumber, 58);
+  assert.equal(reconciled.prUrl, evidence.prUrl);
+  assert.equal(reconciled.build?.commitSha, evidence.headSha);
+  assert.ok(reconciled.events.some((e) => e.kind === "pr_reconciled" && e.detail.includes("BEHIND")));
+  assert.equal(reconciled.events.at(-1)?.kind, "pr_ready");
+
+  // Repeated reconcile of same PR & commit is idempotent
+  const reconciledAgain = reconcileInterruptedPr(reconciled, evidence, T5);
+  assert.equal(reconciledAgain, reconciled, "repeated reconcileInterruptedPr must be idempotent");
 });

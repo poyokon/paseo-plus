@@ -22,6 +22,7 @@ import {
   type FactoryRepoTarget,
   type FactoryReviewReport,
   type FactorySlot,
+  type FactoryStopAt,
 } from "../../shared/factory";
 
 const MAX_EVENTS = 200;
@@ -44,12 +45,15 @@ export type CreateRunInput = {
   worktreeIsolated?: boolean;
   autopilot?: boolean;
   autoMergePr?: boolean;
+  stopAt?: FactoryStopAt | null;
   approvedPlan?: FactoryPlan | null;
   previewEnvId?: string | null;
   previewEnvName?: string | null;
   stagingEnvId?: string | null;
   stagingEnvName?: string | null;
   leadAgentId?: string | null;
+  originAgentId?: string | null;
+  originWorkspaceId?: string | null;
   confirmedConstraints?: string[];
   planNote?: string | null;
   title?: string;
@@ -101,6 +105,35 @@ function assertExpectedRevision(run: FactoryRun, expectedRevision: number): void
 function assertNotTerminal(run: FactoryRun): void {
   if (isFactoryTerminalPhase(run.phase)) {
     throw new Error(`任务已处于终态（${run.phase}），无法继续变更`);
+  }
+}
+
+function isRunMerged(run: FactoryRun): boolean {
+  return Boolean(
+    run.delivery?.merged ||
+      run.delivery?.repos?.some((repo) => repo.merged) ||
+      run.repos.some((repo) => repo.merged),
+  );
+}
+
+function assertNotMerged(run: FactoryRun): void {
+  if (isRunMerged(run)) {
+    throw new Error("任务已合并，无法继续变更需求");
+  }
+}
+
+function invalidateStaleEvidence(run: FactoryRun): void {
+  run.build = null;
+  run.diffStats = null;
+  run.checkRuns = [];
+  run.preview = null;
+  run.review = null;
+  if (run.repos.length > 0) {
+    run.repos = run.repos.map((repo) => ({
+      ...repo,
+      diffStats: null,
+      preview: null,
+    }));
   }
 }
 
@@ -180,6 +213,7 @@ export function createRun(input: CreateRunInput, nowIso: string): FactoryRun {
     worktreeIsolated: input.worktreeIsolated ?? false,
     autopilot: input.autopilot ?? false,
     autoMergePr: input.autoMergePr ?? true,
+    stopAt: input.stopAt ?? null,
     previewEnvId: input.previewEnvId ?? null,
     previewEnvName: input.previewEnvName ?? null,
     stagingEnvId: input.stagingEnvId ?? null,
@@ -191,6 +225,7 @@ export function createRun(input: CreateRunInput, nowIso: string): FactoryRun {
     baseSha: input.baseSha ?? null,
     title,
     requirement,
+    requirementRevision: 1,
     phase: startsInBuild ? "build" : "prepare",
     status: "running",
     plan: parsedApprovedPlan,
@@ -207,6 +242,8 @@ export function createRun(input: CreateRunInput, nowIso: string): FactoryRun {
     activeSlot: startsInBuild ? "builder" : "planner",
     activeAgentId: null,
     leadAgentId: input.leadAgentId ?? null,
+    originAgentId: input.originAgentId?.trim() || null,
+    originWorkspaceId: input.originWorkspaceId?.trim() || null,
     lastError: null,
     delivery: null,
     events: [
@@ -733,7 +770,11 @@ export function recordReview(
   next.status = "ready";
   next.activeSlot = null;
   next.activeAgentId = null;
-  if (run.checkRuns.length === 0 && !next.review.unverified.includes(NO_CHECK_RUNS_UNVERIFIED_NOTE)) {
+  if (
+    run.executionKind === "git-code" &&
+    run.checkRuns.length === 0 &&
+    !next.review.unverified.includes(NO_CHECK_RUNS_UNVERIFIED_NOTE)
+  ) {
     next.review = {
       ...next.review,
       unverified: [...next.review.unverified, NO_CHECK_RUNS_UNVERIFIED_NOTE],
@@ -761,6 +802,7 @@ export function requestChangesFromReview(
 ): FactoryRun {
   assertExpectedRevision(run, expectedRevision);
   assertNotTerminal(run);
+  assertNotMerged(run);
   if (run.phase !== "review" || !["ready", "interrupted", "failed"].includes(run.status)) {
     throw new Error(`当前状态（${run.phase}/${run.status}）无法发起修改`);
   }
@@ -770,10 +812,12 @@ export function requestChangesFromReview(
     throw new Error("请填写修改意见或勾选至少一条建议");
   }
   const next = cloneNext(run, nowIso);
+  next.requirementRevision = (run.requirementRevision ?? 1) + 1;
   next.confirmedConstraints = appendConfirmedConstraints(next.confirmedConstraints, [
     ...(trimmedFeedback ? [trimmedFeedback] : []),
     ...advisories,
   ]);
+  invalidateStaleEvidence(next);
   next.phase = "build";
   next.status = "running";
   next.reworkRound = 0;
@@ -784,6 +828,46 @@ export function requestChangesFromReview(
   if (trimmedFeedback) parts.push(trimmedFeedback);
   if (advisories.length > 0) parts.push(`采纳建议：${advisories.join("；")}`);
   appendEvent(next, "user", "changes_requested", parts.join("\n"), nowIso);
+  return next;
+}
+
+export function changeConversationRequirement(
+  run: FactoryRun,
+  expectedRevision: number,
+  feedback: string,
+  nowIso: string,
+): FactoryRun {
+  assertExpectedRevision(run, expectedRevision);
+  assertNotTerminal(run);
+  assertNotMerged(run);
+  const allowedInBuild =
+    run.phase === "build" && ["running", "interrupted", "failed"].includes(run.status);
+  const allowedInReview =
+    run.phase === "review" && ["ready", "interrupted", "failed"].includes(run.status);
+  if (!allowedInBuild && !allowedInReview) {
+    throw new Error(`当前状态（${run.phase}/${run.status}）无法发起需求变更`);
+  }
+  const trimmed = feedback.trim();
+  if (!trimmed) {
+    throw new Error("请提供需求变更说明");
+  }
+  const next = cloneNext(run, nowIso);
+  next.requirementRevision = (run.requirementRevision ?? 1) + 1;
+  next.confirmedConstraints = appendConfirmedConstraints(next.confirmedConstraints, [trimmed]);
+  invalidateStaleEvidence(next);
+  next.phase = "build";
+  next.status = "running";
+  next.reworkRound = 0;
+  next.activeSlot = "builder";
+  next.activeAgentId = null;
+  next.lastError = null;
+  appendEvent(
+    next,
+    "user",
+    "requirement_changed",
+    `需求变更（v${next.requirementRevision}）：${trimmed}`,
+    nowIso,
+  );
   return next;
 }
 
@@ -895,6 +979,150 @@ export function markInterrupted(
   next.lastError = reason.trim() || "服务重启导致任务中断，可一键续跑";
   appendEvent(next, "host", "run_interrupted", next.lastError, nowIso);
   return next;
+}
+
+export type ReconciledPrEvidence = {
+  platform: FactoryPrPlatform;
+  prNumber: number;
+  prUrl: string;
+  branch: string;
+  targetBranch: string;
+  baseSha: string;
+  headSha: string;
+  commitCount: number;
+  changedFiles: readonly string[];
+  mergeStateStatus: string | null;
+  ciState: "passed" | "pending" | "failed" | "unknown";
+  ciSummary: string;
+  reviewDecision: string | null;
+  gaps: readonly string[];
+};
+
+export function isServiceInterruptedRun(run: FactoryRun): boolean {
+  if (run.status !== "interrupted") return false;
+  if (isFactoryTerminalPhase(run.phase)) return false;
+  const events = run.events ?? [];
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index]!;
+    if (event.kind === "run_paused" && event.slot === "user") return false;
+    if (event.kind === "run_interrupted") return true;
+  }
+  return Boolean(run.lastError?.trim());
+}
+
+export function reconcileInterruptedPr(
+  run: FactoryRun,
+  evidence: ReconciledPrEvidence,
+  nowIso: string,
+): FactoryRun {
+  assertNotTerminal(run);
+  assertNotMerged(run);
+  if (run.phase === "review" && run.status === "ready") {
+    const samePr =
+      run.prNumber === evidence.prNumber &&
+      run.prUrl === evidence.prUrl &&
+      run.prPlatform === evidence.platform;
+    const sameCommit = run.build?.commitSha?.toLowerCase() === evidence.headSha.toLowerCase();
+    const alreadyReconciled = run.events.some((event) => event.kind === "pr_reconciled");
+    if (samePr && sameCommit && alreadyReconciled && run.autopilot === false && run.autoMergePr === false) {
+      return run;
+    }
+  }
+  if (run.status !== "interrupted") {
+    throw new Error(`当前状态（${run.phase}/${run.status}）无法执行中断 PR 对账`);
+  }
+  const next = cloneNext(run, nowIso);
+  next.phase = "review";
+  next.status = "ready";
+  next.activeSlot = null;
+  next.activeAgentId = null;
+  next.lastError = null;
+  next.review = null;
+  next.delivery = null;
+  next.autopilot = false;
+  next.autoMergePr = false;
+  if (next.stopAt === "merge") {
+    next.stopAt = "pr";
+  }
+  next.prPlatform = evidence.platform;
+  next.prNumber = evidence.prNumber;
+  next.prUrl = evidence.prUrl;
+  next.branch = evidence.branch;
+  if (next.repos.length === 1) {
+    next.repos = [
+      {
+        ...next.repos[0]!,
+        branch: evidence.branch,
+        prPlatform: evidence.platform,
+        prNumber: evidence.prNumber,
+        prUrl: evidence.prUrl,
+        merged: false,
+      },
+    ];
+  }
+  const shortHead = evidence.headSha.slice(0, 7);
+  const shortBase = evidence.baseSha.slice(0, 7);
+  if (!run.build || run.build.commitSha?.toLowerCase() !== evidence.headSha.toLowerCase()) {
+    next.build = FactoryBuildReportSchema.parse({
+      summary: `已通过中断只读对账关联既有 PR #${evidence.prNumber}（${shortHead}），缺失原始 submitBuild 回执`,
+      changedFiles: evidence.changedFiles
+        .map((item) => item.trim())
+        .filter((item) => item.length > 0)
+        .slice(0, 200),
+      commitSha: evidence.headSha,
+      at: nowIso,
+    });
+  }
+  const reviewLabel =
+    evidence.reviewDecision && evidence.reviewDecision.trim().length > 0
+      ? evidence.reviewDecision.trim()
+      : "无正式评审";
+  const mergeStateLabel =
+    evidence.mergeStateStatus && evidence.mergeStateStatus.trim().length > 0
+      ? evidence.mergeStateStatus.trim()
+      : "UNKNOWN";
+  const gapsText = evidence.gaps.length > 0 ? `；缺项：${evidence.gaps.join("；")}` : "";
+  appendEvent(
+    next,
+    "host",
+    "pr_reconciled",
+    `中断只读对账命中 ${evidence.platform} PR #${evidence.prNumber}（${evidence.prUrl}）：分支 ${evidence.branch} -> ${evidence.targetBranch}，基线 ${shortBase} -> HEAD ${shortHead}（${evidence.commitCount} 个新提交），状态 OPEN/${mergeStateLabel}，CI：${evidence.ciSummary}，评审：${reviewLabel}${gapsText}`,
+    nowIso,
+  );
+  appendEvent(
+    next,
+    "host",
+    "pr_ready",
+    `已关联既有 PR #${evidence.prNumber} 并停在人工复核安全状态（未自动推送或合并，未虚构独立复核或已合并）`,
+    nowIso,
+  );
+  return FactoryRunSchema.parse(next);
+}
+
+export function recordReconcileHold(
+  run: FactoryRun,
+  reason: string,
+  summary: string,
+  nowIso: string,
+): FactoryRun {
+  assertNotTerminal(run);
+  if (run.status !== "interrupted") {
+    return run;
+  }
+  const trimmedReason = reason.trim() || "unknown";
+  const trimmedSummary = summary.trim() || "中断对账未通过校验，已保留现场请人工核对";
+  const message = `中断对账保留（${trimmedReason}）：${trimmedSummary}`;
+  const latestEvent = run.events[run.events.length - 1];
+  if (
+    run.lastError === message ||
+    (latestEvent?.kind === "reconcile_held" && latestEvent.detail === message)
+  ) {
+    return run;
+  }
+  const next = cloneNext(run, nowIso);
+  next.lastError = message;
+  appendEvent(next, "host", "reconcile_held", message, nowIso);
+  return FactoryRunSchema.parse(next);
 }
 
 export function resumeRun(

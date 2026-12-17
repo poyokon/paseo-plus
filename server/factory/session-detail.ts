@@ -1,7 +1,9 @@
 import {
   FACTORY_RUN_LABEL,
+  FACTORY_SLOT_LABEL,
   FactorySessionAgentStatusSchema,
   FactorySessionEntryStatusSchema,
+  FactorySlotSchema,
   type FactoryRun,
   type FactorySessionAgentStatus,
   type FactorySessionDetail,
@@ -16,6 +18,10 @@ const MAX_TITLE_CHARS = 140;
 const MAX_ASSISTANT_DETAIL_CHARS = 2400;
 const MAX_TOOL_DETAIL_CHARS = 1200;
 const MAX_DIFF_DETAIL_CHARS = 1600;
+const LEGACY_FACTORY_V2_RUN_LABEL = "paseo-plus.factory-v2-run";
+const LEGACY_FACTORY_V2_SLOT_LABEL = "paseo-plus.factory-v2-slot";
+const AGENT_BOUND_DETAIL_PREFIX = "已分配会话 ";
+const SESSION_ACCESS_DENIED_MESSAGE = "该会话不属于当前软件工厂任务";
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -449,18 +455,76 @@ export function normalizeSessionTimelineEntries(rawEntries: unknown): {
   return { entries, stats };
 }
 
-export function resolveRunSessionSlot(run: FactoryRun, agentId: string): FactorySlot | null {
-  if (run.slotAgentIds?.planner === agentId) return "planner";
-  if (run.slotAgentIds?.builder === agentId) return "builder";
-  if (run.slotAgentIds?.reviewer === agentId) return "reviewer";
-  if (run.activeAgentId === agentId && run.activeSlot) return run.activeSlot;
+function normalizeSlot(value: unknown): FactorySlot | null {
+  const parsed = FactorySlotSchema.safeParse(value);
+  return parsed.success ? parsed.data : null;
+}
+
+function isOriginSupervisorAgent(run: FactoryRun, agentId: string): boolean {
+  const originId = readString(run.originAgentId);
+  return originId !== null && originId === agentId;
+}
+
+function resolveBoundEventSlot(run: FactoryRun, agentId: string): FactorySlot | null {
+  if (!Array.isArray(run.events)) return null;
+  const expectedDetail = `${AGENT_BOUND_DETAIL_PREFIX}${agentId}`;
+  for (let index = run.events.length - 1; index >= 0; index -= 1) {
+    const event = run.events[index];
+    if (!event || event.kind !== "agent_bound") continue;
+    const slot = normalizeSlot(event.slot);
+    if (!slot) continue;
+    if (event.detail.trim() === expectedDetail) {
+      return slot;
+    }
+  }
   return null;
 }
 
+function resolveLabeledRunSlot(labels: Record<string, unknown> | null, runId: string): FactorySlot | null {
+  if (!labels) return null;
+  const currentRunId = readString(labels[FACTORY_RUN_LABEL]);
+  const legacyRunId = readString(labels[LEGACY_FACTORY_V2_RUN_LABEL]);
+  if (currentRunId !== null && legacyRunId !== null && currentRunId !== legacyRunId) {
+    return null;
+  }
+  const currentSlotRaw = readString(labels[FACTORY_SLOT_LABEL]);
+  const legacySlotRaw = readString(labels[LEGACY_FACTORY_V2_SLOT_LABEL]);
+  if (currentSlotRaw !== null && legacySlotRaw !== null && currentSlotRaw !== legacySlotRaw) {
+    return null;
+  }
+  if (currentRunId !== null) {
+    if (currentRunId !== runId) return null;
+    const currentSlot = normalizeSlot(currentSlotRaw);
+    if (!currentSlot) return null;
+    if (legacyRunId !== null && normalizeSlot(legacySlotRaw) !== currentSlot) {
+      return null;
+    }
+    return currentSlot;
+  }
+  if (legacyRunId === runId) {
+    return normalizeSlot(legacySlotRaw);
+  }
+  return null;
+}
+
+export function resolveRunSessionSlot(run: FactoryRun, agentId: string): FactorySlot | null {
+  const targetId = readString(agentId);
+  if (!targetId || isOriginSupervisorAgent(run, targetId)) return null;
+  if (readString(run.slotAgentIds?.planner) === targetId) return "planner";
+  if (readString(run.slotAgentIds?.builder) === targetId) return "builder";
+  if (readString(run.slotAgentIds?.reviewer) === targetId) return "reviewer";
+  if (readString(run.activeAgentId) === targetId) {
+    const activeSlot = normalizeSlot(run.activeSlot);
+    if (activeSlot) return activeSlot;
+  }
+  return resolveBoundEventSlot(run, targetId);
+}
+
 export function isDirectRunAgent(run: FactoryRun, agentId: string): boolean {
-  if (run.activeAgentId === agentId || run.leadAgentId === agentId) return true;
-  if (!run.slotAgentIds) return false;
-  return Object.values(run.slotAgentIds).some((id) => id === agentId);
+  const targetId = readString(agentId);
+  if (!targetId || isOriginSupervisorAgent(run, targetId)) return false;
+  if (resolveRunSessionSlot(run, targetId) !== null) return true;
+  return readString(run.activeAgentId) === targetId;
 }
 
 function readAgentError(agent: unknown): string | null {
@@ -474,9 +538,14 @@ export async function fetchRunSessionDetail(
   paseo: PaseoApi,
   limit = 80,
 ): Promise<FactorySessionDetail> {
-  const slot = resolveRunSessionSlot(run, agentId);
-  const direct = isDirectRunAgent(run, agentId);
-  const handle = paseo.agents.ref(agentId);
+  const targetId = readString(agentId);
+  if (!targetId || isOriginSupervisorAgent(run, targetId)) {
+    throw new Error(SESSION_ACCESS_DENIED_MESSAGE);
+  }
+
+  let slot = resolveRunSessionSlot(run, targetId);
+  const direct = isDirectRunAgent(run, targetId);
+  const handle = paseo.agents.ref(targetId);
 
   let agentSnapshot: Record<string, unknown> | null = null;
   if (!direct) {
@@ -484,19 +553,23 @@ export async function fetchRunSessionDetail(
     try {
       refreshed = await handle.refresh();
     } catch {
-      throw new Error("该会话不属于当前软件工厂任务");
+      throw new Error(SESSION_ACCESS_DENIED_MESSAGE);
     }
     const candidate = isRecord(refreshed) && isRecord(refreshed.agent)
       ? refreshed.agent
       : isRecord(refreshed)
         ? refreshed
         : null;
-    const workspaceId = candidate ? readString(candidate.workspaceId) : null;
-    const labels = candidate && isRecord(candidate.labels) ? candidate.labels : null;
-    const labeledRunId = labels ? readString(labels[FACTORY_RUN_LABEL]) : null;
-    if (workspaceId !== run.workspaceId && labeledRunId !== run.id) {
-      throw new Error("该会话不属于当前软件工厂任务");
+    const candidateId = candidate ? readString(candidate.id) : null;
+    if (candidateId !== null && candidateId !== targetId) {
+      throw new Error(SESSION_ACCESS_DENIED_MESSAGE);
     }
+    const labels = candidate && isRecord(candidate.labels) ? candidate.labels : null;
+    const labeledSlot = resolveLabeledRunSlot(labels, run.id);
+    if (!labeledSlot) {
+      throw new Error(SESSION_ACCESS_DENIED_MESSAGE);
+    }
+    slot = labeledSlot;
     agentSnapshot = candidate;
   }
 
@@ -515,7 +588,7 @@ export async function fetchRunSessionDetail(
 
     return {
       runId: run.id,
-      agentId,
+      agentId: targetId,
       slot,
       title: snapshot ? readString(snapshot.title) : null,
       status: snapshot ? normalizeAgentStatus(snapshot.status) : "unknown",
@@ -535,14 +608,19 @@ export async function fetchRunSessionDetail(
     const message = error instanceof Error && error.message.trim().length > 0
       ? error.message.trim()
       : "暂时无法读取该会话时间线";
+    const fallbackRuntimeInfo =
+      agentSnapshot && isRecord(agentSnapshot.runtimeInfo) ? agentSnapshot.runtimeInfo : null;
+    const fallbackModel =
+      (agentSnapshot ? readString(agentSnapshot.model) : null) ??
+      (fallbackRuntimeInfo ? readString(fallbackRuntimeInfo.model) : null);
     return {
       runId: run.id,
-      agentId,
+      agentId: targetId,
       slot,
       title: agentSnapshot ? readString(agentSnapshot.title) : null,
       status: agentSnapshot ? normalizeAgentStatus(agentSnapshot.status) : "unknown",
       provider: agentSnapshot ? readString(agentSnapshot.provider) : null,
-      model: agentSnapshot ? readString(agentSnapshot.model) : null,
+      model: fallbackModel,
       updatedAt: agentSnapshot ? readString(agentSnapshot.updatedAt) : null,
       lastActivityAt: agentSnapshot ? readString(agentSnapshot.lastActivityAt) : null,
       requiresAttention: Boolean(agentSnapshot?.requiresAttention),

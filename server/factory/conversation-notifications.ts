@@ -1,0 +1,681 @@
+import { createHash } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import { z } from "zod";
+import { pluginDataFile, writeJsonAtomic } from "../data-dir";
+
+export const CONVERSATION_NOTIFICATION_STATE_VERSION = 1 as const;
+export const DEFAULT_CONVERSATION_NOTIFICATION_FILE = "factory-conversation-notifications.json";
+export const DEFAULT_MAX_DELIVERED_HISTORY = 500;
+export const DEFAULT_MAX_PENDING = 200;
+
+const MAX_ERROR_LENGTH = 120;
+const SAFE_IDENTIFIER_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+
+export const CONVERSATION_NOTIFICATION_EVENTS = [
+  "needs_decision",
+  "ready_for_acceptance",
+  "blocked",
+  "completed",
+] as const;
+
+export const ConversationNotificationEventSchema = z.enum(CONVERSATION_NOTIFICATION_EVENTS);
+export type ConversationNotificationEvent = z.infer<typeof ConversationNotificationEventSchema>;
+
+export const CONVERSATION_NOTIFICATION_EVENT_LABELS: Record<ConversationNotificationEvent, string> = {
+  needs_decision: "待决策",
+  ready_for_acceptance: "待验收",
+  blocked: "阻塞",
+  completed: "完成",
+};
+
+export const CONVERSATION_NOTIFICATION_EVENT_SUMMARIES: Record<ConversationNotificationEvent, string> = {
+  needs_decision: "任务需要你确认方案或做出决策，请查看软件工厂任务卡片。",
+  ready_for_acceptance: "任务已完成自证与复核，等待你验收交付，请查看软件工厂任务卡片。",
+  blocked: "任务执行受阻，需要人工介入处理，请查看软件工厂任务卡片。",
+  completed: "任务已完成交付，请查看软件工厂任务卡片。",
+};
+
+export const CONVERSATION_NOTIFICATION_REPORT_ONLY_FOOTER =
+  "本消息仅供状态汇报，不是启动或控制指令。";
+
+export const ConversationNotificationItemSchema = z.object({
+  key: z.string().min(1),
+  messageId: z.string().min(1),
+  originAgentId: z.string().min(1),
+  runId: z.string().min(1),
+  revision: z.number().int().nonnegative(),
+  event: ConversationNotificationEventSchema,
+  message: z.string().min(1),
+  createdAt: z.string().min(1),
+  attempts: z.number().int().nonnegative(),
+  lastAttemptAt: z.string().nullable(),
+  lastError: z.string().nullable(),
+});
+export type ConversationNotificationItem = z.infer<typeof ConversationNotificationItemSchema>;
+
+const PersistedPendingItemSchema = ConversationNotificationItemSchema.extend({
+  message: z.string().optional(),
+});
+
+export const ConversationNotificationDeliveredRecordSchema = z.object({
+  key: z.string().min(1),
+  deliveredAt: z.string().min(1),
+});
+export type ConversationNotificationDeliveredRecord = z.infer<
+  typeof ConversationNotificationDeliveredRecordSchema
+>;
+
+export const ConversationNotificationStateSchema = z.object({
+  version: z.literal(CONVERSATION_NOTIFICATION_STATE_VERSION),
+  pending: z.array(ConversationNotificationItemSchema),
+  delivered: z.array(ConversationNotificationDeliveredRecordSchema),
+});
+export type ConversationNotificationState = z.infer<typeof ConversationNotificationStateSchema>;
+
+export type ConversationNotificationKeyParts = {
+  originAgentId: string;
+  runId: string;
+  revision: number;
+  event: ConversationNotificationEvent;
+};
+
+export type ConversationNotificationInput = ConversationNotificationKeyParts;
+
+export type ConversationNotificationStorage = {
+  read: () => Promise<unknown>;
+  write: (state: ConversationNotificationState) => Promise<void>;
+};
+
+export type ConversationNotificationSender = (
+  item: ConversationNotificationItem,
+) => Promise<void | "deferred">;
+
+export type ConversationNotificationQueueOptions = {
+  storage: ConversationNotificationStorage;
+  send: ConversationNotificationSender;
+  now?: () => string;
+  maxDeliveredHistory?: number;
+  maxPending?: number;
+};
+
+export type ConversationNotificationEnqueueOptions = {
+  deliverNow?: boolean;
+};
+
+export type ConversationNotificationEnqueueResult =
+  | {
+      status: "sent";
+      key: string;
+      item: ConversationNotificationItem;
+    }
+  | {
+      status: "queued";
+      key: string;
+      item: ConversationNotificationItem;
+    }
+  | {
+      status: "failed";
+      key: string;
+      error: string;
+      item: ConversationNotificationItem;
+    }
+  | {
+      status: "deduplicated";
+      reason: "already_delivered" | "already_pending";
+      key: string;
+      item: ConversationNotificationItem | null;
+    };
+
+export type ConversationNotificationFlushResult = {
+  attempted: number;
+  sent: number;
+  failed: number;
+  remaining: number;
+  sentKeys: string[];
+  failedKeys: string[];
+};
+
+export type ConversationNotificationStateLimits = {
+  maxDeliveredHistory?: number;
+  maxPending?: number;
+};
+
+const ANSI_ESCAPE_RE = /\u001b\[[0-9;?]*[ -/]*[@-~]/g;
+const SECRET_FRAGMENT_RE =
+  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|$)|\b(?:proxy-)?authorization[ \t]*:[ \t]*(?:bearer|basic|token)[ \t]+[^\s"',;<>}`\]]+|\b(?:Bearer|Basic)[ \t]+[^\s"',;<>}`\]]+|\{\{\s*secret:[^}]+\}\}|\b(?:sk-(?:proj-|ant-)?[\w-]{12,}|gh[pousr]_[\w-]{12,}|github_pat_[\w-]{12,}|glpat-[\w-]{12,}|xox[baprs]-[\w-]{12,}|AKIA[A-Z0-9]{16}|AIza[0-9A-Za-z_-]{20,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})\b/gi;
+const SECRET_KV_RE =
+  /(\b(?:[\w.-]*[_-])?(?:pass(?:word|wd|phrase)|pwd|api[_ -]?key|access[_ -]?token|auth[_ -]?token|client[_ -]?secret|secret[_ -]?key|cookie|token|secret)["']?[ \t]*[:=][ \t]*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;}`\]]+)/gi;
+const LOCAL_PATH_RE =
+  /(?<![A-Za-z0-9._-])(?:\/(?:Users|Volumes|home)\/[^\s"'`,;)}\]，。；！？]+|[A-Za-z]:\\Users\\[^\s"'`,;)}\]，。；！？]+)/g;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function normalizePositiveLimit(value: number | undefined, fallback: number): number {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1) {
+    return fallback;
+  }
+  return value;
+}
+
+function validateSafeIdentifier(value: string, label: string): string {
+  const trimmed = value.trim();
+  if (!SAFE_IDENTIFIER_RE.test(trimmed)) {
+    throw new Error(`${label} 无效：必须为安全标识符`);
+  }
+  return trimmed;
+}
+
+function validateRevision(revision: number): number {
+  if (!Number.isSafeInteger(revision) || revision < 0) {
+    throw new Error("revision 无效：必须为非负安全整数");
+  }
+  return revision;
+}
+
+function sanitizeFailureReason(error: unknown): string {
+  const raw =
+    error instanceof Error && error.message.trim().length > 0 ? error.message : String(error ?? "");
+  const firstLine = raw
+    .replace(ANSI_ESCAPE_RE, "")
+    .replace(SECRET_FRAGMENT_RE, "[REDACTED]")
+    .replace(SECRET_KV_RE, "$1[REDACTED]")
+    .replace(LOCAL_PATH_RE, "[PATH]")
+    .split(/\r?\n/)
+    .map((line) => line.replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim())
+    .find((line) => line.length > 0 && !/^\s*at\s+/.test(line));
+
+  if (!firstLine) return "发送失败";
+  if (firstLine.length <= MAX_ERROR_LENGTH) return firstLine;
+  return `${firstLine.slice(0, MAX_ERROR_LENGTH - 1).replace(/[\uD800-\uDBFF]$/, "").trimEnd()}…`;
+}
+
+export function isConversationNotificationEvent(value: unknown): value is ConversationNotificationEvent {
+  return ConversationNotificationEventSchema.safeParse(value).success;
+}
+
+export function buildConversationNotificationKey(parts: ConversationNotificationKeyParts): string {
+  const originAgentId = validateSafeIdentifier(parts.originAgentId, "originAgentId");
+  const runId = validateSafeIdentifier(parts.runId, "runId");
+  const revision = validateRevision(parts.revision);
+  const event = ConversationNotificationEventSchema.parse(parts.event);
+  return `${encodeURIComponent(originAgentId)}:${encodeURIComponent(runId)}:${revision}:${event}`;
+}
+
+export function buildConversationNotificationMessageId(key: string): string {
+  const digest = createHash("sha256")
+    .update(`paseo-factory-conversation-notification:${key}`)
+    .digest();
+  const bytes = Uint8Array.from(digest.subarray(0, 16));
+  bytes[6] = (bytes[6] & 0x0f) | 0x50;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = Buffer.from(bytes).toString("hex");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
+}
+
+export function formatConversationNotificationMessage(
+  input: Pick<ConversationNotificationKeyParts, "runId" | "revision" | "event">,
+): string {
+  const runId = validateSafeIdentifier(input.runId, "runId");
+  const revision = validateRevision(input.revision);
+  const event = ConversationNotificationEventSchema.parse(input.event);
+  const eventLabel = CONVERSATION_NOTIFICATION_EVENT_LABELS[event];
+  const summary = CONVERSATION_NOTIFICATION_EVENT_SUMMARIES[event];
+  return `[软件工厂｜${eventLabel}] runId=${runId} (v${revision})\n说明：${summary}\n注：${CONVERSATION_NOTIFICATION_REPORT_ONLY_FOOTER}`;
+}
+
+export function createEmptyConversationNotificationState(): ConversationNotificationState {
+  return {
+    version: CONVERSATION_NOTIFICATION_STATE_VERSION,
+    pending: [],
+    delivered: [],
+  };
+}
+
+export function normalizeConversationNotificationState(
+  raw: unknown,
+  limits?: ConversationNotificationStateLimits,
+): ConversationNotificationState {
+  const maxDeliveredHistory = normalizePositiveLimit(
+    limits?.maxDeliveredHistory,
+    DEFAULT_MAX_DELIVERED_HISTORY,
+  );
+  const maxPending = normalizePositiveLimit(limits?.maxPending, DEFAULT_MAX_PENDING);
+
+  if (!isRecord(raw) || raw.version !== CONVERSATION_NOTIFICATION_STATE_VERSION) {
+    return createEmptyConversationNotificationState();
+  }
+
+  const delivered: ConversationNotificationDeliveredRecord[] = [];
+  const deliveredKeys = new Set<string>();
+  if (Array.isArray(raw.delivered)) {
+    for (const entry of raw.delivered) {
+      const parsed = ConversationNotificationDeliveredRecordSchema.safeParse(entry);
+      if (!parsed.success || deliveredKeys.has(parsed.data.key)) continue;
+      deliveredKeys.add(parsed.data.key);
+      delivered.push(parsed.data);
+    }
+  }
+  const boundedDelivered =
+    delivered.length > maxDeliveredHistory ? delivered.slice(-maxDeliveredHistory) : delivered;
+  const activeDeliveredKeys = new Set(boundedDelivered.map((record) => record.key));
+
+  const pending: ConversationNotificationItem[] = [];
+  const pendingKeys = new Set<string>();
+  if (Array.isArray(raw.pending)) {
+    for (const entry of raw.pending) {
+      const parsed = PersistedPendingItemSchema.safeParse(entry);
+      if (!parsed.success) continue;
+      let canonicalKey: string;
+      let originAgentId: string;
+      let runId: string;
+      try {
+        originAgentId = validateSafeIdentifier(parsed.data.originAgentId, "originAgentId");
+        runId = validateSafeIdentifier(parsed.data.runId, "runId");
+        canonicalKey = buildConversationNotificationKey({
+          originAgentId,
+          runId,
+          revision: parsed.data.revision,
+          event: parsed.data.event,
+        });
+      } catch {
+        continue;
+      }
+      if (activeDeliveredKeys.has(canonicalKey) || pendingKeys.has(canonicalKey)) continue;
+      pendingKeys.add(canonicalKey);
+      pending.push({
+        key: canonicalKey,
+        messageId: buildConversationNotificationMessageId(canonicalKey),
+        originAgentId,
+        runId,
+        revision: parsed.data.revision,
+        event: parsed.data.event,
+        message: formatConversationNotificationMessage({
+          runId,
+          revision: parsed.data.revision,
+          event: parsed.data.event,
+        }),
+        createdAt: parsed.data.createdAt,
+        attempts: parsed.data.attempts,
+        lastAttemptAt: parsed.data.lastAttemptAt,
+        lastError: parsed.data.lastError ? sanitizeFailureReason(parsed.data.lastError) : null,
+      });
+    }
+  }
+  const latest = new Map<string, ConversationNotificationItem>();
+  for (const item of pending) {
+    const group = JSON.stringify([item.originAgentId, item.runId]);
+    const current = latest.get(group);
+    if (current && current.revision >= item.revision) continue;
+    latest.delete(group);
+    latest.set(group, item);
+  }
+  const boundedPending = [...latest.values()].slice(-maxPending);
+
+  return {
+    version: CONVERSATION_NOTIFICATION_STATE_VERSION,
+    pending: boundedPending,
+    delivered: boundedDelivered,
+  };
+}
+
+export function createFileConversationNotificationStorage(
+  filePath = pluginDataFile(DEFAULT_CONVERSATION_NOTIFICATION_FILE),
+): ConversationNotificationStorage {
+  return {
+    async read(): Promise<unknown> {
+      let raw: string;
+      try {
+        raw = await readFile(filePath, "utf8");
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+        throw error;
+      }
+      try {
+        return JSON.parse(raw);
+      } catch {
+        return null;
+      }
+    },
+    async write(state: ConversationNotificationState): Promise<void> {
+      await writeJsonAtomic(filePath, state);
+    },
+  };
+}
+
+export class ConversationNotificationQueue {
+  private readonly storage: ConversationNotificationStorage;
+  private readonly send: ConversationNotificationSender;
+  private readonly now: () => string;
+  private readonly maxDeliveredHistory: number;
+  private readonly maxPending: number;
+
+  private loaded = false;
+  private closed = false;
+  private dirty = false;
+  private pending: ConversationNotificationItem[] = [];
+  private delivered: ConversationNotificationDeliveredRecord[] = [];
+  private deliveredKeys = new Set<string>();
+  private serialChain: Promise<void> = Promise.resolve();
+  private inFlightFlush: Promise<ConversationNotificationFlushResult> | null = null;
+
+  constructor(options: ConversationNotificationQueueOptions) {
+    this.storage = options.storage;
+    this.send = options.send;
+    this.now = options.now ?? (() => new Date().toISOString());
+    this.maxDeliveredHistory = normalizePositiveLimit(
+      options.maxDeliveredHistory,
+      DEFAULT_MAX_DELIVERED_HISTORY,
+    );
+    this.maxPending = normalizePositiveLimit(options.maxPending, DEFAULT_MAX_PENDING);
+  }
+
+  async enqueue(
+    input: ConversationNotificationInput,
+    options?: ConversationNotificationEnqueueOptions,
+  ): Promise<ConversationNotificationEnqueueResult> {
+    this.inFlightFlush = null;
+    return this.serialize(async () => {
+      await this.ensureLoaded();
+
+      const originAgentId = validateSafeIdentifier(input.originAgentId, "originAgentId");
+      const runId = validateSafeIdentifier(input.runId, "runId");
+      const revision = validateRevision(input.revision);
+      const event = ConversationNotificationEventSchema.parse(input.event);
+      const key = buildConversationNotificationKey({ originAgentId, runId, revision, event });
+
+      if (this.deliveredKeys.has(key)) {
+        return {
+          status: "deduplicated",
+          reason: "already_delivered",
+          key,
+          item: null,
+        };
+      }
+
+      const sameRun = (entry: ConversationNotificationItem) =>
+        entry.originAgentId === originAgentId && entry.runId === runId;
+      const existingPending = this.pending.find((entry) => sameRun(entry) && entry.revision >= revision);
+      if (existingPending) {
+        return {
+          status: "deduplicated",
+          reason: "already_pending",
+          key,
+          item: structuredClone(existingPending),
+        };
+      }
+
+      const item: ConversationNotificationItem = {
+        key,
+        messageId: buildConversationNotificationMessageId(key),
+        originAgentId,
+        runId,
+        revision,
+        event,
+        message: formatConversationNotificationMessage({
+          runId,
+          revision,
+          event,
+        }),
+        createdAt: this.now(),
+        attempts: 0,
+        lastAttemptAt: null,
+        lastError: null,
+      };
+
+      const previousPending = this.pending;
+      const previousDirty = this.dirty;
+      this.pending = [...previousPending.filter((entry) => !sameRun(entry)), item];
+      if (this.pending.length > this.maxPending) {
+        this.pending = this.pending.slice(-this.maxPending);
+      }
+
+      try {
+        await this.persistState();
+      } catch (error) {
+        this.pending = previousPending;
+        this.dirty = previousDirty;
+        throw error;
+      }
+
+      const shouldDeliver = options?.deliverNow !== false && !this.closed;
+      if (!shouldDeliver) {
+        return {
+          status: "queued",
+          key,
+          item: structuredClone(item),
+        };
+      }
+
+      const drain = await this.drainPendingOnce();
+
+      const stillPending = this.pending.find((entry) => entry.key === key);
+      if (stillPending) {
+        if (stillPending.attempts === 0) {
+          return {
+            status: "queued",
+            key,
+            item: structuredClone(stillPending),
+          };
+        }
+        return {
+          status: "failed",
+          key,
+          error: stillPending.lastError ?? "发送失败",
+          item: structuredClone(stillPending),
+        };
+      }
+
+      const deliveredItem = drain.sentItems.get(key) ?? {
+        ...item,
+        attempts: Math.max(1, item.attempts),
+      };
+      return {
+        status: "sent",
+        key,
+        item: structuredClone(deliveredItem),
+      };
+    });
+  }
+
+  flush(afterCurrent = false): Promise<ConversationNotificationFlushResult> {
+    if (!afterCurrent && this.inFlightFlush) {
+      return this.inFlightFlush;
+    }
+    const flushPromise = this.serialize(async () => {
+      await this.ensureLoaded();
+      if (this.closed) {
+        if (this.dirty) {
+          await this.tryPersistState();
+        }
+        return {
+          attempted: 0,
+          sent: 0,
+          failed: 0,
+          remaining: this.pending.length,
+          sentKeys: [],
+          failedKeys: [],
+        };
+      }
+      const drain = await this.drainPendingOnce();
+      return drain.result;
+    });
+    this.inFlightFlush = flushPromise;
+    const clearIfCurrent = () => {
+      if (this.inFlightFlush === flushPromise) {
+        this.inFlightFlush = null;
+      }
+    };
+    flushPromise.then(clearIfCurrent, clearIfCurrent);
+    return flushPromise;
+  }
+
+  recover(): Promise<ConversationNotificationFlushResult> {
+    return this.flush();
+  }
+
+  async getState(): Promise<ConversationNotificationState> {
+    return this.serialize(async () => {
+      await this.ensureLoaded();
+      return this.snapshotState();
+    });
+  }
+
+  async close(): Promise<void> {
+    this.closed = true;
+    await this.serialize(async () => {
+      if (this.loaded && this.dirty) {
+        await this.tryPersistState();
+      }
+    });
+  }
+
+  private serialize<T>(task: () => Promise<T>): Promise<T> {
+    const next = this.serialChain.then(task, task);
+    this.serialChain = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  }
+
+  private async ensureLoaded(): Promise<void> {
+    if (this.loaded) return;
+    const raw = await this.storage.read();
+    const normalized = normalizeConversationNotificationState(raw, {
+      maxDeliveredHistory: this.maxDeliveredHistory,
+      maxPending: this.maxPending,
+    });
+    this.pending = normalized.pending;
+    this.delivered = normalized.delivered;
+    this.deliveredKeys = new Set(normalized.delivered.map((record) => record.key));
+    this.loaded = true;
+  }
+
+  private snapshotState(): ConversationNotificationState {
+    return structuredClone({
+      version: CONVERSATION_NOTIFICATION_STATE_VERSION,
+      pending: this.pending,
+      delivered: this.delivered,
+    });
+  }
+
+  private async persistState(): Promise<void> {
+    this.dirty = true;
+    await this.storage.write(this.snapshotState());
+    this.dirty = false;
+  }
+
+  private async tryPersistState(): Promise<boolean> {
+    try {
+      await this.persistState();
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private recordDelivered(key: string, deliveredAt: string): void {
+    if (this.deliveredKeys.has(key)) return;
+    this.delivered.push({ key, deliveredAt });
+    this.deliveredKeys.add(key);
+    if (this.delivered.length > this.maxDeliveredHistory) {
+      this.delivered = this.delivered.slice(-this.maxDeliveredHistory);
+      this.deliveredKeys = new Set(this.delivered.map((record) => record.key));
+    }
+  }
+
+  private async drainPendingOnce(): Promise<{
+    result: ConversationNotificationFlushResult;
+    sentItems: Map<string, ConversationNotificationItem>;
+  }> {
+    const batch = [...this.pending];
+    const sentKeys: string[] = [];
+    const failedKeys: string[] = [];
+    const sentItems = new Map<string, ConversationNotificationItem>();
+    let attempted = 0;
+    let persistAttempted = false;
+
+    for (const current of batch) {
+      if (this.closed) break;
+      const liveIndex = this.pending.findIndex((entry) => entry.key === current.key);
+      if (liveIndex === -1) continue;
+      if (this.deliveredKeys.has(current.key)) {
+        this.pending.splice(liveIndex, 1);
+        this.dirty = true;
+        persistAttempted = true;
+        await this.tryPersistState();
+        continue;
+      }
+
+      attempted += 1;
+      const attemptAt = this.now();
+      const liveItem = this.pending[liveIndex];
+      const attemptItem: ConversationNotificationItem = {
+        ...liveItem,
+        message: formatConversationNotificationMessage({
+          runId: liveItem.runId,
+          revision: liveItem.revision,
+          event: liveItem.event,
+        }),
+        attempts: liveItem.attempts + 1,
+        lastAttemptAt: attemptAt,
+      };
+
+      let sendSucceeded = false;
+      let sendError: unknown = null;
+      try {
+        if (await this.send(structuredClone(attemptItem)) === "deferred") {
+          attempted -= 1;
+          continue;
+        }
+        sendSucceeded = true;
+      } catch (error) {
+        sendError = error;
+      }
+
+      if (sendSucceeded) {
+        const removeIdx = this.pending.findIndex((entry) => entry.key === current.key);
+        if (removeIdx !== -1) {
+          this.pending.splice(removeIdx, 1);
+        }
+        this.recordDelivered(current.key, this.now());
+        sentKeys.push(current.key);
+        sentItems.set(current.key, attemptItem);
+        this.dirty = true;
+        persistAttempted = true;
+        await this.tryPersistState();
+      } else {
+        const sanitizedError = sanitizeFailureReason(sendError);
+        const failIdx = this.pending.findIndex((entry) => entry.key === current.key);
+        if (failIdx !== -1) {
+          this.pending[failIdx] = {
+            ...attemptItem,
+            lastError: sanitizedError,
+          };
+        }
+        failedKeys.push(current.key);
+        this.dirty = true;
+        persistAttempted = true;
+        await this.tryPersistState();
+      }
+    }
+
+    if (this.dirty && !persistAttempted) {
+      await this.tryPersistState();
+    }
+
+    return {
+      result: {
+        attempted,
+        sent: sentKeys.length,
+        failed: failedKeys.length,
+        remaining: this.pending.length,
+        sentKeys,
+        failedKeys,
+      },
+      sentItems,
+    };
+  }
+}
