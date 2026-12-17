@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { setImmediate } from "node:timers/promises";
-import type { PluginNotifications } from "@getpaseo/plugin/server";
+import type { PluginNotifications, PluginServerContext } from "@getpaseo/plugin/server";
 import type {
   FactoryRun,
   FactoryCheckRun,
@@ -55,6 +55,7 @@ const { HostChecksManager: RealHostChecksManager } = await import("./host-checks
 const { sanitizeSlug } = await import("./local-preview");
 const { NO_CHECK_RUNS_UNVERIFIED_NOTE, approvePlan, createRun, discardRun, markInterrupted, recordPlan } = await import("./state-machine");
 const { FactoryStore } = await import("./store");
+const { registerFactory } = await import("./service");
 const { createFactoryTools } = await import("./tools");
 loader.deregister();
 
@@ -425,6 +426,176 @@ async function makeTempDir(t: TestContext): Promise<string> {
   });
   return dir;
 }
+
+test("workspace archive hook releases matching previews and contains corrupt-store rejection", { timeout: 5000 }, async (t) => {
+  const dir = await makeTempDir(t);
+  const dataDir = process.env.PASEO_PLUS_DATA_DIR;
+  process.env.PASEO_PLUS_DATA_DIR = dir;
+  t.after(() => {
+    if (dataDir === undefined) delete process.env.PASEO_PLUS_DATA_DIR;
+    else process.env.PASEO_PLUS_DATA_DIR = dataDir;
+  });
+  const store = new FactoryStore();
+  const now = makeClock()();
+  const run = createRun({
+    id: "archive-run",
+    projectId: "proj-1",
+    projectName: "Demo",
+    workspaceId: "archive-workspace",
+    workspaceName: "Archive",
+    cwd: dir,
+    branch: "main",
+    baseSha: "a".repeat(40),
+    worktreeIsolated: false,
+    requirement: "Archive preview",
+  }, now);
+  await store.save([discardRun(run, run.revision, undefined, now)]);
+
+  let archiveHook: ((event: { workspace: { id: string } }) => Promise<void>) | undefined;
+  const close = registerFactory({
+    registerSettings: () => ({ subscribe: () => () => {} }),
+    addHook(name: string, hook: typeof archiveHook) {
+      if (name === "workspace.archive.after") archiveHook = hook;
+      return () => {};
+    },
+    handle() {},
+  } as unknown as PluginServerContext);
+  t.after(close);
+  assert.ok(archiveHook);
+  const event = { workspace: { id: run.workspaceId } };
+  let markReleased!: () => void;
+  const released = new Promise<void>((resolve) => { markReleased = resolve; });
+  const release = t.mock.method(RealHostChecksManager.prototype, "releaseRunPreview", async () => {
+    markReleased();
+  });
+  await archiveHook(event);
+  await released;
+  assert.deepEqual(release.mock.calls.map(({ arguments: args }) => args), [[run.id]]);
+
+  const corruptBytes = '[{"id":';
+  await writeFile(store.filePath, corruptBytes);
+  const assertWritable = FactoryStore.prototype.assertWritable;
+  let markChecked!: () => void;
+  const checked = new Promise<void>((resolve) => { markChecked = resolve; });
+  t.mock.method(FactoryStore.prototype, "assertWritable", async function (this: InstanceType<typeof FactoryStore>) {
+    try {
+      await assertWritable.call(this);
+    } finally {
+      markChecked();
+    }
+  });
+  await archiveHook(event);
+  await checked;
+  await setImmediate();
+  assert.equal(release.mock.callCount(), 1);
+  assert.equal(await readFile(store.filePath, "utf8"), corruptBytes);
+});
+
+test("late automatic preview cleanup after abort respects storage writability", { timeout: 10_000 }, async (t) => {
+  for (const corrupt of [false, true]) {
+    await t.test(corrupt ? "corrupt store" : "writable store", async (t) => {
+      const dir = await makeTempDir(t);
+      const store = new FactoryStore(join(dir, "runs.json"));
+      let markPreviewStarted!: () => void;
+      const previewStarted = new Promise<void>((resolve) => { markPreviewStarted = resolve; });
+      let finishPreview!: () => void;
+      const previewGate = new Promise<void>((resolve) => { finishPreview = resolve; });
+      const hostChecks = createFakeHostChecks({
+        syncHybridPreview: async () => {
+          markPreviewStarted();
+          await previewGate;
+          return {
+            status: "ready",
+            source: "remote-docker",
+            url: "http://late.preview.local",
+            note: "Late lease",
+            updatedAt: makeClock()(),
+          };
+        },
+      });
+      const runner = new FactoryRunner({
+        settings: async () => DEFAULT_FACTORY_SETTINGS,
+        store,
+        hostChecks: hostChecks.manager,
+        prepareInvestigation: makeFakePrepareInvestigation(dir),
+        prepareWorktree: makeFakePrepareWorktree(dir),
+        now: makeClock(),
+      });
+      t.after(async () => {
+        await runner.close();
+        finishPreview();
+      });
+      const { paseo } = createFakePaseo(() => runner.getToolHandlers(), async ({ slot, agentId, handlers }) => {
+        if (slot === "builder") {
+          await handlers.onRunChecks(agentId, { command: "npm test" });
+          await handlers.onSubmitBuild(agentId, {
+            summary: "Built",
+            changedFiles: ["src/a.ts"],
+            commitSha: "a".repeat(40),
+          });
+        } else if (slot === "reviewer") {
+          await handlers.onSubmitReview(agentId, {
+            verdict: "approved",
+            summary: "Approved",
+            blockers: [],
+            advisories: [],
+            unverified: [],
+            commitSha: "a".repeat(40),
+          });
+        }
+      });
+      const started = await runner.startRun({
+        projectId: "proj-1",
+        requirement: "Release the late preview after abort",
+        skipPlanConfirm: true,
+        approvedPlan: {
+          summary: "Plan",
+          executionKind: "git-code",
+          steps: ["Code"],
+          acceptance: ["Pass"],
+          commands: ["npm test"],
+          affectedAreas: ["src/a.ts"],
+          questions: [],
+        },
+        stopAt: "preview",
+      }, paseo);
+      await previewStarted;
+      const ready = await runner.getRun(started.id);
+      assert.equal(ready?.status, "ready");
+      const canceled = await runner.discardRun({
+        runId: started.id,
+        expectedRevision: ready.revision,
+        cleanupWorktree: false,
+      }, paseo);
+      await runner.waitForIdle(started.id);
+      const releasesBeforeLateResult = [...hostChecks.releasedRunIds];
+      const persisted = await readFile(store.filePath, "utf8");
+      const expectedBytes = corrupt ? '[{"id":' : persisted;
+      if (corrupt) await writeFile(store.filePath, expectedBytes);
+
+      const assertWritable = store.assertWritable.bind(store);
+      let markChecked!: () => void;
+      const checked = new Promise<void>((resolve) => { markChecked = resolve; });
+      t.mock.method(store, "assertWritable", async () => {
+        try {
+          await assertWritable();
+        } finally {
+          markChecked();
+        }
+      });
+      finishPreview();
+      await checked;
+      await runner.waitForIdle(started.id);
+      await setImmediate();
+      assert.deepEqual(
+        hostChecks.releasedRunIds,
+        corrupt ? releasesBeforeLateResult : [...releasesBeforeLateResult, started.id],
+      );
+      assert.deepEqual(await runner.getRun(started.id), canceled);
+      assert.equal(await readFile(store.filePath, "utf8"), expectedBytes);
+    });
+  }
+});
 
 test("startRun detects corruption after loading before preparing any workspace", async (t) => {
   const dir = await makeTempDir(t);

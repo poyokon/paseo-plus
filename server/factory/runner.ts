@@ -3402,9 +3402,13 @@ export class FactoryRunner {
 
       const raced = await this.raceWithAbort(syncPromise, checkAbort.signal);
       if (raced.aborted) {
-        void syncPromise.then(({ primaryPreview, repoPreviews }) =>
-          this.cleanupStalePreviewIfGenerationCurrent(runId, myPreviewSyncGen, primaryPreview, repoPreviews),
-        );
+        void syncPromise
+          .then(({ primaryPreview, repoPreviews }) =>
+            this.cleanupStalePreviewIfGenerationCurrent(runId, myPreviewSyncGen, primaryPreview, repoPreviews),
+          )
+          .catch((error) => {
+            console.warn("[factory] aborted preview cleanup failed", runId, error);
+          });
         return;
       }
 
