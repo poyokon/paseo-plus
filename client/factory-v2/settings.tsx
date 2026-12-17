@@ -16,6 +16,8 @@ import {
   FACTORY_V2_DOCKER_MODE_LABELS,
   FACTORY_V2_DOCKER_ROLES,
   FACTORY_V2_DOCKER_ROLE_LABELS,
+  FACTORY_V2_PR_MERGE_METHODS,
+  FACTORY_V2_PR_MERGE_METHOD_LABELS,
   FACTORY_V2_SLOTS,
   FACTORY_V2_SLOT_LABELS,
   FactoryV2DockerEnvSchema,
@@ -25,6 +27,7 @@ import {
   type FactoryV2DockerMode,
   type FactoryV2DockerProbeResult,
   type FactoryV2DockerRole,
+  type FactoryV2PrMergeMethod,
   type FactoryV2ProfileInfo,
   type FactoryV2Settings,
   type FactoryV2Slot,
@@ -800,21 +803,52 @@ export function FactoryV2SettingsScreen({ theme, layout }: PluginSurfaceProps) {
             />
           </SettingsSection>
 
-          <SettingsSection title="习惯与清理">
+          <SettingsSection title="自动交付与收尾">
             <SettingsCard>
+              <SettingsSwitch
+                label="CI 全绿且复核通过后自动合并 PR"
+                hint="支持 GitHub（gh）与 Gitea（gt）；关闭时自动提 PR 后等待手动合并。"
+                value={values.autoMergePr}
+                disabled={readOnly}
+                onValueChange={(value) => update({ autoMergePr: value })}
+              />
+              <SettingsSelect
+                label="PR 合并方式"
+                value={values.prMergeMethod}
+                options={FACTORY_V2_PR_MERGE_METHODS.map((method) => ({
+                  value: method,
+                  label: FACTORY_V2_PR_MERGE_METHOD_LABELS[method],
+                }))}
+                disabled={readOnly}
+                onValueChange={(value) => update({ prMergeMethod: value as FactoryV2PrMergeMethod })}
+              />
+              <SettingsSwitch
+                label="合并后删除远程开发分支"
+                hint="PR 自动合并成功后同步删除远端临时开发分支。"
+                value={values.deleteRemoteBranchOnMerge}
+                disabled={readOnly}
+                onValueChange={(value) => update({ deleteRemoteBranchOnMerge: value })}
+              />
+              <SettingsSwitch
+                label="完成后清理本地 Worktree 与临时工作区"
+                hint="自动清理隔离 Git worktree、临时分支并归档 Paseo 临时工作区。"
+                value={values.cleanupWorktreeOnFinish}
+                disabled={readOnly}
+                onValueChange={(value) => update({ cleanupWorktreeOnFinish: value })}
+              />
+              <SettingsSwitch
+                label="完成后释放 Preview 预览容器"
+                hint="任务合并或放弃后自动释放临时 Preview 容器，不影响 Staging。"
+                value={values.releasePreviewOnFinish}
+                disabled={readOnly}
+                onValueChange={(value) => update({ releasePreviewOnFinish: value })}
+              />
               <SettingsSwitch
                 label="自动打开看板"
                 hint="任务启动后自动在工作区旁打开进度面板。"
                 value={values.autoOpenPanel}
                 disabled={readOnly}
                 onValueChange={(value) => update({ autoOpenPanel: value })}
-              />
-              <SettingsSwitch
-                label="完成后自动清理临时目录"
-                hint="交付或放弃后自动清理独立工作目录；验收时也可单次覆盖。"
-                value={values.cleanupWorktreeOnFinish}
-                disabled={readOnly}
-                onValueChange={(value) => update({ cleanupWorktreeOnFinish: value })}
               />
             </SettingsCard>
           </SettingsSection>

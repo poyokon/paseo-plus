@@ -288,6 +288,13 @@ function KanbanTaskCard({
           {stats.previewUrl ? (
             <Text style={{ color: t.foreground, fontSize: 11, fontWeight: "600" }}>● 预览</Text>
           ) : null}
+          {run.prNumber || run.delivery?.prNumber ? (
+            <Text style={{ color: run.delivery?.merged ? t.success : t.foreground, fontSize: 11, fontWeight: "600", fontVariant: ["tabular-nums"] }}>
+              PR #{run.delivery?.prNumber ?? run.prNumber}
+            </Text>
+          ) : run.autopilot && run.phase !== "done" && run.phase !== "canceled" ? (
+            <Text style={{ color: t.muted, fontSize: 11, fontWeight: "500" }}>全自动</Text>
+          ) : null}
         </View>
         {onOpenChat ? (
           <Pressable

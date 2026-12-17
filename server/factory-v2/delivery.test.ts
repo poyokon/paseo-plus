@@ -24,7 +24,14 @@ const loader = registerHooks({
   },
 });
 
-const { deliverRun, discardDelivery, resolveProjectRepoRoot } = await import("./delivery");
+const {
+  checkPrCiStatus,
+  deliverRun,
+  discardDelivery,
+  mergePrAndCleanup,
+  openOrUpdatePr,
+  resolveProjectRepoRoot,
+} = await import("./delivery");
 const { FACTORY_V2_WORKSPACE_OWNER_KEY, WorkspacePrepError } = await import("./workspace-prep");
 loader.deregister();
 
@@ -554,4 +561,226 @@ test("complete-report delivers ops-local runs without Git commands or deleting l
       /运维\/调研任务不支持 Git 交付方式/,
     );
   }
+});
+
+test("openOrUpdatePr creates or reuses PRs across GitHub (gh) and Gitea (gt) and extracts PR number", async (t) => {
+  const { worktreeDir, baseSha, branch } = await createRepoWithWorktree(t, "factory/autopilot-pr");
+  const calls: Array<{ command: string; args: readonly string[] }> = [];
+
+  const ghReuseExec: DeliveryCommandRunner = async (command, args) => {
+    calls.push({ command, args });
+    if (command === "git" && args.includes("get-url")) return { stdout: "git@github.com:org/app.git\n", stderr: "" };
+    if (command === "git" && args.includes("status")) return { stdout: "", stderr: "" };
+    if (command === "git" && args.includes("symbolic-ref")) return { stdout: `${branch}\n`, stderr: "" };
+    if (command === "git" && args.includes("rev-parse")) return { stdout: `${"a".repeat(40)}\n`, stderr: "" };
+    if (command === "git" && args.includes("push")) return { stdout: "", stderr: "" };
+    if (command === "gh" && args[0] === "pr" && args[1] === "view") {
+      return {
+        stdout: JSON.stringify({ number: 52, url: "https://github.com/org/app/pull/52", state: "OPEN" }),
+        stderr: "",
+      };
+    }
+    throw new Error(`Unexpected command: ${command} ${args.join(" ")}`);
+  };
+
+  const reused = await openOrUpdatePr({
+    run: makeDeliverableRun(worktreeDir, branch, baseSha),
+    exec: ghReuseExec,
+  });
+  assert.equal(reused.platform, "github");
+  assert.equal(reused.prNumber, 52);
+  assert.equal(reused.prUrl, "https://github.com/org/app/pull/52");
+  assert.equal(calls.some((c) => c.command === "gh" && c.args[1] === "create"), false);
+
+  calls.length = 0;
+  const gtCreateExec: DeliveryCommandRunner = async (command, args) => {
+    calls.push({ command, args });
+    if (command === "git" && args.includes("get-url")) return { stdout: "https://git.internal.example/team/app.git\n", stderr: "" };
+    if (command === "git" && args.includes("status")) return { stdout: "", stderr: "" };
+    if (command === "git" && args.includes("symbolic-ref")) return { stdout: `${branch}\n`, stderr: "" };
+    if (command === "git" && args.includes("rev-parse")) return { stdout: `${"b".repeat(40)}\n`, stderr: "" };
+    if (command === "git" && args.includes("push")) return { stdout: "", stderr: "" };
+    if (command === "gt" && args[0] === "pr" && args[1] === "create") {
+      return { stdout: "Created pull request https://git.internal.example/team/app/pulls/19\n", stderr: "" };
+    }
+    throw new Error(`Unexpected command: ${command} ${args.join(" ")}`);
+  };
+
+  const createdGitea = await openOrUpdatePr({
+    run: {
+      ...makeDeliverableRun(worktreeDir, branch, baseSha),
+      preview: { status: "ready", source: "remote-docker", url: "https://preview.example.com", note: "ok", updatedAt: NOW },
+    },
+    targetBranch: "main",
+    exec: gtCreateExec,
+  });
+  assert.equal(createdGitea.platform, "gitea");
+  assert.equal(createdGitea.prNumber, 19);
+  assert.equal(createdGitea.prUrl, "https://git.internal.example/team/app/pulls/19");
+  const createCall = calls.find((c) => c.command === "gt" && c.args[1] === "create");
+  assert.ok(createCall);
+  assert.ok(createCall.args.some((arg) => arg.includes("https://preview.example.com")));
+});
+
+test("checkPrCiStatus parses passed, pending, and failed CI checks for both GitHub and Gitea", async () => {
+  const ghPassed = await checkPrCiStatus({
+    platform: "github",
+    cwd: "/tmp",
+    prNumber: 12,
+    branch: "factory/ci",
+    exec: async () => ({
+      stdout: JSON.stringify({
+        statusCheckRollup: [
+          { name: "typecheck", status: "COMPLETED", conclusion: "SUCCESS" },
+          { name: "unit-tests", status: "COMPLETED", conclusion: "SUCCESS" },
+        ],
+      }),
+      stderr: "",
+    }),
+  });
+  assert.equal(ghPassed.state, "passed");
+  assert.equal(ghPassed.passedCount, 2);
+
+  const ghPending = await checkPrCiStatus({
+    platform: "github",
+    cwd: "/tmp",
+    prNumber: 12,
+    branch: "factory/ci",
+    exec: async () => ({
+      stdout: JSON.stringify({
+        statusCheckRollup: [
+          { name: "typecheck", status: "COMPLETED", conclusion: "SUCCESS" },
+          { name: "e2e", status: "IN_PROGRESS", conclusion: null },
+        ],
+      }),
+      stderr: "",
+    }),
+  });
+  assert.equal(ghPending.state, "pending");
+  assert.deepEqual(ghPending.pendingChecks, ["e2e"]);
+
+  const ghFailed = await checkPrCiStatus({
+    platform: "github",
+    cwd: "/tmp",
+    prNumber: 12,
+    branch: "factory/ci",
+    exec: async () => ({
+      stdout: JSON.stringify({
+        statusCheckRollup: [{ name: "lint", status: "COMPLETED", conclusion: "FAILURE" }],
+      }),
+      stderr: "",
+    }),
+  });
+  assert.equal(ghFailed.state, "failed");
+  assert.deepEqual(ghFailed.failedChecks, ["lint"]);
+
+  const gtFailed = await checkPrCiStatus({
+    platform: "gitea",
+    cwd: "/tmp",
+    prNumber: 7,
+    branch: "factory/ci",
+    exec: async () => ({
+      stdout: "build   pass\nlint    fail\n",
+      stderr: "",
+    }),
+  });
+  assert.equal(gtFailed.state, "failed");
+  assert.equal(gtFailed.passedCount, 1);
+  assert.equal(gtFailed.failedChecks.length, 1);
+
+  const gtPassed = await checkPrCiStatus({
+    platform: "gitea",
+    cwd: "/tmp",
+    prNumber: 7,
+    branch: "factory/ci",
+    exec: async () => ({
+      stdout: "build   success\ntest    pass\n",
+      stderr: "",
+    }),
+  });
+  assert.equal(gtPassed.state, "passed");
+  assert.equal(gtPassed.passedCount, 2);
+});
+
+test("mergePrAndCleanup merges worktree-safely on GitHub and Gitea and performs full 4-way cleanup", async (t) => {
+  const { mainDir, worktreeDir, baseSha, branch } = await createRepoWithWorktree(t, "factory/auto-merge-clean");
+  const calls: Array<{ command: string; args: readonly string[] }> = [];
+  const archived: string[] = [];
+  let previewReleasedCalls = 0;
+  const token = "own-merge-token";
+
+  const fakePaseo = {
+    projects: { list: async () => [] },
+    workspaces: {
+      create: async () => {
+        throw new Error("not used");
+      },
+      ref: (id: string) => ({
+        id,
+        refresh: async () => ({
+          id,
+          workspaceDirectory: worktreeDir,
+          projectRootPath: mainDir,
+          workspaceKind: "worktree",
+          metadata: { [FACTORY_V2_WORKSPACE_OWNER_KEY]: token },
+        }),
+      }),
+      archive: async (id: string) => {
+        archived.push(id);
+        return { archived: true };
+      },
+    },
+  } as unknown as WorkspacePrepPaseoApi;
+
+  const mockExec: DeliveryCommandRunner = async (command, args, cwd) => {
+    calls.push({ command, args });
+    if (command === "gh") {
+      assert.equal(args.includes("--delete-branch"), false, "gh pr merge must omit --delete-branch to avoid linked-worktree checkout failure");
+      assert.deepEqual(args, ["pr", "merge", "88", "--squash"]);
+      return { stdout: "Merged\n", stderr: "" };
+    }
+    if (command === "git" && args.includes("push") && args.includes("--delete")) {
+      return { stdout: "deleted\n", stderr: "" };
+    }
+    return {
+      stdout: `${await runGit(cwd, args)}\n`,
+      stderr: "",
+    };
+  };
+
+  const delivery = await mergePrAndCleanup({
+    run: {
+      ...makeDeliverableRun(worktreeDir, branch, baseSha),
+      worktreeIsolated: true,
+    },
+    platform: "github",
+    prUrl: "https://github.com/org/repo/pull/88",
+    prNumber: 88,
+    targetBranch: "main",
+    mergeMethod: "squash",
+    deleteRemoteBranch: true,
+    cleanupWorktree: true,
+    releasePreview: true,
+    projectCwd: mainDir,
+    ownershipToken: token,
+    paseo: fakePaseo,
+    onReleasePreview: async () => {
+      previewReleasedCalls += 1;
+    },
+    exec: mockExec,
+    now: () => NOW,
+  });
+
+  assert.equal(delivery.merged, true);
+  assert.equal(delivery.prPlatform, "github");
+  assert.equal(delivery.prNumber, 88);
+  assert.equal(delivery.remoteBranchDeleted, true);
+  assert.equal(delivery.worktreeCleaned, true);
+  assert.equal(delivery.workspaceArchived, true);
+  assert.equal(delivery.previewReleased, true);
+  assert.equal(previewReleasedCalls, 1);
+  assert.deepEqual(archived, ["ws-wt-1"]);
+  assert.equal(calls.some((c) => c.command === "git" && c.args.join(" ").includes(`push origin --delete ${branch}`)), true);
+  assert.equal(calls.some((c) => c.command === "git" && c.args.join(" ").includes(`branch -D ${branch}`)), true);
+  assert.match(delivery.summary, /已自动合并 PR #88/);
 });

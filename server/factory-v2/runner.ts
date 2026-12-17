@@ -34,8 +34,11 @@ import {
   type FactoryV2WatchInput,
 } from "../../shared/factory-v2";
 import {
+  checkPrCiStatus,
   deliverRun,
   discardDelivery,
+  mergePrAndCleanup,
+  openOrUpdatePr,
   resolveProjectRepoRoot,
   type DeliveryCommandRunner,
 } from "./delivery";
@@ -62,11 +65,13 @@ import {
   recordCheckRun,
   recordDiffStats,
   recordPlan,
+  recordPrOpened,
   recordPreview,
   recordProgress,
   recordReview,
   recordStagingDeployment,
   requestChangesFromReview,
+  requeueForCiFailure,
   resumeRun,
   retryRun,
   revisePlan as applyRevisePlan,
@@ -122,11 +127,19 @@ export type FactoryV2RunnerOptions = {
   prepareWorktree?: typeof prepareProjectWorktree;
   deliver?: typeof deliverRun;
   discard?: typeof discardDelivery;
+  openOrUpdatePr?: typeof openOrUpdatePr;
+  checkPrCiStatus?: typeof checkPrCiStatus;
+  mergePrAndCleanup?: typeof mergePrAndCleanup;
+  ciPollIntervalMs?: number;
+  ciPollMaxAttempts?: number;
   detectCommands?: typeof detectVerificationCommands;
   now?: () => string;
   exec?: DeliveryCommandRunner;
   turnTimeoutMs?: number;
 };
+
+const DEFAULT_CI_POLL_INTERVAL_MS = 15_000;
+const DEFAULT_CI_POLL_MAX_ATTEMPTS = 40;
 
 const DEFAULT_TURN_TIMEOUT_MS = 15 * 60_000;
 
@@ -342,6 +355,11 @@ export class FactoryV2Runner {
   private readonly prepareWorktreeImpl: typeof prepareProjectWorktree;
   private readonly deliverImpl: typeof deliverRun;
   private readonly discardImpl: typeof discardDelivery;
+  private readonly openOrUpdatePrImpl: typeof openOrUpdatePr;
+  private readonly checkPrCiStatusImpl: typeof checkPrCiStatus;
+  private readonly mergePrAndCleanupImpl: typeof mergePrAndCleanup;
+  private readonly ciPollIntervalMs: number;
+  private readonly ciPollMaxAttempts: number;
   private readonly detectCommandsImpl: typeof detectVerificationCommands;
   private readonly readSettingsImpl: () => Promise<FactoryV2Settings>;
   private readonly notifications?: PluginNotifications;
@@ -374,6 +392,11 @@ export class FactoryV2Runner {
     this.prepareWorktreeImpl = options.prepareWorktree ?? prepareProjectWorktree;
     this.deliverImpl = options.deliver ?? deliverRun;
     this.discardImpl = options.discard ?? discardDelivery;
+    this.openOrUpdatePrImpl = options.openOrUpdatePr ?? openOrUpdatePr;
+    this.checkPrCiStatusImpl = options.checkPrCiStatus ?? checkPrCiStatus;
+    this.mergePrAndCleanupImpl = options.mergePrAndCleanup ?? mergePrAndCleanup;
+    this.ciPollIntervalMs = options.ciPollIntervalMs ?? DEFAULT_CI_POLL_INTERVAL_MS;
+    this.ciPollMaxAttempts = options.ciPollMaxAttempts ?? DEFAULT_CI_POLL_MAX_ATTEMPTS;
     this.detectCommandsImpl = options.detectCommands ?? detectVerificationCommands;
     this.now = options.now ?? (() => new Date().toISOString());
     this.exec = options.exec;
@@ -386,6 +409,41 @@ export class FactoryV2Runner {
       onRunChecks: (agentId, input) => this.handleToolRunChecks(agentId, input),
       onSubmitBuild: (agentId, input) => this.handleToolSubmitBuild(agentId, input),
       onSubmitReview: (agentId, input) => this.handleToolSubmitReview(agentId, input),
+      autopilot: {
+        onLaunchAutopilot: (params, paseo) =>
+          this.startRun(
+            {
+              workspaceId: params.workspaceId,
+              sourceAgentId: params.sourceAgentId,
+              title: params.title,
+              requirement: params.requirement,
+              approvedPlan: params.approvedPlan,
+              baseBranch: params.baseBranch,
+              previewEnvId: params.previewEnvId,
+              stagingEnvId: params.stagingEnvId,
+              autopilot: true,
+              autoMergePr: params.autoMergePr,
+              executionKindHint: params.executionKind,
+              skipPlanConfirm: true,
+            },
+            paseo,
+          ),
+        onGetStatus: async (runId) => {
+          await this.ensureLoaded();
+          if (runId) {
+            const found = this.runs.get(runId);
+            return found ? [structuredClone(found)] : [];
+          }
+          return [...this.runs.values()]
+            .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))
+            .map((run) => structuredClone(run));
+        },
+        onDeployStaging: (runId, stagingEnvId) => this.deployStaging({ runId, stagingEnvId }),
+        onListDockerEnvs: async () => {
+          const settings = await this.readSettings();
+          return settings.dockerEnvironments;
+        },
+      },
     };
   }
 
@@ -782,6 +840,9 @@ export class FactoryV2Runner {
         baseSha: prepared.baseSha,
         executionKind,
         worktreeIsolated: false,
+        autopilot: input.autopilot ?? false,
+        autoMergePr: input.autoMergePr ?? settings.autoMergePr,
+        approvedPlan: input.approvedPlan ?? null,
         previewEnvId: previewEnv?.id ?? null,
         previewEnvName: previewEnv?.name ?? null,
         stagingEnvId: stagingEnv?.id ?? null,
@@ -1487,12 +1548,222 @@ export class FactoryV2Runner {
     });
   }
 
+  private async notifyLeadAgent(run: FactoryRunV2, message: string, paseo: PaseoApi): Promise<void> {
+    const leadId = run.leadAgentId;
+    if (!leadId) return;
+    const slotIds = Object.values(run.slotAgentIds ?? {});
+    if (slotIds.includes(leadId)) return;
+    try {
+      const handle = paseo.agents.ref(leadId);
+      const snap = await handle.refresh().catch(() => null);
+      if (!snap?.agent || snap.agent.archivedAt || snap.agent.status === "closed") return;
+      await handle.send(message, {
+        activeTurnBehavior: "queue",
+        messageId: randomUUID(),
+      });
+    } catch {
+    }
+  }
+
+  private async runAutopilotDeliveryIfEnabled(
+    runId: string,
+    paseo: PaseoApi,
+  ): Promise<boolean> {
+    const current = this.runs.get(runId);
+    if (
+      !current ||
+      !current.autopilot ||
+      current.executionKind !== "git-code" ||
+      current.phase !== "review" ||
+      current.status !== "ready" ||
+      (current.review?.blockers.length ?? 0) > 0
+    ) {
+      return false;
+    }
+
+    const token = this.currentTurnToken(runId);
+    const isCurrent = () => !this.closed && this.currentTurnToken(runId) === token;
+    const meta = this.worktreeMeta.get(runId);
+    const settings = await this.readSettings();
+
+    try {
+      await this.enqueue(runId, async () => {
+        if (!isCurrent()) return;
+        const latest = this.runs.get(runId);
+        if (!latest || latest.phase !== "review" || latest.status !== "ready") return;
+        await this.commitRun(recordProgress(latest, "host", "pr_opening", "正在推送分支并创建 PR…", this.now()));
+      });
+      if (!isCurrent()) return false;
+
+      const latestBeforePr = this.runs.get(runId);
+      if (!latestBeforePr) return false;
+
+      const pr = await this.openOrUpdatePrImpl({
+        run: latestBeforePr,
+        targetBranch: meta?.baseBranch ?? null,
+        exec: this.exec,
+      });
+      if (!isCurrent()) return false;
+
+      await this.enqueue(runId, async () => {
+        if (!isCurrent()) return;
+        const latest = this.runs.get(runId);
+        if (!latest || latest.phase !== "review" || latest.status !== "ready") return;
+        await this.commitRun(
+          recordPrOpened(
+            latest,
+            { prUrl: pr.prUrl, prNumber: pr.prNumber, prPlatform: pr.platform },
+            this.now(),
+          ),
+        );
+      });
+
+      await this.enqueue(runId, async () => {
+        if (!isCurrent()) return;
+        const latest = this.runs.get(runId);
+        if (!latest || latest.phase !== "review" || latest.status !== "ready") return;
+        await this.commitRun(recordProgress(latest, "host", "ci_waiting", "正在等待 PR CI 检查…", this.now()));
+      });
+
+      let ciStatus = await this.checkPrCiStatusImpl({
+        platform: pr.platform,
+        cwd: latestBeforePr.cwd,
+        prNumber: pr.prNumber,
+        branch: pr.branch,
+        exec: this.exec,
+      });
+      let attempts = 1;
+      while (ciStatus.state === "pending" && attempts < this.ciPollMaxAttempts && isCurrent()) {
+        await new Promise((resolve) => setTimeout(resolve, this.ciPollIntervalMs));
+        if (!isCurrent()) return false;
+        ciStatus = await this.checkPrCiStatusImpl({
+          platform: pr.platform,
+          cwd: latestBeforePr.cwd,
+          prNumber: pr.prNumber,
+          branch: pr.branch,
+          exec: this.exec,
+        });
+        attempts += 1;
+      }
+      if (!isCurrent()) return false;
+
+      if (ciStatus.state === "failed") {
+        const latestForCi = this.runs.get(runId);
+        if (latestForCi && latestForCi.reworkRound < latestForCi.maxRework) {
+          await this.enqueue(runId, async () => {
+            if (!isCurrent()) return;
+            const latest = this.runs.get(runId);
+            if (!latest || latest.phase !== "review" || latest.status !== "ready") return;
+            await this.commitRun(requeueForCiFailure(latest, ciStatus.summary, this.now()));
+          });
+          return true;
+        }
+        await this.enqueue(runId, async () => {
+          const latest = this.runs.get(runId);
+          if (!latest || latest.phase !== "review" || latest.status !== "ready") return;
+          await this.commitRun(
+            recordProgress(latest, "host", "ci_failed", `${ciStatus.summary}（已达自动返工上限，请人工处理）`, this.now()),
+          );
+        });
+        return false;
+      }
+
+      if (ciStatus.state === "pending") {
+        await this.enqueue(runId, async () => {
+          const latest = this.runs.get(runId);
+          if (!latest || latest.phase !== "review" || latest.status !== "ready") return;
+          await this.commitRun(recordProgress(latest, "host", "ci_timeout", "CI 等待超时，已停留在待合并状态", this.now()));
+        });
+        return false;
+      }
+
+      const latestReady = this.runs.get(runId);
+      if (!latestReady || !latestReady.autoMergePr || !settings.autoMergePr) {
+        void this.notify({
+          title: "软件工厂｜PR 已就绪待合并",
+          body: `「${latestBeforePr.title}」CI 与独立评审已全部通过：${pr.prUrl ?? pr.branch}`,
+          key: `factory-v2-pr-ready:${runId}:${latestReady?.revision ?? 0}`,
+          open: { type: "workspace", workspaceId: latestBeforePr.workspaceId },
+        });
+        return false;
+      }
+
+      await this.enqueue(runId, async () => {
+        if (!isCurrent()) return;
+        const latest = this.runs.get(runId);
+        if (!latest || latest.phase !== "review" || latest.status !== "ready") return;
+        await this.commitRun(recordProgress(latest, "host", "pr_merging", "CI 与评审通过，正在自动合并并清理现场…", this.now()));
+      });
+      if (!isCurrent()) return false;
+
+      const delivery = await this.mergePrAndCleanupImpl({
+        run: latestReady,
+        platform: pr.platform,
+        prNumber: pr.prNumber,
+        prUrl: pr.prUrl,
+        projectCwd: meta?.projectCwd ?? null,
+        targetBranch: meta?.baseBranch ?? null,
+        mergeMethod: settings.prMergeMethod,
+        deleteRemoteBranch: settings.deleteRemoteBranchOnMerge,
+        cleanupWorktree: settings.cleanupWorktreeOnFinish,
+        releasePreview: settings.releasePreviewOnFinish,
+        onReleasePreview: () => this.hostChecks.releaseRunPreview(runId),
+        ownershipToken: meta?.ownershipToken ?? null,
+        paseo,
+        exec: this.exec,
+        now: this.now,
+      });
+
+      const completed = await this.enqueue(runId, async () => {
+        const latest = this.runs.get(runId);
+        if (!latest || latest.phase !== "review" || latest.status !== "ready") return null;
+        return this.commitRun(completeDelivery(latest, latest.revision, delivery, this.now()));
+      });
+
+      if (completed) {
+        void this.notify({
+          title: "软件工厂｜已全自动合并并清理",
+          body: `「${completed.title}」${delivery.summary}`,
+          key: `factory-v2-autopilot-done:${completed.id}`,
+        });
+        const reportLines = [
+          `[软件工厂全自动交付完成] 「${completed.title}」已完成开发、验证、PR 评审合并与现场清理。`,
+          ...(delivery.prUrl ? [`- PR：${delivery.prUrl}`] : []),
+          `- 结果：${delivery.summary}`,
+          ...(completed.stagingEnvName ? [`- 下一步：如需对外发布到 Staging（${completed.stagingEnvName}），请告诉我或调用 factory_deploy_staging(runId="${completed.id}")。`] : []),
+        ];
+        void this.notifyLeadAgent(completed, reportLines.join("\n"), paseo);
+      }
+      return false;
+    } catch (error) {
+      const detail = formatError(error);
+      await this.enqueue(runId, async () => {
+        const latest = this.runs.get(runId);
+        if (!latest || latest.phase !== "review" || latest.status !== "ready") return;
+        await this.commitRun(
+          recordProgress(latest, "host", "autopilot_paused", `自动 PR/合并阶段暂停（已保留改动供人工处理）：${detail.slice(0, 240)}`, this.now()),
+        );
+      });
+      void this.notify({
+        title: "软件工厂｜自动合并暂停",
+        body: `「${current.title}」自动 PR/合并遇到阻拦：${detail.slice(0, 140)}`,
+        key: `factory-v2-autopilot-pause:${runId}:${current.revision}`,
+        open: { type: "workspace", workspaceId: current.workspaceId },
+      });
+      return false;
+    }
+  }
+
   private async driveRun(runId: string, paseo: PaseoApi): Promise<void> {
     while (!this.closed) {
       let current = this.runs.get(runId);
       if (!current || current.status !== "running" || !current.activeSlot) {
-        if (current && current.phase === "review" && current.status === "ready" && current.preview === null) {
-          await this.syncPreviewIfNeeded(runId);
+        if (current && current.phase === "review" && current.status === "ready") {
+          if (current.preview === null) {
+            await this.syncPreviewIfNeeded(runId);
+          }
+          const requeued = await this.runAutopilotDeliveryIfEnabled(runId, paseo);
+          if (requeued) continue;
         }
         return;
       }

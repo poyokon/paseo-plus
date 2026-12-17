@@ -144,16 +144,20 @@ test("contribution IDs, constants, and Chinese labels match locked v2 specificat
   assert.deepEqual(FACTORY_V2_CONTROL_ACTIONS, ["pause", "resume", "retry"]);
 });
 
-test("factoryV2Settings defines host-scoped v4 settings with Preview and Staging Docker environments", () => {
+test("factoryV2Settings defines host-scoped v5 settings with Preview/Staging Docker and Autopilot merge/cleanup defaults", () => {
   assert.equal(factoryV2Settings.id, FACTORY_V2_SETTINGS_ID);
   assert.equal(factoryV2Settings.scope, "host");
-  assert.equal(factoryV2Settings.version, 4);
+  assert.equal(factoryV2Settings.version, 5);
 
   const defaults = FactoryV2SettingsSchema.parse({});
   assert.deepEqual(defaults, DEFAULT_FACTORY_V2_SETTINGS);
   assert.deepEqual(defaults.slotProfileIds, {});
   assert.equal(defaults.autoOpenPanel, true);
   assert.equal(defaults.cleanupWorktreeOnFinish, true);
+  assert.equal(defaults.autoMergePr, true);
+  assert.equal(defaults.prMergeMethod, "squash");
+  assert.equal(defaults.deleteRemoteBranchOnMerge, true);
+  assert.equal(defaults.releasePreviewOnFinish, true);
   assert.deepEqual(defaults.dockerEnvironments, []);
 
   assert.throws(() => FactoryV2DockerEnvSchema.parse({ id: "bad", name: "Bad", ttlMinutes: 5 }));
@@ -473,6 +477,28 @@ test("FactoryRunV2Schema, CheckRun, Preview, Delivery, Event, Snapshot, Diff, an
     at: "2026-12-17T01:20:00.000Z",
   });
   assert.equal(opsDelivery.mode, "complete-report");
+
+  const autopilotDelivery = FactoryV2DeliverySchema.parse({
+    mode: "push-pr",
+    targetBranch: "main",
+    prUrl: "https://github.com/org/repo/pull/88",
+    prPlatform: "github",
+    prNumber: 88,
+    commitSha: "abcdef0123456789abcdef0123456789abcdef01",
+    merged: true,
+    remoteBranchDeleted: true,
+    worktreeCleaned: true,
+    workspaceArchived: true,
+    previewReleased: true,
+    summary: "已自动合并 PR #88",
+    at: "2026-12-17T05:00:00.000Z",
+  });
+  assert.equal(autopilotDelivery.prPlatform, "github");
+  assert.equal(autopilotDelivery.prNumber, 88);
+  assert.equal(autopilotDelivery.merged, true);
+  assert.equal(autopilotDelivery.remoteBranchDeleted, true);
+  assert.equal(autopilotDelivery.workspaceArchived, true);
+  assert.equal(autopilotDelivery.previewReleased, true);
 
   const legacy = FactoryLegacyRunSummarySchema.parse({
     id: "legacy-1",

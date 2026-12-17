@@ -358,15 +358,16 @@ function extractFilePatch(patch: string, filePath: string): string {
 }
 
 function pipelineStageLabel(run: FactoryRunV2): string {
-  if (run.phase === "done") return "已完成交付";
+  const modeSuffix = run.autopilot && run.phase !== "done" && run.phase !== "canceled" ? " · 全自动" : "";
+  if (run.phase === "done") return run.delivery?.merged ? "已自动合并并清理" : "已完成交付";
   if (run.phase === "canceled") return "已丢弃";
-  if (run.phase === "prepare") return "阶段 1/3 · 调研与规划";
+  if (run.phase === "prepare") return `阶段 1/3 · 调研与规划${modeSuffix}`;
   if (run.phase === "build") {
-    if (run.activeSlot === "reviewer") return "阶段 2/3 · 独立复核";
-    if (run.reworkRound > 0) return `阶段 2/3 · 自动返工 (${run.reworkRound}/${run.maxRework})`;
-    return "阶段 2/3 · 编码与实跑校验";
+    if (run.activeSlot === "reviewer") return `阶段 2/3 · 独立复核${modeSuffix}`;
+    if (run.reworkRound > 0) return `阶段 2/3 · 自动返工 (${run.reworkRound}/${run.maxRework})${modeSuffix}`;
+    return `阶段 2/3 · 编码与实跑校验${modeSuffix}`;
   }
-  return "阶段 3/3 · 验收与交付";
+  return `阶段 3/3 · 验收与交付${modeSuffix}`;
 }
 
 function calloutMetaForRun(
@@ -696,6 +697,17 @@ export function FactoryV2ArtifactBench({
           : t.muted;
   const projectLabel = run.projectName.trim().split("/").at(-1) || run.projectName.trim() || "项目";
   const branchShort = run.branch ? run.branch.replace(/^factory\//, "") : null;
+  const prUrl = safeUrlV2(run.delivery?.prUrl ?? run.prUrl ?? null);
+  const prNumber = run.delivery?.prNumber ?? run.prNumber ?? null;
+  const prPlatform = run.delivery?.prPlatform ?? run.prPlatform ?? null;
+  const cleanupReceiptItems = run.delivery
+    ? [
+        run.delivery.remoteBranchDeleted ? "远程分支 ✓" : null,
+        run.delivery.worktreeCleaned ? "本地 Worktree ✓" : null,
+        run.delivery.workspaceArchived ? "临时工作区归档 ✓" : null,
+        run.delivery.previewReleased ? "Preview 释放 ✓" : null,
+      ].filter((item): item is string => Boolean(item))
+    : [];
   const stagingUrl = safeUrlV2(run.stagingDeployment?.url ?? null);
   const availableStagingEnvs = feed.settings.dockerEnvironments.filter((env) => env.role === "staging");
   const canDeployStaging =
@@ -926,6 +938,21 @@ export function FactoryV2ArtifactBench({
           valueColor={stats.previewUrl ? t.foreground : t.muted}
           onPress={stats.previewUrl ? () => void handleOpenUrl(stats.previewUrl) : undefined}
         />
+        {prUrl || prNumber || (run.autopilot && !isOpsLocal) ? (
+          <GenKeyValueRow
+            theme={theme}
+            label="PR 评审与合并"
+            value={
+              prUrl
+                ? `${prPlatform === "gitea" ? "Gitea" : prPlatform === "github" ? "GitHub" : "PR"}${prNumber ? ` #${prNumber}` : ""} · ${run.delivery?.merged ? "已自动合并" : "打开"} ↗`
+                : run.autoMergePr
+                  ? "复核通过后自动提 PR 并合并"
+                  : "复核通过后自动提 PR"
+            }
+            valueColor={run.delivery?.merged ? t.success : prUrl ? t.foreground : t.muted}
+            onPress={prUrl ? () => void handleOpenUrl(prUrl) : undefined}
+          />
+        ) : null}
         {stagingTargetLabel || run.stagingDeployment ? (
           <GenKeyValueRow
             theme={theme}
@@ -1406,34 +1433,44 @@ export function FactoryV2ArtifactBench({
       {isTerminal ? (
         <View
           style={{
-            ...row,
-            justifyContent: "space-between",
             borderTopWidth: stroke.thin,
             borderTopColor: t.border,
             paddingTop: space.md,
+            gap: space.xs,
           }}
         >
-          <Text style={{ color: t.muted, fontSize: font.small }}>
-            {run.delivery?.prUrl ? `PR: ${run.delivery.prUrl}` : run.phase === "done" ? "任务已完成" : "任务已丢弃"}
-          </Text>
-          <View style={row}>
-            {run.delivery?.prUrl ? (
-              <QuietButton
+          <View style={{ ...row, justifyContent: "space-between" }}>
+            <Text style={{ color: t.muted, fontSize: font.small, flexShrink: 1 }}>
+              {prUrl
+                ? `${run.delivery?.merged ? "PR 已自动合并：" : "PR："}${prNumber ? `#${prNumber} ` : ""}${prUrl}`
+                : run.phase === "done"
+                  ? "任务已完成"
+                  : "任务已丢弃"}
+            </Text>
+            <View style={row}>
+              {prUrl ? (
+                <QuietButton
+                  theme={theme}
+                  icon="ExternalLink"
+                  label="打开 PR"
+                  onPress={() => void handleOpenUrl(prUrl)}
+                />
+              ) : null}
+              <Button
                 theme={theme}
-                icon="ExternalLink"
-                label="打开 PR"
-                onPress={() => void handleOpenUrl(run.delivery?.prUrl ?? null)}
+                size="sm"
+                variant="ghost"
+                label="删除记录"
+                disabled={disabled}
+                onPress={armDelete}
               />
-            ) : null}
-            <Button
-              theme={theme}
-              size="sm"
-              variant="ghost"
-              label="删除记录"
-              disabled={disabled}
-              onPress={armDelete}
-            />
+            </View>
           </View>
+          {cleanupReceiptItems.length > 0 ? (
+            <Text style={{ color: t.success, fontSize: 12, fontWeight: "500" }}>
+              收尾清理：{cleanupReceiptItems.join(" · ")}
+            </Text>
+          ) : null}
         </View>
       ) : null}
 

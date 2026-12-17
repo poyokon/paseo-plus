@@ -7,6 +7,8 @@ import {
   type FactoryRunV2,
   type FactoryV2Delivery,
   type FactoryV2DeliveryMode,
+  type FactoryV2PrMergeMethod,
+  type FactoryV2PrPlatform,
 } from "../../shared/factory-v2";
 import {
   WorkspacePrepError,
@@ -127,6 +129,62 @@ function extractPrUrl(text: string): string | null {
   const match = /https?:\/\/[^\s"'<>]+/i.exec(text);
   return match ? match[0] : null;
 }
+
+function extractPrNumber(url: string | null, fallbackText?: string): number | null {
+  if (url) {
+    const match = /\/pulls?\/(\d+)(?:[/?#]|$)/i.exec(url);
+    if (match) return Number(match[1]);
+  }
+  if (fallbackText) {
+    const match = /#(\d+)\b/.exec(fallbackText);
+    if (match) return Number(match[1]);
+  }
+  return null;
+}
+
+export type OpenOrUpdatePrInput = {
+  run: DeliverRunInput["run"] & Partial<Pick<FactoryRunV2, "preview" | "prUrl" | "prNumber">>;
+  targetBranch?: string | null;
+  prTitle?: string | null;
+  prBody?: string | null;
+  exec?: DeliveryCommandRunner;
+};
+
+export type OpenOrUpdatePrResult = {
+  platform: FactoryV2PrPlatform;
+  prUrl: string | null;
+  prNumber: number | null;
+  branch: string;
+  commitSha: string;
+};
+
+export type PrCiStatusResult = {
+  state: "passed" | "pending" | "failed";
+  passedCount: number;
+  failedChecks: string[];
+  pendingChecks: string[];
+  summary: string;
+};
+
+export type MergePrAndCleanupInput = {
+  run: DeliverRunInput["run"] & Partial<Pick<FactoryRunV2, "prUrl" | "prNumber" | "prPlatform">>;
+  platform: FactoryV2PrPlatform;
+  prNumber: number | null;
+  prUrl: string | null;
+  projectCwd?: string | null;
+  targetBranch?: string | null;
+  mergeMethod?: FactoryV2PrMergeMethod;
+  deleteRemoteBranch?: boolean;
+  cleanupWorktree?: boolean;
+  releasePreview?: boolean;
+  onReleasePreview?: () => Promise<void>;
+  ownershipToken?: string | null;
+  paseo?: WorkspacePrepPaseoApi;
+  exec?: DeliveryCommandRunner;
+  now?: () => string;
+};
+
+const PROTECTED_BRANCH_NAMES = new Set(["main", "master", "develop", "dev", "release", "production"]);
 
 function buildDefaultPrBody(run: DeliverRunInput["run"], note?: string | null): string {
   const lines: string[] = [];
@@ -431,11 +489,312 @@ export async function deliverRun(input: DeliverRunInput): Promise<FactoryV2Deliv
     mode,
     targetBranch,
     prUrl,
+    prPlatform: remote.platform,
+    prNumber: extractPrNumber(prUrl, `${prResult.stdout}\n${prResult.stderr}`),
     commitSha,
+    merged: false,
+    remoteBranchDeleted: false,
     worktreeCleaned: cleanup.cleaned,
+    workspaceArchived: cleanup.cleaned && Boolean(input.paseo),
+    previewReleased: false,
     summary: prUrl
       ? `已推送分支 ${branch} 并创建 PR：${prUrl}${cleanSuffix}`
       : `已推送分支 ${branch} 并创建 PR${cleanSuffix}`,
+    at: nowIso,
+  });
+}
+
+export async function openOrUpdatePr(input: OpenOrUpdatePrInput): Promise<OpenOrUpdatePrResult> {
+  const exec = input.exec ?? defaultExec;
+  const worktreeCwd = await realpath(input.run.cwd).catch(() => resolve(input.run.cwd));
+  const remoteUrl = await git(exec, worktreeCwd, ["remote", "get-url", "origin"]).catch(() => "");
+  if (!remoteUrl) {
+    throw new Error("未配置 origin 远程仓库，无法自动推送分支并创建 PR");
+  }
+  const remote = parseRemotePlatform(remoteUrl);
+  if (!remote) {
+    throw new Error(`无法解析 origin 远程仓库地址：${remoteUrl}`);
+  }
+
+  const commitTitle = `feat: ${input.run.title.replace(/\s+/g, " ").trim().slice(0, 72)}`;
+  const { branch, commitSha } = await ensureWorktreeCommitted(worktreeCwd, commitTitle, exec);
+  await git(exec, worktreeCwd, ["push", "-u", "origin", branch]);
+
+  if (input.run.prUrl && input.run.prNumber) {
+    return {
+      platform: remote.platform,
+      prUrl: input.run.prUrl,
+      prNumber: input.run.prNumber,
+      branch,
+      commitSha,
+    };
+  }
+
+  if (remote.platform === "github") {
+    const existing = await exec(
+      "gh",
+      ["pr", "view", branch, "--json", "number,url,state"],
+      worktreeCwd,
+    ).catch(() => null);
+    if (existing?.stdout) {
+      try {
+        const parsed = JSON.parse(existing.stdout) as { number?: number; url?: string; state?: string };
+        if (parsed.url && parsed.state !== "CLOSED" && parsed.state !== "MERGED") {
+          return {
+            platform: "github",
+            prUrl: parsed.url,
+            prNumber: typeof parsed.number === "number" ? parsed.number : extractPrNumber(parsed.url),
+            branch,
+            commitSha,
+          };
+        }
+      } catch {
+      }
+    }
+  }
+
+  const title = input.prTitle?.trim() || input.run.title;
+  const previewLine = input.run.preview?.url ? `\n\n## Preview\n${input.run.preview.url}` : "";
+  const body = (input.prBody?.trim() || buildDefaultPrBody(input.run)) + previewLine;
+  const targetBranch = input.targetBranch?.trim() || null;
+  const prCli = remote.platform === "github" ? "gh" : "gt";
+  const prArgs = [
+    "pr",
+    "create",
+    "--title",
+    title,
+    "--body",
+    body,
+    "--head",
+    branch,
+    ...(targetBranch ? ["--base", targetBranch] : []),
+  ];
+  const prResult = await exec(prCli, prArgs, worktreeCwd);
+  const combined = `${prResult.stdout}\n${prResult.stderr}`;
+  const prUrl = extractPrUrl(combined);
+  const prNumber = extractPrNumber(prUrl, combined);
+  return {
+    platform: remote.platform,
+    prUrl,
+    prNumber,
+    branch,
+    commitSha,
+  };
+}
+
+export async function checkPrCiStatus(input: {
+  platform: FactoryV2PrPlatform;
+  cwd: string;
+  prNumber: number | null;
+  branch: string;
+  exec?: DeliveryCommandRunner;
+}): Promise<PrCiStatusResult> {
+  const exec = input.exec ?? defaultExec;
+  const ref = input.prNumber !== null ? String(input.prNumber) : input.branch;
+
+  if (input.platform === "github") {
+    const res = await exec(
+      "gh",
+      ["pr", "view", ref, "--json", "statusCheckRollup"],
+      input.cwd,
+    );
+    const parsed = JSON.parse(res.stdout || "{}") as {
+      statusCheckRollup?: Array<{
+        name?: string;
+        context?: string;
+        status?: string;
+        state?: string;
+        conclusion?: string | null;
+      }>;
+    };
+    const items = parsed.statusCheckRollup ?? [];
+    if (items.length === 0) {
+      return { state: "passed", passedCount: 0, failedChecks: [], pendingChecks: [], summary: "无必需 CI 检查项" };
+    }
+    const failedChecks: string[] = [];
+    const pendingChecks: string[] = [];
+    let passedCount = 0;
+    for (const item of items) {
+      const name = item.name || item.context || "check";
+      const conclusion = (item.conclusion ?? "").toUpperCase();
+      const status = (item.status ?? "").toUpperCase();
+      const state = (item.state ?? "").toUpperCase();
+      if (
+        conclusion === "FAILURE" ||
+        conclusion === "TIMED_OUT" ||
+        conclusion === "CANCELLED" ||
+        conclusion === "ACTION_REQUIRED" ||
+        conclusion === "STARTUP_FAILURE" ||
+        state === "FAILURE" ||
+        state === "ERROR"
+      ) {
+        failedChecks.push(name);
+      } else if (
+        status === "QUEUED" ||
+        status === "IN_PROGRESS" ||
+        status === "PENDING" ||
+        status === "WAITING" ||
+        status === "EXPECTED" ||
+        (!conclusion && state === "PENDING")
+      ) {
+        pendingChecks.push(name);
+      } else {
+        passedCount += 1;
+      }
+    }
+    if (failedChecks.length > 0) {
+      return {
+        state: "failed",
+        passedCount,
+        failedChecks,
+        pendingChecks,
+        summary: `CI 失败（${failedChecks.join(", ")}）`,
+      };
+    }
+    if (pendingChecks.length > 0) {
+      return {
+        state: "pending",
+        passedCount,
+        failedChecks,
+        pendingChecks,
+        summary: `CI 运行中（${pendingChecks.length} 项进行中）`,
+      };
+    }
+    return {
+      state: "passed",
+      passedCount,
+      failedChecks,
+      pendingChecks,
+      summary: `CI 全部通过（${passedCount} 项）`,
+    };
+  }
+
+  const giteaRes = await exec("gt", ["pr", "checks", ref], input.cwd).catch(() => null);
+  if (!giteaRes) {
+    return { state: "passed", passedCount: 0, failedChecks: [], pendingChecks: [], summary: "Gitea 无 CI 检查或已就绪" };
+  }
+  const lines = giteaRes.stdout
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  const failedChecks: string[] = [];
+  const pendingChecks: string[] = [];
+  let passedCount = 0;
+  for (const line of lines) {
+    const lower = line.toLowerCase();
+    if (lower.includes("fail") || lower.includes("error")) {
+      failedChecks.push(line.slice(0, 80));
+    } else if (lower.includes("pending") || lower.includes("running") || lower.includes("queued") || lower.includes("waiting")) {
+      pendingChecks.push(line.slice(0, 80));
+    } else if (lower.includes("pass") || lower.includes("success")) {
+      passedCount += 1;
+    }
+  }
+  if (failedChecks.length > 0) {
+    return { state: "failed", passedCount, failedChecks, pendingChecks, summary: `Gitea CI 失败（${failedChecks.length} 项）` };
+  }
+  if (pendingChecks.length > 0) {
+    return { state: "pending", passedCount, failedChecks, pendingChecks, summary: `Gitea CI 运行中（${pendingChecks.length} 项）` };
+  }
+  return { state: "passed", passedCount, failedChecks, pendingChecks, summary: passedCount > 0 ? `Gitea CI 通过（${passedCount} 项）` : "Gitea CI 已通过" };
+}
+
+export async function mergePrAndCleanup(input: MergePrAndCleanupInput): Promise<FactoryV2Delivery> {
+  const exec = input.exec ?? defaultExec;
+  const nowIso = (input.now ?? (() => new Date().toISOString()))();
+  const worktreeCwd = await realpath(input.run.cwd).catch(() => resolve(input.run.cwd));
+  const projectCwd = input.projectCwd?.trim()
+    ? await realpath(input.projectCwd).catch(() => resolve(input.projectCwd!))
+    : await resolveProjectRepoRoot(worktreeCwd, exec);
+  const branch = input.run.branch?.trim() || (await git(exec, worktreeCwd, ["symbolic-ref", "--quiet", "--short", "HEAD"]));
+  const commitSha = await git(exec, worktreeCwd, ["rev-parse", "HEAD"]).catch(() => input.run.build?.commitSha ?? null);
+  const mergeMethod: FactoryV2PrMergeMethod = input.mergeMethod ?? "squash";
+  const deleteRemote = input.deleteRemoteBranch !== false;
+  const shouldCleanupWorktree = input.cleanupWorktree !== false && input.run.worktreeIsolated !== false;
+  const shouldReleasePreview = input.releasePreview !== false;
+  const ref = input.prNumber !== null ? String(input.prNumber) : branch;
+
+  if (input.platform === "github") {
+    const mergeArgs = [
+      "pr",
+      "merge",
+      ref,
+      `--${mergeMethod}`,
+    ];
+    await exec("gh", mergeArgs, worktreeCwd);
+  } else {
+    const mergeArgs = [
+      "pr",
+      "merge",
+      ref,
+      "--style",
+      mergeMethod,
+      ...(deleteRemote ? ["--delete-branch"] : []),
+    ];
+    await exec("gt", mergeArgs, worktreeCwd);
+  }
+
+  let remoteBranchDeleted = false;
+  if (deleteRemote) {
+    try {
+      await git(exec, projectCwd, ["push", "origin", "--delete", branch]);
+      remoteBranchDeleted = true;
+    } catch (error) {
+      const detail = errorDetail(error).toLowerCase();
+      if (detail.includes("remote ref does not exist") || detail.includes("not found")) {
+        remoteBranchDeleted = true;
+      }
+    }
+  }
+
+  let previewReleased = false;
+  if (shouldReleasePreview && input.onReleasePreview) {
+    try {
+      await input.onReleasePreview();
+      previewReleased = true;
+    } catch {
+      previewReleased = false;
+    }
+  }
+
+  const cleanup = await maybeCleanupWorktree({
+    shouldCleanup: shouldCleanupWorktree,
+    workspaceId: input.run.workspaceId,
+    cwd: worktreeCwd,
+    projectCwd,
+    branch,
+    ownershipToken: input.ownershipToken,
+    paseo: input.paseo,
+    exec,
+  });
+
+  if (cleanup.cleaned && branch && !PROTECTED_BRANCH_NAMES.has(branch.toLowerCase())) {
+    const mainHead = await git(exec, projectCwd, ["symbolic-ref", "--quiet", "--short", "HEAD"]).catch(() => "");
+    if (mainHead !== branch) {
+      await git(exec, projectCwd, ["branch", "-D", branch]).catch(() => "");
+    }
+  }
+
+  const receiptParts = [
+    remoteBranchDeleted ? "已删远程分支" : null,
+    cleanup.cleaned ? "已清本地 Worktree 与临时分支" : null,
+    cleanup.cleaned && Boolean(input.paseo) ? "已归档临时工作区" : null,
+    previewReleased ? "已释放 Preview 容器" : null,
+  ].filter(Boolean);
+
+  return FactoryV2DeliverySchema.parse({
+    mode: "push-pr",
+    targetBranch: input.targetBranch ?? null,
+    prUrl: input.prUrl,
+    prPlatform: input.platform,
+    prNumber: input.prNumber,
+    commitSha,
+    merged: true,
+    remoteBranchDeleted,
+    worktreeCleaned: cleanup.cleaned,
+    workspaceArchived: cleanup.cleaned && Boolean(input.paseo),
+    previewReleased,
+    summary: `已自动合并 PR${input.prNumber ? ` #${input.prNumber}` : ""}${receiptParts.length > 0 ? `（${receiptParts.join(" · ")}）` : ""}`,
     at: nowIso,
   });
 }

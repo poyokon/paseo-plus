@@ -36,6 +36,7 @@ const { FACTORY_V2_RUN_LABEL, FACTORY_V2_SLOT_LABEL } = await import("../../shar
 const {
   createFactoryV2OpenHook,
   createFactoryV2Tools,
+  FACTORY_V2_AUTOPILOT_PROMPT_MARKER,
   FACTORY_V2_LIMITS,
   FACTORY_V2_SLOT_PROMPT_MARKERS,
   FACTORY_V2_SLOT_SYSTEM_PROMPTS,
@@ -876,5 +877,134 @@ describe("createFactoryV2OpenHook slot-scoped tool injection", () => {
       ctx,
     );
     assert.equal(second, undefined);
+  });
+
+  test("injects 4 chat-level Autopilot tools into normal user sessions while skipping background and history opens", async () => {
+    const launchCalls: unknown[] = [];
+    const statusCalls: Array<string | undefined> = [];
+    const stagingCalls: Array<{ runId: string; stagingEnvId?: string }> = [];
+    const { handlers } = makeRecordingHandlers();
+    handlers.autopilot = {
+      onLaunchAutopilot: async (params) => {
+        launchCalls.push(params);
+        return {
+          id: "run-ap-1",
+          title: params.title,
+          phase: "build",
+          status: "running",
+          branch: "factory/autopilot-1",
+          autopilot: true,
+          autoMergePr: params.autoMergePr ?? true,
+          previewEnvName: "zy-preview",
+          stagingEnvName: "zy-staging",
+        } as never;
+      },
+      onGetStatus: async (runId) => {
+        statusCalls.push(runId);
+        return [];
+      },
+      onDeployStaging: async (runId, stagingEnvId) => {
+        stagingCalls.push({ runId, stagingEnvId });
+        return {
+          run: { id: runId } as never,
+          deployment: {
+            status: "ready",
+            source: "remote-docker",
+            url: "https://staging.example.com",
+            note: "ready",
+            updatedAt: "2026-12-17T05:00:00.000Z",
+          },
+        };
+      },
+      onListDockerEnvs: async () => [],
+    };
+
+    const tools = createFactoryV2Tools(handlers);
+    assert.deepEqual(
+      tools.autopilotTools.map((t) => t.name),
+      [
+        FACTORY_V2_TOOL_NAMES.launchAutopilot,
+        FACTORY_V2_TOOL_NAMES.autopilotStatus,
+        FACTORY_V2_TOOL_NAMES.deployStaging,
+        FACTORY_V2_TOOL_NAMES.listDockerEnvs,
+      ],
+    );
+    for (const tool of tools.autopilotTools) {
+      const schema = z.toJSONSchema(tool.input);
+      assert.equal(schema.type, "object");
+      assertNoArraySchemaTypes(schema, tool.name);
+    }
+
+    const hook = createFactoryV2OpenHook(handlers);
+    const ctx = makeHookContext();
+
+    assert.equal(
+      await hook({ request: makeOpenRequest({ background: true, labels: {} }) }, ctx),
+      undefined,
+      "Background helper agents must not receive chat-level Autopilot tools",
+    );
+    assert.equal(
+      await hook({ request: makeOpenRequest({ background: false, purpose: "history", labels: {} }) }, ctx),
+      undefined,
+      "History opens must not receive chat-level Autopilot tools",
+    );
+
+    const injected = await hook(
+      { request: makeOpenRequest({ background: false, purpose: "interactive", labels: {} }) },
+      ctx,
+    );
+    assert.ok(injected);
+    assert.deepEqual(
+      injected.tools.map((t) => t.name),
+      [
+        "factory_launch_autopilot",
+        "factory_autopilot_status",
+        "factory_deploy_staging",
+        "factory_list_docker_envs",
+      ],
+    );
+    assert.ok(injected.appendSystemPrompt?.some((chunk) => chunk.includes(FACTORY_V2_AUTOPILOT_PROMPT_MARKER)));
+
+    const secondPass = await hook(
+      {
+        request: makeOpenRequest({
+          background: false,
+          purpose: "interactive",
+          labels: {},
+          tools: injected.tools,
+          appendSystemPrompt: injected.appendSystemPrompt,
+        }),
+      },
+      ctx,
+    );
+    assert.equal(secondPass, undefined);
+
+    const launchTool = injected.tools[0]!;
+    const launchRes = await launchTool.execute(
+      {
+        title: "Add health endpoint",
+        requirement: "Expose /healthz and tests",
+        planSummary: "Add /healthz route with unit tests",
+        steps: ["Add route", "Add tests"],
+        acceptance: ["GET /healthz returns 200"],
+        commands: ["npm test"],
+        autoMergePr: true,
+      },
+      makeToolContext("lead-chat-99"),
+    );
+    assert.equal(launchRes.isError, undefined);
+    assert.equal(launchCalls.length, 1);
+    assert.equal((launchCalls[0] as { sourceAgentId: string }).sourceAgentId, "lead-chat-99");
+    assert.equal((launchCalls[0] as { workspaceId: string }).workspaceId, "ws-1");
+
+    const statusTool = injected.tools[1]!;
+    const statusRes = await statusTool.execute({ runId: "run-ap-1" }, makeToolContext("lead-chat-99"));
+    assert.equal(statusRes.isError, undefined);
+    assert.deepEqual(statusCalls, ["run-ap-1"]);
+
+    const stagingTool = injected.tools[2]!;
+    const stagingRes = await stagingTool.execute({ runId: "run-ap-1", stagingEnvId: "zy-staging" }, makeToolContext("lead-chat-99"));
+    assert.equal(stagingRes.isError, undefined);
+    assert.deepEqual(stagingCalls, [{ runId: "run-ap-1", stagingEnvId: "zy-staging" }]);
   });
 });

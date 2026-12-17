@@ -2223,3 +2223,200 @@ test("Preview and Staging Docker environments bind separately, propagate to prom
   assert.equal(deployed.deployment.url, "https://staging.example.local");
   assert.equal(deployed.run.stagingDeployment?.url, "https://staging.example.local");
 });
+
+test("headless Autopilot launched from chat skips Stage 1, auto-reworks on CI failure, auto-merges PR, runs 4-way cleanup, and notifies lead chat", async (t) => {
+  const dir = await makeTempDir(t);
+  const store = new FactoryV2Store(join(dir, "v2.json"), join(dir, "v1.json"));
+  const hostChecks = createFakeHostChecks();
+  const leadMessages: string[] = [];
+  const prOpenCalls: number[] = [];
+  let ciAttempts = 0;
+  let mergeCalls = 0;
+  let builderAttempts = 0;
+  let reviewerAttempts = 0;
+
+  let runner!: InstanceType<typeof FactoryV2Runner>;
+  const { paseo, createdAgents } = createFakePaseo(
+    () => runner.getToolHandlers(),
+    async ({ agentId, slot, handlers }) => {
+      if (slot === "builder") {
+        builderAttempts += 1;
+        await handlers.onRunChecks(agentId, { command: "npm test", withPreview: true });
+        await handlers.onSubmitBuild(agentId, {
+          summary: `Autopilot build #${builderAttempts}`,
+          changedFiles: ["src/health.ts"],
+          commitSha: builderAttempts === 1 ? "1".repeat(40) : "2".repeat(40),
+        });
+        return;
+      }
+      if (slot === "reviewer") {
+        reviewerAttempts += 1;
+        await handlers.onSubmitReview(agentId, {
+          verdict: "approved",
+          summary: `Review pass #${reviewerAttempts}`,
+          blockers: [],
+          advisories: [],
+          unverified: [],
+          commitSha: builderAttempts === 1 ? "1".repeat(40) : "2".repeat(40),
+        });
+      }
+    },
+  );
+
+  const originalRef = paseo.agents.ref.bind(paseo.agents);
+  (paseo.agents as unknown as { ref: (id: string) => unknown }).ref = (agentId: string) => {
+    if (agentId === "lead-chat-user-1") {
+      return {
+        id: agentId,
+        refresh: async () => ({ agent: { id: agentId, status: "idle", archivedAt: null } }),
+        send: async (msg: string) => {
+          leadMessages.push(msg);
+        },
+        waitForFinish: async () => ({ status: "idle" }),
+        reload: async () => null,
+      };
+    }
+    return originalRef(agentId);
+  };
+
+  runner = new FactoryV2Runner({
+    settings: async () => ({
+      ...DEFAULT_FACTORY_V2_SETTINGS,
+      autoMergePr: true,
+      prMergeMethod: "squash",
+      deleteRemoteBranchOnMerge: true,
+      cleanupWorktreeOnFinish: true,
+      releasePreviewOnFinish: true,
+      dockerEnvironments: [
+        {
+          id: "zy-staging",
+          name: "zy-staging-vm",
+          role: "staging",
+          mode: "ssh",
+          sshHost: "uc-staging",
+          baseDir: "/srv/zy-staging",
+          composeFile: "",
+          networkName: "",
+          previewDomain: "staging.example.local",
+          notes: "",
+          ttlMinutes: 120,
+        },
+      ],
+    }),
+    store,
+    hostChecks: hostChecks.manager,
+    prepareInvestigation: makeFakePrepareInvestigation(dir),
+    prepareWorktree: makeFakePrepareWorktree(dir),
+    openOrUpdatePr: async ({ run }) => {
+      prOpenCalls.push(prOpenCalls.length + 1);
+      return {
+        platform: "github",
+        prUrl: "https://github.com/org/repo/pull/88",
+        prNumber: 88,
+        branch: run.branch ?? "factory/autopilot-health",
+        commitSha: run.build?.commitSha ?? "2".repeat(40),
+      };
+    },
+    checkPrCiStatus: async () => {
+      ciAttempts += 1;
+      if (ciAttempts === 1) {
+        return {
+          state: "failed",
+          passedCount: 1,
+          failedChecks: ["ci-lint"],
+          pendingChecks: [],
+          summary: "CI 失败（ci-lint）",
+        };
+      }
+      return {
+        state: "passed",
+        passedCount: 2,
+        failedChecks: [],
+        pendingChecks: [],
+        summary: "CI 全部通过（2 项）",
+      };
+    },
+    mergePrAndCleanup: async (input) => {
+      mergeCalls += 1;
+      assert.equal(input.platform, "github");
+      assert.equal(input.prNumber, 88);
+      assert.equal(input.mergeMethod, "squash");
+      assert.equal(input.deleteRemoteBranch, true);
+      assert.equal(input.cleanupWorktree, true);
+      assert.equal(input.releasePreview, true);
+      await input.onReleasePreview?.();
+      return {
+        mode: "push-pr",
+        targetBranch: "main",
+        prUrl: input.prUrl,
+        prPlatform: "github",
+        prNumber: 88,
+        commitSha: "2".repeat(40),
+        merged: true,
+        remoteBranchDeleted: true,
+        worktreeCleaned: true,
+        workspaceArchived: true,
+        previewReleased: true,
+        summary: "已自动合并 PR #88（已删远程分支 · 已清本地 Worktree 与临时分支 · 已归档临时工作区 · 已释放 Preview 容器）",
+        at: "2026-12-17T05:30:00.000Z",
+      };
+    },
+    ciPollIntervalMs: 5,
+    ciPollMaxAttempts: 3,
+    now: makeClock(),
+  });
+  t.after(async () => {
+    await runner.close();
+  });
+
+  const autopilotHandlers = runner.getToolHandlers().autopilot;
+  assert.ok(autopilotHandlers, "Runner must expose chat-level autopilot tool handlers");
+
+  const launched = await autopilotHandlers.onLaunchAutopilot(
+    {
+      sourceAgentId: "lead-chat-user-1",
+      workspaceId: "ws-user-chat",
+      title: "Add /healthz endpoint",
+      requirement: "Add health check route and tests",
+      approvedPlan: {
+        summary: "Implement /healthz with unit test",
+        executionKind: "git-code",
+        steps: ["Add /healthz route", "Add unit tests"],
+        acceptance: ["GET /healthz returns 200", "CI passes"],
+        commands: ["npm test"],
+        affectedAreas: ["src/health.ts"],
+        questions: [],
+      },
+      autoMergePr: true,
+    },
+    paseo,
+  );
+  assert.equal(launched.phase, "build", "Approved plan from chat must skip Stage 1 and enter build immediately");
+  assert.equal(launched.autopilot, true);
+  assert.equal(launched.autoMergePr, true);
+  assert.equal(launched.leadAgentId, "lead-chat-user-1");
+
+  await runner.waitForIdle(launched.id);
+  await new Promise((resolve) => setTimeout(resolve, 15));
+
+  const finished = await runner.getRun(launched.id);
+  assert.ok(finished);
+  assert.equal(finished.phase, "done");
+  assert.equal(finished.status, "done");
+  assert.equal(createdAgents.filter((a) => a.slot === "planner").length, 0, "Planner must NEVER run when chat already approved plan");
+  assert.equal(builderAttempts, 2, "Builder must run once initially + once for CI auto-rework");
+  assert.equal(reviewerAttempts, 2, "Reviewer must verify both initial build and CI fix");
+  assert.equal(prOpenCalls.length, 2);
+  assert.equal(ciAttempts, 2);
+  assert.equal(mergeCalls, 1);
+  assert.equal(finished.delivery?.merged, true);
+  assert.equal(finished.delivery?.prNumber, 88);
+  assert.equal(finished.delivery?.remoteBranchDeleted, true);
+  assert.equal(finished.delivery?.worktreeCleaned, true);
+  assert.equal(finished.delivery?.workspaceArchived, true);
+  assert.equal(finished.delivery?.previewReleased, true);
+  assert.equal(leadMessages.length, 1, "Original user chat must receive completion receipt");
+  assert.match(leadMessages[0]!, /全自动交付完成/);
+  assert.match(leadMessages[0]!, /https:\/\/github\.com\/org\/repo\/pull\/88/);
+  assert.match(leadMessages[0]!, /factory_deploy_staging/);
+});

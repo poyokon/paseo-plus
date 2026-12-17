@@ -16,6 +16,7 @@ import {
   type FactoryV2EventActor,
   type FactoryV2ExecutionKind,
   type FactoryV2Plan,
+  type FactoryV2PrPlatform,
   type FactoryV2Preview,
   type FactoryV2ReviewReport,
   type FactoryV2Slot,
@@ -36,6 +37,9 @@ export type CreateRunV2Input = {
   baseSha?: string | null;
   executionKind?: FactoryV2ExecutionKind;
   worktreeIsolated?: boolean;
+  autopilot?: boolean;
+  autoMergePr?: boolean;
+  approvedPlan?: FactoryV2Plan | null;
   previewEnvId?: string | null;
   previewEnvName?: string | null;
   stagingEnvId?: string | null;
@@ -150,6 +154,8 @@ export function createRunV2(input: CreateRunV2Input, nowIso: string): FactoryRun
   }
   const title = deriveTitle(input.title, requirement);
   const maxRework = input.maxRework ?? FACTORY_V2_MAX_REWORK;
+  const parsedApprovedPlan = input.approvedPlan ? FactoryV2PlanSchema.parse(input.approvedPlan) : null;
+  const startsInBuild = Boolean(parsedApprovedPlan);
   const run = FactoryRunV2Schema.parse({
     id: input.id,
     revision: 0,
@@ -158,19 +164,24 @@ export function createRunV2(input: CreateRunV2Input, nowIso: string): FactoryRun
     workspaceId: input.workspaceId,
     workspaceName: input.workspaceName,
     cwd: input.cwd,
-    executionKind: input.executionKind ?? "git-code",
+    executionKind: input.executionKind ?? parsedApprovedPlan?.executionKind ?? "git-code",
     worktreeIsolated: input.worktreeIsolated ?? false,
+    autopilot: input.autopilot ?? false,
+    autoMergePr: input.autoMergePr ?? true,
     previewEnvId: input.previewEnvId ?? null,
     previewEnvName: input.previewEnvName ?? null,
     stagingEnvId: input.stagingEnvId ?? null,
     stagingEnvName: input.stagingEnvName ?? null,
+    prUrl: null,
+    prNumber: null,
+    prPlatform: null,
     branch: input.branch ?? null,
     baseSha: input.baseSha ?? null,
     title,
     requirement,
-    phase: "prepare",
+    phase: startsInBuild ? "build" : "prepare",
     status: "running",
-    plan: null,
+    plan: parsedApprovedPlan,
     planAnswers: {},
     planNote: input.planNote ?? null,
     confirmedConstraints: appendConfirmedConstraints([], input.confirmedConstraints ?? []),
@@ -181,7 +192,7 @@ export function createRunV2(input: CreateRunV2Input, nowIso: string): FactoryRun
     review: null,
     reworkRound: 0,
     maxRework,
-    activeSlot: "planner",
+    activeSlot: startsInBuild ? "builder" : "planner",
     activeAgentId: null,
     leadAgentId: input.leadAgentId ?? null,
     lastError: null,
@@ -358,6 +369,60 @@ export function revisePlan(
   next.activeAgentId = null;
   next.lastError = null;
   appendEvent(next, "user", "plan_revised", trimmed, nowIso);
+  return next;
+}
+
+export function recordPrOpened(
+  run: FactoryRunV2,
+  pr: { prUrl: string | null; prNumber: number | null; prPlatform: FactoryV2PrPlatform },
+  nowIso: string,
+): FactoryRunV2 {
+  assertNotTerminal(run);
+  const next = cloneNext(run, nowIso);
+  next.prUrl = pr.prUrl;
+  next.prNumber = pr.prNumber;
+  next.prPlatform = pr.prPlatform;
+  appendEvent(
+    next,
+    "host",
+    "pr_opened",
+    pr.prUrl ? `已创建 PR (${pr.prPlatform})：${pr.prUrl}` : `已推送分支并创建 PR (${pr.prPlatform})`,
+    nowIso,
+  );
+  return next;
+}
+
+export function requeueForCiFailure(
+  run: FactoryRunV2,
+  failureSummary: string,
+  nowIso: string,
+): FactoryRunV2 {
+  assertNotTerminal(run);
+  if (run.reworkRound >= run.maxRework) {
+    throw new Error("已达自动返工上限，无法继续自动修复 CI");
+  }
+  const next = cloneNext(run, nowIso);
+  next.reworkRound = run.reworkRound + 1;
+  next.phase = "build";
+  next.status = "running";
+  next.activeSlot = "builder";
+  next.activeAgentId = null;
+  next.review = {
+    verdict: "rework",
+    summary: failureSummary,
+    blockers: [failureSummary],
+    advisories: [],
+    unverified: [],
+    commitSha: run.build?.commitSha ?? null,
+    at: nowIso,
+  };
+  appendEvent(
+    next,
+    "host",
+    "ci_rework",
+    `PR CI 失败，自动返工（第 ${next.reworkRound}/${next.maxRework} 轮）：${failureSummary}`,
+    nowIso,
+  );
   return next;
 }
 

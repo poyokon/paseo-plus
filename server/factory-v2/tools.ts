@@ -14,7 +14,10 @@ import {
   FactoryV2ReviewVerdictSchema,
   FactoryV2RiskLevelSchema,
   FactoryV2SlotSchema,
+  type FactoryRunV2,
   type FactoryV2CheckRun,
+  type FactoryV2DockerEnv,
+  type FactoryV2ExecutionKind,
   type FactoryV2Plan,
   type FactoryV2Preview,
   type FactoryV2ReviewVerdict,
@@ -26,7 +29,17 @@ export const FACTORY_V2_TOOL_NAMES = {
   runChecks: "factory_run_checks",
   submitBuild: "factory_submit_build",
   submitReview: "factory_submit_review",
+  launchAutopilot: "factory_launch_autopilot",
+  autopilotStatus: "factory_autopilot_status",
+  deployStaging: "factory_deploy_staging",
+  listDockerEnvs: "factory_list_docker_envs",
 } as const;
+
+export const FACTORY_V2_AUTOPILOT_PROMPT_MARKER = "[paseo-plus:factory-v2:autopilot]";
+export const FACTORY_V2_AUTOPILOT_SYSTEM_PROMPT = `${FACTORY_V2_AUTOPILOT_PROMPT_MARKER}
+When the user discusses a feature or fix in this conversation, propose clear design options first (prefer concise GenUI cards).
+Once the user approves a direction and wants full automated delivery, call ${FACTORY_V2_TOOL_NAMES.launchAutopilot} with the approved plan so the headless pipeline handles isolated worktree creation, coding, host tests, Preview Docker deployment, PR creation (GitHub/Gitea), CI and cross-model PR review, auto-merge, and full cleanup (remote branch, local worktree, temp workspace, Preview container).
+Use ${FACTORY_V2_TOOL_NAMES.autopilotStatus} to check live queue progress, ${FACTORY_V2_TOOL_NAMES.listDockerEnvs} to inspect Preview/Staging Docker environments, and ${FACTORY_V2_TOOL_NAMES.deployStaging} ONLY when the user explicitly requests releasing a verified version to Staging.`;
 
 export type FactoryV2ToolName = (typeof FACTORY_V2_TOOL_NAMES)[keyof typeof FACTORY_V2_TOOL_NAMES];
 
@@ -162,11 +175,46 @@ export interface FactoryV2RunChecksResult {
   previewNote?: string | null;
 }
 
+export const FactoryV2LaunchAutopilotInputSchema = z.object({
+  title: z.string().trim().min(1).max(120),
+  requirement: z.string().trim().min(1),
+  planSummary: z.string().trim().min(1).max(200),
+  steps: z.array(z.string().trim().min(1)).min(1).max(6),
+  acceptance: z.array(z.string().trim().min(1)).min(1).max(6),
+  commands: z.array(z.string().trim().min(1)).max(6).optional(),
+  baseBranch: z.string().trim().min(1).optional(),
+  previewEnvId: z.string().trim().optional(),
+  stagingEnvId: z.string().trim().optional(),
+  autoMergePr: z.boolean().optional(),
+  executionKind: FactoryV2ExecutionKindSchema.optional(),
+});
+
+export type FactoryV2LaunchAutopilotParams = {
+  workspaceId: string;
+  sourceAgentId: string;
+  title: string;
+  requirement: string;
+  approvedPlan: FactoryV2Plan;
+  baseBranch?: string;
+  previewEnvId?: string;
+  stagingEnvId?: string;
+  autoMergePr?: boolean;
+  executionKind?: FactoryV2ExecutionKind;
+};
+
+export interface FactoryV2AutopilotToolHandlers {
+  onLaunchAutopilot(params: FactoryV2LaunchAutopilotParams, paseo: PluginHookContext["paseo"]): Promise<FactoryRunV2>;
+  onGetStatus(runId?: string): Promise<FactoryRunV2[]>;
+  onDeployStaging(runId: string, stagingEnvId?: string): Promise<{ run: FactoryRunV2; deployment: FactoryV2Preview }>;
+  onListDockerEnvs(): Promise<readonly FactoryV2DockerEnv[]>;
+}
+
 export interface FactoryV2ToolHandlers {
   onSubmitPlan(agentId: string, input: FactoryV2SubmitPlanInput): FactoryV2ToolAck | Promise<FactoryV2ToolAck>;
   onRunChecks(agentId: string, input: FactoryV2RunChecksInput): FactoryV2RunChecksResult | Promise<FactoryV2RunChecksResult>;
   onSubmitBuild(agentId: string, input: FactoryV2SubmitBuildInput): FactoryV2ToolAck | Promise<FactoryV2ToolAck>;
   onSubmitReview(agentId: string, input: FactoryV2SubmitReviewInput): FactoryV2ToolAck | Promise<FactoryV2ToolAck>;
+  autopilot?: FactoryV2AutopilotToolHandlers;
 }
 
 export interface FactoryV2ToolSet {
@@ -174,6 +222,7 @@ export interface FactoryV2ToolSet {
   runChecks: AgentToolDefinition;
   submitBuild: AgentToolDefinition;
   submitReview: AgentToolDefinition;
+  autopilotTools: readonly AgentToolDefinition[];
   all: readonly AgentToolDefinition[];
   forSlot(slot: FactoryV2Slot): readonly AgentToolDefinition[];
 }
@@ -471,6 +520,136 @@ export function createFactoryV2Tools(handlers: FactoryV2ToolHandlers): FactoryV2
     },
   });
 
+  const autopilotHandlers = handlers.autopilot;
+  const autopilotTools: AgentToolDefinition[] = autopilotHandlers
+    ? [
+        defineAgentTool({
+          name: FACTORY_V2_TOOL_NAMES.launchAutopilot,
+          title: "启动全自动后台交付流水线",
+          description:
+            "用户确认方案后调用：跳过人工表单，后台全自动完成隔离 Worktree、编码、测试、Preview Docker 预览、PR 创建（GitHub/Gitea）、CI 与跨模型评审、自动合并与现场四项清理，并回传结案摘要。",
+          input: FactoryV2LaunchAutopilotInputSchema,
+          execute: async (input, context) => {
+            const workspaceId = context.agent.workspaceId;
+            if (!workspaceId) {
+              return toolError("当前会话未绑定工作区，无法启动后台交付流水线");
+            }
+            try {
+              const executionKind = input.executionKind ?? "git-code";
+              const approvedPlan: FactoryV2Plan = {
+                summary: input.planSummary.trim(),
+                executionKind,
+                steps: cleanStringList(input.steps),
+                acceptance: cleanStringList(input.acceptance),
+                commands: cleanStringList(input.commands ?? []),
+                affectedAreas: [],
+                questions: [],
+              };
+              const run = await autopilotHandlers.onLaunchAutopilot(
+                {
+                  workspaceId,
+                  sourceAgentId: context.agent.id,
+                  title: input.title.trim(),
+                  requirement: input.requirement.trim(),
+                  approvedPlan,
+                  baseBranch: cleanOptionalText(input.baseBranch),
+                  previewEnvId: input.previewEnvId,
+                  stagingEnvId: input.stagingEnvId,
+                  autoMergePr: input.autoMergePr,
+                  executionKind,
+                },
+                context.paseo,
+              );
+              const payload = {
+                ok: true,
+                runId: run.id,
+                title: run.title,
+                phase: run.phase,
+                status: run.status,
+                autopilot: run.autopilot,
+                autoMergePr: run.autoMergePr,
+                previewEnvName: run.previewEnvName,
+                stagingEnvName: run.stagingEnvName,
+              };
+              return { text: JSON.stringify(payload), structuredContent: payload };
+            } catch (error) {
+              return toolError(formatError(error));
+            }
+          },
+        }),
+        defineAgentTool({
+          name: FACTORY_V2_TOOL_NAMES.autopilotStatus,
+          title: "查询后台交付流水线状态",
+          description: "查询指定 runId 或当前后台交付队列的实时进度、PR 链接、Preview/Staging 地址与清理结果。",
+          input: z.object({
+            runId: z.string().trim().min(1).optional(),
+          }),
+          execute: async (input) => {
+            try {
+              const runs = await autopilotHandlers.onGetStatus(cleanOptionalText(input.runId));
+              const items = runs.slice(0, 10).map((run) => ({
+                id: run.id,
+                title: run.title,
+                phase: run.phase,
+                status: run.status,
+                activeSlot: run.activeSlot,
+                prUrl: run.prUrl ?? run.delivery?.prUrl ?? null,
+                previewUrl: run.preview?.url ?? null,
+                stagingUrl: run.stagingDeployment?.url ?? null,
+                delivery: run.delivery,
+                lastError: run.lastError,
+              }));
+              const payload = { ok: true, count: items.length, runs: items };
+              return { text: JSON.stringify(payload), structuredContent: payload };
+            } catch (error) {
+              return toolError(formatError(error));
+            }
+          },
+        }),
+        defineAgentTool({
+          name: FACTORY_V2_TOOL_NAMES.deployStaging,
+          title: "发布稳定版本到 Staging 环境",
+          description: "仅在用户明确要求对外发布测试时调用：将已验收或已合并的任务发布到配置的 Staging Docker 稳定测试环境。",
+          input: z.object({
+            runId: z.string().trim().min(1),
+            stagingEnvId: z.string().trim().min(1).optional(),
+          }),
+          execute: async (input) => {
+            try {
+              const res = await autopilotHandlers.onDeployStaging(
+                input.runId.trim(),
+                cleanOptionalText(input.stagingEnvId),
+              );
+              const payload = {
+                ok: res.deployment.status === "ready",
+                runId: res.run.id,
+                stagingEnvName: res.run.stagingEnvName,
+                deployment: res.deployment,
+              };
+              return { text: JSON.stringify(payload), structuredContent: payload };
+            } catch (error) {
+              return toolError(formatError(error));
+            }
+          },
+        }),
+        defineAgentTool({
+          name: FACTORY_V2_TOOL_NAMES.listDockerEnvs,
+          title: "查看已配置的 Preview 与 Staging Docker 环境",
+          description: "列出软件工厂中已配置的 Preview（实时预览）与 Staging（稳定测试）Docker 环境。",
+          input: z.object({}),
+          execute: async () => {
+            try {
+              const envs = await autopilotHandlers.onListDockerEnvs();
+              const payload = { ok: true, environments: envs };
+              return { text: JSON.stringify(payload), structuredContent: payload };
+            } catch (error) {
+              return toolError(formatError(error));
+            }
+          },
+        }),
+      ]
+    : [];
+
   const bySlot: Record<FactoryV2Slot, readonly AgentToolDefinition[]> = {
     planner: [submitPlan],
     builder: [runChecks, submitBuild],
@@ -482,6 +661,7 @@ export function createFactoryV2Tools(handlers: FactoryV2ToolHandlers): FactoryV2
     runChecks,
     submitBuild,
     submitReview,
+    autopilotTools,
     all: [submitPlan, runChecks, submitBuild, submitReview],
     forSlot(slot: FactoryV2Slot): readonly AgentToolDefinition[] {
       return bySlot[slot];
@@ -497,7 +677,21 @@ export function createFactoryV2OpenHook(handlers: FactoryV2ToolHandlers): Factor
     }
     const runId = request.labels[FACTORY_V2_RUN_LABEL];
     if (!runId) {
-      return;
+      if (tools.autopilotTools.length === 0 || request.background) {
+        return;
+      }
+      const existingNames = new Set(request.tools.map((tool) => tool.name));
+      const missingTools = tools.autopilotTools.filter((tool) => !existingNames.has(tool.name));
+      const existingPrompts = request.appendSystemPrompt ?? [];
+      const hasPrompt = existingPrompts.some((chunk) => chunk.includes(FACTORY_V2_AUTOPILOT_PROMPT_MARKER));
+      if (missingTools.length === 0 && hasPrompt) {
+        return;
+      }
+      return {
+        ...request,
+        ...(hasPrompt ? {} : { appendSystemPrompt: [...existingPrompts, FACTORY_V2_AUTOPILOT_SYSTEM_PROMPT] }),
+        tools: missingTools.length > 0 ? [...request.tools, ...missingTools] : request.tools,
+      };
     }
     const parsedSlot = FactoryV2SlotSchema.safeParse(request.labels[FACTORY_V2_SLOT_LABEL]);
     if (!parsedSlot.success) {

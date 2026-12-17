@@ -177,6 +177,7 @@ function StartModalForm({
   const [selectedProjectId, setSelectedProjectId] = useState<string | null>(initialProjectId ?? null);
   const [selectedPreviewEnvId, setSelectedPreviewEnvId] = useState<string | null>(null);
   const [selectedStagingEnvId, setSelectedStagingEnvId] = useState<string | null>(null);
+  const [autopilot, setAutopilot] = useState(true);
   const [title, setTitle] = useState("");
   const [requirement, setRequirement] = useState("");
   const [baseBranch, setBaseBranch] = useState("");
@@ -232,6 +233,8 @@ function StartModalForm({
         requirement: requirement.trim(),
         baseBranch: isGit ? baseBranch.trim() || undefined : undefined,
         executionKindHint: isGit ? undefined : "ops-local",
+        autopilot: isGit ? autopilot : false,
+        autoMergePr: isGit && autopilot ? feed.settings.autoMergePr : false,
         ...(previewEnvs.length > 0 ? { previewEnvId: effectivePreviewEnvId } : {}),
         ...(stagingEnvs.length > 0 ? { stagingEnvId: effectiveStagingEnvId } : {}),
       });
@@ -361,6 +364,48 @@ function StartModalForm({
             editable={!disabled}
             style={fieldStyle(theme)}
           />
+        </View>
+
+        <View style={{ gap: space.xs }}>
+          <Text style={{ color: t.muted, fontSize: font.small, fontWeight: "500" }}>
+            交付模式（仅代码改动生效）
+          </Text>
+          <View style={row}>
+            {[
+              { value: true, label: "全自动交付（编码 → PR → 自动合并 → 清理）" },
+              { value: false, label: "仅跑到验收待确认" },
+            ].map((option) => {
+              const selected = autopilot === option.value;
+              return (
+                <Pressable
+                  key={option.value ? "autopilot" : "manual"}
+                  accessibilityRole="button"
+                  accessibilityState={{ selected, disabled }}
+                  disabled={disabled}
+                  onPress={() => setAutopilot(option.value)}
+                  style={({ pressed }) => ({
+                    paddingHorizontal: 11,
+                    paddingVertical: 6,
+                    borderRadius: radius.small,
+                    borderWidth: stroke.thin,
+                    borderColor: selected ? t.foreground : t.border,
+                    backgroundColor: selected ? t.foreground : t.surface1,
+                    opacity: disabled ? 0.45 : pressed ? 0.8 : 1,
+                  })}
+                >
+                  <Text
+                    style={{
+                      color: selected ? t.surface0 : t.foreground,
+                      fontSize: font.small,
+                      fontWeight: selected ? "600" : "400",
+                    }}
+                  >
+                    {option.label}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </View>
         </View>
 
         {previewEnvs.length > 0 ? (

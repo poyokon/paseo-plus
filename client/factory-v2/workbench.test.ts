@@ -877,6 +877,8 @@ test("Start modal allows both Git and non-Git directory projects with on-demand 
     requirement: "梳理本地日志并输出巡检报告",
     baseBranch: undefined,
     executionKindHint: "ops-local",
+    autopilot: false,
+    autoMergePr: false,
   });
   assert.equal(startedRuns.length, 1);
   assert.equal(modalOpen, false);
@@ -922,6 +924,8 @@ test("Start modal allows both Git and non-Git directory projects with on-demand 
     requirement: "新增极简聚焦看板",
     baseBranch: "main",
     executionKindHint: undefined,
+    autopilot: true,
+    autoMergePr: true,
   });
   assert.equal(startedRuns.length, 2);
   assert.equal(modalOpen, false);
@@ -1398,12 +1402,17 @@ test("3-slot Settings Screen displays dual-model cross-review indicator, manages
 
   let tree = renderSettings();
   const selects = findAll(tree, (vnode) => vnode.type === "SettingsSelect");
-  assert.equal(selects.length, 3);
+  assert.equal(selects.length, 4);
   assert.equal(selects[0]!.props.label, "规划 (planner)");
   assert.equal(selects[1]!.props.label, "编码 (builder)");
   assert.equal(selects[2]!.props.label, "独立复核 (reviewer)");
+  assert.equal(selects[3]!.props.label, "PR 合并方式");
 
   const initText = collectText(tree);
+  assert.ok(initText.includes("自动交付与收尾"));
+  assert.ok(initText.includes("CI 全绿且复核通过后自动合并 PR"));
+  assert.ok(initText.includes("合并后删除远程开发分支"));
+  assert.ok(initText.includes("完成后释放 Preview 预览容器"));
   assert.ok(
     initText.includes("已用不同模型分工：主程开发 写代码，独立复核官 把关"),
     `Expected dual-model cross-review indicator, got: ${initText}`,
@@ -1748,4 +1757,61 @@ test("FactoryV2SidebarItem renders colored dot counters for running, waiting, an
   const emptyRow = findAll(emptyTree, (vnode) => vnode.type === "SidebarRow")[0];
   assert.ok(emptyRow);
   assert.equal(emptyRow.props.trailing, null);
+});
+
+test("Artifact Bench displays Autopilot PR auto-merge status, 4-way cleanup receipt, and explicit Staging deploy button", async () => {
+  const mergedRun = makeRun("run-autopilot-done", {
+    phase: "done",
+    status: "done",
+    autopilot: true,
+    autoMergePr: true,
+    prPlatform: "github",
+    prNumber: 88,
+    prUrl: "https://github.com/org/repo/pull/88",
+    stagingEnvId: "zy-staging",
+    stagingEnvName: "zy-staging-vm",
+    delivery: {
+      mode: "push-pr",
+      targetBranch: "main",
+      prUrl: "https://github.com/org/repo/pull/88",
+      prPlatform: "github",
+      prNumber: 88,
+      commitSha: "abcdef0123456789",
+      merged: true,
+      remoteBranchDeleted: true,
+      worktreeCleaned: true,
+      workspaceArchived: true,
+      previewReleased: true,
+      summary: "已自动合并 PR #88",
+      at: "2026-12-17T05:30:00.000Z",
+    },
+  });
+
+  const h = createWorkbenchHarness({ runs: [mergedRun] });
+  const { FactoryV2ArtifactBench } = h.artifactBenchMod as {
+    FactoryV2ArtifactBench: (props: Record<string, unknown>) => unknown;
+  };
+  const tree = h.renderer.render({
+    type: FactoryV2ArtifactBench,
+    key: mergedRun.id,
+    props: {
+      theme: baseTheme,
+      run: mergedRun,
+      readOnly: false,
+      onOpenAgent() {},
+    },
+  });
+  const text = collectText(tree);
+  assert.ok(text.includes("已自动合并并清理"));
+  assert.ok(text.includes("PR 评审与合并"));
+  assert.ok(text.includes("GitHub #88 · 已自动合并 ↗"));
+  assert.ok(text.includes("远程分支 ✓"));
+  assert.ok(text.includes("本地 Worktree ✓"));
+  assert.ok(text.includes("临时工作区归档 ✓"));
+  assert.ok(text.includes("Preview 释放 ✓"));
+  assert.ok(text.includes("发布到 Staging"));
+
+  await (findPressableByText(tree, "GitHub #88 · 已自动合并 ↗").props.onPress as () => Promise<void>)();
+  assert.deepEqual(h.calls.openExternalUrl, ["https://github.com/org/repo/pull/88"]);
+  h.cleanupRefs(tree);
 });

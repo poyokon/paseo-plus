@@ -105,6 +105,19 @@ export const FactoryV2ProfileInfoSchema = z.object({
 });
 export type FactoryV2ProfileInfo = z.infer<typeof FactoryV2ProfileInfoSchema>;
 
+export const FACTORY_V2_PR_PLATFORMS = ["github", "gitea"] as const;
+export const FactoryV2PrPlatformSchema = z.enum(FACTORY_V2_PR_PLATFORMS);
+export type FactoryV2PrPlatform = z.infer<typeof FactoryV2PrPlatformSchema>;
+
+export const FACTORY_V2_PR_MERGE_METHODS = ["squash", "rebase", "merge"] as const;
+export const FactoryV2PrMergeMethodSchema = z.enum(FACTORY_V2_PR_MERGE_METHODS);
+export type FactoryV2PrMergeMethod = z.infer<typeof FactoryV2PrMergeMethodSchema>;
+export const FACTORY_V2_PR_MERGE_METHOD_LABELS: Record<FactoryV2PrMergeMethod, string> = {
+  squash: "Squash 压缩合并",
+  rebase: "Rebase 变基合并",
+  merge: "Merge 合并提交",
+};
+
 export const FACTORY_V2_DOCKER_ROLES = ["preview", "staging"] as const;
 export const FactoryV2DockerRoleSchema = z.enum(FACTORY_V2_DOCKER_ROLES);
 export type FactoryV2DockerRole = z.infer<typeof FactoryV2DockerRoleSchema>;
@@ -152,7 +165,11 @@ export type FactoryV2DockerProbeResult = z.infer<typeof FactoryV2DockerProbeResu
 export const FactoryV2SettingsSchema = z.object({
   slotProfileIds: z.partialRecord(FactoryV2SlotSchema, nullableString).default({}),
   autoOpenPanel: z.boolean().default(true),
+  autoMergePr: z.boolean().default(true),
+  prMergeMethod: FactoryV2PrMergeMethodSchema.default("squash"),
+  deleteRemoteBranchOnMerge: z.boolean().default(true),
   cleanupWorktreeOnFinish: z.boolean().default(true),
+  releasePreviewOnFinish: z.boolean().default(true),
   dockerEnvironments: z.array(FactoryV2DockerEnvSchema).default([]),
 });
 export type FactoryV2Settings = z.infer<typeof FactoryV2SettingsSchema>;
@@ -187,7 +204,7 @@ function readOptionalProfileId(value: unknown): string | null | undefined {
 
 export function migrateFactoryV2Settings(values: unknown, fromVersion: number): FactoryV2Settings {
   if (!isRecord(values)) return DEFAULT_FACTORY_V2_SETTINGS;
-  if (fromVersion >= 4) {
+  if (fromVersion >= 5) {
     const parsed = FactoryV2SettingsSchema.safeParse(values);
     if (parsed.success) return parsed.data;
   }
@@ -208,12 +225,20 @@ export function migrateFactoryV2Settings(values: unknown, fromVersion: number): 
     }
   }
 
+  const mergeMethod = FactoryV2PrMergeMethodSchema.safeParse(values.prMergeMethod);
+
   return FactoryV2SettingsSchema.parse({
     slotProfileIds,
     autoOpenPanel: typeof values.autoOpenPanel === "boolean" ? values.autoOpenPanel : undefined,
+    autoMergePr: typeof values.autoMergePr === "boolean" ? values.autoMergePr : undefined,
+    prMergeMethod: mergeMethod.success ? mergeMethod.data : undefined,
+    deleteRemoteBranchOnMerge:
+      typeof values.deleteRemoteBranchOnMerge === "boolean" ? values.deleteRemoteBranchOnMerge : undefined,
     cleanupWorktreeOnFinish: typeof values.cleanupWorktreeOnFinish === "boolean"
       ? values.cleanupWorktreeOnFinish
       : undefined,
+    releasePreviewOnFinish:
+      typeof values.releasePreviewOnFinish === "boolean" ? values.releasePreviewOnFinish : undefined,
     dockerEnvironments,
   });
 }
@@ -221,7 +246,7 @@ export function migrateFactoryV2Settings(values: unknown, fromVersion: number): 
 export const factoryV2Settings = defineSettings({
   id: FACTORY_V2_SETTINGS_ID,
   scope: "host",
-  version: 4,
+  version: 5,
   schema: FactoryV2SettingsSchema,
   migrate: migrateFactoryV2Settings,
 });
@@ -320,8 +345,14 @@ export const FactoryV2DeliverySchema = z.object({
   mode: FactoryV2DeliveryModeSchema,
   targetBranch: nullableString,
   prUrl: nullableString,
+  prPlatform: FactoryV2PrPlatformSchema.nullable().optional(),
+  prNumber: z.number().int().positive().nullable().optional(),
   commitSha: nullableString,
+  merged: z.boolean().optional(),
+  remoteBranchDeleted: z.boolean().optional(),
   worktreeCleaned: z.boolean(),
+  workspaceArchived: z.boolean().optional(),
+  previewReleased: z.boolean().optional(),
   summary: z.string(),
   at: z.string(),
 });
@@ -363,10 +394,15 @@ export const FactoryRunV2Schema = z.object({
   cwd: z.string().min(1),
   executionKind: FactoryV2ExecutionKindSchema.default("git-code"),
   worktreeIsolated: z.boolean().default(true),
+  autopilot: z.boolean().default(false),
+  autoMergePr: z.boolean().default(true),
   previewEnvId: nullableString.default(null),
   previewEnvName: nullableString.default(null),
   stagingEnvId: nullableString.default(null),
   stagingEnvName: nullableString.default(null),
+  prUrl: nullableString.default(null),
+  prNumber: z.number().int().positive().nullable().default(null),
+  prPlatform: FactoryV2PrPlatformSchema.nullable().default(null),
   branch: nullableString.default(null),
   baseSha: nullableString.default(null),
   title: z.string(),
@@ -497,6 +533,9 @@ export const factoryV2StartRunRpc = defineRpc({
     baseBranch: z.string().trim().min(1).optional(),
     previewEnvId: nullableString.optional(),
     stagingEnvId: nullableString.optional(),
+    autopilot: z.boolean().optional(),
+    autoMergePr: z.boolean().optional(),
+    approvedPlan: FactoryV2PlanSchema.optional(),
     skipPlanConfirm: z.boolean().optional(),
   }).refine(
     (value) => Boolean(value.projectId || value.workspaceId),
