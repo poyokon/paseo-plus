@@ -1,5 +1,6 @@
 import { useRpc, useSettings, type PluginSurfaceProps } from "@getpaseo/plugin/client";
 import {
+  Icon,
   SettingsCard,
   SettingsSection,
   SettingsSelect,
@@ -8,20 +9,26 @@ import {
   useToast,
 } from "@getpaseo/plugin/client/ui";
 import { useState } from "react";
-import { Text, View } from "react-native";
+import { Pressable, Text, View } from "react-native";
 import {
   DEFAULT_FACTORY_V2_SETTINGS,
+  FACTORY_V2_DOCKER_MODES,
+  FACTORY_V2_DOCKER_MODE_LABELS,
   FACTORY_V2_SLOTS,
   FACTORY_V2_SLOT_LABELS,
+  FactoryV2DockerEnvSchema,
   FactoryV2SettingsSchema,
   factoryV2Settings,
+  type FactoryV2DockerEnv,
+  type FactoryV2DockerMode,
+  type FactoryV2DockerProbeResult,
   type FactoryV2ProfileInfo,
   type FactoryV2Settings,
   type FactoryV2Slot,
 } from "../../shared/factory-v2";
 import { Button, Notice, StatusDot, row } from "../ui/primitives";
 import { SettingsFeedback, SettingsPage } from "../ui/settings-page";
-import { createUiTokens, fieldStyle, font, space } from "../ui/tokens";
+import { createUiTokens, fieldStyle, font, radius, space, stroke } from "../ui/tokens";
 import { patchFactoryV2Settings, slotBindingSummaryV2 } from "./model";
 import { factoryV2SettingsRpc, useFactoryV2Feed } from "./store";
 
@@ -44,6 +51,23 @@ const PREVIEW_TTL_OPTIONS = [
 function formatProfileOptionLabel(profile: FactoryV2ProfileInfo): string {
   const modelPart = [profile.provider, profile.model].filter(Boolean).join("/");
   return modelPart ? `${profile.name} · ${modelPart}` : profile.name;
+}
+
+function makeEnvId(name: string, existing: readonly FactoryV2DockerEnv[]): string {
+  const slug = name
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 24);
+  const base = slug || `docker-${Date.now().toString(36)}`;
+  const taken = new Set(existing.map((item) => item.id));
+  if (!taken.has(base)) return base;
+  for (let i = 2; i < 100; i += 1) {
+    const candidate = `${base}-${i}`;
+    if (!taken.has(candidate)) return candidate;
+  }
+  return `${base}-${Date.now().toString(36)}`;
 }
 
 function createV2SettingsQueue(
@@ -70,49 +94,115 @@ function createV2SettingsQueue(
   };
 }
 
-function RemoteDockerEditor({
+function DockerEnvEditor({
   theme,
-  values,
+  initial,
+  existingEnvs,
   readOnly,
   onSave,
+  onCancel,
+  onProbe,
 }: {
   theme: PluginSurfaceProps["theme"];
-  values: FactoryV2Settings;
+  initial: FactoryV2DockerEnv | null;
+  existingEnvs: readonly FactoryV2DockerEnv[];
   readOnly: boolean;
-  onSave(patch: Partial<FactoryV2Settings>): void;
+  onSave(env: FactoryV2DockerEnv): void;
+  onCancel(): void;
+  onProbe(env: FactoryV2DockerEnv): Promise<FactoryV2DockerProbeResult>;
 }) {
   const t = createUiTokens(theme);
-  const [host, setHost] = useState(values.remoteDockerHost);
-  const [domain, setDomain] = useState(values.remotePreviewDomain);
-  const [baseDir, setBaseDir] = useState(values.remoteBaseDir);
+  const [name, setName] = useState(initial?.name ?? "");
+  const [mode, setMode] = useState<FactoryV2DockerMode>(initial?.mode ?? "ssh");
+  const [sshHost, setSshHost] = useState(initial?.sshHost ?? "");
+  const [baseDir, setBaseDir] = useState(initial?.baseDir ?? "/var/tmp/paseo-factory-runs");
+  const [composeFile, setComposeFile] = useState(initial?.composeFile ?? "");
+  const [networkName, setNetworkName] = useState(initial?.networkName ?? "");
+  const [previewDomain, setPreviewDomain] = useState(initial?.previewDomain ?? "");
+  const [notes, setNotes] = useState(initial?.notes ?? "");
+  const [ttlMinutes, setTtlMinutes] = useState(String(initial?.ttlMinutes ?? 120));
+  const [probing, setProbing] = useState(false);
+  const [probeResult, setProbeResult] = useState<FactoryV2DockerProbeResult | null>(null);
+  const [formError, setFormError] = useState<string | null>(null);
 
-  const dirty =
-    host.trim() !== values.remoteDockerHost ||
-    domain.trim() !== values.remotePreviewDomain ||
-    baseDir.trim() !== values.remoteBaseDir;
-
-  function commitRemoteFields() {
-    if (readOnly || !dirty) return;
-    onSave({
-      remoteDockerHost: host.trim(),
-      remotePreviewDomain: domain.trim(),
-      remoteBaseDir: baseDir.trim() || DEFAULT_FACTORY_V2_SETTINGS.remoteBaseDir,
+  function buildDraft(): FactoryV2DockerEnv | null {
+    const cleanName = name.trim();
+    if (!cleanName) {
+      setFormError("请填写环境名称");
+      return null;
+    }
+    if (mode === "ssh" && !sshHost.trim()) {
+      setFormError("SSH 远端模式请填写 SSH Host 别名或 user@host");
+      return null;
+    }
+    setFormError(null);
+    return FactoryV2DockerEnvSchema.parse({
+      id: initial?.id ?? makeEnvId(cleanName, existingEnvs),
+      name: cleanName,
+      mode,
+      sshHost: mode === "ssh" ? sshHost.trim() : "",
+      baseDir: baseDir.trim() || "/var/tmp/paseo-factory-runs",
+      composeFile: composeFile.trim(),
+      networkName: networkName.trim(),
+      previewDomain: previewDomain.trim(),
+      notes: notes.trim(),
+      ttlMinutes: Number(ttlMinutes) || 120,
     });
   }
 
+  async function handleProbe() {
+    const draft = buildDraft();
+    if (!draft || probing) return;
+    setProbing(true);
+    setProbeResult(null);
+    try {
+      const res = await onProbe(draft);
+      setProbeResult(res);
+    } catch (error) {
+      setProbeResult({
+        ok: false,
+        envId: draft.id,
+        mode: draft.mode,
+        target: draft.mode === "local" ? "local-docker" : draft.sshHost,
+        dockerVersion: null,
+        composeVersion: null,
+        durationMs: 0,
+        message: error instanceof Error ? error.message : "连通测试失败",
+        checkedAt: new Date().toISOString(),
+      });
+    } finally {
+      setProbing(false);
+    }
+  }
+
+  function handleSave() {
+    const draft = buildDraft();
+    if (!draft) return;
+    onSave(draft);
+  }
+
   return (
-    <View style={{ gap: space.md, paddingHorizontal: space.md, paddingVertical: space.sm }}>
+    <View
+      style={{
+        backgroundColor: t.surface0,
+        borderWidth: stroke.thin,
+        borderColor: t.border,
+        borderRadius: 10,
+        padding: 14,
+        gap: space.md,
+      }}
+    >
+      <Text style={{ color: t.foreground, fontSize: 13, fontWeight: "700" }}>
+        {initial ? `编辑环境 · ${initial.name}` : "新增 Docker 环境"}
+      </Text>
+
       <View style={{ gap: space.xs }}>
-        <Text style={{ color: t.muted, fontSize: font.small, fontWeight: "600" }}>
-          远端 Docker 主机（SSH Host）
-        </Text>
+        <Text style={{ color: t.muted, fontSize: font.small, fontWeight: "600" }}>环境名称</Text>
         <TextInput
-          accessibilityLabel="远端 Docker 主机"
-          value={host}
-          onChangeText={setHost}
-          autoCapitalize="none"
-          autoCorrect={false}
-          placeholder="例如：dev@docker-box 或 SSH 配置别名"
+          accessibilityLabel="Docker 环境名称"
+          value={name}
+          onChangeText={setName}
+          placeholder="例如：zy-test-vm 或 本机 Docker"
           placeholderTextColor={t.muted}
           editable={!readOnly}
           style={fieldStyle(theme)}
@@ -120,13 +210,112 @@ function RemoteDockerEditor({
       </View>
 
       <View style={{ gap: space.xs }}>
-        <Text style={{ color: t.muted, fontSize: font.small, fontWeight: "600" }}>
-          远端预览域名
-        </Text>
+        <Text style={{ color: t.muted, fontSize: font.small, fontWeight: "600" }}>连接模式</Text>
+        <View style={row}>
+          {FACTORY_V2_DOCKER_MODES.map((item) => {
+            const selected = mode === item;
+            return (
+              <Pressable
+                key={item}
+                accessibilityRole="button"
+                accessibilityState={{ selected }}
+                disabled={readOnly}
+                onPress={() => setMode(item)}
+                style={({ pressed }) => ({
+                  paddingHorizontal: 12,
+                  paddingVertical: 6,
+                  borderRadius: radius.small,
+                  borderWidth: stroke.thin,
+                  borderColor: selected ? t.foreground : t.border,
+                  backgroundColor: selected ? t.foreground : t.surface1,
+                  opacity: readOnly ? 0.45 : pressed ? 0.8 : 1,
+                })}
+              >
+                <Text
+                  style={{
+                    color: selected ? t.surface0 : t.foreground,
+                    fontSize: font.small,
+                    fontWeight: selected ? "600" : "400",
+                  }}
+                >
+                  {FACTORY_V2_DOCKER_MODE_LABELS[item]}
+                </Text>
+              </Pressable>
+            );
+          })}
+        </View>
+      </View>
+
+      {mode === "ssh" ? (
+        <View style={{ gap: space.xs }}>
+          <Text style={{ color: t.muted, fontSize: font.small, fontWeight: "600" }}>
+            SSH Host（沿用本机 ~/.ssh/config，不存密码）
+          </Text>
+          <TextInput
+            accessibilityLabel="Docker SSH 主机"
+            value={sshHost}
+            onChangeText={setSshHost}
+            autoCapitalize="none"
+            autoCorrect={false}
+            placeholder="例如：uc-dev 或 dev@10.0.0.12"
+            placeholderTextColor={t.muted}
+            editable={!readOnly}
+            style={fieldStyle(theme)}
+          />
+        </View>
+      ) : null}
+
+      <View style={{ gap: space.xs }}>
+        <Text style={{ color: t.muted, fontSize: font.small, fontWeight: "600" }}>部署工作目录</Text>
         <TextInput
-          accessibilityLabel="远端预览域名"
-          value={domain}
-          onChangeText={setDomain}
+          accessibilityLabel="Docker 部署目录"
+          value={baseDir}
+          onChangeText={setBaseDir}
+          autoCapitalize="none"
+          autoCorrect={false}
+          placeholder="/var/tmp/paseo-factory-runs"
+          placeholderTextColor={t.muted}
+          editable={!readOnly}
+          style={fieldStyle(theme)}
+        />
+      </View>
+
+      <View style={{ gap: space.xs }}>
+        <Text style={{ color: t.muted, fontSize: font.small, fontWeight: "600" }}>Compose 文件（可选）</Text>
+        <TextInput
+          accessibilityLabel="Docker Compose 文件"
+          value={composeFile}
+          onChangeText={setComposeFile}
+          autoCapitalize="none"
+          autoCorrect={false}
+          placeholder="例如：compose.yaml 或 docker-compose.test.yml"
+          placeholderTextColor={t.muted}
+          editable={!readOnly}
+          style={fieldStyle(theme)}
+        />
+      </View>
+
+      <View style={{ gap: space.xs }}>
+        <Text style={{ color: t.muted, fontSize: font.small, fontWeight: "600" }}>外部网络（可选）</Text>
+        <TextInput
+          accessibilityLabel="Docker 外部网络"
+          value={networkName}
+          onChangeText={setNetworkName}
+          autoCapitalize="none"
+          autoCorrect={false}
+          placeholder="例如：nginx-proxy-manager"
+          placeholderTextColor={t.muted}
+          editable={!readOnly}
+          style={fieldStyle(theme)}
+        />
+      </View>
+
+      <View style={{ gap: space.xs }}>
+        <Text style={{ color: t.muted, fontSize: font.small, fontWeight: "600" }}>预览域名（可选）</Text>
+        <TextInput
+          accessibilityLabel="Docker 预览域名"
+          value={previewDomain}
+          onChangeText={setPreviewDomain}
           autoCapitalize="none"
           autoCorrect={false}
           placeholder="例如：preview.example.com"
@@ -137,45 +326,65 @@ function RemoteDockerEditor({
       </View>
 
       <View style={{ gap: space.xs }}>
-        <Text style={{ color: t.muted, fontSize: font.small, fontWeight: "600" }}>
-          远端工作目录
-        </Text>
+        <Text style={{ color: t.muted, fontSize: font.small, fontWeight: "600" }}>环境说明（可选，自动传给流水线）</Text>
         <TextInput
-          accessibilityLabel="远端工作目录"
-          value={baseDir}
-          onChangeText={setBaseDir}
-          autoCapitalize="none"
-          autoCorrect={false}
-          placeholder={DEFAULT_FACTORY_V2_SETTINGS.remoteBaseDir}
+          accessibilityLabel="Docker 环境说明"
+          value={notes}
+          onChangeText={setNotes}
+          placeholder="例如：含 PostgreSQL 15 + Redis 7，测试库可重置"
           placeholderTextColor={t.muted}
           editable={!readOnly}
           style={fieldStyle(theme)}
         />
       </View>
 
-      <View style={row}>
-        <Button
+      <SettingsSelect
+        label="预览保留时长"
+        value={ttlMinutes}
+        options={PREVIEW_TTL_OPTIONS}
+        disabled={readOnly}
+        onValueChange={setTtlMinutes}
+      />
+
+      {formError ? <Notice theme={theme} tone="danger" message={formError} /> : null}
+
+      {probeResult ? (
+        <Notice
           theme={theme}
-          variant="primary"
-          size="sm"
-          label="保存远端地址"
-          disabled={readOnly || !dirty}
-          onPress={commitRemoteFields}
+          tone={probeResult.ok ? "success" : "danger"}
+          message={`${probeResult.message}${probeResult.durationMs > 0 ? ` (${probeResult.durationMs}ms)` : ""}`}
         />
-        {dirty ? (
+      ) : null}
+
+      <View style={{ ...row, justifyContent: "space-between" }}>
+        <View style={row}>
+          <Pressable
+            accessibilityRole="button"
+            disabled={readOnly}
+            onPress={handleSave}
+            style={({ pressed }) => ({
+              paddingHorizontal: 14,
+              paddingVertical: 7,
+              borderRadius: radius.medium,
+              backgroundColor: readOnly ? t.surface2 : t.foreground,
+              opacity: readOnly ? 0.45 : pressed ? 0.82 : 1,
+            })}
+          >
+            <Text style={{ color: readOnly ? t.muted : t.surface0, fontSize: font.small, fontWeight: "600" }}>
+              保存环境
+            </Text>
+          </Pressable>
           <Button
             theme={theme}
-            variant="ghost"
             size="sm"
-            label="撤销修改"
-            disabled={readOnly}
-            onPress={() => {
-              setHost(values.remoteDockerHost);
-              setDomain(values.remotePreviewDomain);
-              setBaseDir(values.remoteBaseDir);
-            }}
+            variant="secondary"
+            icon="Activity"
+            label={probing ? "测试中…" : "测试连通"}
+            disabled={readOnly || probing}
+            onPress={() => void handleProbe()}
           />
-        ) : null}
+        </View>
+        <Button theme={theme} size="sm" variant="ghost" label="取消" onPress={onCancel} />
       </View>
     </View>
   );
@@ -183,35 +392,94 @@ function RemoteDockerEditor({
 
 export function FactoryV2SettingsScreen({ theme, layout }: PluginSurfaceProps) {
   const t = createUiTokens(theme);
-  const settings = useSettings(factoryV2Settings);
-  const readRpc = useRpc(factoryV2SettingsRpc.read);
-  const feed = useFactoryV2Feed();
   const toast = useToast();
+  const feed = useFactoryV2Feed();
+  const readRpc = useRpc(factoryV2SettingsRpc.read);
+  const settings = useSettings(factoryV2Settings);
   const [pending, setPending] = useState<Partial<FactoryV2Settings>[]>([]);
-  const [showRemoteDocker, setShowRemoteDocker] = useState(false);
+  const [editingEnv, setEditingEnv] = useState<FactoryV2DockerEnv | null>(null);
+  const [creatingEnv, setCreatingEnv] = useState(false);
+  const [probingId, setProbingId] = useState<string | null>(null);
+  const [probeById, setProbeById] = useState<Record<string, FactoryV2DockerProbeResult>>({});
   const [enqueue] = useState(() =>
     createV2SettingsQueue(setPending, (message) => toast.error(message)),
   );
 
+  const values: FactoryV2Settings =
+    settings.status === "ready"
+      ? pending.reduce(patchFactoryV2Settings, settings.values)
+      : DEFAULT_FACTORY_V2_SETTINGS;
   const readOnly = feed.connectionState !== "connected" || Boolean(feed.error);
-
-  async function persistPatch(patch: Partial<FactoryV2Settings>): Promise<boolean> {
-    if (readOnly) throw new Error("连接未就绪，暂时无法保存设置");
-    const latest = await readRpc({});
-    if (latest.status !== "ready") throw new Error(latest.error);
-    const next = patchFactoryV2Settings(FactoryV2SettingsSchema.parse(latest.values), patch);
-    return settings.save(next, latest.revision);
-  }
 
   function update(patch: Partial<FactoryV2Settings>) {
     if (settings.status !== "ready" || readOnly) return;
-    void enqueue(patch, persistPatch);
+    void enqueue(patch, async (nextPatch) => {
+      const latest = await readRpc({});
+      if (latest.status !== "ready") {
+        throw new Error(latest.error);
+      }
+      const next = patchFactoryV2Settings(FactoryV2SettingsSchema.parse(latest.values), nextPatch);
+      const saved = await settings.save(next, latest.revision);
+      if (!saved) {
+        throw new Error("保存软件工厂设置失败，请重试");
+      }
+      return true;
+    });
   }
 
-  const values = pending.reduce<FactoryV2Settings>(
-    patchFactoryV2Settings,
-    settings.status === "ready" ? settings.values : DEFAULT_FACTORY_V2_SETTINGS,
-  );
+  async function probeEnvByRow(env: FactoryV2DockerEnv) {
+    if (probingId) return;
+    setProbingId(env.id);
+    try {
+      const result = await feed.probeDocker(env);
+      setProbeById((prev) => ({ ...prev, [env.id]: result }));
+    } catch (error) {
+      setProbeById((prev) => ({
+        ...prev,
+        [env.id]: {
+          ok: false,
+          envId: env.id,
+          mode: env.mode,
+          target: env.mode === "local" ? "local-docker" : env.sshHost,
+          dockerVersion: null,
+          composeVersion: null,
+          durationMs: 0,
+          message: error instanceof Error ? error.message : "连通测试失败",
+          checkedAt: new Date().toISOString(),
+        },
+      }));
+    } finally {
+      setProbingId(null);
+    }
+  }
+
+  function upsertDockerEnv(env: FactoryV2DockerEnv) {
+    const exists = values.dockerEnvironments.some((item) => item.id === env.id);
+    const nextList = exists
+      ? values.dockerEnvironments.map((item) => (item.id === env.id ? env : item))
+      : [...values.dockerEnvironments, env];
+    update({
+      dockerEnvironments: nextList,
+      defaultDockerEnvId: values.defaultDockerEnvId ?? env.id,
+    });
+    setCreatingEnv(false);
+    setEditingEnv(null);
+  }
+
+  function removeDockerEnv(envId: string) {
+    const nextList = values.dockerEnvironments.filter((item) => item.id !== envId);
+    const nextDefault =
+      values.defaultDockerEnvId === envId ? (nextList[0]?.id ?? null) : values.defaultDockerEnvId;
+    const nextProjectMap: Record<string, string> = {};
+    for (const [projectId, mappedId] of Object.entries(values.projectDockerEnvIds)) {
+      if (mappedId !== envId) nextProjectMap[projectId] = mappedId;
+    }
+    update({
+      dockerEnvironments: nextList,
+      defaultDockerEnvId: nextDefault,
+      projectDockerEnvIds: nextProjectMap,
+    });
+  }
 
   const profileOptions = [
     { value: AUTO_SLOT_VALUE, label: "自动匹配（推荐）" },
@@ -227,51 +495,26 @@ export function FactoryV2SettingsScreen({ theme, layout }: PluginSurfaceProps) {
     reviewer: values.slotProfileIds.reviewer ?? feed.slotBindings.reviewer ?? null,
   };
   const bindingOverview = slotBindingSummaryV2(feed.profiles, effectiveBindings);
-
-  const feedbackSource =
-    settings.status === "invalid"
-      ? {
-          ...settings,
-          async reset() {
-            if (readOnly) {
-              toast.error("连接未就绪，无法重置设置");
-              return false;
-            }
-            return settings.reset();
-          },
-        }
-      : settings;
+  const dockerEnvs = values.dockerEnvironments;
 
   return (
     <SettingsPage theme={theme} layout={layout}>
-      {feed.error ? (
-        <Notice theme={theme} tone="warning" message={`连接状态异常：${feed.error}`}>
-          <Button
-            theme={theme}
-            size="sm"
-            label="立即刷新"
-            onPress={() => {
-              void feed.refresh();
-              void settings.reload();
-            }}
-          />
-        </Notice>
-      ) : null}
-
-      {feedbackSource.status !== "ready" ? (
-        <SettingsFeedback theme={theme} source={feedbackSource} readOnly={readOnly} />
+      {settings.status !== "ready" ? (
+        <SettingsFeedback theme={theme} source={settings} />
       ) : (
         <>
-          {settings.saveError ? (
-            <Notice theme={theme} tone="danger" message={settings.saveError}>
-              <Button theme={theme} size="sm" label="重新加载" onPress={() => void settings.reload()} />
-            </Notice>
-          ) : null}
+          {settings.saveError ? <Notice theme={theme} tone="danger" message={settings.saveError} /> : null}
 
           <SettingsSection title="模型分配">
-            <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs, paddingHorizontal: 2 }}>
+            <View style={{ ...row, paddingHorizontal: 2 }}>
               <StatusDot theme={theme} tone={bindingOverview.isDualModel ? "success" : "muted"} size={6} />
-              <Text style={{ color: t.muted, fontSize: font.small, flex: 1, lineHeight: 19 }}>
+              <Text
+                style={{
+                  color: t.muted,
+                  fontSize: font.small,
+                  flexShrink: 1,
+                }}
+              >
                 {bindingOverview.summaryText}
               </Text>
             </View>
@@ -310,6 +553,178 @@ export function FactoryV2SettingsScreen({ theme, layout }: PluginSurfaceProps) {
             </SettingsCard>
           </SettingsSection>
 
+          <SettingsSection
+            title="Docker 环境"
+            trailing={
+              !creatingEnv && !editingEnv ? (
+                <Button
+                  theme={theme}
+                  size="sm"
+                  variant="secondary"
+                  icon="Plus"
+                  label="新增环境"
+                  disabled={readOnly}
+                  onPress={() => {
+                    setEditingEnv(null);
+                    setCreatingEnv(true);
+                  }}
+                />
+              ) : null
+            }
+          >
+            {creatingEnv || editingEnv ? (
+              <DockerEnvEditor
+                key={editingEnv?.id ?? "__new__"}
+                theme={theme}
+                initial={editingEnv}
+                existingEnvs={dockerEnvs}
+                readOnly={readOnly}
+                onSave={upsertDockerEnv}
+                onCancel={() => {
+                  setCreatingEnv(false);
+                  setEditingEnv(null);
+                }}
+                onProbe={(env) => feed.probeDocker(env)}
+              />
+            ) : null}
+
+            {dockerEnvs.length === 0 ? (
+              <View
+                style={{
+                  backgroundColor: t.surface1,
+                  borderWidth: stroke.thin,
+                  borderColor: t.border,
+                  borderRadius: 10,
+                  padding: 14,
+                  gap: 6,
+                }}
+              >
+                <Text style={{ color: t.foreground, fontSize: 13, fontWeight: "600" }}>
+                  暂未配置 Docker 环境
+                </Text>
+                <Text style={{ color: t.muted, fontSize: font.small, lineHeight: 19 }}>
+                  配置本机或 SSH 远端 Docker 测试机后，新建软件工厂任务时可直接指定目标环境进行自动化部署与验证。
+                </Text>
+              </View>
+            ) : (
+              <View
+                style={{
+                  backgroundColor: t.surface1,
+                  borderWidth: stroke.thin,
+                  borderColor: t.border,
+                  borderRadius: 10,
+                  overflow: "hidden",
+                }}
+              >
+                {dockerEnvs.map((env, idx) => {
+                  const isDefault = values.defaultDockerEnvId === env.id;
+                  const probe = probeById[env.id];
+                  const isProbing = probingId === env.id;
+                  const meta = [
+                    FACTORY_V2_DOCKER_MODE_LABELS[env.mode],
+                    env.mode === "ssh" ? env.sshHost : null,
+                    env.baseDir,
+                    env.networkName ? `net:${env.networkName}` : null,
+                  ]
+                    .filter(Boolean)
+                    .join(" · ");
+                  return (
+                    <View
+                      key={env.id}
+                      style={{
+                        paddingHorizontal: 14,
+                        paddingVertical: 12,
+                        borderTopWidth: idx > 0 ? stroke.thin : 0,
+                        borderTopColor: t.border,
+                        gap: 8,
+                      }}
+                    >
+                      <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: space.sm }}>
+                        <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs, flex: 1, minWidth: 0 }}>
+                          <Icon name="Server" size={14} color={t.muted} />
+                          <Text numberOfLines={1} style={{ color: t.foreground, fontSize: 13, fontWeight: "700", flexShrink: 1 }}>
+                            {env.name}
+                          </Text>
+                          {isDefault ? (
+                            <View
+                              style={{
+                                backgroundColor: t.surface2,
+                                borderWidth: stroke.thin,
+                                borderColor: t.border,
+                                paddingHorizontal: 6,
+                                paddingVertical: 1,
+                                borderRadius: radius.small,
+                              }}
+                            >
+                              <Text style={{ color: t.foreground, fontSize: 11, fontWeight: "600" }}>默认</Text>
+                            </View>
+                          ) : null}
+                        </View>
+                        <View style={row}>
+                          <Button
+                            theme={theme}
+                            size="sm"
+                            variant="secondary"
+                            label={isProbing ? "测试中…" : "测试连通"}
+                            disabled={readOnly || Boolean(probingId)}
+                            onPress={() => void probeEnvByRow(env)}
+                          />
+                          {!isDefault ? (
+                            <Button
+                              theme={theme}
+                              size="sm"
+                              variant="ghost"
+                              label="设为默认"
+                              disabled={readOnly}
+                              onPress={() => update({ defaultDockerEnvId: env.id })}
+                            />
+                          ) : null}
+                          <Button
+                            theme={theme}
+                            size="sm"
+                            variant="ghost"
+                            label="编辑"
+                            disabled={readOnly}
+                            onPress={() => {
+                              setCreatingEnv(false);
+                              setEditingEnv(env);
+                            }}
+                          />
+                          <Button
+                            theme={theme}
+                            size="sm"
+                            variant="ghost"
+                            label="删除"
+                            disabled={readOnly}
+                            onPress={() => removeDockerEnv(env.id)}
+                          />
+                        </View>
+                      </View>
+
+                      <Text numberOfLines={1} style={{ color: t.muted, fontSize: 12 }}>
+                        {meta}
+                      </Text>
+
+                      {probe ? (
+                        <Text
+                          style={{
+                            color: probe.ok ? t.success : t.danger,
+                            fontSize: 12,
+                            fontWeight: "500",
+                          }}
+                        >
+                          {probe.ok ? "✓ " : "✗ "}
+                          {probe.message}
+                          {probe.durationMs > 0 ? ` (${probe.durationMs}ms)` : ""}
+                        </Text>
+                      ) : null}
+                    </View>
+                  );
+                })}
+              </View>
+            )}
+          </SettingsSection>
+
           <SettingsSection title="习惯与清理">
             <SettingsCard>
               <SettingsSwitch
@@ -327,53 +742,6 @@ export function FactoryV2SettingsScreen({ theme, layout }: PluginSurfaceProps) {
                 onValueChange={(value) => update({ cleanupWorktreeOnFinish: value })}
               />
             </SettingsCard>
-          </SettingsSection>
-
-          <SettingsSection
-            title="高级：远端 Docker 测试机（按需）"
-            trailing={
-              <Button
-                theme={theme}
-                size="sm"
-                variant="ghost"
-                icon={showRemoteDocker ? "ChevronUp" : "ChevronDown"}
-                expanded={showRemoteDocker}
-                label={showRemoteDocker ? "收起" : "展开"}
-                onPress={() => setShowRemoteDocker((open) => !open)}
-              />
-            }
-          >
-            {showRemoteDocker ? (
-              <SettingsCard>
-                <SettingsSwitch
-                  label="启用远端 Docker 预览与测试"
-                  hint="仅在项目 .paseo-factory.json 显式配置 remote-docker 时生效；本地检查始终优先。"
-                  value={values.remoteDockerEnabled}
-                  disabled={readOnly}
-                  onValueChange={(value) => update({ remoteDockerEnabled: value })}
-                />
-                <RemoteDockerEditor
-                  key={`${values.remoteDockerHost}|${values.remotePreviewDomain}|${values.remoteBaseDir}`}
-                  theme={theme}
-                  values={values}
-                  readOnly={readOnly}
-                  onSave={update}
-                />
-                <SettingsSelect
-                  label="远端预览保留时长"
-                  value={String(values.previewTtlMinutes)}
-                  options={PREVIEW_TTL_OPTIONS}
-                  disabled={readOnly}
-                  onValueChange={(value) => update({ previewTtlMinutes: Number(value) })}
-                />
-              </SettingsCard>
-            ) : (
-              <Text style={{ color: t.muted, fontSize: font.small, paddingHorizontal: 2, lineHeight: 19 }}>
-                {values.remoteDockerEnabled && values.remoteDockerHost
-                  ? `已启用远端 Docker（${values.remoteDockerHost}），点右上角展开修改。`
-                  : "默认优先在本机跑检查与预览，仅需远端 Docker 测试机时再展开。"}
-              </Text>
-            )}
           </SettingsSection>
         </>
       )}

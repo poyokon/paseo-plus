@@ -105,18 +105,73 @@ export const FactoryV2ProfileInfoSchema = z.object({
 });
 export type FactoryV2ProfileInfo = z.infer<typeof FactoryV2ProfileInfoSchema>;
 
+export const FACTORY_V2_DOCKER_MODES = ["local", "ssh"] as const;
+export const FactoryV2DockerModeSchema = z.enum(FACTORY_V2_DOCKER_MODES);
+export type FactoryV2DockerMode = z.infer<typeof FactoryV2DockerModeSchema>;
+export const FACTORY_V2_DOCKER_MODE_LABELS: Record<FactoryV2DockerMode, string> = {
+  local: "本机 Docker",
+  ssh: "SSH 远端 Docker",
+};
+
+export const FactoryV2DockerEnvSchema = z.object({
+  id: z.string().trim().min(1),
+  name: z.string().trim().min(1).max(60),
+  mode: FactoryV2DockerModeSchema.default("ssh"),
+  sshHost: z.string().trim().max(200).default(""),
+  baseDir: z.string().trim().max(300).default("/var/tmp/paseo-factory-runs"),
+  previewDomain: z.string().trim().max(200).default(""),
+  composeFile: z.string().trim().max(200).default(""),
+  networkName: z.string().trim().max(120).default(""),
+  notes: z.string().trim().max(400).default(""),
+  ttlMinutes: z.number().int().min(10).max(1440).default(120),
+});
+export type FactoryV2DockerEnv = z.infer<typeof FactoryV2DockerEnvSchema>;
+
+export const FactoryV2DockerProbeResultSchema = z.object({
+  ok: z.boolean(),
+  envId: nullableString.default(null),
+  mode: FactoryV2DockerModeSchema,
+  target: z.string(),
+  dockerVersion: nullableString.default(null),
+  composeVersion: nullableString.default(null),
+  durationMs: nonNegativeInt,
+  message: z.string(),
+  checkedAt: z.string(),
+});
+export type FactoryV2DockerProbeResult = z.infer<typeof FactoryV2DockerProbeResultSchema>;
+
 export const FactoryV2SettingsSchema = z.object({
   slotProfileIds: z.partialRecord(FactoryV2SlotSchema, nullableString).default({}),
   autoOpenPanel: z.boolean().default(true),
   cleanupWorktreeOnFinish: z.boolean().default(true),
-  remoteDockerEnabled: z.boolean().default(false),
-  remoteDockerHost: z.string().default(""),
-  remotePreviewDomain: z.string().default(""),
-  remoteBaseDir: z.string().default("/var/tmp/paseo-factory-runs"),
-  previewTtlMinutes: z.number().int().min(10).max(1440).default(120),
+  dockerEnvironments: z.array(FactoryV2DockerEnvSchema).default([]),
+  defaultDockerEnvId: nullableString.default(null),
+  projectDockerEnvIds: z.record(z.string(), z.string()).default({}),
 });
 export type FactoryV2Settings = z.infer<typeof FactoryV2SettingsSchema>;
 export const DEFAULT_FACTORY_V2_SETTINGS: FactoryV2Settings = FactoryV2SettingsSchema.parse({});
+
+export function resolveDockerEnvV2(
+  settings: Pick<FactoryV2Settings, "dockerEnvironments" | "defaultDockerEnvId" | "projectDockerEnvIds">,
+  explicitEnvId?: string | null,
+  projectId?: string | null,
+): FactoryV2DockerEnv | null {
+  const envs = settings.dockerEnvironments ?? [];
+  if (envs.length === 0) return null;
+  if (explicitEnvId === "") return null;
+  if (explicitEnvId) {
+    return envs.find((item) => item.id === explicitEnvId) ?? null;
+  }
+  const projectDefault = projectId ? settings.projectDockerEnvIds?.[projectId] : undefined;
+  if (projectDefault) {
+    const found = envs.find((item) => item.id === projectDefault);
+    if (found) return found;
+  }
+  if (settings.defaultDockerEnvId) {
+    return envs.find((item) => item.id === settings.defaultDockerEnvId) ?? null;
+  }
+  return null;
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -133,7 +188,7 @@ function readOptionalProfileId(value: unknown): string | null | undefined {
 
 export function migrateFactoryV2Settings(values: unknown, fromVersion: number): FactoryV2Settings {
   if (!isRecord(values)) return DEFAULT_FACTORY_V2_SETTINGS;
-  if (fromVersion >= 2) {
+  if (fromVersion >= 3) {
     const parsed = FactoryV2SettingsSchema.safeParse(values);
     if (parsed.success) return parsed.data;
   }
@@ -144,49 +199,41 @@ export function migrateFactoryV2Settings(values: unknown, fromVersion: number): 
       const id = readOptionalProfileId(values.slotProfileIds[slot]);
       if (id !== undefined) slotProfileIds[slot] = id;
     }
-  } else if (isRecord(values.roleProfileIds)) {
-    const planner = readOptionalProfileId(values.roleProfileIds.architect) ??
-      readOptionalProfileId(values.roleProfileIds.supervisor);
-    const builder = readOptionalProfileId(values.roleProfileIds.developer) ??
-      readOptionalProfileId(values.roleProfileIds.lead);
-    const reviewer = readOptionalProfileId(values.roleProfileIds.reviewer) ??
-      readOptionalProfileId(values.roleProfileIds.tester);
-    if (planner !== undefined) slotProfileIds.planner = planner;
-    if (builder !== undefined) slotProfileIds.builder = builder;
-    if (reviewer !== undefined) slotProfileIds.reviewer = reviewer;
   }
 
-  const previewTtlCandidate = typeof values.previewTtlMinutes === "number" &&
-      Number.isInteger(values.previewTtlMinutes) &&
-      values.previewTtlMinutes >= 10 &&
-      values.previewTtlMinutes <= 1440
-    ? values.previewTtlMinutes
-    : undefined;
+  const dockerEnvironments: FactoryV2DockerEnv[] = [];
+  if (Array.isArray(values.dockerEnvironments)) {
+    for (const item of values.dockerEnvironments) {
+      const parsed = FactoryV2DockerEnvSchema.safeParse(item);
+      if (parsed.success) dockerEnvironments.push(parsed.data);
+    }
+  }
+
+  const projectDockerEnvIds: Record<string, string> = {};
+  if (isRecord(values.projectDockerEnvIds)) {
+    for (const [k, v] of Object.entries(values.projectDockerEnvIds)) {
+      if (typeof v === "string" && v.trim().length > 0) {
+        projectDockerEnvIds[k] = v.trim();
+      }
+    }
+  }
 
   return FactoryV2SettingsSchema.parse({
     slotProfileIds,
     autoOpenPanel: typeof values.autoOpenPanel === "boolean" ? values.autoOpenPanel : undefined,
     cleanupWorktreeOnFinish: typeof values.cleanupWorktreeOnFinish === "boolean"
       ? values.cleanupWorktreeOnFinish
-      : typeof values.cleanupWorktreeByDefault === "boolean"
-        ? values.cleanupWorktreeByDefault
-        : undefined,
-    remoteDockerEnabled: typeof values.remoteDockerEnabled === "boolean"
-      ? values.remoteDockerEnabled
-      : values.previewRuntimeMode === "remote-docker",
-    remoteDockerHost: typeof values.remoteDockerHost === "string" ? values.remoteDockerHost : undefined,
-    remotePreviewDomain: typeof values.remotePreviewDomain === "string" ? values.remotePreviewDomain : undefined,
-    remoteBaseDir: typeof values.remoteBaseDir === "string" && values.remoteBaseDir.trim().length > 0
-      ? values.remoteBaseDir
       : undefined,
-    previewTtlMinutes: previewTtlCandidate,
+    dockerEnvironments,
+    defaultDockerEnvId: readOptionalProfileId(values.defaultDockerEnvId) ?? null,
+    projectDockerEnvIds,
   });
 }
 
 export const factoryV2Settings = defineSettings({
   id: FACTORY_V2_SETTINGS_ID,
   scope: "host",
-  version: 2,
+  version: 3,
   schema: FactoryV2SettingsSchema,
   migrate: migrateFactoryV2Settings,
 });
@@ -328,6 +375,8 @@ export const FactoryRunV2Schema = z.object({
   cwd: z.string().min(1),
   executionKind: FactoryV2ExecutionKindSchema.default("git-code"),
   worktreeIsolated: z.boolean().default(true),
+  dockerEnvId: nullableString.default(null),
+  dockerEnvName: nullableString.default(null),
   branch: nullableString.default(null),
   baseSha: nullableString.default(null),
   title: z.string(),
@@ -455,6 +504,7 @@ export const factoryV2StartRunRpc = defineRpc({
     title: z.string().trim().max(120).optional(),
     requirement: z.string().refine((value) => value.trim().length > 0, "请提供文字需求"),
     baseBranch: z.string().trim().min(1).optional(),
+    dockerEnvId: nullableString.optional(),
     skipPlanConfirm: z.boolean().optional(),
   }).refine(
     (value) => Boolean(value.projectId || value.workspaceId),
@@ -568,6 +618,16 @@ export const factoryV2GetDiffRpc = defineRpc({
   output: FactoryV2DiffSchema,
 });
 
+export const factoryV2ProbeDockerRpc = defineRpc({
+  name: "factory-v2.probe-docker",
+  input: z.object({
+    env: FactoryV2DockerEnvSchema,
+  }),
+  output: z.object({
+    result: FactoryV2DockerProbeResultSchema,
+  }),
+});
+
 export type FactoryV2SnapshotInput = z.infer<typeof factoryV2SnapshotRpc.input>;
 export type FactoryV2WatchInput = z.infer<typeof factoryV2WatchSubscription.input>;
 export type FactoryV2StartRunInput = z.infer<typeof factoryV2StartRunRpc.input>;
@@ -580,3 +640,4 @@ export type FactoryV2ControlRunInput = z.infer<typeof factoryV2ControlRunRpc.inp
 export type FactoryV2RunChecksInput = z.infer<typeof factoryV2RunChecksRpc.input>;
 export type FactoryV2DeleteRunsInput = z.infer<typeof factoryV2DeleteRunsRpc.input>;
 export type FactoryV2GetDiffInput = z.infer<typeof factoryV2GetDiffRpc.input>;
+export type FactoryV2ProbeDockerInput = z.infer<typeof factoryV2ProbeDockerRpc.input>;

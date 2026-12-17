@@ -454,6 +454,7 @@ function createWorkbenchHarness(options: MockEnvOptions = {}) {
     runChecks: [] as unknown[],
     deleteRuns: [] as unknown[],
     getDiff: [] as unknown[],
+    probeDocker: [] as unknown[],
     openExternalUrl: [] as string[],
     openAgent: [] as unknown[],
     openWorkspace: [] as unknown[],
@@ -606,6 +607,20 @@ function createWorkbenchHarness(options: MockEnvOptions = {}) {
       calls.getDiff.push(input);
       if (diffErrorMessage) throw new Error(diffErrorMessage);
       return diffResponse;
+    },
+    async probeDocker(env: { id: string; mode: "local" | "ssh"; sshHost: string }) {
+      calls.probeDocker.push(env);
+      return {
+        ok: true,
+        envId: env.id,
+        mode: env.mode,
+        target: env.mode === "local" ? "local-docker" : env.sshHost,
+        dockerVersion: "27.4.0",
+        composeVersion: "2.30.1",
+        durationMs: 85,
+        message: "连通成功 · Docker 27.4.0 · Compose 2.30.1",
+        checkedAt: "2026-12-17T04:00:00.000Z",
+      };
     },
     async refresh() {
       return feed.snapshot;
@@ -1350,7 +1365,7 @@ test("Artifact Bench renders 3 visual MetricTiles, clickable file diff with Grac
   h.cleanupRefs(tree);
 });
 
-test("3-slot Settings Screen displays dual-model cross-review indicator, saves patches, and keeps remote Docker collapsed", async () => {
+test("3-slot Settings Screen displays dual-model cross-review indicator, manages named Docker environments, and probes connectivity", async () => {
   const h = createWorkbenchHarness({
     slotBindings: {
       planner: "prof-planner",
@@ -1380,18 +1395,36 @@ test("3-slot Settings Screen displays dual-model cross-review indicator, saves p
     collectText(tree).includes("已用不同模型分工：主程开发 写代码，独立复核官 把关"),
     `Expected dual-model cross-review indicator, got: ${collectText(tree)}`,
   );
-  assert.ok(!collectText(tree).includes("远端 Docker 主机（SSH Host）"));
+  assert.ok(collectText(tree).includes("暂未配置 Docker 环境"));
 
-  (findPressableByText(tree, "展开").props.onPress as () => void)();
+  (findPressableByText(tree, "新增环境").props.onPress as () => void)();
   tree = renderSettings();
-  assert.ok(collectText(tree).includes("远端 Docker 主机（SSH Host）"));
+  (findInputByLabel(tree, "Docker 环境名称").props.onChangeText as (v: string) => void)("zy-test-vm");
+  (findInputByLabel(tree, "Docker SSH 主机").props.onChangeText as (v: string) => void)("uc-dev");
+  (findInputByLabel(tree, "Docker Compose 文件").props.onChangeText as (v: string) => void)("compose.yaml");
+  tree = renderSettings();
+
+  await (findPressableByText(tree, "测试连通").props.onPress as () => Promise<void>)();
+  tree = renderSettings();
+  assert.equal(h.calls.probeDocker.length, 1);
+  assert.ok(collectText(tree).includes("连通成功 · Docker 27.4.0 · Compose 2.30.1"));
+
+  (findPressableByText(tree, "保存环境").props.onPress as () => void)();
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  tree = renderSettings();
+  assert.equal(h.calls.settingsSave.length, 1);
+  assert.equal(h.calls.settingsSave[0]!.values.dockerEnvironments.length, 1);
+  assert.equal(h.calls.settingsSave[0]!.values.dockerEnvironments[0]!.name, "zy-test-vm");
+  assert.equal(h.calls.settingsSave[0]!.values.dockerEnvironments[0]!.sshHost, "uc-dev");
+  assert.equal(h.calls.settingsSave[0]!.values.defaultDockerEnvId, "zy-test-vm");
+  assert.ok(collectText(tree).includes("zy-test-vm"));
 
   const reviewerSelect = findAll(tree, (vnode) => vnode.type === "SettingsSelect" && vnode.props.label === "独立复核 (reviewer)")[0]!;
   (reviewerSelect.props.onValueChange as (v: string) => void)("prof-builder");
   await new Promise((resolve) => setTimeout(resolve, 10));
 
-  assert.equal(h.calls.settingsSave.length, 1);
-  assert.equal(h.calls.settingsSave[0]!.values.slotProfileIds.reviewer, "prof-builder");
+  assert.equal(h.calls.settingsSave.length, 2);
+  assert.equal(h.calls.settingsSave[1]!.values.slotProfileIds.reviewer, "prof-builder");
 
   tree = renderSettings();
   assert.ok(

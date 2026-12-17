@@ -12,11 +12,16 @@ import {
 import {
   FactoryV2CheckRunSchema,
   FactoryV2DiffSchema,
+  FactoryV2DockerEnvSchema,
+  FactoryV2DockerProbeResultSchema,
   FactoryV2PreviewSchema,
+  resolveDockerEnvV2,
   type FactoryV2CheckKind,
   type FactoryV2CheckRun,
   type FactoryV2Diff,
   type FactoryV2DiffFile,
+  type FactoryV2DockerEnv,
+  type FactoryV2DockerProbeResult,
   type FactoryV2Preview,
   type FactoryV2Settings,
 } from "../../shared/factory-v2";
@@ -272,6 +277,8 @@ export type HybridPreviewOptions = {
   runId: string;
   cwd: string;
   settings: FactoryV2Settings;
+  dockerEnvId?: string | null;
+  dockerEnv?: FactoryV2DockerEnv | null;
   signal?: AbortSignal;
 };
 
@@ -1102,15 +1109,27 @@ async function collectSyncBundle(
   }
 }
 
-function toLegacyRemoteSettings(settings: FactoryV2Settings): FactorySettings {
+function toLegacyRemoteSettings(dockerEnv: FactoryV2DockerEnv): FactorySettings {
   return FactorySettingsSchema.parse({
     previewEnabled: true,
     previewRuntimeMode: "remote-docker",
-    remoteDockerHost: settings.remoteDockerHost,
-    remotePreviewDomain: settings.remotePreviewDomain,
-    remoteBaseDir: settings.remoteBaseDir,
-    previewTtlMinutes: settings.previewTtlMinutes,
+    remoteDockerHost: dockerEnv.sshHost,
+    remotePreviewDomain: dockerEnv.previewDomain,
+    remoteBaseDir: dockerEnv.baseDir || "/var/tmp/paseo-factory-runs",
+    previewTtlMinutes: dockerEnv.ttlMinutes,
   });
+}
+
+const SAFE_SSH_HOST_RE = /^[^\s\u0000-\u001f]+$/;
+
+function parseDockerProbeVersions(stdout: string): { dockerVersion: string | null; composeVersion: string | null } {
+  const lines = stdout
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  const dockerVersion = lines[0] ?? null;
+  const composeVersion = lines[1] ?? null;
+  return { dockerVersion, composeVersion };
 }
 
 function errorMessage(error: unknown): string {
@@ -1442,14 +1461,17 @@ export class HostChecksManager {
       });
     }
 
+    const selectedDocker =
+      options.dockerEnv !== undefined
+        ? options.dockerEnv
+        : resolveDockerEnvV2(options.settings, options.dockerEnvId);
     const wantsRemoteDocker =
+      Boolean(selectedDocker && selectedDocker.mode === "ssh" && selectedDocker.sshHost.trim().length > 0) &&
       plan.source === "config" &&
-      plan.target === "remote-docker" &&
-      options.settings.remoteDockerEnabled &&
-      options.settings.remoteDockerHost.trim().length > 0;
+      plan.target === "remote-docker";
 
-    if (wantsRemoteDocker) {
-      const legacySettings = toLegacyRemoteSettings(options.settings);
+    if (wantsRemoteDocker && selectedDocker) {
+      const legacySettings = toLegacyRemoteSettings(selectedDocker);
       const existingLease = this.remoteLeases.get(options.runId);
       try {
         const bundle = await collectSyncBundle(
@@ -1537,6 +1559,109 @@ export class HostChecksManager {
           previewEnv: remoteLease.env,
         });
       } catch {}
+    }
+  }
+
+  async probeDockerEnvironment(rawEnv: FactoryV2DockerEnv): Promise<FactoryV2DockerProbeResult> {
+    const env = FactoryV2DockerEnvSchema.parse(rawEnv);
+    const startedAt = Date.now();
+    const target = env.mode === "local" ? "local-docker" : env.sshHost.trim();
+    if (env.mode === "ssh") {
+      if (!target) {
+        return FactoryV2DockerProbeResultSchema.parse({
+          ok: false,
+          envId: env.id,
+          mode: env.mode,
+          target: "",
+          dockerVersion: null,
+          composeVersion: null,
+          durationMs: 0,
+          message: "请先填写 SSH Host 别名或 user@host",
+          checkedAt: this.now(),
+        });
+      }
+      if (target.startsWith("-") || !SAFE_SSH_HOST_RE.test(target)) {
+        return FactoryV2DockerProbeResultSchema.parse({
+          ok: false,
+          envId: env.id,
+          mode: env.mode,
+          target,
+          dockerVersion: null,
+          composeVersion: null,
+          durationMs: 0,
+          message: "SSH Host 格式无效（不允许以 - 开头或包含空格）",
+          checkedAt: this.now(),
+        });
+      }
+    }
+
+    try {
+      let dockerVersion: string | null = null;
+      let composeVersion: string | null = null;
+      if (env.mode === "local") {
+        const dockerRes = await this.execImpl(
+          "docker",
+          ["version", "--format", "{{.Server.Version}}"],
+          { timeout: 15_000 },
+        );
+        dockerVersion = dockerRes.stdout.trim().split(/\r?\n/)[0]?.trim() || null;
+        try {
+          const composeRes = await this.execImpl(
+            "docker",
+            ["compose", "version", "--short"],
+            { timeout: 10_000 },
+          );
+          composeVersion = composeRes.stdout.trim().split(/\r?\n/)[0]?.trim() || null;
+        } catch {
+          composeVersion = null;
+        }
+      } else {
+        const res = await this.execImpl(
+          "ssh",
+          [
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=10",
+            "--",
+            target,
+            "docker version --format '{{.Server.Version}}' && (docker compose version --short 2>/dev/null || true)",
+          ],
+          { timeout: 15_000 },
+        );
+        const parsed = parseDockerProbeVersions(res.stdout);
+        dockerVersion = parsed.dockerVersion;
+        composeVersion = parsed.composeVersion;
+      }
+      const durationMs = Math.max(0, Date.now() - startedAt);
+      const summaryParts = [
+        dockerVersion ? `Docker ${dockerVersion}` : "Docker 可用",
+        composeVersion ? `Compose ${composeVersion}` : null,
+      ].filter(Boolean);
+      return FactoryV2DockerProbeResultSchema.parse({
+        ok: true,
+        envId: env.id,
+        mode: env.mode,
+        target,
+        dockerVersion,
+        composeVersion,
+        durationMs,
+        message: `连通成功 · ${summaryParts.join(" · ")}`,
+        checkedAt: this.now(),
+      });
+    } catch (error) {
+      const durationMs = Math.max(0, Date.now() - startedAt);
+      return FactoryV2DockerProbeResultSchema.parse({
+        ok: false,
+        envId: env.id,
+        mode: env.mode,
+        target,
+        dockerVersion: null,
+        composeVersion: null,
+        durationMs,
+        message: `连通失败：${errorMessage(error).slice(0, 220)}`,
+        checkedAt: this.now(),
+      });
     }
   }
 

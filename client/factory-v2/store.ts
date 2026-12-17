@@ -11,6 +11,7 @@ import {
   factoryV2DeleteRunsRpc,
   factoryV2DiscardRunRpc,
   factoryV2GetDiffRpc,
+  factoryV2ProbeDockerRpc,
   factoryV2RequestChangesRpc,
   factoryV2RevisePlanRpc,
   factoryV2RunChecksRpc,
@@ -27,6 +28,8 @@ import {
   type FactoryV2DeleteRunsInput,
   type FactoryV2Diff,
   type FactoryV2DiscardRunInput,
+  type FactoryV2DockerEnv,
+  type FactoryV2DockerProbeResult,
   type FactoryV2GetDiffInput,
   type FactoryV2ProfileInfo,
   type FactoryV2RequestChangesInput,
@@ -73,6 +76,7 @@ export type FactoryV2Actions = {
   runChecks(input: FactoryV2RunChecksInput): Promise<FactoryV2RunChecksResult>;
   deleteRuns(input: FactoryV2DeleteRunsInput): Promise<FactoryV2DeleteRunsResult>;
   getDiff(input: FactoryV2GetDiffInput): Promise<FactoryV2Diff>;
+  probeDocker(env: FactoryV2DockerEnv): Promise<FactoryV2DockerProbeResult>;
   refresh(): Promise<void>;
   openOverview(runId?: string): boolean;
   clearActionError(): void;
@@ -128,6 +132,7 @@ const emptyActions: FactoryV2Actions = {
   async runChecks() { return disconnectedError(); },
   async deleteRuns() { return disconnectedError(); },
   async getDiff() { return disconnectedError(); },
+  async probeDocker() { return disconnectedError(); },
   async refresh() {},
   openOverview: () => false,
   clearActionError() {},
@@ -720,6 +725,11 @@ export function createFactoryV2Store(
     return client.rpc(factoryV2GetDiffRpc, input);
   }
 
+  async function probeDocker(env: FactoryV2DockerEnv): Promise<FactoryV2DockerProbeResult> {
+    const res = await client.rpc(factoryV2ProbeDockerRpc, { env });
+    return res.result;
+  }
+
   async function refresh(): Promise<void> {
     const request = ++refreshId;
     const synced = feed.lastSyncedAt;
@@ -832,6 +842,7 @@ export function createFactoryV2Store(
     runChecks,
     deleteRuns,
     getDiff,
+    probeDocker,
     refresh,
     openOverview,
     clearActionError,

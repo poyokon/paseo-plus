@@ -36,6 +36,8 @@ export type CreateRunV2Input = {
   baseSha?: string | null;
   executionKind?: FactoryV2ExecutionKind;
   worktreeIsolated?: boolean;
+  dockerEnvId?: string | null;
+  dockerEnvName?: string | null;
   leadAgentId?: string | null;
   confirmedConstraints?: string[];
   planNote?: string | null;
@@ -156,6 +158,8 @@ export function createRunV2(input: CreateRunV2Input, nowIso: string): FactoryRun
     cwd: input.cwd,
     executionKind: input.executionKind ?? "git-code",
     worktreeIsolated: input.worktreeIsolated ?? false,
+    dockerEnvId: input.dockerEnvId ?? null,
+    dockerEnvName: input.dockerEnvName ?? null,
     branch: input.branch ?? null,
     baseSha: input.baseSha ?? null,
     title,

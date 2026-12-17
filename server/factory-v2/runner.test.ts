@@ -2099,3 +2099,87 @@ test("default startRun skips static plan card when questions are empty, pauses w
   assert.equal(paused.phase, "prepare");
   assert.equal(paused.status, "needs_input", "planner questions must still pause for user input even when skipPlanConfirm=true");
 });
+
+test("selected named Docker environment binds to FactoryRunV2 and propagates to all slot prompts", async (t) => {
+  const dir = await makeTempDir(t);
+  const store = new FactoryV2Store(join(dir, "v2.json"), join(dir, "v1.json"));
+  const hostChecks = createFakeHostChecks();
+
+  let runner!: InstanceType<typeof FactoryV2Runner>;
+  const { paseo, sentPrompts } = createFakePaseo(
+    () => runner.getToolHandlers(),
+    async ({ agentId, slot, handlers }) => {
+      if (slot === "planner") {
+        await handlers.onSubmitPlan(agentId, {
+          summary: "Deploy and verify on zy-test-vm",
+          steps: ["Sync and run docker compose up"],
+          acceptance: ["Healthcheck returns 204"],
+          commands: ["npm test"],
+          affectedAreas: ["compose.yaml"],
+          questions: [],
+        });
+      } else if (slot === "builder") {
+        await handlers.onRunChecks(agentId, { command: "npm test", withPreview: false });
+        await handlers.onSubmitBuild(agentId, {
+          summary: "Deployed and verified on zy-test-vm",
+          changedFiles: ["compose.yaml"],
+          commitSha: "d".repeat(40),
+        });
+      } else if (slot === "reviewer") {
+        await handlers.onSubmitReview(agentId, {
+          verdict: "approved",
+          summary: "Verified against zy-test-vm",
+          blockers: [],
+          advisories: [],
+          unverified: [],
+          commitSha: "d".repeat(40),
+        });
+      }
+    },
+  );
+
+  runner = new FactoryV2Runner({
+    settings: async () => ({
+      ...DEFAULT_FACTORY_V2_SETTINGS,
+      dockerEnvironments: [
+        {
+          id: "zy-test",
+          name: "zy-test-vm",
+          mode: "ssh",
+          sshHost: "uc-test-vm",
+          baseDir: "/srv/zy-test",
+          previewDomain: "test.example.local",
+          composeFile: "compose.yaml",
+          networkName: "nginx-proxy-manager",
+          notes: "PostgreSQL 15 + Redis 7",
+          ttlMinutes: 120,
+        },
+      ],
+      defaultDockerEnvId: "zy-test",
+    }),
+    store,
+    hostChecks: hostChecks.manager,
+    prepareInvestigation: makeFakePrepareInvestigation(dir),
+    prepareWorktree: makeFakePrepareWorktree(dir),
+    now: makeClock(),
+  });
+  t.after(async () => {
+    await runner.close();
+  });
+
+  const started = await runner.startRun(
+    { projectId: "proj-1", requirement: "Deploy test build", dockerEnvId: "zy-test" },
+    paseo,
+  );
+  assert.equal(started.dockerEnvId, "zy-test");
+  assert.equal(started.dockerEnvName, "zy-test-vm");
+  await runner.waitForIdle(started.id);
+
+  assert.equal(sentPrompts.length, 3);
+  for (const sent of sentPrompts) {
+    assert.match(sent.prompt, /zy-test-vm/);
+    assert.match(sent.prompt, /uc-test-vm/);
+    assert.match(sent.prompt, /nginx-proxy-manager/);
+    assert.match(sent.prompt, /PostgreSQL 15 \+ Redis 7/);
+  }
+});

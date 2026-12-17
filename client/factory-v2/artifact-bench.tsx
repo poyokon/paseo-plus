@@ -803,6 +803,17 @@ export function FactoryV2ArtifactBench({
           label="自动化流水线"
           value={pipelineStageLabel(run)}
         />
+        <GenKeyValueRow
+          theme={theme}
+          label="运行环境"
+          value={
+            run.dockerEnvName
+              ? `Docker · ${run.dockerEnvName}`
+              : isOpsLocal
+                ? "本地工作目录（不建 Git 分支）"
+                : "本机直接运行"
+          }
+        />
         {!isOpsLocal ? (
           <GenKeyValueRow
             theme={theme}
@@ -839,13 +850,7 @@ export function FactoryV2ArtifactBench({
                 : undefined
             }
           />
-        ) : (
-          <GenKeyValueRow
-            theme={theme}
-            label="执行环境"
-            value="本地工作目录（不建 Git 分支）"
-          />
-        )}
+        ) : null}
         <GenKeyValueRow
           theme={theme}
           label="自动检查"

@@ -3,7 +3,11 @@ import { useProject, useProjects, type ProjectRef } from "@getpaseo/plugin/clien
 import { Icon, Modal, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import { useMemo, useState } from "react";
 import { Pressable, Text, View } from "react-native";
-import type { FactoryRunV2 } from "../../shared/factory-v2";
+import {
+  FACTORY_V2_DOCKER_MODE_LABELS,
+  resolveDockerEnvV2,
+  type FactoryRunV2,
+} from "../../shared/factory-v2";
 import { Button, Notice, SearchField, row } from "../ui/primitives";
 import { createUiTokens, fieldStyle, font, radius, space, stroke } from "../ui/tokens";
 import { useFactoryV2Feed } from "./store";
@@ -171,6 +175,7 @@ function StartModalForm({
   const toast = useToast();
   const [search, setSearch] = useState("");
   const [selectedProjectId, setSelectedProjectId] = useState<string | null>(initialProjectId ?? null);
+  const [selectedDockerEnvId, setSelectedDockerEnvId] = useState<string | null>(null);
   const [title, setTitle] = useState("");
   const [requirement, setRequirement] = useState("");
   const [baseBranch, setBaseBranch] = useState("");
@@ -205,6 +210,11 @@ function StartModalForm({
   const submitting = feed.starting;
   const disabled = readOnly || submitting;
   const hasRequirement = requirement.trim().length > 0;
+  const dockerEnvs = feed.settings.dockerEnvironments;
+  const effectiveDockerEnvId =
+    selectedDockerEnvId !== null
+      ? selectedDockerEnvId
+      : resolveDockerEnvV2(feed.settings, undefined, resolvedProjectId)?.id ?? "";
 
   async function handleStart(projectId: string, isGit: boolean) {
     if (disabled || !hasRequirement) return;
@@ -216,6 +226,7 @@ function StartModalForm({
         requirement: requirement.trim(),
         baseBranch: isGit ? baseBranch.trim() || undefined : undefined,
         executionKindHint: isGit ? undefined : "ops-local",
+        ...(dockerEnvs.length > 0 ? { dockerEnvId: effectiveDockerEnvId } : {}),
       });
       toast.show("已交给负责人开始只读调查", { variant: "default", durationMs: 1800 });
       onStarted(run);
@@ -344,6 +355,53 @@ function StartModalForm({
             style={fieldStyle(theme)}
           />
         </View>
+
+        {dockerEnvs.length > 0 ? (
+          <View style={{ gap: space.xs }}>
+            <Text style={{ color: t.muted, fontSize: font.small, fontWeight: "500" }}>
+              目标 Docker 环境
+            </Text>
+            <View style={row}>
+              {[
+                { id: "", label: "本机直接运行" },
+                ...dockerEnvs.map((env) => ({
+                  id: env.id,
+                  label: `${env.name} (${env.mode === "ssh" && env.sshHost ? env.sshHost : FACTORY_V2_DOCKER_MODE_LABELS[env.mode]})`,
+                })),
+              ].map((option) => {
+                const selected = effectiveDockerEnvId === option.id;
+                return (
+                  <Pressable
+                    key={option.id || "__local__"}
+                    accessibilityRole="button"
+                    accessibilityState={{ selected, disabled }}
+                    disabled={disabled}
+                    onPress={() => setSelectedDockerEnvId(option.id)}
+                    style={({ pressed }) => ({
+                      paddingHorizontal: 11,
+                      paddingVertical: 6,
+                      borderRadius: radius.small,
+                      borderWidth: stroke.thin,
+                      borderColor: selected ? t.foreground : t.border,
+                      backgroundColor: selected ? t.foreground : t.surface1,
+                      opacity: disabled ? 0.45 : pressed ? 0.8 : 1,
+                    })}
+                  >
+                    <Text
+                      style={{
+                        color: selected ? t.surface0 : t.foreground,
+                        fontSize: font.small,
+                        fontWeight: selected ? "600" : "400",
+                      }}
+                    >
+                      {option.label}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+          </View>
+        ) : null}
       </View>
 
       {submitError ? <Notice theme={theme} tone="danger" message={submitError} /> : null}

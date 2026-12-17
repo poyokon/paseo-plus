@@ -50,6 +50,7 @@ const {
   FactoryV2CheckRunSchema,
   FactoryV2DeliverySchema,
   FactoryV2DiffSchema,
+  FactoryV2DockerEnvSchema,
   FactoryV2EventSchema,
   FactoryV2ExecutionKindSchema,
   FactoryV2PlanSchema,
@@ -68,6 +69,7 @@ const {
   factoryV2DiscardRunRpc,
   factoryV2GetDiffRpc,
   factoryV2PhaseIndex,
+  factoryV2ProbeDockerRpc,
   factoryV2RequestChangesRpc,
   factoryV2RevisePlanRpc,
   factoryV2RunChecksRpc,
@@ -78,6 +80,7 @@ const {
   isFactoryV2ActiveStatus,
   isFactoryV2TerminalPhase,
   migrateFactoryV2Settings,
+  resolveDockerEnvV2,
 } = await import("./factory-v2");
 
 test("contribution IDs, constants, and Chinese labels match locked v2 specification", () => {
@@ -140,77 +143,65 @@ test("contribution IDs, constants, and Chinese labels match locked v2 specificat
   assert.deepEqual(FACTORY_V2_CONTROL_ACTIONS, ["pause", "resume", "retry"]);
 });
 
-test("factoryV2Settings defines host-scoped v2 settings with safe v1 migration", () => {
+test("factoryV2Settings defines host-scoped v3 settings with named Docker environments and clean migration", () => {
   assert.equal(factoryV2Settings.id, FACTORY_V2_SETTINGS_ID);
   assert.equal(factoryV2Settings.scope, "host");
-  assert.equal(factoryV2Settings.version, 2);
+  assert.equal(factoryV2Settings.version, 3);
 
   const defaults = FactoryV2SettingsSchema.parse({});
   assert.deepEqual(defaults, DEFAULT_FACTORY_V2_SETTINGS);
   assert.deepEqual(defaults.slotProfileIds, {});
   assert.equal(defaults.autoOpenPanel, true);
   assert.equal(defaults.cleanupWorktreeOnFinish, true);
-  assert.equal(defaults.remoteDockerEnabled, false);
-  assert.equal(defaults.remoteDockerHost, "");
-  assert.equal(defaults.remotePreviewDomain, "");
-  assert.equal(defaults.remoteBaseDir, "/var/tmp/paseo-factory-runs");
-  assert.equal(defaults.previewTtlMinutes, 120);
+  assert.deepEqual(defaults.dockerEnvironments, []);
+  assert.equal(defaults.defaultDockerEnvId, null);
+  assert.deepEqual(defaults.projectDockerEnvIds, {});
 
-  assert.throws(() => FactoryV2SettingsSchema.parse({ previewTtlMinutes: 5 }));
-  assert.throws(() => FactoryV2SettingsSchema.parse({ previewTtlMinutes: 2000 }));
+  assert.throws(() => FactoryV2DockerEnvSchema.parse({ id: "bad", name: "Bad", ttlMinutes: 5 }));
+  assert.throws(() => FactoryV2DockerEnvSchema.parse({ id: "bad", name: "Bad", ttlMinutes: 2000 }));
 
-  const migratedV1 = migrateFactoryV2Settings({
-    roleProfileIds: {
-      supervisor: "sup-1",
-      architect: "arch-1",
-      lead: "lead-1",
-      developer: "dev-1",
-      tester: "qa-1",
-      reviewer: "rev-1",
-    },
-    autoOpenPanel: false,
-    cleanupWorktreeByDefault: false,
-    previewRuntimeMode: "remote-docker",
-    remoteDockerHost: "dev@docker.example",
-    remotePreviewDomain: "preview.example",
-    remoteBaseDir: "/srv/factory",
-    previewTtlMinutes: 90,
-  }, 1);
+  const envA = FactoryV2DockerEnvSchema.parse({
+    id: "zy-dev",
+    name: "zy-dev-vm",
+    mode: "ssh",
+    sshHost: "uc-dev",
+    baseDir: "/srv/zy-dev",
+    composeFile: "compose.yaml",
+    networkName: "nginx-proxy-manager",
+  });
+  const envB = FactoryV2DockerEnvSchema.parse({
+    id: "local-box",
+    name: "本机 Docker",
+    mode: "local",
+  });
 
-  assert.deepEqual(migratedV1, {
-    slotProfileIds: {
-      planner: "arch-1",
-      builder: "dev-1",
-      reviewer: "rev-1",
-    },
+  const configured = FactoryV2SettingsSchema.parse({
+    dockerEnvironments: [envA, envB],
+    defaultDockerEnvId: "zy-dev",
+    projectDockerEnvIds: { "proj-local": "local-box" },
+  });
+
+  assert.equal(resolveDockerEnvV2(configured, "local-box", "proj-any")?.id, "local-box");
+  assert.equal(resolveDockerEnvV2(configured, "", "proj-any"), null, "Explicit empty string overrides default to run locally");
+  assert.equal(resolveDockerEnvV2(configured, undefined, "proj-local")?.id, "local-box");
+  assert.equal(resolveDockerEnvV2(configured, undefined, "proj-other")?.id, "zy-dev");
+
+  const migratedClean = migrateFactoryV2Settings({
+    slotProfileIds: { planner: "p-1", builder: "p-2", reviewer: "p-3" },
     autoOpenPanel: false,
     cleanupWorktreeOnFinish: false,
-    remoteDockerEnabled: true,
-    remoteDockerHost: "dev@docker.example",
-    remotePreviewDomain: "preview.example",
-    remoteBaseDir: "/srv/factory",
-    previewTtlMinutes: 90,
-  });
-
-  const migratedFallback = migrateFactoryV2Settings({
-    roleProfileIds: {
-      supervisor: "sup-only",
-      lead: "lead-only",
-      tester: "tester-only",
-    },
-    previewRuntimeMode: "local",
-    previewTtlMinutes: -999,
-  }, 1);
-  assert.deepEqual(migratedFallback.slotProfileIds, {
-    planner: "sup-only",
-    builder: "lead-only",
-    reviewer: "tester-only",
-  });
-  assert.equal(migratedFallback.remoteDockerEnabled, false);
-  assert.equal(migratedFallback.previewTtlMinutes, 120);
+    dockerEnvironments: [envA],
+    defaultDockerEnvId: "zy-dev",
+    projectDockerEnvIds: { "proj-1": "zy-dev" },
+  }, 2);
+  assert.equal(migratedClean.autoOpenPanel, false);
+  assert.equal(migratedClean.cleanupWorktreeOnFinish, false);
+  assert.equal(migratedClean.dockerEnvironments.length, 1);
+  assert.equal(migratedClean.defaultDockerEnvId, "zy-dev");
 
   assert.deepEqual(migrateFactoryV2Settings(null, 1), DEFAULT_FACTORY_V2_SETTINGS);
   assert.deepEqual(migrateFactoryV2Settings("corrupt", 1), DEFAULT_FACTORY_V2_SETTINGS);
+  assert.equal(factoryV2ProbeDockerRpc.name, "factory-v2.probe-docker");
 });
 
 test("FactoryV2PlanSchema and FactoryV2QuestionSchema validate structure, decision fields, and backward compatibility", () => {

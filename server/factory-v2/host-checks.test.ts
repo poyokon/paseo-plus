@@ -433,8 +433,15 @@ test("Hybrid preview manager handles unavailable, local-host ready/failed, and r
 
   const localSettings = FactoryV2SettingsSchema.parse({});
   const remoteEnabledSettings = FactoryV2SettingsSchema.parse({
-    remoteDockerEnabled: true,
-    remoteDockerHost: "ssh://dev@preview-vm",
+    dockerEnvironments: [
+      {
+        id: "preview-vm",
+        name: "Preview VM",
+        mode: "ssh",
+        sshHost: "ssh://dev@preview-vm",
+      },
+    ],
+    defaultDockerEnvId: "preview-vm",
   });
 
   try {
@@ -567,5 +574,96 @@ test("collectWorktreeDiff gathers tracked, committed, renamed, binary, untracked
     assert.equal(fallback.branch, "feat/demo-diff");
   } finally {
     await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("probeDockerEnvironment checks local and SSH Docker environments safely without mutating state", async () => {
+  const execCalls: string[] = [];
+  const manager = new HostChecksManager({
+    now: () => "2026-12-17T04:00:00.000Z",
+    execFile: async (file, args) => {
+      execCalls.push(`${file} ${args.join(" ")}`);
+      if (file === "docker" && args[0] === "version") {
+        return { stdout: "27.3.1\n", stderr: "" };
+      }
+      if (file === "docker" && args[0] === "compose") {
+        return { stdout: "2.29.7\n", stderr: "" };
+      }
+      if (file === "ssh") {
+        if (args.includes("unreachable-vm")) {
+          throw new Error("ssh: connect to host unreachable-vm: Connection refused");
+        }
+        return { stdout: "27.4.0\n2.30.1\n", stderr: "" };
+      }
+      throw new Error(`unexpected binary: ${file}`);
+    },
+  });
+
+  try {
+    const localOk = await manager.probeDockerEnvironment({
+      id: "local-1",
+      name: "本机 Docker",
+      mode: "local",
+      sshHost: "",
+      baseDir: "/var/tmp/paseo-factory-runs",
+      previewDomain: "",
+      composeFile: "",
+      networkName: "",
+      notes: "",
+      ttlMinutes: 120,
+    });
+    assert.equal(localOk.ok, true);
+    assert.equal(localOk.dockerVersion, "27.3.1");
+    assert.equal(localOk.composeVersion, "2.29.7");
+    assert.match(localOk.message, /连通成功/);
+
+    const sshOk = await manager.probeDockerEnvironment({
+      id: "ssh-1",
+      name: "zy-test-vm",
+      mode: "ssh",
+      sshHost: "uc-dev",
+      baseDir: "/srv/zy-test",
+      previewDomain: "",
+      composeFile: "compose.yaml",
+      networkName: "nginx-proxy-manager",
+      notes: "",
+      ttlMinutes: 120,
+    });
+    assert.equal(sshOk.ok, true);
+    assert.equal(sshOk.dockerVersion, "27.4.0");
+    assert.equal(sshOk.composeVersion, "2.30.1");
+    assert.ok(execCalls.some((cmd) => cmd.startsWith("ssh -o BatchMode=yes")));
+
+    const badHost = await manager.probeDockerEnvironment({
+      id: "ssh-bad",
+      name: "Bad",
+      mode: "ssh",
+      sshHost: "-oProxyCommand=evil",
+      baseDir: "/var/tmp/paseo-factory-runs",
+      previewDomain: "",
+      composeFile: "",
+      networkName: "",
+      notes: "",
+      ttlMinutes: 120,
+    });
+    assert.equal(badHost.ok, false);
+    assert.match(badHost.message, /格式无效/);
+
+    const sshFail = await manager.probeDockerEnvironment({
+      id: "ssh-fail",
+      name: "Down VM",
+      mode: "ssh",
+      sshHost: "unreachable-vm",
+      baseDir: "/var/tmp/paseo-factory-runs",
+      previewDomain: "",
+      composeFile: "",
+      networkName: "",
+      notes: "",
+      ttlMinutes: 120,
+    });
+    assert.equal(sshFail.ok, false);
+    assert.match(sshFail.message, /Connection refused/);
+  } finally {
+    await manager.close();
   }
 });

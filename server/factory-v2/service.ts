@@ -6,6 +6,7 @@ import {
   factoryV2DeleteRunsRpc,
   factoryV2DiscardRunRpc,
   factoryV2GetDiffRpc,
+  factoryV2ProbeDockerRpc,
   factoryV2RequestChangesRpc,
   factoryV2RevisePlanRpc,
   factoryV2RunChecksRpc,
@@ -75,6 +76,9 @@ export function registerFactoryV2(server: PluginServerContext) {
   server.handle(factoryV2RunChecksRpc, (input, { paseo }) => runner.runChecks(input, paseo));
   server.handle(factoryV2DeleteRunsRpc, (input) => runner.deleteRuns(input));
   server.handle(factoryV2GetDiffRpc, (input) => runner.getDiff(input));
+  server.handle(factoryV2ProbeDockerRpc, async (input) => ({
+    result: await runner.probeDocker(input.env),
+  }));
 
   return async () => {
     await removeSettings();

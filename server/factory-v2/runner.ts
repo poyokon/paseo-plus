@@ -2,10 +2,12 @@ import { randomUUID } from "node:crypto";
 import type { PluginNotificationSendInput, PluginNotifications } from "@getpaseo/plugin/server";
 import {
   DEFAULT_FACTORY_V2_SETTINGS,
+  FACTORY_V2_DOCKER_MODE_LABELS,
   FACTORY_V2_RUN_LABEL,
   FACTORY_V2_SLOT_LABEL,
   FACTORY_V2_SLOT_LABELS,
   FactoryV2SnapshotSchema,
+  resolveDockerEnvV2,
   type FactoryRunV2,
   type FactoryV2AcceptRunInput,
   type FactoryV2ApprovePlanInput,
@@ -15,6 +17,8 @@ import {
   type FactoryV2Diff,
   type FactoryV2DiffStats,
   type FactoryV2DiscardRunInput,
+  type FactoryV2DockerEnv,
+  type FactoryV2DockerProbeResult,
   type FactoryV2GetDiffInput,
   type FactoryV2Preview,
   type FactoryV2ProfileInfo,
@@ -185,10 +189,26 @@ function formatUserConstraintsSection(run: FactoryRunV2): string[] {
   return sections;
 }
 
+function formatDockerEnvSection(dockerEnv: FactoryV2DockerEnv | null): string[] {
+  if (!dockerEnv) return [];
+  const details = [
+    `- 环境名称：${dockerEnv.name}`,
+    `- 模式：${FACTORY_V2_DOCKER_MODE_LABELS[dockerEnv.mode]}`,
+    ...(dockerEnv.mode === "ssh" && dockerEnv.sshHost ? [`- SSH 主机：${dockerEnv.sshHost}`] : []),
+    ...(dockerEnv.baseDir ? [`- 部署目录：${dockerEnv.baseDir}`] : []),
+    ...(dockerEnv.composeFile ? [`- Compose 文件：${dockerEnv.composeFile}`] : []),
+    ...(dockerEnv.networkName ? [`- 外部网络：${dockerEnv.networkName}`] : []),
+    ...(dockerEnv.previewDomain ? [`- 预览域名：${dockerEnv.previewDomain}`] : []),
+    ...(dockerEnv.notes ? [`- 环境说明：${dockerEnv.notes}`] : []),
+  ];
+  return [`已指定的目标 Docker 测试/验证环境（无需再向用户重复询问环境信息）：\n${details.join("\n")}`];
+}
+
 function buildSlotPrompt(
   run: FactoryRunV2,
   slot: FactoryV2Slot,
   detectedCommands: readonly string[],
+  dockerEnv: FactoryV2DockerEnv | null,
 ): string {
   const isOpsLocal = run.executionKind === "ops-local";
   const header = [
@@ -197,6 +217,7 @@ function buildSlotPrompt(
     `执行模式：${isOpsLocal ? "运维/调研（不建分支）" : "代码改动"}`,
     ...(run.branch ? [`隔离分支：${run.branch}`] : []),
     `用户需求：\n${run.requirement}`,
+    ...formatDockerEnvSection(dockerEnv),
     ...formatUserConstraintsSection(run),
   ];
 
@@ -719,6 +740,9 @@ export class FactoryV2Runner {
       ? "ops-local"
       : (input.executionKindHint ?? "git-code");
 
+    const settings = await this.readSettings();
+    const dockerEnv = resolveDockerEnvV2(settings, input.dockerEnvId, prepared.projectId);
+
     const created = createRunV2(
       {
         id: runId,
@@ -731,6 +755,8 @@ export class FactoryV2Runner {
         baseSha: prepared.baseSha,
         executionKind,
         worktreeIsolated: false,
+        dockerEnvId: dockerEnv?.id ?? null,
+        dockerEnvName: dockerEnv?.name ?? null,
         leadAgentId: input.sourceAgentId ?? null,
         title: input.title,
         requirement: input.requirement,
@@ -941,6 +967,7 @@ export class FactoryV2Runner {
           runId: current.id,
           cwd: current.cwd,
           settings,
+          dockerEnvId: current.dockerEnvId,
         });
       }
 
@@ -978,6 +1005,10 @@ export class FactoryV2Runner {
       void this.broadcast();
     }
     return { deletedIds, skippedIds };
+  }
+
+  async probeDocker(env: FactoryV2DockerEnv): Promise<FactoryV2DockerProbeResult> {
+    return this.hostChecks.probeDockerEnvironment(env);
   }
 
   async getDiff(input: FactoryV2GetDiffInput): Promise<FactoryV2Diff> {
@@ -1323,6 +1354,7 @@ export class FactoryV2Runner {
         runId: current.id,
         cwd: current.cwd,
         settings,
+        dockerEnvId: current.dockerEnvId,
       })
       .catch(
         (error): FactoryV2Preview => ({
@@ -1423,7 +1455,9 @@ export class FactoryV2Runner {
         const meta = this.worktreeMeta.get(runId);
         const detectedCommands =
           meta?.detectedCommands ?? (await this.detectCommandsImpl(current.cwd).catch(() => []));
-        const prompt = buildSlotPrompt(current, slot, detectedCommands);
+        const settings = await this.readSettings();
+        const dockerEnv = resolveDockerEnvV2(settings, current.dockerEnvId, current.projectId);
+        const prompt = buildSlotPrompt(current, slot, detectedCommands, dockerEnv);
         const tracker: SubmissionTracker = { slot, expectedTool, received: false };
         this.pendingSubmissions.set(runId, tracker);
 
