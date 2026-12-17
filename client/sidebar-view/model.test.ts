@@ -23,6 +23,7 @@ const [model, shared] = await Promise.all([
 ]).finally(() => loader.deregister());
 
 const {
+  DEFAULT_RECENT_WORKSPACE_LIMIT,
   UNGROUPED_KEY,
   UNGROUPED_TITLE,
   areSidebarSettingsEqual,
@@ -487,6 +488,7 @@ test("recent detection excludes background and higher-priority sections and sort
     },
   ];
 
+  assert.equal(DEFAULT_RECENT_WORKSPACE_LIMIT, 10);
   assert.deepEqual(
     [...items].sort(compareRecentWorkspaces).map((item) => item.name),
     ["recently-finished", "fresh-created", "older-prompt"],

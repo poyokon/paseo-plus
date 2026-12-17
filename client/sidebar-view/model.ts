@@ -10,7 +10,7 @@ export const UNGROUPED_KEY = "prefix:__ungrouped__";
 export const UNGROUPED_TITLE = "未分组";
 export const ROOT_PATH_GROUP_KEY = "path:/";
 export const ROOT_PATH_GROUP_TITLE = "/";
-export const DEFAULT_RECENT_WORKSPACE_LIMIT = 5;
+export const DEFAULT_RECENT_WORKSPACE_LIMIT = 10;
 
 export interface ProjectGroupInfo {
   readonly groupKey: string;
