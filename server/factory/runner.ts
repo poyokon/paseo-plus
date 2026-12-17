@@ -546,7 +546,7 @@ export class FactoryRunner {
   private readonly criticalRemoteSteps = new Map<string, CriticalRemoteStep>();
   private readonly activeLoops = new Map<string, Promise<void>>();
   private readonly activeReconciliations = new Map<string, Promise<void>>();
-  private readonly reconcileAbort = new AbortController();
+  private readonly shutdownAbort = new AbortController();
   private readonly subscribers = new Set<Subscriber>();
   private readonly conversationLaunches = new ConversationLaunches();
   private readonly conversationNotifications: ConversationNotificationQueue;
@@ -556,6 +556,7 @@ export class FactoryRunner {
   private lastPaseo: PaseoApi | null = null;
   private cachedSettings: FactorySettings | null = null;
   private closed = false;
+  private closePromise: Promise<void> | null = null;
   private readonly notificationWaiters = new Map<string, () => void>();
   private pendingRecoveryFlush = true;
   private activeNotificationFlush: Promise<void> | null = null;
@@ -653,6 +654,7 @@ export class FactoryRunner {
   }
 
   updateSettings(next: FactorySettings): void {
+    if (this.closed) return;
     this.cachedSettings = next;
     void this.broadcast();
   }
@@ -734,6 +736,7 @@ export class FactoryRunner {
 
   private async ensureLoaded(): Promise<void> {
     if (this.loaded) return;
+    this.assertOpen();
     if (!this.loadingPromise) {
       this.loadingPromise = this.loadFromDisk().catch((error) => {
         this.loadingPromise = null;
@@ -745,6 +748,7 @@ export class FactoryRunner {
 
   private async loadFromDisk(): Promise<void> {
     const loadedRuns = await this.store.load();
+    this.assertOpen();
     if (this.store.storageWarning) {
       for (const run of loadedRuns) this.runs.set(run.id, run);
       this.loaded = true;
@@ -831,6 +835,7 @@ export class FactoryRunner {
     const expectedProjectCwd = await this.resolveExpectedProjectCwd(snapshotClone, paseo);
     if (this.closed) return "no_op";
     await this.store.assertWritable();
+    if (this.closed) return "no_op";
     const result = await this.reconcileInterruptedRunImpl({
       run: snapshotClone,
       projectCwd: meta?.projectCwd ?? null,
@@ -838,7 +843,7 @@ export class FactoryRunner {
       targetBranch: meta?.baseBranch ?? null,
       exec: this.exec,
       timeoutMs: this.reconcileTimeoutMs,
-      signal: this.reconcileAbort.signal,
+      signal: this.shutdownAbort.signal,
     });
     if (this.closed || result.outcome === "no_op") return "no_op";
     await this.enqueue(runId, async () => {
@@ -891,6 +896,22 @@ export class FactoryRunner {
     }
   }
 
+  private assertOpen(): void {
+    if (this.closed) throw new Error("工厂操作已中止（服务已关闭）");
+  }
+
+  private async assertWritable(): Promise<void> {
+    this.assertOpen();
+    await this.store.assertWritable();
+    this.assertOpen();
+  }
+
+  private async ensureWritable(): Promise<void> {
+    this.assertOpen();
+    await this.ensureLoaded();
+    await this.assertWritable();
+  }
+
   private enqueue<T>(runId: string, operation: () => Promise<T>): Promise<T> {
     return this.enqueueRuns([runId], operation);
   }
@@ -898,7 +919,8 @@ export class FactoryRunner {
   private enqueueRuns<T>(runIds: readonly string[], operation: () => Promise<T>): Promise<T> {
     const previous = runIds.map((runId) => this.runQueues.get(runId));
     const current = Promise.all(previous).then(async () => {
-      await this.store.assertWritable();
+      await this.assertWritable();
+      this.assertOpen();
       return operation();
     });
     const tracked = current.catch(() => {}).finally(() => {
@@ -1054,6 +1076,7 @@ export class FactoryRunner {
     next: FactoryRun,
     deliverNow = true,
   ): Promise<void> {
+    if (this.closed) return;
     const event = conversationEvent(previous, next);
     if (!event) return;
     const originAgentId = next.originAgentId?.trim();
@@ -1118,7 +1141,7 @@ export class FactoryRunner {
   }
 
   private async sendConversationNotification(item: ConversationNotificationItem): Promise<void | "deferred"> {
-    if (this.store.storageWarning) return "deferred";
+    if (this.closed || this.store.storageWarning) return "deferred";
     const paseo = this.lastPaseo;
     if (!paseo) {
       throw new Error("Paseo 上下文尚未就绪，暂缓发送会话通知");
@@ -1130,7 +1153,9 @@ export class FactoryRunner {
     this.validateNotificationOrigin(item, runBeforeRefresh!);
 
     const handle = paseo.agents.ref(item.originAgentId);
-    const snap = await handle.refresh().catch(() => null);
+    const refresh = await this.raceWithAbort(handle.refresh().catch(() => null), this.shutdownAbort.signal);
+    if (refresh.aborted || this.closed) return "deferred";
+    const snap = refresh.value;
 
     const runAfterRefresh = this.runs.get(item.runId);
     if (this.shouldConsumeObsoleteNotification(item, runAfterRefresh)) {
@@ -1167,10 +1192,11 @@ export class FactoryRunner {
       this.waitForNotificationIdle(agentId, handle);
       return "deferred";
     }
-    await handle.send(item.message, {
+    const sent = await this.raceWithAbort(handle.send(item.message, {
       activeTurnBehavior: "queue",
       messageId: item.messageId,
-    });
+    }), this.shutdownAbort.signal);
+    if (sent.aborted) return "deferred";
   }
 
   private findReusableConversationLaunch(
@@ -1352,6 +1378,7 @@ export class FactoryRunner {
   }
 
   private saveRuns(update: (snapshot: Map<string, FactoryRun>) => boolean): Promise<void> {
+    if (this.closed) return Promise.reject(new Error("工厂操作已中止（服务已关闭）"));
     const saved = this.saveQueue.then(async () => {
       const snapshot = new Map(this.runs);
       if (!update(snapshot)) return;
@@ -1383,7 +1410,7 @@ export class FactoryRunner {
   }
 
   private async notify(input: PluginNotificationSendInput): Promise<void> {
-    if (!this.notifications) return;
+    if (this.closed || !this.notifications) return;
     await this.notifications.send(input).catch(() => {});
   }
 
@@ -1435,7 +1462,7 @@ export class FactoryRunner {
       targets.map(async (subscriber) => {
         try {
           const snap = await this.buildSnapshot(subscriber.filter, this.lastPaseo);
-          await subscriber.push(snap);
+          if (this.subscribers.has(subscriber)) await subscriber.push(snap);
         } catch {
           this.subscribers.delete(subscriber);
           subscriber.stop();
@@ -1445,8 +1472,7 @@ export class FactoryRunner {
   }
 
   async readRunsForWorktreeManager(): Promise<FactoryRun[]> {
-    await this.ensureLoaded();
-    await this.store.assertWritable();
+    await this.ensureWritable();
     return [...this.runs.values()];
   }
 
@@ -1475,7 +1501,7 @@ export class FactoryRunner {
       push,
       stop: () => finish(),
     };
-    if (signal.aborted) {
+    if (this.closed || signal.aborted) {
       finish();
       return;
     }
@@ -1483,7 +1509,7 @@ export class FactoryRunner {
     signal.addEventListener("abort", () => finish(), { once: true });
     try {
       const initial = await this.buildSnapshot(filter, paseo);
-      if (!signal.aborted) {
+      if (!settled) {
         await push(initial);
       }
     } catch (error) {
@@ -1492,6 +1518,7 @@ export class FactoryRunner {
   }
 
   async startRun(input: FactoryStartRunInput, paseo: PaseoApi): Promise<FactoryRun> {
+    this.assertOpen();
     const launchKey = conversationLaunchKey(input);
     return this.conversationLaunches.run(launchKey, () => this.startRunInternal(input, paseo, launchKey));
   }
@@ -1501,8 +1528,7 @@ export class FactoryRunner {
     paseo: PaseoApi,
     launchKey: string | null,
   ): Promise<FactoryRun> {
-    await this.ensureLoaded();
-    await this.store.assertWritable();
+    await this.ensureWritable();
     this.bindPaseo(paseo);
     const originAgentId = input.originAgentId?.trim() || null;
     const originWorkspaceId = input.originWorkspaceId?.trim() || null;
@@ -1523,6 +1549,7 @@ export class FactoryRunner {
       "factory-task";
 
     const settings = await this.readSettings();
+    this.assertOpen();
     const group = input.projectGroupId ? resolveProjectGroup(settings, input.projectGroupId) : null;
     if (input.projectGroupId && !group) {
       throw new Error(`未找到项目组合：${input.projectGroupId}`);
@@ -1645,7 +1672,8 @@ export class FactoryRunner {
     try {
       for (const [idx, probe] of probes.entries()) {
         if (!probe.isGitRepo) continue;
-        await this.store.assertWritable();
+        await this.assertWritable();
+        this.assertOpen();
         const prepared = await this.prepareWorktreeImpl({
           projectId: probe.projectId,
           expectedProjectCwd: probe.projectCwd,
@@ -1663,7 +1691,8 @@ export class FactoryRunner {
 
       for (const [idx, spec] of specs.entries()) {
         if (preparedWorktrees.has(idx)) continue;
-        await this.store.assertWritable();
+        await this.assertWritable();
+        this.assertOpen();
         const prepared = await this.prepareInvestigationImpl({
           projectId: spec.projectId,
           expectedTarget: probes[idx],
@@ -1676,6 +1705,7 @@ export class FactoryRunner {
         });
         investigations.set(idx, prepared);
       }
+      this.assertOpen();
     } catch (error) {
       await rollbackPreparation();
       throw error;
@@ -1803,8 +1833,7 @@ export class FactoryRunner {
   }
 
   async handleConversationAction(input: ConversationAction, paseo: PaseoApi): Promise<FactoryRun> {
-    await this.ensureLoaded();
-    await this.store.assertWritable();
+    await this.ensureWritable();
     this.bindPaseo(paseo);
     if (!input.originAgentId?.trim() || !input.originWorkspaceId?.trim()) {
       throw new Error("当前会话缺少有效的 originAgentId 或 originWorkspaceId，拒绝执行控制操作");
@@ -1892,8 +1921,7 @@ export class FactoryRunner {
   }
 
   async approvePlan(input: FactoryApprovePlanInput, paseo: PaseoApi): Promise<FactoryRun> {
-    await this.ensureLoaded();
-    await this.store.assertWritable();
+    await this.ensureWritable();
     this.bindPaseo(paseo);
     const updated = await this.enqueue(input.runId, async () => {
       const current = this.requireRun(input.runId);
@@ -1910,8 +1938,7 @@ export class FactoryRunner {
   }
 
   async revisePlan(input: FactoryRevisePlanInput, paseo: PaseoApi): Promise<FactoryRun> {
-    await this.ensureLoaded();
-    await this.store.assertWritable();
+    await this.ensureWritable();
     this.bindPaseo(paseo);
     const updated = await this.enqueue(input.runId, async () => {
       const current = this.requireRun(input.runId);
@@ -1923,8 +1950,7 @@ export class FactoryRunner {
   }
 
   async acceptRun(input: FactoryAcceptRunInput, paseo: PaseoApi): Promise<FactoryRun> {
-    await this.ensureLoaded();
-    await this.store.assertWritable();
+    await this.ensureWritable();
     this.bindPaseo(paseo);
     this.assertNoCriticalRemoteStep(input.runId, "采纳交付");
     return this.enqueue(input.runId, async () => {
@@ -2003,8 +2029,10 @@ export class FactoryRunner {
         this.criticalRemoteSteps.set(deliveryStarted.id, "push_pr");
       }
       try {
+        this.assertOpen();
         if (shouldCleanup) {
           await this.hostChecks.releaseRunPreview(deliveryStarted.id).catch(() => {});
+          this.assertOpen();
         }
 
         const meta = this.worktreeMeta.get(deliveryStarted.id);
@@ -2038,12 +2066,14 @@ export class FactoryRunner {
           });
         }
 
-        await this.hostChecks.releaseRunPreview(deliveryStarted.id).catch(() => {});
         const latestForComplete = this.requireRun(deliveryStarted.id);
         const next = completeDelivery(latestForComplete, latestForComplete.revision, delivery, this.now(), {
           allowBlockedAccept: input.allowBlockedAccept,
         });
-        return this.commitRun(next);
+        return this.persistRun(next).then(async () => {
+          if (!this.closed) await this.hostChecks.releaseRunPreview(deliveryStarted.id).catch(() => {});
+          return this.publishRunChange(latestForComplete, next);
+        });
       } catch (error) {
         const latestOnError = this.runs.get(deliveryStarted.id);
         if (latestOnError && latestOnError.phase === "review" && !isFactoryTerminalPhase(latestOnError.phase)) {
@@ -2067,8 +2097,7 @@ export class FactoryRunner {
   }
 
   async requestChanges(input: FactoryRequestChangesInput, paseo: PaseoApi): Promise<FactoryRun> {
-    await this.ensureLoaded();
-    await this.store.assertWritable();
+    await this.ensureWritable();
     this.bindPaseo(paseo);
     this.assertNoCriticalRemoteStep(input.runId, "需求变更");
     const updated = await this.enqueue(input.runId, async () => {
@@ -2111,8 +2140,7 @@ export class FactoryRunner {
   }
 
   async discardRun(input: FactoryDiscardRunInput, paseo: PaseoApi): Promise<FactoryRun> {
-    await this.ensureLoaded();
-    await this.store.assertWritable();
+    await this.ensureWritable();
     this.bindPaseo(paseo);
     this.assertNoCriticalRemoteStep(input.runId, "停止/放弃任务");
     return this.enqueue(input.runId, async () => {
@@ -2166,8 +2194,7 @@ export class FactoryRunner {
   }
 
   async controlRun(input: FactoryControlRunInput, paseo: PaseoApi): Promise<FactoryRun> {
-    await this.ensureLoaded();
-    await this.store.assertWritable();
+    await this.ensureWritable();
     this.bindPaseo(paseo);
     this.assertNoCriticalRemoteStep(input.runId, `控制操作(${input.action})`);
     let resumeReconcileOutcome: "matched_open_pr" | "hold" | "no_op" = "no_op";
@@ -2366,12 +2393,9 @@ export class FactoryRunner {
     paseo?: PaseoApi,
     callbackGuard?: (run: FactoryRun) => void,
   ): Promise<{ run: FactoryRun; checkRun: FactoryCheckRun | null }> {
-    await this.ensureLoaded();
-    await this.store.assertWritable();
+    await this.ensureWritable();
     if (paseo) this.bindPaseo(paseo);
-    if (this.closed) {
-      throw new Error("验证检查已中止（任务已关闭）");
-    }
+    this.assertOpen();
     const initialRun = this.requireRun(input.runId);
     const queuedToken = this.currentTurnToken(initialRun.id);
     const queuedRequirementRevision = initialRun.requirementRevision;
@@ -2556,8 +2580,7 @@ export class FactoryRunner {
   }
 
   async deleteRuns(input: FactoryDeleteRunsInput): Promise<{ deletedIds: string[]; skippedIds: string[] }> {
-    await this.ensureLoaded();
-    await this.store.assertWritable();
+    await this.ensureWritable();
     return this.enqueueRuns([...new Set(input.runIds)], async () => {
       const deletedIds: string[] = [];
       const skippedIds: string[] = [];
@@ -2595,8 +2618,7 @@ export class FactoryRunner {
   async archiveRuns(
     input: FactoryArchiveRunsInput,
   ): Promise<{ runs: FactoryRun[]; archivedIds: string[]; skippedIds: string[] }> {
-    await this.ensureLoaded();
-    await this.store.assertWritable();
+    await this.ensureWritable();
     const targetArchived = input.archived ?? true;
     const runIds = [...new Set(input.runIds)];
     return this.enqueueRuns(runIds, async () => {
@@ -2669,8 +2691,7 @@ export class FactoryRunner {
   async deployStaging(
     input: FactoryDeployStagingInput,
   ): Promise<{ run: FactoryRun; deployment: FactoryPreview }> {
-    await this.ensureLoaded();
-    await this.store.assertWritable();
+    await this.ensureWritable();
     return this.enqueue(input.runId, async () => {
       const current = this.requireRun(input.runId);
       if (current.phase !== "review" && current.phase !== "done") {
@@ -2693,6 +2714,7 @@ export class FactoryRunner {
           meta?.projectCwd,
           current.projectId,
         );
+        this.assertOpen();
         const deployment = await this.hostChecks.deployStagingEnvironment({
           runId: current.id,
           cwd: deployCwd,
@@ -2745,6 +2767,7 @@ export class FactoryRunner {
           repo.projectId,
         );
         const extraEnv = interpolateRepoEnvTemplates(repo.envTemplates, upstreams);
+        this.assertOpen();
         const dep = await this.hostChecks.deployStagingEnvironment({
           runId: current.id,
           leaseKey,
@@ -2848,18 +2871,24 @@ export class FactoryRunner {
   }
 
   async releaseWorkspacePreviews(workspaceId: string): Promise<void> {
-    await this.ensureLoaded();
-    await this.store.assertWritable();
+    await this.ensureWritable();
     for (const run of this.runs.values()) {
+      if (this.closed) return;
       if (run.workspaceId === workspaceId || run.repos.some((repo) => repo.workspaceId === workspaceId)) {
         await this.hostChecks.releaseRunPreview(run.id).catch(() => {});
       }
     }
   }
 
-  async close(): Promise<void> {
+  close(): Promise<void> {
     this.closed = true;
-    this.reconcileAbort.abort();
+    return this.closePromise ??= Promise.resolve()
+      .then(() => this.drainOnClose())
+      .finally(() => this.saveQueue);
+  }
+
+  private async drainOnClose(): Promise<void> {
+    this.shutdownAbort.abort();
     for (const controller of this.turnAborts.values()) {
       controller.abort();
     }
@@ -2877,7 +2906,7 @@ export class FactoryRunner {
     this.subscribers.clear();
     for (const stop of this.notificationWaiters.values()) stop();
     this.notificationWaiters.clear();
-    await this.conversationNotifications.close();
+    await Promise.all([this.saveQueue, this.conversationNotifications.close()]);
     await this.hostChecks.close();
   }
 
@@ -2941,8 +2970,7 @@ export class FactoryRunner {
   }
 
   private async handleToolSubmitPlan(agentId: string, input: FactorySubmitPlanInput): Promise<FactoryToolAck> {
-    await this.ensureLoaded();
-    await this.store.assertWritable();
+    await this.ensureWritable();
     const binding = this.resolveAgentBinding(agentId);
     if (binding.slot !== "planner") {
       throw new Error(`仅规划岗位可调用 ${FACTORY_TOOL_NAMES.submitPlan}`);
@@ -2973,8 +3001,7 @@ export class FactoryRunner {
   }
 
   private async handleToolRunChecks(agentId: string, input: ToolRunChecksInput): Promise<FactoryRunChecksResult> {
-    await this.ensureLoaded();
-    await this.store.assertWritable();
+    await this.ensureWritable();
     const binding = this.resolveAgentBinding(agentId);
     if (binding.slot !== "builder" && binding.slot !== "reviewer") {
       throw new Error(`当前岗位（${binding.slot}）不支持执行检查命令`);
@@ -3098,8 +3125,7 @@ export class FactoryRunner {
   }
 
   private async handleToolSubmitBuild(agentId: string, input: FactorySubmitBuildInput): Promise<FactoryToolAck> {
-    await this.ensureLoaded();
-    await this.store.assertWritable();
+    await this.ensureWritable();
     const binding = this.resolveAgentBinding(agentId);
     if (binding.slot !== "builder") {
       throw new Error(`仅编码岗位可调用 ${FACTORY_TOOL_NAMES.submitBuild}`);
@@ -3136,8 +3162,7 @@ export class FactoryRunner {
   }
 
   private async handleToolSubmitReview(agentId: string, input: FactorySubmitReviewInput): Promise<FactoryToolAck> {
-    await this.ensureLoaded();
-    await this.store.assertWritable();
+    await this.ensureWritable();
     const binding = this.resolveAgentBinding(agentId);
     if (binding.slot !== "reviewer") {
       throw new Error(`仅独立复核岗位可调用 ${FACTORY_TOOL_NAMES.submitReview}`);
@@ -3216,7 +3241,7 @@ export class FactoryRunner {
   }
 
   private async interruptActiveAgent(run: FactoryRun, paseo: PaseoApi): Promise<void> {
-    if (!run.activeAgentId) return;
+    if (this.closed || !run.activeAgentId) return;
     const agent = paseo.agents.ref(run.activeAgentId);
     if (typeof agent.reload === "function") {
       await agent.reload().catch(() => null);
@@ -3867,7 +3892,7 @@ export class FactoryRunner {
   }
 
   private async notifyLeadAgent(run: FactoryRun, message: string, paseo: PaseoApi): Promise<void> {
-    if (run.originAgentId?.trim()) return;
+    if (this.closed || run.originAgentId?.trim()) return;
     const leadId = run.leadAgentId;
     if (!leadId) return;
     const slotIds = Object.values(run.slotAgentIds ?? {});
@@ -3875,7 +3900,7 @@ export class FactoryRunner {
     try {
       const handle = paseo.agents.ref(leadId);
       const snap = await handle.refresh().catch(() => null);
-      if (!snap?.agent || snap.agent.archivedAt || snap.agent.status === "closed") return;
+      if (this.closed || !snap?.agent || snap.agent.archivedAt || snap.agent.status === "closed") return;
       await handle.send(message, {
         activeTurnBehavior: "queue",
         messageId: randomUUID(),
@@ -4120,6 +4145,7 @@ export class FactoryRunner {
       let delivery: FactoryDelivery;
       let completed: FactoryRun | null;
       try {
+        if (!isCurrent()) return false;
         delivery = await this.mergePrAndCleanupImpl({
           run: mergeCheck.run,
           platform: pr.platform,
@@ -4278,6 +4304,7 @@ export class FactoryRunner {
 
     try {
       for (const repo of changedRepos) {
+        if (!isCurrent()) return false;
         const repoMeta = meta?.repos?.get(repo.projectId);
         const synthRun = {
           ...latestBeforePr,
@@ -4613,6 +4640,7 @@ export class FactoryRunner {
           });
           continue;
         }
+        if (!isCurrent()) return false;
         const mergedDelivery = await this.mergePrAndCleanupImpl(mergeInputForRepo({ repo, pr }));
         if (mergedDelivery.merged) {
           await this.enqueue(runId, async () => {
@@ -4739,6 +4767,7 @@ export class FactoryRunner {
   private async driveRun(runId: string, paseo: PaseoApi): Promise<void> {
     while (!this.closed) {
       await this.store.assertWritable();
+      if (this.closed) return;
       let current = this.runs.get(runId);
       if (!current || current.status !== "running" || !current.activeSlot) {
         if (current && current.phase === "review" && current.status === "ready") {
@@ -4794,6 +4823,7 @@ export class FactoryRunner {
         const previewEnv = resolveDockerEnvByRole(settings, "preview", current.previewEnvId);
         const stagingEnv = resolveDockerEnvByRole(settings, "staging", current.stagingEnvId);
         const prompt = buildSlotPrompt(current, slot, detectedCommands, previewEnv, stagingEnv, repoDetectedCommands);
+        if (!isCurrent()) return;
         this.pendingSubmissions.set(runId, tracker);
 
         await this.enqueue(runId, async () => {

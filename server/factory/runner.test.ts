@@ -7972,6 +7972,199 @@ test("multi-repo partial merge persists each merged repo immediately, forbids re
   assert.equal(completed.delivery?.repos?.find((r) => r.projectId === "proj-fe")?.merged, true);
 });
 
+function shutdownBarrier() {
+  let open!: () => void;
+  const promise = new Promise<void>((resolve) => { open = resolve; });
+  return { promise, open };
+}
+
+for (const failSave of [false, true]) {
+  test(`close drains active and queued archive saves (active failure: ${failSave})`, { timeout: 5_000 }, async (t) => {
+    const dir = await makeTempDir(t);
+    const store = new FactoryStore(join(dir, "runs.json"));
+    const seed = (id: string) => {
+      const timestamp = "2026-12-18T00:00:00.000Z";
+      const run = createRun({
+        id, projectId: "proj", projectName: "Demo", workspaceId: "ws",
+        workspaceName: "Demo", cwd: dir, branch: null, baseSha: null,
+        requirement: "Archive shutdown fixture",
+      }, timestamp);
+      return discardRun(run, run.revision, "Fixture complete", timestamp);
+    };
+    const first = seed("first");
+    const second = seed("second");
+    await store.save([first, second]);
+
+    const active = shutdownBarrier();
+    const queued = shutdownBarrier();
+    const release = shutdownBarrier();
+    const save = store.save.bind(store);
+    let writes = 0;
+    store.save = async (runs) => {
+      if (++writes === 1) {
+        active.open();
+        await release.promise;
+        if (failSave) throw new Error("archive disk failure");
+      }
+      return save(runs);
+    };
+    let observeQueue = false;
+    const runner = new FactoryRunner({
+      store,
+      settings: async () => DEFAULT_FACTORY_SETTINGS,
+      hostChecks: new RealHostChecksManager(),
+      now: () => {
+        if (observeQueue) queued.open();
+        return "2026-12-18T00:01:00.000Z";
+      },
+    });
+    await runner.getRun(first.id);
+    const archive = runner.archiveRuns({ runIds: [first.id], archived: true });
+    const firstResult = failSave ? assert.rejects(archive, /archive disk failure/) : archive;
+    await active.promise;
+    observeQueue = true;
+    const nextArchive = runner.archiveRuns({ runIds: [second.id], archived: true });
+    await queued.promise;
+
+    let closed = false;
+    const firstClose = runner.close();
+    const secondClose = runner.close();
+    const closing = Promise.all([firstClose, secondClose]).then(() => { closed = true; });
+    try {
+      await setImmediate();
+      assert.equal(closed, false, "close must wait for the active store.save");
+      assert.equal(firstClose, secondClose);
+      await assert.rejects(runner.deleteRuns({ runIds: [first.id] }), /已关闭/);
+    } finally {
+      release.open();
+      await Promise.allSettled([firstResult, nextArchive, closing]);
+    }
+    await firstResult;
+    assert.deepEqual((await nextArchive).archivedIds, [second.id]);
+    await closing;
+    const afterReload = await new FactoryStore(store.filePath).load();
+    assert.equal(writes, 2);
+    assert.equal(Boolean(afterReload.find(({ id }) => id === first.id)?.archivedAt), !failSave);
+    assert.ok(afterReload.find(({ id }) => id === second.id)?.archivedAt);
+  });
+}
+
+test("close fences late loading, workspace preparation and tool callbacks", { timeout: 5_000 }, async (t) => {
+  const dir = await makeTempDir(t);
+  const store = new FactoryStore(join(dir, "runs.json"));
+  const seeded = createRun({
+    id: "recover-me", projectId: "proj", projectName: "Demo", workspaceId: "ws",
+    workspaceName: "Demo", cwd: dir, requirement: "Recover only on the new runner",
+  }, "2026-12-18T00:00:00.000Z");
+  assert.equal(seeded.status, "running");
+  await store.save([seeded]);
+
+  const loadStarted = shutdownBarrier();
+  const resumeLoad = shutdownBarrier();
+  const load = store.load.bind(store);
+  store.load = async () => {
+    const runs = await load();
+    loadStarted.open();
+    await resumeLoad.promise;
+    return runs;
+  };
+  const runner = new FactoryRunner({ store, settings: async () => DEFAULT_FACTORY_SETTINGS });
+  const loading = assert.rejects(runner.getRun(seeded.id), /已关闭/);
+  await loadStarted.promise;
+  try {
+    await runner.close();
+  } finally {
+    resumeLoad.open();
+    await loading;
+  }
+  assert.deepEqual(await new FactoryStore(store.filePath).load(), [seeded]);
+
+  const preparationStarted = shutdownBarrier();
+  const resumePreparation = shutdownBarrier();
+  let rollbacks = 0;
+  const launchStore = new FactoryStore(join(dir, "launch.json"));
+  const prepare = makeFakePrepareInvestigation(dir);
+  const launchRunner = new FactoryRunner({
+    store: launchStore,
+    settings: async () => DEFAULT_FACTORY_SETTINGS,
+    prepareInvestigation: async (input) => {
+      const prepared = await prepare(input);
+      preparationStarted.open();
+      await resumePreparation.promise;
+      return { ...prepared, rollback: async () => {
+        rollbacks++;
+        return { compensated: true, note: "fixture rolled back" };
+      } };
+    },
+  });
+  const handlers = launchRunner.getToolHandlers();
+  const { paseo } = createFakePaseo(() => handlers, async () => {
+    assert.fail("closed launch must never reach an agent turn");
+  });
+  const input = { projectId: "proj", requirement: "Prepare before close" };
+  const launching = assert.rejects(launchRunner.startRun(input, paseo), /已关闭/);
+  await preparationStarted.promise;
+  try {
+    await launchRunner.close();
+    await assert.rejects(launchRunner.startRun(input, paseo), /已关闭/);
+    await assert.rejects(async () => handlers.onSubmitBuild("late-builder", {
+      summary: "late", changedFiles: [], commitSha: null,
+    }), /已关闭/);
+  } finally {
+    resumePreparation.open();
+    await launching;
+  }
+  assert.equal(rollbacks, 1);
+  assert.deepEqual(await new FactoryStore(launchStore.filePath).load(), []);
+});
+
+test("close preserves confirmed PR evidence while preview release is blocked", { timeout: 5_000 }, async (t) => {
+  const dir = await makeTempDir(t);
+  const store = new FactoryStore(join(dir, "runs.json"));
+  const timestamp = "2026-12-18T00:00:00.000Z";
+  const hostChecks = createFakeHostChecks().manager;
+  const releaseStarted = shutdownBarrier();
+  const resumeRelease = shutdownBarrier();
+  hostChecks.releaseRunPreview = async () => {
+    releaseStarted.open();
+    await resumeRelease.promise;
+  };
+  const seeded = createRun({
+    id: "delivery", projectId: "proj", projectName: "Demo", workspaceId: "ws",
+    workspaceName: "Demo", cwd: dir, executionKind: "git-code", requirement: "Keep confirmed PR",
+  }, timestamp);
+  const ready = FactoryRunSchema.parse({
+    ...seeded, phase: "review", status: "ready", activeSlot: null,
+    checkRuns: [await hostChecks.runHostCheck({ runId: seeded.id, cwd: dir, command: "npm test" })],
+    review: { verdict: "approved", summary: "Verified", blockers: [], advisories: [],
+      unverified: [], commitSha: null, at: timestamp },
+  });
+  await store.save([ready]);
+  const prUrl = "https://example.invalid/demo/pull/42";
+  const runner = new FactoryRunner({
+    store, hostChecks, settings: async () => DEFAULT_FACTORY_SETTINGS,
+    deliver: async () => ({
+      mode: "push-pr", targetBranch: "main", prUrl, prNumber: 42, prPlatform: "github",
+      commitSha: "a".repeat(40), worktreeCleaned: false, summary: "PR confirmed", at: timestamp,
+    }),
+  });
+  const { paseo } = createFakePaseo(() => runner.getToolHandlers(), async () => {
+    assert.fail("a ready run must never reach an agent turn");
+  });
+  const delivery = runner.acceptRun({ runId: ready.id, expectedRevision: ready.revision,
+    mode: "push-pr", cleanupWorktree: false }, paseo);
+  await Promise.race([releaseStarted.promise, delivery]);
+  try {
+    await runner.close();
+    const [stored] = await new FactoryStore(store.filePath).load();
+    assert.equal(stored?.status, "done");
+    assert.equal(stored.delivery?.prUrl, prUrl);
+  } finally {
+    resumeRelease.open();
+    await delivery;
+  }
+});
+
 test("close() and abort break out of unresponsive signal tasks without hanging queues or writing stale previews", { timeout: 10_000 }, async (t) => {
   const dir = await makeTempDir(t);
   const runsPath = join(dir, "runs.json");
