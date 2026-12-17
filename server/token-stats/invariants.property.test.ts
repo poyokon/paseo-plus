@@ -240,7 +240,7 @@ test("T3 redactSecrets removes injected credentials and parseSuggestions safely 
       `Authorization: Bearer ${bearer}`,
       `OPENAI_API_KEY=${openai}`,
       `token=${ghp}`,
-      `https://admin:${pass}@internal.example/v1`,
+      `https://admin:${pass}@internal.example/api`,
       `密码: ${pass}`,
       `${pemBegin}\n${pemBody}\n${pemEnd}`,
     ].join("\n");

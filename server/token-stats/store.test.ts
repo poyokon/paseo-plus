@@ -691,8 +691,8 @@ test("folded digest index prevents double-counting after foldedKeys eviction and
   assert.deepEqual(restored.buildSnapshot({ ...options, range: "30d" }), expected);
 });
 
-test("legacy v1 ledger triggers clean rebuild on loadFromFile while preserving only plausible timings", async () => {
-  const root = await mkdtemp(join(tmpdir(), "token-stats-v1-migrate-"));
+test("prior-schema ledger triggers clean rebuild on loadFromFile while preserving only plausible timings", async () => {
+  const root = await mkdtemp(join(tmpdir(), "token-stats-schema-migrate-"));
   const file = join(root, "token-stats.json");
   try {
     const validTiming = {
@@ -722,7 +722,7 @@ test("legacy v1 ledger triggers clean rebuild on loadFromFile while preserving o
       decodeMs: 2_000,
       output: 200,
     };
-    const v1Payload = {
+    const priorPayload = {
       version: 1,
       dimensions: [{ source: "codex", sessionId: "s", parentSessionId: null, model: "gpt", project: "p", subagent: false }],
       calls: [["corrupt-call", NOW - 1_000, 0, 1, 999, 0, 0, 500, 0, 0, 0]],
@@ -734,17 +734,17 @@ test("legacy v1 ledger triggers clean rebuild on loadFromFile while preserving o
       coverage: { earliestAt: null, latestAt: null, backfill: { status: "complete", files: 1, filesDone: 1, bytes: 100, bytesDone: 100 }, roots: [] },
       ingesterState: { version: 1, files: [{ offset: 100 }], claudeCalls: [] },
     };
-    const v1Envelope = {
+    const priorEnvelope = {
       version: 1,
       encoding: "br+base64",
-      data: brotliCompressSync(JSON.stringify(v1Payload)).toString("base64"),
+      data: brotliCompressSync(JSON.stringify(priorPayload)).toString("base64"),
     };
-    await writeFile(file, JSON.stringify(v1Envelope));
+    await writeFile(file, JSON.stringify(priorEnvelope));
 
-    // Strict hydrate rejects v1 directly.
-    assert.equal(new TokenStatsStore().hydrate(v1Envelope, NOW), false);
+    // Strict hydrate rejects schema version 1 directly.
+    assert.equal(new TokenStatsStore().hydrate(priorEnvelope, NOW), false);
 
-    // loadFromFile migrates v1: clears inflated calls/cursors, preserves valid <=500 tok/s timings, sets pendingRebuild.
+    // loadFromFile migrates schema version 1: clears inflated calls/cursors, preserves valid <=500 tok/s timings, sets pendingRebuild.
     const store = new TokenStatsStore();
     const cursor = await store.loadFromFile(file, NOW);
     assert.equal(cursor, undefined);

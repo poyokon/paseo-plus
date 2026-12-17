@@ -1,10 +1,10 @@
 import type { PluginButtonRegistration, PluginClientContext, PluginText } from "@getpaseo/plugin/client";
 import { AutoReviewSettingsScreen } from "./client/auto-review-settings";
-import { FactoryV2WorkspacePanel } from "./client/factory-v2/panel";
-import { FactoryV2OverviewScreen, FactoryV2SidebarItem } from "./client/factory-v2/screen";
-import { FactoryV2SettingsScreen } from "./client/factory-v2/settings";
-import { connectFactoryV2Store, openFactoryV2Panel, withFactoryV2Store } from "./client/factory-v2/store";
-import { FactoryV2WorkspaceBadge } from "./client/factory-v2/workspace-badge";
+import { FactoryPanel } from "./client/factory/panel";
+import { FactoryScreen, FactorySidebarItem } from "./client/factory/screen";
+import { FactorySettingsScreen } from "./client/factory/settings";
+import { connectFactoryStore, openFactoryPanel, withFactoryStore } from "./client/factory/store";
+import { FactoryWorkspaceBadge } from "./client/factory/workspace-badge";
 import { FingerprintAgentPanel } from "./client/fingerprint/panel";
 import { mountFingerprintPills } from "./client/fingerprint/pills";
 import { FingerprintSettingsScreen } from "./client/fingerprint/settings-screen";
@@ -17,6 +17,8 @@ import { NextPromptSettingsScreen } from "./client/next-prompt/settings-screen";
 import { connectNextPromptStore } from "./client/next-prompt/store";
 import { registerPromptBookmarkPills } from "./client/prompt-bookmark-popover";
 import { PromptBookmarkSettings } from "./client/prompt-bookmark-settings";
+import { QuickChoicesBlockItem, QuickChoicesTextItem } from "./client/quick-choices/card";
+import { QuickChoicesSettingsScreen } from "./client/quick-choices/settings-screen";
 import { RepositoryField, RepositoryIsolationField } from "./client/repository-field";
 import {
   registerSecretInputPills,
@@ -25,17 +27,27 @@ import {
 import { GroupedSidebarView } from "./client/sidebar-view/view";
 import { autoReviewSettings } from "./shared/auto-review";
 import {
-  FACTORY_V2_PANEL_ID,
-  FACTORY_V2_SCREEN_ID,
-  FACTORY_V2_SETTINGS_ID,
-  factoryV2StartRunRpc,
-} from "./shared/factory-v2";
+  FACTORY_PANEL_ID,
+  FACTORY_SCREEN_ID,
+  FACTORY_SETTINGS_ID,
+  factoryStartRunRpc,
+} from "./shared/factory";
 import {
   FINGERPRINT_PANEL_ID,
   FINGERPRINT_SETTINGS_ID,
 } from "./shared/fingerprint";
 import { LIVE_SPEED_SCREEN_ID } from "./shared/live-speed";
 import { SETTINGS_ID as NEXT_PROMPT_SETTINGS_ID, refreshNextPromptRpc } from "./shared/next-prompt";
+import {
+  QUICK_CHOICES_BLOCK_KIND,
+  QUICK_CHOICES_SETTINGS_ID,
+  QUICK_CHOICES_SYSTEM_PROMPT,
+  QUICK_CHOICES_TEXT_KIND,
+  QUICK_CHOICES_TIMELINE_VERSION,
+  quickChoicesBlockDataSchema,
+  quickChoicesTextDataSchema,
+  splitQuickChoicesTimelineMessage,
+} from "./shared/quick-choices";
 import { SECRET_INPUT_PANEL_ID } from "./shared/secret-input";
 import { SIDEBAR_VIEW_ID } from "./shared/sidebar-view";
 
@@ -51,7 +63,7 @@ function registerFactoryHeaderButtons(client: PluginClientContext) {
       workspaceId,
       button: {
         title: "打开软件工厂看板", icon: "Factory",
-        behavior: { kind: "action", onPress: () => openFactoryV2Panel(client.workspaceLayout(workspaceId)) },
+        behavior: { kind: "action", onPress: () => openFactoryPanel(client.workspaceLayout(workspaceId)) },
       },
     }));
   }
@@ -129,28 +141,28 @@ function registerFactoryHeaderButtons(client: PluginClientContext) {
 
 export default function contribute(client: PluginClientContext) {
   const removeFactoryPanel = client.addWorkspacePanel({
-    id: FACTORY_V2_PANEL_ID, title: "软件工厂", icon: "Factory", locations: ["workspace", "explorer"],
-    Component: withFactoryV2Store(client, FactoryV2WorkspacePanel),
+    id: FACTORY_PANEL_ID, title: "软件工厂", icon: "Factory", locations: ["workspace", "explorer"],
+    Component: withFactoryStore(client, FactoryPanel),
   });
   const removeFactoryScreen = client.addScreen({
-    id: FACTORY_V2_SCREEN_ID, title: "软件工厂总览", Component: withFactoryV2Store(client, FactoryV2OverviewScreen),
+    id: FACTORY_SCREEN_ID, title: "软件工厂总览", Component: withFactoryStore(client, FactoryScreen),
   });
   const removeFactorySidebar = client.addSidebarHeaderItem({
-    id: FACTORY_V2_SCREEN_ID, title: "软件工厂", Component: withFactoryV2Store(client, FactoryV2SidebarItem),
+    id: FACTORY_SCREEN_ID, title: "软件工厂", Component: withFactoryStore(client, FactorySidebarItem),
   });
   const removeFactoryBadge = client.addWorkspaceRowBadgeItem({
-    id: FACTORY_V2_PANEL_ID, title: "软件工厂", icon: "Factory", Component: withFactoryV2Store(client, FactoryV2WorkspaceBadge),
+    id: FACTORY_PANEL_ID, title: "软件工厂", icon: "Factory", Component: withFactoryStore(client, FactoryWorkspaceBadge),
   });
   const removeFactorySettings = client.addSettingsScreen({
-    id: FACTORY_V2_SETTINGS_ID, title: "软件工厂", icon: "Factory", Component: withFactoryV2Store(client, FactoryV2SettingsScreen),
+    id: FACTORY_SETTINGS_ID, title: "软件工厂", icon: "Factory", Component: withFactoryStore(client, FactorySettingsScreen),
   });
   const removeFactoryWorkspaceCommand = client.addCommandCenterItem({
     id: "open-software-factory-panel", title: "打开软件工厂看板", icon: "Factory", context: "workspace",
-    onSelect: ({ workspaceLayout }) => openFactoryV2Panel(workspaceLayout),
+    onSelect: ({ workspaceLayout }) => openFactoryPanel(workspaceLayout),
   });
   const removeFactoryOverviewCommand = client.addCommandCenterItem({
     id: "open-software-factory-overview", title: "打开软件工厂总览", icon: "Factory", context: "global",
-    onSelect: ({ openScreen }) => openScreen({ screenId: FACTORY_V2_SCREEN_ID }),
+    onSelect: ({ openScreen }) => openScreen({ screenId: FACTORY_SCREEN_ID }),
   });
   const removeFactorySlashCommand = client.addSlashCommand({
     name: "factory",
@@ -160,18 +172,18 @@ export default function contribute(client: PluginClientContext) {
     async onSubmit({ workspace, workspaceLayout, rpc, args }) {
       const requirement = args.trim();
       if (!requirement) {
-        openFactoryV2Panel(workspaceLayout);
+        openFactoryPanel(workspaceLayout);
         return;
       }
-      const { run } = await rpc(factoryV2StartRunRpc, {
+      const { run } = await rpc(factoryStartRunRpc, {
         workspaceId: workspace.id,
         requirement,
       });
-      openFactoryV2Panel(workspaceLayout, run.id);
+      openFactoryPanel(workspaceLayout, run.id);
     },
   });
   const removeFactoryHeaderButtons = registerFactoryHeaderButtons(client);
-  const stopFactoryStore = connectFactoryV2Store(client);
+  const stopFactoryStore = connectFactoryStore(client);
   const removeRepository = client.addNewWorkspaceItem({ id: "repository", Component: RepositoryField });
   const removeIsolation = client.addNewWorkspaceItem({ id: "repository-isolation", Component: RepositoryIsolationField });
   const removeSettings = client.addSettingsScreen({
@@ -307,8 +319,51 @@ export default function contribute(client: PluginClientContext) {
       }
     },
   });
+  const removeQuickChoicesTransformer = client.addTimelineTransformer({
+    id: "paseo-plus-quick-choices",
+    query: { itemType: "assistant_message" },
+    transform({ item, phase }) {
+      return splitQuickChoicesTimelineMessage(item.text, phase, item.messageId);
+    },
+  });
+  const removeQuickChoicesBlockRenderer = client.addTimelineRenderer({
+    kind: QUICK_CHOICES_BLOCK_KIND,
+    version: QUICK_CHOICES_TIMELINE_VERSION,
+    schema: quickChoicesBlockDataSchema,
+    Component: QuickChoicesBlockItem,
+  });
+  const removeQuickChoicesTextRenderer = client.addTimelineRenderer({
+    kind: QUICK_CHOICES_TEXT_KIND,
+    version: QUICK_CHOICES_TIMELINE_VERSION,
+    schema: quickChoicesTextDataSchema,
+    Component: QuickChoicesTextItem,
+  });
+  const removeQuickChoicesSettings = client.addSettingsScreen({
+    id: QUICK_CHOICES_SETTINGS_ID,
+    title: "快捷选项",
+    icon: "ListChecks",
+    Component: QuickChoicesSettingsScreen,
+  });
+  const removeChoicesSlashCommand = client.addSlashCommand({
+    name: "choices",
+    description: "在当前会话启用快捷选项卡片协议，后续选项提示可直接点击回复",
+    argumentHint: "[补充说明]",
+    context: "agent",
+    async onSubmit({ args, paseo, agent }) {
+      const trimmed = args.trim();
+      const prompt = trimmed
+        ? `${QUICK_CHOICES_SYSTEM_PROMPT}\n\n从现在起，当需要我做方案选择或回答结构化问题时，请按上述 \`\`\`choices JSON 格式输出可点击选项。\n\n${trimmed}`
+        : `${QUICK_CHOICES_SYSTEM_PROMPT}\n\n请简短确认；从现在起，仅当需要我做方案选择或回答结构化问题时，在回复末尾附上 \`\`\`choices JSON 块。`;
+      await paseo.agents.ref(agent.id).send(prompt);
+    },
+  });
 
   return () => {
+    removeChoicesSlashCommand();
+    removeQuickChoicesSettings();
+    removeQuickChoicesTextRenderer();
+    removeQuickChoicesBlockRenderer();
+    removeQuickChoicesTransformer();
     stopFactoryStore();
     removeFactoryHeaderButtons();
     removeFactorySlashCommand();

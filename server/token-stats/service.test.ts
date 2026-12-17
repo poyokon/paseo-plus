@@ -367,8 +367,8 @@ test("service rolls up /swarm worker tokens into the coordinator session and pro
   service2 = null;
 });
 
-test("service triggers one-time clean rebuild from legacy v1 ledger while preserving plausible timings", async (t) => {
-  const root = await mkdtemp(join(await realpath(tmpdir()), "paseo-token-v1-rebuild-"));
+test("service triggers one-time clean rebuild from prior-schema ledger while preserving plausible timings", async (t) => {
+  const root = await mkdtemp(join(await realpath(tmpdir()), "paseo-token-schema-rebuild-"));
   const filePath = join(root, "token-stats.json");
   const brain = join(root, "brain");
   const transcript = join(brain, "session-1", ".system_generated", "logs", "transcript.jsonl");
@@ -376,7 +376,7 @@ test("service triggers one-time clean rebuild from legacy v1 ledger while preser
   await writeFile(transcript, logRow(0, 120));
 
   const now = Date.now();
-  const v1Payload = {
+  const priorPayload = {
     version: 1,
     dimensions: [{ source: "antigravity", sessionId: "session-1", parentSessionId: null, model: "gemini", project: "p", subagent: false }],
     calls: [
@@ -396,7 +396,7 @@ test("service triggers one-time clean rebuild from legacy v1 ledger while preser
   await writeFile(filePath, JSON.stringify({
     version: 1,
     encoding: "br+base64",
-    data: brotliCompressSync(JSON.stringify(v1Payload)).toString("base64"),
+    data: brotliCompressSync(JSON.stringify(priorPayload)).toString("base64"),
   }));
 
   const service = createTokenStatsService({
@@ -420,7 +420,7 @@ test("service triggers one-time clean rebuild from legacy v1 ledger while preser
   const saved = JSON.parse(await readFile(filePath, "utf8")) as { version: number };
   assert.equal(saved.version, 2);
 
-  // Second startup loads v2 cleanly without rebuilding.
+  // Second startup loads the upgraded ledger cleanly without rebuilding.
   const ingester2 = new TokenLogIngester({ roots: [{ source: "antigravity", path: brain, archived: false }] });
   const scan2 = t.mock.method(ingester2, "scanStep");
   service2 = createTokenStatsService({ filePath, store: new TokenStatsStore(), ingester: ingester2 });

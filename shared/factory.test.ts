@@ -1,0 +1,779 @@
+import assert from "node:assert/strict";
+import { registerHooks } from "node:module";
+import { after, test } from "node:test";
+
+const sourceDir = new URL("../", import.meta.url).href;
+const loader = registerHooks({
+  resolve(specifier, context, next) {
+    if (
+      context.parentURL?.startsWith(sourceDir) &&
+      !context.parentURL.includes("/node_modules/") &&
+      specifier.startsWith(".") &&
+      !specifier.endsWith(".ts")
+    ) {
+      return next(specifier + ".ts", context);
+    }
+    return next(specifier, context);
+  },
+});
+after(() => {
+  loader.deregister();
+});
+
+const {
+  DEFAULT_FACTORY_SETTINGS,
+  FACTORY_CONTROL_ACTIONS,
+  FACTORY_DELIVERY_MODES,
+  FACTORY_DELIVERY_MODE_LABELS,
+  FACTORY_EXECUTION_KINDS,
+  FACTORY_EXECUTION_KIND_LABELS,
+  FACTORY_LOCAL_CHECKS,
+  FACTORY_MAX_REWORK,
+  FACTORY_PANEL_ID,
+  FACTORY_PHASES,
+  FACTORY_PHASE_LABELS,
+  FACTORY_PROVIDER_ID,
+  FACTORY_RISK_LEVELS,
+  FACTORY_RISK_LEVEL_LABELS,
+  FACTORY_RUN_LABEL,
+  FACTORY_SCREEN_ID,
+  FACTORY_SETTINGS_ID,
+  FACTORY_SLOTS,
+  FACTORY_SLOT_LABEL,
+  FACTORY_SLOT_LABELS,
+  FACTORY_STATUSES,
+  FACTORY_STATUS_LABELS,
+  FACTORY_TIMELINE_KIND,
+  FACTORY_TIMELINE_VERSION,
+  FactoryBuildReportSchema,
+  FactoryCheckRunSchema,
+  FactoryDeliverySchema,
+  FactoryDiffSchema,
+  FactoryDockerEnvSchema,
+  FactoryEnvTargetSchema,
+  FactoryEventSchema,
+  FactoryExecutionKindSchema,
+  FactoryPlanSchema,
+  FactoryPreviewEnvSchema,
+  FactoryPreviewModeSchema,
+  FactoryPreviewSchema,
+  FactoryProfileInfoSchema,
+  FactoryQuestionSchema,
+  FactoryReleaseStatusSchema,
+  FactoryRemoteSettingsSchema,
+  FactoryReviewReportSchema,
+  FactoryRiskLevelSchema,
+  FactoryRunSchema,
+  FactorySessionDetailSchema,
+  FactorySettingsSchema,
+  FactorySnapshotSchema,
+  FactoryTestReportSchema,
+  FactoryTimelineDataSchema,
+  factoryAcceptRunRpc,
+  factoryApprovePlanRpc,
+  factoryArchiveRunsRpc,
+  factoryControlRunRpc,
+  factoryDeleteRunsRpc,
+  factoryDeployStagingRpc,
+  factoryDiscardRunRpc,
+  factoryGetDiffRpc,
+  factoryGetSessionDetailRpc,
+  factoryPhaseIndex,
+  factoryProbeDockerRpc,
+  factoryRequestChangesRpc,
+  factoryRevisePlanRpc,
+  factoryRunChecksRpc,
+  factorySettings,
+  factorySnapshotRpc,
+  factoryStartRunRpc,
+  factoryWatchSubscription,
+  isFactoryActiveStatus,
+  isFactoryTerminalPhase,
+  mergeConfirmation,
+  migrateFactorySettings,
+  resolveDockerEnvByRole,
+} = await import("./factory");
+
+test("contribution IDs, constants, and Chinese labels match locked specification", () => {
+  assert.equal(FACTORY_SCREEN_ID, "software-factory-hub");
+  assert.equal(FACTORY_PANEL_ID, "software-factory");
+  assert.equal(FACTORY_SETTINGS_ID, "software-factory");
+  assert.equal(FACTORY_PROVIDER_ID, "software-factory");
+  assert.equal(FACTORY_TIMELINE_KIND, "software-factory-run");
+  assert.equal(FACTORY_TIMELINE_VERSION, 1);
+  assert.equal(FACTORY_RUN_LABEL, "paseo-plus.factory-run");
+  assert.equal(FACTORY_SLOT_LABEL, "paseo-plus.factory-slot");
+  assert.equal(FACTORY_MAX_REWORK, 2);
+
+  assert.deepEqual(FACTORY_SLOTS, ["planner", "builder", "reviewer"]);
+  assert.deepEqual(FACTORY_SLOT_LABELS, {
+    planner: "规划",
+    builder: "编码",
+    reviewer: "独立复核",
+  });
+
+  assert.deepEqual(FACTORY_PHASES, ["prepare", "build", "review", "done", "canceled"]);
+  assert.deepEqual(FACTORY_PHASE_LABELS, {
+    prepare: "立项规划",
+    build: "开发自证",
+    review: "验收交付",
+    done: "已完成",
+    canceled: "已放弃",
+  });
+
+  assert.deepEqual(FACTORY_STATUSES, [
+    "running",
+    "needs_input",
+    "ready",
+    "interrupted",
+    "failed",
+    "done",
+    "canceled",
+  ]);
+  for (const status of FACTORY_STATUSES) {
+    assert.ok(FACTORY_STATUS_LABELS[status].length > 0);
+  }
+  assert.deepEqual(FACTORY_EXECUTION_KINDS, ["git-code", "ops-local"]);
+  assert.deepEqual(FACTORY_EXECUTION_KIND_LABELS, {
+    "git-code": "代码改动",
+    "ops-local": "运维/调研",
+  });
+  assert.equal(FactoryExecutionKindSchema.parse("ops-local"), "ops-local");
+  assert.throws(() => FactoryExecutionKindSchema.parse("unknown"));
+
+  assert.deepEqual(FACTORY_DELIVERY_MODES, [
+    "merge-local",
+    "push-pr",
+    "keep-branch",
+    "complete-report",
+  ]);
+  assert.equal(FACTORY_DELIVERY_MODE_LABELS["complete-report"], "完成并归档报告");
+  for (const mode of FACTORY_DELIVERY_MODES) {
+    assert.ok(FACTORY_DELIVERY_MODE_LABELS[mode].length > 0);
+  }
+  assert.deepEqual(FACTORY_CONTROL_ACTIONS, ["pause", "resume", "retry"]);
+});
+
+test("factorySettings defines host-scoped version 5 settings with Preview/Staging Docker and Autopilot merge/cleanup defaults", () => {
+  assert.equal(factorySettings.id, FACTORY_SETTINGS_ID);
+  assert.equal(factorySettings.scope, "host");
+  assert.equal(factorySettings.version, 5);
+
+  const defaults = FactorySettingsSchema.parse({});
+  assert.deepEqual(defaults, DEFAULT_FACTORY_SETTINGS);
+  assert.deepEqual(defaults.slotProfileIds, {});
+  assert.equal(defaults.autoOpenPanel, true);
+  assert.equal(defaults.cleanupWorktreeOnFinish, true);
+  assert.equal(defaults.autoMergePr, true);
+  assert.equal(defaults.prMergeMethod, "squash");
+  assert.equal(defaults.deleteRemoteBranchOnMerge, true);
+  assert.equal(defaults.releasePreviewOnFinish, true);
+  assert.deepEqual(defaults.dockerEnvironments, []);
+
+  assert.throws(() => FactoryDockerEnvSchema.parse({ id: "bad", name: "Bad", ttlMinutes: 5 }));
+  assert.throws(() => FactoryDockerEnvSchema.parse({ id: "bad", name: "Bad", ttlMinutes: 2000 }));
+
+  const previewEnv = FactoryDockerEnvSchema.parse({
+    id: "zy-preview",
+    name: "zy-preview-vm",
+    role: "preview",
+    mode: "ssh",
+    sshHost: "uc-preview",
+    baseDir: "/srv/zy-preview",
+    composeFile: "compose.yaml",
+    networkName: "nginx-proxy-manager",
+  });
+  const stagingEnv = FactoryDockerEnvSchema.parse({
+    id: "zy-staging",
+    name: "zy-staging-vm",
+    role: "staging",
+    mode: "ssh",
+    sshHost: "uc-staging",
+    baseDir: "/srv/zy-staging",
+    previewDomain: "staging.example.com",
+  });
+
+  const configured = FactorySettingsSchema.parse({
+    dockerEnvironments: [previewEnv, stagingEnv],
+  });
+
+  assert.equal(resolveDockerEnvByRole(configured, "preview")?.id, "zy-preview");
+  assert.equal(resolveDockerEnvByRole(configured, "staging")?.id, "zy-staging");
+  assert.equal(resolveDockerEnvByRole(configured, "preview", "zy-staging"), null, "Preview lookup must never match a staging env");
+  assert.equal(resolveDockerEnvByRole(configured, "staging", ""), null, "Explicit empty string disables role env");
+
+  const migratedClean = migrateFactorySettings({
+    slotProfileIds: { planner: "p-1", builder: "p-2", reviewer: "p-3" },
+    autoOpenPanel: false,
+    cleanupWorktreeOnFinish: false,
+    dockerEnvironments: [previewEnv, stagingEnv],
+  }, 3);
+  assert.equal(migratedClean.autoOpenPanel, false);
+  assert.equal(migratedClean.cleanupWorktreeOnFinish, false);
+  assert.equal(migratedClean.dockerEnvironments.length, 2);
+
+  assert.deepEqual(migrateFactorySettings(null, 1), DEFAULT_FACTORY_SETTINGS);
+  assert.deepEqual(migrateFactorySettings("corrupt", 1), DEFAULT_FACTORY_SETTINGS);
+  assert.equal(factoryProbeDockerRpc.name, "factory.probe-docker");
+  assert.equal(factoryDeployStagingRpc.name, "factory.deploy-staging");
+});
+
+test("FactoryPlanSchema and FactoryQuestionSchema validate structure, decision fields, and backward compatibility", () => {
+  assert.deepEqual(FACTORY_RISK_LEVELS, ["low", "medium", "high"]);
+  assert.deepEqual(FACTORY_RISK_LEVEL_LABELS, {
+    low: "低风险",
+    medium: "中风险",
+    high: "高风险",
+  });
+  assert.equal(FactoryRiskLevelSchema.parse("medium"), "medium");
+  assert.throws(() => FactoryRiskLevelSchema.parse("critical"));
+
+  const questionWithRec = FactoryQuestionSchema.parse({
+    id: "q-1",
+    prompt: "是否需要兼容旧接口？",
+    options: ["保留兼容", "直接切换"],
+    recommended: "保留兼容",
+    tradeoff: "保留兼容改动略多但零破坏风险",
+  });
+  assert.equal(questionWithRec.options.length, 2);
+  assert.equal(questionWithRec.recommended, "保留兼容");
+  assert.equal(questionWithRec.tradeoff, "保留兼容改动略多但零破坏风险");
+
+  const minimalQuestion = FactoryQuestionSchema.parse({
+    id: "q-minimal",
+    prompt: "不含推荐字段的问题",
+    options: ["A", "B"],
+  });
+  assert.equal(minimalQuestion.recommended, undefined);
+  assert.equal(minimalQuestion.tradeoff, undefined);
+
+  const plan = FactoryPlanSchema.parse({
+    summary: "实现三阶段软件工厂契约",
+    executionKind: "git-code",
+    impact: "仅影响共享类型与单测",
+    riskLevel: "low",
+    steps: ["定义共享 Schema", "编写单元测试"],
+    acceptance: ["类型检查通过", "所有单测通过"],
+    commands: ["npm run typecheck", "node --test shared/factory.test.ts"],
+    affectedAreas: ["shared/factory.ts", "shared/factory.test.ts"],
+    questions: [questionWithRec],
+  });
+  assert.equal(plan.executionKind, "git-code");
+  assert.equal(plan.impact, "仅影响共享类型与单测");
+  assert.equal(plan.riskLevel, "low");
+  assert.equal(plan.steps.length, 2);
+  assert.equal(plan.questions.length, 1);
+
+  const persistedPlan = FactoryPlanSchema.parse({
+    summary: "精简持久化方案（无 impact、riskLevel、recommended）",
+    steps: ["步骤 1", "步骤 2", "步骤 3", "步骤 4", "步骤 5", "步骤 6", "步骤 7"],
+    acceptance: ["验收 1", "验收 2", "验收 3", "验收 4", "验收 5", "验收 6"],
+    commands: ["c1", "c2", "c3", "c4", "c5", "c6"],
+    affectedAreas: ["a.ts", "b.ts"],
+    questions: [minimalQuestion],
+  });
+  assert.equal(persistedPlan.executionKind, undefined);
+  assert.equal(persistedPlan.impact, undefined);
+  assert.equal(persistedPlan.riskLevel, undefined);
+  assert.equal(persistedPlan.questions[0]?.recommended, undefined);
+  assert.equal(persistedPlan.questions[0]?.tradeoff, undefined);
+
+  assert.throws(() => FactoryPlanSchema.parse({
+    summary: "非法风险等级",
+    riskLevel: "severe",
+    steps: ["s1"],
+    acceptance: ["a1"],
+  }));
+  assert.throws(() => FactoryPlanSchema.parse({
+    summary: "空步骤非法",
+    steps: [],
+    acceptance: ["通过"],
+  }));
+  assert.throws(() => FactoryPlanSchema.parse({
+    summary: "超过上限",
+    steps: Array.from({ length: 9 }, (_, i) => `step-${i}`),
+    acceptance: ["通过"],
+  }));
+  assert.throws(() => FactoryPlanSchema.parse({
+    summary: "问题超过上限",
+    steps: ["s1"],
+    acceptance: ["a1"],
+    questions: Array.from({ length: 4 }, (_, i) => ({ id: `q-${i}`, prompt: `p-${i}`, options: [] })),
+  }));
+});
+
+test("FactoryReviewReportSchema enforces dual-model P0/P1 blocker invariant", () => {
+  const approved = FactoryReviewReportSchema.parse({
+    verdict: "approved",
+    summary: "代码清晰且全部检查通过",
+    blockers: [],
+    advisories: ["可进一步提取格式化函数"],
+    unverified: [],
+    commitSha: "0123456789abcdef0123456789abcdef01234567",
+    at: "2026-12-16T15:35:00.000Z",
+  });
+  assert.equal(approved.verdict, "approved");
+  assert.equal(approved.advisories.length, 1);
+
+  const rework = FactoryReviewReportSchema.parse({
+    verdict: "rework",
+    summary: "发现一处竞态条件需要修复",
+    blockers: ["P0: 并发调用 acceptRun 时未校验 expectedRevision"],
+    advisories: ["P2: 日志措辞可更简洁"],
+    unverified: ["远端 Docker 预览未启用"],
+    commitSha: null,
+    at: "2026-12-16T15:36:00.000Z",
+  });
+  assert.equal(rework.verdict, "rework");
+
+  assert.throws(() => FactoryReviewReportSchema.parse({
+    verdict: "rework",
+    summary: "缺少阻断项的返工必须被拒绝",
+    blockers: [],
+    advisories: ["只是 P2 建议"],
+    unverified: [],
+    commitSha: null,
+    at: "2026-12-16T15:36:00.000Z",
+  }));
+
+  assert.throws(() => FactoryReviewReportSchema.parse({
+    verdict: "approved",
+    summary: "带有阻断项却放行必须被拒绝",
+    blockers: ["P1: 遗漏边界检查"],
+    advisories: [],
+    unverified: [],
+    commitSha: null,
+    at: "2026-12-16T15:36:00.000Z",
+  }));
+});
+
+test("FactoryRunSchema, CheckRun, Preview, Delivery, Event, Snapshot, Diff, and Timeline parse cleanly", () => {
+  const checkRun = FactoryCheckRunSchema.parse({
+    id: "chk-1",
+    command: "npm test",
+    kind: "test",
+    exitCode: 0,
+    passed: 12,
+    failed: 0,
+    skipped: 0,
+    durationMs: 840,
+    summary: "12 passed",
+    logUrl: "http://127.0.0.1:43123/logs/chk-1.txt",
+    at: "2026-12-16T15:37:00.000Z",
+    source: "local-host",
+  });
+
+  const preview = FactoryPreviewSchema.parse({
+    status: "unavailable",
+    source: "local-host",
+    url: null,
+    note: "本项目未配置预览服务，已使用本地构建与测试证据",
+    updatedAt: "2026-12-16T15:37:01.000Z",
+  });
+
+  const build = FactoryBuildReportSchema.parse({
+    summary: "完成核心实现与单测",
+    changedFiles: ["shared/factory.ts", "shared/factory.test.ts"],
+    commitSha: "abcdef0123456789abcdef0123456789abcdef01",
+    at: "2026-12-16T15:37:05.000Z",
+  });
+
+  const delivery = FactoryDeliverySchema.parse({
+    mode: "keep-branch",
+    targetBranch: "main",
+    prUrl: null,
+    commitSha: "abcdef0123456789abcdef0123456789abcdef01",
+    worktreeCleaned: false,
+    summary: "已保留隔离分支 factory/demo",
+    at: "2026-12-16T15:38:00.000Z",
+  });
+
+  const event = FactoryEventSchema.parse({
+    id: "evt-1",
+    at: "2026-12-16T15:37:00.000Z",
+    phase: "build",
+    slot: "host",
+    kind: "check_completed",
+    detail: "npm test passed (12/12)",
+  });
+
+  const run = FactoryRunSchema.parse({
+    id: "run-1",
+    revision: 3,
+    projectId: "proj-1",
+    projectName: "paseo-plus",
+    workspaceId: "ws-1",
+    workspaceName: "factory-demo",
+    cwd: "/tmp/example-worktree/factory-demo",
+    branch: "factory/demo",
+    baseSha: "1111111111111111111111111111111111111111",
+    title: "新增共享契约",
+    requirement: "落地 3 阶段软件工厂共享契约",
+    phase: "review",
+    status: "ready",
+    plan: {
+      summary: "落地共享契约",
+      steps: ["创建 shared/factory.ts"],
+      acceptance: ["通过 typecheck 和 node --test"],
+    },
+    planAnswers: { "q-1": "直接切换" },
+    build,
+    checkRuns: [checkRun],
+    preview,
+    review: {
+      verdict: "approved",
+      summary: "复核通过",
+      blockers: [],
+      advisories: [],
+      unverified: [],
+      commitSha: build.commitSha,
+      at: "2026-12-16T15:37:30.000Z",
+    },
+    reworkRound: 0,
+    maxRework: FACTORY_MAX_REWORK,
+    activeSlot: null,
+    activeAgentId: null,
+    lastError: null,
+    delivery,
+    events: [event],
+    createdAt: "2026-12-16T15:35:00.000Z",
+    updatedAt: "2026-12-16T15:38:00.000Z",
+    completedAt: null,
+  });
+  assert.equal(run.plan?.commands.length, 0);
+  assert.equal(run.checkRuns[0]?.source, "local-host");
+  assert.equal(run.executionKind, "git-code");
+  assert.equal(run.worktreeIsolated, true);
+  assert.equal(run.leadAgentId, null);
+  assert.deepEqual(run.confirmedConstraints, []);
+  assert.equal(run.planNote, null);
+
+  const opsRun = FactoryRunSchema.parse({
+    id: "run-ops",
+    projectId: "proj-ops",
+    projectName: "ops-scripts",
+    workspaceId: "ws-ops",
+    workspaceName: "ops-scripts",
+    cwd: "/tmp/ops-workspace",
+    executionKind: "ops-local",
+    worktreeIsolated: false,
+    branch: null,
+    baseSha: null,
+    title: "排查线上延迟问题",
+    requirement: "收集只读指标并输出分析报告",
+    phase: "prepare",
+    status: "needs_input",
+    leadAgentId: "agent-lead-1",
+    planNote: "禁止重启服务",
+    confirmedConstraints: ["仅执行只读检查", "禁止重启服务"],
+    createdAt: "2026-12-17T01:15:00.000Z",
+    updatedAt: "2026-12-17T01:16:00.000Z",
+  });
+  assert.equal(opsRun.executionKind, "ops-local");
+  assert.equal(opsRun.worktreeIsolated, false);
+  assert.equal(opsRun.branch, null);
+  assert.equal(opsRun.baseSha, null);
+  assert.equal(opsRun.leadAgentId, "agent-lead-1");
+  assert.equal(opsRun.planNote, "禁止重启服务");
+  assert.deepEqual(opsRun.confirmedConstraints, ["仅执行只读检查", "禁止重启服务"]);
+
+  const opsDelivery = FactoryDeliverySchema.parse({
+    mode: "complete-report",
+    targetBranch: null,
+    prUrl: null,
+    commitSha: null,
+    worktreeCleaned: false,
+    summary: "已完成只读排查并归档报告",
+    at: "2026-12-17T01:20:00.000Z",
+  });
+  assert.equal(opsDelivery.mode, "complete-report");
+
+  const autopilotDelivery = FactoryDeliverySchema.parse({
+    mode: "push-pr",
+    targetBranch: "main",
+    prUrl: "https://github.com/org/repo/pull/88",
+    prPlatform: "github",
+    prNumber: 88,
+    commitSha: "abcdef0123456789abcdef0123456789abcdef01",
+    merged: true,
+    remoteBranchDeleted: true,
+    worktreeCleaned: true,
+    workspaceArchived: true,
+    previewReleased: true,
+    summary: "已自动合并 PR #88",
+    at: "2026-12-17T05:00:00.000Z",
+  });
+  assert.equal(autopilotDelivery.prPlatform, "github");
+  assert.equal(autopilotDelivery.prNumber, 88);
+  assert.equal(autopilotDelivery.merged, true);
+  assert.equal(autopilotDelivery.remoteBranchDeleted, true);
+  assert.equal(autopilotDelivery.workspaceArchived, true);
+  assert.equal(autopilotDelivery.previewReleased, true);
+
+  const profile = FactoryProfileInfoSchema.parse({
+    id: "prof-1",
+    name: "Claude Code",
+    provider: "claude",
+    model: "claude-sonnet-4-5",
+    modeId: null,
+    thinkingOptionId: "high",
+    notes: null,
+  });
+
+  const snapshot = FactorySnapshotSchema.parse({
+    runs: [run],
+    profiles: [profile],
+    slotBindings: {
+      planner: "prof-1",
+      builder: "prof-1",
+      reviewer: null,
+    },
+    settings: DEFAULT_FACTORY_SETTINGS,
+  });
+  assert.equal(snapshot.runs.length, 1);
+
+  const diff = FactoryDiffSchema.parse({
+    branch: "factory/demo",
+    baseSha: "1111111111111111111111111111111111111111",
+    stat: "2 files changed, 120 insertions(+)",
+    files: [
+      { path: "shared/factory.ts", status: "A", insertions: 90, deletions: 0 },
+      { path: "shared/factory.test.ts", status: "A", insertions: 30, deletions: 0 },
+    ],
+    patch: "diff --git a/shared/factory.ts b/shared/factory.ts",
+  });
+  assert.equal(diff.files.length, 2);
+
+  const timeline = FactoryTimelineDataSchema.parse({
+    runId: run.id,
+    workspaceId: run.workspaceId,
+    title: run.title,
+    phase: run.phase,
+    status: run.status,
+    activeSlot: null,
+    reworkRound: 0,
+    maxRework: 2,
+    summary: "复核通过，等待最终验收交付",
+  });
+  assert.equal(timeline.phase, "review");
+});
+
+test("phase and status helper functions behave consistently", () => {
+  assert.equal(isFactoryTerminalPhase("prepare"), false);
+  assert.equal(isFactoryTerminalPhase("build"), false);
+  assert.equal(isFactoryTerminalPhase("review"), false);
+  assert.equal(isFactoryTerminalPhase("done"), true);
+  assert.equal(isFactoryTerminalPhase("canceled"), true);
+
+  assert.equal(isFactoryActiveStatus("running"), true);
+  assert.equal(isFactoryActiveStatus("needs_input"), true);
+  assert.equal(isFactoryActiveStatus("ready"), true);
+  assert.equal(isFactoryActiveStatus("interrupted"), true);
+  assert.equal(isFactoryActiveStatus("failed"), true);
+  assert.equal(isFactoryActiveStatus("done"), false);
+  assert.equal(isFactoryActiveStatus("canceled"), false);
+
+  assert.equal(factoryPhaseIndex("prepare"), 0);
+  assert.equal(factoryPhaseIndex("build"), 1);
+  assert.equal(factoryPhaseIndex("review"), 2);
+  assert.equal(factoryPhaseIndex("done"), 3);
+  assert.equal(factoryPhaseIndex("canceled"), -1);
+});
+
+test("all factory RPC and subscription names use factory. prefix and validate inputs", () => {
+  const contracts = [
+    factorySnapshotRpc,
+    factoryWatchSubscription,
+    factoryStartRunRpc,
+    factoryApprovePlanRpc,
+    factoryRevisePlanRpc,
+    factoryAcceptRunRpc,
+    factoryRequestChangesRpc,
+    factoryDiscardRunRpc,
+    factoryControlRunRpc,
+    factoryRunChecksRpc,
+    factoryDeleteRunsRpc,
+    factoryArchiveRunsRpc,
+    factoryGetDiffRpc,
+    factoryGetSessionDetailRpc,
+    factoryProbeDockerRpc,
+    factoryDeployStagingRpc,
+  ];
+
+  const names = contracts.map((item) => item.name);
+  assert.equal(new Set(names).size, contracts.length);
+  for (const name of names) {
+    assert.ok(name.startsWith("factory."), `Expected factory. prefix, got ${name}`);
+    assert.match(name, /^[a-z][a-z0-9._-]*$/);
+  }
+
+  assert.throws(() => factoryStartRunRpc.input.parse({
+    projectId: "proj-1",
+    requirement: "   ",
+  }));
+  assert.throws(() => factoryStartRunRpc.input.parse({
+    requirement: "缺少项目与工作区",
+  }));
+  const validStart = factoryStartRunRpc.input.parse({
+    projectId: "proj-1",
+    requirement: "新增登录页面",
+    skipPlanConfirm: false,
+  });
+  assert.equal(validStart.projectId, "proj-1");
+
+  const validWorkspaceStart = factoryStartRunRpc.input.parse({
+    workspaceId: "ws-active",
+    sourceAgentId: "agent-chat-1",
+    executionKindHint: "ops-local",
+    requirement: "分析容器启动慢的原因",
+  });
+  assert.equal(validWorkspaceStart.workspaceId, "ws-active");
+  assert.equal(validWorkspaceStart.sourceAgentId, "agent-chat-1");
+  assert.equal(validWorkspaceStart.executionKindHint, "ops-local");
+
+  assert.throws(() => factoryRevisePlanRpc.input.parse({
+    runId: "run-1",
+    expectedRevision: 1,
+    feedback: "   ",
+  }));
+
+  assert.throws(() => factoryRequestChangesRpc.input.parse({
+    runId: "run-1",
+    expectedRevision: 2,
+    feedback: "  ",
+    selectedAdvisories: [],
+  }));
+  const advisoriesOnly = factoryRequestChangesRpc.input.parse({
+    runId: "run-1",
+    expectedRevision: 2,
+    selectedAdvisories: ["P2: 补一个空列表测试"],
+  });
+  assert.equal(advisoriesOnly.feedback, "");
+  assert.equal(advisoriesOnly.selectedAdvisories.length, 1);
+
+  const feedbackOnly = factoryRequestChangesRpc.input.parse({
+    runId: "run-1",
+    expectedRevision: 2,
+    feedback: "把按钮文案改成确认交付",
+  });
+  assert.equal(feedbackOnly.selectedAdvisories.length, 0);
+
+  const accepted = factoryAcceptRunRpc.input.parse({
+    runId: "run-1",
+    expectedRevision: 2,
+    mode: "merge-local",
+    targetBranch: "main",
+    cleanupWorktree: true,
+    allowBlockedAccept: true,
+  });
+  assert.equal(accepted.mode, "merge-local");
+  assert.equal(accepted.allowBlockedAccept, true);
+
+  const acceptedReport = factoryAcceptRunRpc.input.parse({
+    runId: "run-ops",
+    expectedRevision: 3,
+    mode: "complete-report",
+  });
+  assert.equal(acceptedReport.mode, "complete-report");
+
+  const controlled = factoryControlRunRpc.input.parse({
+    runId: "run-1",
+    expectedRevision: 2,
+    action: "resume",
+  });
+  assert.equal(controlled.action, "resume");
+
+  assert.throws(() => factoryDeleteRunsRpc.input.parse({ runIds: [] }));
+  const deleted = factoryDeleteRunsRpc.input.parse({ runIds: ["run-1"] });
+  assert.deepEqual(deleted.runIds, ["run-1"]);
+
+  const archived = factoryArchiveRunsRpc.input.parse({ runIds: ["run-1", "run-2"] });
+  assert.equal(factoryArchiveRunsRpc.name, "factory.archive-runs");
+  assert.deepEqual(archived.runIds, ["run-1", "run-2"]);
+  assert.equal(archived.archived, true);
+  const restored = factoryArchiveRunsRpc.input.parse({ runIds: ["run-1"], archived: false });
+  assert.equal(restored.archived, false);
+
+  const checkInput = factoryRunChecksRpc.input.parse({
+    runId: "run-1",
+    command: "npm test",
+    withPreview: true,
+  });
+  assert.equal(checkInput.withPreview, true);
+
+  const diffInput = factoryGetDiffRpc.input.parse({ runId: "run-1" });
+  assert.equal(diffInput.runId, "run-1");
+
+  const validSessionReq = factoryGetSessionDetailRpc.input.parse({
+    runId: "run-1",
+    agentId: "agent-builder-1",
+    limit: 50,
+  });
+  assert.equal(validSessionReq.limit, 50);
+  assert.throws(() => factoryGetSessionDetailRpc.input.parse({
+    runId: "",
+    agentId: "agent-1",
+  }));
+  const parsedDetail = FactorySessionDetailSchema.parse({
+    runId: "run-1",
+    agentId: "agent-builder-1",
+    slot: "builder",
+    status: "running",
+    stats: {
+      totalEntries: 2,
+      toolCalls: 1,
+      shellCommands: 1,
+      fileEdits: 0,
+      assistantMessages: 1,
+      errors: 0,
+    },
+    entries: [
+      {
+        id: "e1",
+        kind: "shell",
+        title: "npm test",
+        detail: "ok",
+        status: "completed",
+        exitCode: 0,
+      },
+    ],
+  });
+  assert.equal(parsedDetail.entries.length, 1);
+  assert.equal(parsedDetail.stats.shellCommands, 1);
+});
+
+test("preview, remote runtime, and local-check contracts parse cleanly", () => {
+  assert.ok(FACTORY_LOCAL_CHECKS.includes("npm test"));
+  assert.equal(FactoryEnvTargetSchema.parse("remote-docker"), "remote-docker");
+  assert.equal(FactoryPreviewModeSchema.parse("local"), "local");
+
+  const remoteSettings = FactoryRemoteSettingsSchema.parse({
+    remoteDockerHost: "preview-host",
+    remotePreviewDomain: "preview.example.local",
+  });
+  assert.equal(remoteSettings.previewEnabled, true);
+  assert.equal(remoteSettings.previewRuntimeMode, "local");
+  assert.equal(remoteSettings.previewTtlMinutes, 120);
+
+  const previewEnv = FactoryPreviewEnvSchema.parse({
+    target: "remote-docker",
+    status: "ready",
+    previewUrl: "http://demo.preview.example.local",
+  });
+  assert.equal(previewEnv.kind, "url");
+
+  const testReport = FactoryTestReportSchema.parse({
+    status: "passed",
+    passed: 5,
+    updatedAt: "2026-12-17T08:00:00.000Z",
+  });
+  assert.equal(testReport.tier, "fast");
+
+  const releaseStatus = FactoryReleaseStatusSchema.parse({
+    status: "live",
+    url: "https://demo.example.com",
+  });
+  assert.equal(releaseStatus.kind, "demo-url");
+
+  assert.match(mergeConfirmation(), /未核实合并目标/);
+});

@@ -25,7 +25,7 @@ const loader = registerHooks({
   },
 });
 
-const { FactorySettingsSchema } = await import("../../shared/factory");
+const { FactoryRemoteSettingsSchema } = await import("../../shared/factory");
 const { loadFactoryProjectConfig } = await import("./preview-config");
 const {
   RemoteDockerRuntime,
@@ -210,7 +210,7 @@ test("RemoteDockerRuntime waitUntilReachable respects readyTimeoutSec beyond 20s
       },
     });
 
-    const settings = FactorySettingsSchema.parse({
+    const settings = FactoryRemoteSettingsSchema.parse({
       previewEnabled: true,
       previewRuntimeMode: "remote-docker",
       remoteDockerHost: "preview-host",
@@ -355,7 +355,7 @@ test("isReachablePreviewStatus and RemoteDockerRuntime waitUntilReachable retry 
       "utf8",
     );
     const plan = await loadFactoryProjectConfig(root, "auto", "remote-docker");
-    const settings = FactorySettingsSchema.parse({
+    const settings = FactoryRemoteSettingsSchema.parse({
       previewEnabled: true,
       previewRuntimeMode: "remote-docker",
       remoteDockerHost: "preview-host",

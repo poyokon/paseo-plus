@@ -10,8 +10,7 @@ import {
   FactoryReleaseStatusSchema,
   type FactoryPreviewEnv,
   type FactoryReleaseStatus,
-  type FactoryRun,
-  type FactorySettings,
+  type FactoryRemoteSettings,
   type FactoryTestReport,
 } from "../../shared/factory";
 import {
@@ -48,6 +47,13 @@ export type RemoteDockerTarget = {
   sshDestination: string;
   sshPort: string | null;
   hostname: string;
+};
+
+export type RemoteDockerRunRef = {
+  id: string;
+  cwd?: string;
+  projectName?: string;
+  previewEnv: FactoryPreviewEnv | null;
 };
 
 export type RemoteExecFn = (
@@ -567,8 +573,8 @@ export class RemoteDockerRuntime {
   }
 
   async sync(
-    settings: FactorySettings,
-    run: Pick<FactoryRun, "id" | "cwd" | "previewEnv">,
+    settings: FactoryRemoteSettings,
+    run: { id: string; cwd: string; projectName?: string; previewEnv: FactoryPreviewEnv | null },
     plan: ResolvedPreviewPlan,
     bundle: { files: readonly string[]; archiveBytes: Buffer },
   ): Promise<FactoryPreviewEnv> {
@@ -718,8 +724,8 @@ export class RemoteDockerRuntime {
   }
 
   async verify(
-    settings: FactorySettings,
-    run: Pick<FactoryRun, "id" | "cwd" | "previewEnv">,
+    settings: FactoryRemoteSettings,
+    run: RemoteDockerRunRef,
     plan: ResolvedPreviewPlan,
     tier: FactoryTestReport["tier"],
     reports: LocalReportServer,
@@ -757,7 +763,7 @@ export class RemoteDockerRuntime {
     return parseStructuredTestOutput(combined, exitCode, tier, Date.now() - started, this.now(), reportUrl, null);
   }
 
-  async getLogsTail(settings: FactorySettings, run: Pick<FactoryRun, "id" | "previewEnv">): Promise<string> {
+  async getLogsTail(settings: FactoryRemoteSettings, run: RemoteDockerRunRef): Promise<string> {
     try {
       const target = parseRemoteDockerTarget(run.previewEnv?.remoteHost || settings.remoteDockerHost);
       const slug = sanitizeSlug(run.previewEnv?.leaseId ?? run.id);
@@ -770,7 +776,7 @@ export class RemoteDockerRuntime {
     }
   }
 
-  async release(settings: FactorySettings, run: Pick<FactoryRun, "id" | "previewEnv">): Promise<void> {
+  async release(settings: FactoryRemoteSettings, run: RemoteDockerRunRef): Promise<void> {
     const rawHost = run.previewEnv?.remoteHost || settings.remoteDockerHost;
     if (!rawHost.trim()) return;
     const target = parseRemoteDockerTarget(rawHost);
@@ -794,8 +800,8 @@ export class RemoteDockerRuntime {
   }
 
   async deployRelease(
-    settings: FactorySettings,
-    run: Pick<FactoryRun, "id" | "cwd" | "projectName">,
+    settings: FactoryRemoteSettings,
+    run: { id: string; cwd?: string; projectName?: string },
     targetSha: string | null,
     plan: ResolvedPreviewPlan,
     bundle: { files: readonly string[]; archiveBytes: Buffer },
@@ -956,8 +962,8 @@ export class RemoteDockerRuntime {
   }
 
   async promote(
-    settings: FactorySettings,
-    run: Pick<FactoryRun, "id" | "previewEnv">,
+    settings: FactoryRemoteSettings,
+    run: RemoteDockerRunRef,
     targetSha: string | null,
     plan: ResolvedPreviewPlan,
     fetchImpl: RemoteFetchFn,

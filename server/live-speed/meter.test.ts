@@ -598,7 +598,7 @@ test("collector retains late input/cached usage when output settles first and pr
   } as unknown as PluginServerContext;
   const agent = {
     id: "agy", provider: "claude", model: "claude-sonnet", status: "running",
-    activeTurn: { turnId: "rev1", startedAt: new Date(base).toISOString() },
+    activeTurn: { turnId: "turn-1", startedAt: new Date(base).toISOString() },
   };
   let timeline: (event: unknown) => void = () => assert.fail("timeline listener missing");
   let update: (event: unknown) => void = () => assert.fail("snapshot listener missing");
@@ -629,27 +629,27 @@ test("collector retains late input/cached usage when output settles first and pr
     type: "timeline", item: { type: "assistant_message", messageId, text },
   });
   try {
-    await hooks.get("agent.turn.before")!({ agent, turnId: "rev1" }, { paseo });
+    await hooks.get("agent.turn.before")!({ agent, turnId: "turn-1" }, { paseo });
     await setImmediate();
 
     // Turn 1: output settles into step:0 first, then turn_completed supplies input/cached with zero output delta.
-    emit(0, { type: "turn_started", turnId: "rev1" });
+    emit(0, { type: "turn_started", turnId: "turn-1" });
     emit(1_000, message("r1", "字".repeat(200)));
     pushSnapshot(2_000, "running", { outputTokens: 400 });
-    emit(2_100, { type: "turn_completed", turnId: "rev1", usage: { inputTokens: 1_200, cachedInputTokens: 300, outputTokens: 400 } });
+    emit(2_100, { type: "turn_completed", turnId: "turn-1", usage: { inputTokens: 1_200, cachedInputTokens: 300, outputTokens: 400 } });
 
     // Turn 2: output settles first, provisional end gets late input/cached merged into step:0,
     // then formal turn_completed adds unattributed output so step:0 restores to avoid double-counting.
-    emit(3_000, { type: "turn_started", turnId: "rev2" });
+    emit(3_000, { type: "turn_started", turnId: "turn-2" });
     emit(4_000, message("r2", "字".repeat(200)));
     pushSnapshot(5_000, "running", { inputTokens: 1_200, cachedInputTokens: 300, outputTokens: 800 });
     pushSnapshot(5_050, "idle");
     pushSnapshot(7_000, "idle", { inputTokens: 2_000, cachedInputTokens: 500, outputTokens: 800 });
-    emit(8_000, { type: "turn_completed", turnId: "rev2", usage: { inputTokens: 2_000, cachedInputTokens: 500, outputTokens: 900 } });
+    emit(8_000, { type: "turn_completed", turnId: "turn-2", usage: { inputTokens: 2_000, cachedInputTokens: 500, outputTokens: 900 } });
 
     // Turn 3: zero-output failed turn with only input/cached increments still persists untimed read usage.
-    emit(10_000, { type: "turn_started", turnId: "rev3" });
-    emit(10_500, { type: "turn_failed", turnId: "rev3", usage: { inputTokens: 2_400, cachedInputTokens: 600, outputTokens: 900 } });
+    emit(10_000, { type: "turn_started", turnId: "turn-3" });
+    emit(10_500, { type: "turn_failed", turnId: "turn-3", usage: { inputTokens: 2_400, cachedInputTokens: 600, outputTokens: 900 } });
 
     assert.deepEqual(
       timings.map(({ decodeMs, output, at }) => [decodeMs, output, at - base]),
@@ -672,10 +672,10 @@ test("collector retains late input/cached usage when output settles first and pr
       output,
     ]),
     [
-      ["live:agy:rev1:step:0", 1_000, 2_000, 1_200, 300, 400],
-      ["live:agy:rev2:step:0", 4_000, 5_000, 0, 0, 400],
-      ["live:agy:rev2:rem", null, 5_050, 800, 200, 100],
-      ["live:agy:rev3:rem", null, 10_500, 400, 100, 0],
+      ["live:agy:turn-1:step:0", 1_000, 2_000, 1_200, 300, 400],
+      ["live:agy:turn-2:step:0", 4_000, 5_000, 0, 0, 400],
+      ["live:agy:turn-2:rem", null, 5_050, 800, 200, 100],
+      ["live:agy:turn-3:rem", null, 10_500, 400, 100, 0],
     ],
   );
   const restored = new ledgerMod.UnifiedSpeedLedger(base + 12_000);
