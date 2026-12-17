@@ -200,6 +200,26 @@ function buildDefaultPrBody(run: DeliverRunInput["run"], note?: string | null): 
   return lines.join("\n").trim() || run.title;
 }
 
+export async function hasRepoGitChanges(
+  cwd: string,
+  baseSha?: string | null,
+  exec: DeliveryCommandRunner = defaultExec,
+): Promise<boolean> {
+  const excludeNodeModules = await hasSymlinkedNodeModules(cwd);
+  const pathspec = excludeNodeModules ? ["--", ".", ":!node_modules"] : [];
+  const status = await git(exec, cwd, ["status", "--porcelain", ...pathspec]).catch(() => "");
+  if (status.trim().length > 0) return true;
+  const candidateBase = baseSha?.trim();
+  if (candidateBase && /^[a-f0-9]{7,64}$/i.test(candidateBase)) {
+    const headSha = await git(exec, cwd, ["rev-parse", "HEAD"]).catch(() => "");
+    if (headSha && headSha !== candidateBase) {
+      const diffNames = await git(exec, cwd, ["diff", "--name-only", candidateBase, "HEAD"]).catch(() => "");
+      if (diffNames.trim().length > 0) return true;
+    }
+  }
+  return false;
+}
+
 export async function resolveProjectRepoRoot(
   cwd: string,
   exec: DeliveryCommandRunner = defaultExec,
@@ -424,7 +444,9 @@ export async function deliverRun(input: DeliverRunInput): Promise<FactoryDeliver
       targetBranch,
       prUrl: null,
       commitSha: mergedSha,
+      merged: true,
       worktreeCleaned: cleanup.cleaned,
+      workspaceArchived: cleanup.cleaned && Boolean(input.paseo),
       summary: `已将分支 ${branch} 合并到本地 ${targetBranch}（${mergedSha.slice(0, 8)}）${cleanSuffix}`,
       at: nowIso,
     });

@@ -84,6 +84,8 @@ export interface PrepareProjectWorktreeInput {
   projectId: string;
   title: string;
   baseBranch?: string | null;
+  branchNameOverride?: string;
+  worktreeSlugOverride?: string;
   paseo: WorkspacePrepPaseoApi;
   runId?: string;
   skipWarmup?: boolean;
@@ -965,7 +967,9 @@ export async function prepareProjectWorktree(input: PrepareProjectWorktreeInput)
       : input.workspaceLabel === null
         ? ""
         : normalizeFactoryWorkspaceLabel(input.workspaceLabel);
-  const { branchName, worktreeSlug } = buildFactoryBranchName(title, input.runId);
+  const generated = buildFactoryBranchName(title, input.runId);
+  const branchName = input.branchNameOverride?.trim() || generated.branchName;
+  const worktreeSlug = input.worktreeSlugOverride?.trim() || generated.worktreeSlug;
   const ownershipToken = randomUUID();
 
   let existingWorkspaceIds: Set<string> | null = null;

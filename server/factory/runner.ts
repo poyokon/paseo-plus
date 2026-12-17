@@ -1,15 +1,24 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { access } from "node:fs/promises";
 import type { PluginNotificationSendInput, PluginNotifications } from "@getpaseo/plugin/server";
 import {
   DEFAULT_FACTORY_SETTINGS,
   FACTORY_DOCKER_MODE_LABELS,
+  FACTORY_REPO_ROLE_LABELS,
   FACTORY_RUN_LABEL,
   FACTORY_SLOT_LABEL,
   FACTORY_SLOT_LABELS,
+  FactoryDeliverySchema,
   FactoryRunSchema,
   FactorySnapshotSchema,
+  findRunRepo,
+  getRunRepos,
+  interpolateRepoEnvTemplates,
   isFactoryTerminalPhase,
+  isMultiRepoRun,
+  normalizeRepoAlias,
   resolveDockerEnvByRole,
+  resolveProjectGroup,
   type FactoryRun,
   type FactoryAcceptRunInput,
   type FactoryApprovePlanInput,
@@ -17,8 +26,10 @@ import {
   type FactoryCheckRun,
   type FactoryControlRunInput,
   type FactoryDeleteRunsInput,
+  type FactoryDelivery,
   type FactoryDeployStagingInput,
   type FactoryDiff,
+  type FactoryDiffFile,
   type FactoryDiffStats,
   type FactoryDiscardRunInput,
   type FactoryDockerEnv,
@@ -27,6 +38,9 @@ import {
   type FactoryGetSessionDetailInput,
   type FactoryPreview,
   type FactoryProfileInfo,
+  type FactoryRepoDelivery,
+  type FactoryRepoRole,
+  type FactoryRepoTarget,
   type FactoryRequestChangesInput,
   type FactoryRevisePlanInput,
   type FactoryRunChecksInput,
@@ -37,17 +51,20 @@ import {
   type FactorySnapshotInput,
   type FactoryStartRunInput,
   type FactoryWatchInput,
+  type UpstreamRepoPreviewContext,
 } from "../../shared/factory";
 import {
   checkPrCiStatus,
   deliverRun,
   discardDelivery,
+  hasRepoGitChanges,
   mergePrAndCleanup,
   openOrUpdatePr,
   resolveProjectRepoRoot,
   type DeliveryCommandRunner,
 } from "./delivery";
 import { HostChecksManager } from "./host-checks";
+import { sanitizeSlug } from "./local-preview";
 import {
   buildSlotAgentConfig,
   readProfiles,
@@ -59,6 +76,7 @@ import {
 import { fetchRunSessionDetail } from "./session-detail";
 import {
   approvePlan as applyApprovePlan,
+  attachRepoWorktrees,
   attachWorktree,
   bindSlotAgent,
   completeDelivery,
@@ -95,6 +113,7 @@ import {
   type FactoryToolName,
 } from "./tools";
 import {
+  buildFactoryBranchName,
   detectVerificationCommands,
   prepareInvestigationWorkspace,
   prepareProjectWorktree,
@@ -104,12 +123,22 @@ type AgentHandle = ReturnType<PaseoApi["agents"]["ref"]>;
 type AgentSnapshot = NonNullable<Awaited<ReturnType<AgentHandle["refresh"]>>>["agent"];
 type TurnOutcome = { status: "idle" | "error"; error: string | null };
 
+type RepoWorktreeMeta = {
+  projectId: string;
+  projectCwd: string;
+  isGitRepo: boolean;
+  baseBranch?: string;
+  ownershipToken: string | null;
+  detectedCommands: string[];
+};
+
 type WorktreeMeta = {
   projectCwd: string;
   isGitRepo: boolean;
   baseBranch?: string;
   ownershipToken: string | null;
   detectedCommands: string[];
+  repos?: Map<string, RepoWorktreeMeta>;
 };
 
 type Subscriber = {
@@ -248,19 +277,53 @@ function formatDockerEnvSection(
   return blocks;
 }
 
+function formatMultiRepoSection(
+  run: FactoryRun,
+  repoDetectedCommands?: ReadonlyMap<string, readonly string[]>,
+): string[] {
+  if (!isMultiRepoRun(run)) return [];
+  const repos = getRunRepos(run);
+  const lines = [
+    `关联项目工作区（共 ${repos.length} 个项目，按部署/合并顺序排列${run.projectGroupName ? ` · 组合「${run.projectGroupName}」` : ""}）：`,
+  ];
+  for (const [idx, repo] of repos.entries()) {
+    const roleLabel = FACTORY_REPO_ROLE_LABELS[repo.role] ?? repo.role;
+    const cmds = repoDetectedCommands?.get(repo.projectId) ?? [];
+    const envPairs = Object.entries(repo.envTemplates ?? {});
+    const detailParts = [
+      `目录：${repo.cwd}`,
+      repo.isGitRepo
+        ? `分支：${repo.branch ?? "未建分支"}${repo.worktreeIsolated ? "（隔离 Worktree）" : ""}`
+        : "类型：本地目录（非 Git）",
+      ...(cmds.length > 0 ? [`校验命令：${cmds.join(" , ")}`] : []),
+      ...(repo.preview?.url ? [`预览：${repo.preview.url}`] : []),
+      ...(envPairs.length > 0
+        ? [`互联环境变量：${envPairs.map(([k, v]) => `${k}=${v}`).join(", ")}`]
+        : []),
+    ];
+    lines.push(`${idx + 1}. [${repo.alias}] ${repo.projectName}（${roleLabel}）\n   - ${detailParts.join("\n   - ")}`);
+  }
+  return [lines.join("\n")];
+}
+
 function buildSlotPrompt(
   run: FactoryRun,
   slot: FactorySlot,
   detectedCommands: readonly string[],
   previewEnv: FactoryDockerEnv | null,
   stagingEnv: FactoryDockerEnv | null,
+  repoDetectedCommands?: ReadonlyMap<string, readonly string[]>,
 ): string {
   const isOpsLocal = run.executionKind === "ops-local";
+  const multiRepo = isMultiRepoRun(run);
   const header = [
     `任务标题：${run.title}`,
-    `项目：${run.projectName}`,
+    run.projectGroupName
+      ? `项目组合：${run.projectGroupName}（主项目：${run.projectName}）`
+      : `项目：${run.projectName}`,
     `执行模式：${isOpsLocal ? "运维/调研（不建分支）" : "代码改动"}`,
     ...(run.branch ? [`隔离分支：${run.branch}`] : []),
+    ...formatMultiRepoSection(run, repoDetectedCommands),
     `用户需求：\n${run.requirement}`,
     ...formatDockerEnvSection(previewEnv, stagingEnv),
     ...formatUserConstraintsSection(run),
@@ -279,6 +342,11 @@ function buildSlotPrompt(
     }
     if (revisionFeedback && !run.confirmedConstraints.includes(revisionFeedback)) {
       lines.push(`用户修改意见：\n${revisionFeedback}`);
+    }
+    if (multiRepo) {
+      lines.push(
+        "本次为多项目联调任务：请一次性只读核实所有关联项目目录，明确跨项目接口契约（路径、字段、状态码/环境变量）以及每个关联项目各自的改动范围。",
+      );
     }
     lines.push(
       `请先只读调研并自行核实仓库/环境事实，不要修改代码，完成后必须调用工具 ${FACTORY_TOOL_NAMES.submitPlan} 提交清晰决策卡：`,
@@ -313,7 +381,9 @@ function buildSlotPrompt(
     lines.push(
       isOpsLocal
         ? `请在当前任务目录中完成运维/调研执行（不要创建 Git 分支或无关提交），如适用可调用 ${FACTORY_TOOL_NAMES.runChecks} 执行校验；完成后必须调用 ${FACTORY_TOOL_NAMES.submitBuild} 提交结果报告（summary 限 1 句精炼结论与验证证明，≤60 字）。`
-        : `请在隔离工作树中完成实现，并调用 ${FACTORY_TOOL_NAMES.runChecks} 由宿主直接执行构建与测试验证；完成后必须调用 ${FACTORY_TOOL_NAMES.submitBuild} 提交开发报告（summary 限 1 句精炼结果与实跑证明，≤60 字）。`,
+        : multiRepo
+          ? `请按依赖顺序在上方列出的各关联项目隔离工作树目录中完成跨仓实现，并分别调用 ${FACTORY_TOOL_NAMES.runChecks}（通过 repoId 指定仓库别名/ID）验证每个改动仓，必要时传 withPreview=true 按序同步联调预览（上游 Preview URL 将自动注入下游环境变量）；完成后调用 ${FACTORY_TOOL_NAMES.submitBuild} 提交开发报告（summary ≤60 字）。`
+          : `请在隔离工作树中完成实现，并调用 ${FACTORY_TOOL_NAMES.runChecks} 由宿主直接执行构建与测试验证；完成后必须调用 ${FACTORY_TOOL_NAMES.submitBuild} 提交开发报告（summary 限 1 句精炼结果与实跑证明，≤60 字）。`,
       `面向用户的聊天回复请保持简洁结构化 Markdown：开头 1 句结论，随后用精炼要点列表汇总关键产出、检查结果${isOpsLocal ? "" : "与主要代码改动"}，禁止冗长过程说明。`,
     );
     return lines.join("\n\n");
@@ -339,11 +409,13 @@ function buildSlotPrompt(
   const recentChecks = run.checkRuns.slice(-5);
   if (recentChecks.length > 0) {
     lines.push(
-      `最近宿主实跑检查记录：\n${recentChecks.map((check) => `- ${check.command} (exit ${check.exitCode}): ${check.summary}`).join("\n")}`,
+      `最近宿主实跑检查记录：\n${recentChecks.map((check) => `- ${check.repoName ? `[${check.repoName}] ` : ""}${check.command} (exit ${check.exitCode}): ${check.summary}`).join("\n")}`,
     );
   }
   lines.push(
-    `当前返工轮次：${run.reworkRound}/${run.maxRework}。请以独立复核视角核验结果证明与已确认约束，可调用 ${FACTORY_TOOL_NAMES.runChecks} 复验测试；切勿直接改动业务代码。`,
+    multiRepo
+      ? `当前返工轮次：${run.reworkRound}/${run.maxRework}。请以独立复核视角检查所有关联项目工作树的 git diff，重点核对跨仓接口契约一致性（字段/路径/鉴权/环境变量），可调用 ${FACTORY_TOOL_NAMES.runChecks}（支持 repoId）复验各仓测试；切勿直接改动业务代码。`
+      : `当前返工轮次：${run.reworkRound}/${run.maxRework}。请以独立复核视角核验结果证明与已确认约束，可调用 ${FACTORY_TOOL_NAMES.runChecks} 复验测试；切勿直接改动业务代码。`,
     `完成后必须调用 ${FACTORY_TOOL_NAMES.submitReview}：summary 限 1 句清晰证明与结论（≤60 字）；仅将真实 P0/P1 缺陷放入 blockers（verdict="rework" 时 blockers 必须非空，verdict="approved" 时 blockers 必须为空）；对细枝末节的 P2 保持默认静默（非高价值建议直接留空，确有价值时 advisories 最多 3 条短句）。`,
     `面向用户的聊天回复请保持简洁结构化 Markdown：开头 1 句复核结论，随后用精炼要点列表汇总通过/阻断结论、检查结果、变更范围、预览状态，以及 P0/P1 阻断项（仅在存在时列出），禁止冗长大段散文。`,
   );
@@ -352,6 +424,29 @@ function buildSlotPrompt(
 
 function buildReminderPrompt(slot: FactorySlot, expectedTool: FactoryToolName): string {
   return `你作为「${FACTORY_SLOT_LABELS[slot]}」结束了本轮输出，但尚未调用结构化工具 ${expectedTool}。请立即调用 ${expectedTool} 提交本阶段结构化结果，不要只回复纯文本。`;
+}
+
+export function buildRunLeaseHash(runId: string): string {
+  return createHash("sha256").update(runId).digest("hex").slice(0, 8);
+}
+
+export function buildRepoLeaseKey(
+  kind: "preview" | "staging",
+  runId: string,
+  alias: string,
+): string {
+  const prefix = kind === "preview" ? "p" : "s";
+  const hash8 = buildRunLeaseHash(runId);
+  const cleanAlias = sanitizeSlug(alias);
+  let aliasSegment: string;
+  if (cleanAlias.length <= 16) {
+    aliasSegment = cleanAlias;
+  } else {
+    const aliasHash4 = createHash("sha256").update(alias).digest("hex").slice(0, 4);
+    const head = cleanAlias.slice(0, 11).replace(/-+$/g, "") || "repo";
+    aliasSegment = `${head}-${aliasHash4}`;
+  }
+  return `${prefix}-${hash8}-${aliasSegment}`;
 }
 
 export class FactoryRunner {
@@ -419,7 +514,9 @@ export class FactoryRunner {
         onLaunchAutopilot: (params, paseo) =>
           this.startRun(
             {
-              workspaceId: params.workspaceId,
+              workspaceId: params.projectGroupId || params.projectIds?.length ? undefined : params.workspaceId,
+              projectGroupId: params.projectGroupId,
+              projectIds: params.projectIds,
               sourceAgentId: params.sourceAgentId,
               title: params.title,
               requirement: params.requirement,
@@ -444,10 +541,15 @@ export class FactoryRunner {
             .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))
             .map((run) => structuredClone(run));
         },
-        onDeployStaging: (runId, stagingEnvId) => this.deployStaging({ runId, stagingEnvId }),
+        onDeployStaging: (runId, stagingEnvId, repoId) =>
+          this.deployStaging({ runId, stagingEnvId, ...(repoId ? { repoId } : {}) }),
         onListDockerEnvs: async () => {
           const settings = await this.readSettings();
           return settings.dockerEnvironments;
+        },
+        onListProjectGroups: async () => {
+          const settings = await this.readSettings();
+          return settings.projectGroups;
         },
       },
     };
@@ -726,8 +828,20 @@ export class FactoryRunner {
     }
     const slotBindings = resolveSlotBindings(profiles, settings.slotProfileIds);
     const filteredRuns = retainRuns(this.runs.values()).filter((run) => {
-      if (filter.workspaceId && run.workspaceId !== filter.workspaceId) return false;
-      if (filter.projectId && run.projectId !== filter.projectId) return false;
+      if (
+        filter.workspaceId &&
+        run.workspaceId !== filter.workspaceId &&
+        !run.repos.some((repo) => repo.workspaceId === filter.workspaceId)
+      ) {
+        return false;
+      }
+      if (
+        filter.projectId &&
+        run.projectId !== filter.projectId &&
+        !run.repos.some((repo) => repo.projectId === filter.projectId)
+      ) {
+        return false;
+      }
       return true;
     });
     return FactorySnapshotSchema.parse({
@@ -809,39 +923,182 @@ export class FactoryRunner {
         ?.slice(0, 80) ||
       "factory-task";
 
-    const prepared = await this.prepareInvestigationImpl({
-      projectId: input.projectId,
-      workspaceId: input.workspaceId,
-      title: rawTitle,
-      paseo,
-    });
+    const settings = await this.readSettings();
+    const group = input.projectGroupId ? resolveProjectGroup(settings, input.projectGroupId) : null;
+    if (input.projectGroupId && !group) {
+      throw new Error(`未找到项目组合：${input.projectGroupId}`);
+    }
 
+    type ResolvedTargetSpec = {
+      projectId?: string;
+      workspaceId?: string;
+      alias?: string;
+      role: FactoryRepoRole;
+      order: number;
+      baseBranch?: string;
+      envTemplates: Record<string, string>;
+    };
+
+    const specs: ResolvedTargetSpec[] = [];
+    const seenProjects = new Set<string>();
+    const pushSpec = (spec: ResolvedTargetSpec) => {
+      const key = spec.projectId?.trim() || "";
+      if (key) {
+        if (seenProjects.has(key)) return;
+        seenProjects.add(key);
+      }
+      specs.push(spec);
+    };
+
+    if (group) {
+      const sortedMembers = [...group.members].sort((a, b) => a.order - b.order);
+      for (const member of sortedMembers) {
+        pushSpec({
+          projectId: member.projectId,
+          alias: member.alias,
+          role: member.role,
+          order: member.order,
+          baseBranch: member.baseBranch ?? input.baseBranch,
+          envTemplates: member.envTemplates ?? {},
+        });
+      }
+    }
+
+    if (input.repoTargets && input.repoTargets.length > 0) {
+      const sorted = [...input.repoTargets].sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
+      for (const [idx, target] of sorted.entries()) {
+        pushSpec({
+          projectId: target.projectId,
+          alias: target.alias,
+          role: target.role ?? "service",
+          order: target.order ?? specs.length + idx,
+          baseBranch: target.baseBranch ?? input.baseBranch,
+          envTemplates: target.envTemplates ?? {},
+        });
+      }
+    }
+
+    if (input.projectIds && input.projectIds.length > 0) {
+      if (input.projectId) {
+        pushSpec({
+          projectId: input.projectId,
+          role: "service",
+          order: specs.length,
+          baseBranch: input.baseBranch,
+          envTemplates: {},
+        });
+      }
+      for (const pid of input.projectIds) {
+        pushSpec({
+          projectId: pid,
+          role: "service",
+          order: specs.length,
+          baseBranch: input.baseBranch,
+          envTemplates: {},
+        });
+      }
+    }
+
+    if (specs.length === 0) {
+      pushSpec({
+        projectId: input.projectId,
+        workspaceId: input.workspaceId,
+        role: "service",
+        order: 0,
+        baseBranch: input.baseBranch,
+        envTemplates: {},
+      });
+    }
+
+    const usedAliases: string[] = [];
+    const preparedRepos: FactoryRepoTarget[] = [];
+    const repoMetaMap = new Map<string, RepoWorktreeMeta>();
+    let primaryPrepared: Awaited<ReturnType<typeof prepareInvestigationWorkspace>> | null = null;
+
+    for (const [idx, spec] of specs.entries()) {
+      const prepared = await this.prepareInvestigationImpl({
+        projectId: spec.projectId,
+        workspaceId: spec.workspaceId,
+        title: rawTitle,
+        paseo,
+      });
+      if (!primaryPrepared) {
+        primaryPrepared = prepared;
+      }
+      const alias = normalizeRepoAlias(spec.alias ?? prepared.projectName, usedAliases);
+      usedAliases.push(alias);
+      repoMetaMap.set(prepared.projectId, {
+        projectId: prepared.projectId,
+        projectCwd: prepared.projectCwd,
+        isGitRepo: prepared.isGitRepo,
+        baseBranch: spec.baseBranch ?? input.baseBranch,
+        ownershipToken: null,
+        detectedCommands: prepared.verificationCommands,
+      });
+      preparedRepos.push({
+        projectId: prepared.projectId,
+        projectName: prepared.projectName,
+        alias,
+        role: spec.role,
+        order: spec.order ?? idx,
+        workspaceId: prepared.workspaceId,
+        workspaceName: prepared.workspaceName,
+        cwd: prepared.cwd,
+        isGitRepo: prepared.isGitRepo,
+        worktreeIsolated: false,
+        branch: prepared.branch,
+        baseSha: prepared.baseSha,
+        baseBranch: spec.baseBranch ?? input.baseBranch ?? null,
+        envTemplates: spec.envTemplates,
+        diffStats: null,
+        preview: null,
+        stagingDeployment: null,
+        prUrl: null,
+        prNumber: null,
+        prPlatform: null,
+        merged: false,
+        remoteBranchDeleted: false,
+        worktreeCleaned: false,
+        workspaceArchived: false,
+        previewReleased: false,
+      });
+    }
+
+    const primary = primaryPrepared!;
+    const anyGitRepo = preparedRepos.some((repo) => repo.isGitRepo);
     this.worktreeMeta.set(runId, {
-      projectCwd: prepared.projectCwd,
-      isGitRepo: prepared.isGitRepo,
-      baseBranch: input.baseBranch,
+      projectCwd: primary.projectCwd,
+      isGitRepo: anyGitRepo,
+      baseBranch: specs[0]?.baseBranch ?? input.baseBranch,
       ownershipToken: null,
-      detectedCommands: prepared.verificationCommands,
+      detectedCommands: primary.verificationCommands,
+      repos: repoMetaMap,
     });
 
-    const executionKind = !prepared.isGitRepo
+    const executionKind = !anyGitRepo
       ? "ops-local"
       : (input.executionKindHint ?? "git-code");
 
-    const settings = await this.readSettings();
-    const previewEnv = resolveDockerEnvByRole(settings, "preview", input.previewEnvId);
-    const stagingEnv = resolveDockerEnvByRole(settings, "staging", input.stagingEnvId);
+    const effectivePreviewEnvId =
+      input.previewEnvId !== undefined ? input.previewEnvId : group?.previewEnvId ?? undefined;
+    const effectiveStagingEnvId =
+      input.stagingEnvId !== undefined ? input.stagingEnvId : group?.stagingEnvId ?? undefined;
+    const previewEnv = resolveDockerEnvByRole(settings, "preview", effectivePreviewEnvId);
+    const stagingEnv = resolveDockerEnvByRole(settings, "staging", effectiveStagingEnvId);
 
     const created = createRun(
       {
         id: runId,
-        projectId: prepared.projectId,
-        projectName: prepared.projectName,
-        workspaceId: prepared.workspaceId,
-        workspaceName: prepared.workspaceName,
-        cwd: prepared.cwd,
-        branch: prepared.branch,
-        baseSha: prepared.baseSha,
+        projectId: primary.projectId,
+        projectName: primary.projectName,
+        projectGroupId: group?.id ?? null,
+        projectGroupName: group?.name ?? null,
+        workspaceId: primary.workspaceId,
+        workspaceName: primary.workspaceName,
+        cwd: primary.cwd,
+        repos: preparedRepos.length > 1 ? preparedRepos : [],
+        branch: primary.branch,
+        baseSha: primary.baseSha,
         executionKind,
         worktreeIsolated: false,
         autopilot: input.autopilot ?? false,
@@ -928,20 +1185,35 @@ export class FactoryRunner {
       }
 
       const meta = this.worktreeMeta.get(current.id);
-      const delivery = await this.deliverImpl({
-        run: current,
-        mode: input.mode,
-        projectCwd: meta?.projectCwd,
-        targetBranch: input.targetBranch,
-        prTitle: input.prTitle,
-        prBody: input.prBody,
-        note: input.note,
-        cleanupWorktree: shouldCleanup,
-        ownershipToken: meta?.ownershipToken,
-        paseo,
-        exec: this.exec,
-        now: this.now,
-      });
+      let delivery: FactoryDelivery;
+      if (isMultiRepoRun(current) && input.mode !== "complete-report") {
+        delivery = await this.deliverMultiRepoRun({
+          run: current,
+          mode: input.mode,
+          meta,
+          targetBranch: input.targetBranch,
+          prTitle: input.prTitle,
+          prBody: input.prBody,
+          note: input.note,
+          cleanupWorktree: shouldCleanup,
+          paseo,
+        });
+      } else {
+        delivery = await this.deliverImpl({
+          run: current,
+          mode: input.mode,
+          projectCwd: meta?.projectCwd,
+          targetBranch: input.targetBranch,
+          prTitle: input.prTitle,
+          prBody: input.prBody,
+          note: input.note,
+          cleanupWorktree: shouldCleanup,
+          ownershipToken: meta?.ownershipToken,
+          paseo,
+          exec: this.exec,
+          now: this.now,
+        });
+      }
 
       await this.hostChecks.releaseRunPreview(current.id).catch(() => {});
       const next = completeDelivery(current, input.expectedRevision, delivery, this.now(), {
@@ -981,18 +1253,35 @@ export class FactoryRunner {
       await this.hostChecks.releaseRunPreview(current.id).catch(() => {});
 
       const settings = await this.readSettings();
-      const shouldCleanup = current.worktreeIsolated && (input.cleanupWorktree ?? settings.cleanupWorktreeOnFinish);
+      const shouldCleanup =
+        (current.worktreeIsolated || current.repos.some((repo) => repo.worktreeIsolated)) &&
+        (input.cleanupWorktree ?? settings.cleanupWorktreeOnFinish);
       if (shouldCleanup) {
         const meta = this.worktreeMeta.get(current.id);
-        const projectCwd =
-          meta?.projectCwd ?? (await resolveProjectRepoRoot(current.cwd, this.exec).catch(() => null));
-        if (projectCwd) {
+        const reposToClean = isMultiRepoRun(current)
+          ? getRunRepos(current).filter((repo) => repo.worktreeIsolated)
+          : [
+              {
+                projectId: current.projectId,
+                workspaceId: current.workspaceId,
+                cwd: current.cwd,
+                branch: current.branch,
+              },
+            ];
+        for (const repo of reposToClean) {
+          const repoMeta = meta?.repos?.get(repo.projectId);
+          const projectCwd =
+            repoMeta?.projectCwd ??
+            (repo.projectId === current.projectId ? meta?.projectCwd : null) ??
+            (await resolveProjectRepoRoot(repo.cwd, this.exec).catch(() => null));
+          if (!projectCwd) continue;
           await this.discardImpl({
-            workspaceId: current.workspaceId,
-            cwd: current.cwd,
+            workspaceId: repo.workspaceId,
+            cwd: repo.cwd,
             projectCwd,
-            branch: current.branch,
-            ownershipToken: meta?.ownershipToken,
+            branch: repo.branch,
+            ownershipToken:
+              repoMeta?.ownershipToken ?? (repo.projectId === current.projectId ? meta?.ownershipToken : null),
             paseo,
             exec: this.exec,
           }).catch(() => {});
@@ -1030,6 +1319,96 @@ export class FactoryRunner {
     return updated;
   }
 
+  private async syncRunPreviews(
+    run: FactoryRun,
+    settings: FactorySettings,
+    targetRepoId?: string | null,
+  ): Promise<{ primaryPreview: FactoryPreview; repoPreviews?: Record<string, FactoryPreview> }> {
+    if (!isMultiRepoRun(run)) {
+      const preview = await this.hostChecks.syncHybridPreview({
+        runId: run.id,
+        cwd: run.cwd,
+        settings,
+        previewEnvId: run.previewEnvId,
+      });
+      return { primaryPreview: preview };
+    }
+
+    const repos = getRunRepos(run);
+    const previewEnv = resolveDockerEnvByRole(settings, "preview", run.previewEnvId);
+    const targetRepo = targetRepoId ? findRunRepo(run, targetRepoId) : null;
+    const upstreams: UpstreamRepoPreviewContext[] = [];
+    const repoPreviews: Record<string, FactoryPreview> = {};
+
+    for (const repo of repos) {
+      const leaseKey = buildRepoLeaseKey("preview", run.id, repo.alias);
+      const networkAlias = previewEnv?.networkName?.trim()
+        ? `paseo-${sanitizeSlug(leaseKey)}`
+        : undefined;
+      if (targetRepo && repo.projectId !== targetRepo.projectId) {
+        if (repo.preview?.status === "ready" && repo.preview.url) {
+          upstreams.push({
+            alias: repo.alias,
+            projectId: repo.projectId,
+            projectName: repo.projectName,
+            previewUrl: repo.preview.url,
+            serviceHost: networkAlias ?? null,
+          });
+        }
+        continue;
+      }
+
+      const extraEnv = interpolateRepoEnvTemplates(repo.envTemplates, upstreams);
+      const preview = await this.hostChecks
+        .syncHybridPreview({
+          runId: run.id,
+          leaseKey,
+          cwd: repo.cwd,
+          settings,
+          previewEnvId: run.previewEnvId,
+          extraEnv: Object.keys(extraEnv).length > 0 ? extraEnv : undefined,
+          networkAlias,
+        })
+        .catch(
+          (error): FactoryPreview => ({
+            status: "failed",
+            source: "local-host",
+            url: null,
+            note: `[${repo.projectName}] 预览探测失败（不阻断验收）：${formatError(error).slice(0, 220)}`,
+            updatedAt: this.now(),
+          }),
+        );
+      repoPreviews[repo.projectId] = preview;
+      if (preview.status === "ready" && preview.url) {
+        upstreams.push({
+          alias: repo.alias,
+          projectId: repo.projectId,
+          projectName: repo.projectName,
+          previewUrl: preview.url,
+          serviceHost: networkAlias ?? null,
+        });
+      }
+    }
+
+    const frontendRepo = repos.find((repo) => repo.role === "frontend");
+    const primaryPreview =
+      (frontendRepo ? repoPreviews[frontendRepo.projectId] : undefined) ??
+      [...repos]
+        .reverse()
+        .map((repo) => repoPreviews[repo.projectId])
+        .find((item) => item?.status === "ready") ??
+      Object.values(repoPreviews)[0] ??
+      run.preview ?? {
+        status: "unavailable",
+        source: "local-host",
+        url: null,
+        note: "未配置预览服务",
+        updatedAt: this.now(),
+      };
+
+    return { primaryPreview, repoPreviews };
+  }
+
   async runChecks(
     input: FactoryRunChecksInput,
     paseo?: PaseoApi,
@@ -1038,18 +1417,30 @@ export class FactoryRunner {
     if (paseo) this.lastPaseo = paseo;
     return this.enqueue(input.runId, async () => {
       let current = this.requireRun(input.runId);
-      const command = await this.resolveCheckCommand(current, input.command);
+      const multiRepo = isMultiRepoRun(current);
+      const targetRepo = findRunRepo(current, input.repoId);
+      if (input.repoId && !targetRepo) {
+        const available = getRunRepos(current)
+          .map((repo) => `${repo.alias}(${repo.projectName})`)
+          .join(", ");
+        throw new Error(`未找到目标项目「${input.repoId}」，可选项目：${available}`);
+      }
+      const resolvedRepo = targetRepo ?? getRunRepos(current)[0]!;
+      const command = await this.resolveCheckCommand(current, input.command, resolvedRepo);
       let checkRun: FactoryCheckRun | null = null;
       let preview: FactoryPreview | undefined;
+      let repoPreviews: Record<string, FactoryPreview> | undefined;
 
       if (command) {
+        const labelPrefix = multiRepo ? `[${resolvedRepo.projectName}] ` : "";
         current = await this.commitRun(
-          recordProgress(current, "host", "check_started", `正在运行验证检查：${command}`, this.now()),
+          recordProgress(current, "host", "check_started", `正在运行验证检查：${labelPrefix}${command}`, this.now()),
         );
         checkRun = await this.hostChecks.runHostCheck({
           runId: current.id,
-          cwd: current.cwd,
+          cwd: resolvedRepo.cwd,
           command,
+          ...(multiRepo ? { repoId: resolvedRepo.projectId, repoName: resolvedRepo.projectName } : {}),
         });
       } else if (!input.withPreview) {
         throw new Error("未配置或探测到可执行的验证命令，请显式指定 command");
@@ -1057,17 +1448,14 @@ export class FactoryRunner {
 
       if (input.withPreview) {
         const settings = await this.readSettings();
-        preview = await this.hostChecks.syncHybridPreview({
-          runId: current.id,
-          cwd: current.cwd,
-          settings,
-          previewEnvId: current.previewEnvId,
-        });
+        const synced = await this.syncRunPreviews(current, settings, input.repoId);
+        preview = synced.primaryPreview;
+        repoPreviews = synced.repoPreviews;
       }
 
       const next = checkRun
-        ? recordCheckRun(current, checkRun, preview, this.now())
-        : recordPreview(current, preview!, this.now());
+        ? recordCheckRun(current, checkRun, preview, this.now(), repoPreviews)
+        : recordPreview(current, preview!, this.now(), repoPreviews);
       const saved = await this.commitRun(next);
       return { run: saved, checkRun };
     });
@@ -1152,6 +1540,39 @@ export class FactoryRunner {
     return this.hostChecks.probeDockerEnvironment(env);
   }
 
+  private async resolveDeployCwd(
+    preferredCwd: string,
+    fallbackProjectCwd: string | undefined,
+    projectId: string,
+  ): Promise<string> {
+    const exists = async (dir: string | undefined): Promise<boolean> => {
+      if (!dir?.trim()) return false;
+      try {
+        await access(dir);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+
+    if (await exists(preferredCwd)) {
+      return preferredCwd;
+    }
+    if (fallbackProjectCwd && (await exists(fallbackProjectCwd))) {
+      return fallbackProjectCwd;
+    }
+    if (this.lastPaseo && typeof this.lastPaseo.projects?.list === "function") {
+      try {
+        const { projects } = await this.lastPaseo.projects.list();
+        const matched = projects.find((entry) => entry.projectId === projectId);
+        if (matched?.projectRootPath && (await exists(matched.projectRootPath))) {
+          return matched.projectRootPath;
+        }
+      } catch {}
+    }
+    return preferredCwd;
+  }
+
   async deployStaging(
     input: FactoryDeployStagingInput,
   ): Promise<{ run: FactoryRun; deployment: FactoryPreview }> {
@@ -1170,20 +1591,106 @@ export class FactoryRunner {
       if (!stagingEnv) {
         throw new Error("尚未配置 Staging 稳定测试环境，请先在软件工厂设置中添加");
       }
-      const deployment = await this.hostChecks.deployStagingEnvironment({
-        runId: current.id,
-        cwd: current.cwd,
-        stagingEnv,
-      });
+
+      const meta = this.worktreeMeta.get(current.id);
+      if (!isMultiRepoRun(current)) {
+        const deployCwd = await this.resolveDeployCwd(
+          current.cwd,
+          meta?.projectCwd,
+          current.projectId,
+        );
+        const deployment = await this.hostChecks.deployStagingEnvironment({
+          runId: current.id,
+          cwd: deployCwd,
+          stagingEnv,
+        });
+        const next = recordStagingDeployment(
+          current,
+          deployment,
+          stagingEnv.id,
+          stagingEnv.name,
+          this.now(),
+        );
+        const saved = await this.commitRun(next);
+        return { run: saved, deployment };
+      }
+
+      const repos = getRunRepos(current);
+      const targetRepo = input.repoId ? findRunRepo(current, input.repoId) : null;
+      if (input.repoId && !targetRepo) {
+        throw new Error(`未找到目标项目「${input.repoId}」`);
+      }
+
+      const upstreams: UpstreamRepoPreviewContext[] = [];
+      const repoDeployments: Record<string, FactoryPreview> = {};
+
+      for (const repo of repos) {
+        const leaseKey = buildRepoLeaseKey("staging", current.id, repo.alias);
+        const networkAlias = stagingEnv.networkName?.trim()
+          ? `paseo-${sanitizeSlug(leaseKey)}`
+          : undefined;
+        if (targetRepo && repo.projectId !== targetRepo.projectId) {
+          if (repo.stagingDeployment?.status === "ready" && repo.stagingDeployment.url) {
+            upstreams.push({
+              alias: repo.alias,
+              projectId: repo.projectId,
+              projectName: repo.projectName,
+              previewUrl: repo.stagingDeployment.url,
+              serviceHost: networkAlias ?? null,
+            });
+          }
+          continue;
+        }
+
+        const repoMeta = meta?.repos?.get(repo.projectId);
+        const fallbackProjectCwd =
+          repoMeta?.projectCwd ?? (repo.projectId === current.projectId ? meta?.projectCwd : undefined);
+        const deployCwd = await this.resolveDeployCwd(
+          repo.cwd,
+          fallbackProjectCwd,
+          repo.projectId,
+        );
+        const extraEnv = interpolateRepoEnvTemplates(repo.envTemplates, upstreams);
+        const dep = await this.hostChecks.deployStagingEnvironment({
+          runId: current.id,
+          leaseKey,
+          cwd: deployCwd,
+          stagingEnv,
+          extraEnv: Object.keys(extraEnv).length > 0 ? extraEnv : undefined,
+          networkAlias,
+        });
+        repoDeployments[repo.projectId] = dep;
+        if (dep.status === "ready" && dep.url) {
+          upstreams.push({
+            alias: repo.alias,
+            projectId: repo.projectId,
+            projectName: repo.projectName,
+            previewUrl: dep.url,
+            serviceHost: networkAlias ?? null,
+          });
+        }
+      }
+
+      const frontendRepo = repos.find((repo) => repo.role === "frontend");
+      const primaryDeployment =
+        (targetRepo ? repoDeployments[targetRepo.projectId] : undefined) ??
+        (frontendRepo ? repoDeployments[frontendRepo.projectId] : undefined) ??
+        [...repos]
+          .reverse()
+          .map((repo) => repoDeployments[repo.projectId])
+          .find((item) => item?.status === "ready") ??
+        Object.values(repoDeployments)[0]!;
+
       const next = recordStagingDeployment(
         current,
-        deployment,
+        primaryDeployment,
         stagingEnv.id,
         stagingEnv.name,
         this.now(),
+        repoDeployments,
       );
       const saved = await this.commitRun(next);
-      return { run: saved, deployment };
+      return { run: saved, deployment: primaryDeployment };
     });
   }
 
@@ -1191,6 +1698,36 @@ export class FactoryRunner {
     await this.ensureLoaded();
     const current = this.requireRun(input.runId);
     const meta = this.worktreeMeta.get(current.id);
+    if (isMultiRepoRun(current)) {
+      const targetRepo = input.repoId
+        ? findRunRepo(current, input.repoId)
+        : getRunRepos(current).find((repo) => (repo.diffStats?.fileCount ?? 0) > 0) ?? getRunRepos(current)[0];
+      if (!targetRepo) {
+        return {
+          branch: current.branch ?? "",
+          baseSha: current.baseSha ?? null,
+          stat: "",
+          files: [],
+          patch: "",
+          truncated: false,
+        };
+      }
+      const repoMeta = meta?.repos?.get(targetRepo.projectId);
+      if (current.executionKind === "ops-local" || !targetRepo.isGitRepo || (repoMeta && !repoMeta.isGitRepo)) {
+        return {
+          branch: targetRepo.branch ?? "",
+          baseSha: targetRepo.baseSha ?? null,
+          stat: "",
+          files: [],
+          patch: "",
+          truncated: false,
+        };
+      }
+      return this.hostChecks.collectWorktreeDiff({
+        cwd: targetRepo.cwd,
+        baseSha: targetRepo.baseSha,
+      });
+    }
     if (current.executionKind === "ops-local" || (meta && !meta.isGitRepo)) {
       return {
         branch: current.branch ?? "",
@@ -1219,7 +1756,7 @@ export class FactoryRunner {
   async releaseWorkspacePreviews(workspaceId: string): Promise<void> {
     await this.ensureLoaded();
     for (const run of this.runs.values()) {
-      if (run.workspaceId === workspaceId) {
+      if (run.workspaceId === workspaceId || run.repos.some((repo) => repo.workspaceId === workspaceId)) {
         await this.hostChecks.releaseRunPreview(run.id).catch(() => {});
       }
     }
@@ -1297,10 +1834,12 @@ export class FactoryRunner {
     }
     const { checkRun, run } = await this.runChecks({
       runId: binding.runId,
+      ...(input.repoId ? { repoId: input.repoId } : {}),
       command: input.command,
       withPreview: input.withPreview,
     });
-    const preview = run.preview;
+    const matchedRepo = input.repoId ? findRunRepo(run, input.repoId) : null;
+    const preview = matchedRepo?.preview ?? run.preview;
     return {
       exitCode: checkRun ? checkRun.exitCode : 0,
       command: checkRun?.command,
@@ -1317,31 +1856,91 @@ export class FactoryRunner {
     };
   }
 
-  private async collectDiffStatsSafe(run: FactoryRun): Promise<FactoryDiffStats | null> {
+  private async collectDiffStatsSafe(
+    run: FactoryRun,
+  ): Promise<{ aggregate: FactoryDiffStats | null; byRepo?: Record<string, FactoryDiffStats | null> }> {
     const meta = this.worktreeMeta.get(run.id);
     if (run.executionKind === "ops-local" || (meta && !meta.isGitRepo)) {
-      return null;
+      return { aggregate: null };
     }
-    try {
-      const diff = await this.hostChecks.collectWorktreeDiff({
-        cwd: run.cwd,
-        baseSha: run.baseSha,
-      });
-      let insertions = 0;
-      let deletions = 0;
-      for (const file of diff.files) {
-        insertions += file.insertions;
-        deletions += file.deletions;
+    if (!isMultiRepoRun(run)) {
+      try {
+        const diff = await this.hostChecks.collectWorktreeDiff({
+          cwd: run.cwd,
+          baseSha: run.baseSha,
+        });
+        let insertions = 0;
+        let deletions = 0;
+        for (const file of diff.files) {
+          insertions += file.insertions;
+          deletions += file.deletions;
+        }
+        return {
+          aggregate: {
+            fileCount: diff.files.length,
+            insertions,
+            deletions,
+            files: diff.files.slice(0, 60),
+          },
+        };
+      } catch {
+        return { aggregate: null };
       }
-      return {
-        fileCount: diff.files.length,
-        insertions,
-        deletions,
-        files: diff.files.slice(0, 60),
-      };
-    } catch {
-      return null;
     }
+
+    const byRepo: Record<string, FactoryDiffStats | null> = {};
+    let totalFiles = 0;
+    let totalInsertions = 0;
+    let totalDeletions = 0;
+    const combinedFiles: FactoryDiffFile[] = [];
+
+    for (const repo of getRunRepos(run)) {
+      if (!repo.isGitRepo) {
+        byRepo[repo.projectId] = null;
+        continue;
+      }
+      try {
+        const diff = await this.hostChecks.collectWorktreeDiff({
+          cwd: repo.cwd,
+          baseSha: repo.baseSha,
+        });
+        let ins = 0;
+        let del = 0;
+        for (const file of diff.files) {
+          ins += file.insertions;
+          del += file.deletions;
+        }
+        const stats: FactoryDiffStats = {
+          fileCount: diff.files.length,
+          insertions: ins,
+          deletions: del,
+          files: diff.files.slice(0, 60),
+        };
+        byRepo[repo.projectId] = stats;
+        totalFiles += stats.fileCount;
+        totalInsertions += ins;
+        totalDeletions += del;
+        for (const file of diff.files) {
+          if (combinedFiles.length >= 60) break;
+          combinedFiles.push({
+            ...file,
+            path: `${repo.alias}/${file.path}`,
+          });
+        }
+      } catch {
+        byRepo[repo.projectId] = null;
+      }
+    }
+
+    return {
+      aggregate: {
+        fileCount: totalFiles,
+        insertions: totalInsertions,
+        deletions: totalDeletions,
+        files: combinedFiles,
+      },
+      byRepo,
+    };
   }
 
   private async handleToolSubmitBuild(agentId: string, input: FactorySubmitBuildInput): Promise<FactoryToolAck> {
@@ -1352,7 +1951,7 @@ export class FactoryRunner {
     }
     const saved = await this.enqueue(binding.runId, async () => {
       const current = this.requireRun(binding.runId);
-      const diffStats = await this.collectDiffStatsSafe(current);
+      const { aggregate, byRepo } = await this.collectDiffStatsSafe(current);
       let next = recordBuild(
         current,
         {
@@ -1363,8 +1962,8 @@ export class FactoryRunner {
         },
         this.now(),
       );
-      if (diffStats) {
-        next = recordDiffStats(next, diffStats, this.now());
+      if (aggregate) {
+        next = recordDiffStats(next, aggregate, this.now(), byRepo);
       }
       this.markSubmissionReceived(binding.runId, "builder");
       return this.commitRun(next);
@@ -1383,7 +1982,7 @@ export class FactoryRunner {
     }
     const saved = await this.enqueue(binding.runId, async () => {
       const current = this.requireRun(binding.runId);
-      const diffStats = await this.collectDiffStatsSafe(current);
+      const { aggregate, byRepo } = await this.collectDiffStatsSafe(current);
       let next = recordReview(
         current,
         {
@@ -1397,8 +1996,8 @@ export class FactoryRunner {
         },
         this.now(),
       );
-      if (diffStats) {
-        next = recordDiffStats(next, diffStats, this.now());
+      if (aggregate) {
+        next = recordDiffStats(next, aggregate, this.now(), byRepo);
       }
       this.markSubmissionReceived(binding.runId, "reviewer");
       return this.commitRun(next);
@@ -1421,17 +2020,27 @@ export class FactoryRunner {
     };
   }
 
-  private async resolveCheckCommand(run: FactoryRun, explicitCommand?: string): Promise<string | null> {
+  private async resolveCheckCommand(
+    run: FactoryRun,
+    explicitCommand?: string,
+    targetRepo?: FactoryRepoTarget,
+  ): Promise<string | null> {
     const trimmed = explicitCommand?.trim();
     if (trimmed) return trimmed;
-    const planCommand = run.plan?.commands.find((cmd) => cmd.trim().length > 0);
-    if (planCommand) return planCommand.trim();
-    const cached = this.worktreeMeta.get(run.id)?.detectedCommands;
+    const isCompanion = Boolean(targetRepo && isMultiRepoRun(run) && targetRepo.projectId !== run.projectId);
+    if (!isCompanion) {
+      const planCommand = run.plan?.commands.find((cmd) => cmd.trim().length > 0);
+      if (planCommand) return planCommand.trim();
+    }
+    const meta = this.worktreeMeta.get(run.id);
+    const repoMeta = targetRepo ? meta?.repos?.get(targetRepo.projectId) : undefined;
+    const cached = repoMeta?.detectedCommands ?? (!isCompanion ? meta?.detectedCommands : undefined);
     if (cached && cached.length > 0) return cached[0];
-    const detected = await this.detectCommandsImpl(run.cwd).catch(() => []);
+    const targetCwd = targetRepo?.cwd ?? run.cwd;
+    const detected = await this.detectCommandsImpl(targetCwd).catch(() => []);
     if (detected.length > 0) {
-      const meta = this.worktreeMeta.get(run.id);
-      if (meta) meta.detectedCommands = detected;
+      if (repoMeta) repoMeta.detectedCommands = detected;
+      else if (meta && !isCompanion) meta.detectedCommands = detected;
       return detected[0];
     }
     return null;
@@ -1534,26 +2143,21 @@ export class FactoryRunner {
       return;
     }
     const settings = await this.readSettings();
-    const preview = await this.hostChecks
-      .syncHybridPreview({
-        runId: current.id,
-        cwd: current.cwd,
-        settings,
-        previewEnvId: current.previewEnvId,
-      })
-      .catch(
-        (error): FactoryPreview => ({
+    const { primaryPreview, repoPreviews } = await this.syncRunPreviews(current, settings).catch(
+      (error): { primaryPreview: FactoryPreview; repoPreviews?: Record<string, FactoryPreview> } => ({
+        primaryPreview: {
           status: "failed",
           source: "local-host",
           url: null,
           note: `预览探测失败（不阻断验收）：${formatError(error).slice(0, 240)}`,
           updatedAt: this.now(),
-        }),
-      );
+        },
+      }),
+    );
     await this.enqueue(runId, async () => {
       const latest = this.runs.get(runId);
       if (!latest || latest.phase !== "review" || latest.status !== "ready") return;
-      await this.commitRun(recordPreview(latest, preview, this.now()));
+      await this.commitRun(recordPreview(latest, primaryPreview, this.now(), repoPreviews));
     });
   }
 
@@ -1562,32 +2166,144 @@ export class FactoryRunner {
     paseo: PaseoApi,
     isCurrent: () => boolean,
   ): Promise<FactoryRun | null> {
+    const multiRepo = isMultiRepoRun(run);
     await this.enqueue(run.id, async () => {
       if (!isCurrent()) return;
       const latest = this.runs.get(run.id);
       if (!latest || latest.status !== "running") return;
-      await this.commitRun(recordProgress(latest, "host", "worktree_preparing", "正在创建隔离工作树…", this.now()));
+      await this.commitRun(
+        recordProgress(
+          latest,
+          "host",
+          "worktree_preparing",
+          multiRepo ? `正在为 ${latest.repos.length} 个关联项目创建隔离工作树…` : "正在创建隔离工作树…",
+          this.now(),
+        ),
+      );
     });
     if (!isCurrent()) return null;
 
     const meta = this.worktreeMeta.get(run.id);
     const settings = await this.readSettings();
-    const prepared = await this.prepareWorktreeImpl({
-      projectId: run.projectId,
-      title: run.title,
-      baseBranch: meta?.baseBranch,
-      paseo,
-      runId: run.id,
-      workspaceLabel: settings.workspaceLabel,
-    });
-    if (!isCurrent()) return null;
 
+    if (!multiRepo) {
+      const prepared = await this.prepareWorktreeImpl({
+        projectId: run.projectId,
+        title: run.title,
+        baseBranch: meta?.baseBranch,
+        paseo,
+        runId: run.id,
+        workspaceLabel: settings.workspaceLabel,
+      });
+      if (!isCurrent()) return null;
+
+      this.worktreeMeta.set(run.id, {
+        projectCwd: prepared.projectCwd,
+        isGitRepo: true,
+        baseBranch: meta?.baseBranch,
+        ownershipToken: prepared.ownershipToken,
+        detectedCommands: prepared.verificationCommands,
+        repos: meta?.repos,
+      });
+
+      return this.enqueue(run.id, async () => {
+        if (!isCurrent()) return null;
+        const latest = this.runs.get(run.id);
+        if (!latest || latest.status !== "running") return null;
+        return this.commitRun(
+          attachWorktree(
+            latest,
+            {
+              projectId: run.projectId,
+              workspaceId: prepared.workspaceId,
+              workspaceName: prepared.workspaceName,
+              cwd: prepared.cwd,
+              branch: prepared.branch,
+              baseSha: prepared.baseSha,
+            },
+            this.now(),
+          ),
+        );
+      });
+    }
+
+    const repos = getRunRepos(run).filter((repo) => repo.isGitRepo && !repo.worktreeIsolated);
+    if (repos.length === 0) {
+      return run;
+    }
+
+    const sharedNaming = buildFactoryBranchName(run.title, run.id);
+    const createdWorktrees: Array<{
+      repo: FactoryRepoTarget;
+      prepared: Awaited<ReturnType<typeof prepareProjectWorktree>>;
+    }> = [];
+
+    try {
+      for (const repo of repos) {
+        const repoMeta = meta?.repos?.get(repo.projectId);
+        const prepared = await this.prepareWorktreeImpl({
+          projectId: repo.projectId,
+          title: `${run.title} [${repo.alias}]`,
+          baseBranch: repo.baseBranch ?? repoMeta?.baseBranch ?? meta?.baseBranch,
+          branchNameOverride: sharedNaming.branchName,
+          worktreeSlugOverride: `${sharedNaming.worktreeSlug}-${repo.alias}`.slice(0, 48),
+          paseo,
+          runId: run.id,
+          workspaceLabel: settings.workspaceLabel,
+        });
+        createdWorktrees.push({ repo, prepared });
+        if (!isCurrent()) {
+          for (const item of createdWorktrees) {
+            await this.discardImpl({
+              workspaceId: item.prepared.workspaceId,
+              cwd: item.prepared.cwd,
+              projectCwd: item.prepared.projectCwd,
+              branch: item.prepared.branch,
+              ownershipToken: item.prepared.ownershipToken,
+              paseo,
+              exec: this.exec,
+            }).catch(() => {});
+          }
+          return null;
+        }
+      }
+    } catch (error) {
+      for (const item of createdWorktrees) {
+        await this.discardImpl({
+          workspaceId: item.prepared.workspaceId,
+          cwd: item.prepared.cwd,
+          projectCwd: item.prepared.projectCwd,
+          branch: item.prepared.branch,
+          ownershipToken: item.prepared.ownershipToken,
+          paseo,
+          exec: this.exec,
+        }).catch(() => {});
+      }
+      throw error;
+    }
+
+    const repoMetaMap = new Map(meta?.repos ?? []);
+    for (const { repo, prepared } of createdWorktrees) {
+      const prevRepoMeta = repoMetaMap.get(repo.projectId);
+      repoMetaMap.set(repo.projectId, {
+        projectId: repo.projectId,
+        projectCwd: prepared.projectCwd,
+        isGitRepo: true,
+        baseBranch: repo.baseBranch ?? prevRepoMeta?.baseBranch ?? meta?.baseBranch,
+        ownershipToken: prepared.ownershipToken,
+        detectedCommands: prepared.verificationCommands,
+      });
+    }
+    const primaryCreated =
+      createdWorktrees.find((item) => item.repo.projectId === run.projectId)?.prepared ??
+      createdWorktrees[0]!.prepared;
     this.worktreeMeta.set(run.id, {
-      projectCwd: prepared.projectCwd,
+      projectCwd: primaryCreated.projectCwd,
       isGitRepo: true,
       baseBranch: meta?.baseBranch,
-      ownershipToken: prepared.ownershipToken,
-      detectedCommands: prepared.verificationCommands,
+      ownershipToken: primaryCreated.ownershipToken,
+      detectedCommands: primaryCreated.verificationCommands,
+      repos: repoMetaMap,
     });
 
     return this.enqueue(run.id, async () => {
@@ -1595,18 +2311,151 @@ export class FactoryRunner {
       const latest = this.runs.get(run.id);
       if (!latest || latest.status !== "running") return null;
       return this.commitRun(
-        attachWorktree(
+        attachRepoWorktrees(
           latest,
-          {
+          createdWorktrees.map(({ repo, prepared }) => ({
+            projectId: repo.projectId,
             workspaceId: prepared.workspaceId,
             workspaceName: prepared.workspaceName,
             cwd: prepared.cwd,
             branch: prepared.branch,
             baseSha: prepared.baseSha,
-          },
+          })),
           this.now(),
         ),
       );
+    });
+  }
+
+  private buildCrossRepoPrBody(
+    baseBody: string | null | undefined,
+    relatedPrs: ReadonlyArray<{ alias: string; projectName: string; prUrl: string }>,
+  ): string | undefined {
+    const trimmedBase = baseBody?.trim() ?? "";
+    if (relatedPrs.length === 0) return trimmedBase || undefined;
+    const links = relatedPrs.map((item) => `- [${item.alias}] ${item.projectName}: ${item.prUrl}`).join("\n");
+    const section = `## 关联项目 PR\n${links}`;
+    return trimmedBase ? `${trimmedBase}\n\n${section}` : section;
+  }
+
+  private async deliverMultiRepoRun(params: {
+    run: FactoryRun;
+    mode: FactoryAcceptRunInput["mode"];
+    meta?: WorktreeMeta;
+    targetBranch?: string;
+    prTitle?: string;
+    prBody?: string;
+    note?: string;
+    cleanupWorktree: boolean;
+    paseo: PaseoApi;
+  }): Promise<FactoryDelivery> {
+    const { run, mode, meta, cleanupWorktree, paseo } = params;
+    const repos = getRunRepos(run).filter((repo) => repo.isGitRepo);
+    const repoDeliveries: FactoryRepoDelivery[] = [];
+    const openedLinks: Array<{ alias: string; projectName: string; prUrl: string }> = [];
+
+    for (const repo of repos) {
+      const repoMeta = meta?.repos?.get(repo.projectId);
+      const changed = await hasRepoGitChanges(repo.cwd, repo.baseSha, this.exec);
+      if (!changed) {
+        let cleaned = false;
+        if (cleanupWorktree && repo.worktreeIsolated) {
+          const projectCwd =
+            repoMeta?.projectCwd ?? (await resolveProjectRepoRoot(repo.cwd, this.exec).catch(() => null));
+          if (projectCwd) {
+            const res = await this.discardImpl({
+              workspaceId: repo.workspaceId,
+              cwd: repo.cwd,
+              projectCwd,
+              branch: repo.branch,
+              ownershipToken: repoMeta?.ownershipToken,
+              paseo,
+              exec: this.exec,
+            }).catch(() => ({ cleaned: false }));
+            cleaned = Boolean(res.cleaned);
+          }
+        }
+        repoDeliveries.push({
+          projectId: repo.projectId,
+          projectName: repo.projectName,
+          alias: repo.alias,
+          branch: repo.branch,
+          targetBranch: repo.baseBranch ?? params.targetBranch ?? null,
+          prUrl: null,
+          commitSha: repo.baseSha,
+          skipped: true,
+          worktreeCleaned: cleaned,
+          summary: "无代码改动，已跳过交付",
+        });
+        continue;
+      }
+
+      const synthRun = {
+        ...run,
+        workspaceId: repo.workspaceId,
+        cwd: repo.cwd,
+        branch: repo.branch,
+        baseSha: repo.baseSha,
+        worktreeIsolated: repo.worktreeIsolated,
+        prUrl: repo.prUrl,
+        prNumber: repo.prNumber,
+        prPlatform: repo.prPlatform,
+      };
+      const delivered = await this.deliverImpl({
+        run: synthRun,
+        mode,
+        projectCwd: repoMeta?.projectCwd,
+        targetBranch: params.targetBranch ?? repo.baseBranch ?? undefined,
+        prTitle: params.prTitle,
+        prBody: this.buildCrossRepoPrBody(params.prBody, openedLinks),
+        note: params.note,
+        cleanupWorktree: cleanupWorktree && repo.worktreeIsolated,
+        ownershipToken: repoMeta?.ownershipToken,
+        paseo,
+        exec: this.exec,
+        now: this.now,
+      });
+      if (delivered.prUrl) {
+        openedLinks.push({ alias: repo.alias, projectName: repo.projectName, prUrl: delivered.prUrl });
+      }
+      repoDeliveries.push({
+        projectId: repo.projectId,
+        projectName: repo.projectName,
+        alias: repo.alias,
+        branch: repo.branch,
+        targetBranch: delivered.targetBranch,
+        prUrl: delivered.prUrl,
+        prPlatform: delivered.prPlatform,
+        prNumber: delivered.prNumber,
+        commitSha: delivered.commitSha,
+        merged: delivered.merged,
+        remoteBranchDeleted: delivered.remoteBranchDeleted,
+        worktreeCleaned: delivered.worktreeCleaned,
+        workspaceArchived: delivered.workspaceArchived,
+        previewReleased: delivered.previewReleased,
+        summary: delivered.summary,
+      });
+    }
+
+    const activeDeliveries = repoDeliveries.filter((item) => !item.skipped);
+    const primary = activeDeliveries[0] ?? repoDeliveries[0];
+    const summaryParts = repoDeliveries.map((item) => `${item.alias}: ${item.summary}`);
+    return FactoryDeliverySchema.parse({
+      mode,
+      targetBranch: primary?.targetBranch ?? null,
+      prUrl: primary?.prUrl ?? null,
+      prPlatform: primary?.prPlatform ?? null,
+      prNumber: primary?.prNumber ?? null,
+      commitSha: primary?.commitSha ?? null,
+      merged: activeDeliveries.length > 0 && activeDeliveries.every((item) => Boolean(item.merged)),
+      remoteBranchDeleted:
+        activeDeliveries.length > 0 && activeDeliveries.every((item) => Boolean(item.remoteBranchDeleted)),
+      worktreeCleaned: repoDeliveries.length > 0 && repoDeliveries.every((item) => item.worktreeCleaned),
+      workspaceArchived: repoDeliveries.length > 0 && repoDeliveries.every((item) => Boolean(item.workspaceArchived)),
+      previewReleased: true,
+      repos: repoDeliveries,
+      summary: `多仓交付完成（${activeDeliveries.length}/${repoDeliveries.length} 仓有改动）：${summaryParts.join("；")}`,
+      at: this.now(),
     });
   }
 
@@ -1649,6 +2498,10 @@ export class FactoryRunner {
     const settings = await this.readSettings();
 
     try {
+      if (isMultiRepoRun(current)) {
+        return await this.runMultiRepoAutopilotDelivery(runId, paseo, isCurrent, meta, settings);
+      }
+
       await this.enqueue(runId, async () => {
         if (!isCurrent()) return;
         const latest = this.runs.get(runId);
@@ -1816,6 +2669,336 @@ export class FactoryRunner {
     }
   }
 
+  private async runMultiRepoAutopilotDelivery(
+    runId: string,
+    paseo: PaseoApi,
+    isCurrent: () => boolean,
+    meta: WorktreeMeta | undefined,
+    settings: FactorySettings,
+  ): Promise<boolean> {
+    const latestBeforePr = this.runs.get(runId);
+    if (!latestBeforePr) return false;
+    const allGitRepos = getRunRepos(latestBeforePr).filter((repo) => repo.isGitRepo);
+    const changedRepos: FactoryRepoTarget[] = [];
+    const unchangedRepos: FactoryRepoTarget[] = [];
+
+    for (const repo of allGitRepos) {
+      const changed = await hasRepoGitChanges(repo.cwd, repo.baseSha, this.exec);
+      if (changed) changedRepos.push(repo);
+      else unchangedRepos.push(repo);
+    }
+
+    if (changedRepos.length === 0) {
+      await this.enqueue(runId, async () => {
+        if (!isCurrent()) return;
+        const latest = this.runs.get(runId);
+        if (!latest || latest.phase !== "review" || latest.status !== "ready") return;
+        await this.commitRun(
+          recordProgress(latest, "host", "autopilot_paused", "所有关联项目均无代码改动，已暂停自动 PR/合并", this.now()),
+        );
+      });
+      return false;
+    }
+
+    await this.enqueue(runId, async () => {
+      if (!isCurrent()) return;
+      const latest = this.runs.get(runId);
+      if (!latest || latest.phase !== "review" || latest.status !== "ready") return;
+      await this.commitRun(
+        recordProgress(
+          latest,
+          "host",
+          "pr_opening",
+          `正在为 ${changedRepos.length} 个改动项目按序推送分支并创建 PR…`,
+          this.now(),
+        ),
+      );
+    });
+    if (!isCurrent()) return false;
+
+    const openedPrs: Array<{
+      repo: FactoryRepoTarget;
+      pr: Awaited<ReturnType<typeof openOrUpdatePr>>;
+    }> = [];
+    const openedLinks: Array<{ alias: string; projectName: string; prUrl: string }> = [];
+
+    for (const repo of changedRepos) {
+      const repoMeta = meta?.repos?.get(repo.projectId);
+      const synthRun = {
+        ...latestBeforePr,
+        workspaceId: repo.workspaceId,
+        cwd: repo.cwd,
+        branch: repo.branch,
+        baseSha: repo.baseSha,
+        worktreeIsolated: repo.worktreeIsolated,
+        prUrl: repo.prUrl,
+        prNumber: repo.prNumber,
+        prPlatform: repo.prPlatform,
+        preview: repo.preview ?? latestBeforePr.preview,
+      };
+      const pr = await this.openOrUpdatePrImpl({
+        run: synthRun,
+        targetBranch: repo.baseBranch ?? repoMeta?.baseBranch ?? meta?.baseBranch ?? null,
+        prBody: this.buildCrossRepoPrBody(undefined, openedLinks),
+        exec: this.exec,
+      });
+      if (!isCurrent()) return false;
+      openedPrs.push({ repo, pr });
+      if (pr.prUrl) {
+        openedLinks.push({ alias: repo.alias, projectName: repo.projectName, prUrl: pr.prUrl });
+      }
+      await this.enqueue(runId, async () => {
+        if (!isCurrent()) return;
+        const latest = this.runs.get(runId);
+        if (!latest || latest.phase !== "review" || latest.status !== "ready") return;
+        await this.commitRun(
+          recordPrOpened(
+            latest,
+            { prUrl: pr.prUrl, prNumber: pr.prNumber, prPlatform: pr.platform, repoId: repo.projectId },
+            this.now(),
+          ),
+        );
+      });
+    }
+
+    await this.enqueue(runId, async () => {
+      if (!isCurrent()) return;
+      const latest = this.runs.get(runId);
+      if (!latest || latest.phase !== "review" || latest.status !== "ready") return;
+      await this.commitRun(
+        recordProgress(latest, "host", "ci_waiting", `正在等待 ${openedPrs.length} 个 PR 的 CI 检查…`, this.now()),
+      );
+    });
+
+    const ciResults = new Map<string, Awaited<ReturnType<typeof checkPrCiStatus>>>();
+    const pollAll = async () => {
+      for (const { repo, pr } of openedPrs) {
+        const prev = ciResults.get(repo.projectId);
+        if (prev && prev.state === "passed") continue;
+        const status = await this.checkPrCiStatusImpl({
+          platform: pr.platform,
+          cwd: repo.cwd,
+          prNumber: pr.prNumber,
+          branch: pr.branch,
+          exec: this.exec,
+        });
+        ciResults.set(repo.projectId, status);
+      }
+    };
+
+    await pollAll();
+    let attempts = 1;
+    while (
+      [...ciResults.values()].some((res) => res.state === "pending") &&
+      ![...ciResults.values()].some((res) => res.state === "failed") &&
+      attempts < this.ciPollMaxAttempts &&
+      isCurrent()
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, this.ciPollIntervalMs));
+      if (!isCurrent()) return false;
+      await pollAll();
+      attempts += 1;
+    }
+    if (!isCurrent()) return false;
+
+    const failedEntry = openedPrs.find(({ repo }) => ciResults.get(repo.projectId)?.state === "failed");
+    if (failedEntry) {
+      const failedCi = ciResults.get(failedEntry.repo.projectId)!;
+      const summary = `[${failedEntry.repo.projectName}] ${failedCi.summary}`;
+      const latestForCi = this.runs.get(runId);
+      if (latestForCi && latestForCi.reworkRound < latestForCi.maxRework) {
+        await this.enqueue(runId, async () => {
+          if (!isCurrent()) return;
+          const latest = this.runs.get(runId);
+          if (!latest || latest.phase !== "review" || latest.status !== "ready") return;
+          await this.commitRun(requeueForCiFailure(latest, summary, this.now()));
+        });
+        return true;
+      }
+      await this.enqueue(runId, async () => {
+        const latest = this.runs.get(runId);
+        if (!latest || latest.phase !== "review" || latest.status !== "ready") return;
+        await this.commitRun(
+          recordProgress(latest, "host", "ci_failed", `${summary}（已达自动返工上限，请人工处理）`, this.now()),
+        );
+      });
+      return false;
+    }
+
+    if ([...ciResults.values()].some((res) => res.state === "pending")) {
+      await this.enqueue(runId, async () => {
+        const latest = this.runs.get(runId);
+        if (!latest || latest.phase !== "review" || latest.status !== "ready") return;
+        await this.commitRun(recordProgress(latest, "host", "ci_timeout", "多仓 CI 等待超时，已停留在待合并状态", this.now()));
+      });
+      return false;
+    }
+
+    const latestReady = this.runs.get(runId);
+    if (!latestReady || !latestReady.autoMergePr || !settings.autoMergePr) {
+      const urls = openedPrs.map((item) => item.pr.prUrl ?? item.pr.branch).join(" , ");
+      void this.notify({
+        title: "软件工厂｜多仓 PR 已就绪待合并",
+        body: `「${latestBeforePr.title}」${openedPrs.length} 个 PR 已全部通过 CI 与复核：${urls}`,
+        key: `factory-pr-ready:${runId}:${latestReady?.revision ?? 0}`,
+        open: { type: "workspace", workspaceId: latestBeforePr.workspaceId },
+      });
+      return false;
+    }
+
+    await this.enqueue(runId, async () => {
+      if (!isCurrent()) return;
+      const latest = this.runs.get(runId);
+      if (!latest || latest.phase !== "review" || latest.status !== "ready") return;
+      await this.commitRun(
+        recordProgress(
+          latest,
+          "host",
+          "pr_merging",
+          `多仓 CI 与评审全部通过，正在按依赖顺序自动合并 ${openedPrs.length} 个 PR 并清理现场…`,
+          this.now(),
+        ),
+      );
+    });
+    if (!isCurrent()) return false;
+
+    let previewReleased = false;
+    if (settings.releasePreviewOnFinish) {
+      await this.hostChecks.releaseRunPreview(runId).catch(() => {});
+      previewReleased = true;
+    }
+
+    const repoDeliveries: FactoryRepoDelivery[] = [];
+    for (const { repo, pr } of openedPrs) {
+      const repoMeta = meta?.repos?.get(repo.projectId);
+      const synthRun = {
+        ...latestReady,
+        workspaceId: repo.workspaceId,
+        cwd: repo.cwd,
+        branch: repo.branch,
+        baseSha: repo.baseSha,
+        worktreeIsolated: repo.worktreeIsolated,
+        prUrl: pr.prUrl,
+        prNumber: pr.prNumber,
+        prPlatform: pr.platform,
+      };
+      const mergedDelivery = await this.mergePrAndCleanupImpl({
+        run: synthRun,
+        platform: pr.platform,
+        prNumber: pr.prNumber,
+        prUrl: pr.prUrl,
+        projectCwd: repoMeta?.projectCwd ?? null,
+        targetBranch: repo.baseBranch ?? repoMeta?.baseBranch ?? meta?.baseBranch ?? null,
+        mergeMethod: settings.prMergeMethod,
+        deleteRemoteBranch: settings.deleteRemoteBranchOnMerge,
+        cleanupWorktree: settings.cleanupWorktreeOnFinish,
+        releasePreview: false,
+        ownershipToken: repoMeta?.ownershipToken ?? null,
+        paseo,
+        exec: this.exec,
+        now: this.now,
+      });
+      repoDeliveries.push({
+        projectId: repo.projectId,
+        projectName: repo.projectName,
+        alias: repo.alias,
+        branch: repo.branch,
+        targetBranch: mergedDelivery.targetBranch,
+        prUrl: mergedDelivery.prUrl,
+        prPlatform: mergedDelivery.prPlatform,
+        prNumber: mergedDelivery.prNumber,
+        commitSha: mergedDelivery.commitSha,
+        merged: mergedDelivery.merged,
+        remoteBranchDeleted: mergedDelivery.remoteBranchDeleted,
+        worktreeCleaned: mergedDelivery.worktreeCleaned,
+        workspaceArchived: mergedDelivery.workspaceArchived,
+        previewReleased,
+        summary: mergedDelivery.summary,
+      });
+    }
+
+    for (const repo of unchangedRepos) {
+      const repoMeta = meta?.repos?.get(repo.projectId);
+      let cleaned = false;
+      if (settings.cleanupWorktreeOnFinish && repo.worktreeIsolated) {
+        const projectCwd =
+          repoMeta?.projectCwd ?? (await resolveProjectRepoRoot(repo.cwd, this.exec).catch(() => null));
+        if (projectCwd) {
+          const res = await this.discardImpl({
+            workspaceId: repo.workspaceId,
+            cwd: repo.cwd,
+            projectCwd,
+            branch: repo.branch,
+            ownershipToken: repoMeta?.ownershipToken,
+            paseo,
+            exec: this.exec,
+          }).catch(() => ({ cleaned: false }));
+          cleaned = Boolean(res.cleaned);
+        }
+      }
+      repoDeliveries.push({
+        projectId: repo.projectId,
+        projectName: repo.projectName,
+        alias: repo.alias,
+        branch: repo.branch,
+        targetBranch: repo.baseBranch ?? null,
+        prUrl: null,
+        commitSha: repo.baseSha,
+        skipped: true,
+        worktreeCleaned: cleaned,
+        previewReleased,
+        summary: "无代码改动，已跳过 PR 并清理临时工作树",
+      });
+    }
+
+    const activeDeliveries = repoDeliveries.filter((item) => !item.skipped);
+    const primary = activeDeliveries[0] ?? repoDeliveries[0];
+    const delivery = FactoryDeliverySchema.parse({
+      mode: "push-pr",
+      targetBranch: primary?.targetBranch ?? null,
+      prUrl: primary?.prUrl ?? null,
+      prPlatform: primary?.prPlatform ?? null,
+      prNumber: primary?.prNumber ?? null,
+      commitSha: primary?.commitSha ?? null,
+      merged: activeDeliveries.length > 0 && activeDeliveries.every((item) => Boolean(item.merged)),
+      remoteBranchDeleted:
+        activeDeliveries.length > 0 && activeDeliveries.every((item) => Boolean(item.remoteBranchDeleted)),
+      worktreeCleaned: repoDeliveries.every((item) => item.worktreeCleaned),
+      workspaceArchived: repoDeliveries.every((item) => Boolean(item.workspaceArchived)),
+      previewReleased,
+      repos: repoDeliveries,
+      summary: `已按序自动合并 ${activeDeliveries.length} 个关联项目 PR 并清理全部工作树`,
+      at: this.now(),
+    });
+
+    const completed = await this.enqueue(runId, async () => {
+      const latest = this.runs.get(runId);
+      if (!latest || latest.phase !== "review" || latest.status !== "ready") return null;
+      return this.commitRun(completeDelivery(latest, latest.revision, delivery, this.now()));
+    });
+
+    if (completed) {
+      void this.notify({
+        title: "软件工厂｜多仓已全自动合并并清理",
+        body: `「${completed.title}」${delivery.summary}`,
+        key: `factory-autopilot-done:${completed.id}`,
+      });
+      const prLines = activeDeliveries
+        .filter((item) => item.prUrl)
+        .map((item) => `- [${item.alias}] ${item.projectName} PR：${item.prUrl}`);
+      const reportLines = [
+        `[软件工厂全自动多仓交付完成] 「${completed.title}」已完成跨仓开发、验证、按序 PR 合并与现场清理。`,
+        ...prLines,
+        `- 结果：${delivery.summary}`,
+        ...(completed.stagingEnvName
+          ? [`- 下一步：如需按序发布到 Staging（${completed.stagingEnvName}），请告诉我或调用 factory_deploy_staging(runId="${completed.id}")。`]
+          : []),
+      ];
+      void this.notifyLeadAgent(completed, reportLines.join("\n"), paseo);
+    }
+    return false;
+  }
+
   private async driveRun(runId: string, paseo: PaseoApi): Promise<void> {
     while (!this.closed) {
       let current = this.runs.get(runId);
@@ -1852,10 +3035,22 @@ export class FactoryRunner {
         const meta = this.worktreeMeta.get(runId);
         const detectedCommands =
           meta?.detectedCommands ?? (await this.detectCommandsImpl(current.cwd).catch(() => []));
+        let repoDetectedCommands: Map<string, readonly string[]> | undefined;
+        if (isMultiRepoRun(current)) {
+          repoDetectedCommands = new Map<string, readonly string[]>();
+          for (const repo of getRunRepos(current)) {
+            const cachedCmds = meta?.repos?.get(repo.projectId)?.detectedCommands;
+            const cmds =
+              cachedCmds && cachedCmds.length > 0
+                ? cachedCmds
+                : await this.detectCommandsImpl(repo.cwd).catch(() => []);
+            repoDetectedCommands.set(repo.projectId, cmds);
+          }
+        }
         const settings = await this.readSettings();
         const previewEnv = resolveDockerEnvByRole(settings, "preview", current.previewEnvId);
         const stagingEnv = resolveDockerEnvByRole(settings, "staging", current.stagingEnvId);
-        const prompt = buildSlotPrompt(current, slot, detectedCommands, previewEnv, stagingEnv);
+        const prompt = buildSlotPrompt(current, slot, detectedCommands, previewEnv, stagingEnv, repoDetectedCommands);
         const tracker: SubmissionTracker = { slot, expectedTool, received: false };
         this.pendingSubmissions.set(runId, tracker);
 

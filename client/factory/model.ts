@@ -206,6 +206,29 @@ export function isDeletableRun(run: Pick<FactoryRun, "phase" | "status">): boole
   return isTerminalRun(run);
 }
 
+function shortProjectName(name: string, fallback = "项目"): string {
+  const trimmed = name.trim();
+  return trimmed.split("/").at(-1) || trimmed || fallback;
+}
+
+export function runProjectDisplayLabel(
+  run: Pick<FactoryRun, "projectName" | "projectGroupName" | "repos">,
+): string {
+  const repos = run.repos ?? [];
+  if (repos.length > 1) {
+    const groupName = run.projectGroupName?.trim();
+    if (groupName) {
+      return `${groupName} (${repos.length} 仓)`;
+    }
+    const orderedNames = [...repos]
+      .sort((left, right) => left.order - right.order)
+      .map((repo) => shortProjectName(repo.projectName, repo.alias.trim() || "项目"));
+    const head = orderedNames.slice(0, 2).join(" + ");
+    return orderedNames.length > 2 ? `${head} +${orderedNames.length - 2}` : head;
+  }
+  return shortProjectName(run.projectName);
+}
+
 export function runTitle(run: Pick<FactoryRun, "id" | "title" | "requirement" | "projectName">): string {
   const title = run.title.trim();
   if (title.length > 0) return title;
@@ -276,9 +299,14 @@ function runMatchesWords(run: FactoryRun, words: readonly string[]): boolean {
     run.phase === "prepare" || run.phase === "build" || run.phase === "review"
       ? HUMAN_PHASE_LABELS[run.phase]
       : "";
+  const repoFields: string[] = [];
+  for (const repo of run.repos ?? []) {
+    repoFields.push(repo.projectName, repo.alias, repo.branch ?? "");
+  }
   const fields = [
     run.title,
     run.projectName,
+    run.projectGroupName ?? "",
     run.branch ?? "",
     run.requirement,
     run.workspaceName,
@@ -288,6 +316,7 @@ function runMatchesWords(run: FactoryRun, words: readonly string[]): boolean {
     runStatusBadge(run).label,
     FACTORY_PHASE_LABELS[run.phase],
     FACTORY_STATUS_LABELS[run.status],
+    ...repoFields,
   ].map((value) => value.toLowerCase());
   return words.every((word) => fields.some((field) => field.includes(word)));
 }
@@ -669,8 +698,9 @@ function latestCheckRunsByCommand(checkRuns: readonly FactoryCheckRun[]): Factor
   const latestByCommand = new Map<string, { run: FactoryCheckRun; timestamp: number; index: number }>();
   for (let index = 0; index < checkRuns.length; index++) {
     const checkRun = checkRuns[index];
-    const key = checkRun.command.trim();
-    if (!key) continue;
+    const command = checkRun.command.trim();
+    if (!command) continue;
+    const key = `${checkRun.repoId ?? ""}::${command}`;
     const timestamp = parseTimestamp(checkRun.at);
     const previous = latestByCommand.get(key);
     if (

@@ -1,4 +1,12 @@
-import { useRpc, useSettings, type PluginSurfaceProps } from "@getpaseo/plugin/client";
+import type { PluginProjectSnapshot, PluginTheme } from "@getpaseo/plugin";
+import {
+  useProject,
+  useProjects,
+  useRpc,
+  useSettings,
+  type PluginSurfaceProps,
+  type ProjectRef,
+} from "@getpaseo/plugin/client";
 import {
   Icon,
   SettingsCard,
@@ -9,7 +17,7 @@ import {
   TextInput,
   useToast,
 } from "@getpaseo/plugin/client/ui";
-import { useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import {
   DEFAULT_FACTORY_SETTINGS,
@@ -20,30 +28,42 @@ import {
   FACTORY_DOCKER_ROLE_LABELS,
   FACTORY_PR_MERGE_METHODS,
   FACTORY_PR_MERGE_METHOD_LABELS,
+  FACTORY_REPO_ROLES,
+  FACTORY_REPO_ROLE_LABELS,
   FACTORY_SLOTS,
   FACTORY_SLOT_LABELS,
   FACTORY_WORKSPACE_LABEL_MAX_LENGTH,
   FACTORY_WORKSPACE_TITLE_PREFIX,
   FactoryDockerEnvSchema,
+  FactoryProjectGroupSchema,
   FactorySettingsSchema,
   factorySettings,
   normalizeFactoryWorkspaceLabel,
+  normalizeRepoAlias,
   type FactoryDockerEnv,
   type FactoryDockerMode,
   type FactoryDockerProbeResult,
   type FactoryDockerRole,
   type FactoryPrMergeMethod,
   type FactoryProfileInfo,
+  type FactoryProjectGroup,
+  type FactoryProjectGroupMember,
+  type FactoryRepoRole,
   type FactorySettings,
   type FactorySlot,
 } from "../../shared/factory";
-import { Button, Notice, StatusDot, row } from "../ui/primitives";
+import { Button, Notice, SearchField, StatusDot, row } from "../ui/primitives";
 import { SettingsFeedback, SettingsPage } from "../ui/settings-page";
 import { createUiTokens, fieldStyle, font, radius, space, stroke } from "../ui/tokens";
 import { patchFactorySettings, slotBindingSummary } from "./model";
 import { factorySettingsRpc, useFactoryFeed } from "./store";
 
 const AUTO_SLOT_VALUE = "__auto__";
+const UNSET_ENV_VALUE = "__unset__";
+const MAX_PROJECT_GROUP_MEMBERS = 8;
+const SAFE_ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const FORBIDDEN_ENV_KEY_RE =
+  /^(?:PATH|HOME|SHELL|CDPATH|ENV|BASH_ENV|SHELLOPTS|NODE_OPTIONS|LD_.*|DYLD_.*|SSH_.*|GIT_.*)$/;
 
 const SLOT_HINTS: Record<FactorySlot, string> = {
   planner: "负责看代码并整理一份简短方案供你拍板。",
@@ -84,6 +104,82 @@ function makeEnvId(name: string, role: FactoryDockerRole, existing: readonly Fac
     if (!taken.has(candidate)) return candidate;
   }
   return `${base}-${Date.now().toString(36)}`;
+}
+
+function makeGroupId(name: string, existing: readonly FactoryProjectGroup[]): string {
+  const slug = name
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 24);
+  const base = slug || `group-${Date.now().toString(36)}`;
+  const taken = new Set(existing.map((item) => item.id));
+  if (!taken.has(base)) return base;
+  for (let i = 2; i < 100; i += 1) {
+    const candidate = `${base}-${i}`;
+    if (!taken.has(candidate)) return candidate;
+  }
+  return `${base}-${Date.now().toString(36)}`;
+}
+
+function formatDockerEnvOptionLabel(env: FactoryDockerEnv): string {
+  const detail = env.mode === "ssh" && env.sshHost ? env.sshHost : FACTORY_DOCKER_MODE_LABELS[env.mode];
+  return `${env.name} · ${detail}`;
+}
+
+function guessMemberRole(projectName: string): FactoryRepoRole {
+  const lower = projectName.toLowerCase();
+  if (/(?:^|[-_/])(front|frontend|web|ui|client|h5|admin|portal)(?:$|[-_/])/.test(lower)) {
+    return "frontend";
+  }
+  if (/(?:^|[-_/])(back|backend|api|server|core|gateway)(?:$|[-_/])/.test(lower)) {
+    return "backend";
+  }
+  if (/(?:^|[-_/])(shared|common|sdk|lib|libs|types|proto|contracts)(?:$|[-_/])/.test(lower)) {
+    return "shared";
+  }
+  return "service";
+}
+
+function projectMatchesQuery(
+  project: Pick<PluginProjectSnapshot, "displayName" | "rootPath">,
+  query: string,
+): boolean {
+  const words = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  if (words.length === 0) return true;
+  const haystacks = [project.displayName.toLowerCase(), project.rootPath.toLowerCase()];
+  return words.every((word) => haystacks.some((value) => value.includes(word)));
+}
+
+function buildEnvSelectOptions(
+  envs: readonly FactoryDockerEnv[],
+  currentId: string | null,
+  unsetLabel: string,
+): { value: string; label: string }[] {
+  const options = [
+    { value: UNSET_ENV_VALUE, label: unsetLabel },
+    ...envs.map((env) => ({ value: env.id, label: formatDockerEnvOptionLabel(env) })),
+  ];
+  if (currentId && currentId !== UNSET_ENV_VALUE && !envs.some((env) => env.id === currentId)) {
+    options.push({ value: currentId, label: `${currentId}（环境不存在）` });
+  }
+  return options;
+}
+
+function summarizeGroupEnvs(
+  group: FactoryProjectGroup,
+  dockerEnvs: readonly FactoryDockerEnv[],
+): string {
+  const resolveLabel = (envId: string | null, role: FactoryDockerRole, unsetText: string) => {
+    if (!envId) return unsetText;
+    const found = dockerEnvs.find((env) => env.id === envId && env.role === role)
+      ?? dockerEnvs.find((env) => env.id === envId);
+    return found ? found.name : `${envId}（环境不存在）`;
+  };
+  const previewLabel = resolveLabel(group.previewEnvId, "preview", "跟随全局");
+  const stagingLabel = resolveLabel(group.stagingEnvId, "staging", "未指定");
+  return `Preview: ${previewLabel} · Staging: ${stagingLabel}`;
 }
 
 function createSettingsQueue(
@@ -605,7 +701,1215 @@ function DockerRoleGroup({
   );
 }
 
-export function FactorySettingsScreen({ theme, layout }: PluginSurfaceProps) {
+function ProjectGroupMemberBadgeView({
+  theme,
+  member,
+  projectName,
+}: {
+  theme: PluginTheme;
+  member: FactoryProjectGroupMember;
+  projectName: string | null;
+}) {
+  const t = createUiTokens(theme);
+  const missing = !projectName;
+  const displayName = projectName ?? member.projectId;
+  const label = `${FACTORY_REPO_ROLE_LABELS[member.role]} · ${displayName} (${member.alias})`;
+  return (
+    <View
+      style={{
+        flexDirection: "row",
+        alignItems: "center",
+        gap: 4,
+        maxWidth: "100%",
+        paddingHorizontal: 8,
+        paddingVertical: 4,
+        borderRadius: radius.small,
+        borderWidth: stroke.thin,
+        borderColor: missing ? t.warning : t.border,
+        backgroundColor: missing ? t.tint(t.warning) : t.surface0,
+      }}
+    >
+      {missing ? <Icon name="AlertTriangle" size={11} color={t.warning} /> : null}
+      <Text
+        numberOfLines={1}
+        style={{
+          color: missing ? t.warning : t.foreground,
+          fontSize: 11,
+          fontWeight: "500",
+          flexShrink: 1,
+        }}
+      >
+        {label}
+      </Text>
+    </View>
+  );
+}
+
+function ProjectGroupMemberBadgeWithRef({
+  theme,
+  member,
+  projectRef,
+}: {
+  theme: PluginTheme;
+  member: FactoryProjectGroupMember;
+  projectRef: ProjectRef;
+}) {
+  const project = useProject(projectRef);
+  return (
+    <ProjectGroupMemberBadgeView
+      theme={theme}
+      member={member}
+      projectName={project?.displayName ?? null}
+    />
+  );
+}
+
+function ProjectGroupMemberBadge({
+  theme,
+  member,
+  projectRef,
+}: {
+  theme: PluginTheme;
+  member: FactoryProjectGroupMember;
+  projectRef: ProjectRef | null;
+}) {
+  if (!projectRef) {
+    return <ProjectGroupMemberBadgeView theme={theme} member={member} projectName={null} />;
+  }
+  return <ProjectGroupMemberBadgeWithRef theme={theme} member={member} projectRef={projectRef} />;
+}
+
+function MemberProjectHeaderView({
+  theme,
+  index,
+  projectId,
+  project,
+}: {
+  theme: PluginTheme;
+  index: number;
+  projectId: string;
+  project: PluginProjectSnapshot | null;
+}) {
+  const t = createUiTokens(theme);
+  const missing = !project;
+  const isGit = project?.kind === "git";
+  return (
+    <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs, flex: 1, minWidth: 0 }}>
+      <View
+        style={{
+          paddingHorizontal: 6,
+          paddingVertical: 2,
+          borderRadius: radius.small,
+          backgroundColor: t.surface2,
+        }}
+      >
+        <Text style={{ color: t.foreground, fontSize: 11, fontWeight: "700" }}>#{index + 1}</Text>
+      </View>
+      <Icon
+        name={missing ? "AlertTriangle" : isGit ? "GitBranch" : "Folder"}
+        size={13}
+        color={missing ? t.warning : t.muted}
+      />
+      <View style={{ flex: 1, minWidth: 0 }}>
+        <Text
+          numberOfLines={1}
+          style={{
+            color: missing ? t.warning : t.foreground,
+            fontSize: 13,
+            fontWeight: "600",
+          }}
+        >
+          {project ? project.displayName : projectId}
+        </Text>
+        <Text numberOfLines={1} style={{ color: missing ? t.warning : t.muted, fontSize: 11 }}>
+          {project ? project.rootPath : "当前主机未找到该项目（保留已保存 ID）"}
+        </Text>
+      </View>
+    </View>
+  );
+}
+
+function MemberProjectHeaderWithRef({
+  theme,
+  index,
+  projectId,
+  projectRef,
+}: {
+  theme: PluginTheme;
+  index: number;
+  projectId: string;
+  projectRef: ProjectRef;
+}) {
+  const project = useProject(projectRef);
+  return <MemberProjectHeaderView theme={theme} index={index} projectId={projectId} project={project} />;
+}
+
+function MemberProjectHeader({
+  theme,
+  index,
+  projectId,
+  projectRef,
+}: {
+  theme: PluginTheme;
+  index: number;
+  projectId: string;
+  projectRef: ProjectRef | null;
+}) {
+  if (!projectRef) {
+    return <MemberProjectHeaderView theme={theme} index={index} projectId={projectId} project={null} />;
+  }
+  return (
+    <MemberProjectHeaderWithRef
+      theme={theme}
+      index={index}
+      projectId={projectId}
+      projectRef={projectRef}
+    />
+  );
+}
+
+function GroupProjectPickerRow({
+  theme,
+  projectRef,
+  added,
+  disabled,
+  onAdd,
+}: {
+  theme: PluginTheme;
+  projectRef: ProjectRef;
+  added: boolean;
+  disabled: boolean;
+  onAdd(projectId: string, displayName: string): void;
+}) {
+  const project = useProject(projectRef);
+  const t = createUiTokens(theme);
+  if (!project) return null;
+  const isGit = project.kind === "git";
+  const rowDisabled = disabled || added;
+
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityState={{ selected: added, disabled: rowDisabled }}
+      disabled={rowDisabled}
+      onPress={() => onAdd(projectRef.id, project.displayName)}
+      style={({ pressed }) => ({
+        flexDirection: "row",
+        alignItems: "center",
+        justifyContent: "space-between",
+        gap: space.sm,
+        paddingHorizontal: 10,
+        paddingVertical: 8,
+        borderRadius: radius.small,
+        borderWidth: stroke.thin,
+        borderColor: added ? t.foreground : t.border,
+        backgroundColor: added ? t.surface2 : pressed ? t.surface2 : t.surface1,
+        opacity: disabled ? 0.45 : added ? 0.72 : 1,
+      })}
+    >
+      <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm, flex: 1, minWidth: 0 }}>
+        <Icon name={isGit ? "GitBranch" : "Folder"} size={13} color={added ? t.foreground : t.muted} />
+        <View style={{ flex: 1, minWidth: 0, gap: 1 }}>
+          <Text
+            numberOfLines={1}
+            style={{ color: t.foreground, fontSize: font.small, fontWeight: added ? "600" : "500" }}
+          >
+            {project.displayName}
+          </Text>
+          <Text numberOfLines={1} style={{ color: t.muted, fontSize: 11 }}>
+            {project.rootPath}
+          </Text>
+        </View>
+      </View>
+      <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+        {added ? (
+          <>
+            <Icon name="Check" size={13} color={t.foreground} />
+            <Text style={{ color: t.foreground, fontSize: 11, fontWeight: "600" }}>已加入</Text>
+          </>
+        ) : (
+          <>
+            <Icon name="Plus" size={13} color={t.muted} />
+            <Text style={{ color: t.muted, fontSize: 11 }}>{isGit ? "Git" : "目录"}</Text>
+          </>
+        )}
+      </View>
+    </Pressable>
+  );
+}
+
+type EnvTemplateRowDraft = {
+  id: string;
+  key: string;
+  value: string;
+};
+
+type ProjectGroupMemberDraft = {
+  projectId: string;
+  alias: string;
+  role: FactoryRepoRole;
+  baseBranch: string;
+  envTemplates: EnvTemplateRowDraft[];
+};
+
+function ProjectGroupEditor({
+  theme,
+  hostId,
+  initial,
+  existingGroups,
+  dockerEnvs,
+  projectRefs,
+  readOnly,
+  onSave,
+  onCancel,
+}: {
+  theme: PluginSurfaceProps["theme"];
+  hostId: string | null;
+  initial: FactoryProjectGroup | null;
+  existingGroups: readonly FactoryProjectGroup[];
+  dockerEnvs: readonly FactoryDockerEnv[];
+  projectRefs: readonly ProjectRef[];
+  readOnly: boolean;
+  onSave(group: FactoryProjectGroup): void;
+  onCancel(): void;
+}) {
+  const t = createUiTokens(theme);
+  const nextRowIdRef = useRef(0);
+  const allocRowId = () => {
+    nextRowIdRef.current += 1;
+    return `env-${nextRowIdRef.current}`;
+  };
+
+  const [name, setName] = useState(initial?.name ?? "");
+  const [description, setDescription] = useState(initial?.description ?? "");
+  const [notes, setNotes] = useState(initial?.notes ?? "");
+  const [previewEnvId, setPreviewEnvId] = useState(initial?.previewEnvId ?? UNSET_ENV_VALUE);
+  const [stagingEnvId, setStagingEnvId] = useState(initial?.stagingEnvId ?? UNSET_ENV_VALUE);
+  const [members, setMembers] = useState<ProjectGroupMemberDraft[]>(() =>
+    [...(initial?.members ?? [])]
+      .sort((left, right) => left.order - right.order)
+      .map((member) => ({
+        projectId: member.projectId,
+        alias: member.alias,
+        role: member.role,
+        baseBranch: member.baseBranch ?? "",
+        envTemplates: Object.entries(member.envTemplates ?? {}).map(([key, value]) => ({
+          id: allocRowId(),
+          key,
+          value,
+        })),
+      })),
+  );
+  const [pickerOpen, setPickerOpen] = useState(!initial || initial.members.length === 0);
+  const [projectSearch, setProjectSearch] = useState("");
+  const [formError, setFormError] = useState<string | null>(null);
+
+  const filteredProjectsQuery = useMemo(
+    () => ({
+      ...(hostId ? { hosts: [hostId] } : {}),
+      where: (project: PluginProjectSnapshot) => projectMatchesQuery(project, projectSearch),
+      orderBy: (left: PluginProjectSnapshot, right: PluginProjectSnapshot) =>
+        left.displayName.localeCompare(right.displayName),
+    }),
+    [hostId, projectSearch],
+  );
+  const filteredProjectRefs = useProjects(filteredProjectsQuery);
+
+  const previewEnvs = dockerEnvs.filter((env) => env.role === "preview");
+  const stagingEnvs = dockerEnvs.filter((env) => env.role === "staging");
+  const previewOptions = buildEnvSelectOptions(
+    previewEnvs,
+    previewEnvId === UNSET_ENV_VALUE ? null : previewEnvId,
+    "跟随全局 / 不指定",
+  );
+  const stagingOptions = buildEnvSelectOptions(
+    stagingEnvs,
+    stagingEnvId === UNSET_ENV_VALUE ? null : stagingEnvId,
+    "不指定 Staging 环境",
+  );
+
+  const addedProjectIds = useMemo(() => new Set(members.map((item) => item.projectId)), [members]);
+  const projectRefById = useMemo(
+    () => new Map(projectRefs.map((ref) => [ref.id, ref] as const)),
+    [projectRefs],
+  );
+
+  function updateMember(index: number, updater: (member: ProjectGroupMemberDraft) => ProjectGroupMemberDraft) {
+    setMembers((prev) => prev.map((item, idx) => (idx === index ? updater(item) : item)));
+  }
+
+  function handleAddMember(projectId: string, displayName: string) {
+    if (readOnly || addedProjectIds.has(projectId)) return;
+    if (members.length >= MAX_PROJECT_GROUP_MEMBERS) {
+      setFormError(`每个项目组合最多包含 ${MAX_PROJECT_GROUP_MEMBERS} 个项目`);
+      return;
+    }
+    const alias = normalizeRepoAlias(
+      displayName,
+      members.map((item) => item.alias),
+    );
+    const role = guessMemberRole(displayName);
+    setMembers((prev) => [
+      ...prev,
+      {
+        projectId,
+        alias,
+        role,
+        baseBranch: "",
+        envTemplates: [],
+      },
+    ]);
+    setFormError(null);
+  }
+
+  function moveMember(index: number, delta: -1 | 1) {
+    const target = index + delta;
+    if (readOnly || target < 0 || target >= members.length) return;
+    setMembers((prev) => {
+      const next = [...prev];
+      const [moved] = next.splice(index, 1);
+      if (!moved) return prev;
+      next.splice(target, 0, moved);
+      return next;
+    });
+  }
+
+  function removeMember(index: number) {
+    if (readOnly) return;
+    setMembers((prev) => prev.filter((_, idx) => idx !== index));
+  }
+
+  function addEnvRow(memberIndex: number) {
+    if (readOnly) return;
+    const rowId = allocRowId();
+    updateMember(memberIndex, (member) => ({
+      ...member,
+      envTemplates: [...member.envTemplates, { id: rowId, key: "", value: "" }],
+    }));
+  }
+
+  function updateEnvRow(memberIndex: number, rowId: string, patch: Partial<Pick<EnvTemplateRowDraft, "key" | "value">>) {
+    updateMember(memberIndex, (member) => ({
+      ...member,
+      envTemplates: member.envTemplates.map((item) =>
+        item.id === rowId ? { ...item, ...patch } : item,
+      ),
+    }));
+  }
+
+  function removeEnvRow(memberIndex: number, rowId: string) {
+    if (readOnly) return;
+    updateMember(memberIndex, (member) => ({
+      ...member,
+      envTemplates: member.envTemplates.filter((item) => item.id !== rowId),
+    }));
+  }
+
+  function resolveQuickInsertKey(member: ProjectGroupMemberDraft, upstreamAlias: string): string {
+    const hasApiBaseUrl = member.envTemplates.some((item) => item.key.trim() === "VITE_API_BASE_URL");
+    if (!hasApiBaseUrl) return "VITE_API_BASE_URL";
+    const slug = upstreamAlias.replace(/[^a-zA-Z0-9]+/g, "_").replace(/^_+|_+$/g, "").toUpperCase();
+    return slug ? `VITE_${slug}_URL` : "VITE_UPSTREAM_URL";
+  }
+
+  function insertUpstreamPreviewTemplate(memberIndex: number, upstreamAlias: string) {
+    if (readOnly) return;
+    const cleanAlias = upstreamAlias.trim();
+    if (!cleanAlias) return;
+    const templateValue = `{{${cleanAlias}.previewUrl}}`;
+    const rowId = allocRowId();
+    updateMember(memberIndex, (member) => {
+      if (member.envTemplates.some((item) => item.value.trim() === templateValue)) {
+        return member;
+      }
+      const suggestedKey = resolveQuickInsertKey(member, cleanAlias);
+      const emptyIdx = member.envTemplates.findIndex(
+        (item) => !item.key.trim() && !item.value.trim(),
+      );
+      if (emptyIdx >= 0) {
+        return {
+          ...member,
+          envTemplates: member.envTemplates.map((item, idx) =>
+            idx === emptyIdx ? { ...item, key: suggestedKey, value: templateValue } : item,
+          ),
+        };
+      }
+      return {
+        ...member,
+        envTemplates: [
+          ...member.envTemplates,
+          { id: rowId, key: suggestedKey, value: templateValue },
+        ],
+      };
+    });
+  }
+
+  function buildDraft(): FactoryProjectGroup | null {
+    const cleanName = name.trim();
+    if (!cleanName) {
+      setFormError("请填写项目组合名称");
+      return null;
+    }
+    if (members.length === 0) {
+      setFormError("请至少添加一个成员项目");
+      return null;
+    }
+    if (members.length > MAX_PROJECT_GROUP_MEMBERS) {
+      setFormError(`每个项目组合最多支持 ${MAX_PROJECT_GROUP_MEMBERS} 个项目`);
+      return null;
+    }
+
+    const seenAliases = new Set<string>();
+    const normalizedMembers: FactoryProjectGroupMember[] = [];
+
+    for (let idx = 0; idx < members.length; idx += 1) {
+      const member = members[idx]!;
+      const cleanAlias = member.alias.trim();
+      if (!cleanAlias) {
+        setFormError(`第 ${idx + 1} 个成员项目的别名不能为空`);
+        return null;
+      }
+      const aliasKey = cleanAlias.toLowerCase();
+      if (seenAliases.has(aliasKey)) {
+        setFormError(`项目别名「${cleanAlias}」重复，请为每个成员设置唯一别名`);
+        return null;
+      }
+      seenAliases.add(aliasKey);
+
+      const envTemplates: Record<string, string> = {};
+      for (const rowItem of member.envTemplates) {
+        const key = rowItem.key.trim();
+        const value = rowItem.value.trim();
+        if (!key && !value) continue;
+        if (!key) {
+          setFormError(`成员「${cleanAlias}」存在未填写变量名的环境变量`);
+          return null;
+        }
+        if (!SAFE_ENV_KEY_RE.test(key)) {
+          setFormError(`环境变量名「${key}」格式无效，需以字母或下划线开头，仅支持字母、数字与下划线`);
+          return null;
+        }
+        if (FORBIDDEN_ENV_KEY_RE.test(key)) {
+          setFormError(`环境变量名「${key}」为系统保留变量，不允许覆盖`);
+          return null;
+        }
+        if (Object.prototype.hasOwnProperty.call(envTemplates, key)) {
+          setFormError(`成员「${cleanAlias}」中环境变量「${key}」重复`);
+          return null;
+        }
+        envTemplates[key] = value;
+      }
+
+      normalizedMembers.push({
+        projectId: member.projectId,
+        alias: cleanAlias,
+        role: member.role,
+        order: idx,
+        ...(member.baseBranch.trim() ? { baseBranch: member.baseBranch.trim() } : {}),
+        envTemplates,
+      });
+    }
+
+    try {
+      const parsed = FactoryProjectGroupSchema.parse({
+        id: initial?.id ?? makeGroupId(cleanName, existingGroups),
+        name: cleanName,
+        description: description.trim(),
+        members: normalizedMembers,
+        previewEnvId: previewEnvId === UNSET_ENV_VALUE ? null : previewEnvId,
+        stagingEnvId: stagingEnvId === UNSET_ENV_VALUE ? null : stagingEnvId,
+        notes: notes.trim(),
+      });
+      setFormError(null);
+      return parsed;
+    } catch (error) {
+      setFormError(error instanceof Error ? error.message : "项目组合校验失败");
+      return null;
+    }
+  }
+
+  function handleSave() {
+    const draft = buildDraft();
+    if (!draft) return;
+    onSave(draft);
+  }
+
+  return (
+    <View
+      style={{
+        backgroundColor: t.surface0,
+        borderWidth: stroke.thin,
+        borderColor: t.border,
+        borderRadius: 10,
+        padding: 14,
+        gap: space.md,
+      }}
+    >
+      <Text style={{ color: t.foreground, fontSize: 13, fontWeight: "700" }}>
+        {initial ? `编辑项目组合 · ${initial.name}` : "新增项目组合"}
+      </Text>
+
+      <View style={{ gap: space.xs }}>
+        <Text style={{ color: t.muted, fontSize: font.small, fontWeight: "600" }}>组合名称</Text>
+        <TextInput
+          accessibilityLabel="项目组合名称"
+          value={name}
+          onChangeText={(value) => {
+            setName(value);
+            if (formError) setFormError(null);
+          }}
+          maxLength={60}
+          placeholder="例如：送检系统"
+          placeholderTextColor={t.muted}
+          editable={!readOnly}
+          style={fieldStyle(theme)}
+        />
+      </View>
+
+      <View style={{ gap: space.xs }}>
+        <Text style={{ color: t.muted, fontSize: font.small, fontWeight: "600" }}>组合简介（可选）</Text>
+        <TextInput
+          accessibilityLabel="项目组合简介"
+          value={description}
+          onChangeText={setDescription}
+          maxLength={240}
+          placeholder="例如：送检后端 API 与管理端前端联动开发"
+          placeholderTextColor={t.muted}
+          editable={!readOnly}
+          style={fieldStyle(theme)}
+        />
+      </View>
+
+      <View style={{ gap: space.sm }}>
+        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: space.sm }}>
+          <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+            <Text style={{ color: t.muted, fontSize: font.small, fontWeight: "600" }}>
+              成员项目（{members.length}/{MAX_PROJECT_GROUP_MEMBERS}）
+            </Text>
+            <Text style={{ color: t.muted, fontSize: 11, lineHeight: 16 }}>
+              按启动与部署顺序排列：上游后端放前面，下游前端可引用上游 Preview 地址。
+            </Text>
+          </View>
+          <Button
+            theme={theme}
+            size="sm"
+            variant="secondary"
+            icon={pickerOpen ? "ChevronUp" : "Plus"}
+            label={pickerOpen ? "收起项目列表" : "添加项目"}
+            disabled={readOnly}
+            onPress={() => setPickerOpen((prev) => !prev)}
+          />
+        </View>
+
+        {pickerOpen ? (
+          <View
+            style={{
+              backgroundColor: t.surface1,
+              borderWidth: stroke.thin,
+              borderColor: t.border,
+              borderRadius: radius.medium,
+              padding: 10,
+              gap: space.sm,
+            }}
+          >
+            {projectRefs.length > 4 ? (
+              <SearchField
+                theme={theme}
+                value={projectSearch}
+                onChangeText={setProjectSearch}
+                placeholder="搜索项目名称或路径…"
+                editable={!readOnly}
+              />
+            ) : null}
+
+            {projectRefs.length === 0 ? (
+              <Text style={{ color: t.muted, fontSize: font.small }}>
+                当前主机暂无可用项目，请先在侧边栏添加项目目录。
+              </Text>
+            ) : filteredProjectRefs.length === 0 ? (
+              <View style={row}>
+                <Text style={{ color: t.muted, fontSize: font.small }}>
+                  没有匹配「{projectSearch.trim()}」的项目。
+                </Text>
+                <Button
+                  theme={theme}
+                  size="sm"
+                  variant="ghost"
+                  label="清空搜索"
+                  onPress={() => setProjectSearch("")}
+                />
+              </View>
+            ) : (
+              <View style={{ gap: space.xs }}>
+                {filteredProjectRefs.map((ref) => (
+                  <GroupProjectPickerRow
+                    key={ref.key}
+                    theme={theme}
+                    projectRef={ref}
+                    added={addedProjectIds.has(ref.id)}
+                    disabled={readOnly || members.length >= MAX_PROJECT_GROUP_MEMBERS}
+                    onAdd={handleAddMember}
+                  />
+                ))}
+              </View>
+            )}
+          </View>
+        ) : null}
+
+        {members.length === 0 ? (
+          <View
+            style={{
+              borderWidth: stroke.thin,
+              borderColor: t.border,
+              borderRadius: radius.medium,
+              paddingHorizontal: 12,
+              paddingVertical: 10,
+              backgroundColor: t.surface1,
+            }}
+          >
+            <Text style={{ color: t.muted, fontSize: font.small }}>
+              尚未添加成员项目，请从上方列表中选择要加入组合的项目。
+            </Text>
+          </View>
+        ) : (
+          <View style={{ gap: space.sm }}>
+            {members.map((member, index) => {
+              const upstreamAliases = members
+                .slice(0, index)
+                .map((item) => item.alias.trim())
+                .filter(Boolean);
+              return (
+                <View
+                  key={member.projectId}
+                  style={{
+                    backgroundColor: t.surface1,
+                    borderWidth: stroke.thin,
+                    borderColor: t.border,
+                    borderRadius: radius.medium,
+                    padding: 12,
+                    gap: space.sm,
+                  }}
+                >
+                  <View
+                    style={{
+                      flexDirection: "row",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: space.xs,
+                    }}
+                  >
+                    <MemberProjectHeader
+                      theme={theme}
+                      index={index}
+                      projectId={member.projectId}
+                      projectRef={projectRefById.get(member.projectId) ?? null}
+                    />
+                    <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+                      <Pressable
+                        accessibilityRole="button"
+                        accessibilityLabel={`上移成员 ${index + 1}`}
+                        disabled={readOnly || index === 0}
+                        onPress={() => moveMember(index, -1)}
+                        style={({ pressed }) => ({
+                          width: 28,
+                          height: 28,
+                          alignItems: "center",
+                          justifyContent: "center",
+                          borderRadius: radius.small,
+                          borderWidth: stroke.thin,
+                          borderColor: t.border,
+                          backgroundColor: t.surface0,
+                          opacity: readOnly || index === 0 ? 0.35 : pressed ? 0.72 : 1,
+                        })}
+                      >
+                        <Icon name="ChevronUp" size={14} color={t.foreground} />
+                      </Pressable>
+                      <Pressable
+                        accessibilityRole="button"
+                        accessibilityLabel={`下移成员 ${index + 1}`}
+                        disabled={readOnly || index === members.length - 1}
+                        onPress={() => moveMember(index, 1)}
+                        style={({ pressed }) => ({
+                          width: 28,
+                          height: 28,
+                          alignItems: "center",
+                          justifyContent: "center",
+                          borderRadius: radius.small,
+                          borderWidth: stroke.thin,
+                          borderColor: t.border,
+                          backgroundColor: t.surface0,
+                          opacity: readOnly || index === members.length - 1 ? 0.35 : pressed ? 0.72 : 1,
+                        })}
+                      >
+                        <Icon name="ChevronDown" size={14} color={t.foreground} />
+                      </Pressable>
+                      <Pressable
+                        accessibilityRole="button"
+                        accessibilityLabel={`移除成员 ${index + 1}`}
+                        disabled={readOnly}
+                        onPress={() => removeMember(index)}
+                        style={({ pressed }) => ({
+                          width: 28,
+                          height: 28,
+                          alignItems: "center",
+                          justifyContent: "center",
+                          borderRadius: radius.small,
+                          borderWidth: stroke.thin,
+                          borderColor: t.border,
+                          backgroundColor: t.surface0,
+                          opacity: readOnly ? 0.35 : pressed ? 0.72 : 1,
+                        })}
+                      >
+                        <Icon name="Trash2" size={13} color={t.danger} />
+                      </Pressable>
+                    </View>
+                  </View>
+
+                  <View style={{ gap: space.xs }}>
+                    <Text style={{ color: t.muted, fontSize: 11, fontWeight: "600" }}>角色</Text>
+                    <View style={row}>
+                      {FACTORY_REPO_ROLES.map((roleItem) => {
+                        const selected = member.role === roleItem;
+                        return (
+                          <Pressable
+                            key={roleItem}
+                            accessibilityRole="button"
+                            accessibilityState={{ selected }}
+                            disabled={readOnly}
+                            onPress={() =>
+                              updateMember(index, (current) => ({ ...current, role: roleItem }))
+                            }
+                            style={({ pressed }) => ({
+                              paddingHorizontal: 10,
+                              paddingVertical: 5,
+                              borderRadius: radius.small,
+                              borderWidth: stroke.thin,
+                              borderColor: selected ? t.foreground : t.border,
+                              backgroundColor: selected ? t.foreground : t.surface0,
+                              opacity: readOnly ? 0.45 : pressed ? 0.8 : 1,
+                            })}
+                          >
+                            <Text
+                              style={{
+                                color: selected ? t.surface0 : t.foreground,
+                                fontSize: font.small,
+                                fontWeight: selected ? "600" : "400",
+                              }}
+                            >
+                              {FACTORY_REPO_ROLE_LABELS[roleItem]}
+                            </Text>
+                          </Pressable>
+                        );
+                      })}
+                    </View>
+                  </View>
+
+                  <View style={{ flexDirection: "row", flexWrap: "wrap", gap: space.sm }}>
+                    <View style={{ flex: 1, minWidth: 140, gap: space.xs }}>
+                      <Text style={{ color: t.muted, fontSize: 11, fontWeight: "600" }}>
+                        别名（用于环境变量引用）
+                      </Text>
+                      <TextInput
+                        accessibilityLabel={`成员 ${index + 1} 别名`}
+                        value={member.alias}
+                        onChangeText={(value) => {
+                          updateMember(index, (current) => ({ ...current, alias: value }));
+                          if (formError) setFormError(null);
+                        }}
+                        maxLength={32}
+                        autoCapitalize="none"
+                        autoCorrect={false}
+                        placeholder="例如：backend"
+                        placeholderTextColor={t.muted}
+                        editable={!readOnly}
+                        style={fieldStyle(theme)}
+                      />
+                    </View>
+                    <View style={{ flex: 1, minWidth: 140, gap: space.xs }}>
+                      <Text style={{ color: t.muted, fontSize: 11, fontWeight: "600" }}>
+                        基线分支（可选）
+                      </Text>
+                      <TextInput
+                        accessibilityLabel={`成员 ${index + 1} 基线分支`}
+                        value={member.baseBranch}
+                        onChangeText={(value) =>
+                          updateMember(index, (current) => ({ ...current, baseBranch: value }))
+                        }
+                        maxLength={120}
+                        autoCapitalize="none"
+                        autoCorrect={false}
+                        placeholder="留空使用默认分支"
+                        placeholderTextColor={t.muted}
+                        editable={!readOnly}
+                        style={fieldStyle(theme)}
+                      />
+                    </View>
+                  </View>
+
+                  <View style={{ gap: space.xs }}>
+                    <View
+                      style={{
+                        flexDirection: "row",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: space.sm,
+                      }}
+                    >
+                      <Text style={{ color: t.muted, fontSize: 11, fontWeight: "600" }}>
+                        环境变量模板（Preview 注入）
+                      </Text>
+                      <Button
+                        theme={theme}
+                        size="sm"
+                        variant="ghost"
+                        icon="Plus"
+                        label="添加变量"
+                        disabled={readOnly}
+                        onPress={() => addEnvRow(index)}
+                      />
+                    </View>
+
+                    {upstreamAliases.length > 0 ? (
+                      <View style={{ gap: 4 }}>
+                        <View style={row}>
+                          {upstreamAliases.map((upstreamAlias) => {
+                            const templateValue = `{{${upstreamAlias}.previewUrl}}`;
+                            const existingRow = member.envTemplates.find(
+                              (item) => item.value.trim() === templateValue,
+                            );
+                            const chipKey = existingRow?.key.trim() || resolveQuickInsertKey(member, upstreamAlias);
+                            const inserted = Boolean(existingRow);
+                            return (
+                              <Pressable
+                                key={upstreamAlias}
+                                accessibilityRole="button"
+                                accessibilityState={{ selected: inserted, disabled: readOnly || inserted }}
+                                disabled={readOnly || inserted}
+                                onPress={() => insertUpstreamPreviewTemplate(index, upstreamAlias)}
+                                style={({ pressed }) => ({
+                                  flexDirection: "row",
+                                  alignItems: "center",
+                                  gap: 4,
+                                  paddingHorizontal: 8,
+                                  paddingVertical: 4,
+                                  borderRadius: radius.small,
+                                  borderWidth: stroke.thin,
+                                  borderColor: inserted ? t.success : t.border,
+                                  backgroundColor: inserted ? t.tint(t.success) : t.surface0,
+                                  opacity: readOnly ? 0.45 : inserted ? 0.85 : pressed ? 0.72 : 1,
+                                })}
+                              >
+                                <Icon
+                                  name={inserted ? "Check" : "Plus"}
+                                  size={11}
+                                  color={inserted ? t.success : t.accent}
+                                />
+                                <Text
+                                  style={{
+                                    color: inserted ? t.success : t.accent,
+                                    fontSize: 11,
+                                    fontWeight: "500",
+                                  }}
+                                >
+                                  {`${chipKey}=${templateValue}`}
+                                </Text>
+                              </Pressable>
+                            );
+                          })}
+                        </View>
+                        <Text style={{ color: t.muted, fontSize: 11, lineHeight: 15 }}>
+                          支持 {"{{别名.previewUrl}}"}、{"{{别名.host}}"}、{"{{别名.serviceHost}}"}；上游启动后也会自动注入 PASEO_PEER_&lt;别名&gt;_URL。
+                        </Text>
+                      </View>
+                    ) : null}
+
+                    {member.envTemplates.map((envRow, rowIdx) => (
+                      <View
+                        key={envRow.id}
+                        style={{
+                          flexDirection: "row",
+                          alignItems: "center",
+                          gap: space.xs,
+                          flexWrap: "wrap",
+                        }}
+                      >
+                        <TextInput
+                          accessibilityLabel={`成员 ${index + 1} 环境变量名 ${rowIdx + 1}`}
+                          value={envRow.key}
+                          onChangeText={(value) => {
+                            updateEnvRow(index, envRow.id, { key: value });
+                            if (formError) setFormError(null);
+                          }}
+                          autoCapitalize="none"
+                          autoCorrect={false}
+                          placeholder="VITE_API_BASE_URL"
+                          placeholderTextColor={t.muted}
+                          editable={!readOnly}
+                          style={[fieldStyle(theme), { flex: 1, minWidth: 130 }]}
+                        />
+                        <Text style={{ color: t.muted, fontSize: font.small, fontWeight: "600" }}>=</Text>
+                        <TextInput
+                          accessibilityLabel={`成员 ${index + 1} 环境变量值 ${rowIdx + 1}`}
+                          value={envRow.value}
+                          onChangeText={(value) => {
+                            updateEnvRow(index, envRow.id, { value });
+                            if (formError) setFormError(null);
+                          }}
+                          autoCapitalize="none"
+                          autoCorrect={false}
+                          placeholder={
+                            upstreamAliases[0]
+                              ? `{{${upstreamAliases[0]}.previewUrl}}`
+                              : "https://api.example.com"
+                          }
+                          placeholderTextColor={t.muted}
+                          editable={!readOnly}
+                          style={[fieldStyle(theme), { flex: 1.4, minWidth: 150 }]}
+                        />
+                        <Pressable
+                          accessibilityRole="button"
+                          accessibilityLabel={`删除成员 ${index + 1} 环境变量 ${rowIdx + 1}`}
+                          disabled={readOnly}
+                          onPress={() => removeEnvRow(index, envRow.id)}
+                          style={({ pressed }) => ({
+                            width: 32,
+                            height: 32,
+                            alignItems: "center",
+                            justifyContent: "center",
+                            borderRadius: radius.small,
+                            backgroundColor: t.surface0,
+                            borderWidth: stroke.thin,
+                            borderColor: t.border,
+                            opacity: readOnly ? 0.35 : pressed ? 0.72 : 1,
+                          })}
+                        >
+                          <Icon name="X" size={13} color={t.muted} />
+                        </Pressable>
+                      </View>
+                    ))}
+                  </View>
+                </View>
+              );
+            })}
+          </View>
+        )}
+      </View>
+
+      <SettingsSelect
+        label="默认 Preview 环境（可选）"
+        hint={previewEnvs.length === 0 ? "可先在上方「Docker 环境」中配置 Preview 环境。" : undefined}
+        value={previewEnvId}
+        options={previewOptions}
+        disabled={readOnly}
+        onValueChange={setPreviewEnvId}
+      />
+
+      <SettingsSelect
+        label="默认 Staging 环境（可选）"
+        hint={stagingEnvs.length === 0 ? "可先在上方「Docker 环境」中配置 Staging 环境。" : undefined}
+        value={stagingEnvId}
+        options={stagingOptions}
+        disabled={readOnly}
+        onValueChange={setStagingEnvId}
+      />
+
+      <View style={{ gap: space.xs }}>
+        <Text style={{ color: t.muted, fontSize: font.small, fontWeight: "600" }}>
+          流水线说明（可选，自动传给规划与编码）
+        </Text>
+        <TextInput
+          accessibilityLabel="项目组合补充说明"
+          value={notes}
+          onChangeText={setNotes}
+          maxLength={400}
+          placeholder="例如：后端先改 OpenAPI 契约并启动 Preview，前端同步联调"
+          placeholderTextColor={t.muted}
+          editable={!readOnly}
+          style={fieldStyle(theme)}
+        />
+      </View>
+
+      {formError ? <Notice theme={theme} tone="danger" message={formError} /> : null}
+
+      <View style={{ ...row, justifyContent: "space-between" }}>
+        <Pressable
+          accessibilityRole="button"
+          disabled={readOnly}
+          onPress={handleSave}
+          style={({ pressed }) => ({
+            paddingHorizontal: 14,
+            paddingVertical: 7,
+            borderRadius: radius.medium,
+            backgroundColor: readOnly ? t.surface2 : t.foreground,
+            opacity: readOnly ? 0.45 : pressed ? 0.82 : 1,
+          })}
+        >
+          <Text style={{ color: readOnly ? t.muted : t.surface0, fontSize: font.small, fontWeight: "600" }}>
+            保存组合
+          </Text>
+        </Pressable>
+        <Button theme={theme} size="sm" variant="ghost" label="取消" onPress={onCancel} />
+      </View>
+    </View>
+  );
+}
+
+function ProjectGroupsCard({
+  theme,
+  groups,
+  dockerEnvs,
+  projectRefs,
+  readOnly,
+  onAdd,
+  onEdit,
+  onDelete,
+}: {
+  theme: PluginSurfaceProps["theme"];
+  groups: readonly FactoryProjectGroup[];
+  dockerEnvs: readonly FactoryDockerEnv[];
+  projectRefs: readonly ProjectRef[];
+  readOnly: boolean;
+  onAdd(): void;
+  onEdit(group: FactoryProjectGroup): void;
+  onDelete(groupId: string): void;
+}) {
+  const t = createUiTokens(theme);
+  const projectRefById = useMemo(
+    () => new Map(projectRefs.map((ref) => [ref.id, ref] as const)),
+    [projectRefs],
+  );
+
+  return (
+    <View
+      style={{
+        backgroundColor: t.surface1,
+        borderWidth: stroke.thin,
+        borderColor: t.border,
+        borderRadius: 10,
+        overflow: "hidden",
+      }}
+    >
+      <View
+        style={{
+          flexDirection: "row",
+          alignItems: "center",
+          justifyContent: "space-between",
+          paddingHorizontal: 14,
+          paddingVertical: 11,
+          borderBottomWidth: stroke.thin,
+          borderBottomColor: t.border,
+          gap: space.sm,
+        }}
+      >
+        <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+          <Text style={{ color: t.foreground, fontSize: 13, fontWeight: "700" }}>
+            多仓项目组合
+          </Text>
+          <Text style={{ color: t.muted, fontSize: 11, lineHeight: 16 }}>
+            把前后端或多个关联仓库打包成预设，新建任务时可一键联动分支、顺序部署 Preview 与 PR。
+          </Text>
+        </View>
+        <Button
+          theme={theme}
+          size="sm"
+          variant="secondary"
+          icon="Plus"
+          label="新增项目组合"
+          disabled={readOnly}
+          onPress={onAdd}
+        />
+      </View>
+
+      {groups.length === 0 ? (
+        <View style={{ paddingHorizontal: 14, paddingVertical: 12 }}>
+          <Text style={{ color: t.muted, fontSize: font.small }}>
+            暂未配置项目组合预设
+          </Text>
+        </View>
+      ) : (
+        groups.map((group, idx) => {
+          const orderedMembers = [...group.members].sort((left, right) => left.order - right.order);
+          const envSummary = summarizeGroupEnvs(group, dockerEnvs);
+          return (
+            <View
+              key={group.id}
+              style={{
+                paddingHorizontal: 14,
+                paddingVertical: 11,
+                borderTopWidth: idx > 0 ? stroke.thin : 0,
+                borderTopColor: t.border,
+                gap: 6,
+              }}
+            >
+              <View
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: space.sm,
+                }}
+              >
+                <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs, flex: 1, minWidth: 0 }}>
+                  <Icon name="Layers" size={14} color={t.muted} />
+                  <Text
+                    numberOfLines={1}
+                    style={{ color: t.foreground, fontSize: 13, fontWeight: "700", flexShrink: 1 }}
+                  >
+                    {group.name}
+                  </Text>
+                  <Text style={{ color: t.muted, fontSize: 11 }}>
+                    {orderedMembers.length} 个项目
+                  </Text>
+                </View>
+                <View style={row}>
+                  <Button
+                    theme={theme}
+                    size="sm"
+                    variant="ghost"
+                    label="编辑"
+                    disabled={readOnly}
+                    onPress={() => onEdit(group)}
+                  />
+                  <Button
+                    theme={theme}
+                    size="sm"
+                    variant="ghost"
+                    label="删除"
+                    disabled={readOnly}
+                    onPress={() => onDelete(group.id)}
+                  />
+                </View>
+              </View>
+
+              {group.description ? (
+                <Text numberOfLines={2} style={{ color: t.muted, fontSize: 12, lineHeight: 17 }}>
+                  {group.description}
+                </Text>
+              ) : null}
+
+              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+                {orderedMembers.map((member) => (
+                  <ProjectGroupMemberBadge
+                    key={member.projectId}
+                    theme={theme}
+                    member={member}
+                    projectRef={projectRefById.get(member.projectId) ?? null}
+                  />
+                ))}
+              </View>
+
+              <Text numberOfLines={1} style={{ color: t.muted, fontSize: 12 }}>
+                {envSummary}
+              </Text>
+            </View>
+          );
+        })
+      )}
+    </View>
+  );
+}
+
+export function FactorySettingsScreen({ theme, host, layout }: PluginSurfaceProps) {
   const t = createUiTokens(theme);
   const toast = useToast();
   const feed = useFactoryFeed();
@@ -614,12 +1918,25 @@ export function FactorySettingsScreen({ theme, layout }: PluginSurfaceProps) {
   const [pending, setPending] = useState<Partial<FactorySettings>[]>([]);
   const [editingEnv, setEditingEnv] = useState<FactoryDockerEnv | null>(null);
   const [creatingRole, setCreatingRole] = useState<FactoryDockerRole | null>(null);
+  const [editingGroup, setEditingGroup] = useState<FactoryProjectGroup | null>(null);
+  const [creatingGroup, setCreatingGroup] = useState(false);
   const [probingId, setProbingId] = useState<string | null>(null);
   const [probeById, setProbeById] = useState<Record<string, FactoryDockerProbeResult>>({});
   const [workspaceLabelDraft, setWorkspaceLabelDraft] = useState<string | null>(null);
   const [enqueue] = useState(() =>
     createSettingsQueue(setPending, (message) => toast.error(message)),
   );
+
+  const hostId = host?.id ?? null;
+  const allProjectsQuery = useMemo(
+    () => ({
+      ...(hostId ? { hosts: [hostId] } : {}),
+      orderBy: (left: PluginProjectSnapshot, right: PluginProjectSnapshot) =>
+        left.displayName.localeCompare(right.displayName),
+    }),
+    [hostId],
+  );
+  const projectRefs = useProjects(allProjectsQuery);
 
   const values: FactorySettings =
     settings.status === "ready"
@@ -695,6 +2012,25 @@ export function FactorySettingsScreen({ theme, layout }: PluginSurfaceProps) {
     setWorkspaceLabelDraft(null);
     if (normalized === values.workspaceLabel) return;
     update({ workspaceLabel: normalized });
+  }
+
+  function upsertProjectGroup(group: FactoryProjectGroup) {
+    const exists = values.projectGroups.some((item) => item.id === group.id);
+    const nextList = exists
+      ? values.projectGroups.map((item) => (item.id === group.id ? group : item))
+      : [...values.projectGroups, group];
+    update({ projectGroups: nextList });
+    setCreatingGroup(false);
+    setEditingGroup(null);
+  }
+
+  function removeProjectGroup(groupId: string) {
+    update({
+      projectGroups: values.projectGroups.filter((item) => item.id !== groupId),
+    });
+    if (editingGroup?.id === groupId) {
+      setEditingGroup(null);
+    }
   }
 
   const profileOptions = [
@@ -819,6 +2155,43 @@ export function FactorySettingsScreen({ theme, layout }: PluginSurfaceProps) {
               }}
               onDelete={removeDockerEnv}
               onProbe={(env) => void probeEnvByRow(env)}
+            />
+          </SettingsSection>
+
+          <SettingsSection title="项目组合预设">
+            {creatingGroup || editingGroup ? (
+              <ProjectGroupEditor
+                key={editingGroup?.id ?? "__new_group__"}
+                theme={theme}
+                hostId={hostId}
+                initial={editingGroup}
+                existingGroups={values.projectGroups}
+                dockerEnvs={dockerEnvs}
+                projectRefs={projectRefs}
+                readOnly={readOnly}
+                onSave={upsertProjectGroup}
+                onCancel={() => {
+                  setCreatingGroup(false);
+                  setEditingGroup(null);
+                }}
+              />
+            ) : null}
+
+            <ProjectGroupsCard
+              theme={theme}
+              groups={values.projectGroups}
+              dockerEnvs={dockerEnvs}
+              projectRefs={projectRefs}
+              readOnly={readOnly}
+              onAdd={() => {
+                setEditingGroup(null);
+                setCreatingGroup(true);
+              }}
+              onEdit={(group) => {
+                setCreatingGroup(false);
+                setEditingGroup(group);
+              }}
+              onDelete={removeProjectGroup}
             />
           </SettingsSection>
 

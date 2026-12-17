@@ -177,6 +177,7 @@ test("merge-local succeeds when target main repo is clean and optionally cleans 
   assert.equal(delivery.mode, "merge-local");
   assert.equal(delivery.targetBranch, "main");
   assert.equal(delivery.prUrl, null);
+  assert.equal(delivery.merged, true);
   assert.equal(delivery.worktreeCleaned, true);
   assert.match(delivery.summary, /合并到本地 main/);
 

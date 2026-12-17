@@ -177,6 +177,37 @@ export const FactoryDockerProbeResultSchema = z.object({
 });
 export type FactoryDockerProbeResult = z.infer<typeof FactoryDockerProbeResultSchema>;
 
+export const FACTORY_REPO_ROLES = ["backend", "frontend", "shared", "service"] as const;
+export const FactoryRepoRoleSchema = z.enum(FACTORY_REPO_ROLES);
+export type FactoryRepoRole = z.infer<typeof FactoryRepoRoleSchema>;
+export const FACTORY_REPO_ROLE_LABELS: Record<FactoryRepoRole, string> = {
+  backend: "后端",
+  frontend: "前端",
+  shared: "公共库",
+  service: "服务",
+};
+
+export const FactoryProjectGroupMemberSchema = z.object({
+  projectId: z.string().trim().min(1),
+  alias: z.string().trim().min(1).max(32),
+  role: FactoryRepoRoleSchema.default("service"),
+  order: z.number().int().min(0).max(99).default(0),
+  baseBranch: z.string().trim().max(120).optional(),
+  envTemplates: z.record(z.string().trim().min(1), z.string()).default({}),
+});
+export type FactoryProjectGroupMember = z.infer<typeof FactoryProjectGroupMemberSchema>;
+
+export const FactoryProjectGroupSchema = z.object({
+  id: z.string().trim().min(1),
+  name: z.string().trim().min(1).max(60),
+  description: z.string().trim().max(240).default(""),
+  members: z.array(FactoryProjectGroupMemberSchema).min(1).max(8),
+  previewEnvId: nullableString.default(null),
+  stagingEnvId: nullableString.default(null),
+  notes: z.string().trim().max(400).default(""),
+});
+export type FactoryProjectGroup = z.infer<typeof FactoryProjectGroupSchema>;
+
 export const FactorySettingsSchema = z.object({
   slotProfileIds: z.partialRecord(FactorySlotSchema, nullableString).default({}),
   autoOpenPanel: z.boolean().default(true),
@@ -191,9 +222,103 @@ export const FactorySettingsSchema = z.object({
     .max(FACTORY_WORKSPACE_LABEL_MAX_LENGTH)
     .default(DEFAULT_FACTORY_WORKSPACE_LABEL),
   dockerEnvironments: z.array(FactoryDockerEnvSchema).default([]),
+  projectGroups: z.array(FactoryProjectGroupSchema).default([]),
 });
 export type FactorySettings = z.infer<typeof FactorySettingsSchema>;
 export const DEFAULT_FACTORY_SETTINGS: FactorySettings = FactorySettingsSchema.parse({});
+
+export function resolveProjectGroup(
+  settings: Pick<FactorySettings, "projectGroups">,
+  groupId?: string | null,
+): FactoryProjectGroup | null {
+  const id = groupId?.trim();
+  if (!id) return null;
+  return (settings.projectGroups ?? []).find((group) => group.id === id) ?? null;
+}
+
+export function normalizeRepoAlias(raw: string, existingAliases: Iterable<string> = []): string {
+  const taken = new Set(Array.from(existingAliases, (item) => item.toLowerCase()));
+  const base =
+    raw
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 24) || "repo";
+  if (!taken.has(base)) return base;
+  for (let i = 2; i < 100; i += 1) {
+    const candidate = `${base}-${i}`;
+    if (!taken.has(candidate)) return candidate;
+  }
+  return `${base}-${Date.now().toString(36).slice(-4)}`;
+}
+
+const SAFE_PREVIEW_ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const FORBIDDEN_PREVIEW_ENV_KEY_RE =
+  /^(?:PATH|HOME|SHELL|CDPATH|ENV|BASH_ENV|SHELLOPTS|NODE_OPTIONS|LD_.*|DYLD_.*|SSH_.*|GIT_.*)$/;
+
+export type UpstreamRepoPreviewContext = {
+  alias: string;
+  projectId: string;
+  projectName: string;
+  previewUrl: string;
+  serviceHost?: string | null;
+};
+
+export function interpolateRepoEnvTemplates(
+  envTemplates: Readonly<Record<string, string>> | undefined,
+  upstreams: readonly UpstreamRepoPreviewContext[],
+): Record<string, string> {
+  const result: Record<string, string> = {};
+  const byAlias = new Map<string, UpstreamRepoPreviewContext>();
+  for (const upstream of upstreams) {
+    const cleanUrl = upstream.previewUrl.trim();
+    if (!cleanUrl) continue;
+    const aliasKey = upstream.alias.trim().toLowerCase();
+    byAlias.set(aliasKey, { ...upstream, previewUrl: cleanUrl });
+    const envSlug = aliasKey.replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "").toUpperCase();
+    if (envSlug) {
+      const autoKey = `PASEO_PEER_${envSlug}_URL`;
+      if (SAFE_PREVIEW_ENV_KEY_RE.test(autoKey) && !FORBIDDEN_PREVIEW_ENV_KEY_RE.test(autoKey)) {
+        result[autoKey] = cleanUrl;
+      }
+      if (upstream.serviceHost?.trim()) {
+        const hostKey = `PASEO_PEER_${envSlug}_HOST`;
+        if (SAFE_PREVIEW_ENV_KEY_RE.test(hostKey) && !FORBIDDEN_PREVIEW_ENV_KEY_RE.test(hostKey)) {
+          result[hostKey] = upstream.serviceHost.trim();
+        }
+      }
+    }
+  }
+
+  if (envTemplates) {
+    for (const [rawKey, rawTemplate] of Object.entries(envTemplates)) {
+      const key = rawKey.trim();
+      if (!SAFE_PREVIEW_ENV_KEY_RE.test(key) || FORBIDDEN_PREVIEW_ENV_KEY_RE.test(key)) {
+        continue;
+      }
+      const rendered = rawTemplate.replace(
+        /\{\{\s*([a-zA-Z0-9_-]+)\.(previewUrl|url|host|serviceHost)\s*\}\}/g,
+        (full, rawAlias: string, field: string) => {
+          const ctx = byAlias.get(rawAlias.trim().toLowerCase());
+          if (!ctx) return full;
+          if (field === "previewUrl" || field === "url") return ctx.previewUrl;
+          if (field === "serviceHost") return ctx.serviceHost?.trim() || ctx.previewUrl;
+          try {
+            return new URL(ctx.previewUrl).host;
+          } catch {
+            return ctx.previewUrl;
+          }
+        },
+      );
+      if (rendered.length > 0 && !/\{\{\s*[a-zA-Z0-9_-]+\.(?:previewUrl|url|host|serviceHost)\s*\}\}/.test(rendered)) {
+        result[key] = rendered;
+      }
+    }
+  }
+
+  return result;
+}
 
 export function resolveDockerEnvByRole(
   settings: Pick<FactorySettings, "dockerEnvironments">,
@@ -224,7 +349,7 @@ function readOptionalProfileId(value: unknown): string | null | undefined {
 
 export function migrateFactorySettings(values: unknown, fromVersion: number): FactorySettings {
   if (!isRecord(values)) return DEFAULT_FACTORY_SETTINGS;
-  if (fromVersion >= 5) {
+  if (fromVersion >= 6) {
     const parsed = FactorySettingsSchema.safeParse(values);
     if (parsed.success) return parsed.data;
   }
@@ -242,6 +367,14 @@ export function migrateFactorySettings(values: unknown, fromVersion: number): Fa
     for (const item of values.dockerEnvironments) {
       const parsed = FactoryDockerEnvSchema.safeParse(item);
       if (parsed.success) dockerEnvironments.push(parsed.data);
+    }
+  }
+
+  const projectGroups: FactoryProjectGroup[] = [];
+  if (Array.isArray(values.projectGroups)) {
+    for (const item of values.projectGroups) {
+      const parsed = FactoryProjectGroupSchema.safeParse(item);
+      if (parsed.success) projectGroups.push(parsed.data);
     }
   }
 
@@ -264,13 +397,14 @@ export function migrateFactorySettings(values: unknown, fromVersion: number): Fa
         ? normalizeFactoryWorkspaceLabel(values.workspaceLabel)
         : undefined,
     dockerEnvironments,
+    projectGroups,
   });
 }
 
 export const factorySettings = defineSettings({
   id: FACTORY_SETTINGS_ID,
   scope: "host",
-  version: 5,
+  version: 6,
   schema: FactorySettingsSchema,
   migrate: migrateFactorySettings,
 });
@@ -319,6 +453,8 @@ export const FactoryCheckRunSchema = z.object({
   logUrl: nullableString,
   at: z.string(),
   source: FactoryExecutionSourceSchema,
+  repoId: nullableString.optional(),
+  repoName: nullableString.optional(),
 });
 export type FactoryCheckRun = z.infer<typeof FactoryCheckRunSchema>;
 
@@ -365,6 +501,26 @@ export const FactoryReviewReportSchema = z.object({
 });
 export type FactoryReviewReport = z.infer<typeof FactoryReviewReportSchema>;
 
+export const FactoryRepoDeliverySchema = z.object({
+  projectId: z.string().min(1),
+  projectName: z.string(),
+  alias: z.string().min(1),
+  branch: nullableString.default(null),
+  targetBranch: nullableString.default(null),
+  prUrl: nullableString.default(null),
+  prPlatform: FactoryPrPlatformSchema.nullable().optional(),
+  prNumber: z.number().int().positive().nullable().optional(),
+  commitSha: nullableString.default(null),
+  skipped: z.boolean().optional(),
+  merged: z.boolean().optional(),
+  remoteBranchDeleted: z.boolean().optional(),
+  worktreeCleaned: z.boolean().default(false),
+  workspaceArchived: z.boolean().optional(),
+  previewReleased: z.boolean().optional(),
+  summary: z.string(),
+});
+export type FactoryRepoDelivery = z.infer<typeof FactoryRepoDeliverySchema>;
+
 export const FactoryDeliverySchema = z.object({
   mode: FactoryDeliveryModeSchema,
   targetBranch: nullableString,
@@ -377,6 +533,7 @@ export const FactoryDeliverySchema = z.object({
   worktreeCleaned: z.boolean(),
   workspaceArchived: z.boolean().optional(),
   previewReleased: z.boolean().optional(),
+  repos: z.array(FactoryRepoDeliverySchema).optional(),
   summary: z.string(),
   at: z.string(),
 });
@@ -408,14 +565,46 @@ export const FactoryDiffStatsSchema = z.object({
 });
 export type FactoryDiffStats = z.infer<typeof FactoryDiffStatsSchema>;
 
+export const FactoryRepoTargetSchema = z.object({
+  projectId: z.string().min(1),
+  projectName: z.string(),
+  alias: z.string().min(1),
+  role: FactoryRepoRoleSchema.default("service"),
+  order: z.number().int().min(0).max(99).default(0),
+  workspaceId: z.string().min(1),
+  workspaceName: z.string(),
+  cwd: z.string().min(1),
+  isGitRepo: z.boolean().default(true),
+  worktreeIsolated: z.boolean().default(false),
+  branch: nullableString.default(null),
+  baseSha: nullableString.default(null),
+  baseBranch: nullableString.default(null),
+  envTemplates: z.record(z.string(), z.string()).default({}),
+  diffStats: FactoryDiffStatsSchema.nullable().default(null),
+  preview: FactoryPreviewSchema.nullable().default(null),
+  stagingDeployment: FactoryPreviewSchema.nullable().default(null),
+  prUrl: nullableString.default(null),
+  prNumber: z.number().int().positive().nullable().default(null),
+  prPlatform: FactoryPrPlatformSchema.nullable().default(null),
+  merged: z.boolean().default(false),
+  remoteBranchDeleted: z.boolean().default(false),
+  worktreeCleaned: z.boolean().default(false),
+  workspaceArchived: z.boolean().default(false),
+  previewReleased: z.boolean().default(false),
+});
+export type FactoryRepoTarget = z.infer<typeof FactoryRepoTargetSchema>;
+
 export const FactoryRunSchema = z.object({
   id: z.string().min(1),
   revision: nonNegativeInt.default(0),
   projectId: z.string().min(1),
   projectName: z.string(),
+  projectGroupId: nullableString.default(null),
+  projectGroupName: nullableString.default(null),
   workspaceId: z.string().min(1),
   workspaceName: z.string(),
   cwd: z.string().min(1),
+  repos: z.array(FactoryRepoTargetSchema).default([]),
   executionKind: FactoryExecutionKindSchema.default("git-code"),
   worktreeIsolated: z.boolean().default(true),
   autopilot: z.boolean().default(false),
@@ -562,6 +751,62 @@ export const FactoryTimelineDataSchema = z.object({
 });
 export type FactoryTimelineData = z.infer<typeof FactoryTimelineDataSchema>;
 
+export function isMultiRepoRun(run: Pick<FactoryRun, "repos">): boolean {
+  return (run.repos?.length ?? 0) > 1;
+}
+
+export function getRunRepos(run: FactoryRun): FactoryRepoTarget[] {
+  if (run.repos && run.repos.length > 0) {
+    return [...run.repos].sort((a, b) => a.order - b.order);
+  }
+  return [
+    {
+      projectId: run.projectId,
+      projectName: run.projectName,
+      alias: normalizeRepoAlias(run.projectName),
+      role: "service",
+      order: 0,
+      workspaceId: run.workspaceId,
+      workspaceName: run.workspaceName,
+      cwd: run.cwd,
+      isGitRepo: run.executionKind === "git-code",
+      worktreeIsolated: run.worktreeIsolated,
+      branch: run.branch,
+      baseSha: run.baseSha,
+      baseBranch: null,
+      envTemplates: {},
+      diffStats: run.diffStats,
+      preview: run.preview,
+      stagingDeployment: run.stagingDeployment,
+      prUrl: run.prUrl,
+      prNumber: run.prNumber,
+      prPlatform: run.prPlatform,
+      merged: Boolean(run.delivery?.merged),
+      remoteBranchDeleted: Boolean(run.delivery?.remoteBranchDeleted),
+      worktreeCleaned: Boolean(run.delivery?.worktreeCleaned),
+      workspaceArchived: Boolean(run.delivery?.workspaceArchived),
+      previewReleased: Boolean(run.delivery?.previewReleased),
+    },
+  ];
+}
+
+export function findRunRepo(
+  run: FactoryRun,
+  repoSelector?: string | null,
+): FactoryRepoTarget | null {
+  const repos = getRunRepos(run);
+  const query = repoSelector?.trim();
+  if (!query) return repos[0] ?? null;
+  const lower = query.toLowerCase();
+  return (
+    repos.find((repo) => repo.projectId === query) ??
+    repos.find((repo) => repo.alias.toLowerCase() === lower) ??
+    repos.find((repo) => repo.projectName.toLowerCase() === lower) ??
+    repos.find((repo) => repo.workspaceId === query) ??
+    null
+  );
+}
+
 export function isFactoryTerminalPhase(phase: FactoryPhase): boolean {
   return phase === "done" || phase === "canceled";
 }
@@ -603,10 +848,23 @@ export const factoryWatchSubscription = defineSubscription({
   event: FactorySnapshotSchema,
 });
 
+export const FactoryStartRepoSpecSchema = z.object({
+  projectId: z.string().trim().min(1),
+  alias: z.string().trim().min(1).max(32).optional(),
+  role: FactoryRepoRoleSchema.optional(),
+  order: z.number().int().min(0).max(99).optional(),
+  baseBranch: z.string().trim().min(1).optional(),
+  envTemplates: z.record(z.string().trim().min(1), z.string()).optional(),
+});
+export type FactoryStartRepoSpec = z.infer<typeof FactoryStartRepoSpecSchema>;
+
 export const factoryStartRunRpc = defineRpc({
   name: "factory.start-run",
   input: z.object({
     projectId: z.string().min(1).optional(),
+    projectIds: z.array(z.string().min(1)).max(8).optional(),
+    projectGroupId: z.string().trim().min(1).optional(),
+    repoTargets: z.array(FactoryStartRepoSpecSchema).max(8).optional(),
     workspaceId: z.string().min(1).optional(),
     sourceAgentId: z.string().min(1).optional(),
     executionKindHint: FactoryExecutionKindSchema.optional(),
@@ -620,8 +878,15 @@ export const factoryStartRunRpc = defineRpc({
     approvedPlan: FactoryPlanSchema.optional(),
     skipPlanConfirm: z.boolean().optional(),
   }).refine(
-    (value) => Boolean(value.projectId || value.workspaceId),
-    "请提供项目或工作区",
+    (value) =>
+      Boolean(
+        value.projectId ||
+          value.workspaceId ||
+          value.projectGroupId ||
+          (value.projectIds && value.projectIds.length > 0) ||
+          (value.repoTargets && value.repoTargets.length > 0),
+      ),
+    "请提供项目、项目组合或工作区",
   ),
   output: runOutput,
 });
@@ -703,6 +968,7 @@ export const factoryRunChecksRpc = defineRpc({
   name: "factory.run-checks",
   input: z.object({
     runId: z.string().min(1),
+    repoId: z.string().trim().min(1).optional(),
     command: z.string().trim().min(1).optional(),
     withPreview: z.boolean().optional(),
   }),
@@ -740,6 +1006,7 @@ export const factoryGetDiffRpc = defineRpc({
   name: "factory.get-diff",
   input: z.object({
     runId: z.string().min(1),
+    repoId: z.string().trim().min(1).optional(),
   }),
   output: FactoryDiffSchema,
 });
@@ -768,6 +1035,7 @@ export const factoryDeployStagingRpc = defineRpc({
   name: "factory.deploy-staging",
   input: z.object({
     runId: z.string().min(1),
+    repoId: z.string().trim().min(1).optional(),
     stagingEnvId: z.string().trim().min(1).optional(),
   }),
   output: z.object({

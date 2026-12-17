@@ -4,10 +4,14 @@ import { Icon, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import { useMemo, useRef, useState, type ReactNode } from "react";
 import { Platform, Pressable, Text, View } from "react-native";
 import {
-  type FactoryRun,
+  FACTORY_REPO_ROLE_LABELS,
+  getRunRepos,
+  isMultiRepoRun,
   type FactoryDeliveryMode,
   type FactoryDiff,
   type FactoryDiffFile,
+  type FactoryRepoTarget,
+  type FactoryRun,
 } from "../../shared/factory";
 import { Button, StatusDot, row } from "../ui/primitives";
 import { alphaHex, createUiTokens, fieldStyle, font, radius, space, stroke } from "../ui/tokens";
@@ -23,6 +27,7 @@ import {
   formatDurationMs,
   isTerminalRun,
   primaryConversationAgentId,
+  runProjectDisplayLabel,
   runTitle,
   safeUrl,
   type RunSessionItem,
@@ -353,6 +358,16 @@ function DiffRatioBar({
   );
 }
 
+function defaultDiffRepoId(repos: readonly FactoryRepoTarget[]): string | null {
+  if (repos.length === 0) return null;
+  const withChanges = repos.find(
+    (repo) =>
+      (repo.diffStats?.fileCount ?? 0) > 0 ||
+      (repo.diffStats?.files.length ?? 0) > 0,
+  );
+  return (withChanges ?? repos[0])?.projectId ?? null;
+}
+
 function extractFilePatch(patch: string, filePath: string): string {
   if (!patch.trim()) return "";
   const chunks = patch.split(/(?=^diff --git )/m);
@@ -596,28 +611,50 @@ export function FactoryArtifactBench({
   );
   const [allowBlockedAccept, setAllowBlockedAccept] = useState(false);
   const [diffOpen, setDiffOpen] = useState(false);
+  const [selectedDiffRepoId, setSelectedDiffRepoId] = useState<string | null>(null);
   const [selectedFile, setSelectedFile] = useState<string | null>(null);
   const [diffData, setDiffData] = useState<FactoryDiff | null>(null);
+  const [diffLoadedRepoId, setDiffLoadedRepoId] = useState<string | null>(null);
   const [diffLoading, setDiffLoading] = useState(false);
   const [diffError, setDiffError] = useState<string | null>(null);
   const [notesOpen, setNotesOpen] = useState(false);
   const [checking, setChecking] = useState(false);
+  const [checkingRepoId, setCheckingRepoId] = useState<string | null>(null);
   const [deployingStaging, setDeployingStaging] = useState(false);
+  const diffRequestSeqRef = useRef(0);
 
   if (run.id !== lastRunId) {
+    diffRequestSeqRef.current += 1;
     setLastRunId(run.id);
     setAnswers(run.planAnswers ?? {});
     setCustomInputs({});
     setDeliveryMode(run.executionKind === "ops-local" ? "complete-report" : "merge-local");
     setAllowBlockedAccept(false);
     setDiffOpen(false);
+    setSelectedDiffRepoId(null);
     setSelectedFile(null);
     setDiffData(null);
+    setDiffLoadedRepoId(null);
     setDiffLoading(false);
     setDiffError(null);
     setNotesOpen(false);
+    setCheckingRepoId(null);
     undo.reset();
   }
+
+  const multiRepo = isMultiRepoRun(run);
+  const orderedRepos = useMemo(() => (multiRepo ? getRunRepos(run) : []), [multiRepo, run]);
+  const activeDiffRepoId = useMemo(() => {
+    if (!multiRepo) return null;
+    if (selectedDiffRepoId && orderedRepos.some((repo) => repo.projectId === selectedDiffRepoId)) {
+      return selectedDiffRepoId;
+    }
+    return defaultDiffRepoId(orderedRepos);
+  }, [multiRepo, orderedRepos, selectedDiffRepoId]);
+  const activeDiffRepo = useMemo(
+    () => (activeDiffRepoId ? orderedRepos.find((repo) => repo.projectId === activeDiffRepoId) ?? null : null),
+    [activeDiffRepoId, orderedRepos],
+  );
 
   const stats = useMemo(() => buildArtifactStats(run, nowMs), [run, nowMs]);
   const acceptance = useMemo(() => buildAcceptanceSummary(run), [run]);
@@ -649,17 +686,42 @@ export function FactoryArtifactBench({
     ? planBrief.compactQuestions.filter((q) => !(answers[q.id]?.trim())).length
     : 0;
 
-  async function ensureDiffLoaded() {
+  const isDiffForActiveRepo = !multiRepo || diffLoadedRepoId === activeDiffRepoId;
+  const activeDiffData = isDiffForActiveRepo ? diffData : null;
+
+  async function ensureDiffLoaded(repoIdOverride?: string | null) {
+    const targetRepoId = repoIdOverride !== undefined ? repoIdOverride : activeDiffRepoId;
+    const requestId = ++diffRequestSeqRef.current;
     setDiffLoading(true);
     setDiffError(null);
     try {
-      const result = await feed.getDiff({ runId: run.id });
+      const result = await feed.getDiff(
+        multiRepo && targetRepoId
+          ? { runId: run.id, repoId: targetRepoId }
+          : { runId: run.id },
+      );
+      if (diffRequestSeqRef.current !== requestId) return;
       setDiffData(result);
+      setDiffLoadedRepoId(multiRepo ? targetRepoId ?? null : null);
     } catch (error) {
+      if (diffRequestSeqRef.current !== requestId) return;
       setDiffError(error instanceof Error ? error.message : "加载 Diff 失败");
     } finally {
-      setDiffLoading(false);
+      if (diffRequestSeqRef.current === requestId) {
+        setDiffLoading(false);
+      }
     }
+  }
+
+  function handleSelectDiffRepo(repoId: string) {
+    if (repoId === activeDiffRepoId && activeDiffData && diffOpen) return;
+    setSelectedDiffRepoId(repoId);
+    setSelectedFile(null);
+    setDiffData(null);
+    setDiffLoadedRepoId(null);
+    setDiffError(null);
+    setDiffOpen(true);
+    void ensureDiffLoaded(repoId);
   }
 
   function handleSelectFile(file: FactoryDiffFile) {
@@ -670,24 +732,33 @@ export function FactoryArtifactBench({
     }
     setSelectedFile(file.path);
     setDiffOpen(true);
-    if (!diffData && !diffLoading) {
-      void ensureDiffLoaded();
+    if (!activeDiffData && !diffLoading) {
+      void ensureDiffLoaded(activeDiffRepoId);
     }
   }
 
-  async function handleRunChecks() {
-    if (disabled || checking) return;
-    setChecking(true);
+  async function handleRunChecks(repoId?: string) {
+    if (disabled || checking || checkingRepoId !== null) return;
+    if (repoId) {
+      setCheckingRepoId(repoId);
+    } else {
+      setChecking(true);
+    }
     try {
       await feed.runChecks({
         runId: run.id,
+        ...(repoId ? { repoId } : {}),
         withPreview: true,
       });
       undo.flash("✓ 检查已更新");
     } catch (error) {
       toast.error(error instanceof Error ? error.message : "检查失败");
     } finally {
-      setChecking(false);
+      if (repoId) {
+        setCheckingRepoId(null);
+      } else {
+        setChecking(false);
+      }
     }
   }
 
@@ -810,9 +881,24 @@ export function FactoryArtifactBench({
     }
   }
 
-  const displayFiles = diffData && diffData.files.length > 0 ? diffData.files : stats.files;
+  const hasAnyRepoDiffStats = multiRepo && orderedRepos.some((repo) => Boolean(repo.diffStats));
+  const fallbackDiffFiles = multiRepo
+    ? activeDiffRepo?.diffStats?.files ?? (hasAnyRepoDiffStats ? [] : stats.files)
+    : stats.files;
+  const displayFiles = activeDiffData
+    ? activeDiffData.files.length > 0 || multiRepo
+      ? activeDiffData.files
+      : fallbackDiffFiles
+    : fallbackDiffFiles;
+  const hasMultiRepoChanges =
+    multiRepo &&
+    orderedRepos.some(
+      (repo) => (repo.diffStats?.fileCount ?? 0) > 0 || (repo.diffStats?.files.length ?? 0) > 0,
+    );
   const displayPatch =
-    selectedFile && diffData ? extractFilePatch(diffData.patch, selectedFile) || diffData.patch : diffData?.patch ?? "";
+    selectedFile && activeDiffData
+      ? extractFilePatch(activeDiffData.patch, selectedFile) || activeDiffData.patch
+      : activeDiffData?.patch ?? "";
   const callout = calloutMetaForRun(run, stats, stall.stalled, formatDurationMs(stall.elapsedMs));
   const calloutIconColor =
     callout.toneColorKey === "success"
@@ -822,7 +908,7 @@ export function FactoryArtifactBench({
         : callout.toneColorKey === "danger"
           ? t.danger
           : t.muted;
-  const projectLabel = run.projectName.trim().split("/").at(-1) || run.projectName.trim() || "项目";
+  const projectLabel = runProjectDisplayLabel(run);
   const branchShort = run.branch ? run.branch.replace(/^factory\//, "") : null;
   const prUrl = safeUrl(run.delivery?.prUrl ?? run.prUrl ?? null);
   const prNumber = run.delivery?.prNumber ?? run.prNumber ?? null;
@@ -1035,11 +1121,11 @@ export function FactoryArtifactBench({
               )
             }
             onPress={
-              stats.fileCount > 0
+              stats.fileCount > 0 || hasMultiRepoChanges
                 ? () => {
                     const nextOpen = !diffOpen;
                     setDiffOpen(nextOpen);
-                    if (nextOpen && !diffData && !diffLoading) void ensureDiffLoaded();
+                    if (nextOpen && !activeDiffData && !diffLoading) void ensureDiffLoaded(activeDiffRepoId);
                   }
                 : run.build && builderSession && onSelectSession
                   ? () => onSelectSession(builderSession.agentId)
@@ -1072,7 +1158,7 @@ export function FactoryArtifactBench({
             !isTerminal ? (
               <Pressable
                 accessibilityRole="button"
-                disabled={disabled || checking}
+                disabled={disabled || checking || checkingRepoId !== null}
                 onPress={() => void handleRunChecks()}
                 style={({ pressed }) => ({
                   paddingHorizontal: 8,
@@ -1081,7 +1167,7 @@ export function FactoryArtifactBench({
                   borderWidth: stroke.thin,
                   borderColor: t.border,
                   backgroundColor: pressed ? t.surface2 : t.surface1,
-                  opacity: disabled || checking ? 0.45 : 1,
+                  opacity: disabled || checking || checkingRepoId !== null ? 0.45 : 1,
                 })}
               >
                 <Text style={{ color: t.foreground, fontSize: 11, fontWeight: "600" }}>
@@ -1167,6 +1253,170 @@ export function FactoryArtifactBench({
           />
         ) : null}
       </GenSectionBox>
+
+      {multiRepo ? (
+        <GenSectionBox theme={theme}>
+          <View
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "space-between",
+              paddingHorizontal: 14,
+              paddingVertical: 9,
+            }}
+          >
+            <Text style={{ color: t.muted, fontSize: 12, fontWeight: "600" }}>
+              关联项目（{orderedRepos.length}）
+            </Text>
+            {run.projectGroupName?.trim() ? (
+              <Text numberOfLines={1} style={{ color: t.muted, fontSize: 11 }}>
+                {run.projectGroupName.trim()}
+              </Text>
+            ) : null}
+          </View>
+          {orderedRepos.map((repo) => {
+            const deliveredRepo = run.delivery?.repos?.find((item) => item.projectId === repo.projectId);
+            const repoBranchShort = repo.branch ? repo.branch.replace(/^factory\//, "") : null;
+            const repoPreviewUrl = safeUrl(repo.preview?.url ?? null);
+            const repoPrUrl = safeUrl(repo.prUrl ?? deliveredRepo?.prUrl ?? null);
+            const repoPrNumber = repo.prNumber ?? deliveredRepo?.prNumber ?? null;
+            const repoMerged = Boolean(repo.merged || deliveredRepo?.merged);
+            const repoStagingUrl = safeUrl(repo.stagingDeployment?.url ?? null);
+            const repoChecking = checkingRepoId === repo.projectId;
+            const hasDiffStats = Boolean(repo.diffStats && repo.diffStats.fileCount > 0);
+            const hasMetaRow = hasDiffStats || Boolean(repoPreviewUrl || repoPrUrl || repoStagingUrl);
+
+            return (
+              <View
+                key={repo.projectId}
+                style={{
+                  paddingHorizontal: 14,
+                  paddingVertical: 10,
+                  borderTopWidth: stroke.thin,
+                  borderTopColor: t.border,
+                  gap: 6,
+                }}
+              >
+                <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: space.sm }}>
+                  <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6, flex: 1, minWidth: 0 }}>
+                    <View
+                      style={{
+                        paddingHorizontal: 6,
+                        paddingVertical: 2,
+                        borderRadius: radius.small,
+                        backgroundColor: t.surface2,
+                        borderWidth: stroke.thin,
+                        borderColor: t.border,
+                      }}
+                    >
+                      <Text style={{ color: t.muted, fontSize: 10, fontWeight: "600" }}>
+                        {FACTORY_REPO_ROLE_LABELS[repo.role]}
+                      </Text>
+                    </View>
+                    <Text numberOfLines={1} style={{ color: t.foreground, fontSize: 13, fontWeight: "600" }}>
+                      {repo.projectName}
+                    </Text>
+                    <Text style={{ color: t.muted, fontSize: 11, fontFamily: MONO_FONT }}>
+                      [{repo.alias}]
+                    </Text>
+                    {repoBranchShort ? (
+                      <Text numberOfLines={1} style={{ color: t.muted, fontSize: 11, fontFamily: MONO_FONT }}>
+                        {repoBranchShort}
+                      </Text>
+                    ) : null}
+                  </View>
+                  {!isTerminal ? (
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel={`对 ${repo.projectName} 跑检查`}
+                      disabled={disabled || checking || checkingRepoId !== null}
+                      onPress={() => void handleRunChecks(repo.projectId)}
+                      style={({ pressed }) => ({
+                        paddingHorizontal: 8,
+                        paddingVertical: 3,
+                        borderRadius: radius.small,
+                        borderWidth: stroke.thin,
+                        borderColor: t.border,
+                        backgroundColor: pressed ? t.surface2 : t.surface1,
+                        opacity: disabled || checking || checkingRepoId !== null ? 0.45 : 1,
+                        flexShrink: 0,
+                      })}
+                    >
+                      <Text style={{ color: t.foreground, fontSize: 11, fontWeight: "600" }}>
+                        {repoChecking ? "跑中…" : "跑检查"}
+                      </Text>
+                    </Pressable>
+                  ) : null}
+                </View>
+
+                {hasMetaRow ? (
+                  <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 10 }}>
+                    {hasDiffStats && repo.diffStats ? (
+                      <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+                        <Text style={{ color: t.muted, fontSize: 11, fontVariant: ["tabular-nums"] }}>
+                          {repo.diffStats.fileCount}f
+                        </Text>
+                        {repo.diffStats.insertions > 0 ? (
+                          <Text style={{ color: t.success, fontSize: 11, fontWeight: "600", fontVariant: ["tabular-nums"] }}>
+                            +{repo.diffStats.insertions}
+                          </Text>
+                        ) : null}
+                        {repo.diffStats.deletions > 0 ? (
+                          <Text style={{ color: t.danger, fontSize: 11, fontWeight: "600", fontVariant: ["tabular-nums"] }}>
+                            -{repo.diffStats.deletions}
+                          </Text>
+                        ) : null}
+                      </View>
+                    ) : null}
+                    {repoPreviewUrl ? (
+                      <Pressable
+                        accessibilityRole="button"
+                        accessibilityLabel={`打开 ${repo.projectName} Preview`}
+                        onPress={() => void handleOpenUrl(repoPreviewUrl)}
+                      >
+                        <Text style={{ color: t.foreground, fontSize: 11, fontWeight: "600" }}>
+                          Preview ↗
+                        </Text>
+                      </Pressable>
+                    ) : null}
+                    {repoPrUrl ? (
+                      <Pressable
+                        accessibilityRole="button"
+                        accessibilityLabel={`打开 ${repo.projectName} PR`}
+                        onPress={() => void handleOpenUrl(repoPrUrl)}
+                      >
+                        <Text
+                          style={{
+                            color: repoMerged ? t.success : t.foreground,
+                            fontSize: 11,
+                            fontWeight: "600",
+                            fontVariant: ["tabular-nums"],
+                          }}
+                        >
+                          {repoPrNumber
+                            ? `PR #${repoPrNumber}${repoMerged ? " · 已合并" : ""} ↗`
+                            : `PR${repoMerged ? " · 已合并" : ""} ↗`}
+                        </Text>
+                      </Pressable>
+                    ) : null}
+                    {repoStagingUrl ? (
+                      <Pressable
+                        accessibilityRole="button"
+                        accessibilityLabel={`打开 ${repo.projectName} Staging`}
+                        onPress={() => void handleOpenUrl(repoStagingUrl)}
+                      >
+                        <Text style={{ color: t.success, fontSize: 11, fontWeight: "600" }}>
+                          Staging ↗
+                        </Text>
+                      </Pressable>
+                    ) : null}
+                  </View>
+                ) : null}
+              </View>
+            );
+          })}
+        </GenSectionBox>
+      ) : null}
 
       {isWaitingReply && planBrief ? (
         <View style={{ gap: space.sm }}>
@@ -1393,14 +1643,14 @@ export function FactoryArtifactBench({
         </GenSectionBox>
       ) : null}
 
-      {!isOpsLocal && (displayFiles.length > 0 || diffOpen) ? (
+      {!isOpsLocal && (displayFiles.length > 0 || diffOpen || hasMultiRepoChanges) ? (
         <GenSectionBox theme={theme}>
           <Pressable
             accessibilityRole="button"
             onPress={() => {
               const nextOpen = !diffOpen;
               setDiffOpen(nextOpen);
-              if (nextOpen && !diffData && !diffLoading) void ensureDiffLoaded();
+              if (nextOpen && !activeDiffData && !diffLoading) void ensureDiffLoaded(activeDiffRepoId);
             }}
             style={({ pressed }) => ({
               flexDirection: "row",
@@ -1419,6 +1669,68 @@ export function FactoryArtifactBench({
               <Icon name={diffOpen ? "ChevronUp" : "ChevronDown"} size={13} color={t.muted} />
             </View>
           </Pressable>
+
+          {multiRepo ? (
+            <View
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                flexWrap: "wrap",
+                gap: 6,
+                paddingHorizontal: 14,
+                paddingVertical: 8,
+                borderTopWidth: stroke.thin,
+                borderTopColor: t.border,
+                backgroundColor: t.surface0,
+              }}
+            >
+              {orderedRepos.map((repo) => {
+                const selected = repo.projectId === activeDiffRepoId;
+                const fileCount = repo.diffStats?.fileCount ?? 0;
+                return (
+                  <Pressable
+                    key={repo.projectId}
+                    accessibilityRole="button"
+                    accessibilityState={{ selected }}
+                    accessibilityLabel={`切换 Diff 仓库 ${repo.projectName}`}
+                    onPress={() => handleSelectDiffRepo(repo.projectId)}
+                    style={({ pressed }) => ({
+                      flexDirection: "row",
+                      alignItems: "center",
+                      gap: 4,
+                      paddingHorizontal: 9,
+                      paddingVertical: 4,
+                      borderRadius: radius.small,
+                      borderWidth: stroke.thin,
+                      borderColor: selected ? t.foreground : t.border,
+                      backgroundColor: selected ? t.foreground : pressed ? t.surface2 : t.surface1,
+                    })}
+                  >
+                    <Text
+                      style={{
+                        color: selected ? t.surface0 : t.foreground,
+                        fontSize: 11,
+                        fontWeight: selected ? "600" : "500",
+                      }}
+                    >
+                      {repo.projectName}
+                    </Text>
+                    {fileCount > 0 ? (
+                      <Text
+                        style={{
+                          color: selected ? t.surface0 : t.muted,
+                          fontSize: 10,
+                          fontVariant: ["tabular-nums"],
+                        }}
+                      >
+                        {fileCount}f
+                      </Text>
+                    ) : null}
+                  </Pressable>
+                );
+              })}
+            </View>
+          ) : null}
 
           {displayFiles.slice(0, 12).map((file) => {
             const active = selectedFile === file.path && diffOpen;
@@ -1494,7 +1806,7 @@ export function FactoryArtifactBench({
                   <Text style={{ color: t.warning, fontSize: font.small, flex: 1 }}>
                     暂无法加载 Diff：{diffError}
                   </Text>
-                  <QuietButton theme={theme} label="重试" onPress={() => void ensureDiffLoaded()} />
+                  <QuietButton theme={theme} label="重试" onPress={() => void ensureDiffLoaded(activeDiffRepoId)} />
                 </View>
               ) : displayPatch ? (
                 <Text selectable style={{ color: t.foreground, fontFamily: MONO_FONT, fontSize: 11, lineHeight: 16 }}>
@@ -1510,9 +1822,10 @@ export function FactoryArtifactBench({
 
       {run.checkRuns.length > 0 ? (
         <GenSectionBox theme={theme}>
-          {run.checkRuns.slice(-5).reverse().map((check, index) => {
+          {run.checkRuns.slice(multiRepo ? -10 : -5).reverse().map((check, index) => {
             const passed = check.exitCode === 0;
             const logUrl = safeUrl(check.logUrl);
+            const repoPrefix = check.repoName?.trim() ? `[${check.repoName.trim()}] ` : "";
             return (
               <View
                 key={check.id}
@@ -1534,7 +1847,7 @@ export function FactoryArtifactBench({
                     color={passed ? t.success : t.danger}
                   />
                   <Text numberOfLines={1} style={{ color: t.foreground, fontFamily: MONO_FONT, fontSize: 12, flex: 1 }}>
-                    {check.command}
+                    {`${repoPrefix}${check.command}`}
                   </Text>
                 </View>
                 <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm, flexShrink: 0 }}>

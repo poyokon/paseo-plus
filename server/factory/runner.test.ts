@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -43,7 +43,9 @@ const {
   FactoryRunSchema,
   FactorySnapshotSchema,
 } = await import("../../shared/factory");
-const { FactoryRunner } = await import("./runner");
+const { FactoryRunner, buildRepoLeaseKey } = await import("./runner");
+const { HostChecksManager: RealHostChecksManager } = await import("./host-checks");
+const { sanitizeSlug } = await import("./local-preview");
 const { NO_CHECK_RUNS_UNVERIFIED_NOTE, approvePlan, createRun, recordPlan } = await import("./state-machine");
 const { FactoryStore } = await import("./store");
 const { createFactoryTools } = await import("./tools");
@@ -248,8 +250,22 @@ function createFakePaseo(
 }
 
 function createFakeHostChecks(overrides: {
-  runHostCheck?: (opts: { runId: string; cwd: string; command: string }) => Promise<FactoryCheckRun>;
-  syncHybridPreview?: (opts: { runId: string; cwd: string; settings: FactorySettings }) => Promise<FactoryPreview>;
+  runHostCheck?: (opts: {
+    runId: string;
+    cwd: string;
+    command: string;
+    repoId?: string;
+    repoName?: string;
+  }) => Promise<FactoryCheckRun>;
+  syncHybridPreview?: (opts: {
+    runId: string;
+    leaseKey?: string;
+    cwd: string;
+    settings: FactorySettings;
+    previewEnvId?: string | null;
+    extraEnv?: Record<string, string>;
+    networkAlias?: string;
+  }) => Promise<FactoryPreview>;
   collectWorktreeDiff?: (opts: { cwd: string; baseSha?: string | null }) => Promise<FactoryDiff>;
 } = {}) {
   const releasedRunIds: string[] = [];
@@ -257,7 +273,13 @@ function createFakeHostChecks(overrides: {
   let checkSeq = 0;
 
   const manager = {
-    runHostCheck: async (opts: { runId: string; cwd: string; command: string }): Promise<FactoryCheckRun> => {
+    runHostCheck: async (opts: {
+      runId: string;
+      cwd: string;
+      command: string;
+      repoId?: string;
+      repoName?: string;
+    }): Promise<FactoryCheckRun> => {
       if (overrides.runHostCheck) return overrides.runHostCheck(opts);
       checkSeq += 1;
       return {
@@ -273,9 +295,19 @@ function createFakeHostChecks(overrides: {
         logUrl: `http://127.0.0.1:49999/logs/check-${checkSeq}`,
         at: "2026-04-01T10:02:00.000Z",
         source: "local-host",
+        ...(opts.repoId ? { repoId: opts.repoId } : {}),
+        ...(opts.repoName ? { repoName: opts.repoName } : {}),
       };
     },
-    syncHybridPreview: async (opts: { runId: string; cwd: string; settings: FactorySettings }): Promise<FactoryPreview> => {
+    syncHybridPreview: async (opts: {
+      runId: string;
+      leaseKey?: string;
+      cwd: string;
+      settings: FactorySettings;
+      previewEnvId?: string | null;
+      extraEnv?: Record<string, string>;
+      networkAlias?: string;
+    }): Promise<FactoryPreview> => {
       if (overrides.syncHybridPreview) return overrides.syncHybridPreview(opts);
       return {
         status: "unavailable",
@@ -2531,4 +2563,1380 @@ test("getSessionDetail normalizes Paseo timeline entries, enforces run ownership
   assert.equal(degraded.slot, "reviewer");
   assert.equal(degraded.entries.length, 0);
   assert.equal(degraded.error, "daemon offline");
+});
+
+test("multi-repo startRun via projectGroupId and ad-hoc projectIds orders members, inherits envs, prepares all workspaces, and shares branch names", async (t) => {
+  const dir = await makeTempDir(t);
+  const store = new FactoryStore(join(dir, "runs.json"));
+  const hostChecks = createFakeHostChecks();
+  const invPreparedIds: string[] = [];
+  const worktreeCalls: Array<{
+    projectId: string;
+    branchNameOverride?: string;
+    worktreeSlugOverride?: string;
+    baseBranch?: string | null;
+  }> = [];
+
+  const projectNames: Record<string, string> = {
+    "proj-be": "songjian-api",
+    "proj-fe": "songjian-web",
+    "proj-shared": "songjian-sdk",
+  };
+
+  let runner!: InstanceType<typeof FactoryRunner>;
+  const { paseo, sentPrompts } = createFakePaseo(
+    () => runner.getToolHandlers(),
+    async ({ agentId, slot, handlers }) => {
+      if (slot === "planner") {
+        await handlers.onSubmitPlan(agentId, {
+          summary: "Coordinate API + Web export feature",
+          steps: ["Add backend endpoint", "Add frontend export button"],
+          acceptance: ["Both repos pass checks"],
+          commands: ["npm test"],
+          affectedAreas: ["backend/src/export.ts", "frontend/src/Export.tsx"],
+          questions: [],
+        });
+      } else if (slot === "builder") {
+        await handlers.onSubmitBuild(agentId, {
+          summary: "Implemented across repos",
+          changedFiles: ["backend/src/export.ts", "frontend/src/Export.tsx"],
+          commitSha: "b".repeat(40),
+        });
+      } else if (slot === "reviewer") {
+        await handlers.onSubmitReview(agentId, {
+          verdict: "approved",
+          summary: "Cross-repo contract verified",
+          blockers: [],
+          advisories: [],
+          unverified: [],
+          commitSha: "b".repeat(40),
+        });
+      }
+    },
+  );
+
+  const settings: FactorySettings = {
+    ...DEFAULT_FACTORY_SETTINGS,
+    dockerEnvironments: [
+      {
+        id: "zy-preview",
+        name: "zy-preview-vm",
+        role: "preview",
+        mode: "ssh",
+        sshHost: "uc-preview",
+        baseDir: "/srv/zy-preview",
+        previewDomain: "preview.example.local",
+        composeFile: "compose.yaml",
+        networkName: "paseo-preview-shared",
+        notes: "",
+        ttlMinutes: 120,
+      },
+      {
+        id: "zy-staging",
+        name: "zy-staging-vm",
+        role: "staging",
+        mode: "ssh",
+        sshHost: "uc-staging",
+        baseDir: "/srv/zy-staging",
+        previewDomain: "staging.example.local",
+        composeFile: "compose.yaml",
+        networkName: "paseo-preview-shared",
+        notes: "",
+        ttlMinutes: 240,
+      },
+    ],
+    projectGroups: [
+      {
+        id: "grp-songjian",
+        name: "送检系统",
+        description: "前后端联动",
+        previewEnvId: "zy-preview",
+        stagingEnvId: "zy-staging",
+        notes: "",
+        members: [
+          // Intentionally unordered to confirm runner sorts by order
+          {
+            projectId: "proj-fe",
+            alias: "frontend",
+            role: "frontend",
+            order: 2,
+            baseBranch: "develop",
+            envTemplates: { VITE_API_BASE_URL: "{{backend.previewUrl}}" },
+          },
+          {
+            projectId: "proj-be",
+            alias: "backend",
+            role: "backend",
+            order: 0,
+            baseBranch: "main",
+            envTemplates: {},
+          },
+        ],
+      },
+    ],
+  };
+
+  runner = new FactoryRunner({
+    settings: async () => settings,
+    store,
+    hostChecks: hostChecks.manager,
+    prepareInvestigation: async (input) => {
+      const pid = input.projectId ?? "proj-be";
+      invPreparedIds.push(pid);
+      return {
+        projectId: pid,
+        projectName: projectNames[pid] ?? pid,
+        projectCwd: join(dir, "main", pid),
+        workspaceId: `ws-inv-${pid}`,
+        workspaceName: `${projectNames[pid] ?? pid} (inv)`,
+        cwd: join(dir, "main", pid),
+        isGitRepo: true,
+        branch: "main",
+        baseSha: "a".repeat(40),
+        worktreeIsolated: false,
+        verificationCommands: [`npm test -- ${pid}`],
+      };
+    },
+    prepareWorktree: async (input) => {
+      worktreeCalls.push({
+        projectId: input.projectId,
+        branchNameOverride: input.branchNameOverride,
+        worktreeSlugOverride: input.worktreeSlugOverride,
+        baseBranch: input.baseBranch,
+      });
+      return {
+        projectId: input.projectId,
+        projectName: projectNames[input.projectId] ?? input.projectId,
+        projectCwd: join(dir, "main", input.projectId),
+        workspaceId: `ws-wt-${input.projectId}`,
+        workspaceName: `${projectNames[input.projectId] ?? input.projectId} (wt)`,
+        cwd: join(dir, "wt", input.projectId),
+        branch: input.branchNameOverride ?? "factory/fallback",
+        baseSha: "a".repeat(40),
+        ownershipToken: `tok-${input.projectId}`,
+        verificationCommands: [`npm test -- ${input.projectId}`],
+        warmup: { status: "skipped", reason: "no_node_modules", symlinkPath: null, targetPath: null, lockfile: null },
+      };
+    },
+    now: makeClock(),
+  });
+  t.after(async () => {
+    await runner.close();
+  });
+
+  // 1. Launch via projectGroupId
+  const groupRun = await runner.startRun(
+    {
+      projectGroupId: "grp-songjian",
+      title: "联动导出功能",
+      requirement: "后端加接口、前端加按钮",
+    },
+    paseo,
+  );
+  assert.equal(groupRun.projectGroupId, "grp-songjian");
+  assert.equal(groupRun.projectGroupName, "送检系统");
+  assert.equal(groupRun.previewEnvId, "zy-preview");
+  assert.equal(groupRun.previewEnvName, "zy-preview-vm");
+  assert.equal(groupRun.stagingEnvId, "zy-staging");
+  assert.equal(groupRun.stagingEnvName, "zy-staging-vm");
+  assert.deepEqual(invPreparedIds, ["proj-be", "proj-fe"], "group members must be prepared in order");
+  assert.deepEqual(
+    groupRun.repos.map((r) => r.alias),
+    ["backend", "frontend"],
+  );
+
+  await runner.waitForIdle(groupRun.id);
+  const finishedGroup = await runner.getRun(groupRun.id);
+  assert.ok(finishedGroup);
+  assert.equal(finishedGroup.phase, "review");
+  assert.equal(finishedGroup.status, "ready");
+  assert.equal(worktreeCalls.length, 2);
+  assert.equal(
+    worktreeCalls[0]!.branchNameOverride,
+    worktreeCalls[1]!.branchNameOverride,
+    "all repos in a multi-repo run must share the exact same branch name",
+  );
+  assert.ok(worktreeCalls[0]!.branchNameOverride?.startsWith("factory/"));
+  assert.notEqual(worktreeCalls[0]!.worktreeSlugOverride, worktreeCalls[1]!.worktreeSlugOverride);
+  assert.equal(worktreeCalls[0]!.baseBranch, "main");
+  assert.equal(worktreeCalls[1]!.baseBranch, "develop");
+  assert.equal(finishedGroup.repos[0]?.worktreeIsolated, true);
+  assert.equal(finishedGroup.repos[1]?.worktreeIsolated, true);
+  assert.equal(finishedGroup.repos[0]?.branch, finishedGroup.repos[1]?.branch);
+  assert.ok(sentPrompts.some((p) => p.prompt.includes("送检系统") && p.prompt.includes("[backend]") && p.prompt.includes("[frontend]")));
+
+  // 2. Launch via ad-hoc projectIds
+  invPreparedIds.length = 0;
+  const adhocRun = await runner.startRun(
+    {
+      projectIds: ["proj-shared", "proj-be", "proj-fe"],
+      title: "临时三仓联调",
+      requirement: "升级公共类型并同步前后端",
+      skipPlanConfirm: false,
+    },
+    paseo,
+  );
+  assert.equal(adhocRun.projectGroupId, null);
+  assert.equal(adhocRun.projectId, "proj-shared");
+  assert.deepEqual(invPreparedIds, ["proj-shared", "proj-be", "proj-fe"]);
+  assert.deepEqual(
+    adhocRun.repos.map((r) => r.projectId),
+    ["proj-shared", "proj-be", "proj-fe"],
+  );
+  assert.deepEqual(
+    adhocRun.repos.map((r) => r.alias),
+    ["songjian-sdk", "songjian-api", "songjian-web"],
+  );
+  await runner.waitForIdle(adhocRun.id);
+});
+
+test("multi-repo ensureWorktreeForBuild rolls back already-created worktrees when a later repo fails", async (t) => {
+  const dir = await makeTempDir(t);
+  const store = new FactoryStore(join(dir, "runs.json"));
+  const hostChecks = createFakeHostChecks();
+  const discardedWorkspaces: Array<{ workspaceId: string; cwd: string; branch?: string | null; token?: string | null }> = [];
+
+  let runner!: InstanceType<typeof FactoryRunner>;
+  const { paseo } = createFakePaseo(
+    () => runner.getToolHandlers(),
+    async ({ agentId, slot, handlers }) => {
+      if (slot === "planner") {
+        await handlers.onSubmitPlan(agentId, {
+          summary: "Two-repo plan",
+          steps: ["Update backend", "Update frontend"],
+          acceptance: ["Both pass"],
+          commands: ["npm test"],
+          affectedAreas: ["backend", "frontend"],
+          questions: [],
+        });
+      }
+    },
+  );
+
+  runner = new FactoryRunner({
+    settings: async () => DEFAULT_FACTORY_SETTINGS,
+    store,
+    hostChecks: hostChecks.manager,
+    prepareInvestigation: async (input) => {
+      const pid = input.projectId ?? "proj-be";
+      return {
+        projectId: pid,
+        projectName: pid === "proj-be" ? "backend-api" : "frontend-web",
+        projectCwd: join(dir, "main", pid),
+        workspaceId: `ws-inv-${pid}`,
+        workspaceName: `${pid} (inv)`,
+        cwd: join(dir, "main", pid),
+        isGitRepo: true,
+        branch: "main",
+        baseSha: "a".repeat(40),
+        worktreeIsolated: false,
+        verificationCommands: ["npm test"],
+      };
+    },
+    prepareWorktree: async (input) => {
+      if (input.projectId === "proj-fe") {
+        throw new Error("disk full creating frontend worktree");
+      }
+      return {
+        projectId: input.projectId,
+        projectName: "backend-api",
+        projectCwd: join(dir, "main", input.projectId),
+        workspaceId: "ws-wt-be-rollback",
+        workspaceName: "backend-api (wt)",
+        cwd: join(dir, "wt", "proj-be"),
+        branch: input.branchNameOverride ?? "factory/shared-rb",
+        baseSha: "a".repeat(40),
+        ownershipToken: "tok-be-rb",
+        verificationCommands: ["npm test"],
+        warmup: { status: "skipped", reason: "no_node_modules", symlinkPath: null, targetPath: null, lockfile: null },
+      };
+    },
+    discard: async (input) => {
+      discardedWorkspaces.push({
+        workspaceId: input.workspaceId,
+        cwd: input.cwd,
+        branch: input.branch,
+        token: input.ownershipToken,
+      });
+      return { cleaned: true };
+    },
+    now: makeClock(),
+  });
+  t.after(async () => {
+    await runner.close();
+  });
+
+  const started = await runner.startRun(
+    {
+      projectIds: ["proj-be", "proj-fe"],
+      title: "Rollback test",
+      requirement: "Verify worktree rollback on partial failure",
+      skipPlanConfirm: true,
+    },
+    paseo,
+  );
+  await runner.waitForIdle(started.id);
+
+  const failed = await runner.getRun(started.id);
+  assert.ok(failed);
+  assert.equal(failed.status, "failed");
+  assert.match(failed.lastError ?? "", /disk full creating frontend worktree/);
+  assert.equal(failed.worktreeIsolated, false, "run must not mark worktreeIsolated after rollback");
+  assert.equal(discardedWorkspaces.length, 1, "already-created backend worktree must be rolled back");
+  assert.equal(discardedWorkspaces[0]?.workspaceId, "ws-wt-be-rollback");
+  assert.equal(discardedWorkspaces[0]?.token, "tok-be-rb");
+});
+
+test("multi-repo runChecks(repoId), chained withPreview env propagation, getDiff(repoId), and discardRun cleanup", async (t) => {
+  const dir = await makeTempDir(t);
+  const store = new FactoryStore(join(dir, "runs.json"));
+  const checkCalls: Array<{ cwd: string; command: string; repoId?: string; repoName?: string }> = [];
+  const previewSyncCalls: Array<{
+    leaseKey?: string;
+    cwd: string;
+    extraEnv?: Record<string, string>;
+    networkAlias?: string;
+  }> = [];
+  const diffCwds: string[] = [];
+  const discardedWorkspaces: string[] = [];
+
+  const hostChecks = createFakeHostChecks({
+    runHostCheck: async (opts) => {
+      checkCalls.push({ cwd: opts.cwd, command: opts.command, repoId: opts.repoId, repoName: opts.repoName });
+      return {
+        id: `chk-${checkCalls.length}`,
+        command: opts.command,
+        kind: "test",
+        exitCode: 0,
+        passed: 5,
+        failed: 0,
+        skipped: 0,
+        durationMs: 90,
+        summary: `passed in ${opts.repoName ?? "single"}`,
+        logUrl: null,
+        at: "2026-12-17T08:10:00.000Z",
+        source: "local-host",
+        repoId: opts.repoId ?? null,
+        repoName: opts.repoName ?? null,
+      };
+    },
+    syncHybridPreview: async (opts) => {
+      previewSyncCalls.push({
+        leaseKey: opts.leaseKey,
+        cwd: opts.cwd,
+        extraEnv: opts.extraEnv ? { ...opts.extraEnv } : undefined,
+        networkAlias: opts.networkAlias,
+      });
+      const isBackend = opts.cwd.endsWith("proj-be");
+      return {
+        status: "ready",
+        source: "remote-docker",
+        url: isBackend
+          ? "http://run-be.preview.example.local"
+          : "http://run-fe.preview.example.local",
+        note: isBackend ? "Backend live" : "Frontend live",
+        updatedAt: "2026-12-17T08:11:00.000Z",
+      };
+    },
+    collectWorktreeDiff: async ({ cwd, baseSha }) => {
+      diffCwds.push(cwd);
+      const isBackend = cwd.endsWith("proj-be");
+      return {
+        branch: "factory/shared-chain",
+        baseSha: baseSha ?? null,
+        stat: isBackend ? "1 file changed, 20 insertions(+)" : "1 file changed, 15 insertions(+)",
+        files: [
+          isBackend
+            ? { path: "src/api.ts", status: "M", insertions: 20, deletions: 0 }
+            : { path: "src/App.tsx", status: "M", insertions: 15, deletions: 0 },
+        ],
+        patch: isBackend ? "+api()" : "+<App />",
+        truncated: false,
+      };
+    },
+  });
+
+  let runner!: InstanceType<typeof FactoryRunner>;
+  const { paseo } = createFakePaseo(
+    () => runner.getToolHandlers(),
+    async ({ agentId, slot, handlers }) => {
+      if (slot === "planner") {
+        await handlers.onSubmitPlan(agentId, {
+          summary: "Chain preview plan",
+          steps: ["Backend", "Frontend"],
+          acceptance: ["Both verified"],
+          commands: ["npm test"],
+          affectedAreas: ["src/api.ts", "src/App.tsx"],
+          questions: [],
+        });
+      } else if (slot === "builder") {
+        // Run targeted check in frontend repo specifically
+        const feCheck = await handlers.onRunChecks(agentId, {
+          repoId: "frontend",
+          command: "npm run build",
+          withPreview: false,
+        });
+        assert.equal(feCheck.exitCode, 0);
+        // Run targeted check in backend repo
+        const beCheck = await handlers.onRunChecks(agentId, {
+          repoId: "backend",
+          command: "pytest",
+          withPreview: false,
+        });
+        assert.equal(beCheck.exitCode, 0);
+        await handlers.onSubmitBuild(agentId, {
+          summary: "Built both",
+          changedFiles: ["backend/src/api.ts", "frontend/src/App.tsx"],
+          commitSha: "b".repeat(40),
+        });
+      } else if (slot === "reviewer") {
+        await handlers.onSubmitReview(agentId, {
+          verdict: "approved",
+          summary: "Approved",
+          blockers: [],
+          advisories: [],
+          unverified: [],
+          commitSha: "b".repeat(40),
+        });
+      }
+    },
+  );
+
+  const settings: FactorySettings = {
+    ...DEFAULT_FACTORY_SETTINGS,
+    cleanupWorktreeOnFinish: true,
+    dockerEnvironments: [
+      {
+        id: "zy-preview",
+        name: "zy-preview-vm",
+        role: "preview",
+        mode: "ssh",
+        sshHost: "uc-preview",
+        baseDir: "/srv/zy-preview",
+        previewDomain: "preview.example.local",
+        composeFile: "compose.yaml",
+        networkName: "paseo-preview-shared",
+        notes: "",
+        ttlMinutes: 120,
+      },
+    ],
+    projectGroups: [
+      {
+        id: "grp-chain",
+        name: "联动预览组",
+        description: "",
+        previewEnvId: "zy-preview",
+        stagingEnvId: null,
+        notes: "",
+        members: [
+          { projectId: "proj-be", alias: "backend", role: "backend", order: 0, envTemplates: {} },
+          {
+            projectId: "proj-fe",
+            alias: "frontend",
+            role: "frontend",
+            order: 1,
+            envTemplates: {
+              VITE_API_BASE_URL: "{{backend.previewUrl}}",
+              INTERNAL_BACKEND_HOST: "{{backend.serviceHost}}",
+            },
+          },
+        ],
+      },
+    ],
+  };
+
+  runner = new FactoryRunner({
+    settings: async () => settings,
+    store,
+    hostChecks: hostChecks.manager,
+    prepareInvestigation: async (input) => {
+      const pid = input.projectId ?? "proj-be";
+      return {
+        projectId: pid,
+        projectName: pid === "proj-be" ? "songjian-api" : "songjian-web",
+        projectCwd: join(dir, "main", pid),
+        workspaceId: `ws-inv-${pid}`,
+        workspaceName: `${pid}-inv`,
+        cwd: join(dir, "main", pid),
+        isGitRepo: true,
+        branch: "main",
+        baseSha: "a".repeat(40),
+        worktreeIsolated: false,
+        verificationCommands: ["npm test"],
+      };
+    },
+    prepareWorktree: async (input) => ({
+      projectId: input.projectId,
+      projectName: input.projectId === "proj-be" ? "songjian-api" : "songjian-web",
+      projectCwd: join(dir, "main", input.projectId),
+      workspaceId: `ws-wt-${input.projectId}`,
+      workspaceName: `${input.projectId}-wt`,
+      cwd: join(dir, "wt", input.projectId),
+      branch: input.branchNameOverride ?? "factory/shared-chain",
+      baseSha: "a".repeat(40),
+      ownershipToken: `tok-${input.projectId}`,
+      verificationCommands: ["npm test"],
+      warmup: { status: "skipped", reason: "no_node_modules", symlinkPath: null, targetPath: null, lockfile: null },
+    }),
+    discard: async (input) => {
+      discardedWorkspaces.push(input.workspaceId);
+      return { cleaned: true };
+    },
+    now: makeClock(),
+  });
+  t.after(async () => {
+    await runner.close();
+  });
+
+  const started = await runner.startRun(
+    { projectGroupId: "grp-chain", title: "Chain Preview", requirement: "Verify chained preview & diff" },
+    paseo,
+  );
+  await runner.waitForIdle(started.id);
+
+  // Verify builder's repo-specific checks ran in exact cwds
+  assert.equal(checkCalls.length, 2);
+  assert.equal(checkCalls[0]?.cwd, join(dir, "wt", "proj-fe"));
+  assert.equal(checkCalls[0]?.command, "npm run build");
+  assert.equal(checkCalls[0]?.repoId, "proj-fe");
+  assert.equal(checkCalls[1]?.cwd, join(dir, "wt", "proj-be"));
+  assert.equal(checkCalls[1]?.command, "pytest");
+  assert.equal(checkCalls[1]?.repoId, "proj-be");
+
+  // Trigger explicit chained preview sync via runChecks({ withPreview: true })
+  previewSyncCalls.length = 0;
+  const { run: afterChainedPreview } = await runner.runChecks(
+    { runId: started.id, command: "npm test", withPreview: true },
+    paseo,
+  );
+  assert.equal(previewSyncCalls.length, 2, "chained preview sync must sync backend then frontend");
+  assert.equal(previewSyncCalls[0]?.cwd, join(dir, "wt", "proj-be"));
+  assert.equal(previewSyncCalls[0]?.extraEnv, undefined);
+  assert.ok(previewSyncCalls[0]?.networkAlias?.startsWith("paseo-"));
+
+  assert.equal(previewSyncCalls[1]?.cwd, join(dir, "wt", "proj-fe"));
+  assert.equal(previewSyncCalls[1]?.extraEnv?.VITE_API_BASE_URL, "http://run-be.preview.example.local");
+  assert.equal(previewSyncCalls[1]?.extraEnv?.PASEO_PEER_BACKEND_URL, "http://run-be.preview.example.local");
+  assert.equal(previewSyncCalls[1]?.extraEnv?.PASEO_PEER_BACKEND_HOST, previewSyncCalls[0]?.networkAlias);
+  assert.equal(previewSyncCalls[1]?.extraEnv?.INTERNAL_BACKEND_HOST, previewSyncCalls[0]?.networkAlias);
+
+  assert.equal(
+    afterChainedPreview.preview?.url,
+    "http://run-fe.preview.example.local",
+    "top-level run.preview must select frontend ready preview",
+  );
+  assert.equal(afterChainedPreview.repos[0]?.preview?.url, "http://run-be.preview.example.local");
+  assert.equal(afterChainedPreview.repos[1]?.preview?.url, "http://run-fe.preview.example.local");
+
+  // Verify getDiff(repoId) fetches each repo independently
+  diffCwds.length = 0;
+  const beDiff = await runner.getDiff({ runId: started.id, repoId: "backend" });
+  assert.equal(beDiff.files[0]?.path, "src/api.ts");
+  const feDiff = await runner.getDiff({ runId: started.id, repoId: "proj-fe" });
+  assert.equal(feDiff.files[0]?.path, "src/App.tsx");
+  assert.deepEqual(diffCwds, [join(dir, "wt", "proj-be"), join(dir, "wt", "proj-fe")]);
+
+  // Verify discardRun cleans ALL repos' isolated worktrees & releases previews
+  await runner.discardRun(
+    { runId: started.id, expectedRevision: afterChainedPreview.revision, reason: "Cancel multi-repo test" },
+    paseo,
+  );
+  assert.deepEqual(
+    discardedWorkspaces.sort(),
+    ["ws-wt-proj-be", "ws-wt-proj-fe"],
+    "discardRun must clean all isolated repo worktrees",
+  );
+  assert.ok(hostChecks.releasedRunIds.includes(started.id), "discardRun must release run previews");
+});
+
+test("multi-repo Autopilot opens cross-linked PRs in order, skips untouched repo, polls CI, merges in order, cleans up all repos, and round-trips through FactoryStore", async (t) => {
+  const dir = await makeTempDir(t);
+  const runsPath = join(dir, "factory-runs.json");
+  const store = new FactoryStore(runsPath);
+  const hostChecks = createFakeHostChecks();
+
+  const openedPrOrder: Array<{ cwd: string; prBody?: string | null }> = [];
+  const ciPollCounts = new Map<string, number>();
+  const mergedOrder: Array<{ cwd: string; prNumber: number | null }> = [];
+  const discardedUntouched: string[] = [];
+  const leadMessages: string[] = [];
+
+  const projectNames: Record<string, string> = {
+    "proj-be": "songjian-api",
+    "proj-fe": "songjian-web",
+    "proj-docs": "songjian-docs",
+  };
+
+  let runner!: InstanceType<typeof FactoryRunner>;
+  const { paseo } = createFakePaseo(
+    () => runner.getToolHandlers(),
+    async ({ agentId, slot, handlers }) => {
+      if (slot === "builder") {
+        await handlers.onRunChecks(agentId, { repoId: "backend", command: "npm test", withPreview: false });
+        await handlers.onRunChecks(agentId, { repoId: "frontend", command: "npm test", withPreview: false });
+        await handlers.onSubmitBuild(agentId, {
+          summary: "Implemented backend API and frontend UI (docs unchanged)",
+          changedFiles: ["backend/src/route.ts", "frontend/src/View.tsx"],
+          commitSha: "c".repeat(40),
+        });
+      } else if (slot === "reviewer") {
+        await handlers.onSubmitReview(agentId, {
+          verdict: "approved",
+          summary: "Cross-repo changes verified cleanly",
+          blockers: [],
+          advisories: [],
+          unverified: [],
+          commitSha: "c".repeat(40),
+        });
+      }
+    },
+  );
+
+  const originalRef = paseo.agents.ref.bind(paseo.agents);
+  (paseo.agents as unknown as { ref: (id: string) => unknown }).ref = (agentId: string) => {
+    if (agentId === "lead-multi-chat") {
+      return {
+        id: agentId,
+        refresh: async () => ({ agent: { id: agentId, status: "idle", archivedAt: null } }),
+        send: async (msg: string) => {
+          leadMessages.push(msg);
+        },
+        waitForFinish: async () => ({ status: "idle" }),
+        reload: async () => null,
+      };
+    }
+    return originalRef(agentId);
+  };
+
+  const settings: FactorySettings = {
+    ...DEFAULT_FACTORY_SETTINGS,
+    autoMergePr: true,
+    prMergeMethod: "squash",
+    deleteRemoteBranchOnMerge: true,
+    cleanupWorktreeOnFinish: true,
+    releasePreviewOnFinish: true,
+    projectGroups: [
+      {
+        id: "grp-3repo",
+        name: "三仓全自动组合",
+        description: "",
+        previewEnvId: null,
+        stagingEnvId: null,
+        notes: "",
+        members: [
+          { projectId: "proj-be", alias: "backend", role: "backend", order: 0, envTemplates: {} },
+          { projectId: "proj-fe", alias: "frontend", role: "frontend", order: 1, envTemplates: {} },
+          { projectId: "proj-docs", alias: "docs", role: "shared", order: 2, envTemplates: {} },
+        ],
+      },
+    ],
+  };
+
+  runner = new FactoryRunner({
+    settings: async () => settings,
+    store,
+    hostChecks: hostChecks.manager,
+    prepareInvestigation: async (input) => {
+      const pid = input.projectId ?? "proj-be";
+      return {
+        projectId: pid,
+        projectName: projectNames[pid] ?? pid,
+        projectCwd: join(dir, "main", pid),
+        workspaceId: `ws-inv-${pid}`,
+        workspaceName: `${pid}-inv`,
+        cwd: join(dir, "main", pid),
+        isGitRepo: true,
+        branch: "main",
+        baseSha: "a".repeat(40),
+        worktreeIsolated: false,
+        verificationCommands: ["npm test"],
+      };
+    },
+    prepareWorktree: async (input) => ({
+      projectId: input.projectId,
+      projectName: projectNames[input.projectId] ?? input.projectId,
+      projectCwd: join(dir, "main", input.projectId),
+      workspaceId: `ws-wt-${input.projectId}`,
+      workspaceName: `${input.projectId}-wt`,
+      cwd: join(dir, "wt", input.projectId),
+      branch: input.branchNameOverride ?? "factory/multi-auto",
+      baseSha: "a".repeat(40),
+      ownershipToken: `tok-${input.projectId}`,
+      verificationCommands: ["npm test"],
+      warmup: { status: "skipped", reason: "no_node_modules", symlinkPath: null, targetPath: null, lockfile: null },
+    }),
+    // Fake git exec for hasRepoGitChanges: backend & frontend have changes, docs is untouched
+    exec: async (cmd, args, cwd) => {
+      if (cmd === "git" && args.includes("status") && args.includes("--porcelain")) {
+        if (cwd.endsWith("proj-docs")) {
+          return { stdout: "", stderr: "" };
+        }
+        return { stdout: " M src/changed.ts\n", stderr: "" };
+      }
+      if (cmd === "git" && args.includes("rev-parse") && args.includes("HEAD")) {
+        return { stdout: "a".repeat(40) + "\n", stderr: "" };
+      }
+      return { stdout: "", stderr: "" };
+    },
+    openOrUpdatePr: async ({ run, prBody }) => {
+      openedPrOrder.push({ cwd: run.cwd, prBody });
+      const isBackend = run.cwd.endsWith("proj-be");
+      return {
+        platform: "github",
+        prUrl: isBackend
+          ? "https://github.com/org/songjian-api/pull/301"
+          : "https://github.com/org/songjian-web/pull/402",
+        prNumber: isBackend ? 301 : 402,
+        branch: run.branch ?? "factory/multi-auto",
+        commitSha: "c".repeat(40),
+      };
+    },
+    checkPrCiStatus: async ({ cwd }) => {
+      const count = (ciPollCounts.get(cwd) ?? 0) + 1;
+      ciPollCounts.set(cwd, count);
+      // Backend returns pending on first poll, passed on second; frontend passes immediately
+      if (cwd.endsWith("proj-be") && count === 1) {
+        return {
+          state: "pending",
+          passedCount: 0,
+          failedChecks: [],
+          pendingChecks: ["ci-test"],
+          summary: "CI 运行中（1 项进行中）",
+        };
+      }
+      return {
+        state: "passed",
+        passedCount: 2,
+        failedChecks: [],
+        pendingChecks: [],
+        summary: "CI 全部通过（2 项）",
+      };
+    },
+    mergePrAndCleanup: async (input) => {
+      mergedOrder.push({ cwd: input.run.cwd, prNumber: input.prNumber });
+      return {
+        mode: "push-pr",
+        targetBranch: "main",
+        prUrl: input.prUrl,
+        prPlatform: input.platform,
+        prNumber: input.prNumber,
+        commitSha: "c".repeat(40),
+        merged: true,
+        remoteBranchDeleted: true,
+        worktreeCleaned: true,
+        workspaceArchived: true,
+        previewReleased: true,
+        summary: `已自动合并 PR #${input.prNumber}`,
+        at: "2026-12-17T08:40:00.000Z",
+      };
+    },
+    discard: async (input) => {
+      discardedUntouched.push(input.workspaceId);
+      return { cleaned: true };
+    },
+    ciPollIntervalMs: 5,
+    ciPollMaxAttempts: 5,
+    now: makeClock(),
+  });
+  t.after(async () => {
+    await runner.close();
+  });
+
+  const autopilot = runner.getToolHandlers().autopilot!;
+  const launched = await autopilot.onLaunchAutopilot(
+    {
+      sourceAgentId: "lead-multi-chat",
+      workspaceId: "ws-chat-multi",
+      projectGroupId: "grp-3repo",
+      title: "三仓自动交付",
+      requirement: "后端加接口、前端接接口、文档无改动",
+      approvedPlan: {
+        summary: "Multi-repo autopilot plan",
+        executionKind: "git-code",
+        steps: ["Backend route", "Frontend view"],
+        acceptance: ["Both PRs merged in order"],
+        commands: ["npm test"],
+        affectedAreas: ["backend/src/route.ts", "frontend/src/View.tsx"],
+        questions: [],
+      },
+      autoMergePr: true,
+    },
+    paseo,
+  );
+  assert.equal(launched.phase, "build");
+  assert.equal(launched.repos.length, 3);
+
+  await runner.waitForIdle(launched.id);
+  await new Promise((resolve) => setTimeout(resolve, 15));
+
+  const done = await runner.getRun(launched.id);
+  assert.ok(done);
+  assert.equal(done.phase, "done");
+  assert.equal(done.status, "done");
+
+  // Cross-linked PR creation order: backend first, frontend second referencing backend PR URL, docs skipped
+  assert.equal(openedPrOrder.length, 2, "untouched docs repo must not open a PR");
+  assert.equal(openedPrOrder[0]?.cwd, join(dir, "wt", "proj-be"));
+  assert.equal(openedPrOrder[1]?.cwd, join(dir, "wt", "proj-fe"));
+  assert.match(
+    openedPrOrder[1]?.prBody ?? "",
+    /https:\/\/github\.com\/org\/songjian-api\/pull\/301/,
+    "frontend PR body must cross-link upstream backend PR URL",
+  );
+
+  // CI polled across both opened PRs (backend polled twice, frontend polled once and cached passed)
+  assert.equal(ciPollCounts.get(join(dir, "wt", "proj-be")), 2);
+  assert.equal(ciPollCounts.get(join(dir, "wt", "proj-fe")), 1);
+
+  // Merged strictly in order: backend then frontend
+  assert.deepEqual(mergedOrder, [
+    { cwd: join(dir, "wt", "proj-be"), prNumber: 301 },
+    { cwd: join(dir, "wt", "proj-fe"), prNumber: 402 },
+  ]);
+
+  // Untouched repo worktree cleaned + previews released
+  assert.deepEqual(discardedUntouched, ["ws-wt-proj-docs"]);
+  assert.ok(hostChecks.releasedRunIds.includes(launched.id));
+
+  // Delivery receipts synced onto delivery.repos & run.repos
+  assert.equal(done.delivery?.merged, true);
+  assert.equal(done.delivery?.worktreeCleaned, true);
+  assert.equal(done.delivery?.previewReleased, true);
+  assert.equal(done.delivery?.repos?.length, 3);
+  const docsDelivery = done.delivery?.repos?.find((r) => r.projectId === "proj-docs");
+  assert.equal(docsDelivery?.skipped, true);
+  assert.equal(docsDelivery?.worktreeCleaned, true);
+
+  assert.equal(done.repos[0]?.prNumber, 301);
+  assert.equal(done.repos[0]?.merged, true);
+  assert.equal(done.repos[1]?.prNumber, 402);
+  assert.equal(done.repos[1]?.merged, true);
+  assert.equal(done.repos[2]?.prNumber, null);
+  assert.equal(done.repos[2]?.worktreeCleaned, true);
+
+  assert.equal(leadMessages.length, 1);
+  assert.match(leadMessages[0]!, /全自动多仓交付完成/);
+  assert.match(leadMessages[0]!, /pull\/301/);
+  assert.match(leadMessages[0]!, /pull\/402/);
+
+  // Persist & reload round-trip through FactoryStore
+  const reloadedRuns = await new FactoryStore(runsPath).load();
+  const reloaded = reloadedRuns.find((r) => r.id === launched.id);
+  assert.ok(reloaded, "multi-repo run must persist and reload cleanly via FactoryStore");
+  assert.equal(reloaded.projectGroupId, "grp-3repo");
+  assert.equal(reloaded.projectGroupName, "三仓全自动组合");
+  assert.equal(reloaded.repos.length, 3);
+  assert.equal(reloaded.repos[0]?.prNumber, 301);
+  assert.equal(reloaded.repos[1]?.prNumber, 402);
+  assert.equal(reloaded.repos[2]?.worktreeCleaned, true);
+  assert.equal(reloaded.delivery?.repos?.length, 3);
+});
+
+test("buildRepoLeaseKey produces collision-free <=32-char slugs for 36-char UUID runIds and releaseRunPreview preserves staging leases", async () => {
+  const runId = "f47ac10b-58cc-4372-a567-0e02b2c3d479";
+  const previewBackend = buildRepoLeaseKey("preview", runId, "backend");
+  const previewFrontend = buildRepoLeaseKey("preview", runId, "frontend");
+  const stagingBackend = buildRepoLeaseKey("staging", runId, "backend");
+  const stagingFrontend = buildRepoLeaseKey("staging", runId, "frontend");
+
+  const keys = [previewBackend, previewFrontend, stagingBackend, stagingFrontend];
+  for (const key of keys) {
+    assert.ok(key.length <= 27, `leaseKey must be <= 27 chars, got ${key.length}: ${key}`);
+    assert.equal(sanitizeSlug(key), key, `sanitizeSlug must not truncate or mutate leaseKey: ${key}`);
+  }
+  assert.equal(new Set(keys).size, 4, "preview/staging x backend/frontend leaseKeys must all be distinct");
+  assert.ok(previewBackend.startsWith("p-") && previewBackend.endsWith("-backend"));
+  assert.ok(previewFrontend.startsWith("p-") && previewFrontend.endsWith("-frontend"));
+  assert.ok(stagingBackend.startsWith("s-") && stagingBackend.endsWith("-backend"));
+  assert.ok(stagingFrontend.startsWith("s-") && stagingFrontend.endsWith("-frontend"));
+
+  // Even long >16-char aliases with identical prefix must remain <= 27 chars and collision-free
+  const longA = buildRepoLeaseKey("preview", runId, "inspection-system-backend-api");
+  const longB = buildRepoLeaseKey("preview", runId, "inspection-system-frontend-web");
+  assert.ok(longA.length <= 27 && longB.length <= 27);
+  assert.equal(sanitizeSlug(longA), longA);
+  assert.equal(sanitizeSlug(longB), longB);
+  assert.notEqual(longA, longB);
+
+  // HostChecksManager.releaseRunPreview must release p-<hash8>-* preview leases and NEVER touch s-<hash8>-* staging leases
+  const releasedProjectNames: string[] = [];
+  const manager = new RealHostChecksManager({
+    execFile: async (_file, args) => {
+      const cmd = args[args.length - 1] ?? "";
+      const match = /docker compose -p '([^']+)'/.exec(cmd);
+      if (match?.[1]) releasedProjectNames.push(match[1]);
+      return { stdout: "", stderr: "" };
+    },
+  });
+  const remoteLeases = (
+    manager as unknown as {
+      remoteLeases: Map<
+        string,
+        {
+          env: {
+            target: "remote-docker";
+            kind: "url";
+            status: "ready";
+            leaseId: string;
+            previewUrl: string;
+            hotReload: boolean;
+            remoteHost: string;
+            remoteBaseDir: string;
+            composeFile: string;
+            durationMs: number;
+            syncedAt: string;
+            expiresAt: string;
+            lastError: null;
+          };
+          settings: {
+            remoteDockerHost: string;
+            remoteBaseDir: string;
+            remotePreviewDomain: string;
+            remoteNetworkName: string;
+            previewTtlMinutes: number;
+          };
+        }
+      >;
+    }
+  ).remoteLeases;
+  const baseSettings = {
+    remoteDockerHost: "ssh://pve-preview",
+    remoteBaseDir: "/var/tmp/paseo-factory-runs",
+    remotePreviewDomain: "",
+    remoteNetworkName: "paseo-preview-shared",
+    previewTtlMinutes: 60,
+  };
+  for (const key of keys) {
+    remoteLeases.set(key, {
+      env: {
+        target: "remote-docker",
+        kind: "url",
+        status: "ready",
+        leaseId: key,
+        previewUrl: "http://192.168.48.50:32000",
+        hotReload: false,
+        remoteHost: key.startsWith("p-") ? "ssh://pve-preview" : "ssh://pve-staging",
+        remoteBaseDir: "/var/tmp/paseo-factory-runs",
+        composeFile: "compose.yaml",
+        durationMs: 100,
+        syncedAt: "2026-12-17T08:00:00.000Z",
+        expiresAt: "2026-12-17T09:00:00.000Z",
+        lastError: null,
+      },
+      settings: baseSettings,
+    });
+  }
+
+  await manager.releaseRunPreview(runId);
+
+  assert.equal(remoteLeases.has(previewBackend), false, "preview backend lease must be released");
+  assert.equal(remoteLeases.has(previewFrontend), false, "preview frontend lease must be released");
+  assert.equal(remoteLeases.has(stagingBackend), true, "staging backend lease must NOT be released");
+  assert.equal(remoteLeases.has(stagingFrontend), true, "staging frontend lease must NOT be released");
+  assert.deepEqual(
+    releasedProjectNames.sort(),
+    [`paseo-${previewBackend}`, `paseo-${previewFrontend}`].sort(),
+  );
+});
+
+test("multi-repo Preview & Staging produce distinct <=32-char leaseKeys and deployStaging falls back to projectCwd after acceptRun deletes worktrees", async (t) => {
+  const dir = await makeTempDir(t);
+  const store = new FactoryStore(join(dir, "runs.json"));
+  const mainBe = join(dir, "main", "proj-be");
+  const mainFe = join(dir, "main", "proj-fe");
+  const wtBe = join(dir, "wt", "proj-be");
+  const wtFe = join(dir, "wt", "proj-fe");
+  await mkdir(mainBe, { recursive: true });
+  await mkdir(mainFe, { recursive: true });
+  await mkdir(wtBe, { recursive: true });
+  await mkdir(wtFe, { recursive: true });
+
+  const previewSyncCalls: Array<{ leaseKey?: string; networkAlias?: string; cwd: string }> = [];
+  const stagingCalls: Array<{ leaseKey?: string; networkAlias?: string; cwd: string; extraEnv?: Record<string, string> }> = [];
+  const hostChecks = createFakeHostChecks({
+    syncHybridPreview: async (opts) => {
+      previewSyncCalls.push({
+        leaseKey: opts.leaseKey,
+        networkAlias: opts.networkAlias,
+        cwd: opts.cwd,
+      });
+      const isBe = opts.cwd.endsWith("proj-be");
+      return {
+        status: "ready",
+        source: "remote-docker",
+        url: isBe ? "http://192.168.48.50:31001" : "http://192.168.48.50:31002",
+        note: "Preview ready",
+        updatedAt: "2026-12-17T08:10:00.000Z",
+      };
+    },
+  });
+  (hostChecks.manager as unknown as {
+    deployStagingEnvironment: (opts: {
+      runId: string;
+      leaseKey?: string;
+      cwd: string;
+      stagingEnv: { id: string; name: string };
+      extraEnv?: Record<string, string>;
+      networkAlias?: string;
+    }) => Promise<FactoryPreview>;
+  }).deployStagingEnvironment = async (opts) => {
+    stagingCalls.push({
+      leaseKey: opts.leaseKey,
+      networkAlias: opts.networkAlias,
+      cwd: opts.cwd,
+      extraEnv: opts.extraEnv ? { ...opts.extraEnv } : undefined,
+    });
+    const isBe = opts.cwd.endsWith("proj-be");
+    return {
+      status: "ready",
+      source: "remote-docker",
+      url: isBe ? "http://192.168.48.51:32001" : "http://192.168.48.51:32002",
+      note: "Staging ready",
+      updatedAt: "2026-12-17T08:20:00.000Z",
+    };
+  };
+
+  let runner!: InstanceType<typeof FactoryRunner>;
+  const { paseo } = createFakePaseo(
+    () => runner.getToolHandlers(),
+    async ({ agentId, slot, handlers }) => {
+      if (slot === "planner") {
+        await handlers.onSubmitPlan(agentId, {
+          summary: "UUID slug & post-cleanup staging test",
+          steps: ["Implement backend", "Implement frontend"],
+          acceptance: ["Preview & staging succeed"],
+          commands: ["npm test"],
+          affectedAreas: ["backend", "frontend"],
+          questions: [],
+        });
+      } else if (slot === "builder") {
+        await handlers.onRunChecks(agentId, { command: "npm test", withPreview: true });
+        await handlers.onSubmitBuild(agentId, {
+          summary: "Built both repos",
+          changedFiles: ["backend/index.js", "frontend/index.js"],
+          commitSha: "b".repeat(40),
+        });
+      } else if (slot === "reviewer") {
+        await handlers.onSubmitReview(agentId, {
+          verdict: "approved",
+          summary: "Verified",
+          blockers: [],
+          advisories: [],
+          unverified: [],
+          commitSha: "b".repeat(40),
+        });
+      }
+    },
+  );
+
+  const settings: FactorySettings = {
+    ...DEFAULT_FACTORY_SETTINGS,
+    cleanupWorktreeOnFinish: true,
+    dockerEnvironments: [
+      {
+        id: "pve-preview",
+        name: "pve-preview",
+        role: "preview",
+        mode: "ssh",
+        sshHost: "pve-preview",
+        baseDir: "/var/tmp/paseo-factory-runs",
+        previewDomain: "",
+        composeFile: "compose.yaml",
+        networkName: "paseo-preview-shared",
+        notes: "",
+        ttlMinutes: 60,
+      },
+      {
+        id: "pve-staging",
+        name: "pve-staging",
+        role: "staging",
+        mode: "ssh",
+        sshHost: "pve-staging",
+        baseDir: "/var/tmp/paseo-factory-staging",
+        previewDomain: "",
+        composeFile: "compose.yaml",
+        networkName: "nginx-proxy-manager",
+        notes: "",
+        ttlMinutes: 120,
+      },
+    ],
+    projectGroups: [
+      {
+        id: "grp-live",
+        name: "送检系统",
+        description: "",
+        previewEnvId: "pve-preview",
+        stagingEnvId: "pve-staging",
+        notes: "",
+        members: [
+          { projectId: "proj-be", alias: "backend", role: "backend", order: 0, envTemplates: {} },
+          {
+            projectId: "proj-fe",
+            alias: "frontend",
+            role: "frontend",
+            order: 1,
+            envTemplates: {
+              BACKEND_API_URL: "http://{{backend.serviceHost}}:4000",
+              PUBLIC_BACKEND_URL: "{{backend.previewUrl}}",
+            },
+          },
+        ],
+      },
+    ],
+  };
+
+  runner = new FactoryRunner({
+    settings: async () => settings,
+    store,
+    hostChecks: hostChecks.manager,
+    prepareInvestigation: async (input) => {
+      const pid = input.projectId ?? "proj-be";
+      const projectCwd = pid === "proj-be" ? mainBe : mainFe;
+      return {
+        projectId: pid,
+        projectName: pid === "proj-be" ? "inspection-backend" : "inspection-frontend",
+        projectCwd,
+        workspaceId: `ws-inv-${pid}`,
+        workspaceName: `${pid}-inv`,
+        cwd: projectCwd,
+        isGitRepo: true,
+        branch: "main",
+        baseSha: "a".repeat(40),
+        worktreeIsolated: false,
+        verificationCommands: ["npm test"],
+      };
+    },
+    prepareWorktree: async (input) => {
+      const isBe = input.projectId === "proj-be";
+      return {
+        projectId: input.projectId,
+        projectName: isBe ? "inspection-backend" : "inspection-frontend",
+        projectCwd: isBe ? mainBe : mainFe,
+        workspaceId: `ws-wt-${input.projectId}`,
+        workspaceName: `${input.projectId}-wt`,
+        cwd: isBe ? wtBe : wtFe,
+        branch: input.branchNameOverride ?? "factory/e2e",
+        baseSha: "a".repeat(40),
+        ownershipToken: `tok-${input.projectId}`,
+        verificationCommands: ["npm test"],
+        warmup: { status: "skipped", reason: "no_node_modules", symlinkPath: null, targetPath: null, lockfile: null },
+      };
+    },
+    exec: async (cmd, args) => {
+      if (cmd === "git" && args.includes("status") && args.includes("--porcelain")) {
+        return { stdout: " M index.js\n", stderr: "" };
+      }
+      return { stdout: "", stderr: "" };
+    },
+    deliver: async (input) => {
+      // Simulate real acceptRun worktree removal on disk
+      if (input.cleanupWorktree) {
+        await rm(input.run.cwd, { recursive: true, force: true });
+      }
+      return {
+        mode: input.mode,
+        targetBranch: "main",
+        prUrl: null,
+        commitSha: "b".repeat(40),
+        merged: true,
+        worktreeCleaned: Boolean(input.cleanupWorktree),
+        workspaceArchived: Boolean(input.cleanupWorktree),
+        previewReleased: true,
+        summary: "Merged & cleaned worktree",
+        at: "2026-12-17T08:15:00.000Z",
+      };
+    },
+    now: makeClock(),
+  });
+  t.after(async () => {
+    await runner.close();
+  });
+
+  const started = await runner.startRun(
+    { projectGroupId: "grp-live", title: "Real UUID E2E", requirement: "Joint feature" },
+    paseo,
+  );
+  await runner.waitForIdle(started.id);
+  const ready = await runner.getRun(started.id);
+  assert.ok(ready);
+  assert.equal(ready.id.length, 36, "runId must be a real 36-char UUID");
+
+  // Preview leaseKeys & networkAliases must be <= 32 chars and distinct per repo
+  assert.equal(previewSyncCalls.length, 2);
+  const [bePreview, fePreview] = previewSyncCalls;
+  assert.ok(bePreview?.leaseKey && fePreview?.leaseKey);
+  assert.notEqual(sanitizeSlug(bePreview.leaseKey), sanitizeSlug(fePreview.leaseKey));
+  assert.notEqual(bePreview.networkAlias, fePreview.networkAlias);
+  assert.ok(bePreview.leaseKey.length <= 32 && fePreview.leaseKey.length <= 32);
+
+  // Accept run -> deletes wtBe & wtFe directories on disk
+  const done = await runner.acceptRun(
+    { runId: started.id, expectedRevision: ready.revision, mode: "merge-local", cleanupWorktree: true },
+    paseo,
+  );
+  assert.equal(done.phase, "done");
+
+  // Deploy Staging AFTER worktrees are deleted -> must fall back to mainBe & mainFe!
+  const staged = await runner.deployStaging({ runId: started.id });
+  assert.equal(staged.deployment.status, "ready");
+  assert.equal(stagingCalls.length, 2);
+  const [beStage, feStage] = stagingCalls;
+  assert.equal(beStage?.cwd, mainBe, "backend staging deploy must fall back to projectCwd after worktree cleanup");
+  assert.equal(feStage?.cwd, mainFe, "frontend staging deploy must fall back to projectCwd after worktree cleanup");
+  assert.ok(beStage?.leaseKey && feStage?.leaseKey);
+  assert.notEqual(sanitizeSlug(beStage.leaseKey), sanitizeSlug(feStage.leaseKey));
+  assert.notEqual(beStage.networkAlias, feStage.networkAlias);
+  assert.equal(feStage.extraEnv?.BACKEND_API_URL, `http://${beStage.networkAlias}:4000`);
+  assert.equal(feStage.extraEnv?.PUBLIC_BACKEND_URL, "http://192.168.48.51:32001");
+});
+
+test("single-repo deployStaging falls back to projectCwd (and paseo.projects.list) after acceptRun cleans up worktree", async (t) => {
+  const dir = await makeTempDir(t);
+  const store = new FactoryStore(join(dir, "runs.json"));
+  const mainRepo = join(dir, "main", "proj-single");
+  const wtRepo = join(dir, "wt", "proj-single");
+  await mkdir(mainRepo, { recursive: true });
+  await mkdir(wtRepo, { recursive: true });
+
+  const deployedCwds: string[] = [];
+  const hostChecks = createFakeHostChecks();
+  (hostChecks.manager as unknown as {
+    deployStagingEnvironment: (opts: { runId: string; cwd: string; stagingEnv: { id: string; name: string } }) => Promise<FactoryPreview>;
+  }).deployStagingEnvironment = async (opts) => {
+    deployedCwds.push(opts.cwd);
+    return {
+      status: "ready",
+      source: "remote-docker",
+      url: "http://192.168.48.51:32099",
+      note: "Single staging ready",
+      updatedAt: "2026-12-17T08:30:00.000Z",
+    };
+  };
+
+  let runner!: InstanceType<typeof FactoryRunner>;
+  const { paseo } = createFakePaseo(
+    () => runner.getToolHandlers(),
+    async ({ agentId, slot, handlers }) => {
+      if (slot === "planner") {
+        await handlers.onSubmitPlan(agentId, {
+          summary: "Single repo staging fallback",
+          steps: ["Edit"],
+          acceptance: ["Pass"],
+          commands: ["npm test"],
+          affectedAreas: ["src/index.ts"],
+          questions: [],
+        });
+      } else if (slot === "builder") {
+        await handlers.onRunChecks(agentId, { command: "npm test", withPreview: false });
+        await handlers.onSubmitBuild(agentId, {
+          summary: "Built",
+          changedFiles: ["src/index.ts"],
+          commitSha: "b".repeat(40),
+        });
+      } else if (slot === "reviewer") {
+        await handlers.onSubmitReview(agentId, {
+          verdict: "approved",
+          summary: "OK",
+          blockers: [],
+          advisories: [],
+          unverified: [],
+          commitSha: "b".repeat(40),
+        });
+      }
+    },
+  );
+  (paseo as unknown as { projects: { list: () => Promise<{ projects: Array<{ projectId: string; projectRootPath: string }> }> } }).projects = {
+    list: async () => ({
+      projects: [{ projectId: "proj-single", projectRootPath: mainRepo }],
+    }),
+  };
+
+  runner = new FactoryRunner({
+    settings: async () => ({
+      ...DEFAULT_FACTORY_SETTINGS,
+      cleanupWorktreeOnFinish: true,
+      dockerEnvironments: [
+        {
+          id: "pve-staging",
+          name: "pve-staging",
+          role: "staging",
+          mode: "ssh",
+          sshHost: "pve-staging",
+          baseDir: "/var/tmp/paseo-factory-staging",
+          previewDomain: "",
+          composeFile: "compose.yaml",
+          networkName: "nginx-proxy-manager",
+          notes: "",
+          ttlMinutes: 120,
+        },
+      ],
+    }),
+    store,
+    hostChecks: hostChecks.manager,
+    prepareInvestigation: async () => ({
+      projectId: "proj-single",
+      projectName: "single-app",
+      projectCwd: mainRepo,
+      workspaceId: "ws-inv-single",
+      workspaceName: "single-inv",
+      cwd: mainRepo,
+      isGitRepo: true,
+      branch: "main",
+      baseSha: "a".repeat(40),
+      worktreeIsolated: false,
+      verificationCommands: ["npm test"],
+    }),
+    prepareWorktree: async () => ({
+      projectId: "proj-single",
+      projectName: "single-app",
+      projectCwd: mainRepo,
+      workspaceId: "ws-wt-single",
+      workspaceName: "single-wt",
+      cwd: wtRepo,
+      branch: "factory/single",
+      baseSha: "a".repeat(40),
+      ownershipToken: "tok-single",
+      verificationCommands: ["npm test"],
+      warmup: { status: "skipped", reason: "no_node_modules", symlinkPath: null, targetPath: null, lockfile: null },
+    }),
+    deliver: async (input) => {
+      if (input.cleanupWorktree) {
+        await rm(input.run.cwd, { recursive: true, force: true });
+      }
+      return {
+        mode: input.mode,
+        targetBranch: "main",
+        prUrl: null,
+        commitSha: "b".repeat(40),
+        merged: true,
+        worktreeCleaned: Boolean(input.cleanupWorktree),
+        workspaceArchived: Boolean(input.cleanupWorktree),
+        previewReleased: true,
+        summary: "Merged single repo",
+        at: "2026-12-17T08:25:00.000Z",
+      };
+    },
+    now: makeClock(),
+  });
+  t.after(async () => {
+    await runner.close();
+  });
+
+  const started = await runner.startRun(
+    { projectId: "proj-single", requirement: "Single staging fallback", stagingEnvId: "pve-staging" },
+    paseo,
+  );
+  await runner.waitForIdle(started.id);
+  const ready = await runner.getRun(started.id);
+  assert.ok(ready);
+  await runner.acceptRun(
+    { runId: started.id, expectedRevision: ready.revision, mode: "merge-local", cleanupWorktree: true },
+    paseo,
+  );
+
+  // Even if in-memory worktreeMeta is cleared (e.g. after daemon restart), deployStaging must fall back via paseo.projects.list()
+  (runner as unknown as { worktreeMeta: Map<string, unknown> }).worktreeMeta.delete(started.id);
+  const staged = await runner.deployStaging({ runId: started.id });
+  assert.equal(staged.deployment.status, "ready");
+  assert.deepEqual(deployedCwds, [mainRepo]);
 });
