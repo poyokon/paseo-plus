@@ -938,7 +938,7 @@ test("Artifact Bench question strip enforces zero fake pre-selection, immediate 
   assert.ok(!benchText.includes("实现三阶段软件工厂工作台，保留完整语义且不截断任何选项说明"), "AI plan prose must stay hidden until user expands AI notes");
   assert.ok(!benchText.includes("不改动已有公共 API 签名"), "Constraints prose must stay inside collapsed AI notes");
 
-  (findPressableByText(tree, "去对话直接说").props.onPress as () => void)();
+  (findPressableByText(tree, "对话").props.onPress as () => void)();
   assert.deepEqual(openedAgents, ["lead-plan-1"]);
 
   const approveDisabled = findPressableByText(tree, "请先选完 1 题");

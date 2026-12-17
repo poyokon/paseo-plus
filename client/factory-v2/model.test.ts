@@ -1429,4 +1429,6 @@ test("buildKanbanColumnsV2 organizes runs into active, attention, and done colum
   );
   assert.equal(board.legacy.length, 1);
   assert.equal(board.totalCount, 3);
+  assert.equal(formatDurationMs(669 * 60_000 + 6_000), "11h 9m");
+  assert.equal(formatDurationMs(120 * 60_000), "2h");
 });

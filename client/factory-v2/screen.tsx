@@ -13,8 +13,8 @@ import {
   type FactoryLegacyRunSummary,
   type FactoryRunV2,
 } from "../../shared/factory-v2";
-import { Button, Card, Notice, SearchField, SegmentedControl, StatusDot, row } from "../ui/primitives";
-import { createUiTokens, font, radius, space, stroke } from "../ui/tokens";
+import { Button, Card, Notice, SearchField, StatusDot, row } from "../ui/primitives";
+import { alphaHex, createUiTokens, font, radius, space, stroke } from "../ui/tokens";
 import { FactoryV2ArtifactBench } from "./artifact-bench";
 import {
   buildArtifactStatsV2,
@@ -98,6 +98,103 @@ export function FactoryV2SidebarItem({
   );
 }
 
+function ViewModeToggle({
+  theme,
+  value,
+  onChange,
+}: {
+  theme: PluginTheme;
+  value: "split" | "board";
+  onChange(next: "split" | "board"): void;
+}) {
+  const t = createUiTokens(theme);
+  const options: readonly (readonly ["split" | "board", string])[] = [
+    ["split", "工作台"],
+    ["board", "看板"],
+  ];
+  return (
+    <View
+      style={{
+        flexDirection: "row",
+        alignItems: "center",
+        backgroundColor: t.surface1,
+        borderWidth: stroke.thin,
+        borderColor: t.border,
+        borderRadius: radius.medium,
+        padding: 2,
+        gap: 2,
+      }}
+    >
+      {options.map(([id, label]) => {
+        const active = value === id;
+        return (
+          <Pressable
+            key={id}
+            accessibilityRole="button"
+            accessibilityState={{ selected: active }}
+            onPress={() => onChange(id)}
+            style={({ pressed }) => ({
+              paddingHorizontal: 10,
+              paddingVertical: 5,
+              borderRadius: radius.small,
+              backgroundColor: active ? t.surface2 : pressed ? t.surface2 : "transparent",
+            })}
+          >
+            <Text
+              style={{
+                color: active ? t.foreground : t.muted,
+                fontSize: font.small,
+                fontWeight: active ? "600" : "500",
+              }}
+            >
+              {label}
+            </Text>
+          </Pressable>
+        );
+      })}
+    </View>
+  );
+}
+
+function MonoNewButton({
+  theme,
+  label,
+  disabled,
+  onPress,
+}: {
+  theme: PluginTheme;
+  label: string;
+  disabled?: boolean;
+  onPress(): void;
+}) {
+  const t = createUiTokens(theme);
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityState={{ disabled }}
+      disabled={disabled}
+      onPress={onPress}
+      style={({ pressed }) => ({
+        flexDirection: "row",
+        alignItems: "center",
+        justifyContent: "center",
+        gap: 5,
+        minHeight: 34,
+        paddingHorizontal: 12,
+        paddingVertical: 6,
+        borderRadius: radius.medium,
+        backgroundColor: disabled ? t.surface2 : t.foreground,
+        opacity: disabled ? 0.5 : pressed ? 0.82 : 1,
+      })}
+    >
+      <Icon name="Plus" size={14} color={disabled ? t.muted : t.surface0} />
+      <Text style={{ color: disabled ? t.muted : t.surface0, fontSize: font.small, fontWeight: "600" }}>
+        {label}
+      </Text>
+    </Pressable>
+  );
+}
+
 function KanbanTaskCard({
   theme,
   run,
@@ -117,7 +214,6 @@ function KanbanTaskCard({
   const projectLabel = run.projectName.trim().split("/").at(-1) || run.projectName.trim() || "项目";
   const timeLabel = formatCompactTimeV2(run.updatedAt);
   const metaLabel = [projectLabel, timeLabel].filter(Boolean).join(" · ");
-  const pulseColor = t.tones[stats.teamPulse.dotTone];
 
   return (
     <Pressable
@@ -127,7 +223,9 @@ function KanbanTaskCard({
       style={({ pressed }) => ({
         backgroundColor: selected ? t.surface2 : pressed ? t.surface2 : t.surface1,
         borderWidth: stroke.thin,
-        borderColor: selected ? t.accent : t.border,
+        borderColor: t.border,
+        borderLeftWidth: selected ? 2 : stroke.thin,
+        borderLeftColor: selected ? alphaHex(t.foreground, 0.7) : t.border,
         borderRadius: radius.medium,
         paddingHorizontal: space.md,
         paddingVertical: 11,
@@ -155,13 +253,15 @@ function KanbanTaskCard({
       <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: space.xs }}>
         <View
           style={{
-            backgroundColor: stats.teamPulse.dotTone === "muted" ? t.surface0 : t.tint(pulseColor),
+            backgroundColor: t.surface0,
+            borderWidth: stroke.thin,
+            borderColor: t.border,
             paddingHorizontal: 7,
             paddingVertical: 2,
             borderRadius: radius.small,
           }}
         >
-          <Text style={{ color: pulseColor, fontSize: 11, fontWeight: "600" }}>
+          <Text style={{ color: t.muted, fontSize: 11, fontWeight: "500" }}>
             {stats.teamPulse.roleLabel}
           </Text>
         </View>
@@ -195,7 +295,7 @@ function KanbanTaskCard({
           </Text>
         ) : null}
         {stats.previewUrl ? (
-          <Text style={{ color: t.accent, fontSize: 11, fontWeight: "600" }}>● 预览</Text>
+          <Text style={{ color: t.foreground, fontSize: 11, fontWeight: "600" }}>● 预览</Text>
         ) : null}
       </View>
 
@@ -645,10 +745,8 @@ export function FactoryV2OverviewScreen(props: PluginScreenProps) {
     <View style={{ flex: 1, alignItems: "center", justifyContent: "center", padding: space.xl, gap: space.md }}>
       <Icon name="Factory" size={28} color={t.muted} />
       <Text style={{ color: t.foreground, fontSize: font.title, fontWeight: "700" }}>还没有进行中的任务</Text>
-      <Button
+      <MonoNewButton
         theme={theme}
-        variant="primary"
-        icon="Plus"
         label="新建任务"
         disabled={readOnly}
         onPress={() => setStartOpen(true)}
@@ -692,15 +790,7 @@ export function FactoryV2OverviewScreen(props: PluginScreenProps) {
             />
           ) : null}
           {canShowBoard ? (
-            <SegmentedControl<"split" | "board">
-              theme={theme}
-              options={[
-                ["split", "工作台"],
-                ["board", "看板"],
-              ]}
-              value={viewMode}
-              onChange={setViewMode}
-            />
+            <ViewModeToggle theme={theme} value={viewMode} onChange={setViewMode} />
           ) : null}
           {toolbarSummary ? (
             <Text style={{ color: t.muted, fontSize: font.small, fontVariant: ["tabular-nums"] }}>
@@ -709,8 +799,8 @@ export function FactoryV2OverviewScreen(props: PluginScreenProps) {
           ) : null}
         </View>
 
-        <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm, flexShrink: 1 }}>
-          <View style={{ width: layout.compact ? 160 : 220 }}>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm, flexShrink: 1, minWidth: 0 }}>
+          <View style={{ width: layout.compact ? 140 : 200, minWidth: 100, flexShrink: 1 }}>
             <SearchField
               theme={theme}
               value={query}
@@ -719,11 +809,8 @@ export function FactoryV2OverviewScreen(props: PluginScreenProps) {
               accessibilityLabel="搜索任务"
             />
           </View>
-          <Button
+          <MonoNewButton
             theme={theme}
-            size="sm"
-            variant="primary"
-            icon="Plus"
             label="新建任务"
             disabled={readOnly}
             onPress={() => setStartOpen(true)}
@@ -773,10 +860,8 @@ export function FactoryV2OverviewScreen(props: PluginScreenProps) {
               <Text style={{ color: t.foreground, fontSize: font.title, fontWeight: "700" }}>
                 还没有任务
               </Text>
-              <Button
+              <MonoNewButton
                 theme={theme}
-                variant="primary"
-                icon="Plus"
                 label="新建任务"
                 disabled={readOnly}
                 onPress={() => setStartOpen(true)}

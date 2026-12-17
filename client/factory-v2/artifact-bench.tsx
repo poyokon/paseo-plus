@@ -235,6 +235,55 @@ function MetricTile({
   );
 }
 
+function MonoPrimaryButton({
+  theme,
+  label,
+  icon,
+  disabled,
+  onPress,
+}: {
+  theme: PluginTheme;
+  label: string;
+  icon?: string;
+  disabled?: boolean;
+  onPress(): void;
+}) {
+  const t = createUiTokens(theme);
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityState={{ disabled }}
+      disabled={disabled}
+      onPress={onPress}
+      style={({ pressed }) => ({
+        flexDirection: "row",
+        alignItems: "center",
+        justifyContent: "center",
+        gap: 6,
+        minHeight: 36,
+        paddingHorizontal: 14,
+        paddingVertical: 7,
+        borderRadius: radius.medium,
+        borderWidth: disabled ? stroke.thin : 0,
+        borderColor: t.border,
+        backgroundColor: disabled ? t.surface2 : t.foreground,
+        opacity: pressed && !disabled ? 0.82 : 1,
+      })}
+    >
+      {icon ? <Icon name={icon} size={14} color={disabled ? t.muted : t.surface0} /> : null}
+      <Text
+        style={{
+          color: disabled ? t.muted : t.surface0,
+          fontSize: font.small,
+          fontWeight: "600",
+        }}
+      >
+        {label}
+      </Text>
+    </Pressable>
+  );
+}
+
 function extractFilePatch(patch: string, filePath: string): string {
   if (!patch.trim()) return "";
   const chunks = patch.split(/(?=^diff --git )/m);
@@ -531,24 +580,13 @@ export function FactoryV2ArtifactBench({
             {run.lastError || (stall.stalled ? `已等待 ${formatDurationMs(stall.elapsedMs)} 无进展` : "任务已暂停")}
           </Text>
           <View style={row}>
-            <Button
+            <MonoPrimaryButton
               theme={theme}
-              size="sm"
-              variant="primary"
               icon="RotateCcw"
               label="重试"
               disabled={disabled}
               onPress={() => void handleControl("retry")}
             />
-            {conversationAgentId ? (
-              <Button
-                theme={theme}
-                size="sm"
-                variant="secondary"
-                label="去对话"
-                onPress={() => onOpenAgent(conversationAgentId)}
-              />
-            ) : null}
           </View>
         </View>
       ) : null}
@@ -604,7 +642,7 @@ export function FactoryV2ArtifactBench({
                   onPress={() => void handleRunChecks()}
                   style={({ pressed }) => ({ opacity: disabled || checking ? 0.45 : pressed ? 0.7 : 1 })}
                 >
-                  <Text style={{ color: t.accent, fontSize: 11, fontWeight: "600" }}>
+                  <Text style={{ color: t.foreground, fontSize: 11, fontWeight: "600" }}>
                     {checking ? "跑中…" : "跑检查"}
                   </Text>
                 </Pressable>
@@ -621,7 +659,7 @@ export function FactoryV2ArtifactBench({
             theme={theme}
             label="预览"
             value={stats.previewUrl ? "打开 ↗" : isOpsLocal ? "本地" : "无预览"}
-            valueColor={stats.previewUrl ? t.accent : t.muted}
+            valueColor={stats.previewUrl ? t.foreground : t.muted}
             sub={
               <Text numberOfLines={1} style={{ color: t.muted, fontSize: 11 }}>
                 {stats.previewUrl ? "预览就绪" : run.branch ? run.branch.replace(/^factory\//, "") : "未配置"}
@@ -638,25 +676,22 @@ export function FactoryV2ArtifactBench({
             backgroundColor: t.surface1,
             borderWidth: stroke.thin,
             borderColor: t.border,
-            borderRadius: radius.medium,
-            padding: space.md,
-            gap: space.sm,
+            borderRadius: radius.large,
+            padding: space.lg,
+            gap: space.md,
           }}
         >
           <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: space.sm }}>
-            <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs }}>
-              <StatusDot theme={theme} tone="warning" size={6} />
-              <Text style={{ color: t.foreground, fontSize: font.body, fontWeight: "700" }}>
-                {planBrief.compactQuestions.length > 0
-                  ? `需要回复 ${planBrief.compactQuestions.length} 个问题`
-                  : "已调研完成"}
-              </Text>
-            </View>
+            <Text style={{ color: t.foreground, fontSize: font.body, fontWeight: "700" }}>
+              {planBrief.compactQuestions.length > 0
+                ? `需要回复 ${planBrief.compactQuestions.length} 个问题`
+                : "已调研完成"}
+            </Text>
             {planBrief.hasSuggestions ? (
               <Button
                 theme={theme}
                 size="sm"
-                variant="ghost"
+                variant="secondary"
                 label="选推荐项"
                 disabled={disabled}
                 onPress={() => {
@@ -667,13 +702,22 @@ export function FactoryV2ArtifactBench({
             ) : null}
           </View>
 
-          {planBrief.compactQuestions.map((question) => {
+          {planBrief.compactQuestions.map((question, qIdx) => {
             const currentAnswer = answers[question.id] ?? "";
             const hasOptions = question.options.length > 0;
-            const showInput = !hasOptions || Boolean(customInputs[question.id]);
+            const customOpen = Boolean(customInputs[question.id]);
+            const showInput = !hasOptions || customOpen;
             return (
-              <View key={question.id} style={{ gap: space.xs }}>
-                <Text style={{ color: t.foreground, fontSize: font.small, fontWeight: "600", lineHeight: 19 }}>
+              <View
+                key={question.id}
+                style={{
+                  gap: space.sm,
+                  borderTopWidth: qIdx > 0 ? stroke.thin : 0,
+                  borderTopColor: t.border,
+                  paddingTop: qIdx > 0 ? space.md : 0,
+                }}
+              >
+                <Text style={{ color: t.foreground, fontSize: font.small, fontWeight: "600", lineHeight: 20 }}>
                   {question.prompt}
                 </Text>
                 {hasOptions ? (
@@ -691,18 +735,18 @@ export function FactoryV2ArtifactBench({
                             setCustomInputs((prev) => ({ ...prev, [question.id]: false }));
                           }}
                           style={({ pressed }) => ({
-                            paddingHorizontal: space.sm,
-                            paddingVertical: 6,
-                            borderRadius: radius.small,
+                            paddingHorizontal: 12,
+                            paddingVertical: 7,
+                            borderRadius: radius.medium,
                             borderWidth: stroke.thin,
-                            borderColor: selected ? t.accent : t.border,
-                            backgroundColor: selected ? t.tint(t.accent) : pressed ? t.surface2 : t.surface0,
-                            opacity: disabled ? 0.45 : 1,
+                            borderColor: selected ? t.foreground : t.border,
+                            backgroundColor: selected ? t.foreground : t.surface2,
+                            opacity: disabled ? 0.45 : pressed ? 0.82 : 1,
                           })}
                         >
                           <Text
                             style={{
-                              color: selected ? t.foreground : t.muted,
+                              color: selected ? t.surface0 : t.foreground,
                               fontSize: font.small,
                               fontWeight: selected ? "600" : "400",
                             }}
@@ -712,16 +756,32 @@ export function FactoryV2ArtifactBench({
                         </Pressable>
                       );
                     })}
-                    <Button
-                      theme={theme}
-                      size="sm"
-                      variant="ghost"
-                      label="其他"
+                    <Pressable
+                      accessibilityRole="button"
                       disabled={disabled}
                       onPress={() =>
                         setCustomInputs((prev) => ({ ...prev, [question.id]: !prev[question.id] }))
                       }
-                    />
+                      style={({ pressed }) => ({
+                        paddingHorizontal: 12,
+                        paddingVertical: 7,
+                        borderRadius: radius.medium,
+                        borderWidth: stroke.thin,
+                        borderColor: customOpen ? t.foreground : t.border,
+                        backgroundColor: customOpen ? t.foreground : "transparent",
+                        opacity: disabled ? 0.45 : pressed ? 0.78 : 1,
+                      })}
+                    >
+                      <Text
+                        style={{
+                          color: customOpen ? t.surface0 : t.muted,
+                          fontSize: font.small,
+                          fontWeight: customOpen ? "600" : "500",
+                        }}
+                      >
+                        其他
+                      </Text>
+                    </Pressable>
                   </View>
                 ) : null}
                 {showInput ? (
@@ -739,26 +799,24 @@ export function FactoryV2ArtifactBench({
             );
           })}
 
-          <View style={row}>
-            <Button
-              theme={theme}
-              size="sm"
-              variant="primary"
-              icon="Play"
-              label={unansweredCount > 0 ? `请先选完 ${unansweredCount} 题` : "开始执行"}
-              disabled={disabled || unansweredCount > 0}
-              onPress={() => void handleApproveStart()}
-            />
-            {conversationAgentId ? (
-              <Button
+          <View
+            style={{
+              ...row,
+              justifyContent: "space-between",
+              borderTopWidth: stroke.thin,
+              borderTopColor: t.border,
+              paddingTop: space.md,
+            }}
+          >
+            <View style={row}>
+              <MonoPrimaryButton
                 theme={theme}
-                size="sm"
-                variant="secondary"
-                icon="MessageSquare"
-                label="去对话直接说"
-                onPress={() => onOpenAgent(conversationAgentId)}
+                icon="Play"
+                label={unansweredCount > 0 ? `请先选完 ${unansweredCount} 题` : "开始执行"}
+                disabled={disabled || unansweredCount > 0}
+                onPress={() => void handleApproveStart()}
               />
-            ) : null}
+            </View>
             <Button
               theme={theme}
               size="sm"
@@ -960,7 +1018,7 @@ export function FactoryV2ArtifactBench({
                   </Text>
                   {logUrl ? (
                     <Pressable accessibilityRole="button" onPress={() => void handleOpenUrl(logUrl)}>
-                      <Text style={{ color: t.accent, fontSize: 11, fontWeight: "600" }}>日志 ↗</Text>
+                      <Text style={{ color: t.foreground, fontSize: 11, fontWeight: "600" }}>日志 ↗</Text>
                     </Pressable>
                   ) : null}
                 </View>
@@ -992,15 +1050,16 @@ export function FactoryV2ArtifactBench({
                     accessibilityState={{ selected }}
                     onPress={() => setDeliveryMode(mode)}
                     style={({ pressed }) => ({
-                      paddingHorizontal: space.sm,
-                      paddingVertical: 6,
-                      borderRadius: radius.small,
+                      paddingHorizontal: 12,
+                      paddingVertical: 7,
+                      borderRadius: radius.medium,
                       borderWidth: stroke.thin,
-                      borderColor: selected ? t.accent : t.border,
-                      backgroundColor: selected ? t.tint(t.accent) : pressed ? t.surface2 : t.surface0,
+                      borderColor: selected ? t.foreground : t.border,
+                      backgroundColor: selected ? t.foreground : t.surface2,
+                      opacity: pressed ? 0.82 : 1,
                     })}
                   >
-                    <Text style={{ color: selected ? t.foreground : t.muted, fontSize: font.small, fontWeight: selected ? "600" : "400" }}>
+                    <Text style={{ color: selected ? t.surface0 : t.foreground, fontSize: font.small, fontWeight: selected ? "600" : "400" }}>
                       {HUMAN_DELIVERY_LABELS[mode]}
                     </Text>
                   </Pressable>
@@ -1028,9 +1087,8 @@ export function FactoryV2ArtifactBench({
           ) : null}
 
           <View style={row}>
-            <Button
+            <MonoPrimaryButton
               theme={theme}
-              variant="primary"
               icon="Check"
               label={isOpsLocal ? "标记完成" : "采纳交付"}
               disabled={disabled || (isBlockedMerge && !allowBlockedAccept)}
