@@ -10,6 +10,7 @@ import {
   type FactoryPrMergeMethod,
   type FactoryPrPlatform,
 } from "../../shared/factory";
+import { evaluateGiteaChecks, evaluateGitHubStatusCheckRollup, type PrCiStatusResult } from "./pr-ci";
 import type { ReconciledPrEvidence } from "./state-machine";
 import {
   WorkspacePrepError,
@@ -17,6 +18,8 @@ import {
   verifyIsolatedWorktree,
   type WorkspacePrepPaseoApi,
 } from "./workspace-prep";
+
+export type { PrCiStatusResult } from "./pr-ci";
 
 const execFileAsync = promisify(execFile);
 
@@ -160,14 +163,6 @@ export type OpenOrUpdatePrResult = {
   commitSha: string;
 };
 
-export type PrCiStatusResult = {
-  state: "passed" | "pending" | "failed";
-  passedCount: number;
-  failedChecks: string[];
-  pendingChecks: string[];
-  summary: string;
-};
-
 export type MergePrAndCleanupInput = {
   run: DeliverRunInput["run"] & Partial<Pick<FactoryRun, "prUrl" | "prNumber" | "prPlatform" | "stopAt">>;
   platform: FactoryPrPlatform;
@@ -198,59 +193,6 @@ const PROTECTED_BRANCH_NAMES = new Set([
   "prod",
   "trunk",
 ]);
-
-const GITHUB_FAILED_CONCLUSIONS = new Set([
-  "FAILURE",
-  "TIMED_OUT",
-  "CANCELLED",
-  "ACTION_REQUIRED",
-  "STARTUP_FAILURE",
-]);
-const GITHUB_FAILED_STATES = new Set(["FAILURE", "ERROR"]);
-const GITHUB_PENDING_STATUSES = new Set([
-  "QUEUED",
-  "IN_PROGRESS",
-  "PENDING",
-  "WAITING",
-  "EXPECTED",
-  "REQUESTED",
-]);
-const GITHUB_PENDING_STATES = new Set(["PENDING", "EXPECTED"]);
-const GITHUB_PASSED_CONCLUSIONS = new Set(["SUCCESS"]);
-const GITHUB_NON_BLOCKING_CONCLUSIONS = new Set(["NEUTRAL", "SKIPPED"]);
-
-const GITEA_HEADER_LINE_RE =
-  /^(?:name|check|context|job|status|state)(?:\s+(?:status|state|result|conclusion|url|description|duration|target|details))+$/i;
-const GITEA_SEPARATOR_LINE_RE = /^[-=_|+:\s]+$/;
-const GITEA_NO_CHECKS_RE =
-  /^(?:no\s+(?:ci\s+)?checks?(?:\s+(?:reported|found|configured|available|yet))?\.?|0\s+checks?(?:\s+found)?\.?)$/i;
-const GITEA_FAILED_TOKENS = new Set([
-  "fail",
-  "failed",
-  "failure",
-  "error",
-  "errored",
-  "cancelled",
-  "canceled",
-  "timed_out",
-  "timed-out",
-  "timeout",
-  "aborted",
-  "action_required",
-  "startup_failure",
-]);
-const GITEA_PENDING_TOKENS = new Set([
-  "pending",
-  "running",
-  "queued",
-  "waiting",
-  "in_progress",
-  "in-progress",
-  "expected",
-  "requested",
-  "starting",
-]);
-const GITEA_PASSED_TOKENS = new Set(["pass", "passed", "success", "succeeded", "skipped", "neutral"]);
 
 function normalizeBranchRefName(raw: string): string {
   return raw.trim().replace(/^refs\/heads\//i, "");
@@ -346,100 +288,6 @@ async function verifyIsolatedPrPushWorktree(input: {
   }
 
   return { worktreeCwd, projectCwd, branch: execBranch };
-}
-
-function normalizeStatusToken(raw: string): string {
-  return raw
-    .trim()
-    .toLowerCase()
-    .replace(/^[^a-z0-9_-]+|[^a-z0-9_-]+$/g, "");
-}
-
-function classifyStatusTokens(tokens: readonly string[]): "failed" | "pending" | "passed" | null {
-  let sawPending = false;
-  let sawPassed = false;
-  for (const token of tokens) {
-    if (!token) continue;
-    if (GITEA_FAILED_TOKENS.has(token)) return "failed";
-    if (GITEA_PENDING_TOKENS.has(token)) sawPending = true;
-    else if (GITEA_PASSED_TOKENS.has(token)) sawPassed = true;
-  }
-  if (sawPending) return "pending";
-  if (sawPassed) return "passed";
-  return null;
-}
-
-function classifyGiteaCheckLine(line: string): "header" | "no_checks" | "failed" | "pending" | "passed" | "unknown" {
-  if (GITEA_SEPARATOR_LINE_RE.test(line) || GITEA_HEADER_LINE_RE.test(line)) {
-    return "header";
-  }
-  if (GITEA_NO_CHECKS_RE.test(line)) {
-    return "no_checks";
-  }
-
-  const wideColumns = line
-    .split(/\t+|\s{2,}/)
-    .map((part) => part.trim())
-    .filter(Boolean);
-  if (wideColumns.length >= 2) {
-    const trailingTokens = wideColumns
-      .slice(1)
-      .filter((col) => !/^https?:\/\//i.test(col))
-      .map(normalizeStatusToken);
-    const trailingMatch = classifyStatusTokens(trailingTokens);
-    if (trailingMatch) return trailingMatch;
-    const leadingMatch = classifyStatusTokens([normalizeStatusToken(wideColumns[0])]);
-    if (leadingMatch) return leadingMatch;
-    return "unknown";
-  }
-
-  const words = line.split(/\s+/).filter(Boolean);
-  if (words.length === 2 || (words.length === 3 && /^https?:\/\//i.test(words[2]))) {
-    const trailingMatch = classifyStatusTokens([normalizeStatusToken(words[1])]);
-    if (trailingMatch) return trailingMatch;
-    const leadingMatch = classifyStatusTokens([normalizeStatusToken(words[0])]);
-    if (leadingMatch) return leadingMatch;
-    return "unknown";
-  }
-
-  if (words.length === 1) {
-    const singleToken = normalizeStatusToken(words[0]);
-    if (GITEA_FAILED_TOKENS.has(singleToken)) return "failed";
-    if (GITEA_PENDING_TOKENS.has(singleToken)) return "pending";
-  }
-  return "unknown";
-}
-
-function parseGiteaCiOutput(stdout: string): {
-  passedCount: number;
-  failedChecks: string[];
-  pendingChecks: string[];
-  unknownChecks: string[];
-} {
-  const lines = stdout
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter(Boolean);
-  const failedChecks: string[] = [];
-  const pendingChecks: string[] = [];
-  const unknownChecks: string[] = [];
-  let passedCount = 0;
-
-  for (const line of lines) {
-    const kind = classifyGiteaCheckLine(line);
-    if (kind === "header" || kind === "no_checks") continue;
-    if (kind === "failed") {
-      failedChecks.push(line.slice(0, 80));
-    } else if (kind === "pending") {
-      pendingChecks.push(line.slice(0, 80));
-    } else if (kind === "passed") {
-      passedCount += 1;
-    } else {
-      unknownChecks.push(line.slice(0, 80));
-    }
-  }
-
-  return { passedCount, failedChecks, pendingChecks, unknownChecks };
 }
 
 function buildDefaultPrBody(run: DeliverRunInput["run"], note?: string | null): string {
@@ -899,101 +747,6 @@ export async function openOrUpdatePr(input: OpenOrUpdatePrInput): Promise<OpenOr
   };
 }
 
-function evaluateGitHubStatusCheckRollup(items: unknown): PrCiStatusResult {
-  if (!Array.isArray(items)) {
-    throw new Error("GitHub PR CI 状态缺少有效的 statusCheckRollup 检查列表");
-  }
-  if (items.length === 0) {
-    return {
-      state: "pending",
-      passedCount: 0,
-      failedChecks: [],
-      pendingChecks: [],
-      summary: "暂未获取到 GitHub CI 检查项，等待上报",
-    };
-  }
-  const failedChecks: string[] = [];
-  const pendingChecks: string[] = [];
-  const unknownChecks: string[] = [];
-  let passedCount = 0;
-  for (const rawItem of items) {
-    if (typeof rawItem !== "object" || rawItem === null || Array.isArray(rawItem)) {
-      throw new Error("GitHub PR CI 状态包含无效检查项");
-    }
-    const item = rawItem as {
-      name?: unknown;
-      context?: unknown;
-      status?: unknown;
-      state?: unknown;
-      conclusion?: unknown;
-    };
-    const name =
-      (typeof item.name === "string" && item.name.trim()) ||
-      (typeof item.context === "string" && item.context.trim()) ||
-      "check";
-    const conclusion = typeof item.conclusion === "string" ? item.conclusion.trim().toUpperCase() : "";
-    const status = typeof item.status === "string" ? item.status.trim().toUpperCase() : "";
-    const state = typeof item.state === "string" ? item.state.trim().toUpperCase() : "";
-    if (GITHUB_FAILED_CONCLUSIONS.has(conclusion) || GITHUB_FAILED_STATES.has(state)) {
-      failedChecks.push(name);
-    } else if (GITHUB_PENDING_STATUSES.has(status) || (!conclusion && GITHUB_PENDING_STATES.has(state))) {
-      pendingChecks.push(name);
-    } else if (
-      (GITHUB_PASSED_CONCLUSIONS.has(conclusion) && (!status || status === "COMPLETED")) ||
-      (!conclusion && !status && state === "SUCCESS")
-    ) {
-      passedCount += 1;
-    } else if (GITHUB_NON_BLOCKING_CONCLUSIONS.has(conclusion) && (!status || status === "COMPLETED")) {
-      // SKIPPED / NEUTRAL may coexist with valid SUCCESS checks, but do not count as passed.
-    } else {
-      unknownChecks.push(name);
-    }
-  }
-  if (failedChecks.length > 0) {
-    return {
-      state: "failed",
-      passedCount,
-      failedChecks,
-      pendingChecks: [...pendingChecks, ...unknownChecks],
-      summary: `CI 失败（${failedChecks.join(", ")}）`,
-    };
-  }
-  if (unknownChecks.length > 0) {
-    return {
-      state: "pending",
-      passedCount,
-      failedChecks,
-      pendingChecks: [...pendingChecks, ...unknownChecks],
-      summary: `CI 状态未确认（${unknownChecks.join(", ")}，不会自动合并）`,
-    };
-  }
-  if (pendingChecks.length > 0) {
-    return {
-      state: "pending",
-      passedCount,
-      failedChecks,
-      pendingChecks,
-      summary: `CI 运行中（${pendingChecks.length} 项进行中）`,
-    };
-  }
-  if (passedCount === 0) {
-    return {
-      state: "pending",
-      passedCount: 0,
-      failedChecks: [],
-      pendingChecks: [],
-      summary: "暂未获取到已通过的 GitHub CI 检查项，等待上报",
-    };
-  }
-  return {
-    state: "passed",
-    passedCount,
-    failedChecks,
-    pendingChecks,
-    summary: `CI 全部通过（${passedCount} 项）`,
-  };
-}
-
 export async function checkPrCiStatus(input: {
   platform: FactoryPrPlatform;
   cwd: string;
@@ -1041,91 +794,14 @@ export async function checkPrCiStatus(input: {
     const errObj = error as { code?: unknown; stdout?: unknown };
     const exitCode = typeof errObj?.code === "number" ? errObj.code : null;
     const stdout = typeof errObj?.stdout === "string" ? errObj.stdout : "";
-    if (exitCode === 1 && stdout.trim().length > 0) {
-      const parsedFromFailure = parseGiteaCiOutput(stdout);
-      if (parsedFromFailure.failedChecks.length > 0) {
-        return {
-          state: "failed",
-          passedCount: parsedFromFailure.passedCount,
-          failedChecks: parsedFromFailure.failedChecks,
-          pendingChecks: [...parsedFromFailure.pendingChecks, ...parsedFromFailure.unknownChecks],
-          summary: `Gitea CI 失败（${parsedFromFailure.failedChecks.length} 项）`,
-        };
-      }
-    }
-    if (exitCode === 8) {
-      const parsedFromPending = stdout.trim().length > 0 ? parseGiteaCiOutput(stdout) : null;
-      if (parsedFromPending && parsedFromPending.failedChecks.length > 0) {
-        return {
-          state: "failed",
-          passedCount: parsedFromPending.passedCount,
-          failedChecks: parsedFromPending.failedChecks,
-          pendingChecks: [...parsedFromPending.pendingChecks, ...parsedFromPending.unknownChecks],
-          summary: `Gitea CI 失败（${parsedFromPending.failedChecks.length} 项）`,
-        };
-      }
-      const pendingChecks = parsedFromPending
-        ? [...parsedFromPending.pendingChecks, ...parsedFromPending.unknownChecks]
-        : [];
-      const passedCount = parsedFromPending?.passedCount ?? 0;
-      return {
-        state: "pending",
-        passedCount,
-        failedChecks: [],
-        pendingChecks,
-        summary:
-          pendingChecks.length > 0
-            ? `Gitea CI 运行中（${pendingChecks.length} 项）`
-            : "Gitea CI 运行中（等待检查完成）",
-      };
+    if (exitCode === 8) return evaluateGiteaChecks(stdout, true);
+    if (exitCode === 1) {
+      const result = evaluateGiteaChecks(stdout);
+      if (result.state === "failed") return result;
     }
     throw new Error(`查询 Gitea PR CI 状态失败：${errorDetail(error)}`);
   }
-
-  const parsedGitea = parseGiteaCiOutput(giteaRes.stdout);
-  if (parsedGitea.failedChecks.length > 0) {
-    return {
-      state: "failed",
-      passedCount: parsedGitea.passedCount,
-      failedChecks: parsedGitea.failedChecks,
-      pendingChecks: [...parsedGitea.pendingChecks, ...parsedGitea.unknownChecks],
-      summary: `Gitea CI 失败（${parsedGitea.failedChecks.length} 项）`,
-    };
-  }
-  if (parsedGitea.unknownChecks.length > 0) {
-    return {
-      state: "pending",
-      passedCount: parsedGitea.passedCount,
-      failedChecks: [],
-      pendingChecks: [...parsedGitea.pendingChecks, ...parsedGitea.unknownChecks],
-      summary: `Gitea CI 状态未确认（${parsedGitea.unknownChecks.length} 项未知状态，不会自动合并）`,
-    };
-  }
-  if (parsedGitea.pendingChecks.length > 0) {
-    return {
-      state: "pending",
-      passedCount: parsedGitea.passedCount,
-      failedChecks: [],
-      pendingChecks: parsedGitea.pendingChecks,
-      summary: `Gitea CI 运行中（${parsedGitea.pendingChecks.length} 项）`,
-    };
-  }
-  if (parsedGitea.passedCount === 0) {
-    return {
-      state: "pending",
-      passedCount: 0,
-      failedChecks: [],
-      pendingChecks: [],
-      summary: "暂未获取到 Gitea CI 检查项，等待上报",
-    };
-  }
-  return {
-    state: "passed",
-    passedCount: parsedGitea.passedCount,
-    failedChecks: [],
-    pendingChecks: [],
-    summary: `Gitea CI 通过（${parsedGitea.passedCount} 项）`,
-  };
+  return evaluateGiteaChecks(giteaRes.stdout);
 }
 
 export async function mergePrAndCleanup(input: MergePrAndCleanupInput): Promise<FactoryDelivery> {

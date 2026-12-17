@@ -1,5 +1,6 @@
+import { isCheckFailed, latestCheckRunsByCommand } from "../../shared/factory-evidence";
 import { canAutoMerge, canOpenPr } from "./conversation-policy";
-import type { FactoryCheckRun, FactoryEvent, FactoryRun } from "../../shared/factory";
+import type { FactoryEvent, FactoryRun } from "../../shared/factory";
 import type { ConversationNotificationEvent } from "./conversation-notifications";
 
 const NO_CHECK_RUNS_UNVERIFIED_NOTE = "尚未执行自动验证命令";
@@ -53,37 +54,6 @@ function isCanceled(run: FactoryRun): boolean {
 
 function isDone(run: FactoryRun): boolean {
   return run.phase === "done" || run.status === "done";
-}
-
-function parseTimestamp(iso: string | null | undefined): number {
-  if (!iso) {
-    return 0;
-  }
-  const parsed = Date.parse(iso);
-  return Number.isFinite(parsed) ? parsed : 0;
-}
-
-function isCheckFailed(check: FactoryCheckRun): boolean {
-  return check.exitCode !== 0 || (typeof check.failed === "number" && check.failed > 0);
-}
-
-function latestCheckRunsByCommand(checkRuns: readonly FactoryCheckRun[]): FactoryCheckRun[] {
-  const latestByCommand = new Map<string, { run: FactoryCheckRun; timestamp: number; index: number }>();
-  for (let index = 0; index < checkRuns.length; index += 1) {
-    const checkRun = checkRuns[index];
-    const command = checkRun.command.trim() || checkRun.id;
-    const key = `${checkRun.repoId?.trim() ?? ""}::${command}`;
-    const timestamp = parseTimestamp(checkRun.at);
-    const previous = latestByCommand.get(key);
-    if (
-      !previous ||
-      timestamp > previous.timestamp ||
-      (timestamp === previous.timestamp && index > previous.index)
-    ) {
-      latestByCommand.set(key, { run: checkRun, timestamp, index });
-    }
-  }
-  return [...latestByCommand.values()].map((entry) => entry.run);
 }
 
 function currentReviewCycleEvents(events: readonly FactoryEvent[]): readonly FactoryEvent[] {

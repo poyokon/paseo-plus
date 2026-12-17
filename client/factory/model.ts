@@ -1,3 +1,4 @@
+import { isCheckFailed, latestCheckRunsByCommand } from "../../shared/factory-evidence";
 import {
   FACTORY_PHASE_LABELS,
   FACTORY_RISK_LEVEL_LABELS,
@@ -20,6 +21,8 @@ import {
   type FactorySettings,
   type FactorySlot,
 } from "../../shared/factory";
+
+export { isCheckFailed };
 
 export const HUMAN_PHASE_LABELS: Record<"prepare" | "build" | "review", string> = {
   prepare: "定方向",
@@ -694,28 +697,6 @@ export function safeUrl(value: string | null | undefined): string | null {
   }
 }
 
-function latestCheckRunsByCommand(checkRuns: readonly FactoryCheckRun[]): FactoryCheckRun[] {
-  const latestByCommand = new Map<string, { run: FactoryCheckRun; timestamp: number; index: number }>();
-  for (let index = 0; index < checkRuns.length; index++) {
-    const checkRun = checkRuns[index];
-    const command = checkRun.command.trim();
-    if (!command) continue;
-    const key = `${checkRun.repoId ?? ""}::${command}`;
-    const timestamp = parseTimestamp(checkRun.at);
-    const previous = latestByCommand.get(key);
-    if (
-      !previous ||
-      timestamp > previous.timestamp ||
-      (timestamp === previous.timestamp && index > previous.index)
-    ) {
-      latestByCommand.set(key, { run: checkRun, timestamp, index });
-    }
-  }
-  return [...latestByCommand.values()]
-    .sort((left, right) => left.index - right.index)
-    .map((entry) => entry.run);
-}
-
 function buildPreviewState(run: Pick<FactoryRun, "preview">): AcceptancePreviewState {
   if (!run.preview) {
     return {
@@ -761,10 +742,6 @@ function buildPreviewState(run: Pick<FactoryRun, "preview">): AcceptancePreviewS
     note: run.preview.note?.trim() || "本项目未配置预览服务，已使用本地构建与测试证据",
     updatedAt: run.preview.updatedAt,
   };
-}
-
-export function isCheckFailed(check: FactoryCheckRun): boolean {
-  return check.exitCode !== 0 || (typeof check.failed === "number" && check.failed > 0);
 }
 
 export function buildAcceptanceSummary(run: FactoryRun): AcceptanceSummary {

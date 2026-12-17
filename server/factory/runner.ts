@@ -65,6 +65,9 @@ import {
 } from "./conversation-notifications";
 import {
   assertConversationDelivery,
+  assertConversationOrigin,
+  getVerificationBlockReason,
+  isConversationRun,
   canAutoMerge,
   canOpenPr,
 } from "./conversation-policy";
@@ -1001,108 +1004,6 @@ export class FactoryRunner {
     throw new Error(`任务正在执行关键远程步骤（${label}），禁止并发执行「${operation}」，请等待当前步骤完成后重试`);
   }
 
-  private assertConversationOrigin(
-    run: FactoryRun,
-    originAgentId: string,
-    originWorkspaceId: string,
-  ): void {
-    const callerAgent = originAgentId.trim();
-    const callerWorkspace = originWorkspaceId.trim();
-    if (!callerAgent || !callerWorkspace) {
-      throw new Error("当前会话缺少有效的 originAgentId 或 originWorkspaceId，拒绝执行控制操作");
-    }
-    if (
-      !run.originAgentId ||
-      !run.originWorkspaceId ||
-      run.originAgentId !== callerAgent ||
-      run.originWorkspaceId !== callerWorkspace
-    ) {
-      throw new Error("拒绝控制工厂任务：任务缺少归属上下文或不属于当前会话与工作区");
-    }
-  }
-
-  private isConversationRun(
-    run: Pick<FactoryRun, "originAgentId" | "originWorkspaceId" | "stopAt">,
-  ): boolean {
-    return Boolean(
-      run.originAgentId?.trim() ||
-        run.originWorkspaceId?.trim() ||
-        (run.stopAt !== undefined && run.stopAt !== null),
-    );
-  }
-
-  private getVerificationBlockReason(
-    run: FactoryRun,
-    requiredRepoIds?: readonly string[],
-  ): string | null {
-    if (run.phase !== "review" || run.status !== "ready") {
-      return `任务当前状态为 ${run.phase}/${run.status}，未处于待验收就绪状态（review/ready）`;
-    }
-    if (!run.review) {
-      return "尚未完成独立复核，禁止交付";
-    }
-    const blockers = run.review.blockers.map((item) => item.trim()).filter((item) => item.length > 0);
-    if (blockers.length > 0 || run.review.verdict !== "approved") {
-      return `存在 ${blockers.length} 项未解决阻断问题（复核结论：${run.review.verdict}），禁止交付`;
-    }
-    if (run.executionKind === "git-code") {
-      const latestChecks = new Map<string, { check: FactoryCheckRun; timestamp: number; index: number }>();
-      for (let index = 0; index < run.checkRuns.length; index += 1) {
-        const check = run.checkRuns[index]!;
-        const command = check.command.trim() || check.id;
-        const key = `${check.repoId?.trim() ?? ""}::${command}`;
-        const parsedAt = Date.parse(check.at);
-        const timestamp = Number.isFinite(parsedAt) ? parsedAt : 0;
-        const previous = latestChecks.get(key);
-        if (
-          !previous ||
-          timestamp > previous.timestamp ||
-          (timestamp === previous.timestamp && index > previous.index)
-        ) {
-          latestChecks.set(key, { check, timestamp, index });
-        }
-      }
-      if (latestChecks.size === 0) {
-        return "尚未执行自动验证检查（检查缺失），禁止交付";
-      }
-      const failedChecks = [...latestChecks.values()]
-        .map((entry) => entry.check)
-        .filter((check) => check.exitCode !== 0 || (typeof check.failed === "number" && check.failed > 0));
-      if (failedChecks.length > 0) {
-        const summary = failedChecks
-          .map((check) => {
-            const failTag =
-              typeof check.failed === "number" && check.failed > 0
-                ? `failed ${check.failed}, exit ${check.exitCode}`
-                : `exit ${check.exitCode}`;
-            return `${check.repoName ? `[${check.repoName}] ` : ""}${check.command} (${failTag})`;
-          })
-          .join("、");
-        return `存在未通过的验证检查（${summary}），禁止交付`;
-      }
-      if (isMultiRepoRun(run) && requiredRepoIds && requiredRepoIds.length > 0) {
-        const latestRepoIds = new Set(
-          [...latestChecks.values()].map((entry) => entry.check.repoId?.trim()).filter(Boolean),
-        );
-        const missingRepos: string[] = [];
-        for (const repoId of requiredRepoIds) {
-          if (!latestRepoIds.has(repoId)) {
-            const repo = run.repos.find((item) => item.projectId === repoId);
-            missingRepos.push(repo ? `${repo.alias}(${repo.projectName})` : repoId);
-          }
-        }
-        if (missingRepos.length > 0) {
-          return `以下改动项目尚未执行验证检查（${missingRepos.join("、")}），禁止交付`;
-        }
-      }
-    }
-    const unverified = run.review.unverified.map((item) => item.trim()).filter((item) => item.length > 0);
-    if (unverified.length > 0) {
-      return `存在 ${unverified.length} 项未验证缺口（unverified），禁止交付`;
-    }
-    return null;
-  }
-
   private async enqueueConversationNotificationIfNeeded(
     previous: FactoryRun | undefined,
     next: FactoryRun,
@@ -1762,7 +1663,7 @@ export class FactoryRunner {
       throw new Error("当前会话缺少有效的 originAgentId 或 originWorkspaceId，拒绝执行控制操作");
     }
     const current = this.requireRun(input.runId);
-    this.assertConversationOrigin(current, input.originAgentId, input.originWorkspaceId);
+    assertConversationOrigin(current, input.originAgentId, input.originWorkspaceId);
     if (current.revision !== input.expectedRevision) {
       throw new Error(
         `任务状态已变更（当前版本 v${current.revision}，请求版本 v${input.expectedRevision}），请刷新后重试`,
@@ -1884,7 +1785,7 @@ export class FactoryRunner {
           `任务状态已变更（当前版本 v${current.revision}，请求版本 v${input.expectedRevision}），请刷新后重试`,
         );
       }
-      const conversationRun = this.isConversationRun(current);
+      const conversationRun = isConversationRun(current);
       if (conversationRun) {
         if (current.phase !== "review" || current.status !== "ready") {
           throw new Error(`当前状态（${current.phase}/${current.status}）无法采纳交付，会话任务必须处于 review/ready`);
@@ -1896,7 +1797,7 @@ export class FactoryRunner {
       assertConversationDelivery(current, input.mode);
 
       if (conversationRun || input.mode === "push-pr") {
-        const basicBlock = this.getVerificationBlockReason(current);
+        const basicBlock = getVerificationBlockReason(current);
         if (basicBlock) {
           throw new Error(basicBlock);
         }
@@ -1908,7 +1809,7 @@ export class FactoryRunner {
               changedRepoIds.push(repo.projectId);
             }
           }
-          const multiBlock = this.getVerificationBlockReason(current, changedRepoIds);
+          const multiBlock = getVerificationBlockReason(current, changedRepoIds);
           if (multiBlock) {
             throw new Error(multiBlock);
           }
@@ -3789,7 +3690,7 @@ export class FactoryRunner {
           return { acquired: false as const, blockReason: null };
         }
         assertConversationDelivery(latest, "push-pr");
-        const blockReason = this.getVerificationBlockReason(latest);
+        const blockReason = getVerificationBlockReason(latest);
         if (blockReason) {
           await this.commitRun(recordProgress(latest, "host", "autopilot_paused", blockReason, this.now()));
           return { acquired: false as const, blockReason };
@@ -3966,7 +3867,7 @@ export class FactoryRunner {
           return { acquired: false as const, blockReason: null, run: null };
         }
         assertConversationDelivery(latest, "push-pr");
-        const blockReason = this.getVerificationBlockReason(latest);
+        const blockReason = getVerificationBlockReason(latest);
         if (blockReason) {
           await this.commitRun(recordProgress(latest, "host", "autopilot_paused", blockReason, this.now()));
           return { acquired: false as const, blockReason, run: null };
@@ -4103,7 +4004,7 @@ export class FactoryRunner {
         return { acquired: false as const, blockReason: null };
       }
       assertConversationDelivery(latest, "push-pr");
-      const blockReason = this.getVerificationBlockReason(latest, changedRepoIds);
+      const blockReason = getVerificationBlockReason(latest, changedRepoIds);
       if (blockReason) {
         await this.commitRun(recordProgress(latest, "host", "autopilot_paused", blockReason, this.now()));
         return { acquired: false as const, blockReason };
@@ -4334,7 +4235,7 @@ export class FactoryRunner {
         return { acquired: false as const, run: null, giteaBlocked: null as string | null };
       }
       assertConversationDelivery(latest, "push-pr");
-      const blockReason = this.getVerificationBlockReason(latest, changedRepoIds);
+      const blockReason = getVerificationBlockReason(latest, changedRepoIds);
       if (blockReason) {
         await this.commitRun(recordProgress(latest, "host", "autopilot_paused", blockReason, this.now()));
         return { acquired: false as const, run: null, giteaBlocked: null as string | null };

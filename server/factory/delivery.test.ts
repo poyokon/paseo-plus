@@ -2006,3 +2006,20 @@ test("reconcileInterruptedGitRun matches verified same-repo OPEN PR and safely h
   assert.equal(nonAncestorRes.outcome, "hold");
   assert.equal(nonAncestorRes.reason, "base_not_ancestor");
 });
+
+test("Gitea skipped and neutral checks cannot establish CI success", async () => {
+  for (const [stdout, state, passedCount] of [
+    ["docs  skipped", "pending", 0],
+    ["lint  neutral", "pending", 0],
+    ["docs  skipped\nlint  neutral", "pending", 0],
+    ["docs  skipped\nbuild  pass\nlint  neutral", "passed", 1],
+    ["docs  skipped\nbuild  fail", "failed", 0],
+    ["build  pass\nlint  unknown", "pending", 1],
+  ] as const) {
+    const result = await checkPrCiStatus({
+      platform: "gitea", cwd: ".", prNumber: 7, branch: "factory/checks",
+      exec: async () => ({ stdout, stderr: "" }),
+    });
+    assert.deepEqual([result.state, result.passedCount], [state, passedCount], stdout);
+  }
+});

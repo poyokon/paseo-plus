@@ -249,3 +249,36 @@ test("busy supervisor receives only the current notification when idle", { timeo
   assert.equal(notifications.length, 1);
   assert.match(notifications[0]!.message, /软件工厂｜完成/);
 });
+
+test("ops-local acceptance rejects a failed check even if the command exited successfully", async (t) => {
+  const run = makeReadyRun();
+  run.executionKind = "ops-local";
+  run.checkRuns[0]!.failed = 1;
+  const { runner, paseo, controlTool, deliverCalls } = await createOfflineHarness(t, run);
+  const result = await controlTool.execute(
+    { runId: run.id, expectedRevision: run.revision, action: "accept" },
+    makeToolContext(paseo),
+  );
+  assert.equal(result.isError, true);
+  assert.match(result.text ?? "", /failed 1, exit 0/);
+  assert.deepEqual(deliverCalls, []);
+  assert.equal((await runner.getRun(run.id))?.revision, run.revision);
+});
+
+test("ops-local acceptance without checks completes the report without cleanup", async (t) => {
+  const run = makeReadyRun();
+  run.executionKind = "ops-local";
+  run.checkRuns = [];
+  run.branch = null;
+  run.worktreeIsolated = false;
+  const { runner, paseo, controlTool, deliverCalls } = await createOfflineHarness(t, run);
+  const result = await controlTool.execute(
+    { runId: run.id, expectedRevision: run.revision, action: "accept" },
+    makeToolContext(paseo),
+  );
+  assert.notEqual(result.isError, true, result.text);
+  assert.equal(deliverCalls.length, 1);
+  assert.equal(deliverCalls[0]?.mode, "complete-report");
+  assert.equal(deliverCalls[0]?.cleanupWorktree, false);
+  assert.equal((await runner.getRun(run.id))?.status, "done");
+});

@@ -1745,3 +1745,18 @@ test("zero-exit check runs with failed > 0 are classified as failed across summa
   assert.equal(recoveredStats.teamPulse.dotTone, "success");
   assert.equal(recoveredStats.teamPulse.roleLabel, "可验收");
 });
+
+test("acceptance keeps distinct repository and command pairs and respects same-time retries", () => {
+  const run = makeRun("compound-checks", {
+    checkRuns: [
+      makeCheck("failed", { repoId: "a", command: "b::test", failed: 1 }),
+      makeCheck("other", { repoId: "a::b", command: "test" }),
+      makeCheck("first", { repoId: "a", command: "lint", failed: 1 }),
+      makeCheck("retry", { repoId: "a", command: "lint" }),
+      makeCheck("late", { repoId: "a", command: "lint", failed: 1, at: T1 }),
+    ],
+  });
+  const summary = buildAcceptanceSummary(run);
+  assert.deepEqual(summary.failedChecks.map((check) => check.id), ["failed"]);
+  assert.deepEqual(summary.verifiedChecks.map((check) => check.id), ["other", "retry"]);
+});

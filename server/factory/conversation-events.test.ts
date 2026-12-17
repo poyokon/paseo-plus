@@ -801,12 +801,14 @@ describe("purity and module constraints", () => {
     assert.deepEqual(next, nextBefore);
   });
 
-  test("conversation-events.ts only depends on the pure delivery policy at runtime", async () => {
+  test("conversation-events.ts only depends on pure evidence and policy modules at runtime", async () => {
     const source = await readFile(new URL("./conversation-events.ts", import.meta.url), "utf8");
     const importLines = source.split("\n").filter((line) => /^\s*import\b/.test(line));
     const runtime = importLines.filter((line) => !/^\s*import\s+type\s+/.test(line));
-    assert.equal(runtime.length, 1);
-    assert.match(runtime[0], /from "\.\/conversation-policy";$/);
+    assert.deepEqual(runtime.map((line) => line.match(/from "([^"]+)"/)?.[1]).sort(), [
+      "../../shared/factory-evidence",
+      "./conversation-policy",
+    ]);
     assert.doesNotMatch(source, /\/\/|\/\*/);
   });
 });
