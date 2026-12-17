@@ -69,6 +69,6 @@ Omit `--preview-domain` and `--network-name` to verify dynamic host port mode in
 ### Pass Criteria
 
 - Both concurrent leases (`lease-a` and `lease-b`) sync and start simultaneously without port, network, or PostgreSQL template-clone conflicts.
-- Both health endpoints return HTTP `200..499` within `readyTimeoutSec`.
+- Both health endpoints return HTTP `200..399`, `401`, or `403` within `readyTimeoutSec` (Traefik `404` responses during route discovery are retried).
 - Warm re-sync completes rapidly without full rebuild and keeps the lease reachable.
 - Teardown (`docker compose down -v --remove-orphans` + directory removal) leaves zero containers, zero remote run directories, and returns `404` / unreachable on the torn-down preview URLs.

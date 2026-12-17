@@ -420,6 +420,10 @@ export class RemoteLeaseError extends Error {
   }
 }
 
+export function isReachablePreviewStatus(status: number): boolean {
+  return (status >= 200 && status < 400) || status === 401 || status === 403;
+}
+
 export class RemoteDockerRuntime {
   private readonly execImpl: RemoteExecFn;
   private readonly fetchImpl?: RemoteFetchFn;
@@ -456,7 +460,7 @@ export class RemoteDockerRuntime {
     while (this.nowMs() < deadline) {
       try {
         const res = await this.fetchImpl(url, { method: "GET", signal: AbortSignal.timeout(2000) });
-        if (res.status >= 200 && res.status < 500) return true;
+        if (isReachablePreviewStatus(res.status)) return true;
       } catch {}
       await this.sleep(this.pollIntervalMs);
     }

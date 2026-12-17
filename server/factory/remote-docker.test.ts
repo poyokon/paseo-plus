@@ -1,9 +1,14 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { execFile } from "node:child_process";
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+
+const execFileAsync = promisify(execFile);
 
 const sourceDir = new URL("../../", import.meta.url).href;
 const loader = registerHooks({
@@ -29,6 +34,7 @@ const {
   clampReadyTimeoutSec,
   computeDependencyHash,
   isFakeIpAddress,
+  isReachablePreviewStatus,
   normalizeDockerNetworkName,
   probeWildcardDomain,
 } = await import("./remote-docker");
@@ -319,4 +325,192 @@ test("probeWildcardDomain and RemoteDockerRuntime.probe detect matching DNS, Fak
   assert.equal(probe.warnings.length, 2);
   assert.ok(probe.warnings.some(item => item.includes("docker network create paseo-preview-shared")));
   assert.ok(probe.warnings.some(item => item.includes("198.18.0.0/15")));
+});
+
+test("isReachablePreviewStatus and RemoteDockerRuntime waitUntilReachable retry past Traefik 404 while allowing 401/403", async () => {
+  for (const status of [200, 204, 301, 302, 399, 401, 403]) {
+    assert.equal(isReachablePreviewStatus(status), true, `expected HTTP ${status} to be ready`);
+  }
+  for (const status of [0, 199, 400, 404, 405, 429, 500, 502, 503, 504]) {
+    assert.equal(isReachablePreviewStatus(status), false, `expected HTTP ${status} not to be ready`);
+  }
+
+  const root = await mkdtemp(join(tmpdir(), "paseo-ready-status-"));
+  try {
+    await writeFile(join(root, "compose.yaml"), "services:\n  api:\n    image: alpine\n", "utf8");
+    await writeFile(
+      join(root, ".paseo-factory.json"),
+      JSON.stringify({
+        version: 1,
+        target: "remote-docker",
+        preview: {
+          mode: "compose",
+          composeFile: "compose.yaml",
+          service: "api",
+          port: 8000,
+          healthPath: "/health/ready",
+          readyTimeoutSec: 10,
+        },
+      }),
+      "utf8",
+    );
+    const plan = await loadFactoryProjectConfig(root, "auto", "remote-docker");
+    const settings = FactorySettingsSchema.parse({
+      previewEnabled: true,
+      previewRuntimeMode: "remote-docker",
+      remoteDockerHost: "preview-host",
+      remotePreviewDomain: "preview.example.local",
+      remoteNetworkName: "paseo-preview-shared",
+    });
+
+    const runWithStatuses = async (statuses: number[], runId: string) => {
+      let clockMs = 1_000_000;
+      let attempts = 0;
+      const runtime = new RemoteDockerRuntime({
+        now: () => "2026-12-17T08:15:00.000Z",
+        nowMs: () => clockMs,
+        pollIntervalMs: 1_000,
+        sleep: async (ms) => {
+          clockMs += ms;
+        },
+        execFile: async () => ({ stdout: "", stderr: "" }),
+        fetch: async () => {
+          const status = statuses[Math.min(attempts, statuses.length - 1)]!;
+          attempts += 1;
+          return {
+            ok: status >= 200 && status < 300,
+            status,
+            text: async () => (status === 404 ? "404 page not found\n" : ""),
+          };
+        },
+      });
+      const result = await runtime.sync(
+        settings,
+        { id: runId, cwd: root, previewEnv: null },
+        plan,
+        { files: ["compose.yaml"], archiveBytes: Buffer.from("tar") },
+      );
+      return { result, attempts };
+    };
+
+    const retried = await runWithStatuses([404, 404, 204], "retry-404");
+    assert.equal(retried.result.status, "ready");
+    assert.equal(retried.attempts, 3);
+
+    const auth401 = await runWithStatuses([401], "auth-401");
+    assert.equal(auth401.result.status, "ready");
+    assert.equal(auth401.attempts, 1);
+
+    const auth403 = await runWithStatuses([403], "auth-403");
+    assert.equal(auth403.result.status, "ready");
+    assert.equal(auth403.attempts, 1);
+
+    await assert.rejects(() => runWithStatuses([404], "only-404"), /远端预览地址不可达/);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("verify-preview.sh probe_url_until_ready retries past 404 and accepts 200..399, 401, and 403", async () => {
+  const scriptPath = fileURLToPath(
+    new URL("../../skills/paseo-preview-onboarding/scripts/verify-preview.sh", import.meta.url),
+  );
+  await execFileAsync("/bin/sh", ["-n", scriptPath]);
+
+  const scriptText = await readFile(scriptPath, "utf8");
+  const match = scriptText.match(/^probe_url_until_ready\(\) \{[\s\S]*?^\}/m);
+  assert.ok(match, "expected probe_url_until_ready() definition in verify-preview.sh");
+  const probeFn = match[0];
+
+  const root = await mkdtemp(join(tmpdir(), "paseo-verify-preview-probe-"));
+  const stubBin = join(root, "bin");
+  await mkdir(stubBin, { recursive: true });
+
+  const stateFile = join(root, "state.txt");
+  const curlStub = join(stubBin, "curl");
+  const sleepStub = join(stubBin, "sleep");
+  const dateStub = join(stubBin, "date");
+
+  await writeFile(
+    curlStub,
+    [
+      "#!/usr/bin/env sh",
+      "idx=$(cat \"$STATE_FILE\" 2>/dev/null || printf '0')",
+      "next=$(( idx + 1 ))",
+      "printf '%s' \"$next\" > \"$STATE_FILE\"",
+      "i=0",
+      "last='000'",
+      "for code in $FAKE_CODES; do",
+      "  last=\"$code\"",
+      "  if [ \"$i\" -eq \"$idx\" ]; then",
+      "    printf '%s' \"$code\"",
+      "    exit 0",
+      "  fi",
+      "  i=$(( i + 1 ))",
+      "done",
+      "printf '%s' \"$last\"",
+    ].join("\n") + "\n",
+    "utf8",
+  );
+  await writeFile(
+    dateStub,
+    [
+      "#!/usr/bin/env sh",
+      "t=$(cat \"$CLOCK_FILE\" 2>/dev/null || printf '100')",
+      "printf '%s\\n' \"$t\"",
+    ].join("\n") + "\n",
+    "utf8",
+  );
+  await writeFile(
+    sleepStub,
+    [
+      "#!/usr/bin/env sh",
+      "t=$(cat \"$CLOCK_FILE\" 2>/dev/null || printf '100')",
+      "printf '%s' \"$(( t + 1 ))\" > \"$CLOCK_FILE\"",
+    ].join("\n") + "\n",
+    "utf8",
+  );
+  await chmod(curlStub, 0o755);
+  await chmod(dateStub, 0o755);
+  await chmod(sleepStub, 0o755);
+
+  const runProbe = async (codes: string, timeout = 5) => {
+    const clockFile = join(root, "clock.txt");
+    await writeFile(stateFile, "0", "utf8");
+    await writeFile(clockFile, "100", "utf8");
+    return execFileAsync("/bin/sh", ["-eu", "-c", `${probeFn}\nprobe_url_until_ready "http://lease.preview.local"`], {
+      env: {
+        ...process.env,
+        PATH: `${stubBin}:${process.env.PATH ?? ""}`,
+        STATE_FILE: stateFile,
+        CLOCK_FILE: clockFile,
+        FAKE_CODES: codes,
+        HEALTH_PATH: "/health/ready",
+        READY_TIMEOUT: String(timeout),
+      },
+    });
+  };
+
+  try {
+    const retryRes = await runProbe("404 404 204");
+    assert.equal(retryRes.stdout.trim(), "204");
+    assert.equal((await readFile(stateFile, "utf8")).trim(), "3");
+
+    const auth401 = await runProbe("401");
+    assert.equal(auth401.stdout.trim(), "401");
+
+    const auth403 = await runProbe("403");
+    assert.equal(auth403.stdout.trim(), "403");
+
+    await assert.rejects(
+      () => runProbe("404", 2),
+      (err: unknown) => {
+        const stderr = (err as { stderr?: string }).stderr ?? "";
+        assert.match(stderr, /HTTP 200\.\.399, 401, or 403/);
+        return true;
+      },
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });

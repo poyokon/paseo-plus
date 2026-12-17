@@ -292,14 +292,14 @@ probe_url_until_ready() {
   while [ "$(date +%s)" -le "$deadline" ]; do
     code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 3 "${url}${HEALTH_PATH}" 2>/dev/null || printf '000')
     case "$code" in
-      2[0-9][0-9]|3[0-9][0-9]|4[0-9][0-9])
+      2[0-9][0-9]|3[0-9][0-9]|401|403)
         printf '%s\n' "$code"
         return 0
         ;;
     esac
     sleep 1
   done
-  printf 'Error: %s%s did not return HTTP 200..499 within %ss\n' "$url" "$HEALTH_PATH" "$READY_TIMEOUT" >&2
+  printf 'Error: %s%s did not return HTTP 200..399, 401, or 403 within %ss\n' "$url" "$HEALTH_PATH" "$READY_TIMEOUT" >&2
   return 1
 }
 
