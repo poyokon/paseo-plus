@@ -1,34 +1,99 @@
 import { defineRpc, defineSettings, defineSubscription } from "@getpaseo/plugin";
 import { z } from "zod";
 
-export const FACTORY_LOCAL_CHECKS = [
-  "git status --short", "git diff --stat", "git diff --check", "git diff", "npm run check", "npm test", "node --test",
-] as const;
-
-export const FACTORY_PROVIDER_ID = "software-factory";
-export const FACTORY_PANEL_ID = "software-factory";
 export const FACTORY_SCREEN_ID = "software-factory-hub";
+export const FACTORY_PANEL_ID = "software-factory";
 export const FACTORY_SETTINGS_ID = "software-factory";
+export const FACTORY_PROVIDER_ID = "software-factory";
 export const FACTORY_TIMELINE_KIND = "software-factory-run";
 export const FACTORY_TIMELINE_VERSION = 1;
+export const FACTORY_RUN_LABEL = "paseo-plus.factory-run";
+export const FACTORY_SLOT_LABEL = "paseo-plus.factory-slot";
 
-export const FACTORY_ROLES = [
-  "supervisor", "architect", "lead", "developer", "tester", "reviewer", "ops",
-] as const;
-export const FactoryRoleSchema = z.enum(FACTORY_ROLES);
-export type FactoryRole = z.infer<typeof FactoryRoleSchema>;
-export const FACTORY_ROLE_LABELS: Record<FactoryRole, string> = {
-  supervisor: "主管",
-  architect: "架构",
-  lead: "主程",
-  developer: "开发",
-  tester: "测试",
-  reviewer: "评审",
-  ops: "运维",
+export const FACTORY_MAX_REWORK = 2;
+
+export const FACTORY_SLOTS = ["planner", "builder", "reviewer"] as const;
+export const FactorySlotSchema = z.enum(FACTORY_SLOTS);
+export type FactorySlot = z.infer<typeof FactorySlotSchema>;
+export const FACTORY_SLOT_LABELS: Record<FactorySlot, string> = {
+  planner: "规划",
+  builder: "编码",
+  reviewer: "独立复核",
 };
+
+export const FACTORY_PHASES = ["prepare", "build", "review", "done", "canceled"] as const;
+export const FactoryPhaseSchema = z.enum(FACTORY_PHASES);
+export type FactoryPhase = z.infer<typeof FactoryPhaseSchema>;
+export const FACTORY_PHASE_LABELS: Record<FactoryPhase, string> = {
+  prepare: "立项规划",
+  build: "开发自证",
+  review: "验收交付",
+  done: "已完成",
+  canceled: "已放弃",
+};
+
+export const FACTORY_STATUSES = [
+  "running",
+  "needs_input",
+  "ready",
+  "interrupted",
+  "failed",
+  "done",
+  "canceled",
+] as const;
+export const FactoryStatusSchema = z.enum(FACTORY_STATUSES);
+export type FactoryStatus = z.infer<typeof FactoryStatusSchema>;
+export const FACTORY_STATUS_LABELS: Record<FactoryStatus, string> = {
+  running: "执行中",
+  needs_input: "待确认方案",
+  ready: "待验收交付",
+  interrupted: "已中断",
+  failed: "执行失败",
+  done: "已完成",
+  canceled: "已放弃",
+};
+
+export const FACTORY_EXECUTION_KINDS = ["git-code", "ops-local"] as const;
+export const FactoryExecutionKindSchema = z.enum(FACTORY_EXECUTION_KINDS);
+export type FactoryExecutionKind = z.infer<typeof FactoryExecutionKindSchema>;
+export const FACTORY_EXECUTION_KIND_LABELS: Record<FactoryExecutionKind, string> = {
+  "git-code": "代码改动",
+  "ops-local": "运维/调研",
+};
+
+export const FACTORY_DELIVERY_MODES = ["merge-local", "push-pr", "keep-branch", "complete-report"] as const;
+export const FactoryDeliveryModeSchema = z.enum(FACTORY_DELIVERY_MODES);
+export type FactoryDeliveryMode = z.infer<typeof FactoryDeliveryModeSchema>;
+export const FACTORY_DELIVERY_MODE_LABELS: Record<FactoryDeliveryMode, string> = {
+  "merge-local": "合并到本地分支",
+  "push-pr": "推送分支并创建 PR",
+  "keep-branch": "仅保留分支",
+  "complete-report": "完成并归档报告",
+};
+
+export const FACTORY_CONTROL_ACTIONS = ["pause", "resume", "retry"] as const;
+export const FactoryControlActionSchema = z.enum(FACTORY_CONTROL_ACTIONS);
+export type FactoryControlAction = z.infer<typeof FactoryControlActionSchema>;
+
+export const FactoryCheckKindSchema = z.enum(["check", "test", "build", "preview"]);
+export type FactoryCheckKind = z.infer<typeof FactoryCheckKindSchema>;
+
+export const FactoryExecutionSourceSchema = z.enum(["local-host", "remote-docker"]);
+export type FactoryExecutionSource = z.infer<typeof FactoryExecutionSourceSchema>;
+
+export const FactoryPreviewStatusSchema = z.enum(["ready", "unavailable", "failed"]);
+export type FactoryPreviewStatus = z.infer<typeof FactoryPreviewStatusSchema>;
+
+export const FactoryReviewVerdictSchema = z.enum(["approved", "rework"]);
+export type FactoryReviewVerdict = z.infer<typeof FactoryReviewVerdictSchema>;
+
+export const FactoryEventActorSchema = z.enum([...FACTORY_SLOTS, "host", "user"]);
+export type FactoryEventActor = z.infer<typeof FactoryEventActorSchema>;
 
 const nullableString = z.string().nullable();
 const strings = z.array(z.string());
+const nonNegativeInt = z.number().int().nonnegative();
+
 export const FactoryProfileInfoSchema = z.object({
   id: z.string(),
   name: z.string(),
@@ -40,57 +105,705 @@ export const FactoryProfileInfoSchema = z.object({
 });
 export type FactoryProfileInfo = z.infer<typeof FactoryProfileInfoSchema>;
 
-export const FACTORY_TEMPLATE_IDS = ["standard-delivery", "quick-fix"] as const;
-export const FactoryTemplateIdSchema = z.enum(FACTORY_TEMPLATE_IDS);
-export type FactoryTemplateId = z.infer<typeof FactoryTemplateIdSchema>;
-export type FactoryTemplate = {
-  id: FactoryTemplateId;
-  label: string;
-  description: string;
-  skipDesignByDefault: boolean;
-};
-export const FACTORY_TEMPLATES: readonly FactoryTemplate[] = [
-  {
-    id: "standard-delivery",
-    label: "标准交付",
-    description: "先分析设计，再实现、验收并提交评审。",
-    skipDesignByDefault: false,
-  },
-  {
-    id: "quick-fix",
-    label: "快速修复",
-    description: "默认跳过设计，保留测试、发布确认与合并确认。",
-    skipDesignByDefault: true,
-  },
-];
+export const FACTORY_PR_PLATFORMS = ["github", "gitea"] as const;
+export const FactoryPrPlatformSchema = z.enum(FACTORY_PR_PLATFORMS);
+export type FactoryPrPlatform = z.infer<typeof FactoryPrPlatformSchema>;
 
-export const FACTORY_GATE_POLICIES = ["strict-gates", "step-by-step"] as const;
-export const FactoryGatePolicySchema = z.enum(FACTORY_GATE_POLICIES);
-export type FactoryGatePolicy = z.infer<typeof FactoryGatePolicySchema>;
-export const FACTORY_GATE_POLICY_LABELS: Record<FactoryGatePolicy, string> = {
-  "strict-gates": "自动开发 · 关键节点确认",
-  "step-by-step": "逐步确认",
+export const FACTORY_PR_MERGE_METHODS = ["squash", "rebase", "merge"] as const;
+export const FactoryPrMergeMethodSchema = z.enum(FACTORY_PR_MERGE_METHODS);
+export type FactoryPrMergeMethod = z.infer<typeof FactoryPrMergeMethodSchema>;
+export const FACTORY_PR_MERGE_METHOD_LABELS: Record<FactoryPrMergeMethod, string> = {
+  squash: "Squash 压缩合并",
+  rebase: "Rebase 变基合并",
+  merge: "Merge 合并提交",
 };
-export const FACTORY_ISSUE_TRACKERS = ["auto", "github", "gitea", "none"] as const;
-export const FactoryIssueTrackerModeSchema = z.enum(FACTORY_ISSUE_TRACKERS);
-export type FactoryIssueTrackerMode = z.infer<typeof FactoryIssueTrackerModeSchema>;
-export const FACTORY_ISSUE_TRACKER_LABELS: Record<FactoryIssueTrackerMode, string> = {
-  auto: "自动按 git remote 识别",
-  github: "仅 GitHub（gh）",
-  gitea: "仅 Gitea（gt）",
-  none: "不创建 Issue",
-};
-export const FactoryIssuePlatformSchema = z.enum(["github", "gitea"]);
-export type FactoryIssuePlatform = z.infer<typeof FactoryIssuePlatformSchema>;
-export const FactoryRepoVisibilitySchema = z.enum(["public", "private", "unknown"]);
-export type FactoryRepoVisibility = z.infer<typeof FactoryRepoVisibilitySchema>;
 
-export const FACTORY_STAGE_IDS = [
-  "intake", "design", "implement", "test", "rework", "deliver", "release_gate",
-  "review", "close_gate", "closing", "completed",
+export const FACTORY_DOCKER_ROLES = ["preview", "staging"] as const;
+export const FactoryDockerRoleSchema = z.enum(FACTORY_DOCKER_ROLES);
+export type FactoryDockerRole = z.infer<typeof FactoryDockerRoleSchema>;
+export const FACTORY_DOCKER_ROLE_LABELS: Record<FactoryDockerRole, string> = {
+  preview: "Preview（实时预览）",
+  staging: "Staging（稳定测试）",
+};
+
+export const FACTORY_DOCKER_MODES = ["local", "ssh"] as const;
+export const FactoryDockerModeSchema = z.enum(FACTORY_DOCKER_MODES);
+export type FactoryDockerMode = z.infer<typeof FactoryDockerModeSchema>;
+export const FACTORY_DOCKER_MODE_LABELS: Record<FactoryDockerMode, string> = {
+  local: "本机 Docker",
+  ssh: "SSH 远端 Docker",
+};
+
+export const FactoryDockerEnvSchema = z.object({
+  id: z.string().trim().min(1),
+  name: z.string().trim().min(1).max(60),
+  role: FactoryDockerRoleSchema.default("preview"),
+  mode: FactoryDockerModeSchema.default("ssh"),
+  sshHost: z.string().trim().max(200).default(""),
+  baseDir: z.string().trim().max(300).default("/var/tmp/paseo-factory-runs"),
+  previewDomain: z.string().trim().max(200).default(""),
+  composeFile: z.string().trim().max(200).default(""),
+  networkName: z.string().trim().max(120).default(""),
+  notes: z.string().trim().max(400).default(""),
+  ttlMinutes: z.number().int().min(10).max(1440).default(120),
+});
+export type FactoryDockerEnv = z.infer<typeof FactoryDockerEnvSchema>;
+
+export const FactoryDockerProbeResultSchema = z.object({
+  ok: z.boolean(),
+  envId: nullableString.default(null),
+  mode: FactoryDockerModeSchema,
+  target: z.string(),
+  dockerVersion: nullableString.default(null),
+  composeVersion: nullableString.default(null),
+  durationMs: nonNegativeInt,
+  message: z.string(),
+  warnings: z.array(z.string()).default([]),
+  checkedAt: z.string(),
+});
+export type FactoryDockerProbeResult = z.infer<typeof FactoryDockerProbeResultSchema>;
+
+export const FactorySettingsSchema = z.object({
+  slotProfileIds: z.partialRecord(FactorySlotSchema, nullableString).default({}),
+  autoOpenPanel: z.boolean().default(true),
+  autoMergePr: z.boolean().default(true),
+  prMergeMethod: FactoryPrMergeMethodSchema.default("squash"),
+  deleteRemoteBranchOnMerge: z.boolean().default(true),
+  cleanupWorktreeOnFinish: z.boolean().default(true),
+  releasePreviewOnFinish: z.boolean().default(true),
+  dockerEnvironments: z.array(FactoryDockerEnvSchema).default([]),
+});
+export type FactorySettings = z.infer<typeof FactorySettingsSchema>;
+export const DEFAULT_FACTORY_SETTINGS: FactorySettings = FactorySettingsSchema.parse({});
+
+export function resolveDockerEnvByRole(
+  settings: Pick<FactorySettings, "dockerEnvironments">,
+  role: FactoryDockerRole,
+  explicitEnvId?: string | null,
+): FactoryDockerEnv | null {
+  const envs = (settings.dockerEnvironments ?? []).filter((item) => item.role === role);
+  if (envs.length === 0) return null;
+  if (explicitEnvId === "") return null;
+  if (explicitEnvId) {
+    return envs.find((item) => item.id === explicitEnvId) ?? null;
+  }
+  return envs[0] ?? null;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function readOptionalProfileId(value: unknown): string | null | undefined {
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    return trimmed.length > 0 ? trimmed : null;
+  }
+  if (value === null) return null;
+  return undefined;
+}
+
+export function migrateFactorySettings(values: unknown, fromVersion: number): FactorySettings {
+  if (!isRecord(values)) return DEFAULT_FACTORY_SETTINGS;
+  if (fromVersion >= 5) {
+    const parsed = FactorySettingsSchema.safeParse(values);
+    if (parsed.success) return parsed.data;
+  }
+
+  const slotProfileIds: Partial<Record<FactorySlot, string | null>> = {};
+  if (isRecord(values.slotProfileIds)) {
+    for (const slot of FACTORY_SLOTS) {
+      const id = readOptionalProfileId(values.slotProfileIds[slot]);
+      if (id !== undefined) slotProfileIds[slot] = id;
+    }
+  }
+
+  const dockerEnvironments: FactoryDockerEnv[] = [];
+  if (Array.isArray(values.dockerEnvironments)) {
+    for (const item of values.dockerEnvironments) {
+      const parsed = FactoryDockerEnvSchema.safeParse(item);
+      if (parsed.success) dockerEnvironments.push(parsed.data);
+    }
+  }
+
+  const mergeMethod = FactoryPrMergeMethodSchema.safeParse(values.prMergeMethod);
+
+  return FactorySettingsSchema.parse({
+    slotProfileIds,
+    autoOpenPanel: typeof values.autoOpenPanel === "boolean" ? values.autoOpenPanel : undefined,
+    autoMergePr: typeof values.autoMergePr === "boolean" ? values.autoMergePr : undefined,
+    prMergeMethod: mergeMethod.success ? mergeMethod.data : undefined,
+    deleteRemoteBranchOnMerge:
+      typeof values.deleteRemoteBranchOnMerge === "boolean" ? values.deleteRemoteBranchOnMerge : undefined,
+    cleanupWorktreeOnFinish: typeof values.cleanupWorktreeOnFinish === "boolean"
+      ? values.cleanupWorktreeOnFinish
+      : undefined,
+    releasePreviewOnFinish:
+      typeof values.releasePreviewOnFinish === "boolean" ? values.releasePreviewOnFinish : undefined,
+    dockerEnvironments,
+  });
+}
+
+export const factorySettings = defineSettings({
+  id: FACTORY_SETTINGS_ID,
+  scope: "host",
+  version: 5,
+  schema: FactorySettingsSchema,
+  migrate: migrateFactorySettings,
+});
+
+export const FACTORY_RISK_LEVELS = ["low", "medium", "high"] as const;
+export const FactoryRiskLevelSchema = z.enum(FACTORY_RISK_LEVELS);
+export type FactoryRiskLevel = z.infer<typeof FactoryRiskLevelSchema>;
+export const FACTORY_RISK_LEVEL_LABELS: Record<FactoryRiskLevel, string> = {
+  low: "低风险",
+  medium: "中风险",
+  high: "高风险",
+};
+
+export const FactoryQuestionSchema = z.object({
+  id: z.string().min(1),
+  prompt: z.string().min(1),
+  options: z.array(z.string().min(1)).default([]),
+  recommended: z.string().optional(),
+  tradeoff: z.string().optional(),
+});
+export type FactoryQuestion = z.infer<typeof FactoryQuestionSchema>;
+
+export const FactoryPlanSchema = z.object({
+  summary: z.string().min(1),
+  executionKind: FactoryExecutionKindSchema.optional(),
+  impact: z.string().optional(),
+  riskLevel: FactoryRiskLevelSchema.optional(),
+  steps: z.array(z.string().min(1)).min(1).max(8),
+  acceptance: z.array(z.string().min(1)).min(1).max(8),
+  commands: z.array(z.string().min(1)).max(6).default([]),
+  affectedAreas: z.array(z.string().min(1)).max(12).default([]),
+  questions: z.array(FactoryQuestionSchema).max(3).default([]),
+});
+export type FactoryPlan = z.infer<typeof FactoryPlanSchema>;
+
+export const FactoryCheckRunSchema = z.object({
+  id: z.string().min(1),
+  command: z.string().min(1),
+  kind: FactoryCheckKindSchema,
+  exitCode: z.number().int(),
+  passed: nonNegativeInt.optional(),
+  failed: nonNegativeInt.optional(),
+  skipped: nonNegativeInt.optional(),
+  durationMs: nonNegativeInt,
+  summary: z.string(),
+  logUrl: nullableString,
+  at: z.string(),
+  source: FactoryExecutionSourceSchema,
+});
+export type FactoryCheckRun = z.infer<typeof FactoryCheckRunSchema>;
+
+export const FactoryPreviewSchema = z.object({
+  status: FactoryPreviewStatusSchema,
+  source: FactoryExecutionSourceSchema,
+  url: nullableString,
+  note: nullableString,
+  updatedAt: z.string(),
+});
+export type FactoryPreview = z.infer<typeof FactoryPreviewSchema>;
+
+export const FactoryBuildReportSchema = z.object({
+  summary: z.string().min(1),
+  changedFiles: strings,
+  commitSha: nullableString,
+  at: z.string(),
+});
+export type FactoryBuildReport = z.infer<typeof FactoryBuildReportSchema>;
+
+export const FactoryReviewReportSchema = z.object({
+  verdict: FactoryReviewVerdictSchema,
+  summary: z.string().min(1),
+  blockers: strings,
+  advisories: strings,
+  unverified: strings,
+  commitSha: nullableString,
+  at: z.string(),
+}).superRefine((value, ctx) => {
+  if (value.verdict === "rework" && value.blockers.length === 0) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["blockers"],
+      message: "verdict 为 rework 时必须至少包含一条 P0/P1 阻断项（blockers）",
+    });
+  }
+  if (value.verdict === "approved" && value.blockers.length > 0) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["blockers"],
+      message: "verdict 为 approved 时 blockers 必须为空，非阻断建议请放入 advisories",
+    });
+  }
+});
+export type FactoryReviewReport = z.infer<typeof FactoryReviewReportSchema>;
+
+export const FactoryDeliverySchema = z.object({
+  mode: FactoryDeliveryModeSchema,
+  targetBranch: nullableString,
+  prUrl: nullableString,
+  prPlatform: FactoryPrPlatformSchema.nullable().optional(),
+  prNumber: z.number().int().positive().nullable().optional(),
+  commitSha: nullableString,
+  merged: z.boolean().optional(),
+  remoteBranchDeleted: z.boolean().optional(),
+  worktreeCleaned: z.boolean(),
+  workspaceArchived: z.boolean().optional(),
+  previewReleased: z.boolean().optional(),
+  summary: z.string(),
+  at: z.string(),
+});
+export type FactoryDelivery = z.infer<typeof FactoryDeliverySchema>;
+
+export const FactoryEventSchema = z.object({
+  id: z.string().min(1),
+  at: z.string(),
+  phase: FactoryPhaseSchema,
+  slot: FactoryEventActorSchema,
+  kind: z.string().min(1),
+  detail: z.string(),
+});
+export type FactoryEvent = z.infer<typeof FactoryEventSchema>;
+
+export const FactoryDiffFileSchema = z.object({
+  path: z.string(),
+  status: z.string(),
+  insertions: nonNegativeInt,
+  deletions: nonNegativeInt,
+});
+export type FactoryDiffFile = z.infer<typeof FactoryDiffFileSchema>;
+
+export const FactoryDiffStatsSchema = z.object({
+  fileCount: nonNegativeInt,
+  insertions: nonNegativeInt,
+  deletions: nonNegativeInt,
+  files: z.array(FactoryDiffFileSchema).default([]),
+});
+export type FactoryDiffStats = z.infer<typeof FactoryDiffStatsSchema>;
+
+export const FactoryRunSchema = z.object({
+  id: z.string().min(1),
+  revision: nonNegativeInt.default(0),
+  projectId: z.string().min(1),
+  projectName: z.string(),
+  workspaceId: z.string().min(1),
+  workspaceName: z.string(),
+  cwd: z.string().min(1),
+  executionKind: FactoryExecutionKindSchema.default("git-code"),
+  worktreeIsolated: z.boolean().default(true),
+  autopilot: z.boolean().default(false),
+  autoMergePr: z.boolean().default(true),
+  previewEnvId: nullableString.default(null),
+  previewEnvName: nullableString.default(null),
+  stagingEnvId: nullableString.default(null),
+  stagingEnvName: nullableString.default(null),
+  prUrl: nullableString.default(null),
+  prNumber: z.number().int().positive().nullable().default(null),
+  prPlatform: FactoryPrPlatformSchema.nullable().default(null),
+  branch: nullableString.default(null),
+  baseSha: nullableString.default(null),
+  title: z.string(),
+  requirement: z.string(),
+  phase: FactoryPhaseSchema,
+  status: FactoryStatusSchema,
+  plan: FactoryPlanSchema.nullable().default(null),
+  planAnswers: z.record(z.string(), z.string()).default({}),
+  planNote: nullableString.default(null),
+  confirmedConstraints: strings.default([]),
+  build: FactoryBuildReportSchema.nullable().default(null),
+  diffStats: FactoryDiffStatsSchema.nullable().default(null),
+  checkRuns: z.array(FactoryCheckRunSchema).default([]),
+  preview: FactoryPreviewSchema.nullable().default(null),
+  stagingDeployment: FactoryPreviewSchema.nullable().default(null),
+  review: FactoryReviewReportSchema.nullable().default(null),
+  reworkRound: nonNegativeInt.default(0),
+  maxRework: z.number().int().min(0).max(5).default(FACTORY_MAX_REWORK),
+  activeSlot: FactorySlotSchema.nullable().default(null),
+  activeAgentId: nullableString.default(null),
+  leadAgentId: nullableString.default(null),
+  lastError: nullableString.default(null),
+  delivery: FactoryDeliverySchema.nullable().default(null),
+  events: z.array(FactoryEventSchema).default([]),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+  completedAt: nullableString.default(null),
+  archivedAt: nullableString.default(null),
+  skipPlanConfirm: z.boolean().optional(),
+  slotAgentIds: z.partialRecord(FactorySlotSchema, z.string()).optional(),
+});
+export type FactoryRun = z.infer<typeof FactoryRunSchema>;
+
+export const FactorySnapshotSchema = z.object({
+  runs: z.array(FactoryRunSchema),
+  profiles: z.array(FactoryProfileInfoSchema),
+  slotBindings: z.record(FactorySlotSchema, nullableString),
+  settings: FactorySettingsSchema,
+  updatedAt: z.string().optional(),
+});
+export type FactorySnapshot = z.infer<typeof FactorySnapshotSchema>;
+
+export const FactoryDiffSchema = z.object({
+  branch: z.string(),
+  baseSha: nullableString,
+  stat: z.string(),
+  files: z.array(FactoryDiffFileSchema),
+  patch: z.string(),
+  truncated: z.boolean().optional(),
+});
+export type FactoryDiff = z.infer<typeof FactoryDiffSchema>;
+
+export const FactorySessionEntryKindSchema = z.enum([
+  "user",
+  "assistant",
+  "shell",
+  "edit",
+  "write",
+  "read",
+  "search",
+  "tool",
+  "todo",
+  "error",
+  "notice",
+]);
+export type FactorySessionEntryKind = z.infer<typeof FactorySessionEntryKindSchema>;
+
+export const FactorySessionEntryStatusSchema = z.enum(["running", "completed", "failed", "canceled"]);
+export type FactorySessionEntryStatus = z.infer<typeof FactorySessionEntryStatusSchema>;
+
+export const FactorySessionTimelineEntrySchema = z.object({
+  id: z.string(),
+  kind: FactorySessionEntryKindSchema,
+  title: z.string(),
+  detail: nullableString.default(null),
+  status: FactorySessionEntryStatusSchema.nullable().default(null),
+  timestamp: nullableString.default(null),
+  filePath: nullableString.default(null),
+  exitCode: z.number().int().nullable().default(null),
+});
+export type FactorySessionTimelineEntry = z.infer<typeof FactorySessionTimelineEntrySchema>;
+
+export const FactorySessionStatsSchema = z.object({
+  totalEntries: nonNegativeInt.default(0),
+  toolCalls: nonNegativeInt.default(0),
+  shellCommands: nonNegativeInt.default(0),
+  fileEdits: nonNegativeInt.default(0),
+  assistantMessages: nonNegativeInt.default(0),
+  errors: nonNegativeInt.default(0),
+});
+export type FactorySessionStats = z.infer<typeof FactorySessionStatsSchema>;
+
+export const FactorySessionAgentStatusSchema = z.enum([
+  "initializing",
+  "idle",
+  "running",
+  "error",
+  "closed",
+  "unknown",
+]);
+export type FactorySessionAgentStatus = z.infer<typeof FactorySessionAgentStatusSchema>;
+
+export const FactorySessionDetailSchema = z.object({
+  runId: z.string(),
+  agentId: z.string(),
+  slot: FactorySlotSchema.nullable().default(null),
+  title: nullableString.default(null),
+  status: FactorySessionAgentStatusSchema.default("unknown"),
+  provider: nullableString.default(null),
+  model: nullableString.default(null),
+  updatedAt: nullableString.default(null),
+  lastActivityAt: nullableString.default(null),
+  requiresAttention: z.boolean().default(false),
+  attentionReason: nullableString.default(null),
+  lastError: nullableString.default(null),
+  hasOlder: z.boolean().default(false),
+  stats: FactorySessionStatsSchema,
+  entries: z.array(FactorySessionTimelineEntrySchema).default([]),
+  error: nullableString.default(null),
+});
+export type FactorySessionDetail = z.infer<typeof FactorySessionDetailSchema>;
+
+export const FactoryTimelineDataSchema = z.object({
+  runId: z.string(),
+  workspaceId: z.string(),
+  title: z.string(),
+  phase: FactoryPhaseSchema,
+  status: FactoryStatusSchema,
+  activeSlot: FactorySlotSchema.nullable().default(null),
+  reworkRound: nonNegativeInt.default(0),
+  maxRework: nonNegativeInt.default(FACTORY_MAX_REWORK),
+  summary: z.string(),
+});
+export type FactoryTimelineData = z.infer<typeof FactoryTimelineDataSchema>;
+
+export function isFactoryTerminalPhase(phase: FactoryPhase): boolean {
+  return phase === "done" || phase === "canceled";
+}
+
+export function isFactoryActiveStatus(status: FactoryStatus): boolean {
+  return status !== "done" && status !== "canceled";
+}
+
+export function factoryPhaseIndex(phase: FactoryPhase): number {
+  switch (phase) {
+    case "prepare":
+      return 0;
+    case "build":
+      return 1;
+    case "review":
+      return 2;
+    case "done":
+      return 3;
+    case "canceled":
+      return -1;
+  }
+}
+
+const snapshotFilter = z.object({
+  workspaceId: z.string().optional(),
+  projectId: z.string().optional(),
+});
+const runOutput = z.object({ run: FactoryRunSchema });
+
+export const factorySnapshotRpc = defineRpc({
+  name: "factory.snapshot",
+  input: snapshotFilter,
+  output: FactorySnapshotSchema,
+});
+
+export const factoryWatchSubscription = defineSubscription({
+  name: "factory.watch",
+  input: snapshotFilter,
+  event: FactorySnapshotSchema,
+});
+
+export const factoryStartRunRpc = defineRpc({
+  name: "factory.start-run",
+  input: z.object({
+    projectId: z.string().min(1).optional(),
+    workspaceId: z.string().min(1).optional(),
+    sourceAgentId: z.string().min(1).optional(),
+    executionKindHint: FactoryExecutionKindSchema.optional(),
+    title: z.string().trim().max(120).optional(),
+    requirement: z.string().refine((value) => value.trim().length > 0, "请提供文字需求"),
+    baseBranch: z.string().trim().min(1).optional(),
+    previewEnvId: nullableString.optional(),
+    stagingEnvId: nullableString.optional(),
+    autopilot: z.boolean().optional(),
+    autoMergePr: z.boolean().optional(),
+    approvedPlan: FactoryPlanSchema.optional(),
+    skipPlanConfirm: z.boolean().optional(),
+  }).refine(
+    (value) => Boolean(value.projectId || value.workspaceId),
+    "请提供项目或工作区",
+  ),
+  output: runOutput,
+});
+
+export const factoryApprovePlanRpc = defineRpc({
+  name: "factory.approve-plan",
+  input: z.object({
+    runId: z.string().min(1),
+    expectedRevision: nonNegativeInt,
+    answers: z.record(z.string(), z.string()).optional(),
+    note: z.string().max(4000).optional(),
+  }),
+  output: runOutput,
+});
+
+export const factoryRevisePlanRpc = defineRpc({
+  name: "factory.revise-plan",
+  input: z.object({
+    runId: z.string().min(1),
+    expectedRevision: nonNegativeInt,
+    feedback: z.string().trim().min(1, "请提供方案修改意见").max(4000),
+  }),
+  output: runOutput,
+});
+
+export const factoryAcceptRunRpc = defineRpc({
+  name: "factory.accept-run",
+  input: z.object({
+    runId: z.string().min(1),
+    expectedRevision: nonNegativeInt,
+    mode: FactoryDeliveryModeSchema,
+    targetBranch: z.string().trim().min(1).optional(),
+    prTitle: z.string().trim().max(200).optional(),
+    prBody: z.string().max(16000).optional(),
+    cleanupWorktree: z.boolean().optional(),
+    allowBlockedAccept: z.boolean().optional(),
+    note: z.string().max(4000).optional(),
+  }),
+  output: runOutput,
+});
+
+export const factoryRequestChangesRpc = defineRpc({
+  name: "factory.request-changes",
+  input: z.object({
+    runId: z.string().min(1),
+    expectedRevision: nonNegativeInt,
+    feedback: z.string().trim().max(4000).default(""),
+    selectedAdvisories: z.array(z.string().min(1)).default([]),
+  }).refine(
+    (value) => value.feedback.length > 0 || value.selectedAdvisories.length > 0,
+    "请填写修改意见或勾选至少一条建议",
+  ),
+  output: runOutput,
+});
+
+export const factoryDiscardRunRpc = defineRpc({
+  name: "factory.discard-run",
+  input: z.object({
+    runId: z.string().min(1),
+    expectedRevision: nonNegativeInt,
+    reason: z.string().trim().max(1000).optional(),
+    cleanupWorktree: z.boolean().optional(),
+  }),
+  output: runOutput,
+});
+
+export const factoryControlRunRpc = defineRpc({
+  name: "factory.control-run",
+  input: z.object({
+    runId: z.string().min(1),
+    expectedRevision: nonNegativeInt,
+    action: FactoryControlActionSchema,
+    note: z.string().max(2000).optional(),
+  }),
+  output: runOutput,
+});
+
+export const factoryRunChecksRpc = defineRpc({
+  name: "factory.run-checks",
+  input: z.object({
+    runId: z.string().min(1),
+    command: z.string().trim().min(1).optional(),
+    withPreview: z.boolean().optional(),
+  }),
+  output: z.object({
+    run: FactoryRunSchema,
+    checkRun: FactoryCheckRunSchema.nullable().optional(),
+  }),
+});
+
+export const factoryDeleteRunsRpc = defineRpc({
+  name: "factory.delete-runs",
+  input: z.object({
+    runIds: z.array(z.string().min(1)).min(1).max(50),
+  }),
+  output: z.object({
+    deletedIds: strings,
+    skippedIds: strings,
+  }),
+});
+
+export const factoryArchiveRunsRpc = defineRpc({
+  name: "factory.archive-runs",
+  input: z.object({
+    runIds: z.array(z.string().min(1)).min(1).max(50),
+    archived: z.boolean().default(true),
+  }),
+  output: z.object({
+    runs: z.array(FactoryRunSchema),
+    archivedIds: strings,
+    skippedIds: strings,
+  }),
+});
+
+export const factoryGetDiffRpc = defineRpc({
+  name: "factory.get-diff",
+  input: z.object({
+    runId: z.string().min(1),
+  }),
+  output: FactoryDiffSchema,
+});
+
+export const factoryGetSessionDetailRpc = defineRpc({
+  name: "factory.get-session-detail",
+  input: z.object({
+    runId: z.string().min(1),
+    agentId: z.string().min(1),
+    limit: z.number().int().min(1).max(200).optional(),
+  }),
+  output: FactorySessionDetailSchema,
+});
+
+export const factoryProbeDockerRpc = defineRpc({
+  name: "factory.probe-docker",
+  input: z.object({
+    env: FactoryDockerEnvSchema,
+  }),
+  output: z.object({
+    result: FactoryDockerProbeResultSchema,
+  }),
+});
+
+export const factoryDeployStagingRpc = defineRpc({
+  name: "factory.deploy-staging",
+  input: z.object({
+    runId: z.string().min(1),
+    stagingEnvId: z.string().trim().min(1).optional(),
+  }),
+  output: z.object({
+    run: FactoryRunSchema,
+    deployment: FactoryPreviewSchema,
+  }),
+});
+
+export type FactorySnapshotInput = z.infer<typeof factorySnapshotRpc.input>;
+export type FactoryWatchInput = z.infer<typeof factoryWatchSubscription.input>;
+export type FactoryStartRunInput = z.infer<typeof factoryStartRunRpc.input>;
+export type FactoryApprovePlanInput = z.infer<typeof factoryApprovePlanRpc.input>;
+export type FactoryRevisePlanInput = z.infer<typeof factoryRevisePlanRpc.input>;
+export type FactoryAcceptRunInput = z.infer<typeof factoryAcceptRunRpc.input>;
+export type FactoryRequestChangesInput = z.infer<typeof factoryRequestChangesRpc.input>;
+export type FactoryDiscardRunInput = z.infer<typeof factoryDiscardRunRpc.input>;
+export type FactoryControlRunInput = z.infer<typeof factoryControlRunRpc.input>;
+export type FactoryRunChecksInput = z.infer<typeof factoryRunChecksRpc.input>;
+export type FactoryDeleteRunsInput = z.infer<typeof factoryDeleteRunsRpc.input>;
+export type FactoryArchiveRunsInput = z.infer<typeof factoryArchiveRunsRpc.input>;
+export type FactoryGetDiffInput = z.infer<typeof factoryGetDiffRpc.input>;
+export type FactoryGetSessionDetailInput = z.infer<typeof factoryGetSessionDetailRpc.input>;
+export type FactoryProbeDockerInput = z.infer<typeof factoryProbeDockerRpc.input>;
+export type FactoryDeployStagingInput = z.infer<typeof factoryDeployStagingRpc.input>;
+
+export const FACTORY_LOCAL_CHECKS = [
+  "git status --short",
+  "git diff --stat",
+  "git diff --check",
+  "git diff",
+  "npm run check",
+  "npm test",
+  "node --test",
 ] as const;
-export const FactoryStageIdSchema = z.enum(FACTORY_STAGE_IDS);
-export type FactoryStageId = z.infer<typeof FactoryStageIdSchema>;
+
+export type FactoryRole = "supervisor" | "architect" | "lead" | "developer" | "tester" | "reviewer" | "ops";
+export const FACTORY_ROLE_LABELS: Record<FactoryRole, string> = {
+  supervisor: "主管",
+  architect: "架构",
+  lead: "主程",
+  developer: "开发",
+  tester: "测试",
+  reviewer: "评审",
+  ops: "运维",
+};
+
+export type FactoryStageId =
+  | "intake"
+  | "design"
+  | "implement"
+  | "test"
+  | "rework"
+  | "deliver"
+  | "release_gate"
+  | "review"
+  | "close_gate"
+  | "closing"
+  | "completed";
+
 export const FACTORY_STAGE_META: Record<FactoryStageId, {
   title: string;
   defaultRole: FactoryRole;
@@ -110,34 +823,21 @@ export const FACTORY_STAGE_META: Record<FactoryStageId, {
   completed: { title: "已完成", defaultRole: "supervisor", isTerminal: true },
 };
 
-export const FactoryStageStatusSchema = z.enum([
-  "pending", "running", "passed", "rework", "waiting_gate", "skipped", "failed", "canceled",
-]);
-export type FactoryStageStatus = z.infer<typeof FactoryStageStatusSchema>;
-export const FactoryRunStatusSchema = z.enum([
-  "running", "waiting_gate", "stopping", "stop_unconfirmed", "paused", "completed", "failed", "canceled",
-]);
-export type FactoryRunStatus = z.infer<typeof FactoryRunStatusSchema>;
-export const FactoryGateKindSchema = z.enum([
-  "release", "close", "rework_escalation", "stage_approval", "manual_intervention", "issue_confirm",
-]);
-export type FactoryGateKind = z.infer<typeof FactoryGateKindSchema>;
-export const FactoryIssueTargetSchema = z.object({
-  issuePlatform: FactoryIssuePlatformSchema,
-  host: z.string().min(1),
-  slug: z.string().min(1),
-  repoVisibility: FactoryRepoVisibilitySchema,
-  title: z.string(),
-  body: z.string(),
+const TestModeSchema = z.enum(["off", "shadow", "reads", "verify"]);
+export type TestMode = z.infer<typeof TestModeSchema>;
+const TestAssessmentSchema = z.object({
+  mode: TestModeSchema,
+  category: z.enum(["git", "source", "evidence", "verification", "other"]),
+  eligible: z.boolean(),
 });
-export type FactoryIssueTarget = z.infer<typeof FactoryIssueTargetSchema>;
-export const FactoryReviewStateSchema = z.enum(["open", "closed", "merged"]);
+export type TestAssessment = z.infer<typeof TestAssessmentSchema>;
+
 const MergeTargetSchema = z.object({
-  platform: FactoryIssuePlatformSchema.optional(),
+  platform: FactoryPrPlatformSchema.optional(),
   origin: z.string().optional(),
   reviewUrl: z.string().optional(),
   issue: z.object({
-    platform: FactoryIssuePlatformSchema,
+    platform: FactoryPrPlatformSchema,
     repo: z.string(),
     number: z.number().int().positive(),
     url: z.string(),
@@ -149,108 +849,25 @@ const MergeTargetSchema = z.object({
 });
 export type MergeTarget = z.infer<typeof MergeTargetSchema>;
 
-export function mergeConfirmation(target?: MergeTarget) {
+export function mergeConfirmation(target?: MergeTarget): string {
   if (!target?.origin || target.issue === undefined) return "未核实合并目标，仅可进入人工核对，不授权自动合并。";
-  return ["仓库 " + target.origin + "/" + target.repo, "PR #" + target.number, "Head SHA " + target.sha,
-    "评审 ID " + target.reviewId, target.issue ? "关联 Issue " + target.issue.url : "无关联 Issue",
-    ...(target.platform === "gitea" ? ["Gitea 仅回读合并状态，合并操作须人工执行。"] : [])].join("\n");
+  return [
+    "仓库 " + target.origin + "/" + target.repo,
+    "PR #" + target.number,
+    "Head SHA " + target.sha,
+    "评审 ID " + target.reviewId,
+    target.issue ? "关联 Issue " + target.issue.url : "无关联 Issue",
+    ...(target.platform === "gitea" ? ["Gitea 仅回读合并状态，合并操作须人工执行。"] : []),
+  ].join("\n");
 }
-
-export const FactoryGateSchema = z.object({
-  id: z.string(),
-  kind: FactoryGateKindSchema,
-  stageId: FactoryStageIdSchema,
-  nextStageId: FactoryStageIdSchema.nullable(),
-  title: z.string(),
-  summary: z.string(),
-  createdAt: z.string(),
-  mergeTarget: MergeTargetSchema.optional(),
-  issueTarget: FactoryIssueTargetSchema.optional(),
-  reviewState: FactoryReviewStateSchema.optional(),
-  allowCleanupToggle: z.boolean(),
-});
-export type FactoryGate = z.infer<typeof FactoryGateSchema>;
-export function reviewStopped(gate: FactoryGate) {
-  return gate.reviewState === "closed" || gate.reviewState === "merged";
-}
-
-export function canRejectRework(gate: FactoryGate) {
-  return gate.kind !== "issue_confirm" && gate.kind !== "rework_escalation" &&
-    gate.stageId !== "intake" && gate.stageId !== "design";
-}
-
-export function isTimeoutGate(gate: Pick<FactoryGate, "kind" | "title" | "summary"> | null | undefined) {
-  return gate?.kind === "manual_intervention" &&
-    gate.title === "阶段失败，请人工处理" &&
-    /(?:^|[\s：:])timeout(?:\b|$)/i.test(gate.summary);
-}
-
-export const FactoryAgentPermissionSchema = z.object({
-  eventKey: z.string().optional(),
-  permissionId: z.string(),
-  agentId: z.string(),
-  role: FactoryRoleSchema,
-  name: z.string(),
-  title: z.string(),
-  description: nullableString,
-});
-export type FactoryAgentPermission = z.infer<typeof FactoryAgentPermissionSchema>;
-
-const testMode = z.enum(["off", "shadow", "reads", "verify"]);
-export type TestMode = z.infer<typeof testMode>;
-const testAssessment = z.object({
-  mode: testMode, category: z.enum(["git", "source", "evidence", "verification", "other"]), eligible: z.boolean(),
-});
-export type TestAssessment = z.infer<typeof testAssessment>;
-
-const permissionEvent = z.object({
-  test: testAssessment.optional(),
-  key: z.string().regex(/^[a-f0-9]{64}$/),
-  stage: FactoryStageIdSchema,
-  role: FactoryRoleSchema,
-  observedAt: z.string(),
-  review: z.enum(["allow", "deny", "manual", "skipped"]).optional(),
-  reason: z.string().regex(/^[a-z_]{1,40}$/).optional(),
-  manualAt: z.string().optional(),
-  notificationAttempts: z.number().int().nonnegative().optional(),
-  notification: z.enum(["unknown", "claimed", "sent", "suppressed", "deduplicated", "failed"]).optional(),
-  panelAt: z.string().optional(),
-  timelineAt: z.string().optional(),
-  response: z.enum(["allow", "deny"]).optional(),
-  respondedAt: z.string().optional(),
-});
-export type PermissionEvent = z.infer<typeof permissionEvent>;
 
 export const FACTORY_ENV_TARGETS = ["auto", "local", "remote-docker", "mac-local"] as const;
 export const FactoryEnvTargetSchema = z.enum(FACTORY_ENV_TARGETS);
 export type FactoryEnvTarget = z.infer<typeof FactoryEnvTargetSchema>;
-export const FACTORY_ENV_TARGET_LABELS: Record<FactoryEnvTarget, string> = {
-  auto: "自动按项目识别",
-  local: "本机内置引擎",
-  "remote-docker": "远端 Docker (SSH)",
-  "mac-local": "Mac 本机 / Lume",
-};
+
 export const FACTORY_PREVIEW_MODES = ["local", "remote-docker"] as const;
 export const FactoryPreviewModeSchema = z.enum(FACTORY_PREVIEW_MODES);
 export type FactoryPreviewMode = z.infer<typeof FactoryPreviewModeSchema>;
-export const FACTORY_PREVIEW_MODE_LABELS: Record<FactoryPreviewMode, string> = {
-  local: "本机内置引擎（默认 · 零配置）",
-  "remote-docker": "远端 Docker 主机（原生 SSH 直连）",
-};
-
-export const FactoryArtifactsSchema = z.object({
-  changedFiles: strings,
-  verificationCommands: strings,
-  commitSha: nullableString,
-  prUrl: nullableString,
-  reviewUrl: nullableString,
-  previewUrl: nullableString.optional(),
-  reportUrl: nullableString.optional(),
-  videoUrl: nullableString.optional(),
-});
-export type FactoryArtifacts = z.infer<typeof FactoryArtifactsSchema>;
-const count = z.number().int().nonnegative();
-const reworkLimit = z.number().int().min(1).max(10);
 
 export const FactoryPreviewEnvSchema = z.object({
   target: FactoryEnvTargetSchema,
@@ -265,7 +882,7 @@ export const FactoryPreviewEnvSchema = z.object({
   remoteHost: nullableString.default(null),
   remoteBaseDir: nullableString.default(null),
   composeFile: nullableString.default(null),
-  durationMs: count.nullable().default(null),
+  durationMs: nonNegativeInt.nullable().default(null),
   syncedAt: nullableString.default(null),
   expiresAt: nullableString.default(null),
   lastError: nullableString.default(null),
@@ -275,14 +892,14 @@ export type FactoryPreviewEnv = z.infer<typeof FactoryPreviewEnvSchema>;
 export const FactoryTestReportSchema = z.object({
   status: z.enum(["passed", "failed", "running", "skipped"]),
   tier: z.enum(["fast", "e2e", "visual", "clean-vm"]).default("fast"),
-  passed: count.default(0),
-  failed: count.default(0),
-  skipped: count.default(0),
-  durationMs: count.nullable().default(null),
+  passed: nonNegativeInt.default(0),
+  failed: nonNegativeInt.default(0),
+  skipped: nonNegativeInt.default(0),
+  durationMs: nonNegativeInt.nullable().default(null),
   summary: z.string().default(""),
   failedCases: z.array(z.string()).max(10).default([]),
-  consoleErrors: count.default(0),
-  http5xxCount: count.default(0),
+  consoleErrors: nonNegativeInt.default(0),
+  http5xxCount: nonNegativeInt.default(0),
   reportUrl: nullableString.default(null),
   videoUrl: nullableString.default(null),
   updatedAt: z.string(),
@@ -302,425 +919,18 @@ export const FactoryReleaseStatusSchema = z.object({
   releaseProjectSlug: nullableString.default(null),
   healthUrl: nullableString.default(null),
   shaField: nullableString.default(null),
-  durationMs: count.nullable().default(null),
+  durationMs: nonNegativeInt.nullable().default(null),
   checkedAt: nullableString.default(null),
   lastError: nullableString.default(null),
 });
 export type FactoryReleaseStatus = z.infer<typeof FactoryReleaseStatusSchema>;
-export const FactoryStageRecordSchema = z.object({
-  termId: z.string().min(1).optional(),
-  id: FactoryStageIdSchema,
-  title: z.string(),
-  role: FactoryRoleSchema,
-  status: FactoryStageStatusSchema,
-  attempt: count,
-  clientMessageId: z.string().optional(),
-  testPromptHash: z.string().regex(/^[a-f0-9]{64}$/).optional(),
-  reworkRound: count,
-  agentId: nullableString,
-  profileName: nullableString,
-  startedAt: nullableString,
-  finishedAt: nullableString,
-  summary: nullableString,
-  findings: strings,
-  confirmedMerge: MergeTargetSchema.optional(),
-  artifacts: FactoryArtifactsSchema,
-  error: nullableString,
-});
-export type FactoryStageRecord = z.infer<typeof FactoryStageRecordSchema>;
 
-export const FactoryRoleAgentSchema = z.object({
-  botId: z.string().min(1).optional(),
-  appointmentId: z.string().min(1).optional(),
-  termId: z.string().min(1).optional(),
-  role: FactoryRoleSchema,
-  agentId: z.string(),
-  profileId: nullableString,
-  profileName: z.string(),
-  provider: z.string(),
-  model: z.string(),
-  status: z.string(),
-  updatedAt: z.string(),
-});
-export type FactoryRoleAgent = z.infer<typeof FactoryRoleAgentSchema>;
-const commandReceipt = z.object({
-  id: z.string().min(1),
-  source: z.enum(["panel", "confirmed_prompt", "interrupt"]),
-  action: z.enum(["start", "supplement", "specialist", "scope", "redirect", "hold", "retest", "pause", "resume", "retry_stage", "cancel", "skip_stage", "complete_verified", "finish_handoff", "abandon_handoff"]),
-});
-export type FactoryCommandReceipt = z.infer<typeof commandReceipt>;
-export const FactoryHistoryEntrySchema = z.object({
-  command: commandReceipt.optional(),
-  termId: z.string().min(1).optional(),
-  id: z.string(),
-  at: z.string(),
-  stageId: FactoryStageIdSchema,
-  role: FactoryRoleSchema,
-  event: z.string(),
-  explicitNote: z.boolean().optional(),
-  detail: z.string(),
-  agentId: nullableString,
-});
-export type FactoryHistoryEntry = z.infer<typeof FactoryHistoryEntrySchema>;
-
-export const FactoryImplementerRoleSchema = z.enum(["developer", "lead"]);
-export type FactoryImplementerRole = z.infer<typeof FactoryImplementerRoleSchema>;
-const appointmentAction = z.enum(["hire", "dismiss", "inherit"]);
-export const FactoryRunSchema = z.object({
-  pendingHandoff: z.object({
-    id: z.string().min(1), role: FactoryRoleSchema, action: appointmentAction, version: count,
-    termId: z.string().optional(),
-    candidate: FactoryProfileInfoSchema.pick({ id: true, name: true, provider: true, model: true }).optional(),
-  }).optional(),
-  permissionEvents: z.array(permissionEvent).optional(),
-  permissionVersion: count.optional(),
-  revision: count.default(0),
-  skippedCoreStages: z.array(z.enum(["implement", "test"])).default([]),
-  id: z.string(),
-  workspaceId: z.string(),
-  workspaceName: z.string(),
-  projectName: z.string(),
-  projectId: z.string().min(1).optional(),
-  cwd: z.string(),
-  factoryName: z.string().optional(),
-  reviewLocalChecks: z.boolean().optional(),
-  reviewStageActions: z.boolean().optional(),
-  title: z.string(),
-  requirement: z.string(),
-  templateId: FactoryTemplateIdSchema,
-  gatePolicy: FactoryGatePolicySchema,
-  status: FactoryRunStatusSchema,
-  currentStageId: FactoryStageIdSchema,
-  currentRole: FactoryRoleSchema,
-  activeAgentId: nullableString,
-  providerAgentId: nullableString,
-  reworkCount: count,
-  maxAutoRework: reworkLimit,
-  implementerRole: FactoryImplementerRoleSchema,
-  skipDesign: z.boolean(),
-  acceptanceCriteria: strings,
-  designNotes: nullableString,
-  deliveryReport: nullableString,
-  prTitle: nullableString,
-  prBody: nullableString,
-  prUrl: nullableString,
-  reviewUrl: nullableString,
-  specialist: z.object({
-    stage: FactoryStageIdSchema, design: FactoryStageRecordSchema, gate: FactoryGateSchema.nullable(),
-  }).optional(),
-  issueRounds: z.array(z.object({
-    stage: FactoryStageIdSchema, at: z.string(), found: z.array(z.string()),
-    source: z.literal("manual").optional(),
-    closed: z.array(z.string()), evidence: z.array(z.string()),
-  })).optional(),
-  limitedFix: z.array(z.string()).optional(),
-  remotePrObserved: z.boolean().optional(),
-  reviewRepository: z.union([z.literal("local"), z.literal("unknown"), z.string().regex(/^[a-f0-9]{64}$/)]).optional(),
-  localDelivery: z.enum(["local", "remote", "clear", "unknown"]).optional(),
-  stopIntent: z.enum(["pause", "cancel"]).optional(),
-  revokedTerms: z.array(z.string().min(1)).optional(),
-  stoppedAttempt: z.boolean().optional(),
-  detached: z.boolean().optional(),
-  issueSubmissionPending: z.boolean().optional(),
-  pendingGate: FactoryGateSchema.nullable(),
-  pendingPermission: FactoryAgentPermissionSchema.nullable().default(null),
-  stages: z.array(FactoryStageRecordSchema),
-  roleAgents: z.partialRecord(FactoryRoleSchema, FactoryRoleAgentSchema),
-  history: z.array(FactoryHistoryEntrySchema),
-  createdAt: z.string(),
-  updatedAt: z.string(),
-  completedAt: nullableString,
-  cleanupWorktreeOnClose: z.boolean(),
-  issueCreationEnabled: z.boolean().default(true),
-  issueTrackerMode: FactoryIssueTrackerModeSchema.default("auto"),
-  issuePlatform: FactoryIssuePlatformSchema.nullable().default(null),
-  requestedIssueNumber: z.number().int().positive().nullable().optional(),
-  issueNumber: z.number().int().positive().nullable().default(null),
-  issueUrl: nullableString.default(null),
-  issueRepoVisibility: FactoryRepoVisibilitySchema.nullable().default(null),
-  issueDraftTitle: nullableString.default(null),
-  issueDraftBody: nullableString.default(null),
-  envTarget: FactoryEnvTargetSchema.default("auto"),
-  previewEnv: FactoryPreviewEnvSchema.nullable().default(null),
-  testReport: FactoryTestReportSchema.nullable().default(null),
-  releaseStatus: FactoryReleaseStatusSchema.nullable().default(null),
-});
-export type FactoryRun = z.infer<typeof FactoryRunSchema>;
-
-function sameMergeIssue(a: MergeTarget["issue"], b: MergeTarget["issue"]): boolean {
-  if (a === b) return true;
-  if (!a || !b) return false;
-  return a.platform === b.platform && a.repo === b.repo && a.number === b.number && a.url === b.url;
-}
-
-export function sameMergeTarget(a: MergeTarget | undefined, b: MergeTarget | undefined): boolean {
-  if (a === b) return true;
-  if (!a || !b) return false;
-  return a.platform === b.platform && a.origin === b.origin && a.reviewUrl === b.reviewUrl &&
-    a.repo === b.repo && a.number === b.number && a.sha === b.sha && a.reviewId === b.reviewId &&
-    sameMergeIssue(a.issue, b.issue);
-}
-
-export function pullRequest(value: string, review = false) {
-  if (!/^https?:\/\/[^/?#@]+\/[^?#]+(?:#[^?#]+)?$/i.test(value) ||
-      /[\s\\%\u0000-\u001f\u007f]|\/\.{1,2}\//.test(value)) return null;
-  let url: URL;
-  try {
-    url = new URL(value);
-  } catch {
-    return null;
-  }
-  const match = /^\/([\w.-]+)\/([\w.-]+)\/(pulls?)\/([1-9]\d*)$/.exec(url.pathname);
-  if (!match || !Number.isSafeInteger(Number(match[4])) || url.username || url.password) return null;
-  const anchor = match[3] === "pull" ? /^#pullrequestreview-[1-9]\d*$/ : /^#(?:issuecomment|pullrequestreview|pullreview|review)-[1-9]\d*$/;
-  if (review ? !anchor.test(url.hash) : url.hash) return null;
-  return url.origin + url.pathname;
-}
-
-export function legacyLookupFailure(run: FactoryRun, entry: FactoryRun["history"][number]) {
-  return run.requestedIssueNumber === undefined && run.issueNumber !== null &&
-    entry.event === "issue_bound" && entry.detail === "#" + run.issueNumber;
-}
-
-export function reviewPullTarget(run: FactoryRun) {
-  const review = run.stages.find(item => item.id === "review");
-  if (!review) return;
-  const { prUrl, reviewUrl, commitSha } = review.artifacts;
-  if (review.status !== "passed" || !prUrl || !reviewUrl || prUrl !== run.prUrl || reviewUrl !== run.reviewUrl ||
-      !commitSha || !/^[a-f0-9]{40}$/.test(commitSha) || pullRequest(prUrl) !== prUrl ||
-      pullRequest(reviewUrl, true) !== prUrl) return;
-  const { origin, pathname } = new URL(prUrl);
-  const [, owner, name, kind, number] = pathname.split("/");
-  const platform = origin === "https://github.com" ? "github" : "gitea";
-  if (kind !== (platform === "github" ? "pull" : "pulls") || !/^[\w-]+$/.test(owner) ||
-      !/^[\w-][\w.-]*$/.test(name) || name.includes("..")) return;
-  const repo = owner + "/" + name;
-  const reviewId = reviewUrl.split("-").at(-1)!;
-  return { platform, origin, repo, number: Number(number), sha: commitSha, reviewId, reviewUrl } as const;
-}
-
-export function reviewTarget(run: FactoryRun): MergeTarget | undefined {
-  const pull = reviewPullTarget(run);
-  if (!pull) return;
-  const { platform, origin, repo } = pull;
-  if (run.requestedIssueNumber != null && run.issueNumber !== run.requestedIssueNumber) return;
-  const history = run.history.filter(entry => entry.event === "issue_created" ||
-    (entry.event === "issue_bound" && !legacyLookupFailure(run, entry)));
-  const failures = run.history.filter(entry => entry.event === "issue_lookup_failed");
-  let issue: MergeTarget["issue"] = null;
-  if (run.issueNumber !== null) {
-    const url = origin + "/" + repo + "/issues/" + run.issueNumber;
-    if (run.issuePlatform !== platform || run.issueUrl !== url || !history.length ||
-        failures.some(entry => entry.detail !== url) ||
-        history.some(entry => entry.detail !== "#" + run.issueNumber + " · " + url)) return;
-    issue = { platform, repo, number: run.issueNumber, url };
-  } else if (history.length || failures.length || run.issueUrl || (run.issuePlatform && run.issuePlatform !== platform)) return;
-  const frozen = run.stages.find(item => item.id === "close_gate")?.confirmedMerge;
-  if (frozen?.issue !== undefined && !sameMergeIssue(frozen.issue, issue)) return;
-  return { ...pull, issue };
-}
-
-export function manualCompleteTarget(run: FactoryRun): MergeTarget | undefined {
-  if (run.status === "completed" || run.status === "canceled") return;
-  const closeGate = run.stages.find(item => item.id === "close_gate");
-  const onClosing = run.currentStageId === "closing" && closeGate?.status === "passed" &&
-    (!run.pendingGate || (run.pendingGate.kind === "manual_intervention" && run.pendingGate.stageId === "closing"));
-  const onCloseGate = run.currentStageId === "close_gate" && run.status === "waiting_gate" &&
-    run.pendingGate?.kind === "close" && run.pendingGate.stageId === "close_gate";
-  if (!onClosing && !onCloseGate) return;
-  const candidate = reviewTarget(run);
-  if (!candidate) return;
-  if (closeGate?.confirmedMerge && !sameMergeTarget(closeGate.confirmedMerge, candidate)) return;
-  if (onCloseGate && run.pendingGate?.mergeTarget?.issue !== undefined &&
-      !sameMergeTarget(run.pendingGate.mergeTarget, candidate)) return;
-  return candidate;
-}
-
-export function reviewRetryRound(run: FactoryRun) {
-  if (run.currentStageId !== "review") return;
-  const stage = run.stages.find(item => item.id === "review");
-  if (stage?.agentId) return stage.clientMessageId ?? stage.agentId;
-}
-
-export function canResumeGateWorker(run: FactoryRun): boolean {
-  if (run.status !== "waiting_gate" || run.pendingGate?.kind !== "manual_intervention" ||
-      run.pendingGate.stageId !== run.currentStageId || reviewStopped(run.pendingGate)) {
-    return false;
-  }
-  const meta = FACTORY_STAGE_META[run.currentStageId];
-  if (meta.isGate || meta.isTerminal) return false;
-  const record = run.stages.find(item => item.id === run.currentStageId);
-  return Boolean(
-    record?.status === "failed" &&
-    record.error &&
-    record.agentId &&
-    record.clientMessageId &&
-    record.role === run.currentRole &&
-    run.roleAgents[run.currentRole]?.agentId === record.agentId,
-  );
-}
-
-function duplicatesTitle(candidate: string, title: string) {
-  const clean = candidate.replace(/(?:\.\.\.|…)+$/, "").trim();
-  return Boolean(clean && title && (clean === title || title.startsWith(clean)));
-}
-
-export function defaultFactoryName(run: Pick<FactoryRun, "workspaceName" | "projectName" | "title" | "id">) {
-  const suffix = " · " + run.id.slice(0, 6);
-  const title = run.title.trim();
-  const workspace = run.workspaceName.trim();
-  const project = run.projectName.trim();
-  const base =
-    (workspace && workspace !== title && (workspace === project || !duplicatesTitle(workspace, title)) ? workspace : "") ||
-    (project && project !== title ? project : "") ||
-    "软件工厂";
-  return base.slice(0, 48 - suffix.length).replace(/[\uD800-\uDBFF]$/, "").trimEnd() + suffix;
-}
-
-export function factoryDisplayName(run: FactoryRun) {
-  const suffix = " · " + run.id.slice(0, 6);
-  const legacy = (run.workspaceName || run.projectName) + suffix;
-  const stored = run.factoryName?.trim();
-  if (!stored || stored === legacy) return defaultFactoryName(run);
-  if (stored.endsWith(suffix)) {
-    const prefix = stored.slice(0, -suffix.length);
-    if (prefix !== run.projectName.trim() && duplicatesTitle(prefix, run.title.trim())) {
-      return defaultFactoryName(run);
-    }
-  }
-  return stored;
-}
-
-export function factoryRunTitle(run: FactoryRun) {
-  const name = factoryDisplayName(run);
-  return name === run.title.trim() ? run.title : name + " · " + run.title;
-}
-
-const unfinishedWorker = z.object({
-  workspaceId: z.string(), runId: z.string(), agentId: z.string(),
-});
-export type FactoryUnfinishedWorker = z.infer<typeof unfinishedWorker>;
-const appointmentScope = z.enum(["factory", "project", "run"]);
-const appointmentTiming = z.enum(["now", "next"]);
-const bot = z.object({
-  id: z.string().min(1), profileId: z.string().min(1), name: z.string(),
-  provider: z.string().min(1), model: z.string().min(1),
-});
-export const FactoryAppointmentSchema = z.object({
-  id: z.string().min(1), at: z.string().min(1), role: FactoryRoleSchema,
-  scope: appointmentScope, target: z.string().min(1), action: appointmentAction,
-  timing: appointmentTiming, automatic: z.boolean(), bot: bot.nullable(),
-}).refine(item => (item.action === "hire") === Boolean(item.bot));
-export type FactoryAppointment = z.infer<typeof FactoryAppointmentSchema>;
-
-export function effectiveAppointment(
-  history: readonly FactoryAppointment[], role: FactoryRole, run?: Pick<FactoryRun, "id" | "projectId">,
-) {
-  const latest = (scope: FactoryAppointment["scope"], target?: string) => {
-    const entry = history.findLast(a => a.role === role && a.scope === scope && a.target === target);
-    return entry?.action === "inherit" ? undefined : entry;
-  };
-  return latest("run", run?.id) ?? latest("project", run?.projectId) ?? latest("factory", "*");
-}
-
-export function appointedProfile(entry: FactoryAppointment, profiles: readonly FactoryProfileInfo[]) {
-  const selected = entry.bot;
-  return selected && profiles.find(p => p.id === selected.profileId &&
-    p.provider === selected.provider && p.model === selected.model);
-}
-
-export const factoryAppointRpc = defineRpc({
-  name: "factory.appoint",
-  input: z.object({
-    role: FactoryRoleSchema, scope: appointmentScope, action: appointmentAction, timing: appointmentTiming,
-    provider: z.string().optional(), model: z.string().optional(),
-    profileId: z.string().min(1).optional(), runId: z.string().min(1).optional(),
-    expectedRevision: count.optional(), expectedVersion: count,
-  }),
-  output: z.object({ appointment: FactoryAppointmentSchema, message: z.string() }),
-});
-export type FactoryAppointInput = z.infer<typeof factoryAppointRpc.input>;
-
-export const FactoryOverviewSnapshotSchema = z.object({
-  appointments: z.array(FactoryAppointmentSchema).optional(),
-  appointmentWarning: nullableString.optional(),
-  storageWarning: nullableString.default(null),
-  unfinishedWorkers: z.array(unfinishedWorker).default([]),
-  runs: z.array(FactoryRunSchema),
-  profiles: z.array(FactoryProfileInfoSchema),
-  roleBindings: z.record(FactoryRoleSchema, nullableString),
-  updatedAt: z.string(),
-});
-export type FactoryOverviewSnapshot = z.infer<typeof FactoryOverviewSnapshotSchema>;
-export const FactoryTimelineDataSchema = z.object({
-  runId: z.string(),
-  workspaceId: z.string(),
-  title: z.string(),
-  status: FactoryRunStatusSchema,
-  currentStageId: FactoryStageIdSchema,
-  currentRole: FactoryRoleSchema,
-  reworkCount: count,
-  maxAutoRework: reworkLimit,
-  summary: z.string(),
-  pendingPermission: FactoryAgentPermissionSchema.nullable().default(null),
-  skippedCoreStages: FactoryRunSchema.shape.skippedCoreStages,
-  detached: z.boolean().optional(),
-  pendingGateTitle: nullableString,
-});
-export type FactoryTimelineData = z.infer<typeof FactoryTimelineDataSchema>;
-
-export const FACTORY_ADVISOR_TONES = ["imperial", "plain"] as const;
-export const FactoryAdvisorToneSchema = z.enum(FACTORY_ADVISOR_TONES);
-export type FactoryAdvisorTone = z.infer<typeof FactoryAdvisorToneSchema>;
-export const FACTORY_ADVISOR_TONE_LABELS: Record<FactoryAdvisorTone, string> = {
-  imperial: "司礼监崇祯风（拟票 / 朱批 / 启奏）",
-  plain: "现代参谋风（直白简洁）",
-};
-export const FactoryAdvisoryActionSchema = z.enum([
-  "approve", "reject_rework", "skip", "cancel", "complete_verified", "complete_local", "resume", "allow", "deny",
-]);
-export type FactoryAdvisoryAction = z.infer<typeof FactoryAdvisoryActionSchema>;
-export const FactoryAdvisoryOptionSchema = z.object({
-  action: FactoryAdvisoryActionSchema,
-  label: z.string().min(1).max(80),
-  reason: z.string().min(1).max(240),
-  note: z.string().max(400).nullable().optional(),
-});
-export type FactoryAdvisoryOption = z.infer<typeof FactoryAdvisoryOptionSchema>;
-export const FactoryAdvisorySchema = z.object({
-  targetKey: z.string().min(1),
-  tone: FactoryAdvisorToneSchema,
-  verdict: z.string().min(1).max(240),
-  recommendedAction: FactoryAdvisoryActionSchema,
-  recommendedLabel: z.string().min(1).max(80),
-  reason: z.string().min(1).max(320),
-  risk: z.string().max(240).nullable().default(null),
-  suggestedNote: z.string().max(400).nullable().default(null),
-  alternatives: z.array(FactoryAdvisoryOptionSchema).max(2).default([]),
-  source: z.enum(["model", "fallback"]),
-  generatedAt: z.string(),
-});
-export type FactoryAdvisory = z.infer<typeof FactoryAdvisorySchema>;
-
-export const FactorySettingsSchema = z.object({
-  defaultTemplateId: FactoryTemplateIdSchema.default("standard-delivery"),
-  defaultGatePolicy: FactoryGatePolicySchema.default("strict-gates"),
-  maxAutoRework: reworkLimit.default(3),
-  autoOpenPanel: z.boolean().default(true),
-  cleanupWorktreeByDefault: z.boolean().default(true),
-  createIssueByDefault: z.boolean().default(true),
-  issueTrackerMode: FactoryIssueTrackerModeSchema.default("auto"),
-  confirmPublicRepoIssue: z.boolean().default(true),
-  projectTestModes: z.record(z.string().min(1), testMode).optional(),
-  deduplicatePermissionNotifications: z.boolean().default(false),
-  advisorEnabled: z.boolean().default(true),
-  advisorAutoTrigger: z.boolean().default(false),
-  advisorTone: FactoryAdvisorToneSchema.default("imperial"),
-  roleProfileIds: z.partialRecord(FactoryRoleSchema, nullableString).default({}),
+export const FactoryRemoteSettingsSchema = z.object({
   previewEnabled: z.boolean().default(true),
   previewRuntimeMode: FactoryPreviewModeSchema.default("local"),
   remoteDockerHost: z.string().default(""),
   remotePreviewDomain: z.string().default(""),
+  remoteNetworkName: z.string().default(""),
   remoteBaseDir: z.string().default("/var/tmp/paseo-factory-runs"),
   releaseDockerHost: z.string().default(""),
   releaseBaseDir: z.string().default("~/paseo-factory-releases"),
@@ -729,175 +939,4 @@ export const FactorySettingsSchema = z.object({
   previewAutoSync: z.boolean().default(true),
   previewTtlMinutes: z.number().int().min(10).max(1440).default(120),
 });
-export type FactorySettings = z.infer<typeof FactorySettingsSchema>;
-export const factorySettings = defineSettings({
-  id: FACTORY_SETTINGS_ID,
-  scope: "host",
-  version: 1,
-  schema: FactorySettingsSchema,
-});
-
-const workspaceFilter = z.object({ workspaceId: z.string().optional() });
-const runOutput = z.object({ run: FactoryRunSchema });
-export const factorySnapshotRpc = defineRpc({
-  name: "factory.snapshot",
-  input: workspaceFilter,
-  output: FactoryOverviewSnapshotSchema,
-});
-export const factoryWatchSubscription = defineSubscription({
-  name: "factory.watch",
-  input: workspaceFilter,
-  event: FactoryOverviewSnapshotSchema,
-});
-export const factoryStartRunRpc = defineRpc({
-  name: "factory.start-run",
-  input: z.object({
-    workspaceId: z.string(),
-    factoryName: z.string().trim().max(48).optional(),
-    reviewLocalChecks: z.boolean().optional(),
-    reviewStageActions: z.boolean().optional(),
-    title: z.string().optional(),
-    requirement: z.string().refine(value => value.trim().length > 0, "请提供文字需求"),
-    templateId: FactoryTemplateIdSchema.optional(),
-    gatePolicy: FactoryGatePolicySchema.optional(),
-    maxAutoRework: reworkLimit.optional(),
-    createIssue: z.boolean().optional(),
-    issueTrackerMode: FactoryIssueTrackerModeSchema.optional(),
-    issueNumber: z.number().int().positive().optional(),
-    envTarget: FactoryEnvTargetSchema.optional(),
-  }),
-  output: runOutput,
-});
-export function canCompleteLocalDelivery(
-  run: Pick<FactoryRun, "pendingGate" | "currentStageId" | "stages" | "prUrl"> & Partial<Pick<FactoryRun, "reviewUrl" | "remotePrObserved" | "history" | "localDelivery" | "reviewRepository">>,
-): boolean {
-  const gate = run.pendingGate;
-  if (!gate || gate.stageId !== run.currentStageId) return false;
-  const delivered = run.stages.find(item => item.id === "deliver")?.status === "passed";
-  if (!delivered || run.localDelivery === "unknown" || run.prUrl || run.reviewUrl || run.remotePrObserved || gate.reviewState ||
-      run.stages.some(item => item.artifacts?.prUrl || item.artifacts?.reviewUrl)) return false;
-  const review = run.stages.find(item => item.id === "review");
-  if (!review) return false;
-  const reviewDispatched = review.attempt > 0 || review.agentId || review.clientMessageId ||
-    run.history?.some(item => item.stageId === "review" && item.event === "agent_bound");
-  if (reviewDispatched || run.reviewRepository || review.status === "failed") {
-    const local = run.localDelivery === "local" && run.reviewRepository === "local";
-    const clear = run.localDelivery === "clear" && run.reviewRepository?.length === 64;
-    if (!local && !clear) return false;
-  }
-  if (gate.kind === "release" && gate.stageId === "release_gate") return true;
-  return gate.kind === "manual_intervention" && gate.stageId === "review" && !run.prUrl;
-}
-
-export const factoryManageRpc = defineRpc({
-  name: "factory.manage",
-  input: z.object({ runId: z.string(), expectedRevision: count, text: z.string().trim().min(1).max(4000), confirmation: z.string().optional() }),
-  output: z.object({ message: z.string(), confirmation: z.string().optional() }),
-});
-export type FactoryManageInput = z.infer<typeof factoryManageRpc.input>;
-
-export const factoryResolveGateRpc = defineRpc({
-  name: "factory.resolve-gate",
-  input: z.object({
-    expectedRevision: count.optional(),
-    runId: z.string(),
-    gateId: z.string().min(1),
-    action: z.enum(["approve", "reject_rework", "skip", "cancel", "complete_verified", "complete_local", "resume", "recheck_delivery"]),
-    note: z.string().optional(),
-    publicNote: z.string().optional(),
-    cleanupWorktree: z.boolean().optional(),
-  }),
-  output: runOutput,
-});
-const controlExpectation = {
-  expectedStageId: FactoryStageIdSchema.optional(),
-  expectedRevision: count.optional(),
-};
-export const factoryControlRunRpc = defineRpc({
-  name: "factory.control-run",
-  input: z.discriminatedUnion("action", [
-    z.object({
-      ...controlExpectation,
-      runId: z.string(),
-      checkedReviewRound: z.string().min(1).optional(),
-      action: z.enum(["pause", "resume", "retry_stage", "cancel", "complete_verified", "finish_handoff", "abandon_handoff"]),
-      note: z.string().optional(),
-    }),
-    z.object({
-      ...controlExpectation,
-      runId: z.string(),
-      action: z.literal("skip_stage"),
-      stageId: FactoryStageIdSchema,
-      version: count,
-      note: z.string().optional(),
-    }),
-  ]),
-  output: runOutput,
-});
-export const factoryDeleteRunsRpc = defineRpc({
-  name: "factory.delete-runs",
-  input: z.object({
-    runIds: z.array(z.string().min(1)).min(1).max(50),
-  }),
-  output: z.object({
-    deletedIds: z.array(z.string()),
-    skippedIds: z.array(z.string()),
-  }),
-});
-export const factoryRespondPermissionRpc = defineRpc({
-  name: "factory.respond-permission",
-  input: z.object({
-    eventKey: z.string().optional(),
-    runId: z.string(),
-    agentId: z.string(),
-    permissionId: z.string().min(1),
-    behavior: z.enum(["allow", "deny"]),
-  }),
-  output: runOutput,
-});
-export const factoryPermissionShownRpc = defineRpc({
-  name: "factory.permission-shown",
-  input: z.object({ runId: z.string(), key: z.string().regex(/^[a-f0-9]{64}$/), surface: z.enum(["panel", "timeline"]) }),
-  output: z.object({ recorded: z.boolean() }),
-});
-export const factoryAdviseRpc = defineRpc({
-  name: "factory.advise",
-  input: z.object({
-    runId: z.string(),
-    targetKey: z.string().min(1).optional(),
-    force: z.boolean().optional(),
-    workspaceArchived: z.boolean().optional(),
-  }),
-  output: z.object({
-    advisory: FactoryAdvisorySchema.nullable(),
-  }),
-});
-export const factoryPreviewActionRpc = defineRpc({
-  name: "factory.preview-action",
-  input: z.object({
-    runId: z.string(),
-    action: z.enum(["sync", "verify", "clean_verify", "open_local", "promote_demo", "extend", "release", "refresh_release"]),
-    tier: z.enum(["fast", "e2e", "visual", "clean-vm"]).optional(),
-  }),
-  output: runOutput,
-});
-export const factoryPreviewProbeRpc = defineRpc({
-  name: "factory.preview-probe",
-  input: z.object({
-    mode: FactoryPreviewModeSchema,
-    remoteDockerHost: z.string().optional(),
-  }),
-  output: z.object({
-    ok: z.boolean(),
-    summary: z.string(),
-    details: strings,
-  }),
-});
-export type FactoryStartRunInput = z.infer<typeof factoryStartRunRpc.input>;
-export type FactoryResolveGateInput = z.infer<typeof factoryResolveGateRpc.input>;
-export type FactoryControlRunInput = z.infer<typeof factoryControlRunRpc.input>;
-export type FactoryDeleteRunsInput = z.infer<typeof factoryDeleteRunsRpc.input>;
-export type FactoryRespondPermissionInput = z.infer<typeof factoryRespondPermissionRpc.input>;
-export type FactoryAdviseInput = z.infer<typeof factoryAdviseRpc.input>;
-export type FactoryPreviewActionInput = z.infer<typeof factoryPreviewActionRpc.input>;
-export type FactoryPreviewProbeInput = z.infer<typeof factoryPreviewProbeRpc.input>;
+export type FactoryRemoteSettings = z.infer<typeof FactoryRemoteSettingsSchema>;

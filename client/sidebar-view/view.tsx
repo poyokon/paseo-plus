@@ -231,6 +231,7 @@ export function GroupedSidebarView(view: PluginSidebarViewProps) {
   const [query, setQuery] = useState("");
   const [selectedHostId, setSelectedHostId] = useState<string | null>(null);
   const [optionsExpanded, setOptionsExpanded] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
   const [optimistic, setOptimistic] = useState<OptimisticWorkspaceState<WorkspaceRef>>(() => ({
     pinOverrides: new Map(),
     pendingArchives: new Map(),
@@ -252,17 +253,54 @@ export function GroupedSidebarView(view: PluginSidebarViewProps) {
         await paseoRef.current.workspaces.ref(ref).setPinned(pinned);
       },
       commitArchive: async (ref) => {
-        const result = await paseoRef.current.workspaces.ref(ref).archive();
-        return { error: result?.error ?? null };
+        try {
+          const result = await paseoRef.current.workspaces.ref(ref).archive();
+          if (result?.error) {
+            console.error("[sidebar-view] archive returned error", {
+              workspaceId: ref.id,
+              hostId: ref.hostId,
+              error: result.error,
+            });
+            return { error: result.error };
+          }
+          if (result && "canceled" in result && result.canceled) {
+            console.warn("[sidebar-view] archive canceled", {
+              workspaceId: ref.id,
+              hostId: ref.hostId,
+            });
+            return { error: "归档已取消" };
+          }
+          if (result && "archivedAt" in result && !result.archivedAt) {
+            console.warn("[sidebar-view] archive returned without archivedAt", {
+              workspaceId: ref.id,
+              hostId: ref.hostId,
+            });
+            return { error: "服务端未确认归档完成" };
+          }
+          setActionError(null);
+          return { error: null };
+        } catch (error) {
+          console.error("[sidebar-view] archive threw", {
+            workspaceId: ref.id,
+            hostId: ref.hostId,
+            error: error instanceof Error ? error.message : String(error),
+          });
+          throw error;
+        }
       },
       onChange: (nextState) => {
         setOptimistic(nextState);
       },
       onNotice: (message, variant) => {
         if (variant === "error") {
-          toastRef.current.error(message);
+          setActionError(message);
+          try {
+            toastRef.current.error(message);
+          } catch {}
         } else {
-          toastRef.current.show(message, { variant: "info" });
+          try {
+            toastRef.current.show(message, { variant: "info" });
+          } catch {}
         }
       },
     });
@@ -270,6 +308,7 @@ export function GroupedSidebarView(view: PluginSidebarViewProps) {
 
   useEffect(() => {
     const controller = optimisticControllerRef.current;
+    controller?.revive();
     return () => {
       controller?.dispose();
     };
@@ -1028,6 +1067,46 @@ export function GroupedSidebarView(view: PluginSidebarViewProps) {
         onUndo={handleUndoArchive}
         onCommitNow={handleCommitArchiveNow}
       />
+
+      {actionError ? (
+        <View
+          style={{
+            marginHorizontal: 8,
+            marginTop: 6,
+            paddingHorizontal: 9,
+            paddingVertical: 6,
+            borderRadius: radius.medium,
+            borderWidth: 1,
+            borderColor: colors.statusDanger,
+            backgroundColor: colors.surface1,
+            flexDirection: "row",
+            alignItems: "center",
+            gap: space.sm,
+          }}
+        >
+          <Icon name="AlertTriangle" size={13} color={colors.statusDanger} />
+          <Text
+            style={{
+              flex: 1,
+              minWidth: 0,
+              color: colors.statusDanger,
+              fontSize: font.small,
+              lineHeight: 16,
+            }}
+          >
+            {actionError}
+          </Text>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="关闭归档错误提示"
+            onPress={() => setActionError(null)}
+            hitSlop={4}
+            style={{ padding: 2 }}
+          >
+            <Icon name="X" size={12} color={colors.foregroundMuted} />
+          </Pressable>
+        </View>
+      ) : null}
 
       <ScrollView
         style={{ flex: 1 }}

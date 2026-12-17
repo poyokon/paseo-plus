@@ -143,13 +143,20 @@ async function detectZeroConfig(
   cwd: string,
   preferredMode: FactoryPreviewMode,
 ): Promise<ResolvedPreviewPlan> {
+  const hasComposeYaml = await fileExists(join(cwd, "compose.yaml"));
   const hasComposeYml = await fileExists(join(cwd, "compose.yml"));
   const hasDockerCompose = await fileExists(join(cwd, "docker-compose.yml"));
-  const hasCompose = hasComposeYml || hasDockerCompose;
+  const detectedComposeFile = hasComposeYaml
+    ? "compose.yaml"
+    : hasComposeYml
+      ? "compose.yml"
+      : hasDockerCompose
+        ? "docker-compose.yml"
+        : null;
+  const hasCompose = detectedComposeFile !== null;
   const pkg = await detectPackageJson(cwd, preferredMode === "remote-docker" && hasCompose ? "0.0.0.0" : "127.0.0.1");
 
-  if (preferredMode === "remote-docker" && hasCompose) {
-    const composeFile = hasComposeYml ? "compose.yml" : "docker-compose.yml";
+  if (preferredMode === "remote-docker" && detectedComposeFile) {
     return {
       source: "detected",
       target: "remote-docker",
@@ -157,7 +164,7 @@ async function detectZeroConfig(
       hasComposeFile: true,
       config: FactoryProjectConfigSchema.parse({
         target: "remote-docker",
-        preview: { mode: "hot", composeFile, port: pkg?.port ?? 3000, devCommand: pkg?.devCommand },
+        preview: { mode: "hot", composeFile: detectedComposeFile, port: pkg?.port ?? 3000, devCommand: pkg?.devCommand },
         verify: pkg ? { fastCommand: pkg.fastCommand, e2eCommand: pkg.e2eCommand } : undefined,
       }),
     };
@@ -172,15 +179,14 @@ async function detectZeroConfig(
       config: FactoryProjectConfigSchema.parse({
         target: "local",
         preview: pkg.devCommand
-          ? { mode: "hot", composeFile: hasComposeYml ? "compose.yml" : "docker-compose.yml", port: pkg.port, devCommand: pkg.devCommand }
+          ? { mode: "hot", composeFile: detectedComposeFile ?? "docker-compose.yml", port: pkg.port, devCommand: pkg.devCommand }
           : undefined,
         verify: { fastCommand: pkg.fastCommand, e2eCommand: pkg.e2eCommand },
       }),
     };
   }
 
-  if (hasCompose) {
-    const composeFile = hasComposeYml ? "compose.yml" : "docker-compose.yml";
+  if (detectedComposeFile) {
     return {
       source: "detected",
       target: preferredMode === "remote-docker" ? "remote-docker" : "local",
@@ -188,7 +194,7 @@ async function detectZeroConfig(
       hasComposeFile: true,
       config: FactoryProjectConfigSchema.parse({
         target: preferredMode === "remote-docker" ? "remote-docker" : "local",
-        preview: { mode: "compose", composeFile },
+        preview: { mode: "compose", composeFile: detectedComposeFile },
       }),
     };
   }

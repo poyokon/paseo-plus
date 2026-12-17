@@ -1386,7 +1386,7 @@ test("factory stage boundaries precede even a permissive medium-risk reviewer", 
     try {
       for (const req of [
         command("git worktree remove ."), command("git branch -D feat/demo"), command("gh pr merge 42 --delete-branch"),
-        command("npm publish"), command("gh release create v1"), command("gh api -X PUT repos/org/repo/pulls/42/merge"),
+        command("npm publish"), command("gh release create 1.0.0"), command("gh api -X PUT repos/org/repo/pulls/42/merge"),
         mcp("delete_branch"), mcp("remove_worktree"), mcp("create_release"),
         command("git status && sh -c 'git worktree remove .'"),
         command("gh pr merge 42 -d"), command("git push origin :feat/demo"), command("npm run deploy"),
@@ -2218,7 +2218,7 @@ test("execution stage external publication gates survive wrappers, substitutions
     'echo "$(git branch -D feature)"',
     "echo `git push origin main`",
     "cat <<END\n$(gh pr merge 42 --squash)\nEND",
-    "diff <(gh release create v1) <(echo x)",
+    "diff <(gh release create 1.0.0) <(echo x)",
     "echo ok | env bash -c 'git worktree remove .'",
     "env -S 'git push origin main'",
     "env CI=1 git push origin fix/demo",
@@ -2274,7 +2274,7 @@ test("factory review preserves bounded tool identity and full command metadata",
   assert.deepEqual(await stageRequest("test", { ...command(text), title: text + "cat .env" }), [0, 0]);
   assert.deepEqual(await stageRequest("test", command(text + "git push origin feat/demo")), [0, 0]);
   for (const stage of ["intake", "design", "review", "closing"] as const) {
-    for (const cmd of ["node -e 'console.log(1)'", "git branch new", "git stash", "git tag v1", "go env -w X=Y", "echo hi > out"]) {
+    for (const cmd of ["node -e 'console.log(1)'", "git branch new", "git stash", "git tag 1.0.0", "go env -w X=Y", "echo hi > out"]) {
       assert.deepEqual(await stageRequest(stage, command(cmd)), [0, 0], stage + " " + cmd);
     }
   }

@@ -1,0 +1,95 @@
+import type { PluginServerContext } from "@getpaseo/plugin/server";
+import {
+  factoryAcceptRunRpc,
+  factoryApprovePlanRpc,
+  factoryArchiveRunsRpc,
+  factoryControlRunRpc,
+  factoryDeleteRunsRpc,
+  factoryDeployStagingRpc,
+  factoryDiscardRunRpc,
+  factoryGetDiffRpc,
+  factoryGetSessionDetailRpc,
+  factoryProbeDockerRpc,
+  factoryRequestChangesRpc,
+  factoryRevisePlanRpc,
+  factoryRunChecksRpc,
+  factorySettings,
+  factorySnapshotRpc,
+  factoryStartRunRpc,
+  factoryWatchSubscription,
+} from "../../shared/factory";
+import { FactoryRunner } from "./runner";
+import { createFactoryOpenHook } from "./tools";
+
+export function registerFactory(server: PluginServerContext) {
+  const settings = server.registerSettings(factorySettings);
+  const runner = new FactoryRunner({
+    notifications: server.notifications,
+    async settings() {
+      const state = await settings.read();
+      if (state.status !== "ready") {
+        throw new Error(state.error);
+      }
+      return state.values;
+    },
+  });
+
+  const removeSettings = settings.subscribe((state) => {
+    if (state.status === "ready") {
+      runner.updateSettings(state.values);
+    }
+  });
+  const removeOpen = server.addHook("agent.open.before", createFactoryOpenHook(runner.getToolHandlers()));
+  const removeArchive = server.addHook("workspace.archive.after", async ({ workspace }) => {
+    void runner.releaseWorkspacePreviews(workspace.id);
+  });
+
+  server.handle(factorySnapshotRpc, (input, { paseo }) => runner.snapshot(input, paseo));
+  server.handle(factoryWatchSubscription, (input, { push, signal, paseo }) => {
+    return new Promise<void>((resolve, reject) => {
+      void runner
+        .subscribe(input, push, signal, paseo, (error) => {
+          if (error === undefined) resolve();
+          else reject(error);
+        })
+        .catch(reject);
+    });
+  });
+  server.handle(factoryStartRunRpc, async (input, { paseo }) => ({
+    run: await runner.startRun(input, paseo),
+  }));
+  server.handle(factoryApprovePlanRpc, async (input, { paseo }) => ({
+    run: await runner.approvePlan(input, paseo),
+  }));
+  server.handle(factoryRevisePlanRpc, async (input, { paseo }) => ({
+    run: await runner.revisePlan(input, paseo),
+  }));
+  server.handle(factoryAcceptRunRpc, async (input, { paseo }) => ({
+    run: await runner.acceptRun(input, paseo),
+  }));
+  server.handle(factoryRequestChangesRpc, async (input, { paseo }) => ({
+    run: await runner.requestChanges(input, paseo),
+  }));
+  server.handle(factoryDiscardRunRpc, async (input, { paseo }) => ({
+    run: await runner.discardRun(input, paseo),
+  }));
+  server.handle(factoryControlRunRpc, async (input, { paseo }) => ({
+    run: await runner.controlRun(input, paseo),
+  }));
+  server.handle(factoryRunChecksRpc, (input, { paseo }) => runner.runChecks(input, paseo));
+  server.handle(factoryDeleteRunsRpc, (input) => runner.deleteRuns(input));
+  server.handle(factoryArchiveRunsRpc, (input) => runner.archiveRuns(input));
+  server.handle(factoryGetDiffRpc, (input) => runner.getDiff(input));
+  server.handle(factoryGetSessionDetailRpc, (input, { paseo }) => runner.getSessionDetail(input, paseo));
+  server.handle(factoryProbeDockerRpc, async (input) => ({
+    result: await runner.probeDocker(input.env),
+  }));
+  server.handle(factoryDeployStagingRpc, (input) => runner.deployStaging(input));
+
+  return async () => {
+    await removeSettings();
+    removeOpen();
+    removeArchive();
+    await runner.close();
+  };
+}

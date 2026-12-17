@@ -1,12 +1,13 @@
 import { realpath } from "node:fs/promises";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { registerAutoReview } from "./server/auto-review/feature";
-import { registerFactoryV2 } from "./server/factory-v2/service";
+import { registerFactory } from "./server/factory/service";
 import { registerFingerprint } from "./server/fingerprint/service";
 import { registerLiveSpeed } from "./server/live-speed/collector";
 import { getLocation, setLocation } from "./server/location";
 import { registerNextPrompt } from "./server/next-prompt/feature";
 import { readBookmarks, subscribeBookmarks, writeBookmarks } from "./server/prompt-bookmarks";
+import { registerQuickChoices } from "./server/quick-choices/feature";
 import { registerQuota } from "./server/quota/service";
 import { registerSecretInput } from "./server/secret-input/service";
 import { childRepository, directoryProjectRoot, listProjectRepositories } from "./server/repositories";
@@ -30,7 +31,8 @@ export default function contribute(server: PluginServerContext) {
     onRawCalls: (calls) => fingerprint.ingestRawLogCalls(calls),
   });
   const cleanupQuota = registerQuota(server);
-  const cleanupFactory = registerFactoryV2(server);
+  const cleanupFactory = registerFactory(server);
+  const cleanupQuickChoices = registerQuickChoices(server);
   const cleanupSecretInput = registerSecretInput(server);
   const cleanupLiveSpeed = registerLiveSpeed(server, {
     onLiveTiming: (entry) => tokenStats?.recordLiveTiming(entry),
@@ -88,6 +90,7 @@ export default function contribute(server: PluginServerContext) {
     await cleanupFactory();
     await cleanupAutoReview();
     await cleanupLiveSpeed();
+    await cleanupQuickChoices();
     await cleanupSecretInput();
     await cleanupQuota();
     await tokenStats?.close();

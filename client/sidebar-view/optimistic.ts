@@ -35,7 +35,7 @@ export interface OptimisticControllerOptions<RefT extends { readonly key: string
 export const DEFAULT_COYOTE_TIME_MS = 3_500;
 export const DEFAULT_HITSTOP_MS = 220;
 const DEFAULT_PIN_TIMEOUT_MS = 10_000;
-const DEFAULT_ARCHIVE_TIMEOUT_MS = 20_000;
+const DEFAULT_ARCHIVE_TIMEOUT_MS = 60_000;
 
 export function createOptimisticWorkspaceController<RefT extends { readonly key: string }>(
   options: OptimisticControllerOptions<RefT>,
@@ -226,6 +226,10 @@ export function createOptimisticWorkspaceController<RefT extends { readonly key:
         pendingArchives: new Map(pendingArchives),
         hitstopKeys: new Set(hitstopKeys),
       };
+    },
+
+    revive() {
+      disposed = false;
     },
 
     dispose() {
