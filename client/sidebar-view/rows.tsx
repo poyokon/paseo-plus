@@ -11,7 +11,12 @@ import { memo, useCallback, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import type { SidebarGroupingMode } from "../../shared/sidebar-view";
 import { font, isDarkSurface, radius, space } from "../ui/tokens";
-import { formatWorkspaceRowLabels, parseProjectGroup } from "./model";
+import {
+  formatWorkspaceRowLabels,
+  parseProjectGroup,
+  resolveEffectiveWorkspaceIndicator,
+  resolveEffectiveWorkspaceIndicatorLabel,
+} from "./model";
 
 export const SIDEBAR_MAX_INDENT_DEPTH = 4;
 export const SIDEBAR_DEPTH_STEP = 10;
@@ -386,6 +391,7 @@ export const WorkspaceItemRow = memo(function WorkspaceItemRow({
   reference,
   active,
   effectivePinned,
+  hasRunningAgent = false,
   hitstopActive,
   showProjectName,
   nested = false,
@@ -399,6 +405,7 @@ export const WorkspaceItemRow = memo(function WorkspaceItemRow({
   reference: WorkspaceRef;
   active: boolean;
   effectivePinned: boolean;
+  hasRunningAgent?: boolean;
   hitstopActive: boolean;
   showProjectName: boolean;
   nested?: boolean;
@@ -436,8 +443,18 @@ export const WorkspaceItemRow = memo(function WorkspaceItemRow({
   const title = workspace.title?.trim() || workspace.name;
   const isArchiving = Boolean(workspace.archivingAt);
 
-  const isUrgentFailed = workspace.indicator === "failed";
-  const isUrgentInput = workspace.indicator === "needs_input";
+  const effectiveIndicator = resolveEffectiveWorkspaceIndicator(
+    workspace.indicator,
+    hasRunningAgent,
+  );
+  const effectiveIndicatorLabel = resolveEffectiveWorkspaceIndicatorLabel(
+    workspace.indicator,
+    workspace.indicatorLabel,
+    hasRunningAgent,
+  );
+
+  const isUrgentFailed = effectiveIndicator === "failed";
+  const isUrgentInput = effectiveIndicator === "needs_input";
   const impactRailColor = isUrgentFailed
     ? colors.statusDanger
     : isUrgentInput
@@ -454,8 +471,8 @@ export const WorkspaceItemRow = memo(function WorkspaceItemRow({
   if (workspace.branch && workspace.branch.trim().length > 0) {
     metaParts.push(workspace.branch.trim());
   }
-  if (workspace.indicator !== "done" && workspace.indicatorLabel) {
-    metaParts.push(workspace.indicatorLabel);
+  if (effectiveIndicator !== "done" && effectiveIndicatorLabel) {
+    metaParts.push(effectiveIndicatorLabel);
   }
   if (
     workspace.diffStat &&
@@ -518,7 +535,7 @@ export const WorkspaceItemRow = memo(function WorkspaceItemRow({
           backgroundColor: pressed && !active ? colors.surface1 : "transparent",
         })}
       >
-        <IndicatorDot indicator={workspace.indicator} colors={colors} size={8} />
+        <IndicatorDot indicator={effectiveIndicator} colors={colors} size={8} />
         <View style={{ flex: 1, minWidth: 0 }}>
           <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
             <Text
@@ -564,7 +581,7 @@ export const WorkspaceItemRow = memo(function WorkspaceItemRow({
               style={{
                 color: isUrgentFailed
                   ? colors.statusDanger
-                  : isUrgentInput || workspace.indicator === "attention"
+                  : isUrgentInput || effectiveIndicator === "attention"
                     ? colors.statusWarning
                     : colors.foregroundMuted,
                 fontSize: font.small,

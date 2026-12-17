@@ -17,13 +17,15 @@ const loader = registerHooks({
   },
 });
 
-const [model, shared] = await Promise.all([
+const [model, shared, factoryShared] = await Promise.all([
   import("./model"),
   import("../../shared/sidebar-view"),
+  import("../../shared/factory"),
 ]).finally(() => loader.deregister());
 
 const {
   DEFAULT_RECENT_WORKSPACE_LIMIT,
+  RUNNING_INDICATOR_LABEL,
   UNGROUPED_KEY,
   UNGROUPED_TITLE,
   areSidebarSettingsEqual,
@@ -37,7 +39,9 @@ const {
   compareUnreadWorkspaces,
   compareWorkspacesByActivity,
   formatWorkspaceRowLabels,
+  isAgentRunningForSidebar,
   isAgentUnread,
+  isFactoryRunAgent,
   isWorkspaceRecentCandidate,
   isWorkspaceRunning,
   isWorkspaceUnread,
@@ -45,10 +49,14 @@ const {
   matchesWorkspaceQuery,
   parseProjectGroup,
   pickHighestSeverityIndicator,
+  resolveEffectiveWorkspaceIndicator,
+  resolveEffectiveWorkspaceIndicatorLabel,
   setAllGroupsCollapsed,
   toggleCollapsedKey,
   tokenizeSearchQuery,
 } = model;
+
+const { FACTORY_RUN_LABEL } = factoryShared;
 
 const { DEFAULT_SIDEBAR_VIEW_SETTINGS, sidebarViewSettingsSchema } = shared;
 
@@ -185,6 +193,21 @@ test("search helpers perform multi-term case-insensitive matching across project
   assert.equal(matchesWorkspaceQuery(ws, tokenizeSearchQuery("feat/sidebar ui")), true);
   assert.equal(matchesWorkspaceQuery(ws, tokenizeSearchQuery("开发工具 running")), true);
   assert.equal(matchesWorkspaceQuery(ws, tokenizeSearchQuery("acme")), false);
+
+  const factoryWs = {
+    title: "Optimize unit tests",
+    name: "optimize-unit-tests",
+    branch: "factory/task-demo-1",
+    labels: [],
+    projectDisplayName: "acme/api",
+    projectRootPath: "/workspace/acme/api",
+    indicator: "done" as const,
+    indicatorLabel: null,
+  };
+  assert.equal(matchesWorkspaceQuery(factoryWs, tokenizeSearchQuery("运行中"), false), false);
+  assert.equal(matchesWorkspaceQuery(factoryWs, tokenizeSearchQuery("running"), false), false);
+  assert.equal(matchesWorkspaceQuery(factoryWs, tokenizeSearchQuery("运行中"), true), true);
+  assert.equal(matchesWorkspaceQuery(factoryWs, tokenizeSearchQuery("running"), true), true);
 });
 
 test("workspace sorting prioritizes severity and recent activity, and preserves pin order", () => {
@@ -437,6 +460,95 @@ test("running detection deduplicates unread workspaces and sorts newest activity
     [...items].sort(compareRunningWorkspaces).map((item) => item.name),
     ["newest-running", "middle-with-failed-sibling", "older-running"],
   );
+});
+
+test("isAgentRunningForSidebar includes running software factory background agents while excluding ordinary background helpers", () => {
+  const normalAgent = {
+    background: false,
+    status: "running" as const,
+    attentionReason: null,
+    labels: {},
+  };
+
+  assert.equal(isAgentRunningForSidebar(normalAgent), true);
+  assert.equal(isAgentRunningForSidebar({ ...normalAgent, status: "initializing" }), true);
+  assert.equal(isAgentRunningForSidebar({ ...normalAgent, status: "idle" }), false);
+  assert.equal(isAgentRunningForSidebar({ ...normalAgent, status: "error" }), false);
+  assert.equal(isAgentRunningForSidebar({ ...normalAgent, status: "closed" }), false);
+  assert.equal(isAgentRunningForSidebar({ ...normalAgent, attentionReason: "permission" }), false);
+
+  assert.equal(isFactoryRunAgent({}), false);
+  assert.equal(isFactoryRunAgent({ [FACTORY_RUN_LABEL]: "   " }), false);
+  assert.equal(isFactoryRunAgent({ [FACTORY_RUN_LABEL]: "run-demo-1" }), true);
+
+  assert.equal(isAgentRunningForSidebar({ ...normalAgent, background: true }), false);
+  assert.equal(
+    isAgentRunningForSidebar({
+      ...normalAgent,
+      background: true,
+      labels: { [FACTORY_RUN_LABEL]: "   " },
+    }),
+    false,
+  );
+
+  const factoryAgent = {
+    background: true,
+    status: "running" as const,
+    attentionReason: null,
+    labels: { [FACTORY_RUN_LABEL]: "run-factory-1" },
+  };
+  assert.equal(isAgentRunningForSidebar(factoryAgent), true);
+  assert.equal(isAgentRunningForSidebar({ ...factoryAgent, status: "initializing" }), true);
+  assert.equal(isAgentRunningForSidebar({ ...factoryAgent, status: "idle" }), false);
+  assert.equal(isAgentRunningForSidebar({ ...factoryAgent, status: "error" }), false);
+  assert.equal(isAgentRunningForSidebar({ ...factoryAgent, status: "closed" }), false);
+  assert.equal(isAgentRunningForSidebar({ ...factoryAgent, attentionReason: "permission" }), false);
+
+  assert.equal(
+    isAgentUnread({
+      ...factoryAgent,
+      requiresAttention: true,
+      parentAgentId: null,
+      parentAgent: null,
+    }),
+    false,
+  );
+
+  const runningAgentKeys = new Set(isAgentRunningForSidebar(factoryAgent) ? ["ws:factory"] : []);
+  const unreadWorkspaceKeys = new Set<string>();
+  const factoryWorkspace = {
+    ref: { key: "ws:factory" },
+    indicator: "done" as const,
+    background: false,
+  };
+  assert.equal(isWorkspaceRunning(factoryWorkspace, runningAgentKeys, unreadWorkspaceKeys), true);
+  assert.equal(isWorkspaceRecentCandidate(factoryWorkspace, runningAgentKeys), false);
+});
+
+test("resolveEffectiveWorkspaceIndicator elevates done workspaces with running agents without overriding higher severities", () => {
+  assert.equal(resolveEffectiveWorkspaceIndicator("done", false), "done");
+  assert.equal(resolveEffectiveWorkspaceIndicator("done", true), "running");
+  assert.equal(resolveEffectiveWorkspaceIndicator("running", false), "running");
+  assert.equal(resolveEffectiveWorkspaceIndicator("attention", true), "attention");
+  assert.equal(resolveEffectiveWorkspaceIndicator("needs_input", true), "needs_input");
+  assert.equal(resolveEffectiveWorkspaceIndicator("failed", true), "failed");
+
+  assert.equal(resolveEffectiveWorkspaceIndicatorLabel("done", null, false), null);
+  assert.equal(resolveEffectiveWorkspaceIndicatorLabel("done", "已完成", false), "已完成");
+  assert.equal(
+    resolveEffectiveWorkspaceIndicatorLabel("done", null, true),
+    RUNNING_INDICATOR_LABEL,
+  );
+  assert.equal(
+    resolveEffectiveWorkspaceIndicatorLabel("done", "已完成", true),
+    RUNNING_INDICATOR_LABEL,
+  );
+  assert.equal(
+    resolveEffectiveWorkspaceIndicatorLabel("running", null, false),
+    RUNNING_INDICATOR_LABEL,
+  );
+  assert.equal(resolveEffectiveWorkspaceIndicatorLabel("failed", "失败", true), "失败");
+  assert.equal(resolveEffectiveWorkspaceIndicatorLabel("needs_input", "待确认", true), "待确认");
 });
 
 test("recent detection excludes background and higher-priority sections and sorts by latest timestamp", () => {
