@@ -533,6 +533,7 @@ export class FactoryRunner {
 
   private runs = new Map<string, FactoryRun>();
   private saveQueue: Promise<void> = Promise.resolve();
+  private readonly pendingRemoteReceipts = new Set<Promise<void>>();
   private readonly runQueues = new Map<string, Promise<unknown>>();
   private readonly checkQueues = new Map<string, Promise<unknown>>();
   private readonly worktreeMeta = new Map<string, WorktreeMeta>();
@@ -546,7 +547,7 @@ export class FactoryRunner {
   private readonly criticalRemoteSteps = new Map<string, CriticalRemoteStep>();
   private readonly activeLoops = new Map<string, Promise<void>>();
   private readonly activeReconciliations = new Map<string, Promise<void>>();
-  private readonly reconcileAbort = new AbortController();
+  private readonly shutdownAbort = new AbortController();
   private readonly subscribers = new Set<Subscriber>();
   private readonly conversationLaunches = new ConversationLaunches();
   private readonly conversationNotifications: ConversationNotificationQueue;
@@ -556,6 +557,7 @@ export class FactoryRunner {
   private lastPaseo: PaseoApi | null = null;
   private cachedSettings: FactorySettings | null = null;
   private closed = false;
+  private closePromise: Promise<void> | null = null;
   private readonly notificationWaiters = new Map<string, () => void>();
   private pendingRecoveryFlush = true;
   private activeNotificationFlush: Promise<void> | null = null;
@@ -653,6 +655,7 @@ export class FactoryRunner {
   }
 
   updateSettings(next: FactorySettings): void {
+    if (this.closed) return;
     this.cachedSettings = next;
     void this.broadcast();
   }
@@ -734,6 +737,7 @@ export class FactoryRunner {
 
   private async ensureLoaded(): Promise<void> {
     if (this.loaded) return;
+    this.assertOpen();
     if (!this.loadingPromise) {
       this.loadingPromise = this.loadFromDisk().catch((error) => {
         this.loadingPromise = null;
@@ -745,6 +749,7 @@ export class FactoryRunner {
 
   private async loadFromDisk(): Promise<void> {
     const loadedRuns = await this.store.load();
+    this.assertOpen();
     if (this.store.storageWarning) {
       for (const run of loadedRuns) this.runs.set(run.id, run);
       this.loaded = true;
@@ -831,6 +836,7 @@ export class FactoryRunner {
     const expectedProjectCwd = await this.resolveExpectedProjectCwd(snapshotClone, paseo);
     if (this.closed) return "no_op";
     await this.store.assertWritable();
+    if (this.closed) return "no_op";
     const result = await this.reconcileInterruptedRunImpl({
       run: snapshotClone,
       projectCwd: meta?.projectCwd ?? null,
@@ -838,7 +844,7 @@ export class FactoryRunner {
       targetBranch: meta?.baseBranch ?? null,
       exec: this.exec,
       timeoutMs: this.reconcileTimeoutMs,
-      signal: this.reconcileAbort.signal,
+      signal: this.shutdownAbort.signal,
     });
     if (this.closed || result.outcome === "no_op") return "no_op";
     await this.enqueue(runId, async () => {
@@ -891,14 +897,32 @@ export class FactoryRunner {
     }
   }
 
+  private assertOpen(): void {
+    if (this.closed) throw new Error("工厂操作已中止（服务已关闭）");
+  }
+
+  private async assertWritable(): Promise<void> {
+    this.assertOpen();
+    await this.store.assertWritable();
+    this.assertOpen();
+  }
+
+  private async ensureWritable(): Promise<void> {
+    this.assertOpen();
+    await this.ensureLoaded();
+    await this.assertWritable();
+  }
+
   private enqueue<T>(runId: string, operation: () => Promise<T>): Promise<T> {
     return this.enqueueRuns([runId], operation);
   }
 
   private enqueueRuns<T>(runIds: readonly string[], operation: () => Promise<T>): Promise<T> {
+    if (this.closed) return Promise.reject(new Error("工厂操作已中止（服务已关闭）"));
     const previous = runIds.map((runId) => this.runQueues.get(runId));
     const current = Promise.all(previous).then(async () => {
-      await this.store.assertWritable();
+      await this.assertWritable();
+      this.assertOpen();
       return operation();
     });
     const tracked = current.catch(() => {}).finally(() => {
@@ -1054,6 +1078,7 @@ export class FactoryRunner {
     next: FactoryRun,
     deliverNow = true,
   ): Promise<void> {
+    if (this.closed) return;
     const event = conversationEvent(previous, next);
     if (!event) return;
     const originAgentId = next.originAgentId?.trim();
@@ -1118,7 +1143,7 @@ export class FactoryRunner {
   }
 
   private async sendConversationNotification(item: ConversationNotificationItem): Promise<void | "deferred"> {
-    if (this.store.storageWarning) return "deferred";
+    if (this.closed || this.store.storageWarning) return "deferred";
     const paseo = this.lastPaseo;
     if (!paseo) {
       throw new Error("Paseo 上下文尚未就绪，暂缓发送会话通知");
@@ -1130,7 +1155,9 @@ export class FactoryRunner {
     this.validateNotificationOrigin(item, runBeforeRefresh!);
 
     const handle = paseo.agents.ref(item.originAgentId);
-    const snap = await handle.refresh().catch(() => null);
+    const refresh = await this.raceWithAbort(handle.refresh().catch(() => null), this.shutdownAbort.signal);
+    if (refresh.aborted || this.closed) return "deferred";
+    const snap = refresh.value;
 
     const runAfterRefresh = this.runs.get(item.runId);
     if (this.shouldConsumeObsoleteNotification(item, runAfterRefresh)) {
@@ -1167,10 +1194,11 @@ export class FactoryRunner {
       this.waitForNotificationIdle(agentId, handle);
       return "deferred";
     }
-    await handle.send(item.message, {
+    const sent = await this.raceWithAbort(handle.send(item.message, {
       activeTurnBehavior: "queue",
       messageId: item.messageId,
-    });
+    }), this.shutdownAbort.signal);
+    if (sent.aborted) return "deferred";
   }
 
   private findReusableConversationLaunch(
@@ -1352,6 +1380,11 @@ export class FactoryRunner {
   }
 
   private saveRuns(update: (snapshot: Map<string, FactoryRun>) => boolean): Promise<void> {
+    if (this.closed) return Promise.reject(new Error("工厂操作已中止（服务已关闭）"));
+    return this.appendSave(update);
+  }
+
+  private appendSave(update: (snapshot: Map<string, FactoryRun>) => boolean): Promise<void> {
     const saved = this.saveQueue.then(async () => {
       const snapshot = new Map(this.runs);
       if (!update(snapshot)) return;
@@ -1360,6 +1393,102 @@ export class FactoryRunner {
     });
     this.saveQueue = saved.catch(() => {});
     return saved;
+  }
+
+  private async trackRemoteReceipt<T>(
+    runId: string,
+    execute: (confirm: (receipt: T) => Promise<void>) => Promise<T>,
+    apply: (run: FactoryRun, receipt: T) => FactoryRun,
+  ): Promise<T> {
+    this.assertOpen();
+    let resolveReceipt!: () => void;
+    let rejectReceipt!: (error: unknown) => void;
+    const pending = new Promise<void>((resolve, reject) => {
+      resolveReceipt = resolve;
+      rejectReceipt = reject;
+    });
+    this.pendingRemoteReceipts.add(pending);
+    void pending.catch(() => {});
+    const settle = () => { this.pendingRemoteReceipts.delete(pending); };
+    let saved: Promise<void> | undefined;
+    const confirm = (receipt: T) => {
+      if (saved) return saved;
+      if (!this.pendingRemoteReceipts.has(pending)) {
+        return Promise.reject(new Error("远程交付回执已失效"));
+      }
+      saved = this.appendSave((snapshot) => {
+        const latest = snapshot.get(runId);
+        if (!latest || isFactoryTerminalPhase(latest.phase)) throw new Error("无法保存远程交付回执");
+        snapshot.set(runId, apply(latest, receipt));
+        return true;
+      });
+      void saved.then(
+        () => {
+          resolveReceipt();
+          settle();
+          return this.broadcast();
+        },
+        (error) => {
+          rejectReceipt(error);
+          settle();
+        },
+      );
+      return saved;
+    };
+    try {
+      const result = await execute(confirm);
+      await (saved ?? confirm(result));
+      return result;
+    } finally {
+      if (!saved) {
+        resolveReceipt();
+        settle();
+      }
+    }
+  }
+
+  private async releaseDeliveryPreview(runId: string): Promise<void> {
+    this.assertOpen();
+    const released = await this.raceWithAbort(this.hostChecks.releaseRunPreview(runId), this.shutdownAbort.signal);
+    if (released.aborted) this.assertOpen();
+  }
+
+  private applyRemoteDeliveryReceipt(run: FactoryRun, receipt: FactoryDelivery, repoId?: string): FactoryRun {
+    const timestamp = this.now();
+    if (receipt.merged) {
+      const next = this.applyRepoMergeReceipt(run, repoId ?? run.projectId, receipt, timestamp);
+      return repoId ? next : { ...next, delivery: receipt };
+    }
+    const repo = run.repos.find((item) => item.projectId === (repoId ?? run.projectId));
+    const previous = repoId ? run.delivery?.repos?.find((item) => item.projectId === repoId) : run.delivery;
+    const next = receipt.prPlatform && (!previous || previous.prUrl !== receipt.prUrl)
+      ? recordPrOpened(run, {
+          prUrl: receipt.prUrl, prNumber: receipt.prNumber ?? null, prPlatform: receipt.prPlatform, repoId,
+        }, timestamp)
+      : this.applyRepoMergeReceipt(run, repoId ?? run.projectId, receipt, timestamp);
+    const updated = {
+      ...next,
+      repos: next.repos.map((item) => item.projectId === (repoId ?? run.projectId) ? {
+        ...item,
+        worktreeCleaned: receipt.worktreeCleaned || item.worktreeCleaned,
+        workspaceArchived: receipt.workspaceArchived ?? item.workspaceArchived,
+      } : item),
+    };
+    if (!repoId || !repo) return { ...updated, delivery: receipt };
+
+    const repoReceipt = {
+      ...receipt, projectId: repo.projectId, projectName: repo.projectName, alias: repo.alias, branch: repo.branch,
+    };
+    const receipts = (run.delivery?.repos ?? []).filter((item) => item.projectId !== repoId);
+    return {
+      ...updated,
+      delivery: FactoryDeliverySchema.parse({
+        ...receipt,
+        worktreeCleaned: false,
+        workspaceArchived: false,
+        repos: [...receipts, repoReceipt],
+      }),
+    };
   }
 
   private persistRun(next: FactoryRun, insert = false): Promise<void> {
@@ -1383,7 +1512,7 @@ export class FactoryRunner {
   }
 
   private async notify(input: PluginNotificationSendInput): Promise<void> {
-    if (!this.notifications) return;
+    if (this.closed || !this.notifications) return;
     await this.notifications.send(input).catch(() => {});
   }
 
@@ -1435,7 +1564,7 @@ export class FactoryRunner {
       targets.map(async (subscriber) => {
         try {
           const snap = await this.buildSnapshot(subscriber.filter, this.lastPaseo);
-          await subscriber.push(snap);
+          if (this.subscribers.has(subscriber)) await subscriber.push(snap);
         } catch {
           this.subscribers.delete(subscriber);
           subscriber.stop();
@@ -1445,8 +1574,7 @@ export class FactoryRunner {
   }
 
   async readRunsForWorktreeManager(): Promise<FactoryRun[]> {
-    await this.ensureLoaded();
-    await this.store.assertWritable();
+    await this.ensureWritable();
     return [...this.runs.values()];
   }
 
@@ -1475,7 +1603,7 @@ export class FactoryRunner {
       push,
       stop: () => finish(),
     };
-    if (signal.aborted) {
+    if (this.closed || signal.aborted) {
       finish();
       return;
     }
@@ -1483,7 +1611,7 @@ export class FactoryRunner {
     signal.addEventListener("abort", () => finish(), { once: true });
     try {
       const initial = await this.buildSnapshot(filter, paseo);
-      if (!signal.aborted) {
+      if (!settled) {
         await push(initial);
       }
     } catch (error) {
@@ -1492,6 +1620,7 @@ export class FactoryRunner {
   }
 
   async startRun(input: FactoryStartRunInput, paseo: PaseoApi): Promise<FactoryRun> {
+    this.assertOpen();
     const launchKey = conversationLaunchKey(input);
     return this.conversationLaunches.run(launchKey, () => this.startRunInternal(input, paseo, launchKey));
   }
@@ -1501,8 +1630,7 @@ export class FactoryRunner {
     paseo: PaseoApi,
     launchKey: string | null,
   ): Promise<FactoryRun> {
-    await this.ensureLoaded();
-    await this.store.assertWritable();
+    await this.ensureWritable();
     this.bindPaseo(paseo);
     const originAgentId = input.originAgentId?.trim() || null;
     const originWorkspaceId = input.originWorkspaceId?.trim() || null;
@@ -1523,6 +1651,7 @@ export class FactoryRunner {
       "factory-task";
 
     const settings = await this.readSettings();
+    this.assertOpen();
     const group = input.projectGroupId ? resolveProjectGroup(settings, input.projectGroupId) : null;
     if (input.projectGroupId && !group) {
       throw new Error(`未找到项目组合：${input.projectGroupId}`);
@@ -1645,7 +1774,8 @@ export class FactoryRunner {
     try {
       for (const [idx, probe] of probes.entries()) {
         if (!probe.isGitRepo) continue;
-        await this.store.assertWritable();
+        await this.assertWritable();
+        this.assertOpen();
         const prepared = await this.prepareWorktreeImpl({
           projectId: probe.projectId,
           expectedProjectCwd: probe.projectCwd,
@@ -1663,7 +1793,8 @@ export class FactoryRunner {
 
       for (const [idx, spec] of specs.entries()) {
         if (preparedWorktrees.has(idx)) continue;
-        await this.store.assertWritable();
+        await this.assertWritable();
+        this.assertOpen();
         const prepared = await this.prepareInvestigationImpl({
           projectId: spec.projectId,
           expectedTarget: probes[idx],
@@ -1676,6 +1807,7 @@ export class FactoryRunner {
         });
         investigations.set(idx, prepared);
       }
+      this.assertOpen();
     } catch (error) {
       await rollbackPreparation();
       throw error;
@@ -1803,8 +1935,7 @@ export class FactoryRunner {
   }
 
   async handleConversationAction(input: ConversationAction, paseo: PaseoApi): Promise<FactoryRun> {
-    await this.ensureLoaded();
-    await this.store.assertWritable();
+    await this.ensureWritable();
     this.bindPaseo(paseo);
     if (!input.originAgentId?.trim() || !input.originWorkspaceId?.trim()) {
       throw new Error("当前会话缺少有效的 originAgentId 或 originWorkspaceId，拒绝执行控制操作");
@@ -1892,8 +2023,7 @@ export class FactoryRunner {
   }
 
   async approvePlan(input: FactoryApprovePlanInput, paseo: PaseoApi): Promise<FactoryRun> {
-    await this.ensureLoaded();
-    await this.store.assertWritable();
+    await this.ensureWritable();
     this.bindPaseo(paseo);
     const updated = await this.enqueue(input.runId, async () => {
       const current = this.requireRun(input.runId);
@@ -1910,8 +2040,7 @@ export class FactoryRunner {
   }
 
   async revisePlan(input: FactoryRevisePlanInput, paseo: PaseoApi): Promise<FactoryRun> {
-    await this.ensureLoaded();
-    await this.store.assertWritable();
+    await this.ensureWritable();
     this.bindPaseo(paseo);
     const updated = await this.enqueue(input.runId, async () => {
       const current = this.requireRun(input.runId);
@@ -1923,8 +2052,7 @@ export class FactoryRunner {
   }
 
   async acceptRun(input: FactoryAcceptRunInput, paseo: PaseoApi): Promise<FactoryRun> {
-    await this.ensureLoaded();
-    await this.store.assertWritable();
+    await this.ensureWritable();
     this.bindPaseo(paseo);
     this.assertNoCriticalRemoteStep(input.runId, "采纳交付");
     return this.enqueue(input.runId, async () => {
@@ -1945,6 +2073,9 @@ export class FactoryRunner {
       }
 
       assertConversationDelivery(current, input.mode);
+      if (input.mode === "push-pr" && (current.delivery?.merged || current.repos.some((repo) => repo.merged))) {
+        throw new Error("已有 PR 已合并，无法作为 OPEN PR 复用");
+      }
 
       if (conversationRun || input.mode === "push-pr") {
         const basicBlock = getVerificationBlockReason(current);
@@ -1955,7 +2086,8 @@ export class FactoryRunner {
           const gitRepos = getRunRepos(current).filter((repo) => repo.isGitRepo && !repo.merged);
           const changedRepoIds: string[] = [];
           for (const repo of gitRepos) {
-            if (await hasRepoGitChanges(repo.cwd, repo.baseSha, this.exec)) {
+            this.assertOpen();
+            if (repo.prUrl || repo.prNumber || repo.prPlatform || await hasRepoGitChanges(repo.cwd, repo.baseSha, this.exec)) {
               changedRepoIds.push(repo.projectId);
             }
           }
@@ -2003,8 +2135,10 @@ export class FactoryRunner {
         this.criticalRemoteSteps.set(deliveryStarted.id, "push_pr");
       }
       try {
-        if (shouldCleanup) {
-          await this.hostChecks.releaseRunPreview(deliveryStarted.id).catch(() => {});
+        this.assertOpen();
+        if (shouldCleanup && !isRemotePush) {
+          await this.releaseDeliveryPreview(deliveryStarted.id).catch(() => {});
+          this.assertOpen();
         }
 
         const meta = this.worktreeMeta.get(deliveryStarted.id);
@@ -2022,7 +2156,7 @@ export class FactoryRunner {
             paseo,
           });
         } else {
-          delivery = await this.deliverImpl({
+          const deliver = (onConfirmed?: (receipt: FactoryDelivery) => Promise<void>) => this.deliverImpl({
             run: deliveryStarted,
             mode: input.mode,
             projectCwd: meta?.projectCwd,
@@ -2035,15 +2169,27 @@ export class FactoryRunner {
             paseo,
             exec: this.exec,
             now: this.now,
+            onConfirmed,
+            priorPrDelivery: isRemotePush && deliveryStarted.delivery?.mode === "push-pr" ? deliveryStarted.delivery : undefined,
+            onCleanup: isRemotePush ? (execute) => this.trackRemoteReceipt(deliveryStarted.id, execute,
+              (run, receipt) => this.applyRemoteDeliveryReceipt(run, receipt)) : undefined,
+            assertOpen: () => this.assertOpen(),
+            onReleasePreview: () => this.releaseDeliveryPreview(deliveryStarted.id),
           });
+          delivery = isRemotePush
+            ? await this.trackRemoteReceipt(deliveryStarted.id, deliver,
+                (run, receipt) => this.applyRemoteDeliveryReceipt(run, receipt))
+            : await deliver();
         }
 
-        await this.hostChecks.releaseRunPreview(deliveryStarted.id).catch(() => {});
         const latestForComplete = this.requireRun(deliveryStarted.id);
         const next = completeDelivery(latestForComplete, latestForComplete.revision, delivery, this.now(), {
           allowBlockedAccept: input.allowBlockedAccept,
         });
-        return this.commitRun(next);
+        return this.persistRun(next).then(async () => {
+          if (!this.closed) await this.releaseDeliveryPreview(deliveryStarted.id).catch(() => {});
+          return this.publishRunChange(latestForComplete, next);
+        });
       } catch (error) {
         const latestOnError = this.runs.get(deliveryStarted.id);
         if (latestOnError && latestOnError.phase === "review" && !isFactoryTerminalPhase(latestOnError.phase)) {
@@ -2067,8 +2213,7 @@ export class FactoryRunner {
   }
 
   async requestChanges(input: FactoryRequestChangesInput, paseo: PaseoApi): Promise<FactoryRun> {
-    await this.ensureLoaded();
-    await this.store.assertWritable();
+    await this.ensureWritable();
     this.bindPaseo(paseo);
     this.assertNoCriticalRemoteStep(input.runId, "需求变更");
     const updated = await this.enqueue(input.runId, async () => {
@@ -2111,8 +2256,7 @@ export class FactoryRunner {
   }
 
   async discardRun(input: FactoryDiscardRunInput, paseo: PaseoApi): Promise<FactoryRun> {
-    await this.ensureLoaded();
-    await this.store.assertWritable();
+    await this.ensureWritable();
     this.bindPaseo(paseo);
     this.assertNoCriticalRemoteStep(input.runId, "停止/放弃任务");
     return this.enqueue(input.runId, async () => {
@@ -2166,8 +2310,7 @@ export class FactoryRunner {
   }
 
   async controlRun(input: FactoryControlRunInput, paseo: PaseoApi): Promise<FactoryRun> {
-    await this.ensureLoaded();
-    await this.store.assertWritable();
+    await this.ensureWritable();
     this.bindPaseo(paseo);
     this.assertNoCriticalRemoteStep(input.runId, `控制操作(${input.action})`);
     let resumeReconcileOutcome: "matched_open_pr" | "hold" | "no_op" = "no_op";
@@ -2366,12 +2509,9 @@ export class FactoryRunner {
     paseo?: PaseoApi,
     callbackGuard?: (run: FactoryRun) => void,
   ): Promise<{ run: FactoryRun; checkRun: FactoryCheckRun | null }> {
-    await this.ensureLoaded();
-    await this.store.assertWritable();
+    await this.ensureWritable();
     if (paseo) this.bindPaseo(paseo);
-    if (this.closed) {
-      throw new Error("验证检查已中止（任务已关闭）");
-    }
+    this.assertOpen();
     const initialRun = this.requireRun(input.runId);
     const queuedToken = this.currentTurnToken(initialRun.id);
     const queuedRequirementRevision = initialRun.requirementRevision;
@@ -2556,8 +2696,7 @@ export class FactoryRunner {
   }
 
   async deleteRuns(input: FactoryDeleteRunsInput): Promise<{ deletedIds: string[]; skippedIds: string[] }> {
-    await this.ensureLoaded();
-    await this.store.assertWritable();
+    await this.ensureWritable();
     return this.enqueueRuns([...new Set(input.runIds)], async () => {
       const deletedIds: string[] = [];
       const skippedIds: string[] = [];
@@ -2595,8 +2734,7 @@ export class FactoryRunner {
   async archiveRuns(
     input: FactoryArchiveRunsInput,
   ): Promise<{ runs: FactoryRun[]; archivedIds: string[]; skippedIds: string[] }> {
-    await this.ensureLoaded();
-    await this.store.assertWritable();
+    await this.ensureWritable();
     const targetArchived = input.archived ?? true;
     const runIds = [...new Set(input.runIds)];
     return this.enqueueRuns(runIds, async () => {
@@ -2669,8 +2807,7 @@ export class FactoryRunner {
   async deployStaging(
     input: FactoryDeployStagingInput,
   ): Promise<{ run: FactoryRun; deployment: FactoryPreview }> {
-    await this.ensureLoaded();
-    await this.store.assertWritable();
+    await this.ensureWritable();
     return this.enqueue(input.runId, async () => {
       const current = this.requireRun(input.runId);
       if (current.phase !== "review" && current.phase !== "done") {
@@ -2693,6 +2830,7 @@ export class FactoryRunner {
           meta?.projectCwd,
           current.projectId,
         );
+        this.assertOpen();
         const deployment = await this.hostChecks.deployStagingEnvironment({
           runId: current.id,
           cwd: deployCwd,
@@ -2745,6 +2883,7 @@ export class FactoryRunner {
           repo.projectId,
         );
         const extraEnv = interpolateRepoEnvTemplates(repo.envTemplates, upstreams);
+        this.assertOpen();
         const dep = await this.hostChecks.deployStagingEnvironment({
           runId: current.id,
           leaseKey,
@@ -2848,18 +2987,32 @@ export class FactoryRunner {
   }
 
   async releaseWorkspacePreviews(workspaceId: string): Promise<void> {
-    await this.ensureLoaded();
-    await this.store.assertWritable();
+    await this.ensureWritable();
     for (const run of this.runs.values()) {
+      if (this.closed) return;
       if (run.workspaceId === workspaceId || run.repos.some((repo) => repo.workspaceId === workspaceId)) {
         await this.hostChecks.releaseRunPreview(run.id).catch(() => {});
       }
     }
   }
 
-  async close(): Promise<void> {
+  close(): Promise<void> {
+    if (this.closePromise) return this.closePromise;
     this.closed = true;
-    this.reconcileAbort.abort();
+    const receipts = Promise.allSettled(this.pendingRemoteReceipts);
+    this.closePromise = Promise.resolve()
+      .then(() => this.drainOnClose())
+      .finally(async () => {
+        const settled = await receipts;
+        await this.saveQueue;
+        const failed = settled.find((result) => result.status === "rejected");
+        if (failed) throw failed.reason;
+      });
+    return this.closePromise;
+  }
+
+  private async drainOnClose(): Promise<void> {
+    this.shutdownAbort.abort();
     for (const controller of this.turnAborts.values()) {
       controller.abort();
     }
@@ -2877,8 +3030,7 @@ export class FactoryRunner {
     this.subscribers.clear();
     for (const stop of this.notificationWaiters.values()) stop();
     this.notificationWaiters.clear();
-    await this.conversationNotifications.close();
-    await this.hostChecks.close();
+    await Promise.all([this.conversationNotifications.close(), this.hostChecks.close()]);
   }
 
   private resolveAgentBinding(agentId: string): AgentBinding {
@@ -2941,8 +3093,7 @@ export class FactoryRunner {
   }
 
   private async handleToolSubmitPlan(agentId: string, input: FactorySubmitPlanInput): Promise<FactoryToolAck> {
-    await this.ensureLoaded();
-    await this.store.assertWritable();
+    await this.ensureWritable();
     const binding = this.resolveAgentBinding(agentId);
     if (binding.slot !== "planner") {
       throw new Error(`仅规划岗位可调用 ${FACTORY_TOOL_NAMES.submitPlan}`);
@@ -2973,8 +3124,7 @@ export class FactoryRunner {
   }
 
   private async handleToolRunChecks(agentId: string, input: ToolRunChecksInput): Promise<FactoryRunChecksResult> {
-    await this.ensureLoaded();
-    await this.store.assertWritable();
+    await this.ensureWritable();
     const binding = this.resolveAgentBinding(agentId);
     if (binding.slot !== "builder" && binding.slot !== "reviewer") {
       throw new Error(`当前岗位（${binding.slot}）不支持执行检查命令`);
@@ -3098,8 +3248,7 @@ export class FactoryRunner {
   }
 
   private async handleToolSubmitBuild(agentId: string, input: FactorySubmitBuildInput): Promise<FactoryToolAck> {
-    await this.ensureLoaded();
-    await this.store.assertWritable();
+    await this.ensureWritable();
     const binding = this.resolveAgentBinding(agentId);
     if (binding.slot !== "builder") {
       throw new Error(`仅编码岗位可调用 ${FACTORY_TOOL_NAMES.submitBuild}`);
@@ -3136,8 +3285,7 @@ export class FactoryRunner {
   }
 
   private async handleToolSubmitReview(agentId: string, input: FactorySubmitReviewInput): Promise<FactoryToolAck> {
-    await this.ensureLoaded();
-    await this.store.assertWritable();
+    await this.ensureWritable();
     const binding = this.resolveAgentBinding(agentId);
     if (binding.slot !== "reviewer") {
       throw new Error(`仅独立复核岗位可调用 ${FACTORY_TOOL_NAMES.submitReview}`);
@@ -3216,7 +3364,7 @@ export class FactoryRunner {
   }
 
   private async interruptActiveAgent(run: FactoryRun, paseo: PaseoApi): Promise<void> {
-    if (!run.activeAgentId) return;
+    if (this.closed || !run.activeAgentId) return;
     const agent = paseo.agents.ref(run.activeAgentId);
     if (typeof agent.reload === "function") {
       await agent.reload().catch(() => null);
@@ -3700,9 +3848,11 @@ export class FactoryRunner {
     meta: RepoWorktreeMeta | undefined,
     paseo: PaseoApi,
   ): Promise<boolean> {
+    this.assertOpen();
     if (!repo.worktreeIsolated) return false;
     const projectCwd = meta?.projectCwd ?? await resolveProjectRepoRoot(repo.cwd, this.exec).catch(() => null);
     if (!projectCwd) return false;
+    this.assertOpen();
     const result = await this.discardImpl({
       workspaceId: repo.workspaceId,
       cwd: repo.cwd,
@@ -3732,6 +3882,7 @@ export class FactoryRunner {
     const openedLinks: Array<{ alias: string; projectName: string; prUrl: string }> = [];
 
     for (const repo of repos) {
+      this.assertOpen();
       if (repo.merged) {
         if (repo.prUrl) {
           openedLinks.push({ alias: repo.alias, projectName: repo.projectName, prUrl: repo.prUrl });
@@ -3746,7 +3897,7 @@ export class FactoryRunner {
           prPlatform: repo.prPlatform,
           prNumber: repo.prNumber,
           commitSha: null,
-          merged: true,
+          merged: repo.merged,
           remoteBranchDeleted: repo.remoteBranchDeleted,
           worktreeCleaned: repo.worktreeCleaned,
           workspaceArchived: repo.workspaceArchived,
@@ -3756,7 +3907,11 @@ export class FactoryRunner {
         continue;
       }
       const repoMeta = meta?.repos?.get(repo.projectId);
-      const changed = await hasRepoGitChanges(repo.cwd, repo.baseSha, this.exec);
+      const priorPrDelivery = run.delivery?.mode === "push-pr"
+        ? run.delivery.repos?.find((item) => item.projectId === repo.projectId && !item.skipped)
+        : undefined;
+      const hasPr = mode === "push-pr" && Boolean(repo.prUrl || repo.prNumber || repo.prPlatform || priorPrDelivery);
+      const changed = hasPr || await hasRepoGitChanges(repo.cwd, repo.baseSha, this.exec);
       if (!changed) {
         const cleaned = cleanupWorktree && await this.cleanupUnchangedRepo(repo, repoMeta, paseo);
         repoDeliveries.push({
@@ -3776,6 +3931,7 @@ export class FactoryRunner {
 
       const synthRun = {
         ...(this.runs.get(run.id) ?? run),
+        projectId: repo.projectId,
         workspaceId: repo.workspaceId,
         cwd: repo.cwd,
         branch: repo.branch,
@@ -3785,7 +3941,8 @@ export class FactoryRunner {
         prNumber: repo.prNumber,
         prPlatform: repo.prPlatform,
       };
-      const delivered = await this.deliverImpl({
+      this.assertOpen();
+      const deliver = (onConfirmed?: (receipt: FactoryDelivery) => Promise<void>) => this.deliverImpl({
         run: synthRun,
         mode,
         projectCwd: repoMeta?.projectCwd,
@@ -3798,29 +3955,21 @@ export class FactoryRunner {
         paseo,
         exec: this.exec,
         now: this.now,
+        onConfirmed,
+        priorPrDelivery,
+        onCleanup: mode === "push-pr" ? (execute) => this.trackRemoteReceipt(run.id, execute,
+          (latest, receipt) => this.applyRemoteDeliveryReceipt(latest, receipt, repo.projectId)) : undefined,
+        assertOpen: () => this.assertOpen(),
+        onReleasePreview: () => this.releaseDeliveryPreview(run.id),
       });
-      if (delivered.merged) {
-        const latest = this.runs.get(run.id);
-        if (latest && !isFactoryTerminalPhase(latest.phase)) {
-          await this.commitRun(
-            this.applyRepoMergeReceipt(
-              latest,
-              repo.projectId,
-              {
-                prUrl: delivered.prUrl,
-                prNumber: delivered.prNumber,
-                prPlatform: delivered.prPlatform,
-                merged: true,
-                remoteBranchDeleted: delivered.remoteBranchDeleted,
-                worktreeCleaned: delivered.worktreeCleaned,
-                workspaceArchived: delivered.workspaceArchived,
-                previewReleased: delivered.previewReleased,
-                summary: delivered.summary,
-              },
-              this.now(),
-            ),
-          );
-        }
+      const delivered = mode === "push-pr"
+        ? await this.trackRemoteReceipt(run.id, deliver,
+            (latest, receipt) => this.applyRemoteDeliveryReceipt(latest, receipt, repo.projectId))
+        : await deliver();
+      this.assertOpen();
+      if (mode !== "push-pr" && delivered.merged) {
+        const latest = this.requireRun(run.id);
+        await this.commitRun(this.applyRepoMergeReceipt(latest, repo.projectId, delivered, this.now()));
       }
       if (delivered.prUrl) {
         openedLinks.push({ alias: repo.alias, projectName: repo.projectName, prUrl: delivered.prUrl });
@@ -3867,7 +4016,7 @@ export class FactoryRunner {
   }
 
   private async notifyLeadAgent(run: FactoryRun, message: string, paseo: PaseoApi): Promise<void> {
-    if (run.originAgentId?.trim()) return;
+    if (this.closed || run.originAgentId?.trim()) return;
     const leadId = run.leadAgentId;
     if (!leadId) return;
     const slotIds = Object.values(run.slotAgentIds ?? {});
@@ -3875,7 +4024,7 @@ export class FactoryRunner {
     try {
       const handle = paseo.agents.ref(leadId);
       const snap = await handle.refresh().catch(() => null);
-      if (!snap?.agent || snap.agent.archivedAt || snap.agent.status === "closed") return;
+      if (this.closed || !snap?.agent || snap.agent.archivedAt || snap.agent.status === "closed") return;
       await handle.send(message, {
         activeTurnBehavior: "queue",
         messageId: randomUUID(),
@@ -3891,6 +4040,7 @@ export class FactoryRunner {
     const current = this.runs.get(runId);
     if (
       !current ||
+      current.delivery?.merged ||
       !canOpenPr(current) ||
       current.executionKind !== "git-code" ||
       current.phase !== "review" ||
@@ -3947,26 +4097,19 @@ export class FactoryRunner {
         if (!snapshotBeforePr || !isCurrent()) return false;
         latestBeforePr = snapshotBeforePr;
 
-        pr = await this.openOrUpdatePrImpl({
-          run: latestBeforePr,
-          projectCwd: meta?.projectCwd ?? null,
-          targetBranch: meta?.baseBranch ?? null,
-          exec: this.exec,
-        });
-        if (!isCurrent()) return false;
-
-        await this.enqueue(runId, async () => {
-          if (!isCurrent()) return;
-          const latest = this.runs.get(runId);
-          if (!latest || latest.phase !== "review" || latest.status !== "ready") return;
-          await this.commitRun(
-            recordPrOpened(
-              latest,
-              { prUrl: pr.prUrl, prNumber: pr.prNumber, prPlatform: pr.platform },
-              this.now(),
-            ),
-          );
-        });
+        pr = await this.trackRemoteReceipt(
+          runId,
+          () => this.openOrUpdatePrImpl({
+            run: latestBeforePr,
+            projectCwd: meta?.projectCwd ?? null,
+            targetBranch: meta?.baseBranch ?? null,
+            exec: this.exec,
+            assertOpen: () => this.assertOpen(),
+          }),
+          (latest, receipt) => recordPrOpened(
+            latest, { ...receipt, prPlatform: receipt.platform }, this.now(),
+          ),
+        );
       } finally {
         if (this.criticalRemoteSteps.get(runId) === "pr_opening") {
           this.criticalRemoteSteps.delete(runId);
@@ -4120,23 +4263,32 @@ export class FactoryRunner {
       let delivery: FactoryDelivery;
       let completed: FactoryRun | null;
       try {
-        delivery = await this.mergePrAndCleanupImpl({
-          run: mergeCheck.run,
-          platform: pr.platform,
-          prNumber: pr.prNumber,
-          prUrl: pr.prUrl,
-          projectCwd: meta?.projectCwd ?? null,
-          targetBranch: meta?.baseBranch ?? null,
-          mergeMethod: mergeSettings.prMergeMethod,
-          deleteRemoteBranch: mergeSettings.deleteRemoteBranchOnMerge,
-          cleanupWorktree: mergeSettings.cleanupWorktreeOnFinish,
-          releasePreview: mergeSettings.releasePreviewOnFinish,
-          onReleasePreview: () => this.hostChecks.releaseRunPreview(runId),
-          ownershipToken: meta?.ownershipToken ?? null,
-          paseo,
-          exec: this.exec,
-          now: this.now,
-        });
+        if (!isCurrent()) return false;
+        delivery = await this.trackRemoteReceipt<FactoryDelivery>(
+          runId,
+          (onConfirmed) => this.mergePrAndCleanupImpl({
+            run: mergeCheck.run,
+            platform: pr.platform,
+            prNumber: pr.prNumber,
+            prUrl: pr.prUrl,
+            projectCwd: meta?.projectCwd ?? null,
+            targetBranch: meta?.baseBranch ?? null,
+            mergeMethod: mergeSettings.prMergeMethod,
+            deleteRemoteBranch: mergeSettings.deleteRemoteBranchOnMerge,
+            cleanupWorktree: mergeSettings.cleanupWorktreeOnFinish,
+            releasePreview: mergeSettings.releasePreviewOnFinish,
+            onReleasePreview: () => this.releaseDeliveryPreview(runId),
+            ownershipToken: meta?.ownershipToken ?? null,
+            paseo,
+            exec: this.exec,
+            now: this.now,
+            onConfirmed,
+            assertOpen: () => this.assertOpen(),
+          }),
+          (latest, receipt) => this.applyRemoteDeliveryReceipt(latest, receipt),
+        );
+        if (!isCurrent()) return false;
+        if (!delivery.merged) throw new Error("远端未确认 PR 合并");
 
         completed = await this.enqueue(runId, async () => {
           const latest = this.runs.get(runId);
@@ -4165,6 +4317,7 @@ export class FactoryRunner {
       }
       return false;
     } catch (error) {
+      if (this.closed) return false;
       const detail = formatError(error);
       await this.enqueue(runId, async () => {
         const latest = this.runs.get(runId);
@@ -4278,6 +4431,7 @@ export class FactoryRunner {
 
     try {
       for (const repo of changedRepos) {
+        if (!isCurrent()) return false;
         const repoMeta = meta?.repos?.get(repo.projectId);
         const synthRun = {
           ...latestBeforePr,
@@ -4291,30 +4445,25 @@ export class FactoryRunner {
           prPlatform: repo.prPlatform,
           preview: repo.preview ?? latestBeforePr.preview,
         };
-        const pr = await this.openOrUpdatePrImpl({
-          run: synthRun,
-          projectCwd: repoMeta?.projectCwd ?? null,
-          targetBranch: repo.baseBranch ?? repoMeta?.baseBranch ?? meta?.baseBranch ?? null,
-          prBody: this.buildCrossRepoPrBody(undefined, openedLinks),
-          exec: this.exec,
-        });
+        const pr = await this.trackRemoteReceipt(
+          runId,
+          () => this.openOrUpdatePrImpl({
+            run: synthRun,
+            projectCwd: repoMeta?.projectCwd ?? null,
+            targetBranch: repo.baseBranch ?? repoMeta?.baseBranch ?? meta?.baseBranch ?? null,
+            prBody: this.buildCrossRepoPrBody(undefined, openedLinks),
+            exec: this.exec,
+            assertOpen: () => this.assertOpen(),
+          }),
+          (latest, receipt) => recordPrOpened(
+            latest, { ...receipt, prPlatform: receipt.platform, repoId: repo.projectId }, this.now(),
+          ),
+        );
         if (!isCurrent()) return false;
         openedPrs.push({ repo, pr });
         if (pr.prUrl) {
           openedLinks.push({ alias: repo.alias, projectName: repo.projectName, prUrl: pr.prUrl });
         }
-        await this.enqueue(runId, async () => {
-          if (!isCurrent()) return;
-          const latest = this.runs.get(runId);
-          if (!latest || latest.phase !== "review" || latest.status !== "ready") return;
-          await this.commitRun(
-            recordPrOpened(
-              latest,
-              { prUrl: pr.prUrl, prNumber: pr.prNumber, prPlatform: pr.platform, repoId: repo.projectId },
-              this.now(),
-            ),
-          );
-        });
       }
     } finally {
       if (this.criticalRemoteSteps.get(runId) === "pr_opening") {
@@ -4363,6 +4512,7 @@ export class FactoryRunner {
     const ciResults = new Map<string, Awaited<ReturnType<typeof checkPrCiStatus>>>();
     const pollAll = async () => {
       for (const { repo, pr } of openedPrs) {
+        if (!isCurrent()) return;
         const prev = ciResults.get(repo.projectId);
         if (prev && prev.state === "passed") continue;
         const status = await this.checkPrCiStatusImpl({
@@ -4554,11 +4704,13 @@ export class FactoryRunner {
         paseo,
         exec: this.exec,
         now: this.now,
+        assertOpen: () => this.assertOpen(),
       };
     };
     try {
       if (strictMerge) {
         for (const entry of openedPrs) {
+          if (!isCurrent()) return false;
           if (getMergedRepo(entry.repo.projectId)) continue;
           try {
             await this.preflightPrMergeImpl(mergeInputForRepo(entry));
@@ -4566,9 +4718,6 @@ export class FactoryRunner {
             throw new Error(`「${entry.repo.projectName}」合并预检未通过：${formatError(error)}`);
           }
         }
-      } else if (mergeSettings.releasePreviewOnFinish) {
-        await this.hostChecks.releaseRunPreview(runId).catch(() => {});
-        previewReleased = true;
       }
 
       for (const repo of alreadyMergedRepos) {
@@ -4613,29 +4762,24 @@ export class FactoryRunner {
           });
           continue;
         }
-        const mergedDelivery = await this.mergePrAndCleanupImpl(mergeInputForRepo({ repo, pr }));
-        if (mergedDelivery.merged) {
+        if (!isCurrent()) return false;
+        const mergedDelivery = await this.trackRemoteReceipt<FactoryDelivery>(
+          runId,
+          (onConfirmed) => this.mergePrAndCleanupImpl({ ...mergeInputForRepo({ repo, pr }), onConfirmed }),
+          (latest, receipt) => this.applyRemoteDeliveryReceipt(latest, {
+            ...receipt,
+            previewReleased: false,
+            prUrl: receipt.prUrl ?? pr.prUrl,
+            prNumber: receipt.prNumber ?? pr.prNumber,
+            prPlatform: receipt.prPlatform ?? pr.platform,
+          }, repo.projectId),
+        );
+        if (!isCurrent()) return false;
+        if (!mergedDelivery.merged) throw new Error(`「${repo.projectName}」远端未确认 PR 合并`);
+        if (mergedDelivery.remoteBranchDeleted || mergedDelivery.worktreeCleaned || mergedDelivery.workspaceArchived) {
           await this.enqueue(runId, async () => {
-            const latest = this.runs.get(runId);
-            if (!latest || isFactoryTerminalPhase(latest.phase)) return;
-            await this.commitRun(
-              this.applyRepoMergeReceipt(
-                latest,
-                repo.projectId,
-                {
-                  prUrl: mergedDelivery.prUrl ?? pr.prUrl,
-                  prNumber: mergedDelivery.prNumber ?? pr.prNumber,
-                  prPlatform: mergedDelivery.prPlatform ?? pr.platform,
-                  merged: true,
-                  remoteBranchDeleted: mergedDelivery.remoteBranchDeleted,
-                  worktreeCleaned: mergedDelivery.worktreeCleaned,
-                  workspaceArchived: mergedDelivery.workspaceArchived,
-                  previewReleased,
-                  summary: mergedDelivery.summary,
-                },
-                this.now(),
-              ),
-            );
+            const latest = this.requireRun(runId);
+            await this.commitRun(this.applyRepoMergeReceipt(latest, repo.projectId, { ...mergedDelivery, previewReleased: false }, this.now()));
           });
         }
         repoDeliveries.push({
@@ -4657,8 +4801,9 @@ export class FactoryRunner {
         });
       }
 
-      if (strictMerge && mergeSettings.releasePreviewOnFinish) {
-        previewReleased = await this.hostChecks.releaseRunPreview(runId).then(() => true, () => false);
+      if (mergeSettings.releasePreviewOnFinish) {
+        previewReleased = await this.releaseDeliveryPreview(runId).then(() => true, () => false);
+        if (!isCurrent()) return false;
         if (previewReleased) {
           for (const receipt of repoDeliveries) receipt.previewReleased = true;
         }
@@ -4739,6 +4884,7 @@ export class FactoryRunner {
   private async driveRun(runId: string, paseo: PaseoApi): Promise<void> {
     while (!this.closed) {
       await this.store.assertWritable();
+      if (this.closed) return;
       let current = this.runs.get(runId);
       if (!current || current.status !== "running" || !current.activeSlot) {
         if (current && current.phase === "review" && current.status === "ready") {
@@ -4794,6 +4940,7 @@ export class FactoryRunner {
         const previewEnv = resolveDockerEnvByRole(settings, "preview", current.previewEnvId);
         const stagingEnv = resolveDockerEnvByRole(settings, "staging", current.stagingEnvId);
         const prompt = buildSlotPrompt(current, slot, detectedCommands, previewEnv, stagingEnv, repoDetectedCommands);
+        if (!isCurrent()) return;
         this.pendingSubmissions.set(runId, tracker);
 
         await this.enqueue(runId, async () => {

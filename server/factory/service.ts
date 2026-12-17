@@ -92,9 +92,12 @@ export function registerFactory(server: PluginServerContext) {
   server.handle(factoryDeployStagingRpc, (input) => runner.deployStaging(input));
 
   return async () => {
-    await removeSettings();
-    removeOpen();
-    removeArchive();
-    await runner.close();
+    try {
+      removeOpen();
+      removeArchive();
+      await runner.close();
+    } finally {
+      await removeSettings();
+    }
   };
 }

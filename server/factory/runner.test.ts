@@ -7972,6 +7972,386 @@ test("multi-repo partial merge persists each merged repo immediately, forbids re
   assert.equal(completed.delivery?.repos?.find((r) => r.projectId === "proj-fe")?.merged, true);
 });
 
+function shutdownBarrier() {
+  let open!: () => void;
+  const promise = new Promise<void>((resolve) => { open = resolve; });
+  return { promise, open };
+}
+
+for (const failSave of [false, true]) {
+  test(`close drains active and queued archive saves (active failure: ${failSave})`, { timeout: 5_000 }, async (t) => {
+    const dir = await makeTempDir(t);
+    const store = new FactoryStore(join(dir, "runs.json"));
+    const seed = (id: string) => {
+      const timestamp = "2026-12-18T00:00:00.000Z";
+      const run = createRun({
+        id, projectId: "proj", projectName: "Demo", workspaceId: "ws",
+        workspaceName: "Demo", cwd: dir, branch: null, baseSha: null,
+        requirement: "Archive shutdown fixture",
+      }, timestamp);
+      return discardRun(run, run.revision, "Fixture complete", timestamp);
+    };
+    const first = seed("first");
+    const second = seed("second");
+    await store.save([first, second]);
+
+    const active = shutdownBarrier();
+    const queued = shutdownBarrier();
+    const release = shutdownBarrier();
+    const save = store.save.bind(store);
+    let writes = 0;
+    store.save = async (runs) => {
+      if (++writes === 1) {
+        active.open();
+        await release.promise;
+        if (failSave) throw new Error("archive disk failure");
+      }
+      return save(runs);
+    };
+    let observeQueue = false;
+    const runner = new FactoryRunner({
+      store,
+      settings: async () => DEFAULT_FACTORY_SETTINGS,
+      hostChecks: new RealHostChecksManager(),
+      now: () => {
+        if (observeQueue) queued.open();
+        return "2026-12-18T00:01:00.000Z";
+      },
+    });
+    await runner.getRun(first.id);
+    const archive = runner.archiveRuns({ runIds: [first.id], archived: true });
+    const firstResult = failSave ? assert.rejects(archive, /archive disk failure/) : archive;
+    await active.promise;
+    observeQueue = true;
+    const nextArchive = runner.archiveRuns({ runIds: [second.id], archived: true });
+    await queued.promise;
+
+    let closed = false;
+    const firstClose = runner.close();
+    const secondClose = runner.close();
+    const closing = Promise.all([firstClose, secondClose]).then(() => { closed = true; });
+    try {
+      await setImmediate();
+      assert.equal(closed, false, "close must wait for the active store.save");
+      assert.equal(firstClose, secondClose);
+      await assert.rejects(runner.deleteRuns({ runIds: [first.id] }), /已关闭/);
+    } finally {
+      release.open();
+      await Promise.allSettled([firstResult, nextArchive, closing]);
+    }
+    await firstResult;
+    assert.deepEqual((await nextArchive).archivedIds, [second.id]);
+    await closing;
+    const afterReload = await new FactoryStore(store.filePath).load();
+    assert.equal(writes, 2);
+    assert.equal(Boolean(afterReload.find(({ id }) => id === first.id)?.archivedAt), !failSave);
+    assert.ok(afterReload.find(({ id }) => id === second.id)?.archivedAt);
+  });
+}
+
+test("close fences late loading, workspace preparation and tool callbacks", { timeout: 5_000 }, async (t) => {
+  const dir = await makeTempDir(t);
+  const store = new FactoryStore(join(dir, "runs.json"));
+  const seeded = createRun({
+    id: "recover-me", projectId: "proj", projectName: "Demo", workspaceId: "ws",
+    workspaceName: "Demo", cwd: dir, requirement: "Recover only on the new runner",
+  }, "2026-12-18T00:00:00.000Z");
+  assert.equal(seeded.status, "running");
+  await store.save([seeded]);
+
+  const loadStarted = shutdownBarrier();
+  const resumeLoad = shutdownBarrier();
+  const load = store.load.bind(store);
+  store.load = async () => {
+    const runs = await load();
+    loadStarted.open();
+    await resumeLoad.promise;
+    return runs;
+  };
+  const runner = new FactoryRunner({ store, settings: async () => DEFAULT_FACTORY_SETTINGS });
+  const loading = assert.rejects(runner.getRun(seeded.id), /已关闭/);
+  await loadStarted.promise;
+  try {
+    await runner.close();
+  } finally {
+    resumeLoad.open();
+    await loading;
+  }
+  assert.deepEqual(await new FactoryStore(store.filePath).load(), [seeded]);
+
+  const preparationStarted = shutdownBarrier();
+  const resumePreparation = shutdownBarrier();
+  let rollbacks = 0;
+  const launchStore = new FactoryStore(join(dir, "launch.json"));
+  const prepare = makeFakePrepareInvestigation(dir);
+  const launchRunner = new FactoryRunner({
+    store: launchStore,
+    settings: async () => DEFAULT_FACTORY_SETTINGS,
+    prepareInvestigation: async (input) => {
+      const prepared = await prepare(input);
+      preparationStarted.open();
+      await resumePreparation.promise;
+      return { ...prepared, rollback: async () => {
+        rollbacks++;
+        return { compensated: true, note: "fixture rolled back" };
+      } };
+    },
+  });
+  const handlers = launchRunner.getToolHandlers();
+  const { paseo } = createFakePaseo(() => handlers, async () => {
+    assert.fail("closed launch must never reach an agent turn");
+  });
+  const input = { projectId: "proj", requirement: "Prepare before close" };
+  const launching = assert.rejects(launchRunner.startRun(input, paseo), /已关闭/);
+  await preparationStarted.promise;
+  try {
+    await launchRunner.close();
+    await assert.rejects(launchRunner.startRun(input, paseo), /已关闭/);
+    await assert.rejects(async () => handlers.onSubmitBuild("late-builder", {
+      summary: "late", changedFiles: [], commitSha: null,
+    }), /已关闭/);
+  } finally {
+    resumePreparation.open();
+    await launching;
+  }
+  assert.equal(rollbacks, 1);
+  assert.deepEqual(await new FactoryStore(launchStore.filePath).load(), []);
+});
+
+test("close preserves confirmed PR evidence while preview release is blocked", { timeout: 5_000 }, async (t) => {
+  const dir = await makeTempDir(t);
+  const store = new FactoryStore(join(dir, "runs.json"));
+  const timestamp = "2026-12-18T00:00:00.000Z";
+  const hostChecks = createFakeHostChecks().manager;
+  const releaseStarted = shutdownBarrier();
+  const resumeRelease = shutdownBarrier();
+  hostChecks.releaseRunPreview = async () => {
+    releaseStarted.open();
+    await resumeRelease.promise;
+  };
+  const seeded = createRun({
+    id: "delivery", projectId: "proj", projectName: "Demo", workspaceId: "ws",
+    workspaceName: "Demo", cwd: dir, executionKind: "git-code", requirement: "Keep confirmed PR",
+  }, timestamp);
+  const ready = FactoryRunSchema.parse({
+    ...seeded, phase: "review", status: "ready", activeSlot: null,
+    checkRuns: [await hostChecks.runHostCheck({ runId: seeded.id, cwd: dir, command: "npm test" })],
+    review: { verdict: "approved", summary: "Verified", blockers: [], advisories: [],
+      unverified: [], commitSha: null, at: timestamp },
+  });
+  await store.save([ready]);
+  const prUrl = "https://example.invalid/demo/pull/42";
+  const runner = new FactoryRunner({
+    store, hostChecks, settings: async () => DEFAULT_FACTORY_SETTINGS,
+    deliver: async () => ({
+      mode: "push-pr", targetBranch: "main", prUrl, prNumber: 42, prPlatform: "github",
+      commitSha: "a".repeat(40), worktreeCleaned: false, summary: "PR confirmed", at: timestamp,
+    }),
+  });
+  const { paseo } = createFakePaseo(() => runner.getToolHandlers(), async () => {
+    assert.fail("a ready run must never reach an agent turn");
+  });
+  const delivery = runner.acceptRun({ runId: ready.id, expectedRevision: ready.revision,
+    mode: "push-pr", cleanupWorktree: false }, paseo);
+  await Promise.race([releaseStarted.promise, delivery]);
+  try {
+    await runner.close();
+    const [stored] = await new FactoryStore(store.filePath).load();
+    assert.equal(stored?.status, "done");
+    assert.equal(stored.delivery?.prUrl, prUrl);
+  } finally {
+    resumeRelease.open();
+    await delivery;
+  }
+});
+
+for (const kind of [
+  "manual-single", "manual-multi", "manual-save-failure", "manual-single-cleanup", "manual-multi-cleanup",
+  "automatic-open", "automatic-merge", "automatic-preview",
+] as const) {
+  test(`close drains an in-flight ${kind} receipt before reload`, { timeout: 5_000 }, async (t) => {
+    const dir = await makeTempDir(t);
+    const store = new FactoryStore(join(dir, "runs.json"));
+    const hostChecks = createFakeHostChecks().manager;
+    const timestamp = "2026-12-18T00:00:00.000Z";
+    const multi = kind.startsWith("manual-multi");
+    const cleanup = kind.endsWith("-cleanup");
+    const automatic = kind.startsWith("automatic");
+    const blockedPreview = kind === "automatic-preview";
+    const opening = kind === "automatic-open";
+    const failSave = kind === "manual-save-failure";
+    const seed = createRun({
+      id: kind, projectId: "proj", projectName: "Demo", workspaceId: "ws", workspaceName: "Demo",
+      cwd: dir, requirement: "Keep confirmed remote receipts", autopilot: automatic,
+      stopAt: automatic && !opening ? "merge" : "pr",
+    }, timestamp);
+    const repos = multi ? ["proj", "second"].map((projectId, order) => ({
+      projectId, projectName: projectId, alias: projectId, order, workspaceId: `ws-${order}`,
+      workspaceName: projectId, cwd: join(dir, projectId), isGitRepo: true,
+      branch: "factory/fixture", baseSha: "a".repeat(40), worktreeIsolated: cleanup,
+    })) : [];
+    const checks = await Promise.all((multi ? repos : [{ projectId: "proj", cwd: dir }]).map(async (repo) => ({
+      ...await hostChecks.runHostCheck({ runId: seed.id, cwd: repo.cwd, command: "npm test" }),
+      repoId: multi ? repo.projectId : null,
+    })));
+    const ready = FactoryRunSchema.parse({
+      ...seed, repos, worktreeIsolated: cleanup, phase: "review", status: "ready", activeSlot: null, checkRuns: checks,
+      review: { verdict: "approved", summary: "Verified", blockers: [], advisories: [],
+        unverified: [], commitSha: null, at: timestamp },
+    });
+    await store.save([ready]);
+    if (failSave) {
+      const save = store.save.bind(store);
+      store.save = async (runs) => {
+        const snapshot = [...runs];
+        if (snapshot.some((run) => run.delivery?.prUrl)) throw new Error("receipt disk failure");
+        return save(snapshot);
+      };
+    }
+    const entered = shutdownBarrier();
+    const release = shutdownBarrier();
+    const prUrl = "https://example.invalid/demo/pull/42";
+    const receipt: FactoryDelivery = {
+      mode: "push-pr", targetBranch: "main", prUrl, prNumber: 42, prPlatform: "github",
+      commitSha: "b".repeat(40), merged: automatic, worktreeCleaned: false,
+      summary: "Remote receipt", at: timestamp,
+    };
+    let calls = 0;
+    const remote = async () => {
+      calls++;
+      entered.open();
+      await release.promise;
+      return receipt;
+    };
+    if (blockedPreview) {
+      hostChecks.releaseRunPreview = async () => {
+        entered.open();
+        await release.promise;
+      };
+    }
+    const options = { hostChecks, settings: async () => ({
+      ...DEFAULT_FACTORY_SETTINGS, autoMergePr: true, releasePreviewOnFinish: true,
+    }) };
+    const runner = new FactoryRunner({
+      ...options, store, deliver: cleanup ? async (input) => {
+        assert.equal(input.cleanupWorktree, true);
+        await input.onConfirmed?.(receipt);
+        assert.ok(input.onCleanup);
+        return input.onCleanup(async () => {
+          calls++;
+          entered.open();
+          await release.promise;
+          return { ...receipt, worktreeCleaned: true, workspaceArchived: true };
+        });
+      } : remote,
+      mergePrAndCleanup: blockedPreview ? async (input) => {
+        calls++;
+        await input.onConfirmed?.(receipt);
+        await input.onReleasePreview?.();
+        return { ...receipt, previewReleased: true };
+      } : remote,
+      exec: async () => ({ stdout: "modified", stderr: "" }),
+      openOrUpdatePr: async () => {
+        if (opening) await remote();
+        return {
+          platform: "github", prUrl, prNumber: 42, branch: "factory/fixture", commitSha: "b".repeat(40),
+        };
+      },
+      checkPrCiStatus: async () => ({
+        state: "passed", passedCount: 1, failedChecks: [], pendingChecks: [], summary: "CI passed",
+      }),
+    });
+    const { paseo } = createFakePaseo(() => runner.getToolHandlers(), async () => {
+      assert.fail("fixture must not start an agent turn");
+    });
+    await runner.getRun(ready.id);
+    const operation = automatic
+      ? runner["runAutopilotDeliveryIfEnabled"](ready.id, paseo)
+      : runner.acceptRun({ runId: ready.id, expectedRevision: ready.revision,
+          mode: "push-pr", cleanupWorktree: cleanup }, paseo);
+    const settled = Promise.allSettled([operation]);
+    await Promise.race([entered.promise, operation]);
+    assert.equal(calls, 1);
+    if (blockedPreview) {
+      const [stored] = await new FactoryStore(store.filePath).load();
+      assert.equal(stored?.delivery?.merged, true);
+      assert.equal(stored?.delivery?.prUrl, prUrl);
+    }
+    if (cleanup) {
+      const [stored] = await new FactoryStore(store.filePath).load();
+      assert.equal(stored?.prUrl, prUrl);
+      assert.equal(multi ? stored.repos[0]?.worktreeCleaned : stored.delivery?.worktreeCleaned, false);
+    }
+    let closed = false;
+    const close = runner.close();
+    const closing = (failSave ? assert.rejects(close, /receipt disk failure/) : close)
+      .then(() => { closed = true; });
+    try {
+      if (blockedPreview) {
+        await closing;
+      } else {
+        await setImmediate();
+        assert.equal(closed, false);
+      }
+    } finally {
+      release.open();
+      await closing;
+      await settled;
+    }
+    assert.equal(calls, 1);
+    const retryCalls: string[] = [];
+    const reloaded = new FactoryRunner({
+      ...options,
+      store: new FactoryStore(store.filePath),
+      exec: async () => ({ stdout: "", stderr: "" }),
+      deliver: async (input) => {
+        assert.equal(input.run.prUrl, prUrl);
+        assert.equal(input.priorPrDelivery?.commitSha, receipt.commitSha);
+        assert.equal(input.priorPrDelivery?.worktreeCleaned, true);
+        retryCalls.push(input.run.projectId!);
+        return { ...receipt, worktreeCleaned: true, workspaceArchived: true };
+      },
+    });
+    try {
+      const persisted = await reloaded.getRun(ready.id);
+      assert.ok(persisted);
+      if (blockedPreview) assert.equal(Boolean(persisted.delivery?.previewReleased), false);
+      if (failSave) {
+        await assert.rejects(operation, /receipt disk failure/);
+        assert.equal(persisted.delivery, null);
+        assert.equal(persisted.prUrl, null);
+      } else if (opening) {
+        assert.equal(persisted.prUrl, prUrl);
+        assert.equal(persisted.prNumber, 42);
+        assert.equal(persisted.delivery, null);
+      } else if (multi) {
+        assert.equal(persisted.phase, "review");
+        assert.equal(persisted.repos[0]?.prUrl, prUrl);
+        assert.equal(persisted.repos[1]?.prUrl, null);
+        assert.equal(persisted.repos[0]?.worktreeCleaned, cleanup);
+        assert.equal(persisted.delivery?.repos?.[0]?.commitSha, receipt.commitSha);
+        assert.equal(persisted.delivery?.repos?.[0]?.prUrl, prUrl);
+      } else {
+        assert.equal(persisted.delivery?.prUrl, prUrl);
+        assert.equal(Boolean(persisted.delivery?.merged), automatic);
+        assert.equal(persisted.delivery?.worktreeCleaned, cleanup);
+        if (cleanup) assert.equal(persisted.status, "ready");
+      }
+      if (cleanup) {
+        const completed = await reloaded.acceptRun({
+          runId: persisted.id, expectedRevision: persisted.revision, mode: "push-pr", cleanupWorktree: true,
+        }, paseo);
+        assert.deepEqual(retryCalls, ["proj"]);
+        assert.equal(completed.status, "done");
+        assert.equal(completed.delivery?.prUrl, prUrl);
+        if (multi) assert.equal(completed.delivery?.repos?.[0]?.skipped, undefined);
+      }
+    } finally {
+      await reloaded.close();
+    }
+  });
+}
+
 test("close() and abort break out of unresponsive signal tasks without hanging queues or writing stale previews", { timeout: 10_000 }, async (t) => {
   const dir = await makeTempDir(t);
   const runsPath = join(dir, "runs.json");
