@@ -22,6 +22,7 @@ after(() => {
 
 const {
   DEFAULT_FACTORY_SETTINGS,
+  DEFAULT_FACTORY_WORKSPACE_LABEL,
   FACTORY_CONTROL_ACTIONS,
   FACTORY_DELIVERY_MODES,
   FACTORY_DELIVERY_MODE_LABELS,
@@ -45,6 +46,8 @@ const {
   FACTORY_STATUS_LABELS,
   FACTORY_TIMELINE_KIND,
   FACTORY_TIMELINE_VERSION,
+  FACTORY_WORKSPACE_LABEL_MAX_LENGTH,
+  FACTORY_WORKSPACE_TITLE_PREFIX,
   FactoryBuildReportSchema,
   FactoryCheckRunSchema,
   FactoryDeliverySchema,
@@ -87,10 +90,12 @@ const {
   factorySnapshotRpc,
   factoryStartRunRpc,
   factoryWatchSubscription,
+  formatFactoryWorkspaceTitle,
   isFactoryActiveStatus,
   isFactoryTerminalPhase,
   mergeConfirmation,
   migrateFactorySettings,
+  normalizeFactoryWorkspaceLabel,
   resolveDockerEnvByRole,
 } = await import("./factory");
 
@@ -168,7 +173,23 @@ test("factorySettings defines host-scoped version 5 settings with Preview/Stagin
   assert.equal(defaults.prMergeMethod, "squash");
   assert.equal(defaults.deleteRemoteBranchOnMerge, true);
   assert.equal(defaults.releasePreviewOnFinish, true);
+  assert.equal(defaults.workspaceLabel, DEFAULT_FACTORY_WORKSPACE_LABEL);
+  assert.equal(defaults.workspaceLabel, "软件工厂");
   assert.deepEqual(defaults.dockerEnvironments, []);
+
+  assert.equal(FACTORY_WORKSPACE_TITLE_PREFIX, "工厂｜");
+  assert.equal(formatFactoryWorkspaceTitle("修复登录刷新"), "工厂｜修复登录刷新");
+  assert.equal(formatFactoryWorkspaceTitle("工厂｜修复登录刷新"), "工厂｜修复登录刷新");
+  assert.equal(formatFactoryWorkspaceTitle("  修复   登录  "), "工厂｜修复 登录");
+  assert.equal(formatFactoryWorkspaceTitle("   "), "工厂｜任务");
+  assert.equal(normalizeFactoryWorkspaceLabel("  软件   工厂  "), "软件 工厂");
+  assert.equal(normalizeFactoryWorkspaceLabel("   "), "");
+  assert.equal(
+    normalizeFactoryWorkspaceLabel("x".repeat(FACTORY_WORKSPACE_LABEL_MAX_LENGTH + 10)).length,
+    FACTORY_WORKSPACE_LABEL_MAX_LENGTH,
+  );
+  assert.equal(FactorySettingsSchema.parse({ workspaceLabel: "" }).workspaceLabel, "");
+  assert.equal(FactorySettingsSchema.parse({ workspaceLabel: "  自定义工厂  " }).workspaceLabel, "自定义工厂");
 
   assert.throws(() => FactoryDockerEnvSchema.parse({ id: "bad", name: "Bad", ttlMinutes: 5 }));
   assert.throws(() => FactoryDockerEnvSchema.parse({ id: "bad", name: "Bad", ttlMinutes: 2000 }));
@@ -210,7 +231,11 @@ test("factorySettings defines host-scoped version 5 settings with Preview/Stagin
   }, 3);
   assert.equal(migratedClean.autoOpenPanel, false);
   assert.equal(migratedClean.cleanupWorktreeOnFinish, false);
+  assert.equal(migratedClean.workspaceLabel, "软件工厂");
   assert.equal(migratedClean.dockerEnvironments.length, 2);
+
+  assert.equal(migrateFactorySettings({ workspaceLabel: "" }, 5).workspaceLabel, "");
+  assert.equal(migrateFactorySettings({ workspaceLabel: "  Auto   Factory " }, 4).workspaceLabel, "Auto Factory");
 
   assert.deepEqual(migrateFactorySettings(null, 1), DEFAULT_FACTORY_SETTINGS);
   assert.deepEqual(migrateFactorySettings("corrupt", 1), DEFAULT_FACTORY_SETTINGS);

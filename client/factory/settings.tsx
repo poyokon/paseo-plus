@@ -2,6 +2,7 @@ import { useRpc, useSettings, type PluginSurfaceProps } from "@getpaseo/plugin/c
 import {
   Icon,
   SettingsCard,
+  SettingsRow,
   SettingsSection,
   SettingsSelect,
   SettingsSwitch,
@@ -12,6 +13,7 @@ import { useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import {
   DEFAULT_FACTORY_SETTINGS,
+  DEFAULT_FACTORY_WORKSPACE_LABEL,
   FACTORY_DOCKER_MODES,
   FACTORY_DOCKER_MODE_LABELS,
   FACTORY_DOCKER_ROLES,
@@ -20,9 +22,12 @@ import {
   FACTORY_PR_MERGE_METHOD_LABELS,
   FACTORY_SLOTS,
   FACTORY_SLOT_LABELS,
+  FACTORY_WORKSPACE_LABEL_MAX_LENGTH,
+  FACTORY_WORKSPACE_TITLE_PREFIX,
   FactoryDockerEnvSchema,
   FactorySettingsSchema,
   factorySettings,
+  normalizeFactoryWorkspaceLabel,
   type FactoryDockerEnv,
   type FactoryDockerMode,
   type FactoryDockerProbeResult,
@@ -611,6 +616,7 @@ export function FactorySettingsScreen({ theme, layout }: PluginSurfaceProps) {
   const [creatingRole, setCreatingRole] = useState<FactoryDockerRole | null>(null);
   const [probingId, setProbingId] = useState<string | null>(null);
   const [probeById, setProbeById] = useState<Record<string, FactoryDockerProbeResult>>({});
+  const [workspaceLabelDraft, setWorkspaceLabelDraft] = useState<string | null>(null);
   const [enqueue] = useState(() =>
     createSettingsQueue(setPending, (message) => toast.error(message)),
   );
@@ -678,6 +684,17 @@ export function FactorySettingsScreen({ theme, layout }: PluginSurfaceProps) {
     update({
       dockerEnvironments: values.dockerEnvironments.filter((item) => item.id !== envId),
     });
+  }
+
+  const currentWorkspaceLabelDraft = workspaceLabelDraft ?? values.workspaceLabel;
+  const normalizedWorkspaceLabelDraft = normalizeFactoryWorkspaceLabel(currentWorkspaceLabelDraft);
+  const workspaceLabelDirty = normalizedWorkspaceLabelDraft !== values.workspaceLabel;
+
+  function saveWorkspaceLabel(nextRaw: string) {
+    const normalized = normalizeFactoryWorkspaceLabel(nextRaw);
+    setWorkspaceLabelDraft(null);
+    if (normalized === values.workspaceLabel) return;
+    update({ workspaceLabel: normalized });
   }
 
   const profileOptions = [
@@ -803,6 +820,73 @@ export function FactorySettingsScreen({ theme, layout }: PluginSurfaceProps) {
               onDelete={removeDockerEnv}
               onProbe={(env) => void probeEnvByRow(env)}
             />
+          </SettingsSection>
+
+          <SettingsSection title="工作区命名与标签">
+            <SettingsCard>
+              <SettingsRow
+                label="隔离工作区自动标签"
+                hint={
+                  values.workspaceLabel
+                    ? `隔离工作区自动命名为「${FACTORY_WORKSPACE_TITLE_PREFIX}<任务标题>」，并自动绑定 Paseo 原生标签「${values.workspaceLabel}」；留空保存可关闭自动标签。`
+                    : `隔离工作区自动命名为「${FACTORY_WORKSPACE_TITLE_PREFIX}<任务标题>」。当前已关闭自动标签，填写名称并保存可重新开启（默认「${DEFAULT_FACTORY_WORKSPACE_LABEL}」）。`
+                }
+              >
+                <View style={{ gap: space.sm }}>
+                  <TextInput
+                    accessibilityLabel="隔离工作区自动标签"
+                    value={currentWorkspaceLabelDraft}
+                    onChangeText={setWorkspaceLabelDraft}
+                    placeholder={`留空关闭，默认：${DEFAULT_FACTORY_WORKSPACE_LABEL}`}
+                    placeholderTextColor={t.muted}
+                    editable={!readOnly}
+                    maxLength={FACTORY_WORKSPACE_LABEL_MAX_LENGTH}
+                    returnKeyType="done"
+                    onSubmitEditing={() => {
+                      if (!readOnly && workspaceLabelDirty) {
+                        saveWorkspaceLabel(currentWorkspaceLabelDraft);
+                      }
+                    }}
+                    style={{
+                      ...fieldStyle(theme),
+                      width: "100%",
+                      opacity: readOnly ? 0.6 : 1,
+                    }}
+                  />
+                  <View style={row}>
+                    <Button
+                      theme={theme}
+                      size="sm"
+                      variant="primary"
+                      label="保存标签"
+                      disabled={readOnly || !workspaceLabelDirty}
+                      onPress={() => saveWorkspaceLabel(currentWorkspaceLabelDraft)}
+                    />
+                    {values.workspaceLabel !== DEFAULT_FACTORY_WORKSPACE_LABEL ||
+                    normalizedWorkspaceLabelDraft !== DEFAULT_FACTORY_WORKSPACE_LABEL ? (
+                      <Button
+                        theme={theme}
+                        size="sm"
+                        variant="ghost"
+                        label="恢复默认"
+                        disabled={readOnly}
+                        onPress={() => saveWorkspaceLabel(DEFAULT_FACTORY_WORKSPACE_LABEL)}
+                      />
+                    ) : null}
+                    {values.workspaceLabel !== "" || currentWorkspaceLabelDraft.trim() !== "" ? (
+                      <Button
+                        theme={theme}
+                        size="sm"
+                        variant="ghost"
+                        label="清空关闭"
+                        disabled={readOnly}
+                        onPress={() => saveWorkspaceLabel("")}
+                      />
+                    ) : null}
+                  </View>
+                </View>
+              </SettingsRow>
+            </SettingsCard>
           </SettingsSection>
 
           <SettingsSection title="自动交付与收尾">

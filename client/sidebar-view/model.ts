@@ -11,6 +11,36 @@ export const UNGROUPED_TITLE = "未分组";
 export const ROOT_PATH_GROUP_KEY = "path:/";
 export const ROOT_PATH_GROUP_TITLE = "/";
 export const DEFAULT_RECENT_WORKSPACE_LIMIT = 10;
+export const DEFAULT_VISIBLE_WORKSPACE_LABELS = 2;
+
+export interface WorkspaceRowLabelsSummary {
+  readonly visible: readonly string[];
+  readonly overflowCount: number;
+}
+
+export function formatWorkspaceRowLabels(
+  labels: readonly string[] | null | undefined,
+  maxVisible = DEFAULT_VISIBLE_WORKSPACE_LABELS,
+): WorkspaceRowLabelsSummary {
+  if (!labels || labels.length === 0) {
+    return { visible: [], overflowCount: 0 };
+  }
+  const limit = Math.max(0, Math.floor(maxVisible));
+  const seen = new Set<string>();
+  const normalized: string[] = [];
+  for (const raw of labels) {
+    if (typeof raw !== "string") continue;
+    const cleaned = raw.replace(/\s+/g, " ").trim();
+    if (!cleaned) continue;
+    const key = cleaned.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    normalized.push(cleaned);
+  }
+  const visible = normalized.slice(0, limit);
+  const overflowCount = Math.max(0, normalized.length - visible.length);
+  return { visible, overflowCount };
+}
 
 export interface ProjectGroupInfo {
   readonly groupKey: string;

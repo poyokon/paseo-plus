@@ -36,6 +36,7 @@ const {
   compareRunningWorkspaces,
   compareUnreadWorkspaces,
   compareWorkspacesByActivity,
+  formatWorkspaceRowLabels,
   isAgentUnread,
   isWorkspaceRecentCandidate,
   isWorkspaceRunning,
@@ -745,5 +746,27 @@ test("buildSidebarProjection builds recursive multi-level folder trees, bubbles 
   assert.deepEqual(
     projection.emptyGroups[0].subfolders.map((sub) => sub.key),
     ["prefix:gamma/dev", "prefix:gamma/ops"],
+  );
+});
+
+test("formatWorkspaceRowLabels normalizes, deduplicates case-insensitively, and caps visible labels with overflow count", () => {
+  assert.deepEqual(formatWorkspaceRowLabels(undefined), { visible: [], overflowCount: 0 });
+  assert.deepEqual(formatWorkspaceRowLabels([]), { visible: [], overflowCount: 0 });
+  assert.deepEqual(formatWorkspaceRowLabels(["  ", ""]), { visible: [], overflowCount: 0 });
+
+  assert.deepEqual(
+    formatWorkspaceRowLabels(["  软件工厂 ", "software", "SOFTWARE", "UI", "P0"]),
+    {
+      visible: ["软件工厂", "software"],
+      overflowCount: 2,
+    },
+  );
+
+  assert.deepEqual(
+    formatWorkspaceRowLabels(["软件   工厂", "UI"], 3),
+    {
+      visible: ["软件 工厂", "UI"],
+      overflowCount: 0,
+    },
   );
 });

@@ -1571,12 +1571,14 @@ export class FactoryRunner {
     if (!isCurrent()) return null;
 
     const meta = this.worktreeMeta.get(run.id);
+    const settings = await this.readSettings();
     const prepared = await this.prepareWorktreeImpl({
       projectId: run.projectId,
       title: run.title,
       baseBranch: meta?.baseBranch,
       paseo,
       runId: run.id,
+      workspaceLabel: settings.workspaceLabel,
     });
     if (!isCurrent()) return null;
 

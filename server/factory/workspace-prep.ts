@@ -4,6 +4,11 @@ import { access, lstat, readFile, readlink, realpath, stat, symlink, unlink } fr
 import { dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
+import {
+  DEFAULT_FACTORY_WORKSPACE_LABEL,
+  formatFactoryWorkspaceTitle,
+  normalizeFactoryWorkspaceLabel,
+} from "../../shared/factory";
 import { FactoryProjectConfigSchema, loadFactoryProjectConfig } from "./preview-config";
 
 const runExecFile = promisify(execFile);
@@ -36,7 +41,9 @@ export type PaseoWorkspaceArchiveResult = Awaited<ReturnType<PaseoApi["workspace
 export type WorkspacePrepHandle = Pick<
   PaseoWorkspaceHandle,
   "id" | "projectId" | "directory" | "name" | "metadata" | "current" | "refresh" | "archive"
->;
+> & {
+  setLabel?: PaseoWorkspaceHandle["setLabel"];
+};
 
 export interface WorkspacePrepPaseoApi {
   readonly projects: Pick<PaseoApi["projects"], "list">;
@@ -80,6 +87,7 @@ export interface PrepareProjectWorktreeInput {
   paseo: WorkspacePrepPaseoApi;
   runId?: string;
   skipWarmup?: boolean;
+  workspaceLabel?: string | null;
 }
 
 export interface PrepareInvestigationWorkspaceInput {
@@ -117,6 +125,7 @@ export interface PreparedProjectWorktree {
   projectCwd: string;
   workspaceId: string;
   workspaceName: string;
+  workspaceLabel?: string | null;
   cwd: string;
   branch: string;
   baseSha: string;
@@ -904,6 +913,25 @@ export async function prepareInvestigationWorkspace(
   };
 }
 
+async function applyWorkspaceLabelBestEffort(
+  handle: WorkspacePrepHandle,
+  label: string,
+): Promise<string | null> {
+  if (!label || typeof handle.setLabel !== "function") {
+    return null;
+  }
+  try {
+    await handle.setLabel(label, { assigned: true });
+    return label;
+  } catch (error) {
+    console.warn(
+      `[software-factory] failed to assign workspace label "${label}" to ${handle.id}:`,
+      error instanceof Error ? error.message : String(error),
+    );
+    return null;
+  }
+}
+
 export async function prepareProjectWorktree(input: PrepareProjectWorktreeInput): Promise<PreparedProjectWorktree> {
   const projectId = input.projectId.trim();
   if (!projectId) {
@@ -930,6 +958,13 @@ export async function prepareProjectWorktree(input: PrepareProjectWorktreeInput)
   const projectRepo = await inspectGitRepositoryRoot(project.projectRootPath);
   const normalizedBaseBranch = input.baseBranch ? await validateBaseBranch(projectRepo.root, input.baseBranch) : "";
 
+  const workspaceTitle = formatFactoryWorkspaceTitle(title);
+  const resolvedWorkspaceLabel =
+    input.workspaceLabel === undefined
+      ? DEFAULT_FACTORY_WORKSPACE_LABEL
+      : input.workspaceLabel === null
+        ? ""
+        : normalizeFactoryWorkspaceLabel(input.workspaceLabel);
   const { branchName, worktreeSlug } = buildFactoryBranchName(title, input.runId);
   const ownershipToken = randomUUID();
 
@@ -944,7 +979,7 @@ export async function prepareProjectWorktree(input: PrepareProjectWorktreeInput)
   }
 
   const createdHandle = await input.paseo.workspaces.create({
-    title,
+    title: workspaceTitle,
     idempotencyKey: `factory:${ownershipToken}`,
     metadata: {
       [FACTORY_WORKSPACE_OWNER_KEY]: ownershipToken,
@@ -1019,13 +1054,15 @@ export async function prepareProjectWorktree(input: PrepareProjectWorktreeInput)
         });
 
     const verificationCommands = await detectVerificationCommands(verified.cwd);
+    const appliedWorkspaceLabel = await applyWorkspaceLabelBestEffort(createdHandle, resolvedWorkspaceLabel);
 
     return {
       projectId: project.projectId,
       projectName,
       projectCwd: verified.projectCwd,
       workspaceId: initialSnapshot.id,
-      workspaceName: initialSnapshot.title?.trim() || initialSnapshot.name || worktreeSlug,
+      workspaceName: initialSnapshot.title?.trim() || initialSnapshot.name || workspaceTitle,
+      workspaceLabel: appliedWorkspaceLabel,
       cwd: verified.cwd,
       branch: verified.branch,
       baseSha: verified.headSha,

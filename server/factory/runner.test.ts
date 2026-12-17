@@ -1593,6 +1593,7 @@ test("propagates planNote/confirmedConstraints/planAnswers to builder and review
 
   let investigationCalls = 0;
   let worktreeCalls = 0;
+  let capturedWorkspaceLabel: string | null | undefined;
   const baseInvestigation = makeFakePrepareInvestigation(dir);
   const baseWorktree = makeFakePrepareWorktree(dir);
 
@@ -1648,7 +1649,7 @@ test("propagates planNote/confirmedConstraints/planAnswers to builder and review
   );
 
   runner = new FactoryRunner({
-    settings: async () => DEFAULT_FACTORY_SETTINGS,
+    settings: async () => ({ ...DEFAULT_FACTORY_SETTINGS, workspaceLabel: "工厂交付" }),
     store,
     hostChecks: hostChecks.manager,
     prepareInvestigation: async (input) => {
@@ -1657,6 +1658,7 @@ test("propagates planNote/confirmedConstraints/planAnswers to builder and review
     },
     prepareWorktree: async (input) => {
       worktreeCalls += 1;
+      capturedWorkspaceLabel = input.workspaceLabel;
       return baseWorktree(input);
     },
     now: makeClock(),
@@ -1694,6 +1696,7 @@ test("propagates planNote/confirmedConstraints/planAnswers to builder and review
   await runner.waitForIdle(started.id);
 
   assert.equal(worktreeCalls, 1, "prepareProjectWorktree must run once when entering build for git-code");
+  assert.equal(capturedWorkspaceLabel, "工厂交付", "ensureWorktreeForBuild must forward configured workspaceLabel");
 
   const atStage3 = await runner.getRun(started.id);
   assert.ok(atStage3);
