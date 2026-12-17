@@ -8,8 +8,20 @@ function parseTimestamp(iso: string | null | undefined): number {
   return Number.isFinite(parsed) ? parsed : 0;
 }
 
-export function isCheckFailed(check: FactoryCheckRun): boolean {
-  return check.exitCode !== 0 || (typeof check.failed === "number" && check.failed > 0);
+export const EMPTY_TEST_EVIDENCE = "未执行有效测试";
+
+export function getCheckIssue(check: Pick<FactoryCheckRun, "exitCode" | "passed" | "failed">): string | null {
+  if (typeof check.failed === "number" && check.failed > 0) {
+    return `failed ${check.failed}, exit ${check.exitCode}`;
+  }
+  if (check.exitCode !== 0) {
+    return `exit ${check.exitCode}`;
+  }
+  return check.passed === 0 && check.failed === 0 ? EMPTY_TEST_EVIDENCE : null;
+}
+
+export function isCheckUnsuccessful(check: FactoryCheckRun): boolean {
+  return getCheckIssue(check) !== null;
 }
 
 export function latestCheckRunsByCommand(checks: readonly FactoryCheckRun[]): FactoryCheckRun[] {

@@ -17,6 +17,7 @@ import type {
 } from "../../shared/factory";
 
 const loader = registerLocalTs();
+const factoryEvidence = await import("../../shared/factory-evidence");
 const sharedFactory = await import("../../shared/factory");
 const factoryModel = await import("./model");
 const uiTokens = await import("../ui/tokens");
@@ -769,6 +770,7 @@ function createWorkbenchHarness(options: MockEnvOptions = {}) {
     "@getpaseo/plugin/client": pluginClient,
     "@getpaseo/plugin/client/ui": clientUi,
     "../../shared/factory": sharedFactory,
+    "../../shared/factory-evidence": factoryEvidence,
     "../ui/tokens": uiTokens,
     "./tokens": uiTokens,
     "./model": factoryModel,

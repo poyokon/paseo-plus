@@ -1,4 +1,4 @@
-import { isCheckFailed, latestCheckRunsByCommand } from "../../shared/factory-evidence";
+import { getCheckIssue, latestCheckRunsByCommand } from "../../shared/factory-evidence";
 import type { FactoryRun, FactoryStopAt } from "../../shared/factory";
 
 export type StopAt = FactoryStopAt;
@@ -93,18 +93,12 @@ export function getVerificationBlockReason(
   if (run.executionKind === "git-code" && latestChecks.length === 0) {
     return "尚未执行自动验证检查（检查缺失），禁止交付";
   }
-  const failedChecks = latestChecks.filter(isCheckFailed);
-  if (failedChecks.length > 0) {
-    const summary = failedChecks
-      .map((check) => {
-        const failTag =
-          typeof check.failed === "number" && check.failed > 0
-            ? `failed ${check.failed}, exit ${check.exitCode}`
-            : `exit ${check.exitCode}`;
-        return `${check.repoName ? `[${check.repoName}] ` : ""}${check.command} (${failTag})`;
-      })
-      .join("、");
-    return `存在未通过的验证检查（${summary}），禁止交付`;
+  const checkIssues = latestChecks.flatMap((check) => {
+    const issue = getCheckIssue(check);
+    return issue ? [`${check.repoName ? `[${check.repoName}] ` : ""}${check.command} (${issue})`] : [];
+  });
+  if (checkIssues.length > 0) {
+    return `存在未通过的验证检查（${checkIssues.join("、")}），禁止交付`;
   }
   if (run.executionKind === "git-code" && run.repos.length > 1 && requiredRepoIds && requiredRepoIds.length > 0) {
     const latestRepoIds = new Set(

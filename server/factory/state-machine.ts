@@ -1,3 +1,4 @@
+import { EMPTY_TEST_EVIDENCE, getCheckIssue } from "../../shared/factory-evidence";
 import {
   FACTORY_MAX_REWORK,
   FactoryRunSchema,
@@ -630,7 +631,8 @@ export function recordCheckRun(
       next.preview = selectPrimaryPreview(next.repos, "preview", parsedPreview);
     }
   }
-  const verdictText = parsedCheck.exitCode === 0 ? "通过" : `失败 (exit ${parsedCheck.exitCode})`;
+  const issue = getCheckIssue(parsedCheck);
+  const verdictText = issue === EMPTY_TEST_EVIDENCE ? issue : issue ? `失败 (${issue})` : "通过";
   const repoPrefix = parsedCheck.repoName ? `[${parsedCheck.repoName}] ` : "";
   appendEvent(
     next,

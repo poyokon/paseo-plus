@@ -1,3 +1,4 @@
+import { EMPTY_TEST_EVIDENCE, getCheckIssue } from "../../shared/factory-evidence";
 import type { FactoryDelivery, FactoryPreview, FactoryRepoTarget, FactoryRun } from "../../shared/factory";
 import {
   buildAcceptanceSummary,
@@ -210,6 +211,9 @@ function buildBlockedReasons(run: FactoryRun, evidence: ReturnType<typeof analyz
   }
   if (evidence.failedChecks.length > 0) {
     reasons.push(`自动检查 ${evidence.failedChecks.length}/${evidence.totalChecks} 项未通过`);
+    if (evidence.failedChecks.some((check) => getCheckIssue(check) === EMPTY_TEST_EVIDENCE)) {
+      reasons.push(EMPTY_TEST_EVIDENCE);
+    }
   } else if (evidence.verifiedChecks.length === 0) {
     reasons.push("未运行自动检查");
   }

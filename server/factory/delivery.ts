@@ -1,3 +1,4 @@
+import { EMPTY_TEST_EVIDENCE, getCheckIssue, latestCheckRunsByCommand } from "../../shared/factory-evidence";
 import { execFile } from "node:child_process";
 import { lstat, realpath } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
@@ -440,11 +441,13 @@ export async function deliverRun(input: DeliverRunInput): Promise<FactoryDeliver
   const { run, mode } = input;
 
   if (mode === "complete-report") {
-    const checks = run.checkRuns ?? [];
-    const passedCount = checks.filter((check) => check.exitCode === 0).length;
+    const checks = latestCheckRunsByCommand(run.checkRuns ?? []);
+    const issues = checks.map(getCheckIssue);
+    const passedCount = issues.filter((issue) => issue === null).length;
     const summaryParts: string[] = [];
     if (run.build?.summary) summaryParts.push(run.build.summary);
     if (checks.length > 0) summaryParts.push(`自动验证 ${passedCount}/${checks.length} 通过`);
+    if (issues.includes(EMPTY_TEST_EVIDENCE)) summaryParts.push(EMPTY_TEST_EVIDENCE);
     if (run.review?.summary) summaryParts.push(`复核：${run.review.summary}`);
     if (input.note?.trim()) summaryParts.push(input.note.trim());
     return FactoryDeliverySchema.parse({

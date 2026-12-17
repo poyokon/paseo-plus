@@ -1,3 +1,4 @@
+import { EMPTY_TEST_EVIDENCE, getCheckIssue } from "../../shared/factory-evidence";
 import type { PluginTheme } from "@getpaseo/plugin";
 import { openExternalUrl } from "@getpaseo/plugin/client";
 import { Icon, TextInput, useToast } from "@getpaseo/plugin/client/ui";
@@ -962,6 +963,9 @@ export function FactoryArtifactBench({
     willCleanupWorktree,
     hasIsolatedWorktree,
   );
+  const hasEmptyTestEvidence = !isOpsLocal && acceptance.failedChecks.some(
+    (check) => getCheckIssue(check) === EMPTY_TEST_EVIDENCE,
+  );
   const isBlockedMerge =
     isReadyAccept &&
     !isOpsLocal &&
@@ -1121,7 +1125,7 @@ export function FactoryArtifactBench({
       toast.error("当前停止策略不允许该交付方式");
       return;
     }
-    if (isBlockedMerge && !currentAllowBlockedAccept) return;
+    if (hasEmptyTestEvidence || (isBlockedMerge && !currentAllowBlockedAccept)) return;
     try {
       await feed.acceptRun({
         runId: run.id,
@@ -2173,7 +2177,8 @@ export function FactoryArtifactBench({
       {run.checkRuns.length > 0 ? (
         <GenSectionBox theme={theme}>
           {run.checkRuns.slice(multiRepo ? -10 : -5).reverse().map((check, index) => {
-            const passed = check.exitCode === 0;
+            const issue = getCheckIssue(check);
+            const passed = issue === null;
             const logUrl = safeUrl(check.logUrl);
             const repoPrefix = check.repoName?.trim() ? `[${check.repoName.trim()}] ` : "";
             return (
@@ -2202,7 +2207,8 @@ export function FactoryArtifactBench({
                 </View>
                 <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm, flexShrink: 0 }}>
                   <Text style={{ color: t.muted, fontSize: 11, fontVariant: ["tabular-nums"] }}>
-                    {typeof check.passed === "number" ? `${check.passed}✓ ` : ""}
+                    {issue === EMPTY_TEST_EVIDENCE ? `${issue} ` : ""}
+                    {passed && typeof check.passed === "number" ? `${check.passed}✓ ` : ""}
                     {formatDurationMs(check.durationMs)}
                   </Text>
                   {logUrl ? (
@@ -2289,7 +2295,7 @@ export function FactoryArtifactBench({
                 theme={theme}
                 icon="Check"
                 label={isOpsLocal ? "标记完成" : "采纳交付"}
-                disabled={disabled || (isBlockedMerge && !currentAllowBlockedAccept)}
+                disabled={disabled || hasEmptyTestEvidence || (isBlockedMerge && !currentAllowBlockedAccept)}
                 onPress={() => void handleAccept()}
               />
               {conversationAgentId ? (

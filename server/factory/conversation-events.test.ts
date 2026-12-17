@@ -13,6 +13,8 @@ import type { ConversationNotificationEvent } from "./conversation-notifications
 const loader = registerLocalTs();
 
 const { conversationEvent } = await import("./conversation-events");
+const { getVerificationBlockReason } = await import("./conversation-policy");
+const { checkEvidenceCases } = await import("../../test-support/factory-check-evidence");
 loader.deregister();
 
 const T1 = "2026-12-17T10:00:00.000Z";
@@ -811,4 +813,15 @@ describe("purity and module constraints", () => {
     ]);
     assert.doesNotMatch(source, /\/\/|\/\*/);
   });
+});
+
+test("delivery policy and notifications use the latest check evidence per repository and command", () => {
+  for (const { checks, valid, label } of checkEvidenceCases()) {
+    const run = makeRun({
+      phase: "review", status: "ready", stopAt: "preview", review: makeReview(),
+      checkRuns: checks.map((check, index) => makeCheck(`check-${index}`, check)),
+    });
+    assert.equal(getVerificationBlockReason(run) === null, valid, label);
+    assert.equal(conversationEvent(undefined, run), valid ? "ready_for_acceptance" : "blocked", label);
+  }
 });
