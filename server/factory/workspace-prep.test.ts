@@ -39,6 +39,7 @@ const {
   FACTORY_WORKSPACE_OWNER_KEY,
   prepareInvestigationWorkspace,
   prepareProjectWorktree,
+  probeFactoryTarget,
   verifyFactoryWorkspace,
   verifyIsolatedWorktree,
   warmupWorktreeDependencies,
@@ -1324,6 +1325,22 @@ describe("prepareInvestigationWorkspace", () => {
         },
       },
     };
+
+    const probe = await probeFactoryTarget({ workspaceId: existingWs.id, paseo });
+    assert.deepEqual(probe, {
+      projectId: "proj-git", projectName: "Active Git Project", projectCwd: repoDir, cwd: repoDir,
+      isGitRepo: true, branch: "main", baseSha: headSha, verificationCommands: ["npm test"],
+    });
+    await assert.rejects(probeFactoryTarget({ workspaceId: existingWs.id, projectId: "other", paseo }), {
+      code: "WORKSPACE_NOT_FOUND",
+    });
+    await assert.rejects(prepareInvestigationWorkspace({
+      workspaceId: existingWs.id, paseo, runId: "drifted-run", title: "Drift",
+      expectedTarget: { ...probe, isGitRepo: false },
+    }), { code: "INVALID_DIRECTORY" });
+    assert.equal(createCalls, 0);
+    assert.deepEqual(labeled, []);
+    assert.equal(await git(repoDir, "branch", "--list"), "* main");
 
     const [result, other] = await Promise.all(["run-a", "run-b"].map(runId =>
       prepareInvestigationWorkspace({ runId, workspaceId: existingWs.id, title: "Investigate latency spike", paseo }),

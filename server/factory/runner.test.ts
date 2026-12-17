@@ -38,7 +38,17 @@ const {
 const { FactoryRunner: ProductionRunner, buildRepoLeaseKey } = await import("./runner");
 class FactoryRunner extends ProductionRunner {
   constructor(options: import("./runner").FactoryRunnerOptions) {
-    super({ verifyWorkspace: async () => "owned", ...options });
+    super({
+      verifyWorkspace: async () => "owned",
+      probeTarget: async (input) => {
+        const projectId = input.projectId ?? "proj-1";
+        return {
+          projectId, projectName: projectId, projectCwd: "", cwd: "", isGitRepo: true,
+          branch: "main", baseSha: "a".repeat(40), verificationCommands: [],
+        };
+      },
+      ...options,
+    });
   }
 }
 const { HostChecksManager: RealHostChecksManager } = await import("./host-checks");
@@ -6309,7 +6319,8 @@ test("conversationLaunchKey and ConversationLaunches deduplicate concurrent and 
   const dir = await makeTempDir(t);
   const runsPath = join(dir, "runs.json");
   const hostChecks = createFakeHostChecks();
-  let prepareCalls = 0;
+  let worktreeCreates = 0;
+  let directoryCreates = 0;
 
   let releasePrepare!: () => void;
   const prepareGate = new Promise<void>((resolve) => {
@@ -6345,13 +6356,16 @@ test("conversationLaunchKey and ConversationLaunches deduplicate concurrent and 
       store: new FactoryStore(runsPath),
       hostChecks: hostChecks.manager,
       prepareInvestigation: async (input) => {
-        prepareCalls += 1;
-        if (prepareCalls === 1) {
-          await prepareGate;
-        }
+        directoryCreates += 1;
         return makeFakePrepareInvestigation(dir)(input);
       },
-      prepareWorktree: makeFakePrepareWorktree(dir),
+      prepareWorktree: async (input) => {
+        worktreeCreates += 1;
+        if (worktreeCreates === 1) {
+          await prepareGate;
+        }
+        return makeFakePrepareWorktree(dir)(input);
+      },
       now: makeClock(),
     });
     return { runner: instance, paseo };
@@ -6388,14 +6402,16 @@ test("conversationLaunchKey and ConversationLaunches deduplicate concurrent and 
   releasePrepare();
   const [first, second] = await Promise.all([p1, p2]);
   assert.equal(first.id, second.id, "concurrent identical launches must return the same run");
-  assert.equal(prepareCalls, 1, "prepareInvestigation must run only once for concurrent duplicates");
-  assert.match(first.conversationLaunchKey ?? "", /^[0-9a-f]{64}$/);
   await runner1.waitForIdle(first.id);
+  assert.equal(worktreeCreates, 1);
+  assert.equal(directoryCreates, 0);
+  assert.equal(first.worktreeIsolated, true);
+  assert.match(first.conversationLaunchKey ?? "", /^[0-9a-f]{64}$/);
 
   // 2. Sequential duplicate while non-terminal (review/ready) reuses the same run
   const third = await runner1.startRun(launchInput, paseo1);
   assert.equal(third.id, first.id);
-  assert.equal(prepareCalls, 1);
+  assert.equal(worktreeCreates, 1);
 
   // 3. Different originAgentId with same requirement creates a separate run
   const otherAgentRun = await runner1.startRun(
@@ -6412,10 +6428,10 @@ test("conversationLaunchKey and ConversationLaunches deduplicate concurrent and 
   t.after(async () => {
     await runner2.close();
   });
-  const prepareCallsBeforeRestart = prepareCalls;
+  const worktreeCreatesBeforeRestart = worktreeCreates;
   const afterRestart = await runner2.startRun(launchInput, paseo2);
   assert.equal(afterRestart.id, first.id, "must reuse persisted non-terminal run after restart");
-  assert.equal(prepareCalls, prepareCallsBeforeRestart);
+  assert.equal(worktreeCreates, worktreeCreatesBeforeRestart);
 
   // 5. After reaching terminal phase (canceled), same launch input opens a brand-new run
   const liveBeforeStop = (await runner2.getRun(first.id))!;
@@ -6433,6 +6449,125 @@ test("conversationLaunchKey and ConversationLaunches deduplicate concurrent and 
   assert.notEqual(reopened.id, first.id, "terminal run must allow reopening with the same launch key");
   assert.equal(reopened.conversationLaunchKey, first.conversationLaunchKey);
   await runner2.waitForIdle(reopened.id);
+});
+
+test("direct mixed launch rolls back fresh worktrees on preparation and concurrent save failures", { timeout: 10_000 }, async (t) => {
+  const dir = await makeTempDir(t);
+  let fail = true;
+  let runner!: InstanceType<typeof FactoryRunner>;
+  const { paseo, createdAgents } = createFakePaseo(() => runner.getToolHandlers(), async ({ slot }) => {
+    assert.equal(slot, "builder");
+    return { status: "error", error: "builder interrupted" };
+  });
+  const store = new FactoryStore(join(dir, "runs.json"));
+  let markFirstSaveStarted!: (id: string) => void;
+  const firstSaveStarted = new Promise<string>((resolve) => { markFirstSaveStarted = resolve; });
+  let releaseFirstSave!: () => void;
+  const firstSaveGate = new Promise<void>((resolve) => { releaseFirstSave = resolve; });
+  let markOtherWorktreesReady!: () => void;
+  const otherWorktreesReady = new Promise<void>((resolve) => { markOtherWorktreesReady = resolve; });
+  const save = store.save.bind(store);
+  const savedRunIds: string[][] = [];
+  let failFirstSave = true;
+  store.save = async (runs) => {
+    const snapshot = [...runs];
+    if (failFirstSave) {
+      failFirstSave = false;
+      markFirstSaveStarted(snapshot[0]!.id);
+      await firstSaveGate;
+      throw new Error("initial save failed");
+    }
+    savedRunIds.push(snapshot.map(({ id }) => id));
+    await save(snapshot);
+  };
+  t.after(() => releaseFirstSave());
+  const creations: string[] = [];
+  const discarded: string[] = [];
+  runner = new FactoryRunner({
+    settings: async () => DEFAULT_FACTORY_SETTINGS,
+    store,
+    hostChecks: createFakeHostChecks().manager,
+    probeTarget: async ({ projectId }) => makeFakePrepareInvestigation(dir, { isGitRepo: projectId !== "ops" })({
+      projectId, title: "Mixed",
+    }),
+    prepareInvestigation: async (input) => {
+      creations.push(`directory:${input.projectId}`);
+      assert.equal(input.expectedTarget?.isGitRepo, false);
+      return makeFakePrepareInvestigation(dir, { isGitRepo: false })(input);
+    },
+    prepareWorktree: async (input) => {
+      creations.push(`worktree:${input.projectId}`);
+      assert.equal(input.originWorkspaceId, "ws-supervisor");
+      assert.equal(input.workspaceLabel, DEFAULT_FACTORY_SETTINGS.workspaceLabel);
+      if (fail && input.projectId === "web") throw new Error("worktree creation failed");
+      const prepared = await makeFakePrepareWorktree(dir)(input);
+      if (input.projectId === "docs") markOtherWorktreesReady();
+      return { ...prepared, branch: input.branchNameOverride!, cwd: join(dir, input.projectId) };
+    },
+    discard: async ({ workspaceId, ownershipToken }) => {
+      assert.equal(ownershipToken, "tok-123");
+      discarded.push(workspaceId);
+      return { cleaned: true };
+    },
+    now: makeClock(),
+  });
+  t.after(() => runner.close());
+
+  const input = {
+    projectIds: ["ops", "api", "web"],
+    originAgentId: "supervisor",
+    originWorkspaceId: "ws-supervisor",
+    requirement: "Update API, Web and operations documentation",
+    approvedPlan: {
+      summary: "Mixed",
+      executionKind: "git-code" as const,
+      steps: ["Update both repos"], acceptance: ["Verified"], commands: [], affectedAreas: [], questions: [],
+    },
+  };
+
+  await assert.rejects(runner.startRun(input, paseo), /worktree creation failed/);
+  assert.deepEqual(creations, ["worktree:api", "worktree:web"]);
+  assert.deepEqual(discarded, ["ws-api"]);
+  assert.equal(createdAgents.length, 0);
+  assert.deepEqual(await store.load(), []);
+
+  fail = false;
+  creations.length = 0;
+  const failedLaunch = assert.rejects(runner.startRun(input, paseo), /initial save failed/);
+  const failedId = await firstSaveStarted;
+  const otherLaunch = runner.startRun({
+    ...input,
+    projectIds: ["worker", "docs"],
+    requirement: "Update worker and documentation",
+  }, paseo);
+  await otherWorktreesReady;
+  await setImmediate();
+  const pendingRun = await runner.getRun(failedId);
+  releaseFirstSave();
+  const [, otherRun] = await Promise.all([failedLaunch, otherLaunch]);
+  await runner.waitForIdle(otherRun.id);
+  assert.deepEqual((await new FactoryStore(store.filePath).load()).map(({ id }) => id), [otherRun.id]);
+  assert.equal(await runner.getRun(failedId), null);
+  assert.ok(savedRunIds.every((ids) => !ids.includes(failedId)), "B must never save A's uncommitted launch");
+  assert.equal(pendingRun, null);
+  assert.deepEqual(discarded, ["ws-api", "ws-api", "ws-web"]);
+  assert.deepEqual(creations, ["worktree:api", "worktree:web", "directory:ops", "worktree:worker", "worktree:docs"]);
+
+  creations.length = 0;
+  const run = await runner.startRun(input, paseo);
+  assert.deepEqual(creations, ["worktree:api", "worktree:web", "directory:ops"]);
+  assert.deepEqual(run.repos.map((repo) => [repo.projectId, repo.workspaceId, repo.worktreeIsolated]), [
+    ["ops", "ws-inv-ops", false], ["api", "ws-api", true], ["web", "ws-web", true],
+  ]);
+  assert.equal(run.repos[1]?.branch, run.repos[2]?.branch);
+  await runner.waitForIdle(run.id);
+  assert.deepEqual(createdAgents.map(({ workspaceId }) => workspaceId), ["ws-worker", "ws-api"]);
+  const failed = (await runner.getRun(run.id))!;
+  assert.equal(failed.status, "failed");
+  await runner.controlRun({ runId: run.id, expectedRevision: failed.revision, action: "retry" }, paseo);
+  await runner.waitForIdle(run.id);
+  assert.deepEqual(creations, ["worktree:api", "worktree:web", "directory:ops"]);
+  assert.deepEqual(discarded, ["ws-api", "ws-api", "ws-web"]);
 });
 
 test("pause and retry invalidate old agent sessions against late callback hijacking, and resolveOrCreateSlotAgent skips busy agents", { timeout: 10_000 }, async (t) => {
