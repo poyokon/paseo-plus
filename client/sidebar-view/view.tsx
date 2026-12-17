@@ -32,6 +32,7 @@ import {
   isAgentUnread,
   isEffectivelyPinned,
   isFactoryRunAgent,
+  isOpenFactoryRunAgent,
   isWorkspaceIndicator,
   isWorkspaceRecentCandidate,
   isWorkspaceRunning,
@@ -398,7 +399,7 @@ export function GroupedSidebarView(view: PluginSidebarViewProps) {
 
   const factoryAgentGroups = useAgents({
     hosts: hostFilter,
-    where: (agent) => isFactoryRunAgent(agent.labels),
+    where: isOpenFactoryRunAgent,
     groupBy: (agent) => agent.workspace.key,
   });
   const factoryAgentWorkspaceKeys = useMemo(

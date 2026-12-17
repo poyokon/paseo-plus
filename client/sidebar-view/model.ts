@@ -575,6 +575,12 @@ export function isFactoryRunAgent(
   );
 }
 
+export function isOpenFactoryRunAgent(
+  agent: Pick<PluginAgentSnapshot, "status" | "labels">,
+): boolean {
+  return agent.status !== "closed" && isFactoryRunAgent(agent.labels);
+}
+
 export function isAgentRunningForSidebar(agent: AgentRunningInput): boolean {
   if (agent.background && !isFactoryRunAgent(agent.labels)) {
     return false;

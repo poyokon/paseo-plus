@@ -43,6 +43,7 @@ const {
   isAgentRunningForSidebar,
   isAgentUnread,
   isFactoryRunAgent,
+  isOpenFactoryRunAgent,
   isWorkspaceRecentCandidate,
   isWorkspaceRunning,
   isWorkspaceUnread,
@@ -545,6 +546,7 @@ test("factory slots use running status and never contribute unread attention", (
           requiresAttention: true,
           attentionReason: null,
         };
+        assert.equal(isOpenFactoryRunAgent(agent), status !== "closed", JSON.stringify(agent));
         assert.equal(isAgentUnread(agent), false, JSON.stringify(agent));
         assert.equal(
           isAgentRunningForSidebar(agent),
@@ -591,6 +593,42 @@ test("factory workspace indicators cannot restore unread or running without elig
   );
   assert.deepEqual(unread.map((ws) => ws.ref.key), ["mixed", "supervisor"]);
   assert.deepEqual(running.map((ws) => ws.ref.key), ["factory", "ordinary-running"]);
+});
+
+test("closing the last factory session restores ordinary sidebar eligibility", () => {
+  const workspace = { ref: { key: "ws:history" }, background: false };
+  const agent = {
+    workspace: workspace.ref,
+    background: false,
+    attentionReason: null,
+    labels: { [FACTORY_RUN_LABEL]: "run-history" },
+  };
+  for (const status of ["running", "idle", "error", "closed"] as const) {
+    const agents = [{ ...agent, status }];
+    const factoryKeys = new Set(
+      agents.filter(isOpenFactoryRunAgent).map((slot) => slot.workspace.key),
+    );
+    const runningKeys = new Set(
+      agents.filter(isAgentRunningForSidebar).map((slot) => slot.workspace.key),
+    );
+    const closed = status === "closed";
+    assert.equal(
+      isWorkspaceUnread({ ...workspace, indicator: "attention" }, undefined, factoryKeys),
+      closed,
+      status,
+    );
+    assert.equal(isWorkspaceRecentCandidate(workspace, factoryKeys), closed, status);
+    assert.equal(
+      isWorkspaceRunning({ ...workspace, indicator: "done" }, runningKeys, undefined, factoryKeys),
+      status === "running",
+      status,
+    );
+    assert.equal(
+      isWorkspaceRunning({ ...workspace, indicator: "running" }, runningKeys, undefined, factoryKeys),
+      status === "running" || closed,
+      status,
+    );
+  }
 });
 
 test("resolveEffectiveWorkspaceIndicator elevates done workspaces with running agents without overriding higher severities", () => {
