@@ -13,6 +13,7 @@ const loader = registerLocalTs();
 
 const { FactoryRunSchema } = await import("../../shared/factory");
 const { conversationCard, conversationRuns, conversationSummary } = await import("./conversation-model");
+const { checkEvidenceCases } = await import("../../test-support/factory-check-evidence");
 loader.deregister();
 
 const T1 = "2026-12-17T10:00:00Z";
@@ -750,4 +751,14 @@ test("conversationSummary summarizes active and needs-attention counts and retur
     conversationSummary([makeRun("w1", { phase: "build", status: "interrupted" })]),
     "1 个活跃，1 个待处理",
   );
+});
+
+test("acceptance actions use the latest check evidence per repository and command", () => {
+  for (const { checks, valid, label } of checkEvidenceCases()) {
+    const run = makeRun("evidence", {
+      phase: "review", status: "ready", stopAt: "preview", review: makeReview(),
+      checkRuns: checks.map((check, index) => makeCheck(`check-${index}`, check)),
+    });
+    assert.equal(conversationCard(run).actions.includes("accept"), valid, label);
+  }
 });

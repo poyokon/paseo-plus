@@ -1,4 +1,4 @@
-import { isCheckFailed, latestCheckRunsByCommand } from "../../shared/factory-evidence";
+import { isCheckUnsuccessful, latestCheckRunsByCommand } from "../../shared/factory-evidence";
 import {
   FACTORY_PHASE_LABELS,
   FACTORY_RISK_LEVEL_LABELS,
@@ -22,7 +22,7 @@ import {
   type FactorySlot,
 } from "../../shared/factory";
 
-export { isCheckFailed };
+export { isCheckUnsuccessful };
 
 export const HUMAN_PHASE_LABELS: Record<"prepare" | "build" | "review", string> = {
   prepare: "定方向",
@@ -746,8 +746,8 @@ function buildPreviewState(run: Pick<FactoryRun, "preview">): AcceptancePreviewS
 
 export function buildAcceptanceSummary(run: FactoryRun): AcceptanceSummary {
   const latestChecks = latestCheckRunsByCommand(run.checkRuns);
-  const verifiedChecks = latestChecks.filter((check) => !isCheckFailed(check));
-  const failedChecks = latestChecks.filter(isCheckFailed);
+  const verifiedChecks = latestChecks.filter((check) => !isCheckUnsuccessful(check));
+  const failedChecks = latestChecks.filter(isCheckUnsuccessful);
   const previewState = buildPreviewState(run);
   const blockers = dedupeStrings(run.review?.blockers ?? []);
   const advisories = dedupeStrings(run.review?.advisories ?? []);

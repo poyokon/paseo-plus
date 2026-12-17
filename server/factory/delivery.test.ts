@@ -617,6 +617,20 @@ test("complete-report delivers ops-local runs without Git commands or deleting l
   assert.match(reportDelivery.summary, /Archived for team/);
   assert.equal(await pathExists(join(plainDir, "report.md")), true, "local project directory must stay untouched");
 
+  const emptyReport = await deliverRun({
+    run: {
+      ...opsRun,
+      checkRuns: [
+        ...opsRun.checkRuns!,
+        { ...opsRun.checkRuns![0]!, id: "latest", passed: 0, failed: 0, skipped: 1 },
+      ],
+    },
+    mode: "complete-report",
+    exec: failIfGitCalled,
+    now: () => NOW,
+  });
+  assert.match(emptyReport.summary, /自动验证 0\/1 通过.*未执行有效测试/);
+
   for (const gitMode of ["keep-branch", "merge-local", "push-pr"] as const) {
     await assert.rejects(
       () =>

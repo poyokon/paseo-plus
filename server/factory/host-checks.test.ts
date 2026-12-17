@@ -214,6 +214,99 @@ test("parseHostCheckOutput accurately parses node --test, vitest, jest, pytest, 
   assert.equal(tscParsed.summary, "验证通过");
 });
 
+test("explicit empty test results remain distinct from uncounted successful checks", () => {
+  const now = "2026-12-16T15:40:00.000Z";
+  const samples = [
+    ["Tests: 0 total", 0],
+    ["No tests found, exiting with code 0", 0],
+    ["Tests: 2 skipped, 2 total", 2],
+    ["     Tests  2 skipped (2)", 2],
+    ["====== no tests ran in 0.01s ======", 0],
+    ["====== 2 skipped in 0.12s ======", 2],
+    ["3 skipped in 0.02s", 3],
+    ["no tests ran in 0.01s", 0],
+    ["...\r\n3 skipped, 1 warning in 0.02s\r\n", 3],
+    ["no tests ran in 0.01s\r\n", 0],
+    ["====== 2 skipped in 0.12s ======\r\n", 2],
+    ["--- SKIP: TestEnv (0.00s)\nPASS\nok example.org/pkg 0.01s", 1],
+    ["# tests 2\n# pass 0\n# fail 0\n# skipped 2", 2],
+    ["test result: ok. 0 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out", 2],
+  ] as const;
+  for (const [output, skipped] of samples) {
+    const parsed = parseHostCheckOutput(output, 0, 1, now);
+    assert.deepEqual([parsed.passed, parsed.failed, parsed.skipped], [0, 0, skipped], output);
+    assert.match(parsed.summary, /未执行有效测试/);
+  }
+  const tsc = parseHostCheckOutput("Found 0 errors.", 0, 1, now);
+  assert.equal(tsc.passed, undefined);
+  assert.equal(tsc.failed, undefined);
+  assert.equal(tsc.summary, "Found 0 errors.");
+});
+
+test("pytest quiet summaries require a full result line and preserve passing counts", () => {
+  const now = "2026-12-16T15:40:00.000Z";
+  for (const output of ["2 passed, 1 skipped in 0.03s", "2 passed, 1 skipped in 0.03s\r\n"]) {
+    const parsed = parseHostCheckOutput(output, 0, 1, now);
+    assert.deepEqual([parsed.passed, parsed.failed, parsed.skipped], [2, 0, 1]);
+  }
+  for (const output of [
+    "INFO: 3 skipped in 0.02s",
+    "no tests ran in 0.01s (example log)",
+    "✔ no tests ran in 0.01s",
+    "3 skipped in 0.02s\r\nℹ pass 1\r\nℹ fail 0",
+  ]) {
+    const parsed = parseHostCheckOutput(output, 0, 1, now);
+    assert.notEqual(parsed.passed, 0, output);
+    assert.doesNotMatch(parsed.summary, /未执行有效测试/);
+  }
+});
+
+test("failure summaries prioritize test identity and assertion while redacting output", () => {
+  const now = "2026-12-16T15:40:00.000Z";
+  const tail = "  operator: strictEqual\n  diff: simple\n}";
+  const spec = [
+    "ℹ pass 702\nℹ fail 1",
+    "\x1b]0;hidden-title\x07✖ failing tests:",
+    "test at /private/work/server/live-speed/meter.test.ts:42:3",
+    "\x1b[31m✖ live-speed samples\u202e are monotonic\x1b[0m",
+    "  AssertionError: token=private-value Expected equal samples",
+    "  1 !== 2",
+    tail,
+  ].join("\n");
+  const summary = parseHostCheckOutput(spec, 1, 20, now, "/private/work").summary;
+  for (const fragment of ["702 passed, 1 failed", "live-speed samples are monotonic",
+    "server/live-speed/meter.test.ts:42:3", "Expected equal samples", "1 !== 2"]) {
+    assert.ok(summary.includes(fragment), fragment);
+  }
+  assert.doesNotMatch(summary, /[\x1b\x07\u202e]|private-value|hidden-title|\/private\/work|diff: simple/);
+  const tap = "not ok 1 - assertion case\n  error: |-\n    Expected equal samples\n\n    1 !== 2\n# pass 0\n# fail 1";
+  assert.match(parseHostCheckOutput(tap, 1, 20, now).summary, /assertion case.*Expected equal samples.*1 !== 2/);
+  const long = spec.replace("are monotonic", "x".repeat(500)).replace("Expected equal samples", "y".repeat(500));
+  const bounded = parseHostCheckOutput(long, 1, 20, now, "/private/work").summary;
+  assert.ok(bounded.length <= 400);
+  assert.ok(bounded.includes("meter.test.ts:42:3"));
+  assert.ok(bounded.includes("AssertionError"));
+});
+
+test("runHostCheck distinguishes four real Node test outcomes without a report server", async (t) => {
+  const cwd = await mkdtemp(join(tmpdir(), "paseo-factory-node-evidence-"));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  const empty = await runHostCheck({ runId: "node-evidence", cwd, command: "node --test" });
+  assert.deepEqual([empty.exitCode, empty.passed, empty.failed, empty.skipped], [0, 0, 0, 0]);
+  for (const [body, expected] of [
+    ["test.skip('skipped', () => {})", [0, 0, 0, 1]],
+    ["test('passing', () => {})", [0, 1, 0, 0]],
+    ["test('inventory mismatch', () => assert.equal(1, 2))", [1, 0, 1, 0]],
+  ] as const) {
+    await writeFile(join(cwd, "sample.test.cjs"),
+      `const test = require("node:test"); const assert = require("node:assert/strict"); ${body}`);
+    const result = await runHostCheck({ runId: "node-evidence", cwd, command: "node --test" });
+    assert.deepEqual([result.exitCode, result.passed, result.failed, result.skipped], expected);
+    if (expected[2]) assert.match(result.summary, /inventory mismatch.*(?:AssertionError|Expected values)/);
+    if (expected[1] === 0 && expected[2] === 0) assert.match(result.summary, /未执行有效测试/);
+  }
+});
+
 test("runHostCheck executes real commands, serves full logs, enforces timeout/abort, and blocks dangerous commands", async () => {
   const root = await mkdtemp(join(tmpdir(), "paseo-factory-checks-"));
   const repo = join(root, "repo");

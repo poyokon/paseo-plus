@@ -1,4 +1,4 @@
-import { isCheckFailed, latestCheckRunsByCommand } from "../../shared/factory-evidence";
+import { isCheckUnsuccessful, latestCheckRunsByCommand } from "../../shared/factory-evidence";
 import { canAutoMerge, canOpenPr } from "./conversation-policy";
 import type { FactoryEvent, FactoryRun } from "../../shared/factory";
 import type { ConversationNotificationEvent } from "./conversation-notifications";
@@ -97,7 +97,7 @@ function isUserPaused(run: FactoryRun): boolean {
 function classifyReviewReady(run: FactoryRun): ConversationNotificationEvent | null {
   const checks = latestCheckRunsByCommand(run.checkRuns ?? []);
   const review = run.review;
-  if (review?.verdict === "rework" || review?.blockers?.some((item) => item.trim()) || checks.some(isCheckFailed)) {
+  if (review?.verdict === "rework" || review?.blockers?.some((item) => item.trim()) || checks.some(isCheckUnsuccessful)) {
     return "blocked";
   }
 

@@ -6019,6 +6019,7 @@ test("conversation acceptance enforces review/ready, approved review, zero unver
   const store = new FactoryStore(join(dir, "runs.json"));
   let checkExitCode = 0;
   let checkFailedCount = 0;
+  let checkPassedCount = 4;
   let runChecksInBuilder = true;
   let reviewUnverified: string[] = [];
   let prOpenCalls = 0;
@@ -6029,11 +6030,11 @@ test("conversation acceptance enforces review/ready, approved review, zero unver
       command: opts.command,
       kind: "test",
       exitCode: checkExitCode,
-      passed: 4,
+      passed: checkPassedCount,
       failed: checkFailedCount,
       skipped: 0,
       durationMs: 40,
-      summary: checkFailedCount > 0 ? `${checkFailedCount} failed` : "4 passed",
+      summary: checkFailedCount > 0 ? `${checkFailedCount} failed` : `${checkPassedCount} passed`,
       logUrl: null,
       at: "2026-12-17T11:00:00.000Z",
       source: "local-host",
@@ -6136,6 +6137,24 @@ test("conversation acceptance enforces review/ready, approved review, zero unver
       ),
     /未通过的验证检查/,
   );
+
+  checkPassedCount = 0;
+  checkFailedCount = 0;
+  const { run: emptyReady } = await runner.runChecks(
+    { runId: failedCountRun.id, command: "npm test", withPreview: false },
+    paseo,
+  );
+  const checkEvent = emptyReady.events.findLast((event) => event.kind === "check_run");
+  assert.match(checkEvent?.detail ?? "", /未执行有效测试/);
+  assert.doesNotMatch(checkEvent?.detail ?? "", /通过/);
+  await assert.rejects(
+    () => runner.acceptRun(
+      { runId: emptyReady.id, expectedRevision: emptyReady.revision, mode: "complete-report" },
+      paseo,
+    ),
+    /未执行有效测试/,
+  );
+  checkPassedCount = 4;
 
   // 2. Non-empty review.unverified must block conversation acceptance AND auto PR
   checkExitCode = 0;

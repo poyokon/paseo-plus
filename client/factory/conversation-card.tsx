@@ -28,7 +28,7 @@ import {
   detectRunStall,
   formatCompactTime,
   formatDurationMs,
-  isCheckFailed,
+  isCheckUnsuccessful,
   isTerminalRun,
   latestProgressLabel,
   runProjectDisplayLabel,
@@ -979,7 +979,7 @@ function ConversationCardContent({
                   最近验证命令
                 </Text>
                 {latestChecks.map((check) => {
-                  const failed = isCheckFailed(check);
+                  const failed = isCheckUnsuccessful(check);
                   const logUrl = safeUrl(check.logUrl);
                   const prefix = check.repoName?.trim() ? `[${check.repoName.trim()}] ` : "";
                   const failedCountLabel =

@@ -55,6 +55,7 @@ import {
   type FactoryWatchInput,
   type UpstreamRepoPreviewContext,
 } from "../../shared/factory";
+import { EMPTY_TEST_EVIDENCE, getCheckIssue, latestCheckRunsByCommand } from "../../shared/factory-evidence";
 import { conversationEvent } from "./conversation-events";
 import { ConversationLaunches, conversationLaunchKey } from "./conversation-launch";
 import {
@@ -1955,6 +1956,11 @@ export class FactoryRunner {
           }
         }
       } else {
+        if (current.executionKind === "git-code" && latestCheckRunsByCommand(current.checkRuns).some(
+          (check) => getCheckIssue(check) === EMPTY_TEST_EVIDENCE,
+        )) {
+          throw new Error(`${EMPTY_TEST_EVIDENCE}，请重新运行检查后交付`);
+        }
         const blockerCount = current.review?.blockers.length ?? 0;
         if (
           blockerCount > 0 &&
