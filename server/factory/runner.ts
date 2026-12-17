@@ -10,6 +10,7 @@ import {
   FACTORY_SLOT_LABEL,
   FACTORY_SLOT_LABELS,
   FactoryDeliverySchema,
+  FactoryPlanSchema,
   FactoryRunSchema,
   FactorySnapshotSchema,
   findRunRepo,
@@ -141,6 +142,7 @@ import {
   detectVerificationCommands,
   prepareInvestigationWorkspace,
   prepareProjectWorktree,
+  probeFactoryTarget,
   verifyFactoryWorkspace,
 } from "./workspace-prep";
 
@@ -196,6 +198,7 @@ export type FactoryRunnerOptions = {
   hostChecks?: HostChecksManager;
   verifyWorkspace?: typeof verifyFactoryWorkspace;
   prepareInvestigation?: typeof prepareInvestigationWorkspace;
+  probeTarget?: typeof probeFactoryTarget;
   prepareWorktree?: typeof prepareProjectWorktree;
   deliver?: typeof deliverRun;
   discard?: typeof discardDelivery;
@@ -500,6 +503,7 @@ export class FactoryRunner {
   private readonly store: FactoryStore;
   private readonly hostChecks: HostChecksManager;
   private readonly verifyWorkspace: typeof verifyFactoryWorkspace;
+  private readonly probeTarget: typeof probeFactoryTarget;
   private readonly prepareInvestigationImpl: typeof prepareInvestigationWorkspace;
   private readonly prepareWorktreeImpl: typeof prepareProjectWorktree;
   private readonly deliverImpl: typeof deliverRun;
@@ -519,6 +523,7 @@ export class FactoryRunner {
   private readonly turnTimeoutMs: number;
 
   private readonly runs = new Map<string, FactoryRun>();
+  private saveQueue: Promise<void> = Promise.resolve();
   private readonly runQueues = new Map<string, Promise<unknown>>();
   private readonly checkQueues = new Map<string, Promise<unknown>>();
   private readonly worktreeMeta = new Map<string, WorktreeMeta>();
@@ -552,6 +557,7 @@ export class FactoryRunner {
     this.store = options.store ?? new FactoryStore();
     this.hostChecks = options.hostChecks ?? new HostChecksManager({ now: options.now });
     this.verifyWorkspace = options.verifyWorkspace ?? verifyFactoryWorkspace;
+    this.probeTarget = options.probeTarget ?? probeFactoryTarget;
     this.prepareInvestigationImpl = options.prepareInvestigation ?? prepareInvestigationWorkspace;
     this.prepareWorktreeImpl = options.prepareWorktree ?? prepareProjectWorktree;
     this.deliverImpl = options.deliver ?? deliverRun;
@@ -752,7 +758,7 @@ export class FactoryRunner {
       }
     }
     if (recovered && !this.store.storageWarning) {
-      await this.store.save(this.runs.values());
+      await this.saveRuns();
     }
     this.loaded = true;
     for (const transition of recoveredTransitions) {
@@ -1316,13 +1322,28 @@ export class FactoryRunner {
     return run;
   }
 
-  private async commitRun(next: FactoryRun): Promise<FactoryRun> {
-    const previous = this.runs.get(next.id);
-    this.runs.set(next.id, next);
-    await this.store.save(this.runs.values());
+  private saveRuns(newRun?: FactoryRun): Promise<void> {
+    const saved = this.saveQueue.then(async () => {
+      const snapshot = [...this.runs.values()];
+      if (newRun) snapshot.push(newRun);
+      await this.store.save(snapshot);
+      if (newRun) this.runs.set(newRun.id, newRun);
+    });
+    this.saveQueue = saved.catch(() => {});
+    return saved;
+  }
+
+  private async publishRunChange(previous: FactoryRun | undefined, next: FactoryRun): Promise<FactoryRun> {
     void this.broadcast();
     await this.enqueueConversationNotificationIfNeeded(previous, next);
     return structuredClone(next);
+  }
+
+  private async commitRun(next: FactoryRun): Promise<FactoryRun> {
+    const previous = this.runs.get(next.id);
+    this.runs.set(next.id, next);
+    await this.saveRuns();
+    return this.publishRunChange(previous, next);
   }
 
   private async notify(input: PluginNotificationSendInput): Promise<void> {
@@ -1551,35 +1572,93 @@ export class FactoryRunner {
       });
     }
 
+    if (!input.requirement.trim()) throw new Error("请提供文字需求");
+    const approvedPlan = input.approvedPlan ? FactoryPlanSchema.parse(input.approvedPlan) : null;
+    const probes = approvedPlan && input.executionKindHint !== "ops-local"
+      ? await Promise.all(specs.map((spec) => this.probeTarget({ ...spec, paseo })))
+      : [];
     const usedAliases: string[] = [];
-    const preparedRepos: FactoryRepoTarget[] = [];
-    const repoMetaMap = new Map<string, RepoWorktreeMeta>();
-    let primaryPrepared: Awaited<ReturnType<typeof prepareInvestigationWorkspace>> | null = null;
-
-    for (const [idx, spec] of specs.entries()) {
-      const prepared = await this.prepareInvestigationImpl({
-        projectId: spec.projectId,
-        workspaceId: spec.workspaceId,
-        workspaceLabel: settings.workspaceLabel,
-        runId,
-        originWorkspaceId,
-        title: rawTitle,
-        paseo,
-      });
-      if (!primaryPrepared) {
-        primaryPrepared = prepared;
-      }
-      const alias = normalizeRepoAlias(spec.alias ?? prepared.projectName, usedAliases);
+    const aliases = probes.map((probe, idx) => {
+      const alias = normalizeRepoAlias(specs[idx]?.alias ?? probe.projectName, usedAliases);
       usedAliases.push(alias);
+      return alias;
+    });
+    const worktreeTitle = rawTitle.slice(0, 120);
+    const naming = specs.length > 1 ? buildFactoryBranchName(worktreeTitle, runId) : null;
+    const preparedWorktrees = new Map<number, Awaited<ReturnType<typeof prepareProjectWorktree>>>();
+    const investigations = new Map<number, Awaited<ReturnType<typeof prepareInvestigationWorkspace>>>();
+
+    const rollbackPreparation = async () => {
+      for (const prepared of investigations.values()) {
+        await prepared.rollback?.().catch(() => {});
+      }
+      for (const prepared of preparedWorktrees.values()) {
+        await this.discardImpl({
+          workspaceId: prepared.workspaceId,
+          cwd: prepared.cwd,
+          projectCwd: prepared.projectCwd,
+          branch: prepared.branch,
+          ownershipToken: prepared.ownershipToken,
+          paseo,
+          exec: this.exec,
+        }).catch(() => {});
+      }
+    };
+
+    try {
+      for (const [idx, probe] of probes.entries()) {
+        if (!probe.isGitRepo) continue;
+        const prepared = await this.prepareWorktreeImpl({
+          projectId: probe.projectId,
+          expectedProjectCwd: probe.projectCwd,
+          title: naming ? `${worktreeTitle} [${aliases[idx]}]` : worktreeTitle,
+          baseBranch: specs[idx]?.baseBranch,
+          branchNameOverride: naming?.branchName,
+          worktreeSlugOverride: naming ? `${naming.worktreeSlug}-${aliases[idx]}`.slice(0, 48) : undefined,
+          paseo,
+          runId,
+          originWorkspaceId,
+          workspaceLabel: settings.workspaceLabel,
+        });
+        preparedWorktrees.set(idx, prepared);
+      }
+
+      for (const [idx, spec] of specs.entries()) {
+        if (preparedWorktrees.has(idx)) continue;
+        const prepared = await this.prepareInvestigationImpl({
+          projectId: spec.projectId,
+          expectedTarget: probes[idx],
+          workspaceId: spec.workspaceId,
+          workspaceLabel: settings.workspaceLabel,
+          runId,
+          originWorkspaceId,
+          title: rawTitle,
+          paseo,
+        });
+        investigations.set(idx, prepared);
+      }
+    } catch (error) {
+      await rollbackPreparation();
+      throw error;
+    }
+
+    const repoMetaMap = new Map<string, RepoWorktreeMeta>();
+    const preparedRepos = specs.map((spec, idx): FactoryRepoTarget => {
+      const worktree = preparedWorktrees.get(idx);
+      const investigation = investigations.get(idx);
+      const prepared = worktree ?? investigation!;
+      const isGitRepo = Boolean(worktree) || investigation?.isGitRepo === true;
+      const alias = aliases[idx] ?? normalizeRepoAlias(spec.alias ?? prepared.projectName, usedAliases);
+      if (!aliases[idx]) usedAliases.push(alias);
       repoMetaMap.set(prepared.projectId, {
         projectId: prepared.projectId,
         projectCwd: prepared.projectCwd,
-        isGitRepo: prepared.isGitRepo,
+        isGitRepo,
         baseBranch: spec.baseBranch ?? input.baseBranch,
-        ownershipToken: null,
+        ownershipToken: worktree?.ownershipToken ?? null,
         detectedCommands: prepared.verificationCommands,
       });
-      preparedRepos.push({
+      return {
         projectId: prepared.projectId,
         projectName: prepared.projectName,
         alias,
@@ -1588,8 +1667,8 @@ export class FactoryRunner {
         workspaceId: prepared.workspaceId,
         workspaceName: prepared.workspaceName,
         cwd: prepared.cwd,
-        isGitRepo: prepared.isGitRepo,
-        worktreeIsolated: false,
+        isGitRepo,
+        worktreeIsolated: Boolean(worktree),
         branch: prepared.branch,
         baseSha: prepared.baseSha,
         baseBranch: spec.baseBranch ?? input.baseBranch ?? null,
@@ -1605,24 +1684,15 @@ export class FactoryRunner {
         worktreeCleaned: false,
         workspaceArchived: false,
         previewReleased: false,
-      });
-    }
-
-    const primary = primaryPrepared!;
-    const anyGitRepo = preparedRepos.some((repo) => repo.isGitRepo);
-    this.worktreeMeta.set(runId, {
-      projectCwd: primary.projectCwd,
-      isGitRepo: anyGitRepo,
-      baseBranch: specs[0]?.baseBranch ?? input.baseBranch,
-      ownershipToken: null,
-      detectedCommands: primary.verificationCommands,
-      repos: repoMetaMap,
+      };
     });
 
-    const executionKind = !anyGitRepo
-      ? "ops-local"
-      : (input.executionKindHint ?? "git-code");
-
+    const primary = preparedRepos[0]!;
+    const anyGitRepo = preparedRepos.some((repo) => repo.isGitRepo);
+    const executionKind = anyGitRepo ? input.executionKindHint ?? "git-code" : "ops-local";
+    const executionRepo = primary.worktreeIsolated ? primary
+      : preparedRepos.find((repo) => repo.worktreeIsolated) ?? primary;
+    const executionMeta = repoMetaMap.get(executionRepo.projectId)!;
     const effectivePreviewEnvId =
       input.previewEnvId !== undefined ? input.previewEnvId : group?.previewEnvId ?? undefined;
     const effectiveStagingEnvId =
@@ -1646,11 +1716,11 @@ export class FactoryRunner {
         branch: primary.branch,
         baseSha: primary.baseSha,
         executionKind,
-        worktreeIsolated: false,
+        worktreeIsolated: primary.worktreeIsolated,
         autopilot: input.autopilot ?? false,
         autoMergePr: input.autoMergePr ?? settings.autoMergePr,
         stopAt,
-        approvedPlan: input.approvedPlan ?? null,
+        approvedPlan,
         previewEnvId: previewEnv?.id ?? null,
         previewEnvName: previewEnv?.name ?? null,
         stagingEnvId: stagingEnv?.id ?? null,
@@ -1664,14 +1734,31 @@ export class FactoryRunner {
       },
       this.now(),
     );
+    const worktrees = [...preparedWorktrees.values()];
+    const attached = worktrees.length === 0 ? created
+      : preparedRepos.length === 1
+        ? attachWorktree(created, worktrees[0]!, this.now())
+        : attachRepoWorktrees(created, worktrees, this.now());
     const createdWithLaunchKey = launchKey
       ? FactoryRunSchema.parse({
-          ...created,
+          ...attached,
           conversationLaunchKey: launchKey,
         })
-      : created;
+      : attached;
 
-    const saved = await this.commitRun(createdWithLaunchKey);
+    this.worktreeMeta.set(runId, {
+      ...executionMeta,
+      isGitRepo: anyGitRepo,
+      repos: repoMetaMap,
+    });
+    try {
+      await this.saveRuns(createdWithLaunchKey);
+    } catch (error) {
+      this.worktreeMeta.delete(runId);
+      await rollbackPreparation();
+      throw error;
+    }
+    const saved = await this.publishRunChange(undefined, createdWithLaunchKey);
     this.scheduleDrive(createdWithLaunchKey.id, paseo);
     return saved;
   }
@@ -2438,7 +2525,7 @@ export class FactoryRunner {
       deletedIds.push(runId);
     }
     if (deletedIds.length > 0) {
-      await this.store.save(this.runs.values());
+      await this.saveRuns();
       void this.broadcast();
     }
     return { deletedIds, skippedIds };
@@ -2485,7 +2572,7 @@ export class FactoryRunner {
     }
 
     if (archivedIds.length > 0) {
-      await this.store.save(this.runs.values());
+      await this.saveRuns();
       void this.broadcast();
     }
     return { runs: updatedRuns, archivedIds, skippedIds };
@@ -3335,6 +3422,7 @@ export class FactoryRunner {
         baseBranch: meta?.baseBranch,
         paseo,
         runId: run.id,
+        originWorkspaceId: run.originWorkspaceId,
         workspaceLabel: settings.workspaceLabel,
       });
       if (!isCurrent()) return null;
@@ -3391,6 +3479,7 @@ export class FactoryRunner {
           worktreeSlugOverride: `${sharedNaming.worktreeSlug}-${repo.alias}`.slice(0, 48),
           paseo,
           runId: run.id,
+          originWorkspaceId: run.originWorkspaceId,
           workspaceLabel: settings.workspaceLabel,
         });
         createdWorktrees.push({ repo, prepared });

@@ -84,16 +84,19 @@ export interface PrepareProjectWorktreeInput {
   projectId: string;
   title: string;
   baseBranch?: string | null;
+  expectedProjectCwd?: string;
   branchNameOverride?: string;
   worktreeSlugOverride?: string;
   paseo: WorkspacePrepPaseoApi;
   runId?: string;
   skipWarmup?: boolean;
+  originWorkspaceId?: string | null;
   workspaceLabel?: string | null;
 }
 
 export interface PrepareInvestigationWorkspaceInput {
   workspaceLabel?: string | null;
+  expectedTarget?: ProbedFactoryTarget;
   runId: string;
   originWorkspaceId?: string | null;
   projectId?: string | null;
@@ -102,19 +105,23 @@ export interface PrepareInvestigationWorkspaceInput {
   paseo: WorkspacePrepPaseoApi;
 }
 
-export interface PreparedInvestigationWorkspace {
-  workspaceLabel?: string | null;
+export interface ProbedFactoryTarget {
   projectId: string;
   projectName: string;
   projectCwd: string;
-  workspaceId: string;
-  workspaceName: string;
   cwd: string;
   isGitRepo: boolean;
   branch: string | null;
   baseSha: string | null;
-  worktreeIsolated: false;
   verificationCommands: string[];
+}
+
+export interface PreparedInvestigationWorkspace extends ProbedFactoryTarget {
+  workspaceLabel?: string | null;
+  workspaceId: string;
+  workspaceName: string;
+  worktreeIsolated: false;
+  rollback?: () => Promise<{ compensated: boolean; note: string }>;
 }
 
 export interface DependencyWarmupResult {
@@ -872,20 +879,15 @@ async function compensateInvestigation(
   }
 }
 
-export async function prepareInvestigationWorkspace(
-  input: PrepareInvestigationWorkspaceInput,
-): Promise<PreparedInvestigationWorkspace> {
-  const title = input.title.trim();
-  if (!title) {
-    throw new WorkspacePrepError("INVALID_INPUT", "任务标题不能为空");
-  }
+type FactoryTargetInput = Pick<PrepareInvestigationWorkspaceInput, "paseo" | "projectId" | "workspaceId">;
+
+async function resolveFactoryTarget(input: FactoryTargetInput) {
   const workspaceId = input.workspaceId?.trim() ?? "";
   const projectId = input.projectId?.trim() ?? "";
   if (!workspaceId && !projectId) {
     throw new WorkspacePrepError("INVALID_INPUT", "必须指定项目（projectId）或工作区（workspaceId）");
   }
 
-  if (!input.runId?.trim()) throw new WorkspacePrepError("INVALID_INPUT", "缺少工厂任务 ID");
   const { paseo } = input;
   const source = workspaceId
     ? await paseo.workspaces.ref(workspaceId).refresh()
@@ -899,9 +901,41 @@ export async function prepareInvestigationWorkspace(
   const cwd = "workspaceDirectory" in source
     ? await resolveExistingDirectory(source.workspaceDirectory || "", "工作区目录")
     : projectCwd;
+  return { source, projectName, projectCwd, cwd };
+}
+
+async function probeFactoryDirectory(cwd: string) {
+  const [gitProbe, verificationCommands] = await Promise.all([
+    probeGitDirectory(cwd),
+    detectVerificationCommands(cwd),
+  ]);
+  return { ...gitProbe, verificationCommands };
+}
+
+export async function probeFactoryTarget(input: FactoryTargetInput): Promise<ProbedFactoryTarget> {
+  const { source, projectName, projectCwd, cwd } = await resolveFactoryTarget(input);
+  return { projectId: source.projectId, projectName, projectCwd, cwd, ...await probeFactoryDirectory(cwd) };
+}
+
+export async function prepareInvestigationWorkspace(
+  input: PrepareInvestigationWorkspaceInput,
+): Promise<PreparedInvestigationWorkspace> {
+  const title = input.title.trim();
+  if (!title) {
+    throw new WorkspacePrepError("INVALID_INPUT", "任务标题不能为空");
+  }
+  if (!input.runId?.trim()) throw new WorkspacePrepError("INVALID_INPUT", "缺少工厂任务 ID");
+  const { paseo } = input;
+  const { source, projectName, projectCwd, cwd } = await resolveFactoryTarget(input);
+  const directory = await probeFactoryDirectory(cwd);
+  const expected = input.expectedTarget;
+  if (expected && (source.projectId !== expected.projectId || projectCwd !== expected.projectCwd ||
+      cwd !== expected.cwd || directory.isGitRepo !== expected.isGitRepo)) {
+    throw new WorkspacePrepError("INVALID_DIRECTORY", "项目目录或 Git 状态在准备期间发生变化，请重新启动任务");
+  }
   const id = newFactoryWorkspaceId();
   const existingIds = await existingWorkspaceIdsFor(paseo);
-  if (id === workspaceId || id === input.originWorkspaceId || existingIds?.has(id)) {
+  if (id === input.workspaceId?.trim() || id === input.originWorkspaceId || existingIds?.has(id)) {
     throw new WorkspacePrepError("WORKTREE_VALIDATION_FAILED", "工作区 ID 冲突，已阻断创建");
   }
   const owner = randomUUID();
@@ -921,23 +955,21 @@ export async function prepareInvestigationWorkspace(
     throw new WorkspacePrepError("WORKTREE_VALIDATION_FAILED", "未创建独立工厂工作区，拒绝复用，已保留返回的工作区");
   }
   const target = { workspaceId: id, projectId: source.projectId, cwd, worktreeIsolated: false, branch: null };
+  const rollback = existingIds && source.projectKind !== "git" && cwd === projectCwd
+    ? () => compensateInvestigation(paseo, handle, target, input.runId, owner)
+    : undefined;
   try {
     await verifyFactoryWorkspace(paseo, target, input.runId, owner);
   } catch (error) {
     const compensation = error instanceof WorkspacePrepError && error.code === "WORKSPACE_NOT_FOUND" &&
-      existingIds && source.projectKind !== "git" && cwd === projectCwd
-      ? await compensateInvestigation(paseo, handle, target, input.runId, owner)
+      rollback
+      ? await rollback()
       : { compensated: false, note: "无法确认安全归档，已保留调查工作区" };
     const detail = error instanceof Error ? error.message : String(error);
     throw new WorkspacePrepError("WORKTREE_VALIDATION_FAILED", `${detail}（${id}，${compensation.note}）`, {
       compensated: compensation.compensated, cause: error,
     });
   }
-
-  const [gitProbe, verificationCommands] = await Promise.all([
-    probeGitDirectory(cwd),
-    detectVerificationCommands(cwd),
-  ]);
 
   return {
     projectId: source.projectId,
@@ -947,11 +979,9 @@ export async function prepareInvestigationWorkspace(
     workspaceName: workspaceTitle,
     workspaceLabel: await applyWorkspaceLabelBestEffort(handle, input.workspaceLabel),
     cwd,
-    isGitRepo: gitProbe.isGitRepo,
-    branch: gitProbe.branch,
-    baseSha: gitProbe.baseSha,
+    ...directory,
     worktreeIsolated: false,
-    verificationCommands,
+    rollback,
   };
 }
 
@@ -999,6 +1029,9 @@ export async function prepareProjectWorktree(input: PrepareProjectWorktreeInput)
   }
 
   const projectRepo = await inspectGitRepositoryRoot(project.projectRootPath);
+  if (input.expectedProjectCwd && projectRepo.root !== input.expectedProjectCwd) {
+    throw new WorkspacePrepError("INVALID_GIT_REPO", "创建工作树前项目目录发生变化");
+  }
   const normalizedBaseBranch = input.baseBranch ? await validateBaseBranch(projectRepo.root, input.baseBranch) : "";
 
   const workspaceTitle = formatFactoryWorkspaceTitle(title);
@@ -1009,7 +1042,7 @@ export async function prepareProjectWorktree(input: PrepareProjectWorktreeInput)
 
   const existingWorkspaceIds = await existingWorkspaceIdsFor(input.paseo);
   const requestedId = newFactoryWorkspaceId();
-  if (existingWorkspaceIds?.has(requestedId)) {
+  if (requestedId === input.originWorkspaceId || existingWorkspaceIds?.has(requestedId)) {
     throw new WorkspacePrepError("WORKTREE_VALIDATION_FAILED", "工作区 ID 冲突，已阻断创建");
   }
   const createdHandle = await input.paseo.workspaces.create({
