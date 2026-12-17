@@ -37,11 +37,26 @@ function normalizeInlineText(value: string): string {
     .trim();
 }
 
-function readOriginAgentId(run: FactoryRun): string | null {
+export function readOriginAgentId(run: FactoryRun): string | null {
   const value = run.originAgentId;
   if (typeof value !== "string") return null;
   const trimmed = value.trim();
   return trimmed.length > 0 ? trimmed : null;
+}
+
+export function indexConversationRuns(runs: readonly FactoryRun[]): Map<string, FactoryRun[]> {
+  const byAgent = new Map<string, FactoryRun[]>();
+  for (const run of runs) {
+    const agentId = readOriginAgentId(run);
+    if (!agentId) continue;
+    const group = byAgent.get(agentId);
+    if (group) {
+      group.push(run);
+    } else {
+      byAgent.set(agentId, [run]);
+    }
+  }
+  return byAgent;
 }
 
 function conversationSortRank(run: Pick<FactoryRun, "phase" | "status">): number {

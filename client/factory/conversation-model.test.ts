@@ -12,7 +12,7 @@ import type {
 const loader = registerLocalTs();
 
 const { FactoryRunSchema } = await import("../../shared/factory");
-const { conversationCard, conversationRuns, conversationSummary } = await import("./conversation-model");
+const { conversationCard, conversationRuns, conversationSummary, indexConversationRuns } = await import("./conversation-model");
 const { checkEvidenceCases } = await import("../../test-support/factory-check-evidence");
 loader.deregister();
 
@@ -211,6 +211,40 @@ test("conversationRuns isolates strictly by optional originAgentId without leaki
   assert.deepEqual(conversationRuns(runs, ""), []);
   assert.deepEqual(conversationRuns(runs, "   "), []);
   assert.deepEqual(conversationRuns([], "supervisor-1"), []);
+});
+
+test("indexed source groups preserve conversation ordering and summaries across generated snapshots", () => {
+  const origins = [undefined, null, "", " \t ", "agent-a", " agent-a ", "agent-aa", "agent-b"];
+  const states = [
+    { phase: "prepare", status: "needs_input" },
+    { phase: "build", status: "running" },
+    { phase: "review", status: "ready" },
+    { phase: "build", status: "failed" },
+    { phase: "done", status: "done" },
+    { phase: "canceled", status: "canceled" },
+  ] as const;
+  let seed = 91;
+  function pick<T>(items: readonly T[]): T {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    return items[(seed >>> 16) % items.length];
+  }
+
+  for (let size = 0; size <= 60; size += 1) {
+    const runs = Array.from({ length: size }, (_, i) => makeRun(`generated-${i}`, {
+      ...pick(states),
+      updatedAt: pick([T1, T2, T3, T4]),
+      originAgentId: pick(origins),
+    }));
+    const indexed = indexConversationRuns(runs);
+    assert.ok([...indexed.keys()].every((id) => ["agent-a", "agent-aa", "agent-b"].includes(id)));
+    for (const target of ["agent-a", " agent-aa ", "agent-b", "agent-missing", " "]) {
+      const group = indexed.get(target.trim()) ?? [];
+      const expected = conversationRuns(runs, target);
+      assert.equal(group.length, expected.length);
+      assert.deepEqual(conversationRuns(group, target), expected);
+      assert.equal(conversationSummary(group), conversationSummary(expected));
+    }
+  }
 });
 
 test("conversationRuns orders active needs-attention first, then active running, then terminal by newest timestamp", () => {
