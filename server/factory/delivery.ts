@@ -101,7 +101,7 @@ function errorDetail(error: unknown): string {
   return String(error);
 }
 
-function parseRemotePlatform(remoteUrl: string): ParsedRemote | null {
+export function parseRemotePlatform(remoteUrl: string): ParsedRemote | null {
   const trimmed = remoteUrl.trim();
   if (!trimmed) return null;
   let host = "";
@@ -184,7 +184,7 @@ export type MergePrAndCleanupInput = {
   now?: () => string;
 };
 
-const PROTECTED_BRANCH_NAMES = new Set(["main", "master", "develop", "dev", "release", "production"]);
+export const PROTECTED_BRANCH_NAMES = new Set(["main", "master", "develop", "dev", "release", "production"]);
 
 function buildDefaultPrBody(run: DeliverRunInput["run"], note?: string | null): string {
   const lines: string[] = [];

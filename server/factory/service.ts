@@ -18,6 +18,7 @@ import {
   factoryStartRunRpc,
   factoryWatchSubscription,
 } from "../../shared/factory";
+import { registerWorktrees } from "../worktrees/service";
 import { FactoryRunner } from "./runner";
 import { createFactoryOpenHook } from "./tools";
 
@@ -33,6 +34,8 @@ export function registerFactory(server: PluginServerContext) {
       return state.values;
     },
   });
+
+  registerWorktrees(server, () => runner.readRunsForWorktreeManager());
 
   const removeSettings = settings.subscribe((state) => {
     if (state.status === "ready") {
