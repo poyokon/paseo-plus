@@ -2116,7 +2116,7 @@ export class FactoryRunner {
     try {
       const created = await paseo.workspaces.ref(run.workspaceId).agents.create({
         agentId,
-        background: true,
+        background: false,
         config: buildSlotAgentConfig(profile, slot),
         title: `工厂｜${FACTORY_SLOT_LABELS[slot]}·${run.title}`.slice(0, 60),
         labels: {
