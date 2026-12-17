@@ -38,6 +38,7 @@ const {
   compareRunningWorkspaces,
   compareUnreadWorkspaces,
   compareWorkspacesByActivity,
+  formatWorkspaceDiffStat,
   formatWorkspaceRowLabels,
   isAgentRunningForSidebar,
   isAgentUnread,
@@ -745,6 +746,20 @@ test("device settings schema defaults and collapse helpers work cleanly", () => 
     }),
     false,
   );
+
+  assert.equal(
+    areSidebarSettingsEqual(DEFAULT_SIDEBAR_VIEW_SETTINGS, {
+      ...DEFAULT_SIDEBAR_VIEW_SETTINGS,
+      showDiffStat: false,
+    }),
+    false,
+  );
+
+  const legacyParsed = sidebarViewSettingsSchema.parse({
+    groupingMode: "path",
+    hideEmptyProjects: false,
+  });
+  assert.equal(legacyParsed.showDiffStat, true);
 });
 
 test("buildSidebarProjection builds recursive multi-level folder trees, bubbles status/counts, and classifies idle status per top-level category", () => {
@@ -881,4 +896,44 @@ test("formatWorkspaceRowLabels normalizes, deduplicates case-insensitively, and 
       overflowCount: 0,
     },
   );
+});
+
+test("formatWorkspaceDiffStat normalizes native diffStat values and hides zero or invalid entries", () => {
+  assert.equal(formatWorkspaceDiffStat(undefined), null);
+  assert.equal(formatWorkspaceDiffStat(null), null);
+  assert.equal(formatWorkspaceDiffStat({ additions: 0, deletions: 0 }), null);
+  assert.equal(formatWorkspaceDiffStat({ additions: -3, deletions: 0 }), null);
+  assert.equal(formatWorkspaceDiffStat({ additions: Number.NaN, deletions: Number.POSITIVE_INFINITY }), null);
+
+  assert.deepEqual(formatWorkspaceDiffStat({ additions: 12, deletions: 0 }), {
+    additions: 12,
+    deletions: 0,
+    additionsLabel: "+12",
+    deletionsLabel: null,
+    accessibilityLabel: "Git 变更：新增 12 行",
+  });
+
+  assert.deepEqual(formatWorkspaceDiffStat({ additions: 0, deletions: 5 }), {
+    additions: 0,
+    deletions: 5,
+    additionsLabel: null,
+    deletionsLabel: "-5",
+    accessibilityLabel: "Git 变更：删除 5 行",
+  });
+
+  assert.deepEqual(formatWorkspaceDiffStat({ additions: 42, deletions: 7 }), {
+    additions: 42,
+    deletions: 7,
+    additionsLabel: "+42",
+    deletionsLabel: "-7",
+    accessibilityLabel: "Git 变更：新增 42 行，删除 7 行",
+  });
+
+  assert.deepEqual(formatWorkspaceDiffStat({ additions: -4, deletions: 9.8 }), {
+    additions: 0,
+    deletions: 9,
+    additionsLabel: null,
+    deletionsLabel: "-9",
+    accessibilityLabel: "Git 变更：删除 9 行",
+  });
 });

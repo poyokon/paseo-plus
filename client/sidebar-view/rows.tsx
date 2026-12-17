@@ -12,10 +12,12 @@ import { Pressable, Text, View } from "react-native";
 import type { SidebarGroupingMode } from "../../shared/sidebar-view";
 import { font, isDarkSurface, radius, space } from "../ui/tokens";
 import {
+  formatWorkspaceDiffStat,
   formatWorkspaceRowLabels,
   parseProjectGroup,
   resolveEffectiveWorkspaceIndicator,
   resolveEffectiveWorkspaceIndicatorLabel,
+  type WorkspaceDiffStatDisplay,
 } from "./model";
 
 export const SIDEBAR_MAX_INDENT_DEPTH = 4;
@@ -84,6 +86,56 @@ export function IndicatorDot({
         flexShrink: 0,
       }}
     />
+  );
+}
+
+function DiffStatBadge({
+  diffStat,
+  colors,
+}: {
+  diffStat: WorkspaceDiffStatDisplay;
+  colors: PluginSidebarViewProps["theme"]["colors"];
+}) {
+  return (
+    <View
+      accessible
+      accessibilityLabel={diffStat.accessibilityLabel}
+      style={{
+        flexDirection: "row",
+        alignItems: "center",
+        gap: space.xs,
+        flexShrink: 0,
+      }}
+    >
+      {diffStat.additionsLabel ? (
+        <Text
+          numberOfLines={1}
+          style={{
+            color: colors.statusSuccess,
+            fontSize: font.small,
+            fontWeight: "600",
+            lineHeight: 16,
+            fontVariant: ["tabular-nums"],
+          }}
+        >
+          {diffStat.additionsLabel}
+        </Text>
+      ) : null}
+      {diffStat.deletionsLabel ? (
+        <Text
+          numberOfLines={1}
+          style={{
+            color: colors.statusDanger,
+            fontSize: font.small,
+            fontWeight: "600",
+            lineHeight: 16,
+            fontVariant: ["tabular-nums"],
+          }}
+        >
+          {diffStat.deletionsLabel}
+        </Text>
+      ) : null}
+    </View>
   );
 }
 
@@ -394,6 +446,7 @@ export const WorkspaceItemRow = memo(function WorkspaceItemRow({
   hasRunningAgent = false,
   hitstopActive,
   showProjectName,
+  showDiffStat = true,
   nested = false,
   hostLabel,
   navigation,
@@ -408,6 +461,7 @@ export const WorkspaceItemRow = memo(function WorkspaceItemRow({
   hasRunningAgent?: boolean;
   hitstopActive: boolean;
   showProjectName: boolean;
+  showDiffStat?: boolean;
   nested?: boolean;
   hostLabel: string | null;
   navigation: PluginSidebarViewProps["navigation"];
@@ -474,13 +528,8 @@ export const WorkspaceItemRow = memo(function WorkspaceItemRow({
   if (effectiveIndicator !== "done" && effectiveIndicatorLabel) {
     metaParts.push(effectiveIndicatorLabel);
   }
-  if (
-    workspace.diffStat &&
-    (workspace.diffStat.additions > 0 || workspace.diffStat.deletions > 0)
-  ) {
-    metaParts.push(`+${workspace.diffStat.additions} -${workspace.diffStat.deletions}`);
-  }
   const metaText = metaParts.join(" · ");
+  const visibleDiffStat = showDiffStat ? formatWorkspaceDiffStat(workspace.diffStat) : null;
   const labelSummary = formatWorkspaceRowLabels(workspace.labels);
   const leftPadding = nested ? 9 : 12;
   const actionButtonSize = compact ? 32 : 26;
@@ -575,21 +624,37 @@ export const WorkspaceItemRow = memo(function WorkspaceItemRow({
               </View>
             ) : null}
           </View>
-          {metaText.length > 0 ? (
-            <Text
-              numberOfLines={1}
+          {metaText.length > 0 || visibleDiffStat ? (
+            <View
               style={{
-                color: isUrgentFailed
-                  ? colors.statusDanger
-                  : isUrgentInput || effectiveIndicator === "attention"
-                    ? colors.statusWarning
-                    : colors.foregroundMuted,
-                fontSize: font.small,
-                lineHeight: 16,
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 6,
+                minWidth: 0,
               }}
             >
-              {metaText}
-            </Text>
+              {metaText.length > 0 ? (
+                <Text
+                  numberOfLines={1}
+                  style={{
+                    flex: 1,
+                    minWidth: 0,
+                    color: isUrgentFailed
+                      ? colors.statusDanger
+                      : isUrgentInput || effectiveIndicator === "attention"
+                        ? colors.statusWarning
+                        : colors.foregroundMuted,
+                    fontSize: font.small,
+                    lineHeight: 16,
+                  }}
+                >
+                  {metaText}
+                </Text>
+              ) : null}
+              {visibleDiffStat ? (
+                <DiffStatBadge diffStat={visibleDiffStat} colors={colors} />
+              ) : null}
+            </View>
           ) : null}
           {labelSummary.visible.length > 0 || labelSummary.overflowCount > 0 ? (
             <View
