@@ -321,7 +321,7 @@ test("T4 adversarial counterexamples remain permanently blocked across buckets, 
   const baseEnvelope = new TokenStatsStore().serializeEnvelope();
   const basePacked = JSON.parse(brotliDecompressSync(Buffer.from(baseEnvelope.data, "base64")).toString("utf8"));
   const repack = (packed: unknown) => ({
-    version: 1,
+    version: 2,
     encoding: "br+base64",
     data: brotliCompressSync(JSON.stringify(packed)).toString("base64"),
   });

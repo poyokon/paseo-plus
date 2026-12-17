@@ -30,6 +30,7 @@ const RETENTION_MS = 65 * 60_000;
 const MAX_CALLS = 15_000;
 const MAX_AGENTS = 32;
 const MINI_BUCKETS = 12;
+export const MAX_POINT_SPAN_TOKENS = 100;
 export const NATIVE_LOG_PROVIDERS = new Set(["codex", "pi", "omp"]);
 
 export interface LedgerOutputSpan {
@@ -215,15 +216,33 @@ interface IndexedLedgerCall {
 function indexLedgerCall(rawCall: LedgerCall): IndexedLedgerCall {
   const call = normalizeCallSpans(rawCall);
   const maxDurationMs = call.source === "live-stream" ? MAX_VALID_TURN_MS : MAX_VALID_CALL_MS;
-  const outputSpans: TimedCallSpan[] | null = call.spans !== undefined
+  const rawSpans: TimedCallSpan[] | null = call.spans !== undefined
     ? call.spans.map((s) => ({
         start: validStart(s.start, s.at, maxDurationMs),
         at: s.at,
         output: s.output,
       }))
     : null;
+  const reclassifiedUntimed: LedgerUntimedOutput[] = [];
+  let outputSpans: TimedCallSpan[] | null = null;
+  if (rawSpans !== null) {
+    outputSpans = [];
+    for (const span of rawSpans) {
+      if (
+        call.source === "live-stream" &&
+        (span.start === null || span.start >= span.at) &&
+        span.output > MAX_POINT_SPAN_TOKENS
+      ) {
+        reclassifiedUntimed.push({ at: span.at, output: span.output });
+      } else {
+        outputSpans.push(span);
+      }
+    }
+  }
   const untimedOutputs: readonly LedgerUntimedOutput[] | null =
-    call.untimed !== undefined ? call.untimed : null;
+    call.untimed !== undefined || reclassifiedUntimed.length > 0
+      ? [...(call.untimed ?? []), ...reclassifiedUntimed]
+      : null;
   const hasExplicitAttribution = outputSpans !== null || untimedOutputs !== null;
   const valid = validStart(call.start, call.at, maxDurationMs);
   const callMs = valid !== null ? call.at - valid : 0;
@@ -579,6 +598,39 @@ export class UnifiedSpeedLedger {
     }
     if (boundsAffected) this.recomputeBounds();
     return deleted;
+  }
+
+  bindLiveStreamSessionId(provider: string, agentId: string, sessionId: string): boolean {
+    if (!provider || !agentId || !sessionId || sessionId === agentId) return false;
+    let updated = false;
+    for (const entry of [...this.calls.values()]) {
+      if (
+        entry.call.source === "live-stream" &&
+        entry.call.provider === provider &&
+        entry.call.agentId === agentId &&
+        entry.call.sessionId === agentId
+      ) {
+        this.deleteIndexedCall(entry);
+        this.addIndexedCall(indexLedgerCall({ ...entry.call, sessionId }));
+        updated = true;
+      }
+    }
+    return updated;
+  }
+
+  liveStreamSessionKeys(): Array<{ provider: string; sessionId: string }> {
+    const seen = new Set<string>();
+    const result: Array<{ provider: string; sessionId: string }> = [];
+    for (const entry of this.calls.values()) {
+      if (entry.call.source !== "live-stream") continue;
+      const { provider, sessionId } = entry.call;
+      if (!provider || !sessionId) continue;
+      const key = `${provider}:${sessionId}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      result.push({ provider, sessionId });
+    }
+    return result;
   }
 
   learnedCalibration(model: string): number | undefined {
@@ -1181,7 +1233,7 @@ export class UnifiedSpeedLedger {
         pRow.activeAgents += 1;
       }
       acc.row.status = "running";
-      if (acc.row.waiting === "delegated") {
+      if (acc.row.waiting === "delegated" || (acc.row.waiting === "tool" && acc.childOutput60s > 0)) {
         acc.row.waiting = null;
       }
       const childRate60s = acc.childOutput60s / 60;

@@ -284,37 +284,42 @@ test("speed records reject above-cap samples on ingestion and hydration while pr
   const store = new TokenStatsStore();
   const live = {
     source: "antigravity", sessionId: "agy", model: "gemini-fast", at: NOW - 1,
-    output: 2_000, decodeMs: 1_000,
+    output: 500, decodeMs: 1_000,
   } as const;
   assert.equal(store.recordLiveTiming(live, NOW), true);
-  assert.equal(store.recordLiveTiming({ ...live, output: 2_001 }, NOW), false);
+  assert.equal(store.recordLiveTiming({ ...live, output: 501 }, NOW), false);
+  assert.equal(store.recordLiveTiming({ ...live, output: 3_031, decodeMs: 1_635 }, NOW), false);
+  assert.equal(store.recordLiveTiming({ ...live, output: 207, decodeMs: 317 }, NOW), false);
   assert.equal(store.recordLiveTiming({ ...live, output: 100, decodeMs: 99 }, NOW), false);
   store.ingestCalls([
-    call("native-fast", NOW - 2 * DAY, { start: NOW - 2 * DAY - 1_000, output: 1_600 }),
-    call("native-spike", NOW, { start: NOW - 1_000, output: 3_000 }),
+    call("native-fast", NOW - 2 * DAY, { start: NOW - 2 * DAY - 1_000, output: 400 }),
+    call("native-spike", NOW, { start: NOW - 1_000, output: 800 }),
     call("agy-transcript", NOW, { source: "antigravity", sessionId: live.sessionId, output: 4_000 }),
   ], NOW);
   const reference = store.buildSnapshot(options);
-  assert.equal(reference.records.fastest?.tps, 2_000);
-  assert.deepEqual(reference.speed, { p50: 1_800, p90: 1_960 });
-  assert.equal(reference.totals.output, 8_600);
+  assert.equal(reference.records.fastest?.tps, 500);
+  assert.deepEqual(reference.speed, { p50: 450, p90: 490 });
+  assert.equal(reference.totals.output, 5_200);
+  const agySession = reference.sessions.find((s) => s.sessionId === live.sessionId);
+  assert.equal(agySession?.genOutput, 500);
+  assert.equal(agySession?.genMs, 1_000);
 
   const envelope = store.serializeEnvelope();
-  const persisted: { timings: unknown[]; hourlyRollups: [number, number, unknown[], unknown[][]][] } =
+  const persisted: { timings: unknown[]; calls: unknown[][]; hourlyRollups: [number, number, unknown[], unknown[][]][] } =
     JSON.parse(brotliDecompressSync(Buffer.from(envelope.data, "base64")).toString("utf8"));
   const [timing] = store.serialize().timings;
-  persisted.timings.push({ ...timing, at: NOW, output: 4_000 });
+  persisted.timings.push({ ...timing, at: NOW, output: 3_031, decodeMs: 1_635 });
   const [, , rollup, minutes] = persisted.hourlyRollups[0]!;
-  rollup[12] = [3_000, 3_000, rollup[10]];
+  rollup[12] = [1_853.8, 3_031, rollup[10]];
   for (const summary of [rollup, ...minutes]) {
-    summary[13] = [[1_600, 1], [3_000, 1]];
+    summary[13] = [[400, 1], [1_853.8, 1]];
   }
   const restored = new TokenStatsStore();
   assert.equal(restored.hydrate({
     ...envelope, data: brotliCompressSync(JSON.stringify(persisted)).toString("base64"),
   }, NOW), true);
   assert.deepEqual(restored.serialize().timings, [timing]);
-  assert.equal(restored.serialize().hourlyRollups[0]?.fastest?.tps, 1_600);
+  assert.equal(restored.serialize().hourlyRollups[0]?.fastest?.tps, 400);
   assert.deepEqual(restored.buildSnapshot(options), reference);
 });
 
@@ -411,8 +416,8 @@ test("hydration compacts warm calls, preserves snapshots across time zones and r
       cwd: `/workspace/project-${i}`, output: 500 + i,
     })),
     ...[nyFall, lordHoweSpring, fixedMidnight].flatMap((boundary, i) => [
-      call(`before-${i}`, boundary - 1, { output: 900, start: boundary - 1_001 }),
-      call(`after-${i}`, boundary, { output: 900, start: boundary - 1_000 }),
+      call(`before-${i}`, boundary - 1, { output: 450, start: boundary - 1_001 }),
+      call(`after-${i}`, boundary, { output: 450, start: boundary - 1_000 }),
       call(`short-${i}`, boundary + 250, { output: 2_000, start: boundary - 250 }),
       call(`small-${i}`, boundary + 500, { output: 99, start: boundary - 1_000 }),
     ]),
@@ -429,7 +434,7 @@ test("hydration compacts warm calls, preserves snapshots across time zones and r
   const compact = new TokenStatsStore();
   assert.equal(compact.hydrate(envelope, NOW), true);
   const compacted = compact.serialize();
-  assert.equal(compacted.version, 1);
+  assert.equal(compacted.version, 2);
   assert.deepEqual(compacted.ingesterState, cursor);
   assert.equal(compacted.calls.length, 2);
   assert.equal(compacted.foldedKeys.length, calls.length - 2);
@@ -456,7 +461,7 @@ test("hydration compacts warm calls, preserves snapshots across time zones and r
   const snapshot = compact.buildSnapshot({ ...options, range: "90d" });
   assert.equal(snapshot.sessions.length, 20);
   assert.equal(snapshot.previous.calls, 1);
-  assert.equal(snapshot.records.fastest?.tps, 900);
+  assert.equal(snapshot.records.fastest?.tps, 450);
   assert.equal(snapshot.records.biggest?.output, 2_000);
   assert.ok(snapshot.models.some((row) => row.key === TOKEN_OTHER));
 });
@@ -498,11 +503,11 @@ test("100,000 calls across 90 days compact below 5 MB with weighted speed sample
   const compressedBytes = (await stat(file)).size;
   t.diagnostic(`ledger bytes ${rawBytes} → ${compressedBytes} (${(rawBytes / compressedBytes).toFixed(2)}x smaller)`);
   assert.ok(compressedBytes < 5_000_000 && compressedBytes < rawBytes / 6);
-  assert.equal(JSON.parse(await readFile(file, "utf8")).version, 1);
+  assert.equal(JSON.parse(await readFile(file, "utf8")).version, 2);
   const reloaded = new TokenStatsStore();
   assert.deepEqual(await reloaded.loadFromFile(file), cursor);
   const serialized = reloaded.serialize();
-  assert.equal(serialized.version, 1);
+  assert.equal(serialized.version, 2);
   assert.ok(serialized.calls.length < 2_000);
   assert.ok(serialized.hourlyRollups.every((bucket) => bucket.speedSamples.length <= 16));
   for (const range of ["7d", "30d", "90d"] as const) {
@@ -658,4 +663,98 @@ test("external parentLinks repair both folded and hot legacy /swarm calls, conse
   ]);
   const cyclic = reloaded.buildSnapshot(options);
   assert.deepEqual(cyclic.totals, before.totals);
+});
+
+test("folded digest index prevents double-counting after foldedKeys eviction and survives round-trip", () => {
+  const store = new TokenStatsStore({ maxFoldedKeys: 4, maxFoldedDigests: 100 });
+  const batch = Array.from({ length: 24 }, (_, i) =>
+    call(`folded-key-${i}`, NOW - (3 + (i % 6)) * DAY - i * 1_000, {
+      sessionId: `s-${i % 3}`,
+      output: 120 + i,
+    }),
+  );
+  assert.equal(store.ingestCalls(batch, NOW), true);
+  const serialized = store.serialize();
+  assert.equal(serialized.foldedKeys.length, 4);
+  assert.ok(serialized.foldedDigests.length > 0);
+  const expected = store.buildSnapshot({ ...options, range: "30d" });
+  assert.equal(expected.totals.calls, 24);
+
+  // Re-ingesting evicted keys in-memory must never double-count.
+  assert.equal(store.ingestCalls(batch, NOW), false);
+  assert.equal(store.buildSnapshot({ ...options, range: "30d" }).totals.calls, 24);
+
+  // Re-ingesting evicted keys after serialize/hydrate must also never double-count.
+  const restored = new TokenStatsStore({ maxFoldedKeys: 4, maxFoldedDigests: 100 });
+  assert.equal(restored.hydrate(store.serializeEnvelope(), NOW), true);
+  assert.equal(restored.ingestCalls(batch, NOW), false);
+  assert.deepEqual(restored.buildSnapshot({ ...options, range: "30d" }), expected);
+});
+
+test("legacy v1 ledger triggers clean rebuild on loadFromFile while preserving only plausible timings", async () => {
+  const root = await mkdtemp(join(tmpdir(), "token-stats-v1-migrate-"));
+  const file = join(root, "token-stats.json");
+  try {
+    const validTiming = {
+      source: "antigravity",
+      sessionId: "agy-1",
+      agentId: "agent-1",
+      model: "gemini-4-neon",
+      at: NOW - 10_000,
+      decodeMs: 2_000,
+      output: 300,
+    };
+    const spikeTiming = {
+      source: "antigravity",
+      sessionId: null,
+      agentId: "agent-1",
+      model: "gemini-4-neon",
+      at: NOW - 5_000,
+      decodeMs: 1_635,
+      output: 3_031,
+    };
+    const expiredTiming = {
+      source: "antigravity",
+      sessionId: "old",
+      agentId: null,
+      model: "gemini-4-neon",
+      at: NOW - 200 * DAY,
+      decodeMs: 2_000,
+      output: 200,
+    };
+    const v1Payload = {
+      version: 1,
+      dimensions: [{ source: "codex", sessionId: "s", parentSessionId: null, model: "gpt", project: "p", subagent: false }],
+      calls: [["corrupt-call", NOW - 1_000, 0, 1, 999, 0, 0, 500, 0, 0, 0]],
+      hourlyRollups: [],
+      foldedKeys: [],
+      timings: [validTiming, spikeTiming, expiredTiming],
+      archivedCalls: [],
+      archive: { counts: { calls: 0, input: 0, cacheWrite: 0, cacheRead: 0, output: 0, reasoning: 0, genMs: 0, genOutput: 0 }, earliestAt: null, latestAt: null },
+      coverage: { earliestAt: null, latestAt: null, backfill: { status: "complete", files: 1, filesDone: 1, bytes: 100, bytesDone: 100 }, roots: [] },
+      ingesterState: { version: 1, files: [{ offset: 100 }], claudeCalls: [] },
+    };
+    const v1Envelope = {
+      version: 1,
+      encoding: "br+base64",
+      data: brotliCompressSync(JSON.stringify(v1Payload)).toString("base64"),
+    };
+    await writeFile(file, JSON.stringify(v1Envelope));
+
+    // Strict hydrate rejects v1 directly.
+    assert.equal(new TokenStatsStore().hydrate(v1Envelope, NOW), false);
+
+    // loadFromFile migrates v1: clears inflated calls/cursors, preserves valid <=500 tok/s timings, sets pendingRebuild.
+    const store = new TokenStatsStore();
+    const cursor = await store.loadFromFile(file, NOW);
+    assert.equal(cursor, undefined);
+    assert.equal(store.consumePendingRebuild(), true);
+    assert.equal(store.consumePendingRebuild(), false);
+    const snap = store.buildSnapshot(options);
+    assert.equal(snap.totals.calls, 0);
+    assert.equal(snap.records.fastest?.tps, 150);
+    assert.deepEqual(store.serialize().timings, [validTiming]);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });

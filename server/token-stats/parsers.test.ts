@@ -20,7 +20,7 @@ const loader = registerHooks({
 });
 
 const {
-  createTokenParserState, discoverTokenLogRoots, parseAntigravityLine, parseClaudeHistoryLine,
+  createTokenParserState, discoverTokenLogRoots, parseAntigravityLine, parseAntigravityNativeLine, parseClaudeHistoryLine,
   parseCodexHistoryLine, parsePiHistoryLine, TokenLogIngester,
 } = await import("./parsers");
 
@@ -825,4 +825,216 @@ test("Antigravity ingester resolves forked /swarm parents from conversation_summ
   const res = await resilient.scanStep();
   assert.equal(res.roots[0]?.error, null);
   assert.equal(res.calls.find((c) => c.sessionId === legacyWorkerId)?.parentSessionId, coordinatorId);
+});
+
+test("Codex .jsonl to .jsonl.zst compression and cross-device moves carry cursor completion without re-emitting", async (t) => {
+  const home = await fixture(t);
+  const roots = discoverTokenLogRoots({ CODEX_HOME: home }, home).filter(({ source }) => source === "codex");
+  const uuid = "01a258f9-4d48-76a3-a94c-5ac759ddebc1";
+  const rawPath = join(home, `sessions/2026/12/09/rollout-2026-12-09T14-41-18-${uuid}.jsonl`);
+  const zstPath = join(home, `sessions/2026/12/09/rollout-2026-12-09T14-41-18-${uuid}.jsonl.zst`);
+  const archivedZstPath = join(home, `archived_sessions/rollout-2026-12-09T14-41-18-${uuid}.jsonl.zst`);
+  const payload = lines(
+    codex("session_meta", 0, { id: uuid, cwd: "/repo" }),
+    codex("turn_context", 0, { cwd: "/repo", model: "gpt-6.3-astra" }),
+    codex("event_msg", 50, { type: "user_message" }),
+    nativeRecord,
+    legacyPair,
+  );
+  await log(rawPath, payload);
+
+  const ingester1 = new TokenLogIngester({ roots });
+  const first = await ingester1.scanStep();
+  assert.equal(first.calls.length, 1);
+  assert.equal(first.backfill.status, "complete");
+
+  // Compress .jsonl -> .jsonl.zst (brand-new inode) and remove .jsonl.
+  await writeFile(zstPath, zstdCompressSync(Buffer.from(payload, "utf8")));
+  await rm(rawPath);
+
+  const ingester2 = new TokenLogIngester({ roots });
+  ingester2.importState(JSON.parse(JSON.stringify(ingester1.exportState())));
+  const afterCompress = await ingester2.scanStep();
+  assert.equal(afterCompress.calls.length, 0);
+  assert.equal(afterCompress.replacedKeys.length, 0);
+  assert.equal(afterCompress.backfill.status, "complete");
+  assert.equal(afterCompress.backfill.filesDone, 1);
+  assert.equal(ingester2.exportState().files[0]?.path, zstPath);
+
+  // Simulate cross-device copy to archived_sessions (new inode, same logical stem & size).
+  await mkdir(dirname(archivedZstPath), { recursive: true });
+  await writeFile(archivedZstPath, zstdCompressSync(Buffer.from(payload, "utf8")));
+  await rm(zstPath);
+  const afterArchiveCopy = await ingester2.scanStep();
+  assert.equal(afterArchiveCopy.calls.length, 0);
+  assert.equal(afterArchiveCopy.backfill.filesDone, 1);
+  assert.equal(ingester2.exportState().files[0]?.path, archivedZstPath);
+
+  // Simulate cross-device copy of an uncompressed .jsonl with newly appended turn.
+  const uuid2 = "01a258f9-4d48-76a3-a94c-5ac759ddebc2";
+  const raw2 = join(home, `sessions/2026/12/10/rollout-2026-12-10T01-00-00-${uuid2}.jsonl`);
+  const archived2 = join(home, `archived_sessions/rollout-2026-12-10T01-00-00-${uuid2}.jsonl`);
+  await log(raw2, payload);
+  const scan2 = await ingester2.scanStep();
+  assert.equal(scan2.calls.length, 1);
+  const nextUsage = { ...usage, output_tokens: 40, total_tokens: 155 };
+  const nextCount = codex("event_msg", 3_000, {
+    type: "token_count",
+    info: { last_token_usage: nextUsage, total_token_usage: { ...usage, total_tokens: 270 } },
+  });
+  await writeFile(archived2, payload + lines(nextCount));
+  await rm(raw2);
+  const afterMoveAppend = await ingester2.scanStep();
+  assert.equal(afterMoveAppend.calls.length, 1);
+  assert.equal(afterMoveAppend.calls[0]?.output, 40);
+});
+
+test("OpenCode SQLite cursor watermark prevents re-reading historical rows on WAL touches and reads only new messages", async (t) => {
+  const home = await fixture(t);
+  const dbPath = join(home, "opencode.db");
+  const db = new DatabaseSync(dbPath);
+  db.exec(`
+    PRAGMA journal_mode = WAL;
+    CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT, parent_id TEXT);
+    CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT);
+    CREATE TABLE noise (id INTEGER PRIMARY KEY, note TEXT);
+  `);
+  db.prepare("INSERT INTO session VALUES (?, ?, ?)").run("ses-1", "/work/app", null);
+  db.prepare("INSERT INTO message VALUES (?, ?, ?, ?, ?)").run(
+    "msg-1",
+    "ses-1",
+    at,
+    at + 5_000,
+    JSON.stringify({
+      role: "assistant",
+      modelID: "gemini-4-neon",
+      time: { created: at, completed: at + 5_000 },
+      tokens: { input: 1_000, output: 100, reasoning: 20, cache: { read: 500, write: 0 } },
+    }),
+  );
+
+  const roots: DiscoveredLogRoot[] = [{ source: "opencode", path: home, archived: false }];
+  const ingester = new TokenLogIngester({ roots });
+  const first = await ingester.scanStep();
+  assert.equal(first.calls.length, 1);
+  assert.equal(first.calls[0]?.output, 120);
+
+  // Touching WAL with unrelated writes or checkpointing must emit 0 calls.
+  db.prepare("INSERT INTO noise (note) VALUES (?)").run("wal-touch");
+  const afterWalTouch = await ingester.scanStep();
+  assert.equal(afterWalTouch.calls.length, 0);
+
+  db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+  const afterCheckpoint = await ingester.scanStep();
+  assert.equal(afterCheckpoint.calls.length, 0);
+
+  // Persisted watermark survives restart and only reads newly inserted messages.
+  const restarted = new TokenLogIngester({ roots });
+  restarted.importState(JSON.parse(JSON.stringify(ingester.exportState())));
+  db.prepare("INSERT INTO message VALUES (?, ?, ?, ?, ?)").run(
+    "msg-2",
+    "ses-1",
+    at + 8_000,
+    at + 10_000,
+    JSON.stringify({
+      role: "assistant",
+      modelID: "gemini-4-neon",
+      time: { created: at + 8_000, completed: at + 10_000 },
+      tokens: { input: 2_000, output: 200, reasoning: 50, cache: { read: 0, write: 0 } },
+    }),
+  );
+  const afterInsert = await restarted.scanStep();
+  assert.equal(afterInsert.calls.length, 1);
+  assert.equal(afterInsert.calls[0]?.output, 250);
+
+  // Touching WAL again after restart emits 0 calls.
+  db.prepare("INSERT INTO noise (note) VALUES (?)").run("wal-touch-2");
+  assert.equal((await restarted.scanStep()).calls.length, 0);
+  db.close();
+});
+
+test("Antigravity includes CHECKPOINT and CANCELED usage while keeping live-speed untimed and pairing intact", () => {
+  const hist0 = createTokenParserState("antigravity", "/brain/c1/.system_generated/logs/transcript.jsonl");
+  const doneRow = {
+    type: "PLANNER_RESPONSE",
+    status: "DONE",
+    created_at: time(0),
+    step_index: 10,
+    model: "gemini-4-neon-high",
+    input_tokens: 1_000,
+    cache_read_tokens: 5_000,
+    output_tokens: 200,
+  };
+  const checkpointRow = {
+    type: "CHECKPOINT",
+    status: "DONE",
+    created_at: time(2_000),
+    step_index: 11,
+    input_tokens: 3_901,
+    cache_read_tokens: 510_488,
+    cache_write_tokens: 120,
+    output_tokens: 6_402,
+  };
+  const canceledRow = {
+    type: "PLANNER_RESPONSE",
+    status: "CANCELED",
+    created_at: time(4_000),
+    step_index: 12,
+    model: "gemini-4-neon-xhigh",
+    input_tokens: 3_295,
+    cache_read_tokens: 347_796,
+    output_tokens: 2_785,
+  };
+  const runningCheckpoint = {
+    type: "CHECKPOINT",
+    status: "RUNNING",
+    created_at: time(5_000),
+    step_index: 13,
+    input_tokens: 100,
+    output_tokens: 10,
+  };
+
+  const r1 = parseAntigravityLine(row(doneRow), hist0);
+  assert.equal(r1.call?.output, 200);
+  assert.equal(r1.state.model, "gemini-4-neon-high");
+
+  const r2 = parseAntigravityLine(row(checkpointRow), r1.state);
+  assert.equal(r2.call?.key, "agy:c1:11");
+  assert.equal(r2.call?.model, "gemini-4-neon-high");
+  assert.equal(r2.call?.input, 3_901);
+  assert.equal(r2.call?.cacheRead, 510_488);
+  assert.equal(r2.call?.cacheWrite, 120);
+  assert.equal(r2.call?.output, 6_402);
+
+  const r3 = parseAntigravityLine(row(canceledRow), r2.state);
+  assert.equal(r3.call?.key, "agy:c1:12");
+  assert.equal(r3.call?.model, "gemini-4-neon-xhigh");
+  assert.equal(r3.call?.output, 2_785);
+
+  assert.equal(parseAntigravityLine(row(runningCheckpoint), r3.state).call, undefined);
+
+  // Live native line parser: CHECKPOINT and CANCELED emit start: null without breaking open PLANNER_RESPONSE + GENERIC pairing.
+  const nativeState = createTokenParserState("antigravity", "/brain/c1/.system_generated/logs/transcript.jsonl");
+  const emitted: Array<{ key: string; start: number | null; at: number; output: number; replaced: boolean }> = [];
+  const sink = (call: { key: string; start: number | null; at: number; output: number }, previous: unknown) => {
+    emitted.push({ key: call.key, start: call.start, at: call.at, output: call.output, replaced: previous !== null });
+  };
+  parseAntigravityNativeLine(row(doneRow), nativeState, sink);
+  parseAntigravityNativeLine(row(checkpointRow), nativeState, sink);
+  parseAntigravityNativeLine(row({ type: "GENERIC", status: "DONE", created_at: time(5_000), step_index: 14 }), nativeState, sink);
+  parseAntigravityNativeLine(row(canceledRow), nativeState, sink);
+
+  assert.equal(emitted.length, 4);
+  assert.deepEqual(emitted[0], { key: "agy:c1:10", start: null, at, output: 200, replaced: false });
+  assert.deepEqual(emitted[1], { key: "agy:c1:11", start: null, at: at + 2_000, output: 6_402, replaced: false });
+  assert.deepEqual(emitted[2], { key: "agy:c1:10", start: at, at: at + 5_000, output: 200, replaced: true });
+  assert.deepEqual(emitted[3], { key: "agy:c1:12", start: null, at: at + 4_000, output: 2_785, replaced: false });
+
+  // A standalone CANCELED or CHECKPOINT followed by GENERIC must remain start: null (untimed).
+  const standaloneState = createTokenParserState("antigravity", "/brain/c2/.system_generated/logs/transcript.jsonl");
+  const standaloneEmitted: Array<{ key: string; start: number | null }> = [];
+  parseAntigravityNativeLine(row(canceledRow), standaloneState, (c) => standaloneEmitted.push({ key: c.key, start: c.start }));
+  parseAntigravityNativeLine(row({ type: "GENERIC", status: "DONE", created_at: time(9_000), step_index: 15 }), standaloneState, (c) => standaloneEmitted.push({ key: c.key, start: c.start }));
+  assert.deepEqual(standaloneEmitted, [{ key: "agy:c2:12", start: null }]);
+  assert.equal(standaloneState.open, null);
 });

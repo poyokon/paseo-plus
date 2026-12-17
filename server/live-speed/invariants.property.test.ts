@@ -239,13 +239,13 @@ test("P5 calibration stays within bounds and seeded usage never becomes a timing
     const values: number[] = [];
     const closed: number[] = [];
     const tracker = new AgentTurnTracker(
-      { agentId: "agy", provider: "antigravity", model: "gemini" },
+      { agentId: "claude", provider: "claude", model: "claude-sonnet" },
       {
         now: () => clock,
         charsPerToken: () => learned ?? DEFAULT_CHARS_PER_TOKEN,
         learnedCharsPerToken: () => learned,
         onCalibration: (model, value) => {
-          assert.equal(model, "gemini");
+          assert.equal(model, "claude-sonnet");
           bounded(value);
           learned = value;
           values.push(value);

@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
-import { appendFile, mkdir, mkdtemp, readdir, realpath, rm, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test, { type TestContext } from "node:test";
+import { brotliCompressSync } from "node:zlib";
 
 const sourceDir = new URL("../../", import.meta.url).href;
 const loader = registerHooks({
@@ -362,6 +363,71 @@ test("service rolls up /swarm worker tokens into the coordinator session and pro
   assert.equal(snap2.sessions.length, 1);
   assert.equal(snap2.sessions[0]?.output, 500);
   assert.equal(snap2.sessions[0]?.subagentCalls, 1);
+  await service2.close();
+  service2 = null;
+});
+
+test("service triggers one-time clean rebuild from legacy v1 ledger while preserving plausible timings", async (t) => {
+  const root = await mkdtemp(join(await realpath(tmpdir()), "paseo-token-v1-rebuild-"));
+  const filePath = join(root, "token-stats.json");
+  const brain = join(root, "brain");
+  const transcript = join(brain, "session-1", ".system_generated", "logs", "transcript.jsonl");
+  await mkdir(dirname(transcript), { recursive: true });
+  await writeFile(transcript, logRow(0, 120));
+
+  const now = Date.now();
+  const v1Payload = {
+    version: 1,
+    dimensions: [{ source: "antigravity", sessionId: "session-1", parentSessionId: null, model: "gemini", project: "p", subagent: false }],
+    calls: [
+      ["agy:session-1:0", now - 1_000, 0, 2, 0, 0, 0, 240, 0, 0, 0],
+    ],
+    hourlyRollups: [],
+    foldedKeys: [],
+    timings: [
+      { source: "antigravity", sessionId: "session-1", agentId: null, model: "gemini", at: now - 2_000, decodeMs: 1_000, output: 120 },
+      { source: "antigravity", sessionId: "session-1", agentId: null, model: "gemini", at: now - 1_500, decodeMs: 1_635, output: 3_031 },
+    ],
+    archivedCalls: [],
+    archive: { counts: { calls: 0, input: 0, cacheWrite: 0, cacheRead: 0, output: 0, reasoning: 0, genMs: 0, genOutput: 0 }, earliestAt: null, latestAt: null },
+    coverage: { earliestAt: null, latestAt: null, backfill: { status: "complete", files: 1, filesDone: 1, bytes: 999, bytesDone: 999 }, roots: [] },
+    ingesterState: { version: 1, files: [{ source: "antigravity", path: transcript, fileId: "stale", size: 999, mtimeMs: now, offset: 999, parserState: { source: "antigravity", sessionId: "session-1", parentSessionId: null, cwd: "", model: null, inputAt: null, lastTotal: null, pendingRecord: false, open: null, openInputAt: null }, partial: null }], claudeCalls: [] },
+  };
+  await writeFile(filePath, JSON.stringify({
+    version: 1,
+    encoding: "br+base64",
+    data: brotliCompressSync(JSON.stringify(v1Payload)).toString("base64"),
+  }));
+
+  const service = createTokenStatsService({
+    filePath,
+    store: new TokenStatsStore(),
+    ingester: new TokenLogIngester({ roots: [{ source: "antigravity", path: brain, archived: false }] }),
+  });
+  let service2: ReturnType<typeof createTokenStatsService> | null = null;
+  t.after(async () => {
+    await service.close();
+    if (service2) await service2.close();
+    await rm(root, { recursive: true, force: true });
+  });
+
+  const snap = await service.read({ ...query, forceRefresh: true }, host());
+  assert.equal(snap.totals.calls, 1);
+  assert.equal(snap.totals.output, 120);
+  assert.equal(snap.records.fastest?.tps, 120);
+  await service.close();
+
+  const saved = JSON.parse(await readFile(filePath, "utf8")) as { version: number };
+  assert.equal(saved.version, 2);
+
+  // Second startup loads v2 cleanly without rebuilding.
+  const ingester2 = new TokenLogIngester({ roots: [{ source: "antigravity", path: brain, archived: false }] });
+  const scan2 = t.mock.method(ingester2, "scanStep");
+  service2 = createTokenStatsService({ filePath, store: new TokenStatsStore(), ingester: ingester2 });
+  const snap2 = await service2.read({ ...query, forceRefresh: true }, host());
+  assert.equal(snap2.totals.output, 120);
+  assert.equal(snap2.records.fastest?.tps, 120);
+  assert.equal(scan2.mock.calls[0] !== undefined, true);
   await service2.close();
   service2 = null;
 });
