@@ -1,7 +1,7 @@
 import { realpath } from "node:fs/promises";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { registerAutoReview } from "./server/auto-review/feature";
-import { registerFactory } from "./server/factory/service";
+import { registerFactoryV2 } from "./server/factory-v2/service";
 import { registerFingerprint } from "./server/fingerprint/service";
 import { registerLiveSpeed } from "./server/live-speed/collector";
 import { getLocation, setLocation } from "./server/location";
@@ -12,7 +12,6 @@ import { registerSecretInput } from "./server/secret-input/service";
 import { childRepository, directoryProjectRoot, listProjectRepositories } from "./server/repositories";
 import { registerTokenStats } from "./server/token-stats/service";
 import { readLocation, writeLocation } from "./shared/location";
-import { DEFAULT_NEXT_PROMPT_SETTINGS, type NextPromptSettingsValues } from "./shared/next-prompt";
 import {
   readPromptBookmarks,
   watchPromptBookmarks,
@@ -25,18 +24,13 @@ export default function contribute(server: PluginServerContext) {
   const fingerprint = registerFingerprint(server, {
     onTurnActivity: () => tokenStats?.notifyActivity(),
   });
-  let readAdvisorBackendSettings: () => Promise<NextPromptSettingsValues> = async () => DEFAULT_NEXT_PROMPT_SETTINGS;
-  const cleanupNextPrompt = registerNextPrompt(server, {
-    onSettingsReader: (reader) => { readAdvisorBackendSettings = reader; },
-  });
+  const cleanupNextPrompt = registerNextPrompt(server);
   const cleanupAutoReview = registerAutoReview(server);
   tokenStats = registerTokenStats(server, {
     onRawCalls: (calls) => fingerprint.ingestRawLogCalls(calls),
   });
   const cleanupQuota = registerQuota(server);
-  const cleanupFactory = registerFactory(server, {
-    readAdvisorBackendSettings: () => readAdvisorBackendSettings(),
-  });
+  const cleanupFactory = registerFactoryV2(server);
   const cleanupSecretInput = registerSecretInput(server);
   const cleanupLiveSpeed = registerLiveSpeed(server, {
     onLiveTiming: (entry) => tokenStats?.recordLiveTiming(entry),
