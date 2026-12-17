@@ -17,6 +17,7 @@ const {
   discardDelivery,
   mergePrAndCleanup,
   openOrUpdatePr,
+  preflightPrMerge,
   reconcileInterruptedGitRun,
   resolveProjectRepoRoot,
 } = await import("./delivery");
@@ -1402,23 +1403,84 @@ test("mergePrAndCleanup enforces strict pre-merge SHA/branch/target/CI gate and 
   const headSha = await runGit(worktreeDir, ["rev-parse", "HEAD"]);
   const otherSha = "f".repeat(40);
 
+  await runGit(mainDir, ["remote", "add", "origin", "https://github.com/org/repo.git"]);
+  const connection = (nodes: unknown[]) => ({
+    nodes,
+    totalCount: nodes.length,
+    pageInfo: { hasNextPage: false },
+  });
+
+  const reviewer = { id: "reviewer", __typename: "User" };
+  const author = { id: "author", __typename: "User" };
+  const approval = {
+    id: "approval",
+    state: "APPROVED",
+    authorCanPushToRepository: true,
+    author: reviewer,
+    submittedAt: "2026-12-18T02:00:00Z",
+    commit: { oid: headSha },
+  };
+  const objection = {
+    ...approval,
+    id: "objection",
+    state: "CHANGES_REQUESTED",
+    submittedAt: "2026-12-18T01:00:00Z",
+    commit: { oid: baseSha },
+  };
+  const comment = {
+    ...approval,
+    id: "comment",
+    state: "COMMENTED",
+    submittedAt: "2026-12-18T03:00:00Z",
+  };
+
   const makeGateExec = (
     viewPayload: unknown | Error,
     mergeError?: Error,
+    evidence?: Record<string, unknown> | Error,
+    trustedVariable?: unknown,
   ): { calls: Array<{ command: string; args: readonly string[] }>; exec: DeliveryCommandRunner } => {
     const calls: Array<{ command: string; args: readonly string[] }> = [];
     const exec: DeliveryCommandRunner = async (command, args, cwd) => {
       calls.push({ command, args });
+      if (command === "gh" && args[0] === "api" && args[1]?.includes("/actions/variables/")) {
+        assert.deepEqual(args, [
+          "api", "repos/org/repo/actions/variables/PASEO_TRUSTED_REVIEWER_ID", "--hostname", "github.com",
+        ]);
+        if (trustedVariable instanceof Error) throw trustedVariable;
+        return { stdout: JSON.stringify(trustedVariable), stderr: "" };
+      }
       if (command === "gh" && args[0] === "pr" && args[1] === "view") {
         assert.deepEqual(args, [
           "pr",
           "view",
           "101",
+          "--repo",
+          "github.com/org/repo",
           "--json",
           "headRefOid,headRefName,baseRefName,statusCheckRollup,state",
         ]);
         if (viewPayload instanceof Error) throw viewPayload;
         return { stdout: typeof viewPayload === "string" ? viewPayload : JSON.stringify(viewPayload), stderr: "" };
+      }
+      if (command === "gh" && args[0] === "api" && args[1] === "graphql") {
+        assert.deepEqual(args.slice(2, 4), ["--hostname", "github.com"]);
+        assert.deepEqual(args.slice(-6), ["-f", "owner=org", "-f", "name=repo", "-F", "number=101"]);
+        if (evidence instanceof Error) throw evidence;
+        return { stdout: JSON.stringify({ data: { repository: {
+          nameWithOwner: "org/repo",
+          pullRequest: {
+            ...validSnapshot,
+            isDraft: false,
+            reviewDecision: null,
+            number: 101,
+            headRepository: { nameWithOwner: "org/repo" },
+            author,
+            reviews: connection([approval]),
+            reviewThreads: connection([]),
+            ...evidence,
+          },
+        } } }), stderr: "" };
       }
       if (command === "gh" && args[0] === "pr" && args[1] === "merge") {
         if (mergeError) throw mergeError;
@@ -1442,6 +1504,172 @@ test("mergePrAndCleanup enforces strict pre-merge SHA/branch/target/CI gate and 
       { name: "docs-only", status: "COMPLETED", conclusion: "SKIPPED" },
     ],
   };
+
+  for (const reviewDecision of [null, "APPROVED", "CHANGES_REQUESTED", "REVIEW_REQUIRED"]) {
+    for (const isResolved of [true, false]) {
+      await t.test(`no formal reviews with decision=${reviewDecision}, resolved=${isResolved}`, async () => {
+        const { calls, exec } = makeGateExec(validSnapshot, undefined, {
+          reviewDecision,
+          reviews: connection([]),
+          reviewThreads: connection([{ id: "thread", isResolved }]),
+        });
+        await assert.rejects(() => mergePrAndCleanup({
+          run: { ...makeDeliverableRun(worktreeDir, branch, baseSha), stopAt: "merge", worktreeIsolated: true },
+          platform: "github",
+          prNumber: 101,
+          prUrl: "https://github.com/org/repo/pull/101",
+          projectCwd: mainDir,
+          targetBranch: "main",
+          cleanupWorktree: false,
+          exec,
+        }), /评审|讨论/);
+        assert.equal(calls.some((c) => c.args[1] === "merge" || c.args.includes("--delete")), false);
+        assert.equal(await pathExists(worktreeDir), true);
+      });
+    }
+  }
+
+  const bot = { id: "BOT_trusted", __typename: "Bot", login: "review-app" };
+  const botApproval = { ...approval, author: bot, authorCanPushToRepository: false };
+  const trustedVariable = { name: "PASEO_TRUSTED_REVIEWER_ID", value: bot.id };
+  const botCases: Array<{
+    label: string;
+    approved?: boolean;
+    variable?: unknown;
+    reviews?: (typeof approval)[];
+    decision?: string | null;
+    prAuthor?: typeof author;
+    skipLookup?: boolean;
+  }> = [
+    { label: "same trusted Bot replaces old objection on new SHA", approved: true, variable: trustedVariable,
+      reviews: [botApproval, { ...objection, author: bot }], decision: null },
+    { label: "repository trust missing", variable: new Error("HTTP 404") },
+    { label: "repository trust not readable", variable: new Error("HTTP 403") },
+    { label: "invalid repository trust", variable: { ...trustedVariable, value: [bot.id] } },
+    { label: "multiple IDs", variable: { ...trustedVariable, value: `${bot.id},BOT_other` } },
+    { label: "non-exact repository trust", variable: { ...trustedVariable, value: `${bot.id} ` } },
+    { label: "same display name with different ID", variable: trustedVariable,
+      reviews: [{ ...botApproval, author: { ...bot, id: "BOT_untrusted" } }] },
+    { label: "trusted Bot is the PR author", variable: trustedVariable, prAuthor: bot, skipLookup: true },
+    ...["CHANGES_REQUESTED", "REVIEW_REQUIRED", "UNKNOWN"].map((decision) => ({
+      label: `platform decision ${decision} overrides approval`, decision, variable: trustedVariable, skipLookup: true,
+    })),
+    { label: "independent User needs no App trust", approved: true, reviews: [approval, objection], skipLookup: true },
+    { label: "User without push permission cannot short-circuit trusted Bot", approved: true, variable: trustedVariable,
+      reviews: [{ ...approval, authorCanPushToRepository: false }, { ...botApproval, id: "bot-approval" }] },
+    { label: "User with push permission short-circuits Bot lookup", approved: true, skipLookup: true,
+      reviews: [approval, { ...botApproval, id: "bot-approval" }] },
+    { label: "Bot with push permission still needs repository trust",
+      reviews: [{ ...botApproval, authorCanPushToRepository: true }] },
+  ];
+  for (const item of botCases) {
+    await t.test(item.label, async () => {
+      const { calls, exec } = makeGateExec(validSnapshot, undefined, {
+        reviewDecision: item.decision ?? null,
+        reviews: connection(item.reviews ?? [botApproval]),
+        author: item.prAuthor ?? author,
+      }, item.variable);
+      const result = mergePrAndCleanup({
+        run: { ...makeDeliverableRun(worktreeDir, branch, baseSha), stopAt: "merge", worktreeIsolated: true },
+        platform: "github",
+        prNumber: 101,
+        prUrl: "https://github.com/org/repo/pull/101",
+        projectCwd: mainDir,
+        targetBranch: "main",
+        cleanupWorktree: false,
+        deleteRemoteBranch: false,
+        exec,
+      });
+      if (item.approved) {
+        assert.equal((await result).merged, true);
+        const query = calls.find(({ command, args }) => command === "gh" && args[1] === "graphql")?.args[5] ?? "";
+        assert.match(query, /\bauthorCanPushToRepository\b/);
+        assert.match(query, /\bisDraft\b/);
+      } else {
+        await assert.rejects(result, /评审.*重试/);
+      }
+      assert.equal(calls.filter(({ command, args }) => command === "gh" && args[1]?.includes("/actions/variables/")).length,
+        item.skipLookup ? 0 : 1);
+      assert.equal(calls.some(({ command, args }) => command === "gh" && args[1] === "merge"), !!item.approved);
+      assert.equal(await pathExists(worktreeDir), true);
+    });
+  }
+
+  const evidenceCases: Array<[string, Record<string, unknown> | Error, RegExp]> = [
+    ["draft PR", { isDraft: true }, /草稿/],
+    ["unknown draft status", { isDraft: undefined }, /草稿/],
+    ["non-boolean draft status", { isDraft: "false" }, /草稿/],
+    ...[false, undefined, "true"].map((permission): [string, Record<string, unknown>, RegExp] =>
+      [`reject User approval with permission=${String(permission)} (${typeof permission})`,
+        { reviews: connection([{ ...approval, authorCanPushToRepository: permission }]) }, /缺少独立评审/]),
+    ["conflicting User permissions at the same second", {
+      reviews: connection([approval, { ...approval, id: "permission-conflict", authorCanPushToRepository: false }]),
+    }, /最新正式意见/],
+    ["conflicting formal states at the same second", {
+      reviews: connection([approval, { ...objection, submittedAt: approval.submittedAt }]),
+    }, /最新正式意见/],
+    ["other PR", { number: 102 }, /不一致/],
+    ["fork", { headRepository: { nameWithOwner: "fork/repo" } }, /不一致/],
+    ["head changed after CI lookup", { headRefOid: otherSha }, /不一致/],
+    ["old approval", { reviews: connection([{ ...approval, commit: { oid: baseSha } }]) }, /缺少独立评审/],
+    ["unknown approval commit", { reviews: connection([{ ...approval, commit: null }]) }, /缺少独立评审/],
+    ["same author ID despite changed login", { reviews: connection([{ ...approval, author: { ...author, login: "different" } }]) }, /缺少独立评审/],
+    ["dismissed latest approval", {
+      reviews: connection([{ ...approval, id: "revoked", state: "DISMISSED", submittedAt: comment.submittedAt }, approval]),
+    }, /撤销/],
+    ["comment after objection", { reviews: connection([comment, objection]) }, /要求修改/],
+    ["approval from another reviewer cannot override objection", {
+      reviews: connection([objection, { ...approval, author: { ...reviewer, id: "second-reviewer" } }]),
+    }, /要求修改/],
+    ["unresolved outdated thread", {
+      reviewThreads: connection([{ id: "thread", isResolved: false, isOutdated: true }]),
+    }, /未解决/],
+    ["unknown discussion status", { reviewThreads: connection([{ id: "thread" }]) }, /未知/],
+    ["truncated reviews", {
+      reviews: { ...connection([approval]), pageInfo: { hasNextPage: true } },
+    }, /分页/],
+    ["truncated discussion", { reviewThreads: { ...connection([]), totalCount: 1 } }, /分页/],
+    ["missing permissions", new Error("Resource not accessible by integration"), /查询失败.*Resource not accessible/],
+  ];
+  for (const [label, evidence, pattern] of evidenceCases) {
+    await t.test(label, async () => {
+      const { calls, exec } = makeGateExec(validSnapshot, new Error("unexpected simulated merge"), evidence);
+      await assert.rejects(() => mergePrAndCleanup({
+        run: { ...makeDeliverableRun(worktreeDir, branch, baseSha), stopAt: "merge", worktreeIsolated: true },
+        platform: "github",
+        prNumber: 101,
+        prUrl: "https://github.com/org/repo/pull/101",
+        projectCwd: mainDir,
+        targetBranch: "main",
+        onReleasePreview: async () => assert.fail("must keep preview"),
+        exec,
+      }), pattern);
+      assert.equal(calls.some((c) => c.args[1] === "merge" || c.args.includes("--delete")), false);
+      assert.equal(await pathExists(worktreeDir), true);
+    });
+  }
+
+  await t.test("a new unresolved discussion invalidates a successful preflight", async () => {
+    const before = makeGateExec(validSnapshot);
+    const after = makeGateExec(validSnapshot, undefined, {
+      reviewThreads: connection([{ id: "new-thread", isResolved: false }]),
+    });
+    const input = {
+      run: { ...makeDeliverableRun(worktreeDir, branch, baseSha), stopAt: "merge" as const, worktreeIsolated: true },
+      platform: "github" as const,
+      prNumber: 101,
+      prUrl: "https://github.com/org/repo/pull/101",
+      projectCwd: mainDir,
+      targetBranch: "main",
+      onReleasePreview: async () => assert.fail("must keep preview"),
+    };
+    await preflightPrMerge({ ...input, exec: before.exec });
+    await assert.rejects(mergePrAndCleanup({ ...input, exec: after.exec }), /未解决.*重试/);
+    for (const { calls } of [before, after]) {
+      assert.equal(calls.some(({ args }) => args[1] === "merge" || args.includes("--delete")), false);
+    }
+    assert.equal(await pathExists(worktreeDir), true);
+  });
 
   // Mismatches & unverified CI must block BEFORE gh pr merge and keep worktree intact
   const blockedCases: Array<{ label: string; payload: unknown | Error; pattern: RegExp }> = [
@@ -1597,7 +1825,10 @@ test("mergePrAndCleanup enforces strict pre-merge SHA/branch/target/CI gate and 
 
   // Verified stopAt=merge locks exact commit via --match-head-commit
   {
-    const { calls, exec } = makeGateExec(validSnapshot);
+    const { calls, exec } = makeGateExec(validSnapshot, undefined, {
+      reviews: connection([comment, approval, objection]),
+      reviewThreads: connection([{ id: "thread", isResolved: true }]),
+    });
     const delivery = await mergePrAndCleanup({
       run: { ...makeDeliverableRun(worktreeDir, branch, baseSha), stopAt: "merge", worktreeIsolated: true },
       platform: "github",
@@ -1616,7 +1847,7 @@ test("mergePrAndCleanup enforces strict pre-merge SHA/branch/target/CI gate and 
     const viewIndex = calls.findIndex((c) => c.command === "gh" && c.args[1] === "view");
     const mergeIndex = calls.findIndex((c) => c.command === "gh" && c.args[1] === "merge");
     assert.ok(viewIndex >= 0 && mergeIndex > viewIndex, "gh pr view must execute before gh pr merge");
-    assert.deepEqual(calls[mergeIndex]?.args, ["pr", "merge", "101", "--squash", "--match-head-commit", headSha]);
+    assert.deepEqual(calls[mergeIndex]?.args, ["pr", "merge", "101", "--repo", "github.com/org/repo", "--squash", "--match-head-commit", headSha]);
   }
 });
 
