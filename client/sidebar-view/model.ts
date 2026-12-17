@@ -20,6 +20,47 @@ export interface WorkspaceRowLabelsSummary {
   readonly overflowCount: number;
 }
 
+export type WorkspaceDiffStatInput = PluginWorkspaceSnapshot["diffStat"] | undefined;
+
+export interface WorkspaceDiffStatDisplay {
+  readonly additions: number;
+  readonly deletions: number;
+  readonly additionsLabel: string | null;
+  readonly deletionsLabel: string | null;
+  readonly accessibilityLabel: string;
+}
+
+export function formatWorkspaceDiffStat(
+  diffStat: WorkspaceDiffStatInput,
+): WorkspaceDiffStatDisplay | null {
+  if (!diffStat) {
+    return null;
+  }
+  const additions =
+    Number.isFinite(diffStat.additions) && diffStat.additions > 0
+      ? Math.floor(diffStat.additions)
+      : 0;
+  const deletions =
+    Number.isFinite(diffStat.deletions) && diffStat.deletions > 0
+      ? Math.floor(diffStat.deletions)
+      : 0;
+  if (additions === 0 && deletions === 0) {
+    return null;
+  }
+  const additionsLabel = additions > 0 ? `+${additions}` : null;
+  const deletionsLabel = deletions > 0 ? `-${deletions}` : null;
+  const a11yParts: string[] = [];
+  if (additions > 0) a11yParts.push(`新增 ${additions} 行`);
+  if (deletions > 0) a11yParts.push(`删除 ${deletions} 行`);
+  return {
+    additions,
+    deletions,
+    additionsLabel,
+    deletionsLabel,
+    accessibilityLabel: `Git 变更：${a11yParts.join("，")}`,
+  };
+}
+
 export function formatWorkspaceRowLabels(
   labels: readonly string[] | null | undefined,
   maxVisible = DEFAULT_VISIBLE_WORKSPACE_LABELS,
@@ -701,6 +742,7 @@ export function areSidebarSettingsEqual(
     left.unreadSectionCollapsed === right.unreadSectionCollapsed &&
     left.runningSectionCollapsed === right.runningSectionCollapsed &&
     left.recentSectionCollapsed === right.recentSectionCollapsed &&
+    left.showDiffStat === right.showDiffStat &&
     sameStringArray(left.collapsedGroups, right.collapsedGroups) &&
     sameStringArray(left.collapsedProjects, right.collapsedProjects)
   );

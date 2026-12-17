@@ -228,6 +228,7 @@ export function GroupedSidebarView(view: PluginSidebarViewProps) {
     unreadSectionCollapsed,
     runningSectionCollapsed,
     recentSectionCollapsed,
+    showDiffStat,
   } = device.values;
 
   const [query, setQuery] = useState("");
@@ -677,7 +678,7 @@ export function GroupedSidebarView(view: PluginSidebarViewProps) {
     visibleGroupKeys.length > 0 && visibleGroupKeys.every((key) => collapsedGroupSet.has(key));
 
   const hasNonDefaultOptions =
-    groupingMode !== "prefix" || !hideEmptyProjects || selectedHostId !== null;
+    groupingMode !== "prefix" || !hideEmptyProjects || !showDiffStat || selectedHostId !== null;
 
   const setGroupingMode = useCallback(
     (nextMode: SidebarGroupingMode) => {
@@ -693,6 +694,13 @@ export function GroupedSidebarView(view: PluginSidebarViewProps) {
     device.update((current) => ({
       ...current,
       hideEmptyProjects: !current.hideEmptyProjects,
+    }));
+  }, [device]);
+
+  const toggleShowDiffStat = useCallback(() => {
+    device.update((current) => ({
+      ...current,
+      showDiffStat: !current.showDiffStat,
     }));
   }, [device]);
 
@@ -873,6 +881,7 @@ export function GroupedSidebarView(view: PluginSidebarViewProps) {
                           hasRunningAgent={runningAgentWorkspaceKeys.has(workspaceRef.key)}
                           hitstopActive={hitstopKeys.has(workspaceRef.key)}
                           showProjectName={false}
+                          showDiffStat={showDiffStat}
                           nested
                           hostLabel={null}
                           navigation={navigation}
@@ -980,6 +989,7 @@ export function GroupedSidebarView(view: PluginSidebarViewProps) {
                   hasRunningAgent={runningAgentWorkspaceKeys.has(workspaceRef.key)}
                   hitstopActive={hitstopKeys.has(workspaceRef.key)}
                   showProjectName
+                  showDiffStat={showDiffStat}
                   hostLabel={
                     showHostBadges ? (hostLabelsById.get(workspaceRef.hostId) ?? null) : null
                   }
@@ -1069,6 +1079,9 @@ export function GroupedSidebarView(view: PluginSidebarViewProps) {
               <Button theme={theme} label="空闲项目" size="sm" selected={!hideEmptyProjects}
                 icon={hideEmptyProjects ? "EyeOff" : "Eye"} onPress={toggleHideEmptyProjects}
                 accessibilityLabel={hideEmptyProjects ? "显示全部空闲项目" : "折叠隐藏空闲项目"} />
+              <Button theme={theme} label="变更行数" size="sm" selected={showDiffStat}
+                icon="Diff" onPress={toggleShowDiffStat}
+                accessibilityLabel={showDiffStat ? "隐藏 Git 变更行数" : "显示 Git 变更行数"} />
               {visibleGroupKeys.length > 0 && !isSearching && (
                 <Button theme={theme} variant="ghost" size="sm" onPress={toggleAllGroups}
                   label={allVisibleGroupsCollapsed ? "全部展开" : "全部折叠"} />
@@ -1275,6 +1288,7 @@ export function GroupedSidebarView(view: PluginSidebarViewProps) {
                   hasRunningAgent={runningAgentWorkspaceKeys.has(workspaceRef.key)}
                   hitstopActive={hitstopKeys.has(workspaceRef.key)}
                   showProjectName
+                  showDiffStat={showDiffStat}
                   hostLabel={
                     showHostBadges ? (hostLabelsById.get(workspaceRef.hostId) ?? null) : null
                   }
