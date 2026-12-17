@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { WorkspaceCreateRequestSchema } from "@getpaseo/protocol/messages";
+import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
 import { registerLocalTs } from "../../test-support/local-ts.mjs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -34,7 +35,12 @@ const {
   FactoryRunSchema,
   FactorySnapshotSchema,
 } = await import("../../shared/factory");
-const { FactoryRunner, buildRepoLeaseKey } = await import("./runner");
+const { FactoryRunner: ProductionRunner, buildRepoLeaseKey } = await import("./runner");
+class FactoryRunner extends ProductionRunner {
+  constructor(options: import("./runner").FactoryRunnerOptions) {
+    super({ verifyWorkspace: async () => "owned", ...options });
+  }
+}
 const { HostChecksManager: RealHostChecksManager } = await import("./host-checks");
 const { sanitizeSlug } = await import("./local-preview");
 const { NO_CHECK_RUNS_UNVERIFIED_NOTE, approvePlan, createRun, recordPlan } = await import("./state-machine");
@@ -55,6 +61,7 @@ type TurnOutcome = { status: string; error?: string };
 type TurnScript = (ctx: TurnContext) => Promise<TurnOutcome | void>;
 
 type CreatedAgentRecord = {
+  workspaceId: string;
   agentId: string;
   slot: FactorySlot;
   background: boolean;
@@ -142,6 +149,8 @@ function createFakePaseo(
 
   type FakeAgentState = {
     id: string;
+    workspaceId: string;
+    labels: Record<string, string>;
     slot: FactorySlot;
     provider: string;
     model: string;
@@ -175,9 +184,12 @@ function createFakePaseo(
   function makeHandle(state: FakeAgentState) {
     return {
       id: state.id,
+      current: () => state,
       refresh: async () => ({
         agent: {
           id: state.id,
+          workspaceId: state.workspaceId,
+          labels: state.labels,
           provider: state.provider,
           model: state.model,
           status: "idle",
@@ -187,7 +199,7 @@ function createFakePaseo(
         pendingPermissions: [],
       }),
       send: async (prompt: string) => {
-        startTurn(state, prompt, true);
+        startTurn(state, prompt, state.turnCount > 0);
       },
       waitForFinish: async () => state.pendingTurn,
       reload: async () => {
@@ -224,19 +236,20 @@ function createFakePaseo(
       },
     },
     workspaces: {
-      ref: () => ({
+      ref: (workspaceId: string) => ({
         agents: {
           create: async (options: {
             agentId: string;
             background: boolean;
             config: CreatedAgentRecord["config"];
             labels: Record<string, string>;
-            prompt: string;
           }) => {
             const slot = options.labels[FACTORY_SLOT_LABEL] as FactorySlot;
             const [provider, ...modelParts] = options.config.provider.split("/");
             const state: FakeAgentState = {
               id: options.agentId,
+              workspaceId,
+              labels: options.labels,
               slot,
               provider: provider ?? "",
               model: modelParts.join("/"),
@@ -247,6 +260,7 @@ function createFakePaseo(
             };
             agentStates.set(state.id, state);
             createdAgents.push({
+              workspaceId,
               agentId: state.id,
               slot,
               background: options.background,
@@ -254,7 +268,6 @@ function createFakePaseo(
               config: structuredClone(options.config),
               prompts: [],
             });
-            startTurn(state, options.prompt, false);
             return makeHandle(state);
           },
         },
@@ -368,7 +381,7 @@ function makeFakePrepareInvestigation(
     projectId: input.projectId ?? "proj-1",
     projectName: "DemoProject",
     projectCwd: join(dir, "main"),
-    workspaceId: input.workspaceId ?? `ws-inv-${input.projectId ?? "proj-1"}`,
+    workspaceId: `ws-inv-${input.projectId ?? "proj-1"}`,
     workspaceName: `${input.title} (investigation)`,
     cwd: join(dir, "main"),
     isGitRepo,
@@ -531,6 +544,8 @@ test("end-to-end structured tool flow with double confirmation, plan_mode=false,
   assert.equal(ready.preview?.status, "unavailable");
   assert.deepEqual(ready.review?.advisories, ["P2: consider extracting helper"]);
 
+  assert.notEqual(started.workspaceId, ready.workspaceId);
+  assert.deepEqual(createdAgents.map(agent => agent.workspaceId), [started.workspaceId, ready.workspaceId, ready.workspaceId]);
   assert.equal(createdAgents.length, 3);
   assert.deepEqual(createdAgents.map((agent) => agent.slot), ["planner", "builder", "reviewer"]);
   for (const agent of createdAgents) {
@@ -565,6 +580,33 @@ test("end-to-end structured tool flow with double confirmation, plan_mode=false,
   assert.equal(snapshots.length > 1, true);
 
   abortController.abort();
+});
+
+test("reminder rechecks the Git ownership token and blocks a replacement workspace", async (t) => {
+  const dir = await makeTempDir(t);
+  let replaced = false;
+  const runner = new FactoryRunner({
+    store: new FactoryStore(join(dir, "runs.json")), settings: async () => DEFAULT_FACTORY_SETTINGS,
+    hostChecks: createFakeHostChecks().manager, prepareInvestigation: makeFakePrepareInvestigation(dir),
+    prepareWorktree: makeFakePrepareWorktree(dir),
+    verifyWorkspace: async (_, repo, _runId, owner) => {
+      if (repo.worktreeIsolated && replaced && owner === "tok-123") throw new Error("owner drift");
+      return "owned";
+    },
+  });
+  t.after(() => runner.close());
+  const { paseo, sentPrompts } = createFakePaseo(() => runner.getToolHandlers(), async ({ agentId, slot, handlers }) => {
+    if (slot === "planner") {
+      await handlers.onSubmitPlan(agentId, {
+        summary: "Change", steps: ["Build"], acceptance: ["Pass"], commands: [], affectedAreas: [], questions: [],
+        executionKind: "git-code",
+      });
+    } else replaced = true;
+  });
+  const run = await runner.startRun({ projectId: "proj", requirement: "Change", skipPlanConfirm: true }, paseo);
+  await runner.waitForIdle(run.id);
+  assert.equal(sentPrompts.filter(p => p.slot === "builder").length, 1);
+  assert.match((await runner.getRun(run.id))!.lastError!, /owner drift/);
 });
 
 test("automatic 1-time reminder recovers when agent skips tool on turn 1, and fails cleanly after 1 reminder if still omitted", async (t) => {
@@ -1117,6 +1159,139 @@ test("discardRun cleans up and cancels run, and deleteRuns skips running runs wh
   releaseSlow();
 });
 
+test("wrong workspace in the created agent snapshot blocks the initial prompt", async (t) => {
+  const dir = await makeTempDir(t);
+  const runner = new FactoryRunner({
+    store: new FactoryStore(join(dir, "runs.json")),
+    settings: async () => DEFAULT_FACTORY_SETTINGS,
+    hostChecks: createFakeHostChecks().manager,
+    prepareInvestigation: makeFakePrepareInvestigation(dir),
+  });
+  t.after(() => runner.close());
+  const { paseo, sentPrompts } = createFakePaseo(() => runner.getToolHandlers(), async () => {});
+  const ref = paseo.workspaces.ref;
+  Object.assign(paseo.workspaces, { ref: () => ref("ordinary") });
+  const started = await runner.startRun({
+    projectId: "proj", requirement: "Private task", originWorkspaceId: "ordinary",
+  }, paseo);
+  await runner.waitForIdle(started.id);
+  const failed = await runner.getRun(started.id);
+  assert.equal(failed?.status, "failed");
+  assert.match(failed.lastError!, /工作区或工厂标签/);
+  assert.deepEqual(sentPrompts, []);
+});
+
+test("a supervisor workspace cannot receive a factory prompt even with matching task metadata", async (t) => {
+  const dir = await makeTempDir(t);
+  const runner = new FactoryRunner({
+    store: new FactoryStore(join(dir, "runs.json")), settings: async () => DEFAULT_FACTORY_SETTINGS,
+    hostChecks: createFakeHostChecks().manager, prepareInvestigation: makeFakePrepareInvestigation(dir),
+  });
+  t.after(() => runner.close());
+  const { paseo, createdAgents, sentPrompts } = createFakePaseo(() => runner.getToolHandlers(), async () => {});
+  const run = await runner.startRun({
+    projectId: "proj", requirement: "Inspect", originWorkspaceId: "ws-inv-proj",
+  }, paseo);
+  await runner.waitForIdle(run.id);
+  assert.match((await runner.getRun(run.id))!.lastError!, /禁止使用主管工作区/);
+  assert.deepEqual(createdAgents, []);
+  assert.deepEqual(sentPrompts, []);
+});
+
+test("legacy recovery isolates planner turns, replaces stale agents and blocks foreign metadata", async (t) => {
+  const dir = await realpath(await makeTempDir(t));
+  const store = new FactoryStore(join(dir, "runs.json"));
+  const legacy = FactoryRunSchema.parse({
+    id: "legacy", projectId: "project", projectName: "Ops", workspaceId: "ordinary",
+    originWorkspaceId: "ordinary", workspaceName: "Ops", cwd: dir, title: "Inspect",
+    requirement: "Inspect directory", executionKind: "ops-local", worktreeIsolated: false, skipPlanConfirm: false,
+    phase: "prepare", status: "needs_input", slotAgentIds: { planner: "old" },
+    createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
+  });
+  await store.save([legacy]);
+  const runner = new ProductionRunner({
+    store, settings: async () => ({ ...DEFAULT_FACTORY_SETTINGS, workspaceLabel: "恢复调查" }), hostChecks: createFakeHostChecks().manager,
+  });
+  t.after(() => runner.close());
+  let driftDuringTurn = false;
+  const { paseo, createdAgents, sentPrompts } = createFakePaseo(
+    () => runner.getToolHandlers(),
+    async ({ agentId, handlers }) => {
+      if (driftDuringTurn) {
+        metadata["paseo-plus.factory.owner"] = "replacement-owner";
+        return;
+      }
+      await handlers.onSubmitPlan(agentId, {
+        summary: "Inspect", steps: ["Read"], acceptance: ["Report"], commands: [],
+        affectedAreas: [], questions: [], executionKind: "ops-local",
+      });
+    },
+  );
+  const ref = paseo.workspaces.ref;
+  const agents = paseo.agents.ref;
+  const labels: Array<[string, string, boolean]> = [];
+  const setLabel = (id: string) => async (name: string, options: { assigned: boolean }) => {
+    labels.push([id, name, options.assigned]);
+    return { labels: [name] };
+  };
+  let dedicated = "";
+  let metadata: Record<string, unknown> = {};
+  Object.assign(paseo.workspaces, {
+    create: async (options: import("./workspace-prep").PaseoWorkspaceCreateOptions) => {
+      assert.equal(options.source.kind, "directory");
+      assert.equal(options.source.path, dir);
+      assert.ok(options.workspaceId);
+      WorkspaceCreateRequestSchema.parse({ ...options, type: "workspace.create.request", requestId: "recovery" });
+      dedicated = options.workspaceId;
+      metadata = { ...options.metadata };
+      return { id: dedicated, setLabel: setLabel(dedicated) };
+    },
+    ref: (id: string) => ({
+      ...ref(id),
+      setLabel: setLabel(id),
+      refresh: async () => ({
+        id, projectId: "project", projectRootPath: dir, workspaceDirectory: dir,
+        workspaceKind: "directory", metadata: id === dedicated ? metadata : {},
+      }),
+    }),
+  });
+  Object.assign(paseo.agents, {
+    ref: (id: string) => ({
+      ...agents(id),
+      refresh: async () => ({ agent: {
+        id, status: "idle", workspaceId: id === "old" ? "ordinary" : dedicated,
+        labels: { [FACTORY_RUN_LABEL]: id === "old" ? legacy.id : "foreign", [FACTORY_SLOT_LABEL]: "planner" },
+      } }),
+    }),
+  });
+  const revise = async () => {
+    const current = await runner.getRun(legacy.id);
+    await runner.revisePlan({ runId: legacy.id, expectedRevision: current!.revision, feedback: "More detail" }, paseo);
+    await runner.waitForIdle(legacy.id);
+    return (await runner.getRun(legacy.id))!;
+  };
+  const isolated = await revise();
+  assert.equal(isolated.status, "needs_input", isolated.lastError ?? "");
+  assert.equal(isolated.originWorkspaceId, "ordinary");
+  assert.notEqual(dedicated, "ordinary");
+  assert.equal(isolated.workspaceId, dedicated);
+  assert.equal(metadata["paseo-plus.factory.runId"], legacy.id);
+  assert.equal((await revise()).status, "needs_input");
+  assert.deepEqual(createdAgents.map(agent => agent.workspaceId), [dedicated, dedicated]);
+  driftDuringTurn = true;
+  const originalOwner = metadata["paseo-plus.factory.owner"];
+  const drifted = await revise();
+  assert.match(drifted.lastError!, /任务归属/);
+  assert.equal(sentPrompts.length, 3);
+  metadata["paseo-plus.factory.owner"] = originalOwner;
+  metadata["paseo-plus.factory.runId"] = "another-task";
+  const blocked = await revise();
+  assert.equal(blocked.status, "failed");
+  assert.match(blocked.lastError!, /任务归属/);
+  assert.equal(sentPrompts.length, 3);
+  assert.deepEqual(labels, [[dedicated, "恢复调查", true]]);
+});
+
 test("revisePlan loops back to planner with user feedback and real createFactoryTools execution", async (t) => {
   const dir = await makeTempDir(t);
   const store = new FactoryStore(join(dir, "runs.json"));
@@ -1229,9 +1404,9 @@ test("status=permission from waitForFinish waits cleanly without failing, and re
       }),
     },
     workspaces: {
-      ref: () => ({
+      ref: (workspaceId: string) => ({
         agents: {
-          create: async (options: { agentId: string; config: { modeId?: string; options?: Record<string, unknown> } }) => {
+          create: async (options: { agentId: string; labels: Record<string,string>; config: { modeId?: string; options?: Record<string, unknown> } }) => {
             createCalls += 1;
             assert.equal(options.config.modeId, "auto", "plan modeId must be overridden to auto");
             assert.equal(options.config.options, undefined, "antigravity must never receive bool plan_mode option");
@@ -1240,6 +1415,7 @@ test("status=permission from waitForFinish waits cleanly without failing, and re
             }
             return {
               id: options.agentId,
+              current: () => ({ id: options.agentId, workspaceId, labels: options.labels }),
               refresh: async () => ({
                 agent: { id: options.agentId, provider: "antigravity", model: "gemini-4-neon", status: "idle", archivedAt: null, lastError: null },
                 pendingPermissions: [],
@@ -1582,9 +1758,12 @@ test("permission wait emits permission_waiting progress and breaks cleanly on pa
         ref: (id: string) => makeAgentObj(id),
       },
       workspaces: {
-        ref: () => ({
+        ref: (workspaceId: string) => ({
           agents: {
-            create: async (options: { agentId: string }) => makeAgentObj(options.agentId),
+            create: async (options: { agentId: string; labels: Record<string, string> }) => ({
+              ...makeAgentObj(options.agentId),
+              current: () => ({ id: options.agentId, workspaceId, labels: options.labels }),
+            }),
           },
         }),
       },
@@ -1712,6 +1891,7 @@ test("propagates planNote/confirmedConstraints/planAnswers to builder and review
     store,
     hostChecks: hostChecks.manager,
     prepareInvestigation: async (input) => {
+      assert.equal(input.workspaceLabel, "工厂交付");
       investigationCalls += 1;
       return baseInvestigation(input);
     },
@@ -1791,7 +1971,7 @@ test("ops-local non-Git run never creates worktree, completes via complete-repor
   const baseInvestigation = makeFakePrepareInvestigation(dir, { isGitRepo: false });
 
   let runner!: InstanceType<typeof FactoryRunner>;
-  const { paseo } = createFakePaseo(
+  const { paseo, createdAgents } = createFakePaseo(
     () => runner.getToolHandlers(),
     async ({ agentId, slot, handlers }) => {
       if (slot === "planner") {
@@ -1855,6 +2035,7 @@ test("ops-local non-Git run never creates worktree, completes via complete-repor
   assert.equal(worktreeCalls, 0, "ops-local run must NEVER call prepareWorktree");
   const ready = await runner.getRun(started.id);
   assert.ok(ready);
+  assert.deepEqual(createdAgents.map(agent => agent.workspaceId), Array(3).fill(started.workspaceId));
   assert.equal(ready.executionKind, "ops-local");
   assert.equal(ready.worktreeIsolated, false);
   assert.equal(ready.branch, null);
@@ -2415,6 +2596,7 @@ test("headless Autopilot launched from chat skips Stage 1, auto-reworks on CI fa
   assert.equal(launched.stopAt, "merge");
   assert.equal(launched.originAgentId, "lead-chat-user-1");
   assert.equal(launched.originWorkspaceId, "ws-user-chat");
+  assert.notEqual(launched.workspaceId, launched.originWorkspaceId);
   assert.equal(launched.leadAgentId, "lead-chat-user-1");
 
   await runner.waitForIdle(launched.id);

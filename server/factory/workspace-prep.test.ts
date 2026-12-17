@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { WorkspaceCreateRequestSchema } from "@getpaseo/protocol/messages";
 import { execFile } from "node:child_process";
 import { lstat, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { registerHooks } from "node:module";
@@ -38,6 +39,7 @@ const {
   FACTORY_WORKSPACE_OWNER_KEY,
   prepareInvestigationWorkspace,
   prepareProjectWorktree,
+  verifyFactoryWorkspace,
   verifyIsolatedWorktree,
   warmupWorktreeDependencies,
   WorkspacePrepError,
@@ -244,6 +246,8 @@ describe("prepareProjectWorktree", () => {
           return { entries: [...workspaces.values()] };
         },
         async create(options) {
+          assert.ok(options.workspaceId);
+          WorkspaceCreateRequestSchema.parse({ ...options, type: "workspace.create.request", requestId: "test" });
           capturedCreates.push(options);
           assert.equal(options.source.kind, "worktree");
           const branchName = options.source.branchName!;
@@ -251,7 +255,7 @@ describe("prepareProjectWorktree", () => {
           await git(repoDir, "worktree", "add", "-b", branchName, wtDir, options.source.baseBranch ?? "HEAD");
           const canonicalWtDir = await realpath(wtDir);
           const ws = makeWorkspace({
-            id: "ws-new-1",
+            id: options.workspaceId!,
             projectId: "proj-1",
             projectDisplayName: "Demo Repo",
             projectRootPath: repoDir,
@@ -305,7 +309,13 @@ describe("prepareProjectWorktree", () => {
     assert.equal(prepared.projectId, "proj-1");
     assert.equal(prepared.projectName, "Demo Repo");
     assert.equal(prepared.projectCwd, repoDir);
-    assert.equal(prepared.workspaceId, "ws-new-1");
+    assert.ok(prepared.workspaceId);
+    assert.equal(prepared.workspaceId, capturedCreates[0]!.workspaceId);
+    assert.equal(capturedCreates[0]!.metadata?.["paseo-plus.factory.runId"], "run12345");
+    const target = { ...prepared, worktreeIsolated: true };
+    assert.equal(await verifyFactoryWorkspace(paseo, target, "run12345", prepared.ownershipToken), "owned");
+    await assert.rejects(verifyFactoryWorkspace(paseo, target, "other-run"), /任务归属/);
+    await assert.rejects(verifyFactoryWorkspace(paseo, target, "run12345", "other-owner"), /任务归属/);
     assert.equal(prepared.workspaceName, "工厂｜Fix Payment Retry");
     assert.equal(prepared.workspaceLabel, "软件工厂");
     assert.deepEqual(labelCalls, [{ name: "软件工厂", assigned: true }]);
@@ -330,7 +340,6 @@ describe("prepareProjectWorktree", () => {
     const createdTitles: Array<string | undefined> = [];
     const labelCalls: Array<{ id: string; name: string; assigned: boolean }> = [];
     const archivedIds: string[] = [];
-    let nextSeq = 1;
     let shouldFailLabel = false;
 
     const paseo: WorkspacePrepPaseoApi = {
@@ -353,7 +362,7 @@ describe("prepareProjectWorktree", () => {
         async create(options) {
           createdTitles.push(options.title);
           assert.equal(options.source.kind, "worktree");
-          const id = `ws-label-${nextSeq++}`;
+          const id = options.workspaceId!;
           const wtDir = join(worktreeParent, options.source.worktreeSlug ?? id);
           await git(repoDir, "worktree", "add", "-b", options.source.branchName!, wtDir, "HEAD");
           const ws = makeWorkspace({
@@ -427,8 +436,8 @@ describe("prepareProjectWorktree", () => {
 
     assert.deepEqual(createdTitles, ["工厂｜Already Prefixed", "工厂｜No Label Task", "工厂｜Legacy Host Task"]);
     assert.deepEqual(labelCalls, [
-      { id: "ws-label-1", name: "自动流水线", assigned: true },
-      { id: "ws-label-3", name: "软件工厂", assigned: true },
+      { id: custom.workspaceId, name: "自动流水线", assigned: true },
+      { id: unsupportedHost.workspaceId, name: "软件工厂", assigned: true },
     ]);
     assert.deepEqual(archivedIds, []);
   });
@@ -462,7 +471,7 @@ describe("prepareProjectWorktree", () => {
           const wtDir = join(worktreeParent, "wt-rel");
           await git(repoDir, "worktree", "add", "-b", options.source.branchName!, wtDir, options.source.baseBranch!);
           const ws = makeWorkspace({
-            id: "ws-rel",
+            id: options.workspaceId!,
             projectId: "proj-rel",
             projectRootPath: repoDir,
             workspaceDirectory: await realpath(wtDir),
@@ -588,7 +597,7 @@ describe("ownership & drift compensation", () => {
           const wtDir = join(worktreeParent, "wrong-branch-wt");
           await git(repoDir, "worktree", "add", "-b", "wrong/branch-name", wtDir, "HEAD");
           const ws = makeWorkspace({
-            id: "ws-wrong-branch",
+            id: options.workspaceId!,
             projectId: "proj-1",
             projectRootPath: repoDir,
             workspaceDirectory: await realpath(wtDir),
@@ -621,7 +630,8 @@ describe("ownership & drift compensation", () => {
         err.code === "WORKTREE_VALIDATION_FAILED" &&
         err.compensated === true,
     );
-    assert.deepEqual(archivedIds, ["ws-wrong-branch"]);
+    assert.equal(archivedIds.length, 1);
+    assert.match(archivedIds[0]!, /^wks_[a-f0-9]{16}$/);
   });
 
   test("NEVER archives an already-existing workspace returned by daemon", async () => {
@@ -704,7 +714,8 @@ describe("ownership & drift compensation", () => {
         async list() {
           return { entries: [] };
         },
-        async create() {
+        async create(options) {
+          driftedWs.id = options.workspaceId!;
           return makeHandle(driftedWs);
         },
         ref() {
@@ -750,6 +761,7 @@ describe("ownership & drift compensation", () => {
           return { entries: [] };
         },
         async create(options) {
+          mainWs.id = options.workspaceId!;
           return makeHandle({ ...mainWs, metadata: options.metadata });
         },
         ref() {
@@ -797,7 +809,7 @@ describe("ownership & drift compensation", () => {
           const wtDir = join(worktreeParent, "older-wrong-branch");
           await git(repoDir, "worktree", "add", "-b", "wrong/older", wtDir, "HEAD");
           const ws = makeWorkspace({
-            id: "ws-older-new",
+            id: options.workspaceId!,
             projectId: "proj-1",
             projectRootPath: repoDir,
             workspaceDirectory: await realpath(wtDir),
@@ -827,7 +839,7 @@ describe("ownership & drift compensation", () => {
         err.code === "WORKTREE_VALIDATION_FAILED" &&
         err.compensated === true,
     );
-    assert.deepEqual(archivedIds, ["ws-older-new"]);
+    assert.deepEqual(archivedIds, [...olderWsById.keys()]);
 
     const driftArchived: string[] = [];
     const paseoRefreshDrift: WorkspacePrepPaseoApi = {
@@ -847,7 +859,7 @@ describe("ownership & drift compensation", () => {
           const wtDir = join(worktreeParent, "refresh-drift");
           await git(repoDir, "worktree", "add", "-b", "wrong/drift", wtDir, "HEAD");
           const ws = makeWorkspace({
-            id: "ws-refresh-drift",
+            id: options.workspaceId!,
             projectId: "proj-1",
             projectRootPath: repoDir,
             workspaceDirectory: await realpath(wtDir),
@@ -1206,13 +1218,77 @@ describe("cleanupPreparedWorktree", () => {
 });
 
 describe("prepareInvestigationWorkspace", () => {
-  test("attaches directly to an existing Git workspaceId without creating any worktree", async () => {
+  test("compensates only a proven fresh idle directory after transient validation failure", async () => {
+    const cwd = await realpath(await makeTempDir("factory-compensation-"));
+    await writeFile(join(cwd, "keep.txt"), "untouched");
+    for (const scenario of ["safe", "foreign", "managed", "busy", "unknown", "archive-error", "conflict", "unlisted"]) {
+      let created!: PaseoWorkspace;
+      let reads = 0;
+      const archived: string[] = [];
+      const paseo: WorkspacePrepPaseoApi = {
+        projects: { async list() {
+          return { requestId: "p", projects: [makeProject({ projectId: "ops", projectRootPath: cwd, projectKind: "directory" })] };
+        } },
+        workspaces: {
+          async list() {
+            if (scenario === "unlisted") throw new Error("list unavailable");
+            return { entries: [] };
+          },
+          async create(options) {
+            created = makeWorkspace({
+              id: options.workspaceId!, metadata: options.metadata, projectId: "ops", projectRootPath: cwd,
+              projectKind: "directory", workspaceKind: "directory",
+            });
+            return makeHandle(created);
+          },
+          ref() {
+            return makeHandle(created, { onRefresh: async () => {
+              reads++;
+              if (reads === 1 && scenario === "conflict") return { ...created, metadata: {} };
+              if (reads === 1 || scenario === "unknown") return null;
+              if (scenario === "foreign") return { ...created, metadata: { ...created.metadata, [FACTORY_WORKSPACE_OWNER_KEY]: "other" } };
+              if (scenario === "managed") return { ...created, workspaceKind: "worktree" };
+              if (scenario === "busy") return { ...created, status: "running" };
+              return created;
+            } });
+          },
+          async archive(workspace) {
+            const id = typeof workspace === "string" ? workspace : workspace.id;
+            archived.push(id);
+            return { workspaceId: id, requestId: "a", archivedAt: new Date().toISOString(),
+              error: scenario === "archive-error" ? "refused" : null };
+          },
+        },
+      };
+      await assert.rejects(prepareInvestigationWorkspace({ projectId: "ops", title: "Inspect", runId: "run", paseo }),
+        (err: unknown) => {
+          assert.ok(err instanceof WorkspacePrepError);
+          assert.equal(err.compensated, scenario === "safe", scenario);
+          assert.match(err.message, scenario === "safe" ? /已补偿归档/ : /保留|归档失败/);
+          return true;
+        });
+      assert.deepEqual(archived, ["safe", "archive-error"].includes(scenario) ? [created.id] : []);
+      assert.equal(await readFile(join(cwd, "keep.txt"), "utf8"), "untouched");
+    }
+  });
+
+  test("creates distinct same-directory workspaces for concurrent tasks from a Git workspaceId without creating any worktree", async () => {
     const repoDir = await createGitRepo({
       "package.json": JSON.stringify({ scripts: { test: "node --test" } }),
     });
     const headSha = await git(repoDir, "rev-parse", "HEAD");
     let createCalls = 0;
 
+    const created = new Map<string, PaseoWorkspace>();
+    const labeled: string[] = [];
+    const handleFor = (ws: PaseoWorkspace) => makeHandle(ws, {
+      onSetLabel: async (name, options) => {
+        labeled.push(ws.id);
+        assert.equal(name, "软件工厂");
+        assert.equal(options.assigned, true);
+        return { labels: [name] };
+      },
+    });
     const existingWs = makeWorkspace({
       id: "ws-active-1",
       projectId: "proj-git",
@@ -1230,12 +1306,17 @@ describe("prepareInvestigationWorkspace", () => {
         },
       },
       workspaces: {
-        async create() {
+        async create(options) {
           createCalls += 1;
-          throw new Error("must not create worktree during Stage 1 investigation");
+          assert.ok(options.workspaceId);
+          WorkspaceCreateRequestSchema.parse({ ...options, type: "workspace.create.request", requestId: "test" });
+          assert.deepEqual(options.source, { kind: "directory", path: repoDir, projectId: "proj-git" });
+          const ws = { ...existingWs, id: options.workspaceId!, metadata: options.metadata };
+          created.set(ws.id, ws);
+          return handleFor(ws);
         },
-        ref() {
-          return makeHandle(existingWs);
+        ref(id) {
+          return handleFor(created.get(String(id)) ?? existingWs);
         },
         async archive(workspace) {
           const id = typeof workspace === "string" ? workspace : workspace.id;
@@ -1244,14 +1325,18 @@ describe("prepareInvestigationWorkspace", () => {
       },
     };
 
-    const result = await prepareInvestigationWorkspace({
-      workspaceId: "ws-active-1",
-      title: "Investigate latency spike",
-      paseo,
-    });
-
-    assert.equal(createCalls, 0);
-    assert.equal(result.workspaceId, "ws-active-1");
+    const [result, other] = await Promise.all(["run-a", "run-b"].map(runId =>
+      prepareInvestigationWorkspace({ runId, workspaceId: existingWs.id, title: "Investigate latency spike", paseo }),
+    ));
+    assert.equal(createCalls, 2);
+    assert.equal(result.workspaceLabel, "软件工厂");
+    assert.equal(other.workspaceLabel, "软件工厂");
+    assert.deepEqual(labeled.sort(), [result.workspaceId, other.workspaceId].sort());
+    assert.notEqual(result.workspaceId, other.workspaceId);
+    assert.notEqual(result.workspaceId, existingWs.id);
+    assert.equal(created.get(result.workspaceId)?.metadata?.["paseo-plus.factory.runId"], "run-a");
+    assert.equal(created.get(other.workspaceId)?.metadata?.["paseo-plus.factory.runId"], "run-b");
+    assert.equal(await git(repoDir, "branch", "--list"), "* main");
     assert.equal(result.projectId, "proj-git");
     assert.equal(result.projectName, "Active Git Project");
     assert.equal(result.projectCwd, repoDir);
@@ -1263,12 +1348,20 @@ describe("prepareInvestigationWorkspace", () => {
     assert.deepEqual(result.verificationCommands, ["npm test"]);
   });
 
-  test("supports non-Git directory projects via projectId and reuses or creates lightweight directory workspace", async () => {
+  test("supports non-Git directory projects via projectId and refuses reused or unverified workspaces", async () => {
     const opsDir = await makeTempDir("factory-ops-");
     await writeFile(join(opsDir, "pyproject.toml"), "[project]\nname = 'ops-tools'\n", "utf8");
     const canonicalOpsDir = await realpath(opsDir);
     const createdOptions: PaseoWorkspaceCreateOptions[] = [];
 
+    const labeled: Array<[string, string]> = [];
+    const handleFor = (ws: PaseoWorkspace) => makeHandle(ws, {
+      onSetLabel: async name => {
+        labeled.push([ws.id, name]);
+        return { labels: [name] };
+      },
+    });
+    let saved: PaseoWorkspace;
     const paseoCreateDir: WorkspacePrepPaseoApi = {
       projects: {
         async list() {
@@ -1292,7 +1385,8 @@ describe("prepareInvestigationWorkspace", () => {
         async create(options) {
           createdOptions.push(options);
           const ws = makeWorkspace({
-            id: "ws-ops-dir",
+            id: options.workspaceId!,
+            metadata: options.metadata,
             projectId: "proj-ops",
             projectDisplayName: "Ops Runbooks",
             projectRootPath: canonicalOpsDir,
@@ -1301,21 +1395,10 @@ describe("prepareInvestigationWorkspace", () => {
             projectKind: "non_git",
             name: "ops-runbooks",
           });
-          return makeHandle(ws);
+          saved = ws;
+          return handleFor(ws);
         },
-        ref(workspace) {
-          const id = typeof workspace === "string" ? workspace : workspace.id;
-          return makeHandle(
-            makeWorkspace({
-              id,
-              projectId: "proj-ops",
-              projectRootPath: canonicalOpsDir,
-              workspaceDirectory: canonicalOpsDir,
-              workspaceKind: "directory",
-              projectKind: "non_git",
-            }),
-          );
-        },
+        ref() { return makeHandle(saved); },
         async archive(workspace) {
           const id = typeof workspace === "string" ? workspace : workspace.id;
           return { requestId: "a", workspaceId: id, archivedAt: null, error: null };
@@ -1324,20 +1407,29 @@ describe("prepareInvestigationWorkspace", () => {
     };
 
     const created = await prepareInvestigationWorkspace({
+      runId: "test",
       projectId: "proj-ops",
+      workspaceLabel: "  运维  调查  ",
       title: "Check remote staging health",
       paseo: paseoCreateDir,
     });
 
     assert.equal(createdOptions.length, 1);
     assert.equal(createdOptions[0]!.source.kind, "directory");
-    assert.equal(created.workspaceId, "ws-ops-dir");
+    assert.equal(created.workspaceId, createdOptions[0]!.workspaceId);
     assert.equal(created.cwd, canonicalOpsDir);
     assert.equal(created.isGitRepo, false);
     assert.equal(created.branch, null);
     assert.equal(created.baseSha, null);
     assert.equal(created.worktreeIsolated, false);
     assert.deepEqual(created.verificationCommands, ["pytest"]);
+    assert.equal(created.workspaceLabel, "运维 调查");
+    for (const workspaceLabel of ["", null]) {
+      const disabled = await prepareInvestigationWorkspace({
+        runId: "disabled", projectId: "proj-ops", title: "No label", workspaceLabel, paseo: paseoCreateDir,
+      });
+      assert.equal(disabled.workspaceLabel, null);
+    }
 
     let openCalls = 0;
     const reusableRootWs = makeWorkspace({
@@ -1359,13 +1451,13 @@ describe("prepareInvestigationWorkspace", () => {
         },
         async open() {
           openCalls += 1;
-          throw new Error("should reuse listed root workspace");
+          throw new Error("unexpected open");
         },
         async create() {
-          throw new Error("should reuse listed root workspace");
+          return handleFor(reusableRootWs);
         },
         ref() {
-          return makeHandle(reusableRootWs);
+          return handleFor(reusableRootWs);
         },
         async archive(workspace) {
           const id = typeof workspace === "string" ? workspace : workspace.id;
@@ -1374,17 +1466,26 @@ describe("prepareInvestigationWorkspace", () => {
       },
     };
 
-    const reused = await prepareInvestigationWorkspace({
-      projectId: "proj-ops",
-      title: "Reuse existing workspace",
-      paseo: paseoReuse,
+    const attempt = () => prepareInvestigationWorkspace({
+      runId: "other", projectId: "proj-ops", title: "New task", paseo: paseoReuse,
     });
+    await assert.rejects(attempt, /拒绝复用/);
+    paseoReuse.workspaces.create = async options => {
+      saved = { ...reusableRootWs, id: options.workspaceId!, metadata: options.metadata };
+      return handleFor(saved);
+    };
+    paseoReuse.workspaces.ref = () => makeHandle({ ...saved, metadata: {} });
+    await assert.rejects(attempt, /任务归属/);
+    paseoReuse.workspaces.ref = () => makeHandle({ ...saved, metadata: {
+      ...saved.metadata, "paseo-plus.factory.runId": "different",
+    } });
+    await assert.rejects(attempt, /任务归属/);
+    assert.deepEqual(labeled, [[created.workspaceId, "运维 调查"]]);
     assert.equal(openCalls, 0);
-    assert.equal(reused.workspaceId, "ws-ops-existing");
-    assert.equal(reused.worktreeIsolated, false);
   });
 
-  test("opens lightweight workspace via paseo.workspaces.open for Git project without creating worktree and rejects invalid inputs", async () => {
+  test("creates a directory workspace for Git projects and nested sources and rejects invalid inputs", async () => {
+    const created = new Map<string, PaseoWorkspace>();
     const repoDir = await createGitRepo({ "go.mod": "module example.com/app\n" });
     const nestedNonGit = join(repoDir, "docs-only");
     await mkdir(nestedNonGit, { recursive: true });
@@ -1451,12 +1552,17 @@ describe("prepareInvestigationWorkspace", () => {
           assert.equal(cwd, repoDir);
           return makeHandle(openedWs);
         },
-        async create() {
+        async create(options) {
           createCalls += 1;
-          throw new Error("should not call create when open succeeds");
+          assert.equal(options.source.kind, "directory");
+          const source = options.source.path === repoDir ? openedWs : nestedWs;
+          const ws = { ...source, id: options.workspaceId!, metadata: options.metadata };
+          created.set(ws.id, ws);
+          return makeHandle(ws);
         },
         ref(workspace) {
           const id = typeof workspace === "string" ? workspace : workspace.id;
+          if (created.has(id)) return makeHandle(created.get(id)!);
           if (id === "ws-archived") return makeHandle(archivedWs);
           if (id === "ws-nested") return makeHandle(nestedWs);
           return makeHandle(openedWs, { onRefresh: async () => null });
@@ -1469,18 +1575,20 @@ describe("prepareInvestigationWorkspace", () => {
     };
 
     const opened = await prepareInvestigationWorkspace({
+      runId: "test",
       projectId: "proj-git",
       title: "Plan Go refactor",
       paseo,
     });
-    assert.equal(openCalls, 1);
-    assert.equal(createCalls, 0);
-    assert.equal(opened.workspaceId, "ws-opened-root");
+    assert.equal(openCalls, 0);
+    assert.equal(createCalls, 1);
+    assert.notEqual(opened.workspaceId, "ws-opened-root");
     assert.equal(opened.isGitRepo, true);
     assert.equal(opened.worktreeIsolated, false);
     assert.deepEqual(opened.verificationCommands, ["go test ./..."]);
 
     const nested = await prepareInvestigationWorkspace({
+      runId: "test",
       workspaceId: "ws-nested",
       title: "Read docs subdir",
       paseo,
@@ -1490,27 +1598,27 @@ describe("prepareInvestigationWorkspace", () => {
     assert.equal(nested.worktreeIsolated, false);
 
     await assert.rejects(
-      () => prepareInvestigationWorkspace({ title: "No target", paseo }),
+      () => prepareInvestigationWorkspace({ runId: "test", title: "No target", paseo }),
       (err: unknown) => err instanceof WorkspacePrepError && err.code === "INVALID_INPUT",
     );
     await assert.rejects(
-      () => prepareInvestigationWorkspace({ projectId: "proj-git", title: "  ", paseo }),
+      () => prepareInvestigationWorkspace({ runId: "test", projectId: "proj-git", title: "  ", paseo }),
       (err: unknown) => err instanceof WorkspacePrepError && err.code === "INVALID_INPUT",
     );
     await assert.rejects(
-      () => prepareInvestigationWorkspace({ workspaceId: "ws-missing", title: "Test", paseo }),
+      () => prepareInvestigationWorkspace({ runId: "test", workspaceId: "ws-missing", title: "Test", paseo }),
       (err: unknown) => err instanceof WorkspacePrepError && err.code === "WORKSPACE_NOT_FOUND",
     );
     await assert.rejects(
-      () => prepareInvestigationWorkspace({ workspaceId: "ws-archived", title: "Test", paseo }),
+      () => prepareInvestigationWorkspace({ runId: "test", workspaceId: "ws-archived", title: "Test", paseo }),
       (err: unknown) => err instanceof WorkspacePrepError && err.code === "WORKSPACE_NOT_FOUND",
     );
     await assert.rejects(
-      () => prepareInvestigationWorkspace({ projectId: "proj-unknown", title: "Test", paseo }),
+      () => prepareInvestigationWorkspace({ runId: "test", projectId: "proj-unknown", title: "Test", paseo }),
       (err: unknown) => err instanceof WorkspacePrepError && err.code === "PROJECT_NOT_FOUND",
     );
     await assert.rejects(
-      () => prepareInvestigationWorkspace({ projectId: "proj-missing-dir", title: "Test", paseo }),
+      () => prepareInvestigationWorkspace({ runId: "test", projectId: "proj-missing-dir", title: "Test", paseo }),
       (err: unknown) => err instanceof WorkspacePrepError && err.code === "INVALID_DIRECTORY",
     );
   });

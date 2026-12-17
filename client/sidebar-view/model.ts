@@ -4,7 +4,7 @@ import type {
   PluginWorkspaceSnapshot,
   WorkspaceIndicator,
 } from "@getpaseo/plugin";
-import { FACTORY_RUN_LABEL } from "../../shared/factory";
+import { FACTORY_RUN_LABEL, FACTORY_SLOT_LABEL, FACTORY_SLOTS } from "../../shared/factory";
 import type { SidebarGroupingMode, SidebarViewSettings } from "../../shared/sidebar-view";
 
 export const UNGROUPED_KEY = "prefix:__ungrouped__";
@@ -504,7 +504,7 @@ export function compareWorkspacesByActivity(
 }
 
 export function isAgentUnread(agent: AgentUnreadInput): boolean {
-  if (agent.background || !agent.requiresAttention) {
+  if (agent.background || !agent.requiresAttention || isFactoryRunAgent(agent.labels)) {
     return false;
   }
   if (agent.status === "closed") {
@@ -525,18 +525,22 @@ export function isAgentUnread(agent: AgentUnreadInput): boolean {
 export function isWorkspaceUnread(
   workspace: WorkspaceUnreadInput,
   unreadAgentWorkspaceKeys?: ReadonlySet<string>,
+  factoryAgentWorkspaceKeys?: ReadonlySet<string>,
 ): boolean {
   if (workspace.background) {
     return false;
   }
-  if (
+  if (unreadAgentWorkspaceKeys?.has(workspace.ref.key)) {
+    return true;
+  }
+  if (factoryAgentWorkspaceKeys?.has(workspace.ref.key)) {
+    return false;
+  }
+  return (
     workspace.indicator === "needs_input" ||
     workspace.indicator === "failed" ||
     workspace.indicator === "attention"
-  ) {
-    return true;
-  }
-  return unreadAgentWorkspaceKeys?.has(workspace.ref.key) ?? false;
+  );
 }
 
 export function compareUnreadWorkspaces(
@@ -560,7 +564,21 @@ export function isFactoryRunAgent(
   labels: Readonly<Record<string, string>> | null | undefined,
 ): boolean {
   const runId = labels?.[FACTORY_RUN_LABEL];
-  return typeof runId === "string" && runId.trim().length > 0;
+  const legacyRunId = labels?.["paseo-plus.factory-v2-run"];
+  return (
+    (typeof runId === "string" && runId.trim().length > 0) ||
+    (typeof legacyRunId === "string" && legacyRunId.trim().length > 0) ||
+    FACTORY_SLOTS.some(
+      (slot) =>
+        slot === labels?.[FACTORY_SLOT_LABEL] || slot === labels?.["paseo-plus.factory-v2-slot"],
+    )
+  );
+}
+
+export function isOpenFactoryRunAgent(
+  agent: Pick<PluginAgentSnapshot, "status" | "labels">,
+): boolean {
+  return agent.status !== "closed" && isFactoryRunAgent(agent.labels);
 }
 
 export function isAgentRunningForSidebar(agent: AgentRunningInput): boolean {
@@ -605,6 +623,7 @@ export function isWorkspaceRunning(
   workspace: WorkspaceUnreadInput,
   runningAgentWorkspaceKeys?: ReadonlySet<string>,
   excludedWorkspaceKeys?: ReadonlySet<string>,
+  factoryAgentWorkspaceKeys?: ReadonlySet<string>,
 ): boolean {
   if (workspace.background) {
     return false;
@@ -612,7 +631,7 @@ export function isWorkspaceRunning(
   if (excludedWorkspaceKeys?.has(workspace.ref.key)) {
     return false;
   }
-  if (workspace.indicator === "running") {
+  if (workspace.indicator === "running" && !factoryAgentWorkspaceKeys?.has(workspace.ref.key)) {
     return true;
   }
   return runningAgentWorkspaceKeys?.has(workspace.ref.key) ?? false;
