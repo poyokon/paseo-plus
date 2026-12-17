@@ -36,8 +36,10 @@ export type CreateRunV2Input = {
   baseSha?: string | null;
   executionKind?: FactoryV2ExecutionKind;
   worktreeIsolated?: boolean;
-  dockerEnvId?: string | null;
-  dockerEnvName?: string | null;
+  previewEnvId?: string | null;
+  previewEnvName?: string | null;
+  stagingEnvId?: string | null;
+  stagingEnvName?: string | null;
   leadAgentId?: string | null;
   confirmedConstraints?: string[];
   planNote?: string | null;
@@ -158,8 +160,10 @@ export function createRunV2(input: CreateRunV2Input, nowIso: string): FactoryRun
     cwd: input.cwd,
     executionKind: input.executionKind ?? "git-code",
     worktreeIsolated: input.worktreeIsolated ?? false,
-    dockerEnvId: input.dockerEnvId ?? null,
-    dockerEnvName: input.dockerEnvName ?? null,
+    previewEnvId: input.previewEnvId ?? null,
+    previewEnvName: input.previewEnvName ?? null,
+    stagingEnvId: input.stagingEnvId ?? null,
+    stagingEnvName: input.stagingEnvName ?? null,
     branch: input.branch ?? null,
     baseSha: input.baseSha ?? null,
     title,
@@ -173,6 +177,7 @@ export function createRunV2(input: CreateRunV2Input, nowIso: string): FactoryRun
     build: null,
     checkRuns: [],
     preview: null,
+    stagingDeployment: null,
     review: null,
     reworkRound: 0,
     maxRework,
@@ -417,6 +422,36 @@ export function recordPreview(
     parsedPreview.url
       ? `预览就绪 (${parsedPreview.source})：${parsedPreview.url}`
       : `预览状态：${parsedPreview.status}${parsedPreview.note ? `（${parsedPreview.note}）` : ""}`,
+    nowIso,
+  );
+  return next;
+}
+
+export function recordStagingDeployment(
+  run: FactoryRunV2,
+  deployment: FactoryV2Preview,
+  stagingEnvId: string,
+  stagingEnvName: string,
+  nowIso: string,
+): FactoryRunV2 {
+  if (run.phase === "canceled") {
+    throw new Error("已放弃的任务不能发布到 Staging 环境");
+  }
+  if (run.phase !== "review" && run.phase !== "done") {
+    throw new Error("仅验收就绪或已完成的稳定版本才能发布到 Staging 环境");
+  }
+  const parsed = FactoryV2PreviewSchema.parse(deployment);
+  const next = cloneNext(run, nowIso);
+  next.stagingEnvId = stagingEnvId;
+  next.stagingEnvName = stagingEnvName;
+  next.stagingDeployment = parsed;
+  appendEvent(
+    next,
+    "host",
+    "staging_deployed",
+    parsed.url
+      ? `Staging (${stagingEnvName}) 发布成功：${parsed.url}`
+      : `Staging (${stagingEnvName}) 状态：${parsed.status}${parsed.note ? `（${parsed.note}）` : ""}`,
     nowIso,
   );
   return next;

@@ -14,6 +14,8 @@ import {
   DEFAULT_FACTORY_V2_SETTINGS,
   FACTORY_V2_DOCKER_MODES,
   FACTORY_V2_DOCKER_MODE_LABELS,
+  FACTORY_V2_DOCKER_ROLES,
+  FACTORY_V2_DOCKER_ROLE_LABELS,
   FACTORY_V2_SLOTS,
   FACTORY_V2_SLOT_LABELS,
   FactoryV2DockerEnvSchema,
@@ -22,6 +24,7 @@ import {
   type FactoryV2DockerEnv,
   type FactoryV2DockerMode,
   type FactoryV2DockerProbeResult,
+  type FactoryV2DockerRole,
   type FactoryV2ProfileInfo,
   type FactoryV2Settings,
   type FactoryV2Slot,
@@ -40,6 +43,11 @@ const SLOT_HINTS: Record<FactoryV2Slot, string> = {
   reviewer: "负责独立把关，建议选与写代码不同的模型。",
 };
 
+const ROLE_DESCRIPTIONS: Record<FactoryV2DockerRole, string> = {
+  preview: "每次代码改动后自动部署实时预览，方便开发与复核阶段快速验证。",
+  staging: "仅在版本稳定后手动发布，长期对外提供测试验证，开发过程不会覆盖。",
+};
+
 const PREVIEW_TTL_OPTIONS = [
   { value: "30", label: "30 分钟" },
   { value: "60", label: "1 小时" },
@@ -53,14 +61,14 @@ function formatProfileOptionLabel(profile: FactoryV2ProfileInfo): string {
   return modelPart ? `${profile.name} · ${modelPart}` : profile.name;
 }
 
-function makeEnvId(name: string, existing: readonly FactoryV2DockerEnv[]): string {
+function makeEnvId(name: string, role: FactoryV2DockerRole, existing: readonly FactoryV2DockerEnv[]): string {
   const slug = name
     .trim()
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, "-")
     .replace(/^-+|-+$/g, "")
     .slice(0, 24);
-  const base = slug || `docker-${Date.now().toString(36)}`;
+  const base = slug || `${role}-${Date.now().toString(36)}`;
   const taken = new Set(existing.map((item) => item.id));
   if (!taken.has(base)) return base;
   for (let i = 2; i < 100; i += 1) {
@@ -97,6 +105,7 @@ function createV2SettingsQueue(
 function DockerEnvEditor({
   theme,
   initial,
+  defaultRole,
   existingEnvs,
   readOnly,
   onSave,
@@ -105,6 +114,7 @@ function DockerEnvEditor({
 }: {
   theme: PluginSurfaceProps["theme"];
   initial: FactoryV2DockerEnv | null;
+  defaultRole: FactoryV2DockerRole;
   existingEnvs: readonly FactoryV2DockerEnv[];
   readOnly: boolean;
   onSave(env: FactoryV2DockerEnv): void;
@@ -112,6 +122,7 @@ function DockerEnvEditor({
   onProbe(env: FactoryV2DockerEnv): Promise<FactoryV2DockerProbeResult>;
 }) {
   const t = createUiTokens(theme);
+  const [role, setRole] = useState<FactoryV2DockerRole>(initial?.role ?? defaultRole);
   const [name, setName] = useState(initial?.name ?? "");
   const [mode, setMode] = useState<FactoryV2DockerMode>(initial?.mode ?? "ssh");
   const [sshHost, setSshHost] = useState(initial?.sshHost ?? "");
@@ -137,8 +148,9 @@ function DockerEnvEditor({
     }
     setFormError(null);
     return FactoryV2DockerEnvSchema.parse({
-      id: initial?.id ?? makeEnvId(cleanName, existingEnvs),
+      id: initial?.id ?? makeEnvId(cleanName, role, existingEnvs),
       name: cleanName,
+      role,
       mode,
       sshHost: mode === "ssh" ? sshHost.trim() : "",
       baseDir: baseDir.trim() || "/var/tmp/paseo-factory-runs",
@@ -193,8 +205,45 @@ function DockerEnvEditor({
       }}
     >
       <Text style={{ color: t.foreground, fontSize: 13, fontWeight: "700" }}>
-        {initial ? `编辑环境 · ${initial.name}` : "新增 Docker 环境"}
+        {initial ? `编辑环境 · ${initial.name}` : `新增 ${FACTORY_V2_DOCKER_ROLE_LABELS[role]}`}
       </Text>
+
+      <View style={{ gap: space.xs }}>
+        <Text style={{ color: t.muted, fontSize: font.small, fontWeight: "600" }}>环境用途</Text>
+        <View style={row}>
+          {FACTORY_V2_DOCKER_ROLES.map((item) => {
+            const selected = role === item;
+            return (
+              <Pressable
+                key={item}
+                accessibilityRole="button"
+                accessibilityState={{ selected }}
+                disabled={readOnly}
+                onPress={() => setRole(item)}
+                style={({ pressed }) => ({
+                  paddingHorizontal: 12,
+                  paddingVertical: 6,
+                  borderRadius: radius.small,
+                  borderWidth: stroke.thin,
+                  borderColor: selected ? t.foreground : t.border,
+                  backgroundColor: selected ? t.foreground : t.surface1,
+                  opacity: readOnly ? 0.45 : pressed ? 0.8 : 1,
+                })}
+              >
+                <Text
+                  style={{
+                    color: selected ? t.surface0 : t.foreground,
+                    fontSize: font.small,
+                    fontWeight: selected ? "600" : "400",
+                  }}
+                >
+                  {FACTORY_V2_DOCKER_ROLE_LABELS[item]}
+                </Text>
+              </Pressable>
+            );
+          })}
+        </View>
+      </View>
 
       <View style={{ gap: space.xs }}>
         <Text style={{ color: t.muted, fontSize: font.small, fontWeight: "600" }}>环境名称</Text>
@@ -202,7 +251,7 @@ function DockerEnvEditor({
           accessibilityLabel="Docker 环境名称"
           value={name}
           onChangeText={setName}
-          placeholder="例如：zy-test-vm 或 本机 Docker"
+          placeholder={role === "preview" ? "例如：zy-preview" : "例如：zy-staging"}
           placeholderTextColor={t.muted}
           editable={!readOnly}
           style={fieldStyle(theme)}
@@ -257,7 +306,7 @@ function DockerEnvEditor({
             onChangeText={setSshHost}
             autoCapitalize="none"
             autoCorrect={false}
-            placeholder="例如：uc-dev 或 dev@10.0.0.12"
+            placeholder={role === "preview" ? "例如：zy-preview-vm" : "例如：zy-staging-vm"}
             placeholderTextColor={t.muted}
             editable={!readOnly}
             style={fieldStyle(theme)}
@@ -288,7 +337,7 @@ function DockerEnvEditor({
           onChangeText={setComposeFile}
           autoCapitalize="none"
           autoCorrect={false}
-          placeholder="例如：compose.yaml 或 docker-compose.test.yml"
+          placeholder="例如：compose.yaml"
           placeholderTextColor={t.muted}
           editable={!readOnly}
           style={fieldStyle(theme)}
@@ -311,14 +360,14 @@ function DockerEnvEditor({
       </View>
 
       <View style={{ gap: space.xs }}>
-        <Text style={{ color: t.muted, fontSize: font.small, fontWeight: "600" }}>预览域名（可选）</Text>
+        <Text style={{ color: t.muted, fontSize: font.small, fontWeight: "600" }}>访问域名（可选）</Text>
         <TextInput
-          accessibilityLabel="Docker 预览域名"
+          accessibilityLabel="Docker 访问域名"
           value={previewDomain}
           onChangeText={setPreviewDomain}
           autoCapitalize="none"
           autoCorrect={false}
-          placeholder="例如：preview.example.com"
+          placeholder={role === "preview" ? "例如：preview.example.com" : "例如：staging.example.com"}
           placeholderTextColor={t.muted}
           editable={!readOnly}
           style={fieldStyle(theme)}
@@ -331,20 +380,22 @@ function DockerEnvEditor({
           accessibilityLabel="Docker 环境说明"
           value={notes}
           onChangeText={setNotes}
-          placeholder="例如：含 PostgreSQL 15 + Redis 7，测试库可重置"
+          placeholder="例如：含 PostgreSQL 15 + Redis 7"
           placeholderTextColor={t.muted}
           editable={!readOnly}
           style={fieldStyle(theme)}
         />
       </View>
 
-      <SettingsSelect
-        label="预览保留时长"
-        value={ttlMinutes}
-        options={PREVIEW_TTL_OPTIONS}
-        disabled={readOnly}
-        onValueChange={setTtlMinutes}
-      />
+      {role === "preview" ? (
+        <SettingsSelect
+          label="预览保留时长"
+          value={ttlMinutes}
+          options={PREVIEW_TTL_OPTIONS}
+          disabled={readOnly}
+          onValueChange={setTtlMinutes}
+        />
+      ) : null}
 
       {formError ? <Notice theme={theme} tone="danger" message={formError} /> : null}
 
@@ -390,6 +441,161 @@ function DockerEnvEditor({
   );
 }
 
+function DockerRoleGroup({
+  theme,
+  role,
+  envs,
+  readOnly,
+  probingId,
+  probeById,
+  onAdd,
+  onEdit,
+  onDelete,
+  onProbe,
+}: {
+  theme: PluginSurfaceProps["theme"];
+  role: FactoryV2DockerRole;
+  envs: readonly FactoryV2DockerEnv[];
+  readOnly: boolean;
+  probingId: string | null;
+  probeById: Record<string, FactoryV2DockerProbeResult>;
+  onAdd(): void;
+  onEdit(env: FactoryV2DockerEnv): void;
+  onDelete(envId: string): void;
+  onProbe(env: FactoryV2DockerEnv): void;
+}) {
+  const t = createUiTokens(theme);
+  return (
+    <View
+      style={{
+        backgroundColor: t.surface1,
+        borderWidth: stroke.thin,
+        borderColor: t.border,
+        borderRadius: 10,
+        overflow: "hidden",
+      }}
+    >
+      <View
+        style={{
+          flexDirection: "row",
+          alignItems: "center",
+          justifyContent: "space-between",
+          paddingHorizontal: 14,
+          paddingVertical: 11,
+          borderBottomWidth: stroke.thin,
+          borderBottomColor: t.border,
+          gap: space.sm,
+        }}
+      >
+        <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+          <Text style={{ color: t.foreground, fontSize: 13, fontWeight: "700" }}>
+            {FACTORY_V2_DOCKER_ROLE_LABELS[role]}
+          </Text>
+          <Text style={{ color: t.muted, fontSize: 11, lineHeight: 16 }}>
+            {ROLE_DESCRIPTIONS[role]}
+          </Text>
+        </View>
+        <Button
+          theme={theme}
+          size="sm"
+          variant="secondary"
+          icon="Plus"
+          label={role === "preview" ? "新增 Preview" : "新增 Staging"}
+          disabled={readOnly}
+          onPress={onAdd}
+        />
+      </View>
+
+      {envs.length === 0 ? (
+        <View style={{ paddingHorizontal: 14, paddingVertical: 12 }}>
+          <Text style={{ color: t.muted, fontSize: font.small }}>
+            {role === "preview" ? "暂未配置 Preview 环境" : "暂未配置 Staging 环境"}
+          </Text>
+        </View>
+      ) : (
+        envs.map((env, idx) => {
+          const probe = probeById[env.id];
+          const isProbing = probingId === env.id;
+          const meta = [
+            FACTORY_V2_DOCKER_MODE_LABELS[env.mode],
+            env.mode === "ssh" ? env.sshHost : null,
+            env.baseDir,
+            env.previewDomain || null,
+            env.networkName ? `net:${env.networkName}` : null,
+          ]
+            .filter(Boolean)
+            .join(" · ");
+          return (
+            <View
+              key={env.id}
+              style={{
+                paddingHorizontal: 14,
+                paddingVertical: 11,
+                borderTopWidth: idx > 0 ? stroke.thin : 0,
+                borderTopColor: t.border,
+                gap: 6,
+              }}
+            >
+              <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: space.sm }}>
+                <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs, flex: 1, minWidth: 0 }}>
+                  <Icon name="Server" size={14} color={t.muted} />
+                  <Text numberOfLines={1} style={{ color: t.foreground, fontSize: 13, fontWeight: "700", flexShrink: 1 }}>
+                    {env.name}
+                  </Text>
+                </View>
+                <View style={row}>
+                  <Button
+                    theme={theme}
+                    size="sm"
+                    variant="secondary"
+                    label={isProbing ? "测试中…" : "测试连通"}
+                    disabled={readOnly || Boolean(probingId)}
+                    onPress={() => onProbe(env)}
+                  />
+                  <Button
+                    theme={theme}
+                    size="sm"
+                    variant="ghost"
+                    label="编辑"
+                    disabled={readOnly}
+                    onPress={() => onEdit(env)}
+                  />
+                  <Button
+                    theme={theme}
+                    size="sm"
+                    variant="ghost"
+                    label="删除"
+                    disabled={readOnly}
+                    onPress={() => onDelete(env.id)}
+                  />
+                </View>
+              </View>
+
+              <Text numberOfLines={1} style={{ color: t.muted, fontSize: 12 }}>
+                {meta}
+              </Text>
+
+              {probe ? (
+                <Text
+                  style={{
+                    color: probe.ok ? t.success : t.danger,
+                    fontSize: 12,
+                    fontWeight: "500",
+                  }}
+                >
+                  {probe.ok ? "✓ " : "✗ "}
+                  {probe.message}
+                  {probe.durationMs > 0 ? ` (${probe.durationMs}ms)` : ""}
+                </Text>
+              ) : null}
+            </View>
+          );
+        })
+      )}
+    </View>
+  );
+}
+
 export function FactoryV2SettingsScreen({ theme, layout }: PluginSurfaceProps) {
   const t = createUiTokens(theme);
   const toast = useToast();
@@ -398,7 +604,7 @@ export function FactoryV2SettingsScreen({ theme, layout }: PluginSurfaceProps) {
   const settings = useSettings(factoryV2Settings);
   const [pending, setPending] = useState<Partial<FactoryV2Settings>[]>([]);
   const [editingEnv, setEditingEnv] = useState<FactoryV2DockerEnv | null>(null);
-  const [creatingEnv, setCreatingEnv] = useState(false);
+  const [creatingRole, setCreatingRole] = useState<FactoryV2DockerRole | null>(null);
   const [probingId, setProbingId] = useState<string | null>(null);
   const [probeById, setProbeById] = useState<Record<string, FactoryV2DockerProbeResult>>({});
   const [enqueue] = useState(() =>
@@ -458,26 +664,14 @@ export function FactoryV2SettingsScreen({ theme, layout }: PluginSurfaceProps) {
     const nextList = exists
       ? values.dockerEnvironments.map((item) => (item.id === env.id ? env : item))
       : [...values.dockerEnvironments, env];
-    update({
-      dockerEnvironments: nextList,
-      defaultDockerEnvId: values.defaultDockerEnvId ?? env.id,
-    });
-    setCreatingEnv(false);
+    update({ dockerEnvironments: nextList });
+    setCreatingRole(null);
     setEditingEnv(null);
   }
 
   function removeDockerEnv(envId: string) {
-    const nextList = values.dockerEnvironments.filter((item) => item.id !== envId);
-    const nextDefault =
-      values.defaultDockerEnvId === envId ? (nextList[0]?.id ?? null) : values.defaultDockerEnvId;
-    const nextProjectMap: Record<string, string> = {};
-    for (const [projectId, mappedId] of Object.entries(values.projectDockerEnvIds)) {
-      if (mappedId !== envId) nextProjectMap[projectId] = mappedId;
-    }
     update({
-      dockerEnvironments: nextList,
-      defaultDockerEnvId: nextDefault,
-      projectDockerEnvIds: nextProjectMap,
+      dockerEnvironments: values.dockerEnvironments.filter((item) => item.id !== envId),
     });
   }
 
@@ -496,6 +690,8 @@ export function FactoryV2SettingsScreen({ theme, layout }: PluginSurfaceProps) {
   };
   const bindingOverview = slotBindingSummaryV2(feed.profiles, effectiveBindings);
   const dockerEnvs = values.dockerEnvironments;
+  const previewEnvs = dockerEnvs.filter((env) => env.role === "preview");
+  const stagingEnvs = dockerEnvs.filter((env) => env.role === "staging");
 
   return (
     <SettingsPage theme={theme} layout={layout}>
@@ -508,13 +704,7 @@ export function FactoryV2SettingsScreen({ theme, layout }: PluginSurfaceProps) {
           <SettingsSection title="模型分配">
             <View style={{ ...row, paddingHorizontal: 2 }}>
               <StatusDot theme={theme} tone={bindingOverview.isDualModel ? "success" : "muted"} size={6} />
-              <Text
-                style={{
-                  color: t.muted,
-                  fontSize: font.small,
-                  flexShrink: 1,
-                }}
-              >
+              <Text style={{ color: t.muted, fontSize: font.small, flexShrink: 1 }}>
                 {bindingOverview.summaryText}
               </Text>
             </View>
@@ -553,176 +743,61 @@ export function FactoryV2SettingsScreen({ theme, layout }: PluginSurfaceProps) {
             </SettingsCard>
           </SettingsSection>
 
-          <SettingsSection
-            title="Docker 环境"
-            trailing={
-              !creatingEnv && !editingEnv ? (
-                <Button
-                  theme={theme}
-                  size="sm"
-                  variant="secondary"
-                  icon="Plus"
-                  label="新增环境"
-                  disabled={readOnly}
-                  onPress={() => {
-                    setEditingEnv(null);
-                    setCreatingEnv(true);
-                  }}
-                />
-              ) : null
-            }
-          >
-            {creatingEnv || editingEnv ? (
+          <SettingsSection title="Docker 环境">
+            {creatingRole || editingEnv ? (
               <DockerEnvEditor
-                key={editingEnv?.id ?? "__new__"}
+                key={editingEnv?.id ?? `__new__:${creatingRole}`}
                 theme={theme}
                 initial={editingEnv}
+                defaultRole={creatingRole ?? "preview"}
                 existingEnvs={dockerEnvs}
                 readOnly={readOnly}
                 onSave={upsertDockerEnv}
                 onCancel={() => {
-                  setCreatingEnv(false);
+                  setCreatingRole(null);
                   setEditingEnv(null);
                 }}
                 onProbe={(env) => feed.probeDocker(env)}
               />
             ) : null}
 
-            {dockerEnvs.length === 0 ? (
-              <View
-                style={{
-                  backgroundColor: t.surface1,
-                  borderWidth: stroke.thin,
-                  borderColor: t.border,
-                  borderRadius: 10,
-                  padding: 14,
-                  gap: 6,
-                }}
-              >
-                <Text style={{ color: t.foreground, fontSize: 13, fontWeight: "600" }}>
-                  暂未配置 Docker 环境
-                </Text>
-                <Text style={{ color: t.muted, fontSize: font.small, lineHeight: 19 }}>
-                  配置本机或 SSH 远端 Docker 测试机后，新建软件工厂任务时可直接指定目标环境进行自动化部署与验证。
-                </Text>
-              </View>
-            ) : (
-              <View
-                style={{
-                  backgroundColor: t.surface1,
-                  borderWidth: stroke.thin,
-                  borderColor: t.border,
-                  borderRadius: 10,
-                  overflow: "hidden",
-                }}
-              >
-                {dockerEnvs.map((env, idx) => {
-                  const isDefault = values.defaultDockerEnvId === env.id;
-                  const probe = probeById[env.id];
-                  const isProbing = probingId === env.id;
-                  const meta = [
-                    FACTORY_V2_DOCKER_MODE_LABELS[env.mode],
-                    env.mode === "ssh" ? env.sshHost : null,
-                    env.baseDir,
-                    env.networkName ? `net:${env.networkName}` : null,
-                  ]
-                    .filter(Boolean)
-                    .join(" · ");
-                  return (
-                    <View
-                      key={env.id}
-                      style={{
-                        paddingHorizontal: 14,
-                        paddingVertical: 12,
-                        borderTopWidth: idx > 0 ? stroke.thin : 0,
-                        borderTopColor: t.border,
-                        gap: 8,
-                      }}
-                    >
-                      <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: space.sm }}>
-                        <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs, flex: 1, minWidth: 0 }}>
-                          <Icon name="Server" size={14} color={t.muted} />
-                          <Text numberOfLines={1} style={{ color: t.foreground, fontSize: 13, fontWeight: "700", flexShrink: 1 }}>
-                            {env.name}
-                          </Text>
-                          {isDefault ? (
-                            <View
-                              style={{
-                                backgroundColor: t.surface2,
-                                borderWidth: stroke.thin,
-                                borderColor: t.border,
-                                paddingHorizontal: 6,
-                                paddingVertical: 1,
-                                borderRadius: radius.small,
-                              }}
-                            >
-                              <Text style={{ color: t.foreground, fontSize: 11, fontWeight: "600" }}>默认</Text>
-                            </View>
-                          ) : null}
-                        </View>
-                        <View style={row}>
-                          <Button
-                            theme={theme}
-                            size="sm"
-                            variant="secondary"
-                            label={isProbing ? "测试中…" : "测试连通"}
-                            disabled={readOnly || Boolean(probingId)}
-                            onPress={() => void probeEnvByRow(env)}
-                          />
-                          {!isDefault ? (
-                            <Button
-                              theme={theme}
-                              size="sm"
-                              variant="ghost"
-                              label="设为默认"
-                              disabled={readOnly}
-                              onPress={() => update({ defaultDockerEnvId: env.id })}
-                            />
-                          ) : null}
-                          <Button
-                            theme={theme}
-                            size="sm"
-                            variant="ghost"
-                            label="编辑"
-                            disabled={readOnly}
-                            onPress={() => {
-                              setCreatingEnv(false);
-                              setEditingEnv(env);
-                            }}
-                          />
-                          <Button
-                            theme={theme}
-                            size="sm"
-                            variant="ghost"
-                            label="删除"
-                            disabled={readOnly}
-                            onPress={() => removeDockerEnv(env.id)}
-                          />
-                        </View>
-                      </View>
+            <DockerRoleGroup
+              theme={theme}
+              role="preview"
+              envs={previewEnvs}
+              readOnly={readOnly}
+              probingId={probingId}
+              probeById={probeById}
+              onAdd={() => {
+                setEditingEnv(null);
+                setCreatingRole("preview");
+              }}
+              onEdit={(env) => {
+                setCreatingRole(null);
+                setEditingEnv(env);
+              }}
+              onDelete={removeDockerEnv}
+              onProbe={(env) => void probeEnvByRow(env)}
+            />
 
-                      <Text numberOfLines={1} style={{ color: t.muted, fontSize: 12 }}>
-                        {meta}
-                      </Text>
-
-                      {probe ? (
-                        <Text
-                          style={{
-                            color: probe.ok ? t.success : t.danger,
-                            fontSize: 12,
-                            fontWeight: "500",
-                          }}
-                        >
-                          {probe.ok ? "✓ " : "✗ "}
-                          {probe.message}
-                          {probe.durationMs > 0 ? ` (${probe.durationMs}ms)` : ""}
-                        </Text>
-                      ) : null}
-                    </View>
-                  );
-                })}
-              </View>
-            )}
+            <DockerRoleGroup
+              theme={theme}
+              role="staging"
+              envs={stagingEnvs}
+              readOnly={readOnly}
+              probingId={probingId}
+              probeById={probeById}
+              onAdd={() => {
+                setEditingEnv(null);
+                setCreatingRole("staging");
+              }}
+              onEdit={(env) => {
+                setCreatingRole(null);
+                setEditingEnv(env);
+              }}
+              onDelete={removeDockerEnv}
+              onProbe={(env) => void probeEnvByRow(env)}
+            />
           </SettingsSection>
 
           <SettingsSection title="习惯与清理">

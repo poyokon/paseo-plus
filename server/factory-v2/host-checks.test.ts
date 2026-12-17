@@ -437,11 +437,11 @@ test("Hybrid preview manager handles unavailable, local-host ready/failed, and r
       {
         id: "preview-vm",
         name: "Preview VM",
+        role: "preview",
         mode: "ssh",
         sshHost: "ssh://dev@preview-vm",
       },
     ],
-    defaultDockerEnvId: "preview-vm",
   });
 
   try {
@@ -603,6 +603,7 @@ test("probeDockerEnvironment checks local and SSH Docker environments safely wit
     const localOk = await manager.probeDockerEnvironment({
       id: "local-1",
       name: "本机 Docker",
+      role: "preview",
       mode: "local",
       sshHost: "",
       baseDir: "/var/tmp/paseo-factory-runs",
@@ -619,10 +620,11 @@ test("probeDockerEnvironment checks local and SSH Docker environments safely wit
 
     const sshOk = await manager.probeDockerEnvironment({
       id: "ssh-1",
-      name: "zy-test-vm",
+      name: "zy-staging-vm",
+      role: "staging",
       mode: "ssh",
       sshHost: "uc-dev",
-      baseDir: "/srv/zy-test",
+      baseDir: "/srv/zy-staging",
       previewDomain: "",
       composeFile: "compose.yaml",
       networkName: "nginx-proxy-manager",
@@ -637,6 +639,7 @@ test("probeDockerEnvironment checks local and SSH Docker environments safely wit
     const badHost = await manager.probeDockerEnvironment({
       id: "ssh-bad",
       name: "Bad",
+      role: "preview",
       mode: "ssh",
       sshHost: "-oProxyCommand=evil",
       baseDir: "/var/tmp/paseo-factory-runs",
@@ -652,6 +655,7 @@ test("probeDockerEnvironment checks local and SSH Docker environments safely wit
     const sshFail = await manager.probeDockerEnvironment({
       id: "ssh-fail",
       name: "Down VM",
+      role: "staging",
       mode: "ssh",
       sshHost: "unreachable-vm",
       baseDir: "/var/tmp/paseo-factory-runs",

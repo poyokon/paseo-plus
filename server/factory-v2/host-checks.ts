@@ -15,7 +15,7 @@ import {
   FactoryV2DockerEnvSchema,
   FactoryV2DockerProbeResultSchema,
   FactoryV2PreviewSchema,
-  resolveDockerEnvV2,
+  resolveDockerEnvByRoleV2,
   type FactoryV2CheckKind,
   type FactoryV2CheckRun,
   type FactoryV2Diff,
@@ -277,9 +277,15 @@ export type HybridPreviewOptions = {
   runId: string;
   cwd: string;
   settings: FactoryV2Settings;
-  dockerEnvId?: string | null;
-  dockerEnv?: FactoryV2DockerEnv | null;
+  previewEnvId?: string | null;
+  previewEnv?: FactoryV2DockerEnv | null;
   signal?: AbortSignal;
+};
+
+export type DeployStagingOptions = {
+  runId: string;
+  cwd: string;
+  stagingEnv: FactoryV2DockerEnv;
 };
 
 export type WorktreeDiffOptions = {
@@ -1461,17 +1467,22 @@ export class HostChecksManager {
       });
     }
 
-    const selectedDocker =
-      options.dockerEnv !== undefined
-        ? options.dockerEnv
-        : resolveDockerEnvV2(options.settings, options.dockerEnvId);
+    const selectedPreview =
+      options.previewEnv !== undefined
+        ? options.previewEnv
+        : resolveDockerEnvByRoleV2(options.settings, "preview", options.previewEnvId);
     const wantsRemoteDocker =
-      Boolean(selectedDocker && selectedDocker.mode === "ssh" && selectedDocker.sshHost.trim().length > 0) &&
+      Boolean(
+        selectedPreview &&
+        selectedPreview.role === "preview" &&
+        selectedPreview.mode === "ssh" &&
+        selectedPreview.sshHost.trim().length > 0,
+      ) &&
       plan.source === "config" &&
       plan.target === "remote-docker";
 
-    if (wantsRemoteDocker && selectedDocker) {
-      const legacySettings = toLegacyRemoteSettings(selectedDocker);
+    if (wantsRemoteDocker && selectedPreview) {
+      const legacySettings = toLegacyRemoteSettings(selectedPreview);
       const existingLease = this.remoteLeases.get(options.runId);
       try {
         const bundle = await collectSyncBundle(
@@ -1542,6 +1553,99 @@ export class HostChecksManager {
         source: "local-host",
         url: null,
         note: `本地预览启动失败（不阻断验收）：${errorMessage(error).slice(0, 260)}`,
+        updatedAt: this.now(),
+      });
+    }
+  }
+
+  async deployStagingEnvironment(options: DeployStagingOptions): Promise<FactoryV2Preview> {
+    const env = FactoryV2DockerEnvSchema.parse(options.stagingEnv);
+    if (env.role !== "staging") {
+      throw new Error(`环境「${env.name}」不是 Staging 环境`);
+    }
+    let plan: ResolvedPreviewPlan;
+    try {
+      plan = await loadFactoryProjectConfig(
+        options.cwd,
+        env.mode === "ssh" ? "remote-docker" : "local",
+        env.mode === "ssh" ? "remote-docker" : "local",
+      );
+    } catch (error) {
+      return FactoryV2PreviewSchema.parse({
+        status: "failed",
+        source: env.mode === "ssh" ? "remote-docker" : "local-host",
+        url: null,
+        note: `读取项目部署配置失败：${errorMessage(error).slice(0, 260)}`,
+        updatedAt: this.now(),
+      });
+    }
+
+    const leaseKey = `staging:${options.runId}`;
+    if (env.mode === "ssh") {
+      if (!env.sshHost.trim()) {
+        throw new Error(`Staging 环境「${env.name}」未配置 SSH Host`);
+      }
+      const legacySettings = toLegacyRemoteSettings(env);
+      const existingLease = this.remoteLeases.get(leaseKey);
+      try {
+        const bundle = await collectSyncBundle(
+          options.cwd,
+          plan.config.preview?.syncExclude ?? [],
+          this.execImpl,
+        );
+        const deployed = await this.remoteDocker.sync(
+          legacySettings,
+          { id: leaseKey, cwd: options.cwd, previewEnv: existingLease?.env ?? null },
+          plan,
+          { files: bundle.files, archiveBytes: bundle.archiveBytes },
+        );
+        this.remoteLeases.set(leaseKey, { env: deployed, settings: legacySettings });
+        return FactoryV2PreviewSchema.parse({
+          status: "ready",
+          source: "remote-docker",
+          url: deployed.previewUrl,
+          note: `Staging（${env.name}）已发布就绪`,
+          updatedAt: this.now(),
+        });
+      } catch (error) {
+        if (error instanceof RemoteLeaseError) {
+          this.remoteLeases.set(leaseKey, { env: error.lease, settings: legacySettings });
+        }
+        return FactoryV2PreviewSchema.parse({
+          status: "failed",
+          source: "remote-docker",
+          url: null,
+          note: `Staging（${env.name}）发布失败：${errorMessage(error).slice(0, 260)}`,
+          updatedAt: this.now(),
+        });
+      }
+    }
+
+    const devCommand = plan.config.preview?.devCommand?.trim();
+    if (!devCommand) {
+      return FactoryV2PreviewSchema.parse({
+        status: "unavailable",
+        source: "local-host",
+        url: null,
+        note: `Staging（${env.name}）未探测到本地启动命令`,
+        updatedAt: this.now(),
+      });
+    }
+    try {
+      const deployed = await this.localRuntime.syncLocalPreview(leaseKey, options.cwd, plan);
+      return FactoryV2PreviewSchema.parse({
+        status: "ready",
+        source: "local-host",
+        url: deployed.previewUrl,
+        note: `Staging（${env.name}）已发布就绪`,
+        updatedAt: this.now(),
+      });
+    } catch (error) {
+      return FactoryV2PreviewSchema.parse({
+        status: "failed",
+        source: "local-host",
+        url: null,
+        note: `Staging（${env.name}）发布失败：${errorMessage(error).slice(0, 260)}`,
         updatedAt: this.now(),
       });
     }

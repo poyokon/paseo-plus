@@ -7,13 +7,14 @@ import {
   FACTORY_V2_SLOT_LABEL,
   FACTORY_V2_SLOT_LABELS,
   FactoryV2SnapshotSchema,
-  resolveDockerEnvV2,
+  resolveDockerEnvByRoleV2,
   type FactoryRunV2,
   type FactoryV2AcceptRunInput,
   type FactoryV2ApprovePlanInput,
   type FactoryV2CheckRun,
   type FactoryV2ControlRunInput,
   type FactoryV2DeleteRunsInput,
+  type FactoryV2DeployStagingInput,
   type FactoryV2Diff,
   type FactoryV2DiffStats,
   type FactoryV2DiscardRunInput,
@@ -64,6 +65,7 @@ import {
   recordPreview,
   recordProgress,
   recordReview,
+  recordStagingDeployment,
   requestChangesFromReview,
   resumeRun,
   retryRun,
@@ -189,26 +191,50 @@ function formatUserConstraintsSection(run: FactoryRunV2): string[] {
   return sections;
 }
 
-function formatDockerEnvSection(dockerEnv: FactoryV2DockerEnv | null): string[] {
-  if (!dockerEnv) return [];
+function describeDockerEnvLines(label: string, env: FactoryV2DockerEnv): string {
   const details = [
-    `- 环境名称：${dockerEnv.name}`,
-    `- 模式：${FACTORY_V2_DOCKER_MODE_LABELS[dockerEnv.mode]}`,
-    ...(dockerEnv.mode === "ssh" && dockerEnv.sshHost ? [`- SSH 主机：${dockerEnv.sshHost}`] : []),
-    ...(dockerEnv.baseDir ? [`- 部署目录：${dockerEnv.baseDir}`] : []),
-    ...(dockerEnv.composeFile ? [`- Compose 文件：${dockerEnv.composeFile}`] : []),
-    ...(dockerEnv.networkName ? [`- 外部网络：${dockerEnv.networkName}`] : []),
-    ...(dockerEnv.previewDomain ? [`- 预览域名：${dockerEnv.previewDomain}`] : []),
-    ...(dockerEnv.notes ? [`- 环境说明：${dockerEnv.notes}`] : []),
+    `- 环境名称：${env.name}`,
+    `- 模式：${FACTORY_V2_DOCKER_MODE_LABELS[env.mode]}`,
+    ...(env.mode === "ssh" && env.sshHost ? [`- SSH 主机：${env.sshHost}`] : []),
+    ...(env.baseDir ? [`- 部署目录：${env.baseDir}`] : []),
+    ...(env.composeFile ? [`- Compose 文件：${env.composeFile}`] : []),
+    ...(env.networkName ? [`- 外部网络：${env.networkName}`] : []),
+    ...(env.previewDomain ? [`- 访问域名：${env.previewDomain}`] : []),
+    ...(env.notes ? [`- 环境说明：${env.notes}`] : []),
   ];
-  return [`已指定的目标 Docker 测试/验证环境（无需再向用户重复询问环境信息）：\n${details.join("\n")}`];
+  return `${label}\n${details.join("\n")}`;
+}
+
+function formatDockerEnvSection(
+  previewEnv: FactoryV2DockerEnv | null,
+  stagingEnv: FactoryV2DockerEnv | null,
+): string[] {
+  const blocks: string[] = [];
+  if (previewEnv) {
+    blocks.push(
+      describeDockerEnvLines(
+        "Preview 实时预览环境（每次代码改动后用于实时部署预览与验证，无需重复询问环境信息）：",
+        previewEnv,
+      ),
+    );
+  }
+  if (stagingEnv) {
+    blocks.push(
+      describeDockerEnvLines(
+        "Staging 稳定测试环境（仅用于稳定版本对外提供测试，开发/返工阶段严禁覆盖此环境）：",
+        stagingEnv,
+      ),
+    );
+  }
+  return blocks;
 }
 
 function buildSlotPrompt(
   run: FactoryRunV2,
   slot: FactoryV2Slot,
   detectedCommands: readonly string[],
-  dockerEnv: FactoryV2DockerEnv | null,
+  previewEnv: FactoryV2DockerEnv | null,
+  stagingEnv: FactoryV2DockerEnv | null,
 ): string {
   const isOpsLocal = run.executionKind === "ops-local";
   const header = [
@@ -217,7 +243,7 @@ function buildSlotPrompt(
     `执行模式：${isOpsLocal ? "运维/调研（不建分支）" : "代码改动"}`,
     ...(run.branch ? [`隔离分支：${run.branch}`] : []),
     `用户需求：\n${run.requirement}`,
-    ...formatDockerEnvSection(dockerEnv),
+    ...formatDockerEnvSection(previewEnv, stagingEnv),
     ...formatUserConstraintsSection(run),
   ];
 
@@ -741,7 +767,8 @@ export class FactoryV2Runner {
       : (input.executionKindHint ?? "git-code");
 
     const settings = await this.readSettings();
-    const dockerEnv = resolveDockerEnvV2(settings, input.dockerEnvId, prepared.projectId);
+    const previewEnv = resolveDockerEnvByRoleV2(settings, "preview", input.previewEnvId);
+    const stagingEnv = resolveDockerEnvByRoleV2(settings, "staging", input.stagingEnvId);
 
     const created = createRunV2(
       {
@@ -755,8 +782,10 @@ export class FactoryV2Runner {
         baseSha: prepared.baseSha,
         executionKind,
         worktreeIsolated: false,
-        dockerEnvId: dockerEnv?.id ?? null,
-        dockerEnvName: dockerEnv?.name ?? null,
+        previewEnvId: previewEnv?.id ?? null,
+        previewEnvName: previewEnv?.name ?? null,
+        stagingEnvId: stagingEnv?.id ?? null,
+        stagingEnvName: stagingEnv?.name ?? null,
         leadAgentId: input.sourceAgentId ?? null,
         title: input.title,
         requirement: input.requirement,
@@ -967,7 +996,7 @@ export class FactoryV2Runner {
           runId: current.id,
           cwd: current.cwd,
           settings,
-          dockerEnvId: current.dockerEnvId,
+          previewEnvId: current.previewEnvId,
         });
       }
 
@@ -1009,6 +1038,41 @@ export class FactoryV2Runner {
 
   async probeDocker(env: FactoryV2DockerEnv): Promise<FactoryV2DockerProbeResult> {
     return this.hostChecks.probeDockerEnvironment(env);
+  }
+
+  async deployStaging(
+    input: FactoryV2DeployStagingInput,
+  ): Promise<{ run: FactoryRunV2; deployment: FactoryV2Preview }> {
+    await this.ensureLoaded();
+    return this.enqueue(input.runId, async () => {
+      const current = this.requireRun(input.runId);
+      if (current.phase !== "review" && current.phase !== "done") {
+        throw new Error("仅验收就绪或已完成的稳定版本才能发布到 Staging 环境");
+      }
+      const settings = await this.readSettings();
+      const stagingEnv = resolveDockerEnvByRoleV2(
+        settings,
+        "staging",
+        input.stagingEnvId ?? current.stagingEnvId,
+      );
+      if (!stagingEnv) {
+        throw new Error("尚未配置 Staging 稳定测试环境，请先在软件工厂设置中添加");
+      }
+      const deployment = await this.hostChecks.deployStagingEnvironment({
+        runId: current.id,
+        cwd: current.cwd,
+        stagingEnv,
+      });
+      const next = recordStagingDeployment(
+        current,
+        deployment,
+        stagingEnv.id,
+        stagingEnv.name,
+        this.now(),
+      );
+      const saved = await this.commitRun(next);
+      return { run: saved, deployment };
+    });
   }
 
   async getDiff(input: FactoryV2GetDiffInput): Promise<FactoryV2Diff> {
@@ -1354,7 +1418,7 @@ export class FactoryV2Runner {
         runId: current.id,
         cwd: current.cwd,
         settings,
-        dockerEnvId: current.dockerEnvId,
+        previewEnvId: current.previewEnvId,
       })
       .catch(
         (error): FactoryV2Preview => ({
@@ -1456,8 +1520,9 @@ export class FactoryV2Runner {
         const detectedCommands =
           meta?.detectedCommands ?? (await this.detectCommandsImpl(current.cwd).catch(() => []));
         const settings = await this.readSettings();
-        const dockerEnv = resolveDockerEnvV2(settings, current.dockerEnvId, current.projectId);
-        const prompt = buildSlotPrompt(current, slot, detectedCommands, dockerEnv);
+        const previewEnv = resolveDockerEnvByRoleV2(settings, "preview", current.previewEnvId);
+        const stagingEnv = resolveDockerEnvByRoleV2(settings, "staging", current.stagingEnvId);
+        const prompt = buildSlotPrompt(current, slot, detectedCommands, previewEnv, stagingEnv);
         const tracker: SubmissionTracker = { slot, expectedTool, received: false };
         this.pendingSubmissions.set(runId, tracker);
 

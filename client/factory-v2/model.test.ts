@@ -560,10 +560,10 @@ test("workspace badge, dual-model summary, URL validation and formatting helpers
 
   const patched = patchFactoryV2Settings(DEFAULT_FACTORY_V2_SETTINGS, {
     slotProfileIds: { reviewer: "p-rev" },
-    defaultDockerEnvId: "zy-test-vm",
+    autoOpenPanel: false,
   });
   assert.equal(patched.slotProfileIds.reviewer, "p-rev");
-  assert.equal(patched.defaultDockerEnvId, "zy-test-vm");
+  assert.equal(patched.autoOpenPanel, false);
 });
 
 test("createFactoryV2Store manages subscription, busy states, revision merge, reconnect and dispose", async () => {

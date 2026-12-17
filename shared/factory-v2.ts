@@ -105,6 +105,14 @@ export const FactoryV2ProfileInfoSchema = z.object({
 });
 export type FactoryV2ProfileInfo = z.infer<typeof FactoryV2ProfileInfoSchema>;
 
+export const FACTORY_V2_DOCKER_ROLES = ["preview", "staging"] as const;
+export const FactoryV2DockerRoleSchema = z.enum(FACTORY_V2_DOCKER_ROLES);
+export type FactoryV2DockerRole = z.infer<typeof FactoryV2DockerRoleSchema>;
+export const FACTORY_V2_DOCKER_ROLE_LABELS: Record<FactoryV2DockerRole, string> = {
+  preview: "Preview（实时预览）",
+  staging: "Staging（稳定测试）",
+};
+
 export const FACTORY_V2_DOCKER_MODES = ["local", "ssh"] as const;
 export const FactoryV2DockerModeSchema = z.enum(FACTORY_V2_DOCKER_MODES);
 export type FactoryV2DockerMode = z.infer<typeof FactoryV2DockerModeSchema>;
@@ -116,6 +124,7 @@ export const FACTORY_V2_DOCKER_MODE_LABELS: Record<FactoryV2DockerMode, string> 
 export const FactoryV2DockerEnvSchema = z.object({
   id: z.string().trim().min(1),
   name: z.string().trim().min(1).max(60),
+  role: FactoryV2DockerRoleSchema.default("preview"),
   mode: FactoryV2DockerModeSchema.default("ssh"),
   sshHost: z.string().trim().max(200).default(""),
   baseDir: z.string().trim().max(300).default("/var/tmp/paseo-factory-runs"),
@@ -145,32 +154,22 @@ export const FactoryV2SettingsSchema = z.object({
   autoOpenPanel: z.boolean().default(true),
   cleanupWorktreeOnFinish: z.boolean().default(true),
   dockerEnvironments: z.array(FactoryV2DockerEnvSchema).default([]),
-  defaultDockerEnvId: nullableString.default(null),
-  projectDockerEnvIds: z.record(z.string(), z.string()).default({}),
 });
 export type FactoryV2Settings = z.infer<typeof FactoryV2SettingsSchema>;
 export const DEFAULT_FACTORY_V2_SETTINGS: FactoryV2Settings = FactoryV2SettingsSchema.parse({});
 
-export function resolveDockerEnvV2(
-  settings: Pick<FactoryV2Settings, "dockerEnvironments" | "defaultDockerEnvId" | "projectDockerEnvIds">,
+export function resolveDockerEnvByRoleV2(
+  settings: Pick<FactoryV2Settings, "dockerEnvironments">,
+  role: FactoryV2DockerRole,
   explicitEnvId?: string | null,
-  projectId?: string | null,
 ): FactoryV2DockerEnv | null {
-  const envs = settings.dockerEnvironments ?? [];
+  const envs = (settings.dockerEnvironments ?? []).filter((item) => item.role === role);
   if (envs.length === 0) return null;
   if (explicitEnvId === "") return null;
   if (explicitEnvId) {
     return envs.find((item) => item.id === explicitEnvId) ?? null;
   }
-  const projectDefault = projectId ? settings.projectDockerEnvIds?.[projectId] : undefined;
-  if (projectDefault) {
-    const found = envs.find((item) => item.id === projectDefault);
-    if (found) return found;
-  }
-  if (settings.defaultDockerEnvId) {
-    return envs.find((item) => item.id === settings.defaultDockerEnvId) ?? null;
-  }
-  return null;
+  return envs[0] ?? null;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -188,7 +187,7 @@ function readOptionalProfileId(value: unknown): string | null | undefined {
 
 export function migrateFactoryV2Settings(values: unknown, fromVersion: number): FactoryV2Settings {
   if (!isRecord(values)) return DEFAULT_FACTORY_V2_SETTINGS;
-  if (fromVersion >= 3) {
+  if (fromVersion >= 4) {
     const parsed = FactoryV2SettingsSchema.safeParse(values);
     if (parsed.success) return parsed.data;
   }
@@ -209,15 +208,6 @@ export function migrateFactoryV2Settings(values: unknown, fromVersion: number): 
     }
   }
 
-  const projectDockerEnvIds: Record<string, string> = {};
-  if (isRecord(values.projectDockerEnvIds)) {
-    for (const [k, v] of Object.entries(values.projectDockerEnvIds)) {
-      if (typeof v === "string" && v.trim().length > 0) {
-        projectDockerEnvIds[k] = v.trim();
-      }
-    }
-  }
-
   return FactoryV2SettingsSchema.parse({
     slotProfileIds,
     autoOpenPanel: typeof values.autoOpenPanel === "boolean" ? values.autoOpenPanel : undefined,
@@ -225,15 +215,13 @@ export function migrateFactoryV2Settings(values: unknown, fromVersion: number): 
       ? values.cleanupWorktreeOnFinish
       : undefined,
     dockerEnvironments,
-    defaultDockerEnvId: readOptionalProfileId(values.defaultDockerEnvId) ?? null,
-    projectDockerEnvIds,
   });
 }
 
 export const factoryV2Settings = defineSettings({
   id: FACTORY_V2_SETTINGS_ID,
   scope: "host",
-  version: 3,
+  version: 4,
   schema: FactoryV2SettingsSchema,
   migrate: migrateFactoryV2Settings,
 });
@@ -375,8 +363,10 @@ export const FactoryRunV2Schema = z.object({
   cwd: z.string().min(1),
   executionKind: FactoryV2ExecutionKindSchema.default("git-code"),
   worktreeIsolated: z.boolean().default(true),
-  dockerEnvId: nullableString.default(null),
-  dockerEnvName: nullableString.default(null),
+  previewEnvId: nullableString.default(null),
+  previewEnvName: nullableString.default(null),
+  stagingEnvId: nullableString.default(null),
+  stagingEnvName: nullableString.default(null),
   branch: nullableString.default(null),
   baseSha: nullableString.default(null),
   title: z.string(),
@@ -391,6 +381,7 @@ export const FactoryRunV2Schema = z.object({
   diffStats: FactoryV2DiffStatsSchema.nullable().default(null),
   checkRuns: z.array(FactoryV2CheckRunSchema).default([]),
   preview: FactoryV2PreviewSchema.nullable().default(null),
+  stagingDeployment: FactoryV2PreviewSchema.nullable().default(null),
   review: FactoryV2ReviewReportSchema.nullable().default(null),
   reworkRound: nonNegativeInt.default(0),
   maxRework: z.number().int().min(0).max(5).default(FACTORY_V2_MAX_REWORK),
@@ -504,7 +495,8 @@ export const factoryV2StartRunRpc = defineRpc({
     title: z.string().trim().max(120).optional(),
     requirement: z.string().refine((value) => value.trim().length > 0, "请提供文字需求"),
     baseBranch: z.string().trim().min(1).optional(),
-    dockerEnvId: nullableString.optional(),
+    previewEnvId: nullableString.optional(),
+    stagingEnvId: nullableString.optional(),
     skipPlanConfirm: z.boolean().optional(),
   }).refine(
     (value) => Boolean(value.projectId || value.workspaceId),
@@ -628,6 +620,18 @@ export const factoryV2ProbeDockerRpc = defineRpc({
   }),
 });
 
+export const factoryV2DeployStagingRpc = defineRpc({
+  name: "factory-v2.deploy-staging",
+  input: z.object({
+    runId: z.string().min(1),
+    stagingEnvId: z.string().trim().min(1).optional(),
+  }),
+  output: z.object({
+    run: FactoryRunV2Schema,
+    deployment: FactoryV2PreviewSchema,
+  }),
+});
+
 export type FactoryV2SnapshotInput = z.infer<typeof factoryV2SnapshotRpc.input>;
 export type FactoryV2WatchInput = z.infer<typeof factoryV2WatchSubscription.input>;
 export type FactoryV2StartRunInput = z.infer<typeof factoryV2StartRunRpc.input>;
@@ -641,3 +645,4 @@ export type FactoryV2RunChecksInput = z.infer<typeof factoryV2RunChecksRpc.input
 export type FactoryV2DeleteRunsInput = z.infer<typeof factoryV2DeleteRunsRpc.input>;
 export type FactoryV2GetDiffInput = z.infer<typeof factoryV2GetDiffRpc.input>;
 export type FactoryV2ProbeDockerInput = z.infer<typeof factoryV2ProbeDockerRpc.input>;
+export type FactoryV2DeployStagingInput = z.infer<typeof factoryV2DeployStagingRpc.input>;

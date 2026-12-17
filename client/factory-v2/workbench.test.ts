@@ -455,6 +455,7 @@ function createWorkbenchHarness(options: MockEnvOptions = {}) {
     deleteRuns: [] as unknown[],
     getDiff: [] as unknown[],
     probeDocker: [] as unknown[],
+    deployStaging: [] as unknown[],
     openExternalUrl: [] as string[],
     openAgent: [] as unknown[],
     openWorkspace: [] as unknown[],
@@ -621,6 +622,17 @@ function createWorkbenchHarness(options: MockEnvOptions = {}) {
         message: "连通成功 · Docker 27.4.0 · Compose 2.30.1",
         checkedAt: "2026-12-17T04:00:00.000Z",
       };
+    },
+    async deployStaging(input: { runId: string; stagingEnvId?: string }) {
+      calls.deployStaging.push(input);
+      const deployment = {
+        status: "ready" as const,
+        source: "remote-docker" as const,
+        url: "https://staging.example.com",
+        note: "Staging 已发布就绪",
+        updatedAt: "2026-12-17T04:10:00.000Z",
+      };
+      return { run: makeRun(input.runId, { stagingDeployment: deployment }), deployment };
     },
     async refresh() {
       return feed.snapshot;
@@ -1365,7 +1377,7 @@ test("Artifact Bench renders 3 visual MetricTiles, clickable file diff with Grac
   h.cleanupRefs(tree);
 });
 
-test("3-slot Settings Screen displays dual-model cross-review indicator, manages named Docker environments, and probes connectivity", async () => {
+test("3-slot Settings Screen displays dual-model cross-review indicator, manages Preview and Staging Docker environments, and probes connectivity", async () => {
   const h = createWorkbenchHarness({
     slotBindings: {
       planner: "prof-planner",
@@ -1391,17 +1403,19 @@ test("3-slot Settings Screen displays dual-model cross-review indicator, manages
   assert.equal(selects[1]!.props.label, "编码 (builder)");
   assert.equal(selects[2]!.props.label, "独立复核 (reviewer)");
 
+  const initText = collectText(tree);
   assert.ok(
-    collectText(tree).includes("已用不同模型分工：主程开发 写代码，独立复核官 把关"),
-    `Expected dual-model cross-review indicator, got: ${collectText(tree)}`,
+    initText.includes("已用不同模型分工：主程开发 写代码，独立复核官 把关"),
+    `Expected dual-model cross-review indicator, got: ${initText}`,
   );
-  assert.ok(collectText(tree).includes("暂未配置 Docker 环境"));
+  assert.ok(initText.includes("Preview（实时预览）"));
+  assert.ok(initText.includes("Staging（稳定测试）"));
+  assert.ok(!initText.includes("设为默认"), "Docker environments must use Preview/Staging roles instead of default toggle");
 
-  (findPressableByText(tree, "新增环境").props.onPress as () => void)();
+  (findPressableByText(tree, "新增 Preview").props.onPress as () => void)();
   tree = renderSettings();
-  (findInputByLabel(tree, "Docker 环境名称").props.onChangeText as (v: string) => void)("zy-test-vm");
-  (findInputByLabel(tree, "Docker SSH 主机").props.onChangeText as (v: string) => void)("uc-dev");
-  (findInputByLabel(tree, "Docker Compose 文件").props.onChangeText as (v: string) => void)("compose.yaml");
+  (findInputByLabel(tree, "Docker 环境名称").props.onChangeText as (v: string) => void)("zy-preview");
+  (findInputByLabel(tree, "Docker SSH 主机").props.onChangeText as (v: string) => void)("uc-preview");
   tree = renderSettings();
 
   await (findPressableByText(tree, "测试连通").props.onPress as () => Promise<void>)();
@@ -1413,18 +1427,28 @@ test("3-slot Settings Screen displays dual-model cross-review indicator, manages
   await new Promise((resolve) => setTimeout(resolve, 10));
   tree = renderSettings();
   assert.equal(h.calls.settingsSave.length, 1);
-  assert.equal(h.calls.settingsSave[0]!.values.dockerEnvironments.length, 1);
-  assert.equal(h.calls.settingsSave[0]!.values.dockerEnvironments[0]!.name, "zy-test-vm");
-  assert.equal(h.calls.settingsSave[0]!.values.dockerEnvironments[0]!.sshHost, "uc-dev");
-  assert.equal(h.calls.settingsSave[0]!.values.defaultDockerEnvId, "zy-test-vm");
-  assert.ok(collectText(tree).includes("zy-test-vm"));
+  assert.equal(h.calls.settingsSave[0]!.values.dockerEnvironments[0]!.role, "preview");
+  assert.equal(h.calls.settingsSave[0]!.values.dockerEnvironments[0]!.name, "zy-preview");
+
+  (findPressableByText(tree, "新增 Staging").props.onPress as () => void)();
+  tree = renderSettings();
+  (findInputByLabel(tree, "Docker 环境名称").props.onChangeText as (v: string) => void)("zy-staging");
+  (findInputByLabel(tree, "Docker SSH 主机").props.onChangeText as (v: string) => void)("uc-staging");
+  tree = renderSettings();
+  (findPressableByText(tree, "保存环境").props.onPress as () => void)();
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  tree = renderSettings();
+  assert.equal(h.calls.settingsSave.length, 2);
+  assert.equal(h.calls.settingsSave[1]!.values.dockerEnvironments.length, 2);
+  assert.equal(h.calls.settingsSave[1]!.values.dockerEnvironments[1]!.role, "staging");
+  assert.equal(h.calls.settingsSave[1]!.values.dockerEnvironments[1]!.name, "zy-staging");
 
   const reviewerSelect = findAll(tree, (vnode) => vnode.type === "SettingsSelect" && vnode.props.label === "独立复核 (reviewer)")[0]!;
   (reviewerSelect.props.onValueChange as (v: string) => void)("prof-builder");
   await new Promise((resolve) => setTimeout(resolve, 10));
 
-  assert.equal(h.calls.settingsSave.length, 2);
-  assert.equal(h.calls.settingsSave[1]!.values.slotProfileIds.reviewer, "prof-builder");
+  assert.equal(h.calls.settingsSave.length, 3);
+  assert.equal(h.calls.settingsSave[2]!.values.slotProfileIds.reviewer, "prof-builder");
 
   tree = renderSettings();
   assert.ok(

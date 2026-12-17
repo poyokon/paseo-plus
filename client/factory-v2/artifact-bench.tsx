@@ -493,6 +493,7 @@ export function FactoryV2ArtifactBench({
   const [diffError, setDiffError] = useState<string | null>(null);
   const [notesOpen, setNotesOpen] = useState(false);
   const [checking, setChecking] = useState(false);
+  const [deployingStaging, setDeployingStaging] = useState(false);
 
   if (run.id !== lastRunId) {
     setLastRunId(run.id);
@@ -570,6 +571,26 @@ export function FactoryV2ArtifactBench({
       toast.error(error instanceof Error ? error.message : "检查失败");
     } finally {
       setChecking(false);
+    }
+  }
+
+  async function handleDeployStaging() {
+    if (disabled || deployingStaging) return;
+    setDeployingStaging(true);
+    try {
+      const result = await feed.deployStaging({
+        runId: run.id,
+        ...(run.stagingEnvId ? { stagingEnvId: run.stagingEnvId } : {}),
+      });
+      if (result.deployment.status === "ready") {
+        undo.flash("✓ 已发布到 Staging");
+      } else {
+        toast.error(result.deployment.note || "发布 Staging 未就绪");
+      }
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "发布到 Staging 失败");
+    } finally {
+      setDeployingStaging(false);
     }
   }
 
@@ -675,6 +696,12 @@ export function FactoryV2ArtifactBench({
           : t.muted;
   const projectLabel = run.projectName.trim().split("/").at(-1) || run.projectName.trim() || "项目";
   const branchShort = run.branch ? run.branch.replace(/^factory\//, "") : null;
+  const stagingUrl = safeUrlV2(run.stagingDeployment?.url ?? null);
+  const availableStagingEnvs = feed.settings.dockerEnvironments.filter((env) => env.role === "staging");
+  const canDeployStaging =
+    (run.phase === "review" || run.phase === "done") &&
+    (Boolean(run.stagingEnvId) || availableStagingEnvs.length > 0);
+  const stagingTargetLabel = run.stagingEnvName ?? availableStagingEnvs[0]?.name ?? null;
 
   return (
     <View
@@ -803,17 +830,6 @@ export function FactoryV2ArtifactBench({
           label="自动化流水线"
           value={pipelineStageLabel(run)}
         />
-        <GenKeyValueRow
-          theme={theme}
-          label="运行环境"
-          value={
-            run.dockerEnvName
-              ? `Docker · ${run.dockerEnvName}`
-              : isOpsLocal
-                ? "本地工作目录（不建 Git 分支）"
-                : "本机直接运行"
-          }
-        />
         {!isOpsLocal ? (
           <GenKeyValueRow
             theme={theme}
@@ -850,7 +866,13 @@ export function FactoryV2ArtifactBench({
                 : undefined
             }
           />
-        ) : null}
+        ) : (
+          <GenKeyValueRow
+            theme={theme}
+            label="执行环境"
+            value="本地工作目录（不建 Git 分支）"
+          />
+        )}
         <GenKeyValueRow
           theme={theme}
           label="自动检查"
@@ -891,11 +913,64 @@ export function FactoryV2ArtifactBench({
         />
         <GenKeyValueRow
           theme={theme}
-          label="测试预览"
-          value={stats.previewUrl ? "打开 ↗" : isOpsLocal ? "按命令验证" : "未配置"}
+          label="Preview 实时预览"
+          value={
+            stats.previewUrl
+              ? `${run.previewEnvName ? `${run.previewEnvName} · ` : ""}打开 ↗`
+              : run.previewEnvName
+                ? `${run.previewEnvName} · 待同步`
+                : isOpsLocal
+                  ? "按命令验证"
+                  : "未配置"
+          }
           valueColor={stats.previewUrl ? t.foreground : t.muted}
           onPress={stats.previewUrl ? () => void handleOpenUrl(stats.previewUrl) : undefined}
         />
+        {stagingTargetLabel || run.stagingDeployment ? (
+          <GenKeyValueRow
+            theme={theme}
+            label="Staging 稳定测试"
+            value={
+              stagingUrl
+                ? `${stagingTargetLabel ? `${stagingTargetLabel} · ` : ""}打开 ↗`
+                : run.stagingDeployment?.status === "failed"
+                  ? "发布失败"
+                  : stagingTargetLabel
+                    ? `${stagingTargetLabel} · 未发布`
+                    : "未配置"
+            }
+            valueColor={
+              stagingUrl
+                ? t.success
+                : run.stagingDeployment?.status === "failed"
+                  ? t.danger
+                  : t.muted
+            }
+            onPress={stagingUrl ? () => void handleOpenUrl(stagingUrl) : undefined}
+            trailing={
+              canDeployStaging ? (
+                <Pressable
+                  accessibilityRole="button"
+                  disabled={disabled || deployingStaging}
+                  onPress={() => void handleDeployStaging()}
+                  style={({ pressed }) => ({
+                    paddingHorizontal: 8,
+                    paddingVertical: 3,
+                    borderRadius: radius.small,
+                    borderWidth: stroke.thin,
+                    borderColor: t.border,
+                    backgroundColor: pressed ? t.surface2 : t.surface1,
+                    opacity: disabled || deployingStaging ? 0.45 : 1,
+                  })}
+                >
+                  <Text style={{ color: t.foreground, fontSize: 11, fontWeight: "600" }}>
+                    {deployingStaging ? "发布中…" : "发布到 Staging"}
+                  </Text>
+                </Pressable>
+              ) : null
+            }
+          />
+        ) : null}
       </GenSectionBox>
 
       {isWaitingReply && planBrief ? (

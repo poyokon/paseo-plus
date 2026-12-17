@@ -2100,10 +2100,23 @@ test("default startRun skips static plan card when questions are empty, pauses w
   assert.equal(paused.status, "needs_input", "planner questions must still pause for user input even when skipPlanConfirm=true");
 });
 
-test("selected named Docker environment binds to FactoryRunV2 and propagates to all slot prompts", async (t) => {
+test("Preview and Staging Docker environments bind separately, propagate to prompts, and deployStaging only publishes stable runs", async (t) => {
   const dir = await makeTempDir(t);
   const store = new FactoryV2Store(join(dir, "v2.json"), join(dir, "v1.json"));
+  const deployedStagingIds: string[] = [];
   const hostChecks = createFakeHostChecks();
+  (hostChecks.manager as unknown as {
+    deployStagingEnvironment: (opts: { runId: string; cwd: string; stagingEnv: { id: string; name: string } }) => Promise<FactoryV2Preview>;
+  }).deployStagingEnvironment = async (opts) => {
+    deployedStagingIds.push(opts.stagingEnv.id);
+    return {
+      status: "ready",
+      source: "remote-docker",
+      url: "https://staging.example.local",
+      note: `Staging（${opts.stagingEnv.name}）已发布就绪`,
+      updatedAt: "2026-12-17T04:10:00.000Z",
+    };
+  };
 
   let runner!: InstanceType<typeof FactoryV2Runner>;
   const { paseo, sentPrompts } = createFakePaseo(
@@ -2111,8 +2124,8 @@ test("selected named Docker environment binds to FactoryRunV2 and propagates to 
     async ({ agentId, slot, handlers }) => {
       if (slot === "planner") {
         await handlers.onSubmitPlan(agentId, {
-          summary: "Deploy and verify on zy-test-vm",
-          steps: ["Sync and run docker compose up"],
+          summary: "Verify on zy-preview without touching zy-staging",
+          steps: ["Sync and verify on zy-preview"],
           acceptance: ["Healthcheck returns 204"],
           commands: ["npm test"],
           affectedAreas: ["compose.yaml"],
@@ -2121,14 +2134,14 @@ test("selected named Docker environment binds to FactoryRunV2 and propagates to 
       } else if (slot === "builder") {
         await handlers.onRunChecks(agentId, { command: "npm test", withPreview: false });
         await handlers.onSubmitBuild(agentId, {
-          summary: "Deployed and verified on zy-test-vm",
+          summary: "Verified on zy-preview",
           changedFiles: ["compose.yaml"],
           commitSha: "d".repeat(40),
         });
       } else if (slot === "reviewer") {
         await handlers.onSubmitReview(agentId, {
           verdict: "approved",
-          summary: "Verified against zy-test-vm",
+          summary: "Ready for staging release",
           blockers: [],
           advisories: [],
           unverified: [],
@@ -2143,19 +2156,32 @@ test("selected named Docker environment binds to FactoryRunV2 and propagates to 
       ...DEFAULT_FACTORY_V2_SETTINGS,
       dockerEnvironments: [
         {
-          id: "zy-test",
-          name: "zy-test-vm",
+          id: "zy-preview",
+          name: "zy-preview-vm",
+          role: "preview",
           mode: "ssh",
-          sshHost: "uc-test-vm",
-          baseDir: "/srv/zy-test",
-          previewDomain: "test.example.local",
+          sshHost: "uc-preview-vm",
+          baseDir: "/srv/zy-preview",
+          previewDomain: "preview.example.local",
           composeFile: "compose.yaml",
           networkName: "nginx-proxy-manager",
-          notes: "PostgreSQL 15 + Redis 7",
+          notes: "开发实时预览",
           ttlMinutes: 120,
         },
+        {
+          id: "zy-staging",
+          name: "zy-staging-vm",
+          role: "staging",
+          mode: "ssh",
+          sshHost: "uc-staging-vm",
+          baseDir: "/srv/zy-staging",
+          previewDomain: "staging.example.local",
+          composeFile: "compose.yaml",
+          networkName: "nginx-proxy-manager",
+          notes: "对外稳定测试环境",
+          ttlMinutes: 240,
+        },
       ],
-      defaultDockerEnvId: "zy-test",
     }),
     store,
     hostChecks: hostChecks.manager,
@@ -2168,18 +2194,32 @@ test("selected named Docker environment binds to FactoryRunV2 and propagates to 
   });
 
   const started = await runner.startRun(
-    { projectId: "proj-1", requirement: "Deploy test build", dockerEnvId: "zy-test" },
+    {
+      projectId: "proj-1",
+      requirement: "Ship verified feature",
+      previewEnvId: "zy-preview",
+      stagingEnvId: "zy-staging",
+    },
     paseo,
   );
-  assert.equal(started.dockerEnvId, "zy-test");
-  assert.equal(started.dockerEnvName, "zy-test-vm");
+  assert.equal(started.previewEnvId, "zy-preview");
+  assert.equal(started.previewEnvName, "zy-preview-vm");
+  assert.equal(started.stagingEnvId, "zy-staging");
+  assert.equal(started.stagingEnvName, "zy-staging-vm");
   await runner.waitForIdle(started.id);
 
   assert.equal(sentPrompts.length, 3);
   for (const sent of sentPrompts) {
-    assert.match(sent.prompt, /zy-test-vm/);
-    assert.match(sent.prompt, /uc-test-vm/);
-    assert.match(sent.prompt, /nginx-proxy-manager/);
-    assert.match(sent.prompt, /PostgreSQL 15 \+ Redis 7/);
+    assert.match(sent.prompt, /zy-preview-vm/);
+    assert.match(sent.prompt, /uc-preview-vm/);
+    assert.match(sent.prompt, /zy-staging-vm/);
+    assert.match(sent.prompt, /开发\/返工阶段严禁覆盖此环境/);
   }
+  assert.deepEqual(deployedStagingIds, [], "Staging must never be auto-deployed during dev/review");
+
+  const deployed = await runner.deployStaging({ runId: started.id });
+  assert.deepEqual(deployedStagingIds, ["zy-staging"]);
+  assert.equal(deployed.deployment.status, "ready");
+  assert.equal(deployed.deployment.url, "https://staging.example.local");
+  assert.equal(deployed.run.stagingDeployment?.url, "https://staging.example.local");
 });

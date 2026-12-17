@@ -4,6 +4,7 @@ import {
   factoryV2ApprovePlanRpc,
   factoryV2ControlRunRpc,
   factoryV2DeleteRunsRpc,
+  factoryV2DeployStagingRpc,
   factoryV2DiscardRunRpc,
   factoryV2GetDiffRpc,
   factoryV2ProbeDockerRpc,
@@ -79,6 +80,7 @@ export function registerFactoryV2(server: PluginServerContext) {
   server.handle(factoryV2ProbeDockerRpc, async (input) => ({
     result: await runner.probeDocker(input.env),
   }));
+  server.handle(factoryV2DeployStagingRpc, (input) => runner.deployStaging(input));
 
   return async () => {
     await removeSettings();

@@ -66,6 +66,7 @@ const {
   factoryV2ApprovePlanRpc,
   factoryV2ControlRunRpc,
   factoryV2DeleteRunsRpc,
+  factoryV2DeployStagingRpc,
   factoryV2DiscardRunRpc,
   factoryV2GetDiffRpc,
   factoryV2PhaseIndex,
@@ -80,7 +81,7 @@ const {
   isFactoryV2ActiveStatus,
   isFactoryV2TerminalPhase,
   migrateFactoryV2Settings,
-  resolveDockerEnvV2,
+  resolveDockerEnvByRoleV2,
 } = await import("./factory-v2");
 
 test("contribution IDs, constants, and Chinese labels match locked v2 specification", () => {
@@ -143,10 +144,10 @@ test("contribution IDs, constants, and Chinese labels match locked v2 specificat
   assert.deepEqual(FACTORY_V2_CONTROL_ACTIONS, ["pause", "resume", "retry"]);
 });
 
-test("factoryV2Settings defines host-scoped v3 settings with named Docker environments and clean migration", () => {
+test("factoryV2Settings defines host-scoped v4 settings with Preview and Staging Docker environments", () => {
   assert.equal(factoryV2Settings.id, FACTORY_V2_SETTINGS_ID);
   assert.equal(factoryV2Settings.scope, "host");
-  assert.equal(factoryV2Settings.version, 3);
+  assert.equal(factoryV2Settings.version, 4);
 
   const defaults = FactoryV2SettingsSchema.parse({});
   assert.deepEqual(defaults, DEFAULT_FACTORY_V2_SETTINGS);
@@ -154,54 +155,53 @@ test("factoryV2Settings defines host-scoped v3 settings with named Docker enviro
   assert.equal(defaults.autoOpenPanel, true);
   assert.equal(defaults.cleanupWorktreeOnFinish, true);
   assert.deepEqual(defaults.dockerEnvironments, []);
-  assert.equal(defaults.defaultDockerEnvId, null);
-  assert.deepEqual(defaults.projectDockerEnvIds, {});
 
   assert.throws(() => FactoryV2DockerEnvSchema.parse({ id: "bad", name: "Bad", ttlMinutes: 5 }));
   assert.throws(() => FactoryV2DockerEnvSchema.parse({ id: "bad", name: "Bad", ttlMinutes: 2000 }));
 
-  const envA = FactoryV2DockerEnvSchema.parse({
-    id: "zy-dev",
-    name: "zy-dev-vm",
+  const previewEnv = FactoryV2DockerEnvSchema.parse({
+    id: "zy-preview",
+    name: "zy-preview-vm",
+    role: "preview",
     mode: "ssh",
-    sshHost: "uc-dev",
-    baseDir: "/srv/zy-dev",
+    sshHost: "uc-preview",
+    baseDir: "/srv/zy-preview",
     composeFile: "compose.yaml",
     networkName: "nginx-proxy-manager",
   });
-  const envB = FactoryV2DockerEnvSchema.parse({
-    id: "local-box",
-    name: "本机 Docker",
-    mode: "local",
+  const stagingEnv = FactoryV2DockerEnvSchema.parse({
+    id: "zy-staging",
+    name: "zy-staging-vm",
+    role: "staging",
+    mode: "ssh",
+    sshHost: "uc-staging",
+    baseDir: "/srv/zy-staging",
+    previewDomain: "staging.example.com",
   });
 
   const configured = FactoryV2SettingsSchema.parse({
-    dockerEnvironments: [envA, envB],
-    defaultDockerEnvId: "zy-dev",
-    projectDockerEnvIds: { "proj-local": "local-box" },
+    dockerEnvironments: [previewEnv, stagingEnv],
   });
 
-  assert.equal(resolveDockerEnvV2(configured, "local-box", "proj-any")?.id, "local-box");
-  assert.equal(resolveDockerEnvV2(configured, "", "proj-any"), null, "Explicit empty string overrides default to run locally");
-  assert.equal(resolveDockerEnvV2(configured, undefined, "proj-local")?.id, "local-box");
-  assert.equal(resolveDockerEnvV2(configured, undefined, "proj-other")?.id, "zy-dev");
+  assert.equal(resolveDockerEnvByRoleV2(configured, "preview")?.id, "zy-preview");
+  assert.equal(resolveDockerEnvByRoleV2(configured, "staging")?.id, "zy-staging");
+  assert.equal(resolveDockerEnvByRoleV2(configured, "preview", "zy-staging"), null, "Preview lookup must never match a staging env");
+  assert.equal(resolveDockerEnvByRoleV2(configured, "staging", ""), null, "Explicit empty string disables role env");
 
   const migratedClean = migrateFactoryV2Settings({
     slotProfileIds: { planner: "p-1", builder: "p-2", reviewer: "p-3" },
     autoOpenPanel: false,
     cleanupWorktreeOnFinish: false,
-    dockerEnvironments: [envA],
-    defaultDockerEnvId: "zy-dev",
-    projectDockerEnvIds: { "proj-1": "zy-dev" },
-  }, 2);
+    dockerEnvironments: [previewEnv, stagingEnv],
+  }, 3);
   assert.equal(migratedClean.autoOpenPanel, false);
   assert.equal(migratedClean.cleanupWorktreeOnFinish, false);
-  assert.equal(migratedClean.dockerEnvironments.length, 1);
-  assert.equal(migratedClean.defaultDockerEnvId, "zy-dev");
+  assert.equal(migratedClean.dockerEnvironments.length, 2);
 
   assert.deepEqual(migrateFactoryV2Settings(null, 1), DEFAULT_FACTORY_V2_SETTINGS);
   assert.deepEqual(migrateFactoryV2Settings("corrupt", 1), DEFAULT_FACTORY_V2_SETTINGS);
   assert.equal(factoryV2ProbeDockerRpc.name, "factory-v2.probe-docker");
+  assert.equal(factoryV2DeployStagingRpc.name, "factory-v2.deploy-staging");
 });
 
 test("FactoryV2PlanSchema and FactoryV2QuestionSchema validate structure, decision fields, and backward compatibility", () => {
