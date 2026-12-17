@@ -15,9 +15,11 @@ function runPriority(run: FactoryRun): number {
 }
 
 export function retainRuns(runs: Iterable<FactoryRun>): FactoryRun[] {
-  return [...runs]
-    .sort((a, b) => runPriority(b) - runPriority(a) || b.updatedAt.localeCompare(a.updatedAt))
-    .slice(0, MAX_RETAINED_RUNS);
+  const ordered = [...runs].sort(
+    (a, b) => runPriority(b) - runPriority(a) || b.updatedAt.localeCompare(a.updatedAt),
+  );
+  const activeCount = ordered.filter((run) => isFactoryActiveStatus(run.status)).length;
+  return ordered.slice(0, Math.max(MAX_RETAINED_RUNS, activeCount));
 }
 
 export class FactoryStore {
@@ -32,25 +34,35 @@ export class FactoryStore {
     return this.warning;
   }
 
+  async assertWritable(): Promise<void> {
+    if (this.warning) throw new Error(this.warning);
+    const { warning } = await this.read();
+    if (warning) this.warning = warning;
+    if (this.warning) throw new Error(this.warning);
+  }
+
   async load(): Promise<FactoryRun[]> {
-    this.warning = null;
+    const { runs, warning } = await this.read();
+    this.warning = warning;
+    return warning ? runs : retainRuns(runs);
+  }
+
+  private async read(): Promise<{ runs: FactoryRun[]; warning: string | null }> {
     let raw: string;
     try {
       raw = await readFile(this.filePath, "utf8");
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return { runs: [], warning: null };
       throw error;
     }
     let parsedJson: unknown;
     try {
       parsedJson = JSON.parse(raw);
     } catch {
-      this.warning = "factory-runs.json 内容损坏，已暂停覆盖写入";
-      return [];
+      return { runs: [], warning: "factory-runs.json 内容损坏，已暂停覆盖写入" };
     }
     if (!Array.isArray(parsedJson)) {
-      this.warning = "factory-runs.json 格式异常，已暂停覆盖写入";
-      return [];
+      return { runs: [], warning: "factory-runs.json 格式异常，已暂停覆盖写入" };
     }
     const runs: FactoryRun[] = [];
     const seen = new Set<string>();
@@ -60,15 +72,17 @@ export class FactoryStore {
       seen.add(checked.data.id);
       runs.push(checked.data);
     }
-    if (runs.length !== parsedJson.length) {
-      this.warning = `忽略 ${parsedJson.length - runs.length} 条无法解析的任务记录`;
-    }
-    return retainRuns(runs);
+    const invalid = parsedJson.length - runs.length;
+    return {
+      runs,
+      warning: invalid ? `忽略 ${invalid} 条无效或重复的任务记录，已暂停覆盖写入` : null,
+    };
   }
 
-  async save(runs: Iterable<FactoryRun>): Promise<void> {
+  async save(runs: Iterable<FactoryRun>): Promise<FactoryRun[]> {
+    await this.assertWritable();
     const retained = retainRuns(runs);
     await writeJsonAtomic(this.filePath, retained);
-    this.warning = null;
+    return retained;
   }
 }
