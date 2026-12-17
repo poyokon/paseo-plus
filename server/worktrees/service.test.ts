@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { lstat, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -47,6 +47,7 @@ async function fixture(t: TestContext) {
   let evidence = merged;
   let failPath = "";
   let beforeRemote: undefined | (() => Promise<void>);
+  let readWorktreeRoot: () => Promise<string | null> = async () => null;
   const projects = { projects: [{ projectId: "project", projectDisplayName: "Project", projectKind: "git", projectRootPath: root }] };
   const pageInfo = { hasMore: false, nextCursor: null, prevCursor: null };
   const paseo = {
@@ -69,10 +70,11 @@ async function fixture(t: TestContext) {
   }, async (repo, path) => {
     if (path === failPath) throw new Error("simulated deletion failure");
     return git(repo, "worktree", "remove", "--", path);
-  });
+  }, () => readWorktreeRoot());
 
-  async function add(branch: string, owned = true) {
-    const path = join(base, branch.replaceAll("/", "-"));
+  async function add(branch: string, owned = true, parentDir = base) {
+    await mkdir(parentDir, { recursive: true });
+    const path = join(parentDir, branch.replaceAll("/", "-"));
     await git(root, "worktree", "add", "-qb", branch, path);
     const workspace = {
       id: branch, name: branch, projectId: "project", projectDisplayName: "Project", projectKind: "git",
@@ -92,10 +94,11 @@ async function fixture(t: TestContext) {
   const prepare = (ids: string[], batch = false, deleteBranch = false) => manager.prepare(paseo, { ids, batch, deleteBranch });
   const execute = (id: string) => manager.execute(paseo, id);
   return {
-    root, paseo, add, get, prepare, execute, agents, records, runs, archive, terminals,
+    base, root, paseo, add, get, prepare, execute, agents, records, runs, archive, terminals,
     setEvidence: (next: RemoteEvidence) => { evidence = next; },
     setFailPath: (path: string) => { failPath = path; },
     setBeforeRemote: (fn: () => Promise<void>) => { beforeRemote = fn; },
+    setReadWorktreeRoot: (fn: () => Promise<string | null>) => { readWorktreeRoot = fn; },
   };
 }
 
@@ -225,4 +228,58 @@ test("remote evidence recognizes a squash PR only for the exact head and same re
     }
     assert.equal((await remoteEvidence(f.root, "topic", head, async () => { throw new Error("offline"); })).protected, unknownRemote.protected);
   }
+});
+
+test("execute prunes only empty direct child bucket under worktrees root", async (t) => {
+  const f = await fixture(t);
+  const worktreesRoot = join(f.base, "worktrees");
+  const bucket = join(worktreesRoot, "proj1234");
+  const nestedBucket = join(worktreesRoot, "nested12");
+  const nestedParent = join(nestedBucket, "deep");
+  const keepBucket = join(worktreesRoot, "keep1234");
+  const outsideParent = join(f.base, "outside");
+  let reads = 0;
+  f.setReadWorktreeRoot(async () => {
+    reads += 1;
+    return worktreesRoot;
+  });
+
+  const first = await f.add("first", true, bucket);
+  const second = await f.add("second", true, bucket);
+  const nested = await f.add("nested", true, nestedParent);
+  const keep = await f.add("keep", true, keepBucket);
+  await writeFile(join(keepBucket, ".DS_Store"), "finder");
+  const outside = await f.add("outside", true, outsideParent);
+
+  const single = await f.prepare([(await f.get(first.path)).id], false, false);
+  assert.ok(single.token);
+  assert.equal((await f.execute(single.token)).results[0].status, "success");
+  assert.equal(reads, 1);
+  assert.ok(await lstat(bucket));
+
+  const batch = await f.prepare(
+    await Promise.all([second, nested, keep, outside].map(async ({ path }) => (await f.get(path)).id)),
+    true,
+    false,
+  );
+  assert.ok(batch.token);
+  assert.deepEqual((await f.execute(batch.token)).results.map(({ status }) => status), ["success", "success", "success", "success"]);
+  assert.equal(reads, 2);
+  await assert.rejects(lstat(bucket), { code: "ENOENT" });
+  assert.ok(await lstat(worktreesRoot));
+  assert.ok(await lstat(nestedParent));
+  assert.ok(await lstat(keepBucket));
+  assert.ok(await lstat(outsideParent));
+});
+
+test("execute succeeds when reading worktrees root fails", async (t) => {
+  const f = await fixture(t);
+  const bucket = join(f.base, "worktrees", "proj5678");
+  const topic = await f.add("topic", true, bucket);
+  f.setReadWorktreeRoot(async () => { throw new Error("cli unavailable"); });
+
+  const plan = await f.prepare([(await f.get(topic.path)).id], false, false);
+  assert.ok(plan.token);
+  assert.equal((await f.execute(plan.token)).results[0].status, "success");
+  assert.ok(await lstat(bucket));
 });
