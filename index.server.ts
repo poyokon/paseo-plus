@@ -1,6 +1,7 @@
 import { realpath } from "node:fs/promises";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { registerAutoReview } from "./server/auto-review/feature";
+import { registerAutoTitle } from "./server/auto-title/feature";
 import { registerFactory } from "./server/factory/service";
 import { registerFingerprint } from "./server/fingerprint/service";
 import { registerLiveSpeed } from "./server/live-speed/collector";
@@ -18,6 +19,7 @@ import {
   watchPromptBookmarks,
   writePromptBookmarks,
 } from "./shared/prompt-bookmarks";
+import { DEFAULT_NEXT_PROMPT_SETTINGS, type NextPromptSettingsValues } from "./shared/next-prompt";
 import { isolationKey, listRepositories, repositoryIsolation, repositoryKey, repositoryPath } from "./shared/repositories";
 
 export default function contribute(server: PluginServerContext) {
@@ -25,7 +27,15 @@ export default function contribute(server: PluginServerContext) {
   const fingerprint = registerFingerprint(server, {
     onTurnActivity: () => tokenStats?.notifyActivity(),
   });
-  const cleanupNextPrompt = registerNextPrompt(server);
+  let readNextPromptSettings: () => Promise<NextPromptSettingsValues> = async () => DEFAULT_NEXT_PROMPT_SETTINGS;
+  const cleanupNextPrompt = registerNextPrompt(server, {
+    onSettingsReader: (reader) => {
+      readNextPromptSettings = reader;
+    },
+  });
+  const cleanupAutoTitle = registerAutoTitle(server, {
+    readBackendSettings: () => readNextPromptSettings(),
+  });
   const cleanupAutoReview = registerAutoReview(server);
   tokenStats = registerTokenStats(server, {
     onRawCalls: (calls) => fingerprint.ingestRawLogCalls(calls),
@@ -95,6 +105,7 @@ export default function contribute(server: PluginServerContext) {
     await cleanupQuota();
     await tokenStats?.close();
     await fingerprint.close();
+    await cleanupAutoTitle();
     await cleanupNextPrompt();
   };
 }
