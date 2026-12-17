@@ -117,6 +117,7 @@ function loadPillModule(options: { declarative?: boolean } = {}): ConversationPi
       ? { Badge: tag("Badge"), Button: tag("Button"), Notice: tag("Notice"), SectionHeader: tag("SectionHeader") }
       : { Badge: () => null, Button: () => null, Notice: () => null, SectionHeader: () => null },
     "../ui/tokens": uiTokens,
+    "./conversation-model": conversationModel,
     "./store": storeModule,
   };
   const exportsObj: Record<string, unknown> = {};
@@ -236,7 +237,35 @@ function createImperativeClient(opts: {
 const DummyCard: ComponentType<{ agentId: string; runId: string; theme: PluginHostProps["theme"] }> = () => null;
 const pillModel: ConversationPillModel = { conversationRuns, conversationSummary };
 
-test("imperative fallback shares installationStore single watch, tracks task switches, hides terminal runs, and cleans up on unmount", async () => {
+test("legacy full refresh reads task sources at least 100 times less than a per-agent scan", async () => {
+  const env = createImperativeClient({ withAgentList: true });
+  const dispose = loadPillModule().registerConversationPill(env.client, DummyCard, pillModel);
+  const agents = Array.from({ length: 3000 }, (_, i) => ({ id: `agent-${i}`, workspaceId: "ws-1" }));
+  let sourceReads = 0;
+  const runs = Array.from({ length: 500 }, (_, i) => ({
+    ...makeRun(`run-${i}`),
+    get originAgentId() {
+      sourceReads += 1;
+      return agents[i % 50].id;
+    },
+  }));
+  try {
+    await Promise.resolve();
+    env.emitAgents(agents);
+    env.emitSnapshot(runs, "2026-12-17T10:01:00Z");
+    const previousReads = agents.length * runs.length;
+    assert.ok(sourceReads >= runs.length && sourceReads <= previousReads / 100,
+      `Read ${sourceReads} task sources, compared with ${previousReads} before indexing`);
+    assert.equal(sourceReads, 1000);
+    assert.deepEqual(env.activePills().map(({ agentId, label }) => [agentId, label]).sort(),
+      agents.slice(0, 50).map(({ id }) => [id, "10 个活跃"]).sort());
+  } finally {
+    dispose();
+  }
+});
+
+test("imperative fallback shares installationStore single watch, tracks task switches, hides terminal runs, and cleans up on unmount", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
   const mod = loadPillModule();
   const env = createImperativeClient({ withAgentList: true });
   const stopShared = connectFactoryStore(env.client);
@@ -277,10 +306,32 @@ test("imperative fallback shares installationStore single watch, tracks task swi
     assert.equal(env.pills[1].removed, true);
     assert.deepEqual(env.activePills().map((p) => [p.agentId, p.workspaceId]), [["agent-b", "ws-2"]]);
 
+    env.emitAgentUpdate({ kind: "remove", agentId: "agent-b" });
+    assert.equal(env.activePills().length, 0);
+    env.emitAgentUpdate({ kind: "upsert", agent: { id: "agent-b", workspaceId: "ws-2" } });
+    assert.equal(env.activePills().length, 1);
+    env.emitSnapshot([], "2026-12-17T10:05:00Z");
+    assert.equal(env.activePills().length, 0);
+
+    env.emitSnapshot([r3], "2026-12-17T10:06:00Z");
+    assert.equal(env.activePills().length, 1);
+    env.closeWatch(new Error("socket closed"));
+    assert.equal(env.activePills().length, 0);
+    env.emitAgentUpdate({ kind: "upsert", agent: { id: "agent-b", workspaceId: "ws-3" } });
+    assert.equal(env.activePills().length, 0);
+    t.mock.timers.tick(500);
+    assert.equal(env.activePills().length, 0);
+    env.emitSnapshot([
+      makeRun("run-3", { originAgentId: "agent-a", revision: 2, updatedAt: "2026-12-17T10:07:00Z" }),
+    ], "2026-12-17T10:07:00Z");
+    assert.deepEqual(env.activePills().map((p) => [p.agentId, p.workspaceId, p.label]), [
+      ["agent-a", "ws-1", "1 个活跃"],
+    ]);
+
     disposePill();
     disposePill();
     assert.equal(env.activePills().length, 0);
-    assert.deepEqual(env.stats(), { watchSubscribes: 1, watchReleases: 0, agentsListCalls: 1, agentsUnsubscribed: 1, agentsReleased: 1, signalAborted: true });
+    assert.deepEqual(env.stats(), { watchSubscribes: 2, watchReleases: 1, agentsListCalls: 1, agentsUnsubscribed: 1, agentsReleased: 1, signalAborted: true });
 
     env.emitSnapshot([r1Done, r2Canceled, r3, makeRun("run-4", { originAgentId: "agent-a", updatedAt: "2026-12-17T10:05:00Z" })], "2026-12-17T10:05:00Z");
     env.emitAgentUpdate({ kind: "upsert", agent: { id: "agent-a", workspaceId: "ws-1" } });
@@ -289,8 +340,8 @@ test("imperative fallback shares installationStore single watch, tracks task swi
     disposePill();
     stopShared();
   }
-  assert.equal(env.stats().watchSubscribes, 1);
-  assert.equal(env.stats().watchReleases, 1);
+  assert.equal(env.stats().watchSubscribes, 2);
+  assert.equal(env.stats().watchReleases, 2);
 });
 
 test("imperative fallback without agents.list resolves origin/ref targets, hides on disconnect, and releases sole watch on unmount", () => {

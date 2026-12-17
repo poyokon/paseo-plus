@@ -15,6 +15,7 @@ import {
 } from "../ui/composer-pill-compat";
 import { Badge, Button, Notice, SectionHeader } from "../ui/primitives";
 import { popoverSize, space } from "../ui/tokens";
+import { indexConversationRuns, readOriginAgentId } from "./conversation-model";
 import { installationStore, useFactoryFeed, withFactoryStore, type FactoryFeed } from "./store";
 
 export const FACTORY_CONVERSATION_PILL_ID = "software-factory-conversation";
@@ -104,7 +105,7 @@ function resolveFallbackTargets(
   const targets = new Map<string, string>();
   const agentRef = client.paseo?.agents?.ref;
   for (const run of runs) {
-    const agentId = normalizeId(run.originAgentId);
+    const agentId = readOriginAgentId(run);
     if (!agentId || targets.has(agentId)) continue;
     let workspaceId = normalizeId(run.originWorkspaceId);
     if (!workspaceId && typeof agentRef === "function") {
@@ -234,11 +235,8 @@ function ConversationPopoverBody({
 
 export function registerConversationPill(
   client: PluginClientContext,
-  Card: ComponentType<{ agentId: string; runId: string; theme: PluginHostProps["theme"] }>,
-  model: {
-    conversationRuns: (runs: readonly FactoryRun[], agentId: string) => FactoryRun[];
-    conversationSummary: (runs: readonly FactoryRun[]) => string;
-  },
+  Card: ComponentType<ConversationPillCardProps>,
+  model: ConversationPillModel,
 ): () => void {
   let disposed = false;
 
@@ -355,13 +353,9 @@ export function registerConversationPill(
     }
   }
 
-  function syncAgent(agentId: string, workspaceId: string): void {
-    const feed = store.read();
-    if (disposed || !agentsConnected || !isLiveFactoryFeed(feed)) {
-      removePill(agentId);
-      return;
-    }
-    const state = resolveConversationState(feed.runs, agentId, model);
+  function syncAgent(agentId: string, workspaceId: string, runs: readonly FactoryRun[]): void {
+    if (disposed) return;
+    const state = resolveConversationState(runs, agentId, model);
     if (!state) {
       removePill(agentId);
       return;
@@ -421,14 +415,19 @@ export function registerConversationPill(
       clearAllPills();
       return;
     }
+    const runsByAgent = indexConversationRuns(feed.runs);
     const targets = usesAgentList ? liveAgents : resolveFallbackTargets(client, feed.runs);
     for (const [agentId, entry] of [...entries.entries()]) {
-      if (targets.get(agentId) !== entry.workspaceId) {
+      if (!runsByAgent.has(agentId) || targets.get(agentId) !== entry.workspaceId) {
         removePill(agentId);
       }
     }
-    for (const [agentId, workspaceId] of targets.entries()) {
-      syncAgent(agentId, workspaceId);
+    for (const agentId of (usesAgentList ? runsByAgent : targets).keys()) {
+      const workspaceId = targets.get(agentId);
+      const runs = runsByAgent.get(agentId);
+      if (workspaceId && runs) {
+        syncAgent(agentId, workspaceId, runs);
+      }
     }
   }
 
@@ -529,7 +528,10 @@ export function registerConversationPill(
             return;
           }
           liveAgents.set(id, wsId);
-          syncAgent(id, wsId);
+          const feed = store.read();
+          if (agentsConnected && isLiveFactoryFeed(feed)) {
+            syncAgent(id, wsId, feed.runs);
+          }
         },
       });
 
