@@ -816,8 +816,11 @@ function summarizeCheckFailure(lines: readonly string[]): string[] {
     /^(?:✖\s|not ok\s+\d+\s+-\s|●\s|FAIL(?:ED)?\s+\S|--- FAIL:|test .+ \.\.\. FAILED$)/.test(line));
   const location = candidates.find(line => /^(?:test at |location:\s|\S+\(\d+,\d+\): error TS)/.test(line));
   const failureLines = failure < 0 ? candidates : candidates.slice(failure + 1, failure + 16);
-  const assertionIndex = failureLines.findIndex(line =>
-    /^(?:AssertionError\b|assertion .+ failed|error:\s*\S|Error(?:\b|\s*\[)|E\s+(?:assert|\w+Error\b)|expect\(|.+:\d+(?::\d+)?:\s+.*(?:want|got|error))/i.test(line));
+  const assertionIndex = failureLines.findIndex(line => {
+    if (/^(?:AssertionError\b|assertion .+ failed|error:\s*\S|Error(?:\b|\s*\[)|E\s+(?:assert|\w+Error\b)|expect\()/i.test(line)) return true;
+    const sourceLocation = /^\S+:\d+(?::\d+)?:[ \t]+/.exec(line);
+    return sourceLocation !== null && /want|got|error/i.test(line.slice(sourceLocation[0].length));
+  });
   const assertion = /^error: [|>][-+]?$/.test(failureLines[assertionIndex] ?? "")
     ? failureLines[assertionIndex + 1]
     : failureLines[assertionIndex];
@@ -830,16 +833,22 @@ function summarizeCheckFailure(lines: readonly string[]): string[] {
 }
 
 function sanitizeCheckSummary(output: string, cwd?: string): string {
-  const relative = cwd
-    ? output.replaceAll(`file://${cwd}/`, "").replaceAll(`${cwd}/`, "")
-    : output;
-  return redactSecrets(relative).replace(
-    /(^|[\s("'=])(?:file:\/\/)?(?:[A-Za-z]:[\\/]|\/)(?!\/)[^\s"'()<>|]+/gm,
-    (path, prefix: string) => {
-      const location = /([^/\\]+:\d+(?::\d+)?)$/.exec(path)?.[1];
-      return prefix + (location ?? "[PATH]");
-    },
-  );
+  return redactSecrets(output).split(/(\bhttps?:\/\/[^\s"'()<>|]+)/gi).map((part, index) => {
+    if (index % 2 === 1) return part;
+    const relative = cwd ? part.replaceAll(`file://${cwd}/`, "").replaceAll(`${cwd}/`, "") : part;
+    return relative.replace(
+      /(^|[\s("'=:\[])(?:file:\/\/)?(?:[A-Za-z]:[\\/]|\/)(?!\/)[^\s"'()<>|\]]+/gm,
+      (path, prefix: string) => {
+        const basename = path.split(/[\\/]/).at(-1);
+        const location = basename && /^.+:\d+(?::\d+)?$/.test(basename) ? basename : null;
+        return prefix + (location ?? "[PATH]");
+      },
+    );
+  }).join("");
+}
+
+function clipCheckSummary(value: string, limit: number): string {
+  return value.slice(0, limit).replace(/[\uD800-\uDBFF]$/, "");
 }
 
 export function parseHostCheckOutput(
@@ -860,6 +869,7 @@ export function parseHostCheckOutput(
   const vitestTestsLine = [...clean.matchAll(/^\s*Tests\s+(.+)$/gim)].at(-1)?.[1];
   const jestTestsLine = [...clean.matchAll(/^\s*Tests:\s*(.+)$/gim)].at(-1)?.[1];
   const pytestBanner = [...clean.matchAll(/^=+[ \t]+(.+?)[ \t]+in[ \t]+[\d.]+s(?:[ \t]*\([^\r\n)]*\))?[ \t]*=+[ \t]*\r?$/gim)].at(-1)?.[1];
+  const pytestBannerCounts = pytestBanner ? extractInlineCounts(pytestBanner) : null;
   const nodeFooterPass = [...clean.matchAll(/^\s*(?:ℹ|#)\s*pass\s+(\d+)\b/gim)].at(-1)?.[1];
   const nodeFooterFail = [...clean.matchAll(/^\s*(?:ℹ|#)\s*fail\s+(\d+)\b/gim)].at(-1)?.[1];
   const nodeFooterSkip = [...clean.matchAll(/^\s*(?:ℹ|#)\s*skipped\s+(\d+)\b/gim)].at(-1)?.[1];
@@ -892,14 +902,8 @@ export function parseHostCheckOutput(
       failed = counts.failed;
       skipped = counts.skipped;
     }
-  } else if (pytestBanner) {
-    const counts = extractInlineCounts(pytestBanner)
-      ?? (/^no tests ran$/i.test(pytestBanner) ? { passed: 0, failed: 0, skipped: 0 } : null);
-    if (counts) {
-      passed = counts.passed;
-      failed = counts.failed;
-      skipped = counts.skipped;
-    }
+  } else if (pytestBannerCounts && (pytestBannerCounts.passed > 0 || pytestBannerCounts.failed > 0)) {
+    ({ passed, failed, skipped } = pytestBannerCounts);
   } else if (nodeFooterPass !== undefined || nodeFooterFail !== undefined) {
     passed = nodeFooterPass !== undefined ? Number(nodeFooterPass) : 0;
     failed = nodeFooterFail !== undefined ? Number(nodeFooterFail) : 0;
@@ -917,17 +921,17 @@ export function parseHostCheckOutput(
     failed = baseReport.failed;
     skipped = baseReport.skipped;
   } else {
-    const pytestQuietEmpty = [...clean.matchAll(
-      /^(?:no tests ran|(\d+) skipped(?:, \d+ (?:warnings?|deselected))*) in \d+(?:\.\d+)?s[ \t]*\r?$/gm,
-    )].at(-1);
-    if (pytestQuietEmpty || /^[ \t]*No tests found, exiting with code \d+[ \t]*\r?$/m.test(clean)) {
+    const pytestEmptyCounts = /^(?:no tests ran|(?:\d+ warnings?, )*\d+ (?:skipped|deselected))(?:, \d+ (?:skipped|deselected|warnings?))*$/i;
+    const pytestQuietEmpty = [...clean.matchAll(/^(.+?) in \d+(?:\.\d+)?s[ \t]*$/gm)]
+      .findLast(match => pytestEmptyCounts.test(match[1]!))?.[1];
+    const pytestEmpty = pytestQuietEmpty ?? (pytestEmptyCounts.test(pytestBanner ?? "") ? pytestBanner : undefined);
+    if (pytestEmpty || pytestBannerCounts || /^[ \t]*No test(?:s| files) found, exiting with code \d+[ \t]*$/m.test(clean)) {
       passed = 0;
       failed = 0;
-      skipped = Number(pytestQuietEmpty?.[1] ?? 0);
+      skipped = (pytestEmpty ? extractInlineCounts(pytestEmpty) : pytestBannerCounts)?.skipped ?? 0;
     }
   }
 
-  const lines = sanitizeCheckSummary(clean, cwd).split(/\r?\n/).map(line => line.trim()).filter(Boolean);
   const issue = getCheckIssue({ exitCode, passed, failed });
   const countPrefix = passed !== undefined && failed !== undefined
     ? `${passed} passed, ${failed} failed${skipped ? `, ${skipped} skipped` : ""}`
@@ -935,13 +939,16 @@ export function parseHostCheckOutput(
   let summary: string;
   if (issue === EMPTY_TEST_EVIDENCE) {
     summary = `${countPrefix} | ${issue}`;
-  } else if (issue) {
-    const diagnostics = summarizeCheckFailure(lines).map(line => line.slice(0, 110));
-    summary = [countPrefix, `验证失败 (${issue})`, ...diagnostics].filter(Boolean).join(" | ");
   } else {
-    summary = lines.slice(-3).join(" | ") || "验证通过";
-    if (countPrefix && !/passed|pass /i.test(summary)) {
-      summary = `${countPrefix} | ${summary}`;
+    const lines = sanitizeCheckSummary(clean, cwd).split("\n").map(line => line.trim()).filter(Boolean);
+    if (issue) {
+      const diagnostics = summarizeCheckFailure(lines).map(line => clipCheckSummary(line, 110));
+      summary = [countPrefix, `验证失败 (${issue})`, ...diagnostics].filter(Boolean).join(" | ");
+    } else {
+      summary = lines.slice(-3).join(" | ") || "验证通过";
+      if (countPrefix && !/passed|pass /i.test(summary)) {
+        summary = `${countPrefix} | ${summary}`;
+      }
     }
   }
 
@@ -949,7 +956,7 @@ export function parseHostCheckOutput(
     ...(passed !== undefined ? { passed } : {}),
     ...(failed !== undefined ? { failed } : {}),
     ...(skipped !== undefined ? { skipped } : {}),
-    summary: summary.slice(0, 400).replace(/[\uD800-\uDBFF]$/, ""),
+    summary: clipCheckSummary(summary, 400),
   };
 }
 

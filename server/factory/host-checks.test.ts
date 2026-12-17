@@ -219,12 +219,16 @@ test("explicit empty test results remain distinct from uncounted successful chec
   const samples = [
     ["Tests: 0 total", 0],
     ["No tests found, exiting with code 0", 0],
+    ["No test files found, exiting with code 0\r\n", 0],
     ["Tests: 2 skipped, 2 total", 2],
     ["     Tests  2 skipped (2)", 2],
     ["====== no tests ran in 0.01s ======", 0],
     ["====== 2 skipped in 0.12s ======", 2],
     ["3 skipped in 0.02s", 3],
     ["no tests ran in 0.01s", 0],
+    ["1 deselected in 0.01s", 0],
+    ["1 deselected, 2 skipped, 1 warning in 0.01s\r\n", 2],
+    ["=== no tests ran, 1 warning in 0.15s ===\r\n", 0],
     ["...\r\n3 skipped, 1 warning in 0.02s\r\n", 3],
     ["no tests ran in 0.01s\r\n", 0],
     ["====== 2 skipped in 0.12s ======\r\n", 2],
@@ -253,7 +257,13 @@ test("pytest quiet summaries require a full result line and preserve passing cou
     "INFO: 3 skipped in 0.02s",
     "no tests ran in 0.01s (example log)",
     "✔ no tests ran in 0.01s",
+    "INFO: No test files found, exiting with code 0",
+    "✔ 1 deselected in 0.01s",
+    "1 warning in 0.15s",
     "3 skipped in 0.02s\r\nℹ pass 1\r\nℹ fail 0",
+    "=== no tests ran, 1 warning in 0.15s ===\r\nℹ pass 1\r\nℹ fail 0",
+    "2 passed, 1 skipped in 0.03s\n=== 1 deselected in 0.01s ===",
+    "    Tests  1 passed (1)\nNo test files found, exiting with code 0",
   ]) {
     const parsed = parseHostCheckOutput(output, 0, 1, now);
     assert.notEqual(parsed.passed, 0, output);
@@ -286,6 +296,36 @@ test("failure summaries prioritize test identity and assertion while redacting o
   assert.ok(bounded.length <= 400);
   assert.ok(bounded.includes("meter.test.ts:42:3"));
   assert.ok(bounded.includes("AssertionError"));
+});
+
+test("failure summary locates assertions without rescanning long non-diagnostic lines", () => {
+  const start = performance.now();
+  const summary = parseHostCheckOutput(
+    `${"a:1: ".repeat(50_000)}\nsrc/sample.test.ts:42:3: got 1, want 2\n}`,
+    1, 10, "2026-12-16T15:40:00.000Z",
+  ).summary;
+  const elapsed = performance.now() - start;
+  assert.ok(elapsed < 1500, `long-line parse took ${elapsed.toFixed(1)} ms`);
+  assert.match(summary, /src\/sample\.test\.ts:42:3: got 1, want 2/);
+});
+
+test("check summary redacts adjacent absolute paths while retaining URLs and relative locations", () => {
+  const summary = parseHostCheckOutput(
+    "Error:/private/example/file.txt [/private/example/file.txt] https://example.org/a:/private/example/file.txt src/sample.test.ts:42:3",
+    1, 10, "2026-12-16T15:40:00.000Z", "/a:",
+  ).summary;
+  assert.match(summary, /Error:\[PATH\] \[\[PATH\]\]/);
+  assert.match(summary, /https:\/\/example\.org\/a:\/private\/example\/file\.txt src\/sample\.test\.ts:42:3/);
+});
+
+test("check summaries avoid splitting a surrogate pair at either length limit", () => {
+  const now = "2026-12-16T15:40:00.000Z";
+  const failed = parseHostCheckOutput(`✖ ${"a".repeat(107)}😀tail\nAssertionError: mismatch`, 1, 10, now).summary;
+  assert.doesNotMatch(failed, /[\uD800-\uDFFF]/u);
+  assert.match(failed, /AssertionError: mismatch/);
+  const passed = parseHostCheckOutput(`${"a".repeat(399)}😀tail`, 0, 10, now).summary;
+  assert.doesNotMatch(passed, /[\uD800-\uDFFF]/u);
+  assert.equal(passed.length, 399);
 });
 
 test("runHostCheck distinguishes four real Node test outcomes without a report server", async (t) => {
