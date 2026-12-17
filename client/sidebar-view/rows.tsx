@@ -599,6 +599,73 @@ export const WorkspaceItemRow = memo(function WorkspaceItemRow({
             >
               {title}
             </Text>
+            {labelSummary.visible.length > 0 || labelSummary.overflowCount > 0 ? (
+              <View
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: space.xs,
+                  maxWidth: "45%",
+                  minWidth: 0,
+                  flexShrink: 1,
+                  overflow: "hidden",
+                }}
+              >
+                {labelSummary.visible.map((label) => (
+                  <View
+                    key={label.toLowerCase()}
+                    style={{
+                      maxWidth: 108,
+                      paddingHorizontal: 5,
+                      paddingVertical: 1,
+                      borderRadius: 4,
+                      backgroundColor: active ? colors.surface0 : colors.surface1,
+                      borderWidth: 1,
+                      borderColor: colors.border,
+                      flexShrink: 1,
+                    }}
+                  >
+                    <Text
+                      numberOfLines={1}
+                      style={{
+                        color: colors.foregroundMuted,
+                        fontSize: font.small,
+                        fontWeight: "500",
+                        lineHeight: 16,
+                      }}
+                    >
+                      {label}
+                    </Text>
+                  </View>
+                ))}
+                {labelSummary.overflowCount > 0 ? (
+                  <View
+                    style={{
+                      paddingHorizontal: 5,
+                      paddingVertical: 1,
+                      borderRadius: 4,
+                      backgroundColor: active ? colors.surface0 : colors.surface1,
+                      borderWidth: 1,
+                      borderColor: colors.border,
+                      flexShrink: 0,
+                    }}
+                  >
+                    <Text
+                      numberOfLines={1}
+                      style={{
+                        color: colors.foregroundMuted,
+                        fontSize: font.small,
+                        fontWeight: "500",
+                        lineHeight: 16,
+                        fontVariant: ["tabular-nums"],
+                      }}
+                    >
+                      {`+${labelSummary.overflowCount}`}
+                    </Text>
+                  </View>
+                ) : null}
+              </View>
+            ) : null}
             {isUrgentFailed || isUrgentInput ? (
               <View
                 style={{
@@ -653,70 +720,6 @@ export const WorkspaceItemRow = memo(function WorkspaceItemRow({
               ) : null}
               {visibleDiffStat ? (
                 <DiffStatBadge diffStat={visibleDiffStat} colors={colors} />
-              ) : null}
-            </View>
-          ) : null}
-          {labelSummary.visible.length > 0 || labelSummary.overflowCount > 0 ? (
-            <View
-              style={{
-                flexDirection: "row",
-                alignItems: "center",
-                gap: space.xs,
-                marginTop: 2,
-                overflow: "hidden",
-              }}
-            >
-              {labelSummary.visible.map((label) => (
-                <View
-                  key={label.toLowerCase()}
-                  style={{
-                    maxWidth: 108,
-                    paddingHorizontal: 5,
-                    paddingVertical: 1,
-                    borderRadius: 4,
-                    backgroundColor: active ? colors.surface0 : colors.surface1,
-                    borderWidth: 1,
-                    borderColor: colors.border,
-                    flexShrink: 1,
-                  }}
-                >
-                  <Text
-                    numberOfLines={1}
-                    style={{
-                      color: colors.foregroundMuted,
-                      fontSize: font.small,
-                      fontWeight: "500",
-                      lineHeight: 16,
-                    }}
-                  >
-                    {label}
-                  </Text>
-                </View>
-              ))}
-              {labelSummary.overflowCount > 0 ? (
-                <View
-                  style={{
-                    paddingHorizontal: 5,
-                    paddingVertical: 1,
-                    borderRadius: 4,
-                    backgroundColor: active ? colors.surface0 : colors.surface1,
-                    borderWidth: 1,
-                    borderColor: colors.border,
-                    flexShrink: 0,
-                  }}
-                >
-                  <Text
-                    style={{
-                      color: colors.foregroundMuted,
-                      fontSize: font.small,
-                      fontWeight: "500",
-                      lineHeight: 16,
-                      fontVariant: ["tabular-nums"],
-                    }}
-                  >
-                    {`+${labelSummary.overflowCount}`}
-                  </Text>
-                </View>
               ) : null}
             </View>
           ) : null}
