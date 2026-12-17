@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { WorkspaceCreateRequestSchema } from "@getpaseo/protocol/messages";
 import { execFile } from "node:child_process";
 import { lstat, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { registerHooks } from "node:module";
@@ -245,6 +246,8 @@ describe("prepareProjectWorktree", () => {
           return { entries: [...workspaces.values()] };
         },
         async create(options) {
+          assert.ok(options.workspaceId);
+          WorkspaceCreateRequestSchema.parse({ ...options, type: "workspace.create.request", requestId: "test" });
           capturedCreates.push(options);
           assert.equal(options.source.kind, "worktree");
           const branchName = options.source.branchName!;
@@ -468,7 +471,7 @@ describe("prepareProjectWorktree", () => {
           const wtDir = join(worktreeParent, "wt-rel");
           await git(repoDir, "worktree", "add", "-b", options.source.branchName!, wtDir, options.source.baseBranch!);
           const ws = makeWorkspace({
-            id: "ws-rel",
+            id: options.workspaceId!,
             projectId: "proj-rel",
             projectRootPath: repoDir,
             workspaceDirectory: await realpath(wtDir),
@@ -594,7 +597,7 @@ describe("ownership & drift compensation", () => {
           const wtDir = join(worktreeParent, "wrong-branch-wt");
           await git(repoDir, "worktree", "add", "-b", "wrong/branch-name", wtDir, "HEAD");
           const ws = makeWorkspace({
-            id: "ws-wrong-branch",
+            id: options.workspaceId!,
             projectId: "proj-1",
             projectRootPath: repoDir,
             workspaceDirectory: await realpath(wtDir),
@@ -627,7 +630,8 @@ describe("ownership & drift compensation", () => {
         err.code === "WORKTREE_VALIDATION_FAILED" &&
         err.compensated === true,
     );
-    assert.deepEqual(archivedIds, ["ws-wrong-branch"]);
+    assert.equal(archivedIds.length, 1);
+    assert.match(archivedIds[0]!, /^wks_[a-f0-9]{16}$/);
   });
 
   test("NEVER archives an already-existing workspace returned by daemon", async () => {
@@ -710,7 +714,8 @@ describe("ownership & drift compensation", () => {
         async list() {
           return { entries: [] };
         },
-        async create() {
+        async create(options) {
+          driftedWs.id = options.workspaceId!;
           return makeHandle(driftedWs);
         },
         ref() {
@@ -756,6 +761,7 @@ describe("ownership & drift compensation", () => {
           return { entries: [] };
         },
         async create(options) {
+          mainWs.id = options.workspaceId!;
           return makeHandle({ ...mainWs, metadata: options.metadata });
         },
         ref() {
@@ -803,7 +809,7 @@ describe("ownership & drift compensation", () => {
           const wtDir = join(worktreeParent, "older-wrong-branch");
           await git(repoDir, "worktree", "add", "-b", "wrong/older", wtDir, "HEAD");
           const ws = makeWorkspace({
-            id: "ws-older-new",
+            id: options.workspaceId!,
             projectId: "proj-1",
             projectRootPath: repoDir,
             workspaceDirectory: await realpath(wtDir),
@@ -833,7 +839,7 @@ describe("ownership & drift compensation", () => {
         err.code === "WORKTREE_VALIDATION_FAILED" &&
         err.compensated === true,
     );
-    assert.deepEqual(archivedIds, ["ws-older-new"]);
+    assert.deepEqual(archivedIds, [...olderWsById.keys()]);
 
     const driftArchived: string[] = [];
     const paseoRefreshDrift: WorkspacePrepPaseoApi = {
@@ -853,7 +859,7 @@ describe("ownership & drift compensation", () => {
           const wtDir = join(worktreeParent, "refresh-drift");
           await git(repoDir, "worktree", "add", "-b", "wrong/drift", wtDir, "HEAD");
           const ws = makeWorkspace({
-            id: "ws-refresh-drift",
+            id: options.workspaceId!,
             projectId: "proj-1",
             projectRootPath: repoDir,
             workspaceDirectory: await realpath(wtDir),
@@ -1212,6 +1218,60 @@ describe("cleanupPreparedWorktree", () => {
 });
 
 describe("prepareInvestigationWorkspace", () => {
+  test("compensates only a proven fresh idle directory after transient validation failure", async () => {
+    const cwd = await realpath(await makeTempDir("factory-compensation-"));
+    await writeFile(join(cwd, "keep.txt"), "untouched");
+    for (const scenario of ["safe", "foreign", "managed", "busy", "unknown", "archive-error", "conflict", "unlisted"]) {
+      let created!: PaseoWorkspace;
+      let reads = 0;
+      const archived: string[] = [];
+      const paseo: WorkspacePrepPaseoApi = {
+        projects: { async list() {
+          return { requestId: "p", projects: [makeProject({ projectId: "ops", projectRootPath: cwd, projectKind: "directory" })] };
+        } },
+        workspaces: {
+          async list() {
+            if (scenario === "unlisted") throw new Error("list unavailable");
+            return { entries: [] };
+          },
+          async create(options) {
+            created = makeWorkspace({
+              id: options.workspaceId!, metadata: options.metadata, projectId: "ops", projectRootPath: cwd,
+              projectKind: "directory", workspaceKind: "directory",
+            });
+            return makeHandle(created);
+          },
+          ref() {
+            return makeHandle(created, { onRefresh: async () => {
+              reads++;
+              if (reads === 1 && scenario === "conflict") return { ...created, metadata: {} };
+              if (reads === 1 || scenario === "unknown") return null;
+              if (scenario === "foreign") return { ...created, metadata: { ...created.metadata, [FACTORY_WORKSPACE_OWNER_KEY]: "other" } };
+              if (scenario === "managed") return { ...created, workspaceKind: "worktree" };
+              if (scenario === "busy") return { ...created, status: "running" };
+              return created;
+            } });
+          },
+          async archive(workspace) {
+            const id = typeof workspace === "string" ? workspace : workspace.id;
+            archived.push(id);
+            return { workspaceId: id, requestId: "a", archivedAt: new Date().toISOString(),
+              error: scenario === "archive-error" ? "refused" : null };
+          },
+        },
+      };
+      await assert.rejects(prepareInvestigationWorkspace({ projectId: "ops", title: "Inspect", runId: "run", paseo }),
+        (err: unknown) => {
+          assert.ok(err instanceof WorkspacePrepError);
+          assert.equal(err.compensated, scenario === "safe", scenario);
+          assert.match(err.message, scenario === "safe" ? /已补偿归档/ : /保留|归档失败/);
+          return true;
+        });
+      assert.deepEqual(archived, ["safe", "archive-error"].includes(scenario) ? [created.id] : []);
+      assert.equal(await readFile(join(cwd, "keep.txt"), "utf8"), "untouched");
+    }
+  });
+
   test("creates distinct same-directory workspaces for concurrent tasks from a Git workspaceId without creating any worktree", async () => {
     const repoDir = await createGitRepo({
       "package.json": JSON.stringify({ scripts: { test: "node --test" } }),
@@ -1248,6 +1308,8 @@ describe("prepareInvestigationWorkspace", () => {
       workspaces: {
         async create(options) {
           createCalls += 1;
+          assert.ok(options.workspaceId);
+          WorkspaceCreateRequestSchema.parse({ ...options, type: "workspace.create.request", requestId: "test" });
           assert.deepEqual(options.source, { kind: "directory", path: repoDir, projectId: "proj-git" });
           const ws = { ...existingWs, id: options.workspaceId!, metadata: options.metadata };
           created.set(ws.id, ws);

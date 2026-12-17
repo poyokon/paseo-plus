@@ -800,20 +800,23 @@ export async function verifyFactoryWorkspace(
   target: WorkspaceTarget,
   runId: string,
   expectedOwner?: string | null,
+  turnOwners?: Map<string, string>,
 ): Promise<"owned" | "legacy"> {
-  const ws = await paseo.workspaces.ref(target.workspaceId).refresh();
-  if (!ws || ws.id !== target.workspaceId || ws.archivingAt || ws.projectId !== target.projectId ||
+  const ws = await paseo.workspaces.ref(target.workspaceId).refresh().catch(() => null);
+  if (!ws) throw new WorkspacePrepError("WORKSPACE_NOT_FOUND", "无法读取工厂工作区，已阻断派发");
+  if (ws.id !== target.workspaceId || ws.archivingAt || ws.projectId !== target.projectId ||
       !ws.workspaceDirectory || await resolveExistingDirectory(ws.workspaceDirectory, "岗位工作区") !== target.cwd) {
-    throw new WorkspacePrepError("WORKSPACE_NOT_FOUND", "无法核实工厂工作区的项目、目录或状态，已阻断派发");
+    throw new WorkspacePrepError("WORKTREE_VALIDATION_FAILED", "无法核实工厂工作区的项目、目录或状态，已阻断派发");
   }
   const metadata = ws.metadata;
   const owner = metadata?.[FACTORY_WORKSPACE_OWNER_KEY];
-  if (!target.worktreeIsolated && !expectedOwner && owner === undefined &&
+  const turnOwner = turnOwners?.get(target.workspaceId);
+  if (!target.worktreeIsolated && !expectedOwner && !turnOwner && owner === undefined &&
       metadata?.[FACTORY_WORKSPACE_RUN_KEY] === undefined && metadata?.[FACTORY_WORKSPACE_PROJECT_KEY] === undefined) {
     return "legacy";
   }
   if (typeof owner !== "string" || !owner.trim() || (expectedOwner && owner !== expectedOwner) ||
-      metadata?.[FACTORY_WORKSPACE_RUN_KEY] !== runId || metadata?.[FACTORY_WORKSPACE_PROJECT_KEY] !== target.projectId ||
+      (turnOwner && turnOwner !== owner) || metadata?.[FACTORY_WORKSPACE_RUN_KEY] !== runId || metadata?.[FACTORY_WORKSPACE_PROJECT_KEY] !== target.projectId ||
       (ws.workspaceKind === "worktree") !== target.worktreeIsolated) {
     throw new WorkspacePrepError("WORKTREE_VALIDATION_FAILED", "工厂工作区任务归属不匹配，已阻断派发");
   }
@@ -823,7 +826,50 @@ export async function verifyFactoryWorkspace(
     }
     await verifyIsolatedWorktree({ cwd: target.cwd, projectCwd: ws.projectRootPath, expectedBranch: target.branch });
   }
+  turnOwners?.set(target.workspaceId, owner);
   return "owned";
+}
+
+function newFactoryWorkspaceId(): string {
+  return `wks_${randomBytes(8).toString("hex")}`;
+}
+
+async function existingWorkspaceIdsFor(paseo: WorkspacePrepPaseoApi): Promise<Set<string> | null> {
+  try {
+    const listed = await paseo.workspaces.list?.();
+    return listed ? new Set(listed.entries.map(entry => entry.id)) : null;
+  } catch {
+    return null;
+  }
+}
+
+async function compensateInvestigation(
+  paseo: WorkspacePrepPaseoApi,
+  handle: WorkspacePrepHandle,
+  target: WorkspaceTarget,
+  runId: string,
+  owner: string,
+): Promise<{ compensated: boolean; note: string }> {
+  const retained = { compensated: false, note: "无法确认安全归档，已保留调查工作区" };
+  const safe = (ws: PaseoWorkspace | null) =>
+    ws?.id === target.workspaceId && ws.projectId === target.projectId &&
+    ws.workspaceKind === "directory" && ws.projectKind !== "git" &&
+    !ws.gitRuntime && !ws.worktreeSlug && !ws.archivingAt && !ws.setupStatus &&
+    ws.status === "done" && !ws.lastUserMessageAt && !ws.scripts.length &&
+    ws.projectRootPath === target.cwd && ws.workspaceDirectory === target.cwd &&
+    ws.metadata?.[FACTORY_WORKSPACE_OWNER_KEY] === owner &&
+    ws.metadata[FACTORY_WORKSPACE_RUN_KEY] === runId &&
+    ws.metadata[FACTORY_WORKSPACE_PROJECT_KEY] === target.projectId;
+  try {
+    if (!safe(handle.current()) || !safe(await paseo.workspaces.ref(target.workspaceId).refresh())) return retained;
+    const result = await paseo.workspaces.archive(target.workspaceId);
+    if (result.error || result.workspaceId !== target.workspaceId || !result.archivedAt) {
+      return { compensated: false, note: "补偿归档失败或结果未确认" };
+    }
+    return { compensated: true, note: "已补偿归档本次新建的调查工作区" };
+  } catch {
+    return { compensated: false, note: "补偿核验或归档失败，未确认归档结果" };
+  }
 }
 
 export async function prepareInvestigationWorkspace(
@@ -853,7 +899,11 @@ export async function prepareInvestigationWorkspace(
   const cwd = "workspaceDirectory" in source
     ? await resolveExistingDirectory(source.workspaceDirectory || "", "工作区目录")
     : projectCwd;
-  const id = randomUUID();
+  const id = newFactoryWorkspaceId();
+  const existingIds = await existingWorkspaceIdsFor(paseo);
+  if (id === workspaceId || id === input.originWorkspaceId || existingIds?.has(id)) {
+    throw new WorkspacePrepError("WORKTREE_VALIDATION_FAILED", "工作区 ID 冲突，已阻断创建");
+  }
   const owner = randomUUID();
   const workspaceTitle = formatFactoryWorkspaceTitle(title);
   const handle = await paseo.workspaces.create({
@@ -867,12 +917,22 @@ export async function prepareInvestigationWorkspace(
     },
     source: { kind: "directory", path: cwd, projectId: source.projectId },
   });
-  if (handle.id !== id || id === workspaceId || id === input.originWorkspaceId) {
-    throw new WorkspacePrepError("WORKTREE_VALIDATION_FAILED", "未创建独立工厂工作区，拒绝复用已有工作区");
+  if (handle.id !== id) {
+    throw new WorkspacePrepError("WORKTREE_VALIDATION_FAILED", "未创建独立工厂工作区，拒绝复用，已保留返回的工作区");
   }
-  await verifyFactoryWorkspace(paseo, {
-    workspaceId: id, projectId: source.projectId, cwd, worktreeIsolated: false, branch: null,
-  }, input.runId, owner);
+  const target = { workspaceId: id, projectId: source.projectId, cwd, worktreeIsolated: false, branch: null };
+  try {
+    await verifyFactoryWorkspace(paseo, target, input.runId, owner);
+  } catch (error) {
+    const compensation = error instanceof WorkspacePrepError && error.code === "WORKSPACE_NOT_FOUND" &&
+      existingIds && source.projectKind !== "git" && cwd === projectCwd
+      ? await compensateInvestigation(paseo, handle, target, input.runId, owner)
+      : { compensated: false, note: "无法确认安全归档，已保留调查工作区" };
+    const detail = error instanceof Error ? error.message : String(error);
+    throw new WorkspacePrepError("WORKTREE_VALIDATION_FAILED", `${detail}（${id}，${compensation.note}）`, {
+      compensated: compensation.compensated, cause: error,
+    });
+  }
 
   const [gitProbe, verificationCommands] = await Promise.all([
     probeGitDirectory(cwd),
@@ -947,19 +1007,13 @@ export async function prepareProjectWorktree(input: PrepareProjectWorktreeInput)
   const worktreeSlug = input.worktreeSlugOverride?.trim() || generated.worktreeSlug;
   const ownershipToken = randomUUID();
 
-  let existingWorkspaceIds: Set<string> | null = null;
-  if (typeof input.paseo.workspaces.list === "function") {
-    try {
-      const listed = await input.paseo.workspaces.list();
-      existingWorkspaceIds = new Set(listed.entries.map((entry) => entry.id));
-    } catch {
-      existingWorkspaceIds = null;
-    }
+  const existingWorkspaceIds = await existingWorkspaceIdsFor(input.paseo);
+  const requestedId = newFactoryWorkspaceId();
+  if (existingWorkspaceIds?.has(requestedId)) {
+    throw new WorkspacePrepError("WORKTREE_VALIDATION_FAILED", "工作区 ID 冲突，已阻断创建");
   }
-
-  const requestedId = input.runId ? randomUUID() : undefined;
   const createdHandle = await input.paseo.workspaces.create({
-    ...(requestedId ? { workspaceId: requestedId } : {}),
+    workspaceId: requestedId,
     title: workspaceTitle,
     idempotencyKey: `factory:${ownershipToken}`,
     metadata: {
@@ -979,7 +1033,7 @@ export async function prepareProjectWorktree(input: PrepareProjectWorktreeInput)
     },
   });
 
-  if (requestedId && createdHandle.id !== requestedId) {
+  if (createdHandle.id !== requestedId) {
     throw new WorkspacePrepError("WORKTREE_VALIDATION_FAILED", "未创建指定的独立工厂工作树，拒绝复用或归档");
   }
   const initialSnapshot = createdHandle.current() ?? (await createdHandle.refresh().catch(() => null));

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { WorkspaceCreateRequestSchema } from "@getpaseo/protocol/messages";
 import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
 import { registerLocalTs } from "../../test-support/local-ts.mjs";
 import { tmpdir } from "node:os";
@@ -581,6 +582,33 @@ test("end-to-end structured tool flow with double confirmation, plan_mode=false,
   abortController.abort();
 });
 
+test("reminder rechecks the Git ownership token and blocks a replacement workspace", async (t) => {
+  const dir = await makeTempDir(t);
+  let replaced = false;
+  const runner = new FactoryRunner({
+    store: new FactoryStore(join(dir, "runs.json")), settings: async () => DEFAULT_FACTORY_SETTINGS,
+    hostChecks: createFakeHostChecks().manager, prepareInvestigation: makeFakePrepareInvestigation(dir),
+    prepareWorktree: makeFakePrepareWorktree(dir),
+    verifyWorkspace: async (_, repo, _runId, owner) => {
+      if (repo.worktreeIsolated && replaced && owner === "tok-123") throw new Error("owner drift");
+      return "owned";
+    },
+  });
+  t.after(() => runner.close());
+  const { paseo, sentPrompts } = createFakePaseo(() => runner.getToolHandlers(), async ({ agentId, slot, handlers }) => {
+    if (slot === "planner") {
+      await handlers.onSubmitPlan(agentId, {
+        summary: "Change", steps: ["Build"], acceptance: ["Pass"], commands: [], affectedAreas: [], questions: [],
+        executionKind: "git-code",
+      });
+    } else replaced = true;
+  });
+  const run = await runner.startRun({ projectId: "proj", requirement: "Change", skipPlanConfirm: true }, paseo);
+  await runner.waitForIdle(run.id);
+  assert.equal(sentPrompts.filter(p => p.slot === "builder").length, 1);
+  assert.match((await runner.getRun(run.id))!.lastError!, /owner drift/);
+});
+
 test("automatic 1-time reminder recovers when agent skips tool on turn 1, and fails cleanly after 1 reminder if still omitted", async (t) => {
   const dir = await makeTempDir(t);
   const store = new FactoryStore(join(dir, "runs.json"));
@@ -1153,6 +1181,23 @@ test("wrong workspace in the created agent snapshot blocks the initial prompt", 
   assert.deepEqual(sentPrompts, []);
 });
 
+test("a supervisor workspace cannot receive a factory prompt even with matching task metadata", async (t) => {
+  const dir = await makeTempDir(t);
+  const runner = new FactoryRunner({
+    store: new FactoryStore(join(dir, "runs.json")), settings: async () => DEFAULT_FACTORY_SETTINGS,
+    hostChecks: createFakeHostChecks().manager, prepareInvestigation: makeFakePrepareInvestigation(dir),
+  });
+  t.after(() => runner.close());
+  const { paseo, createdAgents, sentPrompts } = createFakePaseo(() => runner.getToolHandlers(), async () => {});
+  const run = await runner.startRun({
+    projectId: "proj", requirement: "Inspect", originWorkspaceId: "ws-inv-proj",
+  }, paseo);
+  await runner.waitForIdle(run.id);
+  assert.match((await runner.getRun(run.id))!.lastError!, /禁止使用主管工作区/);
+  assert.deepEqual(createdAgents, []);
+  assert.deepEqual(sentPrompts, []);
+});
+
 test("legacy recovery isolates planner turns, replaces stale agents and blocks foreign metadata", async (t) => {
   const dir = await realpath(await makeTempDir(t));
   const store = new FactoryStore(join(dir, "runs.json"));
@@ -1168,9 +1213,14 @@ test("legacy recovery isolates planner turns, replaces stale agents and blocks f
     store, settings: async () => ({ ...DEFAULT_FACTORY_SETTINGS, workspaceLabel: "恢复调查" }), hostChecks: createFakeHostChecks().manager,
   });
   t.after(() => runner.close());
+  let driftDuringTurn = false;
   const { paseo, createdAgents, sentPrompts } = createFakePaseo(
     () => runner.getToolHandlers(),
     async ({ agentId, handlers }) => {
+      if (driftDuringTurn) {
+        metadata["paseo-plus.factory.owner"] = "replacement-owner";
+        return;
+      }
       await handlers.onSubmitPlan(agentId, {
         summary: "Inspect", steps: ["Read"], acceptance: ["Report"], commands: [],
         affectedAreas: [], questions: [], executionKind: "ops-local",
@@ -1190,7 +1240,9 @@ test("legacy recovery isolates planner turns, replaces stale agents and blocks f
     create: async (options: import("./workspace-prep").PaseoWorkspaceCreateOptions) => {
       assert.equal(options.source.kind, "directory");
       assert.equal(options.source.path, dir);
-      dedicated = options.workspaceId!;
+      assert.ok(options.workspaceId);
+      WorkspaceCreateRequestSchema.parse({ ...options, type: "workspace.create.request", requestId: "recovery" });
+      dedicated = options.workspaceId;
       metadata = { ...options.metadata };
       return { id: dedicated, setLabel: setLabel(dedicated) };
     },
@@ -1226,11 +1278,17 @@ test("legacy recovery isolates planner turns, replaces stale agents and blocks f
   assert.equal(metadata["paseo-plus.factory.runId"], legacy.id);
   assert.equal((await revise()).status, "needs_input");
   assert.deepEqual(createdAgents.map(agent => agent.workspaceId), [dedicated, dedicated]);
+  driftDuringTurn = true;
+  const originalOwner = metadata["paseo-plus.factory.owner"];
+  const drifted = await revise();
+  assert.match(drifted.lastError!, /任务归属/);
+  assert.equal(sentPrompts.length, 3);
+  metadata["paseo-plus.factory.owner"] = originalOwner;
   metadata["paseo-plus.factory.runId"] = "another-task";
   const blocked = await revise();
   assert.equal(blocked.status, "failed");
   assert.match(blocked.lastError!, /任务归属/);
-  assert.equal(sentPrompts.length, 2);
+  assert.equal(sentPrompts.length, 3);
   assert.deepEqual(labels, [[dedicated, "恢复调查", true]]);
 });
 

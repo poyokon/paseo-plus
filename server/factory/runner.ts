@@ -219,6 +219,7 @@ const DEFAULT_TURN_TIMEOUT_MS = 15 * 60_000;
 
 function matchesSlot(agent: AgentSnapshot | null | undefined, id: string, run: FactoryRun, slot: FactorySlot): boolean {
   return Boolean(agent && agent.id === id && agent.workspaceId === run.workspaceId &&
+    run.workspaceId !== run.originWorkspaceId &&
     !agent.archivedAt && agent.background !== true &&
     agent.labels?.[FACTORY_RUN_LABEL] === run.id && agent.labels?.[FACTORY_SLOT_LABEL] === slot);
 }
@@ -3095,7 +3096,8 @@ export class FactoryRunner {
     run: FactoryRun,
     paseo: PaseoApi,
     isCurrent: () => boolean,
-    workspaceLabel: FactorySettings["workspaceLabel"],
+    turnOwners: Map<string, string>,
+    preparation: Pick<FactorySettings, "workspaceLabel"> | null,
   ): Promise<FactoryRun | null> {
     const replacements = new Map<string, { workspaceId: string; workspaceName: string }>();
     const repos = getRunRepos(run);
@@ -3108,21 +3110,22 @@ export class FactoryRunner {
       const owner = repo.worktreeIsolated
         ? meta?.repos?.get(repo.projectId)?.ownershipToken ?? meta?.ownershipToken
         : null;
-      const ownership = await this.verifyWorkspace(paseo, repo, run.id, owner);
+      const ownership = await this.verifyWorkspace(paseo, repo, run.id, owner, turnOwners);
       if (!isCurrent()) return null;
       if (ownership === "owned") {
         if (repo.workspaceId === run.originWorkspaceId) throw new Error("禁止使用主管工作区派发工厂岗位");
         continue;
       }
+      if (!preparation) throw new Error("工作区已失去任务归属，已阻断提醒");
       if (meta && !run.worktreeIsolated) throw new Error("工厂工作区缺少任务归属，已阻断派发");
       const fresh = await this.prepareInvestigationImpl({
         paseo, runId: run.id, title: run.title, projectId: repo.projectId,
-        workspaceId: repo.workspaceId, originWorkspaceId: run.originWorkspaceId, workspaceLabel,
+        workspaceId: repo.workspaceId, originWorkspaceId: run.originWorkspaceId, workspaceLabel: preparation.workspaceLabel,
       });
       if (!isCurrent()) return null;
       if (fresh.workspaceId === repo.workspaceId || fresh.workspaceId === run.originWorkspaceId ||
           fresh.cwd !== repo.cwd || fresh.projectId !== repo.projectId ||
-          await this.verifyWorkspace(paseo, fresh, run.id) !== "owned") {
+          await this.verifyWorkspace(paseo, fresh, run.id, null, turnOwners) !== "owned") {
         throw new Error("旧任务无法建立独立工厂工作区，已阻断派发");
       }
       replacements.set(repo.workspaceId, { workspaceId: fresh.workspaceId, workspaceName: fresh.workspaceName });
@@ -4579,7 +4582,8 @@ export class FactoryRunner {
         }
 
         const settings = await this.readSettings();
-        const isolated = await this.ensureSlotWorkspaces(current, paseo, isCurrent, settings.workspaceLabel);
+        const turnOwners = new Map<string, string>();
+        const isolated = await this.ensureSlotWorkspaces(current, paseo, isCurrent, turnOwners, settings);
         if (!isolated || !isCurrent()) return;
         current = isolated;
         const meta = this.worktreeMeta.get(runId);
@@ -4633,15 +4637,17 @@ export class FactoryRunner {
         if (!tracker.received && waitResult.status === "idle" && !waitResult.error) {
           const latestBeforeReminder = this.runs.get(runId);
           if (latestBeforeReminder?.status === "running" && latestBeforeReminder.activeSlot === slot) {
+            const verified = await this.ensureSlotWorkspaces(latestBeforeReminder, paseo, isCurrent, turnOwners, null);
+            if (!verified || !isCurrent()) return;
+            if (tracker.received) continue;
             const refreshed = await agent.refresh();
             if (!isCurrent()) return;
             if (tracker.received) continue;
-            if (!matchesSlot(refreshed?.agent, agent.id, latestBeforeReminder, slot) ||
-                await this.verifyWorkspace(paseo, latestBeforeReminder, runId) !== "owned") {
+            const live = this.runs.get(runId);
+            if (!live || live.status !== "running" || live.activeSlot !== slot || live.activeAgentId !== agent.id ||
+                live.workspaceId !== verified.workspaceId || !matchesSlot(refreshed?.agent, agent.id, live, slot)) {
               throw new Error("岗位会话归属发生变化，已阻断提醒");
             }
-            if (!isCurrent()) return;
-            if (tracker.received) continue;
             await agent.send(buildReminderPrompt(slot, expectedTool), {
               activeTurnBehavior: "queue",
               messageId: randomUUID(),
