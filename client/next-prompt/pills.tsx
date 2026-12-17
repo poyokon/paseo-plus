@@ -1,3 +1,9 @@
+import {
+  type ComposerPillItemProps,
+  type ComposerPillPopoverProps,
+  focusComposerWithFallback,
+  getDeclarativeComposerPillApi,
+} from "../ui/composer-pill-compat";
 import { Badge, Button, Notice, SectionHeader, row } from "../ui/primitives";
 import { font, popoverSize, space } from "../ui/tokens";
 import { settingsRpc } from "@getpaseo/plugin";
@@ -6,10 +12,12 @@ import type {
   PluginButtonContentProps,
   PluginButtonRegistration,
   PluginClientContext,
+  PluginComposer,
+  PluginComposerFocusOptions,
 } from "@getpaseo/plugin/client";
-import { Icon, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
+import { Icon, ScrollView, type ToastApi, useToast } from "@getpaseo/plugin/client/ui";
 import { useMutation } from "@tanstack/react-query";
-import { type ComponentType, useMemo, useState } from "react";
+import { type ComponentType, useMemo, useState, useSyncExternalStore } from "react";
 import { ActivityIndicator, Pressable, Text, View } from "react-native";
 import {
   DEFAULT_NEXT_PROMPT_SETTINGS,
@@ -45,28 +53,60 @@ const MORE_PILL_ID = "next-prompt-more";
 
 type WorkspaceId = string;
 
-export async function fillComposer(
+export interface AppliedComposerPrompt {
+  composer: PluginComposer;
+  focusOptions?: PluginComposerFocusOptions;
+}
+
+export function applyComposerPrompt(
   client: PluginClientContext,
   agentId: AgentId,
   prompt: string,
   expectedPrefill?: NullableString,
-) {
+): AppliedComposerPrompt | null {
   const composer = client.composers({ agentId })[0];
   if (!composer) {
-    return false;
+    return null;
   }
 
   const canReplace = canReplaceComposerPrompt(composer.prompt, expectedPrefill ?? null);
 
   if (canReplace) {
     composer.setPrompt(prompt);
-    await composer
-      .focus({ selection: { start: prompt.length, end: prompt.length } })
-      .catch(() => undefined);
-  } else {
-    composer.insertText(prompt);
-    await composer.focus().catch(() => undefined);
+    return {
+      composer,
+      focusOptions: { selection: { start: prompt.length, end: prompt.length } },
+    };
   }
+
+  composer.insertText(prompt);
+  return { composer };
+}
+
+export async function fillComposer(
+  client: PluginClientContext,
+  agentId: AgentId,
+  prompt: string,
+  expectedPrefill?: NullableString,
+  options?: {
+    beforeFocus?: () => void;
+    toast?: Pick<ToastApi, "show" | "error">;
+    copy?: (text: string) => Promise<void>;
+  },
+) {
+  const applied = applyComposerPrompt(client, agentId, prompt, expectedPrefill);
+  if (!applied) {
+    return false;
+  }
+
+  options?.beforeFocus?.();
+  await focusComposerWithFallback({
+    composer: applied.composer,
+    focusOptions: applied.focusOptions,
+    fallbackText: prompt,
+    toast: options?.toast,
+    copy: options?.copy,
+  });
 
   return true;
 }
@@ -135,14 +175,24 @@ function NextPromptPopoverBody({
 
   const handleSelectSuggestion = async (suggestion: PromptSuggestion) => {
     const currentPrefill = getPrefillState(agentId);
-    await fillComposer(
+    const applied = applyComposerPrompt(
       client,
       agentId,
       suggestion.prompt,
       currentPrefill?.lastFilledPrompt ?? null,
     );
+    if (!applied) {
+      toast.error("当前会话输入框不可用。");
+      return;
+    }
     resetPrefillState(agentId);
     close();
+    void focusComposerWithFallback({
+      composer: applied.composer,
+      focusOptions: applied.focusOptions,
+      fallbackText: suggestion.prompt,
+      toast,
+    });
     await client.rpc(dismissNextPromptRpc, { agentId }).catch(() => undefined);
   };
 
@@ -154,7 +204,12 @@ function NextPromptPopoverBody({
     () => ({
       container: {
         backgroundColor: theme.colors.surface0,
-        padding: space.md, gap: space.md, ...popoverSize(layout.compact),
+        padding: space.md,
+        gap: space.md,
+        ...popoverSize(layout.compact),
+        maxHeight: layout.compact ? undefined : 430,
+        flexShrink: 1,
+        minHeight: 0,
       },
       stateBox: {
         backgroundColor: theme.colors.surface1,
@@ -172,7 +227,9 @@ function NextPromptPopoverBody({
         fontSize: font.body,
       },
       list: {
-        maxHeight: layout.compact ? 260 : 320,
+        flexShrink: 1,
+        minHeight: 0,
+        maxHeight: layout.compact ? 260 : undefined,
       },
       listContent: {
         gap: 8,
@@ -335,6 +392,7 @@ function upsertPill(
 }
 
 export function mountNextPromptPills(client: PluginClientContext): () => void {
+  const declarative = getDeclarativeComposerPillApi(client);
   const entries = new Map<AgentId, AgentPillEntry>();
   const prefillController = createPrefillController(
     (agentId) => client.composers({ agentId })[0],
@@ -343,6 +401,26 @@ export function mountNextPromptPills(client: PluginClientContext): () => void {
   const workspaceIdCache = new Map<AgentId, WorkspaceId>();
   const pendingWorkspaceLookups = new Map<AgentId, Promise<NullableString>>();
   const settingsContract = settingsRpc(SETTINGS_ID);
+
+  let prefillVersion = 0;
+  const prefillListeners = new Set<() => void>();
+  const getPrefillVersion = () => prefillVersion;
+  const subscribePrefill = (listener: () => void) => {
+    prefillListeners.add(listener);
+    return () => {
+      prefillListeners.delete(listener);
+    };
+  };
+  const notifyPrefill = () => {
+    prefillVersion += 1;
+    for (const listener of prefillListeners) {
+      listener();
+    }
+  };
+  const resetPrefillFields = (agentId: AgentId) => {
+    prefillController.resetFieldsOnly(agentId);
+    notifyPrefill();
+  };
 
   let autoFillEmptyComposer = DEFAULT_NEXT_PROMPT_SETTINGS.autoFillEmptyComposer;
   let disposed = false;
@@ -358,7 +436,6 @@ export function mountNextPromptPills(client: PluginClientContext): () => void {
         autoFillEmptyComposer = parsed.data.autoFillEmptyComposer;
       }
     } catch {
-      // Keep current/default setting if read fails transiently.
     }
   };
 
@@ -460,7 +537,7 @@ export function mountNextPromptPills(client: PluginClientContext): () => void {
         agentId,
         workspaceId,
         prefillController.get,
-        prefillController.resetFieldsOnly,
+        resetPrefillFields,
       ),
     };
     entries.set(agentId, created);
@@ -493,6 +570,24 @@ export function mountNextPromptPills(client: PluginClientContext): () => void {
     };
 
     const outcome = prefillController.handleState(state, autoFillEmptyComposer);
+
+    if (declarative) {
+      const hasWorkspaceId =
+        typeof state.workspaceId === "string" && state.workspaceId.trim().length > 0;
+      if (outcome === "cleared") {
+        logSync(hasWorkspaceId, false, state.status === "loading" ? "loading" : "cleared");
+        return;
+      }
+      const prefill = prefillController.ensure(state.agentId);
+      const pillMode =
+        prefill.lastFilledPrompt !== null
+          ? "prefill"
+          : state.suggestions[0]
+            ? "manual"
+            : "cleared";
+      logSync(hasWorkspaceId, prefill.lastFilledPrompt !== null, pillMode);
+      return;
+    }
 
     if (outcome === "cleared") {
       if (state.status !== "loading") {
@@ -743,7 +838,201 @@ export function mountNextPromptPills(client: PluginClientContext): () => void {
     for (const state of states) {
       syncAgentState(state);
     }
+
+    if (declarative) {
+      notifyPrefill();
+    }
   };
+
+  let removeDeclarativePillItem: (() => void) | undefined;
+  if (declarative) {
+    const { ComposerPill } = declarative;
+
+    function NextPromptDeclarativePopover(props: ComposerPillPopoverProps) {
+      if (!props.agentId) {
+        return null;
+      }
+      return (
+        <NextPromptPopoverBody
+          client={client}
+          agentId={props.agentId}
+          workspaceId={props.workspaceId}
+          theme={props.theme}
+          layout={props.layout}
+          close={props.close}
+          getPrefillState={prefillController.get}
+          resetPrefillState={resetPrefillFields}
+        />
+      );
+    }
+
+    function NextPromptPillItem({ agentId, workspaceId, openPopover }: ComposerPillItemProps) {
+      const state = useAgentSuggestions(agentId ?? "");
+      const version = useSyncExternalStore(
+        subscribePrefill,
+        getPrefillVersion,
+        getPrefillVersion,
+      );
+      const toast = useToast();
+
+      if (!agentId || !state) {
+        return null;
+      }
+
+      void version;
+
+      if (state.status === "loading") {
+        return (
+          <ComposerPill
+            icon="Sparkles"
+            label="预测中..."
+            title="正在预测下一步提示词"
+            disabled
+            onPress={() => undefined}
+          />
+        );
+      }
+
+      if (state.status !== "ready" || state.suggestions.length === 0) {
+        return null;
+      }
+
+      const total = state.suggestions.length;
+      const prefill = prefillController.get(agentId);
+      const resolvedWorkspaceId = state.workspaceId || workspaceId;
+
+      if (prefill && prefill.lastFilledPrompt !== null) {
+        return (
+          <>
+            {total >= 2 ? (
+              <ComposerPill
+                icon="RefreshCw"
+                label={`换一条 ${prefill.activeIndex + 1}/${total}`}
+                title={`切换下一条建议（当前 ${prefill.activeIndex + 1}/${total}）`}
+                onPress={() => {
+                  const latestState = getAgentState(agentId);
+                  if (
+                    !latestState ||
+                    latestState.status !== "ready" ||
+                    latestState.suggestions.length < 2
+                  ) {
+                    return;
+                  }
+                  const cycleOutcome = prefillController.cycle(
+                    agentId,
+                    latestState.suggestions,
+                  );
+                  if (cycleOutcome !== "noop") {
+                    notifyPrefill();
+                  }
+                  if (cycleOutcome === "cycled") {
+                    const nextPrompt = prefillController.get(agentId)?.lastFilledPrompt;
+                    const composer = client.composers({ agentId })[0];
+                    if (composer && nextPrompt !== null && nextPrompt !== undefined) {
+                      void focusComposerWithFallback({
+                        composer,
+                        focusOptions: {
+                          selection: { start: nextPrompt.length, end: nextPrompt.length },
+                        },
+                        fallbackText: nextPrompt,
+                        toast,
+                      });
+                    }
+                  }
+                }}
+              />
+            ) : (
+              <ComposerPill
+                icon="RefreshCw"
+                label="重新预测"
+                title="重新预测下一步提示词"
+                onPress={async () => {
+                  await client
+                    .rpc(refreshNextPromptRpc, {
+                      agentId,
+                      workspaceId: resolvedWorkspaceId,
+                    })
+                    .catch(() => undefined);
+                }}
+              />
+            )}
+            <ComposerPill
+              icon="X"
+              label="清空"
+              title="清空预填提示词并关闭本轮建议"
+              onPress={async () => {
+                prefillController.clearAndReset(agentId);
+                notifyPrefill();
+                await client
+                  .rpc(dismissNextPromptRpc, { agentId })
+                  .catch(() => undefined);
+              }}
+            />
+            <ComposerPill
+              icon="List"
+              label="更多"
+              title={`查看全部 ${total} 条下一步提示词`}
+              onPress={() => openPopover(NextPromptDeclarativePopover)}
+            />
+          </>
+        );
+      }
+
+      const primarySuggestion = state.suggestions[0];
+      if (!primarySuggestion) {
+        return null;
+      }
+
+      const extraCount = total - 1;
+      const moreLabel = extraCount >= 1 ? `+${extraCount}` : "更多";
+      const moreTitle =
+        extraCount >= 1 ? `查看全部 ${total} 条下一步提示词` : "预览、重新预测或关闭";
+
+      return (
+        <>
+          <ComposerPill
+            icon="Sparkles"
+            label={primarySuggestion.label}
+            title={primarySuggestion.label}
+            onPress={async () => {
+              const applied = applyComposerPrompt(
+                client,
+                agentId,
+                primarySuggestion.prompt,
+                null,
+              );
+              if (!applied) {
+                toast.error("当前会话输入框不可用。");
+                return;
+              }
+              resetPrefillFields(agentId);
+              void focusComposerWithFallback({
+                composer: applied.composer,
+                focusOptions: applied.focusOptions,
+                fallbackText: primarySuggestion.prompt,
+                toast,
+              });
+              await client
+                .rpc(dismissNextPromptRpc, { agentId })
+                .catch(() => undefined);
+            }}
+          />
+          <ComposerPill
+            icon="List"
+            label={moreLabel}
+            title={moreTitle}
+            onPress={() => openPopover(NextPromptDeclarativePopover)}
+          />
+        </>
+      );
+    }
+
+    removeDeclarativePillItem = declarative.addComposerPillItem({
+      id: "next-prompt",
+      title: "下一步建议",
+      Component: NextPromptPillItem,
+    });
+  }
 
   const unsubscribe = subscribeStore(syncAll);
   const unsubscribeEligible = subscribeEligible(eligibleController.handleEligible);
@@ -754,6 +1043,7 @@ export function mountNextPromptPills(client: PluginClientContext): () => void {
 
   return () => {
     disposed = true;
+    removeDeclarativePillItem?.();
     unsubscribe();
     unsubscribeEligible();
     unsubscribeEligibleInvalidation();
@@ -764,6 +1054,7 @@ export function mountNextPromptPills(client: PluginClientContext): () => void {
       removeAgentPills(agentId);
     }
     prefillController.dispose();
+    prefillListeners.clear();
     workspaceIdCache.clear();
     pendingWorkspaceLookups.clear();
   };
