@@ -141,6 +141,7 @@ import {
   detectVerificationCommands,
   prepareInvestigationWorkspace,
   prepareProjectWorktree,
+  verifyFactoryWorkspace,
 } from "./workspace-prep";
 
 type AgentHandle = ReturnType<PaseoApi["agents"]["ref"]>;
@@ -193,6 +194,7 @@ export type FactoryRunnerOptions = {
   store?: FactoryStore;
   conversationNotificationStorage?: ConversationNotificationStorage;
   hostChecks?: HostChecksManager;
+  verifyWorkspace?: typeof verifyFactoryWorkspace;
   prepareInvestigation?: typeof prepareInvestigationWorkspace;
   prepareWorktree?: typeof prepareProjectWorktree;
   deliver?: typeof deliverRun;
@@ -214,6 +216,12 @@ const DEFAULT_CI_POLL_INTERVAL_MS = 15_000;
 const DEFAULT_CI_POLL_MAX_ATTEMPTS = 40;
 
 const DEFAULT_TURN_TIMEOUT_MS = 15 * 60_000;
+
+function matchesSlot(agent: AgentSnapshot | null | undefined, id: string, run: FactoryRun, slot: FactorySlot): boolean {
+  return Boolean(agent && agent.id === id && agent.workspaceId === run.workspaceId &&
+    !agent.archivedAt && agent.background !== true &&
+    agent.labels?.[FACTORY_RUN_LABEL] === run.id && agent.labels?.[FACTORY_SLOT_LABEL] === slot);
+}
 
 function isAgentBusy(agent: AgentSnapshot): boolean {
   return Boolean(
@@ -490,6 +498,7 @@ export function buildRepoLeaseKey(
 export class FactoryRunner {
   private readonly store: FactoryStore;
   private readonly hostChecks: HostChecksManager;
+  private readonly verifyWorkspace: typeof verifyFactoryWorkspace;
   private readonly prepareInvestigationImpl: typeof prepareInvestigationWorkspace;
   private readonly prepareWorktreeImpl: typeof prepareProjectWorktree;
   private readonly deliverImpl: typeof deliverRun;
@@ -541,6 +550,7 @@ export class FactoryRunner {
     this.notifications = options.notifications;
     this.store = options.store ?? new FactoryStore();
     this.hostChecks = options.hostChecks ?? new HostChecksManager({ now: options.now });
+    this.verifyWorkspace = options.verifyWorkspace ?? verifyFactoryWorkspace;
     this.prepareInvestigationImpl = options.prepareInvestigation ?? prepareInvestigationWorkspace;
     this.prepareWorktreeImpl = options.prepareWorktree ?? prepareProjectWorktree;
     this.deliverImpl = options.deliver ?? deliverRun;
@@ -1543,6 +1553,9 @@ export class FactoryRunner {
       const prepared = await this.prepareInvestigationImpl({
         projectId: spec.projectId,
         workspaceId: spec.workspaceId,
+        workspaceLabel: settings.workspaceLabel,
+        runId,
+        originWorkspaceId,
         title: rawTitle,
         paseo,
       });
@@ -3072,6 +3085,53 @@ export class FactoryRunner {
     this.activeLoops.set(runId, loop);
   }
 
+  private async ensureSlotWorkspaces(
+    run: FactoryRun,
+    paseo: PaseoApi,
+    isCurrent: () => boolean,
+    workspaceLabel: FactorySettings["workspaceLabel"],
+  ): Promise<FactoryRun | null> {
+    const replacements = new Map<string, { workspaceId: string; workspaceName: string }>();
+    const repos = getRunRepos(run);
+    if (!repos.some(repo => repo.workspaceId === run.workspaceId && repo.cwd === run.cwd &&
+        repo.worktreeIsolated === run.worktreeIsolated)) {
+      throw new Error("任务主工作区与仓库记录不一致，已阻断派发");
+    }
+    for (const repo of repos) {
+      const meta = this.worktreeMeta.get(run.id);
+      const owner = repo.worktreeIsolated
+        ? meta?.repos?.get(repo.projectId)?.ownershipToken ?? meta?.ownershipToken
+        : null;
+      const ownership = await this.verifyWorkspace(paseo, repo, run.id, owner);
+      if (!isCurrent()) return null;
+      if (ownership === "owned") {
+        if (repo.workspaceId === run.originWorkspaceId) throw new Error("禁止使用主管工作区派发工厂岗位");
+        continue;
+      }
+      if (meta && !run.worktreeIsolated) throw new Error("工厂工作区缺少任务归属，已阻断派发");
+      const fresh = await this.prepareInvestigationImpl({
+        paseo, runId: run.id, title: run.title, projectId: repo.projectId,
+        workspaceId: repo.workspaceId, originWorkspaceId: run.originWorkspaceId, workspaceLabel,
+      });
+      if (!isCurrent()) return null;
+      if (fresh.workspaceId === repo.workspaceId || fresh.workspaceId === run.originWorkspaceId ||
+          fresh.cwd !== repo.cwd || fresh.projectId !== repo.projectId ||
+          await this.verifyWorkspace(paseo, fresh, run.id) !== "owned") {
+        throw new Error("旧任务无法建立独立工厂工作区，已阻断派发");
+      }
+      replacements.set(repo.workspaceId, { workspaceId: fresh.workspaceId, workspaceName: fresh.workspaceName });
+    }
+    if (!replacements.size) return run;
+    return this.enqueue(run.id, async () => {
+      const latest = this.runs.get(run.id);
+      if (!isCurrent() || !latest || latest.status !== "running") return null;
+      return this.commitRun(recordProgress({
+        ...latest, ...replacements.get(latest.workspaceId),
+        repos: latest.repos.map(repo => ({ ...repo, ...replacements.get(repo.workspaceId) })),
+      }, "host", "workspace_isolated", "已为旧任务建立独立工作区，保留原会话", this.now()));
+    });
+  }
+
   private async resolveOrCreateSlotAgent(
     run: FactoryRun,
     slot: FactorySlot,
@@ -3089,6 +3149,9 @@ export class FactoryRunner {
       throw new Error(`未找到「${FACTORY_SLOT_LABELS[slot]}」对应的可用模型预设，请在软件工厂设置中配置`);
     }
 
+    const assertCurrent = () => {
+      if (this.closed || this.currentTurnToken(run.id) !== turnToken) throw new Error("岗位轮次已失效");
+    };
     const existingId = run.slotAgentIds?.[slot];
     if (existingId && !this.invalidatedAgentIds.has(existingId)) {
       const existing = paseo.agents.ref(existingId);
@@ -3099,13 +3162,14 @@ export class FactoryRunner {
         (!agent?.model || agent.model === profile.model);
       if (
         agent &&
-        !agent.archivedAt &&
+        matchesSlot(agent, existingId, run, slot) &&
         !agent.lastError &&
         agent.status !== "closed" &&
         agent.status !== "error" &&
         !isAgentBusy(agent) &&
         matchesProfile
       ) {
+        assertCurrent();
         tracker.agentId = existingId;
         this.agentBindings.set(existingId, { runId: run.id, slot, turnToken });
         await existing.send(prompt, {
@@ -3116,9 +3180,8 @@ export class FactoryRunner {
       }
     }
 
+    assertCurrent();
     const agentId = randomUUID();
-    tracker.agentId = agentId;
-    this.agentBindings.set(agentId, { runId: run.id, slot, turnToken });
     try {
       const created = await paseo.workspaces.ref(run.workspaceId).agents.create({
         agentId,
@@ -3129,14 +3192,14 @@ export class FactoryRunner {
           [FACTORY_RUN_LABEL]: run.id,
           [FACTORY_SLOT_LABEL]: slot,
         },
-        prompt,
-        clientMessageId: randomUUID(),
       });
-      if (created.id !== agentId) {
-        this.agentBindings.delete(agentId);
-        this.agentBindings.set(created.id, { runId: run.id, slot, turnToken });
-        tracker.agentId = created.id;
+      assertCurrent();
+      if (created.id !== agentId || !matchesSlot(created.current(), agentId, run, slot)) {
+        throw new Error("新岗位会话的工作区或工厂标签不匹配，已阻断派发");
       }
+      tracker.agentId = agentId;
+      this.agentBindings.set(agentId, { runId: run.id, slot, turnToken });
+      await created.send(prompt, { activeTurnBehavior: "queue", messageId: randomUUID() });
       return created;
     } catch (error) {
       this.agentBindings.delete(agentId);
@@ -4509,6 +4572,10 @@ export class FactoryRunner {
           current = attached;
         }
 
+        const settings = await this.readSettings();
+        const isolated = await this.ensureSlotWorkspaces(current, paseo, isCurrent, settings.workspaceLabel);
+        if (!isolated || !isCurrent()) return;
+        current = isolated;
         const meta = this.worktreeMeta.get(runId);
         const detectedCommands =
           meta?.detectedCommands ?? (await this.detectCommandsImpl(current.cwd).catch(() => []));
@@ -4524,7 +4591,6 @@ export class FactoryRunner {
             repoDetectedCommands.set(repo.projectId, cmds);
           }
         }
-        const settings = await this.readSettings();
         const previewEnv = resolveDockerEnvByRole(settings, "preview", current.previewEnvId);
         const stagingEnv = resolveDockerEnvByRole(settings, "staging", current.stagingEnvId);
         const prompt = buildSlotPrompt(current, slot, detectedCommands, previewEnv, stagingEnv, repoDetectedCommands);
@@ -4561,6 +4627,15 @@ export class FactoryRunner {
         if (!tracker.received && waitResult.status === "idle" && !waitResult.error) {
           const latestBeforeReminder = this.runs.get(runId);
           if (latestBeforeReminder?.status === "running" && latestBeforeReminder.activeSlot === slot) {
+            const refreshed = await agent.refresh();
+            if (!isCurrent()) return;
+            if (tracker.received) continue;
+            if (!matchesSlot(refreshed?.agent, agent.id, latestBeforeReminder, slot) ||
+                await this.verifyWorkspace(paseo, latestBeforeReminder, runId) !== "owned") {
+              throw new Error("岗位会话归属发生变化，已阻断提醒");
+            }
+            if (!isCurrent()) return;
+            if (tracker.received) continue;
             await agent.send(buildReminderPrompt(slot, expectedTool), {
               activeTurnBehavior: "queue",
               messageId: randomUUID(),
@@ -4571,9 +4646,6 @@ export class FactoryRunner {
           }
         }
 
-        if (this.pendingSubmissions.get(runId) === tracker) {
-          this.pendingSubmissions.delete(runId);
-        }
 
         if (!tracker.received) {
           const failureReason =
@@ -4589,9 +4661,6 @@ export class FactoryRunner {
           return;
         }
       } catch (error) {
-        if (this.pendingSubmissions.get(runId) === tracker) {
-          this.pendingSubmissions.delete(runId);
-        }
         if (!isCurrent()) return;
         await this.enqueue(runId, async () => {
           if (!isCurrent()) return;
@@ -4601,6 +4670,9 @@ export class FactoryRunner {
         });
         return;
       } finally {
+        if (this.pendingSubmissions.get(runId) === tracker) {
+          this.pendingSubmissions.delete(runId);
+        }
         if (this.turnAborts.get(runId) === turnAbort) {
           this.turnAborts.delete(runId);
         }

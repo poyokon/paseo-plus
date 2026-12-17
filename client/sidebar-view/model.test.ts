@@ -57,7 +57,7 @@ const {
   tokenizeSearchQuery,
 } = model;
 
-const { FACTORY_RUN_LABEL } = factoryShared;
+const { FACTORY_RUN_LABEL, FACTORY_SLOT_LABEL } = factoryShared;
 
 const { DEFAULT_SIDEBAR_VIEW_SETTINGS, sidebarViewSettingsSchema } = shared;
 
@@ -524,6 +524,73 @@ test("isAgentRunningForSidebar includes running software factory background agen
   };
   assert.equal(isWorkspaceRunning(factoryWorkspace, runningAgentKeys, unreadWorkspaceKeys), true);
   assert.equal(isWorkspaceRecentCandidate(factoryWorkspace, runningAgentKeys), false);
+});
+
+test("factory slots use running status and never contribute unread attention", () => {
+  const labelSets: ReadonlyArray<Readonly<Record<string, string>>> = [
+    { [FACTORY_RUN_LABEL]: "run-1", [FACTORY_SLOT_LABEL]: "builder" },
+    { [FACTORY_RUN_LABEL]: "run-older" },
+    { [FACTORY_SLOT_LABEL]: "reviewer" },
+    { "paseo-plus.factory-v2-run": "run-v2", "paseo-plus.factory-v2-slot": "planner" },
+    { "paseo-plus.factory-v2-slot": "builder" },
+  ];
+  for (const labels of labelSets) {
+    for (const background of [false, true]) {
+      for (const status of ["initializing", "running", "idle", "error", "closed"] as const) {
+        const agent = {
+          background,
+          status,
+          labels,
+          parentAgentId: null,
+          requiresAttention: true,
+          attentionReason: null,
+        };
+        assert.equal(isAgentUnread(agent), false, JSON.stringify(agent));
+        assert.equal(
+          isAgentRunningForSidebar(agent),
+          status === "running" || status === "initializing",
+          JSON.stringify(agent),
+        );
+        assert.equal(isAgentRunningForSidebar({ ...agent, attentionReason: "permission" }), false);
+      }
+    }
+  }
+  assert.equal(isFactoryRunAgent({ [FACTORY_SLOT_LABEL]: "  " }), false);
+  assert.equal(isFactoryRunAgent({ role: "builder", title: "工厂｜编码" }), false);
+});
+
+test("factory workspace indicators cannot restore unread or running without eligible agents", () => {
+  const factoryKeys = new Set(["factory", "mixed", "ended"]);
+  const supervisor = {
+    background: false,
+    status: "idle" as const,
+    labels: {},
+    parentAgentId: null,
+    requiresAttention: true,
+  };
+  const unreadAgentKeys = new Set(isAgentUnread(supervisor) ? ["mixed"] : []);
+  const runningAgentKeys = new Set(["factory", "mixed"]);
+  const sections = [
+    { key: "factory", indicator: "attention" },
+    { key: "ended", indicator: "running" },
+    { key: "ended", indicator: "failed" },
+    { key: "ended", indicator: "needs_input" },
+    { key: "mixed", indicator: "failed" },
+    { key: "supervisor", indicator: "attention" },
+    { key: "ordinary-running", indicator: "running" },
+  ] as const;
+  const workspaces = sections.map(({ key, indicator }) => ({
+    ref: { key },
+    indicator,
+    background: false,
+  }));
+  const unread = workspaces.filter((ws) => isWorkspaceUnread(ws, unreadAgentKeys, factoryKeys));
+  const unreadKeys = new Set(unread.map((ws) => ws.ref.key));
+  const running = workspaces.filter((ws) =>
+    isWorkspaceRunning(ws, runningAgentKeys, unreadKeys, factoryKeys),
+  );
+  assert.deepEqual(unread.map((ws) => ws.ref.key), ["mixed", "supervisor"]);
+  assert.deepEqual(running.map((ws) => ws.ref.key), ["factory", "ordinary-running"]);
 });
 
 test("resolveEffectiveWorkspaceIndicator elevates done workspaces with running agents without overriding higher severities", () => {

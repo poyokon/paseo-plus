@@ -31,6 +31,7 @@ import {
   isAgentRunningForSidebar,
   isAgentUnread,
   isEffectivelyPinned,
+  isFactoryRunAgent,
   isWorkspaceIndicator,
   isWorkspaceRecentCandidate,
   isWorkspaceRunning,
@@ -395,11 +396,38 @@ export function GroupedSidebarView(view: PluginSidebarViewProps) {
     [runningAgentGroups],
   );
 
+  const factoryAgentGroups = useAgents({
+    hosts: hostFilter,
+    where: (agent) => isFactoryRunAgent(agent.labels),
+    groupBy: (agent) => agent.workspace.key,
+  });
+  const factoryAgentWorkspaceKeys = useMemo(
+    () => new Set(factoryAgentGroups.map((group) => group.key)),
+    [factoryAgentGroups],
+  );
+
+  const ordinaryAgentGroups = useAgents({
+    hosts: hostFilter,
+    where: (agent) =>
+      factoryAgentWorkspaceKeys.has(agent.workspace.key) &&
+      !agent.background &&
+      agent.status !== "closed" &&
+      !isFactoryRunAgent(agent.labels),
+    groupBy: (agent) => agent.workspace.key,
+  });
+  const factoryOnlyWorkspaceKeys = useMemo(() => {
+    const keys = new Set(factoryAgentWorkspaceKeys);
+    for (const group of ordinaryAgentGroups) {
+      keys.delete(group.key);
+    }
+    return keys;
+  }, [factoryAgentWorkspaceKeys, ordinaryAgentGroups]);
+
   const unreadWorkspaces = useWorkspaces({
     hosts: hostFilter,
     where: (ws) =>
       !pendingArchives.has(ws.ref.key) &&
-      isWorkspaceUnread(ws, unreadAgentWorkspaceKeys) &&
+      isWorkspaceUnread(ws, unreadAgentWorkspaceKeys, factoryAgentWorkspaceKeys) &&
       (!isSearching ||
         matchesWorkspaceQuery(ws, searchTerms, runningAgentWorkspaceKeys.has(ws.ref.key))),
     orderBy: compareUnreadWorkspaces,
@@ -414,19 +442,24 @@ export function GroupedSidebarView(view: PluginSidebarViewProps) {
     hosts: hostFilter,
     where: (ws) =>
       !pendingArchives.has(ws.ref.key) &&
-      isWorkspaceRunning(ws, runningAgentWorkspaceKeys, unreadWorkspaceKeys) &&
+      isWorkspaceRunning(
+        ws,
+        runningAgentWorkspaceKeys,
+        unreadWorkspaceKeys,
+        factoryAgentWorkspaceKeys,
+      ) &&
       (!isSearching ||
         matchesWorkspaceQuery(ws, searchTerms, runningAgentWorkspaceKeys.has(ws.ref.key))),
     orderBy: compareRunningWorkspaces,
   });
 
   const recentExcludedKeys = useMemo(() => {
-    const set = new Set<string>(unreadWorkspaceKeys);
+    const set = new Set([...unreadWorkspaceKeys, ...factoryOnlyWorkspaceKeys]);
     for (const ref of runningWorkspaces) {
       set.add(ref.key);
     }
     return set;
-  }, [unreadWorkspaceKeys, runningWorkspaces]);
+  }, [unreadWorkspaceKeys, runningWorkspaces, factoryOnlyWorkspaceKeys]);
 
   const recentCandidateWorkspaces = useWorkspaces({
     hosts: hostFilter,
@@ -462,6 +495,7 @@ export function GroupedSidebarView(view: PluginSidebarViewProps) {
     hosts: hostFilter,
     where: (ws) =>
       !ws.background &&
+      !factoryOnlyWorkspaceKeys.has(ws.ref.key) &&
       !pendingArchives.has(ws.ref.key) &&
       isEffectivelyPinned(ws.ref.key, ws.pinnedAt, pinOverrides) &&
       (!isSearching ||
