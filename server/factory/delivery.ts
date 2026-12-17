@@ -105,7 +105,7 @@ function errorDetail(error: unknown): string {
   return String(error);
 }
 
-function parseRemotePlatform(remoteUrl: string): ParsedRemote | null {
+export function parseRemotePlatform(remoteUrl: string): ParsedRemote | null {
   const trimmed = remoteUrl.trim();
   if (!trimmed) return null;
   let host = "";
@@ -198,7 +198,7 @@ function normalizeBranchRefName(raw: string): string {
   return raw.trim().replace(/^refs\/heads\//i, "");
 }
 
-function isProtectedBranchName(branch: string): boolean {
+export function isProtectedBranchName(branch: string): boolean {
   const normalized = normalizeBranchRefName(branch).toLowerCase();
   if (!normalized) return false;
   if (PROTECTED_BRANCH_NAMES.has(normalized)) return true;

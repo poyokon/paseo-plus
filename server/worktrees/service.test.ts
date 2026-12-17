@@ -1,0 +1,228 @@
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { lstat, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { registerHooks } from "node:module";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test, type TestContext } from "node:test";
+import { promisify } from "node:util";
+import type { PluginHandlerContext } from "@getpaseo/plugin/server";
+import type { FactoryRun } from "../../shared/factory";
+import type { RemoteEvidence } from "./git";
+
+const sourceDir = new URL("../../", import.meta.url).href;
+const loader = registerHooks({
+  resolve(specifier, context, next) {
+    if (context.parentURL?.startsWith(sourceDir) && !context.parentURL.includes("/node_modules/") &&
+      specifier.startsWith(".") && !specifier.endsWith(".ts")) return next(specifier + ".ts", context);
+    return next(specifier, context);
+  },
+});
+const { createWorktreeManager } = await import("./service");
+const { git, remoteEvidence, unknownRemote } = await import("./git");
+const { executeWorktreeCleanup, prepareWorktreeCleanup } = await import("../../shared/worktrees");
+loader.deregister();
+
+type Paseo = PluginHandlerContext["paseo"];
+type Workspace = Awaited<ReturnType<Paseo["workspaces"]["list"]>>["entries"][number];
+type Agent = Awaited<ReturnType<Paseo["agents"]["list"]>>["entries"][number]["agent"];
+const merged: RemoteEvidence = { merge: "merged", pr: "https://github.com/test/example/pull/1", protected: false, unpublished: false };
+const command = promisify(execFile);
+
+async function fixture(t: TestContext) {
+  const base = await realpath(await mkdtemp(join(tmpdir(), "paseo-worktree-tests-")));
+  t.after(() => rm(base, { recursive: true }));
+  const root = join(base, "main");
+  await command("git", ["init", "-q", "--initial-branch=main", root]);
+  await git(root, "config", "user.name", "Worktree tests");
+  await git(root, "config", "user.email", "worktree@example.test");
+  await writeFile(join(root, ".gitignore"), "scratch\n");
+  await git(root, "add", ".gitignore");
+  await git(root, "commit", "-qm", "initial");
+  const records: Workspace[] = [];
+  const agents: Agent[] = [];
+  const runs: FactoryRun[] = [];
+  const archive: string[] = [];
+  const terminals: string[] = [];
+  let evidence = merged;
+  let failPath = "";
+  let beforeRemote: undefined | (() => Promise<void>);
+  const projects = { projects: [{ projectId: "project", projectDisplayName: "Project", projectKind: "git", projectRootPath: root }] };
+  const pageInfo = { hasMore: false, nextCursor: null, prevCursor: null };
+  const paseo = {
+    projects: { list: async () => projects },
+    workspaces: {
+      list: async () => ({ entries: records.filter(({ id }) => !archive.includes(id)), pageInfo }),
+      ref: (id: string) => ({ refresh: async () => records.find((item) => item.id === id) }),
+      archive: async (id: string) => {
+        assert.equal(archive.includes(id), false);
+        archive.push(id);
+        return { workspaceId: id, archivedAt: "today", error: null };
+      },
+    },
+    agents: { list: async () => ({ entries: agents.map((agent) => ({ agent })), pageInfo }) },
+    terminals: { list: async () => ({ entries: terminals }) },
+  } as unknown as Paseo;
+  const manager = createWorktreeManager(async () => runs, async () => {
+    await beforeRemote?.();
+    return evidence;
+  }, async (repo, path) => {
+    if (path === failPath) throw new Error("simulated deletion failure");
+    return git(repo, "worktree", "remove", "--", path);
+  });
+
+  async function add(branch: string, owned = true) {
+    const path = join(base, branch.replaceAll("/", "-"));
+    await git(root, "worktree", "add", "-qb", branch, path);
+    const workspace = {
+      id: branch, name: branch, projectId: "project", projectDisplayName: "Project", projectKind: "git",
+      projectRootPath: root, workspaceDirectory: path,
+      workspaceKind: "worktree", worktreeSlug: branch,
+      status: "done", statusEnteredAt: null, scripts: [], archivingAt: null, activityAt: null,
+      gitRuntime: { currentBranch: branch, isPaseoOwnedWorktree: owned },
+    } as Workspace;
+    if (owned) records.push(workspace);
+    return { path, branch, workspace };
+  }
+  const get = async (path: string) => {
+    const item = (await manager.list(paseo)).rows.find((entry) => entry.path === path);
+    assert.ok(item);
+    return item;
+  };
+  const prepare = (ids: string[], batch = false, deleteBranch = false) => manager.prepare(paseo, { ids, batch, deleteBranch });
+  const execute = (id: string) => manager.execute(paseo, id);
+  return {
+    root, paseo, add, get, prepare, execute, agents, records, runs, archive, terminals,
+    setEvidence: (next: RemoteEvidence) => { evidence = next; },
+    setFailPath: (path: string) => { failPath = path; },
+    setBeforeRemote: (fn: () => Promise<void>) => { beforeRemote = fn; },
+  };
+}
+
+test("cleanup RPC inputs reject caller-provided paths, force, branch and forged confirmation", async (t) => {
+  const f = await fixture(t);
+  assert.equal(prepareWorktreeCleanup.input.safeParse({ ids: [f.root], force: true, batch: false, deleteBranch: true }).success, false);
+  assert.equal(executeWorktreeCleanup.input.safeParse({ token: "forged", branch: "main" }).success, false);
+  assert.throws(() => f.execute("3ad53e18-075a-412d-8f78-997885db9ecb"), /确认已失效/);
+});
+
+test("server refuses protected, external, locked, untracked, ignored, unpublished and occupied trees", async (t) => {
+  const f = await fixture(t);
+  const external = await f.add("external", false);
+  const protectedTree = await f.add("production");
+  const topic = await f.add("topic");
+  assert.match((await f.prepare([(await f.get(f.root)).id])).items[0].reason!, /主工作区/);
+  assert.match((await f.prepare([(await f.get(external.path)).id])).items[0].reason!, /所有权/);
+  assert.match((await f.prepare([(await f.get(protectedTree.path)).id])).items[0].reason!, /保护分支/);
+  const id = (await f.get(topic.path)).id;
+  await git(f.root, "worktree", "lock", topic.path);
+  assert.match((await f.prepare([id])).items[0].reason!, /已锁定/);
+  await git(f.root, "worktree", "unlock", topic.path);
+  for (const file of ["untracked", "scratch"]) {
+    await writeFile(join(topic.path, file), "preserve");
+    assert.equal((await f.prepare([id])).token, null);
+    assert.ok(await lstat(join(topic.path, file)));
+    await rm(join(topic.path, file));
+  }
+  f.setEvidence({ ...merged, unpublished: true });
+  assert.match((await f.prepare([id])).items[0].reason!, /未推送/);
+  f.setEvidence(merged);
+  f.terminals.push("shell");
+  assert.match((await f.prepare([id])).items[0].reason!, /终端占用/);
+  f.terminals.pop();
+  f.agents.push({ workspaceId: "other", cwd: topic.path, status: "idle", id: "other-session" } as Agent);
+  assert.match((await f.prepare([id])).items[0].reason!, /会话/);
+  f.agents.pop();
+  f.runs.push({ id: "run", title: "Build", cwd: topic.path, workspaceId: topic.workspace.id, status: "running", phase: "build", repos: [] } as unknown as FactoryRun);
+  assert.match((await f.prepare([id])).items[0].reason!, /工厂任务活跃/);
+  assert.deepEqual(f.archive, []);
+});
+
+test("confirmation is single-use and invalidated by HEAD drift or a late session", async (t) => {
+  const f = await fixture(t);
+  const topic = await f.add("topic");
+  const id = (await f.get(topic.path)).id;
+  const first = await f.prepare([id]);
+  assert.ok(first.token);
+  await git(topic.path, "commit", "--allow-empty", "-qm", "changed");
+  assert.equal((await f.execute(first.token)).results[0].status, "skipped");
+  assert.throws(() => f.execute(first.token!), /确认已失效/);
+  const second = await f.prepare([id]);
+  assert.ok(second.token);
+  f.setBeforeRemote(async () => {
+    f.agents.push({ workspaceId: "late", cwd: topic.path, status: "running", id: "late" } as Agent);
+  });
+  assert.equal((await f.execute(second.token)).results[0].status, "skipped");
+  f.setBeforeRemote(async () => {});
+  f.agents.length = 0;
+  const third = await f.prepare([id]);
+  assert.ok(third.token);
+  await writeFile(join(topic.path, "scratch"), "late ignored data");
+  assert.equal((await f.execute(third.token)).results[0].status, "skipped");
+  assert.ok(await lstat(join(topic.path, "scratch")));
+  assert.deepEqual(f.archive, []);
+});
+
+test("unknown and unmerged are single-only, require a server confirmation, and retain branch and history", async (t) => {
+  const f = await fixture(t);
+  for (const merge of ["unknown", "unmerged"] as const) {
+    const topic = await f.add(merge);
+    f.agents.push({ workspaceId: topic.workspace.id, cwd: topic.path, status: "closed", archivedAt: "yesterday", id: merge } as Agent);
+    f.setEvidence({ ...merged, merge });
+    const id = (await f.get(topic.path)).id;
+    assert.equal((await f.prepare([id], true)).token, null);
+    const plan = await f.prepare([id], false, true);
+    assert.ok(plan.token);
+    assert.equal(plan.items[0].deleteBranch, false);
+    assert.equal((await f.execute(plan.token)).results[0].status, "success");
+    assert.ok(await git(f.root, "rev-parse", "refs/heads/" + merge));
+    assert.equal(f.agents.find((agent) => agent.id === merge)?.archivedAt, "yesterday");
+  }
+  assert.deepEqual(f.archive, ["unknown", "unmerged"]);
+});
+
+test("batch isolates a Git failure and archives the remaining eligible workspace", async (t) => {
+  const f = await fixture(t);
+  const first = await f.add("first");
+  const second = await f.add("second");
+  f.setFailPath(first.path);
+  const plan = await f.prepare([(await f.get(first.path)).id, (await f.get(second.path)).id], true, true);
+  assert.ok(plan.token);
+  assert.deepEqual((await f.execute(plan.token)).results.map(({ status }) => status), ["failed", "success"]);
+  assert.ok(await lstat(first.path));
+  assert.ok(await git(f.root, "rev-parse", "refs/heads/first"));
+  await assert.rejects(git(f.root, "rev-parse", "--verify", "refs/heads/second"));
+  assert.deepEqual(f.archive, ["second"]);
+});
+
+test("remote evidence recognizes a squash PR only for the exact head and same repository", async (t) => {
+  const f = await fixture(t);
+  const head = (await git(f.root, "rev-parse", "HEAD")).trim();
+  for (const [host, program] of [["github.com", "gh"], ["gitea.example.test", "gt"]] as const) {
+    await git(f.root, "config", "remote.origin.url", `https://${host}/test/example.git`);
+    const pr = {
+      html_url: `https://${host}/test/example/pull/1`, state: "closed", merged_at: "yesterday",
+      head: { ref: "topic", sha: head, repo: { full_name: "test/example" } },
+      base: { ref: "main", sha: "a".repeat(40), repo: { full_name: "test/example" } },
+    };
+    const requests: Array<readonly string[]> = [];
+    const mock = async (cmd: string, args: readonly string[]) => {
+      assert.equal(cmd, program);
+      requests.push(args);
+      const endpoint = args.at(-1)!;
+      if (endpoint.endsWith("/branches/topic") && !endpoint.includes("/rules/")) throw new Error("HTTP 404");
+      const body = endpoint.includes("/pulls?") ? [[pr]] : endpoint.endsWith("/example") ? { default_branch: "main" } : [];
+      return { stdout: JSON.stringify(body), stderr: "" };
+    };
+    assert.equal((await remoteEvidence(f.root, "topic", head, mock)).merge, "merged");
+    assert.equal((await remoteEvidence(f.root, "topic", "b".repeat(40), mock)).unpublished, true);
+    pr.head.repo.full_name = "other/example";
+    assert.equal((await remoteEvidence(f.root, "topic", head, mock)).merge, "unknown");
+    const hostArgs = program === "gt" ? ["api", "--host", host, "--no-input"] : ["api", "--hostname", host];
+    for (const args of requests) {
+      const paginationArgs = args.at(-1)?.includes("/pulls?") ? ["--paginate", "--slurp"] : [];
+      assert.deepEqual(args.slice(0, -1), [...hostArgs, ...paginationArgs]);
+    }
+    assert.equal((await remoteEvidence(f.root, "topic", head, async () => { throw new Error("offline"); })).protected, unknownRemote.protected);
+  }
+});

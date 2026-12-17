@@ -1386,6 +1386,12 @@ export class FactoryRunner {
     );
   }
 
+  async readRunsForWorktreeManager(): Promise<FactoryRun[]> {
+    await this.ensureLoaded();
+    if (this.store.storageWarning) throw new Error(this.store.storageWarning);
+    return [...this.runs.values()];
+  }
+
   async snapshot(filter: FactorySnapshotInput = {}, paseo?: PaseoApi): Promise<FactorySnapshot> {
     if (paseo) this.bindPaseo(paseo);
     return this.buildSnapshot(filter, paseo);

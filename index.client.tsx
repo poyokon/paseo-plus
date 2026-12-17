@@ -34,6 +34,8 @@ import {
   registerSecretInputPills,
   SecretInputAgentPanel,
 } from "./client/secret-input/popover";
+import { WorktreesScreen, WorktreesSidebarItem } from "./client/worktrees/screen";
+import { WORKTREES_SCREEN_ID } from "./shared/worktrees";
 import { GroupedSidebarView } from "./client/sidebar-view/view";
 import { autoReviewSettings } from "./shared/auto-review";
 import { AUTO_TITLE_SETTINGS_ID, renameAgentTitleRpc } from "./shared/auto-title";
@@ -326,6 +328,12 @@ export default function contribute(client: PluginClientContext) {
     title: "Token 与速度",
     Component: LiveSpeedSidebarItem,
   });
+  const removeWorktreesScreen = client.addScreen({
+    id: WORKTREES_SCREEN_ID, title: "Worktree 管理", Component: WorktreesScreen,
+  });
+  const removeWorktreesSidebar = client.addSidebarHeaderItem({
+    id: WORKTREES_SCREEN_ID, title: "Worktree 管理", Component: WorktreesSidebarItem,
+  });
   const removeGroupedSidebarView = client.addSidebarView({
     id: SIDEBAR_VIEW_ID,
     title: "分组折叠项目视图",
@@ -459,6 +467,8 @@ export default function contribute(client: PluginClientContext) {
     removeFingerprintOverviewCommand();
     removeLiveSpeedCommand();
     removeGroupedSidebarView();
+    removeWorktreesSidebar();
+    removeWorktreesScreen();
     removeLiveSpeedSidebar();
     removeLiveSpeedScreen();
     removeNextSlashCommand();
