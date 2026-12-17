@@ -1561,3 +1561,44 @@ test("buildRunSessionsV2 and resolveWorkbenchSelectionV2 manage multi-session tr
     runId: "run-peer",
   });
 });
+
+test("archived runs are separated from completed columns, sidebar indicators, and workspace badges", () => {
+  const activeRun = makeRun("run-active", {
+    phase: "build",
+    status: "running",
+    workspaceId: "ws-1",
+    updatedAt: T4,
+  });
+  const doneRun = makeRun("run-done", {
+    phase: "done",
+    status: "done",
+    workspaceId: "ws-2",
+    updatedAt: T3,
+  });
+  const archivedOld = makeRun("run-arch-1", {
+    phase: "done",
+    status: "done",
+    workspaceId: "ws-3",
+    updatedAt: T2,
+    archivedAt: T3,
+  });
+  const archivedNew = makeRun("run-arch-2", {
+    phase: "canceled",
+    status: "canceled",
+    workspaceId: "ws-3",
+    updatedAt: T1,
+    archivedAt: T4,
+  });
+
+  const board = buildKanbanColumnsV2([activeRun, doneRun, archivedOld, archivedNew], [], "", Date.parse(T4));
+  assert.deepEqual(board.columns[0].runs.map((r) => r.id), ["run-active"]);
+  assert.deepEqual(board.columns[2].runs.map((r) => r.id), ["run-done"]);
+  assert.deepEqual(board.archived.map((r) => r.id), ["run-arch-2", "run-arch-1"]);
+  assert.equal(board.totalCount, 2);
+
+  const sidebar = summarizeSidebarIndicatorsV2([activeRun, doneRun, archivedOld, archivedNew]);
+  assert.equal(sidebar.running, 1);
+  assert.equal(sidebar.completed, 1);
+  assert.equal(pickWorkspaceRunV2([archivedOld, archivedNew], "ws-3"), null);
+  assert.equal(pickWorkspaceRunV2([doneRun, archivedOld], "ws-2")?.id, "run-done");
+});

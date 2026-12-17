@@ -6,11 +6,14 @@ import {
   FACTORY_V2_RUN_LABEL,
   FACTORY_V2_SLOT_LABEL,
   FACTORY_V2_SLOT_LABELS,
+  FactoryRunV2Schema,
   FactoryV2SnapshotSchema,
+  isFactoryV2TerminalPhase,
   resolveDockerEnvByRoleV2,
   type FactoryRunV2,
   type FactoryV2AcceptRunInput,
   type FactoryV2ApprovePlanInput,
+  type FactoryV2ArchiveRunsInput,
   type FactoryV2CheckRun,
   type FactoryV2ControlRunInput,
   type FactoryV2DeleteRunsInput,
@@ -1098,6 +1101,53 @@ export class FactoryV2Runner {
       void this.broadcast();
     }
     return { deletedIds, skippedIds };
+  }
+
+  async archiveRuns(
+    input: FactoryV2ArchiveRunsInput,
+  ): Promise<{ runs: FactoryRunV2[]; archivedIds: string[]; skippedIds: string[] }> {
+    await this.ensureLoaded();
+    const targetArchived = input.archived ?? true;
+    const nowIso = this.now();
+    const seen = new Set<string>();
+    const updatedRuns: FactoryRunV2[] = [];
+    const archivedIds: string[] = [];
+    const skippedIds: string[] = [];
+
+    for (const runId of input.runIds) {
+      if (seen.has(runId)) continue;
+      seen.add(runId);
+      const existing = this.runs.get(runId);
+      if (!existing) {
+        skippedIds.push(runId);
+        continue;
+      }
+      if (targetArchived) {
+        if (!isFactoryV2TerminalPhase(existing.phase) || existing.archivedAt !== null) {
+          skippedIds.push(runId);
+          continue;
+        }
+      } else if (existing.archivedAt === null) {
+        skippedIds.push(runId);
+        continue;
+      }
+
+      const next = FactoryRunV2Schema.parse({
+        ...existing,
+        revision: existing.revision + 1,
+        archivedAt: targetArchived ? nowIso : null,
+        updatedAt: nowIso,
+      });
+      this.runs.set(runId, next);
+      updatedRuns.push(next);
+      archivedIds.push(runId);
+    }
+
+    if (archivedIds.length > 0) {
+      await this.store.save(this.runs.values());
+      void this.broadcast();
+    }
+    return { runs: updatedRuns, archivedIds, skippedIds };
   }
 
   async probeDocker(env: FactoryV2DockerEnv): Promise<FactoryV2DockerProbeResult> {

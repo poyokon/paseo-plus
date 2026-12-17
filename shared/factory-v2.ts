@@ -431,6 +431,7 @@ export const FactoryRunV2Schema = z.object({
   createdAt: z.string(),
   updatedAt: z.string(),
   completedAt: nullableString.default(null),
+  archivedAt: nullableString.default(null),
   skipPlanConfirm: z.boolean().optional(),
   slotAgentIds: z.partialRecord(FactoryV2SlotSchema, z.string()).optional(),
 });
@@ -712,6 +713,19 @@ export const factoryV2DeleteRunsRpc = defineRpc({
   }),
 });
 
+export const factoryV2ArchiveRunsRpc = defineRpc({
+  name: "factory-v2.archive-runs",
+  input: z.object({
+    runIds: z.array(z.string().min(1)).min(1).max(50),
+    archived: z.boolean().default(true),
+  }),
+  output: z.object({
+    runs: z.array(FactoryRunV2Schema),
+    archivedIds: strings,
+    skippedIds: strings,
+  }),
+});
+
 export const factoryV2GetDiffRpc = defineRpc({
   name: "factory-v2.get-diff",
   input: z.object({
@@ -763,6 +777,7 @@ export type FactoryV2DiscardRunInput = z.infer<typeof factoryV2DiscardRunRpc.inp
 export type FactoryV2ControlRunInput = z.infer<typeof factoryV2ControlRunRpc.input>;
 export type FactoryV2RunChecksInput = z.infer<typeof factoryV2RunChecksRpc.input>;
 export type FactoryV2DeleteRunsInput = z.infer<typeof factoryV2DeleteRunsRpc.input>;
+export type FactoryV2ArchiveRunsInput = z.infer<typeof factoryV2ArchiveRunsRpc.input>;
 export type FactoryV2GetDiffInput = z.infer<typeof factoryV2GetDiffRpc.input>;
 export type FactoryV2GetSessionDetailInput = z.infer<typeof factoryV2GetSessionDetailRpc.input>;
 export type FactoryV2ProbeDockerInput = z.infer<typeof factoryV2ProbeDockerRpc.input>;

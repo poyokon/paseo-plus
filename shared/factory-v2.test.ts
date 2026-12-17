@@ -65,6 +65,7 @@ const {
   FactoryV2TimelineDataSchema,
   factoryV2AcceptRunRpc,
   factoryV2ApprovePlanRpc,
+  factoryV2ArchiveRunsRpc,
   factoryV2ControlRunRpc,
   factoryV2DeleteRunsRpc,
   factoryV2DeployStagingRpc,
@@ -688,6 +689,13 @@ test("all v2 RPC and subscription names use factory-v2. prefix and validate inpu
   assert.throws(() => factoryV2DeleteRunsRpc.input.parse({ runIds: [] }));
   const deleted = factoryV2DeleteRunsRpc.input.parse({ runIds: ["run-1"] });
   assert.deepEqual(deleted.runIds, ["run-1"]);
+
+  const archived = factoryV2ArchiveRunsRpc.input.parse({ runIds: ["run-1", "run-2"] });
+  assert.equal(factoryV2ArchiveRunsRpc.name, "factory-v2.archive-runs");
+  assert.deepEqual(archived.runIds, ["run-1", "run-2"]);
+  assert.equal(archived.archived, true);
+  const restored = factoryV2ArchiveRunsRpc.input.parse({ runIds: ["run-1"], archived: false });
+  assert.equal(restored.archived, false);
 
   const checkInput = factoryV2RunChecksRpc.input.parse({
     runId: "run-1",

@@ -457,6 +457,7 @@ function createWorkbenchHarness(options: MockEnvOptions = {}) {
     controlRun: [] as unknown[],
     runChecks: [] as unknown[],
     deleteRuns: [] as unknown[],
+    archiveRuns: [] as unknown[],
     getDiff: [] as unknown[],
     getSessionDetail: [] as unknown[],
     probeDocker: [] as unknown[],
@@ -608,6 +609,20 @@ function createWorkbenchHarness(options: MockEnvOptions = {}) {
     async deleteRuns(input: unknown) {
       calls.deleteRuns.push(input);
       return { deletedIds: [], skippedIds: [] };
+    },
+    async archiveRuns(input: { runIds: string[]; archived?: boolean }) {
+      calls.archiveRuns.push(input);
+      const archived = input.archived ?? true;
+      const nowIso = "2026-12-17T08:00:00.000Z";
+      const updated = (options.runs ?? [])
+        .filter((item) => input.runIds.includes(item.id))
+        .map((item) => ({
+          ...item,
+          revision: item.revision + 1,
+          archivedAt: archived ? nowIso : null,
+          updatedAt: nowIso,
+        }));
+      return { runs: updated, archivedIds: updated.map((item) => item.id), skippedIds: [] };
     },
     async getDiff(input: unknown) {
       calls.getDiff.push(input);
@@ -1991,5 +2006,84 @@ test("Factory overview supports Method A multi-session tree, progress bar, and i
   (findPressableByText(tree, "任务总览").props.onPress as () => void)();
   tree = renderScreen();
   assert.ok(collectText(tree).replace(/\s+/g, "").includes("任务会话（3）"), "Switching back to overview must restore Artifact Bench");
+  h.cleanupRefs(tree);
+});
+
+test("FactoryV2OverviewScreen supports single archive, archive-all completed, and collapsible archived section with restore", async () => {
+  const doneA = makeRun("run-done-a", {
+    title: "任务 A 已完成",
+    phase: "done",
+    status: "done",
+    updatedAt: "2026-12-17T07:00:00.000Z",
+  });
+  const doneB = makeRun("run-done-b", {
+    title: "任务 B 已完成",
+    phase: "done",
+    status: "done",
+    updatedAt: "2026-12-17T06:00:00.000Z",
+  });
+  const archivedRun = makeRun("run-arch-1", {
+    title: "历史已归档任务",
+    phase: "done",
+    status: "done",
+    updatedAt: "2026-12-17T05:00:00.000Z",
+    archivedAt: "2026-12-17T05:30:00.000Z",
+  });
+
+  const h = createWorkbenchHarness({ runs: [doneA, doneB, archivedRun] });
+  const { FactoryV2OverviewScreen } = h.screenMod as {
+    FactoryV2OverviewScreen: (props: Record<string, unknown>) => unknown;
+  };
+  const renderScreen = () =>
+    h.renderer.render({
+      type: FactoryV2OverviewScreen,
+      key: null,
+      props: h.screenProps(),
+    });
+
+  let tree = renderScreen();
+  const rootView = findAll(tree, (vnode) => vnode.type === "View" && typeof vnode.props.onLayout === "function")[0]!;
+  (rootView.props.onLayout as (ev: { nativeEvent: { layout: { width: number } } }) => void)({
+    nativeEvent: { layout: { width: 1200 } },
+  });
+  tree = renderScreen();
+
+  const initialText = collectText(tree);
+  assert.ok(initialText.includes("任务 A 已完成"));
+  assert.ok(initialText.includes("任务 B 已完成"));
+  assert.ok(initialText.includes("全部归档"));
+  assert.ok(initialText.includes("已归档"));
+  assert.ok(!initialText.includes("历史已归档任务"), "Archived runs must stay collapsed by default");
+
+  const archiveAllBtn = findAll(
+    tree,
+    (vnode) => vnode.type === "Pressable" && vnode.props.accessibilityLabel === "全部归档已完成任务",
+  )[0]!;
+  await (archiveAllBtn.props.onPress as () => Promise<void> | void)();
+  assert.deepEqual(h.calls.archiveRuns[0], { runIds: ["run-done-a", "run-done-b"], archived: true });
+
+  const singleArchiveBtn = findAll(
+    tree,
+    (vnode) => vnode.type === "Pressable" && vnode.props.accessibilityLabel === "归档",
+  )[0]!;
+  await (singleArchiveBtn.props.onPress as (ev: { stopPropagation(): void }) => Promise<void> | void)({
+    stopPropagation() {},
+  });
+  assert.deepEqual(h.calls.archiveRuns[1], { runIds: ["run-done-a"], archived: true });
+
+  const archivedToggle = findPressableByText(tree, "已归档");
+  (archivedToggle.props.onPress as () => void)();
+  tree = renderScreen();
+  const expandedText = collectText(tree);
+  assert.ok(expandedText.includes("历史已归档任务"), "Expanding 已归档 must reveal archived runs");
+
+  const restoreBtn = findAll(
+    tree,
+    (vnode) => vnode.type === "Pressable" && vnode.props.accessibilityLabel === "恢复",
+  )[0]!;
+  await (restoreBtn.props.onPress as (ev: { stopPropagation(): void }) => Promise<void> | void)({
+    stopPropagation() {},
+  });
+  assert.deepEqual(h.calls.archiveRuns[2], { runIds: ["run-arch-1"], archived: false });
   h.cleanupRefs(tree);
 });

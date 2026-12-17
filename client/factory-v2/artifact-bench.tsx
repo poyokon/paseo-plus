@@ -799,6 +799,17 @@ export function FactoryV2ArtifactBench({
     });
   }
 
+  async function handleToggleArchive() {
+    if (disabled) return;
+    const nextArchived = !run.archivedAt;
+    try {
+      await feed.archiveRuns({ runIds: [run.id], archived: nextArchived });
+      undo.flash(nextArchived ? "✓ 已归档" : "✓ 已恢复");
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "操作失败");
+    }
+  }
+
   const displayFiles = diffData && diffData.files.length > 0 ? diffData.files : stats.files;
   const displayPatch =
     selectedFile && diffData ? extractFilePatch(diffData.patch, selectedFile) || diffData.patch : diffData?.patch ?? "";
@@ -1640,11 +1651,13 @@ export function FactoryV2ArtifactBench({
         >
           <View style={{ ...row, justifyContent: "space-between" }}>
             <Text style={{ color: t.muted, fontSize: font.small, flexShrink: 1 }}>
-              {prUrl
-                ? `${run.delivery?.merged ? "PR 已自动合并：" : "PR："}${prNumber ? `#${prNumber} ` : ""}${prUrl}`
-                : run.phase === "done"
-                  ? "任务已完成"
-                  : "任务已丢弃"}
+              {run.archivedAt
+                ? `已归档 · ${run.phase === "done" ? "任务已完成" : "任务已丢弃"}`
+                : prUrl
+                  ? `${run.delivery?.merged ? "PR 已自动合并：" : "PR："}${prNumber ? `#${prNumber} ` : ""}${prUrl}`
+                  : run.phase === "done"
+                    ? "任务已完成"
+                    : "任务已丢弃"}
             </Text>
             <View style={row}>
               {prUrl ? (
@@ -1655,6 +1668,13 @@ export function FactoryV2ArtifactBench({
                   onPress={() => void handleOpenUrl(prUrl)}
                 />
               ) : null}
+              <QuietButton
+                theme={theme}
+                icon={run.archivedAt ? "RotateCcw" : "Archive"}
+                label={run.archivedAt ? "恢复归档" : "归档"}
+                disabled={disabled}
+                onPress={() => void handleToggleArchive()}
+              />
               <Button
                 theme={theme}
                 size="sm"

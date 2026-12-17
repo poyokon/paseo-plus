@@ -2,6 +2,7 @@ import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
   factoryV2AcceptRunRpc,
   factoryV2ApprovePlanRpc,
+  factoryV2ArchiveRunsRpc,
   factoryV2ControlRunRpc,
   factoryV2DeleteRunsRpc,
   factoryV2DeployStagingRpc,
@@ -77,6 +78,7 @@ export function registerFactoryV2(server: PluginServerContext) {
   }));
   server.handle(factoryV2RunChecksRpc, (input, { paseo }) => runner.runChecks(input, paseo));
   server.handle(factoryV2DeleteRunsRpc, (input) => runner.deleteRuns(input));
+  server.handle(factoryV2ArchiveRunsRpc, (input) => runner.archiveRuns(input));
   server.handle(factoryV2GetDiffRpc, (input) => runner.getDiff(input));
   server.handle(factoryV2GetSessionDetailRpc, (input, { paseo }) => runner.getSessionDetail(input, paseo));
   server.handle(factoryV2ProbeDockerRpc, async (input) => ({

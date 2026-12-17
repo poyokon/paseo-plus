@@ -100,6 +100,7 @@ export type InboxBucketsV2 = {
   exceptions: FactoryRunV2[];
   inProgress: FactoryRunV2[];
   completed: FactoryRunV2[];
+  archived: FactoryRunV2[];
   legacy: FactoryLegacyRunSummary[];
   groups: [InboxRunGroup, InboxRunGroup, InboxRunGroup];
   legacyGroup: TriageLegacyGroup;
@@ -108,6 +109,7 @@ export type InboxBucketsV2 = {
     exceptions: number;
     inProgress: number;
     completed: number;
+    archived: number;
     legacy: number;
     matched: number;
   };
@@ -445,6 +447,10 @@ function inboxExceptionPriority(
   return 3;
 }
 
+export function isArchivedRunV2(run: Pick<FactoryRunV2, "archivedAt">): boolean {
+  return Boolean(run.archivedAt);
+}
+
 export function buildInboxBucketsV2(
   runs: readonly FactoryRunV2[],
   legacyRuns: readonly FactoryLegacyRunSummary[] = [],
@@ -458,10 +464,15 @@ export function buildInboxBucketsV2(
   const exceptions: FactoryRunV2[] = [];
   const inProgress: FactoryRunV2[] = [];
   const completed: FactoryRunV2[] = [];
+  const archived: FactoryRunV2[] = [];
   const stalledIds = new Set<string>();
 
   for (const run of runs) {
     if (!runMatchesWords(run, words)) continue;
+    if (isArchivedRunV2(run)) {
+      archived.push(run);
+      continue;
+    }
     if (isTerminalRunV2(run)) {
       completed.push(run);
       continue;
@@ -486,6 +497,12 @@ export function buildInboxBucketsV2(
   );
   inProgress.sort(newestRunsFirstV2);
   completed.sort(newestRunsFirstV2);
+  archived.sort(
+    (left, right) =>
+      parseTimestamp(right.archivedAt ?? right.updatedAt) -
+        parseTimestamp(left.archivedAt ?? left.updatedAt) ||
+      newestRunsFirstV2(left, right),
+  );
 
   const legacy = legacyRuns
     .filter((item) => legacyMatchesWords(item, words))
@@ -533,6 +550,7 @@ export function buildInboxBucketsV2(
     exceptions,
     inProgress,
     completed,
+    archived,
     legacy,
     groups,
     legacyGroup,
@@ -541,6 +559,7 @@ export function buildInboxBucketsV2(
       exceptions: exceptions.length,
       inProgress: inProgress.length,
       completed: completed.length,
+      archived: archived.length,
       legacy: legacy.length,
       matched: exceptions.length + inProgress.length + completed.length,
     },
@@ -877,7 +896,7 @@ export function pickWorkspaceRunV2(
 ): FactoryRunV2 | null {
   return (
     runs
-      .filter((run) => run.workspaceId === workspaceId)
+      .filter((run) => run.workspaceId === workspaceId && !isArchivedRunV2(run))
       .sort(
         (left, right) =>
           Number(!isTerminalRunV2(right)) - Number(!isTerminalRunV2(left)) ||
@@ -1016,6 +1035,9 @@ export function summarizeSidebarIndicatorsV2(
   let completed = 0;
 
   for (const run of runs) {
+    if (isArchivedRunV2(run)) {
+      continue;
+    }
     if (run.phase === "done") {
       completed += 1;
     } else if (run.phase === "canceled") {
@@ -1445,6 +1467,7 @@ export type KanbanColumnV2 = {
 
 export type KanbanBoardV2 = {
   columns: [KanbanColumnV2, KanbanColumnV2, KanbanColumnV2];
+  archived: FactoryRunV2[];
   legacy: FactoryLegacyRunSummary[];
   totalCount: number;
 };
@@ -1582,6 +1605,7 @@ export function buildKanbanColumnsV2(
       { key: "attention", title: "待处理 / 验收", tone: "warning", runs: inbox.exceptions },
       { key: "done", title: "已完成", tone: "success", runs: inbox.completed },
     ],
+    archived: inbox.archived,
     legacy: inbox.legacy,
     totalCount: inbox.counts.matched,
   };

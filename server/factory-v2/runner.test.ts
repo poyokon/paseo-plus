@@ -1097,6 +1097,10 @@ test("discardRun cleans up and cancels run, and deleteRuns skips running runs wh
   assert.deepEqual(skipRunning.deletedIds, []);
   assert.deepEqual(skipRunning.skippedIds, [started.id, "non-existent"]);
 
+  const skipArchiveRunning = await runner.archiveRuns({ runIds: [started.id, "non-existent"], archived: true });
+  assert.deepEqual(skipArchiveRunning.archivedIds, []);
+  assert.deepEqual(skipArchiveRunning.skippedIds, [started.id, "non-existent"]);
+
   const runningNow = await runner.getRun(started.id);
   assert.ok(runningNow);
   const canceled = await runner.discardRun(
@@ -1107,6 +1111,22 @@ test("discardRun cleans up and cancels run, and deleteRuns skips running runs wh
   assert.equal(canceled.status, "canceled");
   assert.deepEqual(discardedWorkspaces, [], "non-isolated Stage 1 workspace must never be deleted/archived on discard");
   assert.equal(hostChecks.releasedRunIds.includes(started.id), true);
+
+  const archivedRes = await runner.archiveRuns({ runIds: [started.id], archived: true });
+  assert.deepEqual(archivedRes.archivedIds, [started.id]);
+  assert.equal(archivedRes.runs.length, 1);
+  assert.ok(archivedRes.runs[0]!.archivedAt);
+  const reloadedStore = new FactoryV2Store(join(dir, "v2.json"), join(dir, "v1.json"));
+  const persisted = await reloadedStore.load();
+  assert.ok(persisted.find((item) => item.id === started.id)?.archivedAt);
+
+  const duplicateArchive = await runner.archiveRuns({ runIds: [started.id], archived: true });
+  assert.deepEqual(duplicateArchive.archivedIds, []);
+  assert.deepEqual(duplicateArchive.skippedIds, [started.id]);
+
+  const restoredRes = await runner.archiveRuns({ runIds: [started.id], archived: false });
+  assert.deepEqual(restoredRes.archivedIds, [started.id]);
+  assert.equal(restoredRes.runs[0]!.archivedAt, null);
 
   const deleted = await runner.deleteRuns({ runIds: [started.id] });
   assert.deepEqual(deleted.deletedIds, [started.id]);

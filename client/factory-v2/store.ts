@@ -7,6 +7,7 @@ import {
   FACTORY_V2_SCREEN_ID,
   factoryV2AcceptRunRpc,
   factoryV2ApprovePlanRpc,
+  factoryV2ArchiveRunsRpc,
   factoryV2ControlRunRpc,
   factoryV2DeleteRunsRpc,
   factoryV2DeployStagingRpc,
@@ -25,6 +26,7 @@ import {
   type FactoryRunV2,
   type FactoryV2AcceptRunInput,
   type FactoryV2ApprovePlanInput,
+  type FactoryV2ArchiveRunsInput,
   type FactoryV2CheckRun,
   type FactoryV2ControlRunInput,
   type FactoryV2DeleteRunsInput,
@@ -71,6 +73,12 @@ export type FactoryV2DeleteRunsResult = {
   skippedIds: string[];
 };
 
+export type FactoryV2ArchiveRunsResult = {
+  runs: FactoryRunV2[];
+  archivedIds: string[];
+  skippedIds: string[];
+};
+
 export type FactoryV2Actions = {
   startRun(input: FactoryV2StartRunInput): Promise<FactoryRunV2>;
   approvePlan(input: FactoryV2ApprovePlanInput): Promise<FactoryRunV2>;
@@ -81,6 +89,7 @@ export type FactoryV2Actions = {
   controlRun(input: FactoryV2ControlRunInput): Promise<FactoryRunV2>;
   runChecks(input: FactoryV2RunChecksInput): Promise<FactoryV2RunChecksResult>;
   deleteRuns(input: FactoryV2DeleteRunsInput): Promise<FactoryV2DeleteRunsResult>;
+  archiveRuns(input: FactoryV2ArchiveRunsInput): Promise<FactoryV2ArchiveRunsResult>;
   getDiff(input: FactoryV2GetDiffInput): Promise<FactoryV2Diff>;
   getSessionDetail(input: FactoryV2GetSessionDetailInput): Promise<FactoryV2SessionDetail>;
   probeDocker(env: FactoryV2DockerEnv): Promise<FactoryV2DockerProbeResult>;
@@ -139,6 +148,7 @@ const emptyActions: FactoryV2Actions = {
   async controlRun() { return disconnectedError(); },
   async runChecks() { return disconnectedError(); },
   async deleteRuns() { return disconnectedError(); },
+  async archiveRuns() { return disconnectedError(); },
   async getDiff() { return disconnectedError(); },
   async getSessionDetail() { return disconnectedError(); },
   async probeDocker() { return disconnectedError(); },
@@ -731,6 +741,17 @@ export function createFactoryV2Store(
     });
   }
 
+  async function archiveRuns(input: FactoryV2ArchiveRunsInput): Promise<FactoryV2ArchiveRunsResult> {
+    const label = input.archived === false ? "恢复归档记录失败" : "归档任务记录失败";
+    return runAction(input.runIds, label, async () => {
+      const result = await client.rpc(factoryV2ArchiveRunsRpc, input);
+      for (const updated of result.runs) {
+        applyRun(updated);
+      }
+      return result;
+    });
+  }
+
   async function getDiff(input: FactoryV2GetDiffInput): Promise<FactoryV2Diff> {
     return client.rpc(factoryV2GetDiffRpc, input);
   }
@@ -865,6 +886,7 @@ export function createFactoryV2Store(
     controlRun,
     runChecks,
     deleteRuns,
+    archiveRuns,
     getDiff,
     getSessionDetail,
     probeDocker,

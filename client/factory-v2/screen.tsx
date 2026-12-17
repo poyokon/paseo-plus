@@ -273,6 +273,7 @@ function KanbanTaskCard({
   onSelectSession,
   onToggleExpand,
   onOpenChat,
+  archiveAction,
 }: {
   theme: PluginTheme;
   run: FactoryRunV2;
@@ -286,6 +287,12 @@ function KanbanTaskCard({
   onSelectSession?: (agentId: string) => void;
   onToggleExpand?: () => void;
   onOpenChat?: () => void;
+  archiveAction?: {
+    label: string;
+    icon: "Archive" | "RotateCcw";
+    disabled?: boolean;
+    onPress(): void;
+  };
 }) {
   const t = createUiTokens(theme);
   const workspaceLayout = useWorkspaceLayout(run.workspaceId);
@@ -413,34 +420,64 @@ function KanbanTaskCard({
               <Text style={{ color: t.muted, fontSize: 11, fontWeight: "500" }}>全自动</Text>
             ) : null}
           </View>
-          {onOpenChat ? (
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="进入对话处理"
-              onPress={(event) => {
-                event.stopPropagation?.();
-                try {
-                  openFactoryV2Panel(workspaceLayout, run.id);
-                } catch {
-                }
-                onOpenChat();
-              }}
-              style={({ pressed }) => ({
-                flexDirection: "row",
-                alignItems: "center",
-                gap: 4,
-                paddingHorizontal: 7,
-                paddingVertical: 3,
-                borderRadius: radius.small,
-                borderWidth: stroke.thin,
-                borderColor: t.border,
-                backgroundColor: pressed ? t.surface2 : t.surface0,
-              })}
-            >
-              <Icon name="MessageSquare" size={11} color={t.foreground} />
-              <Text style={{ color: t.foreground, fontSize: 11, fontWeight: "500" }}>对话</Text>
-            </Pressable>
-          ) : null}
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 4, flexShrink: 0 }}>
+            {archiveAction ? (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={archiveAction.label}
+                disabled={archiveAction.disabled}
+                onPress={(event) => {
+                  event.stopPropagation?.();
+                  archiveAction.onPress();
+                }}
+                style={({ pressed }) => ({
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 3,
+                  paddingHorizontal: 6,
+                  paddingVertical: 3,
+                  borderRadius: radius.small,
+                  borderWidth: stroke.thin,
+                  borderColor: t.border,
+                  backgroundColor: pressed ? t.surface2 : t.surface0,
+                  opacity: archiveAction.disabled ? 0.45 : 1,
+                })}
+              >
+                <Icon name={archiveAction.icon} size={11} color={t.muted} />
+                <Text style={{ color: t.muted, fontSize: 11, fontWeight: "500" }}>
+                  {archiveAction.label}
+                </Text>
+              </Pressable>
+            ) : null}
+            {onOpenChat ? (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="进入对话处理"
+                onPress={(event) => {
+                  event.stopPropagation?.();
+                  try {
+                    openFactoryV2Panel(workspaceLayout, run.id);
+                  } catch {
+                  }
+                  onOpenChat();
+                }}
+                style={({ pressed }) => ({
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 4,
+                  paddingHorizontal: 7,
+                  paddingVertical: 3,
+                  borderRadius: radius.small,
+                  borderWidth: stroke.thin,
+                  borderColor: t.border,
+                  backgroundColor: pressed ? t.surface2 : t.surface0,
+                })}
+              >
+                <Icon name="MessageSquare" size={11} color={t.foreground} />
+                <Text style={{ color: t.foreground, fontSize: 11, fontWeight: "500" }}>对话</Text>
+              </Pressable>
+            ) : null}
+          </View>
         </View>
       </Pressable>
 
@@ -663,11 +700,17 @@ function KanbanColumnView({
   column,
   onSelect,
   onOpenChat,
+  onArchiveRun,
+  onArchiveAll,
+  readOnly = false,
 }: {
   theme: PluginTheme;
   column: KanbanColumnV2;
   onSelect(id: string): void;
   onOpenChat(run: FactoryRunV2): void;
+  onArchiveRun?: (runId: string) => void;
+  onArchiveAll?: () => void;
+  readOnly?: boolean;
 }) {
   const t = createUiTokens(theme);
   return (
@@ -700,9 +743,34 @@ function KanbanColumnView({
             {column.title}
           </Text>
         </View>
-        <Text style={{ color: t.muted, fontSize: 12, fontWeight: "600", fontVariant: ["tabular-nums"] }}>
-          {column.runs.length}
-        </Text>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm }}>
+          {column.key === "done" && column.runs.length > 0 && onArchiveAll ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="全部归档已完成任务"
+              disabled={readOnly}
+              onPress={onArchiveAll}
+              style={({ pressed }) => ({
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 4,
+                paddingHorizontal: 7,
+                paddingVertical: 3,
+                borderRadius: radius.small,
+                borderWidth: stroke.thin,
+                borderColor: t.border,
+                backgroundColor: pressed ? t.surface2 : t.surface0,
+                opacity: readOnly ? 0.45 : 1,
+              })}
+            >
+              <Icon name="Archive" size={11} color={t.muted} />
+              <Text style={{ color: t.muted, fontSize: 11, fontWeight: "500" }}>全部归档</Text>
+            </Pressable>
+          ) : null}
+          <Text style={{ color: t.muted, fontSize: 12, fontWeight: "600", fontVariant: ["tabular-nums"] }}>
+            {column.runs.length}
+          </Text>
+        </View>
       </View>
 
       {column.runs.length === 0 ? (
@@ -720,6 +788,16 @@ function KanbanColumnView({
               first={idx === 0}
               onSelect={() => onSelect(run.id)}
               onOpenChat={() => onOpenChat(run)}
+              archiveAction={
+                column.key === "done" && onArchiveRun
+                  ? {
+                      label: "归档",
+                      icon: "Archive",
+                      disabled: readOnly,
+                      onPress: () => onArchiveRun(run.id),
+                    }
+                  : undefined
+              }
             />
           ))}
         </View>
@@ -739,6 +817,7 @@ export function FactoryV2OverviewScreen(props: PluginScreenProps) {
   const [selectedId, setSelectedId] = useState<string | null>(params.runId ?? null);
   const [viewMode, setViewMode] = useState<"split" | "board">("split");
   const [narrowDetailOpen, setNarrowDetailOpen] = useState(Boolean(params.runId));
+  const [archivedOpen, setArchivedOpen] = useState(false);
   const [legacyOpen, setLegacyOpen] = useState(false);
   const [collapsedCols, setCollapsedCols] = useState<Partial<Record<KanbanColumnKeyV2, boolean>>>({});
   const [expandedRunIds, setExpandedRunIds] = useState<Record<string, boolean>>({});
@@ -831,6 +910,20 @@ export function FactoryV2OverviewScreen(props: PluginScreenProps) {
     navigation?.openWorkspace({ workspaceId: run.workspaceId, serverId: host.id });
   }
 
+  async function handleArchiveRuns(runIds: readonly string[], archived: boolean) {
+    if (readOnly || runIds.length === 0) return;
+    try {
+      const result = await feed.archiveRuns({ runIds: [...runIds], archived });
+      if (archived && effectiveSelectedRunId && result.archivedIds.includes(effectiveSelectedRunId)) {
+        setSelectedId(null);
+      }
+    } catch {
+    }
+  }
+
+  const doneRunIds = board.columns[2].runs.map((item) => item.id);
+  const archivedExpanded = archivedOpen || (query.trim().length > 0 && board.archived.length > 0);
+
   const railContent = (
     <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: space.sm, gap: space.md }}>
       {board.columns.map((col) => {
@@ -838,17 +931,40 @@ export function FactoryV2OverviewScreen(props: PluginScreenProps) {
         const collapsed = collapsedCols[col.key] ?? (col.key === "done" && (board.columns[0].runs.length > 0 || board.columns[1].runs.length > 0));
         return (
           <View key={col.key} style={{ gap: space.xs }}>
-            <Pressable
-              accessibilityRole="button"
-              onPress={() => setCollapsedCols((prev) => ({ ...prev, [col.key]: !collapsed }))}
-              style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", paddingHorizontal: space.xs }}
-            >
-              <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs }}>
+            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", paddingHorizontal: space.xs }}>
+              <Pressable
+                accessibilityRole="button"
+                onPress={() => setCollapsedCols((prev) => ({ ...prev, [col.key]: !collapsed }))}
+                style={{ flexDirection: "row", alignItems: "center", gap: space.xs, flex: 1, minWidth: 0 }}
+              >
                 <Icon name={collapsed ? "ChevronRight" : "ChevronDown"} size={13} color={t.muted} />
                 <Text style={{ color: t.muted, fontSize: font.small, fontWeight: "600" }}>{col.title}</Text>
+              </Pressable>
+              <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm }}>
+                {col.key === "done" && doneRunIds.length > 0 ? (
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel="全部归档已完成任务"
+                    disabled={readOnly}
+                    onPress={() => void handleArchiveRuns(doneRunIds, true)}
+                    style={({ pressed }) => ({
+                      flexDirection: "row",
+                      alignItems: "center",
+                      gap: 3,
+                      paddingHorizontal: 6,
+                      paddingVertical: 2,
+                      borderRadius: radius.small,
+                      backgroundColor: pressed ? t.surface2 : "transparent",
+                      opacity: readOnly ? 0.45 : 1,
+                    })}
+                  >
+                    <Icon name="Archive" size={11} color={t.muted} />
+                    <Text style={{ color: t.muted, fontSize: 11, fontWeight: "500" }}>全部归档</Text>
+                  </Pressable>
+                ) : null}
+                <Text style={{ color: t.muted, fontSize: 11, fontVariant: ["tabular-nums"] }}>{col.runs.length}</Text>
               </View>
-              <Text style={{ color: t.muted, fontSize: 11 }}>{col.runs.length}</Text>
-            </Pressable>
+            </View>
             {!collapsed ? (
               <View
                 style={{
@@ -881,6 +997,16 @@ export function FactoryV2OverviewScreen(props: PluginScreenProps) {
                         setExpandedRunIds((prev) => ({ ...prev, [run.id]: !isExpanded }))
                       }
                       onOpenChat={() => openRunChat(run)}
+                      archiveAction={
+                        col.key === "done"
+                          ? {
+                              label: "归档",
+                              icon: "Archive",
+                              disabled: readOnly || feed.isRunBusy(run.id),
+                              onPress: () => void handleArchiveRuns([run.id], true),
+                            }
+                          : undefined
+                      }
                     />
                   );
                 })}
@@ -889,6 +1015,68 @@ export function FactoryV2OverviewScreen(props: PluginScreenProps) {
           </View>
         );
       })}
+
+      {board.archived.length > 0 ? (
+        <View style={{ gap: space.xs }}>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityState={{ expanded: archivedExpanded }}
+            onPress={() => setArchivedOpen((v) => !v)}
+            style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", paddingHorizontal: space.xs }}
+          >
+            <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs }}>
+              <Icon name={archivedExpanded ? "ChevronDown" : "ChevronRight"} size={13} color={t.muted} />
+              <Icon name="Archive" size={12} color={t.muted} />
+              <Text style={{ color: t.muted, fontSize: font.small, fontWeight: "600" }}>
+                已归档
+              </Text>
+            </View>
+            <Text style={{ color: t.muted, fontSize: 11, fontVariant: ["tabular-nums"] }}>{board.archived.length}</Text>
+          </Pressable>
+          {archivedExpanded ? (
+            <View
+              style={{
+                backgroundColor: t.surface1,
+                borderWidth: stroke.thin,
+                borderColor: t.border,
+                borderRadius: 10,
+                overflow: "hidden",
+                opacity: 0.88,
+              }}
+            >
+              {board.archived.map((run, idx) => {
+                const runSessions = sessionsByRunId.get(run.id) ?? [];
+                const isRunSelected = effectiveSelectedRunId === run.id;
+                const isExpanded = expandedRunIds[run.id] ?? isRunSelected;
+                return (
+                  <KanbanTaskCard
+                    key={run.id}
+                    theme={theme}
+                    run={run}
+                    selected={isRunSelected}
+                    selectedSessionAgentId={isRunSelected ? effectiveSelectedSessionAgentId : null}
+                    sessions={runSessions}
+                    showSessionTree
+                    expanded={isExpanded}
+                    first={idx === 0}
+                    onSelect={() => handleSelect(run.id)}
+                    onSelectSession={(agentId) => handleSelectSession(run.id, agentId)}
+                    onToggleExpand={() =>
+                      setExpandedRunIds((prev) => ({ ...prev, [run.id]: !isExpanded }))
+                    }
+                    archiveAction={{
+                      label: "恢复",
+                      icon: "RotateCcw",
+                      disabled: readOnly || feed.isRunBusy(run.id),
+                      onPress: () => void handleArchiveRuns([run.id], false),
+                    }}
+                  />
+                );
+              })}
+            </View>
+          ) : null}
+        </View>
+      ) : null}
 
       {board.legacy.length > 0 ? (
         <View style={{ gap: space.xs }}>
@@ -1049,7 +1237,7 @@ export function FactoryV2OverviewScreen(props: PluginScreenProps) {
             alignSelf: "center",
           }}
         >
-          {board.totalCount === 0 && board.legacy.length === 0 ? (
+          {board.totalCount === 0 && board.archived.length === 0 && board.legacy.length === 0 ? (
             <View style={{ alignItems: "center", justifyContent: "center", paddingVertical: space.xxl, gap: space.md }}>
               <Icon name="Factory" size={28} color={t.muted} />
               <Text style={{ color: t.foreground, fontSize: font.title, fontWeight: "700" }}>
@@ -1069,12 +1257,61 @@ export function FactoryV2OverviewScreen(props: PluginScreenProps) {
                   key={col.key}
                   theme={theme}
                   column={col}
+                  readOnly={readOnly}
                   onSelect={handleSelect}
                   onOpenChat={openRunChat}
+                  onArchiveRun={col.key === "done" ? (runId) => void handleArchiveRuns([runId], true) : undefined}
+                  onArchiveAll={col.key === "done" ? () => void handleArchiveRuns(doneRunIds, true) : undefined}
                 />
               ))}
             </View>
           )}
+
+          {board.archived.length > 0 ? (
+            <View style={{ gap: space.xs, paddingTop: space.sm }}>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityState={{ expanded: archivedExpanded }}
+                onPress={() => setArchivedOpen((v) => !v)}
+                style={{ flexDirection: "row", alignItems: "center", gap: space.xs }}
+              >
+                <Icon name={archivedExpanded ? "ChevronDown" : "ChevronRight"} size={13} color={t.muted} />
+                <Icon name="Archive" size={12} color={t.muted} />
+                <Text style={{ color: t.muted, fontSize: font.small, fontWeight: "600" }}>
+                  已归档（{board.archived.length}）
+                </Text>
+              </Pressable>
+              {archivedExpanded ? (
+                <View
+                  style={{
+                    backgroundColor: t.surface1,
+                    borderWidth: stroke.thin,
+                    borderColor: t.border,
+                    borderRadius: radius.large,
+                    overflow: "hidden",
+                    opacity: 0.9,
+                  }}
+                >
+                  {board.archived.map((run, idx) => (
+                    <KanbanTaskCard
+                      key={run.id}
+                      theme={theme}
+                      run={run}
+                      selected={false}
+                      first={idx === 0}
+                      onSelect={() => handleSelect(run.id)}
+                      archiveAction={{
+                        label: "恢复",
+                        icon: "RotateCcw",
+                        disabled: readOnly || feed.isRunBusy(run.id),
+                        onPress: () => void handleArchiveRuns([run.id], false),
+                      }}
+                    />
+                  ))}
+                </View>
+              ) : null}
+            </View>
+          ) : null}
 
           {board.legacy.length > 0 ? (
             <View style={{ gap: space.xs, paddingTop: space.sm }}>
