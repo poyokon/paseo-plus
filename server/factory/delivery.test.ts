@@ -790,6 +790,7 @@ test("mergePrAndCleanup merges worktree-safely on GitHub and Gitea and performs 
   const calls: Array<{ command: string; args: readonly string[] }> = [];
   const archived: string[] = [];
   let previewReleasedCalls = 0;
+  let receiptConfirmed = false;
   const token = "own-merge-token";
 
   const fakePaseo = {
@@ -823,6 +824,7 @@ test("mergePrAndCleanup merges worktree-safely on GitHub and Gitea and performs 
       return { stdout: "Merged\n", stderr: "" };
     }
     if (command === "git" && args.includes("push") && args.includes("--delete")) {
+      assert.equal(receiptConfirmed, true);
       return { stdout: "deleted\n", stderr: "" };
     }
     return {
@@ -847,7 +849,16 @@ test("mergePrAndCleanup merges worktree-safely on GitHub and Gitea and performs 
     projectCwd: mainDir,
     ownershipToken: token,
     paseo: fakePaseo,
+    onConfirmed: async (receipt) => {
+      assert.equal(receipt.merged, true);
+      assert.equal(receipt.prNumber, 88);
+      assert.equal(receipt.worktreeCleaned, false);
+      assert.equal(receipt.previewReleased, false);
+      assert.deepEqual(archived, []);
+      receiptConfirmed = true;
+    },
     onReleasePreview: async () => {
+      assert.equal(receiptConfirmed, true);
       previewReleasedCalls += 1;
     },
     exec: mockExec,

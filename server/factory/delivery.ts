@@ -33,7 +33,7 @@ export type DeliveryCommandRunner = (
 
 export type DeliverRunInput = {
   run: Pick<FactoryRun, "id" | "title" | "workspaceId" | "cwd" | "branch" | "baseSha" | "build" | "review"> &
-    Partial<Pick<FactoryRun, "executionKind" | "worktreeIsolated" | "checkRuns" | "stopAt" | "originAgentId">>;
+    Partial<Pick<FactoryRun, "executionKind" | "worktreeIsolated" | "checkRuns" | "stopAt" | "originAgentId" | "prUrl" | "prNumber">>;
   mode: FactoryDeliveryMode;
   projectCwd?: string | null;
   targetBranch?: string | null;
@@ -41,6 +41,9 @@ export type DeliverRunInput = {
   prBody?: string | null;
   note?: string | null;
   cleanupWorktree?: boolean;
+  onConfirmed?: (receipt: FactoryDelivery) => Promise<void>;
+  onReleasePreview?: () => Promise<void>;
+  assertOpen?: () => void;
   ownershipToken?: string | null;
   paseo?: WorkspacePrepPaseoApi;
   exec?: DeliveryCommandRunner;
@@ -154,6 +157,7 @@ export type OpenOrUpdatePrInput = {
   targetBranch?: string | null;
   prTitle?: string | null;
   prBody?: string | null;
+  assertOpen?: () => void;
   exec?: DeliveryCommandRunner;
 };
 
@@ -177,6 +181,8 @@ export type MergePrAndCleanupInput = {
   cleanupWorktree?: boolean;
   releasePreview?: boolean;
   onReleasePreview?: () => Promise<void>;
+  onConfirmed?: (receipt: FactoryDelivery) => Promise<void>;
+  assertOpen?: () => void;
   ownershipToken?: string | null;
   paseo?: WorkspacePrepPaseoApi;
   exec?: DeliveryCommandRunner;
@@ -607,8 +613,10 @@ export async function deliverRun(input: DeliverRunInput): Promise<FactoryDeliver
     throw new Error(`无法解析 origin 远程仓库地址：${remoteUrl}`);
   }
 
+  input.assertOpen?.();
   const { branch, commitSha } = await ensureWorktreeCommitted(worktreeCwd, commitTitle, exec);
   const safeBranch = assertSafePrBranch(branch, targetBranch, "推送分支并创建 PR");
+  input.assertOpen?.();
   await git(exec, worktreeCwd, ["push", "-u", "origin", safeBranch]);
 
   const title = input.prTitle?.trim() || run.title;
@@ -639,9 +647,35 @@ export async function deliverRun(input: DeliverRunInput): Promise<FactoryDeliver
           ...(targetBranch ? ["--base", targetBranch] : []),
         ];
   const prCli = remote.platform === "github" ? "gh" : "gt";
-  const prResult = await exec(prCli, prArgs, worktreeCwd);
-  const prUrl = extractPrUrl(`${prResult.stdout}\n${prResult.stderr}`);
+  let prUrl = run.prUrl ?? null;
+  let prNumber = run.prNumber ?? null;
+  if (!prUrl || !prNumber) {
+    input.assertOpen?.();
+    const prResult = await exec(prCli, prArgs, worktreeCwd);
+    const output = `${prResult.stdout}\n${prResult.stderr}`;
+    prUrl = extractPrUrl(output);
+    prNumber = extractPrNumber(prUrl, output);
+  }
 
+  const receipt = FactoryDeliverySchema.parse({
+    mode,
+    targetBranch,
+    prUrl,
+    prPlatform: remote.platform,
+    prNumber,
+    commitSha,
+    merged: false,
+    remoteBranchDeleted: false,
+    worktreeCleaned: false,
+    workspaceArchived: false,
+    previewReleased: false,
+    summary: `已推送分支 ${safeBranch} 并创建 PR${prUrl ? `：${prUrl}` : ""}`,
+    at: nowIso,
+  });
+  await input.onConfirmed?.(receipt);
+  input.assertOpen?.();
+  if (allowCleanup) await input.onReleasePreview?.().catch(() => {});
+  input.assertOpen?.();
   const cleanup = await maybeCleanupWorktree({
     shouldCleanup: allowCleanup,
     workspaceId: run.workspaceId,
@@ -652,24 +686,12 @@ export async function deliverRun(input: DeliverRunInput): Promise<FactoryDeliver
     paseo: input.paseo,
     exec,
   });
-  const cleanSuffix = cleanup.cleaned ? "，已清理隔离 Worktree" : "";
-  return FactoryDeliverySchema.parse({
-    mode,
-    targetBranch,
-    prUrl,
-    prPlatform: remote.platform,
-    prNumber: extractPrNumber(prUrl, `${prResult.stdout}\n${prResult.stderr}`),
-    commitSha,
-    merged: false,
-    remoteBranchDeleted: false,
+  return {
+    ...receipt,
     worktreeCleaned: cleanup.cleaned,
     workspaceArchived: cleanup.cleaned && Boolean(input.paseo),
-    previewReleased: false,
-    summary: prUrl
-      ? `已推送分支 ${safeBranch} 并创建 PR：${prUrl}${cleanSuffix}`
-      : `已推送分支 ${safeBranch} 并创建 PR${cleanSuffix}`,
-    at: nowIso,
-  });
+    summary: cleanup.cleaned ? `${receipt.summary}，已清理隔离 Worktree` : receipt.summary,
+  };
 }
 
 export async function openOrUpdatePr(input: OpenOrUpdatePrInput): Promise<OpenOrUpdatePrResult> {
@@ -693,8 +715,10 @@ export async function openOrUpdatePr(input: OpenOrUpdatePrInput): Promise<OpenOr
   }
 
   const commitTitle = `feat: ${input.run.title.replace(/\s+/g, " ").trim().slice(0, 72)}`;
+  input.assertOpen?.();
   const { branch, commitSha } = await ensureWorktreeCommitted(worktreeCwd, commitTitle, exec);
   const safeBranch = assertSafePrBranch(branch, targetBranch, "自动推送分支并创建 PR");
+  input.assertOpen?.();
   await git(exec, worktreeCwd, ["push", "-u", "origin", safeBranch]);
 
   if (input.run.prUrl && input.run.prNumber) {
@@ -745,6 +769,7 @@ export async function openOrUpdatePr(input: OpenOrUpdatePrInput): Promise<OpenOr
     safeBranch,
     ...(targetBranch ? ["--base", targetBranch] : []),
   ];
+  input.assertOpen?.();
   const prResult = await exec(prCli, prArgs, worktreeCwd);
   const combined = `${prResult.stdout}\n${prResult.stderr}`;
   const prUrl = extractPrUrl(combined);
@@ -1024,6 +1049,7 @@ export async function mergePrAndCleanup(input: MergePrAndCleanupInput): Promise<
   const shouldCleanupWorktree = input.cleanupWorktree !== false && input.run.worktreeIsolated !== false;
   const shouldReleasePreview = input.releasePreview !== false;
 
+  input.assertOpen?.();
   if (input.platform === "github") {
     const mergeArgs = [
       "pr",
@@ -1046,6 +1072,24 @@ export async function mergePrAndCleanup(input: MergePrAndCleanupInput): Promise<
     await exec("gt", mergeArgs, worktreeCwd);
   }
 
+  const receipt = FactoryDeliverySchema.parse({
+    mode: "push-pr",
+    targetBranch: input.targetBranch ?? null,
+    prUrl: input.prUrl,
+    prPlatform: input.platform,
+    prNumber: input.prNumber,
+    commitSha,
+    merged: true,
+    remoteBranchDeleted: input.platform === "gitea" && deleteRemote,
+    worktreeCleaned: false,
+    workspaceArchived: false,
+    previewReleased: false,
+    summary: `已自动合并 PR${input.prNumber ? ` #${input.prNumber}` : ""}`,
+    at: nowIso,
+  });
+  await input.onConfirmed?.(receipt);
+  input.assertOpen?.();
+
   let remoteBranchDeleted = false;
   if (deleteRemote) {
     try {
@@ -1059,6 +1103,7 @@ export async function mergePrAndCleanup(input: MergePrAndCleanupInput): Promise<
     }
   }
 
+  input.assertOpen?.();
   let previewReleased = false;
   if (shouldReleasePreview && input.onReleasePreview) {
     try {
@@ -1069,6 +1114,7 @@ export async function mergePrAndCleanup(input: MergePrAndCleanupInput): Promise<
     }
   }
 
+  input.assertOpen?.();
   const cleanup = await maybeCleanupWorktree({
     shouldCleanup: shouldCleanupWorktree,
     workspaceId: input.run.workspaceId,
@@ -1080,9 +1126,11 @@ export async function mergePrAndCleanup(input: MergePrAndCleanupInput): Promise<
     exec,
   });
 
+  input.assertOpen?.();
   if (cleanup.cleaned && canDeleteBranch) {
     const mainHead = await git(exec, projectCwd, ["symbolic-ref", "--quiet", "--short", "HEAD"]).catch(() => "");
     if (mainHead !== branch) {
+      input.assertOpen?.();
       await git(exec, projectCwd, ["branch", "-D", branch]).catch(() => "");
     }
   }
@@ -1094,21 +1142,14 @@ export async function mergePrAndCleanup(input: MergePrAndCleanupInput): Promise<
     previewReleased ? "已释放 Preview 容器" : null,
   ].filter(Boolean);
 
-  return FactoryDeliverySchema.parse({
-    mode: "push-pr",
-    targetBranch: input.targetBranch ?? null,
-    prUrl: input.prUrl,
-    prPlatform: input.platform,
-    prNumber: input.prNumber,
-    commitSha,
-    merged: true,
+  return {
+    ...receipt,
     remoteBranchDeleted,
     worktreeCleaned: cleanup.cleaned,
     workspaceArchived: cleanup.cleaned && Boolean(input.paseo),
     previewReleased,
-    summary: `已自动合并 PR${input.prNumber ? ` #${input.prNumber}` : ""}${receiptParts.length > 0 ? `（${receiptParts.join(" · ")}）` : ""}`,
-    at: nowIso,
-  });
+    summary: receiptParts.length > 0 ? `${receipt.summary}（${receiptParts.join(" · ")}）` : receipt.summary,
+  };
 }
 
 const DEFAULT_RECONCILE_TIMEOUT_MS = 10_000;

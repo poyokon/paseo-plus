@@ -8165,6 +8165,150 @@ test("close preserves confirmed PR evidence while preview release is blocked", {
   }
 });
 
+for (const kind of [
+  "manual-single", "manual-multi", "manual-save-failure", "automatic-open", "automatic-merge", "automatic-preview",
+] as const) {
+  test(`close drains an in-flight ${kind} receipt before reload`, { timeout: 5_000 }, async (t) => {
+    const dir = await makeTempDir(t);
+    const store = new FactoryStore(join(dir, "runs.json"));
+    const hostChecks = createFakeHostChecks().manager;
+    const timestamp = "2026-12-18T00:00:00.000Z";
+    const multi = kind === "manual-multi";
+    const automatic = kind.startsWith("automatic");
+    const blockedPreview = kind === "automatic-preview";
+    const opening = kind === "automatic-open";
+    const failSave = kind === "manual-save-failure";
+    const seed = createRun({
+      id: kind, projectId: "proj", projectName: "Demo", workspaceId: "ws", workspaceName: "Demo",
+      cwd: dir, requirement: "Keep confirmed remote receipts", autopilot: automatic,
+      stopAt: automatic && !opening ? "merge" : "pr",
+    }, timestamp);
+    const repos = multi ? ["proj", "second"].map((projectId, order) => ({
+      projectId, projectName: projectId, alias: projectId, order, workspaceId: `ws-${order}`,
+      workspaceName: projectId, cwd: join(dir, projectId), isGitRepo: true,
+      branch: "factory/fixture", baseSha: "a".repeat(40),
+    })) : [];
+    const checks = await Promise.all((multi ? repos : [{ projectId: "proj", cwd: dir }]).map(async (repo) => ({
+      ...await hostChecks.runHostCheck({ runId: seed.id, cwd: repo.cwd, command: "npm test" }),
+      repoId: multi ? repo.projectId : null,
+    })));
+    const ready = FactoryRunSchema.parse({
+      ...seed, repos, phase: "review", status: "ready", activeSlot: null, checkRuns: checks,
+      review: { verdict: "approved", summary: "Verified", blockers: [], advisories: [],
+        unverified: [], commitSha: null, at: timestamp },
+    });
+    await store.save([ready]);
+    if (failSave) {
+      const save = store.save.bind(store);
+      store.save = async (runs) => {
+        const snapshot = [...runs];
+        if (snapshot.some((run) => run.delivery?.prUrl)) throw new Error("receipt disk failure");
+        return save(snapshot);
+      };
+    }
+    const entered = shutdownBarrier();
+    const release = shutdownBarrier();
+    const prUrl = "https://example.invalid/demo/pull/42";
+    const receipt: FactoryDelivery = {
+      mode: "push-pr", targetBranch: "main", prUrl, prNumber: 42, prPlatform: "github",
+      commitSha: "b".repeat(40), merged: automatic, worktreeCleaned: false,
+      summary: "Remote receipt", at: timestamp,
+    };
+    let calls = 0;
+    const remote = async () => {
+      calls++;
+      entered.open();
+      await release.promise;
+      return receipt;
+    };
+    if (blockedPreview) {
+      hostChecks.releaseRunPreview = async () => {
+        entered.open();
+        await release.promise;
+      };
+    }
+    const options = { hostChecks, settings: async () => ({
+      ...DEFAULT_FACTORY_SETTINGS, autoMergePr: true, releasePreviewOnFinish: true,
+    }) };
+    const runner = new FactoryRunner({
+      ...options, store, deliver: remote,
+      mergePrAndCleanup: blockedPreview ? async (input) => {
+        calls++;
+        await input.onConfirmed?.(receipt);
+        await input.onReleasePreview?.();
+        return { ...receipt, previewReleased: true };
+      } : remote,
+      exec: async () => ({ stdout: "modified", stderr: "" }),
+      openOrUpdatePr: async () => {
+        if (opening) await remote();
+        return {
+          platform: "github", prUrl, prNumber: 42, branch: "factory/fixture", commitSha: "b".repeat(40),
+        };
+      },
+      checkPrCiStatus: async () => ({
+        state: "passed", passedCount: 1, failedChecks: [], pendingChecks: [], summary: "CI passed",
+      }),
+    });
+    const { paseo } = createFakePaseo(() => runner.getToolHandlers(), async () => {
+      assert.fail("fixture must not start an agent turn");
+    });
+    await runner.getRun(ready.id);
+    const operation = automatic
+      ? runner["runAutopilotDeliveryIfEnabled"](ready.id, paseo)
+      : runner.acceptRun({ runId: ready.id, expectedRevision: ready.revision,
+          mode: "push-pr", cleanupWorktree: false }, paseo);
+    const settled = Promise.allSettled([operation]);
+    await Promise.race([entered.promise, operation]);
+    assert.equal(calls, 1);
+    if (blockedPreview) {
+      const [stored] = await new FactoryStore(store.filePath).load();
+      assert.equal(stored?.delivery?.merged, true);
+      assert.equal(stored?.delivery?.prUrl, prUrl);
+    }
+    let closed = false;
+    const close = runner.close();
+    const closing = (failSave ? assert.rejects(close, /receipt disk failure/) : close)
+      .then(() => { closed = true; });
+    try {
+      if (blockedPreview) {
+        await closing;
+      } else {
+        await setImmediate();
+        assert.equal(closed, false);
+      }
+    } finally {
+      release.open();
+      await closing;
+      await settled;
+    }
+    assert.equal(calls, 1);
+    const reloaded = new FactoryRunner({ ...options, store: new FactoryStore(store.filePath) });
+    try {
+      const persisted = await reloaded.getRun(ready.id);
+      assert.ok(persisted);
+      if (blockedPreview) assert.equal(Boolean(persisted.delivery?.previewReleased), false);
+      if (failSave) {
+        await assert.rejects(operation, /receipt disk failure/);
+        assert.equal(persisted.delivery, null);
+        assert.equal(persisted.prUrl, null);
+      } else if (opening) {
+        assert.equal(persisted.prUrl, prUrl);
+        assert.equal(persisted.prNumber, 42);
+        assert.equal(persisted.delivery, null);
+      } else if (multi) {
+        assert.equal(persisted.phase, "review");
+        assert.equal(persisted.repos[0]?.prUrl, prUrl);
+        assert.equal(persisted.repos[1]?.prUrl, null);
+      } else {
+        assert.equal(persisted.delivery?.prUrl, prUrl);
+        assert.equal(Boolean(persisted.delivery?.merged), automatic);
+      }
+    } finally {
+      await reloaded.close();
+    }
+  });
+}
+
 test("close() and abort break out of unresponsive signal tasks without hanging queues or writing stale previews", { timeout: 10_000 }, async (t) => {
   const dir = await makeTempDir(t);
   const runsPath = join(dir, "runs.json");
