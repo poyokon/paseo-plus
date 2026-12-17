@@ -4,6 +4,7 @@ import type {
   PluginWorkspaceSnapshot,
   WorkspaceIndicator,
 } from "@getpaseo/plugin";
+import { FACTORY_RUN_LABEL } from "../../shared/factory";
 import type { SidebarGroupingMode, SidebarViewSettings } from "../../shared/sidebar-view";
 
 export const UNGROUPED_KEY = "prefix:__ungrouped__";
@@ -12,6 +13,7 @@ export const ROOT_PATH_GROUP_KEY = "path:/";
 export const ROOT_PATH_GROUP_TITLE = "/";
 export const DEFAULT_RECENT_WORKSPACE_LIMIT = 10;
 export const DEFAULT_VISIBLE_WORKSPACE_LABELS = 2;
+export const RUNNING_INDICATOR_LABEL = "运行中";
 
 export interface WorkspaceRowLabelsSummary {
   readonly visible: readonly string[];
@@ -62,7 +64,9 @@ export type WorkspaceSearchInput = Pick<
   | "projectDisplayName"
   | "projectRootPath"
   | "indicatorLabel"
->;
+> & {
+  readonly indicator?: WorkspaceIndicator;
+};
 
 export type WorkspaceSortInput = Pick<
   PluginWorkspaceSnapshot,
@@ -84,6 +88,11 @@ export type AgentUnreadInput = Pick<
 > & {
   readonly parentAgent?: unknown;
 };
+
+export type AgentRunningInput = Pick<
+  PluginAgentSnapshot,
+  "background" | "status" | "attentionReason" | "labels"
+>;
 
 const INDICATOR_PRIORITY: Readonly<Record<WorkspaceIndicator, number>> = {
   failed: 0,
@@ -321,10 +330,20 @@ export function matchesProjectQuery(
 export function matchesWorkspaceQuery(
   workspace: WorkspaceSearchInput,
   terms: readonly string[],
+  hasRunningAgent = false,
 ): boolean {
   if (terms.length === 0) {
     return true;
   }
+  const effectiveIndicator = resolveEffectiveWorkspaceIndicator(
+    workspace.indicator ?? "done",
+    hasRunningAgent,
+  );
+  const effectiveIndicatorLabel = resolveEffectiveWorkspaceIndicatorLabel(
+    workspace.indicator ?? "done",
+    workspace.indicatorLabel,
+    hasRunningAgent,
+  );
   return matchesSearchTerms(
     [
       workspace.title,
@@ -332,7 +351,10 @@ export function matchesWorkspaceQuery(
       workspace.branch,
       workspace.projectDisplayName,
       workspace.projectRootPath,
-      workspace.indicatorLabel,
+      effectiveIndicatorLabel,
+      ...(hasRunningAgent && effectiveIndicator === "running"
+        ? ["running", RUNNING_INDICATOR_LABEL]
+        : []),
       ...workspace.labels,
     ],
     terms,
@@ -491,6 +513,51 @@ export function compareUnreadWorkspaces(
     return rightEntered - leftEntered;
   }
   return compareWorkspacesByActivity(left, right);
+}
+
+export function isFactoryRunAgent(
+  labels: Readonly<Record<string, string>> | null | undefined,
+): boolean {
+  const runId = labels?.[FACTORY_RUN_LABEL];
+  return typeof runId === "string" && runId.trim().length > 0;
+}
+
+export function isAgentRunningForSidebar(agent: AgentRunningInput): boolean {
+  if (agent.background && !isFactoryRunAgent(agent.labels)) {
+    return false;
+  }
+  if (agent.status !== "running" && agent.status !== "initializing") {
+    return false;
+  }
+  return agent.attentionReason !== "permission";
+}
+
+export function resolveEffectiveWorkspaceIndicator(
+  indicator: WorkspaceIndicator,
+  hasRunningAgent: boolean,
+): WorkspaceIndicator {
+  if (hasRunningAgent && indicator === "done") {
+    return "running";
+  }
+  return indicator;
+}
+
+export function resolveEffectiveWorkspaceIndicatorLabel(
+  indicator: WorkspaceIndicator,
+  indicatorLabel: string | null | undefined,
+  hasRunningAgent: boolean,
+): string | null {
+  if (hasRunningAgent && indicator === "done") {
+    return RUNNING_INDICATOR_LABEL;
+  }
+  const trimmed = indicatorLabel?.trim();
+  if (trimmed) {
+    return trimmed;
+  }
+  if (indicator === "running") {
+    return RUNNING_INDICATOR_LABEL;
+  }
+  return null;
 }
 
 export function isWorkspaceRunning(

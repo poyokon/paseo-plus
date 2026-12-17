@@ -28,6 +28,7 @@ import {
   compareRunningWorkspaces,
   compareUnreadWorkspaces,
   compareWorkspacesByActivity,
+  isAgentRunningForSidebar,
   isAgentUnread,
   isEffectivelyPinned,
   isWorkspaceIndicator,
@@ -38,6 +39,7 @@ import {
   matchesWorkspaceQuery,
   parseProjectGroup,
   resolveEffectivePinnedAt,
+  resolveEffectiveWorkspaceIndicator,
   setAllGroupsCollapsed,
   toggleCollapsedKey,
   tokenizeSearchQuery,
@@ -381,26 +383,9 @@ export function GroupedSidebarView(view: PluginSidebarViewProps) {
     [unreadAgentGroups],
   );
 
-  const unreadWorkspaces = useWorkspaces({
-    hosts: hostFilter,
-    where: (ws) =>
-      !pendingArchives.has(ws.ref.key) &&
-      isWorkspaceUnread(ws, unreadAgentWorkspaceKeys) &&
-      (!isSearching || matchesWorkspaceQuery(ws, searchTerms)),
-    orderBy: compareUnreadWorkspaces,
-  });
-
-  const unreadWorkspaceKeys = useMemo(
-    () => new Set(unreadWorkspaces.map((ref) => ref.key)),
-    [unreadWorkspaces],
-  );
-
   const runningAgentGroups = useAgents({
     hosts: hostFilter,
-    where: (agent) =>
-      !agent.background &&
-      (agent.status === "running" || agent.status === "initializing") &&
-      agent.attentionReason !== "permission",
+    where: isAgentRunningForSidebar,
     groupBy: (agent) => agent.workspace.key,
   });
 
@@ -409,12 +394,28 @@ export function GroupedSidebarView(view: PluginSidebarViewProps) {
     [runningAgentGroups],
   );
 
+  const unreadWorkspaces = useWorkspaces({
+    hosts: hostFilter,
+    where: (ws) =>
+      !pendingArchives.has(ws.ref.key) &&
+      isWorkspaceUnread(ws, unreadAgentWorkspaceKeys) &&
+      (!isSearching ||
+        matchesWorkspaceQuery(ws, searchTerms, runningAgentWorkspaceKeys.has(ws.ref.key))),
+    orderBy: compareUnreadWorkspaces,
+  });
+
+  const unreadWorkspaceKeys = useMemo(
+    () => new Set(unreadWorkspaces.map((ref) => ref.key)),
+    [unreadWorkspaces],
+  );
+
   const runningWorkspaces = useWorkspaces({
     hosts: hostFilter,
     where: (ws) =>
       !pendingArchives.has(ws.ref.key) &&
       isWorkspaceRunning(ws, runningAgentWorkspaceKeys, unreadWorkspaceKeys) &&
-      (!isSearching || matchesWorkspaceQuery(ws, searchTerms)),
+      (!isSearching ||
+        matchesWorkspaceQuery(ws, searchTerms, runningAgentWorkspaceKeys.has(ws.ref.key))),
     orderBy: compareRunningWorkspaces,
   });
 
@@ -462,11 +463,26 @@ export function GroupedSidebarView(view: PluginSidebarViewProps) {
       !ws.background &&
       !pendingArchives.has(ws.ref.key) &&
       isEffectivelyPinned(ws.ref.key, ws.pinnedAt, pinOverrides) &&
-      (!isSearching || matchesWorkspaceQuery(ws, searchTerms)),
+      (!isSearching ||
+        matchesWorkspaceQuery(ws, searchTerms, runningAgentWorkspaceKeys.has(ws.ref.key))),
     orderBy: (left, right) =>
       comparePinnedWorkspaces(
-        { ...left, pinnedAt: resolveEffectivePinnedAt(left.ref.key, left.pinnedAt, pinOverrides) },
-        { ...right, pinnedAt: resolveEffectivePinnedAt(right.ref.key, right.pinnedAt, pinOverrides) },
+        {
+          ...left,
+          indicator: resolveEffectiveWorkspaceIndicator(
+            left.indicator,
+            runningAgentWorkspaceKeys.has(left.ref.key),
+          ),
+          pinnedAt: resolveEffectivePinnedAt(left.ref.key, left.pinnedAt, pinOverrides),
+        },
+        {
+          ...right,
+          indicator: resolveEffectiveWorkspaceIndicator(
+            right.indicator,
+            runningAgentWorkspaceKeys.has(right.ref.key),
+          ),
+          pinnedAt: resolveEffectivePinnedAt(right.ref.key, right.pinnedAt, pinOverrides),
+        },
       ),
   });
 
@@ -485,7 +501,23 @@ export function GroupedSidebarView(view: PluginSidebarViewProps) {
       !ws.background &&
       !pendingArchives.has(ws.ref.key) &&
       !isEffectivelyPinned(ws.ref.key, ws.pinnedAt, pinOverrides),
-    orderBy: compareWorkspacesByActivity,
+    orderBy: (left, right) =>
+      compareWorkspacesByActivity(
+        {
+          ...left,
+          indicator: resolveEffectiveWorkspaceIndicator(
+            left.indicator,
+            runningAgentWorkspaceKeys.has(left.ref.key),
+          ),
+        },
+        {
+          ...right,
+          indicator: resolveEffectiveWorkspaceIndicator(
+            right.indicator,
+            runningAgentWorkspaceKeys.has(right.ref.key),
+          ),
+        },
+      ),
     groupBy: (ws) => ws.project.key,
   });
 
@@ -496,8 +528,24 @@ export function GroupedSidebarView(view: PluginSidebarViewProps) {
       !ws.background &&
       !pendingArchives.has(ws.ref.key) &&
       !isEffectivelyPinned(ws.ref.key, ws.pinnedAt, pinOverrides) &&
-      matchesWorkspaceQuery(ws, searchTerms),
-    orderBy: compareWorkspacesByActivity,
+      matchesWorkspaceQuery(ws, searchTerms, runningAgentWorkspaceKeys.has(ws.ref.key)),
+    orderBy: (left, right) =>
+      compareWorkspacesByActivity(
+        {
+          ...left,
+          indicator: resolveEffectiveWorkspaceIndicator(
+            left.indicator,
+            runningAgentWorkspaceKeys.has(left.ref.key),
+          ),
+        },
+        {
+          ...right,
+          indicator: resolveEffectiveWorkspaceIndicator(
+            right.indicator,
+            runningAgentWorkspaceKeys.has(right.ref.key),
+          ),
+        },
+      ),
     groupBy: (ws) => ws.project.key,
   });
 
@@ -507,9 +555,32 @@ export function GroupedSidebarView(view: PluginSidebarViewProps) {
       !ws.background &&
       !pendingArchives.has(ws.ref.key) &&
       !isEffectivelyPinned(ws.ref.key, ws.pinnedAt, pinOverrides) &&
-      ws.indicator !== "done",
-    orderBy: compareByIndicatorSeverity,
-    groupBy: (ws) => ({ key: ws.project.key, title: ws.indicator }),
+      resolveEffectiveWorkspaceIndicator(
+        ws.indicator,
+        runningAgentWorkspaceKeys.has(ws.ref.key),
+      ) !== "done",
+    orderBy: (left, right) =>
+      compareByIndicatorSeverity(
+        {
+          indicator: resolveEffectiveWorkspaceIndicator(
+            left.indicator,
+            runningAgentWorkspaceKeys.has(left.ref.key),
+          ),
+        },
+        {
+          indicator: resolveEffectiveWorkspaceIndicator(
+            right.indicator,
+            runningAgentWorkspaceKeys.has(right.ref.key),
+          ),
+        },
+      ),
+    groupBy: (ws) => ({
+      key: ws.project.key,
+      title: resolveEffectiveWorkspaceIndicator(
+        ws.indicator,
+        runningAgentWorkspaceKeys.has(ws.ref.key),
+      ),
+    }),
   });
 
   const allUnpinnedByProject = useMemo(() => {
@@ -799,6 +870,7 @@ export function GroupedSidebarView(view: PluginSidebarViewProps) {
                           reference={workspaceRef}
                           active={active.workspace?.key === workspaceRef.key}
                           effectivePinned={false}
+                          hasRunningAgent={runningAgentWorkspaceKeys.has(workspaceRef.key)}
                           hitstopActive={hitstopKeys.has(workspaceRef.key)}
                           showProjectName={false}
                           nested
@@ -905,6 +977,7 @@ export function GroupedSidebarView(view: PluginSidebarViewProps) {
                   reference={workspaceRef}
                   active={active.workspace?.key === workspaceRef.key}
                   effectivePinned={effectivePinnedKeys.has(workspaceRef.key)}
+                  hasRunningAgent={runningAgentWorkspaceKeys.has(workspaceRef.key)}
                   hitstopActive={hitstopKeys.has(workspaceRef.key)}
                   showProjectName
                   hostLabel={
@@ -1199,6 +1272,7 @@ export function GroupedSidebarView(view: PluginSidebarViewProps) {
                   reference={workspaceRef}
                   active={active.workspace?.key === workspaceRef.key}
                   effectivePinned
+                  hasRunningAgent={runningAgentWorkspaceKeys.has(workspaceRef.key)}
                   hitstopActive={hitstopKeys.has(workspaceRef.key)}
                   showProjectName
                   hostLabel={
