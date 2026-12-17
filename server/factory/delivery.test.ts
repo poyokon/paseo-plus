@@ -430,6 +430,81 @@ test("push-pr invokes push and gh/gt CLI only when explicitly requested and reje
   assert.equal(await readlink(join(worktreeDir, "node_modules")), deps);
 });
 
+for (const platform of ["github", "gitea"] as const) {
+  test(`manual PR retry checks ${platform} identity and commit before reuse`, async (t) => {
+    const { mainDir, worktreeDir, baseSha, branch } = await createRepoWithWorktree(t);
+    const host = platform === "github" ? "github.com" : "git.example.invalid";
+    const segment = platform === "github" ? "pull" : "pulls";
+    const prUrl = `https://${host}/team/demo/${segment}/42`;
+    const run = {
+      ...makeDeliverableRun(worktreeDir, branch, baseSha),
+      projectId: "demo", worktreeIsolated: true, prUrl, prNumber: 42, prPlatform: platform,
+    };
+    const repo = { full_name: "team/demo", default_branch: "main" };
+    const pr = {
+      html_url: prUrl, number: 42, state: "open", merged: false,
+      head: { ref: branch, sha: baseSha, repo },
+      base: { ref: "main", repo },
+    };
+    let evidence: unknown = pr;
+    let reads = 0;
+    const exec: DeliveryCommandRunner = async (command, args, cwd) => {
+      if (command === "git" && args.includes("get-url")) {
+        return { stdout: `https://${host}/team/demo.git`, stderr: "" };
+      }
+      assert.equal(args.some((arg) => ["push", "create", "add", "commit"].includes(arg)), false);
+      if (command === "git") return { stdout: await runGit(cwd, args), stderr: "" };
+      assert.equal(command, platform === "github" ? "gh" : "gt");
+      assert.ok(args.includes(host));
+      assert.equal(args.at(-1), "repos/team/demo/pulls/42");
+      reads++;
+      return { stdout: JSON.stringify(evidence), stderr: "" };
+    };
+    const retry = { mode: "push-pr" as const, run, projectCwd: mainDir, exec };
+    const active = await deliverRun(retry);
+    assert.equal(active.prUrl, prUrl);
+    assert.equal(active.commitSha, baseSha);
+    assert.equal(reads, 1);
+    for (const patch of [
+      { state: "closed" }, { state: "merged" }, { merged: true }, { number: 43 },
+      { html_url: prUrl.replace(host, "other.invalid") },
+      { head: { ...pr.head, ref: "other-branch" } },
+      { head: { ...pr.head, repo: { full_name: "fork/demo" } } },
+      { head: { ...pr.head, sha: "b".repeat(40) } },
+      { base: { ...pr.base, ref: "other-target" } },
+      { base: { ...pr.base, repo: { ...repo, full_name: "elsewhere/demo" } } },
+      { head: null },
+    ]) {
+      evidence = { ...pr, ...patch };
+      await assert.rejects(deliverRun(retry), /已有 PR/);
+    }
+    evidence = pr;
+    const readsBeforeInvalidUrl = reads;
+    await assert.rejects(deliverRun({ ...retry, run: { ...run, prUrl: prUrl.replace("/team/", "/other/") } }), /已有 PR/);
+    await assert.rejects(deliverRun({ ...retry, run: { ...run, prUrl: prUrl.replace(host, "other.invalid") } }), /已有 PR/);
+    await assert.rejects(deliverRun({ ...retry, run: { ...run, prPlatform: platform === "github" ? "gitea" : "github" } }), /已有 PR/);
+    assert.equal(reads, readsBeforeInvalidUrl);
+    await assert.rejects(deliverRun({ ...retry, targetBranch: "release" }), /已有 PR/);
+    await writeFile(join(worktreeDir, "uncommitted.txt"), "changed");
+    await assert.rejects(deliverRun(retry), /未提交变更/);
+    await unlink(join(worktreeDir, "uncommitted.txt"));
+
+    await runGit(mainDir, ["worktree", "remove", worktreeDir]);
+    await assert.rejects(deliverRun(retry), /原始仓库和提交/);
+    const priorPrDelivery = { ...active, worktreeCleaned: true, workspaceArchived: true };
+    const paseo = {
+      projects: { list: async () => ({ projects: [{ projectId: "demo", projectKind: "git", projectRootPath: mainDir }] }) },
+    } as WorkspacePrepPaseoApi;
+    const cleaned = await deliverRun({ ...retry, projectCwd: undefined, paseo, priorPrDelivery });
+    assert.equal(cleaned.prUrl, prUrl);
+    assert.equal(cleaned.commitSha, baseSha);
+    assert.equal(cleaned.worktreeCleaned, true);
+    assert.equal(cleaned.workspaceArchived, true);
+    evidence = { ...pr, head: { ...pr.head, sha: "b".repeat(40) } };
+    await assert.rejects(deliverRun({ ...retry, priorPrDelivery }), /已有 PR/);
+  });
+}
+
 test("keep-branch commits exactly the expected changes alongside an ignored dependency symlink", async (t) => {
   const { rootDir, mainDir, worktreeDir, baseSha, branch } = await createRepoWithWorktree(t);
   const deps = join(rootDir, "dependencies");

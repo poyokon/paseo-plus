@@ -8166,14 +8166,16 @@ test("close preserves confirmed PR evidence while preview release is blocked", {
 });
 
 for (const kind of [
-  "manual-single", "manual-multi", "manual-save-failure", "automatic-open", "automatic-merge", "automatic-preview",
+  "manual-single", "manual-multi", "manual-save-failure", "manual-single-cleanup", "manual-multi-cleanup",
+  "automatic-open", "automatic-merge", "automatic-preview",
 ] as const) {
   test(`close drains an in-flight ${kind} receipt before reload`, { timeout: 5_000 }, async (t) => {
     const dir = await makeTempDir(t);
     const store = new FactoryStore(join(dir, "runs.json"));
     const hostChecks = createFakeHostChecks().manager;
     const timestamp = "2026-12-18T00:00:00.000Z";
-    const multi = kind === "manual-multi";
+    const multi = kind.startsWith("manual-multi");
+    const cleanup = kind.endsWith("-cleanup");
     const automatic = kind.startsWith("automatic");
     const blockedPreview = kind === "automatic-preview";
     const opening = kind === "automatic-open";
@@ -8186,14 +8188,14 @@ for (const kind of [
     const repos = multi ? ["proj", "second"].map((projectId, order) => ({
       projectId, projectName: projectId, alias: projectId, order, workspaceId: `ws-${order}`,
       workspaceName: projectId, cwd: join(dir, projectId), isGitRepo: true,
-      branch: "factory/fixture", baseSha: "a".repeat(40),
+      branch: "factory/fixture", baseSha: "a".repeat(40), worktreeIsolated: cleanup,
     })) : [];
     const checks = await Promise.all((multi ? repos : [{ projectId: "proj", cwd: dir }]).map(async (repo) => ({
       ...await hostChecks.runHostCheck({ runId: seed.id, cwd: repo.cwd, command: "npm test" }),
       repoId: multi ? repo.projectId : null,
     })));
     const ready = FactoryRunSchema.parse({
-      ...seed, repos, phase: "review", status: "ready", activeSlot: null, checkRuns: checks,
+      ...seed, repos, worktreeIsolated: cleanup, phase: "review", status: "ready", activeSlot: null, checkRuns: checks,
       review: { verdict: "approved", summary: "Verified", blockers: [], advisories: [],
         unverified: [], commitSha: null, at: timestamp },
     });
@@ -8231,7 +8233,17 @@ for (const kind of [
       ...DEFAULT_FACTORY_SETTINGS, autoMergePr: true, releasePreviewOnFinish: true,
     }) };
     const runner = new FactoryRunner({
-      ...options, store, deliver: remote,
+      ...options, store, deliver: cleanup ? async (input) => {
+        assert.equal(input.cleanupWorktree, true);
+        await input.onConfirmed?.(receipt);
+        assert.ok(input.onCleanup);
+        return input.onCleanup(async () => {
+          calls++;
+          entered.open();
+          await release.promise;
+          return { ...receipt, worktreeCleaned: true, workspaceArchived: true };
+        });
+      } : remote,
       mergePrAndCleanup: blockedPreview ? async (input) => {
         calls++;
         await input.onConfirmed?.(receipt);
@@ -8256,7 +8268,7 @@ for (const kind of [
     const operation = automatic
       ? runner["runAutopilotDeliveryIfEnabled"](ready.id, paseo)
       : runner.acceptRun({ runId: ready.id, expectedRevision: ready.revision,
-          mode: "push-pr", cleanupWorktree: false }, paseo);
+          mode: "push-pr", cleanupWorktree: cleanup }, paseo);
     const settled = Promise.allSettled([operation]);
     await Promise.race([entered.promise, operation]);
     assert.equal(calls, 1);
@@ -8264,6 +8276,11 @@ for (const kind of [
       const [stored] = await new FactoryStore(store.filePath).load();
       assert.equal(stored?.delivery?.merged, true);
       assert.equal(stored?.delivery?.prUrl, prUrl);
+    }
+    if (cleanup) {
+      const [stored] = await new FactoryStore(store.filePath).load();
+      assert.equal(stored?.prUrl, prUrl);
+      assert.equal(multi ? stored.repos[0]?.worktreeCleaned : stored.delivery?.worktreeCleaned, false);
     }
     let closed = false;
     const close = runner.close();
@@ -8282,7 +8299,19 @@ for (const kind of [
       await settled;
     }
     assert.equal(calls, 1);
-    const reloaded = new FactoryRunner({ ...options, store: new FactoryStore(store.filePath) });
+    const retryCalls: string[] = [];
+    const reloaded = new FactoryRunner({
+      ...options,
+      store: new FactoryStore(store.filePath),
+      exec: async () => ({ stdout: "", stderr: "" }),
+      deliver: async (input) => {
+        assert.equal(input.run.prUrl, prUrl);
+        assert.equal(input.priorPrDelivery?.commitSha, receipt.commitSha);
+        assert.equal(input.priorPrDelivery?.worktreeCleaned, true);
+        retryCalls.push(input.run.projectId!);
+        return { ...receipt, worktreeCleaned: true, workspaceArchived: true };
+      },
+    });
     try {
       const persisted = await reloaded.getRun(ready.id);
       assert.ok(persisted);
@@ -8299,9 +8328,23 @@ for (const kind of [
         assert.equal(persisted.phase, "review");
         assert.equal(persisted.repos[0]?.prUrl, prUrl);
         assert.equal(persisted.repos[1]?.prUrl, null);
+        assert.equal(persisted.repos[0]?.worktreeCleaned, cleanup);
+        assert.equal(persisted.delivery?.repos?.[0]?.commitSha, receipt.commitSha);
+        assert.equal(persisted.delivery?.repos?.[0]?.prUrl, prUrl);
       } else {
         assert.equal(persisted.delivery?.prUrl, prUrl);
         assert.equal(Boolean(persisted.delivery?.merged), automatic);
+        assert.equal(persisted.delivery?.worktreeCleaned, cleanup);
+        if (cleanup) assert.equal(persisted.status, "ready");
+      }
+      if (cleanup) {
+        const completed = await reloaded.acceptRun({
+          runId: persisted.id, expectedRevision: persisted.revision, mode: "push-pr", cleanupWorktree: true,
+        }, paseo);
+        assert.deepEqual(retryCalls, ["proj"]);
+        assert.equal(completed.status, "done");
+        assert.equal(completed.delivery?.prUrl, prUrl);
+        if (multi) assert.equal(completed.delivery?.repos?.[0]?.skipped, undefined);
       }
     } finally {
       await reloaded.close();

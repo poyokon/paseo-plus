@@ -1459,19 +1459,35 @@ export class FactoryRunner {
       const next = this.applyRepoMergeReceipt(run, repoId ?? run.projectId, receipt, timestamp);
       return repoId ? next : { ...next, delivery: receipt };
     }
-    const next = receipt.prPlatform
+    const repo = run.repos.find((item) => item.projectId === (repoId ?? run.projectId));
+    const previous = repoId ? run.delivery?.repos?.find((item) => item.projectId === repoId) : run.delivery;
+    const next = receipt.prPlatform && (!previous || previous.prUrl !== receipt.prUrl)
       ? recordPrOpened(run, {
           prUrl: receipt.prUrl, prNumber: receipt.prNumber ?? null, prPlatform: receipt.prPlatform, repoId,
         }, timestamp)
       : this.applyRepoMergeReceipt(run, repoId ?? run.projectId, receipt, timestamp);
-    if (!repoId) return { ...next, delivery: receipt };
-    return {
+    const updated = {
       ...next,
-      repos: next.repos.map((repo) => repo.projectId === repoId ? {
-        ...repo,
-        worktreeCleaned: receipt.worktreeCleaned || repo.worktreeCleaned,
-        workspaceArchived: receipt.workspaceArchived ?? repo.workspaceArchived,
-      } : repo),
+      repos: next.repos.map((item) => item.projectId === (repoId ?? run.projectId) ? {
+        ...item,
+        worktreeCleaned: receipt.worktreeCleaned || item.worktreeCleaned,
+        workspaceArchived: receipt.workspaceArchived ?? item.workspaceArchived,
+      } : item),
+    };
+    if (!repoId || !repo) return { ...updated, delivery: receipt };
+
+    const repoReceipt = {
+      ...receipt, projectId: repo.projectId, projectName: repo.projectName, alias: repo.alias, branch: repo.branch,
+    };
+    const receipts = (run.delivery?.repos ?? []).filter((item) => item.projectId !== repoId);
+    return {
+      ...updated,
+      delivery: FactoryDeliverySchema.parse({
+        ...receipt,
+        worktreeCleaned: false,
+        workspaceArchived: false,
+        repos: [...receipts, repoReceipt],
+      }),
     };
   }
 
@@ -2057,6 +2073,9 @@ export class FactoryRunner {
       }
 
       assertConversationDelivery(current, input.mode);
+      if (input.mode === "push-pr" && (current.delivery?.merged || current.repos.some((repo) => repo.merged))) {
+        throw new Error("已有 PR 已合并，无法作为 OPEN PR 复用");
+      }
 
       if (conversationRun || input.mode === "push-pr") {
         const basicBlock = getVerificationBlockReason(current);
@@ -2068,8 +2087,7 @@ export class FactoryRunner {
           const changedRepoIds: string[] = [];
           for (const repo of gitRepos) {
             this.assertOpen();
-            if (repo.worktreeCleaned && repo.prUrl) continue;
-            if (await hasRepoGitChanges(repo.cwd, repo.baseSha, this.exec)) {
+            if (repo.prUrl || repo.prNumber || repo.prPlatform || await hasRepoGitChanges(repo.cwd, repo.baseSha, this.exec)) {
               changedRepoIds.push(repo.projectId);
             }
           }
@@ -2152,14 +2170,15 @@ export class FactoryRunner {
             exec: this.exec,
             now: this.now,
             onConfirmed,
+            priorPrDelivery: isRemotePush && deliveryStarted.delivery?.mode === "push-pr" ? deliveryStarted.delivery : undefined,
+            onCleanup: isRemotePush ? (execute) => this.trackRemoteReceipt(deliveryStarted.id, execute,
+              (run, receipt) => this.applyRemoteDeliveryReceipt(run, receipt)) : undefined,
             assertOpen: () => this.assertOpen(),
             onReleasePreview: () => this.releaseDeliveryPreview(deliveryStarted.id),
           });
           delivery = isRemotePush
-            ? deliveryStarted.delivery?.merged
-              ? deliveryStarted.delivery
-              : await this.trackRemoteReceipt(deliveryStarted.id, deliver,
-                  (run, receipt) => this.applyRemoteDeliveryReceipt(run, receipt))
+            ? await this.trackRemoteReceipt(deliveryStarted.id, deliver,
+                (run, receipt) => this.applyRemoteDeliveryReceipt(run, receipt))
             : await deliver();
         }
 
@@ -3864,7 +3883,7 @@ export class FactoryRunner {
 
     for (const repo of repos) {
       this.assertOpen();
-      if (repo.merged || (mode === "push-pr" && repo.worktreeCleaned && repo.prUrl)) {
+      if (repo.merged) {
         if (repo.prUrl) {
           openedLinks.push({ alias: repo.alias, projectName: repo.projectName, prUrl: repo.prUrl });
         }
@@ -3883,12 +3902,16 @@ export class FactoryRunner {
           worktreeCleaned: repo.worktreeCleaned,
           workspaceArchived: repo.workspaceArchived,
           previewReleased: repo.previewReleased,
-          summary: repo.merged ? "已合并（跳过重复交付）" : "已创建 PR（复用交付回执）",
+          summary: "已合并（跳过重复交付）",
         });
         continue;
       }
       const repoMeta = meta?.repos?.get(repo.projectId);
-      const changed = await hasRepoGitChanges(repo.cwd, repo.baseSha, this.exec);
+      const priorPrDelivery = run.delivery?.mode === "push-pr"
+        ? run.delivery.repos?.find((item) => item.projectId === repo.projectId && !item.skipped)
+        : undefined;
+      const hasPr = mode === "push-pr" && Boolean(repo.prUrl || repo.prNumber || repo.prPlatform || priorPrDelivery);
+      const changed = hasPr || await hasRepoGitChanges(repo.cwd, repo.baseSha, this.exec);
       if (!changed) {
         const cleaned = cleanupWorktree && await this.cleanupUnchangedRepo(repo, repoMeta, paseo);
         repoDeliveries.push({
@@ -3908,6 +3931,7 @@ export class FactoryRunner {
 
       const synthRun = {
         ...(this.runs.get(run.id) ?? run),
+        projectId: repo.projectId,
         workspaceId: repo.workspaceId,
         cwd: repo.cwd,
         branch: repo.branch,
@@ -3932,6 +3956,9 @@ export class FactoryRunner {
         exec: this.exec,
         now: this.now,
         onConfirmed,
+        priorPrDelivery,
+        onCleanup: mode === "push-pr" ? (execute) => this.trackRemoteReceipt(run.id, execute,
+          (latest, receipt) => this.applyRemoteDeliveryReceipt(latest, receipt, repo.projectId)) : undefined,
         assertOpen: () => this.assertOpen(),
         onReleasePreview: () => this.releaseDeliveryPreview(run.id),
       });
@@ -3940,7 +3967,7 @@ export class FactoryRunner {
             (latest, receipt) => this.applyRemoteDeliveryReceipt(latest, receipt, repo.projectId))
         : await deliver();
       this.assertOpen();
-      if (delivered.merged || (mode === "push-pr" && delivered.worktreeCleaned)) {
+      if (mode !== "push-pr" && delivered.merged) {
         const latest = this.requireRun(run.id);
         await this.commitRun(this.applyRepoMergeReceipt(latest, repo.projectId, delivered, this.now()));
       }

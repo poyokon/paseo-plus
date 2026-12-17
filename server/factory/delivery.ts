@@ -33,7 +33,7 @@ export type DeliveryCommandRunner = (
 
 export type DeliverRunInput = {
   run: Pick<FactoryRun, "id" | "title" | "workspaceId" | "cwd" | "branch" | "baseSha" | "build" | "review"> &
-    Partial<Pick<FactoryRun, "executionKind" | "worktreeIsolated" | "checkRuns" | "stopAt" | "originAgentId" | "prUrl" | "prNumber">>;
+    Partial<Pick<FactoryRun, "executionKind" | "worktreeIsolated" | "checkRuns" | "stopAt" | "originAgentId" | "prUrl" | "prNumber" | "prPlatform" | "projectId">>;
   mode: FactoryDeliveryMode;
   projectCwd?: string | null;
   targetBranch?: string | null;
@@ -41,7 +41,9 @@ export type DeliverRunInput = {
   prBody?: string | null;
   note?: string | null;
   cleanupWorktree?: boolean;
+  priorPrDelivery?: Pick<FactoryDelivery, "prUrl" | "prNumber" | "prPlatform" | "targetBranch" | "commitSha" | "worktreeCleaned" | "workspaceArchived">;
   onConfirmed?: (receipt: FactoryDelivery) => Promise<void>;
+  onCleanup?: (execute: () => Promise<FactoryDelivery>) => Promise<FactoryDelivery>;
   onReleasePreview?: () => Promise<void>;
   assertOpen?: () => void;
   ownershipToken?: string | null;
@@ -442,6 +444,59 @@ export async function discardDelivery(input: DiscardDeliveryInput): Promise<Disc
   return { cleaned: true };
 }
 
+function matchesPrUrl(url: string, remote: ParsedRemote, number: number): boolean {
+  try {
+    const parsed = new URL(url);
+    const segment = remote.platform === "github" ? "pull" : "pulls";
+    return parsed.protocol === "https:" && parsed.host.toLowerCase() === remote.host.toLowerCase() &&
+      !parsed.username && !parsed.password && !parsed.search && !parsed.hash &&
+      parsed.pathname.replace(/\/+$/, "").toLowerCase() === `/${remote.slug.toLowerCase()}/${segment}/${number}`;
+  } catch {
+    return false;
+  }
+}
+
+async function verifyManualPrRetry(
+  input: DeliverRunInput,
+  exec: DeliveryCommandRunner,
+  cwd: string,
+  remote: ParsedRemote,
+  branch: string,
+  commitSha: string,
+): Promise<string> {
+  const { run, priorPrDelivery } = input;
+  const { prUrl, prNumber, prPlatform } = run;
+  if (!prUrl || !prNumber || !Number.isSafeInteger(prNumber) || prNumber <= 0 ||
+      prPlatform !== remote.platform || !SAFE_REPO_SLUG_RE.test(remote.slug) ||
+      !matchesPrUrl(prUrl, remote, prNumber) || !GIT_FULL_SHA_RE.test(commitSha) ||
+      (priorPrDelivery && (priorPrDelivery.prNumber !== prNumber || priorPrDelivery.prPlatform !== prPlatform ||
+        !priorPrDelivery.prUrl || !matchesPrUrl(priorPrDelivery.prUrl, remote, prNumber)))) {
+    throw new Error("无法核实已有 PR 的平台、仓库、编号或提交，请人工核对");
+  }
+  const github = remote.platform === "github";
+  input.assertOpen?.();
+  const result = await exec(github ? "gh" : "gt", [
+    "api", github ? "--hostname" : "--host", remote.host,
+    ...(github ? [] : ["--no-input"]), `repos/${remote.slug}/pulls/${prNumber}`,
+  ], cwd);
+  type PrRef = { ref?: string; sha?: string; repo?: { full_name?: string; default_branch?: string } };
+  const pr = JSON.parse(result.stdout) as {
+    html_url?: string; number?: number; state?: string; merged?: boolean; merged_at?: string | null;
+    head?: PrRef; base?: PrRef;
+  } | null;
+  const target = input.targetBranch?.trim() || pr?.base?.repo?.default_branch;
+  if (!target || (priorPrDelivery?.targetBranch && priorPrDelivery.targetBranch !== target) ||
+      pr?.state?.toUpperCase() !== "OPEN" || pr.merged || pr.merged_at || pr.number !== prNumber ||
+      typeof pr.html_url !== "string" || !matchesPrUrl(pr.html_url, remote, prNumber) ||
+      pr.head?.repo?.full_name?.toLowerCase() !== remote.slug.toLowerCase() ||
+      pr.base?.repo?.full_name?.toLowerCase() !== remote.slug.toLowerCase() ||
+      pr.head?.ref !== branch || pr.base?.ref !== target || pr.head?.sha?.toLowerCase() !== commitSha.toLowerCase()) {
+    throw new Error("已有 PR 的 OPEN 状态、同仓分支、目标或提交无法核实，请人工核对");
+  }
+  assertSafePrBranch(branch, target, "复用已有 PR");
+  return target;
+}
+
 export async function deliverRun(input: DeliverRunInput): Promise<FactoryDelivery> {
   const exec = input.exec ?? defaultExec;
   const nowIso = (input.now ?? (() => new Date().toISOString()))();
@@ -521,8 +576,22 @@ export async function deliverRun(input: DeliverRunInput): Promise<FactoryDeliver
     });
   }
 
-  const projectCwd = input.projectCwd?.trim()
-    ? await realpath(input.projectCwd).catch(() => resolve(input.projectCwd!))
+  const retryPr = mode === "push-pr" && Boolean(run.prUrl || run.prNumber || run.prPlatform || input.priorPrDelivery);
+  const missingWorktree = retryPr && await lstat(run.cwd).then(() => false, (error: NodeJS.ErrnoException) => {
+    if (error.code !== "ENOENT") throw error;
+    return true;
+  });
+  let retryProjectCwd = input.projectCwd;
+  if (missingWorktree && !retryProjectCwd && run.projectId && input.paseo) {
+    const { projects } = await input.paseo.projects.list();
+    retryProjectCwd = projects.find((project) => project.projectId === run.projectId && project.projectKind === "git")
+      ?.projectRootPath;
+  }
+  if (missingWorktree && (!retryProjectCwd || run.worktreeIsolated !== true || !input.priorPrDelivery?.commitSha)) {
+    throw new Error("隔离 Worktree 已缺失，无法核实已有 PR 的原始仓库和提交，请人工核对");
+  }
+  const projectCwd = retryProjectCwd?.trim()
+    ? await realpath(retryProjectCwd).catch(() => resolve(retryProjectCwd!))
     : await resolveProjectRepoRoot(run.cwd, exec);
   const worktreeCwd = await realpath(run.cwd).catch(() => resolve(run.cwd));
 
@@ -595,66 +664,61 @@ export async function deliverRun(input: DeliverRunInput): Promise<FactoryDeliver
     });
   }
 
-  const targetBranch = input.targetBranch?.trim() || null;
-  await verifyIsolatedPrPushWorktree({
-    run,
-    projectCwd,
-    targetBranch,
-    exec,
-    actionLabel: "推送分支并创建 PR",
+  let targetBranch = input.targetBranch?.trim() || null;
+  const actionLabel = "推送分支并创建 PR";
+  const verified = missingWorktree ? null : await verifyIsolatedPrPushWorktree({
+    run, projectCwd, targetBranch, exec, actionLabel,
   });
-
-  const remoteUrl = await git(exec, worktreeCwd, ["remote", "get-url", "origin"]).catch(() => "");
+  const commandCwd = missingWorktree ? projectCwd : worktreeCwd;
+  const remoteUrl = await git(exec, commandCwd, ["remote", "get-url", "origin"]).catch(() => "");
   if (!remoteUrl) {
     throw new Error("未配置 origin 远程仓库，无法推送分支并创建 PR");
   }
   const remote = parseRemotePlatform(remoteUrl);
-  if (!remote) {
-    throw new Error(`无法解析 origin 远程仓库地址：${remoteUrl}`);
+  if (!remote || !SAFE_REPO_SLUG_RE.test(remote.slug)) {
+    throw new Error("无法解析有效的 origin 远程仓库地址");
   }
 
-  input.assertOpen?.();
-  const { branch, commitSha } = await ensureWorktreeCommitted(worktreeCwd, commitTitle, exec);
-  const safeBranch = assertSafePrBranch(branch, targetBranch, "推送分支并创建 PR");
-  input.assertOpen?.();
-  await git(exec, worktreeCwd, ["push", "-u", "origin", safeBranch]);
-
-  const title = input.prTitle?.trim() || run.title;
-  const body = input.prBody?.trim() || buildDefaultPrBody(run, input.note);
-
-  const prArgs =
-    remote.platform === "github"
-      ? [
-          "pr",
-          "create",
-          "--title",
-          title,
-          "--body",
-          body,
-          "--head",
-          safeBranch,
-          ...(targetBranch ? ["--base", targetBranch] : []),
-        ]
-      : [
-          "pr",
-          "create",
-          "--title",
-          title,
-          "--body",
-          body,
-          "--head",
-          safeBranch,
-          ...(targetBranch ? ["--base", targetBranch] : []),
-        ];
-  const prCli = remote.platform === "github" ? "gh" : "gt";
   let prUrl = run.prUrl ?? null;
   let prNumber = run.prNumber ?? null;
-  if (!prUrl || !prNumber) {
+  let safeBranch: string;
+  let commitSha: string;
+  if (retryPr) {
+    safeBranch = assertSafePrBranch(verified?.branch ?? run.branch ?? "", targetBranch, "复用已有 PR");
+    if (missingWorktree) {
+      commitSha = input.priorPrDelivery!.commitSha!;
+    } else {
+      const pathspec = await hasSymlinkedNodeModules(worktreeCwd) ? ["--", ".", ":!node_modules"] : [];
+      if (await git(exec, worktreeCwd, ["status", "--porcelain", ...pathspec])) {
+        throw new Error("隔离 Worktree 含未提交变更，无法复用已有 PR");
+      }
+      commitSha = await git(exec, worktreeCwd, ["rev-parse", "HEAD"]);
+      if (input.priorPrDelivery?.commitSha && input.priorPrDelivery.commitSha.toLowerCase() !== commitSha.toLowerCase()) {
+        throw new Error("隔离 Worktree 的 HEAD 已变化，无法复用已有 PR");
+      }
+    }
+    targetBranch = await verifyManualPrRetry(input, exec, commandCwd, remote, safeBranch, commitSha);
+  } else {
     input.assertOpen?.();
-    const prResult = await exec(prCli, prArgs, worktreeCwd);
+    const committed = await ensureWorktreeCommitted(worktreeCwd, commitTitle, exec);
+    commitSha = committed.commitSha;
+    safeBranch = assertSafePrBranch(committed.branch, targetBranch, actionLabel);
+    input.assertOpen?.();
+    await git(exec, worktreeCwd, ["push", "-u", "origin", safeBranch]);
+    input.assertOpen?.();
+    const prResult = await exec(remote.platform === "github" ? "gh" : "gt", [
+      "pr", "create",
+      "--title", input.prTitle?.trim() || run.title,
+      "--body", input.prBody?.trim() || buildDefaultPrBody(run, input.note),
+      "--head", safeBranch,
+      ...(targetBranch ? ["--base", targetBranch] : []),
+    ], worktreeCwd);
     const output = `${prResult.stdout}\n${prResult.stderr}`;
     prUrl = extractPrUrl(output);
     prNumber = extractPrNumber(prUrl, output);
+    if (!prUrl || !prNumber || !Number.isSafeInteger(prNumber) || prNumber <= 0 || !matchesPrUrl(prUrl, remote, prNumber)) {
+      throw new Error("创建 PR 后未获得有效的同仓 PR 回执，请人工核对");
+    }
   }
 
   const receipt = FactoryDeliverySchema.parse({
@@ -666,32 +730,36 @@ export async function deliverRun(input: DeliverRunInput): Promise<FactoryDeliver
     commitSha,
     merged: false,
     remoteBranchDeleted: false,
-    worktreeCleaned: false,
-    workspaceArchived: false,
+    worktreeCleaned: missingWorktree && Boolean(input.priorPrDelivery?.worktreeCleaned),
+    workspaceArchived: missingWorktree && Boolean(input.priorPrDelivery?.workspaceArchived),
     previewReleased: false,
-    summary: `已推送分支 ${safeBranch} 并创建 PR${prUrl ? `：${prUrl}` : ""}`,
+    summary: retryPr ? `已核实已有 PR：${prUrl}` : `已推送分支 ${safeBranch} 并创建 PR：${prUrl}`,
     at: nowIso,
   });
   await input.onConfirmed?.(receipt);
   input.assertOpen?.();
-  if (allowCleanup) await input.onReleasePreview?.().catch(() => {});
+  if (!allowCleanup || missingWorktree) return receipt;
+  await input.onReleasePreview?.().catch(() => {});
   input.assertOpen?.();
-  const cleanup = await maybeCleanupWorktree({
-    shouldCleanup: allowCleanup,
-    workspaceId: run.workspaceId,
-    cwd: worktreeCwd,
-    projectCwd,
-    branch: safeBranch,
-    ownershipToken: input.ownershipToken,
-    paseo: input.paseo,
-    exec,
-  });
-  return {
-    ...receipt,
-    worktreeCleaned: cleanup.cleaned,
-    workspaceArchived: cleanup.cleaned && Boolean(input.paseo),
-    summary: cleanup.cleaned ? `${receipt.summary}，已清理隔离 Worktree` : receipt.summary,
+  const cleanupDelivery = async () => {
+    const cleanup = await maybeCleanupWorktree({
+      shouldCleanup: true,
+      workspaceId: run.workspaceId,
+      cwd: worktreeCwd,
+      projectCwd,
+      branch: safeBranch,
+      ownershipToken: input.ownershipToken,
+      paseo: input.paseo,
+      exec,
+    });
+    return {
+      ...receipt,
+      worktreeCleaned: cleanup.cleaned,
+      workspaceArchived: cleanup.cleaned && Boolean(input.paseo),
+      summary: cleanup.cleaned ? `${receipt.summary}，已清理隔离 Worktree` : receipt.summary,
+    };
   };
+  return input.onCleanup ? input.onCleanup(cleanupDelivery) : cleanupDelivery();
 }
 
 export async function openOrUpdatePr(input: OpenOrUpdatePrInput): Promise<OpenOrUpdatePrResult> {
