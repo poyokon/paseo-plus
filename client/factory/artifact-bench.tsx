@@ -5,6 +5,7 @@ import { useMemo, useRef, useState, type ReactNode } from "react";
 import { Platform, Pressable, Text, View } from "react-native";
 import {
   FACTORY_REPO_ROLE_LABELS,
+  FACTORY_STOP_AT_LABELS,
   getRunRepos,
   isMultiRepoRun,
   type FactoryDeliveryMode,
@@ -12,6 +13,7 @@ import {
   type FactoryDiffFile,
   type FactoryRepoTarget,
   type FactoryRun,
+  type FactoryStopAt,
 } from "../../shared/factory";
 import { Button, StatusDot, row } from "../ui/primitives";
 import { alphaHex, createUiTokens, fieldStyle, font, radius, space, stroke } from "../ui/tokens";
@@ -39,22 +41,180 @@ const MONO_FONT = Platform.OS === "ios" ? "Menlo" : Platform.OS === "android" ? 
 const DESTRUCTIVE_UNDO_MS = 3_500;
 const HITSTOP_MS = 1_600;
 const GIT_DELIVERY_MODES: readonly FactoryDeliveryMode[] = ["merge-local", "push-pr", "keep-branch"];
+const PREVIEW_DELIVERY_MODES: readonly FactoryDeliveryMode[] = ["keep-branch"];
+const PR_DELIVERY_MODES: readonly FactoryDeliveryMode[] = ["push-pr", "keep-branch"];
+const NON_GIT_DELIVERY_MODES: readonly FactoryDeliveryMode[] = ["complete-report"];
+
+export type ArtifactDeliveryPolicy = {
+  isNonGit: boolean;
+  stopAt: FactoryStopAt | null;
+  allowedModes: readonly FactoryDeliveryMode[];
+  defaultMode: FactoryDeliveryMode;
+  allowsMergeLocal: boolean;
+  allowsPushPr: boolean;
+  boundarySummary: string | null;
+};
+
+function isNonGitRun(run: Pick<FactoryRun, "executionKind" | "repos">): boolean {
+  if (run.executionKind === "ops-local") return true;
+  if (run.repos && run.repos.length > 0 && run.repos.every((repo) => !repo.isGitRepo)) return true;
+  return false;
+}
+
+function normalizeRunStopAt(stopAt: FactoryRun["stopAt"] | undefined): FactoryStopAt | null {
+  if (stopAt === "preview" || stopAt === "pr" || stopAt === "merge") {
+    return stopAt;
+  }
+  return null;
+}
+
+export function resolveArtifactDeliveryPolicy(
+  run: Pick<FactoryRun, "executionKind" | "repos" | "stopAt">,
+): ArtifactDeliveryPolicy {
+  const stopAt = normalizeRunStopAt(run.stopAt);
+  if (isNonGitRun(run)) {
+    return {
+      isNonGit: true,
+      stopAt,
+      allowedModes: NON_GIT_DELIVERY_MODES,
+      defaultMode: "complete-report",
+      allowsMergeLocal: false,
+      allowsPushPr: false,
+      boundarySummary: "非 Git 任务仅验收并归档报告，不执行分支合并或目录清理。",
+    };
+  }
+  if (stopAt === "preview") {
+    return {
+      isNonGit: false,
+      stopAt,
+      allowedModes: PREVIEW_DELIVERY_MODES,
+      defaultMode: "keep-branch",
+      allowsMergeLocal: false,
+      allowsPushPr: false,
+      boundarySummary:
+        "当前策略为「预览后停住」：仅验收并保留分支，禁止本地合并与推送 PR，不自动清理隔离工作树。",
+    };
+  }
+  if (stopAt === "pr") {
+    return {
+      isNonGit: false,
+      stopAt,
+      allowedModes: PR_DELIVERY_MODES,
+      defaultMode: "push-pr",
+      allowsMergeLocal: false,
+      allowsPushPr: true,
+      boundarySummary:
+        "当前策略为「创建 PR 后停住」：禁止本地合并，仅支持推送分支创建 PR 或保留分支，不自动合并 PR。",
+    };
+  }
+  if (stopAt === "merge") {
+    return {
+      isNonGit: false,
+      stopAt,
+      allowedModes: PR_DELIVERY_MODES,
+      defaultMode: "push-pr",
+      allowsMergeLocal: false,
+      allowsPushPr: true,
+      boundarySummary:
+        "当前策略为「自动合并并清理」：禁止本地合并，手动采纳仅推送分支创建 PR 或保留分支，合并与收尾清理由 PR 流程负责。",
+    };
+  }
+  return {
+    isNonGit: false,
+    stopAt: null,
+    allowedModes: GIT_DELIVERY_MODES,
+    defaultMode: "merge-local",
+    allowsMergeLocal: true,
+    allowsPushPr: true,
+    boundarySummary: null,
+  };
+}
+
+export function shouldCleanupWorktreeOnAccept(
+  run: Pick<FactoryRun, "executionKind" | "repos" | "worktreeIsolated" | "stopAt">,
+  mode: FactoryDeliveryMode,
+  cleanupWorktreeOnFinish: boolean,
+): boolean {
+  if (isNonGitRun(run)) return false;
+  const hasIsolatedWorktree =
+    run.worktreeIsolated || (run.repos?.some((repo) => repo.worktreeIsolated) ?? false);
+  if (!hasIsolatedWorktree) return false;
+  if (mode === "complete-report" || mode === "keep-branch") return false;
+  return cleanupWorktreeOnFinish;
+}
+
+export function formatDeliveryBoundaryHint(
+  policy: ArtifactDeliveryPolicy,
+  mode: FactoryDeliveryMode,
+  willCleanupWorktree: boolean,
+  hasIsolatedWorktree: boolean,
+): string {
+  if (mode === "complete-report") {
+    return "验收边界：仅归档报告，不执行 Git 合并，不清理本地目录。";
+  }
+  if (mode === "keep-branch") {
+    const scope =
+      policy.stopAt === "preview"
+        ? "策略边界（预览后停住）：仅验收并保留分支，禁止本地合并与推送 PR"
+        : "验收边界：仅保留分支，不合并目标分支、不推送 PR";
+    return hasIsolatedWorktree
+      ? `${scope}，并保留隔离工作树（不自动清理）。`
+      : `${scope}。`;
+  }
+  if (mode === "push-pr") {
+    const policyPrefix =
+      policy.stopAt === "pr" || policy.stopAt === "merge"
+        ? `策略边界（${FACTORY_STOP_AT_LABELS[policy.stopAt]}）：禁止本地合并；`
+        : "验收边界：";
+    return willCleanupWorktree
+      ? `${policyPrefix}推送分支并创建 PR，不合并目标分支，推送后按设置清理本地隔离工作树。`
+      : `${policyPrefix}推送分支并创建 PR，不合并目标分支，保留本地隔离工作树。`;
+  }
+  return willCleanupWorktree
+    ? "合并与清理边界：将分支合并到本地目标分支，并在成功后按设置清理本地隔离工作树。"
+    : "合并与清理边界：将分支合并到本地目标分支，保留本地隔离工作树。";
+}
+
+function canOpenPrForRun(run: Pick<FactoryRun, "stopAt" | "autopilot">): boolean {
+  const stopAt = normalizeRunStopAt(run.stopAt);
+  if (stopAt !== null) {
+    return stopAt === "pr" || stopAt === "merge";
+  }
+  return run.autopilot === true;
+}
+
+function willAutoMergePr(run: Pick<FactoryRun, "stopAt" | "autopilot" | "autoMergePr">): boolean {
+  const stopAt = normalizeRunStopAt(run.stopAt);
+  if (stopAt !== null) {
+    return stopAt === "merge" && run.autoMergePr !== false;
+  }
+  return run.autopilot === true && run.autoMergePr !== false;
+}
 
 type PendingDestructiveAction = {
   id: string;
+  runId: string;
+  expectedRevision?: number;
   label: string;
   doneLabel: string;
   execute: () => Promise<void>;
 };
 
+type HitstopFlash = {
+  runId: string;
+  label: string;
+};
+
 function useDestructiveUndo() {
   const toast = useToast();
   const [pending, setPending] = useState<PendingDestructiveAction | null>(null);
-  const [hitstop, setHitstop] = useState<string | null>(null);
+  const [hitstop, setHitstop] = useState<HitstopFlash | null>(null);
   const mountedRef = useRef(true);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const hitstopTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingRef = useRef<PendingDestructiveAction | null>(null);
+  const generationRef = useRef(0);
+  const pendingGenRef = useRef(0);
 
   function clearPendingTimer() {
     if (timerRef.current !== null) {
@@ -70,56 +230,91 @@ function useDestructiveUndo() {
     }
   }
 
-  function flash(label: string) {
+  function flash(label: string, runId: string) {
     clearHitstopTimer();
     if (!mountedRef.current) return;
-    setHitstop(label);
+    const gen = generationRef.current;
+    setHitstop({ runId, label });
     hitstopTimerRef.current = setTimeout(() => {
       hitstopTimerRef.current = null;
-      if (mountedRef.current) setHitstop(null);
+      if (mountedRef.current && generationRef.current === gen) {
+        setHitstop(null);
+      }
     }, HITSTOP_MS);
   }
 
-  async function runAction(action: PendingDestructiveAction) {
+  async function runAction(action: PendingDestructiveAction, gen: number) {
+    if (!mountedRef.current || generationRef.current !== gen) return;
     try {
       await action.execute();
-      flash(action.doneLabel);
+      if (mountedRef.current && generationRef.current === gen) {
+        flash(action.doneLabel, action.runId);
+      }
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : `${action.label}失败`);
+      if (mountedRef.current && generationRef.current === gen) {
+        toast.error(error instanceof Error ? error.message : `${action.label}失败`);
+      }
     }
   }
 
   function arm(action: PendingDestructiveAction) {
     clearPendingTimer();
+    pendingGenRef.current += 1;
+    const gen = generationRef.current;
+    const pGen = pendingGenRef.current;
     pendingRef.current = action;
     setPending(action);
     timerRef.current = setTimeout(() => {
       timerRef.current = null;
       const current = pendingRef.current;
+      if (
+        !mountedRef.current ||
+        generationRef.current !== gen ||
+        pendingGenRef.current !== pGen ||
+        current !== action
+      ) {
+        return;
+      }
       pendingRef.current = null;
-      if (!mountedRef.current || !current) return;
       setPending(null);
-      void runAction(current);
+      void runAction(current, gen);
     }, DESTRUCTIVE_UNDO_MS);
   }
 
-  function undo() {
+  function undo(expectedRunId?: string) {
+    const current = pendingRef.current;
+    if (expectedRunId && current && current.runId !== expectedRunId) return;
     clearPendingTimer();
+    pendingGenRef.current += 1;
     pendingRef.current = null;
     setPending(null);
-    flash("✓ 已撤销");
+    if (current) {
+      flash("✓ 已撤销", current.runId);
+    }
   }
 
-  function commitNow() {
+  function commitNow(expectedRunId?: string) {
     const current = pendingRef.current;
     if (!current) return;
+    if (expectedRunId && current.runId !== expectedRunId) return;
+    const gen = generationRef.current;
     clearPendingTimer();
+    pendingGenRef.current += 1;
     pendingRef.current = null;
     setPending(null);
-    void runAction(current);
+    void runAction(current, gen);
+  }
+
+  function cancelPending() {
+    clearPendingTimer();
+    pendingGenRef.current += 1;
+    pendingRef.current = null;
+    setPending(null);
   }
 
   function reset() {
+    generationRef.current += 1;
+    pendingGenRef.current += 1;
     clearPendingTimer();
     clearHitstopTimer();
     pendingRef.current = null;
@@ -133,12 +328,14 @@ function useDestructiveUndo() {
       return;
     }
     mountedRef.current = false;
+    generationRef.current += 1;
+    pendingGenRef.current += 1;
     clearPendingTimer();
     clearHitstopTimer();
     pendingRef.current = null;
   }).current;
 
-  return { pending, hitstop, arm, undo, commitNow, flash, reset, bindRootRef };
+  return { pending, hitstop, arm, undo, commitNow, cancelPending, flash, reset, bindRootRef };
 }
 
 function MonoPrimaryButton({
@@ -376,8 +573,21 @@ function extractFilePatch(patch: string, filePath: string): string {
 }
 
 function pipelineStageLabel(run: FactoryRun): string {
-  const modeSuffix = run.autopilot && run.phase !== "done" && run.phase !== "canceled" ? " · 全自动" : "";
-  if (run.phase === "done") return run.delivery?.merged ? "已自动合并并清理" : "已完成交付";
+  const stopAt = normalizeRunStopAt(run.stopAt);
+  const modeSuffix =
+    run.phase !== "done" && run.phase !== "canceled"
+      ? stopAt
+        ? ` · ${FACTORY_STOP_AT_LABELS[stopAt]}`
+        : run.autopilot
+          ? " · 全自动"
+          : ""
+      : "";
+  if (run.phase === "done") {
+    if (run.delivery?.merged) return "已自动合并并清理";
+    if (run.delivery?.mode === "keep-branch") return "已完成验收（保留分支）";
+    if (run.delivery?.mode === "complete-report") return "已完成验收（已归档报告）";
+    return "已完成交付";
+  }
   if (run.phase === "canceled") return "已丢弃";
   if (run.phase === "prepare") return `阶段 1/3 · 调研与规划${modeSuffix}`;
   if (run.phase === "build") {
@@ -451,10 +661,19 @@ function calloutMetaForRun(
         detail: "当前还没有检查实跑证据，建议先点「跑检查」验证再交付。",
       };
     }
+    const stopAt = normalizeRunStopAt(run.stopAt);
+    const readyTitle =
+      stopAt === "preview"
+        ? "独立复核已通过 · 可验收（预览后停住）"
+        : stopAt === "pr"
+          ? "独立复核已通过 · 可验收（创建 PR 后停住）"
+          : stopAt === "merge"
+            ? "独立复核已通过 · 可验收（禁止本地合并）"
+            : "独立复核已通过 · 可验收交付";
     return {
       icon: "CheckCircle2",
       toneColorKey: "success",
-      title: "独立复核已通过 · 可验收交付",
+      title: readyTitle,
       detail: run.review?.summary || run.build?.summary || "编码、自动检查与独立复核已完成，可直接采纳交付。",
     };
   }
@@ -603,12 +822,12 @@ export function FactoryArtifactBench({
   const nowMs = useFactoryClock(run.status === "running");
   const undo = useDestructiveUndo();
 
+  const deliveryPolicy = useMemo(() => resolveArtifactDeliveryPolicy(run), [run]);
   const [lastRunId, setLastRunId] = useState(run.id);
+  const [lastRunRevision, setLastRunRevision] = useState(run.revision);
   const [answers, setAnswers] = useState<Record<string, string>>(run.planAnswers ?? {});
   const [customInputs, setCustomInputs] = useState<Record<string, boolean>>({});
-  const [deliveryMode, setDeliveryMode] = useState<FactoryDeliveryMode>(
-    run.executionKind === "ops-local" ? "complete-report" : "merge-local",
-  );
+  const [deliveryMode, setDeliveryMode] = useState<FactoryDeliveryMode>(deliveryPolicy.defaultMode);
   const [allowBlockedAccept, setAllowBlockedAccept] = useState(false);
   const [diffOpen, setDiffOpen] = useState(false);
   const [selectedDiffRepoId, setSelectedDiffRepoId] = useState<string | null>(null);
@@ -622,13 +841,21 @@ export function FactoryArtifactBench({
   const [checkingRepoId, setCheckingRepoId] = useState<string | null>(null);
   const [deployingStaging, setDeployingStaging] = useState(false);
   const diffRequestSeqRef = useRef(0);
+  const runSessionSeqRef = useRef(0);
+  const activeRunIdRef = useRef(run.id);
+  activeRunIdRef.current = run.id;
 
-  if (run.id !== lastRunId) {
+  const runChanged = run.id !== lastRunId;
+  const revisionChanged = !runChanged && run.revision !== lastRunRevision;
+
+  if (runChanged) {
+    runSessionSeqRef.current += 1;
     diffRequestSeqRef.current += 1;
     setLastRunId(run.id);
+    setLastRunRevision(run.revision);
     setAnswers(run.planAnswers ?? {});
     setCustomInputs({});
-    setDeliveryMode(run.executionKind === "ops-local" ? "complete-report" : "merge-local");
+    setDeliveryMode(deliveryPolicy.defaultMode);
     setAllowBlockedAccept(false);
     setDiffOpen(false);
     setSelectedDiffRepoId(null);
@@ -638,19 +865,62 @@ export function FactoryArtifactBench({
     setDiffLoading(false);
     setDiffError(null);
     setNotesOpen(false);
+    setChecking(false);
     setCheckingRepoId(null);
+    setDeployingStaging(false);
     undo.reset();
+  } else if (revisionChanged) {
+    setLastRunRevision(run.revision);
+    setAllowBlockedAccept(false);
+    undo.cancelPending();
   }
+
+  const renderSessionSeq = runSessionSeqRef.current;
+  const isCurrentRunSession = () =>
+    activeRunIdRef.current === run.id && runSessionSeqRef.current === renderSessionSeq;
+
+  const currentAnswers = runChanged ? (run.planAnswers ?? {}) : answers;
+  const currentCustomInputs = runChanged ? {} : customInputs;
+  const currentAllowBlockedAccept = runChanged || revisionChanged ? false : allowBlockedAccept;
+  const currentDiffOpen = runChanged ? false : diffOpen;
+  const currentSelectedDiffRepoId = runChanged ? null : selectedDiffRepoId;
+  const currentSelectedFile = runChanged ? null : selectedFile;
+  const currentDiffData = runChanged ? null : diffData;
+  const currentDiffLoadedRepoId = runChanged ? null : diffLoadedRepoId;
+  const currentDiffLoading = runChanged ? false : diffLoading;
+  const currentDiffError = runChanged ? null : diffError;
+  const currentNotesOpen = runChanged ? false : notesOpen;
+  const currentChecking = runChanged ? false : checking;
+  const currentCheckingRepoId = runChanged ? null : checkingRepoId;
+  const currentDeployingStaging = runChanged ? false : deployingStaging;
+  const currentUndoPending =
+    runChanged ||
+    revisionChanged ||
+    !undo.pending ||
+    undo.pending.runId !== run.id ||
+    (undo.pending.expectedRevision !== undefined && undo.pending.expectedRevision !== run.revision)
+      ? null
+      : undo.pending;
+  const currentUndoHitstop =
+    runChanged || !undo.hitstop || undo.hitstop.runId !== run.id ? null : undo.hitstop.label;
+
+  const rootRef = useRef((node: unknown) => {
+    undo.bindRootRef(node);
+    if (!node) {
+      runSessionSeqRef.current += 1;
+      diffRequestSeqRef.current += 1;
+    }
+  }).current;
 
   const multiRepo = isMultiRepoRun(run);
   const orderedRepos = useMemo(() => (multiRepo ? getRunRepos(run) : []), [multiRepo, run]);
   const activeDiffRepoId = useMemo(() => {
     if (!multiRepo) return null;
-    if (selectedDiffRepoId && orderedRepos.some((repo) => repo.projectId === selectedDiffRepoId)) {
-      return selectedDiffRepoId;
+    if (currentSelectedDiffRepoId && orderedRepos.some((repo) => repo.projectId === currentSelectedDiffRepoId)) {
+      return currentSelectedDiffRepoId;
     }
     return defaultDiffRepoId(orderedRepos);
-  }, [multiRepo, orderedRepos, selectedDiffRepoId]);
+  }, [multiRepo, orderedRepos, currentSelectedDiffRepoId]);
   const activeDiffRepo = useMemo(
     () => (activeDiffRepoId ? orderedRepos.find((repo) => repo.projectId === activeDiffRepoId) ?? null : null),
     [activeDiffRepoId, orderedRepos],
@@ -671,11 +941,27 @@ export function FactoryArtifactBench({
   const conversationAgentId = primaryConversationAgentId(run);
   const busy = feed.busyRunIds.has(run.id);
   const disabled = readOnly || busy;
-  const isOpsLocal = run.executionKind === "ops-local";
+  const isOpsLocal = deliveryPolicy.isNonGit;
+  const hasIsolatedWorktree =
+    run.worktreeIsolated || (run.repos?.some((repo) => repo.worktreeIsolated) ?? false);
   const isWaitingReply = run.phase === "prepare" && run.status === "needs_input";
   const isReadyAccept = run.phase === "review" && run.status === "ready";
   const isTerminal = isTerminalRun(run);
-  const effectiveDeliveryMode: FactoryDeliveryMode = isOpsLocal ? "complete-report" : deliveryMode;
+  const rawDeliveryMode = runChanged ? deliveryPolicy.defaultMode : deliveryMode;
+  const effectiveDeliveryMode: FactoryDeliveryMode = deliveryPolicy.allowedModes.includes(rawDeliveryMode)
+    ? rawDeliveryMode
+    : deliveryPolicy.defaultMode;
+  const willCleanupWorktree = shouldCleanupWorktreeOnAccept(
+    run,
+    effectiveDeliveryMode,
+    feed.settings.cleanupWorktreeOnFinish,
+  );
+  const deliveryBoundaryHint = formatDeliveryBoundaryHint(
+    deliveryPolicy,
+    effectiveDeliveryMode,
+    willCleanupWorktree,
+    hasIsolatedWorktree,
+  );
   const isBlockedMerge =
     isReadyAccept &&
     !isOpsLocal &&
@@ -683,13 +969,14 @@ export function FactoryArtifactBench({
     (effectiveDeliveryMode === "merge-local" || effectiveDeliveryMode === "push-pr");
 
   const unansweredCount = isWaitingReply && planBrief
-    ? planBrief.compactQuestions.filter((q) => !(answers[q.id]?.trim())).length
+    ? planBrief.compactQuestions.filter((q) => !(currentAnswers[q.id]?.trim())).length
     : 0;
 
-  const isDiffForActiveRepo = !multiRepo || diffLoadedRepoId === activeDiffRepoId;
-  const activeDiffData = isDiffForActiveRepo ? diffData : null;
+  const isDiffForActiveRepo = !multiRepo || currentDiffLoadedRepoId === activeDiffRepoId;
+  const activeDiffData = isDiffForActiveRepo ? currentDiffData : null;
 
   async function ensureDiffLoaded(repoIdOverride?: string | null) {
+    if (!isCurrentRunSession()) return;
     const targetRepoId = repoIdOverride !== undefined ? repoIdOverride : activeDiffRepoId;
     const requestId = ++diffRequestSeqRef.current;
     setDiffLoading(true);
@@ -700,21 +987,22 @@ export function FactoryArtifactBench({
           ? { runId: run.id, repoId: targetRepoId }
           : { runId: run.id },
       );
-      if (diffRequestSeqRef.current !== requestId) return;
+      if (diffRequestSeqRef.current !== requestId || !isCurrentRunSession()) return;
       setDiffData(result);
       setDiffLoadedRepoId(multiRepo ? targetRepoId ?? null : null);
     } catch (error) {
-      if (diffRequestSeqRef.current !== requestId) return;
+      if (diffRequestSeqRef.current !== requestId || !isCurrentRunSession()) return;
       setDiffError(error instanceof Error ? error.message : "加载 Diff 失败");
     } finally {
-      if (diffRequestSeqRef.current === requestId) {
+      if (diffRequestSeqRef.current === requestId && isCurrentRunSession()) {
         setDiffLoading(false);
       }
     }
   }
 
   function handleSelectDiffRepo(repoId: string) {
-    if (repoId === activeDiffRepoId && activeDiffData && diffOpen) return;
+    if (!isCurrentRunSession()) return;
+    if (repoId === activeDiffRepoId && activeDiffData && currentDiffOpen) return;
     setSelectedDiffRepoId(repoId);
     setSelectedFile(null);
     setDiffData(null);
@@ -725,20 +1013,21 @@ export function FactoryArtifactBench({
   }
 
   function handleSelectFile(file: FactoryDiffFile) {
-    if (selectedFile === file.path && diffOpen) {
+    if (!isCurrentRunSession()) return;
+    if (currentSelectedFile === file.path && currentDiffOpen) {
       setSelectedFile(null);
       setDiffOpen(false);
       return;
     }
     setSelectedFile(file.path);
     setDiffOpen(true);
-    if (!activeDiffData && !diffLoading) {
+    if (!activeDiffData && !currentDiffLoading) {
       void ensureDiffLoaded(activeDiffRepoId);
     }
   }
 
   async function handleRunChecks(repoId?: string) {
-    if (disabled || checking || checkingRepoId !== null) return;
+    if (!isCurrentRunSession() || disabled || currentChecking || currentCheckingRepoId !== null) return;
     if (repoId) {
       setCheckingRepoId(repoId);
     } else {
@@ -750,35 +1039,46 @@ export function FactoryArtifactBench({
         ...(repoId ? { repoId } : {}),
         withPreview: true,
       });
-      undo.flash("✓ 检查已更新");
+      if (isCurrentRunSession()) {
+        undo.flash("✓ 检查已更新", run.id);
+      }
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : "检查失败");
+      if (isCurrentRunSession()) {
+        toast.error(error instanceof Error ? error.message : "检查失败");
+      }
     } finally {
-      if (repoId) {
-        setCheckingRepoId(null);
-      } else {
-        setChecking(false);
+      if (isCurrentRunSession()) {
+        if (repoId) {
+          setCheckingRepoId(null);
+        } else {
+          setChecking(false);
+        }
       }
     }
   }
 
   async function handleDeployStaging() {
-    if (disabled || deployingStaging) return;
+    if (!isCurrentRunSession() || disabled || currentDeployingStaging) return;
     setDeployingStaging(true);
     try {
       const result = await feed.deployStaging({
         runId: run.id,
         ...(run.stagingEnvId ? { stagingEnvId: run.stagingEnvId } : {}),
       });
+      if (!isCurrentRunSession()) return;
       if (result.deployment.status === "ready") {
-        undo.flash("✓ 已发布到 Staging");
+        undo.flash("✓ 已发布到 Staging", run.id);
       } else {
         toast.error(result.deployment.note || "发布 Staging 未就绪");
       }
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : "发布到 Staging 失败");
+      if (isCurrentRunSession()) {
+        toast.error(error instanceof Error ? error.message : "发布到 Staging 失败");
+      }
     } finally {
-      setDeployingStaging(false);
+      if (isCurrentRunSession()) {
+        setDeployingStaging(false);
+      }
     }
   }
 
@@ -793,9 +1093,9 @@ export function FactoryArtifactBench({
   }
 
   async function handleApproveStart() {
-    if (disabled || unansweredCount > 0) return;
+    if (!isCurrentRunSession() || disabled || unansweredCount > 0) return;
     const cleaned: Record<string, string> = {};
-    for (const [k, v] of Object.entries(answers)) {
+    for (const [k, v] of Object.entries(currentAnswers)) {
       const trimmed = v.trim();
       if (trimmed) cleaned[k] = trimmed;
     }
@@ -805,63 +1105,84 @@ export function FactoryArtifactBench({
         expectedRevision: run.revision,
         answers: cleaned,
       });
-      undo.flash("✓ 已开始执行");
+      if (isCurrentRunSession()) {
+        undo.flash("✓ 已开始执行", run.id);
+      }
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : "启动失败");
+      if (isCurrentRunSession()) {
+        toast.error(error instanceof Error ? error.message : "启动失败");
+      }
     }
   }
 
   async function handleAccept() {
-    if (disabled) return;
-    if (isBlockedMerge && !allowBlockedAccept) return;
+    if (!isCurrentRunSession() || disabled) return;
+    if (!deliveryPolicy.allowedModes.includes(effectiveDeliveryMode)) {
+      toast.error("当前停止策略不允许该交付方式");
+      return;
+    }
+    if (isBlockedMerge && !currentAllowBlockedAccept) return;
     try {
       await feed.acceptRun({
         runId: run.id,
         expectedRevision: run.revision,
         mode: effectiveDeliveryMode,
-        cleanupWorktree: !isOpsLocal && run.worktreeIsolated && feed.settings.cleanupWorktreeOnFinish,
-        ...(isBlockedMerge && allowBlockedAccept ? { allowBlockedAccept: true } : {}),
+        cleanupWorktree: willCleanupWorktree,
+        ...(isBlockedMerge && currentAllowBlockedAccept ? { allowBlockedAccept: true } : {}),
       });
-      undo.flash(isOpsLocal ? "✓ 已完成" : "✓ 已交付");
+      if (isCurrentRunSession()) {
+        undo.flash(isOpsLocal ? "✓ 已完成" : "✓ 已交付", run.id);
+      }
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : "交付失败");
+      if (isCurrentRunSession()) {
+        toast.error(error instanceof Error ? error.message : "交付失败");
+      }
     }
   }
 
   async function handleControl(action: "pause" | "resume" | "retry") {
-    if (disabled) return;
+    if (!isCurrentRunSession() || disabled) return;
     try {
       await feed.controlRun({
         runId: run.id,
         expectedRevision: run.revision,
         action,
       });
-      undo.flash(action === "pause" ? "✓ 已暂停" : "✓ 已继续");
+      if (isCurrentRunSession()) {
+        undo.flash(action === "pause" ? "✓ 已暂停" : "✓ 已继续", run.id);
+      }
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : "操作失败");
+      if (isCurrentRunSession()) {
+        toast.error(error instanceof Error ? error.message : "操作失败");
+      }
     }
   }
 
   function armDiscard() {
-    if (disabled) return;
+    if (!isCurrentRunSession() || disabled || isTerminal) return;
+    const willDiscardCleanup = !isOpsLocal && hasIsolatedWorktree;
     undo.arm({
       id: `discard:${run.id}:${run.revision}`,
-      label: "丢弃此任务",
+      runId: run.id,
+      expectedRevision: run.revision,
+      label: willDiscardCleanup ? "丢弃此任务并清理隔离工作树" : "丢弃此任务",
       doneLabel: "✓ 已丢弃",
       execute: async () => {
         await feed.discardRun({
           runId: run.id,
           expectedRevision: run.revision,
-          cleanupWorktree: !isOpsLocal && run.worktreeIsolated,
+          cleanupWorktree: willDiscardCleanup,
         });
       },
     });
   }
 
   function armDelete() {
-    if (disabled) return;
+    if (!isCurrentRunSession() || disabled) return;
     undo.arm({
       id: `delete:${run.id}:${run.revision}`,
+      runId: run.id,
+      expectedRevision: run.revision,
       label: "删除记录",
       doneLabel: "✓ 已删除",
       execute: async () => {
@@ -871,13 +1192,17 @@ export function FactoryArtifactBench({
   }
 
   async function handleToggleArchive() {
-    if (disabled) return;
+    if (!isCurrentRunSession() || disabled) return;
     const nextArchived = !run.archivedAt;
     try {
       await feed.archiveRuns({ runIds: [run.id], archived: nextArchived });
-      undo.flash(nextArchived ? "✓ 已归档" : "✓ 已恢复");
+      if (isCurrentRunSession()) {
+        undo.flash(nextArchived ? "✓ 已归档" : "✓ 已恢复", run.id);
+      }
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : "操作失败");
+      if (isCurrentRunSession()) {
+        toast.error(error instanceof Error ? error.message : "操作失败");
+      }
     }
   }
 
@@ -896,8 +1221,8 @@ export function FactoryArtifactBench({
       (repo) => (repo.diffStats?.fileCount ?? 0) > 0 || (repo.diffStats?.files.length ?? 0) > 0,
     );
   const displayPatch =
-    selectedFile && activeDiffData
-      ? extractFilePatch(activeDiffData.patch, selectedFile) || activeDiffData.patch
+    currentSelectedFile && activeDiffData
+      ? extractFilePatch(activeDiffData.patch, currentSelectedFile) || activeDiffData.patch
       : activeDiffData?.patch ?? "";
   const callout = calloutMetaForRun(run, stats, stall.stalled, formatDurationMs(stall.elapsedMs));
   const calloutIconColor =
@@ -921,6 +1246,18 @@ export function FactoryArtifactBench({
         run.delivery.previewReleased ? "Preview 释放 ✓" : null,
       ].filter((item): item is string => Boolean(item))
     : [];
+  const terminalBoundaryNote =
+    run.phase === "done" && run.delivery && cleanupReceiptItems.length === 0
+      ? run.delivery.mode === "keep-branch"
+        ? "验收边界：仅保留分支，未合并目标分支，未自动清理隔离工作树。"
+        : run.delivery.mode === "complete-report"
+          ? "验收边界：已完成并归档报告，未执行 Git 合并或目录清理。"
+          : run.delivery.mode === "push-pr" && !run.delivery.merged
+            ? "验收边界：已推送分支并创建 PR，尚未合并目标分支。"
+            : run.delivery.mode === "merge-local" && run.delivery.merged
+              ? "验收边界：已合并到本地目标分支，未清理隔离工作树。"
+              : null
+      : null;
   const stagingUrl = safeUrl(run.stagingDeployment?.url ?? null);
   const availableStagingEnvs = feed.settings.dockerEnvironments.filter((env) => env.role === "staging");
   const canDeployStaging =
@@ -930,7 +1267,7 @@ export function FactoryArtifactBench({
 
   return (
     <View
-      ref={undo.bindRootRef}
+      ref={rootRef}
       style={{
         backgroundColor: t.surface1,
         borderWidth: stroke.thin,
@@ -1123,9 +1460,9 @@ export function FactoryArtifactBench({
             onPress={
               stats.fileCount > 0 || hasMultiRepoChanges
                 ? () => {
-                    const nextOpen = !diffOpen;
+                    const nextOpen = !currentDiffOpen;
                     setDiffOpen(nextOpen);
-                    if (nextOpen && !activeDiffData && !diffLoading) void ensureDiffLoaded(activeDiffRepoId);
+                    if (nextOpen && !activeDiffData && !currentDiffLoading) void ensureDiffLoaded(activeDiffRepoId);
                   }
                 : run.build && builderSession && onSelectSession
                   ? () => onSelectSession(builderSession.agentId)
@@ -1158,7 +1495,7 @@ export function FactoryArtifactBench({
             !isTerminal ? (
               <Pressable
                 accessibilityRole="button"
-                disabled={disabled || checking || checkingRepoId !== null}
+                disabled={disabled || currentChecking || currentCheckingRepoId !== null}
                 onPress={() => void handleRunChecks()}
                 style={({ pressed }) => ({
                   paddingHorizontal: 8,
@@ -1167,11 +1504,11 @@ export function FactoryArtifactBench({
                   borderWidth: stroke.thin,
                   borderColor: t.border,
                   backgroundColor: pressed ? t.surface2 : t.surface1,
-                  opacity: disabled || checking || checkingRepoId !== null ? 0.45 : 1,
+                  opacity: disabled || currentChecking || currentCheckingRepoId !== null ? 0.45 : 1,
                 })}
               >
                 <Text style={{ color: t.foreground, fontSize: 11, fontWeight: "600" }}>
-                  {checking ? "跑中…" : "跑检查"}
+                  {currentChecking ? "跑中…" : "跑检查"}
                 </Text>
               </Pressable>
             ) : null
@@ -1192,16 +1529,29 @@ export function FactoryArtifactBench({
           valueColor={stats.previewUrl ? t.foreground : t.muted}
           onPress={stats.previewUrl ? () => void handleOpenUrl(stats.previewUrl) : undefined}
         />
-        {prUrl || prNumber || (run.autopilot && !isOpsLocal) ? (
+        {deliveryPolicy.stopAt !== null ? (
+          <GenKeyValueRow
+            theme={theme}
+            label="交付边界"
+            value={
+              isOpsLocal
+                ? `${FACTORY_STOP_AT_LABELS[deliveryPolicy.stopAt]} · 非 Git 仅归档报告`
+                : FACTORY_STOP_AT_LABELS[deliveryPolicy.stopAt]
+            }
+          />
+        ) : null}
+        {prUrl || prNumber || (!isOpsLocal && canOpenPrForRun(run)) ? (
           <GenKeyValueRow
             theme={theme}
             label="PR 评审与合并"
             value={
               prUrl
                 ? `${prPlatform === "gitea" ? "Gitea" : prPlatform === "github" ? "GitHub" : "PR"}${prNumber ? ` #${prNumber}` : ""} · ${run.delivery?.merged ? "已自动合并" : "打开"} ↗`
-                : run.autoMergePr
+                : willAutoMergePr(run)
                   ? "复核通过后自动提 PR 并合并"
-                  : "复核通过后自动提 PR"
+                  : deliveryPolicy.stopAt === "pr"
+                    ? "复核通过后自动提 PR（不自动合并）"
+                    : "复核通过后自动提 PR"
             }
             valueColor={run.delivery?.merged ? t.success : prUrl ? t.foreground : t.muted}
             onPress={prUrl ? () => void handleOpenUrl(prUrl) : undefined}
@@ -1232,7 +1582,7 @@ export function FactoryArtifactBench({
               canDeployStaging ? (
                 <Pressable
                   accessibilityRole="button"
-                  disabled={disabled || deployingStaging}
+                  disabled={disabled || currentDeployingStaging}
                   onPress={() => void handleDeployStaging()}
                   style={({ pressed }) => ({
                     paddingHorizontal: 8,
@@ -1241,11 +1591,11 @@ export function FactoryArtifactBench({
                     borderWidth: stroke.thin,
                     borderColor: t.border,
                     backgroundColor: pressed ? t.surface2 : t.surface1,
-                    opacity: disabled || deployingStaging ? 0.45 : 1,
+                    opacity: disabled || currentDeployingStaging ? 0.45 : 1,
                   })}
                 >
                   <Text style={{ color: t.foreground, fontSize: 11, fontWeight: "600" }}>
-                    {deployingStaging ? "发布中…" : "发布到 Staging"}
+                    {currentDeployingStaging ? "发布中…" : "发布到 Staging"}
                   </Text>
                 </Pressable>
               ) : null
@@ -1282,7 +1632,7 @@ export function FactoryArtifactBench({
             const repoPrNumber = repo.prNumber ?? deliveredRepo?.prNumber ?? null;
             const repoMerged = Boolean(repo.merged || deliveredRepo?.merged);
             const repoStagingUrl = safeUrl(repo.stagingDeployment?.url ?? null);
-            const repoChecking = checkingRepoId === repo.projectId;
+            const repoChecking = currentCheckingRepoId === repo.projectId;
             const hasDiffStats = Boolean(repo.diffStats && repo.diffStats.fileCount > 0);
             const hasMetaRow = hasDiffStats || Boolean(repoPreviewUrl || repoPrUrl || repoStagingUrl);
 
@@ -1329,7 +1679,7 @@ export function FactoryArtifactBench({
                     <Pressable
                       accessibilityRole="button"
                       accessibilityLabel={`对 ${repo.projectName} 跑检查`}
-                      disabled={disabled || checking || checkingRepoId !== null}
+                      disabled={disabled || currentChecking || currentCheckingRepoId !== null}
                       onPress={() => void handleRunChecks(repo.projectId)}
                       style={({ pressed }) => ({
                         paddingHorizontal: 8,
@@ -1338,7 +1688,7 @@ export function FactoryArtifactBench({
                         borderWidth: stroke.thin,
                         borderColor: t.border,
                         backgroundColor: pressed ? t.surface2 : t.surface1,
-                        opacity: disabled || checking || checkingRepoId !== null ? 0.45 : 1,
+                        opacity: disabled || currentChecking || currentCheckingRepoId !== null ? 0.45 : 1,
                         flexShrink: 0,
                       })}
                     >
@@ -1442,9 +1792,9 @@ export function FactoryArtifactBench({
           {planBrief.compactQuestions.length > 0 ? (
             <GenSectionBox theme={theme}>
               {planBrief.compactQuestions.map((question, qIdx) => {
-                const currentAnswer = answers[question.id] ?? "";
+                const currentAnswer = currentAnswers[question.id] ?? "";
                 const hasOptions = question.options.length > 0;
-                const customOpen = Boolean(customInputs[question.id]);
+                const customOpen = Boolean(currentCustomInputs[question.id]);
                 const showInput = !hasOptions || customOpen;
                 return (
                   <View
@@ -1643,14 +1993,14 @@ export function FactoryArtifactBench({
         </GenSectionBox>
       ) : null}
 
-      {!isOpsLocal && (displayFiles.length > 0 || diffOpen || hasMultiRepoChanges) ? (
+      {!isOpsLocal && (displayFiles.length > 0 || currentDiffOpen || hasMultiRepoChanges) ? (
         <GenSectionBox theme={theme}>
           <Pressable
             accessibilityRole="button"
             onPress={() => {
-              const nextOpen = !diffOpen;
+              const nextOpen = !currentDiffOpen;
               setDiffOpen(nextOpen);
-              if (nextOpen && !activeDiffData && !diffLoading) void ensureDiffLoaded(activeDiffRepoId);
+              if (nextOpen && !activeDiffData && !currentDiffLoading) void ensureDiffLoaded(activeDiffRepoId);
             }}
             style={({ pressed }) => ({
               flexDirection: "row",
@@ -1665,8 +2015,8 @@ export function FactoryArtifactBench({
               变更文件（{displayFiles.length}）
             </Text>
             <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
-              <Text style={{ color: t.muted, fontSize: 11 }}>{diffOpen ? "收起 Diff" : "查看 Diff"}</Text>
-              <Icon name={diffOpen ? "ChevronUp" : "ChevronDown"} size={13} color={t.muted} />
+              <Text style={{ color: t.muted, fontSize: 11 }}>{currentDiffOpen ? "收起 Diff" : "查看 Diff"}</Text>
+              <Icon name={currentDiffOpen ? "ChevronUp" : "ChevronDown"} size={13} color={t.muted} />
             </View>
           </Pressable>
 
@@ -1733,7 +2083,7 @@ export function FactoryArtifactBench({
           ) : null}
 
           {displayFiles.slice(0, 12).map((file) => {
-            const active = selectedFile === file.path && diffOpen;
+            const active = currentSelectedFile === file.path && currentDiffOpen;
             return (
               <Pressable
                 key={file.path}
@@ -1789,7 +2139,7 @@ export function FactoryArtifactBench({
             );
           })}
 
-          {diffOpen ? (
+          {currentDiffOpen ? (
             <View
               style={{
                 borderTopWidth: stroke.thin,
@@ -1799,12 +2149,12 @@ export function FactoryArtifactBench({
                 gap: space.sm,
               }}
             >
-              {diffLoading ? (
+              {currentDiffLoading ? (
                 <Text style={{ color: t.muted, fontSize: font.small }}>加载 Diff 中…</Text>
-              ) : diffError ? (
+              ) : currentDiffError ? (
                 <View style={{ ...row, justifyContent: "space-between" }}>
                   <Text style={{ color: t.warning, fontSize: font.small, flex: 1 }}>
-                    暂无法加载 Diff：{diffError}
+                    暂无法加载 Diff：{currentDiffError}
                   </Text>
                   <QuietButton theme={theme} label="重试" onPress={() => void ensureDiffLoaded(activeDiffRepoId)} />
                 </View>
@@ -1878,14 +2228,17 @@ export function FactoryArtifactBench({
         >
           {!isOpsLocal ? (
             <View style={row}>
-              {GIT_DELIVERY_MODES.map((mode) => {
-                const selected = deliveryMode === mode;
+              {deliveryPolicy.allowedModes.map((mode) => {
+                const selected = effectiveDeliveryMode === mode;
                 return (
                   <Pressable
                     key={mode}
                     accessibilityRole="button"
                     accessibilityState={{ selected }}
-                    onPress={() => setDeliveryMode(mode)}
+                    onPress={() => {
+                      if (!isCurrentRunSession() || !deliveryPolicy.allowedModes.includes(mode)) return;
+                      setDeliveryMode(mode);
+                    }}
                     style={({ pressed }) => ({
                       paddingHorizontal: 11,
                       paddingVertical: 6,
@@ -1905,17 +2258,24 @@ export function FactoryArtifactBench({
             </View>
           ) : null}
 
+          <Text style={{ color: t.muted, fontSize: 12, lineHeight: 17 }}>
+            {deliveryBoundaryHint}
+          </Text>
+
           {isBlockedMerge ? (
             <Pressable
               accessibilityRole="checkbox"
-              accessibilityState={{ checked: allowBlockedAccept }}
-              onPress={() => setAllowBlockedAccept((v) => !v)}
+              accessibilityState={{ checked: currentAllowBlockedAccept }}
+              onPress={() => {
+                if (!isCurrentRunSession()) return;
+                setAllowBlockedAccept((v) => !v);
+              }}
               style={{ flexDirection: "row", alignItems: "center", gap: space.xs }}
             >
               <Icon
-                name={allowBlockedAccept ? "CheckSquare" : "Square"}
+                name={currentAllowBlockedAccept ? "CheckSquare" : "Square"}
                 size={15}
-                color={allowBlockedAccept ? t.danger : t.muted}
+                color={currentAllowBlockedAccept ? t.danger : t.muted}
               />
               <Text style={{ color: t.danger, fontSize: font.small }}>
                 忽略阻塞强制交付
@@ -1929,7 +2289,7 @@ export function FactoryArtifactBench({
                 theme={theme}
                 icon="Check"
                 label={isOpsLocal ? "标记完成" : "采纳交付"}
-                disabled={disabled || (isBlockedMerge && !allowBlockedAccept)}
+                disabled={disabled || (isBlockedMerge && !currentAllowBlockedAccept)}
                 onPress={() => void handleAccept()}
               />
               {conversationAgentId ? (
@@ -2002,11 +2362,15 @@ export function FactoryArtifactBench({
             <Text style={{ color: t.success, fontSize: 12, fontWeight: "500" }}>
               收尾清理：{cleanupReceiptItems.join(" · ")}
             </Text>
+          ) : terminalBoundaryNote ? (
+            <Text style={{ color: t.muted, fontSize: 12 }}>
+              {terminalBoundaryNote}
+            </Text>
           ) : null}
         </View>
       ) : null}
 
-      {undo.pending ? (
+      {currentUndoPending ? (
         <View
           style={{
             flexDirection: "row",
@@ -2022,18 +2386,18 @@ export function FactoryArtifactBench({
           }}
         >
           <Text style={{ color: t.foreground, fontSize: font.small, flex: 1 }}>
-            即将{undo.pending.label}（3 秒内可撤销）
+            即将{currentUndoPending.label}（3 秒内可撤销）
           </Text>
           <View style={row}>
-            <QuietButton theme={theme} label="撤销" onPress={undo.undo} />
-            <Button theme={theme} size="sm" variant="danger" label="立即执行" onPress={undo.commitNow} />
+            <QuietButton theme={theme} label="撤销" onPress={() => undo.undo(run.id)} />
+            <Button theme={theme} size="sm" variant="danger" label="立即执行" onPress={() => undo.commitNow(run.id)} />
           </View>
         </View>
       ) : null}
 
-      {undo.hitstop ? (
+      {currentUndoHitstop ? (
         <Text style={{ color: t.success, fontSize: font.small, fontWeight: "600" }}>
-          {undo.hitstop}
+          {currentUndoHitstop}
         </Text>
       ) : null}
 
@@ -2048,17 +2412,17 @@ export function FactoryArtifactBench({
         >
           <Pressable
             accessibilityRole="button"
-            accessibilityState={{ expanded: notesOpen }}
+            accessibilityState={{ expanded: currentNotesOpen }}
             onPress={() => setNotesOpen((v) => !v)}
             style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}
           >
             <Text style={{ color: t.muted, fontSize: 12, fontWeight: "500" }}>
               AI 说明与记录（{run.events.length}）
             </Text>
-            <Icon name={notesOpen ? "ChevronUp" : "ChevronDown"} size={13} color={t.muted} />
+            <Icon name={currentNotesOpen ? "ChevronUp" : "ChevronDown"} size={13} color={t.muted} />
           </Pressable>
 
-          {notesOpen ? (
+          {currentNotesOpen ? (
             <GenSectionBox theme={theme}>
               {run.plan?.summary ? (
                 <View style={{ paddingHorizontal: 14, paddingVertical: 10 }}>

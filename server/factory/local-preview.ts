@@ -1,6 +1,6 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
-import { createServer, type Server } from "node:http";
+import { createServer, type RequestListener, type Server } from "node:http";
 import { createServer as createNetServer, type AddressInfo } from "node:net";
 import { extname, join, normalize, resolve } from "node:path";
 import { tmpdir } from "node:os";
@@ -36,10 +36,17 @@ type ManagedLocalProcess = {
   exited: boolean;
 };
 
+export type LocalReportServerInstance = Pick<Server, "once" | "listen" | "unref" | "address" | "close">;
+
+export type LocalReportServerDeps = {
+  createServer?: (handler: RequestListener) => LocalReportServerInstance;
+};
+
 export type LocalPreviewDeps = {
   now?: () => string;
   reportsRoot?: string;
   fetch?: (input: string, init?: { method?: string; signal?: AbortSignal }) => Promise<{ status: number }>;
+  createReportServer?: LocalReportServerDeps["createServer"];
 };
 
 export function sanitizeSlug(raw: string): string {
@@ -139,22 +146,47 @@ function killProcessTree(child: ChildProcess) {
   }
 }
 
+function closeHttpServer(server: LocalReportServerInstance): Promise<void> {
+  return new Promise<void>(resolveClose => {
+    try {
+      server.close(() => resolveClose());
+    } catch {
+      resolveClose();
+    }
+  });
+}
+
 export class LocalReportServer {
   private readonly root: string;
-  private server: Server | null = null;
+  private readonly createServerImpl: (handler: RequestListener) => LocalReportServerInstance;
+  private server: LocalReportServerInstance | null = null;
   private port: number | null = null;
-  private starting: Promise<string> | null = null;
+  private starting: Promise<string | null> | null = null;
+  private closed = false;
+  private closing: Promise<void> | null = null;
 
-  constructor(root = join(tmpdir(), "paseo-plus-factory-reports")) {
+  constructor(
+    root = join(tmpdir(), "paseo-plus-factory-reports"),
+    deps: LocalReportServerDeps = {},
+  ) {
     this.root = resolve(root);
+    this.createServerImpl = deps.createServer ?? (handler => createServer(handler));
   }
 
-  async ensureStarted(): Promise<string> {
+  get isClosed(): boolean {
+    return this.closed;
+  }
+
+  async ensureStarted(): Promise<string | null> {
+    if (this.closed) return null;
     if (this.port !== null) return `http://127.0.0.1:${this.port}`;
     if (this.starting) return this.starting;
-    this.starting = (async () => {
+
+    const startPromise = (async (): Promise<string | null> => {
       await mkdir(this.root, { recursive: true });
-      const server = createServer(async (req, res) => {
+      if (this.closed) return null;
+
+      const server = this.createServerImpl(async (req, res) => {
         const url = new URL(req.url || "/", "http://127.0.0.1");
         if (!url.pathname.startsWith("/reports/")) {
           res.statusCode = 404;
@@ -178,25 +210,65 @@ export class LocalReportServer {
           res.end("report not found");
         }
       });
-      await new Promise<void>((resolveListen, rejectListen) => {
-        server.once("error", rejectListen);
-        server.listen(0, "127.0.0.1", () => resolveListen());
-      });
+
+      if (this.closed) return null;
+
+      try {
+        await new Promise<void>((resolveListen, rejectListen) => {
+          server.once("error", rejectListen);
+          server.listen(0, "127.0.0.1", () => resolveListen());
+        });
+      } catch (error) {
+        if (this.closed) {
+          await closeHttpServer(server);
+          return null;
+        }
+        throw error;
+      }
+
+      if (this.closed) {
+        await closeHttpServer(server);
+        return null;
+      }
+
       server.unref();
-      const address = server.address() as AddressInfo;
+      const address = server.address() as AddressInfo | string | null;
+      const port = typeof address === "object" && address ? address.port : null;
+      if (port === null) {
+        await closeHttpServer(server);
+        throw new Error("本地报告服务未获取到有效监听端口");
+      }
+
+      if (this.closed) {
+        await closeHttpServer(server);
+        return null;
+      }
+
       this.server = server;
-      this.port = address.port;
+      this.port = port;
       return `http://127.0.0.1:${this.port}`;
     })();
-    return this.starting;
+
+    this.starting = startPromise;
+    try {
+      return await startPromise;
+    } finally {
+      if (this.starting === startPromise) {
+        this.starting = null;
+      }
+    }
   }
 
-  async writeTextReport(runId: string, filename: string, content: string): Promise<string> {
+  async writeTextReport(runId: string, filename: string, content: string): Promise<string | null> {
+    if (this.closed) return null;
     const base = await this.ensureStarted();
+    if (!base || this.closed) return null;
     const slug = sanitizeSlug(runId);
     const dir = join(this.root, slug);
     await mkdir(dir, { recursive: true });
+    if (this.closed) return null;
     await writeFile(join(dir, filename), content, "utf8");
+    if (this.closed) return null;
     return `${base}/reports/${slug}/${encodeURIComponent(filename)}`;
   }
 
@@ -206,12 +278,27 @@ export class LocalReportServer {
   }
 
   async close(): Promise<void> {
-    if (!this.server) return;
-    const current = this.server;
-    this.server = null;
-    this.port = null;
-    this.starting = null;
-    await new Promise<void>(resolveClose => current.close(() => resolveClose()));
+    this.closed = true;
+    if (this.closing) return this.closing;
+
+    const closePromise = (async () => {
+      const pendingStart = this.starting;
+      if (pendingStart) {
+        await pendingStart.catch(() => undefined);
+      }
+
+      const current = this.server;
+      this.server = null;
+      this.port = null;
+      this.starting = null;
+
+      if (current) {
+        await closeHttpServer(current);
+      }
+    })();
+
+    this.closing = closePromise;
+    await closePromise;
   }
 }
 
@@ -224,7 +311,9 @@ export class LocalPreviewRuntime {
   constructor(deps: LocalPreviewDeps = {}) {
     this.now = deps.now ?? (() => new Date().toISOString());
     this.fetchImpl = deps.fetch ?? (globalThis.fetch as unknown as (input: string, init?: { method?: string; signal?: AbortSignal }) => Promise<{ status: number }>);
-    this.reports = new LocalReportServer(deps.reportsRoot);
+    this.reports = new LocalReportServer(deps.reportsRoot, {
+      createServer: deps.createReportServer,
+    });
   }
 
   private async waitUntilReady(

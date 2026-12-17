@@ -6,16 +6,123 @@ import { Pressable, Text, View } from "react-native";
 import {
   FACTORY_DOCKER_MODE_LABELS,
   FACTORY_REPO_ROLE_LABELS,
+  FACTORY_STOP_ATS,
+  FACTORY_STOP_AT_LABELS,
   resolveDockerEnvByRole,
   resolveProjectGroup,
   type FactoryProjectGroup,
   type FactoryRun,
+  type FactoryStopAt,
 } from "../../shared/factory";
 import { Button, Notice, SearchField, row } from "../ui/primitives";
 import { createUiTokens, fieldStyle, font, radius, space, stroke } from "../ui/tokens";
 import { useFactoryFeed } from "./store";
 
 export const MAX_MULTI_PROJECT_SELECTION = 8;
+export const DEFAULT_FACTORY_START_STOP_AT: FactoryStopAt = "preview";
+
+export type StartDeliverySelection = {
+  isGit: boolean;
+  autopilot: boolean;
+  stopAt: FactoryStopAt;
+  settingsAutoMergePr: boolean;
+};
+
+export type ResolvedStartDeliveryPayload = {
+  executionKindHint?: "ops-local";
+  autopilot: boolean;
+  autoMergePr: boolean;
+  stopAt?: FactoryStopAt;
+};
+
+export type StartDeliveryNotice = {
+  tone: "muted" | "info" | "warning";
+  message: string;
+};
+
+export function resolveStartDeliveryPayload({
+  isGit,
+  autopilot,
+  stopAt,
+  settingsAutoMergePr,
+}: StartDeliverySelection): ResolvedStartDeliveryPayload {
+  if (!isGit) {
+    return {
+      executionKindHint: "ops-local",
+      autopilot: false,
+      autoMergePr: false,
+    };
+  }
+  if (!autopilot) {
+    return {
+      executionKindHint: undefined,
+      autopilot: false,
+      autoMergePr: false,
+    };
+  }
+  const safeStopAt: FactoryStopAt = FACTORY_STOP_ATS.includes(stopAt)
+    ? stopAt
+    : DEFAULT_FACTORY_START_STOP_AT;
+  return {
+    executionKindHint: undefined,
+    autopilot: true,
+    stopAt: safeStopAt,
+    autoMergePr: safeStopAt === "merge" && Boolean(settingsAutoMergePr),
+  };
+}
+
+export function describeStartDeliveryPolicy({
+  isNonGitOnly,
+  autopilot,
+  stopAt,
+  settingsAutoMergePr,
+}: {
+  isNonGitOnly: boolean;
+  autopilot: boolean;
+  stopAt: FactoryStopAt;
+  settingsAutoMergePr: boolean;
+}): StartDeliveryNotice {
+  if (isNonGitOnly) {
+    return {
+      tone: "muted",
+      message:
+        "当前仅选中非 Git 本地目录：将按运维/调研模式执行，不建分支、不推送也不创建 PR；流程不包含发布与部署。",
+    };
+  }
+  if (!autopilot) {
+    return {
+      tone: "muted",
+      message:
+        "手动模式：按既有流程完成调查、编码、宿主检查与独立复核后停在验收待确认，由你手动交付；不包含发布与部署。",
+    };
+  }
+  if (stopAt === "pr") {
+    return {
+      tone: "info",
+      message:
+        "已明确授权（PR 档）：按既有流程完成调查、编码、宿主检查与独立复核后，自动推送分支并创建 PR 后停住，不自动合并；不包含发布与部署。",
+    };
+  }
+  if (stopAt === "merge") {
+    if (!settingsAutoMergePr) {
+      return {
+        tone: "warning",
+        message:
+          "当前主机设置已关闭「自动合并 PR」：本次虽选择合并档，仍会按既有流程验证并创建 PR 后停住（autoMergePr=false），不会自动合并；不包含发布与部署。",
+      };
+    }
+    return {
+      tone: "warning",
+      message:
+        "已明确授权（合并档）：按既有流程完成调查、编码、宿主检查、独立复核、创建 PR 与 CI 门禁后，自动合并并清理现场；不包含发布与部署。",
+    };
+  }
+  return {
+    tone: "muted",
+    message:
+      "默认预览止步：按既有流程完成调查、编码、宿主检查、独立复核与预览更新后停住等待验收，不推送也不创建 PR；不包含发布与部署。",
+  };
+}
 
 export function projectMatchesPickerQuery(
   project: Pick<PluginProjectSnapshot, "displayName" | "rootPath">,
@@ -430,6 +537,7 @@ function StartModalForm({
   const [selectedPreviewEnvId, setSelectedPreviewEnvId] = useState<string | null>(null);
   const [selectedStagingEnvId, setSelectedStagingEnvId] = useState<string | null>(null);
   const [autopilot, setAutopilot] = useState(true);
+  const [stopAt, setStopAt] = useState<FactoryStopAt>(DEFAULT_FACTORY_START_STOP_AT);
   const [title, setTitle] = useState("");
   const [requirement, setRequirement] = useState("");
   const [baseBranch, setBaseBranch] = useState("");
@@ -499,11 +607,19 @@ function StartModalForm({
 
   const primaryRef = resolvedRefs[0] ?? null;
   const anySelectedIsGit = resolvedProjectIds.some((id) => gitProjectIdSet.has(id));
+  const isNonGitOnly = resolvedProjectIds.length > 0 && !anySelectedIsGit;
   const atSelectionLimit = resolvedProjectIds.length >= MAX_MULTI_PROJECT_SELECTION;
   const activeGroupMissingMembers = Boolean(activeGroup && missingProjectIds.length > 0);
 
   const submitting = feed.starting;
   const disabled = readOnly || submitting;
+  const gitControlsDisabled = disabled || isNonGitOnly;
+  const deliveryPolicy = describeStartDeliveryPolicy({
+    isNonGitOnly,
+    autopilot,
+    stopAt,
+    settingsAutoMergePr: feed.settings.autoMergePr,
+  });
   const hasRequirement = requirement.trim().length > 0;
   const previewEnvs = feed.settings.dockerEnvironments.filter((env) => env.role === "preview");
   const stagingEnvs = feed.settings.dockerEnvironments.filter((env) => env.role === "staging");
@@ -555,14 +671,22 @@ function StartModalForm({
           ? { projectId: primaryProjectId, projectIds: [...projectIds] }
           : { projectId: primaryProjectId };
 
+      const delivery = resolveStartDeliveryPayload({
+        isGit,
+        autopilot,
+        stopAt,
+        settingsAutoMergePr: feed.settings.autoMergePr,
+      });
+
       const run = await feed.startRun({
         ...targetPayload,
         title: title.trim() || undefined,
         requirement: requirement.trim(),
         baseBranch: isGit ? baseBranch.trim() || undefined : undefined,
-        executionKindHint: isGit ? undefined : "ops-local",
-        autopilot: isGit ? autopilot : false,
-        autoMergePr: isGit && autopilot ? feed.settings.autoMergePr : false,
+        executionKindHint: delivery.executionKindHint,
+        autopilot: delivery.autopilot,
+        autoMergePr: delivery.autoMergePr,
+        ...(delivery.stopAt ? { stopAt: delivery.stopAt } : {}),
         ...(previewEnvs.length > 0 ? { previewEnvId: effectivePreviewEnvId } : {}),
         ...(stagingEnvs.length > 0 ? { stagingEnvId: effectiveStagingEnvId } : {}),
       });
@@ -818,17 +942,22 @@ function StartModalForm({
           </Text>
           <View style={row}>
             {[
-              { value: true, label: "全自动交付（编码 → PR → 自动合并 → 清理）" },
-              { value: false, label: "仅跑到验收待确认" },
+              { value: true, label: "自动流水线（按停止边界推进）" },
+              { value: false, label: "手动模式（仅跑到验收待确认）" },
             ].map((option) => {
               const selected = autopilot === option.value;
               return (
                 <Pressable
                   key={option.value ? "autopilot" : "manual"}
                   accessibilityRole="button"
-                  accessibilityState={{ selected, disabled }}
-                  disabled={disabled}
-                  onPress={() => setAutopilot(option.value)}
+                  accessibilityState={{ selected, disabled: gitControlsDisabled }}
+                  disabled={gitControlsDisabled}
+                  onPress={() => {
+                    setAutopilot(option.value);
+                    if (!option.value) {
+                      setStopAt(DEFAULT_FACTORY_START_STOP_AT);
+                    }
+                  }}
                   style={({ pressed }) => ({
                     paddingHorizontal: 11,
                     paddingVertical: 6,
@@ -836,7 +965,7 @@ function StartModalForm({
                     borderWidth: stroke.thin,
                     borderColor: selected ? t.foreground : t.border,
                     backgroundColor: selected ? t.foreground : t.surface1,
-                    opacity: disabled ? 0.45 : pressed ? 0.8 : 1,
+                    opacity: gitControlsDisabled ? 0.45 : pressed ? 0.8 : 1,
                   })}
                 >
                   <Text
@@ -852,6 +981,60 @@ function StartModalForm({
               );
             })}
           </View>
+
+          {autopilot ? (
+            <View style={{ gap: space.xs, paddingTop: space.xs }}>
+              <Text style={{ color: t.muted, fontSize: font.small, fontWeight: "500" }}>
+                停止边界与授权范围（默认预览止步，不绕过既有验证与复核，不含发布部署）
+              </Text>
+              <View style={row}>
+                {FACTORY_STOP_ATS.map((candidate) => {
+                  const selected = stopAt === candidate;
+                  const label =
+                    candidate === DEFAULT_FACTORY_START_STOP_AT
+                      ? `${FACTORY_STOP_AT_LABELS[candidate]}（默认）`
+                      : FACTORY_STOP_AT_LABELS[candidate];
+                  const accessibilityLabel =
+                    candidate === "preview"
+                      ? "停止边界：预览后停住（默认）"
+                      : candidate === "pr"
+                        ? "停止边界：创建 PR 后停住（明确授权推送并建 PR）"
+                        : "停止边界：自动合并并清理（明确授权自动合并）";
+                  return (
+                    <Pressable
+                      key={candidate}
+                      accessibilityRole="button"
+                      accessibilityLabel={accessibilityLabel}
+                      accessibilityState={{ selected, disabled: gitControlsDisabled }}
+                      disabled={gitControlsDisabled}
+                      onPress={() => setStopAt(candidate)}
+                      style={({ pressed }) => ({
+                        paddingHorizontal: 11,
+                        paddingVertical: 6,
+                        borderRadius: radius.small,
+                        borderWidth: stroke.thin,
+                        borderColor: selected ? t.foreground : t.border,
+                        backgroundColor: selected ? t.foreground : t.surface1,
+                        opacity: gitControlsDisabled ? 0.45 : pressed ? 0.8 : 1,
+                      })}
+                    >
+                      <Text
+                        style={{
+                          color: selected ? t.surface0 : t.foreground,
+                          fontSize: font.small,
+                          fontWeight: selected ? "600" : "400",
+                        }}
+                      >
+                        {label}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+            </View>
+          ) : null}
+
+          <Notice theme={theme} tone={deliveryPolicy.tone} message={deliveryPolicy.message} />
         </View>
 
         {previewEnvs.length > 0 ? (

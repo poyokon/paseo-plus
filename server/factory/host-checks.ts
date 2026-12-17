@@ -27,6 +27,7 @@ import {
   LocalPreviewRuntime,
   parseStructuredTestOutput,
   type LocalReportServer,
+  type LocalReportServerDeps,
 } from "./local-preview";
 import {
   loadFactoryProjectConfig,
@@ -264,6 +265,8 @@ export type ParsedCheckCounts = {
   summary: string;
 };
 
+export type HostCheckReportWriter = Pick<LocalReportServer, "writeTextReport">;
+
 export type HostCheckOptions = {
   runId: string;
   cwd: string;
@@ -273,7 +276,7 @@ export type HostCheckOptions = {
   signal?: AbortSignal;
   previewUrl?: string | null;
   declaredCommands?: readonly string[];
-  reports?: LocalReportServer;
+  reports?: HostCheckReportWriter;
   repoId?: string | null;
   repoName?: string | null;
   now?: () => string;
@@ -318,6 +321,7 @@ export type HostChecksManagerDeps = {
   execFile?: RemoteExecFn;
   lookup?: DnsLookupFn;
   defaultTimeoutMs?: number;
+  createReportServer?: LocalReportServerDeps["createServer"];
 };
 
 export function resolveRemotePreviewFetch(
@@ -1043,23 +1047,33 @@ export async function runHostCheck(options: HostCheckOptions): Promise<FactoryCh
 
   const combinedOutputs: string[] = [];
   let finalExitCode = 0;
+  let aborted = Boolean(options.signal?.aborted);
 
-  for (const segment of validation.segments) {
-    const elapsed = Date.now() - startedAt;
-    const remainingMs = Math.max(200, totalTimeoutMs - elapsed);
-    const result = await runSingleSegment(segment, {
-      cwd: options.cwd,
-      timeoutMs: remainingMs,
-      signal: options.signal,
-      extraEnv,
-    });
-    if (result.output) combinedOutputs.push(result.output);
-    finalExitCode = result.exitCode;
-    if (finalExitCode !== 0 || result.timedOut || result.aborted) {
-      break;
+  if (aborted) {
+    combinedOutputs.push("命令已取消\n");
+    finalExitCode = 130;
+  } else {
+    for (const segment of validation.segments) {
+      const elapsed = Date.now() - startedAt;
+      const remainingMs = Math.max(200, totalTimeoutMs - elapsed);
+      const result = await runSingleSegment(segment, {
+        cwd: options.cwd,
+        timeoutMs: remainingMs,
+        signal: options.signal,
+        extraEnv,
+      });
+      if (result.output) combinedOutputs.push(result.output);
+      finalExitCode = result.exitCode;
+      if (result.aborted) {
+        aborted = true;
+      }
+      if (finalExitCode !== 0 || result.timedOut || result.aborted) {
+        break;
+      }
     }
   }
 
+  const isAborted = aborted || Boolean(options.signal?.aborted);
   const durationMs = Math.max(0, Date.now() - startedAt);
   const finishedIso = now();
   const combinedText = combinedOutputs.join("\n");
@@ -1067,7 +1081,7 @@ export async function runHostCheck(options: HostCheckOptions): Promise<FactoryCh
   const kind = options.kind ?? validation.kind;
 
   let logUrl: string | null = null;
-  if (options.reports) {
+  if (options.reports && !isAborted) {
     const header = `$ ${validation.normalized}\nexitCode=${finalExitCode} durationMs=${durationMs}\n\n`;
     logUrl = await options.reports.writeTextReport(
       options.runId,
@@ -1484,6 +1498,7 @@ export class HostChecksManager {
       now: this.now,
       reportsRoot: deps.reportsRoot,
       fetch: deps.fetch ?? undefined,
+      createReportServer: deps.createReportServer,
     });
     this.remoteDocker = new RemoteDockerRuntime({
       execFile: this.execImpl,

@@ -46,6 +46,8 @@ const {
   FACTORY_SLOT_LABELS,
   FACTORY_STATUSES,
   FACTORY_STATUS_LABELS,
+  FACTORY_STOP_ATS,
+  FACTORY_STOP_AT_LABELS,
   FACTORY_TIMELINE_KIND,
   FACTORY_TIMELINE_VERSION,
   FACTORY_WORKSPACE_LABEL_MAX_LENGTH,
@@ -77,6 +79,7 @@ const {
   FactorySettingsSchema,
   FactorySnapshotSchema,
   FactoryStartRepoSpecSchema,
+  FactoryStopAtSchema,
   FactoryTestReportSchema,
   FactoryTimelineDataSchema,
   factoryAcceptRunRpc,
@@ -1086,4 +1089,140 @@ test("multi-repo schemas, project groups, alias normalization, run repo helpers,
   });
   assert.equal(multiStagingInput.repoId, "frontend");
   assert.equal(multiStagingInput.stagingEnvId, "zy-staging");
+});
+
+test("supervisor conversation closed-loop fields (originAgentId, originWorkspaceId, stopAt, requirementRevision) preserve backward compatibility", () => {
+  assert.deepEqual(FACTORY_STOP_ATS, ["preview", "pr", "merge"]);
+  for (const stopAt of FACTORY_STOP_ATS) {
+    assert.equal(FactoryStopAtSchema.parse(stopAt), stopAt);
+    assert.ok(FACTORY_STOP_AT_LABELS[stopAt].length > 0);
+  }
+  assert.throws(() => FactoryStopAtSchema.parse("deploy"));
+
+  // Historical persisted FactoryRun lacking the new fields must still parse with defaults
+  const legacyRun = FactoryRunSchema.parse({
+    id: "run-legacy",
+    projectId: "proj-1",
+    projectName: "LegacyRepo",
+    workspaceId: "ws-1",
+    workspaceName: "LegacyRepo",
+    cwd: "/tmp/legacy",
+    title: "历史任务",
+    requirement: "兼容旧数据",
+    phase: "build",
+    status: "running",
+    createdAt: "2026-12-17T08:00:00.000Z",
+    updatedAt: "2026-12-17T08:00:00.000Z",
+  });
+  assert.equal(legacyRun.originAgentId, null);
+  assert.equal(legacyRun.originWorkspaceId, null);
+  assert.equal(legacyRun.stopAt, null);
+  assert.equal(legacyRun.requirementRevision, 1);
+  assert.equal(legacyRun.conversationLaunchKey, null);
+
+  const launchKey = "0123456789abcdef".repeat(4);
+  const supervisorRun = FactoryRunSchema.parse({
+    ...legacyRun,
+    id: "run-supervisor",
+    originAgentId: "agent-supervisor-1",
+    originWorkspaceId: "ws-supervisor-1",
+    stopAt: "pr",
+    requirementRevision: 3,
+    conversationLaunchKey: launchKey,
+  });
+  assert.equal(supervisorRun.originAgentId, "agent-supervisor-1");
+  assert.equal(supervisorRun.originWorkspaceId, "ws-supervisor-1");
+  assert.equal(supervisorRun.stopAt, "pr");
+  assert.equal(supervisorRun.requirementRevision, 3);
+  assert.equal(supervisorRun.conversationLaunchKey, launchKey);
+  assert.equal(
+    FactoryRunSchema.parse({ ...supervisorRun, conversationLaunchKey: null }).conversationLaunchKey,
+    null,
+  );
+
+  for (const invalidKey of [
+    "",
+    "a".repeat(63),
+    "a".repeat(65),
+    "A".repeat(64),
+    "g".repeat(64),
+    ` ${launchKey}`,
+  ]) {
+    assert.throws(() =>
+      FactoryRunSchema.parse({
+        ...legacyRun,
+        conversationLaunchKey: invalidKey,
+      }),
+    );
+  }
+
+  assert.throws(() =>
+    FactoryRunSchema.parse({
+      ...legacyRun,
+      stopAt: "staging",
+    }),
+  );
+  assert.throws(() =>
+    FactoryRunSchema.parse({
+      ...legacyRun,
+      requirementRevision: 0,
+    }),
+  );
+  assert.throws(() =>
+    FactoryRunSchema.parse({
+      ...legacyRun,
+      requirementRevision: -2,
+    }),
+  );
+
+  const startWithOrigin = factoryStartRunRpc.input.parse({
+    projectId: "proj-1",
+    requirement: "按方案A启动后台工厂",
+    originAgentId: "  agent-sup-1  ",
+    originWorkspaceId: "  ws-sup-1  ",
+    stopAt: "preview",
+  });
+  assert.equal(startWithOrigin.originAgentId, "agent-sup-1");
+  assert.equal(startWithOrigin.originWorkspaceId, "ws-sup-1");
+  assert.equal(startWithOrigin.stopAt, "preview");
+
+  const startStopAtMerge = factoryStartRunRpc.input.parse({
+    projectId: "proj-1",
+    requirement: "自动合并并清理",
+    stopAt: "merge",
+  });
+  assert.equal(startStopAtMerge.stopAt, "merge");
+  assert.equal(startStopAtMerge.originAgentId, undefined);
+  assert.equal(startStopAtMerge.originWorkspaceId, undefined);
+
+  assert.throws(() =>
+    factoryStartRunRpc.input.parse({
+      projectId: "proj-1",
+      requirement: "非法 stopAt",
+      stopAt: "invalid",
+    }),
+  );
+  assert.throws(() =>
+    factoryStartRunRpc.input.parse({
+      projectId: "proj-1",
+      requirement: "空白 originAgentId",
+      originAgentId: "   ",
+    }),
+  );
+  assert.throws(() =>
+    factoryStartRunRpc.input.parse({
+      projectId: "proj-1",
+      requirement: "空白 originWorkspaceId",
+      originWorkspaceId: "",
+    }),
+  );
+
+  // conversationLaunchKey must never be exposed on client startRun input
+  assert.equal("conversationLaunchKey" in factoryStartRunRpc.input.shape, false);
+  const startStripped = factoryStartRunRpc.input.parse({
+    projectId: "proj-1",
+    requirement: "不暴露启动防重键",
+    conversationLaunchKey: launchKey,
+  } as Record<string, unknown>);
+  assert.equal("conversationLaunchKey" in startStripped, false);
 });

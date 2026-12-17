@@ -763,10 +763,14 @@ function buildPreviewState(run: Pick<FactoryRun, "preview">): AcceptancePreviewS
   };
 }
 
+function isCheckFailed(check: FactoryCheckRun): boolean {
+  return check.exitCode !== 0 || (typeof check.failed === "number" && check.failed > 0);
+}
+
 export function buildAcceptanceSummary(run: FactoryRun): AcceptanceSummary {
   const latestChecks = latestCheckRunsByCommand(run.checkRuns);
-  const verifiedChecks = latestChecks.filter((check) => check.exitCode === 0);
-  const failedChecks = latestChecks.filter((check) => check.exitCode !== 0);
+  const verifiedChecks = latestChecks.filter((check) => !isCheckFailed(check));
+  const failedChecks = latestChecks.filter(isCheckFailed);
   const previewState = buildPreviewState(run);
   const blockers = dedupeStrings(run.review?.blockers ?? []);
   const advisories = dedupeStrings(run.review?.advisories ?? []);
@@ -1490,8 +1494,15 @@ export function buildArtifactStats(run: FactoryRun, nowMs = Date.now()): Artifac
     dotTone = "warning";
     roleLabel = questionCount > 0 ? `待回复 · ${questionCount} 问` : "待启动";
   } else if (run.phase === "review" && run.status === "ready") {
-    dotTone = blockerCount > 0 ? "danger" : checksPassed > 0 ? "success" : "warning";
-    roleLabel = blockerCount > 0 ? `${blockerCount} 阻塞` : checksPassed > 0 ? "可验收" : "未检查";
+    dotTone = blockerCount > 0 || checksFailed > 0 ? "danger" : checksPassed > 0 ? "success" : "warning";
+    roleLabel =
+      blockerCount > 0
+        ? `${blockerCount} 阻塞`
+        : checksFailed > 0
+          ? "检查未通过"
+          : checksPassed > 0
+            ? "可验收"
+            : "未检查";
   } else if (run.status === "running") {
     dotTone = "info";
     if (run.activeSlot === "planner") {

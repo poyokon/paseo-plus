@@ -967,10 +967,261 @@ test("Start modal allows both Git and non-Git directory projects with on-demand 
     baseBranch: "main",
     executionKindHint: undefined,
     autopilot: true,
-    autoMergePr: true,
+    autoMergePr: false,
+    stopAt: "preview",
   });
   assert.equal(startedRuns.length, 2);
   assert.equal(modalOpen, false);
+});
+
+test("Start modal defaults to preview stopAt, gates PR/merge authorization with settings, and resets on manual mode fallback", async () => {
+  const h = createWorkbenchHarness({ settings: { autoMergePr: true } });
+  const {
+    FactoryStartModal,
+    DEFAULT_FACTORY_START_STOP_AT,
+    resolveStartDeliveryPayload,
+    describeStartDeliveryPolicy,
+  } = h.startModalMod as {
+    FactoryStartModal: (props: Record<string, unknown>) => unknown;
+    DEFAULT_FACTORY_START_STOP_AT: "preview" | "pr" | "merge";
+    resolveStartDeliveryPayload: (input: {
+      isGit: boolean;
+      autopilot: boolean;
+      stopAt: "preview" | "pr" | "merge";
+      settingsAutoMergePr: boolean;
+    }) => {
+      executionKindHint?: "ops-local";
+      autopilot: boolean;
+      autoMergePr: boolean;
+      stopAt?: "preview" | "pr" | "merge";
+    };
+    describeStartDeliveryPolicy: (input: {
+      isNonGitOnly: boolean;
+      autopilot: boolean;
+      stopAt: "preview" | "pr" | "merge";
+      settingsAutoMergePr: boolean;
+    }) => { tone: "muted" | "info" | "warning"; message: string };
+  };
+
+  assert.equal(DEFAULT_FACTORY_START_STOP_AT, "preview");
+
+  // Pure helper matrix: non-Git, manual, preview, pr, merge (allowed/disallowed), invalid fallback
+  const nonGitPayload = resolveStartDeliveryPayload({
+    isGit: false,
+    autopilot: true,
+    stopAt: "merge",
+    settingsAutoMergePr: true,
+  });
+  assert.deepEqual(nonGitPayload, {
+    executionKindHint: "ops-local",
+    autopilot: false,
+    autoMergePr: false,
+  });
+  assert.equal("stopAt" in nonGitPayload, false);
+
+  const manualPayload = resolveStartDeliveryPayload({
+    isGit: true,
+    autopilot: false,
+    stopAt: "merge",
+    settingsAutoMergePr: true,
+  });
+  assert.deepEqual(manualPayload, {
+    executionKindHint: undefined,
+    autopilot: false,
+    autoMergePr: false,
+  });
+  assert.equal("stopAt" in manualPayload, false);
+
+  assert.deepEqual(
+    resolveStartDeliveryPayload({ isGit: true, autopilot: true, stopAt: "preview", settingsAutoMergePr: true }),
+    { executionKindHint: undefined, autopilot: true, stopAt: "preview", autoMergePr: false },
+  );
+  assert.deepEqual(
+    resolveStartDeliveryPayload({ isGit: true, autopilot: true, stopAt: "pr", settingsAutoMergePr: true }),
+    { executionKindHint: undefined, autopilot: true, stopAt: "pr", autoMergePr: false },
+  );
+  assert.deepEqual(
+    resolveStartDeliveryPayload({ isGit: true, autopilot: true, stopAt: "merge", settingsAutoMergePr: true }),
+    { executionKindHint: undefined, autopilot: true, stopAt: "merge", autoMergePr: true },
+  );
+  assert.deepEqual(
+    resolveStartDeliveryPayload({ isGit: true, autopilot: true, stopAt: "merge", settingsAutoMergePr: false }),
+    { executionKindHint: undefined, autopilot: true, stopAt: "merge", autoMergePr: false },
+  );
+  assert.deepEqual(
+    resolveStartDeliveryPayload({
+      isGit: true,
+      autopilot: true,
+      stopAt: "invalid" as "preview",
+      settingsAutoMergePr: true,
+    }),
+    { executionKindHint: undefined, autopilot: true, stopAt: "preview", autoMergePr: false },
+  );
+
+  for (const notice of [
+    describeStartDeliveryPolicy({ isNonGitOnly: true, autopilot: true, stopAt: "preview", settingsAutoMergePr: true }),
+    describeStartDeliveryPolicy({ isNonGitOnly: false, autopilot: false, stopAt: "preview", settingsAutoMergePr: true }),
+    describeStartDeliveryPolicy({ isNonGitOnly: false, autopilot: true, stopAt: "preview", settingsAutoMergePr: true }),
+    describeStartDeliveryPolicy({ isNonGitOnly: false, autopilot: true, stopAt: "pr", settingsAutoMergePr: true }),
+    describeStartDeliveryPolicy({ isNonGitOnly: false, autopilot: true, stopAt: "merge", settingsAutoMergePr: true }),
+    describeStartDeliveryPolicy({ isNonGitOnly: false, autopilot: true, stopAt: "merge", settingsAutoMergePr: false }),
+  ]) {
+    assert.ok(notice.message.includes("不包含发布与部署"), `Expected release exclusion notice, got: ${notice.message}`);
+  }
+
+  let modalOpen = true;
+  const renderModal = () =>
+    h.renderer.render({
+      type: FactoryStartModal,
+      key: null,
+      props: {
+        theme: baseTheme,
+        hostId: "host-1",
+        open: modalOpen,
+        onOpenChange: (next: boolean) => {
+          modalOpen = next;
+        },
+        onStarted: () => {},
+      },
+    });
+
+  // 1. Default Git submission stops at preview with autoMergePr=false and no bypass flags
+  let tree = renderModal();
+  (findPressableByText(tree, "paseo-plus").props.onPress as () => void)();
+  tree = renderModal();
+  (findInputByLabel(tree, "任务需求").props.onChangeText as (v: string) => void)("验证停止边界矩阵");
+  tree = renderModal();
+  const previewText = collectText(tree);
+  assert.ok(previewText.includes("预览后停住（默认）"));
+  assert.ok(previewText.includes("默认预览止步"));
+  assert.ok(previewText.includes("不包含发布与部署"));
+
+  await (findPressableByText(tree, "开始调查").props.onPress as () => Promise<void>)();
+  assert.equal(h.calls.startRun.length, 1);
+  const previewCall = h.calls.startRun[0] as Record<string, unknown>;
+  sharedFactory.factoryStartRunRpc.input.parse(previewCall);
+  assert.equal(previewCall.autopilot, true);
+  assert.equal(previewCall.stopAt, "preview");
+  assert.equal(previewCall.autoMergePr, false);
+  assert.equal("skipPlanConfirm" in previewCall, false);
+  assert.equal("approvedPlan" in previewCall, false);
+
+  // 2. Reopen -> PR tier explicitly authorizes push/PR only (autoMergePr stays false)
+  modalOpen = true;
+  tree = renderModal();
+  (findPressableByText(tree, "创建 PR 后停住").props.onPress as () => void)();
+  tree = renderModal();
+  const prText = collectText(tree);
+  assert.ok(prText.includes("已明确授权（PR 档）"));
+  assert.ok(prText.includes("不包含发布与部署"));
+  await (findPressableByText(tree, "开始调查").props.onPress as () => Promise<void>)();
+  assert.equal(h.calls.startRun.length, 2);
+  const prCall = h.calls.startRun[1] as Record<string, unknown>;
+  sharedFactory.factoryStartRunRpc.input.parse(prCall);
+  assert.equal(prCall.autopilot, true);
+  assert.equal(prCall.stopAt, "pr");
+  assert.equal(prCall.autoMergePr, false);
+
+  // 3. Reopen -> Merge tier with settings.autoMergePr=true sets stopAt="merge", autoMergePr=true
+  modalOpen = true;
+  tree = renderModal();
+  (findPressableByText(tree, "自动合并并清理").props.onPress as () => void)();
+  tree = renderModal();
+  const mergeAllowedText = collectText(tree);
+  assert.ok(mergeAllowedText.includes("已明确授权（合并档）"));
+  assert.ok(mergeAllowedText.includes("不包含发布与部署"));
+  await (findPressableByText(tree, "开始调查").props.onPress as () => Promise<void>)();
+  assert.equal(h.calls.startRun.length, 3);
+  const mergeAllowedCall = h.calls.startRun[2] as Record<string, unknown>;
+  sharedFactory.factoryStartRunRpc.input.parse(mergeAllowedCall);
+  assert.equal(mergeAllowedCall.autopilot, true);
+  assert.equal(mergeAllowedCall.stopAt, "merge");
+  assert.equal(mergeAllowedCall.autoMergePr, true);
+
+  // 4. Reopen -> Manual mode hides stopAt, omits stopAt in payload, and resets stopAt to preview on return
+  modalOpen = true;
+  tree = renderModal();
+  (findPressableByText(tree, "手动模式").props.onPress as () => void)();
+  tree = renderModal();
+  const manualText = collectText(tree);
+  assert.ok(!manualText.includes("创建 PR 后停住"));
+  assert.ok(!manualText.includes("自动合并并清理"));
+  assert.ok(manualText.includes("手动模式："));
+  assert.ok(manualText.includes("不包含发布与部署"));
+  await (findPressableByText(tree, "开始调查").props.onPress as () => Promise<void>)();
+  assert.equal(h.calls.startRun.length, 4);
+  const manualCall = h.calls.startRun[3] as Record<string, unknown>;
+  sharedFactory.factoryStartRunRpc.input.parse(manualCall);
+  assert.equal(manualCall.autopilot, false);
+  assert.equal(manualCall.autoMergePr, false);
+  assert.equal("stopAt" in manualCall, false);
+
+  // Return to autopilot must safely reset stopAt back to "preview" instead of keeping previous "merge"
+  modalOpen = true;
+  tree = renderModal();
+  (findPressableByText(tree, "自动流水线").props.onPress as () => void)();
+  tree = renderModal();
+  assert.ok(collectText(tree).includes("默认预览止步"));
+  await (findPressableByText(tree, "开始调查").props.onPress as () => Promise<void>)();
+  assert.equal(h.calls.startRun.length, 5);
+  const resetPreviewCall = h.calls.startRun[4] as Record<string, unknown>;
+  sharedFactory.factoryStartRunRpc.input.parse(resetPreviewCall);
+  assert.equal(resetPreviewCall.autopilot, true);
+  assert.equal(resetPreviewCall.stopAt, "preview");
+  assert.equal(resetPreviewCall.autoMergePr, false);
+
+  // 5. Non-Git only selection disables Git delivery controls and omits stopAt
+  modalOpen = true;
+  tree = renderModal();
+  (findPressableByText(tree, "paseo-plus").props.onPress as () => void)();
+  tree = renderModal();
+  (findPressableByText(tree, "notes-folder").props.onPress as () => void)();
+  tree = renderModal();
+  assert.ok(collectText(tree).includes("当前仅选中非 Git 本地目录"));
+  assert.equal(findPressableByText(tree, "自动流水线").props.disabled, true);
+  await (findPressableByText(tree, "开始调查").props.onPress as () => Promise<void>)();
+  assert.equal(h.calls.startRun.length, 6);
+  const nonGitCall = h.calls.startRun[5] as Record<string, unknown>;
+  sharedFactory.factoryStartRunRpc.input.parse(nonGitCall);
+  assert.equal(nonGitCall.executionKindHint, "ops-local");
+  assert.equal(nonGitCall.autopilot, false);
+  assert.equal(nonGitCall.autoMergePr, false);
+  assert.equal("stopAt" in nonGitCall, false);
+
+  // 6. Merge tier when host settings disallow autoMergePr must show warning and force autoMergePr=false
+  const hDisabled = createWorkbenchHarness({ settings: { autoMergePr: false } });
+  const { FactoryStartModal: StartModalDisabled } = hDisabled.startModalMod as {
+    FactoryStartModal: (props: Record<string, unknown>) => unknown;
+  };
+  const renderDisabledModal = () =>
+    hDisabled.renderer.render({
+      type: StartModalDisabled,
+      key: null,
+      props: {
+        theme: baseTheme,
+        hostId: "host-1",
+        open: true,
+        onOpenChange: () => {},
+        onStarted: () => {},
+      },
+    });
+  let disabledTree = renderDisabledModal();
+  (findPressableByText(disabledTree, "paseo-plus").props.onPress as () => void)();
+  disabledTree = renderDisabledModal();
+  (findInputByLabel(disabledTree, "任务需求").props.onChangeText as (v: string) => void)("主机关闭自动合并验证");
+  (findPressableByText(disabledTree, "自动合并并清理").props.onPress as () => void)();
+  disabledTree = renderDisabledModal();
+  const disabledText = collectText(disabledTree);
+  assert.ok(disabledText.includes("当前主机设置已关闭「自动合并 PR」"));
+  assert.ok(disabledText.includes("autoMergePr=false"));
+  assert.ok(disabledText.includes("不包含发布与部署"));
+  await (findPressableByText(disabledTree, "开始调查").props.onPress as () => Promise<void>)();
+  assert.equal(hDisabled.calls.startRun.length, 1);
+  const mergeDeniedCall = hDisabled.calls.startRun[0] as Record<string, unknown>;
+  sharedFactory.factoryStartRunRpc.input.parse(mergeDeniedCall);
+  assert.equal(mergeDeniedCall.autopilot, true);
+  assert.equal(mergeDeniedCall.stopAt, "merge");
+  assert.equal(mergeDeniedCall.autoMergePr, false);
 });
 
 test("Artifact Bench question strip enforces zero fake pre-selection, immediate start, collapsed AI notes, destructive undo, and chat link", async () => {
@@ -1552,13 +1803,29 @@ test("Inbox surfaces 进入对话处理 action and /factory slash command starts
   const openedSidecars: { layout: unknown; runId?: string }[] = [];
   const noop = () => () => {};
   const stubExports: Record<string, unknown> = {};
+  const lifecycle: string[] = [];
+  const card = () => null;
+  const parser = () => null;
+  const model = { conversationRuns: () => [], conversationSummary: () => "" };
+  const register = (name: string, expected: unknown) =>
+    (_client: unknown, component: unknown, dependency: unknown) => {
+      assert.equal(component, card);
+      assert.deepEqual(dependency, expected);
+      lifecycle.push(name);
+      return () => lifecycle.push("remove " + name);
+    };
   const entryModules: Record<string, unknown> = {
+    "./client/factory/conversation-card": { ConversationCard: card },
+    "./client/factory/conversation-model": model,
+    "./client/factory/conversation-timeline": { registerConversationTimeline: register("timeline", parser) },
+    "./client/factory/conversation-pill": { registerConversationPill: register("pill", model) },
+    "./shared/factory-card": { parseFactoryCard: parser },
     "./client/auto-review-settings": { AutoReviewSettingsScreen: () => null },
     "./client/factory/panel": { FactoryPanel: () => null },
     "./client/factory/screen": { FactoryScreen: () => null, FactorySidebarItem: () => null },
     "./client/factory/settings": { FactorySettingsScreen: () => null },
     "./client/factory/store": {
-      connectFactoryStore: () => () => {},
+      connectFactoryStore: () => () => lifecycle.push("stop store"),
       openFactoryPanel: (layout: unknown, runId?: string) => {
         openedSidecars.push({ layout, runId });
       },
@@ -1656,7 +1923,28 @@ test("Inbox surfaces 进入对话处理 action and /factory slash command starts
     requirement: "排查本地端口冲突",
   });
   assert.deepEqual(openedSidecars[1], { layout: fakeLayout, runId: "run-from-slash" });
+  for (const workspaceId of ["ws-slash-1", "other"]) {
+    await factoryCmd.onSubmit({
+      workspace: { id: "ws-slash-1" },
+      agent: { id: "lead-1", workspaceId },
+      workspaceLayout: fakeLayout,
+      args: "检查布局",
+      rpc: async (_contract: unknown, input: unknown) => {
+        assert.deepEqual(input, {
+          workspaceId: "ws-slash-1",
+          requirement: "检查布局",
+          ...(workspaceId === "ws-slash-1"
+            ? { originAgentId: "lead-1", originWorkspaceId: workspaceId, stopAt: "preview" }
+            : {}),
+        });
+        return { run: makeRun("run-context") };
+      },
+    });
+  }
+  assert.equal(openedSidecars.length, 4);
+  assert.deepEqual(lifecycle, ["timeline", "pill"]);
   dispose();
+  assert.deepEqual(lifecycle, ["timeline", "pill", "remove pill", "remove timeline", "stop store"]);
 });
 
 test("Workspace panel and badge reflect workspace-bound factory run cleanly", () => {

@@ -1668,3 +1668,93 @@ test("multi-repo model helpers format project labels, search across repos/groups
   assert.equal(bothPassed.failedChecks.length, 0);
   assert.equal(bothPassed.verifiedChecks.length, 2, "both backend and frontend npm test results must be retained");
 });
+
+test("zero-exit check runs with failed > 0 are classified as failed across summary, proof brief, and artifact stats", () => {
+  const approvedReview = {
+    verdict: "approved" as const,
+    summary: "Reviewed",
+    blockers: [] as string[],
+    advisories: [] as string[],
+    unverified: [] as string[],
+    commitSha: "b".repeat(40),
+    at: T3,
+  };
+
+  const singleZeroExitFail = makeRun("zero-exit-single", {
+    phase: "review",
+    status: "ready",
+    review: approvedReview,
+    checkRuns: [
+      makeCheck("c-zero-fail", { command: "npm test", exitCode: 0, passed: 10, failed: 2, at: T2 }),
+    ],
+  });
+  const singleSummary = buildAcceptanceSummary(singleZeroExitFail);
+  assert.equal(singleSummary.readinessTone, "blocked");
+  assert.equal(singleSummary.readinessLabel, "有阻塞需拍板");
+  assert.equal(singleSummary.headline, "1 项自动检查未通过");
+  assert.equal(singleSummary.verifiedChecks.length, 0);
+  assert.equal(singleSummary.failedChecks.length, 1);
+
+  const singleProof = buildAcceptanceProofBrief(singleZeroExitFail);
+  assert.equal(singleProof.proofTone, "blocked");
+  assert.equal(singleProof.verdictLabel, "有阻塞需拍板");
+  assert.match(singleProof.proofLine, /自动检查 1\/1 项未通过/);
+
+  const singleStats = buildArtifactStats(singleZeroExitFail, Date.parse(T4));
+  assert.equal(singleStats.checksPassed, 0);
+  assert.equal(singleStats.checksFailed, 1);
+  assert.equal(singleStats.totalChecks, 1);
+  assert.equal(singleStats.totalTestsFailed, 2);
+  assert.equal(singleStats.checkBadgeLabel, "2 ✗");
+  assert.equal(singleStats.checkBadgeTone, "danger");
+  assert.equal(singleStats.teamPulse.dotTone, "danger");
+  assert.equal(singleStats.teamPulse.roleLabel, "检查未通过");
+
+  const mixedZeroExitFail = makeRun("zero-exit-mixed", {
+    phase: "review",
+    status: "ready",
+    review: approvedReview,
+    checkRuns: [
+      makeCheck("c-tsc", { command: "npx tsc --noEmit", exitCode: 0, passed: undefined, failed: undefined, at: T2 }),
+      makeCheck("c-test-fail", { command: "npm test", exitCode: 0, passed: 10, failed: 1, at: T2 }),
+    ],
+  });
+  const mixedSummary = buildAcceptanceSummary(mixedZeroExitFail);
+  assert.equal(mixedSummary.readinessTone, "blocked");
+  assert.equal(mixedSummary.verifiedChecks.length, 1);
+  assert.equal(mixedSummary.failedChecks.length, 1);
+
+  const mixedProof = buildAcceptanceProofBrief(mixedZeroExitFail);
+  assert.equal(mixedProof.proofTone, "blocked");
+  assert.match(mixedProof.proofLine, /自动检查 1\/2 项未通过/);
+
+  const mixedStats = buildArtifactStats(mixedZeroExitFail, Date.parse(T4));
+  assert.equal(mixedStats.checksPassed, 1);
+  assert.equal(mixedStats.checksFailed, 1);
+  assert.equal(mixedStats.totalChecks, 2);
+  assert.equal(mixedStats.checkBadgeLabel, "1 ✗");
+  assert.equal(mixedStats.checkBadgeTone, "danger");
+  assert.equal(mixedStats.teamPulse.dotTone, "danger");
+  assert.equal(mixedStats.teamPulse.roleLabel, "检查未通过");
+
+  const recovered = makeRun("zero-exit-recovered", {
+    phase: "review",
+    status: "ready",
+    review: approvedReview,
+    checkRuns: [
+      makeCheck("c-old-zero-fail", { command: "npm test", exitCode: 0, passed: 10, failed: 1, at: T2 }),
+      makeCheck("c-new-pass", { command: "npm test", exitCode: 0, passed: 12, failed: 0, at: T3 }),
+    ],
+  });
+  const recoveredSummary = buildAcceptanceSummary(recovered);
+  assert.equal(recoveredSummary.readinessTone, "ready");
+  assert.equal(recoveredSummary.verifiedChecks.length, 1);
+  assert.equal(recoveredSummary.failedChecks.length, 0);
+
+  const recoveredStats = buildArtifactStats(recovered, Date.parse(T4));
+  assert.equal(recoveredStats.checksPassed, 1);
+  assert.equal(recoveredStats.checksFailed, 0);
+  assert.equal(recoveredStats.checkBadgeTone, "success");
+  assert.equal(recoveredStats.teamPulse.dotTone, "success");
+  assert.equal(recoveredStats.teamPulse.roleLabel, "可验收");
+});

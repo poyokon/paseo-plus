@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { access, chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { access, chmod, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -25,6 +25,8 @@ const loader = registerHooks({
 });
 
 const { FactorySettingsSchema } = await import("../../shared/factory");
+const { LocalReportServer } = await import("./local-preview");
+import type { LocalReportServerInstance } from "./local-preview";
 const {
   HostCheckRejectedError,
   HostChecksManager,
@@ -346,6 +348,7 @@ test("runHostCheck executes real commands, serves full logs, enforces timeout/ab
     });
     assert.equal(abortedRes.exitCode, 130);
     assert.ok(abortedRes.summary.includes("取消"));
+    assert.equal(abortedRes.logUrl, null);
 
     const canary = join(root, "should-not-exist");
     await assert.rejects(
@@ -1058,6 +1061,320 @@ test("HostChecksManager wires default fetch in production and waits through tran
     ]);
   } finally {
     await manager.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+function createFakeReportServerFactory(options?: {
+  deferListen?: boolean;
+  deferClose?: boolean;
+  basePort?: number;
+}) {
+  let nextPort = options?.basePort ?? 41000;
+  let createCalls = 0;
+  let listenCalls = 0;
+  let closeCalls = 0;
+  let activeListeners = 0;
+  const pendingListens: Array<() => void> = [];
+  const pendingCloses: Array<() => void> = [];
+
+  const createServer = (): LocalReportServerInstance => {
+    createCalls += 1;
+    const assignedPort = nextPort++;
+    let listening = false;
+    let closed = false;
+
+    const instance: LocalReportServerInstance = {
+      once() {
+        return instance as unknown as ReturnType<LocalReportServerInstance["once"]>;
+      },
+      listen(...args: unknown[]) {
+        listenCalls += 1;
+        const cb = typeof args[args.length - 1] === "function" ? (args[args.length - 1] as () => void) : undefined;
+        const complete = () => {
+          listening = true;
+          activeListeners += 1;
+          cb?.();
+        };
+        if (options?.deferListen) {
+          pendingListens.push(complete);
+        } else {
+          queueMicrotask(complete);
+        }
+        return instance as unknown as ReturnType<LocalReportServerInstance["listen"]>;
+      },
+      unref() {
+        return instance as unknown as ReturnType<LocalReportServerInstance["unref"]>;
+      },
+      address() {
+        return listening ? { address: "127.0.0.1", family: "IPv4", port: assignedPort } : null;
+      },
+      close(cb?: (err?: Error) => void) {
+        closeCalls += 1;
+        const complete = () => {
+          if (listening && !closed) {
+            closed = true;
+            listening = false;
+            activeListeners -= 1;
+          }
+          cb?.();
+        };
+        if (options?.deferClose) {
+          pendingCloses.push(complete);
+        } else {
+          queueMicrotask(complete);
+        }
+        return instance as unknown as ReturnType<LocalReportServerInstance["close"]>;
+      },
+    };
+    return instance;
+  };
+
+  return {
+    createServer,
+    get stats() {
+      return {
+        createCalls,
+        listenCalls,
+        closeCalls,
+        activeListeners,
+        pendingListenCount: pendingListens.length,
+        pendingCloseCount: pendingCloses.length,
+      };
+    },
+    releaseNextListen() {
+      const fn = pendingListens.shift();
+      assert.ok(fn, "expected a pending deferred listen");
+      fn();
+    },
+    releaseNextClose() {
+      const fn = pendingCloses.shift();
+      assert.ok(fn, "expected a pending deferred close");
+      fn();
+    },
+  };
+}
+
+test("offline regression: aborted runHostCheck skips report writes and preserves non-abort report flow without listening", async () => {
+  const root = await mkdtemp(join(tmpdir(), "paseo-factory-abort-offline-"));
+  const workDir = join(root, "work");
+  const reportsRoot = join(root, "reports");
+  await mkdir(workDir, { recursive: true });
+
+  await writeFile(
+    join(workDir, "pass.test.mjs"),
+    [
+      'import test from "node:test";',
+      'import assert from "node:assert/strict";',
+      'test("ok", () => assert.equal(1 + 1, 2));',
+    ].join("\n"),
+    "utf8",
+  );
+  await writeFile(
+    join(workDir, "slow.test.mjs"),
+    [
+      'import test from "node:test";',
+      'test("slow", async () => {',
+      '  await new Promise((resolve) => setTimeout(resolve, 15000));',
+      '});',
+    ].join("\n"),
+    "utf8",
+  );
+
+  const spyCalls: Array<{ runId: string; filename: string }> = [];
+  const spyReports = {
+    async writeTextReport(runId: string, filename: string): Promise<string | null> {
+      spyCalls.push({ runId, filename });
+      return `http://127.0.0.1:49999/reports/${runId}/${filename}`;
+    },
+  };
+
+  const fake = createFakeReportServerFactory({ basePort: 42100 });
+  const manager = new HostChecksManager({
+    reportsRoot,
+    now: () => "2026-12-17T10:00:00.000Z",
+    createReportServer: fake.createServer,
+  });
+
+  try {
+    // 1. Pre-aborted direct runHostCheck must not invoke writeTextReport
+    const preAborted = new AbortController();
+    preAborted.abort();
+    const preAbortedRes = await runHostCheck({
+      runId: "run-pre-abort",
+      cwd: workDir,
+      command: "node --test pass.test.mjs",
+      signal: preAborted.signal,
+      reports: spyReports,
+      now: () => "2026-12-17T10:00:00.000Z",
+    });
+    assert.equal(preAbortedRes.exitCode, 130);
+    assert.ok(preAbortedRes.summary.includes("取消"));
+    assert.equal(preAbortedRes.logUrl, null);
+    assert.equal(spyCalls.length, 0);
+
+    // 2. Non-abort HostChecksManager flow still starts mock report server, writes report file, and reuses listener
+    const okRes = await manager.runHostCheck({
+      runId: "run-ok",
+      cwd: workDir,
+      command: "node --test pass.test.mjs",
+    });
+    assert.equal(okRes.exitCode, 0);
+    assert.equal(okRes.passed, 1);
+    assert.equal(okRes.failed, 0);
+    assert.match(okRes.logUrl ?? "", /^http:\/\/127\.0\.0\.1:42100\/reports\/run-ok\/chk_[a-f0-9-]+\.txt$/);
+    assert.equal(fake.stats.listenCalls, 1);
+    assert.equal(fake.stats.activeListeners, 1);
+    const writtenFiles = await readdir(join(reportsRoot, "run-ok"));
+    assert.equal(writtenFiles.length, 1);
+    const reportBody = await readFile(join(reportsRoot, "run-ok", writtenFiles[0]!), "utf8");
+    assert.ok(reportBody.includes("$ node --test pass.test.mjs"));
+    assert.ok(reportBody.includes("exitCode=0"));
+
+    // Second non-abort check reuses existing listener
+    const okRes2 = await manager.runHostCheck({
+      runId: "run-ok",
+      cwd: workDir,
+      command: "node --test pass.test.mjs",
+    });
+    assert.equal(okRes2.exitCode, 0);
+    assert.equal(fake.stats.listenCalls, 1);
+
+    // 3. Abort in-flight check AND close manager concurrently: must not write report or reopen listener
+    const abortController = new AbortController();
+    const inFlight = manager.runHostCheck({
+      runId: "run-aborted",
+      cwd: workDir,
+      command: "node --test slow.test.mjs",
+      timeoutMs: 10_000,
+      signal: abortController.signal,
+    });
+    await new Promise(resolve => setTimeout(resolve, 120));
+    abortController.abort();
+    await manager.close();
+    const abortedRes = await inFlight;
+    assert.equal(abortedRes.exitCode, 130);
+    assert.ok(abortedRes.summary.includes("取消"));
+    assert.equal(abortedRes.logUrl, null);
+    assert.equal(fake.stats.listenCalls, 1);
+    assert.equal(fake.stats.closeCalls, 1);
+    assert.equal(fake.stats.activeListeners, 0);
+    await assert.rejects(() => access(join(reportsRoot, "run-aborted")));
+
+    // 4. Non-abort check AFTER manager.close() must complete without restarting report server or writing files
+    const postCloseRes = await manager.runHostCheck({
+      runId: "run-after-close",
+      cwd: workDir,
+      command: "node --test pass.test.mjs",
+    });
+    assert.equal(postCloseRes.exitCode, 0);
+    assert.equal(postCloseRes.passed, 1);
+    assert.equal(postCloseRes.logUrl, null);
+    assert.equal(fake.stats.listenCalls, 1);
+    assert.equal(fake.stats.activeListeners, 0);
+    await assert.rejects(() => access(join(reportsRoot, "run-after-close")));
+  } finally {
+    await manager.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("offline regression: LocalReportServer never restarts after close and handles concurrent close safely", async () => {
+  const root = await mkdtemp(join(tmpdir(), "paseo-factory-report-close-"));
+
+  try {
+    // 1. Closing before ever starting prevents any future start or file write
+    const preCloseFake = createFakeReportServerFactory({ basePort: 43100 });
+    const preCloseRoot = join(root, "pre-close");
+    const preCloseServer = new LocalReportServer(preCloseRoot, {
+      createServer: preCloseFake.createServer,
+    });
+    await preCloseServer.close();
+    assert.equal(preCloseServer.isClosed, true);
+    assert.equal(await preCloseServer.ensureStarted(), null);
+    assert.equal(await preCloseServer.writeTextReport("run-1", "a.txt", "hello"), null);
+    assert.equal(preCloseFake.stats.createCalls, 0);
+    assert.equal(preCloseFake.stats.listenCalls, 0);
+    assert.equal(preCloseFake.stats.activeListeners, 0);
+    await assert.rejects(() => access(join(preCloseRoot, "run-1")));
+
+    // 2. Concurrent close() while ensureStarted() is awaiting mkdir skips createServer/listen entirely
+    const mkdirRaceFake = createFakeReportServerFactory({ basePort: 43200 });
+    const mkdirRaceServer = new LocalReportServer(join(root, "mkdir-race"), {
+      createServer: mkdirRaceFake.createServer,
+    });
+    const [mkdirStartRes] = await Promise.all([
+      mkdirRaceServer.ensureStarted(),
+      mkdirRaceServer.close(),
+    ]);
+    assert.equal(mkdirStartRes, null);
+    assert.equal(mkdirRaceFake.stats.createCalls, 0);
+    assert.equal(mkdirRaceFake.stats.listenCalls, 0);
+    assert.equal(mkdirRaceFake.stats.activeListeners, 0);
+
+    // 3. Concurrent close() while server.listen() is in-flight waits for bind, closes bound server, and never restarts
+    const listenRaceFake = createFakeReportServerFactory({ deferListen: true, basePort: 43300 });
+    const listenRaceRoot = join(root, "listen-race");
+    const listenRaceServer = new LocalReportServer(listenRaceRoot, {
+      createServer: listenRaceFake.createServer,
+    });
+    const writePromise = listenRaceServer.writeTextReport("run-race", "check.txt", "output");
+    for (let i = 0; i < 50 && listenRaceFake.stats.pendingListenCount === 0; i++) {
+      await new Promise(resolve => setTimeout(resolve, 5));
+    }
+    assert.equal(listenRaceFake.stats.pendingListenCount, 1);
+
+    let close1Done = false;
+    let close2Done = false;
+    const close1 = listenRaceServer.close().then(() => { close1Done = true; });
+    const close2 = listenRaceServer.close().then(() => { close2Done = true; });
+    await new Promise(resolve => setTimeout(resolve, 15));
+    assert.equal(close1Done, false, "close() must wait for in-flight startup to settle");
+    assert.equal(close2Done, false, "concurrent close() must await the same close promise");
+
+    listenRaceFake.releaseNextListen();
+    const [writeResult] = await Promise.all([writePromise, close1, close2]);
+    assert.equal(writeResult, null);
+    assert.equal(close1Done, true);
+    assert.equal(close2Done, true);
+    assert.equal(listenRaceFake.stats.listenCalls, 1);
+    assert.equal(listenRaceFake.stats.closeCalls, 1);
+    assert.equal(listenRaceFake.stats.activeListeners, 0);
+    await assert.rejects(() => access(join(listenRaceRoot, "run-race")));
+
+    // Subsequent calls after close do not restart listener
+    assert.equal(await listenRaceServer.ensureStarted(), null);
+    assert.equal(await listenRaceServer.writeTextReport("run-race", "check2.txt", "output2"), null);
+    assert.equal(listenRaceFake.stats.listenCalls, 1);
+    assert.equal(listenRaceFake.stats.activeListeners, 0);
+
+    // 4. Concurrent close() on an already-started server invokes server.close() once and both callers wait for completion
+    const closeRaceFake = createFakeReportServerFactory({ deferClose: true, basePort: 43400 });
+    const closeRaceServer = new LocalReportServer(join(root, "close-race"), {
+      createServer: closeRaceFake.createServer,
+    });
+    const baseUrl = await closeRaceServer.ensureStarted();
+    assert.equal(baseUrl, "http://127.0.0.1:43400");
+    assert.equal(closeRaceFake.stats.activeListeners, 1);
+
+    let c1Done = false;
+    let c2Done = false;
+    const c1 = closeRaceServer.close().then(() => { c1Done = true; });
+    const c2 = closeRaceServer.close().then(() => { c2Done = true; });
+    await new Promise(resolve => setTimeout(resolve, 15));
+    assert.equal(closeRaceFake.stats.closeCalls, 1);
+    assert.equal(c1Done, false);
+    assert.equal(c2Done, false);
+
+    closeRaceFake.releaseNextClose();
+    await Promise.all([c1, c2]);
+    assert.equal(c1Done, true);
+    assert.equal(c2Done, true);
+    assert.equal(closeRaceFake.stats.closeCalls, 1);
+    assert.equal(closeRaceFake.stats.activeListeners, 0);
+    assert.equal(await closeRaceServer.ensureStarted(), null);
+    assert.equal(closeRaceFake.stats.listenCalls, 1);
+  } finally {
     await rm(root, { recursive: true, force: true });
   }
 });

@@ -1,0 +1,264 @@
+import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import { registerHooks } from "node:module";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, describe, test, type TestContext } from "node:test";
+import type { AgentToolContext, PluginHookContext, PluginSessionOpenRequest } from "@getpaseo/plugin/server";
+import type { FactoryDelivery, FactoryRun } from "../../shared/factory";
+import type { DeliverRunInput } from "./delivery";
+
+const sourceDir = new URL("../../", import.meta.url).href;
+const loader = registerHooks({
+  resolve(specifier, context, next) {
+    if (
+      context.parentURL?.startsWith(sourceDir) &&
+      !context.parentURL.includes("/node_modules/") &&
+      specifier.startsWith(".") &&
+      !specifier.endsWith(".ts")
+    ) {
+      return next(specifier + ".ts", context);
+    }
+    return next(specifier, context);
+  },
+});
+after(() => {
+  loader.deregister();
+});
+
+const { DEFAULT_FACTORY_SETTINGS, FactoryRunSchema } = await import("../../shared/factory");
+const { FactoryRunner } = await import("./runner");
+const { FactoryStore } = await import("./store");
+const { createFactoryOpenHook, FACTORY_AUTOPILOT_PROMPT_MARKER, FACTORY_TOOL_NAMES } = await import("./tools");
+
+const OWNER_AGENT = "sup-agent-1";
+const OWNER_WS = "ws-sup-1";
+const NOW = "2026-12-17T10:00:00.000Z";
+
+function makeReadyRun(): FactoryRun {
+  return FactoryRunSchema.parse({
+    id: "run-conv-accept-1",
+    revision: 5,
+    projectId: "proj-1",
+    projectName: "demo-app",
+    workspaceId: "ws-worktree-1",
+    workspaceName: "Demo Worktree",
+    cwd: "/tmp/offline-worktree/demo-app",
+    executionKind: "git-code",
+    worktreeIsolated: true,
+    autopilot: true,
+    autoMergePr: false,
+    stopAt: "preview",
+    branch: "factory/conv-accept",
+    baseSha: "1111111111111111111111111111111111111111",
+    title: "Supervisor accept closure test",
+    requirement: "Verify supervisor conversation accept keeps branch locally",
+    phase: "review",
+    status: "ready",
+    originAgentId: OWNER_AGENT,
+    originWorkspaceId: OWNER_WS,
+    leadAgentId: OWNER_AGENT,
+    build: { summary: "Offline fixture", changedFiles: ["src/app.ts"], commitSha: "2222222222222222222222222222222222222222", at: NOW },
+    checkRuns: [{ id: "chk-1", command: "npm test", kind: "test", exitCode: 0, passed: 3, failed: 0, durationMs: 80, summary: "3 passed", logUrl: null, at: NOW, source: "local-host" }],
+    review: { verdict: "approved", summary: "Approved", blockers: [], advisories: [], unverified: [], commitSha: "2222222222222222222222222222222222222222", at: NOW },
+    createdAt: "2026-12-17T09:40:00.000Z",
+    updatedAt: "2026-12-17T09:55:00.000Z",
+  });
+}
+
+function makeToolContext(paseo: AgentToolContext["paseo"], agentId = OWNER_AGENT, workspaceId: string | null = OWNER_WS): AgentToolContext {
+  return {
+    agent: { id: agentId, workspaceId, parentAgentId: null, provider: "codex", cwd: "/tmp/offline-sup", title: "Supervisor", background: false, metadata: {} },
+    paseo,
+    signal: new AbortController().signal,
+  };
+}
+
+async function createOfflineHarness(t: TestContext, initialRun: FactoryRun) {
+  const tempDir = await mkdtemp(join(tmpdir(), "factory-conv-accept-"));
+  const store = new FactoryStore(join(tempDir, "factory-runs.json"));
+  await store.save([initialRun]);
+
+  const deliverCalls: Array<{ runId: string; mode: DeliverRunInput["mode"]; cleanupWorktree: boolean | undefined; note: string | null | undefined; branch: string | null }> = [];
+  const notifications: Array<{ agentId: string; message: string }> = [];
+
+  let busy = false;
+  const listeners = new Set<(update: unknown) => void>();
+  const supervisor = (id: string) => ({ id, workspaceId: OWNER_WS, status: busy ? "running" : "idle", background: false, labels: {} });
+  const setBusy = (value: boolean) => {
+    busy = value;
+    for (const listener of listeners) listener({ kind: "upsert", agent: supervisor(OWNER_AGENT) });
+  };
+  const paseo = {
+    agents: {
+      ref(id: string) {
+        return {
+          refresh: async () => ({ agent: supervisor(id) }),
+          subscribe(listener: (update: unknown) => void) {
+            listeners.add(listener);
+            return () => listeners.delete(listener);
+          },
+          send: async (message: string) => {
+            notifications.push({ agentId: id, message });
+          },
+        };
+      },
+    },
+    workspaces: {
+      archive: async () => {
+        throw new Error("unexpected workspace archive");
+      },
+    },
+  } as unknown as AgentToolContext["paseo"];
+
+  const runner = new FactoryRunner({
+    store,
+    now: () => NOW,
+    settings: async () => ({ ...DEFAULT_FACTORY_SETTINGS, cleanupWorktreeOnFinish: true }),
+    deliver: async (input): Promise<FactoryDelivery> => {
+      deliverCalls.push({ runId: input.run.id, mode: input.mode, cleanupWorktree: input.cleanupWorktree, note: input.note, branch: input.run.branch });
+      return {
+        mode: input.mode,
+        targetBranch: null,
+        prUrl: null,
+        commitSha: input.run.build?.commitSha ?? null,
+        worktreeCleaned: Boolean(input.cleanupWorktree),
+        summary: `已保留分支 ${input.run.branch ?? ""}`.trim(),
+        at: NOW,
+      };
+    },
+    openOrUpdatePr: async () => { throw new Error("unexpected PR push"); },
+    mergePrAndCleanup: async () => { throw new Error("unexpected PR merge/cleanup"); },
+    discard: async () => { throw new Error("unexpected worktree discard"); },
+    exec: async (cmd, args) => { throw new Error(`unexpected exec: ${cmd} ${args.join(" ")}`); },
+  });
+
+  t.after(async () => {
+    await runner.close();
+    await rm(tempDir, { recursive: true, force: true });
+  });
+
+  const hook = createFactoryOpenHook(runner.getToolHandlers());
+  const openReq: PluginSessionOpenRequest = {
+    agentId: OWNER_AGENT, workspaceId: OWNER_WS, provider: "codex", cwd: "/tmp/offline-sup",
+    reason: "create", purpose: "interactive", title: "Supervisor", background: false,
+    labels: {}, metadata: {}, tools: [], env: {}, mcpServers: {},
+  };
+  const hookCtx: PluginHookContext = { paseo: paseo as unknown as PluginHookContext["paseo"], signal: new AbortController().signal };
+  const injected = await hook({ request: openReq }, hookCtx);
+  assert.ok(injected, "supervisor session must receive injected factory tools");
+  assert.ok(injected.appendSystemPrompt?.some((chunk) => chunk.includes(FACTORY_AUTOPILOT_PROMPT_MARKER)));
+
+  const statusTool = injected.tools.find((tool) => tool.name === FACTORY_TOOL_NAMES.autopilotStatus);
+  const controlTool = injected.tools.find((tool) => tool.name === FACTORY_TOOL_NAMES.control);
+  assert.ok(statusTool && controlTool, "factory_autopilot_status and factory_control must be injected");
+
+  return { setBusy, listeners, runner, store, paseo, statusTool, controlTool, deliverCalls, notifications };
+}
+
+describe("supervisor conversation accept closed loop (offline)", () => {
+  test("rejects cross-session, cross-workspace, missing-origin, and stale-revision accept without calling deliver", async (t) => {
+    const run = makeReadyRun();
+    const { runner, paseo, controlTool, deliverCalls, notifications } = await createOfflineHarness(t, run);
+
+    const wrongAgent = await controlTool.execute(
+      { runId: run.id, expectedRevision: run.revision, action: "accept" },
+      makeToolContext(paseo, "sup-other", OWNER_WS),
+    );
+    assert.equal(wrongAgent.isError, true);
+    assert.match(wrongAgent.text ?? "", /拒绝控制|不属于当前会话/);
+
+    const wrongWs = await controlTool.execute(
+      { runId: run.id, expectedRevision: run.revision, action: "accept" },
+      makeToolContext(paseo, OWNER_AGENT, "ws-other"),
+    );
+    assert.equal(wrongWs.isError, true);
+    assert.match(wrongWs.text ?? "", /拒绝控制|不属于当前会话/);
+
+    const missingWs = await controlTool.execute(
+      { runId: run.id, expectedRevision: run.revision, action: "accept" },
+      makeToolContext(paseo, OWNER_AGENT, null),
+    );
+    assert.equal(missingWs.isError, true);
+    assert.match(missingWs.text ?? "", /workspaceId/);
+
+    const staleRev = await controlTool.execute(
+      { runId: run.id, expectedRevision: run.revision - 1, action: "accept" },
+      makeToolContext(paseo, OWNER_AGENT, OWNER_WS),
+    );
+    assert.equal(staleRev.isError, true);
+    assert.match(staleRev.text ?? "", /v5.*v4|状态已变更/);
+
+    assert.equal(deliverCalls.length, 0);
+    assert.equal(notifications.length, 0);
+    const persisted = await runner.getRun(run.id);
+    assert.equal(persisted?.phase, "review");
+    assert.equal(persisted?.status, "ready");
+    assert.equal(persisted?.revision, run.revision);
+  });
+
+  test("accepts ready run via hook-injected factory_control with keep-branch only, no cleanup or push, and rejects stale replay", async (t) => {
+    const run = makeReadyRun();
+    const { runner, store, paseo, statusTool, controlTool, deliverCalls, notifications } = await createOfflineHarness(t, run);
+    const ownerCtx = makeToolContext(paseo);
+
+    const statusRes = await statusTool.execute({ runId: run.id }, ownerCtx);
+    assert.notEqual(statusRes.isError, true);
+    const live = (JSON.parse(statusRes.text!) as { runs: Array<{ id: string; revision: number }> }).runs[0];
+    assert.deepEqual({ id: live?.id, revision: live?.revision }, { id: run.id, revision: run.revision });
+
+    const acceptRes = await controlTool.execute(
+      { runId: run.id, expectedRevision: live.revision, action: "accept", feedback: "本地预览确认通过" },
+      ownerCtx,
+    );
+    assert.notEqual(acceptRes.isError, true);
+    const body = JSON.parse(acceptRes.text!) as Record<string, unknown>;
+    assert.equal(body.ok, true);
+    assert.equal(body.action, "accept");
+    assert.equal(body.phase, "done");
+    assert.equal(body.status, "done");
+    assert.equal(body.prUrl, null);
+    assert.ok(typeof body.revision === "number" && body.revision > run.revision);
+
+    assert.deepEqual(deliverCalls, [
+      { runId: run.id, mode: "keep-branch", cleanupWorktree: false, note: "本地预览确认通过", branch: "factory/conv-accept" },
+    ]);
+
+    const reloaded = (await store.load()).find((item) => item.id === run.id);
+    assert.equal(reloaded?.phase, "done");
+    assert.equal(reloaded?.status, "done");
+    assert.equal(reloaded?.delivery?.mode, "keep-branch");
+    assert.equal(reloaded?.delivery?.worktreeCleaned, false);
+    assert.equal(reloaded?.delivery?.prUrl, null);
+    assert.equal(reloaded?.prUrl, null);
+
+    assert.equal(notifications.length, 1);
+    assert.equal(notifications[0]?.agentId, OWNER_AGENT);
+    assert.match(notifications[0]?.message ?? "", /\[软件工厂｜/);
+
+    const replay = await controlTool.execute(
+      { runId: run.id, expectedRevision: run.revision, action: "accept" },
+      ownerCtx,
+    );
+    assert.equal(replay.isError, true);
+    assert.equal(deliverCalls.length, 1);
+    assert.equal((await runner.getRun(run.id))?.revision, reloaded?.revision);
+  });
+});
+
+test("busy supervisor receives only the current notification when idle", { timeout: 3000 }, async (t) => {
+  const run = makeReadyRun();
+  const { setBusy, listeners, notifications, controlTool, paseo, runner } = await createOfflineHarness(t, run);
+  setBusy(true);
+  const result = await controlTool.execute(
+    { runId: run.id, expectedRevision: run.revision, action: "accept" }, makeToolContext(paseo),
+  );
+  assert.notEqual(result.isError, true);
+  assert.equal(notifications.length, 0);
+  assert.equal(listeners.size, 1);
+  setBusy(false);
+  await runner.flushConversationNotifications();
+  assert.equal(listeners.size, 0);
+  assert.equal(notifications.length, 1);
+  assert.match(notifications[0]!.message, /软件工厂｜完成/);
+});

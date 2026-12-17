@@ -282,6 +282,9 @@ test("registerSecretInput wires hooks idempotently and purges secrets on agent c
     assert.equal(openRes.tools.length, 5);
     assert.equal(await openHook({ request: openRes }, {}), undefined);
     assert.equal(await openHook({ request: { background: true, tools: [] } }, {}), undefined);
+    assert.equal(await openHook({
+      request: { background: false, labels: { "paseo-plus.factory-run": "run-1" }, tools: [] },
+    }, {}), undefined);
     assert.equal(await openHook({ request: { capabilities: { tools: false }, tools: [] } }, {}), undefined);
     const limited = await openHook({
       request: { tools: [], capabilities: { tools: true, disabledTools: ["paseo_secret_exec"], appendSystemPrompt: false } },

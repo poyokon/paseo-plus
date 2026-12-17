@@ -30,6 +30,7 @@ const {
   discardDelivery,
   mergePrAndCleanup,
   openOrUpdatePr,
+  reconcileInterruptedGitRun,
   resolveProjectRepoRoot,
 } = await import("./delivery");
 const { FACTORY_WORKSPACE_OWNER_KEY, WorkspacePrepError } = await import("./workspace-prep");
@@ -784,4 +785,1237 @@ test("mergePrAndCleanup merges worktree-safely on GitHub and Gitea and performs 
   assert.equal(calls.some((c) => c.command === "git" && c.args.join(" ").includes(`push origin --delete ${branch}`)), true);
   assert.equal(calls.some((c) => c.command === "git" && c.args.join(" ").includes(`branch -D ${branch}`)), true);
   assert.match(delivery.summary, /已自动合并 PR #88/);
+});
+
+test("checkPrCiStatus fails closed for empty, unknown, malformed, and failed GitHub CI responses", async () => {
+  const emptyRollup = await checkPrCiStatus({
+    platform: "github",
+    cwd: "/tmp",
+    prNumber: 12,
+    branch: "factory/ci-empty",
+    exec: async () => ({
+      stdout: JSON.stringify({ statusCheckRollup: [] }),
+      stderr: "",
+    }),
+  });
+  assert.equal(emptyRollup.state, "pending", "empty GitHub statusCheckRollup must never be treated as passed");
+  assert.equal(emptyRollup.passedCount, 0);
+
+  const unknownCheckStates = await checkPrCiStatus({
+    platform: "github",
+    cwd: "/tmp",
+    prNumber: 12,
+    branch: "factory/ci-unknown",
+    exec: async () => ({
+      stdout: JSON.stringify({
+        statusCheckRollup: [
+          { name: "unit-tests", status: "COMPLETED", conclusion: "SUCCESS" },
+          { name: "stale-check", status: "COMPLETED", conclusion: "STALE" },
+          { name: "null-conclusion", status: "COMPLETED", conclusion: null },
+          { name: "requested-check", status: "REQUESTED", conclusion: null },
+          {},
+        ],
+      }),
+      stderr: "",
+    }),
+  });
+  assert.equal(unknownCheckStates.state, "pending", "unknown or incomplete GitHub checks must never pass");
+  assert.equal(unknownCheckStates.passedCount, 1);
+  assert.deepEqual(unknownCheckStates.pendingChecks, [
+    "requested-check",
+    "stale-check",
+    "null-conclusion",
+    "check",
+  ]);
+
+  const legacyAndSkippedPassed = await checkPrCiStatus({
+    platform: "github",
+    cwd: "/tmp",
+    prNumber: 12,
+    branch: "factory/ci-valid",
+    exec: async () => ({
+      stdout: JSON.stringify({
+        statusCheckRollup: [
+          { name: "unit-tests", status: "COMPLETED", conclusion: "SUCCESS" },
+          { name: "docs-only", status: "COMPLETED", conclusion: "SKIPPED" },
+          { name: "advisory", status: "COMPLETED", conclusion: "NEUTRAL" },
+          { context: "ci/external", state: "SUCCESS" },
+        ],
+      }),
+      stderr: "",
+    }),
+  });
+  assert.equal(legacyAndSkippedPassed.state, "passed");
+  assert.equal(legacyAndSkippedPassed.passedCount, 2, "SKIPPED/NEUTRAL must not increment passedCount");
+
+  for (const nonPassingRollup of [
+    [{ name: "docs-only", status: "COMPLETED", conclusion: "SKIPPED" }],
+    [{ name: "advisory", status: "COMPLETED", conclusion: "NEUTRAL" }],
+    [
+      { name: "docs-only", status: "COMPLETED", conclusion: "SKIPPED" },
+      { name: "advisory", status: "COMPLETED", conclusion: "NEUTRAL" },
+    ],
+  ]) {
+    const res = await checkPrCiStatus({
+      platform: "github",
+      cwd: "/tmp",
+      prNumber: 12,
+      branch: "factory/ci-skipped-only",
+      exec: async () => ({
+        stdout: JSON.stringify({ statusCheckRollup: nonPassingRollup }),
+        stderr: "",
+      }),
+    });
+    assert.equal(res.state, "pending", "SKIPPED/NEUTRAL without any SUCCESS check must remain pending");
+    assert.equal(res.passedCount, 0);
+  }
+
+  const malformedOutputs = [
+    "",
+    "   \n",
+    "not-json",
+    "null",
+    "[]",
+    JSON.stringify({}),
+    JSON.stringify({ statusCheckRollup: null }),
+    JSON.stringify({ statusCheckRollup: [null] }),
+  ];
+  for (const stdout of malformedOutputs) {
+    await assert.rejects(
+      () =>
+        checkPrCiStatus({
+          platform: "github",
+          cwd: "/tmp",
+          prNumber: 12,
+          branch: "factory/ci-malformed",
+          exec: async () => ({ stdout, stderr: "" }),
+        }),
+      /GitHub PR CI/,
+    );
+  }
+
+  await assert.rejects(
+    () =>
+      checkPrCiStatus({
+        platform: "github",
+        cwd: "/tmp",
+        prNumber: 12,
+        branch: "factory/ci-err",
+        exec: async () => {
+          throw Object.assign(new Error("gh failed"), { stderr: "HTTP 401: Bad credentials" });
+        },
+      }),
+    /查询 GitHub PR CI 状态失败.*Bad credentials/,
+  );
+
+  await assert.rejects(
+    () =>
+      checkPrCiStatus({
+        platform: "github",
+        cwd: "/tmp",
+        prNumber: null,
+        branch: "   ",
+        exec: async () => {
+          throw new Error("should not invoke exec");
+        },
+      }),
+    /缺少有效的 PR 编号或分支名/,
+  );
+});
+
+test("checkPrCiStatus fails closed for empty, unknown, and failed Gitea CI responses and respects gt exit codes", async () => {
+  await assert.rejects(
+    () =>
+      checkPrCiStatus({
+        platform: "gitea",
+        cwd: "/tmp",
+        prNumber: 7,
+        branch: "factory/gt-err",
+        exec: async () => {
+          throw Object.assign(new Error("spawn gt ENOENT"), { code: "ENOENT" });
+        },
+      }),
+    /查询 Gitea PR CI 状态失败/,
+  );
+
+  await assert.rejects(
+    () =>
+      checkPrCiStatus({
+        platform: "gitea",
+        cwd: "/tmp",
+        prNumber: 7,
+        branch: "factory/gt-auth",
+        exec: async () => {
+          throw Object.assign(new Error("auth failed"), {
+            code: 4,
+            stdout: "build   pass\n",
+            stderr: "authentication required",
+          });
+        },
+      }),
+    /查询 Gitea PR CI 状态失败.*authentication required/,
+  );
+
+  await assert.rejects(
+    () =>
+      checkPrCiStatus({
+        platform: "gitea",
+        cwd: "/tmp",
+        prNumber: 7,
+        branch: "factory/gt-exit1-no-fail",
+        exec: async () => {
+          throw Object.assign(new Error("http timeout"), {
+            code: 1,
+            stdout: "build   pass\n",
+            stderr: "request timed out",
+          });
+        },
+      }),
+    /查询 Gitea PR CI 状态失败.*request timed out/,
+  );
+
+  const gtExit1Failed = await checkPrCiStatus({
+    platform: "gitea",
+    cwd: "/tmp",
+    prNumber: 7,
+    branch: "factory/gt-exit1-fail",
+    exec: async () => {
+      throw Object.assign(new Error("checks failed"), {
+        code: 1,
+        stdout: "build   pass\nlint    fail\n",
+        stderr: "",
+      });
+    },
+  });
+  assert.equal(gtExit1Failed.state, "failed");
+  assert.equal(gtExit1Failed.passedCount, 1);
+  assert.equal(gtExit1Failed.failedChecks.length, 1);
+
+  const gtExit8Pending = await checkPrCiStatus({
+    platform: "gitea",
+    cwd: "/tmp",
+    prNumber: 7,
+    branch: "factory/gt-exit8-pending",
+    exec: async () => {
+      throw Object.assign(new Error("checks pending"), {
+        code: 8,
+        stdout: "build   running\n",
+        stderr: "",
+      });
+    },
+  });
+  assert.equal(gtExit8Pending.state, "pending");
+  assert.equal(gtExit8Pending.pendingChecks.length, 1);
+
+  const gtExit8Empty = await checkPrCiStatus({
+    platform: "gitea",
+    cwd: "/tmp",
+    prNumber: 7,
+    branch: "factory/gt-exit8-empty",
+    exec: async () => {
+      throw Object.assign(new Error("checks pending"), { code: 8, stdout: "", stderr: "" });
+    },
+  });
+  assert.equal(gtExit8Empty.state, "pending");
+
+  for (const emptyStdout of ["", "  \n\t\n", "NAME   STATUS   URL\n----   ------", "No checks reported"]) {
+    const res = await checkPrCiStatus({
+      platform: "gitea",
+      cwd: "/tmp",
+      prNumber: 7,
+      branch: "factory/gt-empty",
+      exec: async () => ({ stdout: emptyStdout, stderr: "" }),
+    });
+    assert.equal(res.state, "pending", `empty Gitea output ${JSON.stringify(emptyStdout)} must never pass`);
+    assert.equal(res.passedCount, 0);
+  }
+
+  for (const unknownStdout of [
+    "deploy   unknown_state\n",
+    "build   pass\ndeploy   mystery_status\n",
+    "Warning: please pass a valid token\n",
+    "<html>502 Bad Gateway</html>\n",
+  ]) {
+    const res = await checkPrCiStatus({
+      platform: "gitea",
+      cwd: "/tmp",
+      prNumber: 7,
+      branch: "factory/gt-unknown",
+      exec: async () => ({ stdout: unknownStdout, stderr: "" }),
+    });
+    assert.equal(res.state, "pending", `unrecognized Gitea output ${JSON.stringify(unknownStdout)} must never pass`);
+  }
+
+  const gtCancelled = await checkPrCiStatus({
+    platform: "gitea",
+    cwd: "/tmp",
+    prNumber: 7,
+    branch: "factory/gt-cancelled",
+    exec: async () => ({
+      stdout: "build   pass\ndeploy   cancelled\n",
+      stderr: "",
+    }),
+  });
+  assert.equal(gtCancelled.state, "failed");
+  assert.equal(gtCancelled.failedChecks.length, 1);
+
+  const gtPassedWithErrorInName = await checkPrCiStatus({
+    platform: "gitea",
+    cwd: "/tmp",
+    prNumber: 7,
+    branch: "factory/gt-error-name",
+    exec: async () => ({
+      stdout: "NAME   STATE   URL\nerror-handler-test   pass   https://git.example/1\nci / build\tsuccess\thttps://git.example/2\n",
+      stderr: "",
+    }),
+  });
+  assert.equal(gtPassedWithErrorInName.state, "passed");
+  assert.equal(gtPassedWithErrorInName.passedCount, 2);
+});
+
+test("openOrUpdatePr and push-pr enforce isolated worktree and protected branch guards with zero side effects", async (t) => {
+  const { rootDir, mainDir, worktreeDir, baseSha, branch } = await createRepoWithWorktree(t, "factory/pr-guard-1");
+  await writeFile(join(mainDir, "main-dirty.txt"), "must never be committed or pushed\n", "utf8");
+  const mainHeadBefore = await runGit(mainDir, ["rev-parse", "HEAD"]);
+
+  let unexpectedExecCalls = 0;
+  const failIfExecCalled: DeliveryCommandRunner = async (command, args) => {
+    unexpectedExecCalls += 1;
+    throw new Error(`Should not invoke ${command} ${args.join(" ")}`);
+  };
+
+  await assert.rejects(
+    () =>
+      openOrUpdatePr({
+        run: makeDeliverableRun(mainDir, "main", baseSha),
+        targetBranch: "main",
+        exec: failIfExecCalled,
+      }),
+    /主仓库/,
+  );
+  assert.equal(unexpectedExecCalls, 0);
+  assert.equal(await runGit(mainDir, ["rev-parse", "HEAD"]), mainHeadBefore);
+
+  const mainSymlink = join(rootDir, "symlink-main-pr");
+  await symlink(mainDir, mainSymlink);
+  await assert.rejects(
+    () =>
+      openOrUpdatePr({
+        run: makeDeliverableRun(mainSymlink, "main", baseSha),
+        exec: failIfExecCalled,
+      }),
+    /主仓库/,
+  );
+
+  const nestedDir = join(mainDir, "nested-pr");
+  await mkdir(nestedDir, { recursive: true });
+  await assert.rejects(
+    () =>
+      openOrUpdatePr({
+        run: makeDeliverableRun(nestedDir, branch, baseSha),
+        projectCwd: mainDir,
+        exec: failIfExecCalled,
+      }),
+    (error: unknown) => error instanceof WorkspacePrepError,
+  );
+
+  await assert.rejects(
+    () =>
+      openOrUpdatePr({
+        run: { ...makeDeliverableRun(worktreeDir, branch, baseSha), worktreeIsolated: false },
+        projectCwd: mainDir,
+        exec: failIfExecCalled,
+      }),
+    /非隔离工作区/,
+  );
+
+  await assert.rejects(
+    () =>
+      openOrUpdatePr({
+        run: { ...makeDeliverableRun(worktreeDir, branch, baseSha), executionKind: "ops-local" },
+        projectCwd: mainDir,
+        exec: failIfExecCalled,
+      }),
+    /运维\/调研任务/,
+  );
+
+  await assert.rejects(
+    () =>
+      deliverRun({
+        run: makeDeliverableRun(mainDir, "main", baseSha),
+        mode: "push-pr",
+        projectCwd: mainDir,
+        exec: failIfExecCalled,
+        now: () => NOW,
+      }),
+    /主仓库/,
+  );
+
+  await assert.rejects(
+    () =>
+      deliverRun({
+        run: { ...makeDeliverableRun(worktreeDir, branch, baseSha), worktreeIsolated: false },
+        mode: "push-pr",
+        projectCwd: mainDir,
+        exec: failIfExecCalled,
+        now: () => NOW,
+      }),
+    /非隔离工作区/,
+  );
+  assert.equal(unexpectedExecCalls, 0);
+
+  // Branch mismatch against worktree HEAD
+  await assert.rejects(
+    () =>
+      openOrUpdatePr({
+        run: makeDeliverableRun(worktreeDir, "factory/other-branch", baseSha),
+        projectCwd: mainDir,
+        exec: failIfExecCalled,
+      }),
+    /分支不匹配/,
+  );
+
+  // Same branch as targetBranch
+  await assert.rejects(
+    () =>
+      openOrUpdatePr({
+        run: makeDeliverableRun(worktreeDir, branch, baseSha),
+        projectCwd: mainDir,
+        targetBranch: branch,
+        exec: failIfExecCalled,
+      }),
+    /目标分支.*相同/,
+  );
+
+  // Protected branches checked out in isolated linked worktrees
+  for (const protectedBranch of ["develop", "release/1.0"]) {
+    const protectedWt = join(rootDir, `wt-${protectedBranch.replace(/\W+/g, "-")}`);
+    await runGit(mainDir, ["worktree", "add", "-b", protectedBranch, protectedWt, "main"]);
+    await writeFile(join(protectedWt, "dirty.txt"), "do not commit on protected branch\n", "utf8");
+    const wtHeadBefore = await runGit(protectedWt, ["rev-parse", "HEAD"]);
+
+    await assert.rejects(
+      () =>
+        openOrUpdatePr({
+          run: makeDeliverableRun(protectedWt, protectedBranch, baseSha),
+          projectCwd: mainDir,
+          targetBranch: "main",
+          exec: failIfExecCalled,
+        }),
+      /保护分支/,
+    );
+    await assert.rejects(
+      () =>
+        deliverRun({
+          run: makeDeliverableRun(protectedWt, protectedBranch, baseSha),
+          mode: "push-pr",
+          projectCwd: mainDir,
+          targetBranch: "main",
+          exec: failIfExecCalled,
+          now: () => NOW,
+        }),
+      /保护分支/,
+    );
+    assert.equal(await runGit(protectedWt, ["rev-parse", "HEAD"]), wtHeadBefore);
+  }
+
+  // Mock exec returning a protected branch or invalid option-like branch before commit/push
+  for (const spoofedBranch of ["main", "--delete"]) {
+    const mockCalls: string[] = [];
+    const spoofExec: DeliveryCommandRunner = async (command, args) => {
+      mockCalls.push(`${command} ${args.join(" ")}`);
+      if (command === "git" && args.includes("symbolic-ref")) {
+        return { stdout: `${spoofedBranch}\n`, stderr: "" };
+      }
+      throw new Error(`Must not run ${command} ${args.join(" ")}`);
+    };
+    await assert.rejects(
+      () =>
+        openOrUpdatePr({
+          run: makeDeliverableRun(worktreeDir, branch, baseSha),
+          projectCwd: mainDir,
+          targetBranch: "main",
+          exec: spoofExec,
+        }),
+      /保护分支|无效的开发分支名/,
+    );
+    assert.equal(mockCalls.length, 1, "must abort immediately after symbolic-ref without committing or pushing");
+  }
+
+  // Detached HEAD in worktree
+  await runGit(worktreeDir, ["checkout", "--detach", "HEAD"]);
+  await assert.rejects(
+    () =>
+      openOrUpdatePr({
+        run: { ...makeDeliverableRun(worktreeDir, branch, baseSha), branch: null },
+        projectCwd: mainDir,
+        exec: failIfExecCalled,
+      }),
+    /游离 HEAD/,
+  );
+  assert.equal(unexpectedExecCalls, 0);
+});
+
+test("mergePrAndCleanup refuses protected branches, target-branch collisions, and ops-local runs", async (t) => {
+  const { mainDir, worktreeDir, baseSha, branch } = await createRepoWithWorktree(t, "factory/merge-guard");
+  let execCalls = 0;
+  const failIfExecCalled: DeliveryCommandRunner = async (command, args) => {
+    execCalls += 1;
+    throw new Error(`Should not execute ${command} ${args.join(" ")}`);
+  };
+
+  for (const badBranch of ["main", "release/2.0"]) {
+    await assert.rejects(
+      () =>
+        mergePrAndCleanup({
+          run: makeDeliverableRun(worktreeDir, badBranch, baseSha),
+          platform: "github",
+          prNumber: 99,
+          prUrl: "https://github.com/org/repo/pull/99",
+          projectCwd: mainDir,
+          targetBranch: "main",
+          exec: failIfExecCalled,
+          now: () => NOW,
+        }),
+      /保护分支/,
+    );
+  }
+
+  await assert.rejects(
+    () =>
+      mergePrAndCleanup({
+        run: makeDeliverableRun(worktreeDir, branch, baseSha),
+        platform: "gitea",
+        prNumber: 99,
+        prUrl: "https://git.example.com/org/repo/pulls/99",
+        projectCwd: mainDir,
+        targetBranch: branch,
+        exec: failIfExecCalled,
+        now: () => NOW,
+      }),
+    /目标分支.*相同/,
+  );
+
+  await assert.rejects(
+    () =>
+      mergePrAndCleanup({
+        run: { ...makeDeliverableRun(worktreeDir, branch, baseSha), executionKind: "ops-local" },
+        platform: "github",
+        prNumber: 99,
+        prUrl: "https://github.com/org/repo/pull/99",
+        projectCwd: mainDir,
+        targetBranch: "main",
+        exec: failIfExecCalled,
+        now: () => NOW,
+      }),
+    /运维\/调研任务/,
+  );
+
+  assert.equal(execCalls, 0, "refused mergePrAndCleanup must never invoke gh, gt, or git delete");
+});
+
+test("mergePrAndCleanup enforces strict pre-merge SHA/branch/target/CI gate and --match-head-commit for stopAt=merge on GitHub", async (t) => {
+  const { mainDir, worktreeDir, baseSha, branch } = await createRepoWithWorktree(t, "factory/stop-at-merge-gh");
+  await writeFile(join(worktreeDir, "feat.ts"), "export const ok = true;\n", "utf8");
+  await runGit(worktreeDir, ["add", "feat.ts"]);
+  await runGit(worktreeDir, ["commit", "-m", "feat: stopAt merge commit"]);
+  const headSha = await runGit(worktreeDir, ["rev-parse", "HEAD"]);
+  const otherSha = "f".repeat(40);
+
+  const makeGateExec = (
+    viewPayload: unknown | Error,
+    mergeError?: Error,
+  ): { calls: Array<{ command: string; args: readonly string[] }>; exec: DeliveryCommandRunner } => {
+    const calls: Array<{ command: string; args: readonly string[] }> = [];
+    const exec: DeliveryCommandRunner = async (command, args, cwd) => {
+      calls.push({ command, args });
+      if (command === "gh" && args[0] === "pr" && args[1] === "view") {
+        assert.deepEqual(args, [
+          "pr",
+          "view",
+          "101",
+          "--json",
+          "headRefOid,headRefName,baseRefName,statusCheckRollup,state",
+        ]);
+        if (viewPayload instanceof Error) throw viewPayload;
+        return { stdout: typeof viewPayload === "string" ? viewPayload : JSON.stringify(viewPayload), stderr: "" };
+      }
+      if (command === "gh" && args[0] === "pr" && args[1] === "merge") {
+        if (mergeError) throw mergeError;
+        return { stdout: "Merged\n", stderr: "" };
+      }
+      if (command === "git" && args.includes("push") && args.includes("--delete")) {
+        return { stdout: "deleted\n", stderr: "" };
+      }
+      return { stdout: `${await runGit(cwd, args)}\n`, stderr: "" };
+    };
+    return { calls, exec };
+  };
+
+  const validSnapshot = {
+    headRefOid: headSha,
+    headRefName: branch,
+    baseRefName: "main",
+    state: "OPEN",
+    statusCheckRollup: [
+      { name: "typecheck", status: "COMPLETED", conclusion: "SUCCESS" },
+      { name: "docs-only", status: "COMPLETED", conclusion: "SKIPPED" },
+    ],
+  };
+
+  // Mismatches & unverified CI must block BEFORE gh pr merge and keep worktree intact
+  const blockedCases: Array<{ label: string; payload: unknown | Error; pattern: RegExp }> = [
+    {
+      label: "missing PR state",
+      payload: {
+        headRefOid: headSha,
+        headRefName: branch,
+        baseRefName: "main",
+        statusCheckRollup: validSnapshot.statusCheckRollup,
+      },
+      pattern: /非 OPEN/,
+    },
+    {
+      label: "blank PR state",
+      payload: { ...validSnapshot, state: "  " },
+      pattern: /非 OPEN/,
+    },
+    {
+      label: "closed PR state",
+      payload: { ...validSnapshot, state: "CLOSED" },
+      pattern: /CLOSED.*非 OPEN/,
+    },
+    {
+      label: "merged PR state",
+      payload: { ...validSnapshot, state: "MERGED" },
+      pattern: /MERGED.*非 OPEN/,
+    },
+    {
+      label: "headRefOid mismatch",
+      payload: { ...validSnapshot, headRefOid: otherSha },
+      pattern: /远端提交.*不一致/,
+    },
+    {
+      label: "headRefName mismatch",
+      payload: { ...validSnapshot, headRefName: "factory/other" },
+      pattern: /源分支.*不一致/,
+    },
+    {
+      label: "baseRefName mismatch",
+      payload: { ...validSnapshot, baseRefName: "release" },
+      pattern: /目标分支.*不一致/,
+    },
+    {
+      label: "empty CI rollup",
+      payload: { ...validSnapshot, statusCheckRollup: [] },
+      pattern: /最新 CI 未确切通过/,
+    },
+    {
+      label: "only SKIPPED/NEUTRAL checks",
+      payload: {
+        ...validSnapshot,
+        statusCheckRollup: [
+          { name: "docs-only", status: "COMPLETED", conclusion: "SKIPPED" },
+          { name: "advisory", status: "COMPLETED", conclusion: "NEUTRAL" },
+        ],
+      },
+      pattern: /最新 CI 未确切通过/,
+    },
+    {
+      label: "pending CI check",
+      payload: {
+        ...validSnapshot,
+        statusCheckRollup: [{ name: "e2e", status: "IN_PROGRESS", conclusion: null }],
+      },
+      pattern: /最新 CI 未确切通过/,
+    },
+    {
+      label: "failed CI check",
+      payload: {
+        ...validSnapshot,
+        statusCheckRollup: [{ name: "lint", status: "COMPLETED", conclusion: "FAILURE" }],
+      },
+      pattern: /最新 CI 未确切通过/,
+    },
+    {
+      label: "gh pr view error",
+      payload: new Error("gh api error"),
+      pattern: /合并前查询 GitHub PR 状态失败/,
+    },
+    {
+      label: "malformed JSON",
+      payload: "not-json",
+      pattern: /无法解析 GitHub PR 状态输出/,
+    },
+  ];
+
+  for (const item of blockedCases) {
+    const { calls, exec } = makeGateExec(item.payload);
+    await assert.rejects(
+      () =>
+        mergePrAndCleanup({
+          run: { ...makeDeliverableRun(worktreeDir, branch, baseSha), stopAt: "merge", worktreeIsolated: true },
+          platform: "github",
+          prNumber: 101,
+          prUrl: "https://github.com/org/repo/pull/101",
+          projectCwd: mainDir,
+          targetBranch: "main",
+          exec,
+          now: () => NOW,
+        }),
+      item.pattern,
+      `stopAt=merge must block on ${item.label}`,
+    );
+    assert.equal(
+      calls.some((c) => c.command === "gh" && c.args[1] === "merge"),
+      false,
+      `gh pr merge must not run on ${item.label}`,
+    );
+    assert.equal(await pathExists(worktreeDir), true, `worktree must survive blocked merge (${item.label})`);
+  }
+
+  // Non-isolated worktree must also be blocked under stopAt=merge
+  {
+    const { calls, exec } = makeGateExec(validSnapshot);
+    await assert.rejects(
+      () =>
+        mergePrAndCleanup({
+          run: { ...makeDeliverableRun(worktreeDir, branch, baseSha), stopAt: "merge", worktreeIsolated: false },
+          platform: "github",
+          prNumber: 101,
+          prUrl: "https://github.com/org/repo/pull/101",
+          projectCwd: mainDir,
+          targetBranch: "main",
+          exec,
+          now: () => NOW,
+        }),
+      /非隔离工作区/,
+    );
+    assert.equal(calls.length, 0);
+  }
+
+  // Concurrent head push failure from gh pr merge --match-head-commit aborts before cleanup
+  {
+    const { calls, exec } = makeGateExec(validSnapshot, new Error("Head branch was modified"));
+    await assert.rejects(
+      () =>
+        mergePrAndCleanup({
+          run: { ...makeDeliverableRun(worktreeDir, branch, baseSha), stopAt: "merge", worktreeIsolated: true },
+          platform: "github",
+          prNumber: 101,
+          prUrl: "https://github.com/org/repo/pull/101",
+          projectCwd: mainDir,
+          targetBranch: "main",
+          exec,
+          now: () => NOW,
+        }),
+      /Head branch was modified/,
+    );
+    assert.equal(calls.some((c) => c.command === "git" && c.args.includes("--delete")), false);
+    assert.equal(await pathExists(worktreeDir), true);
+  }
+
+  // Verified stopAt=merge locks exact commit via --match-head-commit
+  {
+    const { calls, exec } = makeGateExec(validSnapshot);
+    const delivery = await mergePrAndCleanup({
+      run: { ...makeDeliverableRun(worktreeDir, branch, baseSha), stopAt: "merge", worktreeIsolated: true },
+      platform: "github",
+      prNumber: 101,
+      prUrl: "https://github.com/org/repo/pull/101",
+      projectCwd: mainDir,
+      targetBranch: "main",
+      mergeMethod: "squash",
+      deleteRemoteBranch: true,
+      cleanupWorktree: true,
+      exec,
+      now: () => NOW,
+    });
+    assert.equal(delivery.merged, true);
+    assert.equal(delivery.commitSha, headSha);
+    const viewIndex = calls.findIndex((c) => c.command === "gh" && c.args[1] === "view");
+    const mergeIndex = calls.findIndex((c) => c.command === "gh" && c.args[1] === "merge");
+    assert.ok(viewIndex >= 0 && mergeIndex > viewIndex, "gh pr view must execute before gh pr merge");
+    assert.deepEqual(calls[mergeIndex]?.args, ["pr", "merge", "101", "--squash", "--match-head-commit", headSha]);
+  }
+});
+
+test("mergePrAndCleanup halts Gitea auto-merge for stopAt=merge while preserving legacy Gitea merge flow", async (t) => {
+  const { mainDir, worktreeDir, baseSha, branch } = await createRepoWithWorktree(t, "factory/stop-at-merge-gt");
+  let previewReleased = 0;
+  const blockedCalls: Array<{ command: string; args: readonly string[] }> = [];
+
+  await assert.rejects(
+    () =>
+      mergePrAndCleanup({
+        run: { ...makeDeliverableRun(worktreeDir, branch, baseSha), stopAt: "merge", worktreeIsolated: true },
+        platform: "gitea",
+        prNumber: 19,
+        prUrl: "https://git.example.com/org/repo/pulls/19",
+        projectCwd: mainDir,
+        targetBranch: "main",
+        onReleasePreview: async () => {
+          previewReleased += 1;
+        },
+        exec: async (command, args) => {
+          blockedCalls.push({ command, args });
+          throw new Error(`Should not execute ${command} ${args.join(" ")}`);
+        },
+        now: () => NOW,
+      }),
+    /Gitea.*SHA.*人工/,
+  );
+  assert.equal(blockedCalls.length, 0, "Gitea stopAt=merge must halt before running gt or git cleanup");
+  assert.equal(previewReleased, 0);
+  assert.equal(await pathExists(worktreeDir), true);
+
+  // Legacy run (stopAt: null) continues using existing gt pr merge flow untouched
+  const legacyCalls: Array<{ command: string; args: readonly string[] }> = [];
+  const legacyDelivery = await mergePrAndCleanup({
+    run: { ...makeDeliverableRun(worktreeDir, branch, baseSha), stopAt: null, worktreeIsolated: true },
+    platform: "gitea",
+    prNumber: 19,
+    prUrl: "https://git.example.com/org/repo/pulls/19",
+    projectCwd: mainDir,
+    targetBranch: "main",
+    mergeMethod: "squash",
+    deleteRemoteBranch: true,
+    cleanupWorktree: true,
+    exec: async (command, args, cwd) => {
+      legacyCalls.push({ command, args });
+      if (command === "gt") {
+        assert.deepEqual(args, ["pr", "merge", "19", "--style", "squash", "--delete-branch"]);
+        return { stdout: "Merged\n", stderr: "" };
+      }
+      if (command === "git" && args.includes("push") && args.includes("--delete")) {
+        return { stdout: "deleted\n", stderr: "" };
+      }
+      return { stdout: `${await runGit(cwd, args)}\n`, stderr: "" };
+    },
+    now: () => NOW,
+  });
+  assert.equal(legacyDelivery.merged, true);
+  assert.equal(legacyDelivery.prPlatform, "gitea");
+  assert.equal(legacyDelivery.worktreeCleaned, true);
+  assert.equal(legacyCalls.some((c) => c.command === "gt" && c.args[1] === "merge"), true);
+});
+
+test("keep-branch enforces isolated worktree, branch ownership, protected branch, and drift guards for conversation runs without touching legacy runs", async (t) => {
+  const { rootDir, mainDir, worktreeDir, baseSha, branch } = await createRepoWithWorktree(t, "factory/keep-conv-ok");
+  await writeFile(join(mainDir, "main-untracked.txt"), "must not be staged or committed\n", "utf8");
+  const mainHeadBefore = await runGit(mainDir, ["rev-parse", "HEAD"]);
+
+  let unexpectedExecCalls = 0;
+  const failIfExecCalled: DeliveryCommandRunner = async (command, args) => {
+    unexpectedExecCalls += 1;
+    throw new Error(`Should not execute ${command} ${args.join(" ")}`);
+  };
+
+  // Triggered by stopAt non-null: reject main repo with zero git add/commit side effects
+  await assert.rejects(
+    () =>
+      deliverRun({
+        run: { ...makeDeliverableRun(mainDir, "main", baseSha), stopAt: "preview" },
+        mode: "keep-branch",
+        exec: failIfExecCalled,
+        now: () => NOW,
+      }),
+    /主仓库/,
+  );
+
+  // Triggered by originAgentId non-empty (even when stopAt is null): reject main repo & non-isolated flag
+  await assert.rejects(
+    () =>
+      deliverRun({
+        run: { ...makeDeliverableRun(mainDir, "main", baseSha), stopAt: null, originAgentId: "agent-lead-1" },
+        mode: "keep-branch",
+        projectCwd: mainDir,
+        exec: failIfExecCalled,
+        now: () => NOW,
+      }),
+    /主仓库/,
+  );
+
+  await assert.rejects(
+    () =>
+      deliverRun({
+        run: {
+          ...makeDeliverableRun(worktreeDir, branch, baseSha),
+          stopAt: "pr",
+          worktreeIsolated: false,
+        },
+        mode: "keep-branch",
+        projectCwd: mainDir,
+        exec: failIfExecCalled,
+        now: () => NOW,
+      }),
+    /非隔离工作区/,
+  );
+
+  // Reject branch drift (expected run.branch differs from worktree HEAD branch) before git add
+  await writeFile(join(worktreeDir, "drifted-edit.txt"), "uncommitted change\n", "utf8");
+  const wtHeadBefore = await runGit(worktreeDir, ["rev-parse", "HEAD"]);
+  await assert.rejects(
+    () =>
+      deliverRun({
+        run: { ...makeDeliverableRun(worktreeDir, "factory/other-branch", baseSha), stopAt: "preview" },
+        mode: "keep-branch",
+        projectCwd: mainDir,
+        exec: failIfExecCalled,
+        now: () => NOW,
+      }),
+    /分支不匹配/,
+  );
+  assert.equal(await runGit(worktreeDir, ["rev-parse", "HEAD"]), wtHeadBefore);
+  assert.equal(await runGit(worktreeDir, ["diff", "--cached", "--name-only"]), "");
+
+  // Reject protected branch in isolated worktree before git add
+  const protectedWt = join(rootDir, "wt-keep-develop");
+  await runGit(mainDir, ["worktree", "add", "-b", "develop", protectedWt, "main"]);
+  await writeFile(join(protectedWt, "protected-edit.txt"), "do not commit on develop\n", "utf8");
+  const protectedHeadBefore = await runGit(protectedWt, ["rev-parse", "HEAD"]);
+  await assert.rejects(
+    () =>
+      deliverRun({
+        run: { ...makeDeliverableRun(protectedWt, "develop", baseSha), originAgentId: "agent-lead-1" },
+        mode: "keep-branch",
+        projectCwd: mainDir,
+        exec: failIfExecCalled,
+        now: () => NOW,
+      }),
+    /保护分支/,
+  );
+  assert.equal(await runGit(protectedWt, ["rev-parse", "HEAD"]), protectedHeadBefore);
+  assert.equal(await runGit(protectedWt, ["diff", "--cached", "--name-only"]), "");
+
+  // Verify main repo had zero side effects across all rejections
+  assert.equal(unexpectedExecCalls, 0);
+  assert.equal(await runGit(mainDir, ["rev-parse", "HEAD"]), mainHeadBefore);
+  assert.equal(await runGit(mainDir, ["diff", "--cached", "--name-only"]), "");
+  assert.match(await runGit(mainDir, ["status", "--porcelain"]), /main-untracked\.txt/);
+
+  // Happy path for conversation run (stopAt + originAgentId) on valid isolated worktree
+  const kept = await deliverRun({
+    run: {
+      ...makeDeliverableRun(worktreeDir, branch, baseSha),
+      stopAt: "preview",
+      originAgentId: "agent-lead-1",
+      worktreeIsolated: true,
+    },
+    mode: "keep-branch",
+    projectCwd: mainDir,
+    cleanupWorktree: false,
+    now: () => NOW,
+  });
+  assert.equal(kept.mode, "keep-branch");
+  assert.equal(kept.targetBranch, branch);
+  assert.notEqual(kept.commitSha, wtHeadBefore);
+  assert.equal(await runGit(mainDir, ["rev-parse", "HEAD"]), mainHeadBefore, "main repo HEAD must remain untouched");
+  assert.equal(await runGit(worktreeDir, ["status", "--porcelain"]), "");
+
+  // Detached HEAD in worktree is also rejected for conversation runs
+  await runGit(worktreeDir, ["checkout", "--detach", "HEAD"]);
+  await assert.rejects(
+    () =>
+      deliverRun({
+        run: { ...makeDeliverableRun(worktreeDir, branch, baseSha), branch: null, stopAt: "preview" },
+        mode: "keep-branch",
+        projectCwd: mainDir,
+        exec: failIfExecCalled,
+        now: () => NOW,
+      }),
+    /游离 HEAD/,
+  );
+});
+
+test("reconcileInterruptedGitRun matches verified same-repo OPEN PR and safely holds on negative/untrusted conditions", { timeout: 10_000 }, async (t) => {
+  const { rootDir, mainDir, worktreeDir, baseSha, branch } = await createRepoWithWorktree(t, "factory/reconcile-58");
+  await runGit(mainDir, ["remote", "add", "origin", "https://github.com/poyokon/paseo-plus.git"]);
+
+  const makeRun = (overrides: Record<string, unknown> = {}) => ({
+    id: "81316979-test-run",
+    cwd: worktreeDir,
+    branch,
+    baseSha,
+    executionKind: "git-code" as const,
+    worktreeIsolated: true,
+    build: null,
+    review: null,
+    prNumber: null,
+    prUrl: null,
+    repos: [],
+    ...overrides,
+  });
+
+  const makeRealGitExec = (ghHandler: (args: readonly string[]) => Promise<{ stdout: string; stderr: string }>): DeliveryCommandRunner => {
+    return async (command, args, cwd) => {
+      if (command === "git") {
+        const res = await execFileAsync("git", [...args], {
+          cwd,
+          env: {
+            PATH: process.env.PATH ?? "/usr/bin:/bin",
+            HOME: process.env.HOME ?? tmpdir(),
+            GIT_TERMINAL_PROMPT: "0",
+          },
+        });
+        return { stdout: res.stdout, stderr: res.stderr };
+      }
+      if (command === "gh") {
+        return ghHandler(args);
+      }
+      throw new Error(`Unexpected command ${command}`);
+    };
+  };
+
+  const missingRes = await reconcileInterruptedGitRun({
+    run: makeRun({ cwd: join(rootDir, "does-not-exist") }),
+  });
+  assert.equal(missingRes.outcome, "hold");
+
+  // 2. Clean worktree at exact baseSha (no new commits) -> no_op
+  const noCommitsRes = await reconcileInterruptedGitRun({
+    run: makeRun(),
+    expectedProjectCwd: mainDir,
+    exec: makeRealGitExec(async () => {
+      throw new Error("gh must not be called when there are no new commits");
+    }),
+  });
+  assert.deepEqual(noCommitsRes, { outcome: "no_op", reason: "no_new_commits" });
+
+  // 3. Multi-repo -> hold/multi_repo
+  const multiRes = await reconcileInterruptedGitRun({
+    run: makeRun({ repos: [{ projectId: "a" } as never, { projectId: "b" } as never] }),
+  });
+  assert.equal(multiRes.outcome, "hold");
+  assert.equal(multiRes.reason, "multi_repo");
+
+  // 4. Non-isolated -> hold/non_isolated
+  const nonIsoRes = await reconcileInterruptedGitRun({
+    run: makeRun({ worktreeIsolated: false }),
+  });
+  assert.equal(nonIsoRes.outcome, "hold");
+  assert.equal(nonIsoRes.reason, "non_isolated");
+
+  // 5. Ownership mismatch (expectedProjectCwd differs) -> hold/ownership_mismatch
+  const wrongOwnerRes = await reconcileInterruptedGitRun({
+    run: makeRun(),
+    expectedProjectCwd: join(rootDir, "other-repo"),
+  });
+  assert.equal(wrongOwnerRes.outcome, "hold");
+  assert.equal(wrongOwnerRes.reason, "ownership_mismatch");
+
+  // 6. Main repo path directly (not linked worktree) -> hold/ownership_invalid
+  const mainRepoRes = await reconcileInterruptedGitRun({
+    run: makeRun({ cwd: mainDir, branch: "factory/other" }),
+    projectCwd: mainDir,
+  });
+  assert.equal(mainRepoRes.outcome, "hold");
+  assert.equal(mainRepoRes.reason, "ownership_invalid");
+
+  // 7. Dirty worktree -> hold/dirty_worktree
+  await writeFile(join(worktreeDir, "uncommitted.txt"), "wip\n", "utf8");
+  const dirtyRes = await reconcileInterruptedGitRun({
+    run: makeRun(),
+    expectedProjectCwd: mainDir,
+  });
+  assert.equal(dirtyRes.outcome, "hold");
+  assert.equal(dirtyRes.reason, "dirty_worktree");
+
+  // Commit the file -> now clean with 1 new commit
+  await runGit(worktreeDir, ["add", "uncommitted.txt"]);
+  await runGit(worktreeDir, ["commit", "-m", "feat: add change"]);
+  const headSha = await runGit(worktreeDir, ["rev-parse", "HEAD"]);
+
+  // 8. Positive: exact sample PR #58 (OPEN, BEHIND, CI passed, no reviewDecision)
+  let ghCalls: string[][] = [];
+  const matchedRes = await reconcileInterruptedGitRun({
+    run: makeRun(),
+    expectedProjectCwd: mainDir,
+    exec: makeRealGitExec(async (args) => {
+      ghCalls.push([...args]);
+      if (args[1] === "list") {
+        return {
+          stdout: JSON.stringify([
+            {
+              number: 58,
+              url: "https://github.com/poyokon/paseo-plus/pull/58",
+              state: "OPEN",
+              headRefName: branch,
+              headRefOid: headSha,
+              baseRefName: "main",
+              mergeStateStatus: "BEHIND",
+              isCrossRepository: false,
+              headRepositoryOwner: { login: "poyokon" },
+              headRepository: { name: "paseo-plus" },
+              reviewDecision: null,
+            },
+          ]),
+          stderr: "",
+        };
+      }
+      return {
+        stdout: JSON.stringify({
+          statusCheckRollup: [
+            { name: "typecheck", status: "COMPLETED", conclusion: "SUCCESS" },
+            { name: "test", status: "COMPLETED", conclusion: "SUCCESS" },
+          ],
+        }),
+        stderr: "",
+      };
+    }),
+  });
+  assert.equal(matchedRes.outcome, "matched_open_pr");
+  assert.equal(matchedRes.evidence.prNumber, 58);
+  assert.equal(matchedRes.evidence.headSha, headSha);
+  assert.equal(matchedRes.evidence.baseSha, baseSha);
+  assert.equal(matchedRes.evidence.targetBranch, "main");
+  assert.equal(matchedRes.evidence.mergeStateStatus, "BEHIND");
+  assert.equal(matchedRes.evidence.ciState, "passed");
+  assert.equal(matchedRes.evidence.reviewDecision, null);
+  assert.ok(matchedRes.evidence.gaps.some((g) => g.includes("submitBuild")));
+  assert.ok(matchedRes.evidence.gaps.some((g) => g.includes("reviewer")));
+  assert.ok(matchedRes.evidence.gaps.some((g) => g.includes("BEHIND")));
+  assert.ok(matchedRes.evidence.gaps.some((g) => g.includes("尚未合并")));
+  assert.deepEqual(matchedRes.evidence.changedFiles, ["uncommitted.txt"]);
+  assert.equal(ghCalls.some((c) => c.includes("--repo") && c.includes("poyokon/paseo-plus")), true);
+
+  // 9. CI query failure -> still matches PR with ciState="unknown" (never fabricates "passed")
+  const ciFailRes = await reconcileInterruptedGitRun({
+    run: makeRun(),
+    expectedProjectCwd: mainDir,
+    exec: makeRealGitExec(async (args) => {
+      if (args[1] === "list") {
+        return {
+          stdout: JSON.stringify([
+            {
+              number: 58,
+              url: "https://github.com/poyokon/paseo-plus/pull/58",
+              state: "OPEN",
+              headRefName: branch,
+              headRefOid: headSha,
+              baseRefName: "main",
+              mergeStateStatus: "CLEAN",
+              isCrossRepository: false,
+              reviewDecision: "APPROVED",
+            },
+          ]),
+          stderr: "",
+        };
+      }
+      throw new Error("gh rate limited");
+    }),
+  });
+  assert.equal(ciFailRes.outcome, "matched_open_pr");
+  assert.equal(ciFailRes.evidence.ciState, "unknown");
+  assert.ok(ciFailRes.evidence.gaps.some((g) => g.includes("CI 未确认通过")));
+
+  // 10. Cross-repo fork PR / foreign URL ignored -> hold/commits_without_pr
+  const forkRes = await reconcileInterruptedGitRun({
+    run: makeRun(),
+    expectedProjectCwd: mainDir,
+    exec: makeRealGitExec(async () => ({
+      stdout: JSON.stringify([
+        {
+          number: 99,
+          url: "https://github.com/evil/paseo-plus/pull/99",
+          state: "OPEN",
+          headRefName: branch,
+          headRefOid: headSha,
+          baseRefName: "main",
+          isCrossRepository: true,
+        },
+      ]),
+      stderr: "",
+    })),
+  });
+  assert.equal(forkRes.outcome, "hold");
+  assert.equal(forkRes.reason, "commits_without_pr");
+
+  // 11. Wrong headRefOid or target branch -> hold/pr_mismatch
+  const headMismatchRes = await reconcileInterruptedGitRun({
+    run: makeRun(),
+    expectedProjectCwd: mainDir,
+    exec: makeRealGitExec(async () => ({
+      stdout: JSON.stringify([
+        {
+          number: 58,
+          url: "https://github.com/poyokon/paseo-plus/pull/58",
+          state: "OPEN",
+          headRefName: branch,
+          headRefOid: "0".repeat(40),
+          baseRefName: "develop",
+          isCrossRepository: false,
+        },
+      ]),
+      stderr: "",
+    })),
+  });
+  assert.equal(headMismatchRes.outcome, "hold");
+  assert.equal(headMismatchRes.reason, "pr_mismatch");
+  assert.match(headMismatchRes.summary, /HEAD 不一致.*目标分支不一致/);
+
+  // 12. MERGED PR -> hold/pr_not_open (never fabricates merged!)
+  const mergedPrRes = await reconcileInterruptedGitRun({
+    run: makeRun(),
+    expectedProjectCwd: mainDir,
+    exec: makeRealGitExec(async () => ({
+      stdout: JSON.stringify([
+        {
+          number: 58,
+          url: "https://github.com/poyokon/paseo-plus/pull/58",
+          state: "MERGED",
+          headRefName: branch,
+          headRefOid: headSha,
+          baseRefName: "main",
+          isCrossRepository: false,
+        },
+      ]),
+      stderr: "",
+    })),
+  });
+  assert.equal(mergedPrRes.outcome, "hold");
+  assert.equal(mergedPrRes.reason, "pr_not_open");
+  assert.match(mergedPrRes.summary, /MERGED/);
+
+  // 13. Invalid JSON from gh -> hold/pr_query_failed
+  const badJsonRes = await reconcileInterruptedGitRun({
+    run: makeRun(),
+    expectedProjectCwd: mainDir,
+    exec: makeRealGitExec(async () => ({ stdout: "not-json{", stderr: "" })),
+  });
+  assert.equal(badJsonRes.outcome, "hold");
+  assert.equal(badJsonRes.reason, "pr_query_failed");
+
+  // 14. Timeout on hung gh -> hold/timeout without hanging
+  const timeoutRes = await reconcileInterruptedGitRun({
+    run: makeRun(),
+    expectedProjectCwd: mainDir,
+    timeoutMs: 40,
+    exec: makeRealGitExec(async () => new Promise(() => {})),
+  });
+  assert.equal(timeoutRes.outcome, "hold");
+  assert.equal(timeoutRes.reason, "timeout");
+
+  // 15. Gitea remote -> hold/platform_unsupported
+  await runGit(mainDir, ["remote", "set-url", "origin", "https://gitea.local/org/repo.git"]);
+  const giteaRes = await reconcileInterruptedGitRun({
+    run: makeRun(),
+    expectedProjectCwd: mainDir,
+  });
+  assert.equal(giteaRes.outcome, "hold");
+  assert.equal(giteaRes.reason, "platform_unsupported");
+  await runGit(mainDir, ["remote", "set-url", "origin", "https://github.com/poyokon/paseo-plus.git"]);
+
+  // 16. baseSha not ancestor of HEAD (orphan commit) -> hold/base_not_ancestor
+  await runGit(worktreeDir, ["checkout", "--orphan", "temp-orphan"]);
+  await runGit(worktreeDir, ["commit", "-m", "orphan"]);
+  await runGit(worktreeDir, ["branch", "-f", branch, "HEAD"]);
+  await runGit(worktreeDir, ["checkout", branch]);
+  await runGit(worktreeDir, ["branch", "-D", "temp-orphan"]);
+  const nonAncestorRes = await reconcileInterruptedGitRun({
+    run: makeRun(),
+    expectedProjectCwd: mainDir,
+  });
+  assert.equal(nonAncestorRes.outcome, "hold");
+  assert.equal(nonAncestorRes.reason, "base_not_ancestor");
 });

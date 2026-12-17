@@ -498,7 +498,7 @@ export function registerSecretInput(
   });
 
   const removeOpenHook = server.addHook("agent.open.before", async ({ request }) => {
-    if (request.purpose === "history" || request.background) {
+    if (request.purpose === "history" || request.background || request.labels?.["paseo-plus.factory-run"]) {
       return;
     }
 
