@@ -9,10 +9,11 @@ import {
 } from "../../shared/live-speed";
 import { pluginDataFile, writeJsonAtomic } from "../data-dir";
 import { extractSessionId } from "../paseo-session";
-import { MAX_VALID_TURN_MS, validStart } from "./buckets";
+import { MAX_VALID_TURN_MS, MIN_VALID_CALL_MS, validStart } from "./buckets";
 import type { LiveTimingEntry } from "../token-stats/store";
 import { TOKEN_SOURCES, type TokenSource } from "../../shared/token-stats";
 import {
+  MAX_POINT_SPAN_TOKENS,
   NATIVE_LOG_PROVIDERS,
   UnifiedSpeedLedger,
   type LedgerOutputSpan,
@@ -37,6 +38,8 @@ const NATIVE_POLL_MS = 3_000;
 const NATIVE_RESCAN_EVERY = 3;
 const PERSIST_DEBOUNCE_MS = 2_000;
 const MAX_CLOCK_SKEW_MS = 5_000;
+const MAX_LIVE_SPAN_TOK_PER_SEC = 300;
+const HIDDEN_OUTPUT_RATIO = 1.5;
 const SUB_AGENT_TOOL_NAME = /^sub[-_. ]?agent$/i;
 
 type PaseoApi = PluginHandlerContext["paseo"];
@@ -89,7 +92,7 @@ function mapUsage(raw: unknown): UsageSnapshot | null {
 }
 
 function usageSig(u: UsageSnapshot): string {
-  return [u.output, u.input, u.cached, u.ctxUsed, u.ctxMax]
+  return [u.output, u.input, u.cached, u.cacheWrite]
     .map((v) => (v === undefined || v === null ? "" : String(v)))
     .join("|");
 }
@@ -102,62 +105,19 @@ function sessionIdOf(agent: AgentSnapshot): string | null {
   return extractSessionId(agent.runtimeInfo?.sessionId ?? agent.persistence?.sessionId);
 }
 
-function allocateOutputSpans(
-  spanSet: LiveCharSpanSet,
-  totalOutput: number,
-  callAt: number,
-  callStart: number | null,
-  maxObservedOutput?: number,
-): LedgerOutputSpan[] | undefined {
-  const { spans, droppedChars } = spanSet;
-  if (totalOutput <= 0) return undefined;
-  if (spans.length === 0) {
-    return droppedChars > 0 ? [] : undefined;
-  }
-  const single = spans.length === 1 ? spans[0]! : null;
-  const singleMatchesCallRange =
-    single !== null &&
-    droppedChars === 0 &&
-    callAt - single.end <= LIVE_SPEED_BUCKET_MS &&
-    (maxObservedOutput === undefined || maxObservedOutput >= totalOutput) &&
-    callStart !== null &&
-    Math.abs(single.start - callStart) <= LIVE_SPEED_BUCKET_MS;
-  if (singleMatchesCallRange) return undefined;
-
-  const inWindowChars = spans.reduce((sum, s) => sum + s.chars, 0);
-  const totalChars = droppedChars + inWindowChars;
-  if (totalChars <= 0) return droppedChars > 0 ? [] : undefined;
-  const targetTotal =
-    maxObservedOutput !== undefined ? Math.min(totalOutput, Math.max(0, maxObservedOutput)) : totalOutput;
-  if (targetTotal <= 0) return [];
-
-  const out: LedgerOutputSpan[] = [];
-  let accChars = droppedChars;
-  let accTokens = Math.round((droppedChars / totalChars) * targetTotal);
-  for (const span of spans) {
-    accChars += span.chars;
-    const nextTokens = Math.round((accChars / totalChars) * targetTotal);
-    const tokens = Math.max(0, nextTokens - accTokens);
-    accTokens = nextTokens;
-    if (tokens <= 0) continue;
-    const end = Math.min(callAt, Math.max(span.start, span.end));
-    const start = validStart(Math.min(end, span.start), end, MAX_VALID_TURN_MS);
-    out.push({ start, at: end, output: tokens });
-  }
-  return out;
-}
-
 function allocateUntimedOutputs(
   spanSet: LiveCharSpanSet,
   maxOutput: number,
   callAt: number,
   hasTimedSpans: boolean,
-): LedgerUntimedOutput[] | undefined {
+): { untimed?: LedgerUntimedOutput[]; allocated: number; expired: number } {
   const raw = spanSet.untimed ?? [];
   const dropped = spanSet.droppedUntimedTokens ?? 0;
-  if (maxOutput <= 0) return undefined;
+  if (maxOutput <= 0) return { allocated: 0, expired: 0 };
   if (raw.length === 0) {
-    return dropped > 0 ? [] : undefined;
+    return dropped > 0
+      ? { untimed: [], allocated: 0, expired: Math.min(maxOutput, dropped) }
+      : { allocated: 0, expired: 0 };
   }
   const single = raw.length === 1 ? raw[0]! : null;
   if (
@@ -166,24 +126,175 @@ function allocateUntimedOutputs(
     dropped === 0 &&
     callAt - single.at <= LIVE_SPEED_BUCKET_MS
   ) {
-    return undefined;
+    return { allocated: Math.min(maxOutput, single.tokens), expired: 0 };
   }
   const inWindow = raw.reduce((sum, u) => sum + u.tokens, 0);
   const total = dropped + inWindow;
-  if (total <= 0) return dropped > 0 ? [] : undefined;
+  if (total <= 0) return dropped > 0 ? { untimed: [], allocated: 0, expired: 0 } : { allocated: 0, expired: 0 };
   const target = Math.min(maxOutput, total);
   const out: LedgerUntimedOutput[] = [];
   let accWeight = dropped;
-  let accTokens = Math.round((dropped / total) * target);
+  const expired = Math.round((dropped / total) * target);
+  let accTokens = expired;
+  let allocated = 0;
   for (const u of raw) {
     accWeight += u.tokens;
     const nextTokens = Math.round((accWeight / total) * target);
     const tokens = Math.max(0, nextTokens - accTokens);
     accTokens = nextTokens;
     if (tokens <= 0) continue;
+    allocated += tokens;
     out.push({ at: Math.min(callAt, u.at), output: tokens });
   }
-  return out;
+  return { untimed: out, allocated, expired };
+}
+
+function mergeUntimedOutputs(
+  entries: readonly LedgerUntimedOutput[],
+  maxOutput: number,
+  callAt: number,
+): LedgerUntimedOutput[] | undefined {
+  if (entries.length === 0 || maxOutput <= 0) return undefined;
+  const sorted = entries
+    .filter((u) => Number.isFinite(u.at) && u.output > 0)
+    .map((u) => ({ at: Math.max(0, Math.min(callAt, Math.trunc(u.at))), output: Math.trunc(u.output) }))
+    .sort((a, b) => a.at - b.at);
+  if (sorted.length === 0) return undefined;
+  const coalesced: LedgerUntimedOutput[] = [];
+  for (const entry of sorted) {
+    const prev = coalesced[coalesced.length - 1];
+    if (prev && Math.floor(prev.at / LIVE_SPEED_BUCKET_MS) === Math.floor(entry.at / LIVE_SPEED_BUCKET_MS)) {
+      prev.at = Math.max(prev.at, entry.at);
+      prev.output += entry.output;
+    } else {
+      coalesced.push({ ...entry });
+    }
+  }
+  let remaining = maxOutput;
+  const bounded: LedgerUntimedOutput[] = [];
+  for (const entry of coalesced) {
+    if (remaining <= 0) break;
+    const take = Math.min(remaining, entry.output);
+    if (take > 0) {
+      bounded.push({ at: entry.at, output: take });
+      remaining -= take;
+    }
+  }
+  return bounded.length > 0 ? bounded : undefined;
+}
+
+function allocateCallAttribution(options: {
+  spanSet: LiveCharSpanSet;
+  totalOutput: number;
+  callAt: number;
+  callStart: number | null;
+  charsPerToken: number;
+  sawUsage: boolean;
+  constrainToObserved: boolean;
+  unallocatedAt: number;
+}): { spans?: LedgerOutputSpan[]; untimed?: LedgerUntimedOutput[] } {
+  const { spanSet, totalOutput, callAt, callStart, charsPerToken, sawUsage, constrainToObserved, unallocatedAt } = options;
+  const { spans, droppedChars } = spanSet;
+  if (totalOutput <= 0) return {};
+
+  const inWindowChars = spans.reduce((sum, s) => sum + s.chars, 0);
+  const totalChars = droppedChars + inWindowChars;
+  const estObserved = totalChars > 0 ? Math.round(totalChars / charsPerToken) : 0;
+  const hasHiddenExcess = sawUsage && estObserved > 0 && totalOutput > Math.round(estObserved * HIDDEN_OUTPUT_RATIO);
+  const hasUntimedHistory = (spanSet.untimed?.length ?? 0) > 0 || (spanSet.droppedUntimedTokens ?? 0) > 0;
+
+  if (spans.length === 0) {
+    const hasDroppedSpans = droppedChars > 0;
+    const { untimed } = allocateUntimedOutputs(spanSet, totalOutput, callAt, hasDroppedSpans);
+    if (hasDroppedSpans) {
+      return { spans: [], ...(untimed !== undefined ? { untimed } : {}) };
+    }
+    return untimed !== undefined ? { untimed } : {};
+  }
+
+  const single = spans.length === 1 ? spans[0]! : null;
+  const callDurMs = callStart !== null && callAt > callStart ? callAt - callStart : 0;
+  const singleRatePlausible =
+    !sawUsage || (callDurMs >= MIN_VALID_CALL_MS && totalOutput / (callDurMs / 1000) <= MAX_LIVE_SPAN_TOK_PER_SEC);
+  const singleMatchesCallRange =
+    single !== null &&
+    droppedChars === 0 &&
+    !hasUntimedHistory &&
+    !constrainToObserved &&
+    !hasHiddenExcess &&
+    singleRatePlausible &&
+    callAt - single.end <= LIVE_SPEED_BUCKET_MS &&
+    callStart !== null &&
+    Math.abs(single.start - callStart) <= LIVE_SPEED_BUCKET_MS;
+  if (singleMatchesCallRange) return {};
+
+  if (totalChars <= 0) {
+    return droppedChars > 0 ? { spans: [] } : {};
+  }
+
+  const targetSpanTotal =
+    constrainToObserved || hasHiddenExcess ? Math.min(totalOutput, Math.max(0, estObserved)) : totalOutput;
+
+  const outSpans: LedgerOutputSpan[] = [];
+  const extraUntimed: LedgerUntimedOutput[] = [];
+  let accChars = droppedChars;
+  const expiredSpanTokens = targetSpanTotal > 0 ? Math.round((droppedChars / totalChars) * targetSpanTotal) : 0;
+  let accTokens = expiredSpanTokens;
+  let spanAllocated = 0;
+  let extraUntimedTotal = 0;
+
+  if (targetSpanTotal > 0) {
+    for (const span of spans) {
+      accChars += span.chars;
+      const nextTokens = Math.round((accChars / totalChars) * targetSpanTotal);
+      const rawTokens = Math.max(0, nextTokens - accTokens);
+      accTokens = nextTokens;
+      if (rawTokens <= 0) continue;
+      const end = Math.min(callAt, Math.max(span.start, span.end));
+      const start = validStart(Math.min(end, span.start), end, MAX_VALID_TURN_MS);
+      let keepTokens = rawTokens;
+      if (sawUsage) {
+        if (start === null) {
+          if (rawTokens > MAX_POINT_SPAN_TOKENS) keepTokens = 0;
+        } else {
+          const maxByRate = Math.max(1, Math.round(((end - start) / 1000) * MAX_LIVE_SPAN_TOK_PER_SEC));
+          keepTokens = Math.min(rawTokens, maxByRate);
+        }
+      }
+      const excess = rawTokens - keepTokens;
+      if (keepTokens > 0) {
+        outSpans.push({ start, at: end, output: keepTokens });
+        spanAllocated += keepTokens;
+      }
+      if (excess > 0) {
+        extraUntimed.push({ at: end, output: excess });
+        extraUntimedTotal += excess;
+      }
+    }
+  }
+
+  const remainingForHistory = Math.max(0, totalOutput - expiredSpanTokens - spanAllocated - extraUntimedTotal);
+  const existing = allocateUntimedOutputs(spanSet, remainingForHistory, callAt, true);
+  const unallocated = Math.max(
+    0,
+    totalOutput - expiredSpanTokens - existing.expired - spanAllocated - extraUntimedTotal - existing.allocated,
+  );
+  if (unallocated > 0) {
+    extraUntimed.push({ at: Math.min(callAt, unallocatedAt), output: unallocated });
+  }
+  const combinedUntimed = [...(existing.untimed ?? []), ...extraUntimed];
+  const mergedUntimed =
+    combinedUntimed.length > 0
+      ? mergeUntimedOutputs(combinedUntimed, Math.max(0, totalOutput - spanAllocated), callAt)
+      : existing.untimed;
+
+  if (outSpans.length === 0 && mergedUntimed !== undefined && mergedUntimed.length > 0) {
+    return { untimed: mergedUntimed };
+  }
+  return {
+    spans: outSpans,
+    ...(mergedUntimed !== undefined ? { untimed: mergedUntimed } : {}),
+  };
 }
 
 async function readPersistedState(filePath: string): Promise<PersistedLiveSpeed | null> {
@@ -228,6 +339,11 @@ export function registerLiveSpeed(
   const observers = new Map<string, LiveObserver>();
   const subscribers = new Set<Subscriber>();
   const liveStreamSessions = new Set<string>();
+  const agentSessionIds = new Map<string, string>();
+
+  function liveCallSessionId(agentId: string): string {
+    return agentSessionIds.get(agentId) ?? agentId;
+  }
 
   let disposed = false;
   let dirty = false;
@@ -249,6 +365,12 @@ export function registerLiveSpeed(
 
   function registerAgentSessionDirectory(agent: AgentSnapshot): void {
     const sid = sessionIdOf(agent);
+    if (sid) {
+      agentSessionIds.set(agent.id, sid);
+      if (ledger.bindLiveStreamSessionId(agent.provider, agent.id, sid)) {
+        schedulePersist();
+      }
+    }
     recordLiveStreamSession(agent.provider, sid);
     const prev = (agent as unknown as { previousSessions?: unknown }).previousSessions;
     if (Array.isArray(prev)) {
@@ -323,7 +445,12 @@ export function registerLiveSpeed(
 
   const loadReady = Promise.all([
     readPersistedState(stateFile).then((persisted) => {
-      if (!disposed && persisted) ledger.hydrateFromDisk(persisted, Date.now());
+      if (!disposed && persisted) {
+        ledger.hydrateFromDisk(persisted, Date.now());
+        for (const item of ledger.liveStreamSessionKeys()) {
+          recordLiveStreamSession(item.provider, item.sessionId);
+        }
+      }
     }),
     nativeTailer.poll(true),
   ])
@@ -417,13 +544,22 @@ export function registerLiveSpeed(
     const turnTag = state.turnId ?? String(state.startedAt ?? step.endAt);
     const output = Math.round(step.outTokens);
     const start = validStart(step.startAt, step.endAt);
-    const spans = allocateOutputSpans(tracker.stepSpans(step.index), output, step.endAt, start);
+    const { spans, untimed } = allocateCallAttribution({
+      spanSet: tracker.stepSpans(step.index),
+      totalOutput: output,
+      callAt: step.endAt,
+      callStart: start,
+      charsPerToken: ledger.charsPerTokenFor(tracker.model),
+      sawUsage: true,
+      constrainToObserved: step.includesPreTextTime,
+      unallocatedAt: step.endAt,
+    });
     return ledger.upsertCall(
       {
         key: `live:${tracker.agentId}:${turnTag}:step:${step.index}`,
         provider: tracker.provider,
         source: "live-stream",
-        sessionId: tracker.agentId,
+        sessionId: liveCallSessionId(tracker.agentId),
         parentSessionId: null,
         agentId: tracker.agentId,
         model: tracker.model,
@@ -434,6 +570,7 @@ export function registerLiveSpeed(
         cacheWrite: step.cacheWriteTokens + extraCacheWrite,
         output,
         ...(spans !== undefined ? { spans } : {}),
+        ...(untimed !== undefined ? { untimed } : {}),
       },
       Date.now(),
     );
@@ -509,7 +646,7 @@ export function registerLiveSpeed(
               key,
               provider: tracker.provider,
               source: "live-stream",
-              sessionId: tracker.agentId,
+              sessionId: liveCallSessionId(tracker.agentId),
               parentSessionId: null,
               agentId: tracker.agentId,
               model: tracker.model,
@@ -545,27 +682,23 @@ export function registerLiveSpeed(
       !summary.partial && !hasUnattributedUsage && activeMs >= 250
         ? validStart(endedAt - activeMs, endedAt, MAX_VALID_TURN_MS)
         : null;
-    const observedChars =
-      remainderSpans.droppedChars + remainderSpans.spans.reduce((sum, s) => sum + s.chars, 0);
-    const maxObservedOutput =
-      summary.partial || hasUnattributedUsage
-        ? Math.round(observedChars / ledger.charsPerTokenFor(tracker.model))
-        : undefined;
-    const spans = allocateOutputSpans(remainderSpans, remainder, endedAt, start, maxObservedOutput);
-    const spanAllocated = spans ? spans.reduce((sum, s) => sum + s.output, 0) : 0;
-    const untimed = allocateUntimedOutputs(
-      remainderSpans,
-      Math.max(0, remainder - spanAllocated),
-      endedAt,
-      spans !== undefined,
-    );
+    const { spans, untimed } = allocateCallAttribution({
+      spanSet: remainderSpans,
+      totalOutput: remainder,
+      callAt: endedAt,
+      callStart: start,
+      charsPerToken: ledger.charsPerTokenFor(tracker.model),
+      sawUsage: state.sawUsage,
+      constrainToObserved: summary.partial || hasUnattributedUsage,
+      unallocatedAt: state.seededFrom !== null ? Math.min(endedAt, state.seededFrom) : endedAt,
+    });
 
     ledger.upsertCall(
       {
         key,
         provider: tracker.provider,
         source: "live-stream",
-        sessionId: tracker.agentId,
+        sessionId: liveCallSessionId(tracker.agentId),
         parentSessionId: null,
         agentId: tracker.agentId,
         model: tracker.model,
@@ -764,6 +897,7 @@ export function registerLiveSpeed(
           const turnId = "turnId" in ev && typeof ev.turnId === "string" ? ev.turnId : null;
           const kind = ev.type === "turn_completed" ? "completed" : ev.type === "turn_failed" ? "failed" : "canceled";
           const usage = "usage" in ev ? mapUsage(ev.usage) ?? undefined : undefined;
+          if (usage) obs.lastUsageSig = usageSig(usage);
           if (
             tracker.dispatch({
               t: "turn_ended",
@@ -1058,7 +1192,14 @@ export function registerLiveSpeed(
           const currentActiveId = refreshed.agent.activeTurn?.turnId ?? null;
           const sameTurn = currentActiveId === null || turnId === null || currentActiveId === turnId;
           if (sameTurn) {
-            usage = mapUsage(refreshed.agent.lastUsage) ?? undefined;
+            const mapped = mapUsage(refreshed.agent.lastUsage);
+            if (mapped) {
+              const sig = usageSig(mapped);
+              if (sig !== obs.lastUsageSig) {
+                obs.lastUsageSig = sig;
+                usage = mapped;
+              }
+            }
           }
         }
       } catch {

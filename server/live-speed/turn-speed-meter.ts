@@ -4,6 +4,7 @@ import type { LiveSpeedWaiting } from "../../shared/live-speed";
 
 export const DEFAULT_CHARS_PER_TOKEN = 3.6;
 export const DEFAULT_MAX_TOK_PER_SEC = 2_000;
+export const PER_TURN_USAGE_PROVIDERS = new Set(["antigravity"]);
 export const MIN_MEASURABLE_WINDOW_MS = 100;
 export const CAL_MIN = 2;
 export const CAL_MAX = 8;
@@ -126,7 +127,7 @@ export interface TurnMeterState {
 }
 
 export type MeterAction =
-  | { t: "turn_started"; at: number; turnId?: string | null; observedFrom?: number | null }
+  | { t: "turn_started"; at: number; turnId?: string | null; observedFrom?: number | null; resetUsage?: boolean }
   | { t: "text"; at: number; key: string; text: string; kind?: "visible" | "reasoning" }
   | { t: "usage"; at: number; usage: UsageSnapshot; maxTokPerSec?: number }
   | { t: "user_wait_started"; at: number }
@@ -510,14 +511,15 @@ export function reduceMeter(state: TurnMeterState, action: MeterAction): TurnMet
     case "turn_started": {
       const nextId = action.turnId || null;
       if (state.phase === "running" && nextId !== null && nextId === state.turnId) return state;
+      const resetUsage = action.resetUsage === true;
       return {
         ...initialMeterState(),
         textLens: state.textLens,
         textTails: state.textTails,
-        prevUsageOut: state.prevUsageOut,
-        prevUsageIn: state.prevUsageIn,
-        prevUsageCached: state.prevUsageCached,
-        prevUsageCacheWrite: state.prevUsageCacheWrite,
+        prevUsageOut: resetUsage ? 0 : state.prevUsageOut,
+        prevUsageIn: resetUsage ? 0 : state.prevUsageIn,
+        prevUsageCached: resetUsage ? 0 : state.prevUsageCached,
+        prevUsageCacheWrite: resetUsage ? 0 : state.prevUsageCacheWrite,
         thinkingExcluded: state.thinkingExcluded,
         inclusionStreak: state.inclusionStreak,
         phase: "running",
@@ -751,7 +753,11 @@ export class AgentTurnTracker {
 
   dispatch(action: MeterAction): boolean {
     const prev = this.state;
-    const next = reduceMeter(prev, action);
+    const effectiveAction =
+      action.t === "turn_started" && action.resetUsage === undefined && PER_TURN_USAGE_PROVIDERS.has(this.provider)
+        ? { ...action, resetUsage: true }
+        : action;
+    const next = reduceMeter(prev, effectiveAction);
     if (next === prev) return false;
     this.state = next;
 

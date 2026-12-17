@@ -195,7 +195,7 @@ test("turn-speed state machine protects turnId race, subtracts overlapping waits
   let clock = Date.parse("2026-12-06T12:10:00.000Z");
   const calibrations: Array<{ model: string; value: number }> = [];
   const tracker = new turnSpeedMod.AgentTurnTracker(
-    { agentId: "agy-1", provider: "antigravity", model: "gemini-4-neon", title: "Agy" },
+    { agentId: "claude-1", provider: "claude", model: "claude-sonnet", title: "Claude" },
     {
       charsPerToken: () => 3.6,
       learnedCharsPerToken: () => calibrations.at(-1)?.value,
@@ -346,7 +346,7 @@ test("collector exports timing only for the fully observed streamed step and per
     handle() {},
   } as unknown as PluginServerContext;
   const agent = {
-    id: "agy", provider: "antigravity", model: "gemini-4-neon", status: "running",
+    id: "agy", provider: "claude", model: "claude-sonnet", status: "running",
     activeTurn: { turnId: "seeded", startedAt: new Date(base).toISOString() },
   };
   let timeline: (event: unknown) => void = () => assert.fail("timeline listener missing");
@@ -471,7 +471,7 @@ test("collector preserves batched input/cached usage across turns and constrains
     handle() {},
   } as unknown as PluginServerContext;
   const agent = {
-    id: "agy", provider: "antigravity", model: "gemini-4-neon", status: "running",
+    id: "agy", provider: "claude", model: "claude-sonnet", status: "running",
     activeTurn: { turnId: "t1", startedAt: new Date(base).toISOString() },
   };
   let timeline: (event: unknown) => void = () => assert.fail("timeline listener missing");
@@ -597,7 +597,7 @@ test("collector retains late input/cached usage when output settles first and pr
     handle() {},
   } as unknown as PluginServerContext;
   const agent = {
-    id: "agy", provider: "antigravity", model: "gemini-4-neon", status: "running",
+    id: "agy", provider: "claude", model: "claude-sonnet", status: "running",
     activeTurn: { turnId: "rev1", startedAt: new Date(base).toISOString() },
   };
   let timeline: (event: unknown) => void = () => assert.fail("timeline listener missing");
@@ -1925,9 +1925,9 @@ test("seeded turns, mixed unattributed usage, >65m expired spans, and single-spa
     await t.test(`seeded usage preserves visible output across settlement and disk reload (${count} bursts)`, async () => {
       const expected = count * 10;
       const total = expected + 1000;
-      function check(snap: ReturnType<typeof sharedMod.LiveSpeedSnapshotSchema.parse>) {
-        assert.equal(snap.agents[0]!.output10m, expected);
-        assert.equal(snap.providers[0]!.outputWindow, expected);
+      function check(snap: ReturnType<typeof sharedMod.LiveSpeedSnapshotSchema.parse>, settled: boolean) {
+        assert.equal(snap.agents[0]!.output10m, settled ? total : expected);
+        assert.equal(snap.providers[0]!.outputWindow, settled ? total : expected);
         assert.equal(snap.buckets.reduce((sum, bucket) => sum + bucket.outputTokens, 0), expected);
       }
       await runCollectorScenario(`seed-${count}`, async ({ base, setClock, emit, pushAgent, snapFor }) => {
@@ -1937,17 +1937,18 @@ test("seeded turns, mixed unattributed usage, >65m expired spans, and single-spa
           if (count > 1) pushAgent({ lastUsage: { outputTokens: 1000 + i * 10 } });
         }
         setClock(base + 2000 + count * 250);
-        check(await snapFor(30));
+        check(await snapFor(30), false);
         emit({ type: "turn_completed", turnId: "t-seed", usage: { outputTokens: total } });
-        check(await snapFor(30));
+        check(await snapFor(30), true);
       }, {}, (saved, at) => {
         assert.equal(saved.liveCalls.length, 1);
         const call = saved.liveCalls[0]!;
         assert.equal(call.output, total);
         assert.ok(call.spans && call.spans.length <= 960);
+        assert.ok(call.untimed && call.untimed.reduce((sum, u) => sum + u.output, 0) === 1000);
         const restored = new ledgerMod.UnifiedSpeedLedger(at);
         restored.hydrateFromDisk(saved, at);
-        check(restored.buildSnapshot(at, 30, []));
+        check(restored.buildSnapshot(at, 30, []), true);
       });
     });
   }
@@ -2523,4 +2524,645 @@ test("Antigravity parallel GENERIC tool calls spread large step output smoothly,
   assert.equal(idleSnap.agents[0]?.status, "idle");
   assert.equal(idleSnap.now.activeAgents, 0);
   assert.deepEqual(sharedMod.resolveHeadlineRate(idleSnap), { rate: 0, mode: "idle" });
+});
+
+test("Antigravity per-turn ACP usage resets baseline on turn_started across increasing/decreasing turns without losing tokens", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "live-speed-agy-per-turn-"));
+  const originalDir = process.env.PASEO_PLUS_DATA_DIR;
+  process.env.PASEO_PLUS_DATA_DIR = dir;
+  t.after(async () => {
+    if (originalDir === undefined) delete process.env.PASEO_PLUS_DATA_DIR;
+    else process.env.PASEO_PLUS_DATA_DIR = originalDir;
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const base = Date.parse("2026-12-17T02:50:00.000Z");
+  let clock = base;
+  t.mock.method(Date, "now", () => clock);
+  t.mock.method(nativeMod.NativeLogTailer.prototype, "poll", async () => false);
+
+  const timings: LiveTimingEntry[] = [];
+  const liveSteps: Array<{ outTokens: number; decodeMs: number }> = [];
+  const hooks = new Map<string, (event: unknown, context: unknown) => Promise<void>>();
+  const server = {
+    addHook(name: string, handler: (event: unknown, context: unknown) => Promise<void>) {
+      hooks.set(name, handler);
+      return () => hooks.delete(name);
+    },
+    handle() {},
+  } as unknown as PluginServerContext;
+
+  const nativeSid = "7b597500-0727-4007-b33d-bb65a6d83d72";
+  const agent = {
+    id: "5f39e8de-3ee1-40f2-9e01-f9e35176a19f",
+    provider: "antigravity",
+    model: "gemini-4-neon",
+    status: "idle",
+    runtimeInfo: { sessionId: `plugin:${JSON.stringify({ version: 1, data: { sessionId: nativeSid } })}` },
+    lastUsage: { inputTokens: 33_726, cachedInputTokens: 103_061, outputTokens: 3_075 },
+  };
+  let latestAgent: Record<string, unknown> = agent;
+  let timeline: (event: unknown) => void = () => assert.fail("timeline listener missing");
+  let update: (event: unknown) => void = () => assert.fail("snapshot listener missing");
+  const paseo = {
+    agents: {
+      list: async () => ({ entries: [{ agent: latestAgent }], subscription: { release: async () => {} } }),
+      subscribe: () => () => {},
+      ref: () => ({
+        refresh: async () => ({ agent: latestAgent }),
+        subscribe(listener: typeof update) {
+          update = listener;
+          return () => {};
+        },
+        timeline: {
+          subscribe(listener: typeof timeline) {
+            timeline = listener;
+            return Object.assign(() => {}, { ready: Promise.resolve() });
+          },
+        },
+      }),
+    },
+  };
+
+  const cleanup = registerLiveSpeed(server, {
+    onLiveTiming: (entry) => { timings.push(entry); },
+    onLiveStep: (step) => { liveSteps.push({ outTokens: step.outTokens, decodeMs: step.decodeMs }); },
+  });
+
+  const emit = (offsetMs: number, event: unknown) => {
+    clock = base + offsetMs;
+    timeline({ event });
+  };
+  const runTurn = (
+    startOffset: number,
+    turnId: string,
+    usage: { inputTokens: number; cachedInputTokens: number; outputTokens: number },
+    stalePrevUsage?: { inputTokens: number; cachedInputTokens: number; outputTokens: number; contextWindowUsedTokens?: number },
+  ) => {
+    emit(startOffset, { type: "turn_started", turnId });
+    if (stalePrevUsage) {
+      clock = base + startOffset + 100;
+      latestAgent = { ...agent, status: "running", lastUsage: stalePrevUsage };
+      update({ kind: "upsert", agent: latestAgent });
+    }
+    const chars = Math.max(1_000, Math.round(usage.outputTokens * 2));
+    emit(startOffset + 1_000, { type: "timeline", item: { type: "assistant_message", messageId: `${turnId}-m`, text: "a".repeat(Math.floor(chars / 2)) } });
+    emit(startOffset + 60_000, { type: "timeline", item: { type: "assistant_message", messageId: `${turnId}-m`, text: "a".repeat(chars) } });
+    latestAgent = { ...agent, status: "idle", lastUsage: usage };
+    emit(startOffset + 60_500, { type: "turn_completed", turnId, usage });
+  };
+
+  try {
+    await hooks.get("agent.turn.before")!({ agent: latestAgent, turnId: "t1" }, { paseo });
+    await setImmediate();
+
+    // Real 4-turn sequence: 3075 -> 17369 -> 7435 -> 13268 (both increasing and decreasing)
+    runTurn(0, "t1", { inputTokens: 33_726, cachedInputTokens: 103_061, outputTokens: 3_075 });
+    runTurn(
+      100_000,
+      "t2",
+      { inputTokens: 70_064, cachedInputTokens: 538_525, outputTokens: 17_369 },
+      { inputTokens: 33_726, cachedInputTokens: 103_061, outputTokens: 3_075, contextWindowUsedTokens: 150_000 },
+    );
+    runTurn(200_000, "t3", { inputTokens: 16_821, cachedInputTokens: 435_835, outputTokens: 7_435 });
+    runTurn(
+      300_000,
+      "t4",
+      { inputTokens: 25_284, cachedInputTokens: 793_037, outputTokens: 13_268 },
+      { inputTokens: 16_821, cachedInputTokens: 435_835, outputTokens: 7_435, contextWindowUsedTokens: 460_000 },
+    );
+
+    // Mid-turn incremental usage within a single Antigravity turn still diffs properly (500 + 1500 = 2000)
+    emit(400_000, { type: "turn_started", turnId: "t5" });
+    emit(401_000, { type: "timeline", item: { type: "assistant_message", messageId: "t5-a", text: "b".repeat(1_800) } });
+    clock = base + 406_000;
+    latestAgent = { ...agent, status: "running", lastUsage: { inputTokens: 1_000, cachedInputTokens: 0, outputTokens: 500 } };
+    update({ kind: "upsert", agent: latestAgent });
+    emit(407_000, { type: "timeline", item: { type: "assistant_message", messageId: "t5-b", text: "c".repeat(5_400) } });
+    latestAgent = { ...agent, status: "idle", lastUsage: { inputTokens: 3_000, cachedInputTokens: 0, outputTokens: 2_000 } };
+    emit(417_000, { type: "turn_completed", turnId: "t5", usage: { inputTokens: 3_000, cachedInputTokens: 0, outputTokens: 2_000 } });
+
+    // Canceled Turn 6 with stale Turn 5 lastUsage on agent.turn.after must NOT replay Turn 5 tokens
+    emit(500_000, { type: "turn_started", turnId: "t6" });
+    clock = base + 502_000;
+    await hooks.get("agent.turn.after")!({ agent: latestAgent, turnId: "t6", outcome: { kind: "canceled" } }, { paseo });
+
+    assert.deepEqual(
+      timings.map((entry) => entry.output),
+      [3_075, 17_369, 7_435, 13_268, 500, 1_500],
+      "onLiveTiming must receive full per-turn outputs without subtracting previous turns",
+    );
+    assert.deepEqual(
+      liveSteps.map((step) => step.outTokens),
+      [3_075, 17_369, 7_435, 13_268, 500, 1_500],
+      "onLiveStep must receive full per-turn outputs",
+    );
+  } finally {
+    await cleanup();
+  }
+
+  const saved: PersistedLiveSpeed = JSON.parse(await readFile(join(dir, "live-speed.json"), "utf8"));
+  assert.deepEqual(
+    saved.liveCalls.map((c) => [c.key, c.sessionId, c.input, c.cacheRead, c.output]),
+    [
+      [`live:${agent.id}:t1:step:0`, nativeSid, 33_726, 103_061, 3_075],
+      [`live:${agent.id}:t2:step:0`, nativeSid, 70_064, 538_525, 17_369],
+      [`live:${agent.id}:t3:step:0`, nativeSid, 16_821, 435_835, 7_435],
+      [`live:${agent.id}:t4:step:0`, nativeSid, 25_284, 793_037, 13_268],
+      [`live:${agent.id}:t5:step:0`, nativeSid, 1_000, 0, 500],
+      [`live:${agent.id}:t5:step:1`, nativeSid, 2_000, 0, 1_500],
+    ],
+  );
+});
+
+test("archived Antigravity session persisted in live-speed.json is not double-counted by NativeLogTailer after plugin reload", async (t) => {
+  const home = await mkdtemp(join(await realpath(tmpdir()), "live-speed-archived-reload-"));
+  const dataDir = join(home, "data");
+  const agyHome = join(home, "agy");
+  const brain = join(agyHome, "brain");
+  const originalDataDir = process.env.PASEO_PLUS_DATA_DIR;
+  const originalAgyHome = process.env.ANTIGRAVITY_HOME;
+  const originalCodexHome = process.env.CODEX_HOME;
+  const originalPiDir = process.env.PI_CODING_AGENT_DIR;
+  const originalPiSessionDir = process.env.PI_CODING_AGENT_SESSION_DIR;
+  t.after(async () => {
+    if (originalDataDir === undefined) delete process.env.PASEO_PLUS_DATA_DIR;
+    else process.env.PASEO_PLUS_DATA_DIR = originalDataDir;
+    if (originalAgyHome === undefined) delete process.env.ANTIGRAVITY_HOME;
+    else process.env.ANTIGRAVITY_HOME = originalAgyHome;
+    if (originalCodexHome === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = originalCodexHome;
+    if (originalPiDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = originalPiDir;
+    if (originalPiSessionDir === undefined) delete process.env.PI_CODING_AGENT_SESSION_DIR;
+    else process.env.PI_CODING_AGENT_SESSION_DIR = originalPiSessionDir;
+    await rm(home, { recursive: true, force: true });
+  });
+
+  process.env.PASEO_PLUS_DATA_DIR = dataDir;
+  process.env.ANTIGRAVITY_HOME = agyHome;
+  process.env.CODEX_HOME = join(home, "empty-codex");
+  process.env.PI_CODING_AGENT_DIR = join(home, "empty-pi");
+  process.env.PI_CODING_AGENT_SESSION_DIR = join(home, "empty-pi-sessions");
+
+  const now = Date.now();
+  const agentId = "a9c4a42b-e926-425b-829b-577bac0fd4b9";
+  const nativeSid = "acb49d58-9f9d-44c8-bcf2-80acb019bab4";
+  const childSid = "c4b11c22-1111-4222-8333-444455556666";
+
+  const writeTranscript = async (id: string, rows: unknown[]) => {
+    const file = join(brain, id, ".system_generated", "logs", "transcript.jsonl");
+    await mkdir(dirname(file), { recursive: true });
+    await writeFile(file, rows.map((r) => JSON.stringify(r)).join("\n") + "\n");
+  };
+
+  // Native transcript for the archived agent (19,150 output tokens)
+  await writeTranscript(nativeSid, [
+    { step_index: 0, type: "USER_INPUT", status: "DONE", created_at: new Date(now - 240_000).toISOString(), content: "run" },
+    { step_index: 1, type: "PLANNER_RESPONSE", status: "DONE", created_at: new Date(now - 230_000).toISOString(), model: "gemini-4-neon-high", input_tokens: 50_000, cache_read_tokens: 200_000, output_tokens: 19_150 },
+    { step_index: 2, type: "GENERIC", status: "DONE", created_at: new Date(now - 100_000).toISOString() },
+  ]);
+  // Swarm child under the archived agent (must STILL be counted, never suppressed)
+  await writeTranscript(childSid, [
+    { step_index: 0, type: "SYSTEM_MESSAGE", status: "DONE", created_at: new Date(now - 180_000).toISOString(), content: `sender=${nativeSid} task` },
+    { step_index: 1, type: "PLANNER_RESPONSE", status: "DONE", created_at: new Date(now - 150_000).toISOString(), model: "gemini-4-neon-high", input_tokens: 5_000, cache_read_tokens: 10_000, output_tokens: 1_200 },
+    { step_index: 2, type: "GENERIC", status: "DONE", created_at: new Date(now - 135_000).toISOString() },
+  ]);
+
+  // Phase 1: Agent completes a turn before being archived (late sessionId binding also tested)
+  let clock = now - 230_000;
+  const nowMock = t.mock.method(Date, "now", () => clock);
+  try {
+    const hooks1 = new Map<string, (event: unknown, context: unknown) => Promise<void>>();
+    const server1 = {
+      addHook(name: string, handler: (event: unknown, context: unknown) => Promise<void>) {
+        hooks1.set(name, handler);
+        return () => hooks1.delete(name);
+      },
+      handle() {},
+    } as unknown as PluginServerContext;
+    let timeline1: (event: unknown) => void = () => assert.fail("timeline missing");
+    let update1: (event: unknown) => void = () => assert.fail("update missing");
+    const agentBase = {
+      id: agentId,
+      provider: "antigravity",
+      model: "gemini-4-neon",
+      status: "running",
+    };
+    const paseo1 = {
+      agents: {
+        list: async () => ({ entries: [], subscription: { release: async () => {} } }),
+        subscribe: () => () => {},
+        ref: () => ({
+          refresh: async () => ({ agent: agentBase }),
+          subscribe(listener: typeof update1) { update1 = listener; return () => {}; },
+          timeline: {
+            subscribe(listener: typeof timeline1) {
+              timeline1 = listener;
+              return Object.assign(() => {}, { ready: Promise.resolve() });
+            },
+          },
+        }),
+      },
+    };
+    const cleanup1 = registerLiveSpeed(server1);
+    try {
+      await hooks1.get("agent.turn.before")!({ agent: agentBase, turnId: "init" }, { paseo: paseo1 });
+      await setImmediate();
+      clock = now - 229_000;
+      timeline1({ event: { type: "timeline", item: { type: "assistant_message", messageId: "m1", text: "a".repeat(30_000) } } });
+      clock = now - 100_000;
+      timeline1({ event: { type: "timeline", item: { type: "assistant_message", messageId: "m1", text: "a".repeat(69_000) } } });
+      timeline1({ event: { type: "turn_completed", turnId: "init", usage: { inputTokens: 50_000, cachedInputTokens: 200_000, outputTokens: 19_150 } } });
+      // Native sessionId arrives via agent snapshot after step settlement -> bindLiveStreamSessionId updates stored call
+      update1({
+        kind: "upsert",
+        agent: {
+          ...agentBase,
+          status: "idle",
+          runtimeInfo: { sessionId: `plugin:${JSON.stringify({ version: 1, data: { sessionId: nativeSid } })}` },
+        },
+      });
+    } finally {
+      await cleanup1();
+    }
+
+    const saved: PersistedLiveSpeed = JSON.parse(await readFile(join(dataDir, "live-speed.json"), "utf8"));
+    assert.equal(saved.liveCalls.length, 1);
+    assert.equal(saved.liveCalls[0]!.sessionId, nativeSid, "persisted live call must record native sessionId");
+    assert.equal(saved.liveCalls[0]!.agentId, agentId);
+
+    // Phase 2: Plugin reloads after agent has been archived (scope: "active" returns empty)
+    clock = now;
+    let watchHandler2:
+      | ((input: { windowMinutes: 30 | 60 }, ctx: { paseo: unknown; push: (s: unknown) => Promise<void>; signal: AbortSignal }) => void)
+      | null = null;
+    const server2 = {
+      addHook: () => () => {},
+      handle(contract: { name?: string }, handler: unknown) {
+        if (contract?.name === "livespeed.updates") watchHandler2 = handler as typeof watchHandler2;
+      },
+    } as unknown as PluginServerContext;
+    const paseo2 = {
+      agents: {
+        list: async () => ({ entries: [], subscription: { release: async () => {} } }),
+        subscribe: () => () => {},
+        ref: () => {
+          throw new Error("should not attach observer for archived agent");
+        },
+      },
+    };
+    const cleanup2 = registerLiveSpeed(server2);
+    try {
+      const snap = await new Promise<ReturnType<typeof sharedMod.LiveSpeedSnapshotSchema.parse>>((resolve) => {
+        const controller = new AbortController();
+        watchHandler2!(
+          { windowMinutes: 30 },
+          {
+            paseo: paseo2,
+            signal: controller.signal,
+            push: async (s) => {
+              controller.abort();
+              resolve(sharedMod.LiveSpeedSnapshotSchema.parse(s));
+            },
+          },
+        );
+      });
+      const agyProvider = snap.providers.find((p) => p.provider === "antigravity");
+      assert.ok(agyProvider);
+      assert.equal(
+        agyProvider.outputWindow,
+        19_150 + 1_200,
+        "archived live-stream session must not be double-counted with native log while preserving swarm child output",
+      );
+      assert.equal(agyProvider.callsWindow, 2, "1 hydrated live-stream call + 1 swarm child native call");
+      assert.equal(snap.agents.length, 1, "archived coordinator and its swarm child merge cleanly onto the same session row");
+      assert.equal(snap.agents[0]!.output10m, 19_150 + 1_200);
+    } finally {
+      await cleanup2();
+    }
+  } finally {
+    nowMock.mock.restore();
+  }
+});
+
+test("multi-step live-stream hidden output and micro-bursts conserve totals in untimed without 500+ tok/s spikes", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "live-speed-span-cap-"));
+  const originalDir = process.env.PASEO_PLUS_DATA_DIR;
+  process.env.PASEO_PLUS_DATA_DIR = dir;
+  t.after(async () => {
+    if (originalDir === undefined) delete process.env.PASEO_PLUS_DATA_DIR;
+    else process.env.PASEO_PLUS_DATA_DIR = originalDir;
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const base = Date.parse("2026-12-17T02:50:50.000Z");
+  let clock = base;
+  t.mock.method(Date, "now", () => clock);
+  t.mock.method(nativeMod.NativeLogTailer.prototype, "poll", async () => false);
+
+  let watchHandler:
+    | ((input: { windowMinutes: 30 | 60 }, ctx: { paseo: unknown; push: (s: unknown) => Promise<void>; signal: AbortSignal }) => void)
+    | null = null;
+  const server = {
+    addHook: () => () => {},
+    handle(contract: { name?: string }, handler: unknown) {
+      if (contract?.name === "livespeed.updates") watchHandler = handler as typeof watchHandler;
+    },
+  } as unknown as PluginServerContext;
+
+  const agent = {
+    id: "agy-multistep",
+    provider: "antigravity",
+    model: "gemini-4-neon",
+    status: "running",
+    activeTurn: { turnId: "t-multi", startedAt: new Date(base).toISOString() },
+  };
+  let timeline: (event: unknown) => void = () => assert.fail("timeline missing");
+  let resolveSub!: () => void;
+  const subReady = new Promise<void>((resolve) => { resolveSub = resolve; });
+  const paseo = {
+    agents: {
+      list: async () => ({ entries: [{ agent }], subscription: { release: async () => {} } }),
+      subscribe: () => () => {},
+      ref: () => ({
+        refresh: async () => ({ agent }),
+        subscribe: () => () => {},
+        timeline: {
+          subscribe(listener: typeof timeline) {
+            timeline = listener;
+            resolveSub();
+            return Object.assign(() => {}, { ready: Promise.resolve() });
+          },
+        },
+      }),
+    },
+  };
+
+  const cleanup = registerLiveSpeed(server);
+  const abort = new AbortController();
+  const snap30 = () =>
+    new Promise<ReturnType<typeof sharedMod.LiveSpeedSnapshotSchema.parse>>((resolve) => {
+      const controller = new AbortController();
+      watchHandler!(
+        { windowMinutes: 30 },
+        {
+          paseo,
+          signal: controller.signal,
+          push: async (s) => {
+            controller.abort();
+            resolve(sharedMod.LiveSpeedSnapshotSchema.parse(s));
+          },
+        },
+      );
+    });
+
+  try {
+    watchHandler!({ windowMinutes: 30 }, { paseo, signal: abort.signal, push: async () => {} });
+    await subReady;
+    await setImmediate();
+
+    clock = base;
+    timeline({ event: { type: "turn_started", turnId: "t-multi" } });
+    // 6 brief <100ms narration chunks separated by tool calls
+    for (let i = 0; i < 6; i++) {
+      const tAt = base + i * 25_000;
+      clock = tAt;
+      timeline({ event: { type: "timeline", item: { type: "assistant_message", messageId: `nar-${i}`, text: "x".repeat(720) } } });
+      timeline({ event: { type: "timeline", item: { type: "tool_call", callId: `tc-${i}`, name: "run_command", status: "running" } } });
+      clock = tAt + 15_000;
+      timeline({ event: { type: "timeline", item: { type: "tool_call", callId: `tc-${i}`, name: "run_command", status: "completed" } } });
+    }
+    // Final visible answer streamed over 8.7s (~10,800 chars -> ~3,000 est tokens at 3.6 cpt, capped <= 300 tok/s = 2,610 tok)
+    clock = base + 240_000;
+    timeline({ event: { type: "timeline", item: { type: "assistant_message", messageId: "final", text: "y".repeat(5_400) } } });
+    clock = base + 248_700;
+    timeline({ event: { type: "timeline", item: { type: "assistant_message", messageId: "final", text: "y".repeat(10_800) } } });
+    clock = base + 249_000;
+    // Turn-end usage includes ~13,000 hidden thinking tokens (total 17,369)
+    timeline({ event: { type: "turn_completed", turnId: "t-multi", usage: { inputTokens: 70_000, cachedInputTokens: 500_000, outputTokens: 17_369 } } });
+
+    const snap = await snap30();
+    assert.equal(snap.providers[0]!.outputWindow, 17_369, "outputWindow must strictly conserve all 17,369 tokens");
+    assert.equal(snap.agents[0]!.output10m, 17_369, "output10m must strictly conserve all 17,369 tokens");
+    assert.ok(snap.peak !== null && snap.peak.outputPerSec <= 300, `peak must stay <= 300 tok/s, got ${snap.peak?.outputPerSec}`);
+  } finally {
+    abort.abort();
+    await cleanup();
+  }
+
+  const saved: PersistedLiveSpeed = JSON.parse(await readFile(join(dir, "live-speed.json"), "utf8"));
+  assert.equal(saved.liveCalls.length, 1);
+  const call = saved.liveCalls[0]!;
+  const spanSum = (call.spans ?? []).reduce((s, sp) => s + sp.output, 0);
+  const untimedSum = (call.untimed ?? []).reduce((s, u) => s + u.output, 0);
+  assert.equal(spanSum + untimedSum, 17_369, "persisted spans + untimed must exactly equal call.output");
+  assert.ok(untimedSum > 10_000, "hidden thinking tokens and oversized micro-bursts must route to untimed");
+  for (const sp of call.spans ?? []) {
+    if (sp.start === null) {
+      assert.ok(sp.output <= 100, `point span must stay <= 100 tokens, got ${sp.output}`);
+    } else {
+      const rate = sp.output / ((sp.at - sp.start) / 1000);
+      assert.ok(rate <= 301, `timed span rate must stay <= 300 tok/s, got ${rate.toFixed(1)}`);
+    }
+  }
+
+  // Legacy persisted live-speed.json with oversized start:null spans is also isolated on hydration
+  const legacyNow = base + 260_000;
+  const legacyLedger = new ledgerMod.UnifiedSpeedLedger(legacyNow);
+  legacyLedger.hydrateFromDisk(
+    {
+      version: 1,
+      calibrations: {},
+      liveCalls: [
+        {
+          key: "live:legacy:t1:step:0",
+          provider: "antigravity",
+          source: "live-stream",
+          sessionId: "legacy-sid",
+          parentSessionId: null,
+          agentId: "legacy-agent",
+          model: "gemini-4-neon",
+          start: legacyNow - 40_000,
+          at: legacyNow - 5_000,
+          input: 1_000,
+          cacheRead: 0,
+          cacheWrite: 0,
+          output: 2_053,
+          spans: [
+            { start: null, at: legacyNow - 30_000, output: 1_053 },
+            { start: legacyNow - 15_000, at: legacyNow - 5_000, output: 1_000 },
+          ],
+        },
+      ],
+    },
+    legacyNow,
+  );
+  const legacySnap = sharedMod.LiveSpeedSnapshotSchema.parse(legacyLedger.buildSnapshot(legacyNow, 30, []));
+  assert.equal(legacySnap.providers[0]!.outputWindow, 2_053);
+  assert.equal(legacySnap.agents[0]!.output10m, 2_053);
+  assert.equal(legacySnap.buckets.reduce((s, b) => s + b.outputTokens, 0), 1_000, "oversized legacy start:null span must not enter buckets");
+});
+
+test("post-reload partial turn conserves full output in output10m and outputWindow without spiking buckets", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "live-speed-partial-conserve-"));
+  const originalDir = process.env.PASEO_PLUS_DATA_DIR;
+  process.env.PASEO_PLUS_DATA_DIR = dir;
+  t.after(async () => {
+    if (originalDir === undefined) delete process.env.PASEO_PLUS_DATA_DIR;
+    else process.env.PASEO_PLUS_DATA_DIR = originalDir;
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const base = Date.parse("2026-12-17T03:12:16.000Z");
+  let clock = base;
+  t.mock.method(Date, "now", () => clock);
+  t.mock.method(nativeMod.NativeLogTailer.prototype, "poll", async () => false);
+
+  let watchHandler:
+    | ((input: { windowMinutes: 30 | 60 }, ctx: { paseo: unknown; push: (s: unknown) => Promise<void>; signal: AbortSignal }) => void)
+    | null = null;
+  const server = {
+    addHook: () => () => {},
+    handle(contract: { name?: string }, handler: unknown) {
+      if (contract?.name === "livespeed.updates") watchHandler = handler as typeof watchHandler;
+    },
+  } as unknown as PluginServerContext;
+
+  const agent = {
+    id: "f3717928-b427-4f05-8a9a-60121ea0813a",
+    provider: "antigravity",
+    model: "gemini-4-neon",
+    status: "running",
+    activeTurn: { turnId: "post-reload", startedAt: new Date(base - 240_000).toISOString() },
+  };
+  let timeline: (event: unknown) => void = () => assert.fail("timeline missing");
+  let resolveRefreshed!: () => void;
+  const refreshedPromise = new Promise<void>((resolve) => { resolveRefreshed = resolve; });
+  const paseo = {
+    agents: {
+      list: async () => ({ entries: [{ agent }], subscription: { release: async () => {} } }),
+      subscribe: () => () => {},
+      ref: () => ({
+        refresh: async () => {
+          resolveRefreshed();
+          return { agent };
+        },
+        subscribe: () => () => {},
+        timeline: {
+          subscribe(listener: typeof timeline) {
+            timeline = listener;
+            return Object.assign(() => {}, { ready: Promise.resolve() });
+          },
+        },
+      }),
+    },
+  };
+
+  const cleanup = registerLiveSpeed(server);
+  const abort = new AbortController();
+  const snap30 = () =>
+    new Promise<ReturnType<typeof sharedMod.LiveSpeedSnapshotSchema.parse>>((resolve) => {
+      const controller = new AbortController();
+      watchHandler!(
+        { windowMinutes: 30 },
+        {
+          paseo,
+          signal: controller.signal,
+          push: async (s) => {
+            controller.abort();
+            resolve(sharedMod.LiveSpeedSnapshotSchema.parse(s));
+          },
+        },
+      );
+    });
+
+  try {
+    watchHandler!({ windowMinutes: 30 }, { paseo, signal: abort.signal, push: async () => {} });
+    await refreshedPromise;
+    await setImmediate();
+
+    // Only 343 tokens observed in the last 22s after reload; total turn output is 23,358
+    clock = base + 12_000;
+    timeline({ event: { type: "timeline", item: { type: "assistant_message", messageId: "p1", text: "a".repeat(184) } } });
+    clock = base + 17_000;
+    timeline({ event: { type: "timeline", item: { type: "assistant_message", messageId: "p2", text: "b".repeat(525) } } });
+    clock = base + 22_000;
+    timeline({ event: { type: "timeline", item: { type: "assistant_message", messageId: "p2", text: "b".repeat(1_051) } } });
+    clock = base + 22_500;
+    timeline({ event: { type: "turn_completed", turnId: "post-reload", usage: { inputTokens: 244_953, cachedInputTokens: 4_098_874, outputTokens: 23_358 } } });
+
+    const snap = await snap30();
+    assert.equal(snap.agents[0]!.output10m, 23_358, "partial turn output10m must conserve all 23,358 tokens");
+    assert.equal(snap.providers[0]!.outputWindow, 23_358, "partial turn outputWindow must conserve all 23,358 tokens");
+    assert.equal(snap.agents[0]!.lastOutputTokens, 23_358);
+    assert.equal(snap.buckets.reduce((s, b) => s + b.outputTokens, 0), 343, "only observed 343 tokens enter 10s buckets");
+    assert.ok((snap.peak?.outputPerSec ?? 0) < 60, `no bucket spike from unallocated partial tokens, got ${snap.peak?.outputPerSec}`);
+  } finally {
+    abort.abort();
+    await cleanup();
+  }
+
+  const saved: PersistedLiveSpeed = JSON.parse(await readFile(join(dir, "live-speed.json"), "utf8"));
+  const restored = new ledgerMod.UnifiedSpeedLedger(base + 25_000);
+  restored.hydrateFromDisk(saved, base + 25_000);
+  const reloaded = sharedMod.LiveSpeedSnapshotSchema.parse(restored.buildSnapshot(base + 25_000, 30, []));
+  assert.equal(reloaded.agents[0]!.output10m, 23_358);
+  assert.equal(reloaded.providers[0]!.outputWindow, 23_358);
+  assert.equal(reloaded.buckets.reduce((s, b) => s + b.outputTokens, 0), 343);
+});
+
+test("active external swarm children clear parent tool wait when producing tokens while preserving permission waits", () => {
+  const now = Date.parse("2026-12-17T03:20:00.000Z");
+  const ledger = new ledgerMod.UnifiedSpeedLedger(now);
+  ledger.updateDirectory({
+    agentId: "agent-coord",
+    sessionId: "coord-sid",
+    workspaceId: "ws-1",
+    provider: "antigravity",
+    model: "gemini-4-neon",
+    title: "Swarm Coord",
+    status: "running",
+  });
+  ledger.updateParentLinks([{ provider: "antigravity", sessionId: "worker-sid", parentSessionId: "coord-sid" }]);
+  ledger.updateActiveExternalSessions([{ provider: "antigravity", sessionId: "worker-sid" }]);
+  ledger.upsertCall(
+    {
+      key: "native:antigravity:agy:worker-sid:1",
+      provider: "antigravity",
+      source: "native-log",
+      sessionId: "worker-sid",
+      parentSessionId: "coord-sid",
+      agentId: null,
+      model: "gemini-4-neon-high",
+      start: now - 30_000,
+      at: now - 2_000,
+      input: 1_000,
+      cacheRead: 0,
+      cacheWrite: 0,
+      output: 6_000,
+    },
+    now,
+  );
+
+  // Parent is waiting on a tool call (e.g. swarm_wait) while child is actively producing 100 tok/s
+  const tracker = new turnSpeedMod.AgentTurnTracker(
+    { agentId: "agent-coord", provider: "antigravity", model: "gemini-4-neon", title: "Swarm Coord", workspaceId: "ws-1" },
+    { charsPerToken: () => 3.6, learnedCharsPerToken: () => undefined, onCalibration: () => {}, now: () => now },
+  );
+  tracker.dispatch({ t: "turn_started", at: now - 40_000, turnId: "t-coord" });
+  tracker.dispatch({ t: "tool_started", at: now - 35_000 });
+
+  const toolSnap = sharedMod.LiveSpeedSnapshotSchema.parse(ledger.buildSnapshot(now, 30, [tracker]));
+  const coordRow = toolSnap.agents[0]!;
+  assert.equal(coordRow.waiting, null, "active external children with recent output must clear parent tool wait");
+  assert.equal(coordRow.liveTokPerSec, 100);
+  assert.deepEqual(sharedMod.resolveAgentDisplayRate(coordRow, now), { rate: 100, mode: "live" });
+  assert.deepEqual(sharedMod.resolveHeadlineRate(toolSnap), { rate: 100, mode: "live" });
+
+  // Permission wait must still take precedence and suppress live rate
+  tracker.dispatch({ t: "user_wait_started", at: now - 1_000 });
+  const permSnap = sharedMod.LiveSpeedSnapshotSchema.parse(ledger.buildSnapshot(now, 30, [tracker]));
+  assert.equal(permSnap.agents[0]!.waiting, "permission");
+  assert.deepEqual(sharedMod.resolveAgentDisplayRate(permSnap.agents[0]!, now), { rate: 0, mode: "idle" });
 });
