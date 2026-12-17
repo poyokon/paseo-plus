@@ -10,6 +10,7 @@ import type {
   FactoryDelivery,
   FactoryPlan,
   FactoryPreview,
+  FactoryRepoTarget,
   FactoryReviewReport,
   FactoryRun,
 } from "../../shared/factory";
@@ -34,6 +35,7 @@ const { FACTORY_MAX_REWORK, FactoryRunSchema } = await import("../../shared/fact
 const {
   NO_CHECK_RUNS_UNVERIFIED_NOTE,
   approvePlan,
+  attachRepoWorktrees,
   attachWorktree,
   bindSlotAgent,
   completeDelivery,
@@ -46,6 +48,7 @@ const {
   recordCheckRun,
   recordDiffStats,
   recordPlan,
+  recordPrOpened,
   recordPreview,
   recordProgress,
   recordReview,
@@ -868,4 +871,305 @@ test("recordDiffStats persists file counts and line totals cleanly across revisi
 
   const cleared = assertValid(recordDiffStats(withStats, null, T2), 2);
   assert.equal(cleared.diffStats, null);
+});
+
+test("multi-repo state transitions: createRun, attachRepoWorktrees, recordDiffStats, recordPreview, recordPrOpened, and completeDelivery", () => {
+  const makeRepo = (overrides: Partial<FactoryRepoTarget> & Pick<FactoryRepoTarget, "projectId" | "projectName" | "alias" | "workspaceId" | "workspaceName" | "cwd">): FactoryRepoTarget => ({
+    role: "service",
+    order: 0,
+    isGitRepo: true,
+    worktreeIsolated: false,
+    branch: "main",
+    baseSha: "a".repeat(40),
+    baseBranch: "main",
+    envTemplates: {},
+    diffStats: null,
+    preview: null,
+    stagingDeployment: null,
+    prUrl: null,
+    prNumber: null,
+    prPlatform: null,
+    merged: false,
+    remoteBranchDeleted: false,
+    worktreeCleaned: false,
+    workspaceArchived: false,
+    previewReleased: false,
+    ...overrides,
+  });
+
+  // Intentionally pass repos out of order to verify createRun sorts them by order
+  const created = assertValid(
+    createRun(
+      {
+        id: "run-multi-1",
+        projectId: "proj-be",
+        projectName: "songjian-api",
+        projectGroupId: "grp-songjian",
+        projectGroupName: "送检系统",
+        workspaceId: "ws-inv-be",
+        workspaceName: "songjian-api (inv)",
+        cwd: "/tmp/inv/be",
+        repos: [
+          makeRepo({
+            projectId: "proj-fe",
+            projectName: "songjian-web",
+            alias: "frontend",
+            role: "frontend",
+            order: 2,
+            workspaceId: "ws-inv-fe",
+            workspaceName: "songjian-web (inv)",
+            cwd: "/tmp/inv/fe",
+            envTemplates: { VITE_API_BASE_URL: "{{backend.previewUrl}}" },
+          }),
+          makeRepo({
+            projectId: "proj-be",
+            projectName: "songjian-api",
+            alias: "backend",
+            role: "backend",
+            order: 0,
+            workspaceId: "ws-inv-be",
+            workspaceName: "songjian-api (inv)",
+            cwd: "/tmp/inv/be",
+          }),
+        ],
+        title: "前后端联动导出",
+        requirement: "后端加导出接口，前端加下载按钮",
+        skipPlanConfirm: true,
+      },
+      T0,
+    ),
+    0,
+  );
+  assert.equal(created.projectGroupId, "grp-songjian");
+  assert.equal(created.projectGroupName, "送检系统");
+  assert.deepEqual(
+    created.repos.map((r) => r.alias),
+    ["backend", "frontend"],
+  );
+
+  const planned = assertValid(recordPlan(created, makePlan({ questions: [] }), T1), 1);
+  assert.equal(planned.phase, "build");
+
+  const attached = assertValid(
+    attachRepoWorktrees(
+      planned,
+      [
+        {
+          projectId: "proj-be",
+          workspaceId: "ws-wt-be",
+          workspaceName: "songjian-api-wt",
+          cwd: "/tmp/wt/be",
+          branch: "factory/export-shared",
+          baseSha: "1".repeat(40),
+        },
+        {
+          projectId: "proj-fe",
+          workspaceId: "ws-wt-fe",
+          workspaceName: "songjian-web-wt",
+          cwd: "/tmp/wt/fe",
+          branch: "factory/export-shared",
+          baseSha: "2".repeat(40),
+        },
+      ],
+      T2,
+    ),
+    2,
+  );
+  assert.equal(attached.worktreeIsolated, true);
+  assert.equal(attached.workspaceId, "ws-wt-be");
+  assert.equal(attached.cwd, "/tmp/wt/be");
+  assert.equal(attached.branch, "factory/export-shared");
+  assert.equal(attached.repos[0]?.worktreeIsolated, true);
+  assert.equal(attached.repos[0]?.cwd, "/tmp/wt/be");
+  assert.equal(attached.repos[0]?.branch, "factory/export-shared");
+  assert.equal(attached.repos[1]?.worktreeIsolated, true);
+  assert.equal(attached.repos[1]?.cwd, "/tmp/wt/fe");
+  assert.equal(attached.repos[1]?.branch, "factory/export-shared");
+  assert.match(attached.events.at(-1)?.detail ?? "", /2 个关联项目/);
+
+  const withStats = assertValid(
+    recordDiffStats(
+      attached,
+      {
+        fileCount: 3,
+        insertions: 60,
+        deletions: 5,
+        files: [
+          { path: "backend/src/export.ts", status: "A", insertions: 40, deletions: 0 },
+          { path: "frontend/src/ExportBtn.tsx", status: "A", insertions: 15, deletions: 0 },
+          { path: "frontend/src/App.tsx", status: "M", insertions: 5, deletions: 5 },
+        ],
+      },
+      T2,
+      {
+        "proj-be": {
+          fileCount: 1,
+          insertions: 40,
+          deletions: 0,
+          files: [{ path: "src/export.ts", status: "A", insertions: 40, deletions: 0 }],
+        },
+        "proj-fe": {
+          fileCount: 2,
+          insertions: 20,
+          deletions: 5,
+          files: [
+            { path: "src/ExportBtn.tsx", status: "A", insertions: 15, deletions: 0 },
+            { path: "src/App.tsx", status: "M", insertions: 5, deletions: 5 },
+          ],
+        },
+      },
+    ),
+    3,
+  );
+  assert.equal(withStats.diffStats?.fileCount, 3);
+  assert.equal(withStats.repos[0]?.diffStats?.fileCount, 1);
+  assert.equal(withStats.repos[0]?.diffStats?.insertions, 40);
+  assert.equal(withStats.repos[1]?.diffStats?.fileCount, 2);
+  assert.equal(withStats.repos[1]?.diffStats?.deletions, 5);
+
+  const backendPreview = makePreview({
+    source: "remote-docker",
+    url: "http://run-multi-1-backend.preview.example.local",
+    note: "Backend ready",
+  });
+  const frontendPreview = makePreview({
+    source: "remote-docker",
+    url: "http://run-multi-1-frontend.preview.example.local",
+    note: "Frontend ready",
+  });
+  const withPreviews = assertValid(
+    recordPreview(
+      withStats,
+      backendPreview,
+      T3,
+      {
+        "proj-be": backendPreview,
+        "proj-fe": frontendPreview,
+      },
+    ),
+    4,
+  );
+  assert.equal(
+    withPreviews.preview?.url,
+    frontendPreview.url,
+    "top-level run.preview must prefer frontend ready preview over backend",
+  );
+  assert.equal(withPreviews.repos[0]?.preview?.url, backendPreview.url);
+  assert.equal(withPreviews.repos[1]?.preview?.url, frontendPreview.url);
+
+  const checked = recordCheckRun(
+    withPreviews,
+    makeCheck({ id: "chk-be", repoId: "proj-be", repoName: "songjian-api" }),
+    undefined,
+    T3,
+  );
+  const built = recordBuild(checked, makeBuild(), T4);
+  const reviewed = recordReview(built, makeReview(), T5);
+
+  const prBeOpened = assertValid(
+    recordPrOpened(
+      reviewed,
+      {
+        repoId: "proj-be",
+        prUrl: "https://github.com/org/songjian-api/pull/101",
+        prNumber: 101,
+        prPlatform: "github",
+      },
+      T5,
+    ),
+    reviewed.revision + 1,
+  );
+  assert.equal(prBeOpened.prUrl, "https://github.com/org/songjian-api/pull/101");
+  assert.equal(prBeOpened.prNumber, 101);
+  assert.equal(prBeOpened.repos[0]?.prNumber, 101);
+  assert.equal(prBeOpened.repos[1]?.prNumber, null);
+
+  const prFeOpened = assertValid(
+    recordPrOpened(
+      prBeOpened,
+      {
+        repoId: "proj-fe",
+        prUrl: "https://github.com/org/songjian-web/pull/202",
+        prNumber: 202,
+        prPlatform: "github",
+      },
+      T5,
+    ),
+    prBeOpened.revision + 1,
+  );
+  assert.equal(
+    prFeOpened.prUrl,
+    "https://github.com/org/songjian-api/pull/101",
+    "companion PR must not overwrite primary run.prUrl",
+  );
+  assert.equal(prFeOpened.repos[0]?.prNumber, 101);
+  assert.equal(prFeOpened.repos[1]?.prNumber, 202);
+  assert.equal(prFeOpened.repos[1]?.prUrl, "https://github.com/org/songjian-web/pull/202");
+
+  const delivered = assertValid(
+    completeDelivery(
+      prFeOpened,
+      prFeOpened.revision,
+      makeDelivery({
+        mode: "push-pr",
+        prUrl: "https://github.com/org/songjian-api/pull/101",
+        prPlatform: "github",
+        prNumber: 101,
+        merged: true,
+        remoteBranchDeleted: true,
+        worktreeCleaned: true,
+        workspaceArchived: true,
+        previewReleased: true,
+        repos: [
+          {
+            projectId: "proj-be",
+            projectName: "songjian-api",
+            alias: "backend",
+            branch: "factory/export-shared",
+            targetBranch: "main",
+            prUrl: "https://github.com/org/songjian-api/pull/101",
+            prPlatform: "github",
+            prNumber: 101,
+            commitSha: "b".repeat(40),
+            merged: true,
+            remoteBranchDeleted: true,
+            worktreeCleaned: true,
+            workspaceArchived: true,
+            previewReleased: true,
+            summary: "已合并 PR #101",
+          },
+          {
+            projectId: "proj-fe",
+            projectName: "songjian-web",
+            alias: "frontend",
+            branch: "factory/export-shared",
+            targetBranch: "main",
+            prUrl: "https://github.com/org/songjian-web/pull/202",
+            prPlatform: "github",
+            prNumber: 202,
+            commitSha: "c".repeat(40),
+            merged: true,
+            remoteBranchDeleted: true,
+            worktreeCleaned: true,
+            workspaceArchived: true,
+            previewReleased: true,
+            summary: "已合并 PR #202",
+          },
+        ],
+        summary: "多仓已按序自动合并并清理",
+      }),
+      T6,
+    ),
+    prFeOpened.revision + 1,
+  );
+  assert.equal(delivered.phase, "done");
+  assert.equal(delivered.status, "done");
+  assert.equal(delivered.delivery?.repos?.length, 2);
+  for (const repo of delivered.repos) {
+    assert.equal(repo.merged, true);
+    assert.equal(repo.remoteBranchDeleted, true);
+    assert.equal(repo.worktreeCleaned, true);
+    assert.equal(repo.workspaceArchived, true);
+    assert.equal(repo.previewReleased, true);
+  }
 });

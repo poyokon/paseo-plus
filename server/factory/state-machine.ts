@@ -6,6 +6,7 @@ import {
   FactoryDeliverySchema,
   FactoryPlanSchema,
   FactoryPreviewSchema,
+  FactoryRepoTargetSchema,
   FactoryReviewReportSchema,
   isFactoryTerminalPhase,
   type FactoryRun,
@@ -18,6 +19,7 @@ import {
   type FactoryPlan,
   type FactoryPrPlatform,
   type FactoryPreview,
+  type FactoryRepoTarget,
   type FactoryReviewReport,
   type FactorySlot,
 } from "../../shared/factory";
@@ -30,9 +32,12 @@ export type CreateRunInput = {
   id: string;
   projectId: string;
   projectName: string;
+  projectGroupId?: string | null;
+  projectGroupName?: string | null;
   workspaceId: string;
   workspaceName: string;
   cwd: string;
+  repos?: FactoryRepoTarget[];
   branch?: string | null;
   baseSha?: string | null;
   executionKind?: FactoryExecutionKind;
@@ -54,6 +59,7 @@ export type CreateRunInput = {
 };
 
 export type AttachWorktreeInput = {
+  projectId?: string;
   workspaceId: string;
   workspaceName: string;
   cwd: string;
@@ -156,14 +162,20 @@ export function createRun(input: CreateRunInput, nowIso: string): FactoryRun {
   const maxRework = input.maxRework ?? FACTORY_MAX_REWORK;
   const parsedApprovedPlan = input.approvedPlan ? FactoryPlanSchema.parse(input.approvedPlan) : null;
   const startsInBuild = Boolean(parsedApprovedPlan);
+  const parsedRepos = (input.repos ?? [])
+    .map((repo) => FactoryRepoTargetSchema.parse(repo))
+    .sort((a, b) => a.order - b.order);
   const run = FactoryRunSchema.parse({
     id: input.id,
     revision: 0,
     projectId: input.projectId,
     projectName: input.projectName,
+    projectGroupId: input.projectGroupId ?? null,
+    projectGroupName: input.projectGroupName ?? null,
     workspaceId: input.workspaceId,
     workspaceName: input.workspaceName,
     cwd: input.cwd,
+    repos: parsedRepos,
     executionKind: input.executionKind ?? parsedApprovedPlan?.executionKind ?? "git-code",
     worktreeIsolated: input.worktreeIsolated ?? false,
     autopilot: input.autopilot ?? false,
@@ -244,14 +256,76 @@ export function attachWorktree(
 ): FactoryRun {
   assertNotTerminal(run);
   const next = cloneNext(run, nowIso);
-  next.workspaceId = worktree.workspaceId;
-  next.workspaceName = worktree.workspaceName;
-  next.cwd = worktree.cwd;
-  next.branch = worktree.branch;
-  next.baseSha = worktree.baseSha ?? null;
-  next.worktreeIsolated = true;
+  const targetProjectId = worktree.projectId ?? next.projectId;
+  if (next.repos.length > 0) {
+    next.repos = next.repos.map((repo) =>
+      repo.projectId === targetProjectId
+        ? {
+            ...repo,
+            workspaceId: worktree.workspaceId,
+            workspaceName: worktree.workspaceName,
+            cwd: worktree.cwd,
+            branch: worktree.branch,
+            baseSha: worktree.baseSha ?? null,
+            isGitRepo: true,
+            worktreeIsolated: true,
+          }
+        : repo,
+    );
+  }
+  if (targetProjectId === next.projectId || next.repos.length <= 1) {
+    next.workspaceId = worktree.workspaceId;
+    next.workspaceName = worktree.workspaceName;
+    next.cwd = worktree.cwd;
+    next.branch = worktree.branch;
+    next.baseSha = worktree.baseSha ?? null;
+    next.worktreeIsolated = true;
+  }
   next.executionKind = "git-code";
   appendEvent(next, "host", "worktree_attached", `已创建隔离工作树并切换至分支 ${worktree.branch}`, nowIso);
+  return next;
+}
+
+export function attachRepoWorktrees(
+  run: FactoryRun,
+  attachments: readonly (AttachWorktreeInput & { projectId: string })[],
+  nowIso: string,
+): FactoryRun {
+  assertNotTerminal(run);
+  const next = cloneNext(run, nowIso);
+  const byProjectId = new Map(attachments.map((item) => [item.projectId, item]));
+  if (next.repos.length > 0) {
+    next.repos = next.repos.map((repo) => {
+      const attached = byProjectId.get(repo.projectId);
+      if (!attached) return repo;
+      return {
+        ...repo,
+        workspaceId: attached.workspaceId,
+        workspaceName: attached.workspaceName,
+        cwd: attached.cwd,
+        branch: attached.branch,
+        baseSha: attached.baseSha ?? null,
+        isGitRepo: true,
+        worktreeIsolated: true,
+      };
+    });
+  }
+  const primary = byProjectId.get(next.projectId) ?? attachments[0];
+  if (primary) {
+    next.workspaceId = primary.workspaceId;
+    next.workspaceName = primary.workspaceName;
+    next.cwd = primary.cwd;
+    next.branch = primary.branch;
+    next.baseSha = primary.baseSha ?? null;
+    next.worktreeIsolated = true;
+  }
+  next.executionKind = "git-code";
+  const branches = [...new Set(attachments.map((item) => item.branch))];
+  const detail =
+    attachments.length > 1
+      ? `已为 ${attachments.length} 个关联项目创建隔离工作树（分支 ${branches.join(", ")}）`
+      : `已创建隔离工作树并切换至分支 ${primary?.branch ?? ""}`;
+  appendEvent(next, "host", "worktree_attached", detail, nowIso);
   return next;
 }
 
@@ -372,21 +446,48 @@ export function revisePlan(
   return next;
 }
 
+function selectPrimaryPreview(
+  repos: readonly FactoryRepoTarget[],
+  field: "preview" | "stagingDeployment",
+  fallback: FactoryPreview | null,
+): FactoryPreview | null {
+  if (repos.length === 0) return fallback;
+  const frontendReady = repos.find((repo) => repo.role === "frontend" && repo[field]?.status === "ready");
+  if (frontendReady?.[field]) return frontendReady[field];
+  const anyReady = [...repos].reverse().find((repo) => repo[field]?.status === "ready");
+  if (anyReady?.[field]) return anyReady[field];
+  const anyPresent = [...repos].reverse().find((repo) => repo[field] !== null);
+  return anyPresent?.[field] ?? fallback;
+}
+
 export function recordPrOpened(
   run: FactoryRun,
-  pr: { prUrl: string | null; prNumber: number | null; prPlatform: FactoryPrPlatform },
+  pr: { prUrl: string | null; prNumber: number | null; prPlatform: FactoryPrPlatform; repoId?: string | null },
   nowIso: string,
 ): FactoryRun {
   assertNotTerminal(run);
   const next = cloneNext(run, nowIso);
-  next.prUrl = pr.prUrl;
-  next.prNumber = pr.prNumber;
-  next.prPlatform = pr.prPlatform;
+  const targetRepo = pr.repoId
+    ? next.repos.find((repo) => repo.projectId === pr.repoId || repo.alias === pr.repoId)
+    : next.repos.find((repo) => repo.projectId === next.projectId) ?? next.repos[0];
+  if (targetRepo) {
+    targetRepo.prUrl = pr.prUrl;
+    targetRepo.prNumber = pr.prNumber;
+    targetRepo.prPlatform = pr.prPlatform;
+  }
+  if (!pr.repoId || targetRepo?.projectId === next.projectId || !next.prUrl) {
+    next.prUrl = pr.prUrl;
+    next.prNumber = pr.prNumber;
+    next.prPlatform = pr.prPlatform;
+  }
+  const repoPrefix = targetRepo && next.repos.length > 1 ? `[${targetRepo.projectName}] ` : "";
   appendEvent(
     next,
     "host",
     "pr_opened",
-    pr.prUrl ? `已创建 PR (${pr.prPlatform})：${pr.prUrl}` : `已推送分支并创建 PR (${pr.prPlatform})`,
+    pr.prUrl
+      ? `${repoPrefix}已创建 PR (${pr.prPlatform})：${pr.prUrl}`
+      : `${repoPrefix}已推送分支并创建 PR (${pr.prPlatform})`,
     nowIso,
   );
   return next;
@@ -430,9 +531,27 @@ export function recordDiffStats(
   run: FactoryRun,
   diffStats: FactoryDiffStats | null,
   nowIso: string,
+  repoDiffStats?: Readonly<Record<string, FactoryDiffStats | null>>,
 ): FactoryRun {
   assertNotTerminal(run);
   const next = cloneNext(run, nowIso);
+  if (repoDiffStats && next.repos.length > 0) {
+    next.repos = next.repos.map((repo) => {
+      if (!(repo.projectId in repoDiffStats)) return repo;
+      const stats = repoDiffStats[repo.projectId];
+      return {
+        ...repo,
+        diffStats: stats
+          ? {
+              fileCount: stats.fileCount,
+              insertions: stats.insertions,
+              deletions: stats.deletions,
+              files: stats.files.slice(0, 60),
+            }
+          : null,
+      };
+    });
+  }
   next.diffStats = diffStats
     ? {
       fileCount: diffStats.fileCount,
@@ -449,6 +568,7 @@ export function recordCheckRun(
   checkRun: FactoryCheckRun,
   preview: FactoryPreview | null | undefined,
   nowIso: string,
+  repoPreviews?: Readonly<Record<string, FactoryPreview>>,
 ): FactoryRun {
   assertNotTerminal(run);
   const parsedCheck = FactoryCheckRunSchema.parse(checkRun);
@@ -457,15 +577,29 @@ export function recordCheckRun(
   if (next.checkRuns.length > MAX_CHECK_RUNS) {
     next.checkRuns.splice(0, next.checkRuns.length - MAX_CHECK_RUNS);
   }
-  if (preview !== undefined) {
-    next.preview = preview ? FactoryPreviewSchema.parse(preview) : null;
+  if (repoPreviews && next.repos.length > 0) {
+    next.repos = next.repos.map((repo) => {
+      const repoPreview = repoPreviews[repo.projectId];
+      return repoPreview ? { ...repo, preview: FactoryPreviewSchema.parse(repoPreview) } : repo;
+    });
+    next.preview = selectPrimaryPreview(next.repos, "preview", next.preview);
+  } else if (preview !== undefined) {
+    const parsedPreview = preview ? FactoryPreviewSchema.parse(preview) : null;
+    next.preview = parsedPreview;
+    if (parsedCheck.repoId && next.repos.length > 0) {
+      next.repos = next.repos.map((repo) =>
+        repo.projectId === parsedCheck.repoId ? { ...repo, preview: parsedPreview } : repo,
+      );
+      next.preview = selectPrimaryPreview(next.repos, "preview", parsedPreview);
+    }
   }
   const verdictText = parsedCheck.exitCode === 0 ? "通过" : `失败 (exit ${parsedCheck.exitCode})`;
+  const repoPrefix = parsedCheck.repoName ? `[${parsedCheck.repoName}] ` : "";
   appendEvent(
     next,
     "host",
     "check_run",
-    `${parsedCheck.command} ${verdictText}：${parsedCheck.summary}`,
+    `${repoPrefix}${parsedCheck.command} ${verdictText}：${parsedCheck.summary}`,
     nowIso,
   );
   return next;
@@ -475,17 +609,29 @@ export function recordPreview(
   run: FactoryRun,
   preview: FactoryPreview,
   nowIso: string,
+  repoPreviews?: Readonly<Record<string, FactoryPreview>>,
 ): FactoryRun {
   assertNotTerminal(run);
   const parsedPreview = FactoryPreviewSchema.parse(preview);
   const next = cloneNext(run, nowIso);
-  next.preview = parsedPreview;
+  if (repoPreviews && next.repos.length > 0) {
+    next.repos = next.repos.map((repo) => {
+      const rp = repoPreviews[repo.projectId];
+      return rp ? { ...repo, preview: FactoryPreviewSchema.parse(rp) } : repo;
+    });
+    next.preview = selectPrimaryPreview(next.repos, "preview", parsedPreview);
+  } else {
+    next.preview = parsedPreview;
+    if (next.repos.length === 1) {
+      next.repos[0] = { ...next.repos[0]!, preview: parsedPreview };
+    }
+  }
   appendEvent(
     next,
     "host",
     "preview_updated",
-    parsedPreview.url
-      ? `预览就绪 (${parsedPreview.source})：${parsedPreview.url}`
+    next.preview?.url
+      ? `预览就绪 (${next.preview.source})：${next.preview.url}`
       : `预览状态：${parsedPreview.status}${parsedPreview.note ? `（${parsedPreview.note}）` : ""}`,
     nowIso,
   );
@@ -498,6 +644,7 @@ export function recordStagingDeployment(
   stagingEnvId: string,
   stagingEnvName: string,
   nowIso: string,
+  repoDeployments?: Readonly<Record<string, FactoryPreview>>,
 ): FactoryRun {
   if (run.phase === "canceled") {
     throw new Error("已放弃的任务不能发布到 Staging 环境");
@@ -509,13 +656,24 @@ export function recordStagingDeployment(
   const next = cloneNext(run, nowIso);
   next.stagingEnvId = stagingEnvId;
   next.stagingEnvName = stagingEnvName;
-  next.stagingDeployment = parsed;
+  if (repoDeployments && next.repos.length > 0) {
+    next.repos = next.repos.map((repo) => {
+      const rd = repoDeployments[repo.projectId];
+      return rd ? { ...repo, stagingDeployment: FactoryPreviewSchema.parse(rd) } : repo;
+    });
+    next.stagingDeployment = selectPrimaryPreview(next.repos, "stagingDeployment", parsed);
+  } else {
+    next.stagingDeployment = parsed;
+    if (next.repos.length === 1) {
+      next.repos[0] = { ...next.repos[0]!, stagingDeployment: parsed };
+    }
+  }
   appendEvent(
     next,
     "host",
     "staging_deployed",
-    parsed.url
-      ? `Staging (${stagingEnvName}) 发布成功：${parsed.url}`
+    next.stagingDeployment?.url
+      ? `Staging (${stagingEnvName}) 发布成功：${next.stagingDeployment.url}`
       : `Staging (${stagingEnvName}) 状态：${parsed.status}${parsed.note ? `（${parsed.note}）` : ""}`,
     nowIso,
   );
@@ -654,6 +812,24 @@ export function completeDelivery(
   }
   const next = cloneNext(run, nowIso);
   next.delivery = parsed;
+  if (parsed.repos && parsed.repos.length > 0 && next.repos.length > 0) {
+    const byProject = new Map(parsed.repos.map((item) => [item.projectId, item]));
+    next.repos = next.repos.map((repo) => {
+      const delivered = byProject.get(repo.projectId);
+      if (!delivered) return repo;
+      return {
+        ...repo,
+        prUrl: delivered.prUrl ?? repo.prUrl,
+        prNumber: delivered.prNumber ?? repo.prNumber,
+        prPlatform: delivered.prPlatform ?? repo.prPlatform,
+        merged: delivered.merged ?? repo.merged,
+        remoteBranchDeleted: delivered.remoteBranchDeleted ?? repo.remoteBranchDeleted,
+        worktreeCleaned: delivered.worktreeCleaned || repo.worktreeCleaned,
+        workspaceArchived: delivered.workspaceArchived ?? repo.workspaceArchived,
+        previewReleased: delivered.previewReleased ?? repo.previewReleased,
+      };
+    });
+  }
   next.phase = "done";
   next.status = "done";
   next.activeSlot = null;

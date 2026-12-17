@@ -514,3 +514,152 @@ test("verify-preview.sh probe_url_until_ready retries past 404 and accepts 200..
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("buildRemoteComposeOverride injects extraEnv and networkAlias cleanly while keeping single-repo default unchanged", () => {
+  const defaultSingle = buildRemoteComposeOverride({
+    slug: "single-1",
+    service: "web",
+    port: 3000,
+    mode: "compose",
+    remoteRunDir: "/var/tmp/paseo-factory-runs/single-1",
+    previewDomain: "preview.example.local",
+    networkName: "paseo-preview-shared",
+  });
+  assert.ok(!defaultSingle.includes("environment:"), "single-repo default must not emit environment block");
+  assert.ok(!defaultSingle.includes("aliases:"), "single-repo default must not emit aliases block");
+  assert.match(defaultSingle, /    networks:\n      default: \{\}\n      paseo-preview-shared: \{\}/);
+
+  const multiRepoOverride = buildRemoteComposeOverride({
+    slug: "run-1-frontend",
+    service: "web",
+    port: 5173,
+    mode: "compose",
+    remoteRunDir: "/var/tmp/paseo-factory-runs/run-1-frontend",
+    previewDomain: "preview.example.local",
+    networkName: "paseo-preview-shared",
+    networkAlias: "paseo-run-1-frontend",
+    extraEnv: {
+      VITE_API_BASE_URL: "http://run-1-backend.preview.example.local",
+      PASEO_PEER_BACKEND_URL: "http://run-1-backend.preview.example.local",
+      "BAD-KEY": "ignored",
+      NEWLINE_INJECT: "ok\nevil: true",
+    },
+  });
+  assert.match(
+    multiRepoOverride,
+    /    environment:\n      PASEO_PEER_BACKEND_URL: "http:\/\/run-1-backend\.preview\.example\.local"\n      VITE_API_BASE_URL: "http:\/\/run-1-backend\.preview\.example\.local"\n/,
+  );
+  assert.ok(!multiRepoOverride.includes("BAD-KEY"));
+  assert.ok(!multiRepoOverride.includes("NEWLINE_INJECT"));
+  assert.match(
+    multiRepoOverride,
+    /    networks:\n      default: \{\}\n      paseo-preview-shared:\n        aliases:\n          - paseo-run-1-frontend\n/,
+  );
+  assert.match(multiRepoOverride, /\nnetworks:\n  paseo-preview-shared:\n    external: true\n$/);
+});
+
+test("RemoteDockerRuntime.sync triggers compose rebuild when extraEnv changes in hot mode", async () => {
+  const root = await mkdtemp(join(tmpdir(), "paseo-extra-env-rebuild-"));
+  try {
+    await writeFile(join(root, "compose.yaml"), "services:\n  web:\n    image: node:22-alpine\n", "utf8");
+    await writeFile(
+      join(root, ".paseo-factory.json"),
+      JSON.stringify({
+        version: 1,
+        target: "remote-docker",
+        preview: {
+          mode: "hot",
+          composeFile: "compose.yaml",
+          service: "web",
+          port: 5173,
+          healthPath: "/",
+          readyTimeoutSec: 15,
+        },
+      }),
+      "utf8",
+    );
+    const plan = await loadFactoryProjectConfig(root, "auto", "remote-docker");
+    const settings = FactoryRemoteSettingsSchema.parse({
+      previewEnabled: true,
+      previewRuntimeMode: "remote-docker",
+      remoteDockerHost: "preview-host",
+      remotePreviewDomain: "preview.example.local",
+      remoteNetworkName: "paseo-preview-shared",
+    });
+
+    const composeUpCommands: string[] = [];
+    const uploadedOverrides: string[] = [];
+
+    const runtime = new RemoteDockerRuntime({
+      now: () => "2026-12-17T08:30:00.000Z",
+      execFile: async (_file, args, options) => {
+        const remoteCmd = args.at(-1) ?? "";
+        if (remoteCmd.includes("compose.paseo.override.yml") && remoteCmd.startsWith("cat >")) {
+          uploadedOverrides.push(options?.input?.toString("utf8") ?? "");
+        }
+        if (remoteCmd.includes("docker compose") && remoteCmd.includes("up -d --build")) {
+          composeUpCommands.push(remoteCmd);
+        }
+        return { stdout: "", stderr: "" };
+      },
+      fetch: async () => ({ ok: true, status: 200, text: async () => "ok" }),
+    });
+
+    const first = await runtime.sync(
+      settings,
+      { id: "run-fe-1", cwd: root, previewEnv: null },
+      plan,
+      {
+        files: ["compose.yaml"],
+        archiveBytes: Buffer.from("tar"),
+        networkAlias: "paseo-run-fe-1",
+        extraEnv: {
+          VITE_API_BASE_URL: "http://be-v1.preview.example.local",
+          PASEO_PEER_BACKEND_URL: "http://be-v1.preview.example.local",
+        },
+      },
+    );
+    assert.equal(first.status, "ready");
+    assert.equal(composeUpCommands.length, 1, "initial sync must build and start compose stack");
+    assert.match(uploadedOverrides[0] ?? "", /VITE_API_BASE_URL: "http:\/\/be-v1\.preview\.example\.local"/);
+
+    // Same files and same extraEnv in hot mode -> no compose rebuild
+    const second = await runtime.sync(
+      settings,
+      { id: "run-fe-1", cwd: root, previewEnv: first },
+      plan,
+      {
+        files: ["compose.yaml"],
+        archiveBytes: Buffer.from("tar"),
+        networkAlias: "paseo-run-fe-1",
+        extraEnv: {
+          VITE_API_BASE_URL: "http://be-v1.preview.example.local",
+          PASEO_PEER_BACKEND_URL: "http://be-v1.preview.example.local",
+        },
+      },
+    );
+    assert.equal(second.status, "ready");
+    assert.equal(composeUpCommands.length, 1, "unchanged extraEnv in hot mode should skip compose rebuild");
+
+    // Upstream backend preview URL changed -> extraEnv hash changes -> must trigger compose rebuild
+    const third = await runtime.sync(
+      settings,
+      { id: "run-fe-1", cwd: root, previewEnv: second },
+      plan,
+      {
+        files: ["compose.yaml"],
+        archiveBytes: Buffer.from("tar"),
+        networkAlias: "paseo-run-fe-1",
+        extraEnv: {
+          VITE_API_BASE_URL: "http://be-v2.preview.example.local",
+          PASEO_PEER_BACKEND_URL: "http://be-v2.preview.example.local",
+        },
+      },
+    );
+    assert.equal(third.status, "ready");
+    assert.equal(composeUpCommands.length, 2, "changed extraEnv must trigger compose rebuild");
+    assert.match(uploadedOverrides[2] ?? "", /VITE_API_BASE_URL: "http:\/\/be-v2\.preview\.example\.local"/);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});

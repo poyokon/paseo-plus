@@ -20,6 +20,7 @@ import {
   type FactoryExecutionKind,
   type FactoryPlan,
   type FactoryPreview,
+  type FactoryProjectGroup,
   type FactoryReviewVerdict,
   type FactorySlot,
 } from "../../shared/factory";
@@ -118,6 +119,7 @@ export const FactorySubmitPlanInputSchema = z.object({
 export type FactorySubmitPlanInput = FactoryPlan;
 
 export const FactoryRunChecksInputSchema = z.object({
+  repoId: z.string().trim().min(1).optional(),
   command: z.string().trim().min(1).optional(),
   withPreview: z.boolean().optional(),
 });
@@ -182,6 +184,8 @@ export const FactoryLaunchAutopilotInputSchema = z.object({
   steps: z.array(z.string().trim().min(1)).min(1).max(6),
   acceptance: z.array(z.string().trim().min(1)).min(1).max(6),
   commands: z.array(z.string().trim().min(1)).max(6).optional(),
+  projectGroupId: z.string().trim().min(1).optional(),
+  projectIds: z.array(z.string().trim().min(1)).max(8).optional(),
   baseBranch: z.string().trim().min(1).optional(),
   previewEnvId: z.string().trim().optional(),
   stagingEnvId: z.string().trim().optional(),
@@ -195,6 +199,8 @@ export type FactoryLaunchAutopilotParams = {
   title: string;
   requirement: string;
   approvedPlan: FactoryPlan;
+  projectGroupId?: string;
+  projectIds?: string[];
   baseBranch?: string;
   previewEnvId?: string;
   stagingEnvId?: string;
@@ -205,8 +211,13 @@ export type FactoryLaunchAutopilotParams = {
 export interface FactoryAutopilotToolHandlers {
   onLaunchAutopilot(params: FactoryLaunchAutopilotParams, paseo: PluginHookContext["paseo"]): Promise<FactoryRun>;
   onGetStatus(runId?: string): Promise<FactoryRun[]>;
-  onDeployStaging(runId: string, stagingEnvId?: string): Promise<{ run: FactoryRun; deployment: FactoryPreview }>;
+  onDeployStaging(
+    runId: string,
+    stagingEnvId?: string,
+    repoId?: string,
+  ): Promise<{ run: FactoryRun; deployment: FactoryPreview }>;
   onListDockerEnvs(): Promise<readonly FactoryDockerEnv[]>;
+  onListProjectGroups?(): Promise<readonly FactoryProjectGroup[]>;
 }
 
 export interface FactoryToolHandlers {
@@ -437,11 +448,13 @@ export function createFactoryTools(handlers: FactoryToolHandlers): FactoryToolSe
   const runChecks = defineAgentTool({
     name: FACTORY_TOOL_NAMES.runChecks,
     title: "宿主实跑验证与预览",
-    description: "在任务工作区中由宿主直接执行白名单构建/测试/检查命令，可选刷新预览环境，并返回结构化结果摘要。",
+    description:
+      "在任务工作区中由宿主直接执行白名单构建/测试/检查命令，可选刷新预览环境，并返回结构化结果摘要。多仓联调任务可通过 repoId（项目 ID、别名或名称）指定目标仓库。",
     input: FactoryRunChecksInputSchema,
     execute: async (input, context) => {
       try {
         const result = await handlers.onRunChecks(context.agent.id, {
+          ...(input.repoId ? { repoId: input.repoId } : {}),
           ...(input.command ? { command: input.command } : {}),
           ...(input.withPreview !== undefined ? { withPreview: input.withPreview } : {}),
         });
@@ -552,6 +565,12 @@ export function createFactoryTools(handlers: FactoryToolHandlers): FactoryToolSe
                   title: input.title.trim(),
                   requirement: input.requirement.trim(),
                   approvedPlan,
+                  ...(cleanOptionalText(input.projectGroupId)
+                    ? { projectGroupId: cleanOptionalText(input.projectGroupId) }
+                    : {}),
+                  ...(input.projectIds && input.projectIds.length > 0
+                    ? { projectIds: cleanStringList(input.projectIds) }
+                    : {}),
                   baseBranch: cleanOptionalText(input.baseBranch),
                   previewEnvId: input.previewEnvId,
                   stagingEnvId: input.stagingEnvId,
@@ -570,6 +589,17 @@ export function createFactoryTools(handlers: FactoryToolHandlers): FactoryToolSe
                 autoMergePr: run.autoMergePr,
                 previewEnvName: run.previewEnvName,
                 stagingEnvName: run.stagingEnvName,
+                ...(run.projectGroupName ? { projectGroupName: run.projectGroupName } : {}),
+                ...(run.repos && run.repos.length > 1
+                  ? {
+                      repos: run.repos.map((repo) => ({
+                        projectId: repo.projectId,
+                        alias: repo.alias,
+                        projectName: repo.projectName,
+                        role: repo.role,
+                      })),
+                    }
+                  : {}),
               };
               return { text: JSON.stringify(payload), structuredContent: payload };
             } catch (error) {
@@ -596,6 +626,22 @@ export function createFactoryTools(handlers: FactoryToolHandlers): FactoryToolSe
                 prUrl: run.prUrl ?? run.delivery?.prUrl ?? null,
                 previewUrl: run.preview?.url ?? null,
                 stagingUrl: run.stagingDeployment?.url ?? null,
+                ...(run.projectGroupName ? { projectGroupName: run.projectGroupName } : {}),
+                ...(run.repos && run.repos.length > 1
+                  ? {
+                      repos: run.repos.map((repo) => ({
+                        projectId: repo.projectId,
+                        alias: repo.alias,
+                        projectName: repo.projectName,
+                        role: repo.role,
+                        branch: repo.branch,
+                        previewUrl: repo.preview?.url ?? null,
+                        stagingUrl: repo.stagingDeployment?.url ?? null,
+                        prUrl: repo.prUrl,
+                        merged: repo.merged,
+                      })),
+                    }
+                  : {}),
                 delivery: run.delivery,
                 lastError: run.lastError,
               }));
@@ -613,12 +659,14 @@ export function createFactoryTools(handlers: FactoryToolHandlers): FactoryToolSe
           input: z.object({
             runId: z.string().trim().min(1),
             stagingEnvId: z.string().trim().min(1).optional(),
+            repoId: z.string().trim().min(1).optional(),
           }),
           execute: async (input) => {
             try {
               const res = await autopilotHandlers.onDeployStaging(
                 input.runId.trim(),
                 cleanOptionalText(input.stagingEnvId),
+                cleanOptionalText(input.repoId),
               );
               const payload = {
                 ok: res.deployment.status === "ready",
@@ -634,13 +682,20 @@ export function createFactoryTools(handlers: FactoryToolHandlers): FactoryToolSe
         }),
         defineAgentTool({
           name: FACTORY_TOOL_NAMES.listDockerEnvs,
-          title: "查看已配置的 Preview 与 Staging Docker 环境",
-          description: "列出软件工厂中已配置的 Preview（实时预览）与 Staging（稳定测试）Docker 环境。",
+          title: "查看已配置的 Docker 环境与项目组合",
+          description: "列出软件工厂中已配置的 Preview（实时预览）、Staging（稳定测试）Docker 环境以及多项目组合预设。",
           input: z.object({}),
           execute: async () => {
             try {
               const envs = await autopilotHandlers.onListDockerEnvs();
-              const payload = { ok: true, environments: envs };
+              const projectGroups = autopilotHandlers.onListProjectGroups
+                ? await autopilotHandlers.onListProjectGroups()
+                : [];
+              const payload = {
+                ok: true,
+                environments: envs,
+                ...(projectGroups.length > 0 ? { projectGroups } : {}),
+              };
               return { text: JSON.stringify(payload), structuredContent: payload };
             } catch (error) {
               return toolError(formatError(error));
