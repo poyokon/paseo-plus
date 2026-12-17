@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { access, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { access, chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { gunzipSync } from "node:zlib";
 
 const sourceDir = new URL("../../", import.meta.url).href;
 const loader = registerHooks({
@@ -26,6 +28,7 @@ const { FactoryV2SettingsSchema } = await import("../../shared/factory-v2");
 const {
   HostCheckRejectedError,
   HostChecksManager,
+  buildSyncTarArgs,
   collectWorktreeDiff,
   parseHostCheckOutput,
   runHostCheck,
@@ -772,6 +775,201 @@ test("HostChecksManager forwards networkName to compose override and probes wild
     assert.match(mismatchProbe.warnings[0]!, /不匹配/);
   } finally {
     await manager.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("buildSyncTarArgs prepends macOS metadata-stripping flags only on darwin", () => {
+  assert.deepEqual(
+    buildSyncTarArgs("/tmp/bundle.tar.gz", "/tmp/files.lst", "darwin"),
+    ["--no-xattrs", "--no-mac-metadata", "-czf", "/tmp/bundle.tar.gz", "--null", "-T", "/tmp/files.lst"],
+  );
+  assert.deepEqual(
+    buildSyncTarArgs("/tmp/bundle.tar.gz", "/tmp/files.lst", "linux"),
+    ["-czf", "/tmp/bundle.tar.gz", "--null", "-T", "/tmp/files.lst"],
+  );
+});
+
+test("syncHybridPreview omits LIBARCHIVE.xattr headers from remote sync tarballs on macOS", async () => {
+  const root = await mkdtemp(join(tmpdir(), "paseo-v2-tar-xattr-"));
+  const reportsRoot = join(root, "reports");
+  const repoDir = join(root, "repo");
+  await mkdir(repoDir, { recursive: true });
+
+  await initGitRepo(repoDir);
+  const composePath = join(repoDir, "compose.yaml");
+  await writeFile(composePath, "services:\n  web:\n    image: node:22-alpine\n", "utf8");
+  await writeFile(
+    join(repoDir, ".paseo-factory.json"),
+    JSON.stringify({
+      version: 1,
+      target: "remote-docker",
+      preview: { mode: "compose", composeFile: "compose.yaml", service: "web", port: 3000 },
+    }),
+    "utf8",
+  );
+  if (process.platform === "darwin") {
+    await execFileAsync("xattr", ["-w", "user.paseo.test", "xattr-value", composePath]);
+  }
+
+  let capturedTarArgs: string[] = [];
+  let uploadedArchive: Buffer | null = null;
+  const manager = new HostChecksManager({
+    reportsRoot,
+    now: () => "2026-12-17T08:40:00.000Z",
+    execFile: async (file, args, options) => {
+      if (file === "tar") {
+        capturedTarArgs = [...args];
+        return execFileAsync(file, [...args], {
+          cwd: options?.cwd,
+          env: { ...process.env, ...options?.env },
+        });
+      }
+      if (file === "git") {
+        return execFileAsync(file, [...args], { cwd: options?.cwd });
+      }
+      if (file === "ssh" && args.some((arg) => arg.includes("tar -xzf -")) && options?.input) {
+        uploadedArchive = Buffer.isBuffer(options.input) ? options.input : Buffer.from(options.input);
+        return { stdout: "", stderr: "" };
+      }
+      if (file === "ssh" && args[0] === "-G") {
+        return { stdout: "hostname 203.0.113.10\n", stderr: "" };
+      }
+      if (file === "ssh" && args.some((arg) => arg.includes(" port "))) {
+        return { stdout: "0.0.0.0:32777\n", stderr: "" };
+      }
+      return { stdout: "ok\n", stderr: "" };
+    },
+  });
+
+  try {
+    const synced = await manager.syncHybridPreview({
+      runId: "run-xattr-1",
+      cwd: repoDir,
+      settings: FactoryV2SettingsSchema.parse({
+        dockerEnvironments: [
+          {
+            id: "preview-vm",
+            name: "Preview VM",
+            role: "preview",
+            mode: "ssh",
+            sshHost: "preview-vm",
+          },
+        ],
+      }),
+    });
+    assert.equal(synced.status, "ready");
+    if (process.platform === "darwin") {
+      assert.deepEqual(capturedTarArgs.slice(0, 2), ["--no-xattrs", "--no-mac-metadata"]);
+    } else {
+      assert.ok(!capturedTarArgs.includes("--no-mac-metadata"));
+    }
+    assert.ok(uploadedArchive, "expected remote sync to stream a tar.gz bundle");
+    const rawTar = gunzipSync(uploadedArchive).toString("latin1");
+    assert.ok(rawTar.includes("compose.yaml"));
+    assert.ok(!rawTar.includes("LIBARCHIVE.xattr"), "tarball must not contain LIBARCHIVE.xattr extended headers");
+  } finally {
+    await manager.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("verify-preview.sh pack_repo adds macOS tar flags only on Darwin in both git and non-git modes", async () => {
+  const scriptPath = fileURLToPath(
+    new URL("../../skills/paseo-preview-onboarding/scripts/verify-preview.sh", import.meta.url),
+  );
+  await execFileAsync("/bin/sh", ["-n", scriptPath]);
+
+  const scriptText = await readFile(scriptPath, "utf8");
+  const match = scriptText.match(/^pack_repo\(\) \{[\s\S]*?^\}/m);
+  assert.ok(match, "expected pack_repo() definition in verify-preview.sh");
+  const packRepoFn = match[0];
+
+  const root = await mkdtemp(join(tmpdir(), "paseo-v2-verify-preview-tar-"));
+  const gitRepoDir = join(root, "git-repo");
+  const plainDir = join(root, "plain-dir");
+  const workTmp = join(root, "tmp");
+  const stubBin = join(root, "stub-bin");
+  await mkdir(gitRepoDir, { recursive: true });
+  await mkdir(plainDir, { recursive: true });
+  await mkdir(workTmp, { recursive: true });
+  await mkdir(stubBin, { recursive: true });
+
+  await initGitRepo(gitRepoDir);
+  await writeFile(join(gitRepoDir, "app.txt"), "git-file\n", "utf8");
+  await writeFile(join(plainDir, "app.txt"), "plain-file\n", "utf8");
+
+  const logFile = join(root, "tar-args.log");
+  const unameStub = join(stubBin, "uname");
+  const tarStub = join(stubBin, "tar");
+  await writeFile(unameStub, "#!/usr/bin/env sh\nprintf '%s\\n' \"$FAKE_UNAME\"\n", "utf8");
+  await writeFile(tarStub, "#!/usr/bin/env sh\nprintf '%s\\n' \"$*\" > \"$TAR_LOG\"\n", "utf8");
+  await chmod(unameStub, 0o755);
+  await chmod(tarStub, 0o755);
+
+  const runPack = async (repoDir: string, fakeUname: string): Promise<string> => {
+    const bundlePath = join(workTmp, "stub.tar.gz");
+    await execFileAsync(
+      "/bin/sh",
+      ["-eu", "-c", `${packRepoFn}\npack_repo`],
+      {
+        env: {
+          ...process.env,
+          PATH: `${stubBin}:${process.env.PATH ?? ""}`,
+          FAKE_UNAME: fakeUname,
+          TAR_LOG: logFile,
+          REPO_DIR: repoDir,
+          TMP_DIR: workTmp,
+          BUNDLE_PATH: bundlePath,
+        },
+      },
+    );
+    return (await readFile(logFile, "utf8")).trim();
+  };
+
+  try {
+    const darwinGitArgs = await runPack(gitRepoDir, "Darwin");
+    assert.match(darwinGitArgs, /^--no-xattrs --no-mac-metadata -C /);
+    const darwinPlainArgs = await runPack(plainDir, "Darwin");
+    assert.match(darwinPlainArgs, /^--no-xattrs --no-mac-metadata -C /);
+
+    const linuxGitArgs = await runPack(gitRepoDir, "Linux");
+    assert.ok(!linuxGitArgs.includes("--no-xattrs"));
+    assert.ok(!linuxGitArgs.includes("--no-mac-metadata"));
+    assert.match(linuxGitArgs, /^-C /);
+
+    const linuxPlainArgs = await runPack(plainDir, "Linux");
+    assert.ok(!linuxPlainArgs.includes("--no-xattrs"));
+    assert.ok(!linuxPlainArgs.includes("--no-mac-metadata"));
+    assert.match(linuxPlainArgs, /^-C /);
+
+    if (process.platform === "darwin") {
+      await execFileAsync("xattr", ["-w", "user.paseo.test", "xattr-value", join(gitRepoDir, "app.txt")]);
+      await execFileAsync("xattr", ["-w", "user.paseo.test", "xattr-value", join(plainDir, "app.txt")]);
+
+      for (const [label, repoDir] of [["git", gitRepoDir], ["plain", plainDir]] as const) {
+        const realBundle = join(workTmp, `${label}-real.tar.gz`);
+        await execFileAsync(
+          "/bin/sh",
+          ["-eu", "-c", `${packRepoFn}\npack_repo`],
+          {
+            env: {
+              ...process.env,
+              REPO_DIR: repoDir,
+              TMP_DIR: workTmp,
+              BUNDLE_PATH: realBundle,
+            },
+          },
+        );
+        const rawTar = gunzipSync(await readFile(realBundle)).toString("latin1");
+        assert.ok(rawTar.includes("app.txt"), `${label} tarball should include app.txt`);
+        assert.ok(
+          !rawTar.includes("LIBARCHIVE.xattr"),
+          `${label} tarball from verify-preview.sh must not contain LIBARCHIVE.xattr headers`,
+        );
+      }
+    }
+  } finally {
     await rm(root, { recursive: true, force: true });
   }
 });

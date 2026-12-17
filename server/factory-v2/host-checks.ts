@@ -1086,6 +1086,21 @@ function isExcludedSyncPath(relPath: string, excludes: readonly string[]): boole
   });
 }
 
+export function buildSyncTarArgs(
+  archivePath: string,
+  listFile: string,
+  platform: NodeJS.Platform = process.platform,
+): string[] {
+  return [
+    ...(platform === "darwin" ? ["--no-xattrs", "--no-mac-metadata"] : []),
+    "-czf",
+    archivePath,
+    "--null",
+    "-T",
+    listFile,
+  ];
+}
+
 async function collectSyncBundle(
   cwd: string,
   extraExcludes: readonly string[],
@@ -1106,7 +1121,7 @@ async function collectSyncBundle(
     const archivePath = join(stageDir, "bundle.tar.gz");
     await writeFile(listFile, files.join("\0"), "utf8");
     if (files.length > 0) {
-      await execImpl("tar", ["-czf", archivePath, "--null", "-T", listFile], {
+      await execImpl("tar", buildSyncTarArgs(archivePath, listFile), {
         cwd,
         timeout: 45_000,
         env: { COPYFILE_DISABLE: "1" },

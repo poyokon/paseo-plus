@@ -234,14 +234,19 @@ EOF
 }
 
 pack_repo() {
+  if [ "$(uname -s)" = "Darwin" ]; then
+    set -- --no-xattrs --no-mac-metadata -C "$REPO_DIR"
+  else
+    set -- -C "$REPO_DIR"
+  fi
   if command -v git >/dev/null 2>&1 && git -C "$REPO_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
     list_file="${TMP_DIR}/files.lst"
     git -C "$REPO_DIR" ls-files --cached --others --exclude-standard \
       | grep -Ev '(^|/)(node_modules|\.git|\.venv|venv|target|\.next|\.nuxt|dist|build|\.turbo|__pycache__)(/|$)' \
       > "$list_file" || true
-    COPYFILE_DISABLE=1 tar -C "$REPO_DIR" -czf "$BUNDLE_PATH" -T "$list_file"
+    COPYFILE_DISABLE=1 tar "$@" -czf "$BUNDLE_PATH" -T "$list_file"
   else
-    COPYFILE_DISABLE=1 tar -C "$REPO_DIR" \
+    COPYFILE_DISABLE=1 tar "$@" \
       --exclude='.git' \
       --exclude='node_modules' \
       --exclude='.venv' \
