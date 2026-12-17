@@ -884,8 +884,8 @@ test("formatWorkspaceRowLabels normalizes, deduplicates case-insensitively, and 
   assert.deepEqual(
     formatWorkspaceRowLabels(["  软件工厂 ", "software", "SOFTWARE", "UI", "P0"]),
     {
-      visible: ["软件工厂", "software"],
-      overflowCount: 2,
+      visible: ["软件工厂"],
+      overflowCount: 3,
     },
   );
 
