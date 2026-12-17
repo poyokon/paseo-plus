@@ -52,6 +52,7 @@ class FactoryRunner extends ProductionRunner {
   }
 }
 const { HostChecksManager: RealHostChecksManager } = await import("./host-checks");
+const { createFileConversationNotificationStorage } = await import("./conversation-notifications");
 const { sanitizeSlug } = await import("./local-preview");
 const { NO_CHECK_RUNS_UNVERIFIED_NOTE, approvePlan, createRun, discardRun, markInterrupted, recordPlan } = await import("./state-machine");
 const { FactoryStore } = await import("./store");
@@ -4565,7 +4566,7 @@ test("single-repo deployStaging falls back to projectCwd (and paseo.projects.lis
 });
 
 test("conversation launch persists origin and stopAt (defaults to preview), stops at pr without merge, and enforces policy on manual delivery", async (t) => {
-  const dir = await makeTempDir(t);
+  const dir = await mkdtemp(join(tmpdir(), "factory-runner-"));
   const store = new FactoryStore(join(dir, "runs.json"));
   const hostChecks = createFakeHostChecks();
   const prOpenCalls: string[] = [];
@@ -4656,7 +4657,11 @@ test("conversation launch persists origin and stopAt (defaults to preview), stop
     now: makeClock(),
   });
   t.after(async () => {
-    await runner.close();
+    try {
+      await runner.close();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 
   const autopilot = runner.getToolHandlers().autopilot!;
@@ -5106,6 +5111,10 @@ test("onConversationAction validates origin and revision strictly, routes pause/
 });
 
 test("remote delivery forbids missing checks, failed latest checks, and review blockers for both manual push-pr and single/multi-repo autopilot", async (t) => {
+  let runner: FactoryRunner | undefined;
+  t.after(async () => {
+    await runner?.close();
+  });
   const dir = await makeTempDir(t);
   const store = new FactoryStore(join(dir, "runs.json"));
   let checkExitCode = 0;
@@ -5133,9 +5142,8 @@ test("remote delivery forbids missing checks, failed latest checks, and review b
     }),
   });
 
-  let runner!: InstanceType<typeof FactoryRunner>;
   const { paseo } = createFakePaseo(
-    () => runner.getToolHandlers(),
+    () => runner!.getToolHandlers(),
     async ({ agentId, slot, handlers }) => {
       if (slot === "builder") {
         if (runBuilderChecks) {
@@ -5192,10 +5200,6 @@ test("remote delivery forbids missing checks, failed latest checks, and review b
     },
     now: makeClock(),
   });
-  t.after(async () => {
-    await runner.close();
-  });
-
   const autopilot = runner.getToolHandlers().autopilot!;
 
   // Case 1: Missing checks (checkRuns empty) blocks auto PR (stopAt=merge) AND manual push-pr
@@ -6400,8 +6404,20 @@ test("conversation acceptance enforces review/ready, approved review, zero unver
   assert.deepEqual(updated.review?.scopeNotes, []);
 });
 
-test("conversation notifications queue delivers key transitions safely via injected storage, enforces origin workspace check, flushes on restart recovery, and closes cleanly", async (t) => {
-  const dir = await makeTempDir(t);
+const notificationShutdownPoints = ["none", "save", "preview", "failed-save", "ready", "coalesce", "send"] as const;
+for (const shutdownAt of notificationShutdownPoints) {
+  test(`conversation notification recovery across shutdown (${shutdownAt})`, { timeout: 5_000 }, (t) =>
+    checkConversationNotificationRecovery(t, shutdownAt));
+}
+
+test("conversation notification send failure recovers on the next valid bind", { timeout: 5_000 }, (t) =>
+  checkConversationNotificationRecovery(t, "retry-bind"));
+
+async function checkConversationNotificationRecovery(
+  t: TestContext,
+  shutdownAt: typeof notificationShutdownPoints[number] | "retry-bind",
+): Promise<void> {
+  const dir = await mkdtemp(join(tmpdir(), "factory-runner-"));
   const runsPath = join(dir, "runs.json");
   const store = new FactoryStore(runsPath);
   const hostChecks = createFakeHostChecks();
@@ -6409,9 +6425,11 @@ test("conversation notifications queue delivers key transitions safely via injec
   let persistedNotificationState: ConversationNotificationState | null = null;
   const readPersistedState = (): ConversationNotificationState | null => persistedNotificationState;
   let storageWrites = 0;
+  const fileStorage = createFileConversationNotificationStorage(join(dir, "notifications.json"));
   const injectedStorage: ConversationNotificationStorage = {
-    read: async () => structuredClone(persistedNotificationState),
+    read: fileStorage.read,
     write: async (state) => {
+      await fileStorage.write(state);
       storageWrites += 1;
       persistedNotificationState = structuredClone(state);
     },
@@ -6419,10 +6437,26 @@ test("conversation notifications queue delivers key transitions safely via injec
 
   const scopeDetail = "Verify the PR in a later stage";
   const sentMessages: Array<{ agentId: string; message: string; messageId?: string }> = [];
-  let supervisorOnline = true;
   let supervisorAgentIdOverride: string | undefined = undefined;
   let supervisorWorkspaceId: string | undefined = "ws-sup-notify";
   let supervisorIsFactoryWorker = false;
+  let supervisorOnline = true;
+
+  const entered = shutdownBarrier();
+  const release = shutdownBarrier();
+  const resumeReadySave = shutdownBarrier();
+  const sendIds: Array<string | undefined> = [];
+  let runner1: FactoryRunner | undefined;
+  let runner2: FactoryRunner | undefined;
+  t.after(async () => {
+    release.open();
+    resumeReadySave.open();
+    try {
+      await Promise.all([runner1?.close(), runner2?.close()]);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 
   const makeRunnerPaseo = (getHandlers: () => FactoryToolHandlers) => {
     const base = createFakePaseo(getHandlers, async ({ agentId, slot, handlers }) => {
@@ -6459,21 +6493,27 @@ test("conversation notifications queue delivers key transitions safely via injec
       if (agentId === "sup-notify-agent") {
         return {
           id: agentId,
-          refresh: async () =>
-            supervisorOnline
-              ? {
-                  agent: {
-                    id: supervisorAgentIdOverride ?? agentId,
-                    workspaceId: supervisorWorkspaceId,
-                    status: "idle",
-                    archivedAt: null,
-                    background: false,
-                    labels: supervisorIsFactoryWorker ? { [FACTORY_RUN_LABEL]: "other-run" } : {},
-                  },
-                }
-              : null,
+          refresh: async () => ({
+            agent: {
+              id: supervisorAgentIdOverride ?? agentId,
+              workspaceId: supervisorWorkspaceId,
+              status: "idle",
+              archivedAt: null,
+              background: false,
+              labels: supervisorIsFactoryWorker ? { [FACTORY_RUN_LABEL]: "other-run" } : {},
+            },
+          }),
           send: async (message: string, opts?: { messageId?: string }) => {
-            sentMessages.push({ agentId, message, messageId: opts?.messageId });
+            const messageId = opts?.messageId;
+            sendIds.push(messageId);
+            if (!supervisorOnline) throw new Error("offline supervisor");
+            if (!sentMessages.some((entry) => entry.messageId === messageId)) {
+              sentMessages.push({ agentId, message, messageId });
+            }
+            if (shutdownAt === "send" && sendIds.length === 3) {
+              entered.open();
+              await release.promise;
+            }
           },
           waitForFinish: async () => ({ status: "idle" }),
           reload: async () => null,
@@ -6484,8 +6524,7 @@ test("conversation notifications queue delivers key transitions safely via injec
     return base.paseo;
   };
 
-  let runner1!: InstanceType<typeof FactoryRunner>;
-  const paseo1 = makeRunnerPaseo(() => runner1.getToolHandlers());
+  const paseo1 = makeRunnerPaseo(() => runner1!.getToolHandlers());
   runner1 = new FactoryRunner({
     settings: async () => DEFAULT_FACTORY_SETTINGS,
     store,
@@ -6530,54 +6569,75 @@ test("conversation notifications queue delivers key transitions safely via injec
   // 2. While supervisor has mismatched workspace -> send refused and queued as pending
   supervisorWorkspaceId = "ws-foreign-hacker";
   const needsInput = (await runner1.getRun(started.id))!;
+  const readySaved = shutdownAt === "ready" ? shutdownBarrier() : null;
+  if (readySaved) {
+    supervisorWorkspaceId = "ws-sup-notify";
+    const save = store.save.bind(store);
+    store.save = async (runs) => {
+      const snapshot = [...runs];
+      if (snapshot.some((run) => run.phase === "review" && run.status === "ready")) {
+        readySaved.open();
+        await resumeReadySave.promise;
+      }
+      return save(snapshot);
+    };
+  }
   await runner1.approvePlan(
     { runId: started.id, expectedRevision: needsInput.revision, answers: { q1: "A" } },
     paseo1,
   );
+  if (readySaved) {
+    await readySaved.promise;
+    const closing = runner1.close();
+    resumeReadySave.open();
+    await closing;
+  }
   await runner1.waitForIdle(started.id);
   assert.equal(sentMessages.length, 1, "mismatched originWorkspaceId must refuse delivery");
   assert.equal(readPersistedState()?.pending.length, 1, "refused notification stays pending");
   assert.equal(readPersistedState()?.pending[0]?.event, "ready_for_acceptance");
 
-  // Missing or blank workspaceId must also be refused
-  supervisorWorkspaceId = undefined;
-  await runner1.flushConversationNotifications(paseo1);
-  assert.equal(sentMessages.length, 1, "missing agent.workspaceId must refuse delivery");
+  if (!readySaved) {
+    // Missing or blank workspaceId must also be refused
+    supervisorWorkspaceId = undefined;
+    await runner1.flushConversationNotifications(paseo1);
+    assert.equal(sentMessages.length, 1, "missing agent.workspaceId must refuse delivery");
 
-  supervisorWorkspaceId = "   ";
-  await runner1.flushConversationNotifications(paseo1);
-  assert.equal(sentMessages.length, 1, "blank agent.workspaceId must refuse delivery");
+    supervisorWorkspaceId = "   ";
+    await runner1.flushConversationNotifications(paseo1);
+    assert.equal(sentMessages.length, 1, "blank agent.workspaceId must refuse delivery");
 
-  // Missing or mismatched agent.id must also be refused
-  supervisorWorkspaceId = "ws-sup-notify";
-  supervisorAgentIdOverride = "";
-  await runner1.flushConversationNotifications(paseo1);
-  assert.equal(sentMessages.length, 1, "blank agent.id must refuse delivery");
+    // Missing or mismatched agent.id must also be refused
+    supervisorWorkspaceId = "ws-sup-notify";
+    supervisorAgentIdOverride = "";
+    await runner1.flushConversationNotifications(paseo1);
+    assert.equal(sentMessages.length, 1, "blank agent.id must refuse delivery");
 
-  supervisorAgentIdOverride = "sup-other-agent";
-  await runner1.flushConversationNotifications(paseo1);
-  assert.equal(sentMessages.length, 1, "mismatched agent.id must refuse delivery");
-  supervisorAgentIdOverride = undefined;
+    supervisorAgentIdOverride = "sup-other-agent";
+    await runner1.flushConversationNotifications(paseo1);
+    assert.equal(sentMessages.length, 1, "mismatched agent.id must refuse delivery");
+    supervisorAgentIdOverride = undefined;
 
-  // Factory-labeled target agent must also be refused
-  supervisorWorkspaceId = "ws-sup-notify";
-  supervisorIsFactoryWorker = true;
-  await runner1.flushConversationNotifications(paseo1);
-  assert.equal(sentMessages.length, 1, "factory worker labeled agent must be refused");
+    // Factory-labeled target agent must also be refused
+    supervisorWorkspaceId = "ws-sup-notify";
+    supervisorIsFactoryWorker = true;
+    await runner1.flushConversationNotifications(paseo1);
+    assert.equal(sentMessages.length, 1, "factory worker labeled agent must be refused");
+  }
 
   // Close runner1 cleanly (persists pending state)
   await runner1.close();
 
   // 3. Simulate daemon restart: runner2 loads runs & injected storage, restores valid supervisor, flushes on bind
-  supervisorIsFactoryWorker = false;
-  supervisorOnline = true;
-  let runner2!: InstanceType<typeof FactoryRunner>;
-  const paseo2 = makeRunnerPaseo(() => runner2.getToolHandlers());
+  supervisorIsFactoryWorker = shutdownAt === "coalesce";
+  const paseo2 = makeRunnerPaseo(() => runner2!.getToolHandlers());
+  const restartStore = new FactoryStore(runsPath);
+  const restartHostChecks = createFakeHostChecks().manager;
   runner2 = new FactoryRunner({
     settings: async () => DEFAULT_FACTORY_SETTINGS,
-    store: new FactoryStore(runsPath),
+    store: restartStore,
     conversationNotificationStorage: injectedStorage,
-    hostChecks: hostChecks.manager,
+    hostChecks: restartHostChecks,
     prepareInvestigation: makeFakePrepareInvestigation(dir),
     prepareWorktree: makeFakePrepareWorktree(dir),
     deliver: async (input) => ({
@@ -6591,19 +6651,37 @@ test("conversation notifications queue delivers key transitions safely via injec
     }),
     now: makeClock(),
   });
-  t.after(async () => {
-    await runner2.close();
-  });
-
   await runner2.snapshot({}, paseo2);
   await runner2.waitForIdle();
-  assert.equal(sentMessages.length, 2, "pending ready_for_acceptance must flush after restart recovery");
-  assert.match(sentMessages[1]!.message, /\[软件工厂｜待验收\]/);
-  assert.equal(readPersistedState()?.pending.length, 0);
-
-  // 4. Local acceptance triggers single completed notification
+  const coalesce = shutdownAt === "coalesce";
+  if (!coalesce) {
+    assert.equal(sentMessages.length, 2, "pending ready_for_acceptance must flush after restart recovery");
+    assert.match(sentMessages[1]!.message, /\[软件工厂｜待验收\]/);
+    assert.equal(readPersistedState()?.pending.length, 0);
+  }
+  const completionCount = coalesce ? 2 : 3;
+  const beforeAccept = sentMessages.length;
+  const save = restartStore.save.bind(restartStore);
+  if (shutdownAt === "save" || shutdownAt === "failed-save" || coalesce) {
+    restartStore.save = async (runs) => {
+      const snapshot = [...runs];
+      if (snapshot.some((run) => run.phase === "done")) {
+        entered.open();
+        await release.promise;
+        if (shutdownAt === "failed-save") throw new Error("offline task save failed");
+      }
+      return save(snapshot);
+    };
+  } else if (shutdownAt === "preview") {
+    restartHostChecks.releaseRunPreview = async () => {
+      entered.open();
+      await release.promise;
+    };
+  }
   const readyAfterRestart = (await runner2.getRun(started.id))!;
-  await runner2.getToolHandlers().autopilot!.onConversationAction!(
+  const retryBind = shutdownAt === "retry-bind";
+  if (retryBind) supervisorOnline = false;
+  const accepting = runner2.getToolHandlers().autopilot!.onConversationAction!(
     {
       runId: started.id,
       expectedRevision: readyAfterRestart.revision,
@@ -6613,10 +6691,94 @@ test("conversation notifications queue delivers key transitions safely via injec
     },
     paseo2,
   );
-  assert.equal(sentMessages.length, 3);
-  assert.match(sentMessages[2]!.message, /\[软件工厂｜完成\]/);
+  const failed = shutdownAt === "failed-save";
+  if (shutdownAt === "none" || shutdownAt === "ready" || retryBind) {
+    await accepting;
+    if (retryBind) {
+      try {
+        const pending = readPersistedState()?.pending ?? [];
+        assert.equal(sentMessages.length, 2);
+        assert.equal(pending.length, 1);
+        assert.equal(pending[0]?.event, "completed");
+        assert.equal(pending[0]?.attempts, 1);
+        assert.equal(pending[0]?.messageId, sendIds[2]);
+        assert.equal(sendIds.length, 3);
+
+        supervisorOnline = true;
+        supervisorWorkspaceId = "ws-foreign-hacker";
+        await runner2.snapshot({}, paseo2);
+        await runner2.waitForIdle();
+        assert.equal(sentMessages.length, 2);
+        assert.equal(readPersistedState()?.pending[0]?.attempts, 2);
+
+        supervisorWorkspaceId = "ws-sup-notify";
+        await Promise.all([runner2.snapshot({}, paseo2), runner2.snapshot({}, paseo2)]);
+        await runner2.waitForIdle();
+        assert.equal(sentMessages.length, 3);
+        assert.equal(readPersistedState()?.pending.length, 0);
+
+        await runner2.snapshot({}, paseo2);
+        await runner2.waitForIdle();
+        assert.deepEqual(sendIds.slice(2), [pending[0]?.messageId, pending[0]?.messageId]);
+      } finally {
+        await runner2.close();
+      }
+    }
+  } else {
+    await Promise.race([entered.promise, accepting]);
+    const closing = runner2.close();
+    assert.equal(runner2.close(), closing);
+    if (shutdownAt !== "preview" && shutdownAt !== "send") release.open();
+    try {
+      await closing;
+      assert.equal(sentMessages.length, beforeAccept + Number(shutdownAt === "send"),
+        "shutdown must not start a send to the supervisor");
+      const pending = readPersistedState()?.pending ?? [];
+      assert.deepEqual(pending.map((item) => item.event), failed ? [] : ["completed"]);
+      if (coalesce) supervisorIsFactoryWorker = false;
+      const writesAtClose = storageWrites;
+      release.open();
+      if (failed) await assert.rejects(accepting, /offline task save failed/);
+      else await accepting;
+      await setImmediate();
+      assert.equal(storageWrites, writesAtClose, "no notification writes after close");
+    } finally {
+      release.open();
+    }
+
+    for (let restart = 0; restart < 2; restart += 1) {
+      const recovered = new FactoryRunner({
+        settings: async () => DEFAULT_FACTORY_SETTINGS,
+        store: new FactoryStore(runsPath),
+        conversationNotificationStorage: injectedStorage,
+        hostChecks: createFakeHostChecks().manager,
+        now: makeClock(),
+      });
+      const paseo = makeRunnerPaseo(() => recovered.getToolHandlers());
+      try {
+        await recovered.snapshot({}, paseo);
+        await recovered.waitForIdle();
+        await recovered.flushConversationNotifications(paseo);
+        assert.equal((await recovered.getRun(started.id))?.phase, failed ? "review" : "done");
+        assert.equal(readPersistedState()?.pending.length, 0);
+        assert.equal(sentMessages.length, failed ? beforeAccept : completionCount);
+      } finally {
+        await recovered.close();
+      }
+    }
+  }
+
+  if (failed) return;
+  assert.equal(sentMessages.length, completionCount);
+  const completion = sentMessages.at(-1)!;
+  assert.equal(completion.agentId, "sup-notify-agent");
+  assert.ok(completion.messageId);
+  assert.match(completion.message, /\[软件工厂｜完成\]/);
+  if (shutdownAt === "send") {
+    assert.deepEqual(sendIds.slice(2), [completion.messageId, completion.messageId]);
+  }
   assert.ok(sentMessages.every(({ message }) => !message.includes(scopeDetail)));
-});
+}
 
 test("all four single-repo and multi-repo PR stop exits record pr_ready with truthful CI status and notify supervisor once", async (t) => {
   const dir = await makeTempDir(t);

@@ -703,8 +703,17 @@ export class FactoryRunner {
     await this.ensureLoaded();
     if (paseo) this.lastPaseo = paseo;
     if (this.closed || !this.lastPaseo || this.store.storageWarning) return;
-    const result = await this.conversationNotifications.flush();
-    this.pendingRecoveryFlush = result.remaining > 0 || result.failed > 0;
+    await this.flushPendingNotifications();
+  }
+
+  private async flushPendingNotifications(afterCurrent = false): Promise<void> {
+    try {
+      const result = await this.conversationNotifications.flush(afterCurrent);
+      this.pendingRecoveryFlush = result.remaining > 0;
+    } catch (error) {
+      this.pendingRecoveryFlush = true;
+      throw error;
+    }
   }
 
   private bindPaseo(paseo: PaseoApi): void {
@@ -717,15 +726,9 @@ export class FactoryRunner {
   private scheduleNotificationFlush(): void {
     if (this.closed || !this.lastPaseo || this.activeNotificationFlush || this.store.storageWarning) return;
     this.pendingRecoveryFlush = false;
-    const flushTask = this.conversationNotifications
-      .flush()
-      .then((result) => {
-        if (result.remaining > 0 || result.failed > 0) {
-          this.pendingRecoveryFlush = true;
-        }
-      })
+    const flushTask = this.flushPendingNotifications()
       .catch(() => {
-        this.pendingRecoveryFlush = true;
+        console.warn("[factory] 无法刷新待发会话通知");
       })
       .finally(() => {
         if (this.activeNotificationFlush === flushTask) {
@@ -769,6 +772,9 @@ export class FactoryRunner {
       await this.saveRuns((snapshot) => {
         for (const run of recoveredRuns) snapshot.set(run.id, run);
         return true;
+      }, async () => {
+        await Promise.all(recoveredTransitions.map(({ previous, next }) =>
+          this.enqueueConversationNotificationIfNeeded(previous, next)));
       });
     } else {
       for (const run of recoveredRuns) this.runs.set(run.id, run);
@@ -786,9 +792,6 @@ export class FactoryRunner {
       }
     }
     this.loaded = true;
-    for (const transition of recoveredTransitions) {
-      await this.enqueueConversationNotificationIfNeeded(transition.previous, transition.next, false);
-    }
     if (!this.closed && this.lastPaseo) {
       this.scheduleNotificationFlush();
     }
@@ -1076,9 +1079,8 @@ export class FactoryRunner {
   private async enqueueConversationNotificationIfNeeded(
     previous: FactoryRun | undefined,
     next: FactoryRun,
-    deliverNow = true,
   ): Promise<void> {
-    if (this.closed) return;
+    if (!this.runs.has(next.id)) return;
     const event = conversationEvent(previous, next);
     if (!event) return;
     const originAgentId = next.originAgentId?.trim();
@@ -1091,10 +1093,13 @@ export class FactoryRunner {
           revision: next.revision,
           event,
         },
-        { deliverNow: deliverNow && Boolean(this.lastPaseo) && !this.closed },
+        { deliverNow: false },
       )
-      .catch(() => null);
-    if (result?.status === "queued") {
+      .catch(() => {
+        console.warn("[factory] 无法保存待发会话通知");
+        return null;
+      });
+    if (result?.status === "queued" && !this.lastPaseo) {
       this.pendingRecoveryFlush = true;
     }
   }
@@ -1129,8 +1134,8 @@ export class FactoryRunner {
       if (this.closed || this.notificationWaiters.get(id) !== stop) return;
       this.notificationWaiters.delete(id);
       stop();
-      void this.conversationNotifications.flush(true).catch(() => {
-        this.pendingRecoveryFlush = true;
+      void this.flushPendingNotifications(true).catch(() => {
+        console.warn("[factory] 无法刷新待发会话通知");
       });
     };
     const stop = handle.subscribe((update) => {
@@ -1379,20 +1384,27 @@ export class FactoryRunner {
     return run;
   }
 
-  private saveRuns(update: (snapshot: Map<string, FactoryRun>) => boolean): Promise<void> {
+  private saveRuns(
+    update: (snapshot: Map<string, FactoryRun>) => boolean,
+    persistNotifications?: () => Promise<void>,
+  ): Promise<void> {
     if (this.closed) return Promise.reject(new Error("工厂操作已中止（服务已关闭）"));
-    return this.appendSave(update);
+    return this.appendSave(update, persistNotifications);
   }
 
-  private appendSave(update: (snapshot: Map<string, FactoryRun>) => boolean): Promise<void> {
+  private appendSave(
+    update: (snapshot: Map<string, FactoryRun>) => boolean,
+    persistNotifications?: () => Promise<void>,
+  ): Promise<void> {
     const saved = this.saveQueue.then(async () => {
       const snapshot = new Map(this.runs);
       if (!update(snapshot)) return;
       const retained = await this.store.save(snapshot.values());
       this.runs = new Map(retained.map((run) => [run.id, run]));
+      return { notifications: persistNotifications?.() };
     });
-    this.saveQueue = saved.catch(() => {});
-    return saved;
+    this.saveQueue = saved.then(() => {}, () => {});
+    return saved.then((result) => result?.notifications);
   }
 
   private async trackRemoteReceipt<T>(
@@ -1492,16 +1504,23 @@ export class FactoryRunner {
   }
 
   private persistRun(next: FactoryRun, insert = false): Promise<void> {
+    let previous: FactoryRun | undefined;
     return this.saveRuns((snapshot) => {
-      if (!insert && !snapshot.has(next.id)) throw new Error(`未找到工厂任务：${next.id}`);
+      previous = snapshot.get(next.id);
+      if (!insert && !previous) throw new Error(`未找到工厂任务：${next.id}`);
       snapshot.set(next.id, next);
       return true;
-    });
+    }, () => this.enqueueConversationNotificationIfNeeded(previous, next));
   }
 
   private async publishRunChange(previous: FactoryRun | undefined, next: FactoryRun): Promise<FactoryRun> {
     void this.broadcast();
-    if (this.runs.has(next.id)) await this.enqueueConversationNotificationIfNeeded(previous, next);
+    if (!this.closed && this.lastPaseo && !this.store.storageWarning &&
+        this.runs.has(next.id) && conversationEvent(previous, next)) {
+      await this.flushPendingNotifications().catch(() => {
+        console.warn("[factory] 无法刷新待发会话通知");
+      });
+    }
     return structuredClone(next);
   }
 
@@ -1936,7 +1955,6 @@ export class FactoryRunner {
 
   async handleConversationAction(input: ConversationAction, paseo: PaseoApi): Promise<FactoryRun> {
     await this.ensureWritable();
-    this.bindPaseo(paseo);
     if (!input.originAgentId?.trim() || !input.originWorkspaceId?.trim()) {
       throw new Error("当前会话缺少有效的 originAgentId 或 originWorkspaceId，拒绝执行控制操作");
     }
@@ -2053,7 +2071,6 @@ export class FactoryRunner {
 
   async acceptRun(input: FactoryAcceptRunInput, paseo: PaseoApi): Promise<FactoryRun> {
     await this.ensureWritable();
-    this.bindPaseo(paseo);
     this.assertNoCriticalRemoteStep(input.runId, "采纳交付");
     return this.enqueue(input.runId, async () => {
       this.assertNoCriticalRemoteStep(input.runId, "采纳交付");
@@ -2120,6 +2137,7 @@ export class FactoryRunner {
         input.mode !== "complete-report" &&
         (input.cleanupWorktree ?? (input.mode === "keep-branch" ? false : settings.cleanupWorktreeOnFinish));
 
+      this.bindPaseo(paseo);
       const deliveryStarted = await this.commitRun(
         recordProgress(
           current,
@@ -3005,6 +3023,7 @@ export class FactoryRunner {
       .finally(async () => {
         const settled = await receipts;
         await this.saveQueue;
+        await this.conversationNotifications.close();
         const failed = settled.find((result) => result.status === "rejected");
         if (failed) throw failed.reason;
       });
@@ -3030,7 +3049,7 @@ export class FactoryRunner {
     this.subscribers.clear();
     for (const stop of this.notificationWaiters.values()) stop();
     this.notificationWaiters.clear();
-    await Promise.all([this.conversationNotifications.close(), this.hostChecks.close()]);
+    await this.hostChecks.close();
   }
 
   private resolveAgentBinding(agentId: string): AgentBinding {
