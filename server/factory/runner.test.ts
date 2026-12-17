@@ -3927,6 +3927,10 @@ test("multi-repo Autopilot opens cross-linked PRs in order, skips untouched repo
         summary: "CI 全部通过（2 项）",
       };
     },
+    preflightPrMerge: async ({ platform, prNumber }) => {
+      assert.equal(platform, "github");
+      assert.ok(prNumber === 301 || prNumber === 402);
+    },
     mergePrAndCleanup: async (input) => {
       mergedOrder.push({ cwd: input.run.cwd, prNumber: input.prNumber });
       return {
@@ -5325,7 +5329,7 @@ test("remote delivery forbids missing checks, failed latest checks, and review b
   );
 });
 
-async function setupMultiRepoDelivery(t: TestContext) {
+async function setupMultiRepoDelivery(t: TestContext, mergeTest?: { blockedPr?: number; events: string[] }) {
   const dir = await makeTempDir(t);
   const store = new FactoryStore(join(dir, "runs.json"));
   const hostChecks = createFakeHostChecks();
@@ -5366,6 +5370,7 @@ async function setupMultiRepoDelivery(t: TestContext) {
   const settings: FactorySettings = {
     ...DEFAULT_FACTORY_SETTINGS,
     autoMergePr: true,
+    ...(mergeTest ? { releasePreviewOnFinish: true } : {}),
     projectGroups: [
       {
         id: "grp-2",
@@ -5434,14 +5439,22 @@ async function setupMultiRepoDelivery(t: TestContext) {
     },
     checkPrCiStatus: async () => {
       calls.ci += 1;
+      if (mergeTest) {
+        return { state: "passed", passedCount: 1, failedChecks: [], pendingChecks: [], summary: "CI passed" };
+      }
       throw new Error("Unexpected CI poll");
     },
+    preflightPrMerge: mergeTest ? async ({ prNumber }) => {
+      mergeTest.events.push(`preflight:${prNumber}`);
+      if (prNumber === mergeTest.blockedPr) throw new Error("仍有未解决的评审讨论");
+    } : undefined,
     deliver: async () => {
       calls.deliveries += 1;
       throw new Error("Unexpected manual delivery");
     },
     mergePrAndCleanup: async (input) => {
       calls.merges += 1;
+      mergeTest?.events.push(`merge:${input.prNumber}`);
       return {
         mode: "push-pr",
         targetBranch: "main",
@@ -5479,8 +5492,32 @@ async function setupMultiRepoDelivery(t: TestContext) {
       ...policy,
     }, paseo);
   }
-  return { runner, paseo, calls, openedPrCwds, checks, launch };
+  return { runner, paseo, calls, openedPrCwds, checks, launch, hostChecks };
 }
+
+test("multi-repo stopAt=merge preflights every GitHub PR before starting merges", async (t) => {
+  for (const blockedPr of [2, undefined]) {
+    await t.test(blockedPr ? "second PR blocks the entire batch" : "approved batch merges in order", async (t) => {
+      const events: string[] = [];
+      const { runner, launch, hostChecks } = await setupMultiRepoDelivery(t, { blockedPr, events });
+      const run = await launch("Batch preflight", "Verify both GitHub PRs", { stopAt: "merge" });
+      await runner.waitForIdle(run.id);
+      const result = (await runner.getRun(run.id))!;
+      if (blockedPr) {
+        assert.deepEqual(events, ["preflight:1", "preflight:2"]);
+        assert.equal(result.status, "ready");
+        assert.equal(hostChecks.releasedRunIds.includes(run.id), false);
+        assert.ok(result.repos.every(({ merged, worktreeCleaned }) => !merged && !worktreeCleaned));
+        assert.ok(result.events.some(({ kind, detail }) =>
+          kind === "autopilot_paused" && /web.*未解决的评审讨论/.test(detail)));
+      } else {
+        assert.deepEqual(events, ["preflight:1", "preflight:2", "merge:1", "merge:2"]);
+        assert.equal(result.phase, "done");
+        assert.equal(hostChecks.releasedRunIds.includes(run.id), true);
+      }
+    });
+  }
+});
 
 test("multi-repo autopilot blocks PR when any changed repo lacks passing checks, and stopAt=pr stops after opening PRs", { timeout: 10_000 }, async (t) => {
   const { runner, paseo, calls, openedPrCwds, checks, launch } = await setupMultiRepoDelivery(t);
@@ -7740,6 +7777,10 @@ test("multi-repo partial merge persists each merged repo immediately, forbids re
         pendingChecks: [],
         summary: "CI passed",
       }),
+      preflightPrMerge: async ({ platform, prNumber }) => {
+        assert.equal(platform, "github");
+        assert.ok(prNumber === 501 || prNumber === 602);
+      },
       mergePrAndCleanup: async (input) => {
         const isBackend = input.prNumber === 501;
         mergeAttemptRepos.push(isBackend ? "proj-be" : "proj-fe");
@@ -7831,7 +7872,8 @@ test("multi-repo partial merge persists each merged repo immediately, forbids re
   assert.equal(beLive.remoteBranchDeleted, true);
   assert.equal(beLive.worktreeCleaned, true);
   assert.equal(beLive.workspaceArchived, true);
-  assert.equal(beLive.previewReleased, true);
+  assert.equal(beLive.previewReleased, false);
+  assert.equal(hostChecks.releasedRunIds.includes(launched.id), false);
   assert.equal(beLive.prNumber, 501);
   assert.equal(feLive.merged, false, "failed frontend repo must remain unmerged");
 
@@ -7844,7 +7886,7 @@ test("multi-repo partial merge persists each merged repo immediately, forbids re
   assert.equal(beDisk.remoteBranchDeleted, true);
   assert.equal(beDisk.worktreeCleaned, true);
   assert.equal(beDisk.workspaceArchived, true);
-  assert.equal(beDisk.previewReleased, true);
+  assert.equal(beDisk.previewReleased, false);
   assert.equal(feDisk.merged, false);
 
   // 2. Rework / requirement change MUST be rejected once any repo has merged

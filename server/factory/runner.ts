@@ -80,6 +80,7 @@ import {
   hasRepoGitChanges,
   mergePrAndCleanup,
   openOrUpdatePr,
+  preflightPrMerge,
   reconcileInterruptedGitRun,
   resolveProjectRepoRoot,
   type DeliveryCommandRunner,
@@ -206,6 +207,7 @@ export type FactoryRunnerOptions = {
   openOrUpdatePr?: typeof openOrUpdatePr;
   checkPrCiStatus?: typeof checkPrCiStatus;
   mergePrAndCleanup?: typeof mergePrAndCleanup;
+  preflightPrMerge?: typeof preflightPrMerge;
   reconcileInterruptedRun?: typeof reconcileInterruptedGitRun;
   reconcileTimeoutMs?: number;
   ciPollIntervalMs?: number;
@@ -517,6 +519,7 @@ export class FactoryRunner {
   private readonly openOrUpdatePrImpl: typeof openOrUpdatePr;
   private readonly checkPrCiStatusImpl: typeof checkPrCiStatus;
   private readonly mergePrAndCleanupImpl: typeof mergePrAndCleanup;
+  private readonly preflightPrMergeImpl: typeof preflightPrMerge;
   private readonly reconcileInterruptedRunImpl: typeof reconcileInterruptedGitRun;
   private readonly reconcileTimeoutMs: number;
   private readonly ciPollIntervalMs: number;
@@ -571,6 +574,7 @@ export class FactoryRunner {
     this.openOrUpdatePrImpl = options.openOrUpdatePr ?? openOrUpdatePr;
     this.checkPrCiStatusImpl = options.checkPrCiStatus ?? checkPrCiStatus;
     this.mergePrAndCleanupImpl = options.mergePrAndCleanup ?? mergePrAndCleanup;
+    this.preflightPrMergeImpl = options.preflightPrMerge ?? preflightPrMerge;
     this.reconcileInterruptedRunImpl = options.reconcileInterruptedRun ?? reconcileInterruptedGitRun;
     this.reconcileTimeoutMs = options.reconcileTimeoutMs ?? 10_000;
     this.ciPollIntervalMs = options.ciPollIntervalMs ?? DEFAULT_CI_POLL_INTERVAL_MS;
@@ -4099,7 +4103,13 @@ export class FactoryRunner {
         }
         this.criticalRemoteSteps.set(runId, "pr_merging");
         const committed = await this.commitRun(
-          recordProgress(latest, "host", "pr_merging", "CI 与评审通过，正在自动合并并清理现场…", this.now()),
+          recordProgress(
+            latest,
+            "host",
+            "pr_merging",
+            latest.stopAt === "merge" ? "正在核对 PR 的合并条件…" : "CI 与评审通过，正在自动合并并清理现场…",
+            this.now(),
+          ),
         );
         return { acquired: true as const, blockReason: null, run: committed };
       });
@@ -4487,7 +4497,9 @@ export class FactoryRunner {
           latest,
           "host",
           "pr_merging",
-          `多仓 CI 与评审全部通过，正在按依赖顺序自动合并 ${openedPrs.length} 个 PR 并清理现场…`,
+          latest.stopAt === "merge"
+            ? `正在核对 ${openedPrs.length} 个 PR 的合并条件…`
+            : `多仓 CI 与评审全部通过，正在按依赖顺序自动合并 ${openedPrs.length} 个 PR 并清理现场…`,
           this.now(),
         ),
       );
@@ -4509,8 +4521,48 @@ export class FactoryRunner {
     let previewReleased = false;
     let delivery: FactoryDelivery;
     let completed: FactoryRun | null;
+    const mergeRun = mergeCheck.run;
+    const strictMerge = mergeRun.stopAt === "merge";
+    const mergeInputForRepo = ({ repo, pr }: (typeof openedPrs)[number]): Parameters<typeof mergePrAndCleanup>[0] => {
+      const repoMeta = meta?.repos?.get(repo.projectId);
+      const synthRun = {
+        ...(this.runs.get(runId) ?? mergeRun),
+        workspaceId: repo.workspaceId,
+        cwd: repo.cwd,
+        branch: repo.branch,
+        baseSha: repo.baseSha,
+        worktreeIsolated: repo.worktreeIsolated,
+        prUrl: pr.prUrl,
+        prNumber: pr.prNumber,
+        prPlatform: pr.platform,
+      };
+      return {
+        run: synthRun,
+        platform: pr.platform,
+        prNumber: pr.prNumber,
+        prUrl: pr.prUrl,
+        projectCwd: repoMeta?.projectCwd ?? null,
+        targetBranch: repo.baseBranch ?? repoMeta?.baseBranch ?? meta?.baseBranch ?? null,
+        mergeMethod: mergeSettings.prMergeMethod,
+        deleteRemoteBranch: mergeSettings.deleteRemoteBranchOnMerge,
+        cleanupWorktree: mergeSettings.cleanupWorktreeOnFinish,
+        releasePreview: false,
+        ownershipToken: repoMeta?.ownershipToken ?? null,
+        paseo,
+        exec: this.exec,
+        now: this.now,
+      };
+    };
     try {
-      if (mergeSettings.releasePreviewOnFinish) {
+      if (strictMerge) {
+        for (const entry of openedPrs) {
+          try {
+            await this.preflightPrMergeImpl(mergeInputForRepo(entry));
+          } catch (error) {
+            throw new Error(`「${entry.repo.projectName}」合并预检未通过：${formatError(error)}`);
+          }
+        }
+      } else if (mergeSettings.releasePreviewOnFinish) {
         await this.hostChecks.releaseRunPreview(runId).catch(() => {});
         previewReleased = true;
       }
@@ -4557,34 +4609,7 @@ export class FactoryRunner {
           });
           continue;
         }
-        const repoMeta = meta?.repos?.get(repo.projectId);
-        const synthRun = {
-          ...(this.runs.get(runId) ?? mergeCheck.run),
-          workspaceId: repo.workspaceId,
-          cwd: repo.cwd,
-          branch: repo.branch,
-          baseSha: repo.baseSha,
-          worktreeIsolated: repo.worktreeIsolated,
-          prUrl: pr.prUrl,
-          prNumber: pr.prNumber,
-          prPlatform: pr.platform,
-        };
-        const mergedDelivery = await this.mergePrAndCleanupImpl({
-          run: synthRun,
-          platform: pr.platform,
-          prNumber: pr.prNumber,
-          prUrl: pr.prUrl,
-          projectCwd: repoMeta?.projectCwd ?? null,
-          targetBranch: repo.baseBranch ?? repoMeta?.baseBranch ?? meta?.baseBranch ?? null,
-          mergeMethod: mergeSettings.prMergeMethod,
-          deleteRemoteBranch: mergeSettings.deleteRemoteBranchOnMerge,
-          cleanupWorktree: mergeSettings.cleanupWorktreeOnFinish,
-          releasePreview: false,
-          ownershipToken: repoMeta?.ownershipToken ?? null,
-          paseo,
-          exec: this.exec,
-          now: this.now,
-        });
+        const mergedDelivery = await this.mergePrAndCleanupImpl(mergeInputForRepo({ repo, pr }));
         if (mergedDelivery.merged) {
           await this.enqueue(runId, async () => {
             const latest = this.runs.get(runId);
@@ -4626,6 +4651,13 @@ export class FactoryRunner {
           previewReleased,
           summary: mergedDelivery.summary,
         });
+      }
+
+      if (strictMerge && mergeSettings.releasePreviewOnFinish) {
+        previewReleased = await this.hostChecks.releaseRunPreview(runId).then(() => true, () => false);
+        if (previewReleased) {
+          for (const receipt of repoDeliveries) receipt.previewReleased = true;
+        }
       }
 
       for (const repo of unchangedRepos) {

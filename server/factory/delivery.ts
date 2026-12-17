@@ -11,6 +11,7 @@ import {
   type FactoryPrMergeMethod,
   type FactoryPrPlatform,
 } from "../../shared/factory";
+import { GITHUB_REVIEW_QUERY, evaluateGitHubReview } from "./github-review";
 import { evaluateGiteaChecks, evaluateGitHubStatusCheckRollup, type PrCiStatusResult } from "./pr-ci";
 import type { ReconciledPrEvidence } from "./state-machine";
 import {
@@ -814,9 +815,8 @@ export async function checkPrCiStatus(input: {
   return evaluateGiteaChecks(giteaRes.stdout);
 }
 
-export async function mergePrAndCleanup(input: MergePrAndCleanupInput): Promise<FactoryDelivery> {
+async function resolvePrMergeReadiness(input: MergePrAndCleanupInput) {
   const exec = input.exec ?? defaultExec;
-  const nowIso = (input.now ?? (() => new Date().toISOString()))();
   if (input.run.executionKind === "ops-local") {
     throw new Error("运维/调研任务不支持自动合并 PR");
   }
@@ -833,6 +833,7 @@ export async function mergePrAndCleanup(input: MergePrAndCleanupInput): Promise<
 
   let matchedHeadCommit: string | null = null;
   let commitSha: string | null = null;
+  let repoArgs: string[] = [];
 
   if (enforceStrictMergeGate) {
     if (input.platform === "gitea") {
@@ -877,11 +878,21 @@ export async function mergePrAndCleanup(input: MergePrAndCleanupInput): Promise<
       throw new Error("无法确认 PR 预期目标分支，已停止自动合并，请人工处理");
     }
 
+    const origin = await git(defaultExec, worktreeCwd, ["remote", "get-url", "origin"]).catch(() => "");
+    const remote = parseRemotePlatform(origin);
+    const prNumber = input.prNumber;
+    if (!remote || remote.platform !== "github" || !SAFE_REPO_SLUG_RE.test(remote.slug) ||
+        prNumber === null || !Number.isSafeInteger(prNumber) || prNumber <= 0 ||
+        (input.prUrl !== null && !isSameGitHubPrUrl(input.prUrl, remote.host, remote.slug, prNumber))) {
+      throw new Error("无法确认 GitHub PR 编号与 origin 仓库一致，已保留现场，请核对 PR 后重试");
+    }
+    repoArgs = ["--repo", `${remote.host}/${remote.slug}`];
+
     let viewRes: { stdout: string; stderr: string };
     try {
       viewRes = await exec(
         "gh",
-        ["pr", "view", ref, "--json", "headRefOid,headRefName,baseRefName,statusCheckRollup,state"],
+        ["pr", "view", ref, ...repoArgs, "--json", "headRefOid,headRefName,baseRefName,statusCheckRollup,state"],
         worktreeCwd,
       );
     } catch (error) {
@@ -945,12 +956,66 @@ export async function mergePrAndCleanup(input: MergePrAndCleanupInput): Promise<
       throw new Error(`合并前最新 CI 未确切通过（${latestCi.summary}），已停止自动合并，请人工处理`);
     }
 
+    const [owner, name] = remote.slug.split("/");
+    const retry = "已保留现场，请核对 GitHub 权限与讨论，并取得当前 HEAD 的独立批准后重试";
+    let reviewPayload: unknown;
+    try {
+      const result = await exec(
+        "gh",
+        ["api", "graphql", "--hostname", remote.host, "-f", `query=${GITHUB_REVIEW_QUERY}`,
+          "-f", `owner=${owner}`, "-f", `name=${name}`, "-F", `number=${prNumber}`],
+        worktreeCwd,
+      );
+      reviewPayload = JSON.parse(result.stdout);
+    } catch (error) {
+      throw new Error(`GitHub 评审与讨论查询失败，${retry}（${errorDetail(error)}）`);
+    }
+    const review = evaluateGitHubReview(reviewPayload, {
+      slug: remote.slug,
+      number: prNumber,
+      head: localHeadSha,
+      branch,
+      base: normalizedExpectedBase,
+    });
+    if (typeof review === "string") throw new Error(`${review}，${retry}`);
+    if (review) {
+      const variableName = "PASEO_TRUSTED_REVIEWER_ID";
+      let variable: { name?: unknown; value?: unknown } | null;
+      try {
+        const result = await exec(
+          "gh",
+          ["api", `repos/${remote.slug}/actions/variables/${variableName}`, "--hostname", remote.host],
+          worktreeCwd,
+        );
+        variable = JSON.parse(result.stdout);
+      } catch (error) {
+        throw new Error(`GitHub 评审 App 信任变量查询失败，${retry}（${errorDetail(error)}）`);
+      }
+      const trustedId = variable?.value;
+      if (variable?.name !== variableName || typeof trustedId !== "string" ||
+          !/^[A-Za-z0-9_+/=-]+$/.test(trustedId) || !review.candidateBotIds.includes(trustedId)) {
+        throw new Error(`当前 HEAD 缺少仓库信任的评审 App 正式批准，${retry}`);
+      }
+    }
+
     matchedHeadCommit = localHeadSha;
     commitSha = localHeadSha;
   } else {
     commitSha = await git(exec, worktreeCwd, ["rev-parse", "HEAD"]).catch(() => input.run.build?.commitSha ?? null);
   }
 
+  return { worktreeCwd, projectCwd, branch, ref, normalizedTargetBranch, matchedHeadCommit, commitSha, repoArgs };
+}
+
+export async function preflightPrMerge(input: MergePrAndCleanupInput): Promise<void> {
+  await resolvePrMergeReadiness(input);
+}
+
+export async function mergePrAndCleanup(input: MergePrAndCleanupInput): Promise<FactoryDelivery> {
+  const exec = input.exec ?? defaultExec;
+  const nowIso = (input.now ?? (() => new Date().toISOString()))();
+  const { worktreeCwd, projectCwd, branch, ref, normalizedTargetBranch, matchedHeadCommit, commitSha, repoArgs } =
+    await resolvePrMergeReadiness(input);
   const mergeMethod: FactoryPrMergeMethod = input.mergeMethod ?? "squash";
   const canDeleteBranch =
     !isProtectedBranchName(branch) &&
@@ -964,6 +1029,7 @@ export async function mergePrAndCleanup(input: MergePrAndCleanupInput): Promise<
       "pr",
       "merge",
       ref,
+      ...repoArgs,
       `--${mergeMethod}`,
       ...(matchedHeadCommit ? ["--match-head-commit", matchedHeadCommit] : []),
     ];
