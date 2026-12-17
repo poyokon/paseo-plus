@@ -484,12 +484,19 @@ export const FactoryBuildReportSchema = z.object({
 });
 export type FactoryBuildReport = z.infer<typeof FactoryBuildReportSchema>;
 
+export const FactoryReviewScopeNotesSchema = z.array(z.object({
+  kind: z.enum(["later-stage", "out-of-scope"]),
+  detail: z.string().trim().min(1).max(160),
+})).max(4);
+export type FactoryReviewScopeNotes = z.infer<typeof FactoryReviewScopeNotesSchema>;
+
 export const FactoryReviewReportSchema = z.object({
   verdict: FactoryReviewVerdictSchema,
   summary: z.string().min(1),
   blockers: strings,
   advisories: strings,
   unverified: strings,
+  scopeNotes: FactoryReviewScopeNotesSchema.optional(),
   commitSha: nullableString,
   at: z.string(),
 }).superRefine((value, ctx) => {

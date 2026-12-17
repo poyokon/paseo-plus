@@ -514,6 +514,16 @@ function StageDeliverableBox({
             ))}
           </View>
         ) : null}
+        {run.review.scopeNotes?.length ? (
+          <View style={{ gap: 4 }}>
+            <Text style={{ color: t.muted, fontSize: 12, fontWeight: "600" }}>后续与范围说明</Text>
+            {run.review.scopeNotes.map((note, idx) => (
+              <Text key={idx} selectable style={{ color: t.muted, fontSize: 12, lineHeight: 18 }}>
+                {note.kind === "later-stage" ? "后续核验" : "约定范围外"} · {note.detail}
+              </Text>
+            ))}
+          </View>
+        ) : null}
       </View>
     );
   }

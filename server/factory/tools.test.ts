@@ -806,7 +806,7 @@ describe("createFactoryOpenHook slot-scoped tool injection", () => {
   });
 
   test("injects strictly slot-scoped tools and system prompt for planner, builder, and reviewer", async () => {
-    const { handlers } = makeRecordingHandlers();
+    const { handlers, reviewCalls } = makeRecordingHandlers();
     const hook = createFactoryOpenHook(handlers);
     const ctx = makeHookContext();
 
@@ -861,6 +861,23 @@ describe("createFactoryOpenHook slot-scoped tool injection", () => {
     assert.ok(
       reviewerRes.appendSystemPrompt?.some((chunk) => chunk.includes(FACTORY_SLOT_PROMPT_MARKERS.reviewer)),
     );
+    const review = reviewerRes.tools.find((tool) => tool.name === "factory_submit_review")!;
+    assert.match(review.description ?? "", /stopAt/);
+    const scopeNotes = [{ kind: "later-stage", detail: "Check PR CI" }];
+    const baseInput = { verdict: "approved", summary: "Offline checks passed" };
+    for (const invalid of [
+      Array(5).fill(scopeNotes[0]),
+      [{ kind: "later-stage", detail: "a".repeat(161) }],
+      [{ kind: "later-stage", detail: " " }],
+      [{ kind: "unknown", detail: "Check PR CI" }],
+    ]) {
+      assert.equal(review.input.safeParse({ ...baseInput, scopeNotes: invalid }).success, false);
+    }
+    const input = review.input.parse({ ...baseInput, scopeNotes, unverified: ["Check PR CI"] });
+    const result = await review.execute(input, makeToolContext("reviewer-1"));
+    assert.equal(result.isError, undefined);
+    assert.deepEqual(reviewCalls[0]?.input.scopeNotes, scopeNotes);
+    assert.deepEqual(reviewCalls[0]?.input.unverified, ["Check PR CI"]);
   });
 
   test("is idempotent on repeated open and does not duplicate pre-existing tools", async () => {
@@ -1834,6 +1851,7 @@ describe("createFactoryOpenHook slot-scoped tool injection", () => {
           blockers: ["  P1: handle null payload  ", ""],
           advisories: [],
           unverified: ["  Mobile Safari rendering  "],
+          scopeNotes: [{ kind: "later-stage", detail: "Check remote CI" }],
           commitSha: "abc1234",
           at: "2026-12-17T05:58:00.000Z",
         },
@@ -2048,6 +2066,7 @@ describe("createFactoryOpenHook slot-scoped tool injection", () => {
     const ev = byId.get("run-evidence")!;
     assert.deepEqual(ev.reviewBlockers, ["P1: handle null payload"]);
     assert.deepEqual(ev.reviewUnverified, ["Mobile Safari rendering"]);
+    assert.deepEqual(ev.reviewScopeNotes, [{ kind: "later-stage", detail: "Check remote CI" }]);
     assert.equal(ev.previewUrl, "https://main.preview.example.com");
     assert.deepEqual(
       (ev.repos as Array<{ alias: string; previewUrl: string | null }>).map((r) => [r.alias, r.previewUrl]),

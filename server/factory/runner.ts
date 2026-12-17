@@ -440,7 +440,10 @@ function buildSlotPrompt(
     return lines.join("\n\n");
   }
 
-  const lines = [...header];
+  const lines = [
+    ...header,
+    `本轮复核边界（stopAt=${run.stopAt ?? "未指定"}）`,
+  ];
   if (run.plan) {
     lines.push(
       `已批准方案摘要：${run.plan.summary}`,
@@ -467,6 +470,8 @@ function buildSlotPrompt(
     multiRepo
       ? `当前返工轮次：${run.reworkRound}/${run.maxRework}。请以独立复核视角检查所有关联项目工作树的 git diff，重点核对跨仓接口契约一致性（字段/路径/鉴权/环境变量），可调用 ${FACTORY_TOOL_NAMES.runChecks}（支持 repoId）复验各仓测试；切勿直接改动业务代码。`
       : `当前返工轮次：${run.reworkRound}/${run.maxRework}。请以独立复核视角核验结果证明与已确认约束，可调用 ${FACTORY_TOOL_NAMES.runChecks} 复验测试；切勿直接改动业务代码。`,
+    "按上方本轮验收标准和已确认约束核对交付前证据。将所有当前必验但缺证据的事项填入 unverified，即使同时有范围说明也保留缺口。PR 创建或更新属于内部复核后的交付步骤，待创建的 PR 本身不算缺证据。PR 就绪后的外部评审和远程 CI 按 stopAt 及既有交付门禁执行。",
+    'scopeNotes 可选，最多 4 条、每条 detail 不超过 160 字。kind="later-stage" 用于后续阶段核验，kind="out-of-scope" 用于明确约定范围外的事项。只在 scopeNotes 中填写这些说明，避免写入 summary、blockers、advisories 或 unverified。',
     `完成后必须调用 ${FACTORY_TOOL_NAMES.submitReview}：summary 限 1 句清晰证明与结论（≤60 字）；仅将真实 P0/P1 缺陷放入 blockers（verdict="rework" 时 blockers 必须非空，verdict="approved" 时 blockers 必须为空）；对细枝末节的 P2 保持默认静默（非高价值建议直接留空，确有价值时 advisories 最多 3 条短句）。`,
     `面向用户的聊天回复请保持简洁结构化 Markdown：开头 1 句复核结论，随后用精炼要点列表汇总通过/阻断结论、检查结果、变更范围、预览状态，以及 P0/P1 阻断项（仅在存在时列出），禁止冗长大段散文。`,
   );
@@ -3149,6 +3154,7 @@ export class FactoryRunner {
           blockers: input.blockers,
           advisories: input.advisories,
           unverified: input.unverified,
+          ...(input.scopeNotes === undefined ? {} : { scopeNotes: input.scopeNotes }),
           commitSha: input.commitSha,
           at: this.now(),
         },
