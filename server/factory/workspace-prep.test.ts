@@ -124,6 +124,7 @@ function makeHandle(
   options?: {
     onRefresh?: () => Promise<PaseoWorkspace | null>;
     onArchive?: () => Promise<PaseoWorkspaceArchiveResult>;
+    onSetLabel?: (name: string, opts: { assigned: boolean }) => Promise<{ labels: string[] }>;
   },
 ): WorkspacePrepHandle {
   let currentWorkspace: PaseoWorkspace | null = workspace;
@@ -150,6 +151,13 @@ function makeHandle(
       }
       return currentWorkspace;
     },
+    ...(options?.onSetLabel
+      ? {
+          setLabel(name: string, labelOptions: { assigned: boolean }) {
+            return options.onSetLabel!(name, labelOptions);
+          },
+        }
+      : {}),
     async archive() {
       if (options?.onArchive) {
         return options.onArchive();
@@ -212,6 +220,7 @@ describe("prepareProjectWorktree", () => {
     const worktreeParent = await makeTempDir("factory-wt-");
     const workspaces = new Map<string, PaseoWorkspace>();
     const capturedCreates: PaseoWorkspaceCreateOptions[] = [];
+    const labelCalls: Array<{ name: string; assigned: boolean }> = [];
     const archivedIds: string[] = [];
 
     const paseo: WorkspacePrepPaseoApi = {
@@ -255,7 +264,12 @@ describe("prepareProjectWorktree", () => {
             gitRuntime: { currentBranch: branchName, isPaseoOwnedWorktree: true },
           });
           workspaces.set(ws.id, ws);
-          return makeHandle(ws);
+          return makeHandle(ws, {
+            onSetLabel: async (name, opts) => {
+              labelCalls.push({ name, assigned: opts.assigned });
+              return { labels: opts.assigned ? [name] : [] };
+            },
+          });
         },
         ref(workspace) {
           const id = typeof workspace === "string" ? workspace : workspace.id;
@@ -282,6 +296,7 @@ describe("prepareProjectWorktree", () => {
     });
 
     assert.equal(capturedCreates.length, 1);
+    assert.equal(capturedCreates[0]!.title, "工厂｜Fix Payment Retry");
     const createdSource = capturedCreates[0]!.source;
     assert.equal(createdSource.kind, "worktree");
     assert.equal(createdSource.action, "branch-off");
@@ -291,6 +306,9 @@ describe("prepareProjectWorktree", () => {
     assert.equal(prepared.projectName, "Demo Repo");
     assert.equal(prepared.projectCwd, repoDir);
     assert.equal(prepared.workspaceId, "ws-new-1");
+    assert.equal(prepared.workspaceName, "工厂｜Fix Payment Retry");
+    assert.equal(prepared.workspaceLabel, "软件工厂");
+    assert.deepEqual(labelCalls, [{ name: "软件工厂", assigned: true }]);
     assert.notEqual(prepared.cwd, repoDir);
     assert.equal(prepared.branch, "factory/fix-payment-retry-run12345");
     assert.equal(prepared.baseSha, await git(repoDir, "rev-parse", "HEAD"));
@@ -303,6 +321,115 @@ describe("prepareProjectWorktree", () => {
     assert.equal(await realpath(join(prepared.cwd, "node_modules")), await realpath(join(repoDir, "node_modules")));
     assert.equal(await readFile(join(prepared.cwd, "package-lock.json"), "utf8"), lockContent);
     assert.equal(await readFile(join(prepared.cwd, "package.json"), "utf8"), pkgContent);
+    assert.deepEqual(archivedIds, []);
+  });
+
+  test("respects custom workspaceLabel, skips labeling when empty, avoids double title prefix, and ignores setLabel failures without compensating", async () => {
+    const repoDir = await createGitRepo({ "README.md": "hello\n" });
+    const worktreeParent = await makeTempDir("paseo-wt-labels-");
+    const createdTitles: Array<string | undefined> = [];
+    const labelCalls: Array<{ id: string; name: string; assigned: boolean }> = [];
+    const archivedIds: string[] = [];
+    let nextSeq = 1;
+    let shouldFailLabel = false;
+
+    const paseo: WorkspacePrepPaseoApi = {
+      projects: {
+        async list() {
+          return {
+            requestId: "req-projects",
+            projects: [
+              makeProject({
+                projectId: "proj-1",
+                projectDisplayName: "Demo Repo",
+                projectRootPath: repoDir,
+                projectKind: "git",
+              }),
+            ],
+          };
+        },
+      },
+      workspaces: {
+        async create(options) {
+          createdTitles.push(options.title);
+          assert.equal(options.source.kind, "worktree");
+          const id = `ws-label-${nextSeq++}`;
+          const wtDir = join(worktreeParent, options.source.worktreeSlug ?? id);
+          await git(repoDir, "worktree", "add", "-b", options.source.branchName!, wtDir, "HEAD");
+          const ws = makeWorkspace({
+            id,
+            projectId: "proj-1",
+            projectDisplayName: "Demo Repo",
+            projectRootPath: repoDir,
+            workspaceDirectory: await realpath(wtDir),
+            workspaceKind: "worktree",
+            name: options.source.worktreeSlug ?? id,
+            title: options.title ?? null,
+            worktreeSlug: options.source.worktreeSlug,
+            metadata: options.metadata,
+            gitRuntime: { currentBranch: options.source.branchName!, isPaseoOwnedWorktree: true },
+          });
+          return makeHandle(ws, {
+            onSetLabel: async (name, opts) => {
+              labelCalls.push({ id, name, assigned: opts.assigned });
+              if (shouldFailLabel) {
+                throw new Error("Update the host to assign workspace labels.");
+              }
+              return { labels: [name] };
+            },
+          });
+        },
+        ref(workspace) {
+          const id = typeof workspace === "string" ? workspace : workspace.id;
+          return makeHandle(makeWorkspace({ id, projectId: "proj-1", projectRootPath: repoDir }));
+        },
+        async archive(workspace) {
+          const id = typeof workspace === "string" ? workspace : workspace.id;
+          archivedIds.push(id);
+          return { requestId: "req-arch", workspaceId: id, archivedAt: new Date().toISOString(), error: null };
+        },
+      },
+    };
+
+    const custom = await prepareProjectWorktree({
+      projectId: "proj-1",
+      title: "工厂｜Already Prefixed",
+      paseo,
+      runId: "runlabel1",
+      skipWarmup: true,
+      workspaceLabel: "  自动流水线  ",
+    });
+    assert.equal(custom.workspaceName, "工厂｜Already Prefixed");
+    assert.equal(custom.workspaceLabel, "自动流水线");
+
+    const disabled = await prepareProjectWorktree({
+      projectId: "proj-1",
+      title: "No Label Task",
+      paseo,
+      runId: "runlabel2",
+      skipWarmup: true,
+      workspaceLabel: "",
+    });
+    assert.equal(disabled.workspaceName, "工厂｜No Label Task");
+    assert.equal(disabled.workspaceLabel, null);
+
+    shouldFailLabel = true;
+    const unsupportedHost = await prepareProjectWorktree({
+      projectId: "proj-1",
+      title: "Legacy Host Task",
+      paseo,
+      runId: "runlabel3",
+      skipWarmup: true,
+      workspaceLabel: "软件工厂",
+    });
+    assert.equal(unsupportedHost.workspaceName, "工厂｜Legacy Host Task");
+    assert.equal(unsupportedHost.workspaceLabel, null);
+
+    assert.deepEqual(createdTitles, ["工厂｜Already Prefixed", "工厂｜No Label Task", "工厂｜Legacy Host Task"]);
+    assert.deepEqual(labelCalls, [
+      { id: "ws-label-1", name: "自动流水线", assigned: true },
+      { id: "ws-label-3", name: "软件工厂", assigned: true },
+    ]);
     assert.deepEqual(archivedIds, []);
   });
 

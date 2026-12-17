@@ -11,7 +11,7 @@ import { memo, useCallback, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import type { SidebarGroupingMode } from "../../shared/sidebar-view";
 import { font, isDarkSurface, radius, space } from "../ui/tokens";
-import { parseProjectGroup } from "./model";
+import { formatWorkspaceRowLabels, parseProjectGroup } from "./model";
 
 export const SIDEBAR_MAX_INDENT_DEPTH = 4;
 export const SIDEBAR_DEPTH_STEP = 10;
@@ -464,6 +464,7 @@ export const WorkspaceItemRow = memo(function WorkspaceItemRow({
     metaParts.push(`+${workspace.diffStat.additions} -${workspace.diffStat.deletions}`);
   }
   const metaText = metaParts.join(" · ");
+  const labelSummary = formatWorkspaceRowLabels(workspace.labels);
   const leftPadding = nested ? 9 : 12;
   const actionButtonSize = compact ? 32 : 26;
 
@@ -572,6 +573,70 @@ export const WorkspaceItemRow = memo(function WorkspaceItemRow({
             >
               {metaText}
             </Text>
+          ) : null}
+          {labelSummary.visible.length > 0 || labelSummary.overflowCount > 0 ? (
+            <View
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                gap: space.xs,
+                marginTop: 2,
+                overflow: "hidden",
+              }}
+            >
+              {labelSummary.visible.map((label) => (
+                <View
+                  key={label.toLowerCase()}
+                  style={{
+                    maxWidth: 108,
+                    paddingHorizontal: 5,
+                    paddingVertical: 1,
+                    borderRadius: 4,
+                    backgroundColor: active ? colors.surface0 : colors.surface1,
+                    borderWidth: 1,
+                    borderColor: colors.border,
+                    flexShrink: 1,
+                  }}
+                >
+                  <Text
+                    numberOfLines={1}
+                    style={{
+                      color: colors.foregroundMuted,
+                      fontSize: font.small,
+                      fontWeight: "500",
+                      lineHeight: 16,
+                    }}
+                  >
+                    {label}
+                  </Text>
+                </View>
+              ))}
+              {labelSummary.overflowCount > 0 ? (
+                <View
+                  style={{
+                    paddingHorizontal: 5,
+                    paddingVertical: 1,
+                    borderRadius: 4,
+                    backgroundColor: active ? colors.surface0 : colors.surface1,
+                    borderWidth: 1,
+                    borderColor: colors.border,
+                    flexShrink: 0,
+                  }}
+                >
+                  <Text
+                    style={{
+                      color: colors.foregroundMuted,
+                      fontSize: font.small,
+                      fontWeight: "500",
+                      lineHeight: 16,
+                      fontVariant: ["tabular-nums"],
+                    }}
+                  >
+                    {`+${labelSummary.overflowCount}`}
+                  </Text>
+                </View>
+              ) : null}
+            </View>
           ) : null}
         </View>
       </Pressable>

@@ -9,6 +9,20 @@ export const FACTORY_TIMELINE_KIND = "software-factory-run";
 export const FACTORY_TIMELINE_VERSION = 1;
 export const FACTORY_RUN_LABEL = "paseo-plus.factory-run";
 export const FACTORY_SLOT_LABEL = "paseo-plus.factory-slot";
+export const FACTORY_WORKSPACE_TITLE_PREFIX = "工厂｜";
+export const DEFAULT_FACTORY_WORKSPACE_LABEL = "软件工厂";
+export const FACTORY_WORKSPACE_LABEL_MAX_LENGTH = 40;
+
+export function formatFactoryWorkspaceTitle(title: string): string {
+  const cleaned = title.replace(/\s+/g, " ").trim();
+  if (!cleaned) return `${FACTORY_WORKSPACE_TITLE_PREFIX}任务`;
+  if (cleaned.startsWith(FACTORY_WORKSPACE_TITLE_PREFIX)) return cleaned;
+  return `${FACTORY_WORKSPACE_TITLE_PREFIX}${cleaned}`;
+}
+
+export function normalizeFactoryWorkspaceLabel(label: string): string {
+  return label.replace(/\s+/g, " ").trim().slice(0, FACTORY_WORKSPACE_LABEL_MAX_LENGTH);
+}
 
 export const FACTORY_MAX_REWORK = 2;
 
@@ -171,6 +185,11 @@ export const FactorySettingsSchema = z.object({
   deleteRemoteBranchOnMerge: z.boolean().default(true),
   cleanupWorktreeOnFinish: z.boolean().default(true),
   releasePreviewOnFinish: z.boolean().default(true),
+  workspaceLabel: z
+    .string()
+    .trim()
+    .max(FACTORY_WORKSPACE_LABEL_MAX_LENGTH)
+    .default(DEFAULT_FACTORY_WORKSPACE_LABEL),
   dockerEnvironments: z.array(FactoryDockerEnvSchema).default([]),
 });
 export type FactorySettings = z.infer<typeof FactorySettingsSchema>;
@@ -240,6 +259,10 @@ export function migrateFactorySettings(values: unknown, fromVersion: number): Fa
       : undefined,
     releasePreviewOnFinish:
       typeof values.releasePreviewOnFinish === "boolean" ? values.releasePreviewOnFinish : undefined,
+    workspaceLabel:
+      typeof values.workspaceLabel === "string"
+        ? normalizeFactoryWorkspaceLabel(values.workspaceLabel)
+        : undefined,
     dockerEnvironments,
   });
 }
