@@ -354,7 +354,14 @@ async function ensureWorktreeCommitted(
   const status = await git(exec, cwd, ["status", "--porcelain", ...pathspec]);
   let autoCommitted = false;
   if (status.length > 0) {
-    await git(exec, cwd, ["add", "-A", ...pathspec]);
+    if (excludeNodeModules) {
+      const stagedDependency = await git(exec, cwd, ["diff", "--cached", "--name-only", "--", "node_modules"]);
+      if (stagedDependency) {
+        throw new Error("node_modules 软链路径已有暂存改动，拒绝自动提交");
+      }
+    }
+    const addPathspec = excludeNodeModules ? ["--", ".", ":(top,exclude,glob)node_module[s]"] : [];
+    await git(exec, cwd, ["add", "-A", ...addPathspec]);
     const staged = await git(exec, cwd, ["diff", "--cached", "--name-only"]);
     if (staged.length > 0) {
       await git(exec, cwd, ["commit", "-m", commitMessage]);

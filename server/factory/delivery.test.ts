@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { access, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readFile, readlink, realpath, rm, symlink, unlink, writeFile } from "node:fs/promises";
 import { registerLocalTs } from "../../test-support/local-ts.mjs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -365,7 +365,11 @@ test("discardDelivery delegates to cleanupPreparedWorktree with ownership verifi
 });
 
 test("push-pr invokes push and gh/gt CLI only when explicitly requested and rejects missing origin", async (t) => {
-  const { mainDir, worktreeDir, baseSha, branch } = await createRepoWithWorktree(t, "factory/pr-1");
+  const { rootDir, mainDir, worktreeDir, baseSha, branch } = await createRepoWithWorktree(t, "factory/pr-1");
+  const deps = join(rootDir, "dependencies");
+  await mkdir(deps);
+  await symlink(deps, join(worktreeDir, "node_modules"));
+  await writeFile(join(worktreeDir, ".gitignore"), "/node_modules\n");
   await writeFile(join(worktreeDir, "pr.txt"), "pr change\n", "utf8");
 
   await assert.rejects(
@@ -378,17 +382,20 @@ test("push-pr invokes push and gh/gt CLI only when explicitly requested and reje
       }),
     /origin/,
   );
+  assert.equal(await runGit(worktreeDir, ["rev-parse", "HEAD"]), baseSha);
 
   const calls: Array<{ command: string; args: readonly string[] }> = [];
   const makeMockExec = (remoteUrl: string, prOutput: string): DeliveryCommandRunner => {
-    return async (command, args) => {
+    return async (command, args, cwd) => {
       calls.push({ command, args });
-      if (command === "git" && args.includes("status")) return { stdout: "", stderr: "" };
-      if (command === "git" && args.includes("symbolic-ref")) return { stdout: `${branch}\n`, stderr: "" };
-      if (command === "git" && args.includes("rev-parse")) return { stdout: `${"c".repeat(40)}\n`, stderr: "" };
       if (command === "git" && args.includes("get-url")) return { stdout: `${remoteUrl}\n`, stderr: "" };
-      if (command === "git" && args.includes("push")) return { stdout: "pushed\n", stderr: "" };
+      if (command === "git" && args.includes("push")) {
+        assert.deepEqual(args, ["--no-pager", "push", "-u", "origin", branch]);
+        assert.equal(await runGit(cwd, ["diff", "--name-only", baseSha, "HEAD"]), ".gitignore\npr.txt");
+        return { stdout: "pushed\n", stderr: "" };
+      }
       if (command === "gh" || command === "gt") return { stdout: `${prOutput}\n`, stderr: "" };
+      if (command === "git") return { stdout: await runGit(cwd, args), stderr: "" };
       throw new Error(`Unexpected command: ${command} ${args.join(" ")}`);
     };
   };
@@ -418,6 +425,78 @@ test("push-pr invokes push and gh/gt CLI only when explicitly requested and reje
   });
   assert.equal(gtDelivery.prUrl, "https://git.example.com/team/demo/pulls/7");
   assert.equal(calls.some((c) => c.command === "gt" && c.args[0] === "pr" && c.args[1] === "create"), true);
+  assert.equal(gtDelivery.commitSha, ghDelivery.commitSha);
+  assert.equal(await readlink(join(worktreeDir, "node_modules")), deps);
+});
+
+test("keep-branch commits exactly the expected changes alongside an ignored dependency symlink", async (t) => {
+  const { rootDir, mainDir, worktreeDir, baseSha, branch } = await createRepoWithWorktree(t);
+  const deps = join(rootDir, "dependencies");
+  const link = join(worktreeDir, "node_modules");
+  await mkdir(deps);
+  await symlink(deps, link);
+  await writeFile(join(worktreeDir, ".gitignore"), "/node_modules\n");
+  await runGit(worktreeDir, ["add", ".gitignore"]);
+  await runGit(worktreeDir, ["commit", "-m", "chore: ignore dependencies"]);
+  assert.equal(await runGit(worktreeDir, ["check-ignore", "node_modules"]), "node_modules");
+  const keepBranch = () => deliverRun({
+    run: makeDeliverableRun(worktreeDir, branch, baseSha),
+    mode: "keep-branch",
+    projectCwd: mainDir,
+    cleanupWorktree: false,
+  });
+
+  const ignoredHead = await runGit(worktreeDir, ["rev-parse", "HEAD"]);
+  assert.equal((await keepBranch()).commitSha, ignoredHead, "dependency-only worktree keeps its HEAD");
+
+  const cases = [
+    { names: ["new file.txt", "edit file.txt", "old file.txt"], staged: [] },
+    { names: ["新增.txt", "修改.txt", "删除.txt"], staged: [0, 2] },
+    { names: ["node_modules.test", "node_modules 修改.txt", "node_modules-old.txt"], staged: [1] },
+    { names: ["staged new.txt", "staged 编辑.txt", "node_modules-gone.txt"], staged: [0, 1, 2] },
+  ];
+  for (const { names, staged } of cases) {
+    await t.test(names[0], async () => {
+      const [added, modified, deleted] = names;
+      await writeFile(join(worktreeDir, modified), "original\n");
+      await writeFile(join(worktreeDir, deleted), "original\n");
+      await runGit(worktreeDir, ["add", "--", modified, deleted]);
+      await runGit(worktreeDir, ["commit", "-m", "test: seed tracked files"]);
+      const before = await runGit(worktreeDir, ["rev-parse", "HEAD"]);
+
+      await writeFile(join(worktreeDir, added), "new\n");
+      await writeFile(join(worktreeDir, modified), "updated\n");
+      await unlink(join(worktreeDir, deleted));
+      if (staged.length > 0) {
+        await runGit(worktreeDir, ["add", "-A", "--", ...staged.map((index) => names[index])]);
+      }
+
+      const { commitSha } = await keepBranch();
+      assert.ok(commitSha);
+      const changes = await runGit(worktreeDir, ["diff", "--name-status", "--no-renames", "-z", before, commitSha]);
+      const entries = changes.split("\0");
+      assert.equal(entries.pop(), "");
+      const actual = new Map<string, string>();
+      for (let index = 0; index < entries.length; index += 2) {
+        actual.set(entries[index + 1], entries[index]);
+      }
+      assert.deepEqual(actual, new Map([[added, "A"], [modified, "M"], [deleted, "D"]]));
+      assert.equal(await runGit(worktreeDir, ["show", `HEAD:${added}`]), "new");
+      assert.equal(await runGit(worktreeDir, ["show", `HEAD:${modified}`]), "updated");
+      assert.equal(await runGit(worktreeDir, ["ls-files", "--", "node_modules"]), "");
+      assert.equal(await readlink(link), deps);
+      assert.equal(await runGit(mainDir, ["rev-parse", "HEAD"]), baseSha);
+      assert.equal((await keepBranch()).commitSha, commitSha, "repeat delivery keeps its HEAD");
+    });
+  }
+
+  const before = await runGit(worktreeDir, ["rev-parse", "HEAD"]);
+  await runGit(worktreeDir, ["add", "-f", "node_modules"]);
+  await writeFile(join(worktreeDir, "later.txt"), "another change\n");
+  await assert.rejects(keepBranch, /node_modules/);
+  assert.equal(await runGit(worktreeDir, ["rev-parse", "HEAD"]), before);
+  assert.equal(await runGit(worktreeDir, ["diff", "--cached", "--name-only"]), "node_modules");
+  assert.equal(await readlink(link), deps);
 });
 
 test("ensureWorktreeCommitted excludes warmup node_modules symlink and merge-local handles detached HEAD cleanly", async (t) => {
