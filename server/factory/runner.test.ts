@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
 import { WorkspaceCreateRequestSchema } from "@getpaseo/protocol/messages";
-import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { registerLocalTs } from "../../test-support/local-ts.mjs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { setImmediate } from "node:timers/promises";
-import type { PluginNotifications } from "@getpaseo/plugin/server";
+import type { PluginNotifications, PluginServerContext } from "@getpaseo/plugin/server";
 import type {
   FactoryRun,
   FactoryCheckRun,
@@ -53,8 +53,9 @@ class FactoryRunner extends ProductionRunner {
 }
 const { HostChecksManager: RealHostChecksManager } = await import("./host-checks");
 const { sanitizeSlug } = await import("./local-preview");
-const { NO_CHECK_RUNS_UNVERIFIED_NOTE, approvePlan, createRun, recordPlan } = await import("./state-machine");
+const { NO_CHECK_RUNS_UNVERIFIED_NOTE, approvePlan, createRun, discardRun, markInterrupted, recordPlan } = await import("./state-machine");
 const { FactoryStore } = await import("./store");
+const { registerFactory } = await import("./service");
 const { createFactoryTools } = await import("./tools");
 loader.deregister();
 
@@ -425,6 +426,213 @@ async function makeTempDir(t: TestContext): Promise<string> {
   });
   return dir;
 }
+
+test("workspace archive hook releases matching previews and contains corrupt-store rejection", { timeout: 5000 }, async (t) => {
+  const dir = await makeTempDir(t);
+  const dataDir = process.env.PASEO_PLUS_DATA_DIR;
+  process.env.PASEO_PLUS_DATA_DIR = dir;
+  t.after(() => {
+    if (dataDir === undefined) delete process.env.PASEO_PLUS_DATA_DIR;
+    else process.env.PASEO_PLUS_DATA_DIR = dataDir;
+  });
+  const store = new FactoryStore();
+  const now = makeClock()();
+  const run = createRun({
+    id: "archive-run",
+    projectId: "proj-1",
+    projectName: "Demo",
+    workspaceId: "archive-workspace",
+    workspaceName: "Archive",
+    cwd: dir,
+    branch: "main",
+    baseSha: "a".repeat(40),
+    worktreeIsolated: false,
+    requirement: "Archive preview",
+  }, now);
+  await store.save([discardRun(run, run.revision, undefined, now)]);
+
+  let archiveHook: ((event: { workspace: { id: string } }) => Promise<void>) | undefined;
+  const close = registerFactory({
+    registerSettings: () => ({ subscribe: () => () => {} }),
+    addHook(name: string, hook: typeof archiveHook) {
+      if (name === "workspace.archive.after") archiveHook = hook;
+      return () => {};
+    },
+    handle() {},
+  } as unknown as PluginServerContext);
+  t.after(close);
+  assert.ok(archiveHook);
+  const event = { workspace: { id: run.workspaceId } };
+  let markReleased!: () => void;
+  const released = new Promise<void>((resolve) => { markReleased = resolve; });
+  const release = t.mock.method(RealHostChecksManager.prototype, "releaseRunPreview", async () => {
+    markReleased();
+  });
+  await archiveHook(event);
+  await released;
+  assert.deepEqual(release.mock.calls.map(({ arguments: args }) => args), [[run.id]]);
+
+  const corruptBytes = '[{"id":';
+  await writeFile(store.filePath, corruptBytes);
+  const assertWritable = FactoryStore.prototype.assertWritable;
+  let markChecked!: () => void;
+  const checked = new Promise<void>((resolve) => { markChecked = resolve; });
+  t.mock.method(FactoryStore.prototype, "assertWritable", async function (this: InstanceType<typeof FactoryStore>) {
+    try {
+      await assertWritable.call(this);
+    } finally {
+      markChecked();
+    }
+  });
+  await archiveHook(event);
+  await checked;
+  await setImmediate();
+  assert.equal(release.mock.callCount(), 1);
+  assert.equal(await readFile(store.filePath, "utf8"), corruptBytes);
+});
+
+test("late automatic preview cleanup after abort respects storage writability", { timeout: 10_000 }, async (t) => {
+  for (const corrupt of [false, true]) {
+    await t.test(corrupt ? "corrupt store" : "writable store", async (t) => {
+      const dir = await makeTempDir(t);
+      const store = new FactoryStore(join(dir, "runs.json"));
+      let markPreviewStarted!: () => void;
+      const previewStarted = new Promise<void>((resolve) => { markPreviewStarted = resolve; });
+      let finishPreview!: () => void;
+      const previewGate = new Promise<void>((resolve) => { finishPreview = resolve; });
+      const hostChecks = createFakeHostChecks({
+        syncHybridPreview: async () => {
+          markPreviewStarted();
+          await previewGate;
+          return {
+            status: "ready",
+            source: "remote-docker",
+            url: "http://late.preview.local",
+            note: "Late lease",
+            updatedAt: makeClock()(),
+          };
+        },
+      });
+      const runner = new FactoryRunner({
+        settings: async () => DEFAULT_FACTORY_SETTINGS,
+        store,
+        hostChecks: hostChecks.manager,
+        prepareInvestigation: makeFakePrepareInvestigation(dir),
+        prepareWorktree: makeFakePrepareWorktree(dir),
+        now: makeClock(),
+      });
+      t.after(async () => {
+        await runner.close();
+        finishPreview();
+      });
+      const { paseo } = createFakePaseo(() => runner.getToolHandlers(), async ({ slot, agentId, handlers }) => {
+        if (slot === "builder") {
+          await handlers.onRunChecks(agentId, { command: "npm test" });
+          await handlers.onSubmitBuild(agentId, {
+            summary: "Built",
+            changedFiles: ["src/a.ts"],
+            commitSha: "a".repeat(40),
+          });
+        } else if (slot === "reviewer") {
+          await handlers.onSubmitReview(agentId, {
+            verdict: "approved",
+            summary: "Approved",
+            blockers: [],
+            advisories: [],
+            unverified: [],
+            commitSha: "a".repeat(40),
+          });
+        }
+      });
+      const started = await runner.startRun({
+        projectId: "proj-1",
+        requirement: "Release the late preview after abort",
+        skipPlanConfirm: true,
+        approvedPlan: {
+          summary: "Plan",
+          executionKind: "git-code",
+          steps: ["Code"],
+          acceptance: ["Pass"],
+          commands: ["npm test"],
+          affectedAreas: ["src/a.ts"],
+          questions: [],
+        },
+        stopAt: "preview",
+      }, paseo);
+      await previewStarted;
+      const ready = await runner.getRun(started.id);
+      assert.equal(ready?.status, "ready");
+      const canceled = await runner.discardRun({
+        runId: started.id,
+        expectedRevision: ready.revision,
+        cleanupWorktree: false,
+      }, paseo);
+      await runner.waitForIdle(started.id);
+      const releasesBeforeLateResult = [...hostChecks.releasedRunIds];
+      const persisted = await readFile(store.filePath, "utf8");
+      const expectedBytes = corrupt ? '[{"id":' : persisted;
+      if (corrupt) await writeFile(store.filePath, expectedBytes);
+
+      const assertWritable = store.assertWritable.bind(store);
+      let markChecked!: () => void;
+      const checked = new Promise<void>((resolve) => { markChecked = resolve; });
+      t.mock.method(store, "assertWritable", async () => {
+        try {
+          await assertWritable();
+        } finally {
+          markChecked();
+        }
+      });
+      finishPreview();
+      await checked;
+      await runner.waitForIdle(started.id);
+      await setImmediate();
+      assert.deepEqual(
+        hostChecks.releasedRunIds,
+        corrupt ? releasesBeforeLateResult : [...releasesBeforeLateResult, started.id],
+      );
+      assert.deepEqual(await runner.getRun(started.id), canceled);
+      assert.equal(await readFile(store.filePath, "utf8"), expectedBytes);
+    });
+  }
+});
+
+test("startRun detects corruption after loading before preparing any workspace", async (t) => {
+  const dir = await makeTempDir(t);
+  const store = new FactoryStore(join(dir, "runs.json"));
+  const hostChecks = createFakeHostChecks();
+  const prepareInvestigation = makeFakePrepareInvestigation(dir);
+  let preparations = 0;
+  const runner = new FactoryRunner({
+    store,
+    settings: async () => DEFAULT_FACTORY_SETTINGS,
+    hostChecks: hostChecks.manager,
+    prepareInvestigation: async (input) => {
+      preparations++;
+      return prepareInvestigation(input);
+    },
+  });
+  const { paseo } = createFakePaseo(() => runner.getToolHandlers(), async () => {
+    assert.fail("damaged storage must prevent agent turns");
+  });
+  try {
+    await writeFile(store.filePath, "[]");
+    assert.equal(await runner.getRun("missing"), null);
+    const corruptBytes = '[{"id":';
+    await writeFile(store.filePath, corruptBytes);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await assert.rejects(
+        runner.startRun({ projectId: "proj-1", requirement: "Blocked" }, paseo),
+        /已暂停覆盖写入/,
+      );
+      assert.equal(preparations, 0);
+      assert.equal(await readFile(store.filePath, "utf8"), corruptBytes);
+    }
+    assert.deepEqual(hostChecks.releasedRunIds, []);
+  } finally {
+    await runner.close();
+  }
+});
 
 test("end-to-end structured tool flow with double confirmation, plan_mode=false, live subscriptions, and delivery", async (t) => {
   const dir = await makeTempDir(t);
@@ -871,16 +1079,58 @@ test("daemon restart recovery marks persisted running runs as interrupted and cl
     },
   );
 
+  const corruptPath = join(dir, "damaged.json");
+  const corruptBytes = JSON.stringify([null, runningInBuild, runningInBuild]);
+  await writeFile(corruptPath, corruptBytes);
+  const unexpectedEffect = async () => assert.fail("damaged storage must prevent side effects");
+  runner = new FactoryRunner({
+    store: new FactoryStore(corruptPath),
+    settings: async () => DEFAULT_FACTORY_SETTINGS,
+    hostChecks: hostChecks.manager,
+    prepareInvestigation: unexpectedEffect,
+    prepareWorktree: unexpectedEffect,
+    reconcileInterruptedRun: unexpectedEffect,
+    discard: unexpectedEffect,
+  });
+  const action = { runId: runningInBuild.id, expectedRevision: runningInBuild.revision };
+  try {
+    assert.deepEqual(await runner.getRun(action.runId), runningInBuild);
+    for (const write of [
+      () => runner.startRun({ projectId: "proj-1", requirement: "Blocked" }, paseo),
+      () => runner.controlRun({ ...action, action: "resume" }, paseo),
+      () => runner.acceptRun({ ...action, mode: "push-pr" }, paseo),
+      () => runner.discardRun(action, paseo),
+      () => runner.archiveRuns({ runIds: [action.runId], archived: true }),
+      () => runner.deleteRuns({ runIds: [action.runId] }),
+    ]) {
+      await assert.rejects(write(), /已暂停覆盖写入/);
+    }
+    await runner.waitForIdle();
+    assert.deepEqual(hostChecks.releasedRunIds, []);
+    assert.equal(await readFile(corruptPath, "utf8"), corruptBytes);
+  } finally {
+    await runner.close();
+  }
+
+  const recoveringStore = new FactoryStore(runsPath);
+  const save = recoveringStore.save.bind(recoveringStore);
+  recoveringStore.save = async () => {
+    recoveringStore.save = save;
+    throw new Error("startup write failed");
+  };
   runner = new FactoryRunner({
     settings: async () => DEFAULT_FACTORY_SETTINGS,
     reconcileInterruptedRun: async () => ({ outcome: "no_op", reason: "no_new_commits" }),
-    store: new FactoryStore(runsPath),
+    store: recoveringStore,
     hostChecks: hostChecks.manager,
     now: makeClock("2026-04-01T11:00:00.000Z"),
   });
   t.after(async () => {
     await runner.close();
   });
+
+  await assert.rejects(runner.getRun("persisted-run"), /startup write failed/);
+  assert.deepEqual((await preStore.load())[0], runningInBuild);
 
   const recovered = await runner.getRun("persisted-run");
   assert.ok(recovered);
@@ -1085,6 +1335,8 @@ test("discardRun cleans up and cancels run, and deleteRuns skips running runs wh
   const store = new FactoryStore(join(dir, "runs.json"));
   const hostChecks = createFakeHostChecks();
   const discardedWorkspaces: string[] = [];
+  const prepareInvestigation = makeFakePrepareInvestigation(dir);
+  let markOtherPrepared: (() => void) | undefined;
 
   let releaseSlow!: () => void;
   let markSlowStarted!: () => void;
@@ -1109,7 +1361,11 @@ test("discardRun cleans up and cancels run, and deleteRuns skips running runs wh
     settings: async () => DEFAULT_FACTORY_SETTINGS,
     store,
     hostChecks: hostChecks.manager,
-    prepareInvestigation: makeFakePrepareInvestigation(dir),
+    prepareInvestigation: async (input) => {
+      const prepared = await prepareInvestigation(input);
+      if (input.projectId === "proj-2") markOtherPrepared?.();
+      return prepared;
+    },
     prepareWorktree: makeFakePrepareWorktree(dir),
     discard: async (input) => {
       discardedWorkspaces.push(input.workspaceId);
@@ -1122,11 +1378,48 @@ test("discardRun cleans up and cancels run, and deleteRuns skips running runs wh
     await runner.close();
   });
 
+  const history = Array.from({ length: 100 }, (_, i) => {
+    const timestamp = new Date(Date.UTC(2026, 3, 1, 9, 0, 0, i)).toISOString();
+    const run = createRun({
+      id: `r${i}`,
+      projectId: "proj-1",
+      projectName: "Demo",
+      workspaceId: "history",
+      workspaceName: "History",
+      cwd: dir,
+      branch: "main",
+      baseSha: "a".repeat(40),
+      worktreeIsolated: false,
+      title: "Canceled task",
+      requirement: "Historical task",
+    }, timestamp);
+    return discardRun(run, run.revision, undefined, timestamp);
+  });
+  await store.save(history);
+  const save = store.save.bind(store);
+  store.save = async () => { throw new Error("initial write failed"); };
+  await assert.rejects(
+    runner.startRun({ projectId: "proj-1", requirement: "Failed launch" }, paseo),
+    /initial write failed/,
+  );
+  assert.deepEqual(await runner.getRun("r0"), history[0]);
+  assert.deepEqual(await new FactoryStore(store.filePath).load(), [...history].reverse());
+  store.save = save;
+
   const started = await runner.startRun(
     { projectId: "proj-1", requirement: "Discard me" },
     paseo,
   );
   await slowStarted;
+  const retained = await new FactoryStore(store.filePath).load();
+  assert.equal(retained.length, 100);
+  assert.equal(retained.some(({ id }) => id === "r0"), false);
+  assert.equal(await runner.getRun("r0"), null);
+  assert.deepEqual((await runner.deleteRuns({ runIds: ["r1"] })).deletedIds, ["r1"]);
+  const afterDelete = await new FactoryStore(store.filePath).load();
+  assert.equal(afterDelete.length, 99);
+  assert.equal(afterDelete.some(({ id }) => id === "r0"), false);
+  assert.deepEqual(hostChecks.releasedRunIds, ["r1"]);
 
   const skipRunning = await runner.deleteRuns({ runIds: [started.id, "non-existent"] });
   assert.deepEqual(skipRunning.deletedIds, []);
@@ -1138,6 +1431,14 @@ test("discardRun cleans up and cancels run, and deleteRuns skips running runs wh
 
   const runningNow = await runner.getRun(started.id);
   assert.ok(runningNow);
+  store.save = async () => { throw new Error("discard write failed"); };
+  await assert.rejects(
+    runner.discardRun({ runId: started.id, expectedRevision: runningNow.revision }, paseo),
+    /discard write failed/,
+  );
+  assert.deepEqual(await runner.getRun(started.id), runningNow);
+  assert.deepEqual(hostChecks.releasedRunIds, ["r1"]);
+  store.save = save;
   const canceled = await runner.discardRun(
     { runId: started.id, expectedRevision: runningNow.revision, reason: "No longer needed" },
     paseo,
@@ -1146,6 +1447,46 @@ test("discardRun cleans up and cancels run, and deleteRuns skips running runs wh
   assert.equal(canceled.status, "canceled");
   assert.deepEqual(discardedWorkspaces, [], "non-isolated Stage 1 workspace must never be deleted/archived on discard");
   assert.equal(hostChecks.releasedRunIds.includes(started.id), true);
+
+  for (const operation of ["archiveRuns", "deleteRuns"] as const) {
+    let enterSave!: () => void;
+    const saving = new Promise<void>((resolve) => { enterSave = resolve; });
+    let unblockSave!: () => void;
+    const blocked = new Promise<void>((resolve) => { unblockSave = resolve; });
+    const releases = hostChecks.releasedRunIds.length;
+    store.save = async () => {
+      store.save = save;
+      enterSave();
+      await blocked;
+      throw new Error("batch write failed");
+    };
+    const runIds = [started.id];
+    const batch = operation === "archiveRuns"
+      ? runner.archiveRuns({ runIds, archived: true })
+      : runner.deleteRuns({ runIds });
+    const failed = assert.rejects(batch, /batch write failed/);
+    await saving;
+    let otherLaunch: Promise<FactoryRun>;
+    try {
+      assert.deepEqual(await runner.getRun(started.id), canceled);
+      assert.equal(hostChecks.releasedRunIds.length, releases);
+      const otherPrepared = new Promise<void>((resolve) => { markOtherPrepared = resolve; });
+      otherLaunch = runner.startRun({ projectId: "proj-2", requirement: operation }, paseo);
+      await Promise.race([otherPrepared, otherLaunch]);
+      await setImmediate();
+    } finally {
+      unblockSave();
+      await failed;
+    }
+    assert.deepEqual(await runner.getRun(started.id), canceled);
+    const other = await otherLaunch;
+    const stored = await new FactoryStore(store.filePath).load();
+    assert.deepEqual(await runner.getRun(started.id), canceled);
+    assert.deepEqual(stored.find(({ id }) => id === started.id), canceled);
+    assert.ok(stored.some(({ id }) => id === other.id));
+    assert.equal(hostChecks.releasedRunIds.length, releases);
+    await waitForRunCondition("independent planner binding", () => runner.getRun(other.id), (run) => !!run.activeAgentId);
+  }
 
   const archivedRes = await runner.archiveRuns({ runIds: [started.id], archived: true });
   assert.deepEqual(archivedRes.archivedIds, [started.id]);
@@ -1167,6 +1508,47 @@ test("discardRun cleans up and cancels run, and deleteRuns skips running runs wh
   assert.deepEqual(deleted.deletedIds, [started.id]);
   assert.equal(await runner.getRun(started.id), null);
   releaseSlow();
+  await runner.waitForIdle();
+});
+
+test("terminal transition at active capacity preserves active runs and only cleans up the requested run", async (t) => {
+  const dir = await makeTempDir(t);
+  const store = new FactoryStore(join(dir, "runs.json"));
+  const hostChecks = createFakeHostChecks();
+  const timestamp = "2026-04-01T09:00:00.000Z";
+  const seed = markInterrupted(createRun({
+    id: "seed",
+    projectId: "proj-1",
+    projectName: "Demo",
+    workspaceId: "history",
+    workspaceName: "History",
+    cwd: dir,
+    branch: "main",
+    baseSha: "a".repeat(40),
+    worktreeIsolated: false,
+    title: "Resumable task",
+    requirement: "Keep the active record",
+  }, timestamp), "restart", timestamp);
+  const active = Array.from({ length: 101 }, (_, i) => ({ ...seed, id: `active-${i}` }));
+  await store.save(active);
+  const runner = new FactoryRunner({
+    settings: async () => DEFAULT_FACTORY_SETTINGS,
+    store,
+    hostChecks: hostChecks.manager,
+    now: makeClock(),
+  });
+  t.after(() => runner.close());
+  const { paseo } = createFakePaseo(() => runner.getToolHandlers(), async () => {
+    assert.fail("Discard must not start a slot");
+  });
+
+  const target = active[0]!;
+  const canceled = await runner.discardRun({ runId: target.id, expectedRevision: target.revision }, paseo);
+  assert.equal(canceled.status, "canceled");
+  assert.equal(await runner.getRun(target.id), null);
+  assert.deepEqual(await new FactoryStore(store.filePath).load(), active.slice(1));
+  for (const run of active.slice(1)) assert.deepEqual(await runner.getRun(run.id), run);
+  assert.deepEqual(hostChecks.releasedRunIds, [target.id]);
 });
 
 test("wrong workspace in the created agent snapshot blocks the initial prompt", async (t) => {
@@ -6478,7 +6860,7 @@ test("direct mixed launch rolls back fresh worktrees on preparation and concurre
       throw new Error("initial save failed");
     }
     savedRunIds.push(snapshot.map(({ id }) => id));
-    await save(snapshot);
+    return save(snapshot);
   };
   t.after(() => releaseFirstSave());
   const creations: string[] = [];

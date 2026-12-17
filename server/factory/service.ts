@@ -44,7 +44,9 @@ export function registerFactory(server: PluginServerContext) {
   });
   const removeOpen = server.addHook("agent.open.before", createFactoryOpenHook(runner.getToolHandlers()));
   const removeArchive = server.addHook("workspace.archive.after", async ({ workspace }) => {
-    void runner.releaseWorkspacePreviews(workspace.id);
+    void runner.releaseWorkspacePreviews(workspace.id).catch((error) => {
+      console.warn("[factory] workspace archive preview cleanup failed", workspace.id, error);
+    });
   });
 
   server.handle(factorySnapshotRpc, (input, { paseo }) => runner.snapshot(input, paseo));

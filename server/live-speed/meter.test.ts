@@ -2680,12 +2680,15 @@ test("archived Antigravity session persisted in live-speed.json is not double-co
   const dataDir = join(home, "data");
   const agyHome = join(home, "agy");
   const brain = join(agyHome, "brain");
+  const originalHome = process.env.HOME;
   const originalDataDir = process.env.PASEO_PLUS_DATA_DIR;
   const originalAgyHome = process.env.ANTIGRAVITY_HOME;
   const originalCodexHome = process.env.CODEX_HOME;
   const originalPiDir = process.env.PI_CODING_AGENT_DIR;
   const originalPiSessionDir = process.env.PI_CODING_AGENT_SESSION_DIR;
   t.after(async () => {
+    if (originalHome === undefined) delete process.env.HOME;
+    else process.env.HOME = originalHome;
     if (originalDataDir === undefined) delete process.env.PASEO_PLUS_DATA_DIR;
     else process.env.PASEO_PLUS_DATA_DIR = originalDataDir;
     if (originalAgyHome === undefined) delete process.env.ANTIGRAVITY_HOME;
@@ -2699,6 +2702,7 @@ test("archived Antigravity session persisted in live-speed.json is not double-co
     await rm(home, { recursive: true, force: true });
   });
 
+  process.env.HOME = home;
   process.env.PASEO_PLUS_DATA_DIR = dataDir;
   process.env.ANTIGRAVITY_HOME = agyHome;
   process.env.CODEX_HOME = join(home, "empty-codex");

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { registerLocalTs } from "../../test-support/local-ts.mjs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -673,18 +673,40 @@ test("FactoryStore persists atomically, retains active runs over terminal ones, 
   assert.equal(loaded[0]?.id, "active-1");
   assert.equal(store.storageWarning, null);
 
-  await writeFile(runsPath, "{not-json", "utf8");
-  assert.deepEqual(await store.load(), []);
-  assert.match(store.storageWarning ?? "", /损坏/);
+  for (const [raw, ids] of [
+    ['[{"id":', []],
+    [JSON.stringify({ unexpected: true }), []],
+    [JSON.stringify([null, activeRun]), [activeRun.id]],
+    [JSON.stringify([activeRun, activeRun]), [activeRun.id]],
+  ] as const) {
+    await writeFile(runsPath, raw);
+    assert.deepEqual((await store.load()).map(({ id }) => id), ids);
+    assert.ok(store.storageWarning);
+    await assert.rejects(store.save([]), /已暂停覆盖写入/);
+    await assert.rejects(new FactoryStore(runsPath).save([]), /已暂停覆盖写入/);
+    assert.equal(await readFile(runsPath, "utf8"), raw);
+  }
 
-  await writeFile(runsPath, JSON.stringify({ unexpected: true }), "utf8");
-  assert.deepEqual(await store.load(), []);
-  assert.match(store.storageWarning ?? "", /格式异常/);
+  await writeFile(runsPath, JSON.stringify([activeRun]));
+  assert.deepEqual((await store.load()).map(({ id }) => id), [activeRun.id]);
+  assert.equal(store.storageWarning, null);
+  await store.save([activeRun, terminalRuns[0]!]);
 
-  await writeFile(runsPath, JSON.stringify([activeRun, activeRun, { broken: true }]), "utf8");
-  const partial = await store.load();
-  assert.equal(partial.length, 1);
-  assert.match(store.storageWarning ?? "", /忽略 2 条/);
+  for (const count of [99, 100, 101]) {
+    const running = Array.from({ length: count }, (_, i) => makeRun({ id: `active-${i}` }));
+    for (const active of [
+      running,
+      running.map((run, i) => i % 2 ? markInterrupted(run, "restart", T1) : run),
+    ]) {
+      const mixed = [...terminalRuns, ...active];
+      for (const input of [mixed, [...mixed].reverse(), [...mixed.slice(80), ...mixed.slice(0, 80)]]) {
+        await store.save(input);
+        const loaded = await store.load();
+        assert.equal(loaded.length, Math.max(100, count));
+        assert.deepEqual(new Set(loaded.slice(0, count).map(({ id }) => id)), new Set(active.map(({ id }) => id)));
+      }
+    }
+  }
 });
 
 test("recordReview enforces Vacuously True guard when checkRuns is empty and recordProgress records live events", () => {
