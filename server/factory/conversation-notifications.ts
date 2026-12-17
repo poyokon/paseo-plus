@@ -353,6 +353,7 @@ export class ConversationNotificationQueue {
 
   private loaded = false;
   private closed = false;
+  private closePromise: Promise<void> | null = null;
   private dirty = false;
   private pending: ConversationNotificationItem[] = [];
   private delivered: ConversationNotificationDeliveredRecord[] = [];
@@ -375,6 +376,7 @@ export class ConversationNotificationQueue {
     input: ConversationNotificationInput,
     options?: ConversationNotificationEnqueueOptions,
   ): Promise<ConversationNotificationEnqueueResult> {
+    if (this.closed) throw new Error("会话通知队列已关闭");
     this.inFlightFlush = null;
     return this.serialize(async () => {
       await this.ensureLoaded();
@@ -486,9 +488,6 @@ export class ConversationNotificationQueue {
     const flushPromise = this.serialize(async () => {
       await this.ensureLoaded();
       if (this.closed) {
-        if (this.dirty) {
-          await this.tryPersistState();
-        }
         return {
           attempted: 0,
           sent: 0,
@@ -522,13 +521,13 @@ export class ConversationNotificationQueue {
     });
   }
 
-  async close(): Promise<void> {
+  close(): Promise<void> {
+    if (this.closePromise) return this.closePromise;
     this.closed = true;
-    await this.serialize(async () => {
-      if (this.loaded && this.dirty) {
-        await this.tryPersistState();
-      }
+    this.closePromise = this.serialize(async () => {
+      if (this.dirty) await this.persistState();
     });
+    return this.closePromise;
   }
 
   private serialize<T>(task: () => Promise<T>): Promise<T> {

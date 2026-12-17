@@ -870,7 +870,7 @@ describe("ConversationNotificationQueue lifecycle, dedup, recovery, and serializ
     assert.equal(storeState.current?.pending[0].lastError, "gateway 503");
   });
 
-  test("close drains in-flight work and queues later notifications for next restart without sending", async () => {
+  test("close drains accepted notifications and rejects late writes", { timeout: 5_000 }, async () => {
     const mem = createMemoryStorage();
     const sendStarted = deferred<void>();
     const gate = deferred<void>();
@@ -895,24 +895,57 @@ describe("ConversationNotificationQueue lifecycle, dedup, recovery, and serializ
       event: "needs_decision",
     });
     await sendStarted.promise;
+    const accepted = queue.enqueue({
+      originAgentId: "lead-1",
+      runId: "run-before-close",
+      revision: 1,
+      event: "completed",
+    });
     const closing = queue.close();
+    assert.equal(queue.close(), closing);
     gate.resolve();
-    const [inflightResult] = await Promise.all([inflight, closing]);
+    const [inflightResult, acceptedResult] = await Promise.all([inflight, accepted, closing]);
     assert.equal(inflightResult.status, "sent");
-    assert.deepEqual(sent, ["run-inflight"]);
+    assert.equal(acceptedResult.status, "queued");
 
-    const afterClose = await queue.enqueue({
+    await assert.rejects(queue.enqueue({
       originAgentId: "lead-1",
       runId: "run-after-close",
       revision: 1,
       event: "completed",
-    });
-    assert.equal(afterClose.status, "queued");
+    }), /已关闭/);
     assert.deepEqual(sent, ["run-inflight"]);
 
     const flushAfterClose = await queue.flush();
     assert.equal(flushAfterClose.attempted, 0);
     assert.equal(flushAfterClose.remaining, 1);
+  });
+
+  test("close reports a failed final write and later calls do not retry it", { timeout: 5_000 }, async () => {
+    const mem = createMemoryStorage();
+    let writes = 0;
+    const queue = new ConversationNotificationQueue({
+      storage: {
+        read: mem.storage.read,
+        write: async (state) => {
+          writes += 1;
+          if (writes > 1) throw new Error("notification storage unavailable");
+          await mem.storage.write(state);
+        },
+      },
+      send: async () => {},
+    });
+    await queue.enqueue({
+      originAgentId: "lead-1",
+      runId: "run-close-error",
+      revision: 1,
+      event: "completed",
+    });
+    const closing = queue.close();
+    await assert.rejects(closing, /notification storage unavailable/);
+    assert.equal(queue.close(), closing);
+    assert.equal((await queue.flush()).attempted, 0);
+    assert.equal(writes, 3);
   });
 
   test("caps pending queue size to maxPending when notifications repeatedly fail", async () => {
