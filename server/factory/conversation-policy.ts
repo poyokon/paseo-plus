@@ -1,6 +1,6 @@
-export type StopAt = "preview" | "pr" | "merge";
+import type { FactoryStopAt } from "../../shared/factory";
 
-const VALID_STOP_AT = new Set<string>(["preview", "pr", "merge"]);
+export type StopAt = FactoryStopAt;
 
 export function canOpenPr(run: { stopAt?: StopAt | null; autopilot?: boolean }): boolean {
   if (run.stopAt !== undefined && run.stopAt !== null) {
@@ -26,13 +26,13 @@ export function assertConversationDelivery(run: { stopAt?: StopAt | null }, mode
   if (run.stopAt === undefined || run.stopAt === null) {
     return;
   }
-  if (!VALID_STOP_AT.has(run.stopAt)) {
+  if (run.stopAt !== "preview" && !canOpenPr(run)) {
     throw new Error(`无效的会话终止策略：${String(run.stopAt)}`);
   }
   if (mode === "keep-branch" || mode === "complete-report") {
     return;
   }
-  if (mode === "push-pr" && (run.stopAt === "pr" || run.stopAt === "merge")) {
+  if (mode === "push-pr" && canOpenPr(run)) {
     return;
   }
   if (mode === "merge-local") {

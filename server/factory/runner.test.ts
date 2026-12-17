@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
-import { registerHooks } from "node:module";
+import { registerLocalTs } from "../../test-support/local-ts.mjs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -25,20 +25,7 @@ import type { PaseoApi } from "./profiles";
 import type { FactoryToolHandlers } from "./tools";
 import type { PreparedInvestigationWorkspace, PreparedProjectWorktree } from "./workspace-prep";
 
-const sourceDir = new URL("../../", import.meta.url).href;
-const loader = registerHooks({
-  resolve(specifier, context, next) {
-    if (
-      context.parentURL?.startsWith(sourceDir) &&
-      !context.parentURL.includes("/node_modules/") &&
-      specifier.startsWith(".") &&
-      !specifier.endsWith(".ts")
-    ) {
-      return next(specifier + ".ts", context);
-    }
-    return next(specifier, context);
-  },
-});
+const loader = registerLocalTs();
 
 const {
   DEFAULT_FACTORY_SETTINGS,
@@ -4764,13 +4751,13 @@ test("remote delivery forbids missing checks, failed latest checks, and review b
   );
 });
 
-test("multi-repo autopilot blocks PR when any changed repo lacks passing checks, and stopAt=pr stops after opening PRs", async (t) => {
+async function setupMultiRepoDelivery(t: TestContext) {
   const dir = await makeTempDir(t);
   const store = new FactoryStore(join(dir, "runs.json"));
   const hostChecks = createFakeHostChecks();
   const openedPrCwds: string[] = [];
-  let mergeCalls = 0;
-  let runFrontendCheck = false;
+  const calls = { merges: 0, ci: 0, deliveries: 0, pushes: 0 };
+  const checks = { frontend: true };
 
   let runner!: InstanceType<typeof FactoryRunner>;
   const { paseo } = createFakePaseo(
@@ -4778,7 +4765,7 @@ test("multi-repo autopilot blocks PR when any changed repo lacks passing checks,
     async ({ agentId, slot, handlers }) => {
       if (slot === "builder") {
         await handlers.onRunChecks(agentId, { repoId: "backend", command: "npm test", withPreview: false });
-        if (runFrontendCheck) {
+        if (checks.frontend) {
           await handlers.onRunChecks(agentId, { repoId: "frontend", command: "npm test", withPreview: false });
         }
         await handlers.onSubmitBuild(agentId, {
@@ -4852,6 +4839,7 @@ test("multi-repo autopilot blocks PR when any changed repo lacks passing checks,
       warmup: { status: "skipped", reason: "no_node_modules", symlinkPath: null, targetPath: null, lockfile: null },
     }),
     exec: async (cmd, args) => {
+      if (cmd === "git" && args.includes("push")) calls.pushes += 1;
       if (cmd === "git" && args.includes("status") && args.includes("--porcelain")) {
         return { stdout: " M src/index.ts\n", stderr: "" };
       }
@@ -4867,8 +4855,16 @@ test("multi-repo autopilot blocks PR when any changed repo lacks passing checks,
         commitSha: "e".repeat(40),
       };
     },
+    checkPrCiStatus: async () => {
+      calls.ci += 1;
+      throw new Error("Unexpected CI poll");
+    },
+    deliver: async () => {
+      calls.deliveries += 1;
+      throw new Error("Unexpected manual delivery");
+    },
     mergePrAndCleanup: async (input) => {
-      mergeCalls += 1;
+      calls.merges += 1;
       return {
         mode: "push-pr",
         targetBranch: "main",
@@ -4887,29 +4883,32 @@ test("multi-repo autopilot blocks PR when any changed repo lacks passing checks,
   });
 
   const autopilot = runner.getToolHandlers().autopilot!;
-
-  // 1. Missing check on changed frontend repo blocks multi-repo auto PR and manual push-pr
-  runFrontendCheck = false;
-  const blockedRun = await autopilot.onLaunchAutopilot(
-    {
+  function launch(title: string, requirement: string, policy: { stopAt?: "pr" | "merge"; autoMergePr?: boolean }) {
+    return autopilot.onLaunchAutopilot({
       sourceAgentId: "sup-multi",
       workspaceId: "ws-chat-origin",
       projectGroupId: "grp-2",
-      title: "Multi missing check",
-      requirement: "Update both repos",
+      title,
+      requirement,
       approvedPlan: {
-        summary: "Multi plan",
+        summary: title,
         executionKind: "git-code",
         steps: ["Backend", "Frontend"],
-        acceptance: ["Both checked"],
+        acceptance: ["Both repos checked"],
         commands: ["npm test"],
         affectedAreas: ["backend", "frontend"],
         questions: [],
       },
-      stopAt: "merge",
-    },
-    paseo,
-  );
+      ...policy,
+    }, paseo);
+  }
+  return { runner, paseo, calls, openedPrCwds, checks, launch };
+}
+
+test("multi-repo autopilot blocks PR when any changed repo lacks passing checks, and stopAt=pr stops after opening PRs", { timeout: 10_000 }, async (t) => {
+  const { runner, paseo, calls, openedPrCwds, checks, launch } = await setupMultiRepoDelivery(t);
+  checks.frontend = false;
+  const blockedRun = await launch("Multi missing check", "Update both repos", { stopAt: "merge" });
   assert.equal(blockedRun.originWorkspaceId, "ws-chat-origin", "originWorkspaceId must keep supervisor chat workspace");
   await runner.waitForIdle(blockedRun.id);
   const blockedReady = (await runner.getRun(blockedRun.id))!;
@@ -4925,35 +4924,67 @@ test("multi-repo autopilot blocks PR when any changed repo lacks passing checks,
     /frontend/,
   );
 
-  // 2. With both repos checked and stopAt="pr", opens both PRs and stops without merging
-  runFrontendCheck = true;
-  const prOnlyRun = await autopilot.onLaunchAutopilot(
-    {
-      sourceAgentId: "sup-multi",
-      workspaceId: "ws-chat-origin",
-      projectGroupId: "grp-2",
-      title: "Multi stopAt pr",
-      requirement: "Open cross-linked PRs and stop",
-      approvedPlan: {
-        summary: "Multi PR plan",
-        executionKind: "git-code",
-        steps: ["Backend", "Frontend"],
-        acceptance: ["Both checked"],
-        commands: ["npm test"],
-        affectedAreas: ["backend", "frontend"],
-        questions: [],
-      },
-      stopAt: "pr",
-    },
-    paseo,
-  );
+  checks.frontend = true;
+  const prOnlyRun = await launch("Multi stopAt pr", "Open cross-linked PRs and stop", { stopAt: "pr" });
   await runner.waitForIdle(prOnlyRun.id);
   const prOnlyReady = (await runner.getRun(prOnlyRun.id))!;
   assert.equal(prOnlyReady.phase, "review");
   assert.equal(prOnlyReady.status, "ready");
   assert.equal(openedPrCwds.length, 2);
-  assert.equal(mergeCalls, 0, "multi-repo stopAt=pr must not auto-merge");
+  assert.equal(calls.ci, 0);
+  assert.equal(calls.merges, 0, "multi-repo stopAt=pr must not auto-merge");
 });
+
+test(
+  "multi-repo onLaunchAutopilot without stopAt defaults to preview even with autoMergePr=true, blocks auto PR/merge/git push, and rejects manual push-pr/merge-local",
+  { timeout: 10_000 },
+  async (t) => {
+    const { runner, paseo, calls, openedPrCwds, launch } = await setupMultiRepoDelivery(t);
+    const launched = await launch("Multi default preview", "Update both repos without remote push", { autoMergePr: true });
+    function assertNoDelivery() {
+      assert.deepEqual(openedPrCwds, []);
+      assert.deepEqual(calls, { merges: 0, ci: 0, deliveries: 0, pushes: 0 });
+    }
+
+    assert.equal(launched.stopAt, "preview");
+    assert.equal(launched.originAgentId, "sup-multi");
+    assert.equal(launched.originWorkspaceId, "ws-chat-origin");
+    assert.equal(launched.repos.length, 2);
+
+    await runner.waitForIdle(launched.id);
+    const ready = await runner.getRun(launched.id);
+    assert.ok(ready);
+    assert.equal(ready.stopAt, "preview");
+    assert.equal(ready.phase, "review");
+    assert.equal(ready.status, "ready");
+    assert.equal(ready.prUrl, null);
+    assert.equal(ready.delivery, null);
+    assert.deepEqual(
+      ready.repos.map((repo) => ({ alias: repo.alias, prUrl: repo.prUrl, merged: repo.merged })),
+      [
+        { alias: "backend", prUrl: null, merged: false },
+        { alias: "frontend", prUrl: null, merged: false },
+      ],
+    );
+    assertNoDelivery();
+
+    for (const mode of ["push-pr", "merge-local"] as const) {
+      await assert.rejects(
+        () => runner.acceptRun({ runId: launched.id, expectedRevision: ready.revision, mode }, paseo),
+        new RegExp(`stopAt=preview.*${mode}`),
+      );
+      assertNoDelivery();
+    }
+
+    const afterReject = await runner.getRun(launched.id);
+    assert.ok(afterReject);
+    assert.equal(afterReject.phase, "review");
+    assert.equal(afterReject.status, "ready");
+    assert.equal(afterReject.revision, ready.revision);
+    assert.equal(afterReject.prUrl, null);
+    assert.equal(afterReject.delivery, null);
+  },
+);
 
 test("in-progress requestChanges invalidates old callback tokens, rejects wrong-slot callbacks, releases old previews, and completes new revision", { timeout: 10_000 }, async (t) => {
   const dir = await makeTempDir(t);

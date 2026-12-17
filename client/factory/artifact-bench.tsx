@@ -926,8 +926,8 @@ export function FactoryArtifactBench({
     [activeDiffRepoId, orderedRepos],
   );
 
-  const stats = useMemo(() => buildArtifactStats(run, nowMs), [run, nowMs]);
   const acceptance = useMemo(() => buildAcceptanceSummary(run), [run]);
+  const stats = useMemo(() => buildArtifactStats(run, nowMs, acceptance), [run, nowMs, acceptance]);
   const planBrief = useMemo(() => (run.plan ? buildPlanDecisionBrief(run.plan, run.planAnswers) : null), [run.plan, run.planAnswers]);
   const stall = useMemo(() => detectRunStall(run, nowMs), [run, nowMs]);
   const resolvedSessions = useMemo(

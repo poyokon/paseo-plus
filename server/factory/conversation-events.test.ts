@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
-import { registerHooks } from "node:module";
+import { registerLocalTs } from "../../test-support/local-ts.mjs";
 import { describe, test } from "node:test";
 import type {
   FactoryCheckRun,
@@ -10,20 +10,7 @@ import type {
 } from "../../shared/factory";
 import type { ConversationNotificationEvent } from "./conversation-notifications";
 
-const sourceDir = new URL("../../", import.meta.url).href;
-const loader = registerHooks({
-  resolve(specifier, context, next) {
-    if (
-      context.parentURL?.startsWith(sourceDir) &&
-      !context.parentURL.includes("/node_modules/") &&
-      specifier.startsWith(".") &&
-      !specifier.endsWith(".ts")
-    ) {
-      return next(specifier + ".ts", context);
-    }
-    return next(specifier, context);
-  },
-});
+const loader = registerLocalTs();
 
 const { conversationEvent } = await import("./conversation-events");
 loader.deregister();
@@ -814,13 +801,12 @@ describe("purity and module constraints", () => {
     assert.deepEqual(next, nextBefore);
   });
 
-  test("conversation-events.ts uses only type imports and contains no source comments", async () => {
+  test("conversation-events.ts only depends on the pure delivery policy at runtime", async () => {
     const source = await readFile(new URL("./conversation-events.ts", import.meta.url), "utf8");
     const importLines = source.split("\n").filter((line) => /^\s*import\b/.test(line));
-    assert.ok(importLines.length > 0);
-    for (const line of importLines) {
-      assert.match(line, /^\s*import\s+type\s+/);
-    }
+    const runtime = importLines.filter((line) => !/^\s*import\s+type\s+/.test(line));
+    assert.equal(runtime.length, 1);
+    assert.match(runtime[0], /from "\.\/conversation-policy";$/);
     assert.doesNotMatch(source, /\/\/|\/\*/);
   });
 });

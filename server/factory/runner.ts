@@ -3565,6 +3565,26 @@ export class FactoryRunner {
     });
   }
 
+  private async cleanupUnchangedRepo(
+    repo: FactoryRepoTarget,
+    meta: RepoWorktreeMeta | undefined,
+    paseo: PaseoApi,
+  ): Promise<boolean> {
+    if (!repo.worktreeIsolated) return false;
+    const projectCwd = meta?.projectCwd ?? await resolveProjectRepoRoot(repo.cwd, this.exec).catch(() => null);
+    if (!projectCwd) return false;
+    const result = await this.discardImpl({
+      workspaceId: repo.workspaceId,
+      cwd: repo.cwd,
+      projectCwd,
+      branch: repo.branch,
+      ownershipToken: meta?.ownershipToken,
+      paseo,
+      exec: this.exec,
+    }).catch(() => ({ cleaned: false }));
+    return Boolean(result.cleaned);
+  }
+
   private async deliverMultiRepoRun(params: {
     run: FactoryRun;
     mode: FactoryAcceptRunInput["mode"];
@@ -3608,23 +3628,7 @@ export class FactoryRunner {
       const repoMeta = meta?.repos?.get(repo.projectId);
       const changed = await hasRepoGitChanges(repo.cwd, repo.baseSha, this.exec);
       if (!changed) {
-        let cleaned = false;
-        if (cleanupWorktree && repo.worktreeIsolated) {
-          const projectCwd =
-            repoMeta?.projectCwd ?? (await resolveProjectRepoRoot(repo.cwd, this.exec).catch(() => null));
-          if (projectCwd) {
-            const res = await this.discardImpl({
-              workspaceId: repo.workspaceId,
-              cwd: repo.cwd,
-              projectCwd,
-              branch: repo.branch,
-              ownershipToken: repoMeta?.ownershipToken,
-              paseo,
-              exec: this.exec,
-            }).catch(() => ({ cleaned: false }));
-            cleaned = Boolean(res.cleaned);
-          }
-        }
+        const cleaned = cleanupWorktree && await this.cleanupUnchangedRepo(repo, repoMeta, paseo);
         repoDeliveries.push({
           projectId: repo.projectId,
           projectName: repo.projectName,
@@ -4500,23 +4504,7 @@ export class FactoryRunner {
 
       for (const repo of unchangedRepos) {
         const repoMeta = meta?.repos?.get(repo.projectId);
-        let cleaned = false;
-        if (mergeSettings.cleanupWorktreeOnFinish && repo.worktreeIsolated) {
-          const projectCwd =
-            repoMeta?.projectCwd ?? (await resolveProjectRepoRoot(repo.cwd, this.exec).catch(() => null));
-          if (projectCwd) {
-            const res = await this.discardImpl({
-              workspaceId: repo.workspaceId,
-              cwd: repo.cwd,
-              projectCwd,
-              branch: repo.branch,
-              ownershipToken: repoMeta?.ownershipToken,
-              paseo,
-              exec: this.exec,
-            }).catch(() => ({ cleaned: false }));
-            cleaned = Boolean(res.cleaned);
-          }
-        }
+        const cleaned = mergeSettings.cleanupWorktreeOnFinish && await this.cleanupUnchangedRepo(repo, repoMeta, paseo);
         repoDeliveries.push({
           projectId: repo.projectId,
           projectName: repo.projectName,
@@ -4528,7 +4516,7 @@ export class FactoryRunner {
           skipped: true,
           worktreeCleaned: cleaned,
           previewReleased,
-          summary: "无代码改动，已跳过 PR 并清理临时工作树",
+          summary: cleaned ? "无代码改动，已跳过 PR 并清理临时工作树" : "无代码改动，已跳过 PR",
         });
       }
 

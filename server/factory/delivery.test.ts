@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { access, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
-import { registerHooks } from "node:module";
+import { registerLocalTs } from "../../test-support/local-ts.mjs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -9,20 +9,7 @@ import { promisify } from "node:util";
 import type { DeliveryCommandRunner, DeliverRunInput } from "./delivery";
 import type { WorkspacePrepPaseoApi } from "./workspace-prep";
 
-const sourceDir = new URL("../../", import.meta.url).href;
-const loader = registerHooks({
-  resolve(specifier, context, next) {
-    if (
-      context.parentURL?.startsWith(sourceDir) &&
-      !context.parentURL.includes("/node_modules/") &&
-      specifier.startsWith(".") &&
-      !specifier.endsWith(".ts")
-    ) {
-      return next(specifier + ".ts", context);
-    }
-    return next(specifier, context);
-  },
-});
+const loader = registerLocalTs();
 
 const {
   checkPrCiStatus,

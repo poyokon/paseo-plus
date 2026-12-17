@@ -1,23 +1,10 @@
 import assert from "node:assert/strict";
-import { registerHooks } from "node:module";
+import { registerLocalTs } from "../../test-support/local-ts.mjs";
 import { describe, test } from "node:test";
 import type { FactoryRun } from "../../shared/factory";
 import type { PaseoApi } from "./profiles";
 
-const sourceDir = new URL("../../", import.meta.url).href;
-const loader = registerHooks({
-  resolve(specifier, context, next) {
-    if (
-      context.parentURL?.startsWith(sourceDir) &&
-      !context.parentURL.includes("/node_modules/") &&
-      specifier.startsWith(".") &&
-      !specifier.endsWith(".ts")
-    ) {
-      return next(specifier + ".ts", context);
-    }
-    return next(specifier, context);
-  },
-});
+const loader = registerLocalTs();
 
 const { FACTORY_RUN_LABEL, FACTORY_SLOT_LABEL, FactoryRunSchema } = await import("../../shared/factory");
 const {

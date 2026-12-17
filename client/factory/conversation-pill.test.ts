@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { registerHooks } from "node:module";
+import { registerLocalTs } from "../../test-support/local-ts.mjs";
 import { test } from "node:test";
 import { compileFunction } from "node:vm";
 import type { PluginClientContext, PluginHostProps } from "@getpaseo/plugin/client";
@@ -10,15 +10,7 @@ import type { FactoryRun, FactorySnapshot } from "../../shared/factory";
 import type { ComposerPillItemContribution, ComposerPillPopoverProps } from "../ui/composer-pill-compat";
 import type { ConversationPillCardProps, ConversationPillModel } from "./conversation-pill";
 
-const sourceDir = new URL("../../", import.meta.url).href;
-const loader = registerHooks({
-  resolve(specifier, context, next) {
-    if (context.parentURL?.startsWith(sourceDir) && !context.parentURL.includes("/node_modules/") && specifier.startsWith(".") && !specifier.endsWith(".ts") && !specifier.endsWith(".tsx")) {
-      return next(specifier + ".ts", context);
-    }
-    return next(specifier, context);
-  },
-});
+const loader = registerLocalTs();
 const sharedFactory = await import("../../shared/factory");
 const conversationModel = await import("./conversation-model");
 const factoryStore = await import("./store");

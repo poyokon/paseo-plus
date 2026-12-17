@@ -1,3 +1,4 @@
+import { canAutoMerge, canOpenPr } from "./conversation-policy";
 import type { FactoryCheckRun, FactoryEvent, FactoryRun } from "../../shared/factory";
 import type { ConversationNotificationEvent } from "./conversation-notifications";
 
@@ -38,14 +39,6 @@ const DELIVERY_AWAITING_MERGE_EVENT_KINDS: ReadonlySet<string> = new Set([
 
 type DeliveryLifecycleState = "none" | "in_progress" | "blocked" | "awaiting_merge";
 
-type ReviewEvidence = {
-  verifiedChecks: number;
-  failedChecks: number;
-  hasBlockers: boolean;
-  reviewApproved: boolean;
-  customUnverifiedCount: number;
-};
-
 function readOriginAgentId(run: FactoryRun): string | null {
   if (typeof run.originAgentId !== "string") {
     return null;
@@ -60,26 +53,6 @@ function isCanceled(run: FactoryRun): boolean {
 
 function isDone(run: FactoryRun): boolean {
   return run.phase === "done" || run.status === "done";
-}
-
-function canAutoOpenPr(run: FactoryRun): boolean {
-  if (run.executionKind !== "git-code") {
-    return false;
-  }
-  if (run.stopAt !== undefined && run.stopAt !== null) {
-    return run.stopAt === "pr" || run.stopAt === "merge";
-  }
-  return run.autopilot === true;
-}
-
-function canAutoMergePolicy(run: FactoryRun): boolean {
-  if (run.executionKind !== "git-code") {
-    return false;
-  }
-  if (run.stopAt !== undefined && run.stopAt !== null) {
-    return run.stopAt === "merge" && run.autoMergePr !== false;
-  }
-  return run.autopilot === true && run.autoMergePr !== false;
 }
 
 function parseTimestamp(iso: string | null | undefined): number {
@@ -113,46 +86,6 @@ function latestCheckRunsByCommand(checkRuns: readonly FactoryCheckRun[]): Factor
   return [...latestByCommand.values()].map((entry) => entry.run);
 }
 
-function nonEmptyStrings(values: readonly string[] | undefined): string[] {
-  if (!values || values.length === 0) {
-    return [];
-  }
-  const result: string[] = [];
-  for (const value of values) {
-    const trimmed = value.trim();
-    if (trimmed.length > 0) {
-      result.push(trimmed);
-    }
-  }
-  return result;
-}
-
-function analyzeReviewEvidence(run: FactoryRun): ReviewEvidence {
-  const latestChecks = latestCheckRunsByCommand(run.checkRuns ?? []);
-  let failedChecks = 0;
-  let verifiedChecks = 0;
-  for (const check of latestChecks) {
-    if (isCheckFailed(check)) {
-      failedChecks += 1;
-    } else {
-      verifiedChecks += 1;
-    }
-  }
-  const blockers = nonEmptyStrings(run.review?.blockers);
-  const unverified = nonEmptyStrings(run.review?.unverified);
-  const customUnverifiedCount = unverified.filter((item) => item !== NO_CHECK_RUNS_UNVERIFIED_NOTE).length;
-  const reviewRework = run.review?.verdict === "rework";
-  const reviewApproved = run.review?.verdict === "approved" && blockers.length === 0;
-  const hasBlockers = blockers.length > 0 || failedChecks > 0 || reviewRework;
-  return {
-    verifiedChecks,
-    failedChecks,
-    hasBlockers,
-    reviewApproved,
-    customUnverifiedCount,
-  };
-}
-
 function currentReviewCycleEvents(events: readonly FactoryEvent[]): readonly FactoryEvent[] {
   let startIndex = 0;
   for (let index = events.length - 1; index >= 0; index -= 1) {
@@ -179,7 +112,7 @@ function readDeliveryLifecycleState(run: FactoryRun): DeliveryLifecycleState {
       return "in_progress";
     }
     if (kind === "ci_passed") {
-      return canAutoMergePolicy(run) ? "in_progress" : "awaiting_merge";
+      return run.executionKind === "git-code" && canAutoMerge(run, true) ? "in_progress" : "awaiting_merge";
     }
   }
   return "none";
@@ -192,8 +125,9 @@ function isUserPaused(run: FactoryRun): boolean {
 }
 
 function classifyReviewReady(run: FactoryRun): ConversationNotificationEvent | null {
-  const evidence = analyzeReviewEvidence(run);
-  if (evidence.hasBlockers) {
+  const checks = latestCheckRunsByCommand(run.checkRuns ?? []);
+  const review = run.review;
+  if (review?.verdict === "rework" || review?.blockers?.some((item) => item.trim()) || checks.some(isCheckFailed)) {
     return "blocked";
   }
 
@@ -204,14 +138,15 @@ function classifyReviewReady(run: FactoryRun): ConversationNotificationEvent | n
   if (deliveryState === "in_progress") {
     return null;
   }
-  if (deliveryState === "none" && canAutoOpenPr(run)) {
+  if (deliveryState === "none" && run.executionKind === "git-code" && canOpenPr(run)) {
     return null;
   }
 
-  const missingEvidence = run.executionKind === "ops-local"
-    ? nonEmptyStrings(run.review?.unverified).length > 0
-    : evidence.verifiedChecks === 0 || evidence.customUnverifiedCount > 0;
-  if (!evidence.reviewApproved || missingEvidence) {
+  const local = run.executionKind === "ops-local";
+  const unverified = review?.unverified?.some((item) =>
+    item.trim() && (local || item.trim() !== NO_CHECK_RUNS_UNVERIFIED_NOTE),
+  );
+  if (review?.verdict !== "approved" || (!local && checks.length === 0) || unverified) {
     return "needs_decision";
   }
   return "ready_for_acceptance";

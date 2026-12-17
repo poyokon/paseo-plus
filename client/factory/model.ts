@@ -763,7 +763,7 @@ function buildPreviewState(run: Pick<FactoryRun, "preview">): AcceptancePreviewS
   };
 }
 
-function isCheckFailed(check: FactoryCheckRun): boolean {
+export function isCheckFailed(check: FactoryCheckRun): boolean {
   return check.exitCode !== 0 || (typeof check.failed === "number" && check.failed > 0);
 }
 
@@ -1310,8 +1310,10 @@ export function detectRunStall(
   };
 }
 
-export function buildAcceptanceProofBrief(run: FactoryRun): AcceptanceProofBrief {
-  const summary = buildAcceptanceSummary(run);
+export function buildAcceptanceProofBrief(
+  run: FactoryRun,
+  summary = buildAcceptanceSummary(run),
+): AcceptanceProofBrief {
   const totalChecks = summary.verifiedChecks.length + summary.failedChecks.length;
   const rawHeadline =
     run.build?.summary?.trim() ||
@@ -1423,8 +1425,11 @@ export type KanbanBoard = {
   totalCount: number;
 };
 
-export function buildArtifactStats(run: FactoryRun, nowMs = Date.now()): ArtifactStats {
-  const acceptance = buildAcceptanceSummary(run);
+export function buildArtifactStats(
+  run: FactoryRun,
+  nowMs = Date.now(),
+  acceptance = buildAcceptanceSummary(run),
+): ArtifactStats {
   const files: FactoryDiffFile[] =
     run.diffStats && run.diffStats.files.length > 0
       ? run.diffStats.files

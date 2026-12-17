@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { registerHooks } from "node:module";
+import { registerLocalTs } from "../../test-support/local-ts.mjs";
 import { test } from "node:test";
 import { compileFunction } from "node:vm";
 import type { PluginTimelineItem, PluginTimelineTransformResult } from "@getpaseo/plugin";
@@ -22,21 +22,7 @@ import type {
   ParseFactoryCard,
 } from "./conversation-timeline";
 
-const sourceDir = new URL("../../", import.meta.url).href;
-const loader = registerHooks({
-  resolve(specifier, context, next) {
-    if (
-      context.parentURL?.startsWith(sourceDir) &&
-      !context.parentURL.includes("/node_modules/") &&
-      specifier.startsWith(".") &&
-      !specifier.endsWith(".ts") &&
-      !specifier.endsWith(".tsx")
-    ) {
-      return next(specifier + ".ts", context);
-    }
-    return next(specifier, context);
-  },
-});
+const loader = registerLocalTs();
 const sharedFactoryCard = await import("../../shared/factory-card");
 const sharedQuickChoices = await import("../../shared/quick-choices");
 loader.deregister();

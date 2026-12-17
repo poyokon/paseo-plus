@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { registerHooks } from "node:module";
+import { registerLocalTs } from "../../test-support/local-ts.mjs";
 import { test } from "node:test";
 import { compileFunction } from "node:vm";
 import ts from "typescript";
@@ -16,21 +16,7 @@ import type {
   FactorySnapshot,
 } from "../../shared/factory";
 
-const sourceDir = new URL("../../", import.meta.url).href;
-const loader = registerHooks({
-  resolve(specifier, context, next) {
-    if (
-      context.parentURL?.startsWith(sourceDir) &&
-      !context.parentURL.includes("/node_modules/") &&
-      specifier.startsWith(".") &&
-      !specifier.endsWith(".ts") &&
-      !specifier.endsWith(".tsx")
-    ) {
-      return next(specifier + ".ts", context);
-    }
-    return next(specifier, context);
-  },
-});
+const loader = registerLocalTs();
 const sharedFactory = await import("../../shared/factory");
 const factoryModel = await import("./model");
 const uiTokens = await import("../ui/tokens");

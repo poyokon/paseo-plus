@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { registerHooks } from "node:module";
+import { registerLocalTs } from "../../test-support/local-ts.mjs";
 import test from "node:test";
 import type {
   FactoryCheckRun,
@@ -9,20 +9,7 @@ import type {
   FactoryRun,
 } from "../../shared/factory";
 
-const sourceDir = new URL("../../", import.meta.url).href;
-const loader = registerHooks({
-  resolve(specifier, context, next) {
-    if (
-      context.parentURL?.startsWith(sourceDir) &&
-      !context.parentURL.includes("/node_modules/") &&
-      specifier.startsWith(".") &&
-      !specifier.endsWith(".ts")
-    ) {
-      return next(specifier + ".ts", context);
-    }
-    return next(specifier, context);
-  },
-});
+const loader = registerLocalTs();
 
 const { FactoryRunSchema } = await import("../../shared/factory");
 const { conversationCard, conversationRuns, conversationSummary } = await import("./conversation-model");
@@ -634,6 +621,14 @@ test("conversationCard enforces preview URL safety, release state, multi-repo pr
     }),
   );
   assert.deepEqual(multiRepoPreview.actions, ["pause", "preview", "details"]);
+
+  const doneWithoutReceipt = makeRun("done-unknown", {
+    phase: "done",
+    status: "done",
+    preview: { status: "ready", source: "remote-docker", url: "https://preview.example.com", note: null, updatedAt: T2 },
+    delivery: null,
+  });
+  assert.equal(conversationCard(doneWithoutReceipt).actions.includes("preview"), false);
 
   const doneReleasedPreview = conversationCard(
     makeRun("done-released", {

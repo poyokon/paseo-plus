@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { registerHooks } from "node:module";
+import { registerLocalTs } from "../../test-support/local-ts.mjs";
 import test from "node:test";
 import type { PluginSubscriptionHandle, PluginWorkspaceLayout } from "@getpaseo/plugin/client";
 import type {
@@ -11,20 +11,7 @@ import type {
 } from "../../shared/factory";
 import type { FactoryStoreClient } from "./store";
 
-const sourceDir = new URL("../../", import.meta.url).href;
-const loader = registerHooks({
-  resolve(specifier, context, next) {
-    if (
-      context.parentURL?.startsWith(sourceDir) &&
-      !context.parentURL.includes("/node_modules/") &&
-      specifier.startsWith(".") &&
-      !specifier.endsWith(".ts")
-    ) {
-      return next(specifier + ".ts", context);
-    }
-    return next(specifier, context);
-  },
-});
+const loader = registerLocalTs();
 
 const {
   DEFAULT_FACTORY_SETTINGS,

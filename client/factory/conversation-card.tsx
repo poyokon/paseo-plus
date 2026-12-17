@@ -4,18 +4,19 @@ import { useMemo, useRef, useState, type ReactNode } from "react";
 import { Platform, Pressable, Text, View } from "react-native";
 import {
   FACTORY_STOP_AT_LABELS,
-  getRunRepos,
   isMultiRepoRun,
-  type FactoryCheckRun,
   type FactoryControlAction,
   type FactoryDelivery,
-  type FactoryPreview,
-  type FactoryRepoTarget,
   type FactoryRun,
 } from "../../shared/factory";
 import { Badge, Button, Card, Notice, StatusDot, row } from "../ui/primitives";
 import { alphaHex, createUiTokens, fieldStyle, font, radius, space, stroke } from "../ui/tokens";
-import { conversationCard } from "./conversation-model";
+import {
+  conversationCard,
+  conversationPreviews,
+  readyPreviewUrlFromObject,
+  resolvePreviewReleased,
+} from "./conversation-model";
 import {
   HUMAN_DELIVERY_LABELS,
   HUMAN_EXECUTION_KIND_LABELS,
@@ -27,6 +28,7 @@ import {
   detectRunStall,
   formatCompactTime,
   formatDurationMs,
+  isCheckFailed,
   isTerminalRun,
   latestProgressLabel,
   runProjectDisplayLabel,
@@ -58,38 +60,6 @@ type CardActionKey =
 
 const MONO_FONT = Platform.OS === "ios" ? "Menlo" : "monospace";
 const MAX_FEEDBACK_LENGTH = 200;
-
-function isCheckFailed(check: FactoryCheckRun): boolean {
-  return check.exitCode !== 0 || (typeof check.failed === "number" && check.failed > 0);
-}
-
-function parseTimestamp(iso: string | null | undefined): number {
-  if (!iso) return 0;
-  const parsed = Date.parse(iso);
-  return Number.isFinite(parsed) ? parsed : 0;
-}
-
-function latestCheckRunsByCommand(checkRuns: readonly FactoryCheckRun[]): FactoryCheckRun[] {
-  const latestByCommand = new Map<string, { run: FactoryCheckRun; timestamp: number; index: number }>();
-  for (let index = 0; index < checkRuns.length; index += 1) {
-    const checkRun = checkRuns[index];
-    const command = checkRun.command.trim();
-    if (!command) continue;
-    const key = `${checkRun.repoId ?? ""}::${command}`;
-    const timestamp = parseTimestamp(checkRun.at);
-    const previous = latestByCommand.get(key);
-    if (
-      !previous ||
-      timestamp > previous.timestamp ||
-      (timestamp === previous.timestamp && index > previous.index)
-    ) {
-      latestByCommand.set(key, { run: checkRun, timestamp, index });
-    }
-  }
-  return [...latestByCommand.values()]
-    .sort((left, right) => left.index - right.index)
-    .map((entry) => entry.run);
-}
 
 function toErrorMessage(error: unknown, fallback: string): string {
   if (error instanceof Error && error.message.trim().length > 0) {
@@ -128,96 +98,6 @@ function isRunMerged(run: FactoryRun): boolean {
 
 function safeDeliveryModeForRun(run: FactoryRun): SafeDeliveryMode {
   return run.executionKind === "ops-local" ? "complete-report" : "keep-branch";
-}
-
-function readyPreviewUrlFromObject(preview: FactoryPreview | null | undefined): string | null {
-  if (!preview || preview.status !== "ready") return null;
-  return safeUrl(preview.url);
-}
-
-function isRunCanceled(run: Pick<FactoryRun, "phase" | "status">): boolean {
-  return run.phase === "canceled" || run.status === "canceled";
-}
-
-function isRunDone(run: Pick<FactoryRun, "phase" | "status">): boolean {
-  return run.phase === "done" || run.status === "done";
-}
-
-function resolveRepoPreviewReleased(
-  run: FactoryRun,
-  repo: FactoryRepoTarget,
-): boolean | null {
-  if (repo.previewReleased === true || run.delivery?.previewReleased === true) {
-    return true;
-  }
-  const deliveredRepo = run.delivery?.repos?.find(
-    (item) => item.projectId === repo.projectId,
-  );
-  if (typeof deliveredRepo?.previewReleased === "boolean") {
-    return deliveredRepo.previewReleased;
-  }
-  if (typeof run.delivery?.previewReleased === "boolean") {
-    return run.delivery.previewReleased;
-  }
-  return null;
-}
-
-function canShowPreviewWithReleaseState(
-  done: boolean,
-  released: boolean | null,
-): boolean {
-  if (released === true) return false;
-  if (done) return released === false;
-  return true;
-}
-
-function collectVisibleRepoPreviews(
-  run: FactoryRun,
-  orderedRepos: readonly FactoryRepoTarget[],
-): { id: string; name: string; role: FactoryRepoTarget["role"]; url: string }[] {
-  if (isRunCanceled(run)) return [];
-  const done = isRunDone(run);
-  const items: { id: string; name: string; role: FactoryRepoTarget["role"]; url: string }[] = [];
-  for (const repo of orderedRepos) {
-    const released = resolveRepoPreviewReleased(run, repo);
-    if (!canShowPreviewWithReleaseState(done, released)) continue;
-    const url = readyPreviewUrlFromObject(repo.preview);
-    if (url) {
-      items.push({ id: repo.projectId, name: repo.projectName, role: repo.role, url });
-    }
-  }
-  return items;
-}
-
-function resolveVisiblePrimaryPreviewUrl(
-  run: FactoryRun,
-  visibleRepoPreviews: readonly { role: FactoryRepoTarget["role"]; url: string }[],
-): string | null {
-  if (isRunCanceled(run)) return null;
-  const done = isRunDone(run);
-  const runReleased = resolvePreviewReleased(run.delivery);
-  if (canShowPreviewWithReleaseState(done, runReleased)) {
-    const direct = readyPreviewUrlFromObject(run.preview);
-    if (direct) return direct;
-  }
-  const frontend = visibleRepoPreviews.find((item) => item.role === "frontend");
-  if (frontend) return frontend.url;
-  return visibleRepoPreviews[0]?.url ?? null;
-}
-
-function resolvePreviewReleased(delivery: FactoryDelivery | null | undefined): boolean | null {
-  if (!delivery) return null;
-  if (typeof delivery.previewReleased === "boolean") {
-    return delivery.previewReleased;
-  }
-  if (
-    delivery.repos &&
-    delivery.repos.length > 0 &&
-    delivery.repos.every((repo) => typeof repo.previewReleased === "boolean")
-  ) {
-    return delivery.repos.every((repo) => repo.previewReleased === true);
-  }
-  return null;
 }
 
 function buildSafeAcceptReceipt(
@@ -431,33 +311,19 @@ function ConversationCardContent({
   const bindRootRef = useRef((node: unknown) => {
     mountedRef.current = Boolean(node);
   }).current;
-  const cardModel = conversationCard(activeRun);
+  const acceptance = useMemo(() => buildAcceptanceSummary(activeRun), [activeRun]);
+  const previews = useMemo(() => conversationPreviews(activeRun), [activeRun]);
+  const cardModel = conversationCard(activeRun, acceptance, previews);
   const rawStatusBadge = runStatusBadge(activeRun);
   const progress = buildRunProgress(activeRun);
-  const stats = buildArtifactStats(activeRun, nowMs);
-  const acceptance = buildAcceptanceSummary(activeRun);
-  const proofBrief = buildAcceptanceProofBrief(activeRun);
-  const latestUniqueChecks = latestCheckRunsByCommand(activeRun.checkRuns);
-  const failedUniqueChecks = latestUniqueChecks.filter(isCheckFailed);
-  const hasFailedCheck = failedUniqueChecks.length > 0;
-  const checkBadgeTone: FactoryTone =
-    hasFailedCheck
-      ? "danger"
-      : latestUniqueChecks.length > 0
-        ? "success"
-        : "muted";
-  const checkBadgeLabel =
-    hasFailedCheck
-      ? stats.totalTestsFailed > 0
-        ? `${stats.totalTestsFailed} ✗`
-        : `${failedUniqueChecks.length} ✗`
-      : stats.checkBadgeLabel;
+  const stats = buildArtifactStats(activeRun, nowMs, acceptance);
+  const proofBrief = buildAcceptanceProofBrief(activeRun, acceptance);
+  const hasFailedCheck = stats.checksFailed > 0;
   const stall = detectRunStall(activeRun, nowMs);
   const planBrief = activeRun.plan
     ? buildPlanDecisionBrief(activeRun.plan, activeRun.planAnswers)
     : null;
   const multiRepo = isMultiRepoRun(activeRun);
-  const orderedRepos = multiRepo ? getRunRepos(activeRun) : [];
   const isTerminal = isTerminalRun(activeRun);
   const isOpsLocal = activeRun.executionKind === "ops-local";
   const merged = isRunMerged(activeRun);
@@ -553,16 +419,8 @@ function ConversationCardContent({
   const branchShort = activeRun.branch ? activeRun.branch.replace(/^factory\//, "") : null;
   const prUrl = safeUrl(activeRun.delivery?.prUrl ?? activeRun.prUrl ?? null);
   const prNumber = activeRun.delivery?.prNumber ?? activeRun.prNumber ?? null;
-  const repoPreviewLinks = multiRepo
-    ? collectVisibleRepoPreviews(activeRun, orderedRepos)
-    : [];
-  const fallbackRepoPreviews = multiRepo
-    ? repoPreviewLinks
-    : collectVisibleRepoPreviews(
-        activeRun,
-        [...(activeRun.repos ?? [])].sort((left, right) => left.order - right.order),
-      );
-  const primaryPreviewUrl = resolveVisiblePrimaryPreviewUrl(activeRun, fallbackRepoPreviews);
+  const repoPreviewLinks = multiRepo ? previews.repos : [];
+  const primaryPreviewUrl = previews.primaryUrl;
   const hasPreviewForRun = Boolean(
     readyPreviewUrlFromObject(activeRun.preview) ||
       activeRun.repos.some((repo) => Boolean(readyPreviewUrlFromObject(repo.preview))),
@@ -999,10 +857,10 @@ function ConversationCardContent({
             )}
             <Badge
               theme={theme}
-              tone={checkBadgeTone}
+              tone={stats.checkBadgeTone}
               label={
-                latestUniqueChecks.length > 0
-                  ? `检查 ${checkBadgeLabel}`
+                stats.totalChecks > 0
+                  ? `检查 ${stats.checkBadgeLabel}`
                   : "未跑检查"
               }
             />
