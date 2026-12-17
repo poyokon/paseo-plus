@@ -31,6 +31,7 @@ const {
   buildSyncTarArgs,
   collectWorktreeDiff,
   parseHostCheckOutput,
+  resolveRemotePreviewFetch,
   runHostCheck,
   validateHostCheckCommand,
 } = await import("./host-checks");
@@ -970,6 +971,93 @@ test("verify-preview.sh pack_repo adds macOS tar flags only on Darwin in both gi
       }
     }
   } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("HostChecksManager wires default fetch in production and waits through transient Traefik 404 until ready", async () => {
+  const prodFetch = resolveRemotePreviewFetch({});
+  assert.equal(typeof prodFetch, "function", "production HostChecksManager must supply default fetch for reachability polling");
+  assert.equal(resolveRemotePreviewFetch({ fetch: null }), undefined, "explicit null fetch disables remote polling");
+  assert.equal(
+    resolveRemotePreviewFetch({ execFile: async () => ({ stdout: "", stderr: "" }) }),
+    undefined,
+    "mock execFile without fetch skips real network polling in unit tests",
+  );
+
+  const root = await mkdtemp(join(tmpdir(), "paseo-factory-traefik-wait-"));
+  const repoDir = join(root, "repo");
+  const reportsRoot = join(root, "reports");
+  await mkdir(repoDir, { recursive: true });
+  await initGitRepo(repoDir);
+  await writeFile(join(repoDir, "compose.yaml"), "services:\n  web:\n    image: alpine\n", "utf8");
+  await writeFile(
+    join(repoDir, ".paseo-factory.json"),
+    JSON.stringify({
+      version: 1,
+      target: "remote-docker",
+      preview: {
+        mode: "compose",
+        composeFile: "compose.yaml",
+        service: "web",
+        port: 3000,
+        healthPath: "/health",
+        readyTimeoutSec: 15,
+      },
+    }),
+    "utf8",
+  );
+
+  const fetchedUrls: string[] = [];
+  let attempts = 0;
+  const manager = new HostChecksManager({
+    reportsRoot,
+    now: () => "2026-12-17T09:50:00.000Z",
+    execFile: async (file, args, options) => {
+      if (file === "git" || file === "tar") {
+        return execFileAsync(file, [...args], { cwd: options?.cwd });
+      }
+      return { stdout: "", stderr: "" };
+    },
+    fetch: async (url) => {
+      fetchedUrls.push(url);
+      attempts += 1;
+      if (attempts < 3) {
+        return { ok: false, status: 404, text: async () => "404 page not found\n" };
+      }
+      return { ok: true, status: 200, text: async () => '{"ok":true}' };
+    },
+  });
+
+  try {
+    const synced = await manager.syncHybridPreview({
+      runId: "run-traefik-wait",
+      leaseKey: "p-traefik-fe",
+      cwd: repoDir,
+      settings: FactorySettingsSchema.parse({
+        dockerEnvironments: [
+          {
+            id: "pve-preview",
+            name: "pve-preview",
+            role: "preview",
+            mode: "ssh",
+            sshHost: "pve-preview",
+            previewDomain: "preview.lan",
+            networkName: "paseo-preview-shared",
+          },
+        ],
+      }),
+    });
+    assert.equal(synced.status, "ready");
+    assert.equal(synced.url, "http://p-traefik-fe.preview.lan");
+    assert.equal(attempts, 3, "should retry through transient Traefik 404 responses until HTTP 200");
+    assert.deepEqual(fetchedUrls, [
+      "http://p-traefik-fe.preview.lan/health",
+      "http://p-traefik-fe.preview.lan/health",
+      "http://p-traefik-fe.preview.lan/health",
+    ]);
+  } finally {
+    await manager.close();
     await rm(root, { recursive: true, force: true });
   }
 });

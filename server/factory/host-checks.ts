@@ -274,22 +274,30 @@ export type HostCheckOptions = {
   previewUrl?: string | null;
   declaredCommands?: readonly string[];
   reports?: LocalReportServer;
+  repoId?: string | null;
+  repoName?: string | null;
   now?: () => string;
 };
 
 export type HybridPreviewOptions = {
   runId: string;
+  leaseKey?: string;
   cwd: string;
   settings: FactorySettings;
   previewEnvId?: string | null;
   previewEnv?: FactoryDockerEnv | null;
+  extraEnv?: Readonly<Record<string, string>>;
+  networkAlias?: string;
   signal?: AbortSignal;
 };
 
 export type DeployStagingOptions = {
   runId: string;
+  leaseKey?: string;
   cwd: string;
   stagingEnv: FactoryDockerEnv;
+  extraEnv?: Readonly<Record<string, string>>;
+  networkAlias?: string;
 };
 
 export type WorktreeDiffOptions = {
@@ -306,11 +314,22 @@ export type HostChecksFetch = (
 export type HostChecksManagerDeps = {
   now?: () => string;
   reportsRoot?: string;
-  fetch?: HostChecksFetch;
+  fetch?: HostChecksFetch | null;
   execFile?: RemoteExecFn;
   lookup?: DnsLookupFn;
   defaultTimeoutMs?: number;
 };
+
+export function resolveRemotePreviewFetch(
+  deps: Pick<HostChecksManagerDeps, "fetch" | "execFile">,
+): HostChecksFetch | undefined {
+  if (deps.fetch === null) return undefined;
+  if (deps.fetch !== undefined) return deps.fetch;
+  if (deps.execFile !== undefined) return undefined;
+  return typeof globalThis.fetch === "function"
+    ? (globalThis.fetch as unknown as HostChecksFetch)
+    : undefined;
+}
 
 type RemoteLeaseRecord = {
   env: FactoryPreviewEnv;
@@ -1072,6 +1091,8 @@ export async function runHostCheck(options: HostCheckOptions): Promise<FactoryCh
     logUrl,
     at: finishedIso,
     source: "local-host",
+    ...(options.repoId ? { repoId: options.repoId } : {}),
+    ...(options.repoName ? { repoName: options.repoName } : {}),
   });
 }
 
@@ -1443,6 +1464,16 @@ export class HostChecksManager {
   private readonly localRuntime: LocalPreviewRuntime;
   private readonly remoteDocker: RemoteDockerRuntime;
   private readonly remoteLeases = new Map<string, RemoteLeaseRecord>();
+  private readonly runPreviewLeaseKeys = new Map<string, Set<string>>();
+
+  private trackPreviewLeaseKey(runId: string, leaseKey: string): void {
+    let keys = this.runPreviewLeaseKeys.get(runId);
+    if (!keys) {
+      keys = new Set();
+      this.runPreviewLeaseKeys.set(runId, keys);
+    }
+    keys.add(leaseKey);
+  }
 
   constructor(deps: HostChecksManagerDeps = {}) {
     this.now = deps.now ?? (() => new Date().toISOString());
@@ -1452,11 +1483,11 @@ export class HostChecksManager {
     this.localRuntime = new LocalPreviewRuntime({
       now: this.now,
       reportsRoot: deps.reportsRoot,
-      fetch: deps.fetch,
+      fetch: deps.fetch ?? undefined,
     });
     this.remoteDocker = new RemoteDockerRuntime({
       execFile: this.execImpl,
-      fetch: deps.fetch,
+      fetch: resolveRemotePreviewFetch(deps),
       lookup: this.lookupImpl,
       now: this.now,
     });
@@ -1505,9 +1536,12 @@ export class HostChecksManager {
       plan.source === "config" &&
       plan.target === "remote-docker";
 
+    const leaseKey = options.leaseKey?.trim() || options.runId;
+    this.trackPreviewLeaseKey(options.runId, leaseKey);
+
     if (wantsRemoteDocker && selectedPreview) {
       const remoteSettings = toRemoteDockerSettings(selectedPreview);
-      const existingLease = this.remoteLeases.get(options.runId);
+      const existingLease = this.remoteLeases.get(leaseKey);
       try {
         const bundle = await collectSyncBundle(
           options.cwd,
@@ -1516,11 +1550,16 @@ export class HostChecksManager {
         );
         const env = await this.remoteDocker.sync(
           remoteSettings,
-          { id: options.runId, cwd: options.cwd, previewEnv: existingLease?.env ?? null },
+          { id: leaseKey, cwd: options.cwd, previewEnv: existingLease?.env ?? null },
           plan,
-          { files: bundle.files, archiveBytes: bundle.archiveBytes },
+          {
+            files: bundle.files,
+            archiveBytes: bundle.archiveBytes,
+            extraEnv: options.extraEnv,
+            networkAlias: options.networkAlias,
+          },
         );
-        this.remoteLeases.set(options.runId, { env, settings: remoteSettings });
+        this.remoteLeases.set(leaseKey, { env, settings: remoteSettings });
         return FactoryPreviewSchema.parse({
           status: "ready",
           source: "remote-docker",
@@ -1530,7 +1569,7 @@ export class HostChecksManager {
         });
       } catch (error) {
         if (error instanceof RemoteLeaseError) {
-          this.remoteLeases.set(options.runId, { env: error.lease, settings: remoteSettings });
+          this.remoteLeases.set(leaseKey, { env: error.lease, settings: remoteSettings });
         }
         return FactoryPreviewSchema.parse({
           status: "failed",
@@ -1563,7 +1602,7 @@ export class HostChecksManager {
     }
 
     try {
-      const env = await this.localRuntime.syncLocalPreview(options.runId, options.cwd, localPlan);
+      const env = await this.localRuntime.syncLocalPreview(leaseKey, options.cwd, localPlan, options.extraEnv);
       return FactoryPreviewSchema.parse({
         status: "ready",
         source: "local-host",
@@ -1604,7 +1643,7 @@ export class HostChecksManager {
       });
     }
 
-    const leaseKey = `staging:${options.runId}`;
+    const leaseKey = options.leaseKey?.trim() || `staging:${options.runId}`;
     if (env.mode === "ssh") {
       if (!env.sshHost.trim()) {
         throw new Error(`Staging 环境「${env.name}」未配置 SSH Host`);
@@ -1621,7 +1660,12 @@ export class HostChecksManager {
           remoteSettings,
           { id: leaseKey, cwd: options.cwd, previewEnv: existingLease?.env ?? null },
           plan,
-          { files: bundle.files, archiveBytes: bundle.archiveBytes },
+          {
+            files: bundle.files,
+            archiveBytes: bundle.archiveBytes,
+            extraEnv: options.extraEnv,
+            networkAlias: options.networkAlias,
+          },
         );
         this.remoteLeases.set(leaseKey, { env: deployed, settings: remoteSettings });
         return FactoryPreviewSchema.parse({
@@ -1656,7 +1700,7 @@ export class HostChecksManager {
       });
     }
     try {
-      const deployed = await this.localRuntime.syncLocalPreview(leaseKey, options.cwd, plan);
+      const deployed = await this.localRuntime.syncLocalPreview(leaseKey, options.cwd, plan, options.extraEnv);
       return FactoryPreviewSchema.parse({
         status: "ready",
         source: "local-host",
@@ -1676,18 +1720,32 @@ export class HostChecksManager {
   }
 
   async releaseRunPreview(runId: string): Promise<void> {
-    await this.localRuntime.stopPreviewAndWait(runId);
-    await this.localRuntime.reports.removeRunReports(runId);
-    const remoteLease = this.remoteLeases.get(runId);
-    if (remoteLease) {
-      this.remoteLeases.delete(runId);
-      try {
-        await this.remoteDocker.release(remoteLease.settings, {
-          id: runId,
-          previewEnv: remoteLease.env,
-        });
-      } catch {}
+    const keys = new Set<string>([runId]);
+    const tracked = this.runPreviewLeaseKeys.get(runId);
+    if (tracked) {
+      for (const key of tracked) keys.add(key);
+      this.runPreviewLeaseKeys.delete(runId);
     }
+    const previewPrefix = `p-${createHash("sha256").update(runId).digest("hex").slice(0, 8)}-`;
+    for (const key of this.remoteLeases.keys()) {
+      if (key === runId || key.startsWith(`${runId}--`) || key.startsWith(previewPrefix)) {
+        keys.add(key);
+      }
+    }
+    for (const key of keys) {
+      await this.localRuntime.stopPreviewAndWait(key);
+      const remoteLease = this.remoteLeases.get(key);
+      if (remoteLease) {
+        this.remoteLeases.delete(key);
+        try {
+          await this.remoteDocker.release(remoteLease.settings, {
+            id: key,
+            previewEnv: remoteLease.env,
+          });
+        } catch {}
+      }
+    }
+    await this.localRuntime.reports.removeRunReports(runId);
   }
 
   async probeDockerEnvironment(rawEnv: FactoryDockerEnv): Promise<FactoryDockerProbeResult> {

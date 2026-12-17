@@ -2032,3 +2032,277 @@ test("FactoryScreen supports single archive, archive-all completed, and collapsi
   assert.deepEqual(h.calls.archiveRuns[2], { runIds: ["run-arch-1"], archived: false });
   h.cleanupRefs(tree);
 });
+
+test("start-modal multi-project selection helpers handle toggle, cap, reorder, dedup, and missing IDs", () => {
+  const h = createWorkbenchHarness();
+  const {
+    MAX_MULTI_PROJECT_SELECTION,
+    toggleProjectSelection,
+    moveProjectSelection,
+    resolveMultiProjectSelection,
+  } = h.startModalMod as {
+    MAX_MULTI_PROJECT_SELECTION: number;
+    toggleProjectSelection: (selectedIds: readonly string[], projectId: string, max?: number) => string[];
+    moveProjectSelection: (selectedIds: readonly string[], projectId: string, direction: -1 | 1) => string[];
+    resolveMultiProjectSelection: (
+      selectedProjectIds: readonly string[],
+      availableProjectIds: readonly string[],
+      max?: number,
+    ) => { resolvedProjectIds: string[]; invalidated: boolean; missingProjectIds: string[] };
+  };
+
+  assert.equal(MAX_MULTI_PROJECT_SELECTION, 8);
+
+  // toggleProjectSelection: add, deselect, blank id no-op, max cap enforcement
+  assert.deepEqual(toggleProjectSelection([], "proj-a"), ["proj-a"]);
+  assert.deepEqual(toggleProjectSelection(["proj-a"], "proj-b"), ["proj-a", "proj-b"]);
+  assert.deepEqual(toggleProjectSelection(["proj-a", "proj-b"], "proj-a"), ["proj-b"]);
+  assert.deepEqual(toggleProjectSelection(["proj-a"], "   "), ["proj-a"]);
+  assert.deepEqual(toggleProjectSelection(["proj-a", "proj-b"], "proj-c", 2), ["proj-a", "proj-b"]);
+
+  // moveProjectSelection: reorder -1/+1 and bounds/missing no-op
+  assert.deepEqual(moveProjectSelection(["a", "b", "c"], "b", -1), ["b", "a", "c"]);
+  assert.deepEqual(moveProjectSelection(["a", "b", "c"], "b", 1), ["a", "c", "b"]);
+  assert.deepEqual(moveProjectSelection(["a", "b", "c"], "a", -1), ["a", "b", "c"]);
+  assert.deepEqual(moveProjectSelection(["a", "b", "c"], "c", 1), ["a", "b", "c"]);
+  assert.deepEqual(moveProjectSelection(["a", "b"], "missing", 1), ["a", "b"]);
+
+  // resolveMultiProjectSelection: filtering missing IDs + invalidated, dedup, max cap, single-available auto-select
+  assert.deepEqual(resolveMultiProjectSelection([], ["proj-only"]), {
+    resolvedProjectIds: ["proj-only"],
+    invalidated: false,
+    missingProjectIds: [],
+  });
+  assert.deepEqual(resolveMultiProjectSelection([], ["proj-a", "proj-b"]), {
+    resolvedProjectIds: [],
+    invalidated: false,
+    missingProjectIds: [],
+  });
+  assert.deepEqual(
+    resolveMultiProjectSelection(
+      ["proj-a", "proj-gone", "proj-a", "proj-b", "proj-c"],
+      ["proj-a", "proj-b", "proj-c"],
+      2,
+    ),
+    {
+      resolvedProjectIds: ["proj-a", "proj-b"],
+      invalidated: true,
+      missingProjectIds: ["proj-gone"],
+    },
+  );
+});
+
+test("multi-repo UI flows: StartModal preset/multi-select payloads and ArtifactBench repo list + Diff repo pill", async () => {
+  const h = createWorkbenchHarness({
+    projects: [
+      { id: "proj-be", hostId: "host-1", displayName: "songjian-api", rootPath: "/repo/songjian-api", kind: "git" },
+      { id: "proj-fe", hostId: "host-1", displayName: "songjian-web", rootPath: "/repo/songjian-web", kind: "git" },
+      { id: "proj-sdk", hostId: "host-1", displayName: "songjian-sdk", rootPath: "/repo/songjian-sdk", kind: "git" },
+    ],
+    settings: {
+      projectGroups: [
+        {
+          id: "grp-songjian",
+          name: "送检系统",
+          description: "前后端联动",
+          previewEnvId: null,
+          stagingEnvId: null,
+          notes: "",
+          members: [
+            { projectId: "proj-be", alias: "backend", role: "backend", order: 0, envTemplates: {} },
+            { projectId: "proj-fe", alias: "frontend", role: "frontend", order: 1, envTemplates: {} },
+          ],
+        },
+      ],
+    },
+  });
+
+  const { FactoryStartModal } = h.startModalMod as {
+    FactoryStartModal: (props: Record<string, unknown>) => unknown;
+  };
+  let modalOpen = true;
+  const renderModal = () =>
+    h.renderer.render({
+      type: FactoryStartModal,
+      key: null,
+      props: {
+        theme: baseTheme,
+        hostId: "host-1",
+        open: modalOpen,
+        onOpenChange: (next: boolean) => {
+          modalOpen = next;
+        },
+      },
+    });
+
+  // 1. Select a projectGroups preset -> startRun receives projectGroupId + projectId
+  let modalTree = renderModal();
+  assert.ok(collectText(modalTree).includes("项目组合预设"));
+  assert.ok(collectText(modalTree).includes("送检系统"));
+
+  (findPressableByText(modalTree, "送检系统").props.onPress as () => void)();
+  modalTree = renderModal();
+
+  const reqInput1 = findInputByLabel(modalTree, "任务需求");
+  (reqInput1.props.onChangeText as (v: string) => void)("前后端联动新增导出");
+  modalTree = renderModal();
+
+  const submitPreset = findPressableByText(modalTree, "开始调查");
+  assert.equal(Boolean(submitPreset.props.disabled), false);
+  await (submitPreset.props.onPress as () => Promise<void>)();
+  assert.equal(h.calls.startRun.length, 1);
+  assert.equal((h.calls.startRun[0] as Record<string, unknown>).projectGroupId, "grp-songjian");
+  assert.equal((h.calls.startRun[0] as Record<string, unknown>).projectId, "proj-be");
+  assert.equal(modalOpen, false);
+
+  // Render closed state to unmount StartModalForm cleanly before reopening
+  renderModal();
+
+  // 2. Toggle multiple projects manually -> startRun receives projectIds + projectId
+  modalOpen = true;
+  modalTree = renderModal();
+  (findPressableByText(modalTree, "songjian-sdk").props.onPress as () => void)();
+  modalTree = renderModal();
+  (findPressableByText(modalTree, "songjian-web").props.onPress as () => void)();
+  modalTree = renderModal();
+
+  const reqInput2 = findInputByLabel(modalTree, "任务需求");
+  (reqInput2.props.onChangeText as (v: string) => void)("公共库与前端同步升级");
+  modalTree = renderModal();
+
+  const submitMulti = findPressableByText(modalTree, "开始调查");
+  assert.equal(Boolean(submitMulti.props.disabled), false);
+  await (submitMulti.props.onPress as () => Promise<void>)();
+  assert.equal(h.calls.startRun.length, 2);
+  assert.equal((h.calls.startRun[1] as Record<string, unknown>).projectGroupId, undefined);
+  assert.equal((h.calls.startRun[1] as Record<string, unknown>).projectId, "proj-sdk");
+  assert.deepEqual((h.calls.startRun[1] as Record<string, unknown>).projectIds, ["proj-sdk", "proj-fe"]);
+
+  // 3. ArtifactBench renders 关联项目（2） and clicking a Diff repo pill calls getDiff({ runId, repoId })
+  const multiRun = makeRun("run-multi-bench", {
+    projectId: "proj-be",
+    projectName: "songjian-api",
+    projectGroupId: "grp-songjian",
+    projectGroupName: "送检系统",
+    phase: "review",
+    status: "ready",
+    diffStats: {
+      fileCount: 2,
+      insertions: 35,
+      deletions: 4,
+      files: [
+        { path: "backend/src/api.ts", status: "M", insertions: 20, deletions: 2 },
+        { path: "frontend/src/App.tsx", status: "M", insertions: 15, deletions: 2 },
+      ],
+    },
+    repos: [
+      {
+        projectId: "proj-be",
+        projectName: "songjian-api",
+        alias: "backend",
+        role: "backend",
+        order: 0,
+        workspaceId: "ws-be",
+        workspaceName: "ws-be",
+        cwd: "/tmp/wt/be",
+        isGitRepo: true,
+        worktreeIsolated: true,
+        branch: "factory/export-1",
+        baseSha: "a".repeat(40),
+        baseBranch: "main",
+        envTemplates: {},
+        diffStats: {
+          fileCount: 1,
+          insertions: 20,
+          deletions: 2,
+          files: [{ path: "src/api.ts", status: "M", insertions: 20, deletions: 2 }],
+        },
+        preview: {
+          status: "ready",
+          source: "remote-docker",
+          url: "http://be.preview.example.local",
+          note: "Backend ready",
+          updatedAt: "2026-12-17T08:00:00.000Z",
+        },
+        stagingDeployment: null,
+        prUrl: "https://github.com/org/songjian-api/pull/101",
+        prNumber: 101,
+        prPlatform: "github",
+        merged: false,
+        remoteBranchDeleted: false,
+        worktreeCleaned: false,
+        workspaceArchived: false,
+        previewReleased: false,
+      },
+      {
+        projectId: "proj-fe",
+        projectName: "songjian-web",
+        alias: "frontend",
+        role: "frontend",
+        order: 1,
+        workspaceId: "ws-fe",
+        workspaceName: "ws-fe",
+        cwd: "/tmp/wt/fe",
+        isGitRepo: true,
+        worktreeIsolated: true,
+        branch: "factory/export-1",
+        baseSha: "b".repeat(40),
+        baseBranch: "main",
+        envTemplates: { VITE_API_BASE_URL: "{{backend.previewUrl}}" },
+        diffStats: {
+          fileCount: 1,
+          insertions: 15,
+          deletions: 2,
+          files: [{ path: "src/App.tsx", status: "M", insertions: 15, deletions: 2 }],
+        },
+        preview: {
+          status: "ready",
+          source: "remote-docker",
+          url: "http://fe.preview.example.local",
+          note: "Frontend ready",
+          updatedAt: "2026-12-17T08:01:00.000Z",
+        },
+        stagingDeployment: null,
+        prUrl: "https://github.com/org/songjian-web/pull/202",
+        prNumber: 202,
+        prPlatform: "github",
+        merged: false,
+        remoteBranchDeleted: false,
+        worktreeCleaned: false,
+        workspaceArchived: false,
+        previewReleased: false,
+      },
+    ],
+  });
+
+  const benchHarness = createWorkbenchHarness({ runs: [multiRun] });
+  const { FactoryArtifactBench } = benchHarness.artifactBenchMod as {
+    FactoryArtifactBench: (props: Record<string, unknown>) => unknown;
+  };
+  const renderBench = () =>
+    benchHarness.renderer.render({
+      type: FactoryArtifactBench,
+      key: null,
+      props: {
+        theme: baseTheme,
+        run: multiRun,
+        readOnly: false,
+        onOpenAgent: () => {},
+      },
+    });
+
+  let benchTree = renderBench();
+  const benchText = collectText(benchTree).replace(/\s+/g, "");
+  assert.ok(benchText.includes("关联项目（2）"), "ArtifactBench must render 关联项目（2） section for multi-repo run");
+  assert.ok(benchText.includes("送检系统(2仓)"));
+
+  const feDiffPill = findAll(
+    benchTree,
+    (vnode) => vnode.type === "Pressable" && vnode.props.accessibilityLabel === "切换 Diff 仓库 songjian-web",
+  )[0];
+  assert.ok(feDiffPill, "Diff repo selector pill for songjian-web must be rendered");
+  await (feDiffPill.props.onPress as () => Promise<void> | void)();
+  benchTree = renderBench();
+  assert.deepEqual(benchHarness.calls.getDiff[0], { runId: "run-multi-bench", repoId: "proj-fe" });
+  benchHarness.cleanupRefs(benchTree);
+});

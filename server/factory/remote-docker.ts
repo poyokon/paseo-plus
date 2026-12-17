@@ -256,6 +256,22 @@ export async function probeWildcardDomain(options: {
   };
 }
 
+const SAFE_OVERRIDE_ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const SAFE_NETWORK_ALIAS_RE = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,62}$/;
+
+function sanitizeExtraEnv(extraEnv?: Readonly<Record<string, string>>): [string, string][] {
+  if (!extraEnv) return [];
+  const entries: [string, string][] = [];
+  for (const [rawKey, rawValue] of Object.entries(extraEnv)) {
+    const key = rawKey.trim();
+    if (!SAFE_OVERRIDE_ENV_KEY_RE.test(key)) continue;
+    if (typeof rawValue !== "string" || /[\0\r\n]/.test(rawValue)) continue;
+    entries.push([key, rawValue]);
+  }
+  entries.sort((a, b) => a[0].localeCompare(b[0]));
+  return entries;
+}
+
 export function buildRemoteComposeOverride(options: {
   slug: string;
   service: string;
@@ -265,8 +281,13 @@ export function buildRemoteComposeOverride(options: {
   devCommand?: string;
   previewDomain?: string;
   networkName?: string;
+  networkAlias?: string;
+  extraEnv?: Readonly<Record<string, string>>;
 }): string {
   const network = normalizeDockerNetworkName(options.networkName);
+  const rawAlias = options.networkAlias?.trim() ?? "";
+  const networkAlias = rawAlias && SAFE_NETWORK_ALIAS_RE.test(rawAlias) ? rawAlias : "";
+  const envEntries = sanitizeExtraEnv(options.extraEnv);
   const lines = [
     "services:",
     `  ${options.service}:`,
@@ -297,12 +318,24 @@ export function buildRemoteComposeOverride(options: {
       lines.push(`    command: ["/bin/sh", "-lc", ${JSON.stringify(options.devCommand)}]`);
     }
   }
+  if (envEntries.length > 0) {
+    lines.push("    environment:");
+    for (const [key, value] of envEntries) {
+      lines.push(`      ${key}: ${JSON.stringify(value)}`);
+    }
+  }
   if (network) {
     lines.push("    networks:");
     if (network !== "default") {
       lines.push("      default: {}");
     }
-    lines.push(`      ${network}: {}`);
+    if (networkAlias) {
+      lines.push(`      ${network}:`);
+      lines.push("        aliases:");
+      lines.push(`          - ${networkAlias}`);
+    } else {
+      lines.push(`      ${network}: {}`);
+    }
     lines.push("networks:");
     lines.push(`  ${network}:`);
     lines.push("    external: true");
@@ -576,7 +609,12 @@ export class RemoteDockerRuntime {
     settings: FactoryRemoteSettings,
     run: { id: string; cwd: string; projectName?: string; previewEnv: FactoryPreviewEnv | null },
     plan: ResolvedPreviewPlan,
-    bundle: { files: readonly string[]; archiveBytes: Buffer },
+    bundle: {
+      files: readonly string[];
+      archiveBytes: Buffer;
+      extraEnv?: Readonly<Record<string, string>>;
+      networkAlias?: string;
+    },
   ): Promise<FactoryPreviewEnv> {
     const started = Date.now();
     const target = parseRemoteDockerTarget(settings.remoteDockerHost);
@@ -614,6 +652,8 @@ export class RemoteDockerRuntime {
       devCommand: plan.config.preview?.devCommand,
       previewDomain: settings.remotePreviewDomain,
       networkName: settings.remoteNetworkName,
+      networkAlias: bundle.networkAlias,
+      extraEnv: bundle.extraEnv,
     });
 
     await this.execImpl("ssh", sshArgs(target, `cat > '${remoteDir}/compose.paseo.override.yml'`), {
@@ -621,7 +661,19 @@ export class RemoteDockerRuntime {
       input: Buffer.from(overrideYaml, "utf8"),
     });
 
-    const depHash = await computeDependencyHash(run.cwd, bundle.files);
+    const baseDepHash = await computeDependencyHash(run.cwd, bundle.files);
+    const envEntries = sanitizeExtraEnv(bundle.extraEnv);
+    const depHash =
+      envEntries.length > 0 || bundle.networkAlias
+        ? createHash("sha256")
+            .update(baseDepHash)
+            .update("\0")
+            .update(bundle.networkAlias ?? "")
+            .update("\0")
+            .update(JSON.stringify(envEntries))
+            .digest("hex")
+            .slice(0, 16)
+        : baseDepHash;
     const prevHash = this.depHashes.get(slug);
     const sameHost = !run.previewEnv?.remoteHost || run.previewEnv.remoteHost === target.sshUri;
     const hadReady = sameHost && (this.readyLeases.has(slug) || run.previewEnv?.status === "ready") && prevHash !== undefined;

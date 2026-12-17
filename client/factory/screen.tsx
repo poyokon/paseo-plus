@@ -22,6 +22,7 @@ import {
   formatCompactTime,
   primaryConversationAgentId,
   resolveWorkbenchSelection,
+  runProjectDisplayLabel,
   runTitle,
   sessionSelectionId,
   summarizeSidebarIndicators,
@@ -294,11 +295,19 @@ function KanbanTaskCard({
   const workspaceLayout = useWorkspaceLayout(run.workspaceId);
   const stats = buildArtifactStats(run);
   const progress = buildRunProgress(run);
-  const projectLabel = run.projectName.trim().split("/").at(-1) || run.projectName.trim() || "项目";
+  const projectLabel = runProjectDisplayLabel(run);
   const timeLabel = formatCompactTime(run.updatedAt);
   const metaLabel = [stats.teamPulse.roleLabel, projectLabel, timeLabel].filter(Boolean).join(" · ");
   const hasTreeChildren = showSessionTree && sessions.length > 0;
   const runHeaderSelected = selected && !selectedSessionAgentId;
+  const multiRepoPrs = (run.repos ?? []).filter((repo) => Boolean(repo.prNumber || repo.prUrl));
+  const allMultiRepoPrsMerged =
+    multiRepoPrs.length > 1 &&
+    multiRepoPrs.every((repo) => {
+      if (repo.merged) return true;
+      const delivered = run.delivery?.repos?.find((item) => item.projectId === repo.projectId);
+      return Boolean(delivered?.merged);
+    });
 
   return (
     <View
@@ -408,7 +417,18 @@ function KanbanTaskCard({
             {stats.previewUrl ? (
               <Text style={{ color: t.foreground, fontSize: 11, fontWeight: "600" }}>● 预览</Text>
             ) : null}
-            {run.prNumber || run.delivery?.prNumber ? (
+            {multiRepoPrs.length > 1 ? (
+              <Text
+                style={{
+                  color: allMultiRepoPrsMerged ? t.success : t.foreground,
+                  fontSize: 11,
+                  fontWeight: "600",
+                  fontVariant: ["tabular-nums"],
+                }}
+              >
+                {multiRepoPrs.length} PR
+              </Text>
+            ) : run.prNumber || run.delivery?.prNumber ? (
               <Text style={{ color: run.delivery?.merged ? t.success : t.foreground, fontSize: 11, fontWeight: "600", fontVariant: ["tabular-nums"] }}>
                 PR #{run.delivery?.prNumber ?? run.prNumber}
               </Text>

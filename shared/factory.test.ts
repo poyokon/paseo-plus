@@ -34,6 +34,8 @@ const {
   FACTORY_PHASES,
   FACTORY_PHASE_LABELS,
   FACTORY_PROVIDER_ID,
+  FACTORY_REPO_ROLES,
+  FACTORY_REPO_ROLE_LABELS,
   FACTORY_RISK_LEVELS,
   FACTORY_RISK_LEVEL_LABELS,
   FACTORY_RUN_LABEL,
@@ -61,15 +63,20 @@ const {
   FactoryPreviewModeSchema,
   FactoryPreviewSchema,
   FactoryProfileInfoSchema,
+  FactoryProjectGroupMemberSchema,
+  FactoryProjectGroupSchema,
   FactoryQuestionSchema,
   FactoryReleaseStatusSchema,
   FactoryRemoteSettingsSchema,
+  FactoryRepoRoleSchema,
+  FactoryRepoTargetSchema,
   FactoryReviewReportSchema,
   FactoryRiskLevelSchema,
   FactoryRunSchema,
   FactorySessionDetailSchema,
   FactorySettingsSchema,
   FactorySnapshotSchema,
+  FactoryStartRepoSpecSchema,
   FactoryTestReportSchema,
   FactoryTimelineDataSchema,
   factoryAcceptRunRpc,
@@ -90,13 +97,19 @@ const {
   factorySnapshotRpc,
   factoryStartRunRpc,
   factoryWatchSubscription,
+  findRunRepo,
   formatFactoryWorkspaceTitle,
+  getRunRepos,
+  interpolateRepoEnvTemplates,
   isFactoryActiveStatus,
   isFactoryTerminalPhase,
+  isMultiRepoRun,
   mergeConfirmation,
   migrateFactorySettings,
   normalizeFactoryWorkspaceLabel,
+  normalizeRepoAlias,
   resolveDockerEnvByRole,
+  resolveProjectGroup,
 } = await import("./factory");
 
 test("contribution IDs, constants, and Chinese labels match locked specification", () => {
@@ -159,10 +172,10 @@ test("contribution IDs, constants, and Chinese labels match locked specification
   assert.deepEqual(FACTORY_CONTROL_ACTIONS, ["pause", "resume", "retry"]);
 });
 
-test("factorySettings defines host-scoped version 5 settings with Preview/Staging Docker and Autopilot merge/cleanup defaults", () => {
+test("factorySettings defines host-scoped version 6 settings with Preview/Staging Docker, projectGroups, and Autopilot merge/cleanup defaults", () => {
   assert.equal(factorySettings.id, FACTORY_SETTINGS_ID);
   assert.equal(factorySettings.scope, "host");
-  assert.equal(factorySettings.version, 5);
+  assert.equal(factorySettings.version, 6);
 
   const defaults = FactorySettingsSchema.parse({});
   assert.deepEqual(defaults, DEFAULT_FACTORY_SETTINGS);
@@ -176,6 +189,7 @@ test("factorySettings defines host-scoped version 5 settings with Preview/Stagin
   assert.equal(defaults.workspaceLabel, DEFAULT_FACTORY_WORKSPACE_LABEL);
   assert.equal(defaults.workspaceLabel, "软件工厂");
   assert.deepEqual(defaults.dockerEnvironments, []);
+  assert.deepEqual(defaults.projectGroups, []);
 
   assert.equal(FACTORY_WORKSPACE_TITLE_PREFIX, "工厂｜");
   assert.equal(formatFactoryWorkspaceTitle("修复登录刷新"), "工厂｜修复登录刷新");
@@ -214,8 +228,34 @@ test("factorySettings defines host-scoped version 5 settings with Preview/Stagin
     previewDomain: "staging.example.com",
   });
 
+  const sampleGroup = FactoryProjectGroupSchema.parse({
+    id: "grp-songjian",
+    name: "送检系统",
+    description: "前后端联动研发组合",
+    previewEnvId: "zy-preview",
+    stagingEnvId: "zy-staging",
+    members: [
+      {
+        projectId: "proj-backend",
+        alias: "backend",
+        role: "backend",
+        order: 0,
+      },
+      {
+        projectId: "proj-frontend",
+        alias: "frontend",
+        role: "frontend",
+        order: 1,
+        envTemplates: {
+          VITE_API_BASE_URL: "{{backend.previewUrl}}",
+        },
+      },
+    ],
+  });
+
   const configured = FactorySettingsSchema.parse({
     dockerEnvironments: [previewEnv, stagingEnv],
+    projectGroups: [sampleGroup],
   });
 
   assert.equal(resolveDockerEnvByRole(configured, "preview")?.id, "zy-preview");
@@ -223,16 +263,27 @@ test("factorySettings defines host-scoped version 5 settings with Preview/Stagin
   assert.equal(resolveDockerEnvByRole(configured, "preview", "zy-staging"), null, "Preview lookup must never match a staging env");
   assert.equal(resolveDockerEnvByRole(configured, "staging", ""), null, "Explicit empty string disables role env");
 
-  const migratedClean = migrateFactorySettings({
+  const migratedFromV5 = migrateFactorySettings({
     slotProfileIds: { planner: "p-1", builder: "p-2", reviewer: "p-3" },
     autoOpenPanel: false,
     cleanupWorktreeOnFinish: false,
     dockerEnvironments: [previewEnv, stagingEnv],
-  }, 3);
-  assert.equal(migratedClean.autoOpenPanel, false);
-  assert.equal(migratedClean.cleanupWorktreeOnFinish, false);
-  assert.equal(migratedClean.workspaceLabel, "软件工厂");
-  assert.equal(migratedClean.dockerEnvironments.length, 2);
+    projectGroups: [sampleGroup, { id: "bad-group", name: "", members: [] }],
+  }, 5);
+  assert.equal(migratedFromV5.autoOpenPanel, false);
+  assert.equal(migratedFromV5.cleanupWorktreeOnFinish, false);
+  assert.equal(migratedFromV5.workspaceLabel, "软件工厂");
+  assert.equal(migratedFromV5.dockerEnvironments.length, 2);
+  assert.equal(migratedFromV5.projectGroups.length, 1);
+  assert.equal(migratedFromV5.projectGroups[0]?.id, "grp-songjian");
+  assert.equal(migratedFromV5.projectGroups[0]?.members.length, 2);
+
+  const migratedV5WithoutGroups = migrateFactorySettings({
+    dockerEnvironments: [previewEnv],
+  }, 5);
+  assert.equal(migratedV5WithoutGroups.workspaceLabel, "软件工厂");
+  assert.equal(migratedV5WithoutGroups.dockerEnvironments.length, 1);
+  assert.deepEqual(migratedV5WithoutGroups.projectGroups, []);
 
   assert.equal(migrateFactorySettings({ workspaceLabel: "" }, 5).workspaceLabel, "");
   assert.equal(migrateFactorySettings({ workspaceLabel: "  Auto   Factory " }, 4).workspaceLabel, "Auto Factory");
@@ -801,4 +852,238 @@ test("preview, remote runtime, and local-check contracts parse cleanly", () => {
   assert.equal(releaseStatus.kind, "demo-url");
 
   assert.match(mergeConfirmation(), /未核实合并目标/);
+});
+
+test("multi-repo schemas, project groups, alias normalization, run repo helpers, env template interpolation, and RPC inputs", () => {
+  assert.deepEqual(FACTORY_REPO_ROLES, ["backend", "frontend", "shared", "service"]);
+  for (const role of FACTORY_REPO_ROLES) {
+    assert.equal(FactoryRepoRoleSchema.parse(role), role);
+    assert.ok(FACTORY_REPO_ROLE_LABELS[role].length > 0);
+  }
+
+  const member = FactoryProjectGroupMemberSchema.parse({
+    projectId: "proj-be",
+    alias: "backend",
+    role: "backend",
+  });
+  assert.equal(member.order, 0);
+  assert.deepEqual(member.envTemplates, {});
+
+  const group = FactoryProjectGroupSchema.parse({
+    id: "grp-1",
+    name: "前后端联调组合",
+    members: [
+      { projectId: "proj-be", alias: "backend", role: "backend", order: 0 },
+      {
+        projectId: "proj-fe",
+        alias: "frontend",
+        role: "frontend",
+        order: 1,
+        envTemplates: { VITE_API_BASE_URL: "{{backend.previewUrl}}" },
+      },
+    ],
+    previewEnvId: "env-prev",
+    stagingEnvId: "env-stage",
+  });
+  assert.equal(group.description, "");
+  assert.equal(group.notes, "");
+  assert.equal(group.members.length, 2);
+  assert.throws(() => FactoryProjectGroupSchema.parse({ id: "empty", name: "Empty", members: [] }));
+  assert.throws(() =>
+    FactoryProjectGroupSchema.parse({
+      id: "too-many",
+      name: "Too Many",
+      members: Array.from({ length: 9 }, (_, i) => ({
+        projectId: `p-${i}`,
+        alias: `r-${i}`,
+      })),
+    }),
+  );
+
+  assert.equal(resolveProjectGroup({ projectGroups: [group] }, "grp-1")?.name, "前后端联调组合");
+  assert.equal(resolveProjectGroup({ projectGroups: [group] }, "  grp-1  ")?.id, "grp-1");
+  assert.equal(resolveProjectGroup({ projectGroups: [group] }, "missing"), null);
+  assert.equal(resolveProjectGroup({ projectGroups: [group] }, null), null);
+  assert.equal(resolveProjectGroup({ projectGroups: [group] }, "   "), null);
+
+  assert.equal(normalizeRepoAlias("My Backend API!"), "my-backend-api");
+  assert.equal(normalizeRepoAlias("Backend", ["backend"]), "backend-2");
+  assert.equal(normalizeRepoAlias("Backend", ["backend", "backend-2"]), "backend-3");
+  assert.equal(normalizeRepoAlias("   "), "repo");
+  assert.equal(normalizeRepoAlias("中文项目"), "repo");
+  assert.equal(normalizeRepoAlias("中文项目", ["repo"]), "repo-2");
+
+  const repoTarget = FactoryRepoTargetSchema.parse({
+    projectId: "proj-be",
+    projectName: "songjian-api",
+    alias: "backend",
+    role: "backend",
+    order: 0,
+    workspaceId: "ws-be",
+    workspaceName: "songjian-api-wt",
+    cwd: "/tmp/wt/be",
+  });
+  assert.equal(repoTarget.isGitRepo, true);
+  assert.equal(repoTarget.worktreeIsolated, false);
+  assert.equal(repoTarget.branch, null);
+  assert.equal(repoTarget.merged, false);
+  assert.deepEqual(repoTarget.envTemplates, {});
+
+  const singleRepoRun = FactoryRunSchema.parse({
+    id: "run-single",
+    projectId: "proj-1",
+    projectName: "SingleRepo",
+    workspaceId: "ws-1",
+    workspaceName: "ws-1",
+    cwd: "/tmp/single",
+    branch: "factory/single",
+    baseSha: "a".repeat(40),
+    title: "Single",
+    requirement: "Single repo run",
+    phase: "build",
+    status: "running",
+    createdAt: "2026-12-17T08:00:00.000Z",
+    updatedAt: "2026-12-17T08:00:00.000Z",
+  });
+  assert.equal(isMultiRepoRun(singleRepoRun), false);
+  const synthesized = getRunRepos(singleRepoRun);
+  assert.equal(synthesized.length, 1);
+  assert.equal(synthesized[0]?.projectId, "proj-1");
+  assert.equal(synthesized[0]?.alias, "singlerepo");
+  assert.equal(synthesized[0]?.branch, "factory/single");
+  assert.equal(findRunRepo(singleRepoRun)?.projectId, "proj-1");
+
+  const multiRepoRun = FactoryRunSchema.parse({
+    ...singleRepoRun,
+    id: "run-multi",
+    projectId: "proj-be",
+    projectName: "songjian-api",
+    projectGroupId: "grp-1",
+    projectGroupName: "前后端联调组合",
+    repos: [
+      {
+        projectId: "proj-fe",
+        projectName: "songjian-web",
+        alias: "frontend",
+        role: "frontend",
+        order: 2,
+        workspaceId: "ws-fe",
+        workspaceName: "ws-fe",
+        cwd: "/tmp/wt/fe",
+      },
+      {
+        projectId: "proj-be",
+        projectName: "songjian-api",
+        alias: "backend",
+        role: "backend",
+        order: 0,
+        workspaceId: "ws-be",
+        workspaceName: "ws-be",
+        cwd: "/tmp/wt/be",
+      },
+    ],
+  });
+  assert.equal(isMultiRepoRun(multiRepoRun), true);
+  const ordered = getRunRepos(multiRepoRun);
+  assert.deepEqual(
+    ordered.map((r) => r.alias),
+    ["backend", "frontend"],
+    "getRunRepos must sort repos by ascending order",
+  );
+  assert.equal(findRunRepo(multiRepoRun)?.projectId, "proj-be");
+  assert.equal(findRunRepo(multiRepoRun, "proj-fe")?.alias, "frontend");
+  assert.equal(findRunRepo(multiRepoRun, "FRONTEND")?.projectId, "proj-fe");
+  assert.equal(findRunRepo(multiRepoRun, "songjian-web")?.projectId, "proj-fe");
+  assert.equal(findRunRepo(multiRepoRun, "ws-fe")?.projectId, "proj-fe");
+  assert.equal(findRunRepo(multiRepoRun, "unknown-repo"), null);
+
+  const interpolated = interpolateRepoEnvTemplates(
+    {
+      VITE_API_BASE_URL: "{{backend.previewUrl}}/api",
+      VITE_API_ALT_URL: "{{backend.url}}",
+      VITE_API_HOST: "{{backend.host}}",
+      INTERNAL_API_HOST: "http://{{backend.serviceHost}}:8000",
+      STATIC_FLAG: "enabled",
+      UNRESOLVED_PEER: "{{missing.previewUrl}}",
+      PARTIAL_UNRESOLVED: "{{backend.previewUrl}}?peer={{missing.host}}",
+      PATH: "/evil/bin",
+      LD_PRELOAD: "/evil.so",
+      DYLD_INSERT_LIBRARIES: "/evil.dylib",
+      NODE_OPTIONS: "--require=/evil.js",
+      GIT_DIR: "/evil/.git",
+      SSH_AUTH_SOCK: "/evil.sock",
+      "123_INVALID": "bad",
+    },
+    [
+      {
+        alias: "backend",
+        projectId: "proj-be",
+        projectName: "songjian-api",
+        previewUrl: "http://be-123.preview.example.local:8080",
+        serviceHost: "paseo-run-1-backend",
+      },
+    ],
+  );
+  assert.deepEqual(interpolated, {
+    PASEO_PEER_BACKEND_URL: "http://be-123.preview.example.local:8080",
+    PASEO_PEER_BACKEND_HOST: "paseo-run-1-backend",
+    VITE_API_BASE_URL: "http://be-123.preview.example.local:8080/api",
+    VITE_API_ALT_URL: "http://be-123.preview.example.local:8080",
+    VITE_API_HOST: "be-123.preview.example.local:8080",
+    INTERNAL_API_HOST: "http://paseo-run-1-backend:8000",
+    STATIC_FLAG: "enabled",
+  });
+  assert.equal("UNRESOLVED_PEER" in interpolated, false);
+  assert.equal("PARTIAL_UNRESOLVED" in interpolated, false);
+  assert.equal("PATH" in interpolated, false);
+  assert.equal("LD_PRELOAD" in interpolated, false);
+  assert.equal("NODE_OPTIONS" in interpolated, false);
+
+  const startByGroup = factoryStartRunRpc.input.parse({
+    projectGroupId: "grp-1",
+    requirement: "联动新增送检导出功能",
+  });
+  assert.equal(startByGroup.projectGroupId, "grp-1");
+
+  const startByProjectIds = factoryStartRunRpc.input.parse({
+    projectIds: ["proj-be", "proj-fe"],
+    requirement: "临时多仓联调",
+  });
+  assert.deepEqual(startByProjectIds.projectIds, ["proj-be", "proj-fe"]);
+
+  const repoSpec = FactoryStartRepoSpecSchema.parse({
+    projectId: "proj-be",
+    alias: "backend",
+    role: "backend",
+    order: 0,
+    baseBranch: "main",
+    envTemplates: { PORT: "8000" },
+  });
+  const startByRepoTargets = factoryStartRunRpc.input.parse({
+    repoTargets: [repoSpec],
+    requirement: "按自定义 repoTargets 启动",
+  });
+  assert.equal(startByRepoTargets.repoTargets?.length, 1);
+
+  const multiCheckInput = factoryRunChecksRpc.input.parse({
+    runId: "run-multi",
+    repoId: "frontend",
+    command: "npm run build",
+    withPreview: true,
+  });
+  assert.equal(multiCheckInput.repoId, "frontend");
+
+  const multiDiffInput = factoryGetDiffRpc.input.parse({
+    runId: "run-multi",
+    repoId: "proj-be",
+  });
+  assert.equal(multiDiffInput.repoId, "proj-be");
+
+  const multiStagingInput = factoryDeployStagingRpc.input.parse({
+    runId: "run-multi",
+    repoId: "frontend",
+    stagingEnvId: "zy-staging",
+  });
+  assert.equal(multiStagingInput.repoId, "frontend");
+  assert.equal(multiStagingInput.stagingEnvId, "zy-staging");
 });

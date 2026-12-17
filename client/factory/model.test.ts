@@ -59,6 +59,7 @@ const {
   primaryConversationAgentId,
   resolveSelectedRunId,
   resolveWorkbenchSelection,
+  runProjectDisplayLabel,
   runStatusBadge,
   runTitle,
   safeUrl,
@@ -1553,4 +1554,117 @@ test("archived runs are separated from completed columns, sidebar indicators, an
   assert.equal(sidebar.completed, 1);
   assert.equal(pickWorkspaceRun([archivedOld, archivedNew], "ws-3"), null);
   assert.equal(pickWorkspaceRun([doneRun, archivedOld], "ws-2")?.id, "run-done");
+});
+
+test("multi-repo model helpers format project labels, search across repos/groups, and key checkRuns per repo", () => {
+  const single = makeRun("single-1", { projectName: "org/songjian-api" });
+  assert.equal(runProjectDisplayLabel(single), "songjian-api");
+
+  const makeRepoTarget = (
+    projectId: string,
+    projectName: string,
+    alias: string,
+    order: number,
+    branch = "factory/shared-1",
+  ) => ({
+    projectId,
+    projectName,
+    alias,
+    role: "service" as const,
+    order,
+    workspaceId: `ws-${alias}`,
+    workspaceName: `ws-${alias}`,
+    cwd: `/tmp/${alias}`,
+    isGitRepo: true,
+    worktreeIsolated: true,
+    branch,
+    baseSha: "a".repeat(40),
+    baseBranch: "main",
+    envTemplates: {},
+    diffStats: null,
+    preview: null,
+    stagingDeployment: null,
+    prUrl: null,
+    prNumber: null,
+    prPlatform: null,
+    merged: false,
+    remoteBranchDeleted: false,
+    worktreeCleaned: false,
+    workspaceArchived: false,
+    previewReleased: false,
+  });
+
+  const groupedRun = makeRun("multi-group", {
+    projectId: "proj-be",
+    projectName: "org/songjian-api",
+    projectGroupId: "grp-1",
+    projectGroupName: "送检系统",
+    repos: [
+      makeRepoTarget("proj-fe", "org/songjian-web", "frontend", 1, "factory/export-fe"),
+      makeRepoTarget("proj-be", "org/songjian-api", "backend", 0, "factory/export-be"),
+    ],
+  });
+  assert.equal(runProjectDisplayLabel(groupedRun), "送检系统 (2 仓)");
+
+  const adhocTwo = makeRun("multi-adhoc-2", {
+    projectGroupName: null,
+    repos: [
+      makeRepoTarget("proj-fe", "org/songjian-web", "frontend", 2),
+      makeRepoTarget("proj-be", "org/songjian-api", "backend", 0),
+    ],
+  });
+  assert.equal(runProjectDisplayLabel(adhocTwo), "songjian-api + songjian-web");
+
+  const adhocThree = makeRun("multi-adhoc-3", {
+    projectGroupName: null,
+    repos: [
+      makeRepoTarget("proj-docs", "org/songjian-docs", "docs", 2),
+      makeRepoTarget("proj-be", "org/songjian-api", "backend", 0),
+      makeRepoTarget("proj-fe", "org/songjian-web", "frontend", 1),
+    ],
+  });
+  assert.equal(runProjectDisplayLabel(adhocThree), "songjian-api + songjian-web +1");
+
+  // Search matches projectGroupName, companion repo projectName, alias, and branch
+  assert.deepEqual(buildTriageQueue([single, groupedRun], "送检系统").active.map((r) => r.id), ["multi-group"]);
+  assert.deepEqual(buildTriageQueue([single, groupedRun], "songjian-web").active.map((r) => r.id), ["multi-group"]);
+  assert.deepEqual(buildTriageQueue([single, groupedRun], "frontend").active.map((r) => r.id), ["multi-group"]);
+  assert.deepEqual(buildTriageQueue([single, groupedRun], "export-fe").active.map((r) => r.id), ["multi-group"]);
+
+  // latestCheckRunsByCommand keys by repoId + command so identical commands in different repos do not clobber each other
+  const multiChecked = makeRun("multi-checks", {
+    phase: "review",
+    status: "ready",
+    repos: groupedRun.repos,
+    review: {
+      verdict: "approved",
+      summary: "Reviewed",
+      blockers: [],
+      advisories: [],
+      unverified: [],
+      commitSha: "b".repeat(40),
+      at: T3,
+    },
+    checkRuns: [
+      makeCheck("be-fail", { command: "npm test", repoId: "proj-be", repoName: "songjian-api", exitCode: 1, failed: 1, at: T2 }),
+      makeCheck("fe-pass", { command: "npm test", repoId: "proj-fe", repoName: "songjian-web", exitCode: 0, passed: 10, at: T3 }),
+    ],
+  });
+  const blockedSummary = buildAcceptanceSummary(multiChecked);
+  assert.equal(blockedSummary.readinessTone, "blocked", "passing frontend npm test must not mask failing backend npm test");
+  assert.equal(blockedSummary.verifiedChecks.length, 1);
+  assert.equal(blockedSummary.failedChecks.length, 1);
+  assert.equal(blockedSummary.failedChecks[0]?.repoId, "proj-be");
+  assert.equal(blockedSummary.verifiedChecks[0]?.repoId, "proj-fe");
+
+  const bothPassed = buildAcceptanceSummary({
+    ...multiChecked,
+    checkRuns: [
+      ...multiChecked.checkRuns,
+      makeCheck("be-pass", { command: "npm test", repoId: "proj-be", repoName: "songjian-api", exitCode: 0, passed: 15, at: T4 }),
+    ],
+  });
+  assert.equal(bothPassed.readinessTone, "ready");
+  assert.equal(bothPassed.failedChecks.length, 0);
+  assert.equal(bothPassed.verifiedChecks.length, 2, "both backend and frontend npm test results must be retained");
 });

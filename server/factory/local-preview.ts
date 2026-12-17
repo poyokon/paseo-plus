@@ -27,6 +27,7 @@ type ManagedLocalProcess = {
   runId: string;
   cwd: string;
   command: string;
+  envSignature: string;
   port: number;
   previewUrl: string;
   child: ChildProcess;
@@ -247,14 +248,32 @@ export class LocalPreviewRuntime {
     runId: string,
     cwd: string,
     plan: ResolvedPreviewPlan,
+    extraEnv?: Readonly<Record<string, string>>,
   ): Promise<FactoryPreviewEnv> {
     const started = Date.now();
     const devCommand = plan.config.preview?.devCommand?.trim();
     if (!devCommand) {
       throw new Error("当前项目未检测到可用的本地预览启动命令，可在 .paseo-factory.json 配置 preview.devCommand");
     }
+    const cleanExtraEnv: Record<string, string> = {};
+    if (extraEnv) {
+      for (const [k, v] of Object.entries(extraEnv)) {
+        if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(k) && typeof v === "string") {
+          cleanExtraEnv[k] = v;
+        }
+      }
+    }
+    const envSignature = JSON.stringify(
+      Object.entries(cleanExtraEnv).sort((a, b) => a[0].localeCompare(b[0])),
+    );
     const existing = this.processes.get(runId);
-    if (existing && !existing.exited && existing.cwd === cwd && existing.command === devCommand) {
+    if (
+      existing &&
+      !existing.exited &&
+      existing.cwd === cwd &&
+      existing.command === devCommand &&
+      existing.envSignature === envSignature
+    ) {
       const healthPath = plan.config.preview?.healthPath || "/";
       const checkUrl = `${existing.previewUrl}${healthPath.startsWith("/") ? healthPath : "/" + healthPath}`;
       const healthy = await this.waitUntilReady(checkUrl, 5, existing);
@@ -284,6 +303,7 @@ export class LocalPreviewRuntime {
       stdio: ["ignore", "pipe", "pipe"],
       env: {
         ...process.env,
+        ...cleanExtraEnv,
         PORT: String(port),
         HOST: "127.0.0.1",
         BROWSER: "none",
@@ -293,6 +313,7 @@ export class LocalPreviewRuntime {
       runId,
       cwd,
       command: devCommand,
+      envSignature,
       port,
       previewUrl,
       child,

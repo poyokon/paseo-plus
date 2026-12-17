@@ -5,12 +5,17 @@ import { useMemo, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import {
   FACTORY_DOCKER_MODE_LABELS,
+  FACTORY_REPO_ROLE_LABELS,
   resolveDockerEnvByRole,
+  resolveProjectGroup,
+  type FactoryProjectGroup,
   type FactoryRun,
 } from "../../shared/factory";
 import { Button, Notice, SearchField, row } from "../ui/primitives";
 import { createUiTokens, fieldStyle, font, radius, space, stroke } from "../ui/tokens";
 import { useFactoryFeed } from "./store";
+
+export const MAX_MULTI_PROJECT_SELECTION = 8;
 
 export function projectMatchesPickerQuery(
   project: Pick<PluginProjectSnapshot, "displayName" | "rootPath">,
@@ -41,30 +46,233 @@ export function resolvePickerProjectSelection(
   return { resolvedProjectId: null, invalidated: false };
 }
 
-function ProjectPickerRow({
+export function toggleProjectSelection(
+  selectedIds: readonly string[],
+  projectId: string,
+  max: number = MAX_MULTI_PROJECT_SELECTION,
+): string[] {
+  const id = projectId.trim();
+  if (!id) return [...selectedIds];
+  if (selectedIds.includes(id)) {
+    return selectedIds.filter((item) => item !== id);
+  }
+  const limit = Math.max(0, Math.floor(max));
+  if (selectedIds.length >= limit) {
+    return [...selectedIds];
+  }
+  return [...selectedIds, id];
+}
+
+export function moveProjectSelection(
+  selectedIds: readonly string[],
+  projectId: string,
+  direction: -1 | 1,
+): string[] {
+  const index = selectedIds.indexOf(projectId);
+  if (index === -1) return [...selectedIds];
+  const targetIndex = index + direction;
+  if (targetIndex < 0 || targetIndex >= selectedIds.length) return [...selectedIds];
+  const next = [...selectedIds];
+  const [moved] = next.splice(index, 1);
+  next.splice(targetIndex, 0, moved!);
+  return next;
+}
+
+export function resolveMultiProjectSelection(
+  selectedProjectIds: readonly string[],
+  availableProjectIds: readonly string[],
+  max: number = MAX_MULTI_PROJECT_SELECTION,
+): {
+  resolvedProjectIds: string[];
+  invalidated: boolean;
+  missingProjectIds: string[];
+} {
+  const limit = Math.max(0, Math.floor(max));
+  const uniqueSelected: string[] = [];
+  const seen = new Set<string>();
+  for (const id of selectedProjectIds) {
+    if (id && !seen.has(id)) {
+      seen.add(id);
+      uniqueSelected.push(id);
+    }
+  }
+  if (uniqueSelected.length > 0) {
+    const availableSet = new Set(availableProjectIds);
+    const resolvedProjectIds: string[] = [];
+    const missingProjectIds: string[] = [];
+    for (const id of uniqueSelected) {
+      if (availableSet.has(id)) {
+        if (resolvedProjectIds.length < limit) {
+          resolvedProjectIds.push(id);
+        }
+      } else {
+        missingProjectIds.push(id);
+      }
+    }
+    return {
+      resolvedProjectIds,
+      invalidated: missingProjectIds.length > 0,
+      missingProjectIds,
+    };
+  }
+  if (availableProjectIds.length === 1 && limit >= 1) {
+    return {
+      resolvedProjectIds: [availableProjectIds[0]!],
+      invalidated: false,
+      missingProjectIds: [],
+    };
+  }
+  return {
+    resolvedProjectIds: [],
+    invalidated: false,
+    missingProjectIds: [],
+  };
+}
+
+function SelectedProjectChip({
   theme,
   projectRef,
-  selected,
+  index,
+  total,
+  roleLabel,
   disabled,
-  onSelect,
+  onMoveEarlier,
+  onMoveLater,
+  onRemove,
 }: {
   theme: PluginTheme;
   projectRef: ProjectRef;
-  selected: boolean;
+  index: number;
+  total: number;
+  roleLabel?: string | null;
   disabled: boolean;
-  onSelect(projectId: string): void;
+  onMoveEarlier(): void;
+  onMoveLater(): void;
+  onRemove(): void;
+}) {
+  const project = useProject(projectRef);
+  const t = createUiTokens(theme);
+  const isPrimary = index === 0;
+  const displayName = project?.displayName ?? projectRef.id;
+
+  return (
+    <View
+      style={{
+        flexDirection: "row",
+        alignItems: "center",
+        gap: space.xs,
+        paddingHorizontal: space.sm,
+        paddingVertical: 4,
+        borderRadius: radius.small,
+        borderWidth: stroke.thin,
+        borderColor: isPrimary ? t.foreground : t.border,
+        backgroundColor: t.surface0,
+        maxWidth: "100%",
+      }}
+    >
+      <Text
+        style={{
+          color: isPrimary ? t.foreground : t.muted,
+          fontSize: font.small,
+          fontWeight: "600",
+        }}
+      >
+        {isPrimary ? "#1 主" : `#${index + 1}`}
+      </Text>
+      <Text
+        numberOfLines={1}
+        style={{
+          color: t.foreground,
+          fontSize: font.small,
+          fontWeight: isPrimary ? "600" : "500",
+          flexShrink: 1,
+        }}
+      >
+        {displayName}
+      </Text>
+      {roleLabel ? (
+        <Text style={{ color: t.muted, fontSize: font.small }}>
+          · {roleLabel}
+        </Text>
+      ) : null}
+      <View style={{ flexDirection: "row", alignItems: "center", gap: 2 }}>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={`前移 #${index + 1}`}
+          accessibilityState={{ disabled: disabled || index === 0 }}
+          disabled={disabled || index === 0}
+          onPress={onMoveEarlier}
+          hitSlop={4}
+          style={({ pressed }) => ({
+            padding: 2,
+            opacity: disabled || index === 0 ? 0.3 : pressed ? 0.65 : 1,
+          })}
+        >
+          <Icon name="ChevronLeft" size={13} color={t.muted} />
+        </Pressable>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={`后移 #${index + 1}`}
+          accessibilityState={{ disabled: disabled || index >= total - 1 }}
+          disabled={disabled || index >= total - 1}
+          onPress={onMoveLater}
+          hitSlop={4}
+          style={({ pressed }) => ({
+            padding: 2,
+            opacity: disabled || index >= total - 1 ? 0.3 : pressed ? 0.65 : 1,
+          })}
+        >
+          <Icon name="ChevronRight" size={13} color={t.muted} />
+        </Pressable>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={`移除 #${index + 1}`}
+          accessibilityState={{ disabled }}
+          disabled={disabled}
+          onPress={onRemove}
+          hitSlop={4}
+          style={({ pressed }) => ({
+            padding: 2,
+            opacity: disabled ? 0.3 : pressed ? 0.65 : 1,
+          })}
+        >
+          <Icon name="X" size={13} color={t.muted} />
+        </Pressable>
+      </View>
+    </View>
+  );
+}
+
+function ProjectPickerRow({
+  theme,
+  projectRef,
+  selectedIndex,
+  roleLabel,
+  disabled,
+  atLimit,
+  onToggle,
+}: {
+  theme: PluginTheme;
+  projectRef: ProjectRef;
+  selectedIndex: number;
+  roleLabel?: string | null;
+  disabled: boolean;
+  atLimit: boolean;
+  onToggle(projectId: string): void;
 }) {
   const project = useProject(projectRef);
   const t = createUiTokens(theme);
   if (!project) return null;
   const isGit = project.kind === "git";
+  const selected = selectedIndex >= 0;
+  const rowDisabled = disabled || (!selected && atLimit);
 
   return (
     <Pressable
       accessibilityRole="button"
-      accessibilityState={{ selected, disabled }}
-      disabled={disabled}
-      onPress={() => onSelect(projectRef.id)}
+      accessibilityState={{ selected, disabled: rowDisabled }}
+      disabled={rowDisabled}
+      onPress={() => onToggle(projectRef.id)}
       style={({ pressed }) => ({
         flexDirection: "row",
         alignItems: "center",
@@ -77,7 +285,7 @@ function ProjectPickerRow({
         borderWidth: stroke.thin,
         borderColor: selected ? t.foreground : t.border,
         backgroundColor: selected ? t.surface2 : pressed ? t.surface2 : t.surface0,
-        opacity: disabled ? 0.5 : 1,
+        opacity: rowDisabled ? 0.5 : 1,
       })}
     >
       <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm, flex: 1, minWidth: 0 }}>
@@ -99,9 +307,36 @@ function ProjectPickerRow({
         </View>
       </View>
       <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs }}>
+        {roleLabel ? (
+          <Text style={{ color: t.muted, fontSize: font.small }}>
+            {roleLabel}
+          </Text>
+        ) : null}
         <Text style={{ color: t.muted, fontSize: font.small }}>
           {isGit ? "Git" : "本地目录"}
         </Text>
+        {selected ? (
+          <View
+            style={{
+              paddingHorizontal: 6,
+              paddingVertical: 2,
+              borderRadius: radius.small,
+              backgroundColor: selectedIndex === 0 ? t.foreground : t.surface0,
+              borderWidth: stroke.thin,
+              borderColor: selectedIndex === 0 ? t.foreground : t.border,
+            }}
+          >
+            <Text
+              style={{
+                color: selectedIndex === 0 ? t.surface0 : t.foreground,
+                fontSize: font.small,
+                fontWeight: "600",
+              }}
+            >
+              {selectedIndex === 0 ? "#1 主" : `#${selectedIndex + 1}`}
+            </Text>
+          </View>
+        ) : null}
         {selected ? <Icon name="Check" size={15} color={t.foreground} /> : null}
       </View>
     </Pressable>
@@ -111,6 +346,10 @@ function ProjectPickerRow({
 function SelectedProjectSubmitBar({
   theme,
   projectRef,
+  selectedIds,
+  anyGit,
+  activeGroup,
+  blockedReason,
   canSubmitForm,
   submitting,
   readOnly,
@@ -119,22 +358,32 @@ function SelectedProjectSubmitBar({
 }: {
   theme: PluginTheme;
   projectRef: ProjectRef;
+  selectedIds: readonly string[];
+  anyGit: boolean;
+  activeGroup: FactoryProjectGroup | null;
+  blockedReason?: string | null;
   canSubmitForm: boolean;
   submitting: boolean;
   readOnly: boolean;
-  onSubmit(projectId: string, isGit: boolean): void;
+  onSubmit(projectIds: readonly string[], isGit: boolean): void;
   onCancel(): void;
 }) {
   const project = useProject(projectRef);
   const t = createUiTokens(theme);
   const isUnavailable = !project;
-  const isGit = project?.kind === "git";
-  const blocked = readOnly || submitting || isUnavailable || !canSubmitForm;
+  const isGit = selectedIds.length > 1 ? anyGit : project?.kind === "git" || anyGit;
+  const blocked = readOnly || submitting || isUnavailable || Boolean(blockedReason) || !canSubmitForm;
 
   return (
     <View style={{ gap: space.sm }}>
       {isUnavailable ? (
         <Notice theme={theme} tone="warning" message="所选项目当前不可用，请重新选择。" />
+      ) : selectedIds.length > 1 ? (
+        <Text style={{ color: t.muted, fontSize: font.small }}>
+          {activeGroup
+            ? `目标组合：${activeGroup.name} · 共 ${selectedIds.length} 个项目（主：${project.displayName} · ${isGit ? "多仓协同改动与联调" : "本地目录 · 运维/调研模式，不建分支"}）`
+            : `目标项目：共 ${selectedIds.length} 个（主：${project.displayName} · ${isGit ? "多仓协同改动与联调" : "本地目录 · 运维/调研模式，不建分支"}）`}
+        </Text>
       ) : (
         <Text style={{ color: t.muted, fontSize: font.small }}>
           目标项目：{project.displayName}（{isGit ? "支持代码改动与运维调研" : "本地目录 · 运维/调研模式，不建分支"}）
@@ -148,7 +397,7 @@ function SelectedProjectSubmitBar({
           label={submitting ? "正在启动…" : "开始调查"}
           busy={submitting}
           disabled={blocked}
-          onPress={() => onSubmit(projectRef.id, Boolean(isGit))}
+          onPress={() => onSubmit(selectedIds, Boolean(isGit))}
         />
       </View>
     </View>
@@ -174,7 +423,10 @@ function StartModalForm({
   const feed = useFactoryFeed();
   const toast = useToast();
   const [search, setSearch] = useState("");
-  const [selectedProjectId, setSelectedProjectId] = useState<string | null>(initialProjectId ?? null);
+  const [selectedProjectIds, setSelectedProjectIds] = useState<string[]>(() =>
+    initialProjectId ? [initialProjectId] : [],
+  );
+  const [selectedGroupId, setSelectedGroupId] = useState<string | null>(null);
   const [selectedPreviewEnvId, setSelectedPreviewEnvId] = useState<string | null>(null);
   const [selectedStagingEnvId, setSelectedStagingEnvId] = useState<string | null>(null);
   const [autopilot, setAutopilot] = useState(true);
@@ -200,14 +452,55 @@ function StartModalForm({
     }),
     [hostId, search],
   );
+  const gitProjectsQuery = useMemo(
+    () => ({
+      hosts: [hostId],
+      where: (project: PluginProjectSnapshot) => project.kind === "git",
+    }),
+    [hostId],
+  );
 
   const allProjectRefs = useProjects(allProjectsQuery);
   const filteredProjectRefs = useProjects(filteredProjectsQuery);
+  const gitProjectRefs = useProjects(gitProjectsQuery);
   const availableIds = useMemo(() => allProjectRefs.map((ref) => ref.id), [allProjectRefs]);
-  const { resolvedProjectId, invalidated } = resolvePickerProjectSelection(selectedProjectId, availableIds);
-  const selectedRef = resolvedProjectId
-    ? allProjectRefs.find((ref) => ref.id === resolvedProjectId) ?? null
-    : null;
+  const gitProjectIdSet = useMemo(() => new Set(gitProjectRefs.map((ref) => ref.id)), [gitProjectRefs]);
+  const refById = useMemo(
+    () => new Map(allProjectRefs.map((ref) => [ref.id, ref])),
+    [allProjectRefs],
+  );
+
+  const projectGroups = feed.settings.projectGroups ?? [];
+  const activeGroup = selectedGroupId ? resolveProjectGroup(feed.settings, selectedGroupId) : null;
+  const { resolvedProjectIds, invalidated, missingProjectIds } = resolveMultiProjectSelection(
+    selectedProjectIds,
+    availableIds,
+    MAX_MULTI_PROJECT_SELECTION,
+  );
+  const resolvedRefs = useMemo(
+    () =>
+      resolvedProjectIds
+        .map((id) => refById.get(id))
+        .filter((ref): ref is ProjectRef => Boolean(ref)),
+    [resolvedProjectIds, refById],
+  );
+  const selectedIndexById = useMemo(
+    () => new Map(resolvedProjectIds.map((id, index) => [id, index])),
+    [resolvedProjectIds],
+  );
+  const roleLabelByProjectId = useMemo(() => {
+    const map = new Map<string, string>();
+    if (!activeGroup) return map;
+    for (const member of activeGroup.members) {
+      map.set(member.projectId, FACTORY_REPO_ROLE_LABELS[member.role] ?? member.role);
+    }
+    return map;
+  }, [activeGroup]);
+
+  const primaryRef = resolvedRefs[0] ?? null;
+  const anySelectedIsGit = resolvedProjectIds.some((id) => gitProjectIdSet.has(id));
+  const atSelectionLimit = resolvedProjectIds.length >= MAX_MULTI_PROJECT_SELECTION;
+  const activeGroupMissingMembers = Boolean(activeGroup && missingProjectIds.length > 0);
 
   const submitting = feed.starting;
   const disabled = readOnly || submitting;
@@ -217,18 +510,53 @@ function StartModalForm({
   const effectivePreviewEnvId =
     selectedPreviewEnvId !== null
       ? selectedPreviewEnvId
-      : resolveDockerEnvByRole(feed.settings, "preview")?.id ?? "";
+      : resolveDockerEnvByRole(feed.settings, "preview", activeGroup?.previewEnvId)?.id ?? "";
   const effectiveStagingEnvId =
     selectedStagingEnvId !== null
       ? selectedStagingEnvId
-      : resolveDockerEnvByRole(feed.settings, "staging")?.id ?? "";
+      : resolveDockerEnvByRole(feed.settings, "staging", activeGroup?.stagingEnvId)?.id ?? "";
 
-  async function handleStart(projectId: string, isGit: boolean) {
-    if (disabled || !hasRequirement) return;
+  function handleSelectPreset(group: FactoryProjectGroup) {
+    setSubmitError(null);
+    if (activeGroup?.id === group.id) {
+      setSelectedGroupId(null);
+      setSelectedProjectIds([]);
+      return;
+    }
+    const orderedIds = [...group.members]
+      .sort((a, b) => a.order - b.order)
+      .map((member) => member.projectId);
+    setSelectedGroupId(group.id);
+    setSelectedProjectIds(orderedIds);
+  }
+
+  function handleToggleProject(projectId: string) {
+    setSelectedGroupId(null);
+    setSelectedProjectIds(
+      toggleProjectSelection(resolvedProjectIds, projectId, MAX_MULTI_PROJECT_SELECTION),
+    );
+    setSubmitError(null);
+  }
+
+  function handleMoveProject(projectId: string, direction: -1 | 1) {
+    setSelectedGroupId(null);
+    setSelectedProjectIds(moveProjectSelection(resolvedProjectIds, projectId, direction));
+    setSubmitError(null);
+  }
+
+  async function handleStart(projectIds: readonly string[], isGit: boolean) {
+    const primaryProjectId = projectIds[0];
+    if (disabled || !hasRequirement || !primaryProjectId || activeGroupMissingMembers) return;
     setSubmitError(null);
     try {
+      const targetPayload = activeGroup
+        ? { projectId: primaryProjectId, projectGroupId: activeGroup.id }
+        : projectIds.length > 1
+          ? { projectId: primaryProjectId, projectIds: [...projectIds] }
+          : { projectId: primaryProjectId };
+
       const run = await feed.startRun({
-        projectId,
+        ...targetPayload,
         title: title.trim() || undefined,
         requirement: requirement.trim(),
         baseBranch: isGit ? baseBranch.trim() || undefined : undefined,
@@ -257,15 +585,124 @@ function StartModalForm({
         <Notice theme={theme} tone="warning" message="主机连接未就绪，暂时无法新建任务。" />
       ) : null}
 
+      {projectGroups.length > 0 ? (
+        <View style={{ gap: space.xs }}>
+          <View style={{ ...row, justifyContent: "space-between" }}>
+            <Text style={{ color: t.foreground, fontSize: font.small, fontWeight: "600" }}>
+              项目组合预设
+            </Text>
+            {activeGroup ? (
+              <Text style={{ color: t.muted, fontSize: font.small }}>
+                再次点击可取消组合
+              </Text>
+            ) : null}
+          </View>
+          <View style={row}>
+            {projectGroups.map((group) => {
+              const selected = activeGroup?.id === group.id;
+              return (
+                <Pressable
+                  key={group.id}
+                  accessibilityRole="button"
+                  accessibilityState={{ selected, disabled }}
+                  disabled={disabled}
+                  onPress={() => handleSelectPreset(group)}
+                  style={({ pressed }) => ({
+                    paddingHorizontal: 11,
+                    paddingVertical: 6,
+                    borderRadius: radius.small,
+                    borderWidth: stroke.thin,
+                    borderColor: selected ? t.foreground : t.border,
+                    backgroundColor: selected ? t.foreground : t.surface1,
+                    opacity: disabled ? 0.45 : pressed ? 0.8 : 1,
+                  })}
+                >
+                  <Text
+                    style={{
+                      color: selected ? t.surface0 : t.foreground,
+                      fontSize: font.small,
+                      fontWeight: selected ? "600" : "400",
+                    }}
+                  >
+                    {`${group.name}（${group.members.length}）`}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </View>
+          {activeGroup?.description ? (
+            <Text style={{ color: t.muted, fontSize: font.small }}>
+              {activeGroup.description}
+            </Text>
+          ) : null}
+        </View>
+      ) : null}
+
       <View style={{ gap: space.sm }}>
         <View style={{ ...row, justifyContent: "space-between" }}>
           <Text style={{ color: t.foreground, fontSize: font.small, fontWeight: "600" }}>
             选择项目
           </Text>
           <Text style={{ color: t.muted, fontSize: font.small }}>
-            共 {allProjectRefs.length} 个项目
+            {resolvedRefs.length >= 2
+              ? `已选 ${resolvedRefs.length}/${MAX_MULTI_PROJECT_SELECTION} · 共 ${allProjectRefs.length} 个项目`
+              : allProjectRefs.length > 1
+                ? `共 ${allProjectRefs.length} 个项目（可多选）`
+                : `共 ${allProjectRefs.length} 个项目`}
           </Text>
         </View>
+
+        {resolvedRefs.length >= 2 ? (
+          <View
+            style={{
+              gap: space.xs,
+              padding: space.sm,
+              borderRadius: radius.medium,
+              borderWidth: stroke.thin,
+              borderColor: t.border,
+              backgroundColor: t.surface1,
+            }}
+          >
+            <View style={{ ...row, justifyContent: "space-between" }}>
+              <Text style={{ color: t.muted, fontSize: font.small }}>
+                {activeGroup
+                  ? `组合「${activeGroup.name}」顺序（${resolvedRefs.length} 仓）`
+                  : `已选项目顺序（${resolvedRefs.length} 仓 · 按部署/合并顺序）`}
+              </Text>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="清空已选项目"
+                disabled={disabled}
+                onPress={() => {
+                  setSelectedGroupId(null);
+                  setSelectedProjectIds([]);
+                  setSubmitError(null);
+                }}
+                style={({ pressed }) => ({
+                  opacity: disabled ? 0.45 : pressed ? 0.7 : 1,
+                })}
+              >
+                <Text style={{ color: t.muted, fontSize: font.small }}>清空</Text>
+              </Pressable>
+            </View>
+            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: space.xs }}>
+              {resolvedRefs.map((ref, index) => (
+                <SelectedProjectChip
+                  key={ref.key}
+                  theme={theme}
+                  projectRef={ref}
+                  index={index}
+                  total={resolvedRefs.length}
+                  roleLabel={roleLabelByProjectId.get(ref.id)}
+                  disabled={disabled}
+                  onMoveEarlier={() => handleMoveProject(ref.id, -1)}
+                  onMoveLater={() => handleMoveProject(ref.id, 1)}
+                  onRemove={() => handleToggleProject(ref.id)}
+                />
+              ))}
+            </View>
+          </View>
+        ) : null}
 
         {allProjectRefs.length > 4 ? (
           <SearchField
@@ -277,11 +714,21 @@ function StartModalForm({
           />
         ) : null}
 
-        {invalidated ? (
+        {activeGroupMissingMembers ? (
           <Notice
             theme={theme}
             tone="warning"
-            message="之前选中的项目已不在列表中，请重新选择。"
+            message={`项目组合「${activeGroup!.name}」中有 ${missingProjectIds.length} 个项目不在当前主机列表中，请先添加或改用手动选择。`}
+          />
+        ) : invalidated ? (
+          <Notice
+            theme={theme}
+            tone="warning"
+            message={
+              resolvedProjectIds.length === 0
+                ? "之前选中的项目已不在列表中，请重新选择。"
+                : "部分已选项目已不在列表中，已仅保留可用项目。"
+            }
           />
         ) : null}
 
@@ -301,12 +748,11 @@ function StartModalForm({
                 key={ref.key}
                 theme={theme}
                 projectRef={ref}
-                selected={ref.id === resolvedProjectId}
+                selectedIndex={selectedIndexById.get(ref.id) ?? -1}
+                roleLabel={roleLabelByProjectId.get(ref.id)}
                 disabled={disabled}
-                onSelect={(id) => {
-                  setSelectedProjectId(id);
-                  setSubmitError(null);
-                }}
+                atLimit={atSelectionLimit}
+                onToggle={handleToggleProject}
               />
             ))}
           </View>
@@ -505,14 +951,18 @@ function StartModalForm({
 
       {submitError ? <Notice theme={theme} tone="danger" message={submitError} /> : null}
 
-      {selectedRef ? (
+      {primaryRef ? (
         <SelectedProjectSubmitBar
           theme={theme}
-          projectRef={selectedRef}
+          projectRef={primaryRef}
+          selectedIds={resolvedProjectIds}
+          anyGit={anySelectedIsGit}
+          activeGroup={activeGroup}
+          blockedReason={activeGroupMissingMembers ? "missing-group-members" : null}
           canSubmitForm={hasRequirement}
           submitting={submitting}
           readOnly={readOnly}
-          onSubmit={(projectId, isGit) => void handleStart(projectId, isGit)}
+          onSubmit={(projectIds, isGit) => void handleStart(projectIds, isGit)}
           onCancel={onClose}
         />
       ) : (
