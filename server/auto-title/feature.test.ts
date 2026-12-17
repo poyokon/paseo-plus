@@ -1,0 +1,357 @@
+import assert from "node:assert/strict";
+import { registerHooks } from "node:module";
+import { after, test } from "node:test";
+import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
+
+const sourceDir = new URL("../../", import.meta.url).href;
+const loader = registerHooks({
+  resolve(specifier, context, next) {
+    if (
+      context.parentURL?.startsWith(sourceDir) &&
+      !context.parentURL.includes("/node_modules/") &&
+      specifier.startsWith(".") &&
+      !specifier.endsWith(".ts")
+    ) {
+      return next(specifier + ".ts", context);
+    }
+    return next(specifier, context);
+  },
+});
+after(() => {
+  loader.deregister();
+});
+
+const {
+  AUTO_TITLE_DONE_METADATA_KEY,
+  AUTO_TITLE_EXPLICIT_METADATA_KEY,
+  DEFAULT_AUTO_TITLE_SETTINGS,
+  renameAgentTitleRpc,
+} = await import("../../shared/auto-title");
+const { parseAutoTitleResponse } = await import("./namer");
+const { registerAutoTitle } = await import("./feature");
+
+type HookMap = Map<string, (payload: unknown, ctx: PluginHandlerContext) => Promise<unknown>>;
+type RpcMap = Map<string, (input: unknown, ctx: PluginHandlerContext) => Promise<unknown>>;
+
+function createHarness(initialSettings = DEFAULT_AUTO_TITLE_SETTINGS) {
+  const hooks: HookMap = new Map();
+  const rpcs: RpcMap = new Map();
+  let currentSettings = initialSettings;
+
+  const server = {
+    registerSettings() {
+      return {
+        read: async () => ({ status: "ready" as const, revision: "1", values: currentSettings }),
+        subscribe: () => () => {},
+      };
+    },
+    addHook(name: string, handler: (payload: unknown, ctx: PluginHandlerContext) => Promise<unknown>) {
+      hooks.set(name, handler);
+      return () => {
+        hooks.delete(name);
+      };
+    },
+    handle(contract: { name: string }, handler: (input: unknown, ctx: PluginHandlerContext) => Promise<unknown>) {
+      rpcs.set(contract.name, handler);
+    },
+  } as unknown as PluginServerContext;
+
+  return {
+    server,
+    hooks,
+    rpcs,
+    setSettings(next: typeof DEFAULT_AUTO_TITLE_SETTINGS) {
+      currentSettings = next;
+    },
+  };
+}
+
+function createFakePaseo(config: {
+  agent: {
+    id: string;
+    title: string | null;
+    status?: string;
+    background?: boolean;
+    internal?: boolean;
+    parentAgentId?: string | null;
+    archivedAt?: string | null;
+    labels?: Record<string, string>;
+    metadata?: Record<string, unknown>;
+  };
+  userText: string;
+  assistantText?: string;
+  turnId?: string;
+  onRefresh?: () => { title: string | null; metadata?: Record<string, unknown> };
+  onSetMetadata?: (patch: Record<string, unknown>) => void;
+}) {
+  const turnId = config.turnId ?? "turn-1";
+  const agentSnapshot = {
+    id: config.agent.id,
+    workspaceId: "ws-1",
+    title: config.agent.title,
+    status: config.agent.status ?? "idle",
+    background: config.agent.background ?? false,
+    internal: config.agent.internal ?? false,
+    parentAgentId: config.agent.parentAgentId ?? null,
+    archivedAt: config.agent.archivedAt ?? null,
+    labels: config.agent.labels ?? {},
+    metadata: config.agent.metadata ?? {},
+    activeTurn: null,
+  };
+  const entries = [
+    { turnId, item: { type: "user_message", text: config.userText } },
+    ...(config.assistantText !== undefined
+      ? [{ turnId, item: { type: "assistant_message", text: config.assistantText } }]
+      : []),
+  ];
+
+  const paseo = {
+    agents: {
+      ref() {
+        return {
+          timeline: {
+            async refetch() {
+              return {
+                agent: agentSnapshot,
+                entries,
+                hasOlder: false,
+                startCursor: null,
+                epoch: "ep-1",
+              };
+            },
+          },
+          async refresh() {
+            const override = config.onRefresh?.();
+            return {
+              agent: {
+                ...agentSnapshot,
+                ...(override ?? {}),
+              },
+            };
+          },
+          async setMetadata(patch: Record<string, unknown>) {
+            config.onSetMetadata?.(patch);
+            agentSnapshot.metadata = { ...agentSnapshot.metadata, ...patch };
+          },
+        };
+      },
+    },
+  } as unknown as PluginHandlerContext["paseo"];
+
+  return {
+    paseo,
+    signal: new AbortController().signal,
+  } as PluginHandlerContext;
+}
+
+async function waitTick(ms = 40): Promise<void> {
+  await new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+test("parseAutoTitleResponse extracts fenced JSON and redacts embedded credentials", () => {
+  const raw = '```json\n{"type":"排查","topic":"修复 sk-secret1234567890abcd 接口鉴权。"}\n```';
+  const formatted = parseAutoTitleResponse(raw, DEFAULT_AUTO_TITLE_SETTINGS, "my-api-secret");
+  assert.ok(formatted);
+  assert.equal(formatted.startsWith("排查｜"), true);
+  assert.equal(formatted.includes("sk-secret1234567890abcd"), false);
+});
+
+test("agent.create.before marks explicit titles and skips unnamed agents", async () => {
+  const harness = createHarness();
+  const cleanup = registerAutoTitle(harness.server, { debounceMs: 5 });
+  try {
+    const before = harness.hooks.get("agent.create.before")!;
+    const unnamed = await before(
+      { request: { config: { provider: "codex/gpt-5", cwd: "/tmp" }, metadata: {}, workspaceId: "ws-1" } },
+      {} as PluginHandlerContext,
+    );
+    assert.equal(unnamed, undefined);
+
+    const explicit = (await before(
+      {
+        request: {
+          config: { provider: "codex/gpt-5", cwd: "/tmp", title: "工厂｜编码·测试" },
+          metadata: { existing: 1 },
+          workspaceId: "ws-1",
+        },
+      },
+      {} as PluginHandlerContext,
+    )) as { metadata: Record<string, unknown> };
+    assert.equal(explicit.metadata[AUTO_TITLE_EXPLICIT_METADATA_KEY], true);
+    assert.equal(explicit.metadata.existing, 1);
+  } finally {
+    await cleanup();
+  }
+});
+
+test("agent.turn.after auto-names unformatted first-turn sessions once and marks metadata", async () => {
+  const harness = createHarness();
+  const applied: Array<{ agentId: string; title: string }> = [];
+  const metadataPatches: Array<Record<string, unknown>> = [];
+  let generateCount = 0;
+
+  const cleanup = registerAutoTitle(harness.server, {
+    debounceMs: 5,
+    async generateTitle() {
+      generateCount += 1;
+      return "开发｜会话自动命名";
+    },
+    async applyTitle(agentId, title) {
+      applied.push({ agentId, title });
+    },
+  });
+
+  try {
+    const turnAfter = harness.hooks.get("agent.turn.after")!;
+    const ctx = createFakePaseo({
+      agent: {
+        id: "ag-normal-1",
+        title: "帮我给平时创建的agent会话名加一个格式...",
+      },
+      userText: "帮我给平时创建的agent会话名加一个格式，现在都是一句话",
+      assistantText: "好的，我来帮你设计并实现。",
+      onSetMetadata: (patch) => metadataPatches.push(patch),
+    });
+
+    await turnAfter(
+      {
+        agent: { id: "ag-normal-1", workspaceId: "ws-1", parentAgentId: null, background: false, metadata: {} },
+        turnId: "turn-1",
+        outcome: { kind: "completed" },
+      },
+      ctx,
+    );
+    await waitTick();
+
+    assert.deepEqual(applied, [{ agentId: "ag-normal-1", title: "开发｜会话自动命名" }]);
+    assert.deepEqual(metadataPatches, [{ [AUTO_TITLE_DONE_METADATA_KEY]: "开发｜会话自动命名" }]);
+    assert.equal(generateCount, 1);
+
+    await turnAfter(
+      {
+        agent: {
+          id: "ag-normal-1",
+          workspaceId: "ws-1",
+          parentAgentId: null,
+          background: false,
+          metadata: { [AUTO_TITLE_DONE_METADATA_KEY]: "开发｜会话自动命名" },
+        },
+        turnId: "turn-2",
+        outcome: { kind: "completed" },
+      },
+      ctx,
+    );
+    await waitTick();
+    assert.equal(generateCount, 1);
+  } finally {
+    await cleanup();
+  }
+});
+
+test("agent.turn.after skips factory/subagent/manual titles and aborts if renamed during inference", async () => {
+  const harness = createHarness();
+  const applied: Array<{ agentId: string; title: string }> = [];
+
+  const cleanup = registerAutoTitle(harness.server, {
+    debounceMs: 5,
+    async generateTitle() {
+      return "排查｜不应该覆盖";
+    },
+    async applyTitle(agentId, title) {
+      applied.push({ agentId, title });
+    },
+  });
+
+  try {
+    const turnAfter = harness.hooks.get("agent.turn.after")!;
+
+    await turnAfter(
+      {
+        agent: { id: "ag-factory", workspaceId: "ws-1", parentAgentId: null, background: false, metadata: {} },
+        turnId: "turn-1",
+        outcome: { kind: "completed" },
+      },
+      createFakePaseo({
+        agent: { id: "ag-factory", title: null, labels: { "paseo-plus.factory-run": "run-1" } },
+        userText: "执行任务",
+        assistantText: "已完成",
+      }),
+    );
+
+    await turnAfter(
+      {
+        agent: { id: "ag-manual", workspaceId: "ws-1", parentAgentId: null, background: false, metadata: {} },
+        turnId: "turn-1",
+        outcome: { kind: "completed" },
+      },
+      createFakePaseo({
+        agent: { id: "ag-manual", title: "手工起的标题" },
+        userText: "原始用户消息",
+        assistantText: "回复内容",
+      }),
+    );
+
+    await turnAfter(
+      {
+        agent: { id: "ag-race", workspaceId: "ws-1", parentAgentId: null, background: false, metadata: {} },
+        turnId: "turn-1",
+        outcome: { kind: "completed" },
+      },
+      createFakePaseo({
+        agent: { id: "ag-race", title: "原始用户消息" },
+        userText: "原始用户消息",
+        assistantText: "回复内容",
+        onRefresh: () => ({ title: "用户在推理期间手动改了名" }),
+      }),
+    );
+
+    await waitTick();
+    assert.deepEqual(applied, []);
+  } finally {
+    await cleanup();
+  }
+});
+
+test("renameAgentTitleRpc supports direct custom rename and model-generated rename", async () => {
+  const harness = createHarness();
+  const applied: Array<{ agentId: string; title: string }> = [];
+
+  const cleanup = registerAutoTitle(harness.server, {
+    debounceMs: 5,
+    async generateTitle() {
+      return "重构｜清理侧边栏状态";
+    },
+    async applyTitle(agentId, title) {
+      applied.push({ agentId, title });
+    },
+  });
+
+  try {
+    const rpc = harness.rpcs.get(renameAgentTitleRpc.name)!;
+    const ctx = createFakePaseo({
+      agent: { id: "ag-rpc", title: "旧标题" },
+      userText: "帮我重构一下侧边栏状态管理",
+      assistantText: "已整理方案",
+    });
+
+    const direct = (await rpc({ agentId: "ag-rpc", title: "讨论｜架构评审" }, ctx)) as {
+      ok: boolean;
+      title: string | null;
+      error: string | null;
+    };
+    assert.deepEqual(direct, { ok: true, title: "讨论｜架构评审", error: null });
+
+    const generated = (await rpc({ agentId: "ag-rpc" }, ctx)) as {
+      ok: boolean;
+      title: string | null;
+      error: string | null;
+    };
+    assert.deepEqual(generated, { ok: true, title: "重构｜清理侧边栏状态", error: null });
+    assert.deepEqual(applied, [
+      { agentId: "ag-rpc", title: "讨论｜架构评审" },
+      { agentId: "ag-rpc", title: "重构｜清理侧边栏状态" },
+    ]);
+  } finally {
+    await cleanup();
+  }
+});

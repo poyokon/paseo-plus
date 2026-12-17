@@ -1,5 +1,6 @@
 import type { PluginButtonRegistration, PluginClientContext, PluginText } from "@getpaseo/plugin/client";
 import { AutoReviewSettingsScreen } from "./client/auto-review-settings";
+import { AutoTitleSettingsScreen } from "./client/auto-title/settings-screen";
 import { FactoryPanel } from "./client/factory/panel";
 import { FactoryScreen, FactorySidebarItem } from "./client/factory/screen";
 import { FactorySettingsScreen } from "./client/factory/settings";
@@ -26,6 +27,7 @@ import {
 } from "./client/secret-input/popover";
 import { GroupedSidebarView } from "./client/sidebar-view/view";
 import { autoReviewSettings } from "./shared/auto-review";
+import { AUTO_TITLE_SETTINGS_ID, renameAgentTitleRpc } from "./shared/auto-title";
 import {
   FACTORY_PANEL_ID,
   FACTORY_SCREEN_ID,
@@ -204,6 +206,12 @@ export default function contribute(client: PluginClientContext) {
     icon: "Sparkles",
     Component: NextPromptSettingsScreen,
   });
+  const removeAutoTitleSettings = client.addSettingsScreen({
+    id: AUTO_TITLE_SETTINGS_ID,
+    title: "会话自动命名",
+    icon: "Tag",
+    Component: AutoTitleSettingsScreen,
+  });
   const removeAutoReviewSettings = client.addSettingsScreen({
     id: autoReviewSettings.id,
     title: "自动审批",
@@ -319,6 +327,22 @@ export default function contribute(client: PluginClientContext) {
       }
     },
   });
+  const removeTitleSlashCommand = client.addSlashCommand({
+    name: "title",
+    description: "按规则自动生成当前会话规范标题，或直接传入自定义标题改名",
+    argumentHint: "[自定义标题，留空则自动生成]",
+    context: "agent",
+    async onSubmit({ agent, rpc, args }) {
+      const custom = args.trim();
+      const result = await rpc(renameAgentTitleRpc, {
+        agentId: agent.id,
+        ...(custom ? { title: custom } : {}),
+      });
+      if (!result.ok && result.error) {
+        throw new Error(result.error);
+      }
+    },
+  });
   const removeQuickChoicesTransformer = client.addTimelineTransformer({
     id: "paseo-plus-quick-choices",
     query: { itemType: "assistant_message" },
@@ -380,6 +404,7 @@ export default function contribute(client: PluginClientContext) {
     removeLiveSpeedSidebar();
     removeLiveSpeedScreen();
     removeNextSlashCommand();
+    removeTitleSlashCommand();
     removeSecretSlashCommand();
     unmountFingerprintPills();
     stopFingerprintStore();
@@ -393,6 +418,7 @@ export default function contribute(client: PluginClientContext) {
     stopNextPromptStore();
     removeBookmarkPills();
     removeNextPromptSettings();
+    removeAutoTitleSettings();
     removeAutoReviewSettings();
     removeBookmarkSettings();
     removeSettings();
