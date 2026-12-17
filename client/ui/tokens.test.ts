@@ -18,6 +18,12 @@ const loader = registerHooks({
 });
 
 const { createUiTokens, fieldStyle, alphaHex, isDarkSurface, popoverSize } = await import("./tokens");
+const {
+  DETACHED_COMPOSER_RELOAD_HINT,
+  focusComposerWithFallback,
+  getDeclarativeComposerPillApi,
+  isDetachedComposerFocusError,
+} = await import("./composer-pill-compat");
 const { dashboardLayout } = await import("../live-speed/layout");
 const { createLiveSpeedPalette } = await import("../live-speed/palette");
 const { quotaSummary } = await import("../live-speed/quota-summary");
@@ -80,4 +86,129 @@ test("quota summary counts risk per account and distinguishes missing usage from
     { status: "available", windows: [{ ...unknown, usedPct: 42, projectedDepleteAt: 9 }] },
     { status: "unavailable", windows: [] },
   ]), { highest: 98, unavailable: 1, atRisk: 2 });
+});
+
+test("declarative composer pill detection requires both host registration API and ComposerPill UI component", () => {
+  const registered: string[] = [];
+  const fakePill = () => null;
+  const fakeClient = {
+    prefix: "ok",
+    addComposerPillItem(contribution: { id: string; title: string }) {
+      registered.push(`${this.prefix}:${contribution.id}:${contribution.title}`);
+      return () => {
+        registered.push(`dispose:${contribution.id}`);
+      };
+    },
+  };
+
+  assert.equal(
+    getDeclarativeComposerPillApi(fakeClient as never, {}),
+    null,
+  );
+  assert.equal(
+    getDeclarativeComposerPillApi({} as never, { ComposerPill: fakePill }),
+    null,
+  );
+
+  const api = getDeclarativeComposerPillApi(fakeClient as never, { ComposerPill: fakePill });
+  assert.ok(api !== null);
+  assert.equal(api.ComposerPill, fakePill);
+  const dispose = api.addComposerPillItem({
+    id: "prompt-bookmarks",
+    title: "提示词",
+    Component: () => null,
+  });
+  dispose();
+  assert.deepEqual(registered, ["ok:prompt-bookmarks:提示词", "dispose:prompt-bookmarks"]);
+});
+
+test("focusComposerWithFallback copies prompt and warns only on detached composer focus errors", async () => {
+  assert.equal(
+    isDetachedComposerFocusError(new Error("The composer input could not take focus.")),
+    true,
+  );
+  assert.equal(
+    isDetachedComposerFocusError(new Error("The composer did not come on screen.")),
+    true,
+  );
+  assert.equal(
+    isDetachedComposerFocusError(new Error("The agent is gone or archived.")),
+    false,
+  );
+  assert.equal(isDetachedComposerFocusError("The composer input could not take focus."), false);
+
+  const copied: string[] = [];
+  const shown: Array<{ message: string; variant?: string }> = [];
+  const errors: string[] = [];
+  const toast = {
+    show(message: string, options?: { variant?: string }) {
+      shown.push({ message, variant: options?.variant });
+    },
+    error(message: string) {
+      errors.push(message);
+    },
+  };
+
+  const ok = await focusComposerWithFallback({
+    composer: { focus: async () => undefined },
+    fallbackText: "正常输入",
+    toast,
+    copy: async (text) => {
+      copied.push(text);
+    },
+  });
+  assert.equal(ok, true);
+  assert.equal(copied.length, 0);
+  assert.equal(shown.length, 0);
+  assert.equal(errors.length, 0);
+
+  const detachedCopied = await focusComposerWithFallback({
+    composer: {
+      focus: async () => {
+        throw new Error("The composer input could not take focus.");
+      },
+    },
+    fallbackText: "常用提示词内容",
+    toast,
+    copy: async (text) => {
+      copied.push(text);
+    },
+  });
+  assert.equal(detachedCopied, false);
+  assert.deepEqual(copied, ["常用提示词内容"]);
+  assert.equal(shown.length, 1);
+  assert.equal(shown[0]?.variant, "warning");
+  assert.deepEqual(errors, []);
+
+  const detachedCopyFailed = await focusComposerWithFallback({
+    composer: {
+      focus: async () => {
+        throw new Error("The composer did not come on screen.");
+      },
+    },
+    fallbackText: "复制失败场景",
+    toast,
+    copy: async () => {
+      throw new Error("clipboard denied");
+    },
+  });
+  assert.equal(detachedCopyFailed, false);
+  assert.deepEqual(errors, [DETACHED_COMPOSER_RELOAD_HINT]);
+
+  const archived = await focusComposerWithFallback({
+    composer: {
+      focus: async () => {
+        throw new Error("The agent is gone or archived.");
+      },
+    },
+    fallbackText: "已归档会话",
+    toast,
+    copy: async (text) => {
+      copied.push(text);
+    },
+  });
+  assert.equal(archived, false);
+  assert.deepEqual(copied, ["常用提示词内容"]);
+  assert.equal(shown.length, 1);
+  assert.equal(errors.length, 1);
 });

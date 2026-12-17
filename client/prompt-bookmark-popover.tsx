@@ -1,3 +1,9 @@
+import {
+  type ComposerPillItemProps,
+  type ComposerPillPopoverProps,
+  focusComposerWithFallback,
+  getDeclarativeComposerPillApi,
+} from "./ui/composer-pill-compat";
 import { Button, Notice, SearchField, SectionHeader, row } from "./ui/primitives";
 import { fieldStyle, font, popoverSize, space } from "./ui/tokens";
 import { useMemo, useState } from "react";
@@ -23,6 +29,26 @@ type EditorState =
   | { kind: "edit"; bookmark: PromptBookmark };
 
 export function registerPromptBookmarkPills(client: PluginClientContext): () => void {
+  const declarative = getDeclarativeComposerPillApi(client);
+  if (declarative) {
+    const { ComposerPill } = declarative;
+    function PromptBookmarkPillItem({ openPopover }: ComposerPillItemProps) {
+      return (
+        <ComposerPill
+          icon="Bookmark"
+          label="提示词"
+          title="常用提示词"
+          onPress={() => openPopover(PromptBookmarkDeclarativePopover)}
+        />
+      );
+    }
+    return declarative.addComposerPillItem({
+      id: "prompt-bookmarks",
+      title: "提示词",
+      Component: PromptBookmarkPillItem,
+    });
+  }
+
   const pills = new Map<string, { workspaceId: string; registration: PluginButtonRegistration }>();
   let stopped = false;
   let detachListener: (() => void) | undefined;
@@ -54,7 +80,7 @@ export function registerPromptBookmarkPills(client: PluginClientContext): () => 
         label: "提示词",
         behavior: {
           kind: "popover",
-          Content: PromptBookmarkPopover,
+          Content: PromptBookmarkLegacyPopover,
         },
       },
     });
@@ -105,11 +131,42 @@ export function registerPromptBookmarkPills(client: PluginClientContext): () => 
   };
 }
 
-function PromptBookmarkPopover(props: PluginButtonContentProps) {
-  const { theme, layout, close } = props;
+function PromptBookmarkDeclarativePopover(props: ComposerPillPopoverProps) {
+  return (
+    <PromptBookmarkPopoverBody
+      agentId={props.agentId ?? null}
+      theme={props.theme}
+      layout={props.layout}
+      close={props.close}
+    />
+  );
+}
+
+function PromptBookmarkLegacyPopover(props: PluginButtonContentProps) {
+  return (
+    <PromptBookmarkPopoverBody
+      agentId={props.context === "agent" ? props.agentId : null}
+      theme={props.theme}
+      layout={props.layout}
+      close={props.close}
+    />
+  );
+}
+
+function PromptBookmarkPopoverBody({
+  agentId,
+  theme,
+  layout,
+  close,
+}: {
+  agentId: string | null;
+  theme: Theme;
+  layout: PluginButtonContentProps["layout"];
+  close: () => void;
+}) {
   const selector = useMemo(
-    () => (props.context === "agent" ? { agentId: props.agentId } : { focused: true as const }),
-    [props.context, props.context === "agent" ? props.agentId : null],
+    () => (agentId ? { agentId } : { focused: true as const }),
+    [agentId],
   );
   const [composer] = useComposers(selector);
   const store = usePromptBookmarks();
@@ -121,7 +178,19 @@ function PromptBookmarkPopover(props: PluginButtonContentProps) {
 
   const styles = useMemo(
     () => ({
-      root: { gap: space.md, padding: space.md, ...popoverSize(layout.compact) },
+      root: {
+        gap: space.md,
+        padding: space.md,
+        ...popoverSize(layout.compact),
+        maxHeight: layout.compact ? undefined : 430,
+        flexShrink: 1,
+        minHeight: 0,
+      },
+      scroll: {
+        flexShrink: 1,
+        minHeight: 0,
+        maxHeight: layout.compact ? 260 : undefined,
+      },
       list: { gap: space.sm },
       itemCard: {
         flexDirection: "row" as const, alignItems: "center" as const,
@@ -169,7 +238,11 @@ function PromptBookmarkPopover(props: PluginButtonContentProps) {
     }
     composer.insertText(bookmark.text);
     close();
-    void composer.focus().catch(() => {});
+    void focusComposerWithFallback({
+      composer,
+      fallbackText: bookmark.text,
+      toast,
+    });
   }
 
   return (
@@ -185,7 +258,7 @@ function PromptBookmarkPopover(props: PluginButtonContentProps) {
       {filtered.length === 0 ? (
         <Notice theme={theme} message={bookmarks.length ? "没有匹配的提示词。" : "还没有提示词，点击新增即可收藏。"} />
       ) : (
-        <ScrollView keyboardShouldPersistTaps="handled" style={{ maxHeight: layout.compact ? 260 : 320 }}
+        <ScrollView keyboardShouldPersistTaps="handled" style={styles.scroll}
           contentContainerStyle={styles.list}>
           {filtered.map((bookmark) => (
             <View key={bookmark.id} style={styles.itemCard}>
