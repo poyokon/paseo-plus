@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -661,5 +661,152 @@ test("RemoteDockerRuntime.sync triggers compose rebuild when extraEnv changes in
     assert.match(uploadedOverrides[2] ?? "", /VITE_API_BASE_URL: "http:\/\/be-v2\.preview\.example\.local"/);
   } finally {
     await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("verify-preview.sh uploads the runner's override for both leases and routes", async () => {
+  const script = fileURLToPath(new URL("../../skills/paseo-preview-onboarding/scripts/verify-preview.sh", import.meta.url));
+  const root = await mkdtemp(join(tmpdir(), "paseo-verify-preview-overrides-"));
+  try {
+    const bin = join(root, "bin");
+    const repo = join(root, "repo");
+    await mkdir(bin);
+    await mkdir(repo);
+    await writeFile(join(repo, "compose.yaml"), "services:\n  web:\n    image: alpine\n");
+    await writeFile(join(repo, "docker-compose.yml"), "services:\n  web:\n    image: alpine\n");
+    await mkdir(join(repo, "config"));
+    await writeFile(join(repo, "config", "preview.yml"), "services:\n  api-v2:\n    image: alpine\n");
+    await writeFile(join(bin, "ssh"), `#!/bin/sh
+for remote do :; done
+case "$remote" in
+  preview-host) printf 'hostname preview-host\\n' ;;
+  "mkdir -p "*) cat >/dev/null ;;
+  "cat > "*) lease=\${remote#*/paseo-test-runs/}; cat > "$CAPTURE/\${lease%%/*}" ;;
+  *" port "*) case "$remote" in
+    *verify-a-*) printf '0.0.0.0:32101\\n' ;;
+    *verify-b-*) printf '0.0.0.0:32102\\n' ;;
+    *) exit 99 ;;
+  esac ;;
+  *" up -d "*) printf '%s\\n' "$remote" >> "$CAPTURE/compose-up" ;;
+  *" down -v "*) touch "$CAPTURE/down" ;;
+  "tar -xzf "*) cat >/dev/null ;;
+  "docker ps "*) ;;
+  "[ -d "*) exit 1 ;;
+  *) exit 99 ;;
+esac
+`, { mode: 0o755 });
+    await writeFile(join(bin, "curl"), `#!/bin/sh
+if [ -f "$CAPTURE/down" ]; then
+  case "$*" in *preview.example.local*) printf 404 ;; *) printf 000 ;; esac
+else
+  printf '%s\\n' "$*" >> "$CAPTURE/probes"
+  printf 204
+fi
+`, { mode: 0o755 });
+
+    const devCommand = `printf '%s\\n' "a: # [\"b\"]" '$PORT' \`echo literal\`\nprintf '%s' "\\\\test"; touch "$CAPTURE/local-command-ran"`;
+    const configPath = join(repo, ".paseo-factory.json");
+    const runVerifier = (capture: string, extraArgs: string[]) => execFileAsync("/bin/sh", [
+      script, "--repo-dir", repo, "--ssh-host", "preview-host", "--remote-base-dir", "/paseo-test-runs", ...extraArgs,
+    ], { env: { PATH: `${bin}:${process.env.PATH}`, CAPTURE: capture }, timeout: 10_000 });
+    for (const [name, previewDomain, networkName, mode, command] of [
+      ["random", "", "", "hot", devCommand],
+      ["domain", "preview.example.local", "paseo-preview-shared", "hot", devCommand],
+      ["hot-default-command", "", "", "hot", undefined],
+      ["compose", "preview.example.local", "paseo-preview-shared", "compose", devCommand],
+      ["legacy", "", "", undefined, undefined],
+    ] as const) {
+      const capture = join(root, name);
+      await mkdir(capture);
+      const preview = name === "hot-default-command" ? {} : {
+        mode, composeFile: "config/preview.yml", service: "api-v2", port: 5173, healthPath: "/health/ready", devCommand: command,
+      };
+      if (mode) {
+        await writeFile(configPath, JSON.stringify({ target: "remote-docker", preview }));
+      } else {
+        await rm(configPath);
+      }
+      const plan = mode ? await loadFactoryProjectConfig(repo, "auto", "remote-docker") : undefined;
+      await runVerifier(capture, ["--preview-domain", previewDomain && `*.${previewDomain}.`, "--network-name", networkName]);
+
+      const files = (await readdir(capture)).filter(file => file.startsWith("verify-")).sort();
+      assert.equal(files.length, 2);
+      const config = plan?.config.preview;
+      const composeUp = await readFile(join(capture, "compose-up"), "utf8");
+      for (const [index, file] of files.entries()) {
+        const slug = file;
+        assert.match(slug, index === 0 ? /^verify-a-\d+-\d+$/ : /^verify-b-\d+-\d+$/);
+        assert.ok(composeUp.includes(`-p 'paseo-${slug}' -f '${config?.composeFile ?? "compose.yaml"}'`));
+        assert.equal(await readFile(join(capture, file), "utf8"), buildRemoteComposeOverride({
+          slug, remoteRunDir: `/paseo-test-runs/${slug}`,
+          service: config?.service ?? "web", port: config?.port ?? 3000,
+          mode: config?.mode ?? "compose", devCommand: config?.devCommand, previewDomain, networkName,
+        }));
+      }
+      const probes = await readFile(join(capture, "probes"), "utf8");
+      assert.ok(probes.includes(`${config?.healthPath ?? "/"}\n`));
+      assert.ok(!(await readdir(capture)).includes("local-command-ran"));
+    }
+    const capture = join(root, "rejected");
+    await mkdir(capture);
+    for (const [contents, args, expected] of [
+      ["{", [], /invalid JSON/],
+      ["{}", [], /explicit preview/],
+      ['{"preview":{"mode":"typo"}}', [], /preview mode/],
+      ['{"preview":{"mode":"local-app"}}', [], /preview mode/],
+      ['{"preview":{"devCommand":false}}', [], /invalid preview command/],
+      ['{"preview":{"port":"3000"}}', [], /invalid preview.port/],
+      ['{"preview":{"port":65536}}', [], /invalid preview.port/],
+      ['{"preview":{"readyTimeoutSec":4}}', [], /invalid preview.readyTimeoutSec/],
+      [JSON.stringify({ preview: { service: "web\n    injected:" } }), [], /invalid preview.service/],
+      ['{"preview":{"composeFile":"../compose.yaml"}}', [], /invalid compose file path/],
+      ['{"preview":{"composeFile":"absent.yaml"}}', [], /compose file does not exist/],
+      ['{"preview":{}}', ["--service", "other"], /options conflict/],
+      ['{"preview":{}}', ["--preview-domain", 'preview.local`)"'], /invalid preview domain/],
+      ['{"preview":{}}', ["--remote-base-dir", "/leases/'unsafe"], /invalid remote base dir/],
+    ] as const) {
+      await writeFile(configPath, contents);
+      await assert.rejects(runVerifier(capture, [...args]), { code: 2, stderr: expected });
+      assert.deepEqual(await readdir(capture), []);
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("preview onboarding templates preserve lease isolation and the stateless install command", async () => {
+  const templates = fileURLToPath(new URL("../../skills/paseo-preview-onboarding/templates/", import.meta.url));
+  for (const [name, mode, service, port, healthPath, services] of [
+    ["stateless", "hot", "web", 5173, "/", ["web"]],
+    ["stateful-pg-template", "compose", "api", 8000, "/health", ["db-init", "redis", "api"]],
+    ["fullstack", "compose", "web", 5173, "/", ["db-init", "redis", "api", "web"]],
+  ] as const) {
+    const root = join(templates, name);
+    const { target, hasComposeFile, config } = await loadFactoryProjectConfig(root, "auto", "remote-docker");
+    assert.equal(target, "remote-docker");
+    assert.equal(hasComposeFile, true);
+    const preview = config.preview;
+    assert.ok(preview);
+    assert.deepEqual({
+      mode: preview.mode, service: preview.service, port: preview.port, healthPath: preview.healthPath,
+    }, { mode, service, port, healthPath });
+    const compose = await readFile(join(root, preview.composeFile), "utf8");
+    const serviceBlocks = /^services:\n([\s\S]*?)(?=^\S|(?![\s\S]))/m.exec(compose)?.[1] ?? "";
+    const blocks = [...serviceBlocks.matchAll(/^  ([\w-]+):\n((?:^    .*\n|^\n)+)/gm)];
+    assert.deepEqual(blocks.map(([, key]) => key), services);
+    for (const [, key, block] of blocks) {
+      assert.match(block ?? "", /^    mem_limit: [1-9]\d*[mg]$/m, `${name}/${key} requires a memory limit`);
+      assert.doesNotMatch(block ?? "", /^    (?:ports|container_name):/m);
+      if (key === service) assert.match(block ?? "", new RegExp(`^      PORT: "${port}"$`, "m"));
+    }
+    if (mode === "hot") {
+      assert.equal(preview.devCommand, undefined);
+      assert.match(serviceBlocks, /^    working_dir: \/workspace$/m);
+      const command = /^    command: (\[.*\])$/m.exec(serviceBlocks)?.[1];
+      assert.ok(command);
+      const [shell, flag, startup] = JSON.parse(command);
+      assert.deepEqual([shell, flag], ["/bin/sh", "-lc"]);
+      assert.match(startup, /^npm ci\b[^&]* && npm run dev\b/);
+    }
   }
 });

@@ -19,56 +19,27 @@ Inspect the repository root (`package.json`, `pyproject.toml`, `go.mod`, `Cargo.
 | **Type 2: Stateful PG Template** | Backend API or monolith requiring PostgreSQL seed data + optional Redis cache/queue | `templates/stateful-pg-template/` |
 | **Type 3: Full-Stack Co-Leased** | Repository (or monorepo) with both frontend and backend services that must be previewed together under one lease URL | `templates/fullstack/` |
 
-## Step 2: Apply Security & Concurrency Guardrails
+## Adapt the Template
 
-Before writing or modifying Compose files, verify every guardrail below:
+Copy the template's Compose file and `.paseo-factory.json`. Choose the entry service, a health endpoint that reflects application readiness, and a timeout that covers cold startup, database cloning, and migrations. Keep per-service memory limits and leave host ports and container names unassigned.
 
-1. **No host port collisions**: Never publish fixed host ports (such as `8000:8000` or `6379:6379`) on any service in the preview Compose file. Paseo Plus resets `ports` on the primary service when `previewDomain` is set, and secondary services (`api`, `redis`, `db-init`) must stay internal to the lease network.
-2. **Resource caps**: Set `mem_limit` (and `cpus` if appropriate) on every service so a runaway build or leak cannot OOM sibling worktree previews.
-3. **Disable external side effects**: Set preview-safe environment variables (`PREVIEW_MODE=true`, `WEBHOOKS_ENABLED=false`, `MAIL_DRIVER=log`, disable payments, SMS, push notifications, and scheduled cron jobs).
-4. **Wildcard host & origin allowlists**:
-   - Bind dev/app servers to `0.0.0.0`, never `127.0.0.1`.
-   - Allow `*.preview.example.local` (or `PREVIEW_DOMAIN`) in `ALLOWED_HOSTS`, `CSRF_TRUSTED_ORIGINS`, `CORS_ALLOWED_ORIGIN_REGEXES`, and frontend dev server `allowedHosts`.
-5. **Isolated state per lease (Type 2 & Type 3)**:
-   - Clone from a sanitized, read-only template database `<project>_preview_template` on shared `preview-postgres`.
-   - Use a dedicated `db-init` oneshot service with `depends_on: { db-init: { condition: service_completed_successfully } }`.
-   - Guard `CREATE DATABASE ... TEMPLATE ...` with `pg_advisory_lock` to serialize concurrent clones across simultaneous worktrees.
-   - Run idempotent incremental migrations after cloning.
-   - Inject `DATABASE_NAME` directly from Compose (`preview_${COMPOSE_PROJECT_NAME}`) so both the app container and `docker compose exec` hit the same database.
-   - Run an isolated per-lease lightweight Redis (`redis:7-alpine --save "" --appendonly no`) rather than sharing one Redis across leases.
-6. **Realistic startup timeout**: Set `preview.readyTimeoutSec` in `.paseo-factory.json` to match cold start + DB clone + migrations (for example `45` for Type 1, `90`–`120` for Type 2/3; Paseo Plus supports `5..180` seconds).
+Use `hot` when the entry service can run against the source mounted at `/workspace`, or `compose` for an image-based startup. A hot `preview.devCommand` replaces the template's startup command, including any dependency installation.
 
-## Step 3: Scaffold Project Files
+For stateful templates, copy the executable `db-init.sh` beside the Compose file, configure the migration command, and use a sanitized PostgreSQL template with synthetic fixtures. Supply preview-only secrets through the host environment and keep them out of Git and sync bundles.
 
-Copy the closest template from `templates/<archetype>/` into the repository and adapt service names, build contexts, ports, health endpoints, and migration commands:
+Bind the app to `0.0.0.0` and configure host and origin allowlists for the actual wildcard preview domain. Disable outbound mail, SMS, webhooks, payments, scheduled jobs, and other external side effects for all services.
 
-1. Create or update `.paseo-factory.json` with `target: "remote-docker"`, `composeFile`, `service`, `port`, `healthPath`, and `readyTimeoutSec`.
-2. Create or update `compose.yaml` (or a dedicated preview compose file such as `compose.preview.yaml` referenced in `.paseo-factory.json`).
-3. For Type 2 / Type 3, include `scripts/preview-db-init.sh` (from `templates/stateful-pg-template/db-init.sh`) with executable permissions (`chmod +x`) and wire your project's migration command into `MIGRATE_CMD`.
-4. Ensure secrets (such as `PREVIEW_PG_PASSWORD`) are injected from host-side `.env` or environment variables—never committed to Git.
+## Verify on an Authorized Preview Host
 
-## Step 4: Verify Host Probe & Dual-Lease Concurrency
-
-1. Run **Test Connection** on the Docker preview environment in Paseo Plus Settings (or check `sshHost`, `previewDomain`, `networkName`) and confirm zero DNS Fake-IP / rebind / missing-network warnings.
-2. Run the language-agnostic dual-lease verification script from the repository root:
+Run **Test Connection** in Paseo Plus Settings and resolve DNS, Fake-IP, rebind, or network warnings. From the project root, run:
 
 ```sh
 sh skills/paseo-preview-onboarding/scripts/verify-preview.sh \
   --ssh-host preview-host \
   --preview-domain preview.example.local \
-  --network-name paseo-preview-shared \
-  --compose-file compose.yaml \
-  --service web \
-  --port 3000 \
-  --health-path /health \
-  --ready-timeout 90
+  --network-name paseo-preview-shared
 ```
 
-Omit `--preview-domain` and `--network-name` to verify dynamic host port mode instead.
+The script reads the explicit `preview` settings in `.paseo-factory.json` using Node.js. Omit the domain and network flags to exercise random host ports. Use an isolated preview host and workspace, since verification syncs source and starts and tears down two Compose projects and their volumes. Review warm re-sync timing against the project's expectations.
 
-### Pass Criteria
-
-- Both concurrent leases (`lease-a` and `lease-b`) sync and start simultaneously without port, network, or PostgreSQL template-clone conflicts.
-- Both health endpoints return HTTP `200..399`, `401`, or `403` within `readyTimeoutSec` (Traefik `404` responses during route discovery are retried).
-- Warm re-sync completes rapidly without full rebuild and keeps the lease reachable.
-- Teardown (`docker compose down -v --remove-orphans` + directory removal) leaves zero containers, zero remote run directories, and returns `404` / unreachable on the torn-down preview URLs.
+See [Preview hosting](../../docs/preview-hosting.md) for host setup and troubleshooting.

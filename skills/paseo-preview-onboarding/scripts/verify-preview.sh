@@ -5,10 +5,10 @@ SSH_HOST="${SSH_HOST:-}"
 PREVIEW_DOMAIN="${PREVIEW_DOMAIN:-}"
 NETWORK_NAME="${NETWORK_NAME:-}"
 COMPOSE_FILE="${COMPOSE_FILE:-}"
-SERVICE="${SERVICE:-web}"
-PORT="${PORT:-3000}"
-HEALTH_PATH="${HEALTH_PATH:-/}"
-READY_TIMEOUT="${READY_TIMEOUT:-90}"
+SERVICE="${SERVICE:-}"
+PORT="${PORT:-}"
+HEALTH_PATH="${HEALTH_PATH:-}"
+READY_TIMEOUT="${READY_TIMEOUT:-}"
 REMOTE_BASE_DIR="${REMOTE_BASE_DIR:-/var/tmp/paseo-factory-runs}"
 REPO_DIR="${REPO_DIR:-.}"
 
@@ -16,7 +16,9 @@ usage() {
   cat <<'EOF'
 Usage: verify-preview.sh [options]
 
-Language-agnostic dual-lease concurrency verification for Paseo Plus remote Docker previews.
+Dual-lease concurrency verification for Paseo Plus remote Docker previews.
+Reads .paseo-factory.json from --repo-dir when present (requires Node.js).
+Compose and probe options must agree with the project's preview settings if provided.
 
 Options (or matching environment variables):
   --ssh-host <host>          SSH host alias or user@host (required; env: SSH_HOST)
@@ -94,15 +96,108 @@ for cmd in ssh tar curl; do
   fi
 done
 
-if [ -z "$SSH_HOST" ]; then
-  printf 'Error: --ssh-host (or SSH_HOST) is required.\n' >&2
-  exit 2
-fi
+case "$SSH_HOST" in
+  ""|-*|*[!a-zA-Z0-9._@-]*|@*|*@|*@*@*|*@-*)
+    printf 'Error: --ssh-host (or SSH_HOST) must be an SSH alias or user@host.\n' >&2
+    exit 2
+    ;;
+esac
 
 if [ ! -d "$REPO_DIR" ]; then
   printf 'Error: repository directory does not exist: %s\n' "$REPO_DIR" >&2
   exit 2
 fi
+
+load_preview_config() {
+  node - "$1" <<'JS'
+const { readFileSync, lstatSync } = require("node:fs");
+const object = value => value !== null && typeof value === "object" && !Array.isArray(value);
+const integer = (value, min, max) => Number.isInteger(value) && value >= min && value <= max;
+
+try {
+  const path = process.argv[2];
+  if (!lstatSync(path).isFile()) throw new Error("expected a regular file");
+  const config = JSON.parse(readFileSync(path, "utf8"));
+  if (!object(config)) throw new Error("expected a JSON object");
+  const { version = 1, target = "auto", preview } = config;
+  if (version !== 1 || !["auto", "remote-docker"].includes(target)) {
+    throw new Error("expected version 1 and a remote Docker target");
+  }
+  if (!object(preview)) throw new Error("expected an explicit preview object");
+  const {
+    mode = "hot", composeFile = "docker-compose.yml", service = "web", port = 3000,
+    healthPath = "/", readyTimeoutSec = 45, devCommand, buildCommand, appBundlePath, syncExclude,
+  } = preview;
+  if (!["hot", "compose"].includes(mode)) throw new Error("expected hot or compose preview mode");
+  if (typeof composeFile !== "string" || !composeFile || /[\u0000-\u001f\u007f]/.test(composeFile)) {
+    throw new Error("invalid preview.composeFile");
+  }
+  if (typeof service !== "string" || !service || /[\u0000-\u001f\u007f]/.test(service)) {
+    throw new Error("invalid preview.service");
+  }
+  if (!integer(port, 1, 65535)) throw new Error("invalid preview.port");
+  if (typeof healthPath !== "string" || (healthPath && !healthPath.startsWith("/")) ||
+      /[\s\u0000-\u001f\u007f]/.test(healthPath)) throw new Error("invalid preview.healthPath");
+  if (!integer(readyTimeoutSec, 5, 300)) throw new Error("invalid preview.readyTimeoutSec");
+  if ([devCommand, buildCommand, appBundlePath].some(value => value !== undefined && typeof value !== "string") ||
+      devCommand?.includes("\0")) throw new Error("invalid preview command or app bundle");
+  if (syncExclude !== undefined && (!Array.isArray(syncExclude) || syncExclude.some(value => typeof value !== "string"))) {
+    throw new Error("invalid preview.syncExclude");
+  }
+  process.stdout.write([
+    mode, composeFile, service, port, healthPath || "/", readyTimeoutSec,
+    devCommand ? JSON.stringify(devCommand) : '""',
+  ].join("\n"));
+} catch (error) {
+  const reason = error instanceof SyntaxError ? "invalid JSON" : error.code ? "unable to read config" : error.message;
+  process.stderr.write(`Error: .paseo-factory.json: ${reason}\n`);
+  process.exitCode = 2;
+}
+JS
+}
+
+PREVIEW_MODE=compose
+DEV_COMMAND_JSON='""'
+CONFIG_PATH="${REPO_DIR}/.paseo-factory.json"
+if [ -e "$CONFIG_PATH" ] || [ -L "$CONFIG_PATH" ]; then
+  if ! command -v node >/dev/null 2>&1; then
+    printf 'Error: Node.js is required to read .paseo-factory.json.\n' >&2
+    exit 2
+  fi
+  config_values=$(load_preview_config "$CONFIG_PATH")
+  {
+    IFS= read -r PREVIEW_MODE
+    IFS= read -r config_compose
+    IFS= read -r config_service
+    IFS= read -r config_port
+    IFS= read -r config_health
+    IFS= read -r config_timeout
+    IFS= read -r DEV_COMMAND_JSON
+  } <<EOF
+$config_values
+EOF
+  if [ "${COMPOSE_FILE:-$config_compose}" != "$config_compose" ] ||
+     [ "${SERVICE:-$config_service}" != "$config_service" ] ||
+     [ "${PORT:-$config_port}" != "$config_port" ] ||
+     [ "${HEALTH_PATH:-$config_health}" != "$config_health" ] ||
+     [ "${READY_TIMEOUT:-$config_timeout}" != "$config_timeout" ]; then
+    printf 'Error: Compose or probe options conflict with .paseo-factory.json.\n' >&2
+    exit 2
+  fi
+  COMPOSE_FILE="$config_compose"
+  SERVICE="$config_service"
+  PORT="$config_port"
+  HEALTH_PATH="$config_health"
+  READY_TIMEOUT="$config_timeout"
+  if [ "$READY_TIMEOUT" -gt 180 ]; then
+    READY_TIMEOUT=180
+  fi
+fi
+
+SERVICE="${SERVICE:-web}"
+PORT="${PORT:-3000}"
+HEALTH_PATH="${HEALTH_PATH:-/}"
+READY_TIMEOUT="${READY_TIMEOUT:-90}"
 
 if [ -z "$COMPOSE_FILE" ]; then
   if [ -f "${REPO_DIR}/compose.yaml" ]; then
@@ -124,6 +219,11 @@ case "$COMPOSE_FILE" in
     ;;
 esac
 
+if [ ! -f "${REPO_DIR}/${COMPOSE_FILE}" ]; then
+  printf 'Error: compose file does not exist: %s\n' "$COMPOSE_FILE" >&2
+  exit 2
+fi
+
 case "$SERVICE" in
   ""|*[!a-zA-Z0-9._-]*)
     printf 'Error: invalid service name: %s\n' "$SERVICE" >&2
@@ -132,14 +232,18 @@ case "$SERVICE" in
 esac
 
 case "$PORT" in
-  ""|*[!0-9]*)
+  ""|*[!0-9]*|0*)
     printf 'Error: invalid port: %s\n' "$PORT" >&2
     exit 2
     ;;
 esac
+if [ "${#PORT}" -gt 5 ] || [ "$PORT" -gt 65535 ]; then
+  printf 'Error: invalid port: %s\n' "$PORT" >&2
+  exit 2
+fi
 
 case "$READY_TIMEOUT" in
-  ""|*[!0-9]*)
+  ""|*[!0-9]*|0[0-9]*|???????*)
     printf 'Error: invalid ready timeout: %s\n' "$READY_TIMEOUT" >&2
     exit 2
     ;;
@@ -168,6 +272,12 @@ if [ -n "$NETWORK_NAME" ]; then
 fi
 
 PREVIEW_DOMAIN=$(printf '%s' "$PREVIEW_DOMAIN" | sed 's/^\*\.//; s/^\.*//; s/\.*$//')
+case "$PREVIEW_DOMAIN" in
+  *[!a-zA-Z0-9.-]*|*..*|-*|*-)
+    printf 'Error: invalid preview domain.\n' >&2
+    exit 2
+    ;;
+esac
 case "$HEALTH_PATH" in
   /*) ;;
   *) HEALTH_PATH="/${HEALTH_PATH}" ;;
@@ -220,6 +330,12 @@ EOF
     labels:
       - "paseo.factory.lease=${slug}"
 EOF
+  fi
+  if [ "$PREVIEW_MODE" = hot ]; then
+    printf '    volumes:\n      - %s/%s:/workspace\n' "$REMOTE_BASE_DIR" "$slug"
+    if [ "$DEV_COMMAND_JSON" != '""' ]; then
+      printf '    command: ["/bin/sh", "-lc", %s]\n' "$DEV_COMMAND_JSON"
+    fi
   fi
   if [ -n "$NETWORK_NAME" ]; then
     printf '    networks:\n'
@@ -290,7 +406,7 @@ probe_url_until_ready() {
   url="$1"
   deadline=$(( $(date +%s) + READY_TIMEOUT ))
   while [ "$(date +%s)" -le "$deadline" ]; do
-    code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 3 "${url}${HEALTH_PATH}" 2>/dev/null || printf '000')
+    code=$(curl -sS --globoff -o /dev/null -w '%{http_code}' --max-time 3 -- "${url}${HEALTH_PATH}" 2>/dev/null) || code=000
     case "$code" in
       2[0-9][0-9]|3[0-9][0-9]|401|403)
         printf '%s\n' "$code"
@@ -325,7 +441,7 @@ verify_zero_residue() {
     printf 'Error: remote directory still exists after teardown: %s\n' "$remote_dir" >&2
     return 1
   fi
-  code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 3 "${url}${HEALTH_PATH}" 2>/dev/null || printf '000')
+  code=$(curl -sS --globoff -o /dev/null -w '%{http_code}' --max-time 3 -- "${url}${HEALTH_PATH}" 2>/dev/null) || code=000
   if [ -n "$PREVIEW_DOMAIN" ]; then
     if [ "$code" != "404" ] && [ "$code" != "000" ]; then
       printf 'Error: expected 404 or unreachable after teardown for %s, got HTTP %s\n' "$url" "$code" >&2

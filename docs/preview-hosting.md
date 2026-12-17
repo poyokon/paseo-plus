@@ -209,11 +209,12 @@ Best for apps with no persistent database (or backed by mock fixtures).
     "service": "web",
     "port": 5173,
     "healthPath": "/",
-    "readyTimeoutSec": 45,
-    "devCommand": "npm run dev -- --host 0.0.0.0 --port 5173"
+    "readyTimeoutSec": 45
   }
 }
 ```
+
+The stateless template's Compose command installs dependencies with `npm ci` before starting the dev server. In hot mode, setting `preview.devCommand` replaces the entire Compose command, so any custom command must include the required setup.
 
 Key requirements:
 - Bind the server to `0.0.0.0`, never `127.0.0.1`.
