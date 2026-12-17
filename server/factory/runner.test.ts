@@ -66,6 +66,7 @@ type TurnScript = (ctx: TurnContext) => Promise<TurnOutcome | void>;
 type CreatedAgentRecord = {
   agentId: string;
   slot: FactorySlot;
+  background: boolean;
   labels: Record<string, string>;
   config: {
     provider: string;
@@ -214,6 +215,7 @@ function createFakePaseo(
         agents: {
           create: async (options: {
             agentId: string;
+            background: boolean;
             config: CreatedAgentRecord["config"];
             labels: Record<string, string>;
             prompt: string;
@@ -234,6 +236,7 @@ function createFakePaseo(
             createdAgents.push({
               agentId: state.id,
               slot,
+              background: options.background,
               labels: { ...options.labels },
               config: structuredClone(options.config),
               prompts: [],
@@ -512,8 +515,11 @@ test("end-to-end structured tool flow with double confirmation, plan_mode=false,
   assert.deepEqual(ready.review?.advisories, ["P2: consider extracting helper"]);
 
   assert.equal(createdAgents.length, 3);
+  assert.deepEqual(createdAgents.map((agent) => agent.slot), ["planner", "builder", "reviewer"]);
   for (const agent of createdAgents) {
+    assert.equal(agent.background, false, `${agent.slot} should be visible in its workspace`);
     assert.equal(agent.labels[FACTORY_RUN_LABEL], started.id);
+    assert.equal(agent.labels[FACTORY_SLOT_LABEL], agent.slot);
     if (agent.config.provider.startsWith("codex/")) {
       assert.equal(agent.config.options?.plan_mode, false, `plan_mode must be forced false for codex ${agent.slot}`);
     } else {

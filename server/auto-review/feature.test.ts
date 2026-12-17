@@ -1194,6 +1194,18 @@ test("directory and extensionless targets cannot authorize pathless or broader i
   assert.equal(f.history()[0].backend, "guardian");
 });
 
+for (const allowHigh of [false, true]) {
+  test(`foreground factory workers skip ordinary review (allowExplicitHighRisk=${allowHigh})`, async t => {
+    const f = fixture(async () => ({ decision: "allow", authorization: "explicit", risk: allowHigh ? "high" : "low" }));
+    t.after(f.dispose);
+    if (allowHigh) f.settings.values.allowExplicitHighRisk = true;
+    f.snapshot.labels["paseo-plus.factory-run"] = "run";
+    f.setRequest(command("git status"));
+    await f.start();
+    assert.deepEqual({ reviews: f.reviews.length, responses: f.responses.length }, { reviews: 0, responses: 0 });
+  });
+}
+
 test("only the exact live factory turn may submit authorized local checks for review", async () => {
   for (const scenario of ["valid", "changed", "expired", "foreign", "compound", "push", "restricted", "disabled", "plan", "extra-flag"]) {
     let active = true;
