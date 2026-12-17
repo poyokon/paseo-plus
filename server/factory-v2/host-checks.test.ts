@@ -671,3 +671,107 @@ test("probeDockerEnvironment checks local and SSH Docker environments safely wit
     await manager.close();
   }
 });
+
+test("HostChecksManager forwards networkName to compose override and probes wildcard DNS and external network", async () => {
+  const root = await mkdtemp(join(tmpdir(), "paseo-v2-network-"));
+  const repoDir = join(root, "repo");
+  const reportsRoot = join(root, "reports");
+  await mkdir(repoDir);
+  await initGitRepo(repoDir);
+  await writeFile(join(repoDir, "compose.yaml"), "services:\n  web:\n    image: node:22-alpine\n", "utf8");
+  await writeFile(
+    join(repoDir, ".paseo-factory.json"),
+    JSON.stringify({
+      version: 1,
+      target: "remote-docker",
+      preview: {
+        mode: "compose",
+        composeFile: "compose.yaml",
+        service: "web",
+        port: 5173,
+        readyTimeoutSec: 60,
+      },
+    }),
+    "utf8",
+  );
+
+  let capturedOverride = "";
+  let missingNetwork = false;
+  let dnsIps: string[] = ["203.0.113.10"];
+
+  const manager = new HostChecksManager({
+    reportsRoot,
+    now: () => "2026-12-17T08:30:00.000Z",
+    lookup: async () => dnsIps,
+    execFile: async (file, args, options) => {
+      if (file === "git" || file === "tar") {
+        return execFileAsync(file, [...args], { cwd: options?.cwd });
+      }
+      if (file === "ssh" && args[0] === "-G") {
+        return { stdout: "hostname 203.0.113.10\n", stderr: "" };
+      }
+      if (file === "ssh" && args.some((arg) => arg.includes("compose.paseo.override.yml") && arg.includes("cat >"))) {
+        capturedOverride = options?.input?.toString("utf8") ?? "";
+        return { stdout: "", stderr: "" };
+      }
+      if (file === "ssh" && args.some((arg) => arg.includes("docker network inspect"))) {
+        if (missingNetwork) {
+          throw new Error("Error: No such network");
+        }
+        return { stdout: "", stderr: "" };
+      }
+      return { stdout: "28.0.1\n2.34.0\n", stderr: "" };
+    },
+  });
+
+  const envConfig = {
+    id: "preview-1",
+    name: "preview-host",
+    role: "preview" as const,
+    mode: "ssh" as const,
+    sshHost: "preview-host",
+    baseDir: "/var/tmp/paseo-factory-runs",
+    previewDomain: "preview.example.local",
+    composeFile: "compose.yaml",
+    networkName: "paseo-preview-shared",
+    notes: "",
+    ttlMinutes: 120,
+  };
+
+  try {
+    const synced = await manager.syncHybridPreview({
+      runId: "run-net-1",
+      cwd: repoDir,
+      settings: FactoryV2SettingsSchema.parse({ dockerEnvironments: [envConfig] }),
+    });
+    assert.equal(synced.status, "ready");
+    assert.equal(synced.url, "http://run-net-1.preview.example.local");
+    assert.match(capturedOverride, /traefik\.docker\.network=paseo-preview-shared/);
+    assert.match(capturedOverride, /networks:\n  paseo-preview-shared:\n    external: true/);
+
+    const okProbe = await manager.probeDockerEnvironment(envConfig);
+    assert.equal(okProbe.ok, true);
+    assert.deepEqual(okProbe.warnings, []);
+    assert.match(okProbe.message, /DNS \*\.preview\.example\.local → 203\.0\.113\.10/);
+    assert.match(okProbe.message, /网络 paseo-preview-shared/);
+
+    dnsIps = ["198.18.0.77"];
+    missingNetwork = true;
+    const warnProbe = await manager.probeDockerEnvironment(envConfig);
+    assert.equal(warnProbe.ok, true);
+    assert.equal(warnProbe.warnings.length, 2);
+    assert.ok(warnProbe.warnings.some((item) => item.includes("docker network create paseo-preview-shared")));
+    assert.ok(warnProbe.warnings.some((item) => item.includes("Fake-IP") && item.includes("198.18.0.0/15")));
+    assert.match(warnProbe.message, /告警/);
+
+    dnsIps = ["203.0.113.88"];
+    missingNetwork = false;
+    const mismatchProbe = await manager.probeDockerEnvironment(envConfig);
+    assert.equal(mismatchProbe.ok, true);
+    assert.equal(mismatchProbe.warnings.length, 1);
+    assert.match(mismatchProbe.warnings[0]!, /不匹配/);
+  } finally {
+    await manager.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});

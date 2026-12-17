@@ -183,6 +183,7 @@ function DockerEnvEditor({
         composeVersion: null,
         durationMs: 0,
         message: error instanceof Error ? error.message : "连通测试失败",
+        warnings: [],
         checkedAt: new Date().toISOString(),
       });
     } finally {
@@ -405,7 +406,7 @@ function DockerEnvEditor({
       {probeResult ? (
         <Notice
           theme={theme}
-          tone={probeResult.ok ? "success" : "danger"}
+          tone={!probeResult.ok ? "danger" : (probeResult.warnings?.length ?? 0) > 0 ? "warning" : "success"}
           message={`${probeResult.message}${probeResult.durationMs > 0 ? ` (${probeResult.durationMs}ms)` : ""}`}
         />
       ) : null}
@@ -581,12 +582,12 @@ function DockerRoleGroup({
               {probe ? (
                 <Text
                   style={{
-                    color: probe.ok ? t.success : t.danger,
+                    color: !probe.ok ? t.danger : (probe.warnings?.length ?? 0) > 0 ? t.warning : t.success,
                     fontSize: 12,
                     fontWeight: "500",
                   }}
                 >
-                  {probe.ok ? "✓ " : "✗ "}
+                  {!probe.ok ? "✗ " : (probe.warnings?.length ?? 0) > 0 ? "⚠ " : "✓ "}
                   {probe.message}
                   {probe.durationMs > 0 ? ` (${probe.durationMs}ms)` : ""}
                 </Text>
@@ -654,6 +655,7 @@ export function FactoryV2SettingsScreen({ theme, layout }: PluginSurfaceProps) {
           composeVersion: null,
           durationMs: 0,
           message: error instanceof Error ? error.message : "连通测试失败",
+          warnings: [],
           checkedAt: new Date().toISOString(),
         },
       }));

@@ -35,9 +35,15 @@ import {
   type ResolvedPreviewPlan,
 } from "../factory/preview-config";
 import {
+  defaultDnsLookup,
   defaultRemoteExec,
+  normalizeDockerNetworkName,
+  parseRemoteDockerTarget,
+  parseSshConfigHostname,
+  probeWildcardDomain,
   RemoteDockerRuntime,
   RemoteLeaseError,
+  type DnsLookupFn,
   type RemoteExecFn,
 } from "../factory/remote-docker";
 
@@ -304,6 +310,7 @@ export type HostChecksManagerDeps = {
   reportsRoot?: string;
   fetch?: HostChecksFetch;
   execFile?: RemoteExecFn;
+  lookup?: DnsLookupFn;
   defaultTimeoutMs?: number;
 };
 
@@ -1121,6 +1128,7 @@ function toLegacyRemoteSettings(dockerEnv: FactoryV2DockerEnv): FactorySettings 
     previewRuntimeMode: "remote-docker",
     remoteDockerHost: dockerEnv.sshHost,
     remotePreviewDomain: dockerEnv.previewDomain,
+    remoteNetworkName: dockerEnv.networkName,
     remoteBaseDir: dockerEnv.baseDir || "/var/tmp/paseo-factory-runs",
     previewTtlMinutes: dockerEnv.ttlMinutes,
   });
@@ -1417,6 +1425,7 @@ export async function collectWorktreeDiff(options: WorktreeDiffOptions): Promise
 export class HostChecksManager {
   private readonly now: () => string;
   private readonly execImpl: RemoteExecFn;
+  private readonly lookupImpl: DnsLookupFn;
   private readonly defaultTimeoutMs: number;
   private readonly localRuntime: LocalPreviewRuntime;
   private readonly remoteDocker: RemoteDockerRuntime;
@@ -1425,6 +1434,7 @@ export class HostChecksManager {
   constructor(deps: HostChecksManagerDeps = {}) {
     this.now = deps.now ?? (() => new Date().toISOString());
     this.execImpl = deps.execFile ?? defaultRemoteExec;
+    this.lookupImpl = deps.lookup ?? defaultDnsLookup;
     this.defaultTimeoutMs = deps.defaultTimeoutMs ?? DEFAULT_CHECK_TIMEOUT_MS;
     this.localRuntime = new LocalPreviewRuntime({
       now: this.now,
@@ -1434,6 +1444,7 @@ export class HostChecksManager {
     this.remoteDocker = new RemoteDockerRuntime({
       execFile: this.execImpl,
       fetch: deps.fetch,
+      lookup: this.lookupImpl,
       now: this.now,
     });
   }
@@ -1737,11 +1748,74 @@ export class HostChecksManager {
         dockerVersion = parsed.dockerVersion;
         composeVersion = parsed.composeVersion;
       }
-      const durationMs = Math.max(0, Date.now() - startedAt);
+      const warnings: string[] = [];
       const summaryParts = [
         dockerVersion ? `Docker ${dockerVersion}` : "Docker 可用",
         composeVersion ? `Compose ${composeVersion}` : null,
-      ].filter(Boolean);
+      ].filter((part): part is string => Boolean(part));
+
+      if (env.networkName.trim()) {
+        try {
+          const network = normalizeDockerNetworkName(env.networkName);
+          if (env.mode === "local") {
+            try {
+              await this.execImpl("docker", ["network", "inspect", network], { timeout: 10_000 });
+              summaryParts.push(`网络 ${network}`);
+            } catch {
+              warnings.push(`本机 Docker 外部网络 "${network}" 不存在，请先执行：docker network create ${network}`);
+            }
+          } else {
+            try {
+              await this.execImpl(
+                "ssh",
+                [
+                  "-o",
+                  "BatchMode=yes",
+                  "-o",
+                  "ConnectTimeout=10",
+                  "--",
+                  target,
+                  `docker network inspect '${network}' >/dev/null 2>&1`,
+                ],
+                { timeout: 10_000 },
+              );
+              summaryParts.push(`网络 ${network}`);
+            } catch {
+              warnings.push(`远端 Docker 外部网络 "${network}" 不存在，请在宿主机执行：docker network create ${network}`);
+            }
+          }
+        } catch (error) {
+          warnings.push(errorMessage(error));
+        }
+      }
+
+      if (env.mode === "ssh" && env.previewDomain.trim()) {
+        let sshDestination = target;
+        let fallbackHost = target;
+        try {
+          const parsedTarget = parseRemoteDockerTarget(target);
+          sshDestination = parsedTarget.sshDestination;
+          fallbackHost = parsedTarget.hostname;
+        } catch {}
+        let resolvedHost = fallbackHost;
+        try {
+          const sshCfg = await this.execImpl("ssh", ["-G", "--", sshDestination], { timeout: 5_000 });
+          resolvedHost = parseSshConfigHostname(sshCfg.stdout) ?? fallbackHost;
+        } catch {}
+        const dnsProbe = await probeWildcardDomain({
+          domain: env.previewDomain,
+          expectedHost: resolvedHost,
+          lookup: this.lookupImpl,
+        });
+        if (dnsProbe.summary) {
+          summaryParts.push(dnsProbe.summary);
+        }
+        warnings.push(...dnsProbe.warnings);
+      }
+
+      const durationMs = Math.max(0, Date.now() - startedAt);
+      const baseMessage = `连通成功 · ${summaryParts.join(" · ")}`;
+      const message = warnings.length > 0 ? `${baseMessage} · 告警：${warnings.join("；")}` : baseMessage;
       return FactoryV2DockerProbeResultSchema.parse({
         ok: true,
         envId: env.id,
@@ -1750,7 +1824,8 @@ export class HostChecksManager {
         dockerVersion,
         composeVersion,
         durationMs,
-        message: `连通成功 · ${summaryParts.join(" · ")}`,
+        message,
+        warnings,
         checkedAt: this.now(),
       });
     } catch (error) {

@@ -1,6 +1,8 @@
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { execFile, spawn } from "node:child_process";
+import { lookup as dnsLookup } from "node:dns/promises";
 import { readFile } from "node:fs/promises";
+import { isIP } from "node:net";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import {
@@ -25,6 +27,7 @@ const REBUILD_TRIGGER_BASENAMES = new Set([
   "Dockerfile",
   "docker-compose.yml",
   "compose.yml",
+  "compose.yaml",
   "package.json",
   "package-lock.json",
   "pnpm-lock.yaml",
@@ -143,6 +146,110 @@ export async function computeDependencyHash(cwd: string, files: readonly string[
   return hash.digest("hex").slice(0, 16);
 }
 
+export type DnsLookupFn = (hostname: string) => Promise<readonly string[]>;
+
+export async function defaultDnsLookup(hostname: string): Promise<string[]> {
+  const records = await dnsLookup(hostname, { all: true });
+  return records.map(entry => entry.address);
+}
+
+const SAFE_DOCKER_NETWORK_RE = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/;
+const SAFE_DOMAIN_RE = /^[a-zA-Z0-9](?:[a-zA-Z0-9.-]*[a-zA-Z0-9])?$/;
+
+export function normalizeDockerNetworkName(raw?: string): string {
+  const trimmed = raw?.trim() ?? "";
+  if (!trimmed) return "";
+  if (!SAFE_DOCKER_NETWORK_RE.test(trimmed)) {
+    throw new Error("Docker 外部网络名称包含非法字符（仅允许字母、数字、下划线、点或连字符，且以字母或数字开头）");
+  }
+  return trimmed;
+}
+
+export function clampReadyTimeoutSec(timeoutSec: number): number {
+  if (!Number.isFinite(timeoutSec)) return 45;
+  return Math.max(5, Math.min(timeoutSec, 180));
+}
+
+export function isFakeIpAddress(ip: string): boolean {
+  const normalized = ip.trim().toLowerCase().replace(/^::ffff:/, "");
+  const parts = normalized.split(".");
+  if (parts.length !== 4) return false;
+  const nums = parts.map(part => (/^\d{1,3}$/.test(part) ? Number(part) : -1));
+  if (nums.some(num => num < 0 || num > 255)) return false;
+  return nums[0] === 198 && (nums[1] === 18 || nums[1] === 19);
+}
+
+export async function probeWildcardDomain(options: {
+  domain: string;
+  expectedHost?: string | null;
+  lookup?: DnsLookupFn;
+  probeLabel?: string;
+}): Promise<{
+  probeHost: string | null;
+  resolvedIps: string[];
+  warnings: string[];
+  summary: string | null;
+}> {
+  const cleanDomain = options.domain.trim().replace(/^\*\./, "").replace(/^\.+|\.+$/g, "");
+  if (!cleanDomain) {
+    return { probeHost: null, resolvedIps: [], warnings: [], summary: null };
+  }
+  if (!SAFE_DOMAIN_RE.test(cleanDomain) || cleanDomain.includes("..")) {
+    return {
+      probeHost: null,
+      resolvedIps: [],
+      warnings: [`预览域名格式无效（${cleanDomain}），请填写合法域名（例如 preview.example.local）`],
+      summary: null,
+    };
+  }
+  const label = options.probeLabel ?? `paseo-probe-${randomBytes(4).toString("hex")}`;
+  const probeHost = `${label}.${cleanDomain}`;
+  const lookupImpl = options.lookup ?? defaultDnsLookup;
+  let ips: string[];
+  try {
+    const rawIps = await lookupImpl(probeHost);
+    ips = [...new Set(rawIps.map(item => item.trim()).filter(Boolean))];
+  } catch {
+    return {
+      probeHost,
+      resolvedIps: [],
+      warnings: [
+        `泛域名解析失败（${probeHost} 无法解析），请检查 *.${cleanDomain} DNS 泛解析或路由器 DNS Rebind 保护设置`,
+      ],
+      summary: null,
+    };
+  }
+  if (ips.length === 0) {
+    return {
+      probeHost,
+      resolvedIps: [],
+      warnings: [
+        `泛域名解析返回空记录（${probeHost}），请检查 *.${cleanDomain} DNS 泛解析配置`,
+      ],
+      summary: null,
+    };
+  }
+  const warnings: string[] = [];
+  const fakeIps = ips.filter(isFakeIpAddress);
+  if (fakeIps.length > 0) {
+    warnings.push(
+      `泛域名 ${probeHost} 落入代理 Fake-IP 网段（${fakeIps.join(", ")}，198.18.0.0/15），请将 *.${cleanDomain} 加入代理直连/fake-ip-filter 白名单`,
+    );
+  }
+  const expectedIp = options.expectedHost?.trim() ?? "";
+  if (fakeIps.length === 0 && expectedIp && isIP(expectedIp) !== 0 && !ips.includes(expectedIp)) {
+    warnings.push(
+      `泛域名 ${probeHost} 解析为 ${ips.join(", ")}，与目标主机 IP（${expectedIp}）不匹配，请检查 *.${cleanDomain} 泛解析指向`,
+    );
+  }
+  return {
+    probeHost,
+    resolvedIps: ips,
+    warnings,
+    summary: warnings.length === 0 ? `DNS *.${cleanDomain} → ${ips[0]}` : null,
+  };
+}
+
 export function buildRemoteComposeOverride(options: {
   slug: string;
   service: string;
@@ -151,12 +258,14 @@ export function buildRemoteComposeOverride(options: {
   remoteRunDir: string;
   devCommand?: string;
   previewDomain?: string;
+  networkName?: string;
 }): string {
+  const network = normalizeDockerNetworkName(options.networkName);
   const lines = [
     "services:",
     `  ${options.service}:`,
   ];
-  const domain = options.previewDomain?.trim().replace(/^\.+|\.+$/g, "") ?? "";
+  const domain = options.previewDomain?.trim().replace(/^\*\./, "").replace(/^\.+|\.+$/g, "") ?? "";
   if (domain) {
     const router = `paseo-${options.slug}`;
     const host = `${options.slug}.${domain}`;
@@ -165,6 +274,9 @@ export function buildRemoteComposeOverride(options: {
     lines.push('      - "traefik.enable=true"');
     lines.push(`      - "traefik.http.routers.${router}.rule=Host(\`${host}\`)"`);
     lines.push(`      - "traefik.http.services.${router}.loadbalancer.server.port=${options.port}"`);
+    if (network) {
+      lines.push(`      - "traefik.docker.network=${network}"`);
+    }
     lines.push(`      - "paseo.factory.lease=${options.slug}"`);
   } else {
     lines.push("    ports: !override");
@@ -179,6 +291,16 @@ export function buildRemoteComposeOverride(options: {
       lines.push(`    command: ["/bin/sh", "-lc", ${JSON.stringify(options.devCommand)}]`);
     }
   }
+  if (network) {
+    lines.push("    networks:");
+    if (network !== "default") {
+      lines.push("      default: {}");
+    }
+    lines.push(`      ${network}: {}`);
+    lines.push("networks:");
+    lines.push(`  ${network}:`);
+    lines.push("    external: true");
+  }
   return lines.join("\n") + "\n";
 }
 
@@ -188,12 +310,14 @@ export function buildReleaseComposeOverride(options: {
   port: number;
   hostPort?: number;
   domain?: string;
+  networkName?: string;
 }): string {
+  const network = normalizeDockerNetworkName(options.networkName);
   const lines = [
     "services:",
     `  ${options.service}:`,
   ];
-  const domain = options.domain?.trim().replace(/^\.+|\.+$/g, "") ?? "";
+  const domain = options.domain?.trim().replace(/^\*\./, "").replace(/^\.+|\.+$/g, "") ?? "";
   if (domain) {
     const router = `paseo-demo-${options.slug}`;
     lines.push("    ports: !reset []");
@@ -201,6 +325,9 @@ export function buildReleaseComposeOverride(options: {
     lines.push('      - "traefik.enable=true"');
     lines.push(`      - "traefik.http.routers.${router}.rule=Host(\`${domain}\`)"`);
     lines.push(`      - "traefik.http.services.${router}.loadbalancer.server.port=${options.port}"`);
+    if (network) {
+      lines.push(`      - "traefik.docker.network=${network}"`);
+    }
     lines.push(`      - "paseo.factory.release=${options.slug}"`);
   } else {
     if (options.hostPort) {
@@ -209,6 +336,16 @@ export function buildReleaseComposeOverride(options: {
     }
     lines.push("    labels:");
     lines.push(`      - "paseo.factory.release=${options.slug}"`);
+  }
+  if (network) {
+    lines.push("    networks:");
+    if (network !== "default") {
+      lines.push("      default: {}");
+    }
+    lines.push(`      ${network}: {}`);
+    lines.push("networks:");
+    lines.push(`  ${network}:`);
+    lines.push("    external: true");
   }
   return lines.join("\n") + "\n";
 }
@@ -260,7 +397,7 @@ function parseMappedPort(output: string): number | null {
   return match ? Number(match[1]) : null;
 }
 
-function parseSshConfigHostname(output: string): string | null {
+export function parseSshConfigHostname(output: string): string | null {
   for (const line of output.split(/\r?\n/)) {
     const match = /^hostname\s+(\S+)$/i.exec(line.trim());
     if (match) return match[1];
@@ -286,26 +423,42 @@ export class RemoteLeaseError extends Error {
 export class RemoteDockerRuntime {
   private readonly execImpl: RemoteExecFn;
   private readonly fetchImpl?: RemoteFetchFn;
+  private readonly lookupImpl: DnsLookupFn;
   private readonly now: () => string;
+  private readonly nowMs: () => number;
+  private readonly sleep: (ms: number) => Promise<void>;
+  private readonly pollIntervalMs: number;
   private readonly depHashes = new Map<string, string>();
   private readonly syncedFiles = new Map<string, string[]>();
   private readonly readyLeases = new Set<string>();
 
-  constructor(deps: { execFile?: RemoteExecFn; fetch?: RemoteFetchFn; now?: () => string } = {}) {
+  constructor(deps: {
+    execFile?: RemoteExecFn;
+    fetch?: RemoteFetchFn;
+    lookup?: DnsLookupFn;
+    now?: () => string;
+    nowMs?: () => number;
+    sleep?: (ms: number) => Promise<void>;
+    pollIntervalMs?: number;
+  } = {}) {
     this.execImpl = deps.execFile ?? defaultRemoteExec;
     this.fetchImpl = deps.fetch;
+    this.lookupImpl = deps.lookup ?? defaultDnsLookup;
     this.now = deps.now ?? (() => new Date().toISOString());
+    this.nowMs = deps.nowMs ?? (() => Date.now());
+    this.sleep = deps.sleep ?? (ms => new Promise(resolveWait => setTimeout(resolveWait, ms)));
+    this.pollIntervalMs = deps.pollIntervalMs ?? 300;
   }
 
   private async waitUntilReachable(url: string, timeoutSec: number): Promise<boolean> {
     if (!this.fetchImpl) return true;
-    const deadline = Date.now() + Math.max(2, Math.min(timeoutSec, 20)) * 1000;
-    while (Date.now() < deadline) {
+    const deadline = this.nowMs() + clampReadyTimeoutSec(timeoutSec) * 1000;
+    while (this.nowMs() < deadline) {
       try {
         const res = await this.fetchImpl(url, { method: "GET", signal: AbortSignal.timeout(2000) });
         if (res.status >= 200 && res.status < 500) return true;
       } catch {}
-      await new Promise(resolveWait => setTimeout(resolveWait, 300));
+      await this.sleep(this.pollIntervalMs);
     }
     return false;
   }
@@ -319,7 +472,10 @@ export class RemoteDockerRuntime {
     }
   }
 
-  async probe(remoteDockerHost: string): Promise<{ ok: boolean; summary: string; details: string[] }> {
+  async probe(
+    remoteDockerHost: string,
+    options: { previewDomain?: string; networkName?: string } = {},
+  ): Promise<{ ok: boolean; summary: string; details: string[]; warnings: string[] }> {
     try {
       const target = parseRemoteDockerTarget(remoteDockerHost);
       const browserHost = await this.resolveBrowserHost(target);
@@ -331,15 +487,57 @@ export class RemoteDockerRuntime {
       const lines = sshRes.stdout.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
       const engineVer = lines[0] || "unknown";
       const composeVer = lines[1] || "unknown";
+      const details = [
+        `传输方式：原生 SSH 直连（${target.sshUri}）`,
+        `解析预览主机：${browserHost}`,
+        `Docker Server: ${engineVer}`,
+        `Docker Compose: ${composeVer}`,
+      ];
+      const warnings: string[] = [];
+
+      if (options.networkName?.trim()) {
+        try {
+          const network = normalizeDockerNetworkName(options.networkName);
+          try {
+            await this.execImpl(
+              "ssh",
+              sshArgs(target, `docker network inspect '${network}' >/dev/null 2>&1`),
+              { timeout: 10_000 },
+            );
+            details.push(`Docker 外部网络：${network}（已存在）`);
+          } catch {
+            const msg = `远端 Docker 外部网络 "${network}" 不存在，请在宿主机执行：docker network create ${network}`;
+            warnings.push(msg);
+            details.push(`告警：${msg}`);
+          }
+        } catch (error) {
+          const msg = error instanceof Error ? error.message : String(error);
+          warnings.push(msg);
+          details.push(`告警：${msg}`);
+        }
+      }
+
+      if (options.previewDomain?.trim()) {
+        const dnsProbe = await probeWildcardDomain({
+          domain: options.previewDomain,
+          expectedHost: browserHost,
+          lookup: this.lookupImpl,
+        });
+        if (dnsProbe.summary) {
+          details.push(dnsProbe.summary);
+        }
+        for (const warning of dnsProbe.warnings) {
+          warnings.push(warning);
+          details.push(`告警：${warning}`);
+        }
+      }
+
+      const suffix = warnings.length > 0 ? `（发现 ${warnings.length} 项告警）` : "";
       return {
         ok: true,
-        summary: `已通过 SSH 连通 ${target.hostname}（Docker ${engineVer} · Compose ${composeVer}）`,
-        details: [
-          `传输方式：原生 SSH 直连（${target.sshUri}）`,
-          `解析预览主机：${browserHost}`,
-          `Docker Server: ${engineVer}`,
-          `Docker Compose: ${composeVer}`,
-        ],
+        summary: `已通过 SSH 连通 ${target.hostname}（Docker ${engineVer} · Compose ${composeVer}）${suffix}`,
+        details,
+        warnings,
       };
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
@@ -347,6 +545,7 @@ export class RemoteDockerRuntime {
         ok: false,
         summary: "远端 Docker 连接失败：" + message.slice(0, 140),
         details: [message],
+        warnings: [],
       };
     }
   }
@@ -404,6 +603,7 @@ export class RemoteDockerRuntime {
       remoteRunDir: remoteDir,
       devCommand: plan.config.preview?.devCommand,
       previewDomain: settings.remotePreviewDomain,
+      networkName: settings.remoteNetworkName,
     });
 
     await this.execImpl("ssh", sshArgs(target, `cat > '${remoteDir}/compose.paseo.override.yml'`), {
@@ -446,7 +646,7 @@ export class RemoteDockerRuntime {
         );
       }
 
-      const domain = settings.remotePreviewDomain.trim().replace(/^\.+|\.+$/g, "");
+      const domain = settings.remotePreviewDomain.trim().replace(/^\*\./, "").replace(/^\.+|\.+$/g, "");
       if (domain) {
         previewUrl = `http://${slug}.${domain}`;
       } else {
@@ -468,7 +668,7 @@ export class RemoteDockerRuntime {
 
       const healthPath = plan.config.preview?.healthPath || "/";
       const checkUrl = `${previewUrl}${healthPath.startsWith("/") ? healthPath : "/" + healthPath}`;
-      const reachable = await this.waitUntilReachable(checkUrl, plan.config.preview?.readyTimeoutSec ?? 15);
+      const reachable = await this.waitUntilReachable(checkUrl, plan.config.preview?.readyTimeoutSec ?? 45);
       if (!reachable) {
         throw new Error(`远端预览地址不可达（${checkUrl}），请确认容器内服务监听 0.0.0.0:${port}`);
       }
@@ -633,6 +833,7 @@ export class RemoteDockerRuntime {
       port,
       hostPort: releaseCfg?.hostPort,
       domain: releaseCfg?.domain,
+      networkName: settings.remoteNetworkName,
     });
     await this.execImpl("ssh", sshArgs(target, `cat > ${releaseDirExpr}/compose.paseo.release.override.yml`), {
       timeout: 15_000,

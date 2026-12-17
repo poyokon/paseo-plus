@@ -158,6 +158,7 @@ export const FactoryV2DockerProbeResultSchema = z.object({
   composeVersion: nullableString.default(null),
   durationMs: nonNegativeInt,
   message: z.string(),
+  warnings: z.array(z.string()).default([]),
   checkedAt: z.string(),
 });
 export type FactoryV2DockerProbeResult = z.infer<typeof FactoryV2DockerProbeResultSchema>;

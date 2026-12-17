@@ -721,6 +721,7 @@ export const FactorySettingsSchema = z.object({
   previewRuntimeMode: FactoryPreviewModeSchema.default("local"),
   remoteDockerHost: z.string().default(""),
   remotePreviewDomain: z.string().default(""),
+  remoteNetworkName: z.string().default(""),
   remoteBaseDir: z.string().default("/var/tmp/paseo-factory-runs"),
   releaseDockerHost: z.string().default(""),
   releaseBaseDir: z.string().default("~/paseo-factory-releases"),
