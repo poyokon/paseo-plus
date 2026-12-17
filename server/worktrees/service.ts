@@ -1,12 +1,13 @@
 import { createHash, randomUUID } from "node:crypto";
-import { lstat, realpath } from "node:fs/promises";
-import { isAbsolute, join, relative, sep } from "node:path";
+import { lstat, realpath, rmdir } from "node:fs/promises";
+import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
 import { isFactoryTerminalPhase, type FactoryRun } from "../../shared/factory";
 import {
   executeWorktreeCleanup, inspectWorktree, listWorktrees, prepareWorktreeCleanup, type WorktreeRow,
 } from "../../shared/worktrees";
 import { FACTORY_WORKSPACE_OWNER_KEY, verifyIsolatedWorktree } from "../factory/workspace-prep";
+import { getLocation } from "../location";
 import { listProjectRepositories } from "../repositories";
 import { git, protectedName, readCommand, registrations, remoteEvidence, unknownRemote } from "./git";
 
@@ -63,6 +64,17 @@ async function directoryIdentity(path: string) {
   return lstat(path).then(({ dev, ino }) => `${dev}:${ino}`).catch(() => null);
 }
 
+async function pruneEmptyParent(worktreePath: string, worktreeRoot: string | null) {
+  if (!worktreeRoot) return;
+  const parent = dirname(worktreePath);
+  if (parent === worktreeRoot || parent === worktreePath) return;
+  const parentStat = await lstat(parent).catch(() => null);
+  if (!parentStat || parentStat.isSymbolicLink() || !parentStat.isDirectory()) return;
+  const resolvedParent = await canonical(parent);
+  if (!resolvedParent || resolvedParent !== parent || dirname(resolvedParent) !== worktreeRoot) return;
+  await rmdir(resolvedParent).catch(() => undefined);
+}
+
 async function workingFiles(path: string) {
   const [status, index, staged, operationPaths] = await Promise.all([
     git(path, "-c", "core.fsmonitor=false", "-c", "core.ignoreStat=false", "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=matching", "--ignore-submodules=none"),
@@ -85,6 +97,7 @@ export function createWorktreeManager(
   readRuns: () => Promise<FactoryRun[]>,
   lookupRemote = remoteEvidence,
   remove = (root: string, path: string) => git(root, "worktree", "remove", "--", path),
+  readWorktreeRoot: () => Promise<string | null> = () => getLocation().then(({ root, defaultRoot }) => root ?? defaultRoot),
 ) {
   const confirmations = new Map<string, Confirmation>();
   let queue = Promise.resolve();
@@ -279,6 +292,11 @@ export function createWorktreeManager(
       const execution = queue.then(async () => {
         if (confirmation.expires < Date.now()) throw new Error("确认已过期，请重新检查");
         const results: Result[] = [];
+        let worktreeRootPromise: Promise<string | null> | undefined;
+        const resolveWorktreeRoot = () => (worktreeRootPromise ??= readWorktreeRoot().then(
+          (dir) => (dir ? canonical(dir) : null),
+          () => null,
+        ));
         for (const { check, deleteBranch } of confirmation.checks) {
           const { id, path, projectId } = check.row;
           let removalStarted = false;
@@ -309,6 +327,7 @@ export function createWorktreeManager(
             if (!removed) throw new Error("目录仍然存在");
             const archive = await paseo.workspaces.archive(fresh.owner.id);
             if (archive.error || !archive.archivedAt || archive.workspaceId !== fresh.owner.id) throw new Error("未确认归档");
+            await pruneEmptyParent(path, await resolveWorktreeRoot());
             let message = "已移除 Worktree 并归档工作区，会话历史已保留";
             if (deleteBranch && branch) {
               const latestRemote = await lookupRemote(root, branch, head!).catch(() => unknownRemote);
