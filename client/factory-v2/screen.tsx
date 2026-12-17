@@ -199,12 +199,14 @@ function KanbanTaskCard({
   theme,
   run,
   selected,
+  first = false,
   onSelect,
   onOpenChat,
 }: {
   theme: PluginTheme;
   run: FactoryRunV2;
   selected: boolean;
+  first?: boolean;
   onSelect(): void;
   onOpenChat?: () => void;
 }) {
@@ -213,7 +215,7 @@ function KanbanTaskCard({
   const stats = buildArtifactStatsV2(run);
   const projectLabel = run.projectName.trim().split("/").at(-1) || run.projectName.trim() || "项目";
   const timeLabel = formatCompactTimeV2(run.updatedAt);
-  const metaLabel = [projectLabel, timeLabel].filter(Boolean).join(" · ");
+  const metaLabel = [stats.teamPulse.roleLabel, projectLabel, timeLabel].filter(Boolean).join(" · ");
 
   return (
     <Pressable
@@ -221,15 +223,14 @@ function KanbanTaskCard({
       accessibilityState={{ selected }}
       onPress={onSelect}
       style={({ pressed }) => ({
-        backgroundColor: selected ? t.surface2 : pressed ? t.surface2 : t.surface1,
-        borderWidth: stroke.thin,
-        borderColor: t.border,
-        borderLeftWidth: selected ? 2 : stroke.thin,
-        borderLeftColor: selected ? alphaHex(t.foreground, 0.7) : t.border,
-        borderRadius: radius.medium,
-        paddingHorizontal: space.md,
+        backgroundColor: selected ? t.surface2 : pressed ? t.surface2 : "transparent",
+        borderTopWidth: first ? 0 : stroke.thin,
+        borderTopColor: t.border,
+        borderLeftWidth: selected ? 2 : 0,
+        borderLeftColor: selected ? alphaHex(t.foreground, 0.72) : "transparent",
+        paddingHorizontal: 14,
         paddingVertical: 11,
-        gap: 8,
+        gap: 6,
       })}
     >
       <View style={{ flexDirection: "row", alignItems: "flex-start", gap: space.sm }}>
@@ -240,7 +241,7 @@ function KanbanTaskCard({
           numberOfLines={2}
           style={{
             color: t.foreground,
-            fontSize: font.body,
+            fontSize: 13,
             lineHeight: 19,
             fontWeight: selected ? "700" : "600",
             flex: 1,
@@ -250,59 +251,44 @@ function KanbanTaskCard({
         </Text>
       </View>
 
-      <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: space.xs }}>
-        <View
-          style={{
-            backgroundColor: t.surface0,
-            borderWidth: stroke.thin,
-            borderColor: t.border,
-            paddingHorizontal: 7,
-            paddingVertical: 2,
-            borderRadius: radius.small,
-          }}
-        >
-          <Text style={{ color: t.muted, fontSize: 11, fontWeight: "500" }}>
-            {stats.teamPulse.roleLabel}
+      <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: space.xs, paddingLeft: 15 }}>
+        <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6, flex: 1, minWidth: 0 }}>
+          <Text numberOfLines={1} style={{ color: t.muted, fontSize: 11, flexShrink: 1, fontVariant: ["tabular-nums"] }}>
+            {metaLabel}
           </Text>
-        </View>
-        {run.executionKind === "git-code" && stats.fileCount > 0 ? (
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
-            <Text style={{ color: t.muted, fontSize: 11, fontVariant: ["tabular-nums"] }}>
-              {stats.fileCount}f
+          {run.executionKind === "git-code" && stats.fileCount > 0 ? (
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+              <Text style={{ color: t.muted, fontSize: 11, fontVariant: ["tabular-nums"] }}>
+                {stats.fileCount}f
+              </Text>
+              {stats.insertions > 0 ? (
+                <Text style={{ color: t.success, fontSize: 11, fontWeight: "600", fontVariant: ["tabular-nums"] }}>
+                  +{stats.insertions}
+                </Text>
+              ) : null}
+              {stats.deletions > 0 ? (
+                <Text style={{ color: t.danger, fontSize: 11, fontWeight: "600", fontVariant: ["tabular-nums"] }}>
+                  -{stats.deletions}
+                </Text>
+              ) : null}
+            </View>
+          ) : null}
+          {stats.totalChecks > 0 ? (
+            <Text
+              style={{
+                color: stats.checkBadgeTone === "success" ? t.success : stats.checkBadgeTone === "danger" ? t.danger : t.muted,
+                fontSize: 11,
+                fontWeight: "600",
+                fontVariant: ["tabular-nums"],
+              }}
+            >
+              {stats.checkBadgeLabel}
             </Text>
-            {stats.insertions > 0 ? (
-              <Text style={{ color: t.success, fontSize: 11, fontWeight: "600", fontVariant: ["tabular-nums"] }}>
-                +{stats.insertions}
-              </Text>
-            ) : null}
-            {stats.deletions > 0 ? (
-              <Text style={{ color: t.danger, fontSize: 11, fontWeight: "600", fontVariant: ["tabular-nums"] }}>
-                -{stats.deletions}
-              </Text>
-            ) : null}
-          </View>
-        ) : null}
-        {stats.totalChecks > 0 ? (
-          <Text
-            style={{
-              color: stats.checkBadgeTone === "success" ? t.success : stats.checkBadgeTone === "danger" ? t.danger : t.muted,
-              fontSize: 11,
-              fontWeight: "600",
-              fontVariant: ["tabular-nums"],
-            }}
-          >
-            {stats.checkBadgeLabel}
-          </Text>
-        ) : null}
-        {stats.previewUrl ? (
-          <Text style={{ color: t.foreground, fontSize: 11, fontWeight: "600" }}>● 预览</Text>
-        ) : null}
-      </View>
-
-      <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: space.xs }}>
-        <Text numberOfLines={1} style={{ color: t.muted, fontSize: 11, flexShrink: 1, fontVariant: ["tabular-nums"] }}>
-          {metaLabel}
-        </Text>
+          ) : null}
+          {stats.previewUrl ? (
+            <Text style={{ color: t.foreground, fontSize: 11, fontWeight: "600" }}>● 预览</Text>
+          ) : null}
+        </View>
         {onOpenChat ? (
           <Pressable
             accessibilityRole="button"
@@ -319,7 +305,7 @@ function KanbanTaskCard({
               flexDirection: "row",
               alignItems: "center",
               gap: 4,
-              paddingHorizontal: 8,
+              paddingHorizontal: 7,
               paddingVertical: 3,
               borderRadius: radius.small,
               borderWidth: stroke.thin,
@@ -441,18 +427,8 @@ function SelectedRunBenchPane({
   readOnly: boolean;
 }) {
   const { theme, layout, host, navigation } = props;
-  const t = createUiTokens(theme);
   const toast = useToast();
   const workspaceLayout = useWorkspaceLayout(run.workspaceId);
-  const projectLabel = run.projectName.trim().split("/").at(-1) || run.projectName.trim() || "项目";
-  const timeLabel = formatCompactTimeV2(run.updatedAt);
-  const subMeta = [
-    projectLabel,
-    run.branch ? run.branch.replace(/^factory\//, "") : null,
-    timeLabel,
-  ]
-    .filter(Boolean)
-    .join(" · ");
 
   function openAgent(agentId: string) {
     try {
@@ -478,36 +454,17 @@ function SelectedRunBenchPane({
       style={{ flex: 1 }}
       contentContainerStyle={{
         padding: layout.compact ? space.md : space.xl,
-        gap: space.md,
-        maxWidth: 820,
+        maxWidth: 860,
         width: "100%",
         alignSelf: "center",
       }}
     >
-      <View style={{ gap: 4 }}>
-        <Text
-          numberOfLines={2}
-          style={{
-            color: t.foreground,
-            fontSize: font.heading,
-            lineHeight: 24,
-            fontWeight: "700",
-          }}
-        >
-          {runTitleV2(run)}
-        </Text>
-        {subMeta ? (
-          <Text numberOfLines={1} style={{ color: t.muted, fontSize: font.small, fontVariant: ["tabular-nums"] }}>
-            {subMeta}
-          </Text>
-        ) : null}
-      </View>
-
       <FactoryV2ArtifactBench
         key={run.id}
         theme={theme}
         run={run}
         readOnly={readOnly}
+        showTitle
         onOpenAgent={openAgent}
       />
     </ScrollView>
@@ -536,34 +493,29 @@ function KanbanColumnView({
         borderWidth: stroke.thin,
         borderColor: t.border,
         borderRadius: radius.large,
-        padding: space.md,
-        gap: space.sm,
+        overflow: "hidden",
       }}
     >
       <View
         style={{
           flexDirection: "row",
           alignItems: "center",
-          gap: space.xs,
-          paddingBottom: 4,
+          justifyContent: "space-between",
+          paddingHorizontal: 14,
+          paddingVertical: 11,
+          borderBottomWidth: stroke.thin,
+          borderBottomColor: t.border,
         }}
       >
-        <StatusDot theme={theme} tone={column.tone} size={7} />
-        <Text style={{ color: t.foreground, fontSize: font.body, fontWeight: "700" }}>
-          {column.title}
-        </Text>
-        <View
-          style={{
-            backgroundColor: t.surface2,
-            paddingHorizontal: 7,
-            paddingVertical: 1,
-            borderRadius: 99,
-          }}
-        >
-          <Text style={{ color: t.muted, fontSize: 11, fontWeight: "600", fontVariant: ["tabular-nums"] }}>
-            {column.runs.length}
+        <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs }}>
+          <StatusDot theme={theme} tone={column.tone} size={7} />
+          <Text style={{ color: t.foreground, fontSize: 13, fontWeight: "700" }}>
+            {column.title}
           </Text>
         </View>
+        <Text style={{ color: t.muted, fontSize: 12, fontWeight: "600", fontVariant: ["tabular-nums"] }}>
+          {column.runs.length}
+        </Text>
       </View>
 
       {column.runs.length === 0 ? (
@@ -571,13 +523,14 @@ function KanbanColumnView({
           <Text style={{ color: t.muted, fontSize: font.small }}>暂无任务</Text>
         </View>
       ) : (
-        <View style={{ gap: space.sm }}>
-          {column.runs.map((run) => (
+        <View>
+          {column.runs.map((run, idx) => (
             <KanbanTaskCard
               key={run.id}
               theme={theme}
               run={run}
               selected={false}
+              first={idx === 0}
               onSelect={() => onSelect(run.id)}
               onOpenChat={() => onOpenChat(run)}
             />
@@ -683,18 +636,29 @@ export function FactoryV2OverviewScreen(props: PluginScreenProps) {
               </View>
               <Text style={{ color: t.muted, fontSize: 11 }}>{col.runs.length}</Text>
             </Pressable>
-            {!collapsed
-              ? col.runs.map((run) => (
+            {!collapsed ? (
+              <View
+                style={{
+                  backgroundColor: t.surface1,
+                  borderWidth: stroke.thin,
+                  borderColor: t.border,
+                  borderRadius: 10,
+                  overflow: "hidden",
+                }}
+              >
+                {col.runs.map((run, idx) => (
                   <KanbanTaskCard
                     key={run.id}
                     theme={theme}
                     run={run}
                     selected={effectiveSelectedId === run.id}
+                    first={idx === 0}
                     onSelect={() => handleSelect(run.id)}
                     onOpenChat={() => openRunChat(run)}
                   />
-                ))
-              : null}
+                ))}
+              </View>
+            ) : null}
           </View>
         );
       })}

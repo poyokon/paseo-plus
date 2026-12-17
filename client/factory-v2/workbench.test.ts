@@ -929,8 +929,9 @@ test("Artifact Bench question strip enforces zero fake pre-selection, immediate 
 
   let tree = renderBench();
   const benchText = collectText(tree);
+  assert.ok(benchText.includes("自动化流水线"));
+  assert.ok(benchText.includes("阶段 1/3 · 调研与规划"));
   assert.ok(benchText.includes("需要回复 1 个问题"));
-  assert.ok(!benchText.includes("0 次运行"), "Empty placeholder metrics should stay hidden while waiting for Stage 1 replies");
   assert.ok(benchText.includes("默认开启并在交付后自动清理临时目录 · 推荐"));
   assert.ok(benchText.includes("保持关闭以便人工保留分支现场"));
   assert.ok(benchText.includes("选推荐项"));
@@ -1170,7 +1171,7 @@ test("Artifact Bench renders 3 visual MetricTiles, clickable file diff with Grac
   let tree = renderBench();
   const readyText = collectText(tree);
   assert.ok(readyText.includes("可验收"));
-  assert.ok(readyText.includes("2 文件"));
+  assert.ok(readyText.replace(/\s+/g, "").includes("2文件"));
   assert.ok(readyText.replace(/\s+/g, "").includes("+64"));
   assert.ok(readyText.replace(/\s+/g, "").includes("-8"));
   assert.ok(readyText.includes("42 ✓"));

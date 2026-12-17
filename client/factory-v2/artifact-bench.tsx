@@ -1,8 +1,8 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import { openExternalUrl } from "@getpaseo/plugin/client";
-import { Icon, useToast } from "@getpaseo/plugin/client/ui";
-import { useMemo, useRef, useState } from "react";
-import { Platform, Pressable, Text, TextInput, View } from "react-native";
+import { Icon, TextInput, useToast } from "@getpaseo/plugin/client/ui";
+import { useMemo, useRef, useState, type ReactNode } from "react";
+import { Platform, Pressable, Text, View } from "react-native";
 import {
   type FactoryRunV2,
   type FactoryV2DeliveryMode,
@@ -10,7 +10,7 @@ import {
   type FactoryV2DiffFile,
 } from "../../shared/factory-v2";
 import { Button, StatusDot, row } from "../ui/primitives";
-import { createUiTokens, fieldStyle, font, radius, space, stroke } from "../ui/tokens";
+import { alphaHex, createUiTokens, fieldStyle, font, radius, space, stroke } from "../ui/tokens";
 import {
   HUMAN_DELIVERY_LABELS,
   HUMAN_EXECUTION_KIND_LABELS,
@@ -20,96 +20,83 @@ import {
   detectRunStallV2,
   formatCompactTimeV2,
   formatDurationMs,
+  isTerminalRunV2,
   primaryConversationAgentId,
+  runTitleV2,
   safeUrlV2,
 } from "./model";
 import { useFactoryV2Clock, useFactoryV2Feed } from "./store";
 
-const MONO_FONT = Platform.select({ ios: "Menlo", android: "monospace", default: "monospace" });
-const COYOTE_GRACE_MS = 3500;
-const HITSTOP_MS = 450;
+const MONO_FONT = Platform.OS === "ios" ? "Menlo" : Platform.OS === "android" ? "monospace" : "monospace";
+const DESTRUCTIVE_UNDO_MS = 3_500;
+const HITSTOP_MS = 1_600;
+const GIT_DELIVERY_MODES: readonly FactoryV2DeliveryMode[] = ["merge-local", "push-pr", "keep-branch"];
 
-const GIT_DELIVERY_MODES: readonly FactoryV2DeliveryMode[] = [
-  "merge-local",
-  "push-pr",
-  "keep-branch",
-];
-
-type DestructiveAction = {
+type PendingDestructiveAction = {
   id: string;
   label: string;
   doneLabel: string;
-  execute(): Promise<void>;
+  execute: () => Promise<void>;
 };
 
 function useDestructiveUndo() {
-  const [pending, setPending] = useState<DestructiveAction | null>(null);
+  const toast = useToast();
+  const [pending, setPending] = useState<PendingDestructiveAction | null>(null);
   const [hitstop, setHitstop] = useState<string | null>(null);
-  const pendingRef = useRef<DestructiveAction | null>(null);
-  const coyoteTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const mountedRef = useRef(true);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const hitstopTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const unmountedRef = useRef(false);
+  const pendingRef = useRef<PendingDestructiveAction | null>(null);
 
-  const bindRootRef = useRef((node: unknown) => {
-    if (node === null) {
-      unmountedRef.current = true;
-      if (coyoteTimerRef.current !== null) {
-        clearTimeout(coyoteTimerRef.current);
-        coyoteTimerRef.current = null;
-      }
-      if (hitstopTimerRef.current !== null) {
-        clearTimeout(hitstopTimerRef.current);
-        hitstopTimerRef.current = null;
-      }
-      pendingRef.current = null;
-    } else {
-      unmountedRef.current = false;
+  function clearPendingTimer() {
+    if (timerRef.current !== null) {
+      clearTimeout(timerRef.current);
+      timerRef.current = null;
     }
-  }).current;
+  }
+
+  function clearHitstopTimer() {
+    if (hitstopTimerRef.current !== null) {
+      clearTimeout(hitstopTimerRef.current);
+      hitstopTimerRef.current = null;
+    }
+  }
 
   function flash(label: string) {
-    if (unmountedRef.current) return;
-    if (hitstopTimerRef.current !== null) clearTimeout(hitstopTimerRef.current);
+    clearHitstopTimer();
+    if (!mountedRef.current) return;
     setHitstop(label);
     hitstopTimerRef.current = setTimeout(() => {
       hitstopTimerRef.current = null;
-      if (!unmountedRef.current) setHitstop(null);
+      if (mountedRef.current) setHitstop(null);
     }, HITSTOP_MS);
   }
 
-  function clearTimer() {
-    if (coyoteTimerRef.current !== null) {
-      clearTimeout(coyoteTimerRef.current);
-      coyoteTimerRef.current = null;
-    }
-  }
-
-  async function runAction(action: DestructiveAction) {
-    clearTimer();
-    pendingRef.current = null;
-    if (!unmountedRef.current) setPending(null);
+  async function runAction(action: PendingDestructiveAction) {
     try {
       await action.execute();
       flash(action.doneLabel);
-    } catch {
-      return;
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : `${action.label}失败`);
     }
   }
 
-  function arm(action: DestructiveAction) {
-    clearTimer();
+  function arm(action: PendingDestructiveAction) {
+    clearPendingTimer();
     pendingRef.current = action;
     setPending(action);
-    coyoteTimerRef.current = setTimeout(() => {
+    timerRef.current = setTimeout(() => {
+      timerRef.current = null;
       const current = pendingRef.current;
-      if (current && current.id === action.id) {
-        void runAction(current);
-      }
-    }, COYOTE_GRACE_MS);
+      pendingRef.current = null;
+      if (!mountedRef.current || !current) return;
+      setPending(null);
+      void runAction(current);
+    }, DESTRUCTIVE_UNDO_MS);
   }
 
   function undo() {
-    clearTimer();
+    clearPendingTimer();
     pendingRef.current = null;
     setPending(null);
     flash("✓ 已撤销");
@@ -118,121 +105,32 @@ function useDestructiveUndo() {
   function commitNow() {
     const current = pendingRef.current;
     if (!current) return;
+    clearPendingTimer();
+    pendingRef.current = null;
+    setPending(null);
     void runAction(current);
   }
 
-  return { pending, hitstop, arm, undo, commitNow, flash, bindRootRef };
-}
-
-function DiffRatioBar({
-  theme,
-  insertions,
-  deletions,
-  width = 48,
-}: {
-  theme: PluginTheme;
-  insertions: number;
-  deletions: number;
-  width?: number;
-}) {
-  const t = createUiTokens(theme);
-  const total = insertions + deletions;
-  if (total <= 0) {
-    return (
-      <View
-        style={{
-          width,
-          height: 4,
-          borderRadius: 2,
-          backgroundColor: t.border,
-          overflow: "hidden",
-        }}
-      />
-    );
+  function reset() {
+    clearPendingTimer();
+    clearHitstopTimer();
+    pendingRef.current = null;
+    setPending(null);
+    setHitstop(null);
   }
-  const addRatio = Math.max(0.12, Math.min(0.88, insertions / total));
-  const addWidth = insertions === 0 ? 0 : deletions === 0 ? width : Math.round(width * addRatio);
-  const delWidth = Math.max(0, width - addWidth);
-  return (
-    <View
-      style={{
-        width,
-        height: 4,
-        borderRadius: 2,
-        backgroundColor: t.surface2,
-        flexDirection: "row",
-        overflow: "hidden",
-      }}
-    >
-      {addWidth > 0 ? <View style={{ width: addWidth, height: 4, backgroundColor: t.success }} /> : null}
-      {delWidth > 0 ? <View style={{ width: delWidth, height: 4, backgroundColor: t.danger }} /> : null}
-    </View>
-  );
-}
 
-function MetricTile({
-  theme,
-  label,
-  value,
-  valueColor,
-  sub,
-  action,
-  onPress,
-}: {
-  theme: PluginTheme;
-  label: string;
-  value: string;
-  valueColor?: string;
-  sub?: React.ReactNode;
-  action?: React.ReactNode;
-  onPress?: () => void;
-}) {
-  const t = createUiTokens(theme);
-  const body = (
-    <View
-      style={{
-        flex: 1,
-        minWidth: 110,
-        backgroundColor: t.surface1,
-        borderWidth: stroke.thin,
-        borderColor: t.border,
-        borderRadius: radius.medium,
-        paddingHorizontal: space.md,
-        paddingVertical: space.sm,
-        gap: 4,
-      }}
-    >
-      <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: space.xs }}>
-        <Text numberOfLines={1} style={{ color: t.muted, fontSize: 11, fontWeight: "600" }}>
-          {label}
-        </Text>
-        {action ?? null}
-      </View>
-      <Text
-        numberOfLines={1}
-        style={{
-          color: valueColor ?? t.foreground,
-          fontSize: font.title,
-          fontWeight: "700",
-          fontVariant: ["tabular-nums"],
-        }}
-      >
-        {value}
-      </Text>
-      {sub ?? null}
-    </View>
-  );
+  const bindRootRef = useRef((node: unknown) => {
+    if (node) {
+      mountedRef.current = true;
+      return;
+    }
+    mountedRef.current = false;
+    clearPendingTimer();
+    clearHitstopTimer();
+    pendingRef.current = null;
+  }).current;
 
-  if (!onPress) return body;
-  return (
-    <Pressable
-      accessibilityRole="button"
-      onPress={onPress}
-      style={({ pressed }) => ({ flex: 1, minWidth: 110, opacity: pressed ? 0.78 : 1 })}
-    >
-      {body}
-    </Pressable>
-  );
+  return { pending, hitstop, arm, undo, commitNow, flash, reset, bindRootRef };
 }
 
 function MonoPrimaryButton({
@@ -260,9 +158,9 @@ function MonoPrimaryButton({
         alignItems: "center",
         justifyContent: "center",
         gap: 6,
-        minHeight: 36,
+        minHeight: 34,
         paddingHorizontal: 14,
-        paddingVertical: 7,
+        paddingVertical: 6,
         borderRadius: radius.medium,
         borderWidth: disabled ? stroke.thin : 0,
         borderColor: t.border,
@@ -284,6 +182,174 @@ function MonoPrimaryButton({
   );
 }
 
+function QuietButton({
+  theme,
+  label,
+  icon,
+  disabled,
+  onPress,
+}: {
+  theme: PluginTheme;
+  label: string;
+  icon?: string;
+  disabled?: boolean;
+  onPress(): void;
+}) {
+  const t = createUiTokens(theme);
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityState={{ disabled }}
+      disabled={disabled}
+      onPress={onPress}
+      style={({ pressed }) => ({
+        flexDirection: "row",
+        alignItems: "center",
+        justifyContent: "center",
+        gap: 5,
+        minHeight: 32,
+        paddingHorizontal: 10,
+        paddingVertical: 5,
+        borderRadius: radius.small,
+        borderWidth: stroke.thin,
+        borderColor: t.border,
+        backgroundColor: pressed ? t.surface2 : t.surface1,
+        opacity: disabled ? 0.45 : 1,
+      })}
+    >
+      {icon ? <Icon name={icon} size={13} color={t.foreground} /> : null}
+      <Text style={{ color: t.foreground, fontSize: font.small, fontWeight: "500" }}>
+        {label}
+      </Text>
+    </Pressable>
+  );
+}
+
+function GenSectionBox({
+  theme,
+  children,
+}: {
+  theme: PluginTheme;
+  children: ReactNode;
+}) {
+  const t = createUiTokens(theme);
+  return (
+    <View
+      style={{
+        backgroundColor: t.surface0,
+        borderWidth: stroke.thin,
+        borderColor: t.border,
+        borderRadius: 10,
+        overflow: "hidden",
+      }}
+    >
+      {children}
+    </View>
+  );
+}
+
+function GenKeyValueRow({
+  theme,
+  label,
+  value,
+  valueColor,
+  first = false,
+  trailing,
+  onPress,
+}: {
+  theme: PluginTheme;
+  label: string;
+  value: ReactNode;
+  valueColor?: string;
+  first?: boolean;
+  trailing?: ReactNode;
+  onPress?: () => void;
+}) {
+  const t = createUiTokens(theme);
+  const content = (
+    <View
+      style={{
+        flexDirection: "row",
+        alignItems: "center",
+        justifyContent: "space-between",
+        paddingHorizontal: 14,
+        paddingVertical: 10,
+        borderTopWidth: first ? 0 : stroke.thin,
+        borderTopColor: t.border,
+        gap: space.md,
+      }}
+    >
+      <Text numberOfLines={1} style={{ color: t.muted, fontSize: 13, flexShrink: 0 }}>
+        {label}
+      </Text>
+      <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "flex-end", gap: space.sm, flex: 1, minWidth: 0 }}>
+        {typeof value === "string" ? (
+          <Text
+            numberOfLines={1}
+            style={{
+              color: valueColor ?? t.foreground,
+              fontSize: 13,
+              fontWeight: "500",
+              textAlign: "right",
+              flexShrink: 1,
+              fontVariant: ["tabular-nums"],
+            }}
+          >
+            {value}
+          </Text>
+        ) : (
+          value
+        )}
+        {trailing ?? null}
+      </View>
+    </View>
+  );
+
+  if (!onPress) return content;
+  return (
+    <Pressable
+      accessibilityRole="button"
+      onPress={onPress}
+      style={({ pressed }) => ({ backgroundColor: pressed ? t.surface1 : "transparent" })}
+    >
+      {content}
+    </Pressable>
+  );
+}
+
+function DiffRatioBar({
+  theme,
+  insertions,
+  deletions,
+  width = 40,
+}: {
+  theme: PluginTheme;
+  insertions: number;
+  deletions: number;
+  width?: number;
+}) {
+  const t = createUiTokens(theme);
+  const total = insertions + deletions;
+  if (total <= 0) return null;
+  const addWidth = Math.max(insertions > 0 ? 4 : 0, Math.round((insertions / total) * width));
+  const delWidth = Math.max(deletions > 0 ? 4 : 0, width - addWidth);
+  return (
+    <View
+      style={{
+        flexDirection: "row",
+        width,
+        height: 4,
+        borderRadius: 2,
+        overflow: "hidden",
+        backgroundColor: t.surface2,
+      }}
+    >
+      {insertions > 0 ? <View style={{ width: addWidth, height: 4, backgroundColor: t.success }} /> : null}
+      {deletions > 0 ? <View style={{ width: delWidth, height: 4, backgroundColor: t.danger }} /> : null}
+    </View>
+  );
+}
+
 function extractFilePatch(patch: string, filePath: string): string {
   if (!patch.trim()) return "";
   const chunks = patch.split(/(?=^diff --git )/m);
@@ -291,69 +357,186 @@ function extractFilePatch(patch: string, filePath: string): string {
   return matched ? matched.trim() : "";
 }
 
+function pipelineStageLabel(run: FactoryRunV2): string {
+  if (run.phase === "done") return "已完成交付";
+  if (run.phase === "canceled") return "已丢弃";
+  if (run.phase === "prepare") return "阶段 1/3 · 调研与规划";
+  if (run.phase === "build") {
+    if (run.activeSlot === "reviewer") return "阶段 2/3 · 独立复核";
+    if (run.reworkRound > 0) return `阶段 2/3 · 自动返工 (${run.reworkRound}/${run.maxRework})`;
+    return "阶段 2/3 · 编码与实跑校验";
+  }
+  return "阶段 3/3 · 验收与交付";
+}
+
+function calloutMetaForRun(
+  run: FactoryRunV2,
+  stats: ReturnType<typeof buildArtifactStatsV2>,
+  stalled: boolean,
+  elapsedLabel: string,
+): { icon: string; toneColorKey: "success" | "warning" | "danger" | "muted"; title: string; detail: string } {
+  if (run.phase === "done") {
+    return {
+      icon: "CheckCircle2",
+      toneColorKey: "success",
+      title: "流水线已完成",
+      detail: run.delivery?.summary || "本次任务已完成交付。",
+    };
+  }
+  if (run.phase === "canceled") {
+    return {
+      icon: "XCircle",
+      toneColorKey: "muted",
+      title: "任务已丢弃",
+      detail: "已停止后台流水线。",
+    };
+  }
+  if (run.status === "failed") {
+    return {
+      icon: "AlertCircle",
+      toneColorKey: "danger",
+      title: "流水线执行异常",
+      detail: run.lastError || "当前阶段运行出错，可重试或进入对话排查。",
+    };
+  }
+  if (run.status === "interrupted") {
+    return {
+      icon: "PauseCircle",
+      toneColorKey: "warning",
+      title: "流水线已暂停",
+      detail: "可随时继续后台执行，或先在对话里调整约束。",
+    };
+  }
+  if (run.phase === "prepare" && run.status === "needs_input") {
+    return {
+      icon: "CheckCircle2",
+      toneColorKey: "success",
+      title: stats.questionCount > 0 ? `调研完成 · 待确认 ${stats.questionCount} 项` : "调研完成 · 等待启动执行",
+      detail: "已核实仓库与环境前提，确认下方要点后自动推进编码、检查与复核。",
+    };
+  }
+  if (run.phase === "review" && run.status === "ready") {
+    if (stats.blockerCount > 0) {
+      return {
+        icon: "AlertTriangle",
+        toneColorKey: "danger",
+        title: `发现 ${stats.blockerCount} 项阻断问题`,
+        detail: "存在未解决阻断项，建议继续修改或核对后强制交付。",
+      };
+    }
+    if (stats.totalChecks === 0) {
+      return {
+        icon: "AlertCircle",
+        toneColorKey: "warning",
+        title: "尚未运行自动检查",
+        detail: "当前还没有检查实跑证据，建议先点「跑检查」验证再交付。",
+      };
+    }
+    return {
+      icon: "CheckCircle2",
+      toneColorKey: "success",
+      title: "独立复核已通过 · 可验收交付",
+      detail: "编码、自动检查与独立复核已完成，可直接采纳交付。",
+    };
+  }
+  if (stalled) {
+    return {
+      icon: "Clock",
+      toneColorKey: "warning",
+      title: `等待响应较久（${elapsedLabel || "3m+"}）`,
+      detail: "后台步骤暂无新回报，可进入对话查看权限/进度，或点击重试。",
+    };
+  }
+  return {
+    icon: "Cpu",
+    toneColorKey: "muted",
+    title: `${stats.teamPulse.roleLabel}${stats.teamPulse.elapsedLabel ? ` · ${stats.teamPulse.elapsedLabel}` : ""}`,
+    detail:
+      run.activeSlot === "planner"
+        ? "正在只读调研代码与环境前提，无需手动干预。"
+        : run.activeSlot === "reviewer"
+          ? "正在以独立复核模型核验改动与检查证据。"
+          : "正在隔离环境中自动实现改动并执行宿主检查。",
+  };
+}
+
 export function FactoryV2ArtifactBench({
   theme,
   run,
   readOnly,
+  showTitle = false,
   onOpenAgent,
 }: {
   theme: PluginTheme;
   run: FactoryRunV2;
   readOnly: boolean;
+  showTitle?: boolean;
   onOpenAgent(agentId: string): void;
 }) {
   const t = createUiTokens(theme);
   const feed = useFactoryV2Feed();
   const toast = useToast();
-  const now = useFactoryV2Clock(run.status === "running");
-  const busy = feed.isRunBusy(run.id);
-  const disabled = readOnly || busy;
+  const nowMs = useFactoryV2Clock(run.status === "running");
   const undo = useDestructiveUndo();
 
-  const stats = useMemo(() => buildArtifactStatsV2(run, now), [run, now]);
-  const acceptance = useMemo(() => buildAcceptanceSummary(run), [run]);
-  const planBrief = useMemo(
-    () => (run.plan ? buildPlanDecisionBriefV2(run.plan, run.planAnswers) : null),
-    [run.plan, run.planAnswers],
-  );
-  const stall = useMemo(() => detectRunStallV2(run, now), [run, now]);
-  const conversationAgentId = primaryConversationAgentId(run);
-
-  const [answers, setAnswers] = useState<Record<string, string>>(() => ({ ...run.planAnswers }));
+  const [lastRunId, setLastRunId] = useState(run.id);
+  const [answers, setAnswers] = useState<Record<string, string>>(run.planAnswers ?? {});
   const [customInputs, setCustomInputs] = useState<Record<string, boolean>>({});
   const [deliveryMode, setDeliveryMode] = useState<FactoryV2DeliveryMode>(
     run.executionKind === "ops-local" ? "complete-report" : "merge-local",
   );
   const [allowBlockedAccept, setAllowBlockedAccept] = useState(false);
-  const [checking, setChecking] = useState(false);
   const [diffOpen, setDiffOpen] = useState(false);
   const [selectedFile, setSelectedFile] = useState<string | null>(null);
   const [diffData, setDiffData] = useState<FactoryV2Diff | null>(null);
   const [diffLoading, setDiffLoading] = useState(false);
   const [diffError, setDiffError] = useState<string | null>(null);
   const [notesOpen, setNotesOpen] = useState(false);
+  const [checking, setChecking] = useState(false);
 
+  if (run.id !== lastRunId) {
+    setLastRunId(run.id);
+    setAnswers(run.planAnswers ?? {});
+    setCustomInputs({});
+    setDeliveryMode(run.executionKind === "ops-local" ? "complete-report" : "merge-local");
+    setAllowBlockedAccept(false);
+    setDiffOpen(false);
+    setSelectedFile(null);
+    setDiffData(null);
+    setDiffLoading(false);
+    setDiffError(null);
+    setNotesOpen(false);
+    undo.reset();
+  }
+
+  const stats = useMemo(() => buildArtifactStatsV2(run, nowMs), [run, nowMs]);
+  const acceptance = useMemo(() => buildAcceptanceSummary(run), [run]);
+  const planBrief = useMemo(() => (run.plan ? buildPlanDecisionBriefV2(run.plan, run.planAnswers) : null), [run.plan, run.planAnswers]);
+  const stall = useMemo(() => detectRunStallV2(run, nowMs), [run, nowMs]);
+  const conversationAgentId = primaryConversationAgentId(run);
+  const busy = feed.busyRunIds.has(run.id);
+  const disabled = readOnly || busy;
   const isOpsLocal = run.executionKind === "ops-local";
-  const effectiveDeliveryMode: FactoryV2DeliveryMode = isOpsLocal ? "complete-report" : deliveryMode;
-  const isTerminal = run.phase === "done" || run.phase === "canceled";
   const isWaitingReply = run.phase === "prepare" && run.status === "needs_input";
   const isReadyAccept = run.phase === "review" && run.status === "ready";
+  const isTerminal = isTerminalRunV2(run);
+  const effectiveDeliveryMode: FactoryV2DeliveryMode = isOpsLocal ? "complete-report" : deliveryMode;
   const isBlockedMerge =
+    isReadyAccept &&
     !isOpsLocal &&
     acceptance.blockers.length > 0 &&
     (effectiveDeliveryMode === "merge-local" || effectiveDeliveryMode === "push-pr");
 
-  const unansweredCount = planBrief
+  const unansweredCount = isWaitingReply && planBrief
     ? planBrief.compactQuestions.filter((q) => !(answers[q.id]?.trim())).length
     : 0;
 
   async function ensureDiffLoaded() {
-    if (diffLoading || isOpsLocal) return;
     setDiffLoading(true);
     setDiffError(null);
     try {
-      const next = await feed.getDiff({ runId: run.id });
-      setDiffData(next);
+      const result = await feed.getDiff({ runId: run.id });
+      setDiffData(result);
     } catch (error) {
       setDiffError(error instanceof Error ? error.message : "加载 Diff 失败");
     } finally {
@@ -411,7 +594,7 @@ export function FactoryV2ArtifactBench({
       await feed.approvePlan({
         runId: run.id,
         expectedRevision: run.revision,
-        answers: Object.keys(cleaned).length > 0 ? cleaned : undefined,
+        answers: cleaned,
       });
       undo.flash("✓ 已开始执行");
     } catch (error) {
@@ -460,7 +643,7 @@ export function FactoryV2ArtifactBench({
         await feed.discardRun({
           runId: run.id,
           expectedRevision: run.revision,
-          cleanupWorktree: run.worktreeIsolated && feed.settings.cleanupWorktreeOnFinish,
+          cleanupWorktree: !isOpsLocal && run.worktreeIsolated,
         });
       },
     });
@@ -481,105 +664,88 @@ export function FactoryV2ArtifactBench({
   const displayFiles = diffData && diffData.files.length > 0 ? diffData.files : stats.files;
   const displayPatch =
     selectedFile && diffData ? extractFilePatch(diffData.patch, selectedFile) || diffData.patch : diffData?.patch ?? "";
-
-  const showMetricTiles = !isWaitingReply || stats.fileCount > 0 || stats.totalChecks > 0 || Boolean(stats.previewUrl);
+  const callout = calloutMetaForRun(run, stats, stall.stalled, formatDurationMs(stall.elapsedMs));
+  const calloutIconColor =
+    callout.toneColorKey === "success"
+      ? t.success
+      : callout.toneColorKey === "warning"
+        ? t.warning
+        : callout.toneColorKey === "danger"
+          ? t.danger
+          : t.muted;
+  const projectLabel = run.projectName.trim().split("/").at(-1) || run.projectName.trim() || "项目";
+  const branchShort = run.branch ? run.branch.replace(/^factory\//, "") : null;
 
   return (
-    <View ref={undo.bindRootRef} style={{ gap: space.md }}>
-      <View
-        style={{
-          flexDirection: "row",
-          alignItems: "center",
-          justifyContent: "space-between",
-          backgroundColor: t.surface1,
-          borderWidth: stroke.thin,
-          borderColor: t.border,
-          borderRadius: radius.medium,
-          paddingHorizontal: space.md,
-          paddingVertical: space.sm,
-          gap: space.sm,
-        }}
-      >
-        <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm, flex: 1, minWidth: 0 }}>
-          <StatusDot theme={theme} tone={stats.teamPulse.dotTone} size={7} />
-          <Text numberOfLines={1} style={{ color: t.foreground, fontSize: font.body, fontWeight: "700" }}>
-            {stats.teamPulse.roleLabel}
-          </Text>
-          {stats.teamPulse.elapsedLabel ? (
-            <Text style={{ color: t.muted, fontSize: font.small, fontVariant: ["tabular-nums"] }}>
-              {stats.teamPulse.elapsedLabel}
+    <View
+      ref={undo.bindRootRef}
+      style={{
+        backgroundColor: t.surface1,
+        borderWidth: stroke.thin,
+        borderColor: t.border,
+        borderRadius: radius.large,
+        padding: 20,
+        gap: 16,
+      }}
+    >
+      <View style={{ flexDirection: "row", alignItems: "flex-start", justifyContent: "space-between", gap: space.md }}>
+        <View style={{ flex: 1, minWidth: 0, gap: 4 }}>
+          {showTitle ? (
+            <Text
+              numberOfLines={2}
+              style={{
+                color: t.foreground,
+                fontSize: font.title,
+                lineHeight: 22,
+                fontWeight: "700",
+              }}
+            >
+              {runTitleV2(run)}
             </Text>
-          ) : null}
-          <Text style={{ color: t.muted, fontSize: 11 }}>
-            {HUMAN_EXECUTION_KIND_LABELS[run.executionKind]}
+          ) : (
+            <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs }}>
+              <StatusDot theme={theme} tone={stats.teamPulse.dotTone} size={7} />
+              <Text numberOfLines={1} style={{ color: t.foreground, fontSize: font.body, fontWeight: "700" }}>
+                {stats.teamPulse.roleLabel}
+              </Text>
+              {stats.teamPulse.elapsedLabel ? (
+                <Text style={{ color: t.muted, fontSize: font.small, fontVariant: ["tabular-nums"] }}>
+                  · {stats.teamPulse.elapsedLabel}
+                </Text>
+              ) : null}
+            </View>
+          )}
+          <Text numberOfLines={1} style={{ color: t.muted, fontSize: font.small, fontVariant: ["tabular-nums"] }}>
+            {[projectLabel, HUMAN_EXECUTION_KIND_LABELS[run.executionKind], branchShort].filter(Boolean).join(" · ")}
           </Text>
         </View>
 
-        <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs }}>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs, flexShrink: 0 }}>
           {conversationAgentId ? (
-            <Button
+            <QuietButton
               theme={theme}
-              size="sm"
-              variant="secondary"
               icon="MessageSquare"
               label="对话"
               onPress={() => onOpenAgent(conversationAgentId)}
             />
           ) : null}
           {run.status === "running" ? (
-            <Button
+            <QuietButton
               theme={theme}
-              size="sm"
-              variant="ghost"
               icon="Pause"
-              label=""
-              accessibilityLabel="暂停"
+              label="暂停"
               disabled={disabled}
               onPress={() => void handleControl("pause")}
             />
           ) : run.status === "interrupted" ? (
-            <Button
+            <MonoPrimaryButton
               theme={theme}
-              size="sm"
-              variant="secondary"
               icon="Play"
               label="继续"
               disabled={disabled}
               onPress={() => void handleControl("resume")}
             />
-          ) : null}
-        </View>
-      </View>
-
-      {run.status === "failed" || run.status === "interrupted" || stall.stalled ? (
-        <View
-          style={{
-            flexDirection: "row",
-            alignItems: "center",
-            justifyContent: "space-between",
-            flexWrap: "wrap",
-            gap: space.sm,
-            backgroundColor: t.tint(run.status === "failed" ? t.danger : t.warning),
-            borderWidth: stroke.thin,
-            borderColor: run.status === "failed" ? t.danger : t.warning,
-            borderRadius: radius.medium,
-            paddingHorizontal: space.md,
-            paddingVertical: space.sm,
-          }}
-        >
-          <Text
-            numberOfLines={2}
-            style={{
-              color: run.status === "failed" ? t.danger : t.warning,
-              fontSize: font.small,
-              fontWeight: "600",
-              flex: 1,
-              minWidth: 160,
-            }}
-          >
-            {run.lastError || (stall.stalled ? `已等待 ${formatDurationMs(stall.elapsedMs)} 无进展` : "任务已暂停")}
-          </Text>
-          <View style={row}>
+          ) : run.status === "failed" ? (
             <MonoPrimaryButton
               theme={theme}
               icon="RotateCcw"
@@ -587,33 +753,84 @@ export function FactoryV2ArtifactBench({
               disabled={disabled}
               onPress={() => void handleControl("retry")}
             />
-          </View>
+          ) : null}
         </View>
-      ) : null}
+      </View>
 
-      {showMetricTiles ? (
-        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: space.sm }}>
-          <MetricTile
+      <View
+        style={{
+          backgroundColor:
+            callout.toneColorKey === "danger"
+              ? alphaHex(t.danger, t.dark ? 0.1 : 0.06)
+              : t.surface0,
+          borderWidth: stroke.thin,
+          borderColor:
+            callout.toneColorKey === "danger"
+              ? alphaHex(t.danger, 0.4)
+              : t.border,
+          borderRadius: 10,
+          paddingHorizontal: 14,
+          paddingVertical: 12,
+          gap: 6,
+        }}
+      >
+        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: space.sm }}>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs, flex: 1, minWidth: 0 }}>
+            <Icon name={callout.icon} size={15} color={calloutIconColor} />
+            <Text numberOfLines={1} style={{ color: t.foreground, fontSize: 13, fontWeight: "700", flex: 1 }}>
+              {callout.title}
+            </Text>
+          </View>
+          {stall.stalled && run.status === "running" ? (
+            <QuietButton
+              theme={theme}
+              icon="RotateCcw"
+              label="重试"
+              disabled={disabled}
+              onPress={() => void handleControl("retry")}
+            />
+          ) : null}
+        </View>
+        <Text numberOfLines={2} style={{ color: t.muted, fontSize: 13, lineHeight: 19, paddingLeft: 22 }}>
+          {callout.detail}
+        </Text>
+      </View>
+
+      <GenSectionBox theme={theme}>
+        <GenKeyValueRow
+          theme={theme}
+          first
+          label="自动化流水线"
+          value={pipelineStageLabel(run)}
+        />
+        {!isOpsLocal ? (
+          <GenKeyValueRow
             theme={theme}
-            label={isOpsLocal ? "模式" : "文件改动"}
-            value={isOpsLocal ? "非 Git" : `${stats.fileCount} 文件`}
-            sub={
-              isOpsLocal ? (
-                <Text style={{ color: t.muted, fontSize: 11 }}>不改代码仓</Text>
-              ) : (
+            label="文件改动"
+            value={
+              stats.fileCount > 0 ? (
                 <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs }}>
-                  <Text style={{ color: t.success, fontSize: 11, fontWeight: "700", fontVariant: ["tabular-nums"] }}>
-                    +{stats.insertions}
+                  <Text style={{ color: t.foreground, fontSize: 13, fontWeight: "500", fontVariant: ["tabular-nums"] }}>
+                    {stats.fileCount} 文件
                   </Text>
-                  <Text style={{ color: t.danger, fontSize: 11, fontWeight: "700", fontVariant: ["tabular-nums"] }}>
-                    -{stats.deletions}
-                  </Text>
-                  <DiffRatioBar theme={theme} insertions={stats.insertions} deletions={stats.deletions} width={44} />
+                  {stats.insertions > 0 ? (
+                    <Text style={{ color: t.success, fontSize: 12, fontWeight: "600", fontVariant: ["tabular-nums"] }}>
+                      +{stats.insertions}
+                    </Text>
+                  ) : null}
+                  {stats.deletions > 0 ? (
+                    <Text style={{ color: t.danger, fontSize: 12, fontWeight: "600", fontVariant: ["tabular-nums"] }}>
+                      -{stats.deletions}
+                    </Text>
+                  ) : null}
+                  <DiffRatioBar theme={theme} insertions={stats.insertions} deletions={stats.deletions} width={36} />
                 </View>
+              ) : (
+                "暂无改动"
               )
             }
             onPress={
-              !isOpsLocal
+              stats.fileCount > 0
                 ? () => {
                     const nextOpen = !diffOpen;
                     setDiffOpen(nextOpen);
@@ -622,76 +839,71 @@ export function FactoryV2ArtifactBench({
                 : undefined
             }
           />
-
-          <MetricTile
+        ) : (
+          <GenKeyValueRow
             theme={theme}
-            label="自动检查"
-            value={stats.checkBadgeLabel}
-            valueColor={
-              stats.checkBadgeTone === "success"
-                ? t.success
-                : stats.checkBadgeTone === "danger"
-                  ? t.danger
-                  : t.muted
-            }
-            action={
-              !isTerminal ? (
-                <Pressable
-                  accessibilityRole="button"
-                  disabled={disabled || checking}
-                  onPress={() => void handleRunChecks()}
-                  style={({ pressed }) => ({ opacity: disabled || checking ? 0.45 : pressed ? 0.7 : 1 })}
-                >
-                  <Text style={{ color: t.foreground, fontSize: 11, fontWeight: "600" }}>
-                    {checking ? "跑中…" : "跑检查"}
-                  </Text>
-                </Pressable>
-              ) : null
-            }
-            sub={
-              <Text numberOfLines={1} style={{ color: t.muted, fontSize: 11 }}>
-                {stats.totalChecks > 0 ? `${stats.checksPassed}/${stats.totalChecks} 命令` : "0 次运行"}
-              </Text>
-            }
+            label="执行环境"
+            value="本地工作目录（不建 Git 分支）"
           />
-
-          <MetricTile
-            theme={theme}
-            label="预览"
-            value={stats.previewUrl ? "打开 ↗" : isOpsLocal ? "本地" : "无预览"}
-            valueColor={stats.previewUrl ? t.foreground : t.muted}
-            sub={
-              <Text numberOfLines={1} style={{ color: t.muted, fontSize: 11 }}>
-                {stats.previewUrl ? "预览就绪" : run.branch ? run.branch.replace(/^factory\//, "") : "未配置"}
-              </Text>
-            }
-            onPress={stats.previewUrl ? () => void handleOpenUrl(stats.previewUrl) : undefined}
-          />
-        </View>
-      ) : null}
+        )}
+        <GenKeyValueRow
+          theme={theme}
+          label="自动检查"
+          value={
+            stats.totalChecks > 0
+              ? `${stats.checkBadgeLabel} · ${stats.checksPassed}/${stats.totalChecks} 命令`
+              : "未检查 · 0 次运行"
+          }
+          valueColor={
+            stats.checkBadgeTone === "success"
+              ? t.success
+              : stats.checkBadgeTone === "danger"
+                ? t.danger
+                : t.muted
+          }
+          trailing={
+            !isTerminal ? (
+              <Pressable
+                accessibilityRole="button"
+                disabled={disabled || checking}
+                onPress={() => void handleRunChecks()}
+                style={({ pressed }) => ({
+                  paddingHorizontal: 8,
+                  paddingVertical: 3,
+                  borderRadius: radius.small,
+                  borderWidth: stroke.thin,
+                  borderColor: t.border,
+                  backgroundColor: pressed ? t.surface2 : t.surface1,
+                  opacity: disabled || checking ? 0.45 : 1,
+                })}
+              >
+                <Text style={{ color: t.foreground, fontSize: 11, fontWeight: "600" }}>
+                  {checking ? "跑中…" : "跑检查"}
+                </Text>
+              </Pressable>
+            ) : null
+          }
+        />
+        <GenKeyValueRow
+          theme={theme}
+          label="测试预览"
+          value={stats.previewUrl ? "打开 ↗" : isOpsLocal ? "按命令验证" : "未配置"}
+          valueColor={stats.previewUrl ? t.foreground : t.muted}
+          onPress={stats.previewUrl ? () => void handleOpenUrl(stats.previewUrl) : undefined}
+        />
+      </GenSectionBox>
 
       {isWaitingReply && planBrief ? (
-        <View
-          style={{
-            backgroundColor: t.surface1,
-            borderWidth: stroke.thin,
-            borderColor: t.border,
-            borderRadius: radius.large,
-            padding: space.lg,
-            gap: space.md,
-          }}
-        >
+        <View style={{ gap: space.sm }}>
           <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: space.sm }}>
-            <Text style={{ color: t.foreground, fontSize: font.body, fontWeight: "700" }}>
+            <Text style={{ color: t.foreground, fontSize: 13, fontWeight: "700" }}>
               {planBrief.compactQuestions.length > 0
                 ? `需要回复 ${planBrief.compactQuestions.length} 个问题`
-                : "已调研完成"}
+                : "准备就绪"}
             </Text>
             {planBrief.hasSuggestions ? (
-              <Button
+              <QuietButton
                 theme={theme}
-                size="sm"
-                variant="secondary"
                 label="选推荐项"
                 disabled={disabled}
                 onPress={() => {
@@ -702,121 +914,127 @@ export function FactoryV2ArtifactBench({
             ) : null}
           </View>
 
-          {planBrief.compactQuestions.map((question, qIdx) => {
-            const currentAnswer = answers[question.id] ?? "";
-            const hasOptions = question.options.length > 0;
-            const customOpen = Boolean(customInputs[question.id]);
-            const showInput = !hasOptions || customOpen;
-            return (
-              <View
-                key={question.id}
-                style={{
-                  gap: space.sm,
-                  borderTopWidth: qIdx > 0 ? stroke.thin : 0,
-                  borderTopColor: t.border,
-                  paddingTop: qIdx > 0 ? space.md : 0,
-                }}
-              >
-                <Text style={{ color: t.foreground, fontSize: font.small, fontWeight: "600", lineHeight: 20 }}>
-                  {question.prompt}
-                </Text>
-                {hasOptions ? (
-                  <View style={row}>
-                    {question.options.map((opt) => {
-                      const selected = currentAnswer === opt.value;
-                      return (
-                        <Pressable
-                          key={opt.value}
-                          accessibilityRole="button"
-                          accessibilityState={{ selected, disabled }}
-                          disabled={disabled}
-                          onPress={() => {
-                            setAnswers((prev) => ({ ...prev, [question.id]: opt.value }));
-                            setCustomInputs((prev) => ({ ...prev, [question.id]: false }));
-                          }}
-                          style={({ pressed }) => ({
-                            paddingHorizontal: 12,
-                            paddingVertical: 7,
-                            borderRadius: radius.medium,
-                            borderWidth: stroke.thin,
-                            borderColor: selected ? t.foreground : t.border,
-                            backgroundColor: selected ? t.foreground : t.surface2,
-                            opacity: disabled ? 0.45 : pressed ? 0.82 : 1,
-                          })}
-                        >
-                          <Text
-                            style={{
-                              color: selected ? t.surface0 : t.foreground,
-                              fontSize: font.small,
-                              fontWeight: selected ? "600" : "400",
-                            }}
-                          >
-                            {opt.isRecommended ? `${opt.label} · 推荐` : opt.label}
-                          </Text>
-                        </Pressable>
-                      );
-                    })}
-                    <Pressable
-                      accessibilityRole="button"
-                      disabled={disabled}
-                      onPress={() =>
-                        setCustomInputs((prev) => ({ ...prev, [question.id]: !prev[question.id] }))
-                      }
-                      style={({ pressed }) => ({
-                        paddingHorizontal: 12,
-                        paddingVertical: 7,
-                        borderRadius: radius.medium,
-                        borderWidth: stroke.thin,
-                        borderColor: customOpen ? t.foreground : t.border,
-                        backgroundColor: customOpen ? t.foreground : "transparent",
-                        opacity: disabled ? 0.45 : pressed ? 0.78 : 1,
-                      })}
-                    >
-                      <Text
-                        style={{
-                          color: customOpen ? t.surface0 : t.muted,
-                          fontSize: font.small,
-                          fontWeight: customOpen ? "600" : "500",
-                        }}
-                      >
-                        其他
+          {planBrief.compactQuestions.length > 0 ? (
+            <GenSectionBox theme={theme}>
+              {planBrief.compactQuestions.map((question, qIdx) => {
+                const currentAnswer = answers[question.id] ?? "";
+                const hasOptions = question.options.length > 0;
+                const customOpen = Boolean(customInputs[question.id]);
+                const showInput = !hasOptions || customOpen;
+                return (
+                  <View
+                    key={question.id}
+                    style={{
+                      paddingHorizontal: 14,
+                      paddingVertical: 12,
+                      borderTopWidth: qIdx > 0 ? stroke.thin : 0,
+                      borderTopColor: t.border,
+                      flexDirection: "row",
+                      alignItems: "flex-start",
+                      gap: 12,
+                    }}
+                  >
+                    <View style={{ paddingTop: 2 }}>
+                      <Icon
+                        name={currentAnswer.trim() ? "CheckCircle2" : "CircleHelp"}
+                        size={16}
+                        color={currentAnswer.trim() ? t.success : t.muted}
+                      />
+                    </View>
+                    <View style={{ flex: 1, minWidth: 0, gap: space.sm }}>
+                      <Text style={{ color: t.foreground, fontSize: 13, fontWeight: "600", lineHeight: 19 }}>
+                        {question.prompt}
                       </Text>
-                    </Pressable>
+                      {hasOptions ? (
+                        <View style={row}>
+                          {question.options.map((opt) => {
+                            const selected = currentAnswer === opt.value;
+                            return (
+                              <Pressable
+                                key={opt.value}
+                                accessibilityRole="button"
+                                accessibilityState={{ selected, disabled }}
+                                disabled={disabled}
+                                onPress={() => {
+                                  setAnswers((prev) => ({ ...prev, [question.id]: opt.value }));
+                                  setCustomInputs((prev) => ({ ...prev, [question.id]: false }));
+                                }}
+                                style={({ pressed }) => ({
+                                  paddingHorizontal: 11,
+                                  paddingVertical: 6,
+                                  borderRadius: radius.small,
+                                  borderWidth: stroke.thin,
+                                  borderColor: selected ? t.foreground : t.border,
+                                  backgroundColor: selected ? t.foreground : t.surface1,
+                                  opacity: disabled ? 0.45 : pressed ? 0.8 : 1,
+                                })}
+                              >
+                                <Text
+                                  style={{
+                                    color: selected ? t.surface0 : t.foreground,
+                                    fontSize: font.small,
+                                    fontWeight: selected ? "600" : "400",
+                                  }}
+                                >
+                                  {opt.isRecommended ? `${opt.label} · 推荐` : opt.label}
+                                </Text>
+                              </Pressable>
+                            );
+                          })}
+                          <Pressable
+                            accessibilityRole="button"
+                            disabled={disabled}
+                            onPress={() =>
+                              setCustomInputs((prev) => ({ ...prev, [question.id]: !prev[question.id] }))
+                            }
+                            style={({ pressed }) => ({
+                              paddingHorizontal: 11,
+                              paddingVertical: 6,
+                              borderRadius: radius.small,
+                              borderWidth: stroke.thin,
+                              borderColor: customOpen ? t.foreground : t.border,
+                              backgroundColor: customOpen ? t.foreground : "transparent",
+                              opacity: disabled ? 0.45 : pressed ? 0.78 : 1,
+                            })}
+                          >
+                            <Text
+                              style={{
+                                color: customOpen ? t.surface0 : t.muted,
+                                fontSize: font.small,
+                                fontWeight: customOpen ? "600" : "500",
+                              }}
+                            >
+                              其他
+                            </Text>
+                          </Pressable>
+                        </View>
+                      ) : null}
+                      {showInput ? (
+                        <TextInput
+                          accessibilityLabel={question.prompt}
+                          value={currentAnswer}
+                          onChangeText={(value) => setAnswers((prev) => ({ ...prev, [question.id]: value }))}
+                          placeholder="直接输入答复…"
+                          placeholderTextColor={t.muted}
+                          editable={!disabled}
+                          style={fieldStyle(theme)}
+                        />
+                      ) : null}
+                    </View>
                   </View>
-                ) : null}
-                {showInput ? (
-                  <TextInput
-                    accessibilityLabel={question.prompt}
-                    value={currentAnswer}
-                    onChangeText={(value) => setAnswers((prev) => ({ ...prev, [question.id]: value }))}
-                    placeholder="直接输入答复…"
-                    placeholderTextColor={t.muted}
-                    editable={!disabled}
-                    style={fieldStyle(theme)}
-                  />
-                ) : null}
-              </View>
-            );
-          })}
+                );
+              })}
+            </GenSectionBox>
+          ) : null}
 
-          <View
-            style={{
-              ...row,
-              justifyContent: "space-between",
-              borderTopWidth: stroke.thin,
-              borderTopColor: t.border,
-              paddingTop: space.md,
-            }}
-          >
-            <View style={row}>
-              <MonoPrimaryButton
-                theme={theme}
-                icon="Play"
-                label={unansweredCount > 0 ? `请先选完 ${unansweredCount} 题` : "开始执行"}
-                disabled={disabled || unansweredCount > 0}
-                onPress={() => void handleApproveStart()}
-              />
-            </View>
+          <View style={{ ...row, justifyContent: "space-between", paddingTop: 2 }}>
+            <MonoPrimaryButton
+              theme={theme}
+              icon="Play"
+              label={unansweredCount > 0 ? `请先选完 ${unansweredCount} 题` : "开始执行"}
+              disabled={disabled || unansweredCount > 0}
+              onPress={() => void handleApproveStart()}
+            />
             <Button
               theme={theme}
               size="sm"
@@ -830,37 +1048,36 @@ export function FactoryV2ArtifactBench({
       ) : null}
 
       {acceptance.blockers.length > 0 ? (
-        <View
-          style={{
-            backgroundColor: t.tint(t.danger),
-            borderWidth: stroke.thin,
-            borderColor: t.danger,
-            borderRadius: radius.medium,
-            padding: space.sm,
-            gap: space.xs,
-          }}
-        >
-          <Text style={{ color: t.danger, fontSize: font.small, fontWeight: "700" }}>
-            阻塞项（{acceptance.blockers.length}）
-          </Text>
-          {acceptance.blockers.map((blocker, idx) => (
-            <Text key={`${idx}:${blocker}`} numberOfLines={2} style={{ color: t.foreground, fontSize: font.small }}>
-              • {blocker}
+        <GenSectionBox theme={theme}>
+          <View style={{ paddingHorizontal: 14, paddingVertical: 9, backgroundColor: alphaHex(t.danger, t.dark ? 0.12 : 0.07) }}>
+            <Text style={{ color: t.danger, fontSize: 12, fontWeight: "700" }}>
+              阻塞项（{acceptance.blockers.length}）
             </Text>
+          </View>
+          {acceptance.blockers.map((blocker, idx) => (
+            <View
+              key={`${idx}:${blocker}`}
+              style={{
+                flexDirection: "row",
+                alignItems: "flex-start",
+                gap: 10,
+                paddingHorizontal: 14,
+                paddingVertical: 10,
+                borderTopWidth: stroke.thin,
+                borderTopColor: t.border,
+              }}
+            >
+              <Icon name="AlertTriangle" size={14} color={t.danger} />
+              <Text style={{ color: t.foreground, fontSize: 13, lineHeight: 19, flex: 1 }}>
+                {blocker}
+              </Text>
+            </View>
           ))}
-        </View>
+        </GenSectionBox>
       ) : null}
 
       {!isOpsLocal && (displayFiles.length > 0 || diffOpen) ? (
-        <View
-          style={{
-            backgroundColor: t.surface1,
-            borderWidth: stroke.thin,
-            borderColor: t.border,
-            borderRadius: radius.medium,
-            overflow: "hidden",
-          }}
-        >
+        <GenSectionBox theme={theme}>
           <Pressable
             accessibilityRole="button"
             onPress={() => {
@@ -872,17 +1089,17 @@ export function FactoryV2ArtifactBench({
               flexDirection: "row",
               alignItems: "center",
               justifyContent: "space-between",
-              paddingHorizontal: space.md,
-              paddingVertical: space.sm,
-              backgroundColor: pressed ? t.surface2 : "transparent",
+              paddingHorizontal: 14,
+              paddingVertical: 10,
+              backgroundColor: pressed ? t.surface1 : "transparent",
             })}
           >
-            <Text style={{ color: t.foreground, fontSize: font.small, fontWeight: "700" }}>
+            <Text style={{ color: t.muted, fontSize: 12, fontWeight: "600" }}>
               变更文件（{displayFiles.length}）
             </Text>
-            <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs }}>
-              <Text style={{ color: t.muted, fontSize: 11 }}>{diffOpen ? "收起 Diff" : "看 Diff"}</Text>
-              <Icon name={diffOpen ? "ChevronUp" : "ChevronDown"} size={14} color={t.muted} />
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+              <Text style={{ color: t.muted, fontSize: 11 }}>{diffOpen ? "收起 Diff" : "查看 Diff"}</Text>
+              <Icon name={diffOpen ? "ChevronUp" : "ChevronDown"} size={13} color={t.muted} />
             </View>
           </Pressable>
 
@@ -897,11 +1114,11 @@ export function FactoryV2ArtifactBench({
                   flexDirection: "row",
                   alignItems: "center",
                   justifyContent: "space-between",
-                  paddingHorizontal: space.md,
-                  paddingVertical: 7,
+                  paddingHorizontal: 14,
+                  paddingVertical: 9,
                   borderTopWidth: stroke.thin,
                   borderTopColor: t.border,
-                  backgroundColor: active || pressed ? t.surface2 : "transparent",
+                  backgroundColor: active || pressed ? t.surface1 : "transparent",
                   gap: space.sm,
                 })}
               >
@@ -948,7 +1165,7 @@ export function FactoryV2ArtifactBench({
               style={{
                 borderTopWidth: stroke.thin,
                 borderTopColor: t.border,
-                padding: space.md,
+                padding: 14,
                 backgroundColor: t.surface0,
                 gap: space.sm,
               }}
@@ -960,7 +1177,7 @@ export function FactoryV2ArtifactBench({
                   <Text style={{ color: t.warning, fontSize: font.small, flex: 1 }}>
                     暂无法加载 Diff：{diffError}
                   </Text>
-                  <Button theme={theme} size="sm" variant="secondary" label="重试" onPress={() => void ensureDiffLoaded()} />
+                  <QuietButton theme={theme} label="重试" onPress={() => void ensureDiffLoaded()} />
                 </View>
               ) : displayPatch ? (
                 <Text selectable style={{ color: t.foreground, fontFamily: MONO_FONT, fontSize: 11, lineHeight: 16 }}>
@@ -971,19 +1188,11 @@ export function FactoryV2ArtifactBench({
               )}
             </View>
           ) : null}
-        </View>
+        </GenSectionBox>
       ) : null}
 
       {run.checkRuns.length > 0 ? (
-        <View
-          style={{
-            backgroundColor: t.surface1,
-            borderWidth: stroke.thin,
-            borderColor: t.border,
-            borderRadius: radius.medium,
-            overflow: "hidden",
-          }}
-        >
+        <GenSectionBox theme={theme}>
           {run.checkRuns.slice(-5).reverse().map((check, index) => {
             const passed = check.exitCode === 0;
             const logUrl = safeUrlV2(check.logUrl);
@@ -994,8 +1203,8 @@ export function FactoryV2ArtifactBench({
                   flexDirection: "row",
                   alignItems: "center",
                   justifyContent: "space-between",
-                  paddingHorizontal: space.md,
-                  paddingVertical: 7,
+                  paddingHorizontal: 14,
+                  paddingVertical: 9,
                   borderTopWidth: index > 0 ? stroke.thin : 0,
                   borderTopColor: t.border,
                   gap: space.sm,
@@ -1025,17 +1234,15 @@ export function FactoryV2ArtifactBench({
               </View>
             );
           })}
-        </View>
+        </GenSectionBox>
       ) : null}
 
       {isReadyAccept ? (
         <View
           style={{
-            backgroundColor: t.surface1,
-            borderWidth: stroke.thin,
-            borderColor: t.border,
-            borderRadius: radius.medium,
-            padding: space.md,
+            borderTopWidth: stroke.thin,
+            borderTopColor: t.border,
+            paddingTop: space.md,
             gap: space.sm,
           }}
         >
@@ -1050,13 +1257,13 @@ export function FactoryV2ArtifactBench({
                     accessibilityState={{ selected }}
                     onPress={() => setDeliveryMode(mode)}
                     style={({ pressed }) => ({
-                      paddingHorizontal: 12,
-                      paddingVertical: 7,
-                      borderRadius: radius.medium,
+                      paddingHorizontal: 11,
+                      paddingVertical: 6,
+                      borderRadius: radius.small,
                       borderWidth: stroke.thin,
                       borderColor: selected ? t.foreground : t.border,
-                      backgroundColor: selected ? t.foreground : t.surface2,
-                      opacity: pressed ? 0.82 : 1,
+                      backgroundColor: selected ? t.foreground : t.surface0,
+                      opacity: pressed ? 0.8 : 1,
                     })}
                   >
                     <Text style={{ color: selected ? t.surface0 : t.foreground, fontSize: font.small, fontWeight: selected ? "600" : "400" }}>
@@ -1086,23 +1293,24 @@ export function FactoryV2ArtifactBench({
             </Pressable>
           ) : null}
 
-          <View style={row}>
-            <MonoPrimaryButton
-              theme={theme}
-              icon="Check"
-              label={isOpsLocal ? "标记完成" : "采纳交付"}
-              disabled={disabled || (isBlockedMerge && !allowBlockedAccept)}
-              onPress={() => void handleAccept()}
-            />
-            {conversationAgentId ? (
-              <Button
+          <View style={{ ...row, justifyContent: "space-between" }}>
+            <View style={row}>
+              <MonoPrimaryButton
                 theme={theme}
-                variant="secondary"
-                icon="MessageSquare"
-                label="继续对话调整"
-                onPress={() => onOpenAgent(conversationAgentId)}
+                icon="Check"
+                label={isOpsLocal ? "标记完成" : "采纳交付"}
+                disabled={disabled || (isBlockedMerge && !allowBlockedAccept)}
+                onPress={() => void handleAccept()}
               />
-            ) : null}
+              {conversationAgentId ? (
+                <QuietButton
+                  theme={theme}
+                  icon="MessageSquare"
+                  label="继续对话调整"
+                  onPress={() => onOpenAgent(conversationAgentId)}
+                />
+              ) : null}
+            </View>
             <Button
               theme={theme}
               variant="ghost"
@@ -1116,16 +1324,22 @@ export function FactoryV2ArtifactBench({
       ) : null}
 
       {isTerminal ? (
-        <View style={{ ...row, justifyContent: "space-between" }}>
+        <View
+          style={{
+            ...row,
+            justifyContent: "space-between",
+            borderTopWidth: stroke.thin,
+            borderTopColor: t.border,
+            paddingTop: space.md,
+          }}
+        >
           <Text style={{ color: t.muted, fontSize: font.small }}>
             {run.delivery?.prUrl ? `PR: ${run.delivery.prUrl}` : run.phase === "done" ? "任务已完成" : "任务已丢弃"}
           </Text>
           <View style={row}>
             {run.delivery?.prUrl ? (
-              <Button
+              <QuietButton
                 theme={theme}
-                size="sm"
-                variant="secondary"
                 icon="ExternalLink"
                 label="打开 PR"
                 onPress={() => void handleOpenUrl(run.delivery?.prUrl ?? null)}
@@ -1149,12 +1363,12 @@ export function FactoryV2ArtifactBench({
             flexDirection: "row",
             alignItems: "center",
             justifyContent: "space-between",
-            backgroundColor: t.surface2,
+            backgroundColor: t.surface0,
             borderWidth: stroke.thin,
             borderColor: t.danger,
-            borderRadius: radius.medium,
-            paddingHorizontal: space.md,
-            paddingVertical: space.sm,
+            borderRadius: 10,
+            paddingHorizontal: 14,
+            paddingVertical: 10,
             gap: space.sm,
           }}
         >
@@ -1162,7 +1376,7 @@ export function FactoryV2ArtifactBench({
             即将{undo.pending.label}（3 秒内可撤销）
           </Text>
           <View style={row}>
-            <Button theme={theme} size="sm" variant="secondary" label="撤销" onPress={undo.undo} />
+            <QuietButton theme={theme} label="撤销" onPress={undo.undo} />
             <Button theme={theme} size="sm" variant="danger" label="立即执行" onPress={undo.commitNow} />
           </View>
         </View>
@@ -1189,37 +1403,43 @@ export function FactoryV2ArtifactBench({
             onPress={() => setNotesOpen((v) => !v)}
             style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}
           >
-            <Text style={{ color: t.muted, fontSize: font.small, fontWeight: "600" }}>
+            <Text style={{ color: t.muted, fontSize: 12, fontWeight: "500" }}>
               AI 说明与记录（{run.events.length}）
             </Text>
-            <Icon name={notesOpen ? "ChevronUp" : "ChevronDown"} size={14} color={t.muted} />
+            <Icon name={notesOpen ? "ChevronUp" : "ChevronDown"} size={13} color={t.muted} />
           </Pressable>
 
           {notesOpen ? (
-            <View style={{ gap: space.sm }}>
+            <GenSectionBox theme={theme}>
               {run.plan?.summary ? (
-                <Text selectable style={{ color: t.muted, fontSize: font.small, lineHeight: 19 }}>
-                  {run.plan.summary}
-                </Text>
+                <View style={{ paddingHorizontal: 14, paddingVertical: 10 }}>
+                  <Text selectable style={{ color: t.muted, fontSize: 12, lineHeight: 18 }}>
+                    {run.plan.summary}
+                  </Text>
+                </View>
               ) : null}
               {run.review?.summary ? (
-                <Text selectable style={{ color: t.muted, fontSize: font.small, lineHeight: 19 }}>
-                  复核：{run.review.summary}
-                </Text>
+                <View style={{ paddingHorizontal: 14, paddingVertical: 10, borderTopWidth: run.plan?.summary ? stroke.thin : 0, borderTopColor: t.border }}>
+                  <Text selectable style={{ color: t.muted, fontSize: 12, lineHeight: 18 }}>
+                    复核：{run.review.summary}
+                  </Text>
+                </View>
               ) : null}
               {run.confirmedConstraints.length > 0 ? (
-                <Text selectable style={{ color: t.muted, fontSize: font.small, lineHeight: 18 }}>
-                  约束：{run.confirmedConstraints.join(" · ")}
-                </Text>
+                <View style={{ paddingHorizontal: 14, paddingVertical: 10, borderTopWidth: stroke.thin, borderTopColor: t.border }}>
+                  <Text selectable style={{ color: t.muted, fontSize: 12, lineHeight: 18 }}>
+                    约束：{run.confirmedConstraints.join(" · ")}
+                  </Text>
+                </View>
               ) : null}
-              <View style={{ gap: 4 }}>
+              <View style={{ paddingHorizontal: 14, paddingVertical: 10, borderTopWidth: stroke.thin, borderTopColor: t.border, gap: 4 }}>
                 {run.events.slice(-8).reverse().map((ev) => (
                   <Text key={ev.id} numberOfLines={2} style={{ color: t.muted, fontSize: 11, fontFamily: MONO_FONT }}>
                     {formatCompactTimeV2(ev.at)} [{ev.slot}] {ev.detail}
                   </Text>
                 ))}
               </View>
-            </View>
+            </GenSectionBox>
           ) : null}
         </View>
       ) : null}

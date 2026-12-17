@@ -217,6 +217,7 @@ function buildSlotPrompt(
     lines.push(
       `请先只读调研并自行核实仓库/环境事实，不要修改代码，完成后必须调用工具 ${FACTORY_V2_TOOL_NAMES.submitPlan} 提交清晰决策卡：`,
       `- executionKind：修改 Git 源码填 "git-code"（批准后按需创建隔离工作树）；本地运维/环境/调研任务不改源码填 "ops-local"。\n- summary：1 句完整决策结论（≤80 字）；impact（≤30 字）与 riskLevel（"low" | "medium" | "high"）。\n- steps：1-4 条具体步骤（每条 ≤60 字）；acceptance：1-4 条可验证验收标准（每条 ≤60 字）。\n- questions：优先 0 题（能自己查的不要问用户）；仅在存在不可逆分叉或真正未知的用户约束时最多提 2 题（prompt ≤60 字，option ≤28 字，可选 tradeoff ≤50 字）；切勿编造用户事实，仅在有把握给出建议时填 recommended（须精确匹配某一项）。`,
+      `面向用户的聊天回复请严格使用 GenUI 规范：开头 1 句纯文本结论，紧跟单个 \`\`\`ui 代码块，用 1 个 Card 组合 Callout（已核实前提）+ KeyValue（3-5 项关键事实）+ List（若有待确认项，配图标与短说明；无待确认项可省略），禁止输出大段散文或 Markdown 表格。`,
     );
     return lines.join("\n\n");
   }
@@ -247,6 +248,7 @@ function buildSlotPrompt(
       isOpsLocal
         ? `请在当前任务目录中完成运维/调研执行（不要创建 Git 分支或无关提交），如适用可调用 ${FACTORY_V2_TOOL_NAMES.runChecks} 执行校验；完成后必须调用 ${FACTORY_V2_TOOL_NAMES.submitBuild} 提交结果报告（summary 限 1 句精炼结论与验证证明，≤60 字）。`
         : `请在隔离工作树中完成实现，并调用 ${FACTORY_V2_TOOL_NAMES.runChecks} 由宿主直接执行构建与测试验证；完成后必须调用 ${FACTORY_V2_TOOL_NAMES.submitBuild} 提交开发报告（summary 限 1 句精炼结果与实跑证明，≤60 字）。`,
+      `面向用户的聊天回复请保持极简：1 句结论 + 单个 \`\`\`ui Card（用 KeyValue 汇总关键产出与检查结果，代码改动可附 Changes()），不写冗长过程说明。`,
     );
     return lines.join("\n\n");
   }
@@ -277,6 +279,7 @@ function buildSlotPrompt(
   lines.push(
     `当前返工轮次：${run.reworkRound}/${run.maxRework}。请以独立复核视角核验结果证明与已确认约束，可调用 ${FACTORY_V2_TOOL_NAMES.runChecks} 复验测试；切勿直接改动业务代码。`,
     `完成后必须调用 ${FACTORY_V2_TOOL_NAMES.submitReview}：summary 限 1 句清晰证明与结论（≤60 字）；仅将真实 P0/P1 缺陷放入 blockers（verdict="rework" 时 blockers 必须非空，verdict="approved" 时 blockers 必须为空）；对细枝末节的 P2 保持默认静默（非高价值建议直接留空，确有价值时 advisories 最多 3 条短句）。`,
+    `面向用户的聊天回复请严格使用 GenUI 规范：开头 1 句复核结论，紧跟单个 \`\`\`ui Card，组合 Callout（通过/阻断结论）+ KeyValue（检查结果、变更范围、预览状态）+ Findings（仅在存在 P0/P1 阻断项时展示）${isOpsLocal ? "" : " + Changes()"}，禁止大段散文。`,
   );
   return lines.join("\n\n");
 }
