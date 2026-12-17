@@ -234,11 +234,15 @@ function antigravityCallFromRow(
   state: Pick<ParserState, "sessionId" | "parentSessionId" | "cwd" | "model" | "effort">,
 ): NativeLogCall | undefined {
   const at = stamp(row.created_at);
-  if (row.type !== "PLANNER_RESPONSE" || row.status !== "DONE" || at === null) return undefined;
+  const isPlannerDone = row.type === "PLANNER_RESPONSE" && row.status === "DONE";
+  const isPlannerCanceled = row.type === "PLANNER_RESPONSE" && row.status === "CANCELED";
+  const isCheckpointDone = row.type === "CHECKPOINT" && row.status === "DONE";
+  if ((!isPlannerDone && !isPlannerCanceled && !isCheckpointDone) || at === null) return undefined;
   const input = count(row.input_tokens);
   const cacheRead = count(row.cache_read_tokens);
+  const cacheWrite = count(row.cache_write_tokens);
   const output = count(row.output_tokens);
-  if (!input && !cacheRead && !output) return undefined;
+  if (!input && !cacheRead && !cacheWrite && !output) return undefined;
   const step = typeof row.step_index === "number" && Number.isSafeInteger(row.step_index)
     ? row.step_index
     : str(row.step_index, 64);
@@ -249,9 +253,9 @@ function antigravityCallFromRow(
     ...(state.effort ? { effort: state.effort } : {}),
     ...(state.parentSessionId ? { isSubagent: true } : {}),
     key: `agy:${state.sessionId}:${step ?? `${at}:${output}:${input}:${cacheRead}`}`,
-    model: str(row.model, 240),
+    model: str(row.model, 240) ?? state.model,
     cwd: str(row.cwd, 4096) ?? state.cwd,
-    at, start: null, input, cacheRead, output, cacheWrite: 0, reasoning: 0,
+    at, start: null, input, cacheRead, output, cacheWrite, reasoning: 0,
   };
 }
 
@@ -269,8 +273,15 @@ export function parseAntigravityLine(line: string, state: TokenParserState): Lin
     }
     return { state };
   }
-  const nextState = typeof row.type === "string" && state.agyLeadingSystem !== false
-    ? { ...state, agyLeadingSystem: false }
+  const model = str(row.model, 240);
+  const clearLeading = typeof row.type === "string" && state.agyLeadingSystem !== false;
+  const updateModel = model !== null && model !== state.model;
+  const nextState = clearLeading || updateModel
+    ? {
+        ...state,
+        ...(clearLeading ? { agyLeadingSystem: false } : {}),
+        ...(updateModel ? { model } : {}),
+      }
     : state;
   const call = antigravityCallFromRow(row, nextState);
   if (!call) return { state: nextState };
@@ -285,7 +296,7 @@ export function parseAntigravityLine(line: string, state: TokenParserState): Lin
 
 export function parseAntigravityNativeLine(line: string, state: ParserState, onCall: CallSink): void {
   const needLeading = state.agyLeadingSystem !== false && !state.parentSessionId;
-  if (!needLeading && !state.open && !line.includes("PLANNER_RESPONSE")) return;
+  if (!needLeading && !state.open && !line.includes("PLANNER_RESPONSE") && !line.includes("CHECKPOINT")) return;
   const row = json(line);
   if (row.type === "SYSTEM_MESSAGE") {
     state.open = null;
@@ -326,9 +337,20 @@ export function parseAntigravityNativeLine(line: string, state: ParserState, onC
     }
     return;
   }
+  if (row.type === "CHECKPOINT" || (row.type === "PLANNER_RESPONSE" && row.status === "CANCELED")) {
+    const rowModel = str(row.model, 240);
+    if (rowModel) state.model = rowModel;
+    const call = antigravityCallFromRow(row, state);
+    if (call) {
+      onCall(call, null);
+    }
+    return;
+  }
   state.open = null;
   state.openInputAt = null;
   state.pendingRecord = false;
+  const rowModel = str(row.model, 240);
+  if (rowModel) state.model = rowModel;
   const call = antigravityCallFromRow(row, state);
   if (call) {
     state.open = call;
@@ -594,7 +616,7 @@ export function parseClaudeHistoryLine(line: string, state: TokenParserState): L
 
 const USAGE_FIELDS = [
   "input", "cacheRead", "cacheWrite", "output", "reasoning",
-  "input_tokens", "cache_read_tokens", "cached_input_tokens", "cache_write_input_tokens",
+  "input_tokens", "cache_read_tokens", "cache_write_tokens", "cached_input_tokens", "cache_write_input_tokens",
   "cache_creation_input_tokens", "cache_read_input_tokens", "output_tokens",
   "reasoning_output_tokens", "total_tokens",
 ];
@@ -788,9 +810,16 @@ export interface LogPosition extends LogFile {
   offset: number;
 }
 
+interface OpenCodeWatermark {
+  timeUpdated: number;
+  rowId: number;
+  boundaryIds: string[];
+}
+
 interface Cursor extends LogPosition {
   parserState: TokenParserState;
   partial: LineProjection | null;
+  opencodeCursor?: OpenCodeWatermark;
 }
 
 type ScanError = { code?: string };
@@ -826,6 +855,32 @@ export function resetLogPosition(cursor: LogPosition, file: LogFile, history = f
 
 function fileKey(file: LogFile): string {
   return file.source + ":" + file.fileId + (file.source === "codex" ? "" : ":" + file.path);
+}
+
+function codexLogicalStem(filePath: string): string {
+  const base = basename(filePath);
+  if (base.endsWith(".jsonl.zst")) return base.slice(0, -10);
+  if (base.endsWith(".jsonl")) return base.slice(0, -6);
+  return base;
+}
+
+function sanitizeOpenCodeWatermark(raw: unknown): OpenCodeWatermark | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const rec = raw as { timeUpdated?: unknown; rowId?: unknown; boundaryIds?: unknown };
+  if (
+    typeof rec.timeUpdated !== "number" || !Number.isSafeInteger(rec.timeUpdated) || rec.timeUpdated < 0 ||
+    typeof rec.rowId !== "number" || !Number.isSafeInteger(rec.rowId) || rec.rowId < 0 ||
+    !Array.isArray(rec.boundaryIds)
+  ) {
+    return undefined;
+  }
+  const boundaryIds: string[] = [];
+  for (const id of rec.boundaryIds) {
+    if (typeof id === "string" && id.length > 0 && id.length <= 1024 && boundaryIds.length < 256) {
+      boundaryIds.push(id);
+    }
+  }
+  return { timeUpdated: rec.timeUpdated, rowId: rec.rowId, boundaryIds };
 }
 
 async function checkDirectory(path: string): Promise<boolean> {
@@ -873,22 +928,39 @@ function matchingFile(source: TokenSource, parts: string[], compressed = false):
   }
 }
 
-async function readOpenCodeDatabase(filePath: string): Promise<ParsedTokenCall[]> {
-  if (typeof DatabaseSync !== "function") return [];
-  if (!(await checkDirectory(dirname(filePath)))) return [];
+async function readOpenCodeDatabase(
+  filePath: string,
+  watermark?: OpenCodeWatermark,
+): Promise<{ calls: ParsedTokenCall[]; watermark: OpenCodeWatermark | undefined }> {
+  if (typeof DatabaseSync !== "function") return { calls: [], watermark };
+  if (!(await checkDirectory(dirname(filePath)))) return { calls: [], watermark };
   const st = await lstat(filePath);
-  if (!st.isFile() || st.isSymbolicLink()) return [];
+  if (!st.isFile() || st.isSymbolicLink()) return { calls: [], watermark };
   const db = new DatabaseSync(filePath, { readOnly: true });
   try {
     const table = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'message'").get();
-    if (!table) return [];
+    if (!table) return { calls: [], watermark };
     const hasSession = Boolean(
       db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'session'").get(),
     );
-    const sql = hasSession
-      ? "SELECT m.id, m.session_id, m.time_created, m.time_updated, m.data, s.directory, s.parent_id FROM message m LEFT JOIN session s ON s.id = m.session_id WHERE m.data LIKE '%tokens%'"
-      : "SELECT m.id, m.session_id, m.time_created, m.time_updated, m.data, NULL AS directory, NULL AS parent_id FROM message m WHERE m.data LIKE '%tokens%'";
-    const rows = db.prepare(sql).all() as Array<{
+    let activeWatermark = watermark;
+    if (activeWatermark) {
+      const maxRow = db.prepare("SELECT MAX(rowid) AS maxRowId FROM message").get() as { maxRowId?: unknown } | undefined;
+      const dbMaxRowId = typeof maxRow?.maxRowId === "number" && Number.isSafeInteger(maxRow.maxRowId) ? maxRow.maxRowId : 0;
+      if (dbMaxRowId < activeWatermark.rowId) {
+        activeWatermark = undefined;
+      }
+    }
+    const selectClause = hasSession
+      ? "SELECT m.rowid AS row_id, m.id, m.session_id, m.time_created, m.time_updated, m.data, s.directory, s.parent_id FROM message m LEFT JOIN session s ON s.id = m.session_id"
+      : "SELECT m.rowid AS row_id, m.id, m.session_id, m.time_created, m.time_updated, m.data, NULL AS directory, NULL AS parent_id FROM message m";
+    const rows = (activeWatermark
+      ? db.prepare(`${selectClause} WHERE m.data LIKE '%tokens%' AND (COALESCE(m.time_updated, m.time_created, 0) >= ? OR m.rowid > ?)`).all(
+          activeWatermark.timeUpdated,
+          activeWatermark.rowId,
+        )
+      : db.prepare(`${selectClause} WHERE m.data LIKE '%tokens%'`).all()) as Array<{
+      row_id?: unknown;
       id?: unknown;
       session_id?: unknown;
       time_created?: unknown;
@@ -897,9 +969,27 @@ async function readOpenCodeDatabase(filePath: string): Promise<ParsedTokenCall[]
       directory?: unknown;
       parent_id?: unknown;
     }>;
+    const prevBoundary = activeWatermark ? new Set(activeWatermark.boundaryIds) : null;
+    let nextTimeUpdated = activeWatermark?.timeUpdated ?? 0;
+    let nextRowId = activeWatermark?.rowId ?? 0;
+    const nextBoundary = new Set<string>(activeWatermark?.boundaryIds ?? []);
+    let sawTokenRow = activeWatermark !== undefined;
     const result: ParsedTokenCall[] = [];
     for (const row of rows) {
       if (typeof row.data !== "string") continue;
+      const rowId = typeof row.row_id === "number" && Number.isSafeInteger(row.row_id) && row.row_id >= 0 ? row.row_id : 0;
+      const rowTime = stamp(row.time_updated) ?? stamp(row.time_created) ?? 0;
+      const msgId = str(row.id, 1024);
+      if (
+        activeWatermark &&
+        prevBoundary &&
+        rowTime === activeWatermark.timeUpdated &&
+        rowId <= activeWatermark.rowId &&
+        msgId !== null &&
+        prevBoundary.has(msgId)
+      ) {
+        continue;
+      }
       const data = json(row.data);
       const tokens = obj(data.tokens);
       if (Object.keys(tokens).length === 0) continue;
@@ -918,7 +1008,6 @@ async function readOpenCodeDatabase(filePath: string): Promise<ParsedTokenCall[]
       const start = validStart(stamp(timeObj.created) ?? stamp(row.time_created), at);
       const sessionId = str(row.session_id) ?? "opencode";
       const parentSessionId = str(row.parent_id);
-      const msgId = str(row.id, 1024);
       const key = msgId
         ? keyOf(["opencode", msgId])
         : keyOf(["opencode", sessionId, at, input, cacheRead, cacheWrite, output]);
@@ -938,8 +1027,20 @@ async function readOpenCodeDatabase(filePath: string): Promise<ParsedTokenCall[]
         reasoning,
         ...(parentSessionId ? { isSubagent: true } : {}),
       });
+      sawTokenRow = true;
+      if (rowId > nextRowId) nextRowId = rowId;
+      if (rowTime > nextTimeUpdated) {
+        nextTimeUpdated = rowTime;
+        nextBoundary.clear();
+        if (msgId) nextBoundary.add(msgId);
+      } else if (rowTime === nextTimeUpdated && msgId && nextBoundary.size < 256) {
+        nextBoundary.add(msgId);
+      }
     }
-    return result;
+    const nextWatermark: OpenCodeWatermark | undefined = sawTokenRow
+      ? { timeUpdated: nextTimeUpdated, rowId: nextRowId, boundaryIds: [...nextBoundary] }
+      : undefined;
+    return { calls: result, watermark: nextWatermark };
   } finally {
     db.close();
   }
@@ -1482,7 +1583,12 @@ export class TokenLogIngester {
       file && typeof file.path === "string" && typeof file.fileId === "string" &&
       Number.isSafeInteger(file.offset) && file.offset >= 0 && file.offset <= file.size &&
       file.parserState?.source === file.source);
-    this.files = new Map(structuredClone(files).map((file) => [fileKey(file), file]));
+    this.files = new Map(structuredClone(files).map((file) => {
+      const opencodeCursor = sanitizeOpenCodeWatermark(file.opencodeCursor);
+      if (opencodeCursor) file.opencodeCursor = opencodeCursor;
+      else delete file.opencodeCursor;
+      return [fileKey(file), file];
+    }));
     this.claudeCalls = new Map(structuredClone(state.claudeCalls).filter((call) =>
       call?.source === "claude" && typeof call.key === "string").map((call) => [call.key, call]));
   }
@@ -1519,17 +1625,79 @@ export class TokenLogIngester {
       status: "scanning", files: ordered.length, filesDone: 0, bytes: 0, bytesDone: 0,
     };
 
+    const codexByStem = new Map<string, { key: string; cursor: Cursor }>();
+    for (const [existingKey, existingCursor] of this.files) {
+      if (existingCursor.source !== "codex") continue;
+      const stem = codexLogicalStem(existingCursor.path);
+      const prior = codexByStem.get(stem);
+      const existingDone = existingCursor.offset >= existingCursor.size;
+      const priorDone = prior ? prior.cursor.offset >= prior.cursor.size : false;
+      if (!prior || (existingDone && !priorDone) || (existingDone === priorDone && existingCursor.offset > prior.cursor.offset)) {
+        codexByStem.set(stem, { key: existingKey, cursor: existingCursor });
+      }
+    }
+
     for (const { file, coverage } of ordered) {
       const key = fileKey(file);
       let cursor = this.files.get(key);
-      if (cursor && resetLogPosition(cursor, file, true)) {
-        this.files.delete(key);
-        cursor = undefined;
-        changed = true;
+      if (!cursor && file.source === "codex") {
+        const stem = codexLogicalStem(file.path);
+        const match = codexByStem.get(stem);
+        if (match) {
+          const prev = match.cursor;
+          if (
+            file.path.endsWith(".zst") &&
+            prev.offset >= prev.size &&
+            prev.size > 0 &&
+            (!prev.path.endsWith(".zst") || (file.path !== prev.path && file.size === prev.size))
+          ) {
+            cursor = {
+              ...prev,
+              ...file,
+              offset: file.size,
+              partial: null,
+            };
+            this.files.set(key, cursor);
+            if (!discovered.has(match.key)) this.files.delete(match.key);
+            codexByStem.set(stem, { key, cursor });
+            changed = true;
+          } else if (
+            !file.path.endsWith(".zst") &&
+            !prev.path.endsWith(".zst") &&
+            file.path !== prev.path &&
+            prev.offset > 0 &&
+            file.size >= prev.offset
+          ) {
+            cursor = {
+              ...prev,
+              ...file,
+            };
+            this.files.set(key, cursor);
+            if (!discovered.has(match.key)) this.files.delete(match.key);
+            codexByStem.set(stem, { key, cursor });
+            changed = true;
+          }
+        }
       }
-      if (cursor && (file.path !== cursor.path || file.size !== cursor.size || file.mtimeMs !== cursor.mtimeMs)) {
-        Object.assign(cursor, file);
-        changed = true;
+      if (cursor) {
+        if (file.source === "opencode") {
+          if (file.fileId !== cursor.fileId) {
+            this.files.delete(key);
+            cursor = undefined;
+            changed = true;
+          } else if (file.path !== cursor.path || file.size !== cursor.size || file.mtimeMs !== cursor.mtimeMs) {
+            Object.assign(cursor, file);
+            cursor.offset = 0;
+            changed = true;
+          }
+        } else if (resetLogPosition(cursor, file, true)) {
+          this.files.delete(key);
+          cursor = undefined;
+          changed = true;
+        } else if (file.path !== cursor.path || file.size !== cursor.size || file.mtimeMs !== cursor.mtimeMs) {
+          Object.assign(cursor, file);
+          changed = true;
+        }
       }
       if (cursor && file.source === "antigravity" && !cursor.parserState.parentSessionId) {
         const dbParent = agyParentMap.get(cursor.parserState.sessionId) ?? null;
@@ -1564,8 +1732,10 @@ export class TokenLogIngester {
         const offset = cursor.offset;
         try {
           if (file.source === "opencode") {
-            const dbCalls = await readOpenCodeDatabase(file.path);
-            for (const call of dbCalls) calls.set(call.key, call);
+            const dbResult = await readOpenCodeDatabase(file.path, cursor.opencodeCursor);
+            for (const call of dbResult.calls) calls.set(call.key, call);
+            if (dbResult.watermark) cursor.opencodeCursor = dbResult.watermark;
+            else delete cursor.opencodeCursor;
             cursor.offset = cursor.size;
             cursor.partial = null;
           } else {

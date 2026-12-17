@@ -188,6 +188,8 @@ export function createTokenStatsService({
       const cursor = await store.loadFromFile(filePath);
       if (cursor !== undefined) {
         ingester.importState(cursor);
+      } else if (store.consumePendingRebuild()) {
+        dirty = true;
       }
     } catch (error) {
       console.warn("[token-stats] failed to load persisted ledger; starting fresh:", error);
