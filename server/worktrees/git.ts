@@ -48,14 +48,29 @@ export type RemoteEvidence = {
 };
 export const unknownRemote: RemoteEvidence = { merge: "unknown", pr: null, unpublished: null, protected: null };
 
+export type RemoteEvidenceCache = Map<string, Promise<unknown>>;
+export function createRemoteEvidenceCache(): RemoteEvidenceCache {
+  return new Map();
+}
+function cached<T>(cache: RemoteEvidenceCache | undefined, key: string, load: () => Promise<T>): Promise<T> {
+  if (!cache) return load();
+  const existing = cache.get(key);
+  if (existing) return existing as Promise<T>;
+  const pending = load();
+  cache.set(key, pending);
+  return pending;
+}
+
 function missing(error: unknown) {
   return /(?:HTTP (?:404|Not Found)|status(?: code)?[: ]+404|\b404 Not Found\b)/i.test(String(error));
 }
 
 export async function remoteEvidence(
-  cwd: string, branch: string, head: string, execCommand = readCommand,
+  cwd: string, branch: string, head: string, execCommand = readCommand, cache?: RemoteEvidenceCache,
 ): Promise<RemoteEvidence> {
-  const origin = (await git(cwd, "remote", "get-url", "origin").catch(() => "")).trim();
+  const origin = await cached(cache, "origin:" + cwd, async () =>
+    (await git(cwd, "remote", "get-url", "origin").catch(() => "")).trim(),
+  );
   const remote = parseRemotePlatform(origin);
   if (!remote || !/^[a-z0-9.-]+$/i.test(remote.host) || !/^[\w.-]+\/[\w.-]+$/.test(remote.slug)) return unknownRemote;
   const { platform, host, slug } = remote;
@@ -65,24 +80,40 @@ export async function remoteEvidence(
     if (paginated) args.push("--paginate", "--slurp");
     return JSON.parse((await execCommand(github ? "gh" : "gt", [...args, "repos/" + slug + path], cwd)).stdout);
   };
+  const scope = `${platform}:${host}:${slug}`;
   const result = { ...unknownRemote, identity: host + "/" + slug };
-  const repo = await api("").then((value) => z.object({ default_branch: z.string().min(1) }).parse(value)).catch(() => null);
+  const repo = await cached(cache, scope + ":repo", () =>
+    api("").then((value) => z.object({ default_branch: z.string().min(1) }).parse(value)).catch(() => null),
+  );
   if (!repo) return result;
   const escaped = encodeURIComponent(branch);
+  const escapedDefault = encodeURIComponent(repo.default_branch);
   const isDefault = repo.default_branch === branch;
   const [branchResult, defaultBranch, protections, pulls] = await Promise.all([
     api("/branches/" + escaped).then((value) => branchInfo.parse(value)).catch((error) => missing(error) ? false as const : null),
-    isDefault ? null : api("/branches/" + encodeURIComponent(repo.default_branch))
-      .then((value) => branchInfo.parse(value).commit).catch(() => null),
+    isDefault ? null : cached(cache, scope + ":branch:" + repo.default_branch, () =>
+      api("/branches/" + escapedDefault).then((value) => branchInfo.parse(value).commit).catch(() => null),
+    ),
     github
       ? api("/rules/branches/" + escaped).then((value) => z.array(z.unknown()).parse(value).length > 0).catch(() => null)
-      : api("/branch_protections").then((value) => z.array(z.object({ branch_name: z.string(), rule_name: z.string().optional() })).parse(value)
-        .some((rule) => [rule.rule_name, rule.branch_name].some((name) => name && (name === branch || /[*?\[\]{}!\\]/.test(name))))).catch(() => null),
-    api("/pulls?state=all&" + (github ? "head=" + encodeURIComponent(slug.split("/")[0] + ":" + branch) + "&per_page=100" : "limit=50"), true)
-      .then((value) => z.array(z.array(z.unknown())).parse(value).flat().flatMap((entry) => {
-        const parsed = pull.safeParse(entry);
-        return parsed.success ? [parsed.data] : [];
-      })).catch(() => null),
+      : cached(cache, scope + ":protections", () =>
+        api("/branch_protections").then((value) =>
+          z.array(z.object({ branch_name: z.string(), rule_name: z.string().optional() })).parse(value),
+        ).catch(() => null),
+      ).then((rules) => rules === null ? null :
+        rules.some((rule) => [rule.rule_name, rule.branch_name].some((name) => name && (name === branch || /[*?\[\]{}!\\]/.test(name)))),
+      ),
+    github
+      ? api("/pulls?state=all&head=" + encodeURIComponent(slug.split("/")[0] + ":" + branch) + "&per_page=100", true)
+        .then((value) => z.array(z.array(z.unknown())).parse(value).flat().flatMap((entry) => {
+          const parsed = pull.safeParse(entry);
+          return parsed.success ? [parsed.data] : [];
+        })).catch(() => null)
+      : api(`/pulls/${escapedDefault}/${escaped}`)
+        .then((value) => {
+          const parsed = pull.safeParse(value);
+          return parsed.success ? [parsed.data] : [];
+        }).catch((error) => missing(error) ? [] : null),
   ]);
   result.protected = isDefault || protections === true || (branchResult && branchResult.protected) === true
     ? true : protections === false && branchResult !== null ? false : null;
