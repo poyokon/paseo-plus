@@ -16,28 +16,67 @@ import {
 import { DEFAULT_NEXT_PROMPT_SETTINGS, type NextPromptSettingsValues } from "../../shared/next-prompt";
 import { pluginDataFile, writeJsonAtomic } from "../data-dir";
 import { runPlainCompletion, withAbort } from "../next-prompt/predictor";
-import { buildBaseline, extractProbeFeatures, FEATURE_COUNT, InsufficientProbeSample, jsDivergence, PROBE_PROMPT } from "./engine";
+import {
+  averageVectors,
+  buildBaseline,
+  buildFeatureScaler,
+  CONFIRM_MARGIN,
+  cosineDistance,
+  DRIFT_MARGIN,
+  extractProbeFeatures,
+  FEATURE_COUNT,
+  InsufficientProbeSample,
+  isValidStoredSample,
+  PROBE_PROMPT,
+  projectFeatures,
+  type FeatureScaler,
+} from "./engine";
 
 const storedEntrySchema = z.object({
-  samples: z.array(z.array(z.number().min(0).max(1)).length(FEATURE_COUNT).refine(
-    (sample) => Math.abs(sample.reduce((sum, value) => sum + value, 0) - 1) < 1e-6,
-  )).max(15).refine((samples) => samples.length !== 1),
+  samples: z.array(
+    z.array(z.number().min(0).max(1)).length(FEATURE_COUNT).refine(isValidStoredSample),
+  ).max(15).refine((samples) => samples.length !== 1),
   history: z.array(probeResultSchema).max(12),
 });
 const storedSchema = z.object({
-  version: z.literal(1),
   entries: z.record(z.string(), storedEntrySchema),
 });
 type StoredEntry = z.infer<typeof storedEntrySchema>;
 
 type Probe = (target: FingerprintTarget, signal: AbortSignal) => Promise<string>;
 type Job = { controller: AbortController; done: Promise<void> };
+export interface FingerprintMonitorOptions {
+  roundRetries?: number;
+  roundRetryDelayMs?: number;
+}
+const DEFAULT_ROUND_RETRIES = 1;
+const DEFAULT_ROUND_RETRY_DELAY_MS = 2_000;
 const freshEntry = (): StoredEntry => ({ samples: [], history: [] });
+
+function waitDelay(ms: number, signal: AbortSignal): Promise<void> {
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) {
+      reject(signal.reason);
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal.reason);
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
 
 export class FingerprintMonitor {
   private settings = DEFAULT_FINGERPRINT_SETTINGS;
   private readonly entries = new Map<string, StoredEntry>();
   private readonly jobs = new Map<string, Job>();
+  private readonly backendQueues = new Map<string, Promise<void>>();
   private readonly due = new Map<string, number>();
   private readonly failures = new Map<string, number>();
   private timer?: ReturnType<typeof setTimeout>;
@@ -50,17 +89,22 @@ export class FingerprintMonitor {
   private readonly probe: Probe;
   private readonly publish: (overview: FingerprintOverview) => void;
   private readonly now: () => number;
+  private readonly roundRetries: number;
+  private readonly roundRetryDelayMs: number;
 
   constructor(
     file: string,
     probe: Probe,
     publish: (overview: FingerprintOverview) => void,
     now = Date.now,
+    options: FingerprintMonitorOptions = {},
   ) {
     this.file = file;
     this.probe = probe;
     this.publish = publish;
     this.now = now;
+    this.roundRetries = options.roundRetries ?? DEFAULT_ROUND_RETRIES;
+    this.roundRetryDelayMs = options.roundRetryDelayMs ?? DEFAULT_ROUND_RETRY_DELAY_MS;
     this.ready = readFile(file, "utf8").then((text) => {
       const parsed = storedSchema.safeParse(JSON.parse(text));
       if (!parsed.success) throw new Error("Invalid probe data");
@@ -74,12 +118,26 @@ export class FingerprintMonitor {
     return this.settings.intervalMinutes * 60_000;
   }
 
+  private buildScaler(): FeatureScaler | null {
+    const allSamples: number[][] = [];
+    let calibratedTargets = 0;
+    for (const target of this.settings.targets) {
+      const samples = this.entries.get(targetKey(target))?.samples;
+      if (samples?.length) {
+        calibratedTargets++;
+        allSamples.push(...samples);
+      }
+    }
+    return buildFeatureScaler(allSamples, calibratedTargets);
+  }
+
   snapshot(): FingerprintOverview {
+    const scaler = this.buildScaler();
     return {
       items: this.settings.targets.map((target) => {
         const key = targetKey(target);
         const { history, samples } = this.entries.get(key) ?? freshEntry();
-        const threshold = samples.length ? buildBaseline(samples).threshold : null;
+        const threshold = samples.length ? buildBaseline(samples, scaler).threshold : null;
         return {
           target, history, threshold, baselineCount: samples.length,
           status: this.jobs.has(key) ? "running" : history[0]?.status ?? "uncalibrated",
@@ -140,25 +198,56 @@ export class FingerprintMonitor {
     const entry = this.entries.get(key) ?? freshEntry();
     if (this.closed || !target?.enabled || this.jobs.has(key) || (!record && !entry.samples.length)) return false;
     const controller = new AbortController();
-    const done = Promise.resolve().then(() => this.run(target, entry, record, controller.signal)).finally(() => {
-      this.jobs.delete(key);
-      if (!this.closed) {
-        this.publish(this.snapshot());
-        this.schedule();
-      }
-    });
+    const done = Promise.resolve()
+      .then(() => this.enqueueBackend(target.backend, controller.signal, () => this.run(target, record, controller.signal)))
+      .catch(() => {})
+      .finally(() => {
+        this.jobs.delete(key);
+        if (!this.closed) {
+          this.publish(this.snapshot());
+          this.schedule();
+        }
+      });
     this.jobs.set(key, { controller, done });
     this.publish(this.snapshot());
     this.schedule();
     return true;
   }
 
-  private async run(target: FingerprintTarget, entry: StoredEntry, record: boolean, signal: AbortSignal) {
+  private async enqueueBackend<T>(backend: string, signal: AbortSignal, task: () => Promise<T>): Promise<T> {
+    signal.throwIfAborted();
+    const previous = this.backendQueues.get(backend) ?? Promise.resolve();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const next = previous.then(() => gate);
+    this.backendQueues.set(backend, next);
+    try {
+      await withAbort(previous, signal);
+      signal.throwIfAborted();
+      return await task();
+    } finally {
+      release();
+      if (this.backendQueues.get(backend) === next) this.backendQueues.delete(backend);
+    }
+  }
+
+  private async run(target: FingerprintTarget, record: boolean, signal: AbortSignal) {
     const key = targetKey(target);
+    const entry = this.entries.get(key) ?? freshEntry();
+    if (!record && !entry.samples.length) return;
     const { baselineRounds, confirmRounds } = this.settings;
     const sample = async () => {
-      signal.throwIfAborted();
-      return extractProbeFeatures(await this.probe(target, signal));
+      for (let attempt = 0; ; attempt++) {
+        signal.throwIfAborted();
+        try {
+          return extractProbeFeatures(await this.probe(target, signal));
+        } catch (error) {
+          if (signal.aborted || this.closed || error instanceof InsufficientProbeSample || attempt >= this.roundRetries) {
+            throw error;
+          }
+          await waitDelay(this.roundRetryDelayMs, signal);
+        }
+      }
     };
     let samples = entry.samples;
     let result: Omit<ProbeResult, "at">;
@@ -168,24 +257,47 @@ export class FingerprintMonitor {
         for (let index = 0; index < baselineRounds; index++) samples.push(await sample());
         result = { status: "normal", distance: null, closestTarget: null, error: null };
       } else {
-        const baseline = buildBaseline(samples);
-        const initial = await sample();
-        const distance = jsDivergence(initial, baseline.centroid);
-        let outliers = Number(distance > baseline.threshold);
-        if (outliers) {
-          for (let round = 0; round < confirmRounds; round++) {
-            outliers += Number(jsDivergence(await sample(), baseline.centroid) > baseline.threshold);
-          }
-        }
-        const closestTarget = this.settings.targets.flatMap((candidate) => {
-          const reference = this.entries.get(targetKey(candidate))?.samples;
+        const scaler = this.buildScaler();
+        const baseline = buildBaseline(samples, scaler);
+        const references = this.settings.targets.flatMap((candidate) => {
+          const candidateKey = targetKey(candidate);
+          const reference = this.entries.get(candidateKey)?.samples;
           if (!reference?.length) return [];
           const { backend, model, effort } = candidate;
-          return [{ target: { backend, model, effort }, distance: jsDivergence(initial, buildBaseline(reference).centroid) }];
-        }).sort((a, b) => a.distance - b.distance)[0] ?? null;
+          return [{
+            key: candidateKey,
+            target: { backend, model, effort },
+            centroid: candidateKey === key ? baseline.centroid : buildBaseline(reference, scaler).centroid,
+          }];
+        });
+        const rank = (vector: readonly number[]) => references
+          .map((ref) => ({ key: ref.key, target: ref.target, distance: cosineDistance(vector, ref.centroid) }))
+          .sort((a, b) => a.distance - b.distance);
+
+        const initial = projectFeatures(await sample(), scaler);
+        const initialDistance = cosineDistance(initial, baseline.centroid);
+        let outliers = Number(initialDistance > baseline.threshold);
+        const initialOther = rank(initial).find((item) => item.key !== key) ?? null;
+        const needsConfirm = outliers > 0 || (initialOther !== null && initialDistance - initialOther.distance > CONFIRM_MARGIN);
+        const projected = [initial];
+        if (needsConfirm) {
+          for (let round = 0; round < confirmRounds; round++) {
+            const next = projectFeatures(await sample(), scaler);
+            projected.push(next);
+            outliers += Number(cosineDistance(next, baseline.centroid) > baseline.threshold);
+          }
+        }
+        const combined = projected.length === 1 ? initial : averageVectors(projected);
+        const distance = cosineDistance(combined, baseline.centroid);
+        const ranked = rank(combined);
+        const best = ranked[0] ?? null;
+        const bestOther = ranked.find((item) => item.key !== key) ?? null;
+        const driftByMargin = bestOther !== null && distance - bestOther.distance > DRIFT_MARGIN;
         result = {
-          status: outliers >= 2 ? "drift" : outliers === 1 ? "warn" : "normal",
-          distance, closestTarget, error: null,
+          status: outliers >= 2 || driftByMargin ? "drift" : needsConfirm ? "warn" : "normal",
+          distance,
+          closestTarget: best ? { target: best.target, distance: best.distance } : null,
+          error: null,
         };
       }
     } catch (error) {
@@ -213,7 +325,7 @@ export class FingerprintMonitor {
   private flush() {
     if (!this.dirty) return this.saving;
     this.dirty = false;
-    const payload = { version: 1, entries: Object.fromEntries(this.entries) };
+    const payload = { entries: Object.fromEntries(this.entries) };
     this.saving = this.saving.then(() => writeJsonAtomic(this.file, payload)).catch(() => {
       this.dirty = true;
       console.warn("[fingerprint] Could not save probe history");
