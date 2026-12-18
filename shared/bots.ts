@@ -1,5 +1,6 @@
 import { defineRpc, defineSettings, defineSubscription } from "@getpaseo/plugin";
 import { z } from "zod";
+import { nextBotCron } from "./bot-cron";
 import { FACTORY_RUN_LABEL, FACTORY_SLOT_LABEL } from "./factory";
 
 export const botsSettings = defineSettings({
@@ -55,9 +56,53 @@ export const botAutonomySchema = z.object({
   autoHandoffOnContextRatio: z.number().min(0).max(1).default(0.85),
   autoHandoffMode: z.enum(["prompt", "auto_when_idle", "off"]).default("prompt"),
 });
-export const botScheduleSchema = z.object({
-  id: entityId,
-}).passthrough();
+export const botMemorySettingsSchema = z.object({
+  enabled: z.boolean().default(true),
+  maxInjectedChars: z.number().int().nonnegative().default(4000),
+  agentMemorySpace: z.string().nullable().optional(),
+});
+export const BOT_MEMORY_LIMIT = 200;
+export const botMemoryEditSchema = z.strictObject({
+  id: entityId.max(80).optional(),
+  content: z.string().trim().min(1).max(2000),
+  category: z.string().trim().min(1).max(80),
+  pinned: z.boolean().default(false),
+});
+export const botMemoryItemSchema = botMemoryEditSchema.extend({
+  id: entityId.max(80),
+  source: z.enum(["user", "bot"]),
+  createdAt: timestamp,
+  updatedAt: timestamp,
+});
+export type BotMemoryItem = z.infer<typeof botMemoryItemSchema>;
+export const botMemoryListSchema = z.object({ items: z.array(botMemoryItemSchema).max(BOT_MEMORY_LIMIT) });
+
+const clockTime = z.string().regex(/^(?:[01]\d|2[0-3]):[0-5]\d$/, "请输入 HH:mm 格式的时间");
+export const botScheduleEditSchema = z.strictObject({
+  id: entityId.max(80).optional(),
+  name: z.string().trim().min(1).max(80),
+  enabled: z.boolean().default(true),
+  kind: z.enum(["interval", "cron"]),
+  intervalMs: z.number().int().min(60_000).max(365 * 86_400_000).optional(),
+  cron: z.string().trim().max(120).optional(),
+  prompt: z.string().trim().min(1).max(8000),
+  quietHours: z.object({ start: clockTime, end: clockTime }).nullable().optional(),
+  skipIfBusy: z.boolean().default(true),
+  missedPolicy: z.enum(["skip", "run_once"]).default("skip"),
+  notifyOnResult: z.boolean().default(false),
+}).refine((rule) => rule.kind === "interval"
+  ? rule.intervalMs !== undefined
+  : Boolean(rule.cron && nextBotCron(rule.cron, Date.UTC(2000, 0, 1))),
+"请输入有效的五字段 cron 或至少 60 秒的间隔");
+export const botScheduleSchema = botScheduleEditSchema.safeExtend({
+  id: entityId.max(80),
+  lastRunAt: timestamp.nullable().default(null),
+  nextRunAt: timestamp.nullable().default(null),
+  lastStatus: z.enum(["queued", "completed", "failed", "skipped_busy", "skipped_quiet", "skipped_missed", "skipped_unavailable"]).nullable().default(null),
+  lastError: z.string().nullable().default(null),
+  pendingRun: z.object({ agentId: entityId, messageId: entityId }).optional(),
+  updatedAt: timestamp,
+});
 export type BotSchedule = z.infer<typeof botScheduleSchema>;
 export const botThreadRefSchema = z.object({
   agentId: entityId,
@@ -83,15 +128,12 @@ export const botDraftSchema = z.object({
   scope: botScopeSchema,
   autonomy: botAutonomySchema.prefault({}),
   pinned: z.boolean().default(false),
+  memory: botMemorySettingsSchema.optional(),
 });
 export type BotDraft = z.input<typeof botDraftSchema>;
 export const botRecordSchema = botDraftSchema.extend({
   id: botIdSchema,
-  memory: z.object({
-    enabled: z.boolean().default(true),
-    maxInjectedChars: z.number().int().nonnegative().default(4000),
-    agentMemorySpace: z.string().nullable().optional(),
-  }).prefault({}),
+  memory: botMemorySettingsSchema.prefault({}),
   schedules: z.array(botScheduleSchema).default([]),
   activeAgentId: entityId.nullable().default(null),
   activeWorkspaceId: entityId.nullable().default(null),
@@ -144,6 +186,29 @@ export const readBotHandoffRpc = defineRpc({
   name: "bots.read-handoff",
   input: byId.extend({ file: entityId }),
   output: z.object({ content: z.string() }),
+});
+
+const botItemId = byId.extend({ itemId: entityId.max(80) });
+const botScheduleId = byId.extend({ scheduleId: entityId.max(80) });
+export const listBotMemoryRpc = defineRpc({ name: "bots.memory.list", input: byId, output: botMemoryListSchema });
+export const watchBotMemorySubscription = defineSubscription({ name: "bots.memory.watch", input: byId, event: botMemoryListSchema });
+export const upsertBotMemoryRpc = defineRpc({
+  name: "bots.memory.upsert", input: byId.extend({ item: botMemoryEditSchema }), output: botMemoryItemSchema,
+});
+export const deleteBotMemoryRpc = defineRpc({
+  name: "bots.memory.delete", input: botItemId, output: z.object({ deleted: z.boolean() }),
+});
+export const upsertBotScheduleRpc = defineRpc({
+  name: "bots.schedule.upsert", input: byId.extend({ schedule: botScheduleEditSchema }), output: botScheduleSchema,
+});
+export const deleteBotScheduleRpc = defineRpc({
+  name: "bots.schedule.delete", input: botScheduleId, output: z.object({ deleted: z.boolean() }),
+});
+export const toggleBotScheduleRpc = defineRpc({
+  name: "bots.schedule.toggle", input: botScheduleId.extend({ enabled: z.boolean() }), output: botScheduleSchema,
+});
+export const runBotScheduleRpc = defineRpc({
+  name: "bots.schedule.run-now", input: botScheduleId, output: botScheduleSchema,
 });
 
 const excludedKeys = [

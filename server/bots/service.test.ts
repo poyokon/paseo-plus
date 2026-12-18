@@ -372,3 +372,87 @@ test("markRead persists monotonically through concurrent updates", async (t) => 
   assert.ok(Date.parse(result.lastReadAt) >= Date.parse(later));
   await assert.rejects(service.markRead({ id: "missing" }), /Bot 已不存在/);
 });
+
+async function turnFixture(t: TestContext) {
+  const { store, service } = await fixture(t);
+  const bot = await service.create(draft);
+  let readTimeline = (): Promise<object> => Promise.resolve({ entries: [] });
+  const paseo = {
+    agents: { ref: () => ({
+      refresh: async () => null,
+      timeline: { refetch: () => readTimeline() },
+    }) },
+  } as unknown as Paseo;
+  type Server = Parameters<typeof registerBots>[0];
+  type TurnHook = (payload: {
+    agent: typeof agent; turnId: string; outcome: { kind: "completed" };
+  }, context: { paseo: Paseo }) => Promise<void>;
+  const hooks = new Map<string, TurnHook>();
+  const server = {
+    addHook: (name: string, hook: TurnHook) => { hooks.set(name, hook); return () => hooks.delete(name); },
+    handle: () => {},
+  } as unknown as Server;
+  const agent = { id: "agent", metadata: { [BOT_ID_METADATA_KEY]: bot.id } };
+  const start = () => {
+    const registration = registerBots(server, store);
+    t.after(registration);
+    return registration;
+  };
+  return { bot, store, start, setTimeline: (read: () => Promise<object>) => { readTimeline = read; }, fire: (name: "before" | "after", turnId: string) => {
+    const hook = hooks.get(`agent.turn.${name}`);
+    assert.ok(hook);
+    return hook({ agent, turnId, outcome: { kind: "completed" } }, { paseo });
+  } };
+}
+
+function turnPage(turnId: string, messageId: string, text = "[paseo-plus:bot-schedule]\nInspect") {
+  return { entries: [{ turnId, item: { type: "user_message", messageId, text } }] };
+}
+
+test("a delayed turn-before lookup cannot restore a completed inspection or replace a newer turn", async (t) => {
+  const { setTimeline, start, fire } = await turnFixture(t);
+  const registration = start();
+  let release!: (page: object) => void;
+  let lookupStarted!: () => void;
+  const delayed = new Promise<object>((resolve) => { release = resolve; });
+  const lookup = new Promise<void>((resolve) => { lookupStarted = resolve; });
+  setTimeline(() => {
+    lookupStarted();
+    return delayed;
+  });
+  const before = fire("before", "old");
+  await lookup;
+  await fire("after", "old");
+  setTimeline(async () => turnPage("new", "manual", "user input"));
+  await fire("before", "new");
+  release(turnPage("old", "completed"));
+  await before;
+  assert.equal(registration.isInspection("agent"), false);
+  registration.bridge.autonomy.markAutomatedTurn("agent", { botId: "bot", messageId: "queued", kind: "schedule" });
+  assert.equal(registration.isInspection("agent"), false);
+  await fire("after", "new");
+});
+
+test("a first turn-after event after reload completes a persisted inspection", async (t) => {
+  const { bot, store, setTimeline, start, fire } = await turnFixture(t);
+  const date = new Date().toISOString();
+  await store.transaction((bots) => {
+    bots[0].activeAgentId = "agent";
+    bots[0].schedules.push({
+      id: "schedule", name: "Check", enabled: true, kind: "interval", intervalMs: 60_000,
+      prompt: "Inspect", skipIfBusy: true, missedPolicy: "skip", notifyOnResult: false,
+      lastRunAt: date, nextRunAt: new Date(Date.now() + 60_000).toISOString(), lastStatus: "queued",
+      lastError: null, updatedAt: date, pendingRun: { agentId: "agent", messageId: "inspection" },
+    });
+  });
+  const registration = start();
+  setTimeline(async () => ({ entries: [
+    ...turnPage("turn", "inspection").entries,
+    ...turnPage("newer", "manual", "user input").entries,
+  ] }));
+  await fire("after", "turn");
+  const schedule = (await store.read()).find(({ id }) => id === bot.id)?.schedules[0];
+  assert.equal(schedule?.lastStatus, "completed");
+  assert.equal(schedule?.pendingRun, undefined);
+  assert.equal(registration.isInspection("agent"), false);
+});

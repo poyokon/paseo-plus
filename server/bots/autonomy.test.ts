@@ -40,3 +40,20 @@ test("manual turns bypass the guard without consuming queued notifications, and 
   now = 100;
   assert.equal(turns.getAutomatedTurn("agent"), undefined);
 });
+
+test("automation queued after a manual turn starts cannot claim that turn", () => {
+  const turns = createBotAutonomy();
+  turns.beginTurn("agent", "manual");
+  const schedule = { botId: "bot", messageId: "schedule", kind: "schedule" } as const;
+  turns.markAutomatedTurn("agent", schedule);
+  assert.equal(turns.getAutomatedTurn("agent"), undefined);
+  turns.identifyTurn("agent", "manual", "user-input");
+  assert.equal(turns.getAutomatedTurn("agent"), undefined);
+
+  turns.finishTurn("agent", "manual");
+  turns.beginTurn("agent", "scheduled");
+  turns.identifyTurn("agent", "scheduled", schedule.messageId);
+  assert.equal(turns.getAutomatedTurn("agent")?.turnId, "scheduled");
+  turns.finishTurn("agent", "scheduled");
+  assert.equal(turns.getAutomatedTurn("agent"), undefined);
+});
