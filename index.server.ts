@@ -11,6 +11,7 @@ import { getLocation, setLocation } from "./server/location";
 import { registerNextPrompt } from "./server/next-prompt/feature";
 import { readBookmarks, subscribeBookmarks, writeBookmarks } from "./server/prompt-bookmarks";
 import { registerQuickChoices } from "./server/quick-choices/feature";
+import { registerRichReply } from "./server/rich-reply/feature";
 import { registerQuota } from "./server/quota/service";
 import { registerSecretInput } from "./server/secret-input/service";
 import { childRepository, directoryProjectRoot, listProjectRepositories } from "./server/repositories";
@@ -52,6 +53,7 @@ export default function contribute(server: PluginServerContext) {
   const cleanupBots = registerBots(server);
   const cleanupFactory = registerFactory(server);
   const cleanupQuickChoices = registerQuickChoices(server);
+  const cleanupRichReply = registerRichReply(server);
   const cleanupSecretInput = registerSecretInput(server);
   const cleanupLiveSpeed = registerLiveSpeed(server, {
     onLiveTiming: (entry) => tokenStats.recordLiveTiming(entry),
@@ -112,6 +114,7 @@ export default function contribute(server: PluginServerContext) {
     await cleanupAutoReview();
     await cleanupCodexReadSync();
     await cleanupLiveSpeed();
+    await cleanupRichReply();
     await cleanupQuickChoices();
     await cleanupSecretInput();
     await cleanupQuota();

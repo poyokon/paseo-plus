@@ -10,7 +10,9 @@ import {
   FactoryPreviewSchema,
   FactoryRepoTargetSchema,
   FactoryReviewReportSchema,
+  getRunRepos,
   isFactoryTerminalPhase,
+  isMultiRepoRun,
   type FactoryRun,
   type FactoryBuildReport,
   type FactoryCheckRun,
@@ -20,8 +22,11 @@ import {
   type FactoryExecutionKind,
   type FactoryInvestigationWorkspace,
   type FactoryPlan,
+  type FactoryPrMergedBy,
   type FactoryPrPlatform,
+  type FactoryPrState,
   type FactoryPreview,
+  type FactoryRepoDelivery,
   type FactoryRepoTarget,
   type FactoryReviewReport,
   type FactorySlot,
@@ -82,6 +87,7 @@ export type RecordPlanOptions = {
 
 export type CompleteDeliveryOptions = {
   allowBlockedAccept?: boolean;
+  allowExternalClosure?: boolean;
 };
 
 export type ApprovePlanOptions = {
@@ -145,7 +151,7 @@ function assertNotMerged(run: FactoryRun): void {
   }
 }
 
-function invalidateStaleEvidence(run: FactoryRun): void {
+export function invalidateStaleEvidence(run: FactoryRun): void {
   delete run.remoteActivity;
   run.build = null;
   run.diffStats = null;
@@ -912,7 +918,12 @@ export function completeDelivery(
 ): FactoryRun {
   assertExpectedRevision(run, expectedRevision);
   assertNotTerminal(run);
-  if (run.phase !== "review" || !["ready", "interrupted", "failed"].includes(run.status)) {
+  if (
+    (!options?.allowExternalClosure && run.phase !== "review") ||
+    (options?.allowExternalClosure
+      ? run.status === "running"
+      : !["ready", "interrupted", "failed"].includes(run.status))
+  ) {
     throw new Error(`当前状态（${run.phase}/${run.status}）无法完成交付`);
   }
   const parsed = FactoryDeliverySchema.parse(delivery);
@@ -1197,6 +1208,213 @@ export function failRun(
   next.activeAgentId = null;
   next.lastError = error.trim() || "执行失败";
   appendEvent(next, "host", "run_failed", next.lastError, nowIso);
+  return next;
+}
+
+export type ExternalPrSyncUpdate = {
+  projectId: string;
+  prUrl: string;
+  prNumber: number;
+  platform: FactoryPrPlatform;
+  branch?: string | null;
+  targetBranch?: string | null;
+  state: Exclude<FactoryPrState, "unknown">;
+  merged: boolean;
+  headSha?: string | null;
+  mergeCommitSha?: string | null;
+  headShaMismatch?: boolean;
+};
+
+export function applyExternalPrSync(
+  run: FactoryRun,
+  updates: readonly ExternalPrSyncUpdate[],
+  nowIso: string,
+): FactoryRun {
+  if (isFactoryTerminalPhase(run.phase) || updates.length === 0) return run;
+  const multiRepo = isMultiRepoRun(run);
+  const repoTargets = getRunRepos(run);
+  const byProject = new Map(updates.map((item) => [item.projectId, item]));
+  const events: Array<{ kind: string; detail: string }> = [];
+  let changed = false;
+
+  const resolveMergedBy = (prev: { merged?: boolean; prMergedBy?: FactoryPrMergedBy } | null | undefined, merged: boolean): FactoryPrMergedBy | undefined => {
+    if (!merged) return undefined;
+    return prev?.prMergedBy ?? (prev?.merged ? "auto" : "external");
+  };
+
+  if (multiRepo) {
+    const existingRepos = new Map((run.delivery?.repos ?? []).map((item) => [item.projectId, item]));
+    const nextRepos: FactoryRepoDelivery[] = repoTargets.map((target) => {
+      const prev = existingRepos.get(target.projectId);
+      const upd = byProject.get(target.projectId);
+      if (!upd) {
+        return prev ?? {
+          projectId: target.projectId,
+          projectName: target.projectName,
+          alias: target.alias,
+          branch: target.branch,
+          targetBranch: target.baseBranch ?? null,
+          prUrl: target.prUrl,
+          prPlatform: target.prPlatform ?? null,
+          prNumber: target.prNumber ?? null,
+          commitSha: null,
+          merged: target.merged ?? false,
+          worktreeCleaned: target.worktreeCleaned ?? false,
+          summary: target.prNumber ? `PR #${target.prNumber}` : "待交付",
+        };
+      }
+      const prevMerged = Boolean(prev?.merged ?? target.merged);
+      const prevState: FactoryPrState | undefined = prev?.prState ?? (prevMerged ? "merged" : undefined);
+      const nextMerged = prevMerged || upd.merged;
+      const nextState: FactoryPrState = nextMerged ? "merged" : upd.state;
+      const nextMergeSha = upd.mergeCommitSha ?? prev?.mergeCommitSha;
+      const nextMergedBy = resolveMergedBy(prev ?? { merged: prevMerged }, nextMerged);
+      const itemChanged =
+        prevState !== nextState ||
+        prevMerged !== nextMerged ||
+        (prev?.prUrl ?? target.prUrl) !== upd.prUrl ||
+        (prev?.prNumber ?? target.prNumber) !== upd.prNumber ||
+        prev?.mergeCommitSha !== nextMergeSha ||
+        prev?.prMergedBy !== nextMergedBy;
+      if (itemChanged) {
+        changed = true;
+        if (!prevMerged && nextMerged) {
+          events.push({
+            kind: "pr_merged_externally",
+            detail: `${target.alias}：检测到 PR #${upd.prNumber} 已在外部合并${upd.headShaMismatch ? "（远端 HEAD 与本地记录不一致，请核对后确认）" : ""}`,
+          });
+        } else if (prevState !== "closed" && nextState === "closed") {
+          events.push({ kind: "pr_closed_externally", detail: `${target.alias}：检测到 PR #${upd.prNumber} 已在外部关闭（未合并）` });
+        } else if (prevState === "closed" && (nextState === "open" || nextState === "draft")) {
+          events.push({ kind: "pr_reopened", detail: `${target.alias}：检测到 PR #${upd.prNumber} 已重新打开` });
+        }
+      }
+      return {
+        projectId: target.projectId,
+        projectName: prev?.projectName ?? target.projectName,
+        alias: prev?.alias ?? target.alias,
+        branch: prev?.branch ?? upd.branch ?? target.branch,
+        targetBranch: prev?.targetBranch ?? upd.targetBranch ?? target.baseBranch ?? null,
+        prUrl: upd.prUrl,
+        prPlatform: upd.platform,
+        prNumber: upd.prNumber,
+        prState: nextState,
+        ...(nextMergedBy ? { prMergedBy: nextMergedBy } : {}),
+        prCheckedAt: nowIso,
+        commitSha: prev?.commitSha ?? upd.headSha ?? null,
+        ...(nextMergeSha ? { mergeCommitSha: nextMergeSha } : {}),
+        skipped: prev?.skipped,
+        merged: nextMerged,
+        remoteBranchDeleted: prev?.remoteBranchDeleted ?? false,
+        cleanup: prev?.cleanup,
+        worktreeCleaned: prev?.worktreeCleaned ?? target.worktreeCleaned ?? false,
+        workspaceArchived: prev?.workspaceArchived ?? target.workspaceArchived,
+        previewReleased: prev?.previewReleased,
+        summary: nextMerged
+          ? `PR #${upd.prNumber} 已在外部合并（待确认收尾）`
+          : nextState === "closed"
+            ? `PR #${upd.prNumber} 已关闭（未合并）`
+            : prev?.summary ?? `PR #${upd.prNumber}`,
+      };
+    });
+    if (!changed) return run;
+    const activeRepos = nextRepos.filter((item) => !item.skipped);
+    const allMerged = activeRepos.length > 0 && activeRepos.every((item) => item.merged === true);
+    const anyClosed = activeRepos.some((item) => item.prState === "closed" && !item.merged);
+    const topState: FactoryPrState = allMerged ? "merged" : anyClosed ? "closed" : activeRepos.some((item) => item.prState === "draft") ? "draft" : "open";
+    const mergedCount = activeRepos.filter((item) => item.merged === true).length;
+    const next = cloneNext(run, nowIso);
+    next.repos = next.repos.map((repo) => {
+      const updated = nextRepos.find((item) => item.projectId === repo.projectId);
+      return updated ? { ...repo, prUrl: updated.prUrl, prNumber: updated.prNumber ?? repo.prNumber, prPlatform: updated.prPlatform ?? repo.prPlatform, merged: updated.merged || repo.merged } : repo;
+    });
+    next.delivery = {
+      mode: run.delivery?.mode ?? "push-pr",
+      targetBranch: run.delivery?.targetBranch ?? null,
+      prUrl: run.delivery?.prUrl ?? null,
+      prPlatform: run.delivery?.prPlatform ?? null,
+      prNumber: run.delivery?.prNumber ?? null,
+      prState: topState,
+      ...(allMerged ? { prMergedBy: resolveMergedBy(run.delivery, true) } : {}),
+      prCheckedAt: nowIso,
+      commitSha: run.delivery?.commitSha ?? null,
+      merged: allMerged,
+      remoteBranchDeleted: run.delivery?.remoteBranchDeleted ?? false,
+      worktreeCleaned: run.delivery?.worktreeCleaned ?? false,
+      repos: nextRepos,
+      summary: allMerged
+        ? `全部 ${mergedCount} 个仓库 PR 已合并（待确认收尾）`
+        : anyClosed
+          ? `存在已关闭未合并的 PR（已合并 ${mergedCount}/${activeRepos.length}）`
+          : `已同步 PR 状态（已合并 ${mergedCount}/${activeRepos.length}）`,
+      at: run.delivery?.at ?? nowIso,
+    };
+    for (const event of events) {
+      appendEvent(next, "host", event.kind, event.detail, nowIso);
+    }
+    return next;
+  }
+
+  const upd = byProject.get(run.projectId) ?? updates[0]!;
+  const prev = run.delivery;
+  const prevMerged = Boolean(prev?.merged);
+  const prevState: FactoryPrState | undefined = prev?.prState ?? (prevMerged ? "merged" : undefined);
+  const nextMerged = prevMerged || upd.merged;
+  const nextState: FactoryPrState = nextMerged ? "merged" : upd.state;
+  const nextMergeSha = upd.mergeCommitSha ?? prev?.mergeCommitSha;
+  const nextMergedBy = resolveMergedBy(prev, nextMerged);
+  if (
+    prevState === nextState &&
+    prevMerged === nextMerged &&
+    (prev?.prUrl ?? run.prUrl) === upd.prUrl &&
+    (prev?.prNumber ?? run.prNumber) === upd.prNumber &&
+    prev?.mergeCommitSha === nextMergeSha &&
+    prev?.prMergedBy === nextMergedBy &&
+    prev !== null
+  ) {
+    return run;
+  }
+  const next = cloneNext(run, nowIso);
+  next.prUrl = upd.prUrl;
+  next.prNumber = upd.prNumber;
+  next.prPlatform = upd.platform;
+  next.delivery = {
+    mode: prev?.mode ?? "push-pr",
+    targetBranch: prev?.targetBranch ?? upd.targetBranch ?? run.baseBranch ?? null,
+    prUrl: upd.prUrl,
+    prPlatform: upd.platform,
+    prNumber: upd.prNumber,
+    prState: nextState,
+    ...(nextMergedBy ? { prMergedBy: nextMergedBy } : {}),
+    prCheckedAt: nowIso,
+    commitSha: prev?.commitSha ?? upd.headSha ?? run.build?.commitSha ?? null,
+    ...(nextMergeSha ? { mergeCommitSha: nextMergeSha } : {}),
+    merged: nextMerged,
+    remoteBranchDeleted: prev?.remoteBranchDeleted ?? false,
+    cleanup: prev?.cleanup,
+    worktreeCleaned: prev?.worktreeCleaned ?? false,
+    workspaceArchived: prev?.workspaceArchived,
+    previewReleased: prev?.previewReleased,
+    summary: nextMerged
+      ? `PR #${upd.prNumber} 已在外部合并（待确认收尾）${upd.headShaMismatch ? "；远端 HEAD 与本地记录不一致" : ""}`
+      : nextState === "closed"
+        ? `PR #${upd.prNumber} 已在外部关闭（未合并）`
+        : prev?.summary ?? `PR #${upd.prNumber}`,
+    at: prev?.at ?? nowIso,
+  };
+  if (!prevMerged && nextMerged) {
+    appendEvent(
+      next,
+      "host",
+      "pr_merged_externally",
+      `检测到 PR #${upd.prNumber} 已在外部合并${upd.headShaMismatch ? "（远端 HEAD 与本地记录不一致，请核对后确认）" : ""}`,
+      nowIso,
+    );
+  } else if (prevState !== "closed" && nextState === "closed") {
+    appendEvent(next, "host", "pr_closed_externally", `检测到 PR #${upd.prNumber} 已在外部关闭（未合并）`, nowIso);
+  } else if (prevState === "closed" && (nextState === "open" || nextState === "draft")) {
+    appendEvent(next, "host", "pr_reopened", `检测到 PR #${upd.prNumber} 已重新打开`, nowIso);
+  }
   return next;
 }
 

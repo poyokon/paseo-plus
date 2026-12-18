@@ -3,6 +3,7 @@ import {
   factoryAcceptRunRpc,
   factoryApprovePlanRpc,
   factoryArchiveRunsRpc,
+  factoryCloseExternalPrRpc,
   factoryControlRunRpc,
   factoryDeleteRunsRpc,
   factoryDeployStagingRpc,
@@ -16,6 +17,8 @@ import {
   factorySettings,
   factorySnapshotRpc,
   factoryStartRunRpc,
+  factorySyncPrStatusRpc,
+  factorySyncRemoteHeadRpc,
   factoryWatchSubscription,
 } from "../../shared/factory";
 import { registerWorktrees } from "../worktrees/service";
@@ -80,6 +83,15 @@ export function registerFactory(server: PluginServerContext) {
   }));
   server.handle(factoryControlRunRpc, async (input, { paseo }) => ({
     run: await runner.controlRun(input, paseo),
+  }));
+  server.handle(factorySyncPrStatusRpc, async (input, { paseo }) => (
+    runner.syncPrStatus(input, paseo)
+  ));
+  server.handle(factorySyncRemoteHeadRpc, async (input) => ({
+    run: await runner.syncRemoteHead(input),
+  }));
+  server.handle(factoryCloseExternalPrRpc, async (input, { paseo }) => ({
+    run: await runner.closeExternalPr(input, paseo),
   }));
   server.handle(factoryRunChecksRpc, (input, { paseo }) => runner.runChecks(input, paseo));
   server.handle(factoryDeleteRunsRpc, (input) => runner.deleteRuns(input));

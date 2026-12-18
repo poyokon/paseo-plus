@@ -15,10 +15,15 @@ const {
   checkPrCiStatus,
   deliverRun,
   discardDelivery,
+  inspectRemotePr,
+  inspectRemotePrStatus,
+  isCommitAncestor,
   mergePrAndCleanup,
   openOrUpdatePr,
   preflightPrMerge,
   reconcileInterruptedGitRun,
+  reconcileRemoteDelivery,
+  RemoteDeliveryDriftError,
   resolveProjectRepoRoot,
 } = await import("./delivery");
 const { FACTORY_WORKSPACE_OWNER_KEY, WorkspacePrepError } = await import("./workspace-prep");
@@ -146,8 +151,9 @@ test("keep-branch commits pending worktree changes and preserves branch without 
     now: () => NOW,
   });
   assert.equal(second.commitSha, branchHead, "clean worktree must not create redundant commits");
-  assert.equal(second.worktreeCleaned, true);
-  assert.equal(await pathExists(worktreeDir), false, "worktree directory removed after cleanup");
+  assert.equal(second.worktreeCleaned, false);
+  assert.equal(second.cleanup?.status, "skipped");
+  assert.equal(await pathExists(worktreeDir), true);
   assert.equal(await runGit(mainDir, ["rev-parse", branch]), branchHead, "branch ref must survive cleanup");
 });
 
@@ -167,14 +173,14 @@ test("merge-local succeeds when target main repo is clean and optionally cleans 
   assert.equal(delivery.targetBranch, "main");
   assert.equal(delivery.prUrl, null);
   assert.equal(delivery.merged, true);
-  assert.equal(delivery.worktreeCleaned, true);
+  assert.equal(delivery.worktreeCleaned, false);
   assert.match(delivery.summary, /合并到本地 main/);
 
   const mainHead = await runGit(mainDir, ["rev-parse", "HEAD"]);
   assert.equal(mainHead, delivery.commitSha);
   assert.notEqual(mainHead, baseSha);
   assert.equal(await readFile(join(mainDir, "added.ts"), "utf8"), "export const answer = 42;\n");
-  assert.equal(await pathExists(worktreeDir), false, "isolated worktree should be removed");
+  assert.equal(await pathExists(worktreeDir), true);
   assert.equal(await pathExists(mainDir), true, "main repo must remain intact");
 });
 
@@ -263,7 +269,7 @@ test("merge-local aborts cleanly on merge conflict and refuses merging main repo
   assert.match(await runGit(mainDir, ["status", "--porcelain"]), /dirty-main\.txt/);
 });
 
-test("discardDelivery removes isolated worktree safely and refuses to delete main repo or symlinks to it", async (t) => {
+test("discardDelivery requires host ownership and preserves main and isolated directories without it", async (t) => {
   const { rootDir, mainDir, worktreeDir, branch } = await createRepoWithWorktree(t, "factory/discard-1");
   assert.equal(await resolveProjectRepoRoot(worktreeDir), mainDir);
 
@@ -314,14 +320,10 @@ test("discardDelivery removes isolated worktree safely and refuses to delete mai
   );
   assert.equal(await pathExists(subDir), true);
 
-  const removed = await discardDelivery({
-    workspaceId: "ws-wt-1",
-    cwd: worktreeDir,
-    projectCwd: mainDir,
-    branch,
-  });
-  assert.equal(removed.cleaned, true);
-  assert.equal(await pathExists(worktreeDir), false, "isolated worktree must be removed");
+  await assert.rejects(discardDelivery({
+    workspaceId: "ws-wt-1", cwd: worktreeDir, projectCwd: mainDir, branch,
+  }), /无法核实 Paseo/);
+  assert.equal(await pathExists(worktreeDir), true);
   assert.equal(await pathExists(mainDir), true, "main repo must remain intact");
 });
 
@@ -354,14 +356,17 @@ test("discardDelivery delegates to cleanupPreparedWorktree with ownership verifi
   } as unknown as WorkspacePrepPaseoApi;
 
   const result = await discardDelivery({
-    workspaceId: "ws-owned",
-    cwd: worktreeDir,
-    projectCwd: mainDir,
-    branch,
-    ownershipToken: token,
-    paseo: fakePaseo,
+    workspaceId: "ws-owned", cwd: worktreeDir, projectCwd: mainDir, branch,
+    ownershipToken: token, paseo: fakePaseo,
+    cleanup: async (target) => {
+      assert.equal(target.ownershipToken, token);
+      assert.equal(target.expectedHeadSha, await runGit(worktreeDir, ["rev-parse", "HEAD"]));
+      await fakePaseo.workspaces.archive(target.workspaceId);
+      return { workspaceId: target.workspaceId, status: "pending", reason: "归档结果待核实" };
+    },
   });
-  assert.equal(result.cleaned, true);
+  assert.equal(result.cleaned, false);
+  assert.equal(result.receipt?.status, "pending");
   assert.deepEqual(archived, ["ws-owned"]);
 });
 
@@ -1935,6 +1940,19 @@ test("mergePrAndCleanup enforces strict pre-merge SHA/branch/target/CI gate and 
     assert.equal(await pathExists(worktreeDir), true);
   });
 
+  await t.test("preserves merge evidence when the local branch cannot be verified", async () => {
+    const { exec } = makeGateExec(validSnapshot);
+    const result = await mergePrAndCleanup({
+      ...mergeInput, deleteRemoteBranch: false, cleanupWorktree: false,
+      exec: (command, args, cwd) => args.includes("show-ref")
+        ? Promise.reject(new Error("local Git query unavailable"))
+        : exec(command, args, cwd),
+    });
+    assert.equal(result.mergeCommitSha, headSha);
+    assert.equal(result.cleanup?.localBranchRetained, undefined);
+    assert.match(result.summary, /本地分支状态待核实/);
+  });
+
   for (const drift of ["remote", "local", "none"] as const) {
     await t.test(`lease-protected cleanup with ${drift} drift`, async () => {
       const remoteDir = join(mainDir, `../remote-${drift}.git`);
@@ -1967,15 +1985,14 @@ test("mergePrAndCleanup enforces strict pre-merge SHA/branch/target/CI gate and 
         },
       });
       assert.equal(delivery.remoteBranchDeleted, drift !== "remote");
-      assert.equal(delivery.worktreeCleaned, drift !== "local");
+      assert.equal(delivery.worktreeCleaned, false);
+      assert.equal(await pathExists(worktreeDir), true);
       assert.equal(delivery.previewReleased, true);
       assert.equal(await runGit(mainDir, ["rev-parse", ref]), drift === "local" ? next : headSha);
       assert.match(delivery.summary, /已保留本地分支/);
       if (drift === "local") {
-        assert.match(delivery.summary, /Worktree 未清理.*已变化/);
+        assert.match(delivery.summary, /Worktree 未清理/);
         await runGit(worktreeDir, ["update-ref", ref, headSha, next]);
-      } else {
-        await runGit(mainDir, ["worktree", "add", worktreeDir, branch]);
       }
       if (drift === "remote") {
         assert.match(delivery.summary, /远程分支删除未完成/);
@@ -2630,4 +2647,331 @@ test("reviewed PR updates use each repository's evidence and leave an unchanged 
   await assert.rejects(api.deliver(5, { api: { ...latest, requirementRevision: 4 } }), /精确构建与复核证据/);
   assert.equal((await api.deliver(5, { api: latest })).commitSha, latest.headSha);
   assert.deepEqual(repos.map((repo) => repo.readPushes()), [3, 1]);
+});
+
+test("reconcileRemoteDelivery classifies head SHA drift as RemoteDeliveryDriftError without relaxing other checks", async () => {
+  const expectedSha = "49376d0a" + "1".repeat(32);
+  const actualSha = "7e611764" + "2".repeat(32);
+  const priorSha = "12345678" + "3".repeat(32);
+  const mergeSha = "9abcdef0" + "4".repeat(32);
+  const intent: import("../../shared/factory").FactoryRemoteDeliveryIntent = {
+    projectId: "api",
+    workspaceId: "ws-api",
+    cwd: "/tmp/ws-api",
+    projectCwd: "/tmp/repo-api",
+    branch: "factory/api",
+    baseSha: "a".repeat(40),
+    targetBranch: "main",
+    headSha: expectedSha,
+    step: "create",
+    requirementRevision: 1,
+    platform: "github",
+    host: "github.com",
+    slug: "org/api",
+    prNumber: 99,
+  };
+  const validPr = () => ({
+    number: 99,
+    html_url: "https://github.com/org/api/pull/99",
+    state: "open",
+    merged: false,
+    merged_at: null,
+    merge_commit_sha: null,
+    head: { ref: "factory/api", sha: expectedSha, repo: { full_name: "org/api" } },
+    base: { ref: "main", sha: "a".repeat(40), repo: { full_name: "org/api" } },
+  });
+  const makeExec = (pr: unknown, tip = `${expectedSha}\trefs/heads/factory/api`): DeliveryCommandRunner =>
+    async (command, args) => {
+      if (command === "git" && args.includes("get-url")) {
+        return { stdout: "https://github.com/org/api.git", stderr: "" };
+      }
+      if (command === "git" && args.includes("ls-remote")) {
+        return { stdout: tip, stderr: "" };
+      }
+      assert.equal(command, "gh");
+      return { stdout: JSON.stringify(pr), stderr: "" };
+    };
+
+  await assert.rejects(
+    reconcileRemoteDelivery(intent, makeExec({ ...validPr(), head: { ...validPr().head, sha: actualSha } })),
+    (error: unknown) => {
+      assert.ok(error instanceof RemoteDeliveryDriftError);
+      assert.equal(error.code, "REMOTE_HEAD_DRIFT");
+      assert.equal(error.prNumber, 99);
+      assert.equal(error.expectedHeadSha, expectedSha);
+      assert.equal(error.actualHeadSha, actualSha);
+      assert.match(error.message, /提交无法核实/);
+      assert.match(error.message, /#99/);
+      assert.match(error.message, /49376d0a/);
+      assert.match(error.message, /7e611764/);
+      return true;
+    },
+  );
+
+  await assert.rejects(
+    reconcileRemoteDelivery(intent, makeExec({ ...validPr(), head: { ...validPr().head, sha: undefined } })),
+    (error: unknown) => {
+      assert.ok(error instanceof RemoteDeliveryDriftError);
+      assert.equal(error.actualHeadSha, undefined);
+      assert.match(error.message, /提交无法核实/);
+      assert.match(error.message, /未知/);
+      return true;
+    },
+  );
+
+  await assert.rejects(
+    reconcileRemoteDelivery(
+      intent,
+      makeExec({
+        ...validPr(),
+        state: "closed",
+        merged: true,
+        merged_at: NOW,
+        merge_commit_sha: mergeSha,
+        head: { ...validPr().head, sha: actualSha },
+      }),
+    ),
+    (error: unknown) => {
+      assert.ok(error instanceof RemoteDeliveryDriftError);
+      assert.equal(error.code, "REMOTE_HEAD_DRIFT");
+      return true;
+    },
+  );
+
+  const prevResult = await reconcileRemoteDelivery(
+    { ...intent, step: "update", previousHeadSha: priorSha },
+    makeExec({ ...validPr(), head: { ...validPr().head, sha: priorSha } }, `${priorSha}\trefs/heads/factory/api`),
+  );
+  assert.equal(prevResult?.previousHead, true);
+
+  const nonDriftPrChecks: Array<[string, unknown]> = [
+    ["null PR", null],
+    ["number mismatch", { ...validPr(), number: 100 }],
+    ["url mismatch", { ...validPr(), html_url: "https://github.com/org/other/pull/99" }],
+    ["head repo mismatch", { ...validPr(), head: { ...validPr().head, repo: { full_name: "fork/api" } } }],
+    ["base repo mismatch", { ...validPr(), base: { ...validPr().base, repo: { full_name: "fork/api" } } }],
+    ["head ref mismatch", { ...validPr(), head: { ...validPr().head, ref: "factory/other" } }],
+    ["base ref mismatch", { ...validPr(), base: { ...validPr().base, ref: "develop" } }],
+  ];
+  for (const [label, badPr] of nonDriftPrChecks) {
+    await assert.rejects(
+      reconcileRemoteDelivery(intent, makeExec(badPr)),
+      (error: unknown) => {
+        assert.equal(error instanceof RemoteDeliveryDriftError, false, label);
+        assert.match((error as Error).message, /^已有 PR 的仓库、源分支、目标或提交无法核实，请人工核对$/, label);
+        return true;
+      },
+    );
+  }
+
+  await assert.rejects(
+    reconcileRemoteDelivery(intent, makeExec({ ...validPr(), state: "closed", merged: false })),
+    (error: unknown) => {
+      assert.equal(error instanceof RemoteDeliveryDriftError, false);
+      assert.match((error as Error).message, /已关闭或合并证据不足/);
+      return true;
+    },
+  );
+
+  await assert.rejects(
+    reconcileRemoteDelivery(intent, makeExec({ ...validPr(), state: "closed", merged: true, merge_commit_sha: null })),
+    (error: unknown) => {
+      assert.equal(error instanceof RemoteDeliveryDriftError, false);
+      assert.match((error as Error).message, /已关闭或合并证据不足/);
+      return true;
+    },
+  );
+
+  await assert.rejects(
+    reconcileRemoteDelivery(intent, makeExec(validPr(), `${actualSha}\trefs/heads/factory/api`)),
+    (error: unknown) => {
+      assert.equal(error instanceof RemoteDeliveryDriftError, false);
+      assert.match((error as Error).message, /远端源分支 HEAD 已变化/);
+      return true;
+    },
+  );
+});
+
+test("inspectRemotePr verifies identity and ls-remote while allowing head SHA drift and reading merged/closed states", async () => {
+  const expectedSha = "49376d0a" + "1".repeat(32);
+  const driftedSha = "7e611764" + "2".repeat(32);
+  const mergeSha = "9abcdef0" + "4".repeat(32);
+  const intent: import("../../shared/factory").FactoryRemoteDeliveryIntent = {
+    projectId: "api",
+    workspaceId: "ws-api",
+    cwd: "/tmp/ws-api",
+    projectCwd: "/tmp/repo-api",
+    branch: "factory/api",
+    baseSha: "a".repeat(40),
+    targetBranch: "main",
+    headSha: expectedSha,
+    step: "create",
+    requirementRevision: 1,
+    platform: "github",
+    host: "github.com",
+    slug: "org/api",
+    prNumber: 99,
+  };
+  const basePr = () => ({
+    number: 99,
+    html_url: "https://github.com/org/api/pull/99",
+    state: "open",
+    merged: false,
+    merged_at: null,
+    merge_commit_sha: null,
+    head: { ref: "factory/api", sha: driftedSha, repo: { full_name: "org/api" } },
+    base: { ref: "main", sha: "a".repeat(40), repo: { full_name: "org/api" } },
+  });
+  const makeExec = (pr: unknown, tip = `${driftedSha}\trefs/heads/factory/api`): DeliveryCommandRunner =>
+    async (command, args) => {
+      if (command === "git" && args.includes("get-url")) {
+        return { stdout: "https://github.com/org/api.git", stderr: "" };
+      }
+      if (command === "git" && args.includes("ls-remote")) {
+        return { stdout: tip, stderr: "" };
+      }
+      return { stdout: JSON.stringify(pr), stderr: "" };
+    };
+
+  const openDrifted = await inspectRemotePr(intent, makeExec(basePr()));
+  assert.deepEqual(openDrifted, {
+    prUrl: "https://github.com/org/api/pull/99",
+    prNumber: 99,
+    state: "open",
+    merged: false,
+    headSha: driftedSha,
+    mergeCommitSha: undefined,
+    tipSha: driftedSha,
+  });
+
+  await assert.rejects(
+    inspectRemotePr(intent, makeExec(basePr(), `${expectedSha}\trefs/heads/factory/api`)),
+    /远端源分支 HEAD 已变化/,
+  );
+
+  await assert.rejects(
+    inspectRemotePr({ ...intent, prNumber: undefined }, makeExec(basePr())),
+    /缺少远端 PR 编号/,
+  );
+
+  await assert.rejects(
+    inspectRemotePr(intent, makeExec({ ...basePr(), head: { ...basePr().head, repo: { full_name: "fork/api" } } })),
+    /无法核实/,
+  );
+  await assert.rejects(
+    inspectRemotePr(intent, makeExec({ ...basePr(), base: { ...basePr().base, ref: "develop" } })),
+    /无法核实/,
+  );
+  await assert.rejects(
+    inspectRemotePr(intent, makeExec({ ...basePr(), html_url: "https://github.com/org/other/pull/99" })),
+    /无法核实/,
+  );
+
+  const mergedPr = await inspectRemotePr(
+    intent,
+    makeExec({ ...basePr(), state: "closed", merged: true, merge_commit_sha: mergeSha }),
+  );
+  assert.equal(mergedPr.state, "closed");
+  assert.equal(mergedPr.merged, true);
+  assert.equal(mergedPr.headSha, driftedSha);
+  assert.equal(mergedPr.mergeCommitSha, mergeSha);
+  assert.equal(mergedPr.tipSha, undefined);
+
+  const closedPr = await inspectRemotePr(
+    intent,
+    makeExec({ ...basePr(), state: "closed", merged: false, merge_commit_sha: null }),
+  );
+  assert.equal(closedPr.state, "closed");
+  assert.equal(closedPr.merged, false);
+  assert.equal(closedPr.mergeCommitSha, undefined);
+
+  const invalidShaClosed = await inspectRemotePr(
+    intent,
+    makeExec({ ...basePr(), state: "closed", merged: false, head: { ...basePr().head, sha: "not-a-sha" } }),
+  );
+  assert.equal(invalidShaClosed.headSha, undefined);
+
+  assert.equal(
+    await isCommitAncestor("/tmp", "--flag", async () => assert.fail("must not exec git for non-SHA input")),
+    false,
+  );
+});
+
+test("inspectRemotePrStatus returns structured states without throwing and skips pagination", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "factory-pr-status-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const headSha = "1".repeat(40);
+  const driftedSha = "2".repeat(40);
+  const mergeSha = "3".repeat(40);
+  const endpoints: string[] = [];
+  const makeExec = (payload: Record<string, unknown> | Error): DeliveryCommandRunner => async (command, args) => {
+    if (command === "git" && args.includes("get-url")) {
+      return { stdout: "https://github.com/org/repo.git", stderr: "" };
+    }
+    if (command === "gh" || command === "gt") {
+      endpoints.push(args[args.length - 1] ?? "");
+      if (payload instanceof Error) throw payload;
+      return { stdout: JSON.stringify(payload), stderr: "" };
+    }
+    throw new Error(`unexpected command: ${command} ${args.join(" ")}`);
+  };
+  const base = () => ({
+    number: 79,
+    html_url: "https://github.com/org/repo/pull/79",
+    state: "open",
+    draft: false,
+    merged: false,
+    merge_commit_sha: null,
+    head: { ref: "factory/1-4", sha: headSha, repo: { full_name: "org/repo" } },
+    base: { ref: "main", repo: { full_name: "org/repo" } },
+  });
+
+  const missingDir = await inspectRemotePrStatus({ projectId: "p1", prNumber: 79, cwd: join(dir, "nope") }, makeExec(base()));
+  assert.equal(missingDir.ok, false);
+  assert.equal(missingDir.status, "unavailable");
+
+  const draft = await inspectRemotePrStatus(
+    { projectId: "p1", prNumber: 79, branch: "factory/1-4", cwd: dir },
+    makeExec({ ...base(), draft: true }),
+  );
+  assert.equal(draft.ok, true);
+  assert.equal(draft.status, "draft");
+  assert.deepEqual(endpoints, ["repos/org/repo/pulls/79"]);
+
+  const mergedNoSha = await inspectRemotePrStatus(
+    { projectId: "p1", prNumber: 79, branch: "factory/1-4", cwd: dir },
+    makeExec({ ...base(), state: "closed", merged: true, merge_commit_sha: null }),
+  );
+  assert.equal(mergedNoSha.ok, false);
+  assert.equal(mergedNoSha.status, "unavailable");
+
+  const mergedDrifted = await inspectRemotePrStatus(
+    { projectId: "p1", prNumber: 79, branch: "factory/1-4", expectedHeadSha: headSha, cwd: dir },
+    makeExec({ ...base(), state: "closed", merged: true, merge_commit_sha: mergeSha, head: { ...base().head, sha: driftedSha } }),
+  );
+  assert.equal(mergedDrifted.ok, true);
+  assert.equal(mergedDrifted.status, "merged");
+  assert.equal(mergedDrifted.headShaMismatch, true);
+  assert.equal(mergedDrifted.mergeCommitSha, mergeSha);
+
+  const closed = await inspectRemotePrStatus(
+    { projectId: "p1", prNumber: 79, branch: "factory/1-4", cwd: dir },
+    makeExec({ ...base(), state: "closed", merged: false }),
+  );
+  assert.equal(closed.ok, true);
+  assert.equal(closed.status, "closed_unmerged");
+
+  const mismatch = await inspectRemotePrStatus(
+    { projectId: "p1", prNumber: 79, branch: "factory/other", cwd: dir },
+    makeExec(base()),
+  );
+  assert.equal(mismatch.ok, false);
+  assert.equal(mismatch.status, "mismatch");
+
+  const offline = await inspectRemotePrStatus(
+    { projectId: "p1", prNumber: 79, cwd: dir },
+    makeExec(new Error("ENOTFOUND")),
+  );
+  assert.equal(offline.ok, false);
+  assert.equal(offline.status, "unavailable");
 });

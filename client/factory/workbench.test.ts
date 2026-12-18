@@ -441,6 +441,9 @@ function createWorkbenchHarness(options: MockEnvOptions = {}) {
     requestChanges: [] as unknown[],
     discardRun: [] as unknown[],
     controlRun: [] as unknown[],
+    syncPrStatus: [] as unknown[],
+    syncRemoteHead: [] as unknown[],
+    closeExternalPr: [] as unknown[],
     runChecks: [] as unknown[],
     deleteRuns: [] as unknown[],
     archiveRuns: [] as unknown[],
@@ -583,6 +586,22 @@ function createWorkbenchHarness(options: MockEnvOptions = {}) {
       calls.controlRun.push(input);
       if (options.controlRun) return options.controlRun();
       return makeRun((input as { runId: string }).runId);
+    },
+    async syncPrStatus(input: unknown) {
+      calls.syncPrStatus.push(input);
+      const id = (input as { runId: string }).runId;
+      return { run: makeRun(id), changed: false, summary: "PR 当前为开放状态" };
+    },
+    async syncRemoteHead(input: unknown) {
+      calls.syncRemoteHead.push(input);
+      return makeRun((input as { runId: string }).runId, { status: "ready", lastError: null });
+    },
+    async closeExternalPr(input: unknown) {
+      calls.closeExternalPr.push(input);
+      const outcome = (input as { outcome: "merged" | "closed" }).outcome;
+      return makeRun((input as { runId: string }).runId, outcome === "merged"
+        ? { phase: "done", status: "done" }
+        : { phase: "canceled", status: "canceled" });
     },
     async runChecks(input: unknown) {
       calls.runChecks.push(input);
@@ -2650,4 +2669,169 @@ test("multi-repo UI flows: StartModal preset/multi-select payloads and ArtifactB
   benchTree = renderBench();
   assert.deepEqual(benchHarness.calls.getDiff[0], { runId: "run-multi-bench", repoId: "proj-fe" });
   benchHarness.cleanupRefs(benchTree);
+});
+
+test("ArtifactBench renders top-bar discard (without worktree cleanup) and remote recovery actions on reconcile pause", async () => {
+  const pausedRun = makeRun("run-paused-drift", {
+    revision: 7,
+    phase: "review",
+    status: "interrupted",
+    worktreeIsolated: true,
+    lastError: "远端对账暂停：api：PR #99 远端 HEAD 已变化，提交无法核实（期望 49376d0a，实际 7e611764）",
+    remoteDelivery: [
+      {
+        projectId: "proj-alpha",
+        workspaceId: "ws-1",
+        cwd: "/workspace/wt-1",
+        projectCwd: "/workspace/paseo-plus",
+        branch: "factory/run-paused-drift",
+        baseSha: "a".repeat(40),
+        targetBranch: "main",
+        headSha: "4".repeat(40),
+        step: "create",
+        requirementRevision: 1,
+        platform: "github",
+        host: "github.com",
+        slug: "org/repo",
+        prNumber: 99,
+      },
+    ],
+  });
+
+  const h = createWorkbenchHarness({ runs: [pausedRun] });
+  const { FactoryArtifactBench } = h.artifactBenchMod as {
+    FactoryArtifactBench: (props: Record<string, unknown>) => unknown;
+  };
+  let currentRun = pausedRun;
+  const renderBench = () =>
+    h.renderer.render({
+      type: FactoryArtifactBench,
+      key: null,
+      props: {
+        theme: baseTheme,
+        run: currentRun,
+        readOnly: false,
+        onOpenAgent: () => {},
+      },
+    });
+
+  let tree = renderBench();
+  const text = collectText(tree);
+  assert.ok(text.includes("远端 PR 漂移 / 对账暂停"));
+  assert.ok(text.includes("丢弃"));
+  assert.ok(text.includes("同步远端 HEAD"));
+  assert.ok(text.includes("确认外部已合并"));
+  assert.ok(text.includes("确认外部已关闭"));
+
+  await (findPressableByText(tree, "同步远端 HEAD").props.onPress as () => Promise<void> | void)();
+  assert.deepEqual(h.calls.syncRemoteHead, [{ runId: "run-paused-drift", expectedRevision: 7 }]);
+
+  await (findPressableByText(tree, "确认外部已合并").props.onPress as () => Promise<void> | void)();
+  assert.deepEqual(h.calls.closeExternalPr[0], { runId: "run-paused-drift", expectedRevision: 7, outcome: "merged" });
+
+  await (findPressableByText(tree, "确认外部已关闭").props.onPress as () => Promise<void> | void)();
+  assert.deepEqual(h.calls.closeExternalPr[1], { runId: "run-paused-drift", expectedRevision: 7, outcome: "closed" });
+
+  (findPressableByText(tree, "丢弃").props.onPress as () => void)();
+  tree = renderBench();
+  assert.equal(h.calls.discardRun.length, 0);
+  (findPressableByText(tree, "立即执行").props.onPress as () => void)();
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(h.calls.discardRun.length, 1);
+  assert.deepEqual(h.calls.discardRun[0], {
+    runId: "run-paused-drift",
+    expectedRevision: 7,
+    cleanupWorktree: false,
+  });
+
+  currentRun = makeRun("run-ready-drift", {
+    revision: 8,
+    phase: "review",
+    status: "ready",
+    lastError: null,
+    remoteDelivery: pausedRun.remoteDelivery,
+    events: [
+      { id: "e1", at: "2026-12-16T15:00:00.000Z", phase: "review", slot: "host", kind: "pr_ready", detail: "ready" },
+      { id: "e2", at: "2026-12-16T15:01:00.000Z", phase: "review", slot: "host", kind: "remote_head_drifted", detail: "drift" },
+    ],
+  });
+  tree = renderBench();
+  const readyText = collectText(tree);
+  assert.ok(readyText.includes("远端 PR 漂移 / 对账暂停"));
+  const discardButtons = findAll(
+    tree,
+    (vnode) => vnode.type === "Pressable" && collectText(vnode).trim() === "丢弃",
+  );
+  assert.equal(discardButtons.length, 1, "review/ready should not duplicate discard button");
+  h.cleanupRefs(tree);
+});
+
+test("FactoryArtifactBench exposes PR status refresh and external merge closure for idle pr_ready runs", async () => {
+  const idleRun = makeRun("run-idle-pr", {
+    revision: 4,
+    phase: "review",
+    status: "ready",
+    stopAt: "pr",
+    prNumber: 79,
+    prUrl: "https://github.com/org/repo/pull/79",
+    prPlatform: "github",
+    delivery: null,
+    remoteDelivery: undefined,
+    events: [
+      { id: "e1", at: "2026-12-18T03:21:08.000Z", phase: "review", slot: "host", kind: "pr_ready", detail: "ready" },
+    ],
+  });
+  const h = createWorkbenchHarness({ runs: [idleRun] });
+  const { FactoryArtifactBench } = h.artifactBenchMod as {
+    FactoryArtifactBench: (props: Record<string, unknown>) => unknown;
+  };
+  let currentRun = idleRun;
+  const renderBench = () =>
+    h.renderer.render({
+      type: FactoryArtifactBench,
+      key: null,
+      props: { theme: baseTheme, run: currentRun, readOnly: false, onOpenAgent: () => {} },
+    });
+
+  let tree = renderBench();
+  const text = collectText(tree);
+  assert.ok(text.includes("等待人工合并"));
+  assert.ok(text.includes("刷新 PR 状态"));
+  assert.ok(text.includes("确认外部已合并"));
+  assert.ok(!text.includes("远端 PR 漂移 / 对账暂停"));
+
+  await (findPressableByText(tree, "刷新 PR 状态").props.onPress as () => Promise<void> | void)();
+  assert.deepEqual(h.calls.syncPrStatus, [{ runId: "run-idle-pr" }]);
+
+  await (findPressableByText(tree, "确认外部已合并").props.onPress as () => Promise<void> | void)();
+  assert.deepEqual(h.calls.closeExternalPr, [{ runId: "run-idle-pr", expectedRevision: 4, outcome: "merged" }]);
+
+  currentRun = makeRun("run-idle-pr-merged", {
+    revision: 5,
+    phase: "done",
+    status: "done",
+    prNumber: 79,
+    prUrl: "https://github.com/org/repo/pull/79",
+    prPlatform: "github",
+    delivery: {
+      mode: "push-pr",
+      targetBranch: "main",
+      prUrl: "https://github.com/org/repo/pull/79",
+      prPlatform: "github",
+      prNumber: 79,
+      prState: "merged",
+      prMergedBy: "external",
+      commitSha: "a".repeat(40),
+      merged: true,
+      worktreeCleaned: false,
+      summary: "已人工确认外部合并",
+      at: "2026-12-18T08:20:00.000Z",
+    },
+  });
+  tree = renderBench();
+  const mergedText = collectText(tree);
+  assert.ok(mergedText.includes("外部已合并"));
+  assert.ok(!mergedText.includes("已自动合并并清理"));
+  h.cleanupRefs(tree);
 });

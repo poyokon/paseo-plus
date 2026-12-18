@@ -577,7 +577,7 @@ describe("prepareProjectWorktree", () => {
 });
 
 describe("ownership & drift compensation", () => {
-  test("compensates by archiving ONLY newly created workspace when branch validation fails and ownership matches", async () => {
+  test("retains newly created workspace when branch validation fails even with matching ownership", async () => {
     const repoDir = await createGitRepo();
     const worktreeParent = await makeTempDir("factory-comp-");
     const workspaces = new Map<string, PaseoWorkspace>();
@@ -631,10 +631,9 @@ describe("ownership & drift compensation", () => {
       (err: unknown) =>
         err instanceof WorkspacePrepError &&
         err.code === "WORKTREE_VALIDATION_FAILED" &&
-        err.compensated === true,
+        err.compensated === false,
     );
-    assert.equal(archivedIds.length, 1);
-    assert.match(archivedIds[0]!, /^wks_[a-f0-9]{16}$/);
+    assert.deepEqual(archivedIds, []);
   });
 
   test("NEVER archives an already-existing workspace returned by daemon", async () => {
@@ -788,7 +787,7 @@ describe("ownership & drift compensation", () => {
     assert.deepEqual(mainArchivedIds, []);
   });
 
-  test("compensates older daemon worktree without metadata echo when new ID + slug prove ownership, and skips if refresh drifts", async () => {
+  test("retains worktrees without ownership metadata and when refresh drifts", async () => {
     const repoDir = await createGitRepo();
     const worktreeParent = await makeTempDir("factory-older-comp-");
     const archivedIds: string[] = [];
@@ -840,9 +839,9 @@ describe("ownership & drift compensation", () => {
       (err: unknown) =>
         err instanceof WorkspacePrepError &&
         err.code === "WORKTREE_VALIDATION_FAILED" &&
-        err.compensated === true,
+        err.compensated === false,
     );
-    assert.deepEqual(archivedIds, [...olderWsById.keys()]);
+    assert.deepEqual(archivedIds, []);
 
     const driftArchived: string[] = [];
     const paseoRefreshDrift: WorkspacePrepPaseoApi = {
@@ -1024,7 +1023,7 @@ describe("detectVerificationCommands", () => {
 });
 
 describe("cleanupPreparedWorktree", () => {
-  test("unlinks warmup node_modules symlink and archives verified isolated worktree without touching source node_modules", async () => {
+  test("preserves warmup symlink and source files when cleanup context is unavailable", async () => {
     const repoDir = await createGitRepo({
       "package-lock.json": '{"lockfileVersion":3}\n',
       ".gitignore": "node_modules/\n",
@@ -1065,20 +1064,12 @@ describe("cleanupPreparedWorktree", () => {
       },
     };
 
-    const result = await cleanupPreparedWorktree({
-      workspaceId: "ws-clean-1",
-      cwd: wtDir,
-      projectCwd: repoDir,
-      paseo,
-      expectedBranch: "factory/clean-1234",
-      ownershipToken: token,
-    });
-
-    assert.equal(result.cleaned, true);
-    assert.equal(result.alreadyArchived, false);
-    assert.equal(result.removedSymlink, true);
-    assert.deepEqual(archivedIds, ["ws-clean-1"]);
-    await assert.rejects(() => lstat(join(wtDir, "node_modules")));
+    await assert.rejects(cleanupPreparedWorktree({
+      workspaceId: "ws-clean-1", cwd: wtDir, projectCwd: repoDir, paseo,
+      expectedBranch: "factory/clean-1234", ownershipToken: token,
+    }), /无法核实规范目录、清理上下文或所有权/);
+    assert.deepEqual(archivedIds, []);
+    assert.equal((await lstat(join(wtDir, "node_modules"))).isSymbolicLink(), true);
     assert.equal(await readFile(sourceSentinel, "utf8"), "keep-me\n");
   });
 
@@ -1167,7 +1158,7 @@ describe("cleanupPreparedWorktree", () => {
     assert.deepEqual(archivedIds, []);
   });
 
-  test("returns alreadyArchived cleanly when workspace is already gone from Paseo and disk", async () => {
+  test("requires explicit archive evidence when the workspace and directory are missing", async () => {
     const repoDir = await createGitRepo();
     const missingWt = join(tmpdir(), `factory-missing-${Date.now()}`);
     const paseo: WorkspacePrepPaseoApi = {
@@ -1187,14 +1178,9 @@ describe("cleanupPreparedWorktree", () => {
       },
     };
 
-    const result = await cleanupPreparedWorktree({
-      workspaceId: "ws-gone",
-      cwd: missingWt,
-      projectCwd: repoDir,
-      paseo,
-    });
-    assert.equal(result.cleaned, true);
-    assert.equal(result.alreadyArchived, true);
+    await assert.rejects(cleanupPreparedWorktree({
+      workspaceId: "ws-gone", cwd: missingWt, projectCwd: repoDir, paseo,
+    }), /无法核实隔离 Worktree/);
   });
 
   test("verifyIsolatedWorktree validates real linked worktree and rejects main repo", async () => {
@@ -1749,7 +1735,6 @@ describe("archiveOwnedInvestigationWorkspace", () => {
       archiveError?: string | null;
       originWorkspaceId?: string;
       protectedIds?: string[];
-      allowRunningOwnAgents?: boolean;
     }> = [
       { name: "directory-ok", expectedArchived: true },
       {
@@ -1764,11 +1749,10 @@ describe("archiveOwnedInvestigationWorkspace", () => {
         }),
         agents: [{ id: "a1", workspaceId: "ws-inv", status: "idle", labels: { [FACTORY_RUN_LABEL]: "run-1" } }],
       },
-      { name: "missing-idempotent", expectedArchived: true, expectedAlready: true, missing: true },
+      { name: "missing-unconfirmed", expectedArchived: false, missing: true },
       {
         name: "already-archiving",
-        expectedArchived: true,
-        expectedAlready: true,
+        expectedArchived: false,
         mutate: (ws) => ({ ...ws, archivingAt: "2026-12-18T00:00:00.000Z" }),
       },
       { name: "origin-protected", expectedArchived: false, originWorkspaceId: "ws-inv" },
@@ -1821,15 +1805,13 @@ describe("archiveOwnedInvestigationWorkspace", () => {
         agents: [{ id: "a1", workspaceId: "ws-inv", status: "running", labels: { [FACTORY_RUN_LABEL]: "run-1" } }],
       },
       {
-        name: "running-own-agent-allowed",
-        expectedArchived: true,
-        allowRunningOwnAgents: true,
+        name: "running-own-agent-retained",
+        expectedArchived: false,
         agents: [{ id: "a1", workspaceId: "ws-inv", status: "running", activeTurn: { id: "t1" }, labels: { [FACTORY_RUN_LABEL]: "run-1" } }],
       },
       {
         name: "foreign-agent-still-refused-when-allow-running-own",
         expectedArchived: false,
-        allowRunningOwnAgents: true,
         agents: [{ id: "a1", workspaceId: "ws-inv", status: "idle", labels: { [FACTORY_RUN_LABEL]: "run-other" } }],
       },
       { name: "agents-truncated", expectedArchived: false, hasMore: true },
@@ -1895,7 +1877,6 @@ describe("archiveOwnedInvestigationWorkspace", () => {
         paseo,
         originWorkspaceId: scenario.originWorkspaceId,
         protectedWorkspaceIds: scenario.protectedIds ? new Set(scenario.protectedIds) : undefined,
-        allowRunningOwnAgents: scenario.allowRunningOwnAgents,
       });
       assert.equal(res.archived, scenario.expectedArchived, scenario.name);
       if (scenario.expectedAlready !== undefined) {

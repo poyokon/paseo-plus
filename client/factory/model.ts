@@ -1402,6 +1402,26 @@ export type KanbanBoard = {
   totalCount: number;
 };
 
+function mergedDeliveryLabel(delivery: FactoryRun["delivery"] | null | undefined): string | null {
+  if (!delivery?.merged) return null;
+  if (delivery.prMergedBy === "external") return "外部已合并";
+  if (delivery.prMergedBy === "unknown") return "已合并";
+  return "已自动合并";
+}
+
+function findLatestPrReadyAt(run: FactoryRun): number | null {
+  const events = run.events ?? [];
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index]!;
+    if (event.kind === "pr_ready" || event.kind === "pr_ready_for_merge" || event.kind === "pr_awaiting_merge") {
+      const parsed = Date.parse(event.at);
+      return Number.isFinite(parsed) ? parsed : null;
+    }
+    if (event.phase !== "review") break;
+  }
+  return null;
+}
+
 export function buildArtifactStats(
   run: FactoryRun,
   nowMs = Date.now(),
@@ -1454,7 +1474,12 @@ export function buildArtifactStats(
   const previewUrl = acceptance.previewState.status === "ready" ? acceptance.previewState.url : null;
 
   const startMs = Date.parse(run.createdAt);
-  const endMs = run.completedAt ? Date.parse(run.completedAt) : nowMs;
+  const prReadyAtMs =
+    run.phase === "review" && run.status === "ready" && !run.remoteActivity &&
+    Boolean(run.delivery?.prNumber ?? run.prNumber ?? run.delivery?.prUrl ?? run.prUrl)
+      ? findLatestPrReadyAt(run)
+      : null;
+  const endMs = run.completedAt ? Date.parse(run.completedAt) : (prReadyAtMs ?? nowMs);
   const elapsedMs = Number.isFinite(startMs) && Number.isFinite(endMs) ? Math.max(0, endMs - startMs) : 0;
   const elapsedLabel = elapsedMs > 0 ? formatDurationMs(elapsedMs) : "";
 
@@ -1476,15 +1501,35 @@ export function buildArtifactStats(
     dotTone = "warning";
     roleLabel = questionCount > 0 ? `待回复 · ${questionCount} 问` : "待启动";
   } else if (run.phase === "review" && run.status === "ready") {
-    dotTone = blockerCount > 0 || checksFailed > 0 ? "danger" : checksPassed > 0 ? "success" : "warning";
+    const isExternallyMerged = Boolean(run.delivery?.merged || run.delivery?.prState === "merged");
+    const isExternallyClosed = run.delivery?.prState === "closed" && !run.delivery?.merged;
+    const isAwaitingPrMerge = run.stopAt === "pr" && prReadyAtMs !== null && !isExternallyMerged && !isExternallyClosed;
+    dotTone =
+      blockerCount > 0 || checksFailed > 0
+        ? "danger"
+        : isExternallyMerged
+          ? "success"
+          : isExternallyClosed
+            ? "warning"
+            : isAwaitingPrMerge
+              ? "info"
+              : checksPassed > 0
+                ? "success"
+                : "warning";
     roleLabel =
       blockerCount > 0
         ? `${blockerCount} 阻塞`
         : checksFailed > 0
           ? "检查未通过"
-          : checksPassed > 0
-            ? "可验收"
-            : "未检查";
+          : isExternallyMerged
+            ? "PR 已合并"
+            : isExternallyClosed
+              ? "PR 已关闭"
+              : isAwaitingPrMerge
+                ? "待合 PR"
+                : checksPassed > 0
+                  ? "可验收"
+                  : "未检查";
   } else if (run.status === "running") {
     dotTone = "info";
     if (run.activeSlot === "planner") {
@@ -1608,7 +1653,7 @@ export function buildRunProgress(run: FactoryRun): RunProgress {
     reviewStatus = "done";
     reviewDetail = hasReview ? "已通过" : "已跳过";
     deliverStatus = "done";
-    deliverDetail = run.delivery?.merged ? "已自动合并" : "已交付";
+    deliverDetail = mergedDeliveryLabel(run.delivery) ?? "已交付";
   } else if (run.phase === "canceled") {
     planStatus = hasPlan ? "done" : "canceled";
     planDetail = hasPlan ? "已完成" : "已放弃";
@@ -1748,14 +1793,22 @@ export function buildRunProgress(run: FactoryRun): RunProgress {
       percent = run.reworkRound > 0 ? 58 : 48;
     }
   } else if (run.phase === "review") {
-    percent = run.status === "running" ? 95 : 88;
+    if (run.status === "running") {
+      percent = 95;
+    } else if (run.delivery?.merged || run.delivery?.prState === "merged") {
+      percent = 95;
+    } else if (run.stopAt === "pr" && Boolean(run.delivery?.prNumber ?? run.prNumber ?? run.delivery?.prUrl ?? run.prUrl)) {
+      percent = 90;
+    } else {
+      percent = 88;
+    }
   }
 
   let tone: FactoryTone = "info";
   let statusSummary = "执行中";
   if (run.phase === "done") {
     tone = "success";
-    statusSummary = run.delivery?.merged ? "已自动合并" : "已完成";
+    statusSummary = mergedDeliveryLabel(run.delivery) ?? "已完成";
   } else if (run.phase === "canceled") {
     tone = "muted";
     statusSummary = "已丢弃";
@@ -1769,8 +1822,28 @@ export function buildRunProgress(run: FactoryRun): RunProgress {
     tone = "warning";
     statusSummary = planDetail;
   } else if (run.phase === "review" && run.status === "ready") {
-    tone = hasBlockers ? "danger" : "success";
-    statusSummary = hasBlockers ? `${run.review?.blockers.length ?? 0} 项阻塞` : "待验收";
+    const isPrMerged = Boolean(run.delivery?.merged || run.delivery?.prState === "merged");
+    const isPrClosed = run.delivery?.prState === "closed" && !run.delivery?.merged;
+    const isAwaitingPr =
+      run.stopAt === "pr" &&
+      Boolean(run.delivery?.prNumber ?? run.prNumber ?? run.delivery?.prUrl ?? run.prUrl) &&
+      (run.events ?? []).some((event) => event.kind === "pr_ready" || event.kind === "pr_ready_for_merge");
+    if (hasBlockers) {
+      tone = "danger";
+      statusSummary = `${run.review?.blockers.length ?? 0} 项阻塞`;
+    } else if (isPrMerged) {
+      tone = "success";
+      statusSummary = "PR 已合并（待清理）";
+    } else if (isPrClosed) {
+      tone = "warning";
+      statusSummary = "PR 已关闭（未合并）";
+    } else if (isAwaitingPr) {
+      tone = "info";
+      statusSummary = "待合 PR";
+    } else {
+      tone = "success";
+      statusSummary = "待验收";
+    }
   } else if (run.activeSlot === "planner") {
     tone = "info";
     statusSummary = "规划调研中";

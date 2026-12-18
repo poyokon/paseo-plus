@@ -30,6 +30,8 @@ import { registerPromptBookmarkPills } from "./client/prompt-bookmark-popover";
 import { PromptBookmarkSettings } from "./client/prompt-bookmark-settings";
 import { QuickChoicesBlockItem, QuickChoicesTextItem } from "./client/quick-choices/card";
 import { QuickChoicesSettingsScreen } from "./client/quick-choices/settings-screen";
+import { RichReplyBlockItem } from "./client/rich-reply/card";
+import { RichReplySettingsScreen } from "./client/rich-reply/settings-screen";
 import { RepositoryField, RepositoryIsolationField } from "./client/repository-field";
 import {
   registerSecretInputPills,
@@ -61,8 +63,15 @@ import {
   QUICK_CHOICES_TIMELINE_VERSION,
   quickChoicesBlockDataSchema,
   quickChoicesTextDataSchema,
-  splitQuickChoicesTimelineMessage,
 } from "./shared/quick-choices";
+import {
+  RICH_REPLY_BLOCK_KIND,
+  RICH_REPLY_SETTINGS_ID,
+  RICH_REPLY_SYSTEM_PROMPT,
+  RICH_REPLY_TIMELINE_VERSION,
+  richReplyBlockDataSchema,
+  splitRichReplyAndChoicesTimelineMessage,
+} from "./shared/rich-reply";
 import { SECRET_INPUT_PANEL_ID } from "./shared/secret-input";
 import { SIDEBAR_VIEW_ID } from "./shared/sidebar-view";
 
@@ -426,8 +435,14 @@ export default function contribute(client: PluginClientContext) {
     id: "paseo-plus-quick-choices",
     query: { itemType: "assistant_message" },
     transform({ item, phase }) {
-      return splitQuickChoicesTimelineMessage(item.text, phase, item.messageId);
+      return splitRichReplyAndChoicesTimelineMessage(item.text, phase, item.messageId);
     },
+  });
+  const removeRichReplyBlockRenderer = client.addTimelineRenderer({
+    kind: RICH_REPLY_BLOCK_KIND,
+    version: RICH_REPLY_TIMELINE_VERSION,
+    schema: richReplyBlockDataSchema,
+    Component: RichReplyBlockItem,
   });
   const removeQuickChoicesBlockRenderer = client.addTimelineRenderer({
     kind: QUICK_CHOICES_BLOCK_KIND,
@@ -447,6 +462,25 @@ export default function contribute(client: PluginClientContext) {
     icon: "ListChecks",
     Component: QuickChoicesSettingsScreen,
   });
+  const removeRichReplySettings = client.addSettingsScreen({
+    id: RICH_REPLY_SETTINGS_ID,
+    title: "结构化回复",
+    icon: "LayoutList",
+    Component: RichReplySettingsScreen,
+  });
+  const removeReplySlashCommand = client.addSlashCommand({
+    name: "reply",
+    description: "在当前会话启用结构化回复卡片协议，长回复将以可折叠分块卡片呈现",
+    argumentHint: "[补充说明]",
+    context: "agent",
+    async onSubmit({ args, paseo, agent }) {
+      const trimmed = args.trim();
+      const prompt = trimmed
+        ? `${RICH_REPLY_SYSTEM_PROMPT}\n\n从现在起，当回复较长或包含多部分分析时，请先用一句纯文本给出直接结论，再按上述 \`\`\`reply JSON 格式输出结构化卡片。\n\n${trimmed}`
+        : `${RICH_REPLY_SYSTEM_PROMPT}\n\n请简短确认；从现在起，仅在回复较长或包含多部分分析时先写一句纯文本结论，再附 \`\`\`reply JSON 卡片，短回复保持普通文本。`;
+      await paseo.agents.ref(agent.id).send(prompt);
+    },
+  });
   const removeChoicesSlashCommand = client.addSlashCommand({
     name: "choices",
     description: "在当前会话启用快捷选项卡片协议，后续选项提示可直接点击回复",
@@ -463,9 +497,12 @@ export default function contribute(client: PluginClientContext) {
 
   return () => {
     removeChoicesSlashCommand();
+    removeReplySlashCommand();
+    removeRichReplySettings();
     removeQuickChoicesSettings();
     removeQuickChoicesTextRenderer();
     removeQuickChoicesBlockRenderer();
+    removeRichReplyBlockRenderer();
     removeQuickChoicesTransformer();
     removeConversationPill();
     removeConversationTimeline();

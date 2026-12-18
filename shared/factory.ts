@@ -527,6 +527,23 @@ export const FactoryReviewReportSchema = z.object({
 });
 export type FactoryReviewReport = z.infer<typeof FactoryReviewReportSchema>;
 
+export const FactoryCleanupReceiptSchema = z.object({
+  workspaceId: z.string(),
+  status: z.enum(["completed", "skipped", "pending", "failed"]),
+  reason: z.string().optional(),
+  directoryRemoved: z.boolean().optional(),
+  archivedAt: nullableString.optional(),
+  localBranchRetained: z.boolean().optional(),
+  previewReleased: z.boolean().optional(),
+});
+export type FactoryCleanupReceipt = z.infer<typeof FactoryCleanupReceiptSchema>;
+
+export const FactoryPrStateSchema = z.enum(["draft", "open", "merged", "closed", "unknown"]);
+export type FactoryPrState = z.infer<typeof FactoryPrStateSchema>;
+
+export const FactoryPrMergedBySchema = z.enum(["auto", "external", "unknown"]);
+export type FactoryPrMergedBy = z.infer<typeof FactoryPrMergedBySchema>;
+
 export const FactoryRepoDeliverySchema = z.object({
   projectId: z.string().min(1),
   projectName: z.string(),
@@ -536,11 +553,15 @@ export const FactoryRepoDeliverySchema = z.object({
   prUrl: nullableString.default(null),
   prPlatform: FactoryPrPlatformSchema.nullable().optional(),
   prNumber: z.number().int().positive().nullable().optional(),
+  prState: FactoryPrStateSchema.optional(),
+  prMergedBy: FactoryPrMergedBySchema.optional(),
+  prCheckedAt: nullableString.optional(),
   commitSha: nullableString.default(null),
   mergeCommitSha: z.string().optional(),
   skipped: z.boolean().optional(),
   merged: z.boolean().optional(),
   remoteBranchDeleted: z.boolean().optional(),
+  cleanup: FactoryCleanupReceiptSchema.optional(),
   worktreeCleaned: z.boolean().default(false),
   workspaceArchived: z.boolean().optional(),
   previewReleased: z.boolean().optional(),
@@ -554,10 +575,14 @@ export const FactoryDeliverySchema = z.object({
   prUrl: nullableString,
   prPlatform: FactoryPrPlatformSchema.nullable().optional(),
   prNumber: z.number().int().positive().nullable().optional(),
+  prState: FactoryPrStateSchema.optional(),
+  prMergedBy: FactoryPrMergedBySchema.optional(),
+  prCheckedAt: nullableString.optional(),
   commitSha: nullableString,
   mergeCommitSha: z.string().optional(),
   merged: z.boolean().optional(),
   remoteBranchDeleted: z.boolean().optional(),
+  cleanup: FactoryCleanupReceiptSchema.optional(),
   worktreeCleaned: z.boolean(),
   workspaceArchived: z.boolean().optional(),
   previewReleased: z.boolean().optional(),
@@ -630,6 +655,7 @@ export const FactoryPrTitleSchema = z.string()
   .refine((title) => !title.startsWith("-"), "PR 标题不能以连字符开头");
 
 export const FactoryInvestigationWorkspaceSchema = z.object({
+  cwd: z.string().optional(),
   workspaceId: z.string().min(1),
   projectId: z.string().min(1),
   owner: z.string().min(1),
@@ -667,6 +693,7 @@ export const FactoryRunSchema = z.object({
   workspaceName: z.string(),
   cwd: z.string().min(1),
   repos: z.array(FactoryRepoTargetSchema).default([]),
+  cleanupReceipts: z.array(FactoryCleanupReceiptSchema).optional(),
   investigationWorkspaces: z.array(FactoryInvestigationWorkspaceSchema).default([]),
   executionKind: FactoryExecutionKindSchema.default("git-code"),
   worktreeIsolated: z.boolean().default(true),
@@ -1068,6 +1095,38 @@ export const factoryControlRunRpc = defineRpc({
   output: runOutput,
 });
 
+export const factorySyncPrStatusRpc = defineRpc({
+  name: "factory.sync-pr-status",
+  input: z.object({
+    runId: z.string().min(1),
+  }),
+  output: z.object({
+    run: FactoryRunSchema,
+    changed: z.boolean(),
+    summary: z.string(),
+  }),
+});
+
+export const factorySyncRemoteHeadRpc = defineRpc({
+  name: "factory.sync-remote-head",
+  input: z.object({
+    runId: z.string().min(1),
+    expectedRevision: nonNegativeInt,
+  }),
+  output: runOutput,
+});
+
+export const factoryCloseExternalPrRpc = defineRpc({
+  name: "factory.close-external-pr",
+  input: z.object({
+    runId: z.string().min(1),
+    expectedRevision: nonNegativeInt,
+    outcome: z.enum(["merged", "closed"]),
+    note: z.string().trim().max(1000).optional(),
+  }),
+  output: runOutput,
+});
+
 export const factoryRunChecksRpc = defineRpc({
   name: "factory.run-checks",
   input: z.object({
@@ -1157,6 +1216,10 @@ export type FactoryAcceptRunInput = z.infer<typeof factoryAcceptRunRpc.input>;
 export type FactoryRequestChangesInput = z.infer<typeof factoryRequestChangesRpc.input>;
 export type FactoryDiscardRunInput = z.infer<typeof factoryDiscardRunRpc.input>;
 export type FactoryControlRunInput = z.infer<typeof factoryControlRunRpc.input>;
+export type FactorySyncPrStatusInput = z.infer<typeof factorySyncPrStatusRpc.input>;
+export type FactorySyncPrStatusResult = z.infer<typeof factorySyncPrStatusRpc.output>;
+export type FactorySyncRemoteHeadInput = z.infer<typeof factorySyncRemoteHeadRpc.input>;
+export type FactoryCloseExternalPrInput = z.infer<typeof factoryCloseExternalPrRpc.input>;
 export type FactoryRunChecksInput = z.infer<typeof factoryRunChecksRpc.input>;
 export type FactoryDeleteRunsInput = z.infer<typeof factoryDeleteRunsRpc.input>;
 export type FactoryArchiveRunsInput = z.infer<typeof factoryArchiveRunsRpc.input>;
