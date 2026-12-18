@@ -19,8 +19,8 @@ const loader = registerHooks({
   },
 });
 const { createWorktreeManager } = await import("./service");
-const { git, remoteEvidence, unknownRemote } = await import("./git");
-const { executeWorktreeCleanup, prepareWorktreeCleanup } = await import("../../shared/worktrees");
+const { createRemoteEvidenceCache, git, remoteEvidence, unknownRemote } = await import("./git");
+const { executeWorktreeCleanup, listWorktrees, prepareWorktreeCleanup } = await import("../../shared/worktrees");
 loader.deregister();
 
 type Paseo = PluginHandlerContext["paseo"];
@@ -214,7 +214,13 @@ test("remote evidence recognizes a squash PR only for the exact head and same re
       requests.push(args);
       const endpoint = args.at(-1)!;
       if (endpoint.endsWith("/branches/topic") && !endpoint.includes("/rules/")) throw new Error("HTTP 404");
-      const body = endpoint.includes("/pulls?") ? [[pr]] : endpoint.endsWith("/example") ? { default_branch: "main" } : [];
+      const body = endpoint.includes("/pulls?")
+        ? [[pr]]
+        : endpoint.endsWith("/pulls/main/topic")
+          ? pr
+          : endpoint.endsWith("/example")
+            ? { default_branch: "main" }
+            : [];
       return { stdout: JSON.stringify(body), stderr: "" };
     };
     assert.equal((await remoteEvidence(f.root, "topic", head, mock)).merge, "merged");
@@ -223,8 +229,11 @@ test("remote evidence recognizes a squash PR only for the exact head and same re
     assert.equal((await remoteEvidence(f.root, "topic", head, mock)).merge, "unknown");
     const hostArgs = program === "gt" ? ["api", "--host", host, "--no-input"] : ["api", "--hostname", host];
     for (const args of requests) {
-      const paginationArgs = args.at(-1)?.includes("/pulls?") ? ["--paginate", "--slurp"] : [];
+      const paginationArgs = program === "gh" && args.at(-1)?.includes("/pulls?") ? ["--paginate", "--slurp"] : [];
       assert.deepEqual(args.slice(0, -1), [...hostArgs, ...paginationArgs]);
+    }
+    if (program === "gt") {
+      assert.equal(requests.some((args) => args.includes("--paginate") || args.includes("--slurp")), false);
     }
     assert.equal((await remoteEvidence(f.root, "topic", head, async () => { throw new Error("offline"); })).protected, unknownRemote.protected);
   }
@@ -282,4 +291,58 @@ test("execute succeeds when reading worktrees root fails", async (t) => {
   assert.ok(plan.token);
   assert.equal((await f.execute(plan.token)).results[0].status, "success");
   assert.ok(await lstat(bucket));
+});
+
+test("remote evidence encodes Gitea branch names and shares repo-level cache across branches", async (t) => {
+  const f = await fixture(t);
+  const head = (await git(f.root, "rev-parse", "HEAD")).trim();
+  await git(f.root, "config", "remote.origin.url", "https://gitea.example.test/test/example.git");
+  const endpoints: string[] = [];
+  const mock = async (_cmd: string, args: readonly string[]) => {
+    const endpoint = args.at(-1)!;
+    endpoints.push(endpoint);
+    if (endpoint === "repos/test/example") return { stdout: JSON.stringify({ default_branch: "main" }), stderr: "" };
+    if (endpoint === "repos/test/example/branches/main") return { stdout: JSON.stringify({ protected: true, commit: { id: "a".repeat(40) } }), stderr: "" };
+    if (endpoint === "repos/test/example/branch_protections") return { stdout: JSON.stringify([]), stderr: "" };
+    throw new Error("HTTP 404");
+  };
+  const cache = createRemoteEvidenceCache();
+  const [first, second] = await Promise.all([
+    remoteEvidence(f.root, "feat/one", head, mock, cache),
+    remoteEvidence(f.root, "feat/two", head, mock, cache),
+  ]);
+  assert.equal(first.merge, "unknown");
+  assert.equal(second.merge, "unknown");
+  assert.equal(endpoints.filter((e) => e === "repos/test/example").length, 1);
+  assert.equal(endpoints.filter((e) => e === "repos/test/example/branches/main").length, 1);
+  assert.equal(endpoints.filter((e) => e === "repos/test/example/branch_protections").length, 1);
+  assert.ok(endpoints.includes("repos/test/example/pulls/main/feat%2Fone"));
+  assert.ok(endpoints.includes("repos/test/example/pulls/main/feat%2Ftwo"));
+});
+
+test("list supports local-only mode, skips false main-file blockers, and bounds slow remote lookups", async (t) => {
+  assert.equal(listWorktrees.input.parse({}).includeRemote, true);
+  assert.equal(listWorktrees.input.parse({ includeRemote: false }).includeRemote, false);
+  const f = await fixture(t);
+  const topic = await f.add("topic");
+  let remoteCalls = 0;
+  f.setBeforeRemote(async () => {
+    remoteCalls += 1;
+  });
+  const manager = createWorktreeManager(async () => f.runs, async () => {
+    remoteCalls += 1;
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    return merged;
+  });
+  const local = await manager.list(f.paseo, { includeRemote: false });
+  assert.equal(remoteCalls, 0);
+  const mainRow = local.rows.find((item) => item.path === f.root);
+  const topicRow = local.rows.find((item) => item.path === topic.path);
+  assert.ok(mainRow && !mainRow.blockers.includes("无法核验本地文件"));
+  assert.equal(topicRow?.merge, "unknown");
+
+  const timedOut = await manager.list(f.paseo, { includeRemote: true, remoteTimeoutMs: 25 });
+  assert.equal(remoteCalls, 1);
+  assert.ok(timedOut.warnings.some((warning) => warning.includes("超时")));
+  assert.equal(timedOut.rows.find((item) => item.path === topic.path)?.merge, "unknown");
 });

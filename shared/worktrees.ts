@@ -17,7 +17,7 @@ const row = z.object({
 export type WorktreeRow = z.infer<typeof row>;
 
 export const listWorktrees = defineRpc({
-  name: "worktrees.list", input: z.object({}),
+  name: "worktrees.list", input: z.object({ includeRemote: z.boolean().default(true) }),
   output: z.object({ rows: z.array(row), warnings: z.array(z.string()) }),
 });
 export const inspectWorktree = defineRpc({
