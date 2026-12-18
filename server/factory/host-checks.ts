@@ -876,7 +876,14 @@ export function parseHostCheckOutput(
   const goVerbosePass = [...clean.matchAll(/^---\s+PASS:/gm)].length;
   const goVerboseFail = [...clean.matchAll(/^---\s+FAIL:/gm)].length;
   const goVerboseSkip = [...clean.matchAll(/^---\s+SKIP:/gm)].length;
-  const goPkgFiltered = [...clean.matchAll(/^ok[ \t]+\S+[ \t]+(?:\d+(?:\.\d+)?s|\(cached\))(?:[ \t]+coverage: (?:\d+(?:\.\d+)?% of statements|\[no statements\]))?[ \t]+\[no tests to run\][ \t]*$/gm)].length;
+  const goCoverage = /coverage: (?:\d+(?:\.\d+)?% of statements(?: in [^,\s]+(?:, [^,\s]+)*)?|\[no statements\])/.source;
+  const goFilteredSummary = new RegExp(
+    String.raw`^ok[ \t]+\S+[ \t]+(?:\d+(?:\.\d+)?s|\(cached\))(?:[ \t]+${goCoverage})?[ \t]+\[no tests to run\][ \t]*$`, "gm",
+  );
+  const goFilteredLocal = new RegExp(
+    String.raw`^testing: warning: no tests to run\r?\nPASS\r?\n(?:${goCoverage}\r?\n)?ok[ \t]+\S+[ \t]+\d+(?:\.\d+)?s[ \t]*$`, "gm",
+  );
+  const goPkgFiltered = [...clean.matchAll(goFilteredSummary)].length + [...clean.matchAll(goFilteredLocal)].length;
   const goPkgPass = [...clean.matchAll(/^ok[ \t]+\S+/gm)].length - goPkgFiltered;
   const goPkgFail = [...clean.matchAll(/^FAIL[ \t]+\S+/gm)].length;
   const goPkgNoFiles = /^\?[ \t]+\S+[ \t]+\[no test files\][ \t]*$/m.test(clean);
