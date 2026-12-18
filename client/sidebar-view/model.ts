@@ -4,7 +4,12 @@ import type {
   PluginWorkspaceSnapshot,
   WorkspaceIndicator,
 } from "@getpaseo/plugin";
-import { FACTORY_RUN_LABEL, FACTORY_SLOT_LABEL, FACTORY_SLOTS } from "../../shared/factory";
+import {
+  FACTORY_RUN_LABEL,
+  FACTORY_SLOT_LABEL,
+  FACTORY_SLOTS,
+  FACTORY_WORKSPACE_OWNER_KEY,
+} from "../../shared/factory";
 import type { SidebarGroupingMode, SidebarViewSettings } from "../../shared/sidebar-view";
 
 export const UNGROUPED_KEY = "prefix:__ungrouped__";
@@ -121,6 +126,7 @@ export type WorkspaceUnreadInput = Pick<
   "indicator" | "background"
 > & {
   readonly ref: { readonly key: string };
+  readonly metadata?: PluginWorkspaceSnapshot["metadata"] | null;
 };
 
 export type AgentUnreadInput = Pick<
@@ -533,7 +539,10 @@ export function isWorkspaceUnread(
   if (unreadAgentWorkspaceKeys?.has(workspace.ref.key)) {
     return true;
   }
-  if (factoryAgentWorkspaceKeys?.has(workspace.ref.key)) {
+  if (
+    factoryAgentWorkspaceKeys?.has(workspace.ref.key) ||
+    isFactoryOwnedWorkspace(workspace.metadata)
+  ) {
     return false;
   }
   return (
@@ -558,6 +567,16 @@ export function compareUnreadWorkspaces(
     return rightEntered - leftEntered;
   }
   return compareWorkspacesByActivity(left, right);
+}
+
+export function isFactoryOwnedWorkspace(
+  metadata: PluginWorkspaceSnapshot["metadata"] | null | undefined,
+): boolean {
+  if (!metadata || !Object.hasOwn(metadata, FACTORY_WORKSPACE_OWNER_KEY)) {
+    return false;
+  }
+  const owner = metadata[FACTORY_WORKSPACE_OWNER_KEY];
+  return typeof owner === "string" && owner.trim().length > 0;
 }
 
 export function isFactoryRunAgent(
