@@ -498,6 +498,7 @@ test("declarative host stub opens and renders popover on click, switches convers
     const popA = Popover({ workspaceId: "ws-1", agentId: "agent-a", theme, layout, close, openScreen }) as VNode;
     assert.equal(popA.key, "agent-a");
     assert.equal(findVNodes(popA, "Badge")[0]?.props.label, "2 个活跃，1 个待处理");
+    assert.equal(findVNodes(popA, "Badge")[0]?.props.color, "#60A5FA");
     assert.deepEqual(
       findVNodes(popA, "Card").map((n) => [n.props.agentId, n.props.runId]),
       [["agent-a", "run-2"], ["agent-a", "run-1"]],

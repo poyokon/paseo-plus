@@ -9,7 +9,10 @@ import {
 import { FACTORY_WORKSPACE_OWNER_KEY, verifyIsolatedWorktree } from "../factory/workspace-prep";
 import { getLocation } from "../location";
 import { listProjectRepositories } from "../repositories";
-import { git, protectedName, readCommand, registrations, remoteEvidence, unknownRemote } from "./git";
+import {
+  createRemoteEvidenceCache, git, protectedName, readCommand, registrations, remoteEvidence, unknownRemote,
+  type RemoteEvidence, type RemoteEvidenceCache,
+} from "./git";
 
 type Paseo = PluginHandlerContext["paseo"];
 type Workspace = Awaited<ReturnType<Paseo["workspaces"]["list"]>>["entries"][number];
@@ -93,9 +96,64 @@ async function workingFiles(path: string) {
   };
 }
 
+type RemoteLookup = (cwd: string, branch: string, head: string, cache?: RemoteEvidenceCache) => Promise<RemoteEvidence>;
+type InspectOptions = {
+  existingRemote?: RemoteEvidence;
+  includeRemote?: boolean;
+  skipMainWorkingFiles?: boolean;
+  cache?: RemoteEvidenceCache;
+  remoteDeadline?: number;
+  onRemoteTimeout?: () => void;
+};
+type ListOptions = { includeRemote?: boolean; remoteTimeoutMs?: number };
+
+const DEFAULT_LIST_CONCURRENCY = 8;
+const DEFAULT_LIST_REMOTE_TIMEOUT_MS = 15_000;
+
+async function mapConcurrent<T, R>(items: readonly T[], limit: number, run: (item: T) => Promise<R>): Promise<R[]> {
+  if (items.length === 0) return [];
+  const results = new Array<R>(items.length);
+  let cursor = 0;
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    for (;;) {
+      const index = cursor;
+      cursor += 1;
+      if (index >= items.length) return;
+      results[index] = await run(items[index]!);
+    }
+  });
+  await Promise.all(workers);
+  return results;
+}
+
+async function resolveRemoteWithDeadline(
+  load: () => Promise<RemoteEvidence>,
+  deadline?: number,
+  onTimeout?: () => void,
+): Promise<RemoteEvidence> {
+  if (deadline === undefined) return load().catch(() => unknownRemote);
+  const remaining = deadline - Date.now();
+  if (remaining <= 0) {
+    onTimeout?.();
+    return unknownRemote;
+  }
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<RemoteEvidence>((resolve) => {
+    timer = setTimeout(() => {
+      onTimeout?.();
+      resolve(unknownRemote);
+    }, remaining);
+  });
+  try {
+    return await Promise.race([load().catch(() => unknownRemote), timeout]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
 export function createWorktreeManager(
   readRuns: () => Promise<FactoryRun[]>,
-  lookupRemote = remoteEvidence,
+  lookupRemote: RemoteLookup = (cwd, branch, head, cache) => remoteEvidence(cwd, branch, head, readCommand, cache),
   remove = (root: string, path: string) => git(root, "worktree", "remove", "--", path),
   readWorktreeRoot: () => Promise<string | null> = () => getLocation().then(({ root, defaultRoot }) => root ?? defaultRoot),
 ) {
@@ -113,20 +171,24 @@ export function createWorktreeManager(
     const agents = await Promise.all(agentEntries.map(async ({ agent: value }) => ({ value, path: await canonical(value.cwd) })));
     const targets: Target[] = [];
     const warnings: string[] = runs ? [] : ["工厂任务状态未知"];
-    for (const project of projectResult.projects) {
-      if (projectFilter && projectFilter !== project.projectId) continue;
+    const filteredProjects = projectFilter
+      ? projectResult.projects.filter((project) => project.projectId === projectFilter)
+      : projectResult.projects;
+    const scanned = await mapConcurrent(filteredProjects, DEFAULT_LIST_CONCURRENCY, async (project) => {
+      const localTargets: Target[] = [];
+      const localWarnings: string[] = [];
       const label = project.projectCustomName || project.projectDisplayName;
       const root = await canonical(project.projectRootPath);
       if (!root) {
-        warnings.push(label + " · 项目目录不可访问");
-        continue;
+        localWarnings.push(label + " · 项目目录不可访问");
+        return { targets: localTargets, warnings: localWarnings };
       }
       const repositories: string[] = [];
       const top = await git(root, "rev-parse", "--show-toplevel").catch(() => "");
       if (top && await canonical(top.replace(/\n$/, "")) === root) repositories.push(root);
       if (project.projectKind !== "git") {
         const children = await listProjectRepositories(root).catch(() => {
-          warnings.push(label + " · 子仓库枚举失败");
+          localWarnings.push(label + " · 子仓库枚举失败");
           return [];
         });
         repositories.push(...children.map((path) => join(root, path)));
@@ -135,28 +197,33 @@ export function createWorktreeManager(
         const metadata = { projectId: project.projectId, project: label, root: repo };
         const records = await git(repo, "worktree", "list", "--porcelain", "-z").then(registrations).catch(() => null);
         if (!records || !records.length) {
-          warnings.push(label + " · Git Worktree 解析失败");
+          localWarnings.push(label + " · Git Worktree 解析失败");
           continue;
         }
         for (const [index, record] of records.entries()) {
           if (!isAbsolute(record.path)) continue;
-          targets.push({ ...metadata, ...record, id: hash([project.projectId, repo, record.path]), main: index === 0 || record.path === repo, registered: true });
+          localTargets.push({ ...metadata, ...record, id: hash([project.projectId, repo, record.path]), main: index === 0 || record.path === repo, registered: true });
         }
       }
       for (const { value } of workspaces) {
         const path = value.workspaceDirectory;
         if (value.projectId !== project.projectId || value.workspaceKind !== "worktree" || !path || !isAbsolute(path)) continue;
-        if (targets.some((target) => target.projectId === project.projectId && target.path === path)) continue;
-        targets.push({
+        if (localTargets.some((target) => target.projectId === project.projectId && target.path === path)) continue;
+        localTargets.push({
           projectId: project.projectId, project: label, root, path, head: null, branch: value.gitRuntime?.currentBranch ?? null,
           id: hash([project.projectId, root, path]), residual: true, locked: false, main: false, registered: false,
         });
       }
+      return { targets: localTargets, warnings: localWarnings };
+    });
+    for (const item of scanned) {
+      targets.push(...item.targets);
+      warnings.push(...item.warnings);
     }
     return { targets, warnings, workspaces, agents, runs };
   }
 
-  async function inspect(paseo: Paseo, state: State, target: Target, existingRemote?: Check["remote"]): Promise<Check> {
+  async function inspect(paseo: Paseo, state: State, target: Target, options: InspectOptions = {}): Promise<Check> {
     const blockers: string[] = [];
     const path = await canonical(target.path);
     const matches = state.workspaces.filter((item) => inside(target.path, item.path) || inside(target.path, item.value.workspaceDirectory));
@@ -198,12 +265,20 @@ export function createWorktreeManager(
     if (owner?.gitRuntime?.currentBranch && owner.gitRuntime.currentBranch !== target.branch) blockers.push("Paseo 与 Git 分支不一致");
 
     const validGit = path === target.path && !target.residual && target.registered;
+    const shouldCheckFiles = validGit && !(options.skipMainWorkingFiles && target.main);
+    const shouldCheckRemote = options.existingRemote === undefined && options.includeRemote !== false &&
+      validGit && !target.main && Boolean(target.branch) && Boolean(target.head);
     const [files, verified, remote, terminals, fingerprint] = await Promise.all([
-      validGit ? workingFiles(target.path).catch(() => null) : null,
+      shouldCheckFiles ? workingFiles(target.path).catch(() => null) : null,
       validGit && !target.main && target.branch
         ? verifyIsolatedWorktree({ cwd: target.path, projectCwd: target.root, expectedBranch: target.branch }).catch(() => null) : null,
-      existingRemote ?? (validGit && !target.main && target.branch && target.head
-        ? lookupRemote(target.root, target.branch, target.head).catch(() => unknownRemote) : unknownRemote),
+      options.existingRemote ?? (shouldCheckRemote
+        ? resolveRemoteWithDeadline(
+          () => lookupRemote(target.root, target.branch!, target.head!, options.cache),
+          options.remoteDeadline,
+          options.onRemoteTimeout,
+        )
+        : unknownRemote),
       owned && owner
         ? Promise.all([paseo.terminals.list({ workspaceId: owner.id }), paseo.terminals.list({ cwd: target.path })])
           .then((pages) => pages.flatMap((page) => page.entries)).catch(() => null) : null,
@@ -212,7 +287,7 @@ export function createWorktreeManager(
     if (!verified || verified.cwd !== target.path || verified.headSha !== target.head || verified.projectCwd !== target.root) {
       blockers.push("隔离 Git Worktree 或 HEAD 无法核验");
     }
-    if (!files || !fingerprint) blockers.push("无法核验本地文件");
+    if ((shouldCheckFiles && !files) || !fingerprint) blockers.push("无法核验本地文件");
     if (files?.operation) blockers.push("Git 操作未完成");
     if (files?.dirty) blockers.push("存在修改、未跟踪或忽略文件");
     if (files?.hidden || files?.submodules) blockers.push("存在隐藏索引状态或子模块");
@@ -246,18 +321,28 @@ export function createWorktreeManager(
     const state = await inventory(paseo, projectId);
     const target = state.targets.find((item) => item.id === id);
     if (!target) throw new Error("Worktree 已不存在或项目已变更，请刷新");
-    return inspect(paseo, state, target, existingRemote);
+    return inspect(paseo, state, target, { existingRemote });
   }
 
   return {
-    async list(paseo: Paseo) {
+    async list(paseo: Paseo, options: ListOptions = {}) {
+      const includeRemote = options.includeRemote ?? true;
+      const remoteTimeoutMs = options.remoteTimeoutMs ?? DEFAULT_LIST_REMOTE_TIMEOUT_MS;
       const state = await inventory(paseo);
-      const rows: WorktreeRow[] = [];
-      for (let index = 0; index < state.targets.length; index += 4) {
-        const checks = await Promise.all(state.targets.slice(index, index + 4).map((target) => inspect(paseo, state, target)));
-        rows.push(...checks.map(({ row }) => row));
-      }
-      return { rows, warnings: state.warnings };
+      const cache = createRemoteEvidenceCache();
+      const remoteDeadline = includeRemote ? Date.now() + remoteTimeoutMs : undefined;
+      let timedOut = false;
+      const checks = await mapConcurrent(state.targets, DEFAULT_LIST_CONCURRENCY, (target) => inspect(paseo, state, target, {
+        includeRemote,
+        skipMainWorkingFiles: true,
+        cache,
+        remoteDeadline,
+        onRemoteTimeout: () => { timedOut = true; },
+      }));
+      const warnings = timedOut
+        ? [...state.warnings, "部分远程状态检查超时，已先显示本地信息；可点击刷新重试"]
+        : state.warnings;
+      return { rows: checks.map(({ row }) => row), warnings };
     },
     async detail(paseo: Paseo, id: string, size: boolean) {
       const { row, target } = await find(paseo, id);
@@ -267,12 +352,13 @@ export function createWorktreeManager(
       const ids = [...new Set(input.ids)];
       if (!input.batch && ids.length !== 1) throw new Error("单项确认只能包含一个 Worktree");
       const state = await inventory(paseo);
+      const cache = createRemoteEvidenceCache();
       const checks: Confirmation["checks"] = [];
       const items = [];
       for (const id of ids) {
         const target = state.targets.find((entry) => entry.id === id);
         if (!target) throw new Error("选择包含已失效的 Worktree，请刷新");
-        const check = await inspect(paseo, state, target);
+        const check = await inspect(paseo, state, target, { cache });
         const { row } = check;
         const reason = row.blockers.join("、") || (input.batch && row.merge !== "merged" ? "批量仅支持已确认合并项" : null);
         const deleteBranch = !reason && check.branchDeletable && input.deleteBranch;
@@ -352,7 +438,7 @@ export function createWorktreeManager(
 
 export function registerWorktrees(server: PluginServerContext, readRuns: () => Promise<FactoryRun[]>) {
   const manager = createWorktreeManager(readRuns);
-  server.handle(listWorktrees, (_input, { paseo }) => manager.list(paseo));
+  server.handle(listWorktrees, (input, { paseo }) => manager.list(paseo, { includeRemote: input.includeRemote }));
   server.handle(inspectWorktree, ({ id, measure }, { paseo }) => manager.detail(paseo, id, measure));
   server.handle(prepareWorktreeCleanup, (input, { paseo }) => manager.prepare(paseo, input));
   server.handle(executeWorktreeCleanup, ({ token }, { paseo }) => manager.execute(paseo, token));

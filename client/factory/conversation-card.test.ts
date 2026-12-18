@@ -107,6 +107,14 @@ function collectText(node: unknown): string {
     .filter((v): v is string => typeof v === "string" && v.length > 0).join(" ");
 }
 
+function findAll(node: unknown, predicate: (vnode: VNode) => boolean, out: VNode[] = []): VNode[] {
+  if (Array.isArray(node)) { for (const c of node) findAll(c, predicate, out); return out; }
+  if (!isVNode(node)) return out;
+  if (predicate(node)) out.push(node);
+  if ("children" in node.props) findAll(node.props.children, predicate, out);
+  return out;
+}
+
 function findPressables(node: unknown, match: string | RegExp, out: VNode[] = []): VNode[] {
   if (Array.isArray(node)) { for (const c of node) findPressables(c, match, out); return out; }
   if (!isVNode(node)) return out;
@@ -171,8 +179,10 @@ function createHarness(opts: {
   const ConversationCard = cardMod.ConversationCard as (props: ConversationCardProps) => unknown;
   return {
     calls,
-    renderCard: (agentId: string, runId = "run-1") =>
-      renderer.render({ type: ConversationCard, props: { agentId, runId, theme }, key: null }),
+    primitives,
+    render: renderer.render,
+    renderCard: (agentId: string, runId = "run-1", activeTheme: PluginHostProps["theme"] = theme) =>
+      renderer.render({ type: ConversationCard, props: { agentId, runId, theme: activeTheme }, key: null }),
     rerender: renderer.rerender,
   };
 }
@@ -235,4 +245,41 @@ test("检查与复核通过后仅提供 keep-branch 安全验收且不清理工�
     { runId: "run-1", expectedRevision: 3, mode: "keep-branch", cleanupWorktree: false },
   ]);
   assert.match(collectText(h.rerender()), /已结束任务 · 已保留分支与工作树/);
+});
+
+test("运行中状态指示在绿色主题 accent 下使用标准蓝，默认 info 徽章保持 accent", () => {
+  const greenTheme: PluginHostProps["theme"] = {
+    colors: { ...theme.colors, accent: "#0F766E" },
+  };
+  const h = createHarness({
+    runs: [makeReviewRun({ phase: "build", status: "running", activeSlot: "builder" })],
+  });
+  const tree = h.renderCard("agent-main", "run-1", greenTheme);
+  const views = findAll(tree, (n) => n.type === "View");
+  const texts = findAll(tree, (n) => n.type === "Text");
+  const flatStyle = (style: unknown): Record<string, unknown> =>
+    Array.isArray(style)
+      ? Object.assign({}, ...style.filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object")))
+      : style && typeof style === "object"
+        ? (style as Record<string, unknown>)
+        : {};
+
+  assert.ok(
+    views.some((v) => flatStyle(v.props.style).borderLeftColor === "#60A5FA"),
+    "Running card left border should use standard status blue",
+  );
+  assert.ok(
+    views.some((v) => {
+      const s = flatStyle(v.props.style);
+      return s.width === 7 && s.height === 7 && s.backgroundColor === "#60A5FA";
+    }),
+    "Running status dot should use standard status blue",
+  );
+  const statusBadgeText = texts.find((n) => collectText(n) === "正在做");
+  assert.equal(flatStyle(statusBadgeText?.props.style).color, "#60A5FA");
+
+  const Badge = h.primitives.Badge as (props: Record<string, unknown>) => unknown;
+  const defaultInfoBadge = h.render({ type: Badge, props: { theme: greenTheme, tone: "info", label: "推荐" }, key: null });
+  const defaultInfoText = findAll(defaultInfoBadge, (n) => n.type === "Text")[0];
+  assert.equal(flatStyle(defaultInfoText?.props.style).color, "#0F766E");
 });
