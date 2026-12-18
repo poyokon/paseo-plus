@@ -5,6 +5,7 @@ import { Text, View } from "react-native";
 import type { BotRecord, BotThreadRef } from "../../shared/bots";
 import { FACTORY_STATUS_LABELS, FACTORY_SLOT_LABELS, type FactoryRun } from "../../shared/factory";
 import { Button, Card, Notice, SegmentedControl, row } from "../ui/primitives";
+import { BotMemoryTab, BotSchedulesTab } from "./management-tabs";
 import { BotIdentity } from "./inbox-pane";
 import { useBotHandle, type Bots } from "./store";
 
@@ -92,16 +93,8 @@ export function InspectorPane({ bot, theme, hostId, runs, openAgent, onEdit, ope
         {run.activeSlot && <Fact theme={theme} label="当前子任务" value={FACTORY_SLOT_LABELS[run.activeSlot]} />}
         <Button theme={theme} label="查看工厂任务" size="sm" onPress={() => openRun(run.id)} />
       </Card>) : <Notice theme={theme} message="此 Bot 暂无关联工厂任务。" />)}
-      {tab === "memory" && <Card theme={theme} compact>
-        <Fact theme={theme} label="记忆配置" value={bot.memory.enabled ? "启用" : "关闭"} />
-        <Fact theme={theme} label="注入字符上限" value={bot.memory.maxInjectedChars} />
-        <Fact theme={theme} label="记忆空间" value={bot.memory.agentMemorySpace || "未设置"} />
-        <Notice theme={theme} message="独立长期记忆工具将在后续阶段接入。" />
-      </Card>}
-      {tab === "schedules" && <Card theme={theme} compact>
-        <Fact theme={theme} label="巡检计划数" value={bot.schedules.length} />
-        <Notice theme={theme} message="定时巡检将在后续阶段接入。" />
-      </Card>}
+      {tab === "memory" && <BotMemoryTab key={bot.id} bot={bot} theme={theme} />}
+      {tab === "schedules" && <BotSchedulesTab key={bot.id} bot={bot} theme={theme} />}
       {tab === "threads" && (bot.threads.length ? [...bot.threads].reverse().map((thread) =>
         <ThreadPreview key={thread.agentId} theme={theme} thread={thread} hostId={hostId}
           active={thread.agentId === bot.activeAgentId} openAgent={openAgent} readHandoff={(file) => readHandoff({ id: bot.id, file })} />

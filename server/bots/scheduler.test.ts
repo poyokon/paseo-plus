@@ -1,0 +1,152 @@
+import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, test, type TestContext } from "node:test";
+import type { PluginHandlerContext } from "@getpaseo/plugin/server";
+import { registerLocalTs } from "../../test-support/local-ts.mjs";
+
+const loader = registerLocalTs();
+after(() => loader.deregister());
+const { parseBotCron, nextBotCron } = await import("../../shared/bot-cron");
+const { BOT_ID_METADATA_KEY, botRecordSchema, botScheduleEditSchema } = await import("../../shared/bots");
+const { BotScheduler, BOT_SCHEDULE_MARKER, inBotQuietHours } = await import("./scheduler");
+const { BotStore } = await import("./store");
+const { createBotAutonomy } = await import("./autonomy");
+
+const time = (value: string) => Date.parse(value);
+const start = time("2026-01-31T23:58:00Z");
+const draft = { name: "Check", kind: "interval" as const, intervalMs: 60_000, prompt: "Read status" };
+
+async function fixture(t: TestContext) {
+  const root = await mkdtemp(join(tmpdir(), "bot-scheduler-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const file = join(root, "bots.json");
+  const store = new BotStore(file, root);
+  const bot = botRecordSchema.parse({
+    id: "bot", name: "Bot", roleTitle: "", avatar: { kind: "icon", value: "Bot", accent: "#112233" },
+    persona: { systemPrompt: "", tone: "" }, runtime: { provider: "codex", model: "test" },
+    scope: { mode: "home_only", projectIds: [] }, activeAgentId: "agent",
+    createdAt: new Date(start).toISOString(), updatedAt: new Date(start).toISOString(),
+  });
+  await store.transaction((bots) => { bots.push(bot); });
+  let now = start;
+  let status = "idle";
+  let unref = 0;
+  const sent: Array<{ message: string; messageId: string }> = [];
+  const notices: Array<{ title: string; body: string }> = [];
+  const activeTimers = new Set<NodeJS.Timeout>();
+  const autonomy = createBotAutonomy(() => now);
+  const timers = {
+    setTimeout(_fire: () => void, _delay: number) {
+      const timer = { unref: () => { ++unref; } } as NodeJS.Timeout;
+      activeTimers.add(timer);
+      return timer;
+    },
+    clearTimeout(timer: number | NodeJS.Timeout) { if (typeof timer === "object") activeTimers.delete(timer); },
+  };
+  const paseo = {
+    agents: { ref(id: string) {
+      assert.equal(id, "agent");
+      return {
+        refresh: async () => ({ agent: { id, status, metadata: { [BOT_ID_METADATA_KEY]: bot.id } } }),
+        async send(message: string, { messageId }: { messageId: string }) {
+          assert.equal(autonomy.getAutomatedTurn(id)?.messageId, messageId);
+          assert.equal(autonomy.getAutomatedTurn(id)?.kind, "schedule");
+          sent.push({ message, messageId });
+        },
+      };
+    } },
+  } as unknown as PluginHandlerContext["paseo"];
+  function scheduler(store: InstanceType<typeof BotStore>) {
+    const scheduler = new BotScheduler(store, autonomy, { async send(input) {
+      notices.push(input);
+      throw new Error("Notification temporarily unavailable");
+    } }, () => now, timers);
+    scheduler.observe(paseo);
+    t.after(() => scheduler.close());
+    return scheduler;
+  }
+  return {
+    bot, store, file, root, scheduler, paseo, sent, notices, activeTimers, unref: () => unref,
+    setBusy: () => { status = "running"; }, advance: (ms: number) => { now += ms; },
+  };
+}
+
+test("five-field cron validates list, ranges, steps and impossible dates", () => {
+  const expression = "*/15 1-9/2,22 * 1-12 0,6-7";
+  assert.ok(parseBotCron(expression));
+  assert.equal(nextBotCron("0 0 1 * *", start), time("2026-02-01T00:00:00Z"));
+  assert.equal(nextBotCron("0 0 29 2 *", start), time("2028-02-29T00:00:00Z"));
+  assert.equal(nextBotCron("0 0 * * 7", start), time("2026-02-01T00:00:00Z"));
+  assert.equal(nextBotCron("0 0 2 * 7", start), time("2026-02-01T00:00:00Z"));
+  assert.equal(nextBotCron("0 0 31 2 *", start), undefined);
+  for (const cron of ["* * * *", "60 * * * *", "*/0 * * * *", "1-0 * * * *", "0 0 31 2 *", "0 24 * * *", "* * * * 8"]) {
+    assert.equal(botScheduleEditSchema.safeParse({ ...draft, kind: "cron", cron }).success, false, cron);
+  }
+  assert.equal(botScheduleEditSchema.safeParse({ ...draft, intervalMs: 59_999 }).success, false);
+  assert.equal(botScheduleEditSchema.safeParse(draft).success, true);
+});
+
+test("quiet hours support midnight and are start inclusive, end exclusive", () => {
+  const quiet = { start: "23:00", end: "08:00" };
+  for (const timestamp of ["2026-01-31T23:00:00Z", "2026-02-01T00:00:00Z", "2026-02-01T07:59:00Z"]) {
+    assert.ok(inBotQuietHours(quiet, time(timestamp)));
+  }
+  assert.ok(!inBotQuietHours(quiet, time("2026-02-01T08:00:00Z")));
+  assert.ok(!inBotQuietHours({ start: "08:00", end: "08:00" }, start));
+  assert.ok(inBotQuietHours({ start: "08:00", end: "19:00" }, time("2026-02-01T08:00:00Z")));
+});
+
+test("schedules use one unref timer; dispatch, results and disabled state persist", async (t) => {
+  const f = await fixture(t);
+  const scheduler = f.scheduler(f.store);
+  await f.store.transaction(() => {});
+  assert.equal(f.activeTimers.size, 0);
+  const rule = await scheduler.upsert(f.bot.id, { ...draft, notifyOnResult: true });
+  assert.equal(f.activeTimers.size, 1);
+  assert.ok(f.unref() > 0);
+  f.advance(60_000);
+  await Promise.all([scheduler.tick(), scheduler.tick()]);
+  assert.equal(f.sent.length, 1);
+  assert.ok(f.sent[0].message.startsWith(BOT_SCHEDULE_MARKER));
+  assert.match(f.sent[0].message, /只读/);
+  assert.equal((await f.store.read())[0].schedules[0].lastStatus, "queued");
+  await scheduler.finish("agent", f.sent[0].messageId, { kind: "completed" });
+  const persisted = (await new BotStore(f.file, f.root).read())[0].schedules[0];
+  assert.equal(persisted.lastStatus, "completed");
+  assert.equal(persisted.nextRunAt, "2026-02-01T00:00:00.000Z");
+  assert.equal(f.notices.length, 1);
+  assert.doesNotMatch(f.notices[0].body, /Read status/);
+  await scheduler.toggle(f.bot.id, rule.id, false);
+  await assert.rejects(scheduler.runNow(f.bot.id, rule.id, f.paseo), /停用/);
+  assert.equal(f.activeTimers.size, 0);
+  await scheduler.toggle(f.bot.id, rule.id, true);
+  scheduler.close();
+  assert.equal(f.activeTimers.size, 0);
+  await scheduler.tick();
+  assert.equal(f.sent.length, 1);
+});
+
+test("reloaded schedules skip or make up once, with quiet hours and busy checks", async (t) => {
+  const f = await fixture(t);
+  const first = f.scheduler(f.store);
+  await first.upsert(f.bot.id, { ...draft, name: "skip" });
+  const once = await first.upsert(f.bot.id, { ...draft, name: "once", missedPolicy: "run_once" });
+  await first.upsert(f.bot.id, { ...draft, name: "quiet", quietHours: { start: "23:00", end: "08:00" }, missedPolicy: "run_once" });
+  first.close();
+  f.advance(10 * 60_000);
+  const reloadedStore = new BotStore(f.file, f.root);
+  const second = f.scheduler(reloadedStore);
+  await second.tick();
+  await second.tick();
+  assert.equal(f.sent.length, 1);
+  assert.deepEqual((await reloadedStore.read())[0].schedules.map(({ lastStatus }) => lastStatus), ["skipped_missed", "queued", "skipped_quiet"]);
+  await second.finish("agent", f.sent[0].messageId, { kind: "completed" });
+  f.setBusy();
+  assert.equal((await second.runNow(f.bot.id, once.id, f.paseo)).lastStatus, "skipped_busy");
+  assert.equal(f.sent.length, 1);
+  await second.upsert(f.bot.id, { ...draft, id: once.id, skipIfBusy: false });
+  assert.equal((await second.runNow(f.bot.id, once.id, f.paseo)).lastStatus, "queued");
+  assert.equal(f.sent.length, 2);
+});

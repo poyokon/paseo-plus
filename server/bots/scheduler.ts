@@ -1,0 +1,303 @@
+import { randomUUID } from "node:crypto";
+import { setTimeout, clearTimeout } from "node:timers";
+import type { PluginHandlerContext, PluginNotifications, PluginTurnOutcome } from "@getpaseo/plugin/server";
+import { nextBotCron } from "../../shared/bot-cron";
+import { BOT_ID_METADATA_KEY, botScheduleSchema, botScheduleEditSchema, isExcludedBotSession, type BotRecord, type BotSchedule } from "../../shared/bots";
+import type { createBotAutonomy } from "./autonomy";
+import { isBusyBotThread } from "./handoff";
+import type { BotStore } from "./store";
+
+type Paseo = PluginHandlerContext["paseo"];
+type Status = NonNullable<BotSchedule["lastStatus"]>;
+type Rule = Pick<BotSchedule, "cron" | "kind" | "intervalMs">;
+export const BOT_SCHEDULE_MARKER = "[paseo-plus:bot-schedule]";
+const MAX_TIMER_DELAY = 2_147_483_647;
+type Timer = number | NodeJS.Timeout;
+const defaultTimers = {
+  setTimeout: (run: () => void, delay: number): Timer => setTimeout(run, delay),
+  clearTimeout: (timer: Timer) => clearTimeout(timer),
+};
+const PENDING_TIMEOUT = 24 * 60 * 60_000;
+
+function nextTime(rule: Rule, now: number, anchor = now) {
+  if (rule.kind === "cron") return new Date(nextBotCron(rule.cron!, now)!).toISOString();
+  const interval = rule.intervalMs!;
+  return new Date(anchor + (Math.floor((now - anchor) / interval) + 1) * interval).toISOString();
+}
+
+export function inBotQuietHours(hours: BotSchedule["quietHours"], now: number) {
+  if (!hours || hours.start === hours.end) return false;
+  const time = new Date(now).toISOString().slice(11, 16);
+  return hours.start < hours.end ? time >= hours.start && time < hours.end
+    : time >= hours.start || time < hours.end;
+}
+
+function findBot(bots: BotRecord[], id: string) {
+  const bot = bots.find((bot) => bot.id === id);
+  if (!bot) throw new Error("Bot 已不存在");
+  return bot;
+}
+
+function findSchedule(bot: BotRecord, id: string) {
+  const schedule = bot.schedules.find((schedule) => schedule.id === id);
+  if (!schedule) throw new Error("巡检计划已不存在");
+  return schedule;
+}
+
+export class BotScheduler {
+  private snapshot: BotRecord[] = [];
+  private paseo?: Paseo;
+  private recoveryBefore = 0;
+  private recovery?: Promise<void>;
+  private timer?: Timer;
+  private running?: Promise<void>;
+  private disposed = false;
+  private readonly unsubscribe: () => void;
+
+  private readonly store: BotStore;
+  private readonly autonomy: ReturnType<typeof createBotAutonomy>;
+  private readonly notifications?: PluginNotifications;
+  private readonly now: () => number;
+  private readonly timers: typeof defaultTimers;
+
+  constructor(
+    store: BotStore,
+    autonomy: ReturnType<typeof createBotAutonomy>,
+    notifications?: PluginNotifications,
+    now = Date.now,
+    timers = defaultTimers,
+  ) {
+    this.store = store;
+    this.autonomy = autonomy;
+    this.notifications = notifications;
+    this.now = now;
+    this.timers = timers;
+    this.unsubscribe = store.subscribe((bots) => this.refresh(bots));
+  }
+
+  observe(paseo: Paseo) {
+    if (this.disposed) return Promise.resolve();
+    if (this.recovery) return this.recovery;
+    this.paseo = paseo;
+    this.recoveryBefore = this.now();
+    this.recovery = this.store.transaction((bots) => {
+      if (this.disposed) return;
+      for (const bot of bots) {
+        for (const rule of bot.schedules) {
+          const pending = rule.pendingRun;
+          if (pending) this.autonomy.markAutomatedTurn(pending.agentId, { messageId: pending.messageId, botId: bot.id, kind: "schedule" });
+        }
+      }
+      this.refresh(bots);
+    }).catch(() => {
+      console.warn("[bots] 无法恢复巡检计划");
+    });
+    return this.recovery;
+  }
+
+  private refresh(bots: BotRecord[]) {
+    this.snapshot = bots;
+    this.arm();
+  }
+
+  private arm(minDelay = 0) {
+    if (this.timer) this.timers.clearTimeout(this.timer);
+    this.timer = undefined;
+    if (this.disposed || !this.paseo || this.running) return;
+    let next = Infinity;
+    for (const bot of this.snapshot) {
+      for (const rule of bot.schedules) {
+        if (rule.enabled) next = Math.min(next, rule.nextRunAt ? Date.parse(rule.nextRunAt) : this.now());
+      }
+    }
+    if (!Number.isFinite(next)) return;
+    const delay = Math.max(minDelay, Math.min(MAX_TIMER_DELAY, next - this.now()));
+    this.timer = this.timers.setTimeout(() => {
+      this.timer = undefined;
+      void this.tick().catch(() => console.warn("[bots] 无法更新巡检计划"));
+    }, delay);
+    if (typeof this.timer === "object") this.timer.unref();
+  }
+
+  tick() {
+    if (this.running) return this.running;
+    if (!this.paseo || this.disposed) return Promise.resolve();
+    let retryDelay = 0;
+    this.running = this.runDue(this.paseo).catch((error: unknown) => {
+      retryDelay = 60_000;
+      throw error;
+    }).finally(() => {
+      this.running = undefined;
+      this.arm(retryDelay);
+    });
+    return this.running;
+  }
+
+  private async runDue(paseo: Paseo) {
+    const now = this.now();
+    for (const bot of await this.store.read()) {
+      for (const rule of bot.schedules) {
+        if (this.disposed) return;
+        if (!rule.enabled || (rule.nextRunAt && Date.parse(rule.nextRunAt) > now)) continue;
+        await this.trigger(bot.id, rule.id, paseo, rule);
+      }
+    }
+  }
+
+  upsert(id: string, draft: Parameters<typeof botScheduleEditSchema.parse>[0]) {
+    const input = botScheduleEditSchema.parse(draft);
+    const intervalMs = input.kind === "interval" ? input.intervalMs : undefined;
+    const cron = input.kind === "cron" ? input.cron : undefined;
+    return this.store.transaction((bots) => {
+      const bot = findBot(bots, id);
+      const previous = input.id ? findSchedule(bot, input.id) : undefined;
+      if (!previous && bot.schedules.length >= 100) throw new Error("此 Bot 已达到 100 个巡检计划上限");
+      const now = this.now();
+      const sameTiming = previous?.kind === input.kind && previous.intervalMs === intervalMs && previous.cron === cron;
+      const schedule = botScheduleSchema.parse({
+        ...previous, ...input, intervalMs, cron, id: previous?.id ?? randomUUID(), updatedAt: new Date(now).toISOString(),
+        nextRunAt: input.enabled ? (sameTiming && previous.enabled && previous.nextRunAt || nextTime(input, now)) : null,
+      });
+      if (previous) bot.schedules[bot.schedules.indexOf(previous)] = schedule;
+      else bot.schedules.push(schedule);
+      return schedule;
+    });
+  }
+
+  toggle(id: string, scheduleId: string, enabled: boolean) {
+    return this.store.transaction((bots) => {
+      const rule = findSchedule(findBot(bots, id), scheduleId);
+      if (rule.enabled !== enabled) {
+        const now = this.now();
+        rule.enabled = enabled;
+        rule.updatedAt = new Date(now).toISOString();
+        rule.nextRunAt = enabled ? nextTime(rule, now) : null;
+      }
+      return rule;
+    });
+  }
+
+  delete(id: string, scheduleId: string) {
+    return this.store.transaction((bots) => {
+      const bot = findBot(bots, id);
+      const remaining = bot.schedules.filter((rule) => rule.id !== scheduleId);
+      const deleted = remaining.length !== bot.schedules.length;
+      bot.schedules = remaining;
+      return { deleted };
+    });
+  }
+
+  async runNow(id: string, scheduleId: string, paseo: Paseo) {
+    this.observe(paseo);
+    const result = await this.trigger(id, scheduleId, paseo);
+    if (!result) throw new Error("巡检计划已停用或不存在");
+    return result;
+  }
+
+  private async trigger(id: string, scheduleId: string, paseo: Paseo, due?: BotSchedule) {
+    const claim = await this.store.transaction((bots) => {
+      const bot = bots.find((entry) => entry.id === id);
+      const rule = bot?.schedules.find((entry) => entry.id === scheduleId);
+      if (this.disposed || !bot || !rule?.enabled ||
+          (due && (rule.nextRunAt !== due.nextRunAt || rule.updatedAt !== due.updatedAt))) return;
+      const now = this.now();
+      const dueTime = rule.nextRunAt ? Date.parse(rule.nextRunAt) : null;
+      if (due && dueTime !== null && dueTime > now) return;
+      if (due) rule.nextRunAt = nextTime(rule, now, dueTime ?? now);
+      function status(lastStatus: Status) {
+        rule!.lastStatus = lastStatus;
+        rule!.lastError = null;
+        return { rule: rule! };
+      }
+      const pending = rule.pendingRun && now - Date.parse(rule.lastRunAt ?? "") < PENDING_TIMEOUT;
+      if (due && dueTime === null) return { rule };
+      if (pending) return { rule };
+      delete rule.pendingRun;
+      if (due && dueTime! < this.recoveryBefore && rule.missedPolicy === "skip") return status("skipped_missed");
+      if (inBotQuietHours(rule.quietHours, now)) return status("skipped_quiet");
+      if (!bot.activeAgentId) return status("skipped_unavailable");
+      if (rule.skipIfBusy && bot.schedules.some((other) => other.pendingRun?.agentId === bot.activeAgentId &&
+          now - Date.parse(other.lastRunAt ?? "") < PENDING_TIMEOUT)) return status("skipped_busy");
+
+      const agentId = bot.activeAgentId;
+      const messageId = randomUUID();
+      const previousRunAt = rule.lastRunAt;
+      rule.lastRunAt = new Date(now).toISOString();
+      rule.lastStatus = "queued";
+      rule.lastError = null;
+      rule.pendingRun = { agentId, messageId };
+      return { rule, dispatch: { agentId, messageId, previousRunAt } };
+    });
+    if (!claim?.dispatch) return claim?.rule;
+    const { agentId, messageId, previousRunAt } = claim.dispatch;
+    const handle = paseo.agents.ref(agentId);
+    let status: Status;
+    try {
+      const agent = (await handle.refresh())?.agent;
+      const bot = (await this.store.read()).find((bot) => bot.id === id);
+      const current = bot?.schedules.find((rule) => rule.id === scheduleId);
+      if (this.disposed || !current?.enabled || current.updatedAt !== claim.rule.updatedAt || current.pendingRun?.messageId !== messageId ||
+          bot?.activeAgentId !== agentId || !agent || agent.archivedAt || agent.status === "closed" ||
+          isExcludedBotSession(agent) || agent.metadata?.[BOT_ID_METADATA_KEY] !== id) {
+        status = "skipped_unavailable";
+      } else if (inBotQuietHours(current.quietHours, this.now())) {
+        status = "skipped_quiet";
+      } else if (current.skipIfBusy && isBusyBotThread(agent)) {
+        status = "skipped_busy";
+      } else {
+        this.autonomy.markAutomatedTurn(agentId, { botId: id, messageId, kind: "schedule" });
+        await handle.send(
+          `${BOT_SCHEDULE_MARKER}\n自动巡检轮次。仅做只读检查和汇报，不得 push、merge、创建 PR、部署、验收、归档或扩大权限。需要写操作时请请求用户确认。\n\n${current.prompt}`,
+          { activeTurnBehavior: "queue", messageId },
+        );
+        return current;
+      }
+    } catch {
+      this.autonomy.clearAutomatedTurn(agentId, messageId);
+      status = "failed";
+    }
+    return await this.store.transaction((bots) => {
+      const rule = bots.find((bot) => bot.id === id)?.schedules.find((rule) => rule.id === scheduleId);
+      if (!rule || rule.pendingRun?.messageId !== messageId) return rule;
+      delete rule.pendingRun;
+      rule.lastStatus = status;
+      rule.lastError = status === "failed" ? "无法发送巡检消息" : null;
+      if (status !== "failed") rule.lastRunAt = previousRunAt;
+      return rule;
+    }) ?? claim.rule;
+  }
+
+  async finish(agentId: string, messageId: string, outcome: PluginTurnOutcome) {
+    if (this.disposed) return;
+    this.autonomy.clearAutomatedTurn(agentId, messageId);
+    const result = await this.store.transaction((bots) => {
+      for (const bot of bots) {
+        const rule = bot.schedules.find(({ pendingRun }) => pendingRun?.agentId === agentId && pendingRun.messageId === messageId);
+        if (!rule) continue;
+        delete rule.pendingRun;
+        rule.lastStatus = outcome.kind === "completed" ? "completed" : "failed";
+        rule.lastError = outcome.kind === "failed" ? "巡检执行失败" : outcome.kind === "canceled" ? "巡检已取消" : null;
+        return { notify: rule.notifyOnResult, completed: outcome.kind === "completed" };
+      }
+    });
+    if (!this.disposed && result?.notify) {
+      try {
+        await this.notifications?.send({
+          title: "Bot 巡检结果",
+          body: result.completed ? "定时巡检已完成。" : "定时巡检未完成，请查看会话。",
+          key: messageId,
+          open: { type: "agent", agentId },
+        });
+      } catch {
+        return;
+      }
+    }
+  }
+
+  close() {
+    this.disposed = true;
+    this.unsubscribe();
+    if (this.timer) this.timers.clearTimeout(this.timer);
+    this.timer = undefined;
+  }
+}

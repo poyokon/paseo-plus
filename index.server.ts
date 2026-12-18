@@ -36,7 +36,6 @@ export default function contribute(server: PluginServerContext) {
   const cleanupAutoTitle = registerAutoTitle(server, {
     readBackendSettings: () => readNextPromptSettings(),
   });
-  const cleanupAutoReview = registerAutoReview(server);
   const cleanupCodexReadSync = registerCodexReadSync(server);
   const fingerprint = registerFingerprint(server, () => readNextPromptSettings());
   const tokenStats = registerTokenStats(server);
@@ -60,6 +59,7 @@ export default function contribute(server: PluginServerContext) {
     claimFactoryRuns: (agentId, botId) => cleanupFactory.claimFactoryRuns(agentId, botId),
     factorySummary: (botId, agentId) => cleanupFactory.botTaskSummary(botId, agentId),
   });
+  const cleanupAutoReview = registerAutoReview(server, undefined, undefined, undefined, cleanupBots.isInspection);
   const cleanupFactory = registerFactory(server, { bots: cleanupBots.bridge });
   const stopBotRouting = cleanupBots.subscribe(cleanupFactory.refreshBotNotifications);
   const cleanupQuickChoices = registerQuickChoices(server);

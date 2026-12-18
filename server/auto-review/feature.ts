@@ -142,6 +142,7 @@ function limited({ denied }: Session) {
 
 export function registerAutoReview(
   server: PluginServerContext, review?: Reviewer, timeoutMs = 30_000, backend = guardianBackend(),
+  isBotInspection = (_agentId: string) => false,
 ) {
   const settings = server.registerSettings(autoReviewSettings);
   const jobs = new Map<string, Job>();
@@ -523,7 +524,9 @@ export function registerAutoReview(
   }
 
   const stops = [
-    server.addHook("agent.permission.before", handlePermission),
+    server.addHook("agent.permission.before", async (event, context) => {
+      if (!isBotInspection(event.agent.id)) await handlePermission(event, context);
+    }),
     server.addHook("agent.permission.after", async ({ agent, requestId, resolution }) => {
       const job = jobs.get(agent.id + "\0" + requestId);
       if (!job) return;

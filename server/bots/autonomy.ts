@@ -4,30 +4,35 @@ export interface AutomatedTurn {
   botId: string;
   messageId: string;
   turnId?: string;
+  kind?: "schedule";
 }
 
 export function createBotAutonomy(now = Date.now, ttlMs = 600_000) {
   type State = {
     marks: Map<string, AutomatedTurn & { expiresAt: number }>;
-    turnId?: string;
-    manual?: boolean;
+    turn?: { id: string; candidates: string[] };
   };
   const states = new Map<string, State>();
   function liveState(agentId: string) {
     const state = states.get(agentId);
     if (!state) return;
     for (const [id, mark] of state.marks) {
-      if (mark.expiresAt <= now()) state.marks.delete(id);
+      const activeSchedule = mark.kind === "schedule" && mark.turnId !== undefined && mark.turnId === state.turn?.id;
+      if (mark.expiresAt <= now() && !activeSchedule) state.marks.delete(id);
     }
-    if (state.marks.size) return state;
+    if (state.marks.size || state.turn) return state;
     states.delete(agentId);
+  }
+
+  function newMark(info: AutomatedTurn) {
+    return { ...info, expiresAt: now() + (info.kind === "schedule" ? 24 * 60 * 60_000 : ttlMs) };
   }
 
   return {
     markAutomatedTurn(agentId: string, info: AutomatedTurn) {
       for (const id of states.keys()) liveState(id);
       const state: State = states.get(agentId) ?? { marks: new Map() };
-      state.marks.set(info.messageId, { ...info, expiresAt: now() + ttlMs });
+      state.marks.set(info.messageId, newMark(info));
       states.set(agentId, state);
     },
     clearAutomatedTurn(agentId: string, messageId?: string) {
@@ -37,36 +42,46 @@ export function createBotAutonomy(now = Date.now, ttlMs = 600_000) {
         liveState(agentId);
       }
     },
+    hasAutomatedTurn(agentId: string) {
+      return Boolean(liveState(agentId)?.marks.size);
+    },
     getAutomatedTurn(agentId: string) {
       const state = liveState(agentId);
-      if (!state || state.manual) return;
-      return [...state.marks.values()].find((mark) => mark.turnId === state.turnId) ?? state.marks.values().next().value;
-    },
-    beginTurn(agentId: string, turnId: string | null) {
-      const state = liveState(agentId);
-      if (state) {
-        state.turnId = turnId ?? undefined;
-        state.manual = false;
-      }
-    },
-    identifyTurn(agentId: string, turnId: string, messageId: string) {
-      const state = liveState(agentId);
-      if (!state || state.turnId !== turnId) return;
-      const mark = state.marks.get(messageId);
-      if (mark) mark.turnId = turnId;
-      else state.manual = true;
-    },
-    finishTurn(agentId: string, turnId: string, messageId?: string) {
-      const state = liveState(agentId);
       if (!state) return;
-      for (const mark of state.marks.values()) {
-        if (mark.turnId === turnId || mark.messageId === messageId) state.marks.delete(mark.messageId);
+      if (!state.turn) return state.marks.values().next().value;
+      for (const id of state.turn.candidates) {
+        const mark = state.marks.get(id);
+        if (mark) return mark;
       }
-      if (state.turnId === turnId) {
-        state.turnId = undefined;
-        state.manual = false;
+    },
+    beginTurn(agentId: string, turnId: string) {
+      const state: State = liveState(agentId) ?? { marks: new Map() };
+      if (state.turn?.id === turnId) return;
+      state.turn = {
+        id: turnId,
+        candidates: [...state.marks.values()].filter((mark) => !mark.turnId).map((mark) => mark.messageId),
+      };
+      states.set(agentId, state);
+    },
+    identifyTurn(agentId: string, turnId: string, messageId: string, recovered?: Pick<AutomatedTurn, "botId" | "kind">) {
+      const state = liveState(agentId);
+      if (!state?.turn || state.turn.id !== turnId) return;
+      let mark = state.marks.get(messageId);
+      if (!mark && recovered) {
+        mark = newMark({ ...recovered, messageId });
+        state.marks.set(messageId, mark);
       }
+      if (mark) mark.turnId = turnId;
+      state.turn.candidates = mark ? [messageId] : [];
+    },
+    finishTurn(agentId: string, turnId: string) {
+      const state = states.get(agentId);
+      if (!state) return;
+      const mark = [...state.marks.values()].find((mark) => mark.turnId === turnId);
+      if (mark) state.marks.delete(mark.messageId);
+      if (state.turn?.id === turnId) state.turn = undefined;
       liveState(agentId);
+      return mark;
     },
   };
 }

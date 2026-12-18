@@ -3,7 +3,7 @@ import type { PluginTheme } from "@getpaseo/plugin";
 import { Modal, TextInput } from "@getpaseo/plugin/client/ui";
 import { useState, type ReactNode } from "react";
 import { Switch, Text, View } from "react-native";
-import { BOT_AVATAR_ICONS, BOT_DEFAULT_ACTIONS, allowsBotProject, botAutonomySchema, botDraftSchema, type BotDraft, type BotRecord } from "../../shared/bots";
+import { BOT_AVATAR_ICONS, BOT_DEFAULT_ACTIONS, allowsBotProject, botAutonomySchema, botDraftSchema, botMemorySettingsSchema, type BotDraft, type BotRecord } from "../../shared/bots";
 import { Button, SegmentedControl, row } from "../ui/primitives";
 
 type Theme = { theme: PluginTheme };
@@ -46,6 +46,7 @@ export function BotForm({ theme, hostId, initial, onSave, onDelete, children, su
 }) {
   const [draft, setDraft] = useState(initial);
   const [ratio, setRatio] = useState(String((initial.autonomy?.autoHandoffOnContextRatio ?? 0.85) * 100));
+  const [memoryBudget, setMemoryBudget] = useState(String(initial.memory?.maxInjectedChars ?? 4000));
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
@@ -56,6 +57,7 @@ export function BotForm({ theme, hostId, initial, onSave, onDelete, children, su
     where: (ws) => workspacesVisible && !ws.background && allowsBotProject(draft.scope, ws.project.id),
   });
   const autonomy = botAutonomySchema.parse(draft.autonomy ?? {});
+  const memory = { ...botMemorySettingsSchema.parse({}), ...draft.memory };
   const set = <K extends keyof BotDraft>(field: K, value: BotDraft[K]) => setDraft((current) => ({ ...current, [field]: value }));
 
   async function run(operation: () => Promise<void>) {
@@ -75,10 +77,11 @@ export function BotForm({ theme, hostId, initial, onSave, onDelete, children, su
   function submit() {
     const result = botDraftSchema.safeParse({
       ...draft,
+      memory: { ...memory, maxInjectedChars: memoryBudget.trim() ? Number(memoryBudget) : NaN },
       autonomy: { ...autonomy, autoHandoffOnContextRatio: ratio.trim() ? Number(ratio) / 100 : NaN },
     });
     if (!result.success) {
-      setError("请检查昵称、头像、模型配置及 0–100% 的续接提醒阈值");
+      setError("请检查昵称、头像、模型配置、记忆配置及 0–100% 的续接提醒阈值");
       return;
     }
     void run(() => onSave(result.data));
@@ -156,6 +159,14 @@ export function BotForm({ theme, hostId, initial, onSave, onDelete, children, su
       <Switch accessibilityLabel="置顶" value={draft.pinned ?? false} onValueChange={(value) => set("pinned", value)} />
       <Text style={{ color: theme.colors.foreground }}>置顶</Text>
     </View>
+    <View style={row}>
+      <Switch accessibilityLabel="注入长期记忆" value={memory.enabled}
+        onValueChange={(enabled) => set("memory", { ...memory, enabled })} />
+      <Text style={{ color: theme.colors.foreground }}>注入长期记忆</Text>
+    </View>
+    <BotField theme={theme} label="记忆注入字符上限" value={memoryBudget} onChangeText={setMemoryBudget} numeric />
+    <BotField theme={theme} label="记忆空间（可选）" value={memory.agentMemorySpace ?? ""}
+      onChangeText={(value) => set("memory", { ...memory, agentMemorySpace: value.trim() ? value : null })} />
     {children}
     {error && <Text accessibilityRole="alert" style={{ color: theme.colors.statusDanger }}>{error}</Text>}
     <View style={row}>

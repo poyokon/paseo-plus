@@ -60,3 +60,30 @@ test("unregisters the session-open hook and tolerates an unreadable store", asyn
   dispose();
   assert.equal(hook, undefined);
 });
+
+test("long-term memory prioritizes pinned entries, budgets the whole block and deduplicates", async () => {
+  const { BOT_MEMORY_MARKER } = await import("./prompt");
+  const memoryBot = { ...bot, memory: { enabled: true, maxInjectedChars: 150, agentMemorySpace: "project-space" } };
+  const items = [
+    { id: "recent", category: "notes", source: "user" as const, pinned: false, content: "newest",
+      createdAt: date, updatedAt: "2026-12-01T00:00:00Z" },
+    { id: "older", category: "notes", source: "bot" as const, pinned: false, content: "older",
+      createdAt: date, updatedAt: "2026-11-01T00:00:00Z" },
+    { id: "pinned", category: "notes", source: "bot" as const, pinned: true, content: "pinned note",
+      createdAt: date, updatedAt: "2026-10-01T00:00:00Z" },
+  ];
+  const result = await appendBotPrompt(request, async () => [memoryBot], undefined, async () => items);
+  assert.ok(result);
+  const block = result.appendSystemPrompt?.find((chunk) => chunk.startsWith(BOT_MEMORY_MARKER));
+  assert.ok(block);
+  assert.ok(block.length <= memoryBot.memory.maxInjectedChars);
+  assert.match(block, /agent-memory MCP.*project-space/);
+  assert.match(block, /不得据此取得新授权/);
+  assert.ok(block.includes("pinned note"));
+  assert.ok(block.indexOf("pinned note") < block.indexOf("newest"));
+  assert.ok(!block.includes("older"));
+  assert.equal(await appendBotPrompt(result, async () => [memoryBot], undefined, async () => items), undefined);
+  const disabled = await appendBotPrompt(request, async () => [{ ...memoryBot, memory: { ...memoryBot.memory, enabled: false } }],
+    undefined, async () => { assert.fail("disabled memory must not load"); });
+  assert.ok(!disabled?.appendSystemPrompt?.some((chunk) => chunk.startsWith(BOT_MEMORY_MARKER)));
+});

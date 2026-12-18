@@ -2,7 +2,7 @@ import { lstat, mkdir, open, readFile } from "node:fs/promises";
 import { constants } from "node:fs";
 import { isAbsolute, join, parse, relative, resolve, sep } from "node:path";
 import { z } from "zod";
-import { botIdSchema, botRecordSchema, type BotRecord } from "../../shared/bots";
+import { botIdSchema, botRecordSchema, botMemoryListSchema, type BotMemoryItem, type BotRecord } from "../../shared/bots";
 import { pluginDataDir, pluginDataFile, writeJsonAtomic, writeTextAtomic } from "../data-dir";
 
 const fileSchema = z.object({ version: z.literal(1), bots: z.array(botRecordSchema) }).refine(({ bots }) => {
@@ -131,6 +131,33 @@ export class BotStore {
     if (!(await lstat(path)).isDirectory()) throw new Error("Bot 目录不是普通目录");
   }
 
+  async readMemory(id: string): Promise<BotMemoryItem[]> {
+    try {
+      const path = join(await this.botDirectory(id, null, false), "memory-items.json");
+      if (!(await lstat(path)).isFile()) throw new Error("Bot 记忆必须是普通文件");
+      const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+      try {
+        const stat = await handle.stat();
+        if (!stat.isFile() || stat.size > 4_000_000) throw new Error("Bot 记忆文件无效");
+        return botMemoryListSchema.parse(JSON.parse(await handle.readFile("utf8"))).items;
+      } finally {
+        await handle.close();
+      }
+    } catch (error) {
+      if (missing(error)) return [];
+      throw new Error("无法读取 Bot 记忆，请检查文件格式和目录", { cause: error });
+    }
+  }
+
+  async writeMemory(id: string, items: BotMemoryItem[]) {
+    const path = join(await this.botDirectory(id, null, true), "memory-items.json");
+    const stat = await lstat(path).catch((error: unknown) => {
+      if (!missing(error)) throw error;
+    });
+    if (stat && !stat.isFile()) throw new Error("Bot 记忆必须是普通文件");
+    await writeJsonAtomic(path, botMemoryListSchema.parse({ items }));
+  }
+
   handoffsDir(id: string) {
     return this.botDirectory(id, "handoffs", true);
   }
@@ -161,12 +188,12 @@ export class BotStore {
     if (!/^[0-9TZ-]{24}-[a-f0-9-]{36}\.md$/.test(file)) throw new Error("交接摘要文件名无效");
   }
 
-  private async botDirectory(id: string, leaf: string, create: boolean): Promise<string> {
+  private async botDirectory(id: string, leaf: string | null, create: boolean): Promise<string> {
     const safeId = botIdSchema.parse(id);
     if (create) await mkdir(this.root, { recursive: true, mode: 0o700 });
     if (!(await lstat(this.root)).isDirectory()) throw new Error("Bot 数据目录不是普通目录");
     let path = this.root;
-    for (const name of ["bots", safeId, leaf]) {
+    for (const name of ["bots", safeId, ...(leaf ? [leaf] : [])]) {
       path = join(path, name);
       await this.ensureDirectory(path, create);
     }
