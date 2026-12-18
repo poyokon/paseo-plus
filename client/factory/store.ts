@@ -8,6 +8,7 @@ import {
   factoryAcceptRunRpc,
   factoryApprovePlanRpc,
   factoryArchiveRunsRpc,
+  factoryCloseExternalPrRpc,
   factoryControlRunRpc,
   factoryDeleteRunsRpc,
   factoryDeployStagingRpc,
@@ -21,11 +22,13 @@ import {
   factorySettings,
   factorySnapshotRpc,
   factoryStartRunRpc,
+  factorySyncRemoteHeadRpc,
   factoryWatchSubscription,
   type FactoryAcceptRunInput,
   type FactoryApprovePlanInput,
   type FactoryArchiveRunsInput,
   type FactoryCheckRun,
+  type FactoryCloseExternalPrInput,
   type FactoryControlRunInput,
   type FactoryDeleteRunsInput,
   type FactoryDeployStagingInput,
@@ -46,6 +49,7 @@ import {
   type FactorySlot,
   type FactorySnapshot,
   type FactoryStartRunInput,
+  type FactorySyncRemoteHeadInput,
 } from "../../shared/factory";
 import { newestRunsFirst, pickWorkspaceRun } from "./model";
 
@@ -86,6 +90,8 @@ export type FactoryActions = {
   requestChanges(input: FactoryRequestChangesParams): Promise<FactoryRun>;
   discardRun(input: FactoryDiscardRunInput): Promise<FactoryRun>;
   controlRun(input: FactoryControlRunInput): Promise<FactoryRun>;
+  syncRemoteHead(input: FactorySyncRemoteHeadInput): Promise<FactoryRun>;
+  closeExternalPr(input: FactoryCloseExternalPrInput): Promise<FactoryRun>;
   runChecks(input: FactoryRunChecksInput): Promise<FactoryRunChecksResult>;
   deleteRuns(input: FactoryDeleteRunsInput): Promise<FactoryDeleteRunsResult>;
   archiveRuns(input: FactoryArchiveRunsInput): Promise<FactoryArchiveRunsResult>;
@@ -144,6 +150,8 @@ const emptyActions: FactoryActions = {
   async requestChanges() { return disconnectedError(); },
   async discardRun() { return disconnectedError(); },
   async controlRun() { return disconnectedError(); },
+  async syncRemoteHead() { return disconnectedError(); },
+  async closeExternalPr() { return disconnectedError(); },
   async runChecks() { return disconnectedError(); },
   async deleteRuns() { return disconnectedError(); },
   async archiveRuns() { return disconnectedError(); },
@@ -721,6 +729,22 @@ export function createFactoryStore(
     );
   }
 
+  async function syncRemoteHead(input: FactorySyncRemoteHeadInput): Promise<FactoryRun> {
+    return runAction([input.runId], "同步远端 HEAD 失败", async () => {
+      const { run } = await client.rpc(factorySyncRemoteHeadRpc, input);
+      applyRun(run);
+      return run;
+    });
+  }
+
+  async function closeExternalPr(input: FactoryCloseExternalPrInput): Promise<FactoryRun> {
+    return runAction([input.runId], "确认外部 PR 状态失败", async () => {
+      const { run } = await client.rpc(factoryCloseExternalPrRpc, input);
+      applyRun(run);
+      return run;
+    });
+  }
+
   async function runChecks(input: FactoryRunChecksInput): Promise<FactoryRunChecksResult> {
     return runAction([input.runId], "执行验证失败", async () => {
       const result = await client.rpc(factoryRunChecksRpc, input);
@@ -880,6 +904,8 @@ export function createFactoryStore(
     requestChanges,
     discardRun,
     controlRun,
+    syncRemoteHead,
+    closeExternalPr,
     runChecks,
     deleteRuns,
     archiveRuns,

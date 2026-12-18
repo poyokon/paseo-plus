@@ -94,7 +94,7 @@ async function fixture(t: TestContext) {
   const prepare = (ids: string[], batch = false, deleteBranch = false) => manager.prepare(paseo, { ids, batch, deleteBranch });
   const execute = (id: string) => manager.execute(paseo, id);
   return {
-    base, root, paseo, add, get, prepare, execute, agents, records, runs, archive, terminals,
+    base, root, paseo, add, get, prepare, execute, agents, records, runs, archive, terminals, manager,
     setEvidence: (next: RemoteEvidence) => { evidence = next; },
     setFailPath: (path: string) => { failPath = path; },
     setBeforeRemote: (fn: () => Promise<void>) => { beforeRemote = fn; },
@@ -345,4 +345,63 @@ test("list supports local-only mode, skips false main-file blockers, and bounds 
   assert.equal(remoteCalls, 1);
   assert.ok(timedOut.warnings.some((warning) => warning.includes("超时")));
   assert.equal(timedOut.rows.find((item) => item.path === topic.path)?.merge, "unknown");
+});
+
+test("factory cleanup shares manual protections and confirms removal, archive, and branch separately", async (t) => {
+  const f = await fixture(t);
+  const makeTarget = async (name: string) => {
+    const { path, branch, workspace } = await f.add("factory/" + name);
+    workspace.metadata = {
+      "paseo-plus.factory.owner": "token",
+      "paseo-plus.factory.projectId": "project",
+      "paseo-plus.factory.runId": name,
+      "paseo-plus.factory.branch": branch,
+    };
+    f.runs.push({
+      id: name, phase: "review", activeSlot: "reviewer", projectId: "project", repos: [],
+      workspaceId: workspace.id, cwd: path, branch, preview: { status: "ready" },
+    } as unknown as FactoryRun);
+    const input = {
+      workspaceId: workspace.id, cwd: path, projectCwd: f.root, branch, ownershipToken: "token",
+      expectedHeadSha: (await git(path, "rev-parse", "HEAD")).trim(),
+    };
+    const context = { runId: name, projectId: "project", previewReleased: () => true, assertOpen() {} };
+    return { path, workspace, input, context };
+  };
+  const safe = await makeTarget("ready");
+  assert.equal((await f.manager.cleanupFactory(f.paseo, safe.input, { ...safe.context, previewReleased: () => false })).status, "skipped");
+  assert.equal((await f.manager.cleanupFactory(f.paseo, { ...safe.input, ownershipToken: undefined }, safe.context)).status, "skipped");
+  f.terminals.push("one");
+  assert.match((await f.manager.cleanupFactory(f.paseo, safe.input, safe.context)).reason!, /终端/);
+  f.terminals.pop();
+  const successful = await f.manager.cleanupFactory(f.paseo, safe.input, safe.context);
+  assert.deepEqual(successful, {
+    workspaceId: safe.workspace.id, status: "completed", directoryRemoved: true,
+    archivedAt: "today", localBranchRetained: true, previewReleased: true,
+  });
+  assert.deepEqual(f.archive, [safe.workspace.id]);
+
+  const raced = await makeTarget("drift");
+  f.setBeforeRemote(async () => {
+    await writeFile(join(raced.path, "scratch"), "changed during probe");
+  });
+  assert.match((await f.manager.cleanupFactory(f.paseo, raced.input, raced.context)).reason!, /忽略文件/);
+  assert.ok(await lstat(raced.path));
+
+  const pending = await makeTarget("archiving");
+  pending.workspace.archivingAt = "today";
+  assert.equal((await f.manager.cleanupFactory(f.paseo, pending.input, pending.context)).status, "pending");
+  assert.ok(await lstat(pending.path));
+
+  const failed = await makeTarget("archive-failure");
+  const host = {
+    ...f.paseo, workspaces: { ...f.paseo.workspaces, archive: async () => ({
+      workspaceId: failed.workspace.id, requestId: "archive", archivedAt: null, error: "denied",
+    }) },
+  };
+  const partial = await f.manager.cleanupFactory(host, failed.input, failed.context);
+  assert.equal(partial.status, "failed");
+  assert.equal(partial.directoryRemoved, true);
+  assert.equal(partial.archivedAt, undefined);
+  assert.equal(partial.reason, "denied");
 });

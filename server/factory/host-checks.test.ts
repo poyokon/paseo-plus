@@ -12,7 +12,7 @@ import { gunzipSync } from "node:zlib";
 const loader = registerLocalTs();
 
 const { FactorySettingsSchema } = await import("../../shared/factory");
-const { LocalReportServer } = await import("./local-preview");
+const { LocalReportServer, LocalPreviewRuntime } = await import("./local-preview");
 import type { LocalReportServerInstance } from "./local-preview";
 const {
   HostCheckRejectedError,
@@ -582,7 +582,7 @@ test("runHostCheck executes real commands, serves full logs, enforces timeout/ab
   }
 });
 
-test("Hybrid preview manager handles unavailable, local-host ready/failed, and remote-docker on-demand/failure without throwing", async () => {
+test("Hybrid preview manager handles unavailable, local-host ready/failed, and remote-docker on-demand/failure without throwing", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "paseo-factory-preview-"));
   const reportsRoot = join(root, "reports");
   const libDir = join(root, "pure-lib");
@@ -628,6 +628,7 @@ test("Hybrid preview manager handles unavailable, local-host ready/failed, and r
   );
 
   let failRemoteSsh = false;
+  let failRelease = false;
   const sshCalls: string[] = [];
   const manager = new HostChecksManager({
     reportsRoot,
@@ -638,6 +639,9 @@ test("Hybrid preview manager handles unavailable, local-host ready/failed, and r
       }
       assert.notEqual(file, "docker");
       sshCalls.push(`${file} ${args.join(" ")}`);
+      if (failRelease && args.some((arg) => arg.includes("paseo-remote-retry") && arg.includes(" down "))) {
+        throw new Error("remote release failed");
+      }
       if (failRemoteSsh) throw new Error("ssh unreachable");
       if (file === "ssh" && args[0] === "-G") return { stdout: "hostname 203.0.113.42\n", stderr: "" };
       if (file === "ssh" && args.some(a => a.includes(" port "))) return { stdout: "0.0.0.0:32777\n", stderr: "" };
@@ -659,6 +663,78 @@ test("Hybrid preview manager handles unavailable, local-host ready/failed, and r
   });
 
   try {
+    const badCfg = await manager.syncHybridPreview({
+      runId: "run-bad-cfg",
+      cwd: badCfgDir,
+      settings: localSettings,
+    });
+    assert.equal(badCfg.status, "failed");
+    assert.equal(badCfg.url, null);
+    await manager.releaseRunPreview("run-bad-cfg", ["run-bad-cfg"]);
+
+    const reloaded = new HostChecksManager({ reportsRoot });
+    try {
+      await assert.rejects(reloaded.releaseRunPreview("run-bad-cfg", ["run-bad-cfg"]), /无法确认/);
+      await reloaded.syncHybridPreview({
+        runId: "run-bad-cfg", cwd: badCfgDir, settings: localSettings, previousPreviewMayHoldLease: true,
+      });
+      await assert.rejects(reloaded.releaseRunPreview("run-bad-cfg", ["run-bad-cfg"]), /无法确认/);
+    } finally {
+      await reloaded.close();
+    }
+
+    const remoteDisabled = await manager.syncHybridPreview({
+      runId: "run-remote-off",
+      cwd: remoteDir,
+      settings: localSettings,
+    });
+    assert.equal(remoteDisabled.status, "unavailable");
+    assert.equal(sshCalls.length, 0);
+
+    const remoteReady = await manager.syncHybridPreview({
+      runId: "run-remote-1",
+      cwd: remoteDir,
+      settings: remoteEnabledSettings,
+    });
+    assert.equal(remoteReady.status, "ready");
+    assert.equal(remoteReady.source, "remote-docker");
+    assert.equal(remoteReady.url, "http://203.0.113.42:32777");
+    assert.ok(sshCalls.some(c => c.includes("up -d --build")));
+
+    await manager.releaseRunPreview("run-remote-1");
+    assert.ok(sshCalls.some(c => c.includes("down -v --remove-orphans")));
+
+    const runId = "mixed";
+    await manager.syncHybridPreview({ runId, leaseKey: "invalid-config", cwd: badCfgDir, settings: localSettings });
+    for (const leaseKey of ["remote-retry", "remote-ok"]) {
+      const preview = await manager.syncHybridPreview({ runId, leaseKey, cwd: remoteDir, settings: remoteEnabledSettings });
+      assert.equal(preview.status, "ready");
+    }
+    let timeoutLocal = true;
+    const stop = LocalPreviewRuntime.prototype.stopPreviewAndWait;
+    const localStop = t.mock.method(LocalPreviewRuntime.prototype, "stopPreviewAndWait", async function (this: InstanceType<typeof LocalPreviewRuntime>, key: string) {
+      if (timeoutLocal && key === "remote-ok") throw new Error("未确认本地 Preview 进程退出");
+      return stop.call(this, key);
+    });
+
+    const expected = ["invalid-config", "remote-retry", "remote-ok"];
+    failRelease = true;
+    const downCount = (key: string) => sshCalls.filter((call) => call.includes(`paseo-${key}`) && call.includes(" down ")).length;
+    await assert.rejects(manager.releaseRunPreview(runId, [...expected, "missing"]), (error: Error) => {
+      assert.match(error.message, /无法确认.*missing/);
+      assert.match(error.message, /remote-ok.*未确认本地 Preview 进程退出/);
+      assert.match(error.message, /remote-retry.*remote release failed/);
+      return true;
+    });
+    assert.equal(downCount("remote-ok"), 1);
+    assert.equal(downCount("remote-retry"), 1);
+    timeoutLocal = false;
+    failRelease = false;
+    await manager.releaseRunPreview(runId, expected);
+    assert.equal(downCount("remote-ok"), 1);
+    assert.equal(downCount("remote-retry"), 2);
+    localStop.mock.restore();
+
     const unavailable = await manager.syncHybridPreview({
       runId: "run-lib",
       cwd: libDir,
@@ -693,35 +769,6 @@ test("Hybrid preview manager handles unavailable, local-host ready/failed, and r
     assert.equal(localFailed.source, "local-host");
     assert.equal(localFailed.url, null);
     assert.ok(localFailed.note?.includes("失败"));
-
-    const badCfg = await manager.syncHybridPreview({
-      runId: "run-bad-cfg",
-      cwd: badCfgDir,
-      settings: localSettings,
-    });
-    assert.equal(badCfg.status, "failed");
-    assert.equal(badCfg.url, null);
-
-    const remoteDisabled = await manager.syncHybridPreview({
-      runId: "run-remote-off",
-      cwd: remoteDir,
-      settings: localSettings,
-    });
-    assert.equal(remoteDisabled.status, "unavailable");
-    assert.equal(sshCalls.length, 0);
-
-    const remoteReady = await manager.syncHybridPreview({
-      runId: "run-remote-1",
-      cwd: remoteDir,
-      settings: remoteEnabledSettings,
-    });
-    assert.equal(remoteReady.status, "ready");
-    assert.equal(remoteReady.source, "remote-docker");
-    assert.equal(remoteReady.url, "http://203.0.113.42:32777");
-    assert.ok(sshCalls.some(c => c.includes("up -d --build")));
-
-    await manager.releaseRunPreview("run-remote-1");
-    assert.ok(sshCalls.some(c => c.includes("down -v --remove-orphans")));
 
     failRemoteSsh = true;
     const remoteFailed = await manager.syncHybridPreview({

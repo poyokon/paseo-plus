@@ -67,6 +67,7 @@ function missing(error: unknown) {
 
 export async function remoteEvidence(
   cwd: string, branch: string, head: string, execCommand = readCommand, cache?: RemoteEvidenceCache,
+  deliveryTarget?: string,
 ): Promise<RemoteEvidence> {
   const origin = await cached(cache, "origin:" + cwd, async () =>
     (await git(cwd, "remote", "get-url", "origin").catch(() => "")).trim(),
@@ -87,12 +88,13 @@ export async function remoteEvidence(
   );
   if (!repo) return result;
   const escaped = encodeURIComponent(branch);
-  const escapedDefault = encodeURIComponent(repo.default_branch);
+  const target = deliveryTarget ?? repo.default_branch;
+  const escapedTarget = encodeURIComponent(target);
   const isDefault = repo.default_branch === branch;
   const [branchResult, defaultBranch, protections, pulls] = await Promise.all([
     api("/branches/" + escaped).then((value) => branchInfo.parse(value)).catch((error) => missing(error) ? false as const : null),
     isDefault ? null : cached(cache, scope + ":branch:" + repo.default_branch, () =>
-      api("/branches/" + escapedDefault).then((value) => branchInfo.parse(value).commit).catch(() => null),
+      api("/branches/" + encodeURIComponent(repo.default_branch)).then((value) => branchInfo.parse(value).commit).catch(() => null),
     ),
     github
       ? api("/rules/branches/" + escaped).then((value) => z.array(z.unknown()).parse(value).length > 0).catch(() => null)
@@ -109,7 +111,7 @@ export async function remoteEvidence(
           const parsed = pull.safeParse(entry);
           return parsed.success ? [parsed.data] : [];
         })).catch(() => null)
-      : api(`/pulls/${escapedDefault}/${escaped}`)
+      : api(`/pulls/${escapedTarget}/${escaped}`)
         .then((value) => {
           const parsed = pull.safeParse(value);
           return parsed.success ? [parsed.data] : [];
@@ -119,7 +121,7 @@ export async function remoteEvidence(
     ? true : protections === false && branchResult !== null ? false : null;
   const matches = pulls?.filter((pr) =>
     pr.head.ref === branch && pr.head.repo?.full_name.toLowerCase() === slug.toLowerCase() &&
-    pr.base.repo?.full_name.toLowerCase() === slug.toLowerCase() && pr.base.ref === repo.default_branch);
+    pr.base.repo?.full_name.toLowerCase() === slug.toLowerCase() && pr.base.ref === target);
   const exact = matches?.filter((pr) => pr.head.sha === head);
   const merged = exact?.find((pr) => pr.merged_at);
   const pr = merged ?? exact?.[0] ?? matches?.[0];
