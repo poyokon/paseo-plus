@@ -1,4 +1,4 @@
-import { boundBotId } from "../../shared/bots";
+import { BOT_ID_METADATA_KEY, allowsBotProject, boundBotId, isExcludedBotSession, type BotRecord } from "../../shared/bots";
 import { evaluateBotToolAction, type FactoryBotsBridge } from "../bots/autonomy";
 import {
   defineAgentTool,
@@ -297,6 +297,7 @@ export type FactoryLaunchAutopilotParams = {
   workspaceId: string;
   sourceAgentId: string;
   originBotId?: string;
+  scopeBot?: Pick<BotRecord, "id" | "scope">;
   title: string;
   prTitle?: string;
   requirement: string;
@@ -438,6 +439,54 @@ function readRunStopAt(run: FactoryRun): FactoryStopAt | null {
   const projected: FactoryRunOriginProjection = run;
   const parsed = FactoryStopAtSchema.safeParse(projected.stopAt);
   return parsed.success ? parsed.data : null;
+}
+
+export const BOT_SCOPE_DENIED = "目标项目不在当前 Bot 的允许范围内，无法发起工厂任务。";
+
+async function checkBotLaunchScope(
+  bot: BotRecord,
+  caller: CallerOrigin,
+  projectGroupId: string | undefined,
+  projectIds: readonly string[],
+  autopilotHandlers: FactoryAutopilotToolHandlers,
+  paseo: AgentToolContext["paseo"],
+): Promise<string | null> {
+  if (bot.scope.mode === "all_projects") {
+    return null;
+  }
+  const targetProjectIds: Array<string | null> = [];
+  if (projectGroupId) {
+    if (!autopilotHandlers.onListProjectGroups) {
+      return "无法确认项目组合中的目标项目，无法发起工厂任务。";
+    }
+    const groups = await autopilotHandlers.onListProjectGroups();
+    const group = groups.find((entry) => entry.id === projectGroupId);
+    if (!group) {
+      return `未找到项目组合：${projectGroupId}`;
+    }
+    for (const member of group.members) {
+      targetProjectIds.push(cleanOptionalText(member.projectId) ?? null);
+    }
+  }
+  for (const projectId of projectIds) {
+    targetProjectIds.push(projectId);
+  }
+  if (targetProjectIds.length > 0) {
+    return targetProjectIds.every((projectId) => allowsBotProject(bot.scope, projectId))
+      ? null
+      : BOT_SCOPE_DENIED;
+  }
+  const workspace = await paseo?.workspaces?.ref(caller.originWorkspaceId)?.refresh().catch(() => null);
+  if (!workspace || workspace.id !== caller.originWorkspaceId) {
+    return "无法确认当前会话所属工作区，无法发起工厂任务。";
+  }
+  if (
+    workspace.metadata?.[BOT_ID_METADATA_KEY] === bot.id ||
+    allowsBotProject(bot.scope, cleanOptionalText(workspace.projectId) ?? null)
+  ) {
+    return null;
+  }
+  return BOT_SCOPE_DENIED;
 }
 
 async function matchesCallerOrigin(run: FactoryRun, caller: CallerOrigin, bots?: FactoryBotsBridge): Promise<boolean> {
@@ -848,21 +897,44 @@ export function createFactoryTools(handlers: FactoryToolHandlers): FactoryToolSe
                 questions: [],
               };
               const bot = await handlers.bots?.resolveBotForAgent(caller.originAgentId);
+              let scopedBot = bot;
+              if (!bot && handlers.bots && !isExcludedBotSession(context.agent)) {
+                const boundId = boundBotId(context.agent);
+                if (boundId) {
+                  const resolved = await handlers.bots.resolveActiveAgentForBot(boundId);
+                  if (!resolved || !resolved.activeAgentId || !resolved.threads?.some((thread) => thread.agentId === caller.originAgentId)) {
+                    return toolError("无法确认当前 Bot 会话的归属或项目范围，请通过该 Bot 的最新会话重试。");
+                  }
+                  scopedBot = resolved;
+                }
+              }
+              const projectGroupId = cleanOptionalText(input.projectGroupId);
+              const projectIds = input.projectIds ? cleanStringList(input.projectIds) : [];
+              if (scopedBot) {
+                const scopeDenied = await checkBotLaunchScope(
+                  scopedBot,
+                  caller,
+                  projectGroupId,
+                  projectIds,
+                  autopilotHandlers,
+                  context.paseo,
+                );
+                if (scopeDenied) {
+                  return toolError(scopeDenied);
+                }
+              }
               const run = await autopilotHandlers.onLaunchAutopilot(
                 {
                   workspaceId: caller.originWorkspaceId,
                   sourceAgentId: caller.originAgentId,
                   ...(bot && { originBotId: bot.id }),
+                  ...(scopedBot && { scopeBot: { id: scopedBot.id, scope: scopedBot.scope } }),
                   title: input.title.trim(),
                   prTitle: input.prTitle,
                   requirement: input.requirement.trim(),
                   approvedPlan,
-                  ...(cleanOptionalText(input.projectGroupId)
-                    ? { projectGroupId: cleanOptionalText(input.projectGroupId) }
-                    : {}),
-                  ...(input.projectIds && input.projectIds.length > 0
-                    ? { projectIds: cleanStringList(input.projectIds) }
-                    : {}),
+                  ...(projectGroupId ? { projectGroupId } : {}),
+                  ...(projectIds.length > 0 ? { projectIds } : {}),
                   baseBranch: cleanOptionalText(input.baseBranch),
                   previewEnvId: input.previewEnvId,
                   stagingEnvId: input.stagingEnvId,
