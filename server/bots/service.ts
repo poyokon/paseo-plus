@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
 import type { RpcInput } from "@getpaseo/plugin";
 import {
-  BOT_ID_METADATA_KEY, adoptBotAgentRpc, allowsBotProject, botProviderModel, botRecordSchema,
+  DEFAULT_BOTS_SETTINGS, type BotsSettingsValues, BOT_ID_METADATA_KEY, adoptBotAgentRpc, allowsBotProject, botProviderModel, botRecordSchema,
   boundBotId, createBotRpc, deleteBotRpc, ensureBotAgentRpc, isExcludedBotSession, listBotsRpc, markBotReadRpc,
   handoffBotThreadRpc, readBotHandoffRpc, updateBotRpc, watchBotsSubscription, type BotDraft, type BotRecord,
 } from "../../shared/bots";
@@ -51,6 +51,7 @@ function usable(agent: { archivedAt?: string | null; status: string } | undefine
 }
 
 interface BotServiceOptions extends HandoffOptions {
+  readSettings?(): Promise<BotsSettingsValues>;
   claimFactoryRuns?(agentId: string, botId: string): Promise<void>;
 }
 
@@ -75,9 +76,8 @@ export class BotService {
   }
 
   create(draft: BotDraft) {
-    return this.store.transaction(async (bots) => {
+    return this.store.transaction((bots) => {
       const bot = newBot(draft);
-      await this.store.home(bot.id);
       bots.push(bot);
       return bot;
     });
@@ -131,10 +131,7 @@ export class BotService {
       if (owner && owner.id !== existing?.id) throw new Error("此会话已归属其他 Bot");
 
       const target = existing ?? newBot(input.draft!);
-      if (!existing) {
-        await this.store.home(target.id);
-        bots.push(target);
-      }
+      if (!existing) bots.push(target);
       recordThread(target, agent.id, agent.workspaceId);
       const previousBotId = agent.metadata?.[BOT_ID_METADATA_KEY] ?? null;
       if (previousBotId !== target.id) {
@@ -193,30 +190,36 @@ export class BotService {
   }
 
   private async resolveWorkspace(bot: BotRecord, paseo: Paseo): Promise<string> {
-    let workspaceId: string | null = null;
     if (bot.scope.defaultWorkspaceId && bot.scope.mode !== "home_only") {
       const workspace = await paseo.workspaces.ref(bot.scope.defaultWorkspaceId).refresh();
       if (workspace && !workspace.archivingAt && !workspace.background &&
-          allowsBotProject(bot.scope, workspace.projectId ?? null)) workspaceId = workspace.id;
+          allowsBotProject(bot.scope, workspace.projectId ?? null)) return workspace.id;
     }
-    if (!workspaceId) {
-      const home = await this.store.home(bot.id);
-      const homeId = stableWorkspaceId("bot-home", bot.id);
-      const existing = await paseo.workspaces.ref(homeId).refresh();
-      if (existing?.archivingAt) throw new Error("Bot 专属工作区正在归档");
-      const workspace = existing ?? await paseo.workspaces.create({
-        workspaceId: homeId,
-        idempotencyKey: `bot-home:${bot.id}`,
-        title: bot.name,
-        source: { kind: "directory", path: home },
-        metadata: { [BOT_ID_METADATA_KEY]: bot.id },
-      });
-      if (workspace.id !== homeId || workspace.metadata?.[BOT_ID_METADATA_KEY] !== bot.id) {
-        throw new Error("无法确认 Bot 专属工作区");
-      }
-      workspaceId = workspace.id;
+
+    const homeId = stableWorkspaceId("bot-home", bot.id);
+    const existing = await paseo.workspaces.ref(homeId).refresh();
+    if (existing) {
+      if (existing.archivingAt) throw new Error("Bot 专属工作区正在归档");
+      if (existing.metadata?.[BOT_ID_METADATA_KEY] !== bot.id) throw new Error("无法确认 Bot 专属工作区");
+      return existing.id;
     }
-    return workspaceId;
+
+    const settings = await this.options.readSettings?.() ?? DEFAULT_BOTS_SETTINGS;
+    const { root, botDir } = await this.store.workspaceDir(bot.id, settings.workspaceRoot);
+    const { projects } = await paseo.projects.list();
+    const target = projects.find(({ projectId }) => projectId === settings.projectId)
+      ?? projects.find(({ projectRootPath }) => projectRootPath === root);
+    const workspace = await paseo.workspaces.create({
+      workspaceId: homeId,
+      idempotencyKey: `bot-home:${bot.id}`,
+      title: bot.name,
+      source: target ? { kind: "directory", path: botDir, projectId: target.projectId } : { kind: "directory", path: root },
+      metadata: { [BOT_ID_METADATA_KEY]: bot.id },
+    });
+    if (workspace.id !== homeId || workspace.metadata?.[BOT_ID_METADATA_KEY] !== bot.id) {
+      throw new Error("无法确认 Bot 专属工作区");
+    }
+    return workspace.id;
   }
 
   ensure(id: string, paseo: Paseo) {

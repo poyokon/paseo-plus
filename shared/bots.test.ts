@@ -6,7 +6,7 @@ const loader = registerLocalTs();
 after(() => loader.deregister());
 const {
   BOT_DEFAULT_ACTIONS, allowsBotProject, botAvatarSchema, botDraftSchema, botIdSchema, botProviderModel,
-  botRecordSchema, updateBotRpc, adoptBotAgentRpc,
+  botsSettings, botRecordSchema, updateBotRpc, adoptBotAgentRpc,
 } = await import("./bots");
 
 const draft = {
@@ -46,4 +46,8 @@ test("validates avatar and safe IDs, project scopes, provider selection", () => 
   assert.equal(allowsBotProject({ mode: "selected_projects", projectIds: ["one"] }, "two"), false);
   assert.equal(botProviderModel(runtime), "codex/gpt-5");
   assert.equal(botProviderModel({ ...runtime, model: "codex/gpt-5" }), "codex/gpt-5");
+});
+
+test("Bot settings default to native conversation and automatic project placement", () => {
+  assert.deepEqual(botsSettings.schema.parse({}), { openMode: "native", workspaceRoot: "", projectId: null });
 });

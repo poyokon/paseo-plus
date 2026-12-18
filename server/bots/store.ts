@@ -1,6 +1,6 @@
 import { lstat, mkdir, open, readFile } from "node:fs/promises";
 import { constants } from "node:fs";
-import { join } from "node:path";
+import { isAbsolute, join, parse, relative, resolve, sep } from "node:path";
 import { z } from "zod";
 import { botIdSchema, botRecordSchema, type BotRecord } from "../../shared/bots";
 import { pluginDataDir, pluginDataFile, writeJsonAtomic, writeTextAtomic } from "../data-dir";
@@ -99,8 +99,36 @@ export class BotStore {
     await this.tail;
   }
 
-  async home(id: string): Promise<string> {
-    return this.botDirectory(id, "home", true);
+  async workspaceDir(id: string, customRoot?: string): Promise<{ root: string; botDir: string }> {
+    const safeId = botIdSchema.parse(id);
+    const custom = customRoot?.trim();
+    if (custom && !isAbsolute(custom)) throw new Error("Bot 工作区根目录必须是绝对路径");
+    if (custom?.split(sep).includes("..")) throw new Error("Bot 工作区根目录不能包含上级目录");
+    const root = custom ? resolve(custom) : resolve(this.root, "bots");
+    if (custom) {
+      const anchor = parse(root).root;
+      let path = anchor;
+      for (const part of relative(anchor, root).split(sep).filter(Boolean)) {
+        path = join(path, part);
+        await this.ensureDirectory(path, true);
+      }
+    } else {
+      await mkdir(this.root, { recursive: true, mode: 0o700 });
+      if (!(await lstat(this.root)).isDirectory()) throw new Error("Bot 数据目录不是普通目录");
+      await this.ensureDirectory(root, true);
+    }
+    const botDir = join(root, safeId);
+    await this.ensureDirectory(botDir, true);
+    return { root, botDir };
+  }
+
+  private async ensureDirectory(path: string, create: boolean) {
+    try {
+      if (create) await mkdir(path, { mode: 0o700 });
+    } catch (error) {
+      if (!(error instanceof Error && "code" in error && error.code === "EEXIST")) throw error;
+    }
+    if (!(await lstat(path)).isDirectory()) throw new Error("Bot 目录不是普通目录");
   }
 
   handoffsDir(id: string) {
@@ -140,12 +168,7 @@ export class BotStore {
     let path = this.root;
     for (const name of ["bots", safeId, leaf]) {
       path = join(path, name);
-      try {
-        if (create) await mkdir(path, { mode: 0o700 });
-      } catch (error) {
-        if (!(error instanceof Error && "code" in error && error.code === "EEXIST")) throw error;
-      }
-      if (!(await lstat(path)).isDirectory()) throw new Error("Bot 目录不是普通目录");
+      await this.ensureDirectory(path, create);
     }
     return path;
   }

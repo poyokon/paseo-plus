@@ -1,9 +1,9 @@
 import type { PluginTheme } from "@getpaseo/plugin";
-import { useAgent, type PluginSidebarItemProps, type PluginOpenScreenInput } from "@getpaseo/plugin/client";
+import { useAgent, useSettings, type PluginClientContext, type PluginSidebarItemProps, type PluginOpenScreenInput } from "@getpaseo/plugin/client";
 import { Icon, SidebarRow } from "@getpaseo/plugin/client/ui";
 import { useState } from "react";
 import { Pressable, Switch, Text, View } from "react-native";
-import { botDraftSchema, type BotRecord } from "../../shared/bots";
+import { botDraftSchema, botsSettings, type BotRecord } from "../../shared/bots";
 import { Button, StatusDot, row } from "../ui/primitives";
 import { AdoptModal } from "./adopt-modal";
 import { BotEditorModal } from "./bot-editor-modal";
@@ -13,6 +13,19 @@ import { useBots, type Bots } from "./store";
 export const BOTS_SCREEN_ID = "bots";
 type Editor = { kind: "create" | "adopt" } | { kind: "edit"; id: string } | null;
 type Open = (agentId: string, hostId: string) => void;
+type WorkspaceLayout = PluginClientContext["workspaceLayout"];
+
+export function openBotThread(
+  { agentId, workspaceId }: { agentId: string; workspaceId: string },
+  hostId: string, open: Open, workspaceLayout: WorkspaceLayout,
+) {
+  open(agentId, hostId);
+  try {
+    workspaceLayout(workspaceId).open({ panelId: "bots-profile", params: { agentId } }, { placement: { type: "beside" } });
+  } catch {
+    // The native conversation remains available when the layout cannot open a side pane.
+  }
+}
 
 function BotRow({ bot, hostId, theme, onOpen, onEdit, busy }: {
   bot: BotRecord; hostId: string; theme: PluginTheme; onOpen?: () => void; onEdit: () => void; busy: boolean;
@@ -44,11 +57,16 @@ function BotRow({ bot, hostId, theme, onOpen, onEdit, busy }: {
   </View>;
 }
 
-export function BotsSection({ theme, store, open, hideThreads, setHideThreads, openScreen }: {
+export function BotsSection({ theme, store, open, hideThreads, setHideThreads, openScreen, workspaceLayout, management }: {
   theme: PluginTheme; store: Bots; open?: Open; hideThreads?: boolean; setHideThreads?: (value: boolean) => void;
-  openScreen?: (input: PluginOpenScreenInput) => void;
+  openScreen: (input: PluginOpenScreenInput) => void;
+  workspaceLayout: WorkspaceLayout;
+  management?: { action?: string; agentId?: string; openSettings(): void };
 }) {
-  const [editor, setEditor] = useState<Editor>(null);
+  const settings = useSettings(botsSettings);
+  const [editor, setEditor] = useState<Editor>(
+    management?.action === "create" || management?.action === "adopt" ? { kind: management.action } : null,
+  );
   const [collapsed, setCollapsed] = useState(false);
   const [opening, setOpening] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -56,9 +74,12 @@ export function BotsSection({ theme, store, open, hideThreads, setHideThreads, o
   const close = () => setEditor(null);
   const hostId = store.hostId;
 
+  const openChatroom = (id: string) =>
+    openScreen({ screenId: BOTS_SCREEN_ID, params: { botId: id, view: "chatroom" } });
+
   async function openBot(id: string) {
-    if (openScreen) {
-      openScreen({ screenId: BOTS_SCREEN_ID, params: { botId: id } });
+    if ((!management && settings.status === "ready" && settings.values.openMode === "chatroom") || !open) {
+      openChatroom(id);
       return;
     }
     if (!hostId || !open || opening) return;
@@ -66,7 +87,7 @@ export function BotsSection({ theme, store, open, hideThreads, setHideThreads, o
     setOpening(id);
     try {
       const result = await store.ensure({ id });
-      open(result.agentId, hostId);
+      openBotThread(result, hostId, open, workspaceLayout);
     } catch (failure) {
       setError(failure instanceof Error ? failure.message : "无法打开 Bot 会话");
     } finally {
@@ -76,27 +97,32 @@ export function BotsSection({ theme, store, open, hideThreads, setHideThreads, o
 
   return <View style={{ paddingHorizontal: 10, paddingBottom: 8, gap: 4 }}>
     <View style={row}>
-      <Button theme={theme} label="Bots" variant="ghost" size="sm" expanded={!collapsed}
-        icon={collapsed ? "ChevronRight" : "ChevronDown"} onPress={() => setCollapsed(!collapsed)} />
+      {!management && <Button theme={theme} label="Bots" variant="ghost" size="sm" expanded={!collapsed}
+        icon={collapsed ? "ChevronRight" : "ChevronDown"} onPress={() => setCollapsed(!collapsed)} />}
       {!collapsed && <>
         <Button theme={theme} label="新建" size="sm" disabled={!hostId || !!store.error} onPress={() => setEditor({ kind: "create" })} />
         <Button theme={theme} label="收编" size="sm" disabled={!hostId || !!store.error} onPress={() => setEditor({ kind: "adopt" })} />
+        {management && <Button theme={theme} label="打开设置" size="sm" onPress={management.openSettings} />}
       </>}
     </View>
     {!collapsed && <>
       {store.loading && <Text style={{ color: theme.colors.foregroundMuted }}>正在加载 Bots…</Text>}
       {(store.error || error) && <Text accessibilityRole="alert" style={{ color: theme.colors.statusDanger }}>{store.error ?? error}</Text>}
       {!store.loading && !store.error && !store.bots.length && <Text style={{ color: theme.colors.foregroundMuted }}>暂无 Bot</Text>}
-      {hostId && sortBots(store.bots).map((entry) => <BotRow key={entry.id} bot={entry}
-        hostId={hostId} theme={theme} busy={opening === entry.id} onOpen={openScreen || open ? () => void openBot(entry.id) : undefined}
-        onEdit={() => setEditor({ kind: "edit", id: entry.id })} />)}
+      {hostId && sortBots(store.bots).map((entry) => <View key={entry.id}>
+        <BotRow bot={entry} hostId={hostId} theme={theme} busy={opening === entry.id}
+          onOpen={() => void openBot(entry.id)} onEdit={() => setEditor({ kind: "edit", id: entry.id })} />
+        {management && <View style={{ alignItems: "flex-end" }}>
+          <Button theme={theme} label="独立聊天室" size="sm" variant="ghost" onPress={() => openChatroom(entry.id)} />
+        </View>}
+      </View>)}
       {setHideThreads && <View style={row}>
         <Switch value={hideThreads} onValueChange={setHideThreads} accessibilityLabel="在普通工作区列表中隐藏 Bot 线程" />
         <Text style={{ color: theme.colors.foregroundMuted, flexShrink: 1 }}>隐藏仅含 Bot 线程的工作区</Text>
       </View>}
     </>}
     {hostId && editor?.kind === "adopt" && <AdoptModal theme={theme} store={store} hostId={hostId}
-      onClose={close} />}
+      initialAgentId={management?.agentId} onClose={close} />}
     {hostId && (editor?.kind === "create" || bot) && <BotEditorModal key={bot?.id ?? "new"} theme={theme}
       hostId={hostId} bot={bot} initial={bot ?? newBotDraft()} onClose={close}
       onSave={async (draft) => {

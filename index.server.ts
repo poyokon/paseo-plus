@@ -1,3 +1,4 @@
+import { botsSettings, DEFAULT_BOTS_SETTINGS } from "./shared/bots";
 import { registerBots } from "./server/bots/service";
 import { realpath } from "node:fs/promises";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
@@ -50,7 +51,12 @@ export default function contribute(server: PluginServerContext) {
     tokenRefreshTimers.add(timer);
   });
   const cleanupQuota = registerQuota(server);
+  const botSettings = server.registerSettings(botsSettings);
   const cleanupBots = registerBots(server, undefined, {
+    readSettings: async () => {
+      const state = await botSettings.read();
+      return state.status === "ready" ? state.values : DEFAULT_BOTS_SETTINGS;
+    },
     claimFactoryRuns: (agentId, botId) => cleanupFactory.claimFactoryRuns(agentId, botId),
     factorySummary: (botId, agentId) => cleanupFactory.botTaskSummary(botId, agentId),
   });

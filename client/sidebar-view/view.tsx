@@ -10,6 +10,7 @@ import {
   usePaseo,
   useProjects,
   useWorkspaces,
+  type PluginClientContext,
   type PluginSidebarViewProps,
   type ProjectRef,
   type WorkspaceRef,
@@ -220,7 +221,9 @@ function ArchiveUndoBanner({
   );
 }
 
-export function GroupedSidebarView(view: PluginSidebarViewProps) {
+export function GroupedSidebarView(view: PluginSidebarViewProps & Pick<
+  PluginClientContext, "openScreen" | "workspaceLayout"
+>) {
   const { theme, layout, active, navigation } = view;
   const { colors } = theme;
   const compact = layout.compact;
@@ -1303,6 +1306,7 @@ export function GroupedSidebarView(view: PluginSidebarViewProps) {
       >
         <SectionErrorBoundary label="Bots" theme={theme}>
           <BotsSection theme={theme} store={bots} hideThreads={hideBotThreads}
+            openScreen={view.openScreen} workspaceLayout={view.workspaceLayout}
             setHideThreads={(value) => device.update((current) => ({ ...current, hideBotThreads: value }))}
             open={(id, hostId) => navigation.openAgent(
               botHostAgents.find((agent) => agent.id === id) ?? { kind: "agent", id, hostId, key: JSON.stringify([hostId, id]) },

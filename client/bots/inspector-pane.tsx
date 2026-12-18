@@ -31,7 +31,7 @@ export function BotProfile({ bot, theme, onEdit }: { bot: BotRecord; theme: Plug
     <Fact theme={theme} label="授权档位" value={bot.autonomy.mode === "internal_autonomous" ? "授权范围内自主执行" : "逐项确认"} />
     <Fact theme={theme} label="续命提醒" value={bot.autonomy.autoHandoffMode === "off" ? "已关闭"
       : `上下文达到 ${Math.round(bot.autonomy.autoHandoffOnContextRatio * 100)}% 时提醒`} />
-    {onEdit && <Button theme={theme} label="编辑" size="sm" icon="Pencil" onPress={onEdit} />}
+    {onEdit && <Button theme={theme} label="编辑 Bot" size="sm" icon="Pencil" onPress={onEdit} />}
   </Card>;
 }
 
