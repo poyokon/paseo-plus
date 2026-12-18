@@ -16,6 +16,7 @@ const {
   deliverRun,
   discardDelivery,
   inspectRemotePr,
+  inspectRemotePrStatus,
   isCommitAncestor,
   mergePrAndCleanup,
   openOrUpdatePr,
@@ -2894,4 +2895,83 @@ test("inspectRemotePr verifies identity and ls-remote while allowing head SHA dr
     await isCommitAncestor("/tmp", "--flag", async () => assert.fail("must not exec git for non-SHA input")),
     false,
   );
+});
+
+test("inspectRemotePrStatus returns structured states without throwing and skips pagination", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "factory-pr-status-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const headSha = "1".repeat(40);
+  const driftedSha = "2".repeat(40);
+  const mergeSha = "3".repeat(40);
+  const endpoints: string[] = [];
+  const makeExec = (payload: Record<string, unknown> | Error): DeliveryCommandRunner => async (command, args) => {
+    if (command === "git" && args.includes("get-url")) {
+      return { stdout: "https://github.com/org/repo.git", stderr: "" };
+    }
+    if (command === "gh" || command === "gt") {
+      endpoints.push(args[args.length - 1] ?? "");
+      if (payload instanceof Error) throw payload;
+      return { stdout: JSON.stringify(payload), stderr: "" };
+    }
+    throw new Error(`unexpected command: ${command} ${args.join(" ")}`);
+  };
+  const base = () => ({
+    number: 79,
+    html_url: "https://github.com/org/repo/pull/79",
+    state: "open",
+    draft: false,
+    merged: false,
+    merge_commit_sha: null,
+    head: { ref: "factory/1-4", sha: headSha, repo: { full_name: "org/repo" } },
+    base: { ref: "main", repo: { full_name: "org/repo" } },
+  });
+
+  const missingDir = await inspectRemotePrStatus({ projectId: "p1", prNumber: 79, cwd: join(dir, "nope") }, makeExec(base()));
+  assert.equal(missingDir.ok, false);
+  assert.equal(missingDir.status, "unavailable");
+
+  const draft = await inspectRemotePrStatus(
+    { projectId: "p1", prNumber: 79, branch: "factory/1-4", cwd: dir },
+    makeExec({ ...base(), draft: true }),
+  );
+  assert.equal(draft.ok, true);
+  assert.equal(draft.status, "draft");
+  assert.deepEqual(endpoints, ["repos/org/repo/pulls/79"]);
+
+  const mergedNoSha = await inspectRemotePrStatus(
+    { projectId: "p1", prNumber: 79, branch: "factory/1-4", cwd: dir },
+    makeExec({ ...base(), state: "closed", merged: true, merge_commit_sha: null }),
+  );
+  assert.equal(mergedNoSha.ok, false);
+  assert.equal(mergedNoSha.status, "unavailable");
+
+  const mergedDrifted = await inspectRemotePrStatus(
+    { projectId: "p1", prNumber: 79, branch: "factory/1-4", expectedHeadSha: headSha, cwd: dir },
+    makeExec({ ...base(), state: "closed", merged: true, merge_commit_sha: mergeSha, head: { ...base().head, sha: driftedSha } }),
+  );
+  assert.equal(mergedDrifted.ok, true);
+  assert.equal(mergedDrifted.status, "merged");
+  assert.equal(mergedDrifted.headShaMismatch, true);
+  assert.equal(mergedDrifted.mergeCommitSha, mergeSha);
+
+  const closed = await inspectRemotePrStatus(
+    { projectId: "p1", prNumber: 79, branch: "factory/1-4", cwd: dir },
+    makeExec({ ...base(), state: "closed", merged: false }),
+  );
+  assert.equal(closed.ok, true);
+  assert.equal(closed.status, "closed_unmerged");
+
+  const mismatch = await inspectRemotePrStatus(
+    { projectId: "p1", prNumber: 79, branch: "factory/other", cwd: dir },
+    makeExec(base()),
+  );
+  assert.equal(mismatch.ok, false);
+  assert.equal(mismatch.status, "mismatch");
+
+  const offline = await inspectRemotePrStatus(
+    { projectId: "p1", prNumber: 79, cwd: dir },
+    makeExec(new Error("ENOTFOUND")),
+  );
+  assert.equal(offline.ok, false);
+  assert.equal(offline.status, "unavailable");
 });
