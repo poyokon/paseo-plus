@@ -34,6 +34,9 @@ test("adoption list searches titles and IDs, excludes protected and already boun
   assert.equal(isAdoptable({ ...current, metadata: { [BOT_ID_METADATA_KEY]: "deleted" } }, [bot], owned, ""), true);
   assert.equal(botStatus("running").label, "运行中");
   assert.equal(botStatus("idle").label, "空闲");
+  assert.equal(botStatus("error").label, "在线，有错误");
+  assert.equal(botStatus("closed").label, "待命");
+  assert.equal(botStatus(null).label, "待命");
 });
 
 test("adoption targets include missing and archived active threads but exclude visible closed threads", () => {

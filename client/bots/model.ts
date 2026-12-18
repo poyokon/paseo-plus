@@ -55,5 +55,5 @@ export function botStatus(status: string | null | undefined) {
   if (status === "running" || status === "initializing") return { label: "运行中", tone: "info" } as const;
   if (status === "idle") return { label: "空闲", tone: "success" } as const;
   if (status === "error") return { label: "在线，有错误", tone: "danger" } as const;
-  return { label: "离线", tone: "muted" } as const;
+  return { label: "待命", tone: "muted" } as const;
 }
