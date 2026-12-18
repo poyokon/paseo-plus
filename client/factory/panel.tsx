@@ -62,7 +62,7 @@ function FactoryPanelContent(
     try {
       workspaceLayout.open(
         { panelId: "paseo/agent", params: { agentId } },
-        { placement: { type: "beside" } },
+        { placement: { type: "focused" } },
       );
     } catch {
       toast.error("无法打开对应会话");

@@ -646,7 +646,7 @@ test("openFactoryPanel records and clears panel run target per workspace layout"
   openFactoryPanel(layout, "run-99");
   assert.deepEqual(lastOpened, {
     target: { panelId: FACTORY_PANEL_ID },
-    options: { placement: { type: "beside" } },
+    options: { placement: { type: "focused" } },
   });
   assert.equal(factoryPanelRunId(layout, "tab-42"), "run-99");
   assert.equal(factoryPanelRunId(layout, "other-tab"), null);

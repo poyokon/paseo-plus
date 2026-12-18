@@ -218,7 +218,7 @@ function mergeRuns(previous: readonly FactoryRun[], incoming: readonly FactoryRu
 const panelTargets = new WeakMap<PluginWorkspaceLayout, { tabId: string; runId: string }>();
 
 export function openFactoryPanel(layout: PluginWorkspaceLayout, runId?: string): void {
-  const { tabId } = layout.open({ panelId: FACTORY_PANEL_ID }, { placement: { type: "beside" } });
+  const { tabId } = layout.open({ panelId: FACTORY_PANEL_ID }, { placement: { type: "focused" } });
   if (runId) panelTargets.set(layout, { tabId, runId });
   else panelTargets.delete(layout);
 }
