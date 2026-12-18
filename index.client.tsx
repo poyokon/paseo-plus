@@ -1,4 +1,4 @@
-import { registerBotsClient } from "./client/bots/sidebar-section";
+import { BOTS_SCREEN_ID, BotsScreen, BotsSidebarItem } from "./client/bots/sidebar-section";
 import type {
   PluginButtonRegistration,
   PluginClientContext,
@@ -335,7 +335,20 @@ export default function contribute(client: PluginClientContext) {
   const removeWorktreesSidebar = client.addSidebarHeaderItem({
     id: WORKTREES_SCREEN_ID, title: "Worktree 管理", Component: WorktreesSidebarItem,
   });
-  const removeBots = registerBotsClient(client);
+  const removeBotsScreen = client.addScreen({ id: BOTS_SCREEN_ID, title: "管理 Bots", Component: BotsScreen });
+  const removeBotsSidebar = client.addSidebarHeaderItem({ id: BOTS_SCREEN_ID, title: "Bots", Component: BotsSidebarItem });
+  const removeCreateBotCommand = client.addCommandCenterItem({
+    id: "bots-create", title: "新建 Bot", icon: "Plus", context: "global",
+    onSelect: ({ openScreen }) => openScreen({ screenId: BOTS_SCREEN_ID, params: { action: "create" } }),
+  });
+  const removeAdoptBotCommand = client.addCommandCenterItem({
+    id: "bots-adopt-current", title: "收编当前会话为 Bot", icon: "Sparkles", context: "agent",
+    onSelect: ({ openScreen, agent }) => openScreen({ screenId: BOTS_SCREEN_ID, params: { action: "adopt", agentId: agent.id } }),
+  });
+  const removeManageBotsCommand = client.addCommandCenterItem({
+    id: "bots-manage", title: "管理 Bots", icon: "ListChecks", context: "global",
+    onSelect: ({ openScreen }) => openScreen({ screenId: BOTS_SCREEN_ID }),
+  });
   const removeGroupedSidebarView = client.addSidebarView({
     id: SIDEBAR_VIEW_ID,
     title: "分组折叠项目视图",
@@ -468,7 +481,11 @@ export default function contribute(client: PluginClientContext) {
     removeFactoryPanel();
     removeFingerprintOverviewCommand();
     removeLiveSpeedCommand();
-    removeBots();
+    removeManageBotsCommand();
+    removeAdoptBotCommand();
+    removeCreateBotCommand();
+    removeBotsSidebar();
+    removeBotsScreen();
     removeGroupedSidebarView();
     removeWorktreesSidebar();
     removeWorktreesScreen();

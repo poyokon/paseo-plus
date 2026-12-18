@@ -1,5 +1,5 @@
 import type { PluginTheme } from "@getpaseo/plugin";
-import { useAgent, type PluginClientContext, type PluginScreenProps } from "@getpaseo/plugin/client";
+import { useAgent, type PluginSidebarItemProps, type PluginScreenProps } from "@getpaseo/plugin/client";
 import { Icon, ScrollView, SidebarRow } from "@getpaseo/plugin/client/ui";
 import { useState } from "react";
 import { Pressable, Switch, Text, View } from "react-native";
@@ -10,7 +10,7 @@ import { BotEditorModal } from "./bot-editor-modal";
 import { botStatus, newBotDraft, sortBots } from "./model";
 import { useBots, type Bots } from "./store";
 
-const SCREEN_ID = "bots";
+export const BOTS_SCREEN_ID = "bots";
 type Editor = { kind: "create" | "adopt" } | { kind: "edit"; id: string } | null;
 type Open = (agentId: string, hostId: string) => void;
 
@@ -103,7 +103,7 @@ export function BotsSection({ theme, store, open, hideThreads, setHideThreads, i
   </View>;
 }
 
-function BotsScreen({ theme, navigation, params }: PluginScreenProps) {
+export function BotsScreen({ theme, navigation, params }: PluginScreenProps) {
   const store = useBots();
   const initial = params.action === "create" || params.action === "adopt" ? { kind: params.action } as const : null;
   return <ScrollView keyboardShouldPersistTaps="handled">
@@ -112,26 +112,7 @@ function BotsScreen({ theme, navigation, params }: PluginScreenProps) {
   </ScrollView>;
 }
 
-export function registerBotsClient(client: PluginClientContext) {
-  const remove = [
-    client.addScreen({ id: SCREEN_ID, title: "管理 Bots", Component: BotsScreen }),
-    client.addSidebarHeaderItem({
-      id: SCREEN_ID, title: "Bots",
-      Component: ({ currentScreen, openScreen }) => <SidebarRow label="Bots" icon="Sparkles"
-        active={currentScreen?.screenId === SCREEN_ID} onPress={() => openScreen({ screenId: SCREEN_ID })} />,
-    }),
-    client.addCommandCenterItem({
-      id: "bots-create", title: "新建 Bot", icon: "Plus", context: "global",
-      onSelect: ({ openScreen }) => openScreen({ screenId: SCREEN_ID, params: { action: "create" } }),
-    }),
-    client.addCommandCenterItem({
-      id: "bots-adopt-current", title: "收编当前会话为 Bot", icon: "Sparkles", context: "agent",
-      onSelect: ({ openScreen, agent }) => openScreen({ screenId: SCREEN_ID, params: { action: "adopt", agentId: agent.id } }),
-    }),
-    client.addCommandCenterItem({
-      id: "bots-manage", title: "管理 Bots", icon: "ListChecks", context: "global",
-      onSelect: ({ openScreen }) => openScreen({ screenId: SCREEN_ID }),
-    }),
-  ];
-  return () => { for (const cleanup of remove.reverse()) cleanup(); };
+export function BotsSidebarItem({ currentScreen, openScreen }: PluginSidebarItemProps) {
+  return <SidebarRow label="Bots" icon="Sparkles" active={currentScreen?.screenId === BOTS_SCREEN_ID}
+    onPress={() => openScreen({ screenId: BOTS_SCREEN_ID })} />;
 }
