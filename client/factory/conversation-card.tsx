@@ -5,8 +5,7 @@ import { Platform, Pressable, Text, View } from "react-native";
 import { getCheckIssue } from "../../shared/factory-evidence";
 import {
   FACTORY_STOP_AT_LABELS,
-  factoryControlInterruption,
-  factoryRecoveryNotice,
+  factoryCanPreserveChanges,
   isMultiRepoRun,
   type FactoryControlAction,
   type FactoryDelivery,
@@ -21,6 +20,9 @@ import {
   resolvePreviewReleased,
 } from "./conversation-model";
 import {
+  FACTORY_CONTINUE_LABEL,
+  FACTORY_CONTINUE_WAITING,
+  factoryControlFeedback,
   HUMAN_DELIVERY_LABELS,
   HUMAN_EXECUTION_KIND_LABELS,
   buildAcceptanceProofBrief,
@@ -137,7 +139,7 @@ function planQuestionsSignature(run: FactoryRun): string {
 
 function controlActionLabel(action: FactoryControlAction): string {
   if (action === "pause") return "暂停";
-  if (action === "resume") return "恢复";
+  if (action === "resume") return FACTORY_CONTINUE_LABEL;
   return "重试";
 }
 
@@ -373,7 +375,7 @@ function ConversationCardContent({
   const canPause = !isTerminal && activeRun.status === "running";
   const canResume = !isTerminal && activeRun.status === "interrupted";
   const canRetry =
-    !isTerminal && (activeRun.status === "failed" || activeRun.status === "interrupted");
+    !isTerminal && activeRun.status === "failed";
   const canAcceptSafe =
     !isTerminal &&
     activeRun.phase === "review" &&
@@ -540,10 +542,10 @@ function ConversationCardContent({
           runId: activeRun.id,
           expectedRevision: activeRun.revision,
           action,
+          ...(action === "resume" && factoryCanPreserveChanges(activeRun)
+            ? { preserveChanges: true } : {}),
         });
-        const interruption = factoryControlInterruption(action, run);
-        if (interruption) throw new Error(interruption);
-        notice = action === "pause" ? "已暂停后台执行" : factoryRecoveryNotice(action, run);
+        notice = factoryControlFeedback(action, run);
       },
     );
     if (ok) {
@@ -1754,7 +1756,8 @@ function ConversationCardContent({
                 icon="Play"
                 busy={pendingAction === "resume"}
                 disabled={actionsDisabled}
-                label={pendingAction === "resume" ? "恢复中…" : "恢复"}
+                label={pendingAction === "resume" ? FACTORY_CONTINUE_WAITING
+                  : factoryCanPreserveChanges(activeRun) ? "保留改动继续" : FACTORY_CONTINUE_LABEL}
                 onPress={() => void handleControl("resume")}
               />
             ) : null}
@@ -1763,7 +1766,7 @@ function ConversationCardContent({
               <Button
                 theme={theme}
                 size="sm"
-                variant={canResume ? "secondary" : "primary"}
+                variant="primary"
                 icon="RotateCcw"
                 busy={pendingAction === "retry"}
                 disabled={actionsDisabled}

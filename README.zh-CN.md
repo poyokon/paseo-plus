@@ -52,8 +52,10 @@ Paseo Plus 是面向 [Paseo](https://paseo.sh)（`>=0.19.1`）的效率增强插
 在已启用插件的 Paseo daemon 上从 GitHub 安装：
 
 ```sh
-paseo plugin install github:poyokon/paseo-plus
+paseo plugin install github:poyokon/paseo-plus --ref '<已验收的完整提交SHA>'
 ```
+
+请将占位符替换为已独立验收且可从 GitHub 获取的完整提交 SHA。开发分支合并后仍需单独安排本机更新。已有本地安装请先阅读[安全更新、迁移与回退](docs/local-plugin-updates.md)。
 
 或从本地源码目录安装用于开发调试：
 

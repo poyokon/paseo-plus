@@ -52,8 +52,10 @@ Fallback is on by default. The plugin checks support during the request. An expl
 Install from GitHub on a Paseo daemon with plugins enabled:
 
 ```sh
-paseo plugin install github:poyokon/paseo-plus
+paseo plugin install github:poyokon/paseo-plus --ref '<verified-full-commit-SHA>'
 ```
+
+Replace the placeholder with the full SHA of a commit independently verified and available on GitHub. Schedule local updates separately from merges. For existing installations, see [safe updates, migration, and rollback](docs/local-plugin-updates.md).
 
 Or install from a local clone for development:
 

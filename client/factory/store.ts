@@ -717,21 +717,12 @@ export function createFactoryStore(
   }
 
   async function controlRun(input: FactoryControlRunInput): Promise<FactoryRun> {
-    return runOptimisticMutation(
-      input.runId,
-      "控制任务失败",
-      (base, nowIso) => ({
-        ...base,
-        status: input.action === "pause" ? "interrupted" : "running",
-        activeSlot:
-          input.action === "pause"
-            ? null
-            : base.activeSlot ?? (base.phase === "prepare" ? "planner" : base.phase === "build" ? "builder" : null),
-        lastError: input.action === "pause" ? base.lastError : null,
-        updatedAt: nowIso,
-      }),
-      async () => (await client.rpc(factoryControlRunRpc, input)).run,
-    );
+    if (isRunBusy(input.runId)) throw new Error("任务正在处理，请等待主机回执");
+    return runAction([input.runId], "控制任务失败", async () => {
+      const { run } = await client.rpc(factoryControlRunRpc, input);
+      applyRun(run);
+      return run;
+    });
   }
 
   async function syncPrStatus(input: FactorySyncPrStatusInput): Promise<FactorySyncPrStatusResult> {

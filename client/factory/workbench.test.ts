@@ -1454,20 +1454,28 @@ test("Artifact Bench reports the actual result after clicking continue", async (
     const { FactoryArtifactBench } = h.artifactBenchMod as {
       FactoryArtifactBench: (props: Record<string, unknown>) => unknown;
     };
-    const renderBench = (run: FactoryRun) => h.renderer.render({
+    const renderBench = (run: FactoryRun, readOnly = false) => h.renderer.render({
       type: FactoryArtifactBench,
       key: run.id,
-      props: { theme: baseTheme, run, readOnly: false, onOpenAgent() {} },
+      props: { theme: baseTheme, run, readOnly, onOpenAgent() {} },
     });
+    const readOnlyTree = renderBench(held, true);
+    assert.match(collectText(readOnlyTree), /只读模式/);
+    const disabled = findPressableByText(readOnlyTree, "保留改动继续");
+    assert.equal(disabled.props.disabled, true);
+    (disabled.props.onPress as () => void)();
     const tree = renderBench(held);
-    (findPressableByText(tree, "继续").props.onPress as () => void)();
+    const press = findPressableByText(tree, "保留改动继续").props.onPress as () => void;
+    press();
+    press();
+    assert.match(collectText(renderBench(held)), /正在等待主机回执/);
     await new Promise((resolve) => setImmediate(resolve));
-    assert.deepEqual(h.calls.controlRun, [{ runId: held.id, expectedRevision: 6, action: "resume" }]);
+    assert.deepEqual(h.calls.controlRun, [{ runId: held.id, expectedRevision: 6, action: "resume", preserveChanges: true }]);
     const feedback = collectText(renderBench(returned));
     assert.doesNotMatch(feedback, /✓ 已继续/);
     if (returned === held) {
       assert.match(collectText(tree), /工作树存在未提交改动/);
-      assert.match(h.calls.toasts.join("\n"), /ERROR:恢复未生效.*先核对.*变更需求.*补充要求（change）/s);
+      assert.match(h.calls.toasts.join("\n"), /ERROR:恢复未生效.*先核对.*保留改动继续/s);
     } else {
       assert.deepEqual(h.calls.toasts, []);
       assert.match(feedback, /已找到 PR #58，等待验收/);

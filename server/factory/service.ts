@@ -45,7 +45,15 @@ export function registerFactory(server: PluginServerContext) {
       runner.updateSettings(state.values);
     }
   });
-  const removeOpen = server.addHook("agent.open.before", createFactoryOpenHook(runner.getToolHandlers()));
+  const factoryOpen = createFactoryOpenHook(runner.getToolHandlers());
+  const observeHost = (paseo: Parameters<typeof runner.observeHost>[0]) => {
+    void runner.observeHost(paseo).catch(() => {});
+  };
+  const removeOpen = server.addHook("agent.open.before", (input, context) => {
+    observeHost(context.paseo);
+    return factoryOpen(input, context);
+  });
+  const removeTurnEnd = server.addHook("agent.turn.after", async (_input, { paseo }) => observeHost(paseo));
   const removeArchive = server.addHook("workspace.archive.after", async ({ workspace }) => {
     void runner.releaseWorkspacePreviews(workspace.id).catch((error) => {
       console.warn("[factory] workspace archive preview cleanup failed", workspace.id, error);
@@ -106,6 +114,7 @@ export function registerFactory(server: PluginServerContext) {
   return async () => {
     try {
       removeOpen();
+      removeTurnEnd();
       removeArchive();
       await runner.close();
     } finally {

@@ -97,6 +97,7 @@ import {
   inspectRemotePr,
   inspectRemotePrStatus,
   isCommitAncestor,
+  inspectRecoveryWorktree,
   mergePrAndCleanup,
   openOrUpdatePr,
   preflightPrMerge,
@@ -168,6 +169,7 @@ import {
   type FactoryToolAck,
   type FactoryToolHandlers,
   type FactoryToolName,
+  type SlotToolCaller,
 } from "./tools";
 import {
   archiveOwnedInvestigationWorkspace,
@@ -257,10 +259,12 @@ const DEFAULT_CI_POLL_MAX_ATTEMPTS = 40;
 const DEFAULT_TURN_TIMEOUT_MS = 15 * 60_000;
 const DEFAULT_NOTIFICATION_TIMEOUT_MS = 5_000;
 
-function matchesSlot(agent: AgentSnapshot | null | undefined, id: string, run: FactoryRun, slot: FactorySlot): boolean {
+function matchesSlot(
+  agent: AgentSnapshot | null | undefined, id: string, run: FactoryRun, slot: FactorySlot, allowArchived = false,
+): boolean {
   return Boolean(agent && agent.id === id && agent.workspaceId === run.workspaceId &&
     run.workspaceId !== run.originWorkspaceId &&
-    !agent.archivedAt && agent.background !== true &&
+    (allowArchived || !agent.archivedAt) && agent.background !== true &&
     agent.labels?.[FACTORY_RUN_LABEL] === run.id && agent.labels?.[FACTORY_SLOT_LABEL] === slot);
 }
 
@@ -497,6 +501,9 @@ function buildSlotPrompt(
 
   if (slot === "builder") {
     const lines = [...header];
+    if (run.events.some((event) => event.kind === "execution_preserved")) {
+      lines.push("用户已选择保留原工作区改动。先核对并保留已有修改，沿用原需求完成剩余工作，重新运行受影响的检查。");
+    }
     if (run.plan) {
       lines.push(
         `已批准方案摘要：${run.plan.summary}`,
@@ -637,6 +644,9 @@ export class FactoryRunner {
   private readonly previewSyncGenerations = new Map<string, number>();
   private readonly criticalRemoteSteps = new Map<string, CriticalRemoteStep>();
   private readonly activeLoops = new Map<string, Promise<void>>();
+  private readonly startupRecovery = new Map<string, Promise<void>>();
+  private readonly startupCandidates = new Set<string>();
+  private readonly recoveredAgents = new Map<string, AgentHandle>();
   private readonly activeReconciliations = new Map<string, Promise<void>>();
   private readonly shutdownAbort = new AbortController();
   private readonly subscribers = new Set<Subscriber>();
@@ -702,10 +712,10 @@ export class FactoryRunner {
 
   getToolHandlers(): FactoryToolHandlers {
     return {
-      onSubmitPlan: (agentId, input) => this.handleToolSubmitPlan(agentId, input),
-      onRunChecks: (agentId, input) => this.handleToolRunChecks(agentId, input),
-      onSubmitBuild: (agentId, input) => this.handleToolSubmitBuild(agentId, input),
-      onSubmitReview: (agentId, input) => this.handleToolSubmitReview(agentId, input),
+      onSubmitPlan: (agentId, input, caller) => this.handleToolSubmitPlan(agentId, input, caller),
+      onRunChecks: (agentId, input, caller) => this.handleToolRunChecks(agentId, input, caller),
+      onSubmitBuild: (agentId, input, caller) => this.handleToolSubmitBuild(agentId, input, caller),
+      onSubmitReview: (agentId, input, caller) => this.handleToolSubmitReview(agentId, input, caller),
       autopilot: {
         onLaunchAutopilot: (params, paseo) =>
           this.startRun(
@@ -775,8 +785,9 @@ export class FactoryRunner {
         this.activeLoops.has(runId) ||
         this.runQueues.has(runId) ||
         this.checkQueues.has(runId) ||
-        this.activeReconciliations.has(runId)
+        this.activeReconciliations.has(runId) || this.startupRecovery.has(runId)
       ) {
+        await this.startupRecovery.get(runId);
         const loop = this.activeLoops.get(runId);
         if (loop) await loop;
         const reconcile = this.activeReconciliations.get(runId);
@@ -791,7 +802,8 @@ export class FactoryRunner {
       }
       return;
     }
-    while (this.activeLoops.size > 0 || this.checkQueues.size > 0 || this.activeReconciliations.size > 0) {
+    while (this.activeLoops.size > 0 || this.checkQueues.size > 0 || this.activeReconciliations.size > 0 || this.startupRecovery.size > 0) {
+      await Promise.all(this.startupRecovery.values());
       await Promise.all([...this.activeLoops.values()]);
       await Promise.all([...this.activeReconciliations.values()].map((task) => task.catch(() => {})));
       await Promise.all([...this.checkQueues.values()].map((task) => task.catch(() => {})));
@@ -820,7 +832,13 @@ export class FactoryRunner {
   }
 
   private bindPaseo(paseo: PaseoApi): void {
+    const firstHost = !this.lastPaseo;
     this.lastPaseo = paseo;
+    this.scheduleExecutionRecovery();
+    if (firstHost && this.loaded && !this.closed && !this.store.storageWarning) {
+      this.scheduleStartupReconciliation([...this.runs.values()].filter((run) => this.isReconcileCandidate(run))
+        .map((run) => run.id));
+    }
     if (!this.closed && this.loaded && this.pendingRecoveryFlush) {
       this.scheduleNotificationFlush();
     }
@@ -891,8 +909,33 @@ export class FactoryRunner {
         recoveredTransitions.push({ previous, next });
         return next;
       }
-      if (previous.status !== "running") return previous;
-      const next = markInterrupted(previous, "服务重启导致任务中断，点击「一键续跑」可从当前阶段继续", timestamp);
+      if (isFactoryTerminalPhase(previous.phase) || previous.archivedAt) return previous;
+      if (["ready", "needs_input"].includes(previous.status) && previous.slotExecution?.received) {
+        const next = { ...previous, recoveryPending: true };
+        recoveredTransitions.push({ previous, next });
+        this.startupCandidates.add(next.id);
+        return next;
+      }
+      if (previous.status !== "running") {
+        if (previous.recoveryPending && isServiceInterruptedRun(previous)) {
+          this.startupCandidates.add(previous.id);
+        }
+        if (!previous.recoveryPending && previous.phase !== "review" &&
+            (previous.status === "interrupted" && previous.slotExecution ||
+             isServiceInterruptedRun(previous) && Object.values(previous.slotAgentIds ?? {}).some(Boolean))) {
+          const next = { ...previous, recoveryPending: true };
+          recoveredTransitions.push({ previous, next });
+          if (previous.slotExecution && isServiceInterruptedRun(previous)) this.startupCandidates.add(next.id);
+          return next;
+        }
+        return previous;
+      }
+      const next = markInterrupted(previous, "服务重启，正在核对原岗位和工作区", timestamp);
+      if (previous.slotExecution !== undefined || previous.activeAgentId ||
+          Object.values(previous.slotAgentIds ?? {}).some(Boolean)) {
+        next.recoveryPending = true;
+        this.startupCandidates.add(next.id);
+      }
       recoveredTransitions.push({ previous, next });
       return next;
     });
@@ -908,7 +951,7 @@ export class FactoryRunner {
       for (const run of recoveredRuns) this.runs.set(run.id, run);
     }
     for (const next of recoveredRuns) {
-      if (this.isReconcileCandidate(next) || this.needsRemoteReconciliation(next)) {
+      if ((this.lastPaseo && this.isReconcileCandidate(next)) || this.needsRemoteReconciliation(next)) {
         reconcileCandidateIds.push(next.id);
       }
       if (next.slotAgentIds) {
@@ -923,12 +966,256 @@ export class FactoryRunner {
     if (!this.closed && this.lastPaseo) {
       this.scheduleNotificationFlush();
     }
+    this.scheduleExecutionRecovery();
     if (!this.closed && reconcileCandidateIds.length > 0) {
       this.scheduleStartupReconciliation(reconcileCandidateIds);
     }
   }
 
+  async observeHost(paseo: PaseoApi): Promise<void> {
+    this.bindPaseo(paseo);
+    await this.ensureLoaded();
+  }
+
+  private scheduleExecutionRecovery(): void {
+    const paseo = this.lastPaseo;
+    if (!paseo || !this.loaded || this.closed || this.store.storageWarning) return;
+    for (const id of this.startupCandidates) {
+      this.startupCandidates.delete(id);
+      const recovery = this.enqueue(id, async () => {
+        const run = this.requireRun(id);
+        if (isFactoryTerminalPhase(run.phase) || !run.recoveryPending || !(isServiceInterruptedRun(run) ||
+            ["ready", "needs_input"].includes(run.status))) return;
+        await this.recoverExecution(run, paseo);
+      }).then(() => {
+        const run = this.runs.get(id);
+        if (this.recoveredAgents.has(id) || run?.status === "running" ||
+            run?.status === "ready" && !run.recoveryPending) this.scheduleDrive(id, paseo);
+      }).catch(() => {}).finally(() => this.startupRecovery.delete(id));
+      this.startupRecovery.set(id, recovery);
+    }
+  }
+
+  private holdForRecovery(run: FactoryRun, reason: string): FactoryRun {
+    const detail = `执行恢复暂缓：${reason}`;
+    if (run.recoveryPending && run.status === "interrupted" && run.lastError === detail) return run;
+    return {
+      ...recordProgress(run, "host", "execution_recovery_held", detail, this.now()),
+      status: "interrupted", recoveryPending: true, lastError: detail,
+    };
+  }
+
+  private async inspectExecutionRecovery(run: FactoryRun, paseo: PaseoApi) {
+    const execution = run.slotExecution;
+    const ownsExecution = execution && execution.workspaceId === run.workspaceId &&
+      run.slotAgentIds?.[execution.slot] === execution.agentId &&
+      execution.requirementRevision === run.requirementRevision &&
+      (execution.reworkRound === run.reworkRound ||
+        execution.received && execution.slot === "reviewer" && execution.reworkRound + 1 === run.reworkRound) &&
+      (execution.received || run.activeSlot === execution.slot);
+    if (execution && !ownsExecution) {
+      throw new Error("原岗位执行记录与当前任务轮次不匹配，请核对原会话");
+    }
+    const repos = getRunRepos(run);
+    if (!repos.some((repo) => repo.workspaceId === run.workspaceId &&
+        repo.cwd === run.cwd && repo.branch === run.branch && repo.baseSha === run.baseSha)) {
+      throw new Error("主工作区和仓库记录不一致，请核对任务工作区");
+    }
+    let dirty = false;
+    let advanced = false;
+    for (const repo of repos) {
+      if (repo.workspaceId === run.originWorkspaceId || repo.merged ||
+          await this.verifyWorkspace(paseo, repo, run.id) !== "owned") {
+        throw new Error("无法确认原工作区归属，请核对任务、工作树和分支");
+      }
+    }
+    if (run.executionKind === "git-code" && repos.some((repo) => repo.isGitRepo && !repo.worktreeIsolated)) {
+      if (run.phase !== "prepare") throw new Error("原任务工作树尚未核实，请检查工作区后继续");
+    }
+
+    const { active, originalIdle } = await this.inspectRecoveryAgents(run, paseo, repos, ownsExecution ? execution : undefined);
+    for (const repo of repos.filter((item) => item.worktreeIsolated)) {
+      const gitState = await inspectRecoveryWorktree(repo.cwd, repo.baseSha, this.exec);
+      dirty ||= gitState.dirty;
+      advanced ||= gitState.advanced;
+    }
+    return { active, originalIdle, dirty, advanced, receipt: Boolean(ownsExecution && execution.received) };
+  }
+
+  private async inspectRecoveryAgents(
+    run: FactoryRun,
+    paseo: PaseoApi,
+    repos: FactoryRepoTarget[],
+    ownedExecution?: NonNullable<FactoryRun["slotExecution"]>,
+  ) {
+    const execution = run.slotExecution;
+    const known = new Set(Object.values(run.slotAgentIds ?? {}).filter(Boolean));
+    if (execution) known.add(execution.agentId);
+    const workspaces = new Set(repos.map((repo) => repo.workspaceId));
+    const directories = new Set(repos.map((repo) => repo.cwd));
+    const cursors = new Set<string>();
+    let cursor: string | undefined;
+    do {
+      const listed = await paseo.agents.list({ filter: { includeBackground: true, includeArchived: true },
+        page: { limit: 100, cursor } });
+      for (const { agent } of listed.entries) {
+        if (agent.labels?.[FACTORY_RUN_LABEL] === run.id ||
+            workspaces.has(agent.workspaceId ?? "") || directories.has(agent.cwd)) known.add(agent.id);
+      }
+      if (!listed.pageInfo.hasMore) break;
+      cursor = listed.pageInfo.nextCursor ?? undefined;
+      if (!cursor || cursors.has(cursor)) throw new Error("原岗位列表不完整，请检查任务会话");
+      cursors.add(cursor);
+    } while (cursor);
+
+    let active: AgentHandle | null = null;
+    let originalIdle: AgentHandle | null = null;
+    for (const id of known) {
+      const handle = paseo.agents.ref(id);
+      const snapshot = (await handle.refresh())?.agent;
+      if (!snapshot || snapshot.id !== id) throw new Error(`无法读取原会话 ${id}，请检查原会话`);
+      if (id === execution?.agentId && (!matchesSlot(snapshot, id, run, execution.slot, true) ||
+          snapshot.cwd !== run.cwd || [...this.runs.values()].some((item) => item.id !== run.id &&
+            (item.slotExecution?.agentId === id || Object.values(item.slotAgentIds ?? {}).includes(id))))) {
+        throw new Error(`原会话 ${id} 的归属或岗位不匹配，请检查原会话`);
+      }
+      const queue = await handle.queue.list();
+      if (queue.items.length > 0) throw new Error(`原会话 ${id} 仍有排队消息，请先处理队列`);
+      if (isAgentBusy(snapshot)) {
+        if (active || !ownedExecution || ownedExecution.agentId !== id ||
+            !matchesSlot(snapshot, id, run, ownedExecution.slot)) {
+          throw new Error(`原会话 ${id} 仍在运行或等待权限，且无法唯一关联本轮，请先检查原会话`);
+        }
+        active = handle;
+      } else if (!["idle", "closed", "error"].includes(snapshot.status)) {
+        throw new Error(`原会话 ${id} 状态未知，请检查原会话`);
+      } else if (ownedExecution?.agentId === id && snapshot.status === "idle" && !snapshot.archivedAt) {
+        originalIdle = handle;
+      }
+    }
+    return { active, originalIdle };
+  }
+
+  private recoveredStatus(run: FactoryRun, receipt: boolean): FactoryRun["status"] {
+    if (run.phase === "review") return "ready";
+    if (receipt && run.phase === "prepare" && !run.activeSlot) return "needs_input";
+    return "running";
+  }
+
+  private async recoverExecution(
+    run: FactoryRun, paseo: PaseoApi, control?: FactoryControlRunInput, incomingReceipt = false,
+  ): Promise<FactoryRun> {
+    try {
+      const inspected = await this.raceWithAbort(this.inspectExecutionRecovery(run, paseo), this.shutdownAbort.signal, {
+        ms: this.reconcileTimeoutMs,
+        message: "工作区或会话核对超时，请检查原会话后重试",
+      });
+      this.assertOpen();
+      if (inspected.aborted) return run;
+      const { active, originalIdle, dirty, advanced, receipt } = inspected.value;
+      const execution = run.slotExecution;
+      const original = active ?? (incomingReceipt ? originalIdle : null);
+      if (original && execution && (isServiceInterruptedRun(run) ||
+          receipt && ["ready", "needs_input"].includes(run.status))) {
+        const next = recordProgress(run, "host", "execution_reattached", "已接续原岗位会话，等待本轮回执", this.now());
+        next.status = this.recoveredStatus(run, receipt);
+        next.activeAgentId = receipt ? null : original.id;
+        next.lastError = null;
+        await this.commitRun(next);
+        const turnToken = this.allocateTurnToken(run.id);
+        this.pendingSubmissions.set(run.id, {
+          slot: execution.slot, agentId: original.id, turnToken,
+          expectedTool: expectedToolForSlot(execution.slot), received: receipt,
+        });
+        this.invalidatedAgentIds.delete(original.id);
+        this.agentBindings.set(original.id, { runId: run.id, slot: execution.slot, turnToken });
+        this.recoveredAgents.set(run.id, original);
+        return next;
+      }
+      if (active) throw new Error("原岗位仍在运行或等待权限，请确认停写后继续");
+      if (!receipt && (dirty || advanced || run.phase === "build" && !run.worktreeIsolated) &&
+          !control?.preserveChanges) {
+        throw new Error("原工作树已有改动，请选择「保留改动继续」沿用原需求");
+      }
+      if (!receipt && run.phase === "review") throw new Error("请先核对复核和交付回执");
+      if (!receipt && execution && !control) {
+        throw new Error("原岗位已结束但未收到本轮回执，请确认现场后继续");
+      }
+
+      const next = recordProgress(run, control ? "user" : "host",
+        control?.preserveChanges ? "execution_preserved" : "execution_resumed",
+        control?.preserveChanges ? "保留原工作区改动并继续执行" : "已核实原岗位停写，继续当前阶段", this.now());
+      next.lastError = null;
+      next.status = this.recoveredStatus(run, receipt);
+      next.activeAgentId = null;
+      next.recoveryPending = false;
+      next.slotExecution = null;
+      if (!receipt && (dirty || advanced || control?.preserveChanges)) {
+        next.checkRuns = [];
+        next.diffStats = null;
+        next.preview = null;
+        next.stagingDeployment = null;
+        next.review = run.review?.verdict === "rework"
+          ? { ...run.review, commitSha: null, commitEvidence: undefined } : null;
+        next.repos = next.repos.map((repo) => ({ ...repo, diffStats: null, preview: null, stagingDeployment: null }));
+        if (next.phase === "build") {
+          next.activeSlot = "builder";
+          next.build = null;
+        }
+      }
+      this.invalidateRunAgents(run);
+      return this.commitRun(next);
+    } catch (error) {
+      this.assertOpen();
+      return this.commitRun(this.holdForRecovery(run, formatError(error)));
+    }
+  }
+
+  private async waitForRecoveredExecution(run: FactoryRun, agent: AgentHandle): Promise<boolean> {
+    const tracker = this.pendingSubmissions.get(run.id)!;
+    const isCurrent = () => !this.closed && this.currentTurnToken(run.id) === tracker.turnToken;
+    const controller = new AbortController();
+    this.turnAborts.set(run.id, controller);
+    const deadline = AbortSignal.any([controller.signal, AbortSignal.timeout(this.turnTimeoutMs)]);
+    try {
+      let result: TurnOutcome | null;
+      try {
+        const wait = await this.raceWithAbort(
+          this.awaitAgentTurn(run, tracker.slot, agent, deadline, isCurrent), deadline,
+        );
+        result = wait.aborted ? null : wait.value;
+      } catch (error) {
+        result = { status: "error", error: formatError(error) };
+      }
+      if (!isCurrent()) return false;
+      return await this.enqueue(run.id, async () => {
+        if (!isCurrent()) return false;
+        const latest = this.requireRun(run.id);
+        if (result?.status === "idle" && tracker.received) {
+          const inspected = await this.raceWithAbort(this.inspectExecutionRecovery(latest, this.lastPaseo!),
+            this.shutdownAbort.signal, { ms: this.reconcileTimeoutMs, message: "确认原岗位结束超时" })
+            .catch(() => null);
+          if (inspected && !inspected.aborted && !inspected.value.active) {
+            const drained = recordProgress(latest, "host", "execution_drained", "原岗位已结束并完成回执核对", this.now());
+            await this.commitRun({ ...drained, slotExecution: null, recoveryPending: false });
+            return latest.status === "running" || latest.status === "ready";
+          }
+        }
+        await this.commitRun(this.holdForRecovery(latest,
+          result?.error ?? "原岗位尚未确认完成，请检查原会话及权限，再继续"));
+        return false;
+      });
+    } finally {
+      controller.abort();
+      this.recoveredAgents.delete(run.id);
+      if (this.pendingSubmissions.get(run.id) === tracker) this.pendingSubmissions.delete(run.id);
+      if (this.turnAborts.get(run.id) === controller) this.turnAborts.delete(run.id);
+    }
+  }
+
   private isReconcileCandidate(run: FactoryRun): boolean {
+    if (run.recoveryPending || run.slotExecution !== undefined) return false;
+    if (run.requirementRevision > 1 || run.reworkRound > 0 || run.stopAt === "preview") return false;
     if (run.executionKind !== "git-code") return false;
     if (run.phase !== "build") return false;
     if (!isServiceInterruptedRun(run)) return false;
@@ -958,25 +1245,45 @@ export class FactoryRunner {
     runId: string,
     paseo?: PaseoApi | null,
   ): Promise<"matched_open_pr" | "hold" | "no_op"> {
-    if (this.closed) return "no_op";
+    if (this.closed || !paseo) return "no_op";
     const snapshot = this.runs.get(runId);
     if (!snapshot || !this.isReconcileCandidate(snapshot)) return "no_op";
     const capturedRevision = snapshot.revision;
     const snapshotClone = structuredClone(snapshot);
     const meta = this.worktreeMeta.get(runId);
-    const expectedProjectCwd = await this.resolveExpectedProjectCwd(snapshotClone, paseo);
-    if (this.closed) return "no_op";
     await this.store.assertWritable();
     if (this.closed) return "no_op";
-    const result = await this.reconcileInterruptedRunImpl({
-      run: snapshotClone,
-      projectCwd: meta?.projectCwd ?? null,
-      expectedProjectCwd,
-      targetBranch: snapshotClone.baseBranch ?? meta?.baseBranch ?? null,
-      exec: this.exec,
-      timeoutMs: this.reconcileTimeoutMs,
-      signal: this.shutdownAbort.signal,
-    });
+    const checkWriters = () => this.raceWithAbort(
+      this.inspectRecoveryAgents(snapshotClone, paseo, getRunRepos(snapshotClone)),
+      this.shutdownAbort.signal,
+      { ms: this.reconcileTimeoutMs, message: "核对原会话超时，请检查原会话后继续" },
+    );
+    let result: Awaited<ReturnType<typeof reconcileInterruptedGitRun>>;
+    try {
+      if ((await checkWriters()).aborted) return "no_op";
+      const project = await this.raceWithAbort(this.resolveExpectedProjectCwd(snapshotClone, paseo),
+        this.shutdownAbort.signal, { ms: this.reconcileTimeoutMs, message: "无法及时核对项目目录" });
+      if (project.aborted) return "no_op";
+      result = await this.reconcileInterruptedRunImpl({
+        run: snapshotClone,
+        projectCwd: meta?.projectCwd ?? null,
+        expectedProjectCwd: project.value,
+        targetBranch: snapshotClone.baseBranch ?? meta?.baseBranch ?? null,
+        exec: this.exec,
+        timeoutMs: this.reconcileTimeoutMs,
+        signal: this.shutdownAbort.signal,
+      });
+      if ((await checkWriters()).aborted) return "no_op";
+    } catch (error) {
+      if (this.closed) return "no_op";
+      await this.enqueue(runId, async () => {
+        const latest = this.runs.get(runId);
+        if (latest?.revision === capturedRevision && this.isReconcileCandidate(latest)) {
+          await this.commitRun(this.holdForRecovery(latest, formatError(error)));
+        }
+      });
+      return "hold";
+    }
     if (this.closed || result.outcome === "no_op") return "no_op";
     await this.enqueue(runId, async () => {
       if (this.closed) return;
@@ -1468,8 +1775,9 @@ export class FactoryRunner {
         : () => {};
     try {
       while (isCurrent() && !signal.aborted) {
-        const snap = await agent.refresh().catch(() => null);
-        if (!isCurrent() || signal.aborted) return;
+        const observed = await this.raceWithAbort(agent.refresh().catch(() => null), signal);
+        if (!isCurrent() || observed.aborted || signal.aborted) return;
+        const snap = observed.value;
         if (!snap || snap.agent.archivedAt || snap.agent.status === "closed") return;
         if (!snap.agent.pendingPermissions?.some((item) => item.id === permissionId)) return;
         await new Promise<void>((resolve) => {
@@ -2379,7 +2687,7 @@ export class FactoryRunner {
           })
         : attached;
 
-      await this.persistRun({ ...createdWithLaunchKey, baseBranch: executionMeta.baseBranch ?? null }, true);
+      await this.persistRun({ ...createdWithLaunchKey, slotExecution: null, baseBranch: executionMeta.baseBranch ?? null }, true);
       this.worktreeMeta.set(runId, {
         ...executionMeta,
         isGitRepo: anyGitRepo,
@@ -2419,6 +2727,7 @@ export class FactoryRunner {
             expectedRevision: input.expectedRevision,
             action: input.action,
             note: input.feedback,
+            preserveChanges: input.preserveChanges,
           },
           paseo,
         );
@@ -2488,6 +2797,9 @@ export class FactoryRunner {
     this.bindPaseo(paseo);
     const updated = await this.enqueue(input.runId, async () => {
       const current = this.requireRun(input.runId);
+      if (current.recoveryPending || this.recoveredAgents.has(current.id)) {
+        throw new Error("请先确认原规划会话已结束");
+      }
       const next = applyApprovePlan(
         current,
         input.expectedRevision,
@@ -2505,6 +2817,9 @@ export class FactoryRunner {
     this.bindPaseo(paseo);
     const updated = await this.enqueue(input.runId, async () => {
       const current = this.requireRun(input.runId);
+      if (current.recoveryPending || this.recoveredAgents.has(current.id)) {
+        throw new Error("请先核对原岗位并通过继续入口恢复任务");
+      }
       const next = applyRevisePlan(current, input.expectedRevision, input.feedback, this.now());
       return this.commitRun(next);
     });
@@ -2518,6 +2833,9 @@ export class FactoryRunner {
     return this.enqueue(input.runId, async () => {
       this.assertNoCriticalRemoteStep(input.runId, "采纳交付");
       const current = this.requireRun(input.runId);
+      if (current.recoveryPending || this.recoveredAgents.has(current.id)) {
+        throw new Error("请先核对原岗位并通过继续入口恢复任务");
+      }
       if (current.revision !== input.expectedRevision) {
         throw new Error(
           `任务状态已变更（当前版本 v${current.revision}，请求版本 v${input.expectedRevision}），请刷新后重试`,
@@ -2744,6 +3062,9 @@ export class FactoryRunner {
     const updated = await this.enqueue(input.runId, async () => {
       this.assertNoCriticalRemoteStep(input.runId, "需求变更");
       const current = this.requireRun(input.runId);
+      if (current.recoveryPending || this.recoveredAgents.has(current.id)) {
+        throw new Error("请先核对原岗位并通过继续入口恢复任务");
+      }
       const selectedAdvisories = input.selectedAdvisories ?? [];
       const next =
         current.phase === "review" && selectedAdvisories.length > 0
@@ -3329,6 +3650,7 @@ export class FactoryRunner {
       this.pendingSubmissions.delete(current.id);
       await this.interruptActiveAgent(current, paseo);
       const previewReleased = await this.releaseDeliveryPreview(current.id).then(() => true, () => false);
+      if (current.recoveryPending) return this.publishRunChange(current, canceled);
       const settings = await this.readSettings();
       const enabled = input.cleanupWorktree ?? settings.cleanupWorktreeOnFinish;
       const meta = this.worktreeMeta.get(current.id);
@@ -3352,7 +3674,7 @@ export class FactoryRunner {
     this.bindPaseo(paseo);
     this.assertNoCriticalRemoteStep(input.runId, `控制操作(${input.action})`);
     let resumeReconcileOutcome: "matched_open_pr" | "hold" | "no_op" = "no_op";
-    if (input.action === "resume" || input.action === "retry") {
+    if (!input.preserveChanges && (input.action === "resume" || input.action === "retry")) {
       const inFlight = this.activeReconciliations.get(input.runId);
       const before = this.runs.get(input.runId);
       if (inFlight && before && before.revision === input.expectedRevision && this.isReconcileCandidate(before)) {
@@ -3390,6 +3712,10 @@ export class FactoryRunner {
       let current = this.requireRun(input.runId);
       if (input.action === "pause") {
         const paused = pauseRun(current, input.expectedRevision, input.note, this.now());
+        if (current.recoveryPending || this.recoveredAgents.has(current.id)) {
+          paused.recoveryPending = true;
+          this.recoveredAgents.delete(current.id);
+        }
         await this.persistRun(paused);
         this.invalidateRunAgents(current);
         this.bumpTurnToken(current.id);
@@ -3408,6 +3734,13 @@ export class FactoryRunner {
         if (resumeReconcileOutcome === "hold" && current.status === "interrupted") {
           return structuredClone(current);
         }
+      }
+      if (current.recoveryPending ||
+          input.preserveChanges && current.phase === "build" && isServiceInterruptedRun(current)) {
+        if (current.revision !== input.expectedRevision || current.status !== "interrupted") {
+          throw new Error("任务状态已变更，请刷新后重试");
+        }
+        return this.recoverExecution(current, paseo, input);
       }
       let revision = input.expectedRevision;
       if (current.phase === "review" && current.revision === input.expectedRevision &&
@@ -3431,6 +3764,7 @@ export class FactoryRunner {
     });
 
     if (
+      this.recoveredAgents.has(updated.id) ||
       (updated.status === "running" && updated.activeSlot) ||
       (resumeAutomatic && updated.phase === "review" &&
         updated.status === "ready" &&
@@ -4135,6 +4469,31 @@ export class FactoryRunner {
     await this.hostChecks.close();
   }
 
+  private async resolveSlotCallback(
+    agentId: string, caller: SlotToolCaller | undefined, receiptSlot?: FactorySlot,
+  ): Promise<AgentBinding> {
+    if (caller) this.bindPaseo(caller.paseo);
+    const run = [...this.runs.values()].find((item) => item.slotExecution?.agentId === agentId && item.recoveryPending);
+    if (run) {
+      await this.startupRecovery.get(run.id);
+      await this.runQueues.get(run.id);
+      if (caller && receiptSlot) await this.enqueue(run.id, async () => {
+        const current = this.requireRun(run.id);
+        const execution = current.slotExecution;
+        if (current.recoveryPending && isServiceInterruptedRun(current) && execution &&
+            !execution.received && execution.agentId === agentId && execution.slot === receiptSlot &&
+            execution.workspaceId === caller.workspaceId && current.cwd === caller.cwd &&
+            execution.id === caller.executionId) {
+          const next = await this.recoverExecution(current, caller.paseo, undefined, true);
+          if (this.recoveredAgents.has(run.id) && next.status === "running") {
+            setImmediate(() => this.scheduleDrive(run.id, caller.paseo));
+          }
+        }
+      });
+    }
+    return this.resolveAgentBinding(agentId);
+  }
+
   private resolveAgentBinding(agentId: string): AgentBinding {
     const direct = this.agentBindings.get(agentId);
     if (direct) return direct;
@@ -4158,6 +4517,7 @@ export class FactoryRunner {
     binding: AgentBinding,
     run: FactoryRun,
     expectedSlot: FactorySlot,
+    caller?: SlotToolCaller,
   ): void {
     if (this.invalidatedAgentIds.has(agentId)) {
       throw new Error("旧会话回调令牌已失效（任务需求或状态已变更），已拒收");
@@ -4175,6 +4535,14 @@ export class FactoryRunner {
     }
     if (run.activeAgentId && run.activeAgentId !== agentId) {
       throw new Error(`当前活跃会话已切换，拒收旧会话 ${agentId} 的回调`);
+    }
+    const execution = run.slotExecution;
+    if (!execution || execution.received || execution.agentId !== agentId ||
+        execution.workspaceId !== run.workspaceId || execution.slot !== expectedSlot ||
+        execution.requirementRevision !== run.requirementRevision || execution.reworkRound !== run.reworkRound ||
+        (caller && (caller.workspaceId !== execution.workspaceId || caller.cwd !== run.cwd ||
+          caller.executionId !== execution.id))) {
+      throw new Error("回调会话、工作区或执行轮次不匹配，已拒收");
     }
     const tracker = this.pendingSubmissions.get(binding.runId);
     if (
@@ -4194,9 +4562,9 @@ export class FactoryRunner {
     }
   }
 
-  private async handleToolSubmitPlan(agentId: string, input: FactorySubmitPlanInput): Promise<FactoryToolAck> {
+  private async handleToolSubmitPlan(agentId: string, input: FactorySubmitPlanInput, caller?: SlotToolCaller): Promise<FactoryToolAck> {
     await this.ensureWritable();
-    const binding = this.resolveAgentBinding(agentId);
+    const binding = await this.resolveSlotCallback(agentId, caller, "planner");
     if (binding.slot !== "planner") {
       throw new Error(`仅规划岗位可调用 ${FACTORY_TOOL_NAMES.submitPlan}`);
     }
@@ -4205,9 +4573,10 @@ export class FactoryRunner {
     }
     const saved = await this.enqueue(binding.runId, async () => {
       const current = this.requireRun(binding.runId);
-      this.assertSlotCallbackActive(agentId, binding, current, "planner");
+      this.assertSlotCallbackActive(agentId, binding, current, "planner", caller);
       const isGitRepo = this.worktreeMeta.get(binding.runId)?.isGitRepo;
       const next = recordPlan(current, input, this.now(), isGitRepo !== undefined ? { isGitRepo } : undefined);
+      if (next.slotExecution) next.slotExecution.received = true;
       await this.persistRun(next);
       this.markSubmissionReceived(binding.runId, "planner", binding.turnToken);
       return this.publishRunChange(current, next);
@@ -4225,9 +4594,9 @@ export class FactoryRunner {
     return { ok: true, phase: saved.phase, status: saved.status };
   }
 
-  private async handleToolRunChecks(agentId: string, input: ToolRunChecksInput): Promise<FactoryRunChecksResult> {
+  private async handleToolRunChecks(agentId: string, input: ToolRunChecksInput, caller?: SlotToolCaller): Promise<FactoryRunChecksResult> {
     await this.ensureWritable();
-    const binding = this.resolveAgentBinding(agentId);
+    const binding = await this.resolveSlotCallback(agentId, caller);
     if (binding.slot !== "builder" && binding.slot !== "reviewer") {
       throw new Error(`当前岗位（${binding.slot}）不支持执行检查命令`);
     }
@@ -4242,7 +4611,7 @@ export class FactoryRunner {
         withPreview: input.withPreview,
       },
       undefined,
-      (current) => this.assertSlotCallbackActive(agentId, binding, current, binding.slot),
+      (current) => this.assertSlotCallbackActive(agentId, binding, current, binding.slot, caller),
     );
     const matchedRepo = input.repoId ? findRunRepo(run, input.repoId) : null;
     const preview = matchedRepo?.preview ?? run.preview;
@@ -4374,9 +4743,9 @@ export class FactoryRunner {
     return Object.fromEntries(evidence);
   }
 
-  private async handleToolSubmitBuild(agentId: string, input: FactorySubmitBuildInput): Promise<FactoryToolAck> {
+  private async handleToolSubmitBuild(agentId: string, input: FactorySubmitBuildInput, caller?: SlotToolCaller): Promise<FactoryToolAck> {
     await this.ensureWritable();
-    const binding = this.resolveAgentBinding(agentId);
+    const binding = await this.resolveSlotCallback(agentId, caller, "builder");
     if (binding.slot !== "builder") {
       throw new Error(`仅编码岗位可调用 ${FACTORY_TOOL_NAMES.submitBuild}`);
     }
@@ -4385,10 +4754,10 @@ export class FactoryRunner {
     }
     const saved = await this.enqueue(binding.runId, async () => {
       const current = this.requireRun(binding.runId);
-      this.assertSlotCallbackActive(agentId, binding, current, "builder");
+      this.assertSlotCallbackActive(agentId, binding, current, "builder", caller);
       const { aggregate, byRepo } = await this.collectDiffStatsSafe(current);
       const commitEvidence = await this.collectCommitEvidence(current, input.commitSha);
-      this.assertSlotCallbackActive(agentId, binding, this.requireRun(binding.runId), "builder");
+      this.assertSlotCallbackActive(agentId, binding, this.requireRun(binding.runId), "builder", caller);
       let next = recordBuild(
         current,
         {
@@ -4403,6 +4772,7 @@ export class FactoryRunner {
       if (aggregate) {
         next = recordDiffStats(next, aggregate, this.now(), byRepo);
       }
+      if (next.slotExecution) next.slotExecution.received = true;
       await this.persistRun(next);
       this.markSubmissionReceived(binding.runId, "builder", binding.turnToken);
       return this.publishRunChange(current, next);
@@ -4413,9 +4783,9 @@ export class FactoryRunner {
     return { ok: true, phase: saved.phase, status: saved.status, activeSlot: saved.activeSlot };
   }
 
-  private async handleToolSubmitReview(agentId: string, input: FactorySubmitReviewInput): Promise<FactoryToolAck> {
+  private async handleToolSubmitReview(agentId: string, input: FactorySubmitReviewInput, caller?: SlotToolCaller): Promise<FactoryToolAck> {
     await this.ensureWritable();
-    const binding = this.resolveAgentBinding(agentId);
+    const binding = await this.resolveSlotCallback(agentId, caller, "reviewer");
     if (binding.slot !== "reviewer") {
       throw new Error(`仅独立复核岗位可调用 ${FACTORY_TOOL_NAMES.submitReview}`);
     }
@@ -4424,10 +4794,10 @@ export class FactoryRunner {
     }
     const saved = await this.enqueue(binding.runId, async () => {
       const current = this.requireRun(binding.runId);
-      this.assertSlotCallbackActive(agentId, binding, current, "reviewer");
+      this.assertSlotCallbackActive(agentId, binding, current, "reviewer", caller);
       const { aggregate, byRepo } = await this.collectDiffStatsSafe(current);
       const commitEvidence = await this.collectCommitEvidence(current, input.commitSha);
-      this.assertSlotCallbackActive(agentId, binding, this.requireRun(binding.runId), "reviewer");
+      this.assertSlotCallbackActive(agentId, binding, this.requireRun(binding.runId), "reviewer", caller);
       let next = recordReview(
         current,
         {
@@ -4446,6 +4816,7 @@ export class FactoryRunner {
       if (aggregate) {
         next = recordDiffStats(next, aggregate, this.now(), byRepo);
       }
+      if (next.slotExecution) next.slotExecution.received = true;
       await this.persistRun(next);
       this.markSubmissionReceived(binding.runId, "reviewer", binding.turnToken);
       return this.publishRunChange(current, next);
@@ -4608,6 +4979,50 @@ export class FactoryRunner {
     }
   }
 
+  private withExecutionId(prompt: string, executionId: string): string {
+    return `${prompt}
+
+本轮每次调用工厂检查或提交工具时，必须传 executionId: "${executionId}"。`;
+  }
+
+  private async dispatchSlot(
+    run: FactoryRun, slot: FactorySlot, agent: AgentHandle, prompt: string, tracker: SubmissionTracker,
+  ): Promise<void> {
+    const executionId = randomUUID();
+    await this.enqueue(run.id, async () => {
+      const live = this.requireRun(run.id);
+      if (this.currentTurnToken(run.id) !== tracker.turnToken || live.status !== "running" ||
+          live.activeSlot !== slot || live.workspaceId !== run.workspaceId ||
+          live.requirementRevision !== run.requirementRevision || live.reworkRound !== run.reworkRound) {
+        throw new Error("岗位派发前任务轮次已变化");
+      }
+      const bound = bindSlotAgent(live, slot, agent.id, this.now());
+      bound.slotExecution = {
+        id: executionId, agentId: agent.id, workspaceId: live.workspaceId, slot,
+        requirementRevision: live.requirementRevision, reworkRound: live.reworkRound, received: false,
+      };
+      await this.commitRun(bound);
+      tracker.agentId = agent.id;
+      this.agentBindings.set(agent.id, { runId: run.id, slot, turnToken: tracker.turnToken });
+    });
+    this.assertOpen();
+    if (this.currentTurnToken(run.id) !== tracker.turnToken) throw new Error("岗位轮次已失效");
+    try {
+      await agent.send(this.withExecutionId(prompt, executionId), {
+        activeTurnBehavior: "queue", messageId: executionId,
+      });
+    } catch (error) {
+      if (!this.closed) await this.enqueue(run.id, async () => {
+        const live = this.requireRun(run.id);
+        if (live.slotExecution?.id === executionId && !live.slotExecution.received &&
+            this.currentTurnToken(run.id) === tracker.turnToken) {
+          await this.commitRun(this.holdForRecovery(live, `发送结果未知，请核对原会话：${formatError(error)}`));
+        }
+      });
+      throw error;
+    }
+  }
+
   private async resolveOrCreateSlotAgent(
     run: FactoryRun,
     slot: FactorySlot,
@@ -4646,12 +5061,8 @@ export class FactoryRunner {
         matchesProfile
       ) {
         assertCurrent();
-        tracker.agentId = existingId;
-        this.agentBindings.set(existingId, { runId: run.id, slot, turnToken });
-        await existing.send(prompt, {
-          activeTurnBehavior: "queue",
-          messageId: randomUUID(),
-        });
+        await this.dispatchSlot(run, slot, existing, prompt, tracker);
+        assertCurrent();
         return existing;
       }
     }
@@ -4673,9 +5084,7 @@ export class FactoryRunner {
       if (created.id !== agentId || !matchesSlot(created.current(), agentId, run, slot)) {
         throw new Error("新岗位会话的工作区或工厂标签不匹配，已阻断派发");
       }
-      tracker.agentId = agentId;
-      this.agentBindings.set(agentId, { runId: run.id, slot, turnToken });
-      await created.send(prompt, { activeTurnBehavior: "queue", messageId: randomUUID() });
+      await this.dispatchSlot(run, slot, created, prompt, tracker);
       return created;
     } catch (error) {
       this.agentBindings.delete(agentId);
@@ -6292,6 +6701,11 @@ export class FactoryRunner {
       await this.store.assertWritable();
       if (this.closed) return;
       let current = this.runs.get(runId);
+      const recovered = this.recoveredAgents.get(runId);
+      if (current && recovered) {
+        if (!await this.waitForRecoveredExecution(current, recovered)) return;
+        current = this.runs.get(runId);
+      }
       if (!current || current.status !== "running" || !current.activeSlot) {
         if (current && current.phase === "review" && current.status === "ready") {
           if (current.preview === null && !current.remoteActivity && !current.remoteDelivery?.length) {
@@ -6362,17 +6776,6 @@ export class FactoryRunner {
         const agent = await this.resolveOrCreateSlotAgent(current, slot, prompt, paseo, token, tracker);
         if (!isCurrent()) return;
 
-        tracker.agentId = agent.id;
-        this.agentBindings.set(agent.id, { runId, slot, turnToken: token });
-        if (!tracker.received) {
-          await this.enqueue(runId, async () => {
-            if (!isCurrent() || tracker.received) return;
-            const latest = this.runs.get(runId);
-            if (!latest || latest.status !== "running" || latest.activeSlot !== slot) return;
-            await this.commitRun(bindSlotAgent(latest, slot, agent.id, this.now()));
-          });
-        }
-
         let waitResult = await this.awaitAgentTurn(current, slot, agent, turnAbort.signal, isCurrent);
         await (this.runQueues.get(runId) ?? Promise.resolve()).catch(() => {});
         if (!isCurrent() || waitResult === null) return;
@@ -6391,7 +6794,7 @@ export class FactoryRunner {
                 live.workspaceId !== verified.workspaceId || !matchesSlot(refreshed?.agent, agent.id, live, slot)) {
               throw new Error("岗位会话归属发生变化，已阻断提醒");
             }
-            await agent.send(buildReminderPrompt(slot, expectedTool), {
+            await agent.send(this.withExecutionId(buildReminderPrompt(slot, expectedTool), live.slotExecution!.id), {
               activeTurnBehavior: "queue",
               messageId: randomUUID(),
             });
@@ -6402,6 +6805,16 @@ export class FactoryRunner {
         }
 
 
+        if (tracker.received) {
+          await this.enqueue(runId, async () => {
+            const latest = this.requireRun(runId);
+            if (!isCurrent() || latest.slotExecution?.agentId !== agent.id ||
+                !latest.slotExecution.received || isFactoryTerminalPhase(latest.phase)) return;
+            if (waitResult.status === "idle") await this.persistRun({ ...latest, slotExecution: null });
+            else await this.commitRun(this.holdForRecovery(latest,
+              waitResult.error || "已收到回执，仍需确认原岗位结束"));
+          });
+        }
         if (!tracker.received) {
           const failureReason =
             waitResult.status !== "idle" || waitResult.error
