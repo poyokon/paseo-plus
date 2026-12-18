@@ -462,19 +462,22 @@ export class LocalPreviewRuntime {
   async stopPreviewAndWait(runId: string): Promise<boolean> {
     const entry = this.processes.get(runId);
     if (!entry) return false;
-    this.processes.delete(runId);
-    const waitExit = entry.exited
+    const waitExit = entry.exited || entry.child.exitCode !== null || entry.child.signalCode !== null
       ? Promise.resolve()
-      : new Promise<void>(resolveExit => {
-        const timer = setTimeout(resolveExit, 1500);
-        entry.child.once("exit", () => {
+      : new Promise<void>((resolveExit, rejectExit) => {
+        const exited = () => {
           clearTimeout(timer);
           resolveExit();
-        });
+        };
+        const timer = setTimeout(() => {
+          entry.child.removeListener("exit", exited);
+          rejectExit(new Error("未确认本地 Preview 进程退出"));
+        }, 1500);
+        entry.child.once("exit", exited);
       });
-    entry.exited = true;
     killProcessTree(entry.child);
     await waitExit;
+    if (this.processes.get(runId) === entry) this.processes.delete(runId);
     return true;
   }
 
