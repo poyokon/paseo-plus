@@ -10613,7 +10613,7 @@ test("investigation workspace lifecycle: keep-branch after restart, ops-local co
 });
 
 test("ensureSlotWorkspaces rolls back fresh workspace on verify failure and tracks only fresh (never legacy) on success", { timeout: 10000 }, async (t) => {
-  const dir = await makeTempDir(t);
+  const dir = await mkdtemp(join(tmpdir(), "factory-runner-"));
   const store = new FactoryStore(join(dir, "runs.json"));
   const now = makeClock()();
   const legacyRun = createRun({
@@ -10628,8 +10628,6 @@ test("ensureSlotWorkspaces rolls back fresh workspace on verify failure and trac
     worktreeIsolated: false,
     requirement: "Legacy task",
   }, now);
-  await store.save([legacyRun]);
-
   let rollbacks = 0;
   let verifyCount = 0;
   let freshSeq = 0;
@@ -10666,7 +10664,12 @@ test("ensureSlotWorkspaces rolls back fresh workspace on verify failure and trac
     },
     now: makeClock(),
   });
-  t.after(() => runner.close());
+  t.after(async () => {
+    await runner.close();
+    await realpath(dir);
+    await rm(dir, { recursive: true, force: true });
+  });
+  await store.save([legacyRun]);
   const { paseo } = createFakePaseo(
     () => runner.getToolHandlers(),
     async () => ({ status: "idle" }),
