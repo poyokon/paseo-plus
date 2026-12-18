@@ -74,6 +74,7 @@ export type ConversationAction = {
   originAgentId: string;
   originWorkspaceId: string;
   action: "pause" | "resume" | "retry" | "stop" | "approve" | "change" | "accept";
+  preserveChanges?: boolean;
   feedback?: string;
   answers?: Record<string, string>;
 };
@@ -91,7 +92,7 @@ export const FACTORY_AUTOPILOT_SYSTEM_PROMPT = [
   "```factory",
   '{"runId":"<runId>"}',
   "```",
-  `The user can control active factory runs from this conversation in natural language (pause, resume, retry, stop/cancel, approve plan or answer questions, request changes with feedback, or accept and continue). Check the current run state and revision with ${FACTORY_TOOL_NAMES.autopilotStatus}, then call ${FACTORY_TOOL_NAMES.control} with runId, expectedRevision, action ("pause" | "resume" | "retry" | "stop" | "approve" | "change" | "accept"), and optional feedback or answers.`,
+  `The user can control active factory runs from this conversation in natural language (pause, resume, retry, stop/cancel, approve plan or answer questions, request changes with feedback, or accept and continue). Check the current run state and revision with ${FACTORY_TOOL_NAMES.autopilotStatus}, then call ${FACTORY_TOOL_NAMES.control} with runId, expectedRevision, action ("pause" | "resume" | "retry" | "stop" | "approve" | "change" | "accept"), and optional feedback or answers. If the user explicitly chooses to preserve an interrupted worktree, send action "resume" with preserveChanges: true.`,
   `Use ${FACTORY_TOOL_NAMES.listDockerEnvs} to inspect configured Preview/Staging Docker environments and project groups, and call ${FACTORY_TOOL_NAMES.deployStaging} ONLY when the user explicitly requests releasing a verified version to Staging.`,
   `Use ${FACTORY_TOOL_NAMES.archiveRuns} with runIds (1–50) and optional archived (default true; false to restore) to archive or restore terminal runs (done/canceled) across all sessions and board history. Query ${FACTORY_TOOL_NAMES.autopilotStatus} with scope: "terminal" and optional archived (true/false) to inspect terminal runs before archiving or restoring.`,
   REPORT_ONLY_NOTIFICATION_INSTRUCTION,
@@ -161,6 +162,7 @@ const FactoryToolQuestionSchema = z.object({
 });
 
 export const FactorySubmitPlanInputSchema = z.object({
+  executionId: z.string().uuid().optional(),
   summary: z.string().min(1),
   executionKind: FactoryExecutionKindSchema.optional(),
   impact: z.string().optional(),
@@ -174,6 +176,7 @@ export const FactorySubmitPlanInputSchema = z.object({
 export type FactorySubmitPlanInput = FactoryPlan;
 
 export const FactoryRunChecksInputSchema = z.object({
+  executionId: z.string().uuid().optional(),
   repoId: z.string().trim().min(1).optional(),
   command: z.string().trim().min(1).optional(),
   withPreview: z.boolean().optional(),
@@ -181,6 +184,7 @@ export const FactoryRunChecksInputSchema = z.object({
 export type FactoryRunChecksInput = z.output<typeof FactoryRunChecksInputSchema>;
 
 export const FactorySubmitBuildInputSchema = z.object({
+  executionId: z.string().uuid().optional(),
   summary: z.string().trim().min(1),
   changedFiles: z.array(z.string()).optional(),
   commitSha: z.string().optional(),
@@ -192,6 +196,7 @@ export type FactorySubmitBuildInput = {
 };
 
 export const FactorySubmitReviewInputSchema = z.object({
+  executionId: z.string().uuid().optional(),
   verdict: FactoryReviewVerdictSchema,
   summary: z.string().trim().min(1),
   blockers: z.array(z.string()).optional(),
@@ -262,6 +267,7 @@ export const FactoryControlInputSchema = z.object({
   runId: z.string().trim().min(1),
   expectedRevision: z.number().int().nonnegative(),
   action: FactoryConversationActionTypeSchema,
+  preserveChanges: z.boolean().optional(),
   feedback: z.string().trim().min(1).optional(),
   answers: z.record(z.string().trim().min(1), z.string().trim().min(1)).optional(),
 });
@@ -319,11 +325,22 @@ export interface FactoryAutopilotToolHandlers {
   onArchiveRuns?(input: FactoryArchiveRunsInput): Promise<FactoryArchiveRunsResult>;
 }
 
+export type SlotToolCaller = {
+  workspaceId: string | null;
+  cwd: string;
+  executionId?: string;
+  paseo: AgentToolContext["paseo"];
+};
+
+function slotCaller(context: AgentToolContext, executionId?: string): SlotToolCaller {
+  return { workspaceId: context.agent.workspaceId, cwd: context.agent.cwd, paseo: context.paseo, executionId };
+}
+
 export interface FactoryToolHandlers {
-  onSubmitPlan(agentId: string, input: FactorySubmitPlanInput): FactoryToolAck | Promise<FactoryToolAck>;
-  onRunChecks(agentId: string, input: FactoryRunChecksInput): FactoryRunChecksResult | Promise<FactoryRunChecksResult>;
-  onSubmitBuild(agentId: string, input: FactorySubmitBuildInput): FactoryToolAck | Promise<FactoryToolAck>;
-  onSubmitReview(agentId: string, input: FactorySubmitReviewInput): FactoryToolAck | Promise<FactoryToolAck>;
+  onSubmitPlan(agentId: string, input: FactorySubmitPlanInput, caller?: SlotToolCaller): FactoryToolAck | Promise<FactoryToolAck>;
+  onRunChecks(agentId: string, input: FactoryRunChecksInput, caller?: SlotToolCaller): FactoryRunChecksResult | Promise<FactoryRunChecksResult>;
+  onSubmitBuild(agentId: string, input: FactorySubmitBuildInput, caller?: SlotToolCaller): FactoryToolAck | Promise<FactoryToolAck>;
+  onSubmitReview(agentId: string, input: FactorySubmitReviewInput, caller?: SlotToolCaller): FactoryToolAck | Promise<FactoryToolAck>;
   autopilot?: FactoryAutopilotToolHandlers;
   bots?: FactoryBotsBridge;
 }
@@ -698,7 +715,7 @@ export function createFactoryTools(handlers: FactoryToolHandlers): FactoryToolSe
         return toolError(validationError);
       }
       try {
-        const ack = await handlers.onSubmitPlan(context.agent.id, normalized);
+        const ack = await handlers.onSubmitPlan(context.agent.id, normalized, slotCaller(context, input.executionId));
         return formatAck(ack, "Plan submitted for confirmation.");
       } catch (error) {
         return toolError(formatError(error));
@@ -718,7 +735,7 @@ export function createFactoryTools(handlers: FactoryToolHandlers): FactoryToolSe
           ...(input.repoId ? { repoId: input.repoId } : {}),
           ...(input.command ? { command: input.command } : {}),
           ...(input.withPreview !== undefined ? { withPreview: input.withPreview } : {}),
-        });
+        }, slotCaller(context, input.executionId));
         const payload = {
           exitCode: result.exitCode,
           ...(result.command !== undefined ? { command: result.command } : {}),
@@ -759,7 +776,7 @@ export function createFactoryTools(handlers: FactoryToolHandlers): FactoryToolSe
         return toolError(validationError);
       }
       try {
-        const ack = await handlers.onSubmitBuild(context.agent.id, normalized);
+        const ack = await handlers.onSubmitBuild(context.agent.id, normalized, slotCaller(context, input.executionId));
         return formatAck(ack, "Build report submitted for independent review.");
       } catch (error) {
         return toolError(formatError(error));
@@ -787,7 +804,7 @@ export function createFactoryTools(handlers: FactoryToolHandlers): FactoryToolSe
         return toolError(invariantError);
       }
       try {
-        const ack = await handlers.onSubmitReview(context.agent.id, normalized);
+        const ack = await handlers.onSubmitReview(context.agent.id, normalized, slotCaller(context, input.executionId));
         return formatAck(ack, `Review verdict "${normalized.verdict}" recorded.`);
       } catch (error) {
         return toolError(formatError(error));
@@ -1111,6 +1128,7 @@ export function createFactoryTools(handlers: FactoryToolHandlers): FactoryToolSe
             const actionPayload: ConversationAction = {
               runId,
               expectedRevision: input.expectedRevision,
+              ...(input.preserveChanges === undefined ? {} : { preserveChanges: input.preserveChanges }),
               originAgentId: caller.originAgentId,
               originWorkspaceId: caller.originWorkspaceId,
               action: actionParsed.data,

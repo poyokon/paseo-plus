@@ -154,6 +154,22 @@ export async function isCommitAncestor(
   }
 }
 
+export async function inspectRecoveryWorktree(
+  cwd: string, baseSha: string | null, exec: DeliveryCommandRunner = defaultExec,
+): Promise<{ dirty: boolean; advanced: boolean }> {
+  if (!baseSha || !GIT_FULL_SHA_RE.test(baseSha)) throw new Error("无法核实工作树基线");
+  const head = await git(exec, cwd, ["rev-parse", "HEAD"]);
+  if (!GIT_FULL_SHA_RE.test(head)) throw new Error("无法核实工作树 HEAD");
+  await git(exec, cwd, ["merge-base", "--is-ancestor", baseSha, head]).catch(() => {
+    throw new Error("当前 HEAD 无法核实为原基线的后代，请核对工作树历史");
+  });
+  const pathspec = await hasSymlinkedNodeModules(cwd) ? ["--", ".", ":!node_modules"] : [];
+  return {
+    dirty: Boolean(await git(exec, cwd, ["--no-optional-locks", "status", "--porcelain", "--untracked-files=normal", ...pathspec])),
+    advanced: head.toLowerCase() !== baseSha.toLowerCase(),
+  };
+}
+
 function errorDetail(error: unknown): string {
   if (error instanceof Error) {
     const stderr = (error as { stderr?: unknown }).stderr;

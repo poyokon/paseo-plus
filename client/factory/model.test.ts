@@ -1014,6 +1014,11 @@ test("createFactoryStore applies optimistic UI, rolls back on RPC failure, and e
   type WatchCallback = (snapshot: FactorySnapshot) => void;
   let watchCallback: WatchCallback | null = null;
   let resolveApprove: ((value: { run: FactoryRun }) => void) | null = null;
+  let resolveContinue!: (value: { run: FactoryRun }) => void;
+  const continueReceipt = new Promise<{ run: FactoryRun }>((resolve) => {
+    resolveContinue = resolve;
+  });
+  let resumeRequests = 0;
   let resolveChanges!: (value: { run: FactoryRun }) => void;
   let rejectDiscard: ((error: Error) => void) | null = null;
 
@@ -1040,7 +1045,7 @@ test("createFactoryStore applies optimistic UI, rolls back on RPC failure, and e
   });
 
   const mockClient: FactoryStoreClient = {
-    async rpc(contract) {
+    async rpc(contract, input) {
       if (contract.name === "factory.approve-plan") {
         const result = await new Promise<{ run: FactoryRun }>((resolve) => {
           resolveApprove = resolve;
@@ -1056,6 +1061,10 @@ test("createFactoryStore applies optimistic UI, rolls back on RPC failure, and e
         });
       }
       if (contract.name === "factory.control-run") {
+        if ((input as { action: string }).action === "resume") {
+          resumeRequests += 1;
+          return await continueReceipt as never;
+        }
         return {
           run: makeRun("run-opt", {
             phase: "build",
@@ -1116,13 +1125,29 @@ test("createFactoryStore applies optimistic UI, rolls back on RPC failure, and e
   assert.equal(store.read().runs[0]?.status, "interrupted");
   assert.equal(store.read().runs[0]?.revision, 5);
 
+  const input = { runId: "run-opt", expectedRevision: 5, action: "resume" } as const;
+  const continuing = store.actions.controlRun(input);
+  assert.equal(store.read().isRunBusy("run-opt"), true);
+  assert.equal(store.read().runs[0]?.status, "interrupted");
+  await assert.rejects(store.actions.controlRun(input), /等待主机回执/);
+  assert.equal(resumeRequests, 1);
+  const held = makeRun("run-opt", {
+    phase: "build", status: "interrupted", revision: 6, lastError: "工作树存在未提交改动",
+  });
+  resolveContinue({ run: held });
+  assert.equal((await continuing).lastError, held.lastError);
+  assert.equal(store.read().runs[0]?.lastError, held.lastError);
+  assert.equal(store.read().isRunBusy("run-opt"), false);
+  await assert.rejects(store.actions.controlRun(input), /任务版本已变化/);
+  assert.equal(resumeRequests, 1);
+
   const changesPromise = store.actions.requestChanges({
-    runId: "run-opt", expectedRevision: 5, feedback: "追加要求",
+    runId: "run-opt", expectedRevision: 6, feedback: "追加要求",
   });
   assert.equal(store.read().isRunBusy("run-opt"), true);
   assert.equal(store.read().runs[0]?.status, "interrupted");
   assert.deepEqual(store.read().runs[0]?.confirmedConstraints, []);
-  const changed = { ...runRev4, revision: 6, requirementRevision: 2, confirmedConstraints: ["追加要求"] };
+  const changed = { ...runRev4, revision: 7, requirementRevision: 2, confirmedConstraints: ["追加要求"] };
   resolveChanges({ run: changed });
   await changesPromise;
   assert.equal(store.read().isRunBusy("run-opt"), false);

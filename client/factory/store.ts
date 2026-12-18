@@ -643,7 +643,7 @@ export function createFactoryStore(
   }
 
   function assertCurrentAction(input: { runId: string; expectedRevision: number }) {
-    if (busyCounts.has(input.runId)) throw new Error("任务操作正在处理中");
+    if (isRunBusy(input.runId)) throw new Error("任务操作正在处理中，请等待主机回执");
     const current = confirmedSnapshot?.runs.find((run) => run.id === input.runId);
     if (!current || current.revision !== input.expectedRevision) {
       throw new Error("任务版本已变化，请查看最新状态后重试");

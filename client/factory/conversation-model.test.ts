@@ -337,7 +337,7 @@ test("conversationCard handles running, interrupted, failed, and prepare needs_i
   );
   assert.equal(interrupted.needsAttention, true);
   assert.equal(interrupted.terminal, false);
-  assert.deepEqual(interrupted.actions, ["resume", "retry", "details"]);
+  assert.deepEqual(interrupted.actions, ["resume", "details"]);
   assertValidActions(interrupted.actions);
 
   const failed = conversationCard(

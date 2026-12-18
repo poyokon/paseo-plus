@@ -223,38 +223,50 @@ test("断线只读：重连或报错时禁点操作并拦截提交，刷新仍�
   assert.equal(findPressables(noSnap, /验收/).length, 0);
 });
 
-test("点击恢复或重试后按实际返回状态显示未恢复或恢复成功", async () => {
+test("继续和失败重试按实际回执显示结果", async () => {
   const interrupted = makeReviewRun({
     phase: "build", status: "interrupted", review: null,
     lastError: "中断对账保留（dirty_worktree）：工作树存在未提交改动",
   });
   for (const [label, action, returned] of [
-    ["恢复", "resume", interrupted],
+    ["保留改动继续", "resume", interrupted],
     ["重试", "retry", makeReviewRun({
       ...interrupted, revision: 4, lastError: "中断对账保留（branch_mismatch）：分支不匹配",
     })],
-    ["恢复", "resume", makeReviewRun({ revision: 4, prNumber: 58 })],
-    ["恢复", "resume", makeReviewRun({ revision: 4, phase: "build", status: "running" })],
+    ["保留改动继续", "resume", makeReviewRun({ revision: 4, phase: "prepare", status: "needs_input" })],
+    ["保留改动继续", "resume", makeReviewRun({ revision: 4, phase: "build", status: "failed", lastError: "主机启动执行失败" })],
+    ["保留改动继续", "resume", makeReviewRun({ revision: 4, prNumber: 58 })],
+    ["保留改动继续", "resume", makeReviewRun({ revision: 4, phase: "build", status: "running" })],
   ] as const) {
     const calls: unknown[] = [];
     const h = createHarness({
-      runs: [interrupted],
+      runs: [action === "retry" ? { ...interrupted, status: "failed" } : interrupted],
       controlRun: async (input) => { calls.push(input); return returned; },
     });
     const button = findPressables(h.renderCard("agent-main"), label)[0]!;
     assert.equal(button.props.disabled, false);
-    (button.props.onPress as () => void)();
+    const press = button.props.onPress as () => void;
+    press();
+    press();
+    if (action === "resume") {
+      assert.match(collectText(h.rerender()), /正在等待主机回执/);
+      assert.equal(findPressables(h.rerender(), "重试").length, 0);
+    }
     await new Promise((resolve) => setImmediate(resolve));
-    assert.deepEqual(calls, [{ runId: interrupted.id, expectedRevision: interrupted.revision, action }]);
+    assert.deepEqual(calls, [{ runId: interrupted.id, expectedRevision: interrupted.revision, action,
+      ...(action === "resume" ? { preserveChanges: true } : {}) }]);
     const feedback = collectText(h.rerender());
     if (returned.status === "interrupted") {
       assert.match(feedback, /任务仍处于中断状态/);
       assert.ok(feedback.includes(returned.lastError!));
       assert.doesNotMatch(feedback, /已恢复后台执行|已触发当前阶段重试/);
-      if (action === "resume") assert.match(feedback, /先核对.*确认保留.*变更需求.*补充要求（change）/s);
-      else assert.doesNotMatch(feedback, /补充要求（change）/);
+      if (action === "resume") assert.match(feedback, /先核对.*保留改动继续/s);
+      else assert.doesNotMatch(feedback, /先核对工作树/);
     } else if (returned.status === "ready") {
       assert.match(feedback, /已找到 PR #58，等待验收/);
+      assert.doesNotMatch(feedback, /已恢复后台执行/);
+    } else if (returned.status === "needs_input" || returned.status === "failed") {
+      assert.match(feedback, returned.status === "needs_input" ? /等待确认方案/ : /主机启动执行失败/);
       assert.doesNotMatch(feedback, /已恢复后台执行/);
     } else {
       assert.match(feedback, /已恢复后台执行/);

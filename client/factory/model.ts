@@ -6,9 +6,12 @@ import {
   FACTORY_SLOTS,
   FACTORY_SLOT_LABELS,
   FACTORY_STATUS_LABELS,
+  factoryControlInterruption,
+  factoryRecoveryNotice,
   isFactoryActiveStatus,
   isFactoryTerminalPhase,
   type FactoryCheckRun,
+  type FactoryControlAction,
   type FactoryDelivery,
   type FactoryPreview,
   type FactoryRepoTarget,
@@ -26,6 +29,18 @@ import {
 } from "../../shared/factory";
 
 export { isCheckUnsuccessful };
+
+export const FACTORY_CONTINUE_LABEL = "继续";
+export const FACTORY_CONTINUE_WAITING = "正在等待主机回执…";
+
+export function factoryControlFeedback(action: FactoryControlAction, run: FactoryRun): string | null {
+  if (action === "pause") return run.status === "interrupted" ? "已暂停后台执行" : null;
+  const interruption = factoryControlInterruption(action, run);
+  if (interruption) throw new Error(interruption);
+  if (run.status === "failed") throw new Error(run.lastError?.trim() || "任务执行失败");
+  if (run.status === "needs_input") return "等待确认方案";
+  return factoryRecoveryNotice(action, run);
+}
 
 export const HUMAN_PHASE_LABELS: Record<"prepare" | "build" | "review", string> = {
   prepare: "定方向",
@@ -323,7 +338,7 @@ export function runControlActions(run: DeliveryState): ("pause" | "resume" | "re
     return run.status === "failed" ? ["retry"] : [];
   }
   if (run.status === "running") return run.remoteActivity ? [] : ["pause"];
-  if (run.status === "interrupted") return ["resume", "retry"];
+  if (run.status === "interrupted") return ["resume"];
   return run.status === "failed" ? ["retry"] : [];
 }
 
