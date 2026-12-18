@@ -175,6 +175,9 @@ export function matchFingerprintTarget(
     (target.sessionProvider || target.backend.replace(/-cli$/, "").replace("openai-compatible", "openai")).toLowerCase() === agent.provider.toLowerCase() &&
     parseModelDescriptor(target.model)?.baseModel === model.baseModel,
   );
-  if (expected) return matches.find(({ target }) => target.effort === expected);
+  if (expected) {
+    const exact = matches.find(({ target }) => target.effort === expected);
+    if (exact) return exact;
+  }
   return matches.find(({ target }) => target.effort === "low") ?? (matches.length === 1 ? matches[0] : undefined);
 }

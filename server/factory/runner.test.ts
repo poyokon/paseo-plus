@@ -5,7 +5,7 @@ import { registerLocalTs } from "../../test-support/local-ts.mjs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
-import { setImmediate } from "node:timers/promises";
+import { setImmediate, setTimeout as delay } from "node:timers/promises";
 import type { PluginNotifications, PluginServerContext } from "@getpaseo/plugin/server";
 import type {
   FactoryRun,
@@ -6005,10 +6005,31 @@ test("in-progress requestChanges invalidates old callback tokens, rejects wrong-
   );
 });
 
-test("critical remote steps (pr_opening and pr_merging) forbid concurrent requirement changes and control mutations", { timeout: 10_000 }, async (t) => {
+test("critical remote steps (pr_opening and pr_merging) guard against concurrent mutations and batch deletion", { timeout: 10_000 }, async (t) => {
   const dir = await makeTempDir(t);
   const store = new FactoryStore(join(dir, "runs.json"));
   const hostChecks = createFakeHostChecks();
+  const timestamp = "2026-04-01T09:00:00.000Z";
+  const ordinary = createRun({
+    id: "ordinary",
+    projectId: "proj-1",
+    projectName: "Demo",
+    workspaceId: "history",
+    workspaceName: "History",
+    cwd: dir,
+    branch: "main",
+    baseSha: "a".repeat(40),
+    worktreeIsolated: false,
+    title: "Canceled task",
+    requirement: "Historical task",
+  }, timestamp);
+  await store.save([discardRun(ordinary, ordinary.revision, undefined, timestamp)]);
+  const save = store.save.bind(store);
+  let writes = 0;
+  store.save = async (runs) => {
+    writes++;
+    return save(runs);
+  };
 
   let markPrOpeningEntered!: () => void;
   const prOpeningEntered = new Promise<void>((resolve) => {
@@ -6131,6 +6152,13 @@ test("critical remote steps (pr_opening and pr_merging) forbid concurrent requir
   // 1. Block inside pr_opening and verify concurrent change/stop/pause are rejected
   await prOpeningEntered;
   const duringPrOpen = (await runner.getRun(launched.id))!;
+  const mixedDelete = await runner.deleteRuns({
+    runIds: [launched.id, ordinary.id, ordinary.id, launched.id, "missing", "missing"],
+  });
+  assert.deepEqual(mixedDelete, { deletedIds: [ordinary.id], skippedIds: [launched.id, "missing"] });
+  assert.deepEqual(hostChecks.releasedRunIds, [ordinary.id]);
+  assert.deepEqual(await runner.getRun(launched.id), duringPrOpen);
+  assert.equal(await runner.getRun(ordinary.id), null);
   await assert.rejects(
     () =>
       runner.requestChanges(
@@ -6188,6 +6216,16 @@ test("critical remote steps (pr_opening and pr_merging) forbid concurrent requir
   // 2. Block inside pr_merging and verify concurrent change is rejected
   await prMergingEntered;
   const duringMerge = (await runner.getRun(launched.id))!;
+  const storedPr = (await new FactoryStore(store.filePath).load()).find(({ id }) => id === launched.id);
+  assert.equal(storedPr?.prNumber, 55);
+  const writesBeforeDelete = writes;
+  assert.deepEqual(await runner.deleteRuns({ runIds: [launched.id, launched.id] }), {
+    deletedIds: [],
+    skippedIds: [launched.id],
+  });
+  assert.equal(writes, writesBeforeDelete);
+  assert.deepEqual(hostChecks.releasedRunIds, [ordinary.id]);
+  assert.deepEqual(await runner.getRun(launched.id), duringMerge);
   await assert.rejects(
     () =>
       autopilot.onConversationAction!(
@@ -6211,6 +6249,8 @@ test("critical remote steps (pr_opening and pr_merging) forbid concurrent requir
   assert.equal(completed.phase, "done");
   assert.equal(completed.status, "done");
   assert.equal(completed.delivery?.merged, true);
+  const storedDelivery = (await new FactoryStore(store.filePath).load()).find(({ id }) => id === launched.id);
+  assert.deepEqual(storedDelivery?.delivery, completed.delivery);
 });
 
 test("conversation acceptance enforces review/ready, approved review, zero unverified, and git checks exitCode=0 & failed<=0 while staying compatible with legacy runs", async (t) => {
@@ -8516,6 +8556,116 @@ test("close preserves confirmed PR evidence while preview release is blocked", {
   }
 });
 
+for (const fails of [false, true]) {
+  test(`batch deletion skips a pending push-pr that ${fails ? "fails" : "succeeds"}`, { timeout: 5_000 }, async (t) => {
+    const dir = await makeTempDir(t);
+    const store = new FactoryStore(join(dir, "runs.json"));
+    const hostChecks = createFakeHostChecks();
+    const timestamp = "2026-12-18T00:00:00.000Z";
+    const seed = createRun({
+      id: "pushing", projectId: "proj", projectName: "Demo", workspaceId: "ws", workspaceName: "Demo",
+      cwd: dir, requirement: "Keep the delivery receipt",
+    }, timestamp);
+    const ready = FactoryRunSchema.parse({
+      ...seed, phase: "review", status: "ready", activeSlot: null,
+      checkRuns: [await hostChecks.manager.runHostCheck({ runId: seed.id, cwd: dir, command: "npm test" })],
+      review: { verdict: "approved", summary: "Verified", blockers: [], advisories: [],
+        unverified: [], commitSha: null, at: timestamp },
+    });
+    await store.save(["ordinary-a", "ordinary-b"].map((id) =>
+      discardRun({ ...seed, id }, seed.revision, undefined, timestamp)).concat(ready));
+    const save = store.save.bind(store);
+    let writes = 0;
+    store.save = async (runs) => {
+      writes++;
+      return save(runs);
+    };
+
+    const entered = shutdownBarrier();
+    const release = shutdownBarrier();
+    const receipt: FactoryDelivery = {
+      mode: "push-pr", targetBranch: "main", prUrl: "https://example.invalid/demo/pull/42",
+      prNumber: 42, prPlatform: "github", commitSha: "b".repeat(40), merged: false,
+      worktreeCleaned: false, summary: "Remote receipt", at: timestamp,
+    };
+    const runner = new FactoryRunner({
+      store, hostChecks: hostChecks.manager,
+      settings: async () => ({ ...DEFAULT_FACTORY_SETTINGS, releasePreviewOnFinish: true }),
+      deliver: async ({ onConfirmed }) => {
+        assert.ok(onConfirmed);
+        await onConfirmed(receipt);
+        entered.open();
+        await release.promise;
+        if (fails) throw new Error("push-pr failed after confirmation");
+        return receipt;
+      },
+    });
+    const { paseo } = createFakePaseo(() => runner.getToolHandlers(), async () => {
+      assert.fail("fixture must not start an agent turn");
+    });
+    const delivery = runner.acceptRun({
+      runId: ready.id, expectedRevision: ready.revision, mode: "push-pr", cleanupWorktree: false,
+    }, paseo);
+    const settled = Promise.allSettled([delivery]);
+    try {
+      await Promise.race([entered.promise, delivery]);
+      const duringPush = await runner.getRun(ready.id);
+      const writesBeforeDelete = writes;
+      await Promise.race([
+        (async () => {
+          assert.deepEqual(await runner.deleteRuns({ runIds: [ready.id, ready.id] }), {
+            deletedIds: [], skippedIds: [ready.id],
+          });
+          assert.equal(writes, writesBeforeDelete);
+          assert.deepEqual(hostChecks.releasedRunIds, []);
+          assert.deepEqual(await runner.deleteRuns({
+            runIds: ["missing", ready.id, "ordinary-b", "ordinary-a", ready.id, "ordinary-b"],
+          }), {
+            deletedIds: ["ordinary-b", "ordinary-a"], skippedIds: ["missing", ready.id],
+          });
+        })(),
+        delay(1_000, undefined, { ref: false }).then(() => assert.fail("batch deletion waited for push-pr")),
+      ]);
+      assert.equal(writes, writesBeforeDelete + 1);
+      assert.deepEqual(hostChecks.releasedRunIds, ["ordinary-b", "ordinary-a"]);
+      assert.deepEqual(await runner.getRun(ready.id), duringPush);
+
+      const writableEntered = shutdownBarrier();
+      const writableRelease = shutdownBarrier();
+      const assertWritable = store.assertWritable.bind(store);
+      store.assertWritable = async () => {
+        store.assertWritable = assertWritable;
+        writableEntered.open();
+        await writableRelease.promise;
+        await assertWritable();
+      };
+      const lateDelete = runner.deleteRuns({ runIds: [ready.id] });
+      try {
+        await Promise.race([writableEntered.promise, lateDelete]);
+        release.open();
+        if (fails) await assert.rejects(delivery, /push-pr failed after confirmation/);
+        else assert.equal((await delivery).phase, "done");
+      } finally {
+        writableRelease.open();
+      }
+      const writesAfterDelivery = writes;
+      assert.deepEqual(await lateDelete, { deletedIds: [], skippedIds: [ready.id] });
+      assert.equal(writes, writesAfterDelivery);
+      const [stored] = await new FactoryStore(store.filePath).load();
+      assert.equal(stored?.id, ready.id);
+      assert.equal(stored?.delivery?.prUrl, receipt.prUrl);
+      assert.equal(stored?.delivery?.commitSha, receipt.commitSha);
+      assert.equal(stored?.phase, fails ? "review" : "done");
+      assert.deepEqual(hostChecks.releasedRunIds, fails
+        ? ["ordinary-b", "ordinary-a"] : ["ordinary-b", "ordinary-a", ready.id]);
+    } finally {
+      release.open();
+      await settled;
+      await runner.close();
+    }
+  });
+}
+
 for (const kind of [
   "manual-single", "manual-multi", "manual-save-failure", "manual-single-cleanup", "manual-multi-cleanup",
   "automatic-open", "automatic-merge", "automatic-preview",
@@ -9957,6 +10107,8 @@ test("service-interrupted git-code runs reconcile non-blockingly on load and bef
         stopAt: opts.stopAt ?? null,
         title: `Task ${id}`,
         requirement: "Recover after reload",
+        originAgentId: "recovery-lead",
+        originWorkspaceId: "recovery-ws",
       },
       "2026-12-17T10:00:00.000Z",
     );
@@ -10142,6 +10294,33 @@ test("service-interrupted git-code runs reconcile non-blockingly on load and bef
   );
   assert.equal(retryWhileDirty.status, "interrupted");
   assert.equal(retryWhileDirty.revision, heldAfterBoot.revision);
+  assert.equal(builderSpawns, 0);
+
+  const control = createFactoryTools(runner1.getToolHandlers()).autopilotTools.find(
+    ({ name }) => name === "factory_control",
+  )!;
+  for (const action of ["resume", "retry"] as const) {
+    const response = await control.execute(
+      { action, runId: runHeld.id, expectedRevision: heldAfterBoot.revision },
+      {
+        agent: {
+          id: "recovery-lead", workspaceId: "recovery-ws", parentAgentId: null,
+          provider: "codex", cwd: dir, title: "主管", background: false, metadata: {},
+        },
+        paseo,
+        signal: new AbortController().signal,
+      },
+    );
+    assert.equal(response.isError, true);
+    const payload = JSON.parse(response.text ?? "{}") as Record<string, unknown>;
+    assert.deepEqual(response.structuredContent, payload);
+    assert.equal(payload.ok, false);
+    assert.equal(payload.runId, runHeld.id);
+    assert.equal(payload.revision, heldAfterBoot.revision);
+    assert.equal(payload.status, "interrupted");
+    assert.equal(payload.lastError, heldAfterBoot.lastError);
+    assert.match(String(payload.error), /任务仍处于中断状态.*先核对.*确认保留.*变更需求.*补充要求（change）/s);
+  }
   assert.equal(builderSpawns, 0);
 
   // 3. Once user cleans dirty worktree (reconcile returns no_op), explicit resume proceeds normally!

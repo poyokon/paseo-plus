@@ -64,7 +64,11 @@ test("migrates the passive pill setting and matches normalized provider/model/ef
   const items = [{ ...candidate, history: [] }];
   assert.equal(matchFingerprintTarget(items, { provider: "codex", model: "other/BIG-low" })?.target, big);
   assert.equal(matchFingerprintTarget(items, { provider: "antigravity", model: "big" }), undefined);
-  assert.equal(matchFingerprintTarget(items, { provider: "codex", model: "big-high" }), undefined);
+  assert.equal(matchFingerprintTarget(items, { provider: "codex", model: "big-high" })?.target, big);
+  const bigHigh = targetSchema.parse({ backend: "codex-cli", model: "provider/big", effort: "high" });
+  const both = [...items, { ...candidate, target: bigHigh, history: [] }];
+  assert.equal(matchFingerprintTarget(both, { provider: "codex", model: "big-high" })?.target, bigHigh);
+  assert.equal(matchFingerprintTarget(both, { provider: "codex", model: "big-medium" })?.target, big);
 });
 
 test("records and reloads baselines, then distinguishes normal, warn, drift and errors", async (t) => {

@@ -675,31 +675,15 @@ export function createFactoryStore(
   }
 
   async function requestChanges(input: FactoryRequestChangesParams): Promise<FactoryRun> {
-    return runOptimisticMutation(
-      input.runId,
-      "提交修改要求失败",
-      (base, nowIso) => ({
-        ...base,
-        phase: "build",
-        status: "running",
-        activeSlot: "builder",
-        reworkRound: 0,
-        confirmedConstraints: appendConstraints(base.confirmedConstraints, [
-          input.feedback,
-          ...(input.selectedAdvisories ?? []),
-        ]),
-        lastError: null,
-        updatedAt: nowIso,
-      }),
-      async () =>
-        (
-          await client.rpc(factoryRequestChangesRpc, {
-            ...input,
-            feedback: input.feedback ?? "",
-            selectedAdvisories: input.selectedAdvisories ?? [],
-          })
-        ).run,
-    );
+    return runAction([input.runId], "提交修改要求失败", async () => {
+      const { run } = await client.rpc(factoryRequestChangesRpc, {
+        ...input,
+        feedback: input.feedback ?? "",
+        selectedAdvisories: input.selectedAdvisories ?? [],
+      });
+      applyRun(run);
+      return run;
+    });
   }
 
   async function discardRun(input: FactoryDiscardRunInput): Promise<FactoryRun> {

@@ -12,6 +12,8 @@ import {
   FACTORY_RUN_LABEL,
   FACTORY_SLOT_LABEL,
   FACTORY_STOP_ATS,
+  factoryControlInterruption,
+  factoryRecoveryNotice,
   FactoryExecutionKindSchema,
   FactoryReviewVerdictSchema,
   FactoryReviewScopeNotesSchema,
@@ -1040,8 +1042,12 @@ export function createFactoryTools(handlers: FactoryToolHandlers): FactoryToolSe
             };
             try {
               const run = await autopilotHandlers.onConversationAction(actionPayload, context.paseo);
+              const error = factoryControlInterruption(actionParsed.data, run);
+              const notice = factoryRecoveryNotice(actionParsed.data, run);
               const payload = {
-                ok: true,
+                ok: error === null,
+                ...(notice === null ? {} : { notice }),
+                ...(error === null ? {} : { error }),
                 runId: run.id,
                 revision: run.revision ?? 0,
                 action: actionParsed.data,
@@ -1055,7 +1061,11 @@ export function createFactoryTools(handlers: FactoryToolHandlers): FactoryToolSe
                 stagingUrl: run.stagingDeployment?.url ?? null,
                 lastError: run.lastError,
               };
-              return { text: JSON.stringify(payload), structuredContent: payload };
+              return {
+                ...(error === null ? {} : { isError: true }),
+                text: JSON.stringify(payload),
+                structuredContent: payload,
+              };
             } catch (error) {
               return toolError(formatError(error));
             }

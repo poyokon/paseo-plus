@@ -11,6 +11,7 @@ import type { FactoryConnectionState } from "./store";
 
 const loader = registerLocalTs();
 const sharedFactory = await import("../../shared/factory");
+const factoryEvidence = await import("../../shared/factory-evidence");
 const factoryModel = await import("./model");
 const conversationModel = await import("./conversation-model");
 const uiTokens = await import("../ui/tokens");
@@ -145,9 +146,11 @@ const makeReviewRun = (overrides: Partial<FactoryRun> = {}): FactoryRun =>
 
 function createHarness(opts: {
   runs?: FactoryRun[]; hasSnapshot?: boolean; connectionState?: FactoryConnectionState; error?: string | null;
+  controlRun?: (input: unknown) => Promise<FactoryRun>;
+  requestChanges?: (input: unknown) => Promise<FactoryRun>;
 }) {
   const renderer = createRenderer();
-  const calls = { acceptRun: [] as unknown[], refresh: 0 };
+  const calls = { acceptRun: [] as unknown[], refresh: 0, openExternalUrl: [] as string[] };
   const runs = opts.runs ?? [];
   const snapshot: FactorySnapshot | null = opts.hasSnapshot === false ? null : {
     runs, profiles: [], slotBindings: { planner: null, builder: null, reviewer: null }, settings: sharedFactory.DEFAULT_FACTORY_SETTINGS,
@@ -157,16 +160,17 @@ function createHarness(opts: {
     busyRunIds: new Set<string>(), isRunBusy: () => false, openOverview: () => true, clearActionError: () => {},
     refresh: async () => { calls.refresh += 1; },
     acceptRun: async (input: unknown) => { calls.acceptRun.push(input); return makeReviewRun({ phase: "done", status: "done" }); },
-    controlRun: async () => makeReviewRun(), approvePlan: async () => makeReviewRun(),
-    revisePlan: async () => makeReviewRun(), requestChanges: async () => makeReviewRun(),
+    controlRun: opts.controlRun ?? (async () => makeReviewRun()), approvePlan: async () => makeReviewRun(),
+    revisePlan: async () => makeReviewRun(), requestChanges: opts.requestChanges ?? (async () => makeReviewRun()),
   };
   const host = (type: string) => (props: Record<string, unknown>) => ({ type, props, key: null });
   const modules: Record<string, unknown> = {
     react: renderer.react, "react/jsx-runtime": renderer.reactRuntime,
     "react-native": { Platform: { OS: "macos" }, Pressable: host("Pressable"), Text: host("Text"), View: host("View") },
-    "@getpaseo/plugin/client": { openExternalUrl: async () => {} },
+    "@getpaseo/plugin/client": { openExternalUrl: async (url: string) => { calls.openExternalUrl.push(url); } },
     "@getpaseo/plugin/client/ui": { Icon: host("Icon"), TextInput: host("TextInput"), useToast: () => ({ show() {}, error() {} }) },
-    "../../shared/factory": sharedFactory, "../ui/tokens": uiTokens, "./tokens": uiTokens,
+    "../../shared/factory": sharedFactory, "../../shared/factory-evidence": factoryEvidence,
+    "../ui/tokens": uiTokens, "./tokens": uiTokens,
     "./model": factoryModel, "./conversation-model": conversationModel, "./session-detail": { CompactProgressBar: () => null },
     "./store": { useFactoryFeed: () => feed, useFactoryClock: () => Date.parse("2026-12-16T15:01:00.000Z") },
   };
@@ -179,6 +183,7 @@ function createHarness(opts: {
   const ConversationCard = cardMod.ConversationCard as (props: ConversationCardProps) => unknown;
   return {
     calls,
+    feed,
     primitives,
     render: renderer.render,
     renderCard: (agentId: string, runId = "run-1", activeTheme: PluginHostProps["theme"] = theme) =>
@@ -217,6 +222,45 @@ test("断线只读：重连或报错时禁点操作并拦截提交，刷新仍�
   assert.equal(findPressables(noSnap, /验收/).length, 0);
 });
 
+test("点击恢复或重试后按实际返回状态显示未恢复或恢复成功", async () => {
+  const interrupted = makeReviewRun({
+    phase: "build", status: "interrupted", review: null,
+    lastError: "中断对账保留（dirty_worktree）：工作树存在未提交改动",
+  });
+  for (const [label, action, returned] of [
+    ["恢复", "resume", interrupted],
+    ["重试", "retry", makeReviewRun({
+      ...interrupted, revision: 4, lastError: "中断对账保留（branch_mismatch）：分支不匹配",
+    })],
+    ["恢复", "resume", makeReviewRun({ revision: 4, prNumber: 58 })],
+    ["恢复", "resume", makeReviewRun({ revision: 4, phase: "build", status: "running" })],
+  ] as const) {
+    const calls: unknown[] = [];
+    const h = createHarness({
+      runs: [interrupted],
+      controlRun: async (input) => { calls.push(input); return returned; },
+    });
+    const button = findPressables(h.renderCard("agent-main"), label)[0]!;
+    assert.equal(button.props.disabled, false);
+    (button.props.onPress as () => void)();
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(calls, [{ runId: interrupted.id, expectedRevision: interrupted.revision, action }]);
+    const feedback = collectText(h.rerender());
+    if (returned.status === "interrupted") {
+      assert.match(feedback, /任务仍处于中断状态/);
+      assert.ok(feedback.includes(returned.lastError!));
+      assert.doesNotMatch(feedback, /已恢复后台执行|已触发当前阶段重试/);
+      if (action === "resume") assert.match(feedback, /先核对.*确认保留.*变更需求.*补充要求（change）/s);
+      else assert.doesNotMatch(feedback, /补充要求（change）/);
+    } else if (returned.status === "ready") {
+      assert.match(feedback, /已找到 PR #58，等待验收/);
+      assert.doesNotMatch(feedback, /已恢复后台执行/);
+    } else {
+      assert.match(feedback, /已恢复后台执行/);
+    }
+  }
+});
+
 test("验收未检查与检查失败时禁止点击验收", () => {
   const unchecked = createHarness({ runs: [makeReviewRun({ checkRuns: [] })] }).renderCard("agent-main");
   assert.equal(findPressables(unchecked, /验收/).length, 0);
@@ -230,6 +274,80 @@ test("验收未检查与检查失败时禁止点击验收", () => {
   assert.match(collectText(failed), /有阻塞待处理/);
   assert.match(collectText(failed), /1 ✗/);
   assert.match(collectText(failed), /当前暂不可直接验收/);
+});
+
+test("当前失败优先于五条更新的成功检查", () => {
+  const h = createHarness({
+    runs: [makeReviewRun({
+      checkRuns: [
+        makeCheck({ command: "npm run blocked", exitCode: 2 }),
+        ...Array.from({ length: 5 }, (_, i) => makeCheck({
+          id: `pass-${i}`, command: `npm run pass-${i}`, at: "2026-12-16T15:01:00.000Z",
+        })),
+      ],
+    })],
+  });
+  const tree = h.renderCard("agent-main");
+  assert.doesNotMatch(collectText(tree), /npm run blocked/);
+  const toggle = findPressables(tree, "查看失败原因（1）")[0]!;
+  assert.equal(toggle.props.accessibilityRole, "button");
+  assert.equal((toggle.props.accessibilityState as { expanded: boolean }).expanded, false);
+  (toggle.props.onPress as () => void)();
+  const expanded = h.rerender();
+  assert.match(collectText(expanded), /当前检查（5\/6）.*npm run blocked.*exit 2.*npm run pass-4/s);
+  assert.doesNotMatch(collectText(expanded), /npm run pass-0/);
+  const more = findPressables(expanded, "展开更多检查（1）")[0]!;
+  (more.props.onPress as () => void)();
+  const all = h.rerender();
+  assert.match(collectText(all), /当前检查（6\/6）.*npm run pass-0/s);
+  const less = findPressables(all, "收起更多检查")[0]!;
+  assert.equal((less.props.accessibilityState as { expanded: boolean }).expanded, true);
+  (less.props.onPress as () => void)();
+  assert.doesNotMatch(collectText(h.rerender()), /npm run pass-0/);
+});
+
+test("同仓库命令重跑成功后只显示当前结果", () => {
+  const h = createHarness({
+    runs: [makeReviewRun({
+      checkRuns: [
+        makeCheck({ id: "old", repoId: "app", repoName: "App", exitCode: 2 }),
+        makeCheck({ id: "new", repoId: "app", repoName: "App", at: "2026-12-16T15:01:00.000Z" }),
+      ],
+    })],
+  });
+  const tree = h.renderCard("agent-main");
+  assert.equal(findPressables(tree, "查看失败原因").length, 0);
+  const toggle = findPressables(tree, "证据明细")[0]!;
+  (toggle.props.onPress as () => void)();
+  assert.equal(findAll(h.rerender(), (node) => node.type === "Text" && collectText(node) === "[App] npm test").length, 1);
+});
+
+test("断连可查看多仓当前失败，只有安全日志链接可打开", () => {
+  const runs = [makeReviewRun({
+    checkRuns: [
+      makeCheck({ id: "old", repoId: "app", repoName: "App", exitCode: 7, logUrl: "https://logs.example.invalid/old" }),
+      makeCheck({ id: "empty", repoId: "api", passed: 0, logUrl: "https://user:pass@logs.example.invalid/empty" }),
+      makeCheck({ id: "failed", repoId: "worker", passed: 5, failed: 1, summary: "RAW_LOG_FIXTURE" }),
+      makeCheck({ id: "pass", repoId: "app", repoName: "App", at: "2026-12-16T15:01:00.000Z", logUrl: "https://logs.example.invalid/current" }),
+    ],
+  })];
+  const h = createHarness({ runs, connectionState: "reconnecting" });
+  const tree = h.renderCard("agent-main");
+  const toggle = findPressables(tree, "查看失败原因（2）")[0]!;
+  assert.notEqual(toggle.props.disabled, true);
+  (toggle.props.onPress as () => void)();
+  const details = h.rerender();
+  assert.match(collectText(details), /\[worker\] npm test.*failed 1, exit 0.*\[api\] npm test.*未执行有效测试.*\[App\] npm test.*6✓/s);
+  assert.doesNotMatch(collectText(details), /exit 7|RAW_LOG_FIXTURE|user:pass/);
+  const links = findPressables(details, "日志");
+  assert.equal(links.length, 1);
+  assert.equal(links[0]?.props.accessibilityRole, "link");
+  (links[0]!.props.onPress as () => void)();
+  assert.deepEqual(h.calls.openExternalUrl, ["https://logs.example.invalid/current"]);
+  assert.equal(findPressables(details, "反馈返工")[0]?.props.disabled, true);
+  assert.notEqual(findPressables(details, "刷新")[0]?.props.disabled, true);
+  (findPressables(details, "收起证据")[0]!.props.onPress as () => void)();
+  assert.doesNotMatch(collectText(h.rerender()), /\[worker\] npm test/);
 });
 
 test("检查与复核通过后仅提供 keep-branch 安全验收且不清理工作树", async () => {
@@ -282,4 +400,156 @@ test("运行中状态指示在绿色主题 accent 下使用标准蓝，默认 in
   const defaultInfoBadge = h.render({ type: Badge, props: { theme: greenTheme, tone: "info", label: "推荐" }, key: null });
   const defaultInfoText = findAll(defaultInfoBadge, (n) => n.type === "Text")[0];
   assert.equal(flatStyle(defaultInfoText?.props.style).color, "#0F766E");
+});
+
+test("反馈草稿清空、撤销与版本隔离", () => {
+  const review = makeReviewRun();
+  review.review!.advisories = ["补回归"];
+  const other = makeReviewRun({ id: "run-2" });
+  const h = createHarness({ runs: [review, other] });
+  const press = (label: string) => {
+    const button = findPressables(h.rerender(), label)[0];
+    assert.ok(button, label);
+    (button.props.onPress as () => void)();
+  };
+  const input = () => findAll(h.rerender(), (node) => node.type === "TextInput")[0]!;
+
+  h.renderCard("agent-main");
+  press("反馈返工");
+  (input().props.onChangeText as (text: string) => void)(" 保留原文 ");
+  press("补回归");
+  press("清空草稿");
+  assert.equal(input().props.value, "");
+  assert.equal((findPressables(h.rerender(), "补回归")[0]!.props.accessibilityState as { selected: boolean }).selected, false);
+  h.feed.runs = [{ ...review, revision: 4 }, other];
+  press("撤销清空");
+  assert.equal(input().props.value, " 保留原文 ");
+  assert.equal((findPressables(h.rerender(), "补回归")[0]!.props.accessibilityState as { selected: boolean }).selected, true);
+
+  press("清空草稿");
+  press("补回归");
+  assert.equal(findPressables(h.rerender(), "撤销清空").length, 0);
+  press("清空草稿");
+  (input().props.onChangeText as (text: string) => void)("新草稿");
+  assert.equal(findPressables(h.rerender(), "撤销清空").length, 0);
+  press("清空草稿");
+  h.feed.connectionState = "reconnecting";
+  assert.equal(input().props.editable, false);
+  assert.equal(findPressables(h.rerender(), "撤销清空")[0]?.props.disabled, true);
+  press("撤销清空");
+  assert.equal(input().props.value, "");
+  h.feed.connectionState = "connected";
+  h.feed.runs = [{ ...review, requirementRevision: review.requirementRevision + 1 }, other];
+  press("反馈返工");
+  assert.equal(input().props.value, "");
+  assert.equal(findPressables(h.rerender(), "撤销清空").length, 0);
+
+  (input().props.onChangeText as (text: string) => void)("切换前草稿");
+  press("清空草稿");
+  h.renderCard("agent-main", "run-2");
+  h.renderCard("agent-main");
+  press("反馈返工");
+  assert.equal(input().props.value, "");
+  assert.equal(findPressables(h.rerender(), "撤销清空").length, 0);
+});
+
+test("提交反馈即时防重，失败保留草稿，成功换版后仍可看到回执", async () => {
+  const review = makeReviewRun();
+  review.review!.advisories = ["补回归"];
+  const next = makeReviewRun({
+    phase: "build", status: "running", revision: 4, requirementRevision: review.requirementRevision + 1,
+  });
+  const calls: unknown[] = [];
+  let rejectFirst!: (error: Error) => void;
+  const first = new Promise<FactoryRun>((_resolve, reject) => { rejectFirst = reject; });
+  let resolveSecond!: (run: FactoryRun) => void;
+  const second = new Promise<FactoryRun>((resolve) => { resolveSecond = resolve; });
+  const h = createHarness({
+    runs: [review, { ...review, id: "run-2" }],
+    requestChanges: (input) => {
+      calls.push(input);
+      return calls.length === 1 ? first : second;
+    },
+  });
+  const button = (label: string) => {
+    const match = findPressables(h.rerender(), label)[0];
+    assert.ok(match, label);
+    return match;
+  };
+  const press = (label: string) => (button(label).props.onPress as () => void)();
+  const input = () => findAll(h.rerender(), (node) => node.type === "TextInput")[0]!;
+  const edit = (text: string) => (input().props.onChangeText as (value: string) => void)(text);
+
+  h.renderCard("agent-main");
+  press("反馈返工");
+  edit("首稿");
+  press("补回归");
+  const submit = button("提交返工").props.onPress as () => void;
+  submit();
+  submit();
+  assert.deepEqual(calls, [{ runId: review.id, expectedRevision: 3, feedback: "首稿", selectedAdvisories: ["补回归"] }]);
+  assert.equal(button("提交中…").props.disabled, true);
+  assert.equal(input().props.editable, false);
+  assert.doesNotMatch(collectText(h.rerender()), /已提交/);
+
+  rejectFirst(new Error("离线夹具：提交失败"));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.match(collectText(h.rerender()), /离线夹具：提交失败/);
+  assert.equal(input().props.value, "首稿");
+  edit("修订稿");
+  press("提交返工");
+  assert.deepEqual(calls[1], { runId: review.id, expectedRevision: 3, feedback: "修订稿", selectedAdvisories: ["补回归"] });
+  h.feed.runs = [next, h.feed.runs[1]!];
+  assert.match(collectText(h.rerender()), /提交中…/);
+  assert.doesNotMatch(collectText(h.rerender()), /已提交/);
+  resolveSecond(next);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.match(collectText(h.rerender()), /返工反馈已提交/);
+  press("变更需求");
+  assert.equal(input().props.value, "");
+  assert.equal(findPressables(h.rerender(), "撤销清空").length, 0);
+  h.renderCard("agent-main", "run-2");
+  assert.doesNotMatch(collectText(h.renderCard("agent-main")), /返工反馈已提交/);
+});
+
+test("运行中变更只读可保留草稿，收到未换版响应时不显示回执", async () => {
+  const run = makeReviewRun({ phase: "build", status: "running", review: null });
+  const updated = { ...run, revision: 4, requirementRevision: run.requirementRevision + 1 };
+  const calls: unknown[] = [];
+  const h = createHarness({
+    runs: [run],
+    requestChanges: async (input) => {
+      calls.push(input);
+      if (calls.length === 1) return run;
+      h.feed.runs = [updated];
+      return updated;
+    },
+  });
+  const input = () => findAll(h.rerender(), (node) => node.type === "TextInput")[0]!;
+  const press = (label: string) => {
+    const button = findPressables(h.rerender(), label)[0];
+    assert.ok(button, label);
+    (button.props.onPress as () => void)();
+  };
+  h.renderCard("agent-main");
+  press("变更需求");
+  (input().props.onChangeText as (text: string) => void)("追加要求");
+  press("清空草稿");
+  press("撤销清空");
+
+  h.feed.connectionState = "reconnecting";
+  press("清空草稿");
+  press("提交变更");
+  assert.equal(input().props.value, "追加要求");
+  assert.equal(calls.length, 0);
+  h.feed.connectionState = "connected";
+  press("提交变更");
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.match(collectText(h.rerender()), /主机未确认反馈提交/);
+  assert.doesNotMatch(collectText(h.rerender()), /需求变更已提交/);
+  assert.equal(input().props.value, "追加要求");
+  press("提交变更");
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(calls.length, 2);
+  assert.match(collectText(h.rerender()), /需求变更已提交/);
 });

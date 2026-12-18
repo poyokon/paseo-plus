@@ -2,8 +2,11 @@ import { openExternalUrl, type PluginHostProps } from "@getpaseo/plugin/client";
 import { Icon, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import { useMemo, useRef, useState, type ReactNode } from "react";
 import { Platform, Pressable, Text, View } from "react-native";
+import { getCheckIssue } from "../../shared/factory-evidence";
 import {
   FACTORY_STOP_AT_LABELS,
+  factoryControlInterruption,
+  factoryRecoveryNotice,
   isMultiRepoRun,
   type FactoryControlAction,
   type FactoryDelivery,
@@ -28,7 +31,6 @@ import {
   detectRunStall,
   formatCompactTime,
   formatDurationMs,
-  isCheckUnsuccessful,
   isTerminalRun,
   latestProgressLabel,
   runProjectDisplayLabel,
@@ -60,6 +62,7 @@ type CardActionKey =
 
 const MONO_FONT = Platform.OS === "ios" ? "Menlo" : "monospace";
 const MAX_FEEDBACK_LENGTH = 200;
+const DEFAULT_CHECK_LIMIT = 5;
 
 function toErrorMessage(error: unknown, fallback: string): string {
   if (error instanceof Error && error.message.trim().length > 0) {
@@ -138,12 +141,6 @@ function controlActionLabel(action: FactoryControlAction): string {
   return "重试";
 }
 
-function controlActionDoneText(action: FactoryControlAction): string {
-  if (action === "pause") return "已暂停后台执行";
-  if (action === "resume") return "已恢复后台执行";
-  return "已触发当前阶段重试";
-}
-
 function CompactSection({
   theme,
   children,
@@ -183,9 +180,15 @@ function CompactSection({
   );
 }
 
-export function ConversationCard({ agentId, runId, theme }: ConversationCardProps) {
+export function ConversationCard(props: ConversationCardProps) {
+  return <ConversationCardForTask key={JSON.stringify([props.agentId, props.runId])} {...props} />;
+}
+
+function ConversationCardForTask({ agentId, runId, theme }: ConversationCardProps) {
   const t = createUiTokens(theme);
   const feed = useFactoryFeed();
+  const [changesSubmitting, setChangesSubmitting] = useState(false);
+  const [changesReceipt, setChangesReceipt] = useState<{ revision: number; message: string } | null>(null);
 
   const hasValidIds = agentId.trim().length > 0 && runId.trim().length > 0;
   const run = useMemo(() => {
@@ -259,11 +262,32 @@ export function ConversationCard({ agentId, runId, theme }: ConversationCardProp
     return null;
   }
 
+  const requirementRevision = run.requirementRevision;
+  async function submitChanges(input: Parameters<FactoryFeed["requestChanges"]>[0]) {
+    setChangesSubmitting(true);
+    setChangesReceipt(null);
+    try {
+      const updated = await feed.requestChanges(input);
+      if (updated.id !== runId || updated.requirementRevision <= requirementRevision) {
+        throw new Error("主机未确认反馈提交，请刷新任务后重试");
+      }
+      setChangesReceipt({
+        revision: updated.requirementRevision,
+        message: run?.phase === "review" ? "返工反馈已提交" : "需求变更已提交",
+      });
+    } finally {
+      setChangesSubmitting(false);
+    }
+  }
+
   const contentKey = `${run.id}:${run.requirementRevision}:${planQuestionsSignature(run)}`;
   return (
     <ConversationCardContent
       key={contentKey}
       activeRun={run}
+      changesSubmitting={changesSubmitting}
+      changesReceipt={changesReceipt?.revision === requirementRevision ? changesReceipt.message : null}
+      submitChanges={submitChanges}
       feed={feed}
       nowMs={nowMs}
       readOnly={readOnly}
@@ -274,12 +298,18 @@ export function ConversationCard({ agentId, runId, theme }: ConversationCardProp
 
 function ConversationCardContent({
   activeRun,
+  changesSubmitting,
+  changesReceipt,
+  submitChanges,
   feed,
   nowMs,
   readOnly,
   theme,
 }: {
   activeRun: FactoryRun;
+  changesSubmitting: boolean;
+  changesReceipt: string | null;
+  submitChanges(input: Parameters<FactoryFeed["requestChanges"]>[0]): Promise<void>;
   feed: FactoryFeed;
   nowMs: number;
   readOnly: boolean;
@@ -297,7 +327,9 @@ function ConversationCardContent({
   const [changesOpen, setChangesOpen] = useState(false);
   const [changesFeedback, setChangesFeedback] = useState("");
   const [selectedAdvisories, setSelectedAdvisories] = useState<string[]>([]);
+  const [clearedDraft, setClearedDraft] = useState<{ feedback: string; advisories: string[] } | null>(null);
   const [evidenceOpen, setEvidenceOpen] = useState(false);
+  const [allChecksOpen, setAllChecksOpen] = useState(false);
   const [planDetailsOpen, setPlanDetailsOpen] = useState(false);
   const [pendingAction, setPendingAction] = useState<CardActionKey | null>(null);
   const [localError, setLocalError] = useState<string | null>(null);
@@ -324,7 +356,7 @@ function ConversationCardContent({
   const isOpsLocal = activeRun.executionKind === "ops-local";
   const merged = isRunMerged(activeRun);
   const storeBusy = feed.isRunBusy(activeRun.id) || feed.busyRunIds.has(activeRun.id);
-  const busy = storeBusy || pendingAction !== null;
+  const busy = storeBusy || changesSubmitting || pendingAction !== null;
   const actionsDisabled = readOnly || busy;
 
   const canApprovePlan =
@@ -421,7 +453,10 @@ function ConversationCardContent({
     readyPreviewUrlFromObject(activeRun.preview) ||
       activeRun.repos.some((repo) => Boolean(readyPreviewUrlFromObject(repo.preview))),
   );
-  const latestChecks = activeRun.checkRuns.slice(-5).reverse();
+  const { failedChecks, verifiedChecks } = acceptance;
+  const checkCount = failedChecks.length + verifiedChecks.length;
+  const currentChecks = [...failedChecks].reverse().concat([...verifiedChecks].reverse());
+  const displayChecks = allChecksOpen ? currentChecks : currentChecks.slice(0, DEFAULT_CHECK_LIMIT);
   const displayFiles = stats.files.slice(0, 8);
   const errorMessage = localError ?? feed.actionError;
 
@@ -444,7 +479,7 @@ function ConversationCardContent({
   const hasEvidenceDetails = Boolean(
     activeRun.build?.summary ||
       activeRun.review?.summary ||
-      latestChecks.length > 0 ||
+      checkCount > 0 ||
       displayFiles.length > 0 ||
       acceptance.unverified.length > 0 ||
       acceptance.advisories.length > 0 ||
@@ -456,7 +491,7 @@ function ConversationCardContent({
     fallbackError: string,
     task: () => Promise<unknown>,
   ): Promise<boolean> {
-    if (!mountedRef.current || readOnly || storeBusy || pendingAction !== null || inFlightRef.current) {
+    if (!mountedRef.current || actionsDisabled || inFlightRef.current) {
       return false;
     }
     inFlightRef.current = true;
@@ -496,18 +531,23 @@ function ConversationCardContent({
   }
 
   async function handleControl(action: FactoryControlAction) {
+    let notice: string | null = null;
     const ok = await runGuardedAction(
       action,
       `${controlActionLabel(action)}任务失败`,
-      () =>
-        feed.controlRun({
+      async () => {
+        const run = await feed.controlRun({
           runId: activeRun.id,
           expectedRevision: activeRun.revision,
           action,
-        }),
+        });
+        const interruption = factoryControlInterruption(action, run);
+        if (interruption) throw new Error(interruption);
+        notice = action === "pause" ? "已暂停后台执行" : factoryRecoveryNotice(action, run);
+      },
     );
     if (ok) {
-      setActionNotice(controlActionDoneText(action));
+      setActionNotice(notice);
     }
   }
 
@@ -588,7 +628,7 @@ function ConversationCardContent({
   }
 
   async function handleRequestChanges() {
-    if (!mountedRef.current || !canRequestChanges) return;
+    if (!mountedRef.current || !canRequestChanges || actionsDisabled || inFlightRef.current) return;
     if (changesTooLong) {
       setLocalError(`反馈不能超过 ${MAX_FEEDBACK_LENGTH} 字`);
       return;
@@ -605,7 +645,7 @@ function ConversationCardContent({
       "changes",
       canReworkInReview ? "提交返工反馈失败" : "提交运行中变更失败",
       () =>
-        feed.requestChanges({
+        submitChanges({
           runId: activeRun.id,
           expectedRevision: activeRun.revision,
           feedback: trimmedChanges,
@@ -615,15 +655,34 @@ function ConversationCardContent({
     if (ok) {
       setChangesFeedback("");
       setSelectedAdvisories([]);
+      setClearedDraft(null);
       setChangesOpen(false);
-      setActionNotice(
-        canReworkInReview ? "已提交返工反馈，进入重新修改" : "已提交运行中需求变更",
-      );
     }
   }
 
+  function editChangesFeedback(value: string) {
+    if (actionsDisabled || inFlightRef.current) return;
+    setChangesFeedback(value);
+    setClearedDraft(null);
+  }
+
+  function clearChangesDraft() {
+    if (actionsDisabled || inFlightRef.current || (!changesFeedback && validSelectedAdvisories.length === 0)) return;
+    setClearedDraft({ feedback: changesFeedback, advisories: validSelectedAdvisories });
+    setChangesFeedback("");
+    setSelectedAdvisories([]);
+  }
+
+  function restoreChangesDraft() {
+    if (actionsDisabled || inFlightRef.current || !clearedDraft) return;
+    setChangesFeedback(clearedDraft.feedback);
+    setSelectedAdvisories(clearedDraft.advisories);
+    setClearedDraft(null);
+  }
+
   function toggleAdvisory(item: string) {
-    if (actionsDisabled) return;
+    if (actionsDisabled || inFlightRef.current) return;
+    setClearedDraft(null);
     setSelectedAdvisories((prev) =>
       prev.includes(item) ? prev.filter((entry) => entry !== item) : [...prev, item],
     );
@@ -756,6 +815,12 @@ function ConversationCardContent({
       {stall.stalled && activeRun.status === "running" && stall.hint ? (
         <Notice theme={theme} tone="warning" message={stall.hint} />
       ) : null}
+
+      {changesSubmitting && !(changesOpen && canRequestChanges) ? (
+        <Notice theme={theme} tone="info" message="提交中…" />
+      ) : null}
+
+      {changesReceipt ? <Notice theme={theme} tone="success" message={changesReceipt} /> : null}
 
       {actionNotice ? (
         <Text style={{ color: t.success, fontSize: font.small, fontWeight: "600" }}>
@@ -905,9 +970,16 @@ function ConversationCardContent({
                 size="sm"
                 variant="ghost"
                 icon={evidenceOpen ? "ChevronUp" : "ChevronDown"}
-                label={evidenceOpen ? "收起证据" : "证据明细"}
+                label={
+                  evidenceOpen ? "收起证据" :
+                    hasFailedCheck ? `查看失败原因（${failedChecks.length}）` : "证据明细"
+                }
+                tone={!evidenceOpen && hasFailedCheck ? "danger" : undefined}
                 expanded={evidenceOpen}
-                onPress={() => setEvidenceOpen((prev) => !prev)}
+                onPress={() => {
+                  setEvidenceOpen(!evidenceOpen);
+                  setAllChecksOpen(false);
+                }}
               />
             ) : null}
           </View>
@@ -954,45 +1026,20 @@ function ConversationCardContent({
               gap: space.sm,
             }}
           >
-            {activeRun.build?.summary ? (
-              <View style={{ gap: 2 }}>
-                <Text style={{ color: t.muted, fontSize: 11, fontWeight: "600" }}>
-                  编码摘要
-                </Text>
-                <Text selectable style={{ color: t.foreground, fontSize: font.small, lineHeight: 18 }}>
-                  {activeRun.build.summary}
-                </Text>
-              </View>
-            ) : null}
-
-            {activeRun.review?.summary ? (
-              <View style={{ gap: 2 }}>
-                <Text style={{ color: t.muted, fontSize: 11, fontWeight: "600" }}>
-                  独立复核
-                </Text>
-                <Text selectable style={{ color: t.foreground, fontSize: font.small, lineHeight: 18 }}>
-                  {activeRun.review.summary}
-                </Text>
-              </View>
-            ) : null}
-
-            {latestChecks.length > 0 ? (
+            {displayChecks.length > 0 ? (
               <View style={{ gap: 4 }}>
                 <Text style={{ color: t.muted, fontSize: 11, fontWeight: "600" }}>
-                  最近验证命令
+                  {`当前检查（${displayChecks.length}/${checkCount}）`}
                 </Text>
-                {latestChecks.map((check) => {
-                  const failed = isCheckUnsuccessful(check);
+                {displayChecks.map((check) => {
+                  const issue = getCheckIssue(check);
                   const logUrl = safeUrl(check.logUrl);
-                  const prefix = check.repoName?.trim() ? `[${check.repoName.trim()}] ` : "";
-                  const failedCountLabel =
-                    typeof check.failed === "number" && check.failed > 0
-                      ? `${check.failed}✗ `
-                      : "";
-                  const passedCountLabel =
-                    !failed && typeof check.passed === "number"
-                      ? `${check.passed}✓ `
-                      : "";
+                  const repoId = check.repoId?.trim();
+                  const repoName = check.repoName?.trim() ||
+                    activeRun.repos.find((repo) => repo.projectId === repoId)?.alias ||
+                    repoId || (multiRepo ? null : activeRun.projectName);
+                  const command = repoName ? `[${repoName}] ${check.command}` : check.command;
+                  const result = issue ?? (typeof check.passed === "number" ? `${check.passed}✓` : "通过");
                   return (
                     <View
                       key={check.id}
@@ -1013,12 +1060,13 @@ function ConversationCardContent({
                         }}
                       >
                         <Icon
-                          name={failed ? "X" : "Check"}
+                          name={issue ? "X" : "Check"}
                           size={12}
-                          color={failed ? t.danger : t.success}
+                          color={issue ? t.danger : t.success}
                         />
                         <Text
-                          numberOfLines={1}
+                          accessibilityLabel={command}
+                          numberOfLines={2}
                           style={{
                             color: t.foreground,
                             fontFamily: MONO_FONT,
@@ -1026,22 +1074,23 @@ function ConversationCardContent({
                             flex: 1,
                           }}
                         >
-                          {`${prefix}${check.command}`}
+                          {command}
                         </Text>
                       </View>
                       <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs }}>
                         <Text
                           style={{
-                            color: failed ? t.danger : t.muted,
+                            color: issue ? t.danger : t.muted,
                             fontSize: 11,
                             fontVariant: ["tabular-nums"],
                           }}
                         >
-                          {`${failedCountLabel}${passedCountLabel}${formatDurationMs(check.durationMs)}`}
+                          {`${result} · ${formatDurationMs(check.durationMs)}`}
                         </Text>
                         {logUrl ? (
                           <Pressable
-                            accessibilityRole="button"
+                            accessibilityRole="link"
+                            accessibilityLabel={`打开日志：${command}`}
                             onPress={() => void handleOpenUrl(logUrl)}
                           >
                             <Text style={{ color: t.accent, fontSize: 11, fontWeight: "600" }}>
@@ -1053,6 +1102,39 @@ function ConversationCardContent({
                     </View>
                   );
                 })}
+                {checkCount > DEFAULT_CHECK_LIMIT ? (
+                  <Button
+                    theme={theme}
+                    size="sm"
+                    variant="ghost"
+                    icon={allChecksOpen ? "ChevronUp" : "ChevronDown"}
+                    label={allChecksOpen ? "收起更多检查" : `展开更多检查（${checkCount - DEFAULT_CHECK_LIMIT}）`}
+                    expanded={allChecksOpen}
+                    onPress={() => setAllChecksOpen((prev) => !prev)}
+                  />
+                ) : null}
+              </View>
+            ) : null}
+
+            {activeRun.build?.summary ? (
+              <View style={{ gap: 2 }}>
+                <Text style={{ color: t.muted, fontSize: 11, fontWeight: "600" }}>
+                  编码摘要
+                </Text>
+                <Text selectable style={{ color: t.foreground, fontSize: font.small, lineHeight: 18 }}>
+                  {activeRun.build.summary}
+                </Text>
+              </View>
+            ) : null}
+
+            {activeRun.review?.summary ? (
+              <View style={{ gap: 2 }}>
+                <Text style={{ color: t.muted, fontSize: 11, fontWeight: "600" }}>
+                  独立复核
+                </Text>
+                <Text selectable style={{ color: t.foreground, fontSize: font.small, lineHeight: 18 }}>
+                  {activeRun.review.summary}
+                </Text>
               </View>
             ) : null}
 
@@ -1511,7 +1593,7 @@ function ConversationCardContent({
           <TextInput
             accessibilityLabel={canReworkInReview ? "返工反馈说明" : "运行中变更说明"}
             value={changesFeedback}
-            onChangeText={setChangesFeedback}
+            onChangeText={editChangesFeedback}
             placeholder={
               canReworkInReview
                 ? "填写需要修复或调整的具体要求（最多 200 字）…"
@@ -1546,6 +1628,16 @@ function ConversationCardContent({
               }
               onPress={() => void handleRequestChanges()}
             />
+            {clearedDraft || changesFeedback || validSelectedAdvisories.length > 0 ? (
+              <Button
+                theme={theme}
+                size="sm"
+                variant="ghost"
+                label={clearedDraft ? "撤销清空" : "清空草稿"}
+                disabled={actionsDisabled}
+                onPress={clearedDraft ? restoreChangesDraft : clearChangesDraft}
+              />
+            ) : null}
             <Button
               theme={theme}
               size="sm"

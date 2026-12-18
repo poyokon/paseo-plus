@@ -3082,27 +3082,26 @@ export class FactoryRunner {
   }
 
   async deleteRuns(input: FactoryDeleteRunsInput): Promise<{ deletedIds: string[]; skippedIds: string[] }> {
-    const activeAtRequest = new Set(input.runIds.filter((id) => {
-      const run = this.runs.get(id);
-      return this.criticalRemoteSteps.has(id) ||
-        Boolean(run && !isFactoryTerminalPhase(run.phase) && (run.remoteActivity || run.remoteDelivery?.length));
-    }));
+    const runIds = [...new Set(input.runIds)];
+    const isProtected = (runId: string, run: FactoryRun | undefined) =>
+      this.criticalRemoteSteps.has(runId) ||
+      Boolean(run && !isFactoryTerminalPhase(run.phase) && (run.remoteActivity || run.remoteDelivery?.length));
+    const protectedIds = new Set(runIds.filter((runId) => isProtected(runId, this.runs.get(runId))));
     await this.ensureWritable();
-    return this.enqueueRuns([...new Set(input.runIds)], async () => {
-      const deletedIds: string[] = [];
-      const skippedIds: string[] = [];
+    const candidates = runIds.filter((runId) => !protectedIds.has(runId) && !isProtected(runId, this.runs.get(runId)));
+    if (candidates.length === 0) return { deletedIds: [], skippedIds: runIds };
+    return this.enqueueRuns(candidates, async () => {
+      const deletedIds = new Set<string>();
       await this.saveRuns((snapshot) => {
-        for (const runId of input.runIds) {
+        for (const runId of candidates) {
           const existing = snapshot.get(runId);
-          if (!existing || activeAtRequest.has(runId) || existing.status === "running" || this.criticalRemoteSteps.has(runId) ||
-              (!isFactoryTerminalPhase(existing.phase) && (existing.remoteActivity || existing.remoteDelivery?.length))) {
-            skippedIds.push(runId);
+          if (!existing || existing.status === "running" || isProtected(runId, existing)) {
             continue;
           }
           snapshot.delete(runId);
-          deletedIds.push(runId);
+          deletedIds.add(runId);
         }
-        return deletedIds.length > 0;
+        return deletedIds.size > 0;
       });
       for (const runId of deletedIds) {
         this.abortRunChecks(runId);
@@ -3118,8 +3117,8 @@ export class FactoryRunner {
         }
         await this.hostChecks.releaseRunPreview(runId).catch(() => {});
       }
-      if (deletedIds.length > 0) void this.broadcast();
-      return { deletedIds, skippedIds };
+      if (deletedIds.size > 0) void this.broadcast();
+      return { deletedIds: [...deletedIds], skippedIds: runIds.filter((runId) => !deletedIds.has(runId)) };
     });
   }
 
