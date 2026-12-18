@@ -476,9 +476,18 @@ export const FactoryPreviewSchema = z.object({
 });
 export type FactoryPreview = z.infer<typeof FactoryPreviewSchema>;
 
+const FactoryCommitEvidenceSchema = z.record(z.string(), z.object({
+  requirementRevision: z.number().int().positive(),
+  headSha: z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i),
+  prNumber: z.number().int().positive().optional(),
+  priorHeadSha: z.string().optional(),
+}));
+export type FactoryCommitEvidence = z.infer<typeof FactoryCommitEvidenceSchema>;
+
 export const FactoryBuildReportSchema = z.object({
   summary: z.string().min(1),
   changedFiles: strings,
+  commitEvidence: FactoryCommitEvidenceSchema.optional(),
   commitSha: nullableString,
   at: z.string(),
 });
@@ -497,6 +506,7 @@ export const FactoryReviewReportSchema = z.object({
   advisories: strings,
   unverified: strings,
   scopeNotes: FactoryReviewScopeNotesSchema.optional(),
+  commitEvidence: FactoryCommitEvidenceSchema.optional(),
   commitSha: nullableString,
   at: z.string(),
 }).superRefine((value, ctx) => {
@@ -527,6 +537,7 @@ export const FactoryRepoDeliverySchema = z.object({
   prPlatform: FactoryPrPlatformSchema.nullable().optional(),
   prNumber: z.number().int().positive().nullable().optional(),
   commitSha: nullableString.default(null),
+  mergeCommitSha: z.string().optional(),
   skipped: z.boolean().optional(),
   merged: z.boolean().optional(),
   remoteBranchDeleted: z.boolean().optional(),
@@ -544,6 +555,7 @@ export const FactoryDeliverySchema = z.object({
   prPlatform: FactoryPrPlatformSchema.nullable().optional(),
   prNumber: z.number().int().positive().nullable().optional(),
   commitSha: nullableString,
+  mergeCommitSha: z.string().optional(),
   merged: z.boolean().optional(),
   remoteBranchDeleted: z.boolean().optional(),
   worktreeCleaned: z.boolean(),
@@ -624,6 +636,26 @@ export const FactoryInvestigationWorkspaceSchema = z.object({
 });
 export type FactoryInvestigationWorkspace = z.infer<typeof FactoryInvestigationWorkspaceSchema>;
 
+const FactoryRemoteDeliveryIntentSchema = z.object({
+  projectId: z.string(),
+  workspaceId: z.string(),
+  cwd: z.string(),
+  projectCwd: z.string(),
+  branch: z.string(),
+  baseSha: nullableString,
+  targetBranch: z.string(),
+  targetSha: z.string().optional(),
+  host: z.string(),
+  slug: z.string(),
+  platform: FactoryPrPlatformSchema,
+  headSha: z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i),
+  step: z.enum(["push", "create", "update", "merge"]),
+  previousHeadSha: z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i).optional(),
+  requirementRevision: z.number().int().positive().optional(),
+  prNumber: z.number().int().positive().optional(),
+});
+export type FactoryRemoteDeliveryIntent = z.infer<typeof FactoryRemoteDeliveryIntentSchema>;
+
 export const FactoryRunSchema = z.object({
   id: z.string().min(1),
   revision: nonNegativeInt.default(0),
@@ -675,6 +707,10 @@ export const FactoryRunSchema = z.object({
   originWorkspaceId: nullableString.default(null),
   conversationLaunchKey: z.string().regex(/^[0-9a-f]{64}$/).nullable().default(null),
   lastError: nullableString.default(null),
+  baseBranch: nullableString.optional(),
+  remoteDelivery: z.array(FactoryRemoteDeliveryIntentSchema).optional(),
+  legacyRemoteRecovery: z.boolean().optional(),
+  remoteActivity: z.enum(["automatic", "manual"]).optional(),
   delivery: FactoryDeliverySchema.nullable().default(null),
   events: z.array(FactoryEventSchema).default([]),
   createdAt: z.string(),
@@ -810,7 +846,7 @@ export function getRunRepos(run: FactoryRun): FactoryRepoTarget[] {
       worktreeIsolated: run.worktreeIsolated,
       branch: run.branch,
       baseSha: run.baseSha,
-      baseBranch: null,
+      baseBranch: run.baseBranch ?? null,
       envTemplates: {},
       diffStats: run.diffStats,
       preview: run.preview,

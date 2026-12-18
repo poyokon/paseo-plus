@@ -32,6 +32,7 @@ const {
   DEFAULT_FACTORY_SETTINGS,
   FACTORY_RUN_LABEL,
   FACTORY_SLOT_LABEL,
+  FactoryRepoTargetSchema,
   FactoryRunSchema,
   FactorySnapshotSchema,
 } = await import("../../shared/factory");
@@ -54,7 +55,7 @@ class FactoryRunner extends ProductionRunner {
 const { HostChecksManager: RealHostChecksManager } = await import("./host-checks");
 const { ConversationNotificationQueue, createFileConversationNotificationStorage } = await import("./conversation-notifications");
 const { sanitizeSlug } = await import("./local-preview");
-const { NO_CHECK_RUNS_UNVERIFIED_NOTE, approvePlan, createRun, discardRun, markInterrupted, recordPlan } = await import("./state-machine");
+const { NO_CHECK_RUNS_UNVERIFIED_NOTE, approvePlan, createRun, discardRun, markInterrupted, recordPlan, recordProgress } = await import("./state-machine");
 const { FactoryStore } = await import("./store");
 const { registerFactory } = await import("./service");
 const { createFactoryTools } = await import("./tools");
@@ -423,10 +424,14 @@ function makeFakePrepareWorktree(dir: string) {
   });
 }
 
-async function makeTempDir(t: TestContext): Promise<string> {
+async function makeTempDir(t: TestContext, close?: () => Promise<void> | undefined): Promise<string> {
   const dir = await mkdtemp(join(tmpdir(), "factory-runner-"));
   t.after(async () => {
-    await rm(dir, { recursive: true, force: true });
+    try {
+      await close?.();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
   return dir;
 }
@@ -5359,14 +5364,14 @@ async function setupMultiRepoDelivery(t: TestContext, mergeTest?: {
   blockReason?: string;
   events: string[];
 }) {
-  const dir = await makeTempDir(t);
+  let runner!: InstanceType<typeof FactoryRunner>;
+  const dir = await makeTempDir(t, () => runner?.close());
   const store = new FactoryStore(join(dir, "runs.json"));
   const hostChecks = createFakeHostChecks();
   const openedPrCwds: string[] = [];
   const calls = { merges: 0, ci: 0, deliveries: 0, pushes: 0 };
   const checks = { frontend: true };
 
-  let runner!: InstanceType<typeof FactoryRunner>;
   const { paseo } = createFakePaseo(
     () => runner.getToolHandlers(),
     async ({ agentId, slot, handlers }) => {
@@ -5457,11 +5462,12 @@ async function setupMultiRepoDelivery(t: TestContext, mergeTest?: {
       return { stdout: "", stderr: "" };
     },
     openOrUpdatePr: async ({ run }) => {
-      openedPrCwds.push(run.cwd);
+      if (!run.prNumber) openedPrCwds.push(run.cwd);
+      const number = run.prNumber ?? openedPrCwds.length;
       return {
         platform: "github",
-        prUrl: `https://github.com/org/repo/pull/${openedPrCwds.length}`,
-        prNumber: openedPrCwds.length,
+        prUrl: `https://github.com/org/repo/pull/${number}`,
+        prNumber: number,
         branch: run.branch ?? "factory/multi",
         commitSha: "e".repeat(40),
       };
@@ -5498,10 +5504,6 @@ async function setupMultiRepoDelivery(t: TestContext, mergeTest?: {
     },
     now: makeClock(),
   });
-  t.after(async () => {
-    await runner.close();
-  });
-
   const autopilot = runner.getToolHandlers().autopilot!;
   function launch(title: string, requirement: string, policy: { stopAt?: "pr" | "merge"; autoMergePr?: boolean }) {
     return autopilot.onLaunchAutopilot({
@@ -5541,7 +5543,7 @@ test("multi-repo stopAt=merge preflights every GitHub PR before starting merges"
       const result = (await runner.getRun(run.id))!;
       if (blockedPr) {
         assert.deepEqual(events, blockedPr === 1 ? ["preflight:1"] : ["preflight:1", "preflight:2"]);
-        assert.equal(result.status, "ready");
+        assert.equal(result.status, "interrupted");
         assert.equal(hostChecks.releasedRunIds.includes(run.id), false);
         assert.ok(result.repos.every(({ merged, worktreeCleaned }) => !merged && !worktreeCleaned));
         assert.ok(result.events.some(({ kind, detail }) =>
@@ -5555,6 +5557,24 @@ test("multi-repo stopAt=merge preflights every GitHub PR before starting merges"
     });
   }
 });
+
+test("retry after approval repeats preflights without replacing the existing batch PRs", async (t) => {
+  const cfg = { blockedPr: 2 as number | undefined, blockReason: "需要当前 HEAD 的独立批准", events: [] as string[] };
+  const { runner, launch, paseo, openedPrCwds } = await setupMultiRepoDelivery(t, cfg);
+  const run = await launch("Confirm approval", "Resume the original PRs", { stopAt: "merge" });
+  await runner.waitForIdle(run.id);
+  const paused = (await runner.getRun(run.id))!;
+  assert.equal(paused.status, "interrupted");
+  assert.match(paused.lastError ?? "", /独立批准/);
+  assert.deepEqual(cfg.events, ["preflight:1", "preflight:2"]);
+  cfg.blockedPr = undefined;
+  await runner.controlRun({ runId: run.id, expectedRevision: paused.revision, action: "retry" }, paseo);
+  await runner.waitForIdle(run.id);
+  assert.equal((await runner.getRun(run.id))?.phase, "done");
+  assert.equal(openedPrCwds.length, 2);
+  assert.deepEqual(cfg.events, ["preflight:1", "preflight:2", "preflight:1", "preflight:2", "merge:1", "merge:2"]);
+});
+
 
 test("multi-repo autopilot blocks PR when any changed repo lacks passing checks, and stopAt=pr stops after opening PRs", { timeout: 10_000 }, async (t) => {
   const { runner, paseo, calls, openedPrCwds, checks, launch } = await setupMultiRepoDelivery(t);
@@ -7950,13 +7970,14 @@ test("multi-repo partial merge persists each merged repo immediately, forbids re
         verificationCommands: ["npm test"],
         warmup: { status: "skipped", reason: "no_node_modules", symlinkPath: null, targetPath: null, lockfile: null },
       }),
-      exec: async (cmd, args) => {
+      exec: async (cmd, args, cwd) => {
         if (cmd === "git" && args.includes("status") && args.includes("--porcelain")) {
-          return { stdout: " M src/index.ts\n", stderr: "" };
+          return { stdout: "", stderr: "" };
         }
         if (cmd === "git" && args.includes("rev-parse") && args.includes("HEAD")) {
-          return { stdout: "a".repeat(40) + "\n", stderr: "" };
+          return { stdout: (cwd!.endsWith("proj-be") ? "d" : "e").repeat(40) + "\n", stderr: "" };
         }
+        if (cmd === "git" && args.includes("--name-only")) return { stdout: "src/index.ts", stderr: "" };
         return { stdout: "", stderr: "" };
       },
       openOrUpdatePr: async ({ run }) => {
@@ -7994,11 +8015,12 @@ test("multi-repo partial merge persists each merged repo immediately, forbids re
         }
         return {
           mode: "push-pr",
-          targetBranch: "main",
+          targetBranch: isBackend ? "integration-be" : "integration-fe",
+          mergeCommitSha: (isBackend ? "8" : "9").repeat(40),
           prUrl: input.prUrl ?? null,
           prPlatform: input.platform,
           prNumber: input.prNumber,
-          commitSha: "d".repeat(40),
+          commitSha: (isBackend ? "d" : "e").repeat(40),
           merged: true,
           remoteBranchDeleted: true,
           worktreeCleaned: true,
@@ -8013,13 +8035,14 @@ test("multi-repo partial merge persists each merged repo immediately, forbids re
         manualDeliverRepos.push(isBackend ? "proj-be" : "proj-fe");
         return {
           mode: input.mode,
-          targetBranch: "main",
+          targetBranch: isBackend ? "integration-be" : "integration-fe",
+          mergeCommitSha: (isBackend ? "8" : "9").repeat(40),
           prUrl: isBackend
             ? "https://github.com/org/backend/pull/501"
             : "https://github.com/org/frontend/pull/602",
           prPlatform: "github",
           prNumber: isBackend ? 501 : 602,
-          commitSha: "d".repeat(40),
+          commitSha: (isBackend ? "d" : "e").repeat(40),
           merged: true,
           remoteBranchDeleted: true,
           worktreeCleaned: true,
@@ -8094,6 +8117,14 @@ test("multi-repo partial merge persists each merged repo immediately, forbids re
   assert.equal(beDisk.workspaceArchived, true);
   assert.equal(beDisk.previewReleased, false);
   assert.equal(feDisk.merged, false);
+  for (const report of [diskRun.build, diskRun.review]) {
+    assert.equal(report?.commitEvidence?.["proj-be"]?.headSha, "d".repeat(40));
+    assert.equal(report?.commitEvidence?.["proj-fe"]?.headSha, "e".repeat(40));
+  }
+  const backendReceipt = diskRun.delivery?.repos?.find((r) => r.projectId === "proj-be");
+  assert.equal(backendReceipt?.commitSha, "d".repeat(40));
+  assert.equal(backendReceipt?.mergeCommitSha, "8".repeat(40));
+  assert.equal(backendReceipt?.targetBranch, "integration-be");
 
   // 2. Rework / requirement change MUST be rejected once any repo has merged
   await assert.rejects(
@@ -8159,6 +8190,36 @@ test("multi-repo partial merge persists each merged repo immediately, forbids re
   assert.equal(completed.delivery?.merged, true);
   assert.equal(completed.delivery?.repos?.find((r) => r.projectId === "proj-be")?.merged, true);
   assert.equal(completed.delivery?.repos?.find((r) => r.projectId === "proj-fe")?.merged, true);
+
+  const manualPath = join(dir, "manual.json");
+  const manualStore = new FactoryStore(manualPath);
+  const legacy = recordProgress({
+    ...diskRun, status: "ready", remoteActivity: undefined, remoteDelivery: undefined,
+  }, "user", "delivery_started", "开始执行交付（push-pr）…", "2026-12-17T12:10:00.000Z");
+  await manualStore.save([legacy]);
+  const manualRunner = makeRunner(manualStore);
+  try {
+    const held = (await manualRunner.getRun(launched.id))!;
+    assert.equal(held.status, "interrupted");
+    assert.match(held.lastError ?? "", /核对原始 PR 回执/);
+    const manual = await manualRunner.controlRun({
+      runId: held.id, expectedRevision: held.revision, action: "resume",
+    }, paseo);
+    await manualRunner.waitForIdle(manual.id);
+    assert.equal(manual.status, "ready");
+    assert.equal(manual.legacyRemoteRecovery, true);
+    await manualRunner.acceptRun({
+      runId: manual.id, expectedRevision: manual.revision, mode: "push-pr", cleanupWorktree: false,
+    }, paseo);
+    const [reloaded] = await new FactoryStore(manualPath).load();
+    const receipts = reloaded?.delivery?.repos;
+    assert.deepEqual(manualDeliverRepos, ["proj-fe"]);
+    assert.deepEqual(receipts?.find((r) => r.projectId === "proj-be"), backendReceipt);
+    assert.equal(receipts?.find((r) => r.projectId === "proj-fe")?.mergeCommitSha, "9".repeat(40));
+    assert.equal(reloaded?.delivery?.mergeCommitSha, "8".repeat(40));
+  } finally {
+    await manualRunner.close();
+  }
 });
 
 function shutdownBarrier() {
@@ -8512,7 +8573,7 @@ for (const kind of [
       } else if (opening) {
         assert.equal(persisted.prUrl, prUrl);
         assert.equal(persisted.prNumber, 42);
-        assert.equal(persisted.delivery, null);
+        assert.equal(persisted.delivery?.commitSha, receipt.commitSha);
       } else if (multi) {
         assert.equal(persisted.phase, "review");
         assert.equal(persisted.repos[0]?.prUrl, prUrl);
@@ -8524,11 +8585,15 @@ for (const kind of [
         assert.equal(persisted.delivery?.prUrl, prUrl);
         assert.equal(Boolean(persisted.delivery?.merged), automatic);
         assert.equal(persisted.delivery?.worktreeCleaned, cleanup);
-        if (cleanup) assert.equal(persisted.status, "ready");
+        if (cleanup) assert.equal(persisted.status, "interrupted");
       }
       if (cleanup) {
+        const resumed = await reloaded.controlRun({
+          runId: persisted.id, expectedRevision: persisted.revision, action: "resume",
+        }, paseo);
+        assert.equal(resumed.status, "ready");
         const completed = await reloaded.acceptRun({
-          runId: persisted.id, expectedRevision: persisted.revision, mode: "push-pr", cleanupWorktree: true,
+          runId: resumed.id, expectedRevision: resumed.revision, mode: "push-pr", cleanupWorktree: true,
         }, paseo);
         assert.deepEqual(retryCalls, ["proj"]);
         assert.equal(completed.status, "done");
@@ -10855,3 +10920,172 @@ test("R2: discardRun archives investigation workspace with real helper even when
   assert.deepEqual(archived, ["ws-inv-p1"]);
   assert.equal(canceled2.investigationWorkspaces.length, 1);
 });
+
+test("restart sends legacy PR checkpoints to manual recovery and allows deleting canceled history", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "factory-legacy-remote-"));
+  const store = new FactoryStore(join(dir, "runs.json"));
+  const timestamp = "2026-12-18T00:00:00.000Z";
+  const pr = { prNumber: 31, prUrl: "https://github.com/org/api/pull/31", prPlatform: "github" as const };
+  const seed = createRun({
+    id: "legacy", projectId: "api", projectName: "api", workspaceId: "ws-api", workspaceName: "api",
+    cwd: dir, branch: "factory/api", baseSha: "a".repeat(40), worktreeIsolated: true,
+    requirement: "Recover only confirmed remote results", autopilot: true, stopAt: "merge",
+  }, timestamp);
+  const ready = FactoryRunSchema.parse({ ...seed, phase: "review", status: "ready", activeSlot: null });
+  const mergedRepo = {
+    projectId: "api", projectName: "api", alias: "api", order: 0, workspaceId: "ws-api",
+    workspaceName: "api", cwd: dir, worktreeIsolated: true, branch: "factory/api", merged: true,
+  };
+  const opened = recordProgress({ ...ready, ...pr, id: "opened" }, "host", "pr_opened", "PR opened", timestamp);
+  const pendingRepo = {
+    ...mergedRepo, projectId: "web", projectName: "web", alias: "web", order: 1,
+    workspaceId: "ws-web", branch: "factory/web", merged: false,
+  };
+  const merged = recordProgress(FactoryRunSchema.parse({
+    ...ready, id: "pr-merged", repos: [{ ...mergedRepo, ...pr }, pendingRepo],
+  }), "host", "repo_pr_merged", "First repository merged", timestamp);
+  const localStarted = recordProgress(FactoryRunSchema.parse({
+    ...ready, id: "local-merged", repos: [{ ...mergedRepo, ...pr }, pendingRepo],
+  }), "user", "delivery_started", "开始执行交付（merge-local）…", timestamp);
+  const local = recordProgress(localStarted, "host", "repo_pr_merged", "Local merge completed", timestamp);
+  const canceled = {
+    ...discardRun(ready, ready.revision, undefined, timestamp),
+    id: "canceled", remoteActivity: "manual" as const,
+  };
+  const runner = new FactoryRunner({
+    store, hostChecks: createFakeHostChecks().manager, settings: async () => DEFAULT_FACTORY_SETTINGS,
+    exec: async () => assert.fail("startup must not access the remote without intent"),
+  });
+  try {
+    await store.save([opened, merged, local, canceled]);
+    for (const id of [opened.id, merged.id]) {
+      const recovered = await runner.getRun(id);
+      assert.equal(recovered?.status, "interrupted");
+      assert.equal(recovered?.legacyRemoteRecovery, true);
+      assert.equal(recovered?.remoteActivity, "manual");
+      assert.match(recovered?.lastError ?? "", /核对原始 PR 回执/);
+    }
+    assert.equal((await runner.getRun(local.id))?.status, "ready");
+    assert.deepEqual(await runner.deleteRuns({ runIds: [canceled.id, opened.id] }), {
+      deletedIds: [canceled.id], skippedIds: [opened.id],
+    });
+    assert.equal((await new FactoryStore(store.filePath).load()).some((run) => run.id === canceled.id), false);
+  } finally {
+    await runner.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("resumed multi-repo autopilot releases the activity marker when there are no changes", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "factory-resume-unchanged-"));
+  const store = new FactoryStore(join(dir, "runs.json"));
+  const at = "2026-12-18T00:00:00.000Z";
+  const repos = ["api", "web"].map((projectId, order) => FactoryRepoTargetSchema.parse({
+    projectId, projectName: projectId, alias: projectId, order, workspaceId: `ws-${projectId}`,
+    workspaceName: projectId, cwd: join(dir, projectId), worktreeIsolated: true,
+    branch: `factory/${projectId}`, baseSha: "a".repeat(40), isGitRepo: true,
+  }));
+  const seed = createRun({
+    ...repos[0]!, repos, id: "unchanged", requirement: "Resume remote delivery", autopilot: true, stopAt: "pr",
+  }, at);
+  const interrupted = FactoryRunSchema.parse({
+    ...seed, phase: "review", status: "interrupted", activeSlot: null, remoteActivity: "automatic",
+    review: { verdict: "approved", summary: "Approved", blockers: [], advisories: [], unverified: [], commitSha: null, at },
+  });
+  const { paseo } = createFakePaseo(() => assert.fail("no agent needed"), async () => assert.fail("no agent needed"));
+  const runner = new FactoryRunner({
+    store, hostChecks: createFakeHostChecks().manager, settings: async () => DEFAULT_FACTORY_SETTINGS,
+    exec: async (command, args) => {
+      assert.equal(command, "git");
+      assert.ok(args[0] === "status" || args[0] === "rev-parse");
+      return { stdout: args[0] === "rev-parse" ? "a".repeat(40) : "", stderr: "" };
+    },
+    openOrUpdatePr: async () => assert.fail("no PR needed"),
+  });
+  try {
+    await store.save([interrupted]);
+    await runner.controlRun({ runId: seed.id, expectedRevision: interrupted.revision, action: "resume" }, paseo);
+    await runner.waitForIdle(seed.id);
+    const [ready] = await new FactoryStore(store.filePath).load();
+    assert.equal(ready?.status, "ready");
+    assert.equal(ready?.events.at(-1)?.kind, "autopilot_paused");
+    assert.equal(ready?.remoteActivity, undefined);
+  } finally {
+    await runner.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+for (const stopAt of ["pr", "merge"] as const) {
+  test(`restart reconciles ${stopAt === "pr" ? "an externally merged PR" : "a partially merged batch"} without remote writes`, async () => {
+    const dir = await mkdtemp(join(tmpdir(), "factory-reconcile-"));
+    const store = new FactoryStore(join(dir, "runs.json"));
+    const timestamp = "2026-12-18T00:00:00.000Z";
+    const headSha = "b".repeat(40);
+    const mergeSha = "c".repeat(40);
+    const targets = (stopAt === "pr" ? ["api"] : ["api", "web"]).map((projectId, order) => ({
+      projectId, projectName: projectId, alias: projectId, order, workspaceId: `ws-${projectId}`,
+      workspaceName: projectId, cwd: join(dir, projectId), worktreeIsolated: true,
+      branch: `factory/${projectId}`, baseSha: "a".repeat(40), baseBranch: `integration-${projectId}`,
+    }));
+    const seed = createRun({
+      ...targets[0]!, id: "remote-restart", requirement: "Keep PR evidence", autopilot: true, stopAt,
+    }, timestamp);
+    const host = "github.com";
+    const repos = targets.map((repo, index) => ({
+      ...repo, slug: `org/${repo.projectId}`, host, headSha, platform: "github" as const, prNumber: index + 31,
+      projectCwd: join(dir, `${repo.projectId}-project`), targetBranch: repo.baseBranch,
+      step: index === 0 && stopAt === "merge" ? "merge" as const : "create" as const,
+    }));
+    const run = FactoryRunSchema.parse({
+      ...seed, phase: "review", status: "ready", activeSlot: null,
+      baseBranch: targets[0]!.baseBranch, repos: targets.length > 1 ? targets : [],
+      remoteDelivery: repos, remoteActivity: stopAt === "merge" ? "automatic" : undefined,
+    });
+    await store.save([run]);
+    let reads = 0;
+    const { manager: hostChecks, releasedRunIds } = createFakeHostChecks();
+    const runner = new FactoryRunner({
+      store, hostChecks, settings: async () => DEFAULT_FACTORY_SETTINGS,
+      exec: async (command, args, cwd) => {
+        const repo = repos.find((item) => item.projectCwd === cwd)!;
+        assert.ok(repo, "read the original project repository");
+        if (command === "git" && args.includes("get-url")) return { stdout: `https://${host}/${repo.slug}.git`, stderr: "" };
+        if (command === "git" && args.includes("ls-remote")) {
+          return { stdout: `${headSha}\trefs/heads/${repo.branch}`, stderr: "" };
+        }
+        assert.equal(command, "gh");
+        assert.equal(args.at(-1), `repos/${repo.slug}/pulls/${repo.prNumber}`);
+        reads++;
+        const remoteRepo = { full_name: repo.slug };
+        const merged = repo.projectId === "api";
+        return { stdout: JSON.stringify({
+          number: repo.prNumber, html_url: `https://${host}/${repo.slug}/pull/${repo.prNumber}`,
+          state: merged ? "closed" : "open", merged, merge_commit_sha: merged ? mergeSha : null,
+          head: { ref: repo.branch, sha: headSha, repo: remoteRepo },
+          base: { ref: repo.targetBranch, repo: remoteRepo },
+        }), stderr: "" };
+      },
+      openOrUpdatePr: async () => assert.fail("startup must not open a PR"),
+      mergePrAndCleanup: async () => assert.fail("startup must not merge"),
+    });
+    try {
+      await runner.getRun(run.id);
+      await runner.waitForIdle(run.id);
+      const [after] = await new FactoryStore(store.filePath).load();
+      assert.equal(reads, repos.length);
+      assert.equal(after?.phase, "review");
+      assert.equal(after?.status, stopAt === "pr" ? "ready" : "interrupted");
+      const receipts = after?.delivery?.repos ?? [after?.delivery];
+      assert.equal(receipts[0]?.mergeCommitSha, mergeSha);
+      assert.equal(receipts[0]?.merged, true);
+      assert.equal(receipts[0]?.targetBranch, "integration-api");
+      if (stopAt === "merge") assert.equal(receipts[1]?.merged, false);
+      assert.deepEqual(releasedRunIds, []);
+      assert.deepEqual(await runner.deleteRuns({ runIds: [run.id] }), { deletedIds: [], skippedIds: [run.id] });
+    } finally {
+      await runner.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+}

@@ -387,11 +387,32 @@ test("push-pr invokes push and gh/gt CLI only when explicitly requested and reje
 
   const calls: Array<{ command: string; args: readonly string[] }> = [];
   const makeMockExec = (remoteUrl: string, prOutput: string): DeliveryCommandRunner => {
+    let pushedSha = "";
+    const github = remoteUrl.includes("github.com");
+    const host = github ? "github.com" : "git.example.com";
+    const slug = github ? "org/demo" : "team/demo";
     return async (command, args, cwd) => {
       calls.push({ command, args });
+      if (command === "git" && args.includes("ls-remote")) {
+        const ref = args.at(-1);
+        const stdout = ref === "HEAD" ? "ref: refs/heads/main\tHEAD"
+          : ref === "refs/heads/main" ? `${baseSha}\t${ref}`
+          : pushedSha ? `${pushedSha}\t${ref}` : "";
+        return { stdout, stderr: "" };
+      }
+      if (args[0] === "api") {
+        const number = github ? 42 : 7;
+        const repo = { full_name: slug };
+        return { stdout: JSON.stringify(args.at(-1)?.includes("?") ? [] : {
+          html_url: `https://${host}/${slug}/${github ? "pull" : "pulls"}/${number}`,
+          number, state: "open", head: { ref: branch, sha: pushedSha, repo }, base: { ref: "main", repo },
+        }), stderr: "" };
+      }
       if (command === "git" && args.includes("get-url")) return { stdout: `${remoteUrl}\n`, stderr: "" };
       if (command === "git" && args.includes("push")) {
-        assert.deepEqual(args, ["--no-pager", "push", "-u", "origin", branch]);
+        pushedSha = await runGit(cwd, ["rev-parse", "HEAD"]);
+        assert.ok(args.includes(`--force-with-lease=refs/heads/${branch}:`));
+        assert.equal(args.at(-1), `${pushedSha}:refs/heads/${branch}`);
         assert.equal(await runGit(cwd, ["diff", "--name-only", baseSha, "HEAD"]), ".gitignore\npr.txt");
         return { stdout: "pushed\n", stderr: "" };
       }
@@ -414,7 +435,7 @@ test("push-pr invokes push and gh/gt CLI only when explicitly requested and reje
   assert.equal(ghDelivery.mode, "push-pr");
   assert.equal(ghDelivery.prUrl, "https://github.com/org/demo/pull/42");
   assert.equal(await runGit(worktreeDir, ["log", "-1", "--format=%s"]), "feat: add flag");
-  assert.equal(calls.find((call) => call.command === "gh")?.args[3], "feat: add flag");
+  assert.equal(calls.find((call) => call.command === "gh" && call.args[1] === "create")?.args[3], "feat: add flag");
   assert.equal(calls.some((c) => c.command === "gh" && c.args[0] === "pr" && c.args[1] === "create"), true);
 
   calls.length = 0;
@@ -724,38 +745,24 @@ test("complete-report delivers ops-local runs without Git commands or deleting l
 });
 
 test("openOrUpdatePr creates or reuses PRs across GitHub (gh) and Gitea (gt) and extracts PR number", async (t) => {
-  const { worktreeDir, baseSha, branch } = await createRepoWithWorktree(t, "factory/autopilot-pr");
+  const { mainDir, worktreeDir, baseSha, branch } = await createRepoWithWorktree(t, "factory/autopilot-pr");
   const calls: Array<{ command: string; args: readonly string[] }> = [];
+  let created = false;
 
-  const ghReuseExec: DeliveryCommandRunner = async (command, args) => {
-    calls.push({ command, args });
-    if (command === "git" && args.includes("get-url")) return { stdout: "git@github.com:org/app.git\n", stderr: "" };
-    if (command === "git" && args.includes("status")) return { stdout: "", stderr: "" };
-    if (command === "git" && args.includes("symbolic-ref")) return { stdout: `${branch}\n`, stderr: "" };
-    if (command === "git" && args.includes("rev-parse")) return { stdout: `${"a".repeat(40)}\n`, stderr: "" };
-    if (command === "git" && args.includes("push")) return { stdout: "", stderr: "" };
-    if (command === "gh" && args[0] === "pr" && args[1] === "view") {
-      return {
-        stdout: JSON.stringify({ number: 52, url: "https://github.com/org/app/pull/52", state: "OPEN" }),
-        stderr: "",
-      };
-    }
-    throw new Error(`Unexpected command: ${command} ${args.join(" ")}`);
-  };
-
-  const reused = await openOrUpdatePr({
-    run: makeDeliverableRun(worktreeDir, branch, baseSha),
-    exec: ghReuseExec,
-  });
-  assert.equal(reused.platform, "github");
-  assert.equal(reused.prNumber, 52);
-  assert.equal(reused.prUrl, "https://github.com/org/app/pull/52");
-  assert.equal(calls.some((c) => c.command === "gh" && c.args[1] === "create"), false);
-
-  calls.length = 0;
   const gtCreateExec: DeliveryCommandRunner = async (command, args) => {
     calls.push({ command, args });
     if (command === "git" && args.includes("get-url")) return { stdout: "https://git.internal.example/team/app.git\n", stderr: "" };
+    if (command === "git" && args.includes("ls-remote")) {
+      const ref = args.at(-1);
+      return { stdout: ref === "refs/heads/main" || created ? `${"b".repeat(40)}\t${ref}` : "", stderr: "" };
+    }
+    if (command === "gt" && args[0] === "api") {
+      const repo = { full_name: "team/app" };
+      return { stdout: JSON.stringify(args.at(-1)?.includes("?") ? [] : {
+        html_url: "https://git.internal.example/team/app/pulls/19", number: 19, state: "open",
+        head: { ref: branch, sha: "b".repeat(40), repo }, base: { ref: "main", repo },
+      }), stderr: "" };
+    }
     if (command === "git" && args.includes("status")) return { stdout: " M app.ts", stderr: "" };
     if (command === "git" && args.includes("--cached")) return { stdout: "app.ts", stderr: "" };
     if (command === "git" && (args.includes("add") || args.includes("commit"))) return { stdout: "", stderr: "" };
@@ -763,6 +770,7 @@ test("openOrUpdatePr creates or reuses PRs across GitHub (gh) and Gitea (gt) and
     if (command === "git" && args.includes("rev-parse")) return { stdout: `${"b".repeat(40)}\n`, stderr: "" };
     if (command === "git" && args.includes("push")) return { stdout: "", stderr: "" };
     if (command === "gt" && args[0] === "pr" && args[1] === "create") {
+      created = true;
       return { stdout: "Created pull request https://git.internal.example/team/app/pulls/19\n", stderr: "" };
     }
     throw new Error(`Unexpected command: ${command} ${args.join(" ")}`);
@@ -776,6 +784,7 @@ test("openOrUpdatePr creates or reuses PRs across GitHub (gh) and Gitea (gt) and
     { title: " --body\n", expectedPr: "feat: --body", expectedCommit: "feat: --body" },
   ]) {
     calls.length = 0;
+    created = false;
     const createdGitea = await openOrUpdatePr({
       run: {
         ...makeDeliverableRun(worktreeDir, branch, baseSha),
@@ -783,6 +792,7 @@ test("openOrUpdatePr creates or reuses PRs across GitHub (gh) and Gitea (gt) and
         prTitle,
         preview: { status: "ready", source: "remote-docker", url: "https://preview.example.com", note: "ok", updatedAt: NOW },
       },
+      projectCwd: mainDir,
       targetBranch: "main",
       exec: gtCreateExec,
     });
@@ -1340,7 +1350,7 @@ test("openOrUpdatePr and push-pr enforce isolated worktree and protected branch 
         projectCwd: mainDir,
         exec: failIfExecCalled,
       }),
-    /游离 HEAD/,
+    /游离 HEAD|detached HEAD/,
   );
   assert.equal(unexpectedExecCalls, 0);
 });
@@ -2113,7 +2123,7 @@ test("keep-branch enforces isolated worktree, branch ownership, protected branch
         exec: failIfExecCalled,
         now: () => NOW,
       }),
-    /游离 HEAD/,
+    /游离 HEAD|detached HEAD/,
   );
 });
 
@@ -2424,4 +2434,185 @@ test("Gitea skipped and neutral checks cannot establish CI success", async () =>
     });
     assert.deepEqual([result.state, result.passedCount], [state, passedCount], stdout);
   }
+});
+
+test("non-default target survives lost push and PR receipts without repeating remote writes", async (t) => {
+  const { mainDir, worktreeDir, baseSha, branch } = await createRepoWithWorktree(t, "factory/replay");
+  const ref = `refs/heads/${branch}`;
+  const repo = { full_name: "org/app" };
+  const pr = {
+    number: 52, html_url: "https://github.com/org/app/pull/52", state: "open",
+    base: { ref: "integration", repo }, head: { ref: branch, sha: baseSha, repo },
+  };
+  let intent: Parameters<NonNullable<Parameters<typeof openOrUpdatePr>[0]["onRemoteIntent"]>>[0] | undefined;
+  let remoteTip = "";
+  let remotePr: typeof pr | undefined;
+  let pushes = 0;
+  let creates = 0;
+  const exec: DeliveryCommandRunner = async (command, args, cwd) => {
+    if (command === "git" && args.includes("get-url")) return { stdout: "git@github.com:org/app.git", stderr: "" };
+    if (command === "git" && args.includes("ls-remote")) {
+      const remoteRef = args.at(-1);
+      assert.notEqual(remoteRef, "HEAD", "must use the original non-default base");
+      return { stdout: remoteRef === ref ? remoteTip : `${baseSha}\t${remoteRef}`, stderr: "" };
+    }
+    if (command === "git" && args.includes("push")) {
+      const updated = intent?.step === "update";
+      assert.equal(intent?.step, updated ? "update" : "push");
+      assert.ok(args.includes(`--force-with-lease=${ref}:${updated ? baseSha : ""}`));
+      pushes++;
+      remoteTip = `${intent.headSha}\t${ref}`;
+      if (updated && remotePr) remotePr = { ...remotePr, head: { ...remotePr.head, sha: intent.headSha } };
+      throw new Error("push response lost");
+    }
+    if (command === "git") return { stdout: await runGit(cwd, args), stderr: "" };
+    if (command === "gh" && args[0] === "api") return {
+      stdout: JSON.stringify(args.at(-1)?.includes("?") ? (remotePr ? [remotePr] : []) : remotePr), stderr: "",
+    };
+    assert.deepEqual(args.slice(0, 2), ["pr", "create"]);
+    assert.equal(args[args.indexOf("--base") + 1], "integration");
+    assert.equal(intent?.step, "create");
+    creates++;
+    remotePr = pr;
+    throw new Error("PR response lost");
+  };
+  const input = {
+    run: { ...makeDeliverableRun(worktreeDir, branch, baseSha), projectId: "app" },
+    projectCwd: mainDir, exec,
+    onRemoteIntent: async (value: NonNullable<typeof intent>) => { intent = structuredClone(value); },
+  };
+  await assert.rejects(openOrUpdatePr({ ...input, targetBranch: "integration", onRemoteIntent: async () => {
+    throw new Error("disk unavailable");
+  } }), /disk unavailable/);
+  assert.equal(pushes, 0);
+  await assert.rejects(openOrUpdatePr({ ...input, targetBranch: "integration" }), /push response lost/);
+  await assert.rejects(openOrUpdatePr({ ...input, remoteIntent: intent }), /PR response lost/);
+  const recovered = await openOrUpdatePr({ ...input, remoteIntent: intent });
+  assert.equal(recovered.prNumber, 52);
+  assert.equal(recovered.targetBranch, "integration");
+  await assert.rejects(openOrUpdatePr({ ...input, remoteIntent: intent, targetBranch: "main" }), /目标分支已变化/);
+  remotePr = { ...pr, state: "closed" };
+  await assert.rejects(openOrUpdatePr({ ...input, remoteIntent: intent }), /已关闭/);
+  remotePr = undefined;
+  await assert.rejects(openOrUpdatePr({ ...input, remoteIntent: intent }), /创建结果未确认/);
+  assert.deepEqual({ pushes, creates }, { pushes: 1, creates: 1 });
+
+  remotePr = pr;
+  const priorPrDelivery = { ...recovered, targetBranch: "integration", prPlatform: "github" as const, worktreeCleaned: false };
+  const legacy = {
+    ...input,
+    run: { ...input.run, prNumber: 52, prUrl: pr.html_url, prPlatform: "github" as const },
+    mode: "push-pr" as const,
+    recoverLegacyPr: true,
+    priorPrDelivery,
+  };
+  await assert.rejects(deliverRun({ ...legacy, priorPrDelivery: { ...priorPrDelivery, targetBranch: null } }), /旧任务缺少/);
+  remoteTip = `${"f".repeat(40)}\t${ref}`;
+  await assert.rejects(deliverRun(legacy), /远端源分支 HEAD 已变化/);
+  remoteTip = `${baseSha}\t${ref}`;
+  const legacyReceipt = await deliverRun(legacy);
+  assert.equal(legacyReceipt.targetBranch, "integration");
+  assert.equal(legacyReceipt.commitSha, baseSha);
+  assert.deepEqual({ pushes, creates }, { pushes: 1, creates: 1 });
+
+  assert.ok(intent);
+  intent = { ...intent, prNumber: recovered.prNumber!, requirementRevision: 1 };
+  await writeFile(join(worktreeDir, "ci.txt"), "fixed");
+  await runGit(worktreeDir, ["add", "ci.txt"]);
+  await runGit(worktreeDir, ["commit", "-m", "fix: address CI failure"]);
+  const head = await runGit(worktreeDir, ["rev-parse", "HEAD"]);
+  await assert.rejects(openOrUpdatePr({ ...input, remoteIntent: intent }), /HEAD 已变化/);
+  const proof = { app: { requirementRevision: 2, headSha: head, prNumber: 52, priorHeadSha: baseSha } };
+  const reworked = {
+    ...input,
+    run: {
+      ...input.run,
+      requirementRevision: 2,
+      build: { summary: "Fixed CI", changedFiles: ["ci.txt"], commitSha: head, commitEvidence: proof, at: NOW },
+      review: { verdict: "approved" as const, summary: "Verified", blockers: [], advisories: [], unverified: [],
+        commitSha: head, commitEvidence: proof, at: NOW },
+    },
+  };
+  await assert.rejects(openOrUpdatePr({ ...reworked, remoteIntent: intent, run: {
+    ...reworked.run, review: { ...reworked.run.review, commitEvidence: { web: proof.app } },
+  } }), /HEAD 已变化/);
+  await assert.rejects(openOrUpdatePr({ ...reworked, remoteIntent: intent, run: {
+    ...reworked.run, requirementRevision: 3,
+  } }), /HEAD 已变化/);
+  await assert.rejects(openOrUpdatePr({ ...reworked, remoteIntent: intent }), /push response lost/);
+  const updated = await openOrUpdatePr({ ...reworked, remoteIntent: intent });
+  assert.equal(updated.prNumber, recovered.prNumber);
+  assert.equal(updated.commitSha, head);
+  assert.deepEqual({ pushes, creates }, { pushes: 2, creates: 1 });
+});
+
+test("reviewed PR updates use each repository's evidence and leave an unchanged repository alone", async (t) => {
+  const repos = await Promise.all(["api", "web"].map(async (projectId, index) => {
+    const local = await createRepoWithWorktree(t, `factory/${projectId}`);
+    const prNumber = 70 + index;
+    const slug = `org/${projectId}`;
+    const prUrl = `https://github.com/${slug}/pull/${prNumber}`;
+    const targetBranch = `integration-${projectId}`;
+    const ref = `refs/heads/${local.branch}`;
+    let remoteHead = local.baseSha;
+    let pushes = 0;
+    const run = { ...makeDeliverableRun(local.worktreeDir, local.branch, local.baseSha),
+      projectId, prNumber, prUrl, prPlatform: "github" as const };
+    let intent: import("../../shared/factory").FactoryRemoteDeliveryIntent = {
+      projectId, prNumber, cwd: run.cwd, workspaceId: run.workspaceId,
+      branch: local.branch, baseSha: local.baseSha, projectCwd: local.mainDir, targetBranch,
+      headSha: remoteHead, step: "create", requirementRevision: 1, host: "github.com", slug, platform: "github",
+    };
+    const exec: DeliveryCommandRunner = async (command, args, cwd) => {
+      if (command === "git" && args.includes("get-url")) return { stdout: `https://github.com/${slug}.git`, stderr: "" };
+      if (command === "git" && args.includes("ls-remote")) return { stdout: `${remoteHead}\t${ref}`, stderr: "" };
+      if (command === "git" && args.includes("push")) {
+        assert.ok(args.includes(`--force-with-lease=${ref}:${remoteHead}`));
+        assert.equal(intent.step, "update");
+        remoteHead = intent.headSha;
+        pushes++;
+        return { stdout: "", stderr: "" };
+      }
+      if (command === "git") return { stdout: await runGit(cwd, args), stderr: "" };
+      assert.equal(args.at(-1), `repos/${slug}/pulls/${prNumber}`);
+      const repo = { full_name: slug };
+      return { stdout: JSON.stringify({ html_url: prUrl, number: prNumber, state: "open",
+        head: { sha: remoteHead, ref: local.branch, repo }, base: { ref: targetBranch, repo } }), stderr: "" };
+    };
+    return {
+      projectId,
+      readPushes: () => pushes,
+      async commit(content: string) {
+        await writeFile(join(local.worktreeDir, "change.txt"), content);
+        await runGit(local.worktreeDir, ["add", "change.txt"]);
+        await runGit(local.worktreeDir, ["commit", "-m", "fix: update worktree"]);
+      },
+      async evidence(requirementRevision: number) {
+        return { requirementRevision, prNumber, priorHeadSha: remoteHead,
+          headSha: await runGit(local.worktreeDir, ["rev-parse", "HEAD"]) };
+      },
+      async deliver(requirementRevision: number, commitEvidence: import("../../shared/factory").FactoryCommitEvidence) {
+        const result = await openOrUpdatePr({ run: { ...run, requirementRevision,
+          build: { summary: "Built", changedFiles: ["change.txt"], commitSha: null, commitEvidence, at: NOW },
+          review: { verdict: "approved", summary: "Reviewed", blockers: [], advisories: [], unverified: [],
+            commitSha: null, commitEvidence, at: NOW },
+        }, remoteIntent: intent, exec, onRemoteIntent: async (saved) => { intent = saved; } });
+        intent = { ...intent, step: "create", previousHeadSha: undefined };
+        return result;
+      },
+    };
+  }));
+  const [api, web] = repos as [typeof repos[number], typeof repos[number]];
+  await Promise.all([api.commit("api v2"), web.commit("web v2")]);
+  const first = { api: await api.evidence(2), web: await web.evidence(2) };
+  assert.notEqual(first.api.headSha, first.web.headSha);
+  await assert.rejects(api.deliver(2, { ...first, api: { ...first.api, headSha: first.web.headSha } }), /HEAD 已变化/);
+  const [apiResult, webResult] = await Promise.all([api.deliver(2, first), web.deliver(2, first)]);
+  assert.equal(apiResult.commitSha, first.api.headSha);
+  assert.equal(webResult.commitSha, first.web.headSha);
+
+  await api.commit("api v3");
+  const second = { api: await api.evidence(3) };
+  await Promise.all([api.deliver(3, second), web.deliver(3, second)]);
+  assert.deepEqual(repos.map((repo) => repo.readPushes()), [2, 1]);
 });

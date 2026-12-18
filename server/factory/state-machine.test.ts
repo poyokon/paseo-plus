@@ -373,7 +373,7 @@ test("rework and grading invariants: P0/P1 blockers rework up to hard cap 2, P2 
   const built2 = recordBuild(rework2, makeBuild({ summary: "Attempt CRLF fix" }), T5);
   const capReached = assertValid(
     recordReview(
-      built2,
+      { ...built2, remoteActivity: "automatic" },
       makeReview({
         verdict: "rework",
         summary: "Edge case still failing",
@@ -386,6 +386,7 @@ test("rework and grading invariants: P0/P1 blockers rework up to hard cap 2, P2 
   );
   assert.equal(capReached.phase, "review", "must stop looping at hard cap maxRework=2");
   assert.equal(capReached.status, "ready");
+  assert.equal(capReached.remoteActivity, undefined);
   assert.equal(capReached.activeSlot, null);
   assert.equal(capReached.activeAgentId, null);
   assert.equal(capReached.reworkRound, 2);
@@ -571,7 +572,11 @@ test("lifecycle controls: pauseRun, markInterrupted, resumeRun, failRun, retryRu
   assert.equal(retriedInReview.status, "ready");
   assert.equal(retriedInReview.activeSlot, null);
 
-  const canceled = assertValid(discardRun(reviewReady, reviewReady.revision, "Out of scope", T6), reviewReady.revision + 1);
+  const canceled = assertValid(discardRun(
+    { ...reviewReady, status: "interrupted", remoteActivity: "automatic" },
+    reviewReady.revision, "Out of scope", T6,
+  ), reviewReady.revision + 1);
+  assert.equal(canceled.remoteActivity, undefined);
   assert.equal(canceled.phase, "canceled");
   assert.equal(canceled.status, "canceled");
   assert.equal(canceled.completedAt, T6);
@@ -1628,12 +1633,16 @@ test("requestChangesFromReview invalidates stale build, checkRuns, preview (incl
   assert.ok(withPr.review);
 
   const reopened = assertValid(
-    requestChangesFromReview(withPr, withPr.revision, "修正导出列顺序", ["P2: add boundary test"], T5),
+    requestChangesFromReview(
+      { ...withPr, status: "interrupted", remoteActivity: "manual" },
+      withPr.revision, "修正导出列顺序", ["P2: add boundary test"], T5,
+    ),
     withPr.revision + 1,
   );
   assert.equal(reopened.phase, "build");
   assert.equal(reopened.status, "running");
   assert.equal(reopened.activeSlot, "builder");
+  assert.equal(reopened.remoteActivity, undefined);
   assert.equal(reopened.reworkRound, 0);
   assert.equal(reopened.requirementRevision, 2);
   assert.equal(reopened.build, null);
@@ -1671,10 +1680,14 @@ test("requestChangesFromReview invalidates stale build, checkRuns, preview (incl
 
   // Subsequent changeConversationRequirement continues monotonically (+1 per change)
   const changedAgain = assertValid(
-    changeConversationRequirement(withNewDiff, withNewDiff.revision, "导出文件名附带日期", T5),
+    changeConversationRequirement(
+      { ...withNewDiff, remoteActivity: "automatic" },
+      withNewDiff.revision, "导出文件名附带日期", T5,
+    ),
     withNewDiff.revision + 1,
   );
   assert.equal(changedAgain.requirementRevision, 3);
+  assert.equal(changedAgain.remoteActivity, undefined);
   assert.equal(changedAgain.diffStats, null);
   assert.equal(changedAgain.repos[0]?.diffStats, null);
   assert.equal(changedAgain.stagingDeployment?.url, staging.url, "stagingDeployment must remain after requirement change");
