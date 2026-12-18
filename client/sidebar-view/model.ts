@@ -1240,6 +1240,48 @@ export function buildSidebarProjection<
     if (!isSearching && hideEmptyProjects && group.workspaceCount === 0) {
       emptyGroups.push(group);
       emptyProjectCount += group.projectCount;
+    } else if (!isSearching && hideEmptyProjects && group.key === UNGROUPED_KEY) {
+      const activeProjects: SidebarProjectEntry<ProjectRefT, WorkspaceRefT>[] = [];
+      const idleProjects: SidebarProjectEntry<ProjectRefT, WorkspaceRefT>[] = [];
+      for (const entry of group.projects) {
+        if (entry.isEmpty) {
+          idleProjects.push(entry);
+        } else {
+          activeProjects.push(entry);
+        }
+      }
+      if (idleProjects.length === 0) {
+        mainGroups.push(group);
+        totalVisibleWorkspaces += group.workspaceCount;
+      } else {
+        const makeFlatGroup = (projects: SidebarProjectEntry<ProjectRefT, WorkspaceRefT>[]) =>
+          finalizeFolderNodes(
+            new Map([
+              [
+                group.key,
+                {
+                  key: group.key,
+                  title: group.title,
+                  fullPath: group.fullPath,
+                  subtitle: group.subtitle,
+                  depth: group.depth,
+                  children: new Map(),
+                  projects,
+                },
+              ],
+            ]),
+          )[0];
+        const mainUngrouped = makeFlatGroup(activeProjects);
+        const emptyUngrouped = makeFlatGroup(idleProjects);
+        if (mainUngrouped) {
+          mainGroups.push(mainUngrouped);
+          totalVisibleWorkspaces += mainUngrouped.workspaceCount;
+        }
+        if (emptyUngrouped) {
+          emptyGroups.push(emptyUngrouped);
+          emptyProjectCount += emptyUngrouped.projectCount;
+        }
+      }
     } else {
       mainGroups.push(group);
       totalVisibleWorkspaces += group.workspaceCount;
