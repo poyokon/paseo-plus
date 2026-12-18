@@ -833,6 +833,7 @@ function createWorkbenchHarness(options: MockEnvOptions = {}) {
       }
     },
     screenMod,
+    sessionDetailMod,
     startModalMod,
     artifactBenchMod,
     settingsMod,
@@ -1979,37 +1980,67 @@ test("Workspace panel and badge reflect workspace-bound factory run cleanly", ()
   assert.ok(panelText.includes("自动检查"));
 });
 
-test("FactorySidebarItem renders colored dot counters for running, waiting, and completed runs", () => {
+test("FactorySidebarItem renders standard status dot counters (blue/yellow/green) even with a green accent and omits archived runs", () => {
   const h = createWorkbenchHarness({
     runs: [
       makeRun("sb-run", { phase: "build", status: "running", activeSlot: "builder" }),
       makeRun("sb-wait-1", { phase: "prepare", status: "needs_input" }),
       makeRun("sb-wait-2", { phase: "review", status: "ready" }),
       makeRun("sb-done", { phase: "done", status: "done" }),
+      makeRun("sb-archived", { phase: "done", status: "done", archivedAt: "2026-12-17T06:00:00.000Z" }),
       makeRun("sb-cancel", { phase: "canceled", status: "canceled" }),
     ],
   });
   const { FactorySidebarItem } = h.screenMod as {
     FactorySidebarItem: (props: Record<string, unknown>) => unknown;
   };
+  const greenDarkTheme = {
+    colors: { ...baseTheme.colors, surface0: "#0D0E11", accent: "#0F766E" },
+  };
+  const greenLightTheme = {
+    colors: { ...baseTheme.colors, surface0: "#FFFFFF", accent: "#0F766E" },
+  };
 
-  const tree = h.renderer.render({
-    type: FactorySidebarItem,
+  const renderDotColors = (activeTheme: typeof baseTheme) => {
+    const tree = h.renderer.render({
+      type: FactorySidebarItem,
+      key: null,
+      props: {
+        theme: activeTheme,
+        layout: { compact: false },
+        host: { id: "host-1" },
+        currentScreen: null,
+        openScreen() {},
+      },
+    });
+    const rowNode = findAll(tree, (vnode) => vnode.type === "SidebarRow")[0];
+    assert.ok(rowNode, "Expected SidebarRow");
+    const trailingNode = rowNode.props.trailing as VNode;
+    assert.equal(trailingNode.props.accessibilityLabel, "软件工厂，正在做 1，等你处理 2，已完成 1");
+    const expandedTrailing = h.renderer.render(trailingNode);
+    assert.equal(collectText(expandedTrailing).replace(/\s+/g, ""), "121");
+    return findAll(expandedTrailing, (vnode) => {
+      const style = vnode.props.style as Record<string, unknown> | undefined;
+      return vnode.type === "View" && style?.width === 6 && style?.height === 6;
+    }).map((vnode) => (vnode.props.style as Record<string, unknown>).backgroundColor);
+  };
+
+  assert.deepEqual(renderDotColors(greenDarkTheme), ["#60A5FA", "#F59E0B", "#10B981"]);
+  assert.deepEqual(renderDotColors(greenLightTheme), ["#3B82F6", "#F59E0B", "#10B981"]);
+
+  const { CompactProgressBar } = h.sessionDetailMod as {
+    CompactProgressBar: (props: Record<string, unknown>) => unknown;
+  };
+  const barTree = h.renderer.render({
+    type: CompactProgressBar,
     key: null,
-    props: {
-      theme: baseTheme,
-      layout: { compact: false },
-      host: { id: "host-1" },
-      currentScreen: null,
-      openScreen() {},
-    },
+    props: { theme: greenDarkTheme, percent: 50, tone: "info" },
   });
-  const rowNode = findAll(tree, (vnode) => vnode.type === "SidebarRow")[0];
-  assert.ok(rowNode, "Expected SidebarRow");
-  const trailingNode = rowNode.props.trailing as { props: { accessibilityLabel?: string } };
-  assert.equal(trailingNode.props.accessibilityLabel, "软件工厂，正在做 1，等你处理 2，已完成 1");
-  const trailingText = collectText(rowNode.props.trailing);
-  assert.equal(trailingText.replace(/\s+/g, ""), "121");
+  const barFill = findAll(barTree, (vnode) => {
+    const style = vnode.props.style as Record<string, unknown> | undefined;
+    return vnode.type === "View" && style?.width === "50%";
+  })[0];
+  assert.equal((barFill?.props.style as Record<string, unknown> | undefined)?.backgroundColor, "#60A5FA");
 
   const emptyH = createWorkbenchHarness({ runs: [] });
   const { FactorySidebarItem: EmptySidebarItem } = emptyH.screenMod as {
