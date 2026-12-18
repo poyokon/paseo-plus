@@ -5,6 +5,7 @@ import { NextPromptBackendSchema } from "./next-prompt";
 export const FINGERPRINT_SETTINGS_ID = "session-fingerprint";
 export const FINGERPRINT_PANEL_ID = "session-fingerprint";
 export const FINGERPRINT_PILL_ID = "session-fingerprint";
+export const FINGERPRINT_HISTORY_LIMIT = 48;
 
 export const fingerprintEfforts = ["low", "medium", "high"] as const;
 type FingerprintEffortTier = typeof fingerprintEfforts[number] | "unknown";
@@ -62,7 +63,7 @@ const targetSummarySchema = z.object({
   status: z.enum(["normal", "warn", "drift", "error", "uncalibrated", "running"]),
   baselineCount: z.number().int().nonnegative(),
   threshold: z.number().min(0).max(2).nullable(),
-  history: z.array(probeResultSchema).max(12),
+  history: z.array(probeResultSchema).max(FINGERPRINT_HISTORY_LIMIT),
 });
 export type FingerprintTargetSummary = z.infer<typeof targetSummarySchema>;
 
