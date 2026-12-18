@@ -2874,3 +2874,46 @@ test("FactoryArtifactBench exposes PR status refresh and external merge closure 
   assert.ok(!mergedText.includes("已自动合并并清理"));
   h.cleanupRefs(tree);
 });
+
+test("Artifact Bench keeps the guarded reuse path for reloaded legacy PR receipts", async () => {
+  const held = makeRun("run-legacy-remote", {
+    phase: "review", status: "interrupted", stopAt: "pr",
+    remoteActivity: "manual", legacyRemoteRecovery: true,
+    lastError: "旧任务缺少远端交付意图；请核对原始 PR 回执",
+    delivery: {
+      mode: "push-pr", targetBranch: "main", prNumber: 99, prPlatform: "github",
+      prUrl: "https://github.com/org/repo/pull/99", commitSha: "4".repeat(40),
+      merged: false, worktreeCleaned: false, summary: "PR #99", at: "2026-12-16T15:00:00Z",
+    },
+  });
+  const h = createWorkbenchHarness({ runs: [held] });
+  const { FactoryArtifactBench } = h.artifactBenchMod as {
+    FactoryArtifactBench: (props: Record<string, unknown>) => unknown;
+  };
+  const render = (run: FactoryRun) => h.renderer.render({
+    type: FactoryArtifactBench, key: run.id,
+    props: { theme: baseTheme, run, readOnly: false, onOpenAgent() {} },
+  });
+  const pausedTree = render(held);
+  assert.match(collectText(pausedTree), /交付待核对/);
+  assert.doesNotMatch(collectText(pausedTree), /复用原 PR/);
+  await (findPressableByText(pausedTree, "继续").props.onPress as () => Promise<void>)();
+  assert.deepEqual(h.calls.controlRun, [{ runId: held.id, expectedRevision: held.revision, action: "resume" }]);
+
+  const resumed = makeRun(held.id, {
+    ...held, revision: held.revision + 1, status: "ready", lastError: null,
+    checkRuns: [makeCheckRun()],
+    review: { verdict: "approved", summary: "复核通过", blockers: [], advisories: [], unverified: [],
+      commitSha: "4".repeat(40), at: "2026-12-16T15:00:00Z" },
+    events: [{ id: "resume", phase: "review", slot: "user", kind: "run_resumed",
+      detail: "一键续跑任务", at: "2026-12-16T15:01:00Z" }],
+  });
+  const readyTree = render(resumed);
+  await (findPressableByText(readyTree, "复用原 PR").props.onPress as () => Promise<void>)();
+  assert.deepEqual(h.calls.acceptRun, [{
+    runId: held.id, expectedRevision: resumed.revision, mode: "push-pr", cleanupWorktree: false,
+  }]);
+  const receiptMissing = render({ ...resumed, delivery: null, prNumber: 99 });
+  assert.doesNotMatch(collectText(receiptMissing), /复用原 PR|采纳交付/);
+  h.cleanupRefs(receiptMissing);
+});

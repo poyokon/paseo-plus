@@ -29,6 +29,8 @@ import {
   conversationPreviews,
   canRecoverRemoteDelivery,
   deliveryPresentation,
+  hasLegacyPrReceipt,
+  hasResumedLegacyDelivery,
   reviewReadinessLabel,
   runControlActions,
   buildPlanDecisionBrief,
@@ -889,7 +891,9 @@ export function FactoryArtifactBench({
     run.worktreeIsolated || (run.repos?.some((repo) => repo.worktreeIsolated) ?? false);
   const isWaitingReply = run.phase === "prepare" && run.status === "needs_input";
   const controlActions = runControlActions(run);
-  const isReadyAccept = run.phase === "review" && run.status === "ready" && !deliveryPresentation(run);
+  const reuseLegacyPr = deliveryPolicy.allowsPushPr && hasResumedLegacyDelivery(run) && hasLegacyPrReceipt(run);
+  const isReadyAccept = reuseLegacyPr ||
+    (run.phase === "review" && run.status === "ready" && !deliveryPresentation(run));
   const isTerminal = isTerminalRun(run);
   const hasRemoteIntents = Boolean(run.remoteDelivery?.length);
   const hasLinkedPr = multiRepo
@@ -913,11 +917,11 @@ export function FactoryArtifactBench({
     !run.remoteActivity &&
     run.phase === "review" && run.status === "ready" &&
     hasLinkedPr;
-  const rawDeliveryMode = runChanged ? deliveryPolicy.defaultMode : deliveryMode;
+  const rawDeliveryMode = reuseLegacyPr ? "push-pr" : runChanged ? deliveryPolicy.defaultMode : deliveryMode;
   const effectiveDeliveryMode: FactoryDeliveryMode = deliveryPolicy.allowedModes.includes(rawDeliveryMode)
     ? rawDeliveryMode
     : deliveryPolicy.defaultMode;
-  const willCleanupWorktree = shouldCleanupWorktreeOnAccept(
+  const willCleanupWorktree = !reuseLegacyPr && shouldCleanupWorktreeOnAccept(
     run,
     effectiveDeliveryMode,
     feed.settings.cleanupWorktreeOnFinish,
@@ -2384,7 +2388,7 @@ export function FactoryArtifactBench({
             gap: space.sm,
           }}
         >
-          {!isOpsLocal ? (
+          {!isOpsLocal && !reuseLegacyPr ? (
             <View style={row}>
               {deliveryPolicy.allowedModes.map((mode) => {
                 const selected = effectiveDeliveryMode === mode;
@@ -2417,7 +2421,7 @@ export function FactoryArtifactBench({
           ) : null}
 
           <Text style={{ color: t.muted, fontSize: 12, lineHeight: 17 }}>
-            {deliveryBoundaryHint}
+            {reuseLegacyPr ? "核对原始回执后复用 PR，保留隔离工作树。" : deliveryBoundaryHint}
           </Text>
 
           {isBlockedMerge ? (
@@ -2446,7 +2450,7 @@ export function FactoryArtifactBench({
               <MonoPrimaryButton
                 theme={theme}
                 icon="Check"
-                label={isOpsLocal ? "标记完成" : "采纳交付"}
+                label={reuseLegacyPr ? "复用原 PR" : isOpsLocal ? "标记完成" : "采纳交付"}
                 disabled={acceptDisabled}
                 onPress={() => void handleAccept()}
               />

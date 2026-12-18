@@ -234,6 +234,18 @@ export function hasPrEvidence(run: DeliveryState): boolean {
       .some((repo) => repo.prNumber || safeUrl(repo.prUrl)));
 }
 
+export function hasResumedLegacyDelivery(run: DeliveryState): boolean {
+  if (run.phase !== "review" || run.status !== "ready" || !run.legacyRemoteRecovery) return false;
+  const lastTransition = run.events?.findLast((event) => event.phase === "review" && [
+    "run_resumed", "run_retried", "delivery_started", "delivery_failed", "review_ready", "requirement_changed",
+  ].includes(event.kind));
+  return lastTransition?.kind === "run_resumed" || lastTransition?.kind === "run_retried";
+}
+
+export function hasLegacyPrReceipt(run: DeliveryState): boolean {
+  return Boolean(run.delivery?.prNumber || run.delivery?.repos?.some((receipt) => receipt.prNumber));
+}
+
 export function deliveryPresentation(run: DeliveryState): DeliveryPresentation | null {
   const state = (label: string, detail = "", active = false) => ({ label, detail, active });
   if (run.phase === "canceled" || run.status === "canceled") return state("已放弃");
@@ -253,7 +265,7 @@ export function deliveryPresentation(run: DeliveryState): DeliveryPresentation |
       cleanupDetails.push("预览已保留");
     }
     const externalMerge = run.delivery?.merged &&
-      run.delivery.summary.includes("已人工确认外部合并");
+      (run.delivery.prMergedBy === "external" || run.delivery.summary.includes("已人工确认外部合并"));
     if (externalMerge && run.delivery) cleanupDetails.unshift(run.delivery.summary);
     const label = externalMerge ? "已确认外部合并"
       : partial ? "部分仓库已合并"
@@ -290,17 +302,22 @@ export function deliveryPresentation(run: DeliveryState): DeliveryPresentation |
       return state("交付中", step?.detail, true);
     }
   }
+  if (hasResumedLegacyDelivery(run)) {
+    return state("交付待核对", hasLegacyPrReceipt(run) ? "请核对原始 PR 回执后继续交付" : "缺少原始 PR 回执，请人工核对");
+  }
+  if (pr && run.delivery?.prState === "closed" && !run.delivery.merged) return state("PR 已关闭（未合并）", run.delivery.summary);
+  if (pr && run.delivery?.prState === "merged" && !partial) return state("PR 已合并，待确认交付", run.delivery.summary);
   if (pr && (step?.kind === "pr_ready" || step?.kind === "pr_reconciled")) {
     const merged = run.delivery?.merged && !partial;
-    return state(merged ? "PR 已合并，待确认交付" : partial ? "部分仓库已合并，待人工核对" : "PR 待人工合并", step.detail);
+    return state(merged ? "PR 已合并，待确认交付" : partial ? "部分仓库已合并，待人工核对" : "PR 待人工合并", run.stopAt === "pr" && !merged && !partial ? "等待人工合并，可刷新 PR 状态核对进度" : step.detail);
   }
   if (pr && run.status === "ready") return state("已有 PR，待核对", partial ? "部分仓库已有合并回执" : "");
   return null;
 }
 
 export function runControlActions(run: DeliveryState): ("pause" | "resume" | "retry")[] {
-  if (isTerminalRun(run) || run.remoteActivity || canRecoverRemoteDelivery(run)) return [];
-  if (run.status === "running") return ["pause"];
+  if (isTerminalRun(run) || canRecoverRemoteDelivery(run)) return [];
+  if (run.status === "running") return run.remoteActivity ? [] : ["pause"];
   if (run.status === "interrupted") return ["resume", "retry"];
   return run.status === "failed" ? ["retry"] : [];
 }

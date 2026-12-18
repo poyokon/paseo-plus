@@ -708,6 +708,8 @@ export function createFactoryStore(
   }
 
   async function syncRemoteHead(input: FactorySyncRemoteHeadInput): Promise<FactoryRun> {
+    assertWritable();
+    assertCurrentAction(input);
     return runAction([input.runId], "同步远端 HEAD 失败", async () => {
       const { run } = await client.rpc(factorySyncRemoteHeadRpc, input);
       applyRun(run);
@@ -716,6 +718,8 @@ export function createFactoryStore(
   }
 
   async function closeExternalPr(input: FactoryCloseExternalPrInput): Promise<FactoryRun> {
+    assertWritable();
+    assertCurrentAction(input);
     return runAction([input.runId], "确认外部 PR 状态失败", async () => {
       const { run } = await client.rpc(factoryCloseExternalPrRpc, input);
       applyRun(run);
