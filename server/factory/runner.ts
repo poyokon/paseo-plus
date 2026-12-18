@@ -60,11 +60,13 @@ import { conversationEvent } from "./conversation-events";
 import { ConversationLaunches, conversationLaunchKey } from "./conversation-launch";
 import {
   ConversationNotificationQueue,
+  CONVERSATION_NOTIFICATION_REPORT_ONLY_FOOTER,
+  buildConversationNotificationMessageId,
   DEFAULT_CONVERSATION_NOTIFICATION_FILE,
   createFileConversationNotificationStorage,
   isExpiredCompletionNotification,
   type ConversationNotificationItem,
-  type ConversationNotificationSender,
+  type ConversationNotificationOutcome,
   type ConversationNotificationStorage,
 } from "./conversation-notifications";
 import {
@@ -596,7 +598,14 @@ export class FactoryRunner {
         : createFileConversationNotificationStorage());
     this.conversationNotifications = new ConversationNotificationQueue({
       storage: notificationStorage,
-      send: (item) => this.sendConversationNotification(item),
+      send: async (item) => {
+        const outcomes = await this.sendConversationNotifications([item]);
+        if (!outcomes.has(item.key)) return "deferred";
+        const outcome = outcomes.get(item.key);
+        if (typeof outcome === "object") throw outcome.error;
+        return outcome;
+      },
+      sendCompletions: (items) => this.sendConversationNotifications(items),
       now: this.now,
     });
   }
@@ -1117,7 +1126,7 @@ export class FactoryRunner {
   private validateNotificationOrigin(
     item: ConversationNotificationItem,
     run: FactoryRun,
-  ): { expectedOriginAgentId: string; expectedOriginWorkspaceId: string } {
+  ): string {
     const expectedOriginAgentId = run.originAgentId?.trim();
     const expectedOriginWorkspaceId = run.originWorkspaceId?.trim();
     if (!expectedOriginAgentId || !expectedOriginWorkspaceId || expectedOriginAgentId !== item.originAgentId) {
@@ -1127,7 +1136,7 @@ export class FactoryRunner {
     if (slotIds.includes(item.originAgentId)) {
       throw new Error("拒绝向工厂岗位子会话发送主管通知");
     }
-    return { expectedOriginAgentId, expectedOriginWorkspaceId };
+    return expectedOriginWorkspaceId;
   }
 
   private waitForNotificationIdle(id: string, handle: AgentHandle): void {
@@ -1149,64 +1158,97 @@ export class FactoryRunner {
     }).catch(() => {});
   }
 
-  private async sendConversationNotification(item: ConversationNotificationItem): ReturnType<ConversationNotificationSender> {
-    if (this.closed || this.store.storageWarning) return "deferred";
+  private async sendConversationNotifications(
+    items: ConversationNotificationItem[],
+  ): Promise<Map<string, ConversationNotificationOutcome>> {
+    const outcomes = new Map<string, ConversationNotificationOutcome>();
+    if (this.closed || this.store.storageWarning) return outcomes;
     const paseo = this.lastPaseo;
     if (!paseo) {
       throw new Error("Paseo 上下文尚未就绪，暂缓发送会话通知");
     }
-    const runBeforeRefresh = this.runs.get(item.runId);
-    if (this.shouldConsumeObsoleteNotification(item, runBeforeRefresh)) {
-      return;
-    }
-    this.validateNotificationOrigin(item, runBeforeRefresh!);
 
-    const handle = paseo.agents.ref(item.originAgentId);
+    const validate = (item: ConversationNotificationItem, now: string) => {
+      if (isExpiredCompletionNotification(item, now)) {
+        outcomes.set(item.key, "expired");
+        return;
+      }
+      const run = this.runs.get(item.runId);
+      if (this.shouldConsumeObsoleteNotification(item, run)) {
+        outcomes.set(item.key, undefined);
+        return;
+      }
+      try {
+        return this.validateNotificationOrigin(item, run!);
+      } catch (error) {
+        outcomes.set(item.key, { error });
+      }
+    };
+
+    const beforeRefresh = this.now();
+    const candidates = items.flatMap((item) => {
+      const workspaceId = validate(item, beforeRefresh);
+      return workspaceId ? [{ item, workspaceId }] : [];
+    });
+    if (candidates.length === 0) return outcomes;
+
+    const originAgentId = candidates[0].item.originAgentId;
+    const handle = paseo.agents.ref(originAgentId);
     const refresh = await this.raceWithAbort(handle.refresh().catch(() => null), this.shutdownAbort.signal);
-    if (refresh.aborted || this.closed) return "deferred";
-    if (item.event === "completed" && isExpiredCompletionNotification(item, this.now())) return "expired";
-    const snap = refresh.value;
+    if (refresh.aborted || this.closed || this.store.storageWarning) return outcomes;
 
-    const runAfterRefresh = this.runs.get(item.runId);
-    if (this.shouldConsumeObsoleteNotification(item, runAfterRefresh)) {
-      return;
-    }
-    const { expectedOriginAgentId, expectedOriginWorkspaceId } = this.validateNotificationOrigin(
-      item,
-      runAfterRefresh!,
-    );
-
-    const agent = snap?.agent as
+    const agent = refresh.value?.agent as
       | (AgentSnapshot & {
           workspaceId?: string | null;
           background?: boolean;
           labels?: Record<string, string>;
         })
       | undefined;
-    if (!agent || agent.archivedAt || agent.status === "closed") {
-      throw new Error("目标主管会话已关闭或归档，无法送达通知");
-    }
-    if (agent.background === true || Boolean(agent.labels?.[FACTORY_RUN_LABEL])) {
-      throw new Error("目标会话非主管交互会话，已拒绝发送通知");
-    }
-    const agentId = typeof agent.id === "string" ? agent.id.trim() : "";
-    if (!agentId || agentId !== expectedOriginAgentId) {
-      throw new Error("目标主管会话标识缺失或与任务归属不一致，已拒绝发送");
-    }
-    const agentWorkspaceId = typeof agent.workspaceId === "string" ? agent.workspaceId.trim() : "";
-    if (!agentWorkspaceId || agentWorkspaceId !== expectedOriginWorkspaceId) {
-      throw new Error("目标主管会话工作区缺失或与任务归属工作区不一致，已拒绝发送");
-    }
-    if (this.closed) return "deferred";
+    const afterRefresh = this.now();
+    const ready = candidates.flatMap(({ item, workspaceId }) => {
+      const currentWorkspaceId = validate(item, afterRefresh);
+      if (!currentWorkspaceId) return [];
+      let error: string | undefined;
+      if (!agent || agent.archivedAt || agent.status === "closed") {
+        error = "目标主管会话已关闭或归档，无法送达通知";
+      } else if (agent.background === true || Boolean(agent.labels?.[FACTORY_RUN_LABEL])) {
+        error = "目标会话非主管交互会话，已拒绝发送通知";
+      } else if (typeof agent.id !== "string" || agent.id.trim() !== originAgentId) {
+        error = "目标主管会话标识缺失或与任务归属不一致，已拒绝发送";
+      } else if (currentWorkspaceId !== workspaceId ||
+        typeof agent.workspaceId !== "string" || agent.workspaceId.trim() !== workspaceId) {
+        error = "目标主管会话工作区缺失或与任务归属工作区不一致，已拒绝发送";
+      }
+      if (!error) return [item];
+      outcomes.set(item.key, { error: new Error(error) });
+      return [];
+    });
+    if (!agent || ready.length === 0) return outcomes;
     if (isAgentBusy(agent)) {
-      this.waitForNotificationIdle(agentId, handle);
-      return "deferred";
+      this.waitForNotificationIdle(originAgentId, handle);
+      return outcomes;
     }
-    const sent = await this.raceWithAbort(handle.send(item.message, {
-      activeTurnBehavior: "queue",
-      messageId: item.messageId,
-    }), this.shutdownAbort.signal);
-    if (sent.aborted) return "deferred";
+
+    const first = ready[0];
+    const grouped = ready.length > 1;
+    const message = grouped
+      ? `[软件工厂｜完成] ${ready.length} 项任务已完成交付，请查看软件工厂任务卡片。\n注：${CONVERSATION_NOTIFICATION_REPORT_ONLY_FOOTER}`
+      : first.message;
+    const messageId = grouped
+      ? buildConversationNotificationMessageId(`completed-group:${JSON.stringify(ready.map(({ key }) => key).sort())}`)
+      : first.messageId;
+    try {
+      const sent = await this.raceWithAbort(handle.send(message, {
+        activeTurnBehavior: "queue",
+        messageId,
+      }), this.shutdownAbort.signal);
+      if (!sent.aborted) {
+        for (const { key } of ready) outcomes.set(key, undefined);
+      }
+    } catch (error) {
+      for (const { key } of ready) outcomes.set(key, { error });
+    }
+    return outcomes;
   }
 
   private findReusableConversationLaunch(
