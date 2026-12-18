@@ -42,11 +42,14 @@ const {
   formatWorkspaceRowLabels,
   isAgentRunningForSidebar,
   isAgentUnread,
+  isDelegatedSubagent,
   isFactoryAgentRunningForSidebar,
+  isFactoryOnlyWorkspace,
   isFactoryOwnedWorkspace,
   isFactoryRunAgent,
   isFactoryRunningWorkspace,
   isOpenFactoryRunAgent,
+  isOpenOrdinaryTopLevelAgent,
   isOrdinaryAgentRunningForSidebar,
   isWorkspaceRecentCandidate,
   isWorkspaceRunning,
@@ -719,6 +722,98 @@ test("factory-owned workspaces stay out of unread after factory agents close unl
       indicator,
     );
   }
+});
+
+test("factory-only workspaces stay excluded when factory agents close or only delegated subagents remain", () => {
+  const baseAgent = {
+    background: false,
+    status: "idle" as const,
+    parentAgentId: null,
+    labels: {},
+  };
+
+  assert.equal(isDelegatedSubagent(baseAgent), false);
+  assert.equal(isDelegatedSubagent({ ...baseAgent, parentAgentId: "parent-1" }), true);
+  assert.equal(isDelegatedSubagent({ ...baseAgent, parentAgent: { id: "parent-1" } }), true);
+  assert.equal(
+    isDelegatedSubagent({ ...baseAgent, labels: { "paseo.parent-agent-id": "parent-1" } }),
+    true,
+  );
+  assert.equal(
+    isDelegatedSubagent({ ...baseAgent, labels: { "paseo-team-manager.role": "reviewer" } }),
+    true,
+  );
+
+  assert.equal(isOpenOrdinaryTopLevelAgent(baseAgent), true);
+  assert.equal(isOpenOrdinaryTopLevelAgent({ ...baseAgent, status: "running" }), true);
+  assert.equal(isOpenOrdinaryTopLevelAgent({ ...baseAgent, status: "closed" }), false);
+  assert.equal(isOpenOrdinaryTopLevelAgent({ ...baseAgent, background: true }), false);
+  assert.equal(
+    isOpenOrdinaryTopLevelAgent({ ...baseAgent, labels: { [FACTORY_RUN_LABEL]: "run-1" } }),
+    false,
+  );
+  assert.equal(
+    isOpenOrdinaryTopLevelAgent({
+      ...baseAgent,
+      labels: { role: "主程", "paseo.parent-agent-id": "parent-1" },
+    }),
+    false,
+  );
+  assert.equal(isOpenOrdinaryTopLevelAgent({ ...baseAgent, parentAgentId: "parent-1" }), false);
+  assert.equal(
+    isOpenOrdinaryTopLevelAgent({ ...baseAgent, labels: { "paseo-team-manager.role": "builder" } }),
+    false,
+  );
+
+  const ownedMetadata = { [FACTORY_WORKSPACE_OWNER_KEY]: "owner-uuid" };
+  const allClosedFactory = { ref: { key: "ws:closed-owned" }, metadata: ownedMetadata };
+  const delegatedSubagentFactory = { ref: { key: "ws:delegated" }, metadata: ownedMetadata };
+  const manualSessionClosedFactory = { ref: { key: "ws:manual-closed-owned" }, metadata: ownedMetadata };
+  const legacyUnowned = { ref: { key: "ws:legacy" }, metadata: {} };
+  const activeLegacy = { ref: { key: "ws:active-legacy" }, metadata: {} };
+
+  const agents: ReadonlyArray<{
+    readonly workspace: { readonly key: string };
+    readonly background: boolean;
+    readonly status: "idle" | "closed";
+    readonly parentAgentId: string | null;
+    readonly labels: Readonly<Record<string, string>>;
+  }> = [
+    { workspace: allClosedFactory.ref, ...baseAgent, status: "closed" as const, labels: { [FACTORY_RUN_LABEL]: "r1" } },
+    { workspace: allClosedFactory.ref, ...baseAgent, status: "closed" as const },
+    { workspace: allClosedFactory.ref, ...baseAgent, background: true },
+    { workspace: delegatedSubagentFactory.ref, ...baseAgent, labels: { [FACTORY_RUN_LABEL]: "r2" } },
+    {
+      workspace: delegatedSubagentFactory.ref,
+      ...baseAgent,
+      labels: { role: "主程", "paseo.parent-agent-id": "supervisor-1" },
+    },
+    { workspace: manualSessionClosedFactory.ref, ...baseAgent, status: "closed" as const, labels: { [FACTORY_RUN_LABEL]: "r3" } },
+    { workspace: manualSessionClosedFactory.ref, ...baseAgent },
+    { workspace: legacyUnowned.ref, ...baseAgent, status: "closed" as const, labels: { [FACTORY_RUN_LABEL]: "r4" } },
+    { workspace: activeLegacy.ref, ...baseAgent, labels: { [FACTORY_RUN_LABEL]: "r5" } },
+  ];
+
+  const openFactoryKeys = new Set(agents.filter(isOpenFactoryRunAgent).map((a) => a.workspace.key));
+  const ordinaryTopLevelKeys = new Set(
+    agents.filter(isOpenOrdinaryTopLevelAgent).map((a) => a.workspace.key),
+  );
+
+  // A1: owned workspace with all factory agents closed (and only closed/background ordinary agents) stays excluded
+  assert.equal(isFactoryOnlyWorkspace(allClosedFactory, openFactoryKeys, ordinaryTopLevelKeys), true);
+  // A2: factory workspace with an open delegated subagent stays excluded
+  assert.equal(
+    isFactoryOnlyWorkspace(delegatedSubagentFactory, openFactoryKeys, ordinaryTopLevelKeys),
+    true,
+  );
+  // A3: owned workspace with all factory agents closed but an open top-level ordinary session is released
+  assert.equal(
+    isFactoryOnlyWorkspace(manualSessionClosedFactory, openFactoryKeys, ordinaryTopLevelKeys),
+    false,
+  );
+  // A5: unowned legacy workspace recovers after its last factory agent closes, while open legacy stays excluded
+  assert.equal(isFactoryOnlyWorkspace(legacyUnowned, openFactoryKeys, ordinaryTopLevelKeys), false);
+  assert.equal(isFactoryOnlyWorkspace(activeLegacy, openFactoryKeys, ordinaryTopLevelKeys), true);
 });
 
 test("partitionRunningWorkspaces separates factory-driven runs from standard conversations and preserves order", () => {
