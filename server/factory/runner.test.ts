@@ -10351,3 +10351,507 @@ async function checkCompletionRecovery(t: TestContext, mode: "group" | "single" 
     .map(({ key }) => key));
   assert.deepEqual(await store.load(), history.filter(({ id }) => mode !== "group" || id !== "deleted"));
 }
+
+test("investigation workspace lifecycle: keep-branch after restart, ops-local complete vs discard, and rollback on failure", { timeout: 10000 }, async (t) => {
+  const dir = await makeTempDir(t);
+  const store = new FactoryStore(join(dir, "runs.json"));
+  const archivedCalls: Array<{ workspaceId: string; owner: string; runId: string; protectedIds: string[] }> = [];
+  const basePrepareInv = makeFakePrepareInvestigation(dir, { isGitRepo: true });
+  const basePrepareWt = makeFakePrepareWorktree(dir);
+
+  const runner1 = new FactoryRunner({
+    store,
+    settings: async () => DEFAULT_FACTORY_SETTINGS,
+    hostChecks: createFakeHostChecks().manager,
+    prepareInvestigation: async (input) => ({
+      ...(await basePrepareInv(input)),
+      ownershipToken: `owner-${input.projectId ?? "proj-1"}`,
+    }),
+    prepareWorktree: basePrepareWt,
+    deliver: async ({ run, mode }) => ({
+      mode,
+      targetBranch: run.branch,
+      prUrl: null,
+      commitSha: "b".repeat(40),
+      worktreeCleaned: false,
+      summary: `delivered:${mode}`,
+      at: new Date().toISOString(),
+    }),
+    archiveInvestigation: async (input) => {
+      archivedCalls.push({
+        workspaceId: input.workspaceId,
+        owner: input.owner,
+        runId: input.runId,
+        protectedIds: [...(input.protectedWorkspaceIds ?? [])],
+      });
+      return { archived: true, alreadyArchived: false, archivedAt: new Date().toISOString() };
+    },
+    now: makeClock(),
+  });
+  const { paseo } = createFakePaseo(
+    () => runner1.getToolHandlers(),
+    async ({ agentId, slot, handlers }) => {
+      if (slot === "planner") {
+        await handlers.onSubmitPlan(agentId, {
+          summary: "Plan it",
+          executionKind: "git-code",
+          steps: ["step 1"],
+          acceptance: ["ok"],
+          commands: [],
+          affectedAreas: [],
+          questions: [],
+        });
+      } else if (slot === "builder") {
+        await handlers.onRunChecks(agentId, { command: "npm run check" });
+        await handlers.onSubmitBuild(agentId, { summary: "Built", changedFiles: ["a.ts"], commitSha: null });
+      } else {
+        await handlers.onSubmitReview(agentId, { verdict: "approved", summary: "LGTM", blockers: [], advisories: [], unverified: [], commitSha: null });
+      }
+      return { status: "idle" };
+    },
+  );
+
+  // 1. Modal Git run without approvedPlan -> worktree attached -> restart -> keep-branch still archives old investigation workspace
+  const started = await runner1.startRun({
+    projectId: "proj-1",
+    requirement: "Modal git flow",
+    skipPlanConfirm: true,
+    autopilot: false,
+    originWorkspaceId: "ws-origin",
+  }, paseo);
+  assert.deepEqual(started.investigationWorkspaces, [
+    { workspaceId: "ws-inv-proj-1", projectId: "proj-1", owner: "owner-proj-1" },
+  ]);
+  const ready = await waitForRunCondition("git ready", () => runner1.getRun(started.id), (r) => r.phase === "review" && r.status === "ready");
+  assert.equal(ready.workspaceId, "ws-proj-1");
+  assert.equal(ready.worktreeIsolated, true);
+  assert.deepEqual(ready.investigationWorkspaces, [
+    { workspaceId: "ws-inv-proj-1", projectId: "proj-1", owner: "owner-proj-1" },
+  ]);
+  assert.equal(archivedCalls.length, 0);
+  await runner1.close();
+
+  // Restart with fresh runner (empty in-memory worktreeMeta)
+  const runner2 = new FactoryRunner({
+    store,
+    settings: async () => DEFAULT_FACTORY_SETTINGS,
+    hostChecks: createFakeHostChecks().manager,
+    prepareInvestigation: async (input) => ({
+      ...(await basePrepareInv(input)),
+      isGitRepo: false,
+      branch: null,
+      baseSha: null,
+      ownershipToken: `owner-${input.projectId ?? "ops"}`,
+    }),
+    deliver: async ({ mode }) => ({
+      mode,
+      targetBranch: null,
+      prUrl: null,
+      commitSha: null,
+      worktreeCleaned: false,
+      summary: `delivered:${mode}`,
+      at: new Date().toISOString(),
+    }),
+    archiveInvestigation: async (input) => {
+      archivedCalls.push({
+        workspaceId: input.workspaceId,
+        owner: input.owner,
+        runId: input.runId,
+        protectedIds: [...(input.protectedWorkspaceIds ?? [])],
+      });
+      return { archived: true, alreadyArchived: false, archivedAt: new Date().toISOString() };
+    },
+    now: makeClock(),
+  });
+  t.after(() => runner2.close());
+
+  const reloadedReady = (await runner2.getRun(started.id))!;
+  const completed = await runner2.acceptRun({
+    runId: started.id,
+    expectedRevision: reloadedReady.revision,
+    mode: "keep-branch",
+    cleanupWorktree: false,
+  }, paseo);
+  assert.equal(completed.phase, "done");
+  assert.deepEqual(completed.investigationWorkspaces, []);
+  assert.deepEqual(archivedCalls, [{
+    workspaceId: "ws-inv-proj-1",
+    owner: "owner-proj-1",
+    runId: started.id,
+    protectedIds: ["ws-origin", "ws-proj-1"],
+  }]);
+
+  // 2. ops-local discard archives investigation workspace even when cleanupWorktree=false
+  archivedCalls.length = 0;
+  let holdPlanner!: () => void;
+  const plannerGate = new Promise<void>((resolve) => { holdPlanner = resolve; });
+  const { paseo: opsPaseo } = createFakePaseo(
+    () => runner2.getToolHandlers(),
+    async ({ agentId, slot, handlers }) => {
+      if (slot === "planner") {
+        await plannerGate;
+        await handlers.onSubmitPlan(agentId, {
+          summary: "Ops report",
+          executionKind: "ops-local",
+          steps: ["inspect"],
+          acceptance: ["done"],
+          commands: [],
+          affectedAreas: [],
+          questions: [],
+        });
+      } else if (slot === "builder") {
+        await handlers.onSubmitBuild(agentId, { summary: "Done", changedFiles: [], commitSha: null });
+      } else {
+        await handlers.onSubmitReview(agentId, { verdict: "approved", summary: "OK", blockers: [], advisories: [], unverified: [], commitSha: null });
+      }
+      return { status: "idle" };
+    },
+  );
+  const opsDiscardRun = await runner2.startRun({
+    projectId: "ops-1",
+    requirement: "Ops to discard",
+    skipPlanConfirm: true,
+    autopilot: false,
+  }, opsPaseo);
+  const latestOpsDiscard = await waitForRunCondition(
+    "ops planner started",
+    () => runner2.getRun(opsDiscardRun.id),
+    (r) => r.activeAgentId !== null,
+  );
+  const canceled = await runner2.discardRun({
+    runId: opsDiscardRun.id,
+    expectedRevision: latestOpsDiscard.revision,
+    cleanupWorktree: false,
+  }, opsPaseo);
+  assert.equal(canceled.phase, "canceled");
+  assert.deepEqual(canceled.investigationWorkspaces, []);
+  assert.equal(archivedCalls.length, 1);
+  assert.equal(archivedCalls[0]?.workspaceId, "ws-inv-ops-1");
+
+  // 3. ops-local complete-report retains investigation workspace
+  archivedCalls.length = 0;
+  holdPlanner();
+  const opsDoneRun = await runner2.startRun({
+    projectId: "ops-2",
+    requirement: "Ops to complete",
+    skipPlanConfirm: true,
+    autopilot: false,
+  }, opsPaseo);
+  const opsReady = await waitForRunCondition(
+    "ops ready",
+    () => runner2.getRun(opsDoneRun.id),
+    (r) => r.phase === "review" && r.status === "ready",
+  );
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  const opsLatest = (await runner2.getRun(opsDoneRun.id))!;
+  const opsDone = await runner2.acceptRun({
+    runId: opsDoneRun.id,
+    expectedRevision: opsLatest.revision,
+    mode: "complete-report",
+  }, opsPaseo);
+  assert.equal(opsDone.phase, "done");
+  assert.equal(archivedCalls.length, 0);
+  assert.equal(opsDone.investigationWorkspaces.length, 1);
+
+  // 4. ensureWorktreeForBuild single-repo rolls back newly created worktree when canceled mid-prepare
+  const discardedWt: string[] = [];
+  let releaseWt!: () => void;
+  let wtStarted!: () => void;
+  const wtStartedPromise = new Promise<void>((resolve) => { wtStarted = resolve; });
+  const wtGate = new Promise<void>((resolve) => { releaseWt = resolve; });
+  const runner3 = new FactoryRunner({
+    store: new FactoryStore(join(dir, "runs3.json")),
+    settings: async () => DEFAULT_FACTORY_SETTINGS,
+    hostChecks: createFakeHostChecks().manager,
+    prepareInvestigation: async (input) => ({
+      ...(await basePrepareInv(input)),
+      ownershipToken: "owner-wt-race",
+    }),
+    prepareWorktree: async (input) => {
+      wtStarted();
+      await wtGate;
+      return basePrepareWt(input);
+    },
+    discard: async (input) => {
+      discardedWt.push(input.workspaceId);
+      return { cleaned: true };
+    },
+    archiveInvestigation: async () => ({ archived: true, alreadyArchived: false, archivedAt: new Date().toISOString() }),
+    now: makeClock(),
+  });
+  t.after(() => runner3.close());
+  const { paseo: wtPaseo } = createFakePaseo(
+    () => runner3.getToolHandlers(),
+    async ({ agentId, slot, handlers }) => {
+      if (slot === "planner") {
+        await handlers.onSubmitPlan(agentId, {
+          summary: "Plan",
+          executionKind: "git-code",
+          steps: ["s"],
+          acceptance: ["a"],
+          commands: [],
+          affectedAreas: [],
+          questions: [],
+        });
+      }
+      return { status: "idle" };
+    },
+  );
+  const raceRun = await runner3.startRun({
+    projectId: "proj-race",
+    requirement: "Cancel while creating worktree",
+    skipPlanConfirm: true,
+    autopilot: false,
+  }, wtPaseo);
+  await wtStartedPromise;
+  const raceLatest = (await runner3.getRun(raceRun.id))!;
+  await runner3.discardRun({ runId: raceRun.id, expectedRevision: raceLatest.revision, cleanupWorktree: true }, wtPaseo);
+  releaseWt();
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.deepEqual(discardedWt, ["ws-proj-race"]);
+});
+
+test("ensureSlotWorkspaces rolls back fresh workspace on verify failure and tracks only fresh (never legacy) on success", { timeout: 10000 }, async (t) => {
+  const dir = await makeTempDir(t);
+  const store = new FactoryStore(join(dir, "runs.json"));
+  const now = makeClock()();
+  const legacyRun = createRun({
+    id: "legacy-run-1",
+    projectId: "proj-1",
+    projectName: "Demo",
+    workspaceId: "ws-legacy",
+    workspaceName: "Legacy",
+    cwd: join(dir, "main"),
+    branch: "main",
+    baseSha: "a".repeat(40),
+    worktreeIsolated: false,
+    requirement: "Legacy task",
+  }, now);
+  await store.save([legacyRun]);
+
+  let rollbacks = 0;
+  let verifyCount = 0;
+  let freshSeq = 0;
+  const runner = new FactoryRunner({
+    store,
+    settings: async () => DEFAULT_FACTORY_SETTINGS,
+    hostChecks: createFakeHostChecks().manager,
+    verifyWorkspace: async (_paseo, target) => {
+      verifyCount++;
+      if (target.workspaceId === "ws-legacy") return "legacy";
+      // First fresh workspace fails verification
+      return verifyCount === 2 ? "legacy" : "owned";
+    },
+    prepareInvestigation: async (input) => {
+      const seq = ++freshSeq;
+      return {
+        projectId: input.projectId ?? "proj-1",
+        projectName: "Demo",
+        projectCwd: join(dir, "main"),
+        workspaceId: `ws-fresh-${seq}`,
+        workspaceName: "Fresh",
+        cwd: join(dir, "main"),
+        isGitRepo: true,
+        branch: "main",
+        baseSha: "a".repeat(40),
+        worktreeIsolated: false,
+        ownershipToken: `owner-fresh-${seq}`,
+        verificationCommands: [],
+        rollback: async () => {
+          rollbacks++;
+          return { compensated: true, note: "ok" };
+        },
+      };
+    },
+    now: makeClock(),
+  });
+  t.after(() => runner.close());
+  const { paseo } = createFakePaseo(
+    () => runner.getToolHandlers(),
+    async () => ({ status: "idle" }),
+  );
+
+  // Trigger resume -> first attempt fails verify on ws-fresh-1 and rolls it back
+  const loaded = (await runner.getRun(legacyRun.id))!;
+  assert.equal(loaded.status, "interrupted");
+  await runner.controlRun({ runId: legacyRun.id, expectedRevision: loaded.revision, action: "resume" }, paseo);
+  const failed = await waitForRunCondition("legacy failed", () => runner.getRun(legacyRun.id), (r) => r.status === "failed");
+  assert.equal(rollbacks, 1);
+  assert.deepEqual(failed.investigationWorkspaces, []);
+
+  // Second attempt succeeds with ws-fresh-2; only ws-fresh-2 is tracked, never ws-legacy
+  await runner.controlRun({ runId: legacyRun.id, expectedRevision: failed.revision, action: "retry" }, paseo);
+  const isolated = await waitForRunCondition("legacy isolated", () => runner.getRun(legacyRun.id), (r) => r.workspaceId === "ws-fresh-2");
+  assert.deepEqual(isolated.investigationWorkspaces, [
+    { workspaceId: "ws-fresh-2", projectId: "proj-1", owner: "owner-fresh-2" },
+  ]);
+});
+
+test("R1: startRun does not roll back prepared workspace when publishRunChange throws after persistRun", { timeout: 10000 }, async (t) => {
+  const dir = await makeTempDir(t);
+  const store = new FactoryStore(join(dir, "runs.json"));
+  let rollbacks = 0;
+  const runner = new FactoryRunner({
+    store,
+    settings: async () => DEFAULT_FACTORY_SETTINGS,
+    hostChecks: createFakeHostChecks().manager,
+    prepareInvestigation: async (input) => ({
+      ...(await makeFakePrepareInvestigation(dir, { isGitRepo: true })(input)),
+      ownershipToken: "owner-r1",
+      rollback: async () => {
+        rollbacks++;
+        return { compensated: true, note: "rolled back" };
+      },
+    }),
+    now: makeClock(),
+  });
+  t.after(() => runner.close());
+  (runner as unknown as { publishRunChange: () => Promise<never> }).publishRunChange = async () => {
+    throw new Error("publish boom");
+  };
+  const { paseo } = createFakePaseo(() => runner.getToolHandlers(), async () => ({ status: "idle" }));
+
+  await assert.rejects(
+    () => runner.startRun({ projectId: "proj-r1", requirement: "Post-persist publish failure" }, paseo),
+    /publish boom/,
+  );
+  assert.equal(rollbacks, 0);
+  const stored = await store.load();
+  assert.equal(stored.length, 1);
+  assert.equal(stored[0]?.workspaceId, "ws-inv-proj-r1");
+  assert.ok((runner as unknown as { worktreeMeta: Map<string, unknown> }).worktreeMeta.has(stored[0]!.id));
+});
+
+test("R2: discardRun archives investigation workspace with real helper even when own planner is still running, but blocks on foreign agent", { timeout: 10000 }, async (t) => {
+  const dir = await makeTempDir(t);
+  const store = new FactoryStore(join(dir, "runs.json"));
+  const archived: string[] = [];
+  let activeRunId = "";
+  let includeForeignAgent = false;
+  const cwd = join(dir, "main");
+
+  const runner = new FactoryRunner({
+    store,
+    settings: async () => DEFAULT_FACTORY_SETTINGS,
+    hostChecks: createFakeHostChecks().manager,
+    prepareInvestigation: async (input) => {
+      activeRunId = input.runId;
+      return {
+        ...(await makeFakePrepareInvestigation(dir, { isGitRepo: false })(input)),
+        workspaceId: `ws-inv-${input.projectId}`,
+        ownershipToken: `owner-${input.projectId}`,
+      };
+    },
+    now: makeClock(),
+  });
+  t.after(() => runner.close());
+
+  const { paseo: basePaseo } = createFakePaseo(
+    () => runner.getToolHandlers(),
+    async () => {
+      await new Promise(() => {});
+      return { status: "idle" };
+    },
+  );
+  const makePaseo = (wsId: string, projectId: string, owner: string): PaseoApi => ({
+    ...basePaseo,
+    workspaces: {
+      ...basePaseo.workspaces,
+      ref(target) {
+        const baseHandle = basePaseo.workspaces.ref(target);
+        return {
+          ...baseHandle,
+          async refresh() {
+            return {
+              id: wsId,
+              projectId,
+              projectDisplayName: projectId,
+              projectRootPath: cwd,
+              projectKind: "directory",
+              workspaceKind: "directory",
+              workspaceDirectory: cwd,
+              name: wsId,
+              archivingAt: null,
+              status: "done",
+              statusEnteredAt: null,
+              activityAt: null,
+              scripts: [],
+              metadata: {
+                "paseo-plus.factory.owner": owner,
+                "paseo-plus.factory.runId": activeRunId,
+                "paseo-plus.factory.projectId": projectId,
+              },
+            };
+          },
+        };
+      },
+      async archive(target) {
+        const id = typeof target === "string" ? target : target.id;
+        archived.push(id);
+        return { requestId: "a", workspaceId: id, archivedAt: "2026-12-18T00:00:00.000Z", error: null };
+      },
+    },
+    terminals: {
+      ...basePaseo.terminals,
+      async list() {
+        return { requestId: "t", entries: [] };
+      },
+    },
+    agents: {
+      ...basePaseo.agents,
+      ref(target) {
+        const h = basePaseo.agents.ref(target);
+        return {
+          ...h,
+          async reload() {
+            throw new Error("reload failed");
+          },
+        };
+      },
+      list: (async () => ({
+        requestId: "g",
+        entries: [
+          {
+            agent: {
+              id: "own-planner",
+              workspaceId: wsId,
+              status: "running",
+              activeTurn: { id: "turn-1" },
+              labels: { "paseo-plus.factory-run": activeRunId },
+            },
+            project: null,
+          },
+          ...(includeForeignAgent ? [{
+            agent: {
+              id: "foreign-agent",
+              workspaceId: wsId,
+              status: "idle",
+              labels: { "paseo-plus.factory-run": "other-run" },
+            },
+            project: null,
+          }] : []),
+        ],
+        pageInfo: { hasMore: false, nextCursor: null, prevCursor: null },
+      })) as unknown as PaseoApi["agents"]["list"],
+    },
+  });
+
+  // Case 1: only own running planner (reload failed) -> archived on discard
+  const paseo1 = makePaseo("ws-inv-p1", "p1", "owner-p1");
+  const run1 = await runner.startRun({ projectId: "p1", requirement: "Cancel own running planner" }, paseo1);
+  const run1Active = await waitForRunCondition("p1 planner bound", () => runner.getRun(run1.id), (r) => r.activeAgentId !== null);
+  const canceled1 = await runner.discardRun({ runId: run1.id, expectedRevision: run1Active.revision, cleanupWorktree: false }, paseo1);
+  assert.equal(canceled1.phase, "canceled");
+  assert.deepEqual(archived, ["ws-inv-p1"]);
+  assert.deepEqual(canceled1.investigationWorkspaces, []);
+
+  // Case 2: foreign agent present -> still retained even on discard
+  includeForeignAgent = true;
+  const paseo2 = makePaseo("ws-inv-p2", "p2", "owner-p2");
+  const run2 = await runner.startRun({ projectId: "p2", requirement: "Cancel with foreign agent" }, paseo2);
+  const run2Active = await waitForRunCondition("p2 planner bound", () => runner.getRun(run2.id), (r) => r.activeAgentId !== null);
+  const canceled2 = await runner.discardRun({ runId: run2.id, expectedRevision: run2Active.revision, cleanupWorktree: false }, paseo2);
+  assert.equal(canceled2.phase, "canceled");
+  assert.deepEqual(archived, ["ws-inv-p1"]);
+  assert.equal(canceled2.investigationWorkspaces.length, 1);
+});

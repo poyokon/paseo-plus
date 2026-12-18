@@ -42,14 +42,18 @@ const {
   formatWorkspaceRowLabels,
   isAgentRunningForSidebar,
   isAgentUnread,
+  isFactoryAgentRunningForSidebar,
   isFactoryRunAgent,
+  isFactoryRunningWorkspace,
   isOpenFactoryRunAgent,
+  isOrdinaryAgentRunningForSidebar,
   isWorkspaceRecentCandidate,
   isWorkspaceRunning,
   isWorkspaceUnread,
   matchesProjectQuery,
   matchesWorkspaceQuery,
   parseProjectGroup,
+  partitionRunningWorkspaces,
   pickHighestSeverityIndicator,
   resolveEffectiveWorkspaceIndicator,
   resolveEffectiveWorkspaceIndicatorLabel,
@@ -631,6 +635,119 @@ test("closing the last factory session restores ordinary sidebar eligibility", (
   }
 });
 
+test("partitionRunningWorkspaces separates factory-driven runs from standard conversations and preserves order", () => {
+  const ordinaryRunning = {
+    background: false,
+    status: "running" as const,
+    attentionReason: null,
+    labels: {},
+  };
+  const ordinaryInitializing = {
+    ...ordinaryRunning,
+    status: "initializing" as const,
+  };
+  const ordinaryBgHelper = {
+    ...ordinaryRunning,
+    background: true,
+  };
+  const ordinaryPermission = {
+    ...ordinaryRunning,
+    attentionReason: "permission" as const,
+  };
+  const ordinaryIdle = {
+    ...ordinaryRunning,
+    status: "idle" as const,
+  };
+  const factoryRunningBg = {
+    background: true,
+    status: "running" as const,
+    attentionReason: null,
+    labels: { [FACTORY_RUN_LABEL]: "run-1", [FACTORY_SLOT_LABEL]: "builder" },
+  };
+  const factoryLegacyRunning = {
+    background: false,
+    status: "initializing" as const,
+    attentionReason: null,
+    labels: { "paseo-plus.factory-v2-run": "run-v2" },
+  };
+  const factoryPermission = {
+    ...factoryRunningBg,
+    attentionReason: "permission" as const,
+  };
+  const factoryIdle = {
+    ...factoryRunningBg,
+    status: "idle" as const,
+  };
+
+  assert.equal(isOrdinaryAgentRunningForSidebar(ordinaryRunning), true);
+  assert.equal(isFactoryAgentRunningForSidebar(ordinaryRunning), false);
+  assert.equal(isOrdinaryAgentRunningForSidebar(ordinaryInitializing), true);
+  assert.equal(isOrdinaryAgentRunningForSidebar(ordinaryBgHelper), false);
+  assert.equal(isFactoryAgentRunningForSidebar(ordinaryBgHelper), false);
+  assert.equal(isOrdinaryAgentRunningForSidebar(ordinaryPermission), false);
+  assert.equal(isOrdinaryAgentRunningForSidebar(ordinaryIdle), false);
+
+  assert.equal(isFactoryAgentRunningForSidebar(factoryRunningBg), true);
+  assert.equal(isOrdinaryAgentRunningForSidebar(factoryRunningBg), false);
+  assert.equal(isFactoryAgentRunningForSidebar(factoryLegacyRunning), true);
+  assert.equal(isFactoryAgentRunningForSidebar(factoryPermission), false);
+  assert.equal(isFactoryAgentRunningForSidebar(factoryIdle), false);
+
+  const agents = [
+    { workspaceKey: "ws:std-1", ...ordinaryRunning },
+    { workspaceKey: "ws:fac-1", ...factoryRunningBg },
+    { workspaceKey: "ws:mixed-std-active", ...ordinaryRunning },
+    { workspaceKey: "ws:mixed-std-active", ...factoryRunningBg },
+    { workspaceKey: "ws:mixed-fac-only", ...ordinaryIdle },
+    { workspaceKey: "ws:mixed-fac-only", ...factoryLegacyRunning },
+    { workspaceKey: "ws:bg-only", ...ordinaryBgHelper },
+  ];
+
+  const ordinaryKeys = new Set(
+    agents.filter(isOrdinaryAgentRunningForSidebar).map((a) => a.workspaceKey),
+  );
+  const factoryKeys = new Set(
+    agents.filter(isFactoryAgentRunningForSidebar).map((a) => a.workspaceKey),
+  );
+
+  assert.equal(isFactoryRunningWorkspace("ws:fac-1", factoryKeys, ordinaryKeys), true);
+  assert.equal(isFactoryRunningWorkspace("ws:mixed-fac-only", factoryKeys, ordinaryKeys), true);
+  assert.equal(isFactoryRunningWorkspace("ws:mixed-std-active", factoryKeys, ordinaryKeys), false);
+  assert.equal(isFactoryRunningWorkspace("ws:std-1", factoryKeys, ordinaryKeys), false);
+  assert.equal(isFactoryRunningWorkspace("ws:indicator-only", factoryKeys, ordinaryKeys), false);
+
+  const running = [
+    { key: "ws:fac-1" },
+    { key: "ws:std-1" },
+    { key: "ws:mixed-std-active" },
+    { key: "ws:mixed-fac-only" },
+    { key: "ws:indicator-only" },
+  ];
+  const partitioned = partitionRunningWorkspaces(running, factoryKeys, ordinaryKeys);
+  assert.deepEqual(
+    partitioned.standard.map((w) => w.key),
+    ["ws:std-1", "ws:mixed-std-active", "ws:indicator-only"],
+  );
+  assert.deepEqual(
+    partitioned.factory.map((w) => w.key),
+    ["ws:fac-1", "ws:mixed-fac-only"],
+  );
+  assert.equal(partitioned.standard.length + partitioned.factory.length, running.length);
+
+  // Transition: once the ordinary agent stops, mixed workspace moves to factory section
+  const nextOrdinaryKeys = new Set(ordinaryKeys);
+  nextOrdinaryKeys.delete("ws:mixed-std-active");
+  const afterOrdinaryStop = partitionRunningWorkspaces(running, factoryKeys, nextOrdinaryKeys);
+  assert.deepEqual(
+    afterOrdinaryStop.factory.map((w) => w.key),
+    ["ws:fac-1", "ws:mixed-std-active", "ws:mixed-fac-only"],
+  );
+  assert.deepEqual(
+    afterOrdinaryStop.standard.map((w) => w.key),
+    ["ws:std-1", "ws:indicator-only"],
+  );
+});
+
 test("resolveEffectiveWorkspaceIndicator elevates done workspaces with running agents without overriding higher severities", () => {
   assert.equal(resolveEffectiveWorkspaceIndicator("done", false), "done");
   assert.equal(resolveEffectiveWorkspaceIndicator("done", true), "running");
@@ -847,6 +964,14 @@ test("device settings schema defaults and collapse helpers work cleanly", () => 
   assert.equal(
     areSidebarSettingsEqual(DEFAULT_SIDEBAR_VIEW_SETTINGS, {
       ...DEFAULT_SIDEBAR_VIEW_SETTINGS,
+      factoryRunningSectionCollapsed: true,
+    }),
+    false,
+  );
+
+  assert.equal(
+    areSidebarSettingsEqual(DEFAULT_SIDEBAR_VIEW_SETTINGS, {
+      ...DEFAULT_SIDEBAR_VIEW_SETTINGS,
       recentSectionCollapsed: true,
     }),
     false,
@@ -865,6 +990,7 @@ test("device settings schema defaults and collapse helpers work cleanly", () => 
     hideEmptyProjects: false,
   });
   assert.equal(legacyParsed.showDiffStat, true);
+  assert.equal(legacyParsed.factoryRunningSectionCollapsed, false);
 });
 
 test("buildSidebarProjection builds recursive multi-level folder trees, bubbles status/counts, and classifies idle status per top-level category", () => {
