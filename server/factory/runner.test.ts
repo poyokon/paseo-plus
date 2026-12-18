@@ -10352,3 +10352,143 @@ async function checkCompletionRecovery(t: TestContext, mode: "group" | "single" 
     .map(({ key }) => key));
   assert.deepEqual(await store.load(), history.filter(({ id }) => mode !== "group" || id !== "deleted"));
 }
+
+for (const [operation, result] of [
+  ["refresh", "late success"], ["send", "late rejection"], ["send", "late success"],
+  ["refresh", "close"], ["send", "close"], ["refresh", "failure"], ["send", "failure"],
+] as const) {
+  test(`notification ${operation} releases its timer on ${result}`, { timeout: 2_000 }, async (t) => {
+    const dir = await makeTempDir(t);
+    const store = new FactoryStore(join(dir, "runs.json"));
+    const storage = createFileConversationNotificationStorage(join(dir, "notifications.json"));
+    const now = () => "2026-12-18T00:00:00.000Z";
+    const queue = new ConversationNotificationQueue({ storage, now, send: async () => "deferred" });
+    const runs = await Promise.all(["slow", "fast"].map(async (id) => {
+      await queue.enqueue({ originAgentId: id, runId: id, revision: 1, event: "completed" }, { deliverNow: false });
+      return FactoryRunSchema.parse({
+        id, revision: 1, projectId: "proj", projectName: "Project",
+        workspaceId: `run-${id}`, workspaceName: id, cwd: dir,
+        originAgentId: id, originWorkspaceId: `ws-${id}`,
+        title: id, requirement: "Offline notification timeout fixture",
+        phase: "done", status: "done", createdAt: now(), updatedAt: now(),
+      });
+    }));
+    await queue.close();
+    await store.save(runs);
+    const initial = (await storage.read()) as ConversationNotificationState;
+    const [slow, fast] = initial.pending;
+    const timesOut = result === "late success" || result === "late rejection";
+    const notificationTimeoutMs = timesOut ? 25 : 60_000;
+    const outstanding = new Set<NodeJS.Timeout>();
+    let timersStarted = 0;
+    const schedule = globalThis.setTimeout;
+    const cancel = globalThis.clearTimeout;
+    const scheduleProbe = t.mock.method(globalThis, "setTimeout", (...args: Parameters<typeof setTimeout>) => {
+      const timer = schedule(...args) as unknown as NodeJS.Timeout;
+      if (args[1] === notificationTimeoutMs) {
+        timersStarted += 1;
+        outstanding.add(timer);
+        if (!timesOut) timer.unref();
+      }
+      return timer;
+    });
+    const cancelProbe = t.mock.method(globalThis, "clearTimeout", (timer: Parameters<typeof clearTimeout>[0]) => {
+      if (typeof timer === "object") outstanding.delete(timer);
+      cancel(timer);
+    });
+    const runner = new FactoryRunner({
+      settings: async () => DEFAULT_FACTORY_SETTINGS,
+      store, conversationNotificationStorage: storage, now,
+      hostChecks: createFakeHostChecks().manager,
+      notificationTimeoutMs,
+    });
+    t.after(async () => {
+      try {
+        await runner.close();
+      } finally {
+        scheduleProbe.mock.restore();
+        cancelProbe.mock.restore();
+        for (const timer of outstanding) cancel(timer);
+      }
+    });
+
+    let enteredHost!: () => void;
+    const entered = new Promise<void>((resolve) => { enteredHost = resolve; });
+    let rejectLate!: (error: Error) => void;
+    let resolveLate!: () => void;
+    const stalled = new Promise<void>((resolve, reject) => {
+      resolveLate = resolve;
+      rejectLate = reject;
+    });
+    let shouldHang = true;
+    const stall = async () => {
+      enteredHost();
+      if (result === "failure") throw new Error("host failure");
+      await stalled;
+    };
+    let slowRefreshes = 0;
+    const sends: string[] = [];
+    const paseo = {
+      agents: {
+        ref: (id: string) => ({
+          refresh: async () => {
+            if (id === "slow") slowRefreshes += 1;
+            if (id === "slow" && shouldHang && operation === "refresh") await stall();
+            return { agent: { id, workspaceId: `ws-${id}`, status: "idle" } };
+          },
+          send: async (_message: string, { messageId }: { messageId: string }) => {
+            sends.push(messageId);
+            if (id === "slow" && shouldHang && operation === "send") await stall();
+          },
+        }),
+      },
+    } as unknown as PaseoApi;
+
+    const draining = runner.flushConversationNotifications(paseo);
+    if (result === "close") {
+      await entered;
+      assert.equal(outstanding.size, 1);
+      await runner.close();
+      await draining;
+      assert.equal(outstanding.size, 0);
+      assert.deepEqual(await storage.read(), initial);
+      const firstSends = operation === "refresh" ? [] : [slow.messageId];
+      assert.deepEqual(sends, firstSends);
+      rejectLate(new Error("host rejection after close"));
+      await setImmediate();
+      assert.deepEqual(await storage.read(), initial);
+      assert.deepEqual(sends, firstSends);
+      return;
+    }
+
+    await draining;
+    assert.equal(timersStarted, operation === "refresh" ? 3 : 4);
+    assert.equal(outstanding.size, 0);
+    const timedOut = (await storage.read()) as ConversationNotificationState;
+    assert.deepEqual(timedOut.delivered.map(({ key }) => key), [fast.key]);
+    assert.deepEqual(timedOut.pending.map(({ messageId, attempts }) => [messageId, attempts]), [[slow.messageId, 1]]);
+    if (result === "failure") {
+      assert.match(timedOut.pending[0].lastError ?? "", operation === "refresh" ? /无法送达/ : /host failure/);
+      return;
+    }
+    assert.match(timedOut.pending[0].lastError ?? "", /超时/);
+    const firstSends = operation === "refresh" ? [fast.messageId] : [slow.messageId, fast.messageId];
+    for (let i = 0; i < 3; i += 1) await runner.flushConversationNotifications();
+    assert.equal(slowRefreshes, 1);
+    assert.deepEqual(sends, firstSends);
+    assert.deepEqual(await storage.read(), timedOut);
+
+    shouldHang = false;
+    if (result === "late rejection") rejectLate(new Error("late host rejection"));
+    else resolveLate();
+    await setImmediate();
+    assert.deepEqual(sends, firstSends);
+    assert.deepEqual(await storage.read(), timedOut);
+    await runner.flushConversationNotifications();
+    assert.equal(outstanding.size, 0);
+    assert.deepEqual(sends, [...firstSends, slow.messageId]);
+    const recovered = (await storage.read()) as ConversationNotificationState;
+    assert.deepEqual(recovered.pending, []);
+    assert.deepEqual(recovered.delivered.map(({ key }) => key), [fast.key, slow.key]);
+  });
+}

@@ -202,6 +202,7 @@ export type FactoryRunnerOptions = {
   notifications?: PluginNotifications;
   store?: FactoryStore;
   conversationNotificationStorage?: ConversationNotificationStorage;
+  notificationTimeoutMs?: number;
   hostChecks?: HostChecksManager;
   verifyWorkspace?: typeof verifyFactoryWorkspace;
   prepareInvestigation?: typeof prepareInvestigationWorkspace;
@@ -227,6 +228,7 @@ const DEFAULT_CI_POLL_INTERVAL_MS = 15_000;
 const DEFAULT_CI_POLL_MAX_ATTEMPTS = 40;
 
 const DEFAULT_TURN_TIMEOUT_MS = 15 * 60_000;
+const DEFAULT_NOTIFICATION_TIMEOUT_MS = 5_000;
 
 function matchesSlot(agent: AgentSnapshot | null | undefined, id: string, run: FactoryRun, slot: FactorySlot): boolean {
   return Boolean(agent && agent.id === id && agent.workspaceId === run.workspaceId &&
@@ -535,6 +537,7 @@ export class FactoryRunner {
   private readonly now: () => string;
   private readonly exec?: DeliveryCommandRunner;
   private readonly turnTimeoutMs: number;
+  private readonly notificationTimeoutMs: number;
 
   private runs = new Map<string, FactoryRun>();
   private saveQueue: Promise<void> = Promise.resolve();
@@ -564,6 +567,7 @@ export class FactoryRunner {
   private closed = false;
   private closePromise: Promise<void> | null = null;
   private readonly notificationWaiters = new Map<string, () => void>();
+  private readonly notificationHostCalls = new Set<string>();
   private pendingRecoveryFlush = true;
   private activeNotificationFlush: Promise<void> | null = null;
 
@@ -590,6 +594,7 @@ export class FactoryRunner {
     this.now = options.now ?? (() => new Date().toISOString());
     this.exec = options.exec;
     this.turnTimeoutMs = options.turnTimeoutMs ?? DEFAULT_TURN_TIMEOUT_MS;
+    this.notificationTimeoutMs = options.notificationTimeoutMs ?? DEFAULT_NOTIFICATION_TIMEOUT_MS;
     const notificationStorage =
       options.conversationNotificationStorage ??
       (options.store
@@ -998,15 +1003,20 @@ export class FactoryRunner {
   private async raceWithAbort<T>(
     promise: Promise<T>,
     signal: AbortSignal,
+    timeout?: { ms: number; message: string },
   ): Promise<{ aborted: true } | { aborted: false; value: T }> {
     if (signal.aborted) {
       void promise.catch(() => {});
       return { aborted: true };
     }
     let onAbort: (() => void) | null = null;
-    const abortedPromise = new Promise<{ aborted: true }>((resolve) => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const abortedPromise = new Promise<{ aborted: true }>((resolve, reject) => {
       onAbort = () => resolve({ aborted: true });
       signal.addEventListener("abort", onAbort, { once: true });
+      if (timeout) {
+        timer = setTimeout(() => reject(new Error(timeout.message)), timeout.ms);
+      }
     });
     const valuePromise = promise.then((value): { aborted: false; value: T } => ({
       aborted: false,
@@ -1019,6 +1029,7 @@ export class FactoryRunner {
       }
       return result;
     } finally {
+      if (timer !== undefined) clearTimeout(timer);
       if (onAbort) {
         signal.removeEventListener("abort", onAbort);
       }
@@ -1160,6 +1171,13 @@ export class FactoryRunner {
     }).catch(() => {});
   }
 
+  private waitForNotificationHost<T>(originAgentId: string, promise: Promise<T>, message: string) {
+    this.notificationHostCalls.add(originAgentId);
+    const release = () => this.notificationHostCalls.delete(originAgentId);
+    void promise.then(release, release);
+    return this.raceWithAbort(promise, this.shutdownAbort.signal, { ms: this.notificationTimeoutMs, message });
+  }
+
   private async sendConversationNotifications(
     items: ConversationNotificationItem[],
   ): Promise<Map<string, ConversationNotificationOutcome>> {
@@ -1195,8 +1213,14 @@ export class FactoryRunner {
     if (candidates.length === 0) return outcomes;
 
     const originAgentId = candidates[0].item.originAgentId;
+    if (this.notificationHostCalls.has(originAgentId)) return outcomes;
     const handle = paseo.agents.ref(originAgentId);
-    const refresh = await this.raceWithAbort(handle.refresh().catch(() => null), this.shutdownAbort.signal);
+    const refresh = await this.waitForNotificationHost(
+      originAgentId, handle.refresh().catch(() => null), "刷新主管会话超时",
+    ).catch((error: unknown) => {
+      for (const { item } of candidates) outcomes.set(item.key, { error });
+      return { aborted: true } as const;
+    });
     if (refresh.aborted || this.closed || this.store.storageWarning) return outcomes;
 
     const agent = refresh.value?.agent as
@@ -1240,10 +1264,10 @@ export class FactoryRunner {
       ? buildConversationNotificationMessageId(`completed-group:${JSON.stringify(ready.map(({ key }) => key).sort())}`)
       : first.messageId;
     try {
-      const sent = await this.raceWithAbort(handle.send(message, {
+      const sent = await this.waitForNotificationHost(originAgentId, handle.send(message, {
         activeTurnBehavior: "queue",
         messageId,
-      }), this.shutdownAbort.signal);
+      }), "发送主管会话通知超时");
       if (!sent.aborted) {
         for (const { key } of ready) outcomes.set(key, undefined);
       }
@@ -3099,6 +3123,7 @@ export class FactoryRunner {
     this.subscribers.clear();
     for (const stop of this.notificationWaiters.values()) stop();
     this.notificationWaiters.clear();
+    this.notificationHostCalls.clear();
     await this.hostChecks.close();
   }
 
