@@ -9250,7 +9250,7 @@ test("acceptRun consumes revision before preview release/delivery, rejects concu
   assert.equal(deliverCalls, 2);
 });
 
-test("queued runChecks captures turnToken and requirementRevision before enqueueCheck, and multi-repo stopAt=merge halts before any merge/cleanup when Gitea PR is present without altering legacy null stopAt", { timeout: 10_000 }, async (t) => {
+test("queued runChecks captures turnToken and requirementRevision before enqueueCheck, and multi-repo stopAt=merge halts before any merge/cleanup when Gitea PR is present and denies legacy null stopAt", { timeout: 10_000 }, async (t) => {
   const dir = await makeTempDir(t);
   const store = new FactoryStore(join(dir, "runs.json"));
 
@@ -9378,7 +9378,7 @@ test("queued runChecks captures turnToken and requirementRevision before enqueue
     "old queued runChecks must NEVER execute after requirement changed while waiting in checkQueues",
   );
 
-  // --- Part B: Multi-repo stopAt=merge halts BEFORE any merge/cleanup when Gitea PR is present; legacy null stopAt still merges ---
+  // --- Part B: Multi-repo stopAt=merge halts BEFORE any merge/cleanup when Gitea PR is present; legacy null stopAt also stays unmerged ---
   const multiDir = await makeTempDir(t);
   const multiHostChecks = createFakeHostChecks();
   const multiSettings: FactorySettings = {
@@ -9584,7 +9584,7 @@ test("queued runChecks captures turnToken and requirementRevision before enqueue
     "must record autopilot_paused explaining Gitea SHA lock limitation for manual handling",
   );
 
-  // B.2: Legacy multi-repo autopilot with stopAt=null (no stopAt) -> preserves historical merge behavior
+  // B.2: Legacy multi-repo autopilot with stopAt=null opens PRs without merging
   const legacyRun = await runnerB.startRun(
     {
       projectGroupId: "grp-gh-gitea",
@@ -9606,13 +9606,12 @@ test("queued runChecks captures turnToken and requirementRevision before enqueue
     paseoB,
   );
   await runnerB.waitForIdle(legacyRun.id);
-  const legacyDone = (await runnerB.getRun(legacyRun.id))!;
-  assert.equal(legacyDone.stopAt, null);
-  assert.equal(legacyDone.phase, "done", "legacy null stopAt multi-repo run must preserve existing merge semantics");
-  assert.deepEqual(
-    mergeCalls.filter((c) => c.runId === legacyRun.id).map((c) => c.platform),
-    ["github", "gitea"],
-  );
+  const legacyReady = (await runnerB.getRun(legacyRun.id))!;
+  assert.equal(legacyReady.stopAt, null);
+  assert.equal(legacyReady.phase, "review");
+  assert.equal(legacyReady.status, "ready");
+  assert.ok(legacyReady.repos.every((repo) => repo.prUrl && !repo.merged));
+  assert.equal(mergeCalls.some((call) => call.runId === legacyRun.id), false);
 });
 
 test("buildSnapshot workspaceId filter matches run.originWorkspaceId for cross-repo runs while hiding unrelated workspaces", { timeout: 10_000 }, async (t) => {

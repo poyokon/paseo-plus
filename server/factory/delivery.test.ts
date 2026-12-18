@@ -876,100 +876,6 @@ test("checkPrCiStatus parses passed, pending, and failed CI checks for both GitH
   assert.equal(gtPassed.passedCount, 2);
 });
 
-test("mergePrAndCleanup merges worktree-safely on GitHub and Gitea and performs full 4-way cleanup", async (t) => {
-  const { mainDir, worktreeDir, baseSha, branch } = await createRepoWithWorktree(t, "factory/auto-merge-clean");
-  const calls: Array<{ command: string; args: readonly string[] }> = [];
-  const archived: string[] = [];
-  let previewReleasedCalls = 0;
-  let receiptConfirmed = false;
-  const token = "own-merge-token";
-
-  const fakePaseo = {
-    projects: { list: async () => [] },
-    workspaces: {
-      create: async () => {
-        throw new Error("not used");
-      },
-      ref: (id: string) => ({
-        id,
-        refresh: async () => ({
-          id,
-          workspaceDirectory: worktreeDir,
-          projectRootPath: mainDir,
-          workspaceKind: "worktree",
-          metadata: { [FACTORY_WORKSPACE_OWNER_KEY]: token },
-        }),
-      }),
-      archive: async (id: string) => {
-        archived.push(id);
-        return { archived: true };
-      },
-    },
-  } as unknown as WorkspacePrepPaseoApi;
-
-  const mockExec: DeliveryCommandRunner = async (command, args, cwd) => {
-    calls.push({ command, args });
-    if (command === "gh") {
-      assert.equal(args.includes("--delete-branch"), false, "gh pr merge must omit --delete-branch to avoid linked-worktree checkout failure");
-      assert.deepEqual(args, ["pr", "merge", "88", "--squash"]);
-      return { stdout: "Merged\n", stderr: "" };
-    }
-    if (command === "git" && args.includes("push") && args.includes("--delete")) {
-      assert.equal(receiptConfirmed, true);
-      return { stdout: "deleted\n", stderr: "" };
-    }
-    return {
-      stdout: `${await runGit(cwd, args)}\n`,
-      stderr: "",
-    };
-  };
-
-  const delivery = await mergePrAndCleanup({
-    run: {
-      ...makeDeliverableRun(worktreeDir, branch, baseSha),
-      worktreeIsolated: true,
-    },
-    platform: "github",
-    prUrl: "https://github.com/org/repo/pull/88",
-    prNumber: 88,
-    targetBranch: "main",
-    mergeMethod: "squash",
-    deleteRemoteBranch: true,
-    cleanupWorktree: true,
-    releasePreview: true,
-    projectCwd: mainDir,
-    ownershipToken: token,
-    paseo: fakePaseo,
-    onConfirmed: async (receipt) => {
-      assert.equal(receipt.merged, true);
-      assert.equal(receipt.prNumber, 88);
-      assert.equal(receipt.worktreeCleaned, false);
-      assert.equal(receipt.previewReleased, false);
-      assert.deepEqual(archived, []);
-      receiptConfirmed = true;
-    },
-    onReleasePreview: async () => {
-      assert.equal(receiptConfirmed, true);
-      previewReleasedCalls += 1;
-    },
-    exec: mockExec,
-    now: () => NOW,
-  });
-
-  assert.equal(delivery.merged, true);
-  assert.equal(delivery.prPlatform, "github");
-  assert.equal(delivery.prNumber, 88);
-  assert.equal(delivery.remoteBranchDeleted, true);
-  assert.equal(delivery.worktreeCleaned, true);
-  assert.equal(delivery.workspaceArchived, true);
-  assert.equal(delivery.previewReleased, true);
-  assert.equal(previewReleasedCalls, 1);
-  assert.deepEqual(archived, ["ws-wt-1"]);
-  assert.equal(calls.some((c) => c.command === "git" && c.args.join(" ").includes(`push origin --delete ${branch}`)), true);
-  assert.equal(calls.some((c) => c.command === "git" && c.args.join(" ").includes(`branch -D ${branch}`)), true);
-  assert.match(delivery.summary, /已自动合并 PR #88/);
-});
-
 test("checkPrCiStatus fails closed for empty, unknown, malformed, and failed GitHub CI responses", async () => {
   const emptyRollup = await checkPrCiStatus({
     platform: "github",
@@ -1451,7 +1357,8 @@ test("mergePrAndCleanup refuses protected branches, target-branch collisions, an
     await assert.rejects(
       () =>
         mergePrAndCleanup({
-          run: makeDeliverableRun(worktreeDir, badBranch, baseSha),
+        expectedHeadSha: baseSha, autoMergeEnabled: true,
+          run: { ...makeDeliverableRun(worktreeDir, badBranch, baseSha), stopAt: "merge" },
           platform: "github",
           prNumber: 99,
           prUrl: "https://github.com/org/repo/pull/99",
@@ -1467,10 +1374,11 @@ test("mergePrAndCleanup refuses protected branches, target-branch collisions, an
   await assert.rejects(
     () =>
       mergePrAndCleanup({
-        run: makeDeliverableRun(worktreeDir, branch, baseSha),
-        platform: "gitea",
+        expectedHeadSha: baseSha, autoMergeEnabled: true,
+        run: { ...makeDeliverableRun(worktreeDir, branch, baseSha), stopAt: "merge" },
+        platform: "github",
         prNumber: 99,
-        prUrl: "https://git.example.com/org/repo/pulls/99",
+        prUrl: "https://github.com/org/repo/pull/99",
         projectCwd: mainDir,
         targetBranch: branch,
         exec: failIfExecCalled,
@@ -1482,6 +1390,7 @@ test("mergePrAndCleanup refuses protected branches, target-branch collisions, an
   await assert.rejects(
     () =>
       mergePrAndCleanup({
+        expectedHeadSha: baseSha, autoMergeEnabled: true,
         run: { ...makeDeliverableRun(worktreeDir, branch, baseSha), executionKind: "ops-local" },
         platform: "github",
         prNumber: 99,
@@ -1497,7 +1406,7 @@ test("mergePrAndCleanup refuses protected branches, target-branch collisions, an
   assert.equal(execCalls, 0, "refused mergePrAndCleanup must never invoke gh, gt, or git delete");
 });
 
-test("mergePrAndCleanup enforces strict pre-merge SHA/branch/target/CI gate and --match-head-commit for stopAt=merge on GitHub", async (t) => {
+test("mergePrAndCleanup enforces strict pre-merge SHA/branch/target/CI gate and binds the merge request to the reviewed SHA on GitHub", async (t) => {
   const { mainDir, worktreeDir, baseSha, branch } = await createRepoWithWorktree(t, "factory/stop-at-merge-gh");
   await writeFile(join(worktreeDir, "feat.ts"), "export const ok = true;\n", "utf8");
   await runGit(worktreeDir, ["add", "feat.ts"]);
@@ -1541,6 +1450,7 @@ test("mergePrAndCleanup enforces strict pre-merge SHA/branch/target/CI gate and 
     mergeError?: Error,
     evidence?: Record<string, unknown> | Error,
     trustedVariable?: unknown,
+    autoDelete = false,
   ): { calls: Array<{ command: string; args: readonly string[] }>; exec: DeliveryCommandRunner } => {
     const calls: Array<{ command: string; args: readonly string[] }> = [];
     const exec: DeliveryCommandRunner = async (command, args, cwd) => {
@@ -1571,6 +1481,7 @@ test("mergePrAndCleanup enforces strict pre-merge SHA/branch/target/CI gate and 
         if (evidence instanceof Error) throw evidence;
         return { stdout: JSON.stringify({ data: { repository: {
           nameWithOwner: "org/repo",
+          deleteBranchOnMerge: autoDelete,
           pullRequest: {
             ...validSnapshot,
             isDraft: false,
@@ -1584,12 +1495,12 @@ test("mergePrAndCleanup enforces strict pre-merge SHA/branch/target/CI gate and 
           },
         } } }), stderr: "" };
       }
-      if (command === "gh" && args[0] === "pr" && args[1] === "merge") {
+      if (command === "gh" && args.includes("PUT")) {
         if (mergeError) throw mergeError;
-        return { stdout: "Merged\n", stderr: "" };
+        return { stdout: JSON.stringify({ merged: true, sha: headSha }), stderr: "" };
       }
-      if (command === "git" && args.includes("push") && args.includes("--delete")) {
-        return { stdout: "deleted\n", stderr: "" };
+      if (command === "git" && args.includes("ls-remote")) {
+        return { stdout: `${headSha}\trefs/heads/${branch}\n`, stderr: "" };
       }
       return { stdout: `${await runGit(cwd, args)}\n`, stderr: "" };
     };
@@ -1616,6 +1527,7 @@ test("mergePrAndCleanup enforces strict pre-merge SHA/branch/target/CI gate and 
           reviewThreads: connection([{ id: "thread", isResolved }]),
         });
         await assert.rejects(() => mergePrAndCleanup({
+          expectedHeadSha: headSha, autoMergeEnabled: true,
           run: { ...makeDeliverableRun(worktreeDir, branch, baseSha), stopAt: "merge", worktreeIsolated: true },
           platform: "github",
           prNumber: 101,
@@ -1625,7 +1537,7 @@ test("mergePrAndCleanup enforces strict pre-merge SHA/branch/target/CI gate and 
           cleanupWorktree: false,
           exec,
         }), /评审|讨论/);
-        assert.equal(calls.some((c) => c.args[1] === "merge" || c.args.includes("--delete")), false);
+        assert.equal(calls.some((c) => c.args.includes("PUT") || c.args.some((arg) => arg.startsWith("--force-with-lease="))), false);
         assert.equal(await pathExists(worktreeDir), true);
       });
     }
@@ -1672,6 +1584,7 @@ test("mergePrAndCleanup enforces strict pre-merge SHA/branch/target/CI gate and 
         author: item.prAuthor ?? author,
       }, item.variable);
       const result = mergePrAndCleanup({
+        expectedHeadSha: headSha, autoMergeEnabled: true,
         run: { ...makeDeliverableRun(worktreeDir, branch, baseSha), stopAt: "merge", worktreeIsolated: true },
         platform: "github",
         prNumber: 101,
@@ -1692,7 +1605,7 @@ test("mergePrAndCleanup enforces strict pre-merge SHA/branch/target/CI gate and 
       }
       assert.equal(calls.filter(({ command, args }) => command === "gh" && args[1]?.includes("/actions/variables/")).length,
         item.skipLookup ? 0 : 1);
-      assert.equal(calls.some(({ command, args }) => command === "gh" && args[1] === "merge"), !!item.approved);
+      assert.equal(calls.some(({ command, args }) => command === "gh" && args.includes("PUT")), !!item.approved);
       assert.equal(await pathExists(worktreeDir), true);
     });
   }
@@ -1737,6 +1650,7 @@ test("mergePrAndCleanup enforces strict pre-merge SHA/branch/target/CI gate and 
     await t.test(label, async () => {
       const { calls, exec } = makeGateExec(validSnapshot, new Error("unexpected simulated merge"), evidence);
       await assert.rejects(() => mergePrAndCleanup({
+        expectedHeadSha: headSha, autoMergeEnabled: true,
         run: { ...makeDeliverableRun(worktreeDir, branch, baseSha), stopAt: "merge", worktreeIsolated: true },
         platform: "github",
         prNumber: 101,
@@ -1746,7 +1660,7 @@ test("mergePrAndCleanup enforces strict pre-merge SHA/branch/target/CI gate and 
         onReleasePreview: async () => assert.fail("must keep preview"),
         exec,
       }), pattern);
-      assert.equal(calls.some((c) => c.args[1] === "merge" || c.args.includes("--delete")), false);
+      assert.equal(calls.some((c) => c.args.includes("PUT") || c.args.some((arg) => arg.startsWith("--force-with-lease="))), false);
       assert.equal(await pathExists(worktreeDir), true);
     });
   }
@@ -1757,6 +1671,7 @@ test("mergePrAndCleanup enforces strict pre-merge SHA/branch/target/CI gate and 
       reviewThreads: connection([{ id: "new-thread", isResolved: false }]),
     });
     const input = {
+      expectedHeadSha: headSha, autoMergeEnabled: true,
       run: { ...makeDeliverableRun(worktreeDir, branch, baseSha), stopAt: "merge" as const, worktreeIsolated: true },
       platform: "github" as const,
       prNumber: 101,
@@ -1768,12 +1683,12 @@ test("mergePrAndCleanup enforces strict pre-merge SHA/branch/target/CI gate and 
     await preflightPrMerge({ ...input, exec: before.exec });
     await assert.rejects(mergePrAndCleanup({ ...input, exec: after.exec }), /未解决.*重试/);
     for (const { calls } of [before, after]) {
-      assert.equal(calls.some(({ args }) => args[1] === "merge" || args.includes("--delete")), false);
+      assert.equal(calls.some(({ args }) => args.includes("PUT") || args.some((arg) => arg.startsWith("--force-with-lease="))), false);
     }
     assert.equal(await pathExists(worktreeDir), true);
   });
 
-  // Mismatches & unverified CI must block BEFORE gh pr merge and keep worktree intact
+  // Mismatches & unverified CI must block BEFORE merge request and keep worktree intact
   const blockedCases: Array<{ label: string; payload: unknown | Error; pattern: RegExp }> = [
     {
       label: "missing PR state",
@@ -1864,6 +1779,7 @@ test("mergePrAndCleanup enforces strict pre-merge SHA/branch/target/CI gate and 
     await assert.rejects(
       () =>
         mergePrAndCleanup({
+          expectedHeadSha: headSha, autoMergeEnabled: true,
           run: { ...makeDeliverableRun(worktreeDir, branch, baseSha), stopAt: "merge", worktreeIsolated: true },
           platform: "github",
           prNumber: 101,
@@ -1877,9 +1793,9 @@ test("mergePrAndCleanup enforces strict pre-merge SHA/branch/target/CI gate and 
       `stopAt=merge must block on ${item.label}`,
     );
     assert.equal(
-      calls.some((c) => c.command === "gh" && c.args[1] === "merge"),
+      calls.some((c) => c.command === "gh" && c.args.includes("PUT")),
       false,
-      `gh pr merge must not run on ${item.label}`,
+      `merge request must not run on ${item.label}`,
     );
     assert.equal(await pathExists(worktreeDir), true, `worktree must survive blocked merge (${item.label})`);
   }
@@ -1890,6 +1806,7 @@ test("mergePrAndCleanup enforces strict pre-merge SHA/branch/target/CI gate and 
     await assert.rejects(
       () =>
         mergePrAndCleanup({
+          expectedHeadSha: headSha, autoMergeEnabled: true,
           run: { ...makeDeliverableRun(worktreeDir, branch, baseSha), stopAt: "merge", worktreeIsolated: false },
           platform: "github",
           prNumber: 101,
@@ -1904,12 +1821,13 @@ test("mergePrAndCleanup enforces strict pre-merge SHA/branch/target/CI gate and 
     assert.equal(calls.length, 0);
   }
 
-  // Concurrent head push failure from gh pr merge --match-head-commit aborts before cleanup
+  // Concurrent head push rejection from GitHub aborts before cleanup
   {
     const { calls, exec } = makeGateExec(validSnapshot, new Error("Head branch was modified"));
     await assert.rejects(
       () =>
         mergePrAndCleanup({
+          expectedHeadSha: headSha, autoMergeEnabled: true,
           run: { ...makeDeliverableRun(worktreeDir, branch, baseSha), stopAt: "merge", worktreeIsolated: true },
           platform: "github",
           prNumber: 101,
@@ -1921,17 +1839,18 @@ test("mergePrAndCleanup enforces strict pre-merge SHA/branch/target/CI gate and 
         }),
       /Head branch was modified/,
     );
-    assert.equal(calls.some((c) => c.command === "git" && c.args.includes("--delete")), false);
+    assert.equal(calls.some((c) => c.command === "git" && c.args.some((arg) => arg.startsWith("--force-with-lease="))), false);
     assert.equal(await pathExists(worktreeDir), true);
   }
 
-  // Verified stopAt=merge locks exact commit via --match-head-commit
+  // Authorized merge binds the exact commit
   {
     const { calls, exec } = makeGateExec(validSnapshot, undefined, {
       reviews: connection([comment, approval, objection]),
       reviewThreads: connection([{ id: "thread", isResolved: true }]),
     });
     const delivery = await mergePrAndCleanup({
+      expectedHeadSha: headSha, autoMergeEnabled: true,
       run: { ...makeDeliverableRun(worktreeDir, branch, baseSha), stopAt: "merge", worktreeIsolated: true },
       platform: "github",
       prNumber: 101,
@@ -1939,78 +1858,135 @@ test("mergePrAndCleanup enforces strict pre-merge SHA/branch/target/CI gate and 
       projectCwd: mainDir,
       targetBranch: "main",
       mergeMethod: "squash",
-      deleteRemoteBranch: true,
-      cleanupWorktree: true,
+      deleteRemoteBranch: false,
+      cleanupWorktree: false,
       exec,
       now: () => NOW,
     });
     assert.equal(delivery.merged, true);
     assert.equal(delivery.commitSha, headSha);
     const viewIndex = calls.findIndex((c) => c.command === "gh" && c.args[1] === "view");
-    const mergeIndex = calls.findIndex((c) => c.command === "gh" && c.args[1] === "merge");
-    assert.ok(viewIndex >= 0 && mergeIndex > viewIndex, "gh pr view must execute before gh pr merge");
-    assert.deepEqual(calls[mergeIndex]?.args, ["pr", "merge", "101", "--repo", "github.com/org/repo", "--squash", "--match-head-commit", headSha]);
+    const mergeIndex = calls.findIndex((c) => c.command === "gh" && c.args.includes("PUT"));
+    assert.ok(viewIndex >= 0 && mergeIndex > viewIndex, "gh pr view must execute before merge request");
+    assert.deepEqual(calls[mergeIndex]?.args, ["api", "--hostname", "github.com", "--method", "PUT", "repos/org/repo/pulls/101/merge", "-f", `sha=${headSha}`, "-f", "merge_method=squash"]);
+  }
+
+  const mergeInput = {
+    run: { ...makeDeliverableRun(worktreeDir, branch, baseSha), stopAt: "merge" as const, worktreeIsolated: true },
+    platform: "github" as const,
+    expectedHeadSha: headSha,
+    autoMergeEnabled: true,
+    prNumber: 101,
+    prUrl: "https://github.com/org/repo/pull/101",
+    projectCwd: mainDir,
+    targetBranch: "main",
+  };
+  for (const stopAt of [null, undefined, "preview", "pr"] as const) {
+    const { calls, exec } = makeGateExec(validSnapshot);
+    await assert.rejects(mergePrAndCleanup({
+      ...mergeInput, run: { ...mergeInput.run, stopAt, autoMergePr: true }, exec,
+    }), /缺少明确自动合并授权/);
+    assert.deepEqual(calls, []);
+  }
+  for (const override of [{ autoMergeEnabled: false }, { run: { ...mergeInput.run, autoMergePr: false } }]) {
+    const { calls, exec } = makeGateExec(validSnapshot);
+    await assert.rejects(mergePrAndCleanup({ ...mergeInput, ...override, exec }), /缺少明确自动合并授权/);
+    assert.deepEqual(calls, []);
+  }
+  await assert.rejects(mergePrAndCleanup({
+    ...mergeInput, expectedHeadSha: baseSha, exec: makeGateExec(validSnapshot).exec,
+  }), /与已推送的提交不一致/);
+  await assert.rejects(mergePrAndCleanup({
+    ...mergeInput, exec: makeGateExec(validSnapshot, undefined, undefined, undefined, true).exec,
+  }), /合并后自动删分支/);
+
+  await t.test("uses the verified remote default when no target was configured", async () => {
+    const { exec } = makeGateExec(validSnapshot);
+    const result = await mergePrAndCleanup({
+      ...mergeInput, targetBranch: null, deleteRemoteBranch: false, cleanupWorktree: false,
+      exec: (command, args, cwd) => args.includes("--symref")
+        ? Promise.resolve({ stdout: `ref: refs/heads/main\tHEAD\n${baseSha}\tHEAD`, stderr: "" })
+        : exec(command, args, cwd),
+    });
+    assert.equal(result.targetBranch, "main");
+    assert.equal(result.merged, true);
+  });
+
+  await t.test("unconfirmed merge leaves cleanup untouched", async () => {
+    const { exec } = makeGateExec(validSnapshot);
+    await assert.rejects(mergePrAndCleanup({
+      ...mergeInput,
+      onConfirmed: async () => assert.fail("must not confirm"),
+      onReleasePreview: async () => assert.fail("must keep preview"),
+      exec: (command, args, cwd) => args.includes("PUT")
+        ? Promise.resolve({ stdout: '{"merged":false}', stderr: "" })
+        : exec(command, args, cwd),
+    }), /未确认 PR 已合并/);
+    assert.equal(await pathExists(worktreeDir), true);
+  });
+
+  for (const drift of ["remote", "local", "none"] as const) {
+    await t.test(`lease-protected cleanup with ${drift} drift`, async () => {
+      const remoteDir = join(mainDir, `../remote-${drift}.git`);
+      await runGit(mainDir, ["init", "--bare", remoteDir]);
+      const ref = `refs/heads/${branch}`;
+      await runGit(worktreeDir, ["push", remoteDir, `HEAD:${ref}`]);
+      const next = await runGit(worktreeDir, ["commit-tree", "HEAD^{tree}", "-p", headSha, "-m", "concurrent commit"]);
+      let confirmed = false;
+      const { exec } = makeGateExec(validSnapshot);
+      const delivery = await mergePrAndCleanup({
+        ...mergeInput,
+        onConfirmed: async (receipt) => {
+          assert.equal(receipt.merged, true);
+          assert.equal(receipt.remoteBranchDeleted, false);
+          confirmed = true;
+          if (drift === "local") await runGit(worktreeDir, ["update-ref", ref, next, headSha]);
+        },
+        onReleasePreview: async () => assert.equal(confirmed, true),
+        exec: async (command, args, cwd) => {
+          if (command === "git" && args.includes("ls-remote")) {
+            return { stdout: await runGit(cwd, ["ls-remote", "--refs", remoteDir, ref]), stderr: "" };
+          }
+          if (command === "git" && args.includes("push")) {
+            assert.equal(confirmed, true);
+            assert.ok(args.includes(`--force-with-lease=${ref}:${headSha}`));
+            if (drift === "remote") await runGit(cwd, ["push", remoteDir, `${next}:${ref}`]);
+            return { stdout: await runGit(cwd, args.map((arg) => arg === "https://github.com/org/repo.git" ? remoteDir : arg)), stderr: "" };
+          }
+          return exec(command, args, cwd);
+        },
+      });
+      assert.equal(delivery.remoteBranchDeleted, drift !== "remote");
+      assert.equal(delivery.worktreeCleaned, drift !== "local");
+      assert.equal(delivery.previewReleased, true);
+      assert.equal(await runGit(mainDir, ["rev-parse", ref]), drift === "local" ? next : headSha);
+      assert.match(delivery.summary, /已保留本地分支/);
+      if (drift === "local") {
+        assert.match(delivery.summary, /Worktree 未清理.*已变化/);
+        await runGit(worktreeDir, ["update-ref", ref, headSha, next]);
+      } else {
+        await runGit(mainDir, ["worktree", "add", worktreeDir, branch]);
+      }
+      if (drift === "remote") {
+        assert.match(delivery.summary, /远程分支删除未完成/);
+        assert.equal(await runGit(mainDir, ["--git-dir", remoteDir, "rev-parse", ref]), next);
+      } else {
+        await assert.rejects(runGit(mainDir, ["--git-dir", remoteDir, "show-ref", "--verify", ref]));
+      }
+    });
   }
 });
-
-test("mergePrAndCleanup halts Gitea auto-merge for stopAt=merge while preserving legacy Gitea merge flow", async (t) => {
-  const { mainDir, worktreeDir, baseSha, branch } = await createRepoWithWorktree(t, "factory/stop-at-merge-gt");
-  let previewReleased = 0;
-  const blockedCalls: Array<{ command: string; args: readonly string[] }> = [];
-
-  await assert.rejects(
-    () =>
-      mergePrAndCleanup({
-        run: { ...makeDeliverableRun(worktreeDir, branch, baseSha), stopAt: "merge", worktreeIsolated: true },
-        platform: "gitea",
-        prNumber: 19,
-        prUrl: "https://git.example.com/org/repo/pulls/19",
-        projectCwd: mainDir,
-        targetBranch: "main",
-        onReleasePreview: async () => {
-          previewReleased += 1;
-        },
-        exec: async (command, args) => {
-          blockedCalls.push({ command, args });
-          throw new Error(`Should not execute ${command} ${args.join(" ")}`);
-        },
-        now: () => NOW,
-      }),
-    /Gitea.*SHA.*人工/,
-  );
-  assert.equal(blockedCalls.length, 0, "Gitea stopAt=merge must halt before running gt or git cleanup");
-  assert.equal(previewReleased, 0);
-  assert.equal(await pathExists(worktreeDir), true);
-
-  // Legacy run (stopAt: null) continues using existing gt pr merge flow untouched
-  const legacyCalls: Array<{ command: string; args: readonly string[] }> = [];
-  const legacyDelivery = await mergePrAndCleanup({
-    run: { ...makeDeliverableRun(worktreeDir, branch, baseSha), stopAt: null, worktreeIsolated: true },
+test("mergePrAndCleanup rejects Gitea before invoking any command", async () => {
+  await assert.rejects(mergePrAndCleanup({
+    run: { ...makeDeliverableRun("/unused", "factory/topic", "f".repeat(40)), stopAt: "merge" },
+    autoMergeEnabled: true,
+    expectedHeadSha: "f".repeat(40),
     platform: "gitea",
     prNumber: 19,
     prUrl: "https://git.example.com/org/repo/pulls/19",
-    projectCwd: mainDir,
-    targetBranch: "main",
-    mergeMethod: "squash",
-    deleteRemoteBranch: true,
-    cleanupWorktree: true,
-    exec: async (command, args, cwd) => {
-      legacyCalls.push({ command, args });
-      if (command === "gt") {
-        assert.deepEqual(args, ["pr", "merge", "19", "--style", "squash", "--delete-branch"]);
-        return { stdout: "Merged\n", stderr: "" };
-      }
-      if (command === "git" && args.includes("push") && args.includes("--delete")) {
-        return { stdout: "deleted\n", stderr: "" };
-      }
-      return { stdout: `${await runGit(cwd, args)}\n`, stderr: "" };
-    },
-    now: () => NOW,
-  });
-  assert.equal(legacyDelivery.merged, true);
-  assert.equal(legacyDelivery.prPlatform, "gitea");
-  assert.equal(legacyDelivery.worktreeCleaned, true);
-  assert.equal(legacyCalls.some((c) => c.command === "gt" && c.args[1] === "merge"), true);
+    exec: async () => assert.fail("must not invoke platform or Git commands"),
+    onReleasePreview: async () => assert.fail("must keep preview"),
+  }), /Gitea.*SHA.*人工/);
 });
 
 test("keep-branch enforces isolated worktree, branch ownership, protected branch, and drift guards for conversation runs without touching legacy runs", async (t) => {
