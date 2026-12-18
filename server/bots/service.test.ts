@@ -31,6 +31,7 @@ function mockHost() {
     metadata: Record<string, unknown>; labels?: Record<string, string>; timeline: string[];
   }>();
   const calls = { metadata: 0, reload: 0, create: 0, workspaces: 0, config: "" };
+  const idempotencyKeys = new Map<string, string>();
   let afterCreate: (() => Promise<void>) | undefined;
   let metadataError: Error | undefined;
   const api = {
@@ -65,7 +66,13 @@ function mockHost() {
           },
         },
       }),
-      create: async (input: { workspaceId: string; metadata: Record<string, unknown>; source: { path: string; projectId?: string } }) => {
+      create: async (input: { workspaceId: string; idempotencyKey?: string; title?: string; metadata: Record<string, unknown>; source: { path: string; projectId?: string } }) => {
+        if (input.idempotencyKey) {
+          const fingerprint = JSON.stringify({ title: input.title, source: input.source });
+          const previous = idempotencyKeys.get(input.idempotencyKey);
+          if (previous && previous !== fingerprint) throw new Error("Request failed: workspace_request_key_conflict");
+          idempotencyKeys.set(input.idempotencyKey, fingerprint);
+        }
         calls.workspaces++;
         let projectId = input.source.projectId;
         if (!projectId) {
@@ -79,7 +86,7 @@ function mockHost() {
     },
   };
   return {
-    paseo: api as unknown as Paseo, agents, workspaces, projects, calls,
+    paseo: api as unknown as Paseo, agents, workspaces, projects, calls, idempotencyKeys,
     failMetadata: (error: Error) => { metadataError = error; },
     onAgentCreate: (callback?: () => Promise<void>) => { afterCreate = callback; },
   };
@@ -181,6 +188,43 @@ test("a legacy home workspace is reused before reading new placement settings", 
   });
   assert.equal((await service.ensure(bot.id, paseo)).workspaceId, workspaceId);
   assert.equal(calls.workspaces, 0);
+});
+
+test("reopening after archiving a legacy or conflicting workspace avoids key conflicts and reuses the replacement", async (t) => {
+  const { service, store, paseo, workspaces, agents, calls, idempotencyKeys, root } = await fixture(t);
+  const bot = await service.create(botDraftSchema.parse(homeDraft));
+  idempotencyKeys.set(`bot-home:${bot.id}`, JSON.stringify({ title: bot.name, source: { kind: "directory", path: join(root, "bots", bot.id, "home") } }));
+  const first = await service.ensure(bot.id, paseo);
+  const legacyHash = createHash("sha256").update(JSON.stringify(["bot-home", bot.id])).digest("hex");
+  assert.notEqual(first.workspaceId, `wks_${legacyHash.slice(0, 16)}`);
+  assert.equal(calls.workspaces, 1);
+
+  workspaces.delete(first.workspaceId);
+  agents.delete(first.agentId);
+  await service.update({ id: bot.id, patch: { ...botDraftSchema.parse(homeDraft), name: "Renamed" } });
+  await store.transaction((bots) => {
+    bots[0].activeAgentId = null;
+    bots[0].activeWorkspaceId = null;
+  });
+  const second = await service.ensure(bot.id, paseo);
+  assert.notEqual(second.workspaceId, first.workspaceId);
+  assert.equal(calls.workspaces, 2);
+
+  agents.delete(second.agentId);
+  const reused = await service.ensure(bot.id, paseo);
+  assert.equal(reused.workspaceId, second.workspaceId);
+  assert.equal(calls.workspaces, 2);
+
+  workspaces.delete(second.workspaceId);
+  agents.delete(reused.agentId);
+  await service.update({ id: bot.id, patch: { ...botDraftSchema.parse(homeDraft), name: "Renamed Again" } });
+  await store.transaction((bots) => {
+    bots[0].activeAgentId = null;
+    bots[0].activeWorkspaceId = null;
+  });
+  const third = await service.ensure(bot.id, paseo);
+  assert.notEqual(third.workspaceId, second.workspaceId);
+  assert.equal(calls.workspaces, 3);
 });
 
 test("home-only ignores a project default and all-projects accepts one", async (t) => {
