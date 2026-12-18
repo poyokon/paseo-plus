@@ -47,6 +47,28 @@ const GIT_DELIVERY_MODES: readonly FactoryDeliveryMode[] = ["merge-local", "push
 const PREVIEW_DELIVERY_MODES: readonly FactoryDeliveryMode[] = ["keep-branch"];
 const PR_DELIVERY_MODES: readonly FactoryDeliveryMode[] = ["push-pr", "keep-branch"];
 const NON_GIT_DELIVERY_MODES: readonly FactoryDeliveryMode[] = ["complete-report"];
+const REMOTE_DRIFT_RESET_KINDS: ReadonlySet<string> = new Set([
+  "review_ready",
+  "pr_ready",
+  "remote_delivery_reconciled",
+  "remote_head_synced",
+  "run_resumed",
+  "run_retried",
+]);
+
+function isCurrentRemoteDrift(run: FactoryRun): boolean {
+  const events = run.events ?? [];
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index]!;
+    if (event.phase !== "review" || REMOTE_DRIFT_RESET_KINDS.has(event.kind)) {
+      return false;
+    }
+    if (event.kind === "remote_head_drifted") {
+      return true;
+    }
+  }
+  return false;
+}
 
 export type ArtifactDeliveryPolicy = {
   isNonGit: boolean;
@@ -950,6 +972,19 @@ export function FactoryArtifactBench({
   const isWaitingReply = run.phase === "prepare" && run.status === "needs_input";
   const isReadyAccept = run.phase === "review" && run.status === "ready";
   const isTerminal = isTerminalRun(run);
+  const showTopDiscard =
+    !isTerminal &&
+    (run.status === "interrupted" || run.status === "failed") &&
+    !isWaitingReply &&
+    !isReadyAccept;
+  const hasRemoteIntents = Boolean(run.remoteDelivery?.length);
+  const allIntentsHavePr =
+    hasRemoteIntents && (run.remoteDelivery ?? []).every((intent) => typeof intent.prNumber === "number");
+  const showRemoteRecoveryBanner =
+    !isTerminal &&
+    !run.remoteActivity &&
+    hasRemoteIntents &&
+    (Boolean(run.lastError?.startsWith("远端对账暂停：")) || isCurrentRemoteDrift(run));
   const rawDeliveryMode = runChanged ? deliveryPolicy.defaultMode : deliveryMode;
   const effectiveDeliveryMode: FactoryDeliveryMode = deliveryPolicy.allowedModes.includes(rawDeliveryMode)
     ? rawDeliveryMode
@@ -1167,9 +1202,9 @@ export function FactoryArtifactBench({
     }
   }
 
-  function armDiscard() {
+  function armDiscard(options?: { cleanupWorktree?: boolean }) {
     if (!isCurrentRunSession() || disabled || isTerminal) return;
-    const willDiscardCleanup = !isOpsLocal && hasIsolatedWorktree;
+    const willDiscardCleanup = options?.cleanupWorktree ?? (!isOpsLocal && hasIsolatedWorktree);
     undo.arm({
       id: `discard:${run.id}:${run.revision}`,
       runId: run.id,
@@ -1184,6 +1219,34 @@ export function FactoryArtifactBench({
         });
       },
     });
+  }
+
+  async function handleSyncRemoteHead() {
+    if (!isCurrentRunSession() || disabled) return;
+    try {
+      await feed.syncRemoteHead({ runId: run.id, expectedRevision: run.revision });
+      if (isCurrentRunSession()) {
+        undo.flash("✓ 已同步远端 HEAD", run.id);
+      }
+    } catch (error) {
+      if (isCurrentRunSession()) {
+        toast.error(error instanceof Error ? error.message : "同步远端 HEAD 失败");
+      }
+    }
+  }
+
+  async function handleCloseExternalPr(outcome: "merged" | "closed") {
+    if (!isCurrentRunSession() || disabled) return;
+    try {
+      await feed.closeExternalPr({ runId: run.id, expectedRevision: run.revision, outcome });
+      if (isCurrentRunSession()) {
+        undo.flash(outcome === "merged" ? "✓ 已确认外部合并" : "✓ 已确认外部关闭", run.id);
+      }
+    } catch (error) {
+      if (isCurrentRunSession()) {
+        toast.error(error instanceof Error ? error.message : "确认外部 PR 状态失败");
+      }
+    }
   }
 
   function armDelete() {
@@ -1352,6 +1415,15 @@ export function FactoryArtifactBench({
               onPress={() => void handleControl("retry")}
             />
           ) : null}
+          {showTopDiscard ? (
+            <QuietButton
+              theme={theme}
+              icon="Trash2"
+              label="丢弃"
+              disabled={disabled}
+              onPress={() => armDiscard({ cleanupWorktree: false })}
+            />
+          ) : null}
         </View>
       </View>
 
@@ -1399,6 +1471,57 @@ export function FactoryArtifactBench({
           {callout.detail}
         </Text>
       </View>
+
+      {showRemoteRecoveryBanner ? (
+        <View
+          style={{
+            backgroundColor: alphaHex(t.warning, t.dark ? 0.12 : 0.08),
+            borderWidth: stroke.thin,
+            borderColor: alphaHex(t.warning, 0.45),
+            borderRadius: 10,
+            paddingHorizontal: 14,
+            paddingVertical: 12,
+            gap: space.sm,
+          }}
+        >
+          <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs }}>
+            <Icon name="AlertTriangle" size={15} color={t.warning} />
+            <Text style={{ color: t.foreground, fontSize: 13, fontWeight: "700" }}>
+              远端 PR 漂移 / 对账暂停
+            </Text>
+          </View>
+          <Text style={{ color: t.muted, fontSize: 12, lineHeight: 18 }}>
+            同步前请先在对应 worktree 拉取远端提交；同步后将失效旧验证证据，需重新检查与复核。
+          </Text>
+          <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: space.xs }}>
+            <QuietButton
+              theme={theme}
+              icon="RefreshCw"
+              label="同步远端 HEAD"
+              disabled={disabled}
+              onPress={() => void handleSyncRemoteHead()}
+            />
+            {allIntentsHavePr ? (
+              <>
+                <QuietButton
+                  theme={theme}
+                  icon="Check"
+                  label="确认外部已合并"
+                  disabled={disabled}
+                  onPress={() => void handleCloseExternalPr("merged")}
+                />
+                <QuietButton
+                  theme={theme}
+                  icon="X"
+                  label="确认外部已关闭"
+                  disabled={disabled}
+                  onPress={() => void handleCloseExternalPr("closed")}
+                />
+              </>
+            ) : null}
+          </View>
+        </View>
+      ) : null}
 
       {resolvedSessions.length > 0 ? (
         <GenSectionBox theme={theme}>
@@ -1925,7 +2048,7 @@ export function FactoryArtifactBench({
               variant="ghost"
               label="丢弃"
               disabled={disabled}
-              onPress={armDiscard}
+              onPress={() => armDiscard()}
             />
           </View>
         </View>
@@ -2318,7 +2441,7 @@ export function FactoryArtifactBench({
               size="sm"
               label="丢弃"
               disabled={disabled}
-              onPress={armDiscard}
+              onPress={() => armDiscard()}
             />
           </View>
         </View>

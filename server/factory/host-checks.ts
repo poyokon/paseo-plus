@@ -287,6 +287,7 @@ export type HostCheckOptions = {
 export type HybridPreviewOptions = {
   runId: string;
   leaseKey?: string;
+  previousPreviewMayHoldLease?: boolean;
   cwd: string;
   settings: FactorySettings;
   previewEnvId?: string | null;
@@ -1600,10 +1601,12 @@ export class HostChecksManager {
   }
 
   async syncHybridPreview(options: HybridPreviewOptions): Promise<FactoryPreview> {
+    const leaseKey = options.leaseKey?.trim() || options.runId;
     let plan: ResolvedPreviewPlan;
     try {
       plan = await loadFactoryProjectConfig(options.cwd, "auto", "local");
     } catch (error) {
+      if (!options.previousPreviewMayHoldLease) this.trackPreviewLeaseKey(options.runId, leaseKey);
       return FactoryPreviewSchema.parse({
         status: "failed",
         source: "local-host",
@@ -1627,7 +1630,6 @@ export class HostChecksManager {
       plan.source === "config" &&
       plan.target === "remote-docker";
 
-    const leaseKey = options.leaseKey?.trim() || options.runId;
     this.trackPreviewLeaseKey(options.runId, leaseKey);
 
     if (wantsRemoteDocker && selectedPreview) {
@@ -1810,33 +1812,42 @@ export class HostChecksManager {
     }
   }
 
-  async releaseRunPreview(runId: string): Promise<void> {
+  async releaseRunPreview(runId: string, expectedKeys: string[] = []): Promise<void> {
     const keys = new Set<string>([runId]);
     const tracked = this.runPreviewLeaseKeys.get(runId);
     if (tracked) {
       for (const key of tracked) keys.add(key);
-      this.runPreviewLeaseKeys.delete(runId);
     }
     const previewPrefix = `p-${createHash("sha256").update(runId).digest("hex").slice(0, 8)}-`;
     for (const key of this.remoteLeases.keys()) {
       if (key === runId || key.startsWith(`${runId}--`) || key.startsWith(previewPrefix)) {
         keys.add(key);
+        this.trackPreviewLeaseKey(runId, key);
       }
     }
-    for (const key of keys) {
-      await this.localRuntime.stopPreviewAndWait(key);
+    const known = this.runPreviewLeaseKeys.get(runId);
+    const errors = [...new Set(expectedKeys)].filter((key) => !known?.has(key))
+      .map((key) => `无法确认已记录 Preview 的宿主租约：${key}`);
+    const attempts = [...keys].flatMap((key) => {
+      const local = async () => { await this.localRuntime.stopPreviewAndWait(key); };
       const remoteLease = this.remoteLeases.get(key);
-      if (remoteLease) {
-        this.remoteLeases.delete(key);
-        try {
-          await this.remoteDocker.release(remoteLease.settings, {
-            id: key,
-            previewEnv: remoteLease.env,
-          });
-        } catch {}
+      if (!remoteLease) return [{ key, target: "本地", release: local }];
+      const remote = async () => {
+        await this.remoteDocker.release(remoteLease.settings, { id: key, previewEnv: remoteLease.env });
+        if (this.remoteLeases.get(key) === remoteLease) this.remoteLeases.delete(key);
+      };
+      return [{ key, target: "本地", release: local }, { key, target: "远端", release: remote }];
+    });
+    const results = await Promise.allSettled(attempts.map(({ release }) => release()));
+    for (const [index, result] of results.entries()) {
+      if (result.status === "rejected") {
+        const { key, target } = attempts[index]!;
+        errors.push(`${key}（${target}）：${errorMessage(result.reason)}`);
       }
     }
+    if (errors.length) throw new Error(errors.join("；"));
     await this.localRuntime.reports.removeRunReports(runId);
+    this.runPreviewLeaseKeys.delete(runId);
   }
 
   async probeDockerEnvironment(rawEnv: FactoryDockerEnv): Promise<FactoryDockerProbeResult> {
