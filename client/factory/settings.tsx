@@ -2304,7 +2304,7 @@ export function FactorySettingsScreen({ theme, host, layout }: PluginSurfaceProp
               />
               <SettingsSwitch
                 label="自动打开看板"
-                hint="任务启动后自动在工作区旁打开进度面板。"
+                hint="任务启动后自动在工作区当前分栏打开进度面板。"
                 value={values.autoOpenPanel}
                 disabled={readOnly}
                 onValueChange={(value) => update({ autoOpenPanel: value })}

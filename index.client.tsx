@@ -221,8 +221,8 @@ export default function contribute(client: PluginClientContext) {
   });
   const removeFactorySlashCommand = client.addSlashCommand({
     name: "factory",
-    description: "在当前工作区启动软件工厂负责人调查并打开并排成果单",
-    argumentHint: "[需求描述，留空则打开并排成果单]",
+    description: "在当前工作区启动软件工厂负责人调查并打开成果单",
+    argumentHint: "[需求描述，留空则打开成果单]",
     context: "workspace",
     async onSubmit(commandContext) {
       const { workspace, workspaceLayout, rpc, args } = commandContext;
