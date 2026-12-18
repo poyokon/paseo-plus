@@ -44,6 +44,7 @@ function makeRun(id: string, overrides: Partial<RunWithOrigin> = {}): RunWithOri
     projectId: "proj-1",
     projectName: "paseo-plus",
     workspaceId: "ws-1",
+    originWorkspaceId: originAgentId?.trim() ? "ws-source" : null,
     workspaceName: "factory-wt",
     cwd: "/tmp/factory-wt",
     executionKind: "git-code",
@@ -170,6 +171,9 @@ test("conversationRuns isolates strictly by optional originAgentId without leaki
   const runs: RunWithOrigin[] = [
     makeRun("match-1", { originAgentId: "supervisor-1", phase: "build", status: "running", updatedAt: T2 }),
     makeRun("match-trimmed", { originAgentId: " supervisor-1 ", phase: "done", status: "done", updatedAt: T3 }),
+    makeRun("other-origin-workspace", { originAgentId: "supervisor-1", originWorkspaceId: "another" }),
+    makeRun("missing-origin-workspace", { originAgentId: "supervisor-1", originWorkspaceId: null }),
+    makeRun("blank-origin-workspace", { originAgentId: "supervisor-1", originWorkspaceId: "   " }),
     makeRun("other-origin", { originAgentId: "supervisor-2", phase: "build", status: "running", updatedAt: T4 }),
     makeRun("prefix-origin", { originAgentId: "supervisor-10", phase: "build", status: "running", updatedAt: T4 }),
     makeRun("missing-origin", {
@@ -197,7 +201,7 @@ test("conversationRuns isolates strictly by optional originAgentId without leaki
   ];
 
   const snapshotIds = runs.map((run) => run.id);
-  const isolated = conversationRuns(runs, "supervisor-1");
+  const isolated = conversationRuns(runs, "supervisor-1", "ws-source");
 
   assert.deepEqual(
     isolated.map((run) => run.id),
@@ -208,9 +212,9 @@ test("conversationRuns isolates strictly by optional originAgentId without leaki
     snapshotIds,
     "conversationRuns must not mutate input runs",
   );
-  assert.deepEqual(conversationRuns(runs, ""), []);
-  assert.deepEqual(conversationRuns(runs, "   "), []);
-  assert.deepEqual(conversationRuns([], "supervisor-1"), []);
+  assert.deepEqual(conversationRuns(runs, "", "ws-source"), []);
+  assert.deepEqual(conversationRuns(runs, "   ", "ws-source"), []);
+  assert.deepEqual(conversationRuns([], "supervisor-1", "ws-source"), []);
 });
 
 test("indexed source groups preserve conversation ordering and summaries across generated snapshots", () => {
@@ -239,9 +243,9 @@ test("indexed source groups preserve conversation ordering and summaries across 
     assert.ok([...indexed.keys()].every((id) => ["agent-a", "agent-aa", "agent-b"].includes(id)));
     for (const target of ["agent-a", " agent-aa ", "agent-b", "agent-missing", " "]) {
       const group = indexed.get(target.trim()) ?? [];
-      const expected = conversationRuns(runs, target);
+      const expected = conversationRuns(runs, target, "ws-source");
       assert.equal(group.length, expected.length);
-      assert.deepEqual(conversationRuns(group, target), expected);
+      assert.deepEqual(conversationRuns(group, target, "ws-source"), expected);
       assert.equal(conversationSummary(group), conversationSummary(expected));
     }
   }
@@ -293,7 +297,7 @@ test("conversationRuns orders active needs-attention first, then active running,
 
   const sorted = conversationRuns(
     [doneNewest, runningOlder, canceledOlder, failedOlder, runningNewer, needsInputMiddle, readyNewer],
-    "sup-a",
+    "sup-a", "ws-source",
   );
 
   assert.deepEqual(
@@ -333,7 +337,7 @@ test("conversationCard handles running, interrupted, failed, and prepare needs_i
   );
   assert.equal(interrupted.needsAttention, true);
   assert.equal(interrupted.terminal, false);
-  assert.deepEqual(interrupted.actions, ["resume", "details"]);
+  assert.deepEqual(interrupted.actions, ["resume", "retry", "details"]);
   assertValidActions(interrupted.actions);
 
   const failed = conversationCard(
@@ -529,7 +533,7 @@ test("conversationCard distinguishes ops-local task type in review/ready and sti
       phase: "review",
       status: "ready",
       checkRuns: [],
-      review: makeReview({ unverified: ["尚未执行自动验证命令"] }),
+      review: makeReview(),
     }),
   );
   assert.equal(opsNoChecks.status, "待核对归档");
@@ -754,14 +758,14 @@ test("conversationCard falls back safely on unexpected non-terminal state combin
   assertValidActions(odd.actions);
 });
 
-test("conversationSummary summarizes active and needs-attention counts and returns empty string when none", () => {
+test("conversationSummary distinguishes active, waiting, and completed runs", () => {
   assert.equal(conversationSummary([]), "");
   assert.equal(
     conversationSummary([
       makeRun("d1", { phase: "done", status: "done" }),
       makeRun("c1", { phase: "canceled", status: "canceled" }),
     ]),
-    "",
+    "2 个已结束",
   );
   assert.equal(
     conversationSummary([
@@ -795,4 +799,50 @@ test("acceptance actions use the latest check evidence per repository and comman
     });
     assert.equal(conversationCard(run).actions.includes("accept"), valid, label);
   }
+});
+
+test("a PR waiting for CI is active and cannot be accepted again", () => {
+  const run = makeRun("ci-run", {
+    phase: "review", status: "ready", stopAt: "merge", remoteActivity: "automatic",
+    events: [{ id: "ci", phase: "review", slot: "host", at: "2026-12-18T00:00:00Z", kind: "ci_waiting", detail: "等待 CI" }],
+  });
+  const card = conversationCard(run);
+  assert.equal(card.status, "等待 CI");
+  assert.equal(card.needsAttention, false);
+  assert.equal(card.actions.includes("accept"), false);
+});
+
+test("persisted PR evidence respects the current attempt and cleanup receipts", () => {
+  const priorCi = { id: "ci", phase: "review", slot: "host", at: T2, kind: "ci_waiting", detail: "等待 CI" } as const;
+  const priorReady = { ...priorCi, kind: "pr_ready", detail: "等待人工合并" };
+  const run = makeRun("pr-history", {
+    phase: "review", status: "ready", stopAt: "pr", prNumber: 99,
+    originAgentId: "supervisor", originWorkspaceId: "source", events: [priorReady],
+  });
+  assert.equal(conversationCard(run).status, "PR 待人工合并");
+  const reloaded = FactoryRunSchema.parse(JSON.parse(JSON.stringify({
+    ...run, status: "interrupted", lastError: "远端对账暂停：HEAD 不一致",
+  })));
+  const held = conversationCard(reloaded);
+  assert.equal(held.status, "交付待核对");
+  assert.match(held.detail, /HEAD 不一致/);
+  assert.ok(!held.actions.includes("accept"));
+  assert.deepEqual(conversationRuns([reloaded], "supervisor", "source").map((entry) => entry.id), [run.id]);
+  assert.deepEqual(conversationRuns([reloaded], "supervisor", run.workspaceId), []);
+
+  const newRound = makeRun("next-round", {
+    phase: "review", status: "ready", review: makeReview(),
+    events: [priorCi, { ...priorCi, id: "review", kind: "review_ready", at: T3 }],
+  });
+  assert.equal(conversationCard(newRound).status, "未跑自动检查");
+  const done = conversationCard(makeRun("external", {
+    phase: "done", status: "done", events: [priorCi],
+    delivery: { mode: "push-pr", targetBranch: "main", prUrl: null, commitSha: null,
+      merged: true, previewReleased: false, worktreeCleaned: false,
+      summary: "已人工确认外部合并（远端 HEAD 与工厂记录不一致）", at: T3 },
+    cleanupReceipts: [{ workspaceId: "execution", status: "skipped", reason: "工作树已变化" }],
+  }));
+  assert.equal(done.status, "已确认外部合并");
+  assert.match(done.detail, /远端 HEAD 与工厂记录不一致.*已跳过清理.*工作树已变化/);
+  assert.doesNotMatch(done.detail, /自动合并|清理已完成/);
 });

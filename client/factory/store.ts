@@ -642,49 +642,22 @@ export function createFactoryStore(
     );
   }
 
-  async function acceptRun(input: FactoryAcceptRunInput): Promise<FactoryRun> {
-    const base = confirmedSnapshot?.runs.find((item) => item.id === input.runId) ?? null;
-    const isBlockedGitDelivery =
-      (base?.review?.blockers.length ?? 0) > 0 &&
-      (input.mode === "merge-local" || input.mode === "push-pr") &&
-      !input.allowBlockedAccept;
-    if (isBlockedGitDelivery) {
-      return runAction([input.runId], "采纳交付失败", async () => {
-        const confirmed = (await client.rpc(factoryAcceptRunRpc, input)).run;
-        applyRun(confirmed);
-        return confirmed;
-      });
+  function assertCurrentAction(input: { runId: string; expectedRevision: number }) {
+    if (busyCounts.has(input.runId)) throw new Error("任务操作正在处理中");
+    const current = confirmedSnapshot?.runs.find((run) => run.id === input.runId);
+    if (!current || current.revision !== input.expectedRevision) {
+      throw new Error("任务版本已变化，请查看最新状态后重试");
     }
-    return runOptimisticMutation(
-      input.runId,
-      "采纳交付失败",
-      (current, nowIso) => ({
-        ...current,
-        phase: "done",
-        status: "done",
-        activeSlot: null,
-        lastError: null,
-        completedAt: nowIso,
-        updatedAt: nowIso,
-        delivery: {
-          mode: input.mode,
-          targetBranch: input.mode === "complete-report" ? null : (input.targetBranch ?? null),
-          prUrl: null,
-          commitSha:
-            input.mode === "complete-report"
-              ? null
-              : (current.review?.commitSha ?? current.build?.commitSha ?? null),
-          worktreeCleaned:
-            input.mode === "complete-report"
-              ? false
-              : Boolean(input.cleanupWorktree && current.worktreeIsolated),
-          summary:
-            input.mode === "complete-report" ? "正在完成并归档报告…" : "正在完成交付…",
-          at: nowIso,
-        },
-      }),
-      async () => (await client.rpc(factoryAcceptRunRpc, input)).run,
-    );
+  }
+
+  async function acceptRun(input: FactoryAcceptRunInput): Promise<FactoryRun> {
+    assertWritable();
+    assertCurrentAction(input);
+    return runAction([input.runId], "采纳交付失败", async () => {
+      const confirmed = (await client.rpc(factoryAcceptRunRpc, input)).run;
+      applyRun(confirmed);
+      return confirmed;
+    });
   }
 
   async function requestChanges(input: FactoryRequestChangesParams): Promise<FactoryRun> {
@@ -717,21 +690,13 @@ export function createFactoryStore(
   }
 
   async function controlRun(input: FactoryControlRunInput): Promise<FactoryRun> {
-    return runOptimisticMutation(
-      input.runId,
-      "控制任务失败",
-      (base, nowIso) => ({
-        ...base,
-        status: input.action === "pause" ? "interrupted" : "running",
-        activeSlot:
-          input.action === "pause"
-            ? null
-            : base.activeSlot ?? (base.phase === "prepare" ? "planner" : base.phase === "build" ? "builder" : null),
-        lastError: input.action === "pause" ? base.lastError : null,
-        updatedAt: nowIso,
-      }),
-      async () => (await client.rpc(factoryControlRunRpc, input)).run,
-    );
+    assertWritable();
+    assertCurrentAction(input);
+    return runAction([input.runId], "控制任务失败", async () => {
+      const confirmed = (await client.rpc(factoryControlRunRpc, input)).run;
+      applyRun(confirmed);
+      return confirmed;
+    });
   }
 
   async function syncPrStatus(input: FactorySyncPrStatusInput): Promise<FactorySyncPrStatusResult> {

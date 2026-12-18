@@ -1,11 +1,16 @@
-import { EMPTY_TEST_EVIDENCE, getCheckIssue } from "../../shared/factory-evidence";
-import type { FactoryDelivery, FactoryPreview, FactoryRepoTarget, FactoryRun } from "../../shared/factory";
+import { EMPTY_TEST_EVIDENCE, getCheckIssue, getVerificationBlockReason } from "../../shared/factory-evidence";
+import type { FactoryRun } from "../../shared/factory";
 import {
   buildAcceptanceSummary,
+  deliveryPresentation,
+  runControlActions,
+  reviewReadinessLabel,
   isTerminalRun,
+  isRunCanceled,
+  isRunDone,
   needsUserAttention,
   newestRunsFirst,
-  safeUrl,
+  conversationPreviews,
   type AcceptanceSummary,
 } from "./model";
 
@@ -28,8 +33,6 @@ export type ConversationCard = {
   actions: ConversationCardAction[];
 };
 
-const NO_CHECK_RUNS_UNVERIFIED_NOTE = "尚未执行自动验证命令";
-
 function normalizeInlineText(value: string): string {
   return value
     .replace(/\r?\n+/g, " ")
@@ -44,11 +47,21 @@ export function readOriginAgentId(run: FactoryRun): string | null {
   return trimmed.length > 0 ? trimmed : null;
 }
 
+export function matchesConversationOrigin(
+  run: FactoryRun,
+  agentId: string,
+  workspaceId: string | null | undefined,
+): boolean {
+  const workspace = workspaceId?.trim();
+  return Boolean(workspace && readOriginAgentId(run) === agentId.trim() &&
+    run.originWorkspaceId?.trim() === workspace);
+}
+
 export function indexConversationRuns(runs: readonly FactoryRun[]): Map<string, FactoryRun[]> {
   const byAgent = new Map<string, FactoryRun[]>();
   for (const run of runs) {
     const agentId = readOriginAgentId(run);
-    if (!agentId) continue;
+    if (!agentId || !run.originWorkspaceId?.trim()) continue;
     const group = byAgent.get(agentId);
     if (group) {
       group.push(run);
@@ -59,111 +72,14 @@ export function indexConversationRuns(runs: readonly FactoryRun[]): Map<string, 
   return byAgent;
 }
 
-function conversationSortRank(run: Pick<FactoryRun, "phase" | "status">): number {
+function conversationSortRank(run: FactoryRun): number {
   if (isTerminalRun(run)) return 2;
   if (needsUserAttention(run)) return 0;
   return 1;
 }
 
-export function readyPreviewUrlFromObject(preview: FactoryPreview | null | undefined): string | null {
-  if (!preview || preview.status !== "ready") return null;
-  return safeUrl(preview.url);
-}
-
-function isRunCanceled(run: Pick<FactoryRun, "phase" | "status">): boolean {
-  return run.phase === "canceled" || run.status === "canceled";
-}
-
-function isRunDone(run: Pick<FactoryRun, "phase" | "status">): boolean {
-  return run.phase === "done" || run.status === "done";
-}
-
-function resolveRepoPreviewReleased(
-  run: FactoryRun,
-  repo: FactoryRepoTarget,
-): boolean | null {
-  if (repo.previewReleased === true || run.delivery?.previewReleased === true) {
-    return true;
-  }
-  const deliveredRepo = run.delivery?.repos?.find(
-    (item) => item.projectId === repo.projectId,
-  );
-  if (typeof deliveredRepo?.previewReleased === "boolean") {
-    return deliveredRepo.previewReleased;
-  }
-  if (typeof run.delivery?.previewReleased === "boolean") {
-    return run.delivery.previewReleased;
-  }
-  return null;
-}
-
-function canShowPreviewWithReleaseState(
-  done: boolean,
-  released: boolean | null,
-): boolean {
-  if (released === true) return false;
-  if (done) return released === false;
-  return true;
-}
-
-function collectVisibleRepoPreviews(
-  run: FactoryRun,
-  orderedRepos: readonly FactoryRepoTarget[],
-): { id: string; name: string; role: FactoryRepoTarget["role"]; url: string }[] {
-  if (isRunCanceled(run)) return [];
-  const done = isRunDone(run);
-  const items: { id: string; name: string; role: FactoryRepoTarget["role"]; url: string }[] = [];
-  for (const repo of orderedRepos) {
-    const released = resolveRepoPreviewReleased(run, repo);
-    if (!canShowPreviewWithReleaseState(done, released)) continue;
-    const url = readyPreviewUrlFromObject(repo.preview);
-    if (url) {
-      items.push({ id: repo.projectId, name: repo.projectName, role: repo.role, url });
-    }
-  }
-  return items;
-}
-
-function resolveVisiblePrimaryPreviewUrl(
-  run: FactoryRun,
-  visibleRepoPreviews: readonly { role: FactoryRepoTarget["role"]; url: string }[],
-): string | null {
-  if (isRunCanceled(run)) return null;
-  const done = isRunDone(run);
-  const runReleased = resolvePreviewReleased(run.delivery);
-  if (canShowPreviewWithReleaseState(done, runReleased)) {
-    const direct = readyPreviewUrlFromObject(run.preview);
-    if (direct) return direct;
-  }
-  const frontend = visibleRepoPreviews.find((item) => item.role === "frontend");
-  if (frontend) return frontend.url;
-  return visibleRepoPreviews[0]?.url ?? null;
-}
-
-export function resolvePreviewReleased(delivery: FactoryDelivery | null | undefined): boolean | null {
-  if (!delivery) return null;
-  if (typeof delivery.previewReleased === "boolean") {
-    return delivery.previewReleased;
-  }
-  if (
-    delivery.repos &&
-    delivery.repos.length > 0 &&
-    delivery.repos.every((repo) => typeof repo.previewReleased === "boolean")
-  ) {
-    return delivery.repos.every((repo) => repo.previewReleased === true);
-  }
-  return null;
-}
-
-export function conversationPreviews(run: FactoryRun) {
-  const ordered = [...(run.repos ?? [])].sort((left, right) => left.order - right.order);
-  const repos = collectVisibleRepoPreviews(run, ordered);
-  return { repos, primaryUrl: resolveVisiblePrimaryPreviewUrl(run, repos) };
-}
-
 function analyzeEvidence(run: FactoryRun, summary: AcceptanceSummary) {
   const { verifiedChecks, failedChecks, blockers, advisories, unverified, reworkCapHit } = summary;
-  const customUnverified = unverified.filter((item) => item !== NO_CHECK_RUNS_UNVERIFIED_NOTE);
   const reviewRework = run.review?.verdict === "rework";
   const reviewApproved = run.review?.verdict === "approved" && blockers.length === 0;
   const hasBlockers = blockers.length > 0 || failedChecks.length > 0 || reviewRework;
@@ -174,7 +90,6 @@ function analyzeEvidence(run: FactoryRun, summary: AcceptanceSummary) {
     blockers,
     advisories,
     unverified,
-    customUnverified,
     reviewRework,
     reviewApproved,
     hasBlockers,
@@ -245,12 +160,12 @@ function joinParts(parts: readonly (string | null | undefined)[]): string {
     .join(" · ");
 }
 
-export function conversationRuns(runs: readonly FactoryRun[], agentId: string): FactoryRun[] {
+export function conversationRuns(runs: readonly FactoryRun[], agentId: string, workspaceId: string): FactoryRun[] {
   const target = agentId.trim();
   if (!target) return [];
   const matched: FactoryRun[] = [];
   for (const run of runs) {
-    if (readOriginAgentId(run) === target) {
+    if (matchesConversationOrigin(run, target, workspaceId)) {
       matched.push(run);
     }
   }
@@ -293,11 +208,14 @@ export function conversationCard(
     return card("已放弃", [], discardNote, run.archivedAt ? "已归档" : null);
   }
 
+  const delivery = deliveryPresentation(run);
+  const controls = runControlActions(run);
+
   if (isRunDone(run)) {
     const status = evidence.hasBlockers
       ? "已完成（含未决问题）"
-      : run.delivery?.merged
-        ? "已合并完成"
+      : delivery
+        ? delivery.label
         : run.delivery?.mode === "complete-report"
           ? "已归档报告"
           : "已完成";
@@ -307,8 +225,10 @@ export function conversationCard(
       : evidence.verifiedChecks.length > 0
         ? `自动检查 ${evidence.verifiedChecks.length}/${evidence.totalChecks} 项通过`
         : "未运行自动检查";
-    return card(status, [], deliverySummary, caveat, run.archivedAt ? "已归档" : null);
+    return card(status, [], deliverySummary, delivery?.detail, caveat, run.archivedAt ? "已归档" : null);
   }
+
+  if (delivery) return card(delivery.label, controls, delivery.detail);
 
   if (run.status === "running") {
     const waitingPermission = latestEvent?.kind === "permission_waiting" ? "等待权限确认" : null;
@@ -338,12 +258,12 @@ export function conversationCard(
       status = "交付中";
       stepDetail = isOpsLocal ? "正在归档报告" : "正在执行交付";
     }
-    return card(status, ["pause"], stepDetail, waitingPermission);
+    return card(status, controls, stepDetail, waitingPermission);
   }
 
   if (run.status === "interrupted") {
     const reason = run.lastError?.trim() || "已暂停，可继续推进";
-    return card(run.lastError?.trim() ? "已中断" : "已暂停", ["resume"], reason);
+    return card(run.lastError?.trim() ? "已中断" : "已暂停", controls, reason);
   }
 
   if (run.status === "failed") {
@@ -352,7 +272,7 @@ export function conversationCard(
       evidence.failedChecks.length > 0
         ? `自动检查 ${evidence.failedChecks.length}/${evidence.totalChecks} 项未通过`
         : null;
-    return card("执行失败", ["retry"], errorDetail, checkHint);
+    return card("执行失败", controls, errorDetail, checkHint);
   }
 
   if (run.phase === "prepare" && run.status === "needs_input") {
@@ -372,8 +292,9 @@ export function conversationCard(
   }
 
   if (run.phase === "review" && run.status === "ready") {
+    const readiness = reviewReadinessLabel(run);
     if (evidence.hasBlockers) {
-      return card("有阻塞待处理", ["change"], ...buildBlockedReasons(run, evidence));
+      return card(readiness, ["change"], ...buildBlockedReasons(run, evidence));
     }
 
     if (!run.review || !evidence.reviewApproved) {
@@ -381,27 +302,27 @@ export function conversationCard(
         evidence.verifiedChecks.length > 0
           ? `自动检查 ${evidence.verifiedChecks.length}/${evidence.totalChecks} 项通过`
           : "尚未运行自动检查";
-      return card("待独立复核", ["change"], checkSummary, "尚未完成复核把关");
+      return card(readiness, ["change"], checkSummary, "尚未完成复核把关");
     }
 
-    if (evidence.customUnverified.length > 0) {
+    if (readiness === "部分未验证") {
       const checkSummary =
         evidence.verifiedChecks.length > 0
           ? `自动检查 ${evidence.verifiedChecks.length}/${evidence.totalChecks} 项通过`
           : "未运行自动检查";
-      return card("部分未验证", ["change"], checkSummary, `${evidence.customUnverified.length} 项待人工核对`);
+      return card(readiness, ["change"], checkSummary, `${evidence.unverified.length} 项待人工核对`);
     }
 
     if (evidence.verifiedChecks.length === 0) {
       if (isOpsLocal) {
-        return card("待核对归档", ["accept", "change"], "报告已就绪", "未运行自动检查，请人工核对后归档");
+        return card(readiness, ["accept", "change"], "报告已就绪", "未运行自动检查，请人工核对后归档");
       }
-      return card("未跑自动检查", ["change"], "尚未运行自动检查，请在详情中补充验证后再验收");
+      return card(readiness, ["change"], "尚未运行自动检查，请在详情中补充验证后再验收");
     }
 
     return card(
-      isOpsLocal ? "可以归档" : "可以验收",
-      ["accept", "change"],
+      readiness,
+      getVerificationBlockReason(run) ? ["change"] : ["accept", "change"],
       `自动检查 ${evidence.verifiedChecks.length}/${evidence.totalChecks} 项通过`,
       evidence.advisories.length > 0
         ? `复核通过（附 ${evidence.advisories.length} 条建议）`
@@ -413,16 +334,17 @@ export function conversationCard(
 }
 
 export function conversationSummary(runs: readonly FactoryRun[]): string {
-  let activeCount = 0;
-  let attentionCount = 0;
-  for (const run of runs) {
-    if (isTerminalRun(run)) continue;
-    activeCount += 1;
-    if (needsUserAttention(run)) {
-      attentionCount += 1;
-    }
+  const current = runs.filter((run) => !isTerminalRun(run));
+  if (current.length === 0) {
+    if (runs.length === 0) return "";
+    if (runs.length === 1) return conversationCard(runs[0]).status;
+    return `${runs.length} 个已结束`;
   }
-  if (activeCount === 0) return "";
-  if (attentionCount === 0) return `${activeCount} 个活跃`;
-  return `${activeCount} 个活跃，${attentionCount} 个待处理`;
+  if (current.length === 1 && current[0].phase === "review") {
+    const delivery = deliveryPresentation(current[0]);
+    if (delivery) return delivery.label;
+  }
+  const attentionCount = current.filter(needsUserAttention).length;
+  if (attentionCount === 0) return `${current.length} 个活跃`;
+  return `${current.length} 个活跃，${attentionCount} 个待处理`;
 }

@@ -150,6 +150,7 @@ function makeRun(id: string, overrides: Partial<FactoryRun> = {}): FactoryRun {
     workspaceId: "ws-wt-1", workspaceName: "wt-1", cwd: "/tmp/wt-1",
     title: `Task ${id}`, requirement: "Deliver conversation loop",
     phase: "build", status: "running",
+    originWorkspaceId: overrides.originAgentId === "agent-b" ? "ws-2" : "ws-1",
     createdAt: "2026-12-17T10:00:00Z", updatedAt: "2026-12-17T10:00:00Z",
     ...overrides,
   });
@@ -264,7 +265,7 @@ test("legacy full refresh reads task sources at least 100 times less than a per-
   }
 });
 
-test("imperative fallback shares installationStore single watch, tracks task switches, hides terminal runs, and cleans up on unmount", async (t) => {
+test("imperative fallback shares installationStore single watch, tracks task switches, keeps terminal runs visible, and cleans up on unmount", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const mod = loadPillModule();
   const env = createImperativeClient({ withAgentList: true });
@@ -276,7 +277,7 @@ test("imperative fallback shares installationStore single watch, tracks task swi
     assert.equal(env.stats().agentsListCalls, 1);
     assert.equal(installationStore(env.client).read().connectionState, "connecting");
 
-    env.emitAgents([{ id: "agent-a", workspaceId: "ws-1" }, { id: "agent-b", workspaceId: "ws-1" }]);
+    env.emitAgents([{ id: "agent-a", workspaceId: "ws-1" }, { id: "agent-b", workspaceId: "ws-2" }]);
     const r1 = makeRun("run-1", { originAgentId: "agent-a", originWorkspaceId: "ws-1", revision: 1 });
     env.emitSnapshot([r1], "2026-12-17T10:01:00Z");
     assert.equal(env.pills.length, 1);
@@ -299,17 +300,18 @@ test("imperative fallback shares installationStore single watch, tracks task swi
 
     const r2Canceled = makeRun("run-2", { originAgentId: "agent-a", phase: "canceled", status: "canceled", revision: 2, updatedAt: "2026-12-17T10:04:00Z" });
     env.emitSnapshot([r1Done, r2Canceled, r3], "2026-12-17T10:04:00Z");
-    assert.equal(env.pills[0].removed, true);
-    assert.deepEqual(env.activePills().map((p) => p.agentId), ["agent-b"]);
+    assert.equal(env.pills[0].removed, false);
+    assert.equal(env.pills[0].label, "2 个已结束");
+    assert.deepEqual(env.activePills().map((p) => p.agentId), ["agent-a", "agent-b"]);
 
-    env.emitAgentUpdate({ kind: "upsert", agent: { id: "agent-b", workspaceId: "ws-2" } });
+    env.emitAgentUpdate({ kind: "upsert", agent: { id: "agent-b", workspaceId: "ws-foreign" } });
     assert.equal(env.pills[1].removed, true);
-    assert.deepEqual(env.activePills().map((p) => [p.agentId, p.workspaceId]), [["agent-b", "ws-2"]]);
+    assert.deepEqual(env.activePills().map((p) => p.agentId), ["agent-a"]);
 
     env.emitAgentUpdate({ kind: "remove", agentId: "agent-b" });
-    assert.equal(env.activePills().length, 0);
-    env.emitAgentUpdate({ kind: "upsert", agent: { id: "agent-b", workspaceId: "ws-2" } });
     assert.equal(env.activePills().length, 1);
+    env.emitAgentUpdate({ kind: "upsert", agent: { id: "agent-b", workspaceId: "ws-2" } });
+    assert.equal(env.activePills().length, 2);
     env.emitSnapshot([], "2026-12-17T10:05:00Z");
     assert.equal(env.activePills().length, 0);
 
@@ -346,7 +348,7 @@ test("imperative fallback shares installationStore single watch, tracks task swi
 
 test("imperative fallback without agents.list resolves origin/ref targets, hides on disconnect, and releases sole watch on unmount", () => {
   const mod = loadPillModule();
-  const env = createImperativeClient({ withAgentList: false, refWorkspaces: { "agent-ref": "ws-ref" } });
+  const env = createImperativeClient({ withAgentList: false, refWorkspaces: { "agent-ref": "ws-ref", "agent-direct": "ws-direct" } });
   const dispose = mod.registerConversationPill(env.client, DummyCard, pillModel);
   try {
     assert.equal(env.stats().watchSubscribes, 1);
@@ -356,7 +358,6 @@ test("imperative fallback without agents.list resolves origin/ref targets, hides
     ], "2026-12-17T11:00:00Z");
     assert.deepEqual(env.activePills().map((p) => [p.agentId, p.workspaceId, p.label]), [
       ["agent-direct", "ws-direct", "1 个活跃"],
-      ["agent-ref", "ws-ref", "1 个活跃，1 个待处理"],
     ]);
     env.closeWatch(new Error("socket closed"));
     assert.equal(env.activePills().length, 0);
@@ -496,19 +497,19 @@ test("declarative host stub opens and renders popover on click, switches convers
     let closeCalls = 0;
     const close = () => { closeCalls += 1; };
     const popA = Popover({ workspaceId: "ws-1", agentId: "agent-a", theme, layout, close, openScreen }) as VNode;
-    assert.equal(popA.key, "agent-a");
+    assert.equal(popA.key, JSON.stringify(["agent-a", "ws-1"]));
     assert.equal(findVNodes(popA, "Badge")[0]?.props.label, "2 个活跃，1 个待处理");
     assert.equal(findVNodes(popA, "Badge")[0]?.props.color, "#60A5FA");
     assert.deepEqual(
       findVNodes(popA, "Card").map((n) => [n.props.agentId, n.props.runId]),
-      [["agent-a", "run-2"], ["agent-a", "run-1"]],
+      [["agent-a", "run-2"], ["agent-a", "run-1"], ["agent-a", "run-done"]],
     );
 
     // Switch conversation to agent-b and then to an empty conversation
     const pillB = PillItem({ workspaceId: "ws-2", agentId: "agent-b", theme, layout, openScreen, openPopover }) as VNode;
     assert.equal(pillB.props.label, "1 个活跃，1 个待处理");
     const popB = Popover({ workspaceId: "ws-2", agentId: "agent-b", theme, layout, close, openScreen }) as VNode;
-    assert.equal(popB.key, "agent-b");
+    assert.equal(popB.key, JSON.stringify(["agent-b", "ws-2"]));
     assert.equal(findVNodes(popB, "Badge")[0]?.props.label, "1 个活跃，1 个待处理");
     assert.deepEqual(
       findVNodes(popB, "Card").map((n) => [n.props.agentId, n.props.runId]),
@@ -517,8 +518,8 @@ test("declarative host stub opens and renders popover on click, switches convers
 
     assert.equal(PillItem({ workspaceId: "ws-1", agentId: "agent-empty", theme, layout, openScreen, openPopover }), null);
     const popEmpty = Popover({ workspaceId: "ws-1", agentId: "agent-empty", theme, layout, close, openScreen }) as VNode;
-    assert.equal(popEmpty.key, "agent-empty");
-    assert.equal(findVNodes(popEmpty, "Notice")[0]?.props.message, "当前会话暂无活跃软件工厂任务。");
+    assert.equal(popEmpty.key, JSON.stringify(["agent-empty", "ws-1"]));
+    assert.equal(findVNodes(popEmpty, "Notice")[0]?.props.message, "当前会话暂无软件工厂任务。");
     (findVNodes(popEmpty, "Button")[0]?.props.onPress as () => void)();
     assert.equal(closeCalls, 1);
 
@@ -536,4 +537,28 @@ test("declarative host stub opens and renders popover on click, switches convers
   }
   assert.equal(env.stats().watchSubscribes, 1);
   assert.equal(env.stats().watchReleases, 1);
+});
+
+test("store waits for host acceptance and rejects duplicate or stale clicks", async () => {
+  const ready = makeRun("accept-current", { phase: "review", status: "ready", revision: 7 });
+  const done = makeRun(ready.id, { phase: "done", status: "done", revision: 8 });
+  let finish: (result: { run: FactoryRun }) => void = () => {};
+  const reply = new Promise<{ run: FactoryRun }>((resolve) => { finish = resolve; });
+  const env = createImperativeClient({ withAgentList: false, onRpc: async () => reply });
+  const stop = connectFactoryStore(env.client);
+  try {
+    env.emitSnapshot([ready], ready.updatedAt);
+    const store = installationStore(env.client);
+    const request = { runId: ready.id, expectedRevision: 7, mode: "keep-branch" as const };
+    const accepting = store.read().acceptRun(request);
+    await assert.rejects(store.read().acceptRun(request), /正在处理中/);
+    assert.equal(store.read().runs[0]?.status, "ready");
+    assert.equal(env.rpcCalls.length, 1);
+    finish({ run: done });
+    assert.equal((await accepting).status, "done");
+    await assert.rejects(store.read().acceptRun(request), /版本已变化/);
+    assert.equal(env.rpcCalls.length, 1);
+  } finally {
+    stop();
+  }
 });

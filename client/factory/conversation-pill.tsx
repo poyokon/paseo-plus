@@ -25,12 +25,13 @@ const MAX_RETRY_DELAY_MS = 30_000;
 
 export type ConversationPillCardProps = {
   agentId: string;
+  workspaceId: string;
   runId: string;
   theme: PluginHostProps["theme"];
 };
 
 export type ConversationPillModel = {
-  conversationRuns: (runs: readonly FactoryRun[], agentId: string) => FactoryRun[];
+  conversationRuns: (runs: readonly FactoryRun[], agentId: string, workspaceId: string) => FactoryRun[];
   conversationSummary: (runs: readonly FactoryRun[]) => string;
 };
 
@@ -64,21 +65,13 @@ function isLiveFactoryFeed(
   return feed.connectionState === "connected" && feed.snapshot !== null && !feed.error;
 }
 
-function isActiveConversationRun(run: Pick<FactoryRun, "phase" | "status">): boolean {
-  return (
-    run.phase !== "done" &&
-    run.phase !== "canceled" &&
-    run.status !== "done" &&
-    run.status !== "canceled"
-  );
-}
-
 function resolveConversationState(
   runs: readonly FactoryRun[],
   agentId: string,
+  workspaceId: string,
   model: ConversationPillModel,
 ): ConversationPillState | null {
-  const matched = model.conversationRuns(runs, agentId);
+  const matched = model.conversationRuns(runs, agentId, workspaceId);
   if (!Array.isArray(matched) || matched.length === 0) {
     return null;
   }
@@ -87,11 +80,7 @@ function resolveConversationState(
   if (summary.length === 0) {
     return null;
   }
-  const activeRuns = matched.filter(isActiveConversationRun);
-  return {
-    runs: activeRuns.length > 0 ? activeRuns : matched,
-    summary,
-  };
+  return { runs: matched, summary };
 }
 
 function buildPillTitle(summary: string): string {
@@ -107,8 +96,8 @@ function resolveFallbackTargets(
   for (const run of runs) {
     const agentId = readOriginAgentId(run);
     if (!agentId || targets.has(agentId)) continue;
-    let workspaceId = normalizeId(run.originWorkspaceId);
-    if (!workspaceId && typeof agentRef === "function") {
+    let workspaceId = null;
+    if (typeof agentRef === "function") {
       try {
         workspaceId = normalizeId(agentRef.call(client.paseo.agents, agentId)?.workspaceId);
       } catch {
@@ -124,6 +113,7 @@ function resolveFallbackTargets(
 
 function ConversationPopoverBody({
   agentId,
+  workspaceId,
   theme,
   layout,
   close,
@@ -131,6 +121,7 @@ function ConversationPopoverBody({
   model,
 }: {
   agentId: string | null;
+  workspaceId: string;
   theme: PluginHostProps["theme"];
   layout: PluginHostProps["layout"];
   close: () => void;
@@ -204,11 +195,11 @@ function ConversationPopoverBody({
     );
   }
 
-  const state = resolveConversationState(feed.runs, agentId, model);
+  const state = resolveConversationState(feed.runs, agentId, workspaceId, model);
   if (!state) {
     return (
       <View style={styles.root}>
-        <Notice theme={theme} message="当前会话暂无活跃软件工厂任务。">
+        <Notice theme={theme} message="当前会话暂无软件工厂任务。">
           <Button theme={theme} size="sm" variant="ghost" label="关闭" onPress={close} />
         </Notice>
       </View>
@@ -231,7 +222,7 @@ function ConversationPopoverBody({
         contentContainerStyle={styles.list}
       >
         {state.runs.map((run) => (
-          <Card key={run.id} agentId={agentId} runId={run.id} theme={theme} />
+          <Card key={run.id} agentId={agentId} workspaceId={workspaceId} runId={run.id} theme={theme} />
         ))}
       </ScrollView>
     </View>
@@ -256,7 +247,8 @@ export function registerConversationPill(
         const agentId = normalizeId(props.agentId);
         return (
           <ConversationPopoverBody
-            key={agentId ?? "none"}
+            key={JSON.stringify([agentId, props.workspaceId])}
+            workspaceId={props.workspaceId}
             agentId={agentId}
             theme={props.theme}
             layout={props.layout}
@@ -277,7 +269,7 @@ export function registerConversationPill(
         if (!agentId || !isLiveFactoryFeed(feed)) {
           return null;
         }
-        const state = resolveConversationState(feed.runs, agentId, model);
+        const state = resolveConversationState(feed.runs, agentId, props.workspaceId, model);
         if (!state) {
           return null;
         }
@@ -316,7 +308,8 @@ export function registerConversationPill(
       const agentId = props.context === "agent" ? normalizeId(props.agentId) : null;
       return (
         <ConversationPopoverBody
-          key={agentId ?? "none"}
+          key={JSON.stringify([agentId, props.workspaceId])}
+          workspaceId={props.workspaceId}
           agentId={agentId}
           theme={props.theme}
           layout={props.layout}
@@ -360,7 +353,7 @@ export function registerConversationPill(
 
   function syncAgent(agentId: string, workspaceId: string, runs: readonly FactoryRun[]): void {
     if (disposed) return;
-    const state = resolveConversationState(runs, agentId, model);
+    const state = resolveConversationState(runs, agentId, workspaceId, model);
     if (!state) {
       removePill(agentId);
       return;

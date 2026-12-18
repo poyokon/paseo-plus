@@ -1,3 +1,4 @@
+import { matchesConversationOrigin } from "./conversation-model";
 import { openExternalUrl, type PluginHostProps } from "@getpaseo/plugin/client";
 import { Icon, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import { useMemo, useRef, useState, type ReactNode } from "react";
@@ -16,9 +17,6 @@ import { Badge, Button, Card, Notice, StatusDot, row } from "../ui/primitives";
 import { alphaHex, createUiTokens, fieldStyle, font, radius, space, stroke } from "../ui/tokens";
 import {
   conversationCard,
-  conversationPreviews,
-  readyPreviewUrlFromObject,
-  resolvePreviewReleased,
 } from "./conversation-model";
 import {
   HUMAN_DELIVERY_LABELS,
@@ -26,6 +24,9 @@ import {
   buildAcceptanceProofBrief,
   buildAcceptanceSummary,
   buildArtifactStats,
+  conversationPreviews,
+  readyPreviewUrlFromObject,
+  resolvePreviewReleased,
   buildPlanDecisionBrief,
   buildRunProgress,
   detectRunStall,
@@ -35,6 +36,7 @@ import {
   latestProgressLabel,
   runProjectDisplayLabel,
   runStatusBadge,
+  deliveryPresentation,
   runTitle,
   safeUrl,
   type FactoryTone,
@@ -45,6 +47,7 @@ import { useFactoryClock, useFactoryFeed, type FactoryFeed } from "./store";
 
 export type ConversationCardProps = {
   agentId: string;
+  workspaceId: string;
   runId: string;
   theme: PluginHostProps["theme"];
 };
@@ -181,10 +184,10 @@ function CompactSection({
 }
 
 export function ConversationCard(props: ConversationCardProps) {
-  return <ConversationCardForTask key={JSON.stringify([props.agentId, props.runId])} {...props} />;
+  return <ConversationCardForTask key={JSON.stringify([props.agentId, props.workspaceId, props.runId])} {...props} />;
 }
 
-function ConversationCardForTask({ agentId, runId, theme }: ConversationCardProps) {
+function ConversationCardForTask({ agentId, workspaceId, runId, theme }: ConversationCardProps) {
   const t = createUiTokens(theme);
   const feed = useFactoryFeed();
   const [changesSubmitting, setChangesSubmitting] = useState(false);
@@ -194,10 +197,10 @@ function ConversationCardForTask({ agentId, runId, theme }: ConversationCardProp
   const run = useMemo(() => {
     if (!hasValidIds) return null;
     return (
-      feed.runs.find((item) => item.id === runId && item.originAgentId === agentId) ??
+      feed.runs.find((item) => item.id === runId && matchesConversationOrigin(item, agentId, workspaceId)) ??
       null
     );
-  }, [agentId, feed.runs, hasValidIds, runId]);
+  }, [agentId, workspaceId, feed.runs, hasValidIds, runId]);
 
   const nowMs = useFactoryClock(run?.status === "running");
   const readOnly = feed.connectionState !== "connected" || Boolean(feed.error);
@@ -370,16 +373,17 @@ function ConversationCardContent({
     (activeRun.status === "needs_input" ||
       activeRun.status === "interrupted" ||
       activeRun.status === "failed");
-  const canPause = !isTerminal && activeRun.status === "running";
-  const canResume = !isTerminal && activeRun.status === "interrupted";
-  const canRetry =
-    !isTerminal && (activeRun.status === "failed" || activeRun.status === "interrupted");
+  const canPause = cardModel.actions.includes("pause");
+  const canResume = cardModel.actions.includes("resume");
+  const canRetry = cardModel.actions.includes("retry");
   const canAcceptSafe =
     !isTerminal &&
     activeRun.phase === "review" &&
     activeRun.status === "ready" &&
     cardModel.actions.includes("accept");
+  const deliveryActive = deliveryPresentation(activeRun)?.active === true;
   const canReworkInReview =
+    !deliveryActive &&
     !isTerminal &&
     !merged &&
     activeRun.phase === "review" &&
@@ -433,7 +437,7 @@ function ConversationCardContent({
       ? cardModel.detail
       : proofBrief.proofLine;
   const statusBadge =
-    activeRun.phase === "review" && !canAcceptSafe
+    activeRun.phase === "review" && !canAcceptSafe && !deliveryActive
       ? { label: cardModel.status, tone: verdictBlocked ? ("danger" as const) : ("warning" as const) }
       : hasFailedCheck && !isTerminal
         ? { label: cardModel.status, tone: "danger" as const }
@@ -445,8 +449,16 @@ function ConversationCardContent({
 
   const projectLabel = runProjectDisplayLabel(activeRun);
   const branchShort = activeRun.branch ? activeRun.branch.replace(/^factory\//, "") : null;
-  const prUrl = safeUrl(activeRun.delivery?.prUrl ?? activeRun.prUrl ?? null);
-  const prNumber = activeRun.delivery?.prNumber ?? activeRun.prNumber ?? null;
+  const prLinks = new Map<string, string>();
+  const primaryPrUrl = safeUrl(activeRun.delivery?.prUrl) ?? safeUrl(activeRun.prUrl);
+  const prNumber = activeRun.delivery?.prNumber ?? activeRun.prNumber;
+  if (primaryPrUrl) prLinks.set(primaryPrUrl, prNumber ? `PR #${prNumber}` : "PR");
+  for (const repo of [...(activeRun.delivery?.repos ?? []), ...activeRun.repos]) {
+    const url = safeUrl(repo.prUrl);
+    if (url && !prLinks.has(url)) {
+      prLinks.set(url, `${repo.alias} · PR${repo.prNumber ? ` #${repo.prNumber}` : ""}`);
+    }
+  }
   const repoPreviewLinks = multiRepo ? previews.repos : [];
   const primaryPreviewUrl = previews.primaryUrl;
   const hasPreviewForRun = Boolean(
@@ -531,6 +543,7 @@ function ConversationCardContent({
   }
 
   async function handleControl(action: FactoryControlAction) {
+    if (!cardModel.actions.includes(action)) return;
     let notice: string | null = null;
     const ok = await runGuardedAction(
       action,
@@ -953,17 +966,18 @@ function ConversationCardContent({
                 onPress={() => void handleOpenUrl(primaryPreviewUrl)}
               />
             ) : null}
-            {prUrl ? (
+            {[...prLinks].map(([url, label]) => (
               <Button
+                key={url}
                 theme={theme}
                 size="sm"
                 variant="ghost"
                 icon="ExternalLink"
-                label={prNumber ? `PR #${prNumber}` : "PR"}
+                label={label}
                 accessibilityLabel="打开 PR 页面"
-                onPress={() => void handleOpenUrl(prUrl)}
+                onPress={() => void handleOpenUrl(url)}
               />
-            ) : null}
+            ))}
             {hasEvidenceDetails ? (
               <Button
                 theme={theme}
