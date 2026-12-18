@@ -1,16 +1,42 @@
 import { defineRpc, defineSettings, defineSubscription } from "@getpaseo/plugin";
 import { z } from "zod";
+import { NextPromptBackendSchema } from "./next-prompt";
 
 export const FINGERPRINT_SETTINGS_ID = "session-fingerprint";
 export const FINGERPRINT_PANEL_ID = "session-fingerprint";
 export const FINGERPRINT_PILL_ID = "session-fingerprint";
 
-export const FingerprintPillModeSchema = z.enum(["mismatch", "always", "off"]);
-export type FingerprintPillMode = z.infer<typeof FingerprintPillModeSchema>;
+export const fingerprintEfforts = ["low", "medium", "high"] as const;
+type FingerprintEffortTier = typeof fingerprintEfforts[number] | "unknown";
+export const fingerprintIntervals = ["15", "30", "60", "120"] as const;
+export const fingerprintPillModes = ["drift", "always", "off"] as const;
+
+const identitySchema = z.object({
+  backend: NextPromptBackendSchema,
+  model: z.string().trim().min(1).max(120),
+  effort: z.enum(fingerprintEfforts).default("low"),
+});
+export const targetSchema = identitySchema.extend({
+  enabled: z.boolean().default(true),
+  sessionProvider: z.string().trim().max(64).default(""),
+});
+export type FingerprintTarget = z.infer<typeof targetSchema>;
+type TargetIdentity = z.infer<typeof identitySchema>;
+
+export function targetKey(target: TargetIdentity): string {
+  return JSON.stringify([target.backend, target.model, target.effort]);
+}
 
 export const fingerprintSettingsSchema = z.object({
-  pillMode: FingerprintPillModeSchema.default("mismatch"),
-  showDashboardBadges: z.boolean().default(true),
+  enabled: z.boolean().default(true),
+  intervalMinutes: z.union([z.literal(15), z.literal(30), z.literal(60), z.literal(120)]).default(30),
+  baselineRounds: z.number().int().min(2).max(15).default(5),
+  confirmRounds: z.number().int().min(1).max(5).default(2),
+  targets: z.array(targetSchema).max(32).default([]).refine(
+    (targets) => new Set(targets.map(targetKey)).size === targets.length,
+    "监控目标的后端、模型和推理档组合必须唯一",
+  ),
+  pillMode: z.union([z.enum(fingerprintPillModes), z.literal("mismatch").transform(() => "drift" as const)]).default("drift"),
 });
 export type FingerprintSettingsValues = z.infer<typeof fingerprintSettingsSchema>;
 export const DEFAULT_FINGERPRINT_SETTINGS = fingerprintSettingsSchema.parse({});
@@ -22,148 +48,40 @@ export const fingerprintSettings = defineSettings({
   schema: fingerprintSettingsSchema,
 });
 
-export const FingerprintStatusSchema = z.enum(["consistent", "mismatch", "switched", "insufficient"]);
-export type FingerprintStatus = z.infer<typeof FingerprintStatusSchema>;
-
-export const FingerprintEffortTierSchema = z.enum(["low", "medium", "high", "unknown"]);
-export type FingerprintEffortTier = z.infer<typeof FingerprintEffortTierSchema>;
-
-export const FingerprintMetricSourceSchema = z.enum(["native-log", "live-stream"]);
-export type FingerprintMetricSource = z.infer<typeof FingerprintMetricSourceSchema>;
-
-export const FingerprintMeasuredKindSchema = z.enum(["measured", "estimated"]);
-export type FingerprintMeasuredKind = z.infer<typeof FingerprintMeasuredKindSchema>;
-
-const nonNegInt = z.number().int().nonnegative();
-const nonNegNumber = z.number().nonnegative().finite();
-
-export const FingerprintBaselineSummarySchema = z.object({
-  scope: z.enum(["exact", "cross-tier", "none"]),
-  sampleCount: nonNegInt,
-  sessionCount: nonNegInt,
-  windowDays: nonNegInt,
-  decodeP25: nonNegNumber.nullable(),
-  decodeP50: nonNegNumber.nullable(),
-  decodeP75: nonNegNumber.nullable(),
-  firstTextP50: nonNegNumber.nullable(),
-  note: z.string().max(200).nullable(),
+export const probeResultSchema = z.object({
+  status: z.enum(["normal", "warn", "drift", "error"]),
+  at: z.number().int().nonnegative(),
+  distance: z.number().min(0).max(1).nullable(),
+  closestTarget: z.object({ target: identitySchema, distance: z.number().min(0).max(1) }).nullable(),
+  error: z.enum(["insufficient", "backend"]).nullable(),
 });
-export type FingerprintBaselineSummary = z.infer<typeof FingerprintBaselineSummarySchema>;
+export type ProbeResult = z.infer<typeof probeResultSchema>;
 
-export const FingerprintDynamicsSchema = z.object({
-  decodeTokPerSec: nonNegNumber.nullable(),
-  firstTextMs: nonNegNumber.nullable(),
-  reasoningShare: z.number().min(0).max(1).nullable(),
-  outputTokens: nonNegInt,
-  sampleCount: nonNegInt,
-  measuredKind: FingerprintMeasuredKindSchema,
-  source: FingerprintMetricSourceSchema,
-  effortTier: FingerprintEffortTierSchema,
-  bucketKey: z.string().min(1).max(320),
-  baseline: FingerprintBaselineSummarySchema,
+const targetSummarySchema = z.object({
+  target: targetSchema,
+  status: z.enum(["normal", "warn", "drift", "error", "uncalibrated", "running"]),
+  baselineCount: z.number().int().nonnegative(),
+  threshold: z.number().min(0).max(1).nullable(),
+  history: z.array(probeResultSchema).max(12),
 });
-export type FingerprintDynamics = z.infer<typeof FingerprintDynamicsSchema>;
+export type FingerprintTargetSummary = z.infer<typeof targetSummarySchema>;
 
-export const FingerprintTurnEvidenceSchema = z.object({
-  at: nonNegInt,
-  turnId: z.string().max(160).nullable(),
-  expectedModel: z.string().max(240).nullable(),
-  expectedEffort: z.string().max(64).nullable(),
-  snapshotModel: z.string().max(240).nullable(),
-  runtimeModel: z.string().max(240).nullable(),
-  logModel: z.string().max(240).nullable(),
-  logEffort: z.string().max(64).nullable(),
-  logSource: z.string().max(64).nullable(),
-  status: FingerprintStatusSchema,
-  reason: z.string().max(240),
-});
-export type FingerprintTurnEvidence = z.infer<typeof FingerprintTurnEvidenceSchema>;
-
-export const SessionFingerprintSummarySchema = z.object({
-  agentId: z.string().min(1).max(256),
-  sessionId: z.string().max(256).nullable(),
-  workspaceId: z.string().max(256).nullable(),
-  provider: z.string().min(1).max(64),
-  title: z.string().max(240).nullable(),
-  status: FingerprintStatusSchema,
-  reason: z.string().max(240),
-  expectedModel: z.string().max(240).nullable(),
-  expectedEffort: z.string().max(64).nullable(),
-  snapshotModel: z.string().max(240).nullable(),
-  runtimeModel: z.string().max(240).nullable(),
-  logModel: z.string().max(240).nullable(),
-  logEffort: z.string().max(64).nullable(),
-  logSource: z.string().max(64).nullable(),
-  logObservedAt: nonNegInt.nullable(),
-  observedModels: z.array(z.string().max(240)).max(16),
-  modelSwitchCount: nonNegInt,
-  turnCount: nonNegInt,
-  updatedAt: nonNegInt,
-});
-export type SessionFingerprintSummary = z.infer<typeof SessionFingerprintSummarySchema>;
-
-export const SessionFingerprintDetailSchema = SessionFingerprintSummarySchema.extend({
-  recentTurns: z.array(FingerprintTurnEvidenceSchema).max(30),
-  dynamics: FingerprintDynamicsSchema.nullable(),
-});
-export type SessionFingerprintDetail = z.infer<typeof SessionFingerprintDetailSchema>;
-
-export const FingerprintEventSchema = z.discriminatedUnion("kind", [
-  z.object({ kind: z.literal("snapshot"), items: z.array(SessionFingerprintSummarySchema) }),
-  z.object({ kind: z.literal("upsert"), item: SessionFingerprintSummarySchema }),
-  z.object({ kind: z.literal("remove"), agentId: z.string().min(1).max(256) }),
-]);
-export type FingerprintEvent = z.infer<typeof FingerprintEventSchema>;
+const overviewSchema = z.object({ items: z.array(targetSummarySchema) });
+export type FingerprintOverview = z.infer<typeof overviewSchema>;
 
 export const watchFingerprintSubscription = defineSubscription({
   name: "fingerprint.updates",
   input: z.object({}),
-  event: FingerprintEventSchema,
+  event: overviewSchema,
 });
 
-export const readFingerprintDetailRpc = defineRpc({
-  name: "fingerprint.detail",
-  input: z.object({
-    agentId: z.string().min(1).max(256),
-  }),
-  output: SessionFingerprintDetailSchema.nullable(),
-});
-
-export const FingerprintBaselineBucketSchema = z.object({
-  bucketKey: z.string().min(1).max(240),
-  provider: z.string().min(1).max(64),
-  baseModel: z.string().min(1).max(240),
-  effortTier: FingerprintEffortTierSchema,
-  source: FingerprintMetricSourceSchema,
-  sampleCount: nonNegInt,
-  sessionCount: nonNegInt,
-  decodeP25: nonNegNumber.nullable(),
-  decodeP50: nonNegNumber.nullable(),
-  decodeP75: nonNegNumber.nullable(),
-  firstTextP50: nonNegInt.nullable(),
-  latestAt: nonNegInt,
-});
-export type FingerprintBaselineBucket = z.infer<typeof FingerprintBaselineBucketSchema>;
-
-export const FingerprintOverviewSchema = z.object({
-  generatedAt: nonNegInt,
-  baselineWindowDays: nonNegInt,
-  baselineSampleTotal: nonNegInt,
-  sessions: z.array(SessionFingerprintSummarySchema),
-  baselines: z.array(FingerprintBaselineBucketSchema),
-});
-export type FingerprintOverview = z.infer<typeof FingerprintOverviewSchema>;
-
-export const readFingerprintOverviewRpc = defineRpc({
-  name: "fingerprint.overview",
-  input: z.object({}),
-  output: FingerprintOverviewSchema,
-});
-
-export const resetFingerprintBaselineRpc = defineRpc({
-  name: "fingerprint.reset_baseline",
-  input: z.object({}),
-  output: z.object({ ok: z.boolean() }),
+export const runFingerprintRpc = defineRpc({
+  name: "fingerprint.run",
+  input: z.discriminatedUnion("action", [
+    z.object({ action: z.literal("all") }),
+    z.object({ action: z.enum(["record", "probe"]), key: z.string().max(1000) }),
+  ]),
+  output: z.object({ started: z.number().int().nonnegative() }),
 });
 
 const EFFORT_SUFFIX_RE = /-(minimal|low|medium|med|high|max|xhigh|extra[-_]?high)$/i;
@@ -244,81 +162,19 @@ export function parseModelDescriptor(
   };
 }
 
-export interface ModelComparisonResult {
-  comparable: boolean;
-  match: boolean;
-  mismatchKind: "model" | "effort" | null;
-  reason: string;
-}
-
-export function compareDeclaredAndObserved(input: {
-  provider?: string | null;
-  declaredModel: string | null | undefined;
-  declaredEffort?: string | null | undefined;
-  observedModel: string | null | undefined;
-  observedEffort?: string | null | undefined;
-  declaredLabel?: string;
-  observedLabel?: string;
-}): ModelComparisonResult {
-  const declared = parseModelDescriptor(input.declaredModel);
-  const observed = parseModelDescriptor(input.observedModel);
-  const declaredLabel = input.declaredLabel ?? "快照";
-  const observedLabel = input.observedLabel ?? "日志";
-
-  if (!declared || !observed) {
-    return {
-      comparable: false,
-      match: true,
-      mismatchKind: null,
-      reason: !observed ? `尚未匹配到${observedLabel}模型记录` : `缺少${declaredLabel}模型记录`,
-    };
-  }
-
-  if (declared.baseModel !== observed.baseModel) {
-    return {
-      comparable: true,
-      match: false,
-      mismatchKind: "model",
-      reason: `${declaredLabel}为 ${declared.raw}，${observedLabel}实录为 ${observed.raw}`,
-    };
-  }
-
-  const declaredTier =
-    normalizeEffortTier(input.declaredEffort) !== "unknown"
-      ? normalizeEffortTier(input.declaredEffort)
-      : declared.suffixEffort ?? "unknown";
-  const observedTier =
-    normalizeEffortTier(input.observedEffort) !== "unknown"
-      ? normalizeEffortTier(input.observedEffort)
-      : observed.suffixEffort ?? "unknown";
-
-  if (declaredTier !== "unknown" && observedTier !== "unknown" && declaredTier !== observedTier) {
-    return {
-      comparable: true,
-      match: false,
-      mismatchKind: "effort",
-      reason: `同模型 ${declared.baseModel}，但推理档${declaredLabel}为 ${declaredTier}、${observedLabel}实录为 ${observedTier}`,
-    };
-  }
-
-  return {
-    comparable: true,
-    match: true,
-    mismatchKind: null,
-    reason: `${declaredLabel}与${observedLabel}模型记录一致`,
-  };
-}
-
-export function formatEffortTierLabel(tier: FingerprintEffortTier | string | null | undefined): string {
-  const normalized = normalizeEffortTier(tier);
-  switch (normalized) {
-    case "low":
-      return "低";
-    case "medium":
-      return "中";
-    case "high":
-      return "高";
-    default:
-      return "未知";
-  }
+export function matchFingerprintTarget(
+  items: readonly FingerprintTargetSummary[],
+  agent: { provider: string; model?: string | null; thinkingOptionId?: string | null },
+): FingerprintTargetSummary | undefined {
+  const model = parseModelDescriptor(agent.model);
+  if (!model) return undefined;
+  const effort = normalizeEffortTier(agent.thinkingOptionId);
+  const expected = effort === "unknown" ? model.suffixEffort : effort;
+  const matches = items.filter(({ target }) =>
+    target.enabled &&
+    (target.sessionProvider || target.backend.replace(/-cli$/, "").replace("openai-compatible", "openai")).toLowerCase() === agent.provider.toLowerCase() &&
+    parseModelDescriptor(target.model)?.baseModel === model.baseModel,
+  );
+  if (expected) return matches.find(({ target }) => target.effort === expected);
+  return matches.find(({ target }) => target.effort === "low") ?? (matches.length === 1 ? matches[0] : undefined);
 }

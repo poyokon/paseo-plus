@@ -20,7 +20,7 @@ import {
   type LedgerUntimedOutput,
   type PersistedLiveSpeed,
 } from "./ledger";
-import { NativeLogTailer, type NativeLogCall } from "./native-logs";
+import { NativeLogTailer } from "./native-logs";
 import {
   AgentTurnTracker,
   DEFAULT_MAX_TOK_PER_SEC,
@@ -309,23 +309,9 @@ async function readPersistedState(filePath: string): Promise<PersistedLiveSpeed 
   }
 }
 
-export interface LiveSpeedStepObservation {
-  agentId: string;
-  provider: string;
-  model: string | null;
-  at: number;
-  outTokens: number;
-  decodeMs: number;
-  prefillMs: number;
-  thinkingChars: number;
-  estimated: boolean;
-}
-
 export interface RegisterLiveSpeedOptions {
   onLiveTiming?: (entry: LiveTimingEntry) => void;
   onActivity?: () => void;
-  onNativeCall?: (call: NativeLogCall) => void;
-  onLiveStep?: (step: LiveSpeedStepObservation) => void;
 }
 
 const TOKEN_SOURCE_SET = new Set<string>(TOKEN_SOURCES);
@@ -408,7 +394,6 @@ export function registerLiveSpeed(
     },
     onCall(call) {
       if (!NATIVE_LOG_PROVIDERS.has(call.source) && !call.parentSessionId && liveStreamSessions.has(`${call.source}:${call.sessionId}`)) {
-        options.onNativeCall?.(call);
         return;
       }
       const untimed =
@@ -439,7 +424,6 @@ export function registerLiveSpeed(
         scheduleBroadcast();
         options.onActivity?.();
       }
-      options.onNativeCall?.(call);
     },
   });
 
@@ -596,19 +580,6 @@ export function registerLiveSpeed(
         at: step.endAt,
         decodeMs: step.decodeMs,
         output: Math.round(step.outTokens),
-      });
-    }
-    if (!step.includesPreTextTime) {
-      options.onLiveStep?.({
-        agentId: tracker.agentId,
-        provider: tracker.provider,
-        model: tracker.model,
-        at: step.endAt,
-        outTokens: step.outTokens,
-        decodeMs: step.decodeMs,
-        prefillMs: step.prefillMs,
-        thinkingChars: step.thinkingChars,
-        estimated: !state.sawUsage,
       });
     }
     schedulePersist();
