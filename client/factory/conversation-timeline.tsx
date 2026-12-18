@@ -11,9 +11,14 @@ import { z } from "zod";
 import {
   QUICK_CHOICES_BLOCK_KIND,
   QUICK_CHOICES_TIMELINE_VERSION,
-  segmentQuickChoicesMessage,
   type QuickChoicesBlockData,
 } from "../../shared/quick-choices";
+import {
+  RICH_REPLY_BLOCK_KIND,
+  RICH_REPLY_TIMELINE_VERSION,
+  segmentRichReplyMessage,
+  type RichReplyBlockData,
+} from "../../shared/rich-reply";
 import { withFactoryStore } from "./store";
 
 export const FACTORY_CONVERSATION_TRANSFORMER_ID = "paseo-plus-factory-conversation";
@@ -102,14 +107,14 @@ function appendTextOrQuickChoicesItems(
   items: PluginTimelineItem[],
   rawText: string,
   messageId: string | undefined,
-  counters: { textIndex: number; choiceFenceIndex: number },
+  counters: { textIndex: number; choiceFenceIndex: number; replyFenceIndex: number },
 ): void {
   if (rawText.trim().length === 0) return;
 
-  const segments = segmentQuickChoicesMessage(rawText, "complete");
-  const hasChoices = segments.some((segment) => segment.kind === "choices");
+  const segments = segmentRichReplyMessage(rawText, "complete");
+  const hasBlocks = segments.some((segment) => segment.kind === "choices" || segment.kind === "reply");
 
-  if (!hasChoices) {
+  if (!hasBlocks) {
     const text = trimBlankEdgeLines(rawText);
     if (text.length === 0) return;
     const textIndex = counters.textIndex;
@@ -126,6 +131,25 @@ function appendTextOrQuickChoicesItems(
   }
 
   for (const segment of segments) {
+    if (segment.kind === "reply") {
+      const fenceIndex = counters.replyFenceIndex;
+      counters.replyFenceIndex += 1;
+      const data: RichReplyBlockData = {
+        code: segment.code,
+        complete: segment.complete,
+        fenceIndex,
+        ...(messageId !== undefined ? { messageId } : {}),
+      };
+      items.push({
+        type: "plugin",
+        id: messageId ? `${messageId}:reply:${fenceIndex}` : `reply-block:${fenceIndex}`,
+        kind: RICH_REPLY_BLOCK_KIND,
+        version: RICH_REPLY_TIMELINE_VERSION,
+        data,
+      });
+      continue;
+    }
+
     if (segment.kind === "choices") {
       const fenceIndex = counters.choiceFenceIndex;
       counters.choiceFenceIndex += 1;
@@ -176,7 +200,7 @@ export function transformConversationTimelineMessage(
   }
 
   const items: PluginTimelineItem[] = [];
-  const counters = { textIndex: 0, choiceFenceIndex: 0 };
+  const counters = { textIndex: 0, choiceFenceIndex: 0, replyFenceIndex: 0 };
 
   appendTextOrQuickChoicesItems(items, parsed.before, messageId, counters);
 

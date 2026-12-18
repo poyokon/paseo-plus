@@ -1,6 +1,5 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import { usePaseo, type PluginTimelineItemProps } from "@getpaseo/plugin/client";
-import { useRevealedText } from "@getpaseo/plugin/client/react-native";
 import { Icon, Markdown, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import { useCallback, useMemo, useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
@@ -121,7 +120,7 @@ function ChoiceOptionRow({
             发送中…
           </Text>
         ) : (
-          <Icon name="ChevronRight" size={16} color={highlighted ? t.accent : t.muted} />
+          <Icon name="SendHorizontal" size={15} color={highlighted ? t.accent : t.muted} />
         )
       ) : mode === "multi" ? (
         <View
@@ -170,11 +169,13 @@ function ChoiceOptionRow({
 
 function ChoicesCardContent({
   spec,
+  code,
   stateKey,
   agentId,
   theme,
 }: {
   spec: NormalizedChoicesSpec;
+  code: string;
   stateKey: string;
   agentId: string;
   theme: PluginTheme;
@@ -184,15 +185,30 @@ function ChoicesCardContent({
   const t = createUiTokens(theme);
 
   const [syncedKey, setSyncedKey] = useState(stateKey);
+  const [syncedCode, setSyncedCode] = useState(code);
   const [state, setState] = useState<QuickChoicesInteractionState>(() =>
     createQuickChoicesState(readSubmittedChoice(stateKey)),
   );
   const inFlightRef = useRef(false);
 
-  if (syncedKey !== stateKey) {
+  if (syncedKey !== stateKey || syncedCode !== code) {
     setSyncedKey(stateKey);
-    inFlightRef.current = false;
-    setState(createQuickChoicesState(readSubmittedChoice(stateKey)));
+    const sameBlock = syncedCode === code;
+    if (!sameBlock) {
+      setSyncedCode(code);
+      inFlightRef.current = false;
+      setState(createQuickChoicesState(readSubmittedChoice(stateKey)));
+    } else if (
+      !state.submitting &&
+      state.submittedSummary === null &&
+      Object.keys(state.answers).length === 0 &&
+      !Object.values(state.otherOpen).some(Boolean)
+    ) {
+      const stored = readSubmittedChoice(stateKey);
+      if (stored !== null) {
+        setState(createQuickChoicesState(stored));
+      }
+    }
   }
 
   const sendReply = useCallback(
@@ -243,7 +259,7 @@ function ChoicesCardContent({
     dispatchSubmission(buildFormSubmission(spec, state));
   };
 
-  const showHeader = Boolean(spec.title) || submitted || !immediateSingle;
+  const showHeader = true;
 
   return (
     <Card
@@ -516,6 +532,7 @@ export function QuickChoicesBlockItem({
   return (
     <ChoicesCardContent
       spec={parsed.spec}
+      code={code}
       stateKey={stateKey}
       agentId={agentId}
       theme={theme}
@@ -526,10 +543,9 @@ export function QuickChoicesBlockItem({
 export function QuickChoicesTextItem({
   item,
 }: PluginTimelineItemProps<QuickChoicesTextData>) {
-  const revealed = useRevealedText(item.data.text, item.data.phase ?? "complete");
   return (
     <View testID="assistant-message">
-      <Markdown>{revealed}</Markdown>
+      <Markdown>{item.data.text}</Markdown>
     </View>
   );
 }
