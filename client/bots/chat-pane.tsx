@@ -32,9 +32,9 @@ function CollapsedBlock({ theme, title, children }: { theme: PluginTheme; title:
   </View>;
 }
 
-function Message({ entry, bot, surface, streaming, open, openRun, agentId }: {
+function Message({ entry, bot, surface, streaming, open, openRun, agentId, workspaceId }: {
   entry: TimelineRow; bot: BotRecord; surface: PluginHostProps; streaming: boolean;
-  agentId: string; open?: () => void; openRun(runId: string): void;
+  agentId: string; workspaceId: string | null; open?: () => void; openRun(runId: string): void;
 }) {
   const { item } = entry;
   const { theme } = surface;
@@ -63,9 +63,14 @@ function Message({ entry, bot, surface, streaming, open, openRun, agentId }: {
           if (part.kind === "shell") return <CollapsedBlock key={index} theme={theme} title="终端代码">
             <Text selectable style={{ color: theme.colors.foreground }}>{part.text}</Text>
           </CollapsedBlock>;
-          if (part.kind === "factory") return <CardBoundary key={index} fallback={
-            <Button theme={theme} size="sm" label="打开工厂任务" onPress={() => openRun(part.runId)} />
-          }><ConversationCard agentId={agentId} runId={part.runId} theme={theme} /></CardBoundary>;
+          if (part.kind === "factory") {
+            const fallback = <Button theme={theme} size="sm" label="打开工厂任务" onPress={() => openRun(part.runId)} />;
+            return agentId && workspaceId
+              ? <CardBoundary key={index} fallback={fallback}>
+                <ConversationCard agentId={agentId} workspaceId={workspaceId} runId={part.runId} theme={theme} />
+              </CardBoundary>
+              : <View key={index}>{fallback}</View>;
+          }
           if (part.kind !== "choices" && part.kind !== "reply") return null;
           const data = { code: part.code, complete: part.complete, fenceIndex: part.fenceIndex,
             messageId: item.messageId ?? String(entry.seqStart) };
@@ -217,7 +222,8 @@ export function ChatPane({ bot, hostId, handle, surface, visible, markRead, ensu
           <Button theme={theme} label="开始对话" variant="primary" onPress={() => input.current?.focus()} />
         </Card> : null}
       renderItem={({ item }) => <Message entry={item} bot={bot} surface={surface} open={open} openRun={openRun}
-        agentId={handle?.id ?? ""} streaming={item.seqEnd === thread.timeline.liveAssistantSeq &&
+        agentId={handle?.id ?? ""} workspaceId={thread.agent?.workspaceId ?? bot.activeWorkspaceId}
+        streaming={item.seqEnd === thread.timeline.liveAssistantSeq &&
           (thread.agent?.status === "running" || Boolean(thread.agent?.activeTurn))} />} />
     {!atTail && <View style={{ alignItems: "flex-end", paddingHorizontal: 12, paddingBottom: 5 }}>
       <Button theme={theme} size="sm" label="回到最新消息" icon="ChevronDown"
