@@ -1,3 +1,4 @@
+import { registerBots } from "./server/bots/service";
 import { realpath } from "node:fs/promises";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { registerAutoReview } from "./server/auto-review/feature";
@@ -49,6 +50,7 @@ export default function contribute(server: PluginServerContext) {
     tokenRefreshTimers.add(timer);
   });
   const cleanupQuota = registerQuota(server);
+  const cleanupBots = registerBots(server);
   const cleanupFactory = registerFactory(server);
   const cleanupQuickChoices = registerQuickChoices(server);
   const cleanupRichReply = registerRichReply(server);
@@ -107,6 +109,7 @@ export default function contribute(server: PluginServerContext) {
     stopTokenRefresh();
     for (const timer of tokenRefreshTimers) clearTimeout(timer);
     await fingerprint.close();
+    await cleanupBots();
     await cleanupFactory();
     await cleanupAutoReview();
     await cleanupCodexReadSync();
