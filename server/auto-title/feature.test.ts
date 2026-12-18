@@ -27,6 +27,7 @@ const {
   DEFAULT_AUTO_TITLE_SETTINGS,
   renameAgentTitleRpc,
 } = await import("../../shared/auto-title");
+const { BOT_ID_METADATA_KEY, BOT_TOPIC_WORKSPACE_METADATA_KEY } = await import("../../shared/bots");
 const { parseAutoTitleResponse } = await import("./namer");
 const { registerAutoTitle } = await import("./feature");
 
@@ -83,6 +84,8 @@ function createFakePaseo(config: {
   turnId?: string;
   onRefresh?: () => { title: string | null; metadata?: Record<string, unknown> };
   onSetMetadata?: (patch: Record<string, unknown>) => void;
+  workspace?: { id: string; metadata?: Record<string, unknown> } | null;
+  listedAgents?: Array<{ id: string; workspaceId: string; archivedAt?: string | null }>;
 }) {
   const turnId = config.turnId ?? "turn-1";
   const agentSnapshot = {
@@ -107,6 +110,14 @@ function createFakePaseo(config: {
 
   const paseo = {
     agents: {
+      ...(config.listedAgents ? {
+        async list() {
+          return {
+            entries: config.listedAgents!.map((agent) => ({ agent })),
+            pageInfo: { hasMore: false, nextCursor: null },
+          };
+        },
+      } : {}),
       ref() {
         return {
           timeline: {
@@ -136,6 +147,17 @@ function createFakePaseo(config: {
         };
       },
     },
+    ...(config.workspace !== undefined ? {
+      workspaces: {
+        ref() {
+          return {
+            async refresh() {
+              return config.workspace;
+            },
+          };
+        },
+      },
+    } : {}),
   } as unknown as PluginHandlerContext["paseo"];
 
   return {
@@ -350,6 +372,72 @@ test("renameAgentTitleRpc supports direct custom rename and model-generated rena
     assert.deepEqual(applied, [
       { agentId: "ag-rpc", title: "讨论｜架构评审" },
       { agentId: "ag-rpc", title: "重构｜清理侧边栏状态" },
+    ]);
+  } finally {
+    await cleanup();
+  }
+});
+
+test("auto-title syncs dedicated or sole-agent Bot workspace titles without touching shared or foreign workspaces", async () => {
+  const harness = createHarness();
+  const wsRenamed: Array<{ workspaceId: string; title: string }> = [];
+
+  const cleanup = registerAutoTitle(harness.server, {
+    debounceMs: 5,
+    async generateTitle() {
+      return "排查｜Bot 分组问题";
+    },
+    async applyTitle() {},
+    async applyWorkspaceTitle(workspaceId, title) {
+      wsRenamed.push({ workspaceId, title });
+    },
+  });
+
+  try {
+    const turnAfter = harness.hooks.get("agent.turn.after")!;
+
+    const dedicatedCtx = createFakePaseo({
+      agent: { id: "ag-topic", title: null, metadata: { [BOT_ID_METADATA_KEY]: "bot-a" } },
+      userText: "帮我排查分组问题",
+      assistantText: "已查到原因",
+      workspace: { id: "ws-1", metadata: { [BOT_ID_METADATA_KEY]: "bot-a", [BOT_TOPIC_WORKSPACE_METADATA_KEY]: "ag-topic:tok" } },
+    });
+    await turnAfter({ agent: { id: "ag-topic", metadata: { [BOT_ID_METADATA_KEY]: "bot-a" } }, turnId: "turn-1", outcome: { kind: "completed" } }, dedicatedCtx);
+    await waitTick();
+
+    const soleHomeCtx = createFakePaseo({
+      agent: { id: "ag-sole", title: null, metadata: { [BOT_ID_METADATA_KEY]: "bot-a" } },
+      userText: "帮我排查分组问题",
+      assistantText: "已查到原因",
+      workspace: { id: "ws-1", metadata: { [BOT_ID_METADATA_KEY]: "bot-a" } },
+      listedAgents: [{ id: "ag-sole", workspaceId: "ws-1" }],
+    });
+    await turnAfter({ agent: { id: "ag-sole", metadata: { [BOT_ID_METADATA_KEY]: "bot-a" } }, turnId: "turn-1", outcome: { kind: "completed" } }, soleHomeCtx);
+    await waitTick();
+
+    const sharedCtx = createFakePaseo({
+      agent: { id: "ag-shared", title: null, metadata: { [BOT_ID_METADATA_KEY]: "bot-a" } },
+      userText: "帮我排查分组问题",
+      assistantText: "已查到原因",
+      workspace: { id: "ws-1", metadata: { [BOT_ID_METADATA_KEY]: "bot-a" } },
+      listedAgents: [{ id: "ag-shared", workspaceId: "ws-1" }, { id: "ag-other", workspaceId: "ws-1" }],
+    });
+    await turnAfter({ agent: { id: "ag-shared", metadata: { [BOT_ID_METADATA_KEY]: "bot-a" } }, turnId: "turn-1", outcome: { kind: "completed" } }, sharedCtx);
+    await waitTick();
+
+    const foreignCtx = createFakePaseo({
+      agent: { id: "ag-foreign", title: null, metadata: { [BOT_ID_METADATA_KEY]: "bot-a" } },
+      userText: "帮我排查分组问题",
+      assistantText: "已查到原因",
+      workspace: { id: "ws-1", metadata: {} },
+      listedAgents: [{ id: "ag-foreign", workspaceId: "ws-1" }],
+    });
+    await turnAfter({ agent: { id: "ag-foreign", metadata: { [BOT_ID_METADATA_KEY]: "bot-a" } }, turnId: "turn-1", outcome: { kind: "completed" } }, foreignCtx);
+    await waitTick();
+
+    assert.deepEqual(wsRenamed, [
+      { workspaceId: "ws-1", title: "排查｜Bot 分组问题" },
+      { workspaceId: "ws-1", title: "排查｜Bot 分组问题" },
     ]);
   } finally {
     await cleanup();

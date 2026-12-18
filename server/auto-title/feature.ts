@@ -9,9 +9,10 @@ import {
   sanitizeAutoTitleText,
   type AutoTitleSettingsValues,
 } from "../../shared/auto-title";
+import { BOT_ID_METADATA_KEY, BOT_TOPIC_WORKSPACE_METADATA_KEY } from "../../shared/bots";
 import { DEFAULT_NEXT_PROMPT_SETTINGS, type NextPromptSettingsValues } from "../../shared/next-prompt";
 import { PredictionError, readRecentConversation, redactSecrets, withAbort } from "../next-prompt/predictor";
-import { applyAgentTitleViaCli, generateAutoAgentTitle, type AutoTitleMessage } from "./namer";
+import { applyAgentTitleViaCli, applyWorkspaceTitleViaCli, generateAutoAgentTitle, type AutoTitleMessage } from "./namer";
 
 type RenameResult = RpcOutput<typeof renameAgentTitleRpc>;
 
@@ -37,6 +38,7 @@ export type RegisterAutoTitleOptions = {
     now: Date,
   ) => Promise<string>;
   applyTitle?: (agentId: string, title: string, signal: AbortSignal) => Promise<void>;
+  applyWorkspaceTitle?: (workspaceId: string, title: string, signal: AbortSignal) => Promise<void>;
   debounceMs?: number;
   now?: () => Date;
 };
@@ -55,6 +57,49 @@ function readMetadataFlag(metadata: Readonly<Record<string, unknown>> | null | u
   return value === true || (typeof value === "string" && value.trim().length > 0);
 }
 
+function readMetadataString(metadata: Readonly<Record<string, unknown>> | null | undefined, key: string): string | null {
+  if (!metadata || !Object.hasOwn(metadata, key)) return null;
+  const value = metadata[key];
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+async function isSoleUnarchivedAgentInWorkspace(
+  paseo: PluginHandlerContext["paseo"],
+  workspaceId: string,
+  agentId: string,
+  signal: AbortSignal,
+): Promise<boolean> {
+  if (typeof paseo.agents.list !== "function") return false;
+  const cursors = new Set<string>();
+  let cursor: string | undefined;
+  try {
+    for (;;) {
+      signal.throwIfAborted();
+      const page = await withAbort(
+        paseo.agents.list({
+          filter: { includeArchived: false, includeInternal: true, includeBackground: false },
+          page: { limit: 100, cursor },
+        }),
+        signal,
+      );
+      for (const { agent } of page.entries) {
+        if (agent.workspaceId === workspaceId && !agent.archivedAt && agent.id !== agentId) {
+          return false;
+        }
+      }
+      if (!page.pageInfo.hasMore) return true;
+      const next = page.pageInfo.nextCursor;
+      if (!next || cursors.has(next)) return false;
+      cursors.add(next);
+      cursor = next;
+    }
+  } catch {
+    return false;
+  }
+}
+
 function hasExcludedLabel(labels: Readonly<Record<string, string>> | null | undefined): boolean {
   if (!labels) return false;
   return EXCLUDED_LABELS.some((label) => Object.hasOwn(labels, label));
@@ -68,6 +113,7 @@ export function registerAutoTitle(
   const readBackendSettings = options.readBackendSettings ?? (async () => DEFAULT_NEXT_PROMPT_SETTINGS);
   const generateTitleImpl = options.generateTitle ?? generateAutoAgentTitle;
   const applyTitleImpl = options.applyTitle ?? applyAgentTitleViaCli;
+  const applyWorkspaceTitleImpl = options.applyWorkspaceTitle ?? applyWorkspaceTitleViaCli;
   const debounceMs = options.debounceMs ?? DEFAULT_DEBOUNCE_MS;
   const now = options.now ?? (() => new Date());
 
@@ -86,6 +132,31 @@ export function registerAutoTitle(
     if (job) {
       inflight.delete(agentId);
       job.controller.abort();
+    }
+  }
+
+  async function syncBotWorkspaceTitle(
+    paseo: PluginHandlerContext["paseo"],
+    agent: { id: string; workspaceId?: string | null; metadata?: Readonly<Record<string, unknown>> | null },
+    title: string,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const botId = readMetadataString(agent.metadata, BOT_ID_METADATA_KEY);
+    const workspaceId = agent.workspaceId?.trim();
+    if (!botId || !workspaceId || !paseo.workspaces || typeof paseo.workspaces.ref !== "function") return;
+    try {
+      const workspace = await withAbort(paseo.workspaces.ref(workspaceId).refresh(), signal).catch(() => null);
+      if (!workspace || readMetadataString(workspace.metadata, BOT_ID_METADATA_KEY) !== botId) return;
+      const isDedicatedTopic = Boolean(readMetadataString(workspace.metadata, BOT_TOPIC_WORKSPACE_METADATA_KEY));
+      if (!isDedicatedTopic) {
+        const sole = await isSoleUnarchivedAgentInWorkspace(paseo, workspaceId, agent.id, signal);
+        if (!sole) return;
+      }
+      await applyWorkspaceTitleImpl(workspaceId, title, signal);
+    } catch (error) {
+      if (signal.aborted) return;
+      const message = error instanceof Error ? error.message : String(error);
+      console.warn("[auto-title] workspace rename failed", JSON.stringify({ agent: shortId(agent.id), workspace: workspaceId, error: message }));
     }
   }
 
@@ -184,6 +255,7 @@ export function registerAutoTitle(
       await applyTitleImpl(agentId, generated, signal);
       signal.throwIfAborted();
       await markTitledMetadata(paseo, agentId, generated);
+      await syncBotWorkspaceTitle(paseo, latestAgent, generated, signal);
       trace({ event: "applied", agent: tag, length: generated.length });
     } catch (error) {
       if (signal.aborted) return;
@@ -207,6 +279,8 @@ export function registerAutoTitle(
         if (direct) {
           await applyTitleImpl(agentId, direct, signal);
           await markTitledMetadata(paseo, agentId, direct);
+          const refreshed = await withAbort(paseo.agents.ref(agentId).refresh(), signal).catch(() => null);
+          if (refreshed?.agent) await syncBotWorkspaceTitle(paseo, refreshed.agent, direct, signal);
           return { ok: true, title: direct, error: null };
         }
 
@@ -222,6 +296,7 @@ export function registerAutoTitle(
         const generated = await generateTitleImpl(recent.messages, state.values, backendSettings, signal, now());
         await applyTitleImpl(agentId, generated, signal);
         await markTitledMetadata(paseo, agentId, generated);
+        if (recent.agent) await syncBotWorkspaceTitle(paseo, recent.agent, generated, signal);
         return { ok: true, title: generated, error: null };
       } catch (error) {
         const message = error instanceof PredictionError

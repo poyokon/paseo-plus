@@ -122,7 +122,7 @@ export async function handoffBotThread(
       const { model: _model, ...config } = runtime;
       created = await paseo.workspaces.ref(workspaceId).agents.create({
         agentId: nextAgentId,
-        title: threadTitle ? `${bot.name} · ${threadTitle}` : bot.name,
+        ...(threadTitle ? { title: `${bot.name} · ${threadTitle}` } : {}),
         metadata: { [BOT_ID_METADATA_KEY]: bot.id, [BOT_HANDOFF_METADATA_KEY]: handoffFile },
         config: { ...config, provider: botProviderModel(runtime) },
       });

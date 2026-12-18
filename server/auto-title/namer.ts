@@ -154,3 +154,30 @@ export async function applyAgentTitleViaCli(
     },
   );
 }
+
+export async function applyWorkspaceTitleViaCli(
+  workspaceId: string,
+  title: string,
+  signal: AbortSignal,
+): Promise<void> {
+  signal.throwIfAborted();
+  const cleanTitle = sanitizeAutoTitleText(title);
+  if (!cleanTitle) {
+    throw new PredictionError("工作区标题不能为空。");
+  }
+  const home = process.env.PASEO_HOME?.trim() || join(homedir(), ".paseo");
+  if (!isAbsolute(home)) {
+    throw new PredictionError("PASEO_HOME 必须是绝对路径。");
+  }
+  const cli = await resolvePaseoCli();
+  await runExecFile(
+    cli,
+    ["workspace", "rename", "--home", home, "--json", "--", workspaceId, cleanTitle],
+    {
+      timeout: CLI_TIMEOUT_MS,
+      maxBuffer: 512 * 1024,
+      windowsHide: true,
+      signal,
+    },
+  );
+}
