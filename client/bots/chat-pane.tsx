@@ -1,9 +1,9 @@
 import { HandoffModal } from "./handoff-modal";
 import type { PluginTheme } from "@getpaseo/plugin";
 import type { PluginHostProps } from "@getpaseo/plugin/client";
-import { copyText, FlatList, Markdown, ScrollView, StreamedText, TextInput, useToast } from "@getpaseo/plugin/client/ui";
+import { copyText, FlatList, Icon, Markdown, ScrollView, StreamedText, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import { Component, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { Text, View, type FlatList as NativeFlatList } from "react-native";
+import { Platform, Pressable, Text, View, type FlatList as NativeFlatList } from "react-native";
 import { botProviderModel, type BotRecord } from "../../shared/bots";
 import { QUICK_CHOICES_BLOCK_KIND, QUICK_CHOICES_TIMELINE_VERSION } from "../../shared/quick-choices";
 import { RICH_REPLY_BLOCK_KIND, RICH_REPLY_TIMELINE_VERSION } from "../../shared/rich-reply";
@@ -11,10 +11,11 @@ import { ConversationCard } from "../factory/conversation-card";
 import { QuickChoicesBlockItem } from "../quick-choices/card";
 import { RichReplyBlockItem } from "../rich-reply/card";
 import { Badge, Button, Card, Notice, row } from "../ui/primitives";
-import { alphaHex } from "../ui/tokens";
+import { alphaHex, font, radius, space } from "../ui/tokens";
 import { Composer } from "./composer";
 import { BotAvatar, BotIdentity, useBotAgent } from "./inbox-pane";
 import { ThreadPreview, type OpenAgent } from "./inspector-pane";
+import { formatBotRpcError } from "./model";
 import { useBotThread, type Bots } from "./store";
 import { contextUsage, displayRows, hasUnread, latestActivity, messageSegments, type BotHandle, type TimelineRow } from "./timeline";
 
@@ -24,11 +25,40 @@ class CardBoundary extends Component<{ children: ReactNode; fallback: ReactNode 
   render() { return this.state.failed ? this.props.fallback : this.props.children; }
 }
 
+const MONO_FONT = Platform.OS === "ios" ? "Menlo" : "monospace";
+
+function formatCompactTime(date: Date): string {
+  if (Number.isNaN(date.getTime())) return "";
+  const now = new Date();
+  const hh = String(date.getHours()).padStart(2, "0");
+  const mm = String(date.getMinutes()).padStart(2, "0");
+  const sameDay = date.getFullYear() === now.getFullYear() &&
+    date.getMonth() === now.getMonth() &&
+    date.getDate() === now.getDate();
+  if (sameDay) return `${hh}:${mm}`;
+  const md = `${date.getMonth() + 1}/${date.getDate()} ${hh}:${mm}`;
+  return date.getFullYear() === now.getFullYear() ? md : `${date.getFullYear()}/${md}`;
+}
+
+function CodeBlock({ theme, text, muted }: { theme: PluginTheme; text: string; muted?: boolean }) {
+  return <View style={{
+    backgroundColor: theme.colors.surface0, borderWidth: 1, borderColor: theme.colors.border,
+    borderRadius: radius.small, padding: space.sm, minWidth: 0,
+  }}>
+    <Text selectable style={{
+      color: muted ? theme.colors.foregroundMuted : theme.colors.foreground,
+      fontFamily: MONO_FONT, fontSize: font.small, lineHeight: 18,
+    }}>{text}</Text>
+  </View>;
+}
+
 function CollapsedBlock({ theme, title, children }: { theme: PluginTheme; title: string; children: ReactNode }) {
   const [open, setOpen] = useState(false);
-  return <View style={{ gap: 5 }}>
-    <Button theme={theme} size="sm" label={title} icon={open ? "ChevronDown" : "ChevronRight"} expanded={open}
-      onPress={() => setOpen(!open)} />
+  return <View style={{ gap: 5, minWidth: 0 }}>
+    <View style={{ alignItems: "flex-start" }}>
+      <Button theme={theme} size="sm" label={title} icon={open ? "ChevronDown" : "ChevronRight"} expanded={open}
+        onPress={() => setOpen(!open)} />
+    </View>
     {open && children}
   </View>;
 }
@@ -46,13 +76,13 @@ function Message({ entry, bot, surface, streaming, open, openRun, agentId, works
     const summary = detail.type === "shell" ? [detail.command, detail.output].filter(Boolean).join("\n\n")
       : "text" in detail ? detail.text : "filePath" in detail ? detail.filePath : null;
     return <CollapsedBlock theme={theme} title={`${detail.type === "shell" ? "终端" : "工具"} · ${item.name}`}>
-      <Text selectable style={{ color: theme.colors.foregroundMuted }}>{summary || toolStatuses[item.status]}</Text>
+      <CodeBlock theme={theme} text={summary || toolStatuses[item.status]} muted={!summary} />
     </CollapsedBlock>;
   }
   if (item.type === "error" || item.type === "notification") return <Notice theme={theme} message={item.message} tone={item.type === "error" ? "danger" : "muted"} />;
   if (item.type !== "assistant_message" && item.type !== "user_message") return null;
   const user = item.type === "user_message";
-  return <View style={{ flexDirection: "row", gap: 8, alignItems: "flex-start", justifyContent: user ? "flex-end" : "flex-start" }}>
+  return <View style={{ flexDirection: "row", gap: 8, minWidth: 0, alignItems: "flex-start", justifyContent: user ? "flex-end" : "flex-start" }}>
     {!user && <BotAvatar bot={bot} size={30} />}
     <View style={{ maxWidth: user ? "84%" : "88%", minWidth: 0, gap: 5 }}>
       <View style={{ padding: 11, gap: 5, borderRadius: 14,
@@ -62,7 +92,7 @@ function Message({ entry, bot, surface, streaming, open, openRun, agentId, works
             ? <StreamedText key={index} text={part.text} phase="streaming" style={{ color: theme.colors.foreground }} />
             : <Markdown key={index}>{part.text}</Markdown>;
           if (part.kind === "shell") return <CollapsedBlock key={index} theme={theme} title="终端代码">
-            <Text selectable style={{ color: theme.colors.foreground }}>{part.text}</Text>
+            <CodeBlock theme={theme} text={part.text} />
           </CollapsedBlock>;
           if (part.kind === "factory") {
             const fallback = <Button theme={theme} size="sm" label="打开工厂任务" onPress={() => openRun(part.runId)} />;
@@ -88,10 +118,20 @@ function Message({ entry, bot, surface, streaming, open, openRun, agentId, works
           </CardBoundary>;
         })}
       </View>
-      <View style={{ ...row, justifyContent: user ? "flex-end" : "flex-start" }}>
-        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>{timestamp.toLocaleString("zh-CN")}</Text>
-        {!!item.text && <Button theme={theme} variant="ghost" size="sm" label="" icon="Copy" accessibilityLabel="复制消息"
-          onPress={() => void copyText(item.text).then(() => toast.show("已复制")).catch(() => toast.error("无法复制消息"))} />}
+      <View style={{ ...row, flexWrap: "nowrap", minWidth: 0, gap: 6, justifyContent: user ? "flex-end" : "flex-start", paddingHorizontal: 2 }}>
+        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11, fontVariant: ["tabular-nums"] }}>
+          {formatCompactTime(timestamp)}
+        </Text>
+        {!!item.text && <Pressable accessibilityRole="button" accessibilityLabel="复制消息" hitSlop={6}
+          onPress={() => void copyText(item.text).then(() => toast.show("已复制")).catch(() => toast.error("无法复制消息"))}
+          style={({ pressed }) => ({
+            flexDirection: "row", alignItems: "center", gap: 3,
+            paddingHorizontal: 5, paddingVertical: 2, borderRadius: radius.small,
+            backgroundColor: pressed ? theme.colors.surface2 : "transparent",
+            opacity: pressed ? 0.65 : 0.75,
+          })}>
+          <Icon name="Copy" size={12} color={theme.colors.foregroundMuted} />
+        </Pressable>}
       </View>
     </View>
   </View>;
@@ -116,7 +156,7 @@ function PermissionCard({ request, handle, theme, open }: {
     } catch (failure) {
       submitted.current = false;
       setBusy(false);
-      setError(failure instanceof Error ? failure.message : "审批提交失败");
+      setError(formatBotRpcError(failure, "审批提交失败"));
     }
   }
   const actions = request.actions?.length ? request.actions : null;
@@ -124,7 +164,7 @@ function PermissionCard({ request, handle, theme, open }: {
   return <Card theme={theme} compact color={theme.colors.statusWarning}>
     <Text style={{ color: theme.colors.foreground, fontWeight: "700" }}>待审批 · {request.title || request.name}</Text>
     {!!request.description && <Text selectable style={{ color: theme.colors.foregroundMuted }}>{request.description}</Text>}
-    {request.detail?.type === "shell" && <Text selectable style={{ color: theme.colors.foreground }}>{request.detail.command}</Text>}
+    {request.detail?.type === "shell" && <CodeBlock theme={theme} text={request.detail.command} />}
     {error && <Notice theme={theme} message={error} tone="danger" />}
     <View style={row}>
       {request.kind !== "question" && actions?.map((action) => <Button key={action.id} theme={theme} label={action.label}
@@ -176,33 +216,38 @@ export function ChatPane({ bot, hostId, handle, surface, visible, markRead, hand
 
   return <View style={{ flex: 1, minWidth: 0, minHeight: 0 }}>
     <View style={{ padding: 12, gap: 8, borderBottomWidth: 1, borderColor: theme.colors.border }}>
-      <View style={row}>
-        {onBack && <Button theme={theme} label="" icon="ChevronLeft" accessibilityLabel="返回收件箱" onPress={onBack} />}
-        <BotIdentity bot={bot} theme={theme} />
-        <Button theme={theme} label="" size="sm" icon="Pencil" accessibilityLabel="编辑 Bot" onPress={onEdit} />
-        {open && <Button theme={theme} label="" size="sm" icon="ExternalLink" accessibilityLabel="打开原生会话" onPress={open} />}
-        <Button theme={theme} label="" size="sm" icon="PanelRight" accessibilityLabel="切换 Bot 档案"
-          expanded={inspectorOpen} onPress={onInspector} />
+      <View style={{ ...row, flexWrap: "nowrap", minWidth: 0 }}>
+        {onBack && <Button theme={theme} size="sm" variant="ghost" label="列表" icon="PanelLeft"
+          accessibilityLabel="返回收件箱" onPress={onBack} />}
+        <BotIdentity bot={bot} theme={theme} roleLines={1} />
+        <View style={{ ...row, flexWrap: "nowrap", gap: 4, flexShrink: 0 }}>
+          <Button theme={theme} label="" size="sm" variant="ghost" icon="Pencil" accessibilityLabel="编辑 Bot" onPress={onEdit} />
+          {open && <Button theme={theme} label="" size="sm" variant="ghost" icon="ExternalLink" accessibilityLabel="打开原生会话" onPress={open} />}
+          <Button theme={theme} label="" size="sm" variant="ghost" icon="PanelRight"
+            accessibilityLabel={inspectorOpen ? "收起会话详情" : "展开会话详情"}
+            selected={inspectorOpen} expanded={inspectorOpen} onPress={onInspector} />
+        </View>
       </View>
-      <View style={row}>
+      <View style={{ ...row, minWidth: 0 }}>
         <Badge theme={theme} label={botProviderModel({
           provider: thread.agent?.provider ?? bot.runtime.provider,
           model: thread.agent?.model ?? bot.runtime.model,
         })} />
-        {usage && <View style={{ ...row, flex: 1, flexWrap: "nowrap" }} accessibilityRole="progressbar"
+        {usage && <View style={{ ...row, flex: 1, minWidth: 0, flexWrap: "nowrap" }} accessibilityRole="progressbar"
           accessibilityLabel="上下文占用" accessibilityValue={{ text: `${usage.percent}%` }}>
-          <View style={{ flex: 1, height: 5, borderRadius: 4, backgroundColor: theme.colors.surface2 }}>
+          <View style={{ flex: 1, minWidth: 40, height: 5, borderRadius: 4, backgroundColor: theme.colors.surface2 }}>
             <View style={{ width: `${Math.min(100, usage.percent)}%`, height: 5, borderRadius: 4,
               backgroundColor: warn ? theme.colors.statusWarning : bot.avatar.accent }} />
           </View>
-          <Text style={{ color: theme.colors.foregroundMuted }}>{usage.percent}%</Text>
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: font.small, fontVariant: ["tabular-nums"], flexShrink: 0 }}>
+            {usage.percent}%
+          </Text>
         </View>}
       </View>
-      {warn && <View style={row}>
-        <Notice theme={theme} tone="warning" message="上下文接近上限。" />
+      {warn && <Notice theme={theme} tone="warning" message="上下文接近上限，建议换线程继续对话。">
         {requestHandoff && <Button theme={theme} size="sm" label="续命换线程" onPress={requestHandoff} />}
-      </View>}
-      {thread.error && <Notice theme={theme} tone="danger" message={thread.error} />}
+      </Notice>}
+      {thread.error && <Notice theme={theme} tone="danger" message={formatBotRpcError(thread.error, "无法读取会话消息")} />}
       {readError && <Notice theme={theme} tone="danger" message="已读状态保存失败，可刷新时间线后重试。" />}
     </View>
     <FlatList ref={list} style={{ flex: 1 }} contentContainerStyle={{ padding: 14, gap: 12 }}
@@ -215,18 +260,26 @@ export function ChatPane({ bot, hostId, handle, surface, visible, markRead, hand
       }}
       onContentSizeChange={() => { if (atTail && !thread.loading && rows.length) list.current?.scrollToEnd({ animated: false }); }}
       ListHeaderComponent={<View style={{ gap: 8 }}>
-        {!!past.length && <Button theme={theme} label={showHistory ? "收起更早线程记录" : "查看更早线程记录"} size="sm"
-          expanded={showHistory} onPress={() => { setAtTail(false); setShowHistory(!showHistory); }} />}
+        {!!past.length && <View style={{ alignItems: "flex-start" }}>
+          <Button theme={theme} label={showHistory ? "收起更早线程记录" : "查看更早线程记录"} size="sm"
+            expanded={showHistory} onPress={() => { setAtTail(false); setShowHistory(!showHistory); }} />
+        </View>}
         {showHistory && past.map((entry) => <ThreadPreview key={entry.agentId} thread={entry} hostId={hostId} theme={theme} openAgent={openAgent} />)}
-        {thread.timeline.hasOlder && <Button theme={theme} label="加载更早消息" size="sm" disabled={thread.loading}
-          onPress={() => { setAtTail(false); void thread.older(); }} />}
+        {thread.timeline.hasOlder && <View style={{ alignItems: "flex-start" }}>
+          <Button theme={theme} label="加载更早消息" size="sm" disabled={thread.loading}
+            onPress={() => { setAtTail(false); void thread.older(); }} />
+        </View>}
       </View>}
       ListEmptyComponent={thread.loading ? <Notice theme={theme} message="正在读取消息…" />
-        : !thread.error ? <Card theme={theme} color={bot.avatar.accent}>
-          <BotIdentity bot={bot} theme={theme} />
-          <Text style={{ color: theme.colors.foreground }}>{bot.persona.greeting || `你好，我是 ${bot.name}。`}</Text>
-          <Button theme={theme} label="开始对话" variant="primary" onPress={() => input.current?.focus()} />
-        </Card> : null}
+        : !thread.error ? <View style={{ width: "100%", maxWidth: 420, alignSelf: "center", marginTop: 24 }}>
+          <Card theme={theme} color={bot.avatar.accent}>
+            <BotIdentity bot={bot} theme={theme} />
+            <Text style={{ color: theme.colors.foreground, lineHeight: 21 }}>{bot.persona.greeting || `你好，我是 ${bot.name}。`}</Text>
+            <View style={{ alignItems: "flex-start" }}>
+              <Button theme={theme} label="开始对话" variant="primary" onPress={() => input.current?.focus()} />
+            </View>
+          </Card>
+        </View> : null}
       renderItem={({ item }) => <Message entry={item} bot={bot} surface={surface} open={open} openRun={openRun}
         agentId={handle?.id ?? ""} workspaceId={thread.agent?.workspaceId ?? bot.activeWorkspaceId}
         streaming={item.seqEnd === thread.timeline.liveAssistantSeq &&
@@ -239,14 +292,15 @@ export function ChatPane({ bot, hostId, handle, surface, visible, markRead, hand
       contentContainerStyle={{ padding: 10, gap: 8 }}>
       {thread.agent.pendingPermissions.map((request) => <PermissionCard key={request.id} request={request} handle={handle} theme={theme} open={open} />)}
     </ScrollView>}
-    <Composer theme={theme} handle={handle} thread={thread} ensure={ensure} open={open} edit={onEdit} handoff={requestHandoff} startRef={input} />
+    <Composer theme={theme} handle={handle} thread={thread} ensure={ensure} handoff={requestHandoff} startRef={input} />
     {showHandoff && <HandoffModal key={bot.activeAgentId} bot={bot} theme={theme} handoff={handoff}
       currentRuntime={{
         ...bot.runtime, provider: thread.agent?.provider ?? bot.runtime.provider, model: thread.agent?.model ?? bot.runtime.model,
         thinkingOptionId: thread.agent ? thread.agent.thinkingOptionId ?? undefined : bot.runtime.thinkingOptionId,
         modeId: thread.agent ? thread.agent.currentModeId ?? undefined : bot.runtime.modeId,
       }}
-      threadBusy={thread.loading || thread.agent?.status === "running" || thread.agent?.status === "initializing" ||
+      threadLoading={thread.loading}
+      threadBusy={thread.agent?.status === "running" || thread.agent?.status === "initializing" ||
         Boolean(thread.agent?.activeTurn || thread.agent?.pendingPermissions?.length)}
       onClose={() => setShowHandoff(false)} />}
   </View>;

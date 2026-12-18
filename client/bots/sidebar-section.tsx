@@ -1,13 +1,15 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import { useAgent, useSettings, type PluginClientContext, type PluginSidebarItemProps, type PluginOpenScreenInput } from "@getpaseo/plugin/client";
 import { Icon, SidebarRow } from "@getpaseo/plugin/client/ui";
-import { useState } from "react";
-import { Pressable, Switch, Text, View } from "react-native";
+import { useState, type ReactNode } from "react";
+import { ActivityIndicator, Pressable, Text, View } from "react-native";
 import { botDraftSchema, botsSettings, type BotRecord } from "../../shared/bots";
-import { Button, StatusDot, row } from "../ui/primitives";
+import { Button, Card, Notice, StatusDot, row } from "../ui/primitives";
+import { font, radius, space } from "../ui/tokens";
 import { AdoptModal } from "./adopt-modal";
 import { BotEditorModal } from "./bot-editor-modal";
-import { botStatus, newBotDraft, sortBots } from "./model";
+import { BotAvatar } from "./inbox-pane";
+import { botStatus, formatBotRpcError, newBotDraft, sortBots } from "./model";
 import { useBots, type Bots } from "./store";
 
 export const BOTS_SCREEN_ID = "bots";
@@ -27,41 +29,45 @@ export function openBotThread(
   }
 }
 
-function BotRow({ bot, hostId, theme, onOpen, onEdit, busy }: {
-  bot: BotRecord; hostId: string; theme: PluginTheme; onOpen?: () => void; onEdit: () => void; busy: boolean;
+function BotRow({ bot, hostId, theme, onOpen, onEdit, busy, trailing }: {
+  bot: BotRecord; hostId: string; theme: PluginTheme; onOpen?: () => void; onEdit?: () => void;
+  busy: boolean; trailing?: ReactNode;
 }) {
   const status = useAgent(bot.activeAgentId ?? "", (agent) => agent.hostId === hostId ? agent.status : null);
   const state = botStatus(status);
   const { colors } = theme;
-  return <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+  return <View style={{ flexDirection: "row", alignItems: "center", minWidth: 0, gap: 4 }}>
     <Pressable accessibilityRole="button" accessibilityLabel={`${bot.name}，${state.label}`}
       accessibilityState={{ busy, disabled: !onOpen || busy }}
       disabled={!onOpen || busy} onPress={onOpen}
       style={({ pressed }) => ({
-        flex: 1, minHeight: 44, flexDirection: "row", alignItems: "center",
-        borderRadius: 8, gap: 8, paddingHorizontal: 6, backgroundColor: pressed ? colors.surface2 : "transparent",
+        flex: 1, minWidth: 0, minHeight: 40, flexDirection: "row", alignItems: "center",
+        borderRadius: radius.medium, gap: space.sm, paddingHorizontal: 6, paddingVertical: 4,
+        backgroundColor: pressed ? colors.surface2 : "transparent",
+        opacity: busy ? 0.55 : 1,
       })}>
-      <View style={{ width: 30, height: 30, borderRadius: 9, borderWidth: 1, borderColor: bot.avatar.accent,
-        justifyContent: "center", alignItems: "center" }}>
-        {bot.avatar.kind === "icon" ? <Icon name={bot.avatar.value} size={17} color={bot.avatar.accent} />
-          : <Text numberOfLines={1} style={{ color: bot.avatar.accent, fontWeight: "700" }}>{bot.avatar.value}</Text>}
-      </View>
-      <View style={{ flex: 1 }}>
-        <Text numberOfLines={1} style={{ color: colors.foreground, fontWeight: "600" }}>{bot.name}</Text>
-        {bot.roleTitle ? <Text numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: 12 }}>{bot.roleTitle}</Text> : null}
+      <BotAvatar bot={bot} size={28} />
+      <View style={{ flex: 1, minWidth: 0 }}>
+        <Text numberOfLines={1} style={{ color: colors.foreground, fontWeight: "600", fontSize: font.body }}>{bot.name}</Text>
+        {bot.roleTitle ? <Text numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: font.small }}>{bot.roleTitle}</Text> : null}
       </View>
       {bot.pinned && <Icon name="Pin" size={12} color={colors.foregroundMuted} />}
-      <StatusDot theme={theme} tone={state.tone} />
+      {busy ? <ActivityIndicator size="small" color={colors.accent} /> : <StatusDot theme={theme} tone={state.tone} />}
     </Pressable>
-    <Button theme={theme} label="" icon="Pencil" accessibilityLabel={`编辑 ${bot.name}`} size="sm" onPress={onEdit} />
+    {trailing}
+    {onEdit && <Button theme={theme} label="" variant="ghost" icon="Pencil"
+      accessibilityLabel={`编辑 ${bot.name}`} size="sm" onPress={onEdit} />}
   </View>;
 }
 
-export function BotsSection({ theme, store, open, hideThreads, setHideThreads, openScreen, workspaceLayout, management }: {
-  theme: PluginTheme; store: Bots; open?: Open; hideThreads?: boolean; setHideThreads?: (value: boolean) => void;
+export function BotsSection({ theme, store, open, openScreen, workspaceLayout, management, compact, showDivider, searchQuery }: {
+  theme: PluginTheme; store: Bots; open?: Open;
   openScreen: (input: PluginOpenScreenInput) => void;
   workspaceLayout: WorkspaceLayout;
   management?: { action?: string; agentId?: string; openSettings(): void };
+  compact?: boolean;
+  showDivider?: boolean;
+  searchQuery?: string;
 }) {
   const settings = useSettings(botsSettings);
   const [editor, setEditor] = useState<Editor>(
@@ -73,9 +79,10 @@ export function BotsSection({ theme, store, open, hideThreads, setHideThreads, o
   const bot = editor?.kind === "edit" ? store.bots.find((entry) => entry.id === editor.id) : undefined;
   const close = () => setEditor(null);
   const hostId = store.hostId;
+  const { colors } = theme;
 
-  const openChatroom = (id: string) =>
-    openScreen({ screenId: BOTS_SCREEN_ID, params: { botId: id, view: "chatroom" } });
+  const openChatroom = (id?: string) =>
+    openScreen({ screenId: BOTS_SCREEN_ID, params: id ? { botId: id, view: "chatroom" } : { view: "chatroom" } });
 
   async function openBot(id: string) {
     if ((!management && settings.status === "ready" && settings.values.openMode === "chatroom") || !open) {
@@ -89,38 +96,117 @@ export function BotsSection({ theme, store, open, hideThreads, setHideThreads, o
       const result = await store.ensure({ id });
       openBotThread(result, hostId, open, workspaceLayout);
     } catch (failure) {
-      setError(failure instanceof Error ? failure.message : "无法打开 Bot 会话");
+      setError(formatBotRpcError(failure, "无法打开 Bot 会话"));
     } finally {
       setOpening(null);
     }
   }
 
-  return <View style={{ paddingHorizontal: 10, paddingBottom: 8, gap: 4 }}>
-    <View style={row}>
-      {!management && <Button theme={theme} label="Bots" variant="ghost" size="sm" expanded={!collapsed}
-        icon={collapsed ? "ChevronRight" : "ChevronDown"} onPress={() => setCollapsed(!collapsed)} />}
-      {!collapsed && <>
-        <Button theme={theme} label="新建" size="sm" disabled={!hostId || !!store.error} onPress={() => setEditor({ kind: "create" })} />
-        <Button theme={theme} label="收编" size="sm" disabled={!hostId || !!store.error} onPress={() => setEditor({ kind: "adopt" })} />
-        {management && <Button theme={theme} label="打开设置" size="sm" onPress={management.openSettings} />}
-      </>}
-    </View>
-    {!collapsed && <>
-      {store.loading && <Text style={{ color: theme.colors.foregroundMuted }}>正在加载 Bots…</Text>}
-      {(store.error || error) && <Text accessibilityRole="alert" style={{ color: theme.colors.statusDanger }}>{store.error ?? error}</Text>}
-      {!store.loading && !store.error && !store.bots.length && <Text style={{ color: theme.colors.foregroundMuted }}>暂无 Bot</Text>}
-      {hostId && sortBots(store.bots).map((entry) => <View key={entry.id}>
-        <BotRow bot={entry} hostId={hostId} theme={theme} busy={opening === entry.id}
-          onOpen={() => void openBot(entry.id)} onEdit={() => setEditor({ kind: "edit", id: entry.id })} />
-        {management && <View style={{ alignItems: "flex-end" }}>
-          <Button theme={theme} label="独立聊天室" size="sm" variant="ghost" onPress={() => openChatroom(entry.id)} />
-        </View>}
-      </View>)}
-      {setHideThreads && <View style={row}>
-        <Switch value={hideThreads} onValueChange={setHideThreads} accessibilityLabel="在普通工作区列表中隐藏 Bot 线程" />
-        <Text style={{ color: theme.colors.foregroundMuted, flexShrink: 1 }}>隐藏仅含 Bot 线程的工作区</Text>
+  const term = (searchQuery ?? "").trim().toLowerCase();
+  const isSearching = !management && term.length > 0;
+  const sorted = sortBots(store.bots);
+  const visibleBots = isSearching
+    ? sorted.filter((entry) => `${entry.name} ${entry.roleTitle}`.toLowerCase().includes(term))
+    : sorted;
+  const isCollapsed = !management && collapsed && !isSearching;
+  const disabledActions = !hostId || !!store.error;
+
+  if (isSearching && visibleBots.length === 0) return null;
+
+  return <View style={management ? { gap: 10 } : { paddingBottom: 4 }}>
+    {management ? <View style={row}>
+      <Button theme={theme} label="新建 Bot" icon="Plus" size="sm" variant="primary"
+        disabled={disabledActions} onPress={() => setEditor({ kind: "create" })} />
+      <Button theme={theme} label="收编会话" icon="UserPlus" size="sm"
+        disabled={disabledActions} onPress={() => setEditor({ kind: "adopt" })} />
+      <Button theme={theme} label="独立聊天室" icon="MessageSquare" size="sm" variant="ghost"
+        onPress={() => openChatroom()} />
+      <Button theme={theme} label="设置" icon="Settings" size="sm" variant="ghost"
+        onPress={management.openSettings} />
+    </View> : <View style={{
+      flexDirection: "row", alignItems: "center",
+      minHeight: compact ? 34 : 28,
+      paddingLeft: 10, paddingRight: 6, paddingVertical: 2,
+      marginHorizontal: 4, borderRadius: radius.medium, gap: space.xs,
+    }}>
+      <Pressable accessibilityRole="button"
+        accessibilityLabel={`${isCollapsed ? "展开" : "折叠"} Bots，共 ${visibleBots.length} 个`}
+        accessibilityState={{ expanded: !isCollapsed }}
+        onPress={() => setCollapsed(!collapsed)}
+        style={({ pressed }) => ({
+          flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center",
+          gap: space.sm, minHeight: compact ? 30 : 24, borderRadius: radius.small,
+          backgroundColor: pressed ? colors.surface2 : "transparent",
+        })}>
+        <Icon name={isCollapsed ? "ChevronRight" : "ChevronDown"} size={13} color={colors.foregroundMuted} />
+        <Icon name="Bot" size={13} color={colors.accent} />
+        <Text accessibilityRole="header" numberOfLines={1} style={{
+          color: colors.foreground, fontSize: font.small, fontWeight: "600", lineHeight: 16, flex: 1, minWidth: 0,
+        }}>Bots</Text>
+        <View style={{
+          minWidth: 20, paddingHorizontal: 6, height: 18, borderRadius: radius.medium,
+          backgroundColor: colors.surface1, alignItems: "center", justifyContent: "center",
+        }}>
+          <Text style={{
+            color: colors.foregroundMuted, fontSize: font.small, fontWeight: "600", fontVariant: ["tabular-nums"],
+          }}>{visibleBots.length}</Text>
+        </View>
+      </Pressable>
+      <Pressable accessibilityRole="button" accessibilityLabel="新建 Bot" disabled={disabledActions} hitSlop={4}
+        onPress={() => setEditor({ kind: "create" })}
+        style={({ pressed }) => ({
+          width: 26, height: 26, borderRadius: radius.small, alignItems: "center", justifyContent: "center",
+          backgroundColor: pressed ? colors.surface2 : "transparent",
+          opacity: disabledActions ? 0.4 : 1,
+        })}>
+        <Icon name="Plus" size={14} color={colors.foregroundMuted} />
+      </Pressable>
+      <Pressable accessibilityRole="button" accessibilityLabel="收编会话为 Bot" disabled={disabledActions} hitSlop={4}
+        onPress={() => setEditor({ kind: "adopt" })}
+        style={({ pressed }) => ({
+          width: 26, height: 26, borderRadius: radius.small, alignItems: "center", justifyContent: "center",
+          backgroundColor: pressed ? colors.surface2 : "transparent",
+          opacity: disabledActions ? 0.4 : 1,
+        })}>
+        <Icon name="UserPlus" size={13} color={colors.foregroundMuted} />
+      </Pressable>
+    </View>}
+    {!isCollapsed && <View style={management ? { gap: 8 } : { paddingHorizontal: 6, gap: 2 }}>
+      {store.loading && <Text style={{ color: colors.foregroundMuted, fontSize: font.small, paddingHorizontal: 6, paddingVertical: 4 }}>
+        正在加载 Bots…
+      </Text>}
+      {store.error && <View style={{ paddingVertical: 2 }}>
+        <Notice theme={theme} tone="danger" message={formatBotRpcError(store.error, "无法加载 Bot 列表")} />
       </View>}
-    </>}
+      {error && <View style={{ paddingVertical: 2 }}>
+        <Notice theme={theme} tone="danger" message={error}>
+          <Button theme={theme} size="sm" variant="ghost" label="关闭" onPress={() => setError(null)} />
+        </Notice>
+      </View>}
+      {!store.loading && !store.error && !visibleBots.length && (management
+        ? <Notice theme={theme} message="暂无 Bot。点击上方「新建 Bot」或「收编会话」开始。" />
+        : <Text style={{ color: colors.foregroundMuted, fontSize: font.small, paddingHorizontal: 10, paddingVertical: 4 }}>
+          暂无 Bot
+        </Text>)}
+      {hostId && visibleBots.map((entry) => management ? (
+        <Card key={entry.id} theme={theme} compact style={{ borderWidth: 1, borderColor: colors.border }}>
+          <BotRow bot={entry} hostId={hostId} theme={theme} busy={opening === entry.id}
+            onOpen={() => void openBot(entry.id)}
+            trailing={<View style={{ flexDirection: "row", alignItems: "center", gap: 4, flexShrink: 0 }}>
+              <Button theme={theme} label="聊天室" icon="MessageSquare" size="sm"
+                onPress={() => openChatroom(entry.id)} />
+              <Button theme={theme} label="" variant="ghost" icon="Pencil" size="sm"
+                accessibilityLabel={`编辑 ${entry.name}`} onPress={() => setEditor({ kind: "edit", id: entry.id })} />
+            </View>} />
+        </Card>
+      ) : (
+        <BotRow key={entry.id} bot={entry} hostId={hostId} theme={theme} busy={opening === entry.id}
+          onOpen={() => void openBot(entry.id)} onEdit={() => setEditor({ kind: "edit", id: entry.id })} />
+      ))}
+    </View>}
+    {!management && showDivider && <View style={{
+      height: 1, backgroundColor: colors.border, marginHorizontal: 10, marginTop: 6,
+    }} />}
     {hostId && editor?.kind === "adopt" && <AdoptModal theme={theme} store={store} hostId={hostId}
       initialAgentId={management?.agentId} onClose={close} />}
     {hostId && (editor?.kind === "create" || bot) && <BotEditorModal key={bot?.id ?? "new"} theme={theme}
@@ -134,6 +220,6 @@ export function BotsSection({ theme, store, open, hideThreads, setHideThreads, o
 }
 
 export function BotsSidebarItem({ currentScreen, openScreen }: PluginSidebarItemProps) {
-  return <SidebarRow label="Bots" icon="Sparkles" active={currentScreen?.screenId === BOTS_SCREEN_ID}
+  return <SidebarRow label="Bots" icon="Bot" active={currentScreen?.screenId === BOTS_SCREEN_ID}
     onPress={() => openScreen({ screenId: BOTS_SCREEN_ID })} />;
 }

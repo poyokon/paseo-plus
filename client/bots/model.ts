@@ -57,3 +57,55 @@ export function botStatus(status: string | null | undefined) {
   if (status === "error") return { label: "在线，有错误", tone: "danger" } as const;
   return { label: "待命", tone: "muted" } as const;
 }
+
+export const BOT_AUTONOMY_LABELS: Record<BotRecord["autonomy"]["mode"], string> = {
+  confirm_each_action: "逐项确认",
+  report_only: "仅汇报",
+  internal_autonomous: "内部自主",
+  custom: "自定义",
+};
+
+export function formatBotRpcError(error: unknown, fallback = "操作失败，请稍后重试。"): string {
+  const raw = typeof error === "string"
+    ? error
+    : error instanceof Error
+      ? error.message
+      : typeof error === "object" && error !== null && "message" in error && typeof error.message === "string"
+        ? error.message
+        : "";
+  let message = raw.trim();
+  while (/^(?:Error|Request failed):\s*/i.test(message)) {
+    message = message.replace(/^(?:Error|Request failed):\s*/i, "").trim();
+  }
+  while (/(?:^|\s)(?:requestType|requestId|code)=\S+\s*$/.test(message)) {
+    message = message.replace(/(?:^|\s)(?:requestType|requestId|code)=\S+\s*$/, "").trim();
+  }
+  message = message.replace(/\s*\((?:requestType|requestId|code)=[^)]*\)\s*$/g, "").trim();
+  return message || fallback;
+}
+
+const CLOCK_PATTERN = /^(?:([01]\d)|2([0-3])):([0-5]\d)$/;
+
+function shiftClockTime(value: string, deltaMinutes: number): string | null {
+  if (!CLOCK_PATTERN.test(value.trim())) return null;
+  const [hours, minutes] = value.trim().split(":").map(Number);
+  const total = (((hours * 60 + minutes + deltaMinutes) % 1440) + 1440) % 1440;
+  return `${String(Math.floor(total / 60)).padStart(2, "0")}:${String(total % 60).padStart(2, "0")}`;
+}
+
+export function localClockToUtc(value: string, offsetMinutes = new Date().getTimezoneOffset()): string | null {
+  return shiftClockTime(value, offsetMinutes);
+}
+
+export function utcClockToLocal(value: string, offsetMinutes = new Date().getTimezoneOffset()): string | null {
+  return shiftClockTime(value, -offsetMinutes);
+}
+
+export function formatUtcOffsetLabel(offsetMinutes = new Date().getTimezoneOffset()): string {
+  if (offsetMinutes === 0) return "UTC";
+  const sign = offsetMinutes < 0 ? "+" : "-";
+  const abs = Math.abs(offsetMinutes);
+  const hours = Math.floor(abs / 60);
+  const minutes = abs % 60;
+  return minutes === 0 ? `UTC${sign}${hours}` : `UTC${sign}${hours}:${String(minutes).padStart(2, "0")}`;
+}

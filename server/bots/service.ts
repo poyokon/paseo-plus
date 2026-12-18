@@ -62,6 +62,23 @@ function usable(agent: { archivedAt?: string | null; status: string } | undefine
   return Boolean(agent && !agent.archivedAt && agent.status !== "closed");
 }
 
+async function ensureProviderConfigured(rawProvider: string, paseo: Paseo): Promise<void> {
+  if (typeof paseo.providers?.snapshot !== "function") return;
+  let snapshot;
+  try {
+    snapshot = await paseo.providers.snapshot();
+  } catch {
+    return;
+  }
+  if (!snapshot || snapshot.notModified || !Array.isArray(snapshot.entries) ||
+      (snapshot.entries.length === 0 && snapshot.compactSnapshot)) return;
+  const provider = rawProvider.split("/")[0];
+  const entry = snapshot.entries.find((item) => item.provider === provider);
+  if (!entry || entry.enabled === false || entry.status === "unavailable") {
+    throw new Error(`模型提供者「${rawProvider}」尚未配置，请先在设置中配置或在编辑 Bot 时更换模型。`);
+  }
+}
+
 interface BotServiceOptions extends HandoffOptions {
   readSettings?(): Promise<BotsSettingsValues>;
   claimFactoryRuns?(agentId: string, botId: string): Promise<void>;
@@ -273,6 +290,7 @@ export class BotService {
         }
       }
 
+      await ensureProviderConfigured(bot.runtime.provider, paseo);
       const workspaceId = await this.resolveWorkspace(bot, paseo);
 
       const threadSeed = ["bot-thread", bot.id, bot.activeAgentId ?? "", workspaceId];

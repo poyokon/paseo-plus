@@ -34,8 +34,16 @@ function mockHost() {
   const idempotencyKeys = new Map<string, string>();
   let afterCreate: (() => Promise<void>) | undefined;
   let metadataError: Error | undefined;
+  let readProvidersSnapshot: (() => Promise<{
+    entries: Array<{ provider: string; status: "ready" | "loading" | "error" | "unavailable"; enabled?: boolean }>;
+    notModified?: boolean;
+    compactSnapshot?: object;
+  }>) | undefined = async () => ({ entries: [{ provider: "codex", status: "ready", enabled: true }] });
   const api = {
     hosts: { list: async () => ({ self: { serverId: "test-host" } }) },
+    get providers() {
+      return readProvidersSnapshot ? { snapshot: () => readProvidersSnapshot!() } : undefined;
+    },
     agents: {
       ref: (id: string) => ({
         refresh: async () => agents.has(id) ? { agent: agents.get(id) } : null,
@@ -89,6 +97,7 @@ function mockHost() {
     paseo: api as unknown as Paseo, agents, workspaces, projects, calls, idempotencyKeys,
     failMetadata: (error: Error) => { metadataError = error; },
     onAgentCreate: (callback?: () => Promise<void>) => { afterCreate = callback; },
+    setProvidersSnapshot: (callback: typeof readProvidersSnapshot) => { readProvidersSnapshot = callback; },
   };
 }
 
@@ -475,6 +484,56 @@ test("a delayed turn-before lookup cannot restore a completed inspection or repl
   registration.bridge.autonomy.markAutomatedTurn("agent", { botId: "bot", messageId: "queued", kind: "schedule" });
   assert.equal(registration.isInspection("agent"), false);
   await fire("after", "new");
+});
+
+test("ensure rejects unconfigured providers before creating a workspace", async (t) => {
+  const { service, paseo, calls, setProvidersSnapshot } = await fixture(t);
+  for (const entries of [
+    [{ provider: "codex", status: "ready" as const, enabled: true }],
+    [],
+    [{ provider: "openai", status: "ready" as const, enabled: false }],
+    [{ provider: "openai", status: "unavailable" as const, enabled: true }],
+  ]) {
+    setProvidersSnapshot(async () => ({ entries }));
+    const bot = await service.create(botDraftSchema.parse({
+      ...homeDraft,
+      runtime: { provider: "openai", model: "gpt-4o" },
+    }));
+    await assert.rejects(
+      service.ensure(bot.id, paseo),
+      { message: "模型提供者「openai」尚未配置，请先在设置中配置或在编辑 Bot 时更换模型。" },
+    );
+  }
+  assert.equal(calls.workspaces, 0);
+  assert.equal(calls.create, 0);
+
+  setProvidersSnapshot(async () => ({ entries: [{ provider: "codex", status: "ready", enabled: true }] }));
+  const configured = await service.create(botDraftSchema.parse({
+    ...homeDraft,
+    runtime: { provider: "codex/gpt-5", model: "gpt-5" },
+  }));
+  const opened = await service.ensure(configured.id, paseo);
+  assert.equal(calls.workspaces, 1);
+  assert.equal(calls.create, 1);
+
+  setProvidersSnapshot(async () => ({ entries: [] }));
+  assert.deepEqual(await service.ensure(configured.id, paseo), opened);
+
+  for (const callback of [
+    async () => ({ entries: [{ provider: "claude", status: "loading" as const, enabled: true }] }),
+    async () => ({ entries: [{ provider: "claude", status: "error" as const, enabled: true }] }),
+    async () => { throw new Error("transient probe failure"); },
+    undefined,
+  ]) {
+    setProvidersSnapshot(callback);
+    const bot = await service.create(botDraftSchema.parse({
+      ...homeDraft,
+      runtime: { provider: "claude", model: "sonnet" },
+    }));
+    await service.ensure(bot.id, paseo);
+  }
+  assert.equal(calls.workspaces, 5);
+  assert.equal(calls.create, 5);
 });
 
 test("a first turn-after event after reload completes a persisted inspection", async (t) => {

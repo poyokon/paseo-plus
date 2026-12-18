@@ -352,7 +352,7 @@ export default function contribute(client: PluginClientContext) {
   const removeBotsSettings = client.addSettingsScreen({
     id: "bots", title: "Bots", icon: "Bot", Component: BotsSettingsScreen,
   });
-  const removeBotsScreen = client.addScreen({ id: BOTS_SCREEN_ID, title: "Bot 管理台",
+  const removeBotsScreen = client.addScreen({ id: BOTS_SCREEN_ID, title: "Bots",
     Component: withFactoryStore(client, (props: Omit<Parameters<typeof BotsScreen>[0], "openScreen" | "openSettings" | "workspaceLayout">) =>
       <BotsScreen {...props} openScreen={openBotsScreen} openSettings={(id) => client.openSettings(id)}
         workspaceLayout={botWorkspaceLayout} />) });
