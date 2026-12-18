@@ -10148,94 +10148,180 @@ test("explicit resume reconciles late-pushed PR before spawning builder, while u
   assert.equal(reconcileCountForPaused, 0, "user-paused run must NOT trigger service-interrupted reconciliation");
 });
 
-test("idle recovery drops eight stale completions, including one that expires during refresh", async (t) => {
+test("idle recovery groups eight queued completions and filters each member", (t) =>
+  checkCompletionRecovery(t, "group"));
+
+test("idle recovery drops eight stale completions, including one that expires during refresh", (t) =>
+  checkCompletionRecovery(t, "single"));
+
+test("completion groups keep their message ID across shutdown and failure, then persist once", { timeout: 5_000 }, (t) =>
+  checkCompletionRecovery(t, "retry"));
+
+async function checkCompletionRecovery(t: TestContext, mode: "group" | "single" | "retry"): Promise<void> {
   const dir = await makeTempDir(t);
   const store = new FactoryStore(join(dir, "runs.json"));
-  const storage = createFileConversationNotificationStorage(join(dir, "notifications.json"));
+  const fileStorage = createFileConversationNotificationStorage(join(dir, "notifications.json"));
+  let writes = 0;
+  const storage: ConversationNotificationStorage = {
+    read: fileStorage.read,
+    async write(state) {
+      writes += 1;
+      await fileStorage.write(state);
+    },
+  };
   const start = Date.parse("2026-12-17T10:00:00.000Z");
   let ms = start;
   const now = () => new Date(ms).toISOString();
   const queue = new ConversationNotificationQueue({ storage, now, send: async () => "deferred" });
-  const runs = [];
-  for (let i = 0; i < 9; i += 1) {
-    if (i === 8) ms += 60_000;
+  const runs: FactoryRun[] = [];
+  const ids = Array.from({ length: 9 }, (_, i) => `completion-${i}`);
+  if (mode === "group") ids.push("deleted", "wrong-workspace", "wrong-origin", "other", "decision");
+  for (const [i, id] of ids.entries()) {
+    if (i === (mode === "single" ? 8 : 1)) ms += 60_000;
+    const originAgentId = id === "other" ? "other-lead" : "lead";
     const run = FactoryRunSchema.parse({
-      id: `completion-${i}`,
-      revision: 1,
+      id,
+      revision: id === "completion-1" ? 2 : 1,
       projectId: "proj",
       projectName: "Project",
-      workspaceId: `ws-completion-${i}`,
-      workspaceName: `ws-completion-${i}`,
+      workspaceId: `ws-${id}`,
+      workspaceName: `ws-${id}`,
       cwd: dir,
-      originAgentId: "lead",
-      originWorkspaceId: "ws-lead",
+      originAgentId: id === "wrong-origin" ? "different-lead" : originAgentId,
+      originWorkspaceId: id === "wrong-workspace" ? "different-workspace" : `ws-${originAgentId}`,
       title: "Offline fixture",
       requirement: "Completion notification fixture",
-      phase: "done",
-      status: "done",
+      phase: id === "decision" ? "prepare" : "done",
+      status: id === "decision" ? "needs_input" : "done",
       createdAt: now(),
       updatedAt: now(),
     });
     runs.push(run);
-    await queue.enqueue({
-      originAgentId: "lead", runId: run.id, revision: run.revision, event: "completed",
-    }, { deliverNow: false });
+    const event = id === "decision" ? "needs_decision" : "completed";
+    if (run.revision === 2) {
+      await queue.enqueue({ originAgentId, runId: id, revision: 1, event }, { deliverNow: false });
+    }
+    await queue.enqueue({ originAgentId, runId: id, revision: run.revision, event }, { deliverNow: false });
   }
   await queue.close();
   await store.save(runs);
   const history = await store.load();
 
-  const runner = new FactoryRunner({
-    settings: async () => DEFAULT_FACTORY_SETTINGS,
-    store,
-    hostChecks: createFakeHostChecks().manager,
-    conversationNotificationStorage: storage,
-    now,
-  });
-  t.after(() => runner.close());
+  const reopen = () => {
+    const runner = new FactoryRunner({
+      settings: async () => DEFAULT_FACTORY_SETTINGS,
+      store: new FactoryStore(store.filePath),
+      hostChecks: createFakeHostChecks().manager,
+      conversationNotificationStorage: storage,
+      now,
+    });
+    t.after(() => runner.close());
+    return runner;
+  };
+  let runner = reopen();
 
   let busy = true;
-  let idleRefreshes = 0;
-  const agent = () => ({ id: "lead", workspaceId: "ws-lead", status: busy ? "running" : "idle" });
+  let firstIdleRefresh = true;
+  const agent = (id: string) => ({ id, workspaceId: `ws-${id}`, status: busy ? "running" : "idle" });
   let releaseSupervisor: (() => void) | undefined;
-  const sent: string[] = [];
+  const sent: Array<{ id: string; message: string; messageId: string }> = [];
+  let signalSendStarted!: () => void;
+  const sendStarted = new Promise<void>((resolve) => { signalSendStarted = resolve; });
+  let sendMode = mode === "retry" ? "hang" : "success";
   const paseo = {
     agents: {
-      ref: () => ({
+      ref: (id: string) => ({
         refresh: async () => {
-          if (!busy && ++idleRefreshes === 1) {
+          if (!busy && firstIdleRefresh) {
+            firstIdleRefresh = false;
             await Promise.resolve();
             ms += 1;
+            if (mode === "group") {
+              assert.deepEqual((await runner.deleteRuns({ runIds: ["deleted"] })).deletedIds, ["deleted"]);
+            }
           }
-          return { agent: agent() };
+          return { agent: agent(id) };
         },
         subscribe: (listener: (update: { kind: string; agent: ReturnType<typeof agent> }) => void) => {
-          releaseSupervisor = () => listener({ kind: "upsert", agent: agent() });
-          return () => { releaseSupervisor = undefined; };
+          const wake = () => listener({ kind: "upsert", agent: agent(id) });
+          if (id === "lead") releaseSupervisor = wake;
+          return () => { if (releaseSupervisor === wake) releaseSupervisor = undefined; };
         },
-        send: async (message: string) => { sent.push(message); },
+        send: async (message: string, { messageId }: { messageId: string }) => {
+          sent.push({ id, message, messageId });
+          signalSendStarted();
+          if (sendMode === "hang") await new Promise(() => {});
+          if (sendMode === "fail") throw new Error("offline fixture send failure");
+        },
       }),
     },
   } as unknown as PaseoApi;
 
   await runner.flushConversationNotifications(paseo);
   const backlog = (await storage.read()) as ConversationNotificationState;
-  assert.equal(backlog.pending.length, 9);
-  assert.deepEqual(sent, []);
+  assert.equal(backlog.pending.length, ids.length);
+  assert.equal(sent.length, 0);
   assert.ok(releaseSupervisor);
 
   ms = start + 15 * 60_000 - 1;
   busy = false;
   releaseSupervisor();
   await Promise.resolve();
-  await runner.flushConversationNotifications();
-  await runner.flushConversationNotifications();
+  const draining = runner.flushConversationNotifications();
 
-  assert.equal(idleRefreshes, 2);
-  assert.equal(sent.length, 1);
-  assert.match(sent[0]!, /runId=completion-8\b/);
+  if (mode === "retry") {
+    await sendStarted;
+    await runner.close();
+    await draining;
+    assert.deepEqual(sent.map(({ id }) => id), ["lead"]);
+    let persisted = (await storage.read()) as ConversationNotificationState;
+    assert.equal(persisted.pending.length, 8);
+    assert.deepEqual(persisted.delivered, []);
+
+    sendMode = "fail";
+    runner = reopen();
+    await runner.flushConversationNotifications(paseo);
+    persisted = (await storage.read()) as ConversationNotificationState;
+    assert.equal(persisted.pending.length, 8);
+    assert.ok(persisted.pending.every(({ lastError }) => lastError === "offline fixture send failure"));
+    await runner.close();
+
+    sendMode = "success";
+    runner = reopen();
+    const writesBeforeSuccess = writes;
+    await runner.flushConversationNotifications(paseo);
+    assert.equal(writes - writesBeforeSuccess, 1);
+    assert.equal(sent.length, 3);
+    assert.deepEqual(sent, [sent[0], sent[0], sent[0]]);
+    await runner.close();
+
+    runner = reopen();
+    await runner.flushConversationNotifications(paseo);
+    assert.equal(sent.length, 3);
+  } else {
+    await draining;
+  }
+
+  if (mode === "single") {
+    const single = backlog.pending[8]!;
+    assert.deepEqual(sent, [{ id: "lead", message: single.message, messageId: single.messageId }]);
+  } else {
+    assert.equal(sent[0]?.id, "lead");
+    assert.equal(sent[0]?.message, "[软件工厂｜完成] 8 项任务已完成交付，请查看软件工厂任务卡片。\n注：本消息仅供状态汇报，不是启动或控制指令。");
+    if (mode === "group") {
+      assert.deepEqual(sent.slice(1), ["other", "decision"].map((runId) => {
+        const item = backlog.pending.find((entry) => entry.runId === runId)!;
+        return { id: item.originAgentId, message: item.message, messageId: item.messageId };
+      }));
+    }
+  }
+
   const saved = (await storage.read()) as ConversationNotificationState;
-  assert.deepEqual(saved.pending, []);
-  assert.deepEqual(saved.delivered.map(({ key }) => key), [backlog.pending[8]!.key]);
-  assert.deepEqual(await store.load(), history);
-});
+  const refused = mode === "group" ? ["wrong-workspace", "wrong-origin"] : [];
+  assert.deepEqual(saved.pending.map(({ runId }) => runId), refused);
+  assert.deepEqual(saved.delivered.map(({ key }) => key), backlog.pending
+    .slice(mode === "single" ? 8 : 1)
+    .filter(({ runId }) => !refused.includes(runId))
+    .map(({ key }) => key));
+  assert.deepEqual(await store.load(), history.filter(({ id }) => mode !== "group" || id !== "deleted"));
+}

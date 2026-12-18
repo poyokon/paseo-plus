@@ -87,6 +87,8 @@ export type ConversationNotificationStorage = {
   write: (state: ConversationNotificationState) => Promise<void>;
 };
 
+export type ConversationNotificationOutcome = void | "deferred" | "expired" | { error: unknown };
+
 export type ConversationNotificationSender = (
   item: ConversationNotificationItem,
 ) => Promise<void | "deferred" | "expired">;
@@ -94,6 +96,7 @@ export type ConversationNotificationSender = (
 export type ConversationNotificationQueueOptions = {
   storage: ConversationNotificationStorage;
   send: ConversationNotificationSender;
+  sendCompletions?: (items: ConversationNotificationItem[]) => Promise<Map<string, ConversationNotificationOutcome>>;
   now?: () => string;
   maxDeliveredHistory?: number;
   maxPending?: number;
@@ -358,6 +361,7 @@ export function createFileConversationNotificationStorage(
 export class ConversationNotificationQueue {
   private readonly storage: ConversationNotificationStorage;
   private readonly send: ConversationNotificationSender;
+  private readonly sendCompletions: ConversationNotificationQueueOptions["sendCompletions"];
   private readonly now: () => string;
   private readonly maxDeliveredHistory: number;
   private readonly maxPending: number;
@@ -375,6 +379,7 @@ export class ConversationNotificationQueue {
   constructor(options: ConversationNotificationQueueOptions) {
     this.storage = options.storage;
     this.send = options.send;
+    this.sendCompletions = options.sendCompletions;
     this.now = options.now ?? (() => new Date().toISOString());
     this.maxDeliveredHistory = normalizePositiveLimit(
       options.maxDeliveredHistory,
@@ -600,79 +605,83 @@ export class ConversationNotificationQueue {
     result: ConversationNotificationFlushResult;
     sentItems: Map<string, ConversationNotificationItem>;
   }> {
-    const batch = [...this.pending];
+    const batches: ConversationNotificationItem[][] = [];
+    const completions = new Map<string, ConversationNotificationItem[]>();
+    for (const item of this.pending) {
+      if (this.sendCompletions && item.event === "completed") {
+        const group = completions.get(item.originAgentId);
+        if (group) {
+          group.push(item);
+          continue;
+        }
+        const first = [item];
+        completions.set(item.originAgentId, first);
+        batches.push(first);
+      } else {
+        batches.push([item]);
+      }
+    }
+
     const sentKeys: string[] = [];
     const failedKeys: string[] = [];
     const sentItems = new Map<string, ConversationNotificationItem>();
-    let attempted = 0;
     let persistAttempted = false;
 
-    for (const current of batch) {
+    for (const batch of batches) {
       if (this.closed) break;
-      const liveIndex = this.pending.findIndex((entry) => entry.key === current.key);
-      if (liveIndex === -1) continue;
-      if (this.deliveredKeys.has(current.key)) {
-        this.pending.splice(liveIndex, 1);
-        this.dirty = true;
-        persistAttempted = true;
-        await this.tryPersistState();
-        continue;
-      }
-
       const attemptAt = this.now();
-      const liveItem = this.pending[liveIndex];
-      const attemptItem: ConversationNotificationItem = {
-        ...liveItem,
-        message: formatConversationNotificationMessage({
-          runId: liveItem.runId,
-          revision: liveItem.revision,
-          event: liveItem.event,
-        }),
-        attempts: liveItem.attempts + 1,
-        lastAttemptAt: attemptAt,
-      };
-
-      let sendSucceeded = false;
-      let sendError: unknown = null;
-      try {
-        const outcome = isExpiredCompletionNotification(liveItem, attemptAt)
-          ? "expired"
-          : await this.send(structuredClone(attemptItem));
-        if (outcome === "deferred") continue;
-        if (outcome === "expired") {
-          this.pending.splice(liveIndex, 1);
-          this.dirty = true;
-          persistAttempted = false;
+      const removed = new Set<string>();
+      const attempts: ConversationNotificationItem[] = [];
+      for (const item of batch) {
+        if (this.deliveredKeys.has(item.key) || isExpiredCompletionNotification(item, attemptAt)) {
+          removed.add(item.key);
           continue;
         }
-        sendSucceeded = true;
-      } catch (error) {
-        sendError = error;
+        attempts.push({ ...item, attempts: item.attempts + 1, lastAttemptAt: attemptAt });
       }
 
-      attempted += 1;
-      if (sendSucceeded) {
-        const removeIdx = this.pending.findIndex((entry) => entry.key === current.key);
-        if (removeIdx !== -1) {
-          this.pending.splice(removeIdx, 1);
+      let outcomes = new Map<string, ConversationNotificationOutcome>();
+      if (attempts.length > 0) {
+        try {
+          const items = structuredClone(attempts);
+          outcomes = this.sendCompletions && items.length > 1
+            ? await this.sendCompletions(items)
+            : new Map([[items[0].key, await this.send(items[0])]]);
+        } catch (error) {
+          outcomes = new Map(attempts.map(({ key }) => [key, { error }]));
         }
-        this.recordDelivered(current.key, this.now());
-        sentKeys.push(current.key);
-        sentItems.set(current.key, attemptItem);
-        this.dirty = true;
-        persistAttempted = true;
-        await this.tryPersistState();
-      } else {
-        const sanitizedError = sanitizeFailureReason(sendError);
-        const failIdx = this.pending.findIndex((entry) => entry.key === current.key);
-        if (failIdx !== -1) {
-          this.pending[failIdx] = {
-            ...attemptItem,
-            lastError: sanitizedError,
-          };
+      }
+
+      const failures = new Map<string, ConversationNotificationItem>();
+      const sentBeforeBatch = sentKeys.length;
+      const deliveredAt = this.now();
+      for (const item of attempts) {
+        if (!outcomes.has(item.key)) continue;
+        const outcome = outcomes.get(item.key);
+        if (outcome === "deferred") continue;
+        if (outcome) {
+          if (outcome === "expired") {
+            removed.add(item.key);
+          } else {
+            failures.set(item.key, { ...item, lastError: sanitizeFailureReason(outcome.error) });
+            failedKeys.push(item.key);
+          }
+          continue;
         }
-        failedKeys.push(current.key);
+        removed.add(item.key);
+        this.recordDelivered(item.key, deliveredAt);
+        sentKeys.push(item.key);
+        sentItems.set(item.key, item);
+      }
+
+      if (removed.size || failures.size) {
+        this.pending = this.pending
+          .filter(({ key }) => !removed.has(key))
+          .map((item) => failures.get(item.key) ?? item);
         this.dirty = true;
+        persistAttempted = false;
+      }
+      if (failures.size || sentKeys.length > sentBeforeBatch) {
         persistAttempted = true;
         await this.tryPersistState();
       }
@@ -684,7 +693,7 @@ export class ConversationNotificationQueue {
 
     return {
       result: {
-        attempted,
+        attempted: sentKeys.length + failedKeys.length,
         sent: sentKeys.length,
         failed: failedKeys.length,
         remaining: this.pending.length,
