@@ -22,20 +22,23 @@ const draft = botDraftSchema.parse({
 
 function mockHost() {
   const workspaces = new Map<string, {
-    id: string; projectId: string; metadata?: Record<string, unknown>; source?: { path: string };
+    id: string; projectId: string; archivingAt?: string; metadata?: Record<string, unknown>; source?: { path: string };
   }>([["project-workspace", { id: "project-workspace", projectId: "allowed" }]]);
   const agents = new Map<string, {
     id: string; workspaceId: string; status: string; archivedAt?: string; activeTurn?: object;
     metadata: Record<string, unknown>; labels?: Record<string, string>; timeline: string[];
   }>();
-  const calls = { reload: 0, create: 0, workspaces: 0, config: "" };
+  const calls = { metadata: 0, reload: 0, create: 0, workspaces: 0, config: "" };
   let afterCreate: (() => Promise<void>) | undefined;
+  let metadataError: Error | undefined;
   const api = {
     hosts: { list: async () => ({ self: { serverId: "test-host" } }) },
     agents: {
       ref: (id: string) => ({
         refresh: async () => agents.has(id) ? { agent: agents.get(id) } : null,
         setMetadata: async (patch: Record<string, unknown>) => {
+          calls.metadata++;
+          if (metadataError) throw metadataError;
           const target = agents.get(id);
           assert.ok(target);
           for (const [key, value] of Object.entries(patch)) {
@@ -69,6 +72,7 @@ function mockHost() {
   };
   return {
     paseo: api as unknown as Paseo, agents, workspaces, calls,
+    failMetadata: (error: Error) => { metadataError = error; },
     onAgentCreate: (callback?: () => Promise<void>) => { afterCreate = callback; },
   };
 }
@@ -152,21 +156,63 @@ test("adoption preserves history and workspace, skips busy reload and rejects du
   assert.equal(calls.reload, 1);
 });
 
-test("retries after a storage failure without creating duplicate sessions", async (t) => {
-  const { service, paseo, calls, file, onAgentCreate } = await fixture(t);
-  const bot = await service.create(draft);
-  const backup = file + ".backup";
-  onAgentCreate(async () => {
-    await rename(file, backup);
-    await mkdir(file);
+for (const state of ["idle", "closed", "archived"]) {
+  test(`retries after a storage failure with an orphaned ${state} session`, async (t) => {
+    const { service, paseo, agents, calls, file, onAgentCreate } = await fixture(t);
+    const bot = await service.create(draft);
+    const backup = file + ".backup";
+    onAgentCreate(async () => {
+      await rename(file, backup);
+      await mkdir(file);
+    });
+    await assert.rejects(service.ensure(bot.id, paseo));
+    await rm(file, { recursive: true });
+    await rename(backup, file);
+    onAgentCreate();
+    const [orphan] = agents.values();
+    orphan.status = state === "idle" ? "idle" : "closed";
+    if (state === "archived") orphan.archivedAt = new Date().toISOString();
+    const result = await service.ensure(bot.id, paseo);
+    assert.equal(calls.create, state === "archived" ? 2 : 1);
+    assert.equal(result.agentId === orphan.id, state !== "archived");
+    assert.equal((await service.list()).bots[0].activeAgentId, result.agentId);
+    assert.deepEqual(await service.ensure(bot.id, paseo), result);
   });
-  await assert.rejects(service.ensure(bot.id, paseo));
-  await rm(file, { recursive: true });
-  await rename(backup, file);
-  onAgentCreate();
-  const result = await service.ensure(bot.id, paseo);
+}
+
+test("does not create a thread in an archiving home workspace", async (t) => {
+  const { service, paseo, workspaces, agents, calls } = await fixture(t);
+  const bot = await service.create({ ...draft, scope: { mode: "home_only", projectIds: [] } });
+  const first = await service.ensure(bot.id, paseo);
+  agents.delete(first.agentId);
+  workspaces.get(first.workspaceId)!.archivingAt = new Date().toISOString();
+  await assert.rejects(service.ensure(bot.id, paseo), /正在归档/);
   assert.equal(calls.create, 1);
-  assert.equal((await service.list()).bots[0].activeAgentId, result.agentId);
+});
+
+test("adoption protects a closed active thread and allows replacing it after archival", async (t) => {
+  const { service, paseo, agents } = await fixture(t);
+  const bot = await service.create(draft);
+  const first = await service.ensure(bot.id, paseo);
+  const active = agents.get(first.agentId)!;
+  active.status = "closed";
+  agents.set("candidate", { id: "candidate", workspaceId: first.workspaceId, status: "idle", metadata: {}, timeline: [] });
+  const input = { id: bot.id, agentId: "candidate", reloadNow: false };
+  await assert.rejects(service.adopt(input, paseo), /已有活跃会话/);
+  active.archivedAt = new Date().toISOString();
+  const { bot: adopted } = await service.adopt(input, paseo);
+  assert.equal(adopted.activeAgentId, input.agentId);
+  assert.deepEqual(adopted.threads.map(({ agentId }) => agentId), [first.agentId, input.agentId]);
+});
+
+test("a failed metadata update does not trigger rollback", async (t) => {
+  const { service, paseo, agents, calls, failMetadata } = await fixture(t);
+  agents.set("candidate", { id: "candidate", workspaceId: "original", status: "idle", metadata: {}, timeline: [] });
+  const failure = new Error("metadata update failed");
+  failMetadata(failure);
+  await assert.rejects(service.adopt({ draft, agentId: "candidate", reloadNow: false }, paseo), (error) => error === failure);
+  assert.equal(calls.metadata, 1);
+  assert.deepEqual((await service.list()).bots, []);
 });
 
 test("registration serves an initial snapshot and releases subscribers on abort and unload", async (t) => {
@@ -200,4 +246,41 @@ test("registration serves an initial snapshot and releases subscribers on abort 
   assert.deepEqual(events, [0, 1]);
   await cleanup();
   assert.equal(removed, true);
+});
+
+test("subscription retries a failed host lookup and caches the recovered ID", async (t) => {
+  const { store, service, paseo } = await fixture(t);
+  type Server = Parameters<typeof registerBots>[0];
+  type Watch = (input: object, context: {
+    paseo: Paseo; signal: AbortSignal; push: (event: { hostId: string | null; error: string | null }) => void;
+  }) => void;
+  let watch!: Watch;
+  const server = {
+    addHook: () => () => {},
+    handle: (contract: { name: string }, callback: Watch) => { if (contract.name === "bots.watch") watch = callback; },
+  } as unknown as Server;
+  t.after(registerBots(server, store));
+  let lookups = 0;
+  const hostList = paseo.hosts.list;
+  paseo.hosts.list = async () => {
+    if (++lookups === 1) throw new Error("host disconnected");
+    return hostList();
+  };
+  const events: { hostId: string | null; error: string | null }[] = [];
+  const ready = new Promise<void>((resolve) => {
+    watch({}, { paseo, signal: new AbortController().signal, push: (event) => {
+      events.push({ hostId: event.hostId, error: event.error });
+      resolve();
+    } });
+  });
+  await ready;
+  await service.create(draft);
+  await service.create(draft);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.deepEqual(events, [
+    { hostId: null, error: "无法获取 Bot 所属主机" },
+    { hostId: "test-host", error: null },
+    { hostId: "test-host", error: null },
+  ]);
+  assert.equal(lookups, 2);
 });

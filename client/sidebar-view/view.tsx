@@ -24,6 +24,7 @@ import {
   buildSidebarProjection,
   classifySidebarEmptyState,
   collectFolderKeys,
+  countsForBotWorkspaceVisibility,
   compareByIndicatorSeverity,
   comparePinnedWorkspaces,
   compareProjectsForMode,
@@ -388,12 +389,12 @@ export function GroupedSidebarView(view: PluginSidebarViewProps) {
     hideBotThreads && agent.hostId === bots.hostId && botAgentIds.has(agent.id);
   const botThreadGroups = useAgents({
     hosts: hostFilter,
-    where: (agent) => ownedByBot(agent) && agent.status !== "closed" && !agent.background,
+    where: (agent) => ownedByBot(agent) && countsForBotWorkspaceVisibility(agent),
     groupBy: (agent) => agent.workspace.key,
   });
   const nonBotThreadGroups = useAgents({
     hosts: hostFilter,
-    where: (agent) => hideBotThreads && !ownedByBot(agent) && agent.status !== "closed" && !agent.background,
+    where: (agent) => hideBotThreads && !ownedByBot(agent) && countsForBotWorkspaceVisibility(agent),
     groupBy: (agent) => agent.workspace.key,
   });
   const hiddenBotWorkspaces = useMemo(() => botOnlyWorkspaceKeys(

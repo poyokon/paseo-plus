@@ -37,6 +37,15 @@ export function isAdoptable(agent: SidebarAgent, bots: readonly BotRecord[], own
     (!term || agent.id.toLowerCase().includes(term) || agent.title?.toLowerCase().includes(term) === true);
 }
 
+export function isVisibleUnarchivedAgent(agent: { id: string; archivedAt?: string | null }) {
+  return !agent.archivedAt;
+}
+
+export function idleAdoptionBots(bots: readonly BotRecord[], visibleAgents: readonly { id: string }[]) {
+  const visibleIds = new Set(visibleAgents.map(({ id }) => id));
+  return bots.filter(({ activeAgentId }) => !activeAgentId || !visibleIds.has(activeAgentId));
+}
+
 export function botOnlyWorkspaceKeys(owned: readonly string[], visible: readonly string[]): Set<string> {
   const ordinary = new Set(visible);
   return new Set(owned.filter((key) => !ordinary.has(key)));

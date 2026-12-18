@@ -4,7 +4,7 @@ import { registerLocalTs } from "../../test-support/local-ts.mjs";
 
 const loader = registerLocalTs();
 after(() => loader.deregister());
-const { botOnlyWorkspaceKeys, botOwnerIds, botStatus, isAdoptable, newBotDraft, sortBots } = await import("./model");
+const { botOnlyWorkspaceKeys, botOwnerIds, botStatus, idleAdoptionBots, isAdoptable, isVisibleUnarchivedAgent, newBotDraft, sortBots } = await import("./model");
 const { BOT_ID_METADATA_KEY, botRecordSchema } = await import("../../shared/bots");
 
 const date = new Date().toISOString();
@@ -34,4 +34,18 @@ test("adoption list searches titles and IDs, excludes protected and already boun
   assert.equal(isAdoptable({ ...current, metadata: { [BOT_ID_METADATA_KEY]: "deleted" } }, [bot], owned, ""), true);
   assert.equal(botStatus("running").label, "运行中");
   assert.equal(botStatus("idle").label, "空闲");
+});
+
+test("adoption targets include missing and archived active threads but exclude visible closed threads", () => {
+  const targets = [
+    bot,
+    { ...bot, id: "no-thread", activeAgentId: null },
+    { ...bot, id: "missing", activeAgentId: "missing-thread" },
+    { ...bot, id: "archived", activeAgentId: "archived-thread" },
+  ];
+  const visible = [
+    { id: "active", status: "closed", archivedAt: null },
+    { id: "archived-thread", status: "closed", archivedAt: date },
+  ].filter(isVisibleUnarchivedAgent);
+  assert.deepEqual(idleAdoptionBots(targets, visible).map(({ id }) => id), ["no-thread", "missing", "archived"]);
 });

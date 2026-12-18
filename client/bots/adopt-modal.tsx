@@ -5,7 +5,7 @@ import { useMemo, useState } from "react";
 import { Switch, Text, View } from "react-native";
 import { Button, SearchField, row } from "../ui/primitives";
 import { BotForm } from "./bot-editor-modal";
-import { botOwnerIds, isAdoptable, newBotDraft } from "./model";
+import { botOwnerIds, idleAdoptionBots, isAdoptable, isVisibleUnarchivedAgent, newBotDraft } from "./model";
 import type { Bots } from "./store";
 
 function AgentChoice({ reference, theme, select }: {
@@ -33,7 +33,9 @@ export function AdoptModal({ theme, store, hostId, initialAgentId, onClose }: {
   const selected = useAgent(selectedId ?? "", (agent) => agent);
   const agent = selected?.hostId === hostId && isAdoptable(selected, store.bots, owned, "") ? selected : null;
   const busyAgent = agent?.status === "running" || agent?.status === "initializing" || agent?.requiresAttention && agent.attentionReason === "permission";
-  const idleBots = store.bots.filter((bot) => !bot.activeAgentId);
+  const visibleAgents = useAgents({ hosts: [hostId], where: isVisibleUnarchivedAgent });
+  const idleBots = idleAdoptionBots(store.bots, visibleAgents);
+  const targetBot = idleBots.find((bot) => bot.id === targetBotId);
   const initial = newBotDraft();
   if (agent) {
     initial.name = (agent.title ?? "").slice(0, 80);
@@ -54,10 +56,10 @@ export function AdoptModal({ theme, store, hostId, initialAgentId, onClose }: {
   }
 
   function bind() {
-    if (!targetBotId || binding) return;
+    if (!targetBot || binding) return;
     setBinding(true);
     setError(null);
-    void adopt({ id: targetBotId }).then(onClose).catch((failure: unknown) => {
+    void adopt({ id: targetBot.id }).then(onClose).catch((failure: unknown) => {
       setError(failure instanceof Error ? failure.message : "收编失败");
     }).finally(() => setBinding(false));
   }
@@ -86,11 +88,11 @@ export function AdoptModal({ theme, store, hostId, initialAgentId, onClose }: {
             }} />
           </View>
           {idleBots.length > 0 && <View style={row}>
-            <Button theme={theme} size="sm" label="创建新 Bot" selected={!targetBotId} onPress={() => setTargetBotId(null)} />
+            <Button theme={theme} size="sm" label="创建新 Bot" selected={!targetBot} onPress={() => setTargetBotId(null)} />
             {idleBots.map((bot) => <Button key={bot.id} theme={theme} size="sm" label={`绑定 ${bot.name}`}
               selected={targetBotId === bot.id} onPress={() => setTargetBotId(bot.id)} />)}
           </View>}
-          {targetBotId ? <>
+          {targetBot ? <>
             {reloadControl}
             {error && <Text accessibilityRole="alert" style={{ color: theme.colors.statusDanger }}>{error}</Text>}
             <Button theme={theme} label="绑定会话" variant="primary" busy={binding} disabled={binding} onPress={bind} />

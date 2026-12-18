@@ -10,6 +10,7 @@ import { registerBotPrompt } from "./prompt";
 import { BotStore } from "./store";
 
 type Paseo = PluginHandlerContext["paseo"];
+const MAX_THREAD_ATTEMPTS = 32;
 const now = () => new Date().toISOString();
 
 function newBot(draft: BotDraft): BotRecord {
@@ -94,7 +95,9 @@ export class BotService {
       const existing = input.id ? findBot(bots, input.id) : null;
       if (existing?.activeAgentId && existing.activeAgentId !== agent.id) {
         const active = (await paseo.agents.ref(existing.activeAgentId).refresh())?.agent;
-        if (usable(active)) throw new Error("此 Bot 已有活跃会话");
+        if (active && !active.archivedAt && boundBotId(active) === existing.id) {
+          throw new Error("此 Bot 已有活跃会话");
+        }
       }
       const metadataId = boundBotId(agent);
       const owner = bots.find((entry) => entry.id === metadataId || entry.activeAgentId === agent.id ||
@@ -107,9 +110,10 @@ export class BotService {
         bots.push(target);
       }
       recordThread(target, agent.id, agent.workspaceId);
-      if (agent.metadata?.[BOT_ID_METADATA_KEY] !== target.id) {
-        rollback = () => handle.setMetadata({ [BOT_ID_METADATA_KEY]: agent.metadata?.[BOT_ID_METADATA_KEY] ?? null });
+      const previousBotId = agent.metadata?.[BOT_ID_METADATA_KEY] ?? null;
+      if (previousBotId !== target.id) {
         await handle.setMetadata({ [BOT_ID_METADATA_KEY]: target.id });
+        rollback = () => handle.setMetadata({ [BOT_ID_METADATA_KEY]: previousBotId });
       }
       return target;
     }, async () => { await rollback?.(); });
@@ -150,6 +154,7 @@ export class BotService {
         const home = await this.store.home(bot.id);
         const homeId = stableId("bot-home", bot.id);
         const existing = await paseo.workspaces.ref(homeId).refresh();
+        if (existing?.archivingAt) throw new Error("Bot 专属工作区正在归档");
         const workspace = existing ?? await paseo.workspaces.create({
           workspaceId: homeId,
           idempotencyKey: `bot-home:${bot.id}`,
@@ -163,23 +168,28 @@ export class BotService {
         workspaceId = workspace.id;
       }
 
-      const agentId = stableId("bot-thread", bot.id, bot.activeAgentId ?? "", workspaceId);
-      const snapshot = (await paseo.agents.ref(agentId).refresh())?.agent;
-      if (snapshot) {
-        if (!usable(snapshot) || boundBotId(snapshot) !== bot.id || snapshot.workspaceId !== workspaceId) {
-          throw new Error("无法恢复 Bot 会话");
-        }
-        return recordThread(bot, agentId, workspaceId);
-      }
+      const threadSeed = ["bot-thread", bot.id, bot.activeAgentId ?? "", workspaceId];
       const { model: _model, ...runtime } = bot.runtime;
-      const created = await paseo.workspaces.ref(workspaceId).agents.create({
-        agentId,
-        idempotencyKey: `bot-thread:${agentId}`,
-        title: bot.name,
-        metadata: { [BOT_ID_METADATA_KEY]: bot.id },
-        config: { ...runtime, provider: botProviderModel(bot.runtime) },
-      });
-      return recordThread(bot, created.id, workspaceId);
+      for (let attempt = 0; attempt < MAX_THREAD_ATTEMPTS; attempt++) {
+        const agentId = attempt === 0 ? stableId(...threadSeed) : stableId(...threadSeed, String(attempt));
+        const snapshot = (await paseo.agents.ref(agentId).refresh())?.agent;
+        if (snapshot) {
+          if (boundBotId(snapshot) !== bot.id || snapshot.workspaceId !== workspaceId || isExcludedBotSession(snapshot)) {
+            throw new Error("无法恢复 Bot 会话");
+          }
+          if (snapshot.archivedAt) continue;
+          return recordThread(bot, agentId, workspaceId);
+        }
+        const created = await paseo.workspaces.ref(workspaceId).agents.create({
+          agentId,
+          idempotencyKey: `bot-thread:${agentId}`,
+          title: bot.name,
+          metadata: { [BOT_ID_METADATA_KEY]: bot.id },
+          config: { ...runtime, provider: botProviderModel(bot.runtime) },
+        });
+        return recordThread(bot, created.id, workspaceId);
+      }
+      throw new Error("Bot 会话恢复已达到尝试上限");
     });
   }
 }
@@ -201,10 +211,17 @@ export function registerBots(server: PluginServerContext, store = new BotStore()
   server.handle(watchBotsSubscription, (_input, { paseo, push, signal }) => {
     if (signal.aborted) return;
     let changed = false;
-    const host = hostIdFor(paseo);
+    let host: ReturnType<typeof hostIdFor> | undefined;
+    const getHost = () => host ??= hostIdFor(paseo).then((hostId) => {
+      if (!hostId) host = undefined;
+      return hostId;
+    });
+    const initialHost = getHost();
     const unsubscribe = store.subscribe((bots) => {
       changed = true;
-      void host.then((hostId) => push({ bots, hostId, error: hostId ? null : "无法获取 Bot 所属主机" })).catch(() => stop());
+      void getHost().then((hostId) => {
+        if (subscriptions.has(stop)) return push({ bots, hostId, error: hostId ? null : "无法获取 Bot 所属主机" });
+      }).catch(stop);
     });
     const stop = () => {
       unsubscribe();
@@ -213,7 +230,7 @@ export function registerBots(server: PluginServerContext, store = new BotStore()
     };
     subscriptions.add(stop);
     signal.addEventListener("abort", stop, { once: true });
-    void Promise.all([service.list(), host]).then(([snapshot, hostId]) => {
+    void Promise.all([service.list(), initialHost]).then(([snapshot, hostId]) => {
       if (subscriptions.has(stop) && !changed) {
         return push({ ...snapshot, hostId, error: snapshot.error ?? (hostId ? null : "无法获取 Bot 所属主机") });
       }

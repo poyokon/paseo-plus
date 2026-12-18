@@ -66,7 +66,11 @@ export class BotStore {
           await writeJsonAtomic(this.file, next);
         }
       } catch (error) {
-        await rollback?.();
+        try {
+          await rollback?.();
+        } catch {
+          // Preserve the error that caused the transaction to fail.
+        }
         throw error;
       }
       if (next) for (const listener of this.listeners) listener(next.bots);

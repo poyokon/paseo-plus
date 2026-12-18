@@ -1298,3 +1298,8 @@ export function buildSidebarProjection<
   };
 }
 
+
+
+export function countsForBotWorkspaceVisibility(agent: { background?: boolean; archivedAt?: string | null }) {
+  return !agent.archivedAt && !agent.background;
+}
