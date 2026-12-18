@@ -5985,10 +5985,31 @@ test("in-progress requestChanges invalidates old callback tokens, rejects wrong-
   );
 });
 
-test("critical remote steps (pr_opening and pr_merging) forbid concurrent requirement changes and control mutations", { timeout: 10_000 }, async (t) => {
+test("critical remote steps (pr_opening and pr_merging) guard against concurrent mutations and batch deletion", { timeout: 10_000 }, async (t) => {
   const dir = await makeTempDir(t);
   const store = new FactoryStore(join(dir, "runs.json"));
   const hostChecks = createFakeHostChecks();
+  const timestamp = "2026-04-01T09:00:00.000Z";
+  const ordinary = createRun({
+    id: "ordinary",
+    projectId: "proj-1",
+    projectName: "Demo",
+    workspaceId: "history",
+    workspaceName: "History",
+    cwd: dir,
+    branch: "main",
+    baseSha: "a".repeat(40),
+    worktreeIsolated: false,
+    title: "Canceled task",
+    requirement: "Historical task",
+  }, timestamp);
+  await store.save([discardRun(ordinary, ordinary.revision, undefined, timestamp)]);
+  const save = store.save.bind(store);
+  let writes = 0;
+  store.save = async (runs) => {
+    writes++;
+    return save(runs);
+  };
 
   let markPrOpeningEntered!: () => void;
   const prOpeningEntered = new Promise<void>((resolve) => {
@@ -6111,6 +6132,13 @@ test("critical remote steps (pr_opening and pr_merging) forbid concurrent requir
   // 1. Block inside pr_opening and verify concurrent change/stop/pause are rejected
   await prOpeningEntered;
   const duringPrOpen = (await runner.getRun(launched.id))!;
+  const mixedDelete = await runner.deleteRuns({
+    runIds: [launched.id, ordinary.id, ordinary.id, launched.id, "missing", "missing"],
+  });
+  assert.deepEqual(mixedDelete, { deletedIds: [ordinary.id], skippedIds: [launched.id, "missing"] });
+  assert.deepEqual(hostChecks.releasedRunIds, [ordinary.id]);
+  assert.deepEqual(await runner.getRun(launched.id), duringPrOpen);
+  assert.equal(await runner.getRun(ordinary.id), null);
   await assert.rejects(
     () =>
       runner.requestChanges(
@@ -6168,6 +6196,16 @@ test("critical remote steps (pr_opening and pr_merging) forbid concurrent requir
   // 2. Block inside pr_merging and verify concurrent change is rejected
   await prMergingEntered;
   const duringMerge = (await runner.getRun(launched.id))!;
+  const storedPr = (await new FactoryStore(store.filePath).load()).find(({ id }) => id === launched.id);
+  assert.equal(storedPr?.prNumber, 55);
+  const writesBeforeDelete = writes;
+  assert.deepEqual(await runner.deleteRuns({ runIds: [launched.id, launched.id] }), {
+    deletedIds: [],
+    skippedIds: [launched.id],
+  });
+  assert.equal(writes, writesBeforeDelete);
+  assert.deepEqual(hostChecks.releasedRunIds, [ordinary.id]);
+  assert.deepEqual(await runner.getRun(launched.id), duringMerge);
   await assert.rejects(
     () =>
       autopilot.onConversationAction!(
@@ -6191,6 +6229,8 @@ test("critical remote steps (pr_opening and pr_merging) forbid concurrent requir
   assert.equal(completed.phase, "done");
   assert.equal(completed.status, "done");
   assert.equal(completed.delivery?.merged, true);
+  const storedDelivery = (await new FactoryStore(store.filePath).load()).find(({ id }) => id === launched.id);
+  assert.deepEqual(storedDelivery?.delivery, completed.delivery);
 });
 
 test("conversation acceptance enforces review/ready, approved review, zero unverified, and git checks exitCode=0 & failed<=0 while staying compatible with legacy runs", async (t) => {

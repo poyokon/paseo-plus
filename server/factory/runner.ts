@@ -2852,13 +2852,14 @@ export class FactoryRunner {
 
   async deleteRuns(input: FactoryDeleteRunsInput): Promise<{ deletedIds: string[]; skippedIds: string[] }> {
     await this.ensureWritable();
-    return this.enqueueRuns([...new Set(input.runIds)], async () => {
+    const runIds = [...new Set(input.runIds)];
+    return this.enqueueRuns(runIds, async () => {
       const deletedIds: string[] = [];
       const skippedIds: string[] = [];
       await this.saveRuns((snapshot) => {
-        for (const runId of input.runIds) {
+        for (const runId of runIds) {
           const existing = snapshot.get(runId);
-          if (!existing || existing.status === "running") {
+          if (!existing || existing.status === "running" || this.criticalRemoteSteps.has(runId)) {
             skippedIds.push(runId);
             continue;
           }
