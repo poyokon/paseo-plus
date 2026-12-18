@@ -403,7 +403,7 @@ function LiveSpeedDashboard({ theme, layout, navigation, params }: PluginScreenP
 
         {activeTab === "fingerprint" ? (
           <SectionErrorBoundary sectionName="会话指纹总览" theme={theme}>
-            <FingerprintOverviewTab theme={theme} />
+            <FingerprintOverviewTab theme={theme} twoColumns={contentWidth >= 960} />
           </SectionErrorBoundary>
         ) : (
           <>
