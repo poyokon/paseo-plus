@@ -140,6 +140,7 @@ export async function isCommitAncestor(
   ancestorSha: string,
   exec: DeliveryCommandRunner = defaultExec,
 ): Promise<boolean> {
+  if (!GIT_FULL_SHA_RE.test(ancestorSha)) return false;
   try {
     await git(exec, cwd, ["merge-base", "--is-ancestor", ancestorSha, "HEAD"]);
     return true;
@@ -582,7 +583,9 @@ export async function inspectRemotePr(
     throw new Error("已有 PR 状态无法核实，请人工核对");
   }
   const merged = pr.merged === true || Boolean(pr.merged_at);
-  const headSha = pr.head?.sha?.toLowerCase() || undefined;
+  const headSha = pr.head?.sha && GIT_FULL_SHA_RE.test(pr.head.sha)
+    ? pr.head.sha.toLowerCase()
+    : undefined;
   const mergeCommitSha = pr.merge_commit_sha && GIT_FULL_SHA_RE.test(pr.merge_commit_sha)
     ? pr.merge_commit_sha.toLowerCase()
     : undefined;

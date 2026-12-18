@@ -1628,6 +1628,7 @@ export class FactoryRunner {
         }
         if (previous?.prNumber === pr.prNumber && previous.merged === pr.merged &&
             previous.commitSha === intent.headSha && previous.mergeCommitSha === pr.mergeCommitSha) continue;
+        if (previous?.prNumber === pr.prNumber && !pr.merged && previous.commitSha === null) continue;
         const receipt: FactoryDelivery = {
           mode: "push-pr", ...pr, prPlatform: intent.platform, commitSha: intent.headSha,
           targetBranch: intent.targetBranch, worktreeCleaned: previous?.worktreeCleaned ?? false,
@@ -2799,6 +2800,7 @@ export class FactoryRunner {
             const changedIds = new Set(verified.filter((item) => item.changed).map((item) => item.intent.projectId));
             next.delivery = {
               ...next.delivery,
+              commitSha: null,
               repos: next.delivery.repos.map((repo) =>
                 changedIds.has(repo.projectId) && !repo.merged ? { ...repo, commitSha: null } : repo,
               ),
@@ -2829,7 +2831,12 @@ export class FactoryRunner {
         }
       }
 
-      return next === current ? structuredClone(current) : this.commitRun(next);
+      if (next === current) return structuredClone(current);
+      const committed = await this.commitRun(next);
+      if (anyChanged) {
+        await this.releaseDeliveryPreview(current.id).catch(() => {});
+      }
+      return committed;
     });
   }
 
@@ -2858,9 +2865,15 @@ export class FactoryRunner {
         throw new Error("当前任务没有已保存的远端交付意图，无法确认外部 PR 状态");
       }
 
+      const repos = getRunRepos(current);
       const verified: Array<{ intent: FactoryRemoteDeliveryIntent; remote: RemotePrInspection }> = [];
       for (const intent of intents) {
         this.assertOpen();
+        const repo = repos.find((item) => item.projectId === intent.projectId);
+        if (!repo || repo.workspaceId !== intent.workspaceId || repo.cwd !== intent.cwd ||
+            repo.branch !== intent.branch || repo.baseSha !== intent.baseSha) {
+          throw new Error(`${intent.projectId}：工作区归属或基线已变化`);
+        }
         if (typeof intent.prNumber !== "number") {
           throw new Error(`${intent.projectId}：缺少 PR 编号，无法确认外部状态`);
         }

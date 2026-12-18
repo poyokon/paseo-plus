@@ -16,6 +16,7 @@ const {
   deliverRun,
   discardDelivery,
   inspectRemotePr,
+  isCommitAncestor,
   mergePrAndCleanup,
   openOrUpdatePr,
   preflightPrMerge,
@@ -2870,4 +2871,15 @@ test("inspectRemotePr verifies identity and ls-remote while allowing head SHA dr
   assert.equal(closedPr.state, "closed");
   assert.equal(closedPr.merged, false);
   assert.equal(closedPr.mergeCommitSha, undefined);
+
+  const invalidShaClosed = await inspectRemotePr(
+    intent,
+    makeExec({ ...basePr(), state: "closed", merged: false, head: { ...basePr().head, sha: "not-a-sha" } }),
+  );
+  assert.equal(invalidShaClosed.headSha, undefined);
+
+  assert.equal(
+    await isCommitAncestor("/tmp", "--flag", async () => assert.fail("must not exec git for non-SHA input")),
+    false,
+  );
 });

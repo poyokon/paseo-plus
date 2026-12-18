@@ -12177,6 +12177,20 @@ test("syncRemoteHead verifies worktree and ancestry, invalidates stale evidence,
       await assert.rejects(
         runner.acceptRun({ runId: run.id, expectedRevision: synced.revision, mode: "push-pr" }, paseo),
       );
+      const reloadedRunner = new FactoryRunner({
+        store: new FactoryStore(storePath), hostChecks, settings: async () => DEFAULT_FACTORY_SETTINGS,
+        exec: makeExec(intents, { api: { remoteSha: newSha, ancestor: true } }),
+        now: () => timestamp,
+      });
+      try {
+        await reloadedRunner.getRun(run.id);
+        await reloadedRunner.waitForIdle(run.id);
+        const [reloaded] = await new FactoryStore(storePath).load();
+        assert.equal(reloaded?.delivery?.commitSha, null);
+        assert.equal(reloaded?.revision, synced.revision);
+      } finally {
+        await reloadedRunner.close();
+      }
     } finally {
       await runner.close();
     }
