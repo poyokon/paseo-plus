@@ -1174,3 +1174,88 @@ test("keeps only the latest revision per supervisor and run during deferral and 
   await recovered.recover();
   assert.deepEqual(sent, [1, 40]);
 });
+
+test("expires completed notifications from their original creation time across retry and restart", async () => {
+  const start = Date.parse("2026-12-17T10:00:00.000Z");
+  let ms = start;
+  const now = () => new Date(ms).toISOString();
+  const { storage } = createMemoryStorage();
+  const queue = new ConversationNotificationQueue({
+    storage,
+    now,
+    send: async () => { throw new Error("offline"); },
+  });
+  const enqueue = (runId: string, event: ConversationNotificationEvent = "completed") =>
+    queue.enqueue({ originAgentId: "lead", runId, revision: 1, event }, { deliverNow: false });
+  await enqueue("edge");
+  await enqueue("older");
+  await enqueue("decision", "needs_decision");
+  await enqueue("acceptance", "ready_for_acceptance");
+  await enqueue("blocked", "blocked");
+  ms += 1;
+  await enqueue("fresh");
+  ms = start + 14 * 60_000;
+  assert.equal((await queue.flush()).failed, 6);
+  await queue.close();
+
+  const persisted = (await storage.read()) as ConversationNotificationState;
+  assert.equal(persisted.pending[0]!.createdAt, new Date(start).toISOString());
+  assert.equal(persisted.pending[0]!.lastAttemptAt, now());
+  persisted.pending[1]!.createdAt = new Date(start - 1).toISOString();
+  for (const [runId, createdAt] of [["invalid-time", "invalid"], ["future-time", new Date(start + 16 * 60_000).toISOString()]]) {
+    const input = { originAgentId: "lead", runId, revision: 1, event: "completed" as const };
+    persisted.pending.push({ ...persisted.pending[0]!, ...input, key: buildConversationNotificationKey(input), createdAt });
+  }
+  await storage.write(persisted);
+
+  const sent: string[] = [];
+  const restart = () => new ConversationNotificationQueue({
+    storage,
+    now,
+    send: async (item) => { sent.push(item.runId); },
+  });
+  ms = start + 15 * 60_000;
+  const recovered = restart();
+  const result = await recovered.recover();
+  assert.deepEqual(sent, ["decision", "acceptance", "blocked", "fresh", "invalid-time", "future-time"]);
+  assert.equal(result.attempted, sent.length);
+  assert.equal(result.sent, sent.length);
+  assert.equal(result.failed, 0);
+  const saved = (await storage.read()) as ConversationNotificationState;
+  assert.deepEqual(saved.pending, []);
+  assert.deepEqual(saved.delivered.map(({ key }) => key), result.sentKeys);
+  await recovered.close();
+  assert.equal((await restart().recover()).attempted, 0);
+});
+
+test("reports immediate expiry separately from delivery and saves dirty removal on close", async () => {
+  const start = Date.parse("2026-12-17T10:00:00.000Z");
+  let ms = start;
+  const { storage } = createMemoryStorage();
+  let failRemoval = true;
+  let sends = 0;
+  const queue = new ConversationNotificationQueue({
+    now: () => new Date(ms).toISOString(),
+    storage: {
+      read: storage.read,
+      async write(state) {
+        if (state.pending.length === 0 && failRemoval) throw new Error("temporary write failure");
+        await storage.write(state);
+        ms = start + 15 * 60_000;
+      },
+    },
+    send: async () => { sends += 1; },
+  });
+
+  const result = await queue.enqueue({ originAgentId: "lead", runId: "expired", revision: 1, event: "completed" });
+  assert.equal(result.status, "expired");
+  assert.equal(sends, 0);
+  assert.equal(((await storage.read()) as ConversationNotificationState).pending.length, 1);
+  const cleared = await queue.getState();
+  assert.deepEqual(cleared.pending, []);
+  assert.deepEqual(cleared.delivered, []);
+
+  failRemoval = false;
+  await queue.close();
+  assert.deepEqual(await storage.read(), cleared);
+});

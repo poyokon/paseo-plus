@@ -62,7 +62,9 @@ import {
   ConversationNotificationQueue,
   DEFAULT_CONVERSATION_NOTIFICATION_FILE,
   createFileConversationNotificationStorage,
+  isExpiredCompletionNotification,
   type ConversationNotificationItem,
+  type ConversationNotificationSender,
   type ConversationNotificationStorage,
 } from "./conversation-notifications";
 import {
@@ -1147,7 +1149,7 @@ export class FactoryRunner {
     }).catch(() => {});
   }
 
-  private async sendConversationNotification(item: ConversationNotificationItem): Promise<void | "deferred"> {
+  private async sendConversationNotification(item: ConversationNotificationItem): ReturnType<ConversationNotificationSender> {
     if (this.closed || this.store.storageWarning) return "deferred";
     const paseo = this.lastPaseo;
     if (!paseo) {
@@ -1162,6 +1164,7 @@ export class FactoryRunner {
     const handle = paseo.agents.ref(item.originAgentId);
     const refresh = await this.raceWithAbort(handle.refresh().catch(() => null), this.shutdownAbort.signal);
     if (refresh.aborted || this.closed) return "deferred";
+    if (item.event === "completed" && isExpiredCompletionNotification(item, this.now())) return "expired";
     const snap = refresh.value;
 
     const runAfterRefresh = this.runs.get(item.runId);
