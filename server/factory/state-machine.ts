@@ -1051,6 +1051,7 @@ export function isServiceInterruptedRun(run: FactoryRun): boolean {
     const event = events[index]!;
     if (event.kind === "run_paused" && event.slot === "user") return false;
     if (event.kind === "run_interrupted") return true;
+    if (["run_resumed", "run_retried", "execution_resumed", "execution_preserved"].includes(event.kind)) break;
   }
   return Boolean(run.lastError?.trim());
 }

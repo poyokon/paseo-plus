@@ -58,7 +58,7 @@ class FactoryRunner extends ProductionRunner {
 const { HostChecksManager: RealHostChecksManager } = await import("./host-checks");
 const { ConversationNotificationQueue, createFileConversationNotificationStorage } = await import("./conversation-notifications");
 const { sanitizeSlug } = await import("./local-preview");
-const { NO_CHECK_RUNS_UNVERIFIED_NOTE, approvePlan, createRun, discardRun, markInterrupted, recordPlan, recordProgress } = await import("./state-machine");
+const { NO_CHECK_RUNS_UNVERIFIED_NOTE, approvePlan, createRun, discardRun, markInterrupted, recordPlan, recordProgress, pauseRun, resumeRun } = await import("./state-machine");
 const { FactoryStore } = await import("./store");
 const { RemoteDeliveryDriftError, deliverRun } = await import("./delivery");
 const { registerFactory } = await import("./service");
@@ -93,6 +93,16 @@ type CreatedAgentRecord = {
   };
   prompts: string[];
 };
+
+async function testSlotCaller(runner: InstanceType<typeof FactoryRunner>, agentId: string, paseo: PaseoApi) {
+  const { runs } = await runner.snapshot();
+  const run = runs.find((item) => item.activeAgentId === agentId)!;
+  return { agent: { id: agentId, workspaceId: run.workspaceId, cwd: run.cwd }, paseo } as never;
+}
+
+function executionIdFromPrompt(prompt: string): string {
+  return /executionId: "([^"]+)"/.exec(prompt)![1]!;
+}
 
 function makeClock(start = "2026-04-01T10:00:00.000Z") {
   let ms = Date.parse(start);
@@ -161,7 +171,8 @@ function createFakePaseo(
   getHandlers: () => FactoryToolHandlers,
   script: TurnScript,
   observation: {
-    refresh?: () => Promise<{ status: string; pendingPermissions?: Array<{ id: string; name: string }> }>;
+    refresh?: (workspaceId: string) => Promise<{ status: string; cwd?: string; pendingPermissions?: Array<{ id: string; name: string }> }>;
+    afterSend?: () => void;
     wait?: (timeoutMs: number, turn: Promise<TurnOutcome>) => Promise<TurnOutcome>;
   } = {},
 ) {
@@ -217,12 +228,14 @@ function createFakePaseo(
           status: "idle",
           archivedAt: state.archivedAt,
           lastError: state.lastError,
-          ...await observation.refresh?.(),
+          ...await observation.refresh?.(state.workspaceId),
         },
         pendingPermissions: [],
       }),
+      queue: { list: async () => ({ held: false, items: [] }) },
       send: async (prompt: string) => {
         startTurn(state, prompt, state.turnCount > 0);
+        observation.afterSend?.();
       },
       waitForFinish: async (timeoutMs: number) => observation.wait?.(timeoutMs, state.pendingTurn) ?? state.pendingTurn,
       reload: async () => {
@@ -241,6 +254,10 @@ function createFakePaseo(
       }),
     },
     agents: {
+      list: async () => ({
+        entries: await Promise.all([...agentStates.values()].map(async (state) => (await makeHandle(state).refresh()))),
+        pageInfo: { hasMore: false },
+      }),
       ref: (agentId: string) => {
         const existing = agentStates.get(agentId);
         if (existing) return makeHandle(existing);
@@ -845,9 +862,42 @@ test("reminder rechecks the Git ownership token and blocks a replacement workspa
   assert.match((await runner.getRun(run.id))!.lastError!, /owner drift/);
 });
 
+async function updaterFixture(directory: string, stores: string[]) {
+  // @ts-expect-error The standalone updater is plain JavaScript.
+  const { updatePaseoPlus } = await import("../../tools/update-paseo-plus.mjs");
+  const paseoHome = join(directory, "daemon");
+  await writeFile(join(directory, "inventory.json"), JSON.stringify({
+    paseoHome, stores,
+  }));
+  const previous = "a".repeat(40);
+  const target = "b".repeat(40);
+  let installed = previous;
+  const switches: string[] = [];
+  const update = (action: "apply" | "rollback") => updatePaseoPlus({
+    directory, action, target,
+    async runPaseo(args: string[]) {
+      assert.deepEqual(args.slice(-3), ["--home", paseoHome, "--json"]);
+      if (args[1] === "ls") {
+        return [{
+          id: "paseo-plus", status: "running", enabled: true,
+          installation: {
+            currentRevision: installed,
+            identity: { kind: "git", remote: "https://github.com/poyokon/paseo-plus.git", pluginPath: "." },
+          },
+        }];
+      }
+      assert.deepEqual(args.slice(0, 4), ["plugin", "update", "paseo-plus", "--ref"]);
+      installed = args[4]!;
+      switches.push(installed);
+      return [{ id: "paseo-plus", outcome: "updated" }];
+    },
+  });
+  return { update, switches, target, previous };
+}
+
 test("automatic 1-time reminder recovers when agent skips tool on turn 1, and fails cleanly after 1 reminder if still omitted", async (t) => {
   const dir = await makeTempDir(t);
-  const store = new FactoryStore(join(dir, "runs.json"));
+  const store = new FactoryStore(join(dir, "factory-runs.json"));
   const hostChecks = createFakeHostChecks();
 
   let runner!: InstanceType<typeof FactoryRunner>;
@@ -912,6 +962,11 @@ test("automatic 1-time reminder recovers when agent skips tool on turn 1, and fa
   const afterRun2 = await runner.getRun(run2.id);
   assert.ok(afterRun2);
   assert.equal(afterRun2.status, "failed");
+  assert.equal(afterRun2.slotExecution, null);
+  const { update, switches, target, previous } = await updaterFixture(dir, [store.filePath]);
+  assert.equal((await update("apply")).outcome, "updated");
+  assert.equal((await update("rollback")).outcome, "rolled-back");
+  assert.deepEqual(switches, [target, previous]);
   assert.match(afterRun2.lastError ?? "", /factory_submit_plan/);
   assert.equal(sentPrompts.length, 2, "must cap automatic reminders at exactly 1");
 
@@ -1761,12 +1816,13 @@ test("revisePlan loops back to planner with user feedback and real createFactory
 
   const { paseo, createdAgents, sentPrompts } = createFakePaseo(
     () => runner.getToolHandlers(),
-    async ({ agentId, slot }) => {
+    async ({ agentId, slot, prompt }) => {
       if (slot !== "planner") return;
       planAttempt += 1;
       const tools = createFactoryTools(runner.getToolHandlers());
       const toolOutput = await tools.submitPlan.execute(
         {
+          executionId: executionIdFromPrompt(prompt),
           summary: planAttempt === 1 ? "Initial draft plan" : "Revised streaming plan",
           steps: [planAttempt === 1 ? "Buffer rows" : "Stream rows incrementally"],
           acceptance: ["Handles 100k rows cleanly"],
@@ -1774,7 +1830,7 @@ test("revisePlan loops back to planner with user feedback and real createFactory
           affectedAreas: ["src/export.ts"],
           questions: [],
         },
-        { agent: { id: agentId }, cwd: join(dir, "wt"), workspaceId: "ws-proj-1" } as never,
+        await testSlotCaller(runner, agentId, paseo),
       );
       assert.match(JSON.stringify(toolOutput), /needs_input/);
     },
@@ -1980,7 +2036,7 @@ for (const scenario of ["busy", "submitted", "recovered", "permission", "closed"
             ? [{ id: "offline-permission", name: "shell" }]
             : [];
           if (permissionRefreshes > 0) permissionRefreshes -= 1;
-          return { status, pendingPermissions };
+          return { status, pendingPermissions, cwd: join(dir, "main") };
         },
         wait: async (timeoutMs, turn) => {
           await turn;
@@ -2004,7 +2060,7 @@ for (const scenario of ["busy", "submitted", "recovered", "permission", "closed"
     );
     runner = new FactoryRunner({
       settings: async () => DEFAULT_FACTORY_SETTINGS,
-      store: new FactoryStore(join(dir, "runs.json")),
+      store: new FactoryStore(join(dir, "factory-runs.json")),
       hostChecks: createFakeHostChecks().manager,
       prepareInvestigation: makeFakePrepareInvestigation(dir),
       now: makeClock(),
@@ -2019,9 +2075,13 @@ for (const scenario of ["busy", "submitted", "recovered", "permission", "closed"
     assert.deepEqual(timeouts, Array(expectedWaits).fill(15 * 60_000));
     assert.equal(sentPrompts.length, 1);
     if (scenario === "submitted" || scenario === "recovered") {
-      assert.equal(result.status, "needs_input");
+      assert.equal(result.status, scenario === "submitted" ? "interrupted" : "needs_input");
       assert.equal(result.plan?.summary, "Offline timeout fixture");
-      assert.equal(result.lastError, null);
+      if (scenario === "submitted") {
+        assert.match(result.lastError ?? "", /先检查原会话/);
+        assert.equal(result.events.at(-2)?.kind, "run_interrupted");
+      }
+      else assert.equal(result.lastError, null);
     } else if (scenario === "shutdown") {
       assert.equal(result.status, "running");
       assert.equal(result.lastError, null);
@@ -2035,6 +2095,17 @@ for (const scenario of ["busy", "submitted", "recovered", "permission", "closed"
     }
     assert.equal(result.events.some((event) => event.kind === "permission_waiting"), scenario === "permission");
     if (scenario === "busy") {
+      assert.ok(result.slotExecution);
+      const { update, switches } = await updaterFixture(dir, [join(dir, "factory-runs.json")]);
+      assert.deepEqual((await update("apply")).busy, [result.id]);
+      const retry = () => runner.controlRun({ runId: result.id, expectedRevision: result.revision, action: "retry" }, paseo);
+      await assert.rejects(retry(), /仍在运行/);
+      status = "unknown";
+      await assert.rejects(retry(), /状态未知/);
+      assert.deepEqual((await update("apply")).busy, [result.id]);
+      assert.deepEqual(switches, []);
+      assert.equal(sentPrompts.length, 1);
+      status = "idle";
       retrying = true;
       await runner.controlRun({ runId: result.id, expectedRevision: result.revision, action: "retry" }, paseo);
       await runner.waitForIdle(result.id);
@@ -5038,6 +5109,7 @@ test("onConversationAction validates origin and revision strictly, routes pause/
         });
       }
     },
+    { refresh: async () => ({ status: "idle", cwd: join(dir, "wt") }) },
   );
 
   runner = new FactoryRunner({
@@ -5545,7 +5617,7 @@ async function setupMultiRepoDelivery(t: TestContext, mergeTest?: {
 
   const { paseo } = createFakePaseo(
     () => runner.getToolHandlers(),
-    async ({ agentId, slot, handlers }) => {
+    async ({ agentId, slot, handlers, prompt }) => {
       if (slot === "builder") {
         await handlers.onRunChecks(agentId, { repoId: "backend", command: "npm test", withPreview: false });
         if (checks.frontend) {
@@ -5559,6 +5631,7 @@ async function setupMultiRepoDelivery(t: TestContext, mergeTest?: {
       } else if (slot === "reviewer") {
         const { submitReview } = createFactoryTools(handlers);
         const result = await submitReview.execute(submitReview.input.parse({
+          executionId: executionIdFromPrompt(prompt),
           verdict: "approved",
           summary: "Approved",
           blockers: [],
@@ -5566,7 +5639,7 @@ async function setupMultiRepoDelivery(t: TestContext, mergeTest?: {
           unverified: [],
           scopeNotes: [{ kind: "later-stage", detail: "Verify cross-linked PRs after opening" }],
           commitSha: "e".repeat(40),
-        }), { agent: { id: agentId } } as never);
+        }), await testSlotCaller(runner, agentId, paseo));
         assert.equal(result.isError, undefined, result.text);
       }
     },
@@ -6375,6 +6448,7 @@ test("conversation acceptance enforces review/ready, approved review, zero unver
         const { submitReview } = createFactoryTools(handlers);
         const canReportScope = prompt.includes("scopeNotes");
         const input = submitReview.input.parse({
+          executionId: executionIdFromPrompt(prompt),
           verdict: "approved",
           summary: "Reviewed",
           blockers: [],
@@ -6385,7 +6459,7 @@ test("conversation acceptance enforces review/ready, approved review, zero unver
           ...(reviewExternalDelivery && canReportScope ? { scopeNotes: omitScopeDetails ? [] : scopeNotes } : {}),
           commitSha: "a".repeat(40),
         });
-        const result = await submitReview.execute(input, { agent: { id: agentId } } as never);
+        const result = await submitReview.execute(input, await testSlotCaller(runner, agentId, paseo));
         assert.equal(result.isError, undefined, result.text);
       }
     },
@@ -6739,7 +6813,10 @@ async function checkConversationNotificationRecovery(
           commitSha: "b".repeat(40),
         });
       }
-    });
+    }, { refresh: async (workspaceId) => ({
+      status: "idle",
+      cwd: join(dir, workspaceId.startsWith("ws-inv-") ? "main" : "wt"),
+    }) });
     const origRef = base.paseo.agents.ref.bind(base.paseo.agents);
     (base.paseo.agents as unknown as { ref: (id: string) => unknown }).ref = (agentId: string) => {
       if (agentId === "sup-notify-agent") {
@@ -6882,12 +6959,15 @@ async function checkConversationNotificationRecovery(
 
   // 3. Simulate daemon restart: runner2 loads runs & injected storage, restores valid supervisor, flushes on bind
   supervisorIsFactoryWorker = shutdownAt === "coalesce";
-  const paseo2 = makeRunnerPaseo(() => runner2!.getToolHandlers());
+  const paseo2 = paseo1;
   const restartStore = new FactoryStore(runsPath);
   const restartHostChecks = createFakeHostChecks().manager;
   runner2 = new FactoryRunner({
     settings: async () => DEFAULT_FACTORY_SETTINGS,
     store: restartStore,
+    exec: async (_command, args) => ({
+      stdout: args.includes("rev-parse") ? "a".repeat(40) : "", stderr: "",
+    }),
     conversationNotificationStorage: injectedStorage,
     hostChecks: restartHostChecks,
     prepareInvestigation: makeFakePrepareInvestigation(dir),
@@ -7421,7 +7501,7 @@ test("direct mixed launch rolls back fresh worktrees on preparation and concurre
   const { paseo, createdAgents } = createFakePaseo(() => runner.getToolHandlers(), async ({ slot }) => {
     assert.equal(slot, "builder");
     return { status: "error", error: "builder interrupted" };
-  });
+  }, { refresh: async (workspaceId) => ({ status: "idle", cwd: join(dir, workspaceId.slice(3)) }) });
   const store = new FactoryStore(join(dir, "runs.json"));
   let markFirstSaveStarted!: (id: string) => void;
   const firstSaveStarted = new Promise<string>((resolve) => { markFirstSaveStarted = resolve; });
@@ -7634,6 +7714,7 @@ test("pause and retry invalidate old agent sessions against late callback hijack
         });
       }
     },
+    { refresh: async () => ({ status: "idle", cwd: join(dir, "wt") }) },
   );
 
   // Wrap paseo.agents.ref so builder #3 reports status="running" (busy) during rework check
@@ -10344,6 +10425,7 @@ test("service-interrupted git-code runs reconcile non-blockingly on load and bef
   });
 
   // 1. Global startup (getRun / ensureLoaded) MUST return immediately without blocking on slow reconciliation!
+  await runner1.observeHost(paseo);
   const beforeReconcile = await runner1.getRun("run-old-int");
   assert.ok(beforeReconcile);
   assert.equal(beforeReconcile.status, "interrupted");
@@ -10411,7 +10493,7 @@ test("service-interrupted git-code runs reconcile non-blockingly on load and bef
     assert.equal(payload.revision, heldAfterBoot.revision);
     assert.equal(payload.status, "interrupted");
     assert.equal(payload.lastError, heldAfterBoot.lastError);
-    assert.match(String(payload.error), /任务仍处于中断状态.*先核对.*确认保留.*变更需求.*补充要求（change）/s);
+    assert.match(String(payload.error), /任务仍处于中断状态.*先核对.*保留改动继续/s);
   }
   assert.equal(builderSpawns, 0);
 
@@ -10866,6 +10948,8 @@ test("investigation workspace lifecycle: keep-branch after restart, ops-local co
     { workspaceId: "ws-inv-proj-1", projectId: "proj-1", cwd: join(dir, "main"), owner: "owner-proj-1" },
   ]);
   assert.equal(archivedCalls.length, 0);
+  await runner1.waitForIdle(started.id);
+  assert.equal((await runner1.getRun(started.id))?.slotExecution, null);
   await runner1.close();
 
   // Restart with fresh runner (empty in-memory worktreeMeta)
@@ -12660,4 +12744,416 @@ test("syncPrStatus and closeExternalPr support legacy pre-#91 runs with missing 
   } finally {
     await runner.close();
   }
+});
+
+async function recoveryFixture(t: TestContext, originalSlot: "builder" | "planner" = "builder") {
+  const dir = await makeTempDir(t);
+  const cwd = join(dir, "wt");
+  await mkdir(cwd);
+  const file = join(cwd, "work.txt");
+  const executionId = "eba879cb-77df-44f4-ab8c-20e3ccd92cd8";
+  const agentId = "original-builder";
+  const original = FactoryRunSchema.parse({
+    ...createRun({
+      id: "recover-agent", projectId: "proj-1", projectName: "Recovery",
+      workspaceId: "ws-proj-1", workspaceName: "Recovery", cwd,
+      branch: "factory/recover-agent", baseSha: "a".repeat(40), worktreeIsolated: true,
+      requirement: "Keep the approved requirement", stopAt: "preview",
+    }, makeClock()()),
+    phase: "build", status: "running", activeSlot: "builder", activeAgentId: agentId,
+    slotAgentIds: { builder: agentId },
+    slotExecution: {
+      id: executionId, agentId, workspaceId: "ws-proj-1", slot: "builder",
+      requirementRevision: 1, reworkRound: 0, received: false,
+    },
+  });
+  const path = join(dir, "factory-runs.json");
+  await new FactoryStore(path).save([original]);
+
+  const turnEnded = shutdownBarrier();
+  t.after(() => turnEnded.open());
+  let state: "running" | "permission" | "idle" | "unknown" = "running";
+  let queued = false;
+  let owner = original.workspaceId;
+  let baselineValid = true;
+  let observationGate: Promise<void> | undefined;
+  let runner: InstanceType<typeof FactoryRunner>;
+  const fake = createFakePaseo(
+    () => runner.getToolHandlers(),
+    async ({ agentId: id, slot, handlers }) => {
+      if (slot === "builder") {
+        const work = await readFile(file, "utf8").catch(() => null);
+        assert.ok(work === "original changes" || work === null);
+        await handlers.onSubmitBuild(id, { summary: "Continued", changedFiles: ["work.txt"], commitSha: null });
+      } else if (slot === "reviewer") {
+        await handlers.onSubmitReview(id, {
+          verdict: "approved", summary: "Reviewed", blockers: [], advisories: [],
+          unverified: [], commitSha: null,
+        });
+      }
+    },
+  );
+  const hostRef = fake.paseo.agents.ref.bind(fake.paseo.agents);
+  const snapshot = () => ({
+    id: agentId, cwd, workspaceId: owner, status: state === "permission" ? "running" : state,
+    labels: { [FACTORY_RUN_LABEL]: original.id, [FACTORY_SLOT_LABEL]: originalSlot },
+    pendingPermissions: state === "permission" ? [{ id: "permission", name: "test" }] : [],
+  });
+  const handle = {
+    id: agentId,
+    refresh: async () => {
+      await observationGate;
+      return state === "unknown" ? null : { agent: snapshot() };
+    },
+    queue: { list: async () => ({ items: queued ? [{ id: "queued" }] : [] }) },
+    waitForFinish: async () => {
+      if (state === "permission") return { status: "permission" };
+      await turnEnded.promise;
+      return { status: "idle" };
+    },
+    send: async () => assert.fail("must not send a replacement prompt to the original writer"),
+    reload: async () => assert.fail("must not reload the original writer"),
+  };
+  fake.paseo.agents.ref = ((id: string) => id === agentId ? handle : hostRef(id)) as typeof hostRef;
+  fake.paseo.agents.list = (async () => ({
+    entries: [{ agent: snapshot() }], pageInfo: { hasMore: false },
+  })) as unknown as typeof fake.paseo.agents.list;
+
+  function boot(turnTimeoutMs?: number) {
+    runner = new FactoryRunner({
+      settings: async () => DEFAULT_FACTORY_SETTINGS,
+      store: new FactoryStore(path),
+      turnTimeoutMs,
+      hostChecks: createFakeHostChecks().manager,
+      detectCommands: async () => [],
+      exec: async (_bin, args, at) => {
+        assert.equal(at, cwd);
+        if (args.includes("merge-base")) {
+          if (!baselineValid) throw new Error("recorded baseline is no longer an ancestor");
+          return { stdout: "", stderr: "" };
+        }
+        if (args.includes("rev-parse")) return { stdout: "a".repeat(40), stderr: "" };
+        if (args.includes("status")) {
+          const dirty = await readFile(file).then(() => true, () => false);
+          return { stdout: dirty ? "?? work.txt" : "", stderr: "" };
+        }
+        return assert.fail(`unexpected Git operation: ${args.join(" ")}`);
+      },
+      reconcileInterruptedRun: async () => assert.fail("must not adopt an old PR over an interrupted round"),
+      openOrUpdatePr: async () => assert.fail("must respect stopAt=preview"),
+      mergePrAndCleanup: async () => assert.fail("must respect stopAt=preview"),
+      now: makeClock(),
+    });
+    const instance = runner;
+    t.after(() => instance.close());
+    return runner;
+  }
+
+  function submit(instance: InstanceType<typeof FactoryRunner>, id = executionId, workspaceId = original.workspaceId) {
+    return createFactoryTools(instance.getToolHandlers()).submitBuild.execute(
+      { summary: "Original result", changedFiles: ["work.txt"], executionId: id },
+      { agent: { id: agentId, workspaceId, cwd }, paseo: fake.paseo } as never,
+    );
+  }
+
+  return {
+    original, dir, path, file, fake, boot, submit, turnEnded,
+    state: (next: typeof state) => { state = next; },
+    owner: (next: string) => { owner = next; },
+    queue: (next: boolean) => { queued = next; },
+    gate: (next: Promise<void>) => { observationGate = next; },
+    baseline: (valid: boolean) => { baselineValid = valid; },
+  };
+}
+
+test("reload reattaches the original writer while the updater waits for both workspaces", async (t) => {
+  const f = await recoveryFixture(t);
+  const otherStore = new FactoryStore(join(f.dir, "other", "factory-runs.json"));
+  const delivery = FactoryRunSchema.parse({
+    ...createRun({
+      id: "other-delivery", projectId: "proj-2", projectName: "Delivery",
+      workspaceId: "ws-proj-2", workspaceName: "Delivery", cwd: join(f.dir, "other"),
+      requirement: "Finish delivery", stopAt: "pr",
+    }, makeClock()()),
+    phase: "review", status: "ready", remoteActivity: "automatic",
+  });
+  await otherStore.save([delivery]);
+  const { update, switches, target, previous } = await updaterFixture(f.dir, [f.path, otherStore.filePath]);
+  const first = f.boot();
+  const inspecting = shutdownBarrier();
+  f.gate(inspecting.promise);
+  await first.observeHost(f.fake.paseo);
+  assert.deepEqual((await update("apply")).busy, [f.original.id, delivery.id]);
+  await writeFile(f.file, "original changes");
+  const valid = f.submit(first);
+  const replay = f.submit(first);
+  const wrongWorkspace = f.submit(first, undefined, "ws-foreign");
+  const stale = f.submit(first, "99e2a0bf-3810-426f-9759-fdfdc702d4e5");
+  inspecting.open();
+  const results = await Promise.all([valid, replay, wrongWorkspace, stale]);
+  assert.equal(results.slice(0, 2).filter((r) => !r.isError).length, 1);
+  assert.ok(results[2]?.isError);
+  assert.ok(results[3]?.isError);
+  assert.equal(f.fake.sentPrompts.length, 0);
+  const saved = (await first.getRun(f.original.id))!;
+  assert.equal(saved.slotExecution?.received, true);
+  assert.equal(saved.events.filter((e) => e.kind === "build_submitted").length, 1);
+  await first.close();
+
+  const second = f.boot();
+  await second.observeHost(f.fake.paseo);
+  await waitForRunCondition("original writer drain after second reload", () => second.getRun(f.original.id),
+    (run) => run.status === "running" && run.events.filter((e) => e.kind === "execution_reattached").length === 2);
+  assert.equal((await f.submit(second)).isError, true);
+  assert.equal(f.fake.sentPrompts.length, 0);
+  assert.deepEqual((await update("apply")).busy, [f.original.id, delivery.id]);
+  f.state("idle");
+  f.turnEnded.open();
+  await second.waitForIdle(f.original.id);
+  const ready = (await second.getRun(f.original.id))!;
+  assert.equal(ready.status, "ready");
+  assert.equal(ready.stopAt, "preview");
+  assert.equal(ready.events.filter((e) => e.kind === "build_submitted").length, 1);
+  assert.deepEqual(f.fake.sentPrompts.map((p) => p.slot), ["reviewer"]);
+  assert.deepEqual((await update("apply")).busy, [delivery.id]);
+  await otherStore.save([{ ...delivery, remoteActivity: undefined }]);
+  assert.equal((await update("apply")).outcome, "updated");
+  assert.equal((await update("apply")).outcome, "current");
+  await otherStore.save([delivery]);
+  assert.deepEqual((await update("rollback")).busy, [delivery.id]);
+  await otherStore.save([{ ...delivery, remoteActivity: undefined }]);
+  assert.equal((await update("rollback")).outcome, "rolled-back");
+  assert.deepEqual(switches, [target, previous]);
+  assert.equal(await readFile(f.file, "utf8"), "original changes");
+});
+
+test("reload holds dirty work and rejects busy, queued, unknown and foreign writers before explicit continuation", async (t) => {
+  const f = await recoveryFixture(t);
+  await writeFile(f.file, "original changes");
+  f.state("idle");
+  const runner = f.boot();
+  await runner.observeHost(f.fake.paseo);
+  await runner.waitForIdle(f.original.id);
+  const held = (await runner.getRun(f.original.id))!;
+  assert.equal(held.status, "interrupted");
+  assert.match(held.lastError ?? "", /保留改动继续/);
+  const preserve = async (run: FactoryRun) => runner.controlRun({
+    runId: run.id, expectedRevision: run.revision, action: "resume", preserveChanges: true,
+  }, f.fake.paseo);
+  f.state("unknown");
+  const unknown = await preserve(held);
+  assert.match(unknown.lastError ?? "", /无法读取原会话/);
+  f.state("permission");
+  f.queue(true);
+  const queued = await preserve(unknown);
+  assert.match(queued.lastError ?? "", /排队消息/);
+  f.queue(false);
+  f.owner("foreign");
+  const foreign = await preserve(queued);
+  assert.match(foreign.lastError ?? "", /归属或岗位不匹配/);
+  assert.equal(f.fake.sentPrompts.length, 0);
+  f.owner(f.original.workspaceId);
+  f.state("idle");
+  f.baseline(false);
+  const wrongBase = await preserve(foreign);
+  assert.match(wrongBase.lastError ?? "", /原基线的后代/);
+  assert.equal(f.fake.sentPrompts.length, 0);
+  f.baseline(true);
+  const results = await Promise.allSettled([preserve(wrongBase), preserve(wrongBase)]);
+  assert.equal(results.filter((r) => r.status === "fulfilled").length, 1);
+  await runner.waitForIdle(f.original.id);
+  const ready = (await runner.getRun(f.original.id))!;
+  assert.equal(ready.status, "ready");
+  assert.equal(ready.requirement, f.original.requirement);
+  assert.equal(ready.requirementRevision, f.original.requirementRevision);
+  assert.equal(ready.workspaceId, f.original.workspaceId);
+  assert.equal(await readFile(f.file, "utf8"), "original changes");
+  assert.deepEqual(f.fake.sentPrompts.map((p) => p.slot), ["builder", "reviewer"]);
+});
+
+test("legacy PR reconciliation cannot advance a newer rework round after restart", async (t) => {
+  const f = await recoveryFixture(t);
+  const rework = markInterrupted({
+    ...f.original, stopAt: "pr", reworkRound: 1,
+    activeAgentId: null, slotAgentIds: {}, slotExecution: undefined,
+  }, "服务重启", makeClock()());
+  await new FactoryStore(f.path).save([rework]);
+  f.state("idle");
+  const runner = f.boot();
+  await runner.observeHost(f.fake.paseo);
+  await runner.waitForIdle(rework.id);
+  assert.equal((await runner.getRun(rework.id))?.revision, rework.revision);
+  const resumed = await runner.controlRun({
+    runId: rework.id, expectedRevision: rework.revision, action: "resume",
+  }, f.fake.paseo);
+  assert.equal(resumed.status, "running");
+  await runner.waitForIdle(rework.id);
+  const ready = (await runner.getRun(rework.id))!;
+  assert.equal(ready.status, "ready");
+  assert.equal(ready.reworkRound, 1);
+  assert.equal(ready.prNumber, null);
+  assert.deepEqual(f.fake.sentPrompts.map((p) => p.slot), ["builder", "reviewer"]);
+});
+
+test("reload auto-starts a clean pre-dispatch checkpoint and leaves paused and canceled runs alone", async (t) => {
+  const f = await recoveryFixture(t);
+  const store = new FactoryStore(f.path);
+  const now = makeClock()();
+  const withoutWriter = { ...f.original, activeAgentId: null, slotAgentIds: {}, slotExecution: null };
+  const paused = pauseRun({ ...withoutWriter, id: "paused" }, withoutWriter.revision, undefined, now);
+  const canceled = discardRun({ ...withoutWriter, id: "canceled" }, withoutWriter.revision, undefined, now);
+  await store.save([withoutWriter, paused, canceled]);
+  f.state("idle");
+  const runner = f.boot();
+  await runner.observeHost(f.fake.paseo);
+  await runner.waitForIdle();
+  assert.equal((await runner.getRun(f.original.id))?.status, "ready");
+  assert.equal((await runner.getRun(paused.id))?.revision, paused.revision);
+  assert.equal((await runner.getRun(canceled.id))?.revision, canceled.revision);
+  assert.deepEqual(f.fake.sentPrompts.map((p) => p.slot), ["builder", "reviewer"]);
+});
+
+test("an authorized receipt that arrives just after the original turn goes idle is still consumed once", async (t) => {
+  const f = await recoveryFixture(t);
+  f.state("idle");
+  f.turnEnded.open();
+  const runner = f.boot();
+  await runner.observeHost(f.fake.paseo);
+  await runner.waitForIdle();
+  assert.equal((await runner.getRun(f.original.id))?.status, "interrupted");
+  assert.equal((await f.submit(runner)).isError, undefined);
+  await setImmediate();
+  await runner.waitForIdle();
+  assert.equal((await f.submit(runner)).isError, true);
+  assert.deepEqual(f.fake.sentPrompts.map((p) => p.slot), ["reviewer"]);
+});
+
+test("reload resumes a persisted recovery checkpoint while leaving a manually paused writer alone", async (t) => {
+  const f = await recoveryFixture(t);
+  const now = makeClock()();
+  const oldPause = pauseRun(f.original, f.original.revision, undefined, now);
+  const resumed = resumeRun(oldPause, oldPause.revision, undefined, now);
+  const interrupted = {
+    ...recordProgress(resumed, "host", "execution_recovery_held", "发送结果未知", now),
+    status: "interrupted" as const, lastError: "发送结果未知",
+    recoveryPending: true,
+  };
+  const paused = {
+    ...pauseRun({
+      ...f.original, id: "paused", activeAgentId: "paused-builder",
+      slotAgentIds: { builder: "paused-builder" },
+      slotExecution: { ...f.original.slotExecution!, agentId: "paused-builder" },
+    }, f.original.revision, undefined, now),
+    recoveryPending: true,
+  };
+  await new FactoryStore(f.path).save([interrupted, paused]);
+  const runner = f.boot();
+  await runner.observeHost(f.fake.paseo);
+  const attached = await waitForRunCondition("reattach after interrupted checkpoint", () => runner.getRun(f.original.id),
+    (run) => run.events.some((event) => event.kind === "execution_reattached"));
+  assert.equal(attached.status, "running");
+  assert.equal((await f.submit(runner)).isError, undefined);
+  assert.equal((await f.submit(runner)).isError, true);
+  assert.equal((await runner.getRun(paused.id))?.revision, paused.revision);
+  assert.equal(f.fake.sentPrompts.length, 0);
+});
+
+test("recovered permission wait stops at its deadline without dispatching a replacement", async (t) => {
+  const f = await recoveryFixture(t);
+  f.state("permission");
+  const runner = f.boot(30);
+  await runner.observeHost(f.fake.paseo);
+  const keepEventLoop = delay(80);
+  await runner.waitForIdle(f.original.id);
+  await keepEventLoop;
+  const held = (await runner.getRun(f.original.id))!;
+  assert.equal(held.status, "interrupted");
+  assert.ok(held.events.some((e) => e.kind === "permission_waiting"));
+  assert.match(held.lastError ?? "", /检查原会话及权限/);
+  assert.equal(f.fake.sentPrompts.length, 0);
+});
+
+for (const scenario of ["prepare", "ops-local", "workspace", "label", "isolated"] as const) {
+  test(`recovery scopes same-directory sessions by ownership (${scenario})`, async (t) => {
+    const f = await recoveryFixture(t, "planner");
+    const isolated = scenario === "isolated";
+    const run = FactoryRunSchema.parse({
+      ...f.original, phase: "prepare", status: "needs_input", activeSlot: null, activeAgentId: null,
+      originWorkspaceId: "source", originAgentId: "controller",
+      executionKind: scenario === "ops-local" ? "ops-local" : "git-code",
+      worktreeIsolated: isolated, repos: [], slotAgentIds: { planner: f.original.activeAgentId },
+      slotExecution: { ...f.original.slotExecution, slot: "planner", received: true },
+    });
+    await new FactoryStore(f.path).save([run]);
+    f.state("idle");
+    const agents = f.fake.paseo.agents;
+    const ref = agents.ref.bind(agents);
+    const peers = [
+      { id: "controller", workspaceId: "source", cwd: run.cwd, status: "running", labels: {} },
+      { id: "other", workspaceId: scenario === "workspace" ? run.workspaceId : "elsewhere",
+        cwd: run.cwd, status: "idle", labels: scenario === "label" ? { [FACTORY_RUN_LABEL]: run.id } : {} },
+    ];
+    agents.list = (async () => ({
+      entries: peers.map((agent) => ({ agent })), pageInfo: { hasMore: false },
+    })) as unknown as typeof agents.list;
+    agents.ref = ((id: string) => {
+      const agent = peers.find((item) => item.id === id);
+      return agent ? {
+        id, refresh: async () => ({ agent }),
+        queue: { list: async () => ({ items: id === "other" ? [{ id: "pending" }] : [] }) },
+      } : ref(id);
+    }) as typeof agents.ref;
+    const runner = f.boot();
+    await runner.observeHost(f.fake.paseo);
+    await runner.waitForIdle();
+    const result = (await runner.getRun(run.id))!;
+    if (scenario === "prepare" || scenario === "ops-local") {
+      assert.equal(result.status, "needs_input", result.lastError ?? "");
+      assert.equal(result.slotExecution, null);
+    } else {
+      assert.equal(result.status, "interrupted");
+      assert.match(result.lastError ?? "", isolated ? /controller.*仍在运行/ : /other.*排队/);
+      assert.ok(result.slotExecution);
+    }
+    assert.equal(f.fake.sentPrompts.length, 0);
+  });
+}
+
+test("a delivered send that throws after resume accepts only the current planner receipt", async (t) => {
+  const dir = await makeTempDir(t);
+  const store = new FactoryStore(join(dir, "factory-runs.json"));
+  const now = makeClock();
+  const original = createRun({
+    id: "lost-ack", projectId: "proj-1", projectName: "DemoProject",
+    workspaceId: "ws-inv-proj-1", workspaceName: "Investigation", cwd: join(dir, "main"),
+    requirement: "Recover after lost acknowledgement",
+  }, now());
+  const paused = pauseRun(original, original.revision, undefined, now());
+  await store.save([paused]);
+  const runner = new FactoryRunner({
+    store, settings: async () => DEFAULT_FACTORY_SETTINGS, now,
+    hostChecks: createFakeHostChecks().manager, detectCommands: async () => [],
+  });
+  t.after(() => runner.close());
+  const { paseo, sentPrompts } = createFakePaseo(() => runner.getToolHandlers(), async () => {}, {
+    refresh: async () => ({ status: "idle", cwd: original.cwd }),
+    afterSend: () => { throw new Error("lost acknowledgement"); },
+  });
+  await runner.controlRun({ runId: original.id, expectedRevision: paused.revision, action: "resume" }, paseo);
+  await runner.waitForIdle();
+  const held = (await runner.getRun(original.id))!;
+  assert.equal(held.status, "interrupted", held.lastError ?? "");
+  assert.deepEqual(held.events.slice(-2).map((event) => event.kind), ["run_interrupted", "execution_recovery_held"]);
+  assert.equal(held.recoveryPending, true);
+  const { agentId, prompt } = sentPrompts[0]!;
+  const submit = (executionId: string) => createFactoryTools(runner.getToolHandlers()).submitPlan.execute({
+    executionId, summary: "Plan", steps: ["Build"], acceptance: ["Pass"],
+    commands: [], affectedAreas: [], questions: [],
+  }, { agent: { id: agentId, cwd: held.cwd, workspaceId: held.workspaceId }, paseo } as never);
+  assert.equal((await submit("stale")).isError, true);
+  assert.equal((await submit(executionIdFromPrompt(prompt))).isError, undefined);
+  await setImmediate();
+  await runner.waitForIdle();
+  assert.equal((await runner.getRun(original.id))?.status, "needs_input");
+  assert.equal(sentPrompts.length, 1);
 });

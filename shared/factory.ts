@@ -746,9 +746,26 @@ export const FactoryRunSchema = z.object({
   completedAt: nullableString.default(null),
   archivedAt: nullableString.default(null),
   skipPlanConfirm: z.boolean().optional(),
+  slotExecution: z.object({
+    id: z.string().uuid(),
+    agentId: z.string().min(1),
+    workspaceId: z.string().min(1),
+    slot: FactorySlotSchema,
+    requirementRevision: z.number().int().positive(),
+    reworkRound: nonNegativeInt,
+    received: z.boolean(),
+  }).nullable().optional(),
+  recoveryPending: z.boolean().optional(),
   slotAgentIds: z.partialRecord(FactorySlotSchema, z.string()).optional(),
 });
 export type FactoryRun = z.infer<typeof FactoryRunSchema>;
+
+export function factoryCanPreserveChanges(
+  run: Pick<FactoryRun, "phase" | "status" | "recoveryPending" | "lastError">,
+): boolean {
+  return run.phase === "build" && run.status === "interrupted" &&
+    (run.recoveryPending === true || Boolean(run.lastError?.startsWith("中断对账保留（dirty_worktree）：")));
+}
 
 export function factoryControlInterruption(
   action: string,
@@ -760,7 +777,7 @@ export function factoryControlInterruption(
   const outcome = action === "resume" ? "恢复未生效" : "重试未生效";
   const diagnostic = run.lastError ? ` ${run.lastError}` : "";
   const nextStep = run.lastError?.startsWith("中断对账保留（dirty_worktree）：")
-    ? "请先核对工作树中的未提交改动。确认保留后，在发起对话中通过任务卡片的「变更需求」或补充要求（change）说明如何基于现有改动接续。"
+    ? "请先核对工作树中的未提交改动，再选择「保留改动继续」沿用原需求。"
     : "请先核对中断原因，再决定如何继续。";
   return `${outcome}，任务仍处于中断状态。${diagnostic} ${nextStep}`;
 }
@@ -1091,6 +1108,7 @@ export const factoryControlRunRpc = defineRpc({
     runId: z.string().min(1),
     expectedRevision: nonNegativeInt,
     action: FactoryControlActionSchema,
+    preserveChanges: z.boolean().optional(),
     note: z.string().max(2000).optional(),
   }),
   output: runOutput,

@@ -8,8 +8,7 @@ import { Platform, Pressable, Text, View } from "react-native";
 import {
   FACTORY_REPO_ROLE_LABELS,
   FACTORY_STOP_AT_LABELS,
-  factoryControlInterruption,
-  factoryRecoveryNotice,
+  factoryCanPreserveChanges,
   getRunRepos,
   isMultiRepoRun,
   type FactoryDeliveryMode,
@@ -22,6 +21,9 @@ import {
 import { Button, StatusDot, row } from "../ui/primitives";
 import { alphaHex, createUiTokens, fieldStyle, font, radius, space, stroke } from "../ui/tokens";
 import {
+  FACTORY_CONTINUE_LABEL,
+  FACTORY_CONTINUE_WAITING,
+  factoryControlFeedback,
   HUMAN_DELIVERY_LABELS,
   HUMAN_EXECUTION_KIND_LABELS,
   buildAcceptanceSummary,
@@ -787,6 +789,7 @@ export function FactoryArtifactBench({
   const [deployingStaging, setDeployingStaging] = useState(false);
   const diffRequestSeqRef = useRef(0);
   const runSessionSeqRef = useRef(0);
+  const controlRunIdsRef = useRef(new Set<string>());
   const activeRunIdRef = useRef(run.id);
   activeRunIdRef.current = run.id;
 
@@ -884,7 +887,7 @@ export function FactoryArtifactBench({
     [resolvedSessions],
   );
   const conversationAgentId = primaryConversationAgentId(run);
-  const busy = feed.busyRunIds.has(run.id);
+  const busy = feed.busyRunIds.has(run.id) || controlRunIdsRef.current.has(run.id);
   const disabled = readOnly || busy;
   const isOpsLocal = deliveryPolicy.isNonGit;
   const hasIsolatedWorktree =
@@ -1118,16 +1121,17 @@ export function FactoryArtifactBench({
   }
 
   async function handleControl(action: "pause" | "resume" | "retry") {
-    if (!isCurrentRunSession() || disabled || !controlActions.includes(action)) return;
+    if (!isCurrentRunSession() || disabled || !controlActions.includes(action) || controlRunIdsRef.current.has(run.id)) return;
+    controlRunIdsRef.current.add(run.id);
     try {
       const updated = await feed.controlRun({
         runId: run.id,
         expectedRevision: run.revision,
         action,
+        ...(action === "resume" && factoryCanPreserveChanges(run)
+          ? { preserveChanges: true } : {}),
       });
-      const interruption = factoryControlInterruption(action, updated);
-      if (interruption) throw new Error(interruption);
-      const notice = action === "pause" ? "已暂停" : factoryRecoveryNotice(action, updated);
+      const notice = factoryControlFeedback(action, updated);
       if (notice && isCurrentRunSession()) {
         undo.flash(`✓ ${notice}`, run.id);
       }
@@ -1135,6 +1139,8 @@ export function FactoryArtifactBench({
       if (isCurrentRunSession()) {
         toast.error(error instanceof Error ? error.message : "操作失败");
       }
+    } finally {
+      controlRunIdsRef.current.delete(run.id);
     }
   }
 
@@ -1343,7 +1349,8 @@ export function FactoryArtifactBench({
             <MonoPrimaryButton
               theme={theme}
               icon="Play"
-              label="继续"
+              label={busy ? FACTORY_CONTINUE_WAITING
+                  : factoryCanPreserveChanges(run) ? "保留改动继续" : FACTORY_CONTINUE_LABEL}
               disabled={disabled}
               onPress={() => void handleControl("resume")}
             />
@@ -1403,6 +1410,9 @@ export function FactoryArtifactBench({
         <Text numberOfLines={3} style={{ color: t.muted, fontSize: 13, lineHeight: 19, paddingLeft: 22 }}>
           {callout.detail}
         </Text>
+        {readOnly && run.status === "interrupted" ? (
+          <Text style={{ color: t.muted, fontSize: font.small }}>当前为只读模式，连接恢复后可继续。</Text>
+        ) : null}
       </View>
 
       {showRemoteRecoveryBanner ? (
