@@ -23,6 +23,7 @@ import {
 
 const HAIRLINE = Platform.OS === "web" ? 1 : StyleSheet.hairlineWidth;
 const CONTROL_HEIGHT = Platform.OS === "android" ? 40 : 32;
+const HEADER_MIN_HEIGHT = Math.max(CONTROL_HEIGHT, 36);
 const RESET_CONFIRM_MS = 3_000;
 const REFRESH_FEEDBACK_MS = 2_500;
 type Colors = PluginTheme["colors"];
@@ -323,31 +324,31 @@ function LiveSpeedDashboard({ theme, layout, navigation, params }: PluginScreenP
               </Text>
             </View>
           </View>
-          <View style={styles.controls}>
-            {activeTab === "tokens" && (
+          {activeTab === "tokens" && (
+            <View style={styles.controls}>
               <SegmentedControl<TokenStatsRange> theme={theme} options={TOKEN_STATS_RANGES.map(item => [item, `${item.slice(0, -1)} 天`] as const)}
                 value={range} onChange={setRange} />
-            )}
-            {activeTab === "tokens" && <Button theme={theme} size="sm" variant="ghost"
-              label={refreshing ? "刷新中…" : "刷新"}
-              accessibilityLabel="刷新统计与额度"
-              icon="RefreshCw"
-              disabled={refreshing}
-              busy={refreshing}
-              onPress={handleRefreshAll}
-            />}
-            {activeTab === "tokens" && updatedAt !== null && !compactStats && (
-              <View style={[styles.rowCenter, styles.gap4]}>
-                <Icon name="Check" size={14} color={palette.positive} />
-                <Text accessibilityLiveRegion="polite" style={[styles.text12, styles.semibold, { color: palette.positive }]}>
-                  已更新 {new Date(updatedAt).toLocaleTimeString("zh-CN", { hour12: false })}
-                </Text>
-              </View>
-            )}
-            {activeTab === "tokens" && tokenStats && tokenEntry?.request && !tokenEntry.request.force && (
-              <Text accessibilityLiveRegion="polite" style={[styles.text12, muted]}>同步中…</Text>
-            )}
-          </View>
+              <Button theme={theme} size="sm" variant="ghost"
+                label={refreshing ? "刷新中…" : "刷新"}
+                accessibilityLabel="刷新统计与额度"
+                icon="RefreshCw"
+                disabled={refreshing}
+                busy={refreshing}
+                onPress={handleRefreshAll}
+              />
+              {updatedAt !== null && !compactStats && (
+                <View style={[styles.rowCenter, styles.gap4]}>
+                  <Icon name="Check" size={14} color={palette.positive} />
+                  <Text accessibilityLiveRegion="polite" style={[styles.text12, styles.semibold, { color: palette.positive }]}>
+                    已更新 {new Date(updatedAt).toLocaleTimeString("zh-CN", { hour12: false })}
+                  </Text>
+                </View>
+              )}
+              {tokenStats && tokenEntry?.request && !tokenEntry.request.force && (
+                <Text accessibilityLiveRegion="polite" style={[styles.text12, muted]}>同步中…</Text>
+              )}
+            </View>
+          )}
         </View>
 
         <View
@@ -389,8 +390,7 @@ function LiveSpeedDashboard({ theme, layout, navigation, params }: PluginScreenP
                 <Text
                   numberOfLines={1}
                   style={[
-                    styles.text12, styles.shrink,
-                    selected ? styles.bold : styles.medium,
+                    styles.text12, styles.shrink, styles.semibold,
                     { color: selected ? colors.foreground : colors.foregroundMuted },
                   ]}
                 >
@@ -545,7 +545,7 @@ const styles = StyleSheet.create({
   tabular: { fontVariant: ["tabular-nums"] },
   scrollContent: { maxWidth: 1180, width: "100%", alignSelf: "center" },
   screenContent: { gap: 14, width: "100%" },
-  header: { flexWrap: "wrap", justifyContent: "space-between", gap: 10 },
+  header: { flexWrap: "wrap", justifyContent: "space-between", gap: 10, minHeight: HEADER_MIN_HEIGHT },
   compactHeader: { flexDirection: "column", alignItems: "flex-start" },
   controls: { flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 8 },
   control: { minHeight: CONTROL_HEIGHT },

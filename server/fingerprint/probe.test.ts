@@ -14,9 +14,10 @@ const loader = registerHooks({
     return next(specifier, context);
   },
 });
-const [{ FingerprintMonitor }, { extractProbeFeatures, buildBaseline, jsDivergence, InsufficientProbeSample },
-  { fingerprintSettingsSchema, targetSchema, targetKey, matchFingerprintTarget }] = await Promise.all([
-  import("./service"), import("./engine"), import("../../shared/fingerprint"),
+const [{ FingerprintMonitor, registerFingerprint }, { extractProbeFeatures, buildBaseline, jsDivergence, InsufficientProbeSample },
+  { DEFAULT_FINGERPRINT_SETTINGS, fingerprintSettingsSchema, targetSchema, targetKey, matchFingerprintTarget, watchFingerprintSubscription },
+  { DEFAULT_NEXT_PROMPT_SETTINGS }] = await Promise.all([
+  import("./service"), import("./engine"), import("../../shared/fingerprint"), import("../../shared/next-prompt"),
 ]).finally(() => loader.deregister());
 
 const big = targetSchema.parse({ backend: "codex-cli", model: "provider/big" });
@@ -156,4 +157,55 @@ test("uses a 30-minute timer, backs off after errors and aborts pending work on 
   assert.equal(aborts, 1);
   t.mock.timers.tick(7_200_000);
   assert.equal(calls, 7);
+});
+
+test("registerFingerprint subscription handler returns synchronously and stays open until aborted", async (t) => {
+  const dataDir = await mkdtemp(join(tmpdir(), "fingerprint-register-test-"));
+  const previousDataDir = process.env.PASEO_PLUS_DATA_DIR;
+  process.env.PASEO_PLUS_DATA_DIR = dataDir;
+  t.after(async () => {
+    if (previousDataDir === undefined) delete process.env.PASEO_PLUS_DATA_DIR;
+    else process.env.PASEO_PLUS_DATA_DIR = previousDataDir;
+    await rm(dataDir, { recursive: true, force: true });
+  });
+
+  let onSettingsChange: ((state: { status: "ready"; values: typeof settings }) => void) | undefined;
+  let watchHandler: ((input: unknown, ctx: { push: (event: unknown) => Promise<void>; signal: AbortSignal }) => unknown) | undefined;
+  const server = {
+    registerSettings() {
+      return {
+        read: async () => ({ status: "ready" as const, values: DEFAULT_FINGERPRINT_SETTINGS }),
+        subscribe(listener: (state: { status: "ready"; values: typeof settings }) => void) {
+          onSettingsChange = listener;
+          return () => {};
+        },
+      };
+    },
+    handle(contract: { name: string }, handler: (input: unknown, ctx: { push: (event: unknown) => Promise<void>; signal: AbortSignal }) => unknown) {
+      if (contract.name === watchFingerprintSubscription.name) watchHandler = handler;
+    },
+  };
+  const registered = registerFingerprint(server as never, async () => DEFAULT_NEXT_PROMPT_SETTINGS);
+  t.after(() => registered.close());
+
+  const pushed: unknown[] = [];
+  const controller = new AbortController();
+  const returnValue = watchHandler?.({}, {
+    push: async (event) => { pushed.push(event); },
+    signal: controller.signal,
+  });
+  assert.equal(returnValue, undefined);
+  await setImmediate();
+  await setImmediate();
+  assert.deepEqual(pushed, [{ items: [] }]);
+
+  onSettingsChange?.({ status: "ready", values: settings });
+  await setImmediate();
+  await setImmediate();
+  assert.equal(pushed.length, 2);
+
+  controller.abort();
+  onSettingsChange?.({ status: "ready", values: DEFAULT_FINGERPRINT_SETTINGS });
+  await setImmediate();
+  assert.equal(pushed.length, 2);
 });
