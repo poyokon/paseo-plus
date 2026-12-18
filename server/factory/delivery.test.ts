@@ -15,6 +15,7 @@ const {
   checkPrCiStatus,
   deliverRun,
   discardDelivery,
+  inspectRemotePr,
   mergePrAndCleanup,
   openOrUpdatePr,
   preflightPrMerge,
@@ -2775,4 +2776,98 @@ test("reconcileRemoteDelivery classifies head SHA drift as RemoteDeliveryDriftEr
       return true;
     },
   );
+});
+
+test("inspectRemotePr verifies identity and ls-remote while allowing head SHA drift and reading merged/closed states", async () => {
+  const expectedSha = "49376d0a" + "1".repeat(32);
+  const driftedSha = "7e611764" + "2".repeat(32);
+  const mergeSha = "9abcdef0" + "4".repeat(32);
+  const intent: import("../../shared/factory").FactoryRemoteDeliveryIntent = {
+    projectId: "api",
+    workspaceId: "ws-api",
+    cwd: "/tmp/ws-api",
+    projectCwd: "/tmp/repo-api",
+    branch: "factory/api",
+    baseSha: "a".repeat(40),
+    targetBranch: "main",
+    headSha: expectedSha,
+    step: "create",
+    requirementRevision: 1,
+    platform: "github",
+    host: "github.com",
+    slug: "org/api",
+    prNumber: 99,
+  };
+  const basePr = () => ({
+    number: 99,
+    html_url: "https://github.com/org/api/pull/99",
+    state: "open",
+    merged: false,
+    merged_at: null,
+    merge_commit_sha: null,
+    head: { ref: "factory/api", sha: driftedSha, repo: { full_name: "org/api" } },
+    base: { ref: "main", sha: "a".repeat(40), repo: { full_name: "org/api" } },
+  });
+  const makeExec = (pr: unknown, tip = `${driftedSha}\trefs/heads/factory/api`): DeliveryCommandRunner =>
+    async (command, args) => {
+      if (command === "git" && args.includes("get-url")) {
+        return { stdout: "https://github.com/org/api.git", stderr: "" };
+      }
+      if (command === "git" && args.includes("ls-remote")) {
+        return { stdout: tip, stderr: "" };
+      }
+      return { stdout: JSON.stringify(pr), stderr: "" };
+    };
+
+  const openDrifted = await inspectRemotePr(intent, makeExec(basePr()));
+  assert.deepEqual(openDrifted, {
+    prUrl: "https://github.com/org/api/pull/99",
+    prNumber: 99,
+    state: "open",
+    merged: false,
+    headSha: driftedSha,
+    mergeCommitSha: undefined,
+    tipSha: driftedSha,
+  });
+
+  await assert.rejects(
+    inspectRemotePr(intent, makeExec(basePr(), `${expectedSha}\trefs/heads/factory/api`)),
+    /远端源分支 HEAD 已变化/,
+  );
+
+  await assert.rejects(
+    inspectRemotePr({ ...intent, prNumber: undefined }, makeExec(basePr())),
+    /缺少远端 PR 编号/,
+  );
+
+  await assert.rejects(
+    inspectRemotePr(intent, makeExec({ ...basePr(), head: { ...basePr().head, repo: { full_name: "fork/api" } } })),
+    /无法核实/,
+  );
+  await assert.rejects(
+    inspectRemotePr(intent, makeExec({ ...basePr(), base: { ...basePr().base, ref: "develop" } })),
+    /无法核实/,
+  );
+  await assert.rejects(
+    inspectRemotePr(intent, makeExec({ ...basePr(), html_url: "https://github.com/org/other/pull/99" })),
+    /无法核实/,
+  );
+
+  const mergedPr = await inspectRemotePr(
+    intent,
+    makeExec({ ...basePr(), state: "closed", merged: true, merge_commit_sha: mergeSha }),
+  );
+  assert.equal(mergedPr.state, "closed");
+  assert.equal(mergedPr.merged, true);
+  assert.equal(mergedPr.headSha, driftedSha);
+  assert.equal(mergedPr.mergeCommitSha, mergeSha);
+  assert.equal(mergedPr.tipSha, undefined);
+
+  const closedPr = await inspectRemotePr(
+    intent,
+    makeExec({ ...basePr(), state: "closed", merged: false, merge_commit_sha: null }),
+  );
+  assert.equal(closedPr.state, "closed");
+  assert.equal(closedPr.merged, false);
+  assert.equal(closedPr.mergeCommitSha, undefined);
 });

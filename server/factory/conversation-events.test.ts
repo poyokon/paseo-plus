@@ -740,6 +740,16 @@ describe("auto-delivery PR/merge suppression and CI timeout/error/awaiting-merge
       makeEvent("pr_ready", { phase: "review", slot: "host", at: T4 }),
     );
     assert.equal(conversationEvent(driftedAgain, refreshedPrReady), "ready_for_acceptance");
+
+    const driftedThird = withAppendedEvent(
+      refreshedPrReady,
+      makeEvent("remote_head_drifted", { phase: "review", slot: "host", at: T4, detail: "drift-3" }),
+    );
+    const synced = withAppendedEvent(
+      driftedThird,
+      makeEvent("remote_head_synced", { phase: "review", slot: "user", at: T4 }),
+    );
+    assert.equal(conversationEvent(driftedThird, synced), "ready_for_acceptance");
   });
 
   test("treats a conversation with missing stopAt as preview and fails closed on invalid stopAt", () => {

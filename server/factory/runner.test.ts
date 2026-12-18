@@ -11745,6 +11745,11 @@ test("startup remote head drift keeps confirmed idle pr_ready runs ready with de
     const afterRecoverAgain = await runStartup();
     assert.equal(afterRecoverAgain.revision, afterRecover.revision);
     assert.equal(afterRecoverAgain.events.filter((event) => event.kind === "remote_delivery_reconciled").length, 1);
+
+    remoteHeads.set("api", driftedSha);
+    const afterDriftAgain = await runStartup();
+    assert.equal(afterDriftAgain.status, "ready");
+    assert.equal(afterDriftAgain.events.filter((event) => event.kind === "remote_head_drifted").length, 2);
   }
 });
 
@@ -11978,6 +11983,467 @@ test("startup drift still interrupts on non-confirmed states or mixed multi-repo
       assert.equal(resumed.status, "interrupted");
       assert.match(resumed.lastError ?? "", /^远端对账暂停：/);
       assert.match(resumed.lastError ?? "", /提交无法核实/);
+    } finally {
+      await runner.close();
+    }
+  }
+});
+
+test("multi-repo startup immediately interrupts when one repo newly merges while another drifts", async (t) => {
+  const headSha = "49376d0a" + "1".repeat(32);
+  const driftedSha = "7e611764" + "2".repeat(32);
+  const mergeSha = "9abcdef0" + "4".repeat(32);
+  const timestamp = "2026-12-18T00:00:00.000Z";
+  const dir = await makeTempDir(t);
+  const storePath = join(dir, "runs.json");
+  const { manager: hostChecks } = createFakeHostChecks();
+  const targets = ["api", "web"].map((projectId, order) => ({
+    projectId, projectName: projectId, alias: projectId, order,
+    workspaceId: `ws-${projectId}`, workspaceName: projectId,
+    cwd: join(dir, projectId), worktreeIsolated: true,
+    branch: `factory/${projectId}`, baseSha: "a".repeat(40), baseBranch: "main",
+  }));
+  const seed = createRun({ ...targets[0]!, id: "merge-and-drift", requirement: "Mixed", stopAt: "pr" }, timestamp);
+  const intents = targets.map((repo, index) => ({
+    ...repo, slug: `org/${repo.projectId}`, host: "github.com", headSha,
+    platform: "github" as const, prNumber: 80 + index,
+    projectCwd: join(dir, `${repo.projectId}-project`), targetBranch: "main",
+    requirementRevision: seed.requirementRevision, step: "create" as const,
+  }));
+  const run = FactoryRunSchema.parse({
+    ...seed, phase: "review", status: "ready", activeSlot: null, baseBranch: "main",
+    repos: targets, remoteDelivery: intents,
+    delivery: {
+      mode: "push-pr", targetBranch: null, prUrl: null, prPlatform: null, prNumber: null,
+      commitSha: null, merged: false, worktreeCleaned: false, summary: "2 PRs", at: timestamp,
+      repos: intents.map((intent) => ({
+        projectId: intent.projectId, projectName: intent.projectId, alias: intent.projectId,
+        branch: intent.branch, targetBranch: "main",
+        prUrl: `https://github.com/${intent.slug}/pull/${intent.prNumber}`,
+        prPlatform: "github" as const, prNumber: intent.prNumber, commitSha: headSha,
+        merged: false, worktreeCleaned: false, summary: "PR",
+      })),
+    },
+  });
+  await new FactoryStore(storePath).save([run]);
+  const runner = new FactoryRunner({
+    store: new FactoryStore(storePath), hostChecks, settings: async () => DEFAULT_FACTORY_SETTINGS,
+    exec: async (command, args, cwd) => {
+      const intent = intents.find((item) => item.projectCwd === cwd)!;
+      if (command === "git" && args.includes("get-url")) {
+        return { stdout: `https://github.com/${intent.slug}.git`, stderr: "" };
+      }
+      if (intent.projectId === "api") {
+        return { stdout: JSON.stringify({
+          number: intent.prNumber, html_url: `https://github.com/${intent.slug}/pull/${intent.prNumber}`,
+          state: "closed", merged: true, merged_at: timestamp, merge_commit_sha: mergeSha,
+          head: { ref: intent.branch, sha: headSha, repo: { full_name: intent.slug } },
+          base: { ref: "main", repo: { full_name: intent.slug } },
+        }), stderr: "" };
+      }
+      if (command === "git" && args.includes("ls-remote")) {
+        return { stdout: `${driftedSha}\trefs/heads/${intent.branch}`, stderr: "" };
+      }
+      return { stdout: JSON.stringify({
+        number: intent.prNumber, html_url: `https://github.com/${intent.slug}/pull/${intent.prNumber}`,
+        state: "open", merged: false, merge_commit_sha: null,
+        head: { ref: intent.branch, sha: driftedSha, repo: { full_name: intent.slug } },
+        base: { ref: "main", repo: { full_name: intent.slug } },
+      }), stderr: "" };
+    },
+  });
+  try {
+    await runner.getRun(run.id);
+    await runner.waitForIdle(run.id);
+    const [saved] = await new FactoryStore(storePath).load();
+    assert.equal(saved?.status, "interrupted");
+    assert.equal(saved?.delivery?.repos?.find((r) => r.projectId === "api")?.merged, true);
+    assert.match(saved?.lastError ?? "", /提交无法核实/);
+  } finally {
+    await runner.close();
+  }
+});
+
+test("syncRemoteHead verifies worktree and ancestry, invalidates stale evidence, stays atomic, and keeps accept blocked", async (t) => {
+  const oldSha = "49376d0a" + "1".repeat(32);
+  const newSha = "7e611764" + "2".repeat(32);
+  const timestamp = "2026-12-18T00:00:00.000Z";
+  const { manager: hostChecks } = createFakeHostChecks();
+
+  const makeSetup = async (projectIds: readonly string[], opts: {
+    status?: "ready" | "interrupted" | "running";
+    lastError?: string | null;
+    remoteActivity?: "automatic" | "manual";
+    step?: "create" | "update";
+  } = {}) => {
+    const dir = await makeTempDir(t);
+    const storePath = join(dir, "runs.json");
+    const targets = projectIds.map((projectId, order) => ({
+      projectId, projectName: projectId, alias: projectId, order,
+      workspaceId: `ws-${projectId}`, workspaceName: projectId,
+      cwd: join(dir, projectId), worktreeIsolated: true,
+      branch: `factory/${projectId}`, baseSha: "a".repeat(40), baseBranch: "main",
+    }));
+    const seed = createRun({ ...targets[0]!, id: `sync-${projectIds.join("-")}`, requirement: "Sync", stopAt: "pr" }, timestamp);
+    const intents = targets.map((repo, index) => ({
+      ...repo, slug: `org/${repo.projectId}`, host: "github.com", headSha: oldSha,
+      platform: "github" as const, prNumber: 90 + index,
+      projectCwd: join(dir, `${repo.projectId}-project`), targetBranch: "main",
+      requirementRevision: seed.requirementRevision, step: opts.step ?? "create" as const,
+      ...(opts.step === "update" ? { previousHeadSha: "0".repeat(40) } : {}),
+    }));
+    const run = FactoryRunSchema.parse({
+      ...seed, phase: "review", status: opts.status ?? "interrupted",
+      activeSlot: null, lastError: opts.lastError !== undefined ? opts.lastError : "远端对账暂停：api：漂移",
+      remoteActivity: opts.remoteActivity, baseBranch: "main",
+      repos: projectIds.length > 1 ? targets : [],
+      originAgentId: "origin", originWorkspaceId: "origin-ws",
+      prUrl: projectIds.length === 1 ? `https://github.com/org/api/pull/90` : null,
+      prNumber: projectIds.length === 1 ? 90 : null,
+      prPlatform: projectIds.length === 1 ? "github" : null,
+      build: { summary: "Built", changedFiles: ["a.ts"], commitSha: oldSha, at: timestamp },
+      checkRuns: [await hostChecks.runHostCheck({ runId: seed.id, cwd: seed.cwd, command: "npm test" })],
+      review: { verdict: "approved", summary: "OK", blockers: [], advisories: [], unverified: [], commitSha: oldSha, at: timestamp },
+      remoteDelivery: intents,
+      delivery: projectIds.length === 1
+        ? {
+            mode: "push-pr", targetBranch: "main", prUrl: "https://github.com/org/api/pull/90",
+            prPlatform: "github", prNumber: 90, commitSha: oldSha, merged: false,
+            worktreeCleaned: false, summary: "PR #90", at: timestamp,
+          }
+        : {
+            mode: "push-pr", targetBranch: null, prUrl: null, prPlatform: null, prNumber: null,
+            commitSha: null, merged: false, worktreeCleaned: false, summary: "2 PRs", at: timestamp,
+            repos: intents.map((intent) => ({
+              projectId: intent.projectId, projectName: intent.projectId, alias: intent.projectId,
+              branch: intent.branch, targetBranch: "main",
+              prUrl: `https://github.com/${intent.slug}/pull/${intent.prNumber}`,
+              prPlatform: "github" as const, prNumber: intent.prNumber, commitSha: oldSha,
+              merged: false, worktreeCleaned: false, summary: "PR",
+            })),
+          },
+    });
+    await new FactoryStore(storePath).save([run]);
+    return { storePath, run, intents };
+  };
+
+  type RepoMock = { remoteSha: string; state?: string; merged?: boolean; dirty?: boolean; ancestor?: boolean; localSha?: string };
+  const makeExec = (intents: Array<{ projectId: string; cwd: string; projectCwd: string; slug: string; prNumber: number; branch: string }>, mocks: Record<string, RepoMock>) =>
+    async (command: string, args: readonly string[], cwd: string) => {
+      const intent = intents.find((item) => item.cwd === cwd || item.projectCwd === cwd)!;
+      const mock = mocks[intent.projectId]!;
+      if (command === "git" && args.includes("get-url")) return { stdout: `https://github.com/${intent.slug}.git`, stderr: "" };
+      if (command === "git" && args.includes("ls-remote")) return { stdout: `${mock.remoteSha}\trefs/heads/${intent.branch}`, stderr: "" };
+      if (command === "git" && args.includes("status")) return { stdout: mock.dirty ? " M a.ts\n" : "", stderr: "" };
+      if (command === "git" && args.includes("rev-parse") && args.includes("HEAD")) return { stdout: mock.localSha ?? mock.remoteSha, stderr: "" };
+      if (command === "git" && args.includes("merge-base")) {
+        if (mock.ancestor === false) throw new Error("not ancestor");
+        return { stdout: "", stderr: "" };
+      }
+      return { stdout: JSON.stringify({
+        number: intent.prNumber, html_url: `https://github.com/${intent.slug}/pull/${intent.prNumber}`,
+        state: mock.state ?? "open", merged: mock.merged ?? false, merge_commit_sha: null,
+        head: { ref: intent.branch, sha: mock.remoteSha, repo: { full_name: intent.slug } },
+        base: { ref: "main", repo: { full_name: intent.slug } },
+      }), stderr: "" };
+    };
+
+  {
+    const { storePath, run, intents } = await makeSetup(["api"], { step: "update" });
+    const runner = new FactoryRunner({
+      store: new FactoryStore(storePath), hostChecks, settings: async () => DEFAULT_FACTORY_SETTINGS,
+      exec: makeExec(intents, { api: { remoteSha: newSha, ancestor: true } }),
+      now: () => timestamp,
+    });
+    const { paseo } = createFakePaseo(() => assert.fail("no agent"), async () => assert.fail("no agent"));
+    try {
+      await runner.getRun(run.id);
+      await runner.waitForIdle(run.id);
+      const before = (await runner.getRun(run.id))!;
+      const synced = await runner.syncRemoteHead({ runId: run.id, expectedRevision: before.revision });
+      assert.equal(synced.status, "ready");
+      assert.equal(synced.lastError, null);
+      assert.equal(synced.remoteDelivery?.[0]?.headSha, newSha);
+      assert.equal(synced.remoteDelivery?.[0]?.step, "create");
+      assert.equal(synced.remoteDelivery?.[0]?.previousHeadSha, undefined);
+      assert.equal(synced.review, null);
+      assert.equal(synced.build, null);
+      assert.deepEqual(synced.checkRuns, []);
+      assert.equal(synced.delivery?.commitSha, null);
+      const syncEvent = synced.events.find((e) => e.kind === "remote_head_synced");
+      assert.ok(syncEvent);
+      assert.match(syncEvent.detail, /49376d0a/);
+      assert.match(syncEvent.detail, /7e611764/);
+      await assert.rejects(
+        runner.acceptRun({ runId: run.id, expectedRevision: synced.revision, mode: "push-pr" }, paseo),
+      );
+    } finally {
+      await runner.close();
+    }
+  }
+
+  for (const [label, mock, pattern] of [
+    ["dirty worktree", { remoteSha: newSha, dirty: true }, /未提交改动/],
+    ["missing ancestor", { remoteSha: newSha, ancestor: false, localSha: oldSha }, /尚未包含远端提交/],
+    ["closed PR", { remoteSha: newSha, state: "closed", merged: false }, /已关闭或已合并/],
+    ["merged PR", { remoteSha: newSha, state: "closed", merged: true }, /已关闭或已合并/],
+  ] as const) {
+    const { storePath, run, intents } = await makeSetup(["api"]);
+    const runner = new FactoryRunner({
+      store: new FactoryStore(storePath), hostChecks, settings: async () => DEFAULT_FACTORY_SETTINGS,
+      exec: makeExec(intents, { api: mock }),
+    });
+    try {
+      await runner.getRun(run.id);
+      await runner.waitForIdle(run.id);
+      const before = (await runner.getRun(run.id))!;
+      await assert.rejects(runner.syncRemoteHead({ runId: run.id, expectedRevision: before.revision }), pattern, label);
+      const [stored] = await new FactoryStore(storePath).load();
+      assert.equal(stored?.revision, before.revision, label);
+      assert.equal(stored?.remoteDelivery?.[0]?.headSha, oldSha, label);
+    } finally {
+      await runner.close();
+    }
+  }
+
+  {
+    const { storePath, run, intents } = await makeSetup(["api", "web"]);
+    const mocks: Record<string, RepoMock> = {
+      api: { remoteSha: newSha, ancestor: true },
+      web: { remoteSha: oldSha, dirty: true },
+    };
+    const runner = new FactoryRunner({
+      store: new FactoryStore(storePath), hostChecks, settings: async () => DEFAULT_FACTORY_SETTINGS,
+      exec: makeExec(intents, mocks),
+    });
+    try {
+      await runner.getRun(run.id);
+      await runner.waitForIdle(run.id);
+      const before = (await runner.getRun(run.id))!;
+      await assert.rejects(runner.syncRemoteHead({ runId: run.id, expectedRevision: before.revision }), /未提交改动/);
+      const [unchanged] = await new FactoryStore(storePath).load();
+      assert.equal(unchanged?.remoteDelivery?.find((i) => i.projectId === "api")?.headSha, oldSha);
+
+      mocks.web.dirty = false;
+      const synced = await runner.syncRemoteHead({ runId: run.id, expectedRevision: before.revision });
+      assert.equal(synced.remoteDelivery?.find((i) => i.projectId === "api")?.headSha, newSha);
+      assert.equal(synced.remoteDelivery?.find((i) => i.projectId === "web")?.headSha, oldSha);
+      assert.equal(synced.delivery?.repos?.find((r) => r.projectId === "api")?.commitSha, null);
+      assert.equal(synced.delivery?.repos?.find((r) => r.projectId === "web")?.commitSha, oldSha);
+    } finally {
+      await runner.close();
+    }
+  }
+
+  {
+    const { storePath, run, intents } = await makeSetup(["api"], { remoteActivity: "automatic" });
+    const runner = new FactoryRunner({
+      store: new FactoryStore(storePath), hostChecks, settings: async () => DEFAULT_FACTORY_SETTINGS,
+      exec: makeExec(intents, { api: { remoteSha: newSha } }),
+    });
+    try {
+      await runner.getRun(run.id);
+      await runner.waitForIdle(run.id);
+      const before = (await runner.getRun(run.id))!;
+      await assert.rejects(runner.syncRemoteHead({ runId: run.id, expectedRevision: before.revision }), /进行中的远端交付/);
+    } finally {
+      await runner.close();
+    }
+  }
+
+  {
+    const dir = await makeTempDir(t);
+    const storePath = join(dir, "runs.json");
+    const target = {
+      projectId: "api", projectName: "api", alias: "api", order: 0,
+      workspaceId: "ws-api", workspaceName: "api", cwd: join(dir, "api"), worktreeIsolated: true,
+      branch: "factory/api", baseSha: "a".repeat(40), baseBranch: "main",
+    };
+    const seed = createRun({ ...target, id: "sync-build-running", requirement: "Build", stopAt: "pr" }, timestamp);
+    const intent = {
+      ...target, slug: "org/api", host: "github.com", headSha: oldSha,
+      platform: "github" as const, prNumber: 90,
+      projectCwd: join(dir, "api-project"), targetBranch: "main",
+      requirementRevision: seed.requirementRevision, step: "create" as const,
+    };
+    const buildRun = FactoryRunSchema.parse({
+      ...seed, phase: "build", status: "interrupted", activeSlot: "builder",
+      lastError: "远端对账暂停：api：漂移", remoteDelivery: [intent],
+    });
+    await new FactoryStore(storePath).save([buildRun]);
+    const runner = new FactoryRunner({
+      store: new FactoryStore(storePath), hostChecks, settings: async () => DEFAULT_FACTORY_SETTINGS,
+      exec: makeExec([intent], { api: { remoteSha: oldSha } }),
+      reconcileInterruptedRun: async () => ({ outcome: "no_op", reason: "no_new_commits" }),
+      now: () => timestamp,
+    });
+    const { paseo } = createFakePaseo(() => runner.getToolHandlers(), () => new Promise(() => {}));
+    try {
+      await runner.getRun(buildRun.id);
+      await runner.waitForIdle(buildRun.id);
+      const before = (await runner.getRun(buildRun.id))!;
+      const synced = await runner.syncRemoteHead({ runId: buildRun.id, expectedRevision: before.revision });
+      assert.equal(synced.phase, "build");
+      assert.equal(synced.status, "interrupted");
+      assert.equal(synced.lastError, null);
+      const resumed = await runner.controlRun({ runId: buildRun.id, expectedRevision: synced.revision, action: "resume" }, paseo);
+      assert.equal(resumed.status, "running");
+      await assert.rejects(runner.syncRemoteHead({ runId: buildRun.id, expectedRevision: resumed.revision }), /正在运行/);
+    } finally {
+      await runner.close();
+    }
+  }
+});
+
+test("closeExternalPr confirms merged/closed PRs atomically without deleting worktrees", async (t) => {
+  const oldSha = "49376d0a" + "1".repeat(32);
+  const driftedSha = "7e611764" + "2".repeat(32);
+  const mergeSha = "9abcdef0" + "4".repeat(32);
+  const timestamp = "2026-12-18T00:00:00.000Z";
+  const { manager: hostChecks } = createFakeHostChecks();
+
+  const makeSetup = async (projectIds: readonly string[]) => {
+    const dir = await makeTempDir(t);
+    const storePath = join(dir, "runs.json");
+    const targets = projectIds.map((projectId, order) => ({
+      projectId, projectName: projectId, alias: projectId, order,
+      workspaceId: `ws-${projectId}`, workspaceName: projectId,
+      cwd: join(dir, projectId), worktreeIsolated: true,
+      branch: `factory/${projectId}`, baseSha: "a".repeat(40), baseBranch: "main",
+    }));
+    const seed = createRun({ ...targets[0]!, id: `ext-${projectIds.join("-")}`, requirement: "Close", stopAt: "pr" }, timestamp);
+    const intents = targets.map((repo, index) => ({
+      ...repo, slug: `org/${repo.projectId}`, host: "github.com", headSha: oldSha,
+      platform: "github" as const, prNumber: 95 + index,
+      projectCwd: join(dir, `${repo.projectId}-project`), targetBranch: "main",
+      requirementRevision: seed.requirementRevision, step: "create" as const,
+    }));
+    const run = FactoryRunSchema.parse({
+      ...seed, phase: "review", status: "interrupted", activeSlot: null,
+      lastError: "远端对账暂停：漂移", baseBranch: "main",
+      repos: projectIds.length > 1 ? targets : [],
+      remoteDelivery: intents,
+    });
+    await new FactoryStore(storePath).save([run]);
+    return { storePath, run, intents };
+  };
+
+  {
+    const { storePath, run } = await makeSetup(["api"]);
+    let state: "open" | "closed" = "open";
+    let merged = false;
+    const runner = new FactoryRunner({
+      store: new FactoryStore(storePath), hostChecks, settings: async () => DEFAULT_FACTORY_SETTINGS,
+      discard: async () => assert.fail("closeExternalPr must not delete worktree"),
+      exec: async (command, args) => {
+        if (command === "git" && args.includes("get-url")) return { stdout: "https://github.com/org/api.git", stderr: "" };
+        if (command === "git" && args.includes("ls-remote")) return { stdout: `${driftedSha}\trefs/heads/factory/api`, stderr: "" };
+        return { stdout: JSON.stringify({
+          number: 95, html_url: "https://github.com/org/api/pull/95",
+          state, merged, merge_commit_sha: merged ? mergeSha : null,
+          head: { ref: "factory/api", sha: driftedSha, repo: { full_name: "org/api" } },
+          base: { ref: "main", repo: { full_name: "org/api" } },
+        }), stderr: "" };
+      },
+      now: () => timestamp,
+    });
+    try {
+      await runner.getRun(run.id);
+      await runner.waitForIdle(run.id);
+      const before = (await runner.getRun(run.id))!;
+      await assert.rejects(
+        runner.closeExternalPr({ runId: run.id, expectedRevision: before.revision, outcome: "merged" }),
+        /尚未合并/,
+      );
+      state = "closed";
+      merged = true;
+      await assert.rejects(
+        runner.closeExternalPr({ runId: run.id, expectedRevision: before.revision, outcome: "closed" }),
+        /不是未合并关闭状态/,
+      );
+      const done = await runner.closeExternalPr({ runId: run.id, expectedRevision: before.revision, outcome: "merged", note: "verified manually" });
+      assert.equal(done.phase, "done");
+      assert.equal(done.status, "done");
+      assert.equal(done.delivery?.merged, true);
+      assert.equal(done.delivery?.commitSha, driftedSha);
+      assert.equal(done.delivery?.mergeCommitSha, mergeSha);
+      assert.equal(done.delivery?.worktreeCleaned, false);
+      assert.equal(done.delivery?.remoteBranchDeleted, false);
+      assert.match(done.delivery?.summary ?? "", /未经过工厂精确 SHA 复核/);
+      assert.match(done.delivery?.summary ?? "", /verified manually/);
+    } finally {
+      await runner.close();
+    }
+  }
+
+  {
+    const { storePath, run } = await makeSetup(["api"]);
+    const runner = new FactoryRunner({
+      store: new FactoryStore(storePath), hostChecks, settings: async () => DEFAULT_FACTORY_SETTINGS,
+      discard: async () => assert.fail("closeExternalPr must not delete worktree"),
+      exec: async (command, args) => {
+        if (command === "git" && args.includes("get-url")) return { stdout: "https://github.com/org/api.git", stderr: "" };
+        return { stdout: JSON.stringify({
+          number: 95, html_url: "https://github.com/org/api/pull/95",
+          state: "closed", merged: false, merge_commit_sha: null,
+          head: { ref: "factory/api", sha: driftedSha, repo: { full_name: "org/api" } },
+          base: { ref: "main", repo: { full_name: "org/api" } },
+        }), stderr: "" };
+      },
+      now: () => timestamp,
+    });
+    try {
+      await runner.getRun(run.id);
+      await runner.waitForIdle(run.id);
+      const before = (await runner.getRun(run.id))!;
+      const canceled = await runner.closeExternalPr({ runId: run.id, expectedRevision: before.revision, outcome: "closed", note: "superseded" });
+      assert.equal(canceled.phase, "canceled");
+      assert.equal(canceled.status, "canceled");
+      assert.equal(canceled.lastError, null);
+      const event = canceled.events.find((e) => e.kind === "run_discarded");
+      assert.match(event?.detail ?? "", /已人工确认外部关闭（PR 未合并）/);
+      assert.match(event?.detail ?? "", /superseded/);
+    } finally {
+      await runner.close();
+    }
+  }
+
+  {
+    const { storePath, run, intents } = await makeSetup(["api", "web"]);
+    const mergedMap: Record<string, boolean> = { api: true, web: false };
+    const runner = new FactoryRunner({
+      store: new FactoryStore(storePath), hostChecks, settings: async () => DEFAULT_FACTORY_SETTINGS,
+      discard: async () => assert.fail("closeExternalPr must not delete worktree"),
+      exec: async (command, args, cwd) => {
+        const intent = intents.find((item) => item.projectCwd === cwd)!;
+        if (command === "git" && args.includes("get-url")) return { stdout: `https://github.com/${intent.slug}.git`, stderr: "" };
+        if (command === "git" && args.includes("ls-remote")) return { stdout: `${oldSha}\trefs/heads/${intent.branch}`, stderr: "" };
+        const isMerged = mergedMap[intent.projectId]!;
+        return { stdout: JSON.stringify({
+          number: intent.prNumber, html_url: `https://github.com/${intent.slug}/pull/${intent.prNumber}`,
+          state: isMerged ? "closed" : "open", merged: isMerged, merge_commit_sha: isMerged ? mergeSha : null,
+          head: { ref: intent.branch, sha: oldSha, repo: { full_name: intent.slug } },
+          base: { ref: "main", repo: { full_name: intent.slug } },
+        }), stderr: "" };
+      },
+      now: () => timestamp,
+    });
+    try {
+      await runner.getRun(run.id);
+      await runner.waitForIdle(run.id);
+      const before = (await runner.getRun(run.id))!;
+      await assert.rejects(
+        runner.closeExternalPr({ runId: run.id, expectedRevision: before.revision, outcome: "merged" }),
+        /尚未合并/,
+      );
+      const [unchanged] = await new FactoryStore(storePath).load();
+      assert.equal(unchanged?.revision, before.revision);
+
+      mergedMap.web = true;
+      const done = await runner.closeExternalPr({ runId: run.id, expectedRevision: before.revision, outcome: "merged" });
+      assert.equal(done.phase, "done");
+      assert.equal(done.repos.every((r) => r.merged === true), true);
+      assert.equal(done.delivery?.repos?.every((r) => r.merged === true), true);
     } finally {
       await runner.close();
     }

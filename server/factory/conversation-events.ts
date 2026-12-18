@@ -76,7 +76,7 @@ function readDeliveryLifecycleState(run: FactoryRun): DeliveryLifecycleState {
     if (DELIVERY_BLOCKED_EVENT_KINDS.has(kind)) {
       return "blocked";
     }
-    if (kind === "remote_delivery_reconciled") {
+    if (kind === "remote_delivery_reconciled" || kind === "remote_head_synced") {
       driftReconciled = true;
       continue;
     }
