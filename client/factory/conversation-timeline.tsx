@@ -1,3 +1,4 @@
+import { useAgent } from "@getpaseo/plugin/client";
 import type { PluginTimelineItem, PluginTimelineTransformResult } from "@getpaseo/plugin";
 import type {
   PluginClientContext,
@@ -52,6 +53,7 @@ export type ParseFactoryCard = (text: string) => FactoryCardParseResult | null;
 
 export type ConversationFactoryCardProps = {
   agentId: string;
+  workspaceId: string;
   runId: string;
   theme: PluginHostProps["theme"];
 };
@@ -239,7 +241,9 @@ export function registerConversationTimeline(
     item,
     theme,
   }: PluginTimelineItemProps<FactoryConversationCardData>) {
-    return <Card agentId={agentId} runId={item.data.runId} theme={theme} />;
+    const agent = useAgent(agentId);
+    if (agent?.id !== agentId || !agent.workspaceId?.trim()) return null;
+    return <Card agentId={agentId} workspaceId={agent.workspaceId} runId={item.data.runId} theme={theme} />;
   }
 
   const WrappedCardItem = withFactoryStore(client, ConversationFactoryCardItem);

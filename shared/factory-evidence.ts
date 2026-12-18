@@ -1,4 +1,4 @@
-import type { FactoryCheckRun } from "./factory";
+import type { FactoryCheckRun, FactoryRun } from "./factory";
 
 function parseTimestamp(iso: string | null | undefined): number {
   if (!iso) {
@@ -34,4 +34,51 @@ export function latestCheckRunsByCommand(checks: readonly FactoryCheckRun[]): Fa
     }
   }
   return [...latest.values()].sort((a, b) => a - b).map((index) => checks[index]);
+}
+
+export function getVerificationBlockReason(
+  run: FactoryRun,
+  requiredRepoIds?: readonly string[],
+): string | null {
+  if (run.phase !== "review" || run.status !== "ready") {
+    return `任务当前状态为 ${run.phase}/${run.status}，未处于待验收就绪状态（review/ready）`;
+  }
+  if (!run.review) {
+    return "尚未完成独立复核，禁止交付";
+  }
+  const blockers = run.review.blockers.map((item) => item.trim()).filter((item) => item.length > 0);
+  if (blockers.length > 0 || run.review.verdict !== "approved") {
+    return `存在 ${blockers.length} 项未解决阻断问题（复核结论：${run.review.verdict}），禁止交付`;
+  }
+  const latestChecks = latestCheckRunsByCommand(run.checkRuns);
+  if (run.executionKind === "git-code" && latestChecks.length === 0) {
+    return "尚未执行自动验证检查（检查缺失），禁止交付";
+  }
+  const checkIssues = latestChecks.flatMap((check) => {
+    const issue = getCheckIssue(check);
+    return issue ? [`${check.repoName ? `[${check.repoName}] ` : ""}${check.command} (${issue})`] : [];
+  });
+  if (checkIssues.length > 0) {
+    return `存在未通过的验证检查（${checkIssues.join("、")}），禁止交付`;
+  }
+  if (run.executionKind === "git-code" && run.repos.length > 1 && requiredRepoIds && requiredRepoIds.length > 0) {
+    const latestRepoIds = new Set(
+      latestChecks.map((check) => check.repoId?.trim()).filter(Boolean),
+    );
+    const missingRepos: string[] = [];
+    for (const repoId of requiredRepoIds) {
+      if (!latestRepoIds.has(repoId)) {
+        const repo = run.repos.find((item) => item.projectId === repoId);
+        missingRepos.push(repo ? `${repo.alias}(${repo.projectName})` : repoId);
+      }
+    }
+    if (missingRepos.length > 0) {
+      return `以下改动项目尚未执行验证检查（${missingRepos.join("、")}），禁止交付`;
+    }
+  }
+  const unverified = run.review.unverified.map((item) => item.trim()).filter((item) => item.length > 0);
+  if (unverified.length > 0) {
+    return `存在 ${unverified.length} 项未验证缺口（unverified），禁止交付`;
+  }
+  return null;
 }
