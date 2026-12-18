@@ -411,5 +411,26 @@ test("runner re-enforces Bot project scope when a project group expands after to
   assert.equal(res.text, denied);
   assert.equal(probed, 0);
   assert.equal((await runner.getToolHandlers().autopilot!.onGetStatus()).length, 0);
+
+  runner.updateSettings(initialSettings);
+  let disappear = false;
+  bots.resolveActiveAgentForBot = async (id: string) => {
+    if (disappear) return undefined;
+    return id === selectedBot.id ? selectedBot : undefined;
+  };
+  const vanishedHandlers = runner.getToolHandlers();
+  const origLaunch = vanishedHandlers.autopilot!.onLaunchAutopilot;
+  vanishedHandlers.autopilot!.onLaunchAutopilot = async (params, paseo) => {
+    disappear = true;
+    return origLaunch(params, paseo);
+  };
+  const vanishedTool = createFactoryTools(vanishedHandlers).autopilotTools.find(({ name }) => name === "factory_launch_autopilot")!;
+  const vanishedRes = await vanishedTool.execute(
+    { title: "Build", requirement: "Build", planSummary: "Plan", steps: ["Work"], acceptance: ["Check"], projectGroupId: "grp-race" },
+    context,
+  );
+  assert.equal(vanishedRes.isError, true);
+  assert.equal(vanishedRes.text, "无法确认当前 Bot 会话的归属或项目范围，请通过该 Bot 的最新会话重试。");
+  assert.equal(probed, 0);
   await runner.close();
 });

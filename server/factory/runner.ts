@@ -2581,7 +2581,10 @@ export class FactoryRunner {
     }
 
     const scopeBotId = input.originBotId?.trim() || scopeBotHint?.id;
-    const scopeBot = (scopeBotId ? await this.bots?.resolveActiveAgentForBot(scopeBotId) : undefined) ?? scopeBotHint;
+    const scopeBot = scopeBotId ? await this.bots?.resolveActiveAgentForBot(scopeBotId) : undefined;
+    if (scopeBotId && !scopeBot) {
+      throw new Error("无法确认当前 Bot 会话的归属或项目范围，请通过该 Bot 的最新会话重试。");
+    }
     if (scopeBot && scopeBot.scope.mode !== "all_projects") {
       for (const spec of specs) {
         const projectId = spec.projectId?.trim() || null;
