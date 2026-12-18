@@ -1,3 +1,6 @@
+import { botOnlyWorkspaceKeys, botOwnerIds } from "../bots/model";
+import { BotsSection } from "../bots/sidebar-section";
+import { useBots } from "../bots/store";
 import { Button, SearchField, SegmentedControl } from "../ui/primitives";
 import { font, radius, space } from "../ui/tokens";
 import type { WorkspaceIndicator } from "@getpaseo/plugin";
@@ -223,6 +226,7 @@ export function GroupedSidebarView(view: PluginSidebarViewProps) {
   const paseo = usePaseo();
   const toast = useToast();
   const device = useSidebarDeviceState();
+  const bots = useBots();
   const {
     groupingMode,
     collapsedGroups,
@@ -378,9 +382,29 @@ export function GroupedSidebarView(view: PluginSidebarViewProps) {
     optimisticControllerRef.current?.reconcile(liveMap);
   }, [liveWorkspacePinGroups, pinOverrides.size, pendingArchives.size]);
 
+  const hideBotThreads = device.values.hideBotThreads;
+  const botAgentIds = useMemo(() => botOwnerIds(bots.bots), [bots.bots]);
+  const ownedByBot = (agent: { id: string; hostId: string }) =>
+    hideBotThreads && agent.hostId === bots.hostId && botAgentIds.has(agent.id);
+  const botThreadGroups = useAgents({
+    hosts: hostFilter,
+    where: (agent) => ownedByBot(agent) && agent.status !== "closed" && !agent.background,
+    groupBy: (agent) => agent.workspace.key,
+  });
+  const nonBotThreadGroups = useAgents({
+    hosts: hostFilter,
+    where: (agent) => hideBotThreads && !ownedByBot(agent) && agent.status !== "closed" && !agent.background,
+    groupBy: (agent) => agent.workspace.key,
+  });
+  const hiddenBotWorkspaces = useMemo(() => botOnlyWorkspaceKeys(
+    botThreadGroups.map((group) => group.key),
+    nonBotThreadGroups.map((group) => group.key),
+  ), [botThreadGroups, nonBotThreadGroups]);
+  const botHostAgents = useAgents({ hosts: bots.hostId ? [bots.hostId] : [] });
+
   const unreadAgentGroups = useAgents({
     hosts: hostFilter,
-    where: isAgentUnread,
+    where: (agent) => !ownedByBot(agent) && isAgentUnread(agent),
     groupBy: (agent) => agent.workspace.key,
   });
 
@@ -391,7 +415,7 @@ export function GroupedSidebarView(view: PluginSidebarViewProps) {
 
   const ordinaryRunningAgentGroups = useAgents({
     hosts: hostFilter,
-    where: isOrdinaryAgentRunningForSidebar,
+    where: (agent) => !ownedByBot(agent) && isOrdinaryAgentRunningForSidebar(agent),
     groupBy: (agent) => agent.workspace.key,
   });
 
@@ -446,6 +470,7 @@ export function GroupedSidebarView(view: PluginSidebarViewProps) {
   const unreadWorkspaces = useWorkspaces({
     hosts: hostFilter,
     where: (ws) =>
+      !hiddenBotWorkspaces.has(ws.ref.key) &&
       !pendingArchives.has(ws.ref.key) &&
       isWorkspaceUnread(ws, unreadAgentWorkspaceKeys, factoryAgentWorkspaceKeys) &&
       (!isSearching ||
@@ -461,6 +486,7 @@ export function GroupedSidebarView(view: PluginSidebarViewProps) {
   const runningWorkspaces = useWorkspaces({
     hosts: hostFilter,
     where: (ws) =>
+      !hiddenBotWorkspaces.has(ws.ref.key) &&
       !pendingArchives.has(ws.ref.key) &&
       isWorkspaceRunning(
         ws,
@@ -494,6 +520,7 @@ export function GroupedSidebarView(view: PluginSidebarViewProps) {
   const recentCandidateWorkspaces = useWorkspaces({
     hosts: hostFilter,
     where: (ws) =>
+      !hiddenBotWorkspaces.has(ws.ref.key) &&
       !pendingArchives.has(ws.ref.key) &&
       !isEffectivelyPinned(ws.ref.key, ws.pinnedAt, pinOverrides) &&
       isWorkspaceRecentCandidate(ws, recentExcludedKeys) &&
@@ -526,6 +553,7 @@ export function GroupedSidebarView(view: PluginSidebarViewProps) {
     where: (ws) =>
       !ws.background &&
       !factoryOnlyWorkspaceKeys.has(ws.ref.key) &&
+      !hiddenBotWorkspaces.has(ws.ref.key) &&
       !pendingArchives.has(ws.ref.key) &&
       isEffectivelyPinned(ws.ref.key, ws.pinnedAt, pinOverrides) &&
       (!isSearching ||
@@ -555,6 +583,7 @@ export function GroupedSidebarView(view: PluginSidebarViewProps) {
     hosts: hostFilter,
     where: (ws) =>
       !ws.background &&
+      !hiddenBotWorkspaces.has(ws.ref.key) &&
       !pendingArchives.has(ws.ref.key) &&
       isEffectivelyPinned(ws.ref.key, ws.pinnedAt, pinOverrides),
     groupBy: (ws) => ws.project.key,
@@ -564,6 +593,7 @@ export function GroupedSidebarView(view: PluginSidebarViewProps) {
     hosts: hostFilter,
     where: (ws) =>
       !ws.background &&
+      !hiddenBotWorkspaces.has(ws.ref.key) &&
       !pendingArchives.has(ws.ref.key) &&
       !isEffectivelyPinned(ws.ref.key, ws.pinnedAt, pinOverrides),
     orderBy: (left, right) =>
@@ -591,6 +621,7 @@ export function GroupedSidebarView(view: PluginSidebarViewProps) {
     where: (ws) =>
       isSearching &&
       !ws.background &&
+      !hiddenBotWorkspaces.has(ws.ref.key) &&
       !pendingArchives.has(ws.ref.key) &&
       !isEffectivelyPinned(ws.ref.key, ws.pinnedAt, pinOverrides) &&
       matchesWorkspaceQuery(ws, searchTerms, runningAgentWorkspaceKeys.has(ws.ref.key)),
@@ -618,6 +649,7 @@ export function GroupedSidebarView(view: PluginSidebarViewProps) {
     hosts: hostFilter,
     where: (ws) =>
       !ws.background &&
+      !hiddenBotWorkspaces.has(ws.ref.key) &&
       !pendingArchives.has(ws.ref.key) &&
       !isEffectivelyPinned(ws.ref.key, ws.pinnedAt, pinOverrides) &&
       resolveEffectiveWorkspaceIndicator(
@@ -1273,6 +1305,13 @@ export function GroupedSidebarView(view: PluginSidebarViewProps) {
         contentContainerStyle={{ paddingTop: 4, paddingBottom: 20 }}
         keyboardShouldPersistTaps="handled"
       >
+        <SectionErrorBoundary label="Bots" theme={theme}>
+          <BotsSection theme={theme} store={bots} hideThreads={hideBotThreads}
+            setHideThreads={(value) => device.update((current) => ({ ...current, hideBotThreads: value }))}
+            open={(id, hostId) => navigation.openAgent(
+              botHostAgents.find((agent) => agent.id === id) ?? { kind: "agent", id, hostId, key: JSON.stringify([hostId, id]) },
+            )} />
+        </SectionErrorBoundary>
         {renderCollapsibleSection({
           keyPrefix: "unread",
           boundaryLabel: "未读区",

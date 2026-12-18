@@ -1,3 +1,4 @@
+import { registerBotsClient } from "./client/bots/sidebar-section";
 import type {
   PluginButtonRegistration,
   PluginClientContext,
@@ -334,6 +335,7 @@ export default function contribute(client: PluginClientContext) {
   const removeWorktreesSidebar = client.addSidebarHeaderItem({
     id: WORKTREES_SCREEN_ID, title: "Worktree 管理", Component: WorktreesSidebarItem,
   });
+  const removeBots = registerBotsClient(client);
   const removeGroupedSidebarView = client.addSidebarView({
     id: SIDEBAR_VIEW_ID,
     title: "分组折叠项目视图",
@@ -466,6 +468,7 @@ export default function contribute(client: PluginClientContext) {
     removeFactoryPanel();
     removeFingerprintOverviewCommand();
     removeLiveSpeedCommand();
+    removeBots();
     removeGroupedSidebarView();
     removeWorktreesSidebar();
     removeWorktreesScreen();

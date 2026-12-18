@@ -989,6 +989,8 @@ test("device settings schema defaults and collapse helpers work cleanly", () => 
     groupingMode: "path",
     hideEmptyProjects: false,
   });
+  assert.equal(legacyParsed.hideBotThreads, false);
+  assert.equal(areSidebarSettingsEqual(legacyParsed, { ...legacyParsed, hideBotThreads: true }), false);
   assert.equal(legacyParsed.showDiffStat, true);
   assert.equal(legacyParsed.factoryRunningSectionCollapsed, false);
 });

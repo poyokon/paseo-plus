@@ -810,6 +810,7 @@ export function areSidebarSettingsEqual(
     left.factoryRunningSectionCollapsed === right.factoryRunningSectionCollapsed &&
     left.recentSectionCollapsed === right.recentSectionCollapsed &&
     left.showDiffStat === right.showDiffStat &&
+    left.hideBotThreads === right.hideBotThreads &&
     sameStringArray(left.collapsedGroups, right.collapsedGroups) &&
     sameStringArray(left.collapsedProjects, right.collapsedProjects)
   );
