@@ -29,16 +29,24 @@ export function redactHandoff(text: string) {
     .replace(/\b(?:sk-[\w-]{12,}|gh[pousr]_[\w-]{12,}|github_pat_[\w-]{12,}|eyJ[\w-]+\.[\w-]+\.[\w-]+)\b/g, "[已脱敏]");
 }
 
+export interface HandoffWorkspaceContext {
+  sourceWorkspaceId: string;
+  topicTitle?: string;
+  agentId: string;
+  registerCleanup: (cleanup: () => Promise<void>) => void;
+}
+
 export async function handoffBotThread(
   store: BotStore,
   input: HandoffInput,
   paseo: Paseo,
-  resolveWorkspace: (bot: BotRecord) => Promise<string>,
+  resolveWorkspace: (bot: BotRecord, context: HandoffWorkspaceContext) => Promise<string>,
   options: HandoffOptions,
   expectedAgentId?: string,
 ) {
   let createdId: string | undefined;
   let previousId: string | undefined;
+  let cleanupWorkspace: (() => Promise<void>) | undefined;
   let result;
   try {
     result = await store.transaction(async (bots) => {
@@ -98,16 +106,22 @@ export async function handoffBotThread(
     const handoffFile = `${time.replace(/[.:]/g, "-")}-${randomUUID()}.md`;
     const runtime = input.runtime ?? bot.runtime;
     await ensureProviderConfigured(paseo, runtime.provider);
-    const workspaceId = await resolveWorkspace(bot);
-    await store.writeHandoff(bot.id, handoffFile, redactHandoff(content).slice(0, 30_000));
     const existingThread = bot.threads.find(({ agentId }) => agentId === previousId);
     const threadTitle = existingThread?.title?.trim() || undefined;
+    const nextAgentId = randomUUID();
+    const workspaceId = await resolveWorkspace(bot, {
+      sourceWorkspaceId: existingThread?.workspaceId ?? agent.workspaceId!,
+      topicTitle: threadTitle,
+      agentId: nextAgentId,
+      registerCleanup: (cleanup) => { cleanupWorkspace = cleanup; },
+    });
+    await store.writeHandoff(bot.id, handoffFile, redactHandoff(content).slice(0, 30_000));
     let created;
     try {
       await refreshIdle();
       const { model: _model, ...config } = runtime;
       created = await paseo.workspaces.ref(workspaceId).agents.create({
-        agentId: randomUUID(),
+        agentId: nextAgentId,
         title: threadTitle ? `${bot.name} · ${threadTitle}` : bot.name,
         metadata: { [BOT_ID_METADATA_KEY]: bot.id, [BOT_HANDOFF_METADATA_KEY]: handoffFile },
         config: { ...config, provider: botProviderModel(runtime) },
@@ -144,6 +158,9 @@ export async function handoffBotThread(
   } catch (error) {
     if (createdId) {
       await paseo.agents.ref(createdId).archive?.().catch(() => {});
+    }
+    if (cleanupWorkspace) {
+      await cleanupWorkspace().catch(() => {});
     }
     throw error;
   }

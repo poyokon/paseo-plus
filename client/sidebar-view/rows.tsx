@@ -265,6 +265,7 @@ export const GroupHeaderRow = memo(function GroupHeaderRow({
 
 export const ProjectHeaderRow = memo(function ProjectHeaderRow({
   reference,
+  displayNameOverride,
   groupingMode,
   workspaceCount,
   pinnedCount,
@@ -280,6 +281,7 @@ export const ProjectHeaderRow = memo(function ProjectHeaderRow({
   onToggle,
 }: {
   reference: ProjectRef;
+  displayNameOverride?: string;
   groupingMode: SidebarGroupingMode;
   workspaceCount: number;
   pinnedCount: number;
@@ -306,7 +308,11 @@ export const ProjectHeaderRow = memo(function ProjectHeaderRow({
     return null;
   }
 
-  const parsed = parseProjectGroup(project, groupingMode);
+  const effectiveDisplayName = displayNameOverride ?? project.displayName;
+  const parsed = parseProjectGroup(
+    effectiveDisplayName === project.displayName ? project : { ...project, displayName: effectiveDisplayName },
+    groupingMode,
+  );
   const label = parsed.projectLabel;
   const marginLeft = getProjectHeaderMarginLeft(depth);
   const projectIconName = project.kind === "git" ? "BookMarked" : "Box";
@@ -330,8 +336,8 @@ export const ProjectHeaderRow = memo(function ProjectHeaderRow({
         accessibilityRole="button"
         accessibilityLabel={
           isEmpty
-            ? `在项目 ${project.displayName} 中新建工作区`
-            : `${collapsed ? "展开" : "折叠"}项目 ${project.displayName}`
+            ? `在项目 ${effectiveDisplayName} 中新建工作区`
+            : `${collapsed ? "展开" : "折叠"}项目 ${effectiveDisplayName}`
         }
         onPress={isEmpty ? openNewWorkspace : onToggle}
         onHoverIn={() => setHeaderHovered(true)}
@@ -417,7 +423,7 @@ export const ProjectHeaderRow = memo(function ProjectHeaderRow({
 
       <Pressable
         accessibilityRole="button"
-        accessibilityLabel={`在 ${project.displayName} 中新建工作区`}
+        accessibilityLabel={`在 ${effectiveDisplayName} 中新建工作区`}
         onPress={openNewWorkspace}
         onHoverIn={() => setHeaderHovered(true)}
         onHoverOut={() => setHeaderHovered(false)}

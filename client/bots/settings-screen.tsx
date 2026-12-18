@@ -17,7 +17,10 @@ function ProjectOption({ reference, theme, selected, disabled, select }: {
 }
 
 function areBotsSettingsEqual(a: BotsSettingsValues, b: BotsSettingsValues): boolean {
-  return a.openMode === b.openMode && a.workspaceRoot === b.workspaceRoot && a.projectId === b.projectId;
+  return a.openMode === b.openMode &&
+    a.projectMode === b.projectMode &&
+    a.workspaceRoot === b.workspaceRoot &&
+    a.projectId === b.projectId;
 }
 
 export function BotsSettingsScreen({ theme, host }: PluginSurfaceProps) {
@@ -109,6 +112,9 @@ export function BotsSettingsScreen({ theme, host }: PluginSurfaceProps) {
   }
 
   const errorMessage = error ?? (settings.saveError ? formatBotRpcError(settings.saveError, "保存 Bot 设置失败，请稍后重试。") : null);
+  const missingSelectedProject = Boolean(
+    values.projectId && !projects.some((reference) => reference.id === values.projectId),
+  );
 
   return <View style={{ width: "100%", gap: space.lg, paddingTop: space.sm, paddingBottom: 24 }}>
     {hasExternalUpdate && <Notice theme={theme} tone="warning" message="设置已在其他位置更新，当前已保留你的未保存修改。">
@@ -127,6 +133,17 @@ export function BotsSettingsScreen({ theme, host }: PluginSurfaceProps) {
           options={[{ label: "原生会话框（推荐）", value: "native" }, { label: "独立聊天室", value: "chatroom" }]}
           onValueChange={(openMode) => update({ openMode })}
         />
+        <SettingsSelect<BotsSettingsValues["projectMode"]>
+          label="项目组织方式"
+          hint="独立项目在按名称分组时会自动归入侧边栏 bots 分组并为每个 Bot 单独折叠一层，每个新话题占用一行工作区；共用项目会把所有 Bot 放在同一个项目下。"
+          value={values.projectMode}
+          disabled={settings.saving}
+          options={[
+            { label: "每个 Bot 独立项目（推荐）", value: "per_bot" },
+            { label: "所有 Bot 共用同一个项目", value: "shared" },
+          ]}
+          onValueChange={(projectMode) => update({ projectMode })}
+        />
         <SettingsInput
           ref={bindWorkspaceInput}
           label="默认工作区目录"
@@ -138,24 +155,31 @@ export function BotsSettingsScreen({ theme, host }: PluginSurfaceProps) {
         />
       </SettingsCard>
     </SettingsSection>
-    <SettingsSection title="统一归属项目">
-      <SettingsCard>
-        <View style={{ padding: space.md, gap: space.sm }}>
-          <Text style={{ color: theme.colors.foregroundMuted, fontSize: font.small, lineHeight: 18 }}>
-            为新建 Bot 的专属工作区指定归属项目，便于在侧边栏统一整理。
-          </Text>
-          <View style={{ ...row, flexWrap: "wrap" }}>
-            <Button theme={theme} label="自动使用 bots 目录项目" size="sm" selected={!values.projectId}
-              disabled={settings.saving} onPress={() => update({ projectId: null })} />
-            {projects.map((reference) => (
-              <ProjectOption key={reference.key} reference={reference} theme={theme}
-                selected={values.projectId === reference.id} disabled={settings.saving}
-                select={() => update({ projectId: reference.id })} />
-            ))}
+    {values.projectMode === "shared" && (
+      <SettingsSection title="统一归属项目">
+        <SettingsCard>
+          <View style={{ padding: space.md, gap: space.sm }}>
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: font.small, lineHeight: 18 }}>
+              为新建 Bot 的专属工作区指定归属项目，便于在侧边栏统一整理。
+            </Text>
+            <View style={{ ...row, flexWrap: "wrap" }}>
+              <Button theme={theme} label="自动使用 bots 目录项目" size="sm" selected={!values.projectId}
+                disabled={settings.saving} onPress={() => update({ projectId: null })} />
+              {projects.map((reference) => (
+                <ProjectOption key={reference.key} reference={reference} theme={theme}
+                  selected={values.projectId === reference.id} disabled={settings.saving}
+                  select={() => update({ projectId: reference.id })} />
+              ))}
+            </View>
+            {missingSelectedProject && (
+              <Text style={{ color: theme.colors.statusWarning, fontSize: font.small, lineHeight: 18 }}>
+                原项目已不存在，保存后将自动回退，建议重新选择。
+              </Text>
+            )}
           </View>
-        </View>
-      </SettingsCard>
-    </SettingsSection>
+        </SettingsCard>
+      </SettingsSection>
+    )}
     <View style={{ ...row, alignItems: "center" }}>
       <Button
         theme={theme}
