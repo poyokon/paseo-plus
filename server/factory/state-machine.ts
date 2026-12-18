@@ -62,6 +62,7 @@ export type CreateRunInput = {
   stagingEnvName?: string | null;
   leadAgentId?: string | null;
   originAgentId?: string | null;
+  originBotId?: string | null;
   originWorkspaceId?: string | null;
   confirmedConstraints?: string[];
   planNote?: string | null;
@@ -279,6 +280,7 @@ export function createRun(input: CreateRunInput, nowIso: string): FactoryRun {
     activeAgentId: null,
     leadAgentId: input.leadAgentId ?? null,
     originAgentId: input.originAgentId?.trim() || null,
+    originBotId: input.originBotId?.trim() || null,
     originWorkspaceId: input.originWorkspaceId?.trim() || null,
     lastError: null,
     delivery: null,

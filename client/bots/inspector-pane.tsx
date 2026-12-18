@@ -1,12 +1,12 @@
 import type { PluginTheme } from "@getpaseo/plugin";
-import { ScrollView } from "@getpaseo/plugin/client/ui";
+import { Modal, ScrollView } from "@getpaseo/plugin/client/ui";
 import { useState } from "react";
 import { Text, View } from "react-native";
 import type { BotRecord, BotThreadRef } from "../../shared/bots";
 import { FACTORY_STATUS_LABELS, FACTORY_SLOT_LABELS, type FactoryRun } from "../../shared/factory";
 import { Button, Card, Notice, SegmentedControl, row } from "../ui/primitives";
 import { BotIdentity } from "./inbox-pane";
-import { useBotHandle } from "./store";
+import { useBotHandle, type Bots } from "./store";
 
 export type OpenAgent = (agentId: string) => void;
 
@@ -35,10 +35,12 @@ export function BotProfile({ bot, theme, onEdit }: { bot: BotRecord; theme: Plug
   </Card>;
 }
 
-export function ThreadPreview({ thread, hostId, theme, active, openAgent }: {
-  thread: BotThreadRef; hostId: string; theme: PluginTheme; active?: boolean; openAgent?: OpenAgent;
+export function ThreadPreview({ thread, hostId, theme, active, openAgent, readHandoff }: {
+  thread: BotThreadRef; hostId: string; theme: PluginTheme; active?: boolean; openAgent?: OpenAgent; readHandoff?: (file: string) => Promise<{ content: string }>;
 }) {
   const handle = useBotHandle(thread.agentId, hostId);
+  const [summary, setSummary] = useState<string | null>(null);
+  const [summaryError, setSummaryError] = useState(false);
   const [expanded, setExpanded] = useState(false);
   const [preview, setPreview] = useState<{ text: string; error: boolean } | null>(null);
   const toggle = () => {
@@ -55,6 +57,16 @@ export function ThreadPreview({ thread, hostId, theme, active, openAgent }: {
   return <Card theme={theme} compact>
     <Text style={{ color: theme.colors.foreground, fontWeight: "600" }}>{active ? "当前线程" : "历史线程"}</Text>
     <Fact theme={theme} label="创建时间" value={new Date(thread.createdAt).toLocaleString("zh-CN")} />
+    {thread.provider && <Fact theme={theme} label="模型" value={[thread.provider, thread.model].filter(Boolean).join(" / ")} />}
+    {thread.endedAt && <Fact theme={theme} label="结束时间" value={new Date(thread.endedAt).toLocaleString("zh-CN")} />}
+    {thread.handoffFile && readHandoff && <Button theme={theme} size="sm" label="查看交接摘要" onPress={() => {
+      setSummaryError(false);
+      void readHandoff(thread.handoffFile!).then(({ content }) => setSummary(content)).catch(() => setSummaryError(true));
+    }} />}
+    {summaryError && <Notice theme={theme} tone="danger" message="无法读取交接摘要。" />}
+    {summary !== null && <Modal open title="交接摘要" onOpenChange={(open) => { if (!open) setSummary(null); }}>
+      <Modal.Content><Text selectable style={{ color: theme.colors.foreground }}>{summary}</Text></Modal.Content>
+    </Modal>}
     <Fact theme={theme} label="工作区 ID" value={thread.workspaceId} />
     <View style={row}>
       <Button theme={theme} size="sm" label={expanded ? "收起预览" : "查看预览"} expanded={expanded} onPress={toggle} />
@@ -64,8 +76,8 @@ export function ThreadPreview({ thread, hostId, theme, active, openAgent }: {
   </Card>;
 }
 
-export function InspectorPane({ bot, theme, hostId, runs, openAgent, onEdit, openRun }: {
-  bot: BotRecord; theme: PluginTheme; hostId: string; runs: readonly FactoryRun[];
+export function InspectorPane({ bot, theme, hostId, runs, openAgent, onEdit, openRun, readHandoff }: {
+  bot: BotRecord; theme: PluginTheme; hostId: string; runs: readonly FactoryRun[]; readHandoff: Bots["readHandoff"];
   openAgent?: OpenAgent; onEdit(): void; openRun(runId: string): void;
 }) {
   const [tab, setTab] = useState<(typeof tabs)[number][0]>("profile");
@@ -92,7 +104,7 @@ export function InspectorPane({ bot, theme, hostId, runs, openAgent, onEdit, ope
       </Card>}
       {tab === "threads" && (bot.threads.length ? [...bot.threads].reverse().map((thread) =>
         <ThreadPreview key={thread.agentId} theme={theme} thread={thread} hostId={hostId}
-          active={thread.agentId === bot.activeAgentId} openAgent={openAgent} />
+          active={thread.agentId === bot.activeAgentId} openAgent={openAgent} readHandoff={(file) => readHandoff({ id: bot.id, file })} />
       ) : <Notice theme={theme} message="此 Bot 尚无线程。" />)}
     </ScrollView>
   </View>;

@@ -4,8 +4,10 @@ import type { RpcInput } from "@getpaseo/plugin";
 import {
   BOT_ID_METADATA_KEY, adoptBotAgentRpc, allowsBotProject, botProviderModel, botRecordSchema,
   boundBotId, createBotRpc, deleteBotRpc, ensureBotAgentRpc, isExcludedBotSession, listBotsRpc, markBotReadRpc,
-  updateBotRpc, watchBotsSubscription, type BotDraft, type BotRecord,
+  handoffBotThreadRpc, readBotHandoffRpc, updateBotRpc, watchBotsSubscription, type BotDraft, type BotRecord,
 } from "../../shared/bots";
+import { createBotAutonomy, type FactoryBotsBridge } from "./autonomy";
+import { handoffBotThread, isBusyBotThread, type HandoffInput, type HandoffOptions } from "./handoff";
 import { registerBotPrompt } from "./prompt";
 import { BotStore } from "./store";
 
@@ -48,11 +50,20 @@ function usable(agent: { archivedAt?: string | null; status: string } | undefine
   return Boolean(agent && !agent.archivedAt && agent.status !== "closed");
 }
 
-export class BotService {
-  private readonly store: BotStore;
+interface BotServiceOptions extends HandoffOptions {
+  claimFactoryRuns?(agentId: string, botId: string): Promise<void>;
+}
 
-  constructor(store: BotStore) {
+export class BotService {
+  private readonly handoffs = new Set<string>();
+  private readonly automaticAttempts = new Map<string, string>();
+
+  private readonly store: BotStore;
+  private readonly options: BotServiceOptions;
+
+  constructor(store: BotStore, options: BotServiceOptions = {}) {
     this.store = store;
+    this.options = options;
   }
 
   async list() {
@@ -99,7 +110,7 @@ export class BotService {
     });
   }
 
-  async adopt(input: RpcInput<typeof adoptBotAgentRpc>, paseo: Paseo) {
+  async adopt(input: Omit<RpcInput<typeof adoptBotAgentRpc>, "claimFactoryRuns"> & { claimFactoryRuns?: boolean }, paseo: Paseo) {
     const handle = paseo.agents.ref(input.agentId);
     let rollback: (() => Promise<void>) | undefined;
     const bot = await this.store.transaction(async (bots) => {
@@ -119,7 +130,7 @@ export class BotService {
         entry.threads.some((thread) => thread.agentId === agent.id));
       if (owner && owner.id !== existing?.id) throw new Error("此会话已归属其他 Bot");
 
-      const target = input.draft ? newBot(input.draft) : findBot(bots, input.id);
+      const target = existing ?? newBot(input.draft!);
       if (!existing) {
         await this.store.home(target.id);
         bots.push(target);
@@ -132,6 +143,14 @@ export class BotService {
       }
       return target;
     }, async () => { await rollback?.(); });
+
+    if (input.claimFactoryRuns !== false) {
+      try {
+        await this.options.claimFactoryRuns?.(input.agentId, bot.id);
+      } catch (error) {
+        throw new Error("会话已收编，但未完成的工厂任务认领失败", { cause: error });
+      }
+    }
 
     let reload: "omitted" | "done" | "busy" | "failed" = "omitted";
     if (input.reloadNow) {
@@ -148,6 +167,58 @@ export class BotService {
     return { bot, reload };
   }
 
+  async handoff(input: HandoffInput, paseo: Paseo, expectedAgentId?: string) {
+    if (this.handoffs.has(input.id)) throw new Error("此 Bot 正在续命，请稍候");
+    this.handoffs.add(input.id);
+    try {
+      return await handoffBotThread(this.store, input, paseo, (bot) => this.resolveWorkspace(bot, paseo),
+        this.options, expectedAgentId);
+    } finally {
+      this.handoffs.delete(input.id);
+    }
+  }
+
+  async autoHandoff(agentId: string, paseo: Paseo) {
+    const bot = (await this.store.read()).find((entry) => entry.activeAgentId === agentId);
+    if (!bot || bot.autonomy.autoHandoffMode !== "auto_when_idle" || this.handoffs.has(bot.id) ||
+        this.automaticAttempts.get(bot.id) === agentId) return;
+    const agent = (await paseo.agents.ref(agentId).refresh())?.agent;
+    const used = agent?.lastUsage?.contextWindowUsedTokens;
+    const max = agent?.lastUsage?.contextWindowMaxTokens;
+    if (!agent || agent.status !== "idle" || isBusyBotThread(agent) || used == null || !max ||
+        used / max < bot.autonomy.autoHandoffOnContextRatio ||
+        this.handoffs.has(bot.id) || this.automaticAttempts.get(bot.id) === agentId) return;
+    this.automaticAttempts.set(bot.id, agentId);
+    await this.handoff({ id: bot.id }, paseo, agentId);
+  }
+
+  private async resolveWorkspace(bot: BotRecord, paseo: Paseo): Promise<string> {
+    let workspaceId: string | null = null;
+    if (bot.scope.defaultWorkspaceId && bot.scope.mode !== "home_only") {
+      const workspace = await paseo.workspaces.ref(bot.scope.defaultWorkspaceId).refresh();
+      if (workspace && !workspace.archivingAt && !workspace.background &&
+          allowsBotProject(bot.scope, workspace.projectId ?? null)) workspaceId = workspace.id;
+    }
+    if (!workspaceId) {
+      const home = await this.store.home(bot.id);
+      const homeId = stableWorkspaceId("bot-home", bot.id);
+      const existing = await paseo.workspaces.ref(homeId).refresh();
+      if (existing?.archivingAt) throw new Error("Bot 专属工作区正在归档");
+      const workspace = existing ?? await paseo.workspaces.create({
+        workspaceId: homeId,
+        idempotencyKey: `bot-home:${bot.id}`,
+        title: bot.name,
+        source: { kind: "directory", path: home },
+        metadata: { [BOT_ID_METADATA_KEY]: bot.id },
+      });
+      if (workspace.id !== homeId || workspace.metadata?.[BOT_ID_METADATA_KEY] !== bot.id) {
+        throw new Error("无法确认 Bot 专属工作区");
+      }
+      workspaceId = workspace.id;
+    }
+    return workspaceId;
+  }
+
   ensure(id: string, paseo: Paseo) {
     return this.store.transaction(async (bots) => {
       const bot = findBot(bots, id);
@@ -159,29 +230,7 @@ export class BotService {
         }
       }
 
-      let workspaceId: string | null = null;
-      if (bot.scope.defaultWorkspaceId && bot.scope.mode !== "home_only") {
-        const workspace = await paseo.workspaces.ref(bot.scope.defaultWorkspaceId).refresh();
-        if (workspace && !workspace.archivingAt && !workspace.background &&
-            allowsBotProject(bot.scope, workspace.projectId ?? null)) workspaceId = workspace.id;
-      }
-      if (!workspaceId) {
-        const home = await this.store.home(bot.id);
-        const homeId = stableWorkspaceId("bot-home", bot.id);
-        const existing = await paseo.workspaces.ref(homeId).refresh();
-        if (existing?.archivingAt) throw new Error("Bot 专属工作区正在归档");
-        const workspace = existing ?? await paseo.workspaces.create({
-          workspaceId: homeId,
-          idempotencyKey: `bot-home:${bot.id}`,
-          title: bot.name,
-          source: { kind: "directory", path: home },
-          metadata: { [BOT_ID_METADATA_KEY]: bot.id },
-        });
-        if (workspace.id !== homeId || workspace.metadata?.[BOT_ID_METADATA_KEY] !== bot.id) {
-          throw new Error("无法确认 Bot 专属工作区");
-        }
-        workspaceId = workspace.id;
-      }
+      const workspaceId = await this.resolveWorkspace(bot, paseo);
 
       const threadSeed = ["bot-thread", bot.id, bot.activeAgentId ?? "", workspaceId];
       const { model: _model, ...runtime } = bot.runtime;
@@ -209,9 +258,34 @@ export class BotService {
   }
 }
 
-export function registerBots(server: PluginServerContext, store = new BotStore()) {
-  const service = new BotService(store);
-  const removePrompt = registerBotPrompt(server, () => store.read());
+export function registerBots(server: PluginServerContext, store = new BotStore(), options: BotServiceOptions = {}) {
+  const service = new BotService(store, options);
+  const removePrompt = registerBotPrompt(server, () => store.read(), (id, file) => store.readHandoff(id, file));
+  const bridge: FactoryBotsBridge = {
+    resolveBotForAgent: async (agentId) => (await store.read()).find((bot) => bot.activeAgentId === agentId),
+    resolveActiveAgentForBot: async (botId) => (await store.read()).find((bot) => bot.id === botId && bot.activeAgentId),
+    autonomy: createBotAutonomy(),
+  };
+  async function turnMessageId(agentId: string, turnId: string, paseo: Paseo) {
+    const page = await paseo.agents.ref(agentId).timeline.refetch({ direction: "tail", limit: 1, wholeTurns: true });
+    const user = page.entries.find(({ turnId: id, item }) => id === turnId && item.type === "user_message")?.item;
+    return user?.type === "user_message" ? user.messageId ?? undefined : undefined;
+  }
+  const removeBefore = server.addHook("agent.turn.before", async ({ agent, turnId }, { paseo }) => {
+    bridge.autonomy.beginTurn(agent.id, turnId);
+    if (!turnId || !bridge.autonomy.getAutomatedTurn(agent.id)) return;
+    const messageId = await turnMessageId(agent.id, turnId, paseo).catch(() => undefined);
+    if (messageId) bridge.autonomy.identifyTurn(agent.id, turnId, messageId);
+  });
+  const removeAfter = server.addHook("agent.turn.after", async ({ agent, turnId }, { paseo }) => {
+    if (turnId && bridge.autonomy.getAutomatedTurn(agent.id)) {
+      void turnMessageId(agent.id, turnId, paseo).catch(() => undefined).then((messageId) => {
+        bridge.autonomy.finishTurn(agent.id, turnId, messageId);
+      });
+    } else if (turnId) bridge.autonomy.finishTurn(agent.id, turnId);
+    if (!boundBotId(agent) || isExcludedBotSession(agent)) return;
+    void service.autoHandoff(agent.id, paseo).catch(() => console.warn("[bots] 自动续命失败"));
+  });
   const subscriptions = new Set<() => void>();
 
   const hostIdFor = (paseo: Paseo) => paseo.hosts.list().then(({ self }) => self.serverId, () => null);
@@ -224,6 +298,8 @@ export function registerBots(server: PluginServerContext, store = new BotStore()
   server.handle(deleteBotRpc, ({ id }) => service.delete(id));
   server.handle(adoptBotAgentRpc, (input, { paseo }) => service.adopt(input, paseo));
   server.handle(ensureBotAgentRpc, ({ id }, { paseo }) => service.ensure(id, paseo));
+  server.handle(handoffBotThreadRpc, (input, { paseo }) => service.handoff(input, paseo));
+  server.handle(readBotHandoffRpc, async ({ id, file }) => ({ content: await store.readHandoff(id, file) }));
   server.handle(watchBotsSubscription, (_input, { paseo, push, signal }) => {
     if (signal.aborted) return;
     let changed = false;
@@ -253,9 +329,12 @@ export function registerBots(server: PluginServerContext, store = new BotStore()
     }).catch(stop);
   });
 
-  return async () => {
+  const cleanup = async () => {
     removePrompt();
+    removeBefore();
+    removeAfter();
     for (const stop of subscriptions) stop();
     await store.close();
   };
+  return Object.assign(cleanup, { bridge, subscribe: store.subscribe.bind(store) });
 }

@@ -3,12 +3,12 @@ import type { PluginTheme } from "@getpaseo/plugin";
 import { Modal, TextInput } from "@getpaseo/plugin/client/ui";
 import { useState, type ReactNode } from "react";
 import { Switch, Text, View } from "react-native";
-import { BOT_AVATAR_ICONS, allowsBotProject, botAutonomySchema, botDraftSchema, type BotDraft, type BotRecord } from "../../shared/bots";
+import { BOT_AVATAR_ICONS, BOT_DEFAULT_ACTIONS, allowsBotProject, botAutonomySchema, botDraftSchema, type BotDraft, type BotRecord } from "../../shared/bots";
 import { Button, SegmentedControl, row } from "../ui/primitives";
 
 type Theme = { theme: PluginTheme };
 
-function Field({ theme, label, value, onChangeText, multiline, numeric }: Theme & {
+export function BotField({ theme, label, value, onChangeText, multiline, numeric }: Theme & {
   label: string; value: string; onChangeText: (value: string) => void; multiline?: boolean; numeric?: boolean;
 }) {
   return <View style={{ gap: 4 }}>
@@ -85,8 +85,8 @@ export function BotForm({ theme, hostId, initial, onSave, onDelete, children, su
   }
 
   return <View style={{ gap: 10 }}>
-    <Field theme={theme} label="昵称" value={draft.name} onChangeText={(value) => set("name", value)} />
-    <Field theme={theme} label="角色" value={draft.roleTitle} onChangeText={(value) => set("roleTitle", value)} />
+    <BotField theme={theme} label="昵称" value={draft.name} onChangeText={(value) => set("name", value)} />
+    <BotField theme={theme} label="角色" value={draft.roleTitle} onChangeText={(value) => set("roleTitle", value)} />
     <Text style={{ color: theme.colors.foreground }}>头像</Text>
     <SegmentedControl theme={theme} options={[["icon", "图标"], ["emoji", "表情"], ["monogram", "字母"]]}
       value={draft.avatar.kind} onChange={(kind) => set("avatar", {
@@ -96,21 +96,21 @@ export function BotForm({ theme, hostId, initial, onSave, onDelete, children, su
       {BOT_AVATAR_ICONS.map((icon, index) => <Button key={icon} theme={theme} icon={icon} size="sm"
         label="" accessibilityLabel={["机器人", "闪光", "星星", "爱心", "书签"][index]}
         selected={draft.avatar.value === icon} onPress={() => set("avatar", { ...draft.avatar, value: icon })} />)}
-    </View> : <Field theme={theme} label={draft.avatar.kind === "emoji" ? "表情" : "字母"}
+    </View> : <BotField theme={theme} label={draft.avatar.kind === "emoji" ? "表情" : "字母"}
       value={draft.avatar.value} onChangeText={(value) => set("avatar", { ...draft.avatar, value })} />}
-    <Field theme={theme} label="头像配色（#RRGGBB）" value={draft.avatar.accent}
+    <BotField theme={theme} label="头像配色（#RRGGBB）" value={draft.avatar.accent}
       onChangeText={(accent) => set("avatar", { ...draft.avatar, accent })} />
-    <Field theme={theme} label="人设" value={draft.persona.systemPrompt} multiline
+    <BotField theme={theme} label="人设" value={draft.persona.systemPrompt} multiline
       onChangeText={(systemPrompt) => set("persona", { ...draft.persona, systemPrompt })} />
-    <Field theme={theme} label="语气" value={draft.persona.tone}
+    <BotField theme={theme} label="语气" value={draft.persona.tone}
       onChangeText={(tone) => set("persona", { ...draft.persona, tone })} />
-    <Field theme={theme} label="提供者标识" value={draft.runtime.provider}
+    <BotField theme={theme} label="提供者标识" value={draft.runtime.provider}
       onChangeText={(provider) => set("runtime", { ...draft.runtime, provider })} />
-    <Field theme={theme} label="模型标识" value={draft.runtime.model}
+    <BotField theme={theme} label="模型标识" value={draft.runtime.model}
       onChangeText={(model) => set("runtime", { ...draft.runtime, model })} />
-    <Field theme={theme} label="思考选项（可选）" value={draft.runtime.thinkingOptionId ?? ""}
+    <BotField theme={theme} label="思考选项（可选）" value={draft.runtime.thinkingOptionId ?? ""}
       onChangeText={(value) => set("runtime", { ...draft.runtime, thinkingOptionId: value.trim() || undefined })} />
-    <Field theme={theme} label="运行模式（可选）" value={draft.runtime.modeId ?? ""}
+    <BotField theme={theme} label="运行模式（可选）" value={draft.runtime.modeId ?? ""}
       onChangeText={(value) => set("runtime", { ...draft.runtime, modeId: value.trim() || undefined })} />
     <Text style={{ color: theme.colors.foreground }}>项目作用域</Text>
     <SegmentedControl theme={theme} value={draft.scope.mode}
@@ -137,14 +137,21 @@ export function BotForm({ theme, hostId, initial, onSave, onDelete, children, su
       </View>}
     </>}
     <Text style={{ color: theme.colors.foreground }}>自主权</Text>
-    <SegmentedControl theme={theme} value={autonomy.mode} options={[["internal_autonomous", "内部自主"], ["confirm_each_action", "逐项确认"]]}
+    <SegmentedControl theme={theme} value={autonomy.mode} options={[["internal_autonomous", "内部自主"], ["report_only", "仅汇报"], ["confirm_each_action", "逐项确认"], ["custom", "自定义"]]}
       onChange={(mode) => set("autonomy", { ...autonomy, mode })} />
-    <Field theme={theme} label="续接提醒阈值（%，默认 85）" value={ratio} onChangeText={setRatio} numeric />
-    <View style={row}>
-      <Switch accessibilityLabel="启用续接提醒偏好" value={autonomy.autoHandoffMode === "prompt"}
-        onValueChange={(value) => set("autonomy", { ...autonomy, autoHandoffMode: value ? "prompt" : "off" })} />
-      <Text style={{ color: theme.colors.foreground }}>续接提醒偏好</Text>
-    </View>
+    {autonomy.mode === "custom" && BOT_DEFAULT_ACTIONS.map((action, index) => {
+      const labels = ["启动预览任务", "要求修改", "重试工厂任务", "恢复工厂任务", "发起只读审查"];
+      return <View key={action} style={row}>
+        <Switch accessibilityLabel={labels[index]} value={autonomy.allowedActions.includes(action)}
+          onValueChange={(enabled) => set("autonomy", { ...autonomy, allowedActions: enabled
+            ? [...autonomy.allowedActions, action] : autonomy.allowedActions.filter((item) => item !== action) })} />
+        <Text style={{ color: theme.colors.foreground }}>{labels[index]}</Text>
+      </View>;
+    })}
+    <BotField theme={theme} label="续接提醒阈值（%，默认 85）" value={ratio} onChangeText={setRatio} numeric />
+    <SegmentedControl theme={theme} value={autonomy.autoHandoffMode}
+      options={[["prompt", "达阈值提醒"], ["auto_when_idle", "空闲自动续命"], ["off", "关闭"]]}
+      onChange={(autoHandoffMode) => set("autonomy", { ...autonomy, autoHandoffMode })} />
     <View style={row}>
       <Switch accessibilityLabel="置顶" value={draft.pinned ?? false} onValueChange={(value) => set("pinned", value)} />
       <Text style={{ color: theme.colors.foreground }}>置顶</Text>

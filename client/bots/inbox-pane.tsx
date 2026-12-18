@@ -33,7 +33,7 @@ export function BotIdentity({ bot, theme }: { bot: BotRecord; theme: PluginTheme
 
 export function botRuns(bot: BotRecord, runs: readonly FactoryRun[]) {
   const threads = new Set([bot.activeAgentId, ...bot.threads.map(({ agentId }) => agentId)]);
-  return runs.filter((run) => run.originAgentId && threads.has(run.originAgentId) && !run.archivedAt);
+  return runs.filter((run) => !run.archivedAt && (run.originBotId ? run.originBotId === bot.id : run.originAgentId && threads.has(run.originAgentId)));
 }
 
 export function useBotAgent(agentId: string | null, hostId: string) {

@@ -1,3 +1,4 @@
+import type { FactoryBotsBridge } from "../bots/autonomy";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
   factoryAcceptRunRpc,
@@ -25,9 +26,10 @@ import { registerWorktrees } from "../worktrees/service";
 import { FactoryRunner } from "./runner";
 import { createFactoryOpenHook } from "./tools";
 
-export function registerFactory(server: PluginServerContext) {
+export function registerFactory(server: PluginServerContext, options?: { bots?: FactoryBotsBridge }) {
   const settings = server.registerSettings(factorySettings);
   const runner = new FactoryRunner({
+    bots: options?.bots,
     notifications: server.notifications,
     async settings() {
       const state = await settings.read();
@@ -111,7 +113,7 @@ export function registerFactory(server: PluginServerContext) {
   }));
   server.handle(factoryDeployStagingRpc, (input) => runner.deployStaging(input));
 
-  return async () => {
+  const cleanup = async () => {
     try {
       removeOpen();
       removeTurnEnd();
@@ -121,4 +123,9 @@ export function registerFactory(server: PluginServerContext) {
       await removeSettings();
     }
   };
+  return Object.assign(cleanup, {
+    claimFactoryRuns: runner.claimFactoryRuns.bind(runner),
+    botTaskSummary: runner.botTaskSummary.bind(runner),
+    refreshBotNotifications: runner.refreshBotNotifications.bind(runner),
+  });
 }

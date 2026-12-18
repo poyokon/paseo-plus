@@ -21,6 +21,7 @@ export function AdoptModal({ theme, store, hostId, initialAgentId, onClose }: {
 }) {
   const [query, setQuery] = useState("");
   const [selectedId, setSelectedId] = useState(initialAgentId ?? null);
+  const [claimFactoryRuns, setClaimFactoryRuns] = useState(true);
   const [reloadNow, setReloadNow] = useState(false);
   const [targetBotId, setTargetBotId] = useState<string | null>(null);
   const [binding, setBinding] = useState(false);
@@ -49,7 +50,7 @@ export function AdoptModal({ theme, store, hostId, initialAgentId, onClose }: {
 
   async function adopt(target: { id: string } | { draft: typeof initial }) {
     if (!agent) throw new Error("所选会话已不可收编");
-    const result = await store.adopt({ ...target, agentId: agent.id, reloadNow: reloadNow && !busyAgent });
+    const result = await store.adopt({ ...target, agentId: agent.id, claimFactoryRuns, reloadNow: reloadNow && !busyAgent });
     if (result.reload === "busy") toast.show("已收编，会话正在处理任务，已跳过重载", { variant: "info" });
     else if (result.reload === "failed") toast.error("已收编，重载失败");
     else toast.show("会话已收编", { variant: "info" });
@@ -64,13 +65,17 @@ export function AdoptModal({ theme, store, hostId, initialAgentId, onClose }: {
     }).finally(() => setBinding(false));
   }
 
-  const reloadControl = <View style={row}>
+  const reloadControl = <><View style={row}>
     <Switch value={reloadNow && !busyAgent} disabled={Boolean(busyAgent)}
       accessibilityLabel="收编后立即重载会话以注入人设" onValueChange={setReloadNow} />
     <Text style={{ color: theme.colors.foreground, flexShrink: 1 }}>
       {busyAgent ? "会话正在处理任务，收编时跳过重载" : "收编后立即重载会话以注入人设"}
     </Text>
-  </View>;
+  </View><View style={row}>
+    <Switch value={claimFactoryRuns} accessibilityLabel="同时接管此会话下未完成的工厂任务"
+      onValueChange={setClaimFactoryRuns} />
+    <Text style={{ color: theme.colors.foreground, flexShrink: 1 }}>同时接管此会话下未完成的工厂任务</Text>
+  </View></>;
 
   return <Modal open title="收编现有会话" onOpenChange={(open) => { if (!open) onClose(); }}>
     <Modal.Content>

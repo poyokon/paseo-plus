@@ -1,3 +1,5 @@
+import { isExcludedBotSession } from "../../shared/bots";
+import type { FactoryBotsBridge } from "../bots/autonomy";
 import { createWorktreeManager, type FactoryCleanupTarget } from "../worktrees/service";
 import { createHash, randomUUID } from "node:crypto";
 import { access } from "node:fs/promises";
@@ -72,6 +74,7 @@ import { ConversationLaunches, conversationLaunchKey } from "./conversation-laun
 import {
   ConversationNotificationQueue,
   CONVERSATION_NOTIFICATION_REPORT_ONLY_FOOTER,
+  autonomousNotification,
   buildConversationNotificationMessageId,
   DEFAULT_CONVERSATION_NOTIFICATION_FILE,
   createFileConversationNotificationStorage,
@@ -227,6 +230,7 @@ type AgentBinding = {
 type CriticalRemoteStep = "pr_opening" | "pr_merging" | "push_pr";
 
 export type FactoryRunnerOptions = {
+  bots?: FactoryBotsBridge;
   settings: () => Promise<FactorySettings>;
   notifications?: PluginNotifications;
   store?: FactoryStore;
@@ -665,7 +669,10 @@ export class FactoryRunner {
   private pendingRecoveryFlush = true;
   private activeNotificationFlush: Promise<void> | null = null;
 
+  private readonly bots?: FactoryBotsBridge;
+
   constructor(options: FactoryRunnerOptions) {
+    this.bots = options.bots;
     this.readSettingsImpl = options.settings;
     this.notifications = options.notifications;
     this.store = options.store ?? new FactoryStore();
@@ -717,6 +724,7 @@ export class FactoryRunner {
       onRunChecks: (agentId, input, caller) => this.handleToolRunChecks(agentId, input, caller),
       onSubmitBuild: (agentId, input, caller) => this.handleToolSubmitBuild(agentId, input, caller),
       onSubmitReview: (agentId, input, caller) => this.handleToolSubmitReview(agentId, input, caller),
+      bots: this.bots,
       autopilot: {
         onLaunchAutopilot: (params, paseo) =>
           this.startRun(
@@ -726,6 +734,7 @@ export class FactoryRunner {
               projectIds: params.projectIds,
               sourceAgentId: params.sourceAgentId,
               originAgentId: params.sourceAgentId,
+              originBotId: params.originBotId,
               originWorkspaceId: params.workspaceId,
               title: params.title,
               prTitle: params.prTitle,
@@ -1568,14 +1577,15 @@ export class FactoryRunner {
   ): string {
     const expectedOriginAgentId = run.originAgentId?.trim();
     const expectedOriginWorkspaceId = run.originWorkspaceId?.trim();
-    if (!expectedOriginAgentId || !expectedOriginWorkspaceId || expectedOriginAgentId !== item.originAgentId) {
+    if (!expectedOriginAgentId || (!expectedOriginWorkspaceId && !(run.originBotId && this.bots)) ||
+        expectedOriginAgentId !== item.originAgentId) {
       throw new Error("通知目标与任务归属上下文不匹配，已拒绝发送");
     }
     const slotIds = Object.values(run.slotAgentIds ?? {});
     if (slotIds.includes(item.originAgentId)) {
       throw new Error("拒绝向工厂岗位子会话发送主管通知");
     }
-    return expectedOriginWorkspaceId;
+    return expectedOriginWorkspaceId || run.originBotId!;
   }
 
   private waitForNotificationIdle(id: string, handle: AgentHandle): void {
@@ -1604,9 +1614,56 @@ export class FactoryRunner {
     return this.raceWithAbort(promise, this.shutdownAbort.signal, { ms: this.notificationTimeoutMs, message });
   }
 
+  async claimFactoryRuns(agentId: string, botId: string) {
+    await this.ensureWritable();
+    await this.saveRuns((snapshot) => {
+      let changed = false;
+      for (const [id, run] of snapshot) {
+        if (!run.originBotId && run.originAgentId === agentId && !isFactoryTerminalPhase(run.phase)) {
+          snapshot.set(id, { ...run, originBotId: botId });
+          changed = true;
+        }
+      }
+      return changed;
+    });
+    this.refreshBotNotifications();
+    void this.broadcast();
+  }
+
+  async botTaskSummary(botId: string, agentId: string) {
+    await this.ensureLoaded();
+    return [...this.runs.values()].filter((run) => !isFactoryTerminalPhase(run.phase) &&
+      (run.originBotId === botId || (!run.originBotId && run.originAgentId === agentId)))
+      .slice(0, 20).map((run) => `- ${run.id} · ${run.title} · ${run.phase}/${run.status}`).join("\n");
+  }
+
+  refreshBotNotifications() {
+    if (!this.lastPaseo || this.closed) return;
+    void this.flushPendingNotifications(true).catch(() => console.warn("[factory] 无法刷新 Bot 待发通知"));
+  }
+
   private async sendConversationNotifications(
     items: ConversationNotificationItem[],
   ): Promise<Map<string, ConversationNotificationOutcome>> {
+    const groups = new Map<string, ConversationNotificationItem[]>();
+    for (const item of items) {
+      const botId = this.bots && this.runs.get(item.runId)?.originBotId;
+      const key = botId ? `bot:${botId}` : `agent:${item.originAgentId}`;
+      const group = groups.get(key) ?? [];
+      group.push(item);
+      groups.set(key, group);
+    }
+    const outcomes = new Map<string, ConversationNotificationOutcome>();
+    for (const group of groups.values()) {
+      const botId = this.bots && this.runs.get(group[0].runId)?.originBotId;
+      for (const [key, value] of await this.sendNotificationGroup(group, botId || undefined)) {
+        outcomes.set(key, value);
+      }
+    }
+    return outcomes;
+  }
+
+  private async sendNotificationGroup(items: ConversationNotificationItem[], botId?: string) {
     const outcomes = new Map<string, ConversationNotificationOutcome>();
     if (this.closed || this.store.storageWarning) return outcomes;
     const paseo = this.lastPaseo;
@@ -1638,7 +1695,9 @@ export class FactoryRunner {
     });
     if (candidates.length === 0) return outcomes;
 
-    const originAgentId = candidates[0].item.originAgentId;
+    const bot = botId ? await this.bots?.resolveActiveAgentForBot(botId) : undefined;
+    if (botId && (!bot?.activeAgentId || !bot.activeWorkspaceId)) return outcomes;
+    const originAgentId = bot?.activeAgentId ?? candidates[0].item.originAgentId;
     if (this.notificationHostCalls.has(originAgentId)) return outcomes;
     const handle = paseo.agents.ref(originAgentId);
     const refresh = await this.waitForNotificationHost(
@@ -1657,18 +1716,23 @@ export class FactoryRunner {
         })
       | undefined;
     const afterRefresh = this.now();
+    const latestBot = botId ? await this.bots?.resolveActiveAgentForBot(botId)
+      : await this.bots?.resolveBotForAgent(originAgentId);
+    if (botId && (latestBot?.activeAgentId !== originAgentId || latestBot?.activeWorkspaceId !== bot?.activeWorkspaceId)) return outcomes;
     const ready = candidates.flatMap(({ item, workspaceId }) => {
       const currentWorkspaceId = validate(item, afterRefresh);
       if (!currentWorkspaceId) return [];
       let error: string | undefined;
       if (!agent || agent.archivedAt || agent.status === "closed") {
         error = "目标主管会话已关闭或归档，无法送达通知";
-      } else if (agent.background === true || Boolean(agent.labels?.[FACTORY_RUN_LABEL])) {
+      } else if (agent.background === true || Boolean(agent.labels?.[FACTORY_RUN_LABEL]) ||
+        Boolean(latestBot && isExcludedBotSession(agent)) ||
+        Boolean(botId && Object.values(this.runs.get(item.runId)?.slotAgentIds ?? {}).includes(originAgentId))) {
         error = "目标会话非主管交互会话，已拒绝发送通知";
       } else if (typeof agent.id !== "string" || agent.id.trim() !== originAgentId) {
         error = "目标主管会话标识缺失或与任务归属不一致，已拒绝发送";
       } else if (currentWorkspaceId !== workspaceId ||
-        typeof agent.workspaceId !== "string" || agent.workspaceId.trim() !== workspaceId) {
+        typeof agent.workspaceId !== "string" || agent.workspaceId.trim() !== (bot?.activeWorkspaceId ?? workspaceId)) {
         error = "目标主管会话工作区缺失或与任务归属工作区不一致，已拒绝发送";
       }
       if (!error) return [item];
@@ -1683,21 +1747,27 @@ export class FactoryRunner {
 
     const first = ready[0];
     const grouped = ready.length > 1;
-    const message = grouped
+    let message = grouped
       ? `[软件工厂｜完成] ${ready.length} 项任务已完成交付，请查看软件工厂任务卡片。\n注：${CONVERSATION_NOTIFICATION_REPORT_ONLY_FOOTER}`
       : first.message;
     const messageId = grouped
       ? buildConversationNotificationMessageId(`completed-group:${JSON.stringify(ready.map(({ key }) => key).sort())}`)
       : first.messageId;
+    if (latestBot?.autonomy.mode === "internal_autonomous" || latestBot?.autonomy.mode === "custom") {
+      message = autonomousNotification(message, latestBot.autonomy.allowedActions);
+    }
+    if (latestBot) this.bots?.autonomy.markAutomatedTurn(originAgentId, { botId: latestBot.id, messageId });
     try {
-      const sent = await this.waitForNotificationHost(originAgentId, handle.send(message, {
+      const send = handle.send(message, {
         activeTurnBehavior: "queue",
         messageId,
-      }), "发送主管会话通知超时");
+      });
+      const sent = await this.waitForNotificationHost(originAgentId, send, "发送主管会话通知超时");
       if (!sent.aborted) {
         for (const { key } of ready) outcomes.set(key, undefined);
       }
     } catch (error) {
+      if (latestBot) this.bots?.autonomy.clearAutomatedTurn(originAgentId, messageId);
       for (const { key } of ready) outcomes.set(key, { error });
     }
     return outcomes;
@@ -2194,6 +2264,7 @@ export class FactoryRunner {
     return this.saveRuns((snapshot) => {
       previous = snapshot.get(next.id);
       if (!insert && !previous) throw new Error(`未找到工厂任务：${next.id}`);
+      if (previous?.originBotId) next.originBotId = previous.originBotId;
       snapshot.set(next.id, next);
       return true;
     }, () => this.enqueueConversationNotificationIfNeeded(previous, next));
@@ -2671,6 +2742,7 @@ export class FactoryRunner {
           stagingEnvName: stagingEnv?.name ?? null,
           leadAgentId: input.sourceAgentId ?? originAgentId ?? null,
           originAgentId,
+          originBotId: input.originBotId ?? null,
           originWorkspaceId,
           title: input.title,
           prTitle: input.prTitle,
@@ -2714,7 +2786,17 @@ export class FactoryRunner {
       throw new Error("当前会话缺少有效的 originAgentId 或 originWorkspaceId，拒绝执行控制操作");
     }
     const current = this.requireRun(input.runId);
-    assertConversationOrigin(current, input.originAgentId, input.originWorkspaceId);
+    if (current.originBotId && this.bots) {
+      if ((await this.bots.resolveActiveAgentForBot(current.originBotId))?.activeAgentId !== input.originAgentId) {
+        throw new Error("仅归属 Bot 的当前活跃线程可以控制此任务");
+      }
+    } else {
+      assertConversationOrigin(current, input.originAgentId, input.originWorkspaceId);
+    }
+    if (this.bots?.autonomy.getAutomatedTurn(input.originAgentId) &&
+        (current.stopAt !== "preview" || current.autoMergePr || current.remoteDelivery?.length || current.remoteActivity)) {
+      throw new Error("自动化轮次只能推进停在预览且未进入远端交付的任务");
+    }
     if (current.revision !== input.expectedRevision) {
       throw new Error(
         `任务状态已变更（当前版本 v${current.revision}，请求版本 v${input.expectedRevision}），请刷新后重试`,

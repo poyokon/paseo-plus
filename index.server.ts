@@ -50,8 +50,12 @@ export default function contribute(server: PluginServerContext) {
     tokenRefreshTimers.add(timer);
   });
   const cleanupQuota = registerQuota(server);
-  const cleanupBots = registerBots(server);
-  const cleanupFactory = registerFactory(server);
+  const cleanupBots = registerBots(server, undefined, {
+    claimFactoryRuns: (agentId, botId) => cleanupFactory.claimFactoryRuns(agentId, botId),
+    factorySummary: (botId, agentId) => cleanupFactory.botTaskSummary(botId, agentId),
+  });
+  const cleanupFactory = registerFactory(server, { bots: cleanupBots.bridge });
+  const stopBotRouting = cleanupBots.subscribe(cleanupFactory.refreshBotNotifications);
   const cleanupQuickChoices = registerQuickChoices(server);
   const cleanupRichReply = registerRichReply(server);
   const cleanupSecretInput = registerSecretInput(server);
@@ -109,6 +113,7 @@ export default function contribute(server: PluginServerContext) {
     stopTokenRefresh();
     for (const timer of tokenRefreshTimers) clearTimeout(timer);
     await fingerprint.close();
+    stopBotRouting();
     await cleanupBots();
     await cleanupFactory();
     await cleanupAutoReview();
