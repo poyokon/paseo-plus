@@ -22,6 +22,7 @@ import {
   factorySettings,
   factorySnapshotRpc,
   factoryStartRunRpc,
+  factorySyncPrStatusRpc,
   factorySyncRemoteHeadRpc,
   factoryWatchSubscription,
   type FactoryAcceptRunInput,
@@ -49,6 +50,8 @@ import {
   type FactorySlot,
   type FactorySnapshot,
   type FactoryStartRunInput,
+  type FactorySyncPrStatusInput,
+  type FactorySyncPrStatusResult,
   type FactorySyncRemoteHeadInput,
 } from "../../shared/factory";
 import { newestRunsFirst, pickWorkspaceRun } from "./model";
@@ -90,6 +93,7 @@ export type FactoryActions = {
   requestChanges(input: FactoryRequestChangesParams): Promise<FactoryRun>;
   discardRun(input: FactoryDiscardRunInput): Promise<FactoryRun>;
   controlRun(input: FactoryControlRunInput): Promise<FactoryRun>;
+  syncPrStatus(input: FactorySyncPrStatusInput): Promise<FactorySyncPrStatusResult>;
   syncRemoteHead(input: FactorySyncRemoteHeadInput): Promise<FactoryRun>;
   closeExternalPr(input: FactoryCloseExternalPrInput): Promise<FactoryRun>;
   runChecks(input: FactoryRunChecksInput): Promise<FactoryRunChecksResult>;
@@ -150,6 +154,7 @@ const emptyActions: FactoryActions = {
   async requestChanges() { return disconnectedError(); },
   async discardRun() { return disconnectedError(); },
   async controlRun() { return disconnectedError(); },
+  async syncPrStatus() { return disconnectedError(); },
   async syncRemoteHead() { return disconnectedError(); },
   async closeExternalPr() { return disconnectedError(); },
   async runChecks() { return disconnectedError(); },
@@ -729,6 +734,14 @@ export function createFactoryStore(
     );
   }
 
+  async function syncPrStatus(input: FactorySyncPrStatusInput): Promise<FactorySyncPrStatusResult> {
+    return runAction([input.runId], "刷新 PR 状态失败", async () => {
+      const result = await client.rpc(factorySyncPrStatusRpc, input);
+      applyRun(result.run);
+      return result;
+    });
+  }
+
   async function syncRemoteHead(input: FactorySyncRemoteHeadInput): Promise<FactoryRun> {
     return runAction([input.runId], "同步远端 HEAD 失败", async () => {
       const { run } = await client.rpc(factorySyncRemoteHeadRpc, input);
@@ -904,6 +917,7 @@ export function createFactoryStore(
     requestChanges,
     discardRun,
     controlRun,
+    syncPrStatus,
     syncRemoteHead,
     closeExternalPr,
     runChecks,

@@ -12556,3 +12556,108 @@ test("closeExternalPr confirms merged/closed PRs atomically without deleting wor
     }
   }
 });
+
+test("syncPrStatus and closeExternalPr support legacy pre-#91 runs with missing worktree cwd", async (t) => {
+  const dir = await makeTempDir(t);
+  const projectRoot = join(dir, "main-repo");
+  await mkdir(projectRoot, { recursive: true });
+  const storePath = join(dir, "runs.json");
+  const mergeSha = "c".repeat(40);
+  const buildSha = "1".repeat(40);
+  const seed = createRun({
+    id: "legacy-79",
+    projectId: "proj-legacy",
+    projectName: "paseo-plus",
+    workspaceId: "ws-legacy",
+    workspaceName: "legacy",
+    cwd: join(dir, "removed-worktree"),
+    requirement: "Legacy PR",
+    stopAt: "pr",
+    branch: "factory/1-4-legacy",
+    baseSha: "a".repeat(40),
+  }, "2026-12-18T03:09:43.000Z");
+  const legacyRun = FactoryRunSchema.parse({
+    ...seed,
+    phase: "review",
+    status: "ready",
+    activeSlot: null,
+    prNumber: 79,
+    prUrl: "https://github.com/org/repo/pull/79",
+    prPlatform: "github",
+    delivery: null,
+    remoteDelivery: undefined,
+    build: { summary: "ok", changedFiles: [], commitSha: buildSha, at: "2026-12-18T03:16:00.000Z" },
+    events: [
+      { id: "e1", at: "2026-12-18T03:21:08.000Z", phase: "review", slot: "host", kind: "pr_ready", detail: "ready" },
+    ],
+  });
+  await new FactoryStore(storePath).save([legacyRun]);
+
+  let mode: "offline" | "merged" = "offline";
+  const seenCwds: string[] = [];
+  const { manager: hostChecks } = createFakeHostChecks();
+  const runner = new FactoryRunner({
+    store: new FactoryStore(storePath),
+    hostChecks,
+    settings: async () => DEFAULT_FACTORY_SETTINGS,
+    discard: async () => assert.fail("must not delete worktree"),
+    exec: async (command, args, cwd) => {
+      seenCwds.push(cwd);
+      if (command === "git" && args.includes("get-url")) return { stdout: "https://github.com/org/repo.git", stderr: "" };
+      if (mode === "offline") throw new Error("network down");
+      return {
+        stdout: JSON.stringify({
+          number: 79,
+          html_url: "https://github.com/org/repo/pull/79",
+          state: "closed",
+          merged: true,
+          merge_commit_sha: mergeSha,
+          head: { ref: "factory/1-4-legacy", sha: buildSha, repo: { full_name: "org/repo" } },
+          base: { ref: "main", repo: { full_name: "org/repo" } },
+        }),
+        stderr: "",
+      };
+    },
+    now: () => "2026-12-18T08:20:00.000Z",
+  });
+  const fakePaseo = {
+    projects: { list: async () => ({ projects: [{ projectId: "proj-legacy", projectRootPath: projectRoot }] }) },
+  } as unknown as Parameters<FactoryRunner["syncPrStatus"]>[1];
+
+  try {
+    await runner.getRun(legacyRun.id);
+    // Startup must not contact remote for legacy run without remoteDelivery
+    assert.equal(seenCwds.length, 0);
+
+    const offline = await runner.syncPrStatus({ runId: legacyRun.id }, fakePaseo);
+    assert.equal(offline.changed, false);
+    assert.equal(offline.run.revision, legacyRun.revision);
+    assert.equal(offline.run.status, "ready");
+    assert.ok(seenCwds.every((cwd) => cwd === projectRoot));
+
+    mode = "merged";
+    const synced = await runner.syncPrStatus({ runId: legacyRun.id }, fakePaseo);
+    assert.equal(synced.changed, true);
+    assert.equal(synced.run.phase, "review");
+    assert.equal(synced.run.status, "ready");
+    assert.equal(synced.run.delivery?.prState, "merged");
+    assert.equal(synced.run.delivery?.prMergedBy, "external");
+
+    const syncedAgain = await runner.syncPrStatus({ runId: legacyRun.id }, fakePaseo);
+    assert.equal(syncedAgain.changed, false);
+    assert.equal(syncedAgain.run.revision, synced.run.revision);
+
+    const closed = await runner.closeExternalPr({
+      runId: legacyRun.id,
+      expectedRevision: synced.run.revision,
+      outcome: "merged",
+    }, fakePaseo);
+    assert.equal(closed.phase, "done");
+    assert.equal(closed.delivery?.merged, true);
+    assert.equal(closed.delivery?.prMergedBy, "external");
+    assert.equal(closed.delivery?.worktreeCleaned, false);
+    assert.equal(closed.delivery?.remoteBranchDeleted, false);
+  } finally {
+    await runner.close();
+  }
+});
