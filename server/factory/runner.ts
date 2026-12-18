@@ -1387,6 +1387,7 @@ export class FactoryRunner {
     signal: AbortSignal,
     isCurrent: () => boolean,
   ): Promise<TurnOutcome | null> {
+    let consecutiveBusyTimeouts = 0;
     let waitResult = await this.raceWaitForFinish(agent, signal);
     while (waitResult && (waitResult.status === "permission" || waitResult.status === "timeout") && isCurrent()) {
       const snap = await agent.refresh().catch(() => null);
@@ -1404,6 +1405,12 @@ export class FactoryRunner {
           continue;
         }
         if (isAgentBusy(refreshed)) {
+          if (++consecutiveBusyTimeouts === 3) {
+            return {
+              status: "error",
+              error: `「${FACTORY_SLOT_LABELS[slot]}」岗位连续 ${consecutiveBusyTimeouts} 次等待超时，会话仍忙碌。请先检查原会话，再手动重试。`,
+            };
+          }
           waitResult = await this.raceWaitForFinish(agent, signal);
           continue;
         }
@@ -1413,6 +1420,7 @@ export class FactoryRunner {
         return { status: "error", error: `岗位会话状态异常（${refreshed.status}）` };
       }
 
+      consecutiveBusyTimeouts = 0;
       const pending = snap?.agent.pendingPermissions?.[0];
       if (!pending) {
         waitResult = await this.raceWaitForFinish(agent, signal);
@@ -5242,7 +5250,7 @@ export class FactoryRunner {
               ? waitResult.error || `岗位会话异常结束（${waitResult.status}）`
               : `「${FACTORY_SLOT_LABELS[slot]}」未调用结构化工具 ${expectedTool}，已停止并可重试`;
           await this.enqueue(runId, async () => {
-            if (!isCurrent()) return;
+            if (!isCurrent() || tracker.received) return;
             const latest = this.runs.get(runId);
             if (!latest || latest.status !== "running") return;
             await this.commitRun(failRun(latest, failureReason, this.now()));
