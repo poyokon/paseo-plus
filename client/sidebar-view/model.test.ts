@@ -989,6 +989,8 @@ test("device settings schema defaults and collapse helpers work cleanly", () => 
     groupingMode: "path",
     hideEmptyProjects: false,
   });
+  assert.equal(legacyParsed.hideBotThreads, false);
+  assert.equal(areSidebarSettingsEqual(legacyParsed, { ...legacyParsed, hideBotThreads: true }), false);
   assert.equal(legacyParsed.showDiffStat, true);
   assert.equal(legacyParsed.factoryRunningSectionCollapsed, false);
 });
@@ -1332,4 +1334,11 @@ test("formatWorkspaceDiffStat normalizes native diffStat values and hides zero o
     deletionsLabel: "-9",
     accessibilityLabel: "Git 变更：删除 9 行",
   });
+});
+
+test("Bot workspace visibility counts closed foreground threads on either side", () => {
+  const closed = { status: "closed", background: false, archivedAt: null };
+  assert.equal(model.countsForBotWorkspaceVisibility(closed), true);
+  assert.equal(model.countsForBotWorkspaceVisibility({ ...closed, archivedAt: "archived" }), false);
+  assert.equal(model.countsForBotWorkspaceVisibility({ ...closed, background: true }), false);
 });
