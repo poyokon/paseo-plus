@@ -8,7 +8,7 @@ const loader = registerLocalTs();
 after(() => loader.deregister());
 const {
   applyTimelineEvent, applyTimelinePage, contextUsage, displayRows, emptyTimeline,
-  hasUnread, latestActivity, messageSegments,
+  filterChatRows, hasUnread, latestActivity, messageSegments,
 } = await import("./timeline");
 
 const timestamp = "2026-01-01T00:00:00.000Z";
@@ -189,4 +189,21 @@ test("a subscription error invalidates in-flight tail and older history requests
     assert.equal(store.read().error, "连接中断");
     assert.equal(store.read().timeline.rows, rows);
   }
+});
+
+test("filterChatRows hides tool_call entries and counts them when enabled", () => {
+  const rows = [
+    { seqStart: 1, seqEnd: 1, timestamp, turnId: "t1", item: { type: "user_message" as const, text: "hi" } },
+    { seqStart: 2, seqEnd: 2, timestamp, turnId: "t1", item: { type: "tool_call" as const, name: "bash", status: "completed" as const, detail: { type: "shell" as const, command: "ls" } } },
+    { seqStart: 3, seqEnd: 3, timestamp, turnId: "t1", item: { type: "assistant_message" as const, text: "done", messageId: "m1" } },
+    { seqStart: 4, seqEnd: 4, timestamp, turnId: "t1", item: { type: "error" as const, message: "boom" } },
+  ];
+  const shown = filterChatRows(rows as never, false);
+  assert.equal(shown.rows.length, 4);
+  assert.equal(shown.hiddenToolCount, 0);
+
+  const hidden = filterChatRows(rows as never, true);
+  assert.equal(hidden.rows.length, 3);
+  assert.equal(hidden.hiddenToolCount, 1);
+  assert.deepEqual(hidden.rows.map((entry) => entry.item.type), ["user_message", "assistant_message", "error"]);
 });

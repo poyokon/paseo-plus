@@ -66,7 +66,11 @@ function BotsRoom({ params, theme, layout, host, navigation, openScreen, openSet
   const [inbox, showInbox] = useState(!params.botId);
   const [inspector, showInspector] = useState(prevTier.current === "three");
   const [editor, setEditor] = useState<Editor>(params.action === "create" || params.action === "adopt" ? params.action : null);
-  const [localThread, setLocalThread] = useState<{ botId: string; agentId: string | null; seq: number } | null>(null);
+  const [localThread, setLocalThread] = useState<{ botId: string; agentId: string | null; seq: number } | null>(() =>
+    params.botId && params.agentId && params.action !== "adopt"
+      ? { botId: params.botId, agentId: params.agentId, seq: 0 }
+      : null,
+  );
   const [creatingBots, setCreatingBots] = useState<ReadonlySet<string>>(() => new Set());
   const creatingBotsRef = useRef<Set<string>>(new Set());
   const threadOpSeqRef = useRef<Map<string, number>>(new Map());
@@ -98,22 +102,24 @@ function BotsRoom({ params, theme, layout, host, navigation, openScreen, openSet
       setLocalThread((current) => current && current.botId === currentBotId ? current : null);
     }
   }, [currentBotId]);
-  const localThreadEnded = Boolean(
+  const localThreadInvalid = Boolean(
     bot &&
     localThread &&
     localThread.botId === bot.id &&
-    localThread.agentId !== null &&
-    bot.threads.some((entry) => entry.agentId === localThread.agentId && Boolean(entry.endedAt)),
+    localThread.agentId !== null && (
+      bot.threads.some((entry) => entry.agentId === localThread.agentId && Boolean(entry.endedAt)) ||
+      (localThread.seq === 0 && !bot.threads.some((entry) => entry.agentId === localThread.agentId))
+    ),
   );
   useLayoutEffect(() => {
     if (currentBotId && localThread && localThread.botId === currentBotId &&
-        (localThread.agentId === currentBotActiveAgentId || localThreadEnded)) {
+        (localThread.agentId === currentBotActiveAgentId || localThreadInvalid)) {
       setLocalThread(null);
     }
-  }, [currentBotId, currentBotActiveAgentId, localThread, localThreadEnded]);
+  }, [currentBotId, currentBotActiveAgentId, localThread, localThreadInvalid]);
   const creatingThread = Boolean(currentBotId && creatingBots.has(currentBotId));
   const hostId = store.hostId;
-  const activeId = bot && localThread?.botId === bot.id && !localThreadEnded
+  const activeId = bot && localThread?.botId === bot.id && !localThreadInvalid
     ? localThread.agentId : bot?.activeAgentId ?? null;
   const handle = useBotHandle(activeId, hostId);
   const openAgent = navigation && hostId ? (agentId: string) => navigation.openAgent({ agentId, serverId: hostId }) : undefined;
