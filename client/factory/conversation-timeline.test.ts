@@ -25,6 +25,7 @@ import type {
 const loader = registerLocalTs();
 const sharedFactoryCard = await import("../../shared/factory-card");
 const sharedQuickChoices = await import("../../shared/quick-choices");
+const sharedRichReply = await import("../../shared/rich-reply");
 loader.deregister();
 
 const { parseFactoryCard } = sharedFactoryCard;
@@ -179,6 +180,7 @@ function createTimelineHarness() {
     "@getpaseo/plugin/client/ui": clientUi,
     "zod": { z },
     "../../shared/quick-choices": sharedQuickChoices,
+    "../../shared/rich-reply": sharedRichReply,
     "./store": storeStub,
   };
 
@@ -752,6 +754,43 @@ test("coexistence with Quick Choices pipeline keeps pure choices, pure factory, 
   }
 
   dispose();
+});
+
+test("factory timeline transformer coexists with reply blocks and with reply+choices when parser yields both", () => {
+  const { mod } = createTimelineHarness();
+  const replyAndFactory = [
+    "```reply",
+    '{"summary":"已完成工厂启动准备"}',
+    "```",
+    "",
+    "```factory",
+    '{"runId":"run-42"}',
+    "```",
+  ].join("\n");
+
+  const result = mod.transformConversationTimelineMessage(replyAndFactory, "complete", parseFactoryCard, "m-rf");
+  assert.ok(result);
+  assert.deepEqual(
+    result.items.map((item) => item.kind),
+    [sharedRichReply.RICH_REPLY_BLOCK_KIND, mod.FACTORY_CONVERSATION_CARD_KIND],
+  );
+  assert.equal((result.items[0]?.data as { fenceIndex: number }).fenceIndex, 0);
+
+  const customTriple = mod.transformConversationTimelineMessage(
+    "ignored",
+    "complete",
+    () => ({
+      runId: "run-42",
+      before: '```reply\n{"summary":"前置摘要"}\n```',
+      after: '```choices\n{"options":[{"label":"继续"}]}\n```',
+    }),
+    "m-triple",
+  );
+  assert.ok(customTriple);
+  assert.deepEqual(
+    customTriple.items.map((item) => item.kind),
+    [sharedRichReply.RICH_REPLY_BLOCK_KIND, mod.FACTORY_CONVERSATION_CARD_KIND, QUICK_CHOICES_BLOCK_KIND],
+  );
 });
 
 test("custom parser returning choices blocks in before/after emits schema-valid Quick Choices items with monotonic indices", () => {
