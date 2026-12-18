@@ -691,7 +691,7 @@ export async function deliverRun(input: DeliverRunInput): Promise<FactoryDeliver
   }
 
   const retryPr = Boolean(run.prUrl || run.prNumber || run.prPlatform || input.priorPrDelivery || input.remoteIntent);
-  const missingWorktree = retryPr && await lstat(run.cwd).then(() => false, (error: NodeJS.ErrnoException) => {
+  const missingWorktree = mode === "push-pr" && retryPr && await lstat(run.cwd).then(() => false, (error: NodeJS.ErrnoException) => {
     if (error.code !== "ENOENT") throw error;
     return true;
   });
@@ -872,13 +872,16 @@ export async function deliverRun(input: DeliverRunInput): Promise<FactoryDeliver
           [build, review].every((evidence) => evidence?.requirementRevision === revision &&
             evidence?.headSha === head && evidence?.prNumber === prior.prNumber &&
             evidence?.priorHeadSha === priorHead));
-        if (prior.step === "update" && (!matchesEvidence || head !== commitSha || revision !== prior.requirementRevision)) {
+        const supersedesUpdate = prior.step === "update" && revision !== undefined && prior.requirementRevision !== undefined &&
+          revision > prior.requirementRevision;
+        if (prior.step === "update" && (!matchesEvidence ||
+            (!supersedesUpdate && (head !== commitSha || revision !== prior.requirementRevision)))) {
           throw new Error("待续跑的 PR 更新缺少当前需求版本的精确构建与复核证据");
         }
-        if (head !== commitSha) {
-          reviewedUpdate = prior.step === "create" && matchesEvidence;
+        if (head !== commitSha || supersedesUpdate) {
+          reviewedUpdate = (prior.step === "create" || supersedesUpdate) && matchesEvidence && Boolean(priorHead);
           if (!reviewedUpdate) throw new Error("隔离 Worktree 的 HEAD 已变化，请人工核对");
-          await git(exec, worktreeCwd, ["merge-base", "--is-ancestor", commitSha, head]);
+          await git(exec, worktreeCwd, ["merge-base", "--is-ancestor", priorHead!, head]);
           commitSha = head;
         }
       }
@@ -895,7 +898,8 @@ export async function deliverRun(input: DeliverRunInput): Promise<FactoryDeliver
       requirementRevision: run.requirementRevision,
     };
     const operationIntent: FactoryRemoteDeliveryIntent = reviewedUpdate ? {
-      ...intent, step: "update", previousHeadSha: intent.headSha, headSha: commitSha, requirementRevision: run.requirementRevision,
+      ...intent, step: "update", previousHeadSha: intent.step === "update" ? intent.previousHeadSha : intent.headSha,
+      headSha: commitSha, requirementRevision: run.requirementRevision,
     } : intent;
     let remotePr = await reconcileRemoteDelivery(operationIntent, exec, commandCwd);
     if (reviewedUpdate && !remotePr?.previousHead) throw new Error("返工前 PR 的远端 HEAD 已变化");

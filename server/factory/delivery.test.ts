@@ -2556,6 +2556,7 @@ test("reviewed PR updates use each repository's evidence and leave an unchanged 
     const ref = `refs/heads/${local.branch}`;
     let remoteHead = local.baseSha;
     let pushes = 0;
+    let failPush = false;
     const run = { ...makeDeliverableRun(local.worktreeDir, local.branch, local.baseSha),
       projectId, prNumber, prUrl, prPlatform: "github" as const };
     let intent: import("../../shared/factory").FactoryRemoteDeliveryIntent = {
@@ -2569,6 +2570,10 @@ test("reviewed PR updates use each repository's evidence and leave an unchanged 
       if (command === "git" && args.includes("push")) {
         assert.ok(args.includes(`--force-with-lease=${ref}:${remoteHead}`));
         assert.equal(intent.step, "update");
+        if (failPush) {
+          failPush = false;
+          throw new Error("simulated push failure");
+        }
         remoteHead = intent.headSha;
         pushes++;
         return { stdout: "", stderr: "" };
@@ -2582,6 +2587,7 @@ test("reviewed PR updates use each repository's evidence and leave an unchanged 
     return {
       projectId,
       readPushes: () => pushes,
+      failNextPush: () => { failPush = true; },
       async commit(content: string) {
         await writeFile(join(local.worktreeDir, "change.txt"), content);
         await runGit(local.worktreeDir, ["add", "change.txt"]);
@@ -2615,4 +2621,13 @@ test("reviewed PR updates use each repository's evidence and leave an unchanged 
   const second = { api: await api.evidence(3) };
   await Promise.all([api.deliver(3, second), web.deliver(3, second)]);
   assert.deepEqual(repos.map((repo) => repo.readPushes()), [2, 1]);
+
+  await api.commit("api v4");
+  api.failNextPush();
+  await assert.rejects(api.deliver(4, { api: await api.evidence(4) }), /simulated push failure/);
+  await api.commit("api v5");
+  const latest = await api.evidence(5);
+  await assert.rejects(api.deliver(5, { api: { ...latest, requirementRevision: 4 } }), /精确构建与复核证据/);
+  assert.equal((await api.deliver(5, { api: latest })).commitSha, latest.headSha);
+  assert.deepEqual(repos.map((repo) => repo.readPushes()), [3, 1]);
 });

@@ -11120,6 +11120,82 @@ test("resumed multi-repo autopilot releases the activity marker when there are n
   }
 });
 
+for (const [stopAt, autoMergePr, partial] of [
+  ["pr", true, false], ["merge", true, false], ["merge", false, false], ["pr", true, true],
+] as const) {
+  test(`multi-repo PR reconciliation during opening (${stopAt}, auto=${autoMergePr}, partial=${partial})`, async (t) => {
+    let runner: FactoryRunner;
+    const dir = await makeTempDir(t, () => runner?.close());
+    const store = new FactoryStore(join(dir, "runs.json"));
+    const at = "2026-12-18T00:00:00.000Z";
+    const repos = ["api", "web", "docs"].map((projectId, order) => FactoryRepoTargetSchema.parse({
+      projectId, projectName: projectId, alias: projectId, order, workspaceId: `ws-${projectId}`,
+      workspaceName: projectId, cwd: join(dir, projectId), worktreeIsolated: true, isGitRepo: true,
+      branch: `factory/${projectId}`, baseSha: "a".repeat(40), baseBranch: `integration-${projectId}`,
+    }));
+    const seed = createRun({
+      ...repos[0]!, repos, id: "merged-during-open", requirement: "Reconcile without cleanup",
+      autopilot: true, stopAt, autoMergePr,
+    }, at);
+    const { manager: hostChecks, releasedRunIds } = createFakeHostChecks();
+    const interrupted = FactoryRunSchema.parse({
+      ...seed, phase: "review", status: "interrupted", activeSlot: null, remoteActivity: "automatic",
+      checkRuns: await Promise.all(repos.slice(0, 2).map(async (repo) => ({
+        ...await hostChecks.runHostCheck({ runId: seed.id, cwd: repo.cwd, command: "npm test" }),
+        repoId: repo.projectId,
+      }))),
+      review: { verdict: "approved", summary: "Approved", blockers: [], advisories: [],
+        unverified: [], commitSha: null, at },
+    });
+    await store.save([interrupted]);
+    const inspected: string[] = [];
+    runner = new FactoryRunner({
+      store, hostChecks, settings: async () => DEFAULT_FACTORY_SETTINGS,
+      exec: async (_command, args, cwd) => ({
+        stdout: args.includes("status") && cwd !== repos[2]!.cwd ? " M change.txt" :
+          args.includes("rev-parse") ? "a".repeat(40) : "",
+        stderr: "",
+      }),
+      openOrUpdatePr: async ({ run }) => {
+        assert.ok(run.projectId);
+        inspected.push(run.projectId);
+        const isApi = run.projectId === "api";
+        const merged = isApi || !partial;
+        return {
+          platform: "github", branch: run.branch!, targetBranch: `integration-${run.projectId}`,
+          prNumber: isApi ? 31 : 32, prUrl: `https://github.com/org/${run.projectId}/pull/${isApi ? 31 : 32}`,
+          commitSha: (isApi ? "b" : "c").repeat(40), merged,
+          mergeCommitSha: merged ? (isApi ? "d" : "e").repeat(40) : undefined,
+        };
+      },
+      checkPrCiStatus: async () => assert.fail("must not check CI for external merges or stopAt=pr"),
+      mergePrAndCleanup: async () => assert.fail("must not merge reconciled PRs"),
+      discard: async () => assert.fail("must retain all worktrees"),
+    });
+    const { paseo } = createFakePaseo(() => assert.fail("no agent needed"), async () => assert.fail("no agent needed"));
+    await runner.controlRun({ runId: seed.id, expectedRevision: interrupted.revision, action: "resume" }, paseo);
+    await runner.waitForIdle(seed.id);
+    const [stored] = await new FactoryStore(store.filePath).load();
+    assert.deepEqual(inspected, ["api", "web"]);
+    assert.equal(stored?.phase, stopAt === "merge" && autoMergePr ? "done" : "review");
+    assert.equal(stored?.remoteActivity, undefined);
+    assert.equal(stored?.delivery?.repos?.find((repo) => repo.projectId === "api")?.mergeCommitSha, "d".repeat(40));
+    const web = stored?.delivery?.repos?.find((repo) => repo.projectId === "web");
+    assert.equal(web?.commitSha, "c".repeat(40));
+    assert.equal(web?.merged, !partial);
+    if (partial) {
+      assert.match(stored?.events.find((event) => event.kind === "pr_ready")?.detail ?? "", /1 个开放 PR、1 个已合并 PR/);
+    } else {
+      assert.equal(stored?.delivery?.merged, true);
+      assert.equal(stored?.delivery?.worktreeCleaned, false);
+      assert.equal(stored?.delivery?.repos?.find((repo) => repo.projectId === "docs")?.skipped, true);
+      assert.match(stored?.delivery?.summary ?? "", /2 个关联项目 PR 已合并，1 个关联项目无改动/);
+    }
+    assert.equal(stored?.events.some((event) => event.kind === "ci_waiting"), false);
+    assert.deepEqual(releasedRunIds, []);
+  });
+}
+
 for (const stopAt of ["pr", "merge"] as const) {
   test(`restart reconciles ${stopAt === "pr" ? "an externally merged PR" : "a partially merged batch"} without remote writes`, async () => {
     const dir = await mkdtemp(join(tmpdir(), "factory-reconcile-"));
@@ -11135,23 +11211,37 @@ for (const stopAt of ["pr", "merge"] as const) {
     const seed = createRun({
       ...targets[0]!, id: "remote-restart", requirement: "Keep PR evidence", autopilot: true, stopAt,
     }, timestamp);
+    const { manager: hostChecks, releasedRunIds } = createFakeHostChecks();
     const host = "github.com";
     const repos = targets.map((repo, index) => ({
       ...repo, slug: `org/${repo.projectId}`, host, headSha, platform: "github" as const, prNumber: index + 31,
       projectCwd: join(dir, `${repo.projectId}-project`), targetBranch: repo.baseBranch,
+      requirementRevision: seed.requirementRevision,
       step: index === 0 && stopAt === "merge" ? "merge" as const : "create" as const,
     }));
     const run = FactoryRunSchema.parse({
       ...seed, phase: "review", status: "ready", activeSlot: null,
       baseBranch: targets[0]!.baseBranch, repos: targets.length > 1 ? targets : [],
+      originAgentId: "origin", originWorkspaceId: "origin-ws",
+      checkRuns: [await hostChecks.runHostCheck({ runId: seed.id, cwd: seed.cwd, command: "npm test" })],
+      review: { verdict: "approved", summary: "Approved", blockers: [], advisories: [],
+        unverified: [], commitSha: null, at: timestamp },
       remoteDelivery: repos, remoteActivity: stopAt === "merge" ? "automatic" : undefined,
     });
     await store.save([run]);
     let reads = 0;
-    const { manager: hostChecks, releasedRunIds } = createFakeHostChecks();
+    let remoteHead = headSha;
     const runner = new FactoryRunner({
       store, hostChecks, settings: async () => DEFAULT_FACTORY_SETTINGS,
+      verifyWorkspace: async () => "owned",
+      deliver: async () => assert.fail("acceptance must not deliver again"),
       exec: async (command, args, cwd) => {
+        if (command === "git" && args.includes("--git-common-dir")) {
+          return { stdout: join(repos[0]!.projectCwd, ".git"), stderr: "" };
+        }
+        if (command === "git" && args.includes("--show-toplevel")) return { stdout: cwd, stderr: "" };
+        if (command === "git" && args.includes("status")) return { stdout: "", stderr: "" };
+        if (command === "git" && args.includes("HEAD")) return { stdout: headSha, stderr: "" };
         const repo = repos.find((item) => item.projectCwd === cwd)!;
         assert.ok(repo, "read the original project repository");
         if (command === "git" && args.includes("get-url")) return { stdout: `https://${host}/${repo.slug}.git`, stderr: "" };
@@ -11166,7 +11256,7 @@ for (const stopAt of ["pr", "merge"] as const) {
         return { stdout: JSON.stringify({
           number: repo.prNumber, html_url: `https://${host}/${repo.slug}/pull/${repo.prNumber}`,
           state: merged ? "closed" : "open", merged, merge_commit_sha: merged ? mergeSha : null,
-          head: { ref: repo.branch, sha: headSha, repo: remoteRepo },
+          head: { ref: repo.branch, sha: remoteHead, repo: remoteRepo },
           base: { ref: repo.targetBranch, repo: remoteRepo },
         }), stderr: "" };
       },
@@ -11187,6 +11277,26 @@ for (const stopAt of ["pr", "merge"] as const) {
       if (stopAt === "merge") assert.equal(receipts[1]?.merged, false);
       assert.deepEqual(releasedRunIds, []);
       assert.deepEqual(await runner.deleteRuns({ runIds: [run.id] }), { deletedIds: [], skippedIds: [run.id] });
+      if (stopAt === "pr") {
+        assert.ok(after?.delivery);
+        const { paseo } = createFakePaseo(() => assert.fail("no agent needed"), async () => assert.fail("no agent needed"));
+        const accept = {
+          action: "accept" as const, runId: run.id, expectedRevision: after.revision,
+          originAgentId: "origin", originWorkspaceId: "origin-ws",
+        };
+        await assert.rejects(runner.handleConversationAction({ ...accept, originAgentId: "foreign" }, paseo), /拒绝控制/);
+        await assert.rejects(runner.acceptRun({
+          ...accept, mode: "push-pr", targetBranch: "wrong",
+        }, paseo), /原始交付意图/);
+        remoteHead = "f".repeat(40);
+        await assert.rejects(runner.handleConversationAction(accept, paseo), /提交无法核实/);
+        remoteHead = headSha;
+        const done = await runner.handleConversationAction(accept, paseo);
+        assert.equal(done.phase, "done");
+        const [saved] = await new FactoryStore(store.filePath).load();
+        assert.deepEqual(saved?.delivery, after.delivery);
+        assert.deepEqual(releasedRunIds, []);
+      }
     } finally {
       await runner.close();
       await rm(dir, { recursive: true, force: true });

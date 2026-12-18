@@ -1627,10 +1627,15 @@ export class FactoryRunner {
   }
 
   private applyOpenedPr(run: FactoryRun, pr: Awaited<ReturnType<typeof openOrUpdatePr>>, repoId?: string): FactoryRun {
+    const saved = repoId ? run.delivery?.repos?.find((item) => item.projectId === repoId) : run.delivery;
+    const prior = pr.merged && saved?.prNumber === pr.prNumber && saved.prUrl === pr.prUrl &&
+      saved.commitSha === pr.commitSha && saved.targetBranch === pr.targetBranch ? saved : undefined;
     return this.applyRemoteDeliveryReceipt(run, {
       mode: "push-pr", prUrl: pr.prUrl, prNumber: pr.prNumber, prPlatform: pr.platform,
       targetBranch: pr.targetBranch ?? null, commitSha: pr.commitSha, mergeCommitSha: pr.mergeCommitSha,
-      merged: pr.merged === true, worktreeCleaned: false,
+      merged: pr.merged === true, worktreeCleaned: prior?.worktreeCleaned ?? false,
+      workspaceArchived: prior?.workspaceArchived, remoteBranchDeleted: prior?.remoteBranchDeleted,
+      previewReleased: prior?.previewReleased,
       summary: pr.merged ? `已核实 PR #${pr.prNumber} 已合并` : `已核实 PR #${pr.prNumber}`,
       at: this.now(),
     }, repoId);
@@ -2389,8 +2394,11 @@ export class FactoryRunner {
         throw new Error("旧任务缺少原始 PR 回执；请在远端仓库核对 PR 编号、源分支、目标分支和提交后人工接管交付");
       }
       const prTitle = FactoryPrTitleSchema.optional().parse(input.prTitle) ?? current.prTitle;
-      if (input.mode === "push-pr" && !isMultiRepoRun(current) && current.delivery?.merged) {
-        throw new Error("已有 PR 已合并，无法作为 OPEN PR 复用");
+      if (!isMultiRepoRun(current) && current.delivery?.merged) {
+        if (current.stopAt === "pr" && current.delivery.mode === "push-pr") {
+          return this.acceptReconciledPr(current, input.targetBranch, paseo);
+        }
+        if (input.mode === "push-pr") throw new Error("已有 PR 已合并，无法作为 OPEN PR 复用");
       }
 
       if (conversationRun || input.mode === "push-pr") {
@@ -2542,6 +2550,40 @@ export class FactoryRunner {
         }
       }
     });
+  }
+
+  private async acceptReconciledPr(run: FactoryRun, targetBranch: string | undefined, paseo: PaseoApi): Promise<FactoryRun> {
+    assertConversationDelivery(run, "push-pr");
+    const block = getVerificationBlockReason(run);
+    if (block) throw new Error(block);
+    const receipt = run.delivery!;
+    const [intent] = run.remoteDelivery ?? [];
+    if (run.remoteDelivery?.length !== 1 || !intent || intent.step !== "create" ||
+        intent.requirementRevision !== run.requirementRevision || intent.projectId !== run.projectId ||
+        intent.workspaceId !== run.workspaceId || intent.cwd !== run.cwd || intent.branch !== run.branch ||
+        intent.baseSha !== run.baseSha || !intent.prNumber || intent.prNumber !== run.prNumber ||
+        intent.prNumber !== receipt.prNumber || !receipt.prUrl || receipt.prUrl !== run.prUrl ||
+        intent.platform !== run.prPlatform || intent.platform !== receipt.prPlatform ||
+        intent.headSha !== receipt.commitSha || intent.targetBranch !== receipt.targetBranch ||
+        (targetBranch && targetBranch !== intent.targetBranch) || !receipt.mergeCommitSha) {
+      throw new Error("无法核实已合并 PR 的原始交付意图、需求版本或回执，请核对原仓 PR 和任务记录");
+    }
+    const [repo] = getRunRepos(run);
+    const owner = this.worktreeMeta.get(run.id)?.ownershipToken;
+    if (!repo || await this.verifyWorkspace(paseo, repo, run.id, owner) !== "owned" ||
+        await resolveProjectRepoRoot(repo.cwd, this.exec) !== intent.projectCwd ||
+        await readCleanDeliveryHead(this.exec, repo.cwd) !== intent.headSha) {
+      throw new Error("原仓、隔离工作区或交付提交已变化，请核对后再采纳合并回执");
+    }
+    const signal = AbortSignal.any([AbortSignal.timeout(this.reconcileTimeoutMs), this.shutdownAbort.signal]);
+    const remote = await this.raceWithAbort(reconcileRemoteDelivery(intent, this.exec, intent.projectCwd, signal), signal);
+    this.assertOpen();
+    if (remote.aborted) throw new Error("远端核验超时，请重试采纳合并回执");
+    if (!remote.value?.merged || remote.value.prUrl !== receipt.prUrl ||
+        remote.value.mergeCommitSha !== receipt.mergeCommitSha) {
+      throw new Error("远端合并结果与原回执不符，请核对 PR 后再采纳");
+    }
+    return this.commitRun(completeDelivery(run, run.revision, receipt, this.now()));
   }
 
   async requestChanges(input: FactoryRequestChangesInput, paseo: PaseoApi): Promise<FactoryRun> {
@@ -3043,7 +3085,7 @@ export class FactoryRunner {
     const activeAtRequest = new Set(input.runIds.filter((id) => {
       const run = this.runs.get(id);
       return this.criticalRemoteSteps.has(id) ||
-        Boolean(run && !isFactoryTerminalPhase(run.phase) && run.remoteActivity);
+        Boolean(run && !isFactoryTerminalPhase(run.phase) && (run.remoteActivity || run.remoteDelivery?.length));
     }));
     await this.ensureWritable();
     return this.enqueueRuns([...new Set(input.runIds)], async () => {
@@ -3606,7 +3648,13 @@ export class FactoryRunner {
       if (!repo.isGitRepo || !repo.worktreeIsolated || repo.merged) continue;
       this.assertOpen();
       const headSha = await readCleanDeliveryHead(this.exec, repo.cwd).catch(() => null);
-      if (!headSha || (repos.length === 1 && submittedSha && submittedSha !== headSha)) continue;
+      if (!headSha) continue;
+      if (repos.length === 1 && submittedSha && submittedSha.toLowerCase() !== headSha.toLowerCase()) {
+        if (run.remoteDelivery?.length) {
+          throw new Error("提交证据必须填写与当前 HEAD 相符的完整 SHA，或省略以自动采集");
+        }
+        continue;
+      }
       const prior = run.remoteDelivery?.find((item) => item.projectId === repo.projectId);
       evidence.push([repo.projectId, {
         requirementRevision: run.requirementRevision,
@@ -4852,6 +4900,44 @@ export class FactoryRunner {
     }
   }
 
+  private async finishReconciledMultiRepoDelivery(
+    runId: string,
+    isCurrent: () => boolean,
+    mergedRepos: FactoryRepoTarget[],
+    unchangedRepos: FactoryRepoTarget[],
+  ): Promise<void> {
+    const settings = await this.readSettings();
+    await this.enqueue(runId, async () => {
+      const latest = this.requireRun(runId);
+      if (!isCurrent() || latest.phase !== "review" || latest.status !== "ready") return;
+      const receipts = latest.delivery?.repos ?? [];
+      const mergedReceipts = mergedRepos.map((repo) => receipts.find((item) => item.projectId === repo.projectId));
+      if (!latest.delivery || !mergedReceipts.length || !mergedReceipts.every((receipt) => receipt?.merged)) {
+        await this.commitRun(this.pauseRemoteDelivery(latest, "已合并仓库缺少交付回执，请核对后再续跑"));
+        return;
+      }
+      const skipped = unchangedRepos.map((repo): FactoryRepoDelivery =>
+        receipts.find((item) => item.projectId === repo.projectId && item.skipped) ?? {
+          projectId: repo.projectId, projectName: repo.projectName, alias: repo.alias, branch: repo.branch,
+          targetBranch: repo.baseBranch ?? null, prUrl: null, commitSha: repo.baseSha, skipped: true,
+          worktreeCleaned: repo.worktreeCleaned, workspaceArchived: repo.workspaceArchived,
+          previewReleased: repo.previewReleased, summary: "无代码改动，已跳过 PR",
+        });
+      const repos = [...mergedReceipts, ...skipped];
+      const summary = `已对账：${mergedReceipts.length} 个关联项目 PR 已合并，${skipped.length} 个关联项目无改动，保留现场`;
+      const delivery = FactoryDeliverySchema.parse({
+        ...latest.delivery, repos, merged: true, summary,
+        worktreeCleaned: repos.every((item) => item?.worktreeCleaned === true),
+        workspaceArchived: repos.every((item) => item?.workspaceArchived === true),
+        remoteBranchDeleted: mergedReceipts.every((item) => item?.remoteBranchDeleted === true),
+        previewReleased: repos.every((item) => item?.previewReleased === true),
+      });
+      await this.commitRun(canAutoMerge(latest, settings.autoMergePr)
+        ? completeDelivery(latest, latest.revision, delivery, this.now())
+        : { ...recordProgress(latest, "host", "pr_ready", summary, this.now()), delivery, remoteActivity: undefined });
+    });
+  }
+
   private async runMultiRepoAutopilotDelivery(
     runId: string,
     paseo: PaseoApi,
@@ -4879,17 +4965,8 @@ export class FactoryRunner {
     }
 
     if (changedRepos.length === 0) {
-      const receipts = latestBeforePr.delivery?.repos?.filter((item) => item.merged) ?? [];
-      if (receipts.length > 0 && receipts.length === alreadyMergedRepos.length) {
-        await this.enqueue(runId, async () => {
-          if (!isCurrent()) return;
-          const latest = this.requireRun(runId);
-          if (latest.status !== "ready" || !latest.delivery) return;
-          const summary = `已对账：${receipts.length} 个交付仓库的 PR 已合并`;
-          await this.commitRun(latest.stopAt === "merge"
-            ? completeDelivery(latest, latest.revision, { ...latest.delivery, merged: true, summary }, this.now())
-            : { ...recordProgress(latest, "host", "pr_ready", summary, this.now()), remoteActivity: undefined });
-        });
+      if (alreadyMergedRepos.length > 0) {
+        await this.finishReconciledMultiRepoDelivery(runId, isCurrent, alreadyMergedRepos, unchangedRepos);
         return false;
       }
       await this.enqueue(runId, async () => {
@@ -4901,9 +4978,7 @@ export class FactoryRunner {
             latest,
             "host",
             "autopilot_paused",
-            alreadyMergedRepos.length > 0
-              ? "已有部分关联项目完成合并且其余项目无代码改动，已暂停等待人工确认"
-              : "所有关联项目均无代码改动，已暂停自动 PR/合并",
+            "所有关联项目均无代码改动，已暂停自动 PR/合并",
             this.now(),
           ),
           remoteActivity: undefined,
@@ -5008,6 +5083,11 @@ export class FactoryRunner {
     }
     if (!isCurrent()) return false;
 
+    if (openedPrs.length === 0) {
+      await this.finishReconciledMultiRepoDelivery(runId, isCurrent, alreadyMergedRepos, unchangedRepos);
+      return false;
+    }
+
     const latestAfterPr = this.runs.get(runId);
     const latestSettingsAfterPr = await this.readSettings();
     if (!latestAfterPr) return false;
@@ -5022,14 +5102,14 @@ export class FactoryRunner {
             latest,
             "host",
             "pr_ready",
-            `已创建 ${openedPrs.length} 个关联项目 PR，按策略（stopAt=pr）暂停等待人工确认（未校验远程 CI）`,
+            `已确认 ${openedPrs.length} 个开放 PR、${alreadyMergedRepos.length} 个已合并 PR，按策略（stopAt=pr）暂停等待人工确认（未校验远程 CI）`,
             this.now(),
           ), remoteActivity: undefined },
         );
       });
       void this.notify({
-        title: "软件工厂｜多仓 PR 已创建待人工确认",
-        body: `「${latestBeforePr.title}」已创建 ${openedPrs.length} 个 PR 并按策略（stopAt=pr）暂停（未校验远程 CI）：${urls}`,
+        title: "软件工厂｜多仓 PR 待人工确认",
+        body: `「${latestBeforePr.title}」已确认 ${openedPrs.length} 个开放 PR、${alreadyMergedRepos.length} 个已合并 PR，并按策略（stopAt=pr）暂停（未校验远程 CI）：${urls}`,
         key: `factory-pr-ready:${runId}:${prReadyRun?.revision ?? latestAfterPr.revision}`,
         open: { type: "workspace", workspaceId: latestBeforePr.workspaceId },
       });
