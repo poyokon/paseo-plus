@@ -50,6 +50,14 @@ function stableWorkspaceId(...parts: string[]): string {
   return `wks_${hash.slice(0, 16)}`;
 }
 
+function isWorkspaceKeyConflict(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const code = "code" in error ? error.code : undefined;
+  const message = "message" in error ? error.message : undefined;
+  return code === "workspace_request_key_conflict" ||
+    (typeof message === "string" && message.includes("workspace_request_key_conflict"));
+}
+
 function usable(agent: { archivedAt?: string | null; status: string } | undefined | null) {
   return Boolean(agent && !agent.archivedAt && agent.status !== "closed");
 }
@@ -200,11 +208,17 @@ export class BotService {
           allowsBotProject(bot.scope, workspace.projectId ?? null)) return workspace.id;
     }
 
-    const homeId = stableWorkspaceId("bot-home", bot.id);
-    const existing = await paseo.workspaces.ref(homeId).refresh();
-    if (existing) {
+    const legacyHomeId = stableWorkspaceId("bot-home", bot.id);
+    const candidates = bot.activeWorkspaceId && bot.activeWorkspaceId !== legacyHomeId
+      ? [bot.activeWorkspaceId, legacyHomeId] : [legacyHomeId];
+    for (const candidateId of candidates) {
+      const existing = await paseo.workspaces.ref(candidateId).refresh();
+      if (!existing) continue;
+      if (existing.metadata?.[BOT_ID_METADATA_KEY] !== bot.id) {
+        if (candidateId === legacyHomeId) throw new Error("无法确认 Bot 专属工作区");
+        continue;
+      }
       if (existing.archivingAt) throw new Error("Bot 专属工作区正在归档");
-      if (existing.metadata?.[BOT_ID_METADATA_KEY] !== bot.id) throw new Error("无法确认 Bot 专属工作区");
       return existing.id;
     }
 
@@ -213,17 +227,39 @@ export class BotService {
     const { projects } = await paseo.projects.list();
     const target = projects.find(({ projectId }) => projectId === settings.projectId)
       ?? projects.find(({ projectRootPath }) => projectRootPath === root);
-    const workspace = await paseo.workspaces.create({
-      workspaceId: homeId,
-      idempotencyKey: `bot-home:${bot.id}`,
-      title: bot.name,
-      source: target ? { kind: "directory", path: botDir, projectId: target.projectId } : { kind: "directory", path: root },
-      metadata: { [BOT_ID_METADATA_KEY]: bot.id },
-    });
-    if (workspace.id !== homeId || workspace.metadata?.[BOT_ID_METADATA_KEY] !== bot.id) {
-      throw new Error("无法确认 Bot 专属工作区");
+    const source = target
+      ? { kind: "directory" as const, path: botDir, projectId: target.projectId }
+      : { kind: "directory" as const, path: root };
+
+    for (let attempt = 0; attempt < MAX_THREAD_ATTEMPTS; attempt++) {
+      const parts = ["bot-home-placement", bot.id, source.projectId ?? "", source.path];
+      if (attempt > 0) parts.push(String(attempt));
+      const homeId = stableWorkspaceId(...parts);
+      const existing = await paseo.workspaces.ref(homeId).refresh();
+      if (existing) {
+        if (existing.archivingAt) throw new Error("Bot 专属工作区正在归档");
+        if (existing.metadata?.[BOT_ID_METADATA_KEY] !== bot.id) throw new Error("无法确认 Bot 专属工作区");
+        return existing.id;
+      }
+      let workspace;
+      try {
+        workspace = await paseo.workspaces.create({
+          workspaceId: homeId,
+          idempotencyKey: `bot-home:${bot.id}:${homeId}`,
+          title: bot.name,
+          source,
+          metadata: { [BOT_ID_METADATA_KEY]: bot.id },
+        });
+      } catch (error) {
+        if (isWorkspaceKeyConflict(error)) continue;
+        throw error;
+      }
+      if (workspace.id !== homeId || workspace.metadata?.[BOT_ID_METADATA_KEY] !== bot.id) {
+        throw new Error("无法确认 Bot 专属工作区");
+      }
+      return workspace.id;
     }
-    return workspace.id;
+    throw new Error("无法创建 Bot 专属工作区，请稍后重试");
   }
 
   ensure(id: string, paseo: Paseo) {
