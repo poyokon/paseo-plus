@@ -264,8 +264,7 @@ export function registerFingerprint(
     await ready;
     return { started: input.action === "all" ? monitor.startAll() : Number(monitor.start(input.key, input.action === "record")) };
   });
-  server.handle(watchFingerprintSubscription, async (_input, { push, signal }) => {
-    await ready;
+  server.handle(watchFingerprintSubscription, (_input, { push, signal }) => {
     if (disposed || signal.aborted) return;
     let queue = Promise.resolve();
     const stop = () => {
@@ -274,12 +273,18 @@ export function registerFingerprint(
     };
     const send = (overview: FingerprintOverview) => {
       queue = queue.then(async () => {
-        if (subscribers.has(send)) await push(overview);
+        if (subscribers.has(send) && !disposed && !signal.aborted) await push(overview);
       }).catch(stop);
     };
-    subscribers.add(send);
     signal.addEventListener("abort", stop, { once: true });
-    send(monitor.snapshot());
+    void ready.then(() => {
+      if (disposed || signal.aborted) {
+        stop();
+        return;
+      }
+      subscribers.add(send);
+      send(monitor.snapshot());
+    }).catch(stop);
   });
 
   return { async close() {
