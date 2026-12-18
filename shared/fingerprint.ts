@@ -51,8 +51,8 @@ export const fingerprintSettings = defineSettings({
 export const probeResultSchema = z.object({
   status: z.enum(["normal", "warn", "drift", "error"]),
   at: z.number().int().nonnegative(),
-  distance: z.number().min(0).max(1).nullable(),
-  closestTarget: z.object({ target: identitySchema, distance: z.number().min(0).max(1) }).nullable(),
+  distance: z.number().min(0).max(2).nullable(),
+  closestTarget: z.object({ target: identitySchema, distance: z.number().min(0).max(2) }).nullable(),
   error: z.enum(["insufficient", "backend"]).nullable(),
 });
 export type ProbeResult = z.infer<typeof probeResultSchema>;
@@ -61,7 +61,7 @@ const targetSummarySchema = z.object({
   target: targetSchema,
   status: z.enum(["normal", "warn", "drift", "error", "uncalibrated", "running"]),
   baselineCount: z.number().int().nonnegative(),
-  threshold: z.number().min(0).max(1).nullable(),
+  threshold: z.number().min(0).max(2).nullable(),
   history: z.array(probeResultSchema).max(12),
 });
 export type FingerprintTargetSummary = z.infer<typeof targetSummarySchema>;

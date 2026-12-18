@@ -50,18 +50,18 @@ export function FingerprintTargetCard({ theme, item, allowRecord = false }: {
       </Text>
       <Text style={{ color: theme.colors.foregroundMuted }}>
         上次探测 {latest ? new Date(latest.at).toLocaleString() : "—"}
-        {" · JS "}{latest?.distance?.toFixed(4) ?? "—"}{" · 阈值 "}{item.threshold?.toFixed(4) ?? "—"}
+        {" · 距离 "}{latest?.distance?.toFixed(4) ?? "—"}{" · 阈值 "}{item.threshold?.toFixed(4) ?? "—"}
         {" · 基准轮数 "}{item.baselineCount}
       </Text>
       {latest?.error && <Text style={{ color }}>{latest.error === "insufficient" ? "有效整数不足 150 个" : "后端请求失败或超时"}</Text>}
       {latest?.closestTarget && <Text selectable style={{ color: theme.colors.foregroundMuted }}>
-        最接近基准 {targetLabel(latest.closestTarget.target)} · JS {latest.closestTarget.distance.toFixed(4)}
+        最接近基准 {targetLabel(latest.closestTarget.target)} · 距离 {latest.closestTarget.distance.toFixed(4)}
       </Text>}
       {item.history.length > 0 && <Text style={{ color: theme.colors.foregroundMuted }}>最近历史</Text>}
       {item.history.slice(0, 5).map((result, index) => <Text
         key={`${result.at}:${index}`} style={{ color: theme.colors.foregroundMuted }}>
         {new Date(result.at).toLocaleString()} · {fingerprintStatusLabels[result.status]}
-        {result.distance === null ? "" : ` · JS ${result.distance.toFixed(4)}`}
+        {result.distance === null ? "" : ` · 距离 ${result.distance.toFixed(4)}`}
       </Text>)}
       <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
         {allowRecord && <Button theme={theme} label="录制基准" disabled={inactive}
