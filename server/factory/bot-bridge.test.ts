@@ -64,13 +64,20 @@ test("adopt claims only unowned open runs, and handoff rebinds controls and pend
   const service = new BotService(botStore, { claimFactoryRuns: (agent, bot) => runner.claimFactoryRuns(agent, bot) });
   const sent: Array<{ id: string; message: string; marked?: string }> = [];
   const oldMetadata: Record<string, unknown> = {};
-  const paseo = { agents: { ref: (id: string) => ({
-    refresh: async () => ({ agent: { id, status: "idle", workspaceId: "ws-" + id, metadata: id === "old" ? oldMetadata : {} } }),
-    setMetadata: async (patch: object) => Object.assign(oldMetadata, patch),
-    send: async (message: string) => { sent.push({ id, message, marked: autonomy.getAutomatedTurn(id)?.botId }); },
-  }) } } as unknown as AgentToolContext["paseo"];
+  const paseo = {
+    agents: { ref: (id: string) => ({
+      refresh: async () => ({ agent: { id, status: "idle", workspaceId: "ws-" + id, metadata: id === "old" ? oldMetadata : {} } }),
+      setMetadata: async (patch: object) => Object.assign(oldMetadata, patch),
+      send: async (message: string) => { sent.push({ id, message, marked: autonomy.getAutomatedTurn(id)?.botId }); },
+    }) },
+    workspaces: { ref: (id: string) => ({ refresh: async () => ({ id, projectId: "project" }) }) },
+  } as unknown as AgentToolContext["paseo"];
 
-  const { bot } = await service.adopt({ draft, agentId: "old", reloadNow: false }, paseo);
+  const { bot } = await service.adopt({
+    draft: { ...draft, scope: { mode: "selected_projects", projectIds: ["project"] } },
+    agentId: "old",
+    reloadNow: false,
+  }, paseo);
   const runs = await runner.getToolHandlers().autopilot!.onGetStatus();
   assert.equal(runs.find(({ id }) => id === "bot-run")?.originBotId, bot.id);
   assert.equal(runs.find(({ id }) => id === "completed")?.originBotId, null);
@@ -121,4 +128,55 @@ test("launch passes Bot origin into the run and automation blocks all external e
   assert.deepEqual(launchCalls, []);
   assert.equal((await invoke("factory_launch_autopilot", { ...launch, stopAt: "preview" })).isError, undefined);
   assert.deepEqual(launchCalls, [bot.id]);
+});
+
+test("scheduled inspection turns block factory write tools even in autonomous and custom modes", async () => {
+  const expected = "定时巡检轮次仅允许只读查询，禁止发起或变更工厂任务。";
+  for (const mode of ["internal_autonomous", "custom"] as const) {
+    const bot: BotRecord = {
+      ...draft,
+      activeAgentId: "lead",
+      activeWorkspaceId: "ws-lead",
+      autonomy: { ...draft.autonomy, mode },
+    };
+    const autonomy = createBotAutonomy();
+    const runner = new FactoryRunner({ settings: async () => DEFAULT_FACTORY_SETTINGS });
+    const handlers = runner.getToolHandlers();
+    let launches = 0;
+    let controls = 0;
+    handlers.bots = {
+      autonomy, resolveBotForAgent: async () => bot, resolveActiveAgentForBot: async () => bot,
+    };
+    handlers.autopilot!.onLaunchAutopilot = async (input) => {
+      launches++;
+      return makeRun("new-run", input.sourceAgentId);
+    };
+    handlers.autopilot!.onConversationAction = async () => {
+      controls++;
+      return { ok: true, message: "ok" } as never;
+    };
+    handlers.autopilot!.onGetStatus = async () => [];
+    handlers.autopilot!.onListDockerEnvs = async () => [];
+    const tools = createFactoryTools(handlers).autopilotTools;
+    const context = { agent: { id: "lead", workspaceId: "ws-lead" } } as AgentToolContext;
+    const invoke = (tool: string, input: unknown) => tools.find(({ name }) => name === tool)!.execute(input, context);
+    const launch = { title: "Build", requirement: "Build", planSummary: "Plan", steps: ["Work"], acceptance: ["Check"], stopAt: "preview" };
+    autonomy.markAutomatedTurn("lead", { botId: bot.id, messageId: "schedule-msg", kind: "schedule" });
+
+    const launchRes = await invoke("factory_launch_autopilot", launch);
+    assert.equal(launchRes.isError, true);
+    assert.equal(launchRes.text, expected);
+    for (const action of ["retry", "resume", "change", "pause", "stop", "approve", "accept"]) {
+      const res = await invoke("factory_control", { runId: "new-run", expectedRevision: 1, action });
+      assert.equal(res.isError, true);
+      assert.equal(res.text, expected);
+    }
+    assert.equal((await invoke("factory_deploy_staging", { runId: "new-run" })).isError, true);
+    assert.equal((await invoke("factory_archive_runs", { runIds: ["new-run"] })).isError, true);
+    assert.equal(launches, 0);
+    assert.equal(controls, 0);
+
+    assert.equal((await invoke("factory_autopilot_status", {})).isError, undefined);
+    assert.equal((await invoke("factory_list_docker_envs", {})).isError, undefined);
+  }
 });

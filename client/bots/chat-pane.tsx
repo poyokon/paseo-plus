@@ -15,7 +15,7 @@ import { alphaHex, font, radius, space } from "../ui/tokens";
 import { Composer } from "./composer";
 import { BotAvatar, BotIdentity, useBotAgent } from "./inbox-pane";
 import { ThreadPreview, type OpenAgent } from "./inspector-pane";
-import { formatBotRpcError } from "./model";
+import { formatBotRpcError, transitionBotRuntime } from "./model";
 import { useBotThread, type Bots } from "./store";
 import { contextUsage, displayRows, hasUnread, latestActivity, messageSegments, type BotHandle, type TimelineRow } from "./timeline";
 
@@ -293,13 +293,21 @@ export function ChatPane({ bot, hostId, handle, surface, visible, markRead, hand
       {thread.agent.pendingPermissions.map((request) => <PermissionCard key={request.id} request={request} handle={handle} theme={theme} open={open} />)}
     </ScrollView>}
     <Composer theme={theme} handle={handle} thread={thread} ensure={ensure} handoff={requestHandoff} startRef={input} />
-    {showHandoff && <HandoffModal key={bot.activeAgentId} bot={bot} theme={theme} handoff={handoff}
-      currentRuntime={{
-        ...bot.runtime, provider: thread.agent?.provider ?? bot.runtime.provider, model: thread.agent?.model ?? bot.runtime.model,
-        thinkingOptionId: thread.agent ? thread.agent.thinkingOptionId ?? undefined : bot.runtime.thinkingOptionId,
-        modeId: thread.agent ? thread.agent.currentModeId ?? undefined : bot.runtime.modeId,
-      }}
+    {showHandoff && <HandoffModal key={bot.activeAgentId} bot={bot} hostId={hostId} theme={theme} handoff={handoff}
+      currentRuntime={thread.agent ? {
+        ...transitionBotRuntime(bot.runtime, {
+          provider: thread.agent.provider ?? undefined,
+          model: thread.agent.model ?? undefined,
+          thinkingOptionId: thread.agent.thinkingOptionId ?? undefined,
+        }),
+        thinkingOptionId: thread.agent.thinkingOptionId ?? undefined,
+        modeId: thread.agent.currentModeId ?? undefined,
+      } : bot.runtime}
       threadLoading={thread.loading}
+      threadError={!thread.loading && !thread.agent
+        ? (thread.error ? formatBotRpcError(thread.error, "无法读取会话状态") : "当前活跃会话不可用，请刷新后重试。")
+        : null}
+      onRetryThread={handle ? () => { void thread.refresh(); } : undefined}
       threadBusy={thread.agent?.status === "running" || thread.agent?.status === "initializing" ||
         Boolean(thread.agent?.activeTurn || thread.agent?.pendingPermissions?.length)}
       onClose={() => setShowHandoff(false)} />}

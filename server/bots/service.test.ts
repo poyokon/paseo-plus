@@ -24,7 +24,10 @@ const draft = botDraftSchema.parse({
 function mockHost() {
   const workspaces = new Map<string, {
     id: string; projectId: string; archivingAt?: string; metadata?: Record<string, unknown>; source?: { path: string; projectId?: string };
-  }>([["project-workspace", { id: "project-workspace", projectId: "allowed" }]]);
+  }>([
+    ["project-workspace", { id: "project-workspace", projectId: "allowed" }],
+    ["original", { id: "original", projectId: "allowed" }],
+  ]);
   const projects = [{ projectId: "allowed", projectRootPath: "/allowed" }];
   const agents = new Map<string, {
     id: string; workspaceId: string; status: string; archivedAt?: string; activeTurn?: object;
@@ -133,7 +136,7 @@ test("selected scope rejects an out-of-scope default and reuses home for replace
   const first = await service.ensure(bot.id, paseo);
   assert.match(first.workspaceId, /^wks_[a-f0-9]{16}$/);
   assert.match(first.agentId, /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-8[a-f0-9]{3}-[a-f0-9]{12}$/);
-  assert.equal(workspaces.get(first.workspaceId)?.source?.path, join(root, "bots"));
+  assert.equal(workspaces.get(first.workspaceId)?.source?.path, join(root, "bot-workspaces"));
   agents.delete(first.agentId);
   const next = await service.ensure(bot.id, paseo);
   assert.equal(next.workspaceId, first.workspaceId);
@@ -152,9 +155,9 @@ test("concurrent first opens create one shared project and use Bot subdirectorie
   const secondWorkspace = workspaces.get(b.workspaceId)!;
   assert.notEqual(a.workspaceId, b.workspaceId);
   assert.equal(projects.length, 2);
-  assert.deepEqual(firstWorkspace.source, { kind: "directory", path: join(root, "bots") });
+  assert.deepEqual(firstWorkspace.source, { kind: "directory", path: join(root, "bot-workspaces") });
   assert.deepEqual(secondWorkspace.source, {
-    kind: "directory", path: join(root, "bots", second.id), projectId: firstWorkspace.projectId,
+    kind: "directory", path: join(root, "bot-workspaces", second.id), projectId: firstWorkspace.projectId,
   });
   assert.equal(firstWorkspace.projectId, secondWorkspace.projectId);
 });
@@ -501,7 +504,7 @@ test("ensure rejects unconfigured providers before creating a workspace", async 
     }));
     await assert.rejects(
       service.ensure(bot.id, paseo),
-      { message: "模型提供者「openai」尚未配置，请先在设置中配置或在编辑 Bot 时更换模型。" },
+      { message: "模型服务商「openai」尚未配置，请先在设置中配置或在编辑 Bot 时更换模型。" },
     );
   }
   assert.equal(calls.workspaces, 0);
@@ -558,4 +561,73 @@ test("a first turn-after event after reload completes a persisted inspection", a
   assert.equal(schedule?.lastStatus, "completed");
   assert.equal(schedule?.pendingRun, undefined);
   assert.equal(registration.isInspection("agent"), false);
+});
+
+test("adopt rejects out-of-scope workspaces and allows bot-owned or in-scope ones", async (t) => {
+  const { service, paseo, agents, workspaces, calls } = await fixture(t);
+  workspaces.set("outside-ws", { id: "outside-ws", projectId: "outside" });
+  agents.set("outside-agent", { id: "outside-agent", workspaceId: "outside-ws", status: "idle", metadata: {}, timeline: [] });
+  await assert.rejects(
+    service.adopt({ draft, agentId: "outside-agent", reloadNow: false }, paseo),
+    { message: "该会话所在项目不在当前 Bot 的允许范围内。" },
+  );
+  await assert.rejects(
+    service.adopt({ draft: botDraftSchema.parse(homeDraft), agentId: "outside-agent", reloadNow: false }, paseo),
+    { message: "该会话所在项目不在当前 Bot 的允许范围内。" },
+  );
+  assert.equal(calls.metadata, 0);
+  assert.deepEqual((await service.list()).bots, []);
+
+  const homeBot = await service.create(botDraftSchema.parse(homeDraft));
+  workspaces.set("owned-ws", { id: "owned-ws", projectId: "outside", metadata: { [BOT_ID_METADATA_KEY]: homeBot.id } });
+  agents.set("owned-agent", { id: "owned-agent", workspaceId: "owned-ws", status: "idle", metadata: {}, timeline: [] });
+  const adopted = await service.adopt({ id: homeBot.id, agentId: "owned-agent", reloadNow: false }, paseo);
+  assert.equal(adopted.bot.activeAgentId, "owned-agent");
+
+  agents.set("missing-ws-agent", { id: "missing-ws-agent", workspaceId: "missing-ws", status: "idle", metadata: {}, timeline: [] });
+  await assert.rejects(
+    service.adopt({ draft, agentId: "missing-ws-agent", reloadNow: false }, paseo),
+    { message: "无法确认该会话所属工作区，请稍后重试。" },
+  );
+  await assert.rejects(
+    service.adopt({ draft: botDraftSchema.parse(homeDraft), agentId: "missing-ws-agent", reloadNow: false }, paseo),
+    { message: "无法确认该会话所属工作区，请稍后重试。" },
+  );
+  const allProjects = await service.adopt({
+    draft: botDraftSchema.parse({ ...draft, scope: { mode: "all_projects", projectIds: [] } }),
+    agentId: "missing-ws-agent",
+    reloadNow: false,
+  }, paseo);
+  assert.equal(allProjects.bot.activeAgentId, "missing-ws-agent");
+});
+
+test("ensure stops reusing an active thread when bot scope is narrowed outside its workspace", async (t) => {
+  const { service, paseo, agents, workspaces, calls } = await fixture(t);
+  const bot = await service.create(draft);
+  const first = await service.ensure(bot.id, paseo);
+  assert.equal(first.workspaceId, "project-workspace");
+  assert.equal(calls.create, 1);
+
+  await service.update({ id: bot.id, patch: { scope: { mode: "selected_projects", projectIds: ["other"] } } });
+  agents.get(first.agentId)!.status = "running";
+  await assert.rejects(
+    service.ensure(bot.id, paseo),
+    { message: "当前会话正在运行或等待审批，请完成后再切换工作区。" },
+  );
+  assert.equal(calls.create, 1);
+
+  agents.get(first.agentId)!.status = "idle";
+  const next = await service.ensure(bot.id, paseo);
+  assert.notEqual(next.workspaceId, "project-workspace");
+  assert.notEqual(next.agentId, first.agentId);
+  assert.equal(workspaces.get(next.workspaceId)?.metadata?.[BOT_ID_METADATA_KEY], bot.id);
+  assert.equal(calls.create, 2);
+
+  workspaces.delete(next.workspaceId);
+  agents.get(next.agentId)!.activeTurn = {};
+  await assert.rejects(
+    service.ensure(bot.id, paseo),
+    { message: "当前会话正在运行或等待审批，请完成后再切换工作区。" },
+  );
+  assert.equal(calls.create, 2);
 });

@@ -8,20 +8,13 @@ import { FACTORY_STATUS_LABELS, FACTORY_SLOT_LABELS, type FactoryRun } from "../
 import { Badge, Button, Card, Notice, SegmentedControl, row } from "../ui/primitives";
 import { BotMemoryTab, BotSchedulesTab } from "./management-tabs";
 import { BotIdentity } from "./inbox-pane";
-import { BOT_AUTONOMY_LABELS, formatBotRpcError } from "./model";
+import { BOT_ACTION_LABELS, BOT_AUTONOMY_LABELS, formatBotRpcError } from "./model";
 import { useBotHandle, type Bots } from "./store";
 
 export type OpenAgent = (agentId: string) => void;
 
 const tabs = [["profile", "Bot 档案"], ["tasks", "任务"], ["memory", "记忆"], ["schedules", "巡检"], ["threads", "线程"]] as const;
 const scopes = { all_projects: "所有项目", selected_projects: "指定项目", home_only: "仅专属工作区" };
-const actionLabels: Record<BotRecord["autonomy"]["allowedActions"][number], string> = {
-  factory_launch_preview: "启动预览任务",
-  factory_control_change: "要求修改",
-  factory_control_retry: "重试工厂任务",
-  factory_control_resume: "恢复工厂任务",
-  dispatch_readonly_review: "发起只读审查",
-};
 
 function ProjectChip({ reference, theme }: { reference: ProjectRef; theme: PluginTheme }) {
   const project = useProject(reference);
@@ -52,7 +45,7 @@ export function BotProfile({ bot, theme, hostId, onEdit }: { bot: BotRecord; the
   const autonomyLabel = BOT_AUTONOMY_LABELS[bot.autonomy.mode];
   const autonomyValue = bot.autonomy.mode === "custom"
     ? `${autonomyLabel}\n${bot.autonomy.allowedActions.length
-      ? bot.autonomy.allowedActions.map((action) => actionLabels[action]).join("、")
+      ? bot.autonomy.allowedActions.map((action) => BOT_ACTION_LABELS[action]).join("、")
       : "未允许任何自动操作"}`
     : autonomyLabel;
   return <Card theme={theme} compact color={bot.avatar.accent}>

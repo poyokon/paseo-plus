@@ -5,10 +5,11 @@ import { registerLocalTs } from "../../test-support/local-ts.mjs";
 const loader = registerLocalTs();
 after(() => loader.deregister());
 const {
-  BOT_AUTONOMY_LABELS, botOnlyWorkspaceKeys, botOwnerIds, botStatus, formatBotRpcError, formatUtcOffsetLabel,
-  idleAdoptionBots, isAdoptable, isVisibleUnarchivedAgent, localClockToUtc, newBotDraft, sortBots, utcClockToLocal,
+  BOT_ACTION_LABELS, BOT_AUTONOMY_LABELS, botOnlyWorkspaceKeys, botOwnerIds, botStatus, formatBotRpcError,
+  formatUtcOffsetLabel, idleAdoptionBots, isAdoptable, isVisibleUnarchivedAgent, localClockToUtc, newBotDraft,
+  normalizeProviderId, sortBots, transitionBotRuntime, utcClockToLocal,
 } = await import("./model");
-const { BOT_ID_METADATA_KEY, botRecordSchema } = await import("../../shared/bots");
+const { BOT_DEFAULT_ACTIONS, BOT_ID_METADATA_KEY, botRecordSchema } = await import("../../shared/bots");
 
 const date = new Date().toISOString();
 const bot = botRecordSchema.parse({
@@ -81,6 +82,96 @@ test("BOT_AUTONOMY_LABELS covers all four autonomy modes with distinct Chinese l
   const values = Object.values(BOT_AUTONOMY_LABELS);
   assert.equal(new Set(values).size, 4);
   for (const label of values) assert.ok(label.trim().length > 0);
+});
+
+test("BOT_ACTION_LABELS covers all allowed actions with distinct non-empty labels", () => {
+  const keys = Object.keys(BOT_ACTION_LABELS).sort();
+  assert.deepEqual(keys, [...BOT_DEFAULT_ACTIONS].sort());
+  const values = Object.values(BOT_ACTION_LABELS);
+  assert.equal(new Set(values).size, BOT_DEFAULT_ACTIONS.length);
+  for (const label of values) assert.ok(label.trim().length > 0);
+});
+
+test("transitionBotRuntime handles cross-provider, same-provider, manual model, and prefixed providers", () => {
+  assert.equal(normalizeProviderId(" codex/gpt-5 "), "codex");
+  assert.equal(normalizeProviderId("claude"), "claude");
+  assert.equal(normalizeProviderId(""), "");
+
+  const current = {
+    provider: "codex/gpt-5",
+    model: "gpt-5",
+    thinkingOptionId: "high",
+    modeId: "auto",
+    options: { reasoning: true, effort: 3 },
+  };
+
+  assert.deepEqual(
+    transitionBotRuntime(current, { provider: "claude", model: "claude-sonnet-4-5" }),
+    { provider: "claude", model: "claude-sonnet-4-5" },
+  );
+  assert.deepEqual(
+    transitionBotRuntime(current, { provider: "claude/sonnet", model: "sonnet", thinkingOptionId: "medium" }),
+    { provider: "claude/sonnet", model: "sonnet", thinkingOptionId: "medium" },
+  );
+
+  assert.deepEqual(
+    transitionBotRuntime(current, { provider: "codex", model: "gpt-5", thinkingOptionId: "low" }),
+    {
+      provider: "codex",
+      model: "gpt-5",
+      thinkingOptionId: "high",
+      modeId: "auto",
+      options: { reasoning: true, effort: 3 },
+    },
+  );
+
+  assert.deepEqual(
+    transitionBotRuntime(current, { provider: "codex", model: "o3-pro" }),
+    {
+      provider: "codex",
+      model: "o3-pro",
+      thinkingOptionId: "high",
+      modeId: "auto",
+      options: { reasoning: true, effort: 3 },
+    },
+  );
+
+  assert.deepEqual(
+    transitionBotRuntime(current, { model: "gpt-5-mini", allowedThinkingOptionIds: ["low", "high"] }),
+    {
+      provider: "codex/gpt-5",
+      model: "gpt-5-mini",
+      thinkingOptionId: "high",
+      modeId: "auto",
+      options: { reasoning: true, effort: 3 },
+    },
+  );
+
+  assert.deepEqual(
+    transitionBotRuntime(current, { model: "gpt-5-mini", allowedThinkingOptionIds: ["low", "medium"] }),
+    {
+      provider: "codex/gpt-5",
+      model: "gpt-5-mini",
+      modeId: "auto",
+      options: { reasoning: true, effort: 3 },
+    },
+  );
+
+  assert.deepEqual(
+    transitionBotRuntime(current, { model: "gpt-5-mini", thinkingOptionId: "medium", allowedThinkingOptionIds: ["low", "medium", "high"] }),
+    {
+      provider: "codex/gpt-5",
+      model: "gpt-5-mini",
+      thinkingOptionId: "medium",
+      modeId: "auto",
+      options: { reasoning: true, effort: 3 },
+    },
+  );
+
+  assert.deepEqual(
+    transitionBotRuntime(current, { provider: "anthropic" }),
+    { provider: "anthropic", model: "gpt-5" },
+  );
 });
 
 test("quiet-hours clock helpers convert cleanly between local time and UTC", () => {

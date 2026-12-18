@@ -58,6 +58,68 @@ export function botStatus(status: string | null | undefined) {
   return { label: "待命", tone: "muted" } as const;
 }
 
+export type BotRuntime = BotDraft["runtime"];
+
+export type BotRuntimeTransition = {
+  provider?: string;
+  model?: string;
+  thinkingOptionId?: string;
+  allowedThinkingOptionIds?: readonly string[];
+};
+
+export function normalizeProviderId(provider: string): string {
+  return provider.trim().split("/")[0] ?? "";
+}
+
+function buildBotRuntime(
+  provider: string,
+  model: string,
+  extras: Pick<BotRuntime, "thinkingOptionId" | "modeId" | "options">,
+): BotRuntime {
+  const runtime: BotRuntime = { provider, model };
+  if (extras.thinkingOptionId !== undefined) runtime.thinkingOptionId = extras.thinkingOptionId;
+  if (extras.modeId !== undefined) runtime.modeId = extras.modeId;
+  if (extras.options !== undefined) runtime.options = extras.options;
+  return runtime;
+}
+
+export function transitionBotRuntime(current: BotRuntime, next: BotRuntimeTransition): BotRuntime {
+  const provider = next.provider ?? current.provider;
+  const model = next.model ?? current.model;
+  if (normalizeProviderId(current.provider) !== normalizeProviderId(provider)) {
+    return buildBotRuntime(provider, model, { thinkingOptionId: next.thinkingOptionId });
+  }
+  if (current.model.trim() === model.trim()) {
+    return buildBotRuntime(provider, model, {
+      thinkingOptionId: current.thinkingOptionId,
+      modeId: current.modeId,
+      options: current.options,
+    });
+  }
+  const thinkingCompatible = current.thinkingOptionId !== undefined && (
+    !next.allowedThinkingOptionIds || next.allowedThinkingOptionIds.includes(current.thinkingOptionId)
+  );
+  return buildBotRuntime(provider, model, {
+    thinkingOptionId: next.thinkingOptionId !== undefined
+      ? next.thinkingOptionId
+      : thinkingCompatible
+        ? current.thinkingOptionId
+        : undefined,
+    modeId: current.modeId,
+    options: current.options,
+  });
+}
+
+export type BotAllowedAction = BotRecord["autonomy"]["allowedActions"][number];
+
+export const BOT_ACTION_LABELS: Record<BotAllowedAction, string> = {
+  factory_launch_preview: "启动预览任务",
+  factory_control_change: "要求修改",
+  factory_control_retry: "重试工厂任务",
+  factory_control_resume: "恢复工厂任务",
+  dispatch_readonly_review: "发起只读审查",
+};
+
 export const BOT_AUTONOMY_LABELS: Record<BotRecord["autonomy"]["mode"], string> = {
   confirm_each_action: "逐项确认",
   report_only: "仅汇报",

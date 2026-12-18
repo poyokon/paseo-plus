@@ -28,17 +28,31 @@ export function BotsSettingsScreen({ theme, host }: PluginSurfaceProps) {
   const [draft, setDraft] = useState<{ revision: string; values: BotsSettingsValues }>();
   const workspaceInputRef = useRef<SettingsInputHandle | null>(null);
   const syncedRevisionRef = useRef<string | null>(null);
+  const ignoringInputRef = useRef(false);
 
   const readyRevision = settings.status === "ready" ? settings.revision : null;
-  const readyWorkspaceRoot = settings.status === "ready" ? settings.values.workspaceRoot : "";
+  const readyValues = settings.status === "ready" ? settings.values : null;
+  const readyWorkspaceRoot = readyValues ? readyValues.workspaceRoot : "";
+  const isDirty = Boolean(draft && readyValues && !areBotsSettingsEqual(draft.values, readyValues));
+
+  const syncWorkspaceInput = useCallback((handle: SettingsInputHandle | null, text: string, revision: string | null) => {
+    if (!handle || revision === null) return;
+    syncedRevisionRef.current = revision;
+    if (handle.getText() === text) return;
+    ignoringInputRef.current = true;
+    try {
+      handle.replaceText(text);
+    } finally {
+      ignoringInputRef.current = false;
+    }
+  }, []);
 
   const bindWorkspaceInput = useCallback((handle: SettingsInputHandle | null) => {
     workspaceInputRef.current = handle;
-    if (handle && readyRevision !== null && syncedRevisionRef.current !== readyRevision) {
-      syncedRevisionRef.current = readyRevision;
-      handle.replaceText(readyWorkspaceRoot);
+    if (handle && readyRevision !== null && !isDirty && syncedRevisionRef.current !== readyRevision) {
+      syncWorkspaceInput(handle, readyWorkspaceRoot, readyRevision);
     }
-  }, [readyRevision, readyWorkspaceRoot]);
+  }, [isDirty, readyRevision, readyWorkspaceRoot, syncWorkspaceInput]);
 
   if (settings.status !== "ready") {
     return <View style={{ width: "100%", paddingVertical: space.sm }}>
@@ -46,19 +60,25 @@ export function BotsSettingsScreen({ theme, host }: PluginSurfaceProps) {
     </View>;
   }
 
-  const values = draft?.revision === settings.revision ? draft.values : settings.values;
-  const isDirty = !areBotsSettingsEqual(values, settings.values);
+  const activeDraft = isDirty ? draft : undefined;
+  const values = activeDraft ? activeDraft.values : settings.values;
+  const hasExternalUpdate = Boolean(activeDraft && activeDraft.revision !== settings.revision);
 
   const update = (patch: Partial<BotsSettingsValues>) => {
     setError(null);
-    setDraft({ revision: settings.revision, values: { ...values, ...patch } });
+    const baseRevision = activeDraft?.revision ?? settings.revision;
+    const nextValues = { ...values, ...patch };
+    if (baseRevision === settings.revision && areBotsSettingsEqual(nextValues, settings.values)) {
+      setDraft(undefined);
+      return;
+    }
+    setDraft({ revision: baseRevision, values: nextValues });
   };
 
   function reload() {
     setError(null);
     setDraft(undefined);
-    syncedRevisionRef.current = null;
-    workspaceInputRef.current?.replaceText(readyWorkspaceRoot);
+    syncWorkspaceInput(workspaceInputRef.current, readyWorkspaceRoot, readyRevision);
     void settings.reload();
   }
 
@@ -75,8 +95,10 @@ export function BotsSettingsScreen({ theme, host }: PluginSurfaceProps) {
     }
     setError(null);
     try {
-      if (await settings.save(parsed.data, settings.revision)) {
+      const saveRevision = draft?.revision ?? settings.revision;
+      if (await settings.save(parsed.data, saveRevision)) {
         setDraft(undefined);
+        syncedRevisionRef.current = null;
         toast.show("已保存 Bot 设置", { variant: "success" });
       } else {
         setError("设置已在其他地方更新，请重新加载后重试。");
@@ -88,7 +110,10 @@ export function BotsSettingsScreen({ theme, host }: PluginSurfaceProps) {
 
   const errorMessage = error ?? (settings.saveError ? formatBotRpcError(settings.saveError, "保存 Bot 设置失败，请稍后重试。") : null);
 
-  return <View style={{ width: "100%", gap: space.lg, paddingVertical: space.sm }}>
+  return <View style={{ width: "100%", gap: space.lg, paddingTop: space.sm, paddingBottom: 24 }}>
+    {hasExternalUpdate && <Notice theme={theme} tone="warning" message="设置已在其他位置更新，当前已保留你的未保存修改。">
+      <Button theme={theme} label="放弃并重新加载" disabled={settings.saving} onPress={reload} />
+    </Notice>}
     {errorMessage && <Notice theme={theme} tone="danger" message={errorMessage}>
       <Button theme={theme} label="重新加载" disabled={settings.saving} onPress={reload} />
     </Notice>}
@@ -107,9 +132,9 @@ export function BotsSettingsScreen({ theme, host }: PluginSurfaceProps) {
           label="默认工作区目录"
           initialValue={values.workspaceRoot}
           placeholder="例如 /path/to/bots"
-          hint="留空时自动存放在插件数据目录的 bots/ 下。如需自定义，请填写宿主机上的绝对路径。"
+          hint="留空时自动存放在插件数据目录的 bot-workspaces/ 下。如需自定义，请填写宿主机上的绝对路径。"
           disabled={settings.saving}
-          onChangeText={(workspaceRoot) => update({ workspaceRoot })}
+          onChangeText={(workspaceRoot) => { if (!ignoringInputRef.current) update({ workspaceRoot }); }}
         />
       </SettingsCard>
     </SettingsSection>

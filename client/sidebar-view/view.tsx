@@ -412,9 +412,10 @@ export function GroupedSidebarView(view: PluginSidebarViewProps & Pick<
   );
   const isHiddenBotWorkspace = (ws: {
     ref: { key: string };
+    hostId: string;
     metadata?: Readonly<Record<string, unknown>> | null;
   }) => {
-    if (!hideBotThreads) return false;
+    if (!hideBotThreads || ws.hostId !== bots.hostId) return false;
     if (hiddenBotWorkspaces.has(ws.ref.key)) return true;
     const owner = ws.metadata && Object.hasOwn(ws.metadata, BOT_ID_METADATA_KEY)
       ? ws.metadata[BOT_ID_METADATA_KEY]

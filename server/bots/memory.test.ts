@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { lstat, mkdtemp, readdir, rm, symlink, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test, type TestContext } from "node:test";
@@ -99,7 +99,8 @@ test("memory rejects directory and file symlinks and traversal before accessing 
   await symlink(root, join(root, "bots"), "dir");
   await assert.rejects(memory.upsert(a.id, note, "user"), /无法读取/);
   await rm(join(root, "bots"));
-  const { botDir } = await store.workspaceDir(a.id);
+  const botDir = join(root, "bots", a.id);
+  await mkdir(botDir, { recursive: true });
   await symlink(target, join(botDir, "memory-items.json"));
   await assert.rejects(memory.upsert(a.id, note, "user"), /无法读取/);
   await assert.rejects(store.writeMemory(a.id, []), /普通文件/);
