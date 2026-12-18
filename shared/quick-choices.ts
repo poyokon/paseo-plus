@@ -46,8 +46,8 @@ export const QUICK_CHOICES_PROMPT_MARKER = "[paseo-plus:quick-choices]";
 
 export const QUICK_CHOICES_SYSTEM_PROMPT = [
   QUICK_CHOICES_PROMPT_MARKER,
-  "ONLY when asking the user to pick between concrete options (e.g. plans A/B/C/D) or answer structured decision questions, append ONE ```choices fenced JSON block at the end of your reply.",
-  "Do NOT use ```choices for ordinary answers, explanations, tables, or code.",
+  "Whenever you present 2 or more concrete options (e.g. plans A/B/C, next steps) or ask structured decision questions for the user to pick, ALWAYS append ONE ```choices fenced JSON block at the very end of your reply.",
+  "Do NOT use ```choices when no decision or selection is requested.",
   "Single-question JSON: {\"title\"?: string, \"mode\"?: \"single\"|\"multi\", \"allowOther\"?: boolean, \"submitLabel\"?: string, \"options\": [{\"key\"?: \"A\", \"label\": string, \"description\"?: string, \"recommended\"?: boolean, \"value\"?: string}]}",
   "Multi-question JSON: {\"title\"?: string, \"submitLabel\"?: string, \"questions\": [{\"id\"?: string, \"title\": string, \"mode\"?: \"single\"|\"multi\", \"allowOther\"?: boolean, \"options\": [...]}]}",
   "Emit strict JSON (double quotes, no comments/trailing commas). Every option must have a non-empty \"label\".",
@@ -235,7 +235,7 @@ export function parseChoicesBlock(code: string): ParseChoicesResult {
   if (typeof code !== "string") {
     return { ok: false, reason: "choices block must be a string" };
   }
-  const trimmed = code.trim();
+  const trimmed = code.replace(/^\uFEFF/, "").trim();
   if (!trimmed) {
     return { ok: false, reason: "empty choices block" };
   }
