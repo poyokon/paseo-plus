@@ -1,6 +1,6 @@
 import type { PluginTheme } from "@getpaseo/plugin";
-import { useAgent, type PluginSidebarItemProps, type PluginScreenProps } from "@getpaseo/plugin/client";
-import { Icon, ScrollView, SidebarRow } from "@getpaseo/plugin/client/ui";
+import { useAgent, type PluginSidebarItemProps, type PluginOpenScreenInput } from "@getpaseo/plugin/client";
+import { Icon, SidebarRow } from "@getpaseo/plugin/client/ui";
 import { useState } from "react";
 import { Pressable, Switch, Text, View } from "react-native";
 import { botDraftSchema, type BotRecord } from "../../shared/bots";
@@ -44,11 +44,11 @@ function BotRow({ bot, hostId, theme, onOpen, onEdit, busy }: {
   </View>;
 }
 
-export function BotsSection({ theme, store, open, hideThreads, setHideThreads, initial, initialAgentId }: {
+export function BotsSection({ theme, store, open, hideThreads, setHideThreads, openScreen }: {
   theme: PluginTheme; store: Bots; open?: Open; hideThreads?: boolean; setHideThreads?: (value: boolean) => void;
-  initial?: Editor; initialAgentId?: string;
+  openScreen?: (input: PluginOpenScreenInput) => void;
 }) {
-  const [editor, setEditor] = useState<Editor>(initial ?? null);
+  const [editor, setEditor] = useState<Editor>(null);
   const [collapsed, setCollapsed] = useState(false);
   const [opening, setOpening] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -57,6 +57,10 @@ export function BotsSection({ theme, store, open, hideThreads, setHideThreads, i
   const hostId = store.hostId;
 
   async function openBot(id: string) {
+    if (openScreen) {
+      openScreen({ screenId: BOTS_SCREEN_ID, params: { botId: id } });
+      return;
+    }
     if (!hostId || !open || opening) return;
     setError(null);
     setOpening(id);
@@ -84,7 +88,7 @@ export function BotsSection({ theme, store, open, hideThreads, setHideThreads, i
       {(store.error || error) && <Text accessibilityRole="alert" style={{ color: theme.colors.statusDanger }}>{store.error ?? error}</Text>}
       {!store.loading && !store.error && !store.bots.length && <Text style={{ color: theme.colors.foregroundMuted }}>暂无 Bot</Text>}
       {hostId && sortBots(store.bots).map((entry) => <BotRow key={entry.id} bot={entry}
-        hostId={hostId} theme={theme} busy={opening === entry.id} onOpen={open ? () => void openBot(entry.id) : undefined}
+        hostId={hostId} theme={theme} busy={opening === entry.id} onOpen={openScreen || open ? () => void openBot(entry.id) : undefined}
         onEdit={() => setEditor({ kind: "edit", id: entry.id })} />)}
       {setHideThreads && <View style={row}>
         <Switch value={hideThreads} onValueChange={setHideThreads} accessibilityLabel="在普通工作区列表中隐藏 Bot 线程" />
@@ -92,7 +96,7 @@ export function BotsSection({ theme, store, open, hideThreads, setHideThreads, i
       </View>}
     </>}
     {hostId && editor?.kind === "adopt" && <AdoptModal theme={theme} store={store} hostId={hostId}
-      initialAgentId={initialAgentId} onClose={close} />}
+      onClose={close} />}
     {hostId && (editor?.kind === "create" || bot) && <BotEditorModal key={bot?.id ?? "new"} theme={theme}
       hostId={hostId} bot={bot} initial={bot ?? newBotDraft()} onClose={close}
       onSave={async (draft) => {
@@ -101,15 +105,6 @@ export function BotsSection({ theme, store, open, hideThreads, setHideThreads, i
       }}
       onDelete={bot ? async () => { await store.remove({ id: bot.id }); } : undefined} />}
   </View>;
-}
-
-export function BotsScreen({ theme, navigation, params }: PluginScreenProps) {
-  const store = useBots();
-  const initial = params.action === "create" || params.action === "adopt" ? { kind: params.action } as const : null;
-  return <ScrollView keyboardShouldPersistTaps="handled">
-    <BotsSection key={JSON.stringify(params)} theme={theme} store={store} initial={initial}
-      initialAgentId={params.agentId} open={navigation ? (agentId, serverId) => navigation.openAgent({ agentId, serverId }) : undefined} />
-  </ScrollView>;
 }
 
 export function BotsSidebarItem({ currentScreen, openScreen }: PluginSidebarItemProps) {

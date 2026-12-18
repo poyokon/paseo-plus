@@ -97,6 +97,11 @@ export const updateBotRpc = defineRpc({
   }),
   output: botRecordSchema,
 });
+export const markBotReadRpc = defineRpc({
+  name: "bots.mark-read",
+  input: byId.extend({ readAt: timestamp.optional() }),
+  output: z.object({ lastReadAt: timestamp }),
+});
 export const deleteBotRpc = defineRpc({ name: "bots.delete", input: byId, output: z.object({ deleted: z.boolean() }) });
 export const adoptBotAgentRpc = defineRpc({
   name: "bots.adopt-agent",

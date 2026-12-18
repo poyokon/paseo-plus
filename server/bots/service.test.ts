@@ -284,3 +284,23 @@ test("subscription retries a failed host lookup and caches the recovered ID", as
   ]);
   assert.equal(lookups, 2);
 });
+
+test("markRead persists monotonically through concurrent updates", async (t) => {
+  const { service, store } = await fixture(t);
+  const bot = await service.create(draft);
+  const first = "2026-01-01T00:00:00Z";
+  const later = "2026-01-01T00:00:01.001Z";
+  assert.equal(bot.lastReadAt, null);
+  assert.deepEqual(await service.markRead({ id: bot.id, readAt: first }), { lastReadAt: first });
+  await Promise.all([
+    service.markRead({ id: bot.id, readAt: later }),
+    service.update({ id: bot.id, patch: { name: "Updated" } }),
+    service.markRead({ id: bot.id, readAt: "2026-01-01T00:00:01Z" }),
+  ]);
+  const [saved] = await store.read();
+  assert.equal(saved.lastReadAt, later);
+  assert.equal(saved.name, "Updated");
+  const result = await service.markRead({ id: bot.id });
+  assert.ok(Date.parse(result.lastReadAt) >= Date.parse(later));
+  await assert.rejects(service.markRead({ id: "missing" }), /Bot 已不存在/);
+});

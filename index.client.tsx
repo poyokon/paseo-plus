@@ -1,4 +1,6 @@
-import { BOTS_SCREEN_ID, BotsScreen, BotsSidebarItem } from "./client/bots/sidebar-section";
+import { BotAgentPanel } from "./client/bots/agent-panel";
+import { BotsScreen } from "./client/bots/screen";
+import { BOTS_SCREEN_ID, BotsSidebarItem } from "./client/bots/sidebar-section";
 import type {
   PluginButtonRegistration,
   PluginClientContext,
@@ -344,7 +346,14 @@ export default function contribute(client: PluginClientContext) {
   const removeWorktreesSidebar = client.addSidebarHeaderItem({
     id: WORKTREES_SCREEN_ID, title: "Worktree 管理", Component: WorktreesSidebarItem,
   });
-  const removeBotsScreen = client.addScreen({ id: BOTS_SCREEN_ID, title: "管理 Bots", Component: BotsScreen });
+  const openBotsScreen: typeof client.openScreen = (input) => client.openScreen(input);
+  const removeBotsScreen = client.addScreen({ id: BOTS_SCREEN_ID, title: "Bot 聊天室",
+    Component: withFactoryStore(client, (props: Omit<Parameters<typeof BotsScreen>[0], "openScreen">) =>
+      <BotsScreen {...props} openScreen={openBotsScreen} />) });
+  const removeBotProfile = client.addAgentPanel({
+    id: "bots-profile", title: "Bot 档案", icon: "Bot",
+    Component: (props) => <BotAgentPanel {...props} openScreen={openBotsScreen} />,
+  });
   const removeBotsSidebar = client.addSidebarHeaderItem({ id: BOTS_SCREEN_ID, title: "Bots", Component: BotsSidebarItem });
   const removeCreateBotCommand = client.addCommandCenterItem({
     id: "bots-create", title: "新建 Bot", icon: "Plus", context: "global",
@@ -522,6 +531,7 @@ export default function contribute(client: PluginClientContext) {
     removeAdoptBotCommand();
     removeCreateBotCommand();
     removeBotsSidebar();
+    removeBotProfile();
     removeBotsScreen();
     removeGroupedSidebarView();
     removeWorktreesSidebar();
