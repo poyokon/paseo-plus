@@ -18,7 +18,6 @@ export type Operation =
       args: Record<string, unknown>; title?: string; detailType?: string;
     });
 
-const tokenMetric = /\btokens?\b(?=[ \t]*(?:与[ \t]*速度|增量|计数|用量|消耗|吞吐量?|速度|速率|统计|计量|总数|数量|每秒|耗时|延迟|(?:count|usage|throughput|latency|rate|delta|per second)\b|\/s\b))/gi;
 const credentialToken = /(?:access|refresh|session|auth|github|gitlab|api|private|oauth|personal|gh|\b[a-z0-9]+_)[ _-]*tokens?\b|--tokens?\b|(?:访问|认证|登录|授权|刷新|会话)\s*tokens?\b|\btokens?\b["']?\s*[:：=]/i;
 
 const SECRET_FILE_OR_STORE = /(?:^|[/\s"'`])(?:\.env(?:\.[^/\\\s"']*)?|id_rsa|id_ed25519|\.ssh\/id_[^/\s"'`]+|\.aws\/credentials|\.gnupg|\.netrc|\.npmrc)(?:$|[/\s"'`])|\.(?:pem|p12|pfx|kdbx)\b|\bsecurity\s+find-(?:generic|internet)-password\b/i;
@@ -38,13 +37,8 @@ export function factorySensitive(text: string): boolean {
     SECRET_FILE_OR_STORE.test(text);
 }
 
-export function sensitive(text: string, prose = true): boolean {
-  const labels = prose ? text.replace(tokenMetric, "unit") : text;
-  return containsCredential(text) || credentialToken.test(text) ||
-    /(?:^|[^\w.-])(?:tokens?|bearer|passwd|secrets?\.(?:ts|json|txt)|\.env|\.ssh|\.netrc|\.npmrc|\.gnupg|\.kube|\.aws)(?:[^\w-]|$)|\.(?:key|pem)\b|[a-zA-Z0-9+_=-]{48,}/i.test(labels) ||
-    /(?:^|[/\s"'\\])\.env(?:\.|$|[\s"'])/i.test(text) ||
-    CONTROL_OR_ENVELOPE.test(text) ||
-    SECRET_FILE_OR_STORE.test(text);
+export function sensitive(text: string, _prose = true): boolean {
+  return factorySensitive(text);
 }
 
 export function onceActions(request: Permission) {
@@ -121,7 +115,9 @@ function localPath(path: string, directory: boolean) {
 const BLOCKED_TOOLS = /^(?:paseo_secret_|.*respond_to_permission$|bitwarden\.)/i;
 
 export type OperationReject =
-  | "invalid_request"
+  | "invalid_provider"
+  | "invalid_kind"
+  | "invalid_id"
   | "sensitive_meta"
   | "blocked_tool"
   | "shell_mismatch"
@@ -137,9 +133,10 @@ export type OperationResult = { operation: Operation } | { reject: OperationReje
 
 export function classifyOperation(request: Permission, cwd: string, stageReview = false): OperationResult {
   const hasSecret = (value: string, prose = true) => stageReview ? factorySensitive(value) : sensitive(value, prose);
-  const titleLimit = stageReview ? 6000 : 2000;
-  if (request.provider !== "antigravity" || request.kind !== "tool" || !request.id ||
-      /^permission:[a-f0-9-]{36}:/i.test(request.id)) return { reject: "invalid_request" };
+  const titleLimit = 6000;
+  if (request.provider !== "antigravity") return { reject: "invalid_provider" };
+  if (request.kind !== "tool") return { reject: "invalid_kind" };
+  if (!request.id || /^permission:[a-f0-9-]{36}:/i.test(request.id)) return { reject: "invalid_id" };
   if ([request.title, request.description].some((v) => v && (v.length > titleLimit || hasSecret(v)))) return { reject: "sensitive_meta" };
   if (BLOCKED_TOOLS.test(request.name) || request.metadata != null) return { reject: "blocked_tool" };
   const shellDetail = request.detail?.type === "shell" ? request.detail : null;
@@ -213,7 +210,7 @@ export function operationFor(request: Permission, cwd: string, stageReview = fal
 
 function safeToolData(value: unknown, stageReview = false) {
   const check = stageReview ? factorySensitive : sensitive;
-  const maxBytes = stageReview ? 24_000 : 6000;
+  const maxBytes = 24_000;
   const encoded = JSON.stringify(value);
   if (!encoded || encoded.length > maxBytes || check(encoded)) return false;
   function safeFields(item: unknown): boolean {

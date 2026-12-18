@@ -237,7 +237,7 @@ async function stageReadProof(target: string, key: string, signal: AbortSignal) 
 }
 
 async function toolProof(op: Extract<Operation, { kind: "tool" }>, cwd: string, signal: AbortSignal, stageReview: boolean) {
-  if (op.mcp?.server === "github" || !(op.filePath || op.oldPath || op.newPath)) return null;
+  if ((op.mcp && !["read", "write", "edit"].includes(op.detailType ?? "")) || !(op.filePath || op.oldPath || op.newPath)) return null;
   const root = await realpath(cwd);
   const rootInfo = await lstat(root);
   if (!rootInfo.isDirectory()) throw new Error("Invalid workspace");

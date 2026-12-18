@@ -5,12 +5,12 @@ import { isDeepStrictEqual } from "node:util";
 import type { PluginHookContext, PluginHookEvents, PluginServerContext } from "@getpaseo/plugin/server";
 import { autoReviewSettings, readReviews, type ReviewRecord } from "../../shared/auto-review";
 import { withAbort } from "../next-prompt/predictor";
-import { collectContext, continuation, injection } from "./context";
+import { collectContext, collectRootEvidence, continuation, followUp, injection, type RootEvidence } from "./context";
 import type { TestAssessment } from "../../shared/factory";
-import { testReadTarget, testCategory, authorizedShape, classifyOperation, explicitProhibition, factorySensitive, restriction, onceActions, sensitive } from "./policy";
+import { testReadTarget, testCategory, authorizedShape, classifyOperation, explicitProhibition, factorySensitive, readOnlyFileTool, restriction, onceActions, sensitive } from "./policy";
 import { testFileProof, localProof, publicationTarget, verifyApprovedMerge } from "./repository";
 import { assessment, verdict, type Reviewer } from "./reviewer";
-import { guardianBackend } from "./guardian";
+import { guardianBackend, type GuardianMeta } from "./guardian";
 
 type Event = PluginHookEvents["agent.permission.before"];
 type Handle = ReturnType<PluginHookContext["paseo"]["agents"]["ref"]>;
@@ -39,7 +39,7 @@ function samePermission(a: Event["request"], b: Event["request"]) {
 }
 
 type TurnCheck =
-  | { ok: true; turnId: string; model: string | null; mode: string | null }
+  | { ok: true; turnId: string; model: string | null; mode: string | null; parentAgentId: string | null }
   | { ok: false; skip: string; mode?: string | null; model?: string | null; status?: string | null; bg?: boolean };
 
 async function currentTurn(handle: Handle, { agent, request }: Event, signal: AbortSignal, checks?: LocalChecks): Promise<TurnCheck> {
@@ -61,26 +61,66 @@ async function currentTurn(handle: Handle, { agent, request }: Event, signal: Ab
       snapshot.labels["paseo-plus.factory-role"] !== checks.role)) return { ok: false, skip: "worker_identity", ...meta };
   if (snapshot.internal || snapshot.archivedAt) return { ok: false, skip: "archived_or_internal", ...meta };
   if (snapshot.status !== "running") return { ok: false, skip: "status", ...meta };
-  if ("parentAgentId" in snapshot && snapshot.parentAgentId) return { ok: false, skip: "parent_agent", ...meta };
+  const snapshotParent = ("parentAgentId" in snapshot && typeof snapshot.parentAgentId === "string" ? snapshot.parentAgentId : null) ?? null;
+  if (snapshotParent !== (agent.parentAgentId ?? null)) return { ok: false, skip: "parent_mismatch", ...meta };
+  const rawParent = snapshotParent || (typeof snapshot.labels?.["paseo.parent-agent-id"] === "string" ? snapshot.labels["paseo.parent-agent-id"] : null);
+  const parentAgentId = rawParent || null;
+  if (checks && parentAgentId) return { ok: false, skip: "parent_agent", ...meta };
   const turnId = snapshot.activeTurn?.turnId;
   if (!turnId) return { ok: false, skip: "no_turn", ...meta };
   const matches = snapshot.pendingPermissions.filter((item) => item.id === request.id);
   if (matches.length !== 1) return { ok: false, skip: "pending_count", ...meta };
   if (!samePermission(matches[0], request)) return { ok: false, skip: "pending_mismatch", ...meta };
-  if (["paseo.schedule-id", "paseo.schedule-run", "paseo.parent-agent-id"].some((key) => Object.hasOwn(snapshot.labels, key))) {
+  if (["paseo.schedule-id", "paseo.schedule-run"].some((key) => Object.hasOwn(snapshot.labels, key))) {
     return { ok: false, skip: "label", ...meta };
   }
-  return { ok: true, turnId, model: snapshot.model, mode: snapshot.currentModeId ?? null };
+  return { ok: true, turnId, model: snapshot.model, mode: snapshot.currentModeId ?? null, parentAgentId };
 }
 
-async function contextFor(handle: Handle, turn: string, cwd: string, signal: AbortSignal, checks?: LocalChecks) {
+async function resolveRootEvidence(
+  paseo: PluginHookContext["paseo"],
+  agentId: string,
+  parentAgentId: string,
+  signal: AbortSignal,
+): Promise<RootEvidence | null> {
+  const visited = new Set<string>([agentId]);
+  let currentId = parentAgentId;
+  for (let hop = 0; hop < 3; hop++) {
+    if (!currentId || visited.has(currentId)) return null;
+    visited.add(currentId);
+    const parentHandle = paseo.agents.ref(currentId);
+    const snapshot = (await withAbort(parentHandle.refresh(), signal).catch(() => null))?.agent;
+    if (!snapshot || snapshot.id !== currentId || snapshot.internal || snapshot.archivedAt || snapshot.background) return null;
+    if (["paseo.schedule-id", "paseo.schedule-run"].some((key) => Object.hasOwn(snapshot.labels, key))) return null;
+    const nextParent = ("parentAgentId" in snapshot && typeof snapshot.parentAgentId === "string" && snapshot.parentAgentId)
+      || (typeof snapshot.labels?.["paseo.parent-agent-id"] === "string" ? snapshot.labels["paseo.parent-agent-id"] : null);
+    if (!nextParent) {
+      const page = await withAbort(parentHandle.timeline.refetch({ direction: "tail", limit: 64, wholeTurns: true }), signal).catch(() => null);
+      if (!page || page.error) return null;
+      return collectRootEvidence(page.entries);
+    }
+    currentId = nextParent;
+  }
+  return null;
+}
+
+async function contextFor(
+  handle: Handle,
+  turn: string,
+  cwd: string,
+  signal: AbortSignal,
+  checks?: LocalChecks,
+  options?: { subagent?: boolean },
+) {
   let page = await withAbort(handle.timeline.refetch({ direction: "tail", limit: 256, wholeTurns: true }), signal);
   let entries = page.entries;
   for (let depth = 0; ; depth++) {
     if (page.error) return { detail: "no_context_timeline_error" };
     if (page.agent?.activeTurn && page.agent.activeTurn.turnId !== turn) return { detail: "no_context_turn_mismatch" };
-    if (!checks?.stageId || !page.hasOlder || !entries.length ||
-        !entries.every(entry => entry.turnId === turn && entry.item.type !== "user_message")) break;
+    const needsOlder = checks?.stageId
+      ? entries.every(entry => entry.turnId === turn && entry.item.type !== "user_message")
+      : !checks && !entries.some(entry => entry.item.type === "user_message");
+    if (!needsOlder || !page.hasOlder || !entries.length) break;
     if (!page.startCursor || depth >= 3) return { detail: "no_context_truncated" };
     const older = await withAbort(handle.timeline.refetch({
       direction: "before", cursor: page.startCursor, limit: 256, wholeTurns: true,
@@ -89,7 +129,7 @@ async function contextFor(handle: Handle, turn: string, cwd: string, signal: Abo
     entries = [...older.entries, ...entries];
     page = older;
   }
-  return collectContext(entries, turn, cwd, checks);
+  return collectContext(entries, turn, cwd, checks, options);
 }
 
 function logReview(payload: Record<string, unknown>) {
@@ -156,7 +196,7 @@ export function registerAutoReview(
     const event = structuredClone(incoming);
     const { agent, request } = event;
     if (closed || ctx.signal.aborted || agent.provider !== "antigravity" ||
-        agent.parentAgentId || !agent.workspaceId || !agent.cwd || agent.cwd.length > 1024 ||
+        (checks && agent.parentAgentId) || !agent.workspaceId || !agent.cwd || agent.cwd.length > 1024 ||
         (checks?.stageId ? factorySensitive(agent.cwd) : sensitive(agent.cwd, false)) || injection.test(agent.cwd)) {
       if (!closed && !ctx.signal.aborted) {
         logReview({
@@ -216,6 +256,7 @@ export function registerAutoReview(
     let reviewed = false;
     let test: TestAssessment | undefined;
     let detail: string | null = null;
+    let rationale: string | undefined;
     try {
       const start = await withAbort(settings.read(), signal);
       if (closed || start.status !== "ready" || !start.values.enabled) {
@@ -274,7 +315,13 @@ export function registerAutoReview(
       if (!actions) { detail = "once_actions"; return; }
       if ("command" in operation && injection.test(operation.command)) { detail = "command_injection"; return; }
       record.reason = "context";
-      const context = await contextFor(handle, turn.turnId, agent.cwd, signal, checks);
+      let rootEvidence: RootEvidence | undefined;
+      if (turn.parentAgentId) {
+        const resolved = await resolveRootEvidence(paseo, agent.id, turn.parentAgentId, signal);
+        if (!resolved) { detail = "no_parent_context"; return; }
+        rootEvidence = resolved;
+      }
+      const context = await contextFor(handle, turn.turnId, agent.cwd, signal, checks, { subagent: Boolean(turn.parentAgentId) });
       if ("detail" in context) { detail = context.detail; return; }
       const instruction = context.messages.at(-1)!.text;
       const publishing = operation.kind === "push" || operation.kind === "pr";
@@ -299,8 +346,7 @@ export function registerAutoReview(
         return;
       }
       if (!checks && continuation.test(instruction) &&
-          (operation.kind !== "inspect" || !context.messages.slice(0, -1).some(item =>
-            /检查|查看|核对|分析|排查|审查|\b(?:inspect|check|review|investigate|show)\b/i.test(item.text)))) {
+          !context.messages.slice(0, -1).some(item => !followUp(item.text))) {
         detail = "continuation";
         return;
       }
@@ -360,6 +406,9 @@ export function registerAutoReview(
         ...(context.hasImages && { hasImages: true }),
         ...(context.messages.length > 1 && { priorInstructions: context.messages.slice(0, -1).map((m) => m.text) }),
         ...(context.tools.length && { untrustedChecks: context.tools }),
+        ...(context.assistant.length && { untrustedAssistant: context.assistant }),
+        ...(context.recentTools.length && { untrustedTools: context.recentTools }),
+        ...(rootEvidence && { rootEvidence }),
         ...(proof && "directory" in proof && { local: { directory: proof.directory, size: proof.size } }),
       };
       signal.throwIfAborted();
@@ -369,13 +418,23 @@ export function registerAutoReview(
       record.unverifiedChecks = context.tools.filter((fact) => fact.scope === "unverified").length;
       record.verified = target ? "git" : proof ? "file" : "workspace";
       reviewed = true;
-      const directRead = active && test?.eligible && ["git", "source", "evidence"].includes(test.category) && !prohibited;
-      const result = assessment.safeParse(directRead ? { decision: "allow", risk: "low", authorization: "explicit" } : await withAbort(review ? review(evidence, values, signal)
-        : backend.review(agent.id, turn.turnId, evidence, values, signal, record), signal));
+      const testerDirectRead = Boolean(active && test?.eligible && ["git", "source", "evidence"].includes(test.category) && !prohibited);
+      const interactiveDirectRead = Boolean(!checks && !prohibited && !context.hasImages &&
+        !restriction(instruction.replace(/只读|\bread.only\b/gi, "")) &&
+        (operation.kind === "inspect" ||
+          (operation.kind === "tool" && !operation.mcp && readOnlyFileTool(operation.toolName, operation.detailType))));
+      const meta: GuardianMeta = {};
+      const result = assessment.safeParse(testerDirectRead
+        ? { decision: "allow", risk: "low", authorization: "explicit" }
+        : interactiveDirectRead
+          ? { decision: "allow", risk: "low", authorization: "necessary" }
+          : await withAbort(review ? review(evidence, values, signal)
+            : backend.review(agent.id, turn.turnId, evidence, values, signal, record, meta), signal));
+      rationale = meta.rationale;
       if (!result.success) return;
       const { risk, authorization } = result.data;
       record.risk = risk;
-      const allowHigh = !checks && values.allowExplicitHighRisk;
+      const allowHigh = !checks && !turn.parentAgentId && values.allowExplicitHighRisk;
       const decision = verdict(result.data, operation, allowHigh);
       record.reason = risk === "critical" || (risk === "high" && (!allowHigh || authorization === "explicit"))
         ? "risk" : "unclear";
@@ -386,7 +445,7 @@ export function registerAutoReview(
         detail = "target_changed"; return;
       }
       if (!await trustedWorkspace(paseo, workspaceId, agent.cwd, signal, active ? policy?.projectId : undefined)) { detail = "untrusted_workspace"; return; }
-      const latestContext = await contextFor(handle, turn.turnId, agent.cwd, signal, checks);
+      const latestContext = await contextFor(handle, turn.turnId, agent.cwd, signal, checks, { subagent: Boolean(turn.parentAgentId) });
       if ("detail" in latestContext) { detail = latestContext.detail; return; }
       if (latestContext.factoryPromptHash !== context.factoryPromptHash || latestContext.hasImages !== context.hasImages ||
           !isDeepStrictEqual(context.messages, latestContext.messages) ||
@@ -419,7 +478,9 @@ export function registerAutoReview(
       const response: Resolution = decision === "allow"
         ? { behavior: decision, selectedActionId: actions.allow }
         : { behavior: decision, selectedActionId: actions.deny,
-          message: (nativeDenial ? "Guardian denied this operation." : "Auto-review denied this operation as contradicting user intent or restrictions.") +
+          message: (nativeDenial
+            ? (rationale ? "Guardian denied this operation: " + rationale : "Guardian denied this operation.")
+            : "Auto-review denied this operation as contradicting user intent or restrictions.") +
             " Do not retry or bypass. Use a materially safer alternative or stop and ask the user." };
       await withAbort(handle.respondToPermission({ requestId: request.id, response }), signal);
       const resolution = await withAbort(received, signal);
@@ -455,7 +516,7 @@ export function registerAutoReview(
           event: "done", agent: agent.id.slice(0, 8), hasChecks: Boolean(checks),
           detailType: request.detail?.type ?? null,
           kind: record.kind, decision: record.decision, risk: record.risk,
-          reason: record.reason, ...(detail ? { detail } : {}), backend: record.backend ?? null, ms: Date.now() - startedAt,
+          reason: record.reason, ...(detail ? { detail } : {}), ...(rationale ? { rationale } : {}), backend: record.backend ?? null, ms: Date.now() - startedAt,
         });
       }
     }
