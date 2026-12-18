@@ -1533,7 +1533,7 @@ test("Artifact Bench renders 3 visual MetricTiles, clickable file diff with Grac
       props: {
         theme: baseTheme,
         run: currentRun,
-        readOnly,
+        readOnly: false,
         onOpenAgent: (agentId: string) => openedAgents.push(agentId),
       },
     });
