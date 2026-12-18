@@ -9,6 +9,7 @@ export const DEFAULT_MAX_DELIVERED_HISTORY = 500;
 export const DEFAULT_MAX_PENDING = 200;
 
 const MAX_ERROR_LENGTH = 120;
+const COMPLETION_NOTIFICATION_TTL_MS = 15 * 60_000;
 const SAFE_IDENTIFIER_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 
 export const CONVERSATION_NOTIFICATION_EVENTS = [
@@ -88,7 +89,7 @@ export type ConversationNotificationStorage = {
 
 export type ConversationNotificationSender = (
   item: ConversationNotificationItem,
-) => Promise<void | "deferred">;
+) => Promise<void | "deferred" | "expired">;
 
 export type ConversationNotificationQueueOptions = {
   storage: ConversationNotificationStorage;
@@ -110,6 +111,11 @@ export type ConversationNotificationEnqueueResult =
     }
   | {
       status: "queued";
+      key: string;
+      item: ConversationNotificationItem;
+    }
+  | {
+      status: "expired";
       key: string;
       item: ConversationNotificationItem;
     }
@@ -193,6 +199,11 @@ function sanitizeFailureReason(error: unknown): string {
 
 export function isConversationNotificationEvent(value: unknown): value is ConversationNotificationEvent {
   return ConversationNotificationEventSchema.safeParse(value).success;
+}
+
+export function isExpiredCompletionNotification(item: ConversationNotificationItem, now: string): boolean {
+  return item.event === "completed" &&
+    Date.parse(now) - Date.parse(item.createdAt) >= COMPLETION_NOTIFICATION_TTL_MS;
 }
 
 export function buildConversationNotificationKey(parts: ConversationNotificationKeyParts): string {
@@ -469,10 +480,10 @@ export class ConversationNotificationQueue {
         };
       }
 
-      const deliveredItem = drain.sentItems.get(key) ?? {
-        ...item,
-        attempts: Math.max(1, item.attempts),
-      };
+      const deliveredItem = drain.sentItems.get(key);
+      if (!deliveredItem) {
+        return { status: "expired", key, item: structuredClone(item) };
+      }
       return {
         status: "sent",
         key,
@@ -608,7 +619,6 @@ export class ConversationNotificationQueue {
         continue;
       }
 
-      attempted += 1;
       const attemptAt = this.now();
       const liveItem = this.pending[liveIndex];
       const attemptItem: ConversationNotificationItem = {
@@ -625,8 +635,14 @@ export class ConversationNotificationQueue {
       let sendSucceeded = false;
       let sendError: unknown = null;
       try {
-        if (await this.send(structuredClone(attemptItem)) === "deferred") {
-          attempted -= 1;
+        const outcome = isExpiredCompletionNotification(liveItem, attemptAt)
+          ? "expired"
+          : await this.send(structuredClone(attemptItem));
+        if (outcome === "deferred") continue;
+        if (outcome === "expired") {
+          this.pending.splice(liveIndex, 1);
+          this.dirty = true;
+          persistAttempted = false;
           continue;
         }
         sendSucceeded = true;
@@ -634,6 +650,7 @@ export class ConversationNotificationQueue {
         sendError = error;
       }
 
+      attempted += 1;
       if (sendSucceeded) {
         const removeIdx = this.pending.findIndex((entry) => entry.key === current.key);
         if (removeIdx !== -1) {

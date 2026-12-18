@@ -52,7 +52,7 @@ class FactoryRunner extends ProductionRunner {
   }
 }
 const { HostChecksManager: RealHostChecksManager } = await import("./host-checks");
-const { createFileConversationNotificationStorage } = await import("./conversation-notifications");
+const { ConversationNotificationQueue, createFileConversationNotificationStorage } = await import("./conversation-notifications");
 const { sanitizeSlug } = await import("./local-preview");
 const { NO_CHECK_RUNS_UNVERIFIED_NOTE, approvePlan, createRun, discardRun, markInterrupted, recordPlan } = await import("./state-machine");
 const { FactoryStore } = await import("./store");
@@ -10146,4 +10146,96 @@ test("explicit resume reconciles late-pushed PR before spawning builder, while u
   assert.equal(resumedManual.status, "running");
   await runner.waitForIdle(manualRun.id);
   assert.equal(reconcileCountForPaused, 0, "user-paused run must NOT trigger service-interrupted reconciliation");
+});
+
+test("idle recovery drops eight stale completions, including one that expires during refresh", async (t) => {
+  const dir = await makeTempDir(t);
+  const store = new FactoryStore(join(dir, "runs.json"));
+  const storage = createFileConversationNotificationStorage(join(dir, "notifications.json"));
+  const start = Date.parse("2026-12-17T10:00:00.000Z");
+  let ms = start;
+  const now = () => new Date(ms).toISOString();
+  const queue = new ConversationNotificationQueue({ storage, now, send: async () => "deferred" });
+  const runs = [];
+  for (let i = 0; i < 9; i += 1) {
+    if (i === 8) ms += 60_000;
+    const run = FactoryRunSchema.parse({
+      id: `completion-${i}`,
+      revision: 1,
+      projectId: "proj",
+      projectName: "Project",
+      workspaceId: `ws-completion-${i}`,
+      workspaceName: `ws-completion-${i}`,
+      cwd: dir,
+      originAgentId: "lead",
+      originWorkspaceId: "ws-lead",
+      title: "Offline fixture",
+      requirement: "Completion notification fixture",
+      phase: "done",
+      status: "done",
+      createdAt: now(),
+      updatedAt: now(),
+    });
+    runs.push(run);
+    await queue.enqueue({
+      originAgentId: "lead", runId: run.id, revision: run.revision, event: "completed",
+    }, { deliverNow: false });
+  }
+  await queue.close();
+  await store.save(runs);
+  const history = await store.load();
+
+  const runner = new FactoryRunner({
+    settings: async () => DEFAULT_FACTORY_SETTINGS,
+    store,
+    hostChecks: createFakeHostChecks().manager,
+    conversationNotificationStorage: storage,
+    now,
+  });
+  t.after(() => runner.close());
+
+  let busy = true;
+  let idleRefreshes = 0;
+  const agent = () => ({ id: "lead", workspaceId: "ws-lead", status: busy ? "running" : "idle" });
+  let releaseSupervisor: (() => void) | undefined;
+  const sent: string[] = [];
+  const paseo = {
+    agents: {
+      ref: () => ({
+        refresh: async () => {
+          if (!busy && ++idleRefreshes === 1) {
+            await Promise.resolve();
+            ms += 1;
+          }
+          return { agent: agent() };
+        },
+        subscribe: (listener: (update: { kind: string; agent: ReturnType<typeof agent> }) => void) => {
+          releaseSupervisor = () => listener({ kind: "upsert", agent: agent() });
+          return () => { releaseSupervisor = undefined; };
+        },
+        send: async (message: string) => { sent.push(message); },
+      }),
+    },
+  } as unknown as PaseoApi;
+
+  await runner.flushConversationNotifications(paseo);
+  const backlog = (await storage.read()) as ConversationNotificationState;
+  assert.equal(backlog.pending.length, 9);
+  assert.deepEqual(sent, []);
+  assert.ok(releaseSupervisor);
+
+  ms = start + 15 * 60_000 - 1;
+  busy = false;
+  releaseSupervisor();
+  await Promise.resolve();
+  await runner.flushConversationNotifications();
+  await runner.flushConversationNotifications();
+
+  assert.equal(idleRefreshes, 2);
+  assert.equal(sent.length, 1);
+  assert.match(sent[0]!, /runId=completion-8\b/);
+  const saved = (await storage.read()) as ConversationNotificationState;
+  assert.deepEqual(saved.pending, []);
+  assert.deepEqual(saved.delivered.map(({ key }) => key), [backlog.pending[8]!.key]);
+  assert.deepEqual(await store.load(), history);
 });
