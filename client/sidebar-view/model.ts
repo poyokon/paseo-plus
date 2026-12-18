@@ -591,6 +591,53 @@ export function isAgentRunningForSidebar(agent: AgentRunningInput): boolean {
   return agent.attentionReason !== "permission";
 }
 
+export function isOrdinaryAgentRunningForSidebar(agent: AgentRunningInput): boolean {
+  return !isFactoryRunAgent(agent.labels) && isAgentRunningForSidebar(agent);
+}
+
+export function isFactoryAgentRunningForSidebar(agent: AgentRunningInput): boolean {
+  return isFactoryRunAgent(agent.labels) && isAgentRunningForSidebar(agent);
+}
+
+export function isFactoryRunningWorkspace(
+  workspaceKey: string,
+  factoryRunningAgentWorkspaceKeys: ReadonlySet<string>,
+  ordinaryRunningAgentWorkspaceKeys: ReadonlySet<string>,
+): boolean {
+  return (
+    factoryRunningAgentWorkspaceKeys.has(workspaceKey) &&
+    !ordinaryRunningAgentWorkspaceKeys.has(workspaceKey)
+  );
+}
+
+export interface PartitionedRunningWorkspaces<WorkspaceRefT extends { readonly key: string }> {
+  readonly standard: readonly WorkspaceRefT[];
+  readonly factory: readonly WorkspaceRefT[];
+}
+
+export function partitionRunningWorkspaces<WorkspaceRefT extends { readonly key: string }>(
+  runningWorkspaces: readonly WorkspaceRefT[],
+  factoryRunningAgentWorkspaceKeys: ReadonlySet<string>,
+  ordinaryRunningAgentWorkspaceKeys: ReadonlySet<string>,
+): PartitionedRunningWorkspaces<WorkspaceRefT> {
+  const standard: WorkspaceRefT[] = [];
+  const factory: WorkspaceRefT[] = [];
+  for (const workspace of runningWorkspaces) {
+    if (
+      isFactoryRunningWorkspace(
+        workspace.key,
+        factoryRunningAgentWorkspaceKeys,
+        ordinaryRunningAgentWorkspaceKeys,
+      )
+    ) {
+      factory.push(workspace);
+    } else {
+      standard.push(workspace);
+    }
+  }
+  return { standard, factory };
+}
+
 export function resolveEffectiveWorkspaceIndicator(
   indicator: WorkspaceIndicator,
   hasRunningAgent: boolean,
@@ -760,6 +807,7 @@ export function areSidebarSettingsEqual(
     left.emptySectionExpanded === right.emptySectionExpanded &&
     left.unreadSectionCollapsed === right.unreadSectionCollapsed &&
     left.runningSectionCollapsed === right.runningSectionCollapsed &&
+    left.factoryRunningSectionCollapsed === right.factoryRunningSectionCollapsed &&
     left.recentSectionCollapsed === right.recentSectionCollapsed &&
     left.showDiffStat === right.showDiffStat &&
     sameStringArray(left.collapsedGroups, right.collapsedGroups) &&
