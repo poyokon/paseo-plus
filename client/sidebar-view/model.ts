@@ -121,20 +121,32 @@ export type WorkspaceSortInput = Pick<
   readonly statusEnteredAt?: string | null;
 };
 
-export type WorkspaceUnreadInput = Pick<
-  PluginWorkspaceSnapshot,
-  "indicator" | "background"
-> & {
+export type WorkspaceFactoryOwnershipInput = {
   readonly ref: { readonly key: string };
   readonly metadata?: PluginWorkspaceSnapshot["metadata"] | null;
 };
 
-export type AgentUnreadInput = Pick<
-  PluginAgentSnapshot,
-  "background" | "requiresAttention" | "status" | "parentAgentId" | "labels"
-> & {
+export type WorkspaceUnreadInput = Pick<
+  PluginWorkspaceSnapshot,
+  "indicator" | "background"
+> &
+  WorkspaceFactoryOwnershipInput;
+
+export type AgentHierarchyInput = Pick<PluginAgentSnapshot, "parentAgentId" | "labels"> & {
   readonly parentAgent?: unknown;
 };
+
+export type AgentUnreadInput = Pick<
+  PluginAgentSnapshot,
+  "background" | "requiresAttention" | "status"
+> &
+  AgentHierarchyInput;
+
+export type OrdinaryTopLevelAgentInput = Pick<
+  PluginAgentSnapshot,
+  "background" | "status"
+> &
+  AgentHierarchyInput;
 
 export type AgentRunningInput = Pick<
   PluginAgentSnapshot,
@@ -509,6 +521,15 @@ export function compareWorkspacesByActivity(
   return compareText(left.title ?? left.name, right.title ?? right.name);
 }
 
+export function isDelegatedSubagent(agent: AgentHierarchyInput): boolean {
+  return (
+    agent.parentAgentId !== null ||
+    agent.parentAgent != null ||
+    Boolean(agent.labels?.["paseo.parent-agent-id"]) ||
+    Boolean(agent.labels?.["paseo-team-manager.role"])
+  );
+}
+
 export function isAgentUnread(agent: AgentUnreadInput): boolean {
   if (agent.background || !agent.requiresAttention || isFactoryRunAgent(agent.labels)) {
     return false;
@@ -516,16 +537,7 @@ export function isAgentUnread(agent: AgentUnreadInput): boolean {
   if (agent.status === "closed") {
     return false;
   }
-  if (agent.parentAgentId !== null || agent.parentAgent != null) {
-    return false;
-  }
-  if (
-    Boolean(agent.labels?.["paseo.parent-agent-id"]) ||
-    Boolean(agent.labels?.["paseo-team-manager.role"])
-  ) {
-    return false;
-  }
-  return true;
+  return !isDelegatedSubagent(agent);
 }
 
 export function isWorkspaceUnread(
@@ -598,6 +610,29 @@ export function isOpenFactoryRunAgent(
   agent: Pick<PluginAgentSnapshot, "status" | "labels">,
 ): boolean {
   return agent.status !== "closed" && isFactoryRunAgent(agent.labels);
+}
+
+export function isOpenOrdinaryTopLevelAgent(agent: OrdinaryTopLevelAgentInput): boolean {
+  return (
+    !agent.background &&
+    agent.status !== "closed" &&
+    !isFactoryRunAgent(agent.labels) &&
+    !isDelegatedSubagent(agent)
+  );
+}
+
+export function isFactoryOnlyWorkspace(
+  workspace: WorkspaceFactoryOwnershipInput,
+  factoryAgentWorkspaceKeys?: ReadonlySet<string>,
+  ordinaryAgentWorkspaceKeys?: ReadonlySet<string>,
+): boolean {
+  const isFactoryScoped =
+    (factoryAgentWorkspaceKeys?.has(workspace.ref.key) ?? false) ||
+    isFactoryOwnedWorkspace(workspace.metadata);
+  if (!isFactoryScoped) {
+    return false;
+  }
+  return !(ordinaryAgentWorkspaceKeys?.has(workspace.ref.key) ?? false);
 }
 
 export function isAgentRunningForSidebar(agent: AgentRunningInput): boolean {
