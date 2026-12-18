@@ -60,6 +60,8 @@ import {
   type FactorySnapshotInput,
   FactoryPrTitleSchema,
   type FactoryStartRunInput,
+  type FactorySyncPrStatusInput,
+  type FactorySyncPrStatusResult,
   type FactorySyncRemoteHeadInput,
   type FactoryWatchInput,
   type UpstreamRepoPreviewContext,
@@ -93,6 +95,7 @@ import {
   discardDelivery,
   hasRepoGitChanges,
   inspectRemotePr,
+  inspectRemotePrStatus,
   isCommitAncestor,
   mergePrAndCleanup,
   openOrUpdatePr,
@@ -104,6 +107,7 @@ import {
   resolveProjectRepoRoot,
   type DeliveryCommandRunner,
   type RemotePrInspection,
+  type RemotePrStatusTarget,
 } from "./delivery";
 import { HostChecksManager } from "./host-checks";
 import { sanitizeSlug } from "./local-preview";
@@ -117,7 +121,9 @@ import {
 } from "./profiles";
 import { fetchRunSessionDetail } from "./session-detail";
 import {
+  applyExternalPrSync,
   approvePlan as applyApprovePlan,
+  type ExternalPrSyncUpdate,
   attachRepoWorktrees,
   attachWorktree,
   bindSlotAgent,
@@ -152,6 +158,8 @@ import { FactoryStore } from "./store";
 import {
   FACTORY_TOOL_NAMES,
   type ConversationAction,
+  type FactoryArchiveRunsResult,
+  type FactoryArchiveSkip,
   type FactoryRunChecksInput as ToolRunChecksInput,
   type FactoryRunChecksResult,
   type FactorySubmitBuildInput,
@@ -744,6 +752,7 @@ export class FactoryRunner {
           return settings.projectGroups;
         },
         onConversationAction: (input, paseo) => this.handleConversationAction(input, paseo),
+        onArchiveRuns: (input) => this.applyArchiveRuns(input),
       },
     };
   }
@@ -2771,6 +2780,197 @@ export class FactoryRunner {
     return updated;
   }
 
+  private async resolveGitCommandCwd(
+    run: FactoryRun,
+    projectId: string,
+    preferredCwd: string | null | undefined,
+    paseo?: PaseoApi | null,
+  ): Promise<string | null> {
+    const candidates: string[] = [];
+    if (preferredCwd?.trim()) candidates.push(preferredCwd.trim());
+    const meta = this.worktreeMeta.get(run.id);
+    if (projectId === run.projectId && meta?.projectCwd?.trim()) {
+      candidates.push(meta.projectCwd.trim());
+    }
+    const activePaseo = paseo ?? this.lastPaseo;
+    if (activePaseo && typeof activePaseo.projects?.list === "function") {
+      try {
+        const { projects } = await activePaseo.projects.list();
+        const matched = projects.find((entry) => entry.projectId === projectId);
+        if (matched?.projectRootPath?.trim()) {
+          candidates.push(matched.projectRootPath.trim());
+        }
+      } catch {}
+    }
+    const seen = new Set<string>();
+    for (const candidate of candidates) {
+      if (seen.has(candidate)) continue;
+      seen.add(candidate);
+      try {
+        await access(candidate);
+        return candidate;
+      } catch {}
+    }
+    return null;
+  }
+
+  private buildPrSyncTargets(run: FactoryRun): Array<{ target: Omit<RemotePrStatusTarget, "cwd">; preferredCwd: string }> {
+    const intents = (run.remoteDelivery ?? []).filter((intent) => typeof intent.prNumber === "number");
+    if (intents.length > 0) {
+      const deliveryByRepo = new Map((run.delivery?.repos ?? []).map((item) => [item.projectId, item]));
+      const repoById = new Map(getRunRepos(run).map((item) => [item.projectId, item]));
+      return intents.map((intent) => {
+        const saved = isMultiRepoRun(run) ? deliveryByRepo.get(intent.projectId) : run.delivery;
+        const repo = repoById.get(intent.projectId);
+        return {
+          preferredCwd: intent.projectCwd,
+          target: {
+            projectId: intent.projectId,
+            prNumber: intent.prNumber!,
+            prUrl: saved?.prUrl ?? repo?.prUrl ?? (isMultiRepoRun(run) ? null : run.prUrl) ?? null,
+            platform: intent.platform,
+            host: intent.host,
+            slug: intent.slug,
+            branch: intent.branch,
+            targetBranch: intent.targetBranch,
+            expectedHeadSha: intent.headSha,
+          },
+        };
+      });
+    }
+    if (isMultiRepoRun(run)) {
+      const deliveryByRepo = new Map((run.delivery?.repos ?? []).map((item) => [item.projectId, item]));
+      const results: Array<{ target: Omit<RemotePrStatusTarget, "cwd">; preferredCwd: string }> = [];
+      for (const repo of getRunRepos(run)) {
+        const saved = deliveryByRepo.get(repo.projectId);
+        if (saved?.skipped) continue;
+        const prNumber = saved?.prNumber ?? repo.prNumber ?? null;
+        if (typeof prNumber !== "number") continue;
+        results.push({
+          preferredCwd: repo.cwd,
+          target: {
+            projectId: repo.projectId,
+            prNumber,
+            prUrl: saved?.prUrl ?? repo.prUrl ?? null,
+            platform: saved?.prPlatform ?? repo.prPlatform ?? null,
+            branch: saved?.branch ?? repo.branch ?? null,
+            targetBranch: saved?.targetBranch ?? repo.baseBranch ?? null,
+            expectedHeadSha: saved?.commitSha ?? null,
+          },
+        });
+      }
+      return results;
+    }
+    const prNumber = run.delivery?.prNumber ?? run.prNumber ?? null;
+    if (typeof prNumber !== "number") return [];
+    return [{
+      preferredCwd: run.cwd,
+      target: {
+        projectId: run.projectId,
+        prNumber,
+        prUrl: run.delivery?.prUrl ?? run.prUrl ?? null,
+        platform: run.delivery?.prPlatform ?? run.prPlatform ?? null,
+        branch: run.branch ?? null,
+        targetBranch: run.delivery?.targetBranch ?? run.baseBranch ?? null,
+        expectedHeadSha: run.delivery?.commitSha ?? run.build?.commitSha ?? null,
+      },
+    }];
+  }
+
+  async syncPrStatus(
+    input: FactorySyncPrStatusInput,
+    paseo?: PaseoApi | null,
+  ): Promise<FactorySyncPrStatusResult> {
+    if (paseo) this.bindPaseo(paseo);
+    const snapshot = this.requireRun(input.runId);
+    if (snapshot.executionKind !== "git-code") {
+      throw new Error("非 Git 任务无需刷新 PR 状态");
+    }
+    if (isFactoryTerminalPhase(snapshot.phase)) {
+      return { run: structuredClone(snapshot), changed: false, summary: "任务已处于终态" };
+    }
+    if (snapshot.status === "running" || snapshot.remoteActivity || this.criticalRemoteSteps.has(snapshot.id)) {
+      throw new Error("任务正在执行远端操作，请稍后再刷新 PR 状态");
+    }
+    const targets = this.buildPrSyncTargets(snapshot);
+    if (targets.length === 0) {
+      throw new Error("当前任务尚未关联 PR 编号，无法刷新");
+    }
+    const capturedRevision = snapshot.revision;
+    const updates: ExternalPrSyncUpdate[] = [];
+    const unavailable: string[] = [];
+    const mismatches: string[] = [];
+    for (const { target, preferredCwd } of targets) {
+      this.assertOpen();
+      const cwd = await this.resolveGitCommandCwd(snapshot, target.projectId, preferredCwd, paseo);
+      if (!cwd) {
+        unavailable.push(`#${target.prNumber}（仓库目录不存在）`);
+        continue;
+      }
+      const signal = AbortSignal.any([AbortSignal.timeout(this.reconcileTimeoutMs), this.shutdownAbort.signal]);
+      const raced = await this.raceWithAbort(inspectRemotePrStatus({ ...target, cwd }, this.exec, signal), signal);
+      this.assertOpen();
+      if (raced.aborted) {
+        unavailable.push(`#${target.prNumber}（请求超时）`);
+        continue;
+      }
+      const check = raced.value;
+      if (!check.ok) {
+        if (check.status === "mismatch") {
+          mismatches.push(`#${target.prNumber}（${check.reason}）`);
+        } else {
+          unavailable.push(`#${target.prNumber}（${check.reason}）`);
+        }
+        continue;
+      }
+      updates.push({
+        projectId: check.projectId,
+        prUrl: check.prUrl,
+        prNumber: check.prNumber,
+        platform: check.platform,
+        branch: target.branch,
+        targetBranch: target.targetBranch,
+        state: check.status === "closed_unmerged" ? "closed" : check.status,
+        merged: check.status === "merged",
+        headSha: check.headSha ?? null,
+        mergeCommitSha: check.mergeCommitSha ?? null,
+        headShaMismatch: check.headShaMismatch,
+      });
+    }
+    return this.enqueue(input.runId, async () => {
+      const latest = this.runs.get(input.runId);
+      if (!latest) throw new Error(`未找到工厂任务：${input.runId}`);
+      if (latest.revision !== capturedRevision || isFactoryTerminalPhase(latest.phase) ||
+          latest.status === "running" || latest.remoteActivity) {
+        return { run: structuredClone(latest), changed: false, summary: "任务状态已变更，请重试刷新" };
+      }
+      if (updates.length === 0) {
+        const reasons = [...mismatches, ...unavailable].join("；") || "无可用结果";
+        return { run: structuredClone(latest), changed: false, summary: `未能更新 PR 状态（已保留原状态）：${reasons}` };
+      }
+      const next = applyExternalPrSync(latest, updates, this.now());
+      const changed = next !== latest;
+      const saved = changed ? await this.commitRun(next) : structuredClone(latest);
+      const mergedCount = updates.filter((item) => item.merged).length;
+      const closedCount = updates.filter((item) => item.state === "closed" && !item.merged).length;
+      const parts: string[] = [];
+      if (mergedCount === targets.length) {
+        parts.push(targets.length === 1 ? `PR #${updates[0]!.prNumber} 已合并，可确认收尾` : `全部 ${mergedCount} 个 PR 已合并，可确认收尾`);
+      } else if (mergedCount > 0) {
+        parts.push(`已合并 ${mergedCount}/${targets.length}`);
+      }
+      if (closedCount > 0) parts.push(`${closedCount} 个 PR 已关闭未合并`);
+      if (parts.length === 0) {
+        parts.push(targets.length === 1
+          ? `PR #${updates[0]!.prNumber} 当前为${updates[0]!.state === "draft" ? "草稿" : "开放"}状态`
+          : `已检查 ${updates.length} 个 PR，均为开放状态`);
+      }
+      if (mismatches.length > 0) parts.push(`不匹配：${mismatches.join("；")}`);
+      if (unavailable.length > 0) parts.push(`未达：${unavailable.join("；")}`);
+      return { run: saved, changed, summary: parts.join("；") };
+    });
+  }
+
   async syncRemoteHead(input: FactorySyncRemoteHeadInput): Promise<FactoryRun> {
     await this.ensureWritable();
     this.assertNoCriticalRemoteStep(input.runId, "同步远端 HEAD");
@@ -2901,8 +3101,9 @@ export class FactoryRunner {
     });
   }
 
-  async closeExternalPr(input: FactoryCloseExternalPrInput): Promise<FactoryRun> {
+  async closeExternalPr(input: FactoryCloseExternalPrInput, paseo?: PaseoApi | null): Promise<FactoryRun> {
     await this.ensureWritable();
+    if (paseo) this.bindPaseo(paseo);
     this.assertNoCriticalRemoteStep(input.runId, "确认外部 PR 状态");
     return this.enqueue(input.runId, async () => {
       this.assertNoCriticalRemoteStep(input.runId, "确认外部 PR 状态");
@@ -2922,42 +3123,99 @@ export class FactoryRunner {
         throw new Error("当前存在进行中的远端交付操作，请稍后再试");
       }
       const intents = current.remoteDelivery ?? [];
-      if (intents.length === 0) {
-        throw new Error("当前任务没有已保存的远端交付意图，无法确认外部 PR 状态");
-      }
-
       const repos = getRunRepos(current);
-      const verified: Array<{ intent: FactoryRemoteDeliveryIntent; remote: RemotePrInspection }> = [];
-      for (const intent of intents) {
-        this.assertOpen();
-        const repo = repos.find((item) => item.projectId === intent.projectId);
-        if (!repo || repo.workspaceId !== intent.workspaceId || repo.cwd !== intent.cwd ||
-            repo.branch !== intent.branch || repo.baseSha !== intent.baseSha) {
-          throw new Error(`${intent.projectId}：工作区归属或基线已变化`);
-        }
-        if (typeof intent.prNumber !== "number") {
-          throw new Error(`${intent.projectId}：缺少 PR 编号，无法确认外部状态`);
-        }
-        const signal = AbortSignal.any([AbortSignal.timeout(this.reconcileTimeoutMs), this.shutdownAbort.signal]);
-        const result = await this.raceWithAbort(inspectRemotePr(intent, this.exec, intent.projectCwd, signal), signal);
-        this.assertOpen();
-        if (result.aborted) throw new Error("远端对账超时，可重试");
-        const remote = result.value;
-        if (input.outcome === "merged") {
-          if (remote.merged !== true || remote.state !== "closed") {
-            throw new Error(`${intent.projectId}：PR #${intent.prNumber} 尚未合并（当前状态：${remote.state}）`);
+      const verified: Array<{
+        projectId: string;
+        platform: FactoryRemoteDeliveryIntent["platform"];
+        branch: string | null;
+        targetBranch: string | null;
+        expectedHeadSha: string | null;
+        remote: { prUrl: string; prNumber: number; headSha: string | undefined; mergeCommitSha: string | undefined };
+      }> = [];
+
+      if (intents.length > 0) {
+        for (const intent of intents) {
+          this.assertOpen();
+          const repo = repos.find((item) => item.projectId === intent.projectId);
+          if (!repo || repo.workspaceId !== intent.workspaceId || repo.cwd !== intent.cwd ||
+              repo.branch !== intent.branch || repo.baseSha !== intent.baseSha) {
+            throw new Error(`${intent.projectId}：工作区归属或基线已变化`);
           }
-        } else if (remote.state !== "closed" || remote.merged) {
-          throw new Error(`${intent.projectId}：PR #${intent.prNumber} 当前不是未合并关闭状态`);
+          if (typeof intent.prNumber !== "number") {
+            throw new Error(`${intent.projectId}：缺少 PR 编号，无法确认外部状态`);
+          }
+          const signal = AbortSignal.any([AbortSignal.timeout(this.reconcileTimeoutMs), this.shutdownAbort.signal]);
+          const result = await this.raceWithAbort(inspectRemotePr(intent, this.exec, intent.projectCwd, signal), signal);
+          this.assertOpen();
+          if (result.aborted) throw new Error("远端对账超时，可重试");
+          const remote = result.value;
+          if (input.outcome === "merged") {
+            if (remote.merged !== true || remote.state !== "closed") {
+              throw new Error(`${intent.projectId}：PR #${intent.prNumber} 尚未合并（当前状态：${remote.state}）`);
+            }
+          } else if (remote.state !== "closed" || remote.merged) {
+            throw new Error(`${intent.projectId}：PR #${intent.prNumber} 当前不是未合并关闭状态`);
+          }
+          verified.push({
+            projectId: intent.projectId,
+            platform: intent.platform,
+            branch: intent.branch,
+            targetBranch: intent.targetBranch,
+            expectedHeadSha: intent.headSha,
+            remote,
+          });
         }
-        verified.push({ intent, remote });
+      } else {
+        const legacyTargets = this.buildPrSyncTargets(current);
+        const expectedRepoCount = isMultiRepoRun(current)
+          ? repos.filter((repo) => !current.delivery?.repos?.find((item) => item.projectId === repo.projectId)?.skipped).length
+          : 1;
+        if (legacyTargets.length === 0 || legacyTargets.length < expectedRepoCount) {
+          throw new Error("当前任务没有已保存的远端交付意图或完整 PR 编号，无法确认外部 PR 状态");
+        }
+        for (const { target, preferredCwd } of legacyTargets) {
+          this.assertOpen();
+          const cwd = await this.resolveGitCommandCwd(current, target.projectId, preferredCwd, paseo);
+          if (!cwd) {
+            throw new Error(`${target.projectId}：无法定位本地仓库目录以核验 PR #${target.prNumber}`);
+          }
+          const signal = AbortSignal.any([AbortSignal.timeout(this.reconcileTimeoutMs), this.shutdownAbort.signal]);
+          const raced = await this.raceWithAbort(inspectRemotePrStatus({ ...target, cwd }, this.exec, signal), signal);
+          this.assertOpen();
+          if (raced.aborted) throw new Error("远端对账超时，可重试");
+          const check = raced.value;
+          if (!check.ok) {
+            throw new Error(`${target.projectId}：PR #${target.prNumber} 核验失败（${check.reason}）`);
+          }
+          if (input.outcome === "merged") {
+            if (check.status !== "merged") {
+              throw new Error(`${target.projectId}：PR #${target.prNumber} 尚未合并（当前状态：${check.status}）`);
+            }
+          } else if (check.status !== "closed_unmerged") {
+            throw new Error(`${target.projectId}：PR #${target.prNumber} 当前不是未合并关闭状态`);
+          }
+          verified.push({
+            projectId: check.projectId,
+            platform: check.platform,
+            branch: target.branch ?? null,
+            targetBranch: target.targetBranch ?? null,
+            expectedHeadSha: target.expectedHeadSha ?? null,
+            remote: {
+              prUrl: check.prUrl,
+              prNumber: check.prNumber,
+              headSha: check.headSha,
+              mergeCommitSha: check.mergeCommitSha,
+            },
+          });
+        }
       }
 
       const nowIso = this.now();
       const note = input.note?.trim();
       if (input.outcome === "merged") {
         const anyDrifted = verified.some(
-          ({ intent, remote }) => (remote.headSha ?? "").toLowerCase() !== intent.headSha.toLowerCase(),
+          ({ expectedHeadSha, remote }) =>
+            Boolean(expectedHeadSha && remote.headSha && remote.headSha.toLowerCase() !== expectedHeadSha.toLowerCase()),
         );
         const baseSummary = anyDrifted
           ? "已人工确认外部合并（远端 HEAD 与工厂记录不一致，未经过工厂精确 SHA 复核）"
@@ -2965,33 +3223,39 @@ export class FactoryRunner {
         const summary = note ? `${baseSummary}：${note}` : baseSummary;
         let delivery: FactoryDelivery;
         if (isMultiRepoRun(current)) {
-          const repoById = new Map(getRunRepos(current).map((repo) => [repo.projectId, repo]));
-          const verifiedIds = new Set(verified.map((item) => item.intent.projectId));
+          const repoById = new Map(repos.map((repo) => [repo.projectId, repo]));
+          const verifiedIds = new Set(verified.map((item) => item.projectId));
           const preservedSkipped = (current.delivery?.repos ?? []).filter(
             (repo) => repo.skipped && !verifiedIds.has(repo.projectId),
           );
-          const deliveryRepos: FactoryRepoDelivery[] = verified.map(({ intent, remote }) => {
-            const targetRepo = repoById.get(intent.projectId);
-            const drifted = (remote.headSha ?? "").toLowerCase() !== intent.headSha.toLowerCase();
+          const deliveryRepos: FactoryRepoDelivery[] = verified.map((entry) => {
+            const targetRepo = repoById.get(entry.projectId);
+            const drifted = Boolean(
+              entry.expectedHeadSha && entry.remote.headSha &&
+              entry.remote.headSha.toLowerCase() !== entry.expectedHeadSha.toLowerCase(),
+            );
             return {
-              projectId: intent.projectId,
-              projectName: targetRepo?.projectName ?? intent.projectId,
-              alias: targetRepo?.alias ?? intent.projectId,
-              branch: intent.branch,
-              targetBranch: intent.targetBranch,
-              prUrl: remote.prUrl,
-              prPlatform: intent.platform,
-              prNumber: remote.prNumber,
-              commitSha: remote.headSha ?? null,
-              ...(remote.mergeCommitSha && GIT_FULL_SHA_RE.test(remote.mergeCommitSha)
-                ? { mergeCommitSha: remote.mergeCommitSha }
+              projectId: entry.projectId,
+              projectName: targetRepo?.projectName ?? entry.projectId,
+              alias: targetRepo?.alias ?? entry.projectId,
+              branch: entry.branch,
+              targetBranch: entry.targetBranch,
+              prUrl: entry.remote.prUrl,
+              prPlatform: entry.platform,
+              prNumber: entry.remote.prNumber,
+              prState: "merged",
+              prMergedBy: "external",
+              prCheckedAt: nowIso,
+              commitSha: entry.remote.headSha ?? null,
+              ...(entry.remote.mergeCommitSha && GIT_FULL_SHA_RE.test(entry.remote.mergeCommitSha)
+                ? { mergeCommitSha: entry.remote.mergeCommitSha }
                 : {}),
               merged: true,
               remoteBranchDeleted: false,
               worktreeCleaned: false,
               summary: drifted
-                ? `PR #${remote.prNumber} 已人工确认外部合并（远端 HEAD 与工厂记录不一致，未经过工厂精确 SHA 复核）`
-                : `PR #${remote.prNumber} 已人工确认外部合并`,
+                ? `PR #${entry.remote.prNumber} 已人工确认外部合并（远端 HEAD 与工厂记录不一致，未经过工厂精确 SHA 复核）`
+                : `PR #${entry.remote.prNumber} 已人工确认外部合并`,
             };
           });
           delivery = {
@@ -3000,6 +3264,9 @@ export class FactoryRunner {
             prUrl: null,
             prPlatform: null,
             prNumber: null,
+            prState: "merged",
+            prMergedBy: "external",
+            prCheckedAt: nowIso,
             commitSha: null,
             merged: true,
             remoteBranchDeleted: false,
@@ -3009,16 +3276,19 @@ export class FactoryRunner {
             at: nowIso,
           };
         } else {
-          const { intent, remote } = verified[0]!;
+          const entry = verified[0]!;
           delivery = {
             mode: "push-pr",
-            targetBranch: intent.targetBranch,
-            prUrl: remote.prUrl,
-            prPlatform: intent.platform,
-            prNumber: remote.prNumber,
-            commitSha: remote.headSha ?? null,
-            ...(remote.mergeCommitSha && GIT_FULL_SHA_RE.test(remote.mergeCommitSha)
-              ? { mergeCommitSha: remote.mergeCommitSha }
+            targetBranch: entry.targetBranch,
+            prUrl: entry.remote.prUrl,
+            prPlatform: entry.platform,
+            prNumber: entry.remote.prNumber,
+            prState: "merged",
+            prMergedBy: "external",
+            prCheckedAt: nowIso,
+            commitSha: entry.remote.headSha ?? null,
+            ...(entry.remote.mergeCommitSha && GIT_FULL_SHA_RE.test(entry.remote.mergeCommitSha)
+              ? { mergeCommitSha: entry.remote.mergeCommitSha }
               : {}),
             merged: true,
             remoteBranchDeleted: false,
@@ -3535,6 +3805,15 @@ export class FactoryRunner {
   async archiveRuns(
     input: FactoryArchiveRunsInput,
   ): Promise<{ runs: FactoryRun[]; archivedIds: string[]; skippedIds: string[] }> {
+    const result = await this.applyArchiveRuns(input);
+    return {
+      runs: result.runs,
+      archivedIds: result.archivedIds,
+      skippedIds: result.skippedIds,
+    };
+  }
+
+  private async applyArchiveRuns(input: FactoryArchiveRunsInput): Promise<FactoryArchiveRunsResult> {
     await this.ensureWritable();
     const targetArchived = input.archived ?? true;
     const runIds = [...new Set(input.runIds)];
@@ -3542,14 +3821,29 @@ export class FactoryRunner {
       const nowIso = this.now();
       const updatedRuns: FactoryRun[] = [];
       const skippedIds: string[] = [];
+      const skipped: FactoryArchiveSkip[] = [];
       await this.saveRuns((snapshot) => {
         for (const runId of runIds) {
           const existing = snapshot.get(runId);
-          if (
-            !existing ||
-            (targetArchived ? !isFactoryTerminalPhase(existing.phase) || existing.archivedAt !== null : existing.archivedAt === null)
-          ) {
+          if (!existing) {
             skippedIds.push(runId);
+            skipped.push({ runId, reason: "not_found" });
+            continue;
+          }
+          if (targetArchived) {
+            if (!isFactoryTerminalPhase(existing.phase)) {
+              skippedIds.push(runId);
+              skipped.push({ runId, reason: "not_terminal" });
+              continue;
+            }
+            if (existing.archivedAt !== null) {
+              skippedIds.push(runId);
+              skipped.push({ runId, reason: "already_archived" });
+              continue;
+            }
+          } else if (existing.archivedAt === null) {
+            skippedIds.push(runId);
+            skipped.push({ runId, reason: "not_archived" });
             continue;
           }
           const next = FactoryRunSchema.parse({
@@ -3564,7 +3858,12 @@ export class FactoryRunner {
         return updatedRuns.length > 0;
       });
       if (updatedRuns.length > 0) void this.broadcast();
-      return { runs: structuredClone(updatedRuns), archivedIds: updatedRuns.map(({ id }) => id), skippedIds };
+      return {
+        runs: structuredClone(updatedRuns),
+        archivedIds: updatedRuns.map(({ id }) => id),
+        skippedIds,
+        skipped,
+      };
     });
   }
 

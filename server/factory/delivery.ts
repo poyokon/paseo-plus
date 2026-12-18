@@ -1,6 +1,6 @@
 import { EMPTY_TEST_EVIDENCE, getCheckIssue, latestCheckRunsByCommand } from "../../shared/factory-evidence";
 import { execFile } from "node:child_process";
-import { lstat, realpath } from "node:fs/promises";
+import { access, lstat, realpath } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import {
@@ -518,7 +518,7 @@ function matchesPrUrl(url: string, remote: ParsedRemote, number: number): boolea
 
 type RemotePrRef = { ref?: string; sha?: string; repo?: { full_name?: string; default_branch?: string } };
 type RemotePr = {
-  html_url?: string; number?: number; state?: string; merged?: boolean; merged_at?: string | null;
+  html_url?: string; number?: number; state?: string; draft?: boolean; merged?: boolean; merged_at?: string | null;
   merge_commit_sha?: string | null;
   head?: RemotePrRef; base?: RemotePrRef;
 };
@@ -546,6 +546,113 @@ export type RemotePrInspection = {
   mergeCommitSha: string | undefined;
   tipSha?: string;
 };
+
+export type RemotePrStatusTarget = {
+  projectId: string;
+  prNumber: number;
+  prUrl?: string | null;
+  platform?: FactoryPrPlatform | null;
+  host?: string | null;
+  slug?: string | null;
+  branch?: string | null;
+  targetBranch?: string | null;
+  expectedHeadSha?: string | null;
+  cwd: string;
+};
+
+export type RemotePrStatusCheck =
+  | {
+      ok: true;
+      projectId: string;
+      status: "draft" | "open" | "merged" | "closed_unmerged";
+      prUrl: string;
+      prNumber: number;
+      platform: FactoryPrPlatform;
+      headSha: string | undefined;
+      mergeCommitSha: string | undefined;
+      headShaMismatch: boolean;
+    }
+  | {
+      ok: false;
+      projectId: string;
+      status: "mismatch" | "unavailable";
+      reason: string;
+    };
+
+export async function inspectRemotePrStatus(
+  target: RemotePrStatusTarget,
+  execute: DeliveryCommandRunner = defaultExec,
+  signal?: AbortSignal,
+): Promise<RemotePrStatusCheck> {
+  if (!Number.isSafeInteger(target.prNumber) || target.prNumber < 1) {
+    return { ok: false, projectId: target.projectId, status: "unavailable", reason: "缺少有效的 PR 编号" };
+  }
+  const exec: DeliveryCommandRunner = (command, args, directory) => {
+    signal?.throwIfAborted();
+    return execute(command, args, directory);
+  };
+  try {
+    await access(target.cwd);
+  } catch {
+    return { ok: false, projectId: target.projectId, status: "unavailable", reason: "仓库目录不存在" };
+  }
+  try {
+    const remote = parseRemotePlatform(await git(exec, target.cwd, ["remote", "get-url", "origin"]));
+    if (!remote || !SAFE_REPO_SLUG_RE.test(remote.slug)) {
+      return { ok: false, projectId: target.projectId, status: "unavailable", reason: "无法解析 origin 远端仓库" };
+    }
+    if ((target.platform && remote.platform !== target.platform) ||
+        (target.host && remote.host.toLowerCase() !== target.host.toLowerCase()) ||
+        (target.slug && remote.slug.toLowerCase() !== target.slug.toLowerCase()) ||
+        (target.prUrl && !matchesPrUrl(target.prUrl, remote, target.prNumber))) {
+      return { ok: false, projectId: target.projectId, status: "mismatch", reason: "origin 与记录的 PR 仓库不一致" };
+    }
+    const pr = await readRemotePr(exec, target.cwd, remote, `/${target.prNumber}`) as RemotePr | null;
+    const number = pr?.number;
+    const url = pr?.html_url;
+    if (!pr || !number || number !== target.prNumber || !url || !matchesPrUrl(url, remote, number) ||
+        pr.head?.repo?.full_name?.toLowerCase() !== remote.slug.toLowerCase() ||
+        pr.base?.repo?.full_name?.toLowerCase() !== remote.slug.toLowerCase() ||
+        (target.branch && pr.head?.ref !== target.branch) ||
+        (target.targetBranch && pr.base?.ref !== target.targetBranch)) {
+      return { ok: false, projectId: target.projectId, status: "mismatch", reason: "PR 的仓库、源分支或目标分支不匹配" };
+    }
+    const rawState = pr.state?.toLowerCase();
+    const merged = pr.merged === true || Boolean(pr.merged_at);
+    const headSha = pr.head?.sha && GIT_FULL_SHA_RE.test(pr.head.sha) ? pr.head.sha.toLowerCase() : undefined;
+    const mergeCommitSha = pr.merge_commit_sha && GIT_FULL_SHA_RE.test(pr.merge_commit_sha)
+      ? pr.merge_commit_sha.toLowerCase()
+      : undefined;
+    const headShaMismatch = Boolean(
+      target.expectedHeadSha && GIT_FULL_SHA_RE.test(target.expectedHeadSha) &&
+      headSha && headSha !== target.expectedHeadSha.toLowerCase(),
+    );
+    if (rawState === "closed" && merged) {
+      if (!mergeCommitSha) {
+        return { ok: false, projectId: target.projectId, status: "unavailable", reason: "远端 PR 缺少有效的 merge_commit_sha" };
+      }
+      return {
+        ok: true, projectId: target.projectId, status: "merged", prUrl: url, prNumber: number,
+        platform: remote.platform, headSha, mergeCommitSha, headShaMismatch,
+      };
+    }
+    if (rawState === "closed") {
+      return {
+        ok: true, projectId: target.projectId, status: "closed_unmerged", prUrl: url, prNumber: number,
+        platform: remote.platform, headSha, mergeCommitSha, headShaMismatch,
+      };
+    }
+    if (rawState === "open") {
+      return {
+        ok: true, projectId: target.projectId, status: pr.draft === true ? "draft" : "open",
+        prUrl: url, prNumber: number, platform: remote.platform, headSha, mergeCommitSha, headShaMismatch,
+      };
+    }
+    return { ok: false, projectId: target.projectId, status: "unavailable", reason: `未知 PR 状态：${pr.state ?? "empty"}` };
+  } catch (error) {
+    return { ok: false, projectId: target.projectId, status: "unavailable", reason: errorDetail(error) };
+  }
+}
 
 export async function inspectRemotePr(
   intent: FactoryRemoteDeliveryIntent,

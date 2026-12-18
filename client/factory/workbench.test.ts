@@ -441,6 +441,7 @@ function createWorkbenchHarness(options: MockEnvOptions = {}) {
     requestChanges: [] as unknown[],
     discardRun: [] as unknown[],
     controlRun: [] as unknown[],
+    syncPrStatus: [] as unknown[],
     syncRemoteHead: [] as unknown[],
     closeExternalPr: [] as unknown[],
     runChecks: [] as unknown[],
@@ -585,6 +586,11 @@ function createWorkbenchHarness(options: MockEnvOptions = {}) {
       calls.controlRun.push(input);
       if (options.controlRun) return options.controlRun();
       return makeRun((input as { runId: string }).runId);
+    },
+    async syncPrStatus(input: unknown) {
+      calls.syncPrStatus.push(input);
+      const id = (input as { runId: string }).runId;
+      return { run: makeRun(id), changed: false, summary: "PR 当前为开放状态" };
     },
     async syncRemoteHead(input: unknown) {
       calls.syncRemoteHead.push(input);
@@ -2758,5 +2764,74 @@ test("ArtifactBench renders top-bar discard (without worktree cleanup) and remot
     (vnode) => vnode.type === "Pressable" && collectText(vnode).trim() === "丢弃",
   );
   assert.equal(discardButtons.length, 1, "review/ready should not duplicate discard button");
+  h.cleanupRefs(tree);
+});
+
+test("FactoryArtifactBench exposes PR status refresh and external merge closure for idle pr_ready runs", async () => {
+  const idleRun = makeRun("run-idle-pr", {
+    revision: 4,
+    phase: "review",
+    status: "ready",
+    stopAt: "pr",
+    prNumber: 79,
+    prUrl: "https://github.com/org/repo/pull/79",
+    prPlatform: "github",
+    delivery: null,
+    remoteDelivery: undefined,
+    events: [
+      { id: "e1", at: "2026-12-18T03:21:08.000Z", phase: "review", slot: "host", kind: "pr_ready", detail: "ready" },
+    ],
+  });
+  const h = createWorkbenchHarness({ runs: [idleRun] });
+  const { FactoryArtifactBench } = h.artifactBenchMod as {
+    FactoryArtifactBench: (props: Record<string, unknown>) => unknown;
+  };
+  let currentRun = idleRun;
+  const renderBench = () =>
+    h.renderer.render({
+      type: FactoryArtifactBench,
+      key: null,
+      props: { theme: baseTheme, run: currentRun, readOnly: false, onOpenAgent: () => {} },
+    });
+
+  let tree = renderBench();
+  const text = collectText(tree);
+  assert.ok(text.includes("等待人工合并"));
+  assert.ok(text.includes("刷新 PR 状态"));
+  assert.ok(text.includes("确认外部已合并"));
+  assert.ok(!text.includes("远端 PR 漂移 / 对账暂停"));
+
+  await (findPressableByText(tree, "刷新 PR 状态").props.onPress as () => Promise<void> | void)();
+  assert.deepEqual(h.calls.syncPrStatus, [{ runId: "run-idle-pr" }]);
+
+  await (findPressableByText(tree, "确认外部已合并").props.onPress as () => Promise<void> | void)();
+  assert.deepEqual(h.calls.closeExternalPr, [{ runId: "run-idle-pr", expectedRevision: 4, outcome: "merged" }]);
+
+  currentRun = makeRun("run-idle-pr-merged", {
+    revision: 5,
+    phase: "done",
+    status: "done",
+    prNumber: 79,
+    prUrl: "https://github.com/org/repo/pull/79",
+    prPlatform: "github",
+    delivery: {
+      mode: "push-pr",
+      targetBranch: "main",
+      prUrl: "https://github.com/org/repo/pull/79",
+      prPlatform: "github",
+      prNumber: 79,
+      prState: "merged",
+      prMergedBy: "external",
+      commitSha: "a".repeat(40),
+      merged: true,
+      worktreeCleaned: false,
+      summary: "已人工确认外部合并",
+      at: "2026-12-18T08:20:00.000Z",
+    },
+  });
+  tree = renderBench();
+  const mergedText = collectText(tree);
+  assert.ok(mergedText.includes("外部已合并"));
+  assert.ok(!mergedText.includes("已自动合并并清理"));
   h.cleanupRefs(tree);
 });

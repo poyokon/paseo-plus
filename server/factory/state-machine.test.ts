@@ -21,6 +21,7 @@ const loader = registerLocalTs();
 const { FACTORY_MAX_REWORK, FactoryRunSchema } = await import("../../shared/factory");
 const {
   NO_CHECK_RUNS_UNVERIFIED_NOTE,
+  applyExternalPrSync,
   approvePlan,
   attachRepoWorktrees,
   attachWorktree,
@@ -1871,4 +1872,89 @@ test("reconcileInterruptedPr and recordReconcileHold preserve safety, disable le
   // Repeated reconcile of same PR & commit is idempotent
   const reconciledAgain = reconcileInterruptedPr(reconciled, evidence, T5);
   assert.equal(reconciledAgain, reconciled, "repeated reconcileInterruptedPr must be idempotent");
+});
+
+test("applyExternalPrSync updates single/multi-repo PR states idempotently without leaving review/ready", () => {
+  const base = createRun({
+    id: "sync-1",
+    projectId: "proj-1",
+    projectName: "repo",
+    workspaceId: "ws-1",
+    workspaceName: "ws",
+    cwd: "/tmp/ws-1",
+    requirement: "Sync PR",
+    stopAt: "pr",
+  }, T1);
+  const ready = FactoryRunSchema.parse({
+    ...base,
+    phase: "review",
+    status: "ready",
+    activeSlot: null,
+    prNumber: 79,
+    prUrl: "https://github.com/org/repo/pull/79",
+    prPlatform: "github",
+    branch: "factory/1-4",
+    delivery: null,
+  });
+
+  const open = applyExternalPrSync(ready, [{
+    projectId: "proj-1",
+    prUrl: "https://github.com/org/repo/pull/79",
+    prNumber: 79,
+    platform: "github",
+    state: "open",
+    merged: false,
+  }], T2);
+  assert.equal(open.delivery?.prState, "open");
+  assert.equal(open.phase, "review");
+  assert.equal(open.status, "ready");
+  assert.equal(applyExternalPrSync(open, [{
+    projectId: "proj-1",
+    prUrl: "https://github.com/org/repo/pull/79",
+    prNumber: 79,
+    platform: "github",
+    state: "open",
+    merged: false,
+  }], T3), open, "unchanged sync must return same reference without bumping revision");
+
+  const closed = applyExternalPrSync(open, [{
+    projectId: "proj-1",
+    prUrl: "https://github.com/org/repo/pull/79",
+    prNumber: 79,
+    platform: "github",
+    state: "closed",
+    merged: false,
+  }], T3);
+  assert.equal(closed.delivery?.prState, "closed");
+  assert.equal(closed.phase, "review");
+  assert.equal(closed.events.at(-1)?.kind, "pr_closed_externally");
+
+  const reopened = applyExternalPrSync(closed, [{
+    projectId: "proj-1",
+    prUrl: "https://github.com/org/repo/pull/79",
+    prNumber: 79,
+    platform: "github",
+    state: "open",
+    merged: false,
+  }], T4);
+  assert.equal(reopened.events.at(-1)?.kind, "pr_reopened");
+
+  const merged = applyExternalPrSync(reopened, [{
+    projectId: "proj-1",
+    prUrl: "https://github.com/org/repo/pull/79",
+    prNumber: 79,
+    platform: "github",
+    state: "merged",
+    merged: true,
+    mergeCommitSha: "a".repeat(40),
+    headShaMismatch: true,
+  }], T5);
+  assert.equal(merged.phase, "review");
+  assert.equal(merged.status, "ready");
+  assert.equal(merged.delivery?.merged, true);
+  assert.equal(merged.delivery?.prState, "merged");
+  assert.equal(merged.delivery?.prMergedBy, "external");
+  assert.equal(merged.delivery?.worktreeCleaned, false);
+  assert.equal(merged.events.at(-1)?.kind, "pr_merged_externally");
+  assert.ok(merged.events.at(-1)?.detail.includes("不一致"));
 });

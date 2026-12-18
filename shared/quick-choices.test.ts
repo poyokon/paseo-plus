@@ -445,3 +445,10 @@ test("formatChoicesSubmissionReply strips duplicate leading numeric list markers
     ].join("\n"),
   );
 });
+
+test("parseChoicesBlock strips leading UTF-8 BOM", () => {
+  const result = parseChoicesBlock('\uFEFF{"options":[{"label":"继续"}]}');
+  assert.equal(result.ok, true);
+  if (!result.ok) return;
+  assert.equal(result.spec.questions[0]?.options[0]?.label, "继续");
+});
