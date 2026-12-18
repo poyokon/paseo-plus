@@ -231,6 +231,9 @@ export function ChatPane({ bot, hostId, handle, agentId, surface, visible, markR
   const draftKey = viewedAgentId ?? "empty";
   const draftsRef = useRef<Map<string, { text: string; version: number }>>(new Map());
   const draftSeqRef = useRef(0);
+  const [composerEpoch, setComposerEpoch] = useState(0);
+  const activeDraftKeyRef = useRef(draftKey);
+  const activeComposerEpochRef = useRef(composerEpoch);
   const openThreads = useMemo(() => getOpenBotThreads(bot), [bot]);
   const currentThread = viewedAgentId ? bot.threads.find((entry) => entry.agentId === viewedAgentId) : undefined;
   const threadLastReadAt = currentThread ? (currentThread.lastReadAt ?? currentThread.createdAt) : bot.lastReadAt;
@@ -248,11 +251,16 @@ export function ChatPane({ bot, hostId, handle, agentId, surface, visible, markR
   const [readError, setReadError] = useState(false);
   if (prevAgentId !== viewedAgentId) {
     setPrevAgentId(viewedAgentId);
+    setComposerEpoch((current) => current + 1);
     setAtTail(true);
     setHandoffAgentId(null);
     setShowHistory(false);
     setReadError(false);
   }
+  useLayoutEffect(() => {
+    activeDraftKeyRef.current = draftKey;
+    activeComposerEpochRef.current = composerEpoch;
+  }, [draftKey, composerEpoch]);
   const handoffTargetValid = Boolean(handoffAgentId && isActiveBotAgent(bot, handoffAgentId));
   if (handoffAgentId && !handoffTargetValid) {
     setHandoffAgentId(null);
@@ -405,7 +413,7 @@ export function ChatPane({ bot, hostId, handle, agentId, surface, visible, markR
       contentContainerStyle={{ padding: 10, gap: 8 }}>
       {thread.agent.pendingPermissions.map((request) => <PermissionCard key={request.id} request={request} handle={handle} theme={theme} open={open} />)}
     </ScrollView>}
-    <Composer key={draftKey} theme={theme} handle={handle} thread={thread} ensure={ensure} handoff={requestHandoff}
+    <Composer key={`${draftKey}:${composerEpoch}`} theme={theme} handle={handle} thread={thread} ensure={ensure} handoff={requestHandoff}
       startRef={input}
       initialDraft={draftsRef.current.get(draftKey)?.text ?? ""}
       initialDraftVersion={draftsRef.current.get(draftKey)?.version ?? 0}
@@ -414,6 +422,9 @@ export function ChatPane({ bot, hostId, handle, agentId, surface, visible, markR
         if (expected) {
           if (current && current.text === expected.text && current.version === expected.version) {
             draftsRef.current.delete(draftKey);
+            if (draftKey === activeDraftKeyRef.current && composerEpoch !== activeComposerEpochRef.current) {
+              setComposerEpoch((epoch) => epoch + 1);
+            }
           }
           return current?.version ?? 0;
         }
