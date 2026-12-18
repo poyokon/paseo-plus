@@ -58,9 +58,6 @@ const DOM_GLOBALS = new Set(["document", "window", "localStorage", "navigator"])
 const WEB_JSX_ATTRIBUTES = new Set(["className", "onClick"]);
 
 const MAX_USE_EFFECT_COUNTS: Record<string, number> = {
-  "client/fingerprint/overview-tab.tsx": 3,
-  "client/fingerprint/panel.tsx": 1,
-  "client/fingerprint/pills.tsx": 1,
   "client/live-speed/live-rate.tsx": 1,
   "client/live-speed/quota-card.tsx": 1,
   "client/live-speed/screen.tsx": 5,

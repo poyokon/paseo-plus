@@ -15,7 +15,7 @@ Paseo Plus is a trusted plugin bundle for [Paseo](https://paseo.sh) (`>=0.19.1`)
 - **Next Prompt** suggests follow-up prompts after each turn or when you run `/next`. Choose a supported command-line tool or an OpenAI-compatible HTTP endpoint in settings.
 - **Auto Review** lets you toggle permission review for Gemini Auto, select a backend and configure fallback under **Settings → Plugins**.
 - **Live Token & Speed dashboard** compares output speed over 30 or 60 minutes and shows token usage for today and the past 7, 30, or 90 days. It also shows hourly usage and quota history across providers.
-- **Session Fingerprint** compares the declared model with runtime and provider log records. It maintains a 14-day baseline of timing and token statistics.
+- **Session Fingerprint** runs scheduled random-number probes against local behavior baselines. Configure a target in plugin settings, then record its baseline from the dashboard.
 - **Software Factory** adds a workspace pipeline board, sidebar overview screen, workspace status badges, settings screen, and `/factory` command, and lets an interactive supervisor conversation delegate background delivery runs. Using your configured Paseo agent profiles for the `planner`, `builder`, and `reviewer` slots, runs cover planning, isolated Git worktree implementation (or non-Git `ops-local` tasks), allowlisted host-executed checks, optional Preview environments, independent review with bounded automatic rework, and human acceptance, including multi-repository runs and project group presets.
 
 ### Supervisor conversation workflow
@@ -88,10 +88,10 @@ Repository layout:
 
 ## Local Data & Privacy
 
-- The daemon stores `prompt-bookmarks.json`, `live-speed.json`, `token-stats.json`, `quota-history.json`, `session-fingerprint.json`, and `factory-runs.json` in the `.paseo-plus` folder under the daemon user's home directory. Set `PASEO_PLUS_DATA_DIR` to choose a different location. Host and device preferences use Paseo's plugin settings.
+- The daemon stores `prompt-bookmarks.json`, `live-speed.json`, `token-stats.json`, `quota-history.json`, `fingerprint-probes.json`, and `factory-runs.json` in the `.paseo-plus` folder under the daemon user's home directory. Set `PASEO_PLUS_DATA_DIR` to choose a different location. Host and device preferences use Paseo's plugin settings.
 - The daemon encrypts temporary credential values in memory with per-entry keys. Names and field names appear in chat. Keep them non-sensitive. Values expire after 15 minutes by default. Revocation, session close, archive, and plugin unload remove the entries.
 - Approve only trusted operations. An approved process receives plaintext via its environment or standard input and can store or transmit it. Output filtering is best effort. Temporary files are cleaned up by the running plugin. Explicitly saved files persist after revocation. Optional one-time reading exposes plaintext to the conversation and its history.
-- Session fingerprinting stores numeric timing/token summaries and attribution metadata only; prompt and assistant text are never persisted by the fingerprint engine.
+- Session fingerprinting stores numeric feature vectors and probe summaries. The probe history excludes response text and credentials.
 - Next Prompt is enabled by default. It sends recent conversation excerpts to the backend selected in settings (default `antigravity-cli`) after redacting common credential patterns and configured API keys. Provider quota refreshes use Paseo's host provider usage API.
 - Auto Review sends the selected user instructions, structured check results, operation arguments (including the full PR body when applicable), working directory and relevant file or Git metadata to the active Codex reviewer in an ephemeral read-only session. The plugin skips common credential patterns and keeps this content and model responses out of its logs. Detection is limited. Disable review before handling sensitive information.
 - Note: Plugin settings screen and sidebar labels currently render in Simplified Chinese in the Paseo UI.
