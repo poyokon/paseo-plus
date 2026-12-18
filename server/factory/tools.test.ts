@@ -1539,6 +1539,8 @@ describe("createFactoryOpenHook slot-scoped tool injection", () => {
         makeToolContext("real-lead", "real-ws"),
       );
       assert.equal(res.isError, undefined);
+      const payload = JSON.parse(res.text ?? "{}") as Record<string, unknown>;
+      assert.equal(payload.ok, true);
     }
 
     const conflictRes = await controlTool.execute(

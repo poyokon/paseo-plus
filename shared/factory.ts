@@ -686,6 +686,21 @@ export const FactoryRunSchema = z.object({
 });
 export type FactoryRun = z.infer<typeof FactoryRunSchema>;
 
+export function factoryControlInterruption(
+  action: string,
+  run: Pick<FactoryRun, "status" | "lastError">,
+): string | null {
+  if ((action !== "resume" && action !== "retry") || run.status !== "interrupted") {
+    return null;
+  }
+  const outcome = action === "resume" ? "恢复未生效" : "重试未生效";
+  const diagnostic = run.lastError ? ` ${run.lastError}` : "";
+  const nextStep = run.lastError?.startsWith("中断对账保留（dirty_worktree）：")
+    ? "请先核对工作树中的未提交改动。确认保留后，用补充要求（change）说明如何基于现有改动接续。"
+    : "请先核对中断原因，再决定如何继续。";
+  return `${outcome}，任务仍处于中断状态。${diagnostic} ${nextStep}`;
+}
+
 export const FactorySnapshotSchema = z.object({
   runs: z.array(FactoryRunSchema),
   profiles: z.array(FactoryProfileInfoSchema),

@@ -145,6 +145,7 @@ const makeReviewRun = (overrides: Partial<FactoryRun> = {}): FactoryRun =>
 
 function createHarness(opts: {
   runs?: FactoryRun[]; hasSnapshot?: boolean; connectionState?: FactoryConnectionState; error?: string | null;
+  controlRun?: (input: unknown) => Promise<FactoryRun>;
 }) {
   const renderer = createRenderer();
   const calls = { acceptRun: [] as unknown[], refresh: 0 };
@@ -157,7 +158,7 @@ function createHarness(opts: {
     busyRunIds: new Set<string>(), isRunBusy: () => false, openOverview: () => true, clearActionError: () => {},
     refresh: async () => { calls.refresh += 1; },
     acceptRun: async (input: unknown) => { calls.acceptRun.push(input); return makeReviewRun({ phase: "done", status: "done" }); },
-    controlRun: async () => makeReviewRun(), approvePlan: async () => makeReviewRun(),
+    controlRun: opts.controlRun ?? (async () => makeReviewRun()), approvePlan: async () => makeReviewRun(),
     revisePlan: async () => makeReviewRun(), requestChanges: async () => makeReviewRun(),
   };
   const host = (type: string) => (props: Record<string, unknown>) => ({ type, props, key: null });
@@ -215,6 +216,41 @@ test("断线只读：重连或报错时禁点操作并拦截提交，刷新仍�
   const noSnap = createHarness({ hasSnapshot: false, connectionState: "error", error: "连接超时" }).renderCard("agent-main");
   assert.match(collectText(noSnap), /只读.*连接超时/);
   assert.equal(findPressables(noSnap, /验收/).length, 0);
+});
+
+test("点击恢复或重试后按实际返回状态显示未恢复或恢复成功", async () => {
+  const interrupted = makeReviewRun({
+    phase: "build", status: "interrupted", review: null,
+    lastError: "中断对账保留（dirty_worktree）：工作树存在未提交改动",
+  });
+  for (const [label, action, returned] of [
+    ["恢复", "resume", interrupted],
+    ["重试", "retry", makeReviewRun({
+      ...interrupted, revision: 4, lastError: "中断对账保留（branch_mismatch）：分支不匹配",
+    })],
+    ["恢复", "resume", makeReviewRun({ revision: 4 })],
+  ] as const) {
+    const calls: unknown[] = [];
+    const h = createHarness({
+      runs: [interrupted],
+      controlRun: async (input) => { calls.push(input); return returned; },
+    });
+    const button = findPressables(h.renderCard("agent-main"), label)[0]!;
+    assert.equal(button.props.disabled, false);
+    (button.props.onPress as () => void)();
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(calls, [{ runId: interrupted.id, expectedRevision: interrupted.revision, action }]);
+    const feedback = collectText(h.rerender());
+    if (returned.status === "interrupted") {
+      assert.match(feedback, /任务仍处于中断状态/);
+      assert.ok(feedback.includes(returned.lastError!));
+      assert.doesNotMatch(feedback, /已恢复后台执行|已触发当前阶段重试/);
+      if (action === "resume") assert.match(feedback, /先核对.*确认保留.*补充要求（change）/s);
+      else assert.doesNotMatch(feedback, /补充要求（change）/);
+    } else {
+      assert.match(feedback, /已恢复后台执行/);
+    }
+  }
 });
 
 test("验收未检查与检查失败时禁止点击验收", () => {

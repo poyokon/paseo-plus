@@ -4,6 +4,7 @@ import { useMemo, useRef, useState, type ReactNode } from "react";
 import { Platform, Pressable, Text, View } from "react-native";
 import {
   FACTORY_STOP_AT_LABELS,
+  factoryControlInterruption,
   isMultiRepoRun,
   type FactoryControlAction,
   type FactoryDelivery,
@@ -499,12 +500,15 @@ function ConversationCardContent({
     const ok = await runGuardedAction(
       action,
       `${controlActionLabel(action)}任务失败`,
-      () =>
-        feed.controlRun({
+      async () => {
+        const run = await feed.controlRun({
           runId: activeRun.id,
           expectedRevision: activeRun.revision,
           action,
-        }),
+        });
+        const interruption = factoryControlInterruption(action, run);
+        if (interruption) throw new Error(interruption);
+      },
     );
     if (ok) {
       setActionNotice(controlActionDoneText(action));
