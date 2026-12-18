@@ -14,7 +14,7 @@ import {
   type ComposerPillPopoverProps,
 } from "../ui/composer-pill-compat";
 import { Badge, Button, Notice, SectionHeader } from "../ui/primitives";
-import { popoverSize, space } from "../ui/tokens";
+import { popoverSize, space, statusInfoColor } from "../ui/tokens";
 import { indexConversationRuns, readOriginAgentId } from "./conversation-model";
 import { installationStore, useFactoryFeed, withFactoryStore, type FactoryFeed } from "./store";
 
@@ -218,7 +218,12 @@ function ConversationPopoverBody({
   return (
     <View style={styles.root}>
       <SectionHeader theme={theme} title="软件工厂">
-        <Badge theme={theme} label={state.summary} tone="info" />
+        <Badge
+          theme={theme}
+          label={state.summary}
+          tone="info"
+          color={statusInfoColor(theme.colors.surface0)}
+        />
       </SectionHeader>
       <ScrollView
         keyboardShouldPersistTaps="handled"

@@ -27,10 +27,19 @@ export function alphaHex(hex: string, alpha: number): string {
   return `#${full}${a}`;
 }
 
+export function statusInfoColor(surface0: string): string {
+  return isDarkSurface(surface0) ? "#60A5FA" : "#3B82F6";
+}
+
 export function createUiTokens({ colors }: PluginTheme) {
   const dark = isDarkSurface(colors.surface0);
+  const statusInfo = statusInfoColor(colors.surface0);
   const tones = {
     muted: colors.foregroundMuted, info: colors.accent,
+    success: colors.statusSuccess, warning: colors.statusWarning, danger: colors.statusDanger,
+  };
+  const statusTones = {
+    muted: colors.foregroundMuted, info: statusInfo,
     success: colors.statusSuccess, warning: colors.statusWarning, danger: colors.statusDanger,
   };
   const tint = (color: string) => {
@@ -38,7 +47,7 @@ export function createUiTokens({ colors }: PluginTheme) {
     return alphaHex(color, dark ? 0.18 : 0.1);
   };
   return {
-    ...colors, ...tones, dark, tones, tint, font, space, radius, stroke,
+    ...colors, ...tones, dark, tones, statusInfo, statusTones, tint, font, space, radius, stroke,
     accentSoft: tint(colors.accent),
   };
 }

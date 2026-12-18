@@ -27,11 +27,7 @@ export function useLiveSession(session: RunSessionItem): RunSessionItem {
 }
 
 function toneColor(t: ReturnType<typeof createUiTokens>, tone: FactoryTone): string {
-  if (tone === "success") return t.success;
-  if (tone === "warning") return t.warning;
-  if (tone === "danger") return t.danger;
-  if (tone === "info") return t.accent;
-  return t.muted;
+  return t.statusTones[tone];
 }
 
 export function CompactProgressBar({
@@ -663,7 +659,7 @@ export function FactorySessionDetailView({
               · {session.statusLabel}
             </Text>
             {isRunning ? (
-              <Text style={{ color: t.accent, fontSize: 11 }}>
+              <Text style={{ color: t.statusInfo, fontSize: 11 }}>
                 （实时自动刷新）
               </Text>
             ) : null}
@@ -885,7 +881,7 @@ export function FactorySessionDetailView({
                           exit {entry.exitCode}
                         </Text>
                       ) : entry.status === "running" ? (
-                        <Text style={{ color: t.accent, fontSize: 11, fontWeight: "600" }}>运行中</Text>
+                        <Text style={{ color: t.statusInfo, fontSize: 11, fontWeight: "600" }}>运行中</Text>
                       ) : entry.status === "failed" ? (
                         <Text style={{ color: t.danger, fontSize: 11, fontWeight: "600" }}>失败</Text>
                       ) : null}

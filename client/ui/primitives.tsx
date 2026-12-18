@@ -7,14 +7,15 @@ import { createUiTokens, fieldStyle, font, radius, space, type Tone } from "./to
 type Themed = { theme: PluginTheme };
 export const row = { flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: space.sm } as const;
 
-export function Card({ theme, children, tone, compact, style }: Themed & {
-  children: ReactNode; tone?: Tone; compact?: boolean; style?: StyleProp<ViewStyle>;
+export function Card({ theme, children, tone, color, compact, style }: Themed & {
+  children: ReactNode; tone?: Tone; color?: string; compact?: boolean; style?: StyleProp<ViewStyle>;
 }) {
   const t = createUiTokens(theme);
+  const borderLeftColor = color ?? (tone && tone !== "muted" ? t.tones[tone] : undefined);
   return <View style={[{
     backgroundColor: t.surface1, borderRadius: radius.large, minWidth: 0,
     padding: compact ? space.md : space.lg, gap: space.md,
-  }, tone && tone !== "muted" && { borderLeftWidth: 3, borderLeftColor: t.tones[tone] }, style]}>
+  }, borderLeftColor && { borderLeftWidth: 3, borderLeftColor }, style]}>
     {children}
   </View>;
 }
@@ -60,15 +61,15 @@ export function Button({ theme, label, onPress, hint, icon, variant = "secondary
   </Pressable>;
 }
 
-export function Badge({ theme, label, icon, tone = "muted" }: Themed & {
-  label: string; icon?: string; tone?: Tone;
+export function Badge({ theme, label, icon, tone = "muted", color: customColor }: Themed & {
+  label: string; icon?: string; tone?: Tone; color?: string;
 }) {
   const t = createUiTokens(theme);
-  const color = t.tones[tone];
+  const color = customColor ?? t.tones[tone];
   return <View style={{
     flexDirection: "row", alignItems: "center", alignSelf: "flex-start", maxWidth: "100%",
     gap: space.xs, borderRadius: radius.small, paddingHorizontal: space.sm, paddingVertical: space.xs,
-    backgroundColor: tone === "muted" ? t.surface2 : t.tint(color),
+    backgroundColor: !customColor && tone === "muted" ? t.surface2 : t.tint(color),
   }}>
     {icon && <Icon name={icon} size={13} color={color} />}
     <Text numberOfLines={1} style={{ color, flexShrink: 1, fontSize: font.small, fontWeight: "600" }}>{label}</Text>
@@ -81,7 +82,7 @@ export function StatusDot({ theme, tone = "muted", size = 8 }: Themed & {
   const t = createUiTokens(theme);
   return <View style={{
     width: size, height: size, borderRadius: size / 2,
-    backgroundColor: t.tones[tone], flexShrink: 0,
+    backgroundColor: t.statusTones[tone], flexShrink: 0,
   }} />;
 }
 
