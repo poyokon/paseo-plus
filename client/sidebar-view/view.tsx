@@ -1,3 +1,4 @@
+import { BOT_ID_METADATA_KEY } from "../../shared/bots";
 import { botOnlyWorkspaceKeys, botOwnerIds } from "../bots/model";
 import { BotsSection } from "../bots/sidebar-section";
 import { useBots } from "../bots/store";
@@ -405,6 +406,21 @@ export function GroupedSidebarView(view: PluginSidebarViewProps & Pick<
     botThreadGroups.map((group) => group.key),
     nonBotThreadGroups.map((group) => group.key),
   ), [botThreadGroups, nonBotThreadGroups]);
+  const nonBotWorkspaceKeys = useMemo(
+    () => new Set(nonBotThreadGroups.map((group) => group.key)),
+    [nonBotThreadGroups],
+  );
+  const isHiddenBotWorkspace = (ws: {
+    ref: { key: string };
+    metadata?: Readonly<Record<string, unknown>> | null;
+  }) => {
+    if (!hideBotThreads) return false;
+    if (hiddenBotWorkspaces.has(ws.ref.key)) return true;
+    const owner = ws.metadata && Object.hasOwn(ws.metadata, BOT_ID_METADATA_KEY)
+      ? ws.metadata[BOT_ID_METADATA_KEY]
+      : null;
+    return typeof owner === "string" && owner.trim().length > 0 && !nonBotWorkspaceKeys.has(ws.ref.key);
+  };
   const botHostAgents = useAgents({ hosts: bots.hostId ? [bots.hostId] : [] });
 
   const unreadAgentGroups = useAgents({
@@ -468,7 +484,7 @@ export function GroupedSidebarView(view: PluginSidebarViewProps & Pick<
   const unreadWorkspaces = useWorkspaces({
     hosts: hostFilter,
     where: (ws) =>
-      !hiddenBotWorkspaces.has(ws.ref.key) &&
+      !isHiddenBotWorkspace(ws) &&
       !pendingArchives.has(ws.ref.key) &&
       isWorkspaceUnread(ws, unreadAgentWorkspaceKeys, factoryAgentWorkspaceKeys) &&
       (!isSearching ||
@@ -484,7 +500,7 @@ export function GroupedSidebarView(view: PluginSidebarViewProps & Pick<
   const runningWorkspaces = useWorkspaces({
     hosts: hostFilter,
     where: (ws) =>
-      !hiddenBotWorkspaces.has(ws.ref.key) &&
+      !isHiddenBotWorkspace(ws) &&
       !pendingArchives.has(ws.ref.key) &&
       isWorkspaceRunning(
         ws,
@@ -518,7 +534,7 @@ export function GroupedSidebarView(view: PluginSidebarViewProps & Pick<
   const recentCandidateWorkspaces = useWorkspaces({
     hosts: hostFilter,
     where: (ws) =>
-      !hiddenBotWorkspaces.has(ws.ref.key) &&
+      !isHiddenBotWorkspace(ws) &&
       !pendingArchives.has(ws.ref.key) &&
       !isFactoryOnlyWorkspace(ws, factoryAgentWorkspaceKeys, ordinaryAgentWorkspaceKeys) &&
       !isEffectivelyPinned(ws.ref.key, ws.pinnedAt, pinOverrides) &&
@@ -552,7 +568,7 @@ export function GroupedSidebarView(view: PluginSidebarViewProps & Pick<
     where: (ws) =>
       !ws.background &&
       !isFactoryOnlyWorkspace(ws, factoryAgentWorkspaceKeys, ordinaryAgentWorkspaceKeys) &&
-      !hiddenBotWorkspaces.has(ws.ref.key) &&
+      !isHiddenBotWorkspace(ws) &&
       !pendingArchives.has(ws.ref.key) &&
       isEffectivelyPinned(ws.ref.key, ws.pinnedAt, pinOverrides) &&
       (!isSearching ||
@@ -582,7 +598,7 @@ export function GroupedSidebarView(view: PluginSidebarViewProps & Pick<
     hosts: hostFilter,
     where: (ws) =>
       !ws.background &&
-      !hiddenBotWorkspaces.has(ws.ref.key) &&
+      !isHiddenBotWorkspace(ws) &&
       !pendingArchives.has(ws.ref.key) &&
       isEffectivelyPinned(ws.ref.key, ws.pinnedAt, pinOverrides),
     groupBy: (ws) => ws.project.key,
@@ -592,7 +608,7 @@ export function GroupedSidebarView(view: PluginSidebarViewProps & Pick<
     hosts: hostFilter,
     where: (ws) =>
       !ws.background &&
-      !hiddenBotWorkspaces.has(ws.ref.key) &&
+      !isHiddenBotWorkspace(ws) &&
       !pendingArchives.has(ws.ref.key) &&
       !isEffectivelyPinned(ws.ref.key, ws.pinnedAt, pinOverrides),
     orderBy: (left, right) =>
@@ -620,7 +636,7 @@ export function GroupedSidebarView(view: PluginSidebarViewProps & Pick<
     where: (ws) =>
       isSearching &&
       !ws.background &&
-      !hiddenBotWorkspaces.has(ws.ref.key) &&
+      !isHiddenBotWorkspace(ws) &&
       !pendingArchives.has(ws.ref.key) &&
       !isEffectivelyPinned(ws.ref.key, ws.pinnedAt, pinOverrides) &&
       matchesWorkspaceQuery(ws, searchTerms, runningAgentWorkspaceKeys.has(ws.ref.key)),
@@ -648,7 +664,7 @@ export function GroupedSidebarView(view: PluginSidebarViewProps & Pick<
     hosts: hostFilter,
     where: (ws) =>
       !ws.background &&
-      !hiddenBotWorkspaces.has(ws.ref.key) &&
+      !isHiddenBotWorkspace(ws) &&
       !pendingArchives.has(ws.ref.key) &&
       !isEffectivelyPinned(ws.ref.key, ws.pinnedAt, pinOverrides) &&
       resolveEffectiveWorkspaceIndicator(
@@ -773,7 +789,7 @@ export function GroupedSidebarView(view: PluginSidebarViewProps & Pick<
     visibleGroupKeys.length > 0 && visibleGroupKeys.every((key) => collapsedGroupSet.has(key));
 
   const hasNonDefaultOptions =
-    groupingMode !== "prefix" || !hideEmptyProjects || !showDiffStat || selectedHostId !== null;
+    groupingMode !== "prefix" || !hideEmptyProjects || !showDiffStat || hideBotThreads || selectedHostId !== null;
 
   const setGroupingMode = useCallback(
     (nextMode: SidebarGroupingMode) => {
@@ -796,6 +812,13 @@ export function GroupedSidebarView(view: PluginSidebarViewProps & Pick<
     device.update((current) => ({
       ...current,
       showDiffStat: !current.showDiffStat,
+    }));
+  }, [device]);
+
+  const toggleHideBotThreads = useCallback(() => {
+    device.update((current) => ({
+      ...current,
+      hideBotThreads: !current.hideBotThreads,
     }));
   }, [device]);
 
@@ -1187,6 +1210,9 @@ export function GroupedSidebarView(view: PluginSidebarViewProps & Pick<
               <Button theme={theme} label="变更行数" size="sm" selected={showDiffStat}
                 icon="Diff" onPress={toggleShowDiffStat}
                 accessibilityLabel={showDiffStat ? "隐藏 Git 变更行数" : "显示 Git 变更行数"} />
+              <Button theme={theme} label="隐藏 Bot 工作区" size="sm" selected={hideBotThreads}
+                icon={hideBotThreads ? "EyeOff" : "Bot"} onPress={toggleHideBotThreads}
+                accessibilityLabel={hideBotThreads ? "显示仅含 Bot 的工作区" : "隐藏仅含 Bot 的工作区"} />
               {visibleGroupKeys.length > 0 && !isSearching && (
                 <Button theme={theme} variant="ghost" size="sm" onPress={toggleAllGroups}
                   label={allVisibleGroupsCollapsed ? "全部展开" : "全部折叠"} />
@@ -1305,9 +1331,9 @@ export function GroupedSidebarView(view: PluginSidebarViewProps & Pick<
         keyboardShouldPersistTaps="handled"
       >
         <SectionErrorBoundary label="Bots" theme={theme}>
-          <BotsSection theme={theme} store={bots} hideThreads={hideBotThreads}
+          <BotsSection theme={theme} store={bots} compact={compact} searchQuery={query}
+            showDivider={unreadWorkspaces.length > 0 || hasSectionsBelowUnread}
             openScreen={view.openScreen} workspaceLayout={view.workspaceLayout}
-            setHideThreads={(value) => device.update((current) => ({ ...current, hideBotThreads: value }))}
             open={(id, hostId) => navigation.openAgent(
               botHostAgents.find((agent) => agent.id === id) ?? { kind: "agent", id, hostId, key: JSON.stringify([hostId, id]) },
             )} />

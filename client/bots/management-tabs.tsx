@@ -1,16 +1,20 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import { useRpc, useSubscription } from "@getpaseo/plugin/client";
-import { Modal, ScrollView } from "@getpaseo/plugin/client/ui";
-import { useState, type ReactNode } from "react";
+import { Modal, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
+import { useRef, useState, type ReactNode } from "react";
 import { Switch, Text, View } from "react-native";
+import { nextBotCron } from "../../shared/bot-cron";
 import {
+  BOT_MEMORY_LIMIT,
   deleteBotMemoryRpc, deleteBotScheduleRpc, runBotScheduleRpc, toggleBotScheduleRpc,
   upsertBotMemoryRpc, upsertBotScheduleRpc, watchBotMemorySubscription,
   botMemoryEditSchema, botScheduleEditSchema,
   type BotMemoryItem, type BotRecord, type BotSchedule,
 } from "../../shared/bots";
 import { Button, Card, Notice, SegmentedControl, row } from "../ui/primitives";
+import { font, space } from "../ui/tokens";
 import { BotField } from "./bot-editor-modal";
+import { formatBotRpcError, formatUtcOffsetLabel, localClockToUtc, utcClockToLocal } from "./model";
 
 type Theme = { theme: PluginTheme };
 const actions = { ...row, flexWrap: "wrap" } as const;
@@ -21,59 +25,76 @@ function Toggle({ theme, label, value, disabled, change }: Theme & {
 }) {
   return <View style={row}>
     <Switch accessibilityLabel={label} value={value} disabled={disabled} onValueChange={change} />
-    <Text style={{ color: theme.colors.foreground }}>{label}</Text>
+    <Text style={{ color: theme.colors.foreground, flexShrink: 1 }}>{label}</Text>
   </View>;
 }
 
 function useAction() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const lockedRef = useRef(false);
   async function run(operation: () => Promise<unknown>) {
-    if (busy) return;
+    if (lockedRef.current) return false;
+    lockedRef.current = true;
     setBusy(true);
     setError(null);
     try {
       await operation();
-    } catch (error) {
-      setError(error instanceof Error ? error.message : "操作失败，请重试。");
+      return true;
+    } catch (failure) {
+      setError(formatBotRpcError(failure, "操作失败，请稍后重试。"));
+      return false;
     } finally {
+      lockedRef.current = false;
       setBusy(false);
     }
   }
-  return { run, busy, error };
+  return { run, busy, error, isBusy: () => lockedRef.current };
 }
 
 function EditModal({ theme, title, children, onClose, onSave }: Theme & {
   title: string; children: ReactNode; onClose(): void; onSave(): Promise<unknown>;
 }) {
   const action = useAction();
-  return <Modal open title={title} onOpenChange={(open) => { if (!open && !action.busy) onClose(); }}>
-    <Modal.Content>
-      <ScrollView style={{ maxHeight: 560 }} contentContainerStyle={{ gap: 10 }}>
+  return <Modal open title={title} onOpenChange={(open) => { if (!open && !action.isBusy()) onClose(); }}>
+    <Modal.Content scrollable={false} style={{ flex: 1, minHeight: 280, padding: 0 }}>
+      <ScrollView
+        style={{ flex: 1, minHeight: 0 }}
+        keyboardShouldPersistTaps="handled"
+        contentContainerStyle={{ padding: space.lg, gap: space.md }}
+      >
         {children}
+      </ScrollView>
+      <View style={{
+        borderTopWidth: 1, borderTopColor: theme.colors.border,
+        backgroundColor: theme.colors.surface0,
+        paddingHorizontal: space.lg, paddingVertical: space.md, gap: space.sm,
+      }}>
         {action.error && <Notice theme={theme} tone="danger" message={action.error} />}
         <View style={actions}>
           <Button theme={theme} label="保存" variant="primary" busy={action.busy} disabled={action.busy}
             onPress={() => void action.run(async () => { await onSave(); onClose(); })} />
           <Button theme={theme} label="取消" disabled={action.busy} onPress={onClose} />
         </View>
-      </ScrollView>
+      </View>
     </Modal.Content>
   </Modal>;
 }
 
 function MemoryEditor({ theme, item, id, close }: Theme & { item?: BotMemoryItem; id: string; close(): void }) {
   const save = useRpc(upsertBotMemoryRpc);
+  const toast = useToast();
   const [content, setContent] = useState(item?.content ?? "");
   const [category, setCategory] = useState(item?.category ?? "通用");
   const [pinned, setPinned] = useState(item?.pinned ?? false);
-  return <EditModal theme={theme} title={item ? "编辑记忆" : "新增记忆"} onClose={close} onSave={() => {
+  return <EditModal theme={theme} title={item ? "编辑记忆" : "新增记忆"} onClose={close} onSave={async () => {
     const result = botMemoryEditSchema.safeParse({ id: item?.id, content, category, pinned });
     if (!result.success) throw new Error("请填写分类（最多 80 字）和内容（最多 2,000 字）。");
-    return save({ id, item: result.data });
+    await save({ id, item: result.data });
+    toast.show(item ? "已保存记忆" : "已新增记忆", { variant: "success" });
   }}>
-    <BotField theme={theme} label="分类" value={category} onChangeText={setCategory} />
-    <BotField theme={theme} label="内容" value={content} onChangeText={setContent} multiline />
+    <BotField theme={theme} label="分类" value={category} maxLength={80} placeholder="例如：通用、偏好、项目约定" onChangeText={setCategory} />
+    <BotField theme={theme} label="内容" value={content} multiline maxLength={2000} placeholder="输入希望 Bot 长期记住的信息…" onChangeText={setContent} />
     <Toggle theme={theme} label="置顶" value={pinned} change={setPinned} />
     <Notice theme={theme} message="请勿保存口令、令牌或私钥。疑似凭据的内容会被拒绝。" />
   </EditModal>;
@@ -86,20 +107,33 @@ export function BotMemoryTab({ bot, theme }: Theme & { bot: BotRecord }) {
   const subscription = useSubscription(watchBotMemorySubscription, { id: bot.id }, setSnapshot);
   const upsert = useRpc(upsertBotMemoryRpc);
   const remove = useRpc(deleteBotMemoryRpc);
+  const toast = useToast();
   const { run, busy, error } = useAction();
   const items = [...(snapshot?.items ?? [])].sort((a, b) =>
     Number(b.pinned) - Number(a.pinned) || Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
+  const totalChars = items.reduce((sum, item) => sum + item.content.length, 0);
+  const hasSubError = subscription.status === "error" || subscription.status === "closed";
+
   return <>
     <Card theme={theme} compact>
-      <Text style={{ color: theme.colors.foreground }}>记忆注入{bot.memory.enabled ? `已开启 · ${bot.memory.maxInjectedChars} 字符` : "已关闭"}</Text>
-      {bot.memory.agentMemorySpace && <Text style={{ color: theme.colors.foregroundMuted }}>记忆空间 · {bot.memory.agentMemorySpace}</Text>}
-      <Button theme={theme} label="新增记忆" size="sm" disabled={busy} onPress={() => setEdit("new")} />
+      <Text style={{ color: theme.colors.foreground }}>
+        {bot.memory.enabled
+          ? `记忆注入已开启 · 已存 ${items.length}/${BOT_MEMORY_LIMIT} 条 · 约 ${totalChars}/${bot.memory.maxInjectedChars} 字符`
+          : `记忆注入已关闭 · 已存 ${items.length}/${BOT_MEMORY_LIMIT} 条（约 ${totalChars} 字符）`}
+      </Text>
+      {bot.memory.agentMemorySpace && (
+        <Text style={{ color: theme.colors.foregroundMuted, fontSize: font.small }}>记忆空间 · {bot.memory.agentMemorySpace}</Text>
+      )}
+      <View style={{ alignItems: "flex-start" }}>
+        <Button theme={theme} label="新增记忆" size="sm" disabled={busy} onPress={() => setEdit("new")} />
+      </View>
     </Card>
     {error && <Notice theme={theme} tone="danger" message={error} />}
-    {(subscription.status === "error" || subscription.status === "closed") && <Notice theme={theme} tone="danger" message="无法订阅 Bot 记忆。" />}
+    {hasSubError && <Notice theme={theme} tone="danger" message="无法订阅 Bot 记忆。" />}
+    {snapshot === null && !hasSubError && <Notice theme={theme} message="正在读取记忆…" />}
     {snapshot && !items.length && <Notice theme={theme} message="此 Bot 暂无记忆。" />}
     {items.map(({ id, content, category, pinned, source, updatedAt }) => <Card key={id} theme={theme} compact>
-      <Text style={{ color: theme.colors.foregroundMuted }}>
+      <Text style={{ color: theme.colors.foregroundMuted, fontSize: font.small }}>
         {pinned ? "置顶 · " : ""}{category} · {source === "user" ? "用户" : "Bot"} · {timeLabel(updatedAt)}
       </Text>
       <Text selectable style={{ color: theme.colors.foreground }}>{content}</Text>
@@ -108,11 +142,23 @@ export function BotMemoryTab({ bot, theme }: Theme & { bot: BotRecord }) {
         <Button theme={theme} label={pinned ? "取消置顶" : "置顶"} size="sm" disabled={busy}
           onPress={() => void run(() => upsert({ id: bot.id, item: { id, content, category, pinned: !pinned } }))} />
         <Button theme={theme} label={confirm === id ? "确认删除" : "删除"} size="sm" variant="danger" disabled={busy}
-          onPress={() => confirm === id ? void run(async () => { await remove({ id: bot.id, itemId: id }); setConfirm(null); }) : setConfirm(id)} />
+          onPress={() => confirm === id ? void run(async () => {
+            await remove({ id: bot.id, itemId: id });
+            setConfirm(null);
+            toast.show("已删除记忆", { variant: "info" });
+          }) : setConfirm(id)} />
         {confirm === id && <Button theme={theme} label="取消" size="sm" disabled={busy} onPress={() => setConfirm(null)} />}
       </View>
     </Card>)}
-    {edit && <MemoryEditor theme={theme} id={bot.id} item={edit === "new" ? undefined : edit} close={() => setEdit(null)} />}
+    {edit && (
+      <MemoryEditor
+        key={edit === "new" ? "new" : edit.id}
+        theme={theme}
+        id={bot.id}
+        item={edit === "new" ? undefined : edit}
+        close={() => setEdit(null)}
+      />
+    )}
   </>;
 }
 
@@ -123,6 +169,10 @@ const scheduleStatuses: Record<NonNullable<BotSchedule["lastStatus"]>, string> =
 
 function ScheduleEditor({ theme, schedule, id, close }: Theme & { schedule?: BotSchedule; id: string; close(): void }) {
   const save = useRpc(upsertBotScheduleRpc);
+  const toast = useToast();
+  const offsetMinutes = new Date().getTimezoneOffset();
+  const tzLabel = formatUtcOffsetLabel(offsetMinutes);
+
   const [name, setName] = useState(schedule?.name ?? "");
   const [prompt, setPrompt] = useState(schedule?.prompt ?? "");
   const [enabled, setEnabled] = useState(schedule?.enabled ?? true);
@@ -130,36 +180,84 @@ function ScheduleEditor({ theme, schedule, id, close }: Theme & { schedule?: Bot
   const [minutes, setMinutes] = useState(String((schedule?.intervalMs ?? 3_600_000) / 60_000));
   const [cron, setCron] = useState(schedule?.cron ?? "0 9 * * *");
   const [quiet, setQuiet] = useState(Boolean(schedule?.quietHours));
-  const [start, setStart] = useState(schedule?.quietHours?.start ?? "23:00");
-  const [end, setEnd] = useState(schedule?.quietHours?.end ?? "08:00");
+  const [start, setStart] = useState(
+    schedule?.quietHours ? (utcClockToLocal(schedule.quietHours.start, offsetMinutes) ?? schedule.quietHours.start) : "23:00",
+  );
+  const [end, setEnd] = useState(
+    schedule?.quietHours ? (utcClockToLocal(schedule.quietHours.end, offsetMinutes) ?? schedule.quietHours.end) : "08:00",
+  );
   const [skipIfBusy, setSkipIfBusy] = useState(schedule?.skipIfBusy ?? true);
   const [missedPolicy, setMissedPolicy] = useState<BotSchedule["missedPolicy"]>(schedule?.missedPolicy ?? "skip");
   const [notifyOnResult, setNotify] = useState(schedule?.notifyOnResult ?? false);
 
-  return <EditModal theme={theme} title={schedule ? "编辑巡检" : "新建巡检"} onClose={close} onSave={() => {
+  const nextCronPreview = kind === "cron" && cron.trim() ? nextBotCron(cron.trim(), Date.now()) : undefined;
+  const utcStartPreview = localClockToUtc(start, offsetMinutes);
+  const utcEndPreview = localClockToUtc(end, offsetMinutes);
+
+  return <EditModal theme={theme} title={schedule ? "编辑巡检" : "新建巡检"} onClose={close} onSave={async () => {
+    const quietHours = quiet ? {
+      start: localClockToUtc(start, offsetMinutes) ?? start.trim(),
+      end: localClockToUtc(end, offsetMinutes) ?? end.trim(),
+    } : null;
     const result = botScheduleEditSchema.safeParse({
       id: schedule?.id, name, prompt, enabled, kind,
       intervalMs: kind === "interval" ? Math.round(Number(minutes) * 60_000) : undefined,
       cron: kind === "cron" ? cron : undefined,
-      quietHours: quiet ? { start, end } : null,
+      quietHours,
       skipIfBusy, missedPolicy, notifyOnResult,
     });
     if (!result.success) throw new Error("请检查名称、巡检内容、触发规则和 HH:mm 静默时段。间隔至少为 1 分钟。");
-    return save({ id, schedule: result.data });
+    await save({ id, schedule: result.data });
+    toast.show(schedule ? "已保存巡检计划" : "已创建巡检计划", { variant: "success" });
   }}>
-    <BotField theme={theme} label="名称" value={name} onChangeText={setName} />
-    <BotField theme={theme} label="巡检内容" value={prompt} onChangeText={setPrompt} multiline />
+    <BotField theme={theme} label="名称" value={name} maxLength={80} placeholder="例如：每日晨报、构建状态巡检" onChangeText={setName} />
+    <BotField theme={theme} label="巡检内容" value={prompt} multiline maxLength={8000} placeholder="描述每次巡检时要发送给 Bot 的指令…" onChangeText={setPrompt} />
     <Toggle theme={theme} label="启用巡检" value={enabled} change={setEnabled} />
-    <SegmentedControl<BotSchedule["kind"]> theme={theme} value={kind} options={[["interval", "固定间隔"], ["cron", "Cron"]]} onChange={setKind} />
-    {kind === "interval" ? <BotField theme={theme} label="间隔（分钟）" value={minutes} onChangeText={setMinutes} numeric />
-      : <BotField theme={theme} label="五字段 Cron（UTC）" value={cron} onChangeText={setCron} />}
-    <Toggle theme={theme} label="设置静默时段（UTC）" value={quiet} change={setQuiet} />
-    {quiet && <>
-      <BotField theme={theme} label="静默开始（HH:mm）" value={start} onChangeText={setStart} />
-      <BotField theme={theme} label="静默结束（HH:mm）" value={end} onChangeText={setEnd} />
-    </>}
+    <View style={{ alignItems: "flex-start" }}>
+      <SegmentedControl<BotSchedule["kind"]> theme={theme} value={kind} options={[["interval", "固定间隔"], ["cron", "Cron"]]} onChange={setKind} />
+    </View>
+    {kind === "interval" ? (
+      <BotField theme={theme} label="间隔（分钟）" value={minutes} numeric placeholder="60" hint="至少 1 分钟。" onChangeText={setMinutes} />
+    ) : <View style={{ gap: space.xs }}>
+      <BotField
+        theme={theme}
+        label="五字段 Cron（UTC）"
+        value={cron}
+        autoCapitalize="none"
+        placeholder="0 9 * * *"
+        hint={`Cron 表达式按 UTC 时区解析（当前本地时区为 ${tzLabel}）。`}
+        onChangeText={setCron}
+      />
+      {cron.trim().length > 0 && (
+        nextCronPreview !== undefined ? (
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: font.small }}>
+            下次本地执行：{new Date(nextCronPreview).toLocaleString("zh-CN")}
+          </Text>
+        ) : (
+          <Text style={{ color: theme.colors.statusWarning, fontSize: font.small }}>
+            表达式格式无效，请输入五字段 UTC Cron（分 时 日 月 周）。
+          </Text>
+        )
+      )}
+    </View>}
+    <Toggle theme={theme} label={`设置静默时段（本地时间 ${tzLabel}）`} value={quiet} change={setQuiet} />
+    {quiet && <View style={{ gap: space.sm }}>
+      <BotField theme={theme} label="静默开始（HH:mm，本地）" value={start} autoCapitalize="none" placeholder="23:00" onChangeText={setStart} />
+      <BotField theme={theme} label="静默结束（HH:mm，本地）" value={end} autoCapitalize="none" placeholder="08:00" onChangeText={setEnd} />
+      {offsetMinutes !== 0 && utcStartPreview && utcEndPreview && (
+        <Text style={{ color: theme.colors.foregroundMuted, fontSize: font.small }}>
+          将按 UTC 保存为 {utcStartPreview}–{utcEndPreview}。
+        </Text>
+      )}
+    </View>}
     <Toggle theme={theme} label="会话忙碌时跳过" value={skipIfBusy} change={setSkipIfBusy} />
-    <SegmentedControl<BotSchedule["missedPolicy"]> theme={theme} value={missedPolicy} options={[["skip", "跳过漏跑"], ["run_once", "补跑一次"]]} onChange={setMissedPolicy} />
+    <View style={{ gap: space.xs }}>
+      <Text style={{ color: theme.colors.foreground, fontSize: font.body, fontWeight: "500" }}>漏跑策略</Text>
+      <View style={{ alignItems: "flex-start" }}>
+        <SegmentedControl<BotSchedule["missedPolicy"]> theme={theme} value={missedPolicy}
+          options={[["skip", "跳过漏跑"], ["run_once", "补跑一次"]]} onChange={setMissedPolicy} />
+      </View>
+    </View>
     <Toggle theme={theme} label="通知巡检结果" value={notifyOnResult} change={setNotify} />
   </EditModal>;
 }
@@ -170,35 +268,69 @@ export function BotSchedulesTab({ bot, theme }: Theme & { bot: BotRecord }) {
   const toggle = useRpc(toggleBotScheduleRpc);
   const remove = useRpc(deleteBotScheduleRpc);
   const runNow = useRpc(runBotScheduleRpc);
+  const toast = useToast();
   const { run, busy, error } = useAction();
+  const offsetMinutes = new Date().getTimezoneOffset();
+
   return <>
-    <Button theme={theme} label="新建巡检" size="sm" disabled={busy} onPress={() => setEdit("new")} />
+    <View style={{ alignItems: "flex-start" }}>
+      <Button theme={theme} label="新建巡检" size="sm" disabled={busy} onPress={() => setEdit("new")} />
+    </View>
     {error && <Notice theme={theme} tone="danger" message={error} />}
     {!bot.schedules.length && <Notice theme={theme} message="此 Bot 暂无巡检计划。" />}
     {bot.schedules.map((schedule) => {
-      const { id: scheduleId, name, enabled, kind, intervalMs, cron, lastStatus, lastRunAt, nextRunAt, quietHours, skipIfBusy, lastError } = schedule;
+      const {
+        id: scheduleId, name, prompt, enabled, kind, intervalMs, cron,
+        lastStatus, lastRunAt, nextRunAt, quietHours, skipIfBusy, missedPolicy, notifyOnResult, lastError, pendingRun,
+      } = schedule;
+      const localQuiet = quietHours
+        ? `${utcClockToLocal(quietHours.start, offsetMinutes) ?? quietHours.start}–${utcClockToLocal(quietHours.end, offsetMinutes) ?? quietHours.end}`
+        : null;
+      const ruleParts = [
+        kind === "interval" ? `每 ${(intervalMs ?? 0) / 60_000} 分钟` : `Cron · ${cron}（UTC）`,
+        localQuiet ? `静默 ${localQuiet}（本地）` : null,
+        skipIfBusy ? "忙碌跳过" : "忙碌时排队",
+        missedPolicy === "run_once" ? "漏跑补跑一次" : "漏跑跳过",
+        notifyOnResult ? "结果通知" : null,
+      ].filter(Boolean).join(" · ");
+
       return <Card key={scheduleId} theme={theme} compact>
         <Text style={{ color: theme.colors.foreground, fontWeight: "600" }}>{name}</Text>
-        <Text style={{ color: theme.colors.foregroundMuted }}>
-          {kind === "interval" ? `每 ${(intervalMs ?? 0) / 60_000} 分钟` : `Cron · ${cron}（UTC）`}
-          {quietHours ? ` · 静默 ${quietHours.start}–${quietHours.end}（UTC）` : ""}
-          {skipIfBusy ? " · 忙碌跳过" : " · 忙碌时排队"}
+        <Text numberOfLines={2} style={{ color: theme.colors.foreground, fontSize: font.small, lineHeight: 19 }}>{prompt}</Text>
+        <Text style={{ color: theme.colors.foregroundMuted, fontSize: font.small, lineHeight: 18 }}>{ruleParts}</Text>
+        <Text style={{ color: theme.colors.foregroundMuted, fontSize: font.small }}>
+          上次 · {lastStatus ? scheduleStatuses[lastStatus] : "尚未执行"}{lastRunAt ? ` · ${timeLabel(lastRunAt)}` : ""}
         </Text>
-        <Text style={{ color: theme.colors.foregroundMuted }}>上次 · {lastStatus ? scheduleStatuses[lastStatus] : "尚未执行"} · {timeLabel(lastRunAt)}</Text>
-        <Text style={{ color: theme.colors.foregroundMuted }}>下次 · {timeLabel(nextRunAt)}</Text>
-        {lastError && <Notice theme={theme} tone="danger" message={lastError} />}
+        <Text style={{ color: theme.colors.foregroundMuted, fontSize: font.small }}>下次 · {timeLabel(nextRunAt)}</Text>
+        {lastError && <Notice theme={theme} tone="danger" message={formatBotRpcError(lastError, lastError)} />}
         <Toggle theme={theme} label="启用巡检" value={enabled} disabled={busy}
-          change={(enabled) => void run(() => toggle({ id: bot.id, scheduleId, enabled }))} />
+          change={(nextEnabled) => void run(() => toggle({ id: bot.id, scheduleId, enabled: nextEnabled }))} />
         <View style={actions}>
-          <Button theme={theme} label="立即巡检" size="sm" disabled={!enabled || busy || Boolean(schedule.pendingRun)}
-            onPress={() => void run(() => runNow({ id: bot.id, scheduleId }))} />
+          <Button theme={theme} label={pendingRun ? "巡检中…" : "立即巡检"} size="sm"
+            busy={Boolean(pendingRun)} disabled={!enabled || busy || Boolean(pendingRun)}
+            onPress={() => void run(async () => {
+              await runNow({ id: bot.id, scheduleId });
+              toast.show("已触发立即巡检", { variant: "info" });
+            })} />
           <Button theme={theme} label="编辑" size="sm" disabled={busy} onPress={() => setEdit(schedule)} />
           <Button theme={theme} label={confirm === scheduleId ? "确认删除" : "删除"} size="sm" variant="danger" disabled={busy}
-            onPress={() => confirm === scheduleId ? void run(async () => { await remove({ id: bot.id, scheduleId }); setConfirm(null); }) : setConfirm(scheduleId)} />
+            onPress={() => confirm === scheduleId ? void run(async () => {
+              await remove({ id: bot.id, scheduleId });
+              setConfirm(null);
+              toast.show("已删除巡检计划", { variant: "info" });
+            }) : setConfirm(scheduleId)} />
           {confirm === scheduleId && <Button theme={theme} label="取消" size="sm" disabled={busy} onPress={() => setConfirm(null)} />}
         </View>
       </Card>;
     })}
-    {edit && <ScheduleEditor theme={theme} id={bot.id} schedule={edit === "new" ? undefined : edit} close={() => setEdit(null)} />}
+    {edit && (
+      <ScheduleEditor
+        key={edit === "new" ? "new" : edit.id}
+        theme={theme}
+        id={bot.id}
+        schedule={edit === "new" ? undefined : edit}
+        close={() => setEdit(null)}
+      />
+    )}
   </>;
 }

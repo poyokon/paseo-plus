@@ -4,7 +4,10 @@ import { registerLocalTs } from "../../test-support/local-ts.mjs";
 
 const loader = registerLocalTs();
 after(() => loader.deregister());
-const { botOnlyWorkspaceKeys, botOwnerIds, botStatus, idleAdoptionBots, isAdoptable, isVisibleUnarchivedAgent, newBotDraft, sortBots } = await import("./model");
+const {
+  BOT_AUTONOMY_LABELS, botOnlyWorkspaceKeys, botOwnerIds, botStatus, formatBotRpcError, formatUtcOffsetLabel,
+  idleAdoptionBots, isAdoptable, isVisibleUnarchivedAgent, localClockToUtc, newBotDraft, sortBots, utcClockToLocal,
+} = await import("./model");
 const { BOT_ID_METADATA_KEY, botRecordSchema } = await import("../../shared/bots");
 
 const date = new Date().toISOString();
@@ -51,4 +54,49 @@ test("adoption targets include missing and archived active threads but exclude v
     { id: "archived-thread", status: "closed", archivedAt: date },
   ].filter(isVisibleUnarchivedAgent);
   assert.deepEqual(idleAdoptionBots(targets, visible).map(({ id }) => id), ["no-thread", "missing", "archived"]);
+});
+
+test("formatBotRpcError strips Paseo RPC wrappers and falls back when empty", () => {
+  assert.equal(
+    formatBotRpcError(new Error("Request failed: Provider openai is not configured requestType=plugin.rpc.invoke.request code=handler_error")),
+    "Provider openai is not configured",
+  );
+  assert.equal(
+    formatBotRpcError(new Error("Request failed: 记忆疑似包含凭据或敏感信息，请移除后重试。 requestType=plugin.rpc.invoke.request code=handler_error")),
+    "记忆疑似包含凭据或敏感信息，请移除后重试。",
+  );
+  assert.equal(formatBotRpcError("Error: Request failed: 连接超时 requestId=req-1 code=timeout"), "连接超时");
+  assert.equal(formatBotRpcError({ message: "Invalid code=123 in payload" }), "Invalid code=123 in payload");
+  assert.equal(formatBotRpcError("普通错误"), "普通错误");
+  assert.equal(formatBotRpcError("Request failed:   requestType=plugin.rpc.invoke.request code=handler_error"), "操作失败，请稍后重试。");
+  assert.equal(formatBotRpcError("", "自定义兜底"), "自定义兜底");
+  assert.equal(formatBotRpcError(null, "自定义兜底"), "自定义兜底");
+  assert.equal(formatBotRpcError(undefined), "操作失败，请稍后重试。");
+  assert.equal(formatBotRpcError({}), "操作失败，请稍后重试。");
+});
+
+test("BOT_AUTONOMY_LABELS covers all four autonomy modes with distinct Chinese labels", () => {
+  const keys = Object.keys(BOT_AUTONOMY_LABELS).sort();
+  assert.deepEqual(keys, ["confirm_each_action", "custom", "internal_autonomous", "report_only"]);
+  const values = Object.values(BOT_AUTONOMY_LABELS);
+  assert.equal(new Set(values).size, 4);
+  for (const label of values) assert.ok(label.trim().length > 0);
+});
+
+test("quiet-hours clock helpers convert cleanly between local time and UTC", () => {
+  assert.equal(utcClockToLocal("23:00", -480), "07:00");
+  assert.equal(utcClockToLocal("08:00", -480), "16:00");
+  assert.equal(localClockToUtc("23:00", -480), "15:00");
+  assert.equal(localClockToUtc("08:00", -480), "00:00");
+  assert.equal(localClockToUtc("23:00", 300), "04:00");
+  assert.equal(utcClockToLocal("04:00", 300), "23:00");
+  assert.equal(localClockToUtc("10:00", -330), "04:30");
+  assert.equal(utcClockToLocal("04:30", -330), "10:00");
+  assert.equal(localClockToUtc("09:15", 0), "09:15");
+  assert.equal(localClockToUtc("25:00", -480), null);
+  assert.equal(utcClockToLocal("not-a-time", -480), null);
+  assert.equal(formatUtcOffsetLabel(0), "UTC");
+  assert.equal(formatUtcOffsetLabel(-480), "UTC+8");
+  assert.equal(formatUtcOffsetLabel(300), "UTC-5");
+  assert.equal(formatUtcOffsetLabel(-330), "UTC+5:30");
 });

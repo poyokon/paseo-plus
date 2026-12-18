@@ -6,8 +6,8 @@ import { Pressable, Text, View } from "react-native";
 import type { BotRecord } from "../../shared/bots";
 import type { FactoryRun } from "../../shared/factory";
 import { Badge, Button, Notice, SearchField, StatusDot, row } from "../ui/primitives";
-import { alphaHex } from "../ui/tokens";
-import { botStatus, sortBots } from "./model";
+import { alphaHex, font } from "../ui/tokens";
+import { botStatus, formatBotRpcError, sortBots } from "./model";
 import { useBotHandle, useTailPreview, type Bots } from "./store";
 import { hasUnread } from "./timeline";
 
@@ -21,12 +21,12 @@ export function BotAvatar({ bot, size = 40 }: { bot: BotRecord; size?: number })
   </View>;
 }
 
-export function BotIdentity({ bot, theme }: { bot: BotRecord; theme: PluginTheme }) {
+export function BotIdentity({ bot, theme, roleLines = 2 }: { bot: BotRecord; theme: PluginTheme; roleLines?: number }) {
   return <View style={{ ...row, flexGrow: 1, flexShrink: 1, minWidth: 0, flexWrap: "nowrap" }}>
     <BotAvatar bot={bot} />
-    <View style={{ flex: 1 }}>
-      <Text numberOfLines={1} style={{ color: theme.colors.foreground, fontSize: 18, fontWeight: "700" }}>{bot.name}</Text>
-      {!!bot.roleTitle && <Text numberOfLines={2} style={{ color: theme.colors.foregroundMuted }}>{bot.roleTitle}</Text>}
+    <View style={{ flex: 1, minWidth: 0 }}>
+      <Text numberOfLines={1} style={{ color: theme.colors.foreground, fontSize: font.title, fontWeight: "700" }}>{bot.name}</Text>
+      {!!bot.roleTitle && <Text numberOfLines={roleLines} style={{ color: theme.colors.foregroundMuted, fontSize: font.small }}>{bot.roleTitle}</Text>}
     </View>
   </View>;
 }
@@ -49,25 +49,34 @@ function InboxRow({ bot, theme, hostId, selected, runCount, open }: {
   const unread = hasUnread(bot.lastReadAt, agent?.lastActivityAt ?? null);
   const state = botStatus(agent?.status);
   const { colors } = theme;
+  const previewText = preview?.text.trim().replace(/\s+/g, " ")
+    || (bot.activeAgentId ? "暂无消息预览" : (bot.persona.greeting?.trim().replace(/\s+/g, " ") || "点击发起对话"));
   return <Pressable accessibilityRole="button" accessibilityState={{ selected }}
     accessibilityLabel={`${bot.name}，${state.label}${unread ? "，有未读消息" : ""}`}
     onPress={open} style={({ pressed }) => ({
-      ...row, flexWrap: "nowrap", padding: 10, minHeight: 70, borderRadius: 12,
+      ...row, flexWrap: "nowrap", minWidth: 0, padding: 10, minHeight: 70, borderRadius: 12,
       backgroundColor: selected ? alphaHex(bot.avatar.accent, 0.12) : pressed ? colors.surface2 : "transparent",
     })}>
     <BotAvatar bot={bot} />
-    <View style={{ flex: 1, gap: 3 }}>
-      <View style={{ ...row, flexWrap: "nowrap" }}>
-        <Text numberOfLines={1} style={{ flexShrink: 1, fontWeight: "700", color: colors.foreground }}>{bot.name}</Text>
+    <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
+      <View style={{ ...row, flexWrap: "nowrap", minWidth: 0 }}>
+        <Text numberOfLines={1} style={{ flexShrink: 1, minWidth: 0, fontWeight: unread ? "700" : "600", color: colors.foreground }}>{bot.name}</Text>
         {bot.pinned && <Icon name="Pin" size={12} color={colors.foregroundMuted} />}
         <StatusDot theme={theme} tone={state.tone} />
-        {unread && <StatusDot theme={theme} tone="danger" />}
+        {unread && <View style={{ marginLeft: "auto", paddingHorizontal: 6, paddingVertical: 1, borderRadius: 999,
+          backgroundColor: colors.accent, flexShrink: 0 }}>
+          <Text style={{ color: colors.accentForeground, fontSize: 10, fontWeight: "700" }}>未读</Text>
+        </View>}
       </View>
-      <Text numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: 12 }}>
-        {[bot.roleTitle, state.label].filter(Boolean).join(" · ")}
-      </Text>
-      <Text numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: 12 }}>
-        {preview?.text.trim().replace(/\s+/g, " ") || (bot.activeAgentId ? "暂无消息预览" : "等待开始对话")}
+      <View style={{ ...row, flexWrap: "nowrap", minWidth: 0, gap: 4 }}>
+        {!!bot.roleTitle && <Text numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: font.small, flexShrink: 1, minWidth: 0 }}>
+          {bot.roleTitle}
+        </Text>}
+        {!!bot.roleTitle && <Text style={{ color: colors.foregroundMuted, fontSize: font.small, flexShrink: 0 }}>·</Text>}
+        <Text style={{ color: colors.foregroundMuted, fontSize: font.small, flexShrink: 0 }}>{state.label}</Text>
+      </View>
+      <Text numberOfLines={1} style={{ color: unread ? colors.foreground : colors.foregroundMuted, fontSize: font.small }}>
+        {previewText}
       </Text>
       {runCount > 0 && <Badge theme={theme} tone="info" label={`${runCount} 项运行中`} />}
     </View>
@@ -91,8 +100,8 @@ export function InboxPane({ store, theme, activeId, runs, onSelect, onCreate, on
         <Button theme={theme} label="收编" icon="Sparkles" size="sm" disabled={!store.hostId || !!store.error} onPress={onAdopt} />
       </View>
     </View>
-    <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={{ padding: 6 }}>
-      {store.error ? <Notice theme={theme} message={store.error} tone="danger" />
+    <ScrollView style={{ flex: 1, minHeight: 0 }} keyboardShouldPersistTaps="handled" contentContainerStyle={{ padding: 6 }}>
+      {store.error ? <Notice theme={theme} message={formatBotRpcError(store.error, "无法加载 Bot 列表")} tone="danger" />
         : !bots.length && <Notice theme={theme} message={store.loading ? "正在加载 Bot…" : term ? "未找到匹配的 Bot" : "新建 Bot 或收编已有会话，开始对话。"} />}
       {hostId && bots.map((bot) => <InboxRow key={bot.id} hostId={hostId} bot={bot} theme={theme}
         selected={activeId === bot.id} runCount={botRuns(bot, runs).filter(({ status }) => status === "running").length} open={() => onSelect(bot.id)} />)}
