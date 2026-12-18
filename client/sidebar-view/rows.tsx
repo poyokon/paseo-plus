@@ -10,7 +10,7 @@ import { Icon } from "@getpaseo/plugin/client/ui";
 import { memo, useCallback, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import type { SidebarGroupingMode } from "../../shared/sidebar-view";
-import { font, isDarkSurface, radius, space } from "../ui/tokens";
+import { font, radius, space, statusInfoColor } from "../ui/tokens";
 import {
   formatWorkspaceDiffStat,
   formatWorkspaceRowLabels,
@@ -51,7 +51,7 @@ export function indicatorColor(
     case "attention":
       return colors.statusWarning;
     case "running":
-      return isDarkSurface(colors.surface0) ? "#60A5FA" : "#3B82F6";
+      return statusInfoColor(colors.surface0);
     case "done":
       return colors.statusSuccess;
     default:

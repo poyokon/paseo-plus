@@ -17,7 +17,7 @@ const loader = registerHooks({
   },
 });
 
-const { createUiTokens, fieldStyle, alphaHex, isDarkSurface, popoverSize } = await import("./tokens");
+const { createUiTokens, fieldStyle, alphaHex, isDarkSurface, popoverSize, statusInfoColor } = await import("./tokens");
 const {
   DETACHED_COMPOSER_RELOAD_HINT,
   focusComposerWithFallback,
@@ -44,6 +44,16 @@ test("host colors are preserved and shared semantic surfaces adapt to dark mode"
   assert.equal(dark.accentSoft, "#2244882e");
   assert.equal(dark.tones.danger, colors.statusDanger);
   assert.equal(light.muted, colors.foregroundMuted);
+  assert.equal(statusInfoColor("#fff"), "#3B82F6");
+  assert.equal(statusInfoColor("#090a0bff"), "#60A5FA");
+  const greenAccentLight = createUiTokens({ colors: { ...colors, accent: "#0F766E" } });
+  const greenAccentDark = createUiTokens({ colors: { ...colors, surface0: "#0D0E11", accent: "#0F766E" } });
+  assert.equal(greenAccentLight.tones.info, "#0F766E");
+  assert.equal(greenAccentDark.tones.info, "#0F766E");
+  assert.equal(greenAccentLight.statusInfo, "#3B82F6");
+  assert.equal(greenAccentLight.statusTones.info, "#3B82F6");
+  assert.equal(greenAccentDark.statusInfo, "#60A5FA");
+  assert.equal(greenAccentDark.statusTones.info, "#60A5FA");
   assert.equal(fieldStyle({ colors }).backgroundColor, colors.surface0);
   assert.deepEqual(Object.values(light.font), [12, 14, 16, 20, 28]);
   assert.deepEqual(Object.values(light.space), [4, 8, 12, 16, 24, 32]);

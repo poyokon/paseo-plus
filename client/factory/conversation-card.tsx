@@ -72,11 +72,7 @@ function toErrorMessage(error: unknown, fallback: string): string {
 }
 
 function toneColor(t: ReturnType<typeof createUiTokens>, tone: FactoryTone): string {
-  if (tone === "success") return t.success;
-  if (tone === "warning") return t.warning;
-  if (tone === "danger") return t.danger;
-  if (tone === "info") return t.accent;
-  return t.muted;
+  return t.statusTones[tone];
 }
 
 function stageIconName(stage: RunProgressStage): string {
@@ -657,6 +653,7 @@ function ConversationCardContent({
         theme={theme}
         compact
         tone={cardTone}
+        color={cardTone === "info" ? t.statusInfo : undefined}
         style={{
           marginVertical: space.xs,
           borderWidth: stroke.thin,
@@ -700,7 +697,12 @@ function ConversationCardContent({
         </View>
 
         <View style={{ ...row, gap: space.xs, flexShrink: 1, maxWidth: "100%" }}>
-          <Badge theme={theme} tone={statusBadge.tone} label={statusBadge.label} />
+          <Badge
+            theme={theme}
+            tone={statusBadge.tone}
+            color={statusBadge.tone === "info" ? t.statusInfo : undefined}
+            label={statusBadge.label}
+          />
           <Button
             theme={theme}
             size="sm"
@@ -844,6 +846,7 @@ function ConversationCardContent({
               <Badge
                 theme={theme}
                 tone={stats.fileCount > 0 ? "info" : "muted"}
+                color={stats.fileCount > 0 ? t.statusInfo : undefined}
                 label={
                   stats.fileCount > 0
                     ? `${stats.fileCount} 文件 (+${stats.insertions}/-${stats.deletions})`

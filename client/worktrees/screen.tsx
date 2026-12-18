@@ -7,7 +7,7 @@ import type { z } from "zod";
 import {
   WORKTREES_SCREEN_ID, executeWorktreeCleanup, inspectWorktree, listWorktrees, prepareWorktreeCleanup, type WorktreeRow,
 } from "../../shared/worktrees";
-import { Badge, Button, Card, SearchField, SegmentedControl, row } from "../ui/primitives";
+import { Badge, Button, Card, Notice, SearchField, SegmentedControl, row } from "../ui/primitives";
 import { createUiTokens, font, space } from "../ui/tokens";
 
 type Plan = z.output<typeof prepareWorktreeCleanup.output>;
@@ -27,17 +27,31 @@ export function WorktreesSidebarItem({ currentScreen, openScreen }: PluginSideba
     onPress={() => openScreen({ screenId: WORKTREES_SCREEN_ID })} />;
 }
 
-export function WorktreesScreen({ host, theme }: PluginScreenProps) {
+export function WorktreesScreen(props: PluginScreenProps) {
+  return <WorktreesContent key={props.host.id} {...props} />;
+}
+
+function WorktreesContent({ host, theme }: PluginScreenProps) {
   const list = useRpc(listWorktrees);
   const detail = useRpc(inspectWorktree);
   const prepare = useRpc(prepareWorktreeCleanup);
   const execute = useRpc(executeWorktreeCleanup);
   const t = createUiTokens(theme);
-  const worktrees = useQuery({
-    queryKey: ["paseo-plus", "global-worktrees", host.id],
-    queryFn: () => list({}), retry: false, refetchOnWindowFocus: false, refetchOnReconnect: false,
+  const localWorktrees = useQuery({
+    queryKey: ["paseo-plus", "global-worktrees", host.id, "local"],
+    queryFn: () => list({ includeRemote: false }),
+    retry: false, refetchOnWindowFocus: false, refetchOnReconnect: false,
   });
-  const snapshot = worktrees.data;
+  const hasLinkedWorktrees = Boolean(localWorktrees.data?.rows.some((item) => item.source !== "main"));
+  const remoteWorktrees = useQuery({
+    queryKey: ["paseo-plus", "global-worktrees", host.id, "remote"],
+    queryFn: () => list({ includeRemote: true }),
+    enabled: hasLinkedWorktrees,
+    retry: false, refetchOnWindowFocus: false, refetchOnReconnect: false,
+  });
+  const snapshot = remoteWorktrees.data && remoteWorktrees.dataUpdatedAt >= localWorktrees.dataUpdatedAt
+    ? remoteWorktrees.data
+    : localWorktrees.data;
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<Filter>("all");
   const [selected, setSelected] = useState<string[]>([]);
@@ -65,14 +79,22 @@ export function WorktreesScreen({ host, theme }: PluginScreenProps) {
     }
   }, []);
   const refresh = useCallback(async () => {
-    const refreshed = await worktrees.refetch();
-    if (refreshed.error) throw refreshed.error;
+    const local = await localWorktrees.refetch();
+    if (local.error) throw local.error;
     setSelected([]);
     setSizes(new Map());
-  }, [worktrees.refetch]);
+    if (local.data?.rows.some((item) => item.source !== "main")) {
+      const remote = await remoteWorktrees.refetch();
+      if (remote.error) throw remote.error;
+    }
+  }, [localWorktrees.refetch, remoteWorktrees.refetch]);
 
-  const refreshing = busy || (worktrees.isFetching ? "刷新" : "");
-  const displayError = error || worktrees.error?.message;
+  const checkingRemote = !localWorktrees.isFetching && remoteWorktrees.isFetching;
+  const refreshing = busy || (localWorktrees.isFetching ? "扫描本地 Worktree" : checkingRemote ? "核验远程状态" : "");
+  const queryError = remoteWorktrees.error && remoteWorktrees.errorUpdatedAt >= localWorktrees.dataUpdatedAt
+    ? remoteWorktrees.error.message
+    : localWorktrees.error?.message;
+  const displayError = error || queryError;
   const ready = plan?.items.filter(({ reason }) => !reason) ?? [];
   const total = ready.every(({ bytes }) => bytes !== null) ? ready.reduce((sum, { bytes }) => sum + (bytes ?? 0), 0) : null;
   const rows = snapshot?.rows ?? [];
@@ -99,7 +121,8 @@ export function WorktreesScreen({ host, theme }: PluginScreenProps) {
     setDeleteBranch(deleteLocal);
   });
 
-  return <ScrollView style={{ flex: 1, backgroundColor: t.surface0 }} contentContainerStyle={{ padding: space.lg, gap: space.md }}>
+  return <View style={{ flex: 1, backgroundColor: t.surface0 }}>
+    <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: space.lg, gap: space.md }}>
     <View style={row}>
       <Text style={{ ...title, fontSize: font.title, flex: 1 }}>Worktree 管理</Text>
       <Button theme={theme} label="刷新" icon="RefreshCw" disabled={Boolean(refreshing)} onPress={() => void run("刷新", refresh)} />
@@ -119,8 +142,12 @@ export function WorktreesScreen({ host, theme }: PluginScreenProps) {
       <Button theme={theme} label={`核验选中项（${selected.length}）`} size="sm" variant="danger"
         disabled={Boolean(busy) || !selected.length} onPress={() => void requestPlan(selected, true, false)} />
     </View>
-    {!!refreshing && <Text accessibilityLiveRegion="polite" style={muted}>{refreshing}…</Text>}
-    {!!displayError && <Text accessibilityLiveRegion="polite" style={{ color: t.danger }}>{displayError}</Text>}
+    {!snapshot && localWorktrees.isFetching && <Notice theme={theme} message="正在扫描本地 Worktree…" />}
+    {!!snapshot && !!refreshing && <Text accessibilityLiveRegion="polite" style={muted}>{refreshing}…</Text>}
+    {!!displayError && !snapshot && <Notice theme={theme} tone="danger" message={`加载 Worktree 失败 · ${displayError}`}>
+      <Button theme={theme} label="重试" disabled={Boolean(refreshing)} onPress={() => void run("刷新", refresh)} />
+    </Notice>}
+    {!!displayError && !!snapshot && <Notice theme={theme} tone="danger" message={displayError} />}
     {snapshot?.warnings.map((warning) => <Text key={warning} style={muted}>{warning}</Text>)}
     {results.length > 0 && <Card theme={theme}>
       <Text style={title}>本次清理结果</Text>
@@ -165,6 +192,7 @@ export function WorktreesScreen({ host, theme }: PluginScreenProps) {
         </View>}
       </Card>)}
     </View>)}
+    </ScrollView>
     <Modal title="确认清理 Worktree" open={!!plan} onOpenChange={(open) => { if (!open && !busy) setPlan(undefined); }}>
       <Modal.Content contentContainerStyle={{ gap: space.md }}>
         <Text style={text}>清理会移除选中的本地目录并归档关联工作区。会话历史将保留。分支默认保留。</Text>
@@ -179,8 +207,8 @@ export function WorktreesScreen({ host, theme }: PluginScreenProps) {
         {plan?.token && plan.items.some(({ row, reason }) => row.merge === "merged" && !reason) && <Button theme={theme}
           label={deleteBranch ? "已选删除符合条件的本地临时分支" : "同时删除符合条件的本地临时分支"} selected={deleteBranch}
           disabled={Boolean(busy)} onPress={() => selection && void requestPlan(selection.ids, selection.batch, !deleteBranch)} />}
-        {busy && <Text style={muted}>{busy}…</Text>}
-        {error && <Text style={{ color: t.danger }}>{error}</Text>}
+        {!!busy && <Text style={muted}>{busy}…</Text>}
+        {!!error && <Text style={{ color: t.danger }}>{error}</Text>}
         <View style={row}>
           <Button theme={theme} label="取消" disabled={Boolean(busy)} onPress={() => setPlan(undefined)} />
           <Button theme={theme} label="确认清理" variant="danger" disabled={Boolean(busy) || !plan?.token}
@@ -199,5 +227,5 @@ export function WorktreesScreen({ host, theme }: PluginScreenProps) {
         </View>
       </Modal.Content>
     </Modal>
-  </ScrollView>;
+  </View>;
 }

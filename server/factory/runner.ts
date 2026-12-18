@@ -4461,7 +4461,7 @@ export class FactoryRunner {
             latest,
             "host",
             "pr_merging",
-            latest.stopAt === "merge" ? "正在核对 PR 的合并条件…" : "CI 与评审通过，正在自动合并并清理现场…",
+            "正在核对 PR 的合并条件…",
             this.now(),
           ),
         );
@@ -4484,6 +4484,8 @@ export class FactoryRunner {
             prUrl: pr.prUrl,
             projectCwd: meta?.projectCwd ?? null,
             targetBranch: meta?.baseBranch ?? null,
+            expectedHeadSha: pr.commitSha,
+            autoMergeEnabled: mergeSettings.autoMergePr,
             mergeMethod: mergeSettings.prMergeMethod,
             deleteRemoteBranch: mergeSettings.deleteRemoteBranchOnMerge,
             cleanupWorktree: mergeSettings.cleanupWorktreeOnFinish,
@@ -4840,21 +4842,19 @@ export class FactoryRunner {
         await this.commitRun(recordProgress(latest, "host", "autopilot_paused", blockReason, this.now()));
         return { acquired: false as const, run: null, giteaBlocked: null as string | null };
       }
-      if (latest.stopAt === "merge") {
-        const giteaPrs = openedPrs.filter(({ pr }) => pr.platform === "gitea");
-        if (giteaPrs.length > 0) {
-          const repoNames = giteaPrs.map(({ repo }) => repo.projectName).join("、");
-          await this.commitRun(
-            recordProgress(
-              latest,
-              "host",
-              "autopilot_paused",
-              `多仓 stopAt=merge 检测到 Gitea PR（${repoNames}），因 Gitea 无法锁定合并 SHA，已在任何自动合并与清理前整体停止，请人工处理`,
-              this.now(),
-            ),
-          );
-          return { acquired: false as const, run: null, giteaBlocked: repoNames };
-        }
+      const giteaPrs = openedPrs.filter(({ pr }) => pr.platform === "gitea");
+      if (giteaPrs.length > 0) {
+        const repoNames = giteaPrs.map(({ repo }) => repo.projectName).join("、");
+        await this.commitRun(
+          recordProgress(
+            latest,
+            "host",
+            "autopilot_paused",
+            `多仓 stopAt=merge 检测到 Gitea PR（${repoNames}），因 Gitea 无法锁定合并 SHA，已在任何自动合并与清理前整体停止，请人工处理`,
+            this.now(),
+          ),
+        );
+        return { acquired: false as const, run: null, giteaBlocked: repoNames };
       }
       this.criticalRemoteSteps.set(runId, "pr_merging");
       const committed = await this.commitRun(
@@ -4862,9 +4862,7 @@ export class FactoryRunner {
           latest,
           "host",
           "pr_merging",
-          latest.stopAt === "merge"
-            ? `正在核对 ${openedPrs.length} 个 PR 的合并条件…`
-            : `多仓 CI 与评审全部通过，正在按依赖顺序自动合并 ${openedPrs.length} 个 PR 并清理现场…`,
+          `正在核对 ${openedPrs.length} 个 PR 的合并条件…`,
           this.now(),
         ),
       );
@@ -4887,7 +4885,6 @@ export class FactoryRunner {
     let delivery: FactoryDelivery;
     let completed: FactoryRun | null;
     const mergeRun = mergeCheck.run;
-    const strictMerge = mergeRun.stopAt === "merge";
     const getMergedRepo = (projectId: string) =>
       this.runs.get(runId)?.repos.find((repo) => repo.projectId === projectId && repo.merged);
     const mergeInputForRepo = ({ repo, pr }: (typeof openedPrs)[number]): Parameters<typeof mergePrAndCleanup>[0] => {
@@ -4911,6 +4908,8 @@ export class FactoryRunner {
         prUrl: pr.prUrl,
         projectCwd: repoMeta?.projectCwd ?? null,
         targetBranch: repo.baseBranch ?? repoMeta?.baseBranch ?? meta?.baseBranch ?? null,
+        expectedHeadSha: pr.commitSha,
+        autoMergeEnabled: mergeSettings.autoMergePr,
         mergeMethod: mergeSettings.prMergeMethod,
         deleteRemoteBranch: mergeSettings.deleteRemoteBranchOnMerge,
         cleanupWorktree: mergeSettings.cleanupWorktreeOnFinish,
@@ -4923,15 +4922,13 @@ export class FactoryRunner {
       };
     };
     try {
-      if (strictMerge) {
-        for (const entry of openedPrs) {
-          if (!isCurrent()) return false;
-          if (getMergedRepo(entry.repo.projectId)) continue;
-          try {
-            await this.preflightPrMergeImpl(mergeInputForRepo(entry));
-          } catch (error) {
-            throw new Error(`「${entry.repo.projectName}」合并预检未通过：${formatError(error)}`);
-          }
+      for (const entry of openedPrs) {
+        if (!isCurrent()) return false;
+        if (getMergedRepo(entry.repo.projectId)) continue;
+        try {
+          await this.preflightPrMergeImpl(mergeInputForRepo(entry));
+        } catch (error) {
+          throw new Error(`「${entry.repo.projectName}」合并预检未通过：${formatError(error)}`);
         }
       }
 
