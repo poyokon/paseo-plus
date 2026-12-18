@@ -425,6 +425,7 @@ type MockEnvOptions = {
   projects?: MockProject[];
   diff?: FactoryDiff;
   diffError?: string | null;
+  controlRun?: () => Promise<FactoryRun>;
   sessionDetails?: Record<string, FactorySessionDetail>;
   liveAgents?: Record<string, Record<string, unknown>>;
   clockNowMs?: number;
@@ -580,6 +581,7 @@ function createWorkbenchHarness(options: MockEnvOptions = {}) {
     },
     async controlRun(input: unknown) {
       calls.controlRun.push(input);
+      if (options.controlRun) return options.controlRun();
       return makeRun((input as { runId: string }).runId);
     },
     async runChecks(input: unknown) {
@@ -1416,6 +1418,42 @@ test("Vibe Kanban renders 3 zero-paragraph columns, opens split Artifact Bench, 
   assert.deepEqual(h.calls.controlRun, [
     { runId: "run-build", expectedRevision: 6, action: "pause" },
   ]);
+});
+
+test("Artifact Bench reports the actual result after clicking continue", async () => {
+  const held = makeRun("run-held", {
+    phase: "build",
+    status: "interrupted",
+    revision: 6,
+    lastError: "中断对账保留（dirty_worktree）：工作树存在未提交改动",
+  });
+  const ready = makeRun(held.id, {
+    phase: "review", status: "ready", revision: 7, prNumber: 58,
+  });
+  for (const returned of [held, ready]) {
+    const h = createWorkbenchHarness({ runs: [held], controlRun: async () => returned });
+    const { FactoryArtifactBench } = h.artifactBenchMod as {
+      FactoryArtifactBench: (props: Record<string, unknown>) => unknown;
+    };
+    const renderBench = (run: FactoryRun) => h.renderer.render({
+      type: FactoryArtifactBench,
+      key: run.id,
+      props: { theme: baseTheme, run, readOnly: false, onOpenAgent() {} },
+    });
+    const tree = renderBench(held);
+    (findPressableByText(tree, "继续").props.onPress as () => void)();
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(h.calls.controlRun, [{ runId: held.id, expectedRevision: 6, action: "resume" }]);
+    const feedback = collectText(renderBench(returned));
+    assert.doesNotMatch(feedback, /✓ 已继续/);
+    if (returned === held) {
+      assert.match(collectText(tree), /工作树存在未提交改动/);
+      assert.match(h.calls.toasts.join("\n"), /ERROR:恢复未生效.*先核对.*变更需求.*补充要求（change）/s);
+    } else {
+      assert.deepEqual(h.calls.toasts, []);
+      assert.match(feedback, /已找到 PR #58，等待验收/);
+    }
+  }
 });
 
 test("Artifact Bench renders 3 visual MetricTiles, clickable file diff with Graceful Degradation, adaptive delivery, blocked override, Vacuously True guard, and collapsed AI notes", async () => {

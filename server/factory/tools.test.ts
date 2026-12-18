@@ -1539,6 +1539,8 @@ describe("createFactoryOpenHook slot-scoped tool injection", () => {
         makeToolContext("real-lead", "real-ws"),
       );
       assert.equal(res.isError, undefined);
+      const payload = JSON.parse(res.text ?? "{}") as Record<string, unknown>;
+      assert.equal(payload.ok, true);
     }
 
     const conflictRes = await controlTool.execute(
@@ -1547,6 +1549,24 @@ describe("createFactoryOpenHook slot-scoped tool injection", () => {
     );
     assert.equal(conflictRes.isError, true);
     assert.match(conflictRes.text ?? "", /Revision conflict/);
+
+    handlers.autopilot.onConversationAction = async () => ({
+      id: "run-1", revision: 5, title: "Controlled run", activeSlot: null,
+      phase: "review", status: "ready", prNumber: 58,
+      prUrl: "https://example.invalid/pull/58", lastError: null,
+    }) as never;
+    for (const action of ["resume", "retry"] as const) {
+      const res = await controlTool.execute(
+        { runId: "run-1", expectedRevision: 4, action },
+        makeToolContext("real-lead", "real-ws"),
+      );
+      assert.equal(res.isError, undefined);
+      const payload = JSON.parse(res.text ?? "{}") as Record<string, unknown>;
+      assert.deepEqual(res.structuredContent, payload);
+      assert.equal(payload.ok, true);
+      assert.equal(payload.revision, 5);
+      assert.equal(payload.notice, "已找到 PR #58，等待验收");
+    }
   });
 
   test("excludes subagent, schedule, role, and unsupported-capability sessions from autopilot injection while preserving factory slots", async () => {

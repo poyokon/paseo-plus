@@ -9892,6 +9892,8 @@ test("service-interrupted git-code runs reconcile non-blockingly on load and bef
         stopAt: opts.stopAt ?? null,
         title: `Task ${id}`,
         requirement: "Recover after reload",
+        originAgentId: "recovery-lead",
+        originWorkspaceId: "recovery-ws",
       },
       "2026-12-17T10:00:00.000Z",
     );
@@ -10077,6 +10079,33 @@ test("service-interrupted git-code runs reconcile non-blockingly on load and bef
   );
   assert.equal(retryWhileDirty.status, "interrupted");
   assert.equal(retryWhileDirty.revision, heldAfterBoot.revision);
+  assert.equal(builderSpawns, 0);
+
+  const control = createFactoryTools(runner1.getToolHandlers()).autopilotTools.find(
+    ({ name }) => name === "factory_control",
+  )!;
+  for (const action of ["resume", "retry"] as const) {
+    const response = await control.execute(
+      { action, runId: runHeld.id, expectedRevision: heldAfterBoot.revision },
+      {
+        agent: {
+          id: "recovery-lead", workspaceId: "recovery-ws", parentAgentId: null,
+          provider: "codex", cwd: dir, title: "主管", background: false, metadata: {},
+        },
+        paseo,
+        signal: new AbortController().signal,
+      },
+    );
+    assert.equal(response.isError, true);
+    const payload = JSON.parse(response.text ?? "{}") as Record<string, unknown>;
+    assert.deepEqual(response.structuredContent, payload);
+    assert.equal(payload.ok, false);
+    assert.equal(payload.runId, runHeld.id);
+    assert.equal(payload.revision, heldAfterBoot.revision);
+    assert.equal(payload.status, "interrupted");
+    assert.equal(payload.lastError, heldAfterBoot.lastError);
+    assert.match(String(payload.error), /任务仍处于中断状态.*先核对.*确认保留.*变更需求.*补充要求（change）/s);
+  }
   assert.equal(builderSpawns, 0);
 
   // 3. Once user cleans dirty worktree (reconcile returns no_op), explicit resume proceeds normally!
