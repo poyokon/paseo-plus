@@ -5,8 +5,10 @@ import { registerLocalTs } from "../test-support/local-ts.mjs";
 const loader = registerLocalTs();
 after(() => loader.deregister());
 const {
-  BOT_DEFAULT_ACTIONS, allowsBotProject, botAvatarSchema, botDraftSchema, botIdSchema, botProviderModel,
-  botsSettings, botRecordSchema, updateBotRpc, adoptBotAgentRpc,
+  BOT_DEFAULT_ACTIONS, BOT_MAX_OPEN_THREADS, allowsBotProject, botAvatarSchema, botDraftSchema, botIdSchema,
+  botProviderModel, botThreadRefSchema, botsSettings, botRecordSchema, closeBotThreadRpc, createBotThreadRpc,
+  getOpenBotThreads, handoffBotThreadRpc, isActiveBotAgent, isOpenBotThread, markBotReadRpc, renameBotThreadRpc,
+  selectBotThreadRpc, updateBotRpc, adoptBotAgentRpc,
 } = await import("./bots");
 
 const draft = {
@@ -50,4 +52,68 @@ test("validates avatar and safe IDs, project scopes, provider selection", () => 
 
 test("Bot settings default to native conversation and automatic project placement", () => {
   assert.deepEqual(botsSettings.schema.parse({}), { openMode: "native", workspaceRoot: "", projectId: null });
+});
+
+test("multi-thread helpers, thread schema extensions, and RPC contracts", () => {
+  assert.equal(BOT_MAX_OPEN_THREADS, 12);
+  const date = "2026-12-18T10:00:00.000Z";
+  const open = botThreadRefSchema.parse({
+    agentId: "a-1", workspaceId: "ws-1", title: "  Deploy fix  ", lastReadAt: date, createdAt: date,
+  });
+  assert.equal(open.title, "Deploy fix");
+  assert.equal(open.lastReadAt, date);
+  const openNullRead = botThreadRefSchema.parse({
+    agentId: "a-2", workspaceId: "ws-1", endedAt: null, lastReadAt: null, createdAt: date,
+  });
+  const ended = botThreadRefSchema.parse({
+    agentId: "a-3", workspaceId: "ws-1", endedAt: date, createdAt: date,
+  });
+  assert.equal(botThreadRefSchema.safeParse({
+    agentId: "a-4", workspaceId: "ws-1", title: "x".repeat(121), createdAt: date,
+  }).success, false);
+
+  assert.equal(isOpenBotThread(open), true);
+  assert.equal(isOpenBotThread(openNullRead), true);
+  assert.equal(isOpenBotThread(ended), false);
+  const bot = { activeAgentId: "a-active", threads: [open, openNullRead, ended] };
+  assert.deepEqual(getOpenBotThreads(bot), [open, openNullRead]);
+  assert.equal(isActiveBotAgent(bot, "a-active"), true);
+  assert.equal(isActiveBotAgent(bot, "a-1"), true);
+  assert.equal(isActiveBotAgent(bot, "a-2"), true);
+  assert.equal(isActiveBotAgent(bot, "a-3"), false);
+  assert.equal(isActiveBotAgent(bot, "unknown"), false);
+  assert.equal(isActiveBotAgent({ activeAgentId: null, threads: [open, ended] }, "a-1"), true);
+  assert.equal(isActiveBotAgent({ activeAgentId: null, threads: [open, ended] }, "a-3"), false);
+  assert.equal(isActiveBotAgent({ activeAgentId: "a-3", threads: [open, ended] }, "a-3"), false);
+
+  assert.deepEqual(markBotReadRpc.input.parse({ id: "bot-1" }), { id: "bot-1" });
+  assert.deepEqual(markBotReadRpc.input.parse({ id: "bot-1", readAt: date }), { id: "bot-1", readAt: date });
+  assert.deepEqual(markBotReadRpc.input.parse({ id: "bot-1", agentId: "a-1" }), { id: "bot-1", agentId: "a-1" });
+  assert.deepEqual(markBotReadRpc.input.parse({ id: "bot-1", readAt: date, agentId: "a-1" }), { id: "bot-1", readAt: date, agentId: "a-1" });
+
+  assert.deepEqual(handoffBotThreadRpc.input.parse({ id: "bot-1" }), { id: "bot-1" });
+  assert.deepEqual(handoffBotThreadRpc.input.parse({ id: "bot-1", agentId: "a-1" }), { id: "bot-1", agentId: "a-1" });
+  assert.equal(handoffBotThreadRpc.input.safeParse({ id: "bot-1", agentId: "" }).success, false);
+
+  assert.equal(createBotThreadRpc.name, "bots.thread.create");
+  assert.deepEqual(createBotThreadRpc.input.parse({ id: "bot-1", title: "  Topic  " }), { id: "bot-1", title: "Topic" });
+  assert.equal(createBotThreadRpc.input.safeParse({ id: "bot-1", title: "x".repeat(121) }).success, false);
+  assert.equal(createBotThreadRpc.output.parse({ agentId: "a-1", workspaceId: "ws-1", thread: open }).thread.title, "Deploy fix");
+
+  assert.equal(selectBotThreadRpc.name, "bots.thread.select");
+  assert.deepEqual(selectBotThreadRpc.input.parse({ id: "bot-1", agentId: "a-1" }), { id: "bot-1", agentId: "a-1" });
+  assert.deepEqual(selectBotThreadRpc.output.parse({ agentId: "a-1", workspaceId: "ws-1" }), { agentId: "a-1", workspaceId: "ws-1" });
+
+  assert.equal(closeBotThreadRpc.name, "bots.thread.close");
+  assert.deepEqual(closeBotThreadRpc.input.parse({ id: "bot-1", agentId: "a-1", archive: true }), { id: "bot-1", agentId: "a-1", archive: true });
+  assert.deepEqual(closeBotThreadRpc.output.parse({ closed: true, activeAgentId: null, activeWorkspaceId: null }), {
+    closed: true, activeAgentId: null, activeWorkspaceId: null,
+  });
+
+  assert.equal(renameBotThreadRpc.name, "bots.thread.rename");
+  assert.deepEqual(renameBotThreadRpc.input.parse({ id: "bot-1", agentId: "a-1", title: "  Renamed  " }), {
+    id: "bot-1", agentId: "a-1", title: "Renamed",
+  });
+  assert.equal(renameBotThreadRpc.input.safeParse({ id: "bot-1", agentId: "a-1", title: "x".repeat(121) }).success, false);
+  assert.equal(renameBotThreadRpc.output.parse(open).agentId, "a-1");
 });

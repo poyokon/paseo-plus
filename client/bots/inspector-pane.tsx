@@ -1,14 +1,15 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import { useProject, useProjects, useWorkspace, type ProjectRef } from "@getpaseo/plugin/client";
-import { Modal, ScrollView } from "@getpaseo/plugin/client/ui";
+import { Modal, ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
 import { useRef, useState } from "react";
 import { Text, View } from "react-native";
-import type { BotRecord, BotThreadRef } from "../../shared/bots";
+import { BOT_MAX_OPEN_THREADS, getOpenBotThreads, type BotRecord, type BotThreadRef } from "../../shared/bots";
 import { FACTORY_STATUS_LABELS, FACTORY_SLOT_LABELS, type FactoryRun } from "../../shared/factory";
-import { Badge, Button, Card, Notice, SegmentedControl, row } from "../ui/primitives";
+import { Badge, Button, Card, ConfirmBar, Notice, SegmentedControl, StatusDot, row } from "../ui/primitives";
+import { fieldStyle, font } from "../ui/tokens";
 import { BotMemoryTab, BotSchedulesTab } from "./management-tabs";
-import { BotIdentity } from "./inbox-pane";
-import { BOT_ACTION_LABELS, BOT_AUTONOMY_LABELS, formatBotRpcError } from "./model";
+import { BotIdentity, useBotAgent } from "./inbox-pane";
+import { BOT_ACTION_LABELS, BOT_AUTONOMY_LABELS, botStatus, formatBotRpcError, threadDisplayTitle } from "./model";
 import { useBotHandle, type Bots } from "./store";
 
 export type OpenAgent = (agentId: string) => void;
@@ -113,7 +114,9 @@ export function ThreadPreview({ thread, hostId, theme, active, openAgent, readHa
       });
   };
   return <Card theme={theme} compact>
-    <Text style={{ color: theme.colors.foreground, fontWeight: "600" }}>{active ? "当前线程" : "历史线程"}</Text>
+    <Text style={{ color: theme.colors.foreground, fontWeight: "600" }}>
+      {thread.title?.trim() || (active ? "当前线程" : "历史线程")}
+    </Text>
     <Fact theme={theme} label="创建时间" value={new Date(thread.createdAt).toLocaleString("zh-CN")} />
     {thread.provider && <Fact theme={theme} label="模型" value={[thread.provider, thread.model].filter(Boolean).join(" / ")} />}
     {thread.endedAt && <Fact theme={theme} label="结束时间" value={new Date(thread.endedAt).toLocaleString("zh-CN")} />}
@@ -134,11 +137,118 @@ export function ThreadPreview({ thread, hostId, theme, active, openAgent, readHa
   </Card>;
 }
 
-export function InspectorPane({ bot, theme, hostId, runs, openAgent, onEdit, openRun, readHandoff }: {
+function OpenThreadCard({ thread, index, botName, hostId, theme, current, openAgent, onSelectThread, onCloseThread, onRenameThread }: {
+  thread: BotThreadRef; index: number; botName: string; hostId: string; theme: PluginTheme; current: boolean;
+  openAgent?: OpenAgent; onSelectThread?: (agentId: string) => void;
+  onCloseThread?: (agentId: string) => void | Promise<void>;
+  onRenameThread?: (agentId: string, title: string) => void | Promise<void>;
+}) {
+  const agent = useBotAgent(thread.agentId, hostId);
+  const [confirmClose, setConfirmClose] = useState(false);
+  const [closing, setClosing] = useState(false);
+  const closingLock = useRef(false);
+  const [renaming, setRenaming] = useState(false);
+  const [draftTitle, setDraftTitle] = useState("");
+  const [savingRename, setSavingRename] = useState(false);
+  const renameLock = useRef(false);
+  const title = threadDisplayTitle(thread, index, agent?.title, botName);
+  const status = agent?.attentionReason === "permission"
+    ? { label: "待审批", tone: "warning" as const }
+    : botStatus(agent?.status);
+  return <Card theme={theme} compact color={current ? theme.colors.accent : undefined}>
+    <View style={{ ...row, flexWrap: "nowrap", justifyContent: "space-between", minWidth: 0 }}>
+      <View style={{ ...row, flexWrap: "nowrap", flex: 1, minWidth: 0, gap: 6 }}>
+        <StatusDot theme={theme} tone={status.tone} />
+        <Text numberOfLines={1} style={{ color: theme.colors.foreground, fontWeight: "600", flexShrink: 1 }}>{title}</Text>
+      </View>
+      {current && <Badge theme={theme} tone="info" label="当前" />}
+    </View>
+    <Text style={{ color: theme.colors.foregroundMuted, fontSize: font.small }}>
+      {status.label} · {new Date(thread.createdAt).toLocaleString("zh-CN")}
+    </Text>
+    {renaming && onRenameThread && (
+      <View style={{ gap: 6 }}>
+        <TextInput
+          value={draftTitle}
+          onChangeText={setDraftTitle}
+          editable={!savingRename}
+          maxLength={120}
+          placeholder="输入话题名称（留空恢复默认）"
+          placeholderTextColor={theme.colors.foregroundMuted}
+          accessibilityLabel="话题名称"
+          style={{ ...fieldStyle(theme), minHeight: 36, paddingVertical: 6 }}
+        />
+        <View style={row}>
+          <Button theme={theme} size="sm" variant="primary" label="保存" busy={savingRename} disabled={savingRename}
+            onPress={() => {
+              if (renameLock.current) return;
+              renameLock.current = true;
+              setSavingRename(true);
+              void Promise.resolve(onRenameThread(thread.agentId, draftTitle.trim())).finally(() => {
+                renameLock.current = false;
+                setSavingRename(false);
+                setRenaming(false);
+              });
+            }} />
+          <Button theme={theme} size="sm" label="取消" disabled={savingRename} onPress={() => setRenaming(false)} />
+        </View>
+      </View>
+    )}
+    <View style={row}>
+      {!current && onSelectThread && (
+        <Button theme={theme} size="sm" label="切换" onPress={() => onSelectThread(thread.agentId)} />
+      )}
+      {onRenameThread && !renaming && !confirmClose && (
+        <Button theme={theme} size="sm" variant="ghost" label="重命名" onPress={() => {
+          setDraftTitle(thread.title?.trim() || title);
+          setRenaming(true);
+        }} />
+      )}
+      {openAgent && (
+        <Button theme={theme} size="sm" variant="ghost" label="原生会话" onPress={() => openAgent(thread.agentId)} />
+      )}
+      {onCloseThread && !confirmClose && !renaming && (
+        <Button theme={theme} size="sm" variant="ghost" tone="danger" label="结束话题"
+          onPress={() => setConfirmClose(true)} />
+      )}
+    </View>
+    {confirmClose && onCloseThread && (
+      <ConfirmBar
+        theme={theme}
+        message="确定结束此话题吗？历史消息仍会保留。"
+        label="确认结束"
+        disabled={closing}
+        onCancel={() => setConfirmClose(false)}
+        onConfirm={() => {
+          if (closingLock.current) return;
+          closingLock.current = true;
+          setClosing(true);
+          void Promise.resolve(onCloseThread(thread.agentId)).finally(() => {
+            closingLock.current = false;
+            setClosing(false);
+            setConfirmClose(false);
+          });
+        }}
+      />
+    )}
+  </Card>;
+}
+
+export function InspectorPane({
+  bot, theme, hostId, runs, openAgent, onEdit, openRun, readHandoff,
+  activeThreadId, onCreateThread, onSelectThread, onCloseThread, onRenameThread, creatingThread = false,
+}: {
   bot: BotRecord; theme: PluginTheme; hostId: string; runs: readonly FactoryRun[]; readHandoff: Bots["readHandoff"];
   openAgent?: OpenAgent; onEdit(): void; openRun(runId: string): void;
+  activeThreadId?: string | null; onCreateThread?: () => void;
+  onSelectThread?: (agentId: string) => void; onCloseThread?: (agentId: string) => void | Promise<void>;
+  onRenameThread?: (agentId: string, title: string) => void | Promise<void>;
+  creatingThread?: boolean;
 }) {
   const [tab, setTab] = useState<(typeof tabs)[number][0]>("profile");
+  const openThreads = getOpenBotThreads(bot);
+  const historyThreads = [...bot.threads].filter((thread) => thread.endedAt != null).reverse();
+  const currentThreadId = activeThreadId !== undefined ? activeThreadId : bot.activeAgentId;
   return <View style={{ flex: 1, minHeight: 0 }}>
     <View style={{ borderBottomWidth: 1, borderColor: theme.colors.border }}>
       <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ flexGrow: 0 }}
@@ -157,10 +267,32 @@ export function InspectorPane({ bot, theme, hostId, runs, openAgent, onEdit, ope
       </Card>) : <Notice theme={theme} message="此 Bot 暂无关联工厂任务。" />)}
       {tab === "memory" && <BotMemoryTab key={bot.id} bot={bot} theme={theme} />}
       {tab === "schedules" && <BotSchedulesTab key={bot.id} bot={bot} theme={theme} />}
-      {tab === "threads" && (bot.threads.length ? [...bot.threads].reverse().map((thread) =>
-        <ThreadPreview key={thread.agentId} theme={theme} thread={thread} hostId={hostId}
-          active={thread.agentId === bot.activeAgentId} openAgent={openAgent} readHandoff={(file) => readHandoff({ id: bot.id, file })} />
-      ) : <Notice theme={theme} message="此 Bot 尚无线程。" />)}
+      {tab === "threads" && <>
+        {onCreateThread && <View style={{ alignItems: "flex-start" }}>
+          <Button theme={theme} size="sm" icon="Plus" label="新话题"
+            busy={creatingThread}
+            disabled={creatingThread || openThreads.length >= BOT_MAX_OPEN_THREADS}
+            onPress={onCreateThread} />
+        </View>}
+        <Text style={{ color: theme.colors.foregroundMuted, fontSize: font.small, fontWeight: "600" }}>
+          进行中的话题（{openThreads.length}/{BOT_MAX_OPEN_THREADS}）
+        </Text>
+        {openThreads.length ? openThreads.map((thread, index) => (
+          <OpenThreadCard key={thread.agentId} thread={thread} index={index} botName={bot.name}
+            hostId={hostId} theme={theme} current={thread.agentId === currentThreadId}
+            openAgent={openAgent} onSelectThread={onSelectThread} onCloseThread={onCloseThread}
+            onRenameThread={onRenameThread} />
+        )) : <Notice theme={theme} message="暂无进行中的话题。" />}
+        {historyThreads.length > 0 && <>
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: font.small, fontWeight: "600", marginTop: 4 }}>
+            历史记录（{historyThreads.length}）
+          </Text>
+          {historyThreads.map((thread) => (
+            <ThreadPreview key={thread.agentId} theme={theme} thread={thread} hostId={hostId}
+              openAgent={openAgent} readHandoff={(file) => readHandoff({ id: bot.id, file })} />
+          ))}
+        </>}
+      </>}
     </ScrollView>
   </View>;
 }

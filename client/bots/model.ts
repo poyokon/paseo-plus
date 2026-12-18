@@ -1,4 +1,4 @@
-import { boundBotId, isExcludedBotSession, type BotDraft, type BotRecord } from "../../shared/bots";
+import { boundBotId, isExcludedBotSession, type BotDraft, type BotRecord, type BotThreadRef } from "../../shared/bots";
 
 export function newBotDraft(): BotDraft {
   return {
@@ -161,6 +161,27 @@ export function localClockToUtc(value: string, offsetMinutes = new Date().getTim
 
 export function utcClockToLocal(value: string, offsetMinutes = new Date().getTimezoneOffset()): string | null {
   return shiftClockTime(value, -offsetMinutes);
+}
+
+export function threadDisplayTitle(
+  thread: Pick<BotThreadRef, "title" | "agentId">,
+  index: number,
+  agentTitle?: string | null,
+  botName?: string,
+): string {
+  const explicit = thread.title?.trim();
+  if (explicit) return explicit;
+  let derived = agentTitle?.trim() ?? "";
+  const trimmedBot = botName?.trim() ?? "";
+  if (trimmedBot) {
+    const prefix = `${trimmedBot} · `;
+    if (derived.startsWith(prefix)) {
+      derived = derived.slice(prefix.length).trim();
+    } else if (derived === trimmedBot || derived === `${trimmedBot} ·`) {
+      derived = "";
+    }
+  }
+  return derived || `话题 ${index + 1}`;
 }
 
 export function formatUtcOffsetLabel(offsetMinutes = new Date().getTimezoneOffset()): string {

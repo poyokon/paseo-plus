@@ -1,9 +1,9 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import { useAgent } from "@getpaseo/plugin/client";
 import { Icon, ScrollView } from "@getpaseo/plugin/client/ui";
-import { useState } from "react";
+import { useCallback, useLayoutEffect, useState } from "react";
 import { Pressable, Text, View } from "react-native";
-import type { BotRecord } from "../../shared/bots";
+import { getOpenBotThreads, type BotRecord, type BotThreadRef } from "../../shared/bots";
 import type { FactoryRun } from "../../shared/factory";
 import { Badge, Button, Notice, SearchField, StatusDot, row } from "../ui/primitives";
 import { alphaHex, font } from "../ui/tokens";
@@ -40,13 +40,39 @@ export function useBotAgent(agentId: string | null, hostId: string) {
   return useAgent(agentId ? { kind: "agent", id: agentId, hostId, key: JSON.stringify([hostId, agentId]) } : "");
 }
 
+function ThreadUnreadProbe({ thread, hostId, onChange }: {
+  thread: BotThreadRef; hostId: string; onChange(agentId: string, unread: boolean): void;
+}) {
+  const agent = useBotAgent(thread.agentId, hostId);
+  const unread = hasUnread(thread.lastReadAt ?? thread.createdAt, agent?.lastActivityAt ?? null);
+  useLayoutEffect(() => {
+    onChange(thread.agentId, unread);
+    return () => onChange(thread.agentId, false);
+  }, [thread.agentId, unread, onChange]);
+  return null;
+}
+
 function InboxRow({ bot, theme, hostId, selected, runCount, open }: {
   bot: BotRecord; theme: PluginTheme; hostId: string; selected: boolean; runCount: number; open(): void;
 }) {
   const agent = useBotAgent(bot.activeAgentId, hostId);
   const handle = useBotHandle(bot.activeAgentId, hostId);
   const preview = useTailPreview(handle, agent?.lastActivityAt ?? null);
-  const unread = hasUnread(bot.lastReadAt, agent?.lastActivityAt ?? null);
+  const openThreads = getOpenBotThreads(bot);
+  const openCount = openThreads.length;
+  const [unreadIds, setUnreadIds] = useState<ReadonlySet<string>>(() => new Set());
+  const reportUnread = useCallback((agentId: string, isUnread: boolean) => {
+    setUnreadIds((current) => {
+      if (current.has(agentId) === isUnread) return current;
+      const next = new Set(current);
+      if (isUnread) next.add(agentId);
+      else next.delete(agentId);
+      return next;
+    });
+  }, []);
+  const openIdSet = new Set(openThreads.map((entry) => entry.agentId));
+  const unreadCount = [...unreadIds].filter((id) => openIdSet.has(id)).length;
+  const unread = openCount > 0 ? unreadCount > 0 : hasUnread(bot.lastReadAt, agent?.lastActivityAt ?? null);
   const state = botStatus(agent?.status);
   const { colors } = theme;
   const roleTitle = bot.roleTitle.trim();
@@ -59,6 +85,9 @@ function InboxRow({ bot, theme, hostId, selected, runCount, open }: {
       backgroundColor: selected ? alphaHex(bot.avatar.accent, 0.12) : pressed ? colors.surface2 : "transparent",
     })}>
     <BotAvatar bot={bot} />
+    {openThreads.map((thread) => (
+      <ThreadUnreadProbe key={thread.agentId} thread={thread} hostId={hostId} onChange={reportUnread} />
+    ))}
     <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
       <View style={{ ...row, flexWrap: "nowrap", minWidth: 0 }}>
         <Text numberOfLines={1} style={{ flexShrink: 1, minWidth: 0, fontWeight: unread ? "700" : "600", color: colors.foreground }}>{bot.name}</Text>
@@ -66,7 +95,9 @@ function InboxRow({ bot, theme, hostId, selected, runCount, open }: {
         <StatusDot theme={theme} tone={state.tone} />
         {unread && <View style={{ marginLeft: "auto", paddingHorizontal: 6, paddingVertical: 1, borderRadius: 999,
           backgroundColor: colors.accent, flexShrink: 0 }}>
-          <Text style={{ color: colors.accentForeground, fontSize: 10, fontWeight: "700" }}>未读</Text>
+          <Text style={{ color: colors.accentForeground, fontSize: 10, fontWeight: "700" }}>
+            {unreadCount > 1 ? `未读 ${unreadCount}` : "未读"}
+          </Text>
         </View>}
       </View>
       <View style={{ ...row, flexWrap: "nowrap", minWidth: 0, gap: 0 }}>
@@ -81,7 +112,10 @@ function InboxRow({ bot, theme, hostId, selected, runCount, open }: {
       <Text numberOfLines={1} style={{ color: unread ? colors.foreground : colors.foregroundMuted, fontSize: font.small }}>
         {previewText}
       </Text>
-      {runCount > 0 && <Badge theme={theme} tone="info" label={`${runCount} 项运行中`} />}
+      {(openCount > 1 || runCount > 0) && <View style={{ ...row, gap: 4 }}>
+        {openCount > 1 && <Badge theme={theme} label={`${openCount} 话题`} />}
+        {runCount > 0 && <Badge theme={theme} tone="info" label={`${runCount} 项运行中`} />}
+      </View>}
     </View>
   </Pressable>;
 }

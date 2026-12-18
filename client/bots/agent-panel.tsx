@@ -1,8 +1,8 @@
 import type { PluginAgentPanelProps, PluginClientContext } from "@getpaseo/plugin/client";
 import { ScrollView } from "@getpaseo/plugin/client/ui";
-import { useMemo, useState, useSyncExternalStore } from "react";
+import { useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { Text, View } from "react-native";
-import { botDraftSchema, boundBotId } from "../../shared/bots";
+import { BOT_MAX_OPEN_THREADS, botDraftSchema, boundBotId, getOpenBotThreads, isActiveBotAgent } from "../../shared/bots";
 import { FACTORY_SCREEN_ID } from "../../shared/factory";
 import { useFactoryFeed } from "../factory/store";
 import { Button, Notice } from "../ui/primitives";
@@ -85,26 +85,70 @@ export function BotAgentPanel({ params, theme, host, navigation, openScreen, wor
   Pick<PluginClientContext, "openScreen" | "workspaceLayout">) {
   const store = useBots();
   const feed = useFactoryFeed();
-  const [modal, setModal] = useState<"edit" | "handoff" | null>(null);
+  const [modal, setModal] = useState<{ kind: "edit" } | { kind: "handoff"; agentId: string } | null>(null);
   const [navigationError, setNavigationError] = useState(false);
+  const [threadActionError, setThreadActionError] = useState<string | null>(null);
+  const [creatingThread, setCreatingThread] = useState(false);
+  const creatingLock = useRef(false);
   const agent = useBotAgent(params.agentId, host.id);
   const bot = store.hostId === host.id ? store.bots.find((entry) =>
     entry.activeAgentId === params.agentId || entry.threads.some(({ agentId }) => agentId === params.agentId) ||
     Boolean(agent && boundBotId(agent) === entry.id)) : undefined;
-  const active = useBotAgent(bot?.activeAgentId ?? null, host.id);
-  const activeHandle = useBotHandle(bot?.activeAgentId ?? null, host.id);
-  const detail = useAgentDetail(modal === "handoff" ? activeHandle : null);
+  const openThreads = bot ? getOpenBotThreads(bot) : [];
+  const handoffTargetId = bot && isActiveBotAgent(bot, params.agentId) ? params.agentId : null;
+  const lockedHandoffId = modal?.kind === "handoff" ? modal.agentId : null;
+  const lockedHandoffValid = Boolean(lockedHandoffId && bot && isActiveBotAgent(bot, lockedHandoffId) && lockedHandoffId === params.agentId);
+  if (lockedHandoffId && !lockedHandoffValid) {
+    setModal(null);
+  }
+  const inspectedAgentId = lockedHandoffValid ? lockedHandoffId : handoffTargetId;
+  const active = useBotAgent(inspectedAgentId, host.id);
+  const activeHandle = useBotHandle(inspectedAgentId, host.id);
+  const detail = useAgentDetail(lockedHandoffValid ? activeHandle : null);
   const activeDetail = detail.agent;
   const activeRuntime = activeDetail ?? active;
   const activeStatus = activeDetail?.status ?? active?.status;
-  const threadLoading = Boolean(bot?.activeAgentId && !active && !detail.settled && !detail.error);
-  const threadError = detail.error ?? (bot?.activeAgentId && detail.settled && !activeRuntime
+  const threadLoading = Boolean(inspectedAgentId && !active && !detail.settled && !detail.error);
+  const threadError = detail.error ?? (inspectedAgentId && detail.settled && !activeRuntime
     ? "当前活跃会话不可用或已被删除，无法续命。"
     : null);
   const threadBusy = activeStatus === "running" || activeStatus === "initializing" ||
     Boolean(activeDetail?.activeTurn || activeDetail?.pendingPermissions?.length || active?.attentionReason === "permission");
   const open = navigation && ((agentId: string, serverId: string) => navigation.openAgent({ agentId, serverId }));
   const close = () => setModal(null);
+
+  async function handleCreateThread() {
+    if (!bot || creatingLock.current) return;
+    creatingLock.current = true;
+    setCreatingThread(true);
+    setThreadActionError(null);
+    setNavigationError(false);
+    try {
+      const result = await store.createThread({ id: bot.id });
+      if (open) {
+        try {
+          openBotThread(result, host.id, open, workspaceLayout);
+        } catch {
+          setThreadActionError("已创建新话题，请在线程标签中打开。");
+        }
+      }
+    } catch (failure) {
+      setThreadActionError(formatBotRpcError(failure, "创建新话题失败"));
+    } finally {
+      creatingLock.current = false;
+      setCreatingThread(false);
+    }
+  }
+
+  async function handleCloseThread(threadAgentId: string) {
+    if (!bot) return;
+    setThreadActionError(null);
+    try {
+      await store.closeThread({ id: bot.id, agentId: threadAgentId });
+    } catch (failure) {
+      setThreadActionError(formatBotRpcError(failure, "结束话题失败"));
+    }
+  }
   return <View style={{ flex: 1, minHeight: 0 }}>
     {store.loading || store.error ? <View style={{ padding: 12 }}>
       <Notice theme={theme} tone={store.error ? "danger" : "muted"}
@@ -119,22 +163,40 @@ export function BotAgentPanel({ params, theme, host, navigation, openScreen, wor
           <Button theme={theme} size="sm" variant="ghost" icon="MessageSquare" label="聊天室"
             accessibilityLabel="在独立聊天室打开"
             onPress={() => openScreen({ screenId: BOTS_SCREEN_ID, params: { botId: bot.id, view: "chatroom" } })} />
+          <Button theme={theme} size="sm" variant="ghost" icon="Plus" label="新话题"
+            accessibilityLabel="新建并发话题" busy={creatingThread}
+            disabled={creatingThread || openThreads.length >= BOT_MAX_OPEN_THREADS}
+            onPress={() => void handleCreateThread()} />
           <Button theme={theme} size="sm" variant="ghost" icon="RefreshCw" label="换线程"
-            accessibilityLabel="续命换线程" disabled={!bot.activeAgentId}
-            onPress={() => { setNavigationError(false); setModal("handoff"); }} />
+            accessibilityLabel="续命换线程" disabled={!handoffTargetId}
+            onPress={() => {
+              if (!handoffTargetId) return;
+              setNavigationError(false);
+              setThreadActionError(null);
+              setModal({ kind: "handoff", agentId: handoffTargetId });
+            }} />
         </ScrollView>
       </View>
       {navigationError && <View style={{ paddingHorizontal: 10, paddingTop: 8 }}>
         <Notice theme={theme} tone="warning" message="已换线程，请在线程标签中打开新会话。" />
       </View>}
+      {threadActionError && <View style={{ paddingHorizontal: 10, paddingTop: 8 }}>
+        <Notice theme={theme} tone="danger" message={threadActionError}>
+          <Button theme={theme} size="sm" variant="ghost" label="关闭" onPress={() => setThreadActionError(null)} />
+        </Notice>
+      </View>}
       <InspectorPane key={bot.id} bot={bot} theme={theme} hostId={host.id}
         runs={botRuns(bot, feed.runs)} readHandoff={store.readHandoff}
-        onEdit={() => setModal("edit")} openAgent={open && ((id) => open(id, host.id))}
-        openRun={(runId) => openScreen({ screenId: FACTORY_SCREEN_ID, params: { runId } })} />
-      {modal === "edit" && <BotEditorModal key={bot.id} theme={theme} hostId={host.id} bot={bot} initial={bot} onClose={close}
+        onEdit={() => setModal({ kind: "edit" })} openAgent={open && ((id) => open(id, host.id))}
+        openRun={(runId) => openScreen({ screenId: FACTORY_SCREEN_ID, params: { runId } })}
+        activeThreadId={params.agentId} creatingThread={creatingThread}
+        onCreateThread={() => void handleCreateThread()}
+        onSelectThread={open ? (id) => open(id, host.id) : undefined}
+        onCloseThread={handleCloseThread} />
+      {modal?.kind === "edit" && <BotEditorModal key={bot.id} theme={theme} hostId={host.id} bot={bot} initial={bot} onClose={close}
         onSave={async (draft) => { await store.update({ id: bot.id, patch: botDraftSchema.parse(draft) }); }}
         onDelete={async () => { await store.remove({ id: bot.id }); close(); }} />}
-      {modal === "handoff" && <HandoffModal key={bot.id} bot={bot} hostId={host.id} theme={theme} onClose={close}
+      {lockedHandoffId && lockedHandoffValid && <HandoffModal key={lockedHandoffId} bot={bot} agentId={lockedHandoffId} hostId={host.id} theme={theme} onClose={close}
         currentRuntime={activeRuntime ? {
           ...transitionBotRuntime(bot.runtime, {
             provider: activeRuntime.provider ?? undefined,

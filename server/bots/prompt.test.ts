@@ -87,3 +87,37 @@ test("long-term memory prioritizes pinned entries, budgets the whole block and d
     undefined, async () => { assert.fail("disabled memory must not load"); });
   assert.ok(!disabled?.appendSystemPrompt?.some((chunk) => chunk.startsWith(BOT_MEMORY_MARKER)));
 });
+
+test("skips long-term memory injection for ended threads while keeping it for open and new threads", async () => {
+  const { BOT_MEMORY_MARKER } = await import("./prompt");
+  const items = [
+    { id: "m1", category: "notes", source: "user" as const, pinned: false, content: "remember",
+      createdAt: date, updatedAt: date },
+  ];
+  const threadedBot = {
+    ...bot,
+    threads: [
+      { agentId: "open-agent", workspaceId: "workspace", createdAt: date, endedAt: null },
+      { agentId: "ended-agent", workspaceId: "workspace", createdAt: date, endedAt: date },
+    ],
+  };
+
+  const endedRes = await appendBotPrompt(
+    { ...request, agentId: "ended-agent" },
+    async () => [threadedBot],
+    undefined,
+    async () => { assert.fail("ended thread must not load memory"); },
+  );
+  assert.ok(endedRes?.appendSystemPrompt?.some((chunk) => chunk.includes(BOT_PROMPT_MARKER)));
+  assert.ok(!endedRes?.appendSystemPrompt?.some((chunk) => chunk.startsWith(BOT_MEMORY_MARKER)));
+
+  for (const agentId of ["open-agent", "brand-new-agent"]) {
+    const res = await appendBotPrompt(
+      { ...request, agentId },
+      async () => [threadedBot],
+      undefined,
+      async () => items,
+    );
+    assert.ok(res?.appendSystemPrompt?.some((chunk) => chunk.startsWith(BOT_MEMORY_MARKER)));
+  }
+});

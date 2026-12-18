@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { defineAgentTool, type AgentToolContext, type PluginServerContext } from "@getpaseo/plugin/server";
 import { z } from "zod";
 import {
-  BOT_ID_METADATA_KEY, BOT_MEMORY_LIMIT, botIdSchema, botMemoryEditSchema, isExcludedBotSession,
+  BOT_ID_METADATA_KEY, BOT_MEMORY_LIMIT, botIdSchema, botMemoryEditSchema, isActiveBotAgent, isExcludedBotSession,
   deleteBotMemoryRpc, listBotMemoryRpc, upsertBotMemoryRpc, watchBotMemorySubscription,
   type BotMemoryItem, type BotRecord,
 } from "../../shared/bots";
@@ -19,7 +19,7 @@ function inspectMemory(text: string) {
 
 function memoryBot(bots: BotRecord[], id: string, agentId?: string) {
   const bot = bots.find((entry) => entry.id === id);
-  if (!bot || (agentId && bot.activeAgentId !== agentId)) throw new Error("当前会话无权访问 Bot 记忆");
+  if (!bot || (agentId && !isActiveBotAgent(bot, agentId))) throw new Error("当前会话无权访问 Bot 记忆");
 }
 
 export class BotMemory {
