@@ -196,7 +196,7 @@ export function isTerminalRun(run: Pick<FactoryRun, "phase" | "status">): boolea
 
 type DeliveryPresentation = { label: string; detail: string; active: boolean };
 type DeliveryState = Pick<FactoryRun, "phase" | "status"> &
-  Partial<Pick<FactoryRun, "events" | "delivery" | "repos" | "cleanupReceipts" |
+  Partial<Pick<FactoryRun, "stopAt" | "events" | "delivery" | "repos" | "cleanupReceipts" |
     "preview" | "prUrl" | "prNumber" | "remoteActivity" | "lastError" | "legacyRemoteRecovery" | "remoteDelivery">>;
 
 const REMOTE_DRIFT_RESET_KINDS: ReadonlySet<string> = new Set([
@@ -1761,20 +1761,7 @@ export function buildArtifactStats(
               : checksPassed > 0
                 ? "success"
                 : "warning";
-    roleLabel =
-      blockerCount > 0
-        ? `${blockerCount} 阻塞`
-        : checksFailed > 0
-          ? "检查未通过"
-          : isExternallyMerged
-            ? "PR 已合并"
-            : isExternallyClosed
-              ? "PR 已关闭"
-              : isAwaitingPrMerge
-                ? "待合 PR"
-                : checksPassed > 0
-                  ? reviewReadinessLabel(run)
-                  : "未检查";
+    roleLabel = reviewReadinessLabel(run);
   } else if (run.status === "running") {
     dotTone = "info";
     if (run.activeSlot === "planner") {

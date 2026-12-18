@@ -1702,7 +1702,7 @@ export function FactoryArtifactBench({
             label="PR 评审与合并"
             value={
               prUrl
-                ? `${prPlatform === "gitea" ? "Gitea" : prPlatform === "github" ? "GitHub" : "PR"}${prNumber ? ` #${prNumber}` : ""} · ${run.delivery?.merged ? (run.delivery.prMergedBy === "external" ? "外部已合并" : "已自动合并") : run.delivery?.prState === "closed" ? "已关闭未合并" : run.delivery?.prState === "draft" ? "草稿" : "打开"} ↗`
+                ? `${prPlatform === "gitea" ? "Gitea" : prPlatform === "github" ? "GitHub" : "PR"}${prNumber ? ` #${prNumber}` : ""} · ${run.delivery?.merged ? (run.delivery.prMergedBy === "external" ? "外部已合并" : "已合并") : run.delivery?.prState === "closed" ? "已关闭未合并" : run.delivery?.prState === "draft" ? "草稿" : "打开"} ↗`
                 : prNumber
                   ? `PR #${prNumber} · 暂无可用链接`
                   : deliveryPolicy.stopAt === "merge" && feed.settings.autoMergePr && run.autoMergePr !== false
@@ -2489,7 +2489,7 @@ export function FactoryArtifactBench({
               {run.archivedAt
                 ? `已归档 · ${run.phase === "done" ? "任务已完成" : "任务已丢弃"}`
                 : prUrl
-                  ? `${run.delivery?.merged ? (run.delivery.prMergedBy === "external" ? "PR 已外部合并：" : "PR 已自动合并：") : "PR："}${prNumber ? `#${prNumber} ` : ""}${prUrl}`
+                  ? `${run.delivery?.merged ? (run.delivery.prMergedBy === "external" ? "PR 已外部合并：" : "PR 已合并：") : "PR："}${prNumber ? `#${prNumber} ` : ""}${prUrl}`
                   : run.phase === "done"
                     ? "任务已完成"
                     : "任务已丢弃"}
