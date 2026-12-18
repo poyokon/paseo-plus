@@ -10,7 +10,7 @@ import { Icon } from "@getpaseo/plugin/client/ui";
 import { memo, useCallback, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import type { SidebarGroupingMode } from "../../shared/sidebar-view";
-import { font, radius, space, statusInfoColor } from "../ui/tokens";
+import { font, radius, space, statusInfoColor, stroke } from "../ui/tokens";
 import {
   formatWorkspaceDiffStat,
   formatWorkspaceRowLabels,
@@ -531,6 +531,26 @@ export const WorkspaceItemRow = memo(function WorkspaceItemRow({
   const metaText = metaParts.join(" · ");
   const visibleDiffStat = showDiffStat ? formatWorkspaceDiffStat(workspace.diffStat) : null;
   const labelSummary = formatWorkspaceRowLabels(workspace.labels);
+  const urgentStatus = isUrgentFailed ? "出错" : isUrgentInput ? "待确认" : null;
+  const accessibilityLabel = [
+    `打开工作区 ${title}`,
+    labelSummary.visible.length > 0 ? `标签 ${labelSummary.visible.join("、")}` : null,
+    labelSummary.overflowCount > 0 ? `另有 ${labelSummary.overflowCount} 个标签` : null,
+    urgentStatus ? `状态 ${urgentStatus}` : null,
+  ].filter(Boolean).join("，");
+  const labelPillStyle = {
+    paddingHorizontal: space.xs,
+    paddingVertical: 1,
+    borderRadius: radius.small,
+    backgroundColor: active || rowHovered ? colors.surface0 : colors.surface1,
+    borderWidth: stroke.none,
+  };
+  const labelTextStyle = {
+    color: colors.foregroundMuted,
+    fontSize: font.small,
+    fontWeight: "500",
+    lineHeight: 16,
+  } as const;
   const leftPadding = nested ? 9 : 12;
   const actionButtonSize = compact ? 32 : 26;
 
@@ -566,7 +586,7 @@ export const WorkspaceItemRow = memo(function WorkspaceItemRow({
 
       <Pressable
         accessibilityRole="button"
-        accessibilityLabel={`打开工作区 ${title}`}
+        accessibilityLabel={accessibilityLabel}
         onPress={openWorkspace}
         onLongPress={handleTogglePin}
         onHoverIn={() => setRowHovered(true)}
@@ -590,7 +610,8 @@ export const WorkspaceItemRow = memo(function WorkspaceItemRow({
             <Text
               numberOfLines={1}
               style={{
-                flexShrink: 1,
+                flex: 1,
+                minWidth: 0,
                 color: colors.foreground,
                 fontSize: font.body,
                 lineHeight: 20,
@@ -605,9 +626,9 @@ export const WorkspaceItemRow = memo(function WorkspaceItemRow({
                   flexDirection: "row",
                   alignItems: "center",
                   gap: space.xs,
-                  maxWidth: "45%",
+                  maxWidth: urgentStatus ? "30%" : "40%",
                   minWidth: 0,
-                  flexShrink: 1,
+                  flexShrink: 0,
                   overflow: "hidden",
                 }}
               >
@@ -615,24 +636,15 @@ export const WorkspaceItemRow = memo(function WorkspaceItemRow({
                   <View
                     key={label.toLowerCase()}
                     style={{
+                      ...labelPillStyle,
                       maxWidth: 108,
-                      paddingHorizontal: 5,
-                      paddingVertical: 1,
-                      borderRadius: 4,
-                      backgroundColor: active ? colors.surface0 : colors.surface1,
-                      borderWidth: 1,
-                      borderColor: colors.border,
+                      minWidth: 0,
                       flexShrink: 1,
                     }}
                   >
                     <Text
                       numberOfLines={1}
-                      style={{
-                        color: colors.foregroundMuted,
-                        fontSize: font.small,
-                        fontWeight: "500",
-                        lineHeight: 16,
-                      }}
+                      style={labelTextStyle}
                     >
                       {label}
                     </Text>
@@ -641,22 +653,14 @@ export const WorkspaceItemRow = memo(function WorkspaceItemRow({
                 {labelSummary.overflowCount > 0 ? (
                   <View
                     style={{
-                      paddingHorizontal: 5,
-                      paddingVertical: 1,
-                      borderRadius: 4,
-                      backgroundColor: active ? colors.surface0 : colors.surface1,
-                      borderWidth: 1,
-                      borderColor: colors.border,
+                      ...labelPillStyle,
                       flexShrink: 0,
                     }}
                   >
                     <Text
                       numberOfLines={1}
                       style={{
-                        color: colors.foregroundMuted,
-                        fontSize: font.small,
-                        fontWeight: "500",
-                        lineHeight: 16,
+                        ...labelTextStyle,
                         fontVariant: ["tabular-nums"],
                       }}
                     >
@@ -666,14 +670,14 @@ export const WorkspaceItemRow = memo(function WorkspaceItemRow({
                 ) : null}
               </View>
             ) : null}
-            {isUrgentFailed || isUrgentInput ? (
+            {urgentStatus ? (
               <View
                 style={{
                   paddingHorizontal: 5,
                   paddingVertical: 1,
                   borderRadius: 4,
-                  backgroundColor: colors.surface2,
-                  borderWidth: 1,
+                  backgroundColor: active ? colors.surface0 : colors.surface2,
+                  borderWidth: stroke.thin,
                   borderColor: isUrgentFailed ? colors.statusDanger : colors.statusWarning,
                   flexShrink: 0,
                 }}
@@ -686,7 +690,7 @@ export const WorkspaceItemRow = memo(function WorkspaceItemRow({
                     lineHeight: 16,
                   }}
                 >
-                  {isUrgentFailed ? "出错" : "待确认"}
+                  {urgentStatus}
                 </Text>
               </View>
             ) : null}
