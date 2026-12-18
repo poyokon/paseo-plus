@@ -1446,6 +1446,17 @@ test("discardRun cleans up and cancels run, and deleteRuns skips running runs wh
   const skipArchiveRunning = await runner.archiveRuns({ runIds: [started.id, "non-existent"], archived: true });
   assert.deepEqual(skipArchiveRunning.archivedIds, []);
   assert.deepEqual(skipArchiveRunning.skippedIds, [started.id, "non-existent"]);
+  assert.equal("skipped" in skipArchiveRunning, false);
+  const skipArchiveTool = await createFactoryTools(runner.getToolHandlers())
+    .autopilotTools.find(({ name }) => name === "factory_archive_runs")!
+    .execute({ runIds: [started.id, "non-existent"] }, { agent: { id: "lead-other", workspaceId: "ws-other" }, paseo } as never);
+  assert.deepEqual(
+    (JSON.parse(skipArchiveTool.text ?? "{}") as { skipped: Array<{ runId: string; reason: string }> }).skipped,
+    [
+      { runId: started.id, reason: "not_terminal" },
+      { runId: "non-existent", reason: "not_found" },
+    ],
+  );
 
   const runningNow = await runner.getRun(started.id);
   assert.ok(runningNow);
@@ -1521,6 +1532,44 @@ test("discardRun cleans up and cancels run, and deleteRuns skips running runs wh
   const restoredRes = await runner.archiveRuns({ runIds: [started.id], archived: false });
   assert.deepEqual(restoredRes.archivedIds, [started.id]);
   assert.equal(restoredRes.runs[0]!.archivedAt, null);
+
+  const archiveTool = createFactoryTools(runner.getToolHandlers()).autopilotTools.find(
+    ({ name }) => name === "factory_archive_runs",
+  )!;
+  const foreignCtx = { agent: { id: "lead-other", workspaceId: "ws-other" }, paseo } as never;
+  const toolArchive = JSON.parse(
+    (await archiveTool.execute({ runIds: [started.id, "non-existent"] }, foreignCtx)).text ?? "{}",
+  ) as {
+    ok: boolean;
+    archived: boolean;
+    archivedIds: string[];
+    skippedIds: string[];
+    skipped: Array<{ runId: string; reason: string }>;
+  };
+  assert.equal(toolArchive.ok, true);
+  assert.equal(toolArchive.archived, true);
+  assert.deepEqual(toolArchive.archivedIds, [started.id]);
+  assert.deepEqual(toolArchive.skipped, [{ runId: "non-existent", reason: "not_found" }]);
+
+  const toolArchiveAgain = JSON.parse(
+    (await archiveTool.execute({ runIds: [started.id] }, foreignCtx)).text ?? "{}",
+  ) as { archivedIds: string[]; skipped: Array<{ runId: string; reason: string }> };
+  assert.deepEqual(toolArchiveAgain.archivedIds, []);
+  assert.deepEqual(toolArchiveAgain.skipped, [{ runId: started.id, reason: "already_archived" }]);
+  assert.ok((await reloadedStore.load()).find((item) => item.id === started.id)?.archivedAt);
+
+  const toolRestore = JSON.parse(
+    (await archiveTool.execute({ runIds: [started.id], archived: false }, foreignCtx)).text ?? "{}",
+  ) as { archivedIds: string[]; skipped: Array<{ runId: string; reason: string }> };
+  assert.deepEqual(toolRestore.archivedIds, [started.id]);
+  assert.deepEqual(toolRestore.skipped, []);
+  assert.equal((await reloadedStore.load()).find((item) => item.id === started.id)?.archivedAt, null);
+
+  const toolRestoreAgain = JSON.parse(
+    (await archiveTool.execute({ runIds: [started.id], archived: false }, foreignCtx)).text ?? "{}",
+  ) as { archivedIds: string[]; skipped: Array<{ runId: string; reason: string }> };
+  assert.deepEqual(toolRestoreAgain.archivedIds, []);
+  assert.deepEqual(toolRestoreAgain.skipped, [{ runId: started.id, reason: "not_archived" }]);
 
   const deleted = await runner.deleteRuns({ runIds: [started.id] });
   assert.deepEqual(deleted.deletedIds, [started.id]);
