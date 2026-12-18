@@ -51,7 +51,9 @@ test("validates avatar and safe IDs, project scopes, provider selection", () => 
 });
 
 test("Bot settings default to native conversation and automatic project placement", () => {
-  assert.deepEqual(botsSettings.schema.parse({}), { openMode: "native", workspaceRoot: "", projectId: null });
+  assert.deepEqual(botsSettings.schema.parse({}), {
+    openMode: "native", projectMode: "per_bot", workspaceRoot: "", projectId: null,
+  });
 });
 
 test("multi-thread helpers, thread schema extensions, and RPC contracts", () => {

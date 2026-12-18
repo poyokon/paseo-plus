@@ -9,6 +9,7 @@ export const botsSettings = defineSettings({
   version: 1,
   schema: z.object({
     openMode: z.enum(["native", "chatroom"]).default("native"),
+    projectMode: z.enum(["per_bot", "shared"]).default("per_bot"),
     workspaceRoot: z.string().trim().default(""),
     projectId: z.string().trim().nullable().default(null),
   }),
@@ -18,6 +19,7 @@ export const DEFAULT_BOTS_SETTINGS = botsSettings.schema.parse({});
 export type BotsSettingsValues = typeof DEFAULT_BOTS_SETTINGS;
 
 export const BOT_ID_METADATA_KEY = "paseo-plus.bot-id";
+export const BOT_TOPIC_WORKSPACE_METADATA_KEY = "paseo-plus.bot-topic-workspace";
 export const BOT_HANDOFF_METADATA_KEY = "paseo-plus.bot-handoff";
 export const BOT_HANDOFF_MARKER = "[paseo-plus:bot-handoff]";
 export const BOT_PROMPT_MARKER = "[paseo-plus:bot]";

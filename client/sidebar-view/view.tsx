@@ -1,15 +1,21 @@
-import { BOT_ID_METADATA_KEY } from "../../shared/bots";
-import { botOnlyWorkspaceKeys, botOwnerIds } from "../bots/model";
+import { BOT_ID_METADATA_KEY, botsSettings } from "../../shared/bots";
+import {
+  botOnlyWorkspaceKeys,
+  botOwnerIds,
+  buildBotProjectDisplayNameIndex,
+  resolveBotProjectDisplayName,
+} from "../bots/model";
 import { BotsSection } from "../bots/sidebar-section";
 import { useBots } from "../bots/store";
 import { Button, SearchField, SegmentedControl } from "../ui/primitives";
 import { font, radius, space } from "../ui/tokens";
-import type { WorkspaceIndicator } from "@getpaseo/plugin";
+import type { PluginProjectSnapshot, WorkspaceIndicator } from "@getpaseo/plugin";
 import {
   useAgents,
   useHosts,
   usePaseo,
   useProjects,
+  useSettings,
   useWorkspaces,
   type PluginClientContext,
   type PluginSidebarViewProps,
@@ -233,6 +239,7 @@ export function GroupedSidebarView(view: PluginSidebarViewProps & Pick<
   const toast = useToast();
   const device = useSidebarDeviceState();
   const bots = useBots();
+  const botSettings = useSettings(botsSettings);
   const {
     groupingMode,
     collapsedGroups,
@@ -549,11 +556,28 @@ export function GroupedSidebarView(view: PluginSidebarViewProps & Pick<
     [recentCandidateWorkspaces],
   );
 
+  const botWorkspaceRoot = botSettings.status === "ready" ? botSettings.values.workspaceRoot : null;
+  const botProjectIndex = useMemo(
+    () => buildBotProjectDisplayNameIndex(bots.bots, botWorkspaceRoot),
+    [bots.bots, botWorkspaceRoot],
+  );
+  const withBotProjectDisplayName = (
+    project: Pick<PluginProjectSnapshot, "hostId" | "displayName" | "rootPath">,
+  ) => {
+    const displayName = resolveBotProjectDisplayName(project, botProjectIndex, bots.hostId);
+    return displayName === project.displayName ? project : { ...project, displayName };
+  };
+
   const projectGroups = useProjects({
     hosts: hostFilter,
-    orderBy: (left, right) => compareProjectsForMode(left, right, groupingMode),
+    orderBy: (left, right) =>
+      compareProjectsForMode(
+        withBotProjectDisplayName(left),
+        withBotProjectDisplayName(right),
+        groupingMode,
+      ),
     groupBy: (project) => {
-      const info = parseProjectGroup(project, groupingMode);
+      const info = parseProjectGroup(withBotProjectDisplayName(project), groupingMode);
       return { key: info.groupKey, title: info.groupTitle };
     },
   });
@@ -561,7 +585,18 @@ export function GroupedSidebarView(view: PluginSidebarViewProps & Pick<
   const matchedProjectRefs = useProjects({
     hosts: hostFilter,
     where: (project) =>
-      isSearching && matchesProjectQuery(project, groupingMode, searchTerms),
+      isSearching &&
+      matchesProjectQuery(withBotProjectDisplayName(project), groupingMode, searchTerms),
+  });
+
+  const botProjectDisplayNameGroups = useProjects({
+    hosts: bots.hostId && botProjectIndex.labelsById.size > 0 ? [bots.hostId] : [],
+    where: (project) =>
+      resolveBotProjectDisplayName(project, botProjectIndex, bots.hostId) !== project.displayName,
+    groupBy: (project) => ({
+      key: project.ref.key,
+      title: resolveBotProjectDisplayName(project, botProjectIndex, bots.hostId),
+    }),
   });
 
   const pinnedWorkspaces = useWorkspaces({
@@ -734,6 +769,16 @@ export function GroupedSidebarView(view: PluginSidebarViewProps & Pick<
     () => new Set(matchedProjectRefs.map((ref) => ref.key)),
     [matchedProjectRefs],
   );
+
+  const projectDisplayNameByKey = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const group of botProjectDisplayNameGroups) {
+      if (group.title) {
+        map.set(group.key, group.title);
+      }
+    }
+    return map;
+  }, [botProjectDisplayNameGroups]);
 
   const projection = useMemo(
     () =>
@@ -966,6 +1011,7 @@ export function GroupedSidebarView(view: PluginSidebarViewProps & Pick<
                 >
                   <ProjectHeaderRow
                     reference={projectEntry.ref}
+                    displayNameOverride={projectDisplayNameByKey.get(projectEntry.ref.key)}
                     groupingMode={groupingMode}
                     workspaceCount={emptyMode ? 0 : projectEntry.workspaces.length}
                     pinnedCount={projectEntry.pinnedCount}

@@ -10,14 +10,20 @@ after(() => loader.deregister());
 const { BotService } = await import("./service");
 const { BotStore } = await import("./store");
 const { appendBotPrompt } = await import("./prompt");
-const { BOT_HANDOFF_METADATA_KEY, BOT_HANDOFF_MARKER, BOT_ID_METADATA_KEY } = await import("../../shared/bots");
+const {
+  BOT_HANDOFF_METADATA_KEY, BOT_HANDOFF_MARKER, BOT_ID_METADATA_KEY, BOT_TOPIC_WORKSPACE_METADATA_KEY,
+  botsSettings,
+} = await import("../../shared/bots");
 
-async function fixture(t: TestContext) {
+async function fixture(t: TestContext, options: { projectMode?: "per_bot" | "shared" } = {}) {
   const root = await mkdtemp(join(tmpdir(), "bot-handoff-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const file = join(root, "bots.json");
   const store = new BotStore(file, root);
   const service = new BotService(store, {
+    ...(options.projectMode
+      ? { readSettings: async () => botsSettings.schema.parse({ projectMode: options.projectMode }) }
+      : {}),
     summarize: async () => { throw new Error("unavailable"); },
     factorySummary: async () => "- run-1 · Preview",
   });
@@ -26,14 +32,25 @@ async function fixture(t: TestContext) {
     persona: { systemPrompt: "", tone: "" }, scope: { mode: "home_only", projectIds: [] },
     runtime: { provider: "codex", model: "old" },
   });
-  const old = {
+  const old: {
+    id: string; workspaceId: string; provider: string; model: string; status: string; archivedAt?: string;
+    metadata: Record<string, string>; lastUsage: { contextWindowUsedTokens: number; contextWindowMaxTokens: number };
+  } = {
     id: "old", workspaceId: "old-workspace", provider: "codex", model: "old", status: "idle",
     metadata: { [BOT_ID_METADATA_KEY]: bot.id }, lastUsage: { contextWindowUsedTokens: 85, contextWindowMaxTokens: 100 },
   };
   const agents = new Map<string, typeof old>([[old.id, old]]);
+  const workspaces = new Map<string, {
+    id: string; projectId: string; projectRootPath?: string; workspaceDirectory?: string;
+    archivingAt?: string; metadata?: Record<string, unknown>; title?: string;
+  }>();
+  const projects: Array<{ projectId: string; projectRootPath: string }> = [];
   const archived: string[] = [];
-  const created: Array<{ agentId: string; title?: string; metadata: Record<string, string>; config: { provider: string } }> = [];
+  const archivedWorkspaces: string[] = [];
+  const created: Array<{ agentId: string; workspaceId: string; title?: string; metadata: Record<string, string>; config: { provider: string } }> = [];
+  const createdWorkspaces: Array<{ workspaceId: string; metadata: Record<string, string>; source: { path: string; projectId?: string } }> = [];
   let onCreate = async () => {};
+  let onWorkspaceArchive: ((workspaceId: string) => Promise<void>) | undefined;
   let providersSnapshot: (() => Promise<{
     entries: Array<{ provider: string; status: "ready" | "loading" | "error" | "unavailable"; enabled?: boolean }>;
   }>) | undefined;
@@ -41,25 +58,72 @@ async function fixture(t: TestContext) {
     get providers() {
       return providersSnapshot ? { snapshot: () => providersSnapshot!() } : undefined;
     },
-    agents: { ref: (id: string) => ({
-      refresh: async () => agents.has(id) ? { agent: agents.get(id)! } : null,
-      timeline: { refetch: async () => ({ entries: [{ item: { type: "user_message", text: "Keep context. Bearer synthetic-secret" } }] }) },
-      archive: async () => { archived.push(id); },
-    }) },
-    projects: { list: async () => ({ projects: [] }) },
+    agents: {
+      list: async (query?: { filter?: { includeArchived?: boolean } }) => {
+        const includeArchived = Boolean(query?.filter?.includeArchived);
+        return {
+          entries: [...agents.values()]
+            .filter((agent) => includeArchived || !agent.archivedAt)
+            .map((agent) => ({ agent })),
+          pageInfo: { hasMore: false, nextCursor: null },
+        };
+      },
+      ref: (id: string) => ({
+        refresh: async () => agents.has(id) ? { agent: agents.get(id)! } : null,
+        timeline: { refetch: async () => ({ entries: [{ item: { type: "user_message", text: "Keep context. Bearer synthetic-secret" } }] }) },
+        archive: async () => {
+          archived.push(id);
+          const target = agents.get(id);
+          if (target) target.archivedAt = new Date().toISOString();
+        },
+      }),
+    },
+    projects: { list: async () => ({ projects }) },
     workspaces: {
-      create: async (input: { workspaceId: string; metadata: Record<string, string> }) => ({ id: input.workspaceId, metadata: input.metadata }),
-      ref: () => ({ refresh: async () => null, agents: { create: async (input: typeof created[number]) => {
-        created.push(input);
-        await onCreate();
-        return { id: input.agentId };
-      } } }),
+      archive: async (id: string) => {
+        archivedWorkspaces.push(id);
+        await onWorkspaceArchive?.(id);
+        const target = workspaces.get(id);
+        if (target) target.archivingAt = new Date().toISOString();
+      },
+      create: async (input: { workspaceId: string; title?: string; metadata: Record<string, string>; source: { path: string; projectId?: string } }) => {
+        createdWorkspaces.push(input);
+        let projectId = input.source.projectId;
+        if (!projectId) {
+          projectId = `proj-${projects.length + 1}`;
+          projects.push({ projectId, projectRootPath: input.source.path });
+        }
+        const projectRootPath = projects.find((entry) => entry.projectId === projectId)?.projectRootPath ?? input.source.path;
+        const workspace = {
+          id: input.workspaceId, projectId, projectRootPath, workspaceDirectory: input.source.path,
+          title: input.title, metadata: input.metadata,
+        };
+        workspaces.set(workspace.id, workspace);
+        return workspace;
+      },
+      ref: (workspaceId: string) => ({
+        refresh: async () => workspaces.get(workspaceId) ?? null,
+        agents: { create: async (input: Omit<typeof created[number], "workspaceId">) => {
+          created.push({ ...input, workspaceId });
+          agents.set(input.agentId, {
+            ...old, id: input.agentId, workspaceId, metadata: input.metadata,
+          });
+          try {
+            await onCreate();
+          } catch (error) {
+            agents.delete(input.agentId);
+            throw error;
+          }
+          return { id: input.agentId };
+        } },
+      }),
     },
   } as unknown as Parameters<typeof service.handoff>[1];
   await store.transaction(([record]) => { record.activeAgentId = old.id; record.activeWorkspaceId = old.workspaceId; });
   return {
-    root, bot, old, agents, store, service, paseo, archived, created, file,
+    root, bot, old, agents, workspaces, projects, store, service, paseo, archived, archivedWorkspaces, created, createdWorkspaces, file,
     setOnCreate: (callback: typeof onCreate) => { onCreate = callback; },
+    setOnWorkspaceArchive: (callback?: typeof onWorkspaceArchive) => { onWorkspaceArchive = callback; },
     setProvidersSnapshot: (callback: typeof providersSnapshot) => { providersSnapshot = callback; },
   };
 }
@@ -188,4 +252,90 @@ test("handoff of a specific open topic leaves other open topics open and copies 
     f.service.handoff({ id: f.bot.id, agentId: "topic-a" }, f.paseo),
     { message: "话题不存在或已结束" },
   );
+});
+
+test("handoff of a non-active topic keeps its own workspace instead of falling into the active topic workspace", async (t) => {
+  const f = await fixture(t, { projectMode: "per_bot" });
+  const now = new Date().toISOString();
+  const botDir = join(f.root, "bot-workspaces", f.bot.id);
+  f.projects.push({ projectId: "bot-proj", projectRootPath: botDir });
+  f.workspaces.set("ws-a", {
+    id: "ws-a", projectId: "bot-proj", projectRootPath: botDir, workspaceDirectory: botDir,
+    metadata: { [BOT_ID_METADATA_KEY]: f.bot.id, [BOT_TOPIC_WORKSPACE_METADATA_KEY]: "tok-a" },
+  });
+  f.workspaces.set("ws-b", {
+    id: "ws-b", projectId: "bot-proj", projectRootPath: botDir, workspaceDirectory: botDir,
+    metadata: { [BOT_ID_METADATA_KEY]: f.bot.id, [BOT_TOPIC_WORKSPACE_METADATA_KEY]: "tok-b" },
+  });
+  f.agents.set("topic-a", { ...f.old, id: "topic-a", workspaceId: "ws-a" });
+  f.agents.set("topic-b", { ...f.old, id: "topic-b", workspaceId: "ws-b" });
+  await f.store.transaction(([record]) => {
+    record.activeAgentId = "topic-b";
+    record.activeWorkspaceId = "ws-b";
+    record.threads = [
+      { agentId: "topic-a", workspaceId: "ws-a", title: "话题 A", createdAt: now, endedAt: null },
+      { agentId: "topic-b", workspaceId: "ws-b", title: "话题 B", createdAt: now, endedAt: null },
+    ];
+  });
+
+  const result = await f.service.handoff({ id: f.bot.id, agentId: "topic-a" }, f.paseo);
+  assert.equal(result.workspaceId, "ws-a");
+  assert.equal(f.created[0].workspaceId, "ws-a");
+  assert.equal(f.createdWorkspaces.length, 0);
+});
+
+test("per_bot handoff creates a fresh topic workspace when the source workspace is unavailable and rolls back outside store.transaction", async (t) => {
+  const f = await fixture(t, { projectMode: "per_bot" });
+  const now = new Date().toISOString();
+  const botDir = join(f.root, "bot-workspaces", f.bot.id);
+  f.projects.push({ projectId: "bot-proj", projectRootPath: botDir });
+  f.workspaces.set("ws-a", {
+    id: "ws-a", projectId: "bot-proj", projectRootPath: botDir, workspaceDirectory: botDir,
+    archivingAt: now, metadata: { [BOT_ID_METADATA_KEY]: f.bot.id },
+  });
+  f.workspaces.set("ws-b", {
+    id: "ws-b", projectId: "bot-proj", projectRootPath: botDir, workspaceDirectory: botDir,
+    metadata: { [BOT_ID_METADATA_KEY]: f.bot.id },
+  });
+  f.agents.set("topic-a", { ...f.old, id: "topic-a", workspaceId: "ws-a" });
+  f.agents.set("topic-b", { ...f.old, id: "topic-b", workspaceId: "ws-b" });
+  await f.store.transaction(([record]) => {
+    record.activeAgentId = "topic-b";
+    record.activeWorkspaceId = "ws-b";
+    record.threads = [
+      { agentId: "topic-a", workspaceId: "ws-a", title: "话题 A", createdAt: now, endedAt: null },
+      { agentId: "topic-b", workspaceId: "ws-b", title: "话题 B", createdAt: now, endedAt: null },
+    ];
+  });
+
+  const result = await f.service.handoff({ id: f.bot.id, agentId: "topic-a" }, f.paseo);
+  assert.notEqual(result.workspaceId, "ws-a");
+  assert.notEqual(result.workspaceId, "ws-b");
+  const createdWs = f.workspaces.get(result.workspaceId);
+  assert.equal(createdWs?.projectId, "bot-proj");
+  assert.equal(typeof createdWs?.metadata?.[BOT_TOPIC_WORKSPACE_METADATA_KEY], "string");
+
+  f.workspaces.delete(result.workspaceId);
+  let inTransaction = 0;
+  let archiveInTx: boolean | undefined;
+  const origTx = f.store.transaction.bind(f.store);
+  f.store.transaction = (async (...args: Parameters<typeof f.store.transaction>) => {
+    inTransaction++;
+    try {
+      return await origTx(...args);
+    } finally {
+      inTransaction--;
+    }
+  }) as typeof f.store.transaction;
+  f.setOnWorkspaceArchive(async () => {
+    archiveInTx = inTransaction > 0;
+    const nested = await f.store.transaction(() => "no-deadlock");
+    assert.equal(nested, "no-deadlock");
+  });
+  f.setOnCreate(async () => {
+    throw new Error("agent boom");
+  });
+  await assert.rejects(f.service.handoff({ id: f.bot.id, agentId: result.agentId }, f.paseo), { message: "agent boom" });
+  assert.equal(f.archivedWorkspaces.length, 1);
+  assert.equal(archiveInTx, false);
 });

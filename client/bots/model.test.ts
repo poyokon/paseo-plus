@@ -5,9 +5,10 @@ import { registerLocalTs } from "../../test-support/local-ts.mjs";
 const loader = registerLocalTs();
 after(() => loader.deregister());
 const {
-  BOT_ACTION_LABELS, BOT_AUTONOMY_LABELS, botOnlyWorkspaceKeys, botOwnerIds, botStatus, formatBotRpcError,
-  formatUtcOffsetLabel, idleAdoptionBots, isAdoptable, isVisibleUnarchivedAgent, localClockToUtc, newBotDraft,
-  normalizeProviderId, sortBots, threadDisplayTitle, transitionBotRuntime, utcClockToLocal,
+  BOT_ACTION_LABELS, BOT_AUTONOMY_LABELS, botOnlyWorkspaceKeys, botOwnerIds, botProjectDisplayName, botStatus,
+  buildBotProjectDisplayNameIndex, formatBotRpcError, formatUtcOffsetLabel, idleAdoptionBots, isAdoptable,
+  isVisibleUnarchivedAgent, localClockToUtc, newBotDraft, normalizeProviderId, resolveBotProjectDisplayName, sortBots,
+  threadDisplayTitle, transitionBotRuntime, utcClockToLocal,
 } = await import("./model");
 const { BOT_DEFAULT_ACTIONS, BOT_ID_METADATA_KEY, botRecordSchema } = await import("../../shared/bots");
 
@@ -201,4 +202,148 @@ test("threadDisplayTitle prefers explicit title, strips redundant botName prefix
   assert.equal(threadDisplayTitle({ agentId: "a1" }, 2, "阿明 · 子任务"), "阿明 · 子任务");
   assert.equal(threadDisplayTitle({ agentId: "a1" }, 4, null, "阿明"), "话题 5");
   assert.equal(threadDisplayTitle({ agentId: "a1" }, 0, undefined), "话题 1");
+});
+
+test("botProjectDisplayName maps dedicated Bot projects under bots/, disambiguates prefixes, escapes slashes, and preserves unrelated projects", () => {
+  const bots = [
+    { id: "bot_aming123", name: "阿明" },
+    { id: "bot_dup111aa", name: "助手" },
+    { id: "bot_dup222bb", name: "助手" },
+  ];
+  const hostId = "host-1";
+
+  assert.equal(
+    botProjectDisplayName({ hostId, displayName: "custom-dir", rootPath: "/srv/data/bot-workspaces/bot_aming123" }, bots, hostId),
+    "bots/阿明",
+  );
+  assert.equal(
+    botProjectDisplayName({ hostId, displayName: "custom-dir", rootPath: "/srv/data/bot-workspaces/bot_aming123///" }, bots, hostId),
+    "bots/阿明",
+  );
+  assert.equal(
+    botProjectDisplayName({ hostId, displayName: "custom-dir", rootPath: "C:\\data\\bot-workspaces\\bot_aming123\\" }, bots, hostId),
+    "bots/阿明",
+  );
+  assert.equal(
+    botProjectDisplayName({ hostId, displayName: "bot_aming123", rootPath: "/srv/other/path" }, bots, hostId),
+    "bot_aming123",
+  );
+  assert.equal(
+    botProjectDisplayName({ hostId, displayName: "bot_aming123", rootPath: "/srv/data/my-bot-workspaces/bot_aming123" }, bots, hostId),
+    "bot_aming123",
+  );
+  assert.equal(
+    botProjectDisplayName({ hostId, displayName: "bot_aming123", rootPath: "/srv/custom/bot_aming123/" }, bots, hostId, "/srv/custom/"),
+    "bots/阿明",
+  );
+  assert.equal(
+    botProjectDisplayName({ hostId, displayName: "bot_aming123", rootPath: "/srv/custom/nested/bot_aming123" }, bots, hostId, "/srv/custom"),
+    "bot_aming123",
+  );
+  assert.equal(
+    botProjectDisplayName({ hostId, displayName: "bot_aming123", rootPath: "/srv/data/bot-workspaces/bot_aming123" }, bots, hostId, "/srv/custom"),
+    "bots/阿明",
+  );
+  assert.equal(
+    botProjectDisplayName({ hostId, displayName: "bot_aming123", rootPath: "" }, bots, hostId),
+    "bots/阿明",
+  );
+  assert.equal(
+    botProjectDisplayName({ hostId, displayName: "bot_aming123", rootPath: "   " }, bots, hostId),
+    "bots/阿明",
+  );
+  assert.equal(
+    botProjectDisplayName({ hostId, displayName: "bot_aming123", rootPath: null }, bots, hostId),
+    "bots/阿明",
+  );
+  assert.equal(
+    botProjectDisplayName({ hostId, displayName: "bot_aming123", rootPath: "/" }, bots, hostId),
+    "bot_aming123",
+  );
+  assert.equal(
+    botProjectDisplayName({ hostId, displayName: "poyokon/阿明", rootPath: "/srv/data/bot-workspaces/bot_aming123" }, bots, hostId),
+    "poyokon/阿明",
+  );
+  assert.equal(
+    botProjectDisplayName({ hostId, displayName: "bots/workspaces", rootPath: "/srv/data/bot-workspaces/bot_aming123" }, bots, hostId),
+    "bots/workspaces",
+  );
+
+  const dupA = botProjectDisplayName({ hostId, displayName: "bot_dup111aa", rootPath: "/srv/data/bot-workspaces/bot_dup111aa" }, bots, hostId);
+  const dupB = botProjectDisplayName({ hostId, displayName: "bot_dup222bb", rootPath: "/srv/data/bot-workspaces/bot_dup222bb" }, bots, hostId);
+  assert.notEqual(dupA, dupB);
+  assert.equal(dupA, "bots/助手 (bot_dup1)");
+  assert.equal(dupB, "bots/助手 (bot_dup2)");
+
+  const prefixBots = [{ id: "abc123", name: "助手" }, { id: "abc123456", name: "助手" }];
+  assert.equal(
+    botProjectDisplayName({ hostId, displayName: "abc123", rootPath: "/srv/bot-workspaces/abc123" }, prefixBots, hostId),
+    "bots/助手 (abc123)",
+  );
+  assert.equal(
+    botProjectDisplayName({ hostId, displayName: "abc123456", rootPath: "/srv/bot-workspaces/abc123456" }, prefixBots, hostId),
+    "bots/助手 (abc1234)",
+  );
+
+  const slashBot = { id: "slash_1111", name: "研发/助手" };
+  const slashOnlyBot = { id: "slash_only", name: "/" };
+  const blankBot = { id: "blank_1111", name: "   " };
+  assert.equal(
+    botProjectDisplayName({ hostId, displayName: "slash_1111", rootPath: "/srv/bot-workspaces/slash_1111" }, [slashBot], hostId),
+    "bots/研发／助手",
+  );
+  assert.equal(slashBot.name, "研发/助手");
+  assert.equal(
+    botProjectDisplayName({ hostId, displayName: "slash_only", rootPath: "/srv/bot-workspaces/slash_only" }, [slashOnlyBot], hostId),
+    "bots/／",
+  );
+  assert.equal(
+    botProjectDisplayName({ hostId, displayName: "blank_1111", rootPath: "/srv/bot-workspaces/blank_1111" }, [blankBot], hostId),
+    "bots/blank_1111",
+  );
+
+  const slashCollideBots = [
+    { id: "dev_aaa111", name: "研发/助手" },
+    { id: "dev_bbb222", name: "研发／助手" },
+  ];
+  const slashA = botProjectDisplayName({ hostId, displayName: "dev_aaa111", rootPath: "/srv/bot-workspaces/dev_aaa111" }, slashCollideBots, hostId);
+  const slashB = botProjectDisplayName({ hostId, displayName: "dev_bbb222", rootPath: "/srv/bot-workspaces/dev_bbb222" }, slashCollideBots, hostId);
+  assert.notEqual(slashA, slashB);
+  assert.equal(slashA, "bots/研发／助手 (dev_aa)");
+  assert.equal(slashB, "bots/研发／助手 (dev_bb)");
+
+  const duplicatedIdBots = [
+    { id: "same_id", name: "一" },
+    { id: "same_id", name: "二" },
+  ];
+  assert.equal(
+    botProjectDisplayName({ hostId, displayName: "same_id", rootPath: "" }, duplicatedIdBots, hostId),
+    "same_id",
+  );
+  assert.equal(
+    botProjectDisplayName({ hostId, displayName: "same_id", rootPath: "/srv/bot-workspaces/same_id" }, duplicatedIdBots, hostId),
+    "same_id",
+  );
+
+  const reversedIndex = buildBotProjectDisplayNameIndex([...bots].reverse());
+  assert.equal(
+    resolveBotProjectDisplayName({ hostId, displayName: "bot_dup111aa", rootPath: "/srv/data/bot-workspaces/bot_dup111aa" }, reversedIndex, hostId),
+    dupA,
+  );
+  assert.equal(
+    botProjectDisplayName({ hostId: "host-2", displayName: "bot_aming123", rootPath: "/srv/data/bot-workspaces/bot_aming123" }, bots, hostId),
+    "bot_aming123",
+  );
+  assert.equal(
+    botProjectDisplayName({ hostId, displayName: "bot_aming123", rootPath: "/srv/data/bot-workspaces/bot_aming123" }, bots, null),
+    "bot_aming123",
+  );
+  assert.equal(
+    botProjectDisplayName({ hostId, displayName: "my-bot_aming123", rootPath: "/srv/data/my-bot_aming123" }, bots, hostId),
+    "my-bot_aming123",
+  );
+  assert.equal(
+    botProjectDisplayName({ hostId, displayName: "paseo-plus", rootPath: "/srv/repos/paseo-plus" }, bots, hostId),
+    "paseo-plus",
+  );
 });

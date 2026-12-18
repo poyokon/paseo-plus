@@ -192,3 +192,113 @@ export function formatUtcOffsetLabel(offsetMinutes = new Date().getTimezoneOffse
   const minutes = abs % 60;
   return minutes === 0 ? `UTC${sign}${hours}` : `UTC${sign}${hours}:${String(minutes).padStart(2, "0")}`;
 }
+
+const DEFAULT_BOT_WORKSPACES_SUFFIX = "/bot-workspaces";
+const MIN_BOT_DISAMBIGUATION_LENGTH = 6;
+
+function normalizeBotProjectPath(rawPath: string): string {
+  return rawPath.trim().replaceAll("\\", "/").replace(/\/+/g, "/").replace(/\/+$/, "");
+}
+
+function sanitizeBotProjectLabel(name: string, id: string): string {
+  const trimmed = name.trim();
+  return trimmed ? trimmed.replaceAll("/", "／") : id;
+}
+
+export interface BotProjectDisplayNameIndex {
+  readonly labelsById: ReadonlyMap<string, string>;
+  readonly workspaceRoot: string | null;
+}
+
+export type BotProjectNameInput = {
+  readonly hostId: string;
+  readonly displayName: string;
+  readonly rootPath?: string | null;
+};
+
+export function buildBotProjectDisplayNameIndex(
+  bots: readonly Pick<BotRecord, "id" | "name">[],
+  workspaceRoot?: string | null,
+): BotProjectDisplayNameIndex {
+  const trimmedRoot = workspaceRoot?.trim() ?? "";
+  const normalizedWorkspaceRoot = trimmedRoot.length > 0 ? normalizeBotProjectPath(trimmedRoot) : null;
+  const idCounts = new Map<string, number>();
+  const labelByUniqueId = new Map<string, string>();
+  for (const bot of bots) {
+    if (bot.id.length === 0) continue;
+    idCounts.set(bot.id, (idCounts.get(bot.id) ?? 0) + 1);
+    if (!labelByUniqueId.has(bot.id)) {
+      labelByUniqueId.set(bot.id, sanitizeBotProjectLabel(bot.name, bot.id));
+    }
+  }
+  const idsByLabel = new Map<string, string[]>();
+  for (const [id, label] of labelByUniqueId) {
+    if ((idCounts.get(id) ?? 0) > 1) continue;
+    const bucket = idsByLabel.get(label);
+    if (bucket) {
+      bucket.push(id);
+    } else {
+      idsByLabel.set(label, [id]);
+    }
+  }
+  const labelsById = new Map<string, string>();
+  for (const [label, ids] of idsByLabel) {
+    if (ids.length === 1) {
+      labelsById.set(ids[0]!, `bots/${label}`);
+      continue;
+    }
+    const maxLen = Math.max(...ids.map((id) => id.length));
+    let prefixLen = MIN_BOT_DISAMBIGUATION_LENGTH;
+    while (prefixLen < maxLen) {
+      const prefixes = new Set(ids.map((id) => id.slice(0, prefixLen)));
+      if (prefixes.size === ids.length) break;
+      prefixLen += 1;
+    }
+    for (const id of ids) {
+      labelsById.set(id, `bots/${label} (${id.slice(0, prefixLen)})`);
+    }
+  }
+  return { labelsById, workspaceRoot: normalizedWorkspaceRoot };
+}
+
+export function resolveBotProjectDisplayName(
+  project: BotProjectNameInput,
+  index: BotProjectDisplayNameIndex,
+  botsHostId: string | null,
+): string {
+  if (
+    !botsHostId ||
+    project.hostId !== botsHostId ||
+    project.displayName.includes("/") ||
+    index.labelsById.size === 0
+  ) {
+    return project.displayName;
+  }
+  const rawRoot = project.rootPath?.trim() ?? "";
+  if (rawRoot.length === 0) {
+    return index.labelsById.get(project.displayName) ?? project.displayName;
+  }
+  const normalizedRoot = normalizeBotProjectPath(rawRoot);
+  const lastSlash = normalizedRoot.lastIndexOf("/");
+  if (lastSlash < 0) return project.displayName;
+  const parent = normalizedRoot.slice(0, lastSlash);
+  const leaf = normalizedRoot.slice(lastSlash + 1);
+  if (!leaf) return project.displayName;
+  const matchesWorkspaceRoot = index.workspaceRoot !== null && parent === index.workspaceRoot;
+  const matchesDefaultRoot = parent.endsWith(DEFAULT_BOT_WORKSPACES_SUFFIX);
+  if (!matchesWorkspaceRoot && !matchesDefaultRoot) return project.displayName;
+  return index.labelsById.get(leaf) ?? project.displayName;
+}
+
+export function botProjectDisplayName(
+  project: BotProjectNameInput,
+  bots: readonly Pick<BotRecord, "id" | "name">[],
+  botsHostId: string | null,
+  workspaceRoot?: string | null,
+): string {
+  return resolveBotProjectDisplayName(
+    project,
+    buildBotProjectDisplayNameIndex(bots, workspaceRoot),
+    botsHostId,
+  );
+}
