@@ -30,8 +30,9 @@ async function fixture(t: TestContext) {
     id: "old", workspaceId: "old-workspace", provider: "codex", model: "old", status: "idle",
     metadata: { [BOT_ID_METADATA_KEY]: bot.id }, lastUsage: { contextWindowUsedTokens: 85, contextWindowMaxTokens: 100 },
   };
+  const agents = new Map<string, typeof old>([[old.id, old]]);
   const archived: string[] = [];
-  const created: Array<{ agentId: string; metadata: Record<string, string>; config: { provider: string } }> = [];
+  const created: Array<{ agentId: string; title?: string; metadata: Record<string, string>; config: { provider: string } }> = [];
   let onCreate = async () => {};
   let providersSnapshot: (() => Promise<{
     entries: Array<{ provider: string; status: "ready" | "loading" | "error" | "unavailable"; enabled?: boolean }>;
@@ -41,7 +42,7 @@ async function fixture(t: TestContext) {
       return providersSnapshot ? { snapshot: () => providersSnapshot!() } : undefined;
     },
     agents: { ref: (id: string) => ({
-      refresh: async () => ({ agent: old }),
+      refresh: async () => agents.has(id) ? { agent: agents.get(id)! } : null,
       timeline: { refetch: async () => ({ entries: [{ item: { type: "user_message", text: "Keep context. Bearer synthetic-secret" } }] }) },
       archive: async () => { archived.push(id); },
     }) },
@@ -57,7 +58,7 @@ async function fixture(t: TestContext) {
   } as unknown as Parameters<typeof service.handoff>[1];
   await store.transaction(([record]) => { record.activeAgentId = old.id; record.activeWorkspaceId = old.workspaceId; });
   return {
-    root, bot, old, store, service, paseo, archived, created, file,
+    root, bot, old, agents, store, service, paseo, archived, created, file,
     setOnCreate: (callback: typeof onCreate) => { onCreate = callback; },
     setProvidersSnapshot: (callback: typeof providersSnapshot) => { providersSnapshot = callback; },
   };
@@ -154,4 +155,37 @@ test("handoff cleans up the stray handoff file when agent creation fails", async
   assert.equal((await f.store.read())[0].activeAgentId, "old");
   const handoffs = await readdir(join(f.root, "bots", f.bot.id, "handoffs")).catch(() => []);
   assert.deepEqual(handoffs, []);
+});
+
+test("handoff of a specific open topic leaves other open topics open and copies its title", async (t) => {
+  const f = await fixture(t);
+  const now = new Date().toISOString();
+  f.agents.set("topic-a", { ...f.old, id: "topic-a" });
+  f.agents.set("topic-b", { ...f.old, id: "topic-b" });
+  await f.store.transaction(([record]) => {
+    record.activeAgentId = "topic-b";
+    record.activeWorkspaceId = f.old.workspaceId;
+    record.threads = [
+      { agentId: "topic-a", workspaceId: f.old.workspaceId, title: "架构评审", createdAt: now, endedAt: null },
+      { agentId: "topic-b", workspaceId: f.old.workspaceId, title: "上线检查", createdAt: now, endedAt: null },
+    ];
+  });
+
+  const result = await f.service.handoff({ id: f.bot.id, agentId: "topic-a" }, f.paseo);
+  const topicA = result.bot.threads.find((item) => item.agentId === "topic-a");
+  const topicB = result.bot.threads.find((item) => item.agentId === "topic-b");
+  const replacement = result.bot.threads.find((item) => item.agentId === result.agentId);
+
+  assert.ok(topicA?.endedAt);
+  assert.equal(topicB?.endedAt, null);
+  assert.equal(topicB?.title, "上线检查");
+  assert.equal(replacement?.title, "架构评审");
+  assert.equal(replacement?.handoffFile, result.handoffFile);
+  assert.equal(result.bot.activeAgentId, result.agentId);
+  assert.equal(f.created[0].title, "Bot · 架构评审");
+
+  await assert.rejects(
+    f.service.handoff({ id: f.bot.id, agentId: "topic-a" }, f.paseo),
+    { message: "话题不存在或已结束" },
+  );
 });

@@ -1,6 +1,6 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import { Modal, ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
-import { useRef, useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import { Platform, Text, View } from "react-native";
 import { Button, Notice, row } from "../ui/primitives";
 import { fieldStyle, font } from "../ui/tokens";
@@ -17,16 +17,33 @@ type KeyPressNativeEvent = {
   keyCode?: number;
 };
 
-export function Composer({ theme, handle, thread, ensure, handoff, startRef }: {
+export function Composer({ theme, handle, thread, ensure, handoff, startRef, initialDraft, initialDraftVersion, onDraftChange }: {
   theme: PluginTheme; handle: BotHandle | null; thread: ReturnType<typeof useBotThread>;
   ensure(): Promise<BotHandle>; handoff?: () => void;
   startRef: React.RefObject<React.ComponentRef<typeof TextInput> | null>;
+  initialDraft?: string; initialDraftVersion?: number;
+  onDraftChange?: (draft: string, expected?: { text: string; version: number }) => number | void;
 }) {
-  const [draft, setDraft] = useState("");
+  const [draft, setDraft] = useState(initialDraft ?? "");
+  const draftRef = useRef(draft);
+  const versionRef = useRef(initialDraftVersion ?? 0);
+  const mountedRef = useRef(true);
   const [busy, setBusy] = useState<string | null>(null);
   const [confirm, setConfirm] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const locked = useRef(false);
+
+  useLayoutEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
+
+  const updateDraft = (next: string) => {
+    draftRef.current = next;
+    setDraft(next);
+    const nextVersion = onDraftChange?.(next);
+    versionRef.current = typeof nextVersion === "number" ? nextVersion : versionRef.current + 1;
+  };
 
   async function act(key: string, action: () => Promise<void>) {
     if (locked.current) return;
@@ -36,20 +53,25 @@ export function Composer({ theme, handle, thread, ensure, handoff, startRef }: {
     try {
       await action();
     } catch (failure) {
-      setError(formatBotRpcError(failure, "操作失败"));
+      if (mountedRef.current) setError(formatBotRpcError(failure, "操作失败"));
     } finally {
       locked.current = false;
-      setBusy(null);
+      if (mountedRef.current) setBusy(null);
     }
   }
 
   const send = () => {
-    const text = draft.trim();
+    const sentDraft = draft;
+    const sentVersion = versionRef.current;
+    const text = sentDraft.trim();
     if (!text) return;
     void act("send", async () => {
       const target = handle ?? await ensure();
       await target.send(text, { activeTurnBehavior: "queue" });
-      setDraft((current) => current === draft ? "" : current);
+      if (!mountedRef.current || draftRef.current !== sentDraft || versionRef.current !== sentVersion) return;
+      draftRef.current = "";
+      setDraft("");
+      onDraftChange?.("", { text: sentDraft, version: sentVersion });
     });
   };
 
@@ -71,7 +93,7 @@ export function Composer({ theme, handle, thread, ensure, handoff, startRef }: {
       </View>)}
     </ScrollView>}
     <View style={{ ...row, flexWrap: "nowrap", minWidth: 0, alignItems: "flex-end" }}>
-      <TextInput ref={startRef} multiline submitBehavior="newline" value={draft} onChangeText={setDraft}
+      <TextInput ref={startRef} multiline submitBehavior="newline" value={draft} onChangeText={updateDraft}
         onKeyPress={(event) => {
           const native = event.nativeEvent as KeyPressNativeEvent;
           if (native.isComposing || native.keyCode === 229 || native.key !== "Enter") return;

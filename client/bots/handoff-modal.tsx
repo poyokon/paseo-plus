@@ -10,9 +10,10 @@ import { formatBotRpcError, normalizeProviderId, transitionBotRuntime } from "./
 import type { Bots } from "./store";
 
 export function HandoffModal({
-  bot, hostId, theme, threadBusy, threadLoading = false, threadError = null, onRetryThread, currentRuntime, handoff, onClose,
+  bot, agentId, hostId, theme, threadBusy, threadLoading = false, threadError = null, onRetryThread, currentRuntime, handoff, onClose,
 }: {
   bot: BotRecord;
+  agentId?: string | null;
   hostId?: string;
   theme: PluginTheme;
   threadBusy: boolean;
@@ -32,12 +33,13 @@ export function HandoffModal({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const locked = useRef(false);
+  const missingTarget = !agentId;
   const threadUnavailable = threadLoading || Boolean(threadError);
-  const effectiveMode = threadUnavailable ? "keep" : mode;
-  const blocked = threadUnavailable || threadBusy;
+  const effectiveMode = missingTarget || threadUnavailable ? "keep" : mode;
+  const blocked = missingTarget || threadUnavailable || threadBusy;
 
   async function submit() {
-    if (blocked || locked.current) return;
+    if (blocked || locked.current || !agentId) return;
     const parsed = botRuntimeSchema.safeParse(effectiveMode === "edit" ? runtime : currentRuntime);
     if (!parsed.success) {
       setError("请选择或填写有效的模型服务商和模型名称。");
@@ -52,6 +54,7 @@ export function HandoffModal({
         currentRuntime.modeId !== bot.runtime.modeId;
       await handoff({
         id: bot.id,
+        agentId,
         runtime: changeRuntime ? parsed.data : undefined,
         note: note.trim().slice(0, 6000) || undefined,
         archivePrevious,
@@ -114,13 +117,14 @@ export function HandoffModal({
           <Switch value={archivePrevious} disabled={busy} accessibilityLabel="归档旧线程" onValueChange={setArchive} />
           <Text style={{ color: theme.colors.foreground }}>归档旧线程</Text>
         </View>
-        {threadLoading && <Notice theme={theme} tone="info" message="正在加载会话状态…" />}
-        {!threadLoading && threadError && (
+        {missingTarget && <Notice theme={theme} tone="danger" message="当前话题已失效或未选中，无法续命换线程。" />}
+        {!missingTarget && threadLoading && <Notice theme={theme} tone="info" message="正在加载会话状态…" />}
+        {!missingTarget && !threadLoading && threadError && (
           <Notice theme={theme} tone="danger" message={threadError}>
             {onRetryThread && <Button theme={theme} size="sm" label="重试" disabled={busy} onPress={onRetryThread} />}
           </Notice>
         )}
-        {!threadLoading && !threadError && threadBusy && <Notice theme={theme} tone="warning" message="请等待当前回复及审批完成后再续命。" />}
+        {!missingTarget && !threadLoading && !threadError && threadBusy && <Notice theme={theme} tone="warning" message="请等待当前回复及审批完成后再续命。" />}
         {error && <Notice theme={theme} tone="danger" message={error} />}
         <View style={row}>
           <Button

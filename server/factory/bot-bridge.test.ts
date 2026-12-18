@@ -9,7 +9,7 @@ import { registerLocalTs } from "../../test-support/local-ts.mjs";
 
 const loader = registerLocalTs();
 after(() => loader.deregister());
-const { BOT_ID_METADATA_KEY, botRecordSchema } = await import("../../shared/bots");
+const { BOT_ID_METADATA_KEY, botRecordSchema, isActiveBotAgent } = await import("../../shared/bots");
 const { DEFAULT_FACTORY_SETTINGS, FactoryRunSchema } = await import("../../shared/factory");
 const { BotService } = await import("../bots/service");
 const { BotStore } = await import("../bots/store");
@@ -82,7 +82,13 @@ test("adopt claims only unowned open runs, and handoff rebinds controls and pend
   assert.equal(runs.find(({ id }) => id === "bot-run")?.originBotId, bot.id);
   assert.equal(runs.find(({ id }) => id === "completed")?.originBotId, null);
   assert.equal(runs.find(({ id }) => id === "other-owner")?.originBotId, "other");
-  await botStore.transaction(([record]) => { record.activeAgentId = "new"; record.activeWorkspaceId = "ws-new"; });
+  await botStore.transaction(([record]) => {
+    for (const thread of record.threads) {
+      if (thread.agentId === "old") thread.endedAt = now();
+    }
+    record.activeAgentId = "new";
+    record.activeWorkspaceId = "ws-new";
+  });
 
   const control = { runId: botRun.id, action: "retry", expectedRevision: 99 } as const;
   await assert.rejects(runner.handleConversationAction({ ...control, originAgentId: "old", originWorkspaceId: "ws-old" }, paseo),
@@ -319,7 +325,7 @@ test("factory_launch_autopilot enforces Bot project scope across manual, automat
   const handedOffBot: BotRecord = {
     ...selectedBot,
     activeAgentId: "new-lead",
-    threads: [{ agentId: "lead", workspaceId: "ws-lead", createdAt: now() }],
+    threads: [{ agentId: "lead", workspaceId: "ws-lead", createdAt: now(), endedAt: null }],
   };
   const inactiveHost = setup({
     bot: handedOffBot,
@@ -333,8 +339,9 @@ test("factory_launch_autopilot enforces Bot project scope across manual, automat
   assert.equal((await inactiveHost.run({ projectIds: ["proj-a"] })).isError, undefined);
   assert.deepEqual(inactiveHost.launches, [undefined]);
 
-  const ownerDenied = "无法确认当前 Bot 会话的归属或项目范围，请通过该 Bot 的最新会话重试。";
+  const ownerDenied = "该话题已结束或无法确认归属，请通过该 Bot 的活跃话题重试。";
   const unresolvedCases: Array<[BotRecord, Record<string, unknown>]> = [
+    [{ ...selectedBot, activeAgentId: "new-lead", threads: [{ agentId: "lead", workspaceId: "ws-lead", createdAt: now(), endedAt: now() }] }, { [BOT_ID_METADATA_KEY]: selectedBot.id }],
     [{ ...selectedBot, activeAgentId: null, threads: [{ agentId: "lead", workspaceId: "ws-lead", createdAt: now() }] }, { [BOT_ID_METADATA_KEY]: selectedBot.id }],
     [handedOffBot, { [BOT_ID_METADATA_KEY]: "deleted-bot" }],
     [{ ...selectedBot, activeAgentId: "new-lead", threads: [{ agentId: "other-thread", workspaceId: "ws-other", createdAt: now() }] }, { [BOT_ID_METADATA_KEY]: selectedBot.id }],
@@ -433,4 +440,160 @@ test("runner re-enforces Bot project scope when a project group expands after to
   assert.equal(vanishedRes.text, "无法确认当前 Bot 会话的归属或项目范围，请通过该 Bot 的最新会话重试。");
   assert.equal(probed, 0);
   await runner.close();
+});
+
+test("second open thread can launch and control Bot runs while an ended thread is rejected", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "bot-factory-mt-"));
+  const store = new FactoryStore(join(dir, "runs.json"));
+  const run = { ...makeRun("mt-run", "lead-1"), originBotId: draft.id };
+  await store.save([run]);
+  const bot: BotRecord = {
+    ...draft,
+    activeAgentId: "lead-1",
+    activeWorkspaceId: "ws-lead-1",
+    scope: { mode: "all_projects", projectIds: [] },
+    threads: [
+      { agentId: "lead-1", workspaceId: "ws-lead-1", createdAt: now(), endedAt: null },
+      { agentId: "lead-2", workspaceId: "ws-lead-2", createdAt: now(), endedAt: null },
+      { agentId: "lead-ended", workspaceId: "ws-lead-ended", createdAt: now(), endedAt: now() },
+    ],
+  };
+  const autonomy = createBotAutonomy();
+  const bots = {
+    autonomy,
+    resolveBotForAgent: async (id: string) => (isActiveBotAgent(bot, id) ? bot : undefined),
+    resolveActiveAgentForBot: async (id: string) => (id === bot.id ? bot : undefined),
+  };
+  const runner = new FactoryRunner({ store, now, bots, settings: async () => DEFAULT_FACTORY_SETTINGS });
+  t.after(async () => { await runner.close(); await rm(dir, { recursive: true, force: true }); });
+  const paseo = {} as AgentToolContext["paseo"];
+
+  const control = { runId: run.id, action: "retry", expectedRevision: 99 } as const;
+  await assert.rejects(
+    runner.handleConversationAction({ ...control, originAgentId: "lead-2", originWorkspaceId: "ws-lead-2" }, paseo),
+    /任务状态已变更/,
+  );
+  await assert.rejects(
+    runner.handleConversationAction({ ...control, originAgentId: "lead-ended", originWorkspaceId: "ws-lead-ended" }, paseo),
+    /当前活跃线程/,
+  );
+
+  const handlers = runner.getToolHandlers();
+  const launches: Array<{ source: string; originBotId?: string }> = [];
+  handlers.autopilot!.onLaunchAutopilot = async (input) => {
+    launches.push({ source: input.sourceAgentId, originBotId: input.originBotId });
+    return { ...makeRun("new-mt-run", input.sourceAgentId), originBotId: input.originBotId ?? null };
+  };
+  const tools = createFactoryTools(handlers).autopilotTools;
+  const invoke = (agentId: string, toolName: string, input: unknown) =>
+    tools.find(({ name }) => name === toolName)!.execute(input, {
+      agent: { id: agentId, workspaceId: "ws-" + agentId, metadata: { [BOT_ID_METADATA_KEY]: bot.id } },
+      paseo: { workspaces: { ref: (id: string) => ({ refresh: async () => ({ id, projectId: "project" }) }) } },
+    } as unknown as AgentToolContext);
+
+  const launchInput = { title: "Build", requirement: "Build", planSummary: "Plan", steps: ["Work"], acceptance: ["Check"], projectIds: ["project"] };
+  assert.equal((await invoke("lead-2", "factory_launch_autopilot", launchInput)).isError, undefined);
+  assert.deepEqual(launches, [{ source: "lead-2", originBotId: bot.id }]);
+
+  const openControl = await invoke("lead-2", "factory_control", { runId: run.id, expectedRevision: 99, action: "retry" });
+  assert.equal(openControl.isError, true);
+  assert.match(openControl.text ?? "", /任务状态已变更/);
+
+  const endedLaunch = await invoke("lead-ended", "factory_launch_autopilot", launchInput);
+  assert.equal(endedLaunch.isError, true);
+  assert.match(endedLaunch.text ?? "", /该话题已结束或无法确认归属/);
+
+  const endedControl = await invoke("lead-ended", "factory_control", { runId: run.id, expectedRevision: 99, action: "retry" });
+  assert.equal(endedControl.isError, true);
+  assert.doesNotMatch(endedControl.text ?? "", /任务状态已变更/);
+});
+
+test("notification routing prefers originAgentId when open and falls back to activeAgentId when ended", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "bot-factory-notify-"));
+  const store = new FactoryStore(join(dir, "runs.json"));
+  const storage = createFileConversationNotificationStorage(join(dir, "notifications.json"));
+  const openRun = { ...makeRun("run-open", "topic-a"), originBotId: draft.id };
+  const endedRun = { ...makeRun("run-ended", "topic-ended"), originBotId: draft.id };
+  await store.save([openRun, endedRun]);
+  const queue = new ConversationNotificationQueue({ storage, now, send: async () => "deferred" });
+  for (const run of [openRun, endedRun]) {
+    await queue.enqueue(
+      { originAgentId: run.originAgentId!, runId: run.id, revision: run.revision, event: "needs_decision" },
+      { deliverNow: false },
+    );
+  }
+  await queue.close();
+
+  const bot: BotRecord = {
+    ...draft,
+    activeAgentId: "topic-b",
+    activeWorkspaceId: "ws-topic-b",
+    threads: [
+      { agentId: "topic-a", workspaceId: "ws-topic-a", createdAt: now(), endedAt: null },
+      { agentId: "topic-b", workspaceId: "ws-topic-b", createdAt: now(), endedAt: null },
+      { agentId: "topic-ended", workspaceId: "ws-topic-ended", createdAt: now(), endedAt: now() },
+    ],
+  };
+  const autonomy = createBotAutonomy();
+  const bots = {
+    autonomy,
+    resolveBotForAgent: async (id: string) => (isActiveBotAgent(bot, id) ? bot : undefined),
+    resolveActiveAgentForBot: async (id: string) => (id === bot.id ? bot : undefined),
+  };
+  const runner = new FactoryRunner({
+    store, now, bots, conversationNotificationStorage: storage,
+    settings: async () => DEFAULT_FACTORY_SETTINGS,
+  });
+  t.after(async () => { await runner.close(); await rm(dir, { recursive: true, force: true }); });
+  const sent: Array<{ id: string; message: string }> = [];
+  const paseo = {
+    agents: {
+      ref: (id: string) => ({
+        refresh: async () => ({ agent: { id, status: "idle", workspaceId: "ws-" + id, metadata: {} } }),
+        send: async (message: string) => { sent.push({ id, message }); },
+      }),
+    },
+  } as unknown as AgentToolContext["paseo"];
+
+  await runner.flushConversationNotifications(paseo);
+  assert.deepEqual(sent.map(({ id }) => id).sort(), ["topic-a", "topic-b"]);
+  assert.match(sent.find(({ id }) => id === "topic-a")!.message, /run-open/);
+  assert.match(sent.find(({ id }) => id === "topic-b")!.message, /run-ended/);
+
+  const hookDir = await mkdtemp(join(tmpdir(), "bot-factory-notify-hook-"));
+  const hookStore = new FactoryStore(join(hookDir, "runs.json"));
+  const hookStorage = createFileConversationNotificationStorage(join(hookDir, "notifications.json"));
+  await hookStore.save([openRun]);
+  const hookQueue = new ConversationNotificationQueue({ storage: hookStorage, now, send: async () => "deferred" });
+  await hookQueue.enqueue(
+    { originAgentId: openRun.originAgentId!, runId: openRun.id, revision: openRun.revision, event: "needs_decision" },
+    { deliverNow: false },
+  );
+  await hookQueue.close();
+  const hookCalls: Array<[string, string | null | undefined]> = [];
+  const hookRunner = new FactoryRunner({
+    store: hookStore,
+    now,
+    bots: {
+      ...bots,
+      resolveTargetAgentForRun: async (botId, originAgentId) => {
+        hookCalls.push([botId, originAgentId]);
+        return { bot, agentId: "topic-b" };
+      },
+    },
+    conversationNotificationStorage: hookStorage,
+    settings: async () => DEFAULT_FACTORY_SETTINGS,
+  });
+  t.after(async () => { await hookRunner.close(); await rm(hookDir, { recursive: true, force: true }); });
+  const hookSent: string[] = [];
+  await hookRunner.flushConversationNotifications({
+    agents: {
+      ref: (id: string) => ({
+        refresh: async () => ({ agent: { id, status: "idle", workspaceId: "ws-" + id, metadata: {} } }),
+        send: async () => { hookSent.push(id); },
+      }),
+    },
+  } as unknown as AgentToolContext["paseo"]);
+  assert.deepEqual(hookSent, ["topic-b"]);
+  assert.deepEqual(hookCalls[0], [bot.id, "topic-a"]);
 });

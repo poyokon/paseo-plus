@@ -3,19 +3,19 @@ import type { PluginTheme } from "@getpaseo/plugin";
 import type { PluginHostProps } from "@getpaseo/plugin/client";
 import { copyText, FlatList, Icon, Markdown, ScrollView, StreamedText, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import { Component, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { Platform, Pressable, Text, View, type FlatList as NativeFlatList } from "react-native";
-import { botProviderModel, type BotRecord } from "../../shared/bots";
+import { ActivityIndicator, Platform, Pressable, Text, View, type FlatList as NativeFlatList } from "react-native";
+import { BOT_MAX_OPEN_THREADS, botProviderModel, getOpenBotThreads, isActiveBotAgent, type BotRecord, type BotThreadRef } from "../../shared/bots";
 import { QUICK_CHOICES_BLOCK_KIND, QUICK_CHOICES_TIMELINE_VERSION } from "../../shared/quick-choices";
 import { RICH_REPLY_BLOCK_KIND, RICH_REPLY_TIMELINE_VERSION } from "../../shared/rich-reply";
 import { ConversationCard } from "../factory/conversation-card";
 import { QuickChoicesBlockItem } from "../quick-choices/card";
 import { RichReplyBlockItem } from "../rich-reply/card";
-import { Badge, Button, Card, Notice, row } from "../ui/primitives";
+import { Badge, Button, Card, Notice, StatusDot, row } from "../ui/primitives";
 import { alphaHex, font, radius, space } from "../ui/tokens";
 import { Composer } from "./composer";
 import { BotAvatar, BotIdentity, useBotAgent } from "./inbox-pane";
 import { ThreadPreview, type OpenAgent } from "./inspector-pane";
-import { formatBotRpcError, transitionBotRuntime } from "./model";
+import { formatBotRpcError, threadDisplayTitle, transitionBotRuntime } from "./model";
 import { useBotThread, type Bots } from "./store";
 import { contextUsage, displayRows, hasUnread, latestActivity, messageSegments, type BotHandle, type TimelineRow } from "./timeline";
 
@@ -178,13 +178,62 @@ function PermissionCard({ request, handle, theme, open }: {
   </Card>;
 }
 
-export function ChatPane({ bot, hostId, handle, surface, visible, markRead, handoff, ensure, onEdit, onBack,
-  onInspector, inspectorOpen, openAgent, openRun }: {
-  bot: BotRecord; hostId: string; handle: BotHandle | null; surface: PluginHostProps; visible: boolean;
+function TopicPill({ thread, index, botName, botAccent, hostId, theme, selected, onSelect }: {
+  thread: BotThreadRef; index: number; botName: string; botAccent: string;
+  hostId: string; theme: PluginTheme; selected: boolean; onSelect(): void;
+}) {
+  const agent = useBotAgent(thread.agentId, hostId);
+  const title = threadDisplayTitle(thread, index, agent?.title, botName);
+  const unread = !selected && hasUnread(thread.lastReadAt ?? thread.createdAt, agent?.lastActivityAt ?? null);
+  const tone = agent?.attentionReason === "permission"
+    ? "warning"
+    : agent?.status === "error"
+      ? "danger"
+      : agent?.status === "running" || agent?.status === "initializing"
+        ? "info"
+        : "muted";
+  const { colors } = theme;
+  return <Pressable
+    accessibilityRole="tab"
+    accessibilityState={{ selected }}
+    accessibilityLabel={`${title}${unread ? "，有未读消息" : ""}`}
+    onPress={onSelect}
+    style={({ pressed }) => ({
+      flexDirection: "row", alignItems: "center", gap: 6,
+      paddingHorizontal: 10, paddingVertical: 5, minHeight: 30, maxWidth: 200,
+      borderRadius: 999,
+      borderWidth: 1,
+      borderColor: selected ? alphaHex(botAccent, 0.7) : colors.border,
+      backgroundColor: selected ? alphaHex(botAccent, 0.14) : pressed ? colors.surface2 : colors.surface1,
+      flexShrink: 0,
+    })}>
+    <StatusDot theme={theme} tone={tone} size={7} />
+    <Text numberOfLines={1} style={{
+      color: selected || unread ? colors.foreground : colors.foregroundMuted,
+      fontSize: font.small,
+      fontWeight: selected || unread ? "700" : "500",
+      flexShrink: 1,
+    }}>{title}</Text>
+    {unread && <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: colors.accent, flexShrink: 0 }} />}
+  </Pressable>;
+}
+
+export function ChatPane({ bot, hostId, handle, agentId, surface, visible, markRead, handoff, ensure, onEdit, onBack,
+  onInspector, inspectorOpen, openAgent, openRun, onCreateThread, onSelectThread, creatingThread = false }: {
+  bot: BotRecord; hostId: string; handle: BotHandle | null; agentId?: string | null; surface: PluginHostProps; visible: boolean;
   markRead: Bots["markRead"]; handoff: Bots["handoff"]; ensure(): Promise<BotHandle>; onEdit(): void; onBack?: () => void;
   onInspector(): void; inspectorOpen: boolean; openAgent?: OpenAgent; openRun(runId: string): void;
+  onCreateThread?: () => void; onSelectThread?: (agentId: string) => void;
+  creatingThread?: boolean;
 }) {
   const { theme } = surface;
+  const viewedAgentId = agentId !== undefined ? agentId : bot.activeAgentId;
+  const draftKey = viewedAgentId ?? "empty";
+  const draftsRef = useRef<Map<string, { text: string; version: number }>>(new Map());
+  const draftSeqRef = useRef(0);
+  const openThreads = useMemo(() => getOpenBotThreads(bot), [bot]);
+  const currentThread = viewedAgentId ? bot.threads.find((entry) => entry.agentId === viewedAgentId) : undefined;
+  const threadLastReadAt = currentThread ? (currentThread.lastReadAt ?? currentThread.createdAt) : bot.lastReadAt;
   const thread = useBotThread(handle);
   const snapshot = useBotAgent(handle?.id ?? null, hostId);
   const rows = useMemo(() => displayRows(thread.timeline.rows).filter(({ item }) =>
@@ -192,27 +241,42 @@ export function ChatPane({ bot, hostId, handle, surface, visible, markRead, hand
     item.type === "error" || item.type === "notification"), [thread.timeline.rows]);
   const lastAssistant = rows.findLast(({ item }) => item.type === "assistant_message");
   const activity = latestActivity(lastAssistant?.timestamp, snapshot?.lastActivityAt);
+  const [prevAgentId, setPrevAgentId] = useState(viewedAgentId);
   const [atTail, setAtTail] = useState(true);
-  const [showHandoff, setShowHandoff] = useState(false);
+  const [handoffAgentId, setHandoffAgentId] = useState<string | null>(null);
   const [showHistory, setShowHistory] = useState(false);
   const [readError, setReadError] = useState(false);
+  if (prevAgentId !== viewedAgentId) {
+    setPrevAgentId(viewedAgentId);
+    setAtTail(true);
+    setHandoffAgentId(null);
+    setShowHistory(false);
+    setReadError(false);
+  }
+  const handoffTargetValid = Boolean(handoffAgentId && isActiveBotAgent(bot, handoffAgentId));
+  if (handoffAgentId && !handoffTargetValid) {
+    setHandoffAgentId(null);
+  }
   const list = useRef<NativeFlatList<TimelineRow>>(null);
   const input = useRef<React.ComponentRef<typeof TextInput>>(null);
   const open = openAgent && handle ? () => openAgent(handle.id) : undefined;
   const usage = contextUsage(thread.agent?.lastUsage, bot.autonomy.autoHandoffOnContextRatio);
   const warn = usage?.nearLimit && bot.autonomy.autoHandoffMode === "prompt";
-  const requestHandoff = bot.activeAgentId ? () => setShowHandoff(true) : undefined;
-  const past = [...bot.threads].reverse().filter(({ agentId }) => agentId !== (handle?.id ?? bot.activeAgentId));
+  const requestHandoff = viewedAgentId && isActiveBotAgent(bot, viewedAgentId)
+    ? () => setHandoffAgentId(viewedAgentId)
+    : undefined;
+  const past = [...bot.threads].reverse().filter((entry) => Boolean(entry.endedAt) && entry.agentId !== viewedAgentId);
   const seen = useRef<string | null>(null);
   useLayoutEffect(() => {
-    if (!visible || !atTail || thread.loading || thread.error || !activity || seen.current === activity || !hasUnread(bot.lastReadAt, activity)) return;
+    const seenKey = activity ? `${viewedAgentId ?? ""}:${activity}` : null;
+    if (!visible || !atTail || thread.loading || thread.error || !activity || seen.current === seenKey || !hasUnread(threadLastReadAt, activity)) return;
     const timer = setTimeout(() => {
-      void markRead({ id: bot.id, readAt: new Date(activity).toISOString() })
-        .then(() => { seen.current = activity; setReadError(false); })
+      void markRead({ id: bot.id, agentId: viewedAgentId ?? undefined, readAt: new Date(activity).toISOString() })
+        .then(() => { seen.current = seenKey; setReadError(false); })
         .catch(() => setReadError(true));
     }, 450);
     return () => clearTimeout(timer);
-  }, [visible, atTail, thread.loading, thread.error, activity, bot.id, bot.lastReadAt, markRead]);
+  }, [visible, atTail, thread.loading, thread.error, activity, bot.id, viewedAgentId, threadLastReadAt, markRead]);
 
   return <View style={{ flex: 1, minWidth: 0, minHeight: 0 }}>
     <View style={{ padding: 12, gap: 8, borderBottomWidth: 1, borderColor: theme.colors.border }}>
@@ -250,7 +314,56 @@ export function ChatPane({ bot, hostId, handle, surface, visible, markRead, hand
       {thread.error && <Notice theme={theme} tone="danger" message={formatBotRpcError(thread.error, "无法读取会话消息")} />}
       {readError && <Notice theme={theme} tone="danger" message="已读状态保存失败，可刷新时间线后重试。" />}
     </View>
-    <FlatList ref={list} style={{ flex: 1 }} contentContainerStyle={{ padding: 14, gap: 12 }}
+    {(openThreads.length > 0 || onCreateThread) && <View style={{
+      flexDirection: "row", alignItems: "center",
+      borderBottomWidth: 1, borderColor: theme.colors.border,
+      backgroundColor: theme.colors.surface0,
+    }}>
+      <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ flex: 1, flexGrow: 1 }}
+        contentContainerStyle={{ flexDirection: "row", alignItems: "center", gap: 6, paddingHorizontal: 12, paddingVertical: 6 }}>
+        {openThreads.map((entry, index) => (
+          <TopicPill key={entry.agentId} thread={entry} index={index} botName={bot.name}
+            botAccent={bot.avatar.accent} hostId={hostId} theme={theme}
+            selected={entry.agentId === viewedAgentId}
+            onSelect={() => onSelectThread?.(entry.agentId)} />
+        ))}
+        {onCreateThread && (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="新建话题"
+            accessibilityState={{
+              busy: creatingThread,
+              disabled: creatingThread || openThreads.length >= BOT_MAX_OPEN_THREADS,
+            }}
+            disabled={creatingThread || openThreads.length >= BOT_MAX_OPEN_THREADS}
+            onPress={onCreateThread}
+            style={({ pressed }) => ({
+              flexDirection: "row", alignItems: "center", gap: 4,
+              paddingHorizontal: 10, paddingVertical: 5, minHeight: 30,
+              borderRadius: 999,
+              borderWidth: 1, borderStyle: "dashed", borderColor: theme.colors.border,
+              backgroundColor: pressed ? theme.colors.surface2 : "transparent",
+              opacity: creatingThread || openThreads.length >= BOT_MAX_OPEN_THREADS ? 0.45 : 1,
+              flexShrink: 0,
+            })}>
+            {creatingThread
+              ? <ActivityIndicator size="small" color={theme.colors.accent} />
+              : <Icon name="Plus" size={13} color={theme.colors.foregroundMuted} />}
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: font.small, fontWeight: "600" }}>
+              新话题
+            </Text>
+          </Pressable>
+        )}
+      </ScrollView>
+      {openThreads.length > 0 && (
+        <View style={{ paddingRight: 12, paddingLeft: 4, flexShrink: 0 }}>
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11, fontVariant: ["tabular-nums"] }}>
+            {openThreads.length}/{BOT_MAX_OPEN_THREADS}
+          </Text>
+        </View>
+      )}
+    </View>}
+    <FlatList key={viewedAgentId ?? "empty"} ref={list} style={{ flex: 1 }} contentContainerStyle={{ padding: 14, gap: 12 }}
       data={rows} keyExtractor={(entry) => `${thread.timeline.epoch}:${entry.seqStart}`}
       keyboardShouldPersistTaps="handled" scrollEventThrottle={32}
       maintainVisibleContentPosition={{ minIndexForVisible: 1 }}
@@ -281,7 +394,7 @@ export function ChatPane({ bot, hostId, handle, surface, visible, markRead, hand
           </Card>
         </View> : null}
       renderItem={({ item }) => <Message entry={item} bot={bot} surface={surface} open={open} openRun={openRun}
-        agentId={handle?.id ?? ""} workspaceId={thread.agent?.workspaceId ?? bot.activeWorkspaceId}
+        agentId={handle?.id ?? ""} workspaceId={thread.agent?.workspaceId ?? currentThread?.workspaceId ?? bot.activeWorkspaceId}
         streaming={item.seqEnd === thread.timeline.liveAssistantSeq &&
           (thread.agent?.status === "running" || Boolean(thread.agent?.activeTurn))} />} />
     {!atTail && <View style={{ alignItems: "flex-end", paddingHorizontal: 12, paddingBottom: 5 }}>
@@ -292,8 +405,24 @@ export function ChatPane({ bot, hostId, handle, surface, visible, markRead, hand
       contentContainerStyle={{ padding: 10, gap: 8 }}>
       {thread.agent.pendingPermissions.map((request) => <PermissionCard key={request.id} request={request} handle={handle} theme={theme} open={open} />)}
     </ScrollView>}
-    <Composer theme={theme} handle={handle} thread={thread} ensure={ensure} handoff={requestHandoff} startRef={input} />
-    {showHandoff && <HandoffModal key={bot.activeAgentId} bot={bot} hostId={hostId} theme={theme} handoff={handoff}
+    <Composer key={draftKey} theme={theme} handle={handle} thread={thread} ensure={ensure} handoff={requestHandoff}
+      startRef={input}
+      initialDraft={draftsRef.current.get(draftKey)?.text ?? ""}
+      initialDraftVersion={draftsRef.current.get(draftKey)?.version ?? 0}
+      onDraftChange={(value, expected) => {
+        const current = draftsRef.current.get(draftKey);
+        if (expected) {
+          if (current && current.text === expected.text && current.version === expected.version) {
+            draftsRef.current.delete(draftKey);
+          }
+          return current?.version ?? 0;
+        }
+        const version = ++draftSeqRef.current;
+        if (value) draftsRef.current.set(draftKey, { text: value, version });
+        else draftsRef.current.delete(draftKey);
+        return version;
+      }} />
+    {handoffAgentId && handoffTargetValid && <HandoffModal key={handoffAgentId} bot={bot} agentId={handoffAgentId} hostId={hostId} theme={theme} handoff={handoff}
       currentRuntime={thread.agent ? {
         ...transitionBotRuntime(bot.runtime, {
           provider: thread.agent.provider ?? undefined,
@@ -310,6 +439,6 @@ export function ChatPane({ bot, hostId, handle, surface, visible, markRead, hand
       onRetryThread={handle ? () => { void thread.refresh(); } : undefined}
       threadBusy={thread.agent?.status === "running" || thread.agent?.status === "initializing" ||
         Boolean(thread.agent?.activeTurn || thread.agent?.pendingPermissions?.length)}
-      onClose={() => setShowHandoff(false)} />}
+      onClose={() => setHandoffAgentId(null)} />}
   </View>;
 }

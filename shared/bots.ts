@@ -21,6 +21,7 @@ export const BOT_ID_METADATA_KEY = "paseo-plus.bot-id";
 export const BOT_HANDOFF_METADATA_KEY = "paseo-plus.bot-handoff";
 export const BOT_HANDOFF_MARKER = "[paseo-plus:bot-handoff]";
 export const BOT_PROMPT_MARKER = "[paseo-plus:bot]";
+export const BOT_MAX_OPEN_THREADS = 12;
 export const BOT_DEFAULT_ACTIONS = [
   "factory_launch_preview",
   "factory_control_change",
@@ -109,7 +110,9 @@ export const botThreadRefSchema = z.object({
   workspaceId: entityId,
   provider: z.string().optional(),
   model: z.string().optional(),
+  title: z.string().trim().max(120).optional(),
   endedAt: timestamp.nullable().optional(),
+  lastReadAt: timestamp.nullable().optional(),
   handoffFile: z.string().nullable().optional(),
   createdAt: timestamp,
 });
@@ -161,7 +164,7 @@ export const updateBotRpc = defineRpc({
 });
 export const markBotReadRpc = defineRpc({
   name: "bots.mark-read",
-  input: byId.extend({ readAt: timestamp.optional() }),
+  input: byId.extend({ readAt: timestamp.optional(), agentId: entityId.optional() }),
   output: z.object({ lastReadAt: timestamp }),
 });
 export const deleteBotRpc = defineRpc({ name: "bots.delete", input: byId, output: z.object({ deleted: z.boolean() }) });
@@ -179,8 +182,28 @@ export const ensureBotAgentRpc = defineRpc({
 
 export const handoffBotThreadRpc = defineRpc({
   name: "bots.handoff",
-  input: byId.extend({ runtime: botRuntimeSchema.optional(), archivePrevious: z.boolean().optional(), note: z.string().max(6000).optional() }),
+  input: byId.extend({ agentId: entityId.optional(), runtime: botRuntimeSchema.optional(), archivePrevious: z.boolean().optional(), note: z.string().max(6000).optional() }),
   output: z.object({ bot: botRecordSchema, agentId: entityId, workspaceId: entityId, handoffFile: entityId }),
+});
+export const createBotThreadRpc = defineRpc({
+  name: "bots.thread.create",
+  input: byId.extend({ title: z.string().trim().max(120).optional() }),
+  output: z.object({ agentId: entityId, workspaceId: entityId, thread: botThreadRefSchema }),
+});
+export const selectBotThreadRpc = defineRpc({
+  name: "bots.thread.select",
+  input: byId.extend({ agentId: entityId }),
+  output: z.object({ agentId: entityId, workspaceId: entityId }),
+});
+export const closeBotThreadRpc = defineRpc({
+  name: "bots.thread.close",
+  input: byId.extend({ agentId: entityId, archive: z.boolean().optional() }),
+  output: z.object({ closed: z.boolean(), activeAgentId: entityId.nullable(), activeWorkspaceId: entityId.nullable() }),
+});
+export const renameBotThreadRpc = defineRpc({
+  name: "bots.thread.rename",
+  input: byId.extend({ agentId: entityId, title: z.string().trim().max(120) }),
+  output: botThreadRefSchema,
 });
 export const readBotHandoffRpc = defineRpc({
   name: "bots.read-handoff",
@@ -244,6 +267,20 @@ export function allowsBotProject(scope: BotDraft["scope"], projectId: string | n
   return scope.mode === "all_projects" || (
     scope.mode === "selected_projects" && projectId !== null && scope.projectIds.includes(projectId)
   );
+}
+
+export function isOpenBotThread(thread: Pick<BotThreadRef, "endedAt">): boolean {
+  return !thread.endedAt;
+}
+
+export function getOpenBotThreads(bot: Pick<BotRecord, "threads">): BotThreadRef[] {
+  return bot.threads.filter(isOpenBotThread);
+}
+
+export function isActiveBotAgent(bot: Pick<BotRecord, "activeAgentId" | "threads">, agentId: string): boolean {
+  const thread = bot.threads.find((entry) => entry.agentId === agentId);
+  if (thread) return !thread.endedAt;
+  return bot.activeAgentId === agentId;
 }
 
 export function botProviderModel(runtime: BotDraft["runtime"]): string {

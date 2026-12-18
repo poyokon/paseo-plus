@@ -1,4 +1,4 @@
-import { BOT_ID_METADATA_KEY, allowsBotProject, boundBotId, isExcludedBotSession, type BotRecord } from "../../shared/bots";
+import { BOT_ID_METADATA_KEY, allowsBotProject, boundBotId, isActiveBotAgent, isExcludedBotSession, type BotRecord } from "../../shared/bots";
 import { evaluateBotToolAction, type FactoryBotsBridge } from "../bots/autonomy";
 import {
   defineAgentTool,
@@ -491,7 +491,8 @@ async function checkBotLaunchScope(
 
 async function matchesCallerOrigin(run: FactoryRun, caller: CallerOrigin, bots?: FactoryBotsBridge): Promise<boolean> {
   if (run.originBotId && bots) {
-    return (await bots.resolveActiveAgentForBot(run.originBotId))?.activeAgentId === caller.originAgentId;
+    const owner = await bots.resolveActiveAgentForBot(run.originBotId);
+    return Boolean(owner && isActiveBotAgent(owner, caller.originAgentId));
   }
   const origin = readRunOrigin(run);
   if (!origin.originAgentId || !origin.originWorkspaceId) {
@@ -902,8 +903,8 @@ export function createFactoryTools(handlers: FactoryToolHandlers): FactoryToolSe
                 const boundId = boundBotId(context.agent);
                 if (boundId) {
                   const resolved = await handlers.bots.resolveActiveAgentForBot(boundId);
-                  if (!resolved || !resolved.activeAgentId || !resolved.threads?.some((thread) => thread.agentId === caller.originAgentId)) {
-                    return toolError("无法确认当前 Bot 会话的归属或项目范围，请通过该 Bot 的最新会话重试。");
+                  if (!resolved || !resolved.activeAgentId || !resolved.threads?.some((thread) => thread.agentId === caller.originAgentId && !thread.endedAt)) {
+                    return toolError("该话题已结束或无法确认归属，请通过该 Bot 的活跃话题重试。");
                   }
                   scopedBot = resolved;
                 }

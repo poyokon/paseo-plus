@@ -1,9 +1,9 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import { useAgent, useSettings, type PluginClientContext, type PluginSidebarItemProps, type PluginOpenScreenInput } from "@getpaseo/plugin/client";
-import { Icon, SidebarRow } from "@getpaseo/plugin/client/ui";
-import { useState, type ReactNode } from "react";
+import { Icon, SidebarRow, useToast } from "@getpaseo/plugin/client/ui";
+import { useRef, useState, type ReactNode } from "react";
 import { ActivityIndicator, Pressable, Text, View } from "react-native";
-import { botDraftSchema, botsSettings, type BotRecord } from "../../shared/bots";
+import { BOT_MAX_OPEN_THREADS, botDraftSchema, botsSettings, getOpenBotThreads, type BotRecord } from "../../shared/bots";
 import { Button, Card, Notice, StatusDot, row } from "../ui/primitives";
 import { font, radius, space } from "../ui/tokens";
 import { AdoptModal } from "./adopt-modal";
@@ -35,6 +35,7 @@ function BotRow({ bot, hostId, theme, onOpen, onEdit, busy, trailing }: {
 }) {
   const status = useAgent(bot.activeAgentId ?? "", (agent) => agent.hostId === hostId ? agent.status : null);
   const state = botStatus(status);
+  const openCount = getOpenBotThreads(bot).length;
   const { colors } = theme;
   return <View style={{ flexDirection: "row", alignItems: "center", minWidth: 0, gap: 4 }}>
     <Pressable accessibilityRole="button" accessibilityLabel={`${bot.name}，${state.label}`}
@@ -51,6 +52,14 @@ function BotRow({ bot, hostId, theme, onOpen, onEdit, busy, trailing }: {
         <Text numberOfLines={1} style={{ color: colors.foreground, fontWeight: "600", fontSize: font.body }}>{bot.name}</Text>
         {bot.roleTitle ? <Text numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: font.small }}>{bot.roleTitle}</Text> : null}
       </View>
+      {openCount > 1 && <View style={{
+        paddingHorizontal: 5, height: 18, borderRadius: radius.small,
+        backgroundColor: colors.surface1, alignItems: "center", justifyContent: "center", flexShrink: 0,
+      }}>
+        <Text style={{ color: colors.foregroundMuted, fontSize: 11, fontWeight: "600", fontVariant: ["tabular-nums"] }}>
+          {openCount} 话题
+        </Text>
+      </View>}
       {bot.pinned && <Icon name="Pin" size={12} color={colors.foregroundMuted} />}
       {busy ? <ActivityIndicator size="small" color={colors.accent} /> : <StatusDot theme={theme} tone={state.tone} />}
     </Pressable>
@@ -70,11 +79,14 @@ export function BotsSection({ theme, store, open, openScreen, workspaceLayout, m
   searchQuery?: string;
 }) {
   const settings = useSettings(botsSettings);
+  const toast = useToast();
   const [editor, setEditor] = useState<Editor>(
     management?.action === "create" || management?.action === "adopt" ? { kind: management.action } : null,
   );
   const [collapsed, setCollapsed] = useState(false);
   const [opening, setOpening] = useState<string | null>(null);
+  const [creating, setCreating] = useState<string | null>(null);
+  const creatingLock = useRef(false);
   const [error, setError] = useState<string | null>(null);
   const bot = editor?.kind === "edit" ? store.bots.find((entry) => entry.id === editor.id) : undefined;
   const close = () => setEditor(null);
@@ -99,6 +111,32 @@ export function BotsSection({ theme, store, open, openScreen, workspaceLayout, m
       setError(formatBotRpcError(failure, "无法打开 Bot 会话"));
     } finally {
       setOpening(null);
+    }
+  }
+
+  async function createAndOpenTopic(id: string) {
+    if (!hostId || creatingLock.current || opening) return;
+    creatingLock.current = true;
+    setError(null);
+    setCreating(id);
+    let created: { agentId: string; workspaceId: string };
+    try {
+      created = await store.createThread({ id });
+    } catch (failure) {
+      setError(formatBotRpcError(failure, "创建新话题失败"));
+      return;
+    } finally {
+      creatingLock.current = false;
+      setCreating(null);
+    }
+    try {
+      if ((settings.status === "ready" && settings.values.openMode === "chatroom") || !open) {
+        openChatroom(id);
+      } else {
+        openBotThread(created, hostId, open, workspaceLayout);
+      }
+    } catch {
+      toast.show("话题已创建，请从列表中打开", { variant: "warning" });
     }
   }
 
@@ -193,6 +231,10 @@ export function BotsSection({ theme, store, open, openScreen, workspaceLayout, m
           <BotRow bot={entry} hostId={hostId} theme={theme} busy={opening === entry.id}
             onOpen={() => void openBot(entry.id)}
             trailing={<View style={{ flexDirection: "row", alignItems: "center", gap: 4, flexShrink: 0 }}>
+              <Button theme={theme} label="新话题" icon="Plus" size="sm"
+                busy={creating === entry.id}
+                disabled={creating !== null || opening === entry.id || getOpenBotThreads(entry).length >= BOT_MAX_OPEN_THREADS}
+                onPress={() => void createAndOpenTopic(entry.id)} />
               <Button theme={theme} label="聊天室" icon="MessageSquare" size="sm"
                 onPress={() => openChatroom(entry.id)} />
               <Button theme={theme} label="" variant="ghost" icon="Pencil" size="sm"

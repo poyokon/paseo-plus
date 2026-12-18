@@ -116,3 +116,38 @@ test("per-item and per-Bot limits apply equally to agent and user writes", async
   assert.equal((await memory.upsert(a.id, { ...note, id: "0" }, "bot")).content, note.content);
   assert.equal((await memory.list(a.id)).items.length, BOT_MEMORY_LIMIT);
 });
+
+test("any open thread can read and write shared memory, while ended threads are rejected", async (t) => {
+  const { store, a, memory } = await fixture(t);
+  const date = "2026-12-18T10:00:00.000Z";
+  await store.transaction((bots) => {
+    bots[0].threads = [
+      { agentId: "a", workspaceId: "ws-a", createdAt: date, endedAt: null },
+      { agentId: "a-2", workspaceId: "ws-a", createdAt: date, endedAt: null },
+      { agentId: "a-ended", workspaceId: "ws-a", createdAt: date, endedAt: date },
+    ];
+  });
+  const first = await memory.upsert(a.id, note, "bot", "a");
+  assert.deepEqual((await memory.list(a.id, "a-2")).items, [first]);
+  const second = await memory.upsert(a.id, { content: "Note from second topic", category: "Topic" }, "bot", "a-2");
+  assert.equal((await memory.list(a.id, "a")).items.length, 2);
+
+  await assert.rejects(memory.list(a.id, "a-ended"), /无权访问/);
+  await assert.rejects(memory.upsert(a.id, note, "bot", "a-ended"), /无权访问/);
+  await assert.rejects(memory.delete(a.id, first.id, "a-ended"), /无权访问/);
+
+  const [list, upsert, remove] = createBotMemoryTools(memory);
+  const ctxFor = (id: string) => {
+    const agent = { id, metadata: { [BOT_ID_METADATA_KEY]: a.id } as Record<string, string>, parentAgentId: null, background: false, status: "idle" };
+    return {
+      agent, signal: new AbortController().signal,
+      paseo: { agents: { ref: () => ({ refresh: async () => ({ agent }) }) } },
+    } as unknown as AgentToolContext;
+  };
+  assert.equal((await list.execute({}, ctxFor("a-2"))).isError, undefined);
+  assert.equal((await upsert.execute({ content: "Tool write", category: "Topic" }, ctxFor("a-2"))).isError, undefined);
+  assert.equal((await remove.execute({ itemId: second.id }, ctxFor("a-2"))).isError, undefined);
+  assert.equal((await list.execute({}, ctxFor("a-ended"))).isError, true);
+  assert.equal((await upsert.execute(note, ctxFor("a-ended"))).isError, true);
+  assert.equal((await remove.execute({ itemId: first.id }, ctxFor("a-ended"))).isError, true);
+});

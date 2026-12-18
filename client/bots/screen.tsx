@@ -1,5 +1,5 @@
 import { usePaseo, useSettings, type PluginClientContext, type PluginOpenScreenInput, type PluginScreenProps } from "@getpaseo/plugin/client";
-import { Icon, ScrollView } from "@getpaseo/plugin/client/ui";
+import { Icon, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
 import { useLayoutEffect, useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import { botDraftSchema, botsSettings } from "../../shared/bots";
@@ -11,7 +11,7 @@ import { BotEditorModal } from "./bot-editor-modal";
 import { ChatPane } from "./chat-pane";
 import { botRuns, InboxPane } from "./inbox-pane";
 import { InspectorPane } from "./inspector-pane";
-import { newBotDraft, sortBots } from "./model";
+import { formatBotRpcError, newBotDraft, sortBots } from "./model";
 import { BOTS_SCREEN_ID, BotsSection } from "./sidebar-section";
 import { useBotHandle, useBots } from "./store";
 
@@ -52,6 +52,7 @@ function BotsRoom({ params, theme, layout, host, navigation, openScreen, openSet
   const store = useBots();
   const feed = useFactoryFeed();
   const paseo = usePaseo();
+  const toast = useToast();
   const initialWidth = layout.compact ? 400 : 1200;
   const [containerWidth, setContainerWidth] = useState(initialWidth);
   const tier = roomTier(containerWidth);
@@ -65,7 +66,16 @@ function BotsRoom({ params, theme, layout, host, navigation, openScreen, openSet
   const [inbox, showInbox] = useState(!params.botId);
   const [inspector, showInspector] = useState(prevTier.current === "three");
   const [editor, setEditor] = useState<Editor>(params.action === "create" || params.action === "adopt" ? params.action : null);
-  const [localThread, setLocalThread] = useState<{ botId: string; previous: string | null; agentId: string } | null>(null);
+  const [localThread, setLocalThread] = useState<{ botId: string; agentId: string | null; seq: number } | null>(null);
+  const [creatingBots, setCreatingBots] = useState<ReadonlySet<string>>(() => new Set());
+  const creatingBotsRef = useRef<Set<string>>(new Set());
+  const threadOpSeqRef = useRef<Map<string, number>>(new Map());
+  const nextBotOpSeq = (botId: string) => {
+    const next = (threadOpSeqRef.current.get(botId) ?? 0) + 1;
+    threadOpSeqRef.current.set(botId, next);
+    return next;
+  };
+  const isLatestBotOpSeq = (botId: string, seq: number) => threadOpSeqRef.current.get(botId) === seq;
   const bot = selected !== null
     ? store.bots.find(({ id }) => id === selected)
     : !singlePane
@@ -77,8 +87,33 @@ function BotsRoom({ params, theme, layout, host, navigation, openScreen, openSet
       setPinnedBotId(defaultBotId);
     }
   }, [selected, singlePane, defaultBotId, pinnedBotId]);
+  const currentBotId = bot?.id ?? null;
+  const currentBotActiveAgentId = bot?.activeAgentId ?? null;
+  const prevBotIdRef = useRef<string | null>(currentBotId);
+  useLayoutEffect(() => {
+    if (prevBotIdRef.current !== currentBotId) {
+      if (prevBotIdRef.current) nextBotOpSeq(prevBotIdRef.current);
+      if (currentBotId) nextBotOpSeq(currentBotId);
+      prevBotIdRef.current = currentBotId;
+      setLocalThread((current) => current && current.botId === currentBotId ? current : null);
+    }
+  }, [currentBotId]);
+  const localThreadEnded = Boolean(
+    bot &&
+    localThread &&
+    localThread.botId === bot.id &&
+    localThread.agentId !== null &&
+    bot.threads.some((entry) => entry.agentId === localThread.agentId && Boolean(entry.endedAt)),
+  );
+  useLayoutEffect(() => {
+    if (currentBotId && localThread && localThread.botId === currentBotId &&
+        (localThread.agentId === currentBotActiveAgentId || localThreadEnded)) {
+      setLocalThread(null);
+    }
+  }, [currentBotId, currentBotActiveAgentId, localThread, localThreadEnded]);
+  const creatingThread = Boolean(currentBotId && creatingBots.has(currentBotId));
   const hostId = store.hostId;
-  const activeId = bot && localThread?.botId === bot.id && localThread.previous === bot.activeAgentId
+  const activeId = bot && localThread?.botId === bot.id && !localThreadEnded
     ? localThread.agentId : bot?.activeAgentId ?? null;
   const handle = useBotHandle(activeId, hostId);
   const openAgent = navigation && hostId ? (agentId: string) => navigation.openAgent({ agentId, serverId: hostId }) : undefined;
@@ -90,8 +125,82 @@ function BotsRoom({ params, theme, layout, host, navigation, openScreen, openSet
     userToggledInspector.current = true;
     showInspector(next);
   };
+  async function handleCreateThread() {
+    if (!bot || creatingBotsRef.current.has(bot.id)) return;
+    const targetBotId = bot.id;
+    const seq = nextBotOpSeq(targetBotId);
+    creatingBotsRef.current.add(targetBotId);
+    setCreatingBots((current) => {
+      const next = new Set(current);
+      next.add(targetBotId);
+      return next;
+    });
+    try {
+      const result = await store.createThread({ id: targetBotId });
+      if (isLatestBotOpSeq(targetBotId, seq)) {
+        setLocalThread({ botId: targetBotId, agentId: result.agentId, seq });
+      }
+    } catch (failure) {
+      if (isLatestBotOpSeq(targetBotId, seq)) {
+        toast.error(formatBotRpcError(failure, "创建新话题失败"));
+      }
+    } finally {
+      creatingBotsRef.current.delete(targetBotId);
+      setCreatingBots((current) => {
+        if (!current.has(targetBotId)) return current;
+        const next = new Set(current);
+        next.delete(targetBotId);
+        return next;
+      });
+    }
+  }
+  async function handleSelectThread(threadAgentId: string) {
+    if (!bot || threadAgentId === activeId) return;
+    const targetBotId = bot.id;
+    const seq = nextBotOpSeq(targetBotId);
+    setLocalThread({ botId: targetBotId, agentId: threadAgentId, seq });
+    try {
+      const result = await store.selectThread({ id: targetBotId, agentId: threadAgentId });
+      if (isLatestBotOpSeq(targetBotId, seq)) {
+        setLocalThread({ botId: targetBotId, agentId: result.agentId, seq });
+      }
+    } catch (failure) {
+      if (!isLatestBotOpSeq(targetBotId, seq)) return;
+      setLocalThread((current) => current?.botId === targetBotId && current.seq === seq ? null : current);
+      toast.error(formatBotRpcError(failure, "切换话题失败"));
+    }
+  }
+  async function handleCloseThread(threadAgentId: string) {
+    if (!bot) return;
+    const targetBotId = bot.id;
+    const seq = nextBotOpSeq(targetBotId);
+    try {
+      const result = await store.closeThread({ id: targetBotId, agentId: threadAgentId });
+      if (!isLatestBotOpSeq(targetBotId, seq)) return;
+      if (result.closed) {
+        setLocalThread({ botId: targetBotId, agentId: result.activeAgentId, seq });
+        toast.show("已结束话题", { variant: "success" });
+      }
+    } catch (failure) {
+      if (isLatestBotOpSeq(targetBotId, seq)) {
+        toast.error(formatBotRpcError(failure, "结束话题失败"));
+      }
+    }
+  }
+  async function handleRenameThread(threadAgentId: string, title: string) {
+    if (!bot) return;
+    try {
+      await store.renameThread({ id: bot.id, agentId: threadAgentId, title });
+      toast.show("已更新话题名称", { variant: "success" });
+    } catch (failure) {
+      toast.error(formatBotRpcError(failure, "重命名话题失败"));
+    }
+  }
   const inspectorPane = bot && hostId && <InspectorPane key={bot.id} bot={bot} hostId={hostId} theme={theme}
-    readHandoff={store.readHandoff} runs={botRuns(bot, feed.runs)} openAgent={openAgent} onEdit={edit} openRun={openRun} />;
+    readHandoff={store.readHandoff} runs={botRuns(bot, feed.runs)} openAgent={openAgent} onEdit={edit} openRun={openRun}
+    activeThreadId={activeId} onCreateThread={() => void handleCreateThread()}
+    onSelectThread={(id) => void handleSelectThread(id)} onCloseThread={handleCloseThread}
+    onRenameThread={handleRenameThread} creatingThread={creatingThread} />;
   const inspectorVisible = Boolean(inspector && inspectorPane && (threePane || !compactInbox));
   const inspectorOverlay = !threePane;
   const overlayWidth = Math.min(360, Math.round(containerWidth * 0.92));
@@ -140,16 +249,27 @@ function BotsRoom({ params, theme, layout, host, navigation, openScreen, openSet
           onCreate={() => setEditor("create")} onAdopt={() => setEditor("adopt")} />
       </View>}
       {bot && hostId ? <View style={compactInbox ? { display: "none" } : { flex: 1, minWidth: 0, minHeight: 0 }}>
-        <ChatPane key={bot.id} bot={bot} hostId={hostId} handle={handle} surface={{ theme, layout, host }}
+        <ChatPane key={bot.id} bot={bot} hostId={hostId} handle={handle} agentId={activeId} surface={{ theme, layout, host }}
           visible={!compactInbox && !(!threePane && inspector)} markRead={store.markRead}
+          creatingThread={creatingThread}
+          onCreateThread={() => void handleCreateThread()}
+          onSelectThread={(id) => void handleSelectThread(id)}
           handoff={async (input) => {
+            const targetBotId = bot.id;
+            const seq = nextBotOpSeq(targetBotId);
             const result = await store.handoff(input);
-            setLocalThread({ botId: bot.id, previous: bot.activeAgentId, agentId: result.agentId });
+            if (isLatestBotOpSeq(targetBotId, seq)) {
+              setLocalThread({ botId: targetBotId, agentId: result.agentId, seq });
+            }
             return result;
           }}
           ensure={async () => {
-            const result = await store.ensure({ id: bot.id });
-            setLocalThread({ botId: bot.id, previous: bot.activeAgentId, agentId: result.agentId });
+            const targetBotId = bot.id;
+            const seq = nextBotOpSeq(targetBotId);
+            const result = await store.ensure({ id: targetBotId });
+            if (isLatestBotOpSeq(targetBotId, seq)) {
+              setLocalThread({ botId: targetBotId, agentId: result.agentId, seq });
+            }
             return paseo.agents.ref({ kind: "agent", id: result.agentId, hostId, key: JSON.stringify([hostId, result.agentId]) });
           }}
           onBack={singlePane ? () => { showInbox(true); showInspector(false); } : undefined}

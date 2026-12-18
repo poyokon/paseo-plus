@@ -1,4 +1,4 @@
-import { BOT_ID_METADATA_KEY, allowsBotProject, isExcludedBotSession, type BotRecord } from "../../shared/bots";
+import { BOT_ID_METADATA_KEY, allowsBotProject, isActiveBotAgent, isExcludedBotSession, type BotRecord } from "../../shared/bots";
 import type { FactoryBotsBridge } from "../bots/autonomy";
 import { createWorktreeManager, type FactoryCleanupTarget } from "../worktrees/service";
 import { createHash, randomUUID } from "node:crypto";
@@ -1644,28 +1644,66 @@ export class FactoryRunner {
     void this.flushPendingNotifications(true).catch(() => console.warn("[factory] 无法刷新 Bot 待发通知"));
   }
 
+  private async resolveBotNotificationTarget(
+    botId: string,
+    preferredOriginAgentId?: string | null,
+  ): Promise<{ bot: BotRecord; agentId: string; workspaceId: string } | undefined> {
+    if (!this.bots) return undefined;
+    let bot: BotRecord | undefined;
+    let agentId: string | null | undefined;
+    if (this.bots.resolveTargetAgentForRun) {
+      const resolved = await this.bots.resolveTargetAgentForRun(botId, preferredOriginAgentId);
+      if (!resolved) return undefined;
+      bot = resolved.bot;
+      agentId = resolved.agentId;
+    } else {
+      bot = await this.bots.resolveActiveAgentForBot(botId);
+      if (!bot) return undefined;
+      agentId = preferredOriginAgentId && isActiveBotAgent(bot, preferredOriginAgentId)
+        ? preferredOriginAgentId
+        : bot.activeAgentId;
+    }
+    if (!bot || !agentId) return undefined;
+    const workspaceId = (bot.activeAgentId === agentId ? bot.activeWorkspaceId : undefined)
+      ?? bot.threads.find((thread) => thread.agentId === agentId && !thread.endedAt)?.workspaceId;
+    if (!workspaceId) return undefined;
+    return { bot, agentId, workspaceId };
+  }
+
   private async sendConversationNotifications(
     items: ConversationNotificationItem[],
   ): Promise<Map<string, ConversationNotificationOutcome>> {
-    const groups = new Map<string, ConversationNotificationItem[]>();
+    const groups = new Map<string, {
+      items: ConversationNotificationItem[];
+      botId?: string;
+      target?: { bot: BotRecord; agentId: string; workspaceId: string };
+    }>();
     for (const item of items) {
-      const botId = this.bots && this.runs.get(item.runId)?.originBotId;
-      const key = botId ? `bot:${botId}` : `agent:${item.originAgentId}`;
-      const group = groups.get(key) ?? [];
-      group.push(item);
+      const run = this.runs.get(item.runId);
+      const botId = this.bots && run?.originBotId ? run.originBotId : undefined;
+      const target = botId
+        ? await this.resolveBotNotificationTarget(botId, run?.originAgentId ?? item.originAgentId)
+        : undefined;
+      const key = botId ? `bot:${botId}:${target?.agentId ?? "none"}` : `agent:${item.originAgentId}`;
+      const group = groups.get(key) ?? { items: [], botId, target };
+      if (!group.target && target) group.target = target;
+      group.items.push(item);
       groups.set(key, group);
     }
     const outcomes = new Map<string, ConversationNotificationOutcome>();
     for (const group of groups.values()) {
-      const botId = this.bots && this.runs.get(group[0].runId)?.originBotId;
-      for (const [key, value] of await this.sendNotificationGroup(group, botId || undefined)) {
+      for (const [key, value] of await this.sendNotificationGroup(group.items, group.botId, group.target)) {
         outcomes.set(key, value);
       }
     }
     return outcomes;
   }
 
-  private async sendNotificationGroup(items: ConversationNotificationItem[], botId?: string) {
+  private async sendNotificationGroup(
+    items: ConversationNotificationItem[],
+    botId?: string,
+    target?: { bot: BotRecord; agentId: string; workspaceId: string },
+  ) {
     const outcomes = new Map<string, ConversationNotificationOutcome>();
     if (this.closed || this.store.storageWarning) return outcomes;
     const paseo = this.lastPaseo;
@@ -1697,9 +1735,8 @@ export class FactoryRunner {
     });
     if (candidates.length === 0) return outcomes;
 
-    const bot = botId ? await this.bots?.resolveActiveAgentForBot(botId) : undefined;
-    if (botId && (!bot?.activeAgentId || !bot.activeWorkspaceId)) return outcomes;
-    const originAgentId = bot?.activeAgentId ?? candidates[0].item.originAgentId;
+    if (botId && !target) return outcomes;
+    const originAgentId = target?.agentId ?? candidates[0].item.originAgentId;
     if (this.notificationHostCalls.has(originAgentId)) return outcomes;
     const handle = paseo.agents.ref(originAgentId);
     const refresh = await this.waitForNotificationHost(
@@ -1718,9 +1755,9 @@ export class FactoryRunner {
         })
       | undefined;
     const afterRefresh = this.now();
-    const latestBot = botId ? await this.bots?.resolveActiveAgentForBot(botId)
-      : await this.bots?.resolveBotForAgent(originAgentId);
-    if (botId && (latestBot?.activeAgentId !== originAgentId || latestBot?.activeWorkspaceId !== bot?.activeWorkspaceId)) return outcomes;
+    const latestTarget = botId ? await this.resolveBotNotificationTarget(botId, originAgentId) : undefined;
+    const latestBot = botId ? latestTarget?.bot : await this.bots?.resolveBotForAgent(originAgentId);
+    if (botId && (!latestTarget || latestTarget.agentId !== originAgentId || latestTarget.workspaceId !== target?.workspaceId)) return outcomes;
     const ready = candidates.flatMap(({ item, workspaceId }) => {
       const currentWorkspaceId = validate(item, afterRefresh);
       if (!currentWorkspaceId) return [];
@@ -1734,7 +1771,7 @@ export class FactoryRunner {
       } else if (typeof agent.id !== "string" || agent.id.trim() !== originAgentId) {
         error = "目标主管会话标识缺失或与任务归属不一致，已拒绝发送";
       } else if (currentWorkspaceId !== workspaceId ||
-        typeof agent.workspaceId !== "string" || agent.workspaceId.trim() !== (bot?.activeWorkspaceId ?? workspaceId)) {
+        typeof agent.workspaceId !== "string" || agent.workspaceId.trim() !== (target?.workspaceId ?? workspaceId)) {
         error = "目标主管会话工作区缺失或与任务归属工作区不一致，已拒绝发送";
       }
       if (!error) return [item];
@@ -2826,7 +2863,8 @@ export class FactoryRunner {
     }
     const current = this.requireRun(input.runId);
     if (current.originBotId && this.bots) {
-      if ((await this.bots.resolveActiveAgentForBot(current.originBotId))?.activeAgentId !== input.originAgentId) {
+      const owner = await this.bots.resolveActiveAgentForBot(current.originBotId);
+      if (!owner || !isActiveBotAgent(owner, input.originAgentId)) {
         throw new Error("仅归属 Bot 的当前活跃线程可以控制此任务");
       }
     } else {

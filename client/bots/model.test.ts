@@ -7,7 +7,7 @@ after(() => loader.deregister());
 const {
   BOT_ACTION_LABELS, BOT_AUTONOMY_LABELS, botOnlyWorkspaceKeys, botOwnerIds, botStatus, formatBotRpcError,
   formatUtcOffsetLabel, idleAdoptionBots, isAdoptable, isVisibleUnarchivedAgent, localClockToUtc, newBotDraft,
-  normalizeProviderId, sortBots, transitionBotRuntime, utcClockToLocal,
+  normalizeProviderId, sortBots, threadDisplayTitle, transitionBotRuntime, utcClockToLocal,
 } = await import("./model");
 const { BOT_DEFAULT_ACTIONS, BOT_ID_METADATA_KEY, botRecordSchema } = await import("../../shared/bots");
 
@@ -190,4 +190,15 @@ test("quiet-hours clock helpers convert cleanly between local time and UTC", () 
   assert.equal(formatUtcOffsetLabel(-480), "UTC+8");
   assert.equal(formatUtcOffsetLabel(300), "UTC-5");
   assert.equal(formatUtcOffsetLabel(-330), "UTC+5:30");
+});
+
+test("threadDisplayTitle prefers explicit title, strips redundant botName prefix, and falls back to indexed label", () => {
+  assert.equal(threadDisplayTitle({ agentId: "a1", title: "  登录排查  " }, 0, "阿明 · 其他标题", "阿明"), "登录排查");
+  assert.equal(threadDisplayTitle({ agentId: "a1", title: "   " }, 0, "阿明 · 发布计划", "阿明"), "发布计划");
+  assert.equal(threadDisplayTitle({ agentId: "a1" }, 0, "阿明 ·   ", "阿明"), "话题 1");
+  assert.equal(threadDisplayTitle({ agentId: "a1" }, 1, "阿明", "阿明"), "话题 2");
+  assert.equal(threadDisplayTitle({ agentId: "a1" }, 2, "独立标题", "阿明"), "独立标题");
+  assert.equal(threadDisplayTitle({ agentId: "a1" }, 2, "阿明 · 子任务"), "阿明 · 子任务");
+  assert.equal(threadDisplayTitle({ agentId: "a1" }, 4, null, "阿明"), "话题 5");
+  assert.equal(threadDisplayTitle({ agentId: "a1" }, 0, undefined), "话题 1");
 });

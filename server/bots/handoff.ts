@@ -39,12 +39,21 @@ export async function handoffBotThread(
 ) {
   let createdId: string | undefined;
   let previousId: string | undefined;
-  const result = await store.transaction(async (bots) => {
+  let result;
+  try {
+    result = await store.transaction(async (bots) => {
     const bot = bots.find(({ id }) => id === input.id);
-    if (!bot?.activeAgentId || (expectedAgentId && bot.activeAgentId !== expectedAgentId)) {
+    const targetAgentId = input.agentId ?? bot?.activeAgentId;
+    if (!bot || !targetAgentId || (expectedAgentId && targetAgentId !== expectedAgentId)) {
       throw new Error("Bot 的活跃线程已变更，请刷新后重试");
     }
-    previousId = bot.activeAgentId;
+    if (input.agentId) {
+      const targetThread = bot.threads.find(({ agentId }) => agentId === input.agentId);
+      if (targetThread ? Boolean(targetThread.endedAt) : bot.activeAgentId !== input.agentId) {
+        throw new Error("话题不存在或已结束");
+      }
+    }
+    previousId = targetAgentId;
     const previous = paseo.agents.ref(previousId);
     async function refreshIdle() {
       const agent = (await previous.refresh())?.agent;
@@ -91,13 +100,15 @@ export async function handoffBotThread(
     await ensureProviderConfigured(paseo, runtime.provider);
     const workspaceId = await resolveWorkspace(bot);
     await store.writeHandoff(bot.id, handoffFile, redactHandoff(content).slice(0, 30_000));
+    const existingThread = bot.threads.find(({ agentId }) => agentId === previousId);
+    const threadTitle = existingThread?.title?.trim() || undefined;
     let created;
     try {
       await refreshIdle();
       const { model: _model, ...config } = runtime;
       created = await paseo.workspaces.ref(workspaceId).agents.create({
         agentId: randomUUID(),
-        title: bot.name,
+        title: threadTitle ? `${bot.name} · ${threadTitle}` : bot.name,
         metadata: { [BOT_ID_METADATA_KEY]: bot.id, [BOT_HANDOFF_METADATA_KEY]: handoffFile },
         config: { ...config, provider: botProviderModel(runtime) },
       });
@@ -119,12 +130,23 @@ export async function handoffBotThread(
     bot.activeWorkspaceId = workspaceId;
     bot.runtime = runtime;
     bot.updatedAt = time;
-    bot.threads.push({ agentId: created.id, workspaceId, createdAt: time,
-      provider: runtime.provider, model: runtime.model, handoffFile });
+    bot.threads.push({
+      agentId: created.id,
+      workspaceId,
+      createdAt: time,
+      provider: runtime.provider,
+      model: runtime.model,
+      ...(old.title ? { title: old.title } : {}),
+      handoffFile,
+    });
     return { bot, agentId: created.id, workspaceId, handoffFile };
-  }, async () => {
-    if (createdId) await paseo.agents.ref(createdId).archive();
-  });
+    });
+  } catch (error) {
+    if (createdId) {
+      await paseo.agents.ref(createdId).archive?.().catch(() => {});
+    }
+    throw error;
+  }
 
   if (input.archivePrevious && previousId) {
     try {
