@@ -1548,7 +1548,7 @@ test("Artifact Bench renders 3 visual MetricTiles, clickable file diff with Grac
 
   let tree = renderBench();
   const readyText = collectText(tree);
-  assert.ok(readyText.includes("可验收"));
+  assert.ok(readyText.includes("可以验收"));
   assert.ok(readyText.replace(/\s+/g, "").includes("2文件"));
   assert.ok(readyText.replace(/\s+/g, "").includes("+64"));
   assert.ok(readyText.replace(/\s+/g, "").includes("-8"));
@@ -2170,16 +2170,16 @@ test("Artifact Bench displays Autopilot PR auto-merge status, 4-way cleanup rece
     },
   });
   const text = collectText(tree);
-  assert.ok(text.includes("已自动合并并清理"));
+  assert.ok(text.includes("已合并完成"));
   assert.ok(text.includes("PR 评审与合并"));
-  assert.ok(text.includes("GitHub #88 · 已自动合并 ↗"));
+  assert.ok(text.includes("GitHub #88 · 已合并 ↗"));
   assert.ok(text.includes("远程分支 ✓"));
   assert.ok(text.includes("本地 Worktree ✓"));
   assert.ok(text.includes("临时工作区归档 ✓"));
   assert.ok(text.includes("Preview 释放 ✓"));
   assert.ok(text.includes("发布到 Staging"));
 
-  await (findPressableByText(tree, "GitHub #88 · 已自动合并 ↗").props.onPress as () => Promise<void>)();
+  await (findPressableByText(tree, "GitHub #88 · 已合并 ↗").props.onPress as () => Promise<void>)();
   assert.deepEqual(h.calls.openExternalUrl, ["https://github.com/org/repo/pull/88"]);
   h.cleanupRefs(tree);
 });
@@ -2679,6 +2679,36 @@ test("multi-repo UI flows: StartModal preset/multi-select payloads and ArtifactB
   benchHarness.cleanupRefs(benchTree);
 });
 
+test("Artifact Bench exposes a working PR link during CI and omits illegal controls", async () => {
+  const waiting = makeRun("run-ci-wait", {
+    phase: "review", status: "ready", stopAt: "merge", remoteActivity: "automatic",
+    prNumber: 99, prUrl: "https://github.com/org/repo/pull/99", prPlatform: "github",
+    events: [{ id: "ci", phase: "review", slot: "host", kind: "ci_waiting",
+      detail: "正在等待 PR CI 检查", at: "2026-12-16T15:00:00Z" }],
+  });
+  const h = createWorkbenchHarness({ runs: [waiting] });
+  const { FactoryArtifactBench } = h.artifactBenchMod as {
+    FactoryArtifactBench: (props: Record<string, unknown>) => unknown;
+  };
+  const render = (run: FactoryRun) => h.renderer.render({
+    type: FactoryArtifactBench, key: run.id,
+    props: { theme: baseTheme, run, readOnly: false, onOpenAgent() {} },
+  });
+  const tree = render(waiting);
+  assert.match(collectText(tree), /等待 CI/);
+  assert.doesNotMatch(collectText(tree), /采纳交付|可以验收|自动交付中/);
+  await (findPressableByText(tree, "GitHub #99 · 打开 ↗").props.onPress as () => Promise<void>)();
+  assert.deepEqual(h.calls.openExternalUrl, [waiting.prUrl]);
+
+  const running = makeRun("run-stalled", { phase: "build", status: "running", events: [], createdAt: "2026-12-16T14:00:00Z", updatedAt: "2026-12-16T14:00:00Z" });
+  h.setClockNowMs(Date.parse("2026-12-16T14:30:00Z"));
+  const stalled = render(running);
+  assert.match(collectText(stalled), /等待响应较久/);
+  assert.doesNotMatch(collectText(stalled), /重试/);
+  await (findPressableByText(stalled, "暂停").props.onPress as () => Promise<void>)();
+  assert.deepEqual(h.calls.controlRun, [{ runId: running.id, expectedRevision: running.revision, action: "pause" }]);
+});
+
 test("ArtifactBench renders top-bar discard (without worktree cleanup) and remote recovery actions on reconcile pause", async () => {
   const pausedRun = makeRun("run-paused-drift", {
     revision: 7,
@@ -2711,6 +2741,7 @@ test("ArtifactBench renders top-bar discard (without worktree cleanup) and remot
     FactoryArtifactBench: (props: Record<string, unknown>) => unknown;
   };
   let currentRun = pausedRun;
+  let readOnly = false;
   const renderBench = () =>
     h.renderer.render({
       type: FactoryArtifactBench,
@@ -2718,7 +2749,7 @@ test("ArtifactBench renders top-bar discard (without worktree cleanup) and remot
       props: {
         theme: baseTheme,
         run: currentRun,
-        readOnly: false,
+        readOnly,
         onOpenAgent: () => {},
       },
     });
@@ -2753,6 +2784,32 @@ test("ArtifactBench renders top-bar discard (without worktree cleanup) and remot
     cleanupWorktree: false,
   });
 
+  currentRun = makeRun("run-missing-number", {
+    phase: "review", status: "interrupted", revision: 8,
+    lastError: "远端对账暂停：创建 PR 超时",
+    remoteDelivery: pausedRun.remoteDelivery!.map((intent) => ({ ...intent, prNumber: undefined })),
+  });
+  tree = renderBench();
+  assert.doesNotMatch(collectText(tree), /同步远端 HEAD|确认外部已合并|确认外部已关闭/);
+  await (findPressableByText(tree, "继续").props.onPress as () => Promise<void>)();
+  assert.deepEqual(h.calls.controlRun, [{ runId: currentRun.id, expectedRevision: 8, action: "resume" }]);
+
+  for (const status of ["interrupted", "failed"] as const) {
+    currentRun = makeRun("stale-" + status, {
+      phase: "review", status, lastError: pausedRun.lastError, remoteDelivery: pausedRun.remoteDelivery,
+      delivery: {
+        mode: "push-pr", targetBranch: "main", prNumber: 99, prUrl: "https://github.com/org/repo/pull/99",
+        prPlatform: "github", merged: true, prMergedBy: "external", commitSha: "a".repeat(40),
+        worktreeCleaned: false, summary: "旧回执", at: pausedRun.createdAt,
+      },
+    });
+    tree = renderBench();
+    const staleText = collectText(tree);
+    assert.match(staleText, /GitHub #99 · 合并回执待核对/);
+    assert.doesNotMatch(staleText, /· (外部)?已合并 ↗/);
+    assert.doesNotMatch(staleText, /继续|重试/);
+  }
+
   currentRun = makeRun("run-ready-drift", {
     revision: 8,
     phase: "review",
@@ -2772,6 +2829,14 @@ test("ArtifactBench renders top-bar discard (without worktree cleanup) and remot
     (vnode) => vnode.type === "Pressable" && collectText(vnode).trim() === "丢弃",
   );
   assert.equal(discardButtons.length, 1, "review/ready should not duplicate discard button");
+  assert.match(readyText, /交付待核对/);
+  assert.doesNotMatch(readyText, /采纳交付|可以验收/);
+
+  readOnly = true;
+  tree = renderBench();
+  for (const label of ["同步远端 HEAD", "确认外部已合并", "确认外部已关闭", "丢弃"]) {
+    assert.equal(findPressableByText(tree, label).props.disabled, true);
+  }
   h.cleanupRefs(tree);
 });
 
@@ -2842,4 +2907,47 @@ test("FactoryArtifactBench exposes PR status refresh and external merge closure 
   assert.ok(mergedText.includes("外部已合并"));
   assert.ok(!mergedText.includes("已自动合并并清理"));
   h.cleanupRefs(tree);
+});
+
+test("Artifact Bench keeps the guarded reuse path for reloaded legacy PR receipts", async () => {
+  const held = makeRun("run-legacy-remote", {
+    phase: "review", status: "interrupted", stopAt: "pr",
+    remoteActivity: "manual", legacyRemoteRecovery: true,
+    lastError: "旧任务缺少远端交付意图；请核对原始 PR 回执",
+    delivery: {
+      mode: "push-pr", targetBranch: "main", prNumber: 99, prPlatform: "github",
+      prUrl: "https://github.com/org/repo/pull/99", commitSha: "4".repeat(40),
+      merged: false, worktreeCleaned: false, summary: "PR #99", at: "2026-12-16T15:00:00Z",
+    },
+  });
+  const h = createWorkbenchHarness({ runs: [held] });
+  const { FactoryArtifactBench } = h.artifactBenchMod as {
+    FactoryArtifactBench: (props: Record<string, unknown>) => unknown;
+  };
+  const render = (run: FactoryRun) => h.renderer.render({
+    type: FactoryArtifactBench, key: run.id,
+    props: { theme: baseTheme, run, readOnly: false, onOpenAgent() {} },
+  });
+  const pausedTree = render(held);
+  assert.match(collectText(pausedTree), /交付待核对/);
+  assert.doesNotMatch(collectText(pausedTree), /复用原 PR/);
+  await (findPressableByText(pausedTree, "继续").props.onPress as () => Promise<void>)();
+  assert.deepEqual(h.calls.controlRun, [{ runId: held.id, expectedRevision: held.revision, action: "resume" }]);
+
+  const resumed = makeRun(held.id, {
+    ...held, revision: held.revision + 1, status: "ready", lastError: null,
+    checkRuns: [makeCheckRun()],
+    review: { verdict: "approved", summary: "复核通过", blockers: [], advisories: [], unverified: [],
+      commitSha: "4".repeat(40), at: "2026-12-16T15:00:00Z" },
+    events: [{ id: "resume", phase: "review", slot: "user", kind: "run_resumed",
+      detail: "一键续跑任务", at: "2026-12-16T15:01:00Z" }],
+  });
+  const readyTree = render(resumed);
+  await (findPressableByText(readyTree, "复用原 PR").props.onPress as () => Promise<void>)();
+  assert.deepEqual(h.calls.acceptRun, [{
+    runId: held.id, expectedRevision: resumed.revision, mode: "push-pr", cleanupWorktree: false,
+  }]);
+  const receiptMissing = render({ ...resumed, delivery: null, prNumber: 99 });
+  assert.doesNotMatch(collectText(receiptMissing), /复用原 PR|采纳交付/);
+  h.cleanupRefs(receiptMissing);
 });

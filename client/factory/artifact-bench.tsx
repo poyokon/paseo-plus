@@ -1,3 +1,4 @@
+import { getVerificationBlockReason } from "../../shared/factory-evidence";
 import { EMPTY_TEST_EVIDENCE, getCheckIssue } from "../../shared/factory-evidence";
 import type { PluginTheme } from "@getpaseo/plugin";
 import { openExternalUrl } from "@getpaseo/plugin/client";
@@ -27,6 +28,13 @@ import {
   HUMAN_EXECUTION_KIND_LABELS,
   buildAcceptanceSummary,
   buildArtifactStats,
+  conversationPreviews,
+  canRecoverRemoteDelivery,
+  deliveryPresentation,
+  hasLegacyPrReceipt,
+  hasResumedLegacyDelivery,
+  reviewReadinessLabel,
+  runControlActions,
   buildPlanDecisionBrief,
   buildRunSessions,
   detectRunStall,
@@ -49,29 +57,6 @@ const GIT_DELIVERY_MODES: readonly FactoryDeliveryMode[] = ["merge-local", "push
 const PREVIEW_DELIVERY_MODES: readonly FactoryDeliveryMode[] = ["keep-branch"];
 const PR_DELIVERY_MODES: readonly FactoryDeliveryMode[] = ["push-pr", "keep-branch"];
 const NON_GIT_DELIVERY_MODES: readonly FactoryDeliveryMode[] = ["complete-report"];
-const REMOTE_DRIFT_RESET_KINDS: ReadonlySet<string> = new Set([
-  "review_ready",
-  "pr_ready",
-  "remote_delivery_reconciled",
-  "remote_head_synced",
-  "run_resumed",
-  "run_retried",
-]);
-
-function isCurrentRemoteDrift(run: FactoryRun): boolean {
-  const events = run.events ?? [];
-  for (let index = events.length - 1; index >= 0; index -= 1) {
-    const event = events[index]!;
-    if (event.phase !== "review" || REMOTE_DRIFT_RESET_KINDS.has(event.kind)) {
-      return false;
-    }
-    if (event.kind === "remote_head_drifted") {
-      return true;
-    }
-  }
-  return false;
-}
-
 export type ArtifactDeliveryPolicy = {
   isNonGit: boolean;
   stopAt: FactoryStopAt | null;
@@ -96,9 +81,11 @@ function normalizeRunStopAt(stopAt: FactoryRun["stopAt"] | undefined): FactorySt
 }
 
 export function resolveArtifactDeliveryPolicy(
-  run: Pick<FactoryRun, "executionKind" | "repos" | "stopAt">,
+  run: Pick<FactoryRun, "executionKind" | "repos" | "stopAt"> &
+    Partial<Pick<FactoryRun, "originAgentId" | "originWorkspaceId">>,
 ): ArtifactDeliveryPolicy {
-  const stopAt = normalizeRunStopAt(run.stopAt);
+  const stopAt = normalizeRunStopAt(run.stopAt) ??
+    (run.originAgentId?.trim() || run.originWorkspaceId?.trim() ? "preview" : null);
   if (isNonGitRun(run)) {
     return {
       isNonGit: true,
@@ -200,22 +187,6 @@ export function formatDeliveryBoundaryHint(
   return willCleanupWorktree
     ? "合并与清理边界：将分支合并到本地目标分支，并在成功后按设置清理本地隔离工作树。"
     : "合并与清理边界：将分支合并到本地目标分支，保留本地隔离工作树。";
-}
-
-function canOpenPrForRun(run: Pick<FactoryRun, "stopAt" | "autopilot">): boolean {
-  const stopAt = normalizeRunStopAt(run.stopAt);
-  if (stopAt !== null) {
-    return stopAt === "pr" || stopAt === "merge";
-  }
-  return run.autopilot === true;
-}
-
-function willAutoMergePr(run: Pick<FactoryRun, "stopAt" | "autopilot" | "autoMergePr">): boolean {
-  const stopAt = normalizeRunStopAt(run.stopAt);
-  if (stopAt !== null) {
-    return stopAt === "merge" && run.autoMergePr !== false;
-  }
-  return run.autopilot === true && run.autoMergePr !== false;
 }
 
 type PendingDestructiveAction = {
@@ -600,7 +571,9 @@ function extractFilePatch(patch: string, filePath: string): string {
 }
 
 function pipelineStageLabel(run: FactoryRun): string {
-  const stopAt = normalizeRunStopAt(run.stopAt);
+  const stopAt = resolveArtifactDeliveryPolicy(run).stopAt;
+  const delivery = deliveryPresentation(run);
+  if (delivery) return delivery.label;
   const modeSuffix =
     run.phase !== "done" && run.phase !== "canceled"
       ? stopAt
@@ -609,15 +582,6 @@ function pipelineStageLabel(run: FactoryRun): string {
           ? " · 全自动"
           : ""
       : "";
-  if (run.phase === "done") {
-    if (run.delivery?.merged) {
-      return run.delivery.prMergedBy === "external" ? "已确认外部合并" : "已自动合并并清理";
-    }
-    if (run.delivery?.mode === "keep-branch") return "已完成验收（保留分支）";
-    if (run.delivery?.mode === "complete-report") return "已完成验收（已归档报告）";
-    return "已完成交付";
-  }
-  if (run.phase === "canceled") return "已丢弃";
   if (run.phase === "prepare") return `阶段 1/3 · 调研与规划${modeSuffix}`;
   if (run.phase === "build") {
     if (run.activeSlot === "reviewer") return `阶段 2/3 · 独立复核${modeSuffix}`;
@@ -633,36 +597,14 @@ function calloutMetaForRun(
   stalled: boolean,
   elapsedLabel: string,
 ): { icon: string; toneColorKey: "success" | "warning" | "danger" | "info" | "muted"; title: string; detail: string } {
-  if (run.phase === "done") {
+  const delivery = deliveryPresentation(run);
+  if (delivery) {
     return {
-      icon: "CheckCircle2",
-      toneColorKey: "success",
-      title: "流水线已完成",
-      detail: run.delivery?.summary || run.review?.summary || run.build?.summary || "本次任务已完成交付。",
-    };
-  }
-  if (run.phase === "canceled") {
-    return {
-      icon: "XCircle",
-      toneColorKey: "muted",
-      title: "任务已丢弃",
-      detail: "已停止后台流水线。",
-    };
-  }
-  if (run.status === "failed") {
-    return {
-      icon: "AlertCircle",
-      toneColorKey: "danger",
-      title: "流水线执行异常",
-      detail: run.lastError || "当前阶段运行出错，可重试或进入对话排查。",
-    };
-  }
-  if (run.status === "interrupted") {
-    return {
-      icon: "PauseCircle",
-      toneColorKey: "warning",
-      title: run.lastError ? "流水线已中断" : "流水线已暂停",
-      detail: run.lastError || "可继续执行，或先在对话里调整约束。",
+      icon: run.phase === "done" ? "CheckCircle2" : delivery.active ? "Clock" : "AlertCircle",
+      toneColorKey: run.phase === "done" ? "success" : run.status === "failed" ? "danger"
+        : delivery.active || run.phase === "canceled" ? "muted" : "warning",
+      title: delivery.label,
+      detail: delivery.detail || (run.phase === "done" ? run.delivery?.summary : run.lastError) || "",
     };
   }
   if (run.phase === "prepare" && run.status === "needs_input") {
@@ -674,62 +616,12 @@ function calloutMetaForRun(
     };
   }
   if (run.phase === "review" && run.status === "ready") {
-    if (stats.blockerCount > 0) {
-      return {
-        icon: "AlertTriangle",
-        toneColorKey: "danger",
-        title: `发现 ${stats.blockerCount} 项阻断问题`,
-        detail: "存在未解决阻断项，建议继续修改或核对后强制交付。",
-      };
-    }
-    if (stats.totalChecks === 0) {
-      return {
-        icon: "AlertCircle",
-        toneColorKey: "warning",
-        title: "尚未运行自动检查",
-        detail: "当前还没有检查实跑证据，建议先点「跑检查」验证再交付。",
-      };
-    }
-    const stopAt = normalizeRunStopAt(run.stopAt);
-    const hasPrRef = Boolean(run.delivery?.prNumber ?? run.prNumber ?? run.delivery?.prUrl ?? run.prUrl);
-    if (run.delivery?.merged || run.delivery?.prState === "merged") {
-      return {
-        icon: "CheckCircle2",
-        toneColorKey: "success",
-        title: "PR 已在外部合并 · 待确认收尾",
-        detail: run.delivery?.summary || "远端 PR 已合并，请点击「确认外部已合并」将任务标记为完成（不自动删除本地工作树）。",
-      };
-    }
-    if (run.delivery?.prState === "closed") {
-      return {
-        icon: "AlertCircle",
-        toneColorKey: "warning",
-        title: "PR 已在外部关闭（未合并）",
-        detail: run.delivery?.summary || "远端 PR 已关闭且未合并，可刷新确认、反馈返工或确认外部已关闭。",
-      };
-    }
-    if (stopAt === "pr" && hasPrRef && (run.events ?? []).some((event) => event.kind === "pr_ready" || event.kind === "pr_ready_for_merge")) {
-      const num = run.delivery?.prNumber ?? run.prNumber;
-      return {
-        icon: "GitPullRequest",
-        toneColorKey: "info",
-        title: num ? `PR #${num} 已创建 · 等待人工合并` : "PR 已创建 · 等待人工合并",
-        detail: "已按策略（stopAt=pr）暂停等待人工合并。在 GitHub/Gitea 合并后，点击「刷新 PR 状态」或「确认外部已合并」即可收尾。",
-      };
-    }
-    const readyTitle =
-      stopAt === "preview"
-        ? "独立复核已通过 · 可验收（预览后停住）"
-        : stopAt === "pr"
-          ? "独立复核已通过 · 可验收（创建 PR 后停住）"
-          : stopAt === "merge"
-            ? "独立复核已通过 · 可验收（禁止本地合并）"
-            : "独立复核已通过 · 可验收交付";
+    const blocked = getVerificationBlockReason(run);
     return {
-      icon: "CheckCircle2",
-      toneColorKey: "success",
-      title: readyTitle,
-      detail: run.review?.summary || run.build?.summary || "编码、自动检查与独立复核已完成，可直接采纳交付。",
+      icon: blocked ? "AlertCircle" : "CheckCircle2",
+      toneColorKey: blocked ? "warning" : "success",
+      title: reviewReadinessLabel(run),
+      detail: blocked || run.review?.summary || run.build?.summary || "",
     };
   }
   if (stalled) {
@@ -737,7 +629,7 @@ function calloutMetaForRun(
       icon: "Clock",
       toneColorKey: "warning",
       title: `等待响应较久（${elapsedLabel || "3m+"}）`,
-      detail: "后台步骤暂无新回报，可进入对话查看权限/进度，或点击重试。",
+      detail: "后台步骤暂无新回报，可进入对话查看权限和进度。",
     };
   }
   return {
@@ -1001,13 +893,11 @@ export function FactoryArtifactBench({
   const hasIsolatedWorktree =
     run.worktreeIsolated || (run.repos?.some((repo) => repo.worktreeIsolated) ?? false);
   const isWaitingReply = run.phase === "prepare" && run.status === "needs_input";
-  const isReadyAccept = run.phase === "review" && run.status === "ready";
+  const controlActions = runControlActions(run);
+  const reuseLegacyPr = deliveryPolicy.allowsPushPr && hasResumedLegacyDelivery(run) && hasLegacyPrReceipt(run);
+  const isReadyAccept = reuseLegacyPr ||
+    (run.phase === "review" && run.status === "ready" && !deliveryPresentation(run));
   const isTerminal = isTerminalRun(run);
-  const showTopDiscard =
-    !isTerminal &&
-    (run.status === "interrupted" || run.status === "failed") &&
-    !isWaitingReply &&
-    !isReadyAccept;
   const hasRemoteIntents = Boolean(run.remoteDelivery?.length);
   const hasLinkedPr = multiRepo
     ? orderedRepos.some((repo) => typeof (run.delivery?.repos?.find((item) => item.projectId === repo.projectId)?.prNumber ?? repo.prNumber) === "number")
@@ -1019,24 +909,22 @@ export function FactoryArtifactBench({
           .filter((repo) => !run.delivery?.repos?.find((item) => item.projectId === repo.projectId)?.skipped)
           .every((repo) => typeof (run.delivery?.repos?.find((item) => item.projectId === repo.projectId)?.prNumber ?? repo.prNumber) === "number") && hasLinkedPr
       : hasLinkedPr;
-  const allIntentsHavePr = allPrsKnown;
-  const showRemoteRecoveryBanner =
-    !isTerminal &&
-    !run.remoteActivity &&
-    hasRemoteIntents &&
-    (Boolean(run.lastError?.startsWith("远端对账暂停：")) || isCurrentRemoteDrift(run));
+  const mergeNeedsReview = run.status === "interrupted" || run.status === "failed";
+  const showRemoteRecoveryBanner = canRecoverRemoteDelivery(run);
+  const showTopDiscard = showRemoteRecoveryBanner ||
+    (!isTerminal && (run.status === "interrupted" || run.status === "failed"));
   const showPrStatusBar =
     !isTerminal &&
     !showRemoteRecoveryBanner &&
     !isOpsLocal &&
     !run.remoteActivity &&
-    isReadyAccept &&
+    run.phase === "review" && run.status === "ready" &&
     hasLinkedPr;
-  const rawDeliveryMode = runChanged ? deliveryPolicy.defaultMode : deliveryMode;
+  const rawDeliveryMode = reuseLegacyPr ? "push-pr" : runChanged ? deliveryPolicy.defaultMode : deliveryMode;
   const effectiveDeliveryMode: FactoryDeliveryMode = deliveryPolicy.allowedModes.includes(rawDeliveryMode)
     ? rawDeliveryMode
     : deliveryPolicy.defaultMode;
-  const willCleanupWorktree = shouldCleanupWorktreeOnAccept(
+  const willCleanupWorktree = !reuseLegacyPr && shouldCleanupWorktreeOnAccept(
     run,
     effectiveDeliveryMode,
     feed.settings.cleanupWorktreeOnFinish,
@@ -1055,6 +943,11 @@ export function FactoryArtifactBench({
     !isOpsLocal &&
     acceptance.blockers.length > 0 &&
     (effectiveDeliveryMode === "merge-local" || effectiveDeliveryMode === "push-pr");
+
+  const strictDeliveryBlocked = (deliveryPolicy.stopAt !== null || effectiveDeliveryMode === "push-pr") &&
+    Boolean(getVerificationBlockReason(run));
+  const acceptDisabled = disabled || hasEmptyTestEvidence || strictDeliveryBlocked ||
+    (isBlockedMerge && !currentAllowBlockedAccept);
 
   const unansweredCount = isWaitingReply && planBrief
     ? planBrief.compactQuestions.filter((q) => !(currentAnswers[q.id]?.trim())).length
@@ -1204,12 +1097,11 @@ export function FactoryArtifactBench({
   }
 
   async function handleAccept() {
-    if (!isCurrentRunSession() || disabled) return;
+    if (!isCurrentRunSession() || !isReadyAccept || acceptDisabled) return;
     if (!deliveryPolicy.allowedModes.includes(effectiveDeliveryMode)) {
       toast.error("当前停止策略不允许该交付方式");
       return;
     }
-    if (hasEmptyTestEvidence || (isBlockedMerge && !currentAllowBlockedAccept)) return;
     try {
       await feed.acceptRun({
         runId: run.id,
@@ -1229,7 +1121,7 @@ export function FactoryArtifactBench({
   }
 
   async function handleControl(action: "pause" | "resume" | "retry") {
-    if (!isCurrentRunSession() || disabled || controlRunIdsRef.current.has(run.id)) return;
+    if (!isCurrentRunSession() || disabled || !controlActions.includes(action) || controlRunIdsRef.current.has(run.id)) return;
     controlRunIdsRef.current.add(run.id);
     try {
       const updated = await feed.controlRun({
@@ -1286,7 +1178,7 @@ export function FactoryArtifactBench({
   }
 
   async function handleSyncRemoteHead() {
-    if (!isCurrentRunSession() || disabled) return;
+    if (!isCurrentRunSession() || disabled || !showRemoteRecoveryBanner || !allPrsKnown) return;
     try {
       await feed.syncRemoteHead({ runId: run.id, expectedRevision: run.revision });
       if (isCurrentRunSession()) {
@@ -1300,7 +1192,7 @@ export function FactoryArtifactBench({
   }
 
   async function handleCloseExternalPr(outcome: "merged" | "closed") {
-    if (!isCurrentRunSession() || disabled) return;
+    if (!isCurrentRunSession() || disabled || !allPrsKnown) return;
     try {
       await feed.closeExternalPr({ runId: run.id, expectedRevision: run.revision, outcome });
       if (isCurrentRunSession()) {
@@ -1373,9 +1265,10 @@ export function FactoryArtifactBench({
             : t.muted;
   const projectLabel = runProjectDisplayLabel(run);
   const branchShort = run.branch ? run.branch.replace(/^factory\//, "") : null;
-  const prUrl = safeUrl(run.delivery?.prUrl ?? run.prUrl ?? null);
+  const prUrl = safeUrl(run.delivery?.prUrl) ?? safeUrl(run.prUrl);
   const prNumber = run.delivery?.prNumber ?? run.prNumber ?? null;
   const prPlatform = run.delivery?.prPlatform ?? run.prPlatform ?? null;
+  const visibleRepoPreviews = conversationPreviews(run).repos;
   const cleanupReceiptItems = run.delivery
     ? [
         run.delivery.remoteBranchDeleted ? "远程分支 ✓" : null,
@@ -1384,18 +1277,6 @@ export function FactoryArtifactBench({
         run.delivery.previewReleased ? "Preview 释放 ✓" : null,
       ].filter((item): item is string => Boolean(item))
     : [];
-  const terminalBoundaryNote =
-    run.phase === "done" && run.delivery && cleanupReceiptItems.length === 0
-      ? run.delivery.mode === "keep-branch"
-        ? "验收边界：仅保留分支，未合并目标分支，未自动清理隔离工作树。"
-        : run.delivery.mode === "complete-report"
-          ? "验收边界：已完成并归档报告，未执行 Git 合并或目录清理。"
-          : run.delivery.mode === "push-pr" && !run.delivery.merged
-            ? "验收边界：已推送分支并创建 PR，尚未合并目标分支。"
-            : run.delivery.mode === "merge-local" && run.delivery.merged
-              ? "验收边界：已合并到本地目标分支，未清理隔离工作树。"
-              : null
-      : null;
   const stagingUrl = safeUrl(run.stagingDeployment?.url ?? null);
   const availableStagingEnvs = feed.settings.dockerEnvironments.filter((env) => env.role === "staging");
   const canDeployStaging =
@@ -1456,7 +1337,7 @@ export function FactoryArtifactBench({
               onPress={() => onOpenAgent(conversationAgentId)}
             />
           ) : null}
-          {run.status === "running" ? (
+          {controlActions.includes("pause") ? (
             <QuietButton
               theme={theme}
               icon="Pause"
@@ -1464,7 +1345,7 @@ export function FactoryArtifactBench({
               disabled={disabled}
               onPress={() => void handleControl("pause")}
             />
-          ) : run.status === "interrupted" ? (
+          ) : controlActions.includes("resume") ? (
             <MonoPrimaryButton
               theme={theme}
               icon="Play"
@@ -1473,7 +1354,7 @@ export function FactoryArtifactBench({
               disabled={disabled}
               onPress={() => void handleControl("resume")}
             />
-          ) : run.status === "failed" ? (
+          ) : controlActions.includes("retry") ? (
             <MonoPrimaryButton
               theme={theme}
               icon="RotateCcw"
@@ -1524,15 +1405,7 @@ export function FactoryArtifactBench({
               {callout.title}
             </Text>
           </View>
-          {stall.stalled && run.status === "running" ? (
-            <QuietButton
-              theme={theme}
-              icon="RotateCcw"
-              label="重试"
-              disabled={disabled}
-              onPress={() => void handleControl("retry")}
-            />
-          ) : null}
+
         </View>
         <Text numberOfLines={3} style={{ color: t.muted, fontSize: 13, lineHeight: 19, paddingLeft: 22 }}>
           {callout.detail}
@@ -1561,7 +1434,9 @@ export function FactoryArtifactBench({
             </Text>
           </View>
           <Text style={{ color: t.muted, fontSize: 12, lineHeight: 18 }}>
-            同步前请先在对应 worktree 拉取远端提交；同步后将失效旧验证证据，需重新检查与复核。
+            {allPrsKnown
+              ? "同步前请先在对应 worktree 拉取远端提交；同步后将失效旧验证证据，需重新检查与复核。"
+              : "尚未确认全部 PR 编号，请先恢复任务以重新核对远端状态。"}
           </Text>
           <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: space.xs }}>
             {hasLinkedPr ? (
@@ -1573,15 +1448,15 @@ export function FactoryArtifactBench({
                 onPress={() => void handleSyncPrStatus()}
               />
             ) : null}
-            <QuietButton
-              theme={theme}
-              icon="RefreshCw"
-              label="同步远端 HEAD"
-              disabled={disabled}
-              onPress={() => void handleSyncRemoteHead()}
-            />
-            {allIntentsHavePr ? (
+            {allPrsKnown ? (
               <>
+                <QuietButton
+                  theme={theme}
+                  icon="RefreshCw"
+                  label="同步远端 HEAD"
+                  disabled={disabled}
+                  onPress={() => void handleSyncRemoteHead()}
+                />
                 <QuietButton
                   theme={theme}
                   icon="Check"
@@ -1833,20 +1708,22 @@ export function FactoryArtifactBench({
             }
           />
         ) : null}
-        {prUrl || prNumber || (!isOpsLocal && canOpenPrForRun(run)) ? (
+        {prUrl || prNumber || (!isOpsLocal && (deliveryPolicy.allowsPushPr && (deliveryPolicy.stopAt !== null || run.autopilot))) ? (
           <GenKeyValueRow
             theme={theme}
             label="PR 评审与合并"
             value={
               prUrl
-                ? `${prPlatform === "gitea" ? "Gitea" : prPlatform === "github" ? "GitHub" : "PR"}${prNumber ? ` #${prNumber}` : ""} · ${run.delivery?.merged ? (run.delivery.prMergedBy === "external" ? "外部已合并" : "已自动合并") : run.delivery?.prState === "closed" ? "已关闭未合并" : run.delivery?.prState === "draft" ? "草稿" : "打开"} ↗`
-                : willAutoMergePr(run)
+                ? `${prPlatform === "gitea" ? "Gitea" : prPlatform === "github" ? "GitHub" : "PR"}${prNumber ? ` #${prNumber}` : ""} · ${run.delivery?.merged ? (mergeNeedsReview ? "合并回执待核对" : run.delivery.prMergedBy === "external" ? "外部已合并" : "已合并") : run.delivery?.prState === "closed" ? "已关闭未合并" : run.delivery?.prState === "draft" ? "草稿" : "打开"} ↗`
+                : prNumber
+                  ? `PR #${prNumber} · 暂无可用链接`
+                  : deliveryPolicy.stopAt === "merge" && feed.settings.autoMergePr && run.autoMergePr !== false
                   ? "复核通过后自动提 PR 并合并"
                   : deliveryPolicy.stopAt === "pr"
                     ? "复核通过后自动提 PR（不自动合并）"
                     : "复核通过后自动提 PR"
             }
-            valueColor={run.delivery?.merged ? t.success : prUrl ? t.foreground : t.muted}
+            valueColor={run.delivery?.merged && !mergeNeedsReview ? t.success : prUrl ? t.foreground : t.muted}
             onPress={prUrl ? () => void handleOpenUrl(prUrl) : undefined}
           />
         ) : null}
@@ -1920,10 +1797,11 @@ export function FactoryArtifactBench({
           {orderedRepos.map((repo) => {
             const deliveredRepo = run.delivery?.repos?.find((item) => item.projectId === repo.projectId);
             const repoBranchShort = repo.branch ? repo.branch.replace(/^factory\//, "") : null;
-            const repoPreviewUrl = safeUrl(repo.preview?.url ?? null);
-            const repoPrUrl = safeUrl(repo.prUrl ?? deliveredRepo?.prUrl ?? null);
+            const repoPreviewUrl = visibleRepoPreviews.find((item) => item.id === repo.projectId)?.url ?? null;
+            const repoPrUrl = safeUrl(repo.prUrl) ?? safeUrl(deliveredRepo?.prUrl);
             const repoPrNumber = repo.prNumber ?? deliveredRepo?.prNumber ?? null;
             const repoMerged = Boolean(repo.merged || deliveredRepo?.merged);
+            const repoMergeLabel = repoMerged ? mergeNeedsReview ? " · 合并回执待核对" : " · 已合并" : "";
             const repoStagingUrl = safeUrl(repo.stagingDeployment?.url ?? null);
             const repoChecking = currentCheckingRepoId === repo.projectId;
             const hasDiffStats = Boolean(repo.diffStats && repo.diffStats.fileCount > 0);
@@ -2030,15 +1908,15 @@ export function FactoryArtifactBench({
                       >
                         <Text
                           style={{
-                            color: repoMerged ? t.success : t.foreground,
+                            color: repoMerged && !mergeNeedsReview ? t.success : t.foreground,
                             fontSize: 11,
                             fontWeight: "600",
                             fontVariant: ["tabular-nums"],
                           }}
                         >
                           {repoPrNumber
-                            ? `PR #${repoPrNumber}${repoMerged ? " · 已合并" : ""} ↗`
-                            : `PR${repoMerged ? " · 已合并" : ""} ↗`}
+                            ? `PR #${repoPrNumber}${repoMergeLabel} ↗`
+                            : `PR${repoMergeLabel} ↗`}
                         </Text>
                       </Pressable>
                     ) : null}
@@ -2521,7 +2399,7 @@ export function FactoryArtifactBench({
             gap: space.sm,
           }}
         >
-          {!isOpsLocal ? (
+          {!isOpsLocal && !reuseLegacyPr ? (
             <View style={row}>
               {deliveryPolicy.allowedModes.map((mode) => {
                 const selected = effectiveDeliveryMode === mode;
@@ -2554,7 +2432,7 @@ export function FactoryArtifactBench({
           ) : null}
 
           <Text style={{ color: t.muted, fontSize: 12, lineHeight: 17 }}>
-            {deliveryBoundaryHint}
+            {reuseLegacyPr ? "核对原始回执后复用 PR，保留隔离工作树。" : deliveryBoundaryHint}
           </Text>
 
           {isBlockedMerge ? (
@@ -2583,8 +2461,8 @@ export function FactoryArtifactBench({
               <MonoPrimaryButton
                 theme={theme}
                 icon="Check"
-                label={isOpsLocal ? "标记完成" : "采纳交付"}
-                disabled={disabled || hasEmptyTestEvidence || (isBlockedMerge && !currentAllowBlockedAccept)}
+                label={reuseLegacyPr ? "复用原 PR" : isOpsLocal ? "标记完成" : "采纳交付"}
+                disabled={acceptDisabled}
                 onPress={() => void handleAccept()}
               />
               {conversationAgentId ? (
@@ -2622,7 +2500,7 @@ export function FactoryArtifactBench({
               {run.archivedAt
                 ? `已归档 · ${run.phase === "done" ? "任务已完成" : "任务已丢弃"}`
                 : prUrl
-                  ? `${run.delivery?.merged ? (run.delivery.prMergedBy === "external" ? "PR 已外部合并：" : "PR 已自动合并：") : "PR："}${prNumber ? `#${prNumber} ` : ""}${prUrl}`
+                  ? `${run.delivery?.merged ? (run.delivery.prMergedBy === "external" ? "PR 已外部合并：" : "PR 已合并：") : "PR："}${prNumber ? `#${prNumber} ` : ""}${prUrl}`
                   : run.phase === "done"
                     ? "任务已完成"
                     : "任务已丢弃"}
@@ -2656,10 +2534,6 @@ export function FactoryArtifactBench({
           {cleanupReceiptItems.length > 0 ? (
             <Text style={{ color: t.success, fontSize: 12, fontWeight: "500" }}>
               收尾清理：{cleanupReceiptItems.join(" · ")}
-            </Text>
-          ) : terminalBoundaryNote ? (
-            <Text style={{ color: t.muted, fontSize: 12 }}>
-              {terminalBoundaryNote}
             </Text>
           ) : null}
         </View>

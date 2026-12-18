@@ -177,6 +177,7 @@ function createTimelineHarness() {
   const modules: Record<string, unknown> = {
     "react/jsx-runtime": reactRuntime,
     "react-native": reactNative,
+    "@getpaseo/plugin/client": { useAgent: (id: string) => ({ id, workspaceId: `ws-${id}` }) },
     "@getpaseo/plugin/client/ui": clientUi,
     "zod": { z },
     "../../shared/quick-choices": sharedQuickChoices,
@@ -972,10 +973,11 @@ test("registered card and text renderers forward exact props, wrap card with fac
   assert.equal(receivedCardProps.length, 1);
   assert.deepEqual(receivedCardProps[0], {
     agentId: "agent-lead-1",
+    workspaceId: "ws-agent-lead-1",
     runId: SAMPLE_UUID,
     theme: baseTheme,
   });
-  assert.deepEqual(Object.keys(receivedCardProps[0] ?? {}).sort(), ["agentId", "runId", "theme"]);
+  assert.deepEqual(Object.keys(receivedCardProps[0] ?? {}).sort(), ["agentId", "runId", "theme", "workspaceId"]);
 
   const altTheme: PluginHostProps["theme"] = {
     colors: { ...baseTheme.colors, accent: "#22C55E" },
@@ -992,6 +994,7 @@ test("registered card and text renderers forward exact props, wrap card with fac
   });
   assert.deepEqual(receivedCardProps[1], {
     agentId: "agent-lead-2",
+    workspaceId: "ws-agent-lead-2",
     runId: "run-second",
     theme: altTheme,
   });

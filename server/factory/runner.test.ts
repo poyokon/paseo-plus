@@ -10892,6 +10892,8 @@ test("investigation workspace lifecycle: keep-branch after restart, ops-local co
     { workspaceId: "ws-inv-proj-1", projectId: "proj-1", cwd: join(dir, "main"), owner: "owner-proj-1" },
   ]);
   assert.equal(archivedCalls.length, 0);
+  await runner1.waitForIdle(started.id);
+  assert.equal((await runner1.getRun(started.id))?.slotExecution, null);
   await runner1.close();
 
   // Restart with fresh runner (empty in-memory worktreeMeta)

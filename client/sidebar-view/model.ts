@@ -810,6 +810,7 @@ export function areSidebarSettingsEqual(
     left.factoryRunningSectionCollapsed === right.factoryRunningSectionCollapsed &&
     left.recentSectionCollapsed === right.recentSectionCollapsed &&
     left.showDiffStat === right.showDiffStat &&
+    left.hideBotThreads === right.hideBotThreads &&
     sameStringArray(left.collapsedGroups, right.collapsedGroups) &&
     sameStringArray(left.collapsedProjects, right.collapsedProjects)
   );
@@ -1297,3 +1298,8 @@ export function buildSidebarProjection<
   };
 }
 
+
+
+export function countsForBotWorkspaceVisibility(agent: { background?: boolean; archivedAt?: string | null }) {
+  return !agent.archivedAt && !agent.background;
+}
