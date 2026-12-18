@@ -138,7 +138,7 @@ function fixture(review: Reviewer = async () => allow, timeout = 3000, cwd = pro
 }
 
 test("defaults to Gemini Auto and Astra Medium, honors a different model and selects a one-time action", async () => {
-  assert.deepEqual(autoReviewSchema.parse({}), { enabled: true, backend: "guardian", fallback: true, model: "gpt-6.3-astra", effort: "medium", allowExplicitHighRisk: false });
+  assert.deepEqual(autoReviewSchema.parse({}), { enabled: true, backend: "guardian", fallback: true, model: "gpt-6.3-astra", effort: "medium", allowExplicitHighRisk: true });
   assert.equal(autoReviewSchema.safeParse({ model: "--config" }).success, false);
   assert.equal(autoReviewSchema.safeParse({ effort: "invalid" }).success, false);
   const f = fixture(async (_, values) => values.model === "gpt-6.2-sol" && values.effort === "low" ? allow : null);
@@ -336,7 +336,7 @@ test("tab listing requires explicit authorization and consistent tool names", as
 
 test("denies forbidden actions, leaves high-risk, invalid or unclear answers manual", async () => {
   for (const result of [
-    null, "allow", {}, { decision: "allow" }, { ...allow, risk: "high" }, { ...allow, authorization: "unclear" },
+    null, "allow", {}, { decision: "allow" }, { ...allow, risk: "critical" }, { decision: "allow", authorization: "necessary", risk: "high" }, { ...allow, authorization: "unclear" },
     { ...allow, decision: "manual" }, { ...allow, updatedPermissions: [] }, { ...deny, authorization: "unclear" },
   ]) {
     const f = fixture(async () => result);
@@ -1157,7 +1157,7 @@ test("native pool evicts idle threads and resets when the user changes instructi
 
 test("legacy settings retain the opt-out, model and effort with Guardian defaults", () => {
   const legacy = { enabled: false, model: "existing-model", effort: "high" };
-  assert.deepEqual(autoReviewSchema.parse(legacy), { ...legacy, backend: "guardian", fallback: true, allowExplicitHighRisk: false });
+  assert.deepEqual(autoReviewSchema.parse(legacy), { ...legacy, backend: "guardian", fallback: true, allowExplicitHighRisk: true });
 });
 
 test("non-shell tools use configured fallback or stay manual without native mapping", async (t) => {
@@ -1248,7 +1248,7 @@ for (const allowHigh of [false, true]) {
   test(`foreground factory workers skip ordinary review (allowExplicitHighRisk=${allowHigh})`, async t => {
     const f = fixture(async () => ({ decision: "allow", authorization: "explicit", risk: allowHigh ? "high" : "low" }));
     t.after(f.dispose);
-    if (allowHigh) f.settings.values.allowExplicitHighRisk = true;
+    f.settings.values.allowExplicitHighRisk = allowHigh;
     f.snapshot.labels["paseo-plus.factory-run"] = "run";
     f.setRequest(command("git status"));
     await f.start();
@@ -1735,6 +1735,7 @@ test("sudo, rm, deploy and general flags reach semantic review while keeping hig
   const highCli = await fakeGuardian(t, "allow", "high");
   const keptManual = fixture(undefined, 3000, project, highCli.binary);
   t.after(keptManual.dispose);
+  keptManual.settings.values.allowExplicitHighRisk = false;
   keptManual.user.text = "先拿 worker-0 灰度测试 --interval 3.4 跑 5 分钟";
   keptManual.setRequest({ ...req, id: "permission:high-risk" });
   await keptManual.start();

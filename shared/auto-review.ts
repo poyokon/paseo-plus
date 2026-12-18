@@ -10,7 +10,7 @@ export const autoReviewSchema = z.strictObject({
   fallback: z.boolean().default(true),
   model: reviewModelId.default(REVIEW_MODEL),
   effort: reviewEffort.default("medium"),
-  allowExplicitHighRisk: z.boolean().default(false),
+  allowExplicitHighRisk: z.boolean().default(true),
 });
 export type AutoReviewSettings = z.infer<typeof autoReviewSchema>;
 
