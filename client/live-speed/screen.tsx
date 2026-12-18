@@ -1,7 +1,7 @@
 import { Button, Card, Notice, SegmentedControl } from "../ui/primitives";
 import { dashboardLayout } from "./layout";
 import type { PluginTheme } from "@getpaseo/plugin";
-import { type PluginScreenProps, useRpc, useSettings, useSubscription } from "@getpaseo/plugin/client";
+import { type PluginScreenProps, useRpc, useSubscription } from "@getpaseo/plugin/client";
 import { Icon, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
 import { Component, useCallback, useEffect, useMemo, useRef, useState, type ComponentProps, type ReactNode } from "react";
 import { Platform, Pressable, StyleSheet, Text, View, type ScrollView as NativeScrollView, type ViewStyle } from "react-native";
@@ -11,12 +11,7 @@ import {
 } from "../../shared/live-speed";
 import { readQuotaRpc, type QuotaSnapshot } from "../../shared/quota";
 import { TOKEN_STATS_RANGES, readTokenStatsRpc, tokenTotal, type TokenStatsRange, type TokenStatsSnapshot } from "../../shared/token-stats";
-import {
-  DEFAULT_FINGERPRINT_SETTINGS,
-  fingerprintSettings,
-} from "../../shared/fingerprint";
 import { FingerprintOverviewTab } from "../fingerprint/overview-tab";
-import { useFingerprintMap } from "../fingerprint/store";
 import { withAlpha } from "./format";
 import { LiveRateCard } from "./live-rate";
 import { createLiveSpeedPalette, hueColor, type HueName } from "./palette";
@@ -103,7 +98,6 @@ export function LiveSpeedScreen(props: PluginScreenProps) {
 function LiveSpeedDashboard({ theme, layout, navigation, params }: PluginScreenProps) {
   const requestedTab: DashboardTab = params?.tab === "fingerprint" ? "fingerprint" : "tokens";
   const [activeTab, setActiveTab] = useState<DashboardTab>(requestedTab);
-  const [fpRefreshVersion, setFpRefreshVersion] = useState(0);
   const [range, setRange] = useState<TokenStatsRange>("7d");
   const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
   const [windowMinutes, setWindowMinutes] = useState<LiveSpeedWindow>(30);
@@ -124,12 +118,6 @@ function LiveSpeedDashboard({ theme, layout, navigation, params }: PluginScreenP
   const scrollRef = useRef<NativeScrollView>(null);
 
   const toast = useToast();
-  const fpSettings = useSettings(fingerprintSettings);
-  const fingerprintMap = useFingerprintMap();
-  const showFingerprintBadges =
-    fpSettings.status === "ready"
-      ? fpSettings.values.showDashboardBadges
-      : DEFAULT_FINGERPRINT_SETTINGS.showDashboardBadges;
   const resetLiveSpeed = useRpc(resetLiveSpeedRpc);
   const readTokenStats = useRpc(readTokenStatsRpc);
   const readQuota = useRpc(readQuotaRpc);
@@ -288,27 +276,12 @@ function LiveSpeedDashboard({ theme, layout, navigation, params }: PluginScreenP
   const calibrationEntries = Object.entries(snapshot?.calibrations ?? {}).slice(0, 8);
 
   const handleRefreshAll = async () => {
-    if (activeTab === "fingerprint") {
-      setFpRefreshVersion((v) => v + 1);
-      setUpdatedAt(Date.now());
-      return;
-    }
     if (refreshPhase !== "idle") return;
     setUpdatedAt(null);
     setRefreshPhase("requesting");
     const results = await Promise.all([fetchTokenStats(range, true), fetchQuota(true)]);
     if (mountedRef.current) setRefreshPhase(results.every(Boolean) ? "settling" : "idle");
   };
-
-  const fpCounts = useMemo(() => {
-    let mismatch = 0;
-    let switched = 0;
-    for (const item of fingerprintMap.values()) {
-      if (item.status === "mismatch") mismatch += 1;
-      else if (item.status === "switched") switched += 1;
-    }
-    return { total: fingerprintMap.size, mismatch, switched, alert: mismatch + switched };
-  }, [fingerprintMap]);
 
   const tokenRangeTotal = tokenStats ? tokenTotal(tokenStats.totals) : 0;
 
@@ -355,15 +328,15 @@ function LiveSpeedDashboard({ theme, layout, navigation, params }: PluginScreenP
               <SegmentedControl<TokenStatsRange> theme={theme} options={TOKEN_STATS_RANGES.map(item => [item, `${item.slice(0, -1)} 天`] as const)}
                 value={range} onChange={setRange} />
             )}
-            <Button theme={theme} size="sm" variant="ghost"
+            {activeTab === "tokens" && <Button theme={theme} size="sm" variant="ghost"
               label={refreshing ? "刷新中…" : "刷新"}
-              accessibilityLabel={activeTab === "fingerprint" ? "刷新会话指纹与基线" : "刷新统计与额度"}
+              accessibilityLabel="刷新统计与额度"
               icon="RefreshCw"
-              disabled={activeTab === "tokens" && refreshing}
-              busy={activeTab === "tokens" && refreshing}
+              disabled={refreshing}
+              busy={refreshing}
               onPress={handleRefreshAll}
-            />
-            {updatedAt !== null && !compactStats && (
+            />}
+            {activeTab === "tokens" && updatedAt !== null && !compactStats && (
               <View style={[styles.rowCenter, styles.gap4]}>
                 <Icon name="Check" size={14} color={palette.positive} />
                 <Text accessibilityLiveRegion="polite" style={[styles.text12, styles.semibold, { color: palette.positive }]}>
@@ -394,9 +367,6 @@ function LiveSpeedDashboard({ theme, layout, navigation, params }: PluginScreenP
             ] as const
           ).map((item) => {
             const selected = activeTab === item.key;
-            const showAlertBadge = item.key === "fingerprint" && fpCounts.alert > 0;
-            const showCountBadge = item.key === "fingerprint" && !showAlertBadge && fpCounts.total > 0;
-            const badgeColor = fpCounts.mismatch > 0 ? palette.danger : palette.warning;
             return (
               <Pressable
                 key={item.key}
@@ -426,20 +396,6 @@ function LiveSpeedDashboard({ theme, layout, navigation, params }: PluginScreenP
                 >
                   {item.label}
                 </Text>
-                {showAlertBadge && (
-                  <View style={[styles.tabBadge, { backgroundColor: withAlpha(badgeColor, dark ? 0.22 : 0.14) }]}>
-                    <Text style={[styles.text12, styles.bold, styles.tabular, { color: badgeColor }]}>
-                      {fpCounts.alert}
-                    </Text>
-                  </View>
-                )}
-                {showCountBadge && (
-                  <View style={[styles.tabBadge, { backgroundColor: withAlpha(colors.foregroundMuted, dark ? 0.2 : 0.12) }]}>
-                    <Text style={[styles.text12, styles.semibold, styles.tabular, { color: colors.foregroundMuted }]}>
-                      {fpCounts.total}
-                    </Text>
-                  </View>
-                )}
               </Pressable>
             );
           })}
@@ -447,13 +403,7 @@ function LiveSpeedDashboard({ theme, layout, navigation, params }: PluginScreenP
 
         {activeTab === "fingerprint" ? (
           <SectionErrorBoundary sectionName="会话指纹总览" theme={theme}>
-            <FingerprintOverviewTab
-              theme={theme}
-              compact={compactStats}
-              wide={wide}
-              refreshVersion={fpRefreshVersion}
-              onOpenAgent={navigation ? openAgent : undefined}
-            />
+            <FingerprintOverviewTab theme={theme} />
           </SectionErrorBoundary>
         ) : (
           <>
@@ -488,7 +438,6 @@ function LiveSpeedDashboard({ theme, layout, navigation, params }: PluginScreenP
             windowMinutes={windowMinutes}
             onWindow={setWindowMinutes}
             onOpenAgent={navigation ? openAgent : undefined}
-            fingerprints={showFingerprintBadges ? fingerprintMap : undefined}
             compact={compactStats}
           />
         </SectionErrorBoundary>
@@ -605,7 +554,6 @@ const styles = StyleSheet.create({
   tabsCompact: { alignSelf: "stretch" },
   tab: { alignItems: "center", justifyContent: "center", paddingHorizontal: 14, borderRadius: 8 },
   tabCompact: { flex: 1, minWidth: 0, paddingHorizontal: 4 },
-  tabBadge: { paddingHorizontal: 6, paddingVertical: 1, borderRadius: 6 },
   smallCard: { borderRadius: 14, padding: 14 },
   skeletonCard: { gap: 10 },
   placeholder: { borderRadius: 5 },

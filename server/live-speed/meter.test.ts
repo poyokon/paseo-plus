@@ -2542,7 +2542,6 @@ test("Antigravity per-turn ACP usage resets baseline on turn_started across incr
   t.mock.method(nativeMod.NativeLogTailer.prototype, "poll", async () => false);
 
   const timings: LiveTimingEntry[] = [];
-  const liveSteps: Array<{ outTokens: number; decodeMs: number }> = [];
   const hooks = new Map<string, (event: unknown, context: unknown) => Promise<void>>();
   const server = {
     addHook(name: string, handler: (event: unknown, context: unknown) => Promise<void>) {
@@ -2586,7 +2585,6 @@ test("Antigravity per-turn ACP usage resets baseline on turn_started across incr
 
   const cleanup = registerLiveSpeed(server, {
     onLiveTiming: (entry) => { timings.push(entry); },
-    onLiveStep: (step) => { liveSteps.push({ outTokens: step.outTokens, decodeMs: step.decodeMs }); },
   });
 
   const emit = (offsetMs: number, event: unknown) => {
@@ -2651,11 +2649,6 @@ test("Antigravity per-turn ACP usage resets baseline on turn_started across incr
       timings.map((entry) => entry.output),
       [3_075, 17_369, 7_435, 13_268, 500, 1_500],
       "onLiveTiming must receive full per-turn outputs without subtracting previous turns",
-    );
-    assert.deepEqual(
-      liveSteps.map((step) => step.outTokens),
-      [3_075, 17_369, 7_435, 13_268, 500, 1_500],
-      "onLiveStep must receive full per-turn outputs",
     );
   } finally {
     await cleanup();

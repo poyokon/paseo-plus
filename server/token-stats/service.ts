@@ -3,7 +3,7 @@ import { homedir } from "node:os";
 import { basename, join } from "node:path";
 import type { RpcInput } from "@getpaseo/plugin";
 import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
-import { readTokenStatsRpc, type ParsedTokenCall } from "../../shared/token-stats";
+import { readTokenStatsRpc } from "../../shared/token-stats";
 import { pluginDataFile } from "../data-dir";
 import { extractSessionId } from "../paseo-session";
 import { discoverTokenLogRoots, TokenLogIngester } from "./parsers";
@@ -152,19 +152,13 @@ interface TokenStatsServiceDeps {
   filePath: string;
   store: TokenStatsStore;
   ingester: Pick<TokenLogIngester, "scanStep" | "importState" | "exportState">;
-  onRawCalls?: (calls: readonly ParsedTokenCall[]) => void;
   paseoHomeDir?: string | null;
-}
-
-export interface RegisterTokenStatsOptions {
-  onRawCalls?: (calls: readonly ParsedTokenCall[]) => void;
 }
 
 export function createTokenStatsService({
   filePath,
   store,
   ingester,
-  onRawCalls,
   paseoHomeDir = null,
 }: TokenStatsServiceDeps) {
   let disposed = false;
@@ -233,9 +227,6 @@ export function createTokenStatsService({
         result.replacedKeys.length > 0
           ? [...result.calls, ...result.replacedKeys.map((item) => item.next)]
           : result.calls;
-      if (callsToIngest.length > 0) {
-        onRawCalls?.(callsToIngest);
-      }
       const mutated = callsToIngest.length > 0 && store.ingestCalls(callsToIngest, lastScanAt);
       if (result.parentLinks) {
         store.updateParentLinks(result.parentLinks);
@@ -521,13 +512,11 @@ export function createTokenStatsService({
 
 export function registerTokenStats(
   server: PluginServerContext,
-  options: RegisterTokenStatsOptions = {},
 ): TokenStatsController {
   const service = createTokenStatsService({
     filePath: pluginDataFile(STATE_FILE),
     store: new TokenStatsStore(),
     ingester: new TokenLogIngester({ roots: discoverTokenLogRoots() }),
-    onRawCalls: options.onRawCalls,
     paseoHomeDir: process.env.PASEO_HOME?.trim() || join(homedir(), ".paseo"),
   });
   server.handle(readTokenStatsRpc, (input, { paseo }) => service.read(input, paseo));

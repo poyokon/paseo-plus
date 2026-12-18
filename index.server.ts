@@ -23,10 +23,6 @@ import { DEFAULT_NEXT_PROMPT_SETTINGS, type NextPromptSettingsValues } from "./s
 import { isolationKey, listRepositories, repositoryIsolation, repositoryKey, repositoryPath } from "./shared/repositories";
 
 export default function contribute(server: PluginServerContext) {
-  let tokenStats: ReturnType<typeof registerTokenStats> | null = null;
-  const fingerprint = registerFingerprint(server, {
-    onTurnActivity: () => tokenStats?.notifyActivity(),
-  });
   let readNextPromptSettings: () => Promise<NextPromptSettingsValues> = async () => DEFAULT_NEXT_PROMPT_SETTINGS;
   const cleanupNextPrompt = registerNextPrompt(server, {
     onSettingsReader: (reader) => {
@@ -37,18 +33,25 @@ export default function contribute(server: PluginServerContext) {
     readBackendSettings: () => readNextPromptSettings(),
   });
   const cleanupAutoReview = registerAutoReview(server);
-  tokenStats = registerTokenStats(server, {
-    onRawCalls: (calls) => fingerprint.ingestRawLogCalls(calls),
+  const fingerprint = registerFingerprint(server, () => readNextPromptSettings());
+  const tokenStats = registerTokenStats(server);
+  const tokenRefreshTimers = new Set<ReturnType<typeof setTimeout>>();
+  const stopTokenRefresh = server.addHook("agent.turn.after", async () => {
+    tokenStats.notifyActivity();
+    const timer = setTimeout(() => {
+      tokenRefreshTimers.delete(timer);
+      tokenStats.notifyActivity();
+    }, 900);
+    (timer as unknown as { unref?: () => void }).unref?.();
+    tokenRefreshTimers.add(timer);
   });
   const cleanupQuota = registerQuota(server);
   const cleanupFactory = registerFactory(server);
   const cleanupQuickChoices = registerQuickChoices(server);
   const cleanupSecretInput = registerSecretInput(server);
   const cleanupLiveSpeed = registerLiveSpeed(server, {
-    onLiveTiming: (entry) => tokenStats?.recordLiveTiming(entry),
-    onActivity: () => tokenStats?.notifyActivity(),
-    onNativeCall: (call) => fingerprint.ingestRawLogCalls([call]),
-    onLiveStep: (step) => fingerprint.ingestLiveStep({ ...step, effort: null }),
+    onLiveTiming: (entry) => tokenStats.recordLiveTiming(entry),
+    onActivity: () => tokenStats.notifyActivity(),
   });
 
   server.handle(readPromptBookmarks, () => readBookmarks());
@@ -97,14 +100,16 @@ export default function contribute(server: PluginServerContext) {
 
   return async () => {
     removeWorkspaceHook();
+    stopTokenRefresh();
+    for (const timer of tokenRefreshTimers) clearTimeout(timer);
+    await fingerprint.close();
     await cleanupFactory();
     await cleanupAutoReview();
     await cleanupLiveSpeed();
     await cleanupQuickChoices();
     await cleanupSecretInput();
     await cleanupQuota();
-    await tokenStats?.close();
-    await fingerprint.close();
+    await tokenStats.close();
     await cleanupAutoTitle();
     await cleanupNextPrompt();
   };

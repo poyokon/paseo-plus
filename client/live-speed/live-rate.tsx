@@ -23,8 +23,6 @@ import {
   type LiveSpeedWaiting,
   type LiveSpeedWindow,
 } from "../../shared/live-speed";
-import type { SessionFingerprintSummary } from "../../shared/fingerprint";
-import { FingerprintStatusBadge } from "../fingerprint/badge";
 import {
   formatClock,
   formatRate,
@@ -329,7 +327,6 @@ const LiveAgentRow = memo(function LiveAgentRow({
   now,
   dark,
   track,
-  fingerprint,
   onOpenAgent,
 }: {
   theme: PluginTheme;
@@ -337,7 +334,6 @@ const LiveAgentRow = memo(function LiveAgentRow({
   now: number;
   dark: boolean;
   track: string;
-  fingerprint?: SessionFingerprintSummary;
   onOpenAgent?: (agentId: string) => void;
 }) {
   const color = providerColor(agent.provider, dark);
@@ -371,7 +367,6 @@ const LiveAgentRow = memo(function LiveAgentRow({
           >
             {title}
           </Text>
-          {fingerprint && <FingerprintStatusBadge status={fingerprint.status} theme={theme} compact />}
         </View>
         <Text numberOfLines={1} style={[styles.agentMeta, styles.tabular, { color: theme.colors.foregroundMuted }]}>
           {meta}
@@ -422,7 +417,6 @@ export function LiveRateCard({
   windowMinutes,
   onWindow,
   onOpenAgent,
-  fingerprints,
   compact = false,
 }: {
   theme: PluginTheme;
@@ -431,7 +425,6 @@ export function LiveRateCard({
   windowMinutes: LiveSpeedWindow;
   onWindow: (minutes: LiveSpeedWindow) => void;
   onOpenAgent?: (agentId: string) => void;
-  fingerprints?: ReadonlyMap<string, SessionFingerprintSummary>;
   compact?: boolean;
 }) {
   const { colors } = theme;
@@ -551,7 +544,6 @@ export function LiveRateCard({
                     now={snapshot.generatedAt}
                     dark={dark}
                     track={palette.track}
-                    fingerprint={agent.agentId ? fingerprints?.get(agent.agentId) : undefined}
                     onOpenAgent={onOpenAgent}
                   />
                 ))}
