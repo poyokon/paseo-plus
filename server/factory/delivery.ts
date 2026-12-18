@@ -213,6 +213,7 @@ export type MergePrAndCleanupInput = {
   releasePreview?: boolean;
   onReleasePreview?: () => Promise<void>;
   onConfirmed?: (receipt: FactoryDelivery) => Promise<void>;
+  onCleanup?: DeliverRunInput["onCleanup"];
   assertOpen?: () => void;
   ownershipToken?: string | null;
   cleanup?: CleanupPreparedWorktreeInput["cleanup"];
@@ -1327,73 +1328,76 @@ export async function mergePrAndCleanup(input: MergePrAndCleanupInput): Promise<
   await input.onConfirmed?.(receipt);
   input.assertOpen?.();
 
-  let remoteBranchDeleted = false;
-  let remoteCleanupNote: string | null = null;
-  if (input.deleteRemoteBranch !== false) {
-    try {
-      const pushUrl = await git(exec, worktreeCwd, ["remote", "get-url", "--push", "--all", "origin"]);
-      if (pushUrl !== origin) throw new Error("origin 推送地址与已验证地址不一致");
-      input.assertOpen?.();
-      const output = await git(exec, worktreeCwd, [
-        "push", "--porcelain", "--no-follow-tags", `--force-with-lease=${branchRef}:${commitSha}`,
-        "--", pushUrl, `:${branchRef}`,
-      ]);
-      remoteBranchDeleted = output.split("\n").some((line) => line.startsWith(`-\t:${branchRef}\t`));
-      if (!remoteBranchDeleted) remoteCleanupNote = "远程分支删除结果未获确认";
-    } catch (error) {
-      remoteCleanupNote = `远程分支删除未完成：${errorDetail(error)}`;
+  const cleanupDelivery = async (): Promise<FactoryDelivery> => {
+    let remoteBranchDeleted = false;
+    let remoteCleanupNote: string | null = null;
+    if (input.deleteRemoteBranch !== false) {
+      try {
+        const pushUrl = await git(exec, worktreeCwd, ["remote", "get-url", "--push", "--all", "origin"]);
+        if (pushUrl !== origin) throw new Error("origin 推送地址与已验证地址不一致");
+        input.assertOpen?.();
+        const output = await git(exec, worktreeCwd, [
+          "push", "--porcelain", "--no-follow-tags", `--force-with-lease=${branchRef}:${commitSha}`,
+          "--", pushUrl, `:${branchRef}`,
+        ]);
+        remoteBranchDeleted = output.split("\n").some((line) => line.startsWith(`-\t:${branchRef}\t`));
+        if (!remoteBranchDeleted) remoteCleanupNote = "远程分支删除结果未获确认";
+      } catch (error) {
+        remoteCleanupNote = `远程分支删除未完成：${errorDetail(error)}`;
+      }
     }
-  }
 
-  input.assertOpen?.();
-  let previewReleased = false;
-  let previewCleanupNote: string | null = null;
-  if (input.releasePreview !== false && input.onReleasePreview) {
-    try {
-      await input.onReleasePreview();
-      previewReleased = true;
-    } catch (error) {
-      previewCleanupNote = `Preview 未释放：${errorDetail(error)}`;
+    input.assertOpen?.();
+    let previewReleased = false;
+    let previewCleanupNote: string | null = null;
+    if (input.releasePreview !== false && input.onReleasePreview) {
+      try {
+        await input.onReleasePreview();
+        previewReleased = true;
+      } catch (error) {
+        previewCleanupNote = `Preview 未释放：${errorDetail(error)}`;
+      }
     }
-  }
 
-  input.assertOpen?.();
-  const cleanup = await maybeCleanupWorktree({
-    shouldCleanup: shouldCleanupWorktree,
-    workspaceId: input.run.workspaceId,
-    cwd: worktreeCwd,
-    projectCwd,
-    branch,
-    expectedHeadSha: commitSha,
-    ownershipToken: input.ownershipToken,
-    cleanup: input.cleanup,
-    paseo: input.paseo,
-    exec,
-  });
+    input.assertOpen?.();
+    const cleanup = await maybeCleanupWorktree({
+      shouldCleanup: shouldCleanupWorktree,
+      workspaceId: input.run.workspaceId,
+      cwd: worktreeCwd,
+      projectCwd,
+      branch,
+      expectedHeadSha: commitSha,
+      ownershipToken: input.ownershipToken,
+      cleanup: input.cleanup,
+      paseo: input.paseo,
+      exec,
+    });
 
-  const localBranchRetained = cleanup.receipt.localBranchRetained ??
-    await git(exec, projectCwd, ["show-ref", "--verify", "--quiet", branchRef])
-      .then(() => true, (error) => error?.code === 1 ? false : undefined);
-  if (localBranchRetained !== undefined) cleanup.receipt.localBranchRetained = localBranchRetained;
-  const localBranchNote = localBranchRetained === undefined ? "本地分支状态待核实"
-    : localBranchRetained ? "已保留本地分支" : "本地分支已不存在";
-  const receiptParts = [
-    remoteBranchDeleted ? "已删远程分支" : remoteCleanupNote,
-    cleanup.cleaned ? "已清理本地 Worktree" : cleanup.warning ? `Worktree 未清理：${cleanup.warning}` : null,
-    localBranchNote,
-    Boolean(cleanup.receipt.archivedAt) ? "已归档临时工作区" : null,
-    previewReleased ? "已释放 Preview 容器" : previewCleanupNote,
-  ].filter(Boolean);
+    const localBranchRetained = cleanup.receipt.localBranchRetained ??
+      await git(exec, projectCwd, ["show-ref", "--verify", "--quiet", branchRef])
+        .then(() => true, (error) => error?.code === 1 ? false : undefined);
+    if (localBranchRetained !== undefined) cleanup.receipt.localBranchRetained = localBranchRetained;
+    const localBranchNote = localBranchRetained === undefined ? "本地分支状态待核实"
+      : localBranchRetained ? "已保留本地分支" : "本地分支已不存在";
+    const receiptParts = [
+      remoteBranchDeleted ? "已删远程分支" : remoteCleanupNote,
+      cleanup.cleaned ? "已清理本地 Worktree" : cleanup.warning ? `Worktree 未清理：${cleanup.warning}` : null,
+      localBranchNote,
+      Boolean(cleanup.receipt.archivedAt) ? "已归档临时工作区" : null,
+      previewReleased ? "已释放 Preview 容器" : previewCleanupNote,
+    ].filter(Boolean);
 
-  return {
-    ...receipt,
-    remoteBranchDeleted,
-    worktreeCleaned: cleanup.cleaned,
-    cleanup: cleanup.receipt,
-    workspaceArchived: Boolean(cleanup.receipt.archivedAt),
-    previewReleased,
-    summary: receiptParts.length > 0 ? `${receipt.summary}（${receiptParts.join(" · ")}）` : receipt.summary,
+    return {
+      ...receipt,
+      remoteBranchDeleted,
+      worktreeCleaned: cleanup.cleaned,
+      cleanup: cleanup.receipt,
+      workspaceArchived: Boolean(cleanup.receipt.archivedAt),
+      previewReleased,
+      summary: receiptParts.length > 0 ? `${receipt.summary}（${receiptParts.join(" · ")}）` : receipt.summary,
+    };
   };
+  return input.onCleanup ? input.onCleanup(cleanupDelivery) : cleanupDelivery();
 }
 
 const DEFAULT_RECONCILE_TIMEOUT_MS = 10_000;

@@ -8686,7 +8686,7 @@ for (const fails of [false, true]) {
 
 for (const kind of [
   "manual-single", "manual-multi", "manual-save-failure", "manual-single-cleanup", "manual-multi-cleanup",
-  "automatic-open", "automatic-merge", "automatic-preview",
+  "automatic-open", "automatic-merge", "automatic-preview", "automatic-cleanup",
 ] as const) {
   test(`close drains an in-flight ${kind} receipt before reload`, { timeout: 5_000 }, async (t) => {
     const dir = await makeTempDir(t);
@@ -8696,6 +8696,7 @@ for (const kind of [
     const multi = kind.startsWith("manual-multi");
     const cleanup = kind.endsWith("-cleanup");
     const automatic = kind.startsWith("automatic");
+    const automaticCleanup = kind === "automatic-cleanup";
     const blockedPreview = kind === "automatic-preview";
     const opening = kind === "automatic-open";
     const failSave = kind === "manual-save-failure";
@@ -8750,9 +8751,10 @@ for (const kind of [
     }
     const options = { hostChecks, settings: async () => ({
       ...DEFAULT_FACTORY_SETTINGS, autoMergePr: true, releasePreviewOnFinish: true,
+      cleanupWorktreeOnFinish: automaticCleanup,
     }) };
     const runner = new FactoryRunner({
-      ...options, store, deliver: cleanup ? async (input) => {
+      ...options, store, deliver: cleanup && !automatic ? async (input) => {
         assert.equal(input.cleanupWorktree, true);
         await input.onConfirmed?.(receipt);
         assert.ok(input.onCleanup);
@@ -8763,7 +8765,21 @@ for (const kind of [
           return { ...receipt, worktreeCleaned: true, workspaceArchived: true };
         });
       } : remote,
-      mergePrAndCleanup: blockedPreview ? async (input) => {
+      mergePrAndCleanup: automaticCleanup ? async (input) => {
+        await input.onConfirmed?.(receipt);
+        assert.ok(input.onCleanup);
+        return input.onCleanup(async () => {
+          calls++;
+          entered.open();
+          await release.promise;
+          return {
+            ...receipt, worktreeCleaned: true, workspaceArchived: true, remoteBranchDeleted: true,
+            mergeCommitSha: "c".repeat(40), previewReleased: true,
+            cleanup: { workspaceId: input.run.workspaceId, status: "completed", archivedAt: timestamp,
+              directoryRemoved: true, localBranchRetained: true },
+          };
+        });
+      } : blockedPreview ? async (input) => {
         calls++;
         await input.onConfirmed?.(receipt);
         await input.onReleasePreview?.();
@@ -8856,7 +8872,13 @@ for (const kind of [
         assert.equal(persisted.delivery?.worktreeCleaned, cleanup);
         if (cleanup) assert.equal(persisted.status, "interrupted");
       }
-      if (cleanup) {
+      if (automaticCleanup) {
+        assert.equal(persisted.delivery?.cleanup?.status, "completed");
+        assert.equal(persisted.delivery?.mergeCommitSha, "c".repeat(40));
+        assert.equal(persisted.delivery?.remoteBranchDeleted, true);
+        assert.equal(persisted.delivery?.previewReleased, true);
+        assert.equal(persisted.delivery?.cleanup?.localBranchRetained, true);
+      } else if (cleanup) {
         const resumed = await reloaded.controlRun({
           runId: persisted.id, expectedRevision: persisted.revision, action: "resume",
         }, paseo);

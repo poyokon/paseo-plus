@@ -2848,6 +2848,7 @@ export class FactoryRunner {
         cwd: run.cwd,
         settings,
         previewEnvId: run.previewEnvId,
+        previousPreviewMayHoldLease: run.preview?.status === "ready" || run.preview?.status === "failed",
         signal,
       });
       return { primaryPreview: preview };
@@ -2888,6 +2889,7 @@ export class FactoryRunner {
           cwd: repo.cwd,
           settings,
           previewEnvId: run.previewEnvId,
+          previousPreviewMayHoldLease: repo.preview?.status === "ready" || repo.preview?.status === "failed",
           extraEnv: Object.keys(extraEnv).length > 0 ? extraEnv : undefined,
           networkAlias,
           signal,
@@ -4378,7 +4380,7 @@ export class FactoryRunner {
     const base = recordProgress(
       run,
       "host",
-      mergedFlag ? "repo_pr_merged" : "repo_delivery_updated",
+      mergedFlag && !repo?.merged ? "repo_pr_merged" : "repo_delivery_updated",
       receipt.summary?.trim() || `${label} 已完成合并并持久化交付回执`,
       nowIso,
     );
@@ -4938,6 +4940,8 @@ export class FactoryRunner {
             exec: this.exec,
             now: this.now,
             onConfirmed,
+            onCleanup: (execute) => this.trackRemoteReceipt(runId, execute,
+              (latest, receipt) => this.applyRemoteDeliveryReceipt(latest, receipt)),
             assertOpen: () => this.assertOpen(),
           }),
           (latest, receipt) => this.applyRemoteDeliveryReceipt(latest, receipt),
@@ -4946,9 +4950,8 @@ export class FactoryRunner {
         if (!delivery.merged) throw new Error("远端未确认 PR 合并");
 
         completed = await this.enqueue(runId, async () => {
-          let latest = this.runs.get(runId);
+          const latest = this.runs.get(runId);
           if (!latest || latest.phase !== "review" || latest.status !== "ready") return null;
-          if (delivery.cleanup) latest = await this.commitRun(this.applyRemoteDeliveryReceipt(latest, delivery));
           const next = completeDelivery(latest, latest.revision, delivery, this.now());
           await this.persistRun(next);
           const finalRun = await this.cleanupInvestigationWorkspaces(next, paseo, mergeSettings.cleanupWorktreeOnFinish);
