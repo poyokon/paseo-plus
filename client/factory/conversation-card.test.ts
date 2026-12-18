@@ -138,7 +138,7 @@ const makeReviewRun = (overrides: Partial<FactoryRun> = {}): FactoryRun =>
     id: "run-1", revision: 3, projectId: "proj-1", projectName: "paseo-plus",
     workspaceId: "ws-1", workspaceName: "factory/run-1", cwd: "/workspace/paseo-plus", branch: "factory/run-1",
     title: "修复会话卡片验收", requirement: "仅保留安全验收入口", phase: "review", status: "ready",
-    originAgentId: "agent-main",
+    originAgentId: "agent-main", originWorkspaceId: "ws-source",
     review: { verdict: "approved", summary: "复核通过", blockers: [], advisories: [], unverified: [], commitSha: "abc1234", at: "2026-12-16T15:00:00.000Z" },
     checkRuns: [makeCheck()], createdAt: "2026-12-16T14:50:00.000Z", updatedAt: "2026-12-16T15:00:00.000Z",
     ...overrides,
@@ -186,8 +186,8 @@ function createHarness(opts: {
     feed,
     primitives,
     render: renderer.render,
-    renderCard: (agentId: string, runId = "run-1", activeTheme: PluginHostProps["theme"] = theme) =>
-      renderer.render({ type: ConversationCard, props: { agentId, runId, theme: activeTheme }, key: null }),
+    renderCard: (agentId: string, runId = "run-1", activeTheme: PluginHostProps["theme"] = theme, workspaceId = "ws-source") =>
+      renderer.render({ type: ConversationCard, props: { agentId, workspaceId, runId, theme: activeTheme }, key: null }),
     rerender: renderer.rerender,
   };
 }
@@ -196,6 +196,7 @@ test("跨主管不渲染：仅匹配 originAgentId 时渲染卡片", () => {
   const h = createHarness({ runs: [makeReviewRun({ originAgentId: "agent-other" })] });
   assert.equal(h.renderCard("agent-main", "run-1"), null);
   assert.equal(h.renderCard("  ", "run-1"), null);
+  assert.equal(h.renderCard("agent-other", "run-1", undefined, "ws-1"), null);
   const matched = h.renderCard("agent-other", "run-1");
   assert.notEqual(matched, null);
   assert.match(collectText(matched), /修复会话卡片验收/);

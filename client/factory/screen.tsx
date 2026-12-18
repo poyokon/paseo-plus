@@ -301,8 +301,9 @@ function KanbanTaskCard({
   const hasTreeChildren = showSessionTree && sessions.length > 0;
   const runHeaderSelected = selected && !selectedSessionAgentId;
   const multiRepoPrs = (run.repos ?? []).filter((repo) => Boolean(repo.prNumber || repo.prUrl));
+  const mergeNeedsReview = run.status === "interrupted" || run.status === "failed";
   const allMultiRepoPrsMerged =
-    multiRepoPrs.length > 1 &&
+    !mergeNeedsReview && multiRepoPrs.length > 1 &&
     multiRepoPrs.every((repo) => {
       if (repo.merged) return true;
       const delivered = run.delivery?.repos?.find((item) => item.projectId === repo.projectId);
@@ -429,7 +430,7 @@ function KanbanTaskCard({
                 {multiRepoPrs.length} PR
               </Text>
             ) : run.prNumber || run.delivery?.prNumber ? (
-              <Text style={{ color: run.delivery?.merged ? t.success : t.foreground, fontSize: 11, fontWeight: "600", fontVariant: ["tabular-nums"] }}>
+              <Text style={{ color: run.delivery?.merged && !mergeNeedsReview ? t.success : t.foreground, fontSize: 11, fontWeight: "600", fontVariant: ["tabular-nums"] }}>
                 PR #{run.delivery?.prNumber ?? run.prNumber}
               </Text>
             ) : run.autopilot && run.phase !== "done" && run.phase !== "canceled" ? (

@@ -1336,7 +1336,7 @@ test("buildArtifactStats computes file metrics, Vacuously True check badge, prev
   assert.equal(stats.blockerCount, 0);
   assert.equal(stats.advisoryCount, 1);
   assert.equal(stats.teamPulse.dotTone, "success");
-  assert.equal(stats.teamPulse.roleLabel, "可验收");
+  assert.equal(stats.teamPulse.roleLabel, "可以验收");
   assert.equal(stats.hasTextNotes, true);
 
   const unchecked = makeRun("art-unchecked", {
@@ -1356,7 +1356,7 @@ test("buildArtifactStats computes file metrics, Vacuously True check badge, prev
   assert.equal(uncheckedStats.checkBadgeLabel, "未检查");
   assert.equal(uncheckedStats.checkBadgeTone, "muted");
   assert.equal(uncheckedStats.teamPulse.dotTone, "warning");
-  assert.equal(uncheckedStats.teamPulse.roleLabel, "未检查");
+  assert.equal(uncheckedStats.teamPulse.roleLabel, "待独立复核");
 
   const coding = makeRun("art-coding", {
     phase: "build",
@@ -1712,7 +1712,7 @@ test("zero-exit check runs with failed > 0 are classified as failed across summa
   assert.equal(singleStats.checkBadgeLabel, "2 ✗");
   assert.equal(singleStats.checkBadgeTone, "danger");
   assert.equal(singleStats.teamPulse.dotTone, "danger");
-  assert.equal(singleStats.teamPulse.roleLabel, "检查未通过");
+  assert.equal(singleStats.teamPulse.roleLabel, "有阻塞待处理");
 
   const mixedZeroExitFail = makeRun("zero-exit-mixed", {
     phase: "review",
@@ -1739,7 +1739,7 @@ test("zero-exit check runs with failed > 0 are classified as failed across summa
   assert.equal(mixedStats.checkBadgeLabel, "1 ✗");
   assert.equal(mixedStats.checkBadgeTone, "danger");
   assert.equal(mixedStats.teamPulse.dotTone, "danger");
-  assert.equal(mixedStats.teamPulse.roleLabel, "检查未通过");
+  assert.equal(mixedStats.teamPulse.roleLabel, "有阻塞待处理");
 
   const recovered = makeRun("zero-exit-recovered", {
     phase: "review",
@@ -1760,7 +1760,7 @@ test("zero-exit check runs with failed > 0 are classified as failed across summa
   assert.equal(recoveredStats.checksFailed, 0);
   assert.equal(recoveredStats.checkBadgeTone, "success");
   assert.equal(recoveredStats.teamPulse.dotTone, "success");
-  assert.equal(recoveredStats.teamPulse.roleLabel, "可验收");
+  assert.equal(recoveredStats.teamPulse.roleLabel, "可以验收");
 });
 
 test("acceptance keeps distinct repository and command pairs and respects same-time retries", () => {
