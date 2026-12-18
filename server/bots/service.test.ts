@@ -107,6 +107,8 @@ test("selected scope rejects an out-of-scope default and reuses home for replace
   workspaces.get("project-workspace")!.projectId = "outside";
   const bot = await service.create(draft);
   const first = await service.ensure(bot.id, paseo);
+  assert.match(first.workspaceId, /^wks_[a-f0-9]{16}$/);
+  assert.match(first.agentId, /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-8[a-f0-9]{3}-[a-f0-9]{12}$/);
   assert.equal(workspaces.get(first.workspaceId)?.source?.path, join(root, "bots", bot.id, "home"));
   agents.delete(first.agentId);
   const next = await service.ensure(bot.id, paseo);

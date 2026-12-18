@@ -39,6 +39,11 @@ function stableId(...parts: string[]): string {
   return `${hash.slice(0, 8)}-${hash.slice(8, 12)}-4${hash.slice(13, 16)}-8${hash.slice(17, 20)}-${hash.slice(20, 32)}`;
 }
 
+function stableWorkspaceId(...parts: string[]): string {
+  const hash = createHash("sha256").update(JSON.stringify(parts)).digest("hex");
+  return `wks_${hash.slice(0, 16)}`;
+}
+
 function usable(agent: { archivedAt?: string | null; status: string } | undefined | null) {
   return Boolean(agent && !agent.archivedAt && agent.status !== "closed");
 }
@@ -162,7 +167,7 @@ export class BotService {
       }
       if (!workspaceId) {
         const home = await this.store.home(bot.id);
-        const homeId = stableId("bot-home", bot.id);
+        const homeId = stableWorkspaceId("bot-home", bot.id);
         const existing = await paseo.workspaces.ref(homeId).refresh();
         if (existing?.archivingAt) throw new Error("Bot 专属工作区正在归档");
         const workspace = existing ?? await paseo.workspaces.create({
