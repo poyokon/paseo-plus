@@ -38,6 +38,7 @@ import {
   type FactoryDockerProbeResult,
   type FactoryGetDiffInput,
   type FactoryGetSessionDetailInput,
+  type FactoryInvestigationWorkspace,
   type FactoryPreview,
   type FactoryProfileInfo,
   type FactoryRepoDelivery,
@@ -113,6 +114,7 @@ import {
   failRun,
   isServiceInterruptedRun,
   markInterrupted,
+  mergeInvestigationWorkspaces,
   pauseRun,
   reconcileInterruptedPr,
   recordBuild,
@@ -145,6 +147,7 @@ import {
   type FactoryToolName,
 } from "./tools";
 import {
+  archiveOwnedInvestigationWorkspace,
   buildFactoryBranchName,
   detectVerificationCommands,
   prepareInvestigationWorkspace,
@@ -205,6 +208,7 @@ export type FactoryRunnerOptions = {
   hostChecks?: HostChecksManager;
   verifyWorkspace?: typeof verifyFactoryWorkspace;
   prepareInvestigation?: typeof prepareInvestigationWorkspace;
+  archiveInvestigation?: typeof archiveOwnedInvestigationWorkspace;
   probeTarget?: typeof probeFactoryTarget;
   prepareWorktree?: typeof prepareProjectWorktree;
   deliver?: typeof deliverRun;
@@ -518,6 +522,7 @@ export class FactoryRunner {
   private readonly verifyWorkspace: typeof verifyFactoryWorkspace;
   private readonly probeTarget: typeof probeFactoryTarget;
   private readonly prepareInvestigationImpl: typeof prepareInvestigationWorkspace;
+  private readonly archiveInvestigationImpl: typeof archiveOwnedInvestigationWorkspace;
   private readonly prepareWorktreeImpl: typeof prepareProjectWorktree;
   private readonly deliverImpl: typeof deliverRun;
   private readonly discardImpl: typeof discardDelivery;
@@ -575,6 +580,7 @@ export class FactoryRunner {
     this.verifyWorkspace = options.verifyWorkspace ?? verifyFactoryWorkspace;
     this.probeTarget = options.probeTarget ?? probeFactoryTarget;
     this.prepareInvestigationImpl = options.prepareInvestigation ?? prepareInvestigationWorkspace;
+    this.archiveInvestigationImpl = options.archiveInvestigation ?? archiveOwnedInvestigationWorkspace;
     this.prepareWorktreeImpl = options.prepareWorktree ?? prepareProjectWorktree;
     this.deliverImpl = options.deliver ?? deliverRun;
     this.discardImpl = options.discard ?? discardDelivery;
@@ -1577,6 +1583,42 @@ export class FactoryRunner {
     return this.publishRunChange(previous, next);
   }
 
+  private async cleanupInvestigationWorkspaces(
+    run: FactoryRun,
+    paseo: PaseoApi,
+    options?: { allowRunningOwnAgents?: boolean },
+  ): Promise<FactoryRun> {
+    if (this.closed || run.investigationWorkspaces.length === 0) return run;
+    const protectedWorkspaceIds = new Set<string>();
+    if (run.originWorkspaceId) protectedWorkspaceIds.add(run.originWorkspaceId);
+    if (run.worktreeIsolated) protectedWorkspaceIds.add(run.workspaceId);
+    for (const repo of run.repos) {
+      if (repo.worktreeIsolated) protectedWorkspaceIds.add(repo.workspaceId);
+    }
+    const archivedIds = new Set<string>();
+    for (const target of run.investigationWorkspaces) {
+      if (this.closed) break;
+      const result = await this.archiveInvestigationImpl({
+        workspaceId: target.workspaceId,
+        projectId: target.projectId,
+        runId: run.id,
+        owner: target.owner,
+        paseo,
+        originWorkspaceId: run.originWorkspaceId,
+        protectedWorkspaceIds,
+        allowRunningOwnAgents: options?.allowRunningOwnAgents,
+      }).catch(() => ({ archived: false, alreadyArchived: false, archivedAt: null, reason: "归档异常" }));
+      if (result.archived) archivedIds.add(target.workspaceId);
+    }
+    if (archivedIds.size === 0) return run;
+    const remaining = run.investigationWorkspaces.filter((item) => !archivedIds.has(item.workspaceId));
+    const current = this.runs.get(run.id);
+    if (!current || !isFactoryTerminalPhase(current.phase)) return { ...run, investigationWorkspaces: remaining };
+    const updated: FactoryRun = { ...current, investigationWorkspaces: remaining };
+    await this.persistRun(updated).catch(() => {});
+    return this.runs.get(run.id) ?? updated;
+  }
+
   private async notify(input: PluginNotificationSendInput): Promise<void> {
     if (this.closed || !this.notifications) return;
     await this.notifications.send(input).catch(() => {});
@@ -1875,130 +1917,137 @@ export class FactoryRunner {
         investigations.set(idx, prepared);
       }
       this.assertOpen();
-    } catch (error) {
-      await rollbackPreparation();
-      throw error;
-    }
-
-    const repoMetaMap = new Map<string, RepoWorktreeMeta>();
-    const preparedRepos = specs.map((spec, idx): FactoryRepoTarget => {
-      const worktree = preparedWorktrees.get(idx);
-      const investigation = investigations.get(idx);
-      const prepared = worktree ?? investigation!;
-      const isGitRepo = Boolean(worktree) || investigation?.isGitRepo === true;
-      const alias = aliases[idx] ?? normalizeRepoAlias(spec.alias ?? prepared.projectName, usedAliases);
-      if (!aliases[idx]) usedAliases.push(alias);
-      repoMetaMap.set(prepared.projectId, {
-        projectId: prepared.projectId,
-        projectCwd: prepared.projectCwd,
-        isGitRepo,
-        baseBranch: spec.baseBranch ?? input.baseBranch,
-        ownershipToken: worktree?.ownershipToken ?? null,
-        detectedCommands: prepared.verificationCommands,
+      const repoMetaMap = new Map<string, RepoWorktreeMeta>();
+      const preparedRepos = specs.map((spec, idx): FactoryRepoTarget => {
+        const worktree = preparedWorktrees.get(idx);
+        const investigation = investigations.get(idx);
+        const prepared = worktree ?? investigation!;
+        const isGitRepo = Boolean(worktree) || investigation?.isGitRepo === true;
+        const alias = aliases[idx] ?? normalizeRepoAlias(spec.alias ?? prepared.projectName, usedAliases);
+        if (!aliases[idx]) usedAliases.push(alias);
+        repoMetaMap.set(prepared.projectId, {
+          projectId: prepared.projectId,
+          projectCwd: prepared.projectCwd,
+          isGitRepo,
+          baseBranch: spec.baseBranch ?? input.baseBranch,
+          ownershipToken: worktree?.ownershipToken ?? null,
+          detectedCommands: prepared.verificationCommands,
+        });
+        return {
+          projectId: prepared.projectId,
+          projectName: prepared.projectName,
+          alias,
+          role: spec.role,
+          order: spec.order ?? idx,
+          workspaceId: prepared.workspaceId,
+          workspaceName: prepared.workspaceName,
+          cwd: prepared.cwd,
+          isGitRepo,
+          worktreeIsolated: Boolean(worktree),
+          branch: prepared.branch,
+          baseSha: prepared.baseSha,
+          baseBranch: spec.baseBranch ?? input.baseBranch ?? null,
+          envTemplates: spec.envTemplates,
+          diffStats: null,
+          preview: null,
+          stagingDeployment: null,
+          prUrl: null,
+          prNumber: null,
+          prPlatform: null,
+          merged: false,
+          remoteBranchDeleted: false,
+          worktreeCleaned: false,
+          workspaceArchived: false,
+          previewReleased: false,
+        };
       });
-      return {
-        projectId: prepared.projectId,
-        projectName: prepared.projectName,
-        alias,
-        role: spec.role,
-        order: spec.order ?? idx,
-        workspaceId: prepared.workspaceId,
-        workspaceName: prepared.workspaceName,
-        cwd: prepared.cwd,
-        isGitRepo,
-        worktreeIsolated: Boolean(worktree),
-        branch: prepared.branch,
-        baseSha: prepared.baseSha,
-        baseBranch: spec.baseBranch ?? input.baseBranch ?? null,
-        envTemplates: spec.envTemplates,
-        diffStats: null,
-        preview: null,
-        stagingDeployment: null,
-        prUrl: null,
-        prNumber: null,
-        prPlatform: null,
-        merged: false,
-        remoteBranchDeleted: false,
-        worktreeCleaned: false,
-        workspaceArchived: false,
-        previewReleased: false,
-      };
-    });
 
-    const primary = preparedRepos[0]!;
-    const anyGitRepo = preparedRepos.some((repo) => repo.isGitRepo);
-    const executionKind = anyGitRepo ? input.executionKindHint ?? "git-code" : "ops-local";
-    const executionRepo = primary.worktreeIsolated ? primary
-      : preparedRepos.find((repo) => repo.worktreeIsolated) ?? primary;
-    const executionMeta = repoMetaMap.get(executionRepo.projectId)!;
-    const effectivePreviewEnvId =
-      input.previewEnvId !== undefined ? input.previewEnvId : group?.previewEnvId ?? undefined;
-    const effectiveStagingEnvId =
-      input.stagingEnvId !== undefined ? input.stagingEnvId : group?.stagingEnvId ?? undefined;
-    const previewEnv = resolveDockerEnvByRole(settings, "preview", effectivePreviewEnvId);
-    const stagingEnv = resolveDockerEnvByRole(settings, "staging", effectiveStagingEnvId);
+      const primary = preparedRepos[0]!;
+      const anyGitRepo = preparedRepos.some((repo) => repo.isGitRepo);
+      const executionKind = anyGitRepo ? input.executionKindHint ?? "git-code" : "ops-local";
+      const executionRepo = primary.worktreeIsolated ? primary
+        : preparedRepos.find((repo) => repo.worktreeIsolated) ?? primary;
+      const executionMeta = repoMetaMap.get(executionRepo.projectId)!;
+      const effectivePreviewEnvId =
+        input.previewEnvId !== undefined ? input.previewEnvId : group?.previewEnvId ?? undefined;
+      const effectiveStagingEnvId =
+        input.stagingEnvId !== undefined ? input.stagingEnvId : group?.stagingEnvId ?? undefined;
+      const previewEnv = resolveDockerEnvByRole(settings, "preview", effectivePreviewEnvId);
+      const stagingEnv = resolveDockerEnvByRole(settings, "staging", effectiveStagingEnvId);
 
-    const stopAt = input.stopAt ?? (originAgentId || originWorkspaceId ? "preview" : null);
+      const stopAt = input.stopAt ?? (originAgentId || originWorkspaceId ? "preview" : null);
+      const investigationWorkspaces: FactoryInvestigationWorkspace[] = [];
+      for (const prepared of investigations.values()) {
+        const owner = prepared.ownershipToken?.trim();
+        if (owner) {
+          investigationWorkspaces.push({
+            workspaceId: prepared.workspaceId,
+            projectId: prepared.projectId,
+            owner,
+          });
+        }
+      }
 
-    const created = createRun(
-      {
-        id: runId,
-        projectId: primary.projectId,
-        projectName: primary.projectName,
-        projectGroupId: group?.id ?? null,
-        projectGroupName: group?.name ?? null,
-        workspaceId: primary.workspaceId,
-        workspaceName: primary.workspaceName,
-        cwd: primary.cwd,
-        repos: preparedRepos.length > 1 ? preparedRepos : [],
-        branch: primary.branch,
-        baseSha: primary.baseSha,
-        executionKind,
-        worktreeIsolated: primary.worktreeIsolated,
-        autopilot: input.autopilot ?? false,
-        autoMergePr: input.autoMergePr ?? settings.autoMergePr,
-        stopAt,
-        approvedPlan,
-        previewEnvId: previewEnv?.id ?? null,
-        previewEnvName: previewEnv?.name ?? null,
-        stagingEnvId: stagingEnv?.id ?? null,
-        stagingEnvName: stagingEnv?.name ?? null,
-        leadAgentId: input.sourceAgentId ?? originAgentId ?? null,
-        originAgentId,
-        originWorkspaceId,
-        title: input.title,
-        prTitle: input.prTitle,
-        requirement: input.requirement,
-        skipPlanConfirm: input.skipPlanConfirm ?? true,
-      },
-      this.now(),
-    );
-    const worktrees = [...preparedWorktrees.values()];
-    const attached = worktrees.length === 0 ? created
-      : preparedRepos.length === 1
-        ? attachWorktree(created, worktrees[0]!, this.now())
-        : attachRepoWorktrees(created, worktrees, this.now());
-    const createdWithLaunchKey = launchKey
-      ? FactoryRunSchema.parse({
-          ...attached,
-          conversationLaunchKey: launchKey,
-        })
-      : attached;
+      const created = createRun(
+        {
+          id: runId,
+          projectId: primary.projectId,
+          projectName: primary.projectName,
+          projectGroupId: group?.id ?? null,
+          projectGroupName: group?.name ?? null,
+          workspaceId: primary.workspaceId,
+          workspaceName: primary.workspaceName,
+          cwd: primary.cwd,
+          repos: preparedRepos.length > 1 ? preparedRepos : [],
+          investigationWorkspaces,
+          branch: primary.branch,
+          baseSha: primary.baseSha,
+          executionKind,
+          worktreeIsolated: primary.worktreeIsolated,
+          autopilot: input.autopilot ?? false,
+          autoMergePr: input.autoMergePr ?? settings.autoMergePr,
+          stopAt,
+          approvedPlan,
+          previewEnvId: previewEnv?.id ?? null,
+          previewEnvName: previewEnv?.name ?? null,
+          stagingEnvId: stagingEnv?.id ?? null,
+          stagingEnvName: stagingEnv?.name ?? null,
+          leadAgentId: input.sourceAgentId ?? originAgentId ?? null,
+          originAgentId,
+          originWorkspaceId,
+          title: input.title,
+          prTitle: input.prTitle,
+          requirement: input.requirement,
+          skipPlanConfirm: input.skipPlanConfirm ?? true,
+        },
+        this.now(),
+      );
+      const worktrees = [...preparedWorktrees.values()];
+      const attached = worktrees.length === 0 ? created
+        : preparedRepos.length === 1
+          ? attachWorktree(created, worktrees[0]!, this.now())
+          : attachRepoWorktrees(created, worktrees, this.now());
+      const createdWithLaunchKey = launchKey
+        ? FactoryRunSchema.parse({
+            ...attached,
+            conversationLaunchKey: launchKey,
+          })
+        : attached;
 
-    this.worktreeMeta.set(runId, {
-      ...executionMeta,
-      isGitRepo: anyGitRepo,
-      repos: repoMetaMap,
-    });
-    try {
       await this.persistRun(createdWithLaunchKey, true);
+      this.worktreeMeta.set(runId, {
+        ...executionMeta,
+        isGitRepo: anyGitRepo,
+        repos: repoMetaMap,
+      });
     } catch (error) {
       this.worktreeMeta.delete(runId);
       await rollbackPreparation();
       throw error;
     }
-    const saved = await this.publishRunChange(undefined, createdWithLaunchKey);
-    this.scheduleDrive(createdWithLaunchKey.id, paseo);
+    const savedRun = this.runs.get(runId)!;
+    const saved = await this.publishRunChange(undefined, savedRun);
+    this.scheduleDrive(savedRun.id, paseo);
     return saved;
   }
 
@@ -2256,7 +2305,10 @@ export class FactoryRunner {
         });
         return this.persistRun(next).then(async () => {
           if (!this.closed) await this.releaseDeliveryPreview(deliveryStarted.id).catch(() => {});
-          return this.publishRunChange(latestForComplete, next);
+          const finalRun = input.mode === "complete-report"
+            ? next
+            : await this.cleanupInvestigationWorkspaces(next, paseo);
+          return this.publishRunChange(latestForComplete, finalRun);
         });
       } catch (error) {
         const latestOnError = this.runs.get(deliveryStarted.id);
@@ -2373,7 +2425,10 @@ export class FactoryRunner {
           }).catch(() => {});
         }
       }
-      return this.publishRunChange(current, canceled);
+      const finalCanceled = await this.cleanupInvestigationWorkspaces(canceled, paseo, {
+        allowRunningOwnAgents: true,
+      });
+      return this.publishRunChange(current, finalCanceled);
     });
   }
 
@@ -3468,45 +3523,82 @@ export class FactoryRunner {
     preparation: Pick<FactorySettings, "workspaceLabel"> | null,
   ): Promise<FactoryRun | null> {
     const replacements = new Map<string, { workspaceId: string; workspaceName: string }>();
+    const createdFresh: Array<Awaited<ReturnType<typeof prepareInvestigationWorkspace>>> = [];
+    const rollbackFresh = async () => {
+      for (const item of createdFresh) {
+        await item.rollback?.().catch(() => {});
+      }
+    };
     const repos = getRunRepos(run);
     if (!repos.some(repo => repo.workspaceId === run.workspaceId && repo.cwd === run.cwd &&
         repo.worktreeIsolated === run.worktreeIsolated)) {
       throw new Error("任务主工作区与仓库记录不一致，已阻断派发");
     }
-    for (const repo of repos) {
-      const meta = this.worktreeMeta.get(run.id);
-      const owner = repo.worktreeIsolated
-        ? meta?.repos?.get(repo.projectId)?.ownershipToken ?? meta?.ownershipToken
-        : null;
-      const ownership = await this.verifyWorkspace(paseo, repo, run.id, owner, turnOwners);
-      if (!isCurrent()) return null;
-      if (ownership === "owned") {
-        if (repo.workspaceId === run.originWorkspaceId) throw new Error("禁止使用主管工作区派发工厂岗位");
-        continue;
+    let committed = false;
+    try {
+      for (const repo of repos) {
+        const meta = this.worktreeMeta.get(run.id);
+        const owner = repo.worktreeIsolated
+          ? meta?.repos?.get(repo.projectId)?.ownershipToken ?? meta?.ownershipToken
+          : null;
+        const ownership = await this.verifyWorkspace(paseo, repo, run.id, owner, turnOwners);
+        if (!isCurrent()) {
+          await rollbackFresh();
+          return null;
+        }
+        if (ownership === "owned") {
+          if (repo.workspaceId === run.originWorkspaceId) throw new Error("禁止使用主管工作区派发工厂岗位");
+          continue;
+        }
+        if (!preparation) throw new Error("工作区已失去任务归属，已阻断提醒");
+        if (meta && !run.worktreeIsolated) throw new Error("工厂工作区缺少任务归属，已阻断派发");
+        const fresh = await this.prepareInvestigationImpl({
+          paseo, runId: run.id, title: run.title, projectId: repo.projectId,
+          workspaceId: repo.workspaceId, originWorkspaceId: run.originWorkspaceId, workspaceLabel: preparation.workspaceLabel,
+        });
+        createdFresh.push(fresh);
+        if (!isCurrent()) {
+          await rollbackFresh();
+          return null;
+        }
+        if (fresh.workspaceId === repo.workspaceId || fresh.workspaceId === run.originWorkspaceId ||
+            fresh.cwd !== repo.cwd || fresh.projectId !== repo.projectId ||
+            await this.verifyWorkspace(paseo, fresh, run.id, null, turnOwners) !== "owned") {
+          throw new Error("旧任务无法建立独立工厂工作区，已阻断派发");
+        }
+        replacements.set(repo.workspaceId, { workspaceId: fresh.workspaceId, workspaceName: fresh.workspaceName });
       }
-      if (!preparation) throw new Error("工作区已失去任务归属，已阻断提醒");
-      if (meta && !run.worktreeIsolated) throw new Error("工厂工作区缺少任务归属，已阻断派发");
-      const fresh = await this.prepareInvestigationImpl({
-        paseo, runId: run.id, title: run.title, projectId: repo.projectId,
-        workspaceId: repo.workspaceId, originWorkspaceId: run.originWorkspaceId, workspaceLabel: preparation.workspaceLabel,
+      if (!replacements.size) return run;
+      const freshRecords: FactoryInvestigationWorkspace[] = [];
+      for (const fresh of createdFresh) {
+        const owner = fresh.ownershipToken?.trim();
+        if (owner) {
+          freshRecords.push({ workspaceId: fresh.workspaceId, projectId: fresh.projectId, owner });
+        }
+      }
+      return await this.enqueue(run.id, async () => {
+        const latest = this.runs.get(run.id);
+        if (!isCurrent() || !latest || latest.status !== "running") {
+          await rollbackFresh();
+          return null;
+        }
+        const nextRun = recordProgress({
+          ...latest, ...replacements.get(latest.workspaceId),
+          repos: latest.repos.map(repo => ({ ...repo, ...replacements.get(repo.workspaceId) })),
+          investigationWorkspaces: mergeInvestigationWorkspaces(
+            latest.investigationWorkspaces,
+            freshRecords,
+            latest.originWorkspaceId,
+          ),
+        }, "host", "workspace_isolated", "已为旧任务建立独立工作区，保留原会话", this.now());
+        await this.persistRun(nextRun);
+        committed = true;
+        return this.publishRunChange(latest, nextRun);
       });
-      if (!isCurrent()) return null;
-      if (fresh.workspaceId === repo.workspaceId || fresh.workspaceId === run.originWorkspaceId ||
-          fresh.cwd !== repo.cwd || fresh.projectId !== repo.projectId ||
-          await this.verifyWorkspace(paseo, fresh, run.id, null, turnOwners) !== "owned") {
-        throw new Error("旧任务无法建立独立工厂工作区，已阻断派发");
-      }
-      replacements.set(repo.workspaceId, { workspaceId: fresh.workspaceId, workspaceName: fresh.workspaceName });
+    } catch (error) {
+      if (!committed) await rollbackFresh();
+      throw error;
     }
-    if (!replacements.size) return run;
-    return this.enqueue(run.id, async () => {
-      const latest = this.runs.get(run.id);
-      if (!isCurrent() || !latest || latest.status !== "running") return null;
-      return this.commitRun(recordProgress({
-        ...latest, ...replacements.get(latest.workspaceId),
-        repos: latest.repos.map(repo => ({ ...repo, ...replacements.get(repo.workspaceId) })),
-      }, "host", "workspace_isolated", "已为旧任务建立独立工作区，保留原会话", this.now()));
-    });
   }
 
   private async resolveOrCreateSlotAgent(
@@ -3710,23 +3802,40 @@ export class FactoryRunner {
         originWorkspaceId: run.originWorkspaceId,
         workspaceLabel: settings.workspaceLabel,
       });
-      if (!isCurrent()) return null;
-
-      this.worktreeMeta.set(run.id, {
+      const rollbackPrepared = () => this.discardImpl({
+        workspaceId: prepared.workspaceId,
+        cwd: prepared.cwd,
+        projectCwd: prepared.projectCwd,
+        branch: prepared.branch,
+        ownershipToken: prepared.ownershipToken,
+        paseo,
+        exec: this.exec,
+      }).catch(() => {});
+      if (!isCurrent()) {
+        await rollbackPrepared();
+        return null;
+      }
+      const nextMeta: WorktreeMeta = {
         projectCwd: prepared.projectCwd,
         isGitRepo: true,
         baseBranch: meta?.baseBranch,
         ownershipToken: prepared.ownershipToken,
         detectedCommands: prepared.verificationCommands,
         repos: meta?.repos,
-      });
-
+      };
       return this.enqueue(run.id, async () => {
-        if (!isCurrent()) return null;
+        if (!isCurrent()) {
+          await rollbackPrepared();
+          return null;
+        }
         const latest = this.runs.get(run.id);
-        if (!latest || latest.status !== "running") return null;
-        return this.commitRun(
-          attachWorktree(
+        if (!latest || latest.status !== "running") {
+          await rollbackPrepared();
+          return null;
+        }
+        let nextRun: FactoryRun;
+        try {
+          nextRun = attachWorktree(
             latest,
             {
               projectId: run.projectId,
@@ -3737,8 +3846,14 @@ export class FactoryRunner {
               baseSha: prepared.baseSha,
             },
             this.now(),
-          ),
-        );
+          );
+          await this.persistRun(nextRun);
+        } catch (error) {
+          await rollbackPrepared();
+          throw error;
+        }
+        this.worktreeMeta.set(run.id, nextMeta);
+        return this.publishRunChange(latest, nextRun);
       });
     }
 
@@ -3813,21 +3928,41 @@ export class FactoryRunner {
     const primaryCreated =
       createdWorktrees.find((item) => item.repo.projectId === run.projectId)?.prepared ??
       createdWorktrees[0]!.prepared;
-    this.worktreeMeta.set(run.id, {
+    const nextMeta: WorktreeMeta = {
       projectCwd: primaryCreated.projectCwd,
       isGitRepo: true,
       baseBranch: meta?.baseBranch,
       ownershipToken: primaryCreated.ownershipToken,
       detectedCommands: primaryCreated.verificationCommands,
       repos: repoMetaMap,
-    });
+    };
+    const rollbackAllWorktrees = async () => {
+      for (const item of createdWorktrees) {
+        await this.discardImpl({
+          workspaceId: item.prepared.workspaceId,
+          cwd: item.prepared.cwd,
+          projectCwd: item.prepared.projectCwd,
+          branch: item.prepared.branch,
+          ownershipToken: item.prepared.ownershipToken,
+          paseo,
+          exec: this.exec,
+        }).catch(() => {});
+      }
+    };
 
     return this.enqueue(run.id, async () => {
-      if (!isCurrent()) return null;
+      if (!isCurrent()) {
+        await rollbackAllWorktrees();
+        return null;
+      }
       const latest = this.runs.get(run.id);
-      if (!latest || latest.status !== "running") return null;
-      return this.commitRun(
-        attachRepoWorktrees(
+      if (!latest || latest.status !== "running") {
+        await rollbackAllWorktrees();
+        return null;
+      }
+      let nextRun: FactoryRun;
+      try {
+        nextRun = attachRepoWorktrees(
           latest,
           createdWorktrees.map(({ repo, prepared }) => ({
             projectId: repo.projectId,
@@ -3838,8 +3973,14 @@ export class FactoryRunner {
             baseSha: prepared.baseSha,
           })),
           this.now(),
-        ),
-      );
+        );
+        await this.persistRun(nextRun);
+      } catch (error) {
+        await rollbackAllWorktrees();
+        throw error;
+      }
+      this.worktreeMeta.set(run.id, nextMeta);
+      return this.publishRunChange(latest, nextRun);
     });
   }
 
@@ -4363,7 +4504,10 @@ export class FactoryRunner {
         completed = await this.enqueue(runId, async () => {
           const latest = this.runs.get(runId);
           if (!latest || latest.phase !== "review" || latest.status !== "ready") return null;
-          return this.commitRun(completeDelivery(latest, latest.revision, delivery, this.now()));
+          const next = completeDelivery(latest, latest.revision, delivery, this.now());
+          await this.persistRun(next);
+          const finalRun = await this.cleanupInvestigationWorkspaces(next, paseo);
+          return this.publishRunChange(latest, finalRun);
         });
       } finally {
         if (this.criticalRemoteSteps.get(runId) === "pr_merging") {
@@ -4921,7 +5065,10 @@ export class FactoryRunner {
       completed = await this.enqueue(runId, async () => {
         const latest = this.runs.get(runId);
         if (!latest || latest.phase !== "review" || latest.status !== "ready") return null;
-        return this.commitRun(completeDelivery(latest, latest.revision, delivery, this.now()));
+        const next = completeDelivery(latest, latest.revision, delivery, this.now());
+        await this.persistRun(next);
+        const finalRun = await this.cleanupInvestigationWorkspaces(next, paseo);
+        return this.publishRunChange(latest, finalRun);
       });
     } finally {
       if (this.criticalRemoteSteps.get(runId) === "pr_merging") {

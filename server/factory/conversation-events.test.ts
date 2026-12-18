@@ -82,6 +82,7 @@ function makeRun(overrides: Partial<FactoryRun> = {}): FactoryRun {
     workspaceName: "factory-wt",
     cwd: "/tmp/factory-wt",
     repos: [],
+    investigationWorkspaces: [],
     executionKind: "git-code",
     worktreeIsolated: true,
     autopilot: false,

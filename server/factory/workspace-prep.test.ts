@@ -33,6 +33,7 @@ const loader = registerHooks({
 });
 
 const {
+  archiveOwnedInvestigationWorkspace,
   buildFactoryBranchName,
   cleanupPreparedWorktree,
   detectVerificationCommands,
@@ -45,6 +46,7 @@ const {
   warmupWorktreeDependencies,
   WorkspacePrepError,
 } = await import("./workspace-prep");
+const { FACTORY_RUN_LABEL } = await import("../../shared/factory");
 
 const execFileAsync = promisify(execFile);
 
@@ -1638,5 +1640,269 @@ describe("prepareInvestigationWorkspace", () => {
       () => prepareInvestigationWorkspace({ runId: "test", projectId: "proj-missing-dir", title: "Test", paseo }),
       (err: unknown) => err instanceof WorkspacePrepError && err.code === "INVALID_DIRECTORY",
     );
+  });
+
+  test("returns ownershipToken and compensates Git local_checkout and subdirectory workspaces", async () => {
+    const repoDir = await realpath(await makeTempDir("factory-git-comp-"));
+    const subDir = join(repoDir, "packages", "web");
+    await mkdir(subDir, { recursive: true });
+    await writeFile(join(subDir, "keep.txt"), "untouched");
+    const archived: string[] = [];
+    const createdById = new Map<string, PaseoWorkspace>();
+    const paseo: WorkspacePrepPaseoApi = {
+      projects: {
+        async list() {
+          return {
+            requestId: "p",
+            projects: [makeProject({ projectId: "proj-git", projectRootPath: repoDir, projectKind: "git" })],
+          };
+        },
+      },
+      workspaces: {
+        async list() {
+          return { entries: [] };
+        },
+        async create(options) {
+          const ws = makeWorkspace({
+            id: options.workspaceId!,
+            metadata: options.metadata,
+            projectId: "proj-git",
+            projectRootPath: repoDir,
+            workspaceDirectory: options.source.kind === "directory" ? options.source.path : repoDir,
+            projectKind: "git",
+            workspaceKind: "local_checkout",
+            gitRuntime: { currentBranch: "main", isPaseoOwnedWorktree: false },
+          });
+          createdById.set(ws.id, ws);
+          return makeHandle(ws);
+        },
+        ref(target) {
+          const id = typeof target === "string" ? target : target.id;
+          const ws = id === "ws-sub"
+            ? makeWorkspace({
+                id: "ws-sub",
+                projectId: "proj-git",
+                projectRootPath: repoDir,
+                workspaceDirectory: subDir,
+                projectKind: "git",
+                workspaceKind: "directory",
+              })
+            : createdById.get(id) ?? null;
+          return makeHandle(ws ?? makeWorkspace({ id, projectId: "proj-git", projectRootPath: repoDir }), {
+            onRefresh: async () => ws,
+          });
+        },
+        async archive(workspace) {
+          const id = typeof workspace === "string" ? workspace : workspace.id;
+          archived.push(id);
+          return { workspaceId: id, requestId: "a", archivedAt: "2026-12-18T00:00:00.000Z", error: null };
+        },
+      },
+    };
+
+    const gitPrepared = await prepareInvestigationWorkspace({
+      projectId: "proj-git",
+      title: "Inspect git",
+      runId: "run-git",
+      paseo,
+    });
+    assert.ok(gitPrepared.ownershipToken && gitPrepared.ownershipToken.length > 0);
+    assert.ok(gitPrepared.rollback);
+    const gitComp = await gitPrepared.rollback();
+    assert.equal(gitComp.compensated, true);
+
+    const subPrepared = await prepareInvestigationWorkspace({
+      workspaceId: "ws-sub",
+      title: "Inspect subdir",
+      runId: "run-sub",
+      paseo,
+    });
+    assert.ok(subPrepared.ownershipToken && subPrepared.ownershipToken.length > 0);
+    assert.ok(subPrepared.rollback);
+    const subComp = await subPrepared.rollback();
+    assert.equal(subComp.compensated, true);
+    assert.deepEqual(archived, [gitPrepared.workspaceId, subPrepared.workspaceId]);
+    assert.equal(await readFile(join(subDir, "keep.txt"), "utf8"), "untouched");
+  });
+});
+
+describe("archiveOwnedInvestigationWorkspace", () => {
+  test("archives only verified idle investigation workspaces and fails closed on every guard", async () => {
+    const cwd = await realpath(await makeTempDir("factory-archive-inv-"));
+    const baseMeta = {
+      [FACTORY_WORKSPACE_OWNER_KEY]: "owner-1",
+      "paseo-plus.factory.runId": "run-1",
+      "paseo-plus.factory.projectId": "proj-1",
+    };
+    const cases: Array<{
+      name: string;
+      expectedArchived: boolean;
+      expectedAlready?: boolean;
+      mutate?: (ws: PaseoWorkspace) => PaseoWorkspace;
+      missing?: boolean;
+      refreshThrows?: boolean;
+      noTerminals?: boolean;
+      terminals?: Array<{ id: string; workspaceId: string; cwd: string; name: string }>;
+      noAgents?: boolean;
+      agents?: Array<Record<string, unknown>>;
+      hasMore?: boolean;
+      archiveError?: string | null;
+      originWorkspaceId?: string;
+      protectedIds?: string[];
+      allowRunningOwnAgents?: boolean;
+    }> = [
+      { name: "directory-ok", expectedArchived: true },
+      {
+        name: "local-checkout-with-idle-own-agent-and-lastUserMessageAt",
+        expectedArchived: true,
+        mutate: (ws) => ({
+          ...ws,
+          projectKind: "git",
+          workspaceKind: "local_checkout",
+          lastUserMessageAt: "2026-12-18T00:00:00.000Z",
+          gitRuntime: { currentBranch: "main", isPaseoOwnedWorktree: false },
+        }),
+        agents: [{ id: "a1", workspaceId: "ws-inv", status: "idle", labels: { [FACTORY_RUN_LABEL]: "run-1" } }],
+      },
+      { name: "missing-idempotent", expectedArchived: true, expectedAlready: true, missing: true },
+      {
+        name: "already-archiving",
+        expectedArchived: true,
+        expectedAlready: true,
+        mutate: (ws) => ({ ...ws, archivingAt: "2026-12-18T00:00:00.000Z" }),
+      },
+      { name: "origin-protected", expectedArchived: false, originWorkspaceId: "ws-inv" },
+      { name: "explicit-protected", expectedArchived: false, protectedIds: ["ws-inv"] },
+      { name: "refresh-throws", expectedArchived: false, refreshThrows: true },
+      { name: "worktree-refused", expectedArchived: false, mutate: (ws) => ({ ...ws, workspaceKind: "worktree" }) },
+      { name: "checkout-refused", expectedArchived: false, mutate: (ws) => ({ ...ws, workspaceKind: "checkout" }) },
+      { name: "slug-refused", expectedArchived: false, mutate: (ws) => ({ ...ws, worktreeSlug: "wt-1" }) },
+      {
+        name: "owned-worktree-runtime-refused",
+        expectedArchived: false,
+        mutate: (ws) => ({ ...ws, workspaceKind: "local_checkout", gitRuntime: { isPaseoOwnedWorktree: true } }),
+      },
+      { name: "wrong-project", expectedArchived: false, mutate: (ws) => ({ ...ws, projectId: "proj-2" }) },
+      {
+        name: "wrong-owner",
+        expectedArchived: false,
+        mutate: (ws) => ({ ...ws, metadata: { ...baseMeta, [FACTORY_WORKSPACE_OWNER_KEY]: "other" } }),
+      },
+      {
+        name: "wrong-run",
+        expectedArchived: false,
+        mutate: (ws) => ({ ...ws, metadata: { ...baseMeta, "paseo-plus.factory.runId": "run-2" } }),
+      },
+      {
+        name: "pinned-refused",
+        expectedArchived: false,
+        mutate: (ws) => ({ ...ws, pinnedAt: "2026-12-18T00:00:00.000Z" }),
+      },
+      { name: "setup-running", expectedArchived: false, mutate: (ws) => ({ ...ws, setupStatus: "running" }) },
+      {
+        name: "script-running",
+        expectedArchived: false,
+        mutate: (ws) => ({
+          ...ws,
+          scripts: [{ scriptName: "dev", type: "service", hostname: "localhost", port: 3000, proxyUrl: null, lifecycle: "running", health: null, exitCode: null, terminalId: null }],
+        }),
+      },
+      { name: "no-terminals-api", expectedArchived: false, noTerminals: true },
+      { name: "terminal-open", expectedArchived: false, terminals: [{ id: "t1", workspaceId: "ws-inv", cwd, name: "zsh" }] },
+      { name: "no-agents-api", expectedArchived: false, noAgents: true },
+      {
+        name: "foreign-agent",
+        expectedArchived: false,
+        agents: [{ id: "a1", workspaceId: "ws-inv", status: "idle", labels: { [FACTORY_RUN_LABEL]: "run-other" } }],
+      },
+      {
+        name: "running-own-agent",
+        expectedArchived: false,
+        agents: [{ id: "a1", workspaceId: "ws-inv", status: "running", labels: { [FACTORY_RUN_LABEL]: "run-1" } }],
+      },
+      {
+        name: "running-own-agent-allowed",
+        expectedArchived: true,
+        allowRunningOwnAgents: true,
+        agents: [{ id: "a1", workspaceId: "ws-inv", status: "running", activeTurn: { id: "t1" }, labels: { [FACTORY_RUN_LABEL]: "run-1" } }],
+      },
+      {
+        name: "foreign-agent-still-refused-when-allow-running-own",
+        expectedArchived: false,
+        allowRunningOwnAgents: true,
+        agents: [{ id: "a1", workspaceId: "ws-inv", status: "idle", labels: { [FACTORY_RUN_LABEL]: "run-other" } }],
+      },
+      { name: "agents-truncated", expectedArchived: false, hasMore: true },
+      { name: "archive-error", expectedArchived: false, archiveError: "denied" },
+    ];
+
+    for (const scenario of cases) {
+      const archived: string[] = [];
+      const baseWs = makeWorkspace({
+        id: "ws-inv",
+        projectId: "proj-1",
+        projectRootPath: cwd,
+        workspaceDirectory: cwd,
+        projectKind: "directory",
+        workspaceKind: "directory",
+        metadata: baseMeta,
+      });
+      const ws = scenario.mutate ? scenario.mutate(baseWs) : baseWs;
+      const paseo: WorkspacePrepPaseoApi = {
+        projects: { async list() { return { requestId: "p", projects: [] }; } },
+        workspaces: {
+          async create() { throw new Error("unexpected"); },
+          ref() {
+            return makeHandle(ws, {
+              onRefresh: async () => {
+                if (scenario.refreshThrows) throw new Error("boom");
+                return scenario.missing ? null : ws;
+              },
+            });
+          },
+          async archive(workspace) {
+            const id = typeof workspace === "string" ? workspace : workspace.id;
+            archived.push(id);
+            return {
+              workspaceId: id,
+              requestId: "a",
+              archivedAt: scenario.archiveError ? null : "2026-12-18T00:00:00.000Z",
+              error: scenario.archiveError ?? null,
+            };
+          },
+        },
+        ...(scenario.noTerminals ? {} : {
+          terminals: {
+            async list() { return { requestId: "t", entries: scenario.terminals ?? [] }; },
+          },
+        }),
+        ...(scenario.noAgents ? {} : {
+          agents: {
+            list: (async () => ({
+              requestId: "g",
+              entries: (scenario.agents ?? []).map((agent) => ({ agent, project: null })),
+              pageInfo: { hasMore: Boolean(scenario.hasMore), nextCursor: null, prevCursor: null },
+            })) as unknown as NonNullable<NonNullable<WorkspacePrepPaseoApi["agents"]>["list"]>,
+          },
+        }),
+      };
+
+      const res = await archiveOwnedInvestigationWorkspace({
+        workspaceId: "ws-inv",
+        projectId: "proj-1",
+        runId: "run-1",
+        owner: "owner-1",
+        paseo,
+        originWorkspaceId: scenario.originWorkspaceId,
+        protectedWorkspaceIds: scenario.protectedIds ? new Set(scenario.protectedIds) : undefined,
+        allowRunningOwnAgents: scenario.allowRunningOwnAgents,
+      });
+      assert.equal(res.archived, scenario.expectedArchived, scenario.name);
+      if (scenario.expectedAlready !== undefined) {
+        assert.equal(res.alreadyArchived, scenario.expectedAlready, scenario.name);
+      }
+      const shouldCallArchive = scenario.expectedArchived && !scenario.expectedAlready || Boolean(scenario.archiveError);
+      assert.deepEqual(archived, shouldCallArchive ? ["ws-inv"] : [], scenario.name);
+    }
   });
 });

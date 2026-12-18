@@ -5,6 +5,7 @@ import {
   FactoryBuildReportSchema,
   FactoryCheckRunSchema,
   FactoryDeliverySchema,
+  FactoryInvestigationWorkspaceSchema,
   FactoryPlanSchema,
   FactoryPreviewSchema,
   FactoryRepoTargetSchema,
@@ -17,6 +18,7 @@ import {
   type FactoryDiffStats,
   type FactoryEventActor,
   type FactoryExecutionKind,
+  type FactoryInvestigationWorkspace,
   type FactoryPlan,
   type FactoryPrPlatform,
   type FactoryPreview,
@@ -40,6 +42,7 @@ export type CreateRunInput = {
   workspaceName: string;
   cwd: string;
   repos?: FactoryRepoTarget[];
+  investigationWorkspaces?: FactoryInvestigationWorkspace[];
   branch?: string | null;
   baseSha?: string | null;
   executionKind?: FactoryExecutionKind;
@@ -85,6 +88,24 @@ export type ApprovePlanOptions = {
   answers?: Record<string, string>;
   note?: string;
 };
+
+export function mergeInvestigationWorkspaces(
+  existing: readonly FactoryInvestigationWorkspace[] | undefined,
+  additions: readonly FactoryInvestigationWorkspace[] | undefined,
+  originWorkspaceId?: string | null,
+): FactoryInvestigationWorkspace[] {
+  const excluded = originWorkspaceId?.trim() || null;
+  const byId = new Map<string, FactoryInvestigationWorkspace>();
+  for (const item of [...(existing ?? []), ...(additions ?? [])]) {
+    const parsed = FactoryInvestigationWorkspaceSchema.safeParse(item);
+    if (!parsed.success) continue;
+    if (excluded && parsed.data.workspaceId === excluded) continue;
+    if (!byId.has(parsed.data.workspaceId)) {
+      byId.set(parsed.data.workspaceId, parsed.data);
+    }
+  }
+  return [...byId.values()];
+}
 
 function deriveTitle(title: string | undefined, requirement: string): string {
   const explicit = title?.trim();
@@ -211,6 +232,11 @@ export function createRun(input: CreateRunInput, nowIso: string): FactoryRun {
     workspaceName: input.workspaceName,
     cwd: input.cwd,
     repos: parsedRepos,
+    investigationWorkspaces: mergeInvestigationWorkspaces(
+      undefined,
+      input.investigationWorkspaces,
+      input.originWorkspaceId,
+    ),
     executionKind: input.executionKind ?? parsedApprovedPlan?.executionKind ?? "git-code",
     worktreeIsolated: input.worktreeIsolated ?? false,
     autopilot: input.autopilot ?? false,
