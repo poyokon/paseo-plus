@@ -651,7 +651,7 @@ export class BotService {
         const created = await paseo.workspaces.ref(workspaceId).agents.create({
           agentId,
           idempotencyKey: `bot-thread:${agentId}`,
-          title: normalizedTitle ? `${bot.name} · ${normalizedTitle}` : bot.name,
+          ...(normalizedTitle ? { title: `${bot.name} · ${normalizedTitle}` } : {}),
           metadata: { [BOT_ID_METADATA_KEY]: bot.id },
           config: { ...runtime, provider: botProviderModel(bot.runtime) },
         });
@@ -906,7 +906,6 @@ export class BotService {
           const created = await paseo.workspaces.ref(workspaceId).agents.create({
             agentId,
             idempotencyKey: `bot-thread:${agentId}`,
-            title: bot.name,
             metadata: { [BOT_ID_METADATA_KEY]: bot.id },
             config: { ...runtime, provider: botProviderModel(bot.runtime) },
           });
