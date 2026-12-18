@@ -247,6 +247,93 @@ test("explicit empty test results remain distinct from uncounted successful chec
   assert.equal(tsc.summary, "Found 0 errors.");
 });
 
+test("Go package summaries exclude packages that ran no tests", () => {
+  const now = "2026-12-16T15:40:00.000Z";
+  const noFiles = "?   \texample.org/empty\t[no test files]";
+  const filtered = "ok  \texample.org/filtered\t0.365s [no tests to run]";
+  const cached = "ok example.org/cached (cached) [no tests to run]";
+  const covered = "ok example.org/covered 0.365s\tcoverage: 0.0% of statements [no tests to run]";
+  const coverpkg = "ok  \texample.org/sample\t0.379s\tcoverage: 0.0% of statements in ./... [no tests to run]";
+  const multiCoverage = "coverage: 0.0% of statements in ./a, ./b";
+  const multiCoverpkg = `ok example.org/sample 0.379s ${multiCoverage} [no tests to run]`;
+  const cachedCoverpkg = `ok example.org/sample (cached) ${multiCoverage} [no tests to run]`;
+  const noStatements = "ok example.org/sample 0.379s coverage: [no statements]";
+  const localWarning = "testing: warning: no tests to run\nPASS\n";
+  const localOk = "ok  \texample.org/sample\t0.403s";
+  const localFiltered = localWarning + localOk;
+  const localCovered = `${localWarning}coverage: 0.0% of statements\n${localOk}`;
+  const localMultiCoverpkg = `${localWarning}${multiCoverage}\n${localOk}`;
+  const localNoStatements = `${localWarning}coverage: [no statements]\n${localOk}`;
+  const success = "ok  \texample.org/tested\t0.012s";
+  const coveredSuccess = `ok example.org/tested (cached) ${multiCoverage}`;
+  for (const output of [
+    noFiles, filtered, cached, covered, coverpkg, multiCoverpkg, cachedCoverpkg, localFiltered,
+    localCovered, localMultiCoverpkg, localNoStatements,
+    `${noStatements} [no tests to run]`,
+    [noFiles, filtered, cached, localMultiCoverpkg, coverpkg].join("\n").replaceAll("\n", "\r\n") + "\r\n",
+    [localMultiCoverpkg, multiCoverpkg, cached, filtered, noFiles].join("\n"),
+  ]) {
+    const parsed = parseHostCheckOutput(output, 0, 1, now);
+    assert.deepEqual([parsed.passed, parsed.failed, parsed.skipped], [0, 0, 0], output);
+    assert.match(parsed.summary, /未执行有效测试/);
+  }
+  for (const lines of [
+    [noFiles, success, cached, filtered, localCovered, multiCoverpkg],
+    [multiCoverpkg, localMultiCoverpkg, filtered, cached, coveredSuccess, noFiles],
+    [localFiltered, noStatements, coverpkg],
+  ]) {
+    const output = lines.join("\n");
+    const parsed = parseHostCheckOutput(output, 0, 1, now);
+    assert.deepEqual([parsed.passed, parsed.failed, parsed.skipped], [1, 0, 0]);
+    assert.doesNotMatch(parsed.summary, /未执行有效测试/);
+
+    const verbose = parseHostCheckOutput(`${output}\n--- PASS: TestOne (0.00s)\n--- PASS: TestTwo (0.00s)\n--- SKIP: TestThree (0.00s)`, 0, 1, now);
+    assert.deepEqual([verbose.passed, verbose.failed, verbose.skipped], [2, 0, 1]);
+  }
+  const failure = parseHostCheckOutput(`${filtered}\nFAIL\texample.org/broken\t0.01s\n${noFiles}`, 1, 1, now);
+  assert.deepEqual([failure.passed, failure.failed, failure.skipped], [0, 1, 0]);
+  assert.match(failure.summary, /验证失败/);
+  const nonzero = parseHostCheckOutput(noFiles, 1, 1, now);
+  assert.match(nonzero.summary, /验证失败/);
+  assert.doesNotMatch(nonzero.summary, /未执行有效测试/);
+});
+
+test("Go empty evidence requires a full package result on one line", () => {
+  const now = "2026-12-16T15:40:00.000Z";
+  for (const output of [
+    "Build completed",
+    "INFO: ? example.org/pkg [no test files]",
+    "? example.org/pkg [no test files] (example log)",
+    "?\nexample.org/pkg [no test files]",
+    "INFO: ok example.org/pkg 0.365s [no tests to run]",
+    "ok\nexample.org/pkg 0.365s [no tests to run]",
+    "testing: warning: no tests to run\nPASS",
+  ]) {
+    const parsed = parseHostCheckOutput(output, 0, 1, now);
+    assert.equal(parsed.passed, undefined, output);
+    assert.doesNotMatch(parsed.summary, /未执行有效测试/);
+  }
+  const start = performance.now();
+  const longCoverpkg = `ok example.org/pkg 0.365s coverage: 0.0% of statements in ${"./a, ".repeat(20_000)}./b [no tests to run]`;
+  assert.equal(parseHostCheckOutput(longCoverpkg, 0, 1, now).passed, 0);
+  for (const output of [
+    "ok example.org/pkg [no tests to run]",
+    "ok example.org/pkg 0.365s [no tests to run] (example log)",
+    "INFO: testing: warning: no tests to run\nPASS\nok example.org/pkg 0.365s",
+    "testing: warning: no tests to run\nPASS\nother output\nok example.org/pkg 0.365s",
+    "PASS\ncoverage: 0.0% of statements\nok example.org/pkg 0.365s",
+    "testing: warning: no tests to run\nPASS\ncoverage: 0.0% of statements (example log)\nok example.org/pkg 0.365s",
+    "testing: warning: no tests to run\nPASS\ncoverage: 0.0% of statements in ./a,\n./b\nok example.org/pkg 0.365s",
+    "ok example.org/pkg 0.365s coverage: 0.0% of statements in ./... [no tests to run] (example log)",
+    `ok example.org/pkg 0.365s${" ".repeat(100_000)}[no tests to run] trailing text`,
+    `ok example.org/pkg 0.365s coverage: 0.0% of statements in ${"x".repeat(100_000)} [no tests to run] trailing text`,
+    `${longCoverpkg} trailing text`,
+  ]) {
+    assert.equal(parseHostCheckOutput(output, 0, 1, now).passed, 1);
+  }
+  assert.ok(performance.now() - start < 1500);
+});
+
 test("pytest quiet summaries require a full result line and preserve passing counts", () => {
   const now = "2026-12-16T15:40:00.000Z";
   for (const output of ["2 passed, 1 skipped in 0.03s", "2 passed, 1 skipped in 0.03s\r\n"]) {

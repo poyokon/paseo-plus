@@ -32,6 +32,7 @@ const {
   DEFAULT_FACTORY_SETTINGS,
   FACTORY_RUN_LABEL,
   FACTORY_SLOT_LABEL,
+  FACTORY_SLOT_LABELS,
   FactoryRepoTargetSchema,
   FactoryRunSchema,
   FactorySnapshotSchema,
@@ -156,6 +157,10 @@ function makeFakeProfiles() {
 function createFakePaseo(
   getHandlers: () => FactoryToolHandlers,
   script: TurnScript,
+  observation: {
+    refresh?: () => Promise<{ status: string; pendingPermissions?: Array<{ id: string; name: string }> }>;
+    wait?: (timeoutMs: number, turn: Promise<TurnOutcome>) => Promise<TurnOutcome>;
+  } = {},
 ) {
   const createdAgents: CreatedAgentRecord[] = [];
   const reloadedIds: string[] = [];
@@ -209,13 +214,14 @@ function createFakePaseo(
           status: "idle",
           archivedAt: state.archivedAt,
           lastError: state.lastError,
+          ...await observation.refresh?.(),
         },
         pendingPermissions: [],
       }),
       send: async (prompt: string) => {
         startTurn(state, prompt, state.turnCount > 0);
       },
-      waitForFinish: async () => state.pendingTurn,
+      waitForFinish: async (timeoutMs: number) => observation.wait?.(timeoutMs, state.pendingTurn) ?? state.pendingTurn,
       reload: async () => {
         reloadedIds.push(state.id);
         return null;
@@ -1890,6 +1896,101 @@ test("status=permission from waitForFinish waits cleanly without failing, and re
   assert.equal(prepareCalls, 1, "retry must reuse existing worktree without recreating it");
   assert.equal(waitCalls, 2, "must loop back to waitForFinish after permission clears");
 });
+
+for (const scenario of ["busy", "submitted", "recovered", "permission", "closed", "shutdown"] as const) {
+  test(`runner handles consecutive busy timeouts (${scenario})`, async (t) => {
+    const dir = await makeTempDir(t);
+    let runner!: InstanceType<typeof FactoryRunner>;
+    const timeouts: number[] = [];
+    const expectedWaits = scenario === "permission" ? 6 : scenario === "recovered" ? 2 : 3;
+    let submit = async () => {};
+    let status = "running";
+    let permissionRefreshes = 0;
+    let retrying = false;
+    const { paseo, sentPrompts } = createFakePaseo(
+      () => runner.getToolHandlers(),
+      async ({ agentId, handlers }) => {
+        submit = async () => {
+          await handlers.onSubmitPlan(agentId, {
+            summary: "Offline timeout fixture",
+            steps: ["Build"],
+            acceptance: ["Pass"],
+            commands: [],
+            affectedAreas: [],
+            questions: [],
+          });
+        };
+      },
+      {
+        refresh: async () => {
+          if (scenario === "shutdown" && timeouts.length === 3) await runner.close();
+          const pendingPermissions = permissionRefreshes > 0
+            ? [{ id: "offline-permission", name: "shell" }]
+            : [];
+          if (permissionRefreshes > 0) permissionRefreshes -= 1;
+          return { status, pendingPermissions };
+        },
+        wait: async (timeoutMs, turn) => {
+          await turn;
+          const attempt = timeouts.push(timeoutMs);
+          if (retrying) {
+            await submit();
+            return { status: "idle" };
+          }
+          if (attempt > expectedWaits) {
+            return { status: "error", error: "unexpected extra wait" };
+          }
+          if (scenario === "closed" && attempt === 3) status = "closed";
+          if (scenario === "permission" && attempt === 3) permissionRefreshes = 2;
+          if ((scenario === "submitted" && attempt === 3) || (scenario === "recovered" && attempt === 2)) {
+            await submit();
+          }
+          if (scenario === "recovered" && attempt === 2) status = "idle";
+          return { status: "timeout" };
+        },
+      },
+    );
+    runner = new FactoryRunner({
+      settings: async () => DEFAULT_FACTORY_SETTINGS,
+      store: new FactoryStore(join(dir, "runs.json")),
+      hostChecks: createFakeHostChecks().manager,
+      prepareInvestigation: makeFakePrepareInvestigation(dir),
+      now: makeClock(),
+    });
+    t.after(() => runner.close());
+    const started = await runner.startRun(
+      { projectId: "proj-1", requirement: "Offline timeout fixture", skipPlanConfirm: false },
+      paseo,
+    );
+    await runner.waitForIdle(started.id);
+    const result = (await runner.getRun(started.id))!;
+    assert.deepEqual(timeouts, Array(expectedWaits).fill(15 * 60_000));
+    assert.equal(sentPrompts.length, 1);
+    if (scenario === "submitted" || scenario === "recovered") {
+      assert.equal(result.status, "needs_input");
+      assert.equal(result.plan?.summary, "Offline timeout fixture");
+      assert.equal(result.lastError, null);
+    } else if (scenario === "shutdown") {
+      assert.equal(result.status, "running");
+      assert.equal(result.lastError, null);
+    } else {
+      assert.equal(result.status, "failed");
+      if (scenario === "closed") {
+        assert.match(result.lastError!, /已关闭或归档/);
+      } else {
+        assert.match(result.lastError!, new RegExp(`${FACTORY_SLOT_LABELS.planner}.*连续 3 次.*先检查原会话.*重试`));
+      }
+    }
+    assert.equal(result.events.some((event) => event.kind === "permission_waiting"), scenario === "permission");
+    if (scenario === "busy") {
+      retrying = true;
+      await runner.controlRun({ runId: result.id, expectedRevision: result.revision, action: "retry" }, paseo);
+      await runner.waitForIdle(result.id);
+      assert.equal((await runner.getRun(result.id))?.status, "needs_input");
+      assert.equal(sentPrompts.length, 2);
+    }
+  });
+}
 
 test("switching slot profile in settings spawns a fresh agent session on next dispatch instead of reusing old model", async (t) => {
   const dir = await makeTempDir(t);
@@ -10677,7 +10778,7 @@ test("investigation workspace lifecycle: keep-branch after restart, ops-local co
 });
 
 test("ensureSlotWorkspaces rolls back fresh workspace on verify failure and tracks only fresh (never legacy) on success", { timeout: 10000 }, async (t) => {
-  const dir = await makeTempDir(t);
+  const dir = await mkdtemp(join(tmpdir(), "factory-runner-"));
   const store = new FactoryStore(join(dir, "runs.json"));
   const now = makeClock()();
   const legacyRun = createRun({
@@ -10692,8 +10793,6 @@ test("ensureSlotWorkspaces rolls back fresh workspace on verify failure and trac
     worktreeIsolated: false,
     requirement: "Legacy task",
   }, now);
-  await store.save([legacyRun]);
-
   let rollbacks = 0;
   let verifyCount = 0;
   let freshSeq = 0;
@@ -10730,7 +10829,12 @@ test("ensureSlotWorkspaces rolls back fresh workspace on verify failure and trac
     },
     now: makeClock(),
   });
-  t.after(() => runner.close());
+  t.after(async () => {
+    await runner.close();
+    await realpath(dir);
+    await rm(dir, { recursive: true, force: true });
+  });
+  await store.save([legacyRun]);
   const { paseo } = createFakePaseo(
     () => runner.getToolHandlers(),
     async () => ({ status: "idle" }),
@@ -11087,5 +11191,145 @@ for (const stopAt of ["pr", "merge"] as const) {
       await runner.close();
       await rm(dir, { recursive: true, force: true });
     }
+  });
+}
+
+for (const [operation, result] of [
+  ["refresh", "late success"], ["send", "late rejection"], ["send", "late success"],
+  ["refresh", "close"], ["send", "close"], ["refresh", "failure"], ["send", "failure"],
+] as const) {
+  test(`notification ${operation} releases its timer on ${result}`, { timeout: 2_000 }, async (t) => {
+    const dir = await makeTempDir(t);
+    const store = new FactoryStore(join(dir, "runs.json"));
+    const storage = createFileConversationNotificationStorage(join(dir, "notifications.json"));
+    const now = () => "2026-12-18T00:00:00.000Z";
+    const queue = new ConversationNotificationQueue({ storage, now, send: async () => "deferred" });
+    const runs = await Promise.all(["slow", "fast"].map(async (id) => {
+      await queue.enqueue({ originAgentId: id, runId: id, revision: 1, event: "completed" }, { deliverNow: false });
+      return FactoryRunSchema.parse({
+        id, revision: 1, projectId: "proj", projectName: "Project",
+        workspaceId: `run-${id}`, workspaceName: id, cwd: dir,
+        originAgentId: id, originWorkspaceId: `ws-${id}`,
+        title: id, requirement: "Offline notification timeout fixture",
+        phase: "done", status: "done", createdAt: now(), updatedAt: now(),
+      });
+    }));
+    await queue.close();
+    await store.save(runs);
+    const initial = (await storage.read()) as ConversationNotificationState;
+    const [slow, fast] = initial.pending;
+    const timesOut = result === "late success" || result === "late rejection";
+    const notificationTimeoutMs = timesOut ? 25 : 60_000;
+    const outstanding = new Set<NodeJS.Timeout>();
+    let timersStarted = 0;
+    const schedule = globalThis.setTimeout;
+    const cancel = globalThis.clearTimeout;
+    const scheduleProbe = t.mock.method(globalThis, "setTimeout", (...args: Parameters<typeof setTimeout>) => {
+      const timer = schedule(...args) as unknown as NodeJS.Timeout;
+      if (args[1] === notificationTimeoutMs) {
+        timersStarted += 1;
+        outstanding.add(timer);
+        if (!timesOut) timer.unref();
+      }
+      return timer;
+    });
+    const cancelProbe = t.mock.method(globalThis, "clearTimeout", (timer: Parameters<typeof clearTimeout>[0]) => {
+      if (typeof timer === "object") outstanding.delete(timer);
+      cancel(timer);
+    });
+    const runner = new FactoryRunner({
+      settings: async () => DEFAULT_FACTORY_SETTINGS,
+      store, conversationNotificationStorage: storage, now,
+      hostChecks: createFakeHostChecks().manager,
+      notificationTimeoutMs,
+    });
+    t.after(async () => {
+      try {
+        await runner.close();
+      } finally {
+        scheduleProbe.mock.restore();
+        cancelProbe.mock.restore();
+        for (const timer of outstanding) cancel(timer);
+      }
+    });
+
+    let enteredHost!: () => void;
+    const entered = new Promise<void>((resolve) => { enteredHost = resolve; });
+    let rejectLate!: (error: Error) => void;
+    let resolveLate!: () => void;
+    const stalled = new Promise<void>((resolve, reject) => {
+      resolveLate = resolve;
+      rejectLate = reject;
+    });
+    let shouldHang = true;
+    const stall = async () => {
+      enteredHost();
+      if (result === "failure") throw new Error("host failure");
+      await stalled;
+    };
+    let slowRefreshes = 0;
+    const sends: string[] = [];
+    const paseo = {
+      agents: {
+        ref: (id: string) => ({
+          refresh: async () => {
+            if (id === "slow") slowRefreshes += 1;
+            if (id === "slow" && shouldHang && operation === "refresh") await stall();
+            return { agent: { id, workspaceId: `ws-${id}`, status: "idle" } };
+          },
+          send: async (_message: string, { messageId }: { messageId: string }) => {
+            sends.push(messageId);
+            if (id === "slow" && shouldHang && operation === "send") await stall();
+          },
+        }),
+      },
+    } as unknown as PaseoApi;
+
+    const draining = runner.flushConversationNotifications(paseo);
+    if (result === "close") {
+      await entered;
+      assert.equal(outstanding.size, 1);
+      await runner.close();
+      await draining;
+      assert.equal(outstanding.size, 0);
+      assert.deepEqual(await storage.read(), initial);
+      const firstSends = operation === "refresh" ? [] : [slow.messageId];
+      assert.deepEqual(sends, firstSends);
+      rejectLate(new Error("host rejection after close"));
+      await setImmediate();
+      assert.deepEqual(await storage.read(), initial);
+      assert.deepEqual(sends, firstSends);
+      return;
+    }
+
+    await draining;
+    assert.equal(timersStarted, operation === "refresh" ? 3 : 4);
+    assert.equal(outstanding.size, 0);
+    const timedOut = (await storage.read()) as ConversationNotificationState;
+    assert.deepEqual(timedOut.delivered.map(({ key }) => key), [fast.key]);
+    assert.deepEqual(timedOut.pending.map(({ messageId, attempts }) => [messageId, attempts]), [[slow.messageId, 1]]);
+    if (result === "failure") {
+      assert.match(timedOut.pending[0].lastError ?? "", operation === "refresh" ? /无法送达/ : /host failure/);
+      return;
+    }
+    assert.match(timedOut.pending[0].lastError ?? "", /超时/);
+    const firstSends = operation === "refresh" ? [fast.messageId] : [slow.messageId, fast.messageId];
+    for (let i = 0; i < 3; i += 1) await runner.flushConversationNotifications();
+    assert.equal(slowRefreshes, 1);
+    assert.deepEqual(sends, firstSends);
+    assert.deepEqual(await storage.read(), timedOut);
+
+    shouldHang = false;
+    if (result === "late rejection") rejectLate(new Error("late host rejection"));
+    else resolveLate();
+    await setImmediate();
+    assert.deepEqual(sends, firstSends);
+    assert.deepEqual(await storage.read(), timedOut);
+    await runner.flushConversationNotifications();
+    assert.equal(outstanding.size, 0);
+    assert.deepEqual(sends, [...firstSends, slow.messageId]);
+    const recovered = (await storage.read()) as ConversationNotificationState;
+    assert.deepEqual(recovered.pending, []);
+    assert.deepEqual(recovered.delivered.map(({ key }) => key), [fast.key, slow.key]);
   });
 }

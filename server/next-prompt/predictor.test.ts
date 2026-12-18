@@ -22,7 +22,7 @@ const loader = registerHooks({
 const [
   { registerNextPrompt: contribute },
   { DEFAULT_NEXT_PROMPT_SETTINGS, dismissNextPromptRpc, nextPromptSettingsSchema, nextPromptSubscription, refreshNextPromptRpc },
-  { parseSuggestions, predictNextPrompts, readRecentConversation, redactSecrets },
+  { parseSuggestions, predictNextPrompts, readRecentConversation, redactSecrets, runPlainCompletion },
   { SuggestionStore },
 ] = await Promise.all([
   import("./feature"),
@@ -757,4 +757,53 @@ test("predicts directly with focus-only disabled and aborts active automatic req
     request.finish(chatResponse());
   }
   assert.equal(requests.length, 3);
+});
+
+test("plain compatibility probe sends a single prompt, fixed temperature and effort", async (t) => {
+  const calls: unknown[] = [];
+  t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
+    calls.push(JSON.parse(String(init.body)));
+    return chatResponse("1, 2, 3");
+  });
+  const settings = { ...DEFAULT_NEXT_PROMPT_SETTINGS, backend: "openai-compatible" as const, model: "probe-model" };
+  assert.equal(await runPlainCompletion("integers only", settings, "medium", new AbortController().signal), "1, 2, 3");
+  assert.deepEqual(calls, [{
+    model: "probe-model", temperature: 1, reasoning_effort: "medium", messages: [{ role: "user", content: "integers only" }],
+  }]);
+});
+
+test("plain compatibility probe falls back on 400/422 by dropping reasoning_effort then temperature", async (t) => {
+  const calls: unknown[] = [];
+  const statuses = [400, 422, 200];
+  t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
+    calls.push(JSON.parse(String(init.body)));
+    const status = statuses.shift() ?? 200;
+    return status === 200
+      ? chatResponse("4, 5, 6")
+      : new Response("unsupported", { status });
+  });
+  const settings = { ...DEFAULT_NEXT_PROMPT_SETTINGS, backend: "openai-compatible" as const, model: "plain-model" };
+  assert.equal(await runPlainCompletion("integers only", settings, "high", new AbortController().signal), "4, 5, 6");
+  assert.deepEqual(calls, [
+    { model: "plain-model", temperature: 1, reasoning_effort: "high", messages: [{ role: "user", content: "integers only" }] },
+    { model: "plain-model", temperature: 1, messages: [{ role: "user", content: "integers only" }] },
+    { model: "plain-model", messages: [{ role: "user", content: "integers only" }] },
+  ]);
+});
+
+test("plain Antigravity probe applies effort and cleans its isolated conversation", async (t) => {
+  const fake = await agyFixture(t, { conversation_id: testConversationId, status: "SUCCESS", response: "1, 2, 3" });
+  const brain = join(fake.agyBrainRoot, testConversationId);
+  await mkdir(brain, { recursive: true });
+  const settings = { ...DEFAULT_NEXT_PROMPT_SETTINGS, backend: "antigravity-cli" as const, model: "example-low" };
+  const result = await runPlainCompletion("integers only", settings, "high", new AbortController().signal, {
+    agyBinaryPath: fake.binaryPath, agyBrainRoot: fake.agyBrainRoot,
+  });
+  assert.equal(result, "1, 2, 3");
+  const [request, cleanup] = await fake.calls();
+  assert.deepEqual(request.args.slice(0, 4), ["--model", "example", "--effort", "high"]);
+  assert.ok(!request.args.includes("--json-schema"));
+  assert.deepEqual(cleanup.args, ["conversations", "clean", "--yes", testConversationId]);
+  await assert.rejects(access(request.cwd), { code: "ENOENT" });
+  await assert.rejects(access(brain), { code: "ENOENT" });
 });

@@ -1,361 +1,296 @@
 import { readFile } from "node:fs/promises";
-import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
+import type { PluginServerContext } from "@getpaseo/plugin/server";
+import { z } from "zod";
 import {
+  DEFAULT_FINGERPRINT_SETTINGS,
   fingerprintSettings,
-  readFingerprintDetailRpc,
-  readFingerprintOverviewRpc,
-  resetFingerprintBaselineRpc,
+  probeResultSchema,
+  runFingerprintRpc,
+  targetKey,
   watchFingerprintSubscription,
-  type FingerprintEvent,
-  type SessionFingerprintSummary,
+  type FingerprintOverview,
+  type FingerprintSettingsValues,
+  type FingerprintTarget,
+  type ProbeResult,
 } from "../../shared/fingerprint";
-import type { ParsedTokenCall } from "../../shared/token-stats";
+import { DEFAULT_NEXT_PROMPT_SETTINGS, type NextPromptSettingsValues } from "../../shared/next-prompt";
 import { pluginDataFile, writeJsonAtomic } from "../data-dir";
-import { extractSessionId } from "../paseo-session";
-import {
-  FingerprintEngine,
-  type FingerprintAgentSnapshotInput,
-  type FingerprintLiveStepInput,
-  type PersistedFingerprint,
-} from "./engine";
+import { runPlainCompletion, withAbort } from "../next-prompt/predictor";
+import { buildBaseline, extractProbeFeatures, FEATURE_COUNT, InsufficientProbeSample, jsDivergence, PROBE_PROMPT } from "./engine";
 
-const STATE_FILE_NAME = "session-fingerprint.json";
-const PERSIST_DEBOUNCE_MS = 4_000;
-const REFRESH_AFTER_TURN_DELAY_MS = 900;
+const storedEntrySchema = z.object({
+  samples: z.array(z.array(z.number().min(0).max(1)).length(FEATURE_COUNT).refine(
+    (sample) => Math.abs(sample.reduce((sum, value) => sum + value, 0) - 1) < 1e-6,
+  )).max(15).refine((samples) => samples.length !== 1),
+  history: z.array(probeResultSchema).max(12),
+});
+const storedSchema = z.object({
+  version: z.literal(1),
+  entries: z.record(z.string(), storedEntrySchema),
+});
+type StoredEntry = z.infer<typeof storedEntrySchema>;
 
-type PaseoApi = PluginHandlerContext["paseo"];
-type AgentHandle = ReturnType<PaseoApi["agents"]["ref"]>;
-type AgentUpdate = Parameters<Parameters<AgentHandle["subscribe"]>[0]>[0];
-type AgentSnapshot = Extract<AgentUpdate, { kind: "upsert" }>["agent"];
+type Probe = (target: FingerprintTarget, signal: AbortSignal) => Promise<string>;
+type Job = { controller: AbortController; done: Promise<void> };
+const freshEntry = (): StoredEntry => ({ samples: [], history: [] });
 
-interface Subscriber {
-  push: (event: FingerprintEvent) => void;
-  stop: () => void;
-}
+export class FingerprintMonitor {
+  private settings = DEFAULT_FINGERPRINT_SETTINGS;
+  private readonly entries = new Map<string, StoredEntry>();
+  private readonly jobs = new Map<string, Job>();
+  private readonly due = new Map<string, number>();
+  private readonly failures = new Map<string, number>();
+  private timer?: ReturnType<typeof setTimeout>;
+  private persistTimer?: ReturnType<typeof setTimeout>;
+  private closed = false;
+  private dirty = false;
+  private saving = Promise.resolve();
+  readonly ready: Promise<void>;
+  private readonly file: string;
+  private readonly probe: Probe;
+  private readonly publish: (overview: FingerprintOverview) => void;
+  private readonly now: () => number;
 
-export interface FingerprintController {
-  ingestRawLogCalls(calls: readonly ParsedTokenCall[]): void;
-  ingestLiveStep(input: FingerprintLiveStepInput): void;
-  close(): Promise<void>;
-}
+  constructor(
+    file: string,
+    probe: Probe,
+    publish: (overview: FingerprintOverview) => void,
+    now = Date.now,
+  ) {
+    this.file = file;
+    this.probe = probe;
+    this.publish = publish;
+    this.now = now;
+    this.ready = readFile(file, "utf8").then((text) => {
+      const parsed = storedSchema.safeParse(JSON.parse(text));
+      if (!parsed.success) throw new Error("Invalid probe data");
+      for (const [key, value] of Object.entries(parsed.data.entries)) this.entries.set(key, value);
+    }).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== "ENOENT") console.warn("[fingerprint] Could not load probe history");
+    });
+  }
 
-export interface RegisterFingerprintOptions {
-  onTurnActivity?: () => void;
-}
+  private get interval() {
+    return this.settings.intervalMinutes * 60_000;
+  }
 
-export function extractAgentSnapshotInput(agent: AgentSnapshot, at = Date.now()): FingerprintAgentSnapshotInput {
-  const raw = agent as unknown as {
-    id: string;
-    provider?: string;
-    model?: string | null;
-    thinkingOptionId?: string | null;
-    title?: string | null;
-    workspaceId?: string | null;
-    runtimeInfo?: { sessionId?: string | null; model?: string | null };
-    persistence?: { sessionId?: string | null };
-  };
-  return {
-    agentId: raw.id,
-    sessionId: extractSessionId(raw.runtimeInfo?.sessionId ?? raw.persistence?.sessionId),
-    workspaceId: raw.workspaceId ?? null,
-    provider: raw.provider ?? "unknown",
-    model: typeof raw.model === "string" && raw.model.trim() ? raw.model.trim() : null,
-    runtimeModel:
-      typeof raw.runtimeInfo?.model === "string" && raw.runtimeInfo.model.trim()
-        ? raw.runtimeInfo.model.trim()
-        : null,
-    thinkingOptionId:
-      typeof raw.thinkingOptionId === "string" && raw.thinkingOptionId.trim()
-        ? raw.thinkingOptionId.trim()
-        : null,
-    title: typeof raw.title === "string" && raw.title.trim() ? raw.title.trim() : null,
-    at,
-  };
-}
+  snapshot(): FingerprintOverview {
+    return {
+      items: this.settings.targets.map((target) => {
+        const key = targetKey(target);
+        const { history, samples } = this.entries.get(key) ?? freshEntry();
+        const threshold = samples.length ? buildBaseline(samples).threshold : null;
+        return {
+          target, history, threshold, baselineCount: samples.length,
+          status: this.jobs.has(key) ? "running" : history[0]?.status ?? "uncalibrated",
+        };
+      }),
+    };
+  }
 
-async function readPersistedBaseline(filePath: string): Promise<PersistedFingerprint | null> {
-  try {
-    const raw = await readFile(filePath, "utf8");
-    const parsed = JSON.parse(raw) as PersistedFingerprint;
-    return parsed && parsed.version === 1 ? parsed : null;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
-    console.warn("[session-fingerprint] failed to read persisted baseline:", error);
-    return null;
+  configure(settings: FingerprintSettingsValues) {
+    if (this.closed) return;
+    const resetDue = this.settings.intervalMinutes !== settings.intervalMinutes || this.settings.enabled !== settings.enabled;
+    this.settings = settings;
+    const keys = new Set(settings.targets.map(targetKey));
+    const enabled = new Set(settings.targets.filter((target) => target.enabled).map(targetKey));
+    for (const [key, job] of this.jobs) {
+      if (!enabled.has(key)) job.controller.abort();
+    }
+    for (const key of this.entries.keys()) {
+      if (!keys.has(key)) {
+        this.entries.delete(key);
+        this.schedulePersist();
+      }
+    }
+    for (const key of this.failures.keys()) if (!enabled.has(key)) this.failures.delete(key);
+    for (const key of this.due.keys()) if (resetDue || !enabled.has(key)) this.due.delete(key);
+    for (const key of enabled) if (!this.due.has(key)) this.due.set(key, this.now() + this.interval);
+    this.publish(this.snapshot());
+    this.schedule();
+  }
+
+  private schedule() {
+    clearTimeout(this.timer);
+    this.timer = undefined;
+    if (this.closed || !this.settings.enabled) return;
+    const eligible = this.settings.targets.filter((target) => {
+      const key = targetKey(target);
+      return target.enabled && !this.jobs.has(key) && Boolean(this.entries.get(key)?.samples.length);
+    });
+    if (!eligible.length) return;
+    const next = Math.min(...eligible.map((target) => this.due.get(targetKey(target)) ?? this.now()));
+    this.timer = setTimeout(() => {
+      this.timer = undefined;
+      for (const target of eligible) {
+        const key = targetKey(target);
+        if ((this.due.get(key) ?? 0) <= this.now()) this.start(key, false);
+      }
+      this.schedule();
+    }, Math.max(0, next - this.now()));
+    (this.timer as unknown as { unref?: () => void }).unref?.();
+  }
+
+  startAll(): number {
+    return this.settings.targets.filter((target) => this.start(targetKey(target), false)).length;
+  }
+
+  start(key: string, record: boolean): boolean {
+    const target = this.settings.targets.find((item) => targetKey(item) === key);
+    const entry = this.entries.get(key) ?? freshEntry();
+    if (this.closed || !target?.enabled || this.jobs.has(key) || (!record && !entry.samples.length)) return false;
+    const controller = new AbortController();
+    const done = Promise.resolve().then(() => this.run(target, entry, record, controller.signal)).finally(() => {
+      this.jobs.delete(key);
+      if (!this.closed) {
+        this.publish(this.snapshot());
+        this.schedule();
+      }
+    });
+    this.jobs.set(key, { controller, done });
+    this.publish(this.snapshot());
+    this.schedule();
+    return true;
+  }
+
+  private async run(target: FingerprintTarget, entry: StoredEntry, record: boolean, signal: AbortSignal) {
+    const key = targetKey(target);
+    const { baselineRounds, confirmRounds } = this.settings;
+    const sample = async () => {
+      signal.throwIfAborted();
+      return extractProbeFeatures(await this.probe(target, signal));
+    };
+    let samples = entry.samples;
+    let result: Omit<ProbeResult, "at">;
+    try {
+      if (record) {
+        samples = [];
+        for (let index = 0; index < baselineRounds; index++) samples.push(await sample());
+        result = { status: "normal", distance: null, closestTarget: null, error: null };
+      } else {
+        const baseline = buildBaseline(samples);
+        const initial = await sample();
+        const distance = jsDivergence(initial, baseline.centroid);
+        let outliers = Number(distance > baseline.threshold);
+        if (outliers) {
+          for (let round = 0; round < confirmRounds; round++) {
+            outliers += Number(jsDivergence(await sample(), baseline.centroid) > baseline.threshold);
+          }
+        }
+        const closestTarget = this.settings.targets.flatMap((candidate) => {
+          const reference = this.entries.get(targetKey(candidate))?.samples;
+          if (!reference?.length) return [];
+          const { backend, model, effort } = candidate;
+          return [{ target: { backend, model, effort }, distance: jsDivergence(initial, buildBaseline(reference).centroid) }];
+        }).sort((a, b) => a.distance - b.distance)[0] ?? null;
+        result = {
+          status: outliers >= 2 ? "drift" : outliers === 1 ? "warn" : "normal",
+          distance, closestTarget, error: null,
+        };
+      }
+    } catch (error) {
+      samples = entry.samples;
+      result = { status: "error", distance: null, closestTarget: null, error: error instanceof InsufficientProbeSample ? "insufficient" : "backend" };
+    }
+    if (signal.aborted || this.closed) return;
+    const failures = result.status === "error" ? Math.min(3, (this.failures.get(key) ?? 0) + 1) : 0;
+    this.failures.set(key, failures);
+    this.due.set(key, this.now() + this.interval * 2 ** failures);
+    this.entries.set(key, { samples, history: [{ ...result, at: this.now() }, ...entry.history].slice(0, 12) });
+    this.schedulePersist();
+  }
+
+  private schedulePersist() {
+    this.dirty = true;
+    if (this.persistTimer) return;
+    this.persistTimer = setTimeout(() => {
+      this.persistTimer = undefined;
+      void this.flush();
+    }, 500);
+    (this.persistTimer as unknown as { unref?: () => void }).unref?.();
+  }
+
+  private flush() {
+    if (!this.dirty) return this.saving;
+    this.dirty = false;
+    const payload = { version: 1, entries: Object.fromEntries(this.entries) };
+    this.saving = this.saving.then(() => writeJsonAtomic(this.file, payload)).catch(() => {
+      this.dirty = true;
+      console.warn("[fingerprint] Could not save probe history");
+    });
+    return this.saving;
+  }
+
+  async close() {
+    this.closed = true;
+    clearTimeout(this.timer);
+    clearTimeout(this.persistTimer);
+    for (const job of this.jobs.values()) job.controller.abort();
+    await Promise.all([...this.jobs.values()].map((job) => job.done));
+    await this.saving;
+    await this.flush();
   }
 }
 
 export function registerFingerprint(
   server: PluginServerContext,
-  options: RegisterFingerprintOptions = {},
-): FingerprintController {
-  const stateFile = pluginDataFile(STATE_FILE_NAME);
-  const engine = new FingerprintEngine();
-  const subscribers = new Set<Subscriber>();
-  const pendingTimers = new Set<ReturnType<typeof setTimeout>>();
-
+  readBackendSettings: () => Promise<NextPromptSettingsValues>,
+) {
+  const settings = server.registerSettings(fingerprintSettings);
+  const subscribers = new Set<(overview: FingerprintOverview) => void>();
   let disposed = false;
-  let persistTimer: ReturnType<typeof setTimeout> | null = null;
-  let agentFeedRelease: (() => Promise<void>) | null = null;
-  let agentFeedStarting: Promise<void> | null = null;
-  let globalAgentUnsub: (() => void) | null = null;
+  let settingsGeneration = 0;
+  const monitor = new FingerprintMonitor(pluginDataFile("fingerprint-probes.json"), async (target, signal) => {
+    const connection = target.backend === "openai-compatible" ? await withAbort(readBackendSettings(), signal) : DEFAULT_NEXT_PROMPT_SETTINGS;
+    return runPlainCompletion(PROBE_PROMPT, { ...connection, backend: target.backend, model: target.model }, target.effort, signal);
+  }, (overview) => {
+    for (const push of subscribers) push(overview);
+  });
 
-  server.registerSettings(fingerprintSettings);
-
-  const loadReady = readPersistedBaseline(stateFile)
-    .then((persisted) => {
-      if (!disposed && persisted) {
-        engine.hydrateFromDisk(persisted, Date.now());
-      }
-    })
-    .catch(() => {});
-
-  function broadcast(event: FingerprintEvent): void {
-    if (disposed || subscribers.size === 0) return;
-    for (const sub of subscribers) {
-      sub.push(event);
-    }
-  }
-
-  function emitSummary(summary: SessionFingerprintSummary | null): void {
-    if (!summary) return;
-    broadcast({ kind: "upsert", item: summary });
-  }
-
-  function schedulePersist(): void {
-    if (disposed || !engine.hasPendingBaselineSave() || persistTimer !== null) return;
-    persistTimer = setTimeout(() => {
-      persistTimer = null;
-      void flushPersist();
-    }, PERSIST_DEBOUNCE_MS);
-    (persistTimer as unknown as { unref?: () => void }).unref?.();
-  }
-
-  async function flushPersist(): Promise<void> {
-    if (!engine.hasPendingBaselineSave()) return;
-    const payload = engine.exportBaseline(Date.now());
-    try {
-      await writeJsonAtomic(stateFile, payload);
-    } catch (error) {
-      console.warn("[session-fingerprint] failed to persist baseline:", error);
-    }
-  }
-
-  function handleAgentSnapshot(agent: AgentSnapshot): void {
-    if (disposed) return;
-    if (agent.archivedAt || agent.status === "closed") {
-      if (engine.removeAgent(agent.id)) {
-        broadcast({ kind: "remove", agentId: agent.id });
-      }
-      return;
-    }
-    emitSummary(engine.ingestAgentSnapshot(extractAgentSnapshotInput(agent, Date.now())));
-  }
-
-  function ensureAgentFeed(paseo: PaseoApi): Promise<void> {
-    if (disposed || agentFeedRelease !== null) return Promise.resolve();
-    if (agentFeedStarting !== null) return agentFeedStarting;
-    agentFeedStarting = (async () => {
-      try {
-        const list = await paseo.agents.list({
-          scope: "active",
-          subscribe: {},
-          page: { limit: 200 },
-        });
-        if (disposed) {
-          await list.subscription.release().catch(() => {});
-          return;
-        }
-        agentFeedRelease = () => list.subscription.release().catch(() => {});
-        globalAgentUnsub = paseo.agents.subscribe((update) => {
-          if (disposed) return;
-          if (update.kind === "upsert") {
-            handleAgentSnapshot(update.agent);
-          } else if (update.kind === "remove") {
-            if (engine.removeAgent(update.agentId)) {
-              broadcast({ kind: "remove", agentId: update.agentId });
-            }
-          }
-        });
-        for (const entry of list.entries ?? []) {
-          if (entry.agent) handleAgentSnapshot(entry.agent);
-        }
-      } catch {
-      } finally {
-        agentFeedStarting = null;
-      }
-    })();
-    return agentFeedStarting;
-  }
-
-  async function refreshAgent(paseo: PaseoApi, agentId: string): Promise<void> {
-    if (disposed) return;
-    try {
-      const refreshed = await paseo.agents.ref(agentId).refresh();
-      if (!disposed && refreshed?.agent) {
-        handleAgentSnapshot(refreshed.agent);
-      }
-    } catch {
-    }
-  }
-
-  function scheduleDelayedTask(delayMs: number, fn: () => void): void {
-    if (disposed) return;
-    const timer = setTimeout(() => {
-      pendingTimers.delete(timer);
-      if (!disposed) fn();
-    }, delayMs);
-    (timer as unknown as { unref?: () => void }).unref?.();
-    pendingTimers.add(timer);
-  }
-
-  const removeHooks = [
-    server.addHook("agent.create.after", async ({ agent }, context) => {
-      if (disposed) return;
-      void ensureAgentFeed(context.paseo);
-      void refreshAgent(context.paseo, agent.id);
-    }),
-    server.addHook("agent.turn.before", async ({ agent, turnId }, context) => {
-      if (disposed) return;
-      void ensureAgentFeed(context.paseo);
-      emitSummary(
-        engine.recordTurnStart({
-          agentId: agent.id,
-          workspaceId: agent.workspaceId,
-          provider: agent.provider,
-          title: agent.title,
-          turnId,
-          at: Date.now(),
-        }),
-      );
-      void refreshAgent(context.paseo, agent.id);
-    }),
-    server.addHook("agent.turn.after", async ({ agent, turnId }, context) => {
-      if (disposed) return;
-      const endedAt = Date.now();
-      await refreshAgent(context.paseo, agent.id);
-      if (disposed) return;
-      emitSummary(engine.recordTurnFinished({ agentId: agent.id, turnId, at: endedAt }));
-      options.onTurnActivity?.();
-      scheduleDelayedTask(REFRESH_AFTER_TURN_DELAY_MS, () => {
-        options.onTurnActivity?.();
+  const stopSettings = settings.subscribe((state) => {
+    const generation = ++settingsGeneration;
+    if (state.status === "ready") {
+      void monitor.ready.then(() => {
+        if (!disposed && generation === settingsGeneration) monitor.configure(state.values);
       });
-    }),
-    server.addHook("agent.close.after", async ({ agent }) => {
-      if (disposed) return;
-      if (engine.removeAgent(agent.id)) {
-        broadcast({ kind: "remove", agentId: agent.id });
-      }
-    }),
-    server.addHook("agent.archive.after", async ({ agent }) => {
-      if (disposed) return;
-      if (engine.removeAgent(agent.id)) {
-        broadcast({ kind: "remove", agentId: agent.id });
-      }
-    }),
-  ];
-
-  server.handle(readFingerprintDetailRpc, async ({ agentId }, { paseo }) => {
-    await loadReady;
-    await ensureAgentFeed(paseo);
-    if (!engine.getSummary(agentId)) {
-      await refreshAgent(paseo, agentId);
     }
-    return engine.getDetail(agentId, Date.now());
   });
+  const initialGeneration = settingsGeneration;
+  const ready = Promise.all([monitor.ready, settings.read()]).then(([, state]) => {
+    if (!disposed && initialGeneration === settingsGeneration && state.status === "ready") monitor.configure(state.values);
+  }).catch(() => {});
 
-  server.handle(readFingerprintOverviewRpc, async (_input, { paseo }) => {
-    await loadReady;
-    await ensureAgentFeed(paseo);
-    const now = Date.now();
-    const baselineOverview = engine.listBaselineBuckets(now);
-    return {
-      generatedAt: now,
-      baselineWindowDays: baselineOverview.windowDays,
-      baselineSampleTotal: baselineOverview.totalSamples,
-      sessions: engine.listSummaries(),
-      baselines: baselineOverview.buckets,
-    };
+  server.handle(runFingerprintRpc, async (input) => {
+    await ready;
+    return { started: input.action === "all" ? monitor.startAll() : Number(monitor.start(input.key, input.action === "record")) };
   });
-
-  server.handle(resetFingerprintBaselineRpc, async () => {
-    await loadReady;
-    engine.resetBaseline();
-    await flushPersist();
-    return { ok: true };
-  });
-
-  server.handle(watchFingerprintSubscription, (_input, { paseo, push, signal }) => {
+  server.handle(watchFingerprintSubscription, (_input, { push, signal }) => {
     if (disposed || signal.aborted) return;
-    let stopped = false;
     let queue = Promise.resolve();
-    const send = (event: FingerprintEvent) => {
-      queue = queue
-        .then(async () => {
-          if (!stopped && !signal.aborted && !disposed) {
-            await push(event);
-          }
-        })
-        .catch(stop);
-    };
-    const sub: Subscriber = { push: send, stop };
-    function stop() {
-      if (stopped) return;
-      stopped = true;
-      subscribers.delete(sub);
+    const stop = () => {
+      subscribers.delete(send);
       signal.removeEventListener("abort", stop);
-    }
-    subscribers.add(sub);
+    };
+    const send = (overview: FingerprintOverview) => {
+      queue = queue.then(async () => {
+        if (subscribers.has(send) && !disposed && !signal.aborted) await push(overview);
+      }).catch(stop);
+    };
     signal.addEventListener("abort", stop, { once: true });
-
-    void loadReady
-      .then(() => ensureAgentFeed(paseo))
-      .then(() => {
-        if (stopped || signal.aborted || disposed) return;
-        send({ kind: "snapshot", items: engine.listSummaries() });
-      })
-      .catch(() => {});
+    void ready.then(() => {
+      if (disposed || signal.aborted) {
+        stop();
+        return;
+      }
+      subscribers.add(send);
+      send(monitor.snapshot());
+    }).catch(stop);
   });
 
-  return {
-    ingestRawLogCalls(calls) {
-      if (disposed || calls.length === 0) return;
-      const changed = engine.ingestRawLogCalls(calls, Date.now());
-      for (const summary of changed) {
-        emitSummary(summary);
-      }
-      schedulePersist();
-    },
-    ingestLiveStep(input) {
-      if (disposed) return;
-      emitSummary(engine.ingestLiveStep(input, Date.now()));
-      schedulePersist();
-    },
-    async close() {
-      disposed = true;
-      for (const timer of pendingTimers) clearTimeout(timer);
-      pendingTimers.clear();
-      if (persistTimer !== null) {
-        clearTimeout(persistTimer);
-        persistTimer = null;
-      }
-      for (const remove of removeHooks) remove();
-      for (const sub of [...subscribers]) sub.stop();
-      subscribers.clear();
-      if (globalAgentUnsub) {
-        try {
-          globalAgentUnsub();
-        } catch {
-        }
-        globalAgentUnsub = null;
-      }
-      if (agentFeedRelease) {
-        const release = agentFeedRelease;
-        agentFeedRelease = null;
-        await release();
-      }
-      await loadReady;
-      await flushPersist();
-    },
-  };
+  return { async close() {
+    disposed = true;
+    stopSettings();
+    subscribers.clear();
+    await monitor.close();
+  } };
 }

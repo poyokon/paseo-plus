@@ -1,0 +1,271 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { registerHooks } from "node:module";
+import { test } from "node:test";
+import { setImmediate } from "node:timers/promises";
+import { compileFunction } from "node:vm";
+import { settingsRpc } from "@getpaseo/plugin";
+import type { PluginClientContext } from "@getpaseo/plugin/client";
+import React from "react";
+import * as jsxRuntime from "react/jsx-runtime";
+import ts from "typescript";
+import type { FingerprintOverview } from "../../shared/fingerprint";
+
+const root = new URL("../../", import.meta.url).href;
+const loader = registerHooks({
+  resolve(specifier, context, next) {
+    if (context.parentURL?.startsWith(root) && !context.parentURL.includes("/node_modules/")
+      && specifier.startsWith(".") && !specifier.endsWith(".ts")) return next(specifier + ".ts", context);
+    return next(specifier, context);
+  },
+});
+const [storeModule, sharedModule] = await Promise.all([
+  import("./store"),
+  import("../../shared/fingerprint"),
+]).finally(() => loader.deregister());
+const { connectFingerprintStore, getFingerprintOverview } = storeModule;
+
+function compileTsx(relativePath: string) {
+  const { outputText } = ts.transpileModule(readFileSync(new URL(relativePath, import.meta.url), "utf8"), {
+    fileName: relativePath,
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX },
+  });
+  return compileFunction(outputText, ["exports", "require"]) as (exports: Record<string, unknown>, require: (id: string) => unknown) => unknown;
+}
+
+const loadCompat = compileTsx("../ui/composer-pill-compat.ts");
+const loadPills = compileTsx("./pills.tsx");
+const loadSettings = compileTsx("./settings-screen.tsx");
+
+function createPillsModule(withDeclarativeUi: boolean) {
+  const uiModule = {
+    ScrollView: () => null,
+    copyText: async () => {},
+    ...(withDeclarativeUi ? { ComposerPill: () => null } : {}),
+  };
+  const compatExports: Record<string, unknown> = {};
+  loadCompat(compatExports, (id) => {
+    if (id === "@getpaseo/plugin/client/ui") return uiModule;
+    throw new Error(`Unexpected compat import: ${id}`);
+  });
+  const pillsExports: Record<string, unknown> = {};
+  loadPills(pillsExports, (id) => {
+    if (id === "react") return React;
+    if (id === "react/jsx-runtime") return jsxRuntime;
+    if (id === "@getpaseo/plugin") return { settingsRpc };
+    if (id === "@getpaseo/plugin/client") return { useAgent: () => null };
+    if (id === "@getpaseo/plugin/client/ui") return uiModule;
+    if (id === "../../shared/fingerprint") return sharedModule;
+    if (id === "../ui/composer-pill-compat") return compatExports;
+    if (id === "./overview-tab") return {
+      FingerprintTargetCard: () => null,
+      fingerprintStatusLabels: { normal: "正常", warn: "单次偏离", drift: "确认偏离", uncalibrated: "未录基准", error: "探测失败", running: "探测中" },
+    };
+    if (id === "./store") return storeModule;
+    throw new Error(`Unexpected pills import: ${id}`);
+  });
+  return pillsExports as { mountFingerprintPills: (client: PluginClientContext) => () => void };
+}
+
+test("subscription retries rejected readiness and closes with exponential backoff", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const attempts: { event: (value: FingerprintOverview) => void; close: () => void; released: boolean }[] = [];
+  const client = {
+    subscribe(_contract: unknown, _input: unknown, event: (value: FingerprintOverview) => void, options: { onClosed: () => void }) {
+      const attempt = { event, close: options.onClosed, released: false };
+      attempts.push(attempt);
+      return {
+        ready: attempts.length === 1 ? Promise.reject(new Error("plugin reloaded")) : Promise.resolve(),
+        release: async () => { attempt.released = true; },
+      };
+    },
+  } as Pick<PluginClientContext, "subscribe">;
+  const stop = connectFingerprintStore(client);
+  t.after(stop);
+  await setImmediate();
+  assert.equal(attempts[0].released, true);
+  t.mock.timers.tick(499);
+  assert.equal(attempts.length, 1);
+  t.mock.timers.tick(1);
+  assert.equal(attempts.length, 2);
+  attempts[1].close();
+  t.mock.timers.tick(999);
+  assert.equal(attempts.length, 2);
+  t.mock.timers.tick(1);
+  attempts[2].event({ items: [] });
+  assert.deepEqual(getFingerprintOverview(), { items: [] });
+  attempts[2].close();
+  t.mock.timers.tick(500);
+  assert.equal(attempts.length, 4);
+  stop();
+  assert.equal(attempts[3].released, true);
+  attempts[3].event({ items: [] });
+  t.mock.timers.tick(30_000);
+  assert.equal(attempts.length, 4);
+  assert.equal(getFingerprintOverview(), null);
+});
+
+test("mountFingerprintPills uses declarative addComposerPillItem without listing agents", async (t) => {
+  const { mountFingerprintPills } = createPillsModule(true);
+  let registered = 0;
+  let removed = 0;
+  let listCalls = 0;
+  let eventReleased = false;
+  const client = {
+    addComposerPillItem() {
+      registered++;
+      return () => { removed++; };
+    },
+    async rpc() {
+      return { status: "ready", values: sharedModule.DEFAULT_FINGERPRINT_SETTINGS };
+    },
+    paseo: {
+      observeEvents() {
+        return {
+          ready: Promise.resolve(),
+          subscribe: () => () => {},
+          release: async () => { eventReleased = true; },
+        };
+      },
+      agents: {
+        async list() {
+          listCalls++;
+          throw new Error("should not be called");
+        },
+      },
+    },
+  } as unknown as PluginClientContext;
+  const unmount = mountFingerprintPills(client);
+  t.after(unmount);
+  await setImmediate();
+  assert.equal(registered, 1);
+  assert.equal(listCalls, 0);
+  unmount();
+  assert.equal(removed, 1);
+  assert.equal(eventReleased, true);
+});
+
+test("legacy mountFingerprintPills requests page limit 200, keeps stable Popover Content, and retries settings", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { mountFingerprintPills } = createPillsModule(false);
+  let emitOverview: ((value: FingerprintOverview) => void) | undefined;
+  const stopStore = connectFingerprintStore({
+    subscribe(_contract: unknown, _input: unknown, onEvent: (value: FingerprintOverview) => void) {
+      emitOverview = onEvent;
+      return { ready: Promise.resolve(), release: async () => {} };
+    },
+  } as Pick<PluginClientContext, "subscribe">);
+  t.after(stopStore);
+
+  let rpcCalls = 0;
+  let listArgs: unknown;
+  let emitAgentUpdate: ((message: unknown) => void) | undefined;
+  const updates: Array<{ behavior?: { Content?: unknown }; label?: string }> = [];
+  let initialContent: unknown;
+  const agent = { id: "ag-1", provider: "codex", workspaceId: "ws-1", model: "big", thinkingOptionId: "low" };
+  const client = {
+    async rpc() {
+      rpcCalls++;
+      if (rpcCalls === 1) throw new Error("transient");
+      return { status: "ready", values: { ...sharedModule.DEFAULT_FINGERPRINT_SETTINGS, pillMode: "always" } };
+    },
+    addComposerPill(spec: { button: { behavior?: { Content?: unknown } } }) {
+      initialContent = spec.button.behavior?.Content;
+      return {
+        update(patch: { behavior?: { Content?: unknown }; label?: string }) { updates.push(patch); },
+        remove() {},
+      };
+    },
+    paseo: {
+      observeEvents() {
+        return {
+          ready: Promise.resolve(),
+          subscribe: () => () => {},
+          release: async () => {},
+        };
+      },
+      agents: {
+        async list(args: unknown) {
+          listArgs = args;
+          return {
+            entries: [{ agent }],
+            subscription: {
+              ready: Promise.resolve(),
+              subscribe(handlers: { update: (message: unknown) => void }) {
+                emitAgentUpdate = handlers.update;
+                return () => {};
+              },
+              release: async () => {},
+            },
+          };
+        },
+      },
+    },
+  } as unknown as PluginClientContext;
+
+  emitOverview?.({
+    items: [{
+      target: sharedModule.targetSchema.parse({ backend: "codex-cli", model: "big", effort: "low" }),
+      status: "normal",
+      baselineCount: 5,
+      threshold: 0.02,
+      history: [],
+    }],
+  });
+
+  const unmount = mountFingerprintPills(client);
+  t.after(unmount);
+  await setImmediate();
+  assert.deepEqual((listArgs as { page?: unknown })?.page, { limit: 200 });
+  assert.equal(rpcCalls, 1);
+  assert.equal(initialContent, undefined);
+
+  t.mock.timers.tick(500);
+  await setImmediate();
+  assert.equal(rpcCalls, 2);
+  assert.equal(typeof initialContent, "function");
+
+  emitAgentUpdate?.({ type: "agent_update", payload: { kind: "upsert", agent: { ...agent, status: "running" } } });
+  assert.equal(updates.length >= 1, true);
+  assert.equal(updates.at(-1)?.behavior?.Content, initialContent);
+});
+
+test("settings helpers pick the next unused catalog model and clamp effort", () => {
+  const settingsExports: Record<string, unknown> = {};
+  loadSettings(settingsExports, (id) => {
+    if (id === "react") return React;
+    if (id === "react/jsx-runtime") return jsxRuntime;
+    if (id === "react-native") return { TextInput: () => null, View: () => null };
+    if (id === "@tanstack/react-query") return { useQuery: () => ({}) };
+    if (id === "@getpaseo/plugin/client") return { usePaseo: () => ({}), useSettings: () => ({}) };
+    if (id === "@getpaseo/plugin/client/ui") return {};
+    if (id === "../../shared/fingerprint") return sharedModule;
+    if (id === "../../shared/next-prompt") return { NextPromptBackendSchema: { options: ["antigravity-cli", "codex-cli", "openai-compatible"] } };
+    if (id === "../ui/primitives" || id === "../ui/settings-page") return {};
+    throw new Error(`Unexpected settings import: ${id}`);
+  });
+  const { pickNextTarget, supportedEffortsFor, resolveEffortFor } = settingsExports as {
+    pickNextTarget: (catalog: unknown, existing: unknown[]) => { backend: string; model: string; effort: string };
+    supportedEffortsFor: (model: unknown) => string[];
+    resolveEffortFor: (model: unknown, current: string) => string;
+  };
+  const catalog = {
+    antigravity: [
+      { id: "m-b", isDefault: false, thinkingOptions: [{ id: "high" }, { id: "xhigh" }] },
+      { id: "m-a", isDefault: true, thinkingOptions: [{ id: "low" }, { id: "medium" }] },
+    ],
+    codex: [{ id: "c-1", isDefault: true }],
+  };
+  assert.deepEqual(supportedEffortsFor(catalog.antigravity[0]), ["high"]);
+  assert.equal(resolveEffortFor(catalog.antigravity[0], "low"), "high");
+  const first = pickNextTarget(catalog, []);
+  assert.equal(first.backend, "antigravity-cli");
+  assert.equal(first.model, "m-a");
+  assert.equal(first.effort, "low");
+  const second = pickNextTarget(catalog, [first]);
+  assert.equal(second.model, "m-b");
+  assert.equal(second.effort, "high");
+  const third = pickNextTarget(catalog, [first, second]);
+  assert.equal(third.backend, "codex-cli");
+  assert.equal(third.model, "c-1");
+});
