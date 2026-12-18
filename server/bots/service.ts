@@ -10,6 +10,7 @@ import {
 import { createBotAutonomy, type FactoryBotsBridge } from "./autonomy";
 import { handoffBotThread, isBusyBotThread, type HandoffInput, type HandoffOptions } from "./handoff";
 import { registerBotPrompt } from "./prompt";
+import { ensureProviderConfigured } from "./provider";
 import { BotStore } from "./store";
 import { BotMemory, registerBotMemory } from "./memory";
 import { BOT_SCHEDULE_MARKER, BotScheduler } from "./scheduler";
@@ -62,22 +63,7 @@ function usable(agent: { archivedAt?: string | null; status: string } | undefine
   return Boolean(agent && !agent.archivedAt && agent.status !== "closed");
 }
 
-async function ensureProviderConfigured(rawProvider: string, paseo: Paseo): Promise<void> {
-  if (typeof paseo.providers?.snapshot !== "function") return;
-  let snapshot;
-  try {
-    snapshot = await paseo.providers.snapshot();
-  } catch {
-    return;
-  }
-  if (!snapshot || snapshot.notModified || !Array.isArray(snapshot.entries) ||
-      (snapshot.entries.length === 0 && snapshot.compactSnapshot)) return;
-  const provider = rawProvider.split("/")[0];
-  const entry = snapshot.entries.find((item) => item.provider === provider);
-  if (!entry || entry.enabled === false || entry.status === "unavailable") {
-    throw new Error(`模型提供者「${rawProvider}」尚未配置，请先在设置中配置或在编辑 Bot 时更换模型。`);
-  }
-}
+export { ensureProviderConfigured };
 
 interface BotServiceOptions extends HandoffOptions {
   readSettings?(): Promise<BotsSettingsValues>;
@@ -160,6 +146,16 @@ export class BotService {
       if (owner && owner.id !== existing?.id) throw new Error("此会话已归属其他 Bot");
 
       const target = existing ?? newBot(input.draft!);
+      if (target.scope.mode !== "all_projects") {
+        const workspace = await paseo.workspaces.ref(agent.workspaceId).refresh();
+        if (!workspace) {
+          throw new Error("无法确认该会话所属工作区，请稍后重试。");
+        }
+        if (workspace.metadata?.[BOT_ID_METADATA_KEY] !== target.id &&
+            !allowsBotProject(target.scope, workspace.projectId ?? null)) {
+          throw new Error("该会话所在项目不在当前 Bot 的允许范围内。");
+        }
+      }
       if (!existing) bots.push(target);
       recordThread(target, agent.id, agent.workspaceId);
       const previousBotId = agent.metadata?.[BOT_ID_METADATA_KEY] ?? null;
@@ -282,16 +278,36 @@ export class BotService {
   ensure(id: string, paseo: Paseo) {
     return this.store.transaction(async (bots) => {
       const bot = findBot(bots, id);
+      let replacingAgentId: string | undefined;
       if (bot.activeAgentId) {
         const agent = (await paseo.agents.ref(bot.activeAgentId).refresh())?.agent;
         if (agent && !agent.archivedAt && agent.workspaceId && !isExcludedBotSession(agent) &&
             boundBotId(agent) === bot.id) {
-          return { agentId: agent.id, workspaceId: agent.workspaceId };
+          if (bot.scope.mode === "all_projects") {
+            return { agentId: agent.id, workspaceId: agent.workspaceId };
+          }
+          const workspace = await paseo.workspaces.ref(agent.workspaceId).refresh();
+          if (workspace && (workspace.metadata?.[BOT_ID_METADATA_KEY] === bot.id ||
+              allowsBotProject(bot.scope, workspace.projectId ?? null))) {
+            return { agentId: agent.id, workspaceId: agent.workspaceId };
+          }
+          if (isBusyBotThread(agent)) {
+            throw new Error("当前会话正在运行或等待审批，请完成后再切换工作区。");
+          }
+          replacingAgentId = agent.id;
         }
       }
 
-      await ensureProviderConfigured(bot.runtime.provider, paseo);
+      await ensureProviderConfigured(paseo, bot.runtime.provider);
       const workspaceId = await this.resolveWorkspace(bot, paseo);
+
+      const assertReplacingIdle = async () => {
+        if (!replacingAgentId) return;
+        const latest = (await paseo.agents.ref(replacingAgentId).refresh())?.agent;
+        if (latest && isBusyBotThread(latest)) {
+          throw new Error("当前会话正在运行或等待审批，请完成后再切换工作区。");
+        }
+      };
 
       const threadSeed = ["bot-thread", bot.id, bot.activeAgentId ?? "", workspaceId];
       const { model: _model, ...runtime } = bot.runtime;
@@ -303,8 +319,10 @@ export class BotService {
             throw new Error("无法恢复 Bot 会话");
           }
           if (snapshot.archivedAt) continue;
+          await assertReplacingIdle();
           return recordThread(bot, agentId, workspaceId);
         }
+        await assertReplacingIdle();
         const created = await paseo.workspaces.ref(workspaceId).agents.create({
           agentId,
           idempotencyKey: `bot-thread:${agentId}`,
@@ -312,6 +330,12 @@ export class BotService {
           metadata: { [BOT_ID_METADATA_KEY]: bot.id },
           config: { ...runtime, provider: botProviderModel(bot.runtime) },
         });
+        try {
+          await assertReplacingIdle();
+        } catch (error) {
+          await paseo.agents.ref(created.id).archive?.().catch(() => {});
+          throw error;
+        }
         return recordThread(bot, created.id, workspaceId);
       }
       throw new Error("Bot 会话恢复已达到尝试上限");

@@ -122,10 +122,11 @@ export function Notice({ theme, message, tone = "muted", children }: Themed & {
   message: string; tone?: Tone; children?: ReactNode;
 }) {
   const t = createUiTokens(theme);
-  return <View style={{ padding: space.md, gap: space.sm, borderRadius: radius.medium,
+  return <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between",
+    padding: space.md, gap: space.sm, borderRadius: radius.medium,
     backgroundColor: tone === "muted" ? t.surface1 : t.tint(t.tones[tone]) }}>
     <Text accessibilityRole={tone === "danger" ? "alert" : undefined} selectable accessibilityLiveRegion="polite" style={{ color: t.tones[tone], fontSize: font.body,
-      lineHeight: 21, flexShrink: 1 }}>{message}</Text>
+      lineHeight: 21, flexShrink: 1, minWidth: 0 }}>{message}</Text>
     {children && <View style={row}>{children}</View>}
   </View>;
 }
@@ -134,7 +135,7 @@ export function ConfirmBar({ theme, message, label, onConfirm, onCancel, disable
   message: string; label: string; onConfirm(): void; onCancel(): void; disabled?: boolean;
 }) {
   return <Notice theme={theme} message={message} tone="danger">
-    <Button theme={theme} label="取消" onPress={onCancel} />
+    <Button theme={theme} label="取消" onPress={onCancel} disabled={disabled} />
     <Button theme={theme} label={label} variant="danger" onPress={onConfirm} disabled={disabled} />
   </Notice>;
 }

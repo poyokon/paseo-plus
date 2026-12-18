@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rename, mkdir, rm, symlink } from "node:fs/promises";
+import { mkdtemp, readdir, rename, mkdir, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test, type TestContext } from "node:test";
@@ -33,7 +33,13 @@ async function fixture(t: TestContext) {
   const archived: string[] = [];
   const created: Array<{ agentId: string; metadata: Record<string, string>; config: { provider: string } }> = [];
   let onCreate = async () => {};
+  let providersSnapshot: (() => Promise<{
+    entries: Array<{ provider: string; status: "ready" | "loading" | "error" | "unavailable"; enabled?: boolean }>;
+  }>) | undefined;
   const paseo = {
+    get providers() {
+      return providersSnapshot ? { snapshot: () => providersSnapshot!() } : undefined;
+    },
     agents: { ref: (id: string) => ({
       refresh: async () => ({ agent: old }),
       timeline: { refetch: async () => ({ entries: [{ item: { type: "user_message", text: "Keep context. Bearer synthetic-secret" } }] }) },
@@ -50,7 +56,11 @@ async function fixture(t: TestContext) {
     },
   } as unknown as Parameters<typeof service.handoff>[1];
   await store.transaction(([record]) => { record.activeAgentId = old.id; record.activeWorkspaceId = old.workspaceId; });
-  return { bot, old, store, service, paseo, archived, created, file, setOnCreate: (callback: typeof onCreate) => { onCreate = callback; } };
+  return {
+    root, bot, old, store, service, paseo, archived, created, file,
+    setOnCreate: (callback: typeof onCreate) => { onCreate = callback; },
+    setProvidersSnapshot: (callback: typeof providersSnapshot) => { providersSnapshot = callback; },
+  };
 }
 
 test("handoff falls back to redacted Markdown, switches runtime, injects once, and leaves old thread open", async (t) => {
@@ -111,4 +121,37 @@ test("idle automatic handoff triggers once at the configured threshold", async (
   await Promise.all([f.service.autoHandoff("old", f.paseo), f.service.autoHandoff("old", f.paseo)]);
   assert.equal(f.created.length, 1);
   assert.notEqual((await f.store.read())[0].activeAgentId, "old");
+});
+
+test("handoff rejects unconfigured target provider before writing handoff file or creating thread", async (t) => {
+  const f = await fixture(t);
+  f.setProvidersSnapshot(async () => ({ entries: [{ provider: "codex", status: "ready", enabled: true }] }));
+  await assert.rejects(
+    f.service.handoff({ id: f.bot.id, runtime: { provider: "openai", model: "gpt-4o" } }, f.paseo),
+    { message: "模型服务商「openai」尚未配置，请先在设置中配置或在编辑 Bot 时更换模型。" },
+  );
+  assert.equal(f.created.length, 0);
+  assert.equal((await f.store.read())[0].activeAgentId, "old");
+  const handoffs = await readdir(join(f.root, "bots", f.bot.id, "handoffs")).catch(() => []);
+  assert.deepEqual(handoffs, []);
+
+  f.setProvidersSnapshot(async () => ({ entries: [{ provider: "codex", status: "unavailable", enabled: true }] }));
+  await assert.rejects(
+    f.service.handoff({ id: f.bot.id }, f.paseo),
+    { message: "模型服务商「codex」尚未配置，请先在设置中配置或在编辑 Bot 时更换模型。" },
+  );
+  assert.equal(f.created.length, 0);
+  const handoffsAfter = await readdir(join(f.root, "bots", f.bot.id, "handoffs")).catch(() => []);
+  assert.deepEqual(handoffsAfter, []);
+});
+
+test("handoff cleans up the stray handoff file when agent creation fails", async (t) => {
+  const f = await fixture(t);
+  f.setOnCreate(async () => {
+    throw new Error("create agent failed");
+  });
+  await assert.rejects(f.service.handoff({ id: f.bot.id }, f.paseo), { message: "create agent failed" });
+  assert.equal((await f.store.read())[0].activeAgentId, "old");
+  const handoffs = await readdir(join(f.root, "bots", f.bot.id, "handoffs")).catch(() => []);
+  assert.deepEqual(handoffs, []);
 });

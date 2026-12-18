@@ -6,31 +6,39 @@ import { botRuntimeSchema, type BotRecord } from "../../shared/bots";
 import { Button, Notice, SegmentedControl, row } from "../ui/primitives";
 import { space } from "../ui/tokens";
 import { BotField, BotRuntimePicker } from "./bot-editor-modal";
-import { formatBotRpcError } from "./model";
+import { formatBotRpcError, normalizeProviderId, transitionBotRuntime } from "./model";
 import type { Bots } from "./store";
 
-export function HandoffModal({ bot, theme, threadBusy, threadLoading = false, currentRuntime, handoff, onClose }: {
+export function HandoffModal({
+  bot, hostId, theme, threadBusy, threadLoading = false, threadError = null, onRetryThread, currentRuntime, handoff, onClose,
+}: {
   bot: BotRecord;
+  hostId?: string;
   theme: PluginTheme;
   threadBusy: boolean;
   threadLoading?: boolean;
+  threadError?: string | null;
+  onRetryThread?: () => void;
   currentRuntime: BotRecord["runtime"];
   handoff: Bots["handoff"];
   onClose(): void;
 }) {
   const toast = useToast();
   const [mode, setMode] = useState<"keep" | "edit">("keep");
-  const [runtime, setRuntime] = useState(currentRuntime);
+  const [editedRuntime, setEditedRuntime] = useState<BotRecord["runtime"] | null>(null);
+  const runtime = editedRuntime ?? currentRuntime;
   const [note, setNote] = useState("");
   const [archivePrevious, setArchive] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const locked = useRef(false);
-  const blocked = threadLoading || threadBusy;
+  const threadUnavailable = threadLoading || Boolean(threadError);
+  const effectiveMode = threadUnavailable ? "keep" : mode;
+  const blocked = threadUnavailable || threadBusy;
 
   async function submit() {
     if (blocked || locked.current) return;
-    const parsed = botRuntimeSchema.safeParse(mode === "edit" ? runtime : currentRuntime);
+    const parsed = botRuntimeSchema.safeParse(effectiveMode === "edit" ? runtime : currentRuntime);
     if (!parsed.success) {
       setError("请选择或填写有效的模型服务商和模型名称。");
       return;
@@ -39,7 +47,7 @@ export function HandoffModal({ bot, theme, threadBusy, threadLoading = false, cu
     setBusy(true);
     setError(null);
     try {
-      const changeRuntime = mode === "edit" || currentRuntime.provider !== bot.runtime.provider ||
+      const changeRuntime = effectiveMode === "edit" || currentRuntime.provider !== bot.runtime.provider ||
         currentRuntime.model !== bot.runtime.model || currentRuntime.thinkingOptionId !== bot.runtime.thinkingOptionId ||
         currentRuntime.modeId !== bot.runtime.modeId;
       await handoff({
@@ -61,24 +69,32 @@ export function HandoffModal({ bot, theme, threadBusy, threadLoading = false, cu
   return <Modal open title="续命换线程" onOpenChange={(open) => { if (!open && !locked.current && !busy) onClose(); }}>
     <Modal.Content>
       <View style={{ gap: space.md }}>
-        <View style={{ alignItems: "flex-start" }}>
+        <View pointerEvents={threadUnavailable || busy ? "none" : "auto"} style={{ alignItems: "flex-start", opacity: threadUnavailable || busy ? 0.5 : 1 }}>
           <SegmentedControl<"keep" | "edit">
             theme={theme}
-            value={mode}
+            value={effectiveMode}
             options={[["keep", "保持当前模型"], ["edit", "修改模型配置"]]}
-            onChange={(next) => { setMode(next); setError(null); }}
+            onChange={(next) => {
+              if (threadUnavailable || busy) return;
+              setEditedRuntime(null);
+              setMode(next);
+              setError(null);
+            }}
           />
         </View>
-        {mode === "edit" && (
+        {effectiveMode === "edit" && (
           <BotRuntimePicker
             theme={theme}
+            hostId={hostId}
             value={runtime}
             disabled={busy}
             showAdvancedOptions
             onChange={(next) => {
-              setRuntime({
-                ...next,
-                options: next.provider === currentRuntime.provider ? currentRuntime.options : undefined,
+              setEditedRuntime((current) => {
+                const base = current ?? currentRuntime;
+                return normalizeProviderId(base.provider) !== normalizeProviderId(next.provider)
+                  ? transitionBotRuntime(base, next)
+                  : next;
               });
               setError(null);
             }}
@@ -99,7 +115,12 @@ export function HandoffModal({ bot, theme, threadBusy, threadLoading = false, cu
           <Text style={{ color: theme.colors.foreground }}>归档旧线程</Text>
         </View>
         {threadLoading && <Notice theme={theme} tone="info" message="正在加载会话状态…" />}
-        {!threadLoading && threadBusy && <Notice theme={theme} tone="warning" message="请等待当前回复及审批完成后再续命。" />}
+        {!threadLoading && threadError && (
+          <Notice theme={theme} tone="danger" message={threadError}>
+            {onRetryThread && <Button theme={theme} size="sm" label="重试" disabled={busy} onPress={onRetryThread} />}
+          </Notice>
+        )}
+        {!threadLoading && !threadError && threadBusy && <Notice theme={theme} tone="warning" message="请等待当前回复及审批完成后再续命。" />}
         {error && <Notice theme={theme} tone="danger" message={error} />}
         <View style={row}>
           <Button

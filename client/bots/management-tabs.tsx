@@ -53,7 +53,7 @@ function useAction() {
 }
 
 function EditModal({ theme, title, children, onClose, onSave }: Theme & {
-  title: string; children: ReactNode; onClose(): void; onSave(): Promise<unknown>;
+  title: string; children: ReactNode | ((busy: boolean) => ReactNode); onClose(): void; onSave(): Promise<unknown>;
 }) {
   const action = useAction();
   return <Modal open title={title} onOpenChange={(open) => { if (!open && !action.isBusy()) onClose(); }}>
@@ -63,7 +63,7 @@ function EditModal({ theme, title, children, onClose, onSave }: Theme & {
         keyboardShouldPersistTaps="handled"
         contentContainerStyle={{ padding: space.lg, gap: space.md }}
       >
-        {children}
+        {typeof children === "function" ? children(action.busy) : children}
       </ScrollView>
       <View style={{
         borderTopWidth: 1, borderTopColor: theme.colors.border,
@@ -93,10 +93,12 @@ function MemoryEditor({ theme, item, id, close }: Theme & { item?: BotMemoryItem
     await save({ id, item: result.data });
     toast.show(item ? "已保存记忆" : "已新增记忆", { variant: "success" });
   }}>
-    <BotField theme={theme} label="分类" value={category} maxLength={80} placeholder="例如：通用、偏好、项目约定" onChangeText={setCategory} />
-    <BotField theme={theme} label="内容" value={content} multiline maxLength={2000} placeholder="输入希望 Bot 长期记住的信息…" onChangeText={setContent} />
-    <Toggle theme={theme} label="置顶" value={pinned} change={setPinned} />
-    <Notice theme={theme} message="请勿保存口令、令牌或私钥。疑似凭据的内容会被拒绝。" />
+    {(busy) => <>
+      <BotField theme={theme} label="分类" value={category} editable={!busy} maxLength={80} placeholder="例如：通用、偏好、项目约定" onChangeText={setCategory} />
+      <BotField theme={theme} label="内容" value={content} multiline editable={!busy} maxLength={2000} placeholder="输入希望 Bot 长期记住的信息…" onChangeText={setContent} />
+      <Toggle theme={theme} label="置顶" value={pinned} disabled={busy} change={setPinned} />
+      <Notice theme={theme} message="请勿保存口令、令牌或私钥。疑似凭据的内容会被拒绝。" />
+    </>}
   </EditModal>;
 }
 
@@ -210,55 +212,60 @@ function ScheduleEditor({ theme, schedule, id, close }: Theme & { schedule?: Bot
     await save({ id, schedule: result.data });
     toast.show(schedule ? "已保存巡检计划" : "已创建巡检计划", { variant: "success" });
   }}>
-    <BotField theme={theme} label="名称" value={name} maxLength={80} placeholder="例如：每日晨报、构建状态巡检" onChangeText={setName} />
-    <BotField theme={theme} label="巡检内容" value={prompt} multiline maxLength={8000} placeholder="描述每次巡检时要发送给 Bot 的指令…" onChangeText={setPrompt} />
-    <Toggle theme={theme} label="启用巡检" value={enabled} change={setEnabled} />
-    <View style={{ alignItems: "flex-start" }}>
-      <SegmentedControl<BotSchedule["kind"]> theme={theme} value={kind} options={[["interval", "固定间隔"], ["cron", "Cron"]]} onChange={setKind} />
-    </View>
-    {kind === "interval" ? (
-      <BotField theme={theme} label="间隔（分钟）" value={minutes} numeric placeholder="60" hint="至少 1 分钟。" onChangeText={setMinutes} />
-    ) : <View style={{ gap: space.xs }}>
-      <BotField
-        theme={theme}
-        label="五字段 Cron（UTC）"
-        value={cron}
-        autoCapitalize="none"
-        placeholder="0 9 * * *"
-        hint={`Cron 表达式按 UTC 时区解析（当前本地时区为 ${tzLabel}）。`}
-        onChangeText={setCron}
-      />
-      {cron.trim().length > 0 && (
-        nextCronPreview !== undefined ? (
-          <Text style={{ color: theme.colors.foregroundMuted, fontSize: font.small }}>
-            下次本地执行：{new Date(nextCronPreview).toLocaleString("zh-CN")}
-          </Text>
-        ) : (
-          <Text style={{ color: theme.colors.statusWarning, fontSize: font.small }}>
-            表达式格式无效，请输入五字段 UTC Cron（分 时 日 月 周）。
-          </Text>
-        )
-      )}
-    </View>}
-    <Toggle theme={theme} label={`设置静默时段（本地时间 ${tzLabel}）`} value={quiet} change={setQuiet} />
-    {quiet && <View style={{ gap: space.sm }}>
-      <BotField theme={theme} label="静默开始（HH:mm，本地）" value={start} autoCapitalize="none" placeholder="23:00" onChangeText={setStart} />
-      <BotField theme={theme} label="静默结束（HH:mm，本地）" value={end} autoCapitalize="none" placeholder="08:00" onChangeText={setEnd} />
-      {offsetMinutes !== 0 && utcStartPreview && utcEndPreview && (
-        <Text style={{ color: theme.colors.foregroundMuted, fontSize: font.small }}>
-          将按 UTC 保存为 {utcStartPreview}–{utcEndPreview}。
-        </Text>
-      )}
-    </View>}
-    <Toggle theme={theme} label="会话忙碌时跳过" value={skipIfBusy} change={setSkipIfBusy} />
-    <View style={{ gap: space.xs }}>
-      <Text style={{ color: theme.colors.foreground, fontSize: font.body, fontWeight: "500" }}>漏跑策略</Text>
-      <View style={{ alignItems: "flex-start" }}>
-        <SegmentedControl<BotSchedule["missedPolicy"]> theme={theme} value={missedPolicy}
-          options={[["skip", "跳过漏跑"], ["run_once", "补跑一次"]]} onChange={setMissedPolicy} />
+    {(busy) => <>
+      <BotField theme={theme} label="名称" value={name} editable={!busy} maxLength={80} placeholder="例如：每日晨报、构建状态巡检" onChangeText={setName} />
+      <BotField theme={theme} label="巡检内容" value={prompt} multiline editable={!busy} maxLength={8000} placeholder="描述每次巡检时要发送给 Bot 的指令…" onChangeText={setPrompt} />
+      <Toggle theme={theme} label="启用巡检" value={enabled} disabled={busy} change={setEnabled} />
+      <View pointerEvents={busy ? "none" : "auto"} style={{ alignItems: "flex-start", opacity: busy ? 0.5 : 1 }}>
+        <SegmentedControl<BotSchedule["kind"]> theme={theme} value={kind} options={[["interval", "固定间隔"], ["cron", "Cron"]]}
+          onChange={(next) => { if (!busy) setKind(next); }} />
       </View>
-    </View>
-    <Toggle theme={theme} label="通知巡检结果" value={notifyOnResult} change={setNotify} />
+      {kind === "interval" ? (
+        <BotField theme={theme} label="间隔（分钟）" value={minutes} numeric editable={!busy} placeholder="60" hint="至少 1 分钟。" onChangeText={setMinutes} />
+      ) : <View style={{ gap: space.xs }}>
+        <BotField
+          theme={theme}
+          label="五字段 Cron（UTC）"
+          value={cron}
+          editable={!busy}
+          autoCapitalize="none"
+          placeholder="0 9 * * *"
+          hint={`Cron 表达式按 UTC 时区解析（当前本地时区为 ${tzLabel}）。`}
+          onChangeText={setCron}
+        />
+        {cron.trim().length > 0 && (
+          nextCronPreview !== undefined ? (
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: font.small }}>
+              下次本地执行：{new Date(nextCronPreview).toLocaleString("zh-CN")}
+            </Text>
+          ) : (
+            <Text style={{ color: theme.colors.statusWarning, fontSize: font.small }}>
+              表达式格式无效，请输入五字段 UTC Cron（分 时 日 月 周）。
+            </Text>
+          )
+        )}
+      </View>}
+      <Toggle theme={theme} label={`设置静默时段（本地时间 ${tzLabel}）`} value={quiet} disabled={busy} change={setQuiet} />
+      {quiet && <View style={{ gap: space.sm }}>
+        <BotField theme={theme} label="静默开始（HH:mm，本地）" value={start} editable={!busy} autoCapitalize="none" placeholder="23:00" onChangeText={setStart} />
+        <BotField theme={theme} label="静默结束（HH:mm，本地）" value={end} editable={!busy} autoCapitalize="none" placeholder="08:00" onChangeText={setEnd} />
+        {offsetMinutes !== 0 && utcStartPreview && utcEndPreview && (
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: font.small }}>
+            将按 UTC 保存为 {utcStartPreview}–{utcEndPreview}。
+          </Text>
+        )}
+      </View>}
+      <Toggle theme={theme} label="会话忙碌时跳过" value={skipIfBusy} disabled={busy} change={setSkipIfBusy} />
+      <View style={{ gap: space.xs }}>
+        <Text style={{ color: theme.colors.foreground, fontSize: font.body, fontWeight: "500" }}>漏跑策略</Text>
+        <View pointerEvents={busy ? "none" : "auto"} style={{ alignItems: "flex-start", opacity: busy ? 0.5 : 1 }}>
+          <SegmentedControl<BotSchedule["missedPolicy"]> theme={theme} value={missedPolicy}
+            options={[["skip", "跳过漏跑"], ["run_once", "补跑一次"]]}
+            onChange={(next) => { if (!busy) setMissedPolicy(next); }} />
+        </View>
+      </View>
+      <Toggle theme={theme} label="通知巡检结果" value={notifyOnResult} disabled={busy} change={setNotify} />
+    </>}
   </EditModal>;
 }
 
@@ -309,8 +316,14 @@ export function BotSchedulesTab({ bot, theme }: Theme & { bot: BotRecord }) {
           <Button theme={theme} label={pendingRun ? "巡检中…" : "立即巡检"} size="sm"
             busy={Boolean(pendingRun)} disabled={!enabled || busy || Boolean(pendingRun)}
             onPress={() => void run(async () => {
-              await runNow({ id: bot.id, scheduleId });
-              toast.show("已触发立即巡检", { variant: "info" });
+              const result = await runNow({ id: bot.id, scheduleId });
+              if (result.lastStatus === "queued") toast.show("已触发立即巡检，正在排队执行", { variant: "info" });
+              else if (result.lastStatus === "completed") toast.show("立即巡检已完成", { variant: "success" });
+              else if (result.lastStatus === "skipped_busy") toast.show("当前会话忙碌，已跳过本次巡检", { variant: "warning" });
+              else if (result.lastStatus === "skipped_quiet") toast.show("当前处于静默时段，已跳过本次巡检", { variant: "warning" });
+              else if (result.lastStatus === "skipped_unavailable") toast.show("暂无可用 Bot 会话，已跳过本次巡检", { variant: "warning" });
+              else if (result.lastStatus === "failed") toast.error(formatBotRpcError(result.lastError, "立即巡检发送失败"));
+              else toast.show("已更新巡检状态", { variant: "info" });
             })} />
           <Button theme={theme} label="编辑" size="sm" disabled={busy} onPress={() => setEdit(schedule)} />
           <Button theme={theme} label={confirm === scheduleId ? "确认删除" : "删除"} size="sm" variant="danger" disabled={busy}

@@ -11,27 +11,74 @@ import { BotEditorModal } from "./bot-editor-modal";
 import { HandoffModal } from "./handoff-modal";
 import { botRuns, useBotAgent } from "./inbox-pane";
 import { InspectorPane } from "./inspector-pane";
-import { formatBotRpcError } from "./model";
+import { formatBotRpcError, transitionBotRuntime } from "./model";
 import { BOTS_SCREEN_ID, openBotThread } from "./sidebar-section";
 import { useBotHandle, useBots } from "./store";
 import type { BotHandle } from "./timeline";
 
 function useAgentDetail(handle: BotHandle | null) {
   const store = useMemo(() => {
-    let current = handle?.current() ?? null;
+    const initial = handle?.current() ?? null;
+    let state: { agent: ReturnType<BotHandle["current"]>; settled: boolean; error: string | null } = {
+      agent: initial,
+      settled: !handle || initial !== null,
+      error: null,
+    };
+    let listener: (() => void) | undefined;
+    let version = 0;
+
+    function publish(next: typeof state) {
+      state = next;
+      listener?.();
+    }
+
+    function refresh() {
+      if (!handle) return;
+      const request = ++version;
+      if (state.settled || state.error !== null) {
+        publish({ agent: state.agent, settled: false, error: null });
+      }
+      void handle.refresh().then(
+        (result) => {
+          if (!listener || request !== version) return;
+          publish({ agent: result?.agent ?? null, settled: true, error: null });
+        },
+        (failure) => {
+          if (!listener || request !== version) return;
+          publish({
+            agent: state.agent,
+            settled: false,
+            error: formatBotRpcError(failure, "无法读取会话状态"),
+          });
+        },
+      );
+    }
+
     return {
-      read: () => current,
+      read: () => state,
+      retry: refresh,
       subscribe(notify: () => void) {
-        current = handle?.current() ?? null;
-        if (!handle) return () => {};
-        return handle.subscribe((update) => {
-          current = update.kind === "upsert" ? update.agent : null;
-          notify();
+        listener = notify;
+        const current = handle?.current() ?? null;
+        const settled = !handle || current !== null;
+        if (current !== state.agent || settled !== state.settled || state.error !== null) {
+          state = { agent: current, settled, error: null };
+        }
+        if (!handle) return () => { listener = undefined; };
+        const stop = handle.subscribe((update) => {
+          ++version;
+          publish({ agent: update.kind === "upsert" ? update.agent : null, settled: true, error: null });
         });
+        if (!current) refresh();
+        return () => {
+          listener = undefined;
+          ++version;
+          stop();
+        };
       },
     };
   }, [handle]);
-  return useSyncExternalStore(store.subscribe, store.read, store.read);
+  return { ...useSyncExternalStore(store.subscribe, store.read, store.read), retry: store.retry };
 }
 
 export function BotAgentPanel({ params, theme, host, navigation, openScreen, workspaceLayout }: PluginAgentPanelProps &
@@ -46,10 +93,14 @@ export function BotAgentPanel({ params, theme, host, navigation, openScreen, wor
     Boolean(agent && boundBotId(agent) === entry.id)) : undefined;
   const active = useBotAgent(bot?.activeAgentId ?? null, host.id);
   const activeHandle = useBotHandle(bot?.activeAgentId ?? null, host.id);
-  const activeDetail = useAgentDetail(modal === "handoff" ? activeHandle : null);
+  const detail = useAgentDetail(modal === "handoff" ? activeHandle : null);
+  const activeDetail = detail.agent;
   const activeRuntime = activeDetail ?? active;
   const activeStatus = activeDetail?.status ?? active?.status;
-  const threadLoading = Boolean(bot?.activeAgentId && !active);
+  const threadLoading = Boolean(bot?.activeAgentId && !active && !detail.settled && !detail.error);
+  const threadError = detail.error ?? (bot?.activeAgentId && detail.settled && !activeRuntime
+    ? "当前活跃会话不可用或已被删除，无法续命。"
+    : null);
   const threadBusy = activeStatus === "running" || activeStatus === "initializing" ||
     Boolean(activeDetail?.activeTurn || activeDetail?.pendingPermissions?.length || active?.attentionReason === "permission");
   const open = navigation && ((agentId: string, serverId: string) => navigation.openAgent({ agentId, serverId }));
@@ -80,16 +131,22 @@ export function BotAgentPanel({ params, theme, host, navigation, openScreen, wor
         runs={botRuns(bot, feed.runs)} readHandoff={store.readHandoff}
         onEdit={() => setModal("edit")} openAgent={open && ((id) => open(id, host.id))}
         openRun={(runId) => openScreen({ screenId: FACTORY_SCREEN_ID, params: { runId } })} />
-      {modal === "edit" && <BotEditorModal theme={theme} hostId={host.id} bot={bot} initial={bot} onClose={close}
+      {modal === "edit" && <BotEditorModal key={bot.id} theme={theme} hostId={host.id} bot={bot} initial={bot} onClose={close}
         onSave={async (draft) => { await store.update({ id: bot.id, patch: botDraftSchema.parse(draft) }); }}
         onDelete={async () => { await store.remove({ id: bot.id }); close(); }} />}
-      {modal === "handoff" && <HandoffModal bot={bot} theme={theme} onClose={close}
-        currentRuntime={{
-          ...bot.runtime, provider: activeRuntime?.provider ?? bot.runtime.provider, model: activeRuntime?.model ?? bot.runtime.model,
-          thinkingOptionId: activeRuntime ? activeRuntime.thinkingOptionId ?? undefined : bot.runtime.thinkingOptionId,
-          modeId: activeRuntime ? activeRuntime.currentModeId ?? undefined : bot.runtime.modeId,
-        }}
+      {modal === "handoff" && <HandoffModal key={bot.id} bot={bot} hostId={host.id} theme={theme} onClose={close}
+        currentRuntime={activeRuntime ? {
+          ...transitionBotRuntime(bot.runtime, {
+            provider: activeRuntime.provider ?? undefined,
+            model: activeRuntime.model ?? undefined,
+            thinkingOptionId: activeRuntime.thinkingOptionId ?? undefined,
+          }),
+          thinkingOptionId: activeRuntime.thinkingOptionId ?? undefined,
+          modeId: activeRuntime.currentModeId ?? undefined,
+        } : bot.runtime}
         threadLoading={threadLoading}
+        threadError={threadError}
+        onRetryThread={detail.retry}
         threadBusy={threadBusy}
         handoff={async (input) => {
           const result = await store.handoff(input);

@@ -1,9 +1,12 @@
 import { randomUUID } from "node:crypto";
+import { unlink } from "node:fs/promises";
+import { join } from "node:path";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import type { RpcInput } from "@getpaseo/plugin";
 import { BOT_HANDOFF_METADATA_KEY, BOT_ID_METADATA_KEY, botProviderModel, boundBotId,
   isExcludedBotSession, type BotRecord, type handoffBotThreadRpc } from "../../shared/bots";
 import type { BotStore } from "./store";
+import { ensureProviderConfigured } from "./provider";
 
 type Paseo = PluginHandlerContext["paseo"];
 type Agent = NonNullable<Awaited<ReturnType<ReturnType<Paseo["agents"]["ref"]>["refresh"]>>>["agent"];
@@ -84,17 +87,24 @@ export async function handoffBotThread(
 
     const time = new Date().toISOString();
     const handoffFile = `${time.replace(/[.:]/g, "-")}-${randomUUID()}.md`;
+    const runtime = input.runtime ?? bot.runtime;
+    await ensureProviderConfigured(paseo, runtime.provider);
     const workspaceId = await resolveWorkspace(bot);
     await store.writeHandoff(bot.id, handoffFile, redactHandoff(content).slice(0, 30_000));
-    await refreshIdle();
-    const runtime = input.runtime ?? bot.runtime;
-    const { model: _model, ...config } = runtime;
-    const created = await paseo.workspaces.ref(workspaceId).agents.create({
-      agentId: randomUUID(),
-      title: bot.name,
-      metadata: { [BOT_ID_METADATA_KEY]: bot.id, [BOT_HANDOFF_METADATA_KEY]: handoffFile },
-      config: { ...config, provider: botProviderModel(runtime) },
-    });
+    let created;
+    try {
+      await refreshIdle();
+      const { model: _model, ...config } = runtime;
+      created = await paseo.workspaces.ref(workspaceId).agents.create({
+        agentId: randomUUID(),
+        title: bot.name,
+        metadata: { [BOT_ID_METADATA_KEY]: bot.id, [BOT_HANDOFF_METADATA_KEY]: handoffFile },
+        config: { ...config, provider: botProviderModel(runtime) },
+      });
+    } catch (error) {
+      await store.handoffsDir(bot.id).then((dir) => unlink(join(dir, handoffFile))).catch(() => {});
+      throw error;
+    }
     createdId = created.id;
     await refreshIdle();
     let old = bot.threads.find(({ agentId }) => agentId === previousId);

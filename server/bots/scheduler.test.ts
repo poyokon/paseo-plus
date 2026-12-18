@@ -32,6 +32,9 @@ async function fixture(t: TestContext) {
   await store.transaction((bots) => { bots.push(bot); });
   let now = start;
   let status = "idle";
+  let workspace: { id: string; projectId?: string; metadata?: Record<string, unknown> } | null = {
+    id: "ws-bot", metadata: { [BOT_ID_METADATA_KEY]: bot.id },
+  };
   let unref = 0;
   const sent: Array<{ message: string; messageId: string }> = [];
   const notices: Array<{ title: string; body: string }> = [];
@@ -49,7 +52,7 @@ async function fixture(t: TestContext) {
     agents: { ref(id: string) {
       assert.equal(id, "agent");
       return {
-        refresh: async () => ({ agent: { id, status, metadata: { [BOT_ID_METADATA_KEY]: bot.id } } }),
+        refresh: async () => ({ agent: { id, workspaceId: "ws-bot", status, metadata: { [BOT_ID_METADATA_KEY]: bot.id } } }),
         async send(message: string, { messageId }: { messageId: string }) {
           assert.equal(autonomy.getAutomatedTurn(id)?.messageId, messageId);
           assert.equal(autonomy.getAutomatedTurn(id)?.kind, "schedule");
@@ -57,6 +60,7 @@ async function fixture(t: TestContext) {
         },
       };
     } },
+    workspaces: { ref: () => ({ refresh: async () => workspace }) },
   } as unknown as PluginHandlerContext["paseo"];
   function scheduler(store: InstanceType<typeof BotStore>) {
     const scheduler = new BotScheduler(store, autonomy, { async send(input) {
@@ -70,6 +74,7 @@ async function fixture(t: TestContext) {
   return {
     bot, store, file, root, scheduler, paseo, sent, notices, activeTimers, unref: () => unref,
     setBusy: () => { status = "running"; }, advance: (ms: number) => { now += ms; },
+    setWorkspace: (next: typeof workspace) => { workspace = next; },
   };
 }
 
@@ -149,4 +154,25 @@ test("reloaded schedules skip or make up once, with quiet hours and busy checks"
   await second.upsert(f.bot.id, { ...draft, id: once.id, skipIfBusy: false });
   assert.equal((await second.runNow(f.bot.id, once.id, f.paseo)).lastStatus, "queued");
   assert.equal(f.sent.length, 2);
+});
+
+test("scheduler skips restricted-scope threads whose workspace is out-of-scope or missing", async (t) => {
+  const f = await fixture(t);
+  await f.store.transaction(([bot]) => {
+    bot.scope = { mode: "selected_projects", projectIds: ["allowed"] };
+  });
+  const scheduler = f.scheduler(f.store);
+  const rule = await scheduler.upsert(f.bot.id, draft);
+
+  f.setWorkspace({ id: "ws-outside", projectId: "outside" });
+  assert.equal((await scheduler.runNow(f.bot.id, rule.id, f.paseo)).lastStatus, "skipped_unavailable");
+  assert.equal(f.sent.length, 0);
+
+  f.setWorkspace(null);
+  assert.equal((await scheduler.runNow(f.bot.id, rule.id, f.paseo)).lastStatus, "skipped_unavailable");
+  assert.equal(f.sent.length, 0);
+
+  f.setWorkspace({ id: "ws-allowed", projectId: "allowed" });
+  assert.equal((await scheduler.runNow(f.bot.id, rule.id, f.paseo)).lastStatus, "queued");
+  assert.equal(f.sent.length, 1);
 });

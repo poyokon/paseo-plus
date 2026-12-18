@@ -673,7 +673,7 @@ export function createFactoryTools(handlers: FactoryToolHandlers): FactoryToolSe
     if (!bots || !mark) return;
     try {
       const bot = await bots.resolveBotForAgent(agentId);
-      return bot?.id === mark.botId ? evaluateBotToolAction(bot, name, input) : "自动化轮次的 Bot 归属已变更。";
+      return bot?.id === mark.botId ? evaluateBotToolAction(bot, name, input, mark.kind) : "自动化轮次的 Bot 归属已变更。";
     } catch {
       return "无法确认自动化轮次的 Bot 授权。";
     }

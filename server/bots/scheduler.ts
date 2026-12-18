@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { setTimeout, clearTimeout } from "node:timers";
 import type { PluginHandlerContext, PluginNotifications, PluginTurnOutcome } from "@getpaseo/plugin/server";
 import { nextBotCron } from "../../shared/bot-cron";
-import { BOT_ID_METADATA_KEY, botScheduleSchema, botScheduleEditSchema, isExcludedBotSession, type BotRecord, type BotSchedule } from "../../shared/bots";
+import { BOT_ID_METADATA_KEY, allowsBotProject, botScheduleSchema, botScheduleEditSchema, isExcludedBotSession, type BotRecord, type BotSchedule } from "../../shared/bots";
 import type { createBotAutonomy } from "./autonomy";
 import { isBusyBotThread } from "./handoff";
 import type { BotStore } from "./store";
@@ -234,23 +234,33 @@ export class BotScheduler {
     let status: Status;
     try {
       const agent = (await handle.refresh())?.agent;
-      const bot = (await this.store.read()).find((bot) => bot.id === id);
-      const current = bot?.schedules.find((rule) => rule.id === scheduleId);
-      if (this.disposed || !current?.enabled || current.updatedAt !== claim.rule.updatedAt || current.pendingRun?.messageId !== messageId ||
-          bot?.activeAgentId !== agentId || !agent || agent.archivedAt || agent.status === "closed" ||
-          isExcludedBotSession(agent) || agent.metadata?.[BOT_ID_METADATA_KEY] !== id) {
+      let bot = (await this.store.read()).find((entry) => entry.id === id);
+      let current = bot?.schedules.find((rule) => rule.id === scheduleId);
+      const valid = () => !this.disposed && Boolean(current?.enabled) &&
+        current!.updatedAt === claim.rule.updatedAt && current!.pendingRun?.messageId === messageId &&
+        bot?.activeAgentId === agentId && Boolean(agent) && !agent!.archivedAt && agent!.status !== "closed" &&
+        !isExcludedBotSession(agent!) && agent!.metadata?.[BOT_ID_METADATA_KEY] === id;
+      let workspaceAllowed = true;
+      if (valid() && bot!.scope.mode !== "all_projects") {
+        const ws = agent!.workspaceId ? await paseo.workspaces?.ref(agent!.workspaceId)?.refresh() : null;
+        bot = (await this.store.read()).find((entry) => entry.id === id);
+        current = bot?.schedules.find((rule) => rule.id === scheduleId);
+        workspaceAllowed = Boolean(bot && (bot.scope.mode === "all_projects" ||
+          (ws && (ws.metadata?.[BOT_ID_METADATA_KEY] === id || allowsBotProject(bot.scope, ws.projectId ?? null)))));
+      }
+      if (!valid() || !workspaceAllowed) {
         status = "skipped_unavailable";
-      } else if (inBotQuietHours(current.quietHours, this.now())) {
+      } else if (inBotQuietHours(current!.quietHours, this.now())) {
         status = "skipped_quiet";
-      } else if (current.skipIfBusy && isBusyBotThread(agent)) {
+      } else if (current!.skipIfBusy && isBusyBotThread(agent!)) {
         status = "skipped_busy";
       } else {
         this.autonomy.markAutomatedTurn(agentId, { botId: id, messageId, kind: "schedule" });
         await handle.send(
-          `${BOT_SCHEDULE_MARKER}\n自动巡检轮次。仅做只读检查和汇报，不得 push、merge、创建 PR、部署、验收、归档或扩大权限。需要写操作时请请求用户确认。\n\n${current.prompt}`,
+          `${BOT_SCHEDULE_MARKER}\n自动巡检轮次。仅做只读检查和汇报，不得 push、merge、创建 PR、部署、验收、归档或扩大权限。需要写操作时请请求用户确认。\n\n${current!.prompt}`,
           { activeTurnBehavior: "queue", messageId },
         );
-        return current;
+        return current!;
       }
     } catch {
       this.autonomy.clearAutomatedTurn(agentId, messageId);

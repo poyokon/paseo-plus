@@ -104,7 +104,7 @@ export class BotStore {
     const custom = customRoot?.trim();
     if (custom && !isAbsolute(custom)) throw new Error("Bot 工作区根目录必须是绝对路径");
     if (custom?.split(sep).includes("..")) throw new Error("Bot 工作区根目录不能包含上级目录");
-    const root = custom ? resolve(custom) : resolve(this.root, "bots");
+    const root = custom ? resolve(custom) : resolve(this.root, "bot-workspaces");
     if (custom) {
       const anchor = parse(root).root;
       let path = anchor;

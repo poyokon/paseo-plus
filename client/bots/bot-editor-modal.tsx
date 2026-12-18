@@ -1,8 +1,8 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import { usePaseo, useProject, useProjects, useWorkspace, useWorkspaces, type ProjectRef, type WorkspaceRef } from "@getpaseo/plugin/client";
 import { Modal, ScrollView, SettingsCard, SettingsSelect, TextInput, useToast } from "@getpaseo/plugin/client/ui";
-import { useQuery } from "@tanstack/react-query";
-import { useRef, useState, type ReactNode } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { Pressable, Switch, Text, View } from "react-native";
 import {
   BOT_AVATAR_ICONS, BOT_DEFAULT_ACTIONS, allowsBotProject, botDraftSchema,
@@ -11,21 +11,18 @@ import {
 import { Button, ConfirmBar, Notice, SegmentedControl, row } from "../ui/primitives";
 import { fieldStyle, font, radius, space } from "../ui/tokens";
 import { BotAvatar } from "./inbox-pane";
-import { BOT_AUTONOMY_LABELS, formatBotRpcError } from "./model";
+import { BOT_ACTION_LABELS, BOT_AUTONOMY_LABELS, formatBotRpcError, normalizeProviderId, transitionBotRuntime } from "./model";
 
 type Theme = { theme: PluginTheme };
+type PaseoClient = ReturnType<typeof usePaseo>;
 
 type CatalogModel = {
   id: string;
   label: string;
+  aliases?: readonly string[];
   isDefault?: boolean;
   defaultThinkingOptionId?: string;
   thinkingOptions?: readonly { id: string; label: string }[];
-};
-
-type ProviderCatalogEntry = {
-  provider: string;
-  models: readonly CatalogModel[];
 };
 
 type FieldErrors = Partial<Record<
@@ -34,6 +31,9 @@ type FieldErrors = Partial<Record<
 >>;
 
 const CUSTOM_OPTION = "__custom__";
+const EMPTY_MODEL_OPTION = "__empty__";
+const DEFAULT_AVATAR_ACCENT = "#6366F1";
+const FIELD_ERROR_SUMMARY = "请修正上方标红的必填项。";
 
 const DEFAULT_AUTONOMY: BotRecord["autonomy"] = {
   mode: "internal_autonomous",
@@ -93,52 +93,84 @@ const AUTONOMY_HINTS: Record<BotRecord["autonomy"]["mode"], string> = {
   custom: "按下方开关逐项控制允许 Bot 自动执行的操作。",
 };
 
-const ACTION_LABELS: Record<(typeof BOT_DEFAULT_ACTIONS)[number], string> = {
-  factory_launch_preview: "启动预览任务",
-  factory_control_change: "要求修改",
-  factory_control_retry: "重试工厂任务",
-  factory_control_resume: "恢复工厂任务",
-  dispatch_readonly_review: "发起只读审查",
-};
-
 const ICON_LABELS: readonly string[] = ["机器人", "闪光", "星星", "爱心", "书签"];
 const HEX_COLOR = /^#[0-9a-fA-F]{6}$/;
 
-function useBotProviderCatalog(hostId?: string) {
+function availableProvidersQueryKey(hostId?: string) {
+  return ["paseo-plus", "bot-available-providers", hostId ?? ""] as const;
+}
+
+function providerModelsQueryKey(hostId: string | undefined, provider: string) {
+  return ["paseo-plus", "bot-provider-models", hostId ?? "", provider] as const;
+}
+
+async function fetchProviderModels(paseo: PaseoClient, provider: string): Promise<readonly CatalogModel[]> {
+  const { models } = await paseo.providers.listModels(provider);
+  return (models ?? [])
+    .filter((model) => model.isSelectable !== false && model.id.trim().length > 0)
+    .map((model) => ({
+      id: model.id,
+      label: model.label?.trim() || model.id,
+      aliases: model.aliases?.map((alias) => alias.trim()).filter(Boolean),
+      isDefault: model.isDefault,
+      defaultThinkingOptionId: model.defaultThinkingOptionId,
+      thinkingOptions: model.thinkingOptions?.map((option) => ({ id: option.id, label: option.label?.trim() || option.id })),
+    }));
+}
+
+function matchesCatalogModel(model: CatalogModel, target: string): boolean {
+  const normalized = target.trim();
+  if (!normalized) return false;
+  return model.id === normalized || Boolean(model.aliases?.includes(normalized));
+}
+
+function useAvailableProviders(hostId?: string) {
   const paseo = usePaseo();
   return useQuery({
-    queryKey: ["paseo-plus", "bot-provider-catalog", hostId ?? ""],
-    queryFn: async (): Promise<ProviderCatalogEntry[]> => {
-      let providerIds: string[] = [];
-      try {
-        const available = await paseo.providers.listAvailable();
-        providerIds = available.providers
-          .filter((entry) => entry.available && entry.provider.trim().length > 0)
-          .map((entry) => entry.provider.trim());
-      } catch {
-        providerIds = [];
-      }
-      return Promise.all(providerIds.map(async (provider): Promise<ProviderCatalogEntry> => {
-        try {
-          const { models } = await paseo.providers.listModels(provider);
-          const selectable = (models ?? [])
-            .filter((model) => model.isSelectable !== false && model.id.trim().length > 0)
-            .map((model) => ({
-              id: model.id,
-              label: model.label?.trim() || model.id,
-              isDefault: model.isDefault,
-              defaultThinkingOptionId: model.defaultThinkingOptionId,
-              thinkingOptions: model.thinkingOptions?.map((option) => ({ id: option.id, label: option.label?.trim() || option.id })),
-            }));
-          return { provider, models: selectable };
-        } catch {
-          return { provider, models: [] };
-        }
-      }));
+    queryKey: availableProvidersQueryKey(hostId),
+    queryFn: async (): Promise<readonly string[]> => {
+      const available = await paseo.providers.listAvailable();
+      return available.providers
+        .filter((entry) => entry.available && entry.provider.trim().length > 0)
+        .map((entry) => entry.provider.trim());
     },
     staleTime: 60_000,
     retry: false,
   });
+}
+
+function useProviderModels(hostId: string | undefined, provider: string | null) {
+  const paseo = usePaseo();
+  return useQuery({
+    queryKey: providerModelsQueryKey(hostId, provider ?? ""),
+    queryFn: () => fetchProviderModels(paseo, provider ?? ""),
+    enabled: Boolean(provider),
+    staleTime: 60_000,
+    retry: false,
+  });
+}
+
+function useBotRuntimeCatalog(hostId: string | undefined, provider: string, customProvider: boolean) {
+  const providersQuery = useAvailableProviders(hostId);
+  const providers = providersQuery.data ?? [];
+  const selectedBaseProvider = normalizeProviderId(provider);
+  const matchedProvider = selectedBaseProvider
+    ? providers.find((entry) => normalizeProviderId(entry) === selectedBaseProvider)
+    : undefined;
+  const selectedProviderId = !customProvider
+    ? (matchedProvider ?? (providersQuery.isPending && selectedBaseProvider ? selectedBaseProvider : null))
+    : null;
+  const modelsQuery = useProviderModels(hostId, selectedProviderId);
+  const models = selectedProviderId ? (modelsQuery.data ?? []) : [];
+  return {
+    providersQuery,
+    modelsQuery,
+    providers,
+    selectedBaseProvider,
+    matchedProvider,
+    selectedProviderId,
+    models,
+  };
 }
 
 export function BotField({
@@ -181,9 +213,7 @@ export function BotField({
   </View>;
 }
 
-export function BotRuntimePicker({
-  theme, hostId, value, onChange, disabled, providerError, modelError, showAdvancedOptions = false,
-}: Theme & {
+type BotRuntimePickerProps = Theme & {
   hostId?: string;
   value: BotDraft["runtime"];
   onChange: (next: BotDraft["runtime"]) => void;
@@ -191,51 +221,122 @@ export function BotRuntimePicker({
   providerError?: string | null;
   modelError?: string | null;
   showAdvancedOptions?: boolean;
+};
+
+type BotRuntimeCatalog = ReturnType<typeof useBotRuntimeCatalog>;
+
+function BotRuntimePickerView({
+  theme, hostId, value, onChange, disabled, providerError, modelError, showAdvancedOptions = false,
+  catalog, customProvider, setCustomProvider,
+}: BotRuntimePickerProps & {
+  catalog: BotRuntimeCatalog;
+  customProvider: boolean;
+  setCustomProvider: (next: boolean) => void;
 }) {
-  const catalogQuery = useBotProviderCatalog(hostId);
-  const catalog = catalogQuery.data ?? [];
-  const catalogReady = !catalogQuery.isPending;
-  const matchedProvider = catalog.find((entry) => entry.provider === value.provider);
-  const [customProvider, setCustomProvider] = useState(false);
+  const paseo = usePaseo();
+  const queryClient = useQueryClient();
   const [customModel, setCustomModel] = useState(false);
-  const hasProviders = catalog.length > 0;
-  const usingCustomProvider = !hasProviders || customProvider || (catalogReady && Boolean(value.provider.trim()) && !matchedProvider);
-  const models = !usingCustomProvider ? (matchedProvider?.models ?? []) : [];
-  const matchedModel = models.find((model) => model.id === value.model);
+  const mountedRef = useRef(true);
+  const providerRequestRef = useRef(0);
+  const committedRef = useRef({ value, customProvider, customModel });
+
+  useLayoutEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
+
+  useLayoutEffect(() => {
+    committedRef.current = { value, customProvider, customModel };
+  }, [value, customProvider, customModel]);
+
+  const { providersQuery, modelsQuery, providers, selectedBaseProvider, matchedProvider, selectedProviderId } = catalog;
+  const providersReady = !providersQuery.isPending;
+  const providersError = providersQuery.isError;
+  const hasProviders = providers.length > 0;
+  const usingCustomProvider = customProvider || (providersReady && (!hasProviders || (Boolean(selectedBaseProvider) && !matchedProvider)));
+  const models = !usingCustomProvider ? catalog.models : [];
+  const modelsLoading = !usingCustomProvider && Boolean(selectedProviderId) && modelsQuery.isPending;
+  const modelsReady = !selectedProviderId || !modelsQuery.isPending;
+  const modelsError = !usingCustomProvider && Boolean(selectedProviderId) && modelsQuery.isError;
+  const matchedModel = models.find((model) => matchesCatalogModel(model, value.model));
   const hasModels = models.length > 0;
-  const usingCustomModel = !hasModels || customModel || (catalogReady && Boolean(value.model.trim()) && !matchedModel);
+  const usingCustomModel = customModel || (!usingCustomProvider && modelsReady && (!hasModels || (Boolean(value.model.trim()) && !matchedModel)));
   const modelOptions = hasModels ? [
+    ...(!value.model.trim() && !usingCustomModel ? [{ value: EMPTY_MODEL_OPTION, label: "请选择模型…" }] : []),
     ...models.map((model) => ({ value: model.id, label: model.label })),
     { value: CUSTOM_OPTION, label: "自定义模型…" },
   ] : [];
-  const selectedModelValue = usingCustomModel ? CUSTOM_OPTION : (matchedModel?.id ?? (value.model.trim() || CUSTOM_OPTION));
+  const selectedModelValue = usingCustomModel ? CUSTOM_OPTION : (matchedModel?.id ?? (value.model.trim() || EMPTY_MODEL_OPTION));
   const thinkingOptions = matchedModel?.thinkingOptions ?? [];
+
+  function selectProvider(provider: string) {
+    setCustomProvider(false);
+    setCustomModel(false);
+    const requestId = ++providerRequestRef.current;
+    if (normalizeProviderId(value.provider) === normalizeProviderId(provider)) {
+      const keepModel = catalog.models.find((model) => matchesCatalogModel(model, value.model));
+      const nextModel = keepModel ?? catalog.models.find((model) => model.isDefault) ?? catalog.models[0];
+      onChange(transitionBotRuntime(value, {
+        provider,
+        model: keepModel ? value.model : (nextModel?.id ?? value.model),
+        thinkingOptionId: keepModel ? undefined : nextModel?.defaultThinkingOptionId,
+        allowedThinkingOptionIds: nextModel?.thinkingOptions?.map((option) => option.id),
+      }));
+      return;
+    }
+    const key = providerModelsQueryKey(hostId, provider);
+    const cached = queryClient.getQueryData<readonly CatalogModel[]>(key);
+    const cachedDefault = cached?.find((model) => model.isDefault) ?? cached?.[0];
+    const nextRuntime = transitionBotRuntime(value, {
+      provider,
+      model: cachedDefault?.id ?? "",
+      thinkingOptionId: cachedDefault?.defaultThinkingOptionId,
+    });
+    committedRef.current = { value: nextRuntime, customProvider: false, customModel: false };
+    onChange(nextRuntime);
+    if (cached !== undefined) return;
+    void queryClient.fetchQuery({
+      queryKey: key,
+      queryFn: () => fetchProviderModels(paseo, provider),
+      staleTime: 60_000,
+    }).then((fetched) => {
+      if (!mountedRef.current || providerRequestRef.current !== requestId) return;
+      const committed = committedRef.current;
+      if (committed.customProvider || committed.customModel) return;
+      const latest = committed.value;
+      if (normalizeProviderId(latest.provider) !== normalizeProviderId(provider) || latest.model.trim().length > 0) return;
+      const defaultModel = fetched.find((model) => model.isDefault) ?? fetched[0];
+      if (!defaultModel) return;
+      const backfilled = transitionBotRuntime(latest, {
+        provider,
+        model: defaultModel.id,
+        thinkingOptionId: defaultModel.defaultThinkingOptionId,
+      });
+      committedRef.current = { ...committed, value: backfilled };
+      onChange(backfilled);
+    }).catch(() => undefined);
+  }
 
   return <View style={{ gap: space.sm }}>
     <View style={{ gap: space.xs }}>
       <Text style={{ color: theme.colors.foreground, fontSize: font.body, fontWeight: "500" }}>模型服务商</Text>
-      {!catalogReady && <Text style={{ color: theme.colors.foregroundMuted, fontSize: font.small }}>正在读取可用模型服务商…</Text>}
+      {!providersReady && !customProvider && (
+        <View style={row}>
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: font.small }}>正在读取可用模型服务商…</Text>
+          <Button theme={theme} size="sm" variant="ghost" label="手动填写" disabled={disabled}
+            onPress={() => { providerRequestRef.current += 1; setCustomProvider(true); setCustomModel(true); }} />
+        </View>
+      )}
       {hasProviders && <View style={row}>
-        {catalog.map((entry) => (
+        {providers.map((provider) => (
           <Button
-            key={entry.provider}
+            key={provider}
             theme={theme}
             size="sm"
-            label={entry.provider}
+            label={provider}
             disabled={disabled}
-            selected={!usingCustomProvider && value.provider === entry.provider}
-            onPress={() => {
-              setCustomProvider(false);
-              setCustomModel(false);
-              const keepModel = entry.models.find((model) => model.id === value.model);
-              const nextModel = keepModel ?? entry.models.find((model) => model.isDefault) ?? entry.models[0];
-              onChange({
-                ...value,
-                provider: entry.provider,
-                model: nextModel?.id ?? (value.provider === entry.provider ? value.model : ""),
-                thinkingOptionId: nextModel?.defaultThinkingOptionId ?? (keepModel ? value.thinkingOptionId : undefined),
-              });
-            }}
+            selected={!usingCustomProvider && normalizeProviderId(value.provider) === normalizeProviderId(provider)}
+            onPress={() => selectProvider(provider)}
           />
         ))}
         <Button
@@ -245,12 +346,19 @@ export function BotRuntimePicker({
           disabled={disabled}
           selected={usingCustomProvider}
           onPress={() => {
+            providerRequestRef.current += 1;
             setCustomProvider(true);
             setCustomModel(true);
           }}
         />
       </View>}
-      {catalogReady && !hasProviders && (
+      {providersError && (
+        <Notice theme={theme} tone="warning" message="无法读取可用模型服务商，可直接手动填写或重试。">
+          <Button theme={theme} size="sm" label="重试" disabled={disabled || providersQuery.isFetching}
+            onPress={() => void providersQuery.refetch()} />
+        </Notice>
+      )}
+      {providersReady && !providersError && !hasProviders && (
         <Text style={{ color: theme.colors.foregroundMuted, fontSize: font.small }}>
           当前宿主未检测到已配置的模型服务商，可直接手动填写。
         </Text>
@@ -269,8 +377,26 @@ export function BotRuntimePicker({
         autoCapitalize="none"
         placeholder="例如 codex、claude、antigravity"
         error={providerError}
-        onChangeText={(provider) => onChange({ ...value, provider })}
+        onChangeText={(provider) => {
+          providerRequestRef.current += 1;
+          onChange(transitionBotRuntime(value, { provider }));
+        }}
       />
+    )}
+
+    {modelsLoading && !customModel && (
+      <View style={row}>
+        <Text style={{ color: theme.colors.foregroundMuted, fontSize: font.small }}>正在读取可用模型…</Text>
+        <Button theme={theme} size="sm" variant="ghost" label="手动填写" disabled={disabled}
+          onPress={() => { providerRequestRef.current += 1; setCustomModel(true); }} />
+      </View>
+    )}
+
+    {modelsError && (
+      <Notice theme={theme} tone="warning" message="无法读取该服务商的模型列表，可直接手动填写或重试。">
+        <Button theme={theme} size="sm" label="重试" disabled={disabled || modelsQuery.isFetching}
+          onPress={() => { setCustomModel(false); void modelsQuery.refetch(); }} />
+      </Notice>
     )}
 
     {!usingCustomProvider && hasModels && (
@@ -283,23 +409,25 @@ export function BotRuntimePicker({
           disabled={disabled}
           options={modelOptions}
           onValueChange={(next) => {
+            if (next === EMPTY_MODEL_OPTION) return;
+            providerRequestRef.current += 1;
             if (next === CUSTOM_OPTION) {
               setCustomModel(true);
               return;
             }
             setCustomModel(false);
             const picked = models.find((model) => model.id === next);
-            onChange({
-              ...value,
+            onChange(transitionBotRuntime(value, {
               model: next,
               thinkingOptionId: picked?.defaultThinkingOptionId,
-            });
+              allowedThinkingOptionIds: picked?.thinkingOptions?.map((option) => option.id),
+            }));
           }}
         />
       </SettingsCard>
     )}
 
-    {(usingCustomProvider || !hasModels || usingCustomModel) && (
+    {(usingCustomProvider || usingCustomModel) && (
       <BotField
         theme={theme}
         label={!usingCustomProvider && hasModels ? "自定义模型名称" : "模型名称"}
@@ -308,7 +436,10 @@ export function BotRuntimePicker({
         autoCapitalize="none"
         placeholder="例如 gpt-5、claude-sonnet-4-5"
         error={modelError}
-        onChangeText={(model) => onChange({ ...value, model })}
+        onChangeText={(model) => {
+          providerRequestRef.current += 1;
+          onChange(transitionBotRuntime(value, { model }));
+        }}
       />
     )}
 
@@ -320,6 +451,17 @@ export function BotRuntimePicker({
       onChange={onChange}
     />}
   </View>;
+}
+
+export function BotRuntimePicker(props: BotRuntimePickerProps) {
+  const [customProvider, setCustomProvider] = useState(false);
+  const catalog = useBotRuntimeCatalog(props.hostId, props.value.provider, customProvider);
+  return <BotRuntimePickerView
+    {...props}
+    catalog={catalog}
+    customProvider={customProvider}
+    setCustomProvider={setCustomProvider}
+  />;
 }
 
 function BotRuntimeAdvancedFields({
@@ -457,6 +599,7 @@ export function BotForm({
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [workspacesVisible, showWorkspaces] = useState(false);
+  const [customProvider, setCustomProvider] = useState(false);
   const lockedRef = useRef(false);
 
   const projects = useProjects({ hosts: [hostId] });
@@ -464,10 +607,10 @@ export function BotForm({
     hosts: [hostId],
     where: (ws) => advancedOpen && workspacesVisible && !ws.background && allowsBotProject(draft.scope, ws.project.id),
   });
-  const catalogQuery = useBotProviderCatalog(hostId);
-  const matchedModel = catalogQuery.data
-    ?.find((entry) => entry.provider === draft.runtime.provider)
-    ?.models.find((model) => model.id === draft.runtime.model);
+  const catalog = useBotRuntimeCatalog(hostId, draft.runtime.provider, customProvider);
+  const matchedModel = !customProvider && catalog.matchedProvider
+    ? catalog.models.find((model) => matchesCatalogModel(model, draft.runtime.model))
+    : undefined;
 
   const autonomy: BotRecord["autonomy"] = {
     ...DEFAULT_AUTONOMY,
@@ -519,6 +662,7 @@ export function BotForm({
       : (Number.isInteger(memory.maxInjectedChars) && memory.maxInjectedChars >= 0 ? memory.maxInjectedChars : 4000);
     const result = botDraftSchema.safeParse({
       ...draft,
+      avatar: { ...draft.avatar, accent: draft.avatar.accent.trim() || DEFAULT_AVATAR_ACCENT },
       memory: { ...memory, maxInjectedChars: parsedBudget },
       autonomy: { ...autonomy, autoHandoffOnContextRatio: ratio.trim() ? Number(ratio) / 100 : NaN },
     });
@@ -526,14 +670,14 @@ export function BotForm({
       const mapped = mapValidationIssues(result.error.issues);
       setFieldErrors(mapped.fields);
       if (mapped.hasAdvanced) setAdvancedOpen(true);
-      setError(mapped.banner ?? (Object.keys(mapped.fields).length > 0 ? null : "请检查表单填写内容后重试。"));
+      setError(mapped.banner ?? (Object.keys(mapped.fields).length > 0 ? FIELD_ERROR_SUMMARY : "请检查表单填写内容后重试。"));
       return;
     }
     setFieldErrors({});
     void run(() => onSave(result.data), successMessage, "success");
   }
 
-  const safeAccent = HEX_COLOR.test(draft.avatar.accent.trim()) ? draft.avatar.accent.trim() : theme.colors.accent;
+  const safeAccent = HEX_COLOR.test(draft.avatar.accent.trim()) ? draft.avatar.accent.trim() : DEFAULT_AVATAR_ACCENT;
   const safeAvatarValue = draft.avatar.kind === "icon"
     ? (BOT_AVATAR_ICONS.some((icon) => icon === draft.avatar.value) ? draft.avatar.value : "Bot")
     : (draft.avatar.value.trim() || (draft.avatar.kind === "emoji" ? "🤖" : "B"));
@@ -664,13 +808,16 @@ export function BotForm({
       />
     </View>
 
-    <BotRuntimePicker
+    <BotRuntimePickerView
       theme={theme}
       hostId={hostId}
       value={draft.runtime}
       disabled={busy}
       providerError={fieldErrors.provider}
       modelError={fieldErrors.model}
+      catalog={catalog}
+      customProvider={customProvider}
+      setCustomProvider={setCustomProvider}
       onChange={(runtime) => {
         set("runtime", runtime);
         clearErrors("provider", "model");
@@ -831,7 +978,7 @@ export function BotForm({
             {BOT_DEFAULT_ACTIONS.map((action) => (
               <View key={action} style={row}>
                 <Switch
-                  accessibilityLabel={ACTION_LABELS[action]}
+                  accessibilityLabel={BOT_ACTION_LABELS[action]}
                   disabled={busy}
                   value={autonomy.allowedActions.includes(action)}
                   onValueChange={(enabled) => set("autonomy", {
@@ -841,7 +988,7 @@ export function BotForm({
                       : autonomy.allowedActions.filter((item) => item !== action),
                   })}
                 />
-                <Text style={{ color: theme.colors.foreground }}>{ACTION_LABELS[action]}</Text>
+                <Text style={{ color: theme.colors.foreground }}>{BOT_ACTION_LABELS[action]}</Text>
               </View>
             ))}
           </View>}

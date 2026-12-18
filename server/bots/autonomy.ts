@@ -87,8 +87,12 @@ export function createBotAutonomy(now = Date.now, ttlMs = 600_000) {
 }
 
 export function evaluateBotToolAction(bot: Pick<BotRecord, "autonomy">, toolName: string,
-  input: { stopAt?: unknown; autoMergePr?: unknown; action?: unknown }): string | undefined {
+  input: { stopAt?: unknown; autoMergePr?: unknown; action?: unknown },
+  turnKind?: AutomatedTurn["kind"]): string | undefined {
   if (toolName === "factory_autopilot_status" || toolName === "factory_list_docker_envs") return;
+  if (turnKind === "schedule") {
+    return "定时巡检轮次仅允许只读查询，禁止发起或变更工厂任务。";
+  }
   if (toolName === "factory_deploy_staging" || toolName === "factory_archive_runs" ||
       (toolName === "factory_launch_autopilot" && (input.stopAt !== "preview" || input.autoMergePr === true)) ||
       (toolName === "factory_control" && input.action === "accept")) {

@@ -5,7 +5,7 @@ import { registerLocalTs } from "../../test-support/local-ts.mjs";
 const loader = registerLocalTs();
 after(() => loader.deregister());
 const { createBotAutonomy, evaluateBotToolAction } = await import("./autonomy");
-const { botAutonomySchema } = await import("../../shared/bots");
+const { BOT_DEFAULT_ACTIONS, botAutonomySchema } = await import("../../shared/bots");
 
 test("automation allows only configured preview and internal controls, with universal red lines", () => {
   for (const mode of ["internal_autonomous", "custom", "report_only", "confirm_each_action"] as const) {
@@ -56,4 +56,22 @@ test("automation queued after a manual turn starts cannot claim that turn", () =
   assert.equal(turns.getAutomatedTurn("agent")?.turnId, "scheduled");
   turns.finishTurn("agent", "scheduled");
   assert.equal(turns.getAutomatedTurn("agent"), undefined);
+});
+
+test("scheduled inspection turns reject all factory write tools across every autonomy mode", () => {
+  const expected = "定时巡检轮次仅允许只读查询，禁止发起或变更工厂任务。";
+  for (const mode of ["internal_autonomous", "custom", "report_only", "confirm_each_action"] as const) {
+    const bot = { autonomy: botAutonomySchema.parse({ mode, allowedActions: [...BOT_DEFAULT_ACTIONS] }) };
+    assert.equal(evaluateBotToolAction(bot, "factory_autopilot_status", {}, "schedule"), undefined);
+    assert.equal(evaluateBotToolAction(bot, "factory_list_docker_envs", {}, "schedule"), undefined);
+    for (const stopAt of [undefined, "preview", "pr", "merge"]) {
+      assert.equal(evaluateBotToolAction(bot, "factory_launch_autopilot", { stopAt }, "schedule"), expected);
+    }
+    assert.equal(evaluateBotToolAction(bot, "factory_launch_autopilot", { stopAt: "preview", autoMergePr: true }, "schedule"), expected);
+    for (const action of ["retry", "resume", "change", "pause", "stop", "approve", "accept"]) {
+      assert.equal(evaluateBotToolAction(bot, "factory_control", { action }, "schedule"), expected);
+    }
+    assert.equal(evaluateBotToolAction(bot, "factory_deploy_staging", {}, "schedule"), expected);
+    assert.equal(evaluateBotToolAction(bot, "factory_archive_runs", {}, "schedule"), expected);
+  }
 });

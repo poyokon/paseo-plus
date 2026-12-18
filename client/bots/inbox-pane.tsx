@@ -49,6 +49,7 @@ function InboxRow({ bot, theme, hostId, selected, runCount, open }: {
   const unread = hasUnread(bot.lastReadAt, agent?.lastActivityAt ?? null);
   const state = botStatus(agent?.status);
   const { colors } = theme;
+  const roleTitle = bot.roleTitle.trim();
   const previewText = preview?.text.trim().replace(/\s+/g, " ")
     || (bot.activeAgentId ? "暂无消息预览" : (bot.persona.greeting?.trim().replace(/\s+/g, " ") || "点击发起对话"));
   return <Pressable accessibilityRole="button" accessibilityState={{ selected }}
@@ -68,12 +69,14 @@ function InboxRow({ bot, theme, hostId, selected, runCount, open }: {
           <Text style={{ color: colors.accentForeground, fontSize: 10, fontWeight: "700" }}>未读</Text>
         </View>}
       </View>
-      <View style={{ ...row, flexWrap: "nowrap", minWidth: 0, gap: 4 }}>
-        {!!bot.roleTitle && <Text numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: font.small, flexShrink: 1, minWidth: 0 }}>
-          {bot.roleTitle}
+      <View style={{ ...row, flexWrap: "nowrap", minWidth: 0, gap: 0 }}>
+        {!!roleTitle && <Text numberOfLines={1} ellipsizeMode="tail"
+          style={{ color: colors.foregroundMuted, fontSize: font.small, flexGrow: 0, flexShrink: 1, minWidth: 0 }}>
+          {roleTitle}
         </Text>}
-        {!!bot.roleTitle && <Text style={{ color: colors.foregroundMuted, fontSize: font.small, flexShrink: 0 }}>·</Text>}
-        <Text style={{ color: colors.foregroundMuted, fontSize: font.small, flexShrink: 0 }}>{state.label}</Text>
+        <Text style={{ color: colors.foregroundMuted, fontSize: font.small, flexShrink: 0 }}>
+          {roleTitle ? ` · ${state.label}` : state.label}
+        </Text>
       </View>
       <Text numberOfLines={1} style={{ color: unread ? colors.foreground : colors.foregroundMuted, fontSize: font.small }}>
         {previewText}

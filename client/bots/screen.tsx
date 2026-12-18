@@ -1,7 +1,7 @@
 import { usePaseo, useSettings, type PluginClientContext, type PluginOpenScreenInput, type PluginScreenProps } from "@getpaseo/plugin/client";
-import { Icon, Modal, ScrollView } from "@getpaseo/plugin/client/ui";
-import { useRef, useState } from "react";
-import { Text, View } from "react-native";
+import { Icon, ScrollView } from "@getpaseo/plugin/client/ui";
+import { useLayoutEffect, useRef, useState } from "react";
+import { Pressable, Text, View } from "react-native";
 import { botDraftSchema, botsSettings } from "../../shared/bots";
 import { FACTORY_SCREEN_ID } from "../../shared/factory";
 import { useFactoryFeed } from "../factory/store";
@@ -61,12 +61,22 @@ function BotsRoom({ params, theme, layout, host, navigation, openScreen, openSet
   const prevTier = useRef<RoomTier>(roomTier(initialWidth));
   const userToggledInspector = useRef(false);
   const [selected, setSelected] = useState<string | null>(params.botId ?? null);
+  const [pinnedBotId, setPinnedBotId] = useState<string | null>(null);
   const [inbox, showInbox] = useState(!params.botId);
   const [inspector, showInspector] = useState(prevTier.current === "three");
   const [editor, setEditor] = useState<Editor>(params.action === "create" || params.action === "adopt" ? params.action : null);
   const [localThread, setLocalThread] = useState<{ botId: string; previous: string | null; agentId: string } | null>(null);
-  const bot = store.bots.find(({ id }) => id === selected)
-    ?? (!singlePane && !selected ? sortBots(store.bots)[0] : undefined);
+  const bot = selected !== null
+    ? store.bots.find(({ id }) => id === selected)
+    : !singlePane
+      ? (pinnedBotId ? store.bots.find(({ id }) => id === pinnedBotId) : undefined) ?? sortBots(store.bots)[0]
+      : undefined;
+  const defaultBotId = selected === null && !singlePane ? (bot?.id ?? null) : null;
+  useLayoutEffect(() => {
+    if (selected === null && !singlePane && defaultBotId !== pinnedBotId) {
+      setPinnedBotId(defaultBotId);
+    }
+  }, [selected, singlePane, defaultBotId, pinnedBotId]);
   const hostId = store.hostId;
   const activeId = bot && localThread?.botId === bot.id && localThread.previous === bot.activeAgentId
     ? localThread.agentId : bot?.activeAgentId ?? null;
@@ -82,6 +92,9 @@ function BotsRoom({ params, theme, layout, host, navigation, openScreen, openSet
   };
   const inspectorPane = bot && hostId && <InspectorPane key={bot.id} bot={bot} hostId={hostId} theme={theme}
     readHandoff={store.readHandoff} runs={botRuns(bot, feed.runs)} openAgent={openAgent} onEdit={edit} openRun={openRun} />;
+  const inspectorVisible = Boolean(inspector && inspectorPane && (threePane || !compactInbox));
+  const inspectorOverlay = !threePane;
+  const overlayWidth = Math.min(360, Math.round(containerWidth * 0.92));
 
   return <View style={{ flex: 1, minHeight: 0, backgroundColor: theme.colors.surface0 }}
     onLayout={({ nativeEvent }) => {
@@ -91,8 +104,11 @@ function BotsRoom({ params, theme, layout, host, navigation, openScreen, openSet
       const nextTier = roomTier(nextWidth);
       if (nextTier !== prevTier.current) {
         prevTier.current = nextTier;
-        if (nextTier !== "three") showInspector(false);
-        else if (!userToggledInspector.current) showInspector(true);
+        if (nextTier === "single" && selected === null && bot) {
+          setSelected(bot.id);
+          setPinnedBotId(null);
+        }
+        if (!userToggledInspector.current) showInspector(nextTier === "three");
       }
     }}>
     <View style={{
@@ -114,13 +130,13 @@ function BotsRoom({ params, theme, layout, host, navigation, openScreen, openSet
           accessibilityLabel="打开 Bot 设置" onPress={() => openSettings("bots")} />
       </View>
     </View>
-    <View style={{ flex: 1, minHeight: 0, flexDirection: "row" }}>
+    <View style={{ flex: 1, minHeight: 0, flexDirection: "row", position: "relative" }}>
       {(!singlePane || compactInbox) && <View style={singlePane ? { flex: 1, minWidth: 0, minHeight: 0 } : {
         width: twoPane ? "34%" : "24%", maxWidth: 300, minWidth: 210, minHeight: 0,
         borderRightWidth: 1, borderColor: theme.colors.border,
       }}>
         <InboxPane theme={theme} store={store} activeId={bot?.id ?? null} runs={feed.runs}
-          onSelect={(id) => { setSelected(id); showInbox(false); if (!threePane) showInspector(false); }}
+          onSelect={(id) => { setPinnedBotId(null); setSelected(id); showInbox(false); if (!threePane) showInspector(false); }}
           onCreate={() => setEditor("create")} onAdopt={() => setEditor("adopt")} />
       </View>}
       {bot && hostId ? <View style={compactInbox ? { display: "none" } : { flex: 1, minWidth: 0, minHeight: 0 }}>
@@ -142,22 +158,32 @@ function BotsRoom({ params, theme, layout, host, navigation, openScreen, openSet
       </View> : !singlePane && <View style={{ flex: 1, minWidth: 0, minHeight: 0, justifyContent: "center", padding: 20 }}>
         <Notice theme={theme} message={store.loading ? "正在加载聊天室…" : "从收件箱选择 Bot，或新建一个 Bot。"} />
       </View>}
-      {threePane && inspector && inspectorPane && <View style={{ width: "29%", minWidth: 260,
-        maxWidth: 360, minHeight: 0, borderLeftWidth: 1, borderColor: theme.colors.border }}>
-        <View style={{ ...row, flexWrap: "nowrap", justifyContent: "space-between", paddingHorizontal: 12, paddingVertical: 6,
-          borderBottomWidth: 1, borderColor: theme.colors.border }}>
-          <Text style={{ color: theme.colors.foreground, fontWeight: "700" }}>会话详情</Text>
-          <Button theme={theme} variant="ghost" size="sm" label="" icon="PanelRightClose"
-            accessibilityLabel="收起会话详情" onPress={() => toggleInspector(false)} />
+      {inspectorPane && <View
+        pointerEvents={inspectorVisible ? "auto" : "none"}
+        style={!inspectorVisible
+          ? { display: "none" }
+          : inspectorOverlay
+            ? { position: "absolute", top: 0, bottom: 0, left: 0, right: 0, zIndex: 20, flexDirection: "row", justifyContent: "flex-end" }
+            : { width: 340, minHeight: 0, borderLeftWidth: 1, borderColor: theme.colors.border }}>
+        {inspectorOverlay && inspectorVisible ? <Pressable
+          accessibilityRole="button"
+          accessibilityLabel="关闭会话详情"
+          onPress={() => toggleInspector(false)}
+          style={{ flex: 1, backgroundColor: "rgba(0, 0, 0, 0.35)" }}
+        /> : null}
+        <View style={inspectorOverlay
+          ? { width: overlayWidth, minHeight: 0, backgroundColor: theme.colors.surface0, borderLeftWidth: 1, borderColor: theme.colors.border }
+          : { flex: 1, minHeight: 0 }}>
+          <View style={{ ...row, flexWrap: "nowrap", justifyContent: "space-between", paddingHorizontal: 12, paddingVertical: 6,
+            borderBottomWidth: 1, borderColor: theme.colors.border }}>
+            <Text style={{ color: theme.colors.foreground, fontWeight: "700" }}>会话详情</Text>
+            <Button theme={theme} variant="ghost" size="sm" label="" icon={inspectorOverlay ? "X" : "PanelRightClose"}
+              accessibilityLabel={inspectorOverlay ? "关闭会话详情" : "收起会话详情"} onPress={() => toggleInspector(false)} />
+          </View>
+          {inspectorPane}
         </View>
-        {inspectorPane}
       </View>}
     </View>
-    {!threePane && inspector && inspectorPane && !compactInbox && <Modal title="会话详情" open
-      onOpenChange={(open) => { if (!open) toggleInspector(false); }}>
-      <Modal.Content scrollable={false} style={{ minHeight: 360, flex: 1, padding: 0, gap: 0 }}
-        contentContainerStyle={{ padding: 0, gap: 0, flex: 1 }}>{inspectorPane}</Modal.Content>
-    </Modal>}
     {hostId && editor === "adopt" && <AdoptModal theme={theme} hostId={hostId} store={store}
       initialAgentId={params.agentId} onClose={closeEditor} />}
     {hostId && (editor === "create" || (editor === "edit" && bot)) && <BotEditorModal
@@ -167,11 +193,13 @@ function BotsRoom({ params, theme, layout, host, navigation, openScreen, openSet
         if (editor === "edit" && bot) await store.update({ id: bot.id, patch: botDraftSchema.parse(draft) });
         else {
           const created = await store.create(draft);
+          setPinnedBotId(null);
           setSelected(created.id);
           showInbox(false);
         }
       }} onDelete={editor === "edit" && bot ? async () => {
         await store.remove({ id: bot.id });
+        setPinnedBotId(null);
         setSelected(null);
         showInbox(true);
       } : undefined} />}
