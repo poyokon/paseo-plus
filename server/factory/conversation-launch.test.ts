@@ -266,6 +266,8 @@ describe("conversationLaunchKey", () => {
       ["workspaceId", makeInput({ workspaceId: "ws-target" })],
       ["executionKindHint", makeInput({ executionKindHint: "ops-local" })],
       ["title", makeInput({ title: "Explicit title" })],
+      ["prTitle", makeInput({ prTitle: "feat: first delivery" })],
+      ["different prTitle", makeInput({ prTitle: "fix: second delivery" })],
       ["requirement", makeInput({ requirement: "Different requirement" })],
       ["baseBranch", makeInput({ baseBranch: "release" })],
       ["previewEnvId string", makeInput({ previewEnvId: "env-preview-1" })],

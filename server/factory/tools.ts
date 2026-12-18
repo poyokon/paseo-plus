@@ -16,6 +16,7 @@ import {
   FactoryReviewVerdictSchema,
   FactoryReviewScopeNotesSchema,
   FactoryRiskLevelSchema,
+  FactoryPrTitleSchema,
   FactorySlotSchema,
   FactoryStopAtSchema,
   type FactoryRun,
@@ -229,7 +230,8 @@ export interface FactoryRunChecksResult {
 }
 
 export const FactoryLaunchAutopilotInputSchema = z.object({
-  title: z.string().trim().min(1).max(120),
+  title: z.string().trim().min(1).max(120).describe("使用用户的语言填写任务显示名，用于任务、工作区和岗位。"),
+  prTitle: FactoryPrTitleSchema.optional().describe("可选的 PR 交付标题，建议使用 Conventional Commits 格式，例如 feat(api): add health endpoint。"),
   requirement: z.string().trim().min(1),
   planSummary: z.string().trim().min(1).max(200),
   steps: z.array(z.string().trim().min(1)).min(1).max(6),
@@ -260,6 +262,7 @@ export type FactoryLaunchAutopilotParams = {
   workspaceId: string;
   sourceAgentId: string;
   title: string;
+  prTitle?: string;
   requirement: string;
   approvedPlan: FactoryPlan;
   projectGroupId?: string;
@@ -783,6 +786,7 @@ export function createFactoryTools(handlers: FactoryToolHandlers): FactoryToolSe
                   workspaceId: caller.originWorkspaceId,
                   sourceAgentId: caller.originAgentId,
                   title: input.title.trim(),
+                  prTitle: input.prTitle,
                   requirement: input.requirement.trim(),
                   approvedPlan,
                   ...(cleanOptionalText(input.projectGroupId)

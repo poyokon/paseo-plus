@@ -51,6 +51,7 @@ import {
   type FactorySlot,
   type FactorySnapshot,
   type FactorySnapshotInput,
+  FactoryPrTitleSchema,
   type FactoryStartRunInput,
   type FactoryWatchInput,
   type UpstreamRepoPreviewContext,
@@ -627,6 +628,7 @@ export class FactoryRunner {
               originAgentId: params.sourceAgentId,
               originWorkspaceId: params.workspaceId,
               title: params.title,
+              prTitle: params.prTitle,
               requirement: params.requirement,
               approvedPlan: params.approvedPlan,
               baseBranch: params.baseBranch,
@@ -1685,8 +1687,9 @@ export class FactoryRunner {
 
   async startRun(input: FactoryStartRunInput, paseo: PaseoApi): Promise<FactoryRun> {
     this.assertOpen();
-    const launchKey = conversationLaunchKey(input);
-    return this.conversationLaunches.run(launchKey, () => this.startRunInternal(input, paseo, launchKey));
+    const normalized = { ...input, prTitle: FactoryPrTitleSchema.optional().parse(input.prTitle) };
+    const launchKey = conversationLaunchKey(normalized);
+    return this.conversationLaunches.run(launchKey, () => this.startRunInternal(normalized, paseo, launchKey));
   }
 
   private async startRunInternal(
@@ -1964,6 +1967,7 @@ export class FactoryRunner {
         originAgentId,
         originWorkspaceId,
         title: input.title,
+        prTitle: input.prTitle,
         requirement: input.requirement,
         skipPlanConfirm: input.skipPlanConfirm ?? true,
       },
@@ -2135,6 +2139,7 @@ export class FactoryRunner {
       }
 
       assertConversationDelivery(current, input.mode);
+      const prTitle = FactoryPrTitleSchema.optional().parse(input.prTitle) ?? current.prTitle;
       if (input.mode === "push-pr" && (current.delivery?.merged || current.repos.some((repo) => repo.merged))) {
         throw new Error("已有 PR 已合并，无法作为 OPEN PR 复用");
       }
@@ -2212,7 +2217,7 @@ export class FactoryRunner {
             mode: input.mode,
             meta,
             targetBranch: input.targetBranch,
-            prTitle: input.prTitle,
+            prTitle,
             prBody: input.prBody,
             note: input.note,
             cleanupWorktree: shouldCleanup,
@@ -2224,7 +2229,7 @@ export class FactoryRunner {
             mode: input.mode,
             projectCwd: meta?.projectCwd,
             targetBranch: input.targetBranch,
-            prTitle: input.prTitle,
+            prTitle,
             prBody: input.prBody,
             note: input.note,
             cleanupWorktree: shouldCleanup,
@@ -4165,6 +4170,7 @@ export class FactoryRunner {
           runId,
           () => this.openOrUpdatePrImpl({
             run: latestBeforePr,
+            prTitle: latestBeforePr.prTitle,
             projectCwd: meta?.projectCwd ?? null,
             targetBranch: meta?.baseBranch ?? null,
             exec: this.exec,
@@ -4513,6 +4519,7 @@ export class FactoryRunner {
           runId,
           () => this.openOrUpdatePrImpl({
             run: synthRun,
+            prTitle: synthRun.prTitle,
             projectCwd: repoMeta?.projectCwd ?? null,
             targetBranch: repo.baseBranch ?? repoMeta?.baseBranch ?? meta?.baseBranch ?? null,
             prBody: this.buildCrossRepoPrBody(undefined, openedLinks),

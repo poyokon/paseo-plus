@@ -34,6 +34,7 @@ export function conversationLaunchKey(input: FactoryStartRunInput): string | nul
     workspaceId: trimOpt(input.workspaceId),
     executionKindHint: input.executionKindHint ?? "git-code",
     title: trimOpt(input.title),
+    prTitle: trimOpt(input.prTitle),
     requirement: input.requirement.trim(),
     baseBranch: trimOpt(input.baseBranch),
     previewEnvId: typeof input.previewEnvId === "string" ? input.previewEnvId.trim() : input.previewEnvId,

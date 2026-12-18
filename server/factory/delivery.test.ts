@@ -402,7 +402,7 @@ test("push-pr invokes push and gh/gt CLI only when explicitly requested and reje
   };
 
   const ghDelivery = await deliverRun({
-    run: makeDeliverableRun(worktreeDir, branch, baseSha),
+    run: { ...makeDeliverableRun(worktreeDir, branch, baseSha), prTitle: "fix: stored title" },
     mode: "push-pr",
     projectCwd: mainDir,
     targetBranch: "main",
@@ -413,6 +413,8 @@ test("push-pr invokes push and gh/gt CLI only when explicitly requested and reje
   });
   assert.equal(ghDelivery.mode, "push-pr");
   assert.equal(ghDelivery.prUrl, "https://github.com/org/demo/pull/42");
+  assert.equal(await runGit(worktreeDir, ["log", "-1", "--format=%s"]), "feat: add flag");
+  assert.equal(calls.find((call) => call.command === "gh")?.args[3], "feat: add flag");
   assert.equal(calls.some((c) => c.command === "gh" && c.args[0] === "pr" && c.args[1] === "create"), true);
 
   calls.length = 0;
@@ -754,7 +756,9 @@ test("openOrUpdatePr creates or reuses PRs across GitHub (gh) and Gitea (gt) and
   const gtCreateExec: DeliveryCommandRunner = async (command, args) => {
     calls.push({ command, args });
     if (command === "git" && args.includes("get-url")) return { stdout: "https://git.internal.example/team/app.git\n", stderr: "" };
-    if (command === "git" && args.includes("status")) return { stdout: "", stderr: "" };
+    if (command === "git" && args.includes("status")) return { stdout: " M app.ts", stderr: "" };
+    if (command === "git" && args.includes("--cached")) return { stdout: "app.ts", stderr: "" };
+    if (command === "git" && (args.includes("add") || args.includes("commit"))) return { stdout: "", stderr: "" };
     if (command === "git" && args.includes("symbolic-ref")) return { stdout: `${branch}\n`, stderr: "" };
     if (command === "git" && args.includes("rev-parse")) return { stdout: `${"b".repeat(40)}\n`, stderr: "" };
     if (command === "git" && args.includes("push")) return { stdout: "", stderr: "" };
@@ -764,20 +768,32 @@ test("openOrUpdatePr creates or reuses PRs across GitHub (gh) and Gitea (gt) and
     throw new Error(`Unexpected command: ${command} ${args.join(" ")}`);
   };
 
-  const createdGitea = await openOrUpdatePr({
-    run: {
-      ...makeDeliverableRun(worktreeDir, branch, baseSha),
-      preview: { status: "ready", source: "remote-docker", url: "https://preview.example.com", note: "ok", updatedAt: NOW },
-    },
-    targetBranch: "main",
-    exec: gtCreateExec,
-  });
-  assert.equal(createdGitea.platform, "gitea");
-  assert.equal(createdGitea.prNumber, 19);
-  assert.equal(createdGitea.prUrl, "https://git.internal.example/team/app/pulls/19");
-  const createCall = calls.find((c) => c.command === "gt" && c.args[1] === "create");
-  assert.ok(createCall);
-  assert.ok(createCall.args.some((arg) => arg.includes("https://preview.example.com")));
+  const longTitle = "feat(api)!: " + "a".repeat(188);
+  for (const { title, prTitle, expectedPr, expectedCommit } of [
+    { title: "添加接口", prTitle: longTitle, expectedPr: longTitle, expectedCommit: longTitle },
+    { title: "fix(api)!: old title", expectedPr: "fix(api)!: old title", expectedCommit: "fix(api)!: old title" },
+    { title: "添加接口", expectedPr: "添加接口", expectedCommit: "feat: 添加接口" },
+    { title: " --body\n", expectedPr: "feat: --body", expectedCommit: "feat: --body" },
+  ]) {
+    calls.length = 0;
+    const createdGitea = await openOrUpdatePr({
+      run: {
+        ...makeDeliverableRun(worktreeDir, branch, baseSha),
+        title,
+        prTitle,
+        preview: { status: "ready", source: "remote-docker", url: "https://preview.example.com", note: "ok", updatedAt: NOW },
+      },
+      targetBranch: "main",
+      exec: gtCreateExec,
+    });
+    assert.equal(createdGitea.platform, "gitea");
+    assert.equal(createdGitea.prNumber, 19);
+    assert.equal(createdGitea.prUrl, "https://git.internal.example/team/app/pulls/19");
+    const createCall = calls.find((c) => c.command === "gt" && c.args[1] === "create");
+    assert.equal(createCall?.args[3], expectedPr);
+    assert.ok(createCall?.args.some((arg) => arg.includes("https://preview.example.com")));
+    assert.equal(calls.find((c) => c.command === "git" && c.args.includes("commit"))?.args.at(-1), expectedCommit);
+  }
 });
 
 test("checkPrCiStatus parses passed, pending, and failed CI checks for both GitHub and Gitea", async () => {

@@ -5,6 +5,7 @@ import { dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import {
   FactoryDeliverySchema,
+  FactoryPrTitleSchema,
   type FactoryRun,
   type FactoryDelivery,
   type FactoryDeliveryMode,
@@ -33,7 +34,7 @@ export type DeliveryCommandRunner = (
 
 export type DeliverRunInput = {
   run: Pick<FactoryRun, "id" | "title" | "workspaceId" | "cwd" | "branch" | "baseSha" | "build" | "review"> &
-    Partial<Pick<FactoryRun, "executionKind" | "worktreeIsolated" | "checkRuns" | "stopAt" | "originAgentId" | "prUrl" | "prNumber" | "prPlatform" | "projectId">>;
+    Partial<Pick<FactoryRun, "executionKind" | "worktreeIsolated" | "checkRuns" | "stopAt" | "originAgentId" | "prUrl" | "prNumber" | "prPlatform" | "projectId" | "prTitle">>;
   mode: FactoryDeliveryMode;
   projectCwd?: string | null;
   targetBranch?: string | null;
@@ -497,6 +498,15 @@ async function verifyManualPrRetry(
   return target;
 }
 
+function deliveryTitles(run: DeliverRunInput["run"], override?: string | null) {
+  const explicit = FactoryPrTitleSchema.optional().parse(override ?? run.prTitle);
+  const fallback = run.title.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, " ").replace(/\s+/g, " ").trim();
+  const title = explicit ?? (fallback || "工厂任务");
+  const conventional = /^[a-z][a-z0-9-]*(?:\([^()]+\))?!?: \S/i.test(title);
+  const commitTitle = conventional ? title : `feat: ${explicit ?? Array.from(title).slice(0, 72).join("")}`;
+  return { prTitle: title.startsWith("-") ? commitTitle : title, commitTitle };
+}
+
 export async function deliverRun(input: DeliverRunInput): Promise<FactoryDelivery> {
   const exec = input.exec ?? defaultExec;
   const nowIso = (input.now ?? (() => new Date().toISOString()))();
@@ -530,7 +540,7 @@ export async function deliverRun(input: DeliverRunInput): Promise<FactoryDeliver
   const isConversationRun =
     (run.stopAt !== undefined && run.stopAt !== null) ||
     (typeof run.originAgentId === "string" && run.originAgentId.trim().length > 0);
-  const commitTitle = `feat: ${run.title.replace(/\s+/g, " ").trim().slice(0, 72)}`;
+  const { prTitle, commitTitle } = deliveryTitles(run, input.prTitle);
   const allowCleanup = input.cleanupWorktree === true && run.worktreeIsolated !== false;
 
   if (mode === "keep-branch") {
@@ -708,7 +718,7 @@ export async function deliverRun(input: DeliverRunInput): Promise<FactoryDeliver
     input.assertOpen?.();
     const prResult = await exec(remote.platform === "github" ? "gh" : "gt", [
       "pr", "create",
-      "--title", input.prTitle?.trim() || run.title,
+      "--title", prTitle,
       "--body", input.prBody?.trim() || buildDefaultPrBody(run, input.note),
       "--head", safeBranch,
       ...(targetBranch ? ["--base", targetBranch] : []),
@@ -764,6 +774,7 @@ export async function deliverRun(input: DeliverRunInput): Promise<FactoryDeliver
 
 export async function openOrUpdatePr(input: OpenOrUpdatePrInput): Promise<OpenOrUpdatePrResult> {
   const exec = input.exec ?? defaultExec;
+  const { prTitle, commitTitle } = deliveryTitles(input.run, input.prTitle);
   const targetBranch = input.targetBranch?.trim() || null;
   const { worktreeCwd } = await verifyIsolatedPrPushWorktree({
     run: input.run,
@@ -782,7 +793,6 @@ export async function openOrUpdatePr(input: OpenOrUpdatePrInput): Promise<OpenOr
     throw new Error(`无法解析 origin 远程仓库地址：${remoteUrl}`);
   }
 
-  const commitTitle = `feat: ${input.run.title.replace(/\s+/g, " ").trim().slice(0, 72)}`;
   input.assertOpen?.();
   const { branch, commitSha } = await ensureWorktreeCommitted(worktreeCwd, commitTitle, exec);
   const safeBranch = assertSafePrBranch(branch, targetBranch, "自动推送分支并创建 PR");
@@ -822,7 +832,6 @@ export async function openOrUpdatePr(input: OpenOrUpdatePrInput): Promise<OpenOr
     }
   }
 
-  const title = input.prTitle?.trim() || input.run.title;
   const previewLine = input.run.preview?.url ? `\n\n## Preview\n${input.run.preview.url}` : "";
   const body = (input.prBody?.trim() || buildDefaultPrBody(input.run)) + previewLine;
   const prCli = remote.platform === "github" ? "gh" : "gt";
@@ -830,7 +839,7 @@ export async function openOrUpdatePr(input: OpenOrUpdatePrInput): Promise<OpenOr
     "pr",
     "create",
     "--title",
-    title,
+    prTitle,
     "--body",
     body,
     "--head",
