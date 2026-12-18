@@ -39,7 +39,6 @@ const storedEntrySchema = z.object({
   history: z.array(probeResultSchema).max(12),
 });
 const storedSchema = z.object({
-  version: z.literal(2),
   entries: z.record(z.string(), storedEntrySchema),
 });
 type StoredEntry = z.infer<typeof storedEntrySchema>;
@@ -326,7 +325,7 @@ export class FingerprintMonitor {
   private flush() {
     if (!this.dirty) return this.saving;
     this.dirty = false;
-    const payload = { version: 2, entries: Object.fromEntries(this.entries) };
+    const payload = { entries: Object.fromEntries(this.entries) };
     this.saving = this.saving.then(() => writeJsonAtomic(this.file, payload)).catch(() => {
       this.dirty = true;
       console.warn("[fingerprint] Could not save probe history");
