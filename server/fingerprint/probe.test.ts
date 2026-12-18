@@ -95,9 +95,9 @@ test("migrates the passive pill setting and matches normalized provider/model/ef
   assert.equal(matchFingerprintTarget(both, { provider: "codex", model: "big-medium" })?.target, big);
 });
 
-test("ignores legacy v1 probe file, records v2 baselines, and distinguishes normal, warn, drift and errors", async (t) => {
+test("ignores incompatible probe files, records baselines, and distinguishes normal, warn, drift and errors", async (t) => {
   const file = await fileFor(t);
-  await writeFile(file, JSON.stringify({ version: 1, entries: { [targetKey(big)]: { samples: [], history: [] } } }));
+  await writeFile(file, JSON.stringify({ entries: { [targetKey(big)]: { samples: [[1, 0], [0, 1]], history: [] } } }));
 
   let scripted: Array<string | Error> = [];
   let calls = 0;
@@ -120,7 +120,7 @@ test("ignores legacy v1 probe file, records v2 baselines, and distinguishes norm
   await recorder.close();
   const raw = await readFile(file, "utf8");
   const parsedFile = JSON.parse(raw);
-  assert.equal(parsedFile.version, 2);
+  assert.deepEqual(Object.keys(parsedFile), ["entries"]);
   assert.ok(!raw.includes(bigText) && !raw.includes(smallText));
   assert.deepEqual(Object.keys(parsedFile.entries[targetKey(big)]).sort(), ["history", "samples"]);
   assert.equal(parsedFile.entries[targetKey(big)].samples[0].length, FEATURE_COUNT);
