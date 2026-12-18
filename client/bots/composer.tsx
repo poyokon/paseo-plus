@@ -7,9 +7,9 @@ import { fieldStyle } from "../ui/tokens";
 import type { BotHandle } from "./timeline";
 import type { useBotThread } from "./store";
 
-export function Composer({ theme, handle, thread, ensure, open, edit, startRef }: {
+export function Composer({ theme, handle, thread, ensure, open, edit, handoff, startRef }: {
   theme: PluginTheme; handle: BotHandle | null; thread: ReturnType<typeof useBotThread>;
-  ensure(): Promise<BotHandle>; open?: () => void; edit(): void;
+  ensure(): Promise<BotHandle>; open?: () => void; edit(): void; handoff?: () => void;
   startRef: React.RefObject<React.ComponentRef<typeof TextInput> | null>;
 }) {
   const [draft, setDraft] = useState("");
@@ -71,6 +71,7 @@ export function Composer({ theme, handle, thread, ensure, open, edit, startRef }
         disabled={!!busy} onPress={() => setConfirm(true)} />}
       {open && <Button theme={theme} label="原生会话" size="sm" variant="ghost" onPress={open} />}
       <Button theme={theme} label="编辑人设" size="sm" variant="ghost" onPress={edit} />
+      {handoff && <Button theme={theme} label="续命换线程" size="sm" variant="ghost" onPress={handoff} />}
       {handle && <Button theme={theme} label="刷新时间线" size="sm" variant="ghost" disabled={thread.loading}
         onPress={() => void thread.refresh()} />}
     </View>

@@ -36,6 +36,14 @@ export const CONVERSATION_NOTIFICATION_EVENT_SUMMARIES: Record<ConversationNotif
   completed: "任务已完成交付，请查看软件工厂任务卡片。",
 };
 
+export function autonomousNotification(message: string, allowedActions: readonly string[]): string {
+  const internal = allowedActions.filter((action) => action.startsWith("factory_"));
+  const footer = `已授权内部动作：${internal.join("、") || "无"}。启动任务仅限 stopAt=preview，且禁止 autoMergePr。禁止创建 PR、推送、合并、发布到 Staging、验收、归档及其他外部或不可逆操作。`;
+  return message.endsWith(CONVERSATION_NOTIFICATION_REPORT_ONLY_FOOTER)
+    ? message.slice(0, -CONVERSATION_NOTIFICATION_REPORT_ONLY_FOOTER.length) + footer
+    : `${message}\n注：${footer}`;
+}
+
 export const CONVERSATION_NOTIFICATION_REPORT_ONLY_FOOTER =
   "本消息仅供状态汇报，不是启动或控制指令。";
 

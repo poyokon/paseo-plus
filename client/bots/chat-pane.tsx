@@ -1,3 +1,4 @@
+import { HandoffModal } from "./handoff-modal";
 import type { PluginTheme } from "@getpaseo/plugin";
 import type { PluginHostProps } from "@getpaseo/plugin/client";
 import { copyText, FlatList, Markdown, ScrollView, StreamedText, TextInput, useToast } from "@getpaseo/plugin/client/ui";
@@ -137,10 +138,10 @@ function PermissionCard({ request, handle, theme, open }: {
   </Card>;
 }
 
-export function ChatPane({ bot, hostId, handle, surface, visible, markRead, ensure, onEdit, onBack,
+export function ChatPane({ bot, hostId, handle, surface, visible, markRead, handoff, ensure, onEdit, onBack,
   onInspector, inspectorOpen, openAgent, openRun }: {
   bot: BotRecord; hostId: string; handle: BotHandle | null; surface: PluginHostProps; visible: boolean;
-  markRead: Bots["markRead"]; ensure(): Promise<BotHandle>; onEdit(): void; onBack?: () => void;
+  markRead: Bots["markRead"]; handoff: Bots["handoff"]; ensure(): Promise<BotHandle>; onEdit(): void; onBack?: () => void;
   onInspector(): void; inspectorOpen: boolean; openAgent?: OpenAgent; openRun(runId: string): void;
 }) {
   const { theme } = surface;
@@ -152,6 +153,7 @@ export function ChatPane({ bot, hostId, handle, surface, visible, markRead, ensu
   const lastAssistant = rows.findLast(({ item }) => item.type === "assistant_message");
   const activity = latestActivity(lastAssistant?.timestamp, snapshot?.lastActivityAt);
   const [atTail, setAtTail] = useState(true);
+  const [showHandoff, setShowHandoff] = useState(false);
   const [showHistory, setShowHistory] = useState(false);
   const [readError, setReadError] = useState(false);
   const list = useRef<NativeFlatList<TimelineRow>>(null);
@@ -159,6 +161,7 @@ export function ChatPane({ bot, hostId, handle, surface, visible, markRead, ensu
   const open = openAgent && handle ? () => openAgent(handle.id) : undefined;
   const usage = contextUsage(thread.agent?.lastUsage, bot.autonomy.autoHandoffOnContextRatio);
   const warn = usage?.nearLimit && bot.autonomy.autoHandoffMode === "prompt";
+  const requestHandoff = bot.activeAgentId ? () => setShowHandoff(true) : undefined;
   const past = [...bot.threads].reverse().filter(({ agentId }) => agentId !== (handle?.id ?? bot.activeAgentId));
   const seen = useRef<string | null>(null);
   useLayoutEffect(() => {
@@ -195,7 +198,10 @@ export function ChatPane({ bot, hostId, handle, surface, visible, markRead, ensu
           <Text style={{ color: theme.colors.foregroundMuted }}>{usage.percent}%</Text>
         </View>}
       </View>
-      {warn && <Notice theme={theme} tone="warning" message="上下文接近上限。可另开会话继续，后续版本将接入自动续命。" />}
+      {warn && <View style={row}>
+        <Notice theme={theme} tone="warning" message="上下文接近上限。" />
+        {requestHandoff && <Button theme={theme} size="sm" label="续命换线程" onPress={requestHandoff} />}
+      </View>}
       {thread.error && <Notice theme={theme} tone="danger" message={thread.error} />}
       {readError && <Notice theme={theme} tone="danger" message="已读状态保存失败，可刷新时间线后重试。" />}
     </View>
@@ -218,7 +224,7 @@ export function ChatPane({ bot, hostId, handle, surface, visible, markRead, ensu
       ListEmptyComponent={thread.loading ? <Notice theme={theme} message="正在读取消息…" />
         : !thread.error ? <Card theme={theme} color={bot.avatar.accent}>
           <BotIdentity bot={bot} theme={theme} />
-          <Text style={{ color: theme.colors.foreground }}>{bot.persona.greeting || bot.roleTitle || `你好，我是 ${bot.name}。`}</Text>
+          <Text style={{ color: theme.colors.foreground }}>{bot.persona.greeting || `你好，我是 ${bot.name}。`}</Text>
           <Button theme={theme} label="开始对话" variant="primary" onPress={() => input.current?.focus()} />
         </Card> : null}
       renderItem={({ item }) => <Message entry={item} bot={bot} surface={surface} open={open} openRun={openRun}
@@ -233,6 +239,15 @@ export function ChatPane({ bot, hostId, handle, surface, visible, markRead, ensu
       contentContainerStyle={{ padding: 10, gap: 8 }}>
       {thread.agent.pendingPermissions.map((request) => <PermissionCard key={request.id} request={request} handle={handle} theme={theme} open={open} />)}
     </ScrollView>}
-    <Composer theme={theme} handle={handle} thread={thread} ensure={ensure} open={open} edit={onEdit} startRef={input} />
+    <Composer theme={theme} handle={handle} thread={thread} ensure={ensure} open={open} edit={onEdit} handoff={requestHandoff} startRef={input} />
+    {showHandoff && <HandoffModal key={bot.activeAgentId} bot={bot} theme={theme} handoff={handoff}
+      currentRuntime={{
+        ...bot.runtime, provider: thread.agent?.provider ?? bot.runtime.provider, model: thread.agent?.model ?? bot.runtime.model,
+        thinkingOptionId: thread.agent ? thread.agent.thinkingOptionId ?? undefined : bot.runtime.thinkingOptionId,
+        modeId: thread.agent ? thread.agent.currentModeId ?? undefined : bot.runtime.modeId,
+      }}
+      threadBusy={thread.loading || thread.agent?.status === "running" || thread.agent?.status === "initializing" ||
+        Boolean(thread.agent?.activeTurn || thread.agent?.pendingPermissions?.length)}
+      onClose={() => setShowHandoff(false)} />}
   </View>;
 }

@@ -1,8 +1,9 @@
-import { lstat, mkdir, readFile } from "node:fs/promises";
+import { lstat, mkdir, open, readFile } from "node:fs/promises";
+import { constants } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
 import { botIdSchema, botRecordSchema, type BotRecord } from "../../shared/bots";
-import { pluginDataDir, pluginDataFile, writeJsonAtomic } from "../data-dir";
+import { pluginDataDir, pluginDataFile, writeJsonAtomic, writeTextAtomic } from "../data-dir";
 
 const fileSchema = z.object({ version: z.literal(1), bots: z.array(botRecordSchema) }).refine(({ bots }) => {
   const ids = new Set<string>();
@@ -73,7 +74,15 @@ export class BotStore {
         }
         throw error;
       }
-      if (next) for (const listener of this.listeners) listener(next.bots);
+      if (next) {
+        for (const listener of this.listeners) {
+          try {
+            listener(next.bots);
+          } catch {
+            console.warn("[bots] 无法通知 Bot 数据订阅者");
+          }
+        }
+      }
       return result;
     });
     this.tail = operation.then(() => {}, () => {});
@@ -91,13 +100,48 @@ export class BotStore {
   }
 
   async home(id: string): Promise<string> {
+    return this.botDirectory(id, "home", true);
+  }
+
+  handoffsDir(id: string) {
+    return this.botDirectory(id, "handoffs", true);
+  }
+
+  async writeHandoff(id: string, file: string, content: string) {
+    this.validateHandoffFile(file);
+    await writeTextAtomic(join(await this.handoffsDir(id), file), content);
+  }
+
+  async readHandoff(id: string, file: string) {
+    this.validateHandoffFile(file);
+    const dir = await this.botDirectory(id, "handoffs", false);
+    const path = join(dir, file);
+    if (!(await lstat(path)).isFile()) throw new Error("交接摘要不是普通文件");
+    const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      const stat = await handle.stat();
+      if (!stat.isFile() || stat.size > 96_000) throw new Error("交接摘要文件无效");
+      const buffer = Buffer.alloc(stat.size);
+      const { bytesRead } = await handle.read(buffer);
+      return buffer.toString("utf8", 0, bytesRead);
+    } finally {
+      await handle.close();
+    }
+  }
+
+  private validateHandoffFile(file: string) {
+    if (!/^[0-9TZ-]{24}-[a-f0-9-]{36}\.md$/.test(file)) throw new Error("交接摘要文件名无效");
+  }
+
+  private async botDirectory(id: string, leaf: string, create: boolean): Promise<string> {
     const safeId = botIdSchema.parse(id);
-    await mkdir(this.root, { recursive: true, mode: 0o700 });
+    if (create) await mkdir(this.root, { recursive: true, mode: 0o700 });
+    if (!(await lstat(this.root)).isDirectory()) throw new Error("Bot 数据目录不是普通目录");
     let path = this.root;
-    for (const name of ["bots", safeId, "home"]) {
+    for (const name of ["bots", safeId, leaf]) {
       path = join(path, name);
       try {
-        await mkdir(path, { mode: 0o700 });
+        if (create) await mkdir(path, { mode: 0o700 });
       } catch (error) {
         if (!(error instanceof Error && "code" in error && error.code === "EEXIST")) throw error;
       }

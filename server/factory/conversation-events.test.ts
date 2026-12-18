@@ -117,6 +117,7 @@ function makeRun(overrides: Partial<FactoryRun> = {}): FactoryRun {
     activeSlot: "planner",
     activeAgentId: null,
     leadAgentId: null,
+    originBotId: null,
     originAgentId: "agent-origin-1",
     originWorkspaceId: "ws-origin-1",
     conversationLaunchKey: null,

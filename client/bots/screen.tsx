@@ -43,7 +43,7 @@ function BotsRoom({ params, theme, layout, host, navigation, openScreen }: Plugi
   const closeEditor = () => setEditor(null);
   const edit = () => setEditor("edit");
   const inspectorPane = bot && hostId && <InspectorPane key={bot.id} bot={bot} hostId={hostId} theme={theme}
-    runs={botRuns(bot, feed.runs)} openAgent={openAgent} onEdit={edit} openRun={openRun} />;
+    readHandoff={store.readHandoff} runs={botRuns(bot, feed.runs)} openAgent={openAgent} onEdit={edit} openRun={openRun} />;
 
   return <View style={{ flex: 1, minHeight: 0, backgroundColor: theme.colors.surface0 }}>
     <View style={{ flex: 1, minHeight: 0, flexDirection: "row" }}>
@@ -57,6 +57,11 @@ function BotsRoom({ params, theme, layout, host, navigation, openScreen }: Plugi
       {bot && hostId ? <View style={compactInbox ? { display: "none" } : { flex: 1, minWidth: 0 }}>
         <ChatPane key={bot.id} bot={bot} hostId={hostId} handle={handle} surface={{ theme, layout, host }}
           visible={!compactInbox && !(layout.compact && inspector)} markRead={store.markRead}
+          handoff={async (input) => {
+            const result = await store.handoff(input);
+            setLocalThread({ botId: bot.id, previous: bot.activeAgentId, agentId: result.agentId });
+            return result;
+          }}
           ensure={async () => {
             const result = await store.ensure({ id: bot.id });
             setLocalThread({ botId: bot.id, previous: bot.activeAgentId, agentId: result.agentId });

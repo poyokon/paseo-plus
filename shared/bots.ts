@@ -3,6 +3,8 @@ import { z } from "zod";
 import { FACTORY_RUN_LABEL, FACTORY_SLOT_LABEL } from "./factory";
 
 export const BOT_ID_METADATA_KEY = "paseo-plus.bot-id";
+export const BOT_HANDOFF_METADATA_KEY = "paseo-plus.bot-handoff";
+export const BOT_HANDOFF_MARKER = "[paseo-plus:bot-handoff]";
 export const BOT_PROMPT_MARKER = "[paseo-plus:bot]";
 export const BOT_DEFAULT_ACTIONS = [
   "factory_launch_preview",
@@ -34,10 +36,10 @@ export const botScopeSchema = z.object({
   defaultWorkspaceId: entityId.optional(),
 });
 export const botAutonomySchema = z.object({
-  mode: z.enum(["internal_autonomous", "confirm_each_action"]).default("internal_autonomous"),
+  mode: z.enum(["internal_autonomous", "confirm_each_action", "report_only", "custom"]).default("internal_autonomous"),
   allowedActions: z.array(z.enum(BOT_DEFAULT_ACTIONS)).default([...BOT_DEFAULT_ACTIONS]),
   autoHandoffOnContextRatio: z.number().min(0).max(1).default(0.85),
-  autoHandoffMode: z.enum(["prompt", "off"]).default("prompt"),
+  autoHandoffMode: z.enum(["prompt", "auto_when_idle", "off"]).default("prompt"),
 });
 export const botScheduleSchema = z.object({
   id: entityId,
@@ -46,6 +48,10 @@ export type BotSchedule = z.infer<typeof botScheduleSchema>;
 export const botThreadRefSchema = z.object({
   agentId: entityId,
   workspaceId: entityId,
+  provider: z.string().optional(),
+  model: z.string().optional(),
+  endedAt: timestamp.nullable().optional(),
+  handoffFile: z.string().nullable().optional(),
   createdAt: timestamp,
 });
 export type BotThreadRef = z.infer<typeof botThreadRefSchema>;
@@ -106,13 +112,24 @@ export const deleteBotRpc = defineRpc({ name: "bots.delete", input: byId, output
 export const adoptBotAgentRpc = defineRpc({
   name: "bots.adopt-agent",
   input: z.union([
-    byId.extend({ agentId: entityId, reloadNow: z.boolean().default(false), draft: z.never().optional() }),
-    z.object({ agentId: entityId, reloadNow: z.boolean().default(false), draft: botDraftSchema, id: z.never().optional() }),
+    byId.extend({ agentId: entityId, reloadNow: z.boolean().default(false), claimFactoryRuns: z.boolean().default(true), draft: z.never().optional() }),
+    z.object({ agentId: entityId, reloadNow: z.boolean().default(false), claimFactoryRuns: z.boolean().default(true), draft: botDraftSchema, id: z.never().optional() }),
   ]),
   output: z.object({ bot: botRecordSchema, reload: z.enum(["omitted", "done", "busy", "failed"]) }),
 });
 export const ensureBotAgentRpc = defineRpc({
   name: "bots.ensure-active-agent", input: byId, output: z.object({ agentId: entityId, workspaceId: entityId }),
+});
+
+export const handoffBotThreadRpc = defineRpc({
+  name: "bots.handoff",
+  input: byId.extend({ runtime: botRuntimeSchema.optional(), archivePrevious: z.boolean().optional(), note: z.string().max(6000).optional() }),
+  output: z.object({ bot: botRecordSchema, agentId: entityId, workspaceId: entityId, handoffFile: entityId }),
+});
+export const readBotHandoffRpc = defineRpc({
+  name: "bots.read-handoff",
+  input: byId.extend({ file: entityId }),
+  output: z.object({ content: z.string() }),
 });
 
 const excludedKeys = [
