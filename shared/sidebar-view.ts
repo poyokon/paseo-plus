@@ -15,6 +15,7 @@ export const sidebarViewSettingsSchema = z.object({
   emptySectionExpanded: z.boolean().default(false),
   unreadSectionCollapsed: z.boolean().default(false),
   runningSectionCollapsed: z.boolean().default(false),
+  factoryRunningSectionCollapsed: z.boolean().default(false),
   recentSectionCollapsed: z.boolean().default(false),
   showDiffStat: z.boolean().default(true),
 });
@@ -29,6 +30,7 @@ export const DEFAULT_SIDEBAR_VIEW_SETTINGS: SidebarViewSettings = {
   emptySectionExpanded: false,
   unreadSectionCollapsed: false,
   runningSectionCollapsed: false,
+  factoryRunningSectionCollapsed: false,
   recentSectionCollapsed: false,
   showDiffStat: true,
 };

@@ -28,11 +28,12 @@ import {
   compareRunningWorkspaces,
   compareUnreadWorkspaces,
   compareWorkspacesByActivity,
-  isAgentRunningForSidebar,
   isAgentUnread,
   isEffectivelyPinned,
+  isFactoryAgentRunningForSidebar,
   isFactoryRunAgent,
   isOpenFactoryRunAgent,
+  isOrdinaryAgentRunningForSidebar,
   isWorkspaceIndicator,
   isWorkspaceRecentCandidate,
   isWorkspaceRunning,
@@ -40,6 +41,7 @@ import {
   matchesProjectQuery,
   matchesWorkspaceQuery,
   parseProjectGroup,
+  partitionRunningWorkspaces,
   resolveEffectivePinnedAt,
   resolveEffectiveWorkspaceIndicator,
   setAllGroupsCollapsed,
@@ -229,6 +231,7 @@ export function GroupedSidebarView(view: PluginSidebarViewProps) {
     emptySectionExpanded,
     unreadSectionCollapsed,
     runningSectionCollapsed,
+    factoryRunningSectionCollapsed,
     recentSectionCollapsed,
     showDiffStat,
   } = device.values;
@@ -386,15 +389,31 @@ export function GroupedSidebarView(view: PluginSidebarViewProps) {
     [unreadAgentGroups],
   );
 
-  const runningAgentGroups = useAgents({
+  const ordinaryRunningAgentGroups = useAgents({
     hosts: hostFilter,
-    where: isAgentRunningForSidebar,
+    where: isOrdinaryAgentRunningForSidebar,
     groupBy: (agent) => agent.workspace.key,
   });
 
+  const ordinaryRunningAgentWorkspaceKeys = useMemo(
+    () => new Set(ordinaryRunningAgentGroups.map((group) => group.key)),
+    [ordinaryRunningAgentGroups],
+  );
+
+  const factoryRunningAgentGroups = useAgents({
+    hosts: hostFilter,
+    where: isFactoryAgentRunningForSidebar,
+    groupBy: (agent) => agent.workspace.key,
+  });
+
+  const factoryRunningAgentWorkspaceKeys = useMemo(
+    () => new Set(factoryRunningAgentGroups.map((group) => group.key)),
+    [factoryRunningAgentGroups],
+  );
+
   const runningAgentWorkspaceKeys = useMemo(
-    () => new Set(runningAgentGroups.map((group) => group.key)),
-    [runningAgentGroups],
+    () => new Set([...ordinaryRunningAgentWorkspaceKeys, ...factoryRunningAgentWorkspaceKeys]),
+    [ordinaryRunningAgentWorkspaceKeys, factoryRunningAgentWorkspaceKeys],
   );
 
   const factoryAgentGroups = useAgents({
@@ -453,6 +472,16 @@ export function GroupedSidebarView(view: PluginSidebarViewProps) {
         matchesWorkspaceQuery(ws, searchTerms, runningAgentWorkspaceKeys.has(ws.ref.key))),
     orderBy: compareRunningWorkspaces,
   });
+
+  const { standard: standardRunningWorkspaces, factory: factoryRunningWorkspaces } = useMemo(
+    () =>
+      partitionRunningWorkspaces(
+        runningWorkspaces,
+        factoryRunningAgentWorkspaceKeys,
+        ordinaryRunningAgentWorkspaceKeys,
+      ),
+    [runningWorkspaces, factoryRunningAgentWorkspaceKeys, ordinaryRunningAgentWorkspaceKeys],
+  );
 
   const recentExcludedKeys = useMemo(() => {
     const set = new Set([...unreadWorkspaceKeys, ...factoryOnlyWorkspaceKeys]);
@@ -760,6 +789,13 @@ export function GroupedSidebarView(view: PluginSidebarViewProps) {
     }));
   }, [device]);
 
+  const toggleFactoryRunningSection = useCallback(() => {
+    device.update((current) => ({
+      ...current,
+      factoryRunningSectionCollapsed: !current.factoryRunningSectionCollapsed,
+    }));
+  }, [device]);
+
   const toggleRecentSection = useCallback(() => {
     device.update((current) => ({
       ...current,
@@ -817,11 +853,14 @@ export function GroupedSidebarView(view: PluginSidebarViewProps) {
     projection.mainGroups.length > 0 ||
     projection.emptyProjectCount > 0;
 
-  const hasSectionsBelowRunning =
+  const hasSectionsBelowFactoryRunning =
     recentWorkspaces.length > 0 ||
     pinnedWorkspaces.length > 0 ||
     projection.mainGroups.length > 0 ||
     projection.emptyProjectCount > 0;
+
+  const hasSectionsBelowRunning =
+    factoryRunningWorkspaces.length > 0 || hasSectionsBelowFactoryRunning;
 
   const hasSectionsBelowRecent =
     pinnedWorkspaces.length > 0 ||
@@ -941,7 +980,7 @@ export function GroupedSidebarView(view: PluginSidebarViewProps) {
     readonly keyPrefix: string;
     readonly boundaryLabel: string;
     readonly title: string;
-    readonly iconName: "BellDot" | "Activity" | "Clock";
+    readonly iconName: "BellDot" | "Activity" | "Factory" | "Clock";
     readonly iconColor: string;
     readonly badgeBg: string;
     readonly badgeColor: string;
@@ -1259,8 +1298,22 @@ export function GroupedSidebarView(view: PluginSidebarViewProps) {
           badgeWeight: "700",
           collapsed: runningSectionCollapsed,
           onToggle: toggleRunningSection,
-          workspaces: runningWorkspaces,
+          workspaces: standardRunningWorkspaces,
           showDivider: hasSectionsBelowRunning,
+        })}
+        {renderCollapsibleSection({
+          keyPrefix: "factory-running",
+          boundaryLabel: "工厂运行中区",
+          title: "工厂运行中",
+          iconName: "Factory",
+          iconColor: indicatorColor("running", colors),
+          badgeBg: colors.surface2,
+          badgeColor: indicatorColor("running", colors),
+          badgeWeight: "700",
+          collapsed: factoryRunningSectionCollapsed,
+          onToggle: toggleFactoryRunningSection,
+          workspaces: factoryRunningWorkspaces,
+          showDivider: hasSectionsBelowFactoryRunning,
         })}
         {renderCollapsibleSection({
           keyPrefix: "recent",
