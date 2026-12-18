@@ -191,3 +191,23 @@ export function contextUsage(
   const ratio = used / max;
   return { ratio, percent: Math.round(ratio * 100), nearLimit: ratio >= threshold };
 }
+
+export function filterChatRows(rows: readonly TimelineRow[], hideToolCalls: boolean) {
+  const visible: TimelineRow[] = [];
+  let hiddenToolCount = 0;
+  for (const entry of displayRows(rows)) {
+    const kind = entry.item.type;
+    if (kind === "tool_call") {
+      if (hideToolCalls) {
+        hiddenToolCount += 1;
+        continue;
+      }
+      visible.push(entry);
+      continue;
+    }
+    if (kind === "user_message" || kind === "assistant_message" || kind === "error" || kind === "notification") {
+      visible.push(entry);
+    }
+  }
+  return { rows: visible, hiddenToolCount };
+}

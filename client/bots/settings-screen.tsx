@@ -1,8 +1,8 @@
 import { useProject, useProjects, useSettings, type PluginSurfaceProps, type ProjectRef } from "@getpaseo/plugin/client";
-import { SettingsCard, SettingsInput, SettingsSection, SettingsSelect, useToast, type SettingsInputHandle } from "@getpaseo/plugin/client/ui";
+import { SettingsCard, SettingsInput, SettingsSection, SettingsSelect, SettingsSwitch, useToast, type SettingsInputHandle } from "@getpaseo/plugin/client/ui";
 import { useCallback, useRef, useState } from "react";
 import { Text, View } from "react-native";
-import { botsSettings, type BotsSettingsValues } from "../../shared/bots";
+import { botsDeviceSettings, botsSettings, type BotsSettingsValues } from "../../shared/bots";
 import { Button, Notice, row } from "../ui/primitives";
 import { SettingsFeedback } from "../ui/settings-page";
 import { font, space } from "../ui/tokens";
@@ -25,6 +25,7 @@ function areBotsSettingsEqual(a: BotsSettingsValues, b: BotsSettingsValues): boo
 
 export function BotsSettingsScreen({ theme, host }: PluginSurfaceProps) {
   const settings = useSettings(botsSettings);
+  const deviceSettings = useSettings(botsDeviceSettings);
   const projects = useProjects({ hosts: [host.id] });
   const toast = useToast();
   const [error, setError] = useState<string | null>(null);
@@ -152,6 +153,29 @@ export function BotsSettingsScreen({ theme, host }: PluginSurfaceProps) {
           hint="留空时自动存放在插件数据目录的 bot-workspaces/ 下。如需自定义，请填写宿主机上的绝对路径。"
           disabled={settings.saving}
           onChangeText={(workspaceRoot) => { if (!ignoringInputRef.current) update({ workspaceRoot }); }}
+        />
+      </SettingsCard>
+    </SettingsSection>
+    <SettingsSection title="当前设备显示">
+      <SettingsCard>
+        <SettingsSwitch
+          label="独立聊天室隐藏工具调用"
+          hint="开启后在独立聊天室中隐藏终端与工具调用卡片，仅保留对话、错误提示与审批卡片。此选项仅影响当前设备，无需点击下方保存。"
+          value={deviceSettings.status === "ready" ? deviceSettings.values.hideToolCalls : false}
+          disabled={deviceSettings.status !== "ready" || deviceSettings.saving}
+          onValueChange={(hideToolCalls) => {
+            if (deviceSettings.status !== "ready" || deviceSettings.saving) return;
+            void deviceSettings.save({ ...deviceSettings.values, hideToolCalls }, deviceSettings.revision)
+              .then((saved) => {
+                if (!saved) {
+                  toast.show("设备显示设置已变更，正在重新加载。", { variant: "warning" });
+                  void deviceSettings.reload();
+                }
+              })
+              .catch((failure) => {
+                toast.error(formatBotRpcError(failure, "更新显示设置失败，请稍后重试。"));
+              });
+          }}
         />
       </SettingsCard>
     </SettingsSection>

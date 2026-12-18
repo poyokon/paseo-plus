@@ -1,10 +1,10 @@
 import { HandoffModal } from "./handoff-modal";
 import type { PluginTheme } from "@getpaseo/plugin";
-import type { PluginHostProps } from "@getpaseo/plugin/client";
+import { useSettings, type PluginHostProps } from "@getpaseo/plugin/client";
 import { copyText, FlatList, Icon, Markdown, ScrollView, StreamedText, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import { Component, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ActivityIndicator, Platform, Pressable, Text, View, type FlatList as NativeFlatList } from "react-native";
-import { BOT_MAX_OPEN_THREADS, botProviderModel, getOpenBotThreads, isActiveBotAgent, type BotRecord, type BotThreadRef } from "../../shared/bots";
+import { BOT_MAX_OPEN_THREADS, botProviderModel, botsDeviceSettings, getOpenBotThreads, isActiveBotAgent, type BotRecord, type BotThreadRef } from "../../shared/bots";
 import { QUICK_CHOICES_BLOCK_KIND, QUICK_CHOICES_TIMELINE_VERSION } from "../../shared/quick-choices";
 import { RICH_REPLY_BLOCK_KIND, RICH_REPLY_TIMELINE_VERSION } from "../../shared/rich-reply";
 import { ConversationCard } from "../factory/conversation-card";
@@ -17,7 +17,7 @@ import { BotAvatar, BotIdentity, useBotAgent } from "./inbox-pane";
 import { ThreadPreview, type OpenAgent } from "./inspector-pane";
 import { formatBotRpcError, threadDisplayTitle, transitionBotRuntime } from "./model";
 import { useBotThread, type Bots } from "./store";
-import { contextUsage, displayRows, hasUnread, latestActivity, messageSegments, type BotHandle, type TimelineRow } from "./timeline";
+import { contextUsage, filterChatRows, hasUnread, latestActivity, messageSegments, type BotHandle, type TimelineRow } from "./timeline";
 
 class CardBoundary extends Component<{ children: ReactNode; fallback: ReactNode }, { failed: boolean }> {
   state = { failed: false };
@@ -200,7 +200,7 @@ function TopicPill({ thread, index, botName, botAccent, hostId, theme, selected,
     onPress={onSelect}
     style={({ pressed }) => ({
       flexDirection: "row", alignItems: "center", gap: 6,
-      paddingHorizontal: 10, paddingVertical: 5, minHeight: 30, maxWidth: 200,
+      paddingHorizontal: 10, paddingVertical: 6, minHeight: 34, maxWidth: 200,
       borderRadius: 999,
       borderWidth: 1,
       borderColor: selected ? alphaHex(botAccent, 0.7) : colors.border,
@@ -227,6 +227,10 @@ export function ChatPane({ bot, hostId, handle, agentId, surface, visible, markR
   creatingThread?: boolean;
 }) {
   const { theme } = surface;
+  const toast = useToast();
+  const deviceSettings = useSettings(botsDeviceSettings);
+  const hideToolCalls = deviceSettings.status === "ready" ? deviceSettings.values.hideToolCalls : false;
+  const compactHeader = Boolean(onBack);
   const viewedAgentId = agentId !== undefined ? agentId : bot.activeAgentId;
   const draftKey = viewedAgentId ?? "empty";
   const draftsRef = useRef<Map<string, { text: string; version: number }>>(new Map());
@@ -239,9 +243,24 @@ export function ChatPane({ bot, hostId, handle, agentId, surface, visible, markR
   const threadLastReadAt = currentThread ? (currentThread.lastReadAt ?? currentThread.createdAt) : bot.lastReadAt;
   const thread = useBotThread(handle);
   const snapshot = useBotAgent(handle?.id ?? null, hostId);
-  const rows = useMemo(() => displayRows(thread.timeline.rows).filter(({ item }) =>
-    item.type === "user_message" || item.type === "assistant_message" || item.type === "tool_call" ||
-    item.type === "error" || item.type === "notification"), [thread.timeline.rows]);
+  const { rows, hiddenToolCount } = useMemo(
+    () => filterChatRows(thread.timeline.rows, hideToolCalls),
+    [thread.timeline.rows, hideToolCalls],
+  );
+  function toggleHideToolCalls() {
+    if (deviceSettings.status !== "ready" || deviceSettings.saving) return;
+    const next = !deviceSettings.values.hideToolCalls;
+    void deviceSettings.save({ ...deviceSettings.values, hideToolCalls: next }, deviceSettings.revision)
+      .then((saved) => {
+        if (!saved) {
+          toast.show("显示设置已在其他位置更新，正在重新加载。", { variant: "warning" });
+          void deviceSettings.reload();
+        }
+      })
+      .catch((failure) => {
+        toast.error(formatBotRpcError(failure, "更新工具调用显示设置失败"));
+      });
+  }
   const lastAssistant = rows.findLast(({ item }) => item.type === "assistant_message");
   const activity = latestActivity(lastAssistant?.timestamp, snapshot?.lastActivityAt);
   const [prevAgentId, setPrevAgentId] = useState(viewedAgentId);
@@ -287,12 +306,17 @@ export function ChatPane({ bot, hostId, handle, agentId, surface, visible, markR
   }, [visible, atTail, thread.loading, thread.error, activity, bot.id, viewedAgentId, threadLastReadAt, markRead]);
 
   return <View style={{ flex: 1, minWidth: 0, minHeight: 0 }}>
-    <View style={{ padding: 12, gap: 8, borderBottomWidth: 1, borderColor: theme.colors.border }}>
-      <View style={{ ...row, flexWrap: "nowrap", minWidth: 0 }}>
-        {onBack && <Button theme={theme} size="sm" variant="ghost" label="列表" icon="PanelLeft"
+    <View style={{ padding: compactHeader ? 10 : 12, gap: compactHeader ? 6 : 8, borderBottomWidth: 1, borderColor: theme.colors.border, flexShrink: 0 }}>
+      <View style={{ ...row, flexWrap: "nowrap", minWidth: 0, gap: compactHeader ? 6 : 8 }}>
+        {onBack && <Button theme={theme} size="sm" variant="ghost" label="" icon="ChevronLeft"
           accessibilityLabel="返回收件箱" onPress={onBack} />}
         <BotIdentity bot={bot} theme={theme} roleLines={1} />
-        <View style={{ ...row, flexWrap: "nowrap", gap: 4, flexShrink: 0 }}>
+        <View style={{ ...row, flexWrap: "nowrap", gap: compactHeader ? 2 : 4, flexShrink: 0 }}>
+          <Button theme={theme} label="" size="sm" variant="ghost" icon={hideToolCalls ? "EyeOff" : "Terminal"}
+            accessibilityLabel={hideToolCalls ? "显示工具调用信息" : "隐藏工具调用信息"}
+            selected={hideToolCalls}
+            disabled={deviceSettings.status !== "ready" || deviceSettings.saving}
+            onPress={toggleHideToolCalls} />
           <Button theme={theme} label="" size="sm" variant="ghost" icon="Pencil" accessibilityLabel="编辑 Bot" onPress={onEdit} />
           {open && <Button theme={theme} label="" size="sm" variant="ghost" icon="ExternalLink" accessibilityLabel="打开原生会话" onPress={open} />}
           <Button theme={theme} label="" size="sm" variant="ghost" icon="PanelRight"
@@ -324,6 +348,7 @@ export function ChatPane({ bot, hostId, handle, agentId, surface, visible, markR
     </View>
     {(openThreads.length > 0 || onCreateThread) && <View style={{
       flexDirection: "row", alignItems: "center",
+      flexShrink: 0, minHeight: 46,
       borderBottomWidth: 1, borderColor: theme.colors.border,
       backgroundColor: theme.colors.surface0,
     }}>
@@ -347,7 +372,7 @@ export function ChatPane({ bot, hostId, handle, agentId, surface, visible, markR
             onPress={onCreateThread}
             style={({ pressed }) => ({
               flexDirection: "row", alignItems: "center", gap: 4,
-              paddingHorizontal: 10, paddingVertical: 5, minHeight: 30,
+              paddingHorizontal: 10, paddingVertical: 6, minHeight: 34,
               borderRadius: 999,
               borderWidth: 1, borderStyle: "dashed", borderColor: theme.colors.border,
               backgroundColor: pressed ? theme.colors.surface2 : "transparent",
@@ -392,6 +417,11 @@ export function ChatPane({ bot, hostId, handle, agentId, surface, visible, markR
         </View>}
       </View>}
       ListEmptyComponent={thread.loading ? <Notice theme={theme} message="正在读取消息…" />
+        : hiddenToolCount > 0 ? <Notice theme={theme} message={`已隐藏 ${hiddenToolCount} 条工具调用信息，可点击右上角按钮恢复显示。`}>
+          <Button theme={theme} size="sm" label="显示工具调用"
+            disabled={deviceSettings.status !== "ready" || deviceSettings.saving}
+            onPress={toggleHideToolCalls} />
+        </Notice>
         : !thread.error ? <View style={{ width: "100%", maxWidth: 420, alignSelf: "center", marginTop: 24 }}>
           <Card theme={theme} color={bot.avatar.accent}>
             <BotIdentity bot={bot} theme={theme} />
