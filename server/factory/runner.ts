@@ -1,4 +1,4 @@
-import { isExcludedBotSession } from "../../shared/bots";
+import { BOT_ID_METADATA_KEY, allowsBotProject, isExcludedBotSession, type BotRecord } from "../../shared/bots";
 import type { FactoryBotsBridge } from "../bots/autonomy";
 import { createWorktreeManager, type FactoryCleanupTarget } from "../worktrees/service";
 import { createHash, randomUUID } from "node:crypto";
@@ -160,6 +160,7 @@ import {
 } from "./state-machine";
 import { FactoryStore } from "./store";
 import {
+  BOT_SCOPE_DENIED,
   FACTORY_TOOL_NAMES,
   type ConversationAction,
   type FactoryArchiveRunsResult,
@@ -750,6 +751,7 @@ export class FactoryRunner {
               skipPlanConfirm: true,
             },
             paseo,
+            params.scopeBot ? { scopeBot: params.scopeBot } : undefined,
           ),
         onGetStatus: async (runId) => {
           await this.ensureLoaded();
@@ -2451,17 +2453,24 @@ export class FactoryRunner {
     }
   }
 
-  async startRun(input: FactoryStartRunInput, paseo: PaseoApi): Promise<FactoryRun> {
+  async startRun(
+    input: FactoryStartRunInput,
+    paseo: PaseoApi,
+    options?: { scopeBot?: Pick<BotRecord, "id" | "scope"> },
+  ): Promise<FactoryRun> {
     this.assertOpen();
     const normalized = { ...input, prTitle: FactoryPrTitleSchema.optional().parse(input.prTitle) };
     const launchKey = conversationLaunchKey(normalized);
-    return this.conversationLaunches.run(launchKey, () => this.startRunInternal(normalized, paseo, launchKey));
+    return this.conversationLaunches.run(launchKey, () =>
+      this.startRunInternal(normalized, paseo, launchKey, options?.scopeBot),
+    );
   }
 
   private async startRunInternal(
     input: FactoryStartRunInput,
     paseo: PaseoApi,
     launchKey: string | null,
+    scopeBotHint?: Pick<BotRecord, "id" | "scope">,
   ): Promise<FactoryRun> {
     await this.ensureWritable();
     this.bindPaseo(paseo);
@@ -2569,6 +2578,36 @@ export class FactoryRunner {
         baseBranch: input.baseBranch,
         envTemplates: {},
       });
+    }
+
+    const scopeBotId = input.originBotId?.trim() || scopeBotHint?.id;
+    const scopeBot = scopeBotId ? await this.bots?.resolveActiveAgentForBot(scopeBotId) : undefined;
+    if (scopeBotId && !scopeBot) {
+      throw new Error("无法确认当前 Bot 会话的归属或项目范围，请通过该 Bot 的最新会话重试。");
+    }
+    if (scopeBot && scopeBot.scope.mode !== "all_projects") {
+      for (const spec of specs) {
+        const projectId = spec.projectId?.trim() || null;
+        if (projectId !== null) {
+          if (!allowsBotProject(scopeBot.scope, projectId)) {
+            throw new Error(BOT_SCOPE_DENIED);
+          }
+          continue;
+        }
+        const workspaceId = spec.workspaceId?.trim();
+        const workspace = workspaceId
+          ? await paseo?.workspaces?.ref(workspaceId)?.refresh().catch(() => null)
+          : null;
+        if (!workspace || workspace.id !== workspaceId) {
+          throw new Error("无法确认当前会话所属工作区，无法发起工厂任务。");
+        }
+        if (
+          workspace.metadata?.[BOT_ID_METADATA_KEY] !== scopeBot.id &&
+          !allowsBotProject(scopeBot.scope, workspace.projectId?.trim() || null)
+        ) {
+          throw new Error(BOT_SCOPE_DENIED);
+        }
+      }
     }
 
     if (!input.requirement.trim()) throw new Error("请提供文字需求");
