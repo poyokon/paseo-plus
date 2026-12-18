@@ -146,6 +146,7 @@ function assertNotMerged(run: FactoryRun): void {
 }
 
 function invalidateStaleEvidence(run: FactoryRun): void {
+  delete run.remoteActivity;
   run.build = null;
   run.diffStats = null;
   run.checkRuns = [];
@@ -779,6 +780,7 @@ export function recordReview(
   }
   const parsed = FactoryReviewReportSchema.parse(reviewReport);
   const next = cloneNext(run, nowIso);
+  delete next.remoteActivity;
   next.review = parsed;
   next.lastError = null;
   if (parsed.verdict === "rework" && parsed.blockers.length > 0 && run.reworkRound < run.maxRework) {
@@ -926,6 +928,7 @@ export function completeDelivery(
   }
   const next = cloneNext(run, nowIso);
   next.delivery = parsed;
+  next.remoteActivity = undefined;
   if (parsed.repos && parsed.repos.length > 0 && next.repos.length > 0) {
     const byProject = new Map(parsed.repos.map((item) => [item.projectId, item]));
     next.repos = next.repos.map((repo) => {
@@ -965,6 +968,7 @@ export function discardRun(
   const next = cloneNext(run, nowIso);
   next.phase = "canceled";
   next.status = "canceled";
+  delete next.remoteActivity;
   next.activeSlot = null;
   next.activeAgentId = null;
   next.completedAt = nowIso;
