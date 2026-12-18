@@ -35,6 +35,7 @@ function compileTsx(relativePath: string) {
 
 const loadCompat = compileTsx("../ui/composer-pill-compat.ts");
 const loadPills = compileTsx("./pills.tsx");
+const loadSettings = compileTsx("./settings-screen.tsx");
 
 function createPillsModule(withDeclarativeUi: boolean) {
   const uiModule = {
@@ -227,4 +228,44 @@ test("legacy mountFingerprintPills requests page limit 200, keeps stable Popover
   emitAgentUpdate?.({ type: "agent_update", payload: { kind: "upsert", agent: { ...agent, status: "running" } } });
   assert.equal(updates.length >= 1, true);
   assert.equal(updates.at(-1)?.behavior?.Content, initialContent);
+});
+
+test("settings helpers pick the next unused catalog model and clamp effort", () => {
+  const settingsExports: Record<string, unknown> = {};
+  loadSettings(settingsExports, (id) => {
+    if (id === "react") return React;
+    if (id === "react/jsx-runtime") return jsxRuntime;
+    if (id === "react-native") return { TextInput: () => null, View: () => null };
+    if (id === "@tanstack/react-query") return { useQuery: () => ({}) };
+    if (id === "@getpaseo/plugin/client") return { usePaseo: () => ({}), useSettings: () => ({}) };
+    if (id === "@getpaseo/plugin/client/ui") return {};
+    if (id === "../../shared/fingerprint") return sharedModule;
+    if (id === "../../shared/next-prompt") return { NextPromptBackendSchema: { options: ["antigravity-cli", "codex-cli", "openai-compatible"] } };
+    if (id === "../ui/primitives" || id === "../ui/settings-page") return {};
+    throw new Error(`Unexpected settings import: ${id}`);
+  });
+  const { pickNextTarget, supportedEffortsFor, resolveEffortFor } = settingsExports as {
+    pickNextTarget: (catalog: unknown, existing: unknown[]) => { backend: string; model: string; effort: string };
+    supportedEffortsFor: (model: unknown) => string[];
+    resolveEffortFor: (model: unknown, current: string) => string;
+  };
+  const catalog = {
+    antigravity: [
+      { id: "m-b", isDefault: false, thinkingOptions: [{ id: "high" }, { id: "xhigh" }] },
+      { id: "m-a", isDefault: true, thinkingOptions: [{ id: "low" }, { id: "medium" }] },
+    ],
+    codex: [{ id: "c-1", isDefault: true }],
+  };
+  assert.deepEqual(supportedEffortsFor(catalog.antigravity[0]), ["high"]);
+  assert.equal(resolveEffortFor(catalog.antigravity[0], "low"), "high");
+  const first = pickNextTarget(catalog, []);
+  assert.equal(first.backend, "antigravity-cli");
+  assert.equal(first.model, "m-a");
+  assert.equal(first.effort, "low");
+  const second = pickNextTarget(catalog, [first]);
+  assert.equal(second.model, "m-b");
+  assert.equal(second.effort, "high");
+  const third = pickNextTarget(catalog, [first, second]);
+  assert.equal(third.backend, "codex-cli");
+  assert.equal(third.model, "c-1");
 });
