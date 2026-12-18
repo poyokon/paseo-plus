@@ -1,8 +1,8 @@
-import { usePaseo, type PluginOpenScreenInput, type PluginScreenProps } from "@getpaseo/plugin/client";
-import { Modal } from "@getpaseo/plugin/client/ui";
+import { usePaseo, useSettings, type PluginClientContext, type PluginOpenScreenInput, type PluginScreenProps } from "@getpaseo/plugin/client";
+import { Modal, ScrollView } from "@getpaseo/plugin/client/ui";
 import { useState } from "react";
 import { Text, View } from "react-native";
-import { botDraftSchema } from "../../shared/bots";
+import { botDraftSchema, botsSettings } from "../../shared/bots";
 import { FACTORY_SCREEN_ID } from "../../shared/factory";
 import { useFactoryFeed } from "../factory/store";
 import { Button, Notice, row } from "../ui/primitives";
@@ -12,14 +12,30 @@ import { ChatPane } from "./chat-pane";
 import { botRuns, InboxPane } from "./inbox-pane";
 import { InspectorPane } from "./inspector-pane";
 import { newBotDraft, sortBots } from "./model";
+import { BotsSection } from "./sidebar-section";
 import { useBotHandle, useBots } from "./store";
 
 type OpenScreen = (input: PluginOpenScreenInput) => void;
 type Editor = "create" | "adopt" | "edit" | null;
 
-export function BotsScreen(props: PluginScreenProps & { openScreen: OpenScreen }) {
-  const { params } = props;
-  return <BotsRoom key={JSON.stringify([props.host.id, params.botId, params.action, params.agentId])} {...props} />;
+type BotsScreenProps = PluginScreenProps & Pick<PluginClientContext, "openScreen" | "workspaceLayout" | "openSettings">;
+
+export function BotsScreen(props: BotsScreenProps) {
+  const { host, params, theme, navigation, openScreen, openSettings, workspaceLayout } = props;
+  const settings = useSettings(botsSettings);
+  const store = useBots();
+  const key = JSON.stringify([host.id, params.botId, params.action, params.agentId]);
+  if (params.view === "chatroom" ||
+      (params.view !== "manage" && settings.status === "ready" && settings.values.openMode === "chatroom")) {
+    return <BotsRoom key={key} {...props} />;
+  }
+  return <ScrollView style={{ flex: 1, backgroundColor: theme.colors.surface0 }}
+    contentContainerStyle={{ padding: 16, gap: 12, width: "100%", maxWidth: 720, alignSelf: "center" }}>
+    <Text style={{ color: theme.colors.foreground, fontSize: 20, fontWeight: "700" }}>Bot 管理台</Text>
+    <BotsSection key={key} theme={theme} store={store} openScreen={openScreen} workspaceLayout={workspaceLayout}
+      open={navigation && ((agentId, serverId) => navigation.openAgent({ agentId, serverId }))}
+      management={{ action: params.action, agentId: params.agentId, openSettings: () => openSettings("bots") }} />
+  </ScrollView>;
 }
 
 function BotsRoom({ params, theme, layout, host, navigation, openScreen }: PluginScreenProps & { openScreen: OpenScreen }) {

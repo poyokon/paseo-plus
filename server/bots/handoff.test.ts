@@ -39,6 +39,7 @@ async function fixture(t: TestContext) {
       timeline: { refetch: async () => ({ entries: [{ item: { type: "user_message", text: "Keep context. Bearer synthetic-secret" } }] }) },
       archive: async () => { archived.push(id); },
     }) },
+    projects: { list: async () => ({ projects: [] }) },
     workspaces: {
       create: async (input: { workspaceId: string; metadata: Record<string, string> }) => ({ id: input.workspaceId, metadata: input.metadata }),
       ref: () => ({ refresh: async () => null, agents: { create: async (input: typeof created[number]) => {

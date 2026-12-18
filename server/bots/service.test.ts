@@ -1,5 +1,6 @@
+import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rename, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rename, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test, type TestContext } from "node:test";
@@ -9,7 +10,7 @@ const loader = registerLocalTs();
 after(() => loader.deregister());
 const { BotService, registerBots } = await import("./service");
 const { BotStore } = await import("./store");
-const { BOT_ID_METADATA_KEY, botDraftSchema } = await import("../../shared/bots");
+const { BOT_ID_METADATA_KEY, botDraftSchema, botsSettings } = await import("../../shared/bots");
 type Paseo = Parameters<InstanceType<typeof BotService>["ensure"]>[1];
 
 const draft = botDraftSchema.parse({
@@ -22,8 +23,9 @@ const draft = botDraftSchema.parse({
 
 function mockHost() {
   const workspaces = new Map<string, {
-    id: string; projectId: string; archivingAt?: string; metadata?: Record<string, unknown>; source?: { path: string };
+    id: string; projectId: string; archivingAt?: string; metadata?: Record<string, unknown>; source?: { path: string; projectId?: string };
   }>([["project-workspace", { id: "project-workspace", projectId: "allowed" }]]);
+  const projects = [{ projectId: "allowed", projectRootPath: "/allowed" }];
   const agents = new Map<string, {
     id: string; workspaceId: string; status: string; archivedAt?: string; activeTurn?: object;
     metadata: Record<string, unknown>; labels?: Record<string, string>; timeline: string[];
@@ -49,6 +51,7 @@ function mockHost() {
         reload: async () => { calls.reload++; return { agent: agents.get(id) }; },
       }),
     },
+    projects: { list: async () => ({ projects }) },
     workspaces: {
       ref: (id: string) => ({
         refresh: async () => workspaces.get(id) ?? null,
@@ -62,16 +65,21 @@ function mockHost() {
           },
         },
       }),
-      create: async (input: { workspaceId: string; metadata: Record<string, unknown>; source: { path: string } }) => {
+      create: async (input: { workspaceId: string; metadata: Record<string, unknown>; source: { path: string; projectId?: string } }) => {
         calls.workspaces++;
-        const workspace = { id: input.workspaceId, projectId: "home", metadata: input.metadata, source: input.source };
+        let projectId = input.source.projectId;
+        if (!projectId) {
+          projectId = `directory-project-${projects.length}`;
+          projects.push({ projectId, projectRootPath: input.source.path });
+        }
+        const workspace = { id: input.workspaceId, projectId, metadata: input.metadata, source: input.source };
         workspaces.set(workspace.id, workspace);
         return workspace;
       },
     },
   };
   return {
-    paseo: api as unknown as Paseo, agents, workspaces, calls,
+    paseo: api as unknown as Paseo, agents, workspaces, projects, calls,
     failMetadata: (error: Error) => { metadataError = error; },
     onAgentCreate: (callback?: () => Promise<void>) => { afterCreate = callback; },
   };
@@ -109,12 +117,70 @@ test("selected scope rejects an out-of-scope default and reuses home for replace
   const first = await service.ensure(bot.id, paseo);
   assert.match(first.workspaceId, /^wks_[a-f0-9]{16}$/);
   assert.match(first.agentId, /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-8[a-f0-9]{3}-[a-f0-9]{12}$/);
-  assert.equal(workspaces.get(first.workspaceId)?.source?.path, join(root, "bots", bot.id, "home"));
+  assert.equal(workspaces.get(first.workspaceId)?.source?.path, join(root, "bots"));
   agents.delete(first.agentId);
   const next = await service.ensure(bot.id, paseo);
   assert.equal(next.workspaceId, first.workspaceId);
   assert.notEqual(next.agentId, first.agentId);
   assert.equal(calls.workspaces, 1);
+});
+
+const homeDraft = { ...draft, scope: { mode: "home_only", projectIds: [] } } as const;
+
+test("concurrent first opens create one shared project and use Bot subdirectories thereafter", async (t) => {
+  const { service, paseo, workspaces, projects, root } = await fixture(t);
+  const first = await service.create(botDraftSchema.parse(homeDraft));
+  const second = await service.create(botDraftSchema.parse(homeDraft));
+  const [a, b] = await Promise.all([service.ensure(first.id, paseo), service.ensure(second.id, paseo)]);
+  const firstWorkspace = workspaces.get(a.workspaceId)!;
+  const secondWorkspace = workspaces.get(b.workspaceId)!;
+  assert.notEqual(a.workspaceId, b.workspaceId);
+  assert.equal(projects.length, 2);
+  assert.deepEqual(firstWorkspace.source, { kind: "directory", path: join(root, "bots") });
+  assert.deepEqual(secondWorkspace.source, {
+    kind: "directory", path: join(root, "bots", second.id), projectId: firstWorkspace.projectId,
+  });
+  assert.equal(firstWorkspace.projectId, secondWorkspace.projectId);
+});
+
+test("a configured project takes precedence over the root project", async (t) => {
+  const { store, paseo, root, projects, workspaces } = await fixture(t);
+  const workspaceRoot = join(await realpath(root), "custom", "bots");
+  projects.push({ projectId: "automatic", projectRootPath: workspaceRoot });
+  const service = new BotService(store, { readSettings: async () => botsSettings.schema.parse({ workspaceRoot, projectId: "allowed" }) });
+  const bot = await service.create(botDraftSchema.parse(homeDraft));
+  const opened = await service.ensure(bot.id, paseo);
+  assert.deepEqual(workspaces.get(opened.workspaceId)?.source, {
+    kind: "directory", path: join(workspaceRoot, bot.id), projectId: "allowed",
+  });
+  assert.equal(projects.length, 2);
+});
+
+test("a custom root rejects relative paths and symlink ancestors before workspace creation", async (t) => {
+  const { store, paseo, root, calls } = await fixture(t);
+  const canonical = await realpath(root);
+  const link = join(canonical, "link");
+  await symlink(canonical, link);
+  for (const [workspaceRoot, message] of [["relative/bots", /绝对路径/], [join(link, "bots"), /普通目录/]] as const) {
+    const service = new BotService(store, { readSettings: async () => botsSettings.schema.parse({ workspaceRoot }) });
+    const bot = await service.create(botDraftSchema.parse(homeDraft));
+    await assert.rejects(service.ensure(bot.id, paseo), message);
+  }
+  assert.equal(calls.workspaces, 0);
+});
+
+test("a legacy home workspace is reused before reading new placement settings", async (t) => {
+  const { store, paseo, workspaces, calls, root } = await fixture(t);
+  const service = new BotService(store, { readSettings: async () => { throw new Error("unexpected settings read"); } });
+  const bot = await service.create(botDraftSchema.parse(homeDraft));
+  const hash = createHash("sha256").update(JSON.stringify(["bot-home", bot.id])).digest("hex");
+  const workspaceId = `wks_${hash.slice(0, 16)}`;
+  workspaces.set(workspaceId, {
+    id: workspaceId, projectId: "legacy", source: { path: join(root, "bots", bot.id, "home") },
+    metadata: { [BOT_ID_METADATA_KEY]: bot.id },
+  });
+  assert.equal((await service.ensure(bot.id, paseo)).workspaceId, workspaceId);
+  assert.equal(calls.workspaces, 0);
 });
 
 test("home-only ignores a project default and all-projects accepts one", async (t) => {

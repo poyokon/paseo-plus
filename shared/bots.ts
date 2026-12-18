@@ -1,6 +1,20 @@
-import { defineRpc, defineSubscription } from "@getpaseo/plugin";
+import { defineRpc, defineSettings, defineSubscription } from "@getpaseo/plugin";
 import { z } from "zod";
 import { FACTORY_RUN_LABEL, FACTORY_SLOT_LABEL } from "./factory";
+
+export const botsSettings = defineSettings({
+  id: "bots",
+  scope: "host",
+  version: 1,
+  schema: z.object({
+    openMode: z.enum(["native", "chatroom"]).default("native"),
+    workspaceRoot: z.string().trim().default(""),
+    projectId: z.string().trim().nullable().default(null),
+  }),
+});
+
+export const DEFAULT_BOTS_SETTINGS = botsSettings.schema.parse({});
+export type BotsSettingsValues = typeof DEFAULT_BOTS_SETTINGS;
 
 export const BOT_ID_METADATA_KEY = "paseo-plus.bot-id";
 export const BOT_HANDOFF_METADATA_KEY = "paseo-plus.bot-handoff";

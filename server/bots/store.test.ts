@@ -30,10 +30,10 @@ test("serializes concurrent writes and recovers the queue after rejection", asyn
   })));
   assert.equal((await new BotStore(file, root).read()).length, 16);
   assert.equal(JSON.parse(await readFile(file, "utf8")).version, 1);
-  assert.equal((await lstat(await store.home("bot-123"))).mode & 0o777, 0o700);
-  await assert.rejects(store.home("../escape"));
+  assert.equal((await lstat((await store.workspaceDir("bot-123")).botDir)).mode & 0o777, 0o700);
+  await assert.rejects(store.workspaceDir("../escape"));
   await symlink(root, join(root, "bots", "symlink"));
-  await assert.rejects(store.home("symlink"), /普通目录/);
+  await assert.rejects(store.workspaceDir("symlink"), /普通目录/);
 });
 
 test("corrupt and unsupported files report an error and stay intact", async (t) => {
