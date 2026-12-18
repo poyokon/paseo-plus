@@ -19,6 +19,8 @@ const {
   openOrUpdatePr,
   preflightPrMerge,
   reconcileInterruptedGitRun,
+  reconcileRemoteDelivery,
+  RemoteDeliveryDriftError,
   resolveProjectRepoRoot,
 } = await import("./delivery");
 const { FACTORY_WORKSPACE_OWNER_KEY, WorkspacePrepError } = await import("./workspace-prep");
@@ -2630,4 +2632,147 @@ test("reviewed PR updates use each repository's evidence and leave an unchanged 
   await assert.rejects(api.deliver(5, { api: { ...latest, requirementRevision: 4 } }), /精确构建与复核证据/);
   assert.equal((await api.deliver(5, { api: latest })).commitSha, latest.headSha);
   assert.deepEqual(repos.map((repo) => repo.readPushes()), [3, 1]);
+});
+
+test("reconcileRemoteDelivery classifies head SHA drift as RemoteDeliveryDriftError without relaxing other checks", async () => {
+  const expectedSha = "49376d0a" + "1".repeat(32);
+  const actualSha = "7e611764" + "2".repeat(32);
+  const priorSha = "12345678" + "3".repeat(32);
+  const mergeSha = "9abcdef0" + "4".repeat(32);
+  const intent: import("../../shared/factory").FactoryRemoteDeliveryIntent = {
+    projectId: "api",
+    workspaceId: "ws-api",
+    cwd: "/tmp/ws-api",
+    projectCwd: "/tmp/repo-api",
+    branch: "factory/api",
+    baseSha: "a".repeat(40),
+    targetBranch: "main",
+    headSha: expectedSha,
+    step: "create",
+    requirementRevision: 1,
+    platform: "github",
+    host: "github.com",
+    slug: "org/api",
+    prNumber: 99,
+  };
+  const validPr = () => ({
+    number: 99,
+    html_url: "https://github.com/org/api/pull/99",
+    state: "open",
+    merged: false,
+    merged_at: null,
+    merge_commit_sha: null,
+    head: { ref: "factory/api", sha: expectedSha, repo: { full_name: "org/api" } },
+    base: { ref: "main", sha: "a".repeat(40), repo: { full_name: "org/api" } },
+  });
+  const makeExec = (pr: unknown, tip = `${expectedSha}\trefs/heads/factory/api`): DeliveryCommandRunner =>
+    async (command, args) => {
+      if (command === "git" && args.includes("get-url")) {
+        return { stdout: "https://github.com/org/api.git", stderr: "" };
+      }
+      if (command === "git" && args.includes("ls-remote")) {
+        return { stdout: tip, stderr: "" };
+      }
+      assert.equal(command, "gh");
+      return { stdout: JSON.stringify(pr), stderr: "" };
+    };
+
+  await assert.rejects(
+    reconcileRemoteDelivery(intent, makeExec({ ...validPr(), head: { ...validPr().head, sha: actualSha } })),
+    (error: unknown) => {
+      assert.ok(error instanceof RemoteDeliveryDriftError);
+      assert.equal(error.code, "REMOTE_HEAD_DRIFT");
+      assert.equal(error.prNumber, 99);
+      assert.equal(error.expectedHeadSha, expectedSha);
+      assert.equal(error.actualHeadSha, actualSha);
+      assert.match(error.message, /提交无法核实/);
+      assert.match(error.message, /#99/);
+      assert.match(error.message, /49376d0a/);
+      assert.match(error.message, /7e611764/);
+      return true;
+    },
+  );
+
+  await assert.rejects(
+    reconcileRemoteDelivery(intent, makeExec({ ...validPr(), head: { ...validPr().head, sha: undefined } })),
+    (error: unknown) => {
+      assert.ok(error instanceof RemoteDeliveryDriftError);
+      assert.equal(error.actualHeadSha, undefined);
+      assert.match(error.message, /提交无法核实/);
+      assert.match(error.message, /未知/);
+      return true;
+    },
+  );
+
+  await assert.rejects(
+    reconcileRemoteDelivery(
+      intent,
+      makeExec({
+        ...validPr(),
+        state: "closed",
+        merged: true,
+        merged_at: NOW,
+        merge_commit_sha: mergeSha,
+        head: { ...validPr().head, sha: actualSha },
+      }),
+    ),
+    (error: unknown) => {
+      assert.ok(error instanceof RemoteDeliveryDriftError);
+      assert.equal(error.code, "REMOTE_HEAD_DRIFT");
+      return true;
+    },
+  );
+
+  const prevResult = await reconcileRemoteDelivery(
+    { ...intent, step: "update", previousHeadSha: priorSha },
+    makeExec({ ...validPr(), head: { ...validPr().head, sha: priorSha } }, `${priorSha}\trefs/heads/factory/api`),
+  );
+  assert.equal(prevResult?.previousHead, true);
+
+  const nonDriftPrChecks: Array<[string, unknown]> = [
+    ["null PR", null],
+    ["number mismatch", { ...validPr(), number: 100 }],
+    ["url mismatch", { ...validPr(), html_url: "https://github.com/org/other/pull/99" }],
+    ["head repo mismatch", { ...validPr(), head: { ...validPr().head, repo: { full_name: "fork/api" } } }],
+    ["base repo mismatch", { ...validPr(), base: { ...validPr().base, repo: { full_name: "fork/api" } } }],
+    ["head ref mismatch", { ...validPr(), head: { ...validPr().head, ref: "factory/other" } }],
+    ["base ref mismatch", { ...validPr(), base: { ...validPr().base, ref: "develop" } }],
+  ];
+  for (const [label, badPr] of nonDriftPrChecks) {
+    await assert.rejects(
+      reconcileRemoteDelivery(intent, makeExec(badPr)),
+      (error: unknown) => {
+        assert.equal(error instanceof RemoteDeliveryDriftError, false, label);
+        assert.match((error as Error).message, /^已有 PR 的仓库、源分支、目标或提交无法核实，请人工核对$/, label);
+        return true;
+      },
+    );
+  }
+
+  await assert.rejects(
+    reconcileRemoteDelivery(intent, makeExec({ ...validPr(), state: "closed", merged: false })),
+    (error: unknown) => {
+      assert.equal(error instanceof RemoteDeliveryDriftError, false);
+      assert.match((error as Error).message, /已关闭或合并证据不足/);
+      return true;
+    },
+  );
+
+  await assert.rejects(
+    reconcileRemoteDelivery(intent, makeExec({ ...validPr(), state: "closed", merged: true, merge_commit_sha: null })),
+    (error: unknown) => {
+      assert.equal(error instanceof RemoteDeliveryDriftError, false);
+      assert.match((error as Error).message, /已关闭或合并证据不足/);
+      return true;
+    },
+  );
+
+  await assert.rejects(
+    reconcileRemoteDelivery(intent, makeExec(validPr(), `${actualSha}\trefs/heads/factory/api`)),
+    (error: unknown) => {
+      assert.equal(error instanceof RemoteDeliveryDriftError, false);
+      assert.match((error as Error).message, /远端源分支 HEAD 已变化/);
+      return true;
+    },
+  );
 });

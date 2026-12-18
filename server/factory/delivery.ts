@@ -26,6 +26,23 @@ import {
 
 export type { PrCiStatusResult } from "./pr-ci";
 
+export class RemoteDeliveryDriftError extends Error {
+  readonly code = "REMOTE_HEAD_DRIFT" as const;
+  readonly prNumber: number;
+  readonly expectedHeadSha: string;
+  readonly actualHeadSha: string | undefined;
+
+  constructor(prNumber: number, expectedHeadSha: string, actualHeadSha: string | undefined) {
+    const expectedShort = expectedHeadSha.slice(0, 8);
+    const actualShort = actualHeadSha ? actualHeadSha.slice(0, 8) : "未知";
+    super(`PR #${prNumber} 远端 HEAD 已变化，提交无法核实（期望 ${expectedShort}，实际 ${actualShort}），请人工核对`);
+    this.name = "RemoteDeliveryDriftError";
+    this.prNumber = prNumber;
+    this.expectedHeadSha = expectedHeadSha;
+    this.actualHeadSha = actualHeadSha;
+  }
+}
+
 const execFileAsync = promisify(execFile);
 
 export type DeliveryCommandRunner = (
@@ -555,9 +572,12 @@ export async function reconcileRemoteDelivery(
       !url || !matchesPrUrl(url, remote, number) ||
       pr.head?.repo?.full_name?.toLowerCase() !== remote.slug.toLowerCase() ||
       pr.base?.repo?.full_name?.toLowerCase() !== remote.slug.toLowerCase() ||
-      pr.head?.ref !== intent.branch || pr.base?.ref !== intent.targetBranch ||
-      (!previousHead && prHead !== intent.headSha.toLowerCase())) {
+      pr.head?.ref !== intent.branch || pr.base?.ref !== intent.targetBranch) {
     throw new Error("已有 PR 的仓库、源分支、目标或提交无法核实，请人工核对");
+  }
+  const expectedHead = intent.headSha.toLowerCase();
+  if (!previousHead && prHead !== expectedHead) {
+    throw new RemoteDeliveryDriftError(number, expectedHead, prHead || undefined);
   }
   if (!previousHead && (pr.merged === true || pr.merged_at) && pr.state?.toLowerCase() === "closed" &&
       pr.merge_commit_sha && GIT_FULL_SHA_RE.test(pr.merge_commit_sha)) {

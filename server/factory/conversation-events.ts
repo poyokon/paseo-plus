@@ -38,7 +38,7 @@ const DELIVERY_AWAITING_MERGE_EVENT_KINDS: ReadonlySet<string> = new Set([
   "pr_awaiting_merge",
 ]);
 
-type DeliveryLifecycleState = "none" | "in_progress" | "blocked" | "awaiting_merge";
+type DeliveryLifecycleState = "none" | "in_progress" | "blocked" | "drifted" | "awaiting_merge";
 
 function readOriginAgentId(run: FactoryRun): string | null {
   if (typeof run.originAgentId !== "string") {
@@ -70,10 +70,21 @@ function currentReviewCycleEvents(events: readonly FactoryEvent[]): readonly Fac
 
 function readDeliveryLifecycleState(run: FactoryRun): DeliveryLifecycleState {
   const cycleEvents = currentReviewCycleEvents(run.events ?? []);
+  let driftReconciled = false;
   for (let index = cycleEvents.length - 1; index >= 0; index -= 1) {
     const kind = cycleEvents[index].kind;
     if (DELIVERY_BLOCKED_EVENT_KINDS.has(kind)) {
       return "blocked";
+    }
+    if (kind === "remote_delivery_reconciled") {
+      driftReconciled = true;
+      continue;
+    }
+    if (kind === "remote_head_drifted") {
+      if (!driftReconciled) {
+        return "drifted";
+      }
+      continue;
     }
     if (DELIVERY_AWAITING_MERGE_EVENT_KINDS.has(kind)) {
       return "awaiting_merge";
@@ -104,6 +115,9 @@ function classifyReviewReady(run: FactoryRun): ConversationNotificationEvent | n
   const deliveryState = readDeliveryLifecycleState(run);
   if (deliveryState === "blocked") {
     return "blocked";
+  }
+  if (deliveryState === "drifted") {
+    return "needs_decision";
   }
   if (deliveryState === "in_progress") {
     return null;

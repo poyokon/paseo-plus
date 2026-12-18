@@ -699,6 +699,49 @@ describe("auto-delivery PR/merge suppression and CI timeout/error/awaiting-merge
     );
   });
 
+  test("classifies remote_head_drifted as needs_decision and recovers awaiting_merge on reconciliation or newer pr_ready", () => {
+    const prReady = makeRun({
+      revision: 4,
+      stopAt: "pr",
+      autopilot: true,
+      phase: "review",
+      status: "ready",
+      checkRuns: [makeCheck("c1")],
+      review: makeReview(),
+      prUrl: "https://github.com/org/repo/pull/99",
+      events: [
+        makeEvent("review_ready", { phase: "review", slot: "reviewer", at: T1 }),
+        makeEvent("pr_ready", { phase: "review", slot: "host", at: T2 }),
+      ],
+    });
+    assert.equal(conversationEvent(undefined, prReady), "ready_for_acceptance");
+
+    const drifted = withAppendedEvent(
+      prReady,
+      makeEvent("remote_head_drifted", { phase: "review", slot: "host", at: T3, detail: "drift" }),
+    );
+    assert.equal(conversationEvent(prReady, drifted), "needs_decision");
+    assert.equal(conversationEvent(drifted, { ...drifted, revision: drifted.revision + 1 }), null);
+
+    const reconciled = withAppendedEvent(
+      drifted,
+      makeEvent("remote_delivery_reconciled", { phase: "review", slot: "host", at: T4 }),
+    );
+    assert.equal(conversationEvent(drifted, reconciled), "ready_for_acceptance");
+
+    const driftedAgain = withAppendedEvent(
+      reconciled,
+      makeEvent("remote_head_drifted", { phase: "review", slot: "host", at: T4, detail: "drift-2" }),
+    );
+    assert.equal(conversationEvent(reconciled, driftedAgain), "needs_decision");
+
+    const refreshedPrReady = withAppendedEvent(
+      driftedAgain,
+      makeEvent("pr_ready", { phase: "review", slot: "host", at: T4 }),
+    );
+    assert.equal(conversationEvent(driftedAgain, refreshedPrReady), "ready_for_acceptance");
+  });
+
   test("treats a conversation with missing stopAt as preview and fails closed on invalid stopAt", () => {
     const legacyBuilding = makeRun({
       stopAt: null,

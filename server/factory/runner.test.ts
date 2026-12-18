@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
 import { WorkspaceCreateRequestSchema } from "@getpaseo/protocol/messages";
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { registerLocalTs } from "../../test-support/local-ts.mjs";
@@ -6,6 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { setImmediate, setTimeout as delay } from "node:timers/promises";
+import { promisify } from "node:util";
 import type { PluginNotifications, PluginServerContext } from "@getpaseo/plugin/server";
 import type {
   FactoryRun,
@@ -58,6 +60,7 @@ const { ConversationNotificationQueue, createFileConversationNotificationStorage
 const { sanitizeSlug } = await import("./local-preview");
 const { NO_CHECK_RUNS_UNVERIFIED_NOTE, approvePlan, createRun, discardRun, markInterrupted, recordPlan, recordProgress } = await import("./state-machine");
 const { FactoryStore } = await import("./store");
+const { RemoteDeliveryDriftError, deliverRun } = await import("./delivery");
 const { registerFactory } = await import("./service");
 const { createFactoryTools } = await import("./tools");
 loader.deregister();
@@ -11622,3 +11625,361 @@ for (const [operation, result] of [
     assert.deepEqual(recovered.delivered.map(({ key }) => key), [fast.key, slow.key]);
   });
 }
+
+test("startup remote head drift keeps confirmed idle pr_ready runs ready with deduplicated events and records recovery", async (t) => {
+  const headSha = "49376d0a" + "1".repeat(32);
+  const driftedSha = "7e611764" + "2".repeat(32);
+  const timestamp = "2026-12-18T00:00:00.000Z";
+
+  for (const projectIds of [["api"], ["api", "web"]] as const) {
+    const dir = await makeTempDir(t);
+    const storePath = join(dir, "runs.json");
+    const targets = projectIds.map((projectId, order) => ({
+      projectId, projectName: projectId, alias: projectId, order,
+      workspaceId: `ws-${projectId}`, workspaceName: projectId,
+      cwd: join(dir, projectId), worktreeIsolated: true,
+      branch: `factory/${projectId}`, baseSha: "a".repeat(40), baseBranch: "main",
+    }));
+    const seed = createRun({
+      ...targets[0]!, id: `drift-${projectIds.length}`, requirement: "Keep PR ready", autopilot: true, stopAt: "pr",
+    }, timestamp);
+    const { manager: hostChecks } = createFakeHostChecks();
+    const intents = targets.map((repo, index) => ({
+      ...repo, slug: `org/${repo.projectId}`, host: "github.com", headSha,
+      platform: "github" as const, prNumber: 90 + index,
+      projectCwd: join(dir, `${repo.projectId}-project`), targetBranch: "main",
+      requirementRevision: seed.requirementRevision, step: "create" as const,
+    }));
+    const delivery: FactoryDelivery = projectIds.length === 1
+      ? {
+          mode: "push-pr", targetBranch: "main",
+          prUrl: `https://github.com/${intents[0]!.slug}/pull/${intents[0]!.prNumber}`,
+          prPlatform: "github", prNumber: intents[0]!.prNumber, commitSha: headSha,
+          merged: false, worktreeCleaned: false, summary: "PR #90 已就绪", at: timestamp,
+        }
+      : {
+          mode: "push-pr", targetBranch: null, prUrl: null, prPlatform: null, prNumber: null,
+          commitSha: null, merged: false, worktreeCleaned: false, summary: "2 个 PR 已就绪", at: timestamp,
+          repos: intents.map((intent, index) => ({
+            projectId: intent.projectId, projectName: intent.projectId, alias: intent.projectId,
+            branch: intent.branch, targetBranch: "main",
+            prUrl: `https://github.com/${intent.slug}/pull/${intent.prNumber}`,
+            prPlatform: "github" as const, prNumber: intent.prNumber, commitSha: headSha,
+            merged: false, worktreeCleaned: false, summary: `PR #${90 + index}`,
+          })),
+        };
+    const initialRun = FactoryRunSchema.parse({
+      ...seed, phase: "review", status: "ready", activeSlot: null, lastError: null,
+      baseBranch: "main", repos: projectIds.length > 1 ? targets : [],
+      originAgentId: "origin", originWorkspaceId: "origin-ws",
+      prUrl: projectIds.length === 1 ? delivery.prUrl : null,
+      prNumber: projectIds.length === 1 ? delivery.prNumber : null,
+      prPlatform: projectIds.length === 1 ? "github" : null,
+      checkRuns: [await hostChecks.runHostCheck({ runId: seed.id, cwd: seed.cwd, command: "npm test" })],
+      review: { verdict: "approved", summary: "Approved", blockers: [], advisories: [],
+        unverified: [], commitSha: null, at: timestamp },
+      delivery, remoteDelivery: intents,
+      events: [
+        { id: "e1", at: timestamp, phase: "review", slot: "reviewer", kind: "review_ready", detail: "ready" },
+        { id: "e2", at: timestamp, phase: "review", slot: "host", kind: "pr_ready", detail: "pr ready" },
+      ],
+    });
+    await new FactoryStore(storePath).save([initialRun]);
+
+    const remoteHeads = new Map<string, string>(intents.map((intent, index) => [
+      intent.projectId, index === 0 ? driftedSha : headSha,
+    ]));
+    const runStartup = async () => {
+      const runner = new FactoryRunner({
+        store: new FactoryStore(storePath), hostChecks,
+        settings: async () => DEFAULT_FACTORY_SETTINGS,
+        now: () => timestamp,
+        exec: async (command, args, cwd) => {
+          const intent = intents.find((item) => item.projectCwd === cwd)!;
+          if (command === "git" && args.includes("get-url")) {
+            return { stdout: `https://github.com/${intent.slug}.git`, stderr: "" };
+          }
+          const sha = remoteHeads.get(intent.projectId)!;
+          if (command === "git" && args.includes("ls-remote")) {
+            return { stdout: `${sha}\trefs/heads/${intent.branch}`, stderr: "" };
+          }
+          return { stdout: JSON.stringify({
+            number: intent.prNumber, html_url: `https://github.com/${intent.slug}/pull/${intent.prNumber}`,
+            state: "open", merged: false, merge_commit_sha: null,
+            head: { ref: intent.branch, sha, repo: { full_name: intent.slug } },
+            base: { ref: "main", repo: { full_name: intent.slug } },
+          }), stderr: "" };
+        },
+        openOrUpdatePr: async () => assert.fail("startup must not open a PR"),
+        mergePrAndCleanup: async () => assert.fail("startup must not merge"),
+      });
+      try {
+        await runner.getRun(initialRun.id);
+        await runner.waitForIdle(initialRun.id);
+        const [saved] = await new FactoryStore(storePath).load();
+        return saved!;
+      } finally {
+        await runner.close();
+      }
+    };
+
+    const afterFirst = await runStartup();
+    assert.equal(afterFirst.status, "ready");
+    assert.equal(afterFirst.lastError, null);
+    assert.deepEqual(afterFirst.remoteDelivery, initialRun.remoteDelivery);
+    assert.deepEqual(afterFirst.delivery, initialRun.delivery);
+    const driftEvents1 = afterFirst.events.filter((event) => event.kind === "remote_head_drifted");
+    assert.equal(driftEvents1.length, 1);
+    assert.match(driftEvents1[0]!.detail, /49376d0a/);
+    assert.match(driftEvents1[0]!.detail, /7e611764/);
+
+    const afterSecond = await runStartup();
+    assert.equal(afterSecond.revision, afterFirst.revision);
+    assert.equal(afterSecond.events.filter((event) => event.kind === "remote_head_drifted").length, 1);
+
+    remoteHeads.set("api", headSha);
+    const afterRecover = await runStartup();
+    assert.equal(afterRecover.status, "ready");
+    assert.equal(afterRecover.events.filter((event) => event.kind === "remote_delivery_reconciled").length, 1);
+
+    const afterRecoverAgain = await runStartup();
+    assert.equal(afterRecoverAgain.revision, afterRecover.revision);
+    assert.equal(afterRecoverAgain.events.filter((event) => event.kind === "remote_delivery_reconciled").length, 1);
+  }
+});
+
+test("startup drift still interrupts on non-confirmed states or mixed multi-repo errors, and active actions strictly reject", async (t) => {
+  const headSha = "49376d0a" + "1".repeat(32);
+  const driftedSha = "7e611764" + "2".repeat(32);
+  const timestamp = "2026-12-18T00:00:00.000Z";
+  const { manager: hostChecks } = createFakeHostChecks();
+
+  const makeExec = (
+    intents: Array<{ projectId: string; projectCwd: string; cwd: string; slug: string; prNumber: number; branch: string }>,
+    states: Record<string, { sha: string; state?: string }>,
+  ) => async (command: string, args: readonly string[], cwd: string) => {
+    const intent = intents.find((item) => item.projectCwd === cwd || item.cwd === cwd)!;
+    if (command === "git" && args.includes("--git-common-dir")) {
+      return { stdout: join(intent.projectCwd, ".git"), stderr: "" };
+    }
+    if (command === "git" && args.includes("--show-toplevel")) return { stdout: cwd, stderr: "" };
+    if (command === "git" && args.includes("--abbrev-ref")) return { stdout: intent.branch, stderr: "" };
+    if (command === "git" && args.includes("status")) return { stdout: "", stderr: "" };
+    if (command === "git" && args.includes("rev-parse") && args.includes("HEAD")) {
+      return { stdout: headSha, stderr: "" };
+    }
+    if (command === "git" && args.includes("get-url")) {
+      return { stdout: `https://github.com/${intent.slug}.git`, stderr: "" };
+    }
+    const info = states[intent.projectId]!;
+    if (command === "git" && args.includes("ls-remote")) {
+      return { stdout: `${info.sha}\trefs/heads/${intent.branch}`, stderr: "" };
+    }
+    return { stdout: JSON.stringify({
+      number: intent.prNumber, html_url: `https://github.com/${intent.slug}/pull/${intent.prNumber}`,
+      state: info.state ?? "open", merged: false, merge_commit_sha: null,
+      head: { ref: intent.branch, sha: info.sha, repo: { full_name: intent.slug } },
+      base: { ref: "main", repo: { full_name: intent.slug } },
+    }), stderr: "" };
+  };
+
+  {
+    const dir = await makeTempDir(t);
+    const storePath = join(dir, "runs.json");
+    const targets = ["api", "web"].map((projectId, order) => ({
+      projectId, projectName: projectId, alias: projectId, order,
+      workspaceId: `ws-${projectId}`, workspaceName: projectId,
+      cwd: join(dir, projectId), worktreeIsolated: true,
+      branch: `factory/${projectId}`, baseSha: "a".repeat(40), baseBranch: "main",
+    }));
+    const seed = createRun({ ...targets[0]!, id: "mixed-drift", requirement: "Mixed", stopAt: "pr" }, timestamp);
+    const intents = targets.map((repo, index) => ({
+      ...repo, slug: `org/${repo.projectId}`, host: "github.com", headSha,
+      platform: "github" as const, prNumber: 50 + index,
+      projectCwd: join(dir, `${repo.projectId}-project`), targetBranch: "main",
+      requirementRevision: seed.requirementRevision, step: "create" as const,
+    }));
+    const run = FactoryRunSchema.parse({
+      ...seed, phase: "review", status: "ready", activeSlot: null, baseBranch: "main",
+      repos: targets, remoteDelivery: intents,
+      delivery: {
+        mode: "push-pr", targetBranch: null, prUrl: null, prPlatform: null, prNumber: null,
+        commitSha: null, merged: false, worktreeCleaned: false, summary: "2 PRs", at: timestamp,
+        repos: intents.map((intent) => ({
+          projectId: intent.projectId, projectName: intent.projectId, alias: intent.projectId,
+          branch: intent.branch, targetBranch: "main",
+          prUrl: `https://github.com/${intent.slug}/pull/${intent.prNumber}`,
+          prPlatform: "github" as const, prNumber: intent.prNumber, commitSha: headSha,
+          merged: false, worktreeCleaned: false, summary: "PR",
+        })),
+      },
+    });
+    await new FactoryStore(storePath).save([run]);
+    const runner = new FactoryRunner({
+      store: new FactoryStore(storePath), hostChecks, settings: async () => DEFAULT_FACTORY_SETTINGS,
+      exec: makeExec(intents, { api: { sha: driftedSha }, web: { sha: headSha, state: "closed" } }),
+    });
+    try {
+      await runner.getRun(run.id);
+      await runner.waitForIdle(run.id);
+      const [saved] = await new FactoryStore(storePath).load();
+      assert.equal(saved?.status, "interrupted");
+      assert.match(saved?.lastError ?? "", /^远端对账暂停：/);
+      assert.match(saved?.lastError ?? "", /已关闭或合并证据不足/);
+    } finally {
+      await runner.close();
+    }
+  }
+
+  const cases = [
+    { name: "missing delivery", delivery: null, remoteActivity: undefined, stopAt: "pr" as const, step: "create" as const },
+    { name: "active remoteActivity", delivery: "present" as const, remoteActivity: "automatic" as const, stopAt: "pr" as const, step: "create" as const },
+    { name: "stopAt merge", delivery: "present" as const, remoteActivity: undefined, stopAt: "merge" as const, step: "create" as const },
+    { name: "step update", delivery: "present" as const, remoteActivity: undefined, stopAt: "pr" as const, step: "update" as const },
+  ];
+  for (const item of cases) {
+    const dir = await makeTempDir(t);
+    const storePath = join(dir, "runs.json");
+    const target = {
+      projectId: "api", projectName: "api", alias: "api", order: 0,
+      workspaceId: "ws-api", workspaceName: "api", cwd: join(dir, "api"), worktreeIsolated: true,
+      branch: "factory/api", baseSha: "a".repeat(40), baseBranch: "main",
+    };
+    const seed = createRun({ ...target, id: `strict-${item.name}`, requirement: "Strict", stopAt: item.stopAt }, timestamp);
+    const intent = {
+      ...target, slug: "org/api", host: "github.com", headSha,
+      platform: "github" as const, prNumber: 61,
+      projectCwd: join(dir, "api-project"), targetBranch: "main",
+      requirementRevision: seed.requirementRevision, step: item.step,
+    };
+    const run = FactoryRunSchema.parse({
+      ...seed, phase: "review", status: "ready", activeSlot: null, baseBranch: "main",
+      remoteActivity: item.remoteActivity, remoteDelivery: [intent],
+      delivery: item.delivery === null ? null : {
+        mode: "push-pr", targetBranch: "main", prUrl: "https://github.com/org/api/pull/61",
+        prPlatform: "github", prNumber: 61, commitSha: headSha, merged: false,
+        worktreeCleaned: false, summary: "PR #61", at: timestamp,
+      },
+    });
+    await new FactoryStore(storePath).save([run]);
+    const runner = new FactoryRunner({
+      store: new FactoryStore(storePath), hostChecks, settings: async () => DEFAULT_FACTORY_SETTINGS,
+      exec: makeExec([intent], { api: { sha: driftedSha } }),
+    });
+    try {
+      await runner.getRun(run.id);
+      await runner.waitForIdle(run.id);
+      const [saved] = await new FactoryStore(storePath).load();
+      assert.equal(saved?.status, "interrupted", item.name);
+      assert.match(saved?.lastError ?? "", /提交无法核实/, item.name);
+    } finally {
+      await runner.close();
+    }
+  }
+
+  {
+    const execFileAsync = promisify(execFile);
+    const gitEnv = {
+      ...process.env,
+      GIT_TERMINAL_PROMPT: "0",
+      GIT_AUTHOR_NAME: "Factory Test",
+      GIT_AUTHOR_EMAIL: "factory-test@example.com",
+      GIT_COMMITTER_NAME: "Factory Test",
+      GIT_COMMITTER_EMAIL: "factory-test@example.com",
+    };
+    const runGit = async (cwd: string, args: readonly string[]) =>
+      (await execFileAsync("git", [...args], { cwd, env: gitEnv })).stdout.trim();
+    const dir = await realpath(await makeTempDir(t));
+    const storePath = join(dir, "runs.json");
+    const projectCwd = join(dir, "api-project");
+    const worktreeCwd = join(dir, "api");
+    await mkdir(projectCwd, { recursive: true });
+    await runGit(projectCwd, ["init", "-b", "main"]);
+    await writeFile(join(projectCwd, "init.txt"), "base");
+    await runGit(projectCwd, ["add", "init.txt"]);
+    await runGit(projectCwd, ["commit", "-m", "init"]);
+    const baseSha = await runGit(projectCwd, ["rev-parse", "HEAD"]);
+    await runGit(projectCwd, ["worktree", "add", "-b", "factory/api", worktreeCwd, "HEAD"]);
+    await writeFile(join(worktreeCwd, "a.ts"), "export const x = 1;\n");
+    await runGit(worktreeCwd, ["add", "a.ts"]);
+    await runGit(worktreeCwd, ["commit", "-m", "feat: add a"]);
+    const localHeadSha = await runGit(worktreeCwd, ["rev-parse", "HEAD"]);
+    const target = {
+      projectId: "api", projectName: "api", alias: "api", order: 0,
+      workspaceId: "ws-api", workspaceName: "api", cwd: worktreeCwd, worktreeIsolated: true,
+      branch: "factory/api", baseSha, baseBranch: "main",
+    };
+    const intent = {
+      ...target, slug: "org/api", host: "github.com", headSha: localHeadSha,
+      platform: "github" as const, prNumber: 77,
+      projectCwd, targetBranch: "main",
+      requirementRevision: 1, step: "create" as const,
+    };
+    const exec = async (command: string, args: readonly string[], cwd: string) => {
+      if (command === "git" && args.includes("get-url")) {
+        return { stdout: `https://github.com/${intent.slug}.git`, stderr: "" };
+      }
+      if (command === "git" && args.includes("ls-remote")) {
+        return { stdout: `${driftedSha}\trefs/heads/${intent.branch}`, stderr: "" };
+      }
+      if (command === "git") return { stdout: await runGit(cwd, args), stderr: "" };
+      return { stdout: JSON.stringify({
+        number: intent.prNumber, html_url: `https://github.com/${intent.slug}/pull/${intent.prNumber}`,
+        state: "open", merged: false, merge_commit_sha: null,
+        head: { ref: intent.branch, sha: driftedSha, repo: { full_name: intent.slug } },
+        base: { ref: "main", repo: { full_name: intent.slug } },
+      }), stderr: "" };
+    };
+    const seed = createRun({ ...target, id: "action-reject", requirement: "Reject actions", stopAt: "pr" }, timestamp);
+    const readyRun = FactoryRunSchema.parse({
+      ...seed, phase: "review", status: "ready", activeSlot: null, baseBranch: "main",
+      prUrl: "https://github.com/org/api/pull/77", prNumber: 77, prPlatform: "github",
+      build: { summary: "Built", changedFiles: ["a.ts"], commitSha: localHeadSha, at: timestamp },
+      checkRuns: [await hostChecks.runHostCheck({ runId: seed.id, cwd: seed.cwd, command: "npm test" })],
+      review: { verdict: "approved", summary: "Approved", blockers: [], advisories: [],
+        unverified: [], commitSha: localHeadSha, at: timestamp },
+      remoteDelivery: [intent],
+      delivery: {
+        mode: "push-pr", targetBranch: "main", prUrl: "https://github.com/org/api/pull/77",
+        prPlatform: "github", prNumber: 77, commitSha: localHeadSha, merged: false,
+        worktreeCleaned: false, summary: "PR #77", at: timestamp,
+      },
+      events: [{ id: "e1", at: timestamp, phase: "review", slot: "host", kind: "pr_ready", detail: "pr ready" }],
+    });
+    await new FactoryStore(storePath).save([readyRun]);
+    const runner = new FactoryRunner({
+      store: new FactoryStore(storePath), hostChecks, settings: async () => DEFAULT_FACTORY_SETTINGS,
+      exec, deliver: deliverRun,
+    });
+    const { paseo } = createFakePaseo(() => assert.fail("no agent needed"), async () => assert.fail("no agent needed"));
+    const shortLocal = localHeadSha.slice(0, 8);
+    try {
+      await runner.getRun(readyRun.id);
+      await runner.waitForIdle(readyRun.id);
+      const afterStartup = (await runner.getRun(readyRun.id))!;
+      assert.equal(afterStartup.status, "ready");
+      await assert.rejects(
+        runner.acceptRun({ runId: readyRun.id, expectedRevision: afterStartup.revision, mode: "push-pr" }, paseo),
+        (error: unknown) => error instanceof RemoteDeliveryDriftError && error.code === "REMOTE_HEAD_DRIFT" &&
+          /提交无法核实/.test(error.message) && error.message.includes(shortLocal) && /7e611764/.test(error.message),
+      );
+      await assert.rejects(
+        deliverRun({
+          run: afterStartup, mode: "push-pr", projectCwd: intent.projectCwd,
+          targetBranch: "main", remoteIntent: intent, exec, now: () => timestamp,
+        }),
+        (error: unknown) => error instanceof RemoteDeliveryDriftError && error.code === "REMOTE_HEAD_DRIFT",
+      );
+      const paused = (await runner.getRun(readyRun.id))!;
+      assert.equal(paused.status, "interrupted");
+      const resumed = await runner.controlRun({
+        runId: readyRun.id, expectedRevision: paused.revision, action: "resume",
+      }, paseo);
+      assert.equal(resumed.status, "interrupted");
+      assert.match(resumed.lastError ?? "", /^远端对账暂停：/);
+      assert.match(resumed.lastError ?? "", /提交无法核实/);
+    } finally {
+      await runner.close();
+    }
+  }
+});

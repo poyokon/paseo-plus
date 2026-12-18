@@ -29,6 +29,7 @@ import {
   type FactoryControlRunInput,
   type FactoryDeleteRunsInput,
   type FactoryDelivery,
+  type FactoryEvent,
   type FactoryCommitEvidence,
   type FactoryDeployStagingInput,
   type FactoryDiff,
@@ -91,6 +92,7 @@ import {
   preflightPrMerge,
   reconcileInterruptedGitRun,
   reconcileRemoteDelivery,
+  RemoteDeliveryDriftError,
   readCleanDeliveryHead,
   resolveProjectRepoRoot,
   type DeliveryCommandRunner,
@@ -260,6 +262,57 @@ function formatError(error: unknown): string {
     return error.message.trim();
   }
   return String(error);
+}
+
+const REMOTE_DRIFT_CYCLE_RESET_KINDS: ReadonlySet<string> = new Set([
+  "review_ready",
+  "pr_ready",
+  "remote_delivery_reconciled",
+  "run_resumed",
+  "run_retried",
+]);
+
+function isConfirmedIdlePrReady(run: FactoryRun): boolean {
+  if (run.phase !== "review" || run.status !== "ready" || run.stopAt !== "pr" ||
+      run.remoteActivity || !run.remoteDelivery?.length) {
+    return false;
+  }
+  const multiRepo = isMultiRepoRun(run);
+  return run.remoteDelivery.every((intent) => {
+    if (intent.step !== "create" || typeof intent.prNumber !== "number") return false;
+    const receipt = multiRepo
+      ? run.delivery?.repos?.find((item) => item.projectId === intent.projectId)
+      : run.delivery;
+    return Boolean(
+      receipt &&
+      receipt.prNumber === intent.prNumber &&
+      !receipt.merged &&
+      receipt.commitSha?.toLowerCase() === intent.headSha.toLowerCase(),
+    );
+  });
+}
+
+function currentRemoteDriftCycleEvents(events: readonly FactoryEvent[]): readonly FactoryEvent[] {
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index]!;
+    if (event.phase !== "review" || REMOTE_DRIFT_CYCLE_RESET_KINDS.has(event.kind)) {
+      return events.slice(index + 1);
+    }
+  }
+  return events;
+}
+
+function isCurrentCycleDrifted(events: readonly FactoryEvent[]): boolean {
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index]!;
+    if (event.phase !== "review" || REMOTE_DRIFT_CYCLE_RESET_KINDS.has(event.kind)) {
+      return false;
+    }
+    if (event.kind === "remote_head_drifted") {
+      return true;
+    }
+  }
+  return false;
 }
 
 function expectedToolForSlot(slot: FactorySlot): FactoryToolName {
@@ -932,7 +985,7 @@ export class FactoryRunner {
           await this.enqueue(runId, async () => {
             const run = this.runs.get(runId);
             if (!run || !this.needsRemoteReconciliation(run)) return;
-            await this.reconcileDeliveryRun(run);
+            await this.reconcileDeliveryRun(run, "startup");
           });
           await this.reconcileInterruptedRunOnce(runId, this.lastPaseo);
         })
@@ -1535,9 +1588,11 @@ export class FactoryRunner {
     return run.phase === "review" && Boolean(run.remoteDelivery?.length);
   }
 
-  private async reconcileDeliveryRun(run: FactoryRun): Promise<FactoryRun> {
+  private async reconcileDeliveryRun(run: FactoryRun, mode: "startup" | "action" = "action"): Promise<FactoryRun> {
     let next = run;
     const errors: string[] = [];
+    const drifts: string[] = [];
+    const allowStartupDrift = mode === "startup" && isConfirmedIdlePrReady(run);
     for (const intent of run.remoteDelivery ?? []) {
       this.assertOpen();
       try {
@@ -1576,15 +1631,28 @@ export class FactoryRunner {
         next = this.applyRemoteDeliveryReceipt(next, receipt, isMultiRepoRun(run) ? intent.projectId : undefined);
       } catch (error) {
         this.assertOpen();
-        errors.push(`${intent.projectId}：${formatError(error).slice(0, 160)}`);
+        const entry = `${intent.projectId}：${formatError(error).slice(0, 160)}`;
+        if (allowStartupDrift && error instanceof RemoteDeliveryDriftError) {
+          drifts.push(entry);
+        } else {
+          errors.push(entry);
+        }
       }
     }
     if (errors.length > 0) {
-      const reason = `远端对账暂停：${errors.join("；")}`;
+      const reason = `远端对账暂停：${[...errors, ...drifts].join("；")}`;
       if (next.lastError !== reason) next = this.pauseRemoteDelivery(next, reason);
+    } else if (drifts.length > 0) {
+      const detail = `检测到远端 PR HEAD 漂移，工厂未自动信任新提交：${drifts.join("；")}`;
+      const cycleEvents = currentRemoteDriftCycleEvents(next.events);
+      if (!cycleEvents.some((event) => event.kind === "remote_head_drifted" && event.detail === detail)) {
+        next = recordProgress(next, "host", "remote_head_drifted", detail, this.now());
+      }
     } else if (next.lastError?.startsWith("远端对账暂停：")) {
       next = recordProgress(next, "host", "remote_delivery_reconciled", "远端对账通过，可续跑", this.now());
       next.lastError = null;
+    } else if (isCurrentCycleDrifted(next.events)) {
+      next = recordProgress(next, "host", "remote_delivery_reconciled", "远端 PR HEAD 已恢复为已核验提交", this.now());
     }
     return next === run ? run : this.commitRun(next);
   }
