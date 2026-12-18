@@ -3,6 +3,7 @@ import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { z } from "zod";
 import {
   DEFAULT_FINGERPRINT_SETTINGS,
+  FINGERPRINT_HISTORY_LIMIT,
   fingerprintSettings,
   probeResultSchema,
   runFingerprintRpc,
@@ -36,7 +37,7 @@ const storedEntrySchema = z.object({
   samples: z.array(
     z.array(z.number().min(0).max(1)).length(FEATURE_COUNT).refine(isValidStoredSample),
   ).max(15).refine((samples) => samples.length !== 1),
-  history: z.array(probeResultSchema).max(12),
+  history: z.array(probeResultSchema).max(FINGERPRINT_HISTORY_LIMIT),
 });
 const storedSchema = z.object({
   entries: z.record(z.string(), storedEntrySchema),
@@ -308,7 +309,7 @@ export class FingerprintMonitor {
     const failures = result.status === "error" ? Math.min(3, (this.failures.get(key) ?? 0) + 1) : 0;
     this.failures.set(key, failures);
     this.due.set(key, this.now() + this.interval * 2 ** failures);
-    this.entries.set(key, { samples, history: [{ ...result, at: this.now() }, ...entry.history].slice(0, 12) });
+    this.entries.set(key, { samples, history: [{ ...result, at: this.now() }, ...entry.history].slice(0, FINGERPRINT_HISTORY_LIMIT) });
     this.schedulePersist();
   }
 

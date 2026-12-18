@@ -9,7 +9,7 @@ import type { PluginClientContext } from "@getpaseo/plugin/client";
 import React from "react";
 import * as jsxRuntime from "react/jsx-runtime";
 import ts from "typescript";
-import type { FingerprintOverview } from "../../shared/fingerprint";
+import type { FingerprintOverview, FingerprintTargetSummary, ProbeResult } from "../../shared/fingerprint";
 
 const root = new URL("../../", import.meta.url).href;
 const loader = registerHooks({
@@ -19,9 +19,10 @@ const loader = registerHooks({
     return next(specifier, context);
   },
 });
-const [storeModule, sharedModule] = await Promise.all([
+const [storeModule, sharedModule, uptimeModule] = await Promise.all([
   import("./store"),
   import("../../shared/fingerprint"),
+  import("./uptime"),
 ]).finally(() => loader.deregister());
 const { connectFingerprintStore, getFingerprintOverview } = storeModule;
 
@@ -268,4 +269,69 @@ test("settings helpers pick the next unused catalog model and clamp effort", () 
   const third = pickNextTarget(catalog, [first, second]);
   assert.equal(third.backend, "codex-cli");
   assert.equal(third.model, "c-1");
+});
+
+test("uptime helpers pad slots oldest-first, compute rates, and summarize enabled targets", () => {
+  const { buildUptimeSlots, computeUptimeRate, formatUptimeRate, statusTone, summarizeOverview } = uptimeModule;
+  const makeResult = (status: ProbeResult["status"], at: number): ProbeResult => ({
+    status, at, distance: null, closestTarget: null, error: status === "error" ? "backend" : null,
+  });
+  const history = [
+    makeResult("normal", 300),
+    makeResult("error", 200),
+    makeResult("warn", 100),
+  ];
+  const padded = buildUptimeSlots(history, 5);
+  assert.equal(padded.length, 5);
+  assert.deepEqual(padded.map((slot) => slot?.at ?? null), [null, null, 100, 200, 300]);
+  assert.deepEqual(buildUptimeSlots(history, 2).map((slot) => slot?.at ?? null), [200, 300]);
+  assert.deepEqual(buildUptimeSlots(history, 0), []);
+
+  assert.equal(computeUptimeRate([], 48), null);
+  assert.equal(formatUptimeRate(null), "—");
+  assert.equal(computeUptimeRate(history, 48), 33.3);
+  assert.equal(formatUptimeRate(33.3), "33.3%");
+  assert.equal(computeUptimeRate(history, 2), 50);
+  assert.equal(formatUptimeRate(50), "50%");
+
+  assert.equal(statusTone("normal"), "success");
+  assert.equal(statusTone("warn"), "warning");
+  assert.equal(statusTone("drift"), "danger");
+  assert.equal(statusTone("running"), "info");
+  assert.equal(statusTone("error"), "muted");
+  assert.equal(statusTone("uncalibrated"), "muted");
+
+  const makeItem = (
+    model: string,
+    status: FingerprintTargetSummary["status"],
+    itemHistory: ProbeResult[],
+    enabled = true,
+  ): FingerprintTargetSummary => ({
+    target: { backend: "codex-cli", model, effort: "low", enabled, sessionProvider: "" },
+    status,
+    baselineCount: status === "uncalibrated" ? 0 : 5,
+    threshold: status === "uncalibrated" ? null : 0.8,
+    history: itemHistory,
+  });
+
+  assert.equal(summarizeOverview([]).tone, "muted");
+  assert.equal(summarizeOverview([makeItem("off", "drift", [makeResult("drift", 1)], false)]).activeCount, 0);
+
+  const allOk = summarizeOverview([
+    makeItem("a", "normal", [makeResult("normal", 10)]),
+    makeItem("b", "normal", [makeResult("normal", 20)]),
+    makeItem("off", "drift", [makeResult("drift", 30)], false),
+  ]);
+  assert.equal(allOk.tone, "success");
+  assert.equal(allOk.title, "全部正常");
+  assert.equal(allOk.uptimeRate, 100);
+  assert.equal(allOk.normalCount, 2);
+  assert.equal(allOk.activeCount, 2);
+
+  const withDrift = summarizeOverview([
+    makeItem("a", "warn", [makeResult("warn", 10)]),
+    makeItem("b", "drift", [makeResult("drift", 20)]),
+  ]);
+  assert.equal(withDrift.tone, "danger");
+  assert.match(withDrift.title, /1 个目标确认偏离/);
 });

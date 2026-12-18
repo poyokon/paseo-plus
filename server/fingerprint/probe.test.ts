@@ -21,7 +21,7 @@ const [
     InsufficientProbeSample, isValidStoredSample, parseProbeNumbers, projectFeatures,
   },
   {
-    DEFAULT_FINGERPRINT_SETTINGS, fingerprintSettingsSchema, matchFingerprintTarget,
+    DEFAULT_FINGERPRINT_SETTINGS, FINGERPRINT_HISTORY_LIMIT, fingerprintSettingsSchema, matchFingerprintTarget,
     targetKey, targetSchema, watchFingerprintSubscription,
   },
   { DEFAULT_NEXT_PROMPT_SETTINGS },
@@ -331,4 +331,36 @@ test("registerFingerprint subscription handler returns synchronously and stays o
   onSettingsChange?.({ status: "ready", values: DEFAULT_FINGERPRINT_SETTINGS });
   await setImmediate();
   assert.equal(pushed.length, 2);
+});
+
+test("retains up to FINGERPRINT_HISTORY_LIMIT (48) probe results without a version wrapper", async (t) => {
+  assert.equal(FINGERPRINT_HISTORY_LIMIT, 48);
+  const file = await fileFor(t);
+  const sample = extractProbeFeatures(bigText);
+  const existing = Array.from({ length: FINGERPRINT_HISTORY_LIMIT }, (_, index) => ({
+    status: "normal" as const,
+    at: 1_000 + (FINGERPRINT_HISTORY_LIMIT - index) * 60_000,
+    distance: 0.01,
+    closestTarget: null,
+    error: null,
+  }));
+  await writeFile(file, JSON.stringify({
+    entries: { [targetKey(big)]: { samples: [sample, sample], history: existing } },
+  }));
+
+  const fixedNow = 9_000_000;
+  const monitor = new FingerprintMonitor(file, async () => bigText, () => {}, () => fixedNow, { roundRetries: 0, roundRetryDelayMs: 0 });
+  await monitor.ready;
+  monitor.configure(fingerprintSettingsSchema.parse({ targets: [big] }));
+  assert.equal(monitor.snapshot().items[0].history.length, FINGERPRINT_HISTORY_LIMIT);
+  assert.equal(monitor.start(targetKey(big), false), true);
+  await flushTicks();
+  await monitor.close();
+
+  const saved = JSON.parse(await readFile(file, "utf8"));
+  assert.deepEqual(Object.keys(saved), ["entries"]);
+  const savedHistory = saved.entries[targetKey(big)].history;
+  assert.equal(savedHistory.length, FINGERPRINT_HISTORY_LIMIT);
+  assert.equal(savedHistory[0].at, fixedNow);
+  assert.equal(savedHistory.at(-1).at, existing.at(-2)?.at);
 });
