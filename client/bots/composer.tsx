@@ -68,10 +68,12 @@ export function Composer({ theme, handle, thread, ensure, handoff, startRef, ini
     void act("send", async () => {
       const target = handle ?? await ensure();
       await target.send(text, { activeTurnBehavior: "queue" });
-      if (!mountedRef.current || draftRef.current !== sentDraft || versionRef.current !== sentVersion) return;
-      draftRef.current = "";
-      setDraft("");
+      if (draftRef.current !== sentDraft || versionRef.current !== sentVersion) return;
       onDraftChange?.("", { text: sentDraft, version: sentVersion });
+      if (mountedRef.current) {
+        draftRef.current = "";
+        setDraft("");
+      }
     });
   };
 
