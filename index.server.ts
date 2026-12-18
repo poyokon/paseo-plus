@@ -2,6 +2,7 @@ import { realpath } from "node:fs/promises";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { registerAutoReview } from "./server/auto-review/feature";
 import { registerAutoTitle } from "./server/auto-title/feature";
+import { registerCodexReadSync } from "./server/codex-read-sync/service";
 import { registerFactory } from "./server/factory/service";
 import { registerFingerprint } from "./server/fingerprint/service";
 import { registerLiveSpeed } from "./server/live-speed/collector";
@@ -33,6 +34,7 @@ export default function contribute(server: PluginServerContext) {
     readBackendSettings: () => readNextPromptSettings(),
   });
   const cleanupAutoReview = registerAutoReview(server);
+  const cleanupCodexReadSync = registerCodexReadSync(server);
   const fingerprint = registerFingerprint(server, () => readNextPromptSettings());
   const tokenStats = registerTokenStats(server);
   const tokenRefreshTimers = new Set<ReturnType<typeof setTimeout>>();
@@ -105,6 +107,7 @@ export default function contribute(server: PluginServerContext) {
     await fingerprint.close();
     await cleanupFactory();
     await cleanupAutoReview();
+    await cleanupCodexReadSync();
     await cleanupLiveSpeed();
     await cleanupQuickChoices();
     await cleanupSecretInput();
