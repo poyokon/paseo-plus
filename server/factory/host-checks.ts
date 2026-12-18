@@ -1810,12 +1810,11 @@ export class HostChecksManager {
     }
   }
 
-  async releaseRunPreview(runId: string): Promise<void> {
+  async releaseRunPreview(runId: string, expectedKeys: string[] = []): Promise<void> {
     const keys = new Set<string>([runId]);
     const tracked = this.runPreviewLeaseKeys.get(runId);
     if (tracked) {
       for (const key of tracked) keys.add(key);
-      this.runPreviewLeaseKeys.delete(runId);
     }
     const previewPrefix = `p-${createHash("sha256").update(runId).digest("hex").slice(0, 8)}-`;
     for (const key of this.remoteLeases.keys()) {
@@ -1823,19 +1822,18 @@ export class HostChecksManager {
         keys.add(key);
       }
     }
+    if (expectedKeys.some((key) => !tracked?.has(key) && !this.remoteLeases.has(key))) {
+      throw new Error("无法确认已记录 Preview 的宿主租约");
+    }
     for (const key of keys) {
       await this.localRuntime.stopPreviewAndWait(key);
       const remoteLease = this.remoteLeases.get(key);
       if (remoteLease) {
+        await this.remoteDocker.release(remoteLease.settings, { id: key, previewEnv: remoteLease.env });
         this.remoteLeases.delete(key);
-        try {
-          await this.remoteDocker.release(remoteLease.settings, {
-            id: key,
-            previewEnv: remoteLease.env,
-          });
-        } catch {}
       }
     }
+    this.runPreviewLeaseKeys.delete(runId);
     await this.localRuntime.reports.removeRunReports(runId);
   }
 

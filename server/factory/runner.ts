@@ -1,3 +1,4 @@
+import { createWorktreeManager, type FactoryCleanupTarget } from "../worktrees/service";
 import { createHash, randomUUID } from "node:crypto";
 import { access } from "node:fs/promises";
 import { dirname, join } from "node:path";
@@ -22,6 +23,7 @@ import {
   resolveDockerEnvByRole,
   resolveProjectGroup,
   type FactoryRun,
+  type FactoryCleanupReceipt,
   type FactoryAcceptRunInput,
   type FactoryApprovePlanInput,
   type FactoryArchiveRunsInput,
@@ -560,6 +562,9 @@ export class FactoryRunner {
   private readonly turnTokens = new Map<string, number>();
   private readonly turnAborts = new Map<string, AbortController>();
   private readonly checkAborts = new Map<string, Set<AbortController>>();
+  private readonly worktreeCleanup = createWorktreeManager(() => this.readRunsForWorktreeManager());
+  private readonly activePreviewSyncs = new Map<string, number>();
+  private readonly releasedPreviewGenerations = new Map<string, number>();
   private readonly previewSyncGenerations = new Map<string, number>();
   private readonly criticalRemoteSteps = new Map<string, CriticalRemoteStep>();
   private readonly activeLoops = new Map<string, Promise<void>>();
@@ -1573,6 +1578,7 @@ export class FactoryRunner {
           summary: pr.merged ? `已对账：PR #${pr.prNumber} 已合并` : `已对账：PR #${pr.prNumber} 仍开放`,
           at: this.now(),
         };
+        receipt.cleanup = previous?.cleanup;
         next = this.applyRemoteDeliveryReceipt(next, receipt, isMultiRepoRun(run) ? intent.projectId : undefined);
       } catch (error) {
         this.assertOpen();
@@ -1636,6 +1642,7 @@ export class FactoryRunner {
       merged: pr.merged === true, worktreeCleaned: prior?.worktreeCleaned ?? false,
       workspaceArchived: prior?.workspaceArchived, remoteBranchDeleted: prior?.remoteBranchDeleted,
       previewReleased: prior?.previewReleased,
+      cleanup: prior?.cleanup,
       summary: pr.merged ? `已核实 PR #${pr.prNumber} 已合并` : `已核实 PR #${pr.prNumber}`,
       at: this.now(),
     }, repoId);
@@ -1695,8 +1702,33 @@ export class FactoryRunner {
 
   private async releaseDeliveryPreview(runId: string): Promise<void> {
     this.assertOpen();
-    const released = await this.raceWithAbort(this.hostChecks.releaseRunPreview(runId), this.shutdownAbort.signal);
+    if (this.activePreviewSyncs.has(runId)) throw new Error("Preview 仍在同步");
+    if (this.deliveryPreviewReleased(runId)) return;
+    const generation = this.previewSyncGenerations.get(runId) ?? 0;
+    const run = this.runs.get(runId);
+    const mayHoldLease = (preview: FactoryPreview | null) => preview?.status === "ready" || preview?.status === "failed";
+    const keys = run?.repos.filter((repo) => mayHoldLease(repo.preview))
+      .map((repo) => isMultiRepoRun(run) ? buildRepoLeaseKey("preview", runId, repo.alias) : runId) ?? [];
+    if (!keys.length && mayHoldLease(run?.preview ?? null)) keys.push(runId);
+    const released = await this.raceWithAbort(this.hostChecks.releaseRunPreview(runId, keys), this.shutdownAbort.signal);
     if (released.aborted) this.assertOpen();
+    if ((this.previewSyncGenerations.get(runId) ?? 0) !== generation) throw new Error("Preview 同步状态已变化");
+    this.releasedPreviewGenerations.set(runId, generation);
+  }
+
+  private deliveryPreviewReleased(runId: string): boolean {
+    return this.releasedPreviewGenerations.get(runId) === (this.previewSyncGenerations.get(runId) ?? 0);
+  }
+
+  private worktreeCleanupFor(runId: string, projectId: string, paseo: PaseoApi, preparation = false) {
+    return (target: FactoryCleanupTarget) => this.worktreeCleanup.cleanupFactory(paseo, target, {
+      runId, projectId, preparation,
+      previewReleased: () => this.deliveryPreviewReleased(runId),
+      assertOpen: () => {
+        this.assertOpen();
+        if (this.activePreviewSyncs.has(runId)) throw new Error("Preview 仍在同步");
+      },
+    });
   }
 
   private applyRemoteDeliveryReceipt(run: FactoryRun, receipt: FactoryDelivery, repoId?: string): FactoryRun {
@@ -1741,15 +1773,16 @@ export class FactoryRunner {
     const repoReceipt = {
       ...receipt, projectId: repo.projectId, projectName: repo.projectName, alias: repo.alias, branch: repo.branch,
     };
-    const receipts = (run.delivery?.repos ?? []).filter((item) => item.projectId !== repoId);
+    const receipts = [...(run.delivery?.repos ?? []).filter((item) => item.projectId !== repoId), repoReceipt];
+    const expected = getRunRepos(run).filter((item) => item.isGitRepo);
     return {
       ...updated,
       delivery: FactoryDeliverySchema.parse({
         ...receipt,
         merged: false,
-        worktreeCleaned: false,
-        workspaceArchived: false,
-        repos: [...receipts, repoReceipt],
+        worktreeCleaned: expected.length > 0 && expected.every((item) => receipts.some((saved) => saved.projectId === item.projectId && saved.worktreeCleaned)),
+        workspaceArchived: expected.length > 0 && expected.every((item) => receipts.some((saved) => saved.projectId === item.projectId && saved.workspaceArchived)),
+        repos: receipts,
       }),
     };
   }
@@ -1784,7 +1817,7 @@ export class FactoryRunner {
   private async cleanupInvestigationWorkspaces(
     run: FactoryRun,
     paseo: PaseoApi,
-    options?: { allowRunningOwnAgents?: boolean },
+    enabled = true,
   ): Promise<FactoryRun> {
     if (this.closed || run.investigationWorkspaces.length === 0) return run;
     const protectedWorkspaceIds = new Set<string>();
@@ -1794,8 +1827,21 @@ export class FactoryRunner {
       if (repo.worktreeIsolated) protectedWorkspaceIds.add(repo.workspaceId);
     }
     const archivedIds = new Set<string>();
+    const receipts: FactoryCleanupReceipt[] = [];
     for (const target of run.investigationWorkspaces) {
       if (this.closed) break;
+      if (!enabled || this.activePreviewSyncs.has(run.id) || (!this.deliveryPreviewReleased(run.id) && this.previewMayHoldLease(run.preview ?? undefined,
+          Object.fromEntries(run.repos.flatMap((repo) => repo.preview ? [[repo.projectId, repo.preview]] : []))))) {
+        receipts.push({ workspaceId: target.workspaceId, status: "skipped", reason: enabled ? "Preview 占用尚未解除" : "未启用工作区收尾" });
+        continue;
+      }
+      const shared = [...this.runs.values()].some((other) => other.id !== run.id &&
+        (getRunRepos(other).some((repo) => repo.workspaceId === target.workspaceId) ||
+          other.investigationWorkspaces.some((workspace) => workspace.workspaceId === target.workspaceId)));
+      if (shared) {
+        receipts.push({ workspaceId: target.workspaceId, status: "skipped", reason: "存在其他工厂任务引用该工作区" });
+        continue;
+      }
       const result = await this.archiveInvestigationImpl({
         workspaceId: target.workspaceId,
         projectId: target.projectId,
@@ -1804,16 +1850,23 @@ export class FactoryRunner {
         paseo,
         originWorkspaceId: run.originWorkspaceId,
         protectedWorkspaceIds,
-        allowRunningOwnAgents: options?.allowRunningOwnAgents,
-      }).catch(() => ({ archived: false, alreadyArchived: false, archivedAt: null, reason: "归档异常" }));
-      if (result.archived) archivedIds.add(target.workspaceId);
+        cwd: target.cwd,
+      }).catch(() => ({ archived: false, archivedAt: null, reason: "归档异常", status: "failed" as const }));
+      if (result.archived && result.archivedAt) archivedIds.add(target.workspaceId);
+      receipts.push({
+        workspaceId: target.workspaceId, status: result.status ?? (result.archivedAt ? "completed" : "skipped"),
+        ...(result.reason ? { reason: result.reason } : {}), archivedAt: result.archivedAt,
+      });
     }
-    if (archivedIds.size === 0) return run;
+    if (!receipts.length) return run;
     const remaining = run.investigationWorkspaces.filter((item) => !archivedIds.has(item.workspaceId));
     const current = this.runs.get(run.id);
     if (!current || !isFactoryTerminalPhase(current.phase)) return { ...run, investigationWorkspaces: remaining };
-    const updated: FactoryRun = { ...current, investigationWorkspaces: remaining };
-    await this.persistRun(updated).catch(() => {});
+    const updated: FactoryRun = {
+      ...current, investigationWorkspaces: remaining,
+      cleanupReceipts: [...(current.cleanupReceipts ?? []).filter((item) => !receipts.some((receipt) => receipt.workspaceId === item.workspaceId)), ...receipts],
+    };
+    await this.persistRun(updated);
     return this.runs.get(run.id) ?? updated;
   }
 
@@ -2072,6 +2125,8 @@ export class FactoryRunner {
           projectCwd: prepared.projectCwd,
           branch: prepared.branch,
           ownershipToken: prepared.ownershipToken,
+          expectedHeadSha: prepared.baseSha,
+          cleanup: this.worktreeCleanupFor(runId, prepared.projectId, paseo, true),
           paseo,
           exec: this.exec,
         }).catch(() => {});
@@ -2085,6 +2140,7 @@ export class FactoryRunner {
         this.assertOpen();
         const prepared = await this.prepareWorktreeImpl({
           projectId: probe.projectId,
+          rollbackCleanup: this.worktreeCleanupFor(runId, probe.projectId, paseo, true),
           expectedProjectCwd: probe.projectCwd,
           title: naming ? `${worktreeTitle} [${aliases[idx]}]` : worktreeTitle,
           baseBranch: specs[idx]?.baseBranch,
@@ -2181,6 +2237,7 @@ export class FactoryRunner {
           investigationWorkspaces.push({
             workspaceId: prepared.workspaceId,
             projectId: prepared.projectId,
+            cwd: prepared.cwd,
             owner,
           });
         }
@@ -2499,6 +2556,7 @@ export class FactoryRunner {
             note: input.note,
             cleanupWorktree: shouldCleanup,
             ownershipToken: meta?.ownershipToken,
+            cleanup: this.worktreeCleanupFor(deliveryStarted.id, deliveryStarted.projectId, paseo),
             paseo,
             exec: this.exec,
             now: this.now,
@@ -2515,6 +2573,9 @@ export class FactoryRunner {
             : await deliver();
         }
 
+        if (this.deliveryPreviewReleased(deliveryStarted.id)) {
+          delivery = { ...delivery, previewReleased: true, repos: delivery.repos?.map((repo) => ({ ...repo, previewReleased: true })) };
+        }
         const latestForComplete = this.requireRun(deliveryStarted.id);
         const next = completeDelivery(latestForComplete, latestForComplete.revision, delivery, this.now(), {
           allowBlockedAccept: input.allowBlockedAccept,
@@ -2525,7 +2586,7 @@ export class FactoryRunner {
           }
           const finalRun = input.mode === "complete-report" || latestForComplete.legacyRemoteRecovery || delivery.merged && isRemotePush
             ? next
-            : await this.cleanupInvestigationWorkspaces(next, paseo);
+            : await this.cleanupInvestigationWorkspaces(next, paseo, input.cleanupWorktree ?? settings.cleanupWorktreeOnFinish);
           return this.publishRunChange(latestForComplete, finalRun);
         });
       } catch (error) {
@@ -2642,46 +2703,21 @@ export class FactoryRunner {
       this.bumpTurnToken(current.id);
       this.pendingSubmissions.delete(current.id);
       await this.interruptActiveAgent(current, paseo);
-      await this.hostChecks.releaseRunPreview(current.id).catch(() => {});
-
+      const previewReleased = await this.releaseDeliveryPreview(current.id).then(() => true, () => false);
       const settings = await this.readSettings();
-      const shouldCleanup =
-        (current.worktreeIsolated || current.repos.some((repo) => repo.worktreeIsolated)) &&
-        (input.cleanupWorktree ?? settings.cleanupWorktreeOnFinish);
-      if (shouldCleanup) {
-        const meta = this.worktreeMeta.get(current.id);
-        const reposToClean = isMultiRepoRun(current)
-          ? getRunRepos(current).filter((repo) => repo.worktreeIsolated)
-          : [
-              {
-                projectId: current.projectId,
-                workspaceId: current.workspaceId,
-                cwd: current.cwd,
-                branch: current.branch,
-              },
-            ];
-        for (const repo of reposToClean) {
-          const repoMeta = meta?.repos?.get(repo.projectId);
-          const projectCwd =
-            repoMeta?.projectCwd ??
-            (repo.projectId === current.projectId ? meta?.projectCwd : null) ??
-            (await resolveProjectRepoRoot(repo.cwd, this.exec).catch(() => null));
-          if (!projectCwd) continue;
-          await this.discardImpl({
-            workspaceId: repo.workspaceId,
-            cwd: repo.cwd,
-            projectCwd,
-            branch: repo.branch,
-            ownershipToken:
-              repoMeta?.ownershipToken ?? (repo.projectId === current.projectId ? meta?.ownershipToken : null),
-            paseo,
-            exec: this.exec,
-          }).catch(() => {});
-        }
+      const enabled = input.cleanupWorktree ?? settings.cleanupWorktreeOnFinish;
+      const meta = this.worktreeMeta.get(current.id);
+      const receipts: FactoryCleanupReceipt[] = [];
+      for (const repo of getRunRepos(current).filter((item) => item.worktreeIsolated)) {
+        const repoMeta = meta?.repos?.get(repo.projectId) ?? (repo.projectId === current.projectId ? meta : undefined);
+        const outcome = !enabled
+          ? { workspaceId: repo.workspaceId, status: "skipped" as const, reason: "未启用工作树清理" }
+          : await this.cleanupDeliveryRepo(current.id, repo, repoMeta, paseo);
+        receipts.push({ ...outcome, previewReleased });
       }
-      const finalCanceled = await this.cleanupInvestigationWorkspaces(canceled, paseo, {
-        allowRunningOwnAgents: true,
-      });
+      if (receipts.length) await this.recordCleanupReceipts(canceled.id, receipts);
+      const withReceipts = this.runs.get(canceled.id) ?? canceled;
+      const finalCanceled = await this.cleanupInvestigationWorkspaces(withReceipts, paseo, enabled);
       return this.publishRunChange(current, finalCanceled);
     });
   }
@@ -2782,6 +2818,22 @@ export class FactoryRunner {
   }
 
   private async syncRunPreviews(
+    run: FactoryRun,
+    settings: FactorySettings,
+    targetRepoId?: string | null,
+    signal?: AbortSignal,
+  ): Promise<{ primaryPreview: FactoryPreview; repoPreviews?: Record<string, FactoryPreview> }> {
+    this.activePreviewSyncs.set(run.id, (this.activePreviewSyncs.get(run.id) ?? 0) + 1);
+    try {
+      return await this.syncRunPreviewsImpl(run, settings, targetRepoId, signal);
+    } finally {
+      const count = this.activePreviewSyncs.get(run.id) ?? 0;
+      if (count > 1) this.activePreviewSyncs.set(run.id, count - 1);
+      else this.activePreviewSyncs.delete(run.id);
+    }
+  }
+
+  private async syncRunPreviewsImpl(
     run: FactoryRun,
     settings: FactorySettings,
     targetRepoId?: string | null,
@@ -3106,6 +3158,7 @@ export class FactoryRunner {
       for (const runId of deletedIds) {
         this.abortRunChecks(runId);
         this.previewSyncGenerations.delete(runId);
+        this.releasedPreviewGenerations.delete(runId);
         this.worktreeMeta.delete(runId);
         this.pendingSubmissions.delete(runId);
         this.criticalRemoteSteps.delete(runId);
@@ -3871,7 +3924,7 @@ export class FactoryRunner {
       for (const fresh of createdFresh) {
         const owner = fresh.ownershipToken?.trim();
         if (owner) {
-          freshRecords.push({ workspaceId: fresh.workspaceId, projectId: fresh.projectId, owner });
+          freshRecords.push({ workspaceId: fresh.workspaceId, projectId: fresh.projectId, cwd: fresh.cwd, owner });
         }
       }
       return await this.enqueue(run.id, async () => {
@@ -4093,6 +4146,7 @@ export class FactoryRunner {
     if (!multiRepo) {
       const prepared = await this.prepareWorktreeImpl({
         projectId: run.projectId,
+        rollbackCleanup: this.worktreeCleanupFor(run.id, run.projectId, paseo, true),
         title: run.title,
         baseBranch: run.baseBranch ?? meta?.baseBranch,
         paseo,
@@ -4106,6 +4160,8 @@ export class FactoryRunner {
         projectCwd: prepared.projectCwd,
         branch: prepared.branch,
         ownershipToken: prepared.ownershipToken,
+        expectedHeadSha: prepared.baseSha,
+        cleanup: this.worktreeCleanupFor(run.id, prepared.projectId, paseo, true),
         paseo,
         exec: this.exec,
       }).catch(() => {});
@@ -4171,6 +4227,7 @@ export class FactoryRunner {
         const repoMeta = meta?.repos?.get(repo.projectId);
         const prepared = await this.prepareWorktreeImpl({
           projectId: repo.projectId,
+          rollbackCleanup: this.worktreeCleanupFor(run.id, repo.projectId, paseo, true),
           title: `${run.title} [${repo.alias}]`,
           baseBranch: repo.baseBranch ?? repoMeta?.baseBranch ?? meta?.baseBranch,
           branchNameOverride: sharedNaming.branchName,
@@ -4189,6 +4246,8 @@ export class FactoryRunner {
               projectCwd: item.prepared.projectCwd,
               branch: item.prepared.branch,
               ownershipToken: item.prepared.ownershipToken,
+              expectedHeadSha: item.prepared.baseSha,
+              cleanup: this.worktreeCleanupFor(run.id, item.prepared.projectId, paseo, true),
               paseo,
               exec: this.exec,
             }).catch(() => {});
@@ -4204,6 +4263,8 @@ export class FactoryRunner {
           projectCwd: item.prepared.projectCwd,
           branch: item.prepared.branch,
           ownershipToken: item.prepared.ownershipToken,
+          expectedHeadSha: item.prepared.baseSha,
+          cleanup: this.worktreeCleanupFor(run.id, item.prepared.projectId, paseo, true),
           paseo,
           exec: this.exec,
         }).catch(() => {});
@@ -4242,6 +4303,8 @@ export class FactoryRunner {
           projectCwd: item.prepared.projectCwd,
           branch: item.prepared.branch,
           ownershipToken: item.prepared.ownershipToken,
+          expectedHeadSha: item.prepared.baseSha,
+          cleanup: this.worktreeCleanupFor(run.id, item.prepared.projectId, paseo, true),
           paseo,
           exec: this.exec,
         }).catch(() => {});
@@ -4351,26 +4414,40 @@ export class FactoryRunner {
     });
   }
 
-  private async cleanupUnchangedRepo(
+  private async recordCleanupReceipts(runId: string, receipts: FactoryCleanupReceipt[]): Promise<void> {
+    await this.saveRuns((snapshot) => {
+      const run = snapshot.get(runId);
+      if (!run) return false;
+      const retained = (run.cleanupReceipts ?? []).filter((item) => !receipts.some((receipt) => receipt.workspaceId === item.workspaceId));
+      snapshot.set(runId, { ...run, cleanupReceipts: [...retained, ...receipts] });
+      return true;
+    });
+  }
+
+  private async cleanupDeliveryRepo(
+    runId: string,
     repo: FactoryRepoTarget,
-    meta: RepoWorktreeMeta | undefined,
+    meta: Pick<RepoWorktreeMeta, "projectCwd" | "ownershipToken"> | undefined,
     paseo: PaseoApi,
-  ): Promise<boolean> {
+    expectedHeadSha?: string | null,
+  ): Promise<FactoryCleanupReceipt> {
     this.assertOpen();
-    if (!repo.worktreeIsolated) return false;
-    const projectCwd = meta?.projectCwd ?? await resolveProjectRepoRoot(repo.cwd, this.exec).catch(() => null);
-    if (!projectCwd) return false;
-    this.assertOpen();
-    const result = await this.discardImpl({
-      workspaceId: repo.workspaceId,
-      cwd: repo.cwd,
-      projectCwd,
-      branch: repo.branch,
-      ownershipToken: meta?.ownershipToken,
-      paseo,
-      exec: this.exec,
-    }).catch(() => ({ cleaned: false }));
-    return Boolean(result.cleaned);
+    const skipped = (reason: string): FactoryCleanupReceipt => ({ workspaceId: repo.workspaceId, status: "skipped", reason });
+    if (!repo.worktreeIsolated) return skipped("工作区为非隔离目录");
+    try {
+      const result = await this.discardImpl({
+        workspaceId: repo.workspaceId, cwd: repo.cwd, projectCwd: meta?.projectCwd,
+        branch: repo.branch, expectedHeadSha: expectedHeadSha ?? undefined,
+        ownershipToken: meta?.ownershipToken,
+        cleanup: this.worktreeCleanupFor(runId, repo.projectId, paseo),
+        paseo, exec: this.exec,
+      });
+      return result.receipt ?? (result.cleaned
+        ? { workspaceId: repo.workspaceId, status: "completed", directoryRemoved: true }
+        : skipped(result.reason ?? "未确认工作树移除"));
+    } catch (error) {
+      return skipped(formatError(error));
+    }
   }
 
   private async deliverMultiRepoRun(params: {
@@ -4388,6 +4465,7 @@ export class FactoryRunner {
     const repos = getRunRepos(run).filter((repo) => repo.isGitRepo);
     const repoDeliveries: FactoryRepoDelivery[] = [];
     const openedLinks: Array<{ alias: string; projectName: string; prUrl: string }> = [];
+    const unchanged: FactoryRepoTarget[] = [];
 
     for (const repo of repos) {
       this.assertOpen();
@@ -4427,19 +4505,7 @@ export class FactoryRunner {
         run.remoteDelivery?.some((intent) => intent.projectId === repo.projectId));
       const changed = hasPr || await hasRepoGitChanges(repo.cwd, repo.baseSha, this.exec);
       if (!changed) {
-        const cleaned = cleanupWorktree && await this.cleanupUnchangedRepo(repo, repoMeta, paseo);
-        repoDeliveries.push({
-          projectId: repo.projectId,
-          projectName: repo.projectName,
-          alias: repo.alias,
-          branch: repo.branch,
-          targetBranch: repo.baseBranch ?? params.targetBranch ?? null,
-          prUrl: null,
-          commitSha: repo.baseSha,
-          skipped: true,
-          worktreeCleaned: cleaned,
-          summary: "无代码改动，已跳过交付",
-        });
+        unchanged.push(repo);
         continue;
       }
 
@@ -4472,6 +4538,7 @@ export class FactoryRunner {
         note: params.note,
         cleanupWorktree: cleanupWorktree && repo.worktreeIsolated,
         ownershipToken: repoMeta?.ownershipToken,
+        cleanup: this.worktreeCleanupFor(run.id, repo.projectId, paseo),
         paseo,
         exec: this.exec,
         now: this.now,
@@ -4487,6 +4554,7 @@ export class FactoryRunner {
             (latest, receipt) => this.applyRemoteDeliveryReceipt(latest, receipt, repo.projectId))
         : await deliver();
       this.assertOpen();
+      if (mode !== "push-pr" && delivered.cleanup) await this.recordCleanupReceipts(run.id, [delivered.cleanup]);
       if (mode !== "push-pr" && delivered.merged) {
         const latest = this.requireRun(run.id);
         await this.commitRun(this.applyRepoMergeReceipt(latest, repo.projectId, delivered, this.now()));
@@ -4509,10 +4577,39 @@ export class FactoryRunner {
         remoteBranchDeleted: delivered.remoteBranchDeleted,
         worktreeCleaned: delivered.worktreeCleaned,
         workspaceArchived: delivered.workspaceArchived,
+        cleanup: delivered.cleanup,
         previewReleased: delivered.previewReleased,
         summary: delivered.summary,
       });
     }
+
+    if (cleanupWorktree && repoDeliveries.every((receipt) => !receipt.merged)) {
+      await this.releaseDeliveryPreview(run.id).catch(() => {});
+    }
+    for (const repo of unchanged) {
+      const repoMeta = meta?.repos?.get(repo.projectId);
+      const cleanup = cleanupWorktree
+        ? await this.cleanupDeliveryRepo(run.id, repo, repoMeta, paseo, repo.baseSha)
+        : { workspaceId: repo.workspaceId, status: "skipped" as const, reason: "未启用工作树清理", archivedAt: null };
+      await this.recordCleanupReceipts(run.id, [cleanup]);
+      repoDeliveries.push({
+        projectId: repo.projectId,
+        projectName: repo.projectName,
+        alias: repo.alias,
+        branch: repo.branch,
+        targetBranch: repo.baseBranch ?? params.targetBranch ?? null,
+        prUrl: null,
+        commitSha: repo.baseSha,
+        skipped: true,
+        worktreeCleaned: cleanup.status === "completed",
+        workspaceArchived: Boolean(cleanup.archivedAt),
+        previewReleased: this.deliveryPreviewReleased(run.id),
+        cleanup,
+        summary: cleanup.reason ? `无代码改动，已跳过交付（${cleanup.reason}）` : "无代码改动，已跳过交付",
+      });
+    }
+    repoDeliveries.sort((a, b) => repos.findIndex((repo) => repo.projectId === a.projectId) -
+      repos.findIndex((repo) => repo.projectId === b.projectId));
 
     const activeDeliveries = repoDeliveries.filter((item) => !item.skipped);
     const primary = activeDeliveries[0] ?? repoDeliveries[0];
@@ -4836,6 +4933,7 @@ export class FactoryRunner {
             releasePreview: mergeSettings.releasePreviewOnFinish,
             onReleasePreview: () => this.releaseDeliveryPreview(runId),
             ownershipToken: meta?.ownershipToken ?? null,
+            cleanup: this.worktreeCleanupFor(runId, current.projectId, paseo),
             paseo,
             exec: this.exec,
             now: this.now,
@@ -4848,11 +4946,12 @@ export class FactoryRunner {
         if (!delivery.merged) throw new Error("远端未确认 PR 合并");
 
         completed = await this.enqueue(runId, async () => {
-          const latest = this.runs.get(runId);
+          let latest = this.runs.get(runId);
           if (!latest || latest.phase !== "review" || latest.status !== "ready") return null;
+          if (delivery.cleanup) latest = await this.commitRun(this.applyRemoteDeliveryReceipt(latest, delivery));
           const next = completeDelivery(latest, latest.revision, delivery, this.now());
           await this.persistRun(next);
-          const finalRun = await this.cleanupInvestigationWorkspaces(next, paseo);
+          const finalRun = await this.cleanupInvestigationWorkspaces(next, paseo, mergeSettings.cleanupWorktreeOnFinish);
           return this.publishRunChange(latest, finalRun);
         });
       } finally {
@@ -4863,12 +4962,12 @@ export class FactoryRunner {
 
       if (completed) {
         void this.notify({
-          title: "软件工厂｜已全自动合并并清理",
+          title: "软件工厂｜PR 已自动合并",
           body: `「${completed.title}」${delivery.summary}`,
           key: `factory-autopilot-done:${completed.id}`,
         });
         const reportLines = [
-          `[软件工厂全自动交付完成] 「${completed.title}」已完成开发、验证、PR 评审合并与现场清理。`,
+          `[软件工厂全自动交付完成] 「${completed.title}」已完成开发、验证与 PR 合并。`,
           ...(delivery.prUrl ? [`- PR：${delivery.prUrl}`] : []),
           `- 结果：${delivery.summary}`,
           ...(completed.stagingEnvName ? [`- 下一步：如需对外发布到 Staging（${completed.stagingEnvName}），请告诉我或调用 factory_deploy_staging(runId="${completed.id}")。`] : []),
@@ -5282,6 +5381,7 @@ export class FactoryRunner {
     }
 
     const repoDeliveries: FactoryRepoDelivery[] = [];
+    const mergedHere = new Set<string>();
     let previewReleased = false;
     let delivery: FactoryDelivery;
     let completed: FactoryRun | null;
@@ -5314,7 +5414,7 @@ export class FactoryRunner {
         autoMergeEnabled: mergeSettings.autoMergePr,
         mergeMethod: mergeSettings.prMergeMethod,
         deleteRemoteBranch: mergeSettings.deleteRemoteBranchOnMerge,
-        cleanupWorktree: mergeSettings.cleanupWorktreeOnFinish,
+        cleanupWorktree: false,
         releasePreview: false,
         ownershipToken: repoMeta?.ownershipToken ?? null,
         paseo,
@@ -5395,6 +5495,7 @@ export class FactoryRunner {
         );
         if (!isCurrent()) return false;
         if (!mergedDelivery.merged) throw new Error(`「${repo.projectName}」远端未确认 PR 合并`);
+        mergedHere.add(repo.projectId);
         if (mergedDelivery.remoteBranchDeleted || mergedDelivery.worktreeCleaned || mergedDelivery.workspaceArchived) {
           await this.enqueue(runId, async () => {
             const latest = this.requireRun(runId);
@@ -5416,6 +5517,7 @@ export class FactoryRunner {
           remoteBranchDeleted: mergedDelivery.remoteBranchDeleted,
           worktreeCleaned: mergedDelivery.worktreeCleaned,
           workspaceArchived: mergedDelivery.workspaceArchived,
+          cleanup: mergedDelivery.cleanup,
           previewReleased,
           summary: mergedDelivery.summary,
         });
@@ -5429,9 +5531,30 @@ export class FactoryRunner {
         }
       }
 
+      if (mergeSettings.cleanupWorktreeOnFinish) {
+        for (const receipt of repoDeliveries) {
+          if (!mergedHere.has(receipt.projectId) || receipt.worktreeCleaned) continue;
+          const repo = getRunRepos(mergeRun).find((item) => item.projectId === receipt.projectId);
+          if (!repo || !receipt.commitSha) continue;
+          receipt.cleanup = await this.cleanupDeliveryRepo(runId, repo, meta?.repos?.get(repo.projectId), paseo, receipt.commitSha);
+          receipt.worktreeCleaned = receipt.cleanup.status === "completed";
+          receipt.workspaceArchived = Boolean(receipt.cleanup.archivedAt);
+          if (receipt.cleanup.reason) receipt.summary += `（Worktree 收尾：${receipt.cleanup.reason}）`;
+          await this.enqueue(runId, async () => {
+            const latest = this.requireRun(runId);
+            await this.commitRun(this.applyRemoteDeliveryReceipt(latest, {
+              ...receipt, mode: "push-pr", at: this.now(),
+            }, repo.projectId));
+          });
+        }
+      }
+
       for (const repo of unchangedRepos) {
         const repoMeta = meta?.repos?.get(repo.projectId);
-        const cleaned = mergeSettings.cleanupWorktreeOnFinish && await this.cleanupUnchangedRepo(repo, repoMeta, paseo);
+        const cleanup = mergeSettings.cleanupWorktreeOnFinish
+          ? await this.cleanupDeliveryRepo(runId, repo, repoMeta, paseo, repo.baseSha)
+          : { workspaceId: repo.workspaceId, status: "skipped" as const, reason: "未启用工作树清理", archivedAt: null };
+        await this.recordCleanupReceipts(runId, [cleanup]);
         repoDeliveries.push({
           projectId: repo.projectId,
           projectName: repo.projectName,
@@ -5441,9 +5564,11 @@ export class FactoryRunner {
           prUrl: null,
           commitSha: repo.baseSha,
           skipped: true,
-          worktreeCleaned: cleaned,
+          worktreeCleaned: cleanup.status === "completed",
+          workspaceArchived: Boolean(cleanup.archivedAt),
+          cleanup,
           previewReleased,
-          summary: cleaned ? "无代码改动，已跳过 PR 并清理临时工作树" : "无代码改动，已跳过 PR",
+          summary: cleanup.reason ? `无代码改动，已跳过 PR（${cleanup.reason}）` : "无代码改动，已跳过 PR",
         });
       }
 
@@ -5464,7 +5589,7 @@ export class FactoryRunner {
         workspaceArchived: repoDeliveries.every((item) => Boolean(item.workspaceArchived)),
         previewReleased,
         repos: repoDeliveries,
-        summary: `已按序自动合并 ${activeDeliveries.length} 个关联项目 PR 并清理全部工作树`,
+        summary: `已按序自动合并 ${activeDeliveries.length} 个关联项目 PR，工作树清理完成 ${repoDeliveries.filter((item) => item.worktreeCleaned).length}/${repoDeliveries.length}`,
         at: this.now(),
       });
 
@@ -5473,7 +5598,7 @@ export class FactoryRunner {
         if (!latest || latest.phase !== "review" || latest.status !== "ready") return null;
         const next = completeDelivery(latest, latest.revision, delivery, this.now());
         await this.persistRun(next);
-        const finalRun = await this.cleanupInvestigationWorkspaces(next, paseo);
+        const finalRun = await this.cleanupInvestigationWorkspaces(next, paseo, mergeSettings.cleanupWorktreeOnFinish);
         return this.publishRunChange(latest, finalRun);
       });
     } finally {
@@ -5485,7 +5610,7 @@ export class FactoryRunner {
     if (completed) {
       const activeDeliveries = repoDeliveries.filter((item) => !item.skipped);
       void this.notify({
-        title: "软件工厂｜多仓已全自动合并并清理",
+        title: "软件工厂｜多仓 PR 已自动合并",
         body: `「${completed.title}」${delivery.summary}`,
         key: `factory-autopilot-done:${completed.id}`,
       });
@@ -5493,7 +5618,7 @@ export class FactoryRunner {
         .filter((item) => item.prUrl)
         .map((item) => `- [${item.alias}] ${item.projectName} PR：${item.prUrl}`);
       const reportLines = [
-        `[软件工厂全自动多仓交付完成] 「${completed.title}」已完成跨仓开发、验证、按序 PR 合并与现场清理。`,
+        `[软件工厂全自动多仓交付完成] 「${completed.title}」已完成跨仓开发、验证与按序 PR 合并。`,
         ...prLines,
         `- 结果：${delivery.summary}`,
         ...(completed.stagingEnvName

@@ -2,11 +2,12 @@ import { createHash, randomUUID } from "node:crypto";
 import { lstat, realpath, rmdir } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
-import { isFactoryTerminalPhase, type FactoryRun } from "../../shared/factory";
+import { FACTORY_RUN_LABEL, isFactoryTerminalPhase, type FactoryCleanupReceipt, type FactoryRun } from "../../shared/factory";
 import {
   executeWorktreeCleanup, inspectWorktree, listWorktrees, prepareWorktreeCleanup, type WorktreeRow,
 } from "../../shared/worktrees";
-import { FACTORY_WORKSPACE_OWNER_KEY, verifyIsolatedWorktree } from "../factory/workspace-prep";
+import { verifyIsolatedWorktree } from "../factory/workspace-prep";
+import { boundedProbe, FACTORY_WORKSPACE_BRANCH_KEY, FACTORY_WORKSPACE_OWNER_KEY, FACTORY_WORKSPACE_PROJECT_KEY, FACTORY_WORKSPACE_RUN_KEY } from "./cleanup-safety";
 import { getLocation } from "../location";
 import { listProjectRepositories } from "../repositories";
 import {
@@ -96,9 +97,39 @@ async function workingFiles(path: string) {
   };
 }
 
-type RemoteLookup = (cwd: string, branch: string, head: string, cache?: RemoteEvidenceCache) => Promise<RemoteEvidence>;
+type RemoteLookup = (cwd: string, branch: string, head: string, cache?: RemoteEvidenceCache, deliveryTarget?: string) => Promise<RemoteEvidence>;
+export type FactoryCleanupTarget = {
+  workspaceId: string;
+  cwd: string;
+  projectCwd: string;
+  branch?: string | null;
+  expectedHeadSha?: string;
+  ownershipToken?: string | null;
+};
+
+type FactoryContext = {
+  runId: string;
+  projectId: string;
+  preparation?: boolean;
+  previewReleased: () => boolean;
+  assertOpen: () => void;
+};
+
+async function recheckGit(check: Check) {
+  const { root, path, head, branch } = check.target;
+  if (await canonical(path) !== path || await directoryIdentity(path) !== check.directoryIdentity) return false;
+  const files = await workingFiles(path);
+  const verified = await verifyIsolatedWorktree({ cwd: path, projectCwd: root, expectedBranch: branch }).catch(() => null);
+  const latest = registrations(await git(root, "worktree", "list", "--porcelain", "-z")).find((entry) => entry.path === path);
+  return Boolean(verified?.headSha === head && verified?.cwd === path && latest && !latest.locked && !latest.residual && latest.head === head && latest.branch === branch &&
+    await canonical(path) === path && await directoryIdentity(path) === check.directoryIdentity &&
+    !files.operation && !files.dirty && !files.hidden && !files.submodules);
+}
+
 type InspectOptions = {
   existingRemote?: RemoteEvidence;
+  factoryContext?: FactoryContext;
+  afterRemoval?: boolean;
   includeRemote?: boolean;
   skipMainWorkingFiles?: boolean;
   cache?: RemoteEvidenceCache;
@@ -153,7 +184,7 @@ async function resolveRemoteWithDeadline(
 
 export function createWorktreeManager(
   readRuns: () => Promise<FactoryRun[]>,
-  lookupRemote: RemoteLookup = (cwd, branch, head, cache) => remoteEvidence(cwd, branch, head, readCommand, cache),
+  lookupRemote: RemoteLookup = (cwd, branch, head, cache, deliveryTarget) => remoteEvidence(cwd, branch, head, readCommand, cache, deliveryTarget),
   remove = (root: string, path: string) => git(root, "worktree", "remove", "--", path),
   readWorktreeRoot: () => Promise<string | null> = () => getLocation().then(({ root, defaultRoot }) => root ?? defaultRoot),
 ) {
@@ -237,7 +268,7 @@ export function createWorktreeManager(
     ).map(({ value }) => value).sort((a, b) => a.id.localeCompare(b.id));
     const relatedRuns = state.runs?.filter((run) => [run, ...run.repos].some((repo) =>
       repo.workspaceId === owner?.id || inside(target.path, repo.cwd) || (repo.projectId === target.projectId && Boolean(target.branch) && repo.branch === target.branch),
-    )).sort((a, b) => a.id.localeCompare(b.id)) ?? [];
+    ) || run.investigationWorkspaces?.some((entry) => entry.workspaceId === owner?.id)).sort((a, b) => a.id.localeCompare(b.id)) ?? [];
     const factory = Boolean(owner?.metadata?.[FACTORY_WORKSPACE_OWNER_KEY] || relatedRuns.length);
     const workspaceProject = await canonical(owner?.projectRootPath);
     const owned = Boolean(owner && owner.workspaceKind === "worktree" && owner.projectId === target.projectId &&
@@ -246,18 +277,30 @@ export function createWorktreeManager(
     const source = target.main ? "main" : !path || target.residual ? "residual" : !owned ? "external" : factory ? "factory" : "paseo";
     if (target.main) blockers.push("主工作区");
     if (target.locked) blockers.push("Git Worktree 已锁定");
-    if (target.residual || !target.registered || path !== target.path) blockers.push("Git 注册或规范路径异常");
+    if (!options.afterRemoval && (target.residual || !target.registered || path !== target.path)) blockers.push("Git 注册或规范路径异常");
     if (!owned) blockers.push("无唯一且可信的 Paseo 所有权");
     if (matches.length > 1) blockers.push("多个工作区占用此路径");
-    if (owner && (owner.archivingAt || owner.status !== "done" || owner.setupStatus === "running" ||
+    if (owner && (owner.archivingAt || owner.status !== "done" || owner.setupStatus === "running" || (options.factoryContext && owner.pinnedAt) ||
       owner.scripts.some(({ lifecycle }) => lifecycle === "running"))) blockers.push("工作区、初始化或服务仍在运行或需要处理");
-    if (sessions.some((agent) => !agent.archivedAt && (agent.status !== "closed" || agent.workspaceId !== owner?.id))) {
+    const context = options.factoryContext;
+    if (sessions.some((agent) => {
+      if (agent.archivedAt) return false;
+      if (agent.workspaceId !== owner?.id || agent.activeTurn) return true;
+      if (agent.status === "closed") return false;
+      return !(context && agent.labels?.[FACTORY_RUN_LABEL] === context.runId && agent.status === "idle");
+    })) {
       blockers.push("存在未关闭或属于其他工作区的会话");
     }
     if (!state.runs) blockers.push("工厂任务状态未知");
-    if (factory && (!relatedRuns.length || relatedRuns.some((run) => !isFactoryTerminalPhase(run.phase) || run.activeSlot ||
-      (run.preview?.status === "ready" && !run.delivery?.previewReleased) ||
-      run.repos.some((repo) => repo.preview?.status === "ready" && !repo.previewReleased)))) {
+    if (factory && ((!relatedRuns.length && !context?.preparation) || relatedRuns.some((run) => {
+      const own = context?.runId === run.id;
+      if (context && (!own || context.preparation)) return true;
+      if (!own && (!isFactoryTerminalPhase(run.phase) || run.activeSlot)) return true;
+      const holdsPreview = (preview?: { status: string } | null) => preview?.status === "ready" || preview?.status === "failed";
+      if (own && context.previewReleased()) return false;
+      return (holdsPreview(run.preview) && (own || !run.delivery?.previewReleased)) ||
+        run.repos.some((repo) => holdsPreview(repo.preview) && (own || !repo.previewReleased));
+    }))) {
       blockers.push("工厂任务活跃、预览占用或归属不明");
     }
     if (!target.branch || !target.head) blockers.push("分支或 HEAD 未知");
@@ -265,6 +308,9 @@ export function createWorktreeManager(
     if (owner?.gitRuntime?.currentBranch && owner.gitRuntime.currentBranch !== target.branch) blockers.push("Paseo 与 Git 分支不一致");
 
     const validGit = path === target.path && !target.residual && target.registered;
+    const intent = context && relatedRuns.find((run) => run.id === context.runId)?.remoteDelivery?.find((item) =>
+      item.workspaceId === owner?.id && item.projectId === target.projectId &&
+      item.cwd === target.path && item.projectCwd === target.root && item.branch === target.branch && item.headSha === target.head);
     const shouldCheckFiles = validGit && !(options.skipMainWorkingFiles && target.main);
     const shouldCheckRemote = options.existingRemote === undefined && options.includeRemote !== false &&
       validGit && !target.main && Boolean(target.branch) && Boolean(target.head);
@@ -274,7 +320,7 @@ export function createWorktreeManager(
         ? verifyIsolatedWorktree({ cwd: target.path, projectCwd: target.root, expectedBranch: target.branch }).catch(() => null) : null,
       options.existingRemote ?? (shouldCheckRemote
         ? resolveRemoteWithDeadline(
-          () => lookupRemote(target.root, target.branch!, target.head!, options.cache),
+          () => lookupRemote(target.root, target.branch!, target.head!, options.cache, intent?.targetBranch),
           options.remoteDeadline,
           options.onRemoteTimeout,
         )
@@ -284,10 +330,10 @@ export function createWorktreeManager(
           .then((pages) => pages.flatMap((page) => page.entries)).catch(() => null) : null,
       validGit ? directoryIdentity(target.path) : null,
     ]);
-    if (!verified || verified.cwd !== target.path || verified.headSha !== target.head || verified.projectCwd !== target.root) {
+    if (!options.afterRemoval && (!verified || verified.cwd !== target.path || verified.headSha !== target.head || verified.projectCwd !== target.root)) {
       blockers.push("隔离 Git Worktree 或 HEAD 无法核验");
     }
-    if ((shouldCheckFiles && !files) || !fingerprint) blockers.push("无法核验本地文件");
+    if (!options.afterRemoval && ((shouldCheckFiles && !files) || !fingerprint)) blockers.push("无法核验本地文件");
     if (files?.operation) blockers.push("Git 操作未完成");
     if (files?.dirty) blockers.push("存在修改、未跟踪或忽略文件");
     if (files?.hidden || files?.submodules) blockers.push("存在隐藏索引状态或子模块");
@@ -309,7 +355,7 @@ export function createWorktreeManager(
       target, fingerprint, verified, files, remote, blockers,
       owner: owner && [owner.id, owner.workspaceDirectory, owner.projectRootPath, owner.createdAt,
         owner.status, owner.activityAt, owner.setupStatus, owner.gitRuntime?.isPaseoOwnedWorktree, owner.metadata?.[FACTORY_WORKSPACE_OWNER_KEY]],
-      sessions: sessions.map((agent) => [agent.id, agent.workspaceId, agent.cwd, agent.status, agent.archivedAt]),
+      sessions: sessions.map((agent) => [agent.id, agent.workspaceId, agent.cwd, agent.status, agent.archivedAt, agent.activeTurn]),
       runs: relatedRuns.map((run) => [run.id, run.revision, run.updatedAt, run.phase, run.activeSlot]),
     });
     const branchDeletable = Boolean(owned && remote.merge === "merged" && target.branch &&
@@ -325,6 +371,85 @@ export function createWorktreeManager(
   }
 
   return {
+    async cleanupFactory(paseo: Paseo, input: FactoryCleanupTarget, context: FactoryContext): Promise<FactoryCleanupReceipt> {
+      const receipt: FactoryCleanupReceipt = { workspaceId: input.workspaceId, status: "skipped", previewReleased: context.previewReleased() };
+      const runCheck = async (prior?: Check, afterRemoval = false) => {
+        const state = await inventory(paseo, context.projectId);
+        const target = afterRemoval ? prior?.target
+          : state.targets.find((item) => item.path === input.cwd && item.root === input.projectCwd);
+        if (!target || target.branch !== input.branch || !input.expectedHeadSha || target.head !== input.expectedHeadSha) {
+          throw new Error("Git 注册、分支或预期 HEAD 无法核实");
+        }
+        if (afterRemoval && (state.targets.some((item) => item.path === input.cwd && item.registered) || !await absent(input.cwd))) {
+          throw new Error("Git 注册或工作区目录重新出现，归档待核实");
+        }
+        const check = await inspect(paseo, state, target, {
+          existingRemote: afterRemoval ? prior?.remote : undefined, factoryContext: context, afterRemoval,
+        });
+        const owner = check.owner;
+        if (!input.ownershipToken || owner?.id !== input.workspaceId ||
+            (prior && owner.createdAt !== prior.owner?.createdAt) ||
+            owner.metadata?.[FACTORY_WORKSPACE_OWNER_KEY] !== input.ownershipToken ||
+            owner.metadata?.[FACTORY_WORKSPACE_RUN_KEY] !== context.runId ||
+            owner.metadata?.[FACTORY_WORKSPACE_PROJECT_KEY] !== context.projectId ||
+            owner.metadata?.[FACTORY_WORKSPACE_BRANCH_KEY] !== input.branch) {
+          throw new Error("工作区、任务或所有权标记不匹配");
+        }
+        if (owner.archivingAt) {
+          receipt.status = "pending";
+          throw new Error("工作区正在归档，完成状态待核实");
+        }
+        const run = state.runs?.find((item) => item.id === context.runId);
+        if (!context.preparation && !run) throw new Error("任务状态未知");
+        if (!context.preparation && ![run!, ...run!.repos].some((repo) => repo.workspaceId === input.workspaceId &&
+            repo.projectId === context.projectId && repo.cwd === input.cwd && repo.branch === input.branch)) {
+          throw new Error("任务已不再持有该 Worktree");
+        }
+        if (check.row.blockers.length) throw new Error(check.row.blockers.join("、"));
+        return check;
+      };
+      const controller = AbortSignal.timeout(30_000);
+      let removalStarted = false;
+      try {
+        const check = await boundedProbe(controller, async () => {
+          const check = await runCheck();
+          const fresh = await runCheck(check, false);
+          if (fresh.stamp !== check.stamp || !await recheckGit(fresh)) {
+            throw new Error("清理检查后工作区或 Git 状态已变化");
+          }
+          return fresh;
+        });
+        context.assertOpen();
+        removalStarted = true;
+        await boundedProbe(controller, () => remove(check.target.root, check.target.path));
+        receipt.directoryRemoved = await absent(input.cwd);
+        if (!receipt.directoryRemoved) throw new Error("Git 移除后目录仍在");
+        const readLocalBranch = () => git(check.target.root, "show-ref", "--verify", "--quiet", "refs/heads/" + input.branch)
+          .then(() => true, (error) => error?.code === 1 ? false : undefined);
+        const localBranchRetained = await readLocalBranch();
+        if (localBranchRetained !== undefined) receipt.localBranchRetained = localBranchRetained;
+        await boundedProbe(controller, () => runCheck(check, true));
+        context.assertOpen();
+        if (!await absent(input.cwd)) throw new Error("工作区目录重新出现，归档待核实");
+        const archive = await boundedProbe(controller, () => paseo.workspaces.archive(input.workspaceId));
+        receipt.directoryRemoved = await absent(input.cwd);
+        const branchAfterArchive = await readLocalBranch();
+        if (branchAfterArchive !== undefined) receipt.localBranchRetained = branchAfterArchive;
+        if (archive.error) return { ...receipt, status: "failed", reason: archive.error };
+        if (archive.workspaceId !== input.workspaceId || !archive.archivedAt) {
+          return { ...receipt, status: "pending", reason: "工作区归档尚未确认" };
+        }
+        receipt.archivedAt = archive.archivedAt;
+        return receipt.directoryRemoved ? { ...receipt, status: "completed" }
+          : { ...receipt, status: "failed", reason: "工作区已归档，目录仍在" };
+      } catch (error) {
+        return {
+          ...receipt,
+          status: controller.aborted || receipt.status === "pending" ? "pending" : removalStarted ? "failed" : receipt.status,
+          reason: controller.aborted ? "清理检查或操作超时，结果待核实" : (error instanceof Error ? error.message : String(error)),
+        };
+      }
+    },
     async list(paseo: Paseo, options: ListOptions = {}) {
       const includeRemote = options.includeRemote ?? true;
       const remoteTimeoutMs = options.remoteTimeoutMs ?? DEFAULT_LIST_REMOTE_TIMEOUT_MS;
@@ -399,11 +524,7 @@ export function createWorktreeManager(
               continue;
             }
             const { root, head, branch } = current.target;
-            const latest = registrations(await git(root, "worktree", "list", "--porcelain", "-z")).find((entry) => entry.path === path);
-            const files = latest && await workingFiles(path);
-            if (!latest || latest.locked || latest.residual || latest.head !== head || latest.branch !== branch ||
-              await canonical(path) !== path || await directoryIdentity(path) !== fresh.directoryIdentity ||
-              !files || files.operation || files.dirty || files.hidden || files.submodules) {
+            if (!await recheckGit(fresh)) {
               results.push({ id, path, status: "skipped", message: "Git 注册或本地文件发生变化，请重新确认" });
               continue;
             }

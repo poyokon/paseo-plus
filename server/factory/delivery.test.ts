@@ -146,8 +146,9 @@ test("keep-branch commits pending worktree changes and preserves branch without 
     now: () => NOW,
   });
   assert.equal(second.commitSha, branchHead, "clean worktree must not create redundant commits");
-  assert.equal(second.worktreeCleaned, true);
-  assert.equal(await pathExists(worktreeDir), false, "worktree directory removed after cleanup");
+  assert.equal(second.worktreeCleaned, false);
+  assert.equal(second.cleanup?.status, "skipped");
+  assert.equal(await pathExists(worktreeDir), true);
   assert.equal(await runGit(mainDir, ["rev-parse", branch]), branchHead, "branch ref must survive cleanup");
 });
 
@@ -167,14 +168,14 @@ test("merge-local succeeds when target main repo is clean and optionally cleans 
   assert.equal(delivery.targetBranch, "main");
   assert.equal(delivery.prUrl, null);
   assert.equal(delivery.merged, true);
-  assert.equal(delivery.worktreeCleaned, true);
+  assert.equal(delivery.worktreeCleaned, false);
   assert.match(delivery.summary, /合并到本地 main/);
 
   const mainHead = await runGit(mainDir, ["rev-parse", "HEAD"]);
   assert.equal(mainHead, delivery.commitSha);
   assert.notEqual(mainHead, baseSha);
   assert.equal(await readFile(join(mainDir, "added.ts"), "utf8"), "export const answer = 42;\n");
-  assert.equal(await pathExists(worktreeDir), false, "isolated worktree should be removed");
+  assert.equal(await pathExists(worktreeDir), true);
   assert.equal(await pathExists(mainDir), true, "main repo must remain intact");
 });
 
@@ -263,7 +264,7 @@ test("merge-local aborts cleanly on merge conflict and refuses merging main repo
   assert.match(await runGit(mainDir, ["status", "--porcelain"]), /dirty-main\.txt/);
 });
 
-test("discardDelivery removes isolated worktree safely and refuses to delete main repo or symlinks to it", async (t) => {
+test("discardDelivery requires host ownership and preserves main and isolated directories without it", async (t) => {
   const { rootDir, mainDir, worktreeDir, branch } = await createRepoWithWorktree(t, "factory/discard-1");
   assert.equal(await resolveProjectRepoRoot(worktreeDir), mainDir);
 
@@ -314,14 +315,10 @@ test("discardDelivery removes isolated worktree safely and refuses to delete mai
   );
   assert.equal(await pathExists(subDir), true);
 
-  const removed = await discardDelivery({
-    workspaceId: "ws-wt-1",
-    cwd: worktreeDir,
-    projectCwd: mainDir,
-    branch,
-  });
-  assert.equal(removed.cleaned, true);
-  assert.equal(await pathExists(worktreeDir), false, "isolated worktree must be removed");
+  await assert.rejects(discardDelivery({
+    workspaceId: "ws-wt-1", cwd: worktreeDir, projectCwd: mainDir, branch,
+  }), /无法核实 Paseo/);
+  assert.equal(await pathExists(worktreeDir), true);
   assert.equal(await pathExists(mainDir), true, "main repo must remain intact");
 });
 
@@ -354,14 +351,17 @@ test("discardDelivery delegates to cleanupPreparedWorktree with ownership verifi
   } as unknown as WorkspacePrepPaseoApi;
 
   const result = await discardDelivery({
-    workspaceId: "ws-owned",
-    cwd: worktreeDir,
-    projectCwd: mainDir,
-    branch,
-    ownershipToken: token,
-    paseo: fakePaseo,
+    workspaceId: "ws-owned", cwd: worktreeDir, projectCwd: mainDir, branch,
+    ownershipToken: token, paseo: fakePaseo,
+    cleanup: async (target) => {
+      assert.equal(target.ownershipToken, token);
+      assert.equal(target.expectedHeadSha, await runGit(worktreeDir, ["rev-parse", "HEAD"]));
+      await fakePaseo.workspaces.archive(target.workspaceId);
+      return { workspaceId: target.workspaceId, status: "pending", reason: "归档结果待核实" };
+    },
   });
-  assert.equal(result.cleaned, true);
+  assert.equal(result.cleaned, false);
+  assert.equal(result.receipt?.status, "pending");
   assert.deepEqual(archived, ["ws-owned"]);
 });
 
@@ -1935,6 +1935,19 @@ test("mergePrAndCleanup enforces strict pre-merge SHA/branch/target/CI gate and 
     assert.equal(await pathExists(worktreeDir), true);
   });
 
+  await t.test("preserves merge evidence when the local branch cannot be verified", async () => {
+    const { exec } = makeGateExec(validSnapshot);
+    const result = await mergePrAndCleanup({
+      ...mergeInput, deleteRemoteBranch: false, cleanupWorktree: false,
+      exec: (command, args, cwd) => args.includes("show-ref")
+        ? Promise.reject(new Error("local Git query unavailable"))
+        : exec(command, args, cwd),
+    });
+    assert.equal(result.mergeCommitSha, headSha);
+    assert.equal(result.cleanup?.localBranchRetained, undefined);
+    assert.match(result.summary, /本地分支状态待核实/);
+  });
+
   for (const drift of ["remote", "local", "none"] as const) {
     await t.test(`lease-protected cleanup with ${drift} drift`, async () => {
       const remoteDir = join(mainDir, `../remote-${drift}.git`);
@@ -1967,15 +1980,14 @@ test("mergePrAndCleanup enforces strict pre-merge SHA/branch/target/CI gate and 
         },
       });
       assert.equal(delivery.remoteBranchDeleted, drift !== "remote");
-      assert.equal(delivery.worktreeCleaned, drift !== "local");
+      assert.equal(delivery.worktreeCleaned, false);
+      assert.equal(await pathExists(worktreeDir), true);
       assert.equal(delivery.previewReleased, true);
       assert.equal(await runGit(mainDir, ["rev-parse", ref]), drift === "local" ? next : headSha);
       assert.match(delivery.summary, /已保留本地分支/);
       if (drift === "local") {
-        assert.match(delivery.summary, /Worktree 未清理.*已变化/);
+        assert.match(delivery.summary, /Worktree 未清理/);
         await runGit(worktreeDir, ["update-ref", ref, headSha, next]);
-      } else {
-        await runGit(mainDir, ["worktree", "add", worktreeDir, branch]);
       }
       if (drift === "remote") {
         assert.match(delivery.summary, /远程分支删除未完成/);
