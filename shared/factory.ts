@@ -527,6 +527,17 @@ export const FactoryReviewReportSchema = z.object({
 });
 export type FactoryReviewReport = z.infer<typeof FactoryReviewReportSchema>;
 
+export const FactoryCleanupReceiptSchema = z.object({
+  workspaceId: z.string(),
+  status: z.enum(["completed", "skipped", "pending", "failed"]),
+  reason: z.string().optional(),
+  directoryRemoved: z.boolean().optional(),
+  archivedAt: nullableString.optional(),
+  localBranchRetained: z.boolean().optional(),
+  previewReleased: z.boolean().optional(),
+});
+export type FactoryCleanupReceipt = z.infer<typeof FactoryCleanupReceiptSchema>;
+
 export const FactoryRepoDeliverySchema = z.object({
   projectId: z.string().min(1),
   projectName: z.string(),
@@ -541,6 +552,7 @@ export const FactoryRepoDeliverySchema = z.object({
   skipped: z.boolean().optional(),
   merged: z.boolean().optional(),
   remoteBranchDeleted: z.boolean().optional(),
+  cleanup: FactoryCleanupReceiptSchema.optional(),
   worktreeCleaned: z.boolean().default(false),
   workspaceArchived: z.boolean().optional(),
   previewReleased: z.boolean().optional(),
@@ -558,6 +570,7 @@ export const FactoryDeliverySchema = z.object({
   mergeCommitSha: z.string().optional(),
   merged: z.boolean().optional(),
   remoteBranchDeleted: z.boolean().optional(),
+  cleanup: FactoryCleanupReceiptSchema.optional(),
   worktreeCleaned: z.boolean(),
   workspaceArchived: z.boolean().optional(),
   previewReleased: z.boolean().optional(),
@@ -630,6 +643,7 @@ export const FactoryPrTitleSchema = z.string()
   .refine((title) => !title.startsWith("-"), "PR 标题不能以连字符开头");
 
 export const FactoryInvestigationWorkspaceSchema = z.object({
+  cwd: z.string().optional(),
   workspaceId: z.string().min(1),
   projectId: z.string().min(1),
   owner: z.string().min(1),
@@ -667,6 +681,7 @@ export const FactoryRunSchema = z.object({
   workspaceName: z.string(),
   cwd: z.string().min(1),
   repos: z.array(FactoryRepoTargetSchema).default([]),
+  cleanupReceipts: z.array(FactoryCleanupReceiptSchema).optional(),
   investigationWorkspaces: z.array(FactoryInvestigationWorkspaceSchema).default([]),
   executionKind: FactoryExecutionKindSchema.default("git-code"),
   worktreeIsolated: z.boolean().default(true),

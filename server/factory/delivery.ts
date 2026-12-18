@@ -7,6 +7,7 @@ import {
   FactoryDeliverySchema,
   FactoryPrTitleSchema,
   type FactoryRun,
+  type FactoryCleanupReceipt,
   type FactoryRemoteDeliveryIntent,
   type FactoryDelivery,
   type FactoryDeliveryMode,
@@ -22,6 +23,7 @@ import {
   cleanupPreparedWorktree,
   verifyIsolatedWorktree,
   type WorkspacePrepPaseoApi,
+  type CleanupPreparedWorktreeInput,
 } from "./workspace-prep";
 
 export type { PrCiStatusResult } from "./pr-ci";
@@ -50,12 +52,13 @@ export type DeliverRunInput = RemoteDeliveryOptions & {
   prBody?: string | null;
   note?: string | null;
   cleanupWorktree?: boolean;
-  priorPrDelivery?: Pick<FactoryDelivery, "prUrl" | "prNumber" | "prPlatform" | "targetBranch" | "commitSha" | "worktreeCleaned" | "workspaceArchived">;
+  priorPrDelivery?: Pick<FactoryDelivery, "prUrl" | "prNumber" | "prPlatform" | "targetBranch" | "commitSha" | "worktreeCleaned" | "workspaceArchived" | "cleanup" | "previewReleased">;
   onConfirmed?: (receipt: FactoryDelivery) => Promise<void>;
   onCleanup?: (execute: () => Promise<FactoryDelivery>) => Promise<FactoryDelivery>;
   onReleasePreview?: () => Promise<void>;
   assertOpen?: () => void;
   ownershipToken?: string | null;
+  cleanup?: CleanupPreparedWorktreeInput["cleanup"];
   paseo?: WorkspacePrepPaseoApi;
   exec?: DeliveryCommandRunner;
   now?: () => string;
@@ -68,12 +71,14 @@ export type DiscardDeliveryInput = {
   expectedHeadSha?: string;
   branch?: string | null;
   ownershipToken?: string | null;
+  cleanup?: CleanupPreparedWorktreeInput["cleanup"];
   paseo?: WorkspacePrepPaseoApi;
   exec?: DeliveryCommandRunner;
 };
 
 export type DiscardDeliveryResult = {
   cleaned: boolean;
+  receipt?: FactoryCleanupReceipt;
   reason?: string;
 };
 
@@ -208,8 +213,10 @@ export type MergePrAndCleanupInput = {
   releasePreview?: boolean;
   onReleasePreview?: () => Promise<void>;
   onConfirmed?: (receipt: FactoryDelivery) => Promise<void>;
+  onCleanup?: DeliverRunInput["onCleanup"];
   assertOpen?: () => void;
   ownershipToken?: string | null;
+  cleanup?: CleanupPreparedWorktreeInput["cleanup"];
   paseo?: WorkspacePrepPaseoApi;
   exec?: DeliveryCommandRunner;
   now?: () => string;
@@ -415,11 +422,12 @@ async function maybeCleanupWorktree(input: {
   branch: string;
   expectedHeadSha?: string;
   ownershipToken?: string | null;
+  cleanup?: CleanupPreparedWorktreeInput["cleanup"];
   paseo?: WorkspacePrepPaseoApi;
   exec: DeliveryCommandRunner;
-}): Promise<{ cleaned: boolean; warning?: string }> {
+}): Promise<{ cleaned: boolean; warning?: string; receipt: FactoryCleanupReceipt }> {
   if (!input.shouldCleanup) {
-    return { cleaned: false };
+    return { cleaned: false, receipt: { workspaceId: input.workspaceId, status: "skipped", reason: "未启用工作树清理" } };
   }
   try {
     const result = await discardDelivery({
@@ -429,12 +437,14 @@ async function maybeCleanupWorktree(input: {
       branch: input.branch,
       expectedHeadSha: input.expectedHeadSha,
       ownershipToken: input.ownershipToken,
+      cleanup: input.cleanup,
       paseo: input.paseo,
       exec: input.exec,
     });
-    return { cleaned: result.cleaned, warning: result.reason };
+    return { cleaned: result.cleaned, warning: result.reason, receipt: result.receipt! };
   } catch (error) {
-    return { cleaned: false, warning: errorDetail(error) };
+    const reason = errorDetail(error);
+    return { cleaned: false, warning: reason, receipt: { workspaceId: input.workspaceId, status: "skipped", reason } };
   }
 }
 
@@ -449,31 +459,18 @@ export async function discardDelivery(input: DiscardDeliveryInput): Promise<Disc
     throw new WorkspacePrepError("CLEANUP_REFUSED", "拒绝清理主仓库目录：只能清理隔离 Worktree");
   }
 
-  if (input.expectedHeadSha) {
-    const verified = await verifyIsolatedWorktree({ cwd: resolvedCwd, projectCwd, expectedBranch: input.branch });
-    const pathspec = await hasSymlinkedNodeModules(resolvedCwd) ? ["--", ".", ":!node_modules"] : [];
-    if (verified.headSha !== input.expectedHeadSha || await git(exec, resolvedCwd, ["status", "--porcelain", ...pathspec])) {
-      throw new WorkspacePrepError("CLEANUP_REFUSED", "隔离 Worktree 的 HEAD 或工作区内容已变化");
-    }
-  }
-
-  if (input.paseo) {
-    const result = await cleanupPreparedWorktree({
-      workspaceId: input.workspaceId,
-      cwd: resolvedCwd,
-      projectCwd,
-      expectedBranch: input.branch ?? null,
-      ownershipToken: input.ownershipToken ?? null,
-      paseo: input.paseo,
-    });
-    return { cleaned: result.cleaned, reason: result.reason };
-  }
-
-  if (!input.expectedHeadSha) {
-    await verifyIsolatedWorktree({ cwd: resolvedCwd, projectCwd, expectedBranch: input.branch });
-  }
-  await git(exec, projectCwd, ["worktree", "remove", ...(input.expectedHeadSha ? [] : ["--force"]), resolvedCwd]);
-  return { cleaned: true };
+  if (!input.paseo) throw new WorkspacePrepError("CLEANUP_REFUSED", "无法核实 Paseo 工作区及占用状态");
+  const result = await cleanupPreparedWorktree({
+    workspaceId: input.workspaceId,
+    cwd: input.cwd,
+    projectCwd,
+    expectedBranch: input.branch,
+    expectedHeadSha: input.expectedHeadSha,
+    ownershipToken: input.ownershipToken,
+    cleanup: input.cleanup,
+    paseo: input.paseo,
+  });
+  return { cleaned: result.cleaned, reason: result.reason, receipt: result.receipt };
 }
 
 function matchesPrUrl(url: string, remote: ParsedRemote, number: number): boolean {
@@ -673,7 +670,9 @@ export async function deliverRun(input: DeliverRunInput): Promise<FactoryDeliver
       cwd: worktreeCwd,
       projectCwd,
       branch,
+      expectedHeadSha: commitSha,
       ownershipToken: input.ownershipToken,
+      cleanup: input.cleanup,
       paseo: input.paseo,
       exec,
     });
@@ -685,6 +684,8 @@ export async function deliverRun(input: DeliverRunInput): Promise<FactoryDeliver
       prUrl: null,
       commitSha,
       worktreeCleaned: cleanup.cleaned,
+      cleanup: cleanup.receipt,
+      workspaceArchived: Boolean(cleanup.receipt.archivedAt),
       summary: `已保留分支 ${branch}（${commitSha.slice(0, 8)}）${cleanSuffix}${noteSuffix}`,
       at: nowIso,
     });
@@ -737,7 +738,7 @@ export async function deliverRun(input: DeliverRunInput): Promise<FactoryDeliver
       throw new Error(`目标分支与开发分支相同（${verifiedWorktree.branch}），无法合并到自身`);
     }
 
-    const { branch } = await ensureWorktreeCommitted(worktreeCwd, commitTitle, exec);
+    const { branch, commitSha } = await ensureWorktreeCommitted(worktreeCwd, commitTitle, exec);
     if (targetBranch !== currentMainBranch) {
       await git(exec, projectCwd, ["checkout", targetBranch]);
     }
@@ -756,7 +757,9 @@ export async function deliverRun(input: DeliverRunInput): Promise<FactoryDeliver
       cwd: worktreeCwd,
       projectCwd,
       branch,
+      expectedHeadSha: commitSha,
       ownershipToken: input.ownershipToken,
+      cleanup: input.cleanup,
       paseo: input.paseo,
       exec,
     });
@@ -772,7 +775,8 @@ export async function deliverRun(input: DeliverRunInput): Promise<FactoryDeliver
       commitSha: mergedSha,
       merged: true,
       worktreeCleaned: cleanup.cleaned,
-      workspaceArchived: cleanup.cleaned && Boolean(input.paseo),
+      cleanup: cleanup.receipt,
+      workspaceArchived: Boolean(cleanup.receipt.archivedAt),
       summary: `已将分支 ${branch} 合并到本地 ${targetBranch}（${mergedSha.slice(0, 8)}）${cleanSuffix}`,
       at: nowIso,
     });
@@ -977,14 +981,19 @@ export async function deliverRun(input: DeliverRunInput): Promise<FactoryDeliver
     remoteBranchDeleted: false,
     worktreeCleaned: missingWorktree && Boolean(input.priorPrDelivery?.worktreeCleaned),
     workspaceArchived: missingWorktree && Boolean(input.priorPrDelivery?.workspaceArchived),
-    previewReleased: false,
+    cleanup: input.priorPrDelivery?.cleanup ?? (!allowCleanup ? { workspaceId: run.workspaceId, status: "skipped", reason: "未启用工作树清理" } : undefined),
+    previewReleased: input.priorPrDelivery?.previewReleased ?? false,
     summary: merged ? `已核实 PR 已合并：${prUrl}` : retryPr ? `已核实已有 PR：${prUrl}` : `已推送分支 ${safeBranch} 并创建 PR：${prUrl}`,
     at: nowIso,
   });
   await input.onConfirmed?.(receipt);
   input.assertOpen?.();
   if (!allowCleanup || missingWorktree || merged || input.recoverLegacyPr) return receipt;
-  await input.onReleasePreview?.().catch(() => {});
+  let previewCleanupNote: string | undefined;
+  const previewReleased = await input.onReleasePreview?.().then(() => true, (error) => {
+    previewCleanupNote = `Preview 释放未确认：${errorDetail(error)}`;
+    return false;
+  }) ?? false;
   input.assertOpen?.();
   const cleanupDelivery = async () => {
     const cleanup = await maybeCleanupWorktree({
@@ -993,15 +1002,23 @@ export async function deliverRun(input: DeliverRunInput): Promise<FactoryDeliver
       cwd: worktreeCwd,
       projectCwd,
       branch: safeBranch,
+      expectedHeadSha: commitSha,
       ownershipToken: input.ownershipToken,
+      cleanup: input.cleanup,
       paseo: input.paseo,
       exec,
     });
     return {
       ...receipt,
       worktreeCleaned: cleanup.cleaned,
-      workspaceArchived: cleanup.cleaned && Boolean(input.paseo),
-      summary: cleanup.cleaned ? `${receipt.summary}，已清理隔离 Worktree` : receipt.summary,
+      cleanup: cleanup.receipt,
+      workspaceArchived: Boolean(cleanup.receipt.archivedAt),
+      previewReleased,
+      summary: [
+        receipt.summary,
+        cleanup.cleaned ? "已清理隔离 Worktree" : cleanup.warning ? `Worktree 未清理：${cleanup.warning}` : null,
+        previewCleanupNote,
+      ].filter(Boolean).join("，"),
     };
   };
   return input.onCleanup ? input.onCleanup(cleanupDelivery) : cleanupDelivery();
@@ -1311,65 +1328,76 @@ export async function mergePrAndCleanup(input: MergePrAndCleanupInput): Promise<
   await input.onConfirmed?.(receipt);
   input.assertOpen?.();
 
-  let remoteBranchDeleted = false;
-  let remoteCleanupNote: string | null = null;
-  if (input.deleteRemoteBranch !== false) {
-    try {
-      const pushUrl = await git(exec, worktreeCwd, ["remote", "get-url", "--push", "--all", "origin"]);
-      if (pushUrl !== origin) throw new Error("origin 推送地址与已验证地址不一致");
-      input.assertOpen?.();
-      const output = await git(exec, worktreeCwd, [
-        "push", "--porcelain", "--no-follow-tags", `--force-with-lease=${branchRef}:${commitSha}`,
-        "--", pushUrl, `:${branchRef}`,
-      ]);
-      remoteBranchDeleted = output.split("\n").some((line) => line.startsWith(`-\t:${branchRef}\t`));
-      if (!remoteBranchDeleted) remoteCleanupNote = "远程分支删除结果未获确认";
-    } catch (error) {
-      remoteCleanupNote = `远程分支删除未完成：${errorDetail(error)}`;
+  const cleanupDelivery = async (): Promise<FactoryDelivery> => {
+    let remoteBranchDeleted = false;
+    let remoteCleanupNote: string | null = null;
+    if (input.deleteRemoteBranch !== false) {
+      try {
+        const pushUrl = await git(exec, worktreeCwd, ["remote", "get-url", "--push", "--all", "origin"]);
+        if (pushUrl !== origin) throw new Error("origin 推送地址与已验证地址不一致");
+        input.assertOpen?.();
+        const output = await git(exec, worktreeCwd, [
+          "push", "--porcelain", "--no-follow-tags", `--force-with-lease=${branchRef}:${commitSha}`,
+          "--", pushUrl, `:${branchRef}`,
+        ]);
+        remoteBranchDeleted = output.split("\n").some((line) => line.startsWith(`-\t:${branchRef}\t`));
+        if (!remoteBranchDeleted) remoteCleanupNote = "远程分支删除结果未获确认";
+      } catch (error) {
+        remoteCleanupNote = `远程分支删除未完成：${errorDetail(error)}`;
+      }
     }
-  }
 
-  input.assertOpen?.();
-  let previewReleased = false;
-  let previewCleanupNote: string | null = null;
-  if (input.releasePreview !== false && input.onReleasePreview) {
-    try {
-      await input.onReleasePreview();
-      previewReleased = true;
-    } catch (error) {
-      previewCleanupNote = `Preview 未释放：${errorDetail(error)}`;
+    input.assertOpen?.();
+    let previewReleased = false;
+    let previewCleanupNote: string | null = null;
+    if (input.releasePreview !== false && input.onReleasePreview) {
+      try {
+        await input.onReleasePreview();
+        previewReleased = true;
+      } catch (error) {
+        previewCleanupNote = `Preview 未释放：${errorDetail(error)}`;
+      }
     }
-  }
 
-  input.assertOpen?.();
-  const cleanup = await maybeCleanupWorktree({
-    shouldCleanup: shouldCleanupWorktree,
-    workspaceId: input.run.workspaceId,
-    cwd: worktreeCwd,
-    projectCwd,
-    branch,
-    expectedHeadSha: commitSha,
-    ownershipToken: input.ownershipToken,
-    paseo: input.paseo,
-    exec,
-  });
+    input.assertOpen?.();
+    const cleanup = await maybeCleanupWorktree({
+      shouldCleanup: shouldCleanupWorktree,
+      workspaceId: input.run.workspaceId,
+      cwd: worktreeCwd,
+      projectCwd,
+      branch,
+      expectedHeadSha: commitSha,
+      ownershipToken: input.ownershipToken,
+      cleanup: input.cleanup,
+      paseo: input.paseo,
+      exec,
+    });
 
-  const receiptParts = [
-    remoteBranchDeleted ? "已删远程分支" : remoteCleanupNote,
-    cleanup.cleaned ? "已清理本地 Worktree" : cleanup.warning ? `Worktree 未清理：${cleanup.warning}` : null,
-    "已保留本地分支（无法原子核实分支尖端及检出状态）",
-    cleanup.cleaned && Boolean(input.paseo) ? "已归档临时工作区" : null,
-    previewReleased ? "已释放 Preview 容器" : previewCleanupNote,
-  ].filter(Boolean);
+    const localBranchRetained = cleanup.receipt.localBranchRetained ??
+      await git(exec, projectCwd, ["show-ref", "--verify", "--quiet", branchRef])
+        .then(() => true, (error) => error?.code === 1 ? false : undefined);
+    if (localBranchRetained !== undefined) cleanup.receipt.localBranchRetained = localBranchRetained;
+    const localBranchNote = localBranchRetained === undefined ? "本地分支状态待核实"
+      : localBranchRetained ? "已保留本地分支" : "本地分支已不存在";
+    const receiptParts = [
+      remoteBranchDeleted ? "已删远程分支" : remoteCleanupNote,
+      cleanup.cleaned ? "已清理本地 Worktree" : cleanup.warning ? `Worktree 未清理：${cleanup.warning}` : null,
+      localBranchNote,
+      Boolean(cleanup.receipt.archivedAt) ? "已归档临时工作区" : null,
+      previewReleased ? "已释放 Preview 容器" : previewCleanupNote,
+    ].filter(Boolean);
 
-  return {
-    ...receipt,
-    remoteBranchDeleted,
-    worktreeCleaned: cleanup.cleaned,
-    workspaceArchived: cleanup.cleaned && Boolean(input.paseo),
-    previewReleased,
-    summary: receiptParts.length > 0 ? `${receipt.summary}（${receiptParts.join(" · ")}）` : receipt.summary,
+    return {
+      ...receipt,
+      remoteBranchDeleted,
+      worktreeCleaned: cleanup.cleaned,
+      cleanup: cleanup.receipt,
+      workspaceArchived: Boolean(cleanup.receipt.archivedAt),
+      previewReleased,
+      summary: receiptParts.length > 0 ? `${receipt.summary}（${receiptParts.join(" · ")}）` : receipt.summary,
+    };
   };
+  return input.onCleanup ? input.onCleanup(cleanupDelivery) : cleanupDelivery();
 }
 
 const DEFAULT_RECONCILE_TIMEOUT_MS = 10_000;

@@ -3876,7 +3876,7 @@ test("multi-repo runChecks(repoId), chained withPreview env propagation, getDiff
   assert.ok(hostChecks.releasedRunIds.includes(started.id), "discardRun must release run previews");
 });
 
-test("multi-repo Autopilot opens cross-linked PRs in order, skips untouched repo, polls CI, merges in order, cleans up all repos, and round-trips through FactoryStore", async (t) => {
+test("multi-repo Autopilot opens cross-linked PRs in order, skips untouched repo, polls CI, merges in order, preserves mixed cleanup receipts, and round-trips through FactoryStore", async (t) => {
   const dir = await makeTempDir(t);
   const runsPath = join(dir, "factory-runs.json");
   const store = new FactoryStore(runsPath);
@@ -3887,7 +3887,7 @@ test("multi-repo Autopilot opens cross-linked PRs in order, skips untouched repo
   const openedPrOrder: Array<{ cwd: string; prBody?: string | null }> = [];
   const ciPollCounts = new Map<string, number>();
   const mergedOrder: Array<{ cwd: string; prNumber: number | null }> = [];
-  const discardedUntouched: string[] = [];
+  const cleanupAttempts: string[] = [];
   const leadMessages: string[] = [];
 
   const projectNames: Record<string, string> = {
@@ -4056,6 +4056,7 @@ test("multi-repo Autopilot opens cross-linked PRs in order, skips untouched repo
     },
     mergePrAndCleanup: async (input) => {
       mergedOrder.push({ cwd: input.run.cwd, prNumber: input.prNumber });
+      assert.equal(input.cleanupWorktree, false, "cleanup waits for multi-repo preview release");
       return {
         mode: "push-pr",
         targetBranch: "main",
@@ -4065,16 +4066,23 @@ test("multi-repo Autopilot opens cross-linked PRs in order, skips untouched repo
         commitSha: "c".repeat(40),
         merged: true,
         remoteBranchDeleted: true,
-        worktreeCleaned: true,
-        workspaceArchived: true,
+        mergeCommitSha: "d".repeat(40),
+        worktreeCleaned: false,
+        workspaceArchived: false,
         previewReleased: true,
         summary: `已自动合并 PR #${input.prNumber}`,
         at: "2026-12-17T08:40:00.000Z",
       };
     },
     discard: async (input) => {
-      discardedUntouched.push(input.workspaceId);
-      return { cleaned: true };
+      cleanupAttempts.push(input.workspaceId);
+      assert.equal(hostChecks.releasedRunIds.length, 1);
+      const failed = input.workspaceId === "ws-wt-proj-fe";
+      return { cleaned: !failed, receipt: {
+        workspaceId: input.workspaceId, status: failed ? "failed" : "completed",
+        archivedAt: failed ? null : "2026-12-17T08:41:00.000Z", directoryRemoved: true,
+        ...(failed ? { reason: "归档拒绝" } : {}),
+      } };
     },
     ciPollIntervalMs: 5,
     ciPollMaxAttempts: 5,
@@ -4144,12 +4152,20 @@ test("multi-repo Autopilot opens cross-linked PRs in order, skips untouched repo
   ]);
 
   // Untouched repo worktree cleaned + previews released
-  assert.deepEqual(discardedUntouched, ["ws-wt-proj-docs"]);
+  assert.deepEqual(cleanupAttempts, ["ws-wt-proj-be", "ws-wt-proj-fe", "ws-wt-proj-docs"]);
   assert.ok(hostChecks.releasedRunIds.includes(launched.id));
 
   // Delivery receipts synced onto delivery.repos & run.repos
   assert.equal(done.delivery?.merged, true);
-  assert.equal(done.delivery?.worktreeCleaned, true);
+  assert.equal(done.delivery?.worktreeCleaned, false);
+  assert.equal(done.delivery?.workspaceArchived, false);
+  assert.match(done.delivery!.summary, /2\/3/);
+  const frontendDelivery = done.delivery?.repos?.find((r) => r.projectId === "proj-fe");
+  assert.equal(frontendDelivery?.prNumber, 402);
+  assert.equal(frontendDelivery?.mergeCommitSha, "d".repeat(40));
+  assert.equal(frontendDelivery?.cleanup?.status, "failed");
+  assert.equal(frontendDelivery?.cleanup?.directoryRemoved, true);
+  assert.equal(frontendDelivery?.cleanup?.reason, "归档拒绝");
   assert.equal(done.delivery?.previewReleased, true);
   assert.equal(done.delivery?.repos?.length, 3);
   const docsDelivery = done.delivery?.repos?.find((r) => r.projectId === "proj-docs");
@@ -4181,6 +4197,8 @@ test("multi-repo Autopilot opens cross-linked PRs in order, skips untouched repo
   assert.equal(reloaded.repos[1]?.prNumber, 402);
   assert.equal(reloaded.repos[2]?.worktreeCleaned, true);
   assert.equal(reloaded.delivery?.repos?.length, 3);
+  assert.equal(reloaded.delivery?.worktreeCleaned, false);
+  assert.deepEqual(reloaded.delivery?.repos?.find((r) => r.projectId === "proj-fe")?.cleanup, frontendDelivery?.cleanup);
 });
 
 test("buildRepoLeaseKey produces collision-free <=32-char slugs for 36-char UUID runIds and releaseRunPreview preserves staging leases", async () => {
@@ -8668,7 +8686,7 @@ for (const fails of [false, true]) {
 
 for (const kind of [
   "manual-single", "manual-multi", "manual-save-failure", "manual-single-cleanup", "manual-multi-cleanup",
-  "automatic-open", "automatic-merge", "automatic-preview",
+  "automatic-open", "automatic-merge", "automatic-preview", "automatic-cleanup",
 ] as const) {
   test(`close drains an in-flight ${kind} receipt before reload`, { timeout: 5_000 }, async (t) => {
     const dir = await makeTempDir(t);
@@ -8678,6 +8696,7 @@ for (const kind of [
     const multi = kind.startsWith("manual-multi");
     const cleanup = kind.endsWith("-cleanup");
     const automatic = kind.startsWith("automatic");
+    const automaticCleanup = kind === "automatic-cleanup";
     const blockedPreview = kind === "automatic-preview";
     const opening = kind === "automatic-open";
     const failSave = kind === "manual-save-failure";
@@ -8732,9 +8751,10 @@ for (const kind of [
     }
     const options = { hostChecks, settings: async () => ({
       ...DEFAULT_FACTORY_SETTINGS, autoMergePr: true, releasePreviewOnFinish: true,
+      cleanupWorktreeOnFinish: automaticCleanup,
     }) };
     const runner = new FactoryRunner({
-      ...options, store, deliver: cleanup ? async (input) => {
+      ...options, store, deliver: cleanup && !automatic ? async (input) => {
         assert.equal(input.cleanupWorktree, true);
         await input.onConfirmed?.(receipt);
         assert.ok(input.onCleanup);
@@ -8745,7 +8765,21 @@ for (const kind of [
           return { ...receipt, worktreeCleaned: true, workspaceArchived: true };
         });
       } : remote,
-      mergePrAndCleanup: blockedPreview ? async (input) => {
+      mergePrAndCleanup: automaticCleanup ? async (input) => {
+        await input.onConfirmed?.(receipt);
+        assert.ok(input.onCleanup);
+        return input.onCleanup(async () => {
+          calls++;
+          entered.open();
+          await release.promise;
+          return {
+            ...receipt, worktreeCleaned: true, workspaceArchived: true, remoteBranchDeleted: true,
+            mergeCommitSha: "c".repeat(40), previewReleased: true,
+            cleanup: { workspaceId: input.run.workspaceId, status: "completed", archivedAt: timestamp,
+              directoryRemoved: true, localBranchRetained: true },
+          };
+        });
+      } : blockedPreview ? async (input) => {
         calls++;
         await input.onConfirmed?.(receipt);
         await input.onReleasePreview?.();
@@ -8838,7 +8872,13 @@ for (const kind of [
         assert.equal(persisted.delivery?.worktreeCleaned, cleanup);
         if (cleanup) assert.equal(persisted.status, "interrupted");
       }
-      if (cleanup) {
+      if (automaticCleanup) {
+        assert.equal(persisted.delivery?.cleanup?.status, "completed");
+        assert.equal(persisted.delivery?.mergeCommitSha, "c".repeat(40));
+        assert.equal(persisted.delivery?.remoteBranchDeleted, true);
+        assert.equal(persisted.delivery?.previewReleased, true);
+        assert.equal(persisted.delivery?.cleanup?.localBranchRetained, true);
+      } else if (cleanup) {
         const resumed = await reloaded.controlRun({
           runId: persisted.id, expectedRevision: persisted.revision, action: "resume",
         }, paseo);
@@ -10765,13 +10805,13 @@ test("investigation workspace lifecycle: keep-branch after restart, ops-local co
     originWorkspaceId: "ws-origin",
   }, paseo);
   assert.deepEqual(started.investigationWorkspaces, [
-    { workspaceId: "ws-inv-proj-1", projectId: "proj-1", owner: "owner-proj-1" },
+    { workspaceId: "ws-inv-proj-1", projectId: "proj-1", cwd: join(dir, "main"), owner: "owner-proj-1" },
   ]);
   const ready = await waitForRunCondition("git ready", () => runner1.getRun(started.id), (r) => r.phase === "review" && r.status === "ready");
   assert.equal(ready.workspaceId, "ws-proj-1");
   assert.equal(ready.worktreeIsolated, true);
   assert.deepEqual(ready.investigationWorkspaces, [
-    { workspaceId: "ws-inv-proj-1", projectId: "proj-1", owner: "owner-proj-1" },
+    { workspaceId: "ws-inv-proj-1", projectId: "proj-1", cwd: join(dir, "main"), owner: "owner-proj-1" },
   ]);
   assert.equal(archivedCalls.length, 0);
   await runner1.close();
@@ -10815,7 +10855,7 @@ test("investigation workspace lifecycle: keep-branch after restart, ops-local co
     runId: started.id,
     expectedRevision: reloadedReady.revision,
     mode: "keep-branch",
-    cleanupWorktree: false,
+    cleanupWorktree: true,
   }, paseo);
   assert.equal(completed.phase, "done");
   assert.deepEqual(completed.investigationWorkspaces, []);
@@ -10826,7 +10866,7 @@ test("investigation workspace lifecycle: keep-branch after restart, ops-local co
     protectedIds: ["ws-origin", "ws-proj-1"],
   }]);
 
-  // 2. ops-local discard archives investigation workspace even when cleanupWorktree=false
+  // 2. ops-local discard with cleanup disabled retains the investigation workspace
   archivedCalls.length = 0;
   let holdPlanner!: () => void;
   const plannerGate = new Promise<void>((resolve) => { holdPlanner = resolve; });
@@ -10869,9 +10909,12 @@ test("investigation workspace lifecycle: keep-branch after restart, ops-local co
     cleanupWorktree: false,
   }, opsPaseo);
   assert.equal(canceled.phase, "canceled");
-  assert.deepEqual(canceled.investigationWorkspaces, []);
-  assert.equal(archivedCalls.length, 1);
-  assert.equal(archivedCalls[0]?.workspaceId, "ws-inv-ops-1");
+  assert.equal(canceled.investigationWorkspaces.length, 1);
+  assert.equal(archivedCalls.length, 0);
+  assert.equal(canceled.cleanupReceipts?.[0]?.status, "skipped");
+  const reloaded = await new FactoryStore(store.filePath).load();
+  assert.deepEqual(reloaded.find((run) => run.id === completed.id)?.cleanupReceipts, completed.cleanupReceipts);
+  assert.deepEqual(reloaded.find((run) => run.id === canceled.id)?.cleanupReceipts, canceled.cleanupReceipts);
 
   // 3. ops-local complete-report retains investigation workspace
   archivedCalls.length = 0;
@@ -11031,7 +11074,7 @@ test("ensureSlotWorkspaces rolls back fresh workspace on verify failure and trac
   await runner.controlRun({ runId: legacyRun.id, expectedRevision: failed.revision, action: "retry" }, paseo);
   const isolated = await waitForRunCondition("legacy isolated", () => runner.getRun(legacyRun.id), (r) => r.workspaceId === "ws-fresh-2");
   assert.deepEqual(isolated.investigationWorkspaces, [
-    { workspaceId: "ws-fresh-2", projectId: "proj-1", owner: "owner-fresh-2" },
+    { workspaceId: "ws-fresh-2", projectId: "proj-1", cwd: join(dir, "main"), owner: "owner-fresh-2" },
   ]);
 });
 
@@ -11070,7 +11113,7 @@ test("R1: startRun does not roll back prepared workspace when publishRunChange t
   assert.ok((runner as unknown as { worktreeMeta: Map<string, unknown> }).worktreeMeta.has(stored[0]!.id));
 });
 
-test("R2: discardRun archives investigation workspace with real helper even when own planner is still running, but blocks on foreign agent", { timeout: 10000 }, async (t) => {
+test("R2: discardRun retains investigation workspace while a planner or foreign agent is still active", { timeout: 10000 }, async (t) => {
   const dir = await makeTempDir(t);
   const store = new FactoryStore(join(dir, "runs.json"));
   const archived: string[] = [];
@@ -11184,23 +11227,24 @@ test("R2: discardRun archives investigation workspace with real helper even when
     },
   });
 
-  // Case 1: only own running planner (reload failed) -> archived on discard
+  // The host still reports a running planner after interruption.
   const paseo1 = makePaseo("ws-inv-p1", "p1", "owner-p1");
   const run1 = await runner.startRun({ projectId: "p1", requirement: "Cancel own running planner" }, paseo1);
   const run1Active = await waitForRunCondition("p1 planner bound", () => runner.getRun(run1.id), (r) => r.activeAgentId !== null);
-  const canceled1 = await runner.discardRun({ runId: run1.id, expectedRevision: run1Active.revision, cleanupWorktree: false }, paseo1);
+  const canceled1 = await runner.discardRun({ runId: run1.id, expectedRevision: run1Active.revision, cleanupWorktree: true }, paseo1);
   assert.equal(canceled1.phase, "canceled");
-  assert.deepEqual(archived, ["ws-inv-p1"]);
-  assert.deepEqual(canceled1.investigationWorkspaces, []);
+  assert.deepEqual(archived, []);
+  assert.equal(canceled1.investigationWorkspaces.length, 1);
+  assert.equal(canceled1.cleanupReceipts?.[0]?.status, "skipped");
 
   // Case 2: foreign agent present -> still retained even on discard
   includeForeignAgent = true;
   const paseo2 = makePaseo("ws-inv-p2", "p2", "owner-p2");
   const run2 = await runner.startRun({ projectId: "p2", requirement: "Cancel with foreign agent" }, paseo2);
   const run2Active = await waitForRunCondition("p2 planner bound", () => runner.getRun(run2.id), (r) => r.activeAgentId !== null);
-  const canceled2 = await runner.discardRun({ runId: run2.id, expectedRevision: run2Active.revision, cleanupWorktree: false }, paseo2);
+  const canceled2 = await runner.discardRun({ runId: run2.id, expectedRevision: run2Active.revision, cleanupWorktree: true }, paseo2);
   assert.equal(canceled2.phase, "canceled");
-  assert.deepEqual(archived, ["ws-inv-p1"]);
+  assert.deepEqual(archived, []);
   assert.equal(canceled2.investigationWorkspaces.length, 1);
 });
 
