@@ -1107,6 +1107,171 @@ test("buildSidebarProjection builds recursive multi-level folder trees, bubbles 
   );
 });
 
+test("buildSidebarProjection splits idle projects out of 未分组 without splitting named categories", () => {
+  const ref = (key: string) => ({ key });
+  const projectGroups = [
+    {
+      key: "prefix:poyokon/dev",
+      title: "poyokon/dev",
+      items: [ref("p:paseo-plus"), ref("p:memory")],
+    },
+    {
+      key: "prefix:archive",
+      title: "archive",
+      items: [ref("p:old-named")],
+    },
+    {
+      key: UNGROUPED_KEY,
+      title: UNGROUPED_TITLE,
+      items: [ref("p:run-amber"), ref("p:scratch-1"), ref("p:scratch-2")],
+    },
+  ];
+  const allUnpinnedByProject = new Map([
+    ["p:paseo-plus", [ref("w:pp")]],
+    ["p:run-amber", [ref("w:amber")]],
+  ]);
+  const pinnedCountByProject = new Map([["p:scratch-2", 1]]);
+  const indicatorByProject = new Map([
+    ["p:run-amber", "done" as const],
+    ["p:scratch-1", "failed" as const],
+  ]);
+
+  // 1. Default view: 未分组 splits active vs idle; named group poyokon stays whole
+  const proj = buildSidebarProjection({
+    groupingMode: "prefix",
+    projectGroups,
+    allUnpinnedByProject,
+    matchedUnpinnedByProject: allUnpinnedByProject,
+    pinnedCountByProject,
+    indicatorByProject,
+    matchedProjectKeys: new Set(),
+    activeWorkspaceKey: "w:amber",
+    isSearching: false,
+    hideEmptyProjects: true,
+  });
+
+  assert.deepEqual(
+    proj.mainGroups.map((g) => g.key),
+    ["prefix:poyokon", UNGROUPED_KEY],
+  );
+  assert.equal(proj.mainGroups[0].projectCount, 2); // named group keeps idle sibling p:memory
+  const mainUngrouped = proj.mainGroups[1];
+  assert.deepEqual(
+    mainUngrouped.projects.map((p) => p.ref.key),
+    ["p:run-amber"],
+  );
+  assert.equal(mainUngrouped.projectCount, 1);
+  assert.equal(mainUngrouped.workspaceCount, 1);
+  assert.equal(mainUngrouped.indicator, null); // must NOT inherit "failed" from idle p:scratch-1
+  assert.equal(mainUngrouped.containsActive, true);
+  assert.equal(proj.totalVisibleWorkspaces, 2);
+
+  assert.deepEqual(
+    proj.emptyGroups.map((g) => g.key),
+    ["prefix:archive", UNGROUPED_KEY],
+  );
+  const emptyUngrouped = proj.emptyGroups[1];
+  assert.deepEqual(
+    emptyUngrouped.projects.map((p) => p.ref.key),
+    ["p:scratch-1", "p:scratch-2"],
+  );
+  assert.equal(emptyUngrouped.projectCount, 2);
+  assert.equal(emptyUngrouped.workspaceCount, 0);
+  assert.equal(emptyUngrouped.indicator, "failed");
+  assert.equal(emptyUngrouped.containsActive, false);
+  assert.equal(emptyUngrouped.projects[1].pinnedCount, 1);
+  assert.equal(proj.emptyProjectCount, 3); // 1 in archive + 2 in 未分组
+
+  // 2. hideEmptyProjects = false keeps all 未分组 projects in mainGroups
+  const showAll = buildSidebarProjection({
+    groupingMode: "prefix",
+    projectGroups,
+    allUnpinnedByProject,
+    matchedUnpinnedByProject: allUnpinnedByProject,
+    pinnedCountByProject,
+    indicatorByProject,
+    matchedProjectKeys: new Set(),
+    activeWorkspaceKey: "w:amber",
+    isSearching: false,
+    hideEmptyProjects: false,
+  });
+  assert.equal(showAll.emptyGroups.length, 0);
+  assert.equal(showAll.emptyProjectCount, 0);
+  assert.equal(showAll.mainGroups.find((g) => g.key === UNGROUPED_KEY)?.projectCount, 3);
+
+  // 3. Searching surfaces matching idle 未分组 projects in mainGroups
+  const searching = buildSidebarProjection({
+    groupingMode: "prefix",
+    projectGroups,
+    allUnpinnedByProject,
+    matchedUnpinnedByProject: new Map(),
+    pinnedCountByProject,
+    indicatorByProject,
+    matchedProjectKeys: new Set(["p:scratch-1"]),
+    activeWorkspaceKey: null,
+    isSearching: true,
+    hideEmptyProjects: true,
+  });
+  assert.equal(searching.emptyGroups.length, 0);
+  assert.deepEqual(
+    searching.mainGroups.map((g) => g.key),
+    [UNGROUPED_KEY],
+  );
+  assert.deepEqual(
+    searching.mainGroups[0].projects.map((p) => p.ref.key),
+    ["p:scratch-1"],
+  );
+
+  // 4. All-idle 未分组 lands solely in emptyGroups; all-active lands solely in mainGroups
+  const ungroupedOnly = [
+    {
+      key: UNGROUPED_KEY,
+      title: UNGROUPED_TITLE,
+      items: [ref("p:a"), ref("p:b")],
+    },
+  ];
+  const allIdle = buildSidebarProjection({
+    groupingMode: "prefix",
+    projectGroups: ungroupedOnly,
+    allUnpinnedByProject: new Map(),
+    matchedUnpinnedByProject: new Map(),
+    pinnedCountByProject: new Map(),
+    indicatorByProject: new Map(),
+    matchedProjectKeys: new Set(),
+    activeWorkspaceKey: null,
+    isSearching: false,
+    hideEmptyProjects: true,
+  });
+  assert.equal(allIdle.mainGroups.length, 0);
+  assert.deepEqual(
+    allIdle.emptyGroups.map((g) => g.key),
+    [UNGROUPED_KEY],
+  );
+  assert.equal(allIdle.emptyProjectCount, 2);
+
+  const allActive = buildSidebarProjection({
+    groupingMode: "prefix",
+    projectGroups: ungroupedOnly,
+    allUnpinnedByProject: new Map([
+      ["p:a", [ref("w:a")]],
+      ["p:b", [ref("w:b")]],
+    ]),
+    matchedUnpinnedByProject: new Map(),
+    pinnedCountByProject: new Map(),
+    indicatorByProject: new Map(),
+    matchedProjectKeys: new Set(),
+    activeWorkspaceKey: null,
+    isSearching: false,
+    hideEmptyProjects: true,
+  });
+  assert.equal(allActive.emptyGroups.length, 0);
+  assert.deepEqual(
+    allActive.mainGroups.map((g) => g.key),
+    [UNGROUPED_KEY],
+  );
+  assert.equal(allActive.mainGroups[0].projectCount, 2);
+});
+
 test("formatWorkspaceRowLabels normalizes, deduplicates case-insensitively, and caps visible labels with overflow count", () => {
   assert.deepEqual(formatWorkspaceRowLabels(undefined), { visible: [], overflowCount: 0 });
   assert.deepEqual(formatWorkspaceRowLabels([]), { visible: [], overflowCount: 0 });

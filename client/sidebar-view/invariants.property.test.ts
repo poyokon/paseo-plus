@@ -40,6 +40,7 @@ const {
   normalizePath,
   parseProjectGroup,
   pickHighestSeverityIndicator,
+  UNGROUPED_KEY,
 } = modelModule;
 const { createOptimisticWorkspaceController } = optimisticModule;
 const { createDeviceWriteQueue } = queueModule;
@@ -290,11 +291,13 @@ test("S3 buildSidebarProjection conserves projects, workspaces, depth, and sever
     verifyTree(projection.emptyGroups, 0, true);
     const mainRootKeys = new Set(projection.mainGroups.map((group) => group.key));
     for (const emptyGroup of projection.emptyGroups) {
-      assert.equal(
-        mainRootKeys.has(emptyGroup.key),
-        false,
-        `top-level group ${emptyGroup.key} must not appear in both mainGroups and emptyGroups`,
-      );
+      if (emptyGroup.key !== UNGROUPED_KEY) {
+        assert.equal(
+          mainRootKeys.has(emptyGroup.key),
+          false,
+          `named top-level group ${emptyGroup.key} must not appear in both mainGroups and emptyGroups`,
+        );
+      }
       assert.equal(emptyGroup.workspaceCount, 0);
     }
     if (!isSearching && hideEmptyProjects) {
@@ -303,6 +306,15 @@ test("S3 buildSidebarProjection conserves projects, workspaces, depth, and sever
           mainGroup.workspaceCount > 0,
           `top-level main group ${mainGroup.key} must have at least one workspace when hiding empty groups`,
         );
+        if (mainGroup.key === UNGROUPED_KEY) {
+          for (const entry of mainGroup.projects) {
+            assert.equal(
+              entry.isEmpty,
+              false,
+              `ungrouped main project ${entry.ref.key} must not be empty when hiding empty projects`,
+            );
+          }
+        }
       }
     } else {
       assert.equal(projection.emptyGroups.length, 0);
