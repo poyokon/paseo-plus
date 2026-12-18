@@ -32,6 +32,7 @@ const {
   DEFAULT_FACTORY_SETTINGS,
   FACTORY_RUN_LABEL,
   FACTORY_SLOT_LABEL,
+  FACTORY_SLOT_LABELS,
   FactoryRunSchema,
   FactorySnapshotSchema,
 } = await import("../../shared/factory");
@@ -155,6 +156,10 @@ function makeFakeProfiles() {
 function createFakePaseo(
   getHandlers: () => FactoryToolHandlers,
   script: TurnScript,
+  observation: {
+    refresh?: () => Promise<{ status: string; pendingPermissions?: Array<{ id: string; name: string }> }>;
+    wait?: (timeoutMs: number, turn: Promise<TurnOutcome>) => Promise<TurnOutcome>;
+  } = {},
 ) {
   const createdAgents: CreatedAgentRecord[] = [];
   const reloadedIds: string[] = [];
@@ -208,13 +213,14 @@ function createFakePaseo(
           status: "idle",
           archivedAt: state.archivedAt,
           lastError: state.lastError,
+          ...await observation.refresh?.(),
         },
         pendingPermissions: [],
       }),
       send: async (prompt: string) => {
         startTurn(state, prompt, state.turnCount > 0);
       },
-      waitForFinish: async () => state.pendingTurn,
+      waitForFinish: async (timeoutMs: number) => observation.wait?.(timeoutMs, state.pendingTurn) ?? state.pendingTurn,
       reload: async () => {
         reloadedIds.push(state.id);
         return null;
@@ -1885,6 +1891,101 @@ test("status=permission from waitForFinish waits cleanly without failing, and re
   assert.equal(prepareCalls, 1, "retry must reuse existing worktree without recreating it");
   assert.equal(waitCalls, 2, "must loop back to waitForFinish after permission clears");
 });
+
+for (const scenario of ["busy", "submitted", "recovered", "permission", "closed", "shutdown"] as const) {
+  test(`runner handles consecutive busy timeouts (${scenario})`, async (t) => {
+    const dir = await makeTempDir(t);
+    let runner!: InstanceType<typeof FactoryRunner>;
+    const timeouts: number[] = [];
+    const expectedWaits = scenario === "permission" ? 6 : scenario === "recovered" ? 2 : 3;
+    let submit = async () => {};
+    let status = "running";
+    let permissionRefreshes = 0;
+    let retrying = false;
+    const { paseo, sentPrompts } = createFakePaseo(
+      () => runner.getToolHandlers(),
+      async ({ agentId, handlers }) => {
+        submit = async () => {
+          await handlers.onSubmitPlan(agentId, {
+            summary: "Offline timeout fixture",
+            steps: ["Build"],
+            acceptance: ["Pass"],
+            commands: [],
+            affectedAreas: [],
+            questions: [],
+          });
+        };
+      },
+      {
+        refresh: async () => {
+          if (scenario === "shutdown" && timeouts.length === 3) await runner.close();
+          const pendingPermissions = permissionRefreshes > 0
+            ? [{ id: "offline-permission", name: "shell" }]
+            : [];
+          if (permissionRefreshes > 0) permissionRefreshes -= 1;
+          return { status, pendingPermissions };
+        },
+        wait: async (timeoutMs, turn) => {
+          await turn;
+          const attempt = timeouts.push(timeoutMs);
+          if (retrying) {
+            await submit();
+            return { status: "idle" };
+          }
+          if (attempt > expectedWaits) {
+            return { status: "error", error: "unexpected extra wait" };
+          }
+          if (scenario === "closed" && attempt === 3) status = "closed";
+          if (scenario === "permission" && attempt === 3) permissionRefreshes = 2;
+          if ((scenario === "submitted" && attempt === 3) || (scenario === "recovered" && attempt === 2)) {
+            await submit();
+          }
+          if (scenario === "recovered" && attempt === 2) status = "idle";
+          return { status: "timeout" };
+        },
+      },
+    );
+    runner = new FactoryRunner({
+      settings: async () => DEFAULT_FACTORY_SETTINGS,
+      store: new FactoryStore(join(dir, "runs.json")),
+      hostChecks: createFakeHostChecks().manager,
+      prepareInvestigation: makeFakePrepareInvestigation(dir),
+      now: makeClock(),
+    });
+    t.after(() => runner.close());
+    const started = await runner.startRun(
+      { projectId: "proj-1", requirement: "Offline timeout fixture", skipPlanConfirm: false },
+      paseo,
+    );
+    await runner.waitForIdle(started.id);
+    const result = (await runner.getRun(started.id))!;
+    assert.deepEqual(timeouts, Array(expectedWaits).fill(15 * 60_000));
+    assert.equal(sentPrompts.length, 1);
+    if (scenario === "submitted" || scenario === "recovered") {
+      assert.equal(result.status, "needs_input");
+      assert.equal(result.plan?.summary, "Offline timeout fixture");
+      assert.equal(result.lastError, null);
+    } else if (scenario === "shutdown") {
+      assert.equal(result.status, "running");
+      assert.equal(result.lastError, null);
+    } else {
+      assert.equal(result.status, "failed");
+      if (scenario === "closed") {
+        assert.match(result.lastError!, /已关闭或归档/);
+      } else {
+        assert.match(result.lastError!, new RegExp(`${FACTORY_SLOT_LABELS.planner}.*连续 3 次.*先检查原会话.*重试`));
+      }
+    }
+    assert.equal(result.events.some((event) => event.kind === "permission_waiting"), scenario === "permission");
+    if (scenario === "busy") {
+      retrying = true;
+      await runner.controlRun({ runId: result.id, expectedRevision: result.revision, action: "retry" }, paseo);
+      await runner.waitForIdle(result.id);
+      assert.equal((await runner.getRun(result.id))?.status, "needs_input");
+      assert.equal(sentPrompts.length, 2);
+    }
+  });
+}
 
 test("switching slot profile in settings spawns a fresh agent session on next dispatch instead of reusing old model", async (t) => {
   const dir = await makeTempDir(t);
