@@ -189,19 +189,32 @@ test("registerFingerprint subscription handler returns synchronously and stays o
   t.after(() => registered.close());
 
   const pushed: unknown[] = [];
+  const waiters: Array<() => void> = [];
+  const waitForPush = (count: number) => pushed.length >= count
+    ? Promise.resolve()
+    : new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`Timed out waiting for push #${count}`)), 2_000);
+      waiters.push(() => {
+        if (pushed.length >= count) {
+          clearTimeout(timer);
+          resolve();
+        }
+      });
+    });
   const controller = new AbortController();
   const returnValue = watchHandler?.({}, {
-    push: async (event) => { pushed.push(event); },
+    push: async (event) => {
+      pushed.push(event);
+      for (const notify of waiters) notify();
+    },
     signal: controller.signal,
   });
   assert.equal(returnValue, undefined);
-  await setImmediate();
-  await setImmediate();
+  await waitForPush(1);
   assert.deepEqual(pushed, [{ items: [] }]);
 
   onSettingsChange?.({ status: "ready", values: settings });
-  await setImmediate();
-  await setImmediate();
+  await waitForPush(2);
   assert.equal(pushed.length, 2);
 
   controller.abort();
