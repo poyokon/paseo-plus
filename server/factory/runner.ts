@@ -158,6 +158,8 @@ import { FactoryStore } from "./store";
 import {
   FACTORY_TOOL_NAMES,
   type ConversationAction,
+  type FactoryArchiveRunsResult,
+  type FactoryArchiveSkip,
   type FactoryRunChecksInput as ToolRunChecksInput,
   type FactoryRunChecksResult,
   type FactorySubmitBuildInput,
@@ -750,6 +752,7 @@ export class FactoryRunner {
           return settings.projectGroups;
         },
         onConversationAction: (input, paseo) => this.handleConversationAction(input, paseo),
+        onArchiveRuns: (input) => this.applyArchiveRuns(input),
       },
     };
   }
@@ -3802,6 +3805,15 @@ export class FactoryRunner {
   async archiveRuns(
     input: FactoryArchiveRunsInput,
   ): Promise<{ runs: FactoryRun[]; archivedIds: string[]; skippedIds: string[] }> {
+    const result = await this.applyArchiveRuns(input);
+    return {
+      runs: result.runs,
+      archivedIds: result.archivedIds,
+      skippedIds: result.skippedIds,
+    };
+  }
+
+  private async applyArchiveRuns(input: FactoryArchiveRunsInput): Promise<FactoryArchiveRunsResult> {
     await this.ensureWritable();
     const targetArchived = input.archived ?? true;
     const runIds = [...new Set(input.runIds)];
@@ -3809,14 +3821,29 @@ export class FactoryRunner {
       const nowIso = this.now();
       const updatedRuns: FactoryRun[] = [];
       const skippedIds: string[] = [];
+      const skipped: FactoryArchiveSkip[] = [];
       await this.saveRuns((snapshot) => {
         for (const runId of runIds) {
           const existing = snapshot.get(runId);
-          if (
-            !existing ||
-            (targetArchived ? !isFactoryTerminalPhase(existing.phase) || existing.archivedAt !== null : existing.archivedAt === null)
-          ) {
+          if (!existing) {
             skippedIds.push(runId);
+            skipped.push({ runId, reason: "not_found" });
+            continue;
+          }
+          if (targetArchived) {
+            if (!isFactoryTerminalPhase(existing.phase)) {
+              skippedIds.push(runId);
+              skipped.push({ runId, reason: "not_terminal" });
+              continue;
+            }
+            if (existing.archivedAt !== null) {
+              skippedIds.push(runId);
+              skipped.push({ runId, reason: "already_archived" });
+              continue;
+            }
+          } else if (existing.archivedAt === null) {
+            skippedIds.push(runId);
+            skipped.push({ runId, reason: "not_archived" });
             continue;
           }
           const next = FactoryRunSchema.parse({
@@ -3831,7 +3858,12 @@ export class FactoryRunner {
         return updatedRuns.length > 0;
       });
       if (updatedRuns.length > 0) void this.broadcast();
-      return { runs: structuredClone(updatedRuns), archivedIds: updatedRuns.map(({ id }) => id), skippedIds };
+      return {
+        runs: structuredClone(updatedRuns),
+        archivedIds: updatedRuns.map(({ id }) => id),
+        skippedIds,
+        skipped,
+      };
     });
   }
 
