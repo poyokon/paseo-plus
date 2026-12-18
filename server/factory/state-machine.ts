@@ -82,6 +82,7 @@ export type RecordPlanOptions = {
 
 export type CompleteDeliveryOptions = {
   allowBlockedAccept?: boolean;
+  allowExternalClosure?: boolean;
 };
 
 export type ApprovePlanOptions = {
@@ -145,7 +146,7 @@ function assertNotMerged(run: FactoryRun): void {
   }
 }
 
-function invalidateStaleEvidence(run: FactoryRun): void {
+export function invalidateStaleEvidence(run: FactoryRun): void {
   delete run.remoteActivity;
   run.build = null;
   run.diffStats = null;
@@ -912,7 +913,12 @@ export function completeDelivery(
 ): FactoryRun {
   assertExpectedRevision(run, expectedRevision);
   assertNotTerminal(run);
-  if (run.phase !== "review" || !["ready", "interrupted", "failed"].includes(run.status)) {
+  if (
+    (!options?.allowExternalClosure && run.phase !== "review") ||
+    (options?.allowExternalClosure
+      ? run.status === "running"
+      : !["ready", "interrupted", "failed"].includes(run.status))
+  ) {
     throw new Error(`当前状态（${run.phase}/${run.status}）无法完成交付`);
   }
   const parsed = FactoryDeliverySchema.parse(delivery);

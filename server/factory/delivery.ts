@@ -28,6 +28,23 @@ import {
 
 export type { PrCiStatusResult } from "./pr-ci";
 
+export class RemoteDeliveryDriftError extends Error {
+  readonly code = "REMOTE_HEAD_DRIFT" as const;
+  readonly prNumber: number;
+  readonly expectedHeadSha: string;
+  readonly actualHeadSha: string | undefined;
+
+  constructor(prNumber: number, expectedHeadSha: string, actualHeadSha: string | undefined) {
+    const expectedShort = expectedHeadSha.slice(0, 8);
+    const actualShort = actualHeadSha ? actualHeadSha.slice(0, 8) : "未知";
+    super(`PR #${prNumber} 远端 HEAD 已变化，提交无法核实（期望 ${expectedShort}，实际 ${actualShort}），请人工核对`);
+    this.name = "RemoteDeliveryDriftError";
+    this.prNumber = prNumber;
+    this.expectedHeadSha = expectedHeadSha;
+    this.actualHeadSha = actualHeadSha;
+  }
+}
+
 const execFileAsync = promisify(execFile);
 
 export type DeliveryCommandRunner = (
@@ -121,6 +138,20 @@ export async function readCleanDeliveryHead(exec: DeliveryCommandRunner = defaul
   if (await git(exec, cwd, ["status", "--porcelain", ...pathspec])) return null;
   const head = await git(exec, cwd, ["rev-parse", "HEAD"]);
   return GIT_FULL_SHA_RE.test(head) ? head : null;
+}
+
+export async function isCommitAncestor(
+  cwd: string,
+  ancestorSha: string,
+  exec: DeliveryCommandRunner = defaultExec,
+): Promise<boolean> {
+  if (!GIT_FULL_SHA_RE.test(ancestorSha)) return false;
+  try {
+    await git(exec, cwd, ["merge-base", "--is-ancestor", ancestorSha, "HEAD"]);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function errorDetail(error: unknown): string {
@@ -222,7 +253,7 @@ export type MergePrAndCleanupInput = {
   now?: () => string;
 };
 
-const GIT_FULL_SHA_RE = /^[a-f0-9]{40,64}$/i;
+export const GIT_FULL_SHA_RE = /^[a-f0-9]{40,64}$/i;
 
 const PROTECTED_BRANCH_NAMES = new Set([
   "main",
@@ -506,6 +537,67 @@ async function readRemotePr(
   return JSON.parse(result.stdout);
 }
 
+export type RemotePrInspection = {
+  prUrl: string;
+  prNumber: number;
+  state: "open" | "closed";
+  merged: boolean;
+  headSha: string | undefined;
+  mergeCommitSha: string | undefined;
+  tipSha?: string;
+};
+
+export async function inspectRemotePr(
+  intent: FactoryRemoteDeliveryIntent,
+  execute: DeliveryCommandRunner = defaultExec,
+  cwd = intent.projectCwd,
+  signal?: AbortSignal,
+): Promise<RemotePrInspection> {
+  const exec: DeliveryCommandRunner = (command, args, directory) => {
+    signal?.throwIfAborted();
+    return execute(command, args, directory);
+  };
+  if (!intent.prNumber || !Number.isSafeInteger(intent.prNumber) || intent.prNumber < 1) {
+    throw new Error("缺少远端 PR 编号，无法核验");
+  }
+  const remote = parseRemotePlatform(await git(exec, cwd, ["remote", "get-url", "origin"]));
+  if (!remote || remote.platform !== intent.platform || remote.host !== intent.host ||
+      remote.slug !== intent.slug || !SAFE_REPO_SLUG_RE.test(remote.slug)) {
+    throw new Error("origin 与已保存的交付仓库不一致");
+  }
+  const pr = await readRemotePr(exec, cwd, remote, `/${intent.prNumber}`) as RemotePr | null;
+  const number = pr?.number;
+  const url = pr?.html_url;
+  if (!pr || !number || !Number.isSafeInteger(number) || number < 1 || intent.prNumber !== number ||
+      !url || !matchesPrUrl(url, remote, number) ||
+      pr.head?.repo?.full_name?.toLowerCase() !== remote.slug.toLowerCase() ||
+      pr.base?.repo?.full_name?.toLowerCase() !== remote.slug.toLowerCase() ||
+      pr.head?.ref !== intent.branch || pr.base?.ref !== intent.targetBranch) {
+    throw new Error("已有 PR 的仓库、源分支、目标或提交无法核实，请人工核对");
+  }
+  const rawState = pr.state?.toLowerCase();
+  if (rawState !== "open" && rawState !== "closed") {
+    throw new Error("已有 PR 状态无法核实，请人工核对");
+  }
+  const merged = pr.merged === true || Boolean(pr.merged_at);
+  const headSha = pr.head?.sha && GIT_FULL_SHA_RE.test(pr.head.sha)
+    ? pr.head.sha.toLowerCase()
+    : undefined;
+  const mergeCommitSha = pr.merge_commit_sha && GIT_FULL_SHA_RE.test(pr.merge_commit_sha)
+    ? pr.merge_commit_sha.toLowerCase()
+    : undefined;
+  if (rawState === "open" && !merged) {
+    const ref = `refs/heads/${intent.branch}`;
+    const tipLine = await git(exec, cwd, ["ls-remote", "--refs", "origin", ref]);
+    const [tipSha, tipRef] = tipLine.split("\t");
+    if (!headSha || !tipSha || tipRef !== ref || tipSha.toLowerCase() !== headSha) {
+      throw new Error("远端源分支 HEAD 已变化");
+    }
+    return { prUrl: url, prNumber: number, state: "open", merged: false, headSha, mergeCommitSha, tipSha: tipSha.toLowerCase() };
+  }
+  return { prUrl: url, prNumber: number, state: rawState, merged, headSha, mergeCommitSha };
+}
+
 export async function reconcileRemoteDelivery(
   intent: FactoryRemoteDeliveryIntent,
   execute: DeliveryCommandRunner = defaultExec,
@@ -552,9 +644,12 @@ export async function reconcileRemoteDelivery(
       !url || !matchesPrUrl(url, remote, number) ||
       pr.head?.repo?.full_name?.toLowerCase() !== remote.slug.toLowerCase() ||
       pr.base?.repo?.full_name?.toLowerCase() !== remote.slug.toLowerCase() ||
-      pr.head?.ref !== intent.branch || pr.base?.ref !== intent.targetBranch ||
-      (!previousHead && prHead !== intent.headSha.toLowerCase())) {
+      pr.head?.ref !== intent.branch || pr.base?.ref !== intent.targetBranch) {
     throw new Error("已有 PR 的仓库、源分支、目标或提交无法核实，请人工核对");
+  }
+  const expectedHead = intent.headSha.toLowerCase();
+  if (!previousHead && prHead !== expectedHead) {
+    throw new RemoteDeliveryDriftError(number, expectedHead, prHead || undefined);
   }
   if (!previousHead && (pr.merged === true || pr.merged_at) && pr.state?.toLowerCase() === "closed" &&
       pr.merge_commit_sha && GIT_FULL_SHA_RE.test(pr.merge_commit_sha)) {

@@ -1083,6 +1083,26 @@ export const factoryControlRunRpc = defineRpc({
   output: runOutput,
 });
 
+export const factorySyncRemoteHeadRpc = defineRpc({
+  name: "factory.sync-remote-head",
+  input: z.object({
+    runId: z.string().min(1),
+    expectedRevision: nonNegativeInt,
+  }),
+  output: runOutput,
+});
+
+export const factoryCloseExternalPrRpc = defineRpc({
+  name: "factory.close-external-pr",
+  input: z.object({
+    runId: z.string().min(1),
+    expectedRevision: nonNegativeInt,
+    outcome: z.enum(["merged", "closed"]),
+    note: z.string().trim().max(1000).optional(),
+  }),
+  output: runOutput,
+});
+
 export const factoryRunChecksRpc = defineRpc({
   name: "factory.run-checks",
   input: z.object({
@@ -1172,6 +1192,8 @@ export type FactoryAcceptRunInput = z.infer<typeof factoryAcceptRunRpc.input>;
 export type FactoryRequestChangesInput = z.infer<typeof factoryRequestChangesRpc.input>;
 export type FactoryDiscardRunInput = z.infer<typeof factoryDiscardRunRpc.input>;
 export type FactoryControlRunInput = z.infer<typeof factoryControlRunRpc.input>;
+export type FactorySyncRemoteHeadInput = z.infer<typeof factorySyncRemoteHeadRpc.input>;
+export type FactoryCloseExternalPrInput = z.infer<typeof factoryCloseExternalPrRpc.input>;
 export type FactoryRunChecksInput = z.infer<typeof factoryRunChecksRpc.input>;
 export type FactoryDeleteRunsInput = z.infer<typeof factoryDeleteRunsRpc.input>;
 export type FactoryArchiveRunsInput = z.infer<typeof factoryArchiveRunsRpc.input>;
