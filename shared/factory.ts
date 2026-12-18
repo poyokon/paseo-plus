@@ -610,6 +610,13 @@ export const FactoryRepoTargetSchema = z.object({
 });
 export type FactoryRepoTarget = z.infer<typeof FactoryRepoTargetSchema>;
 
+export const FactoryPrTitleSchema = z.string()
+  .max(200)
+  .refine((title) => !/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(title), "PR 标题必须为单行且不含控制字符")
+  .trim()
+  .min(1)
+  .refine((title) => !title.startsWith("-"), "PR 标题不能以连字符开头");
+
 export const FactoryRunSchema = z.object({
   id: z.string().min(1),
   revision: nonNegativeInt.default(0),
@@ -636,6 +643,7 @@ export const FactoryRunSchema = z.object({
   branch: nullableString.default(null),
   baseSha: nullableString.default(null),
   title: z.string(),
+  prTitle: FactoryPrTitleSchema.optional(),
   requirement: z.string(),
   requirementRevision: z.number().int().positive().default(1),
   phase: FactoryPhaseSchema,
@@ -892,6 +900,7 @@ export const factoryStartRunRpc = defineRpc({
     originWorkspaceId: z.string().trim().min(1).optional(),
     executionKindHint: FactoryExecutionKindSchema.optional(),
     title: z.string().trim().max(120).optional(),
+    prTitle: FactoryPrTitleSchema.optional(),
     requirement: z.string().refine((value) => value.trim().length > 0, "请提供文字需求"),
     baseBranch: z.string().trim().min(1).optional(),
     previewEnvId: nullableString.optional(),
@@ -943,7 +952,7 @@ export const factoryAcceptRunRpc = defineRpc({
     expectedRevision: nonNegativeInt,
     mode: FactoryDeliveryModeSchema,
     targetBranch: z.string().trim().min(1).optional(),
-    prTitle: z.string().trim().max(200).optional(),
+    prTitle: FactoryPrTitleSchema.optional(),
     prBody: z.string().max(16000).optional(),
     cleanupWorktree: z.boolean().optional(),
     allowBlockedAccept: z.boolean().optional(),

@@ -58,6 +58,7 @@ export type CreateRunInput = {
   confirmedConstraints?: string[];
   planNote?: string | null;
   title?: string;
+  prTitle?: string;
   requirement: string;
   maxRework?: number;
   skipPlanConfirm?: boolean;
@@ -225,6 +226,7 @@ export function createRun(input: CreateRunInput, nowIso: string): FactoryRun {
     branch: input.branch ?? null,
     baseSha: input.baseSha ?? null,
     title,
+    ...(input.prTitle === undefined ? {} : { prTitle: input.prTitle }),
     requirement,
     requirementRevision: 1,
     phase: startsInBuild ? "build" : "prepare",

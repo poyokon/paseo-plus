@@ -73,6 +73,7 @@ type TurnOutcome = { status: string; error?: string };
 type TurnScript = (ctx: TurnContext) => Promise<TurnOutcome | void>;
 
 type CreatedAgentRecord = {
+  title?: string;
   workspaceId: string;
   agentId: string;
   slot: FactorySlot;
@@ -251,6 +252,7 @@ function createFakePaseo(
       ref: (workspaceId: string) => ({
         agents: {
           create: async (options: {
+            title?: string;
             agentId: string;
             background: boolean;
             config: CreatedAgentRecord["config"];
@@ -272,6 +274,7 @@ function createFakePaseo(
             };
             agentStates.set(state.id, state);
             createdAgents.push({
+              title: options.title,
               workspaceId,
               agentId: state.id,
               slot,
@@ -2817,7 +2820,9 @@ test("headless Autopilot launched from chat skips Stage 1, auto-reworks on CI fa
   const store = new FactoryStore(join(dir, "runs.json"));
   const hostChecks = createFakeHostChecks();
   const leadMessages: string[] = [];
-  const prOpenCalls: number[] = [];
+  const prOpenCalls: string[] = [];
+  const title = "添加健康检查";
+  const prTitle = "feat(api): add health endpoint";
   let ciAttempts = 0;
   let mergeCalls = 0;
   let builderAttempts = 0;
@@ -2897,9 +2902,13 @@ test("headless Autopilot launched from chat skips Stage 1, auto-reworks on CI fa
     hostChecks: hostChecks.manager,
     prepareInvestigation: makeFakePrepareInvestigation(dir),
     prepareWorktree: makeFakePrepareWorktree(dir),
-    openOrUpdatePr: async ({ run, projectCwd }) => {
+    openOrUpdatePr: async ({ run, projectCwd, prTitle: deliveryTitle }) => {
       assert.equal(projectCwd, join(dir, "main"), "single-repo openOrUpdatePr must receive meta.projectCwd");
-      prOpenCalls.push(prOpenCalls.length + 1);
+      assert.equal(run.title, title);
+      const stored = (await new FactoryStore(join(dir, "runs.json")).load()).find((item) => item.id === run.id);
+      assert.equal(stored?.title, title);
+      assert.equal(stored?.prTitle, prTitle);
+      prOpenCalls.push(deliveryTitle ?? "");
       return {
         platform: "github",
         prUrl: "https://github.com/org/repo/pull/88",
@@ -2960,30 +2969,32 @@ test("headless Autopilot launched from chat skips Stage 1, auto-reworks on CI fa
     await runner.close();
   });
 
-  const autopilotHandlers = runner.getToolHandlers().autopilot;
-  assert.ok(autopilotHandlers, "Runner must expose chat-level autopilot tool handlers");
-
-  const launched = await autopilotHandlers.onLaunchAutopilot(
-    {
-      sourceAgentId: "lead-chat-user-1",
-      workspaceId: "ws-user-chat",
-      title: "Add /healthz endpoint",
-      requirement: "Add health check route and tests",
-      approvedPlan: {
-        summary: "Implement /healthz with unit test",
-        executionKind: "git-code",
-        steps: ["Add /healthz route", "Add unit tests"],
-        acceptance: ["GET /healthz returns 200", "CI passes"],
-        commands: ["npm test"],
-        affectedAreas: ["src/health.ts"],
-        questions: [],
-      },
-      autoMergePr: true,
-      stopAt: "merge",
+  const launchTool = createFactoryTools(runner.getToolHandlers()).autopilotTools[0]!;
+  const result = await launchTool.execute(launchTool.input.parse({
+    title,
+    prTitle,
+    requirement: "添加健康检查接口和测试",
+    planSummary: "实现健康检查",
+    steps: ["添加接口", "添加测试"],
+    acceptance: ["GET /healthz returns 200"],
+    commands: ["npm test"],
+    autoMergePr: true,
+    stopAt: "merge",
+  }), {
+    agent: {
+      id: "lead-chat-user-1", workspaceId: "ws-user-chat", parentAgentId: null,
+      provider: "codex", cwd: dir, title: "主管", background: false, metadata: {},
     },
     paseo,
-  );
-  assert.equal(launched.phase, "build", "Approved plan from chat must skip Stage 1 and enter build immediately");
+    signal: new AbortController().signal,
+  });
+  assert.equal(result.isError, undefined, result.text);
+  const { runId, phase } = JSON.parse(result.text ?? "{}");
+  const launched = await runner.getRun(runId);
+  assert.ok(launched);
+  assert.equal(launched.title, title);
+  assert.ok(launched.workspaceName.includes(title));
+  assert.equal(phase, "build", "Approved plan from chat must skip Stage 1 and enter build immediately");
   assert.equal(launched.autopilot, true);
   assert.equal(launched.autoMergePr, true);
   assert.equal(launched.stopAt, "merge");
@@ -3002,7 +3013,8 @@ test("headless Autopilot launched from chat skips Stage 1, auto-reworks on CI fa
   assert.equal(createdAgents.filter((a) => a.slot === "planner").length, 0, "Planner must NEVER run when chat already approved plan");
   assert.equal(builderAttempts, 2, "Builder must run once initially + once for CI auto-rework");
   assert.equal(reviewerAttempts, 2, "Reviewer must verify both initial build and CI fix");
-  assert.equal(prOpenCalls.length, 2);
+  assert.deepEqual(prOpenCalls, [prTitle, prTitle]);
+  assert.ok(createdAgents.every((agent) => agent.title?.includes(title)));
   assert.equal(ciAttempts, 2);
   assert.equal(mergeCalls, 1);
   assert.equal(finished.delivery?.merged, true);
@@ -3014,7 +3026,7 @@ test("headless Autopilot launched from chat skips Stage 1, auto-reworks on CI fa
   assert.equal(leadMessages.length, 1, "Original user chat must receive single deduplicated completion notification");
   assert.match(leadMessages[0]!, /\[软件工厂｜完成\]/);
   assert.ok(leadMessages[0]!.includes(launched.id));
-  assert.equal(leadMessages[0]!.includes("Add /healthz endpoint"), false, "notification must not leak raw run title");
+  assert.equal(leadMessages[0]!.includes(title), false, "notification must not leak raw run title");
 });
 
 test("getSessionDetail normalizes Paseo timeline entries, enforces run ownership, and degrades gracefully on fetch failure", async (t) => {
@@ -3764,6 +3776,8 @@ test("multi-repo Autopilot opens cross-linked PRs in order, skips untouched repo
   const store = new FactoryStore(runsPath);
   const hostChecks = createFakeHostChecks();
 
+  const title = "三仓自动交付";
+  const prTitle = "feat: " + "x".repeat(194);
   const openedPrOrder: Array<{ cwd: string; prBody?: string | null }> = [];
   const ciPollCounts = new Map<string, number>();
   const mergedOrder: Array<{ cwd: string; prNumber: number | null }> = [];
@@ -3777,7 +3791,7 @@ test("multi-repo Autopilot opens cross-linked PRs in order, skips untouched repo
   };
 
   let runner!: InstanceType<typeof FactoryRunner>;
-  const { paseo } = createFakePaseo(
+  const { paseo, createdAgents } = createFakePaseo(
     () => runner.getToolHandlers(),
     async ({ agentId, slot, handlers }) => {
       if (slot === "builder") {
@@ -3868,7 +3882,7 @@ test("multi-repo Autopilot opens cross-linked PRs in order, skips untouched repo
       projectName: projectNames[input.projectId] ?? input.projectId,
       projectCwd: join(dir, "main", input.projectId),
       workspaceId: `ws-wt-${input.projectId}`,
-      workspaceName: `${input.projectId}-wt`,
+      workspaceName: input.title,
       cwd: join(dir, "wt", input.projectId),
       branch: input.branchNameOverride ?? "factory/multi-auto",
       baseSha: "a".repeat(40),
@@ -3889,7 +3903,9 @@ test("multi-repo Autopilot opens cross-linked PRs in order, skips untouched repo
       }
       return { stdout: "", stderr: "" };
     },
-    openOrUpdatePr: async ({ run, prBody, projectCwd }) => {
+    openOrUpdatePr: async ({ run, prBody, projectCwd, prTitle: deliveryTitle }) => {
+      assert.equal(run.title, title);
+      assert.equal(deliveryTitle, prTitle);
       openedPrOrder.push({ cwd: run.cwd, prBody });
       const isBackend = run.cwd.endsWith("proj-be");
       assert.equal(
@@ -3968,7 +3984,8 @@ test("multi-repo Autopilot opens cross-linked PRs in order, skips untouched repo
       sourceAgentId: "lead-multi-chat",
       workspaceId: "ws-chat-multi",
       projectGroupId: "grp-3repo",
-      title: "三仓自动交付",
+      title,
+      prTitle,
       requirement: "后端加接口、前端接接口、文档无改动",
       approvedPlan: {
         summary: "Multi-repo autopilot plan",
@@ -3989,6 +4006,7 @@ test("multi-repo Autopilot opens cross-linked PRs in order, skips untouched repo
   assert.equal(launched.originAgentId, "lead-multi-chat");
   assert.equal(launched.originWorkspaceId, "ws-chat-multi");
   assert.equal(launched.repos.length, 3);
+  assert.ok(launched.repos.every((repo) => repo.workspaceName.includes(title)));
 
   await runner.waitForIdle(launched.id);
   await new Promise((resolve) => setTimeout(resolve, 15));
@@ -3999,6 +4017,7 @@ test("multi-repo Autopilot opens cross-linked PRs in order, skips untouched repo
   assert.equal(done.status, "done");
 
   // Cross-linked PR creation order: backend first, frontend second referencing backend PR URL, docs skipped
+  assert.ok(createdAgents.length > 0 && createdAgents.every((agent) => agent.title?.includes(title)));
   assert.equal(openedPrOrder.length, 2, "untouched docs repo must not open a PR");
   assert.equal(openedPrOrder[0]?.cwd, join(dir, "wt", "proj-be"));
   assert.equal(openedPrOrder[1]?.cwd, join(dir, "wt", "proj-fe"));
@@ -4047,6 +4066,8 @@ test("multi-repo Autopilot opens cross-linked PRs in order, skips untouched repo
   const reloadedRuns = await new FactoryStore(runsPath).load();
   const reloaded = reloadedRuns.find((r) => r.id === launched.id);
   assert.ok(reloaded, "multi-repo run must persist and reload cleanly via FactoryStore");
+  assert.equal(reloaded.title, title);
+  assert.equal(reloaded.prTitle, prTitle);
   assert.equal(reloaded.projectGroupId, "grp-3repo");
   assert.equal(reloaded.projectGroupName, "三仓全自动组合");
   assert.equal(reloaded.repos.length, 3);
@@ -7086,7 +7107,8 @@ test("conversationLaunchKey and ConversationLaunches deduplicate concurrent and 
     projectId: "proj-dedup",
     originAgentId: "sup-dedup",
     originWorkspaceId: "ws-dedup",
-    title: "Idempotent feature",
+    title: "验证幂等启动",
+    prTitle: "feat: add idempotent launch",
     requirement: "Implement idempotent launch",
     approvedPlan: {
       summary: "Plan",
@@ -7137,6 +7159,11 @@ test("conversationLaunchKey and ConversationLaunches deduplicate concurrent and 
   const afterRestart = await runner2.startRun(launchInput, paseo2);
   assert.equal(afterRestart.id, first.id, "must reuse persisted non-terminal run after restart");
   assert.equal(worktreeCreates, worktreeCreatesBeforeRestart);
+  assert.equal(afterRestart.title, launchInput.title);
+  assert.equal(afterRestart.prTitle, launchInput.prTitle);
+  const differentTitle = await runner2.startRun({ ...launchInput, prTitle: "fix: revise launch" }, paseo2);
+  assert.notEqual(differentTitle.id, first.id);
+  await runner2.waitForIdle(differentTitle.id);
 
   // 5. After reaching terminal phase (canceled), same launch input opens a brand-new run
   const liveBeforeStop = (await runner2.getRun(first.id))!;

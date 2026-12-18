@@ -1090,20 +1090,28 @@ describe("createFactoryOpenHook slot-scoped tool injection", () => {
     assert.equal(secondPass, undefined);
 
     const launchTool = injected.tools[0]!;
+    const launchInput = {
+      title: "添加健康检查",
+      prTitle: "feat(api): add health endpoint",
+      requirement: "Expose /healthz and tests",
+      planSummary: "Add /healthz route with unit tests",
+      steps: ["Add route", "Add tests"],
+      acceptance: ["GET /healthz returns 200"],
+      commands: ["npm test"],
+      autoMergePr: true,
+    };
+    assert.match(launchSchema.properties?.title?.description ?? "", /用户的语言/);
+    for (const prTitle of ["", " --body", "feat: bad\n", "fix: bad\rtitle", "fix: bad\u0000title", "fix: bad\u2028title", "x".repeat(201)]) {
+      assert.equal(launchTool.input.safeParse({ ...launchInput, prTitle }).success, false);
+    }
     const launchRes = await launchTool.execute(
-      {
-        title: "Add health endpoint",
-        requirement: "Expose /healthz and tests",
-        planSummary: "Add /healthz route with unit tests",
-        steps: ["Add route", "Add tests"],
-        acceptance: ["GET /healthz returns 200"],
-        commands: ["npm test"],
-        autoMergePr: true,
-      },
+      launchTool.input.parse(launchInput),
       makeToolContext("lead-chat-99", "ws-1"),
     );
     assert.equal(launchRes.isError, undefined);
     assert.equal(launchCalls.length, 1);
+    assert.equal(launchCalls[0]?.title, "添加健康检查");
+    assert.equal(launchCalls[0]?.prTitle, "feat(api): add health endpoint");
     assert.equal(launchCalls[0]?.sourceAgentId, "lead-chat-99");
     assert.equal(launchCalls[0]?.workspaceId, "ws-1");
     assert.equal(launchCalls[0]?.stopAt, "preview");
@@ -1142,6 +1150,7 @@ describe("createFactoryOpenHook slot-scoped tool injection", () => {
       assert.equal(res.isError, undefined);
       const lastCall: FactoryLaunchAutopilotParams | undefined = launchCalls[launchCalls.length - 1];
       assert.equal(lastCall?.stopAt, row.stopAt);
+      assert.equal(lastCall?.prTitle, undefined);
       assert.equal(lastCall?.autoMergePr, row.expectedAutoMergePr);
     }
 
