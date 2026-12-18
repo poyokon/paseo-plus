@@ -169,6 +169,92 @@ if [ "$#" -eq 0 ]; then
         HOME="$HOME_DIR" paseo --home "$PASEO_DIR" "$@"
       fi
     }
+    seed_sidebar_workspaces() {
+      project_id="$(run_paseo project ls --json 2>/dev/null | node -e '
+        const projects = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+        if (!Array.isArray(projects)) process.exit(1);
+        const project = projects.find((entry) => entry.path === "/workspace");
+        if (project?.projectId) process.stdout.write(project.projectId);
+      ' 2>/dev/null)" || return 1
+      [ -n "$project_id" ] || return 1
+      workspaces="$(run_paseo workspace ls --background --json 2>/dev/null)" || return 1
+      while IFS='|' read -r fixture_dir fixture_title; do
+        fixture_path="/workspace/$fixture_dir"
+        printf '%s' "$workspaces" | node -e '
+          try {
+            const rows = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+            if (!Array.isArray(rows) || rows.some((row) => typeof row?.cwd !== "string")) process.exit(2);
+            process.exit(rows.some((row) => row.cwd === process.argv[1]) ? 0 : 1);
+          } catch {
+            process.exit(2);
+          }
+        ' "$fixture_path"
+        case "$?" in
+          0) continue ;;
+          1)
+            if run_paseo workspace create --isolation local --path "$fixture_path" \
+              --project "$project_id" --title "$fixture_title" --no-background >/dev/null 2>&1; then
+              echo "[preview] created sidebar sample $fixture_dir" >&2
+            else
+              echo "[preview] could not create sidebar sample $fixture_dir" >&2
+            fi
+            ;;
+          *) return 1 ;;
+        esac
+      done <<'SIDEBAR_FIXTURES'
+client|工厂｜工厂修复 4/4：界面状态与历史归属
+server|工厂｜多 Bot 长期助理 Phase 1：实体底座、多项目作用域与会话状态
+shared|工厂｜自定义标签展示样例
+SIDEBAR_FIXTURES
+    }
+    label_sidebar_workspaces() {
+      [ -f "$PASEO_DIR/local-credential" ] || return 0
+      PASEO_DIR="$PASEO_DIR" node --input-type=module - "$project_id" >/dev/null 2>&1 <<'SIDEBAR_LABELS'
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+
+const token = readFileSync(join(process.env.PASEO_DIR, "local-credential"), "utf8").trim();
+if (!token) process.exit(0);
+
+const { createPaseoClient } = await import("/opt/paseo/packages/client/dist/index.js");
+const client = createPaseoClient({
+  url: "ws://127.0.0.1:6767/ws",
+  auth: { kind: "localCredential", token },
+  connectTimeoutMs: 5000,
+  reconnect: { enabled: false },
+});
+const pending = new Map([
+  ["/workspace/client", ["软件工厂"]],
+  ["/workspace/server", ["软件工厂", "前端"]],
+  ["/workspace/shared", ["这是一个非常长的自定义工作区标签示例"]],
+]);
+
+try {
+  await client.connect();
+  const projectId = process.argv[2];
+  let cursor;
+  do {
+    const { entries, pageInfo } = await client.workspaces.list({
+      filter: { projectId },
+      page: { limit: 100, cursor },
+    });
+    for (const workspace of entries) {
+      const labels = pending.get(workspace.workspaceDirectory);
+      if (workspace.projectId !== projectId || !labels) continue;
+      const handle = client.workspaces.ref(workspace.id);
+      for (const label of labels) {
+        await handle.setLabel(label, { assigned: true });
+      }
+      pending.delete(workspace.workspaceDirectory);
+    }
+    cursor = pageInfo.nextCursor;
+  } while (pending.size && cursor);
+  if (pending.size) process.exitCode = 1;
+} finally {
+  await client.close();
+}
+SIDEBAR_LABELS
+    }
     if node -e '
       const deadline = Date.now() + 30000;
       (async () => {
@@ -197,6 +283,13 @@ if [ "$#" -eq 0 ]; then
         attempt=$((attempt + 1))
         sleep 1
       done
+      if [ "${PREVIEW_MODE:-}" = "true" ]; then
+        if seed_sidebar_workspaces; then
+          label_sidebar_workspaces || echo "[preview] could not label sidebar samples" >&2
+        else
+          echo "[preview] could not initialize sidebar samples" >&2
+        fi
+      fi
     fi
     exit 0
     ) </dev/null &
