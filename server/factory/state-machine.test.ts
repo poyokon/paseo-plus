@@ -1820,6 +1820,13 @@ test("reconcileInterruptedPr and recordReconcileHold preserve safety, disable le
   // User pause is NOT service-interrupted
   const userPaused = pauseRun(building, building.revision, "manual pause", T3);
   assert.equal(isServiceInterruptedRun(userPaused), false);
+  for (const kind of ["run_resumed", "run_retried", "execution_resumed", "execution_preserved"]) {
+    const resumed = recordProgress(userPaused, "host", kind, "continued", T4);
+    const legacyHold = recordProgress(resumed, "host", "execution_recovery_held", "send failed", T5);
+    assert.equal(isServiceInterruptedRun({ ...legacyHold, lastError: "send failed" }), true, kind);
+    const pausedAgain = recordProgress(legacyHold, "user", "run_paused", "pause", T6);
+    assert.equal(isServiceInterruptedRun({ ...pausedAgain, lastError: "manual" }), false, kind);
+  }
 
   // Service interruption IS eligible
   const interrupted = markInterrupted(building, "服务重启导致任务中断", T3);

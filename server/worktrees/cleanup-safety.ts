@@ -1,4 +1,4 @@
-export const FACTORY_WORKSPACE_OWNER_KEY = "paseo-plus.factory.owner";
+export { FACTORY_WORKSPACE_OWNER_KEY } from "../../shared/factory";
 export const FACTORY_WORKSPACE_PROJECT_KEY = "paseo-plus.factory.projectId";
 export const FACTORY_WORKSPACE_BRANCH_KEY = "paseo-plus.factory.branch";
 export const FACTORY_WORKSPACE_RUN_KEY = "paseo-plus.factory.runId";

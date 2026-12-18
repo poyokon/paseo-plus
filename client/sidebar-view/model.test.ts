@@ -43,6 +43,7 @@ const {
   isAgentRunningForSidebar,
   isAgentUnread,
   isFactoryAgentRunningForSidebar,
+  isFactoryOwnedWorkspace,
   isFactoryRunAgent,
   isFactoryRunningWorkspace,
   isOpenFactoryRunAgent,
@@ -62,7 +63,7 @@ const {
   tokenizeSearchQuery,
 } = model;
 
-const { FACTORY_RUN_LABEL, FACTORY_SLOT_LABEL } = factoryShared;
+const { FACTORY_RUN_LABEL, FACTORY_SLOT_LABEL, FACTORY_WORKSPACE_OWNER_KEY } = factoryShared;
 
 const { DEFAULT_SIDEBAR_VIEW_SETTINGS, sidebarViewSettingsSchema } = shared;
 
@@ -631,6 +632,91 @@ test("closing the last factory session restores ordinary sidebar eligibility", (
       isWorkspaceRunning({ ...workspace, indicator: "running" }, runningKeys, undefined, factoryKeys),
       status === "running" || closed,
       status,
+    );
+  }
+});
+
+test("factory-owned workspaces stay out of unread after factory agents close unless an ordinary agent is unread", () => {
+  assert.equal(isFactoryOwnedWorkspace(undefined), false);
+  assert.equal(isFactoryOwnedWorkspace(null), false);
+  assert.equal(isFactoryOwnedWorkspace({}), false);
+  assert.equal(isFactoryOwnedWorkspace({ [FACTORY_WORKSPACE_OWNER_KEY]: "" }), false);
+  assert.equal(isFactoryOwnedWorkspace({ [FACTORY_WORKSPACE_OWNER_KEY]: "   " }), false);
+  assert.equal(isFactoryOwnedWorkspace({ [FACTORY_WORKSPACE_OWNER_KEY]: null }), false);
+  assert.equal(isFactoryOwnedWorkspace({ [FACTORY_WORKSPACE_OWNER_KEY]: true }), false);
+  assert.equal(isFactoryOwnedWorkspace({ [FACTORY_WORKSPACE_OWNER_KEY]: 42 }), false);
+  assert.equal(isFactoryOwnedWorkspace({ "paseo-plus.factory.runId": "run-without-owner" }), false);
+  assert.equal(isFactoryOwnedWorkspace({ [FACTORY_WORKSPACE_OWNER_KEY]: "owner-uuid" }), true);
+
+  const closedFactoryAgents = [
+    {
+      workspace: { key: "ws:factory-owned" },
+      status: "closed" as const,
+      labels: { [FACTORY_RUN_LABEL]: "run-1", [FACTORY_SLOT_LABEL]: "builder" },
+    },
+  ];
+  const openFactoryKeys = new Set(
+    closedFactoryAgents.filter(isOpenFactoryRunAgent).map((agent) => agent.workspace.key),
+  );
+  assert.equal(openFactoryKeys.size, 0);
+
+  const ownedMetadata = {
+    [FACTORY_WORKSPACE_OWNER_KEY]: "owner-uuid",
+    "paseo-plus.factory.runId": "run-1",
+  };
+  const ownerOnlyMetadata = { [FACTORY_WORKSPACE_OWNER_KEY]: "owner-only-uuid" };
+  const unreadOrdinaryKeys = new Set(["ws:factory-owned"]);
+
+  for (const indicator of ["attention", "failed", "needs_input"] as const) {
+    assert.equal(
+      isWorkspaceUnread(
+        { ref: { key: "ws:factory-owned" }, indicator, background: false, metadata: ownedMetadata },
+        undefined,
+        openFactoryKeys,
+      ),
+      false,
+      indicator,
+    );
+    assert.equal(
+      isWorkspaceUnread(
+        { ref: { key: "ws:factory-owner-only" }, indicator, background: false, metadata: ownerOnlyMetadata },
+        undefined,
+        openFactoryKeys,
+      ),
+      false,
+      indicator,
+    );
+    assert.equal(
+      isWorkspaceUnread(
+        { ref: { key: "ws:factory-owned" }, indicator, background: false, metadata: ownedMetadata },
+        unreadOrdinaryKeys,
+        openFactoryKeys,
+      ),
+      true,
+      indicator,
+    );
+    assert.equal(
+      isWorkspaceUnread(
+        { ref: { key: "ws:ordinary" }, indicator, background: false, metadata: {} },
+        undefined,
+        openFactoryKeys,
+      ),
+      true,
+      indicator,
+    );
+    assert.equal(
+      isWorkspaceUnread(
+        {
+          ref: { key: "ws:blank-owner" },
+          indicator,
+          background: false,
+          metadata: { [FACTORY_WORKSPACE_OWNER_KEY]: "   " },
+        },
+        undefined,
+        openFactoryKeys,
+      ),
+      true,
+      indicator,
     );
   }
 });

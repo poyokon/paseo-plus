@@ -58,7 +58,7 @@ class FactoryRunner extends ProductionRunner {
 const { HostChecksManager: RealHostChecksManager } = await import("./host-checks");
 const { ConversationNotificationQueue, createFileConversationNotificationStorage } = await import("./conversation-notifications");
 const { sanitizeSlug } = await import("./local-preview");
-const { NO_CHECK_RUNS_UNVERIFIED_NOTE, approvePlan, createRun, discardRun, markInterrupted, recordPlan, recordProgress, pauseRun } = await import("./state-machine");
+const { NO_CHECK_RUNS_UNVERIFIED_NOTE, approvePlan, createRun, discardRun, markInterrupted, recordPlan, recordProgress, pauseRun, resumeRun } = await import("./state-machine");
 const { FactoryStore } = await import("./store");
 const { RemoteDeliveryDriftError, deliverRun } = await import("./delivery");
 const { registerFactory } = await import("./service");
@@ -172,6 +172,7 @@ function createFakePaseo(
   script: TurnScript,
   observation: {
     refresh?: (workspaceId: string) => Promise<{ status: string; cwd?: string; pendingPermissions?: Array<{ id: string; name: string }> }>;
+    afterSend?: () => void;
     wait?: (timeoutMs: number, turn: Promise<TurnOutcome>) => Promise<TurnOutcome>;
   } = {},
 ) {
@@ -234,6 +235,7 @@ function createFakePaseo(
       queue: { list: async () => ({ held: false, items: [] }) },
       send: async (prompt: string) => {
         startTurn(state, prompt, state.turnCount > 0);
+        observation.afterSend?.();
       },
       waitForFinish: async (timeoutMs: number) => observation.wait?.(timeoutMs, state.pendingTurn) ?? state.pendingTurn,
       reload: async () => {
@@ -860,9 +862,42 @@ test("reminder rechecks the Git ownership token and blocks a replacement workspa
   assert.match((await runner.getRun(run.id))!.lastError!, /owner drift/);
 });
 
+async function updaterFixture(directory: string, stores: string[]) {
+  // @ts-expect-error The standalone updater is plain JavaScript.
+  const { updatePaseoPlus } = await import("../../tools/update-paseo-plus.mjs");
+  const paseoHome = join(directory, "daemon");
+  await writeFile(join(directory, "inventory.json"), JSON.stringify({
+    paseoHome, stores,
+  }));
+  const previous = "a".repeat(40);
+  const target = "b".repeat(40);
+  let installed = previous;
+  const switches: string[] = [];
+  const update = (action: "apply" | "rollback") => updatePaseoPlus({
+    directory, action, target,
+    async runPaseo(args: string[]) {
+      assert.deepEqual(args.slice(-3), ["--home", paseoHome, "--json"]);
+      if (args[1] === "ls") {
+        return [{
+          id: "paseo-plus", status: "running", enabled: true,
+          installation: {
+            currentRevision: installed,
+            identity: { kind: "git", remote: "https://github.com/poyokon/paseo-plus.git", pluginPath: "." },
+          },
+        }];
+      }
+      assert.deepEqual(args.slice(0, 4), ["plugin", "update", "paseo-plus", "--ref"]);
+      installed = args[4]!;
+      switches.push(installed);
+      return [{ id: "paseo-plus", outcome: "updated" }];
+    },
+  });
+  return { update, switches, target, previous };
+}
+
 test("automatic 1-time reminder recovers when agent skips tool on turn 1, and fails cleanly after 1 reminder if still omitted", async (t) => {
   const dir = await makeTempDir(t);
-  const store = new FactoryStore(join(dir, "runs.json"));
+  const store = new FactoryStore(join(dir, "factory-runs.json"));
   const hostChecks = createFakeHostChecks();
 
   let runner!: InstanceType<typeof FactoryRunner>;
@@ -927,6 +962,11 @@ test("automatic 1-time reminder recovers when agent skips tool on turn 1, and fa
   const afterRun2 = await runner.getRun(run2.id);
   assert.ok(afterRun2);
   assert.equal(afterRun2.status, "failed");
+  assert.equal(afterRun2.slotExecution, null);
+  const { update, switches, target, previous } = await updaterFixture(dir, [store.filePath]);
+  assert.equal((await update("apply")).outcome, "updated");
+  assert.equal((await update("rollback")).outcome, "rolled-back");
+  assert.deepEqual(switches, [target, previous]);
   assert.match(afterRun2.lastError ?? "", /factory_submit_plan/);
   assert.equal(sentPrompts.length, 2, "must cap automatic reminders at exactly 1");
 
@@ -1996,7 +2036,7 @@ for (const scenario of ["busy", "submitted", "recovered", "permission", "closed"
             ? [{ id: "offline-permission", name: "shell" }]
             : [];
           if (permissionRefreshes > 0) permissionRefreshes -= 1;
-          return { status, pendingPermissions };
+          return { status, pendingPermissions, cwd: join(dir, "main") };
         },
         wait: async (timeoutMs, turn) => {
           await turn;
@@ -2020,7 +2060,7 @@ for (const scenario of ["busy", "submitted", "recovered", "permission", "closed"
     );
     runner = new FactoryRunner({
       settings: async () => DEFAULT_FACTORY_SETTINGS,
-      store: new FactoryStore(join(dir, "runs.json")),
+      store: new FactoryStore(join(dir, "factory-runs.json")),
       hostChecks: createFakeHostChecks().manager,
       prepareInvestigation: makeFakePrepareInvestigation(dir),
       now: makeClock(),
@@ -2037,7 +2077,10 @@ for (const scenario of ["busy", "submitted", "recovered", "permission", "closed"
     if (scenario === "submitted" || scenario === "recovered") {
       assert.equal(result.status, scenario === "submitted" ? "interrupted" : "needs_input");
       assert.equal(result.plan?.summary, "Offline timeout fixture");
-      if (scenario === "submitted") assert.match(result.lastError ?? "", /先检查原会话/);
+      if (scenario === "submitted") {
+        assert.match(result.lastError ?? "", /先检查原会话/);
+        assert.equal(result.events.at(-2)?.kind, "run_interrupted");
+      }
       else assert.equal(result.lastError, null);
     } else if (scenario === "shutdown") {
       assert.equal(result.status, "running");
@@ -2052,6 +2095,17 @@ for (const scenario of ["busy", "submitted", "recovered", "permission", "closed"
     }
     assert.equal(result.events.some((event) => event.kind === "permission_waiting"), scenario === "permission");
     if (scenario === "busy") {
+      assert.ok(result.slotExecution);
+      const { update, switches } = await updaterFixture(dir, [join(dir, "factory-runs.json")]);
+      assert.deepEqual((await update("apply")).busy, [result.id]);
+      const retry = () => runner.controlRun({ runId: result.id, expectedRevision: result.revision, action: "retry" }, paseo);
+      await assert.rejects(retry(), /仍在运行/);
+      status = "unknown";
+      await assert.rejects(retry(), /状态未知/);
+      assert.deepEqual((await update("apply")).busy, [result.id]);
+      assert.deepEqual(switches, []);
+      assert.equal(sentPrompts.length, 1);
+      status = "idle";
       retrying = true;
       await runner.controlRun({ runId: result.id, expectedRevision: result.revision, action: "retry" }, paseo);
       await runner.waitForIdle(result.id);
@@ -5055,6 +5109,7 @@ test("onConversationAction validates origin and revision strictly, routes pause/
         });
       }
     },
+    { refresh: async () => ({ status: "idle", cwd: join(dir, "wt") }) },
   );
 
   runner = new FactoryRunner({
@@ -7446,7 +7501,7 @@ test("direct mixed launch rolls back fresh worktrees on preparation and concurre
   const { paseo, createdAgents } = createFakePaseo(() => runner.getToolHandlers(), async ({ slot }) => {
     assert.equal(slot, "builder");
     return { status: "error", error: "builder interrupted" };
-  });
+  }, { refresh: async (workspaceId) => ({ status: "idle", cwd: join(dir, workspaceId.slice(3)) }) });
   const store = new FactoryStore(join(dir, "runs.json"));
   let markFirstSaveStarted!: (id: string) => void;
   const firstSaveStarted = new Promise<string>((resolve) => { markFirstSaveStarted = resolve; });
@@ -7659,6 +7714,7 @@ test("pause and retry invalidate old agent sessions against late callback hijack
         });
       }
     },
+    { refresh: async () => ({ status: "idle", cwd: join(dir, "wt") }) },
   );
 
   // Wrap paseo.agents.ref so builder #3 reports status="running" (busy) during rework check
@@ -12690,7 +12746,7 @@ test("syncPrStatus and closeExternalPr support legacy pre-#91 runs with missing 
   }
 });
 
-async function recoveryFixture(t: TestContext) {
+async function recoveryFixture(t: TestContext, originalSlot: "builder" | "planner" = "builder") {
   const dir = await makeTempDir(t);
   const cwd = join(dir, "wt");
   await mkdir(cwd);
@@ -12740,7 +12796,7 @@ async function recoveryFixture(t: TestContext) {
   const hostRef = fake.paseo.agents.ref.bind(fake.paseo.agents);
   const snapshot = () => ({
     id: agentId, cwd, workspaceId: owner, status: state === "permission" ? "running" : state,
-    labels: { [FACTORY_RUN_LABEL]: original.id, [FACTORY_SLOT_LABEL]: "builder" },
+    labels: { [FACTORY_RUN_LABEL]: original.id, [FACTORY_SLOT_LABEL]: originalSlot },
     pendingPermissions: state === "permission" ? [{ id: "permission", name: "test" }] : [],
   });
   const handle = {
@@ -12812,8 +12868,6 @@ async function recoveryFixture(t: TestContext) {
 
 test("reload reattaches the original writer while the updater waits for both workspaces", async (t) => {
   const f = await recoveryFixture(t);
-  // @ts-expect-error The standalone updater is plain JavaScript.
-  const { updatePaseoPlus } = await import("../../tools/update-paseo-plus.mjs");
   const otherStore = new FactoryStore(join(f.dir, "other", "factory-runs.json"));
   const delivery = FactoryRunSchema.parse({
     ...createRun({
@@ -12824,33 +12878,7 @@ test("reload reattaches the original writer while the updater waits for both wor
     phase: "review", status: "ready", remoteActivity: "automatic",
   });
   await otherStore.save([delivery]);
-  const paseoHome = join(f.dir, "daemon");
-  await writeFile(join(f.dir, "inventory.json"), JSON.stringify({
-    paseoHome, stores: [f.path, otherStore.filePath],
-  }));
-  const previous = "a".repeat(40);
-  const target = "b".repeat(40);
-  let installed = previous;
-  const switches: string[] = [];
-  const update = (action: "apply" | "rollback") => updatePaseoPlus({
-    directory: f.dir, action, target,
-    async runPaseo(args: string[]) {
-      assert.deepEqual(args.slice(-3), ["--home", paseoHome, "--json"]);
-      if (args[1] === "ls") {
-        return [{
-          id: "paseo-plus", status: "running", enabled: true,
-          installation: {
-            currentRevision: installed,
-            identity: { kind: "git", remote: "https://github.com/poyokon/paseo-plus.git", pluginPath: "." },
-          },
-        }];
-      }
-      assert.deepEqual(args.slice(0, 4), ["plugin", "update", "paseo-plus", "--ref"]);
-      installed = args[4]!;
-      switches.push(installed);
-      return [{ id: "paseo-plus", outcome: "updated" }];
-    },
-  });
+  const { update, switches, target, previous } = await updaterFixture(f.dir, [f.path, otherStore.filePath]);
   const first = f.boot();
   const inspecting = shutdownBarrier();
   f.gate(inspecting.promise);
@@ -13003,8 +13031,11 @@ test("an authorized receipt that arrives just after the original turn goes idle 
 test("reload resumes a persisted recovery checkpoint while leaving a manually paused writer alone", async (t) => {
   const f = await recoveryFixture(t);
   const now = makeClock()();
+  const oldPause = pauseRun(f.original, f.original.revision, undefined, now);
+  const resumed = resumeRun(oldPause, oldPause.revision, undefined, now);
   const interrupted = {
-    ...markInterrupted(f.original, "服务重启，正在核对原岗位和工作区", now),
+    ...recordProgress(resumed, "host", "execution_recovery_held", "发送结果未知", now),
+    status: "interrupted" as const, lastError: "发送结果未知",
     recoveryPending: true,
   };
   const paused = {
@@ -13021,6 +13052,8 @@ test("reload resumes a persisted recovery checkpoint while leaving a manually pa
   const attached = await waitForRunCondition("reattach after interrupted checkpoint", () => runner.getRun(f.original.id),
     (run) => run.events.some((event) => event.kind === "execution_reattached"));
   assert.equal(attached.status, "running");
+  assert.equal((await f.submit(runner)).isError, undefined);
+  assert.equal((await f.submit(runner)).isError, true);
   assert.equal((await runner.getRun(paused.id))?.revision, paused.revision);
   assert.equal(f.fake.sentPrompts.length, 0);
 });
@@ -13038,4 +13071,89 @@ test("recovered permission wait stops at its deadline without dispatching a repl
   assert.ok(held.events.some((e) => e.kind === "permission_waiting"));
   assert.match(held.lastError ?? "", /检查原会话及权限/);
   assert.equal(f.fake.sentPrompts.length, 0);
+});
+
+for (const scenario of ["prepare", "ops-local", "workspace", "label", "isolated"] as const) {
+  test(`recovery scopes same-directory sessions by ownership (${scenario})`, async (t) => {
+    const f = await recoveryFixture(t, "planner");
+    const isolated = scenario === "isolated";
+    const run = FactoryRunSchema.parse({
+      ...f.original, phase: "prepare", status: "needs_input", activeSlot: null, activeAgentId: null,
+      originWorkspaceId: "source", originAgentId: "controller",
+      executionKind: scenario === "ops-local" ? "ops-local" : "git-code",
+      worktreeIsolated: isolated, repos: [], slotAgentIds: { planner: f.original.activeAgentId },
+      slotExecution: { ...f.original.slotExecution, slot: "planner", received: true },
+    });
+    await new FactoryStore(f.path).save([run]);
+    f.state("idle");
+    const agents = f.fake.paseo.agents;
+    const ref = agents.ref.bind(agents);
+    const peers = [
+      { id: "controller", workspaceId: "source", cwd: run.cwd, status: "running", labels: {} },
+      { id: "other", workspaceId: scenario === "workspace" ? run.workspaceId : "elsewhere",
+        cwd: run.cwd, status: "idle", labels: scenario === "label" ? { [FACTORY_RUN_LABEL]: run.id } : {} },
+    ];
+    agents.list = (async () => ({
+      entries: peers.map((agent) => ({ agent })), pageInfo: { hasMore: false },
+    })) as unknown as typeof agents.list;
+    agents.ref = ((id: string) => {
+      const agent = peers.find((item) => item.id === id);
+      return agent ? {
+        id, refresh: async () => ({ agent }),
+        queue: { list: async () => ({ items: id === "other" ? [{ id: "pending" }] : [] }) },
+      } : ref(id);
+    }) as typeof agents.ref;
+    const runner = f.boot();
+    await runner.observeHost(f.fake.paseo);
+    await runner.waitForIdle();
+    const result = (await runner.getRun(run.id))!;
+    if (scenario === "prepare" || scenario === "ops-local") {
+      assert.equal(result.status, "needs_input", result.lastError ?? "");
+      assert.equal(result.slotExecution, null);
+    } else {
+      assert.equal(result.status, "interrupted");
+      assert.match(result.lastError ?? "", isolated ? /controller.*仍在运行/ : /other.*排队/);
+      assert.ok(result.slotExecution);
+    }
+    assert.equal(f.fake.sentPrompts.length, 0);
+  });
+}
+
+test("a delivered send that throws after resume accepts only the current planner receipt", async (t) => {
+  const dir = await makeTempDir(t);
+  const store = new FactoryStore(join(dir, "factory-runs.json"));
+  const now = makeClock();
+  const original = createRun({
+    id: "lost-ack", projectId: "proj-1", projectName: "DemoProject",
+    workspaceId: "ws-inv-proj-1", workspaceName: "Investigation", cwd: join(dir, "main"),
+    requirement: "Recover after lost acknowledgement",
+  }, now());
+  const paused = pauseRun(original, original.revision, undefined, now());
+  await store.save([paused]);
+  const runner = new FactoryRunner({
+    store, settings: async () => DEFAULT_FACTORY_SETTINGS, now,
+    hostChecks: createFakeHostChecks().manager, detectCommands: async () => [],
+  });
+  t.after(() => runner.close());
+  const { paseo, sentPrompts } = createFakePaseo(() => runner.getToolHandlers(), async () => {}, {
+    refresh: async () => ({ status: "idle", cwd: original.cwd }),
+    afterSend: () => { throw new Error("lost acknowledgement"); },
+  });
+  await runner.controlRun({ runId: original.id, expectedRevision: paused.revision, action: "resume" }, paseo);
+  await runner.waitForIdle();
+  const held = (await runner.getRun(original.id))!;
+  assert.equal(held.status, "interrupted", held.lastError ?? "");
+  assert.deepEqual(held.events.slice(-2).map((event) => event.kind), ["run_interrupted", "execution_recovery_held"]);
+  assert.equal(held.recoveryPending, true);
+  const { agentId, prompt } = sentPrompts[0]!;
+  const submit = (executionId: string) => createFactoryTools(runner.getToolHandlers()).submitPlan.execute({
+    executionId, summary: "Plan", steps: ["Build"], acceptance: ["Pass"],
+    commands: [], affectedAreas: [], questions: [],
+  }, { agent: { id: agentId, cwd: held.cwd, workspaceId: held.workspaceId }, paseo } as never);
+  assert.equal((await submit("stale")).isError, true);
+  assert.equal((await submit(executionIdFromPrompt(prompt))).isError, undefined);
+  await setImmediate();
+  await runner.waitForIdle();
+  assert.equal((await runner.getRun(original.id))?.status, "needs_input");
+  assert.equal(sentPrompts.length, 1);
 });

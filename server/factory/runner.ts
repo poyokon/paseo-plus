@@ -210,6 +210,7 @@ type Subscriber = {
 };
 
 type SubmissionTracker = {
+  executionId?: string;
   slot: FactorySlot;
   agentId: string | null;
   turnToken: number;
@@ -999,8 +1000,11 @@ export class FactoryRunner {
   private holdForRecovery(run: FactoryRun, reason: string): FactoryRun {
     const detail = `执行恢复暂缓：${reason}`;
     if (run.recoveryPending && run.status === "interrupted" && run.lastError === detail) return run;
+    const now = this.now();
+    const interrupted = run.status === "interrupted" ? run
+      : recordProgress(run, "host", "run_interrupted", detail, now);
     return {
-      ...recordProgress(run, "host", "execution_recovery_held", detail, this.now()),
+      ...recordProgress(interrupted, "host", "execution_recovery_held", detail, now),
       status: "interrupted", recoveryPending: true, lastError: detail,
     };
   }
@@ -1052,7 +1056,7 @@ export class FactoryRunner {
     const known = new Set(Object.values(run.slotAgentIds ?? {}).filter(Boolean));
     if (execution) known.add(execution.agentId);
     const workspaces = new Set(repos.map((repo) => repo.workspaceId));
-    const directories = new Set(repos.map((repo) => repo.cwd));
+    const isolatedDirectories = new Set(repos.filter((repo) => repo.worktreeIsolated === true).map((repo) => repo.cwd));
     const cursors = new Set<string>();
     let cursor: string | undefined;
     do {
@@ -1060,7 +1064,7 @@ export class FactoryRunner {
         page: { limit: 100, cursor } });
       for (const { agent } of listed.entries) {
         if (agent.labels?.[FACTORY_RUN_LABEL] === run.id ||
-            workspaces.has(agent.workspaceId ?? "") || directories.has(agent.cwd)) known.add(agent.id);
+            workspaces.has(agent.workspaceId ?? "") || isolatedDirectories.has(agent.cwd)) known.add(agent.id);
       }
       if (!listed.pageInfo.hasMore) break;
       cursor = listed.pageInfo.nextCursor ?? undefined;
@@ -3755,6 +3759,15 @@ export class FactoryRunner {
         return this.commitRun(resumed);
       }
       const retried = retryRun(current, revision, input.note, this.now());
+      if (current.status === "failed" && current.slotExecution) {
+        const check = await this.raceWithAbort(
+          this.inspectRecoveryAgents(current, paseo, getRunRepos(current)), this.shutdownAbort.signal,
+          { ms: this.reconcileTimeoutMs, message: "核对原岗位停写超时，请检查原会话后重试" },
+        );
+        this.assertOpen();
+        if (check.aborted) throw new Error("原岗位停写核对中断");
+        retried.slotExecution = null;
+      }
       await this.persistRun(retried);
       this.invalidateRunAgents(current);
       this.bumpTurnToken(current.id);
@@ -5002,6 +5015,7 @@ export class FactoryRunner {
         requirementRevision: live.requirementRevision, reworkRound: live.reworkRound, received: false,
       };
       await this.commitRun(bound);
+      tracker.executionId = executionId;
       tracker.agentId = agent.id;
       this.agentBindings.set(agent.id, { runId: run.id, slot, turnToken: tracker.turnToken });
     });
@@ -6809,6 +6823,7 @@ export class FactoryRunner {
           await this.enqueue(runId, async () => {
             const latest = this.requireRun(runId);
             if (!isCurrent() || latest.slotExecution?.agentId !== agent.id ||
+                latest.slotExecution.id !== tracker.executionId ||
                 !latest.slotExecution.received || isFactoryTerminalPhase(latest.phase)) return;
             if (waitResult.status === "idle") await this.persistRun({ ...latest, slotExecution: null });
             else await this.commitRun(this.holdForRecovery(latest,
@@ -6824,7 +6839,14 @@ export class FactoryRunner {
             if (!isCurrent() || tracker.received) return;
             const latest = this.runs.get(runId);
             if (!latest || latest.status !== "running") return;
-            await this.commitRun(failRun(latest, failureReason, this.now()));
+            const execution = latest.slotExecution;
+            if (!execution || execution.id !== tracker.executionId || execution.agentId !== agent.id ||
+                execution.slot !== slot || execution.received || execution.workspaceId !== latest.workspaceId ||
+                execution.requirementRevision !== latest.requirementRevision ||
+                execution.reworkRound !== latest.reworkRound) return;
+            const failed = failRun(latest, failureReason, this.now());
+            if (waitResult.status === "idle") failed.slotExecution = null;
+            await this.commitRun(failed);
           });
           return;
         }

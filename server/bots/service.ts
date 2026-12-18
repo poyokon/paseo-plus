@@ -3,7 +3,7 @@ import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin
 import type { RpcInput } from "@getpaseo/plugin";
 import {
   BOT_ID_METADATA_KEY, adoptBotAgentRpc, allowsBotProject, botProviderModel, botRecordSchema,
-  boundBotId, createBotRpc, deleteBotRpc, ensureBotAgentRpc, isExcludedBotSession, listBotsRpc,
+  boundBotId, createBotRpc, deleteBotRpc, ensureBotAgentRpc, isExcludedBotSession, listBotsRpc, markBotReadRpc,
   updateBotRpc, watchBotsSubscription, type BotDraft, type BotRecord,
 } from "../../shared/bots";
 import { registerBotPrompt } from "./prompt";
@@ -72,6 +72,16 @@ export class BotService {
       const bot = findBot(bots, id);
       Object.assign(bot, patch, { updatedAt: now() });
       return bot;
+    });
+  }
+
+  markRead({ id, readAt = now() }: RpcInput<typeof markBotReadRpc>) {
+    return this.store.transaction((bots) => {
+      const bot = findBot(bots, id);
+      if (!bot.lastReadAt || Date.parse(readAt) > Date.parse(bot.lastReadAt)) {
+        bot.lastReadAt = readAt;
+      }
+      return { lastReadAt: bot.lastReadAt };
     });
   }
 
@@ -205,6 +215,7 @@ export function registerBots(server: PluginServerContext, store = new BotStore()
   }));
   server.handle(createBotRpc, (draft) => service.create(draft));
   server.handle(updateBotRpc, (input) => service.update(input));
+  server.handle(markBotReadRpc, (input) => service.markRead(input));
   server.handle(deleteBotRpc, ({ id }) => service.delete(id));
   server.handle(adoptBotAgentRpc, (input, { paseo }) => service.adopt(input, paseo));
   server.handle(ensureBotAgentRpc, ({ id }, { paseo }) => service.ensure(id, paseo));

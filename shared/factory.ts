@@ -9,6 +9,7 @@ export const FACTORY_TIMELINE_KIND = "software-factory-run";
 export const FACTORY_TIMELINE_VERSION = 1;
 export const FACTORY_RUN_LABEL = "paseo-plus.factory-run";
 export const FACTORY_SLOT_LABEL = "paseo-plus.factory-slot";
+export const FACTORY_WORKSPACE_OWNER_KEY = "paseo-plus.factory.owner";
 export const FACTORY_WORKSPACE_TITLE_PREFIX = "工厂｜";
 export const DEFAULT_FACTORY_WORKSPACE_LABEL = "软件工厂";
 export const FACTORY_WORKSPACE_LABEL_MAX_LENGTH = 40;
