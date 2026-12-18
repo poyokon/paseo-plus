@@ -2776,6 +2776,32 @@ test("ArtifactBench renders top-bar discard (without worktree cleanup) and remot
     cleanupWorktree: false,
   });
 
+  currentRun = makeRun("run-missing-number", {
+    phase: "review", status: "interrupted", revision: 8,
+    lastError: "远端对账暂停：创建 PR 超时",
+    remoteDelivery: pausedRun.remoteDelivery!.map((intent) => ({ ...intent, prNumber: undefined })),
+  });
+  tree = renderBench();
+  assert.doesNotMatch(collectText(tree), /同步远端 HEAD|确认外部已合并|确认外部已关闭/);
+  await (findPressableByText(tree, "继续").props.onPress as () => Promise<void>)();
+  assert.deepEqual(h.calls.controlRun, [{ runId: currentRun.id, expectedRevision: 8, action: "resume" }]);
+
+  for (const status of ["interrupted", "failed"] as const) {
+    currentRun = makeRun("stale-" + status, {
+      phase: "review", status, lastError: pausedRun.lastError, remoteDelivery: pausedRun.remoteDelivery,
+      delivery: {
+        mode: "push-pr", targetBranch: "main", prNumber: 99, prUrl: "https://github.com/org/repo/pull/99",
+        prPlatform: "github", merged: true, prMergedBy: "external", commitSha: "a".repeat(40),
+        worktreeCleaned: false, summary: "旧回执", at: pausedRun.createdAt,
+      },
+    });
+    tree = renderBench();
+    const staleText = collectText(tree);
+    assert.match(staleText, /GitHub #99 · 合并回执待核对/);
+    assert.doesNotMatch(staleText, /· (外部)?已合并 ↗/);
+    assert.doesNotMatch(staleText, /继续|重试/);
+  }
+
   currentRun = makeRun("run-ready-drift", {
     revision: 8,
     phase: "review",

@@ -906,7 +906,7 @@ export function FactoryArtifactBench({
           .filter((repo) => !run.delivery?.repos?.find((item) => item.projectId === repo.projectId)?.skipped)
           .every((repo) => typeof (run.delivery?.repos?.find((item) => item.projectId === repo.projectId)?.prNumber ?? repo.prNumber) === "number") && hasLinkedPr
       : hasLinkedPr;
-  const allIntentsHavePr = allPrsKnown;
+  const mergeNeedsReview = run.status === "interrupted" || run.status === "failed";
   const showRemoteRecoveryBanner = canRecoverRemoteDelivery(run);
   const showTopDiscard = showRemoteRecoveryBanner ||
     (!isTerminal && (run.status === "interrupted" || run.status === "failed"));
@@ -1172,7 +1172,7 @@ export function FactoryArtifactBench({
   }
 
   async function handleSyncRemoteHead() {
-    if (!isCurrentRunSession() || disabled || !showRemoteRecoveryBanner) return;
+    if (!isCurrentRunSession() || disabled || !showRemoteRecoveryBanner || !allPrsKnown) return;
     try {
       await feed.syncRemoteHead({ runId: run.id, expectedRevision: run.revision });
       if (isCurrentRunSession()) {
@@ -1186,7 +1186,7 @@ export function FactoryArtifactBench({
   }
 
   async function handleCloseExternalPr(outcome: "merged" | "closed") {
-    if (!isCurrentRunSession() || disabled || !allIntentsHavePr) return;
+    if (!isCurrentRunSession() || disabled || !allPrsKnown) return;
     try {
       await feed.closeExternalPr({ runId: run.id, expectedRevision: run.revision, outcome });
       if (isCurrentRunSession()) {
@@ -1424,7 +1424,9 @@ export function FactoryArtifactBench({
             </Text>
           </View>
           <Text style={{ color: t.muted, fontSize: 12, lineHeight: 18 }}>
-            同步前请先在对应 worktree 拉取远端提交；同步后将失效旧验证证据，需重新检查与复核。
+            {allPrsKnown
+              ? "同步前请先在对应 worktree 拉取远端提交；同步后将失效旧验证证据，需重新检查与复核。"
+              : "尚未确认全部 PR 编号，请先恢复任务以重新核对远端状态。"}
           </Text>
           <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: space.xs }}>
             {hasLinkedPr ? (
@@ -1436,15 +1438,15 @@ export function FactoryArtifactBench({
                 onPress={() => void handleSyncPrStatus()}
               />
             ) : null}
-            <QuietButton
-              theme={theme}
-              icon="RefreshCw"
-              label="同步远端 HEAD"
-              disabled={disabled}
-              onPress={() => void handleSyncRemoteHead()}
-            />
-            {allIntentsHavePr ? (
+            {allPrsKnown ? (
               <>
+                <QuietButton
+                  theme={theme}
+                  icon="RefreshCw"
+                  label="同步远端 HEAD"
+                  disabled={disabled}
+                  onPress={() => void handleSyncRemoteHead()}
+                />
                 <QuietButton
                   theme={theme}
                   icon="Check"
@@ -1702,7 +1704,7 @@ export function FactoryArtifactBench({
             label="PR 评审与合并"
             value={
               prUrl
-                ? `${prPlatform === "gitea" ? "Gitea" : prPlatform === "github" ? "GitHub" : "PR"}${prNumber ? ` #${prNumber}` : ""} · ${run.delivery?.merged ? (run.delivery.prMergedBy === "external" ? "外部已合并" : "已合并") : run.delivery?.prState === "closed" ? "已关闭未合并" : run.delivery?.prState === "draft" ? "草稿" : "打开"} ↗`
+                ? `${prPlatform === "gitea" ? "Gitea" : prPlatform === "github" ? "GitHub" : "PR"}${prNumber ? ` #${prNumber}` : ""} · ${run.delivery?.merged ? (mergeNeedsReview ? "合并回执待核对" : run.delivery.prMergedBy === "external" ? "外部已合并" : "已合并") : run.delivery?.prState === "closed" ? "已关闭未合并" : run.delivery?.prState === "draft" ? "草稿" : "打开"} ↗`
                 : prNumber
                   ? `PR #${prNumber} · 暂无可用链接`
                   : deliveryPolicy.stopAt === "merge" && feed.settings.autoMergePr && run.autoMergePr !== false
@@ -1711,7 +1713,7 @@ export function FactoryArtifactBench({
                     ? "复核通过后自动提 PR（不自动合并）"
                     : "复核通过后自动提 PR"
             }
-            valueColor={run.delivery?.merged ? t.success : prUrl ? t.foreground : t.muted}
+            valueColor={run.delivery?.merged && !mergeNeedsReview ? t.success : prUrl ? t.foreground : t.muted}
             onPress={prUrl ? () => void handleOpenUrl(prUrl) : undefined}
           />
         ) : null}
@@ -1789,7 +1791,6 @@ export function FactoryArtifactBench({
             const repoPrUrl = safeUrl(repo.prUrl) ?? safeUrl(deliveredRepo?.prUrl);
             const repoPrNumber = repo.prNumber ?? deliveredRepo?.prNumber ?? null;
             const repoMerged = Boolean(repo.merged || deliveredRepo?.merged);
-            const mergeNeedsReview = run.status === "interrupted" || run.status === "failed";
             const repoMergeLabel = repoMerged ? mergeNeedsReview ? " · 合并回执待核对" : " · 已合并" : "";
             const repoStagingUrl = safeUrl(repo.stagingDeployment?.url ?? null);
             const repoChecking = currentCheckingRepoId === repo.projectId;

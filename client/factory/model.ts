@@ -250,7 +250,7 @@ export function deliveryPresentation(run: DeliveryState): DeliveryPresentation |
   const state = (label: string, detail = "", active = false) => ({ label, detail, active });
   if (run.phase === "canceled" || run.status === "canceled") return state("已放弃");
   const receipts = run.delivery?.repos ?? [];
-  const mergedRepos = receipts.filter((repo) => repo.merged === true).length;
+  const mergedRepos = receipts.filter((repo) => !repo.skipped && repo.merged === true).length;
   const partial = mergedRepos > 0 && mergedRepos < receipts.filter((repo) => !repo.skipped).length;
   if (run.phase === "done" || run.status === "done") {
     const cleanup = new Map([
@@ -316,7 +316,12 @@ export function deliveryPresentation(run: DeliveryState): DeliveryPresentation |
 }
 
 export function runControlActions(run: DeliveryState): ("pause" | "resume" | "retry")[] {
-  if (isTerminalRun(run) || canRecoverRemoteDelivery(run)) return [];
+  if (isTerminalRun(run)) return [];
+  if (canRecoverRemoteDelivery(run)) {
+    if (run.remoteDelivery?.every((intent) => typeof intent.prNumber === "number")) return [];
+    if (run.status === "interrupted") return ["resume"];
+    return run.status === "failed" ? ["retry"] : [];
+  }
   if (run.status === "running") return run.remoteActivity ? [] : ["pause"];
   if (run.status === "interrupted") return ["resume", "retry"];
   return run.status === "failed" ? ["retry"] : [];
