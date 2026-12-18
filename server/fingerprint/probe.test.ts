@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -14,9 +14,18 @@ const loader = registerHooks({
     return next(specifier, context);
   },
 });
-const [{ FingerprintMonitor, registerFingerprint }, { extractProbeFeatures, buildBaseline, jsDivergence, InsufficientProbeSample },
-  { DEFAULT_FINGERPRINT_SETTINGS, fingerprintSettingsSchema, targetSchema, targetKey, matchFingerprintTarget, watchFingerprintSubscription },
-  { DEFAULT_NEXT_PROMPT_SETTINGS }] = await Promise.all([
+const [
+  { FingerprintMonitor, registerFingerprint },
+  {
+    buildBaseline, buildFeatureScaler, cosineDistance, extractProbeFeatures, FEATURE_COUNT,
+    InsufficientProbeSample, isValidStoredSample, parseProbeNumbers, projectFeatures,
+  },
+  {
+    DEFAULT_FINGERPRINT_SETTINGS, fingerprintSettingsSchema, matchFingerprintTarget,
+    targetKey, targetSchema, watchFingerprintSubscription,
+  },
+  { DEFAULT_NEXT_PROMPT_SETTINGS },
+] = await Promise.all([
   import("./service"), import("./engine"), import("../../shared/fingerprint"), import("../../shared/next-prompt"),
 ]).finally(() => loader.deregister());
 
@@ -32,26 +41,41 @@ async function fileFor(t: TestContext) {
   return join(directory, "probes.json");
 }
 
-test("extracts bounded integer distributions and rejects insufficient samples", () => {
+async function flushTicks(count = 6) {
+  for (let i = 0; i < count; i++) await setImmediate();
+}
+
+test("extracts 429d Hellinger features, parses longest integer run, and rejects insufficient samples", () => {
+  const prefixed = `Here are 300 numbers from 1 to 355: ${bigText} done 42`;
+  const parsed = parseProbeNumbers(prefixed);
+  assert.equal(parsed.length, 300);
+  assert.equal(parsed[0], 1);
+
   const vector = extractProbeFeatures(bigText);
-  assert.ok(Math.abs(vector.reduce((sum, value) => sum + value, 0) - 1) < 1e-12);
-  assert.equal(jsDivergence(vector, vector), 0);
+  assert.equal(vector.length, FEATURE_COUNT);
+  assert.equal(isValidStoredSample(vector), true);
+  assert.equal(cosineDistance(vector, vector), 0);
+
   const other = extractProbeFeatures(smallText);
-  assert.equal(jsDivergence(vector, other), jsDivergence(other, vector));
-  assert.ok(jsDivergence(vector, other) > 0.3);
-  assert.equal(buildBaseline([vector, vector]).threshold, 0.015);
-  assert.ok(buildBaseline([vector, other]).threshold > 0.015);
-  assert.ok(Math.abs(buildBaseline([vector, other]).threshold - jsDivergence(vector, other)) < 1e-12);
+  assert.ok(Math.abs(cosineDistance(vector, other) - cosineDistance(other, vector)) < 1e-12);
+  assert.equal(buildFeatureScaler([vector, other], 1), null);
+  const scaler = buildFeatureScaler([vector, vector, other, other], 2);
+  assert.ok(scaler !== null);
+  assert.ok(cosineDistance(projectFeatures(vector, scaler), projectFeatures(other, scaler)) > 0.5);
+
+  assert.equal(buildBaseline([vector, vector]).threshold, 0.05);
   const third = extractProbeFeatures(Array.from({ length: 300 }, (_, i) => 1 + (i * 53) % 355).join(","));
   const trio = [vector, other, third];
-  const looDistances = trio.map((sample, i) => {
-    const rest = trio.filter((_, j) => j !== i);
+  const projected = trio.map((s) => projectFeatures(s, null));
+  const looDistances = projected.map((sample, i) => {
+    const rest = projected.filter((_, j) => j !== i);
     const loo = sample.map((_, k) => (rest[0][k] + rest[1][k]) / 2);
-    return jsDivergence(sample, loo);
+    return cosineDistance(sample, loo);
   }).sort((a, b) => a - b);
   const looMedian = looDistances[1];
   const looMad = looDistances.map((d) => Math.abs(d - looMedian)).sort((a, b) => a - b)[1];
-  assert.ok(Math.abs(buildBaseline(trio).threshold - Math.min(1, Math.max(0.015, looMedian + 3 * looMad))) < 1e-12);
+  assert.ok(Math.abs(buildBaseline(trio).threshold - Math.min(2, Math.max(0.05, looMedian + 2.5 * looMad))) < 1e-12);
+
   assert.throws(() => extractProbeFeatures("1.5 -5 356 0 1e2 " + Array(149).fill("5").join(",")), InsufficientProbeSample);
   assert.doesNotThrow(() => extractProbeFeatures(Array(150).fill("355").join(",")));
 });
@@ -60,7 +84,7 @@ test("migrates the passive pill setting and matches normalized provider/model/ef
   const defaults = fingerprintSettingsSchema.parse({ pillMode: "mismatch", showDashboardBadges: true });
   assert.deepEqual(defaults, { enabled: true, intervalMinutes: 30, baselineRounds: 5, confirmRounds: 2, targets: [], pillMode: "drift" });
   assert.equal(fingerprintSettingsSchema.safeParse({ targets: [big, big] }).success, false);
-  const candidate = { target: big, status: "normal", history: [], threshold: 0.015, baselineCount: 5 } as const;
+  const candidate = { target: big, status: "normal", history: [], threshold: 0.05, baselineCount: 5 } as const;
   const items = [{ ...candidate, history: [] }];
   assert.equal(matchFingerprintTarget(items, { provider: "codex", model: "other/BIG-low" })?.target, big);
   assert.equal(matchFingerprintTarget(items, { provider: "antigravity", model: "big" }), undefined);
@@ -71,8 +95,10 @@ test("migrates the passive pill setting and matches normalized provider/model/ef
   assert.equal(matchFingerprintTarget(both, { provider: "codex", model: "big-medium" })?.target, big);
 });
 
-test("records and reloads baselines, then distinguishes normal, warn, drift and errors", async (t) => {
+test("ignores legacy v1 probe file, records v2 baselines, and distinguishes normal, warn, drift and errors", async (t) => {
   const file = await fileFor(t);
+  await writeFile(file, JSON.stringify({ version: 1, entries: { [targetKey(big)]: { samples: [], history: [] } } }));
+
   let scripted: Array<string | Error> = [];
   let calls = 0;
   const probe: ConstructorParameters<typeof FingerprintMonitor>[1] = async (target) => {
@@ -81,21 +107,25 @@ test("records and reloads baselines, then distinguishes normal, warn, drift and 
     if (reply instanceof Error) throw reply;
     return reply ?? (target.model === big.model ? bigText : smallText);
   };
-  const recorder = new FingerprintMonitor(file, probe, () => {});
+  const noRetry = { roundRetries: 0, roundRetryDelayMs: 0 };
+  const recorder = new FingerprintMonitor(file, probe, () => {}, Date.now, noRetry);
   await recorder.ready;
   recorder.configure(settings);
   assert.equal(recorder.startAll(), 0);
   assert.equal(recorder.start(targetKey(big), true), true);
   assert.equal(recorder.start(targetKey(big), true), false);
   assert.equal(recorder.start(targetKey(small), true), true);
-  await setImmediate();
+  await flushTicks();
   assert.equal(calls, 10);
   await recorder.close();
   const raw = await readFile(file, "utf8");
+  const parsedFile = JSON.parse(raw);
+  assert.equal(parsedFile.version, 2);
   assert.ok(!raw.includes(bigText) && !raw.includes(smallText));
-  assert.deepEqual(Object.keys(JSON.parse(raw).entries[targetKey(big)]).sort(), ["history", "samples"]);
+  assert.deepEqual(Object.keys(parsedFile.entries[targetKey(big)]).sort(), ["history", "samples"]);
+  assert.equal(parsedFile.entries[targetKey(big)].samples[0].length, FEATURE_COUNT);
 
-  const monitor = new FingerprintMonitor(file, probe, () => {});
+  const monitor = new FingerprintMonitor(file, probe, () => {}, Date.now, noRetry);
   t.after(() => monitor.close());
   await monitor.ready;
   monitor.configure(settings);
@@ -111,17 +141,93 @@ test("records and reloads baselines, then distinguishes normal, warn, drift and 
     scripted = [...replies];
     assert.equal(monitor.start(targetKey(big), false), true);
     assert.equal(monitor.snapshot().items[0].status, "running");
-    await setImmediate();
+    await flushTicks();
     const result = monitor.snapshot().items[0].history[0];
     assert.equal(result.status, status);
     assert.equal(calls - before, expectedCalls);
-    if (status === "drift" || status === "warn") {
+    if (status === "drift") {
       assert.equal(result.closestTarget?.target.model, small.model);
-      assert.ok((result.closestTarget?.distance ?? 1) < 1e-12);
     }
   }
   await monitor.close();
   assert.ok(!(await readFile(file, "utf8")).includes("do-not-write"));
+});
+
+test("retries transient backend errors once per round without retrying insufficient samples", async (t) => {
+  const file = await fileFor(t);
+  let calls = 0;
+  const scripted: Array<string | Error> = [
+    new Error("timeout-1"), bigText,
+    bigText,
+    new Error("timeout-2"), new Error("timeout-3"),
+    "1 2 3",
+  ];
+  const monitor = new FingerprintMonitor(file, async () => {
+    calls++;
+    const next = scripted.shift();
+    if (next instanceof Error) throw next;
+    return next ?? bigText;
+  }, () => {}, Date.now, { roundRetries: 1, roundRetryDelayMs: 0 });
+  t.after(() => monitor.close());
+  await monitor.ready;
+  monitor.configure({ ...settings, baselineRounds: 2, targets: [big] });
+
+  assert.equal(monitor.start(targetKey(big), true), true);
+  await flushTicks();
+  assert.equal(calls, 3);
+  assert.equal(monitor.snapshot().items[0].baselineCount, 2);
+  assert.equal(monitor.snapshot().items[0].status, "normal");
+
+  assert.equal(monitor.start(targetKey(big), false), true);
+  await flushTicks();
+  assert.equal(calls, 5);
+  assert.equal(monitor.snapshot().items[0].history[0].error, "backend");
+
+  assert.equal(monitor.start(targetKey(big), false), true);
+  await flushTicks();
+  assert.equal(calls, 6);
+  assert.equal(monitor.snapshot().items[0].history[0].error, "insufficient");
+});
+
+test("serializes concurrent jobs sharing the same backend and releases queued jobs on close", async (t) => {
+  const file = await fileFor(t);
+  let inFlight = 0;
+  let maxInFlight = 0;
+  const resolvers: Array<() => void> = [];
+  const monitor = new FingerprintMonitor(file, async (_target, signal) => {
+    inFlight++;
+    maxInFlight = Math.max(maxInFlight, inFlight);
+    try {
+      await new Promise<void>((resolve, reject) => {
+        if (signal.aborted) { reject(signal.reason); return; }
+        signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+        resolvers.push(resolve);
+      });
+      return bigText;
+    } finally {
+      inFlight--;
+    }
+  }, () => {}, Date.now, { roundRetries: 0, roundRetryDelayMs: 0 });
+  t.after(() => monitor.close());
+  await monitor.ready;
+  monitor.configure({ ...settings, baselineRounds: 2 });
+
+  assert.equal(monitor.start(targetKey(big), true), true);
+  assert.equal(monitor.start(targetKey(small), true), true);
+  await flushTicks();
+  assert.equal(maxInFlight, 1);
+  assert.equal(resolvers.length, 1);
+
+  resolvers.shift()?.();
+  await flushTicks();
+  assert.equal(maxInFlight, 1);
+  resolvers.shift()?.();
+  await flushTicks();
+  assert.equal(maxInFlight, 1);
+  assert.equal(resolvers.length, 1);
+
+  await monitor.close();
+  assert.equal(inFlight, 0);
 });
 
 test("uses a 30-minute timer, backs off after errors and aborts pending work on close", async (t) => {
@@ -137,25 +243,25 @@ test("uses a 30-minute timer, backs off after errors and aborts pending work on 
       aborts++;
       reject(signal.reason);
     }, { once: true }));
-  }, () => {});
+  }, () => {}, Date.now, { roundRetries: 0, roundRetryDelayMs: 0 });
   t.after(() => monitor.close());
   await monitor.ready;
   monitor.configure({ ...settings, targets: [big, { ...small, enabled: false }] });
   t.mock.timers.tick(1_800_000);
   assert.equal(calls, 0);
   monitor.start(targetKey(big), true);
-  await setImmediate();
+  await flushTicks();
   t.mock.timers.tick(1_799_999);
-  await setImmediate();
+  await flushTicks();
   assert.equal(calls, 5);
   t.mock.timers.tick(1);
-  await setImmediate();
+  await flushTicks();
   assert.equal(monitor.snapshot().items[0].status, "error");
   t.mock.timers.tick(3_599_999);
-  await setImmediate();
+  await flushTicks();
   assert.equal(calls, 6);
   t.mock.timers.tick(1);
-  await setImmediate();
+  await flushTicks();
   assert.equal(monitor.snapshot().items[0].status, "running");
   await monitor.close();
   assert.equal(aborts, 1);
