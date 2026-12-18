@@ -42,7 +42,12 @@ function errorText(error: unknown) {
   return error instanceof Error ? error.message : "会话请求失败";
 }
 
-function threadStore(handle: BotHandle | null) {
+type ThreadHandle = Pick<BotHandle, "subscribe"> & {
+  timeline: Pick<BotHandle["timeline"], "subscribe" | "refetch">;
+  queue: Pick<BotHandle["queue"], "subscribe">;
+};
+
+export function threadStore(handle: ThreadHandle | null) {
   let snapshot: ThreadSnapshot = {
     timeline: emptyTimeline, agent: null, queue: null, queueError: null, loading: !!handle, error: null,
   };
@@ -107,13 +112,25 @@ function threadStore(handle: BotHandle | null) {
     }
   }
 
+  function stopTimeline() {
+    const stop = disconnect;
+    disconnect = undefined;
+    ++syncRequest;
+    ++pageRequest;
+    stop?.();
+  }
+
+  function timelineFailed(error: string) {
+    stopTimeline();
+    publish({ loading: false, error });
+  }
+
   function connect() {
     if (!handle || !listener || disconnect) return;
+    publish({ loading: true, error: null });
     const stop = handle.timeline.subscribe((event) => {
       if (event.event.type === "error") {
-        disconnect?.();
-        disconnect = undefined;
-        publish({ error: event.event.error });
+        timelineFailed(event.event.error);
         return;
       }
       const timeline = applyTimelineEvent(snapshot.timeline, event);
@@ -126,10 +143,7 @@ function threadStore(handle: BotHandle | null) {
     void stop.ready.then(
       () => { if (disconnect === stop) void sync(); },
       (error) => {
-        if (disconnect !== stop) return;
-        stop();
-        disconnect = undefined;
-        publish({ loading: false, error: errorText(error) });
+        if (disconnect === stop) timelineFailed(errorText(error));
       },
     );
   }
@@ -150,10 +164,7 @@ function threadStore(handle: BotHandle | null) {
       );
       return () => {
         listener = undefined;
-        ++syncRequest;
-        ++pageRequest;
-        disconnect?.();
-        disconnect = undefined;
+        stopTimeline();
         stopAgent();
         stopQueue();
       };

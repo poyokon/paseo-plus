@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
+import { setImmediate } from "node:timers/promises";
 import { after, test } from "node:test";
 import { registerLocalTs } from "../../test-support/local-ts.mjs";
-import type { TimelineEvent, TimelinePage } from "./timeline";
+import type { BotHandle, TimelineEvent, TimelinePage } from "./timeline";
 
 const loader = registerLocalTs();
 after(() => loader.deregister());
@@ -110,4 +111,82 @@ test("assistant text segments preserve the order of cards and shell blocks", () 
   assert.deepEqual(messageSegments({ type: "user_message", text: message }, false), [{ kind: "text", text: message }]);
   assert.deepEqual(messageSegments(item("```reply\n{\"summary\":\"Partial\"}"), true).map((part) => part.kind === "reply" && part.complete),
     [false]);
+});
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (error: Error) => void;
+  const promise = new Promise<T>((done, fail) => { resolve = done; reject = fail; });
+  return { promise, resolve, reject };
+}
+
+function testThread(refetch: BotHandle["timeline"]["refetch"]) {
+  const attempts: { ready(): void; reject(): void; fail(message: string): void }[] = [];
+  const handle = {
+    subscribe: () => () => {},
+    queue: { subscribe: () => () => {} },
+    timeline: {
+      refetch,
+      subscribe(notify: (event: TimelineEvent) => void) {
+        const ready = deferred<void>();
+        const fail = (error: string) => notify({ agentId: "bot", event: { type: "error", error } });
+        void ready.promise.catch(() => fail("连接失败"));
+        attempts.push({ ready: ready.resolve, reject: () => ready.reject(new Error("连接失败")), fail });
+        return Object.assign(() => {}, { ready: ready.promise, release: async () => {}, subscriptionId: null });
+      },
+    },
+  };
+  return { handle, attempts };
+}
+
+function fullPage(...seqs: number[]): Awaited<ReturnType<BotHandle["timeline"]["refetch"]>> {
+  return {
+    ...page("A", ...seqs), requestId: "req", agentId: "bot", agent: null,
+    direction: "tail", projection: "canonical", window: { minSeq: 1, maxSeq: 8, nextSeq: 9 },
+    hasNewer: false, error: null,
+  };
+}
+
+test("initial subscription failure clears loading even when its error event precedes ready rejection", async (t) => {
+  const { threadStore } = await import("./store");
+  const { handle, attempts } = testThread(async () => fullPage(7, 8));
+  const store = threadStore(handle);
+  t.after(store.subscribe(() => {}));
+  assert.equal(store.read().loading, true);
+
+  attempts[0].reject();
+  await setImmediate();
+  assert.equal(store.read().loading, false);
+  assert.equal(store.read().error, "连接失败");
+
+  store.refresh();
+  attempts[1].ready();
+  await setImmediate();
+  assert.equal(store.read().loading, false);
+  assert.equal(store.read().error, null);
+  assert.deepEqual(sequences(store.read().timeline), [7, 8]);
+});
+
+test("a subscription error invalidates in-flight tail and older history requests", async (t) => {
+  const { threadStore } = await import("./store");
+  for (const direction of ["tail", "before"]) {
+    const pending = deferred<ReturnType<typeof fullPage>>();
+    const { handle, attempts } = testThread((options) => direction === "tail" || options?.direction === "before"
+      ? pending.promise : Promise.resolve(fullPage(7, 8)));
+    const store = threadStore(handle);
+    t.after(store.subscribe(() => {}));
+    attempts[0].ready();
+    await setImmediate();
+    const older = direction === "before" ? store.older() : undefined;
+    const rows = store.read().timeline.rows;
+    assert.equal(store.read().loading, true);
+
+    attempts[0].fail("连接中断");
+    assert.equal(store.read().loading, false);
+    pending.resolve(fullPage(6));
+    await older;
+    await setImmediate();
+    assert.equal(store.read().error, "连接中断");
+    assert.equal(store.read().timeline.rows, rows);
+  }
 });
