@@ -6,6 +6,7 @@ import { promisify } from "node:util";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import {
   DEFAULT_FACTORY_WORKSPACE_LABEL,
+  FACTORY_RUN_LABEL,
   formatFactoryWorkspaceTitle,
   normalizeFactoryWorkspaceLabel,
 } from "../../shared/factory";
@@ -53,6 +54,12 @@ export interface WorkspacePrepPaseoApi {
     archive(workspace: string | WorkspacePrepHandle, requestId?: string): Promise<PaseoWorkspaceArchiveResult>;
     open?: (input: string | { cwd: string; requestId?: string }, requestId?: string) => Promise<WorkspacePrepHandle>;
     list?: () => Promise<{ entries: readonly PaseoWorkspace[] }>;
+  };
+  readonly agents?: {
+    list?: PaseoApi["agents"]["list"];
+  };
+  readonly terminals?: {
+    list?: PaseoApi["terminals"]["list"];
   };
 }
 
@@ -121,7 +128,26 @@ export interface PreparedInvestigationWorkspace extends ProbedFactoryTarget {
   workspaceId: string;
   workspaceName: string;
   worktreeIsolated: false;
+  ownershipToken?: string;
   rollback?: () => Promise<{ compensated: boolean; note: string }>;
+}
+
+export interface ArchiveOwnedInvestigationWorkspaceInput {
+  workspaceId: string;
+  projectId: string;
+  runId: string;
+  owner: string;
+  paseo: WorkspacePrepPaseoApi;
+  originWorkspaceId?: string | null;
+  protectedWorkspaceIds?: ReadonlySet<string>;
+  allowRunningOwnAgents?: boolean;
+}
+
+export interface ArchiveOwnedInvestigationWorkspaceResult {
+  archived: boolean;
+  alreadyArchived: boolean;
+  archivedAt: string | null;
+  reason?: string;
 }
 
 export interface DependencyWarmupResult {
@@ -850,6 +876,18 @@ async function existingWorkspaceIdsFor(paseo: WorkspacePrepPaseoApi): Promise<Se
   }
 }
 
+function isInvestigationWorkspaceKind(kind: PaseoWorkspace["workspaceKind"]): boolean {
+  return kind === "directory" || kind === "local_checkout";
+}
+
+async function isSameDirectoryPath(actual: string | null | undefined, expected: string): Promise<boolean> {
+  if (!actual) return false;
+  if (actual === expected) return true;
+  const resolvedActual = await realpath(actual).catch(() => resolve(actual));
+  const resolvedExpected = await realpath(expected).catch(() => resolve(expected));
+  return resolvedActual === resolvedExpected;
+}
+
 async function compensateInvestigation(
   paseo: WorkspacePrepPaseoApi,
   handle: WorkspacePrepHandle,
@@ -858,17 +896,21 @@ async function compensateInvestigation(
   owner: string,
 ): Promise<{ compensated: boolean; note: string }> {
   const retained = { compensated: false, note: "无法确认安全归档，已保留调查工作区" };
-  const safe = (ws: PaseoWorkspace | null) =>
-    ws?.id === target.workspaceId && ws.projectId === target.projectId &&
-    ws.workspaceKind === "directory" && ws.projectKind !== "git" &&
-    !ws.gitRuntime && !ws.worktreeSlug && !ws.archivingAt && !ws.setupStatus &&
-    ws.status === "done" && !ws.lastUserMessageAt && !ws.scripts.length &&
-    ws.projectRootPath === target.cwd && ws.workspaceDirectory === target.cwd &&
-    ws.metadata?.[FACTORY_WORKSPACE_OWNER_KEY] === owner &&
-    ws.metadata[FACTORY_WORKSPACE_RUN_KEY] === runId &&
-    ws.metadata[FACTORY_WORKSPACE_PROJECT_KEY] === target.projectId;
+  const safe = async (ws: PaseoWorkspace | null) =>
+    Boolean(
+      ws &&
+      ws.id === target.workspaceId && ws.projectId === target.projectId &&
+      isInvestigationWorkspaceKind(ws.workspaceKind) &&
+      !ws.worktreeSlug && !ws.gitRuntime?.isPaseoOwnedWorktree &&
+      !ws.archivingAt && !ws.setupStatus && !ws.pinnedAt &&
+      ws.status === "done" && !ws.lastUserMessageAt && !ws.scripts.length &&
+      ws.metadata?.[FACTORY_WORKSPACE_OWNER_KEY] === owner &&
+      ws.metadata?.[FACTORY_WORKSPACE_RUN_KEY] === runId &&
+      ws.metadata?.[FACTORY_WORKSPACE_PROJECT_KEY] === target.projectId &&
+      await isSameDirectoryPath(ws.workspaceDirectory, target.cwd),
+    );
   try {
-    if (!safe(handle.current()) || !safe(await paseo.workspaces.ref(target.workspaceId).refresh())) return retained;
+    if (!await safe(handle.current()) || !await safe(await paseo.workspaces.ref(target.workspaceId).refresh())) return retained;
     const result = await paseo.workspaces.archive(target.workspaceId);
     if (result.error || result.workspaceId !== target.workspaceId || !result.archivedAt) {
       return { compensated: false, note: "补偿归档失败或结果未确认" };
@@ -955,7 +997,7 @@ export async function prepareInvestigationWorkspace(
     throw new WorkspacePrepError("WORKTREE_VALIDATION_FAILED", "未创建独立工厂工作区，拒绝复用，已保留返回的工作区");
   }
   const target = { workspaceId: id, projectId: source.projectId, cwd, worktreeIsolated: false, branch: null };
-  const rollback = existingIds && source.projectKind !== "git" && cwd === projectCwd
+  const rollback = existingIds
     ? () => compensateInvestigation(paseo, handle, target, input.runId, owner)
     : undefined;
   try {
@@ -981,6 +1023,7 @@ export async function prepareInvestigationWorkspace(
     cwd,
     ...directory,
     worktreeIsolated: false,
+    ownershipToken: owner,
     rollback,
   };
 }
@@ -1299,4 +1342,131 @@ export async function cleanupPreparedWorktree(
     archivedAt: archiveResult.archivedAt,
     removedSymlink,
   };
+}
+
+const MAX_AGENT_LIST_PAGES = 20;
+
+export async function archiveOwnedInvestigationWorkspace(
+  input: ArchiveOwnedInvestigationWorkspaceInput,
+): Promise<ArchiveOwnedInvestigationWorkspaceResult> {
+  const retain = (reason: string): ArchiveOwnedInvestigationWorkspaceResult => ({
+    archived: false,
+    alreadyArchived: false,
+    archivedAt: null,
+    reason,
+  });
+  const workspaceId = input.workspaceId.trim();
+  const projectId = input.projectId.trim();
+  const runId = input.runId.trim();
+  const owner = input.owner.trim();
+  if (!workspaceId || !projectId || !runId || !owner) {
+    return retain("归档参数不完整");
+  }
+  const originWorkspaceId = input.originWorkspaceId?.trim() || null;
+  if (workspaceId === originWorkspaceId || input.protectedWorkspaceIds?.has(workspaceId)) {
+    return retain("工作区受保护，已保留");
+  }
+
+  let snapshot: PaseoWorkspace | null;
+  try {
+    snapshot = await input.paseo.workspaces.ref(workspaceId).refresh();
+  } catch {
+    return retain("无法读取工作区状态，已保留");
+  }
+  if (!snapshot) {
+    return { archived: true, alreadyArchived: true, archivedAt: null, reason: "工作区已不存在或已归档" };
+  }
+  if (snapshot.id !== workspaceId) {
+    return retain("工作区 ID 不匹配，已保留");
+  }
+  if (snapshot.archivingAt) {
+    return { archived: true, alreadyArchived: true, archivedAt: snapshot.archivingAt, reason: "工作区已处于归档状态" };
+  }
+  if (!isInvestigationWorkspaceKind(snapshot.workspaceKind)) {
+    return retain(`拒绝归档非调查类型工作区（${snapshot.workspaceKind}）`);
+  }
+  if (snapshot.worktreeSlug || snapshot.gitRuntime?.isPaseoOwnedWorktree) {
+    return retain("工作区指向托管 Worktree，已保留");
+  }
+  if (snapshot.projectId !== projectId) {
+    return retain("工作区所属项目不匹配，已保留");
+  }
+  if (
+    snapshot.metadata?.[FACTORY_WORKSPACE_OWNER_KEY] !== owner ||
+    snapshot.metadata?.[FACTORY_WORKSPACE_RUN_KEY] !== runId ||
+    snapshot.metadata?.[FACTORY_WORKSPACE_PROJECT_KEY] !== projectId
+  ) {
+    return retain("工作区任务归属或所有权不匹配，已保留");
+  }
+  if (snapshot.pinnedAt) {
+    return retain("工作区已固定，已保留");
+  }
+  if (snapshot.setupStatus === "running") {
+    return retain("工作区仍在初始化，已保留");
+  }
+  if (snapshot.scripts.some((script) => script.lifecycle === "running")) {
+    return retain("工作区存在运行中脚本，已保留");
+  }
+
+  const terminalsApi = input.paseo.terminals;
+  if (!terminalsApi?.list) {
+    return retain("无法核实工作区终端，已保留");
+  }
+  try {
+    const listedTerminals = await terminalsApi.list({ workspaceId });
+    if (listedTerminals.entries.some((terminal) => terminal.workspaceId === workspaceId)) {
+      return retain("工作区存在打开的终端，已保留");
+    }
+  } catch {
+    return retain("读取工作区终端失败，已保留");
+  }
+
+  const agentsApi = input.paseo.agents;
+  if (!agentsApi?.list) {
+    return retain("无法核实工作区会话，已保留");
+  }
+  try {
+    let cursor: string | undefined;
+    for (let page = 0; page < MAX_AGENT_LIST_PAGES; page++) {
+      const listedAgents = await agentsApi.list({
+        scope: "active",
+        includeBackground: true,
+        filter: { includeArchived: false, includeInternal: true, includeBackground: true },
+        page: { limit: 200, ...(cursor ? { cursor } : {}) },
+      });
+      for (const { agent } of listedAgents.entries) {
+        if (agent.workspaceId !== workspaceId || agent.archivedAt) continue;
+        if (agent.labels?.[FACTORY_RUN_LABEL] !== runId) {
+          return retain("工作区存在外部会话，已保留");
+        }
+        if (
+          !input.allowRunningOwnAgents &&
+          (agent.status === "running" || agent.status === "initializing" || Boolean(agent.activeTurn))
+        ) {
+          return retain("工作区存在运行中会话，已保留");
+        }
+      }
+      if (!listedAgents.pageInfo.hasMore) break;
+      if (!listedAgents.pageInfo.nextCursor || page === MAX_AGENT_LIST_PAGES - 1) {
+        return retain("会话列表未完整读取，已保留");
+      }
+      cursor = listedAgents.pageInfo.nextCursor;
+    }
+  } catch {
+    return retain("读取工作区会话失败，已保留");
+  }
+
+  try {
+    const archiveResult = await input.paseo.workspaces.archive(workspaceId);
+    if (archiveResult.error || archiveResult.workspaceId !== workspaceId || !archiveResult.archivedAt) {
+      return retain(archiveResult.error ? `归档调查工作区失败：${archiveResult.error}` : "归档结果未确认，已保留");
+    }
+    return {
+      archived: true,
+      alreadyArchived: false,
+      archivedAt: archiveResult.archivedAt,
+    };
+  } catch {
+    return retain("归档调查工作区异常，已保留");
+  }
 }

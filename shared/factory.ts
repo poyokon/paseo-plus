@@ -617,6 +617,13 @@ export const FactoryPrTitleSchema = z.string()
   .min(1)
   .refine((title) => !title.startsWith("-"), "PR 标题不能以连字符开头");
 
+export const FactoryInvestigationWorkspaceSchema = z.object({
+  workspaceId: z.string().min(1),
+  projectId: z.string().min(1),
+  owner: z.string().min(1),
+});
+export type FactoryInvestigationWorkspace = z.infer<typeof FactoryInvestigationWorkspaceSchema>;
+
 export const FactoryRunSchema = z.object({
   id: z.string().min(1),
   revision: nonNegativeInt.default(0),
@@ -628,6 +635,7 @@ export const FactoryRunSchema = z.object({
   workspaceName: z.string(),
   cwd: z.string().min(1),
   repos: z.array(FactoryRepoTargetSchema).default([]),
+  investigationWorkspaces: z.array(FactoryInvestigationWorkspaceSchema).default([]),
   executionKind: FactoryExecutionKindSchema.default("git-code"),
   worktreeIsolated: z.boolean().default(true),
   autopilot: z.boolean().default(false),
