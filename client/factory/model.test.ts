@@ -1014,6 +1014,7 @@ test("createFactoryStore applies optimistic UI, rolls back on RPC failure, and e
   type WatchCallback = (snapshot: FactorySnapshot) => void;
   let watchCallback: WatchCallback | null = null;
   let resolveApprove: ((value: { run: FactoryRun }) => void) | null = null;
+  let resolveChanges!: (value: { run: FactoryRun }) => void;
   let rejectDiscard: ((error: Error) => void) | null = null;
 
   const runRev3 = makeRun("run-opt", {
@@ -1045,6 +1046,9 @@ test("createFactoryStore applies optimistic UI, rolls back on RPC failure, and e
           resolveApprove = resolve;
         });
         return result as never;
+      }
+      if (contract.name === "factory.request-changes") {
+        return await new Promise<{ run: FactoryRun }>((resolve) => { resolveChanges = resolve; }) as never;
       }
       if (contract.name === "factory.discard-run") {
         return await new Promise<never>((_resolve, reject) => {
@@ -1111,6 +1115,19 @@ test("createFactoryStore applies optimistic UI, rolls back on RPC failure, and e
   await store.actions.controlRun({ runId: "run-opt", expectedRevision: 4, action: "pause" });
   assert.equal(store.read().runs[0]?.status, "interrupted");
   assert.equal(store.read().runs[0]?.revision, 5);
+
+  const changesPromise = store.actions.requestChanges({
+    runId: "run-opt", expectedRevision: 5, feedback: "追加要求",
+  });
+  assert.equal(store.read().isRunBusy("run-opt"), true);
+  assert.equal(store.read().runs[0]?.status, "interrupted");
+  assert.deepEqual(store.read().runs[0]?.confirmedConstraints, []);
+  const changed = { ...runRev4, revision: 6, requirementRevision: 2, confirmedConstraints: ["追加要求"] };
+  resolveChanges({ run: changed });
+  await changesPromise;
+  assert.equal(store.read().isRunBusy("run-opt"), false);
+  assert.equal(store.read().runs[0]?.status, "running");
+  assert.deepEqual(store.read().runs[0]?.confirmedConstraints, ["追加要求"]);
 
   unsub();
 });

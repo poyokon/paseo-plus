@@ -180,9 +180,15 @@ function CompactSection({
   );
 }
 
-export function ConversationCard({ agentId, runId, theme }: ConversationCardProps) {
+export function ConversationCard(props: ConversationCardProps) {
+  return <ConversationCardForTask key={JSON.stringify([props.agentId, props.runId])} {...props} />;
+}
+
+function ConversationCardForTask({ agentId, runId, theme }: ConversationCardProps) {
   const t = createUiTokens(theme);
   const feed = useFactoryFeed();
+  const [changesSubmitting, setChangesSubmitting] = useState(false);
+  const [changesReceipt, setChangesReceipt] = useState<{ revision: number; message: string } | null>(null);
 
   const hasValidIds = agentId.trim().length > 0 && runId.trim().length > 0;
   const run = useMemo(() => {
@@ -256,11 +262,32 @@ export function ConversationCard({ agentId, runId, theme }: ConversationCardProp
     return null;
   }
 
+  const requirementRevision = run.requirementRevision;
+  async function submitChanges(input: Parameters<FactoryFeed["requestChanges"]>[0]) {
+    setChangesSubmitting(true);
+    setChangesReceipt(null);
+    try {
+      const updated = await feed.requestChanges(input);
+      if (updated.id !== runId || updated.requirementRevision <= requirementRevision) {
+        throw new Error("主机未确认反馈提交，请刷新任务后重试");
+      }
+      setChangesReceipt({
+        revision: updated.requirementRevision,
+        message: run?.phase === "review" ? "返工反馈已提交" : "需求变更已提交",
+      });
+    } finally {
+      setChangesSubmitting(false);
+    }
+  }
+
   const contentKey = `${run.id}:${run.requirementRevision}:${planQuestionsSignature(run)}`;
   return (
     <ConversationCardContent
       key={contentKey}
       activeRun={run}
+      changesSubmitting={changesSubmitting}
+      changesReceipt={changesReceipt?.revision === requirementRevision ? changesReceipt.message : null}
+      submitChanges={submitChanges}
       feed={feed}
       nowMs={nowMs}
       readOnly={readOnly}
@@ -271,12 +298,18 @@ export function ConversationCard({ agentId, runId, theme }: ConversationCardProp
 
 function ConversationCardContent({
   activeRun,
+  changesSubmitting,
+  changesReceipt,
+  submitChanges,
   feed,
   nowMs,
   readOnly,
   theme,
 }: {
   activeRun: FactoryRun;
+  changesSubmitting: boolean;
+  changesReceipt: string | null;
+  submitChanges(input: Parameters<FactoryFeed["requestChanges"]>[0]): Promise<void>;
   feed: FactoryFeed;
   nowMs: number;
   readOnly: boolean;
@@ -294,6 +327,7 @@ function ConversationCardContent({
   const [changesOpen, setChangesOpen] = useState(false);
   const [changesFeedback, setChangesFeedback] = useState("");
   const [selectedAdvisories, setSelectedAdvisories] = useState<string[]>([]);
+  const [clearedDraft, setClearedDraft] = useState<{ feedback: string; advisories: string[] } | null>(null);
   const [evidenceOpen, setEvidenceOpen] = useState(false);
   const [allChecksOpen, setAllChecksOpen] = useState(false);
   const [planDetailsOpen, setPlanDetailsOpen] = useState(false);
@@ -322,7 +356,7 @@ function ConversationCardContent({
   const isOpsLocal = activeRun.executionKind === "ops-local";
   const merged = isRunMerged(activeRun);
   const storeBusy = feed.isRunBusy(activeRun.id) || feed.busyRunIds.has(activeRun.id);
-  const busy = storeBusy || pendingAction !== null;
+  const busy = storeBusy || changesSubmitting || pendingAction !== null;
   const actionsDisabled = readOnly || busy;
 
   const canApprovePlan =
@@ -457,7 +491,7 @@ function ConversationCardContent({
     fallbackError: string,
     task: () => Promise<unknown>,
   ): Promise<boolean> {
-    if (!mountedRef.current || readOnly || storeBusy || pendingAction !== null || inFlightRef.current) {
+    if (!mountedRef.current || actionsDisabled || inFlightRef.current) {
       return false;
     }
     inFlightRef.current = true;
@@ -594,7 +628,7 @@ function ConversationCardContent({
   }
 
   async function handleRequestChanges() {
-    if (!mountedRef.current || !canRequestChanges) return;
+    if (!mountedRef.current || !canRequestChanges || actionsDisabled || inFlightRef.current) return;
     if (changesTooLong) {
       setLocalError(`反馈不能超过 ${MAX_FEEDBACK_LENGTH} 字`);
       return;
@@ -611,7 +645,7 @@ function ConversationCardContent({
       "changes",
       canReworkInReview ? "提交返工反馈失败" : "提交运行中变更失败",
       () =>
-        feed.requestChanges({
+        submitChanges({
           runId: activeRun.id,
           expectedRevision: activeRun.revision,
           feedback: trimmedChanges,
@@ -621,15 +655,34 @@ function ConversationCardContent({
     if (ok) {
       setChangesFeedback("");
       setSelectedAdvisories([]);
+      setClearedDraft(null);
       setChangesOpen(false);
-      setActionNotice(
-        canReworkInReview ? "已提交返工反馈，进入重新修改" : "已提交运行中需求变更",
-      );
     }
   }
 
+  function editChangesFeedback(value: string) {
+    if (actionsDisabled || inFlightRef.current) return;
+    setChangesFeedback(value);
+    setClearedDraft(null);
+  }
+
+  function clearChangesDraft() {
+    if (actionsDisabled || inFlightRef.current || (!changesFeedback && validSelectedAdvisories.length === 0)) return;
+    setClearedDraft({ feedback: changesFeedback, advisories: validSelectedAdvisories });
+    setChangesFeedback("");
+    setSelectedAdvisories([]);
+  }
+
+  function restoreChangesDraft() {
+    if (actionsDisabled || inFlightRef.current || !clearedDraft) return;
+    setChangesFeedback(clearedDraft.feedback);
+    setSelectedAdvisories(clearedDraft.advisories);
+    setClearedDraft(null);
+  }
+
   function toggleAdvisory(item: string) {
-    if (actionsDisabled) return;
+    if (actionsDisabled || inFlightRef.current) return;
+    setClearedDraft(null);
     setSelectedAdvisories((prev) =>
       prev.includes(item) ? prev.filter((entry) => entry !== item) : [...prev, item],
     );
@@ -762,6 +815,12 @@ function ConversationCardContent({
       {stall.stalled && activeRun.status === "running" && stall.hint ? (
         <Notice theme={theme} tone="warning" message={stall.hint} />
       ) : null}
+
+      {changesSubmitting && !(changesOpen && canRequestChanges) ? (
+        <Notice theme={theme} tone="info" message="提交中…" />
+      ) : null}
+
+      {changesReceipt ? <Notice theme={theme} tone="success" message={changesReceipt} /> : null}
 
       {actionNotice ? (
         <Text style={{ color: t.success, fontSize: font.small, fontWeight: "600" }}>
@@ -1534,7 +1593,7 @@ function ConversationCardContent({
           <TextInput
             accessibilityLabel={canReworkInReview ? "返工反馈说明" : "运行中变更说明"}
             value={changesFeedback}
-            onChangeText={setChangesFeedback}
+            onChangeText={editChangesFeedback}
             placeholder={
               canReworkInReview
                 ? "填写需要修复或调整的具体要求（最多 200 字）…"
@@ -1569,6 +1628,16 @@ function ConversationCardContent({
               }
               onPress={() => void handleRequestChanges()}
             />
+            {clearedDraft || changesFeedback || validSelectedAdvisories.length > 0 ? (
+              <Button
+                theme={theme}
+                size="sm"
+                variant="ghost"
+                label={clearedDraft ? "撤销清空" : "清空草稿"}
+                disabled={actionsDisabled}
+                onPress={clearedDraft ? restoreChangesDraft : clearChangesDraft}
+              />
+            ) : null}
             <Button
               theme={theme}
               size="sm"
