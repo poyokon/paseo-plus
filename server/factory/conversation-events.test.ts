@@ -699,7 +699,7 @@ describe("auto-delivery PR/merge suppression and CI timeout/error/awaiting-merge
     );
   });
 
-  test("preserves legacy autopilot behavior (stopAt=null) and fails closed on invalid stopAt", () => {
+  test("treats a conversation with missing stopAt as preview and fails closed on invalid stopAt", () => {
     const legacyBuilding = makeRun({
       stopAt: null,
       autopilot: true,
@@ -712,7 +712,7 @@ describe("auto-delivery PR/merge suppression and CI timeout/error/awaiting-merge
       makeEvent("review_ready", { phase: "review", slot: "reviewer", at: T2 }),
       { phase: "review", status: "ready", checkRuns: [makeCheck("c1")], review: makeReview() },
     );
-    assert.equal(conversationEvent(legacyBuilding, legacyReviewReady), null);
+    assert.equal(conversationEvent(legacyBuilding, legacyReviewReady), "ready_for_acceptance");
 
     const invalidStopAt = makeRun({
       stopAt: "invalid" as unknown as FactoryRun["stopAt"],

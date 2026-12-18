@@ -2,7 +2,7 @@ import { z } from "zod";
 
 export const GITHUB_REVIEW_QUERY = `query($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) {
-    nameWithOwner
+    nameWithOwner deleteBranchOnMerge
     pullRequest(number: $number) {
       number state isDraft headRefOid headRefName baseRefName reviewDecision
       headRepository { nameWithOwner }
@@ -44,6 +44,7 @@ const snapshot = z.object({
   errors: z.array(z.unknown()).max(0).optional(),
   data: z.object({
     repository: repositoryIdentity.extend({
+      deleteBranchOnMerge: z.boolean(),
       pullRequest: z.object({
         number: z.number(),
         state: z.string(),
@@ -78,6 +79,7 @@ export function evaluateGitHubReview(
   const parsed = snapshot.safeParse(payload);
   if (!parsed.success) return "评审或讨论查询返回错误、缺权限或证据不完整";
   const repository = parsed.data.data.repository;
+  if (repository.deleteBranchOnMerge) return "仓库启用了合并后自动删分支，无法绑定删除提交";
   const pr = repository.pullRequest;
   if (
     repository.nameWithOwner.toLowerCase() !== expected.slug.toLowerCase() ||

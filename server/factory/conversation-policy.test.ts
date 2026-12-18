@@ -46,11 +46,7 @@ describe("canAutoMerge matrix", () => {
       for (const autopilot of OPTIONAL_BOOLEANS) {
         for (const autoMergePr of OPTIONAL_BOOLEANS) {
           for (const settingsEnabled of [false, true] as const) {
-            const expected = !settingsEnabled
-              ? false
-              : stopAt !== undefined && stopAt !== null
-                ? stopAt === "merge" && autoMergePr !== false
-                : autopilot === true && autoMergePr !== false;
+            const expected = settingsEnabled && stopAt === "merge" && autoMergePr !== false;
             assert.equal(
               canAutoMerge({ stopAt, autopilot, autoMergePr }, settingsEnabled),
               expected,
@@ -68,8 +64,8 @@ describe("canAutoMerge matrix", () => {
     assert.equal(canAutoMerge({ stopAt: "merge", autoMergePr: false }, true), false);
     assert.equal(canAutoMerge({ stopAt: "pr", autopilot: true, autoMergePr: true }, true), false);
     assert.equal(canAutoMerge({ stopAt: "preview", autopilot: true, autoMergePr: true }, true), false);
-    assert.equal(canAutoMerge({ autopilot: true }, true), true);
-    assert.equal(canAutoMerge({ stopAt: null, autopilot: true }, true), true);
+    assert.equal(canAutoMerge({ autopilot: true }, true), false);
+    assert.equal(canAutoMerge({ stopAt: null, autopilot: true }, true), false);
     assert.equal(canAutoMerge({ stopAt: null, autopilot: true, autoMergePr: true }, false), false);
     assert.equal(canAutoMerge({ autopilot: true, autoMergePr: false }, true), false);
     assert.equal(canAutoMerge({ stopAt: null, autopilot: true, autoMergePr: false }, true), false);
@@ -152,6 +148,16 @@ describe("assertConversationDelivery matrix", () => {
     }
   });
 
+  test("conversation with missing stopAt uses the preview boundary", () => {
+    for (const origin of [{ originAgentId: "agent" }, { originWorkspaceId: "workspace" }]) {
+      const run = { ...origin, stopAt: null, autopilot: true };
+      assert.equal(canOpenPr(run), false);
+      assert.throws(() => assertConversationDelivery(run, "push-pr"), /stopAt=preview.*push-pr/);
+      assert.throws(() => assertConversationDelivery(run, "merge-local"), /stopAt=preview.*merge-local/);
+      assert.doesNotThrow(() => assertConversationDelivery(run, "keep-branch"));
+    }
+  });
+
   test("accepts richer structural run objects without external type coupling", () => {
     const run = {
       id: "run-1",
@@ -173,7 +179,7 @@ describe("assertConversationDelivery matrix", () => {
       autoMergePr: true,
     };
     assert.equal(canOpenPr(legacyRun), true);
-    assert.equal(canAutoMerge(legacyRun, true), true);
+    assert.equal(canAutoMerge(legacyRun, true), false);
     assert.doesNotThrow(() => assertConversationDelivery(legacyRun, "merge-local"));
   });
 });
