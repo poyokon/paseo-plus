@@ -10104,7 +10104,7 @@ test("service-interrupted git-code runs reconcile non-blockingly on load and bef
     assert.equal(payload.revision, heldAfterBoot.revision);
     assert.equal(payload.status, "interrupted");
     assert.equal(payload.lastError, heldAfterBoot.lastError);
-    assert.match(String(payload.error), /任务仍处于中断状态.*先核对.*确认保留.*补充要求（change）/s);
+    assert.match(String(payload.error), /任务仍处于中断状态.*先核对.*确认保留.*变更需求.*补充要求（change）/s);
   }
   assert.equal(builderSpawns, 0);
 

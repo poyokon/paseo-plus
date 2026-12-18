@@ -13,6 +13,7 @@ import {
   FACTORY_SLOT_LABEL,
   FACTORY_STOP_ATS,
   factoryControlInterruption,
+  factoryRecoveryNotice,
   FactoryExecutionKindSchema,
   FactoryReviewVerdictSchema,
   FactoryReviewScopeNotesSchema,
@@ -1042,8 +1043,10 @@ export function createFactoryTools(handlers: FactoryToolHandlers): FactoryToolSe
             try {
               const run = await autopilotHandlers.onConversationAction(actionPayload, context.paseo);
               const error = factoryControlInterruption(actionParsed.data, run);
+              const notice = factoryRecoveryNotice(actionParsed.data, run);
               const payload = {
                 ok: error === null,
+                ...(notice === null ? {} : { notice }),
                 ...(error === null ? {} : { error }),
                 runId: run.id,
                 revision: run.revision ?? 0,

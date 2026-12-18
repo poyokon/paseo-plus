@@ -7,6 +7,8 @@ import { Platform, Pressable, Text, View } from "react-native";
 import {
   FACTORY_REPO_ROLE_LABELS,
   FACTORY_STOP_AT_LABELS,
+  factoryControlInterruption,
+  factoryRecoveryNotice,
   getRunRepos,
   isMultiRepoRun,
   type FactoryDeliveryMode,
@@ -633,8 +635,8 @@ function calloutMetaForRun(
     return {
       icon: "PauseCircle",
       toneColorKey: "warning",
-      title: "流水线已暂停",
-      detail: "可随时继续后台执行，或先在对话里调整约束。",
+      title: run.lastError ? "流水线已中断" : "流水线已暂停",
+      detail: run.lastError || "可继续执行，或先在对话里调整约束。",
     };
   }
   if (run.phase === "prepare" && run.status === "needs_input") {
@@ -1147,13 +1149,16 @@ export function FactoryArtifactBench({
   async function handleControl(action: "pause" | "resume" | "retry") {
     if (!isCurrentRunSession() || disabled) return;
     try {
-      await feed.controlRun({
+      const updated = await feed.controlRun({
         runId: run.id,
         expectedRevision: run.revision,
         action,
       });
-      if (isCurrentRunSession()) {
-        undo.flash(action === "pause" ? "✓ 已暂停" : "✓ 已继续", run.id);
+      const interruption = factoryControlInterruption(action, updated);
+      if (interruption) throw new Error(interruption);
+      const notice = action === "pause" ? "已暂停" : factoryRecoveryNotice(action, updated);
+      if (notice && isCurrentRunSession()) {
+        undo.flash(`✓ ${notice}`, run.id);
       }
     } catch (error) {
       if (isCurrentRunSession()) {

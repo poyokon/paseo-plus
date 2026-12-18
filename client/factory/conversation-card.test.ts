@@ -228,7 +228,8 @@ test("点击恢复或重试后按实际返回状态显示未恢复或恢复成�
     ["重试", "retry", makeReviewRun({
       ...interrupted, revision: 4, lastError: "中断对账保留（branch_mismatch）：分支不匹配",
     })],
-    ["恢复", "resume", makeReviewRun({ revision: 4 })],
+    ["恢复", "resume", makeReviewRun({ revision: 4, prNumber: 58 })],
+    ["恢复", "resume", makeReviewRun({ revision: 4, phase: "build", status: "running" })],
   ] as const) {
     const calls: unknown[] = [];
     const h = createHarness({
@@ -245,8 +246,11 @@ test("点击恢复或重试后按实际返回状态显示未恢复或恢复成�
       assert.match(feedback, /任务仍处于中断状态/);
       assert.ok(feedback.includes(returned.lastError!));
       assert.doesNotMatch(feedback, /已恢复后台执行|已触发当前阶段重试/);
-      if (action === "resume") assert.match(feedback, /先核对.*确认保留.*补充要求（change）/s);
+      if (action === "resume") assert.match(feedback, /先核对.*确认保留.*变更需求.*补充要求（change）/s);
       else assert.doesNotMatch(feedback, /补充要求（change）/);
+    } else if (returned.status === "ready") {
+      assert.match(feedback, /已找到 PR #58，等待验收/);
+      assert.doesNotMatch(feedback, /已恢复后台执行/);
     } else {
       assert.match(feedback, /已恢复后台执行/);
     }

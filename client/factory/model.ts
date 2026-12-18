@@ -1199,7 +1199,7 @@ export function buildPlanDecisionBrief(
 
 export function latestProgressLabel(run: FactoryRun): string {
   if (run.status === "failed") return "遇到问题，需要你处理";
-  if (run.status === "interrupted") return "已暂停，随时可以继续";
+  if (run.status === "interrupted") return run.lastError?.trim() || "已暂停，可继续执行";
   if (run.phase === "prepare" && run.status === "needs_input") return "方案已整理好，等你拍板";
   if (run.phase === "review" && run.status === "ready") return "改动已完成，可以验收";
   if (run.phase === "done") return "已完成交付";

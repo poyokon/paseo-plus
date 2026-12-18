@@ -5,6 +5,7 @@ import { Platform, Pressable, Text, View } from "react-native";
 import {
   FACTORY_STOP_AT_LABELS,
   factoryControlInterruption,
+  factoryRecoveryNotice,
   isMultiRepoRun,
   type FactoryControlAction,
   type FactoryDelivery,
@@ -137,12 +138,6 @@ function controlActionLabel(action: FactoryControlAction): string {
   if (action === "pause") return "暂停";
   if (action === "resume") return "恢复";
   return "重试";
-}
-
-function controlActionDoneText(action: FactoryControlAction): string {
-  if (action === "pause") return "已暂停后台执行";
-  if (action === "resume") return "已恢复后台执行";
-  return "已触发当前阶段重试";
 }
 
 function CompactSection({
@@ -497,6 +492,7 @@ function ConversationCardContent({
   }
 
   async function handleControl(action: FactoryControlAction) {
+    let notice: string | null = null;
     const ok = await runGuardedAction(
       action,
       `${controlActionLabel(action)}任务失败`,
@@ -508,10 +504,11 @@ function ConversationCardContent({
         });
         const interruption = factoryControlInterruption(action, run);
         if (interruption) throw new Error(interruption);
+        notice = action === "pause" ? "已暂停后台执行" : factoryRecoveryNotice(action, run);
       },
     );
     if (ok) {
-      setActionNotice(controlActionDoneText(action));
+      setActionNotice(notice);
     }
   }
 
