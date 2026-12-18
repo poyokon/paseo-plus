@@ -876,8 +876,10 @@ export function parseHostCheckOutput(
   const goVerbosePass = [...clean.matchAll(/^---\s+PASS:/gm)].length;
   const goVerboseFail = [...clean.matchAll(/^---\s+FAIL:/gm)].length;
   const goVerboseSkip = [...clean.matchAll(/^---\s+SKIP:/gm)].length;
-  const goPkgPass = [...clean.matchAll(/^ok\s+\S+/gm)].length;
-  const goPkgFail = [...clean.matchAll(/^FAIL\s+\S+/gm)].length;
+  const goPkgFiltered = [...clean.matchAll(/^ok[ \t]+\S+[ \t]+(?:\d+(?:\.\d+)?s|\(cached\))(?:[ \t]+coverage: (?:\d+(?:\.\d+)?% of statements|\[no statements\]))?[ \t]+\[no tests to run\][ \t]*$/gm)].length;
+  const goPkgPass = [...clean.matchAll(/^ok[ \t]+\S+/gm)].length - goPkgFiltered;
+  const goPkgFail = [...clean.matchAll(/^FAIL[ \t]+\S+/gm)].length;
+  const goPkgNoFiles = /^\?[ \t]+\S+[ \t]+\[no test files\][ \t]*$/m.test(clean);
 
   const hasStandardCounts =
     /(\d+)\s+(?:passed|failed)\b/i.test(clean) ||
@@ -912,7 +914,7 @@ export function parseHostCheckOutput(
     passed = goVerbosePass;
     failed = goVerboseFail;
     skipped = goVerboseSkip;
-  } else if (goPkgPass + goPkgFail > 0 && !hasStandardCounts) {
+  } else if (!hasStandardCounts && (goPkgPass + goPkgFail + goPkgFiltered > 0 || goPkgNoFiles)) {
     passed = goPkgPass;
     failed = goPkgFail;
     skipped = 0;
