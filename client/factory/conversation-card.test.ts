@@ -11,6 +11,7 @@ import type { FactoryConnectionState } from "./store";
 
 const loader = registerLocalTs();
 const sharedFactory = await import("../../shared/factory");
+const factoryEvidence = await import("../../shared/factory-evidence");
 const factoryModel = await import("./model");
 const conversationModel = await import("./conversation-model");
 const uiTokens = await import("../ui/tokens");
@@ -148,7 +149,7 @@ function createHarness(opts: {
   controlRun?: (input: unknown) => Promise<FactoryRun>;
 }) {
   const renderer = createRenderer();
-  const calls = { acceptRun: [] as unknown[], refresh: 0 };
+  const calls = { acceptRun: [] as unknown[], refresh: 0, openExternalUrl: [] as string[] };
   const runs = opts.runs ?? [];
   const snapshot: FactorySnapshot | null = opts.hasSnapshot === false ? null : {
     runs, profiles: [], slotBindings: { planner: null, builder: null, reviewer: null }, settings: sharedFactory.DEFAULT_FACTORY_SETTINGS,
@@ -165,9 +166,10 @@ function createHarness(opts: {
   const modules: Record<string, unknown> = {
     react: renderer.react, "react/jsx-runtime": renderer.reactRuntime,
     "react-native": { Platform: { OS: "macos" }, Pressable: host("Pressable"), Text: host("Text"), View: host("View") },
-    "@getpaseo/plugin/client": { openExternalUrl: async () => {} },
+    "@getpaseo/plugin/client": { openExternalUrl: async (url: string) => { calls.openExternalUrl.push(url); } },
     "@getpaseo/plugin/client/ui": { Icon: host("Icon"), TextInput: host("TextInput"), useToast: () => ({ show() {}, error() {} }) },
-    "../../shared/factory": sharedFactory, "../ui/tokens": uiTokens, "./tokens": uiTokens,
+    "../../shared/factory": sharedFactory, "../../shared/factory-evidence": factoryEvidence,
+    "../ui/tokens": uiTokens, "./tokens": uiTokens,
     "./model": factoryModel, "./conversation-model": conversationModel, "./session-detail": { CompactProgressBar: () => null },
     "./store": { useFactoryFeed: () => feed, useFactoryClock: () => Date.parse("2026-12-16T15:01:00.000Z") },
   };
@@ -270,6 +272,80 @@ test("验收未检查与检查失败时禁止点击验收", () => {
   assert.match(collectText(failed), /有阻塞待处理/);
   assert.match(collectText(failed), /1 ✗/);
   assert.match(collectText(failed), /当前暂不可直接验收/);
+});
+
+test("当前失败优先于五条更新的成功检查", () => {
+  const h = createHarness({
+    runs: [makeReviewRun({
+      checkRuns: [
+        makeCheck({ command: "npm run blocked", exitCode: 2 }),
+        ...Array.from({ length: 5 }, (_, i) => makeCheck({
+          id: `pass-${i}`, command: `npm run pass-${i}`, at: "2026-12-16T15:01:00.000Z",
+        })),
+      ],
+    })],
+  });
+  const tree = h.renderCard("agent-main");
+  assert.doesNotMatch(collectText(tree), /npm run blocked/);
+  const toggle = findPressables(tree, "查看失败原因（1）")[0]!;
+  assert.equal(toggle.props.accessibilityRole, "button");
+  assert.equal((toggle.props.accessibilityState as { expanded: boolean }).expanded, false);
+  (toggle.props.onPress as () => void)();
+  const expanded = h.rerender();
+  assert.match(collectText(expanded), /当前检查（5\/6）.*npm run blocked.*exit 2.*npm run pass-4/s);
+  assert.doesNotMatch(collectText(expanded), /npm run pass-0/);
+  const more = findPressables(expanded, "展开更多检查（1）")[0]!;
+  (more.props.onPress as () => void)();
+  const all = h.rerender();
+  assert.match(collectText(all), /当前检查（6\/6）.*npm run pass-0/s);
+  const less = findPressables(all, "收起更多检查")[0]!;
+  assert.equal((less.props.accessibilityState as { expanded: boolean }).expanded, true);
+  (less.props.onPress as () => void)();
+  assert.doesNotMatch(collectText(h.rerender()), /npm run pass-0/);
+});
+
+test("同仓库命令重跑成功后只显示当前结果", () => {
+  const h = createHarness({
+    runs: [makeReviewRun({
+      checkRuns: [
+        makeCheck({ id: "old", repoId: "app", repoName: "App", exitCode: 2 }),
+        makeCheck({ id: "new", repoId: "app", repoName: "App", at: "2026-12-16T15:01:00.000Z" }),
+      ],
+    })],
+  });
+  const tree = h.renderCard("agent-main");
+  assert.equal(findPressables(tree, "查看失败原因").length, 0);
+  const toggle = findPressables(tree, "证据明细")[0]!;
+  (toggle.props.onPress as () => void)();
+  assert.equal(findAll(h.rerender(), (node) => node.type === "Text" && collectText(node) === "[App] npm test").length, 1);
+});
+
+test("断连可查看多仓当前失败，只有安全日志链接可打开", () => {
+  const runs = [makeReviewRun({
+    checkRuns: [
+      makeCheck({ id: "old", repoId: "app", repoName: "App", exitCode: 7, logUrl: "https://logs.example.invalid/old" }),
+      makeCheck({ id: "empty", repoId: "api", passed: 0, logUrl: "https://user:pass@logs.example.invalid/empty" }),
+      makeCheck({ id: "failed", repoId: "worker", passed: 5, failed: 1, summary: "RAW_LOG_FIXTURE" }),
+      makeCheck({ id: "pass", repoId: "app", repoName: "App", at: "2026-12-16T15:01:00.000Z", logUrl: "https://logs.example.invalid/current" }),
+    ],
+  })];
+  const h = createHarness({ runs, connectionState: "reconnecting" });
+  const tree = h.renderCard("agent-main");
+  const toggle = findPressables(tree, "查看失败原因（2）")[0]!;
+  assert.notEqual(toggle.props.disabled, true);
+  (toggle.props.onPress as () => void)();
+  const details = h.rerender();
+  assert.match(collectText(details), /\[worker\] npm test.*failed 1, exit 0.*\[api\] npm test.*未执行有效测试.*\[App\] npm test.*6✓/s);
+  assert.doesNotMatch(collectText(details), /exit 7|RAW_LOG_FIXTURE|user:pass/);
+  const links = findPressables(details, "日志");
+  assert.equal(links.length, 1);
+  assert.equal(links[0]?.props.accessibilityRole, "link");
+  (links[0]!.props.onPress as () => void)();
+  assert.deepEqual(h.calls.openExternalUrl, ["https://logs.example.invalid/current"]);
+  assert.equal(findPressables(details, "反馈返工")[0]?.props.disabled, true);
+  assert.notEqual(findPressables(details, "刷新")[0]?.props.disabled, true);
+  (findPressables(details, "收起证据")[0]!.props.onPress as () => void)();
+  assert.doesNotMatch(collectText(h.rerender()), /\[worker\] npm test/);
 });
 
 test("检查与复核通过后仅提供 keep-branch 安全验收且不清理工作树", async () => {

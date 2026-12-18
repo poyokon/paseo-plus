@@ -2,6 +2,7 @@ import { openExternalUrl, type PluginHostProps } from "@getpaseo/plugin/client";
 import { Icon, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import { useMemo, useRef, useState, type ReactNode } from "react";
 import { Platform, Pressable, Text, View } from "react-native";
+import { getCheckIssue } from "../../shared/factory-evidence";
 import {
   FACTORY_STOP_AT_LABELS,
   factoryControlInterruption,
@@ -30,7 +31,6 @@ import {
   detectRunStall,
   formatCompactTime,
   formatDurationMs,
-  isCheckUnsuccessful,
   isTerminalRun,
   latestProgressLabel,
   runProjectDisplayLabel,
@@ -62,6 +62,7 @@ type CardActionKey =
 
 const MONO_FONT = Platform.OS === "ios" ? "Menlo" : "monospace";
 const MAX_FEEDBACK_LENGTH = 200;
+const DEFAULT_CHECK_LIMIT = 5;
 
 function toErrorMessage(error: unknown, fallback: string): string {
   if (error instanceof Error && error.message.trim().length > 0) {
@@ -294,6 +295,7 @@ function ConversationCardContent({
   const [changesFeedback, setChangesFeedback] = useState("");
   const [selectedAdvisories, setSelectedAdvisories] = useState<string[]>([]);
   const [evidenceOpen, setEvidenceOpen] = useState(false);
+  const [allChecksOpen, setAllChecksOpen] = useState(false);
   const [planDetailsOpen, setPlanDetailsOpen] = useState(false);
   const [pendingAction, setPendingAction] = useState<CardActionKey | null>(null);
   const [localError, setLocalError] = useState<string | null>(null);
@@ -417,7 +419,10 @@ function ConversationCardContent({
     readyPreviewUrlFromObject(activeRun.preview) ||
       activeRun.repos.some((repo) => Boolean(readyPreviewUrlFromObject(repo.preview))),
   );
-  const latestChecks = activeRun.checkRuns.slice(-5).reverse();
+  const { failedChecks, verifiedChecks } = acceptance;
+  const checkCount = failedChecks.length + verifiedChecks.length;
+  const currentChecks = [...failedChecks].reverse().concat([...verifiedChecks].reverse());
+  const displayChecks = allChecksOpen ? currentChecks : currentChecks.slice(0, DEFAULT_CHECK_LIMIT);
   const displayFiles = stats.files.slice(0, 8);
   const errorMessage = localError ?? feed.actionError;
 
@@ -440,7 +445,7 @@ function ConversationCardContent({
   const hasEvidenceDetails = Boolean(
     activeRun.build?.summary ||
       activeRun.review?.summary ||
-      latestChecks.length > 0 ||
+      checkCount > 0 ||
       displayFiles.length > 0 ||
       acceptance.unverified.length > 0 ||
       acceptance.advisories.length > 0 ||
@@ -906,9 +911,16 @@ function ConversationCardContent({
                 size="sm"
                 variant="ghost"
                 icon={evidenceOpen ? "ChevronUp" : "ChevronDown"}
-                label={evidenceOpen ? "收起证据" : "证据明细"}
+                label={
+                  evidenceOpen ? "收起证据" :
+                    hasFailedCheck ? `查看失败原因（${failedChecks.length}）` : "证据明细"
+                }
+                tone={!evidenceOpen && hasFailedCheck ? "danger" : undefined}
                 expanded={evidenceOpen}
-                onPress={() => setEvidenceOpen((prev) => !prev)}
+                onPress={() => {
+                  setEvidenceOpen(!evidenceOpen);
+                  setAllChecksOpen(false);
+                }}
               />
             ) : null}
           </View>
@@ -955,45 +967,20 @@ function ConversationCardContent({
               gap: space.sm,
             }}
           >
-            {activeRun.build?.summary ? (
-              <View style={{ gap: 2 }}>
-                <Text style={{ color: t.muted, fontSize: 11, fontWeight: "600" }}>
-                  编码摘要
-                </Text>
-                <Text selectable style={{ color: t.foreground, fontSize: font.small, lineHeight: 18 }}>
-                  {activeRun.build.summary}
-                </Text>
-              </View>
-            ) : null}
-
-            {activeRun.review?.summary ? (
-              <View style={{ gap: 2 }}>
-                <Text style={{ color: t.muted, fontSize: 11, fontWeight: "600" }}>
-                  独立复核
-                </Text>
-                <Text selectable style={{ color: t.foreground, fontSize: font.small, lineHeight: 18 }}>
-                  {activeRun.review.summary}
-                </Text>
-              </View>
-            ) : null}
-
-            {latestChecks.length > 0 ? (
+            {displayChecks.length > 0 ? (
               <View style={{ gap: 4 }}>
                 <Text style={{ color: t.muted, fontSize: 11, fontWeight: "600" }}>
-                  最近验证命令
+                  {`当前检查（${displayChecks.length}/${checkCount}）`}
                 </Text>
-                {latestChecks.map((check) => {
-                  const failed = isCheckUnsuccessful(check);
+                {displayChecks.map((check) => {
+                  const issue = getCheckIssue(check);
                   const logUrl = safeUrl(check.logUrl);
-                  const prefix = check.repoName?.trim() ? `[${check.repoName.trim()}] ` : "";
-                  const failedCountLabel =
-                    typeof check.failed === "number" && check.failed > 0
-                      ? `${check.failed}✗ `
-                      : "";
-                  const passedCountLabel =
-                    !failed && typeof check.passed === "number"
-                      ? `${check.passed}✓ `
-                      : "";
+                  const repoId = check.repoId?.trim();
+                  const repoName = check.repoName?.trim() ||
+                    activeRun.repos.find((repo) => repo.projectId === repoId)?.alias ||
+                    repoId || (multiRepo ? null : activeRun.projectName);
+                  const command = repoName ? `[${repoName}] ${check.command}` : check.command;
+                  const result = issue ?? (typeof check.passed === "number" ? `${check.passed}✓` : "通过");
                   return (
                     <View
                       key={check.id}
@@ -1014,12 +1001,13 @@ function ConversationCardContent({
                         }}
                       >
                         <Icon
-                          name={failed ? "X" : "Check"}
+                          name={issue ? "X" : "Check"}
                           size={12}
-                          color={failed ? t.danger : t.success}
+                          color={issue ? t.danger : t.success}
                         />
                         <Text
-                          numberOfLines={1}
+                          accessibilityLabel={command}
+                          numberOfLines={2}
                           style={{
                             color: t.foreground,
                             fontFamily: MONO_FONT,
@@ -1027,22 +1015,23 @@ function ConversationCardContent({
                             flex: 1,
                           }}
                         >
-                          {`${prefix}${check.command}`}
+                          {command}
                         </Text>
                       </View>
                       <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs }}>
                         <Text
                           style={{
-                            color: failed ? t.danger : t.muted,
+                            color: issue ? t.danger : t.muted,
                             fontSize: 11,
                             fontVariant: ["tabular-nums"],
                           }}
                         >
-                          {`${failedCountLabel}${passedCountLabel}${formatDurationMs(check.durationMs)}`}
+                          {`${result} · ${formatDurationMs(check.durationMs)}`}
                         </Text>
                         {logUrl ? (
                           <Pressable
-                            accessibilityRole="button"
+                            accessibilityRole="link"
+                            accessibilityLabel={`打开日志：${command}`}
                             onPress={() => void handleOpenUrl(logUrl)}
                           >
                             <Text style={{ color: t.accent, fontSize: 11, fontWeight: "600" }}>
@@ -1054,6 +1043,39 @@ function ConversationCardContent({
                     </View>
                   );
                 })}
+                {checkCount > DEFAULT_CHECK_LIMIT ? (
+                  <Button
+                    theme={theme}
+                    size="sm"
+                    variant="ghost"
+                    icon={allChecksOpen ? "ChevronUp" : "ChevronDown"}
+                    label={allChecksOpen ? "收起更多检查" : `展开更多检查（${checkCount - DEFAULT_CHECK_LIMIT}）`}
+                    expanded={allChecksOpen}
+                    onPress={() => setAllChecksOpen((prev) => !prev)}
+                  />
+                ) : null}
+              </View>
+            ) : null}
+
+            {activeRun.build?.summary ? (
+              <View style={{ gap: 2 }}>
+                <Text style={{ color: t.muted, fontSize: 11, fontWeight: "600" }}>
+                  编码摘要
+                </Text>
+                <Text selectable style={{ color: t.foreground, fontSize: font.small, lineHeight: 18 }}>
+                  {activeRun.build.summary}
+                </Text>
+              </View>
+            ) : null}
+
+            {activeRun.review?.summary ? (
+              <View style={{ gap: 2 }}>
+                <Text style={{ color: t.muted, fontSize: 11, fontWeight: "600" }}>
+                  独立复核
+                </Text>
+                <Text selectable style={{ color: t.foreground, fontSize: font.small, lineHeight: 18 }}>
+                  {activeRun.review.summary}
+                </Text>
               </View>
             ) : null}
 
