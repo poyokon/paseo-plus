@@ -758,3 +758,63 @@ test("prior-schema ledger triggers clean rebuild on loadFromFile while preservin
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("legacy v2 minute summaries collapse into four quarters with speed attribution at local midnight", () => {
+  const hour = Date.parse("2026-11-30T18:00:00Z");
+  const calls = Array.from({ length: 60 }, (_, minute) => {
+    const at = hour + minute * 60_000;
+    return call(`legacy-minute-${minute}`, at, { start: at - 1_000, output: 100 + minute });
+  });
+  const store = new TokenStatsStore();
+  store.ingestCalls(calls, NOW);
+  const envelope = store.serializeEnvelope();
+  const legacy = JSON.parse(brotliDecompressSync(Buffer.from(envelope.data, "base64")).toString());
+  const [dimension, epoch, summary] = legacy.hourlyRollups[0];
+  legacy.hourlyRollups[0] = [dimension, epoch, summary, calls.map(({ at, output }) => {
+    const offset = at - epoch;
+    return [1, 200, 30, 50, output, 20, 1_000, output, offset, offset, output, offset,
+      [output, output, offset], [[output, 1]]];
+  })];
+  const loaded = new TokenStatsStore();
+  assert.ok(loaded.hydrate({
+    ...envelope,
+    data: brotliCompressSync(JSON.stringify(legacy)).toString("base64"),
+  }, NOW));
+  const [bucket] = loaded.serialize().hourlyRollups;
+  assert.equal(bucket?.minutes.length, 4);
+  assert.ok(bucket?.minutes.every((slice) => slice.calls === 15 && slice.speedSamples.length === 0));
+  for (const [timeZone, count, median] of [
+    ["Asia/Kathmandu", 45, 137],
+    ["Asia/Kolkata", 30, 144.5],
+  ] as const) {
+    const opts = { ...options, timeZone };
+    const snapshot = loaded.buildSnapshot(opts);
+    assert.equal(snapshot.totals.calls, count);
+    assert.equal(snapshot.previous.calls, 60 - count);
+    assert.equal(snapshot.allTime.calls, 60);
+    assert.equal(snapshot.sessions[0]?.calls, count);
+    assert.equal(snapshot.models[0]?.calls, count);
+    assert.equal(snapshot.speed.p50, median);
+    assert.equal(snapshot.records.fastest?.tps, 159);
+    const restored = new TokenStatsStore();
+    assert.ok(restored.hydrate(loaded.serializeEnvelope(), NOW));
+    assert.deepEqual(restored.buildSnapshot(opts), snapshot);
+  }
+});
+
+test("expired folded keys and digests leave the active indexes and replay uses bounded retired digests", () => {
+  const at = Math.floor(NOW / DAY) * DAY - 181 * DAY;
+  const store = new TokenStatsStore({ maxFoldedKeys: 1 });
+  const expired = [call("expired-digest", at), call("expired-key", at + 1)];
+  store.ingestCalls(expired, NOW);
+  assert.equal(store.serialize().foldedKeys.length, 1);
+  assert.equal(store.serialize().foldedDigests.length, 1);
+  const later = NOW + DAY;
+  assert.equal(store.buildSnapshot({ ...options, now: later }).allTime.calls, 2);
+  assert.deepEqual(store.serialize().foldedKeys, []);
+  assert.deepEqual(store.serialize().foldedDigests, []);
+  const restored = new TokenStatsStore();
+  assert.ok(restored.hydrate(store.serializeEnvelope(), later));
+  assert.equal(restored.ingestCalls(expired, later), false);
+  assert.equal(restored.buildSnapshot({ ...options, now: later }).allTime.calls, 2);
+});

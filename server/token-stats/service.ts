@@ -19,7 +19,7 @@ type PaseoApi = PluginHandlerContext["paseo"];
 const STATE_FILE = "token-stats.json";
 const BACKFILL_STEP_DELAY_MS = 250;
 const DIRECTORY_CACHE_MS = 30_000;
-const PERSIST_DEBOUNCE_MS = 5_000;
+const PERSIST_DEBOUNCE_MS = 30_000;
 const ACTIVE_SCAN_MIN_INTERVAL_MS = 3_000;
 const DIRECTORY_TIMEOUT_MS = 2_000;
 const INCREMENTAL_SCAN_TIMEOUT_MS = 2_500;
@@ -164,7 +164,7 @@ export function createTokenStatsService({
   let disposed = false;
   let dirty = false;
   let persistTimer: ReturnType<typeof setTimeout> | null = null;
-  let persistInFlight: Promise<void> = Promise.resolve();
+  let persistInFlight: Promise<void> | null = null;
   let backfillTimer: ReturnType<typeof setTimeout> | null = null;
   let backfillRunning = false;
   let activityTimer: ReturnType<typeof setTimeout> | null = null;
@@ -201,7 +201,9 @@ export function createTokenStatsService({
   }
 
   async function flushPersist(): Promise<void> {
-    while (scanInFlight) await scanInFlight.catch(() => {});
+    while (scanInFlight || persistInFlight) {
+      await (scanInFlight ?? persistInFlight)?.catch(() => {});
+    }
     if (persistTimer !== null) {
       clearTimeout(persistTimer);
       persistTimer = null;
@@ -212,6 +214,8 @@ export function createTokenStatsService({
       persistInFlight = store.saveToFile(filePath, cursor).catch((error) => {
         dirty = true;
         console.warn("[token-stats] failed to persist ledger:", error);
+      }).finally(() => {
+        persistInFlight = null;
       });
     }
     await persistInFlight;
