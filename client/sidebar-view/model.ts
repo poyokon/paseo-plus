@@ -9,6 +9,7 @@ import {
   FACTORY_SLOT_LABEL,
   FACTORY_SLOTS,
   FACTORY_WORKSPACE_OWNER_KEY,
+  type FactorySnapshot,
 } from "../../shared/factory";
 import type { SidebarGroupingMode, SidebarViewSettings } from "../../shared/sidebar-view";
 
@@ -651,6 +652,22 @@ export function isOrdinaryAgentRunningForSidebar(agent: AgentRunningInput): bool
 
 export function isFactoryAgentRunningForSidebar(agent: AgentRunningInput): boolean {
   return isFactoryRunAgent(agent.labels) && isAgentRunningForSidebar(agent);
+}
+
+export function factoryStoreRunningWorkspaceKeys(
+  snapshot: Pick<FactorySnapshot, "hostId" | "runs"> | null,
+  connected: boolean,
+): Set<string> {
+  const keys = new Set<string>();
+  if (!connected || !snapshot?.hostId) return keys;
+  const { hostId } = snapshot;
+  for (const run of snapshot.runs) {
+    if (run.status !== "running" || run.archivedAt) continue;
+    for (const id of [run.workspaceId, ...run.repos.map((repo) => repo.workspaceId)]) {
+      if (id && id !== run.originWorkspaceId) keys.add(JSON.stringify([hostId, id]));
+    }
+  }
+  return keys;
 }
 
 export function isFactoryRunningWorkspace(

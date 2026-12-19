@@ -20,7 +20,7 @@ const MAX_TOOL_DETAIL_CHARS = 1200;
 const MAX_DIFF_DETAIL_CHARS = 1600;
 const LEGACY_FACTORY_V2_RUN_LABEL = "paseo-plus.factory-v2-run";
 const LEGACY_FACTORY_V2_SLOT_LABEL = "paseo-plus.factory-v2-slot";
-const AGENT_BOUND_DETAIL_PREFIX = "已分配会话 ";
+export const AGENT_BOUND_DETAIL_PREFIX = "已分配会话 ";
 const SESSION_ACCESS_DENIED_MESSAGE = "该会话不属于当前软件工厂任务";
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -480,7 +480,7 @@ function resolveBoundEventSlot(run: FactoryRun, agentId: string): FactorySlot | 
   return null;
 }
 
-function resolveLabeledRunSlot(labels: Record<string, unknown> | null, runId: string): FactorySlot | null {
+export function resolveLabeledRunSlot(labels: Record<string, unknown> | null, runId: string): FactorySlot | null {
   if (!labels) return null;
   const currentRunId = readString(labels[FACTORY_RUN_LABEL]);
   const legacyRunId = readString(labels[LEGACY_FACTORY_V2_RUN_LABEL]);

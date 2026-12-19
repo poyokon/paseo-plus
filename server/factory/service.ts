@@ -110,7 +110,7 @@ export function registerFactory(server: PluginServerContext, options?: { bots?: 
     items: await runner.inspectRunWorktrees(runIds),
   }));
   server.handle(factoryDeleteRunsRpc, (input) => runner.deleteRuns(input));
-  server.handle(factoryArchiveRunsRpc, (input) => runner.archiveRuns(input));
+  server.handle(factoryArchiveRunsRpc, (input, { paseo }) => runner.archiveRuns(input, paseo));
   server.handle(factoryGetDiffRpc, (input) => runner.getDiff(input));
   server.handle(factoryGetSessionDetailRpc, (input, { paseo }) => runner.getSessionDetail(input, paseo));
   server.handle(factoryProbeDockerRpc, async (input) => ({

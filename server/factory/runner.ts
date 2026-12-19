@@ -129,7 +129,7 @@ import {
   toProfileInfo,
   type PaseoApi,
 } from "./profiles";
-import { fetchRunSessionDetail } from "./session-detail";
+import { AGENT_BOUND_DETAIL_PREFIX, fetchRunSessionDetail, resolveLabeledRunSlot } from "./session-detail";
 import {
   applyExternalPrSync,
   approvePlan as applyApprovePlan,
@@ -276,7 +276,7 @@ function matchesSlot(
 ): boolean {
   return Boolean(agent && agent.id === id && agent.workspaceId === run.workspaceId &&
     run.workspaceId !== run.originWorkspaceId &&
-    (allowArchived || !agent.archivedAt) && agent.background !== true &&
+    (allowArchived || !agent.archivedAt) &&
     agent.labels?.[FACTORY_RUN_LABEL] === run.id && agent.labels?.[FACTORY_SLOT_LABEL] === slot);
 }
 
@@ -2309,6 +2309,61 @@ export class FactoryRunner {
     }, () => this.enqueueConversationNotificationIfNeeded(previous, next));
   }
 
+  private async archiveSlotAgents(run: FactoryRun, paseo = this.lastPaseo): Promise<void> {
+    if (!paseo || this.closed) return;
+    const ids = new Set(Object.values(run.slotAgentIds ?? {}));
+    for (const id of [run.activeAgentId, run.leadAgentId, run.slotExecution?.agentId]) {
+      if (id) ids.add(id);
+    }
+    for (const event of run.events) {
+      if (event.kind === "agent_bound" && event.detail.startsWith(AGENT_BOUND_DETAIL_PREFIX)) {
+        ids.add(event.detail.slice(AGENT_BOUND_DETAIL_PREFIX.length).trim());
+      }
+    }
+
+    const signal = AbortSignal.any([this.shutdownAbort.signal, AbortSignal.timeout(5_000)]);
+    try {
+      const cursors = new Set<string>();
+      let cursor: string | undefined;
+      do {
+        const result = await this.raceWithAbort(paseo.agents.list({
+          filter: { labels: { [FACTORY_RUN_LABEL]: run.id }, includeBackground: true },
+          page: { limit: 100, cursor },
+        }), signal, { ms: 2_000, message: "岗位会话列表读取超时" });
+        if (result.aborted) break;
+        for (const { agent } of result.value.entries) {
+          if (resolveLabeledRunSlot(agent.labels, run.id)) ids.add(agent.id);
+        }
+        if (!result.value.pageInfo.hasMore) break;
+        cursor = result.value.pageInfo.nextCursor ?? undefined;
+        if (!cursor || cursors.has(cursor)) throw new Error("岗位会话列表游标无效");
+        cursors.add(cursor);
+      } while (cursor && !signal.aborted);
+    } catch (error) {
+      console.warn("[factory] 无法列出历史岗位会话", run.id, formatError(error));
+    }
+
+    ids.delete(run.originAgentId ?? "");
+    ids.delete("");
+    await Promise.all([...ids].map(async (id) => {
+      try {
+        if (this.shutdownAbort.signal.aborted) return;
+        const handle = paseo.agents.ref(id);
+        const result = await this.raceWithAbort(handle.refresh(), this.shutdownAbort.signal, {
+          ms: 2_000, message: "岗位会话读取超时",
+        });
+        const agent = result.aborted ? null : result.value?.agent;
+        if (agent?.id !== id || agent.archivedAt || !agent.workspaceId ||
+            agent.workspaceId === run.originWorkspaceId || !resolveLabeledRunSlot(agent.labels, run.id)) return;
+        await this.raceWithAbort(handle.archive(), this.shutdownAbort.signal, {
+          ms: 2_000, message: "岗位会话归档超时",
+        });
+      } catch (error) {
+        console.warn("[factory] 无法归档岗位会话", run.id, id, formatError(error));
+      }
+    }));
+  }
+
   private async publishRunChange(previous: FactoryRun | undefined, next: FactoryRun): Promise<FactoryRun> {
     void this.broadcast();
     if (!this.closed && this.lastPaseo && !this.store.storageWarning &&
@@ -2316,6 +2371,9 @@ export class FactoryRunner {
       await this.flushPendingNotifications().catch(() => {
         console.warn("[factory] 无法刷新待发会话通知");
       });
+    }
+    if (isFactoryTerminalPhase(next.phase) && (!previous || !isFactoryTerminalPhase(previous.phase))) {
+      await this.archiveSlotAgents(next);
     }
     return structuredClone(next);
   }
@@ -2386,6 +2444,7 @@ export class FactoryRunner {
     await this.ensureLoaded();
     const activePaseo = paseo ?? this.lastPaseo;
     const settings = await this.readSettings();
+    const hostId = await activePaseo?.hosts?.list().then(({ self }) => self.serverId, () => undefined);
     let profiles: FactoryProfileInfo[] = [];
     if (activePaseo) {
       try {
@@ -2416,6 +2475,7 @@ export class FactoryRunner {
     });
     return FactorySnapshotSchema.parse({
       runs: filteredRuns,
+      hostId,
       profiles,
       slotBindings,
       settings,
@@ -4436,8 +4496,9 @@ export class FactoryRunner {
 
   async archiveRuns(
     input: FactoryArchiveRunsInput,
+    paseo?: PaseoApi,
   ): Promise<{ runs: FactoryRun[]; archivedIds: string[]; skippedIds: string[] }> {
-    const result = await this.applyArchiveRuns(input);
+    const result = await this.applyArchiveRuns(input, paseo);
     return {
       runs: result.runs,
       archivedIds: result.archivedIds,
@@ -4445,7 +4506,7 @@ export class FactoryRunner {
     };
   }
 
-  private async applyArchiveRuns(input: FactoryArchiveRunsInput): Promise<FactoryArchiveRunsResult> {
+  private async applyArchiveRuns(input: FactoryArchiveRunsInput, paseo?: PaseoApi): Promise<FactoryArchiveRunsResult> {
     await this.ensureWritable();
     const targetArchived = input.archived ?? true;
     const runIds = [...new Set(input.runIds)];
@@ -4490,6 +4551,7 @@ export class FactoryRunner {
         return updatedRuns.length > 0;
       });
       if (updatedRuns.length > 0) void this.broadcast();
+      if (targetArchived) await Promise.all(updatedRuns.map((run) => this.archiveSlotAgents(run, paseo)));
       return {
         runs: structuredClone(updatedRuns),
         archivedIds: updatedRuns.map(({ id }) => id),
@@ -5357,7 +5419,7 @@ export class FactoryRunner {
     try {
       const created = await paseo.workspaces.ref(run.workspaceId).agents.create({
         agentId,
-        background: false,
+        background: true,
         config: buildSlotAgentConfig(profile, slot),
         title: `工厂｜${FACTORY_SLOT_LABELS[slot]}·${run.title}`.slice(0, 60),
         labels: {

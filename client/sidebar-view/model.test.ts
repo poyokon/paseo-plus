@@ -38,6 +38,7 @@ const {
   compareRunningWorkspaces,
   compareUnreadWorkspaces,
   compareWorkspacesByActivity,
+  factoryStoreRunningWorkspaceKeys,
   formatWorkspaceDiffStat,
   formatWorkspaceRowLabels,
   isAgentRunningForSidebar,
@@ -814,6 +815,35 @@ test("factory-only workspaces stay excluded when factory agents close or only de
   // A5: unowned legacy workspace recovers after its last factory agent closes, while open legacy stays excluded
   assert.equal(isFactoryOnlyWorkspace(legacyUnowned, openFactoryKeys, ordinaryTopLevelKeys), false);
   assert.equal(isFactoryOnlyWorkspace(activeLegacy, openFactoryKeys, ordinaryTopLevelKeys), true);
+});
+
+test("FactoryStore classifies running workspaces when background workers are absent", () => {
+  const run = {
+    status: "running",
+    archivedAt: null,
+    workspaceId: "shared-id",
+    originWorkspaceId: "supervisor",
+    repos: [{ workspaceId: "repo" }, { workspaceId: "supervisor" }],
+  } as import("../../shared/factory").FactoryRun;
+  const snapshot = {
+    hostId: "host-a",
+    runs: [run, { ...run, status: "done" as const, workspaceId: "done" }],
+  };
+  const keys = factoryStoreRunningWorkspaceKeys(snapshot, true);
+  assert.deepEqual([...keys], ['["host-a","shared-id"]', '["host-a","repo"]']);
+  const refs = [
+    { key: '["host-a","shared-id"]' },
+    { key: '["host-b","shared-id"]' },
+  ];
+  const workspace = { ref: refs[0]!, indicator: "done" as const, background: false, metadata: {} };
+  assert.equal(isWorkspaceRunning(workspace, keys), true);
+  assert.equal(isWorkspaceRunning({ ...workspace, ref: refs[1]! }, keys), false);
+  assert.deepEqual(partitionRunningWorkspaces(refs, keys, new Set()), {
+    factory: [refs[0]], standard: [refs[1]],
+  });
+  assert.equal(factoryStoreRunningWorkspaceKeys(snapshot, false).size, 0);
+  assert.equal(factoryStoreRunningWorkspaceKeys({ runs: snapshot.runs }, true).size, 0);
+  assert.equal(factoryStoreRunningWorkspaceKeys(null, true).size, 0);
 });
 
 test("partitionRunningWorkspaces separates factory-driven runs from standard conversations and preserves order", () => {
