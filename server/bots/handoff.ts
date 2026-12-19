@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { unlink } from "node:fs/promises";
+import { isDeepStrictEqual } from "node:util";
 import { join } from "node:path";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import type { RpcInput } from "@getpaseo/plugin";
@@ -47,20 +48,24 @@ export async function handoffBotThread(
   let createdId: string | undefined;
   let previousId: string | undefined;
   let cleanupWorkspace: (() => Promise<void>) | undefined;
+  let cleanupHandoff: (() => Promise<void>) | undefined;
   let result;
   try {
-    result = await store.transaction(async (bots) => {
-    const bot = bots.find(({ id }) => id === input.id);
-    const targetAgentId = input.agentId ?? bot?.activeAgentId;
-    if (!bot || !targetAgentId || (expectedAgentId && targetAgentId !== expectedAgentId)) {
-      throw new Error("Bot 的活跃线程已变更，请刷新后重试");
-    }
-    if (input.agentId) {
-      const targetThread = bot.threads.find(({ agentId }) => agentId === input.agentId);
-      if (targetThread ? Boolean(targetThread.endedAt) : bot.activeAgentId !== input.agentId) {
-        throw new Error("话题不存在或已结束");
+    const { bot: original, targetAgentId } = await store.transaction((bots) => {
+      const bot = bots.find(({ id }) => id === input.id);
+      const targetAgentId = input.agentId ?? bot?.activeAgentId;
+      if (!bot || !targetAgentId || (expectedAgentId && targetAgentId !== expectedAgentId)) {
+        throw new Error("Bot 的活跃线程已变更，请刷新后重试");
       }
-    }
+      if (input.agentId) {
+        const targetThread = bot.threads.find(({ agentId }) => agentId === input.agentId);
+        if (targetThread ? Boolean(targetThread.endedAt) : bot.activeAgentId !== input.agentId) {
+          throw new Error("话题不存在或已结束");
+        }
+      }
+      return { bot, targetAgentId };
+    });
+    const bot = structuredClone(original);
     previousId = targetAgentId;
     const previous = paseo.agents.ref(previousId);
     async function refreshIdle() {
@@ -115,21 +120,16 @@ export async function handoffBotThread(
       agentId: nextAgentId,
       registerCleanup: (cleanup) => { cleanupWorkspace = cleanup; },
     });
+    cleanupHandoff = async () => unlink(join(await store.handoffsDir(bot.id), handoffFile));
     await store.writeHandoff(bot.id, handoffFile, redactHandoff(content).slice(0, 30_000));
-    let created;
-    try {
-      await refreshIdle();
-      const { model: _model, ...config } = runtime;
-      created = await paseo.workspaces.ref(workspaceId).agents.create({
-        agentId: nextAgentId,
-        ...(threadTitle ? { title: `${bot.name} · ${threadTitle}` } : {}),
-        metadata: { [BOT_ID_METADATA_KEY]: bot.id, [BOT_HANDOFF_METADATA_KEY]: handoffFile },
-        config: { ...config, provider: botProviderModel(runtime) },
-      });
-    } catch (error) {
-      await store.handoffsDir(bot.id).then((dir) => unlink(join(dir, handoffFile))).catch(() => {});
-      throw error;
-    }
+    await refreshIdle();
+    const { model: _model, ...config } = runtime;
+    const created = await paseo.workspaces.ref(workspaceId).agents.create({
+      agentId: nextAgentId,
+      ...(threadTitle ? { title: `${bot.name} · ${threadTitle}` } : {}),
+      metadata: { [BOT_ID_METADATA_KEY]: bot.id, [BOT_HANDOFF_METADATA_KEY]: handoffFile },
+      config: { ...config, provider: botProviderModel(runtime) },
+    });
     createdId = created.id;
     await refreshIdle();
     let old = bot.threads.find(({ agentId }) => agentId === previousId);
@@ -153,12 +153,19 @@ export async function handoffBotThread(
       ...(old.title ? { title: old.title } : {}),
       handoffFile,
     });
-    return { bot, agentId: created.id, workspaceId, handoffFile };
+    result = await store.transaction((bots) => {
+      const index = bots.findIndex(({ id }) => id === input.id);
+      if (!isDeepStrictEqual(bots[index], original)) {
+        throw new Error("Bot 状态已变更，请刷新后重试");
+      }
+      bots[index] = bot;
+      return { bot, agentId: created.id, workspaceId, handoffFile };
     });
   } catch (error) {
     if (createdId) {
       await paseo.agents.ref(createdId).archive?.().catch(() => {});
     }
+    await cleanupHandoff?.().catch(() => {});
     if (cleanupWorkspace) {
       await cleanupWorkspace().catch(() => {});
     }

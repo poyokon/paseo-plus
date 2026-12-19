@@ -13939,3 +13939,74 @@ test("startup reconciliation checks old ready PR runs idempotently and syncPrSta
     await runner2.close();
   }
 });
+
+test("retention bounds archived terminal runs independently of active and unarchived runs", async (t) => {
+  const dir = await makeTempDir(t);
+  const store = new FactoryStore(join(dir, "runs.json"));
+  const now = makeClock();
+  const seed = createRun({
+    id: "retention", projectId: "proj-1", projectName: "Demo", workspaceId: "ws-run",
+    workspaceName: "Run", cwd: dir, branch: "main", baseSha: null, worktreeIsolated: false,
+    requirement: "Verify run retention",
+  }, now());
+  const terminal = discardRun(seed, seed.revision, undefined, now());
+  const active = Array.from({ length: 101 }, (_, i) => ({ ...seed, id: `active-${i}` }));
+  const archived = Array.from({ length: 102 }, (_, i) => {
+    const updatedAt = now();
+    return { ...terminal, id: `archived-${i}`, archivedAt: updatedAt, updatedAt };
+  });
+  const inProgressArchive = { ...seed, id: "archived-active", archivedAt: now() };
+  const retained = await store.save([terminal, ...active, ...archived, inProgressArchive]);
+  const ids = new Set(retained.map(({ id }) => id));
+  assert.equal(ids.size, 202);
+  assert.ok(active.every(({ id }) => ids.has(id)));
+  assert.ok(ids.has(inProgressArchive.id));
+  assert.ok(!ids.has(terminal.id));
+  assert.ok(archived.slice(2).every(({ id }) => ids.has(id)));
+  assert.deepEqual((await store.load()).map(({ id }) => id), retained.map(({ id }) => id));
+  const underCapacity = await store.save([terminal, ...archived]);
+  assert.ok(underCapacity.some(({ id }) => id === terminal.id));
+});
+
+test("broadcast samples host, settings and profiles once and isolates subscriber push failures", async (t) => {
+  const dir = await makeTempDir(t);
+  const store = new FactoryStore(join(dir, "runs.json"));
+  const now = makeClock();
+  const run = createRun({
+    id: "broadcast", projectId: "proj-1", projectName: "Demo", workspaceId: "ws-run",
+    workspaceName: "Run", cwd: dir, branch: "main", baseSha: null, worktreeIsolated: false,
+    requirement: "Verify snapshot sampling",
+  }, now());
+  await store.save([discardRun(run, run.revision, undefined, now())]);
+  let hosts = 0;
+  let profiles = 0;
+  const paseo = {
+    hosts: { list: async () => { hosts++; return { self: { serverId: "host" } }; } },
+    config: { get: async () => { profiles++; return { config: { agentProfiles: [] } }; } },
+  } as unknown as PaseoApi;
+  const runner = new FactoryRunner({ store, now, settings: async () => DEFAULT_FACTORY_SETTINGS });
+  t.after(() => runner.close());
+  const signal = new AbortController().signal;
+  const matching: FactorySnapshot[] = [];
+  const excluded: FactorySnapshot[] = [];
+  let stopped = 0;
+  let brokenFrames = 0;
+  await runner.subscribe({ projectId: "proj-1" }, async (snap) => { matching.push(snap); }, signal, paseo);
+  await runner.subscribe({ workspaceId: "unmatched" }, async (snap) => { excluded.push(snap); }, signal, paseo);
+  await runner.subscribe({}, async () => {
+    if (++brokenFrames > 1) throw new Error("push rejected");
+  }, signal, paseo, () => { stopped++; });
+  const internals = runner as unknown as { broadcast(): Promise<void>; readSettings(): Promise<FactorySettings> };
+  const settings = t.mock.method(internals, "readSettings");
+  hosts = profiles = 0;
+  await internals.broadcast();
+  assert.deepEqual([settings.mock.callCount(), hosts, profiles], [1, 1, 1]);
+  assert.equal(stopped, 1);
+  assert.equal(matching[1].updatedAt, excluded[1].updatedAt);
+  assert.deepEqual(matching[1].runs.map(({ id }) => id), [run.id]);
+  assert.deepEqual(excluded[1].runs, []);
+  await internals.broadcast();
+  assert.equal(brokenFrames, 2);
+  assert.equal(matching.length, 3);
+  assert.equal(excluded.length, 3);
+});
