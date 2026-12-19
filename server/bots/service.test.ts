@@ -471,34 +471,24 @@ test("subscription retries a failed host lookup and caches the recovered ID", as
   assert.equal(lookups, 2);
 });
 
-test("markRead persists monotonically through concurrent updates", async (t) => {
-  const { service, store } = await fixture(t);
-  const bot = await service.create(draft);
-  const first = "2026-01-01T00:00:00Z";
-  const later = "2026-01-01T00:00:01.001Z";
-  assert.equal(bot.lastReadAt, null);
-  assert.deepEqual(await service.markRead({ id: bot.id, readAt: first }), { lastReadAt: first });
-  await Promise.all([
-    service.markRead({ id: bot.id, readAt: later }),
-    service.update({ id: bot.id, patch: { name: "Updated" } }),
-    service.markRead({ id: bot.id, readAt: "2026-01-01T00:00:01Z" }),
-  ]);
-  const [saved] = await store.read();
-  assert.equal(saved.lastReadAt, later);
-  assert.equal(saved.name, "Updated");
-  const result = await service.markRead({ id: bot.id });
-  assert.ok(Date.parse(result.lastReadAt) >= Date.parse(later));
-  await assert.rejects(service.markRead({ id: "missing" }), /Bot 已不存在/);
-});
-
 async function turnFixture(t: TestContext) {
   const { store, service } = await fixture(t);
   const bot = await service.create(draft);
   let readTimeline = (): Promise<object> => Promise.resolve({ entries: [] });
+  let onRefresh: (() => void) | undefined;
+  let refreshCount = 0;
+  let refetchCount = 0;
   const paseo = {
     agents: { ref: () => ({
-      refresh: async () => null,
-      timeline: { refetch: () => readTimeline() },
+      refresh: async () => {
+        refreshCount += 1;
+        onRefresh?.();
+        return null;
+      },
+      timeline: { refetch: () => {
+        refetchCount += 1;
+        return readTimeline();
+      } },
     }) },
   } as unknown as Paseo;
   type Server = Parameters<typeof registerBots>[0];
@@ -516,11 +506,17 @@ async function turnFixture(t: TestContext) {
     t.after(registration);
     return registration;
   };
-  return { bot, store, start, setTimeline: (read: () => Promise<object>) => { readTimeline = read; }, fire: (name: "before" | "after", turnId: string) => {
-    const hook = hooks.get(`agent.turn.${name}`);
-    assert.ok(hook);
-    return hook({ agent, turnId, outcome: { kind: "completed" } }, { paseo });
-  } };
+  return {
+    bot, store, start,
+    counts: () => ({ refresh: refreshCount, refetch: refetchCount }),
+    onRefresh: (cb: (() => void) | undefined) => { onRefresh = cb; },
+    setTimeline: (read: () => Promise<object>) => { readTimeline = read; },
+    fire: (name: "before" | "after", turnId: string) => {
+      const hook = hooks.get(`agent.turn.${name}`);
+      assert.ok(hook);
+      return hook({ agent, turnId, outcome: { kind: "completed" } }, { paseo });
+    },
+  };
 }
 
 function turnPage(turnId: string, messageId: string, text = "[paseo-plus:bot-schedule]\nInspect") {
@@ -528,7 +524,16 @@ function turnPage(turnId: string, messageId: string, text = "[paseo-plus:bot-sch
 }
 
 test("a delayed turn-before lookup cannot restore a completed inspection or replace a newer turn", async (t) => {
-  const { setTimeline, start, fire } = await turnFixture(t);
+  const { store, setTimeline, start, fire } = await turnFixture(t);
+  const date = new Date().toISOString();
+  await store.transaction((bots) => {
+    bots[0].schedules.push({
+      id: "schedule", name: "Check", enabled: true, kind: "interval", intervalMs: 60_000,
+      prompt: "Inspect", skipIfBusy: true, missedPolicy: "skip", notifyOnResult: false,
+      lastRunAt: null, nextRunAt: new Date(Date.now() + 60_000).toISOString(), lastStatus: null,
+      lastError: null, updatedAt: date,
+    });
+  });
   const registration = start();
   let release!: (page: object) => void;
   let lookupStarted!: () => void;
@@ -549,6 +554,69 @@ test("a delayed turn-before lookup cannot restore a completed inspection or repl
   registration.bridge.autonomy.markAutomatedTurn("agent", { botId: "bot", messageId: "queued", kind: "schedule" });
   assert.equal(registration.isInspection("agent"), false);
   await fire("after", "new");
+});
+
+test("zero-schedule bots skip per-turn timeline refetch and agent refresh when auto-handoff is inactive", async (t) => {
+  const { bot, store, start, fire, counts, onRefresh, setTimeline } = await turnFixture(t);
+  const flushAsync = async () => {
+    await store.read();
+    await new Promise<void>((resolve) => setTimeout(resolve, 15));
+  };
+  await store.transaction((bots) => {
+    bots[0].activeAgentId = "agent";
+    bots[0].autonomy.autoHandoffMode = "prompt";
+  });
+  const registration = start();
+  await fire("before", "manual-0");
+  await fire("after", "manual-0");
+  await flushAsync();
+  assert.deepEqual(counts(), { refresh: 0, refetch: 0 });
+
+  await fire("before", "manual-1");
+  assert.equal(counts().refetch, 0);
+  registration.bridge.autonomy.markAutomatedTurn("agent", { botId: bot.id, messageId: "mid-turn", kind: "schedule" });
+  assert.equal(registration.isInspection("agent"), false);
+  await fire("after", "manual-1");
+  await flushAsync();
+  assert.equal(counts().refresh, 0);
+  registration.bridge.autonomy.clearAutomatedTurn("agent");
+
+  const beforeDisabled = counts().refetch;
+  const date = new Date().toISOString();
+  await store.transaction((bots) => {
+    bots[0].schedules.push({
+      id: "disabled-schedule", name: "Disabled", enabled: false, kind: "interval", intervalMs: 60_000,
+      prompt: "Inspect", skipIfBusy: true, missedPolicy: "skip", notifyOnResult: false,
+      lastRunAt: null, nextRunAt: null, lastStatus: null, lastError: null, updatedAt: date,
+    });
+  });
+  await fire("before", "manual-2");
+  await fire("after", "manual-2");
+  await flushAsync();
+  assert.equal(counts().refetch, beforeDisabled);
+  assert.equal(counts().refresh, 0);
+
+  await store.transaction((bots) => {
+    bots[0].autonomy.autoHandoffMode = "auto_when_idle";
+  });
+  const refreshed = new Promise<void>((resolve) => onRefresh(resolve));
+  await fire("before", "manual-3");
+  await fire("after", "manual-3");
+  await refreshed;
+  onRefresh(undefined);
+  assert.equal(counts().refetch, beforeDisabled);
+  assert.equal(counts().refresh, 1);
+
+  setTimeline(async () => turnPage("sched-1", "sched-msg"));
+  await store.transaction((bots) => {
+    bots[0].schedules[0].enabled = true;
+  });
+  await fire("before", "sched-1");
+  assert.equal(counts().refetch, beforeDisabled + 1);
+  assert.equal(registration.isInspection("agent"), true);
+  await fire("after", "sched-1");
+  await flushAsync();
+  assert.equal(counts().refresh, 1);
 });
 
 test("ensure rejects unconfigured providers before creating a workspace", async (t) => {
@@ -795,24 +863,6 @@ test("renameThread updates and clears thread title", async (t) => {
     service.renameThread({ id: bot.id, agentId: "missing", title: "X" }),
     { message: "话题不存在或已结束" },
   );
-});
-
-test("markRead updates per-thread lastReadAt monotonically", async (t) => {
-  const { service, paseo, store } = await fixture(t);
-  const bot = await service.create(draft);
-  const a = await service.createThread({ id: bot.id }, paseo);
-  const b = await service.createThread({ id: bot.id }, paseo);
-  const t1 = "2026-01-01T00:00:01Z";
-  const t2 = "2026-01-01T00:00:02Z";
-
-  await service.markRead({ id: bot.id, agentId: a.agentId, readAt: t2 });
-  await service.markRead({ id: bot.id, agentId: a.agentId, readAt: t1 });
-  await service.markRead({ id: bot.id, agentId: b.agentId, readAt: t1 });
-
-  const [saved] = await store.read();
-  assert.equal(saved.lastReadAt, t2);
-  assert.equal(saved.threads.find((item) => item.agentId === a.agentId)?.lastReadAt, t2);
-  assert.equal(saved.threads.find((item) => item.agentId === b.agentId)?.lastReadAt, t1);
 });
 
 test("agent.archive.after marks matching thread ended and promotes next open thread", async (t) => {

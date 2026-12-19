@@ -28,7 +28,6 @@ import { FingerprintSettingsScreen } from "./client/fingerprint/settings-screen"
 import { connectFingerprintStore } from "./client/fingerprint/store";
 import { LiveSpeedScreen } from "./client/live-speed/screen";
 import { LiveSpeedSidebarItem } from "./client/live-speed/sidebar";
-import { LocationSettings } from "./client/location-settings";
 import { mountNextPromptPills } from "./client/next-prompt/pills";
 import { NextPromptSettingsScreen } from "./client/next-prompt/settings-screen";
 import { connectNextPromptStore } from "./client/next-prompt/store";
@@ -38,12 +37,11 @@ import { QuickChoicesBlockItem, QuickChoicesTextItem } from "./client/quick-choi
 import { QuickChoicesSettingsScreen } from "./client/quick-choices/settings-screen";
 import { RichReplyBlockItem } from "./client/rich-reply/card";
 import { RichReplySettingsScreen } from "./client/rich-reply/settings-screen";
-import { RepositoryField, RepositoryIsolationField } from "./client/repository-field";
 import {
   registerSecretInputPills,
   SecretInputAgentPanel,
 } from "./client/secret-input/popover";
-import { WorktreesScreen, WorktreesSidebarItem } from "./client/worktrees/screen";
+import { WorktreesScreen } from "./client/worktrees/screen";
 import { WORKTREES_SCREEN_ID } from "./shared/worktrees";
 import { GroupedSidebarView } from "./client/sidebar-view/view";
 import { autoReviewSettings } from "./shared/auto-review";
@@ -267,14 +265,6 @@ export default function contribute(client: PluginClientContext) {
     conversationRuns,
     conversationSummary,
   });
-  const removeRepository = client.addNewWorkspaceItem({ id: "repository", Component: RepositoryField });
-  const removeIsolation = client.addNewWorkspaceItem({ id: "repository-isolation", Component: RepositoryIsolationField });
-  const removeSettings = client.addSettingsScreen({
-    id: "location",
-    title: "Worktree 位置",
-    icon: "Folder",
-    Component: LocationSettings,
-  });
   const removeBookmarkSettings = client.addSettingsScreen({
     id: "prompt-bookmarks",
     title: "常用提示词",
@@ -354,8 +344,14 @@ export default function contribute(client: PluginClientContext) {
   const removeWorktreesScreen = client.addScreen({
     id: WORKTREES_SCREEN_ID, title: "Worktree 管理", Component: WorktreesScreen,
   });
-  const removeWorktreesSidebar = client.addSidebarHeaderItem({
-    id: WORKTREES_SCREEN_ID, title: "Worktree 管理", Component: WorktreesSidebarItem,
+  const removeWorktreesCommand = client.addCommandCenterItem({
+    id: "open-worktrees",
+    title: "Worktree 管理",
+    icon: "GitBranch",
+    context: "global",
+    onSelect({ openScreen }) {
+      openScreen({ screenId: WORKTREES_SCREEN_ID });
+    },
   });
   const openBotsScreen: typeof client.openScreen = (input) => client.openScreen(input);
   const launcher = createBotLauncher(openBotsScreen);
@@ -560,7 +556,7 @@ export default function contribute(client: PluginClientContext) {
     removeBotsScreen();
     removeBotsSettings();
     removeGroupedSidebarView();
-    removeWorktreesSidebar();
+    removeWorktreesCommand();
     removeWorktreesScreen();
     removeLiveSpeedSidebar();
     removeLiveSpeedScreen();
@@ -582,8 +578,5 @@ export default function contribute(client: PluginClientContext) {
     removeAutoTitleSettings();
     removeAutoReviewSettings();
     removeBookmarkSettings();
-    removeSettings();
-    removeIsolation();
-    removeRepository();
   };
 }
