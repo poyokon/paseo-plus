@@ -19,6 +19,7 @@ type SettingsState = PluginSettingsState<typeof richReplySettingsSchema>;
 function makeRequest(overrides?: Partial<PluginSessionOpenRequest> & {
   capabilities?: { appendSystemPrompt?: boolean };
   parentAgentId?: string | null;
+  internal?: boolean;
 }) {
   return {
     agentId: "agent-1",
@@ -149,4 +150,71 @@ test("registerRichReply cleanup stops injection for saved hook references", asyn
   const openHook = fake.hooks.get("agent.open.before")!;
   await cleanup();
   assert.equal(await openHook({ request: makeRequest() }, {}), undefined);
+});
+
+test("registerRichReply skips Codex non-create opens while keeping Codex create, non-Codex resume, and Bot sessions", async () => {
+  const fake = createFakeServer(async () => ({
+    status: "ready",
+    revision: "r1",
+    values: { autoInstructions: true },
+  }));
+
+  const cleanup = registerRichReply(fake.server);
+  try {
+    const openHook = fake.hooks.get("agent.open.before")!;
+
+    assert.equal(await openHook({ request: makeRequest({ internal: true }) }, {}), undefined);
+
+    for (const provider of ["codex", "codex/gpt-5"]) {
+      const created = (await openHook(
+        { request: makeRequest({ provider, reason: "create" }) },
+        {},
+      )) as PluginSessionOpenRequest | undefined;
+      assert.ok(created);
+      assert.deepEqual(created.appendSystemPrompt, [RICH_REPLY_SYSTEM_PROMPT]);
+
+      for (const reason of ["resume", "refresh", "import"] as const) {
+        assert.equal(
+          await openHook({ request: makeRequest({ provider, reason }) }, {}),
+          undefined,
+        );
+      }
+    }
+
+    const antigravityResume = (await openHook(
+      { request: makeRequest({ provider: "antigravity", reason: "resume" }) },
+      {},
+    )) as PluginSessionOpenRequest | undefined;
+    assert.ok(antigravityResume);
+    assert.deepEqual(antigravityResume.appendSystemPrompt, [RICH_REPLY_SYSTEM_PROMPT]);
+
+    const botResumeNonCodex = (await openHook(
+      {
+        request: makeRequest({
+          provider: "claude",
+          reason: "resume",
+          metadata: { "paseo-plus.bot-id": "bot-1" },
+        }),
+      },
+      {},
+    )) as PluginSessionOpenRequest | undefined;
+    assert.ok(botResumeNonCodex);
+    assert.deepEqual(botResumeNonCodex.appendSystemPrompt, [RICH_REPLY_SYSTEM_PROMPT]);
+
+    assert.equal(
+      await openHook(
+        {
+          request: makeRequest({
+            provider: "codex/gpt-5",
+            reason: "resume",
+            metadata: { "paseo-plus.bot-id": "bot-1" },
+          }),
+        },
+        {},
+      ),
+      undefined,
+    );
+  } finally {
+    await cleanup();
+  }
 });

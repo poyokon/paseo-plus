@@ -32,9 +32,11 @@ type SettingsState = PluginSettingsState<typeof quickChoicesSettingsSchema>;
 function makeRequest(overrides?: Partial<PluginSessionOpenRequest> & {
   capabilities?: { appendSystemPrompt?: boolean };
   parentAgentId?: string | null;
+  internal?: boolean;
 }): PluginSessionOpenRequest & {
   capabilities?: { appendSystemPrompt?: boolean };
   parentAgentId?: string | null;
+  internal?: boolean;
 } {
   return {
     agentId: "agent-1",
@@ -192,4 +194,71 @@ test("registerQuickChoices cleanup stops injection even if a saved hook referenc
 
   assert.equal(fake.hooks.size, 0);
   assert.equal(await openHook({ request: makeRequest() }, {}), undefined);
+});
+
+test("registerQuickChoices skips Codex non-create opens while keeping Codex create, non-Codex resume, and Bot sessions", async () => {
+  const fake = createFakeServer(async () => ({
+    status: "ready",
+    revision: "rev-1",
+    values: { autoInstructions: true },
+  }));
+
+  const cleanup = registerQuickChoices(fake.server);
+  try {
+    const openHook = fake.hooks.get("agent.open.before")!;
+
+    assert.equal(await openHook({ request: makeRequest({ internal: true }) }, {}), undefined);
+
+    for (const provider of ["codex", "codex/gpt-5"]) {
+      const created = (await openHook(
+        { request: makeRequest({ provider, reason: "create" }) },
+        {},
+      )) as PluginSessionOpenRequest | undefined;
+      assert.ok(created);
+      assert.deepEqual(created.appendSystemPrompt, [QUICK_CHOICES_SYSTEM_PROMPT]);
+
+      for (const reason of ["resume", "refresh", "import"] as const) {
+        assert.equal(
+          await openHook({ request: makeRequest({ provider, reason }) }, {}),
+          undefined,
+        );
+      }
+    }
+
+    const antigravityResume = (await openHook(
+      { request: makeRequest({ provider: "antigravity", reason: "resume" }) },
+      {},
+    )) as PluginSessionOpenRequest | undefined;
+    assert.ok(antigravityResume);
+    assert.deepEqual(antigravityResume.appendSystemPrompt, [QUICK_CHOICES_SYSTEM_PROMPT]);
+
+    const botCreate = (await openHook(
+      {
+        request: makeRequest({
+          provider: "codex",
+          reason: "create",
+          metadata: { "paseo-plus.bot-id": "bot-1" },
+        }),
+      },
+      {},
+    )) as PluginSessionOpenRequest | undefined;
+    assert.ok(botCreate);
+    assert.deepEqual(botCreate.appendSystemPrompt, [QUICK_CHOICES_SYSTEM_PROMPT]);
+
+    assert.equal(
+      await openHook(
+        {
+          request: makeRequest({
+            provider: "codex",
+            reason: "resume",
+            metadata: { "paseo-plus.bot-id": "bot-1" },
+          }),
+        },
+        {},
+      ),
+      undefined,
+    );
+  } finally {
+    await cleanup();
+  }
 });

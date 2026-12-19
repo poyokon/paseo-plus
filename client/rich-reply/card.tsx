@@ -4,6 +4,7 @@ import { Icon, Markdown } from "@getpaseo/plugin/client/ui";
 import { Fragment, useMemo, useRef, useState } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import {
+  extractReadableReplyFallback,
   parseRichReplyBlock,
   parseStreamingRichReplyBlock,
   type NormalizedReplyCallout,
@@ -19,7 +20,6 @@ import {
   areAllRichReplySectionsExpanded,
   buildRichReplyStorageKey,
   createRichReplyExpandedState,
-  formatRawReplyFallbackMarkdown,
   formatSectionMarkdown,
   mergeRichReplyExpandedState,
   setAllRichReplySectionsExpanded,
@@ -164,6 +164,7 @@ function RichReplyCardContent({
   stateKey,
   compact,
   streaming,
+  incomplete = false,
   theme,
 }: {
   spec: NormalizedRichReplySpec;
@@ -171,6 +172,7 @@ function RichReplyCardContent({
   stateKey: string;
   compact: boolean;
   streaming: boolean;
+  incomplete?: boolean;
   theme: PluginTheme;
 }) {
   const t = createUiTokens(theme);
@@ -301,6 +303,8 @@ function RichReplyCardContent({
 
       {streaming ? (
         <Text style={{ color: t.muted, fontSize: font.small }}>正在生成…</Text>
+      ) : incomplete ? (
+        <Text style={{ color: t.muted, fontSize: font.small }}>部分内容未完整解析</Text>
       ) : null}
     </Card>
   );
@@ -318,6 +322,14 @@ export function RichReplyBlockItem({
   const parsed = useMemo(
     () => (complete ? parseRichReplyBlock(code) : parseStreamingRichReplyBlock(code)),
     [code, complete],
+  );
+  const recoveredPartial = useMemo(
+    () => (complete && !parsed.ok ? parseStreamingRichReplyBlock(code) : null),
+    [code, complete, parsed.ok],
+  );
+  const fallbackMarkdown = useMemo(
+    () => (complete && !parsed.ok && !recoveredPartial?.ok ? extractReadableReplyFallback(code) : ""),
+    [code, complete, parsed.ok, recoveredPartial],
   );
   const lastGoodRef = useRef<{ scope: string; spec: NormalizedRichReplySpec; code: string } | null>(null);
   const streamScope = `${agentId}:${fenceIndex}`;
@@ -367,9 +379,45 @@ export function RichReplyBlockItem({
   }
 
   if (!parsed.ok) {
+    const fromStream =
+      lastGoodRef.current?.scope === streamScope && code.startsWith(lastGoodRef.current.code)
+        ? lastGoodRef.current
+        : null;
+    if (fromStream) {
+      return (
+        <RichReplyCardContent
+          spec={fromStream.spec}
+          code={fromStream.code}
+          stateKey={stateKey}
+          compact={layout.compact}
+          streaming={false}
+          incomplete
+          theme={theme}
+        />
+      );
+    }
+
+    if (recoveredPartial?.ok) {
+      return (
+        <RichReplyCardContent
+          spec={recoveredPartial.spec}
+          code={code}
+          stateKey={stateKey}
+          compact={layout.compact}
+          streaming={false}
+          incomplete
+          theme={theme}
+        />
+      );
+    }
+
+    if (!fallbackMarkdown) {
+      return null;
+    }
+
     return (
       <View testID="assistant-message">
-        <Markdown>{formatRawReplyFallbackMarkdown(code)}</Markdown>
+        <Markdown>{fallbackMarkdown}</Markdown>
       </View>
     );
   }

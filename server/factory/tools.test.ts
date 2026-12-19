@@ -1778,6 +1778,94 @@ describe("createFactoryOpenHook slot-scoped tool injection", () => {
     assert.equal(openThread.tools.length, 7);
   });
 
+  test("createFactoryOpenHook skips re-appending prompts on Codex non-create opens while still injecting tools", async () => {
+    const { handlers } = makeRecordingHandlers();
+    handlers.autopilot = {
+      onLaunchAutopilot: async () => ({ id: "r1" }) as never,
+      onGetStatus: async () => [],
+      onDeployStaging: async () => ({
+        run: { id: "r1" } as never,
+        deployment: { status: "ready", source: "remote-docker", url: null, note: null, updatedAt: "2026-12-18T10:00:00.000Z" },
+      }),
+      onListDockerEnvs: async () => [],
+    };
+    const hook = createFactoryOpenHook(handlers);
+    const ctx = makeHookContext();
+
+    for (const provider of ["codex", "codex/gpt-5"]) {
+      const autopilotResume = await hook({
+        request: makeOpenRequest({
+          provider,
+          reason: "resume",
+          background: false,
+          purpose: "interactive",
+          metadata: { [BOT_ID_METADATA_KEY]: "bot-1" },
+        }),
+      }, ctx);
+      assert.ok(autopilotResume);
+      assert.equal(autopilotResume.tools.length, 7);
+      assert.equal(autopilotResume.appendSystemPrompt, undefined);
+      assert.equal(
+        await hook({
+          request: makeOpenRequest({
+            provider,
+            reason: "resume",
+            background: false,
+            purpose: "interactive",
+            metadata: { [BOT_ID_METADATA_KEY]: "bot-1" },
+            tools: autopilotResume.tools,
+          }),
+        }, ctx),
+        undefined,
+      );
+
+      const slotResume = await hook({
+        request: makeOpenRequest({
+          provider,
+          reason: "resume",
+          labels: { [FACTORY_RUN_LABEL]: "run-1", [FACTORY_SLOT_LABEL]: "builder" },
+        }),
+      }, ctx);
+      assert.ok(slotResume);
+      assert.deepEqual(
+        slotResume.tools.map((t) => t.name),
+        [FACTORY_TOOL_NAMES.runChecks, FACTORY_TOOL_NAMES.submitBuild],
+      );
+      assert.equal(slotResume.appendSystemPrompt, undefined);
+    }
+
+    const antigravityAutopilotResume = await hook({
+      request: makeOpenRequest({
+        provider: "antigravity",
+        reason: "resume",
+        background: false,
+        purpose: "interactive",
+        metadata: { [BOT_ID_METADATA_KEY]: "bot-1" },
+      }),
+    }, ctx);
+    assert.ok(antigravityAutopilotResume);
+    assert.equal(antigravityAutopilotResume.tools.length, 7);
+    assert.ok(
+      antigravityAutopilotResume.appendSystemPrompt?.some((chunk) =>
+        chunk.includes(FACTORY_AUTOPILOT_PROMPT_MARKER),
+      ),
+    );
+
+    const antigravitySlotResume = await hook({
+      request: makeOpenRequest({
+        provider: "antigravity",
+        reason: "resume",
+        labels: { [FACTORY_RUN_LABEL]: "run-1", [FACTORY_SLOT_LABEL]: "builder" },
+      }),
+    }, ctx);
+    assert.ok(antigravitySlotResume);
+    assert.ok(
+      antigravitySlotResume.appendSystemPrompt?.some((chunk) =>
+        chunk.includes(FACTORY_SLOT_PROMPT_MARKERS.builder),
+      ),
+    );
+  });
+
   test("factory_autopilot_status paginates within authorized scopedRuns using offset and skips pagination for single-run queries", async () => {
     const ownedRuns = Array.from({ length: 12 }, (_, idx) => ({
       id: `run-owned-${idx + 1}`,

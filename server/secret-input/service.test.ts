@@ -21,8 +21,15 @@ registerHooks({
   },
 });
 
-const [{ createSecretAgentTools, registerSecretInput, SECRET_INPUT_PROMPT_MARKER }, { SecretVault }] =
-  await Promise.all([import("./service"), import("./vault")]);
+const [
+  { createSecretAgentTools, registerSecretInput, SECRET_INPUT_PROMPT_MARKER },
+  { SecretVault },
+  { SECRET_INPUT_SETTINGS_ID, secretInputSettings },
+] = await Promise.all([
+  import("./service"),
+  import("./vault"),
+  import("../../shared/secret-input"),
+]);
 
 function approveRequests(vault: InstanceType<typeof SecretVault>, agentId: string) {
   return vault.subscribe(agentId, ({ pending }) => {
@@ -212,8 +219,21 @@ test("paseo_secret_write_file and paseo_secret_materialize keep plaintext out of
 test("registerSecretInput wires hooks idempotently and purges secrets on agent close/archive", async () => {
   const hooks = new Map<string, (payload: unknown, context: unknown) => Promise<unknown>>();
   const rpcs = new Map<string, (input: unknown, context: unknown) => unknown>();
+  const registeredSettingsIds: string[] = [];
+  let settingsState: { status: "ready"; revision: string; values: { enabled: boolean } } | { status: "invalid"; revision: string; error: string } = {
+    status: "ready",
+    revision: "rev-1",
+    values: { enabled: true },
+  };
 
   const fakeServer = {
+    registerSettings(definition: { id: string }) {
+      registeredSettingsIds.push(definition.id);
+      return {
+        read: async () => settingsState,
+        subscribe: () => () => {},
+      };
+    },
     handle(contract: { name: string }, handler: (input: unknown, context: unknown) => unknown) {
       rpcs.set(contract.name, handler);
       return () => {
@@ -228,8 +248,11 @@ test("registerSecretInput wires hooks idempotently and purges secrets on agent c
     },
   };
 
+  assert.deepEqual(secretInputSettings.schema.parse({}), { enabled: false });
+
   const cleanup = registerSecretInput(fakeServer as never, { sweepIntervalMs: 0 });
   try {
+    assert.deepEqual(registeredSettingsIds, [SECRET_INPUT_SETTINGS_ID]);
     const openHook = hooks.get("agent.open.before");
     const closeHook = hooks.get("agent.close.after");
     const createHandler = rpcs.get("secret-input.create");
@@ -455,4 +478,276 @@ test("command output omits truncated streams and never inherits unrelated daemon
   }, ctx);
   assert.equal(result.isError, false);
   assert.equal((result.structuredContent as { stdout: string }).stdout, "[output omitted]");
+});
+
+test("registerSecretInput gates injection on settings.enabled or active secrets, enforces session exclusions, and skips Codex resume prompt duplication", async () => {
+  const hooks = new Map<string, (payload: unknown, context: unknown) => Promise<unknown>>();
+  const rpcs = new Map<string, (input: unknown, context: unknown) => unknown>();
+  let settingsEnabled = false;
+
+  const fakeServer = {
+    registerSettings() {
+      return {
+        read: async () => ({
+          status: "ready" as const,
+          revision: "rev-1",
+          values: { enabled: settingsEnabled },
+        }),
+        subscribe: () => () => {},
+      };
+    },
+    handle(contract: { name: string }, handler: (input: unknown, context: unknown) => unknown) {
+      rpcs.set(contract.name, handler);
+      return () => {
+        rpcs.delete(contract.name);
+      };
+    },
+    addHook(name: string, handler: (payload: unknown, context: unknown) => Promise<unknown>) {
+      hooks.set(name, handler);
+      return () => {
+        hooks.delete(name);
+      };
+    },
+  };
+
+  const makeReq = (overrides: Record<string, unknown> = {}) => ({
+    agentId: "agent-1",
+    workspaceId: "ws-1",
+    provider: "codex",
+    cwd: "/tmp",
+    reason: "create",
+    purpose: "interactive",
+    title: null,
+    background: false,
+    labels: {},
+    metadata: {},
+    tools: [],
+    env: {},
+    mcpServers: {},
+    ...overrides,
+  });
+
+  const cleanup = registerSecretInput(fakeServer as never, { sweepIntervalMs: 0 });
+  try {
+    const openHook = hooks.get("agent.open.before")!;
+    const createHandler = rpcs.get("secret-input.create")!;
+
+    assert.equal(await openHook({ request: makeReq() }, {}), undefined);
+
+    createHandler(
+      {
+        agentId: "agent-1",
+        label: "Deploy Token",
+        kind: "token",
+        fields: [{ name: "value", value: "tok_active_123" }],
+        ttlSeconds: 900,
+        oneTime: false,
+        allowPlaintextRead: false,
+      },
+      {},
+    );
+
+    const activeSecretRes = (await openHook({ request: makeReq({ agentId: "agent-1" }) }, {})) as {
+      tools: Array<{ name: string }>;
+      appendSystemPrompt?: string[];
+    };
+    assert.ok(activeSecretRes);
+    assert.equal(activeSecretRes.tools.length, 5);
+    assert.ok(activeSecretRes.appendSystemPrompt?.some((chunk) => chunk.includes(SECRET_INPUT_PROMPT_MARKER)));
+    assert.equal(await openHook({ request: makeReq({ agentId: "agent-other" }) }, {}), undefined);
+
+    settingsEnabled = true;
+
+    const excludedCases = [
+      makeReq({ purpose: "history" }),
+      makeReq({ background: true }),
+      makeReq({ internal: true }),
+      makeReq({ parentAgentId: "parent-1" }),
+      makeReq({ labels: { "paseo.parent-agent-id": "parent-1" } }),
+      makeReq({ labels: { "paseo.parent-server-id": "srv-1" } }),
+      makeReq({ labels: { "paseo-team-manager.role": "worker" } }),
+      makeReq({ labels: { "paseo-plus.factory-run": "run-1" } }),
+      makeReq({ labels: { "paseo.schedule-id": "sched-1" } }),
+      makeReq({ labels: { "paseo.schedule-run": "srun-1" } }),
+      makeReq({ labels: { "observatory.role": "auditor" } }),
+    ];
+    for (const req of excludedCases) {
+      assert.equal(await openHook({ request: req }, {}), undefined);
+    }
+
+    for (const provider of ["codex", "codex/gpt-5"]) {
+      const codexResume = (await openHook(
+        { request: makeReq({ agentId: "agent-2", provider, reason: "resume" }) },
+        {},
+      )) as { tools: Array<{ name: string }>; appendSystemPrompt?: string[] };
+      assert.ok(codexResume);
+      assert.equal(codexResume.tools.length, 5);
+      assert.equal(codexResume.appendSystemPrompt, undefined);
+    }
+
+    const antigravityResume = (await openHook(
+      { request: makeReq({ agentId: "agent-3", provider: "antigravity", reason: "resume" }) },
+      {},
+    )) as { tools: Array<{ name: string }>; appendSystemPrompt?: string[] };
+    assert.ok(antigravityResume);
+    assert.equal(antigravityResume.tools.length, 5);
+    assert.ok(antigravityResume.appendSystemPrompt?.some((chunk) => chunk.includes(SECRET_INPUT_PROMPT_MARKER)));
+  } finally {
+    await cleanup();
+  }
+});
+
+test("registerSecretInput tracks toolsReady across opens/closes and broadcasts active/pending summaries via watchActiveSecretsSub", async () => {
+  const hooks = new Map<string, (payload: unknown, context: unknown) => Promise<unknown>>();
+  const rpcs = new Map<string, (input: unknown, context: unknown) => unknown>();
+  let settingsEnabled = false;
+
+  const fakeServer = {
+    registerSettings() {
+      return {
+        read: async () => ({
+          status: "ready" as const,
+          revision: "rev-1",
+          values: { enabled: settingsEnabled },
+        }),
+        subscribe: () => () => {},
+      };
+    },
+    handle(contract: { name: string }, handler: (input: unknown, context: unknown) => unknown) {
+      rpcs.set(contract.name, handler);
+      return () => {
+        rpcs.delete(contract.name);
+      };
+    },
+    addHook(name: string, handler: (payload: unknown, context: unknown) => Promise<unknown>) {
+      hooks.set(name, handler);
+      return () => {
+        hooks.delete(name);
+      };
+    },
+  };
+
+  const cleanup = registerSecretInput(fakeServer as never, { sweepIntervalMs: 0 });
+  try {
+    const openHook = hooks.get("agent.open.before")!;
+    const closeHook = hooks.get("agent.close.after")!;
+    const createHandler = rpcs.get("secret-input.create")!;
+    const listHandler = rpcs.get("secret-input.list")!;
+    const decideHandler = rpcs.get("secret-input.decide")!;
+    const revokeAllHandler = rpcs.get("secret-input.revoke-all")!;
+    const watchSession = rpcs.get("secret-input.watch")!;
+    const watchActive = rpcs.get("secret-input.watch-active")!;
+
+    const activeEvents: Array<{ agents: Array<{ agentId: string; count: number; hasPending: boolean }> }> = [];
+    const activeSignal = new AbortController();
+    watchActive({}, {
+      signal: activeSignal.signal,
+      push(snapshot: { agents: Array<{ agentId: string; count: number; hasPending: boolean }> }) {
+        activeEvents.push(snapshot);
+      },
+    });
+    assert.deepEqual(activeEvents.at(-1), { agents: [] });
+
+    const sessionEvents: Array<{ toolsReady?: boolean }> = [];
+    const sessionSignal = new AbortController();
+    watchSession({ agentId: "a1" }, {
+      signal: sessionSignal.signal,
+      push(snapshot: { toolsReady?: boolean }) {
+        sessionEvents.push(snapshot);
+      },
+    });
+    assert.equal(sessionEvents.at(-1)?.toolsReady, false);
+
+    assert.equal((listHandler({ agentId: "a1" }, {}) as { toolsReady?: boolean }).toolsReady, false);
+
+    settingsEnabled = true;
+    const openRes = (await openHook(
+      {
+        request: {
+          agentId: "a1",
+          workspaceId: "ws-1",
+          provider: "codex",
+          cwd: "/tmp",
+          reason: "refresh",
+          purpose: "interactive",
+          title: null,
+          background: false,
+          labels: {},
+          metadata: {},
+          tools: [],
+          env: {},
+          mcpServers: {},
+        },
+      },
+      {},
+    )) as { tools: import("@getpaseo/plugin/server").AgentToolDefinition[] };
+    assert.equal(openRes.tools.length, 5);
+    assert.equal(sessionEvents.at(-1)?.toolsReady, true);
+    assert.equal((listHandler({ agentId: "a1" }, {}) as { toolsReady?: boolean }).toolsReady, true);
+
+    await openHook(
+      {
+        request: {
+          agentId: "a1",
+          workspaceId: "ws-1",
+          provider: "codex",
+          cwd: "/tmp",
+          reason: "resume",
+          purpose: "history",
+          title: null,
+          background: false,
+          labels: {},
+          metadata: {},
+          tools: [],
+          env: {},
+          mcpServers: {},
+        },
+      },
+      {},
+    );
+    assert.equal((listHandler({ agentId: "a1" }, {}) as { toolsReady?: boolean }).toolsReady, true);
+
+    const created = createHandler(
+      {
+        agentId: "a1",
+        label: "Token",
+        kind: "token",
+        fields: [{ name: "value", value: "tok-123" }],
+        ttlSeconds: 900,
+        oneTime: false,
+        allowPlaintextRead: false,
+      },
+      {},
+    ) as { secret: { id: string } };
+    assert.deepEqual(activeEvents.at(-1), {
+      agents: [{ agentId: "a1", count: 1, hasPending: false }],
+    });
+
+    const materializeTool = openRes.tools.find((t) => t.name === "paseo_secret_materialize")!;
+    const pendingCall = materializeTool.execute(
+      { secretId: created.secret.id, ttlSeconds: 60 },
+      createToolContext("a1", tmpdir()),
+    );
+    assert.deepEqual(activeEvents.at(-1), {
+      agents: [{ agentId: "a1", count: 1, hasPending: true }],
+    });
+
+    const pendingId = (listHandler({ agentId: "a1" }, {}) as { pending: { id: string } }).pending.id;
+    assert.deepEqual(decideHandler({ agentId: "a1", id: pendingId, approve: false }, {}), { accepted: true });
+    assert.equal((await pendingCall).isError, true);
+    assert.deepEqual(activeEvents.at(-1), {
+      agents: [{ agentId: "a1", count: 1, hasPending: false }],
+    });
+
+    await revokeAllHandler({ agentId: "a1" }, {});
+    assert.deepEqual(activeEvents.at(-1), { agents: [] });
+
+    await closeHook({ agent: { id: "a1" } }, {});
+    assert.equal(sessionEvents.at(-1)?.toolsReady, false);
+
+    sessionSignal.abort();
+    activeSignal.abort();
+  } finally {
+    await cleanup();
+  }
 });

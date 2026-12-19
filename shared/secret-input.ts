@@ -1,5 +1,24 @@
-import { defineRpc, defineSubscription } from "@getpaseo/plugin";
+import { defineRpc, defineSettings, defineSubscription } from "@getpaseo/plugin";
 import { z } from "zod";
+
+export const SECRET_INPUT_SETTINGS_ID = "secret-input";
+
+export const secretInputSettingsSchema = z.object({
+  enabled: z.boolean().default(false),
+});
+
+export type SecretInputSettingsValues = z.infer<typeof secretInputSettingsSchema>;
+
+export const DEFAULT_SECRET_INPUT_SETTINGS: SecretInputSettingsValues = {
+  enabled: false,
+};
+
+export const secretInputSettings = defineSettings({
+  id: SECRET_INPUT_SETTINGS_ID,
+  scope: "host",
+  version: 1,
+  schema: secretInputSettingsSchema,
+});
 
 export const SECRET_INPUT_PANEL_ID = "secret-input";
 export const DEFAULT_SECRET_TTL_SECONDS = 900;
@@ -96,9 +115,24 @@ export const secretListSnapshotSchema = z.object({
   pending: secretApprovalSchema.nullable().optional(),
   agentId: z.string().min(1),
   secrets: z.array(secretMetadataSchema),
+  toolsReady: z.boolean().optional(),
 });
 
 export type SecretListSnapshot = z.infer<typeof secretListSnapshotSchema>;
+
+export const secretAgentSummarySchema = z.object({
+  agentId: z.string().min(1),
+  count: z.number().int().nonnegative(),
+  hasPending: z.boolean(),
+});
+
+export type SecretAgentSummary = z.infer<typeof secretAgentSummarySchema>;
+
+export const secretActiveSummarySnapshotSchema = z.object({
+  agents: z.array(secretAgentSummarySchema),
+});
+
+export type SecretActiveSummarySnapshot = z.infer<typeof secretActiveSummarySnapshotSchema>;
 
 export const createSecretRpc = defineRpc({
   name: "secret-input.create",
@@ -144,6 +178,12 @@ export const watchSecretsSub = defineSubscription({
     agentId: z.string().trim().min(1),
   }),
   event: secretListSnapshotSchema,
+});
+
+export const watchActiveSecretsSub = defineSubscription({
+  name: "secret-input.watch-active",
+  input: z.object({}),
+  event: secretActiveSummarySnapshotSchema,
 });
 
 export function formatSecretPlaceholder(secretId: string, fieldName?: string): string {

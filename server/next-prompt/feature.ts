@@ -48,6 +48,22 @@ function modelForLog(model: string, apiKey: string): string {
   return model;
 }
 
+function hasExcludedLabel(labels: Readonly<Record<string, string>> | null | undefined): boolean {
+  if (!labels) return false;
+  return EXCLUDED_LABELS.some((label) => Object.hasOwn(labels, label));
+}
+
+function readHookAgentLabels(agent: unknown): Readonly<Record<string, string>> | undefined {
+  if (typeof agent !== "object" || agent === null || !("labels" in agent)) return undefined;
+  const candidate = (agent as { labels?: unknown }).labels;
+  if (typeof candidate !== "object" || candidate === null || Array.isArray(candidate)) return undefined;
+  return candidate as Readonly<Record<string, string>>;
+}
+
+function isHookAgentInternal(agent: unknown): boolean {
+  return typeof agent === "object" && agent !== null && "internal" in agent && Boolean((agent as { internal?: unknown }).internal);
+}
+
 export function registerNextPrompt(
   server: PluginServerContext,
   options?: { onSettingsReader?: (read: () => Promise<NextPromptSettingsValues>) => void },
@@ -64,6 +80,18 @@ export function registerNextPrompt(
   }>();
   const automaticTimers = new Map<string, ReturnType<typeof setTimeout>>();
   const stopSubscriptions = new Set<() => void>();
+  let cachedAutoPredict: boolean | null = null;
+  let stopSettings: (() => void) | undefined;
+  if (typeof settings.subscribe === "function") {
+    stopSettings = settings.subscribe((state) => {
+      cachedAutoPredict = state.status === "ready" ? (state.values.enabled && state.values.autoPredictOnTurnEnd) : false;
+    });
+    void settings.read().then((state) => {
+      if (cachedAutoPredict === null) {
+        cachedAutoPredict = state.status === "ready" ? (state.values.enabled && state.values.autoPredictOnTurnEnd) : false;
+      }
+    }).catch(() => {});
+  }
   let disposed = false;
 
   function cancelAutomaticTimer(agentId: string) {
@@ -114,7 +142,7 @@ export function registerNextPrompt(
           return skip("agent-ineligible");
         }
         if (snapshot.status === "running" || snapshot.status === "initializing" || snapshot.activeTurn) return skip("agent-busy");
-        if (EXCLUDED_LABELS.some((label) => Object.hasOwn(snapshot.labels, label))) return skip("excluded-label");
+        if (hasExcludedLabel(snapshot.labels)) return skip("excluded-label");
         if ((snapshot.backgroundWork?.count ?? 0) > 0) return skip("background-work");
         if (await hasActiveChildAgent(paseo, agentId, signal)) return skip("active-child");
         signal.throwIfAborted();
@@ -215,7 +243,9 @@ export function registerNextPrompt(
       let skipped: string | undefined;
       if (disposed) skipped = "disposed";
       else if (outcome.kind !== "completed") skipped = "outcome-not-completed";
-      else if (agent.background || agent.parentAgentId) skipped = "agent-ineligible";
+      else if (agent.background || isHookAgentInternal(agent) || agent.parentAgentId) skipped = "agent-ineligible";
+      else if (hasExcludedLabel(readHookAgentLabels(agent))) skipped = "excluded-label";
+      else if (cachedAutoPredict === false) skipped = "settings-disabled";
       trace({ event: "turn.after", agent: shortId(agent.id), outcome: outcome.kind, turnId: shortId(turnId), skipped });
       if (skipped) return;
       cancelAutomaticTimer(agent.id);
@@ -232,6 +262,7 @@ export function registerNextPrompt(
 
   return async () => {
     disposed = true;
+    stopSettings?.();
     for (const removeHook of removeHooks) removeHook();
     for (const timer of automaticTimers.values()) clearTimeout(timer);
     automaticTimers.clear();

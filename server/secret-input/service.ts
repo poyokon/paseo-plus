@@ -16,8 +16,18 @@ import {
   listSecretsRpc,
   revokeAllSecretsRpc,
   revokeSecretRpc,
+  secretInputSettings,
+  type SecretActiveSummarySnapshot,
+  type SecretAgentSummary,
+  type SecretListSnapshot,
+  watchActiveSecretsSub,
   watchSecretsSub,
 } from "../../shared/secret-input";
+import {
+  isExcludedInteractiveSession,
+  shouldSkipPromptAppend,
+  type OpenRequestWithOptionalMeta,
+} from "../session-open-guard";
 import { redactSecrets, SecretVault, type SecretVaultOptions } from "./vault";
 
 export const SECRET_INPUT_PROMPT_MARKER = "[paseo-plus:secret-input]";
@@ -475,14 +485,108 @@ export function registerSecretInput(
   server: PluginServerContext,
   options?: SecretVaultOptions,
 ): () => Promise<void> {
+  const settings = server.registerSettings(secretInputSettings);
   const vault = new SecretVault(options);
   const agentTools = createSecretAgentTools(vault);
+  const secretToolNames = new Set(agentTools.map((tool) => tool.name));
+  const toolsInjectedAgents = new Set<string>();
+  const trackedAgentWatches = new Map<string, () => void>();
+  const activeSummaries = new Map<string, SecretAgentSummary>();
+  const activeWatchListeners = new Set<(snapshot: SecretActiveSummarySnapshot) => void>();
+  const sessionWatchPushers = new Map<string, Set<() => void>>();
+  let disposed = false;
 
-  server.handle(createSecretRpc, (input) => vault.create(input));
+  const snapshotFor = (agentId: string, base = vault.list(agentId)): SecretListSnapshot => ({
+    ...base,
+    toolsReady: toolsInjectedAgents.has(agentId),
+  });
+
+  const notifySessionWatchers = (agentId: string) => {
+    const pushers = sessionWatchPushers.get(agentId);
+    if (!pushers || pushers.size === 0) return;
+    for (const pushNow of pushers) {
+      pushNow();
+    }
+  };
+
+  const setToolsReady = (agentId: string | undefined, ready: boolean) => {
+    if (!agentId) return;
+    const had = toolsInjectedAgents.has(agentId);
+    if (had === ready) return;
+    if (ready) toolsInjectedAgents.add(agentId);
+    else toolsInjectedAgents.delete(agentId);
+    notifySessionWatchers(agentId);
+  };
+
+  const buildActiveSummary = (): SecretActiveSummarySnapshot => ({
+    agents: [...activeSummaries.values()],
+  });
+
+  const emitActiveSummary = () => {
+    if (activeWatchListeners.size === 0) return;
+    const snapshot = buildActiveSummary();
+    for (const listener of activeWatchListeners) {
+      listener(snapshot);
+    }
+  };
+
+  const trackAgentSecrets = (agentId: string) => {
+    if (disposed || trackedAgentWatches.has(agentId)) return;
+    let released = false;
+    let unsubscribe: (() => void) | null = null;
+    const stop = () => {
+      if (released) return;
+      released = true;
+      if (trackedAgentWatches.get(agentId) === stop) {
+        trackedAgentWatches.delete(agentId);
+      }
+      if (unsubscribe) {
+        const fn = unsubscribe;
+        unsubscribe = null;
+        fn();
+      }
+    };
+    trackedAgentWatches.set(agentId, stop);
+    unsubscribe = vault.subscribe(agentId, (snapshot) => {
+      if (disposed || released) return;
+      const count = snapshot.secrets.length;
+      const hasPending = Boolean(snapshot.pending);
+      const prev = activeSummaries.get(agentId);
+      if (count === 0 && !hasPending) {
+        stop();
+        if (prev) {
+          activeSummaries.delete(agentId);
+          emitActiveSummary();
+        }
+        return;
+      }
+      if (!prev || prev.count !== count || prev.hasPending !== hasPending) {
+        activeSummaries.set(agentId, { agentId, count, hasPending });
+        emitActiveSummary();
+      }
+    });
+    if (released && unsubscribe) {
+      const fn = unsubscribe;
+      unsubscribe = null;
+      fn();
+    }
+  };
+
+  server.handle(createSecretRpc, (input) => {
+    const created = vault.create(input);
+    trackAgentSecrets(input.agentId);
+    return created;
+  });
   server.handle(decideSecretUseRpc, ({ agentId, id, approve }) => ({
     accepted: vault.decide(agentId, id, approve),
   }));
-  server.handle(listSecretsRpc, ({ agentId }) => vault.list(agentId));
+  server.handle(listSecretsRpc, ({ agentId }) => {
+    const snapshot = vault.list(agentId);
+    if (snapshot.secrets.length > 0 || snapshot.pending) {
+      trackAgentSecrets(agentId);
+    }
+    return snapshotFor(agentId, snapshot);
+  });
   server.handle(revokeSecretRpc, async ({ agentId, secretId }) => ({
     revoked: await vault.revoke(agentId, secretId),
   }));
@@ -491,27 +595,86 @@ export function registerSecretInput(
   }));
   server.handle(watchSecretsSub, ({ agentId }, { push, signal }) => {
     if (signal.aborted) return;
-    const stop = vault.subscribe(agentId, (snapshot) => {
-      void Promise.resolve(push(snapshot)).catch(() => undefined);
+    const pushSnapshot = (base?: SecretListSnapshot) => {
+      void Promise.resolve(push(snapshotFor(agentId, base))).catch(() => undefined);
+    };
+    const stopVault = vault.subscribe(agentId, (snapshot) => {
+      if (snapshot.secrets.length > 0 || snapshot.pending) {
+        trackAgentSecrets(agentId);
+      }
+      pushSnapshot(snapshot);
     });
-    signal.addEventListener("abort", stop, { once: true });
+    let pushers = sessionWatchPushers.get(agentId);
+    if (!pushers) {
+      pushers = new Set();
+      sessionWatchPushers.set(agentId, pushers);
+    }
+    const refresh = () => pushSnapshot();
+    pushers.add(refresh);
+    signal.addEventListener("abort", () => {
+      stopVault();
+      const set = sessionWatchPushers.get(agentId);
+      if (set) {
+        set.delete(refresh);
+        if (set.size === 0) sessionWatchPushers.delete(agentId);
+      }
+    }, { once: true });
+  });
+  server.handle(watchActiveSecretsSub, (_input, { push, signal }) => {
+    if (signal.aborted) return;
+    const listener = (snapshot: SecretActiveSummarySnapshot) => {
+      void Promise.resolve(push(snapshot)).catch(() => undefined);
+    };
+    activeWatchListeners.add(listener);
+    listener(buildActiveSummary());
+    signal.addEventListener("abort", () => {
+      activeWatchListeners.delete(listener);
+    }, { once: true });
   });
 
   const removeOpenHook = server.addHook("agent.open.before", async ({ request }) => {
-    if (request.purpose === "history" || request.background || request.labels?.["paseo-plus.factory-run"]) {
+    if (disposed) return;
+    if (request.purpose === "history") return;
+    const meta = request as OpenRequestWithOptionalMeta;
+    if (isExcludedInteractiveSession(meta)) {
+      setToolsReady(request.agentId, false);
       return;
     }
 
-    const capabilities = (request as typeof request & {
-      capabilities?: { tools?: boolean; disabledTools?: readonly string[]; appendSystemPrompt?: boolean };
-    }).capabilities;
-    if (capabilities?.tools === false) return;
-    const blocked = new Set([...(capabilities?.disabledTools ?? []), ...request.tools.map((tool) => tool.name)]);
+    const capabilities = meta.capabilities;
+    if (capabilities?.tools === false) {
+      setToolsReady(request.agentId, false);
+      return;
+    }
+
+    const hasActiveSecrets = Boolean(request.agentId && vault.list(request.agentId).secrets.length > 0);
+    if (!hasActiveSecrets) {
+      let enabled = false;
+      try {
+        const state = await settings.read();
+        enabled = state.status === "ready" && state.values.enabled;
+      } catch {
+        setToolsReady(request.agentId, false);
+        return;
+      }
+      if (disposed) return;
+      if (!enabled) {
+        setToolsReady(request.agentId, false);
+        return;
+      }
+    }
+
+    const existingToolNames = new Set(request.tools.map((tool) => tool.name));
+    const blocked = new Set([...(capabilities?.disabledTools ?? []), ...existingToolNames]);
     const missingTools = agentTools.filter((tool) => !blocked.has(tool.name));
+    const hasAnySecretTool =
+      missingTools.length > 0 ||
+      [...existingToolNames].some((name) => secretToolNames.has(name));
+    setToolsReady(request.agentId, hasAnySecretTool);
     if (!missingTools.length) return;
     const prompt = request.appendSystemPrompt ?? [];
     const addPrompt = capabilities?.appendSystemPrompt !== false &&
-      !prompt.some((chunk) => chunk.includes(SECRET_INPUT_PROMPT_MARKER));
+      !shouldSkipPromptAppend(request, SECRET_INPUT_PROMPT_MARKER);
     return {
       ...request,
       ...(addPrompt ? { appendSystemPrompt: [...prompt, SECRET_SYSTEM_PROMPT] } : {}),
@@ -520,17 +683,28 @@ export function registerSecretInput(
   });
 
   const removeCloseHook = server.addHook("agent.close.after", async ({ agent }) => {
+    setToolsReady(agent.id, false);
     await vault.revokeAll(agent.id);
   });
 
   const removeArchiveHook = server.addHook("agent.archive.after", async ({ agent }) => {
+    setToolsReady(agent.id, false);
     await vault.revokeAll(agent.id);
   });
 
   return async () => {
+    disposed = true;
     removeOpenHook();
     removeCloseHook();
     removeArchiveHook();
+    for (const stop of [...trackedAgentWatches.values()]) {
+      stop();
+    }
+    trackedAgentWatches.clear();
+    activeSummaries.clear();
+    activeWatchListeners.clear();
+    sessionWatchPushers.clear();
+    toolsInjectedAgents.clear();
     await vault.dispose();
   };
 }

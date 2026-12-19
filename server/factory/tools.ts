@@ -1,5 +1,6 @@
 import { BOT_ID_METADATA_KEY, allowsBotProject, boundBotId, isActiveBotAgent, isExcludedBotSession, type BotRecord } from "../../shared/bots";
 import { evaluateBotToolAction, type FactoryBotsBridge } from "../bots/autonomy";
+import { shouldSkipPromptAppend } from "../session-open-guard";
 import {
   defineAgentTool,
   type AgentToolContext,
@@ -1533,8 +1534,8 @@ export function createFactoryOpenHook(handlers: FactoryToolHandlers): FactoryOpe
       const existingNames = new Set(request.tools.map((tool) => tool.name));
       const missingTools = tools.autopilotTools.filter((tool) => !existingNames.has(tool.name));
       const existingPrompts = request.appendSystemPrompt ?? [];
-      const hasPrompt = existingPrompts.some((chunk) => chunk.includes(FACTORY_AUTOPILOT_PROMPT_MARKER));
-      if (missingTools.length === 0 && hasPrompt) {
+      const skipPrompt = shouldSkipPromptAppend(request, FACTORY_AUTOPILOT_PROMPT_MARKER);
+      if (missingTools.length === 0 && skipPrompt) {
         return;
       }
       const prompt = handlers.bots && botId
@@ -1543,7 +1544,7 @@ export function createFactoryOpenHook(handlers: FactoryToolHandlers): FactoryOpe
         : FACTORY_AUTOPILOT_SYSTEM_PROMPT;
       return {
         ...request,
-        ...(hasPrompt ? {} : { appendSystemPrompt: [...existingPrompts, prompt] }),
+        ...(skipPrompt ? {} : { appendSystemPrompt: [...existingPrompts, prompt] }),
         tools: missingTools.length > 0 ? [...request.tools, ...missingTools] : request.tools,
       };
     }
@@ -1557,13 +1558,13 @@ export function createFactoryOpenHook(handlers: FactoryToolHandlers): FactoryOpe
     const missingTools = slotTools.filter((tool) => !existingNames.has(tool.name));
     const existingPrompts = request.appendSystemPrompt ?? [];
     const marker = FACTORY_SLOT_PROMPT_MARKERS[slot];
-    const hasPrompt = existingPrompts.some((chunk) => chunk.includes(marker));
-    if (missingTools.length === 0 && hasPrompt) {
+    const skipPrompt = shouldSkipPromptAppend(request, marker);
+    if (missingTools.length === 0 && skipPrompt) {
       return;
     }
     return {
       ...request,
-      ...(hasPrompt ? {} : { appendSystemPrompt: [...existingPrompts, FACTORY_SLOT_SYSTEM_PROMPTS[slot]] }),
+      ...(skipPrompt ? {} : { appendSystemPrompt: [...existingPrompts, FACTORY_SLOT_SYSTEM_PROMPTS[slot]] }),
       tools: missingTools.length > 0 ? [...request.tools, ...missingTools] : request.tools,
     };
   };

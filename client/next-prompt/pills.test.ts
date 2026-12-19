@@ -904,3 +904,99 @@ test("client diagnostic trace logs stay sanitized and record subscription, eligi
     stopStore();
   }
 });
+
+test("eligible controller skips polling and watchers when disabled and bounds backoff polls when idle", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const composerActive = createMockComposer("");
+  const composerBg = createMockComposer("");
+  let currentFocused: MockComposer | null = composerActive;
+  let focusInspections = 0;
+  const composersByAgent = new Map<AgentId, MockComposer>([
+    ["agent-active", composerActive],
+    ["agent-bg", composerBg],
+  ]);
+  const layouts = createMockWorkspaceLayouts();
+  const rpcCalls: RecordedRefreshCall[] = [];
+
+  const controller = createEligiblePredictionController(
+    {
+      composers(selector) {
+        if ("focused" in selector) {
+          focusInspections += 1;
+          return currentFocused ? [currentFocused] : [];
+        }
+        const target = composersByAgent.get(selector.agentId);
+        return target ? [target] : [];
+      },
+      async rpc(contract, input) {
+        rpcCalls.push({ contract, input });
+        return { ok: true, error: null };
+      },
+      workspaceLayout: layouts.workspaceLayout,
+    },
+    { enabled: false, pollIntervalMs: 1_000, maxPollAttempts: 3 },
+  );
+
+  try {
+    assert.equal(
+      controller.handleEligible({
+        kind: "eligible",
+        agentId: "agent-bg",
+        workspaceId: "ws-bg",
+        turnId: "turn-disabled",
+      }),
+      false,
+    );
+    assert.equal(controller.hasPending("agent-bg"), false);
+    assert.equal(layouts.activeCount(), 0);
+    assert.equal(focusInspections, 0);
+    t.mock.timers.tick(60_000);
+    assert.equal(focusInspections, 0);
+    assert.equal(rpcCalls.length, 0);
+
+    controller.setEnabled(true);
+    controller.handleEligible({
+      kind: "eligible",
+      agentId: "agent-bg",
+      workspaceId: "ws-bg",
+      turnId: "turn-bounded",
+    });
+    assert.equal(controller.hasPending("agent-bg"), true);
+    assert.equal(layouts.activeCount("ws-bg"), 1);
+    const inspectionsAfterInitial = focusInspections;
+
+    t.mock.timers.tick(1_000);
+    assert.equal(focusInspections, inspectionsAfterInitial + 1);
+    t.mock.timers.tick(2_000);
+    assert.equal(focusInspections, inspectionsAfterInitial + 2);
+    t.mock.timers.tick(4_000);
+    assert.equal(focusInspections, inspectionsAfterInitial + 3);
+
+    t.mock.timers.tick(600_000);
+    assert.equal(focusInspections, inspectionsAfterInitial + 3);
+    assert.equal(rpcCalls.length, 0);
+
+    currentFocused = composerBg;
+    controller.flushFocused("focus");
+    assert.equal(rpcCalls.length, 1);
+    assert.equal(controller.hasPending("agent-bg"), false);
+    assert.equal(layouts.activeCount(), 0);
+
+    currentFocused = composerActive;
+    controller.handleEligible({
+      kind: "eligible",
+      agentId: "agent-bg",
+      workspaceId: "ws-bg",
+      turnId: "turn-turnoff",
+    });
+    assert.equal(layouts.activeCount("ws-bg"), 1);
+    controller.setEnabled(false);
+    assert.equal(layouts.activeCount(), 0);
+    assert.equal(controller.hasPending("agent-bg"), false);
+    const inspectionsAfterDisable = focusInspections;
+    t.mock.timers.tick(60_000);
+    assert.equal(focusInspections, inspectionsAfterDisable);
+  } finally {
+    controller.dispose();
+  }
+});

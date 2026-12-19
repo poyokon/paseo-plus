@@ -1,6 +1,6 @@
 import { defineSettings, type PluginTimelineItem, type PluginTimelineTransformResult } from "@getpaseo/plugin";
 import { z } from "zod";
-import { closesFence, fenceContent, openingFence, type MarkdownFence } from "./markdown-fence";
+import { parseJsonWithRepair, segmentMarkdownFences } from "./markdown-fence";
 
 export const QUICK_CHOICES_SETTINGS_ID = "quick-choices";
 
@@ -88,10 +88,6 @@ export type ChoicesAnswersMap = Record<string, ChoicesAnswer>;
 export type ParseChoicesResult =
   | { ok: true; spec: NormalizedChoicesSpec }
   | { ok: false; reason: string };
-
-export type QuickChoicesSegment =
-  | { kind: "text"; text: string; phase: QuickChoicesPhase }
-  | { kind: "choices"; code: string; complete: boolean; fenceIndex: number };
 
 const DEFAULT_SUBMIT_LABEL = "提交选择";
 
@@ -243,7 +239,7 @@ export function parseChoicesBlock(code: string): ParseChoicesResult {
 
   let parsed: unknown;
   try {
-    parsed = JSON.parse(trimmed);
+    parsed = parseJsonWithRepair(trimmed);
   } catch {
     return { ok: false, reason: "invalid JSON" };
   }
@@ -300,107 +296,17 @@ export function parseChoicesBlock(code: string): ParseChoicesResult {
   return { ok: false, reason: "choices payload must include options or questions" };
 }
 
-function isChoicesFenceInfo(line: string, fence: MarkdownFence): boolean {
-  const info = line.slice(fence.indent + fence.marker.length).trim();
-  if (!info) return false;
-  const language = info.split(/\s+/)[0]?.toLowerCase();
-  return language === "choices";
-}
-
-type RawSegment =
-  | { kind: "text"; text: string }
+export type QuickChoicesSegment =
+  | { kind: "text"; text: string; phase: QuickChoicesPhase }
   | { kind: "choices"; code: string; complete: boolean; fenceIndex: number };
 
-export function segmentQuickChoicesMessage(text: string, phase: QuickChoicesPhase): QuickChoicesSegment[] {
-  const normalized = text.replace(/\r\n?/g, "\n");
-  const lines = normalized.split("\n");
-  const rawSegments: RawSegment[] = [];
-  let textLines: string[] = [];
-  let fenceCount = 0;
-  let activeFence:
-    | { kind: "choices"; fence: MarkdownFence; lines: string[]; fenceIndex: number }
-    | { kind: "other"; fence: MarkdownFence }
-    | null = null;
-
-  const flushText = () => {
-    if (textLines.length === 0) return;
-    const joined = textLines.join("\n");
-    textLines = [];
-    if (joined.trim().length > 0) {
-      rawSegments.push({ kind: "text", text: joined.replace(/^\n+|\n+$/g, "") });
-    }
-  };
-
-  for (const line of lines) {
-    if (activeFence) {
-      if (activeFence.kind === "choices") {
-        if (closesFence(line, activeFence.fence)) {
-          rawSegments.push({
-            kind: "choices",
-            code: activeFence.lines.join("\n"),
-            complete: true,
-            fenceIndex: activeFence.fenceIndex,
-          });
-          activeFence = null;
-        } else {
-          activeFence.lines.push(fenceContent(line, activeFence.fence) ?? line);
-        }
-        continue;
-      }
-
-      if (closesFence(line, activeFence.fence)) {
-        textLines.push(line);
-        activeFence = null;
-        continue;
-      }
-
-      if (activeFence.fence.containers.length > 0 && fenceContent(line, activeFence.fence) === undefined) {
-        activeFence = null;
-      } else {
-        textLines.push(line);
-        continue;
-      }
-    }
-
-    const fence = openingFence(line);
-    if (fence) {
-      if (fence.containers.length === 0 && isChoicesFenceInfo(line, fence)) {
-        flushText();
-        activeFence = { kind: "choices", fence, lines: [], fenceIndex: fenceCount };
-        fenceCount += 1;
-        continue;
-      }
-      activeFence = { kind: "other", fence };
-    }
-
-    textLines.push(line);
-  }
-
-  if (activeFence?.kind === "choices") {
-    rawSegments.push({
-      kind: "choices",
-      code: activeFence.lines.join("\n"),
-      complete: phase === "complete",
-      fenceIndex: activeFence.fenceIndex,
-    });
-  } else {
-    flushText();
-  }
-
-  if (fenceCount === 0) {
-    return text.length > 0 ? [{ kind: "text", text, phase }] : [];
-  }
-
-  return rawSegments.map((segment, index): QuickChoicesSegment => {
-    if (segment.kind === "choices") {
-      return segment;
-    }
-    return {
-      kind: "text",
-      text: segment.text,
-      phase: index < rawSegments.length - 1 ? "complete" : phase,
-    };
-  });
+export function segmentQuickChoicesMessage(
+  text: string,
+  phase: QuickChoicesPhase,
+): QuickChoicesSegment[] {
+  return segmentMarkdownFences(text, phase, (language) =>
+    language === "choices" ? "choices" : null,
+  );
 }
 
 export function splitQuickChoicesTimelineMessage(
