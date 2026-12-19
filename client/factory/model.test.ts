@@ -45,6 +45,7 @@ const {
   patchFactorySettings,
   pickWorkspaceRun,
   primaryConversationAgentId,
+  resolveExternalPrUiState,
   resolveSelectedRunId,
   resolveWorkbenchSelection,
   runProjectDisplayLabel,
@@ -1823,4 +1824,75 @@ test("batch cleanup choices protect unknown, dirty and remote worktrees", () => 
   assert.deepEqual(rows.map(({ runId, safe }) => [runId, safe]),
     [["clean", true], ["dirty", false], ["unknown", false], ["remote", false]]);
   assert.match(rows[1]!.worktreeLabel, /3 个文件/);
+});
+
+test("外部 PR 判定覆盖单仓、非 Git 和终态", () => {
+  const run = makeRun("external-pr", { phase: "review", status: "ready", prNumber: 42 });
+  const state = resolveExternalPrUiState(run);
+  assert.equal(state.hasLinkedPr, true);
+  assert.equal(state.allPrsKnown, true);
+  assert.equal(state.showPrStatusBar, true);
+  assert.equal(state.showTopDiscard, false);
+  assert.equal(resolveExternalPrUiState({ ...run, prNumber: null }).showPrStatusBar, false);
+  assert.equal(resolveExternalPrUiState({ ...run, executionKind: "ops-local" }).showPrStatusBar, false);
+
+  for (const phase of ["done", "canceled"] as const) {
+    const terminal = resolveExternalPrUiState({ ...run, phase, status: phase });
+    assert.equal(terminal.isTerminal, true);
+    assert.equal(terminal.showPrStatusBar, false);
+    assert.equal(terminal.showRemoteRecoveryBanner, false);
+    assert.equal(terminal.showTopDiscard, false);
+  }
+});
+
+test("多仓 PR 判定要求所有参与仓库可对账，排除 skipped 回执", () => {
+  const run = FactoryRunSchema.parse({
+    ...makeRun("multi-pr", { phase: "review", status: "ready" }),
+    repos: [
+      { projectId: "a", projectName: "A", alias: "A", workspaceId: "a", workspaceName: "A", cwd: "/a", prNumber: 42 },
+      { projectId: "b", projectName: "B", alias: "B", workspaceId: "b", workspaceName: "B", cwd: "/b" },
+    ],
+    delivery: {
+      mode: "push-pr", targetBranch: "main", prUrl: null, commitSha: null, worktreeCleaned: false,
+      summary: "", at: T1,
+      repos: [{ projectId: "b", projectName: "B", alias: "B", summary: "" }],
+    },
+  });
+  const partial = resolveExternalPrUiState(run);
+  assert.equal(partial.showPrStatusBar, true);
+  assert.equal(partial.allPrsKnown, false);
+  run.delivery!.repos![0]!.skipped = true;
+  assert.equal(resolveExternalPrUiState(run).allPrsKnown, true);
+  run.delivery!.repos![0]!.prNumber = 43;
+  run.repos[0]!.prNumber = null;
+  const skippedOnly = resolveExternalPrUiState(run);
+  assert.equal(skippedOnly.hasLinkedPr, false);
+  assert.equal(skippedOnly.allPrsKnown, false);
+  assert.equal(skippedOnly.showPrStatusBar, false);
+});
+
+test("远端漂移优先显示恢复条，部分 PR 已知可刷新但不能同步 HEAD", () => {
+  const run = makeRun("remote-drift", {
+    phase: "review", status: "ready",
+    events: [{ id: "drift", at: T1, phase: "review", slot: "host", kind: "remote_head_drifted", detail: "HEAD changed" }],
+    remoteDelivery: [{
+      projectId: "proj-1", workspaceId: "ws-1", cwd: "/tmp/alpha-wt", projectCwd: "/alpha",
+      branch: "factory/alpha-task", baseSha: null, targetBranch: "main", host: "github.com", slug: "org/repo",
+      platform: "github", headSha: "a".repeat(40), step: "create", prNumber: 42,
+    }],
+  });
+  const recovery = resolveExternalPrUiState(run);
+  assert.equal(recovery.hasLinkedPr, true);
+  assert.equal(recovery.allPrsKnown, true);
+  assert.equal(recovery.showRemoteRecoveryBanner, true);
+  assert.equal(recovery.showTopDiscard, true);
+  assert.equal(recovery.showPrStatusBar, false);
+  const partial = resolveExternalPrUiState({
+    ...run,
+    remoteDelivery: [...run.remoteDelivery!, { ...run.remoteDelivery![0]!, projectId: "b", prNumber: undefined }],
+  });
+  assert.equal(partial.hasLinkedPr, true);
+  assert.equal(partial.allPrsKnown, false);
+  assert.equal(resolveExternalPrUiState({ ...run, events: [] }).showRemoteRecoveryBanner, false);
+  assert.equal(resolveExternalPrUiState({ ...run, phase: "done", status: "done" }).showRemoteRecoveryBanner, false);
 });

@@ -38,14 +38,17 @@ const theme: PluginHostProps["theme"] = {
 };
 
 type VNode = { type: unknown; props: Record<string, unknown>; key: string | null };
-type HookBucket = { states: unknown[]; memos: { deps?: readonly unknown[]; value: unknown }[]; refs: { current: unknown }[] };
+type LayoutEffect = { deps: readonly unknown[]; cleanup?: () => void };
+type HookBucket = { effects: LayoutEffect[]; states: unknown[]; memos: { deps?: readonly unknown[]; value: unknown }[]; refs: { current: unknown }[] };
 const FRAGMENT = Symbol("Fragment");
 const isVNode = (v: unknown): v is VNode => typeof v === "object" && v !== null && "type" in v && "props" in v;
 
 function createRenderer() {
   const buckets = new Map<string, HookBucket>();
+  const layoutEffects: (() => void)[] = [];
+  let effectIndex = 0;
   let path = "root", sIdx = 0, mIdx = 0, rIdx = 0, rootEl: VNode | null = null;
-  const bucket = (p: string) => buckets.get(p) ?? (buckets.set(p, { states: [], memos: [], refs: [] }), buckets.get(p)!);
+  const bucket = (p: string) => buckets.get(p) ?? (buckets.set(p, { effects: [], states: [], memos: [], refs: [] }), buckets.get(p)!);
   const mkEl = (type: unknown, props: Record<string, unknown>, key?: string | number): VNode => ({
     type, props: props ?? {}, key: key !== undefined ? String(key) : null,
   });
@@ -64,6 +67,16 @@ function createRenderer() {
       b.memos[i] = { deps, value };
       return value;
     },
+    useLayoutEffect(setup: () => void | (() => void), deps: readonly unknown[]) {
+      const b = bucket(path), i = effectIndex++;
+      const previous = b.effects[i];
+      if (previous?.deps.length === deps.length && deps.every((v, k) => Object.is(v, previous.deps[k]))) return;
+      layoutEffects.push(() => {
+        previous?.cleanup?.();
+        const cleanup = setup();
+        b.effects[i] = { deps, cleanup: cleanup || undefined };
+      });
+    },
     useRef<T>(init: T): { current: T } {
       const b = bucket(path), i = rIdx++;
       if (!(i in b.refs)) b.refs[i] = { current: init };
@@ -79,10 +92,10 @@ function createRenderer() {
     if (node.type === FRAGMENT) return expand(node.props.children, next, used);
     if (typeof node.type === "function") {
       used.add(next);
-      const saved = [path, sIdx, mIdx, rIdx] as const;
-      path = next; sIdx = mIdx = rIdx = 0;
+      const saved = [path, sIdx, mIdx, rIdx, effectIndex] as const;
+      path = next; sIdx = mIdx = rIdx = effectIndex = 0;
       try { return expand((node.type as (p: Record<string, unknown>) => unknown)(node.props), `${next}>`, used); }
-      finally { [path, sIdx, mIdx, rIdx] = saved; }
+      finally { [path, sIdx, mIdx, rIdx, effectIndex] = saved; }
     }
     const props = { ...node.props };
     if ("children" in props) props.children = expand(props.children, `${next}.c`, used);
@@ -93,7 +106,12 @@ function createRenderer() {
     rootEl = el;
     const used = new Set<string>();
     const tree = expand(el, "root", used);
-    for (const k of buckets.keys()) if (!used.has(k)) buckets.delete(k);
+    for (const [key, hooks] of buckets) {
+      if (used.has(key)) continue;
+      for (const effect of hooks.effects) effect.cleanup?.();
+      buckets.delete(key);
+    }
+    for (const effect of layoutEffects.splice(0)) effect();
     return tree;
   }
   return { react, reactRuntime, render, rerender: () => render(rootEl!) };
@@ -148,9 +166,16 @@ function createHarness(opts: {
   runs?: FactoryRun[]; hasSnapshot?: boolean; connectionState?: FactoryConnectionState; error?: string | null;
   controlRun?: (input: unknown) => Promise<FactoryRun>;
   requestChanges?: (input: unknown) => Promise<FactoryRun>;
+  syncPrStatus?: () => Promise<{ summary: string }>;
+  skipDelete?: boolean;
+  skipArchive?: boolean;
 }) {
   const renderer = createRenderer();
-  const calls = { acceptRun: [] as unknown[], refresh: 0, openExternalUrl: [] as string[] };
+  const calls = {
+    acceptRun: [] as unknown[], refresh: 0, openExternalUrl: [] as string[], errors: [] as string[],
+    syncPrStatus: [] as unknown[], syncRemoteHead: [] as unknown[], closeExternalPr: [] as unknown[],
+    discardRun: [] as unknown[], archiveRuns: [] as unknown[], deleteRuns: [] as unknown[],
+  };
   const runs = opts.runs ?? [];
   const snapshot: FactorySnapshot | null = opts.hasSnapshot === false ? null : {
     runs, profiles: [], slotBindings: { planner: null, builder: null, reviewer: null }, settings: sharedFactory.DEFAULT_FACTORY_SETTINGS,
@@ -160,6 +185,27 @@ function createHarness(opts: {
     busyRunIds: new Set<string>(), isRunBusy: () => false, openOverview: () => true, clearActionError: () => {},
     refresh: async () => { calls.refresh += 1; },
     acceptRun: async (input: unknown) => { calls.acceptRun.push(input); return makeReviewRun({ phase: "done", status: "done" }); },
+    async syncPrStatus(input: unknown) {
+      calls.syncPrStatus.push(input);
+      return opts.syncPrStatus ? opts.syncPrStatus() : { summary: "已同步测试 PR" };
+    },
+    async syncRemoteHead(input: unknown) { calls.syncRemoteHead.push(input); },
+    async closeExternalPr(input: unknown) { calls.closeExternalPr.push(input); },
+    async discardRun(input: unknown) { calls.discardRun.push(input); },
+    async archiveRuns(input: { runIds: string[]; archived: boolean }) {
+      calls.archiveRuns.push(input);
+      if (opts.skipArchive) return { archivedIds: [] };
+      feed.runs = feed.runs.map((run) => input.runIds.includes(run.id)
+        ? { ...run, revision: run.revision + 1, archivedAt: input.archived ? "2026-12-16T15:00:00Z" : null }
+        : run);
+      return { archivedIds: input.runIds };
+    },
+    async deleteRuns(input: { runIds: string[] }) {
+      calls.deleteRuns.push(input);
+      if (opts.skipDelete) return { deletedIds: [] };
+      feed.runs = feed.runs.filter((run) => !input.runIds.includes(run.id));
+      return { deletedIds: input.runIds };
+    },
     controlRun: opts.controlRun ?? (async () => makeReviewRun()), approvePlan: async () => makeReviewRun(),
     revisePlan: async () => makeReviewRun(), requestChanges: opts.requestChanges ?? (async () => makeReviewRun()),
   };
@@ -168,7 +214,7 @@ function createHarness(opts: {
     react: renderer.react, "react/jsx-runtime": renderer.reactRuntime,
     "react-native": { Platform: { OS: "macos" }, Pressable: host("Pressable"), Text: host("Text"), View: host("View") },
     "@getpaseo/plugin/client": { openExternalUrl: async (url: string) => { calls.openExternalUrl.push(url); } },
-    "@getpaseo/plugin/client/ui": { Icon: host("Icon"), TextInput: host("TextInput"), useToast: () => ({ show() {}, error() {} }) },
+    "@getpaseo/plugin/client/ui": { Icon: host("Icon"), TextInput: host("TextInput"), useToast: () => ({ show() {}, error: (message: string) => calls.errors.push(message) }) },
     "../../shared/factory": sharedFactory, "../../shared/factory-evidence": factoryEvidence,
     "../ui/tokens": uiTokens, "./tokens": uiTokens,
     "./model": factoryModel, "./conversation-model": conversationModel, "./session-detail": { CompactProgressBar: () => null },
@@ -565,4 +611,194 @@ test("运行中变更只读可保留草稿，收到未换版响应时不显示�
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(calls.length, 2);
   assert.match(collectText(h.rerender()), /需求变更已提交/);
+});
+
+function pressCardButton(tree: unknown, label: string | RegExp) {
+  const button = findPressables(tree, label)[0];
+  assert.ok(button, String(label));
+  (button.props.onPress as () => void)();
+}
+
+const flushCardAction = () => new Promise<void>((resolve) => setImmediate(resolve));
+const checkedAt = "2026-12-16T15:00:00.000Z";
+const makePrDelivery = (prState: "merged" | "closed" | "open") => ({
+  mode: "push-pr" as const, targetBranch: "main", prUrl: null, prNumber: 42, prState,
+  prCheckedAt: checkedAt, commitSha: null, worktreeCleaned: false, summary: "", at: checkedAt,
+});
+
+const makePausedPrRun = (prNumber?: number) => makeReviewRun({
+  status: "interrupted", lastError: "远端对账暂停：HEAD 已变化",
+  remoteDelivery: [{
+    projectId: "proj-1", workspaceId: "ws-1", cwd: "/workspace/paseo-plus", projectCwd: "/workspace/paseo-plus",
+    branch: "factory/run-1", baseSha: null, targetBranch: "main", host: "github.com", slug: "org/repo",
+    platform: "github", headSha: "a".repeat(40), step: "create", prNumber,
+  }],
+});
+
+test("PR 状态条显示同步时间和收尾状态，并提交对应 RPC", async () => {
+  const h = createHarness({ runs: [makeReviewRun({ delivery: makePrDelivery("merged") })] });
+  let tree = h.renderCard("agent-main");
+  assert.match(collectText(tree), /PR #42 已在外部合并.*清理干净的隔离工作树.*上次同步：\s*2026-12-16 15:00:00/);
+  assert.equal(findPressables(tree, "确认外部已关闭").length, 0);
+  const mergeButton = findPressables(tree, "确认外部已合并")[0];
+  assert.equal((mergeButton.props.style as (state: { pressed: boolean }) => { backgroundColor: string })({ pressed: false }).backgroundColor, theme.colors.accent);
+  pressCardButton(tree, "刷新 PR 状态");
+  await flushCardAction();
+  assert.match(collectText(h.rerender()), /已同步测试 PR/);
+  assert.deepEqual(h.calls.syncPrStatus, [{ runId: "run-1" }]);
+  pressCardButton(h.rerender(), "确认外部已合并");
+  await flushCardAction();
+
+  h.feed.runs = [makeReviewRun({ revision: 4, delivery: makePrDelivery("closed") })];
+  tree = h.rerender();
+  assert.match(collectText(tree), /已在外部关闭/);
+  pressCardButton(tree, "确认外部已关闭");
+  await flushCardAction();
+  assert.deepEqual(h.calls.closeExternalPr, [
+    { runId: "run-1", expectedRevision: 3, outcome: "merged" },
+    { runId: "run-1", expectedRevision: 4, outcome: "closed" },
+  ]);
+});
+
+test("对账暂停支持刷新、同步 HEAD 和确认外部状态，未知 PR 编号时限制操作", async () => {
+  const h = createHarness({ runs: [makePausedPrRun(42)] });
+  const tree = h.renderCard("agent-main");
+  assert.match(collectText(tree), /远端 PR 漂移 \/ 对账暂停/);
+  for (const label of ["刷新 PR 状态", "同步远端 HEAD", "确认外部已合并", "确认外部已关闭"]) {
+    pressCardButton(h.rerender(), label);
+    await flushCardAction();
+  }
+  assert.deepEqual(h.calls.syncPrStatus, [{ runId: "run-1" }]);
+  assert.deepEqual(h.calls.syncRemoteHead, [{ runId: "run-1", expectedRevision: 3 }]);
+  assert.deepEqual(h.calls.closeExternalPr, ["merged", "closed"].map((outcome) => ({
+    runId: "run-1", expectedRevision: 3, outcome,
+  })));
+  const unknown = createHarness({ runs: [makePausedPrRun()] }).renderCard("agent-main");
+  assert.equal(findPressables(unknown, "刷新 PR 状态")[0].props.disabled, true);
+  assert.equal(findPressables(unknown, /同步远端 HEAD|确认外部已/).length, 0);
+});
+
+test("丢弃可撤销，满 3 秒才提交，并保留隔离工作树", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const h = createHarness({ runs: [makePausedPrRun(42)] });
+  pressCardButton(h.renderCard("agent-main"), "丢弃");
+  assert.match(collectText(h.rerender()), /3 秒后丢弃任务，保留隔离工作树/);
+  t.mock.timers.tick(2999);
+  assert.deepEqual(h.calls.discardRun, []);
+  pressCardButton(h.rerender(), "撤销");
+  assert.match(collectText(h.rerender()), /已撤销/);
+  t.mock.timers.tick(3000);
+  assert.deepEqual(h.calls.discardRun, []);
+
+  pressCardButton(h.rerender(), "丢弃");
+  t.mock.timers.tick(3000);
+  await flushCardAction();
+  assert.deepEqual(h.calls.discardRun, [{ runId: "run-1", expectedRevision: 3, cleanupWorktree: false }]);
+  assert.match(collectText(h.rerender()), /已丢弃任务/);
+  t.mock.timers.tick(1600);
+  assert.doesNotMatch(collectText(h.rerender()), /已丢弃任务/);
+});
+
+test("删除记录可撤销或立即执行，成功后卡片安全消失", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const h = createHarness({ runs: [makeReviewRun({ phase: "canceled", status: "canceled" })] });
+  pressCardButton(h.renderCard("agent-main"), "删除记录");
+  assert.match(collectText(h.rerender()), /3 秒后删除任务记录/);
+  t.mock.timers.tick(2999);
+  pressCardButton(h.rerender(), "撤销");
+  t.mock.timers.tick(3000);
+  assert.deepEqual(h.calls.deleteRuns, []);
+  pressCardButton(h.rerender(), "删除记录");
+  pressCardButton(h.rerender(), "立即执行");
+  await flushCardAction();
+  t.mock.timers.tick(3000);
+  assert.deepEqual(h.calls.deleteRuns, [{ runIds: ["run-1"] }]);
+  assert.equal(h.rerender(), null);
+});
+
+test("切换任务、更新 revision 或进入忙碌/只读会取消待执行操作", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const run = makeReviewRun({ phase: "done", status: "done" });
+  const other = makeReviewRun({ id: "run-2" });
+  const h = createHarness({ runs: [run, other] });
+  pressCardButton(h.renderCard("agent-main"), "删除记录");
+  const stale = findPressables(h.rerender(), "立即执行")[0].props.onPress as () => void;
+  h.feed.runs = [{ ...run, revision: 4 }, other];
+  h.rerender();
+  stale();
+  assert.equal(findPressables(h.rerender(), "立即执行").length, 0);
+  t.mock.timers.tick(3000);
+  assert.deepEqual(h.calls.deleteRuns, []);
+
+  pressCardButton(h.renderCard("agent-main", "run-2"), "丢弃");
+  h.feed.runs = [{ ...run, revision: 4 }, { ...other, revision: 4 }];
+  h.rerender();
+  t.mock.timers.tick(3000);
+  assert.deepEqual(h.calls.discardRun, []);
+
+  pressCardButton(h.rerender(), "丢弃");
+  h.renderCard("agent-main");
+  t.mock.timers.tick(3000);
+  assert.deepEqual(h.calls.discardRun, []);
+
+  pressCardButton(h.rerender(), "删除记录");
+  h.feed.busyRunIds.add("run-1");
+  h.rerender();
+  t.mock.timers.tick(3000);
+  assert.deepEqual(h.calls.deleteRuns, []);
+
+  h.feed.busyRunIds.clear();
+  pressCardButton(h.rerender(), "删除记录");
+  h.feed.connectionState = "reconnecting";
+  h.rerender();
+  t.mock.timers.tick(3000);
+  assert.deepEqual(h.calls.deleteRuns, []);
+});
+
+test("终态可归档及恢复归档，接口跳过会提示失败", async () => {
+  const run = makeReviewRun({ phase: "done", status: "done" });
+  const h = createHarness({ runs: [run] });
+  pressCardButton(h.renderCard("agent-main"), "归档");
+  await flushCardAction();
+  pressCardButton(h.rerender(), "恢复归档");
+  await flushCardAction();
+  assert.deepEqual(h.calls.archiveRuns, [
+    { runIds: ["run-1"], archived: true },
+    { runIds: ["run-1"], archived: false },
+  ]);
+  const skipped = createHarness({ runs: [run], skipArchive: true, skipDelete: true });
+  pressCardButton(skipped.renderCard("agent-main"), "归档");
+  await flushCardAction();
+  pressCardButton(skipped.rerender(), "删除记录");
+  pressCardButton(skipped.rerender(), "立即执行");
+  await flushCardAction();
+  assert.deepEqual(skipped.calls.errors, ["归档任务记录失败", "删除记录失败"]);
+  assert.ok(skipped.rerender());
+});
+
+test("只读与 pendingAction 禁用新增按钮，RPC 失败走 toast", async () => {
+  for (const run of [makePausedPrRun(42), makeReviewRun({ phase: "done", status: "done" })]) {
+    const h = createHarness({ runs: [run], connectionState: "reconnecting" });
+    const tree = h.renderCard("agent-main");
+    const buttons = findPressables(tree, /刷新 PR 状态|同步远端 HEAD|确认外部已|丢弃|归档|删除记录/);
+    assert.equal(buttons.length, run.phase === "done" ? 2 : 5);
+    for (const button of buttons) {
+      assert.equal(button.props.disabled, true);
+      (button.props.onPress as () => void)();
+    }
+    assert.equal(Object.entries(h.calls).filter(([, value]) => Array.isArray(value)).flatMap(([, value]) => value).length, 0);
+  }
+
+  let failSync!: (reason: Error) => void;
+  const h = createHarness({
+    runs: [makePausedPrRun(42)],
+    syncPrStatus: () => new Promise((_resolve, reject) => { failSync = reject; }),
+  });
+  pressCardButton(h.renderCard("agent-main"), "刷新 PR 状态");
+  const busyButtons = findPressables(h.rerender(), /刷新 PR 状态|同步远端 HEAD|确认外部已|丢弃/);
+  assert.equal(busyButtons.length, 5);
+  for (const button of busyButtons) assert.equal(button.props.disabled, true);
+  failSync(new Error("远端查询失败"));
+  await flushCardAction();
+  assert.deepEqual(h.calls.errors, ["远端查询失败"]);
 });

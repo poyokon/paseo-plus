@@ -29,7 +29,6 @@ import {
   buildAcceptanceSummary,
   buildArtifactStats,
   conversationPreviews,
-  canRecoverRemoteDelivery,
   deliveryPresentation,
   hasLegacyPrReceipt,
   hasResumedLegacyDelivery,
@@ -40,7 +39,8 @@ import {
   detectRunStall,
   formatCompactTime,
   formatDurationMs,
-  isTerminalRun,
+  isNonGitRun,
+  resolveExternalPrUiState,
   primaryConversationAgentId,
   runProjectDisplayLabel,
   runTitle,
@@ -67,12 +67,6 @@ export type ArtifactDeliveryPolicy = {
   allowsPushPr: boolean;
   boundarySummary: string | null;
 };
-
-function isNonGitRun(run: Pick<FactoryRun, "executionKind" | "repos">): boolean {
-  if (run.executionKind === "ops-local") return true;
-  if (run.repos && run.repos.length > 0 && run.repos.every((repo) => !repo.isGitRepo)) return true;
-  return false;
-}
 
 function normalizeRunStopAt(stopAt: FactoryRun["stopAt"] | undefined): FactoryStopAt | null {
   if (stopAt === "preview" || stopAt === "pr" || stopAt === "merge") {
@@ -898,29 +892,11 @@ export function FactoryArtifactBench({
   const reuseLegacyPr = deliveryPolicy.allowsPushPr && hasResumedLegacyDelivery(run) && hasLegacyPrReceipt(run);
   const isReadyAccept = reuseLegacyPr ||
     (run.phase === "review" && run.status === "ready" && !deliveryPresentation(run));
-  const isTerminal = isTerminalRun(run);
-  const hasRemoteIntents = Boolean(run.remoteDelivery?.length);
-  const hasLinkedPr = multiRepo
-    ? orderedRepos.some((repo) => typeof (run.delivery?.repos?.find((item) => item.projectId === repo.projectId)?.prNumber ?? repo.prNumber) === "number")
-    : typeof (run.delivery?.prNumber ?? run.prNumber) === "number";
-  const allPrsKnown = hasRemoteIntents
-    ? (run.remoteDelivery ?? []).every((intent) => typeof intent.prNumber === "number")
-    : multiRepo
-      ? orderedRepos
-          .filter((repo) => !run.delivery?.repos?.find((item) => item.projectId === repo.projectId)?.skipped)
-          .every((repo) => typeof (run.delivery?.repos?.find((item) => item.projectId === repo.projectId)?.prNumber ?? repo.prNumber) === "number") && hasLinkedPr
-      : hasLinkedPr;
+  const {
+    isTerminal, hasLinkedPr, allPrsKnown, showRemoteRecoveryBanner, showTopDiscard, showPrStatusBar,
+    merged: prMerged, closed: prClosed, statusSummary: prStatusSummary,
+  } = resolveExternalPrUiState(run);
   const mergeNeedsReview = run.status === "interrupted" || run.status === "failed";
-  const showRemoteRecoveryBanner = canRecoverRemoteDelivery(run);
-  const showTopDiscard = showRemoteRecoveryBanner ||
-    (!isTerminal && (run.status === "interrupted" || run.status === "failed"));
-  const showPrStatusBar =
-    !isTerminal &&
-    !showRemoteRecoveryBanner &&
-    !isOpsLocal &&
-    !run.remoteActivity &&
-    run.phase === "review" && run.status === "ready" &&
-    hasLinkedPr;
   const rawDeliveryMode = reuseLegacyPr ? "push-pr" : runChanged ? deliveryPolicy.defaultMode : deliveryMode;
   const effectiveDeliveryMode: FactoryDeliveryMode = deliveryPolicy.allowedModes.includes(rawDeliveryMode)
     ? rawDeliveryMode
@@ -1483,18 +1459,18 @@ export function FactoryArtifactBench({
         <View
           style={{
             backgroundColor: alphaHex(
-              run.delivery?.merged || run.delivery?.prState === "merged"
+              prMerged
                 ? t.success
-                : run.delivery?.prState === "closed"
+                : prClosed
                   ? t.warning
                   : t.info,
               t.dark ? 0.12 : 0.08,
             ),
             borderWidth: stroke.thin,
             borderColor: alphaHex(
-              run.delivery?.merged || run.delivery?.prState === "merged"
+              prMerged
                 ? t.success
-                : run.delivery?.prState === "closed"
+                : prClosed
                   ? t.warning
                   : t.info,
               0.4,
@@ -1507,11 +1483,7 @@ export function FactoryArtifactBench({
         >
           <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: space.xs }}>
             <Text style={{ color: t.foreground, fontSize: 12, fontWeight: "600", flexShrink: 1 }}>
-              {run.delivery?.merged || run.delivery?.prState === "merged"
-                ? `${prNumber ? `PR #${prNumber} ` : ""}已在外部合并，确认后将标记为完成（不自动删除本地工作树）`
-                : run.delivery?.prState === "closed"
-                  ? `${prNumber ? `PR #${prNumber} ` : ""}已在外部关闭（未合并）`
-                  : `${prNumber ? `PR #${prNumber} ` : ""}等待人工合并，合并后可刷新状态或直接确认收尾`}
+              {prStatusSummary}
             </Text>
             {run.delivery?.prCheckedAt ? (
               <Text style={{ color: t.muted, fontSize: 11 }}>
@@ -1528,7 +1500,7 @@ export function FactoryArtifactBench({
               onPress={() => void handleSyncPrStatus()}
             />
             {allPrsKnown ? (
-              run.delivery?.merged || run.delivery?.prState === "merged" ? (
+              prMerged ? (
                 <Button
                   theme={theme}
                   variant="primary"
@@ -1548,7 +1520,7 @@ export function FactoryArtifactBench({
                 />
               )
             ) : null}
-            {allPrsKnown && run.delivery?.prState === "closed" && !run.delivery?.merged ? (
+            {allPrsKnown && prClosed ? (
               <QuietButton
                 theme={theme}
                 icon="X"

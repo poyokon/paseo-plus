@@ -11,6 +11,7 @@ import {
   factoryRecoveryNotice,
   isFactoryActiveStatus,
   isFactoryTerminalPhase,
+  isMultiRepoRun,
   type FactoryCheckRun,
   type FactoryControlAction,
   type FactoryDelivery,
@@ -244,6 +245,42 @@ export function canRecoverRemoteDelivery(run: DeliveryState): boolean {
   return !isTerminalRun(run) && (run.phase === "review" || run.phase === "build") &&
     run.status !== "running" && !run.remoteActivity && Boolean(run.remoteDelivery?.length) &&
     (Boolean(run.lastError?.startsWith("远端对账暂停：")) || isCurrentRemoteDrift(run));
+}
+
+export function isNonGitRun(run: Pick<FactoryRun, "executionKind" | "repos">): boolean {
+  return run.executionKind === "ops-local" ||
+    (Boolean(run.repos?.length) && run.repos.every((repo) => !repo.isGitRepo));
+}
+
+export function resolveExternalPrUiState(run: FactoryRun) {
+  const intents = run.remoteDelivery ?? [];
+  const deliveryByRepo = new Map(run.delivery?.repos?.map((repo) => [repo.projectId, repo]));
+  const repoPrNumbers = (run.repos ?? [])
+    .filter((repo) => !deliveryByRepo.get(repo.projectId)?.skipped)
+    .map((repo) => deliveryByRepo.get(repo.projectId)?.prNumber ?? repo.prNumber);
+  const prNumber = run.delivery?.prNumber ?? run.prNumber;
+  const prNumbers = intents.length > 0
+    ? intents.filter((intent) => !deliveryByRepo.get(intent.projectId)?.skipped).map((intent) => intent.prNumber)
+    : isMultiRepoRun(run) ? repoPrNumbers : [prNumber];
+  const hasLinkedPr = prNumbers.some((number) => typeof number === "number");
+  const requiredPrNumbers = intents.length > 0 ? intents.map((intent) => intent.prNumber) : prNumbers;
+  const allPrsKnown = hasLinkedPr && requiredPrNumbers.every((number) => typeof number === "number");
+  const isTerminal = isTerminalRun(run);
+  const showRemoteRecoveryBanner = canRecoverRemoteDelivery(run);
+  const showTopDiscard = showRemoteRecoveryBanner ||
+    (!isTerminal && (run.status === "interrupted" || run.status === "failed"));
+  const showPrStatusBar = !isTerminal && !showRemoteRecoveryBanner && !isNonGitRun(run) &&
+    !run.remoteActivity && run.phase === "review" && run.status === "ready" && hasLinkedPr;
+  const merged = run.delivery?.merged === true || run.delivery?.prState === "merged";
+  const closed = run.delivery?.prState === "closed" && !merged;
+  const prLabel = prNumber ? `PR #${prNumber} ` : "";
+  const statusSummary = merged
+    ? `${prLabel}已在外部合并，确认后将标记为完成并尝试清理干净的隔离工作树与已交付的本地分支`
+    : closed
+      ? `${prLabel}已在外部关闭（未合并）`
+      : `${prLabel}等待人工合并，合并后可刷新状态或直接确认收尾`;
+
+  return { isTerminal, hasLinkedPr, allPrsKnown, showRemoteRecoveryBanner, showPrStatusBar, showTopDiscard, merged, closed, statusSummary };
 }
 
 export function hasPrEvidence(run: DeliveryState): boolean {

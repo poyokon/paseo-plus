@@ -1,7 +1,7 @@
 import { matchesConversationOrigin } from "./conversation-model";
 import { openExternalUrl, type PluginHostProps } from "@getpaseo/plugin/client";
 import { Icon, TextInput, useToast } from "@getpaseo/plugin/client/ui";
-import { useMemo, useRef, useState, type ReactNode } from "react";
+import { useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Platform, Pressable, Text, View } from "react-native";
 import { getCheckIssue } from "../../shared/factory-evidence";
 import {
@@ -34,7 +34,7 @@ import {
   detectRunStall,
   formatCompactTime,
   formatDurationMs,
-  isTerminalRun,
+  resolveExternalPrUiState,
   latestProgressLabel,
   runProjectDisplayLabel,
   runStatusBadge,
@@ -64,7 +64,16 @@ type CardActionKey =
   | "approve"
   | "revise"
   | "accept"
-  | "changes";
+  | "changes"
+  | "sync-pr"
+  | "sync-head"
+  | "close-pr"
+  | "archive"
+  | DestructiveAction;
+
+type DestructiveAction = "discard" | "delete";
+const DESTRUCTIVE_UNDO_MS = 3_000;
+const HITSTOP_MS = 1_600;
 
 const MONO_FONT = Platform.OS === "ios" ? "Menlo" : "monospace";
 const MAX_FEEDBACK_LENGTH = 200;
@@ -340,6 +349,9 @@ function ConversationCardContent({
   const [pendingAction, setPendingAction] = useState<CardActionKey | null>(null);
   const [localError, setLocalError] = useState<string | null>(null);
   const [actionNotice, setActionNotice] = useState<string | null>(null);
+  const [pendingDestructive, setPendingDestructive] = useState<DestructiveAction | null>(null);
+  const [hitstop, setHitstop] = useState<string | null>(null);
+  const destructiveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const mountedRef = useRef(true);
   const inFlightRef = useRef(false);
   const bindRootRef = useRef((node: unknown) => {
@@ -358,12 +370,30 @@ function ConversationCardContent({
     ? buildPlanDecisionBrief(activeRun.plan, activeRun.planAnswers)
     : null;
   const multiRepo = isMultiRepoRun(activeRun);
-  const isTerminal = isTerminalRun(activeRun);
+  const prUi = resolveExternalPrUiState(activeRun);
+  const { isTerminal } = prUi;
   const isOpsLocal = activeRun.executionKind === "ops-local";
   const merged = isRunMerged(activeRun);
   const storeBusy = feed.isRunBusy(activeRun.id) || feed.busyRunIds.has(activeRun.id);
   const busy = storeBusy || changesSubmitting || pendingAction !== null;
   const actionsDisabled = readOnly || busy;
+  const lifecycleDisabled = actionsDisabled || Boolean(activeRun.remoteActivity);
+
+  useLayoutEffect(() => {
+    setPendingDestructive(null);
+    return () => {
+      if (destructiveTimer.current !== null) {
+        clearTimeout(destructiveTimer.current);
+        destructiveTimer.current = null;
+      }
+    };
+  }, [activeRun.id, activeRun.revision, lifecycleDisabled]);
+
+  useLayoutEffect(() => {
+    if (!hitstop) return;
+    const timer = setTimeout(() => setHitstop(null), HITSTOP_MS);
+    return () => clearTimeout(timer);
+  }, [hitstop]);
 
   const canApprovePlan =
     !isTerminal &&
@@ -529,6 +559,80 @@ function ConversationCardContent({
         setPendingAction(null);
       }
     }
+  }
+
+  const versionedRun = { runId: activeRun.id, expectedRevision: activeRun.revision };
+
+  async function handleSyncPrStatus() {
+    if (lifecycleDisabled || !prUi.hasLinkedPr) return;
+    let summary = "";
+    const ok = await runGuardedAction("sync-pr", "刷新 PR 状态失败", async () => {
+      summary = (await feed.syncPrStatus({ runId: activeRun.id })).summary;
+    });
+    if (ok) setHitstop(summary || "已刷新 PR 状态");
+  }
+
+  async function handleSyncRemoteHead() {
+    if (lifecycleDisabled || !prUi.showRemoteRecoveryBanner || !prUi.allPrsKnown) return;
+    const ok = await runGuardedAction("sync-head", "同步远端 HEAD 失败", () => feed.syncRemoteHead(versionedRun));
+    if (ok) setHitstop("已同步远端 HEAD");
+  }
+
+  async function handleCloseExternalPr(outcome: "merged" | "closed") {
+    if (lifecycleDisabled || !prUi.allPrsKnown) return;
+    const ok = await runGuardedAction("close-pr", "确认外部 PR 状态失败", () =>
+      feed.closeExternalPr({ ...versionedRun, outcome }));
+    if (ok) setHitstop(outcome === "merged" ? "已确认外部合并" : "已确认外部关闭");
+  }
+
+  async function handleToggleArchive() {
+    if (lifecycleDisabled || !isTerminal) return;
+    const archived = !activeRun.archivedAt;
+    const failure = archived ? "归档任务记录失败" : "恢复归档记录失败";
+    const ok = await runGuardedAction("archive", failure, async () => {
+      const result = await feed.archiveRuns({ runIds: [activeRun.id], archived });
+      if (!result.archivedIds.includes(activeRun.id)) throw new Error(failure);
+    });
+    if (ok) setHitstop(archived ? "已归档" : "已恢复归档");
+  }
+
+  function finishDestructive(action: DestructiveAction, timer: ReturnType<typeof setTimeout>, execute: boolean) {
+    if (destructiveTimer.current !== timer || lifecycleDisabled) return;
+    clearTimeout(timer);
+    destructiveTimer.current = null;
+    setPendingDestructive(null);
+    if (!execute) {
+      setHitstop("已撤销");
+      return;
+    }
+    void executeDestructive(action);
+  }
+
+  function destructiveHandler(execute: boolean) {
+    const timer = destructiveTimer.current;
+    return () => {
+      if (pendingDestructive && timer !== null) finishDestructive(pendingDestructive, timer, execute);
+    };
+  }
+
+  async function executeDestructive(action: DestructiveAction) {
+    const ok = await runGuardedAction(action, action === "discard" ? "丢弃任务失败" : "删除记录失败", async () => {
+      if (action === "discard") {
+        await feed.discardRun({ ...versionedRun, cleanupWorktree: false });
+      } else {
+        const result = await feed.deleteRuns({ runIds: [activeRun.id] });
+        if (!result.deletedIds.includes(activeRun.id)) throw new Error("删除记录失败");
+      }
+    });
+    if (ok) setHitstop(action === "discard" ? "已丢弃任务" : "已删除记录");
+  }
+
+  function armDestructive(action: DestructiveAction) {
+    if (lifecycleDisabled || inFlightRef.current || destructiveTimer.current !== null) return;
+    const timer = setTimeout(() => finishDestructive(action, timer, true), DESTRUCTIVE_UNDO_MS);
+    destructiveTimer.current = timer;
+    setPendingDestructive(action);
+    setHitstop(null);
   }
 
   async function handleOpenUrl(rawUrl: string | null) {
@@ -842,6 +946,49 @@ function ConversationCardContent({
         <Text style={{ color: t.success, fontSize: font.small, fontWeight: "600" }}>
           {actionNotice}
         </Text>
+      ) : null}
+
+      {prUi.showRemoteRecoveryBanner || prUi.showPrStatusBar ? (
+        <CompactSection theme={theme} tone={prUi.showRemoteRecoveryBanner || prUi.closed ? "warning" : "default"}>
+          {prUi.showRemoteRecoveryBanner ? (
+            <>
+              <Text style={{ color: t.foreground, fontSize: font.small, fontWeight: "600" }}>
+                远端 PR 漂移 / 对账暂停
+              </Text>
+              <Text style={{ color: t.muted, fontSize: 11 }}>
+                {prUi.allPrsKnown
+                  ? "请先在对应工作树拉取远端提交。同步 HEAD 后须重新检查与复核。"
+                  : "尚未确认全部 PR 编号，请先恢复任务以核对远端状态。"}
+              </Text>
+            </>
+          ) : (
+            <>
+              <Text style={{ color: t.foreground, fontSize: font.small }}>{prUi.statusSummary}</Text>
+              {activeRun.delivery?.prCheckedAt ? (
+                <Text style={{ color: t.muted, fontSize: 11 }}>
+                  上次同步：{activeRun.delivery.prCheckedAt.replace("T", " ").slice(0, 19)}
+                </Text>
+              ) : null}
+            </>
+          )}
+          <View style={row}>
+            <Button theme={theme} size="sm" variant="secondary" label="刷新 PR 状态"
+              disabled={lifecycleDisabled || !prUi.hasLinkedPr} onPress={() => void handleSyncPrStatus()} />
+            {prUi.showRemoteRecoveryBanner && prUi.allPrsKnown ? (
+              <Button theme={theme} size="sm" variant="secondary" label="同步远端 HEAD"
+                disabled={lifecycleDisabled} onPress={() => void handleSyncRemoteHead()} />
+            ) : null}
+            {prUi.allPrsKnown ? (
+              <Button theme={theme} size="sm" variant={prUi.showPrStatusBar && prUi.merged ? "primary" : "secondary"}
+                label="确认外部已合并" disabled={lifecycleDisabled}
+                onPress={() => void handleCloseExternalPr("merged")} />
+            ) : null}
+            {prUi.allPrsKnown && (prUi.showRemoteRecoveryBanner || prUi.closed) ? (
+              <Button theme={theme} size="sm" variant="secondary" label="确认外部已关闭"
+                disabled={lifecycleDisabled} onPress={() => void handleCloseExternalPr("closed")} />
+            ) : null}
+          </View>
+        </CompactSection>
       ) : null}
 
       <CompactSection theme={theme}>
@@ -1836,6 +1983,33 @@ function ConversationCardContent({
           ) : null}
         </View>
       )}
+      <View style={row}>
+        {isTerminal ? (
+          <>
+            <Button theme={theme} size="sm" variant="secondary" label={activeRun.archivedAt ? "恢复归档" : "归档"}
+              disabled={lifecycleDisabled} onPress={() => void handleToggleArchive()} />
+            <Button theme={theme} size="sm" variant="danger" label="删除记录"
+              disabled={lifecycleDisabled || pendingDestructive !== null} onPress={() => armDestructive("delete")} />
+          </>
+        ) : (
+          <Button theme={theme} size="sm" variant="danger" label="丢弃"
+            disabled={lifecycleDisabled || pendingDestructive !== null} onPress={() => armDestructive("discard")} />
+        )}
+      </View>
+      {pendingDestructive && destructiveTimer.current !== null ? (
+        <CompactSection theme={theme} tone="warning">
+          <Text style={{ color: t.foreground, fontSize: font.small }}>
+            {pendingDestructive === "discard" ? "3 秒后丢弃任务，保留隔离工作树。" : "3 秒后删除任务记录。"}
+          </Text>
+          <View style={row}>
+            <Button theme={theme} size="sm" variant="secondary" label="撤销" disabled={lifecycleDisabled}
+              onPress={destructiveHandler(false)} />
+            <Button theme={theme} size="sm" variant="danger" label="立即执行" disabled={lifecycleDisabled}
+              onPress={destructiveHandler(true)} />
+          </View>
+        </CompactSection>
+      ) : null}
+      {hitstop ? <Text style={{ color: t.success, fontSize: font.small }}>{hitstop}</Text> : null}
       </Card>
     </View>
   );
