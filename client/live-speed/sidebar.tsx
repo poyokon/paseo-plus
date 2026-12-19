@@ -1,32 +1,20 @@
 import { font } from "../ui/tokens";
 import { type PluginSidebarItemProps, useSubscription } from "@getpaseo/plugin/client";
 import { SidebarRow } from "@getpaseo/plugin/client/ui";
-import { useCallback, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 import { Text, View } from "react-native";
 import {
   LIVE_SPEED_SCREEN_ID,
-  resolveHeadlineRate,
-  watchLiveSpeedSubscription,
-  type LiveSpeedSnapshot,
+  watchLiveSpeedSummary,
+  type LiveSpeedSummary,
 } from "../../shared/live-speed";
 import { formatRate } from "./format";
 import { createLiveSpeedPalette } from "./palette";
 
 export function LiveSpeedSidebarItem({ theme, currentScreen, openScreen }: PluginSidebarItemProps) {
-  const [display, setDisplay] = useState({ liveRate: 0, runningCount: 0, waiting: false });
-  const subInput = useMemo(() => ({ windowMinutes: 30 as const }), []);
-  const handleEvent = useCallback((next: LiveSpeedSnapshot) => {
-    const liveRate = resolveHeadlineRate(next).rate;
-    const runningCount = next.now.activeAgents;
-    const waiting = next.now.waitingAgents > 0;
-    setDisplay((prev) =>
-      prev.liveRate === liveRate && prev.runningCount === runningCount && prev.waiting === waiting
-        ? prev
-        : { liveRate, runningCount, waiting },
-    );
-  }, []);
-
-  const subState = useSubscription(watchLiveSpeedSubscription, subInput, handleEvent);
+  const [display, setDisplay] = useState<LiveSpeedSummary>({ liveRate: 0, runningCount: 0, waiting: false });
+  const subInput = useMemo(() => ({}), []);
+  const subState = useSubscription(watchLiveSpeedSummary, subInput, setDisplay);
 
   const palette = createLiveSpeedPalette(theme);
   const active = currentScreen?.screenId === LIVE_SPEED_SCREEN_ID;

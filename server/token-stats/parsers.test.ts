@@ -1056,14 +1056,15 @@ test("Antigravity includes CHECKPOINT and CANCELED usage while keeping live-spee
   assert.equal(standaloneState.open, null);
 });
 
-test("completed immutable .zst archives persist minimal { fileId, size }, fast-skip on incremental scans, and migrate legacy cursors", async (t) => {
+test("completed immutable .zst archives persist minimal metadata, fast-skip on incremental scans, and migrate legacy cursors", async (t) => {
   const { LogScanner, statLogFile } = await import("./parsers");
   const home = await fixture(t);
   const roots = discoverTokenLogRoots({ CODEX_HOME: home }, home).filter(({ source }) => source === "codex");
   const uuid = "01a258f9-4d48-76a3-a94c-5ac759ddebf9";
+  const parent = "01a24717-2525-72f0-84f3-01ed9ed8eb86";
   const zstPath = join(home, `archived_sessions/rollout-2026-12-09T14-41-18-${uuid}.jsonl.zst`);
   const payload = lines(
-    codex("session_meta", 0, { id: uuid, cwd: "/repo" }),
+    codex("session_meta", 0, { id: uuid, cwd: "/repo", parent_thread_id: parent }),
     codex("turn_context", 0, { cwd: "/repo", model: "gpt-6.3-astra" }),
     codex("event_msg", 50, { type: "user_message" }),
     nativeRecord,
@@ -1080,20 +1081,20 @@ test("completed immutable .zst archives persist minimal { fileId, size }, fast-s
 
   const exported = ingester1.exportState();
   assert.equal(exported.files.length, 0);
-  assert.deepEqual(exported.completedArchives, [{ fileId: info.fileId, size: info.size }]);
+  const parentLink = { source: "codex", sessionId: uuid, parentSessionId: parent };
+  assert.deepEqual(exported.completedArchives, [{ fileId: info.fileId, size: info.size, mtimeMs: info.mtimeMs, parentLink }]);
   assert.equal(JSON.stringify(exported).includes("parserState"), false);
   assert.equal(JSON.stringify(exported).includes(zstPath), false);
 
-  // Reloading persisted state fast-skips unchanged .zst archives without invoking LogScanner.read, even if mtime changes.
+  // Reloading persisted state fast-skips unchanged .zst archives without invoking LogScanner.read.
   const readSpy = t.mock.method(LogScanner.prototype, "read");
   const ingester2 = new TokenLogIngester({ roots });
   ingester2.importState(JSON.parse(JSON.stringify(exported)));
-  const futureMtime = new Date(Date.now() + 60_000);
-  await utimes(zstPath, futureMtime, futureMtime);
   const second = await ingester2.scanStep();
   assert.equal(second.calls.length, 0);
   assert.equal(second.backfill.status, "complete");
   assert.equal(second.backfill.filesDone, 1);
+  assert.deepEqual(second.parentLinks, [parentLink]);
   assert.equal(readSpy.mock.callCount(), 0);
   const third = await ingester2.scanStep();
   assert.equal(third.changed, false);
@@ -1116,7 +1117,7 @@ test("completed immutable .zst archives persist minimal { fileId, size }, fast-s
   ingester3.importState(legacyState);
   const migratedExport = ingester3.exportState();
   assert.equal(migratedExport.files.length, 0);
-  assert.deepEqual(migratedExport.completedArchives, [{ fileId: info.fileId, size: info.size }]);
+  assert.deepEqual(migratedExport.completedArchives, [{ fileId: info.fileId, size: info.size, mtimeMs: info.mtimeMs }]);
   const migratedScan = await ingester3.scanStep();
   assert.equal(migratedScan.calls.length, 0);
   assert.equal(migratedScan.backfill.filesDone, 1);
@@ -1134,4 +1135,52 @@ test("completed immutable .zst archives persist minimal { fileId, size }, fast-s
   assert.equal(readSpy.mock.callCount(), 1);
   assert.equal(ingester3.exportState().files.length, 0);
   assert.equal(ingester3.exportState().completedArchives?.length, 1);
+});
+
+test("hot scans avoid old Codex shards and archives; a compact cursor replays an edited file without doubling folded calls", async (t) => {
+  const { TokenStatsStore } = await import("./store");
+  const home = await fixture(t);
+  const now = at + 10 * 86_400_000;
+  t.mock.method(Date, "now", () => now);
+  const cold = join(home, "sessions/2026/12/06/rollout-child.jsonl");
+  const hot = join(home, "sessions/2026/12/16/rollout-hot.jsonl");
+  const archive = join(home, "archived_sessions/rollout-archive.jsonl");
+  const parent = "01a24717-2525-72f0-84f3-01ed9ed8eb86";
+  const child = "01a2472d-ce6e-78f2-b100-158584794f82";
+  await log(cold, lines(
+    codex("session_meta", 0, { id: child, cwd: "/repo", parent_thread_id: parent }),
+    codex("turn_context", 0, { cwd: "/repo", model: "gpt", effort: "high" }),
+    nativeRecord, legacyPair,
+  ));
+  await utimes(cold, new Date(at), new Date(at));
+  const roots = discoverTokenLogRoots({ CODEX_HOME: home }, home).filter(({ source }) => source === "codex");
+  const first = new TokenLogIngester({ roots });
+  const scanned = await first.scanStep();
+  assert.equal(scanned.calls.length, 1);
+  const saved = first.exportState();
+  assert.deepEqual(saved.files[0]?.parserState, { source: "codex", sessionId: child, parentSessionId: parent });
+  const store = new TokenStatsStore({ maxFoldedKeys: 0 });
+  assert.equal(store.ingestCalls(scanned.calls, now), true);
+
+  const ingester = new TokenLogIngester({ roots });
+  ingester.importState(saved);
+  assert.deepEqual((await ingester.scanStep()).parentLinks, [{ source: "codex", sessionId: child, parentSessionId: parent }]);
+  const secondUsage = { ...usage, output_tokens: 75, total_tokens: 165 };
+  await appendFile(cold, lines(codex("event_msg", 2_000, {
+    type: "token_count", info: {
+      last_token_usage: secondUsage,
+      total_token_usage: { ...secondUsage, total_tokens: 280 },
+    },
+  })));
+  await log(hot, lines(codex("session_meta", 0, { id: "hot", cwd: "/repo" }), legacyPair));
+  await log(archive, lines(codex("session_meta", 0, { id: "archive", cwd: "/repo" }), legacyPair));
+  const hotScan = await ingester.scanStep({ hotOnly: true });
+  assert.deepEqual(hotScan.calls.map((call) => call.sessionId), ["hot"]);
+  const repaired = await ingester.scanStep();
+  const replayed = repaired.calls.filter((call) => call.sessionId === child);
+  assert.deepEqual(replayed.map((call) => call.model), ["gpt", "gpt"]);
+  assert.equal(replayed[0]?.key, scanned.calls[0]?.key);
+  assert.equal(store.ingestCalls(replayed, now), true);
+  assert.equal(store.buildSnapshot({ range: "30d", utcOffsetMinutes: 0, now }).totals.calls, 2);
+  assert.ok(repaired.calls.some((call) => call.sessionId === "archive"));
 });

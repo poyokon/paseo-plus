@@ -819,7 +819,21 @@ interface OpenCodeWatermark {
 interface Cursor extends LogPosition {
   parserState: TokenParserState;
   partial: LineProjection | null;
+  compacted?: never;
   opencodeCursor?: OpenCodeWatermark;
+}
+
+type CursorIdentity = Pick<TokenParserState, "source" | "sessionId" | "parentSessionId">;
+type CompactedCursor = Omit<Cursor, "parserState" | "compacted" | "partial"> & {
+  compacted: true;
+  partial: null;
+  parserState: CursorIdentity;
+};
+type StoredCursor = Cursor | CompactedCursor;
+
+function compactCursor(file: StoredCursor): CompactedCursor {
+  const { source, sessionId, parentSessionId } = file.parserState;
+  return { ...file, compacted: true, partial: null, parserState: { source, sessionId, parentSessionId } };
 }
 
 type ScanError = { code?: string };
@@ -1233,9 +1247,19 @@ async function peekAntigravityLeadingParent(filePath: string, expectedFileId: st
   }
 }
 
+const DAY_MS = 86_400_000;
+const CURSOR_REST_MS = 7 * DAY_MS;
+
+function isHotPath(root: DiscoveredLogRoot, parts: string[], hotSince: string): boolean {
+  if (root.archived) return false;
+  if (root.source !== "codex") return true;
+  const shard = parts.slice(0, 3).join("/");
+  return !/^\d{4}(?:\/\d{2}){0,2}$/.test(shard) || shard >= hotSince.slice(0, shard.length);
+}
+
 export async function scanLogRoot(
   root: DiscoveredLogRoot,
-  { maxDepth = Infinity, cutoff = -Infinity, compressed = false } = {},
+  { maxDepth = Infinity, cutoff = -Infinity, compressed = false, hotSince }: { maxDepth?: number; cutoff?: number; compressed?: boolean; hotSince?: string } = {},
 ): Promise<{ coverage: TokenRootCoverage; files: LogFile[] }> {
   root = { ...root, path: resolve(root.path) };
   const coverage: TokenRootCoverage = { ...root, files: 0, error: null };
@@ -1262,6 +1286,7 @@ export async function scanLogRoot(
         if (entry.isSymbolicLink()) continue;
         const path = join(dir, entry.name);
         const parts = relative(root.path, path).split(sep);
+        if (hotSince && !isHotPath(root, entry.isDirectory() ? parts : parts.slice(0, -1), hotSince)) continue;
         if (entry.isDirectory() && parts.length <= maxDepth && canDescend(root.source, parts)) pending.push(path);
         if (!entry.isFile() || !matchingFile(root.source, parts, compressed)) continue;
         try {
@@ -1510,6 +1535,7 @@ export class LogScanner {
 }
 
 export interface TokenLogScanOptions {
+  hotOnly?: boolean;
   maxFilesPerBatch?: number;
   maxBytesPerBatch?: number;
 }
@@ -1538,6 +1564,8 @@ export interface TokenLogScanResult {
 export interface CompletedArchive {
   fileId: string;
   size: number;
+  mtimeMs?: number;
+  parentLink?: TokenParentLink;
 }
 
 interface CompletedArchiveEntry extends CompletedArchive {
@@ -1546,7 +1574,7 @@ interface CompletedArchiveEntry extends CompletedArchive {
 
 export interface TokenLogIngesterState {
   version: 1;
-  files: Array<Omit<Cursor, "parserState"> & {
+  files: Array<Omit<StoredCursor, "parserState"> & {
     parserState: Pick<TokenParserState, "source" | "sessionId"> & Partial<Omit<TokenParserState, "open">> & {
       open?: (Omit<NativeLogCall, "cwd"> & { cwd?: string }) | null;
     };
@@ -1557,6 +1585,14 @@ export interface TokenLogIngesterState {
 
 function isImmutableArchivePath(path: string): boolean {
   return path.endsWith(".zst");
+}
+
+function cursorCanRest(file: StoredCursor, now: number): boolean {
+  return file.offset >= file.size && (isImmutableArchivePath(file.path) || now - file.mtimeMs > CURSOR_REST_MS);
+}
+
+function parentLinkOf({ source, sessionId, parentSessionId }: CursorIdentity): TokenParentLink | undefined {
+  return parentSessionId && parentSessionId !== sessionId ? { source, sessionId, parentSessionId } : undefined;
 }
 
 function budget(value: number | undefined, fallback: number): number {
@@ -1577,24 +1613,30 @@ export class TokenLogIngester {
   private readonly roots: DiscoveredLogRoot[];
   private readonly reader = new LogScanner();
   private readonly agyParents = new AntigravityParentIndex();
-  private files = new Map<string, Cursor>();
+  private files = new Map<string, StoredCursor>();
   private completedArchives = new Map<string, CompletedArchiveEntry>();
   private claudeCalls = new Map<string, ParsedTokenCall>();
   private queue: Promise<void> = Promise.resolve();
   private lastCoverage = "";
+  private coldProgress: TokenLogScanResult["backfill"] | null = null;
+  private coldRoots = new Map<string, TokenRootCoverage>();
+  private hotSince: string | null = null;
 
   constructor(options: { roots?: readonly DiscoveredLogRoot[]; env?: Env; homeDir?: string } = {}) {
     this.roots = options.roots ? uniqueRoots(options.roots) : discoverTokenLogRoots(options.env, options.homeDir);
   }
 
   exportState(): TokenLogIngesterState {
+    const now = Date.now();
     const completedArchives: CompletedArchive[] = [];
     for (const archive of this.completedArchives.values()) {
-      completedArchives.push({ fileId: archive.fileId, size: archive.size });
+      const { fileId, size, mtimeMs, parentLink } = archive;
+      completedArchives.push({ fileId, size, ...(mtimeMs !== undefined && { mtimeMs }), ...(parentLink && { parentLink }) });
     }
     return {
       version: 1,
       files: Array.from(this.files.values(), (file) => {
+        if (file.compacted || cursorCanRest(file, now)) return compactCursor(file);
         if (file.offset < file.size || file.partial) return structuredClone(file);
         const { source, sessionId, parentSessionId, cwd, model, effort, agyLeadingSystem,
           inputAt, lastTotal, lastCountTotal, pendingRecord, open, openInputAt } = file.parserState;
@@ -1633,7 +1675,7 @@ export class TokenLogIngester {
   importState(snapshot: unknown): void {
     const state = snapshot as Partial<TokenLogIngesterState> | null;
     if (state?.version !== 1 || !Array.isArray(state.files) || !Array.isArray(state.claudeCalls)) return;
-    const nextFiles = new Map<string, Cursor>();
+    const nextFiles = new Map<string, StoredCursor>();
     const nextArchives = new Map<string, CompletedArchiveEntry>();
     if (Array.isArray(state.completedArchives)) {
       for (const archive of state.completedArchives) {
@@ -1644,7 +1686,13 @@ export class TokenLogIngester {
           Number.isSafeInteger(archive.size) &&
           archive.size >= 0
         ) {
-          nextArchives.set(archive.fileId, { fileId: archive.fileId, size: archive.size });
+          nextArchives.set(archive.fileId, {
+            fileId: archive.fileId, size: archive.size,
+            mtimeMs: Number.isFinite(archive.mtimeMs) ? archive.mtimeMs : undefined,
+            parentLink: archive.parentLink?.source === "codex" &&
+              typeof archive.parentLink.sessionId === "string" && typeof archive.parentLink.parentSessionId === "string"
+              ? archive.parentLink : undefined,
+          });
         }
       }
     }
@@ -1665,10 +1713,25 @@ export class TokenLogIngester {
           fileId: entry.fileId,
           size: entry.size,
           stem: codexLogicalStem(entry.path),
+          mtimeMs: entry.mtimeMs,
+          parentLink: entry.parserState.parentSessionId ? {
+            source: entry.source, sessionId: entry.parserState.sessionId, parentSessionId: entry.parserState.parentSessionId,
+          } : undefined,
         });
         continue;
       }
-      const cloned = structuredClone(entry);
+      const { compacted, ...cloned } = structuredClone(entry);
+      if (compacted === true) {
+        nextFiles.set(fileKey(cloned), {
+          ...cloned, compacted: true, partial: null,
+          parserState: {
+            source: cloned.source,
+            sessionId: cloned.parserState.sessionId,
+            parentSessionId: cloned.parserState.parentSessionId ?? null,
+          },
+        });
+        continue;
+      }
       const file: Cursor = {
         ...cloned,
         parserState: {
@@ -1701,15 +1764,29 @@ export class TokenLogIngester {
   private async scan(options: TokenLogScanOptions): Promise<TokenLogScanResult> {
     const maxFiles = budget(options.maxFilesPerBatch, 40);
     const maxBytes = budget(options.maxBytesPerBatch, 8 * 1024 * 1024);
+    const now = Date.now();
+    const hotSince = new Date(now - DAY_MS).toISOString().slice(0, 10).replaceAll("-", "/");
+    const hotOnly = options.hotOnly && this.hotSince === hotSince && this.coldProgress?.status !== "scanning";
     const roots: TokenRootCoverage[] = [];
-    const discovered = new Map<string, { file: LogFile; coverage: TokenRootCoverage }>();
+    const coldRoots = hotOnly ? this.coldRoots : new Map<string, TokenRootCoverage>();
+    const discovered = new Map<string, { file: LogFile; coverage: TokenRootCoverage; cold: boolean }>();
     const discoveredArchiveIds = new Set<string>();
     for (const root of this.roots) {
-      const { files, coverage } = await scanLogRoot(root, { compressed: true });
+      const cached = coldRoots.get(root.path);
+      if (hotOnly && root.archived) {
+        if (cached) roots.push({ ...cached });
+        continue;
+      }
+      const { files, coverage } = await scanLogRoot(root, { compressed: true, hotSince: hotOnly ? hotSince : undefined });
       roots.push(coverage);
+      if (hotOnly && cached) coverage.files += cached.files;
+      const coldCoverage = { ...coverage, files: root.archived ? files.length : 0 };
+      if (!hotOnly) coldRoots.set(root.path, coldCoverage);
       for (const file of files) {
         const key = fileKey(file);
-        if (!discovered.has(key)) discovered.set(key, { file, coverage });
+        const cold = !hotOnly && !isHotPath(root, relative(root.path, dirname(file.path)).split(sep), hotSince);
+        if (cold && !root.archived) coldCoverage.files++;
+        if (!discovered.has(key)) discovered.set(key, { file, coverage, cold });
         if (isImmutableArchivePath(file.path)) discoveredArchiveIds.add(file.fileId);
       }
     }
@@ -1722,9 +1799,10 @@ export class TokenLogIngester {
     let changed = false;
     let processed = 0;
     let readBytes = 0;
-    const backfill: TokenLogScanResult["backfill"] = {
-      status: "scanning", files: ordered.length, filesDone: 0, bytes: 0, bytesDone: 0,
-    };
+    const progress = () => ({ status: "complete" as TokenLogScanResult["backfill"]["status"],
+      files: 0, filesDone: 0, bytes: 0, bytesDone: 0 });
+    const hotProgress = progress();
+    const coldProgress = hotOnly ? this.coldProgress ?? progress() : progress();
 
     const seenArchiveIds = new Set<string>();
     const archiveByStem = new Map<string, CompletedArchiveEntry>();
@@ -1732,7 +1810,7 @@ export class TokenLogIngester {
       if (archive.stem) archiveByStem.set(archive.stem, archive);
     }
 
-    const codexByStem = new Map<string, { key: string; cursor: Cursor }>();
+    const codexByStem = new Map<string, { key: string; cursor: StoredCursor }>();
     for (const [existingKey, existingCursor] of this.files) {
       if (existingCursor.source !== "codex") continue;
       const stem = codexLogicalStem(existingCursor.path);
@@ -1744,12 +1822,15 @@ export class TokenLogIngester {
       }
     }
 
-    for (const { file, coverage } of ordered) {
+    for (const { file, coverage, cold } of ordered) {
+      const backfill = cold ? coldProgress : hotProgress;
+      backfill.files++;
       const isArchive = isImmutableArchivePath(file.path);
       if (isArchive) {
         const completed = this.completedArchives.get(file.fileId);
-        if (completed && completed.size === file.size) {
+        if (completed && completed.size === file.size && (completed.mtimeMs === undefined || completed.mtimeMs === file.mtimeMs)) {
           if (!completed.stem) completed.stem = codexLogicalStem(file.path);
+          completed.mtimeMs ??= file.mtimeMs;
           seenArchiveIds.add(file.fileId);
           backfill.bytes += file.size;
           backfill.bytesDone += file.size;
@@ -1757,6 +1838,7 @@ export class TokenLogIngester {
           continue;
         }
         if (completed) {
+          if (completed.stem && archiveByStem.get(completed.stem) === completed) archiveByStem.delete(completed.stem);
           this.completedArchives.delete(file.fileId);
           changed = true;
         }
@@ -1772,12 +1854,13 @@ export class TokenLogIngester {
         }
         const rawMatch = file.source === "codex" ? codexByStem.get(stem) : undefined;
         if (
-          rawMatch &&
+          !completed && rawMatch &&
           rawMatch.cursor.offset >= rawMatch.cursor.size &&
           rawMatch.cursor.size > 0 &&
           !isImmutableArchivePath(rawMatch.cursor.path)
         ) {
-          const entry: CompletedArchiveEntry = { fileId: file.fileId, size: file.size, stem };
+          const entry: CompletedArchiveEntry = { fileId: file.fileId, size: file.size, stem, mtimeMs: file.mtimeMs,
+            parentLink: parentLinkOf(rawMatch.cursor.parserState) };
           this.completedArchives.set(file.fileId, entry);
           archiveByStem.set(stem, entry);
           seenArchiveIds.add(file.fileId);
@@ -1789,8 +1872,8 @@ export class TokenLogIngester {
           continue;
         }
         const archivedMatch = archiveByStem.get(stem);
-        if (archivedMatch && archivedMatch.size === file.size) {
-          const entry: CompletedArchiveEntry = { fileId: file.fileId, size: file.size, stem };
+        if (!completed && archivedMatch && archivedMatch.size === file.size) {
+          const entry: CompletedArchiveEntry = { ...archivedMatch, fileId: file.fileId, stem, mtimeMs: file.mtimeMs };
           this.completedArchives.set(file.fileId, entry);
           archiveByStem.set(stem, entry);
           seenArchiveIds.add(file.fileId);
@@ -1820,6 +1903,7 @@ export class TokenLogIngester {
             cursor = {
               ...prev,
               ...file,
+              ...(prev.compacted && (file.size > prev.offset || file.mtimeMs !== prev.mtimeMs) && { offset: 0 }),
             };
             this.files.set(key, cursor);
             if (!discovered.has(match.key)) this.files.delete(match.key);
@@ -1827,6 +1911,11 @@ export class TokenLogIngester {
             changed = true;
           }
         }
+      }
+      if (cursor?.compacted && (cursor.offset < file.size || cursor.mtimeMs !== file.mtimeMs)) {
+        this.files.delete(key);
+        cursor = undefined;
+        changed = true;
       }
       if (cursor) {
         if (file.source === "opencode") {
@@ -1848,7 +1937,7 @@ export class TokenLogIngester {
           changed = true;
         }
       }
-      if (cursor && file.source === "antigravity" && !cursor.parserState.parentSessionId) {
+      if (cursor && !cursor.compacted && file.source === "antigravity" && !cursor.parserState.parentSessionId) {
         const dbParent = agyParentMap.get(cursor.parserState.sessionId) ?? null;
         if (dbParent && dbParent !== cursor.parserState.sessionId) {
           cursor.parserState.parentSessionId = dbParent;
@@ -1863,7 +1952,7 @@ export class TokenLogIngester {
           changed = true;
         }
       }
-      if ((cursor?.offset ?? 0) < file.size && processed < maxFiles && readBytes < maxBytes) {
+      if (!cursor?.compacted && (cursor?.offset ?? 0) < file.size && processed < maxFiles && readBytes < maxBytes) {
         processed++;
         if (!cursor) {
           const parserState = createTokenParserState(file.source, file.path);
@@ -1925,7 +2014,8 @@ export class TokenLogIngester {
         if (isArchive && cursor.offset >= file.size) {
           this.files.delete(key);
           const stem = codexLogicalStem(file.path);
-          const entry: CompletedArchiveEntry = { fileId: file.fileId, size: file.size, stem };
+          const entry: CompletedArchiveEntry = { fileId: file.fileId, size: file.size, stem, mtimeMs: file.mtimeMs,
+            parentLink: parentLinkOf(cursor.parserState) };
           this.completedArchives.set(file.fileId, entry);
           archiveByStem.set(stem, entry);
           seenArchiveIds.add(file.fileId);
@@ -1938,7 +2028,7 @@ export class TokenLogIngester {
       if (offset >= file.size) backfill.filesDone++;
     }
     const unreadableRoot = roots.some((root) => root.error !== null);
-    if (!unreadableRoot) {
+    if (!hotOnly && !unreadableRoot) {
       for (const key of this.files.keys()) {
         if (!discovered.has(key)) {
           this.files.delete(key);
@@ -1958,7 +2048,15 @@ export class TokenLogIngester {
         parentLinksMap.set(`antigravity:${sessionId}`, { source: "antigravity", sessionId, parentSessionId });
       }
     }
-    for (const cursor of this.files.values()) {
+    for (const archive of this.completedArchives.values()) {
+      const link = archive.parentLink;
+      if (link) parentLinksMap.set(`${link.source}:${link.sessionId}`, link);
+    }
+    for (const [key, cursor] of this.files) {
+      if (!cursor.compacted && cursorCanRest(cursor, now)) {
+        this.files.set(key, compactCursor(cursor));
+        changed = true;
+      }
       const { source, sessionId, parentSessionId } = cursor.parserState;
       if (parentSessionId && sessionId && parentSessionId !== sessionId) {
         const key = `${source}:${sessionId}`;
@@ -1967,6 +2065,19 @@ export class TokenLogIngester {
         }
       }
     }
+    coldProgress.status = coldProgress.filesDone < coldProgress.files ? "scanning" : "complete";
+    if (!hotOnly) {
+      this.coldProgress = coldProgress;
+      this.coldRoots = coldRoots;
+      this.hotSince = hotSince;
+    }
+    const backfill = {
+      status: hotProgress.status,
+      files: hotProgress.files + coldProgress.files,
+      filesDone: hotProgress.filesDone + coldProgress.filesDone,
+      bytes: hotProgress.bytes + coldProgress.bytes,
+      bytesDone: hotProgress.bytesDone + coldProgress.bytesDone,
+    };
     backfill.status = backfill.files === 0 ? "empty"
       : backfill.filesDone < backfill.files ? "scanning" : "complete";
     const coverage = JSON.stringify({ roots, backfill });

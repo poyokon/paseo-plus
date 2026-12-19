@@ -110,6 +110,19 @@ export const watchLiveSpeedSubscription = defineSubscription({
   event: LiveSpeedSnapshotSchema,
 });
 
+export const LiveSpeedSummarySchema = z.object({
+  liveRate: nonNegNumber,
+  runningCount: nonNegInt,
+  waiting: z.boolean(),
+});
+export type LiveSpeedSummary = z.infer<typeof LiveSpeedSummarySchema>;
+
+export const watchLiveSpeedSummary = defineSubscription({
+  name: "livespeed.summary",
+  input: z.object({}),
+  event: LiveSpeedSummarySchema,
+});
+
 export interface LiveSpeedHeadlineRate {
   rate: number;
   mode: "live" | "idle";
@@ -160,7 +173,7 @@ export function isAgentActivelyOutputting(
 }
 
 export function resolveHeadlineRate(
-  snapshot: LiveSpeedSnapshot | null | undefined,
+  snapshot: Pick<LiveSpeedSnapshot, "agents" | "generatedAt"> & { now: Pick<LiveSpeedSnapshot["now"], "liveTokPerSec"> } | null | undefined,
 ): LiveSpeedHeadlineRate {
   if (!snapshot) return { rate: 0, mode: "idle" };
   let activeSum = 0;
