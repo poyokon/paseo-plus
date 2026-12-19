@@ -658,6 +658,10 @@ test("all 7 autopilot tools allow normal interactive sessions while rejecting ex
     resolveBotById: async (id) => (id === bot.id ? bot : id === otherBot.id ? otherBot : undefined),
     resolveBotForAgent: async (id) =>
       isActiveBotAgent(bot, id) ? bot : isActiveBotAgent(otherBot, id) ? otherBot : undefined,
+    isKnownBotAgent: async (id) =>
+      [bot, otherBot].some(
+        (entry) => entry.activeAgentId === id || Boolean(entry.threads?.some((thread) => thread.agentId === id)),
+      ),
     resolveActiveAgentForBot: async (id) => (id === bot.id ? bot : id === otherBot.id ? otherBot : undefined),
   };
   handlers.autopilot = {
@@ -729,9 +733,11 @@ test("all 7 autopilot tools allow normal interactive sessions while rejecting ex
     }
   }
 
-  // Ended Bot threads and deleted Bots are rejected across all 7 tools and never degrade to normal sessions.
+  // Ended Bot threads and deleted Bots are rejected across all 7 tools and never degrade to normal sessions
+  // (even when BOT_ID_METADATA_KEY is absent on an ended Bot thread).
   for (const agent of [
     { id: "bot-ended", workspaceId: "ws-bot-ended", metadata: { [BOT_ID_METADATA_KEY]: bot.id } },
+    { id: "bot-ended", workspaceId: "ws-bot-ended", metadata: {} },
     { id: "ghost-agent", workspaceId: "ws-ghost", metadata: { [BOT_ID_METADATA_KEY]: "deleted-bot" } },
   ]) {
     for (const [name, input] of samples) {
@@ -750,8 +756,9 @@ test("all 7 autopilot tools allow normal interactive sessions while rejecting ex
   }
   assert.deepEqual(launches, [{ sourceAgentId: "human-1", originBotId: undefined }]);
 
-  // Normal interactive sessions see Bot runs read-only in waiting/terminal inventory (for quick panels),
-  // hide Bot runs in session scope, and stay blocked from mutating Bot runs.
+  // Normal interactive sessions see Bot runs in waiting/terminal inventory (with revision for control),
+  // hide Bot runs in session scope, require explicit crossSession=true on factory_control,
+  // and can control/archive/discard Bot runs ONLY in verified manual user turns.
   const sessionRes = await invoke("factory_autopilot_status", { scope: "session" }, humanAgent);
   assert.equal(sessionRes.isError, undefined);
   const sessionParsed = JSON.parse(sessionRes.text ?? "{}") as { runs: Array<{ id: string }> };
@@ -759,8 +766,10 @@ test("all 7 autopilot tools allow normal interactive sessions while rejecting ex
 
   const waitingRes = await invoke("factory_autopilot_status", { scope: "waiting" }, humanAgent);
   assert.equal(waitingRes.isError, undefined);
-  const waitingParsed = JSON.parse(waitingRes.text ?? "{}") as { runs: Array<{ id: string; botOwned?: boolean }> };
-  assert.equal(waitingParsed.runs.find((run) => run.id === botRun.id)?.botOwned, true);
+  const waitingParsed = JSON.parse(waitingRes.text ?? "{}") as { runs: Array<{ id: string; revision?: number; botOwned?: boolean }> };
+  const waitingBotEntry = waitingParsed.runs.find((run) => run.id === botRun.id);
+  assert.equal(waitingBotEntry?.botOwned, true);
+  assert.equal(waitingBotEntry?.revision, botRun.revision);
 
   const terminalRes = await invoke("factory_autopilot_status", { scope: "terminal" }, humanAgent);
   assert.equal(terminalRes.isError, undefined);
@@ -769,16 +778,73 @@ test("all 7 autopilot tools allow normal interactive sessions while rejecting ex
 
   assert.equal((await invoke("factory_deploy_staging", { runId: botRun.id }, humanAgent)).isError, true);
   assert.equal((await invoke("factory_control", { runId: botRun.id, expectedRevision: botRun.revision, action: "pause" }, humanAgent)).isError, true);
-  assert.equal((await invoke("factory_archive_runs", { runIds: [botDoneRun.id] }, humanAgent)).isError, true);
-  assert.equal((await invoke("factory_discard_runs", { runIds: [botRun.id] }, humanAgent)).isError, true);
 
-  // Another Bot remains strictly isolated from the first Bot's runs across all scopes.
+  // Explicit cross-session control, archive, and discard succeed for a human supervisor in a manual turn.
+  assert.equal((await invoke("factory_control", {
+    runId: botRun.id, expectedRevision: botRun.revision, action: "accept", acceptMode: "push-pr", crossSession: true,
+  }, humanAgent)).isError, undefined);
+  assert.equal((await invoke("factory_archive_runs", { runIds: [botDoneRun.id] }, humanAgent)).isError, undefined);
+  assert.equal((await invoke("factory_discard_runs", { runIds: [botRun.id] }, humanAgent)).isError, undefined);
+
+  // Automated factory notifications block human supervisor cross-session writes.
+  const autoPaseo = {
+    agents: {
+      ref: () => ({
+        timeline: {
+          refetch: async () => ({ entries: [{ item: { type: "user_message", text: "[软件工厂｜待验收] runId=bot-1" } }] }),
+        },
+      }),
+    },
+  };
+  const invokeAuto = (tool: string, input: unknown, agent: Record<string, unknown>) =>
+    tools.find(({ name }) => name === tool)!.execute(input, { agent, paseo: autoPaseo } as unknown as AgentToolContext);
+  assert.equal((await invokeAuto("factory_control", {
+    runId: botRun.id, expectedRevision: botRun.revision, action: "accept", crossSession: true,
+  }, humanAgent)).isError, true);
+  assert.equal((await invokeAuto("factory_archive_runs", { runIds: [botDoneRun.id] }, humanAgent)).isError, true);
+  assert.equal((await invokeAuto("factory_discard_runs", { runIds: [botRun.id] }, humanAgent)).isError, true);
+
+  // Another Bot remains strictly isolated from the first Bot's runs across all scopes and write tools.
   const otherBotAgent = { id: "other-bot-active", workspaceId: "ws-other-bot", metadata: { [BOT_ID_METADATA_KEY]: otherBot.id } };
   for (const scope of ["session", "waiting", "terminal"] as const) {
     const res = await invoke("factory_autopilot_status", { scope }, otherBotAgent);
     assert.equal(res.isError, undefined);
     const parsed = JSON.parse(res.text ?? "{}") as { runs: Array<{ id: string }> };
     assert.equal(parsed.runs.some((run) => run.id === botRun.id || run.id === botDoneRun.id), false, `other Bot must not see bot runs in scope=${scope}`);
+  }
+  assert.equal((await invoke("factory_control", {
+    runId: botRun.id, expectedRevision: botRun.revision, action: "accept", crossSession: true,
+  }, otherBotAgent)).isError, true);
+  assert.equal((await invoke("factory_archive_runs", { runIds: [botDoneRun.id] }, otherBotAgent)).isError, true);
+  assert.equal((await invoke("factory_discard_runs", { runIds: [botRun.id] }, otherBotAgent)).isError, true);
+
+  // Defense-in-depth inside FactoryRunner.handleConversationAction rejects ended Bot threads even with crossSessionSupervisor=true.
+  const dir = await mkdtemp(join(tmpdir(), "bot-ended-cross-"));
+  const tempStore = new FactoryStore(join(dir, "runs.json"));
+  await tempStore.save([botRun]);
+  const seededRunner = new FactoryRunner({
+    store: tempStore,
+    settings: async () => DEFAULT_FACTORY_SETTINGS,
+    bots: handlers.bots,
+  });
+  try {
+    await assert.rejects(
+      seededRunner.handleConversationAction(
+        {
+          runId: botRun.id,
+          expectedRevision: botRun.revision,
+          originAgentId: "bot-ended",
+          originWorkspaceId: "ws-bot-ended",
+          action: "pause",
+          crossSessionSupervisor: true,
+        },
+        paseo as never,
+      ),
+      /跨会话控制仅限普通人工主管会话/,
+    );
+  } finally {
+    await seededRunner.close();
+    await rm(dir, { recursive: true, force: true });
   }
 
   await runner.close();
