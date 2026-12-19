@@ -485,27 +485,27 @@ export default function contribute(client: PluginClientContext) {
   });
   const removeReplySlashCommand = client.addSlashCommand({
     name: "reply",
-    description: "在当前会话启用结构化回复卡片协议，长回复将以可折叠分块卡片呈现",
+    description: "在当前会话启用结构化回复，长回复分区默认展开，可手动折叠",
     argumentHint: "[补充说明]",
     context: "agent",
     async onSubmit({ args, paseo, agent }) {
       const trimmed = args.trim();
       const prompt = trimmed
-        ? `${RICH_REPLY_SYSTEM_PROMPT}\n\n从现在起，当回复较长或包含多部分分析时，请先用一句纯文本给出直接结论，再按上述 \`\`\`reply JSON 格式输出结构化卡片。\n\n${trimmed}`
-        : `${RICH_REPLY_SYSTEM_PROMPT}\n\n请简短确认；从现在起，仅在回复较长或包含多部分分析时先写一句纯文本结论，再附 \`\`\`reply JSON 卡片，短回复保持普通文本。`;
+        ? `${RICH_REPLY_SYSTEM_PROMPT}\n\n请从现在起遵循上述结构化回复规则。\n\n${trimmed}`
+        : `${RICH_REPLY_SYSTEM_PROMPT}\n\n请简短确认，并从现在起遵循上述结构化回复规则。`;
       await paseo.agents.ref(agent.id).send(prompt);
     },
   });
   const removeChoicesSlashCommand = client.addSlashCommand({
     name: "choices",
-    description: "在当前会话启用快捷选项卡片协议，后续选项提示可直接点击回复",
+    description: "在当前会话启用快捷选项，待选项集中在消息末尾的可点击卡片",
     argumentHint: "[补充说明]",
     context: "agent",
     async onSubmit({ args, paseo, agent }) {
       const trimmed = args.trim();
       const prompt = trimmed
-        ? `${QUICK_CHOICES_SYSTEM_PROMPT}\n\n从现在起，当需要我做方案选择或回答结构化问题时，请按上述 \`\`\`choices JSON 格式输出可点击选项。\n\n${trimmed}`
-        : `${QUICK_CHOICES_SYSTEM_PROMPT}\n\n请简短确认；从现在起，仅当需要我做方案选择或回答结构化问题时，在回复末尾附上 \`\`\`choices JSON 块。`;
+        ? `${QUICK_CHOICES_SYSTEM_PROMPT}\n\n请从现在起遵循上述快捷选项规则。\n\n${trimmed}`
+        : `${QUICK_CHOICES_SYSTEM_PROMPT}\n\n请简短确认，并从现在起遵循上述快捷选项规则。`;
       await paseo.agents.ref(agent.id).send(prompt);
     },
   });
