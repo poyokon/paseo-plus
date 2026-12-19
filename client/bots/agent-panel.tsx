@@ -9,10 +9,10 @@ import { Button, Notice } from "../ui/primitives";
 import { font } from "../ui/tokens";
 import { BotEditorModal } from "./bot-editor-modal";
 import { HandoffModal } from "./handoff-modal";
-import { botRuns, useBotAgent } from "./inbox-pane";
+import { botRuns, useBotAgent } from "./identity";
 import { InspectorPane } from "./inspector-pane";
 import { formatBotRpcError, transitionBotRuntime } from "./model";
-import { BOTS_SCREEN_ID, openBotThread } from "./sidebar-section";
+import { BOTS_SCREEN_ID } from "./sidebar-section";
 import { useBotHandle, useBots } from "./store";
 import type { BotHandle } from "./timeline";
 
@@ -81,8 +81,9 @@ function useAgentDetail(handle: BotHandle | null) {
   return { ...useSyncExternalStore(store.subscribe, store.read, store.read), retry: store.retry };
 }
 
-export function BotAgentPanel({ params, theme, host, navigation, openScreen, workspaceLayout }: PluginAgentPanelProps &
-  Pick<PluginClientContext, "openScreen" | "workspaceLayout">) {
+export function BotAgentPanel({ params, theme, host, navigation, openScreen }: PluginAgentPanelProps &
+  Pick<PluginClientContext, "openScreen"> &
+  Partial<Pick<PluginClientContext, "workspaceLayout">>) {
   const store = useBots();
   const feed = useFactoryFeed();
   const [modal, setModal] = useState<{ kind: "edit" } | { kind: "handoff"; agentId: string } | null>(null);
@@ -127,7 +128,7 @@ export function BotAgentPanel({ params, theme, host, navigation, openScreen, wor
       const result = await store.createThread({ id: bot.id });
       if (open) {
         try {
-          openBotThread(result, host.id, open, workspaceLayout);
+          open(result.agentId, host.id);
         } catch {
           setThreadActionError("已创建新话题，请在线程标签中打开。");
         }
@@ -157,12 +158,6 @@ export function BotAgentPanel({ params, theme, host, navigation, openScreen, wor
       <View style={{ borderBottomWidth: 1, borderBottomColor: theme.colors.border }}>
         <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ flexGrow: 0 }}
           contentContainerStyle={{ flexDirection: "row", alignItems: "center", gap: 4, paddingHorizontal: 8, paddingVertical: 6 }}>
-          <Button theme={theme} size="sm" variant="ghost" icon="LayoutGrid" label="管理台"
-            accessibilityLabel="打开 Bot 管理台"
-            onPress={() => openScreen({ screenId: BOTS_SCREEN_ID, params: { view: "manage" } })} />
-          <Button theme={theme} size="sm" variant="ghost" icon="MessageSquare" label="聊天室"
-            accessibilityLabel="在独立聊天室打开"
-            onPress={() => openScreen({ screenId: BOTS_SCREEN_ID, params: { botId: bot.id, view: "chatroom" } })} />
           <Button theme={theme} size="sm" variant="ghost" icon="Plus" label="新话题"
             accessibilityLabel="新建并发话题" busy={creatingThread}
             disabled={creatingThread || openThreads.length >= BOT_MAX_OPEN_THREADS}
@@ -175,6 +170,9 @@ export function BotAgentPanel({ params, theme, host, navigation, openScreen, wor
               setThreadActionError(null);
               setModal({ kind: "handoff", agentId: handoffTargetId });
             }} />
+          <Button theme={theme} size="sm" variant="ghost" icon="LayoutGrid" label="管理台"
+            accessibilityLabel="打开 Bot 管理台"
+            onPress={() => openScreen({ screenId: BOTS_SCREEN_ID })} />
         </ScrollView>
       </View>
       {navigationError && <View style={{ paddingHorizontal: 10, paddingTop: 8 }}>
@@ -214,7 +212,7 @@ export function BotAgentPanel({ params, theme, host, navigation, openScreen, wor
           const result = await store.handoff(input);
           if (open) {
             try {
-              openBotThread(result, host.id, open, workspaceLayout);
+              open(result.agentId, host.id);
             } catch {
               setNavigationError(true);
             }
@@ -223,7 +221,7 @@ export function BotAgentPanel({ params, theme, host, navigation, openScreen, wor
         }} />}
     </> : <View style={{ padding: 14, gap: 10, alignItems: "flex-start" }}>
       <Text style={{ color: theme.colors.foregroundMuted, fontSize: font.body, lineHeight: 20 }}>
-        当前会话尚未绑定 Bot。收编后可配置固定人设、长期记忆与定时巡检，并在独立聊天室中统一管理。
+        当前会话尚未绑定 Bot。收编后可配置固定人设、长期记忆与定时巡检，并在侧边栏 Bots 分区中统一管理。
       </Text>
       <Button theme={theme} label="收编当前会话为 Bot" icon="Bot" disabled={store.hostId !== host.id}
         onPress={() => openScreen({ screenId: BOTS_SCREEN_ID, params: { action: "adopt", agentId: params.agentId } })} />

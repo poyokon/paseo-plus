@@ -5,10 +5,11 @@ import { registerLocalTs } from "../../test-support/local-ts.mjs";
 const loader = registerLocalTs();
 after(() => loader.deregister());
 const {
-  BOT_ACTION_LABELS, BOT_AUTONOMY_LABELS, botOnlyWorkspaceKeys, botOwnerIds, botProjectDisplayName, botStatus,
-  buildBotProjectDisplayNameIndex, formatBotRpcError, formatUtcOffsetLabel, idleAdoptionBots, isAdoptable,
-  isVisibleUnarchivedAgent, localClockToUtc, newBotDraft, normalizeProviderId, resolveBotProjectDisplayName, sortBots,
-  threadDisplayTitle, transitionBotRuntime, utcClockToLocal,
+  BOT_ACTION_LABELS, BOT_AUTONOMY_LABELS, aggregateBotSignals, botAgentIndicator, botOnlyWorkspaceKeys, botOwnerIds,
+  botProjectDisplayName, botStatus, buildBotProjectDisplayNameIndex, formatBotRpcError, formatUtcOffsetLabel,
+  idleAdoptionBots, isAdoptable, isBotAgentUnread, isDedicatedBotProject, isVisibleUnarchivedAgent, localClockToUtc,
+  newBotDraft, normalizeProviderId, resolveBotProjectDisplayName, sortBots, threadDisplayTitle, transitionBotRuntime,
+  utcClockToLocal,
 } = await import("./model");
 const { BOT_DEFAULT_ACTIONS, BOT_ID_METADATA_KEY, botRecordSchema } = await import("../../shared/bots");
 
@@ -346,4 +347,200 @@ test("botProjectDisplayName maps dedicated Bot projects under bots/, disambiguat
     botProjectDisplayName({ hostId, displayName: "paseo-plus", rootPath: "/srv/repos/paseo-plus" }, bots, hostId),
     "paseo-plus",
   );
+});
+
+test("isDedicatedBotProject matches Bot workspaces even when displayName contains slashes and rejects unrelated paths or hosts", () => {
+  const bots = [
+    { id: "bot-aming-poyokon", name: "阿明" },
+    { id: "bot_dup111aa", name: "助手" },
+    { id: "bot_dup222bb", name: "助手" },
+  ];
+  const hostId = "host-1";
+  const defaultIndex = buildBotProjectDisplayNameIndex(bots);
+  const customIndex = buildBotProjectDisplayNameIndex(bots, "/srv/custom-bots/");
+
+  assert.equal(
+    isDedicatedBotProject(
+      { hostId, displayName: "bots/阿明", rootPath: "/srv/data/bot-workspaces/bot-aming-poyokon" },
+      defaultIndex,
+      hostId,
+    ),
+    true,
+  );
+  assert.equal(
+    isDedicatedBotProject(
+      { hostId, displayName: "poyokon/阿明", rootPath: "/srv/data/bot-workspaces/bot-aming-poyokon///" },
+      defaultIndex,
+      hostId,
+    ),
+    true,
+  );
+  assert.equal(
+    isDedicatedBotProject(
+      { hostId, displayName: "bot-aming-poyokon", rootPath: "C:\\data\\bot-workspaces\\bot-aming-poyokon\\" },
+      defaultIndex,
+      hostId,
+    ),
+    true,
+  );
+  assert.equal(
+    isDedicatedBotProject(
+      { hostId, displayName: "bots/阿明", rootPath: "/srv/custom-bots/bot-aming-poyokon/" },
+      customIndex,
+      hostId,
+    ),
+    true,
+  );
+  assert.equal(
+    isDedicatedBotProject(
+      { hostId, displayName: "bots/阿明", rootPath: "/srv/data/bot-workspaces/bot-aming-poyokon" },
+      customIndex,
+      hostId,
+    ),
+    true,
+  );
+  assert.equal(
+    isDedicatedBotProject(
+      { hostId, displayName: "bot-aming-poyokon", rootPath: "" },
+      defaultIndex,
+      hostId,
+    ),
+    true,
+  );
+  assert.equal(
+    isDedicatedBotProject(
+      { hostId, displayName: "bots/阿明", rootPath: "   " },
+      defaultIndex,
+      hostId,
+    ),
+    true,
+  );
+  assert.equal(
+    isDedicatedBotProject(
+      { hostId, displayName: "bots/助手 (bot_dup1)", rootPath: null },
+      defaultIndex,
+      hostId,
+    ),
+    true,
+  );
+
+  assert.equal(
+    isDedicatedBotProject(
+      { hostId, displayName: "bots/阿明", rootPath: "/srv/other/path" },
+      defaultIndex,
+      hostId,
+    ),
+    false,
+  );
+  assert.equal(
+    isDedicatedBotProject(
+      { hostId, displayName: "bot-aming-poyokon", rootPath: "/srv/other/path" },
+      defaultIndex,
+      hostId,
+    ),
+    false,
+  );
+  assert.equal(
+    isDedicatedBotProject(
+      { hostId, displayName: "bots/阿明", rootPath: "/srv/data/my-bot-workspaces/bot-aming-poyokon" },
+      defaultIndex,
+      hostId,
+    ),
+    false,
+  );
+  assert.equal(
+    isDedicatedBotProject(
+      { hostId, displayName: "bots/阿明", rootPath: "/srv/custom-bots/nested/bot-aming-poyokon" },
+      customIndex,
+      hostId,
+    ),
+    false,
+  );
+  assert.equal(
+    isDedicatedBotProject(
+      { hostId, displayName: "bots/阿明", rootPath: "/srv/data/bot-workspaces/unknown-bot" },
+      defaultIndex,
+      hostId,
+    ),
+    false,
+  );
+  assert.equal(
+    isDedicatedBotProject(
+      { hostId, displayName: "bots/阿明", rootPath: "/" },
+      defaultIndex,
+      hostId,
+    ),
+    false,
+  );
+  assert.equal(
+    isDedicatedBotProject(
+      { hostId: "host-2", displayName: "bots/阿明", rootPath: "/srv/data/bot-workspaces/bot-aming-poyokon" },
+      defaultIndex,
+      hostId,
+    ),
+    false,
+  );
+  assert.equal(
+    isDedicatedBotProject(
+      { hostId, displayName: "bots/阿明", rootPath: "/srv/data/bot-workspaces/bot-aming-poyokon" },
+      defaultIndex,
+      null,
+    ),
+    false,
+  );
+  assert.equal(
+    isDedicatedBotProject(
+      { hostId, displayName: "paseo-plus", rootPath: "" },
+      defaultIndex,
+      hostId,
+    ),
+    false,
+  );
+  assert.equal(
+    isDedicatedBotProject(
+      { hostId, displayName: "bots/阿明", rootPath: "/srv/data/bot-workspaces/bot-aming-poyokon" },
+      buildBotProjectDisplayNameIndex([]),
+      hostId,
+    ),
+    false,
+  );
+});
+
+test("botAgentIndicator and aggregateBotSignals prioritize permission > error > running > idle > muted and count unread threads", () => {
+  assert.deepEqual(botAgentIndicator({ status: "running", attentionReason: "permission" }), { label: "待审批", tone: "warning" });
+  assert.deepEqual(botAgentIndicator({ status: "error", attentionReason: null }), { label: "在线，有错误", tone: "danger" });
+  assert.deepEqual(botAgentIndicator({ status: "running" }), { label: "运行中", tone: "info" });
+  assert.deepEqual(botAgentIndicator({ status: "initializing" }), { label: "运行中", tone: "info" });
+  assert.deepEqual(botAgentIndicator({ status: "idle" }), { label: "空闲", tone: "success" });
+  assert.deepEqual(botAgentIndicator({ status: "closed" }), { label: "待命", tone: "muted" });
+  assert.deepEqual(botAgentIndicator(null), { label: "待命", tone: "muted" });
+
+  assert.deepEqual(aggregateBotSignals([]), { label: "待命", tone: "muted", unreadCount: 0 });
+  assert.deepEqual(
+    aggregateBotSignals([{ tone: "muted", unread: false }, { tone: "success", unread: true }]),
+    { label: "空闲", tone: "success", unreadCount: 1 },
+  );
+  assert.deepEqual(
+    aggregateBotSignals([{ tone: "success", unread: true }, { tone: "info", unread: true }]),
+    { label: "运行中", tone: "info", unreadCount: 2 },
+  );
+  assert.deepEqual(
+    aggregateBotSignals([{ tone: "info", unread: false }, { tone: "danger", unread: true }]),
+    { label: "在线，有错误", tone: "danger", unreadCount: 1 },
+  );
+  assert.deepEqual(
+    aggregateBotSignals([{ tone: "danger", unread: false }, { tone: "warning", unread: true }]),
+    { label: "待审批", tone: "warning", unreadCount: 1 },
+  );
+});
+
+test("isBotAgentUnread relies on live Paseo requiresAttention and excludes closed or background agents", () => {
+  assert.equal(isBotAgentUnread({ status: "idle", requiresAttention: true, background: false }), true);
+  assert.equal(isBotAgentUnread({ status: "running", requiresAttention: true, background: false }), true);
+  assert.equal(isBotAgentUnread({ status: "error", requiresAttention: true, background: false }), true);
+  assert.equal(isBotAgentUnread({ status: "idle", requiresAttention: false, background: false }), false);
+  assert.equal(isBotAgentUnread({ status: "closed", requiresAttention: true, background: false }), false);
+  assert.equal(isBotAgentUnread({ status: "idle", requiresAttention: true, background: true }), false);
+  assert.equal(isBotAgentUnread(null), false);
+  assert.equal(isBotAgentUnread(undefined), false);
 });

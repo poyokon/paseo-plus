@@ -6,7 +6,7 @@ const loader = registerLocalTs();
 after(() => loader.deregister());
 const {
   BOT_DEFAULT_ACTIONS, BOT_MAX_OPEN_THREADS, allowsBotProject, botAvatarSchema, botDraftSchema, botIdSchema,
-  botProviderModel, botThreadRefSchema, botsDeviceSettings, botsSettings, botRecordSchema, closeBotThreadRpc, createBotThreadRpc,
+  botProviderModel, botThreadRefSchema, botsSettings, botRecordSchema, closeBotThreadRpc, createBotThreadRpc,
   getOpenBotThreads, handoffBotThreadRpc, isActiveBotAgent, isOpenBotThread, markBotReadRpc, renameBotThreadRpc,
   selectBotThreadRpc, updateBotRpc, adoptBotAgentRpc,
 } = await import("./bots");
@@ -53,10 +53,6 @@ test("validates avatar and safe IDs, project scopes, provider selection", () => 
 test("Bot settings default to native conversation and automatic project placement", () => {
   assert.deepEqual(botsSettings.schema.parse({}), {
     openMode: "native", projectMode: "per_bot", workspaceRoot: "", projectId: null,
-  });
-  assert.equal(botsDeviceSettings.scope, "device");
-  assert.deepEqual(botsDeviceSettings.schema.parse({}), {
-    hideToolCalls: false,
   });
 });
 

@@ -18,18 +18,6 @@ export const botsSettings = defineSettings({
 export const DEFAULT_BOTS_SETTINGS = botsSettings.schema.parse({});
 export type BotsSettingsValues = typeof DEFAULT_BOTS_SETTINGS;
 
-export const botsDeviceSettings = defineSettings({
-  id: "bots-device",
-  scope: "device",
-  version: 1,
-  schema: z.object({
-    hideToolCalls: z.boolean().default(false),
-  }),
-});
-
-export const DEFAULT_BOTS_DEVICE_SETTINGS = botsDeviceSettings.schema.parse({});
-export type BotsDeviceSettingsValues = typeof DEFAULT_BOTS_DEVICE_SETTINGS;
-
 export const BOT_ID_METADATA_KEY = "paseo-plus.bot-id";
 export const BOT_TOPIC_WORKSPACE_METADATA_KEY = "paseo-plus.bot-topic-workspace";
 export const BOT_HANDOFF_METADATA_KEY = "paseo-plus.bot-handoff";

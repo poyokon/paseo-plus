@@ -68,7 +68,7 @@ const {
 
 const { FACTORY_RUN_LABEL, FACTORY_SLOT_LABEL, FACTORY_WORKSPACE_OWNER_KEY } = factoryShared;
 
-const { DEFAULT_SIDEBAR_VIEW_SETTINGS, sidebarViewSettingsSchema } = shared;
+const { DEFAULT_SIDEBAR_VIEW_SETTINGS, sidebarViewSettings, sidebarViewSettingsSchema } = shared;
 
 test("parseProjectGroup splits multi-level / prefixes and sends unprefixed projects to 未分组", () => {
   assert.deepEqual(
@@ -1170,10 +1170,60 @@ test("device settings schema defaults and collapse helpers work cleanly", () => 
     groupingMode: "path",
     hideEmptyProjects: false,
   });
-  assert.equal(legacyParsed.hideBotThreads, false);
-  assert.equal(areSidebarSettingsEqual(legacyParsed, { ...legacyParsed, hideBotThreads: true }), false);
+  assert.equal(legacyParsed.hideBotThreads, true);
+  assert.equal(areSidebarSettingsEqual(legacyParsed, { ...legacyParsed, hideBotThreads: false }), false);
   assert.equal(legacyParsed.showDiffStat, true);
   assert.equal(legacyParsed.factoryRunningSectionCollapsed, false);
+});
+
+test("sidebarViewSettings v2 migration defaults hideBotThreads to true while preserving v1 preferences and keeping v2 untouched", () => {
+  assert.equal(sidebarViewSettings.version, 2);
+  assert.equal(typeof sidebarViewSettings.migrate, "function");
+
+  const v1Settings = {
+    groupingMode: "path" as const,
+    collapsedGroups: ["path:/srv/dev"],
+    collapsedProjects: ["proj-1"],
+    hideEmptyProjects: false,
+    emptySectionExpanded: true,
+    unreadSectionCollapsed: true,
+    runningSectionCollapsed: true,
+    factoryRunningSectionCollapsed: true,
+    recentSectionCollapsed: true,
+    hideBotThreads: false,
+    showDiffStat: false,
+  };
+  const migratedV1 = sidebarViewSettings.migrate!(v1Settings, 1);
+  assert.equal(v1Settings.hideBotThreads, false);
+  assert.deepEqual(sidebarViewSettingsSchema.parse(migratedV1), {
+    ...v1Settings,
+    hideBotThreads: true,
+  });
+
+  const v1Partial = {
+    groupingMode: "path" as const,
+    collapsedGroups: ["path:/srv/ops"],
+    hideEmptyProjects: false,
+    hideBotThreads: false,
+  };
+  const migratedPartial = sidebarViewSettingsSchema.parse(sidebarViewSettings.migrate!(v1Partial, 1));
+  assert.equal(migratedPartial.groupingMode, "path");
+  assert.deepEqual(migratedPartial.collapsedGroups, ["path:/srv/ops"]);
+  assert.equal(migratedPartial.hideEmptyProjects, false);
+  assert.equal(migratedPartial.hideBotThreads, true);
+  assert.equal(migratedPartial.showDiffStat, true);
+
+  const v2Settings = {
+    ...v1Settings,
+    hideBotThreads: false,
+  };
+  const keptV2 = sidebarViewSettings.migrate!(v2Settings, 2);
+  assert.deepEqual(sidebarViewSettingsSchema.parse(keptV2), v2Settings);
+  assert.equal(sidebarViewSettingsSchema.parse(keptV2).hideBotThreads, false);
+
+  assert.equal(sidebarViewSettings.migrate!(null, 1), null);
+  assert.deepEqual(sidebarViewSettings.migrate!(["invalid"], 1), ["invalid"]);
+  assert.equal(sidebarViewSettings.migrate!("invalid", 1), "invalid");
 });
 
 test("buildSidebarProjection builds recursive multi-level folder trees, bubbles status/counts, and classifies idle status per top-level category", () => {

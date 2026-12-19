@@ -17,7 +17,7 @@ export const sidebarViewSettingsSchema = z.object({
   runningSectionCollapsed: z.boolean().default(false),
   factoryRunningSectionCollapsed: z.boolean().default(false),
   recentSectionCollapsed: z.boolean().default(false),
-  hideBotThreads: z.boolean().default(false),
+  hideBotThreads: z.boolean().default(true),
   showDiffStat: z.boolean().default(true),
 });
 
@@ -33,13 +33,26 @@ export const DEFAULT_SIDEBAR_VIEW_SETTINGS: SidebarViewSettings = {
   runningSectionCollapsed: false,
   factoryRunningSectionCollapsed: false,
   recentSectionCollapsed: false,
-  hideBotThreads: false,
+  hideBotThreads: true,
   showDiffStat: true,
 };
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
 
 export const sidebarViewSettings = defineSettings({
   id: SIDEBAR_VIEW_SETTINGS_ID,
   scope: "device",
-  version: 1,
+  version: 2,
   schema: sidebarViewSettingsSchema,
+  migrate(values, fromVersion) {
+    if (fromVersion < 2 && isPlainRecord(values)) {
+      return {
+        ...values,
+        hideBotThreads: true,
+      };
+    }
+    return values;
+  },
 });
