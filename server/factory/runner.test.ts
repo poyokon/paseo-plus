@@ -15224,6 +15224,41 @@ test("controlRun retry on failed run tolerates archived prior-slot workers whose
   assert.equal(ready.status, "ready");
 });
 
+async function routeContext(requirement: string, acceptance: string[], plan: Partial<NonNullable<FactoryRun["plan"]>> = {}) {
+  const { run, at } = effortCase();
+  run.requirement = requirement;
+  run.plan = { ...run.plan!, acceptance, ...plan };
+  const { decision } = await routeSlot(run, "builder", routingProfiles, DEFAULT_FACTORY_SETTINGS,
+    { providers: routingHost() } as unknown as PaseoApi, Date.parse(at));
+  return [decision.role, decision.complexity, decision.effort];
+}
+
+test("routing protects sensitive acceptance criteria even when the requirement sounds routine", async () => {
+  const requirement = "修复导出条件";
+  assert.deepEqual(await routeContext(requirement, ["导出格式正确"]), ["开发", "routine", "medium"]);
+  for (const criterion of ["普通用户不能导出其他租户的数据，管理员按权限导出", "不得绕过权限校验", "禁止跨租户访问"]) {
+    assert.deepEqual(await routeContext(requirement, ["导出格式正确", criterion]), ["主程", "routine", "medium"], criterion);
+  }
+  assert.deepEqual(await routeContext(requirement, ["并发请求时结果一致"]), ["主程", "complex", "high"]);
+});
+
+test("routing ignores explicit scope exclusions without discarding positive or structured risks", async () => {
+  const ui = "仅调整帮助按钮间距";
+  const excluded = ui + "，不涉及权限或数据库迁移";
+  const frontend = ["前端", "routine", "high"];
+  assert.deepEqual(await routeContext(excluded, ["间距一致"]), frontend);
+  assert.deepEqual(await routeContext(ui, ["不涉及权限、支付和数据库迁移"]), frontend);
+  assert.deepEqual(await routeContext(ui, ["No changes to permissions or database migrations."]), frontend);
+  const protectedRoute = ["主程", "routine", "medium"];
+  assert.deepEqual(await routeContext(excluded, ["无权限时不得展示"]), protectedRoute);
+  assert.deepEqual(await routeContext(ui + "，不能不涉及权限", []), protectedRoute);
+  assert.deepEqual(await routeContext(ui, ["不涉及", "权限校验通过"]), protectedRoute);
+  assert.deepEqual(await routeContext(ui + "，不涉及迁移但必须鉴权", []), protectedRoute);
+  assert.deepEqual(await routeContext(excluded, [], { riskLevel: "high" }), protectedRoute);
+  assert.deepEqual(await routeContext(ui + "，不涉及权限，但需要数据库迁移", []), ["主程", "complex", "high"]);
+  assert.deepEqual(await routeContext(excluded, [], { complexity: "critical" }), ["主程", "critical", "xhigh"]);
+});
+
 test("guarded routing never silently downgrades protected tasks when the lead is unavailable", async () => {
   const { run, at } = effortCase();
   const profiles = routingProfiles.filter(p => p.name !== "主程");

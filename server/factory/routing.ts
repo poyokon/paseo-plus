@@ -12,13 +12,22 @@ function normalizeEffort(value?: string | null): string | null {
 
 const planning = /多仓|跨仓|跨模块|架构重构|架构调整|重大架构|critical architecture|cross[- ](?:repo|module)|redesign architecture/i;
 const complex = /状态机|并发|竞态|幂等|分布式|迁移|一致性|死锁|race condition|concurren|migration|deadlock/i;
-const sensitive = /权限|生产数据|不可逆|鉴权|授权机制|支付|凭据|authentication|authorization|production data|payment/i;
+const sensitive = /权限|越权|未授权|跨租户|其他租户|生产数据|不可逆|鉴权|授权机制|支付|凭据|authentication|authorization|production data|payment|\bpermissions?\b|cross[- ]tenant|tenant isolation/i;
 const ui = /前端|组件|布局|样式|按钮|配色|弹窗|css\b|frontend|\bUI\b/i;
 const nonUi = /后端|接口|数据库|服务端|协议|\b(api|backend|database|server)\b/i;
 
+const scopeExclusion = /(?<![不非未能得])(?:不涉及|不包含|不触及|不修改|无需改动|无需修改)|\b(?:no changes to|does not involve|without changing)\b/;
+const excludableTopic = /权限(?:校验|控制)?|鉴权|授权机制|支付|凭据|生产数据|跨租户|数据库迁移|数据库|迁移|后端|接口|跨模块|跨仓|并发|permissions?|authorization|authentication|payments?|production data|cross[- ]tenant|tenant isolation|(?:database )?migrations?|database|backend|api/;
+const excludedTopics = new RegExp(
+  String.raw`(?:${scopeExclusion.source})[ \t]*(?:${excludableTopic.source})` +
+  String.raw`(?:[ \t]*(?:、|和|或|及|与|/|\band\b|\bor\b)[ \t]*(?:${excludableTopic.source}))*(?=$|[\s，。；、,.;）)]|但|且|而)`,
+  "gi",
+);
+
 export function classifyTask(run: FactoryRun) {
-  const text = [run.requirement, run.plan?.summary, ...(run.plan?.steps ?? []), ...(run.plan?.affectedAreas ?? []),
-    run.planNote, ...Object.values(run.planAnswers), ...run.confirmedConstraints].join("\n");
+  const text = [run.requirement, run.plan?.summary, ...(run.plan?.steps ?? []),
+    ...(run.plan?.acceptance ?? []), ...(run.plan?.affectedAreas ?? []), run.planNote,
+    ...Object.values(run.planAnswers), ...run.confirmedConstraints].join("\n").replace(excludedTopics, " ");
   const architecture = isMultiRepoRun(run) || run.plan?.taskKind === "architecture" || planning.test(text);
   const difficulty = run.plan?.complexity;
   const complexity: FactoryDispatch["complexity"] =
