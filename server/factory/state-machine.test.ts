@@ -2026,3 +2026,45 @@ test("applyExternalPrSync updates single/multi-repo PR states idempotently witho
   assert.equal(merged.events.at(-1)?.kind, "pr_merged_externally");
   assert.ok(merged.events.at(-1)?.detail.includes("不一致"));
 });
+
+test("advisor rework must hand over to independent review even at zero or exhausted rework budget", () => {
+  for (const [maxRework, reworkRound] of [[2, 0], [0, 0], [2, 2]]) {
+    const run = toBuildReadyForReview({ maxRework });
+    run.reworkRound = reworkRound;
+    const id = "1d6bb866-1367-465d-ac44-aa0631e2072c";
+    run.slotExecution = {
+      id, agentId: "advisor", slot: "reviewer", workspaceId: run.workspaceId,
+      requirementRevision: 1, reworkRound, received: false,
+    };
+    run.dispatches = [{
+      executionId: id, agentId: "advisor", slot: "reviewer", advisory: true, requirementRevision: 1,
+      reworkRound, profileId: "a", role: "顾问", provider: "antigravity", model: "opus",
+      modeId: "plan", effort: "high", observedModel: "opus", observedEffort: "high",
+      reason: "critical", complexity: "critical", quotaPct: null, startedAt: T4,
+    }];
+    const advice = makeReview({
+      verdict: "rework", blockers: ["P1: stale state"], failureKind: "reasoning",
+      unverified: ["trace"], advisories: ["simplify"], summary: "stale state",
+    });
+    const waiting = FactoryRunSchema.parse(recordReview(run, advice, T5));
+    assert.equal(waiting.activeSlot, "reviewer");
+    assert.equal(waiting.status, "running");
+    assert.equal(waiting.reworkRound, reworkRound);
+    assert.deepEqual(waiting.advisorReport, advice);
+    assert.equal(waiting.review, null);
+    waiting.slotExecution = null;
+    const final = FactoryRunSchema.parse(recordReview(waiting, makeReview(), T6));
+    assert.equal(final.review?.verdict, "rework");
+    assert.deepEqual(final.review?.blockers, advice.blockers);
+    assert.deepEqual(final.review?.unverified, advice.unverified);
+    assert.deepEqual(final.review?.advisories, advice.advisories);
+    assert.equal(final.review?.failureKind, undefined);
+    assert.equal(final.reworkRound, Math.min(maxRework, reworkRound + 1));
+    assert.equal(final.status, reworkRound === maxRework ? "ready" : "running");
+    assert.equal(final.activeSlot, reworkRound === maxRework ? null : "builder");
+    const both = recordReview(waiting, makeReview({ verdict: "rework", blockers: ["P1: another issue"],
+      failureKind: "implementation" }), T6);
+    assert.deepEqual(both.review?.blockers, ["P1: stale state", "P1: another issue"]);
+    assert.equal(both.review?.failureKind, "implementation");
+  }
+});

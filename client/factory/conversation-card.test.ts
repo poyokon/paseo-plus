@@ -28,6 +28,7 @@ const compileTsx = (rel: string): ModLoader =>
   ) as ModLoader;
 
 const loadPrimitives = compileTsx("../ui/primitives.tsx");
+const loadDispatchHistory = compileTsx("./dispatch-history.tsx");
 const loadConversationCard = compileTsx("./conversation-card.tsx");
 const theme: PluginHostProps["theme"] = {
   colors: {
@@ -224,6 +225,9 @@ function createHarness(opts: {
   const primitives: Record<string, unknown> = {};
   loadPrimitives(primitives, req);
   modules["../ui/primitives"] = primitives;
+  const dispatchMod: Record<string, unknown> = {};
+  loadDispatchHistory(dispatchMod, req);
+  modules["./dispatch-history"] = dispatchMod;
   const cardMod: Record<string, unknown> = {};
   loadConversationCard(cardMod, req);
   const ConversationCard = cardMod.ConversationCard as (props: ConversationCardProps) => unknown;
@@ -801,4 +805,23 @@ test("只读与 pendingAction 禁用新增按钮，RPC 失败走 toast", async (
   failSync(new Error("远端查询失败"));
   await flushCardAction();
   assert.deepEqual(h.calls.errors, ["远端查询失败"]);
+});
+
+test("调度记录区分请求与实际，展开显示返工依据、额度和本轮用量", () => {
+  const run = makeReviewRun({ dispatches: [{
+    executionId: "e", agentId: "b", slot: "builder", role: "前端", profileId: "profile",
+    provider: "antigravity", model: "gemini-helium", observedModel: "gemini-helium",
+    modeId: "default", effort: "xhigh", observedEffort: null, complexity: "complex",
+    reason: "推理缺陷返工", startedAt: "2026-12-19T01:00:00Z", finishedAt: "2026-12-19T01:00:02Z",
+    requirementRevision: 1, reworkRound: 1, quotaPct: 17, inputTokens: 300, outputTokens: 55,
+  }] });
+  const h = createHarness({ runs: [run] });
+  const tree = h.renderCard("agent-main");
+  assert.match(collectText(tree), /gemini-helium.*xhigh（请求）/);
+  assert.doesNotMatch(collectText(tree), /推理缺陷返工/);
+  (findPressables(tree, /调度记录/)[0].props.onPress as () => void)();
+  const text = collectText(h.rerender());
+  assert.match(text, /推理缺陷返工/);
+  assert.match(text, /17%/);
+  assert.match(text, /300\s*\/\s*55/);
 });
