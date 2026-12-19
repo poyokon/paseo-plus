@@ -25,7 +25,8 @@ test("rich-reply model initializes, toggles, and expands/collapses sections", ()
     JSON.stringify({
       sections: [
         { id: "a", title: "一", body: "内容 A" },
-        { id: "b", title: "二", collapsed: true, body: "内容 B" },
+        { id: "b", title: "二", body: "内容 B" },
+        { id: "c", title: "附录", collapsed: true, body: "内容 C" },
       ],
     }),
   );
@@ -33,21 +34,21 @@ test("rich-reply model initializes, toggles, and expands/collapses sections", ()
   if (!parsed.ok) return;
 
   const initial = createRichReplyExpandedState(parsed.spec);
-  assert.deepEqual(initial, { a: true, b: false });
+  assert.deepEqual(initial, { a: true, b: true, c: false });
   assert.equal(areAllRichReplySectionsExpanded(initial, parsed.spec), false);
 
   const toggledB = toggleRichReplySection(initial, parsed.spec, "b");
-  assert.deepEqual(toggledB, { a: true, b: true });
-  assert.equal(areAllRichReplySectionsExpanded(toggledB, parsed.spec), true);
+  assert.deepEqual(toggledB, { a: true, b: false, c: false });
 
   assert.equal(toggleRichReplySection(toggledB, parsed.spec, "missing"), toggledB);
 
   const collapsedAll = setAllRichReplySectionsExpanded(parsed.spec, false);
-  assert.deepEqual(collapsedAll, { a: false, b: false });
+  assert.deepEqual(collapsedAll, { a: false, b: false, c: false });
   assert.equal(areAllRichReplySectionsExpanded(collapsedAll, parsed.spec), false);
 
   const expandedAll = setAllRichReplySectionsExpanded(parsed.spec, true);
-  assert.deepEqual(expandedAll, { a: true, b: true });
+  assert.deepEqual(expandedAll, { a: true, b: true, c: true });
+  assert.equal(areAllRichReplySectionsExpanded(expandedAll, parsed.spec), true);
 });
 
 test("buildRichReplyStorageKey, toUiTone, and fallback fence escaping behave safely", () => {
@@ -81,7 +82,7 @@ test("mergeRichReplyExpandedState preserves user toggles while initializing newl
       sections: [
         { id: "a", title: "一", body: "1" },
         { id: "b", title: "二", body: "2" },
-        { id: "c", title: "三", body: "3", collapsed: false },
+        { id: "c", title: "三", body: "3", collapsed: true },
       ],
     }),
   );
@@ -89,5 +90,5 @@ test("mergeRichReplyExpandedState preserves user toggles while initializing newl
   if (!parsed.ok) return;
 
   const merged = mergeRichReplyExpandedState({ a: false }, parsed.spec);
-  assert.deepEqual(merged, { a: false, b: false, c: true });
+  assert.deepEqual(merged, { a: false, b: true, c: false });
 });

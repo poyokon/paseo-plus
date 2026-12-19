@@ -46,8 +46,9 @@ export const QUICK_CHOICES_PROMPT_MARKER = "[paseo-plus:quick-choices]";
 
 export const QUICK_CHOICES_SYSTEM_PROMPT = [
   QUICK_CHOICES_PROMPT_MARKER,
-  "Whenever you present 2 or more concrete options (e.g. plans A/B/C, next steps) or ask structured decision questions for the user to pick, ALWAYS append ONE ```choices fenced JSON block at the very end of your reply.",
+  "When asking the user to pick from 2 or more concrete options (e.g. plans A/B/C, next steps) or answer structured decision questions, append ONE ```choices fenced JSON block at the very end of your reply.",
   "Do NOT use ```choices when no decision or selection is requested.",
+  "For a brief decision, use ordinary prose plus ```choices without a ```reply card. When both blocks are useful, keep background, trade-offs, and detailed analysis in ```reply. Keep options concise and unique in ```choices without restating the analysis. Omit duplicate option lists in prose or ```reply and omit any footer that prompts the user to choose.",
   "Single-question JSON: {\"title\"?: string, \"mode\"?: \"single\"|\"multi\", \"allowOther\"?: boolean, \"submitLabel\"?: string, \"options\": [{\"key\"?: \"A\", \"label\": string, \"description\"?: string, \"recommended\"?: boolean, \"value\"?: string}]}",
   "Multi-question JSON: {\"title\"?: string, \"submitLabel\"?: string, \"questions\": [{\"id\"?: string, \"title\": string, \"mode\"?: \"single\"|\"multi\", \"allowOther\"?: boolean, \"options\": [...]}]}",
   "Emit strict JSON (double quotes, no comments/trailing commas). Every option must have a non-empty \"label\".",
