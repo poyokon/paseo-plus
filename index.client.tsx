@@ -42,6 +42,8 @@ import {
   SecretInputAgentPanel,
 } from "./client/secret-input/popover";
 import { WorktreesScreen } from "./client/worktrees/screen";
+import { SupervisorSettingsScreen } from "./client/supervisor-settings";
+import { supervisorSettings } from "./shared/supervisor-workspaces";
 import { WORKTREES_SCREEN_ID } from "./shared/worktrees";
 import { GroupedSidebarView } from "./client/sidebar-view/view";
 import { autoReviewSettings } from "./shared/auto-review";
@@ -341,6 +343,9 @@ export default function contribute(client: PluginClientContext) {
     title: "Token 与速度",
     Component: LiveSpeedSidebarItem,
   });
+  const removeSupervisorSettings = client.addSettingsScreen({
+    id: supervisorSettings.id, title: "工作区管理", icon: "GitBranch", Component: SupervisorSettingsScreen,
+  });
   const removeWorktreesScreen = client.addScreen({
     id: WORKTREES_SCREEN_ID, title: "Worktree 管理", Component: WorktreesScreen,
   });
@@ -558,6 +563,7 @@ export default function contribute(client: PluginClientContext) {
     removeGroupedSidebarView();
     removeWorktreesCommand();
     removeWorktreesScreen();
+    removeSupervisorSettings();
     removeLiveSpeedSidebar();
     removeLiveSpeedScreen();
     removeNextSlashCommand();

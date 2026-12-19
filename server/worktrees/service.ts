@@ -10,6 +10,7 @@ import {
 import { readPreparedDependencyLink, verifyIsolatedWorktree } from "../factory/workspace-prep";
 import { boundedProbe, FACTORY_WORKSPACE_BRANCH_KEY, FACTORY_WORKSPACE_OWNER_KEY, FACTORY_WORKSPACE_PROJECT_KEY, FACTORY_WORKSPACE_RUN_KEY } from "./cleanup-safety";
 import { getLocation } from "../location";
+import { isSupervisorSource, SUPERVISOR_AGENT } from "../../shared/supervisor-workspaces";
 import {
   createRemoteEvidenceCache, git, protectedName, readCommand, registrations, remoteEvidence, unknownRemote,
   type RemoteEvidence, type RemoteEvidenceCache,
@@ -555,6 +556,33 @@ export function createWorktreeManager(
         };
       }
     },
+    archiveSupervisor(paseo: Paseo, created: Workspace, prUrl: string, authorized: () => Promise<boolean>) {
+      const execution = queue.then(async () => {
+        const path = created.workspaceDirectory;
+        const branch = created.gitRuntime?.currentBranch;
+        const caller = created.metadata?.[SUPERVISOR_AGENT];
+        if (!path || !branch || !created.parentWorkspaceId || !caller || !isSupervisorSource(created.metadata)) return false;
+        const id = hash([created.projectId, created.projectRootPath, path]);
+        const eligible = ({ owner, row, remote }: Check) =>
+          owner?.id === created.id && owner.createdAt === created.createdAt &&
+          owner.parentWorkspaceId === created.parentWorkspaceId && owner.metadata?.[SUPERVISOR_AGENT] === caller &&
+          isSupervisorSource(owner.metadata) && !owner.background && !owner.internal && !owner.pinnedAt &&
+          !owner.lastUserMessageAt && owner.gitRuntime?.currentBranch === branch &&
+          owner.githubRuntime?.pullRequest?.isMerged && owner.githubRuntime.pullRequest.url === prUrl &&
+          owner.githubRuntime.pullRequest.headRefName === branch && !owner.githubRuntime.error &&
+          row.source === "paseo" && !row.blockers.length && row.branch === branch && row.path === path &&
+          row.merge === "merged" && remote.mergedPrHead === row.head && remote.pr === prUrl;
+        if (!await authorized()) return false;
+        const check = await find(paseo, id, created.projectId);
+        if (!eligible(check)) return false;
+        const fresh = await find(paseo, id, created.projectId, check.remote);
+        if (!eligible(fresh) || fresh.stamp !== check.stamp || !await recheckGit(fresh) || !await authorized()) return false;
+        const result = await paseo.workspaces.archive(created.id);
+        return result.workspaceId === created.id && !!result.archivedAt && !result.error;
+      });
+      queue = execution.then(() => undefined, () => undefined);
+      return execution;
+    },
     async list(paseo: Paseo, options: ListOptions = {}) {
       const includeRemote = options.includeRemote ?? true;
       const remoteTimeoutMs = options.remoteTimeoutMs ?? DEFAULT_LIST_REMOTE_TIMEOUT_MS;
@@ -668,4 +696,5 @@ export function registerWorktrees(server: PluginServerContext, readRuns: () => P
   server.handle(inspectWorktree, ({ id, measure }, { paseo }) => manager.detail(paseo, id, measure));
   server.handle(prepareWorktreeCleanup, (input, { paseo }) => manager.prepare(paseo, input));
   server.handle(executeWorktreeCleanup, ({ token }, { paseo }) => manager.execute(paseo, token));
+  return manager;
 }

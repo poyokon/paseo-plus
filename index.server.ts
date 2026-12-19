@@ -11,6 +11,7 @@ import { getLocation, setLocation } from "./server/location";
 import { registerNextPrompt } from "./server/next-prompt/feature";
 import { readBookmarks, subscribeBookmarks, writeBookmarks } from "./server/prompt-bookmarks";
 import { registerSidebarPending } from "./server/sidebar-pending/feature";
+import { registerSupervisorWorkspaces } from "./server/worktrees/supervisor";
 import { registerQuickChoices } from "./server/quick-choices/feature";
 import { registerRichReply } from "./server/rich-reply/feature";
 import { registerQuota } from "./server/quota/service";
@@ -52,8 +53,9 @@ export default function contribute(server: PluginServerContext) {
   });
   const cleanupAutoReview = registerAutoReview(server, undefined, undefined, undefined, cleanupBots.isInspection);
   const cleanupFactory = registerFactory(server, { bots: cleanupBots.bridge });
+  const cleanupSupervisor = registerSupervisorWorkspaces(server, cleanupFactory.archiveSupervisor);
   const stopBotRouting = cleanupBots.subscribe(cleanupFactory.refreshBotNotifications);
-  const cleanupSidebarPending = registerSidebarPending(server, cleanupBots.isInspection);
+  const cleanupSidebarPending = registerSidebarPending(server, cleanupBots.isInspection, undefined, cleanupSupervisor.observe);
   const cleanupQuickChoices = registerQuickChoices(server);
   const cleanupRichReply = registerRichReply(server);
   const cleanupSecretInput = registerSecretInput(server);
@@ -79,6 +81,7 @@ export default function contribute(server: PluginServerContext) {
     stopBotRouting();
     await cleanupSidebarPending();
     await cleanupBots();
+    await cleanupSupervisor();
     await cleanupFactory();
     await cleanupAutoReview();
     await cleanupCodexReadSync();
