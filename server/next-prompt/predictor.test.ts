@@ -405,7 +405,7 @@ function startPlugin(paseo: Paseo, settings = DEFAULT_NEXT_PROMPT_SETTINGS, agen
   const agent = { id: agentId, workspaceId: "workspace", background: false, parentAgentId: null };
   return {
     cleanup,
-    refresh: (options: { auto?: boolean; turnId?: string | null } = {}) => handlers.get(refreshNextPromptRpc.name)!(
+    refresh: (options: { auto?: boolean; enqueue?: boolean; turnId?: string | null } = {}) => handlers.get(refreshNextPromptRpc.name)!(
       refreshNextPromptRpc.input.parse({ agentId: agent.id, ...options }), context,
     ),
     dismiss: () => handlers.get(dismissNextPromptRpc.name)!({ agentId: agent.id }, context),
@@ -943,4 +943,94 @@ test("factory updates skip automatic predictions but allow explicit requests", a
   assert.equal(fetch.mock.callCount(), 0);
   await plugin.refresh({ auto: false });
   assert.equal(fetch.mock.callCount(), 1);
+});
+
+test("focused enqueue consumes one ticket, reads on demand and cancels on the next turn", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let reads = 0;
+  let signal: RequestInit["signal"];
+  const fetch = t.mock.method(globalThis, "fetch", (_url: string, options?: RequestInit) =>
+    new Promise<Response>((_, reject) => {
+      signal = options?.signal;
+      signal?.addEventListener("abort", () => reject(new Error("aborted")));
+    }));
+  const plugin = startPlugin(fakePaseo(async () => { reads++; return page(conversation); }),
+    { ...directAutomaticSettings, onlyPredictFocusedAgent: true });
+  t.after(plugin.cleanup);
+  const events: NextPromptEvent[] = [];
+  plugin.listen(events, new AbortController().signal);
+  await plugin.hook("agent.turn.after", completed);
+  t.mock.timers.tick(1500);
+  await setImmediate();
+  assert.equal(reads, 0);
+  const request = { auto: true, enqueue: true, turnId: "current" };
+  assert.deepEqual(await plugin.refresh(request), { ok: true, error: null });
+  assert.deepEqual(await plugin.refresh(request), { ok: false, error: null });
+  await setImmediate();
+  assert.equal(reads, 1);
+  assert.equal(fetch.mock.callCount(), 1);
+  await plugin.hook("agent.turn.before");
+  assert.equal(signal?.aborted, true);
+  await setImmediate();
+  assert.equal(events.at(-1)?.kind, "remove");
+  await plugin.hook("agent.turn.after", completed);
+  t.mock.timers.tick(1500);
+  await setImmediate();
+  plugin.dismiss();
+  assert.deepEqual(await plugin.refresh(request), { ok: false, error: null });
+});
+
+test("automatic suggestions skip decisions beyond context limit and Bot schedules", async t => {
+  const fetch = t.mock.method(globalThis, "fetch", async () => chatResponse());
+  const choices = '\n```choices\n{"options":[{"label":"A"},{"label":"B"}]}\n```';
+  for (const [question, reply] of [["choose", "x".repeat(5000) + choices], ["[paseo-plus:bot-schedule]\ncheck", "ok"],
+    ["choose", "请选择\n| 方案 | 内容 |\n|---|---|\n| A：计划 | 甲 |\n| B：执行 | 乙 |"]]) {
+    const plugin = startPlugin(fakePaseo(async () => page([
+      entry("current", "user_message", question), entry("current", "assistant_message", reply),
+    ])), directAutomaticSettings);
+    t.after(plugin.cleanup);
+    assert.deepEqual(await plugin.refresh({ auto: true, turnId: "current" }), { ok: false, error: null });
+  }
+  assert.equal(fetch.mock.callCount(), 0);
+});
+
+test("adoption logs only aggregate counts for exact next sends", async t => {
+  const info = t.mock.method(console, "info", () => {});
+  t.mock.method(globalThis, "fetch", async () => chatResponse());
+  let timeline = page(conversation);
+  const plugin = startPlugin(fakePaseo(async () => timeline), directAutomaticSettings);
+  t.after(plugin.cleanup);
+  for (const text of [suggestion.prompt, "different"]) {
+    await plugin.refresh();
+    timeline = page([entry("next", "user_message", text), entry("next", "assistant_message", "done")]);
+    await plugin.hook("agent.turn.before", { turnId: "next" });
+    await plugin.refresh({ auto: true, turnId: "next" });
+    await setImmediate();
+  }
+  const metrics = info.mock.calls.map(({ arguments: [, line] }) => JSON.parse(line)).filter(x => x.event === "adoption");
+  assert.deepEqual(metrics, [
+    { event: "adoption", accepted: 1, resolved: 1, percent: 100 },
+    { event: "adoption", accepted: 1, resolved: 2, percent: 50 },
+  ]);
+});
+
+test("late focus cannot start expired work and fresh enqueue delivers ready via subscription", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.now() });
+  const fetch = t.mock.method(globalThis, "fetch", async () => chatResponse());
+  const plugin = startPlugin(fakePaseo(async () => page(conversation)),
+    { ...directAutomaticSettings, onlyPredictFocusedAgent: true });
+  t.after(plugin.cleanup);
+  const events: NextPromptEvent[] = [];
+  plugin.listen(events, new AbortController().signal);
+  const request = { auto: true, enqueue: true, turnId: "current" };
+  for (const expired of [true, false]) {
+    await plugin.hook("agent.turn.after", completed);
+    t.mock.timers.tick(1500);
+    await setImmediate();
+    if (expired) t.mock.timers.tick(15 * 60_000 + 1);
+    assert.deepEqual(await plugin.refresh(request), { ok: !expired, error: null });
+    await setImmediate();
+    assert.equal(fetch.mock.callCount(), expired ? 0 : 1);
+  }
+  assert.deepEqual(events.flatMap(e => e.kind === "upsert" ? [e.item.status] : []), ["loading", "ready"]);
 });

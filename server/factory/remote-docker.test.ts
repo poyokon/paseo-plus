@@ -810,3 +810,29 @@ test("preview onboarding templates preserve lease isolation and the stateless in
     }
   }
 });
+
+test("restored preview release checks the current generation before invoking compose", async t => {
+  const root = await mkdtemp(join(tmpdir(), "factory-restored-preview-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const dir = join(root, "demo");
+  await mkdir(dir);
+  const file = join(dir, "compose.paseo.override.yml");
+  const marker = "ba85783e-7173-40ad-b237-43aa24464ba3";
+  const runtime = new RemoteDockerRuntime({
+    execFile: async (file, args) => {
+      assert.equal(file, "ssh");
+      const command = args.at(-1)!;
+      assert.ok(command.includes(dir));
+      return execFileAsync("/bin/sh", ["-c", 'log="$PWD/calls"; docker() { echo "$*" >> "$log"; }; ' + command], { cwd: root });
+    },
+  });
+  const settings = FactoryRemoteSettingsSchema.parse({ remoteDockerHost: "preview-host", remoteBaseDir: root });
+  const run = { id: "demo", previewMarker: marker, previewEnv: null };
+  await writeFile(file, "# factory-lease other-generation\n");
+  await assert.rejects(runtime.release(settings, run));
+  assert.deepEqual(await readdir(root), ["demo"]);
+  await writeFile(file, "# factory-lease " + marker + "\n");
+  await runtime.release(settings, run);
+  assert.deepEqual(await readdir(root), ["calls"]);
+  assert.match(await readFile(join(root, "calls"), "utf8"), /compose -p paseo-demo down/);
+});

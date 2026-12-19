@@ -2307,7 +2307,7 @@ export function FactorySettingsScreen({ theme, host, layout }: PluginSurfaceProp
               />
               <SettingsSwitch
                 label="完成后清理本地 Worktree 与临时工作区"
-                hint="自动清理隔离 Git worktree、临时分支并归档 Paseo 临时工作区。"
+                hint="验收后清理通过安全检查的隔离工作树并归档工作区。「仅保留分支」会保留本地分支。"
                 value={values.cleanupWorktreeOnFinish}
                 disabled={readOnly}
                 onValueChange={(value) => update({ cleanupWorktreeOnFinish: value })}

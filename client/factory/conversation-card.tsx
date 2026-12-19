@@ -751,7 +751,6 @@ function ConversationCardContent({
         runId: activeRun.id,
         expectedRevision: activeRun.revision,
         mode: safeMode,
-        cleanupWorktree: false,
       });
     });
     if (ok) {
@@ -1816,8 +1815,8 @@ function ConversationCardContent({
                   ? "验收后将结束任务、归档报告并保留目录，同时释放当前预览。"
                   : "验收后将结束任务、归档报告并保留目录（若有预览将一并释放）。"
                 : hasPreviewForRun
-                  ? "验收后将结束任务、如有改动会本地提交到隔离分支并保留分支与工作树（不合并、不推送），同时释放当前预览。"
-                  : "验收后将结束任务、如有改动会本地提交到隔离分支并保留分支与工作树（不合并、不推送；若有预览将一并释放）。"}
+                  ? "验收后将结束任务、如有改动会本地提交到隔离分支并保留分支，按设置安全清理工作树（不合并、不推送），同时释放当前预览。"
+                  : "验收后将结束任务、如有改动会本地提交到隔离分支并保留分支，按设置安全清理工作树（不合并、不推送；若有预览将一并释放）。"}
             </Text>
           ) : activeRun.phase === "review" && !automaticRunning ? (
             <Text style={{ color: t.muted, fontSize: 11 }}>

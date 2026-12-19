@@ -2,6 +2,7 @@ import type { PluginClientContext } from "@getpaseo/plugin/client";
 import { useSyncExternalStore } from "react";
 import {
   nextPromptSubscription,
+  PENDING_ELIGIBLE_TTL_MS,
   refreshNextPromptRpc,
   type AgentSuggestionState,
   type NextPromptEvent,
@@ -31,6 +32,7 @@ export interface EligiblePredictionClient {
       agentId: string;
       workspaceId: string | null;
       auto?: boolean;
+      enqueue?: boolean;
       turnId?: string | null;
     },
   ): Promise<RpcResult>;
@@ -53,7 +55,6 @@ interface PendingEligibleEntry {
 
 const MAX_TRIGGERED_TURN_KEYS = 200;
 const MAX_PENDING_ELIGIBLE = 50;
-const PENDING_ELIGIBLE_TTL_MS = 15 * 60_000;
 const DEFAULT_POLL_BASE_MS = 2_000;
 const MAX_POLL_INTERVAL_MS = 30_000;
 const DEFAULT_MAX_POLL_ATTEMPTS = 6;
@@ -361,6 +362,7 @@ export function createEligiblePredictionController(
           agentId: event.agentId,
           workspaceId: event.workspaceId,
           auto: true,
+          enqueue: true,
           turnId: event.turnId,
         }),
       ).then(
@@ -383,6 +385,7 @@ export function createEligiblePredictionController(
         agentId: event.agentId,
         workspaceId: event.workspaceId,
         auto: true,
+        enqueue: true,
         turnId: event.turnId,
       }),
     )

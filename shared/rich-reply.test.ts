@@ -351,3 +351,17 @@ test("extractReadableReplyFallback renders prose or extracts readable text inste
   assert.ok(!garbled.includes("```"));
   assert.ok(!garbled.includes("{{{"));
 });
+
+test("completed A/B decisions render without converting comparisons, code or partial tables", () => {
+  const table = "| 方案 | 内容 |\n|---|---|\n| A：全面优化（推荐） | 减少重复 |\n| B：保守优化 | 保持现状 |";
+  const message = "治理方案\n\n" + table + "\n\n我建议选 **A**，保留交互。";
+  const result = splitRichReplyAndChoicesTimelineMessage(message, "complete", "decision");
+  assert.deepEqual(result?.items.map(i => i.kind), [QUICK_CHOICES_TEXT_KIND, QUICK_CHOICES_BLOCK_KIND, QUICK_CHOICES_TEXT_KIND]);
+  const data = result?.items[1].data as { code: string; complete: boolean };
+  assert.equal(data.complete, true);
+  assert.deepEqual(JSON.parse(data.code).options[0], { key: "A", label: "全面优化", description: "减少重复", recommended: true });
+  assert.equal(splitRichReplyAndChoicesTimelineMessage(message, "streaming"), undefined);
+  for (const plain of [table, message.replace("B：", "C："), "```md\n" + message + "\n```", message.replace("A：", "甲：")]) {
+    assert.equal(splitRichReplyAndChoicesTimelineMessage(plain, "complete"), undefined);
+  }
+});

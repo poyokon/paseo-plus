@@ -47,6 +47,7 @@ export const QUICK_CHOICES_PROMPT_MARKER = "[paseo-plus:quick-choices]";
 export const QUICK_CHOICES_SYSTEM_PROMPT = [
   QUICK_CHOICES_PROMPT_MARKER,
   "When asking the user to pick from 2 or more concrete options (e.g. plans A/B/C, next steps) or answer structured decision questions, append ONE ```choices fenced JSON block at the very end of your reply.",
+  "For A/B/C decisions always use the choices block, never a Markdown options table.",
   "Do NOT use ```choices when no decision or selection is requested.",
   "For a brief decision, use ordinary prose plus ```choices without a ```reply card. When both blocks are useful, keep background, trade-offs, and detailed analysis in ```reply. Keep options concise and unique in ```choices without restating the analysis. Omit duplicate option lists in prose or ```reply and omit any footer that prompts the user to choose.",
   "Single-question JSON: {\"title\"?: string, \"mode\"?: \"single\"|\"multi\", \"allowOther\"?: boolean, \"submitLabel\"?: string, \"options\": [{\"key\"?: \"A\", \"label\": string, \"description\"?: string, \"recommended\"?: boolean, \"value\"?: string}]}",
@@ -299,6 +300,36 @@ export function parseChoicesBlock(code: string): ParseChoicesResult {
 export type QuickChoicesSegment =
   | { kind: "text"; text: string; phase: QuickChoicesPhase }
   | { kind: "choices"; code: string; complete: boolean; fenceIndex: number };
+
+export function decisionTable(text: string): QuickChoicesSegment[] | undefined {
+  if (text.length > 64_000 || !text.includes("|") || /```|~~~/.test(text)) return;
+  const lines = text.split(/\r?\n/);
+  const headers = lines.flatMap((line, i) =>
+    /^\|\s*(?:方案|选项)\s*\|\s*(?:内容|说明|描述)\s*\|\s*$/.test(line) ? [i] : []);
+  if (headers.length !== 1) return;
+  const start = headers[0];
+  if (!/^\|\s*:?-{3,}:?\s*\|\s*:?-{3,}:?\s*\|\s*$/.test(lines[start + 1] ?? "")) return;
+  const options: NormalizedChoiceOption[] = [];
+  let end = start + 2;
+  for (; end < lines.length && lines[end].trimStart().startsWith("|"); end++) {
+    const row = /^\|\s*([A-F])\s*[:：]\s*([^|]{1,80})\|([^|]{1,400})\|\s*$/.exec(lines[end]);
+    if (!row || row[1] !== autoChoiceKey(options.length)) return;
+    const label = row[2].trim().replace(/[（(]推荐[）)]$/, "").trim();
+    const description = row[3].trim();
+    if (!label || !description) return;
+    options.push({ key: row[1], label, description, recommended: label !== row[2].trim() });
+  }
+  if (options.length < 2) return;
+  const before = lines.slice(0, start).join("\n").trimEnd();
+  const after = lines.slice(end).join("\n").trimStart();
+  if (!/(?:请选择|请选一个)[^\n]{0,32}$/.test(before) &&
+      !/^(?:请选择|我建议选\s*\*{0,2}[A-F]\b)/.test(after)) return;
+  const result: QuickChoicesSegment[] = [];
+  if (before) result.push({ kind: "text", text: before, phase: "complete" });
+  result.push({ kind: "choices", code: JSON.stringify({ options }), complete: true, fenceIndex: 0 });
+  if (after) result.push({ kind: "text", text: after, phase: "complete" });
+  return result;
+}
 
 export function segmentQuickChoicesMessage(
   text: string,

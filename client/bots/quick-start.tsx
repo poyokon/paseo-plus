@@ -9,6 +9,7 @@ import { BotAvatar } from "./identity";
 import { launchBot, type BotLauncher, type TopicDraft, type TopicRuntime } from "./launch";
 import { formatBotRpcError, sortBots } from "./model";
 import { useBots } from "./store";
+import { TopicPicker } from "./topic-picker";
 
 type Props = PluginHostProps & { launcher: BotLauncher };
 
@@ -35,7 +36,7 @@ function BotActions({ host, theme, layout, launcher, composer }: Props & { compo
   const [recipient, setRecipient] = useState<string | null>(null);
   const [expanded, setExpanded] = useState(false);
   const [localDraft, setLocalDraft] = useState("");
-  const [mode, setMode] = useState<"open" | "send">("open");
+  const [mode, setMode] = useState<"new" | "send">("new");
   const sending = !!composer || (layout.compact && mode === "send");
   const prompt = composer?.prompt ?? localDraft;
   const locked = useRef(false);
@@ -45,7 +46,7 @@ function BotActions({ host, theme, layout, launcher, composer }: Props & { compo
     return () => { live.current = null; };
   }, [prompt, store.hostId, store.error]);
 
-  if (store.error || store.hostId !== host.id || !store.bots.length) return null;
+  if (store.error || store.hostId !== host.id || (composer && !store.bots.length)) return null;
   const needle = query.trim().toLowerCase();
   const bots = sortBots(store.bots);
   const selected = bots.find(bot => bot.id === recipient);
@@ -55,28 +56,48 @@ function BotActions({ host, theme, layout, launcher, composer }: Props & { compo
 
   const clearSource = () => composer ? composer.setPrompt("") : setLocalDraft("");
 
-  async function start(id: string, name: string, deliver = false) {
+  function createBot() {
+    if (locked.current || live.current?.hostId !== host.id) return;
+    launcher.openScreen({ screenId: "bots", params: { action: "create" } });
+    setVisible(false);
+  }
+
+  function startTopic(id: string) {
+    if (locked.current || live.current?.hostId !== host.id) return;
+    const bot = bots.find(entry => entry.id === id);
+    if (!bot) return;
+    locked.current = true;
+    try {
+      launcher.openDraft(host.id, id, bot.runtime, "", true);
+      setVisible(false);
+    } catch (error) {
+      toast.show(formatBotRpcError(error, "无法新建 Bot 话题"), { variant: "error" });
+    } finally {
+      queueMicrotask(() => { locked.current = false; });
+    }
+  }
+
+  async function sendToBot(id: string, name: string) {
     if (locked.current || empty) return;
     const bot = bots.find(entry => entry.id === id);
     if (!bot) return;
+    const existingDraft = () => launcher.getActive(host.id, id) ??
+      launcher.recoveries(host.id).find(item => item.botId === id && !item.completed);
     const draftTopic = () => {
-      const text = deliver ? prompt : "";
-      const draft = launcher.getActive(host.id, id) ??
-        launcher.recoveries(host.id).find(item => item.botId === id && !item.completed);
-      if (deliver && draft) {
-        setChoice({ draft, text, runtime: bot.runtime });
+      const draft = existingDraft();
+      if (draft) {
+        setChoice({ draft, text: prompt, runtime: bot.runtime });
         return;
       }
-      launcher.openDraft(host.id, id, bot.runtime, text);
-      if (deliver && live.current?.prompt === text) clearSource();
+      launcher.openDraft(host.id, id, bot.runtime, prompt);
+      if (live.current?.prompt === prompt) clearSource();
     };
     const opensDraft = !bot.activeAgentId && !getOpenBotThreads(bot).length;
     locked.current = true;
     setBusy(id);
     let sent = false;
     try {
-      if (opensDraft || (deliver && (launcher.getActive(host.id, id) ||
-          launcher.recoveries(host.id).some(item => item.botId === id && !item.completed)))) {
+      if (opensDraft || existingDraft()) {
         setVisible(false);
         draftTopic();
         return;
@@ -84,7 +105,7 @@ function BotActions({ host, theme, layout, launcher, composer }: Props & { compo
       await launchBot({
         id, hostId: host.id, botHostId: store.hostId, ensure: store.findAgent, draftTopic,
         current: () => live.current?.hostId === host.id,
-        message: deliver ? {
+        message: {
           text: prompt,
           draft: () => live.current?.prompt ?? "",
           clear: clearSource,
@@ -93,7 +114,7 @@ function BotActions({ host, theme, layout, launcher, composer }: Props & { compo
             await paseo.agents.ref({ kind: "agent", id: agentId, hostId, key: JSON.stringify([hostId, agentId]) }).send(text);
             sent = true;
           },
-        } : undefined,
+        },
         open: launcher.open,
       });
       setVisible(false);
@@ -147,7 +168,7 @@ function BotActions({ host, theme, layout, launcher, composer }: Props & { compo
   const { colors } = theme;
   const sendButton = selected && <Pressable accessibilityRole="button"
     accessibilityLabel={`仅发送文字给 ${selected.name}`} accessibilityState={{ busy: !!busy, disabled: !!busy || empty }}
-    disabled={!!busy || empty} onPress={() => void start(selected.id, selected.name, true)}
+    disabled={!!busy || empty} onPress={() => void sendToBot(selected.id, selected.name)}
     style={({ pressed }) => ({ flexDirection: "row", alignItems: "center", flexShrink: 1, minWidth: 0,
       gap: space.xs, paddingHorizontal: space.sm, minHeight: layout.compact ? 44 : 28, borderRadius: radius.medium,
       backgroundColor: empty ? colors.surface2 : colors.accent, opacity: pressed || busy || empty ? 0.55 : 1 })}>
@@ -158,17 +179,23 @@ function BotActions({ host, theme, layout, launcher, composer }: Props & { compo
   </Pressable>;
 
   if (!layout.compact) {
-    const picker = <Combobox title={composer ? "发给 Bot" : "Bot 会话"} icon={composer ? "Send" : "Bot"}
+    const picker = <Combobox title={composer ? "发给 Bot" : "Bot"} icon={composer ? "Send" : "MessageSquarePlus"}
       value={null} disabled={!!busy}
-      search={async ({ query }) => matches(query.trim().toLowerCase()).map(bot => ({
-        id: bot.id, label: bot.name, description: bot.roleTitle || undefined,
-      }))}
+      search={async ({ query }) => {
+        const items = matches(query.trim().toLowerCase()).map(bot => ({
+          id: bot.id, label: bot.name,
+          description: composer ? bot.roleTitle || undefined : ["新话题", bot.roleTitle].filter(Boolean).join(" · "),
+        }));
+        if (!composer && !query.trim()) items.push({ id: "bot:create", label: "＋ 创建新 Bot", description: undefined });
+        return items;
+      }}
       onSelect={({ item }) => {
         if (locked.current) return;
-        if (!composer) return start(item.id, item.label);
+        if (!composer) return item.id === "bot:create" ? createBot() : startTopic(item.id);
         setRecipient(item.id);
       }} />;
-    if (!composer || !selected) return picker;
+    if (!composer) return <TopicPicker theme={theme} matches={matches} onSelect={startTopic} onCreate={createBot} fallback={picker} />;
+    if (!selected) return picker;
     return <View style={{ flexDirection: "row", alignItems: "center", maxWidth: 310 }}>
       {sendButton}
       <Pressable accessibilityRole="button" accessibilityLabel="取消选择 Bot" disabled={!!busy}
@@ -179,6 +206,7 @@ function BotActions({ host, theme, layout, launcher, composer }: Props & { compo
     </View>;
   }
 
+  if (!bots.length) return <Button theme={theme} icon="Plus" label="创建新 Bot" onPress={createBot} />;
   const results = matches(needle);
   const isLong = (text: string) => text.length > 36 || /[\r\n]/.test(text);
   const editDraft = (text: string) => {
@@ -207,8 +235,8 @@ function BotActions({ host, theme, layout, launcher, composer }: Props & { compo
   };
   return <View style={{ backgroundColor: colors.surface1, borderRadius: radius.large }}>
     <View style={{ flexDirection: "row" }}>
-      {(["open", "send"] as const).map(action => {
-        const label = action === "open" ? "Bot 会话" : "写给 Bot";
+      {(["new", "send"] as const).map(action => {
+        const label = action === "new" ? "新话题" : "写给 Bot";
         const active = visible && mode === action;
         return <Pressable key={action} accessibilityRole="button" accessibilityLabel={label}
           accessibilityState={{ disabled: !!busy, expanded: active }} disabled={!!busy}
@@ -217,7 +245,7 @@ function BotActions({ host, theme, layout, launcher, composer }: Props & { compo
             backgroundColor: active ? colors.surface2 : "transparent", flexDirection: "row", gap: space.sm,
             justifyContent: "center", alignItems: "center", opacity: pressed || busy ? 0.6 : 1 })}>
           {active && <View pointerEvents="none" style={{ position: "absolute", bottom: 0, height: 3, left: "20%", right: "20%", backgroundColor: colors.accent }} />}
-          <Icon name={action === "open" ? "Bot" : "Send"} color={colors.foreground} size={16} />
+          <Icon name={action === "new" ? "MessageSquarePlus" : "Send"} color={colors.foreground} size={16} />
           <Text style={{ color: colors.foreground, fontSize: font.body }}>{label}</Text>
           <Icon name={active ? "ChevronUp" : "ChevronDown"} color={colors.foregroundMuted} size={12} />
         </Pressable>;
@@ -240,16 +268,17 @@ function BotActions({ host, theme, layout, launcher, composer }: Props & { compo
         <ScrollView style={{ maxHeight: 192 }} keyboardShouldPersistTaps="handled">
           {!results.length && <Text style={{ color: colors.foregroundMuted, padding: space.sm }}>未找到匹配的 Bot</Text>}
           {results.map(bot => <Pressable key={bot.id} accessibilityRole="button" disabled={!!busy}
-            accessibilityLabel={`${sending ? "选择" : "打开"} ${bot.name}`}
-            onPress={() => sending ? setRecipient(bot.id) : void start(bot.id, bot.name)}
+            accessibilityLabel={sending ? `选择 ${bot.name}` : `为 ${bot.name} 新建话题`}
+            onPress={() => sending ? setRecipient(bot.id) : startTopic(bot.id)}
             style={({ pressed }) => ({ flexDirection: "row", alignItems: "center", minHeight: 48,
               gap: space.sm, paddingHorizontal: space.sm, opacity: pressed ? 0.6 : 1 })}>
             <BotAvatar bot={bot} size={28} />
             <Text numberOfLines={1} style={{ color: colors.foreground, flexShrink: 1 }}>{bot.name}</Text>
             <Text numberOfLines={1} style={{ color: colors.foregroundMuted, flexShrink: 1, fontSize: font.small }}>{bot.roleTitle}</Text>
-            <Text style={{ marginLeft: "auto", color: colors.foregroundMuted, fontSize: font.small }}>{sending ? "选择" : "打开"}</Text>
+            <Text style={{ marginLeft: "auto", color: colors.foregroundMuted, fontSize: font.small }}>{sending ? "选择" : "新建"}</Text>
           </Pressable>)}
         </ScrollView>
+        {!sending && <Button theme={theme} icon="Plus" label="创建新 Bot" variant="ghost" onPress={createBot} />}
       </>}
     </View>}
   </View>;

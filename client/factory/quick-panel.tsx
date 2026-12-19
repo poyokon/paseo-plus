@@ -146,7 +146,6 @@ export function FactoryQuickPanel({ agentId, workspaceId, spec, theme }: Factory
         runId: item.runId,
         expectedRevision: item.run.revision,
         mode: item.acceptMode,
-        cleanupWorktree: false,
       });
       return {
         tone: "success",
