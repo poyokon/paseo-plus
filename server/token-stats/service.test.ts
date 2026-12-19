@@ -151,7 +151,7 @@ test("slow incremental scans release concurrent RPCs at 2.5 seconds and persist 
   await scan.mock.calls[1]?.result;
   await turn();
   assert.equal((await service.read(query, paseo)).totals.output, 29);
-  t.mock.timers.tick(44_999);
+  t.mock.timers.tick(89_999);
   assert.equal(save.mock.callCount(), 0);
   t.mock.timers.tick(1);
   assert.equal(save.mock.callCount(), 1);
@@ -167,7 +167,7 @@ test("notifyActivity coalesces a burst and adds new transcript calls without an 
   await appendFile(transcript, logRow(1, 31));
   service.notifyActivity();
   service.notifyActivity();
-  t.mock.timers.tick(799);
+  t.mock.timers.tick(3_999);
   await turn();
   assert.equal(scan.mock.callCount(), 1);
   assert.equal(store.buildSnapshot(query).totals.output, 12);
@@ -176,7 +176,7 @@ test("notifyActivity coalesces a burst and adds new transcript calls without an 
 
   assert.equal(scan.mock.callCount(), 2);
   const activityScan = scan.mock.calls[1]!;
-  assert.deepEqual(activityScan.arguments[0], { maxFilesPerBatch: 16, maxBytesPerBatch: 4 * 1024 * 1024 });
+  assert.deepEqual(activityScan.arguments[0], { maxFilesPerBatch: 16, maxBytesPerBatch: 4 * 1024 * 1024, hotOnly: true });
   await activityScan.result;
   await turn();
   assert.equal(store.buildSnapshot(query).totals.output, 43);
@@ -203,7 +203,7 @@ test("close clears pending timers, releases a waiting RPC and atomically saves l
   await close;
   assert.equal((await read).totals.output, 12);
   listing.resolve({ entries: [] });
-  for (const delay of [250, 800, 2_000, 45_000]) {
+  for (const delay of [250, 4_000, 2_000, 90_000]) {
     const pending = setTimer.mock.calls.findLast((call) => call.arguments[1] === delay);
     assert.ok(pending, `expected a timer for ${delay}ms`);
     assert.ok(clearTimer.mock.calls.some((call) => call.arguments[0] === pending.result),

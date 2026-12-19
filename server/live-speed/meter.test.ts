@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { setImmediate } from "node:timers/promises";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import type { LiveTimingEntry } from "../token-stats/store";
 import type { PersistedLiveSpeed } from "./ledger";
@@ -355,10 +355,9 @@ test("collector exports timing only for the fully observed streamed step and per
   const paseo = {
     agents: {
       list: async () => ({ entries: [], subscription: { release: async () => {} } }),
-      subscribe: () => () => {},
+      subscribe(listener: typeof update) { update = listener; return () => {}; },
       ref: () => ({
         refresh: async () => ({ agent }),
-        subscribe(listener: typeof update) { update = listener; return () => {}; },
         timeline: { subscribe(listener: typeof timeline) {
           timeline = listener;
           return Object.assign(() => {}, { ready: Promise.resolve() });
@@ -480,10 +479,9 @@ test("collector preserves batched input/cached usage across turns and constrains
   const paseo = {
     agents: {
       list: async () => ({ entries: [], subscription: { release: async () => {} } }),
-      subscribe: () => () => {},
+      subscribe(listener: typeof update) { update = listener; return () => {}; },
       ref: () => ({
         refresh: async () => ({ agent }),
-        subscribe(listener: typeof update) { update = listener; return () => {}; },
         timeline: { subscribe(listener: typeof timeline) {
           timeline = listener;
           return Object.assign(() => {}, { ready: Promise.resolve() });
@@ -606,10 +604,9 @@ test("collector retains late input/cached usage when output settles first and pr
   const paseo = {
     agents: {
       list: async () => ({ entries: [], subscription: { release: async () => {} } }),
-      subscribe: () => () => {},
+      subscribe(listener: typeof update) { update = listener; return () => {}; },
       ref: () => ({
         refresh: async () => ({ agent }),
-        subscribe(listener: typeof update) { update = listener; return () => {}; },
         timeline: { subscribe(listener: typeof timeline) {
           timeline = listener;
           return Object.assign(() => {}, { ready: Promise.resolve() });
@@ -1099,6 +1096,9 @@ test("pi/codex native-log trackers expose liveTokPerSec without double-counting 
   const headline = sharedMod.resolveHeadlineRate(snap);
   assert.equal(headline.mode, "live");
   assert.equal(headline.rate, snap.now.liveTokPerSec);
+  assert.deepEqual(ledger.buildSummary(base, [piTracker, idlePi]), {
+    liveRate: headline.rate, runningCount: 1, waiting: false,
+  });
 
   const rowDisplay = sharedMod.resolveAgentDisplayRate(snap.agents[0]!);
   assert.equal(rowDisplay.mode, "live");
@@ -1619,13 +1619,12 @@ test("settled usage, turn_completed with usage, and turn_completed without usage
       const paseo = {
         agents: {
           list: async () => ({ entries: [{ agent }], subscription: { release: async () => {} } }),
-          subscribe: () => () => {},
+        subscribe(listener: typeof update) {
+          update = listener;
+          return () => {};
+        },
           ref: () => ({
             refresh: async () => ({ agent }),
-            subscribe(listener: typeof update) {
-              update = listener;
-              return () => {};
-            },
             timeline: {
               subscribe(listener: typeof timeline) {
                 timeline = listener;
@@ -1856,15 +1855,14 @@ test("seeded turns, mixed unattributed usage, >65m expired spans, and single-spa
       const paseo = {
         agents: {
           list: async () => ({ entries: [{ agent }], subscription: { release: async () => {} } }),
-          subscribe: () => () => {},
+        subscribe(listener: typeof update) {
+          update = listener;
+          return () => {};
+        },
           ref: () => ({
             refresh: async () => {
               resolveRefreshed();
               return { agent };
-            },
-            subscribe(listener: typeof update) {
-              update = listener;
-              return () => {};
             },
             timeline: {
               subscribe(listener: typeof timeline) {
@@ -2567,13 +2565,12 @@ test("Antigravity per-turn ACP usage resets baseline on turn_started across incr
   const paseo = {
     agents: {
       list: async () => ({ entries: [{ agent: latestAgent }], subscription: { release: async () => {} } }),
-      subscribe: () => () => {},
+      subscribe(listener: typeof update) {
+        update = listener;
+        return () => {};
+      },
       ref: () => ({
         refresh: async () => ({ agent: latestAgent }),
-        subscribe(listener: typeof update) {
-          update = listener;
-          return () => {};
-        },
         timeline: {
           subscribe(listener: typeof timeline) {
             timeline = listener;
@@ -2750,10 +2747,9 @@ test("archived Antigravity session persisted in live-speed.json is not double-co
     const paseo1 = {
       agents: {
         list: async () => ({ entries: [], subscription: { release: async () => {} } }),
-        subscribe: () => () => {},
+        subscribe(listener: typeof update1) { update1 = listener; return () => {}; },
         ref: () => ({
           refresh: async () => ({ agent: agentBase }),
-          subscribe(listener: typeof update1) { update1 = listener; return () => {}; },
           timeline: {
             subscribe(listener: typeof timeline1) {
               timeline1 = listener;
@@ -3180,7 +3176,7 @@ test("NativeLogTailer excludes codex archived_sessions roots and directories whi
   assert.ok(customLive.some((r) => r.source === "codex" && r.path === "/custom/codex/sessions"));
   assert.ok(!customLive.some((r) => r.source === "codex" && r.path.includes("archived_sessions")));
 
-  const dir = await mkdtemp(join(tmpdir(), "live-speed-codex-archived-"));
+  const dir = await mkdtemp(join(await realpath(tmpdir()), "live-speed-codex-archived-"));
   t.after(async () => {
     await rm(dir, { recursive: true, force: true });
   });
@@ -3421,7 +3417,7 @@ test("collector backs off native polling and suppresses duplicate broadcasts whe
   }
 });
 
-test("collector wakes immediately on agent status running snapshot update and suppresses identical idle pushes", async (t) => {
+test("collector wakes immediately from sidebar only, detaches idle observers and stops native polling", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "live-speed-status-wake-"));
   const originalDir = process.env.PASEO_PLUS_DATA_DIR;
   process.env.PASEO_PLUS_DATA_DIR = dir;
@@ -3434,6 +3430,7 @@ test("collector wakes immediately on agent status running snapshot update and su
   const base = Date.parse("2026-12-19T06:30:00.000Z");
   t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: base });
 
+  const buildSnapshot = t.mock.method(ledgerMod.UnifiedSpeedLedger.prototype, "buildSnapshot");
   const pollCalls: Array<{ at: number; rescan: boolean }> = [];
   t.mock.method(nativeMod.NativeLogTailer.prototype, "poll", async (rescan: boolean) => {
     pollCalls.push({ at: Date.now() - base, rescan });
@@ -3441,12 +3438,12 @@ test("collector wakes immediately on agent status running snapshot update and su
   });
 
   let watchHandler:
-    | ((input: { windowMinutes: 30 | 60 }, ctx: { paseo: unknown; push: (s: unknown) => Promise<void>; signal: AbortSignal }) => void)
+    | ((input: Record<string, never>, ctx: { paseo: unknown; push: (s: unknown) => Promise<void>; signal: AbortSignal }) => void)
     | null = null;
   const server = {
     addHook: () => () => {},
     handle(contract: { name?: string }, handler: unknown) {
-      if (contract?.name === "livespeed.updates") watchHandler = handler as typeof watchHandler;
+      if (contract?.name === "livespeed.summary") watchHandler = handler as typeof watchHandler;
     },
   } as unknown as PluginServerContext;
 
@@ -3459,20 +3456,24 @@ test("collector wakes immediately on agent status running snapshot update and su
     status: "idle",
   };
   let agentUpdate: (update: unknown) => void = () => assert.fail("snapshot listener missing");
-  let agentSubscribed = false;
+  let attaches = 0;
+  let detaches = 0;
+  let status = "idle";
   const paseo = {
     agents: {
       list: async () => ({ entries: [{ agent: baseAgent }], subscription: { release: async () => {} } }),
-      subscribe: () => () => {},
+      subscribe(listener: (update: unknown) => void) {
+        agentUpdate = listener;
+        return () => {};
+      },
       ref: () => ({
-        refresh: async () => ({ agent: baseAgent }),
-        subscribe(listener: (update: unknown) => void) {
-          agentSubscribed = true;
-          agentUpdate = listener;
-          return () => {};
-        },
+        refresh: async () => ({ agent: { ...baseAgent, status } }),
+        subscribe: () => assert.fail("per-agent subscription"),
         timeline: {
-          subscribe: () => Object.assign(() => {}, { ready: Promise.resolve() }),
+          subscribe() {
+            attaches++;
+            return Object.assign(() => { detaches++; }, { ready: Promise.resolve() });
+          },
         },
       }),
     },
@@ -3480,7 +3481,7 @@ test("collector wakes immediately on agent status running snapshot update and su
 
   const cleanup = registerLiveSpeed(server);
   const abort = new AbortController();
-  const pushed: Array<ReturnType<typeof sharedMod.LiveSpeedSnapshotSchema.parse>> = [];
+  const pushed: Array<ReturnType<typeof sharedMod.LiveSpeedSummarySchema.parse>> = [];
   let resolveInitialPush!: () => void;
   const initialPush = new Promise<void>((resolve) => {
     resolveInitialPush = resolve;
@@ -3492,19 +3493,20 @@ test("collector wakes immediately on agent status running snapshot update and su
 
   try {
     watchHandler!(
-      { windowMinutes: 30 },
+      {},
       {
         paseo,
         signal: abort.signal,
         push: async (snap) => {
-          pushed.push(sharedMod.LiveSpeedSnapshotSchema.parse(snap));
+          pushed.push(sharedMod.LiveSpeedSummarySchema.parse(snap));
           resolveInitialPush();
         },
       },
     );
     await initialPush;
     await drain();
-    assert.equal(agentSubscribed, true, "agent snapshot listener must be attached");
+    assert.equal(attaches, 0);
+    assert.equal(pollCalls.length, 0);
     assert.equal(pushed.length, 1);
     pollCalls.length = 0;
     pushed.length = 0;
@@ -3516,6 +3518,7 @@ test("collector wakes immediately on agent status running snapshot update and su
     assert.equal(pushed.length, 0);
 
     // Agent status flips to running via snapshot update -> wakes immediately
+    status = "running";
     agentUpdate({
       kind: "upsert",
       agent: {
@@ -3526,17 +3529,23 @@ test("collector wakes immediately on agent status running snapshot update and su
     });
     await drain();
 
-    t.mock.timers.tick(collectorMod.ACTIVE_NATIVE_POLL_MS);
-    await drain();
     assert.equal(pollCalls.length, 1);
     assert.equal(pollCalls[0]!.rescan, true);
+    t.mock.timers.tick(collectorMod.ACTIVE_NATIVE_POLL_MS);
+    await drain();
+    assert.equal(pollCalls[1]!.rescan, false);
     assert.equal(pushed.length, 1);
-    assert.equal(pushed[0]!.now.activeAgents, 1);
+    assert.equal(pushed[0]!.runningCount, 1);
+    assert.equal(attaches, 1);
+    t.mock.timers.tick(collectorMod.ACTIVE_NATIVE_POLL_MS);
+    await drain();
+    assert.equal(pushed.length, 1, "unchanged running summary is suppressed");
 
     // Agent status flips back to idle -> backs off after grace window
-    agentUpdate({ kind: "upsert", agent: { ...baseAgent, status: "idle" } });
+    status = "idle";
+    agentUpdate({ kind: "upsert", agent: { ...baseAgent, status } });
     await drain();
-    assert.equal(pushed.at(-1)!.now.activeAgents, 0);
+    assert.equal(pushed.at(-1)!.runningCount, 0);
 
     for (let i = 0; i < 7; i += 1) {
       t.mock.timers.tick(collectorMod.ACTIVE_NATIVE_POLL_MS);
@@ -3545,7 +3554,9 @@ test("collector wakes immediately on agent status running snapshot update and su
     pollCalls.length = 0;
     pushed.length = 0;
 
-    t.mock.timers.tick(50_000);
+    assert.equal(detaches, 1);
+    assert.equal(buildSnapshot.mock.callCount(), 0);
+    t.mock.timers.tick(120_000);
     await drain();
     assert.equal(pollCalls.length, 0);
     assert.equal(pushed.length, 0);
@@ -3553,4 +3564,107 @@ test("collector wakes immediately on agent status running snapshot update and su
     abort.abort();
     await cleanup();
   }
+});
+
+async function assertUsageAcrossDetach(
+  t: TestContext,
+  provider: "claude" | "antigravity",
+  initialUsage: [input: number, cached: number, output: number],
+  turns: Array<[input: number, cached: number, output: number] | null>,
+  expected: number[][],
+) {
+  const dir = await mkdtemp(join(tmpdir(), "live-speed-usage-baseline-"));
+  const originalDir = process.env.PASEO_PLUS_DATA_DIR;
+  process.env.PASEO_PLUS_DATA_DIR = dir;
+  t.after(async () => {
+    if (originalDir === undefined) delete process.env.PASEO_PLUS_DATA_DIR;
+    else process.env.PASEO_PLUS_DATA_DIR = originalDir;
+    await rm(dir, { recursive: true, force: true });
+  });
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.parse("2026-12-19T06:00:00Z") });
+  t.mock.method(nativeMod.NativeLogTailer.prototype, "poll", async () => false);
+  type Hook = (event: unknown, context: unknown) => Promise<void>;
+  const hooks = new Map<string, Hook>();
+  let watchSummary!: Hook;
+  const server = {
+    addHook(name: string, handler: Hook) {
+      hooks.set(name, handler);
+      return () => hooks.delete(name);
+    },
+    handle(contract: { name?: string }, handler: Hook) {
+      if (contract.name === "livespeed.summary") watchSummary = handler;
+    },
+  } as unknown as PluginServerContext;
+
+  let agent = {
+    id: "usage-baseline",
+    provider,
+    status: "idle",
+    lastUsage: { inputTokens: initialUsage[0], cachedInputTokens: initialUsage[1], outputTokens: initialUsage[2] },
+  };
+  let detaches = 0;
+  let attaches = 0;
+  const paseo = {
+    agents: {
+      list: async () => ({ entries: [{ agent }], subscription: { release: async () => {} } }),
+      subscribe: () => () => {},
+      ref: () => ({
+        refresh: async () => ({ agent }),
+        timeline: {
+          subscribe() {
+            attaches++;
+            const ready = turns[attaches - 1] === null ? new Promise<void>(() => {}) : Promise.resolve();
+            return Object.assign(() => { detaches++; }, { ready });
+          },
+        },
+      }),
+    },
+  };
+  const cleanup = registerLiveSpeed(server);
+  const abort = new AbortController();
+  async function turn(turnId: string, usage: (typeof turns)[number]) {
+    agent = { ...agent, status: "running" };
+    await hooks.get("agent.turn.before")!({ agent, turnId }, { paseo });
+    await setImmediate();
+    t.mock.timers.tick(1_000);
+    agent = { ...agent, status: "idle" };
+    if (usage) {
+      const [inputTokens, cachedInputTokens, outputTokens] = usage;
+      agent.lastUsage = { inputTokens, cachedInputTokens, outputTokens };
+    }
+    const outcome = usage ? { kind: "completed" } : { kind: "canceled", reason: "test" };
+    await hooks.get("agent.turn.after")!({ agent, turnId, outcome }, { paseo });
+  }
+  try {
+    const initial = new Promise<void>((resolve) => {
+      void watchSummary({}, { paseo, signal: abort.signal, push: resolve });
+    });
+    await initial;
+    assert.equal(attaches, 0);
+    for (const [index, usage] of turns.entries()) {
+      await turn(`turn-${index}`, usage);
+      assert.equal(attaches, index + 1);
+      if (index + 1 < turns.length) {
+        t.mock.timers.tick(collectorMod.ACTIVE_GRACE_MS + 1);
+        assert.equal(detaches, index + 1);
+      }
+    }
+  } finally {
+    abort.abort();
+    await cleanup();
+  }
+  const persisted = JSON.parse(await readFile(join(dir, "live-speed.json"), "utf8")) as PersistedLiveSpeed;
+  assert.deepEqual(persisted.liveCalls.map(({ input, cacheRead, output }) => [input, cacheRead, output]), expected);
+}
+
+test("cumulative usage survives idle discovery and observer detach across turn hooks", (t) => {
+  return assertUsageAcrossDetach(t, "claude", [200, 20, 1_000], [[250, 25, 1_200], [260, 30, 1_300]], [
+    [50, 5, 200], [10, 5, 100],
+  ]);
+});
+
+test("Antigravity ignores stale usage after idle discovery and observer detach, including cancellation before timeline readiness", (t) => {
+  return assertUsageAcrossDetach(t, "antigravity", [3_000, 30, 2_000], [[1_000, 10, 500], null, [900, 9, 400]], [
+    [1_000, 10, 500], [900, 9, 400],
+  ]);
 });

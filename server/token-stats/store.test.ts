@@ -789,8 +789,8 @@ test("legacy v2 minute summaries collapse into four quarters with speed attribut
   assert.equal(bucket?.minutes.length, 4);
   assert.ok(bucket?.minutes.every((slice) => slice.calls === 15 && slice.speedSamples.length === 0));
   for (const [timeZone, count, median] of [
-    ["Asia/Kathmandu", 45, 137],
-    ["Asia/Kolkata", 30, 144.5],
+    ["Asia/Kathmandu", 45, 128.5],
+    ["Asia/Kolkata", 30, 130],
   ] as const) {
     const opts = { ...options, timeZone };
     const snapshot = loaded.buildSnapshot(opts);
@@ -930,4 +930,62 @@ test("backward-compatible load prunes expired foldedKeys and foldedDigests from 
   assert.ok(state.foldedDigests.some(([day]) => day === activeDay));
   assert.equal(loaded.ingestCalls([call("active-1", activeDay + 1_000, { output: 120 })], NOW), false);
   assert.deepEqual(loaded.buildSnapshot({ ...options, range: "30d" }), base.buildSnapshot({ ...options, range: "30d" }));
+});
+
+
+test("equivalent nested coverage and directory entries reuse the snapshot cache", () => {
+  const store = new TokenStatsStore();
+  const coverage = { roots: [{ source: "codex" as const, path: "/logs", archived: false, files: 1, error: null }] };
+  const entries = [agent({ previousSessions: [{ provider: "codex", sessionId: "old", model: "old-model" }] })];
+  store.setCoverage(coverage);
+  store.updateDirectory(entries);
+  const snapshot = store.buildSnapshot(options);
+  store.setCoverage(structuredClone(coverage));
+  store.updateDirectory(structuredClone(entries));
+  assert.equal(store.buildSnapshot(options).daily, snapshot.daily);
+  store.updateDirectory([agent({ previousSessions: [{ provider: "codex", sessionId: "old", model: "new-model" }] })]);
+  const directoryChanged = store.buildSnapshot(options);
+  assert.notEqual(directoryChanged.daily, snapshot.daily);
+  store.setCoverage({ roots: [{ ...coverage.roots[0]!, files: 2 }] });
+  assert.notEqual(store.buildSnapshot(options).daily, directoryChanged.daily);
+});
+
+test("v2 fifth rollup field is ignored and removed when saving with a handed-off cursor", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "token-stats-v2-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const filePath = join(dir, "token-stats.json");
+  const store = new TokenStatsStore();
+  store.ingestCalls([call("old", NOW - 2 * DAY, { start: NOW - 2 * DAY - 1_333, output: 100 })], NOW);
+  const cursor = { version: 1, files: [], claudeCalls: [] };
+  const envelope = store.serializeEnvelope(cursor);
+  const packed = JSON.parse(brotliDecompressSync(Buffer.from(envelope.data, "base64")).toString());
+  packed.hourlyRollups[0].push([[0, [[75.018, 1]]]]);
+  await writeFile(filePath, JSON.stringify({ ...envelope, data: brotliCompressSync(JSON.stringify(packed)).toString("base64") }));
+
+  const loaded = new TokenStatsStore();
+  assert.deepEqual(await loaded.loadFromFile(filePath, NOW), cursor);
+  assert.equal(loaded.consumePendingRebuild(), false);
+  assert.equal(loaded.serialize().ingesterState, undefined);
+  assert.equal(loaded.buildSnapshot(options).records.fastest?.tps, 75);
+  await loaded.saveToFile(filePath, cursor);
+  assert.equal(loaded.serialize().ingesterState, undefined);
+  const saved = JSON.parse(await readFile(filePath, "utf8"));
+  const payload = JSON.parse(brotliDecompressSync(Buffer.from(saved.data, "base64")).toString());
+  assert.equal(payload.hourlyRollups[0].length, 4);
+  assert.deepEqual(payload.ingesterState, cursor);
+});
+
+test("fractional cold speed weights converge with one of nine calls after local midnight", () => {
+  const hour = Date.parse("2026-11-30T18:00:00Z");
+  const calls = Array.from({ length: 9 }, (_, index) => {
+    const at = hour + (index === 8 ? 35 : index) * 60_000;
+    return call(`fractional-${index}`, at, { start: at - 1_000, output: 100 + index });
+  });
+  const store = new TokenStatsStore();
+  store.ingestCalls(calls, NOW);
+  const snapshot = store.buildSnapshot({ ...options, timeZone: "Asia/Kolkata" });
+  assert.equal(snapshot.totals.calls, 1);
+  assert.equal(snapshot.previous.calls, 8);
+  assert.deepEqual(snapshot.speed, { p50: 100, p90: 100 });
+  assert.equal(snapshot.records.fastest?.tps, 108);
 });
