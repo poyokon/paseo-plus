@@ -528,4 +528,77 @@ test("missing remote PR numbers allow refresh only, and remote activity blocks P
   assert.equal(active.canConfirmExternalMerge, false);
   assert.equal(active.canConfirmExternalClose, false);
   assert.equal(active.canDiscardDirectly, false);
+  assert.equal(active.canConfirmDirtyDiscard, false);
+});
+
+test("single discard skipped for dirty_worktree switches to explicit confirm button sending allowDirtyWorktree", async () => {
+  const dirtyRun = makeRun({ id: "run-dirty-confirm", title: "脏改动旧卡", phase: "build", status: "interrupted" });
+  const calls: unknown[] = [];
+  const mounted = mountPanel([dirtyRun], { view: "waiting" }, {
+    discardRuns: async (input) => {
+      const req = input as { runIds: string[]; allowDirtyWorktree?: boolean };
+      calls.push(req);
+      if (!req.allowDirtyWorktree) {
+        return {
+          discardedIds: [],
+          skippedIds: [dirtyRun.id],
+          skipped: [{ runId: dirtyRun.id, reason: "dirty_worktree" }],
+          runs: [],
+        };
+      }
+      return { discardedIds: [dirtyRun.id], skippedIds: [], skipped: [], runs: [] };
+    },
+  });
+
+  await press(mounted.tree, /^ 放弃 |^放弃$/);
+  const afterSkip = mounted.rerender();
+  assert.match(collectText(afterSkip), /确认放弃（保留改动）/);
+
+  await press(afterSkip, "确认放弃（保留改动）");
+  assert.deepEqual(calls, [
+    { runIds: [dirtyRun.id] },
+    { runIds: [dirtyRun.id], allowDirtyWorktree: true },
+  ]);
+  assert.match(collectText(mounted.rerender()), /已放弃并归档「脏改动旧卡」（保留工作树）/);
+});
+
+test("batch cleanup opt-in allows selecting dirty runs while keeping clean defaults and blocking active_remote_step", async () => {
+  const cleanRun = makeRun({ id: "run-b-clean", title: "干净卡", phase: "build", status: "interrupted" });
+  const dirtyRun = makeRun({ id: "run-b-dirty", title: "脏改动卡", phase: "build", status: "interrupted" });
+  const remoteRun = makeRun({ id: "run-b-remote", title: "远端中卡", phase: "review", status: "ready" });
+  const discarded: unknown[] = [];
+  const mounted = mountPanel([cleanRun, dirtyRun, remoteRun], { view: "waiting" }, {
+    inspectRunWorktrees: async () => [
+      { runId: cleanRun.id, worktreeStatus: "clean" },
+      { runId: dirtyRun.id, worktreeStatus: "dirty", dirtyFileCount: 5 },
+      { runId: remoteRun.id, worktreeStatus: "unknown", skipReason: "active_remote_step" },
+    ],
+    discardRuns: async (input) => {
+      const req = input as { runIds: string[]; allowDirtyWorktree?: boolean };
+      discarded.push(req);
+      return { discardedIds: req.runIds, skippedIds: [], skipped: [], runs: [] };
+    },
+  });
+
+  await press(mounted.tree, "检查并批量放弃");
+  const afterInspect = mounted.rerender();
+  const dirtyCheckboxBefore = findPressables(afterInspect, /脏改动卡/)[0]!;
+  assert.equal(dirtyCheckboxBefore.props.disabled, true);
+
+  await press(afterInspect, /包含脏\/未核实工作树任务/);
+  const afterOptIn = mounted.rerender();
+  const dirtyCheckboxAfter = findPressables(afterOptIn, /脏改动卡/)[0]!;
+  const remoteCheckboxAfter = findPressables(afterOptIn, /远端中卡/)[0]!;
+  assert.equal(dirtyCheckboxAfter.props.disabled, false);
+  assert.equal(remoteCheckboxAfter.props.disabled, true);
+  assert.match(collectText(afterOptIn), /确认放弃并归档 \(2\)/);
+
+  await press(afterOptIn, /包含脏\/未核实工作树任务/);
+  const afterOptOut = mounted.rerender();
+  assert.match(collectText(afterOptOut), /确认放弃并归档 \(1\)/);
+
+  await press(afterOptOut, /包含脏\/未核实工作树任务/);
+  const afterReOptIn = mounted.rerender();
+  await press(afterReOptIn, "确认放弃并归档 (2)");
+  assert.deepEqual(discarded, [{ runIds: [cleanRun.id, dirtyRun.id], allowDirtyWorktree: true }]);
 });

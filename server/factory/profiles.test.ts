@@ -144,7 +144,7 @@ describe("resolveSlotBindings & dual-model cross-review", () => {
     assert.equal(isDualModelCrossReview(profiles, bindings), true);
   });
 
-  test("falls back to a distinct model for reviewer even when no profile matches reviewer keywords", () => {
+  test("does not use a supervisor as reviewer even when it has a different model", () => {
     const profiles = [
       toProfileInfo(makeProfile({ id: "lead", name: "Lead Engineer", provider: "codex", model: "gpt-5.4" })),
       toProfileInfo(makeProfile({ id: "planner", name: "Supervisor Planner", provider: "claude", model: "claude-sonnet-4-6" })),
@@ -154,18 +154,21 @@ describe("resolveSlotBindings & dual-model cross-review", () => {
     assert.deepEqual(bindings, {
       planner: "planner",
       builder: "lead",
-      reviewer: "planner",
+      reviewer: null,
     });
-    assert.equal(isDualModelCrossReview(profiles, bindings), true);
+    assert.equal(isDualModelCrossReview(profiles, bindings), false);
+    assert.equal(resolveSlotBindings(profiles, { reviewer: "planner" }).reviewer, null);
+    assert.equal(resolveSlotBindings(profiles, { reviewer: "lead" }).reviewer, null);
   });
 
-  test("prefers distinct profile id for reviewer when all profiles share the same model", () => {
+  test("allows an explicitly assigned distinct reviewer when all profiles share the same model", () => {
     const profiles = [
       toProfileInfo(makeProfile({ id: "p1", name: "Engineer A", provider: "codex", model: "gpt-5.4" })),
       toProfileInfo(makeProfile({ id: "p2", name: "Engineer B", provider: "codex", model: "gpt-5.4" })),
     ];
 
-    const bindings = resolveSlotBindings(profiles);
+    assert.equal(resolveSlotBindings(profiles).reviewer, null);
+    const bindings = resolveSlotBindings(profiles, { reviewer: "p2" });
     assert.deepEqual(bindings, {
       planner: "p1",
       builder: "p1",
@@ -214,7 +217,7 @@ describe("resolveSlotBindings & dual-model cross-review", () => {
     assert.deepEqual(resolveSlotBindings(solo), {
       planner: "solo",
       builder: "solo",
-      reviewer: "solo",
+      reviewer: null,
     });
     assert.equal(isDualModelCrossReview(solo, resolveSlotBindings(solo)), false);
 
@@ -238,7 +241,7 @@ describe("resolveSlotBindings & dual-model cross-review", () => {
 });
 
 describe("buildSlotAgentConfig provider-safe options & modeId handling", () => {
-  test("forces options.plan_mode = false for codex when plan_mode is present and overrides modeId='plan' to 'auto'", () => {
+  test("keeps read-only plan mode and Codex options", () => {
     const originalOptions = { plan_mode: true, fast: true };
     const profile = makeProfile({
       id: "arch",
@@ -254,15 +257,15 @@ describe("buildSlotAgentConfig provider-safe options & modeId handling", () => {
     const config = buildSlotAgentConfig(profile, "planner");
     assert.deepEqual(config, {
       provider: "codex/gpt-5.4",
-      modeId: "auto",
+      modeId: "plan",
       thinkingOptionId: "high",
-      options: { fast: true, plan_mode: false },
+      options: { fast: true, plan_mode: true },
       systemPrompt: "Think carefully.",
     });
     assert.equal(originalOptions.plan_mode, true);
   });
 
-  test("forces options.plan_mode = false for codex when falling back to profile.featureValues", () => {
+  test("preserves plan_mode for codex when falling back to profile.featureValues", () => {
     const profile = makeProfile({
       id: "planner-fallback",
       name: "Planner",
@@ -277,7 +280,7 @@ describe("buildSlotAgentConfig provider-safe options & modeId handling", () => {
     const config = buildSlotAgentConfig(profile, "builder");
     assert.deepEqual(config, {
       provider: "codex/gpt-5.4",
-      options: { sandbox: "workspace-write", plan_mode: false },
+      options: { sandbox: "workspace-write", plan_mode: true },
     });
   });
 
@@ -311,7 +314,7 @@ describe("buildSlotAgentConfig provider-safe options & modeId handling", () => {
     });
   });
 
-  test("never injects plan_mode for antigravity, claude, or pi, strips stray plan_mode, and maps modeId='plan' to 'auto'", () => {
+  test("never injects plan_mode for antigravity, claude, or pi, strips stray plan_mode, and preserves modeId='plan'", () => {
     const antigravity = makeProfile({
       id: "ag-planner",
       name: "主管",
@@ -325,7 +328,7 @@ describe("buildSlotAgentConfig provider-safe options & modeId handling", () => {
     const agConfig = buildSlotAgentConfig(antigravity, "planner");
     assert.deepEqual(agConfig, {
       provider: "antigravity/gemini-4-neon",
-      modeId: "auto",
+      modeId: "plan",
     });
     assert.equal("options" in agConfig, false);
 
@@ -341,7 +344,7 @@ describe("buildSlotAgentConfig provider-safe options & modeId handling", () => {
     const agStrayConfig = buildSlotAgentConfig(antigravityWithStrayPlanMode, "planner");
     assert.deepEqual(agStrayConfig, {
       provider: "antigravity/gemini-4-neon",
-      modeId: "auto",
+      modeId: "plan",
     });
     assert.equal("options" in agStrayConfig, false);
 
@@ -385,4 +388,16 @@ describe("buildSlotAgentConfig provider-safe options & modeId handling", () => {
 
     assert.throws(() => buildSlotAgentConfig(broken, "planner"), /缺少模型/);
   });
+});
+
+test("automatic bindings exclude Pi and 黑客 while explicit bindings still resolve", () => {
+  for (const profile of [
+    makeProfile({ id: "pi", name: "开发", provider: "pi" }),
+    makeProfile({ id: "special", name: "黑客" }),
+  ]) {
+    const only = [toProfileInfo(profile)];
+    assert.deepEqual(resolveSlotBindings(only), { planner: null, builder: null, reviewer: null });
+    assert.deepEqual(resolveSlotBindings(only, { builder: profile.id }),
+      { planner: null, builder: profile.id, reviewer: null });
+  }
 });

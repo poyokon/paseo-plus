@@ -1,10 +1,15 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import { Icon, TextInput } from "@getpaseo/plugin/client/ui";
-import type { ReactNode, ComponentProps, ComponentRef, Ref } from "react";
-import { Pressable, Text, View, type StyleProp, type ViewStyle } from "react-native";
-import { createUiTokens, fieldStyle, font, radius, space, type Tone } from "./tokens";
+import { useId, useLayoutEffect, type ReactNode, type ComponentProps, type Ref, type ComponentRef } from "react";
+import { ActivityIndicator, Platform, Pressable, Text, View, type StyleProp, type ViewStyle } from "react-native";
+import { createUiTokens, fieldStyle, readableTextColor, font, radius, space, type Tone } from "./tokens";
 
 type Themed = { theme: PluginTheme };
+const browser = globalThis as typeof globalThis & {
+  document?: { getElementById(id: string): {
+    closest(selector: string): { setAttribute(name: string, value: string): void } | null;
+  } | null };
+};
 export const row = { flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: space.sm } as const;
 
 export function Card({ theme, children, tone, color, compact, style }: Themed & {
@@ -21,15 +26,31 @@ export function Card({ theme, children, tone, color, compact, style }: Themed & 
 }
 
 export type ButtonProps = Themed & {
-  label: string; onPress(): void; hint?: string; icon?: string;
+  label: string; onPress(event?: { currentTarget?: unknown }): void; hint?: string; icon?: string;
   variant?: "primary" | "secondary" | "danger" | "ghost";
-  busy?: boolean; disabled?: boolean; selected?: boolean; expanded?: boolean; size?: "default" | "sm";
+  busy?: boolean; showBusyIndicator?: boolean; disabled?: boolean; selected?: boolean; expanded?: boolean; size?: "default" | "sm";
   tone?: Tone; accessibilityLabel?: string;
   minTargetSize?: number; pressableRef?: Ref<ComponentRef<typeof Pressable>>;
 };
 
+function ButtonProgressIcon({ icon, size, color, busy }: {
+  icon?: string; size: number; color: string; busy?: boolean;
+}) {
+  const id = useId();
+  const webId = Platform.OS === "web" ? id : undefined;
+  useLayoutEffect(() => {
+    if (webId) {
+      browser.document?.getElementById(webId)?.closest('[role="button"]')?.setAttribute("aria-busy", String(Boolean(busy)));
+    }
+  }, [webId, busy]);
+  return <View nativeID={webId} style={{ width: size, height: size, flexShrink: 0, alignItems: "center", justifyContent: "center" }}>
+    {busy ? <ActivityIndicator accessible={false} size={size} color={color} />
+      : icon && <Icon name={icon} size={size} color={color} />}
+  </View>;
+}
+
 export function Button({ theme, label, onPress, hint, icon, variant = "secondary",
-  busy, disabled, selected, expanded, size, tone, accessibilityLabel, minTargetSize, pressableRef }: ButtonProps) {
+  busy, showBusyIndicator, disabled, selected, expanded, size, tone, accessibilityLabel, minTargetSize, pressableRef }: ButtonProps) {
   const t = createUiTokens(theme);
   const small = size === "sm";
   const primary = variant === "primary";
@@ -41,6 +62,8 @@ export function Button({ theme, label, onPress, hint, icon, variant = "secondary
   const hasLabel = label.length > 0;
   const hasHint = Boolean(hint);
   const iconOnly = !hasLabel && !hasHint;
+  const iconSize = small ? 14 : 16;
+  const showingProgress = showBusyIndicator && busy;
   const targetSize = Math.max(small ? 36 : 44, minTargetSize ?? 0);
   return <Pressable ref={pressableRef} accessibilityRole="button" accessibilityLabel={accessibilityLabel}
     aria-expanded={expanded}
@@ -50,11 +73,12 @@ export function Button({ theme, label, onPress, hint, icon, variant = "secondary
       maxWidth: "100%", minHeight: targetSize, minWidth: iconOnly || minTargetSize ? targetSize : undefined,
       borderRadius: radius.medium,
       paddingHorizontal: small ? space.sm : space.md, paddingVertical: small ? space.xs : space.sm,
-      backgroundColor, opacity: disabled ? 0.48 : pressed ? 0.72 : 1,
+      backgroundColor, opacity: disabled && !showingProgress ? 0.48 : pressed ? 0.72 : 1,
       borderWidth: selected || danger ? t.stroke.thin : t.stroke.none,
       borderColor: danger ? t.danger : t.accent,
     })}>
-    {icon ? <Icon name={icon} size={small ? 14 : 16} color={color} /> : null}
+    {showBusyIndicator ? <ButtonProgressIcon icon={icon} size={iconSize} color={color} busy={busy} />
+      : icon ? <Icon name={icon} size={iconSize} color={color} /> : null}
     {(hasLabel || hasHint) ? (
       <View style={{ flexShrink: 1 }}>
         {hasLabel ? <Text style={{ color, fontSize: small ? font.small : font.body, fontWeight: "600" }}>{label}</Text> : null}
@@ -68,13 +92,14 @@ export function Badge({ theme, label, icon, tone = "muted", color: customColor }
   label: string; icon?: string; tone?: Tone; color?: string;
 }) {
   const t = createUiTokens(theme);
-  const color = customColor ?? t.tones[tone];
+  const toneColor = customColor ?? t.tones[tone];
+  const color = readableTextColor(toneColor, t.surface2);
   return <View style={{
     flexDirection: "row", alignItems: "center", alignSelf: "flex-start", maxWidth: "100%",
     gap: space.xs, borderRadius: radius.small, paddingHorizontal: space.sm, paddingVertical: space.xs,
-    backgroundColor: !customColor && tone === "muted" ? t.surface2 : t.tint(color),
+    backgroundColor: t.surface2,
   }}>
-    {icon && <Icon name={icon} size={13} color={color} />}
+    {icon && <Icon name={icon} size={13} color={toneColor} />}
     <Text numberOfLines={1} style={{ color, flexShrink: 1, fontSize: font.small, fontWeight: "600" }}>{label}</Text>
   </View>;
 }

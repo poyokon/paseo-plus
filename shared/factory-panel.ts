@@ -114,8 +114,7 @@ function fenceInfoString(line: string, fence: MarkdownFence): string {
 function isConflictingFence(line: string, fence: MarkdownFence): boolean {
   const info = fenceInfoString(line, fence);
   if (!info) return false;
-  const language = info.split(/\s+/)[0]?.toLowerCase();
-  return language === "choices" || (fence.marker === "```" && info === "factory");
+  return fence.marker === "```" && info === "factory";
 }
 
 function isFactoryPanelFence(line: string, fence: MarkdownFence): boolean {

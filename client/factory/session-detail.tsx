@@ -8,7 +8,7 @@ import type {
   FactorySessionTimelineEntry,
 } from "../../shared/factory";
 import { StatusDot, row } from "../ui/primitives";
-import { alphaHex, createUiTokens, font, radius, space, stroke } from "../ui/tokens";
+import { alphaHex, createUiTokens, readableTextColor, font, radius, space, stroke } from "../ui/tokens";
 import {
   applyLiveAgentToSession,
   buildRunProgress,
@@ -89,7 +89,7 @@ export function RunProgressTrack({
 }) {
   const t = createUiTokens(theme);
   const progress = useMemo(() => buildRunProgress(run), [run]);
-  const accentColor = toneColor(t, progress.tone);
+  const accentColor = readableTextColor(toneColor(t, progress.tone), t.surface0);
 
   return (
     <View
@@ -104,7 +104,7 @@ export function RunProgressTrack({
       }}
     >
       <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: space.sm }}>
-        <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs }}>
+        <View style={{ flex: 1, flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: space.xs }}>
           <Text style={{ color: t.foreground, fontSize: 12, fontWeight: "700" }}>
             流水线进度
           </Text>
@@ -122,42 +122,28 @@ export function RunProgressTrack({
       <View style={{ flexDirection: "row", alignItems: "stretch", gap: 6, flexWrap: "wrap" }}>
         {progress.stages.map((stage) => {
           const isSelected = Boolean(stage.agentId && activeAgentId === stage.agentId);
-          const clickable = Boolean(
-            (stage.agentId && onSelectSession) || (stage.key === "deliver" && onSelectOverview),
-          );
+          const agentId = stage.agentId;
+          const onPress = agentId && onSelectSession ? () => onSelectSession(agentId)
+            : stage.key === "deliver" ? onSelectOverview : undefined;
           const color = toneColor(t, stage.tone);
-          return (
-            <Pressable
-              key={stage.key}
-              accessibilityRole={clickable ? "button" : undefined}
-              disabled={!clickable}
-              onPress={() => {
-                if (stage.agentId && onSelectSession) {
-                  onSelectSession(stage.agentId);
-                } else if (stage.key === "deliver" && onSelectOverview) {
-                  onSelectOverview();
-                }
-              }}
-              style={({ pressed }) => ({
-                flex: 1,
-                minWidth: 110,
-                paddingHorizontal: 10,
-                paddingVertical: 8,
-                borderRadius: radius.small,
-                borderWidth: stroke.thin,
-                borderColor: isSelected
-                  ? t.foreground
-                  : stage.status === "active" || stage.status === "waiting" || stage.status === "error"
-                    ? alphaHex(color, 0.45)
-                    : t.border,
-                backgroundColor: isSelected
-                  ? t.surface2
-                  : pressed && clickable
-                    ? t.surface2
-                    : t.surface1,
-                gap: 3,
-              })}
-            >
+          const tileStyle = {
+            flex: 1,
+            minWidth: 110,
+            minHeight: 44,
+            paddingHorizontal: 10,
+            paddingVertical: 8,
+            borderRadius: radius.small,
+            borderWidth: stroke.thin,
+            borderColor: isSelected
+              ? t.foreground
+              : stage.status === "active" || stage.status === "waiting" || stage.status === "error"
+                ? alphaHex(color, 0.45)
+                : t.border,
+            backgroundColor: isSelected ? t.surface2 : t.surface1,
+            gap: 3,
+          };
+          const content = (
+            <>
               <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 4 }}>
                 <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
                   <Icon name={stageIconName(stage)} size={12} color={color} />
@@ -165,14 +151,22 @@ export function RunProgressTrack({
                     {stage.index}. {stage.label}
                   </Text>
                 </View>
-                {stage.agentId && onSelectSession ? (
+                {onPress ? (
                   <Icon name="ChevronRight" size={11} color={t.muted} />
                 ) : null}
               </View>
-              <Text numberOfLines={1} style={{ color: stage.status === "pending" ? t.muted : color, fontSize: 11 }}>
+              <Text numberOfLines={1} style={{ color: readableTextColor(color, t.surface1, t.surface2), fontSize: 11 }}>
                 {stage.detailLabel}
               </Text>
+            </>
+          );
+          return onPress ? (
+            <Pressable key={stage.key} accessibilityRole="button" onPress={onPress}
+              style={({ pressed }) => [tileStyle, pressed && { backgroundColor: t.surface2 }]}>
+              {content}
             </Pressable>
+          ) : (
+            <View key={stage.key} style={tileStyle}>{content}</View>
           );
         })}
       </View>

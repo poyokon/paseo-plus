@@ -10,7 +10,7 @@ export type SidebarDecision = z.infer<typeof sidebarDecisionSchema>;
 
 export type SidebarPendingSignal =
   | SidebarDecision
-  | { kind: "factory"; label: "待确认" | "待验收" | "待介入" }
+  | { kind: "factory"; label: "待确认" | "待验收" | "待介入" | "预览失败" | "待核对交付" }
   | { kind: "waiting" | "manual"; label: string };
 
 export const pendingSnapshotSchema = z.object({

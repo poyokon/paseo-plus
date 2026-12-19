@@ -45,6 +45,7 @@ export function registerSidebarPending(
   server: PluginServerContext,
   isInspection: (agentId: string) => boolean,
   file = pluginDataFile("sidebar-pending.json"),
+  observeWorkspaces?: (paseo: Paseo) => void,
 ) {
   const lifetime = new AbortController();
   const listeners = new Set<() => void>();
@@ -156,6 +157,7 @@ export function registerSidebarPending(
   }));
   server.handle(watchSidebarPending, (_input, { paseo, push, signal }) => {
     if (signal.aborted || lifetime.signal.aborted) return;
+    observeWorkspaces?.(paseo);
     void warm(paseo);
     let sending = false;
     let dirty = false;

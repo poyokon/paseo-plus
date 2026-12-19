@@ -11,6 +11,7 @@ import {
   factoryRecoveryNotice,
   isFactoryActiveStatus,
   isFactoryTerminalPhase,
+  isIndependentReviewerProfile,
   isMultiRepoRun,
   type FactoryCheckRun,
   type FactoryControlAction,
@@ -204,9 +205,16 @@ type RunTimestamps = Pick<FactoryRun, "id" | "createdAt" | "updatedAt">;
 export function newestRunsFirst(left: RunTimestamps, right: RunTimestamps): number {
   return (
     parseTimestamp(right.updatedAt) - parseTimestamp(left.updatedAt) ||
-    parseTimestamp(right.createdAt) - parseTimestamp(left.createdAt) ||
-    left.id.localeCompare(right.id)
+    newestCreatedRunsFirst(left, right)
   );
+}
+
+export function newestCreatedRunsFirst(
+  left: Pick<RunTimestamps, "id" | "createdAt">,
+  right: Pick<RunTimestamps, "id" | "createdAt">,
+): number {
+  return parseTimestamp(right.createdAt) - parseTimestamp(left.createdAt) ||
+    left.id.localeCompare(right.id);
 }
 
 export function isTerminalRun(run: Pick<FactoryRun, "phase" | "status">): boolean {
@@ -252,7 +260,7 @@ export function isNonGitRun(run: Pick<FactoryRun, "executionKind" | "repos">): b
     (Boolean(run.repos?.length) && run.repos.every((repo) => !repo.isGitRepo));
 }
 
-export function resolveExternalPrUiState(run: FactoryRun) {
+export function resolveExternalPrUiState(run: FactoryRun, showActions = true) {
   const intents = run.remoteDelivery ?? [];
   const deliveryByRepo = new Map(run.delivery?.repos?.map((repo) => [repo.projectId, repo]));
   const repoPrNumbers = (run.repos ?? [])
@@ -275,10 +283,10 @@ export function resolveExternalPrUiState(run: FactoryRun) {
   const closed = run.delivery?.prState === "closed" && !merged;
   const prLabel = prNumber ? `PR #${prNumber} ` : "";
   const statusSummary = merged
-    ? `${prLabel}已在外部合并，确认后将标记为完成并尝试清理干净的隔离工作树与已交付的本地分支`
+    ? `${prLabel}已在外部合并${showActions ? "，确认后将标记为完成并尝试清理干净的隔离工作树与已交付的本地分支" : ""}`
     : closed
       ? `${prLabel}已在外部关闭（未合并）`
-      : `${prLabel}等待人工合并，合并后可刷新状态或直接确认收尾`;
+      : `${prLabel}等待人工合并${showActions ? "，合并后可刷新状态或直接确认收尾" : ""}`;
 
   return { isTerminal, hasLinkedPr, allPrsKnown, showRemoteRecoveryBanner, showPrStatusBar, showTopDiscard, merged, closed, statusSummary };
 }
@@ -329,16 +337,16 @@ export function deliveryPresentation(run: DeliveryState): DeliveryPresentation |
       : run.delivery?.mode === "push-pr" && hasPrEvidence(run) ? "已交付 PR" : "已完成";
     return state(label, [...new Set(cleanupDetails)].join(" · "));
   }
-  if (canRecoverRemoteDelivery(run)) return state("交付待核对", run.lastError?.trim() || "远端 PR 漂移 / 对账暂停");
+  if (canRecoverRemoteDelivery(run)) return state("合并状态未确认", workbenchTechnicalIssue(run.lastError) ?? "远端 PR 漂移 / 对账暂停");
   const pr = hasPrEvidence(run);
   const events = run.events ?? [];
   const last = events.at(-1);
   if (run.status === "failed" || run.status === "interrupted") {
     const needsReconcile = run.phase === "review" && (pr || run.legacyRemoteRecovery ||
       last?.kind === "reconcile_held" || last?.kind === "remote_delivery_paused");
-    const label = needsReconcile ? "交付待核对" : run.status === "failed" ? "执行失败"
+    const label = needsReconcile ? "合并状态未确认" : run.status === "failed" ? "执行失败"
       : run.lastError?.trim() ? "已中断" : "已暂停";
-    return state(label, [partial ? "部分仓库已有合并回执" : null, run.lastError?.trim()].filter(Boolean).join(" · "));
+    return state(label, [partial ? "部分仓库已有合并回执" : null, workbenchTechnicalIssue(run.lastError)].filter(Boolean).join(" · "));
   }
   if (run.phase !== "review" || !["ready", "running"].includes(run.status)) return null;
 
@@ -358,7 +366,7 @@ export function deliveryPresentation(run: DeliveryState): DeliveryPresentation |
     }
   }
   if (hasResumedLegacyDelivery(run)) {
-    return state("交付待核对", hasLegacyPrReceipt(run) ? "请核对原始 PR 回执后继续交付" : "缺少原始 PR 回执，请人工核对");
+    return state("合并状态未确认", hasLegacyPrReceipt(run) ? "请核对原始 PR 回执后继续交付" : "缺少原始 PR 回执，请人工核对");
   }
   if (pr && run.delivery?.prState === "closed" && !run.delivery.merged) return state("PR 已关闭（未合并）", run.delivery.summary);
   if (pr && run.delivery?.prState === "merged" && !partial) return state("PR 已合并，待确认交付", run.delivery.summary);
@@ -368,6 +376,127 @@ export function deliveryPresentation(run: DeliveryState): DeliveryPresentation |
   }
   if (pr && run.status === "ready") return state("已有 PR，待核对", partial ? "部分仓库已有合并回执" : "");
   return null;
+}
+
+export function readableWorkbenchIssue(value: string | null | undefined): string | undefined {
+  const sentence = value?.trim().split(/[。！？\n]/, 1)[0]?.trim();
+  if (!sentence || sentence.length > 120 || !/[\p{Script=Han}]/u.test(sentence)) return undefined;
+  if (/(?:[\\/]|https?:|[\w.+-]+@[\w.-]+|[A-Za-z0-9_-]{24,}|(?:token|password|secret|api[_ -]?key|authorization|密码|密钥|令牌)\s*[:：=]|(?:Error|Exception):|Bearer\s|[<>=\x60])/iu.test(sentence)) {
+    return undefined;
+  }
+  return sentence + "。";
+}
+
+export function workbenchTechnicalIssue(value: string | null | undefined): string | undefined {
+  const line = value?.split(/\r?\n/).map((part) => part.trim()).find(Boolean);
+  if (!line || line.length > 240 || !/[\p{L}]/u.test(line)) return undefined;
+  if (/(?:^(?:at |File |Traceback)|[\p{Cc}\p{Cf}\\/@<>=`{}]|\b[A-Za-z0-9_-]{20,}\b|\b(?:bearer|basic|token|password|passphrase|secret|credentials?|authorization|(?:set[-_ ]?)?cookie|api[-_ ]?key|private[-_ ]?key|session[-_ ]?(?:id|key)|ssh[-_ ]?key|x[-_ ]?auth|access[-_ ]?key)\b|密码|口令|密钥|令牌|凭据)/iu.test(line)) {
+    return undefined;
+  }
+  return line;
+}
+
+export function additionalWorkbenchTechnicalIssue(
+  value: string | null | undefined,
+  visibleIssue: string | undefined,
+): string | undefined {
+  const technicalIssue = workbenchTechnicalIssue(value);
+  if (!technicalIssue || !visibleIssue) return technicalIssue;
+
+  const summary = visibleIssue.trim().replace(/[。.!！?？]+$/u, "");
+  if (technicalIssue.replace(/[。.!！?？]+$/u, "") === summary) return undefined;
+  if (technicalIssue.startsWith(summary) && /^[。！？]/u.test(technicalIssue.slice(summary.length))) {
+    return workbenchTechnicalIssue(technicalIssue.slice(summary.length + 1));
+  }
+  return technicalIssue;
+}
+
+export function workbenchRunOverview(run: FactoryRun): {
+  status: string;
+  tone?: FactoryTone;
+  impact?: string;
+  issue?: string;
+  next?: string;
+} {
+  const delivery = deliveryPresentation(run);
+  const preview = Boolean(conversationPreviews(run).primaryUrl);
+  if (isTerminalRun(run)) return { status: run.status === "canceled" ? "已丢弃" : "已完成" };
+  if (canRecoverRemoteDelivery(run) || hasResumedLegacyDelivery(run)) {
+    return { status: "合并状态未确认", impact: "现有合并请求的状态尚未确认，任务暂时无法收尾。" };
+  }
+  if (run.status === "failed" || run.status === "interrupted") {
+    const step = run.phase === "prepare" ? "规划" : run.phase === "build" && run.activeSlot !== "reviewer" ? "实现" : "复核";
+    const technicalIssue = workbenchTechnicalIssue(run.lastError);
+    const issue = readableWorkbenchIssue(technicalIssue);
+    const httpStatus = technicalIssue?.match(/(?:HTTP(?: status)?|status(?: code)?|(?:server|API) returned)\s*[:：]?\s*(401|403|429|502|503|504)\b/i)?.[1];
+    const serviceUnavailable = httpStatus === "502" || httpStatus === "503" || httpStatus === "504";
+    const accessDenied = httpStatus === "401" || httpStatus === "403";
+    if (run.status === "failed") {
+      const missingDateColumn = issue && /(?:CSV|导入)/iu.test(issue) &&
+        /(?:缺少|缺失|没有)[^。；]{0,16}日期[^。；]{0,8}(?:列|字段)/u.test(issue);
+      const impact = preview ? "仍可查看上一次生成的效果。" : run.phase === "prepare"
+        ? "方案还未生成，任务未开始实施。"
+        : run.phase === "build" ? "改动未完成，暂时没有可供查看的预览。"
+        : "复核未完成，暂不能交付。";
+      return {
+        status: step + "失败",
+        issue: missingDateColumn ? issue
+          : serviceUnavailable ? `上游服务暂时不可用（HTTP ${httpStatus}）。`
+          : accessDenied ? `上游服务拒绝访问（HTTP ${httpStatus}）。`
+          : httpStatus === "429" ? "上游服务限制了请求频率（HTTP 429）。"
+          : issue ?? (technicalIssue ? "下方详情中有失败原因。" : "记录中没有可显示的具体原因。"),
+        impact,
+        next: missingDateColumn ? "补齐日期列后重试。"
+          : serviceUnavailable || httpStatus === "429" ? "等待服务恢复后，由有权限的人员重试。"
+          : accessDenied ? "请有权限的人员核对连接授权。"
+          : "请任务负责人核对失败步骤和已有记录后决定是否重试。",
+      };
+    }
+    return run.lastError?.trim()
+      ? { status: step + "中断", issue, impact: "任务停在当前步骤。" }
+      : { status: "已暂停" };
+  }
+  if (run.status === "running" || delivery?.active) {
+    const status = delivery?.label === "等待 CI" ? "正在等待合并检查"
+      : delivery?.label === "合并中" ? "正在合并改动"
+      : delivery?.label === "创建 PR 中" ? "正在创建合并请求"
+      : run.remoteActivity ? "正在准备交付"
+      : run.phase === "prepare" ? "正在整理方案"
+      : run.activeSlot === "reviewer" || run.phase === "review" ? "正在复核结果"
+      : "正在实现改动";
+    return { status };
+  }
+  if (run.phase === "prepare" && run.status === "needs_input") return { status: "等待确认方案" };
+  if (run.phase === "review" && run.status === "ready") {
+    if (hasPrEvidence(run)) {
+      if (delivery?.label === "PR 已合并，待确认交付") {
+        return { status: "已合并", impact: "改动已合并，工厂还未记录完成。" };
+      }
+      if (delivery?.label === "PR 已关闭（未合并）") {
+        return { status: "合并请求已关闭", impact: "这次改动尚未合入目标分支。" };
+      }
+      if (delivery?.label === "PR 待人工合并" || run.delivery?.prState === "open") {
+        return { status: "等待合并", impact: "合并请求已建好，改动还未合入目标分支。" };
+      }
+      return { status: "合并状态未确认", impact: "已有合并请求，工厂尚未确认合并结果。" };
+    }
+    const readiness = reviewReadyPresentation(run);
+    const previewImpact = run.preview?.status === "failed" ? "预览未能启动，当前无法打开效果页。" : "";
+    if (readiness.kind === "preview-failed") {
+      return { status: readiness.label, tone: readiness.tone, impact: previewImpact };
+    }
+    if (readiness.kind === "blocked") {
+      return {
+        status: readiness.label,
+        tone: readiness.tone,
+        impact: ["暂不能交付。", previewImpact].filter(Boolean).join(" "),
+        issue: [...(run.review?.blockers ?? []), ...(run.review?.unverified ?? [])]
+          .map(workbenchTechnicalIssue).map((item) => readableWorkbenchIssue(item) ?? item).find(Boolean),
+      };
+    }
+    return { status: preview ? "可查看效果" : "复核完成", tone: readiness.tone };
+  }
+  return { status: "等待执行" };
 }
 
 export function runControlActions(run: DeliveryState): ("pause" | "resume" | "retry")[] {
@@ -382,15 +511,37 @@ export function runControlActions(run: DeliveryState): ("pause" | "resume" | "re
   return run.status === "failed" ? ["retry"] : [];
 }
 
-export function reviewReadinessLabel(run: FactoryRun): string {
-  if (run.review?.blockers.some((item) => item.trim()) || run.review?.verdict === "rework") return "有阻塞待处理";
+type VerificationRun = Parameters<typeof getVerificationBlockReason>[0];
+
+export function reviewReadiness(run: VerificationRun): { label: string; tone: "danger" | "warning" | "success" } {
   const checks = latestCheckRunsByCommand(run.checkRuns);
-  if (checks.some(isCheckUnsuccessful)) return "有阻塞待处理";
-  if (run.review?.verdict !== "approved") return "待独立复核";
-  if (checks.length === 0 && run.executionKind === "git-code") return "未跑自动检查";
-  if (run.review.unverified.some((item) => item.trim())) return "部分未验证";
-  if (checks.length === 0) return "待核对归档";
-  return getVerificationBlockReason(run) ? "待核对" : run.executionKind === "ops-local" ? "可以归档" : "可以验收";
+  const reviewBlocked = run.review !== null &&
+    (run.review.verdict !== "approved" || run.review.blockers.some((item) => item.trim()));
+  const checksFailed = checks.some(isCheckUnsuccessful);
+  const reasons = [
+    reviewBlocked ? "复核发现问题" : !run.review ? "待独立复核" : null,
+    checksFailed ? "自动检查未通过" : checks.length === 0 && run.executionKind === "git-code" ? "未跑自动检查" : null,
+    run.review?.unverified.some((item) => item.trim()) ? "部分未验证" : null,
+  ].filter(Boolean);
+  if (reasons.length > 0) {
+    return { label: reasons.join(" · "), tone: reviewBlocked || checksFailed ? "danger" : "warning" };
+  }
+  if (getVerificationBlockReason(run)) return { label: "待核对", tone: "warning" };
+  if (checks.length === 0) return { label: "待核对归档", tone: "success" };
+  return { label: run.executionKind === "ops-local" ? "可以归档" : "可以验收", tone: "success" };
+}
+
+export function reviewReadyPresentation(run: VerificationRun & Partial<Pick<FactoryRun, "preview">>) {
+  const readiness = reviewReadiness(run);
+  if (readiness.tone !== "success") return { ...readiness, kind: "blocked" as const };
+  if (run.preview?.status === "failed") {
+    return { label: "预览失败", tone: "danger" as const, kind: "preview-failed" as const };
+  }
+  return { ...readiness, kind: "ready" as const };
+}
+
+export function reviewReadinessLabel(run: FactoryRun): string {
+  return reviewReadiness(run).label;
 }
 
 export function needsUserAttention(run: DeliveryState): boolean {
@@ -470,7 +621,8 @@ export function runStatusBadge(
     return { label: "等你拍板", tone: "warning" };
   }
   if (run.phase === "review" && run.status === "ready") {
-    return { label: reviewReadinessLabel(run), tone: "warning" };
+    const { label, tone } = reviewReadyPresentation(run);
+    return { label, tone };
   }
   if (run.phase === "build" && run.status === "running") {
     if (run.activeSlot === "reviewer") {
@@ -525,6 +677,7 @@ function runMatchesWords(run: FactoryRun, words: readonly string[]): boolean {
     humanPhase,
     HUMAN_EXECUTION_KIND_LABELS[run.executionKind],
     runStatusBadge(run).label,
+    workbenchRunOverview(run).status,
     FACTORY_PHASE_LABELS[run.phase],
     FACTORY_STATUS_LABELS[run.status],
     ...repoFields,
@@ -1205,11 +1358,14 @@ export function slotBindingSummary(
   }
   const builderKey = profileModelSignature(slots.builder);
   const reviewerKey = profileModelSignature(slots.reviewer);
-  const isDualModel = Boolean(builderKey && reviewerKey && builderKey !== reviewerKey);
+  const independent = slots.reviewer && isIndependentReviewerProfile(slots.reviewer, slots.builder?.id);
+  const isDualModel = Boolean(independent && builderKey && reviewerKey && builderKey !== reviewerKey);
 
   let summaryText: string;
   if (!slots.builder || !slots.reviewer) {
-    summaryText = "还没选齐写代码和把关的模型，将自动匹配可用模型";
+    summaryText = "缺少编码或独立复核预设，请检查岗位分配。";
+  } else if (!independent) {
+    summaryText = "复核不能使用编码岗位、主管或顾问的预设，请另选独立复核岗位。";
   } else if (isDualModel) {
     summaryText = `已用不同模型分工：${slots.builder.name} 写代码，${slots.reviewer.name} 把关`;
   } else {
@@ -1514,9 +1670,9 @@ export function buildPlanDecisionBrief(
 export function latestProgressLabel(run: FactoryRun): string {
   const delivery = deliveryPresentation(run);
   if (delivery) return delivery.detail || delivery.label;
-  if (run.status === "interrupted") return run.lastError?.trim() || "已暂停，可继续执行";
+  if (run.status === "interrupted") return workbenchRunOverview(run).status;
   if (run.phase === "prepare" && run.status === "needs_input") return "方案已整理好，等你拍板";
-  if (run.phase === "review" && run.status === "ready") return reviewReadinessLabel(run);
+  if (run.phase === "review" && run.status === "ready") return reviewReadyPresentation(run).label;
   if (run.phase === "done") return "已完成交付";
   if (run.phase === "canceled") return "已放弃";
 
@@ -1828,9 +1984,7 @@ export function buildArtifactStats(
             ? "warning"
             : isAwaitingPrMerge
               ? "info"
-              : checksPassed > 0
-                ? "success"
-                : "warning";
+              : reviewReadiness(run).tone;
     roleLabel = reviewReadinessLabel(run);
   } else if (run.status === "running") {
     dotTone = "info";
@@ -1929,8 +2083,8 @@ export function buildKanbanColumns(
   return {
     columns: [
       { key: "active", title: "进行中", tone: "info", runs: inbox.inProgress },
-      { key: "attention", title: "待处理 / 验收", tone: "warning", runs: inbox.exceptions },
-      { key: "done", title: "已完成", tone: "success", runs: inbox.completed },
+      { key: "attention", title: "待处理", tone: "warning", runs: inbox.exceptions },
+      { key: "done", title: "已结束", tone: "success", runs: inbox.completed },
     ],
     archived: inbox.archived,
     totalCount: inbox.counts.matched,
@@ -1969,6 +2123,9 @@ function stageToneForStatus(status: RunProgressStageStatus): FactoryTone {
 }
 
 export function buildRunProgress(run: FactoryRun): RunProgress {
+  const phase = run.phase === "review" && run.status === "running" && run.activeSlot === "reviewer"
+    ? "build"
+    : run.phase;
   const planAgentId = run.slotAgentIds?.planner ?? (run.activeSlot === "planner" ? run.activeAgentId : null);
   const buildAgentId = run.slotAgentIds?.builder ?? (run.activeSlot === "builder" ? run.activeAgentId : null);
   const reviewAgentId = run.slotAgentIds?.reviewer ?? (run.activeSlot === "reviewer" ? run.activeAgentId : null);
@@ -1980,16 +2137,16 @@ export function buildRunProgress(run: FactoryRun): RunProgress {
   let reviewStatus: RunProgressStageStatus = "pending";
   let reviewDetail = "待开始";
   let deliverStatus: RunProgressStageStatus = "pending";
-  let deliverDetail = "待验收";
-  const currentDelivery = deliveryPresentation(run);
+  let deliverDetail = "待开始";
+  const currentDelivery = phase === run.phase ? deliveryPresentation(run) : null;
 
   const hasPlan = Boolean(run.plan);
   const hasBuild = Boolean(run.build);
   const hasReview = Boolean(run.review);
-  const hasBlockers = (run.review?.blockers.length ?? 0) > 0;
+  const reviewBlocked = run.review?.verdict === "rework" || run.review?.blockers.some((item) => item.trim());
   const reworkSuffix = run.reworkRound > 0 ? ` · 返工 ${run.reworkRound}/${run.maxRework}` : "";
 
-  if (run.phase === "done") {
+  if (phase === "done") {
     planStatus = "done";
     planDetail = "已完成";
     buildStatus = "done";
@@ -1997,8 +2154,8 @@ export function buildRunProgress(run: FactoryRun): RunProgress {
     reviewStatus = "done";
     reviewDetail = hasReview ? "已通过" : "已跳过";
     deliverStatus = "done";
-    deliverDetail = deliveryPresentation(run)?.label ?? "已交付";
-  } else if (run.phase === "canceled") {
+    deliverDetail = currentDelivery?.label ?? "已交付";
+  } else if (phase === "canceled") {
     planStatus = hasPlan ? "done" : "canceled";
     planDetail = hasPlan ? "已完成" : "已放弃";
     buildStatus = hasBuild ? "done" : hasPlan ? "canceled" : "pending";
@@ -2007,7 +2164,7 @@ export function buildRunProgress(run: FactoryRun): RunProgress {
     reviewDetail = hasReview ? "已复核" : "未开始";
     deliverStatus = "canceled";
     deliverDetail = "已丢弃";
-  } else if (run.phase === "prepare") {
+  } else if (phase === "prepare") {
     if (run.status === "needs_input") {
       planStatus = "waiting";
       planDetail = (run.plan?.questions.length ?? 0) > 0 ? `待回复 ${run.plan?.questions.length} 题` : "待启动";
@@ -2021,7 +2178,7 @@ export function buildRunProgress(run: FactoryRun): RunProgress {
       planStatus = "active";
       planDetail = "调研中";
     }
-  } else if (run.phase === "build") {
+  } else if (phase === "build") {
     planStatus = "done";
     planDetail = "已完成";
     const inReviewSlot = run.activeSlot === "reviewer";
@@ -2054,31 +2211,30 @@ export function buildRunProgress(run: FactoryRun): RunProgress {
         reviewDetail = "待复验";
       }
     }
-  } else if (run.phase === "review") {
+  } else if (phase === "review") {
     planStatus = "done";
     planDetail = "已完成";
     buildStatus = "done";
     buildDetail = run.reworkRound > 0 ? `已完成${reworkSuffix}` : "已完成";
-    if (hasBlockers) {
+    if (reviewBlocked) {
       reviewStatus = "error";
-      reviewDetail = `${run.review?.blockers.length ?? 0} 项阻塞`;
+      reviewDetail = "复核发现问题";
     } else {
       reviewStatus = run.review?.verdict === "approved" ? "done" : "waiting";
       reviewDetail = run.review?.verdict === "approved" ? "已通过" : "待独立复核";
     }
+    const needsReconciliation = currentDelivery?.label === "合并状态未确认";
     if (run.status === "failed") {
       deliverStatus = "error";
-      deliverDetail = "交付失败";
+      deliverDetail = needsReconciliation ? currentDelivery.label : "交付失败";
     } else if (currentDelivery?.active || run.status === "running") {
       deliverStatus = "active";
-      deliverDetail = "交付中";
-    } else {
+      deliverDetail = currentDelivery?.label ?? "交付中";
+    } else if (needsReconciliation || (run.status === "ready" && (currentDelivery || !getVerificationBlockReason(run)))) {
       deliverStatus = "waiting";
-      deliverDetail = reviewReadinessLabel(run);
+      deliverDetail = currentDelivery?.label ?? (run.executionKind === "ops-local" ? reviewReadinessLabel(run) : "待验收");
     }
   }
-
-  if (run.phase === "review" && currentDelivery) deliverDetail = currentDelivery.label;
 
   const stages: [RunProgressStage, RunProgressStage, RunProgressStage, RunProgressStage] = [
     {
@@ -2126,19 +2282,19 @@ export function buildRunProgress(run: FactoryRun): RunProgress {
   const completedStages = stages.filter((stage) => stage.status === "done").length;
 
   let percent = 0;
-  if (run.phase === "done") {
+  if (phase === "done") {
     percent = 100;
-  } else if (run.phase === "canceled") {
+  } else if (phase === "canceled") {
     percent = Math.min(85, completedStages * 25);
-  } else if (run.phase === "prepare") {
+  } else if (phase === "prepare") {
     percent = run.status === "needs_input" ? 25 : 12;
-  } else if (run.phase === "build") {
+  } else if (phase === "build") {
     if (run.activeSlot === "reviewer") {
       percent = 75;
     } else {
       percent = run.reworkRound > 0 ? 58 : 48;
     }
-  } else if (run.phase === "review") {
+  } else if (phase === "review") {
     if (run.status === "running") {
       percent = 95;
     } else if (run.delivery?.merged || run.delivery?.prState === "merged") {
@@ -2152,10 +2308,10 @@ export function buildRunProgress(run: FactoryRun): RunProgress {
 
   let tone: FactoryTone = "info";
   let statusSummary = "执行中";
-  if (run.phase === "done") {
+  if (phase === "done") {
     tone = "success";
-    statusSummary = deliveryPresentation(run)?.label ?? "已完成";
-  } else if (run.phase === "canceled") {
+    statusSummary = currentDelivery?.label ?? "已完成";
+  } else if (phase === "canceled") {
     tone = "muted";
     statusSummary = "已丢弃";
   } else if (run.status === "failed") {
@@ -2164,31 +2320,32 @@ export function buildRunProgress(run: FactoryRun): RunProgress {
   } else if (run.status === "interrupted") {
     tone = "warning";
     statusSummary = "已暂停";
-  } else if (run.phase === "prepare" && run.status === "needs_input") {
+  } else if (phase === "prepare" && run.status === "needs_input") {
     tone = "warning";
     statusSummary = planDetail;
-  } else if (run.phase === "review" && run.status === "ready") {
+  } else if (phase === "review" && run.status === "ready") {
     const isPrMerged = Boolean(run.delivery?.merged || run.delivery?.prState === "merged");
     const isPrClosed = run.delivery?.prState === "closed" && !run.delivery?.merged;
     const isAwaitingPr =
       run.stopAt === "pr" &&
       Boolean(run.delivery?.prNumber ?? run.prNumber ?? run.delivery?.prUrl ?? run.prUrl) &&
       (run.events ?? []).some((event) => event.kind === "pr_ready" || event.kind === "pr_ready_for_merge");
-    if (hasBlockers) {
-      tone = "danger";
-      statusSummary = `${run.review?.blockers.length ?? 0} 项阻塞`;
-    } else if (isPrMerged) {
+    if (isPrMerged) {
       tone = "success";
       statusSummary = "PR 已合并（待清理）";
     } else if (isPrClosed) {
       tone = "warning";
       statusSummary = "PR 已关闭（未合并）";
-    } else if (isAwaitingPr) {
+    } else if (isAwaitingPr || run.delivery?.prState === "open") {
       tone = "info";
       statusSummary = "待合 PR";
+    } else if (currentDelivery) {
+      tone = "warning";
+      statusSummary = currentDelivery.label;
     } else {
-      tone = "success";
-      statusSummary = reviewReadinessLabel(run);
+      const readiness = reviewReadyPresentation(run);
+      tone = readiness.tone;
+      statusSummary = readiness.label;
     }
   } else if (run.activeSlot === "planner") {
     tone = "info";
@@ -2201,7 +2358,9 @@ export function buildRunProgress(run: FactoryRun): RunProgress {
     statusSummary = run.reworkRound > 0 ? `返工中 (${run.reworkRound}/${run.maxRework})` : "编码中";
   }
 
-  if (currentDelivery) {
+  if (phase === "review" && (deliverStatus === "error" || deliverStatus === "active")) {
+    statusSummary = deliverDetail;
+  } else if (currentDelivery) {
     statusSummary = currentDelivery.label;
     if (currentDelivery.active) tone = "info";
   }
@@ -2266,6 +2425,13 @@ function resolveProfileModelLabel(
   const profile = profiles.find((item) => item.id === profileId);
   if (!profile) return null;
   return profile.model || profile.name || null;
+}
+
+export function dispatchLabel(item: NonNullable<FactoryRun["dispatches"]>[number]): string {
+  const model = item.observedModel || item.model + "（请求）";
+  const effort = item.observedEffort || (item.effort ? item.effort + "（请求）" : "档位未知");
+  const changed = item.observedEffort && item.effort && item.observedEffort !== item.effort;
+  return model + " · " + effort + (changed ? "（请求 " + item.effort + "）" : "");
 }
 
 export function buildRunSessions(
@@ -2411,8 +2577,10 @@ export function buildRunSessions(
       summary = live?.title?.trim() || null;
     }
 
+    const dispatch = run.dispatches?.findLast(item => item.agentId === agentId);
     const modelLabel =
       live?.model?.trim() ||
+      dispatch?.observedModel || dispatch?.model ||
       resolveProfileModelLabel(slot, profiles, slotBindings) ||
       live?.provider?.trim() ||
       null;

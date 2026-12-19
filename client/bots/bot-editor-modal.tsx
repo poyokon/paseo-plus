@@ -118,7 +118,7 @@ async function fetchProviderModels(paseo: PaseoClient, provider: string): Promis
     }));
 }
 
-function matchesCatalogModel(model: CatalogModel, target: string): boolean {
+export function matchesCatalogModel(model: CatalogModel, target: string): boolean {
   const normalized = target.trim();
   if (!normalized) return false;
   return model.id === normalized || Boolean(model.aliases?.includes(normalized));
@@ -139,7 +139,7 @@ function useAvailableProviders(hostId?: string) {
   });
 }
 
-function useProviderModels(hostId: string | undefined, provider: string | null) {
+export function useProviderModels(hostId: string | undefined, provider: string | null) {
   const paseo = usePaseo();
   return useQuery({
     queryKey: providerModelsQueryKey(hostId, provider ?? ""),
@@ -150,7 +150,7 @@ function useProviderModels(hostId: string | undefined, provider: string | null) 
   });
 }
 
-function useBotRuntimeCatalog(hostId: string | undefined, provider: string, customProvider: boolean) {
+export function useBotRuntimeCatalog(hostId: string | undefined, provider: string, customProvider: boolean) {
   const providersQuery = useAvailableProviders(hostId);
   const providers = providersQuery.data ?? [];
   const selectedBaseProvider = normalizeProviderId(provider);

@@ -120,6 +120,12 @@ export const FactoryProfileInfoSchema = z.object({
 });
 export type FactoryProfileInfo = z.infer<typeof FactoryProfileInfoSchema>;
 
+export function isIndependentReviewerProfile(
+  profile: Pick<FactoryProfileInfo, "id" | "name">, builderId?: string | null,
+): boolean {
+  return profile.id !== builderId && !/主管|顾问|\b(?:supervisor|advisor)\b/i.test(profile.name);
+}
+
 export const FACTORY_PR_PLATFORMS = ["github", "gitea"] as const;
 export const FactoryPrPlatformSchema = z.enum(FACTORY_PR_PLATFORMS);
 export type FactoryPrPlatform = z.infer<typeof FactoryPrPlatformSchema>;
@@ -219,6 +225,8 @@ export const FactoryProjectGroupSchema = z.object({
 export type FactoryProjectGroup = z.infer<typeof FactoryProjectGroupSchema>;
 
 export const FactorySettingsSchema = z.object({
+  adaptiveRouting: z.boolean().default(true),
+  criticalAdvisor: z.boolean().default(false),
   slotProfileIds: z.partialRecord(FactorySlotSchema, nullableString).default({}),
   autoOpenPanel: z.boolean().default(true),
   autoMergePr: z.boolean().default(true),
@@ -396,6 +404,8 @@ export function migrateFactorySettings(values: unknown, fromVersion: number): Fa
 
   return FactorySettingsSchema.parse({
     slotProfileIds,
+    adaptiveRouting: FactorySettingsSchema.shape.adaptiveRouting.safeParse(values.adaptiveRouting).data,
+    criticalAdvisor: values.criticalAdvisor === true,
     autoOpenPanel: typeof values.autoOpenPanel === "boolean" ? values.autoOpenPanel : undefined,
     autoMergePr: typeof values.autoMergePr === "boolean" ? values.autoMergePr : undefined,
     prMergeMethod: mergeMethod.success ? mergeMethod.data : undefined,
@@ -445,7 +455,42 @@ export const FactoryQuestionSchema = z.object({
 });
 export type FactoryQuestion = z.infer<typeof FactoryQuestionSchema>;
 
+export const FactoryTaskKindSchema = z.enum(["general", "frontend", "architecture", "operations"]);
+export const FactoryComplexitySchema = z.enum(["routine", "complex", "critical"]);
+export const FactoryFailureKindSchema = z.enum([
+  "reasoning", "implementation", "environment", "permission", "quota", "network", "requirements", "unknown",
+]);
+
+export const FactoryDispatchSchema = z.object({
+  advisory: z.boolean().optional(),
+  readOnly: z.boolean().optional(),
+  completionRecovered: z.boolean().optional(),
+  executionId: z.string(),
+  agentId: z.string(),
+  slot: FactorySlotSchema,
+  requirementRevision: nonNegativeInt,
+  reworkRound: nonNegativeInt,
+  profileId: z.string(),
+  role: z.string(),
+  provider: z.string(),
+  model: z.string(),
+  modeId: nullableString,
+  effort: nullableString,
+  observedModel: nullableString,
+  observedEffort: nullableString,
+  reason: z.string(),
+  complexity: FactoryComplexitySchema,
+  quotaPct: z.number().min(0).max(100).nullable(),
+  startedAt: z.string(),
+  finishedAt: z.string().optional(),
+  inputTokens: nonNegativeInt.optional(),
+  outputTokens: nonNegativeInt.optional(),
+});
+export type FactoryDispatch = z.infer<typeof FactoryDispatchSchema>;
+
 export const FactoryPlanSchema = z.object({
+  taskKind: FactoryTaskKindSchema.optional(),
+  complexity: FactoryComplexitySchema.optional(),
   summary: z.string().min(1),
   executionKind: FactoryExecutionKindSchema.optional(),
   impact: z.string().optional(),
@@ -509,6 +554,7 @@ export const FactoryReviewScopeNotesSchema = z.array(z.object({
 export type FactoryReviewScopeNotes = z.infer<typeof FactoryReviewScopeNotesSchema>;
 
 export const FactoryReviewReportSchema = z.object({
+  failureKind: FactoryFailureKindSchema.optional(),
   verdict: FactoryReviewVerdictSchema,
   summary: z.string().min(1),
   blockers: strings,
@@ -698,6 +744,10 @@ const FactoryRemoteDeliveryIntentSchema = z.object({
 export type FactoryRemoteDeliveryIntent = z.infer<typeof FactoryRemoteDeliveryIntentSchema>;
 
 export const FactoryRunSchema = z.object({
+  adaptiveRouting: z.boolean().optional(),
+  criticalAdvisor: z.boolean().optional(),
+  advisorReport: FactoryReviewReportSchema.optional(),
+  dispatches: z.array(FactoryDispatchSchema).optional(),
   id: z.string().min(1),
   revision: nonNegativeInt.default(0),
   projectId: z.string().min(1),

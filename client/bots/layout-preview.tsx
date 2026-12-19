@@ -111,7 +111,7 @@ function BotsLayoutPreview({ theme: hostTheme, compact }: { theme: PluginTheme; 
     })),
     hostId, layoutPreview: true, loading: false, error: null,
     create: unavailable, remove: unavailable, adopt: unavailable, handoff: unavailable,
-    readHandoff: unavailable, ensure: unavailable, selectThread: unavailable,
+    readHandoff: unavailable, findAgent: unavailable, commitDraft: unavailable, selectThread: unavailable,
     closeThread: unavailable, renameThread: unavailable,
     async update({ id, patch }) {
       const record = store.bots.find((bot) => bot.id === id);
@@ -119,19 +119,6 @@ function BotsLayoutPreview({ theme: hostTheme, compact }: { theme: PluginTheme; 
       const pinned = patch.pinned ?? record.pinned;
       setBots((previous) => previous.map((bot) => bot.id === id ? { ...bot, pinned } : bot));
       return { ...record, pinned };
-    },
-    async createThread({ id }) {
-      const bot = bots.find((entry) => entry.id === id);
-      if (!bot) return unavailable();
-      const topic: SampleTopic = {
-        id: `${id}-${bot.topics.length}`, title: "新话题", message: "暂无消息",
-        timestamp: new Date().toISOString(), unread: false, tone: "muted",
-      };
-      await new Promise((resolve) => setTimeout(resolve, 350));
-      setBots((previous) => previous.map((entry) => entry.id === id
-        ? { ...entry, topics: [topic, ...entry.topics] } : entry));
-      const thread = { agentId: topic.id, workspaceId: hostId, title: topic.title, createdAt: topic.timestamp };
-      return { agentId: topic.id, workspaceId: hostId, thread };
     },
   };
 
@@ -151,6 +138,17 @@ function BotsLayoutPreview({ theme: hostTheme, compact }: { theme: PluginTheme; 
       }}
       fixture={{
         signals,
+        async createThread(id) {
+          const bot = bots.find((entry) => entry.id === id);
+          if (!bot) return unavailable();
+          const topic: SampleTopic = {
+            id: `${id}-${bot.topics.length}`, title: "新话题", message: "暂无消息",
+            timestamp: new Date().toISOString(), unread: false, tone: "muted",
+          };
+          await new Promise((resolve) => setTimeout(resolve, 350));
+          setBots((previous) => previous.map((entry) => entry.id === id
+            ? { ...entry, topics: [topic, ...entry.topics] } : entry));
+        },
         createBot: () => {
           setEditor(null);
           setBots((previous) => [...previous, sampleBot(`sample-${previous.length + 1}`, `示例 Bot ${previous.length + 1}`, "#2563EB", [])]);

@@ -7,8 +7,8 @@ import {
   DEFAULT_BOTS_SETTINGS, type BotsSettingsValues, BOTS_PREVIEW_SERVER_ID, BOT_ID_METADATA_KEY, BOT_MAX_OPEN_THREADS,
   BOT_TOPIC_WORKSPACE_METADATA_KEY,
   adoptBotAgentRpc, allowsBotProject, botProviderModel, botRecordSchema, boundBotId,
-  closeBotThreadRpc, createBotRpc, createBotThreadRpc, deleteBotRpc, ensureBotAgentRpc,
-  getOpenBotThreads, isActiveBotAgent, isExcludedBotSession, listBotsRpc,
+  closeBotThreadRpc, commitBotDraftRpc, createBotRpc, createBotThreadRpc, deleteBotRpc, ensureBotAgentRpc,
+  findBotAgentRpc, getOpenBotThreads, isActiveBotAgent, isExcludedBotSession, listBotsRpc, normalizeProviderId,
   renameBotThreadRpc, selectBotThreadRpc,
   upsertBotScheduleRpc, deleteBotScheduleRpc, toggleBotScheduleRpc, runBotScheduleRpc,
   handoffBotThreadRpc, readBotHandoffRpc, updateBotRpc, watchBotsSubscription,
@@ -21,7 +21,7 @@ import {
 } from "./handoff";
 import { registerBotPrompt } from "./prompt";
 import { ensureProviderConfigured } from "./provider";
-import { BotStore } from "./store";
+import { BotStore, type DraftReceipt, type StoredBot } from "./store";
 import { BotMemory, registerBotMemory } from "./memory";
 import { BOT_SCHEDULE_MARKER, BotScheduler } from "./scheduler";
 import { classifyOperation, onceActions } from "../auto-review/policy";
@@ -35,7 +35,7 @@ function newBot(draft: BotDraft): BotRecord {
   return botRecordSchema.parse({ ...draft, id: randomUUID(), createdAt: time, updatedAt: time });
 }
 
-function findBot(bots: BotRecord[], id: string): BotRecord {
+function findBot(bots: StoredBot[], id: string): StoredBot {
   const bot = bots.find((entry) => entry.id === id);
   if (!bot) throw new Error("Bot 已不存在");
   return bot;
@@ -68,6 +68,8 @@ function isWorkspaceKeyConflict(error: unknown): boolean {
   return code === "workspace_request_key_conflict" ||
     (typeof message === "string" && message.includes("workspace_request_key_conflict"));
 }
+
+class DraftPreflightError extends Error {}
 
 const MAX_OPEN_THREADS_ERROR = "此 Bot 已达到 12 个同时进行的话题上限，请先结束部分话题。";
 
@@ -278,7 +280,7 @@ export class BotService {
 
   async list() {
     try {
-      return { bots: await this.store.read(), error: null };
+      return { bots: (await this.store.read()).map(bot => botRecordSchema.parse(bot)), error: null };
     } catch (error) {
       return { bots: [], error: error instanceof Error ? error.message : "无法读取 Bot 数据" };
     }
@@ -314,6 +316,7 @@ export class BotService {
     const initial = input.id ? null : newBot(input.draft!);
     const botId = input.id ?? initial!.id;
     const bot = await this.withBotLock(`adopt-agent:${input.agentId}`, () => this.withBotLock(botId, async () => {
+      if (input.id) await this.reconcileDraftThreads(botId, paseo);
       const original = await this.store.transaction((bots) => input.id ? findBot(bots, botId) : null);
       const agent = (await handle.refresh())?.agent;
       if (!agent || !usable(agent) || !agent.workspaceId || isExcludedBotSession(agent)) {
@@ -456,17 +459,19 @@ export class BotService {
     settings: BotsSettingsValues,
     paseo: Paseo,
     registerCleanup: (cleanup: () => Promise<void>) => void,
+    stableToken?: string,
   ) {
     const { botDir } = await this.store.workspaceDir(bot.id, settings.workspaceRoot);
     const normalizedBotDir = normalizeDirPath(botDir);
     const targetProjectId = await this.resolveDedicatedBotProjectId(bot, botDir, paseo);
     const workspaceId = stableWorkspaceId("bot-topic", bot.id, agentId);
-    const topicToken = `${agentId}:${randomUUID()}`;
+    const topicToken = stableToken ?? `${agentId}:${randomUUID()}`;
     registerCleanup(() => archiveTopicWorkspaceIfUnused(this.store, paseo, bot.id, workspaceId, topicToken));
     const source = targetProjectId
       ? { kind: "directory" as const, path: botDir, projectId: targetProjectId }
       : { kind: "directory" as const, path: botDir };
-    const workspace = await paseo.workspaces.create({
+    const existing = stableToken ? await paseo.workspaces.ref(workspaceId).refresh() : null;
+    const workspace = existing ?? await paseo.workspaces.create({
       workspaceId,
       idempotencyKey: `bot-topic:${bot.id}:${workspaceId}`,
       title: topicTitle,
@@ -633,83 +638,241 @@ export class BotService {
     });
   }
 
-  createThread({ id, title }: RpcInput<typeof createBotThreadRpc>, paseo: Paseo) {
-    return this.withBotLock(id, async () => {
-      const normalizedTitle = title?.trim() || undefined;
-      const bot = await this.store.transaction((bots) => {
-        const found = findBot(bots, id);
-        if (getOpenBotThreads(found).length >= BOT_MAX_OPEN_THREADS) {
-          throw new Error(MAX_OPEN_THREADS_ERROR);
-        }
-        return found;
+  createThread(input: RpcInput<typeof createBotThreadRpc>, paseo: Paseo) {
+    return this.withBotLock(input.id, async () => {
+      await this.reconcileDraftThreads(input.id, paseo);
+      return this.createThreadLocked(input, paseo);
+    });
+  }
+
+  private async reconcileDraftThreads(id: string, paseo: Paseo, activeDraftId?: string) {
+    const bot = findBot(await this.store.read(), id);
+    for (const [draftId, receipt] of Object.entries(bot.draftReceipts ?? {})) {
+      const { agentId, workspaceId } = receipt;
+      if (receipt.state !== "creating" || !workspaceId) continue;
+      const agent = (await paseo.agents.ref(agentId).refresh().catch(() => null))?.agent;
+      if (!agent || agent.id !== agentId || agent.archivedAt || agent.workspaceId !== workspaceId ||
+          boundBotId(agent) !== id || isExcludedBotSession(agent)) continue;
+      const workspace = await paseo.workspaces.ref(workspaceId).refresh().catch(() => null);
+      if (!workspace) continue;
+      await this.store.transaction(bots => {
+        const current = findBot(bots, id);
+        if (!isWorkspacePermitted(current, workspace)) return;
+        const existing = current.threads.find(thread => thread.agentId === agentId);
+        if (existing?.endedAt || (existing && existing.workspaceId !== workspaceId)) return;
+        if (!existing && getOpenBotThreads(current).length >= BOT_MAX_OPEN_THREADS) return;
+        this.registerDraftThread(current, draftId, workspaceId, activeDraftId === draftId || !current.activeAgentId);
       });
-      const [, preflight] = await Promise.all([
-        ensureProviderConfigured(paseo, bot.runtime.provider),
-        resolveDefaultWorkspace(bot, paseo).then(async (workspace) => workspace
-          ? { workspace }
+    }
+  }
+
+  private registerDraftThread(bot: StoredBot, draftId: string, workspaceId: string, activate: boolean) {
+    const receipt = bot.draftReceipts![draftId]!;
+    const { agentId, runtime } = receipt;
+    const existing = bot.threads.find(thread => thread.agentId === agentId);
+    const thread: BotThreadRef = existing ?? {
+      agentId, workspaceId, provider: runtime.provider, model: runtime.model,
+      createdAt: now(), endedAt: null,
+    };
+    if (!existing) bot.threads.push(thread);
+    receipt.state = "ready";
+    if (activate) {
+      bot.activeAgentId = agentId;
+      bot.activeWorkspaceId = workspaceId;
+    }
+    bot.updatedAt = now();
+    return { agentId, workspaceId, thread };
+  }
+
+  private async createThreadLocked(
+    { id, title }: RpcInput<typeof createBotThreadRpc>,
+    paseo: Paseo,
+    draft?: { id: string; receipt: DraftReceipt },
+  ) {
+    const normalizedTitle = title?.trim() || undefined;
+    const agentId = draft?.receipt.agentId ?? randomUUID();
+    const bot = await this.store.transaction((bots) => {
+      const found = findBot(bots, id);
+      assertOpenThreadCapacity(found, agentId);
+      return found;
+    });
+    const selectedRuntime = draft?.receipt.runtime ?? bot.runtime;
+    const [, preflight] = await Promise.all([
+      !draft || draft.receipt.workspaceId ? ensureProviderConfigured(paseo, selectedRuntime.provider) : undefined,
+      draft?.receipt.workspaceId ? { id: draft.receipt.workspaceId, snapshot: undefined } :
+        resolveDefaultWorkspace(bot, paseo).then(async workspace => workspace
+          ? { id: workspace.id, snapshot: workspace }
           : { settings: await this.options.readSettings?.() ?? DEFAULT_BOTS_SETTINGS }),
-      ]);
-      const agentId = randomUUID();
-      let createdAgentId: string | undefined;
-      let cleanupWorkspace: (() => Promise<void>) | undefined;
-      try {
-        let placement: { id: string; snapshot?: WorkspaceScopeSnapshot };
-        if (preflight.workspace) {
-          placement = { id: preflight.workspace.id, snapshot: preflight.workspace };
+    ]);
+    let createdAgentId: string | undefined;
+    let cleanupWorkspace: (() => Promise<void>) | undefined;
+    try {
+      let placement: { id: string; snapshot?: WorkspaceScopeSnapshot };
+      if ("settings" in preflight && preflight.settings) {
+        const { settings } = preflight;
+        if (settings.projectMode === "per_bot") {
+          const topicTitle = normalizedTitle || (draft ? "Bot 话题" : `话题 ${getOpenBotThreads(bot).length + 1}`);
+          const snapshot = await this.createTopicWorkspace(
+            bot, topicTitle, agentId, settings, paseo, (cleanup) => { cleanupWorkspace = cleanup; },
+            draft ? agentId : undefined,
+          );
+          placement = { id: snapshot.id, snapshot };
         } else {
-          const { settings } = preflight;
-          if (settings.projectMode === "per_bot") {
-            const topicTitle = normalizedTitle || `话题 ${getOpenBotThreads(bot).length + 1}`;
-            const snapshot = await this.createTopicWorkspace(
-              bot, topicTitle, agentId, settings, paseo, (cleanup) => { cleanupWorkspace = cleanup; },
-            );
-            placement = { id: snapshot.id, snapshot };
-          } else {
-            placement = await this.resolveWorkspace(bot, paseo, null, settings);
-          }
+          placement = await this.resolveWorkspace(bot, paseo, null, settings);
         }
-        const workspaceId = placement.id;
-        const { model: _model, ...runtime } = bot.runtime;
-        const created = await paseo.workspaces.ref(workspaceId).agents.create({
-          agentId,
-          idempotencyKey: `bot-thread:${agentId}`,
-          ...(normalizedTitle ? { title: `${bot.name} · ${normalizedTitle}` } : {}),
-          metadata: { [BOT_ID_METADATA_KEY]: bot.id },
-          config: { ...runtime, provider: botProviderModel(bot.runtime) },
+      } else {
+        placement = preflight;
+      }
+      const workspaceId = placement.id;
+      if (draft) {
+        const workspace = placement.snapshot ?? await paseo.workspaces.ref(workspaceId).refresh();
+        await this.store.transaction((bots) => {
+          const current = findBot(bots, id);
+          assertWorkspacePermitted(current, workspace);
+          assertOpenThreadCapacity(current, agentId);
+          current.draftReceipts![draft.id]!.workspaceId = workspaceId;
         });
-        createdAgentId = created.id;
-        const workspaceSnapshot = placement.snapshot ?? await paseo.workspaces.ref(workspaceId).refresh();
-        return await this.store.transaction((bots) => {
-          const current = bots.find((entry) => entry.id === id);
-          if (!current) throw new Error("Bot 已不存在");
-          assertWorkspacePermitted(current, workspaceSnapshot);
-          assertOpenThreadCapacity(current, created.id);
-          const time = now();
-          const thread: BotThreadRef = {
-            agentId: created.id,
-            workspaceId,
-            provider: bot.runtime.provider,
-            model: bot.runtime.model,
-            ...(normalizedTitle ? { title: normalizedTitle } : {}),
-            createdAt: time,
-            endedAt: null,
-          };
-          current.threads.push(thread);
-          current.activeAgentId = created.id;
-          current.activeWorkspaceId = workspaceId;
-          current.updatedAt = time;
-          return { agentId: created.id, workspaceId, thread };
-        });
+      }
+      const { model, ...runtime } = selectedRuntime;
+      const existing = draft ? (await paseo.agents.ref(agentId).refresh())?.agent : undefined;
+      if (existing && (existing.archivedAt || existing.workspaceId !== workspaceId ||
+          boundBotId(existing) !== id || isExcludedBotSession(existing))) {
+        throw new Error("无法恢复 Bot 草稿会话");
+      }
+      const created = existing ?? await paseo.workspaces.ref(workspaceId).agents.create({
+        agentId,
+        idempotencyKey: `bot-thread:${agentId}`,
+        ...(normalizedTitle ? { title: `${bot.name} · ${normalizedTitle}` } : {}),
+        metadata: { [BOT_ID_METADATA_KEY]: bot.id },
+        config: { ...runtime, provider: botProviderModel(selectedRuntime) },
+      });
+      createdAgentId = created.id;
+      if (draft && created.id !== agentId) throw new Error("无法确认 Bot 草稿会话");
+      const workspaceSnapshot = (!draft && placement.snapshot) || await paseo.workspaces.ref(workspaceId).refresh();
+      return await this.store.transaction((bots) => {
+        const current = findBot(bots, id);
+        assertWorkspacePermitted(current, workspaceSnapshot);
+        assertOpenThreadCapacity(current, created.id);
+        if (draft) return this.registerDraftThread(current, draft.id, workspaceId, true);
+        const time = now();
+        const thread: BotThreadRef = {
+          agentId: created.id, workspaceId, provider: runtime.provider, model,
+          ...(normalizedTitle ? { title: normalizedTitle } : {}),
+          createdAt: time, endedAt: null,
+        };
+        current.threads.push(thread);
+        current.activeAgentId = created.id;
+        current.activeWorkspaceId = workspaceId;
+        current.updatedAt = time;
+        return { agentId: created.id, workspaceId, thread };
+      });
+    } catch (error) {
+      if (!draft && createdAgentId) await paseo.agents.ref(createdAgentId).archive?.().catch(() => {});
+      if (!draft && cleanupWorkspace) await cleanupWorkspace().catch(() => {});
+      throw error;
+    }
+  }
+
+  commitDraft({ id, hostId, draftId, provider, model, thinkingOptionId, checkOnly, submission }: RpcInput<typeof commitBotDraftRpc>, paseo: Paseo) {
+    return this.withBotLock(id, async () => {
+      const identity = submission.kind === "attachment" ? submission.kind
+        : createHash("sha256").update(JSON.stringify([draftId, submission.text])).digest("hex");
+      const before = findBot(await this.store.read(), id).draftReceipts?.[draftId];
+      if (before && (before.hostId !== hostId || before.submission !== identity || before.runtime.model !== model ||
+          normalizeProviderId(before.runtime.provider) !== normalizeProviderId(provider) ||
+          (thinkingOptionId !== undefined && (before.runtime.thinkingOptionId ?? null) !== thinkingOptionId))) {
+        throw new Error("此草稿已提交，请使用原文字、模型和操作重试");
+      }
+      await this.reconcileDraftThreads(id, paseo, checkOnly ? undefined : draftId);
+      const bot = findBot(await this.store.read(), id);
+      const previous = bot.draftReceipts?.[draftId];
+      if (checkOnly && (!previous || previous.state === "creating")) {
+        return { agentId: previous?.agentId ?? stableId("bot-draft", hostId, id, draftId), status: "pending" as const };
+      }
+      const receipt = previous ?? await this.reserveDraft(bot, hostId, draftId, provider, model, thinkingOptionId, identity, paseo);
+      const { agentId } = receipt;
+      if (receipt.state === "creating") {
+        if (previous && !receipt.workspaceId) await ensureProviderConfigured(paseo, receipt.runtime.provider);
+        await this.createThreadLocked({ id }, paseo, { id: draftId, receipt });
+      }
+      const handle = paseo.agents.ref(agentId);
+      const current = findBot(await this.store.read(), id);
+      const thread = current.threads.find(entry => entry.agentId === agentId && !entry.endedAt);
+      const agent = thread && (await handle.refresh())?.agent;
+      if (!thread || !agent || agent.archivedAt || agent.workspaceId !== thread.workspaceId ||
+          boundBotId(agent) !== id || isExcludedBotSession(agent)) {
+        throw new Error("话题已结束或无法确认其 Bot 归属");
+      }
+      const workspace = await paseo.workspaces.ref(thread.workspaceId).refresh();
+      const state = await this.store.transaction(bots => {
+        const current = findBot(bots, id);
+        assertWorkspacePermitted(current, workspace);
+        if (!current.threads.some(entry => entry.agentId === agentId && !entry.endedAt)) {
+          throw new Error("话题已结束");
+        }
+        const entry = current.draftReceipts![draftId]!;
+        const before = entry.state;
+        if (before === "ready" && !checkOnly) {
+          if (current.activeAgentId !== agentId) recordThread(current, agentId, thread.workspaceId);
+          if (submission.kind === "text") entry.state = "sending";
+        }
+        return before;
+      });
+      if (submission.kind === "attachment" || (checkOnly && state === "ready")) return { agentId, status: "ready" as const };
+      if (state === "sent") return { agentId, status: "sent" as const };
+      const messageId = stableId("bot-draft-message", agentId);
+      const delivered = state === "ready"
+        ? await handle.send(submission.text, { activeTurnBehavior: "queue", messageId }).then(() => true, () => false)
+        : await this.hasDraftMessage(handle, messageId);
+      if (!delivered) return { agentId, status: "uncertain" as const };
+      await this.store.transaction(bots => {
+        findBot(bots, id).draftReceipts![draftId]!.state = "sent";
+      });
+      return { agentId, status: "sent" as const };
+    });
+  }
+
+  private async reserveDraft(bot: StoredBot, hostId: string, draftId: string, provider: string, model: string, thinkingOptionId: string | null | undefined, submission: string, paseo: Paseo) {
+    const agentId = stableId("bot-draft", hostId, bot.id, draftId);
+    const assertProvider = (current: StoredBot) => {
+      if (normalizeProviderId(current.runtime.provider) !== normalizeProviderId(provider)) {
+        throw new DraftPreflightError("Bot 的模型服务商已更改，请重新选择或确认新模型。");
+      }
+    };
+    try {
+      assertOpenThreadCapacity(bot, agentId);
+      assertProvider(bot);
+      await ensureProviderConfigured(paseo, bot.runtime.provider);
+    } catch (error) {
+      if (error instanceof Error) throw new DraftPreflightError(error.message);
+      throw error;
+    }
+    return this.store.transaction(bots => {
+      const current = findBot(bots, bot.id);
+      assertProvider(current);
+      try {
+        assertOpenThreadCapacity(current, agentId);
       } catch (error) {
-        if (createdAgentId) {
-          await paseo.agents.ref(createdAgentId).archive?.().catch(() => {});
-        }
-        if (cleanupWorkspace) {
-          await cleanupWorkspace().catch(() => {});
-        }
+        if (error instanceof Error) throw new DraftPreflightError(error.message);
         throw error;
       }
+      const runtime = { ...current.runtime, model };
+      if (thinkingOptionId !== undefined) runtime.thinkingOptionId = thinkingOptionId ?? undefined;
+      const receipt: DraftReceipt = { hostId, agentId, runtime, submission, state: "creating" };
+      (current.draftReceipts ??= {})[draftId] = receipt;
+      return receipt;
     });
+  }
+
+  private async hasDraftMessage(handle: ReturnType<Paseo["agents"]["ref"]>, messageId: string) {
+    try {
+      const queue = await handle.queue.list();
+      if (queue.items.some(item => item.id === messageId)) return true;
+      const timeline = await handle.timeline.refetch({ direction: "tail", limit: 60, projection: "canonical" });
+      return timeline.entries.some(({ item }) => item.type === "user_message" && item.messageId === messageId);
+    } catch {
+      return false;
+    }
   }
 
   selectThread({ id, agentId }: RpcInput<typeof selectBotThreadRpc>, paseo: Paseo) {
@@ -804,8 +967,11 @@ export class BotService {
     });
   }
 
-  ensure(id: string, paseo: Paseo) {
+  ensure(id: string, paseo: Paseo): Promise<{ agentId: string; workspaceId: string }>;
+  ensure(id: string, paseo: Paseo, existingOnly: true): Promise<{ agentId: string; workspaceId: string } | null>;
+  ensure(id: string, paseo: Paseo, existingOnly = false) {
     return this.withBotLock(id, async () => {
+      await this.reconcileDraftThreads(id, paseo);
       const bot = await this.store.transaction((bots) => findBot(bots, id));
       const previousActiveAgentId = bot.activeAgentId;
       const endedAgentIds = new Set<string>();
@@ -877,6 +1043,10 @@ export class BotService {
         });
       };
 
+      if (existingOnly) {
+        await persistEnded();
+        return null;
+      }
       try {
         const openCount = getOpenBotThreads(bot).filter(
           (entry) => !endedAgentIds.has(entry.agentId) && entry.agentId !== replacingAgentId,
@@ -1097,6 +1267,21 @@ export function registerBots(server: PluginServerContext, store = new BotStore()
   server.handle(adoptBotAgentRpc, async (input, context) => {
     await requireBotAccess?.(context);
     return service.adopt(input, context.paseo);
+  });
+  server.handle(commitBotDraftRpc, async (input, context) => {
+    await requireBotAccess?.(context);
+    const { paseo } = context;
+    if (input.hostId !== await hostIdFor(paseo)) throw new Error("Bot 草稿与当前宿主不匹配");
+    try {
+      return await service.commitDraft(input, paseo);
+    } catch (error) {
+      if (error instanceof DraftPreflightError) return { status: "unstarted" as const, error: error.message };
+      throw error;
+    }
+  });
+  server.handle(findBotAgentRpc, async ({ id }, context) => {
+    await requireBotAccess?.(context);
+    return service.ensure(id, context.paseo, true);
   });
   server.handle(ensureBotAgentRpc, async ({ id }, context) => {
     await requireBotAccess?.(context);

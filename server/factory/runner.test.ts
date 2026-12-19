@@ -60,6 +60,7 @@ const { HostChecksManager: RealHostChecksManager } = await import("./host-checks
 const { ConversationNotificationQueue, createFileConversationNotificationStorage } = await import("./conversation-notifications");
 const { sanitizeSlug } = await import("./local-preview");
 const { NO_CHECK_RUNS_UNVERIFIED_NOTE, approvePlan, createRun, discardRun, markInterrupted, recordPlan, recordProgress, pauseRun, resumeRun } = await import("./state-machine");
+const { routeSlot, availableQuota } = await import("./routing");
 const { FactoryStore } = await import("./store");
 const { RemoteDeliveryDriftError, deliverRun } = await import("./delivery");
 const { registerFactory } = await import("./service");
@@ -154,7 +155,7 @@ function makeFakeProfiles() {
       model: "gpt-5-codex",
       modeId: "default",
       thinkingOptionId: "medium",
-      options: { plan_mode: true },
+      options: { plan_mode: false },
     },
     {
       id: "prof-reviewer",
@@ -173,6 +174,7 @@ function createFakePaseo(
   script: TurnScript,
   observation: {
     refresh?: (workspaceId: string) => Promise<{ status: string; cwd?: string; pendingPermissions?: Array<{ id: string; name: string }> }>;
+    initialModelMissing?: boolean;
     afterSend?: () => void;
     beforeArchive?: (id: string) => void;
     wait?: (timeoutMs: number, turn: Promise<TurnOutcome>) => Promise<TurnOutcome>;
@@ -190,6 +192,8 @@ function createFakePaseo(
     slot: FactorySlot;
     provider: string;
     model: string;
+    currentModeId?: string;
+    thinkingOptionId?: string;
     turnCount: number;
     pendingTurn: Promise<TurnOutcome>;
     archivedAt: string | null;
@@ -220,7 +224,7 @@ function createFakePaseo(
   function makeHandle(state: FakeAgentState) {
     return {
       id: state.id,
-      current: () => state,
+      current: () => observation.initialModelMissing ? { ...state, model: undefined } : state,
       refresh: async () => ({
         agent: {
           id: state.id,
@@ -228,6 +232,8 @@ function createFakePaseo(
           labels: state.labels,
           provider: state.provider,
           model: state.model,
+          currentModeId: state.currentModeId,
+          thinkingOptionId: state.thinkingOptionId,
           status: "idle",
           archivedAt: state.archivedAt,
           lastError: state.lastError,
@@ -310,6 +316,8 @@ function createFakePaseo(
               slot,
               provider: provider ?? "",
               model: modelParts.join("/"),
+              currentModeId: options.config.modeId,
+              thinkingOptionId: options.config.thinkingOptionId,
               turnCount: 0,
               pendingTurn: Promise.resolve({ status: "idle" }),
               archivedAt: null,
@@ -689,7 +697,7 @@ test("startRun detects corruption after loading before preparing any workspace",
   }
 });
 
-test("end-to-end structured tool flow with double confirmation, plan_mode=false, live subscriptions, and delivery", async (t) => {
+test("end-to-end structured tool flow with double confirmation, preserved plan_mode, live subscriptions, and delivery", async (t) => {
   const dir = await makeTempDir(t);
   const store = new FactoryStore(join(dir, "factory-runs.json"));
   const hostChecks = createFakeHostChecks();
@@ -827,7 +835,7 @@ test("end-to-end structured tool flow with double confirmation, plan_mode=false,
     assert.equal(agent.labels[FACTORY_RUN_LABEL], started.id);
     assert.equal(agent.labels[FACTORY_SLOT_LABEL], agent.slot);
     if (agent.config.provider.startsWith("codex/")) {
-      assert.equal(agent.config.options?.plan_mode, false, `plan_mode must be forced false for codex ${agent.slot}`);
+      assert.equal(agent.config.options?.plan_mode, agent.slot === "planner", `plan_mode must be preserved for codex ${agent.slot}`);
     } else {
       assert.equal(agent.config.options, undefined, `non-codex ${agent.slot} must omit unsupported plan_mode option`);
     }
@@ -2089,7 +2097,7 @@ test("status=permission from waitForFinish waits cleanly without failing, and re
         agents: {
           create: async (options: { agentId: string; labels: Record<string,string>; config: { modeId?: string; options?: Record<string, unknown> } }) => {
             createCalls += 1;
-            assert.equal(options.config.modeId, "auto", "plan modeId must be overridden to auto");
+            assert.equal(options.config.modeId, "plan", "read-only planning mode must be preserved");
             assert.equal(options.config.options, undefined, "antigravity must never receive bool plan_mode option");
             if (createCalls === 1) {
               throw new Error("transient startup failure");
@@ -12935,6 +12943,12 @@ async function recoveryFixture(t: TestContext, originalSlot: "builder" | "planne
     }, makeClock()()),
     phase: "build", status: "running", activeSlot: "builder", activeAgentId: agentId,
     slotAgentIds: { builder: agentId },
+    dispatches: [{
+      executionId, agentId, slot: "builder", requirementRevision: 1, reworkRound: 0,
+      profileId: "prof-builder", role: "开发", provider: "codex", model: "gpt-5-codex", modeId: "default",
+      effort: "medium", observedEffort: null, observedModel: null, complexity: "routine", quotaPct: null,
+      reason: "test", startedAt: makeClock()(),
+    }],
     slotExecution: {
       id: executionId, agentId, workspaceId: "ws-proj-1", slot: "builder",
       requirementRevision: 1, reworkRound: 0, received: false,
@@ -12970,6 +12984,7 @@ async function recoveryFixture(t: TestContext, originalSlot: "builder" | "planne
   const snapshot = () => ({
     id: agentId, cwd, workspaceId: owner, background: false, status: state === "permission" ? "running" : state,
     labels: { [FACTORY_RUN_LABEL]: original.id, [FACTORY_SLOT_LABEL]: originalSlot },
+    model: "gpt-5-codex", effectiveThinkingOptionId: "medium", lastUsage: { inputTokens: 51, outputTokens: 17 },
     pendingPermissions: state === "permission" ? [{ id: "permission", name: "test" }] : [],
   });
   const handle = {
@@ -13087,6 +13102,12 @@ test("reload reattaches the original writer while the updater waits for both wor
   assert.equal(ready.status, "ready");
   assert.equal(ready.stopAt, "preview");
   assert.equal(ready.events.filter((e) => e.kind === "build_submitted").length, 1);
+  const entry = ready.dispatches![0];
+  assert.ok(entry.finishedAt);
+  assert.equal(entry.completionRecovered, true);
+  assert.equal(entry.observedModel, "gpt-5-codex");
+  assert.equal(entry.observedEffort, "medium");
+  assert.equal(entry.outputTokens, 17);
   assert.deepEqual(f.fake.sentPrompts.map((p) => p.slot), ["reviewer"]);
   assert.deepEqual((await update("apply")).busy, [delivery.id]);
   await otherStore.save([{ ...delivery, remoteActivity: undefined }]);
@@ -13758,7 +13779,7 @@ test("workbench builder lead is archived on profile replacement and new workers 
       } else if (slot === "reviewer") {
         const first = ++reviews === 1;
         if (first) runner.updateSettings({
-          ...DEFAULT_FACTORY_SETTINGS, slotProfileIds: { builder: "prof-reviewer" },
+          ...DEFAULT_FACTORY_SETTINGS, slotProfileIds: { builder: "replacement-builder" },
         });
         await handlers.onSubmitReview(agentId, {
           verdict: first ? "rework" : "approved", summary: "Reviewed",
@@ -13769,6 +13790,11 @@ test("workbench builder lead is archived on profile replacement and new workers 
     },
     { refresh: async () => ({ status: "idle", cwd: join(dir, "wt") }) },
   );
+  const agentProfiles = [...makeFakeProfiles(), {
+    id: "replacement-builder", name: "备用开发", provider: "claude", model: "claude-sonnet-4",
+    modeId: "default", thinkingOptionId: "medium",
+  }];
+  Object.assign(paseo, { config: { get: async () => ({ config: { agentProfiles } }) } });
   const runner = new FactoryRunner({
     store: new FactoryStore(join(dir, "runs.json")),
     settings: async () => DEFAULT_FACTORY_SETTINGS,
@@ -13795,6 +13821,8 @@ test("workbench builder lead is archived on profile replacement and new workers 
   const reworking = (await runner.getRun(started.id))!;
   assert.equal(reworking.leadAgentId, builders[0]);
   assert.equal(reworking.activeAgentId, builders[1]);
+  assert.deepEqual(reworking.dispatches?.filter(d => d.slot === "builder").map(d => d.profileId),
+    ["prof-builder", "replacement-builder"]);
   assert.deepEqual(archivedIds, [builders[0]]);
 
   await runner.requestChanges({ runId: started.id, expectedRevision: reworking.revision, feedback: "Change scope", selectedAdvisories: [] }, paseo);
@@ -14009,4 +14037,1284 @@ test("broadcast samples host, settings and profiles once and isolates subscriber
   assert.equal(brokenFrames, 2);
   assert.equal(matching.length, 3);
   assert.equal(excluded.length, 3);
+});
+
+const routingProfiles = [
+  ["开发", "codex", "sol", "medium"], ["前端", "antigravity", "gemini-helium", "high"],
+  ["主程", "codex", "astra", "medium"], ["测试", "antigravity", "gemini-neon", "high"],
+  ["架构", "codex", "astra", "medium"], ["主管", "antigravity", "gemini-neon", "high"],
+  ["运维", "codex", "astra", "medium"], ["黑客", "pi", "qwen", "high"],
+].map(([name, provider, model, thinkingOptionId]) => ({ id: name, name, provider, model, thinkingOptionId }));
+
+function routingHost(pct = 50, options = ["medium", "high", "xhigh", "max"]) {
+  return {
+    listModels: async () => ({
+      models: routingProfiles.map(p => ({ id: p.model, thinkingOptions: options.map(id => ({ id })) })),
+    }),
+    listUsage: async () => ({
+      fetchedAt: "2026-04-01T10:00:00Z",
+      providers: ["codex", "antigravity"].map(providerId => ({
+        providerId, status: "available", windows: [
+          { id: "gemini-weekly", label: "Weekly", remainingPct: pct },
+          ...(providerId === "antigravity" ? [{ id: "claude", label: "Claude", remainingPct: 0 }] : []),
+        ],
+      })),
+    }),
+  };
+}
+
+test("routing distinguishes risk, difficulty and slot pins, never picks Pi implicitly", async () => {
+  const at = "2026-04-01T10:01:00Z";
+  const run = createRun({
+    id: "route", projectId: "p", projectName: "P", workspaceId: "w", workspaceName: "W",
+    cwd: "work", requirement: "按钮配色", approvedPlan: {
+      summary: "调整样式", steps: ["修复"], acceptance: ["正常"], commands: [], affectedAreas: [], questions: [],
+    },
+  }, at);
+  run.adaptiveRouting = true;
+  const choose = async (patch: Partial<FactoryRun>, pct = 50, pin?: string, opts?: string[]) =>
+    (await routeSlot({ ...run, ...patch }, "builder", routingProfiles,
+      { ...DEFAULT_FACTORY_SETTINGS, slotProfileIds: { builder: pin } },
+      { providers: routingHost(pct, opts) } as unknown as PaseoApi, Date.parse(at))).decision;
+  assert.equal((await choose({})).role, "前端");
+  assert.equal((await choose({})).quotaPct, 50);
+  assert.equal((await choose({ executionKind: "ops-local" })).role, "运维");
+  assert.equal((await choose({ plan: { ...run.plan!, taskKind: "operations" } })).role, "运维");
+  const risky = await choose({ plan: { ...run.plan!, riskLevel: "high" } });
+  assert.deepEqual([risky.role, risky.effort], ["主程", "medium"]);
+  const hard = { requirement: "跨模块并发控制" };
+  assert.equal((await choose(hard)).effort, "high");
+  const hardest = { plan: { ...run.plan!, complexity: "critical" as const } };
+  assert.equal((await choose(hardest)).effort, "xhigh");
+  assert.equal((await choose(hardest, 78, undefined, ["medium","high"])).effort, "high");
+  assert.equal((await choose(hardest, 8)).effort, "medium");
+  assert.equal((await choose(hardest, 75, "开发")).effort, "medium");
+  assert.equal((await choose(hardest, 75, "黑客")).role, "黑客");
+  await assert.rejects(choose({}, 0), /额度已耗尽/);
+  await assert.rejects(choose({}, 35, "测试"), /只读/);
+  await assert.rejects(choose({}, 35, "deleted"), /未找到/);
+  const old = await routingHost(0).listUsage();
+  assert.equal(availableQuota(old as never, routingProfiles[0], Date.parse(at) + 3600000), null);
+  const piOnly = routingProfiles.filter(p => p.provider === "pi");
+  await assert.rejects(routeSlot(run, "builder", piOnly, DEFAULT_FACTORY_SETTINGS, {} as PaseoApi, 0), /未找到/);
+});
+
+test("factory applies medium → high → xhigh once per reasoning rework, survives reload and respects the cap", async t => {
+  const dir = await makeTempDir(t);
+  const store = new FactoryStore(join(dir, "runs.json"));
+  const { paseo, createdAgents, archivedIds } = createFakePaseo(() => runner.getToolHandlers(),
+    async ({ slot, handlers, agentId }) => {
+      if (slot === "builder") {
+        await handlers.onSubmitBuild(agentId, { summary: "Built", changedFiles: ["a.ts"], commitSha: "a".repeat(40) });
+      } else {
+        await handlers.onSubmitReview(agentId, {
+          verdict: "rework", failureKind: "reasoning", summary: "Invariant broken",
+          blockers: ["P1: lost update"], advisories: [], unverified: [], commitSha: "a".repeat(40),
+        });
+      }
+    }, { refresh: async () => ({ status: "idle", cwd: join(dir, "wt"), lastUsage: { inputTokens: 90, outputTokens: 12 } }) });
+  Object.assign(paseo, { providers: routingHost(), config: { get: async () => ({config: {agentProfiles: routingProfiles}}) } });
+  const runner = new FactoryRunner({
+    store, settings: async () => DEFAULT_FACTORY_SETTINGS, hostChecks: createFakeHostChecks().manager,
+    prepareInvestigation: makeFakePrepareInvestigation(dir), prepareWorktree: makeFakePrepareWorktree(dir), now: makeClock(),
+  });
+  t.after(() => runner.close());
+  const started = await runner.startRun({
+    projectId: "proj-1", requirement: "Fix string formatting",
+    approvedPlan: { summary: "Plan", executionKind: "git-code", steps: ["Code"], acceptance: ["Pass"],
+      commands: [], affectedAreas: [], questions: [] }, stopAt: "preview",
+  }, paseo);
+  await runner.waitForIdle(started.id);
+  const fresh = (await new FactoryStore(store.filePath).load())[0];
+  assert.equal(fresh.status, "ready", fresh.lastError ?? undefined);
+  assert.equal(fresh.reworkRound, 2);
+  const builds = fresh.dispatches!.filter(d => d.slot === "builder");
+  assert.deepEqual(builds.map(d => d.effort), ["medium", "high", "xhigh"]);
+  assert.ok(builds.every(d => d.outputTokens === 12 && d.finishedAt && d.model === "sol"));
+  assert.ok(archivedIds.includes(builds[0].agentId));
+  assert.equal(createdAgents.filter(a => a.slot === "reviewer").length, 1);
+  const pick = (run: FactoryRun) => routeSlot(run, "builder", routingProfiles, DEFAULT_FACTORY_SETTINGS, paseo, Date.parse(run.updatedAt));
+  const retry = { ...fresh, dispatches: builds.slice(0, 2), reworkRound: 1 };
+  assert.equal((await pick(retry)).decision.effort, "high");
+  for (const failureKind of ["network", "permission", "quota", "requirements", "environment", "implementation", undefined] as const) {
+    const answer = await pick({ ...retry, reworkRound: 2, review: { ...retry.review!, failureKind } });
+    assert.equal(answer.decision.effort, "high");
+  }
+});
+
+for (const advisorVerdict of ["approved", "rework"] as const) {
+  test(`critical advisor ${advisorVerdict} stays read-only and hands all evidence to a separate reviewer`, async t => {
+    const dir = await makeTempDir(t);
+    const store = new FactoryStore(join(dir, "runs.json"));
+    let advisorBlocked = false;
+    const { paseo, createdAgents } = createFakePaseo(() => runner.getToolHandlers(),
+      async ({ slot, handlers, agentId, prompt }) => {
+        if (slot === "builder") {
+          await handlers.onSubmitBuild(agentId, { summary: "Built", changedFiles: ["a.ts"], commitSha: "a".repeat(40) });
+          return;
+        }
+        const advisor = prompt.includes("本轮仅做只读顾问复核");
+        if (advisor) {
+          await assert.rejects(async () => handlers.onRunChecks(agentId, { withPreview: true }), /只读岗位/);
+          advisorBlocked = true;
+        } else {
+          assert.match(prompt, /missing trace/);
+          if (advisorVerdict === "rework") assert.match(prompt, /P1: stale state/);
+        }
+        const blocked = advisor && advisorVerdict === "rework";
+        await handlers.onSubmitReview(agentId, {
+          verdict: advisor ? advisorVerdict : "approved", summary: advisor ? "Advice" : "Final review",
+          blockers: blocked ? ["P1: stale state"] : [], advisories: [], unverified: advisor ? ["missing trace"] : [], commitSha: "a".repeat(40),
+        });
+      });
+    const agentProfiles = [...routingProfiles, {
+      name: "顾问", id: "advisor", provider: "claude", model: "opus", modeId: "plan", thinkingOptionId: "high",
+    }];
+    Object.assign(paseo, { providers: routingHost(), config: { get: async () => ({config: {agentProfiles}}) } });
+    const runner = new FactoryRunner({
+      store, settings: async () => ({ ...DEFAULT_FACTORY_SETTINGS, criticalAdvisor: true }),
+      hostChecks: createFakeHostChecks().manager, prepareInvestigation: makeFakePrepareInvestigation(dir),
+      prepareWorktree: makeFakePrepareWorktree(dir), now: makeClock(),
+    });
+    t.after(() => runner.close());
+    const started = await runner.startRun({
+      projectId: "proj-1", requirement: "Redesign architecture",
+      approvedPlan: { summary: "Plan", executionKind: "git-code", complexity: "critical", steps: ["Code"],
+        acceptance: ["Pass"], commands: [], affectedAreas: [], questions: [] }, stopAt: "preview",
+    }, paseo);
+    await runner.waitForIdle(started.id);
+    const result = (await runner.getRun(started.id))!;
+    assert.equal(result.status, "ready", result.lastError ?? undefined);
+    const rounds = advisorVerdict === "rework" ? 3 : 1;
+    assert.equal(result.reworkRound, rounds - 1);
+    assert.deepEqual(result.dispatches?.map(d => d.role), Array(rounds).fill(["主程", "顾问", "测试"]).flat());
+    for (let i = 0; i < rounds; i++) {
+      assert.notEqual(result.dispatches![i * 3 + 1].agentId, result.dispatches![i * 3 + 2].agentId);
+    }
+    assert.equal(createdAgents[1].config.modeId, "plan");
+    assert.ok(advisorBlocked);
+    assert.equal(result.review?.verdict, advisorVerdict);
+    if (advisorVerdict === "rework") assert.deepEqual(result.review?.blockers, ["P1: stale state"]);
+    else assert.equal(result.review?.summary, "Final review");
+    assert.ok(result.review?.unverified.includes("missing trace"));
+  });
+}
+
+function effortCase(thinkingOptionId?: string, defaultThinkingOptionId?: string, options = ["low", "medium", "high", "xhigh", "max"], quota = 50) {
+  const at = "2026-04-01T10:00:00Z";
+  const profiles = routingProfiles.map(profile => ({ ...profile, thinkingOptionId }));
+  const providers = routingHost(quota, options);
+  const paseo = { providers: {
+    ...providers,
+    listModels: async () => ({
+      models: (await providers.listModels()).models.map(model => ({ ...model, defaultThinkingOptionId })),
+    }),
+  } } as unknown as PaseoApi;
+  const run = createRun({
+    id: "effort", projectId: "p", projectName: "P", workspaceId: "w", workspaceName: "W",
+    cwd: "work", requirement: "fix formatting", approvedPlan: {
+      summary: "Adjust output", steps: ["Code"], acceptance: ["Pass"], commands: [], affectedAreas: [], questions: [],
+    },
+  }, at);
+  run.adaptiveRouting = true;
+  const pick = async () => (await routeSlot(run, "builder", profiles, DEFAULT_FACTORY_SETTINGS, paseo, Date.parse(at))).decision;
+  return { run, at, pick };
+}
+
+test("adaptive start resolves omitted, low and mixed-case effort, respecting supported caps", async () => {
+  for (const base of [undefined, "low", "Medium", " medium "]) {
+    const { run, pick } = effortCase(base);
+    run.plan!.complexity = "complex";
+    assert.equal((await pick()).effort, "high", String(base));
+    run.plan!.complexity = "critical";
+    assert.equal((await pick()).effort, "xhigh", String(base));
+  }
+  const capped = effortCase(undefined, "low", ["low", "medium", "high"]);
+  capped.run.plan!.complexity = "critical";
+  assert.equal((await capped.pick()).effort, "high");
+});
+
+test("reasoning rework advances from actual, provider default or Low to the next available level", async () => {
+  for (const [profile, fallback, actual, expected] of [
+    ["low", undefined, null, "medium"], [undefined, "medium", null, "high"],
+    [undefined, "medium", "low", "medium"], ["Medium", undefined, null, "high"],
+  ] as const) {
+    const { run, at, pick } = effortCase(profile, fallback);
+    const start = await pick();
+    run.dispatches = [{ ...start, executionId: "e", agentId: "a", observedEffort: actual,
+      observedModel: start.model, startedAt: at }];
+    run.review = { verdict: "rework", failureKind: "reasoning", summary: "logic",
+      blockers: ["P1: invariant"], advisories: [], unverified: [], commitSha: null, at };
+    run.reworkRound = 1;
+    const decision = await pick();
+    assert.equal(decision.effort, expected, String(profile));
+    assert.doesNotMatch(decision.reason, /上限/);
+  }
+});
+
+test("formal review cannot fall back to the advisor when no separate reviewer is configured", async () => {
+  const { run, at } = effortCase("medium");
+  run.plan!.complexity = "critical";
+  run.criticalAdvisor = true;
+  const advisor = { id: "advice", name: "顾问", provider: "claude", model: "opus", modeId: "plan", thinkingOptionId: "high" };
+  const profiles = [routingProfiles.find(p => p.name === "主程")!, advisor];
+  const host = { providers: routingHost() } as unknown as PaseoApi;
+  const pick = async (manual?: string) => routeSlot(run, "reviewer", profiles,
+    { ...DEFAULT_FACTORY_SETTINGS, slotProfileIds: { reviewer: manual } }, host, Date.parse(at));
+  const builder = await routeSlot(run, "builder", profiles, DEFAULT_FACTORY_SETTINGS, host, Date.parse(at));
+  run.dispatches = [{ ...builder.decision, agentId: "builder", executionId: "build", startedAt: at,
+    observedModel: "astra", observedEffort: builder.decision.effort }];
+  const { decision } = await pick();
+  assert.equal(decision.advisory, true);
+  run.dispatches.push({ ...decision, agentId: "advisor", executionId: "advice", startedAt: at,
+    observedModel: "opus", observedEffort: "high" });
+  run.advisorReport = { verdict: "approved", summary: "advice", blockers: [], advisories: [],
+    unverified: [], commitSha: null, at };
+  await assert.rejects(pick(), /独立复核/);
+  await assert.rejects(pick(advisor.id), /独立复核/);
+  await assert.rejects(pick(builder.profile.id), /独立复核/);
+});
+
+test("architecture reviewers start at High for complex work and XHigh only for critical work", async () => {
+  const { run, at } = effortCase("medium");
+  run.plan!.taskKind = "architecture";
+  const host = { providers: routingHost() } as unknown as PaseoApi;
+  for (const [complexity, expected] of [["complex", "high"], ["critical", "xhigh"]] as const) {
+    run.plan!.complexity = complexity;
+    const { decision } = await routeSlot(run, "reviewer", routingProfiles, DEFAULT_FACTORY_SETTINGS, host, Date.parse(at));
+    assert.equal(decision.effort, expected);
+  }
+});
+
+test("quota accepts host milliseconds and ignores expired windows or stale samples", () => {
+  const now = Date.parse("2026-04-01T10:00:00Z");
+  const read = (fetchedAt: number, resetsAt: number) => availableQuota({ fetchedAt, providers: [{
+    providerId: "codex", status: "available", windows: [{ remainingPct: 8, resetsAt }],
+  }] } as never, routingProfiles[0], now);
+  assert.equal(read(now, now + 60000), 8);
+  assert.equal(read(now, now), null);
+  assert.equal(read(now - 16 * 60000, now + 60000), null);
+});
+
+test("model aliases for routing must be unambiguous and exact IDs take precedence", async () => {
+  const { run, at } = effortCase();
+  run.plan!.complexity = "critical";
+  const first = { id: "canonical", aliases: ["astra"], thinkingOptions: [{id: "medium"}, {id: "high"}] };
+  const second = { ...first, id: "second", thinkingOptions: [...first.thinkingOptions, {id: "xhigh"}] };
+  const pick = async (models: typeof first[]) => (await routeSlot(run, "builder", routingProfiles,
+    DEFAULT_FACTORY_SETTINGS, { providers: { ...routingHost(), listModels: async () => ({ models }) } } as unknown as PaseoApi,
+    Date.parse(at))).decision.effort;
+  assert.equal(await pick([first]), "high");
+  assert.equal(await pick([first, second]), "medium");
+  assert.equal(await pick([first, { ...second, id: "astra" }]), "xhigh");
+});
+
+test("reasoning about quota accounting is distinct from an exhausted provider quota", async () => {
+  const { run, at, pick } = effortCase("medium");
+  const start = await pick();
+  run.dispatches = [{ ...start, executionId: "e", agentId: "a", observedEffort: "medium",
+    observedModel: start.model, startedAt: at }];
+  run.reworkRound = 1;
+  for (const [text, expected] of [
+    ["P1: 额度窗口统计公式错误", "high"], ["P1: quota calculation double counts retries", "high"],
+    ["P1: rate limit calculation double counts requests", "high"], ["P1: HTTP 429 retry formula is wrong", "high"],
+    ["P1: API rate limit exceeded", "medium"], ["P1: HTTP 429 Too Many Requests", "medium"],
+    ["P1: 服务额度已耗尽", "medium"], ["P1: provider quota exceeded", "medium"],
+  ]) {
+    run.review = { verdict: "rework", failureKind: "reasoning", summary: "reasoning",
+      blockers: [text], advisories: [], unverified: [], commitSha: null, at };
+    assert.equal((await pick()).effort, expected, text);
+  }
+});
+
+test("recovery already idle with a persisted receipt closes the original dispatch without resending", async t => {
+  const f = await recoveryFixture(t);
+  const first = f.boot();
+  await first.observeHost(f.fake.paseo);
+  assert.equal((await f.submit(first)).isError, undefined);
+  await first.close();
+  f.state("idle");
+  f.turnEnded.open();
+  const second = f.boot();
+  await second.observeHost(f.fake.paseo);
+  await second.waitForIdle(f.original.id);
+  const ready = (await second.getRun(f.original.id))!;
+  assert.equal(ready.status, "ready", ready.lastError ?? undefined);
+  const entry = ready.dispatches![0];
+  assert.ok(entry.finishedAt);
+  assert.equal(entry.completionRecovered, true);
+  assert.equal(entry.inputTokens, 51);
+  assert.deepEqual(f.fake.sentPrompts.map(p => p.slot), ["reviewer"]);
+});
+
+for (const kind of ["refreshes incomplete snapshot", "refreshes incomplete snapshot but lacks model", "read-only reviewer via plan_mode", "read-only reviewer via modeId"] as const) {
+  test(`routing ${kind}`, async t => {
+    const dir = await makeTempDir(t);
+    const refresh = kind.startsWith("refreshes");
+    const unverifiable = kind.endsWith("lacks model");
+    const { paseo, sentPrompts } = createFakePaseo(() => runner.getToolHandlers(),
+      async ({ slot, handlers, agentId, prompt }) => {
+        if (slot === "builder") {
+          await handlers.onSubmitBuild(agentId, { summary: "Built", changedFiles: ["a.ts"], commitSha: "a".repeat(40) });
+          return;
+        }
+        if (!refresh) {
+          await assert.rejects(async () => handlers.onRunChecks(agentId, { withPreview: true }), /只读岗位/);
+          assert.doesNotMatch(prompt, /可调用 factory_run_checks/);
+          assert.match(prompt, /只读/);
+        }
+        await handlers.onSubmitReview(agentId, {
+          verdict: "approved", summary: "Reviewed", blockers: [], advisories: [], unverified: [], commitSha: "a".repeat(40),
+        });
+      }, {
+        initialModelMissing: refresh,
+        refresh: unverifiable ? async () => ({ status: "idle", model: null }) : undefined,
+      });
+    const reviewer = { id: "plan-check", name: "测试", provider: "codex", model: "sol", thinkingOptionId: "medium",
+      ...(kind.endsWith("plan_mode") ? { options: { plan_mode: true } } : { modeId: "plan" }) };
+    const agentProfiles = [...routingProfiles, reviewer];
+    Object.assign(paseo, { providers: routingHost(), config: { get: async () => ({config: {agentProfiles}}) } });
+    const runner = new FactoryRunner({
+      store: new FactoryStore(join(dir, "runs.json")),
+      settings: async () => ({ ...DEFAULT_FACTORY_SETTINGS, slotProfileIds: refresh ? {} : { reviewer: reviewer.id } }),
+      hostChecks: createFakeHostChecks().manager, prepareInvestigation: makeFakePrepareInvestigation(dir),
+      prepareWorktree: makeFakePrepareWorktree(dir), now: makeClock(),
+    });
+    t.after(() => runner.close());
+    const started = await runner.startRun({
+      projectId: "proj-1", requirement: "Cross-module task", stopAt: "preview",
+      approvedPlan: { summary: "Plan", complexity: "complex", executionKind: "git-code",
+        steps: ["Code"], acceptance: ["Pass"], commands: [], affectedAreas: [], questions: [] },
+    }, paseo);
+    await runner.waitForIdle(started.id);
+    const result = (await runner.getRun(started.id))!;
+    if (unverifiable) {
+      assert.equal(result.status, "failed");
+      assert.match(result.lastError ?? "", /无法核实调档结果/);
+      assert.equal(sentPrompts.length, 0);
+      return;
+    }
+    assert.equal(result.status, "ready", result.lastError ?? undefined);
+    assert.deepEqual(sentPrompts.map(p => p.slot), ["builder", "reviewer"]);
+    assert.equal(result.dispatches![0].observedModel, "astra");
+  });
+}
+
+test("reload recovery skips queue.list on archived historical workers and reattaches live reviewer", async (t) => {
+  const dir = await makeTempDir(t);
+  const cwd = join(dir, "wt");
+  await mkdir(cwd);
+  const clock = makeClock();
+  const executionId = "2d2f45c5-45e6-4902-98c0-b044f5c1a401";
+  const plannerId = "retired-planner";
+  const builderId = "retired-builder";
+  const reviewerId = "live-reviewer";
+  const persisted = FactoryRunSchema.parse({
+    ...createRun({
+      id: "recover-archived-workers",
+      projectId: "proj-1",
+      projectName: "Recovery",
+      workspaceId: "ws-proj-1",
+      workspaceName: "Recovery",
+      cwd,
+      branch: "factory/recover-archived-workers",
+      baseSha: "a".repeat(40),
+      worktreeIsolated: true,
+      requirement: "Complete independent review across reload",
+      stopAt: "preview",
+    }, clock()),
+    phase: "build",
+    status: "running",
+    activeSlot: "reviewer",
+    activeAgentId: reviewerId,
+    slotAgentIds: { planner: plannerId, builder: builderId, reviewer: reviewerId },
+    slotExecution: {
+      id: executionId,
+      agentId: reviewerId,
+      workspaceId: "ws-proj-1",
+      slot: "reviewer",
+      requirementRevision: 1,
+      reworkRound: 0,
+      received: false,
+    },
+  });
+  const storePath = join(dir, "factory-runs.json");
+  await new FactoryStore(storePath).save([persisted]);
+
+  const turnEnded = shutdownBarrier();
+  t.after(() => turnEnded.open());
+  let reviewerStatus: "running" | "idle" = "running";
+  const archivedQueueCalls: string[] = [];
+  const archivedAt = "2026-12-19T00:00:00.000Z";
+
+  let runner!: InstanceType<typeof FactoryRunner>;
+  const fake = createFakePaseo(() => runner.getToolHandlers(), async () => {});
+  const hostRef = fake.paseo.agents.ref.bind(fake.paseo.agents);
+  const plannerSnap = () => ({
+    id: plannerId,
+    cwd,
+    workspaceId: "ws-proj-1",
+    background: true,
+    status: "idle" as const,
+    archivedAt,
+    labels: { [FACTORY_RUN_LABEL]: persisted.id, [FACTORY_SLOT_LABEL]: "planner" },
+  });
+  const builderSnap = () => ({
+    id: builderId,
+    cwd,
+    workspaceId: "ws-proj-1",
+    background: true,
+    status: "idle" as const,
+    archivedAt,
+    labels: { [FACTORY_RUN_LABEL]: persisted.id, [FACTORY_SLOT_LABEL]: "builder" },
+  });
+  const reviewerSnap = () => ({
+    id: reviewerId,
+    cwd,
+    workspaceId: "ws-proj-1",
+    background: true,
+    status: reviewerStatus,
+    archivedAt: null,
+    labels: { [FACTORY_RUN_LABEL]: persisted.id, [FACTORY_SLOT_LABEL]: "reviewer" },
+  });
+
+  const makeArchivedHandle = (id: string, snapFn: () => ReturnType<typeof plannerSnap>) => ({
+    id,
+    refresh: async () => ({ agent: snapFn() }),
+    queue: {
+      list: async () => {
+        archivedQueueCalls.push(id);
+        throw new Error(`Agent is archived: ${id}`);
+      },
+    },
+    archive: async () => ({ archivedAt }),
+  });
+  const reviewerHandle = {
+    id: reviewerId,
+    refresh: async () => ({ agent: reviewerSnap() }),
+    queue: { list: async () => ({ items: [] }) },
+    waitForFinish: async () => {
+      await turnEnded.promise;
+      return { status: "idle" as const };
+    },
+    archive: async () => ({ archivedAt }),
+  };
+
+  fake.paseo.agents.ref = ((id: string) => {
+    if (id === plannerId) return makeArchivedHandle(plannerId, plannerSnap);
+    if (id === builderId) return makeArchivedHandle(builderId, builderSnap);
+    if (id === reviewerId) return reviewerHandle;
+    return hostRef(id);
+  }) as typeof hostRef;
+  fake.paseo.agents.list = (async () => ({
+    entries: [{ agent: plannerSnap() }, { agent: builderSnap() }, { agent: reviewerSnap() }],
+    pageInfo: { hasMore: false },
+  })) as unknown as typeof fake.paseo.agents.list;
+
+  runner = new FactoryRunner({
+    settings: async () => DEFAULT_FACTORY_SETTINGS,
+    store: new FactoryStore(storePath),
+    hostChecks: createFakeHostChecks().manager,
+    detectCommands: async () => [],
+    exec: async (_bin, args) => {
+      if (args.includes("merge-base")) return { stdout: "", stderr: "" };
+      if (args.includes("rev-parse")) return { stdout: "a".repeat(40), stderr: "" };
+      if (args.includes("status")) return { stdout: "", stderr: "" };
+      return { stdout: "", stderr: "" };
+    },
+    now: clock,
+  });
+  t.after(() => runner.close());
+
+  await runner.observeHost(fake.paseo);
+  await waitForRunCondition(
+    "live reviewer reattached without archived worker crash",
+    () => runner.getRun(persisted.id),
+    (run) => run.events.some((event) => event.kind === "execution_reattached"),
+  );
+  const reattached = (await runner.getRun(persisted.id))!;
+  assert.equal(reattached.events.some((event) => event.kind === "execution_recovery_held"), false);
+  assert.equal(reattached.lastError, null);
+  assert.deepEqual(archivedQueueCalls, []);
+
+  const submitRes = await createFactoryTools(runner.getToolHandlers()).submitReview.execute(
+    {
+      verdict: "approved",
+      summary: "Review passed",
+      blockers: [],
+      advisories: [],
+      unverified: [],
+      executionId,
+    },
+    { agent: { id: reviewerId, workspaceId: "ws-proj-1", cwd }, paseo: fake.paseo } as never,
+  );
+  assert.equal(Boolean(submitRes.isError), false);
+  reviewerStatus = "idle";
+  turnEnded.open();
+  await runner.waitForIdle(persisted.id);
+
+  const drained = (await runner.getRun(persisted.id))!;
+  assert.equal(drained.phase, "review");
+  assert.equal(drained.status, "ready");
+  assert.equal(drained.recoveryPending, false);
+  assert.equal(drained.lastError, null);
+  assert.ok(drained.events.some((event) => event.kind === "execution_drained"));
+  assert.deepEqual(archivedQueueCalls, []);
+});
+
+test("reload recovery falls back to listed archived non-busy snapshot when refresh throws Agent is archived", async (t) => {
+  const dir = await makeTempDir(t);
+  const cwd = join(dir, "wt");
+  await mkdir(cwd);
+  const clock = makeClock();
+  const executionId = "9f1024a1-6039-4a1f-a2b6-b6232d57c502";
+  const builderId = "archived-refresh-throws-builder";
+  const reviewerId = "live-reviewer-fallback";
+  const archivedAt = "2026-12-19T00:00:00.000Z";
+  const persisted = FactoryRunSchema.parse({
+    ...createRun({
+      id: "recover-refresh-fallback",
+      projectId: "proj-1",
+      projectName: "Recovery",
+      workspaceId: "ws-proj-1",
+      workspaceName: "Recovery",
+      cwd,
+      branch: "factory/recover-refresh-fallback",
+      baseSha: "a".repeat(40),
+      worktreeIsolated: true,
+      requirement: "Fallback to archived listed snapshot",
+      stopAt: "preview",
+    }, clock()),
+    phase: "build",
+    status: "running",
+    activeSlot: "reviewer",
+    activeAgentId: reviewerId,
+    slotAgentIds: { builder: builderId, reviewer: reviewerId },
+    slotExecution: {
+      id: executionId,
+      agentId: reviewerId,
+      workspaceId: "ws-proj-1",
+      slot: "reviewer",
+      requirementRevision: 1,
+      reworkRound: 0,
+      received: false,
+    },
+  });
+  const storePath = join(dir, "factory-runs.json");
+  await new FactoryStore(storePath).save([persisted]);
+
+  const turnEnded = shutdownBarrier();
+  t.after(() => turnEnded.open());
+  let builderListedStatus: "idle" | "running" = "idle";
+  let builderListedArchived: string | null = archivedAt;
+  const builderQueueCalls: number[] = [];
+
+  const runScenario = async () => {
+    await new FactoryStore(storePath).save([persisted]);
+    let runner!: InstanceType<typeof FactoryRunner>;
+    const fake = createFakePaseo(() => runner.getToolHandlers(), async () => {});
+    const hostRef = fake.paseo.agents.ref.bind(fake.paseo.agents);
+    const builderSnap = () => ({
+      id: builderId,
+      cwd,
+      workspaceId: "ws-proj-1",
+      background: true,
+      status: builderListedStatus,
+      archivedAt: builderListedArchived,
+      labels: { [FACTORY_RUN_LABEL]: persisted.id, [FACTORY_SLOT_LABEL]: "builder" },
+    });
+    const reviewerSnap = () => ({
+      id: reviewerId,
+      cwd,
+      workspaceId: "ws-proj-1",
+      background: true,
+      status: "running" as const,
+      archivedAt: null,
+      labels: { [FACTORY_RUN_LABEL]: persisted.id, [FACTORY_SLOT_LABEL]: "reviewer" },
+    });
+    fake.paseo.agents.ref = ((id: string) => {
+      if (id === builderId) {
+        return {
+          id,
+          refresh: async () => {
+            throw new Error(`Agent is archived: ${id}`);
+          },
+          queue: {
+            list: async () => {
+              builderQueueCalls.push(1);
+              throw new Error(`Agent is archived: ${id}`);
+            },
+          },
+        };
+      }
+      if (id === reviewerId) {
+        return {
+          id,
+          refresh: async () => ({ agent: reviewerSnap() }),
+          queue: { list: async () => ({ items: [] }) },
+          waitForFinish: async () => {
+            await turnEnded.promise;
+            return { status: "idle" as const };
+          },
+        };
+      }
+      return hostRef(id);
+    }) as typeof hostRef;
+    fake.paseo.agents.list = (async () => ({
+      entries: [{ agent: builderSnap() }, { agent: reviewerSnap() }],
+      pageInfo: { hasMore: false },
+    })) as unknown as typeof fake.paseo.agents.list;
+
+    runner = new FactoryRunner({
+      settings: async () => DEFAULT_FACTORY_SETTINGS,
+      store: new FactoryStore(storePath),
+      hostChecks: createFakeHostChecks().manager,
+      detectCommands: async () => [],
+      exec: async (_bin, args) => {
+        if (args.includes("merge-base")) return { stdout: "", stderr: "" };
+        if (args.includes("rev-parse")) return { stdout: "a".repeat(40), stderr: "" };
+        return { stdout: "", stderr: "" };
+      },
+      now: clock,
+    });
+    t.after(() => runner.close());
+    await runner.observeHost(fake.paseo);
+    return runner;
+  };
+
+  const okRunner = await runScenario();
+  await waitForRunCondition(
+    "reattached via listed archived snapshot",
+    () => okRunner.getRun(persisted.id),
+    (run) => run.events.some((event) => event.kind === "execution_reattached"),
+  );
+  const okRun = (await okRunner.getRun(persisted.id))!;
+  assert.equal(okRun.events.some((event) => event.kind === "execution_recovery_held"), false);
+  assert.equal(builderQueueCalls.length, 0);
+  await okRunner.close();
+
+  builderListedArchived = null;
+  const nonArchivedRunner = await runScenario();
+  await nonArchivedRunner.waitForIdle(persisted.id);
+  const heldNonArchived = (await nonArchivedRunner.getRun(persisted.id))!;
+  assert.equal(heldNonArchived.status, "interrupted");
+  assert.match(heldNonArchived.lastError ?? "", /Agent is archived/);
+  await nonArchivedRunner.close();
+
+  builderListedArchived = archivedAt;
+  builderListedStatus = "running";
+  const busyArchivedRunner = await runScenario();
+  await busyArchivedRunner.waitForIdle(persisted.id);
+  const heldBusyArchived = (await busyArchivedRunner.getRun(persisted.id))!;
+  assert.equal(heldBusyArchived.status, "interrupted");
+  assert.match(heldBusyArchived.lastError ?? "", /Agent is archived/);
+  await busyArchivedRunner.close();
+});
+
+test("reload recovery handles archive race between refresh and queue.list and rejects non-archived or busy races", async (t) => {
+  const dir = await makeTempDir(t);
+  const cwd = join(dir, "wt");
+  await mkdir(cwd);
+  const clock = makeClock();
+  const executionId = "41b7f2d0-8980-4e0e-8972-a9103f14c503";
+  const builderId = "raced-builder";
+  const reviewerId = "live-reviewer-race";
+  const archivedAt = "2026-12-19T00:00:00.000Z";
+  const persisted = FactoryRunSchema.parse({
+    ...createRun({
+      id: "recover-archive-race",
+      projectId: "proj-1",
+      projectName: "Recovery",
+      workspaceId: "ws-proj-1",
+      workspaceName: "Recovery",
+      cwd,
+      branch: "factory/recover-archive-race",
+      baseSha: "a".repeat(40),
+      worktreeIsolated: true,
+      requirement: "Handle archive race during queue.list",
+      stopAt: "preview",
+    }, clock()),
+    phase: "build",
+    status: "running",
+    activeSlot: "reviewer",
+    activeAgentId: reviewerId,
+    slotAgentIds: { builder: builderId, reviewer: reviewerId },
+    slotExecution: {
+      id: executionId,
+      agentId: reviewerId,
+      workspaceId: "ws-proj-1",
+      slot: "reviewer",
+      requirementRevision: 1,
+      reworkRound: 0,
+      received: false,
+    },
+  });
+  const storePath = join(dir, "factory-runs.json");
+  const turnEnded = shutdownBarrier();
+  t.after(() => turnEnded.open());
+
+  const runRaceCase = async (
+    secondRefresh:
+      | { archivedAt: string | null; status: "idle" | "running" }
+      | { throws: Error },
+  ) => {
+    await new FactoryStore(storePath).save([persisted]);
+    let refreshCount = 0;
+    let runner!: InstanceType<typeof FactoryRunner>;
+    const fake = createFakePaseo(() => runner.getToolHandlers(), async () => {});
+    const hostRef = fake.paseo.agents.ref.bind(fake.paseo.agents);
+    const builderFirstSnap = {
+      id: builderId,
+      cwd,
+      workspaceId: "ws-proj-1",
+      background: true,
+      status: "idle" as const,
+      archivedAt: null,
+      labels: { [FACTORY_RUN_LABEL]: persisted.id, [FACTORY_SLOT_LABEL]: "builder" },
+    };
+    const reviewerSnap = {
+      id: reviewerId,
+      cwd,
+      workspaceId: "ws-proj-1",
+      background: true,
+      status: "running" as const,
+      archivedAt: null,
+      labels: { [FACTORY_RUN_LABEL]: persisted.id, [FACTORY_SLOT_LABEL]: "reviewer" },
+    };
+    fake.paseo.agents.ref = ((id: string) => {
+      if (id === builderId) {
+        return {
+          id,
+          refresh: async () => {
+            refreshCount += 1;
+            if (refreshCount === 1) return { agent: builderFirstSnap };
+            if ("throws" in secondRefresh) throw secondRefresh.throws;
+            return {
+              agent: {
+                ...builderFirstSnap,
+                archivedAt: secondRefresh.archivedAt,
+                status: secondRefresh.status,
+              },
+            };
+          },
+          queue: {
+            list: async () => {
+              throw new Error(`Agent is archived: ${id}`);
+            },
+          },
+        };
+      }
+      if (id === reviewerId) {
+        return {
+          id,
+          refresh: async () => ({ agent: reviewerSnap }),
+          queue: { list: async () => ({ items: [] }) },
+          waitForFinish: async () => {
+            await turnEnded.promise;
+            return { status: "idle" as const };
+          },
+        };
+      }
+      return hostRef(id);
+    }) as typeof hostRef;
+    fake.paseo.agents.list = (async () => ({
+      entries: [{ agent: builderFirstSnap }, { agent: reviewerSnap }],
+      pageInfo: { hasMore: false },
+    })) as unknown as typeof fake.paseo.agents.list;
+
+    runner = new FactoryRunner({
+      settings: async () => DEFAULT_FACTORY_SETTINGS,
+      store: new FactoryStore(storePath),
+      hostChecks: createFakeHostChecks().manager,
+      detectCommands: async () => [],
+      exec: async (_bin, args) => {
+        if (args.includes("merge-base")) return { stdout: "", stderr: "" };
+        if (args.includes("rev-parse")) return { stdout: "a".repeat(40), stderr: "" };
+        return { stdout: "", stderr: "" };
+      },
+      now: clock,
+    });
+    t.after(() => runner.close());
+    await runner.observeHost(fake.paseo);
+    return { runner, getRefreshCount: () => refreshCount };
+  };
+
+  const okCase = await runRaceCase({ archivedAt, status: "idle" });
+  await waitForRunCondition(
+    "reattached after archive race confirmed archived idle",
+    () => okCase.runner.getRun(persisted.id),
+    (run) => run.events.some((event) => event.kind === "execution_reattached"),
+  );
+  assert.equal(okCase.getRefreshCount(), 2);
+  await okCase.runner.close();
+
+  const stillActiveCase = await runRaceCase({ archivedAt: null, status: "idle" });
+  await stillActiveCase.runner.waitForIdle(persisted.id);
+  const heldActive = (await stillActiveCase.runner.getRun(persisted.id))!;
+  assert.equal(heldActive.status, "interrupted");
+  assert.match(heldActive.lastError ?? "", /Agent is archived/);
+  assert.equal(stillActiveCase.getRefreshCount(), 2);
+  await stillActiveCase.runner.close();
+
+  const archivedBusyCase = await runRaceCase({ archivedAt, status: "running" });
+  await archivedBusyCase.runner.waitForIdle(persisted.id);
+  const heldBusy = (await archivedBusyCase.runner.getRun(persisted.id))!;
+  assert.equal(heldBusy.status, "interrupted");
+  assert.match(heldBusy.lastError ?? "", /Agent is archived/);
+  assert.equal(archivedBusyCase.getRefreshCount(), 2);
+  await archivedBusyCase.runner.close();
+
+  const retryThrowsCase = await runRaceCase({ throws: new Error("daemon refresh unavailable") });
+  await retryThrowsCase.runner.waitForIdle(persisted.id);
+  const heldRetryThrows = (await retryThrowsCase.runner.getRun(persisted.id))!;
+  assert.equal(heldRetryThrows.status, "interrupted");
+  assert.match(heldRetryThrows.lastError ?? "", /Agent is archived/);
+  assert.equal(retryThrowsCase.getRefreshCount(), 2);
+  await retryThrowsCase.runner.close();
+
+  await new FactoryStore(storePath).save([persisted]);
+  let execRefreshCount = 0;
+  let execRunner!: InstanceType<typeof FactoryRunner>;
+  const execFake = createFakePaseo(() => execRunner.getToolHandlers(), async () => {});
+  const execHostRef = execFake.paseo.agents.ref.bind(execFake.paseo.agents);
+  const archivedBuilder = {
+    id: builderId,
+    cwd,
+    workspaceId: "ws-proj-1",
+    background: true,
+    status: "idle" as const,
+    archivedAt,
+    labels: { [FACTORY_RUN_LABEL]: persisted.id, [FACTORY_SLOT_LABEL]: "builder" },
+  };
+  const reviewerFirst = {
+    id: reviewerId,
+    cwd,
+    workspaceId: "ws-proj-1",
+    background: true,
+    status: "idle" as const,
+    archivedAt: null,
+    labels: { [FACTORY_RUN_LABEL]: persisted.id, [FACTORY_SLOT_LABEL]: "reviewer" },
+  };
+  execFake.paseo.agents.ref = ((id: string) => {
+    if (id === builderId) {
+      return {
+        id,
+        refresh: async () => ({ agent: archivedBuilder }),
+        queue: { list: async () => { throw new Error(`Agent is archived: ${id}`); } },
+      };
+    }
+    if (id === reviewerId) {
+      return {
+        id,
+        refresh: async () => {
+          execRefreshCount += 1;
+          if (execRefreshCount === 1) return { agent: reviewerFirst };
+          return {
+            agent: {
+              ...reviewerFirst,
+              archivedAt,
+              workspaceId: "ws-foreign",
+            },
+          };
+        },
+        queue: { list: async () => { throw new Error(`Agent is archived: ${id}`); } },
+      };
+    }
+    return execHostRef(id);
+  }) as typeof execHostRef;
+  execFake.paseo.agents.list = (async () => ({
+    entries: [{ agent: archivedBuilder }, { agent: reviewerFirst }],
+    pageInfo: { hasMore: false },
+  })) as unknown as typeof execFake.paseo.agents.list;
+  execRunner = new FactoryRunner({
+    settings: async () => DEFAULT_FACTORY_SETTINGS,
+    store: new FactoryStore(storePath),
+    hostChecks: createFakeHostChecks().manager,
+    detectCommands: async () => [],
+    exec: async (_bin, args) => {
+      if (args.includes("merge-base")) return { stdout: "", stderr: "" };
+      if (args.includes("rev-parse")) return { stdout: "a".repeat(40), stderr: "" };
+      return { stdout: "", stderr: "" };
+    },
+    now: clock,
+  });
+  t.after(() => execRunner.close());
+  await execRunner.observeHost(execFake.paseo);
+  await execRunner.waitForIdle(persisted.id);
+  const heldOwnership = (await execRunner.getRun(persisted.id))!;
+  assert.equal(heldOwnership.status, "interrupted");
+  assert.match(heldOwnership.lastError ?? "", /归属或岗位不匹配/);
+  assert.equal(execRefreshCount, 2);
+  await execRunner.close();
+});
+
+test("reload recovery holds cleanly when slotExecution agent itself is archived and rejects busy archived or queued agents", async (t) => {
+  const dir = await makeTempDir(t);
+  const cwd = join(dir, "wt");
+  await mkdir(cwd);
+  const clock = makeClock();
+  const executionId = "b84f1d2e-60b4-41d4-b5e7-b0012c94c504";
+  const builderId = "slot-exec-builder";
+  const plannerId = "other-planner";
+  const archivedAt = "2026-12-19T00:00:00.000Z";
+  const persisted = FactoryRunSchema.parse({
+    ...createRun({
+      id: "recover-archived-slot-exec",
+      projectId: "proj-1",
+      projectName: "Recovery",
+      workspaceId: "ws-proj-1",
+      workspaceName: "Recovery",
+      cwd,
+      branch: "factory/recover-archived-slot-exec",
+      baseSha: "a".repeat(40),
+      worktreeIsolated: true,
+      requirement: "Hold cleanly when slotExecution agent is archived",
+      stopAt: "preview",
+    }, clock()),
+    phase: "build",
+    status: "running",
+    activeSlot: "builder",
+    activeAgentId: builderId,
+    slotAgentIds: { planner: plannerId, builder: builderId },
+    slotExecution: {
+      id: executionId,
+      agentId: builderId,
+      workspaceId: "ws-proj-1",
+      slot: "builder",
+      requirementRevision: 1,
+      reworkRound: 0,
+      received: false,
+    },
+  });
+  const storePath = join(dir, "factory-runs.json");
+
+  const runCase = async (opts: {
+    builder: { archivedAt: string | null; status: "idle" | "running" | "closed"; queued?: boolean };
+    planner: { archivedAt: string | null; status: "idle" | "running"; queued?: boolean };
+  }) => {
+    await new FactoryStore(storePath).save([persisted]);
+    let runner!: InstanceType<typeof FactoryRunner>;
+    const fake = createFakePaseo(() => runner.getToolHandlers(), async () => {});
+    const hostRef = fake.paseo.agents.ref.bind(fake.paseo.agents);
+    const builderSnap = {
+      id: builderId,
+      cwd,
+      workspaceId: "ws-proj-1",
+      background: true,
+      status: opts.builder.status,
+      archivedAt: opts.builder.archivedAt,
+      labels: { [FACTORY_RUN_LABEL]: persisted.id, [FACTORY_SLOT_LABEL]: "builder" },
+    };
+    const plannerSnap = {
+      id: plannerId,
+      cwd,
+      workspaceId: "ws-proj-1",
+      background: true,
+      status: opts.planner.status,
+      archivedAt: opts.planner.archivedAt,
+      labels: { [FACTORY_RUN_LABEL]: persisted.id, [FACTORY_SLOT_LABEL]: "planner" },
+    };
+    fake.paseo.agents.ref = ((id: string) => {
+      if (id === builderId) {
+        return {
+          id,
+          refresh: async () => ({ agent: builderSnap }),
+          queue: {
+            list: async () => {
+              if (opts.builder.archivedAt) throw new Error(`Agent is archived: ${id}`);
+              return { items: opts.builder.queued ? [{ id: "q-builder" }] : [] };
+            },
+          },
+        };
+      }
+      if (id === plannerId) {
+        return {
+          id,
+          refresh: async () => ({ agent: plannerSnap }),
+          queue: {
+            list: async () => {
+              if (opts.planner.archivedAt) throw new Error(`Agent is archived: ${id}`);
+              return { items: opts.planner.queued ? [{ id: "q-planner" }] : [] };
+            },
+          },
+        };
+      }
+      return hostRef(id);
+    }) as typeof hostRef;
+    fake.paseo.agents.list = (async () => ({
+      entries: [{ agent: plannerSnap }, { agent: builderSnap }],
+      pageInfo: { hasMore: false },
+    })) as unknown as typeof fake.paseo.agents.list;
+
+    runner = new FactoryRunner({
+      settings: async () => DEFAULT_FACTORY_SETTINGS,
+      store: new FactoryStore(storePath),
+      hostChecks: createFakeHostChecks().manager,
+      detectCommands: async () => [],
+      exec: async (_bin, args) => {
+        if (args.includes("merge-base")) return { stdout: "", stderr: "" };
+        if (args.includes("rev-parse")) return { stdout: "a".repeat(40), stderr: "" };
+        return { stdout: "", stderr: "" };
+      },
+      now: clock,
+    });
+    t.after(() => runner.close());
+    await runner.observeHost(fake.paseo);
+    await runner.waitForIdle(persisted.id);
+    const result = (await runner.getRun(persisted.id))!;
+    await runner.close();
+    return result;
+  };
+
+  const archivedSlotExec = await runCase({
+    builder: { archivedAt, status: "idle" },
+    planner: { archivedAt, status: "idle" },
+  });
+  assert.equal(archivedSlotExec.status, "interrupted");
+  assert.equal(archivedSlotExec.recoveryPending, true);
+  assert.match(archivedSlotExec.lastError ?? "", /原岗位已结束但未收到本轮回执/);
+  assert.doesNotMatch(archivedSlotExec.lastError ?? "", /Agent is archived/);
+  assert.equal(archivedSlotExec.events.some((event) => event.kind === "execution_reattached"), false);
+
+  const busyArchivedSlotExec = await runCase({
+    builder: { archivedAt, status: "running" },
+    planner: { archivedAt, status: "idle" },
+  });
+  assert.equal(busyArchivedSlotExec.status, "interrupted");
+  assert.match(busyArchivedSlotExec.lastError ?? "", /仍在运行或等待权限/);
+  assert.equal(busyArchivedSlotExec.events.some((event) => event.kind === "execution_reattached"), false);
+
+  const busyArchivedHistorical = await runCase({
+    builder: { archivedAt: null, status: "running" },
+    planner: { archivedAt, status: "running" },
+  });
+  assert.equal(busyArchivedHistorical.status, "interrupted");
+  assert.match(busyArchivedHistorical.lastError ?? "", /仍在运行或等待权限/);
+  assert.equal(busyArchivedHistorical.events.some((event) => event.kind === "execution_reattached"), false);
+
+  const queuedNonArchived = await runCase({
+    builder: { archivedAt: null, status: "running" },
+    planner: { archivedAt: null, status: "idle", queued: true },
+  });
+  assert.equal(queuedNonArchived.status, "interrupted");
+  assert.match(queuedNonArchived.lastError ?? "", /仍有排队消息/);
+  assert.equal(queuedNonArchived.events.some((event) => event.kind === "execution_reattached"), false);
+});
+
+test("controlRun retry on failed run tolerates archived prior-slot workers whose queue.list throws", async (t) => {
+  const dir = await makeTempDir(t);
+  const cwd = join(dir, "wt");
+  await mkdir(cwd);
+  const clock = makeClock();
+  const plannerId = "retired-planner-retry";
+  const builderId = "failed-builder-retry";
+  const archivedAt = "2026-12-19T00:00:00.000Z";
+  const failedRun = FactoryRunSchema.parse({
+    ...createRun({
+      id: "retry-with-archived-planner",
+      projectId: "proj-1",
+      projectName: "Retry",
+      workspaceId: "ws-proj-1",
+      workspaceName: "Retry",
+      cwd,
+      branch: "factory/retry-with-archived-planner",
+      baseSha: "a".repeat(40),
+      worktreeIsolated: true,
+      requirement: "Retry after builder failure",
+      stopAt: "preview",
+    }, clock()),
+    phase: "build",
+    status: "failed",
+    activeSlot: "builder",
+    activeAgentId: null,
+    lastError: "builder exited",
+    slotAgentIds: { planner: plannerId, builder: builderId },
+    slotExecution: {
+      id: "5c1421fb-2f44-4a51-9a2e-60b47bb2b505",
+      agentId: builderId,
+      workspaceId: "ws-proj-1",
+      slot: "builder",
+      requirementRevision: 1,
+      reworkRound: 0,
+      received: false,
+    },
+  });
+  const storePath = join(dir, "factory-runs.json");
+  await new FactoryStore(storePath).save([failedRun]);
+
+  const archivedQueueCalls: string[] = [];
+  let runner!: InstanceType<typeof FactoryRunner>;
+  const fake = createFakePaseo(
+    () => runner.getToolHandlers(),
+    async ({ agentId, slot, handlers }) => {
+      if (slot === "builder") {
+        await handlers.onSubmitBuild(agentId, { summary: "Retried ok", changedFiles: [], commitSha: null });
+      } else if (slot === "reviewer") {
+        await handlers.onSubmitReview(agentId, {
+          verdict: "approved",
+          summary: "Approved",
+          blockers: [],
+          advisories: [],
+          unverified: [],
+          commitSha: null,
+        });
+      }
+    },
+  );
+  const hostRef = fake.paseo.agents.ref.bind(fake.paseo.agents);
+  const plannerSnap = {
+    id: plannerId,
+    cwd,
+    workspaceId: "ws-proj-1",
+    background: true,
+    status: "idle" as const,
+    archivedAt,
+    labels: { [FACTORY_RUN_LABEL]: failedRun.id, [FACTORY_SLOT_LABEL]: "planner" },
+  };
+  const builderSnap = {
+    id: builderId,
+    cwd,
+    workspaceId: "ws-proj-1",
+    background: true,
+    status: "error" as const,
+    archivedAt,
+    labels: { [FACTORY_RUN_LABEL]: failedRun.id, [FACTORY_SLOT_LABEL]: "builder" },
+  };
+  fake.paseo.agents.ref = ((id: string) => {
+    if (id === plannerId || id === builderId) {
+      const snap = id === plannerId ? plannerSnap : builderSnap;
+      return {
+        id,
+        refresh: async () => ({ agent: snap }),
+        queue: {
+          list: async () => {
+            archivedQueueCalls.push(id);
+            throw new Error(`Agent is archived: ${id}`);
+          },
+        },
+        archive: async () => ({ archivedAt }),
+      };
+    }
+    return hostRef(id);
+  }) as typeof hostRef;
+  fake.paseo.agents.list = (async () => ({
+    entries: [{ agent: plannerSnap }, { agent: builderSnap }],
+    pageInfo: { hasMore: false },
+  })) as unknown as typeof fake.paseo.agents.list;
+
+  runner = new FactoryRunner({
+    settings: async () => DEFAULT_FACTORY_SETTINGS,
+    store: new FactoryStore(storePath),
+    hostChecks: createFakeHostChecks().manager,
+    detectCommands: async () => [],
+    exec: async () => ({ stdout: "", stderr: "" }),
+    now: clock,
+  });
+  t.after(() => runner.close());
+
+  const retried = await runner.controlRun(
+    { runId: failedRun.id, expectedRevision: failedRun.revision, action: "retry" },
+    fake.paseo,
+  );
+  assert.equal(retried.status, "running");
+  assert.deepEqual(archivedQueueCalls, []);
+  await runner.waitForIdle(failedRun.id);
+  const ready = (await runner.getRun(failedRun.id))!;
+  assert.equal(ready.phase, "review");
+  assert.equal(ready.status, "ready");
+});
+
+async function routeContext(requirement: string, acceptance: string[], plan: Partial<NonNullable<FactoryRun["plan"]>> = {}) {
+  const { run, at } = effortCase();
+  run.requirement = requirement;
+  run.plan = { ...run.plan!, acceptance, ...plan };
+  const { decision } = await routeSlot(run, "builder", routingProfiles, DEFAULT_FACTORY_SETTINGS,
+    { providers: routingHost() } as unknown as PaseoApi, Date.parse(at));
+  return [decision.role, decision.complexity, decision.effort];
+}
+
+test("routing protects sensitive acceptance criteria even when the requirement sounds routine", async () => {
+  const requirement = "修复导出条件";
+  assert.deepEqual(await routeContext(requirement, ["导出格式正确"]), ["开发", "routine", "medium"]);
+  for (const criterion of ["普通用户不能导出其他租户的数据，管理员按权限导出", "不得绕过权限校验", "禁止跨租户访问"]) {
+    assert.deepEqual(await routeContext(requirement, ["导出格式正确", criterion]), ["主程", "routine", "medium"], criterion);
+  }
+  assert.deepEqual(await routeContext(requirement, ["并发请求时结果一致"]), ["主程", "complex", "high"]);
+});
+
+test("routing ignores explicit scope exclusions without discarding positive or structured risks", async () => {
+  const ui = "仅调整帮助按钮间距";
+  const excluded = ui + "，不涉及权限或数据库迁移";
+  const frontend = ["前端", "routine", "high"];
+  assert.deepEqual(await routeContext(excluded, ["间距一致"]), frontend);
+  assert.deepEqual(await routeContext(ui, ["不涉及权限、支付和数据库迁移"]), frontend);
+  assert.deepEqual(await routeContext(ui, ["No changes to permissions or database migrations."]), frontend);
+  const protectedRoute = ["主程", "routine", "medium"];
+  assert.deepEqual(await routeContext(excluded, ["无权限时不得展示"]), protectedRoute);
+  assert.deepEqual(await routeContext(ui + "，不能不涉及权限", []), protectedRoute);
+  assert.deepEqual(await routeContext(ui, ["不涉及", "权限校验通过"]), protectedRoute);
+  assert.deepEqual(await routeContext(ui + "，不涉及迁移但必须鉴权", []), protectedRoute);
+  assert.deepEqual(await routeContext(excluded, [], { riskLevel: "high" }), protectedRoute);
+  assert.deepEqual(await routeContext(ui + "，不涉及权限，但需要数据库迁移", []), ["主程", "complex", "high"]);
+  assert.deepEqual(await routeContext(excluded, [], { complexity: "critical" }), ["主程", "critical", "xhigh"]);
+});
+
+test("guarded routing never silently downgrades protected tasks when the lead is unavailable", async () => {
+  const { run, at } = effortCase();
+  const profiles = routingProfiles.filter(p => p.name !== "主程");
+  const host = { providers: routingHost() } as unknown as PaseoApi;
+  const pick = (roster = profiles, pin?: string) => routeSlot(run, "builder", roster,
+    { ...DEFAULT_FACTORY_SETTINGS, slotProfileIds: { builder: pin } }, host, Date.parse(at));
+  assert.equal((await pick()).profile.name, "开发");
+  run.requirement = "支付权限变更";
+  await assert.rejects(pick(), /主程/);
+  assert.equal((await pick(profiles, "开发")).profile.name, "开发");
+  for (const name of ["主程开发", "Lead Engineer"]) {
+    const lead = { ...routingProfiles[2], name };
+    assert.equal((await pick([...profiles, lead])).profile.id, lead.id);
+  }
+  run.requirement = "跨模块并发控制";
+  await assert.rejects(pick(), /主程/);
+  run.executionKind = "ops-local";
+  assert.equal((await pick()).profile.name, "运维");
+  await assert.rejects(pick(profiles.filter(p => p.name !== "运维")), /主程/);
+});
+
+test("guarded routing requires a separate reviewer even without advisory review", async () => {
+  const { run, at, pick } = effortCase("medium");
+  const build = await pick();
+  run.dispatches = [{ ...build, agentId: "b", executionId: "e", startedAt: at,
+    observedModel: build.model, observedEffort: "medium" }];
+  const review = (roster = routingProfiles, pin?: string) => routeSlot(run, "reviewer", roster,
+    { ...DEFAULT_FACTORY_SETTINGS, slotProfileIds: { reviewer: pin } },
+    { providers: routingHost() } as unknown as PaseoApi, Date.parse(at));
+  const lacking = routingProfiles.filter(p => p.name !== "测试");
+  await assert.rejects(review(lacking), /独立复核/);
+  await assert.rejects(review([lacking[0]]), /独立复核/);
+  await assert.rejects(review(routingProfiles, build.profileId), /独立复核/);
+  await assert.rejects(review(routingProfiles, "主管"), /独立复核/);
+  const qa = { ...lacking[0], name: "QA", id: "qa" };
+  const { decision } = await review([...lacking, qa]);
+  assert.equal(decision.profileId, "qa");
+  assert.match(decision.reason, /同一模型/);
+  const renamed = { ...qa, id: build.profileId, name: "测试", model: "other" };
+  await assert.rejects(review([renamed]), /独立复核/);
+});
+
+test("guarded routing caps an unset effort below 10 percent without overriding fixed effort", async () => {
+  const options = ["low", "medium", "high", "xhigh"];
+  for (const [preset, fallback, quota, expected] of [
+    [undefined, "xhigh", 8, "medium"], [undefined, "low", 8, "low"],
+    ["high", "xhigh", 8, "high"], [undefined, "medium", 10, "xhigh"],
+  ] as const) {
+    const { run, pick } = effortCase(preset, fallback, options, quota);
+    run.plan!.complexity = "critical";
+    assert.equal((await pick()).effort, expected);
+  }
+  const routine = effortCase(undefined, "xhigh", ["low", "high", "xhigh"], 5);
+  const capped = await routine.pick();
+  assert.equal(capped.effort, "low");
+  assert.match(capped.reason, /额度/);
+  await assert.rejects(effortCase(undefined, "high", ["high", "xhigh"], 5).pick(), /额度/);
+  await assert.rejects(effortCase(undefined, undefined, [], 5).pick(), /额度/);
 });

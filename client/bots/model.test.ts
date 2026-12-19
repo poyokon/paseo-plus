@@ -643,7 +643,7 @@ test("buildBotWorkspaceLookup and resolveWorkspaceBot match by metadata or threa
   );
 });
 
-const { createBotLauncher, launchBot } = await import("./launch");
+const { createBotLauncher, focusTopicComposer, isDraftSendShortcut, launchBot, trackDraftRoute, waitForTopicComposer } = await import("./launch");
 
 test("Bot shortcuts navigate once on the correct host without putting message data in URLs", async () => {
   const screens: unknown[] = [];
@@ -705,4 +705,212 @@ test("Bot composer preserves drafts on failure or edits during delivery", async 
   input.message.send = async () => { input.message.draft = () => "next"; };
   await launchBot(input);
   assert.deepEqual(events, ["ensure", "ensure"]);
+});
+
+
+test("lightweight topic drafts are scoped to host, Bot and draft, and can be discarded locally", async () => {
+  let params: Record<string, string> = {};
+  const routed = createBotLauncher(screen => { params = screen.params ?? {}; });
+  routed.openDraft("h", "a", { provider: "codex", model: "model" }, "text");
+  const draftId = params.draftId;
+  const draft = routed.getDraft("h", "a", draftId)!;
+  assert.equal(draft.text, "text");
+  assert.equal(routed.getDraft("other", "a", draftId), undefined);
+  assert.equal(routed.getDraft("h", "b", draftId), undefined);
+  routed.openDraft("h", "a", { provider: "codex", model: "different" }, "new");
+  assert.equal(params.draftId, draftId);
+  routed.discard(draft);
+  assert.equal(routed.getDraft("h", "a", draftId), undefined);
+  routed.openDraft("h", "a", { provider: "codex", model: "model" });
+  assert.notEqual(params.draftId, draftId);
+});
+
+test("two mounted draft views share updates and back navigation preserves the latest edit", async () => {
+  let id = "";
+  const launcher = createBotLauncher(screen => { id = screen.params?.draftId ?? ""; });
+  launcher.openDraft("host", "bot", { provider: "codex", model: "model" });
+  const draft = launcher.getDraft("host", "bot", id)!;
+  const sidebar = Symbol();
+  const management = Symbol();
+  const sidebarValues: string[] = [];
+  const managementValues: string[] = [];
+  const leaveSidebar = launcher.mount(draft, sidebar);
+  const unsubscribeSidebar = launcher.subscribe(() => sidebarValues.push(draft.text));
+  const initialRevision = launcher.revision();
+  draft.text = "A";
+  launcher.publish();
+  launcher.openDraft("host", "bot", { provider: "codex", model: "model" });
+  assert.equal(launcher.getDraft("host", "bot", id), draft);
+  assert.notEqual(launcher.revision(), initialRevision);
+  const leaveManagement = launcher.mount(draft, management);
+  const unsubscribeManagement = launcher.subscribe(() => managementValues.push(draft.text));
+  assert.equal(launcher.owns(draft, sidebar), false);
+  draft.text = "B";
+  launcher.publish();
+  assert.equal(sidebarValues.at(-1), "B");
+  assert.equal(managementValues.at(-1), "B");
+  leaveManagement();
+  leaveSidebar();
+  await Promise.resolve();
+  launcher.openDraft("host", "bot", { provider: "codex", model: "model" });
+  assert.equal(launcher.getDraft("host", "bot", id)?.text, "B");
+  unsubscribeSidebar();
+  unsubscribeManagement();
+});
+
+test("old recovery and late send receipts retain identity when a new draft opens", () => {
+  let id = "";
+  const launcher = createBotLauncher(screen => { id = screen.params?.draftId ?? ""; });
+  launcher.openDraft("host", "bot", { provider: "codex", model: "model" }, "original");
+  const original = launcher.getDraft("host", "bot", id)!;
+  original.operation = "text";
+  original.error = "response lost";
+  launcher.openDraft("host", "bot", { provider: "codex", model: "model" });
+  const replacement = launcher.getDraft("host", "bot", id)!;
+  assert.notEqual(replacement, original);
+  assert.deepEqual(launcher.recoveries("host"), [original]);
+  assert.deepEqual(launcher.recoveries("foreign"), []);
+  launcher.complete(original, true);
+  assert.equal(launcher.getActive("host", "bot"), replacement);
+  assert.equal(original.completed, true);
+  assert.equal(original.text, "");
+});
+
+test("leaving a mounted draft invalidates late navigation even after returning to its URL", async () => {
+  const draftUrl = "https://preview.example/bots?draftId=draft-test";
+  let href = draftUrl;
+  const events = new EventTarget();
+  const route = trackDraftRoute(() => href, listener => {
+    events.addEventListener("route", listener);
+    return () => events.removeEventListener("route", listener);
+  });
+  let resumed = false;
+  const lateResult = Promise.resolve().then(() => { resumed = route.current(); });
+  assert.equal(route.current(), true);
+  href = "https://preview.example/software-factory-hub";
+  events.dispatchEvent(new Event("route"));
+  href = draftUrl;
+  events.dispatchEvent(new Event("route"));
+  await lateResult;
+  assert.equal(resumed, false);
+  route.dispose();
+});
+
+test("a new topic during submission can be edited without giving either old page control", () => {
+  let id = "";
+  const launcher = createBotLauncher(screen => { id = screen.params?.draftId ?? ""; });
+  launcher.openDraft("host", "bot", { provider: "codex", model: "model" }, "first");
+  const first = launcher.getDraft("host", "bot", id)!;
+  const firstView = Symbol();
+  launcher.mount(first, firstView);
+  first.busy = "submit";
+  first.operation = "text";
+  launcher.openDraft("host", "bot", { provider: "codex", model: "model" });
+  const second = launcher.getDraft("host", "bot", id)!;
+  assert.notEqual(second, first);
+  assert.equal(second.text, "");
+  const secondView = Symbol();
+  const unmount = launcher.mount(second, secondView);
+  assert.equal(launcher.owns(first, firstView), false);
+  assert.equal(launcher.owns(second, secondView), true);
+  unmount();
+  assert.equal(launcher.owns(first, firstView), true);
+  launcher.complete(first, true);
+  assert.equal(launcher.getActive("host", "bot"), second);
+});
+
+test("native handoff waits for focus, restores a rebuilt input, and preserves native edits", async () => {
+  const events: string[] = [];
+  const text = " draft ";
+  const composer = {
+    prompt: "native draft",
+    setPrompt(text: string) { this.prompt = text; events.push(text); },
+    async focus() { events.push("focus"); if (events.length === 1) throw new Error("blurred"); },
+  };
+  await assert.rejects(focusTopicComposer(text, composer), /已有文字/);
+  assert.deepEqual(events, []);
+  composer.prompt = "";
+  await assert.rejects(focusTopicComposer(text, composer, undefined, undefined, async () => {}), /blurred/);
+  assert.deepEqual(events, ["focus"]);
+  const rebuilt = { ...composer };
+  await focusTopicComposer(text, composer, () => rebuilt);
+  assert.deepEqual(events, ["focus", "focus", text, "focus"]);
+  assert.equal(rebuilt.prompt, text);
+  rebuilt.prompt = "edited natively";
+  await assert.rejects(focusTopicComposer(text, composer, () => rebuilt), /已有文字/);
+  await focusTopicComposer("   ", composer, () => rebuilt);
+  assert.equal(rebuilt.prompt, "edited natively");
+  rebuilt.prompt = "";
+  await assert.rejects(focusTopicComposer(text, composer, () => rebuilt, async () => false), /尚未确认/);
+});
+
+test("attachment handoff restores one rebuilt input and puts the cursor at the end", async () => {
+  const text = "unsent draft";
+  const selections: unknown[] = [];
+  let writes = 0;
+  const first = {
+    prompt: "",
+    setPrompt(value: string) { this.prompt = value; writes++; },
+    async focus(options?: { selection?: { start: number; end: number } }) { selections.push(options?.selection); },
+  };
+  const second = { ...first };
+  let active = first;
+  await focusTopicComposer(text, first, () => active, undefined, async () => { active = second; });
+  assert.equal(writes, 2);
+  assert.deepEqual(selections, [undefined, { start: text.length, end: text.length }, { start: text.length, end: text.length }]);
+  assert.equal(second.prompt, text);
+  await focusTopicComposer(text, second, () => second, undefined, async () => {});
+  assert.equal(writes, 2);
+  assert.equal(selections.at(-1), undefined);
+});
+
+test("attachment handoff can recover from a focus failure when a new empty composer mounts", async () => {
+  let focused = 0;
+  const rebuilt = {
+    prompt: "",
+    setPrompt(value: string) { this.prompt = value; },
+    async focus() { focused++; },
+  };
+  const original = { ...rebuilt, async focus() { throw new Error("input unmounted"); } };
+  let active: typeof rebuilt = original;
+  await focusTopicComposer("preserved", original, () => active, undefined, async () => { active = rebuilt; });
+  assert.equal(original.prompt, "");
+  assert.equal(rebuilt.prompt, "preserved");
+  assert.equal(focused, 2);
+});
+
+test("attachment handoff waits for host verification and its matching native composer", async () => {
+  let refreshed = false;
+  let updates = 0;
+  type ComposerSource = Parameters<typeof waitForTopicComposer>[0]["composers"];
+  const composer = {
+    context: "agent", agent: { metadata: { [BOT_ID_METADATA_KEY]: "bot" } },
+  } as unknown as ReturnType<ComposerSource>[number];
+  const foreign = {
+    ...composer, agent: { ...composer.agent, metadata: { [BOT_ID_METADATA_KEY]: "other" } },
+  };
+  const deps = {
+    agentId: "created-agent", botId: "bot",
+    current: () => true,
+    composers(selector: Parameters<ComposerSource>[0]) {
+      assert.deepEqual(selector, { agentId: "created-agent" });
+      return !refreshed ? [] : updates < 18 ? [foreign] : [foreign, composer];
+    },
+    async verifyAgent() { return refreshed = updates >= 4; },
+  };
+  assert.equal(await waitForTopicComposer(deps, async () => { updates++; }), composer);
+  assert.equal(updates, 18);
+  updates = 0;
+  refreshed = false;
+  assert.equal(await waitForTopicComposer({ ...deps, current: () => updates === 0 }, async () => { updates++; }), undefined);
+  assert.equal(updates, 1);
+});
+
+test("draft send shortcut supports Ctrl and Command while preserving IME and plain Enter", () => {
+  assert.equal(isDraftSendShortcut({ key: "Enter", ctrlKey: true }), true);
+  assert.equal(isDraftSendShortcut({ key: "Enter", metaKey: true }), true);
+  assert.equal(isDraftSendShortcut({ key: "Enter" }), false);
+  assert.equal(isDraftSendShortcut({ key: "Enter", ctrlKey: true, isComposing: true }), false);
+  assert.equal(isDraftSendShortcut({ key: "Enter", ctrlKey: true, keyCode: 229 }), false);
+  assert.equal(isDraftSendShortcut({ key: "Enter", ctrlKey: true, repeat: true }), false);
 });

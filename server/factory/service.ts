@@ -41,7 +41,7 @@ export function registerFactory(server: PluginServerContext, options?: { bots?: 
     },
   });
 
-  registerWorktrees(server, () => runner.readRunsForWorktreeManager());
+  const worktrees = registerWorktrees(server, () => runner.readRunsForWorktreeManager());
 
   const removeSettings = settings.subscribe((state) => {
     if (state.status === "ready") {
@@ -129,6 +129,7 @@ export function registerFactory(server: PluginServerContext, options?: { bots?: 
     }
   };
   return Object.assign(cleanup, {
+    archiveSupervisor: worktrees.archiveSupervisor,
     claimFactoryRuns: runner.claimFactoryRuns.bind(runner),
     botTaskSummary: runner.botTaskSummary.bind(runner),
     refreshBotNotifications: runner.refreshBotNotifications.bind(runner),

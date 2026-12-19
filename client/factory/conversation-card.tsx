@@ -1,3 +1,4 @@
+import { DispatchHistory } from "./dispatch-history";
 import { matchesConversationOrigin } from "./conversation-model";
 import { openExternalUrl, type PluginHostProps } from "@getpaseo/plugin/client";
 import { Icon, TextInput, useToast } from "@getpaseo/plugin/client/ui";
@@ -13,7 +14,7 @@ import {
   type FactoryRun,
 } from "../../shared/factory";
 import { Badge, Button, Card, Notice, StatusDot, row } from "../ui/primitives";
-import { alphaHex, createUiTokens, fieldStyle, font, radius, space, stroke } from "../ui/tokens";
+import { alphaHex, createUiTokens, readableTextColor, readableSurfaceTheme, fieldStyle, font, radius, space, stroke } from "../ui/tokens";
 import {
   conversationCard,
 } from "./conversation-model";
@@ -35,9 +36,12 @@ import {
   formatCompactTime,
   formatDurationMs,
   resolveExternalPrUiState,
+  reviewReadiness,
   latestProgressLabel,
   runProjectDisplayLabel,
   runStatusBadge,
+  workbenchRunOverview,
+  additionalWorkbenchTechnicalIssue,
   deliveryPresentation,
   runTitle,
   safeUrl,
@@ -45,6 +49,7 @@ import {
   type RunProgressStage,
   describeLocalBranchCleanup,
 } from "./model";
+import { FactoryPlanDisclosure } from "./plan-disclosure";
 import { CompactProgressBar } from "./session-detail";
 import { useFactoryClock, useFactoryFeed, type FactoryFeed } from "./store";
 
@@ -53,6 +58,7 @@ export type ConversationCardProps = {
   workspaceId: string;
   runId: string;
   theme: PluginHostProps["theme"];
+  staticPreview?: boolean;
 };
 
 type SafeDeliveryMode = "keep-branch" | "complete-report";
@@ -196,10 +202,10 @@ function CompactSection({
 }
 
 export function ConversationCard(props: ConversationCardProps) {
-  return <ConversationCardForTask key={JSON.stringify([props.agentId, props.workspaceId, props.runId])} {...props} />;
+  return <ConversationCardForTask key={JSON.stringify([props.agentId, props.workspaceId, props.runId])} {...props} theme={readableSurfaceTheme(props.theme)} />;
 }
 
-function ConversationCardForTask({ agentId, workspaceId, runId, theme }: ConversationCardProps) {
+function ConversationCardForTask({ agentId, workspaceId, runId, theme, staticPreview = false }: ConversationCardProps) {
   const t = createUiTokens(theme);
   const feed = useFactoryFeed();
   const [changesSubmitting, setChangesSubmitting] = useState(false);
@@ -215,7 +221,7 @@ function ConversationCardForTask({ agentId, workspaceId, runId, theme }: Convers
   }, [agentId, workspaceId, feed.runs, hasValidIds, runId]);
 
   const nowMs = useFactoryClock(run?.status === "running");
-  const readOnly = feed.connectionState !== "connected" || Boolean(feed.error);
+  const readOnly = staticPreview || feed.connectionState !== "connected" || Boolean(feed.error);
 
   if (!hasValidIds) {
     return null;
@@ -306,6 +312,7 @@ function ConversationCardForTask({ agentId, workspaceId, runId, theme }: Convers
       feed={feed}
       nowMs={nowMs}
       readOnly={readOnly}
+      staticPreview={staticPreview}
       theme={theme}
     />
   );
@@ -319,6 +326,7 @@ function ConversationCardContent({
   feed,
   nowMs,
   readOnly,
+  staticPreview,
   theme,
 }: {
   activeRun: FactoryRun;
@@ -328,6 +336,7 @@ function ConversationCardContent({
   feed: FactoryFeed;
   nowMs: number;
   readOnly: boolean;
+  staticPreview: boolean;
   theme: PluginHostProps["theme"];
 }) {
   const t = createUiTokens(theme);
@@ -345,7 +354,6 @@ function ConversationCardContent({
   const [clearedDraft, setClearedDraft] = useState<{ feedback: string; advisories: string[] } | null>(null);
   const [evidenceOpen, setEvidenceOpen] = useState(false);
   const [allChecksOpen, setAllChecksOpen] = useState(false);
-  const [planDetailsOpen, setPlanDetailsOpen] = useState(false);
   const [pendingAction, setPendingAction] = useState<CardActionKey | null>(null);
   const [localError, setLocalError] = useState<string | null>(null);
   const [actionNotice, setActionNotice] = useState<string | null>(null);
@@ -361,6 +369,8 @@ function ConversationCardContent({
   const previews = useMemo(() => conversationPreviews(activeRun), [activeRun]);
   const cardModel = conversationCard(activeRun, acceptance, previews);
   const rawStatusBadge = runStatusBadge(activeRun);
+  const automaticRunning = (activeRun.skipPlanConfirm || activeRun.autopilot) && activeRun.status === "running";
+  const overview = workbenchRunOverview(activeRun);
   const progress = buildRunProgress(activeRun);
   const stats = buildArtifactStats(activeRun, nowMs, acceptance);
   const proofBrief = buildAcceptanceProofBrief(activeRun, acceptance);
@@ -370,7 +380,7 @@ function ConversationCardContent({
     ? buildPlanDecisionBrief(activeRun.plan, activeRun.planAnswers)
     : null;
   const multiRepo = isMultiRepoRun(activeRun);
-  const prUi = resolveExternalPrUiState(activeRun);
+  const prUi = resolveExternalPrUiState(activeRun, !staticPreview);
   const { isTerminal } = prUi;
   const isOpsLocal = activeRun.executionKind === "ops-local";
   const merged = isRunMerged(activeRun);
@@ -414,7 +424,8 @@ function ConversationCardContent({
     activeRun.phase === "review" &&
     activeRun.status === "ready" &&
     cardModel.actions.includes("accept");
-  const deliveryActive = deliveryPresentation(activeRun)?.active === true;
+  const delivery = deliveryPresentation(activeRun);
+  const deliveryActive = delivery?.active === true;
   const canReworkInReview =
     !deliveryActive &&
     !isTerminal &&
@@ -452,7 +463,10 @@ function ConversationCardContent({
     hasFailedCheck ||
     acceptance.blockers.length > 0 ||
     activeRun.review?.verdict === "rework";
-  const verdictBadgeTone: FactoryTone = verdictBlocked
+  const isReviewReady = activeRun.phase === "review" && activeRun.status === "ready";
+  const verdictBadgeTone: FactoryTone = isReviewReady
+    ? delivery ? progress.tone : reviewReadiness(activeRun).tone
+    : verdictBlocked
     ? "danger"
     : activeRun.phase === "review" && !canAcceptSafe
       ? "warning"
@@ -461,24 +475,25 @@ function ConversationCardContent({
         : proofBrief.proofTone === "blocked"
           ? "danger"
           : "warning";
-  const verdictBadgeLabel =
-    verdictBlocked || (activeRun.phase === "review" && !canAcceptSafe)
-      ? cardModel.status
-      : proofBrief.verdictLabel;
-  const verdictProofLine =
-    verdictBlocked || (activeRun.phase === "review" && !canAcceptSafe)
-      ? cardModel.detail
-      : proofBrief.proofLine;
-  const statusBadge =
-    activeRun.phase === "review" && !canAcceptSafe && !deliveryActive
-      ? { label: cardModel.status, tone: verdictBlocked ? ("danger" as const) : ("warning" as const) }
-      : hasFailedCheck && !isTerminal
-        ? { label: cardModel.status, tone: "danger" as const }
-        : rawStatusBadge;
-  const progressSubtitle =
-    activeRun.phase === "review" && !canAcceptSafe
-      ? cardModel.status
-      : latestProgressLabel(activeRun);
+  const useCardVerdict = isReviewReady || verdictBlocked || (activeRun.phase === "review" && !canAcceptSafe);
+  const verdictBadgeLabel = useCardVerdict ? cardModel.status : proofBrief.verdictLabel;
+  const verdictProofLine = useCardVerdict ? cardModel.detail : proofBrief.proofLine;
+  const failedOrPaused = activeRun.status === "failed" || activeRun.status === "interrupted";
+  const distinctTechnicalIssue = failedOrPaused
+    ? additionalWorkbenchTechnicalIssue(activeRun.lastError, overview.issue)
+    : undefined;
+  const statusBadge = {
+    label: overview.status,
+    tone: activeRun.status === "failed" ? "danger" as const
+      : activeRun.status === "interrupted" && overview.status === "已暂停" ? "muted" as const
+      : activeRun.status === "running" ? "info" as const
+      : isReviewReady ? progress.tone
+      : activeRun.phase === "review" && !canAcceptSafe && !deliveryActive
+        ? verdictBlocked ? "danger" as const : "warning" as const
+        : hasFailedCheck && !isTerminal ? "danger" as const
+      : rawStatusBadge.tone,
+  };
+  const progressSubtitle = isReviewReady ? null : latestProgressLabel(activeRun);
 
   const projectLabel = runProjectDisplayLabel(activeRun);
   const branchShort = activeRun.branch ? activeRun.branch.replace(/^factory\//, "") : null;
@@ -508,7 +523,6 @@ function ConversationCardContent({
   const metaParts = [
     projectLabel,
     HUMAN_EXECUTION_KIND_LABELS[activeRun.executionKind],
-    branchShort,
     activeRun.stopAt ? FACTORY_STOP_AT_LABELS[activeRun.stopAt] : null,
     activeRun.requirementRevision > 1 ? `需求 v${activeRun.requirementRevision}` : null,
     stats.teamPulse.elapsedLabel || null,
@@ -521,9 +535,14 @@ function ConversationCardContent({
     acceptance.advisories.length > 0 ? `${acceptance.advisories.length} 建议` : null,
   ].filter((part): part is string => Boolean(part));
 
+  const resultSummary = isTerminal ? activeRun.build?.summary?.trim() : undefined;
+  const evidenceBuild = activeRun.build?.summary?.trim();
+  const distinctBuild = evidenceBuild && evidenceBuild !== resultSummary ? evidenceBuild : null;
+  const evidenceReview = activeRun.review?.summary?.trim();
+  const distinctReview = evidenceReview && evidenceReview !== resultSummary && evidenceReview !== distinctBuild ? evidenceReview : null;
+  const showPendingEvidence = !isTerminal && !automaticRunning && !failedOrPaused;
   const hasEvidenceDetails = Boolean(
-    activeRun.build?.summary ||
-      activeRun.review?.summary ||
+    distinctBuild || distinctReview || branchShort || distinctTechnicalIssue || activeRun.review?.scopeNotes?.length ||
       checkCount > 0 ||
       displayFiles.length > 0 ||
       acceptance.unverified.length > 0 ||
@@ -813,8 +832,8 @@ function ConversationCardContent({
     feed.clearActionError();
   }
 
-  const cardTone: FactoryTone =
-    activeRun.status === "failed" || acceptance.blockers.length > 0 || hasFailedCheck
+  const cardTone: FactoryTone = isReviewReady ? progress.tone
+    : activeRun.status === "failed" || acceptance.blockers.length > 0 || hasFailedCheck
       ? "danger"
       : activeRun.phase === "done"
         ? "success"
@@ -847,24 +866,25 @@ function ConversationCardContent({
           gap: space.sm,
         }}
       >
-        <View style={{ flexGrow: 1, flexShrink: 1, flexBasis: 160, minWidth: 0, gap: 3 }}>
+        <View style={{ flexGrow: 1, flexShrink: 1, flexBasis: 250, minWidth: 0, gap: 3 }}>
           <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs, minWidth: 0 }}>
             <StatusDot theme={theme} tone={statusBadge.tone} size={7} />
             <Text
               numberOfLines={2}
+              textBreakStrategy="balanced"
               style={{
                 color: t.foreground,
                 fontSize: font.body,
                 fontWeight: "700",
                 flex: 1,
                 minWidth: 0,
+                ...(Platform.OS === "web" ? { textWrap: "balance" } : {}),
               }}
             >
               {runTitle(activeRun)}
             </Text>
           </View>
           <Text
-            numberOfLines={1}
             style={{
               color: t.muted,
               fontSize: font.small,
@@ -875,20 +895,21 @@ function ConversationCardContent({
           </Text>
         </View>
 
-        <View style={{ ...row, gap: space.xs, flexShrink: 1, maxWidth: "100%" }}>
-          <Badge
-            theme={theme}
-            tone={statusBadge.tone}
-            color={statusBadge.tone === "info" ? t.statusInfo : undefined}
-            label={statusBadge.label}
-          />
+        <View style={{ ...row, alignItems: "center", gap: space.xs, flexShrink: 0, maxWidth: "100%" }}>
+          <View style={{ maxWidth: "100%", flexShrink: 1 }}>
+            <Badge
+              theme={theme}
+              tone={statusBadge.tone}
+              color={statusBadge.tone === "info" ? t.statusInfo : undefined}
+              label={statusBadge.label}
+            />
+          </View>
           <Button
             theme={theme}
-            size="sm"
             variant="ghost"
             icon="ExternalLink"
-            label="看板"
-            accessibilityLabel="在软件工厂看板中查看任务"
+            label="工作台"
+            accessibilityLabel="在软件工厂工作台中查看任务"
             onPress={() => {
               feed.openOverview(activeRun.id);
             }}
@@ -896,7 +917,21 @@ function ConversationCardContent({
         </View>
       </View>
 
-      {readOnly ? (
+      {(failedOrPaused || isReviewReady) && (overview.issue || overview.impact || overview.next) ? (
+        <View style={{ gap: space.xs }}>
+          {overview.issue ? <Text style={{ color: t.statusTones[overview.tone ?? "danger"], fontSize: font.body }}>{overview.issue}</Text> : null}
+          {overview.impact ? <Text style={{ color: t.muted, fontSize: font.body }}>{overview.impact}</Text> : null}
+          {overview.next ? <Text style={{ color: t.muted, fontSize: font.body }}>{overview.next}</Text> : null}
+        </View>
+      ) : null}
+
+      {resultSummary ? (
+        <Text style={{ color: t.foreground, fontSize: font.body }}>{resultSummary}</Text>
+      ) : null}
+
+      <FactoryPlanDisclosure theme={theme} plan={activeRun.plan} />
+
+      {readOnly && !staticPreview ? (
         <Notice
           theme={theme}
           tone="warning"
@@ -926,10 +961,6 @@ function ConversationCardContent({
             onPress={handleDismissError}
           />
         </Notice>
-      ) : null}
-
-      {activeRun.status === "failed" && activeRun.lastError ? (
-        <Notice theme={theme} tone="danger" message={`执行异常：${activeRun.lastError}`} />
       ) : null}
 
       {stall.stalled && activeRun.status === "running" && stall.hint ? (
@@ -971,7 +1002,7 @@ function ConversationCardContent({
               ) : null}
             </>
           )}
-          <View style={row}>
+          {!staticPreview ? <View style={row}>
             <Button theme={theme} size="sm" variant="secondary" label="刷新 PR 状态"
               disabled={lifecycleDisabled || !prUi.hasLinkedPr} onPress={() => void handleSyncPrStatus()} />
             {prUi.showRemoteRecoveryBanner && prUi.allPrsKnown ? (
@@ -987,11 +1018,11 @@ function ConversationCardContent({
               <Button theme={theme} size="sm" variant="secondary" label="确认外部已关闭"
                 disabled={lifecycleDisabled} onPress={() => void handleCloseExternalPr("closed")} />
             ) : null}
-          </View>
+          </View> : null}
         </CompactSection>
       ) : null}
 
-      <CompactSection theme={theme}>
+      {!automaticRunning && !isTerminal && !failedOrPaused ? <CompactSection theme={theme}>
         <View
           style={{
             flexDirection: "row",
@@ -1001,16 +1032,16 @@ function ConversationCardContent({
           }}
         >
           <Text
-            numberOfLines={1}
+            numberOfLines={isReviewReady ? undefined : 1}
             style={{
-              color: t.foreground,
+              color: isReviewReady ? readableTextColor(toneColor(t, progress.tone), t.surface0) : t.foreground,
               fontSize: font.small,
               fontWeight: "600",
               flex: 1,
               minWidth: 0,
             }}
           >
-            {`${progress.label} · ${progressSubtitle}`}
+            {[progress.label, progressSubtitle].filter(Boolean).join(" · ")}
           </Text>
           <Text
             style={{
@@ -1024,6 +1055,7 @@ function ConversationCardContent({
           </Text>
         </View>
 
+        <DispatchHistory key={activeRun.id} run={activeRun} theme={theme} />
         <CompactProgressBar
           theme={theme}
           percent={progress.percent}
@@ -1058,19 +1090,19 @@ function ConversationCardContent({
                 <Text style={{ color: t.foreground, fontSize: 11, fontWeight: "600" }}>
                   {stage.label}
                 </Text>
-                <Text style={{ color: stage.status === "pending" ? t.muted : color, fontSize: 11 }}>
+                <Text style={{ color: readableTextColor(color, t.surface1), fontSize: 11 }}>
                   {stage.detailLabel}
                 </Text>
               </View>
             );
           })}
         </View>
-      </CompactSection>
+      </CompactSection> : null}
 
-      <CompactSection theme={theme}>
+      {showPendingEvidence || hasEvidenceDetails || primaryPreviewUrl || prLinks.size > 0 ? <View style={{ gap: space.xs }}>
         <View style={{ ...row, justifyContent: "space-between" }}>
-          <View style={{ ...row, gap: space.xs, flexGrow: 1, flexShrink: 1, flexBasis: 140, minWidth: 0 }}>
-            {!isOpsLocal ? (
+          {stats.fileCount > 0 || stats.totalChecks > 0 || showPendingEvidence || activeRun.review ? <View style={{ ...row, gap: space.xs, flexGrow: 1, flexShrink: 1, minWidth: 0 }}>
+            {!isOpsLocal && (stats.fileCount > 0 || showPendingEvidence) ? (
               <Badge
                 theme={theme}
                 tone={stats.fileCount > 0 ? "info" : "muted"}
@@ -1083,10 +1115,10 @@ function ConversationCardContent({
                       : "待产出改动"
                 }
               />
-            ) : (
+            ) : isOpsLocal && showPendingEvidence ? (
               <Badge theme={theme} tone="muted" label="本地运维/调研" />
-            )}
-            <Badge
+            ) : null}
+            {stats.totalChecks > 0 || (showPendingEvidence && !(isReviewReady && isOpsLocal)) ? <Badge
               theme={theme}
               tone={stats.checkBadgeTone}
               label={
@@ -1094,15 +1126,15 @@ function ConversationCardContent({
                   ? `检查 ${stats.checkBadgeLabel}`
                   : "未跑检查"
               }
-            />
-            {activeRun.review || activeRun.phase === "review" || activeRun.phase === "done" ? (
+            /> : null}
+            {activeRun.review || (!failedOrPaused && activeRun.phase === "review") ? (
               <Badge
                 theme={theme}
                 tone={verdictBadgeTone}
                 label={verdictBadgeLabel}
               />
             ) : null}
-          </View>
+          </View> : null}
 
           <View style={{ ...row, gap: space.xs, flexShrink: 1, maxWidth: "100%" }}>
             {primaryPreviewUrl ? (
@@ -1131,7 +1163,6 @@ function ConversationCardContent({
             {hasEvidenceDetails ? (
               <Button
                 theme={theme}
-                size="sm"
                 variant="ghost"
                 icon={evidenceOpen ? "ChevronUp" : "ChevronDown"}
                 label={
@@ -1149,7 +1180,7 @@ function ConversationCardContent({
           </View>
         </View>
 
-        {activeRun.review || activeRun.phase === "review" ? (
+        {activeRun.review || (!failedOrPaused && activeRun.phase === "review") ? (
           <Text style={{ color: t.muted, fontSize: font.small, lineHeight: 18 }}>
             {verdictProofLine}
           </Text>
@@ -1181,7 +1212,7 @@ function ConversationCardContent({
           </Text>
         ) : null}
 
-        {evidenceOpen ? (
+        {hasEvidenceDetails && evidenceOpen ? (
           <View
             style={{
               borderTopWidth: stroke.thin,
@@ -1190,6 +1221,7 @@ function ConversationCardContent({
               gap: space.sm,
             }}
           >
+            {distinctTechnicalIssue ? <Text selectable style={{ color: t.foreground, fontSize: font.body }}>{distinctTechnicalIssue}</Text> : null}
             {displayChecks.length > 0 ? (
               <View style={{ gap: 4 }}>
                 <Text style={{ color: t.muted, fontSize: 11, fontWeight: "600" }}>
@@ -1280,24 +1312,25 @@ function ConversationCardContent({
               </View>
             ) : null}
 
-            {activeRun.build?.summary ? (
+            {branchShort ? <Text style={{ color: t.muted, fontSize: font.small }}>分支：{activeRun.branch}</Text> : null}
+            {distinctBuild ? (
               <View style={{ gap: 2 }}>
                 <Text style={{ color: t.muted, fontSize: 11, fontWeight: "600" }}>
                   编码摘要
                 </Text>
                 <Text selectable style={{ color: t.foreground, fontSize: font.small, lineHeight: 18 }}>
-                  {activeRun.build.summary}
+                  {distinctBuild}
                 </Text>
               </View>
             ) : null}
 
-            {activeRun.review?.summary ? (
+            {distinctReview ? (
               <View style={{ gap: 2 }}>
                 <Text style={{ color: t.muted, fontSize: 11, fontWeight: "600" }}>
                   独立复核
                 </Text>
                 <Text selectable style={{ color: t.foreground, fontSize: font.small, lineHeight: 18 }}>
-                  {activeRun.review.summary}
+                  {distinctReview}
                 </Text>
               </View>
             ) : null}
@@ -1399,7 +1432,7 @@ function ConversationCardContent({
             ) : null}
           </View>
         ) : null}
-      </CompactSection>
+      </View> : null}
 
       {acceptance.blockers.length > 0 ? (
         <CompactSection theme={theme} tone="danger">
@@ -1426,7 +1459,7 @@ function ConversationCardContent({
       {canApprovePlan && planBrief && activeRun.plan ? (
         <CompactSection theme={theme} tone="warning">
           <View style={{ ...row, justifyContent: "space-between" }}>
-            <View style={{ ...row, gap: space.xs, flexGrow: 1, flexShrink: 1, flexBasis: 140, minWidth: 0 }}>
+            <View style={{ ...row, gap: space.xs, flexGrow: 1, flexShrink: 1, minWidth: 0 }}>
               <Text style={{ color: t.foreground, fontSize: font.small, fontWeight: "700" }}>
                 方案待拍板
               </Text>
@@ -1456,55 +1489,8 @@ function ConversationCardContent({
                   }}
                 />
               ) : null}
-              <Button
-                theme={theme}
-                size="sm"
-                variant="ghost"
-                icon={planDetailsOpen ? "ChevronUp" : "ChevronDown"}
-                label={planDetailsOpen ? "收起步骤" : "方案详情"}
-                expanded={planDetailsOpen}
-                onPress={() => setPlanDetailsOpen((prev) => !prev)}
-              />
             </View>
           </View>
-
-          <Text selectable style={{ color: t.foreground, fontSize: font.small, lineHeight: 19 }}>
-            {planBrief.summary}
-          </Text>
-
-          {planDetailsOpen ? (
-            <View
-              style={{
-                borderTopWidth: stroke.thin,
-                borderTopColor: t.border,
-                paddingTop: space.xs,
-                gap: space.xs,
-              }}
-            >
-              <Text style={{ color: t.muted, fontSize: 11, fontWeight: "600" }}>
-                实施步骤
-              </Text>
-              {activeRun.plan.steps.map((step, idx) => (
-                <Text
-                  key={`${idx}:${step}`}
-                  style={{ color: t.foreground, fontSize: font.small, lineHeight: 18 }}
-                >
-                  {`${idx + 1}. ${step}`}
-                </Text>
-              ))}
-              <Text style={{ color: t.muted, fontSize: 11, fontWeight: "600", marginTop: 2 }}>
-                验收标准
-              </Text>
-              {activeRun.plan.acceptance.map((item, idx) => (
-                <Text
-                  key={`${idx}:${item}`}
-                  style={{ color: t.muted, fontSize: font.small, lineHeight: 18 }}
-                >
-                  {`· ${item}`}
-                </Text>
-              ))}
-            </View>
-          ) : null}
 
           {planBrief.compactQuestions.map((question) => {
             const currentAnswer = answers[question.id] ?? "";
@@ -1814,7 +1800,7 @@ function ConversationCardContent({
         </CompactSection>
       ) : null}
 
-      {!isTerminal ? (
+      {!isTerminal && !staticPreview ? (
         <View
           style={{
             borderTopWidth: stroke.thin,
@@ -1833,7 +1819,7 @@ function ConversationCardContent({
                   ? "验收后将结束任务、如有改动会本地提交到隔离分支并保留分支与工作树（不合并、不推送），同时释放当前预览。"
                   : "验收后将结束任务、如有改动会本地提交到隔离分支并保留分支与工作树（不合并、不推送；若有预览将一并释放）。"}
             </Text>
-          ) : activeRun.phase === "review" ? (
+          ) : activeRun.phase === "review" && !automaticRunning ? (
             <Text style={{ color: t.muted, fontSize: 11 }}>
               {`当前暂不可直接验收：${cardModel.detail}`}
             </Text>
@@ -1938,7 +1924,7 @@ function ConversationCardContent({
             ) : null}
           </View>
         </View>
-      ) : (
+      ) : isTerminal && (activeRun.delivery || activeRun.completedAt) ? (
         <View
           style={{
             borderTopWidth: stroke.thin,
@@ -1982,8 +1968,8 @@ function ConversationCardContent({
             </Text>
           ) : null}
         </View>
-      )}
-      <View style={row}>
+      ) : null}
+      {!staticPreview ? <View style={row}>
         {isTerminal ? (
           <>
             <Button theme={theme} size="sm" variant="secondary" label={activeRun.archivedAt ? "恢复归档" : "归档"}
@@ -1995,7 +1981,7 @@ function ConversationCardContent({
           <Button theme={theme} size="sm" variant="danger" label="丢弃"
             disabled={lifecycleDisabled || pendingDestructive !== null} onPress={() => armDestructive("discard")} />
         )}
-      </View>
+      </View> : null}
       {pendingDestructive && destructiveTimer.current !== null ? (
         <CompactSection theme={theme} tone="warning">
           <Text style={{ color: t.foreground, fontSize: font.small }}>

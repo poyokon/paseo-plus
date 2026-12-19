@@ -1,0 +1,544 @@
+import {
+  FACTORY_RUN_LABEL,
+  getRunRepos,
+  type FactoryControlRunInput,
+  type FactoryRepoTarget,
+  type FactoryRun,
+  type FactorySlot,
+} from "../../shared/factory";
+import {
+  inspectRecoveryWorktree,
+  reconcileInterruptedGitRun,
+  type DeliveryCommandRunner,
+} from "./delivery";
+import type { PaseoApi } from "./profiles";
+import {
+  isServiceInterruptedRun,
+  reconcileInterruptedPr,
+  recordProgress,
+  recordReconcileHold,
+} from "./state-machine";
+import type { FactoryStore } from "./store";
+import type { verifyFactoryWorkspace } from "./workspace-prep";
+import {
+  expectedToolForSlot,
+  finishDispatch,
+  formatError,
+  isAgentBusy,
+  matchesSlot,
+} from "./runner-prompts";
+import type {
+  AgentBinding,
+  AgentHandle,
+  AgentSnapshot,
+  RaceResult,
+  SubmissionTracker,
+  TurnOutcome,
+  WorktreeMeta,
+} from "./runner-types";
+
+export interface RecoveryHost {
+  readonly closed: boolean;
+  readonly lastPaseo: PaseoApi | null;
+  readonly runs: Map<string, FactoryRun>;
+  readonly store: FactoryStore;
+  readonly worktreeMeta: Map<string, WorktreeMeta>;
+  readonly agentBindings: Map<string, AgentBinding>;
+  readonly invalidatedAgentIds: Set<string>;
+  readonly pendingSubmissions: Map<string, SubmissionTracker>;
+  readonly turnAborts: Map<string, AbortController>;
+  readonly recoveredAgents: Map<string, AgentHandle>;
+  readonly shutdownAbort: AbortController;
+  readonly reconcileTimeoutMs: number;
+  readonly turnTimeoutMs: number;
+  readonly exec?: DeliveryCommandRunner;
+  readonly now: () => string;
+  readonly verifyWorkspace: typeof verifyFactoryWorkspace;
+  readonly reconcileInterruptedRunImpl: typeof reconcileInterruptedGitRun;
+  assertOpen(): void;
+  requireRun(runId: string): FactoryRun;
+  enqueue<T>(runId: string, fn: () => Promise<T>): Promise<T>;
+  commitRun(next: FactoryRun): Promise<FactoryRun>;
+  persistRun(next: FactoryRun, insert?: boolean): Promise<void>;
+  publishRunChange(previous: FactoryRun | undefined, next: FactoryRun): Promise<FactoryRun>;
+  currentTurnToken(runId: string): number;
+  allocateTurnToken(runId: string): number;
+  invalidateRunAgents(run: FactoryRun): void;
+  runAgentIds(run: FactoryRun): Set<string>;
+  retireRunAgents(run: FactoryRun, candidateIds: Iterable<string> | null, paseo: PaseoApi): Promise<void>;
+  raceWithAbort<T>(
+    promise: Promise<T>,
+    signal: AbortSignal,
+    timeout?: { ms: number; message: string },
+  ): Promise<RaceResult<T>>;
+  awaitAgentTurn(
+    run: FactoryRun,
+    slot: FactorySlot,
+    agent: AgentHandle,
+    signal: AbortSignal,
+    isCurrent: () => boolean,
+  ): Promise<TurnOutcome | null>;
+}
+
+export function holdForRecovery(host: Pick<RecoveryHost, "now">, run: FactoryRun, reason: string): FactoryRun {
+  const detail = `执行恢复暂缓：${reason}`;
+  if (run.recoveryPending && run.status === "interrupted" && run.lastError === detail) return run;
+  const now = host.now();
+  const interrupted = run.status === "interrupted"
+    ? run
+    : recordProgress(run, "host", "run_interrupted", detail, now);
+  return {
+    ...recordProgress(interrupted, "host", "execution_recovery_held", detail, now),
+    status: "interrupted",
+    recoveryPending: true,
+    lastError: detail,
+  };
+}
+
+export async function inspectRecoveryAgents(
+  host: Pick<RecoveryHost, "runs">,
+  run: FactoryRun,
+  paseo: PaseoApi,
+  repos: FactoryRepoTarget[],
+  ownedExecution?: NonNullable<FactoryRun["slotExecution"]>,
+): Promise<{ active: AgentHandle | null; originalIdle: AgentHandle | null; completed: AgentSnapshot | null }> {
+  const execution = run.slotExecution;
+  const known = new Set(Object.values(run.slotAgentIds ?? {}).filter(Boolean));
+  if (execution) known.add(execution.agentId);
+  const workspaces = new Set(repos.map((repo) => repo.workspaceId));
+  const isolatedDirectories = new Set(repos.filter((repo) => repo.worktreeIsolated === true).map((repo) => repo.cwd));
+  const listedById = new Map<string, AgentSnapshot>();
+  const cursors = new Set<string>();
+  let cursor: string | undefined;
+  do {
+    const listed = await paseo.agents.list({
+      filter: { includeBackground: true, includeArchived: true },
+      page: { limit: 100, cursor },
+    });
+    for (const { agent } of listed.entries) {
+      listedById.set(agent.id, agent);
+      if (
+        agent.labels?.[FACTORY_RUN_LABEL] === run.id ||
+        workspaces.has(agent.workspaceId ?? "") ||
+        isolatedDirectories.has(agent.cwd)
+      ) {
+        known.add(agent.id);
+      }
+    }
+    if (!listed.pageInfo.hasMore) break;
+    cursor = listed.pageInfo.nextCursor ?? undefined;
+    if (!cursor || cursors.has(cursor)) throw new Error("原岗位列表不完整，请检查任务会话");
+    cursors.add(cursor);
+  } while (cursor);
+
+  let active: AgentHandle | null = null;
+  let originalIdle: AgentHandle | null = null;
+  let completed: AgentSnapshot | null = null;
+  for (const id of known) {
+    const handle = paseo.agents.ref(id);
+    let snapshot: AgentSnapshot | undefined;
+    try {
+      snapshot = (await handle.refresh())?.agent;
+    } catch (error) {
+      const listed = listedById.get(id);
+      if (listed && listed.id === id && listed.archivedAt && !isAgentBusy(listed)) {
+        snapshot = listed;
+      } else {
+        throw error;
+      }
+    }
+    if (!snapshot || snapshot.id !== id) throw new Error(`无法读取原会话 ${id}，请检查原会话`);
+    const assertExecutionOwnership = (agent: AgentSnapshot) => {
+      if (
+        id === execution?.agentId &&
+        (!matchesSlot(agent, id, run, execution.slot, true) ||
+          agent.cwd !== run.cwd ||
+          [...host.runs.values()].some(
+            (item) =>
+              item.id !== run.id &&
+              (item.slotExecution?.agentId === id || Object.values(item.slotAgentIds ?? {}).includes(id)),
+          ))
+      ) {
+        throw new Error(`原会话 ${id} 的归属或岗位不匹配，请检查原会话`);
+      }
+    };
+    assertExecutionOwnership(snapshot);
+    if (!snapshot.archivedAt) {
+      let queue: Awaited<ReturnType<AgentHandle["queue"]["list"]>> | null = null;
+      try {
+        queue = await handle.queue.list();
+      } catch (error) {
+        const refreshed = await handle.refresh().then((res) => res?.agent, () => undefined);
+        if (refreshed && refreshed.id === id && refreshed.archivedAt && !isAgentBusy(refreshed)) {
+          snapshot = refreshed;
+          assertExecutionOwnership(snapshot);
+        } else {
+          throw error;
+        }
+      }
+      if (queue && queue.items.length > 0) {
+        throw new Error(`原会话 ${id} 仍有排队消息，请先处理队列`);
+      }
+    }
+    if (isAgentBusy(snapshot)) {
+      if (
+        active ||
+        !ownedExecution ||
+        ownedExecution.agentId !== id ||
+        !matchesSlot(snapshot, id, run, ownedExecution.slot)
+      ) {
+        throw new Error(`原会话 ${id} 仍在运行或等待权限，且无法唯一关联本轮，请先检查原会话`);
+      }
+      active = handle;
+    } else if (!["idle", "closed", "error"].includes(snapshot.status)) {
+      throw new Error(`原会话 ${id} 状态未知，请检查原会话`);
+    } else if (ownedExecution?.agentId === id) {
+      completed = snapshot;
+      if (snapshot.status === "idle" && !snapshot.archivedAt) originalIdle = handle;
+    }
+  }
+  return { active, originalIdle, completed };
+}
+
+export async function inspectExecutionRecovery(
+  host: Pick<RecoveryHost, "runs" | "verifyWorkspace" | "exec">,
+  run: FactoryRun,
+  paseo: PaseoApi,
+): Promise<{
+  active: AgentHandle | null;
+  originalIdle: AgentHandle | null;
+  completed: AgentSnapshot | null;
+  dirty: boolean;
+  advanced: boolean;
+  receipt: boolean;
+}> {
+  const execution = run.slotExecution;
+  const ownsExecution =
+    execution &&
+    execution.workspaceId === run.workspaceId &&
+    run.slotAgentIds?.[execution.slot] === execution.agentId &&
+    execution.requirementRevision === run.requirementRevision &&
+    (execution.reworkRound === run.reworkRound ||
+      (execution.received && execution.slot === "reviewer" && execution.reworkRound + 1 === run.reworkRound)) &&
+    (execution.received || run.activeSlot === execution.slot);
+  if (execution && !ownsExecution) {
+    throw new Error("原岗位执行记录与当前任务轮次不匹配，请核对原会话");
+  }
+  const repos = getRunRepos(run);
+  if (
+    !repos.some(
+      (repo) =>
+        repo.workspaceId === run.workspaceId &&
+        repo.cwd === run.cwd &&
+        repo.branch === run.branch &&
+        repo.baseSha === run.baseSha,
+    )
+  ) {
+    throw new Error("主工作区和仓库记录不一致，请核对任务工作区");
+  }
+  let dirty = false;
+  let advanced = false;
+  for (const repo of repos) {
+    if (
+      repo.workspaceId === run.originWorkspaceId ||
+      repo.merged ||
+      (await host.verifyWorkspace(paseo, repo, run.id)) !== "owned"
+    ) {
+      throw new Error("无法确认原工作区归属，请核对任务、工作树和分支");
+    }
+  }
+  if (run.executionKind === "git-code" && repos.some((repo) => repo.isGitRepo && !repo.worktreeIsolated)) {
+    if (run.phase !== "prepare") throw new Error("原任务工作树尚未核实，请检查工作区后继续");
+  }
+
+  const { active, originalIdle, completed } = await inspectRecoveryAgents(
+    host,
+    run,
+    paseo,
+    repos,
+    ownsExecution ? execution : undefined,
+  );
+  for (const repo of repos.filter((item) => item.worktreeIsolated)) {
+    const gitState = await inspectRecoveryWorktree(repo.cwd, repo.baseSha, host.exec);
+    dirty ||= gitState.dirty;
+    advanced ||= gitState.advanced;
+  }
+  return { active, originalIdle, completed, dirty, advanced, receipt: Boolean(ownsExecution && execution.received) };
+}
+
+export function recoveredStatus(run: FactoryRun, receipt: boolean): FactoryRun["status"] {
+  if (run.phase === "review") return "ready";
+  if (receipt && run.phase === "prepare" && !run.activeSlot) return "needs_input";
+  return "running";
+}
+
+export async function recoverExecution(
+  host: RecoveryHost,
+  run: FactoryRun,
+  paseo: PaseoApi,
+  control?: FactoryControlRunInput,
+  incomingReceipt = false,
+): Promise<FactoryRun> {
+  try {
+    const inspected = await host.raceWithAbort(
+      inspectExecutionRecovery(host, run, paseo),
+      host.shutdownAbort.signal,
+      {
+        ms: host.reconcileTimeoutMs,
+        message: "工作区或会话核对超时，请检查原会话后重试",
+      },
+    );
+    host.assertOpen();
+    if (inspected.aborted) return run;
+    const { active, originalIdle, dirty, advanced, receipt } = inspected.value;
+    const execution = run.slotExecution;
+    const original = active ?? (incomingReceipt ? originalIdle : null);
+    if (
+      original &&
+      execution &&
+      (isServiceInterruptedRun(run) || (receipt && ["ready", "needs_input"].includes(run.status)))
+    ) {
+      const next = recordProgress(
+        run,
+        "host",
+        "execution_reattached",
+        "已接续原岗位会话，等待本轮回执",
+        host.now(),
+      );
+      next.status = recoveredStatus(run, receipt);
+      next.activeAgentId = receipt ? null : original.id;
+      next.lastError = null;
+      await host.commitRun(next);
+      const turnToken = host.allocateTurnToken(run.id);
+      host.pendingSubmissions.set(run.id, {
+        slot: execution.slot,
+        agentId: original.id,
+        turnToken,
+        expectedTool: expectedToolForSlot(execution.slot),
+        received: receipt,
+      });
+      host.invalidatedAgentIds.delete(original.id);
+      host.agentBindings.set(original.id, { runId: run.id, slot: execution.slot, turnToken });
+      host.recoveredAgents.set(run.id, original);
+      return next;
+    }
+    if (active) throw new Error("原岗位仍在运行或等待权限，请确认停写后继续");
+    if (
+      !receipt &&
+      (dirty || advanced || (run.phase === "build" && !run.worktreeIsolated)) &&
+      !control?.preserveChanges
+    ) {
+      throw new Error("原工作树已有改动，请选择「保留改动继续」沿用原需求");
+    }
+    if (!receipt && run.phase === "review") throw new Error("请先核对复核和交付回执");
+    if (!receipt && execution && !control) {
+      throw new Error("原岗位已结束但未收到本轮回执，请确认现场后继续");
+    }
+
+    const next = recordProgress(
+      run,
+      control ? "user" : "host",
+      control?.preserveChanges ? "execution_preserved" : "execution_resumed",
+      control?.preserveChanges ? "保留原工作区改动并继续执行" : "已核实原岗位停写，继续当前阶段",
+      host.now(),
+    );
+    next.lastError = null;
+    next.status = recoveredStatus(run, receipt);
+    next.activeAgentId = null;
+    next.recoveryPending = false;
+    if (execution && inspected.value.completed) {
+      finishDispatch(next, execution.id, inspected.value.completed, next.updatedAt, true);
+    }
+    next.slotExecution = null;
+    if (!receipt && (dirty || advanced || control?.preserveChanges)) {
+      next.checkRuns = [];
+      next.diffStats = null;
+      next.preview = null;
+      next.stagingDeployment = null;
+      next.review =
+        run.review?.verdict === "rework"
+          ? { ...run.review, commitSha: null, commitEvidence: undefined }
+          : null;
+      next.repos = next.repos.map((repo) => ({
+        ...repo,
+        diffStats: null,
+        preview: null,
+        stagingDeployment: null,
+      }));
+      if (next.phase === "build") {
+        next.activeSlot = "builder";
+        next.build = null;
+      }
+    }
+    host.invalidateRunAgents(run);
+    await host.persistRun(next);
+    await host.retireRunAgents(next, host.runAgentIds(run), paseo);
+    return host.publishRunChange(run, next);
+  } catch (error) {
+    host.assertOpen();
+    return host.commitRun(holdForRecovery(host, run, formatError(error)));
+  }
+}
+
+export async function waitForRecoveredExecution(
+  host: RecoveryHost,
+  run: FactoryRun,
+  agent: AgentHandle,
+): Promise<boolean> {
+  const tracker = host.pendingSubmissions.get(run.id)!;
+  const isCurrent = () => !host.closed && host.currentTurnToken(run.id) === tracker.turnToken;
+  const controller = new AbortController();
+  host.turnAborts.set(run.id, controller);
+  const deadline = AbortSignal.any([controller.signal, AbortSignal.timeout(host.turnTimeoutMs)]);
+  try {
+    let result: TurnOutcome | null;
+    try {
+      const wait = await host.raceWithAbort(
+        host.awaitAgentTurn(run, tracker.slot, agent, deadline, isCurrent),
+        deadline,
+      );
+      result = wait.aborted ? null : wait.value;
+    } catch (error) {
+      result = { status: "error", error: formatError(error) };
+    }
+    if (!isCurrent()) return false;
+    return await host.enqueue(run.id, async () => {
+      if (!isCurrent()) return false;
+      const latest = host.requireRun(run.id);
+      if (result?.status === "idle" && tracker.received) {
+        const inspected = await host
+          .raceWithAbort(
+            inspectExecutionRecovery(host, latest, host.lastPaseo!),
+            host.shutdownAbort.signal,
+            { ms: host.reconcileTimeoutMs, message: "确认原岗位结束超时" },
+          )
+          .catch(() => null);
+        if (inspected && !inspected.aborted && !inspected.value.active) {
+          const drained = recordProgress(
+            latest,
+            "host",
+            "execution_drained",
+            "原岗位已结束并完成回执核对",
+            host.now(),
+          );
+          finishDispatch(drained, latest.slotExecution?.id, inspected.value.completed, drained.updatedAt, true);
+          await host.commitRun({ ...drained, slotExecution: null, recoveryPending: false });
+          return latest.status === "running" || latest.status === "ready";
+        }
+      }
+      await host.commitRun(
+        holdForRecovery(
+          host,
+          latest,
+          result?.error ?? "原岗位尚未确认完成，请检查原会话及权限，再继续",
+        ),
+      );
+      return false;
+    });
+  } finally {
+    controller.abort();
+    host.recoveredAgents.delete(run.id);
+    if (host.pendingSubmissions.get(run.id) === tracker) host.pendingSubmissions.delete(run.id);
+    if (host.turnAborts.get(run.id) === controller) host.turnAborts.delete(run.id);
+  }
+}
+
+export function isReconcileCandidate(run: FactoryRun): boolean {
+  if (run.recoveryPending || run.slotExecution !== undefined) return false;
+  if (run.requirementRevision > 1 || run.reworkRound > 0 || run.stopAt === "preview") return false;
+  if (run.executionKind !== "git-code") return false;
+  if (run.phase !== "build") return false;
+  if (!isServiceInterruptedRun(run)) return false;
+  if (run.delivery?.merged || run.repos.some((repo) => repo.merged)) return false;
+  return true;
+}
+
+export async function resolveExpectedProjectCwd(
+  host: Pick<RecoveryHost, "worktreeMeta" | "lastPaseo">,
+  run: FactoryRun,
+  paseo?: PaseoApi | null,
+): Promise<string | null> {
+  const meta = host.worktreeMeta.get(run.id);
+  if (meta?.projectCwd?.trim()) {
+    return meta.projectCwd.trim();
+  }
+  const activePaseo = paseo ?? host.lastPaseo;
+  if (activePaseo && typeof activePaseo.projects?.list === "function") {
+    try {
+      const { projects } = await activePaseo.projects.list();
+      const matched = projects.find((entry) => entry.projectId === run.projectId);
+      if (matched?.projectRootPath?.trim()) {
+        return matched.projectRootPath.trim();
+      }
+    } catch {}
+  }
+  return null;
+}
+
+export async function reconcileInterruptedRunOnce(
+  host: RecoveryHost,
+  runId: string,
+  paseo?: PaseoApi | null,
+): Promise<"matched_open_pr" | "hold" | "no_op"> {
+  if (host.closed || !paseo) return "no_op";
+  const snapshot = host.runs.get(runId);
+  if (!snapshot || !isReconcileCandidate(snapshot)) return "no_op";
+  const capturedRevision = snapshot.revision;
+  const snapshotClone = structuredClone(snapshot);
+  const meta = host.worktreeMeta.get(runId);
+  await host.store.assertWritable();
+  if (host.closed) return "no_op";
+  const checkWriters = () =>
+    host.raceWithAbort(
+      inspectRecoveryAgents(host, snapshotClone, paseo, getRunRepos(snapshotClone)),
+      host.shutdownAbort.signal,
+      { ms: host.reconcileTimeoutMs, message: "核对原会话超时，请检查原会话后继续" },
+    );
+  let result: Awaited<ReturnType<typeof reconcileInterruptedGitRun>>;
+  try {
+    if ((await checkWriters()).aborted) return "no_op";
+    const project = await host.raceWithAbort(
+      resolveExpectedProjectCwd(host, snapshotClone, paseo),
+      host.shutdownAbort.signal,
+      { ms: host.reconcileTimeoutMs, message: "无法及时核对项目目录" },
+    );
+    if (project.aborted) return "no_op";
+    result = await host.reconcileInterruptedRunImpl({
+      run: snapshotClone,
+      projectCwd: meta?.projectCwd ?? null,
+      expectedProjectCwd: project.value,
+      targetBranch: snapshotClone.baseBranch ?? meta?.baseBranch ?? null,
+      exec: host.exec,
+      timeoutMs: host.reconcileTimeoutMs,
+      signal: host.shutdownAbort.signal,
+    });
+    if ((await checkWriters()).aborted) return "no_op";
+  } catch (error) {
+    if (host.closed) return "no_op";
+    await host.enqueue(runId, async () => {
+      const latest = host.runs.get(runId);
+      if (latest?.revision === capturedRevision && isReconcileCandidate(latest)) {
+        await host.commitRun(holdForRecovery(host, latest, formatError(error)));
+      }
+    });
+    return "hold";
+  }
+  if (host.closed || result.outcome === "no_op") return "no_op";
+  await host.enqueue(runId, async () => {
+    if (host.closed) return;
+    const latest = host.runs.get(runId);
+    if (!latest || latest.revision !== capturedRevision || !isReconcileCandidate(latest)) return;
+    if (result.outcome === "matched_open_pr") {
+      const next = reconcileInterruptedPr(latest, result.evidence, host.now());
+      if (next !== latest) {
+        await host.commitRun(next);
+      }
+      return;
+    }
+    const next = recordReconcileHold(latest, result.reason, result.summary, host.now());
+    if (next !== latest) {
+      await host.commitRun(next);
+    }
+  });
+  return result.outcome;
+}

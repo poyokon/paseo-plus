@@ -1,0 +1,695 @@
+import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { setTimeout as tick } from "node:timers/promises";
+import { test, type TestContext } from "node:test";
+import type { PluginHostProps } from "@getpaseo/plugin/client";
+import { registerLocalTs } from "./local-ts.mjs";
+import type { VNode } from "./tsx-renderer";
+import type { TopicDraft } from "../client/bots/launch";
+
+const loader = registerLocalTs();
+const { compileTsx, createRenderer, collectText, findAll } = await import("./tsx-renderer");
+const { mockBotHost } = await import("./bot-host");
+const { BotService, registerBots } = await import("../server/bots/service");
+const { BotStore } = await import("../server/bots/store");
+const shared = await import("../shared/bots");
+const model = await import("../client/bots/model");
+const tokens = await import("../client/ui/tokens");
+loader.deregister();
+
+const light: PluginHostProps["theme"] = { colors: {
+  surface0: "#FFFFFF", surface1: "#F8FAFC", surface2: "#E2E8F0", border: "#CBD5E1",
+  foreground: "#172033", foregroundMuted: "#475569", accent: "#166534", accentForeground: "#FFFFFF",
+  statusWarning: "#92400E", statusSuccess: "#166534", statusDanger: "#991B1B",
+} };
+const dark: PluginHostProps["theme"] = { colors: {
+  surface0: "#0D0E11", surface1: "#14161B", surface2: "#1C1F28", border: "#23262E",
+  foreground: "#F3F4F6", foregroundMuted: "#9BA1AE", accent: "#5E6AD2", accentForeground: "#FFFFFF",
+  statusWarning: "#F59E0B", statusSuccess: "#10B981", statusDanger: "#EF4444",
+} };
+const models = [
+  { id: "wide", label: "A deliberately long model display name for the isolated UI", aliases: ["wide-alias"],
+    defaultThinkingOptionId: "high", thinkingOptions: [{ id: "high" }, { id: "medium" }] },
+  { id: "fast", label: "Fast", defaultThinkingOptionId: "low", thinkingOptions: [{ id: "low" }] },
+];
+type Commit = Parameters<InstanceType<typeof BotService>["commitDraft"]>[0];
+type Selection = { start: number; end: number };
+type Key = { key: string; ctrlKey?: boolean; metaKey?: boolean; isComposing?: boolean; keyCode?: number };
+type Action = (...args: unknown[]) => unknown;
+type KeyListener = (event: Key & { target: unknown; preventDefault(): void }) => void;
+
+async function until<T>(read: () => T | undefined): Promise<T> {
+  for (let i = 0; i < 1000; i++) {
+    const result = read();
+    if (result !== undefined) return result;
+    await tick(2);
+  }
+  throw new Error("UI fixture did not reach the expected state");
+}
+
+async function setup(t: TestContext, theme = light, width = 375) {
+  const root = await mkdtemp(join(tmpdir(), "bot-draft-ui-"));
+  let disposeUi: (() => Promise<void>) | undefined;
+  t.after(async () => {
+    try { await disposeUi?.(); }
+    finally { await rm(root, { recursive: true, force: true }); }
+  });
+  const persistence = new BotStore(join(root, "bots.json"), root);
+  const service = new BotService(persistence);
+  const provider = mockBotHost();
+  type Rpc = (input: Commit, context: { paseo: typeof provider.paseo }) => Promise<
+    Awaited<ReturnType<typeof service.commitDraft>> | { status: "unstarted"; error: string }
+  >;
+  let commit!: Rpc;
+  const unregister = registerBots({
+    addHook: () => () => {},
+    handle(contract: { name: string }, handler: Rpc) {
+      if (contract.name === shared.commitBotDraftRpc.name) commit = handler;
+    },
+  } as unknown as Parameters<typeof registerBots>[0], persistence);
+  disposeUi = unregister;
+  assert.ok(commit);
+  const bot = await service.create(shared.botDraftSchema.parse({
+    name: "Preview 草稿验收", roleTitle: "Isolated provider",
+    avatar: { kind: "icon", value: "Bot", accent: "#166534" },
+    persona: { systemPrompt: "Fixture", tone: "" },
+    runtime: { provider: "codex", model: "wide-alias", thinkingOptionId: "high" },
+    scope: { mode: "selected_projects", projectIds: ["allowed"], defaultWorkspaceId: "project-workspace" },
+  }));
+  const requests: Commit[] = [];
+  const opened: { agentId: string; serverId: string }[] = [];
+  const verified: { id: string; hostId: string }[] = [];
+  const pending = new Set<Promise<unknown>>();
+  const track = <T,>(promise: Promise<T>): Promise<T> => {
+    pending.add(promise);
+    void promise.then(() => pending.delete(promise), () => pending.delete(promise));
+    return promise;
+  };
+  const gates = new Set<() => void>();
+  function gate() {
+    let release!: () => void;
+    const promise = new Promise<void>(resolve => {
+      release = () => { gates.delete(release); resolve(); };
+    });
+    gates.add(release);
+    return { promise, release };
+  }
+
+  let beforeRequest: (() => Promise<void>) | undefined;
+  let afterRequest: (() => Promise<void>) | undefined;
+  let mode: "screen" | "shortcut" = "screen";
+  let params: Record<string, string> = {};
+  const route = new EventTarget();
+  const location = { href: "http://fixture.invalid/bots" };
+  const body = {};
+  const managementButton = {};
+  const otherButton = {};
+  let includeSidebar = false;
+  let inputReady = true;
+  const keyboard = new Set<KeyListener>();
+  const elements = new Map<string, { querySelector(): unknown; closest(): { setAttribute(name: string, value: string): void } }>();
+  let selection: Selection | undefined;
+  let inputValue = "";
+  const webDocument = {
+    hidden: false, activeElement: body, body,
+    getElementById: (id: string) => elements.get(id),
+    addEventListener(name: string, fn: KeyListener) { if (name === "keydown") keyboard.add(fn); },
+    removeEventListener(name: string, fn: KeyListener) { if (name === "keydown") keyboard.delete(fn); },
+  };
+  const inputElement = {
+    get value() { return inputValue; },
+    offsetWidth: width - 32, offsetHeight: 120, getClientRects: () => inputReady ? [{}] : [],
+    get selectionStart() { return selection?.start ?? null; },
+    get selectionEnd() { return selection?.end ?? null; },
+    focus() { webDocument.activeElement = inputElement; },
+    setSelectionRange(start: number, end: number) { selection = { start, end }; },
+  };
+  function navigate(next: Record<string, string> = {}, target: typeof mode = "screen", focus = body) {
+    params = next;
+    mode = target;
+    webDocument.activeElement = focus;
+    location.href = "http://fixture.invalid/" + (mode === "screen" ? "bots" : "new") + "?" + new URLSearchParams(params);
+    route.dispatchEvent(new Event("currententrychange"));
+  }
+  const renderer = createRenderer(tree => {
+    elements.clear();
+    for (const node of findAll(tree, item => typeof item.props.nativeID === "string")) {
+      const input = findAll(node, item => item.type === "TextInput")[0];
+      if (input?.props.accessibilityLabel === "首条消息") inputValue = String(input.props.value);
+      const button = findAll(tree, item => item.type === "Pressable" && findAll(item, child => child === node).length > 0)[0];
+      elements.set(node.props.nativeID as string, {
+        querySelector: () => input ? inputElement : null,
+        closest: () => ({ setAttribute: (name, value) => { if (button) button.props[name] = value; } }),
+      });
+    }
+  });
+  let catalogReads = 0;
+  let failCatalog = true;
+  let source = "";
+  const composer = { context: "new-workspace", get prompt() { return source; }, setPrompt(text: string) { source = text; } };
+  let native: ReturnType<typeof makeNative> | undefined;
+  let composerSnapshot: readonly unknown[] = [];
+  function attach(value?: ReturnType<typeof makeNative>) {
+    native = value;
+    composerSnapshot = value ? [value] : [];
+  }
+  const host = { id: "test-host" };
+  const store = {
+    hostId: host.id, get bots() { return [bot]; }, loading: false, error: null,
+    findAgent: async () => { throw new Error("Unexpected quick-start send"); },
+    commitDraft(input: Commit) {
+      requests.push(input);
+      return track((async () => {
+        await beforeRequest?.();
+        const result = await commit(input, { paseo: provider.paseo });
+        await afterRequest?.();
+        return result;
+      })());
+    },
+  };
+  const queries = new Map<string, { data?: unknown; error?: unknown; isFetching: boolean; isPending: boolean; isError: boolean; refetch(): Promise<void> }>();
+  function useQuery(options: { queryKey: unknown; enabled?: boolean; queryFn(): Promise<unknown> }) {
+    const key = JSON.stringify(options.queryKey);
+    const cached = queries.get(key);
+    if (cached) {
+      if (options.enabled !== false && cached.isPending && !cached.isFetching) void cached.refetch();
+      return cached;
+    }
+    const state = {
+      data: undefined as unknown, error: undefined as unknown, isFetching: false, isPending: true, isError: false,
+      refetch: async () => {
+        state.isFetching = true;
+        try { state.data = await options.queryFn(); state.error = undefined; state.isError = false; }
+        catch (error) { state.error = error; state.isError = true; }
+        finally { state.isFetching = false; state.isPending = false; }
+      },
+    };
+    queries.set(key, state);
+    if (options.enabled !== false) void state.refetch();
+    return state;
+  }
+  const scope = { globalThis: { document: webDocument, location, navigation: route },
+    requestAnimationFrame: (fn: () => void) => setTimeout(fn, 0),
+    cancelAnimationFrame: clearTimeout,
+    setTimeout: (fn: () => void, delay: number) => setTimeout(fn, Math.min(delay, 5)),
+  };
+  const widget = (type: string) => (props: VNode["props"]): VNode => ({ type, props, key: null });
+  const widgets = (names: string[]) => Object.fromEntries(names.map(name => [name, widget(name)]));
+  const mods: Record<string, unknown> = {
+    react: renderer.react, "react/jsx-runtime": renderer.reactRuntime,
+    "react-native": { ...widgets(["ScrollView", "Text", "View", "Pressable", "ActivityIndicator", "KeyboardAvoidingView", "Switch"]),
+      Platform: { OS: "web" }, useWindowDimensions: () => ({ width, height: 812 }) },
+    "@getpaseo/plugin/client/ui": {
+      ...widgets(["Combobox", "Icon", "TextInput", "ScrollView", "SettingsCard", "SettingsSelect"]),
+      Modal: Object.assign(widget("Modal"), { Content: widget("ModalContent") }),
+      useToast: () => ({ show() {} }),
+    },
+    "@getpaseo/plugin/client": {
+      useComposer: () => composer, useComposers: () => composerSnapshot,
+      usePaseo: () => ({
+        providers: {
+          listAvailable: async () => ({ providers: [{ provider: "codex", available: true }] }),
+          listModels: async (id: string) => {
+            assert.equal(id, "codex");
+            catalogReads++;
+            if (failCatalog) throw new Error("fixture catalog unavailable");
+            return { models };
+          },
+        },
+        agents: { ref: (ref: { id: string; hostId: string }) => {
+          verified.push(ref);
+          assert.equal(ref.hostId, host.id);
+          return provider.paseo.agents.ref(ref.id);
+        } },
+      }),
+    },
+    "@tanstack/react-query": { useQuery },
+    "../../shared/bots": shared, "./tokens": tokens, "../ui/tokens": tokens,
+    "./store": { useBots: () => store }, "./model": model,
+    "./layout-preview": { useBotsPreviewHost: () => false },
+    "../factory/model": { formatCompactTime: () => "" },
+    "./identity": { BotAvatar: widget("Avatar"), useBotAgent: () => null },
+    "./adopt-modal": { AdoptModal: widget("AdoptModal") },
+  };
+  function load(name: string, path: string) {
+    const exports: Record<string, unknown> = {};
+    compileTsx(new URL(path, import.meta.url), scope)(exports, id => {
+      assert.ok(id in mods, `Unexpected fixture import: ${id}`);
+      return mods[id];
+    });
+    mods[name] = exports;
+    return exports;
+  }
+  load("../ui/primitives", "../client/ui/primitives.tsx");
+  const launch = load("./launch", "../client/bots/launch.ts") as { createBotLauncher: typeof import("../client/bots/launch").createBotLauncher };
+  load("./bot-editor-modal", "../client/bots/bot-editor-modal.tsx");
+  load("./avatar-strip", "../client/bots/avatar-strip.tsx");
+  const { BotsSection } = load("./sidebar-section", "../client/bots/sidebar-section.tsx");
+  load("./draft", "../client/bots/draft.tsx");
+  const { BotsScreen } = load("./screen", "../client/bots/screen.tsx");
+  const { BotComposer } = load("./quick-start", "../client/bots/quick-start.tsx");
+  const openScreen = (next: { params?: Record<string, string> }) => navigate(next.params, "screen",
+    webDocument.activeElement === managementButton ? managementButton : body);
+  const launcher = launch.createBotLauncher(openScreen as Parameters<typeof launch.createBotLauncher>[0]);
+  const screenProps = { host, theme, layout: { compact: width <= 375 }, launcher, openScreen: launcher.openScreen, openSettings() {},
+      composers: ({ agentId }: { agentId: string }) => native && native.agent.id === agentId ? composerSnapshot : [],
+      navigation: { openAgent(target: typeof opened[number]) { opened.push(target); navigate(); } },
+  };
+  const render = () => renderer.render({
+    type: renderer.reactRuntime.Fragment, key: null, props: { children: [
+      includeSidebar && { type: BotsSection, key: "sidebar",
+        props: { theme, store, openScreen: launcher.openScreen } },
+      { key: null, type: mode === "screen" ? BotsScreen : BotComposer, props: { ...screenProps, params } },
+    ] },
+  });
+  const buttons = (label: string) => findAll(render(), node => node.type === "Pressable" &&
+    (node.props.accessibilityLabel === label || collectText(node).trim() === label));
+  const button = (label: string) => buttons(label)[0];
+  const press = (label: string) => {
+    const target = button(label);
+    assert.ok(target, `Missing button: ${label} in ${collectText(render())}`);
+    assert.notEqual(target.props.disabled, true, label);
+    (target.props.onPress as Action)();
+  };
+  const input = () => findAll(render(), node => node.type === "TextInput" && node.props.accessibilityLabel === "首条消息")[0];
+  const change = (text: string) => {
+    const onChangeText = input().props.onChangeText as Action;
+    inputValue = text;
+    onChangeText(text);
+  };
+  const select = () => findAll(render(), node => node.type === "SettingsSelect" && node.props.label === "本话题模型")[0];
+  const draft = (): TopicDraft => {
+    const value = launcher.getDraft(host.id, bot.id, params.draftId);
+    assert.ok(value);
+    return value;
+  };
+  disposeUi = async () => {
+    for (const release of [...gates]) release();
+    navigate(); render();
+    await Promise.allSettled([...pending]);
+    await unregister();
+  };
+  return {
+    launcher, provider, host, bot, requests, opened, verified,
+    gate, attach, navigate, render, button, press, input, change, select, draft,
+    openDraft() {
+      webDocument.activeElement = otherButton;
+      press(`为 ${bot.name} 新建话题`);
+      render();
+    },
+    pause(hook?: () => Promise<void>) { beforeRequest = hook; },
+    afterRequest(hook?: () => Promise<void>) { afterRequest = hook; },
+    catalogReady() { failCatalog = false; },
+    reads: () => catalogReads,
+    source: () => source,
+    setSource(value: string) { source = value; },
+    selection: () => selection,
+    key(event: Key) {
+      let prevented = false;
+      for (const listener of keyboard) listener({ ...event, target: inputElement, preventDefault() { prevented = true; } });
+      return prevented;
+    },
+    active: () => webDocument.activeElement === inputElement,
+    selectRange(start: number, end: number) { inputElement.setSelectionRange(start, end); },
+    typeIntoFocusedDraft(text: string) {
+      assert.equal(webDocument.activeElement, inputElement);
+      const value = draft().text;
+      const { start, end } = selection ?? { start: value.length, end: value.length };
+      inputElement.setSelectionRange(start + text.length, start + text.length);
+      change(value.slice(0, start) + text + value.slice(end));
+    },
+    focusTarget: () => webDocument.activeElement === inputElement ? "textarea" :
+      webDocument.activeElement === managementButton ? "management" : webDocument.activeElement === otherButton ? "other" : "body",
+    openSidebarManagement() {
+      includeSidebar = true;
+      press("Bots 管理选项");
+      const target = button("打开 Bot 管理台");
+      assert.ok(target);
+      webDocument.activeElement = managementButton;
+      (target.props.onPress as Action)({ currentTarget: managementButton });
+      render();
+    },
+    backToDraft(draft: TopicDraft) {
+      navigate({ botId: draft.botId, draftId: draft.id }, "screen", webDocument.activeElement);
+      render();
+    },
+    backToManagement(onRouteChanged?: () => void) {
+      navigate({}, "screen", body);
+      onRouteChanged?.();
+      render();
+    },
+    setInputReady(ready: boolean) { inputReady = ready; },
+    focusOther() { webDocument.activeElement = otherButton; },
+  };
+}
+
+function makeNative(agentId: string, botId: string, initial = "", onFocus?: () => void) {
+  const writes: string[] = [], selections: Selection[] = [];
+  return {
+    context: "agent", agent: { id: agentId, metadata: { [shared.BOT_ID_METADATA_KEY]: botId } },
+    prompt: initial, writes, selections, focusCalls: 0,
+    setPrompt(text: string) { this.prompt = text; writes.push(text); },
+    async focus(options?: { selection: Selection }) {
+      this.focusCalls++;
+      if (options) selections.push(options.selection);
+      onFocus?.();
+    },
+  };
+}
+
+function geometry(button: VNode) {
+  const { minHeight, minWidth, paddingHorizontal, paddingVertical, gap, maxWidth } =
+    (button.props.style as (state: { pressed: boolean }) => Record<string, unknown>)({ pressed: false });
+  const slot = findAll(button, node => node.type === "View" && typeof node.props.style === "object" &&
+    (node.props.style as { width?: number }).width === 16)[0];
+  assert.ok(slot, "icon and spinner share a fixed slot");
+  return { minHeight, minWidth, paddingHorizontal, paddingVertical, gap, maxWidth, slot: slot.props.style };
+}
+
+function observeBusy(h: Awaited<ReturnType<typeof setup>>, label: string, expected: ReturnType<typeof geometry>, progress: string) {
+  const button = h.button(label);
+  assert.ok(button, label);
+  assert.deepEqual(geometry(button), expected);
+  assert.equal(expected.minHeight, 44);
+  assert.equal(button.props.disabled, true);
+  assert.equal((button.props.accessibilityState as { busy: boolean }).busy, true);
+  assert.equal(button.props["aria-busy"], "true");
+  assert.equal(findAll(button, node => node.type === "ActivityIndicator").length, 1);
+  assert.equal(findAll(button, node => node.type === "Icon").length, 0);
+  assert.match(collectText(h.render()), new RegExp(progress));
+  return button;
+}
+
+function style(node: VNode) {
+  return node.props.style as Record<string, unknown>;
+}
+
+for (const width of [1440, 375]) {
+  test(`sidebar management back restores the draft selection at ${width}px without stealing Tab focus`, async t => {
+    const h = await setup(t, dark, width);
+    h.openDraft();
+    h.change("v184本地草稿");
+    const draft = h.draft();
+    const selection = { start: 4, end: 6 };
+    await until(() => h.active() ? true : undefined);
+    h.selectRange(selection.start, selection.end);
+    h.openSidebarManagement();
+    assert.equal(h.focusTarget(), "management");
+    h.backToDraft(draft);
+    await until(() => { h.render(); return h.active() ? true : undefined; });
+    assert.deepEqual(h.selection(), selection);
+    h.typeIntoFocusedDraft("续写");
+    assert.equal(h.input().props.value, "v184续写草稿");
+    assert.equal(h.key({ key: "Tab" }), false);
+
+    h.openSidebarManagement();
+    h.setInputReady(false);
+    h.backToDraft(draft);
+    h.render();
+    h.focusOther();
+    h.setInputReady(true);
+    // Drain the two animation frames scheduled by the draft.
+    await new Promise<void>(resolve => setTimeout(() => setTimeout(resolve, 0), 0));
+    assert.equal(h.focusTarget(), "other");
+    assert.equal(h.requests.length + h.provider.calls.create + h.provider.sent.length, 0);
+  });
+
+  for (const replace of [false, true]) {
+    test(`double back restores the second draft view's ${replace ? "range" : "caret"} at ${width}px`, async t => {
+      const h = await setup(t, dark, width);
+      h.openDraft();
+      h.change("前续写尾");
+      const draft = h.draft();
+      await until(() => h.active() ? true : undefined);
+      h.selectRange(3, 3);
+      h.openSidebarManagement();
+      h.openDraft();
+      assert.strictEqual(h.draft(), draft);
+      await until(() => { h.render(); return h.active() ? true : undefined; });
+      assert.deepEqual(h.selection(), { start: 3, end: 3 });
+      h.typeIntoFocusedDraft("双");
+      assert.equal(h.input().props.value, "前续写双尾");
+      if (replace) h.selectRange(1, 3);
+      const selection = replace ? { start: 1, end: 3 } : { start: 4, end: 4 };
+      assert.deepEqual(h.selection(), selection);
+
+      // Simulate a host clearing the departing editor's DOM selection between
+      // the history notification and React's cleanup, without a select event.
+      h.backToManagement(() => h.selectRange(3, 3));
+      h.backToDraft(draft);
+      await until(() => { h.render(); return h.active() ? true : undefined; });
+      assert.deepEqual(h.selection(), selection);
+      h.typeIntoFocusedDraft("验");
+      assert.equal(h.input().props.value, replace ? "前验双尾" : "前续写双验尾");
+      assert.equal(h.requests.length + h.provider.calls.create + h.provider.sent.length, 0);
+    });
+  }
+}
+
+test("rendered draft retries the catalog and sends the selected model once via keyboard while protecting IME", async t => {
+  const h = await setup(t, dark, 1440);
+  h.openDraft();
+  h.change("  模型首发原文  ");
+  await until(() => h.button("重试模型目录"));
+  assert.equal(h.provider.calls.create + h.provider.calls.workspaces, 0);
+  h.catalogReady();
+  h.press("重试模型目录");
+  await until(() => h.select()?.props.value === "wide" ? true : undefined);
+  assert.equal(h.reads(), 2);
+  assert.equal(h.select().props.hint, models[0].label);
+  assert.deepEqual((h.select().props.options as { value: string }[]).map(x => x.value), ["wide", "fast"]);
+  (h.select().props.onValueChange as Action)("fast");
+  assert.equal(h.draft().thinkingOptionId, "low");
+  assert.equal(h.bot.runtime.thinkingOptionId, "high");
+  assert.equal(h.bot.runtime.model, "wide-alias");
+  assert.equal(style(h.input()).fontSize, 16);
+  assert.equal(style(h.input()).backgroundColor, dark.colors.surface1);
+  await until(() => h.active() ? true : undefined);
+  assert.equal(h.key({ key: "Enter", ctrlKey: true, isComposing: true }), false);
+  assert.equal(h.key({ key: "Enter", metaKey: true, keyCode: 229 }), false);
+  assert.equal(h.key({ key: "Enter" }), false);
+  assert.equal(h.requests.length, 0);
+
+  const wait = h.gate();
+  h.pause(() => wait.promise);
+  const send = h.button("发送");
+  const dimensions = geometry(send);
+  assert.equal(h.key({ key: "Enter", metaKey: true }), true);
+  (send.props.onPress as Action)();
+  observeBusy(h, "发送", dimensions, "正在创建话题并发送首条文字");
+  assert.equal(h.requests.length, 1);
+  assert.equal(h.provider.calls.create, 0);
+  wait.release();
+  await until(() => h.opened[0]);
+  assert.equal(h.provider.calls.create, 1);
+  assert.equal(h.provider.sent.length, 1);
+  assert.equal(h.provider.sent[0].text, "  模型首发原文  ");
+  assert.equal(JSON.parse(h.provider.calls.config).provider, "codex/fast");
+  assert.equal(JSON.parse(h.provider.calls.config).thinkingOptionId, "low");
+  assert.equal(h.opened[0].agentId, h.provider.sent[0].agentId);
+});
+
+test("rendered quick start keeps the source and old draft until the user confirms transfer", async t => {
+  const h = await setup(t, light, 1440);
+  h.openDraft();
+  h.change("已有文字");
+  await until(() => h.active() ? true : undefined);
+  h.selectRange(1, 3);
+  (h.input().props.onSelectionChange as Action)({ nativeEvent: { selection: { start: 1, end: 3 } } });
+  const original = h.draft();
+  h.setSource("快捷入口原文");
+  const choose = () => {
+    h.navigate({}, "shortcut");
+    const picker = findAll(h.render(), node => node.type === "Combobox")[0];
+    (picker.props.onSelect as Action)({ item: { id: h.bot.id, label: h.bot.name } });
+    h.press(`仅发送文字给 ${h.bot.name}`);
+    assert.match(collectText(h.render()), /快捷入口原文/);
+    assert.ok(h.button("打开已有草稿"));
+  };
+  choose();
+  h.press("打开已有草稿");
+  assert.strictEqual(h.draft(), original);
+  assert.equal(h.source(), "快捷入口原文");
+  assert.equal(h.input().props.value, "已有文字");
+  await until(() => {
+    h.render();
+    return h.active() && h.selection()?.start === 1 ? true : undefined;
+  });
+  assert.deepEqual(h.selection(), { start: 1, end: 3 });
+
+  choose();
+  h.press("移到新草稿");
+  assert.notEqual(h.draft().id, original.id);
+  assert.equal(h.input().props.value, "快捷入口原文");
+  assert.equal(h.source(), "");
+  assert.equal(original.text, "已有文字");
+  assert.equal(h.requests.length, 0);
+});
+
+test("light 320px recovery renders stable check and continue controls through pending, uncertain and a late receipt", async t => {
+  const h = await setup(t, light, 320);
+  h.openDraft();
+  h.change("recover original");
+  h.provider.onBeforeAgentCreate(async () => { throw new Error("fixture create timeout"); });
+  h.press("发送");
+  await until(() => h.button("核对请求结果")?.props.disabled === false ? true : undefined);
+  assert.match(collectText(h.render()), /fixture create timeout/);
+  assert.equal(h.provider.calls.create, 0);
+
+  const blockCheck = h.gate();
+  h.pause(() => blockCheck.promise);
+  const checkSize = geometry(h.button("核对请求结果"));
+  h.press("核对请求结果");
+  observeBusy(h, "核对请求结果", checkSize, "正在核对请求结果");
+  blockCheck.release();
+  await until(() => h.draft().result?.status === "pending" && !h.draft().busy ? true : undefined);
+  h.pause();
+  assert.doesNotMatch(collectText(h.render()), /fixture create timeout/);
+  assert.equal(h.input().props["aria-describedby"], undefined);
+  assert.equal(h.input().props.value, "recover original");
+  assert.equal(style(h.input()).backgroundColor, light.colors.surface1);
+  const recovery = findAll(h.render(), node => node.type === "View" && style(node)?.flexWrap === "wrap" &&
+    /复制草稿.*返回 Bot 管理台.*放弃草稿/.test(collectText(node)))[0];
+  assert.ok(recovery);
+  assert.equal(style(recovery).gap, 8);
+  const checkColors = (h.button("继续首发").props.style as (state: { pressed: boolean }) => Record<string, unknown>)({ pressed: false });
+  assert.equal(checkColors.backgroundColor, light.colors.accent);
+  assert.equal(geometry(h.button("继续首发")).minHeight, 44);
+
+  const slow = h.gate();
+  h.provider.onBeforeAgentCreate(() => slow.promise);
+  let acknowledge!: () => void;
+  let deliveries = 0;
+  h.provider.onSend(async (agentId, text, messageId) => {
+    deliveries++;
+    acknowledge = () => { h.provider.sent.push({ agentId, text, messageId }); };
+    throw new Error("fixture send timeout");
+  });
+  const continueSize = geometry(h.button("继续首发"));
+  h.press("继续首发");
+  observeBusy(h, "继续首发", continueSize, "正在继续首发");
+  slow.release();
+  await until(() => h.draft().result?.status === "uncertain" && !h.draft().busy ? true : undefined);
+  assert.ok(h.button("打开原生会话"));
+  assert.ok(h.button("核对请求结果"));
+  assert.equal(h.provider.calls.create, 1);
+  assert.equal(deliveries, 1);
+  assert.equal(h.provider.sent.length, 0);
+  h.press("核对请求结果");
+  await until(() => h.draft().result?.status === "uncertain" && !h.draft().busy ? true : undefined);
+  assert.equal(deliveries, 1);
+  acknowledge();
+
+  const late = h.gate();
+  h.afterRequest(() => late.promise);
+  const saved = h.draft();
+  h.press("核对请求结果");
+  h.press("返回 Bot 管理台");
+  late.release();
+  await until(() => h.button(`${h.bot.name} · 查看首发回执`));
+  assert.equal(h.opened.length, 0);
+  assert.equal(h.provider.sent.length, 1);
+  assert.equal(h.provider.sent[0].text, "recover original");
+  assert.equal(saved.completed, true);
+  h.press(`${h.bot.name} · 查看首发回执`);
+  assert.match(collectText(h.render()), /首条文字已确认发送/);
+});
+
+test("light attachment views show progress and recover ready after a lost create reply without overwriting native input", async t => {
+  const h = await setup(t);
+  h.openDraft();
+  h.change("交给附件输入框");
+  const create = h.gate();
+  h.provider.onAgentCreate(async () => {
+    await create.promise;
+    throw new Error("fixture attachment creation reply lost");
+  });
+  const attachmentSize = geometry(h.button("添加附件"));
+  h.press("添加附件");
+  observeBusy(h, "添加附件", attachmentSize, "正在准备原生会话");
+  create.release();
+  await until(() => h.button("核对请求结果")?.props.disabled === false ? true : undefined);
+  h.press("核对请求结果");
+  await until(() => h.draft().result?.status === "ready" && !h.draft().busy ? true : undefined);
+  assert.doesNotMatch(collectText(h.render()), /fixture attachment creation reply lost/);
+  const agentId = h.draft().result!.agentId;
+  const occupied = makeNative(agentId, h.bot.id, "原生选区保持");
+  occupied.selections.push({ start: 1, end: 3 });
+  h.attach(occupied);
+  h.press("继续原生接管");
+  await until(() => h.draft().error);
+  assert.equal(occupied.prompt, "原生选区保持");
+  assert.deepEqual(occupied.selections, [{ start: 1, end: 3 }]);
+  assert.deepEqual(occupied.writes, []);
+  assert.equal(h.input().props.value, "交给附件输入框");
+
+  const foreign = makeNative(agentId, "foreign-bot");
+  let foreignOwnershipReads = 0;
+  Object.defineProperty(foreign.agent.metadata, shared.BOT_ID_METADATA_KEY, {
+    get() {
+      foreignOwnershipReads++;
+      return "foreign-bot";
+    },
+  });
+  const finalComposer = makeNative(agentId, h.bot.id);
+  const replacement = makeNative(agentId, h.bot.id);
+  const setPrompt = replacement.setPrompt.bind(replacement);
+  replacement.setPrompt = text => {
+    setPrompt(text);
+    h.attach(finalComposer);
+  };
+  const broken = makeNative(agentId, h.bot.id, "", () => {
+    h.attach(replacement);
+    throw new Error("native composer remounted during focus");
+  });
+  h.attach(foreign);
+  const continueSize = geometry(h.button("继续原生接管"));
+  h.press("继续原生接管");
+  observeBusy(h, "继续原生接管", continueSize, "正在继续原生接管");
+  await until(() => foreignOwnershipReads > 0 ? true : undefined);
+  assert.equal(h.draft().busy, "resume");
+  h.attach(broken);
+  await until(() => {
+    h.render();
+    return !h.launcher.getActive(h.host.id, h.bot.id) ? true : undefined;
+  });
+  assert.deepEqual(broken.writes, []);
+  assert.deepEqual(replacement.writes, ["交给附件输入框"]);
+  assert.deepEqual(replacement.selections, []);
+  assert.deepEqual(finalComposer.writes, ["交给附件输入框"]);
+  const end = "交给附件输入框".length;
+  assert.deepEqual(finalComposer.selections, [{ start: end, end }]);
+  assert.equal(foreign.prompt, "");
+  assert.deepEqual(foreign.writes, []);
+  assert.equal(foreign.focusCalls, 0);
+  assert.deepEqual(foreign.selections, []);
+  assert.equal(h.verified.at(-1)?.hostId, h.host.id);
+  assert.equal(h.verified.at(-1)?.id, agentId);
+  assert.equal(h.provider.calls.create, 1);
+  assert.equal(h.provider.sent.length, 0);
+});
+
+test("rendered unstarted preflight keeps the text editable and allows Ctrl+Enter on the same draft", async t => {
+  const h = await setup(t);
+  h.openDraft();
+  h.change("keep me");
+  h.provider.setProvidersSnapshot(async () => ({ entries: [] }));
+  h.press("发送");
+  await until(() => h.draft().error);
+  assert.equal(h.input().props.editable, true);
+  assert.equal(h.input().props.value, "keep me");
+  assert.equal(typeof h.input().props["aria-describedby"], "string");
+  assert.equal(h.provider.calls.create, 0);
+  assert.equal(h.provider.sent.length, 0);
+  const id = h.draft().id;
+  h.change("edit me");
+  h.provider.setProvidersSnapshot(async () => ({ entries: [{ provider: "codex", status: "ready", enabled: true }] }));
+  assert.equal(h.key({ key: "Enter", ctrlKey: true }), true);
+  await until(() => h.opened[0]);
+  assert.equal(h.requests[1].draftId, id);
+  assert.equal(h.provider.sent[0].text, "edit me");
+  assert.equal(JSON.parse(h.provider.calls.config).provider, "codex/wide-alias");
+  assert.equal(JSON.parse(h.provider.calls.config).thinkingOptionId, "high");
+});

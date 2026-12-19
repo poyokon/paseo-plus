@@ -1,6 +1,7 @@
 import type { PluginTheme } from "@getpaseo/plugin";
-import type { PluginClientContext, PluginOpenScreenInput } from "@getpaseo/plugin/client";
-import { Icon, useToast } from "@getpaseo/plugin/client/ui";
+import type { PluginClientContext } from "@getpaseo/plugin/client";
+import type { BotLauncher } from "./launch";
+import { Icon } from "@getpaseo/plugin/client/ui";
 import { useCallback, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { ActivityIndicator, Pressable, Text, View } from "react-native";
 import { BOT_MAX_OPEN_THREADS, botDraftSchema, getOpenBotThreads, type BotRecord, type BotThreadRef } from "../../shared/bots";
@@ -23,6 +24,7 @@ type Open = (agentId: string, hostId: string) => void;
 type SidebarTopic = Pick<BotThreadRef, "agentId" | "title"> & Partial<Pick<BotThreadRef, "createdAt">>;
 type SidebarFixture = {
   signals: Readonly<Record<string, BotThreadSignal>>;
+  createThread(id: string): Promise<void>;
   createBot(): void;
   editBot(bot: BotRecord): void;
 };
@@ -158,11 +160,12 @@ function BotRow({ bot, hostId, theme, onOpen, onEdit, busy, trailing }: {
 }
 
 export function BotsSection({
-  theme, store, open, openScreen, management, compact, showDivider, searchQuery,
+  theme, store, open, openScreen, openDraft, management, compact, showDivider, searchQuery,
   collapsed: controlledCollapsed, onToggleCollapsed, activeAgentId, fixture,
 }: {
   theme: PluginTheme; store: Bots; open?: Open;
-  openScreen?: (input: PluginOpenScreenInput) => void;
+  openScreen?: BotLauncher["openScreen"];
+  openDraft?: BotLauncher["openDraft"];
   workspaceLayout?: WorkspaceLayout;
   management?: { action?: string; agentId?: string; openSettings(): void };
   compact?: boolean;
@@ -173,7 +176,6 @@ export function BotsSection({
   activeAgentId?: string | null;
   fixture?: SidebarFixture;
 }) {
-  const toast = useToast();
   const [editor, setEditor] = useState<Editor>(
     management?.action === "create" || management?.action === "adopt" ? { kind: management.action } : null,
   );
@@ -209,11 +211,18 @@ export function BotsSection({
 
   async function openBot(id: string) {
     if (!hostId || !open || opening) return;
+    const target = store.bots.find(entry => entry.id === id);
+    if (!target) return;
+    if (!target.activeAgentId && !getOpenBotThreads(target).length && openDraft) {
+      openDraft(hostId, id, target.runtime);
+      return;
+    }
     setError(null);
     setOpening(id);
     try {
-      const result = await store.ensure({ id });
-      openBotThread(result, hostId, open);
+      const result = await store.findAgent({ id });
+      if (result) openBotThread(result, hostId, open);
+      else openDraft?.(hostId, id, target.runtime);
     } catch (failure) {
       setError(formatBotRpcError(failure, "无法打开 Bot 会话"));
     } finally {
@@ -224,27 +233,23 @@ export function BotsSection({
   async function createTopic(id: string) {
     if (!hostId || creatingLock.current || opening) return;
     closeTools();
+    const target = store.bots.find(entry => entry.id === id);
+    if (!target) return;
+    if (!fixture) {
+      openDraft?.(hostId, id, target.runtime);
+      return;
+    }
     creatingLock.current = true;
     setError(null);
     setCreating(id);
-    let created: { agentId: string; workspaceId: string };
     try {
-      created = await store.createThread({ id });
+      await fixture.createThread(id);
     } catch (failure) {
       setError(formatBotRpcError(failure, "创建新话题失败"));
       return;
     } finally {
       creatingLock.current = false;
       setCreating(null);
-    }
-    if (!management || !open) {
-      toast.show("话题已创建", { variant: "success" });
-      return;
-    }
-    try {
-      openBotThread(created, hostId, open);
-    } catch {
-      toast.show("话题已创建，请从列表中打开", { variant: "warning" });
     }
   }
 
@@ -327,8 +332,8 @@ export function BotsSection({
           }} />
         {!fixture && <BotSidebarButton theme={theme} label="收编会话" icon="UserPlus" size="sm" disabled={disabledActions}
           onPress={() => { setShowBotTools(false); setEditor({ kind: "adopt" }); }} />}
-        {openScreen && <BotSidebarButton theme={theme} label="Bot 管理台" icon="LayoutGrid" size="sm"
-          onPress={() => { setShowBotTools(false); openScreen({ screenId: BOTS_SCREEN_ID }); }} />}
+        {openScreen && <BotSidebarButton theme={theme} label="Bot 管理台" accessibilityLabel="打开 Bot 管理台" icon="LayoutGrid" size="sm"
+          onPress={event => { setShowBotTools(false); openScreen({ screenId: BOTS_SCREEN_ID }, event?.currentTarget); }} />}
       </View>}
     </>}
     {!isCollapsed && <View style={management ? { gap: 8 } : { paddingHorizontal: 8 }}>
@@ -355,9 +360,9 @@ export function BotsSection({
             <BotRow bot={entry} hostId={hostId} theme={theme} busy={opening === entry.id}
               onOpen={() => void openBot(entry.id)} />
             <View style={{ ...row, flexWrap: "wrap", justifyContent: "flex-end", gap: 6 }}>
-              <Button theme={theme} label="新话题" icon="Plus" size="sm"
+              <Button theme={theme} label="新话题" icon="Plus" accessibilityLabel={`为 ${entry.name} 新建话题`} size="sm"
                 busy={creating === entry.id}
-                disabled={creating !== null || opening === entry.id || openThreads.length >= BOT_MAX_OPEN_THREADS}
+                disabled={!openDraft || creating !== null || opening === entry.id || openThreads.length >= BOT_MAX_OPEN_THREADS}
                 onPress={() => void createTopic(entry.id)} />
               <Button theme={theme} label="编辑" variant="ghost" icon="Pencil" size="sm"
                 accessibilityLabel={`编辑 ${entry.name}`} onPress={() => setEditor({ kind: "edit", id: entry.id })} />
@@ -365,7 +370,7 @@ export function BotsSection({
           </Card>
         );
       }) : expandedBot && <BotTopicDrawer theme={theme} bot={expandedBot} creating={creating === expandedBot.id}
-        canCreate={!disabledActions && creating === null && !opening && getOpenBotThreads(expandedBot).length < BOT_MAX_OPEN_THREADS}
+        canCreate={!!(fixture || openDraft) && !disabledActions && creating === null && !opening && getOpenBotThreads(expandedBot).length < BOT_MAX_OPEN_THREADS}
         menuOpen={menuBotId === expandedBot.id}
         onCreate={() => void createTopic(expandedBot.id)}
         onEdit={() => {

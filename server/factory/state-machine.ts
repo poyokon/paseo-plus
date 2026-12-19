@@ -159,6 +159,7 @@ export function invalidateStaleEvidence(run: FactoryRun): void {
   run.checkRuns = [];
   run.preview = null;
   run.review = null;
+  delete run.advisorReport;
   if (run.repos.length > 0) {
     run.repos = run.repos.map((repo) => ({
       ...repo,
@@ -768,6 +769,7 @@ export function recordBuild(
   const parsed = FactoryBuildReportSchema.parse(buildReport);
   const next = cloneNext(run, nowIso);
   next.build = parsed;
+  delete next.advisorReport;
   next.phase = "build";
   next.status = "running";
   next.activeSlot = "reviewer";
@@ -789,9 +791,27 @@ export function recordReview(
   const parsed = FactoryReviewReportSchema.parse(reviewReport);
   const next = cloneNext(run, nowIso);
   delete next.remoteActivity;
+  const dispatch = run.dispatches?.findLast(item => item.executionId === run.slotExecution?.id);
+  if (dispatch?.advisory) {
+    next.advisorReport = parsed;
+    next.activeAgentId = null;
+    appendEvent(next, "reviewer", "advisor_reviewed", `顾问复核：${parsed.summary}，继续独立复核`, nowIso);
+    return next;
+  }
   next.review = parsed;
+  if (run.advisorReport) {
+    next.review.blockers = [...new Set([...run.advisorReport.blockers, ...parsed.blockers])];
+    if (next.review.blockers.length && next.review.verdict === "approved") {
+      next.review.verdict = "rework";
+      next.review.summary = "顾问阻断项尚未关闭：" + run.advisorReport.summary;
+      delete next.review.failureKind;
+    }
+    next.review.unverified = [...new Set([...run.advisorReport.unverified, ...parsed.unverified])];
+    next.review.advisories = [...new Set([...run.advisorReport.advisories, ...parsed.advisories])];
+  }
   next.lastError = null;
-  if (parsed.verdict === "rework" && parsed.blockers.length > 0 && run.reworkRound < run.maxRework) {
+  const result = next.review;
+  if (result.verdict === "rework" && result.blockers.length > 0 && run.reworkRound < run.maxRework) {
     next.reworkRound = run.reworkRound + 1;
     next.phase = "build";
     next.status = "running";
@@ -801,7 +821,7 @@ export function recordReview(
       next,
       "reviewer",
       "review_rework",
-      `发现 ${parsed.blockers.length} 项阻断问题，自动返工（第 ${next.reworkRound}/${next.maxRework} 轮）：${parsed.summary}`,
+      `发现 ${result.blockers.length} 项阻断问题，自动返工（第 ${next.reworkRound}/${next.maxRework} 轮）：${result.summary}`,
       nowIso,
     );
     return next;
@@ -820,14 +840,14 @@ export function recordReview(
       unverified: [...next.review.unverified, NO_CHECK_RUNS_UNVERIFIED_NOTE],
     };
   }
-  const hitCap = parsed.verdict === "rework" && parsed.blockers.length > 0;
+  const hitCap = result.verdict === "rework" && result.blockers.length > 0;
   appendEvent(
     next,
     "reviewer",
     hitCap ? "review_cap_reached" : "review_ready",
     hitCap
-      ? `已达自动返工上限（${run.reworkRound}/${run.maxRework}），转交人工验收裁决：${parsed.summary}`
-      : `独立复核通过，等待验收交付：${parsed.summary}`,
+      ? `已达自动返工上限（${run.reworkRound}/${run.maxRework}），转交人工验收裁决：${result.summary}`
+      : `独立复核通过，等待验收交付：${result.summary}`,
     nowIso,
   );
   return next;

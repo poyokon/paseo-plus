@@ -10,6 +10,7 @@ Paseo Plus requires Paseo `>=0.19.1` on both the daemon and the app.
 
 - **Sidebar view**: Open **Settings → Sidebar → Sidebar view** and choose the grouped projects view.
 - **Worktree location**: Open **Settings → Plugins → Worktree Location** to change the default worktree root directory. Restart the Paseo daemon manually after changing this path.
+- **Workspace management** under **Settings → Plugins → Workspace Management** configures a prefix, a native label, Recent visibility and merge reminders for supervisor-created worktrees marked with `paseo-plus.workspaceSource` set to `supervisor`. Automatic archival is off by default. If enabled, it checks the merged PR and local state before requesting removal of an eligible new worktree. Local branches are preserved.
 - **Prompt bookmarks**: Manage reusable templates under **Settings → Plugins → Prompt Bookmarks** or from the composer pill.
 - **Temporary credentials** are available from the composer or `/secret` in interactive sessions. Name the entry without sensitive information. Only its label, field names, and references belong in the prompt. Review each requested command and file operation in the panel.
 - **Next Prompt**: Configure a prediction backend, model, optional API key, and trigger behavior under **Settings → Plugins → Next Prompt**.

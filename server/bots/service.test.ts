@@ -9,6 +9,7 @@ import { registerLocalTs } from "../../test-support/local-ts.mjs";
 const loader = registerLocalTs();
 after(() => loader.deregister());
 const { BotService, registerBots } = await import("./service");
+const { mockBotHost } = await import("../../test-support/bot-host");
 const { BotStore } = await import("./store");
 const {
   BOT_ID_METADATA_KEY, BOT_MAX_OPEN_THREADS, BOT_TOPIC_WORKSPACE_METADATA_KEY,
@@ -24,146 +25,226 @@ const draft = botDraftSchema.parse({
   scope: { mode: "selected_projects", projectIds: ["allowed"], defaultWorkspaceId: "project-workspace" },
 });
 
-function mockHost() {
-  const workspaces = new Map<string, {
-    id: string; projectId: string; title?: string; projectRootPath?: string; workspaceDirectory?: string;
-    archivingAt?: string; metadata?: Record<string, unknown>; source?: { path: string; projectId?: string };
-  }>([
-    ["project-workspace", { id: "project-workspace", projectId: "allowed" }],
-    ["original", { id: "original", projectId: "allowed" }],
-  ]);
-  const projects = [{ projectId: "allowed", projectRootPath: "/allowed" }];
-  const agents = new Map<string, {
-    id: string; workspaceId: string; status: string; title?: string; archivedAt?: string; activeTurn?: object;
-    metadata: Record<string, unknown>; labels?: Record<string, string>; timeline: string[];
-  }>();
-  const calls = { metadata: 0, reload: 0, create: 0, workspaces: 0, config: "" };
-  const archivedWorkspaces: string[] = [];
-  const idempotencyKeys = new Map<string, string>();
-  let beforeAgentCreate: ((input: { agentId: string; title?: string; metadata: Record<string, unknown> }) => Promise<void>) | undefined;
-  let afterCreate: ((input: { agentId: string; title?: string; metadata: Record<string, unknown> }) => Promise<void>) | undefined;
-  let onArchive: ((agentId: string) => Promise<void>) | undefined;
-  let onWorkspaceArchive: ((workspaceId: string) => Promise<void>) | undefined;
-  let workspaceCreateOverride: ((
-    input: { workspaceId: string; idempotencyKey?: string; title?: string; metadata: Record<string, unknown>; source: { path: string; projectId?: string } },
-    defaultCreate: () => Promise<{ id: string; projectId: string; title?: string; projectRootPath?: string; workspaceDirectory?: string; metadata?: Record<string, unknown>; source?: { path: string; projectId?: string } }>,
-  ) => Promise<unknown>) | undefined;
-  let onAgentsList: (() => Promise<void>) | undefined;
-  let agentsListError: Error | undefined;
-  let metadataError: Error | undefined;
-  let readProvidersSnapshot: (() => Promise<{
-    entries: Array<{ provider: string; status: "ready" | "loading" | "error" | "unavailable"; enabled?: boolean }>;
-    notModified?: boolean;
-    compactSnapshot?: object;
-  }>) | undefined = async () => ({ entries: [{ provider: "codex", status: "ready", enabled: true }] });
-  const api = {
-    hosts: { list: async () => ({ self: { serverId: "test-host" } }) },
-    get providers() {
-      return readProvidersSnapshot ? { snapshot: () => readProvidersSnapshot!() } : undefined;
-    },
-    agents: {
-      list: async (options?: { filter?: { includeArchived?: boolean } }) => {
-        await onAgentsList?.();
-        if (agentsListError) throw agentsListError;
-        const includeArchived = Boolean(options?.filter?.includeArchived);
-        return {
-          entries: [...agents.values()]
-            .filter((agent) => includeArchived || !agent.archivedAt)
-            .map((agent) => ({ agent })),
-          pageInfo: { hasMore: false, nextCursor: null },
-        };
-      },
-      ref: (id: string) => ({
-        refresh: async () => agents.has(id) ? { agent: agents.get(id) } : null,
-        setMetadata: async (patch: Record<string, unknown>) => {
-          calls.metadata++;
-          if (metadataError) throw metadataError;
-          const target = agents.get(id);
-          assert.ok(target);
-          for (const [key, value] of Object.entries(patch)) {
-            if (value === null) delete target.metadata[key];
-            else target.metadata[key] = value;
-          }
-        },
-        reload: async () => { calls.reload++; return { agent: agents.get(id) }; },
-        archive: async () => {
-          await onArchive?.(id);
-          const target = agents.get(id);
-          if (target) target.archivedAt = new Date().toISOString();
-        },
-      }),
-    },
-    projects: { list: async () => ({ projects }) },
-    workspaces: {
-      ref: (id: string) => ({
-        refresh: async () => workspaces.get(id) ?? null,
-        agents: {
-          create: async (input: { agentId: string; title?: string; metadata: Record<string, unknown>; config: { provider: string; thinkingOptionId: string; modeId: string } }) => {
-            await beforeAgentCreate?.(input);
-            calls.create++;
-            calls.config = JSON.stringify(input.config);
-            agents.set(input.agentId, { id: input.agentId, workspaceId: id, status: "idle", title: input.title, metadata: input.metadata, timeline: [] });
-            await afterCreate?.(input);
-            return { id: input.agentId };
-          },
-        },
-      }),
-      archive: async (id: string) => {
-        archivedWorkspaces.push(id);
-        await onWorkspaceArchive?.(id);
-        const target = workspaces.get(id);
-        if (target) target.archivingAt = new Date().toISOString();
-      },
-      create: async (input: { workspaceId: string; idempotencyKey?: string; title?: string; metadata: Record<string, unknown>; source: { path: string; projectId?: string } }) => {
-        const defaultCreate = async () => {
-          if (input.idempotencyKey) {
-            const fingerprint = JSON.stringify({ title: input.title, source: input.source });
-            const previous = idempotencyKeys.get(input.idempotencyKey);
-            if (previous && previous !== fingerprint) throw new Error("Request failed: workspace_request_key_conflict");
-            idempotencyKeys.set(input.idempotencyKey, fingerprint);
-          }
-          calls.workspaces++;
-          let projectId = input.source.projectId;
-          if (!projectId) {
-            projectId = `directory-project-${projects.length}`;
-            projects.push({ projectId, projectRootPath: input.source.path });
-          }
-          const projectRootPath = projects.find((entry) => entry.projectId === projectId)?.projectRootPath ?? input.source.path;
-          const workspace = {
-            id: input.workspaceId, projectId, title: input.title, projectRootPath,
-            workspaceDirectory: input.source.path, metadata: input.metadata, source: input.source,
-          };
-          workspaces.set(workspace.id, workspace);
-          return workspace;
-        };
-        if (workspaceCreateOverride) {
-          return workspaceCreateOverride(input, defaultCreate);
-        }
-        return defaultCreate();
-      },
-    },
-  };
-  return {
-    paseo: api as unknown as Paseo, agents, workspaces, projects, calls, archivedWorkspaces, idempotencyKeys,
-    failMetadata: (error: Error) => { metadataError = error; },
-    onAgentsList: (callback?: typeof onAgentsList) => { onAgentsList = callback; },
-    failAgentsList: (error?: Error) => { agentsListError = error; },
-    onBeforeAgentCreate: (callback?: typeof beforeAgentCreate) => { beforeAgentCreate = callback; },
-    onAgentCreate: (callback?: typeof afterCreate) => { afterCreate = callback; },
-    onAgentArchive: (callback?: typeof onArchive) => { onArchive = callback; },
-    onWorkspaceArchive: (callback?: typeof onWorkspaceArchive) => { onWorkspaceArchive = callback; },
-    onWorkspaceCreate: (callback?: typeof workspaceCreateOverride) => { workspaceCreateOverride = callback; },
-    setProvidersSnapshot: (callback: typeof readProvidersSnapshot) => { readProvidersSnapshot = callback; },
-  };
-}
-
 async function fixture(t: TestContext) {
   const root = await mkdtemp(join(tmpdir(), "bot-service-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const file = join(root, "bots.json");
   const store = new BotStore(file, root);
-  return { service: new BotService(store), store, root, file, ...mockHost() };
+  return { service: new BotService(store), store, root, file, ...mockBotHost() };
 }
+
+test("a Bot draft registers its selected model and ownership before exactly one text send", async (t) => {
+  const { service, store, root, file, paseo, agents, calls, onSend, sent } = await fixture(t);
+  const bot = await service.create(draft);
+  assert.equal(await service.ensure(bot.id, paseo, true), null);
+  assert.equal(calls.create + calls.workspaces, 0);
+  const input = {
+    id: bot.id, hostId: "test-host", provider: bot.runtime.provider, draftId: "draft-concurrent-request", model: "gpt-5-mini", thinkingOptionId: "low",
+    submission: { kind: "text", text: "  first message  " } as const,
+  };
+  onSend(async (agentId) => {
+    const [registered] = await new BotStore(file, root).read();
+    assert.equal(registered.activeAgentId, agentId);
+    assert.equal(registered.threads[0]?.model, input.model);
+    assert.equal(agents.get(agentId)?.metadata[BOT_ID_METADATA_KEY], bot.id);
+    assert.equal(registered.runtime.model, bot.runtime.model);
+  });
+  const results = await Promise.all(Array.from({ length: 5 }, () => service.commitDraft(input, paseo)));
+  assert.ok(results.every(item => item.status === "sent" && item.agentId === results[0].agentId));
+  assert.equal(calls.create, 1);
+  assert.equal(JSON.parse(calls.config).provider, "codex/gpt-5-mini");
+  assert.equal(JSON.parse(calls.config).thinkingOptionId, "low");
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].text, input.submission.text);
+  assert.equal((await store.read())[0].threads.length, 1);
+  await assert.rejects(service.commitDraft({ ...input, model: "other" }, paseo), /已提交/);
+  await assert.rejects(service.commitDraft({ ...input, hostId: "other" }, paseo), /已提交/);
+  assert.equal("draftReceipts" in (await service.list()).bots[0], false);
+});
+
+test("Bot draft recovers a lost creation reply and confirms a late send after service restart", async (t) => {
+  const { service, store, root, file, paseo, calls, onAgentCreate, onSend, sent } = await fixture(t);
+  const bot = await service.create(draft);
+  const input = {
+    id: bot.id, hostId: "test-host", provider: bot.runtime.provider, draftId: "draft-lost-create-reply", model: bot.runtime.model,
+    submission: { kind: "text", text: "first" } as const,
+  };
+  assert.equal((await service.commitDraft({ ...input, checkOnly: true }, paseo)).status, "pending");
+  assert.equal(calls.create, 0);
+  assert.equal(sent.length, 0);
+  onAgentCreate(async () => { throw new Error("create response lost"); });
+  await assert.rejects(service.commitDraft(input, paseo), /create response lost/);
+  assert.equal((await store.read())[0].threads.length, 0);
+  let attempts = 0;
+  let acknowledgeLate!: () => void;
+  onSend(async (agentId, text, messageId) => {
+    attempts++;
+    acknowledgeLate = () => sent.push({ agentId, text, messageId });
+    throw new Error("send response lost");
+  });
+  await service.update({ id: bot.id, patch: { runtime: { provider: "opencode", model: "new-default" } } });
+  const restarted = new BotService(new BotStore(file, root));
+  const check = await restarted.commitDraft({ ...input, checkOnly: true }, paseo);
+  assert.equal(check.status, "ready");
+  assert.equal(attempts, 0);
+  const uncertain = await restarted.commitDraft(input, paseo);
+  assert.equal(uncertain.status, "uncertain");
+  assert.equal((await restarted.commitDraft({ ...input, checkOnly: true }, paseo)).status, "uncertain");
+  acknowledgeLate();
+  const result = await new BotService(new BotStore(file, root)).commitDraft(input, paseo);
+  assert.deepEqual(result, { agentId: uncertain.agentId, status: "sent" });
+  assert.equal(calls.create, 1);
+  assert.equal(attempts, 1);
+});
+
+test("Bot draft restart confirms a lost send reply only for its own queued message id", async (t) => {
+  const { service, store, file, root, paseo, calls, onSend, queues } = await fixture(t);
+  const bot = await service.create(draft);
+  const input = {
+    id: bot.id, hostId: "test-host", provider: bot.runtime.provider, draftId: "draft-lost-queue-reply", model: bot.runtime.model,
+    submission: { kind: "text", text: "same text is not a receipt" } as const,
+  };
+  let attempts = 0;
+  let messageId = "";
+  onSend(async (_agentId, text, id) => {
+    attempts++;
+    assert.equal(text, input.submission.text);
+    messageId = id;
+    throw new Error("queue acknowledgement lost");
+  });
+  const { agentId, status } = await service.commitDraft(input, paseo);
+  assert.equal(status, "uncertain");
+  assert.ok(messageId);
+  assert.equal((await store.read())[0].draftReceipts?.[input.draftId]?.state, "sending");
+
+  const item = {
+    id: messageId, seq: 1, enqueuedAt: new Date().toISOString(), text: input.submission.text,
+    sender: { kind: "user" }, held: false, state: "queued",
+  } as const;
+  queues.set(agentId, { held: false, items: [{ ...item, id: "unrelated-message" }] });
+  queues.set("unrelated-agent", { held: false, items: [item] });
+  const handle = paseo.agents.ref(agentId);
+  assert.deepEqual((await handle.timeline.refetch()).entries, []);
+  const restarted = new BotService(new BotStore(file, root));
+  const checkInput = { ...input, checkOnly: true };
+  assert.deepEqual(await restarted.commitDraft(checkInput, paseo), { agentId, status: "uncertain" });
+  assert.deepEqual(await restarted.commitDraft(input, paseo), { agentId, status: "uncertain" });
+
+  queues.set(agentId, { held: false, items: [item] });
+  assert.deepEqual((await handle.timeline.refetch()).entries, []);
+  assert.deepEqual(await restarted.commitDraft(checkInput, paseo), { agentId, status: "sent" });
+  assert.equal((await store.read())[0].draftReceipts?.[input.draftId]?.state, "sent");
+  queues.delete(agentId);
+  assert.deepEqual(await new BotService(new BotStore(file, root)).commitDraft(checkInput, paseo), { agentId, status: "sent" });
+  assert.equal(calls.create, 1);
+  assert.equal(attempts, 1);
+});
+
+test("attachment draft leaves an empty registered native topic and preserves Bot capacity across devices", async (t) => {
+  const { service, paseo, calls, sent, onAgentCreate } = await fixture(t);
+  const bot = await service.create(draft);
+  for (let index = 1; index < BOT_MAX_OPEN_THREADS; index++) await service.createThread({ id: bot.id }, paseo);
+  const input = {
+    id: bot.id, hostId: "test-host", provider: bot.runtime.provider, draftId: "draft-attachments-device-a", model: bot.runtime.model,
+    submission: { kind: "attachment" } as const,
+  };
+  onAgentCreate(async () => { throw new Error("create response lost"); });
+  await assert.rejects(service.commitDraft(input, paseo), /create response lost/);
+  await assert.rejects(service.commitDraft({ ...input, draftId: "draft-attachments-device-b" }, paseo), /上限/);
+  const result = await service.commitDraft(input, paseo);
+  assert.equal(result.status, "ready");
+  assert.deepEqual(await service.commitDraft(input, paseo), result);
+  assert.equal(sent.length, 0);
+  assert.equal(calls.create, BOT_MAX_OPEN_THREADS);
+  assert.equal((await service.ensure(bot.id, paseo, true))?.agentId, result.agentId);
+});
+
+test("provider preflight leaves the draft free to use updated Bot settings", async (t) => {
+  const { service, store, paseo, setProvidersSnapshot, calls } = await fixture(t);
+  const bot = await service.create(draft);
+  const input = {
+    id: bot.id, hostId: "test-host", provider: bot.runtime.provider, draftId: "draft-unconfigured-provider", model: bot.runtime.model,
+    submission: { kind: "attachment" } as const,
+  };
+  setProvidersSnapshot(async () => ({ entries: [] }));
+  await assert.rejects(service.commitDraft(input, paseo), /尚未配置/);
+  assert.equal((await store.read())[0].draftReceipts?.[input.draftId], undefined);
+  setProvidersSnapshot(async () => ({ entries: [{ provider: "opencode", status: "ready" }] }));
+  await service.update({ id: bot.id, patch: { runtime: { provider: "opencode", model: input.model } } });
+  await assert.rejects(service.commitDraft(input, paseo), /模型服务商已更改/);
+  assert.equal(calls.create, 0);
+  assert.equal((await store.read())[0].draftReceipts?.[input.draftId], undefined);
+  assert.equal((await service.commitDraft({ ...input, provider: "opencode/new-model", model: "new-model" }, paseo)).status, "ready");
+  assert.equal(JSON.parse(calls.config).provider, "opencode/new-model");
+});
+
+test("provider changes during asynchronous preflight cannot reserve the old draft", async (t) => {
+  const { service, store, paseo, calls, setProvidersSnapshot } = await fixture(t);
+  const bot = await service.create(draft);
+  const input = {
+    id: bot.id, hostId: "test-host", provider: bot.runtime.provider, draftId: "draft-provider-race",
+    model: bot.runtime.model, submission: { kind: "text", text: "retained" } as const,
+  };
+  setProvidersSnapshot(async () => {
+    await service.update({ id: bot.id, patch: { runtime: { provider: "opencode", model: "new-default" } } });
+    return { entries: [{ provider: bot.runtime.provider, status: "ready" }] };
+  });
+  await assert.rejects(service.commitDraft(input, paseo), /模型服务商已更改/);
+  assert.equal(calls.create + calls.workspaces, 0);
+  assert.equal((await store.read())[0].draftReceipts?.[input.draftId], undefined);
+});
+
+test("an absent Agent after creation failure frees a slot across service restart and reconciles a late Agent only within capacity", async (t) => {
+  const { service, store, file, root, paseo, agents, onBeforeAgentCreate, sent } = await fixture(t);
+  const bot = await service.create(draft);
+  const threads = [];
+  for (let index = 1; index < BOT_MAX_OPEN_THREADS; index++) threads.push(await service.createThread({ id: bot.id }, paseo));
+  const input = {
+    id: bot.id, hostId: "test-host", provider: bot.runtime.provider, draftId: "draft-absent-agent-restart", model: bot.runtime.model,
+    submission: { kind: "text", text: "pending" } as const,
+  };
+  onBeforeAgentCreate(async () => { throw new Error("Agent creation failed"); });
+  await assert.rejects(service.commitDraft(input, paseo), /Agent creation failed/);
+  const pending = (await store.read())[0].draftReceipts![input.draftId];
+  onBeforeAgentCreate();
+  const restarted = new BotService(new BotStore(file, root));
+  await restarted.commitDraft({ ...input, draftId: "draft-second-device", submission: { kind: "attachment" } }, paseo);
+  agents.set(pending.agentId, {
+    id: pending.agentId, workspaceId: pending.workspaceId!, status: "idle",
+    metadata: { [BOT_ID_METADATA_KEY]: bot.id }, timeline: [],
+  });
+  await assert.rejects(restarted.commitDraft(input, paseo), /上限/);
+  assert.equal(getOpenBotThreads((await store.read())[0]).length, BOT_MAX_OPEN_THREADS);
+  await restarted.closeThread({ id: bot.id, agentId: threads[0].agentId }, paseo);
+  await restarted.ensure(bot.id, paseo, true);
+  const [current] = await store.read();
+  assert.equal(getOpenBotThreads(current).length, BOT_MAX_OPEN_THREADS);
+  assert.equal(current.draftReceipts![input.draftId].state, "ready");
+  assert.equal(sent.length, 0);
+  assert.equal((await restarted.commitDraft(input, paseo)).status, "sent");
+  assert.equal(sent.length, 1);
+});
+
+test("a lost dedicated workspace response reuses the same workspace on retry", async (t) => {
+  const { store, paseo, calls, onWorkspaceCreate, workspaces } = await fixture(t);
+  const service = new BotService(store, { readSettings: async () => botsSettings.schema.parse({ projectMode: "per_bot" }) });
+  const bot = await service.create({ ...draft, scope: { mode: "home_only", projectIds: [] } });
+  const input = {
+    id: bot.id, hostId: "test-host", provider: bot.runtime.provider, draftId: "draft-lost-workspace-reply", model: bot.runtime.model,
+    submission: { kind: "attachment" } as const,
+  };
+  onWorkspaceCreate(async (_input, create) => {
+    await create();
+    throw new Error("workspace response lost");
+  });
+  await assert.rejects(service.commitDraft(input, paseo), /workspace response lost/);
+  const result = await service.commitDraft(input, paseo);
+  const [thread] = (await store.read())[0].threads;
+  assert.equal(thread.agentId, result.agentId);
+  assert.equal(workspaces.get(thread.workspaceId)?.metadata?.[BOT_ID_METADATA_KEY], bot.id);
+  assert.equal(calls.workspaces, 1);
+  assert.equal(calls.create, 1);
+});
 
 test("concurrent opens reuse one active session and replace an archived thread", async (t) => {
   const { service, paseo, agents, calls, store } = await fixture(t);
@@ -485,7 +566,7 @@ test("layout preview blocks Bot RPCs even if its host identity changes", async (
   t.after(registerBots(server, previewStore));
   assert.deepEqual(await snapshot(), { bots: [], hostId: null, error: null, layoutPreview: true });
   const calls = [...rpcs.entries()];
-  assert.equal(calls.length, 20);
+  assert.equal(calls.length, 22);
   for (const [name, call] of calls) {
     await assert.rejects(async () => call(name === "bots.create" ? draft : { id: "sample" }, context), /隔离预览/, name);
   }
@@ -1513,8 +1594,8 @@ test("createTopicWorkspace and per_bot ensureHomeInSource fail when refresh cann
 
 test("provider probes share positive cache and in-flight work, expire, and retry misses and errors", async (t) => {
   const { ensureProviderConfigured } = await import("./provider");
-  const first = mockHost();
-  const second = mockHost();
+  const first = mockBotHost();
+  const second = mockBotHost();
   let time = 1000;
   t.mock.method(Date, "now", () => time);
   let probes = 0;
