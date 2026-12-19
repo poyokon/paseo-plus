@@ -2268,6 +2268,13 @@ function resolveProfileModelLabel(
   return profile.model || profile.name || null;
 }
 
+export function dispatchLabel(item: NonNullable<FactoryRun["dispatches"]>[number]): string {
+  const model = item.observedModel || item.model + "（请求）";
+  const effort = item.observedEffort || (item.effort ? item.effort + "（请求）" : "档位未知");
+  const changed = item.observedEffort && item.effort && item.observedEffort !== item.effort;
+  return model + " · " + effort + (changed ? "（请求 " + item.effort + "）" : "");
+}
+
 export function buildRunSessions(
   run: FactoryRun,
   profiles: readonly FactoryProfileInfo[] = [],
@@ -2411,8 +2418,10 @@ export function buildRunSessions(
       summary = live?.title?.trim() || null;
     }
 
+    const dispatch = run.dispatches?.findLast(item => item.agentId === agentId);
     const modelLabel =
       live?.model?.trim() ||
+      dispatch?.observedModel || dispatch?.model ||
       resolveProfileModelLabel(slot, profiles, slotBindings) ||
       live?.provider?.trim() ||
       null;

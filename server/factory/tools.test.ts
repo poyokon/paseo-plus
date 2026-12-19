@@ -880,6 +880,9 @@ describe("createFactoryOpenHook slot-scoped tool injection", () => {
     const result = await review.execute(input, makeToolContext("reviewer-1"));
     assert.equal(result.isError, undefined);
     assert.deepEqual(reviewCalls[0]?.input.scopeNotes, scopeNotes);
+    const rework = review.input.parse({ verdict: "rework", summary: "Defect", blockers: ["A"], failureKind: "reasoning" });
+    await review.execute(rework, makeToolContext("reviewer-1"));
+    assert.equal(reviewCalls[1]?.input.failureKind, "reasoning");
     assert.deepEqual(reviewCalls[0]?.input.unverified, ["Check PR CI"]);
   });
 
@@ -1115,6 +1118,7 @@ describe("createFactoryOpenHook slot-scoped tool injection", () => {
       prTitle: "feat(api): add health endpoint",
       requirement: "Expose /healthz and tests",
       planSummary: "Add /healthz route with unit tests",
+      taskKind: "general", complexity: "complex", riskLevel: "low",
       steps: ["Add route", "Add tests"],
       acceptance: ["GET /healthz returns 200"],
       commands: ["npm test"],
@@ -1131,6 +1135,8 @@ describe("createFactoryOpenHook slot-scoped tool injection", () => {
     assert.equal(launchRes.isError, undefined);
     assert.equal(launchCalls.length, 1);
     assert.equal(launchCalls[0]?.title, "添加健康检查");
+    assert.equal(launchCalls[0]?.approvedPlan.complexity, "complex");
+    assert.equal(launchCalls[0]?.approvedPlan.taskKind, "general");
     assert.equal(launchCalls[0]?.prTitle, "feat(api): add health endpoint");
     assert.equal(launchCalls[0]?.sourceAgentId, "lead-chat-99");
     assert.equal(launchCalls[0]?.workspaceId, "ws-1");

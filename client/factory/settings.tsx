@@ -2062,12 +2062,28 @@ export function FactorySettingsScreen({ theme, host, layout }: PluginSurfaceProp
 
           <SettingsSection title="模型分配">
             <View style={{ ...row, paddingHorizontal: 2 }}>
-              <StatusDot theme={theme} tone={bindingOverview.isDualModel ? "success" : "muted"} size={6} />
+              <StatusDot theme={theme} tone={values.adaptiveRouting ? "info" : bindingOverview.isDualModel ? "success" : "muted"} size={6} />
               <Text style={{ color: t.muted, fontSize: font.small, flexShrink: 1 }}>
-                {bindingOverview.summaryText}
+                {values.adaptiveRouting ? "自动岗位按任务选择，手动绑定固定岗位和档位。实际分配见任务调度记录。" : bindingOverview.summaryText}
+                {values.adaptiveRouting && !bindingOverview.isDualModel && values.slotProfileIds.reviewer
+                  ? " 默认组合提示：" + bindingOverview.summaryText : ""}
               </Text>
             </View>
             <SettingsCard>
+              <SettingsSwitch
+                label="智能选岗与推理升档"
+                hint="对新任务生效。按难度起档，仅推理缺陷返工逐级提高，最高 XHigh。已知剩余额度低于 10% 时不升档，耗尽时停止派发。"
+                value={values.adaptiveRouting}
+                disabled={readOnly}
+                onValueChange={(value) => update({ adaptiveRouting: value })}
+              />
+              <SettingsSwitch
+                label="重大疑难任务加做顾问复核"
+                hint="仅自动复核岗位生效。先由独立的 Plan 模式「顾问」检查假设，再由原复核岗位把关。缺少合适顾问会停止派发。"
+                value={values.criticalAdvisor}
+                disabled={readOnly || !values.adaptiveRouting || Boolean(values.slotProfileIds.reviewer)}
+                onValueChange={(value) => update({ criticalAdvisor: value })}
+              />
               {FACTORY_SLOTS.map((slot) => {
                 const configured = values.slotProfileIds[slot] ?? null;
                 const selectValue = configured ?? AUTO_SLOT_VALUE;
@@ -2078,7 +2094,7 @@ export function FactorySettingsScreen({ theme, host, layout }: PluginSurfaceProp
                   : profileOptions;
                 const resolvedProfile = bindingOverview.slots[slot];
                 const resolvedHint =
-                  configured === null && resolvedProfile
+                  !values.adaptiveRouting && configured === null && resolvedProfile
                     ? `当前自动选用：${formatProfileOptionLabel(resolvedProfile)}。${SLOT_HINTS[slot]}`
                     : SLOT_HINTS[slot];
                 return (

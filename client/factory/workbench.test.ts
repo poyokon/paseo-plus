@@ -42,6 +42,7 @@ function compileTsx(relativePath: string): (exports: Record<string, unknown>, re
 const loadPrimitives = compileTsx("../ui/primitives.tsx");
 const loadSettingsPage = compileTsx("../ui/settings-page.tsx");
 const loadSessionDetail = compileTsx("./session-detail.tsx");
+const loadDispatchHistory = compileTsx("./dispatch-history.tsx");
 const loadArtifactBench = compileTsx("./artifact-bench.tsx");
 const loadStartModal = compileTsx("./start-modal.tsx");
 const loadSettings = compileTsx("./settings.tsx");
@@ -826,6 +827,7 @@ function createWorkbenchHarness(options: MockEnvOptions = {}) {
   const settingsPageMod = loadMod(loadSettingsPage);
   baseModules["../ui/settings-page"] = settingsPageMod;
 
+  baseModules["./dispatch-history"] = loadMod(loadDispatchHistory);
   const sessionDetailMod = loadMod(loadSessionDetail);
   baseModules["./session-detail"] = sessionDetailMod;
 
@@ -1741,7 +1743,7 @@ test("Artifact Bench renders 3 visual MetricTiles, clickable file diff with Grac
   h.cleanupRefs(tree);
 });
 
-test("3-slot Settings Screen displays dual-model cross-review indicator, manages Preview and Staging Docker environments, and probes connectivity", async () => {
+test("3-slot Settings Screen distinguishes adaptive routing from fixed dual-model indicators, manages Preview and Staging Docker environments, and probes connectivity", async () => {
   const h = createWorkbenchHarness({
     slotBindings: {
       planner: "prof-planner",
@@ -1774,8 +1776,8 @@ test("3-slot Settings Screen displays dual-model cross-review indicator, manages
   assert.ok(initText.includes("合并后删除远程开发分支"));
   assert.ok(initText.includes("完成后释放 Preview 预览容器"));
   assert.ok(
-    initText.includes("已用不同模型分工：主程开发 写代码，独立复核官 把关"),
-    `Expected dual-model cross-review indicator, got: ${initText}`,
+    initText.includes("智能选岗与推理升档") && initText.includes("实际分配见任务调度记录") && !initText.includes("已用不同模型分工"),
+    `Dynamic routing must not claim static bindings, got: ${initText}`,
   );
   assert.ok(initText.includes("Preview（实时预览）"));
   assert.ok(initText.includes("Staging（稳定测试）"));

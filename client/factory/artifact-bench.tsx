@@ -48,6 +48,7 @@ import {
   type RunSessionItem,
   describeLocalBranchCleanup,
 } from "./model";
+import { DispatchHistory } from "./dispatch-history";
 import { RunProgressTrack, useLiveSession } from "./session-detail";
 import { useFactoryClock, useFactoryFeed } from "./store";
 
@@ -1532,6 +1533,8 @@ export function FactoryArtifactBench({
           </View>
         </View>
       ) : null}
+
+      <DispatchHistory key={run.id} run={run} theme={theme} />
 
       {resolvedSessions.length > 0 ? (
         <GenSectionBox theme={theme}>
