@@ -30,6 +30,7 @@ function BotActions({ host, theme, layout, launcher, composer }: Props & { compo
   const [visible, setVisible] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
   const [query, setQuery] = useState("");
+  const [expanded, setExpanded] = useState(false);
   const [localDraft, setLocalDraft] = useState("");
   const [mode, setMode] = useState<"open" | "send">("open");
   const sending = !!composer || mode === "send";
@@ -64,14 +65,19 @@ function BotActions({ host, theme, layout, launcher, composer }: Props & { compo
             const hostId = host.id;
             await paseo.agents.ref({ kind: "agent", id: agentId, hostId, key: JSON.stringify([hostId, agentId]) }).send(text);
             sent = true;
-            toast.show(`文字已发送给 ${name}`, { variant: "success" });
           },
         } : undefined,
         open: launcher.open,
       });
       setVisible(false);
+      if (sent) toast.show(`文字已发送给 ${name}`, { variant: "success" });
     } catch (error) {
-      toast.show(sent ? "文字已发送，请从侧栏打开 Bot 会话" : formatBotRpcError(error), { variant: "error" });
+      if (sent) {
+        setVisible(false);
+        toast.show("文字已发送，请从侧栏打开 Bot 会话", { variant: "warning" });
+      } else {
+        toast.show(formatBotRpcError(error), { variant: "error" });
+      }
     } finally {
       locked.current = false;
       setBusy(null);
@@ -81,26 +87,32 @@ function BotActions({ host, theme, layout, launcher, composer }: Props & { compo
   function show(next: "open" | "send") {
     if (locked.current) return;
     setQuery("");
+    setExpanded(false);
     setMode(next);
     setVisible(true);
   }
 
   const { compact } = layout;
   const { colors } = theme;
+  const canExpand = prompt.length > (compact ? 36 : 56) || /[\r\n]/.test(prompt);
+  const messageHeight = expanded && canExpand ? (compact ? 124 : 164) : 64;
   const longList = store.bots.length > 5;
   const List = longList ? ScrollView : View;
   const field = (label: string, value: string, update: (text: string) => void, multiline = false) =>
     <View style={{ justifyContent: "center" }}>
-      <TextInput multiline={multiline} editable={!busy} value={value} onChangeText={update}
+      <TextInput multiline={multiline} editable={!busy} value={value} onChangeText={text => {
+        if (multiline && !text) setExpanded(false);
+        update(text);
+      }}
         autoCapitalize={multiline ? "sentences" : "none"} autoCorrect={multiline ? undefined : false} accessibilityLabel={label}
         placeholder={multiline ? "输入 Bot 消息" : "搜索名称或角色"} placeholderTextColor={colors.foregroundMuted}
-        style={{ ...fieldStyle(theme), minWidth: 0, paddingLeft: multiline ? space.md : 36, paddingRight: 52, ...(multiline ? { height: 64, textAlignVertical: "top" } : {}) }} />
+        style={{ ...fieldStyle(theme), minWidth: 0, paddingLeft: multiline ? space.md : 36, paddingRight: 52, ...(multiline ? { height: messageHeight, textAlignVertical: "top" } : {}) }} />
       {!multiline && <View pointerEvents="none" style={{ position: "absolute", left: space.md }}>
         <Icon name="Search" size={16} color={colors.foregroundMuted} />
       </View>}
       {!!value && <View style={{ position: "absolute", right: space.xs }}>
         <Button theme={theme} icon="X" label="" variant="ghost" disabled={!!busy}
-          accessibilityLabel={multiline ? "清空 Bot 消息" : "清空搜索"} onPress={() => update("")} />
+          accessibilityLabel={multiline ? "清空 Bot 消息" : "清空搜索"} onPress={() => { if (multiline) setExpanded(false); update(""); }} />
       </View>}
     </View>;
 
@@ -132,9 +144,15 @@ function BotActions({ host, theme, layout, launcher, composer }: Props & { compo
           </Text>
         </View>}
         {sending && <View style={{ gap: space.sm }}>
-          <Text style={{ color: colors.foreground, fontSize: font.small }}>
-            {composer ? "与工作区草稿同步，仅发送文字，不含附件。" : "单独写给 Bot，不带入工作区草稿。"}
-          </Text>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs }}>
+            <Text style={{ flex: 1, color: colors.foreground, fontSize: font.small }}>
+              {composer ? "与工作区草稿同步，仅发送文字，不含附件。" : "单独写给 Bot，不带入工作区草稿。"}
+            </Text>
+            {canExpand && <Button theme={theme} size="sm" variant="ghost" disabled={!!busy}
+              expanded={expanded} label={expanded ? "收起" : "展开"} icon={expanded ? "ChevronUp" : "ChevronDown"}
+              accessibilityLabel={expanded ? "收起消息编辑框" : "展开消息编辑框"}
+              onPress={() => setExpanded(current => !current)} />}
+          </View>
           {field("Bot 消息", prompt, composer ? text => composer.setPrompt(text) : setLocalDraft, true)}
         </View>}
         {field("搜索 Bot 名称或角色", query, setQuery)}

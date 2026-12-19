@@ -18,7 +18,8 @@ function renderBotPicker(compact: boolean, composer = false) {
   const calls: string[] = [];
   const draft = { context: "new-workspace", prompt: "Desktop draft", setPrompt: (text: string) => { draft.prompt = text; } };
   const transport = { async send(text: string) { calls.push(text); } };
-  const store = { async ensure({ id }: { id: string }) { calls.push("ensure:" + id); return { agentId: id }; }, hostId: "host", bots: [
+  const launcher = { open(id: string) { calls.push("open:" + id); } };
+  const store = { error: "", async ensure({ id }: { id: string }) { calls.push("ensure:" + id); return { agentId: id }; }, hostId: "host", bots: [
     { id: "a", name: "Avery", roleTitle: "Design" },
     { id: "b", name: "Blair", roleTitle: "Engineering" },
   ] };
@@ -43,7 +44,7 @@ function renderBotPicker(compact: boolean, composer = false) {
   };
   loadBotPicker(entry, id => modules[id]);
   renderer.render({ type: composer ? entry.BotComposer : entry.BotShortcuts, key: null,
-    props: { launcher: { open: (id: string) => calls.push("open:" + id) }, host: { id: "host" }, layout: { compact }, theme: baseTheme } });
+    props: { launcher, host: { id: "host" }, layout: { compact }, theme: baseTheme } });
   const nodes = (type: string) => findAll(renderer.getTree(), node => {
     if (node.type === "TextInput") return type === (node.props.multiline ? "TextInput" : "SearchField");
     return node.type === type;
@@ -58,7 +59,7 @@ function renderBotPicker(compact: boolean, composer = false) {
     (nodes(type)[0].props.onChangeText as (text: string) => void)(value);
     renderer.rerender();
   }
-  return { nodes, press, input, calls, draft, transport, renderer, store, unmount: () => cleanup?.(), text: () => collectText(renderer.getTree()) };
+  return { nodes, press, input, calls, draft, transport, renderer, store, launcher, unmount: () => cleanup?.(), text: () => collectText(renderer.getTree()) };
 }
 
 test("desktop workspace uses a single bot trigger and a searchable recipient list", () => {
@@ -114,7 +115,7 @@ test("sending compact text keeps the workspace draft and clears only the deliver
   ui.input("TextInput", "Mobile");
   ui.press("发送");
   await settle();
-  assert.deepEqual(ui.calls, ["ensure:a", "Mobile", "文字已发送给 Avery", "open:a"]);
+  assert.deepEqual(ui.calls, ["ensure:a", "Mobile", "open:a", "文字已发送给 Avery"]);
   assert.equal(ui.draft.prompt, "Desktop draft");
   ui.renderer.rerender();
   ui.press("写给 Bot");
@@ -140,7 +141,7 @@ test("desktop delivery rejects stale text, retains failed drafts and unlocks for
   ui.renderer.rerender();
   ui.press("发送");
   await settle();
-  assert.deepEqual(ui.calls.slice(-3), ["Edited", "文字已发送给 Avery", "open:a"]);
+  assert.deepEqual(ui.calls.slice(-3), ["Edited", "open:a", "文字已发送给 Avery"]);
   assert.equal(ui.draft.prompt, "");
 });
 
@@ -244,4 +245,73 @@ test("late success after unmount never clears the draft or navigates", async () 
   assert.equal(ui.draft.prompt, "Desktop draft");
   assert.ok(ui.calls.includes("Desktop draft"));
   assert.ok(!ui.calls.some(call => call.startsWith("open:")));
+});
+
+test("long drafts can expand and collapse without changing the message or search", () => {
+  for (const compact of [true, false]) {
+    const ui = renderBotPicker(compact, !compact);
+    ui.press(compact ? "写给 Bot" : "发给 Bot");
+    const height = () => (ui.nodes("TextInput")[0].props.style as { height: number }).height;
+    const initial = height();
+    const text = compact ? "第一行\n第二行\n第三行" : "工作草稿".repeat(40);
+    ui.input("TextInput", text);
+    ui.input("SearchField", "design");
+    ui.press("展开");
+    assert.ok(height() > initial);
+    ui.press("收起");
+    assert.equal(height(), initial);
+    assert.equal(ui.nodes("TextInput")[0].props.value, text);
+    assert.equal(ui.nodes("SearchField")[0].props.value, "design");
+    ui.press("展开");
+    ui.input("TextInput", "");
+    assert.equal(height(), initial);
+    assert.deepEqual(ui.calls, []);
+  }
+});
+
+test("unavailable stores expose no bot shortcuts or composer actions", () => {
+  for (const [compact, composer] of [[true, false], [false, false], [false, true]]) {
+    for (const state of ["offline", "other", "empty"]) {
+      const ui = renderBotPicker(compact, composer);
+      if (state === "offline") ui.store.error = "offline";
+      if (state === "other") ui.store.hostId = "other";
+      if (state === "empty") ui.store.bots = [];
+      assert.equal(ui.renderer.rerender(), null);
+    }
+  }
+});
+
+test("clearing the desktop draft disables every recipient", () => {
+  const ui = renderBotPicker(false, true);
+  ui.press("发给 Bot");
+  const clear = ui.nodes("Button").find(n => n.props.accessibilityLabel === "清空 Bot 消息")!;
+  (clear.props.onPress as () => void)();
+  ui.renderer.rerender();
+  assert.equal(ui.draft.prompt, "");
+  assert.deepEqual(ui.nodes("Button").filter(n => n.props.label === "发送").map(n => n.props.disabled), [true, true]);
+});
+
+test("successful delivery with failed navigation yields a single receipt and no retry dialog", async () => {
+  const ui = renderBotPicker(false, true);
+  ui.launcher.open = () => { throw new Error("navigation failed"); };
+  ui.press("发给 Bot");
+  ui.press("发送");
+  await settle();
+  ui.renderer.rerender();
+  assert.deepEqual(ui.calls, ["ensure:a", "Desktop draft", "文字已发送，请从侧栏打开 Bot 会话"]);
+  assert.equal(ui.draft.prompt, "");
+  assert.equal(ui.nodes("Content").length, 0);
+});
+
+test("dismissal cannot close an in-flight delivery", async () => {
+  const ui = renderBotPicker(false, true);
+  ui.press("发给 Bot");
+  ui.press("发送");
+  const modal = findAll(ui.renderer.getTree(), n => typeof n.props.onOpenChange === "function")[0];
+  (modal.props.onOpenChange as (open: boolean) => void)(false);
+  ui.renderer.rerender();
+  assert.equal(ui.nodes("Content").length, 1);
+  await settle();
+  ui.renderer.rerender();
+  assert.equal(ui.nodes("Content").length, 0);
 });
