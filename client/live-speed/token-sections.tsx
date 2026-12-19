@@ -1,3 +1,6 @@
+import { GlassPill } from "../observatory/stats-common";
+import { gradient } from "../observatory/kit";
+import { Ping } from "./live-rate";
 import { Card, Badge } from "../ui/primitives";
 import { createUiTokens, font, space } from "../ui/tokens";
 import { useMemo, useState, type ReactNode } from "react";
@@ -15,7 +18,7 @@ import {
   TOKEN_UNMATCHED,
   cacheHitRate,
   outputSpeed,
-  tokenTotal,
+  tokenInput, tokenTotal,
   type TokenCounts,
   type TokenRow,
   type TokenStatsSnapshot,
@@ -104,14 +107,14 @@ function IconDisk({
         {
           width: size,
           height: size,
-          borderRadius: Math.round(size / 2.6),
+          borderRadius: size / 2,
           alignItems: "center",
           justifyContent: "center",
         },
-        { backgroundColor: hueColor(theme, hues[0], "soft") },
+        gradient(theme, hues),
       ]}
     >
-      <Icon name={icon} size={Math.round(size * 0.54)} color={hueColor(theme, hues[0], "text")} />
+      <Icon name={icon} size={Math.round(size * 0.54)} color="#ffffff" />
     </View>
   );
 }
@@ -132,7 +135,6 @@ export function HeroSummaryCard({ theme, tokenStats, live, compact }: StatsProps
   live?: LiveSpeedSnapshot | null;
   compact: boolean;
 }) {
-  const t = createUiTokens(theme);
   const { totals } = tokenStats;
   const today = tokenStats.daily.find((day) => day.day === tokenStats.to);
   const todayTotal = today ? tokenTotal(today) : 0;
@@ -156,33 +158,33 @@ export function HeroSummaryCard({ theme, tokenStats, live, compact }: StatsProps
   const todaySub = todayTotal > 0
     ? `输出 ${formatTokens(todayOutput)} · 调用 ${todayCalls.toLocaleString()} 次${hitText !== "—" ? ` · 缓存命中 ${hitText}` : ""}`
     : "今日暂无 Token 消耗";
-  return <Card theme={theme} compact={compact}>
-    <View style={{ flexDirection: "row", flexWrap: "wrap", gap: space.lg }}>
-      <View style={{ flexGrow: 1, flexBasis: 142, gap: space.xs }}>
-        <Text style={minor(theme)}>近 {days} 天 · Token 总用量</Text>
-        <Text adjustsFontSizeToFit numberOfLines={1} style={[figure(theme), {
-          fontSize: font.metric, fontWeight: "700", fontVariant: ["tabular-nums"],
-        }]}>{formatTokens(total)}</Text>
-        <Text style={minor(theme)}>日均 {formatTokens(total / days)}</Text>
+  const caption = { color: "#fff", fontSize: 13, lineHeight: 19 };
+  return <View style={[{ padding: compact ? 16 : 24, gap: 18, borderRadius: 20 },
+    gradient(theme, ["#B45309", "#C24138", "#96276D"], { angle: 115 })]}>
+    <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 12, flexWrap: "wrap" }}>
+      <View style={{ flexGrow: 1, flexBasis: compact ? 125 : 240, gap: 5 }}>
+        <Text style={[caption, { fontWeight: "700" }]}>今日消耗 Token</Text>
+        <Text adjustsFontSizeToFit numberOfLines={1} style={{ color: "#ffffff", fontSize: compact ? 34 : 46, fontWeight: "900" }}>{formatTokens(todayTotal)}</Text>
       </View>
-      <View style={{ flexGrow: 1, flexBasis: 110, gap: space.xs }}>
-        <Text style={minor(theme)}>实时输出 · tok/s</Text>
-        <Text numberOfLines={1} adjustsFontSizeToFit style={{ color: streaming ? t.success : t.foreground,
-          fontSize: font.metric, fontWeight: "700", fontVariant: ["tabular-nums"] }}>
-          {hasRate ? formatRate(headline.rate) : "0"}
-        </Text>
-        <Text style={minor(theme)}>{rateStatus}</Text>
+      <View style={{ alignItems: "flex-end", gap: 4 }}>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+          <View style={{ width: 9, height: 9, borderRadius: 5, backgroundColor: hasRate ? "#73FFD2" : "#FFD6D6" }}>
+            <Ping size={10} color="#73FFD2" active={hasRate} />
+          </View>
+          <Text style={[caption, { fontWeight: "700" }]}>{streaming ? "实时输出" : "输出速率"}</Text>
+        </View>
+        <Text style={{ color: "#ffffff", fontSize: compact ? 22 : 28, fontWeight: "800" }}>{formatRate(headline.rate)} <Text style={caption}>tok/s</Text></Text>
+        <Text style={caption}>{rateStatus}</Text>
       </View>
     </View>
-    <View style={{ borderTopColor: t.border, borderTopWidth: 1, paddingTop: space.sm, gap: space.xs }}>
-      <Text style={[figure(theme), { fontWeight: "600" }]}>今日 {formatTokens(todayTotal)} Token</Text>
-      <Text style={minor(theme)}>{todaySub}</Text>
+    <Text style={caption}>{todaySub}</Text>
+    <View style={[styles.wrap, { gap: 7 }]}>
+      <GlassPill label={`近 ${days} 天`} value={formatTokens(total)} icon="Coins" />
+      <GlassPill label="日均" value={formatTokens(total / days)} />
+      <GlassPill label="中位速率" value={rate(tokenStats.speed.p50)} />
+      <GlassPill label="Paseo 会话" value={percent(tokenStats.paseoShare)} />
     </View>
-    {(tokenStats.speed.p50 !== null || tokenStats.paseoShare !== null) && <View style={styles.wrap}>
-      {tokenStats.speed.p50 !== null && <Badge theme={theme} label={`中位速率 ${rate(tokenStats.speed.p50)}`} />}
-      {tokenStats.paseoShare !== null && <Badge theme={theme} label={`Paseo 会话 ${percent(tokenStats.paseoShare)}`} />}
-    </View>}
-  </Card>;
+  </View>;
 }
 
 type Kpi = {
@@ -212,21 +214,22 @@ const tokenFigure = (value: number | null) => value === null ? "—" : formatTok
 export function KpiTileGrid({ theme, tokenStats, width }: StatsProps & { width: number }) {
   const p = createLiveSpeedPalette(theme);
   const { totals, previous, speed } = tokenStats;
-  const recent = recentDays(tokenStats);
-  const columns = width >= 900 ? 4 : width >= 560 ? 3 : 2;
+  const recent = tokenStats.recent ?? recentDays(tokenStats);
+  const input = tokenInput(totals);
+  const columns = width >= 900 ? 4 : width >= 300 ? 2 : 1;
   const kpis: Kpi[] = [
-    { label: "总 Token", hues: ["amber", "orange"], icon: "Coins", pick: tokenTotal, format: tokenFigure },
-    { label: "↓ 输出（含思考）", hues: ["pink", "fuchsia"], icon: "PenLine", pick: (counts) => counts.output, format: tokenFigure },
-    { label: "缓存读取", hues: ["green", "teal"], icon: "Database", pick: (counts) => counts.cacheRead, format: tokenFigure },
-    { label: "缓存写入", hues: ["sky", "blue"], icon: "Database", pick: (counts) => counts.cacheWrite, format: tokenFigure },
-    { label: "↑ 新输入", hues: ["violet", "indigo"], icon: "ArrowUp", pick: (counts) => counts.input, format: tokenFigure },
-    { label: "缓存命中率", hues: ["lime", "green"], icon: "Target", pick: cacheHitRate, format: percent, ring: true },
+    { label: "总 Token", sub: `日均 ${formatTokens(tokenTotal(totals) / Number.parseInt(tokenStats.range))}`, hues: ["amber", "orange"], icon: "Coins", pick: tokenTotal, format: tokenFigure },
+    { label: "↓ 输出", sub: `含思考 ${formatTokens(totals.reasoning)}`, hues: ["pink", "fuchsia"], icon: "PenLine", pick: (counts) => counts.output, format: tokenFigure },
+    { label: "缓存读取", sub: `占输入 ${percent(share(totals.cacheRead, input))}`, hues: ["green", "teal"], icon: "Database", pick: (counts) => counts.cacheRead, format: tokenFigure },
+    { label: "缓存写入", sub: `占输入 ${percent(share(totals.cacheWrite, input))}`, hues: ["sky", "blue"], icon: "Database", pick: (counts) => counts.cacheWrite, format: tokenFigure },
+    { label: "↑ 新输入", sub: `每次调用 ${tokenFigure(share(totals.input, totals.calls))}`, hues: ["violet", "indigo"], icon: "ArrowUp", pick: (counts) => counts.input, format: tokenFigure },
+    { label: "缓存命中率", sub: `含缓存输入 ${formatTokens(input)}`, hues: ["lime", "green"], icon: "Target", pick: cacheHitRate, format: percent, ring: true },
     {
       label: "↓ 输出速率", hues: ["cyan", "blue"], icon: "Gauge", pick: outputSpeed, format: rate,
-      sub: `P50 ${rate(speed.p50)} · P90 ${rate(speed.p90)}`,
+      sub: `P50 ${speed.p50 === null ? "—" : formatRate(speed.p50)} · P90 ${speed.p90 === null ? "—" : formatRate(speed.p90)}`,
     },
     {
-      label: "模型调用次数", hues: ["orange", "red"], icon: "Repeat2", pick: (counts) => counts.calls,
+      label: width < 450 ? "调用次数" : "模型调用次数", sub: `均输入 ${tokenFigure(share(input, totals.calls))}`, hues: ["orange", "red"], icon: "Repeat2", pick: (counts) => counts.calls,
       format: (value) => value?.toLocaleString() ?? "—",
     },
   ];
@@ -239,12 +242,13 @@ export function KpiTileGrid({ theme, tokenStats, width }: StatsProps & { width: 
             const current = kpi.pick(totals);
             const main = hueColor(theme, kpi.hues[0]);
             return (
-              <Card theme={theme} key={kpi.label} compact style={{ flex: 1, gap: space.sm }}>
-                <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-                  {width >= 560 && <IconDisk theme={theme} icon={kpi.icon} hues={kpi.hues} size={24} />}
-                  <Text numberOfLines={2} style={[minor(theme), { flex: 1, fontWeight: "600" }]}>{kpi.label}</Text>
+              <Card theme={theme} key={kpi.label} compact style={[{ flex: 1, minWidth: 0, padding: width < 450 ? 10 : 14, gap: space.sm, borderWidth: 1, borderColor: withAlpha(main, 0.32) },
+                gradient(theme, [withAlpha(main, p.dark ? 0.22 : 0.12), withAlpha(hueColor(theme, kpi.hues[1]), 0.04)])]}>
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+                  <IconDisk theme={theme} icon={kpi.icon} hues={kpi.hues} size={width < 450 ? 20 : 24} />
+                  <Text style={[minor(theme), { flex: 1, fontSize: width < 450 ? 11 : 13, fontWeight: "600" }]}>{kpi.label}</Text>
+                  <DeltaChip theme={theme} current={current} previous={kpi.pick(previous)} />
                 </View>
-                <DeltaChip theme={theme} current={current} previous={kpi.pick(previous)} />
                 <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
                   <Text
                     numberOfLines={1}
@@ -260,7 +264,7 @@ export function KpiTileGrid({ theme, tokenStats, width }: StatsProps & { width: 
                     <Ring size={32} stroke={3.5} color={main} track={p.track} progress={current ?? 0} />
                   )}
                 </View>
-                {kpi.sub && <Text numberOfLines={1} style={minor(theme)}>{kpi.sub}</Text>}
+                {kpi.sub && <Text style={minor(theme)}>{kpi.sub}</Text>}
                 <Sparkline
                   values={recent.map((day) => day ? kpi.pick(day) : null)}
                   color={main}

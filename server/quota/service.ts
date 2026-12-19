@@ -3,7 +3,7 @@ import { chmod, lstat, mkdir, readFile, rename, unlink, writeFile } from "node:f
 import { join } from "node:path";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { z } from "zod";
-import { readQuotaRpc, type QuotaAccount, type QuotaSnapshot, type QuotaWindow } from "../../shared/quota";
+import { QUOTA_FRESH_MS, readQuotaRpc, type QuotaAccount, type QuotaSnapshot, type QuotaWindow } from "../../shared/quota";
 import { pluginDataDir } from "../data-dir";
 
 const MINUTE = 60_000;
@@ -124,22 +124,34 @@ function updatePoint(points: StoredPoint[], next: StoredPoint): StoredPoint {
   return next;
 }
 
-function trend(points: readonly StoredPoint[], latest: StoredPoint, now: number) {
+function windowDuration(id: string): number | null {
+  const period = id.split(":").at(-1)!;
+  if (/^(five_hour|5h)$/.test(period)) return 5 * HOUR;
+  if (/^(weekly(?:_.*)?|7d)$/.test(period)) return 168 * HOUR;
+  const seconds = /^(\d{1,9})s$/.exec(period);
+  return seconds && Number(seconds[1]) > 0 ? Number(seconds[1]) * 1000 : null;
+}
+
+function trend(points: readonly StoredPoint[], latest: StoredPoint, now: number, id: string) {
   const series = points.filter(point => point.id === latest.id);
   const previousInstance = series.findLastIndex(point => point.resetsAt !== latest.resetsAt);
+  const durationMs = windowDuration(id);
+  const reset = latest.resetsAt;
+  const start = reset !== null && durationMs ? Math.max(0, reset - durationMs) : null;
   const active = series.slice(previousInstance + 1).flatMap(({ at, pct }) => pct === null ? [] : [{ at, pct }]);
   let pacePctPerHour: number | null = null;
   let projectedDepleteAt: number | null = null;
 
-  if (latest.pct !== null && now - latest.at <= 6 * HOUR && (latest.resetsAt === null || now < latest.resetsAt)) {
+  if (latest.pct !== null && now - latest.at <= QUOTA_FRESH_MS && (latest.resetsAt === null || now < latest.resetsAt)) {
     let previousPct = latest.pct;
     for (let i = active.length - 2; i >= 0; i--) {
       const point = active[i];
       const elapsed = latest.at - point.at;
       if (elapsed > 6 * HOUR || point.pct > previousPct) break;
       previousPct = point.pct;
-      if (elapsed >= 30 * MINUTE && point.pct < latest.pct) {
-        pacePctPerHour = (latest.pct - point.pct) * HOUR / elapsed;
+      if (elapsed >= 30 * MINUTE) {
+        if (point.pct < latest.pct) pacePctPerHour = (latest.pct - point.pct) * HOUR / elapsed;
+        break;
       }
     }
     if (pacePctPerHour !== null && latest.pct < 100 && latest.resetsAt !== null) {
@@ -148,7 +160,28 @@ function trend(points: readonly StoredPoint[], latest: StoredPoint, now: number)
     }
   }
 
-  return { history: active.slice(-60), pacePctPerHour, projectedDepleteAt };
+  const fresh = now - latest.at <= QUOTA_FRESH_MS && (reset === null || now < reset);
+  const used = latest.pct;
+  const pace = start !== null && durationMs && reset && reset > now
+    ? Math.max(0, Math.min(1, (now - start) / durationMs)) : null;
+  let projectedPct: number | null = null;
+  if (durationMs && durationMs > 24 * HOUR) {
+    pacePctPerHour = projectedDepleteAt = null;
+    if (fresh && start !== null && reset && used !== null && latest.at - start >= durationMs / 10) {
+      const estimate = used * durationMs / (latest.at - start);
+      if (estimate > 100 && used < 100) projectedDepleteAt = Math.round(start + durationMs * 100 / estimate);
+      else if (used < 100) projectedPct = estimate;
+    }
+  } else if (reset && pacePctPerHour && used !== null && used < 100 && !projectedDepleteAt) {
+    projectedPct = Math.min(100, used + pacePctPerHour * (reset - latest.at) / HOUR);
+  }
+  const history = active.length <= 60 ? active : Array.from({ length: 60 }, (_, i) => active[Math.round(i * (active.length - 1) / 59)]);
+  const tone: QuotaWindow["tone"] = !fresh || used === null ? "neutral" : used > 90 ? "danger" : used >= 70 ? "warning" : "ok";
+  const span: [number, number] = [start ?? history[0]?.at ?? latest.at, reset ?? now];
+  return { history, pacePctPerHour, projectedDepleteAt, projectedPct, readingAt: latest.at, span, durationMs, pace, tone,
+    alarm: fresh && (projectedDepleteAt !== null || (used ?? 0) >= 100),
+    ahead: fresh && pace !== null && (used ?? 0) > pace * 100 + 1 };
+
 }
 
 function toWindow(input: UsageWindow, points: StoredPoint[], at: number, now: number): QuotaWindow {
@@ -166,7 +199,7 @@ function toWindow(input: UsageWindow, points: StoredPoint[], at: number, now: nu
     usedPct: latest.pct,
     remainingPct: latest.pct === null ? null : Math.max(0, 100 - latest.pct),
     resetsAt: latest.resetsAt,
-    ...trend(points, latest, now),
+    ...trend(points, latest, now, input.id),
   };
 }
 
@@ -208,8 +241,12 @@ export class QuotaService {
         ...account,
         windows: account.windows.map(quota => {
           const expired = quota.resetsAt !== null && quota.resetsAt <= generatedAt;
-          const old = generatedAt - (quota.history.at(-1)?.at ?? generatedAt) > 6 * HOUR;
-          return expired || old ? { ...quota, pacePctPerHour: null, projectedDepleteAt: null } : quota;
+          const stale = expired || generatedAt - quota.readingAt > QUOTA_FRESH_MS;
+          const failed = account.status !== "available" || this.error !== null;
+          if (stale || (failed && quota.alarm)) {
+            return { ...quota, tone: "neutral" as const, ahead: false, alarm: false, pacePctPerHour: null, projectedDepleteAt: null, projectedPct: null };
+          }
+          return quota;
         }),
       })),
     };
@@ -292,7 +329,7 @@ export class QuotaService {
         fetchedAt,
         windows: held?.windows ?? [],
       };
-      if (status === "available" && (held?.status !== "available" || fetchedAt >= (held.fetchedAt ?? 0))) {
+      if (status === "available" && (!held?.windows.length || fetchedAt >= (held.fetchedAt ?? 0))) {
         const points = this.pointsByAccount.get(key) ?? [];
         const windows = new Map<string, QuotaWindow>();
         for (const raw of row.windows ?? []) {

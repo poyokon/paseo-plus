@@ -18,6 +18,14 @@ export const QuotaWindowSchema = z.object({
   resetsAt: nonNegInt.nullable(),
   pacePctPerHour: z.number().nonnegative().finite().nullable(),
   projectedDepleteAt: nonNegInt.nullable(),
+  span: z.tuple([nonNegInt, nonNegInt]),
+  durationMs: nonNegInt.nullable(),
+  pace: z.number().min(0).max(1).nullable(),
+  ahead: z.boolean(),
+  tone: z.enum(["ok", "warning", "danger", "neutral"]),
+  alarm: z.boolean(),
+  projectedPct: pctSchema.nullable(),
+  readingAt: nonNegInt,
   history: z.array(QuotaHistoryPointSchema).max(60),
 });
 export type QuotaWindow = z.infer<typeof QuotaWindowSchema>;
@@ -49,3 +57,11 @@ export const readQuotaRpc = defineRpc({
   }),
   output: QuotaSnapshotSchema,
 });
+
+export const QUOTA_FRESH_MS = 15 * 60_000;
+export type QuotaTone = QuotaWindow["tone"];
+
+export function currentReading(account: QuotaAccount, quota: QuotaWindow, now: number) {
+  return account.status === "available" && now - quota.readingAt <= QUOTA_FRESH_MS
+    && (quota.resetsAt === null || quota.resetsAt > now);
+}

@@ -90,6 +90,7 @@ export const TokenStatsSnapshotSchema = z.object({
   totals: TokenCountsSchema,
   previous: TokenCountsSchema,
   allTime: TokenCountsSchema,
+  recent: z.array(TokenDaySchema).length(14).optional(),
   daily: z.array(TokenDaySchema).max(90),
   hours: z.array(nonNegInt).length(24),
   models: z.array(TokenRowSchema).max(25),

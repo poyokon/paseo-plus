@@ -292,3 +292,36 @@ test("registers the locked RPC and provides a close callback", async () => {
   assert.match(snapshot.error ?? "", /不支持/);
   await close();
 });
+
+test("weekly pace forecasts and failed or stale reads cannot raise alarms", async t => {
+  const { service, advance } = await fixture(t);
+  const row = reading(60, START + 84 * HOUR, START);
+  row.windows[0].id = "weekly";
+  const paseo = host(() => ({ providers: [row] }));
+  const initial = (await service.read(paseo)).accounts[0].windows[0];
+  assert.equal(initial.pace, 0.5);
+  assert.equal(initial.ahead, true);
+  assert.equal(initial.alarm, true);
+  assert.equal(initial.projectedDepleteAt, START + 56 * HOUR);
+  assert.deepEqual(initial.span, [START - 84 * HOUR, START + 84 * HOUR]);
+  advance(MINUTE);
+  const failed = (await service.read(host(() => { throw new Error(); }), true)).accounts[0].windows[0];
+  assert.equal(failed.alarm, false);
+  assert.equal(failed.readingAt, START);
+  advance(15 * MINUTE);
+  const stale = (await service.read(paseo, true)).accounts[0].windows[0];
+  assert.equal(stale.tone, "neutral");
+  assert.equal(stale.projectedDepleteAt, null);
+  assert.equal(stale.alarm, false);
+});
+
+test("pace below budget projects to reset without an alarm", async t => {
+  const { service } = await fixture(t);
+  const row = reading(25, START + 84 * HOUR);
+  row.windows[0].id = "weekly_model";
+  const snapshot = QuotaSnapshotSchema.parse(await service.read(host(() => ({ providers: [row] }))));
+  const quota = snapshot.accounts[0].windows[0];
+  assert.equal(quota.projectedPct, 50);
+  assert.equal(quota.ahead, false);
+  assert.equal(quota.alarm, false);
+});

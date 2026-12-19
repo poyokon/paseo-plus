@@ -1,11 +1,16 @@
-import { quotaRisk, quotaSummary } from "./quota-summary";
-import { Badge, Button, SectionHeader, row } from "../ui/primitives";
+import { t } from "../../shared/stats-text";
+import { Ping } from "./live-rate";
+import { aria, gradient, hue, isDarkTheme, radius, withAlpha, type Hue } from "../observatory/kit";
+import { trackFor } from "../observatory/stats-common";
+import { currentReading, type QuotaTone } from "../../shared/quota";
+
+import { Button, SectionHeader } from "../ui/primitives";
 import type { PluginTheme } from "@getpaseo/plugin";
-import { Icon, ProviderIcon } from "@getpaseo/plugin/client/ui";
+import { ProviderIcon } from "@getpaseo/plugin/client/ui";
 import { useEffect, useState } from "react";
 import { Text, View } from "react-native";
 import type { QuotaAccount, QuotaSnapshot, QuotaWindow } from "../../shared/quota";
-import { formatRate, providerColor } from "./format";
+import { formatClock, formatRate, providerColor } from "./format";
 import { createLiveSpeedPalette, type LiveSpeedPalette } from "./palette";
 
 type QuotaCardProps = {
@@ -40,81 +45,82 @@ function windowLabel(quota: QuotaWindow): string {
   return "额度窗口";
 }
 
-function QuotaWindowRow({ quota, theme, now, palette }: {
-  quota: QuotaWindow;
-  theme: PluginTheme;
-  now: number;
-  palette: LiveSpeedPalette;
-}) {
-  const { usedPct, resetsAt, projectedDepleteAt, history } = quota;
-  const colors = theme.colors;
-  const danger = palette.danger;
-  const warning = palette.warning;
-  const normal = palette.positive;
-  const risk = quotaRisk(quota);
-  const color = risk ? danger : usedPct === null ? colors.foregroundMuted : usedPct >= 75 ? warning : normal;
-  const usedLabel = usedPct === null ? "用量未知" : `已用 ${formatRate(usedPct)}%`;
-  const label = windowLabel(quota);
-  const untilReset = resetsAt === null ? null : resetsAt - now;
-  const untilDeplete = projectedDepleteAt === null ? null : projectedDepleteAt - now;
-  const depletion = untilDeplete === null || untilReset === null || untilReset <= 0 || untilDeplete >= untilReset
-    ? null
-    : untilDeplete > 0
-      ? `按当前速率预计 ${timeLeft(untilDeplete)}后耗尽`
-      : "按上次采样速率预计已耗尽，请刷新确认";
 
-  return (
-    <View style={{ gap: 5, borderTopWidth: 1, borderTopColor: palette.divider, paddingTop: 8 }}>
-      <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 6 }}>
-        <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", flexShrink: 1, gap: 6 }}>
-          <Text style={{ color: colors.foreground, flexShrink: 1, fontSize: 12, fontWeight: "600" }}>{label}</Text>
-          {risk && <Badge theme={theme} label={risk} tone="danger" />}
-        </View>
-        <Text style={{ color, fontSize: 12, fontVariant: ["tabular-nums"], marginLeft: "auto" }}>{usedLabel}</Text>
-      </View>
-      <View
-        accessibilityRole={usedPct === null ? undefined : "progressbar"}
-        accessibilityLabel={`${label}，${usedLabel}`}
-        accessibilityValue={usedPct === null ? undefined : { min: 0, max: 100, now: Math.min(100, Math.round(usedPct)), text: usedLabel }}
-        style={{ height: 5, borderRadius: 3, overflow: "hidden", backgroundColor: palette.track }}
-      >
-        {usedPct !== null && (
-          <View style={{ height: "100%", width: `${Math.min(100, usedPct)}%`, borderRadius: 3, backgroundColor: color }} />
-        )}
-      </View>
-      <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-        <Text style={{ color: colors.foregroundMuted, fontSize: 12, flexShrink: 1 }}>
-          {untilReset === null ? "重置时间未知" : untilReset > 0 ? `${timeLeft(untilReset)}后重置` : "已到重置时间，等待下次采样"}
-        </Text>
-        {history.length >= 2 && (
-          <View
-            accessible
-            accessibilityLabel={`用量走势，${history.length} 个采样点`}
-            style={{
-              flexDirection: "row", alignItems: "flex-end", gap: history.length > 30 ? 0.5 : 1,
-              height: 16, width: 88,
-            }}
-          >
-            {history.map(({ at, pct }, index) => (
-              <View key={`${at}-${index}`} style={{
-                flex: 1, height: Math.max(1, Math.min(100, pct) * 0.16), borderRadius: 1,
-                backgroundColor: color, opacity: 0.38 + 0.52 * index / (history.length - 1),
-              }} />
-            ))}
-          </View>
-        )}
-      </View>
-      {depletion && (
-        <View style={{
-          flexDirection: "row", alignItems: "center", gap: 5,
-          padding: 6, borderRadius: 6, backgroundColor: palette.dangerSoft,
-        }}>
-          <Icon name="TriangleAlert" size={12} color={danger} />
-          <Text style={{ color: danger, fontSize: 12, flexShrink: 1 }}>{depletion}</Text>
-        </View>
-      )}
+const toneHues: Record<QuotaTone, Hue> = { ok: "green", warning: "amber", danger: "red", neutral: "gray" };
+const toneStops: Record<QuotaTone, readonly [Hue, Hue]> = { ok: ["teal", "green"], warning: ["amber", "orange"], danger: ["orange", "red"], neutral: ["gray", "gray"] };
+function QuotaBar({ theme, quota, reset, stale }: { theme: PluginTheme; quota: QuotaWindow; reset: boolean; stale: boolean }) {
+  const used = Math.min(100, Math.max(0, quota.usedPct ?? 0)), tone: QuotaTone = reset || stale ? "neutral" : quota.tone;
+  const pace = reset ? null : quota.pace, ahead = pace !== null && quota.ahead && !stale;
+  const marker = <View style={{ width: 4, height: 18, alignItems: "center" }}>
+    {ahead ? <View style={{ position: "absolute", top: -2, width: 10, height: 22 }}><Ping size={14} color={hue(theme, "red")} /></View> : null}
+    <View style={{ width: 4, height: 18, borderRadius: 2, borderWidth: 1, borderColor: isDarkTheme(theme) ? theme.colors.surface1 : theme.colors.surface0, backgroundColor: ahead ? hue(theme, "red") : theme.colors.foreground }} />
+  </View>;
+  const label = t("已用 {value1}%{value2}", { value1: Math.round(used), value2: pace !== null ? t("，节奏刻度 {value1}%{value2}", { value1: Math.round(pace * 100), value2: ahead ? "，超前于节奏" : "" }) : "" });
+  return <View accessibilityRole="progressbar" accessibilityLabel={label} {...aria({ valuenow: String(Math.round(used)), valuemin: "0", valuemax: "100" })} style={{ height: 18, justifyContent: "center" }}>
+    <View style={{ height: 10, borderRadius: 5, backgroundColor: trackFor(theme), overflow: "hidden" }}>
+      {used > 0 ? <View style={[{ width: `${Math.max(2, used)}%`, height: 10, borderRadius: 5, opacity: reset ? 0.35 : 1 }, gradient(theme, toneStops[tone], { angle: 90 })]} /> : null}
     </View>
-  );
+    {pace !== null ? <View style={{ position: "absolute", top: 0, left: `${pace * 100}%`, marginLeft: -2 }}>{marker}</View> : null}
+  </View>;
+}
+
+function Dots({ from, to, color, size = 2.5, spacing = 6 }: { from: [number, number]; to: [number, number]; color: string; size?: number; spacing?: number }) {
+  const length = Math.hypot(to[0] - from[0], to[1] - from[1]), count = Math.max(2, Math.floor(length / spacing));
+  return <>{Array.from({ length: count }, (_, index) => { const t = index / (count - 1); return <View key={index} style={{ position: "absolute", width: size, height: size, borderRadius: size / 2, backgroundColor: color,
+    left: from[0] + (to[0] - from[0]) * t - size / 2, bottom: from[1] + (to[1] - from[1]) * t - size / 2 }} />; })}</>;
+}
+
+function QuotaSpark({ theme, quota, now, width, live, stale, height = 54 }: { theme: PluginTheme; quota: QuotaWindow; now: number; width: number; live: boolean; stale: boolean; height?: number }) {
+  const [from, to] = quota.span, range = Math.max(1, to - from), plot = height - 4;
+  const tone: QuotaTone = live && !stale ? quota.tone : "neutral", color = hue(theme, toneHues[tone]), alarm = live && !stale && quota.alarm, red = hue(theme, "red");
+  const x = (at: number) => Math.min(width, Math.max(0, (at - from) / range * width)), y = (pct: number) => Math.min(1, Math.max(0, pct / 100)) * plot;
+  const points = quota.history.map(({ at, pct }, i, series) => [at, pct, i > 0 && at - series[i-1].at > Math.max(900_000, range / 30)] as const), last = points.at(-1);
+  const ends = points.map(([at], index) => { const next = points[index + 1]; return next && !next[2] ? x(next[0]) : index === points.length - 1 && live ? Math.max(x(at) + 2, x(Math.min(now, to))) : x(at) + 2; });
+  const tip: [number, number] | null = last ? [ends.at(-1)!, y(last[1])] : null;
+  const target: [number, number] | null = !live || stale ? null : quota.projectedDepleteAt !== null
+    ? [x(quota.projectedDepleteAt), y(100)] : quota.projectedPct !== null ? [width, y(quota.projectedPct)] : null;
+  return <View accessibilityElementsHidden importantForAccessibility="no-hide-descendants" style={{ width, height }}>
+    <View style={{ position: "absolute", left: 0, top: 0, width, height, borderRadius: radius.md, backgroundColor: withAlpha(color, isDarkTheme(theme) ? 0.1 : 0.06), overflow: "hidden" }}>
+      {quota.durationMs !== null && live ? <Dots from={[0, 0]} to={[width, plot]} color={withAlpha(theme.colors.foregroundMuted, 0.45)} size={2} spacing={7} /> : null}
+      {points.map(([at, pct], index) => <View key={at} style={{ position: "absolute", bottom: 0, left: x(at), width: Math.max(2, ends[index]! - x(at)), height: Math.max(2, y(pct)),
+        backgroundColor: withAlpha(color, 0.2), borderTopWidth: 2, borderTopColor: color }} />)}
+      {live && now >= from && now <= to ? <View style={{ position: "absolute", top: 0, bottom: 0, left: x(now), width: 1, backgroundColor: withAlpha(theme.colors.foregroundMuted, 0.5) }} /> : null}
+      {tip && target ? <Dots from={tip} to={target} color={alarm ? red : stale ? withAlpha(theme.colors.foregroundMuted, 0.6) : color} /> : null}
+    </View>
+    {tip ? <View style={{ position: "absolute", left: tip[0] - 5, bottom: tip[1] - 5, width: 10, height: 10, alignItems: "center", justifyContent: "center" }}>
+      <Ping size={10} color={red} active={alarm} /><View style={{ width: 7, height: 7, borderRadius: 4, backgroundColor: alarm ? red : color }} />
+    </View> : null}
+  </View>;
+}
+
+function QuotaWindowRow({ quota, theme, now, compact, current }: {
+  quota: QuotaWindow; theme: PluginTheme; now: number; compact: boolean; current: boolean;
+}) {
+  const reset = quota.resetsAt !== null && quota.resetsAt <= now;
+  const color = current ? toneHues[quota.tone] : "gray";
+  const until = quota.resetsAt === null ? "重置时间未知" : reset ? "重置后等待读数" : timeLeft(quota.resetsAt - now) + "后重置";
+  const method = (quota.durationMs ?? 0) > 86_400_000 ? "按本期节奏" : "按近期速度";
+  const forecast = !current ? null : (quota.usedPct ?? 0) >= 100 ? "额度已用完"
+    : quota.projectedDepleteAt !== null ? method + "，预计" + (quota.projectedDepleteAt > now ? timeLeft(quota.projectedDepleteAt - now) + "后用完" : "已用完")
+    : quota.projectedPct !== null ? method + "，重置时约 " + Math.round(quota.projectedPct) + "%" : null;
+  return <View style={[{ flexGrow: 1, flexBasis: compact ? "100%" : 330, minWidth: 0, padding: 12, gap: 6,
+    borderRadius: 14, borderWidth: 1, borderColor: hue(theme, current && quota.alarm ? "red" : color, "line") },
+    gradient(theme, [withAlpha(hue(theme, color), 0.12), withAlpha(hue(theme, color), 0.02)])]}>
+    <View style={{ flexDirection: "row", alignItems: "center", gap: 12 }}>
+      <View style={{ flex: 1, minWidth: 0, gap: 5 }}>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+          <Text style={{ flexGrow: 1, flexShrink: 1, color: theme.colors.foreground, fontWeight: "700" }}>{windowLabel(quota)}</Text>
+          <Text style={{ fontSize: 21, fontWeight: "900", color: hue(theme, color, "text") }}>{quota.usedPct === null ? "—" : Math.round(quota.usedPct) + "%"}</Text>
+        </View>
+        <QuotaBar theme={theme} quota={quota} reset={reset} stale={!current} />
+        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>{until}</Text>
+      </View>
+      <QuotaSpark theme={theme} quota={quota} live={!reset} stale={!current} now={now} width={compact ? 78 : 110} />
+    </View>
+    <Text style={{ fontSize: 12, color: current && quota.alarm ? hue(theme, "red", "text") : theme.colors.foregroundMuted }}>
+      {forecast ? forecast + " · " : ""}{current ? "读数 " : "旧读数 "}{new Date(quota.readingAt).toLocaleDateString()} {formatClock(quota.readingAt)}
+    </Text>
+  </View>;
 }
 
 function AccountCard({ account, theme, compact, now, palette }: {
@@ -125,17 +131,14 @@ function AccountCard({ account, theme, compact, now, palette }: {
   palette: LiveSpeedPalette;
 }) {
   const colors = theme.colors;
-  const statusColor = account.status === "available" ? palette.positive
-    : account.status === "error" ? palette.danger : colors.foregroundMuted;
-  const atRisk = account.windows.some((quota) => quotaRisk(quota) !== null);
+  const [expanded, setExpanded] = useState(false);
+  const statusColor = account.status === "available" ? colors.foregroundMuted : hue(theme, "amber", "text");
+  const summary = account.windows.filter(item => item.summary);
+  const primary = summary.length ? summary : account.windows.slice(0, 1);
+  const fold = compact && primary.length < account.windows.length;
+  const shown = fold && !expanded ? primary : account.windows;
   return (
-    <View style={{
-      flexGrow: compact ? 0 : 1, flexBasis: compact ? "auto" : 275, minWidth: 0,
-      borderRadius: 8,
-      borderLeftWidth: atRisk ? 3 : 1,
-      borderLeftColor: atRisk ? palette.danger : palette.divider,
-      backgroundColor: colors.surface0, padding: compact ? 12 : 14, gap: 8,
-    }}>
+    <View style={{ gap: 8 }}>
       <View style={{ flexDirection: "row", alignItems: "center", gap: 7, flexWrap: "wrap" }}>
         <ProviderIcon provider={account.providerId} size={16} color={providerColor(account.providerId, palette.dark)} />
         <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: "700", flexShrink: 1 }}>{account.source}</Text>
@@ -153,9 +156,10 @@ function AccountCard({ account, theme, compact, now, palette }: {
           <Text style={{ color: statusColor, fontSize: 12 }}>{statusLabels[account.status]}</Text>
         </View>
       </View>
-      {account.windows.map(quota => (
-        <QuotaWindowRow key={quota.id} quota={quota} theme={theme} now={now} palette={palette} />
-      ))}
+      <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>{shown.map(quota => (
+        <QuotaWindowRow key={quota.id} quota={quota} theme={theme} now={now} compact={compact} current={currentReading(account, quota, now)} />
+      ))}</View>
+      {fold && <Button theme={theme} size="sm" variant="ghost" expanded={expanded} label={expanded ? "收起" : "更多模型窗口"} onPress={() => setExpanded(!expanded)} />}
       {account.windows.length === 0 && (
         <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>暂无额度窗口</Text>
       )}
@@ -164,12 +168,9 @@ function AccountCard({ account, theme, compact, now, palette }: {
 }
 
 export function QuotaCard({ theme, compact, snapshot, loading, onRefresh }: QuotaCardProps) {
-  const [expanded, setExpanded] = useState(false);
   const [clock, setClock] = useState(Date.now);
   const accounts = snapshot?.accounts ?? [];
-  const { atRisk, unavailable, highest } = quotaSummary(accounts);
-  const showDetails = expanded || (!compact && accounts.length <= 2);
-  const hasCountdown = accounts.some(account => account.windows.some(quota => quota.resetsAt !== null));
+  const hasCountdown = accounts.length > 0;
   useEffect(() => {
     if (!hasCountdown) return;
     const timer = setInterval(() => setClock(Date.now()), 30_000);
@@ -180,7 +181,7 @@ export function QuotaCard({ theme, compact, snapshot, loading, onRefresh }: Quot
   const palette = createLiveSpeedPalette(theme);
   const refreshing = loading || snapshot?.refreshing === true;
   const error = snapshot?.error;
-  const now = Math.max(clock, snapshot?.generatedAt ?? 0);
+  const now = Math.max(clock, Date.now());
 
   return (
     <View style={{ gap: 8 }}>
@@ -193,20 +194,10 @@ export function QuotaCard({ theme, compact, snapshot, loading, onRefresh }: Quot
           {refreshing ? "正在读取额度…" : "暂无 Provider 额度数据"}
         </Text>
       )}
-      {(compact || accounts.length > 2) && accounts.length > 0 && (
-        <View style={row}>
-          <Button theme={theme} size="sm" label={`${accounts.length} 个账号`}
-            icon={expanded ? "ChevronUp" : "ChevronDown"} expanded={expanded}
-            onPress={() => setExpanded(open => !open)} />
-          <Badge theme={theme} label={highest === null ? "用量未知" : `最高已用 ${formatRate(highest)}%`} />
-          {atRisk > 0 && <Badge theme={theme} tone="danger" label={`${atRisk} 个账号额度紧张`} />}
-          {unavailable > 0 && <Badge theme={theme} tone="warning" label={`${unavailable} 个账号不可用`} />}
-        </View>
-      )}
-      {accounts.length > 0 && showDetails && (
-        <View style={{ flexDirection: compact ? "column" : "row", flexWrap: compact ? "nowrap" : "wrap", gap: 8 }}>
+      {accounts.length > 0 && (
+        <View style={{ gap: 14 }}>
           {accounts.map(account => (
-            <AccountCard key={account.key} account={account} theme={theme} compact={compact} palette={palette} now={now} />
+            <AccountCard key={account.key} account={error ? { ...account, status: "error" } : account} theme={theme} compact={compact} palette={palette} now={now} />
           ))}
         </View>
       )}

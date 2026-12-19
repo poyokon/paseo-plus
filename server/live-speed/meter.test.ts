@@ -3712,3 +3712,26 @@ for (const changed of [false, true]) {
     assert.deepEqual(events, ["begin 1", "end 1", ...(changed ? ["begin 2", "end 2"] : []), "closed"]);
   });
 }
+
+test("native arrivals preserve accounting but cannot inflate chart scale or peak", () => {
+  const now = Date.parse("2026-12-01T12:00Z");
+  const ledger = new ledgerMod.UnifiedSpeedLedger(now);
+  const call = { key: "untimed", agentId: null, provider: "codex", source: "native-log" as const,
+    sessionId: "sample", parentSessionId: null, model: "sample", start: null, at: now - 2000,
+    input: 100, cacheRead: 0, cacheWrite: 0, output: 25000 };
+  ledger.upsertCall(call, now);
+  ledger.upsertCall({ ...call, key: "timed", start: now - 7000, output: 100 }, now);
+  const check = () => {
+    const snapshot = ledger.buildSnapshot(now, 30, []);
+    const bucket = snapshot.buckets.find(item => item.arrivalTokens);
+    assert.equal(bucket?.outputTokens, 25100);
+    assert.equal(bucket?.measuredTokens, 100);
+    assert.equal(bucket?.arrivalTokens, 25000);
+    assert.equal(snapshot.peak?.outputPerSec, 10);
+  };
+  check();
+  ledger.upsertCall({ ...call, key: "later", at: now + 5000 }, now + 5000);
+  check();
+  ledger.upsertCall({ ...call, start: now - 6000, output: 60 }, now);
+  assert.equal(ledger.buildSnapshot(now, 30, []).peak?.outputPerSec, 16);
+});
