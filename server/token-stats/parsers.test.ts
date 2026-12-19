@@ -930,7 +930,9 @@ test("OpenCode SQLite cursor watermark prevents re-reading historical rows on WA
 
   // Persisted watermark survives restart and only reads newly inserted messages.
   const restarted = new TokenLogIngester({ roots });
-  restarted.importState(JSON.parse(JSON.stringify(ingester.exportState())));
+  const checkpoint = ingester.exportState();
+  assert.deepEqual(Object.keys(checkpoint.files[0]!.parserState).sort(), ["sessionId", "source"]);
+  restarted.importState(JSON.parse(JSON.stringify(checkpoint)));
   db.prepare("INSERT INTO message VALUES (?, ?, ?, ?, ?)").run(
     "msg-2",
     "ses-1",

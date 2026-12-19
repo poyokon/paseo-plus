@@ -1537,7 +1537,11 @@ export interface TokenLogScanResult {
 
 export interface TokenLogIngesterState {
   version: 1;
-  files: Cursor[];
+  files: Array<Omit<Cursor, "parserState"> & {
+    parserState: Pick<TokenParserState, "source" | "sessionId"> & Partial<Omit<TokenParserState, "open">> & {
+      open?: (Omit<NativeLogCall, "cwd"> & { cwd?: string }) | null;
+    };
+  }>;
   claudeCalls: ParsedTokenCall[];
 }
 
@@ -1569,11 +1573,41 @@ export class TokenLogIngester {
   }
 
   exportState(): TokenLogIngesterState {
-    return structuredClone({
+    return {
       version: 1,
-      files: Array.from(this.files.values()),
-      claudeCalls: Array.from(this.claudeCalls.values()),
-    });
+      files: Array.from(this.files.values(), (file) => {
+        if (file.offset < file.size || file.partial) return structuredClone(file);
+        const { source, sessionId, parentSessionId, cwd, model, effort, agyLeadingSystem,
+          inputAt, lastTotal, lastCountTotal, pendingRecord, open, openInputAt } = file.parserState;
+        const keepOpen = open && (source === "antigravity" || source === "codex");
+        const compactOpen: NonNullable<TokenLogIngesterState["files"][number]["parserState"]["open"]> | null =
+          keepOpen ? { ...open } : null;
+        if (compactOpen?.cwd === cwd) delete compactOpen.cwd;
+        return {
+          ...file,
+          ...(file.opencodeCursor && { opencodeCursor: structuredClone(file.opencodeCursor) }),
+          parserState: {
+            source, sessionId,
+            ...(parentSessionId && { parentSessionId }),
+            ...(cwd && { cwd }),
+            ...(model && { model }),
+            ...(effort && { effort }),
+            ...(source === "antigravity" && agyLeadingSystem !== undefined && { agyLeadingSystem }),
+            ...((source === "codex" || source === "claude") && inputAt !== null && { inputAt }),
+            ...(source === "codex" && {
+              ...(lastTotal !== null && { lastTotal }),
+              ...(lastCountTotal != null && { lastCountTotal }),
+            }),
+            ...(compactOpen && {
+              open: compactOpen,
+              openInputAt,
+              ...(pendingRecord && { pendingRecord }),
+            }),
+          },
+        };
+      }),
+      claudeCalls: structuredClone([...this.claudeCalls.values()]),
+    };
   }
 
   importState(snapshot: unknown): void {
@@ -1583,7 +1617,19 @@ export class TokenLogIngester {
       file && typeof file.path === "string" && typeof file.fileId === "string" &&
       Number.isSafeInteger(file.offset) && file.offset >= 0 && file.offset <= file.size &&
       file.parserState?.source === file.source);
-    this.files = new Map(structuredClone(files).map((file) => {
+    this.files = new Map(structuredClone(files).map((snapshot): [string, Cursor] => {
+      const file: Cursor = {
+        ...snapshot,
+        parserState: {
+          ...createTokenParserState(snapshot.source, snapshot.path),
+          agyLeadingSystem: undefined,
+          parentSessionId: null,
+          ...snapshot.parserState,
+          open: snapshot.parserState.open
+            ? { ...snapshot.parserState.open, cwd: snapshot.parserState.open.cwd ?? snapshot.parserState.cwd ?? "" }
+            : null,
+        },
+      };
       const opencodeCursor = sanitizeOpenCodeWatermark(file.opencodeCursor);
       if (opencodeCursor) file.opencodeCursor = opencodeCursor;
       else delete file.opencodeCursor;
