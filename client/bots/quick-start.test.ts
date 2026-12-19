@@ -14,6 +14,7 @@ const loadBotPicker = compileTsx("./quick-start.tsx", import.meta.url);
 
 function renderBotPicker(compact: boolean, composer = false) {
   const renderer = createTestRenderer();
+  const layout = { compact };
   const entry: Record<string, unknown> = {};
   const calls: string[] = [];
   const draft = { context: "new-workspace", prompt: "Desktop draft", setPrompt: (text: string) => { draft.prompt = text; } };
@@ -44,13 +45,13 @@ function renderBotPicker(compact: boolean, composer = false) {
   };
   loadBotPicker(entry, id => modules[id]);
   renderer.render({ type: composer ? entry.BotComposer : entry.BotShortcuts, key: null,
-    props: { launcher, host: { id: "host" }, layout: { compact }, theme: baseTheme } });
+    props: { launcher, host: { id: "host" }, layout, theme: baseTheme } });
   const nodes = (type: string) => findAll(renderer.getTree(), node => {
     if (node.type === "TextInput") return type === (node.props.multiline ? "TextInput" : "SearchField");
     return node.type === type;
   });
   function press(label: string) {
-    const button = [...nodes("Button"), ...nodes("Pressable")].find(n => (n.props.label ?? n.props.title ?? n.props.accessibilityLabel) === label);
+    const button = [...nodes("Button"), ...nodes("Pressable")].find(n => (n.props.label || n.props.title || n.props.accessibilityLabel) === label);
     assert.ok(button && !button.props.disabled);
     (button.props.onPress as () => void)();
     renderer.rerender();
@@ -64,7 +65,7 @@ function renderBotPicker(compact: boolean, composer = false) {
   const select = (id = "a", label = "Avery") =>
     (picker().onSelect as (input: { item: { id: string; label: string } }) => void | Promise<void>)({ item: { id, label } });
   const send = () => nodes("Pressable").find(n => n.props.accessibilityLabel === "仅发送文字给 Avery")!;
-  return { nodes, press, input, search, select, send, calls, draft, transport, renderer, store, launcher, unmount: () => cleanup?.(), text: () => collectText(renderer.getTree()) };
+  return { layout, nodes, press, input, search, select, send, calls, draft, transport, renderer, store, launcher, unmount: () => cleanup?.(), text: () => collectText(renderer.getTree()) };
 }
 
 const settle = () => new Promise<void>(resolve => setImmediate(resolve));
@@ -159,8 +160,8 @@ test("mobile search empty state and collapse", () => {
 
 test("unavailable stores hide both entries", () => {
   for (const state of ["offline", "other", "empty"]) {
-    for (const composer of [false, true]) {
-      const ui = renderBotPicker(false, composer);
+    for (const [compact, composer] of [[false, false], [false, true], [true, false]]) {
+      const ui = renderBotPicker(compact, composer);
       if (state === "offline") ui.store.error = "offline";
       if (state === "other") ui.store.hostId = "other";
       if (state === "empty") ui.store.bots = [];
@@ -224,4 +225,71 @@ test("failed navigation after success produces one receipt and clears selection"
   ui.renderer.rerender();
   assert.deepEqual(ui.calls, ["ensure:a", "Desktop draft", "文字已发送，请从侧栏打开 Bot 会话"]);
   assert.equal(ui.nodes("Combobox").length, 1);
+});
+
+test("switching from a compact draft to the desktop shortcut can only open a conversation", async () => {
+  const ui = renderBotPicker(true);
+  ui.press("写给 Bot");
+  ui.press("选择 Avery");
+  ui.input("TextInput", "Private draft");
+  ui.layout.compact = false;
+  ui.renderer.rerender();
+  await ui.select("b", "Blair");
+  assert.deepEqual(ui.calls, ["ensure:b", "open:b"]);
+});
+
+test("compact search and expandable text clear independently", () => {
+  const ui = renderBotPicker(true);
+  ui.press("写给 Bot");
+  ui.input("SearchField", "engineering");
+  ui.press("清空搜索");
+  assert.equal(ui.nodes("Avatar").length, 2);
+  ui.press("选择 Avery");
+  const height = () => (ui.nodes("TextInput")[0].props.style as { height: number }).height;
+  const initial = height();
+  ui.input("TextInput", "long draft\nsecond line\nthird line");
+  ui.press("展开");
+  assert.ok(height() > initial);
+  ui.input("TextInput", "short");
+  ui.input("TextInput", "first\nsecond");
+  assert.equal(height(), initial);
+  ui.press("清空 Bot 消息");
+  assert.equal(ui.send().props.disabled, true);
+  assert.equal(ui.draft.prompt, "Desktop draft");
+});
+
+test("switching actions clears selection and filter but keeps independently written text", () => {
+  const ui = renderBotPicker(true);
+  ui.press("写给 Bot");
+  ui.input("SearchField", "engineering");
+  ui.press("选择 Blair");
+  ui.input("TextInput", "   ");
+  assert.equal(ui.nodes("Pressable").find(n => n.props.accessibilityLabel === "仅发送文字给 Blair")!.props.disabled, true);
+  ui.input("TextInput", "Keep me");
+  ui.press("Bot 会话");
+  assert.equal(ui.nodes("Avatar").length, 2);
+  assert.equal(ui.nodes("SearchField")[0].props.value, "");
+  assert.match(ui.text(), /打开/);
+  ui.press("写给 Bot");
+  assert.match(ui.text(), /选择/);
+  ui.press("选择 Avery");
+  assert.equal(ui.nodes("TextInput")[0].props.value, "Keep me");
+  assert.deepEqual(ui.calls, []);
+});
+
+test("sending locks cancellation, reselection and action switching", async () => {
+  for (const compact of [true, false]) {
+    const ui = compact ? renderBotPicker(true) : withRecipient();
+    if (compact) {
+      ui.press("写给 Bot");
+      ui.press("选择 Avery");
+      ui.input("TextInput", "Mobile");
+    } else assert.match(ui.text(), /回车新建普通会话/);
+    ui.press("仅发送文字给 Avery");
+    const buttons = [...ui.nodes("Pressable"), ...ui.nodes("Button")];
+    for (const label of compact ? ["重选", "写给 Bot", "Bot 会话"] : ["取消选择 Bot"]) {
+      assert.equal(buttons.find(n => (n.props.label || n.props.accessibilityLabel) === label)?.props.disabled, true);
+    }
+    await settle();
+  }
 });
