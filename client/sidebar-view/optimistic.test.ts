@@ -110,6 +110,27 @@ test("archive commits after Coyote Time and rolls back cleanly on daemon error o
     assert.equal(controller.getState().pendingArchives.has("ws:hang"), false);
     assert.equal(notices.length, 2);
     assert.match(notices[1].message, /超时/);
+
+    // 3. Controller revive restores emit after dispose (StrictMode / remount safety)
+    controller.dispose();
+    controller.revive();
+    let revivedStateSeen = false;
+    const revivedController = createOptimisticWorkspaceController<{ key: string }>({
+      coyoteTimeMs: 40,
+      commitPin: async () => {},
+      commitArchive: async () => ({ error: null }),
+      onChange: (state) => {
+        if (state.pendingArchives.has("ws:revived")) {
+          revivedStateSeen = true;
+        }
+      },
+    });
+    revivedController.dispose();
+    revivedController.revive();
+    revivedController.queueArchive({ key: "ws:revived" }, "Revived WS");
+    assert.equal(revivedStateSeen, true);
+    revivedController.undoArchive("ws:revived");
+    revivedController.dispose();
   } finally {
     controller.dispose();
   }
@@ -283,7 +304,9 @@ test("classifySidebarEmptyState avoids vacuously-true offline states on empty ho
     classifySidebarEmptyState({
       hosts: [],
       unreadCount: 0,
+      pendingCount: 0,
       runningCount: 0,
+      factoryTaskCount: 0,
       recentCount: 0,
       pinnedCount: 0,
       mainGroupCount: 0,
@@ -297,7 +320,9 @@ test("classifySidebarEmptyState avoids vacuously-true offline states on empty ho
     classifySidebarEmptyState({
       hosts: [{ status: "connecting" }],
       unreadCount: 0,
+      pendingCount: 0,
       runningCount: 0,
+      factoryTaskCount: 0,
       recentCount: 0,
       pinnedCount: 0,
       mainGroupCount: 0,
@@ -311,7 +336,9 @@ test("classifySidebarEmptyState avoids vacuously-true offline states on empty ho
     classifySidebarEmptyState({
       hosts: [{ status: "offline" }],
       unreadCount: 0,
+      pendingCount: 0,
       runningCount: 0,
+      factoryTaskCount: 0,
       recentCount: 0,
       pinnedCount: 0,
       mainGroupCount: 0,
@@ -325,7 +352,9 @@ test("classifySidebarEmptyState avoids vacuously-true offline states on empty ho
     classifySidebarEmptyState({
       hosts: [{ status: "online" }],
       unreadCount: 0,
+      pendingCount: 0,
       runningCount: 0,
+      factoryTaskCount: 0,
       recentCount: 0,
       pinnedCount: 0,
       mainGroupCount: 0,
@@ -339,7 +368,9 @@ test("classifySidebarEmptyState avoids vacuously-true offline states on empty ho
     classifySidebarEmptyState({
       hosts: [{ status: "online" }],
       unreadCount: 0,
+      pendingCount: 0,
       runningCount: 2,
+      factoryTaskCount: 0,
       recentCount: 0,
       pinnedCount: 0,
       mainGroupCount: 0,
@@ -353,7 +384,9 @@ test("classifySidebarEmptyState avoids vacuously-true offline states on empty ho
     classifySidebarEmptyState({
       hosts: [{ status: "online" }],
       unreadCount: 0,
+      pendingCount: 0,
       runningCount: 0,
+      factoryTaskCount: 0,
       recentCount: 3,
       pinnedCount: 0,
       mainGroupCount: 0,
@@ -367,7 +400,9 @@ test("classifySidebarEmptyState avoids vacuously-true offline states on empty ho
     classifySidebarEmptyState({
       hosts: [{ status: "online" }],
       unreadCount: 0,
+      pendingCount: 0,
       runningCount: 0,
+      factoryTaskCount: 0,
       recentCount: 0,
       pinnedCount: 0,
       mainGroupCount: 0,

@@ -8,7 +8,7 @@ export type NextPromptBackend = z.infer<typeof NextPromptBackendSchema>;
 
 export const nextPromptSettingsSchema = z.object({
   enabled: z.boolean().default(true),
-  autoPredictOnTurnEnd: z.boolean().default(true),
+  autoPredictOnTurnEnd: z.boolean().default(false),
   onlyPredictFocusedAgent: z.boolean().default(true),
   autoFillEmptyComposer: z.boolean().default(true),
   backend: NextPromptBackendSchema.default("antigravity-cli"),
@@ -21,11 +21,24 @@ export const nextPromptSettingsSchema = z.object({
 export type NextPromptSettingsValues = z.infer<typeof nextPromptSettingsSchema>;
 export const DEFAULT_NEXT_PROMPT_SETTINGS = nextPromptSettingsSchema.parse({});
 
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
 export const nextPromptSettings = defineSettings({
   id: SETTINGS_ID,
   scope: "host",
-  version: 1,
+  version: 2,
   schema: nextPromptSettingsSchema,
+  migrate(values, fromVersion) {
+    if (fromVersion < 2 && isPlainRecord(values)) {
+      return {
+        ...values,
+        autoPredictOnTurnEnd: false,
+      };
+    }
+    return values;
+  },
 });
 
 export const PromptSuggestionSchema = z.object({

@@ -1,0 +1,25 @@
+services:
+  paseo:
+    image: ghcr.io/getpaseo/paseo:latest
+    working_dir: /workspace
+    entrypoint: ["/usr/bin/tini", "--", "/bin/sh", "/workspace/docker/preview-entrypoint.sh"]
+    environment:
+      PASEO_LISTEN: "0.0.0.0:6767"
+      PASEO_WEB_UI_ENABLED: "true"
+      PASEO_PASSWORD: "${PASEO_PASSWORD:-}"
+      PASEO_HOSTNAMES: "${PASEO_HOSTNAMES:-.lan,.local,.localhost}"
+      PASEO_DICTATION_ENABLED: "false"
+      PASEO_VOICE_MODE_ENABLED: "false"
+      PASEO_LOG_FORMAT: "json"
+      PASEO_LOG_LEVEL: "info"
+      PREVIEW_MODE: "true"
+    volumes:
+      - .:/workspace
+      - paseo-home:/home/paseo
+    ports:
+      - "127.0.0.1:6767:6767"
+    mem_limit: 1536m
+    cpus: "1.0"
+
+volumes:
+  paseo-home:

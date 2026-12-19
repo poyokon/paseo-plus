@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "target": "remote-docker",
+  "preview": {
+    "mode": "compose",
+    "composeFile": "compose.yaml",
+    "service": "api",
+    "port": 8000,
+    "healthPath": "/health",
+    "readyTimeoutSec": 90
+  }
+}

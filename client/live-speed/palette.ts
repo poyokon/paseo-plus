@@ -1,4 +1,5 @@
-import { Platform, type ViewStyle } from "react-native";
+import { alphaHex, isDarkSurface, createUiTokens } from "../ui/tokens";
+export { alphaHex, isDarkSurface } from "../ui/tokens";
 import type { PluginTheme } from "@getpaseo/plugin";
 
 export type HueName =
@@ -50,34 +51,12 @@ export interface LiveSpeedPalette {
   grid: string;
   track: string;
   trendAverage: string;
-  heroGradient: readonly [string, string, string];
   tokens: {
     cacheRead: string;
     cacheWrite: string;
     input: string;
     output: string;
   };
-}
-
-export function isDarkSurface(hexColor: string): boolean {
-  const hex = hexColor.replace(/^#/, "");
-  if (!/^(?:[0-9a-f]{3}|[0-9a-f]{6}|[0-9a-f]{8})$/i.test(hex)) return false;
-  const full = hex.length === 3 ? hex.split("").map((c) => c + c).join("") : hex;
-  const [r, g, b] = [0, 2, 4].map((offset) => {
-    const v = parseInt(full.slice(offset, offset + 2), 16) / 255;
-    return v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4;
-  });
-  return 0.2126 * r! + 0.7152 * g! + 0.0722 * b! < 0.18;
-}
-
-export function alphaHex(hex: string, alpha: number): string {
-  const clean = hex.replace(/^#/, "");
-  const full = clean.length === 3 ? clean.split("").map((c) => c + c).join("") : clean.slice(0, 6);
-  if (!/^[0-9a-f]{6}$/i.test(full)) return hex;
-  const a = Math.round(Math.max(0, Math.min(1, alpha)) * 255)
-    .toString(16)
-    .padStart(2, "0");
-  return `#${full}${a}`;
 }
 
 export function hueColor(
@@ -94,29 +73,8 @@ export function hueColor(
   return solid;
 }
 
-export function linearGradient(
-  stops: readonly string[],
-  angle = 135,
-  fallback?: string,
-): ViewStyle {
-  const css = `linear-gradient(${angle}deg, ${stops.join(", ")})`;
-  const translucent = stops.some(
-    (c) => (/^#[0-9a-f]{8}$/i.test(c) && !/ff$/i.test(c)) || c === "transparent",
-  );
-  const bg = fallback ?? (translucent ? "transparent" : stops[0]);
-  return {
-    backgroundColor: bg,
-    ...(Platform.OS === "web" ? { backgroundImage: css } : { experimental_backgroundImage: css }),
-  } as ViewStyle;
-}
-
 export function createLiveSpeedPalette(theme: PluginTheme): LiveSpeedPalette {
-  const dark = isDarkSurface(theme.colors.surface0);
-
-  const accent = hueColor(theme, "sky", "solid");
-  const positive = hueColor(theme, "green", "solid");
-  const warning = hueColor(theme, "amber", "solid");
-  const danger = hueColor(theme, "red", "solid");
+  const { dark, accent, accentSoft, success: positive, warning, danger, tint } = createUiTokens(theme);
   const cacheWrite = hueColor(theme, "sky", "solid");
   const input = hueColor(theme, "violet", "solid");
   const output = hueColor(theme, "pink", "solid");
@@ -125,19 +83,18 @@ export function createLiveSpeedPalette(theme: PluginTheme): LiveSpeedPalette {
   return {
     dark,
     accent,
-    accentSoft: alphaHex(accent, dark ? 0.2 : 0.12),
+    accentSoft,
     positive,
     warning,
     danger,
-    dangerSoft: alphaHex(danger, dark ? 0.2 : 0.11),
+    dangerSoft: tint(danger),
     dangerBorder: alphaHex(danger, dark ? 0.42 : 0.3),
     divider: dark ? alphaHex("#FFFFFF", 0.08) : alphaHex("#000000", 0.07),
     grid: dark ? alphaHex("#FFFFFF", 0.08) : alphaHex("#000000", 0.07),
     track: dark ? alphaHex("#FFFFFF", 0.1) : alphaHex("#000000", 0.07),
     trendAverage,
-    heroGradient: ["#F59E0B", "#EC4899", "#8B5CF6"],
     tokens: {
-      cacheRead: positive,
+      cacheRead: hueColor(theme, "green"),
       cacheWrite,
       input,
       output,

@@ -1,0 +1,675 @@
+import { openExternalUrl, type PluginHostProps } from "@getpaseo/plugin/client";
+import { Icon } from "@getpaseo/plugin/client/ui";
+import { useMemo, useState } from "react";
+import { Pressable, Text, View } from "react-native";
+import {
+  factoryCanPreserveChanges,
+  isFactoryTerminalPhase,
+  isFactoryWaitingRun,
+  type FactoryRunSafety,
+} from "../../shared/factory";
+import type { FactoryPanelSpec } from "../../shared/factory-panel";
+import { Badge, Button, Card, Notice, row } from "../ui/primitives";
+import { createUiTokens, font, radius, space, stroke } from "../ui/tokens";
+import { batchCleanupRows, batchSkipLabel, factoryControlFeedback } from "./model";
+import {
+  buildQuickPanelRow,
+  quickPanelTitle,
+  resolveQuickPanelRuns,
+  type QuickPanelRowModel,
+} from "./quick-panel-model";
+import { useFactoryFeed } from "./store";
+
+export type FactoryQuickPanelProps = {
+  agentId: string;
+  workspaceId: string;
+  spec: FactoryPanelSpec;
+  theme: PluginHostProps["theme"];
+};
+
+type BatchCleanupState = {
+  runIds: string[];
+  loading: boolean;
+  safety?: FactoryRunSafety[];
+  error?: string;
+};
+
+function formatError(error: unknown, fallback: string): string {
+  if (error instanceof Error && error.message.trim().length > 0) {
+    return error.message;
+  }
+  const text = String(error ?? "").trim();
+  return text.length > 0 ? text : fallback;
+}
+
+export function FactoryQuickPanel({ agentId, workspaceId, spec, theme }: FactoryQuickPanelProps) {
+  const feed = useFactoryFeed();
+  const t = useMemo(() => createUiTokens(theme), [theme]);
+  const [busyKey, setBusyKey] = useState<string | null>(null);
+  const [receipt, setReceipt] = useState<{ tone: "info" | "success" | "warning" | "danger"; message: string } | null>(null);
+  const [batchCleanup, setBatchCleanup] = useState<BatchCleanupState | null>(null);
+  const [batchSelected, setBatchSelected] = useState<string[] | null>(null);
+  const [batchSkips, setBatchSkips] = useState<FactoryRunSafety[]>([]);
+
+  const readOnly = feed.connectionState !== "connected" || Boolean(feed.error);
+  const title = quickPanelTitle(spec);
+
+  const { matched, missingRunIds } = useMemo(
+    () => resolveQuickPanelRuns(feed.runs, spec),
+    [feed.runs, spec],
+  );
+
+  const safetyById = useMemo(() => {
+    const map = new Map<string, FactoryRunSafety>();
+    for (const item of batchCleanup?.safety ?? []) {
+      map.set(item.runId, item);
+    }
+    for (const item of batchSkips) {
+      map.set(item.runId, item);
+    }
+    return map;
+  }, [batchCleanup?.safety, batchSkips]);
+
+  const rows = useMemo(
+    () => matched.map((run) => buildQuickPanelRow(run, agentId, workspaceId, safetyById.get(run.id))),
+    [agentId, matched, safetyById, workspaceId],
+  );
+
+  const waitingRuns = useMemo(() => matched.filter(isFactoryWaitingRun), [matched]);
+  const archivableTerminalIds = useMemo(
+    () => matched.filter((run) => !run.archivedAt && isFactoryTerminalPhase(run.phase)).map((run) => run.id),
+    [matched],
+  );
+
+  if (!feed.snapshot) {
+    if (feed.error || feed.connectionState === "error" || feed.connectionState === "reconnecting") {
+      return (
+        <Card
+          theme={theme}
+          compact
+          tone="warning"
+          style={{ marginVertical: space.xs, borderWidth: stroke.thin, borderColor: t.border }}
+        >
+          <Notice
+            theme={theme}
+            tone="warning"
+            message={
+              feed.error
+                ? `工厂连接异常（只读）：${feed.error}`
+                : "正在重新连接工厂主机（只读）…"
+            }
+          >
+            <Button theme={theme} size="sm" icon="RefreshCw" label="刷新" onPress={() => void feed.refresh()} />
+          </Notice>
+        </Card>
+      );
+    }
+    return (
+      <Card
+        theme={theme}
+        compact
+        style={{ marginVertical: space.xs, borderWidth: stroke.thin, borderColor: t.border }}
+      >
+        <View style={row}>
+          <Icon name="Factory" size={15} color={t.muted} />
+          <Text style={{ color: t.muted, fontSize: font.small }}>正在同步软件工厂任务…</Text>
+        </View>
+      </Card>
+    );
+  }
+
+  const panelBusy = busyKey !== null;
+  const actionsDisabled = readOnly || panelBusy;
+
+  async function runAction(
+    key: string,
+    fallbackError: string,
+    action: () => Promise<{ tone: "info" | "success" | "warning" | "danger"; message: string }>,
+  ) {
+    if (actionsDisabled) return;
+    setBusyKey(key);
+    setReceipt(null);
+    try {
+      setReceipt(await action());
+    } catch (error) {
+      setReceipt({ tone: "danger", message: formatError(error, fallbackError) });
+    } finally {
+      setBusyKey(null);
+    }
+  }
+
+  function handleAccept(item: QuickPanelRowModel) {
+    if (!item.canAccept) return;
+    void runAction(`accept:${item.runId}`, "验收失败", async () => {
+      await feed.acceptRun({
+        runId: item.runId,
+        expectedRevision: item.run.revision,
+        mode: item.acceptMode,
+        cleanupWorktree: false,
+      });
+      return {
+        tone: "success",
+        message: `已验收「${item.title}」（${item.acceptLabel}）`,
+      };
+    });
+  }
+
+  function handleApprovePlan(item: QuickPanelRowModel) {
+    if (!item.canApprovePlan) return;
+    void runAction(`approve:${item.runId}`, "批准方案失败", async () => {
+      await feed.approvePlan({
+        runId: item.runId,
+        expectedRevision: item.run.revision,
+        answers: {},
+      });
+      return {
+        tone: "success",
+        message: `已批准「${item.title}」的方案`,
+      };
+    });
+  }
+
+  function handleResume(item: QuickPanelRowModel) {
+    if (!item.canResume || !item.resumeAction) return;
+    const action = item.resumeAction;
+    void runAction(`control:${item.runId}`, "恢复任务失败", async () => {
+      const updated = await feed.controlRun({
+        runId: item.runId,
+        expectedRevision: item.run.revision,
+        action,
+        ...(action === "resume" && factoryCanPreserveChanges(item.run)
+          ? { preserveChanges: true }
+          : {}),
+      });
+      const notice = factoryControlFeedback(action, updated);
+      return {
+        tone: "info",
+        message: notice ? `「${item.title}」：${notice}` : `已提交「${item.title}」${item.resumeLabel ?? "操作"}`,
+      };
+    });
+  }
+
+  function handleSyncPrStatus(item: QuickPanelRowModel) {
+    if (!item.canSyncPrStatus || feed.isRunBusy(item.runId)) return;
+    void runAction(`sync-pr:${item.runId}`, "刷新 PR 状态失败", async () => {
+      const result = await feed.syncPrStatus({ runId: item.runId });
+      return {
+        tone: "info",
+        message: result.summary || `已刷新「${item.title}」的 PR 状态`,
+      };
+    });
+  }
+
+  function handleCloseExternalPr(item: QuickPanelRowModel, outcome: "merged" | "closed") {
+    const allowed = outcome === "merged" ? item.canConfirmExternalMerge : item.canConfirmExternalClose;
+    if (!allowed || feed.isRunBusy(item.runId)) return;
+    const label = outcome === "merged" ? "外部合并" : "外部关闭";
+    void runAction(`close-pr:${item.runId}`, `确认${label}失败`, async () => {
+      await feed.closeExternalPr({ runId: item.runId, expectedRevision: item.run.revision, outcome });
+      return {
+        tone: "success",
+        message: `已确认${label}「${item.title}」`,
+      };
+    });
+  }
+
+  function handleDiscardOne(item: QuickPanelRowModel) {
+    if (!item.canDiscard || feed.isRunBusy(item.runId)) return;
+    void runAction(`discard:${item.runId}`, "放弃任务失败", async () => {
+      if (item.canDiscardDirectly) {
+        await feed.discardRun({
+          runId: item.runId,
+          expectedRevision: item.run.revision,
+          cleanupWorktree: false,
+        });
+        return {
+          tone: "success",
+          message: `已丢弃「${item.title}」（保留工作树）`,
+        };
+      }
+      const result = await feed.discardRuns({ runIds: [item.runId] });
+      if (result.discardedIds.includes(item.runId)) {
+        return {
+          tone: "success",
+          message: `已放弃并归档「${item.title}」（保留工作树）`,
+        };
+      }
+      const skip = result.skipped.find((entry) => entry.runId === item.runId);
+      if (skip) {
+        setBatchSkips((prev) => [
+          ...prev.filter((entry) => entry.runId !== item.runId),
+          { runId: item.runId, worktreeStatus: "unknown", skipReason: skip.reason },
+        ]);
+      }
+      return {
+        tone: "warning",
+        message: `已跳过「${item.title}」：${batchSkipLabel(skip?.reason)}`,
+      };
+    });
+  }
+
+  function handleArchiveIds(runIds: string[], label: string) {
+    if (runIds.length === 0) return;
+    const bounded = runIds.slice(0, 50);
+    void runAction(`archive:${bounded[0]}`, "归档失败", async () => {
+      const result = await feed.archiveRuns({ runIds: bounded, archived: true });
+      return {
+        tone: result.archivedIds.length > 0 ? "success" : "warning",
+        message: `${label}：已归档 ${result.archivedIds.length} 项${
+          result.skippedIds.length > 0 ? `，跳过 ${result.skippedIds.length} 项` : ""
+        }`,
+      };
+    });
+  }
+
+  async function handleInspectBatchCleanup() {
+    if (actionsDisabled || waitingRuns.length === 0) return;
+    const ids = waitingRuns.map((run) => run.id);
+    const nextState: BatchCleanupState = { runIds: ids, loading: true };
+    setBatchCleanup(nextState);
+    setBatchSelected(null);
+    setReceipt(null);
+    try {
+      const safety = await feed.inspectRunWorktrees(ids);
+      setBatchCleanup((current) => (current === nextState ? { runIds: ids, loading: false, safety } : current));
+    } catch (error) {
+      setBatchCleanup((current) =>
+        current === nextState
+          ? { runIds: ids, loading: false, error: formatError(error, "检查工作树状态失败") }
+          : current,
+      );
+    }
+  }
+
+  const cleanupRows = useMemo(() => {
+    if (!batchCleanup) return [];
+    const targetSet = new Set(batchCleanup.runIds);
+    const targetRuns = waitingRuns.filter((run) => targetSet.has(run.id));
+    return batchCleanupRows(targetRuns, [...(batchCleanup.safety ?? []), ...batchSkips]);
+  }, [batchCleanup, batchSkips, waitingRuns]);
+
+  const safeCleanupIds = useMemo(
+    () => cleanupRows.filter((entry) => entry.safe).map((entry) => entry.runId),
+    [cleanupRows],
+  );
+  const selectedCleanupIds = batchSelected
+    ? batchSelected.filter((id) => safeCleanupIds.includes(id))
+    : safeCleanupIds.slice(0, 50);
+
+  function handleConfirmBatchDiscard() {
+    if (actionsDisabled || batchCleanup?.loading || selectedCleanupIds.length === 0) return;
+    const ids = [...selectedCleanupIds];
+    void runAction("batch-discard", "批量放弃失败", async () => {
+      const result = await feed.discardRuns({ runIds: ids });
+      setBatchSelected([]);
+      if (result.skipped.length > 0) {
+        setBatchSkips((prev) => [
+          ...prev,
+          ...result.skipped.map(({ runId, reason }) => ({
+            runId,
+            worktreeStatus: "unknown" as const,
+            skipReason: reason,
+          })),
+        ]);
+      }
+      if (result.skippedIds.length === 0) {
+        setBatchCleanup(null);
+      }
+      return {
+        tone: result.discardedIds.length > 0 ? "success" : "warning",
+        message: `批量放弃并归档完成：已处理 ${result.discardedIds.length} 项，跳过 ${result.skippedIds.length} 项（工作树已保留）`,
+      };
+    });
+  }
+
+  return (
+    <Card
+      theme={theme}
+      compact
+      style={{
+        marginVertical: space.xs,
+        borderWidth: stroke.thin,
+        borderColor: t.border,
+        gap: space.sm,
+      }}
+    >
+      <View style={[row, { justifyContent: "space-between" }]}>
+        <View style={row}>
+          <Icon name="Factory" size={15} color={t.accent} />
+          <Text style={{ color: t.foreground, fontSize: font.body, fontWeight: "600" }}>{title}</Text>
+          <Badge theme={theme} label={`${rows.length} 项`} tone={rows.length > 0 ? "info" : "muted"} />
+        </View>
+        <View style={row}>
+          <Button
+            theme={theme}
+            size="sm"
+            variant="ghost"
+            icon="RefreshCw"
+            label="刷新"
+            disabled={panelBusy}
+            onPress={() => void feed.refresh()}
+          />
+          <Button
+            theme={theme}
+            size="sm"
+            variant="ghost"
+            icon="ExternalLink"
+            label="看板"
+            onPress={() => {
+              feed.openOverview();
+            }}
+          />
+        </View>
+      </View>
+
+      {readOnly ? (
+        <Notice
+          theme={theme}
+          tone="warning"
+          message={feed.error ? `工厂连接异常（只读）：${feed.error}` : "工厂重连中（只读），暂不可提交操作"}
+        />
+      ) : null}
+
+      {receipt ? <Notice theme={theme} tone={receipt.tone} message={receipt.message} /> : null}
+
+      {waitingRuns.length > 0 || archivableTerminalIds.length > 0 ? (
+        <View style={row}>
+          {waitingRuns.length > 0 ? (
+            <Button
+              theme={theme}
+              size="sm"
+              variant="secondary"
+              label={`检查并批量放弃 (${waitingRuns.length})`}
+              disabled={actionsDisabled || Boolean(batchCleanup?.loading)}
+              onPress={() => void handleInspectBatchCleanup()}
+            />
+          ) : null}
+          {archivableTerminalIds.length > 0 ? (
+            <Button
+              theme={theme}
+              size="sm"
+              variant="secondary"
+              label={`批量归档终态 (${archivableTerminalIds.length})`}
+              disabled={actionsDisabled}
+              onPress={() => handleArchiveIds(archivableTerminalIds, "批量归档")}
+            />
+          ) : null}
+        </View>
+      ) : null}
+
+      {batchCleanup ? (
+        <View
+          style={{
+            gap: space.xs,
+            padding: space.sm,
+            backgroundColor: t.surface1,
+            borderRadius: radius.small,
+            borderWidth: stroke.thin,
+            borderColor: t.border,
+          }}
+        >
+          <View style={[row, { justifyContent: "space-between" }]}>
+            <Text style={{ color: t.foreground, fontSize: font.small, fontWeight: "600" }}>
+              批量放弃确认（仅软放弃并归档，保留代码与工作树）
+            </Text>
+            <Button
+              theme={theme}
+              size="sm"
+              variant="ghost"
+              label="收起"
+              disabled={panelBusy}
+              onPress={() => setBatchCleanup(null)}
+            />
+          </View>
+          {batchCleanup.loading ? (
+            <Text style={{ color: t.muted, fontSize: font.small }}>正在检查工作树安全状态…</Text>
+          ) : null}
+          {batchCleanup.error ? <Notice theme={theme} tone="danger" message={batchCleanup.error} /> : null}
+          {!batchCleanup.loading && !batchCleanup.error ? (
+            <>
+              {cleanupRows.map((entry) => {
+                const checked = selectedCleanupIds.includes(entry.runId);
+                const disabled =
+                  actionsDisabled || !entry.safe || (!checked && selectedCleanupIds.length >= 50);
+                return (
+                  <Pressable
+                    key={entry.runId}
+                    accessibilityRole="checkbox"
+                    accessibilityLabel={entry.title}
+                    accessibilityState={{ checked, disabled }}
+                    disabled={disabled}
+                    onPress={() =>
+                      setBatchSelected(
+                        checked
+                          ? selectedCleanupIds.filter((id) => id !== entry.runId)
+                          : [...selectedCleanupIds, entry.runId],
+                      )
+                    }
+                    style={{
+                      paddingVertical: space.xs,
+                      paddingHorizontal: space.sm,
+                      borderRadius: radius.small,
+                      backgroundColor: t.surface2,
+                      gap: 2,
+                    }}
+                  >
+                    <Text style={{ color: t.foreground, fontSize: font.small }}>
+                      {checked ? "☑" : "☐"} {entry.title}
+                    </Text>
+                    <Text style={{ color: entry.safe ? t.muted : t.warning, fontSize: font.small }}>
+                      {entry.status} · {entry.worktreeLabel}
+                      {entry.skipLabel ? ` · ${entry.skipLabel}` : ""}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+              <View style={[row, { justifyContent: "space-between", marginTop: space.xs }]}>
+                <Text style={{ color: t.muted, fontSize: font.small }}>
+                  已选 {selectedCleanupIds.length} 项（自动跳过脏/未知工作树）
+                </Text>
+                <Button
+                  theme={theme}
+                  size="sm"
+                  variant="primary"
+                  label={`确认放弃并归档 (${selectedCleanupIds.length})`}
+                  disabled={actionsDisabled || selectedCleanupIds.length === 0}
+                  onPress={handleConfirmBatchDiscard}
+                />
+              </View>
+            </>
+          ) : null}
+        </View>
+      ) : null}
+
+      {rows.length === 0 ? (
+        <Notice theme={theme} message="当前没有符合条件的工厂任务。">
+          <Button
+            theme={theme}
+            size="sm"
+            variant="ghost"
+            label="打开看板"
+            onPress={() => {
+              feed.openOverview();
+            }}
+          />
+        </Notice>
+      ) : (
+        <View style={{ gap: space.xs }}>
+          {rows.map((item) => {
+            const rowBusy = busyKey !== null || feed.isRunBusy(item.runId);
+            const rowDisabled = readOnly || rowBusy;
+            const subtitleParts = [
+              item.projectName,
+              item.branchShort,
+              item.worktreeLabel,
+              item.skipLabel,
+            ].filter((part): part is string => Boolean(part));
+            return (
+              <View
+                key={item.runId}
+                style={{
+                  padding: space.sm,
+                  borderRadius: radius.small,
+                  backgroundColor: t.surface1,
+                  borderWidth: stroke.thin,
+                  borderColor: t.border,
+                  gap: space.xs,
+                }}
+              >
+                <View style={[row, { justifyContent: "space-between" }]}>
+                  <Text
+                    style={{
+                      color: t.foreground,
+                      fontSize: font.body,
+                      fontWeight: "600",
+                      flexShrink: 1,
+                    }}
+                  >
+                    {item.title}
+                  </Text>
+                  <View style={row}>
+                    <Badge theme={theme} label={item.origin.label} tone={item.origin.tone} />
+                    <Badge theme={theme} label={item.statusLabel} tone={item.statusTone} />
+                    {item.checksLabel ? (
+                      <Badge theme={theme} label={item.checksLabel} tone={item.checksTone} />
+                    ) : null}
+                  </View>
+                </View>
+
+                {subtitleParts.length > 0 ? (
+                  <Text style={{ color: t.muted, fontSize: font.small }}>{subtitleParts.join(" · ")}</Text>
+                ) : null}
+
+                {item.verificationBlockReason ? (
+                  <Text style={{ color: t.warning, fontSize: font.small }}>
+                    暂不可直接验收：{item.verificationBlockReason}
+                  </Text>
+                ) : null}
+
+                {item.hasPlanQuestions ? (
+                  <Text style={{ color: t.warning, fontSize: font.small }}>
+                    含待回答问题，请点击「看板」确认方案。
+                  </Text>
+                ) : null}
+
+                <View style={row}>
+                  {item.canAccept ? (
+                    <Button
+                      theme={theme}
+                      size="sm"
+                      variant="primary"
+                      label={item.acceptLabel}
+                      disabled={rowDisabled}
+                      onPress={() => handleAccept(item)}
+                    />
+                  ) : null}
+                  {item.canApprovePlan ? (
+                    <Button
+                      theme={theme}
+                      size="sm"
+                      variant="primary"
+                      label="批准方案"
+                      disabled={rowDisabled}
+                      onPress={() => handleApprovePlan(item)}
+                    />
+                  ) : null}
+                  {item.canResume && item.resumeLabel ? (
+                    <Button
+                      theme={theme}
+                      size="sm"
+                      variant="secondary"
+                      label={item.resumeLabel}
+                      disabled={rowDisabled}
+                      onPress={() => handleResume(item)}
+                    />
+                  ) : null}
+                  {item.canSyncPrStatus ? (
+                    <Button
+                      theme={theme}
+                      size="sm"
+                      variant="secondary"
+                      label="刷新 PR"
+                      disabled={rowDisabled}
+                      onPress={() => handleSyncPrStatus(item)}
+                    />
+                  ) : null}
+                  {item.canConfirmExternalMerge ? (
+                    <Button
+                      theme={theme}
+                      size="sm"
+                      variant="secondary"
+                      label="确认外部已合并"
+                      disabled={rowDisabled}
+                      onPress={() => handleCloseExternalPr(item, "merged")}
+                    />
+                  ) : null}
+                  {item.canConfirmExternalClose ? (
+                    <Button
+                      theme={theme}
+                      size="sm"
+                      variant="secondary"
+                      label="确认外部已关闭"
+                      disabled={rowDisabled}
+                      onPress={() => handleCloseExternalPr(item, "closed")}
+                    />
+                  ) : null}
+                  {item.canDiscard ? (
+                    <Button
+                      theme={theme}
+                      size="sm"
+                      variant="ghost"
+                      label={item.canDiscardDirectly ? "强制丢弃" : "放弃"}
+                      disabled={rowDisabled}
+                      onPress={() => handleDiscardOne(item)}
+                    />
+                  ) : null}
+                  {item.canArchive ? (
+                    <Button
+                      theme={theme}
+                      size="sm"
+                      variant="secondary"
+                      label="归档"
+                      disabled={rowDisabled}
+                      onPress={() => handleArchiveIds([item.runId], `归档「${item.title}」`)}
+                    />
+                  ) : null}
+                  {item.prUrl ? (
+                    <Button
+                      theme={theme}
+                      size="sm"
+                      variant="ghost"
+                      icon="ExternalLink"
+                      label="PR"
+                      onPress={() => {
+                        if (item.prUrl) {
+                          void openExternalUrl(item.prUrl).catch((error) => {
+                            setReceipt({ tone: "danger", message: formatError(error, "无法打开 PR 链接") });
+                          });
+                        }
+                      }}
+                    />
+                  ) : null}
+                  <Button
+                    theme={theme}
+                    size="sm"
+                    variant="ghost"
+                    label="看板"
+                    onPress={() => {
+                      feed.openOverview(item.runId);
+                    }}
+                  />
+                </View>
+              </View>
+            );
+          })}
+        </View>
+      )}
+
+      {missingRunIds.length > 0 ? (
+        <Text style={{ color: t.muted, fontSize: font.small }}>
+          有 {missingRunIds.length} 条指定任务未在当前工厂记录中找到。
+        </Text>
+      ) : null}
+    </Card>
+  );
+}

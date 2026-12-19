@@ -1,5 +1,9 @@
 import {
+  DECODE_BRIDGE_MS,
   LIVE_SPEED_BUCKET_MS,
+  resolveAgentDisplayRate,
+  resolveHeadlineRate,
+  type LiveSpeedSummary,
   type LiveSpeedAgent,
   type LiveSpeedBucket,
   type LiveSpeedProviderSummary,
@@ -14,6 +18,7 @@ import {
   portion,
   spreadIntoBuckets,
   validStart,
+  type TimedCallSpan,
 } from "./buckets";
 import {
   CAL_MAX,
@@ -27,7 +32,19 @@ const RETENTION_MS = 65 * 60_000;
 const MAX_CALLS = 15_000;
 const MAX_AGENTS = 32;
 const MINI_BUCKETS = 12;
+export const MAX_POINT_SPAN_TOKENS = 100;
 export const NATIVE_LOG_PROVIDERS = new Set(["codex", "pi", "omp"]);
+
+export interface LedgerOutputSpan {
+  start: number | null;
+  at: number;
+  output: number;
+}
+
+export interface LedgerUntimedOutput {
+  at: number;
+  output: number;
+}
 
 export interface LedgerCall {
   key: string;
@@ -43,6 +60,8 @@ export interface LedgerCall {
   cacheRead: number;
   cacheWrite: number;
   output: number;
+  spans?: LedgerOutputSpan[];
+  untimed?: LedgerUntimedOutput[];
 }
 
 export interface AgentDirectoryMeta {
@@ -63,6 +82,106 @@ export interface PersistedLiveSpeed {
 
 function round1(value: number): number {
   return Number(value.toFixed(1));
+}
+
+function spanOutputInWindow(span: TimedCallSpan, left: number, right: number): number {
+  if (span.output <= 0 || span.at < left || span.at > right) return 0;
+  if (span.start !== null && span.start < left) {
+    return portion(span, left, right);
+  }
+  return span.output;
+}
+
+function spansEqual(a?: readonly LedgerOutputSpan[], b?: readonly LedgerOutputSpan[]): boolean {
+  if (a === b) return true;
+  if (!a || !b || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i]!.start !== b[i]!.start || a[i]!.at !== b[i]!.at || a[i]!.output !== b[i]!.output) return false;
+  }
+  return true;
+}
+
+function untimedEqual(a?: readonly LedgerUntimedOutput[], b?: readonly LedgerUntimedOutput[]): boolean {
+  if (a === b) return true;
+  if (!a || !b || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i]!.at !== b[i]!.at || a[i]!.output !== b[i]!.output) return false;
+  }
+  return true;
+}
+
+function validateSpans(
+  raw: unknown,
+  callOutput: number,
+  callAt: number,
+): LedgerOutputSpan[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  if (!Number.isSafeInteger(callOutput) || callOutput < 0 || !Number.isFinite(callAt)) return undefined;
+  if (raw.length === 0) return [];
+  const out: LedgerOutputSpan[] = [];
+  let sum = 0;
+  for (const item of raw) {
+    if (!item || typeof item !== "object") return undefined;
+    const s = item as Record<string, unknown>;
+    if (typeof s.at !== "number" || !Number.isSafeInteger(s.at) || s.at < 0 || s.at > callAt) {
+      return undefined;
+    }
+    if (typeof s.output !== "number" || !Number.isSafeInteger(s.output) || s.output <= 0) {
+      return undefined;
+    }
+    if (s.start !== null) {
+      if (typeof s.start !== "number" || !Number.isSafeInteger(s.start) || s.start < 0 || s.start > s.at) {
+        return undefined;
+      }
+    }
+    sum += s.output;
+    if (sum > callOutput) return undefined;
+    out.push({ start: s.start, at: s.at, output: s.output });
+  }
+  return out;
+}
+
+function validateUntimed(
+  raw: unknown,
+  maxOutput: number,
+  callAt: number,
+): LedgerUntimedOutput[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  if (!Number.isSafeInteger(maxOutput) || maxOutput < 0 || !Number.isFinite(callAt)) return undefined;
+  if (raw.length === 0) return [];
+  const out: LedgerUntimedOutput[] = [];
+  let sum = 0;
+  for (const item of raw) {
+    if (!item || typeof item !== "object") return undefined;
+    const u = item as Record<string, unknown>;
+    if (typeof u.at !== "number" || !Number.isSafeInteger(u.at) || u.at < 0 || u.at > callAt) {
+      return undefined;
+    }
+    if (typeof u.output !== "number" || !Number.isSafeInteger(u.output) || u.output <= 0) {
+      return undefined;
+    }
+    sum += u.output;
+    if (sum > maxOutput) return undefined;
+    out.push({ at: u.at, output: u.output });
+  }
+  return out;
+}
+
+function normalizeCallSpans(call: LedgerCall): LedgerCall {
+  if (call.spans === undefined && call.untimed === undefined) return call;
+  const validatedSpans =
+    call.spans !== undefined ? validateSpans(call.spans, call.output, call.at) : undefined;
+  const spanSum = validatedSpans ? validatedSpans.reduce((sum, s) => sum + s.output, 0) : 0;
+  const validatedUntimed =
+    call.untimed !== undefined
+      ? validateUntimed(call.untimed, Math.max(0, call.output - spanSum), call.at)
+      : undefined;
+  const { spans: _s, untimed: _u, ...rest } = call;
+  return {
+    ...rest,
+    ...(validatedSpans !== undefined ? { spans: validatedSpans } : {}),
+    ...(validatedUntimed !== undefined ? { untimed: validatedUntimed } : {}),
+  };
 }
 
 interface SettledBucketTotals {
@@ -87,23 +206,79 @@ interface IndexedLedgerCall {
   readonly callMs: number;
   readonly genQualified: boolean;
   readonly untimedLivePulse: boolean;
-  readonly timedSpan: { start: number | null; at: number; output: number };
+  readonly timedSpan: TimedCallSpan;
+  readonly outputSpans: readonly TimedCallSpan[] | null;
+  readonly untimedOutputs: readonly LedgerUntimedOutput[] | null;
+  readonly untimedBucketShares: readonly [bucketAt: number, output: number][];
+  readonly lastSpanOutputAt: number | null;
   readonly endBucket: number;
   readonly bucketShares: readonly [bucketAt: number, share: number][];
 }
 
-function indexLedgerCall(call: LedgerCall): IndexedLedgerCall {
+function indexLedgerCall(rawCall: LedgerCall): IndexedLedgerCall {
+  const call = normalizeCallSpans(rawCall);
   const maxDurationMs = call.source === "live-stream" ? MAX_VALID_TURN_MS : MAX_VALID_CALL_MS;
+  const rawSpans: TimedCallSpan[] | null = call.spans !== undefined
+    ? call.spans.map((s) => ({
+        start: validStart(s.start, s.at, maxDurationMs),
+        at: s.at,
+        output: s.output,
+      }))
+    : null;
+  const reclassifiedUntimed: LedgerUntimedOutput[] = [];
+  let outputSpans: TimedCallSpan[] | null = null;
+  if (rawSpans !== null) {
+    outputSpans = [];
+    for (const span of rawSpans) {
+      if (
+        call.source === "live-stream" &&
+        (span.start === null || span.start >= span.at) &&
+        span.output > MAX_POINT_SPAN_TOKENS
+      ) {
+        reclassifiedUntimed.push({ at: span.at, output: span.output });
+      } else {
+        outputSpans.push(span);
+      }
+    }
+  }
+  const untimedOutputs: readonly LedgerUntimedOutput[] | null =
+    call.untimed !== undefined || reclassifiedUntimed.length > 0
+      ? [...(call.untimed ?? []), ...reclassifiedUntimed]
+      : null;
+  const hasExplicitAttribution = outputSpans !== null || untimedOutputs !== null;
   const valid = validStart(call.start, call.at, maxDurationMs);
   const callMs = valid !== null ? call.at - valid : 0;
-  const genQualified = callMs >= 500 && call.output > 0 && call.output / (callMs / 1000) <= DEFAULT_MAX_TOK_PER_SEC;
-  const untimedLivePulse = call.source === "live-stream" && valid === null;
-  const timedSpan = valid !== null
+  const genQualified =
+    !hasExplicitAttribution &&
+    callMs >= 500 &&
+    call.output > 0 &&
+    call.output / (callMs / 1000) <= DEFAULT_MAX_TOK_PER_SEC;
+  const untimedLivePulse = !hasExplicitAttribution && call.source === "live-stream" && valid === null;
+  const timedSpan: TimedCallSpan = valid !== null
     ? { start: valid, at: call.at, output: call.output }
     : { start: call.start, at: call.at, output: call.output };
   const endBucket = bucketFloor(call.at);
   const bucketShares: [number, number][] = [];
-  if (!untimedLivePulse && call.output > 0) {
+  const untimedBucketShares: [number, number][] = [];
+  let lastSpanOutputAt: number | null = null;
+  if (outputSpans !== null) {
+    const shareMap = new Map<number, number>();
+    for (const span of outputSpans) {
+      if (span.output <= 0) continue;
+      if (lastSpanOutputAt === null || span.at > lastSpanOutputAt) lastSpanOutputAt = span.at;
+      const spanEndBucket = bucketFloor(span.at);
+      if (span.start === null || span.start >= span.at) {
+        shareMap.set(spanEndBucket, (shareMap.get(spanEndBucket) ?? 0) + span.output);
+      } else {
+        const firstBucket = bucketFloor(span.start);
+        for (let b = firstBucket; b <= spanEndBucket; b += LIVE_SPEED_BUCKET_MS) {
+          const share = portion(span, b, b + LIVE_SPEED_BUCKET_MS);
+          if (share > 0) shareMap.set(b, (shareMap.get(b) ?? 0) + share);
+        }
+      }
+    }
+    for (const entry of shareMap) bucketShares.push(entry);
+  } else if (!hasExplicitAttribution && !untimedLivePulse && call.output > 0) {
     if (timedSpan.start === null || timedSpan.start >= timedSpan.at) {
       bucketShares.push([endBucket, call.output]);
     } else {
@@ -114,12 +289,26 @@ function indexLedgerCall(call: LedgerCall): IndexedLedgerCall {
       }
     }
   }
+  if (untimedOutputs !== null) {
+    const untimedMap = new Map<number, number>();
+    for (const u of untimedOutputs) {
+      if (u.output <= 0) continue;
+      if (lastSpanOutputAt === null || u.at > lastSpanOutputAt) lastSpanOutputAt = u.at;
+      const b = bucketFloor(u.at);
+      untimedMap.set(b, (untimedMap.get(b) ?? 0) + u.output);
+    }
+    for (const entry of untimedMap) untimedBucketShares.push(entry);
+  }
   return {
     call,
     callMs,
     genQualified,
     untimedLivePulse,
     timedSpan,
+    outputSpans,
+    untimedOutputs,
+    untimedBucketShares,
+    lastSpanOutputAt,
     endBucket,
     bucketShares,
   };
@@ -127,11 +316,14 @@ function indexLedgerCall(call: LedgerCall): IndexedLedgerCall {
 
 export class UnifiedSpeedLedger {
   private readonly calls = new Map<string, IndexedLedgerCall>();
+  private readonly liveSessionCounts = new Map<string, number>();
   private readonly callsByBucket = new Map<number, Set<IndexedLedgerCall>>();
   private readonly settledBuckets = new Map<number, SettledBucketTotals>();
   private readonly calibrations = new Map<string, number>();
   private readonly agentsById = new Map<string, AgentDirectoryMeta>();
   private readonly agentsBySession = new Map<string, AgentDirectoryMeta>();
+  private parentLinks = new Map<string, string>();
+  private activeExternalSessions = new Set<string>();
   private minCallAt = Infinity;
   private maxCallAt = -Infinity;
 
@@ -153,8 +345,18 @@ export class UnifiedSpeedLedger {
   }
 
   private applySettledDelta(entry: IndexedLedgerCall, sign: 1 | -1): void {
-    const { call, endBucket, bucketShares, genQualified, callMs } = entry;
+    const {
+      call,
+      endBucket,
+      bucketShares,
+      untimedBucketShares,
+      genQualified,
+      callMs,
+      outputSpans,
+      untimedOutputs,
+    } = entry;
     const provider = call.provider;
+    const spreadOutputWindow = outputSpans !== null || untimedOutputs !== null;
 
     for (let i = 0; i < bucketShares.length; i++) {
       const [bucketAt, share] = bucketShares[i]!;
@@ -165,6 +367,40 @@ export class UnifiedSpeedLedger {
       const nextProv = (b.byProvider[provider] ?? 0) + delta;
       if (nextProv > 0) b.byProvider[provider] = nextProv;
       else delete b.byProvider[provider];
+      if (spreadOutputWindow) {
+        let pw = b.providerWindow.get(provider);
+        if (!pw && sign === 1) {
+          pw = { source: call.source, outputWindow: 0, callsWindow: 0, genTokens: 0, genMs: 0 };
+          b.providerWindow.set(provider, pw);
+        }
+        if (pw) {
+          pw.outputWindow += delta;
+          if (pw.callsWindow <= 0 && pw.outputWindow <= 0 && pw.genTokens <= 0 && pw.genMs <= 0) {
+            b.providerWindow.delete(provider);
+          }
+        }
+      }
+      if (sign === -1 && b.outputTokens <= 0 && b.calls <= 0 && b.providerWindow.size === 0) {
+        this.settledBuckets.delete(bucketAt);
+      }
+    }
+
+    for (let i = 0; i < untimedBucketShares.length; i++) {
+      const [bucketAt, share] = untimedBucketShares[i]!;
+      const delta = sign * share;
+      const b = sign === 1 ? this.ensureSettledBucket(bucketAt) : this.settledBuckets.get(bucketAt);
+      if (!b) continue;
+      let pw = b.providerWindow.get(provider);
+      if (!pw && sign === 1) {
+        pw = { source: call.source, outputWindow: 0, callsWindow: 0, genTokens: 0, genMs: 0 };
+        b.providerWindow.set(provider, pw);
+      }
+      if (pw) {
+        pw.outputWindow += delta;
+        if (pw.callsWindow <= 0 && pw.outputWindow <= 0 && pw.genTokens <= 0 && pw.genMs <= 0) {
+          b.providerWindow.delete(provider);
+        }
+      }
       if (sign === -1 && b.outputTokens <= 0 && b.calls <= 0 && b.providerWindow.size === 0) {
         this.settledBuckets.delete(bucketAt);
       }
@@ -183,13 +419,15 @@ export class UnifiedSpeedLedger {
       endB.providerWindow.set(provider, pw);
     }
     if (pw) {
-      pw.outputWindow += sign * call.output;
+      if (!spreadOutputWindow) pw.outputWindow += sign * call.output;
       pw.callsWindow += sign;
       if (genQualified) {
         pw.genTokens += sign * call.output;
         pw.genMs += sign * callMs;
       }
-      if (pw.callsWindow <= 0) endB.providerWindow.delete(provider);
+      if (pw.callsWindow <= 0 && pw.outputWindow <= 0 && pw.genTokens <= 0 && pw.genMs <= 0) {
+        endB.providerWindow.delete(provider);
+      }
     }
     if (sign === -1 && endB.outputTokens <= 0 && endB.calls <= 0 && endB.providerWindow.size === 0) {
       this.settledBuckets.delete(endBucket);
@@ -198,6 +436,7 @@ export class UnifiedSpeedLedger {
 
   private addIndexedCall(entry: IndexedLedgerCall): void {
     this.calls.set(entry.call.key, entry);
+    this.updateLiveSessionCount(entry.call, 1);
     let bucketSet = this.callsByBucket.get(entry.endBucket);
     if (!bucketSet) {
       bucketSet = new Set();
@@ -211,6 +450,7 @@ export class UnifiedSpeedLedger {
 
   private deleteIndexedCall(entry: IndexedLedgerCall): void {
     this.calls.delete(entry.call.key);
+    this.updateLiveSessionCount(entry.call, -1);
     const bucketSet = this.callsByBucket.get(entry.endBucket);
     if (bucketSet) {
       bucketSet.delete(entry);
@@ -239,9 +479,10 @@ export class UnifiedSpeedLedger {
       }
     }
     const cutoff = now - RETENTION_MS;
-    for (const call of state.liveCalls ?? []) {
-      if (!call || typeof call.key !== "string" || typeof call.at !== "number") continue;
-      if (call.at < cutoff) continue;
+    for (const rawCall of state.liveCalls ?? []) {
+      if (!rawCall || typeof rawCall.key !== "string" || typeof rawCall.at !== "number") continue;
+      if (rawCall.at < cutoff) continue;
+      const call = normalizeCallSpans(rawCall);
       const prior = this.calls.get(call.key);
       if (prior) this.deleteIndexedCall(prior);
       this.addIndexedCall(indexLedgerCall(call));
@@ -265,6 +506,7 @@ export class UnifiedSpeedLedger {
 
   reset(_now = Date.now()): void {
     this.calls.clear();
+    this.liveSessionCounts.clear();
     this.callsByBucket.clear();
     this.settledBuckets.clear();
     this.calibrations.clear();
@@ -273,6 +515,11 @@ export class UnifiedSpeedLedger {
   }
 
   updateDirectory(meta: AgentDirectoryMeta): void {
+    const previous = this.agentsById.get(meta.agentId);
+    if (previous?.sessionId && previous.sessionId !== meta.sessionId
+      && this.agentsBySession.get(previous.sessionId)?.agentId === meta.agentId) {
+      this.agentsBySession.delete(previous.sessionId);
+    }
     this.agentsById.set(meta.agentId, meta);
     if (meta.sessionId) {
       const prior = this.agentsBySession.get(meta.sessionId);
@@ -291,6 +538,110 @@ export class UnifiedSpeedLedger {
     }
   }
 
+  updateParentLinks(
+    links: ReadonlyArray<{ provider: string; sessionId: string; parentSessionId: string }>,
+  ): boolean {
+    const next = new Map<string, string>();
+    for (const link of links) {
+      if (!link.provider || !link.sessionId || !link.parentSessionId || link.sessionId === link.parentSessionId) {
+        continue;
+      }
+      next.set(`${link.provider}:${link.sessionId}`, link.parentSessionId);
+    }
+    if (next.size === this.parentLinks.size) {
+      let same = true;
+      for (const [k, v] of next) {
+        if (this.parentLinks.get(k) !== v) {
+          same = false;
+          break;
+        }
+      }
+      if (same) return false;
+    }
+    this.parentLinks = next;
+    return true;
+  }
+
+  updateActiveExternalSessions(
+    sessions: ReadonlyArray<{ provider: string; sessionId: string }>,
+  ): boolean {
+    const next = new Set<string>();
+    for (const item of sessions) {
+      if (!item.provider || !item.sessionId) continue;
+      next.add(`${item.provider}:${item.sessionId}`);
+    }
+    if (next.size === this.activeExternalSessions.size) {
+      let same = true;
+      for (const key of next) {
+        if (!this.activeExternalSessions.has(key)) {
+          same = false;
+          break;
+        }
+      }
+      if (same) return false;
+    }
+    this.activeExternalSessions = next;
+    return true;
+  }
+
+  hasActiveExternalSessions(): boolean {
+    for (const key of this.activeExternalSessions) {
+      if (this.parentLinks.has(key)) return true;
+    }
+    return false;
+  }
+
+  removeDirectNativeCalls(provider: string, sessionId: string): boolean {
+    let deleted = false;
+    let boundsAffected = false;
+    for (const entry of [...this.calls.values()]) {
+      if (
+        entry.call.source === "native-log" &&
+        entry.call.provider === provider &&
+        entry.call.sessionId === sessionId
+      ) {
+        if (entry.call.at === this.minCallAt || entry.call.at === this.maxCallAt) {
+          boundsAffected = true;
+        }
+        this.deleteIndexedCall(entry);
+        deleted = true;
+      }
+    }
+    if (boundsAffected) this.recomputeBounds();
+    return deleted;
+  }
+
+  bindLiveStreamSessionId(provider: string, agentId: string, sessionId: string): boolean {
+    if (!provider || !agentId || !sessionId || sessionId === agentId) return false;
+    let updated = false;
+    for (const entry of [...this.calls.values()]) {
+      if (
+        entry.call.source === "live-stream" &&
+        entry.call.provider === provider &&
+        entry.call.agentId === agentId &&
+        entry.call.sessionId === agentId
+      ) {
+        this.deleteIndexedCall(entry);
+        this.addIndexedCall(indexLedgerCall({ ...entry.call, sessionId }));
+        updated = true;
+      }
+    }
+    return updated;
+  }
+
+  private updateLiveSessionCount(call: LedgerCall, delta: number): void {
+    if (call.source !== "live-stream" || !call.sessionId) return;
+    const key = `${call.provider}:${call.sessionId}`;
+    const next = (this.liveSessionCounts.get(key) ?? 0) + delta;
+    if (next > 0) this.liveSessionCounts.set(key, next);
+    else this.liveSessionCounts.delete(key);
+  }
+
+  hasLiveStreamSession(provider: string, sessionId: string): boolean {
+    return !NATIVE_LOG_PROVIDERS.has(provider) &&
+      (this.agentsBySession.get(sessionId)?.provider === provider || this.liveSessionCounts.has(`${provider}:${sessionId}`));
+  }
+
   learnedCalibration(model: string): number | undefined {
     return this.calibrations.get(model);
   }
@@ -304,7 +655,8 @@ export class UnifiedSpeedLedger {
     this.calibrations.set(model, Math.min(CAL_MAX, Math.max(CAL_MIN, value)));
   }
 
-  upsertCall(call: LedgerCall, now = Date.now()): boolean {
+  upsertCall(rawCall: LedgerCall, now = Date.now()): boolean {
+    const call = normalizeCallSpans(rawCall);
     const existingEntry = this.calls.get(call.key);
     const existing = existingEntry?.call;
 
@@ -320,7 +672,9 @@ export class UnifiedSpeedLedger {
         existing.source === call.source &&
         existing.model === call.model &&
         existing.agentId === call.agentId &&
-        existing.sessionId === call.sessionId
+        existing.sessionId === call.sessionId &&
+        spansEqual(existing.spans, call.spans) &&
+        untimedEqual(existing.untimed, call.untimed)
       ) {
         return false;
       }
@@ -372,6 +726,16 @@ export class UnifiedSpeedLedger {
     if (deleted) this.recomputeBounds();
   }
 
+  private resolveRootSession(provider: string, sessionId: string, directParent: string | null): string {
+    let current = directParent ?? sessionId;
+    for (let hop = 0; hop < 8; hop++) {
+      const next = this.parentLinks.get(`${provider}:${current}`);
+      if (!next || next === current) break;
+      current = next;
+    }
+    return current;
+  }
+
   private resolveDirectory(call: LedgerCall): AgentDirectoryMeta | undefined {
     if (call.agentId) {
       const byId = this.agentsById.get(call.agentId);
@@ -381,11 +745,34 @@ export class UnifiedSpeedLedger {
       const bySession = this.agentsBySession.get(call.sessionId);
       if (bySession) return bySession;
     }
-    if (call.parentSessionId) {
-      const byParent = this.agentsBySession.get(call.parentSessionId);
+    let current = call.parentSessionId ?? this.parentLinks.get(`${call.provider}:${call.sessionId}`) ?? null;
+    for (let hop = 0; hop < 8 && current; hop++) {
+      const byParent = this.agentsBySession.get(current);
       if (byParent) return byParent;
+      const next = this.parentLinks.get(`${call.provider}:${current}`) ?? null;
+      if (!next || next === current) break;
+      current = next;
     }
     return undefined;
+  }
+
+  sessionIdForAgent(agentId: string): string | null {
+    return this.agentsById.get(agentId)?.sessionId ?? null;
+  }
+
+  hasRunningNativeAgent(): boolean {
+    for (const meta of this.agentsById.values()) {
+      if (meta.status === "running" && NATIVE_LOG_PROVIDERS.has(meta.provider)) return true;
+    }
+    return false;
+  }
+
+  buildSummary(now: number, trackers: readonly AgentTurnTracker[]): LiveSpeedSummary {
+    if (!trackers.some((tracker) => tracker.state.phase === "running")
+      && !this.hasRunningNativeAgent() && !this.hasActiveExternalSessions()) {
+      return { liveRate: 0, runningCount: 0, waiting: false };
+    }
+    return this.project(now, 30, trackers, true);
   }
 
   buildSnapshot(
@@ -393,6 +780,15 @@ export class UnifiedSpeedLedger {
     windowMinutes: LiveSpeedWindow,
     liveTrackers: Iterable<AgentTurnTracker>,
   ): LiveSpeedSnapshot {
+    return this.project(now, windowMinutes, liveTrackers, false);
+  }
+
+  private project(now: number, windowMinutes: LiveSpeedWindow, liveTrackers: Iterable<AgentTurnTracker>,
+    summaryOnly: true): LiveSpeedSummary;
+  private project(now: number, windowMinutes: LiveSpeedWindow, liveTrackers: Iterable<AgentTurnTracker>,
+    summaryOnly: false): LiveSpeedSnapshot;
+  private project(now: number, windowMinutes: LiveSpeedWindow, liveTrackers: Iterable<AgentTurnTracker>,
+    summaryOnly: boolean): LiveSpeedSnapshot | LiveSpeedSummary {
     this.prune(now);
 
     const bucketCount = windowMinutes * 6;
@@ -441,6 +837,7 @@ export class UnifiedSpeedLedger {
     interface AgentAccum {
       row: LiveSpeedAgent;
       output120s: number;
+      childOutput60s: number;
       genTokens: number;
       genMs: number;
     }
@@ -487,8 +884,10 @@ export class UnifiedSpeedLedger {
             lastWaitMs: 0,
             recent: Array<number>(MINI_BUCKETS).fill(0),
             lastActiveAt: init.at,
+            lastOutputAt: null,
           },
           output120s: 0,
+          childOutput60s: 0,
           genTokens: 0,
           genMs: 0,
         };
@@ -501,8 +900,8 @@ export class UnifiedSpeedLedger {
     let input60sTotal = 0;
     let callsPerMin = 0;
 
-    const buckets: LiveSpeedBucket[] = new Array(bucketCount);
-    if (now >= this.maxCallAt) {
+    const buckets: LiveSpeedBucket[] = [];
+    if (!summaryOnly && now >= this.maxCallAt) {
       for (let i = 0; i < bucketCount; i++) {
         const bucketAt = startAt + i * LIVE_SPEED_BUCKET_MS;
         const settled = this.settledBuckets.get(bucketAt);
@@ -531,7 +930,7 @@ export class UnifiedSpeedLedger {
           pRow.genMs += pw.genMs;
         }
       }
-    } else {
+    } else if (!summaryOnly) {
       for (let i = 0; i < bucketCount; i++) {
         buckets[i] = {
           at: startAt + i * LIVE_SPEED_BUCKET_MS,
@@ -542,22 +941,40 @@ export class UnifiedSpeedLedger {
         };
       }
       for (const entry of this.calls.values()) {
-        const { call, callMs, genQualified, untimedLivePulse, timedSpan } = entry;
+        const { call, callMs, genQualified, untimedLivePulse, timedSpan, outputSpans, untimedOutputs } = entry;
         if (call.at > now || call.at < startAt) continue;
 
         const pRow = ensureProvider(call.provider, call.source);
-        pRow.outputWindow += call.output;
         pRow.callsWindow += 1;
-        if (genQualified) {
-          pRow.genTokens += call.output;
-          pRow.genMs += callMs;
-        }
-        if (!untimedLivePulse) {
-          spreadIntoBuckets(timedSpan, startAt, bucketCount, (idx, share) => {
-            const bucket = buckets[idx]!;
-            bucket.outputTokens += share;
-            bucket.byProvider[call.provider] = (bucket.byProvider[call.provider] ?? 0) + share;
-          });
+        if (outputSpans !== null || untimedOutputs !== null) {
+          if (outputSpans !== null) {
+            for (const span of outputSpans) {
+              pRow.outputWindow += spanOutputInWindow(span, startAt, now);
+              spreadIntoBuckets(span, startAt, bucketCount, (idx, share) => {
+                const bucket = buckets[idx]!;
+                bucket.outputTokens += share;
+                bucket.byProvider[call.provider] = (bucket.byProvider[call.provider] ?? 0) + share;
+              });
+            }
+          }
+          if (untimedOutputs !== null) {
+            for (const u of untimedOutputs) {
+              if (u.at >= startAt && u.at <= now) pRow.outputWindow += u.output;
+            }
+          }
+        } else {
+          pRow.outputWindow += call.output;
+          if (genQualified) {
+            pRow.genTokens += call.output;
+            pRow.genMs += callMs;
+          }
+          if (!untimedLivePulse) {
+            spreadIntoBuckets(timedSpan, startAt, bucketCount, (idx, share) => {
+              const bucket = buckets[idx]!;
+              bucket.outputTokens += share;
+              bucket.byProvider[call.provider] = (bucket.byProvider[call.provider] ?? 0) + share;
+            });
+          }
         }
         const endIdx = Math.floor((call.at - startAt) / LIVE_SPEED_BUCKET_MS);
         if (endIdx >= 0 && endIdx < bucketCount) {
@@ -573,10 +990,30 @@ export class UnifiedSpeedLedger {
       const bucketCalls = this.callsByBucket.get(b);
       if (!bucketCalls) continue;
       for (const entry of bucketCalls) {
-        const { call, callMs, genQualified, untimedLivePulse, timedSpan } = entry;
+        const {
+          call,
+          callMs,
+          genQualified,
+          untimedLivePulse,
+          timedSpan,
+          outputSpans,
+          untimedOutputs,
+          lastSpanOutputAt,
+        } = entry;
         if (call.at > now || call.at < startAt) continue;
 
-        if (!untimedLivePulse && call.at > min60) {
+        const hasExplicitAttribution = outputSpans !== null || untimedOutputs !== null;
+        if (!summaryOnly && outputSpans !== null) {
+          let share60 = 0;
+          for (const span of outputSpans) {
+            if (span.at > min60 && span.at <= now) share60 += portion(span, min60, now);
+          }
+          if (share60 > 0) {
+            const pRow = ensureProvider(call.provider, call.source);
+            output60sTotal += share60;
+            pRow.output60s += share60;
+          }
+        } else if (!summaryOnly && !hasExplicitAttribution && !untimedLivePulse && call.at > min60) {
           const share60 = portion(timedSpan, min60, now);
           if (share60 > 0) {
             const pRow = ensureProvider(call.provider, call.source);
@@ -584,7 +1021,7 @@ export class UnifiedSpeedLedger {
             pRow.output60s += share60;
           }
         }
-        if (call.at >= min60) {
+        if (!summaryOnly && call.at >= min60) {
           const pRow = ensureProvider(call.provider, call.source);
           const readTokens = call.input + call.cacheRead + call.cacheWrite;
           input60sTotal += readTokens;
@@ -595,7 +1032,7 @@ export class UnifiedSpeedLedger {
 
         if (call.at >= min10) {
           const dir = this.resolveDirectory(call);
-          const rootSession = call.parentSessionId ?? call.sessionId;
+          const rootSession = this.resolveRootSession(call.provider, call.sessionId, call.parentSessionId);
           const rowKey = dir ? `agent:${dir.agentId}` : `session:${call.provider}:${rootSession}`;
           const acc = ensureAgent(rowKey, {
             agentId: dir?.agentId ?? call.agentId,
@@ -608,21 +1045,49 @@ export class UnifiedSpeedLedger {
             at: call.at,
           });
 
-          acc.row.output10m += call.output;
           acc.row.calls10m += 1;
-          if (!untimedLivePulse) {
-            acc.output120s += portion(timedSpan, min120, now);
-          }
-          if (genQualified) {
-            acc.genTokens += call.output;
-            acc.genMs += callMs;
-          }
-          if (!untimedLivePulse) {
-            spreadIntoBuckets(timedSpan, miniStart, MINI_BUCKETS, (idx, share) => {
-              acc.row.recent[idx] = (acc.row.recent[idx] ?? 0) + share;
-            });
+          if (hasExplicitAttribution) {
+            if (outputSpans !== null) {
+              for (const span of outputSpans) {
+                acc.row.output10m += spanOutputInWindow(span, min10, now);
+                acc.output120s += portion(span, min120, now);
+                spreadIntoBuckets(span, miniStart, MINI_BUCKETS, (idx, share) => {
+                  acc.row.recent[idx] = (acc.row.recent[idx] ?? 0) + share;
+                });
+              }
+            }
+            if (untimedOutputs !== null) {
+              for (const u of untimedOutputs) {
+                if (u.at >= min10 && u.at <= now) acc.row.output10m += u.output;
+              }
+            }
+          } else {
+            acc.row.output10m += call.output;
+            if (!untimedLivePulse) {
+              acc.output120s += portion(timedSpan, min120, now);
+              if (
+                call.source === "native-log" &&
+                call.at > min60 &&
+                (call.parentSessionId !== null || (dir?.sessionId && call.sessionId !== dir.sessionId))
+              ) {
+                acc.childOutput60s += portion(timedSpan, min60, now);
+              }
+            }
+            if (genQualified) {
+              acc.genTokens += call.output;
+              acc.genMs += callMs;
+            }
+            if (!untimedLivePulse) {
+              spreadIntoBuckets(timedSpan, miniStart, MINI_BUCKETS, (idx, share) => {
+                acc.row.recent[idx] = (acc.row.recent[idx] ?? 0) + share;
+              });
+            }
           }
 
+          const outputTimestamp = hasExplicitAttribution ? lastSpanOutputAt : call.output > 0 ? call.at : null;
+          if (outputTimestamp !== null && (acc.row.lastOutputAt == null || outputTimestamp > acc.row.lastOutputAt)) {
+            acc.row.lastOutputAt = outputTimestamp;
+          }
           if (call.at >= acc.row.lastActiveAt) {
             acc.row.lastActiveAt = call.at;
             acc.row.model = call.model ?? acc.row.model;
@@ -647,12 +1112,16 @@ export class UnifiedSpeedLedger {
       const isRunning = summary.phase === "running";
       const isNativeLog = NATIVE_LOG_PROVIDERS.has(tracker.provider);
       const isRecent = tracker.lastActivityAt >= min10;
-      if (!isRunning && !isRecent) continue;
+      if (!isRunning && (summaryOnly || !isRecent)) continue;
 
       const rowKey = `agent:${tracker.agentId}`;
       if (isNativeLog && !isRunning && !agentMap.has(rowKey)) continue;
 
-      const liveRate = isRunning ? tracker.liveTokPerSec(3, DEFAULT_MAX_TOK_PER_SEC, now) : null;
+      const trackerOutputAt = tracker.lastOutputAt();
+      const liveRate =
+        isRunning && trackerOutputAt !== null && now - trackerOutputAt <= DECODE_BRIDGE_MS
+          ? tracker.liveTokPerSec(3, DEFAULT_MAX_TOK_PER_SEC, now)
+          : null;
       const trackerSource: LiveSpeedSource = isNativeLog ? "native-log" : "live-stream";
       const pRow = ensureProvider(tracker.provider, trackerSource);
 
@@ -689,6 +1158,9 @@ export class UnifiedSpeedLedger {
       if (tracker.lastActivityAt > acc.row.lastActiveAt) {
         acc.row.lastActiveAt = tracker.lastActivityAt;
       }
+      if (trackerOutputAt !== null && (acc.row.lastOutputAt == null || trackerOutputAt > acc.row.lastOutputAt)) {
+        acc.row.lastOutputAt = trackerOutputAt;
+      }
       if (summary.decodeTokPerSec !== null && (!isNativeLog || isRunning || acc.genMs < 500)) {
         acc.row.decodeTokPerSec = round1(summary.decodeTokPerSec);
       }
@@ -703,30 +1175,45 @@ export class UnifiedSpeedLedger {
         acc.row.lastCachedTokens = summary.cachedTokens;
       }
 
-      if (!isNativeLog && isRunning && tracker.state.stepFirstTextAt !== null && tracker.state.liveChars > 0) {
-        const tailEst = Math.round(
-          tracker.state.liveChars / this.charsPerTokenFor(tracker.model),
-        );
-        if (tailEst > 0) {
-          pRow.outputWindow += tailEst;
-          acc.row.output10m += tailEst;
-          const tailSpan = {
-            start: validStart(tracker.state.stepFirstTextAt, now),
-            at: now,
-            output: tailEst,
-          };
-          const tailShare60 = portion(tailSpan, min60, now);
-          output60sTotal += tailShare60;
-          pRow.output60s += tailShare60;
-          acc.output120s += portion(tailSpan, min120, now);
-          spreadIntoBuckets(tailSpan, startAt, bucketCount, (idx, share) => {
-            const bucket = buckets[idx]!;
-            bucket.outputTokens += share;
-            bucket.byProvider[tracker.provider] = (bucket.byProvider[tracker.provider] ?? 0) + share;
-          });
-          spreadIntoBuckets(tailSpan, miniStart, MINI_BUCKETS, (idx, share) => {
-            acc.row.recent[idx] = (acc.row.recent[idx] ?? 0) + share;
-          });
+      if (!summaryOnly && !isNativeLog && isRunning) {
+        const cpt = this.charsPerTokenFor(tracker.model);
+        const spans = tracker.liveSpans();
+        let accChars = 0;
+        let accTokens = 0;
+        for (const span of spans) {
+          accChars += span.chars;
+          const nextTokens = Math.round(accChars / cpt);
+          const spanTokens = Math.max(0, nextTokens - accTokens);
+          accTokens = nextTokens;
+          const spanEnd = Math.min(now, Math.max(span.start, span.end));
+          if (spanTokens <= 0 || spanEnd < startAt) continue;
+          const spanStart = Math.min(spanEnd, span.start);
+          const spanWithinTurnLimit = spanEnd - spanStart <= MAX_VALID_TURN_MS;
+          const tailSpan = spanWithinTurnLimit
+            ? {
+                start: validStart(spanStart, spanEnd, MAX_VALID_TURN_MS),
+                at: spanEnd,
+                output: spanTokens,
+              }
+            : null;
+          pRow.outputWindow += tailSpan ? spanOutputInWindow(tailSpan, startAt, now) : spanTokens;
+          if (spanEnd >= min10) {
+            acc.row.output10m += tailSpan ? spanOutputInWindow(tailSpan, min10, now) : spanTokens;
+          }
+          if (tailSpan) {
+            const tailShare60 = portion(tailSpan, min60, now);
+            output60sTotal += tailShare60;
+            pRow.output60s += tailShare60;
+            acc.output120s += portion(tailSpan, min120, now);
+            spreadIntoBuckets(tailSpan, startAt, bucketCount, (idx, share) => {
+              const bucket = buckets[idx]!;
+              bucket.outputTokens += share;
+              bucket.byProvider[tracker.provider] = (bucket.byProvider[tracker.provider] ?? 0) + share;
+            });
+            spreadIntoBuckets(tailSpan, miniStart, MINI_BUCKETS, (idx, share) => {
+              acc.row.recent[idx] = (acc.row.recent[idx] ?? 0) + share;
+            });
+          }
         }
       }
     }
@@ -740,6 +1227,59 @@ export class UnifiedSpeedLedger {
       pRow.activeAgents += 1;
       const existing = agentMap.get(`agent:${meta.agentId}`);
       if (existing) existing.row.status = "running";
+    }
+
+    const activeExternalRows = new Map<
+      string,
+      { provider: string; rootSession: string; dir: AgentDirectoryMeta | undefined }
+    >();
+    for (const key of this.activeExternalSessions) {
+      const parent = this.parentLinks.get(key);
+      if (!parent) continue;
+      const sep = key.indexOf(":");
+      if (sep <= 0) continue;
+      const provider = key.slice(0, sep);
+      const sid = key.slice(sep + 1);
+      const rootSession = this.resolveRootSession(provider, sid, parent);
+      const dir = this.agentsBySession.get(rootSession) ?? this.agentsBySession.get(parent);
+      const rowKey = dir ? `agent:${dir.agentId}` : `session:${provider}:${rootSession}`;
+      if (!activeExternalRows.has(rowKey)) {
+        activeExternalRows.set(rowKey, { provider: dir?.provider ?? provider, rootSession, dir });
+      }
+    }
+    for (const [rowKey, info] of activeExternalRows) {
+      let acc = agentMap.get(rowKey);
+      if (!acc && info.dir) {
+        acc = ensureAgent(rowKey, {
+          agentId: info.dir.agentId,
+          sessionId: info.rootSession,
+          workspaceId: info.dir.workspaceId,
+          provider: info.dir.provider,
+          source: "native-log",
+          model: info.dir.model,
+          title: info.dir.title,
+          at: now,
+        });
+      }
+      if (!acc) continue;
+      const pRow = ensureProvider(info.provider, acc.row.source);
+      const countKey = info.dir?.agentId ?? rowKey;
+      if (!countedRunningAgents.has(countKey)) {
+        countedRunningAgents.add(countKey);
+        activeAgents += 1;
+        pRow.activeAgents += 1;
+      }
+      acc.row.status = "running";
+      if (acc.row.waiting === "delegated" || (acc.row.waiting === "tool" && acc.childOutput60s > 0)) {
+        acc.row.waiting = null;
+      }
+      const childRate60s = acc.childOutput60s / 60;
+      if (childRate60s > 0 && acc.row.waiting !== "permission") {
+        acc.row.liveTokPerSec = round1((acc.row.liveTokPerSec ?? 0) + childRate60s);
+        acc.row.lastOutputAt = now;
+        liveTotalPerSec += childRate60s;
+        pRow.liveTokPerSec += childRate60s;
+      }
     }
 
     let peak: LiveSpeedSnapshot["peak"] = null;
@@ -772,16 +1312,24 @@ export class UnifiedSpeedLedger {
       .sort((a, b) => {
         if (a.status !== b.status) return a.status === "running" ? -1 : 1;
         if (a.status === "running") {
-          const aLive = a.liveTokPerSec !== null && a.liveTokPerSec > 0;
-          const bLive = b.liveTokPerSec !== null && b.liveTokPerSec > 0;
+          const aDisplay = resolveAgentDisplayRate(a, now);
+          const bDisplay = resolveAgentDisplayRate(b, now);
+          const aLive = aDisplay.mode === "live";
+          const bLive = bDisplay.mode === "live";
           if (aLive !== bLive) return aLive ? -1 : 1;
-          const aRate = a.liveTokPerSec ?? a.decodeTokPerSec ?? 0;
-          const bRate = b.liveTokPerSec ?? b.decodeTokPerSec ?? 0;
-          if (aRate !== bRate) return bRate - aRate;
+          if (aDisplay.rate !== bDisplay.rate) return bDisplay.rate - aDisplay.rate;
         }
         return b.lastActiveAt - a.lastActiveAt || a.key.localeCompare(b.key);
       })
       .slice(0, MAX_AGENTS);
+
+    if (summaryOnly) {
+      return {
+        liveRate: resolveHeadlineRate({ generatedAt: now, agents, now: { liveTokPerSec: round1(liveTotalPerSec) } }).rate,
+        runningCount: activeAgents,
+        waiting: waitingAgents > 0,
+      };
+    }
 
     const providers: LiveSpeedProviderSummary[] = Array.from(providerAgg.entries())
       .map(([provider, agg]) => ({

@@ -1,0 +1,73 @@
+services:
+  db-init:
+    image: postgres:16-alpine
+    working_dir: /workspace
+    volumes:
+      - .:/workspace:ro
+    environment:
+      PGHOST: "${PREVIEW_PG_HOST:-preview-postgres}"
+      PGPORT: "${PREVIEW_PG_PORT:-5432}"
+      PGUSER: "${PREVIEW_PG_USER:-preview_admin}"
+      PGPASSWORD: "${PREVIEW_PG_PASSWORD:?set PREVIEW_PG_PASSWORD}"
+      TEMPLATE_DB: "${PREVIEW_TEMPLATE_DB:-app_preview_template}"
+      DATABASE_NAME: "preview_${COMPOSE_PROJECT_NAME}"
+      PG_LOCK_KEY: "${PREVIEW_PG_LOCK_KEY:-9021042}"
+    command: ["/bin/sh", "/workspace/db-init.sh"]
+    networks:
+      - default
+      - paseo-preview-shared
+    mem_limit: 256m
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "96mb", "--maxmemory-policy", "allkeys-lru"]
+    mem_limit: 128m
+    cpus: "0.25"
+
+  api:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    depends_on:
+      db-init:
+        condition: service_completed_successfully
+      redis:
+        condition: service_started
+    environment:
+      PORT: "8000"
+      PREVIEW_MODE: "true"
+      DATABASE_HOST: "${PREVIEW_PG_HOST:-preview-postgres}"
+      DATABASE_PORT: "${PREVIEW_PG_PORT:-5432}"
+      DATABASE_USER: "${PREVIEW_PG_USER:-preview_admin}"
+      DATABASE_PASSWORD: "${PREVIEW_PG_PASSWORD:?set PREVIEW_PG_PASSWORD}"
+      DATABASE_NAME: "preview_${COMPOSE_PROJECT_NAME}"
+      REDIS_URL: "redis://redis:6379/0"
+      ALLOWED_HOSTS: ".preview.example.local,api,localhost,127.0.0.1"
+      CSRF_TRUSTED_ORIGINS: "http://*.preview.example.local"
+      WEBHOOKS_ENABLED: "false"
+      PAYMENTS_ENABLED: "false"
+      MAIL_DRIVER: "log"
+    networks:
+      - default
+      - paseo-preview-shared
+    mem_limit: 1g
+    cpus: "1.0"
+
+  web:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    depends_on:
+      api:
+        condition: service_started
+    environment:
+      HOST: "0.0.0.0"
+      PORT: "5173"
+      PREVIEW_MODE: "true"
+      API_PROXY_TARGET: "http://api:8000"
+    mem_limit: 1g
+    cpus: "1.0"
+
+networks:
+  paseo-preview-shared:
+    external: true

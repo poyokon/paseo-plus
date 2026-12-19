@@ -1,6 +1,7 @@
+import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { basename } from "node:path";
-import { promisify } from "node:util";
+import { isDeepStrictEqual, promisify } from "node:util";
 import { brotliCompress, brotliCompressSync, brotliDecompressSync, constants } from "node:zlib";
 import { z } from "zod";
 import {
@@ -26,18 +27,23 @@ import {
 } from "../../shared/token-stats";
 import { pluginDataFile, writeTextAtomic } from "../data-dir";
 import { validStart } from "../live-speed/buckets";
-import { DEFAULT_MAX_TOK_PER_SEC, MIN_MEASURABLE_WINDOW_MS } from "../live-speed/turn-speed-meter";
+import { MIN_MEASURABLE_WINDOW_MS } from "../live-speed/turn-speed-meter";
 
-const LEDGER_VERSION = 1 as const;
+const LEDGER_VERSION = 2 as const;
+const LEGACY_LEDGER_VERSION = 1 as const;
 const DAY_MS = 86_400_000;
 const HOUR_MS = 3_600_000;
 const MINUTE_MS = 60_000;
+const QUARTER_MS = 15 * MINUTE_MS;
 const HOT_CALL_DAYS = 1;
 const MAX_SNAPSHOTS = 12;
 const RANGE_DAYS = { "7d": 7, "30d": 30, "90d": 90 } as const;
 const MAX_TIMINGS = 120_000;
 const MAX_ARCHIVED_KEYS = 32_768;
+const MAX_RETIRED_FOLDED_DIGESTS = 32_768;
 const MAX_FOLDED_KEYS = 131_072;
+const MAX_FOLDED_DIGESTS = 2_000_000;
+const MAX_PLAUSIBLE_TIMING_TPS = 500;
 const MAX_SPEED_SAMPLES = 16;
 const compress = promisify(brotliCompress);
 const UNKNOWN_PROJECT = "未关联项目";
@@ -110,11 +116,15 @@ const archiveSchema = z.object({
 });
 type Archive = z.infer<typeof archiveSchema>;
 
+type PackedFoldedDigests = Array<[number, string]>;
+
 interface PersistedLedger {
   version: typeof LEDGER_VERSION;
   calls: StoredCall[];
   hourlyRollups: HourlyRollup[];
   foldedKeys: string[];
+  foldedDigests: PackedFoldedDigests;
+  retiredFoldedDigests?: string;
   timings: StoredTiming[];
   archivedCalls: ArchivedCall[];
   archive: Archive;
@@ -144,6 +154,18 @@ interface CompactLedger extends Omit<PersistedLedger, "calls" | "hourlyRollups">
   calls: PackedCall[];
   hourlyRollups: PackedHour[];
   dimensions: Dimensions[];
+  foldedKeyDays?: number[];
+}
+
+interface HydratedLedger extends Omit<PersistedLedger, "foldedDigests" | "retiredFoldedDigests"> {
+  foldedKeyDays: number[];
+  foldedDigests: Array<[number, bigint[]]>;
+  retiredFoldedDigests: bigint[];
+}
+
+export interface TokenStatsStoreOptions {
+  maxFoldedKeys?: number;
+  maxFoldedDigests?: number;
 }
 
 const TOKEN_SOURCE_SET = new Set<string>(TOKEN_SOURCES);
@@ -213,6 +235,10 @@ function parseDimensionsObject(raw: unknown): Dimensions | null {
   return { source, sessionId, parentSessionId, model, project, subagent };
 }
 
+function roundTps(value: number): number {
+  return Math.round(value * 10) / 10;
+}
+
 function parseSpeedSamples(raw: unknown): WeightedSpeed[] | null {
   if (!Array.isArray(raw) || raw.length > MAX_SPEED_SAMPLES) return null;
   const out: WeightedSpeed[] = [];
@@ -228,7 +254,7 @@ function parseSpeedSamples(raw: unknown): WeightedSpeed[] | null {
     ) {
       return null;
     }
-    if (item[0] <= DEFAULT_MAX_TOK_PER_SEC) out.push([item[0], item[1]]);
+    if (item[0] <= MAX_PLAUSIBLE_TIMING_TPS) out.push([roundTps(item[0]), item[1]]);
   }
   return out;
 }
@@ -292,8 +318,8 @@ function unpackSummaryTuple(raw: unknown, hour: number): UsageSummary | null {
     ) {
       return null;
     }
-    if (speed[0] <= DEFAULT_MAX_TOK_PER_SEC) {
-      fastest = { tps: speed[0], output: speed[1], at: hour + speed[2] };
+    if (speed[0] <= MAX_PLAUSIBLE_TIMING_TPS) {
+      fastest = { tps: roundTps(speed[0]), output: speed[1], at: hour + speed[2] };
     }
   }
   const parsedSpeeds = parseSpeedSamples(speedSamples);
@@ -355,6 +381,80 @@ function parseFoldedKeys(raw: unknown): string[] | null {
   return out;
 }
 
+function parseFoldedKeyDays(raw: unknown, expectedLength: number): number[] | null {
+  if (raw === undefined) return new Array<number>(expectedLength).fill(0);
+  if (!Array.isArray(raw) || raw.length !== expectedLength) return null;
+  const out: number[] = new Array(expectedLength);
+  for (let i = 0; i < expectedLength; i++) {
+    const dayIndex = raw[i];
+    if (!isNonNegInt(dayIndex)) return null;
+    const epoch = dayIndex * DAY_MS;
+    if (!isValidStamp(epoch)) return null;
+    out[i] = epoch;
+  }
+  return out;
+}
+
+function parseFoldedDigests(raw: unknown, limit = MAX_FOLDED_DIGESTS): Array<[number, bigint[]]> | null {
+  if (raw === undefined) return [];
+  if (!Array.isArray(raw)) return null;
+  const out: Array<[number, bigint[]]> = [];
+  let total = 0;
+  for (let i = 0; i < raw.length; i++) {
+    const item = raw[i];
+    if (!Array.isArray(item) || item.length !== 2) return null;
+    const [day, encoded] = item;
+    if (!isValidStamp(day) || day % DAY_MS !== 0 || typeof encoded !== "string" || encoded.length < 1) return null;
+    const buf = Buffer.from(encoded, "base64");
+    if (buf.byteLength === 0 || buf.byteLength % 8 !== 0) return null;
+    const count = buf.byteLength / 8;
+    total += count;
+    if (total > limit) return null;
+    const digests: bigint[] = new Array(count);
+    for (let j = 0; j < count; j++) {
+      digests[j] = buf.readBigUInt64LE(j * 8);
+    }
+    out.push([day, digests]);
+  }
+  return out;
+}
+
+function packDigests(digests: Set<bigint>): string {
+  const buf = Buffer.allocUnsafe(digests.size * 8);
+  let offset = 0;
+  for (const digest of digests) {
+    buf.writeBigUInt64LE(digest, offset);
+    offset += 8;
+  }
+  return buf.toString("base64");
+}
+
+function keyDigest(key: string): bigint {
+  return createHash("sha256").update(key).digest().readBigUInt64LE(0);
+}
+
+function extractLegacyTimings(raw: unknown): StoredTiming[] | null {
+  if (!isRecord(raw)) return null;
+  if (raw.version !== LEGACY_LEDGER_VERSION || raw.encoding !== "br+base64" || typeof raw.data !== "string") {
+    return null;
+  }
+  try {
+    const decoded: unknown = JSON.parse(brotliDecompressSync(Buffer.from(raw.data, "base64")).toString("utf8"));
+    if (!isRecord(decoded) || decoded.version !== LEGACY_LEDGER_VERSION || !Array.isArray(decoded.timings)) {
+      return null;
+    }
+    const out: StoredTiming[] = [];
+    const limit = Math.min(decoded.timings.length, MAX_TIMINGS);
+    for (let i = 0; i < limit; i++) {
+      const timing = parseTimingObject(decoded.timings[i]);
+      if (timing && isPlausibleLiveTiming(timing)) out.push(timing);
+    }
+    return out;
+  } catch {
+    return null;
+  }
+}
+
 function lenField(value: string | null): string {
   return value === null ? "-" : `${value.length}:${value}`;
 }
@@ -411,7 +511,10 @@ function packCounts({ calls, input, cacheWrite, cacheRead, output, reasoning, ge
   return [calls, input, cacheWrite, cacheRead, output, reasoning, genMs, genOutput];
 }
 
-function packLedger(state: PersistedLedger): CompactLedger {
+function packLedger(state: Omit<PersistedLedger, "calls" | "hourlyRollups"> & {
+  calls: Iterable<StoredCall>;
+  hourlyRollups: Iterable<HourlyRollup>;
+}, foldedKeyDays: number[]): CompactLedger {
   const dimensions: Dimensions[] = [];
   const indices = new Map<string, number>();
   const dimension = (entry: StoredCall | HourlyRollup) => {
@@ -430,17 +533,25 @@ function packLedger(state: PersistedLedger): CompactLedger {
     return [...packCounts(entry), firstAt - hour, lastAt - hour, maxOutput, maxOutputAt - hour,
       fastest && [fastest.tps, fastest.output, fastest.at - hour], speedSamples];
   };
-  const calls = state.calls.map((entry): PackedCall => [
+  const calls = Array.from(state.calls, (entry): PackedCall => [
     entry.key, entry.at, dimension(entry), ...packCounts(entry),
   ]);
-  const hourlyRollups = state.hourlyRollups.map((entry): PackedHour => {
+  const hourlyRollups = Array.from(state.hourlyRollups, (entry): PackedHour => {
     const hour = entry.utcHourEpoch;
-    return [dimension(entry), hour, summary(entry, hour), entry.minutes.map((minute) => summary(minute, hour))];
+    const packed: PackedHour = [dimension(entry), hour, summary(entry, hour),
+      entry.minutes.map((slice) => summary(slice, hour))];
+    return packed;
   });
-  return { ...state, calls, hourlyRollups, dimensions };
+  return {
+    ...state,
+    calls,
+    hourlyRollups,
+    dimensions,
+    foldedKeyDays,
+  };
 }
 
-function parseLedger(raw: unknown): PersistedLedger | null {
+function parseLedger(raw: unknown): HydratedLedger | null {
   if (!isRecord(raw)) return null;
   if (raw.version !== LEDGER_VERSION || raw.encoding !== "br+base64" || typeof raw.data !== "string") {
     return null;
@@ -452,6 +563,15 @@ function parseLedger(raw: unknown): PersistedLedger | null {
     if (!common) return null;
     const foldedKeys = parseFoldedKeys(decoded.foldedKeys);
     if (!foldedKeys) return null;
+    const foldedKeyDays = parseFoldedKeyDays(decoded.foldedKeyDays, foldedKeys.length);
+    if (!foldedKeyDays) return null;
+    const foldedDigests = parseFoldedDigests(decoded.foldedDigests);
+    if (!foldedDigests) return null;
+    const retiredFoldedDigests = parseFoldedDigests(
+      decoded.retiredFoldedDigests === undefined ? undefined : [[0, decoded.retiredFoldedDigests]],
+      MAX_RETIRED_FOLDED_DIGESTS,
+    );
+    if (!retiredFoldedDigests) return null;
     if (!Array.isArray(decoded.dimensions) || !Array.isArray(decoded.calls) || !Array.isArray(decoded.hourlyRollups)) {
       return null;
     }
@@ -488,22 +608,30 @@ function parseLedger(raw: unknown): PersistedLedger | null {
     const hourlyRollups: HourlyRollup[] = new Array(decoded.hourlyRollups.length);
     for (let i = 0; i < decoded.hourlyRollups.length; i++) {
       const entry = decoded.hourlyRollups[i];
-      if (!Array.isArray(entry) || entry.length !== 4) return null;
+      if (!Array.isArray(entry) || (entry.length !== 4 && entry.length !== 5)) return null;
       const [index, utcHourEpoch, rawSummary, rawMinutes] = entry;
       const dim = isNonNegInt(index) ? dimensions[index] : undefined;
       if (!dim || !isValidStamp(utcHourEpoch) || utcHourEpoch % HOUR_MS !== 0) return null;
       const summary = unpackSummaryTuple(rawSummary, utcHourEpoch);
       if (!summary || !Array.isArray(rawMinutes) || rawMinutes.length < 1 || rawMinutes.length > 60) return null;
-      const minutes: UsageSummary[] = new Array(rawMinutes.length);
-      for (let j = 0; j < rawMinutes.length; j++) {
-        const m = unpackSummaryTuple(rawMinutes[j], utcHourEpoch);
-        if (!m) return null;
-        minutes[j] = m;
-        if (m.fastest && isFaster(m.fastest, summary.fastest)) summary.fastest = m.fastest;
+      const quarters = new Map<number, UsageSummary>();
+      for (const rawMinute of rawMinutes) {
+        const minute = unpackSummaryTuple(rawMinute, utcHourEpoch);
+        if (!minute) return null;
+        const quarter = quarterOf(minute.firstAt, utcHourEpoch);
+        if (quarter !== quarterOf(minute.lastAt, utcHourEpoch)) return null;
+        if (minute.fastest && isFaster(minute.fastest, summary.fastest)) summary.fastest = minute.fastest;
+        minute.speedSamples = [];
+        const slice = quarters.get(quarter);
+        if (slice) mergeSlice(slice, minute);
+        else quarters.set(quarter, minute);
       }
-      hourlyRollups[i] = { ...dim, ...summary, utcHourEpoch, minutes };
+      hourlyRollups[i] = { ...dim, ...summary, utcHourEpoch, minutes: [...quarters.values()] };
     }
-    return { version: LEDGER_VERSION, calls, hourlyRollups, foldedKeys, ...common };
+    return {
+      version: LEDGER_VERSION, calls, hourlyRollups, foldedKeys, foldedKeyDays, foldedDigests,
+      retiredFoldedDigests: retiredFoldedDigests[0]?.[1] ?? [], ...common,
+    };
   } catch {
     return null;
   }
@@ -809,13 +937,13 @@ function rankedRows(
 
 function isPlausibleLiveTiming(timing: StoredTiming): boolean {
   return timing.decodeMs >= MIN_MEASURABLE_WINDOW_MS
-    && (timing.output * 1_000) / timing.decodeMs <= DEFAULT_MAX_TOK_PER_SEC;
+    && (timing.output * 1_000) / timing.decodeMs <= MAX_PLAUSIBLE_TIMING_TPS;
 }
 
 function speedOf(genMs: number, output: number, at: number): UsageSummary["fastest"] {
   if (genMs < 1_000 || output < 100) return null;
   const tps = (output * 1_000) / genMs;
-  return tps <= DEFAULT_MAX_TOK_PER_SEC ? { tps, output, at } : null;
+  return tps <= MAX_PLAUSIBLE_TIMING_TPS ? { tps: roundTps(tps), output, at } : null;
 }
 
 function isFaster(sample: NonNullable<UsageSummary["fastest"]>, best: UsageSummary["fastest"]): boolean {
@@ -835,7 +963,7 @@ function summarize(call: Pick<StoredCall, "at">): UsageSummary {
   };
 }
 
-function addSpeed(samples: WeightedSpeed[], speed: number): void {
+function addSpeed(samples: WeightedSpeed[], speed: number, limit = MAX_SPEED_SAMPLES): void {
   let lo = 0;
   let hi = samples.length;
   while (lo < hi) {
@@ -850,7 +978,7 @@ function addSpeed(samples: WeightedSpeed[], speed: number): void {
   }
   if (lo === samples.length) samples.push([speed, 1]);
   else samples.splice(lo, 0, [speed, 1]);
-  if (samples.length <= MAX_SPEED_SAMPLES) return;
+  if (samples.length <= limit) return;
 
   let closest = 0;
   let error = Infinity;
@@ -865,10 +993,10 @@ function addSpeed(samples: WeightedSpeed[], speed: number): void {
   const [left, leftCount] = samples[closest]!;
   const [right, rightCount] = samples[closest + 1]!;
   const count = leftCount + rightCount;
-  samples.splice(closest, 2, [left + (right - left) * rightCount / count, count]);
+  samples.splice(closest, 2, [roundTps(left + (right - left) * rightCount / count), count]);
 }
 
-function accumulate(summary: UsageSummary, call: StoredCall, speed: UsageSummary["fastest"]): void {
+function accumulate(summary: UsageSummary, call: StoredCall, speed: UsageSummary["fastest"], sample = true): void {
   addTokenCounts(summary, call);
   summary.firstAt = Math.min(summary.firstAt, call.at);
   summary.lastAt = Math.max(summary.lastAt, call.at);
@@ -878,7 +1006,7 @@ function accumulate(summary: UsageSummary, call: StoredCall, speed: UsageSummary
   }
   if (speed) {
     if (isFaster(speed, summary.fastest)) summary.fastest = speed;
-    addSpeed(summary.speedSamples, speed.tps);
+    if (sample) addSpeed(summary.speedSamples, speed.tps);
   }
 }
 
@@ -886,8 +1014,8 @@ function speedQuantiles(samples: WeightedSpeed[]): TokenStatsSnapshot["speed"] {
   const count = samples.reduce((total, [, weight]) => total + weight, 0);
   if (!count) return { p50: null, p90: null };
 
-  const median = (count - 1) * 0.5;
-  const tail = (count - 1) * 0.9;
+  const median = Math.max(0, count - 1) * 0.5;
+  const tail = Math.max(0, count - 1) * 0.9;
   const ranks = [...new Set([Math.floor(median), Math.ceil(median), Math.floor(tail), Math.ceil(tail)])]
     .sort((a, b) => a - b);
   const values: number[] = [];
@@ -914,9 +1042,11 @@ function speedQuantiles(samples: WeightedSpeed[]): TokenStatsSnapshot["speed"] {
     const lowerEnd = skipped + lowerWeight;
     const equalEnd = lowerEnd + equalWeight;
     let rank = first;
-    while (rank < limit && ranks[rank]! < lowerEnd) rank++;
-    if (first < rank) pending.push({ start, end: left - 1, skipped, first, limit: rank });
-    while (rank < limit && ranks[rank]! < equalEnd) values[rank++] = pivot;
+    if (left > start) {
+      while (rank < limit && ranks[rank]! < lowerEnd) rank++;
+      if (first < rank) pending.push({ start, end: left - 1, skipped, first, limit: rank });
+    }
+    while (rank < limit && (right === end || ranks[rank]! < equalEnd)) values[rank++] = pivot;
     if (rank < limit) pending.push({ start: right + 1, end, skipped: equalEnd, first: rank, limit });
   }
   const percentile = (at: number) => {
@@ -925,6 +1055,22 @@ function speedQuantiles(samples: WeightedSpeed[]): TokenStatsSnapshot["speed"] {
     return lower + (upper - lower) * (at % 1);
   };
   return { p50: percentile(median), p90: percentile(tail) };
+}
+
+function quarterOf(at: number, hour: number): number {
+  return Math.floor((at - hour) / QUARTER_MS);
+}
+
+function mergeSlice(target: UsageSummary, source: UsageSummary): void {
+  addTokenCounts(target, source);
+  target.firstAt = Math.min(target.firstAt, source.firstAt);
+  target.lastAt = Math.max(target.lastAt, source.lastAt);
+  if (source.maxOutput > target.maxOutput ||
+      (source.maxOutput === target.maxOutput && source.maxOutputAt < target.maxOutputAt)) {
+    target.maxOutput = source.maxOutput;
+    target.maxOutputAt = source.maxOutputAt;
+  }
+  if (source.fastest && isFaster(source.fastest, target.fastest)) target.fastest = source.fastest;
 }
 
 function addToRollups(rollups: Map<string, IndexedRollup>, call: StoredCall, hot = false): void {
@@ -939,23 +1085,12 @@ function addToRollups(rollups: Map<string, IndexedRollup>, call: StoredCall, hot
     if (hot) bucket.instants = new Map();
     rollups.set(key, bucket);
   }
-  const minute = Math.floor(call.at / MINUTE_MS);
-  const minutes = bucket.minutes;
-  let slice: UsageSummary | undefined;
-  const lastMinute = minutes[minutes.length - 1];
-  if (lastMinute && Math.floor(lastMinute.firstAt / MINUTE_MS) === minute) {
-    slice = lastMinute;
-  } else {
-    for (let i = minutes.length - 2; i >= 0; i--) {
-      if (Math.floor(minutes[i]!.firstAt / MINUTE_MS) === minute) {
-        slice = minutes[i];
-        break;
-      }
-    }
-  }
-  if (!slice) minutes.push(slice = summarize(call));
+  const width = hot ? MINUTE_MS : QUARTER_MS;
+  const minute = Math.floor(call.at / width);
+  let slice = bucket.minutes.findLast((entry) => Math.floor(entry.firstAt / width) === minute);
+  if (!slice) bucket.minutes.push(slice = summarize(call));
   const speed = speedOf(call.genMs, call.genOutput, call.at);
-  accumulate(slice, call, speed);
+  accumulate(slice, call, speed, hot);
   accumulate(bucket, call, speed);
   if (bucket.instants) {
     let byTime = bucket.instants.get(minute);
@@ -971,11 +1106,16 @@ function retentionCutoff(now: number): number {
 }
 
 export class TokenStatsStore {
+  private readonly maxFoldedKeys: number;
+  private readonly maxFoldedDigests: number;
   private calls = new Map<string, StoredCall>();
   private hotHours = new Map<number, HotHour>();
   private dirtyHours = new Set<HotHour>();
   private hourlyRollups = new Map<string, HourlyRollup>();
-  private foldedKeys = new Set<string>();
+  private foldedKeys = new Map<string, number>();
+  private foldedDigestsByDay = new Map<number, Set<bigint>>();
+  private foldedDigestSet = new Set<bigint>();
+  private retiredFoldedDigests = new Set<bigint>();
   private timings = new Map<string, StoredTiming>();
   private archivedCalls = new Map<string, ArchivedCall>();
   private archive: Archive = { counts: emptyTokenCounts(), earliestAt: null, latestAt: null };
@@ -992,6 +1132,7 @@ export class TokenStatsStore {
   private agents = new Map<string, DirectoryAgentEntry>();
   private sessions = new Map<string, DirectoryAgentEntry | null>();
   private providerSessions = new Map<string, DirectoryAgentEntry>();
+  private externalParentLinks = new Map<string, string>();
   private coverage: Coverage = {
     earliestAt: null,
     latestAt: null,
@@ -999,7 +1140,26 @@ export class TokenStatsStore {
     roots: [],
   };
   private ingesterState: unknown;
+  private pendingRebuild = false;
+  private queuedSaveCursor: unknown;
   private pendingSave = Promise.resolve();
+
+  constructor(options: TokenStatsStoreOptions = {}) {
+    this.maxFoldedKeys =
+      typeof options.maxFoldedKeys === "number" && Number.isSafeInteger(options.maxFoldedKeys) && options.maxFoldedKeys >= 0
+        ? Math.min(options.maxFoldedKeys, MAX_FOLDED_KEYS)
+        : MAX_FOLDED_KEYS;
+    this.maxFoldedDigests =
+      typeof options.maxFoldedDigests === "number" && Number.isSafeInteger(options.maxFoldedDigests) && options.maxFoldedDigests >= 0
+        ? Math.min(options.maxFoldedDigests, MAX_FOLDED_DIGESTS)
+        : MAX_FOLDED_DIGESTS;
+  }
+
+  consumePendingRebuild(): boolean {
+    const needed = this.pendingRebuild;
+    this.pendingRebuild = false;
+    return needed;
+  }
 
   ingestCalls(calls: readonly ParsedTokenCall[], now = Date.now()): boolean {
     let changed = this.prune(now);
@@ -1007,7 +1167,7 @@ export class TokenStatsStore {
     for (const call of calls) {
       if (!call.key || !validTimestamp(call.at) || !TOKEN_SOURCE_SET.has(call.source)) continue;
       if (!call.sessionId || call.sessionId.length > 256 || (call.parentSessionId?.length ?? 0) > 256) continue;
-      if (!this.foldedKeys.has(call.key)) incoming.set(call.key, usage(call));
+      if (!this.hasFoldedKey(call.key)) incoming.set(call.key, usage(call));
     }
     for (const entry of incoming.values()) {
       const existing = this.calls.get(entry.key);
@@ -1061,6 +1221,8 @@ export class TokenStatsStore {
   }
 
   updateDirectory(entries: readonly DirectoryAgentEntry[]): void {
+    const valid = entries.filter((entry) => entry.agentId && entry.provider);
+    if (isDeepStrictEqual(valid, [...this.agents.values()])) return;
     this.dirVersion++;
     this.agents.clear();
     this.sessions.clear();
@@ -1078,9 +1240,8 @@ export class TokenStatsStore {
       }
     };
     const previousBindings: Array<{ provider: string; sessionId: string; record: DirectoryAgentEntry }> = [];
-    for (const entry of entries) {
-      if (!entry.agentId || !entry.provider) continue;
-      const agent = { ...entry };
+    for (const entry of valid) {
+      const agent = structuredClone(entry);
       this.agents.set(agent.agentId, agent);
       if (agent.sessionId) {
         bindSession(agent.provider, agent.sessionId, agent, true);
@@ -1106,8 +1267,34 @@ export class TokenStatsStore {
     }
   }
 
+  updateParentLinks(
+    links: ReadonlyArray<{ source: TokenSource; sessionId: string; parentSessionId: string }>,
+  ): boolean {
+    const next = new Map<string, string>();
+    for (const link of links) {
+      if (!TOKEN_SOURCE_SET.has(link.source)) continue;
+      const sid = clip(link.sessionId, 256);
+      const pid = clip(link.parentSessionId, 256);
+      if (!sid || !pid || sid === pid) continue;
+      next.set(sessionKey(link.source, sid), pid);
+    }
+    if (next.size === this.externalParentLinks.size) {
+      let same = true;
+      for (const [k, v] of next) {
+        if (this.externalParentLinks.get(k) !== v) {
+          same = false;
+          break;
+        }
+      }
+      if (same) return false;
+    }
+    this.externalParentLinks = next;
+    this.dirVersion++;
+    return true;
+  }
+
   setCoverage(update: CoverageUpdate): void {
-    this.coverage = coverageSchema.parse({
+    const next = coverageSchema.parse({
       ...this.coverage,
       ...update,
       backfill: { ...this.coverage.backfill, ...update.backfill },
@@ -1117,6 +1304,8 @@ export class TokenStatsStore {
         }))
         : this.coverage.roots,
     });
+    if (isDeepStrictEqual(this.coverage, next)) return;
+    this.coverage = next;
     this.dataVersion++;
   }
 
@@ -1239,7 +1428,7 @@ export class TokenStatsStore {
     };
     const live = new Map<string, StoredTiming[]>();
     for (const timing of this.timings.values()) {
-      if (timing.at < cutoff) continue;
+      if (timing.at < cutoff || !isPlausibleLiveTiming(timing)) continue;
       if (timing.at > now) {
         until = Math.min(until, timing.at);
         continue;
@@ -1278,7 +1467,7 @@ export class TokenStatsStore {
       addTokenCounts(allTime, counts);
       project(entry, summary, counts, slot);
     };
-    const parentLinks = new Map<string, string>();
+    const parentLinks = new Map<string, string>(this.externalParentLinks);
     const collectParent = (bucket: IndexedRollup) => {
       if (bucket.parentSessionId && bucket.parentSessionId !== bucket.sessionId) {
         parentLinks.set(sessionKey(bucket.source, bucket.sessionId), bucket.parentSessionId);
@@ -1327,23 +1516,41 @@ export class TokenStatsStore {
         }
         return;
       }
-      const sessionId = resolveRootSession(bucket.source, bucket.parentSessionId ?? bucket.sessionId);
+      const directParent = bucket.parentSessionId ?? parentLinks.get(sessionKey(bucket.source, bucket.sessionId)) ?? null;
+      const sessionId = resolveRootSession(bucket.source, directParent ?? bucket.sessionId);
       const session = sessionKey(bucket.source, sessionId);
       const agent = hasAgents
         ? (this.providerSessions.get(session) ?? this.sessions.get(sessionId) ?? undefined)
         : undefined;
       const entry = {
         at: bucket.lastAt, source: bucket.source, sessionId, session, agent, project: bucket.project,
-        subagent: bucket.subagent, model: bucket.model ?? clip(agent?.model, 240),
+        subagent: bucket.subagent || directParent !== null || sessionId !== bucket.sessionId,
+        model: bucket.model ?? clip(agent?.model, 240),
       };
       if (bucket.lastAt <= now && (bucket.lastAt < (previousFirstDay - 1) * DAY_MS || clock.hour(bucket.firstAt) === last)) {
         addUsage(entry, bucket, last);
         return;
       }
+      const completeCold = instants === undefined && bucket.lastAt <= now;
+      const windowStart = firstDay * 24;
+      const windowCalls = completeCold
+        ? bucket.minutes.reduce((sum, slice) => clock.hour(slice.lastAt) >= windowStart ? sum + slice.calls : sum, 0)
+        : 0;
+      let emitSpeed = windowCalls > 0;
       for (const summary of bucket.minutes) {
         const hour = clock.hour(summary.lastAt);
         if (summary.lastAt <= now && (!instants || clock.hour(summary.firstAt) === hour)) {
-          addUsage({ ...entry, at: summary.lastAt }, summary, hour);
+          let projected = summary;
+          if (emitSpeed && hour >= windowStart) {
+            emitSpeed = false;
+            const speedSamples: WeightedSpeed[] = windowCalls === bucket.calls
+              ? bucket.speedSamples
+              : bucket.speedSamples.map(([speed, weight]) => [speed, weight * windowCalls / bucket.calls]);
+            projected = { ...summary, speedSamples };
+          } else if (!instants && !completeCold && summary.fastest) {
+            projected = { ...summary, speedSamples: [[summary.fastest.tps, 1]] };
+          }
+          addUsage({ ...entry, at: summary.lastAt }, projected, hour);
         } else if (summary.firstAt > now || !instants) {
           until = Math.min(until, instants ? summary.firstAt : summary.lastAt);
         } else {
@@ -1439,7 +1646,9 @@ export class TokenStatsStore {
       version: LEDGER_VERSION,
       calls,
       hourlyRollups,
-      foldedKeys: [...this.foldedKeys],
+      foldedKeys: [...this.foldedKeys.keys()],
+      foldedDigests: this.packFoldedDigests(),
+      retiredFoldedDigests: this.retiredFoldedDigests.size ? packDigests(this.retiredFoldedDigests) : undefined,
       timings,
       archivedCalls,
       archive: { ...this.archive, counts: countsOf(this.archiveBaseline) },
@@ -1453,9 +1662,8 @@ export class TokenStatsStore {
   }
 
   serializeEnvelope(ingesterState = this.ingesterState): PackedLedgerEnvelope {
-    const state = this.serialize(ingesterState);
-    const data = brotliCompressSync(JSON.stringify(packLedger(state)), {
-      params: { [constants.BROTLI_PARAM_QUALITY]: 4 },
+    const data = brotliCompressSync(this.encodeLedger(ingesterState), {
+      params: { [constants.BROTLI_PARAM_QUALITY]: 2 },
     });
     return { version: LEDGER_VERSION, encoding: "br+base64", data: data.toString("base64") };
   }
@@ -1471,12 +1679,15 @@ export class TokenStatsStore {
     for (const call of state.archivedCalls) archivedCalls.set(call.key, call);
     const hourlyRollups = new Map<string, HourlyRollup>();
     for (const bucket of state.hourlyRollups) hourlyRollups.set(hourlyKey(bucket.utcHourEpoch, bucket), bucket);
-    const foldedKeys = new Set<string>(state.foldedKeys);
+    const foldedKeys = new Map<string, number>();
+    for (let i = 0; i < state.foldedKeys.length; i++) {
+      foldedKeys.set(state.foldedKeys[i]!, state.foldedKeyDays[i] ?? 0);
+    }
     if (calls.size !== state.calls.length || timings.size !== state.timings.length
       || archivedCalls.size !== state.archivedCalls.length
       || hourlyRollups.size !== state.hourlyRollups.length
       || foldedKeys.size !== state.foldedKeys.length) return false;
-    for (const key of foldedKeys) {
+    for (const key of foldedKeys.keys()) {
       if (calls.has(key) || archivedCalls.has(key)) return false;
     }
     for (const key of archivedCalls.keys()) {
@@ -1485,11 +1696,28 @@ export class TokenStatsStore {
     for (const [key, timing] of timings) {
       if (!isPlausibleLiveTiming(timing)) timings.delete(key);
     }
+    const foldedDigestsByDay = new Map<number, Set<bigint>>();
+    const foldedDigestSet = new Set<bigint>();
+    for (const [day, digests] of state.foldedDigests) {
+      let bucket = foldedDigestsByDay.get(day);
+      for (const digest of digests) {
+        if (foldedDigestSet.has(digest)) continue;
+        if (!bucket) {
+          bucket = new Set<bigint>();
+          foldedDigestsByDay.set(day, bucket);
+        }
+        bucket.add(digest);
+        foldedDigestSet.add(digest);
+      }
+    }
     this.calls.clear();
     this.hotHours.clear();
     this.dirtyHours.clear();
     this.hourlyRollups = hourlyRollups;
     this.foldedKeys = foldedKeys;
+    this.foldedDigestsByDay = foldedDigestsByDay;
+    this.foldedDigestSet = foldedDigestSet;
+    this.retiredFoldedDigests = new Set(state.retiredFoldedDigests);
     this.timings = timings;
     this.archivedCalls = archivedCalls;
     this.archiveBaseline = state.archive.counts;
@@ -1498,6 +1726,7 @@ export class TokenStatsStore {
     this.receiptBounds = undefined;
     this.coverage = state.coverage;
     this.ingesterState = state.ingesterState;
+    this.pendingRebuild = false;
     this.cutoff = -Infinity;
     this.hotCutoff = -Infinity;
     this.newestSnapshot = -Infinity;
@@ -1511,22 +1740,44 @@ export class TokenStatsStore {
     return true;
   }
 
-  async saveToFile(filePath = pluginDataFile("token-stats.json"), ingesterState?: unknown): Promise<void> {
-    const state = this.serialize();
-    const write = this.pendingSave.then(async () => {
-      const cursor = ingesterState === undefined ? this.ingesterState : ingesterState;
-      const data = await compress(JSON.stringify(packLedger({ ...state, ingesterState: cursor })), {
-        params: { [constants.BROTLI_PARAM_QUALITY]: 4 },
-      });
-      const content = JSON.stringify({ version: state.version, encoding: "br+base64", data: data.toString("base64") });
-      await writeTextAtomic(filePath, content);
-      this.ingesterState = cursor;
-    });
-    this.pendingSave = write.catch(() => {});
-    await write;
+  private encodeLedger(ingesterState: unknown): string {
+    this.prune(this.newestSnapshot);
+    return JSON.stringify(packLedger({
+      version: LEDGER_VERSION,
+      calls: this.calls.values(),
+      hourlyRollups: this.hourlyRollups.values(),
+      foldedKeys: [...this.foldedKeys.keys()],
+      foldedDigests: this.packFoldedDigests(),
+      retiredFoldedDigests: this.retiredFoldedDigests.size ? packDigests(this.retiredFoldedDigests) : undefined,
+      timings: [...this.timings.values()],
+      archivedCalls: [...this.archivedCalls.values()],
+      archive: { ...this.archive, counts: this.archiveBaseline },
+      coverage: this.coverage,
+      ingesterState,
+    }, this.packFoldedKeyDays()));
   }
 
-  async loadFromFile(filePath = pluginDataFile("token-stats.json")): Promise<unknown> {
+  async saveToFile(filePath = pluginDataFile("token-stats.json"), ingesterState?: unknown): Promise<void> {
+    if (ingesterState !== undefined) this.queuedSaveCursor = ingesterState;
+    const cursor = this.queuedSaveCursor === undefined ? this.ingesterState : this.queuedSaveCursor;
+    const write = this.pendingSave.then(async () => {
+      const data = await compress(this.encodeLedger(cursor), {
+        params: { [constants.BROTLI_PARAM_QUALITY]: 2 },
+      });
+      const content = JSON.stringify({ version: LEDGER_VERSION, encoding: "br+base64", data: data.toString("base64") });
+      await writeTextAtomic(filePath, content);
+      this.pendingRebuild = false;
+    });
+    const settled = write.catch(() => {});
+    this.pendingSave = settled;
+    try {
+      await write;
+    } finally {
+      if (this.pendingSave === settled) this.queuedSaveCursor = undefined;
+    }
+  }
+
+  async loadFromFile(filePath = pluginDataFile("token-stats.json"), now = Date.now()): Promise<unknown> {
     await this.pendingSave;
     let text: string;
     try {
@@ -1535,8 +1786,122 @@ export class TokenStatsStore {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
       throw error;
     }
-    if (!this.hydrate(JSON.parse(text))) throw new Error("Invalid token stats ledger");
-    return this.ingesterState;
+    const parsed: unknown = JSON.parse(text);
+    if (this.hydrate(parsed, now)) {
+      const cursor = this.ingesterState;
+      this.ingesterState = undefined;
+      return cursor;
+    }
+    const legacyTimings = extractLegacyTimings(parsed);
+    if (legacyTimings !== null) {
+      this.resetWithTimings(legacyTimings, now);
+      this.pendingRebuild = true;
+      return undefined;
+    }
+    throw new Error("Invalid token stats ledger");
+  }
+
+  private resetWithTimings(legacyTimings: readonly StoredTiming[], now: number): void {
+    this.calls.clear();
+    this.hotHours.clear();
+    this.dirtyHours.clear();
+    this.hourlyRollups.clear();
+    this.foldedKeys.clear();
+    this.foldedDigestsByDay.clear();
+    this.foldedDigestSet.clear();
+    this.retiredFoldedDigests.clear();
+    this.timings.clear();
+    this.archivedCalls.clear();
+    this.archiveBaseline = emptyTokenCounts();
+    this.archive = { counts: emptyTokenCounts(), earliestAt: null, latestAt: null };
+    this.receiptBounds = undefined;
+    this.coverage = {
+      earliestAt: null,
+      latestAt: null,
+      backfill: { status: "scanning", files: 0, filesDone: 0, bytes: 0, bytesDone: 0 },
+      roots: [],
+    };
+    this.ingesterState = undefined;
+    this.cutoff = -Infinity;
+    this.hotCutoff = -Infinity;
+    this.newestSnapshot = -Infinity;
+    this.prune(now);
+    for (const timing of legacyTimings) {
+      if (timing.at < this.cutoff || !isPlausibleLiveTiming(timing)) continue;
+      this.timings.set(timingKey(timing), timing);
+      if (this.timings.size > MAX_TIMINGS) {
+        let oldestKey = "";
+        let oldestAt = Infinity;
+        for (const [candidate, value] of this.timings) {
+          if (value.at >= oldestAt) continue;
+          oldestKey = candidate;
+          oldestAt = value.at;
+        }
+        if (oldestKey) this.timings.delete(oldestKey);
+      }
+    }
+    this.markDataChanged();
+  }
+
+  private hasFoldedKey(key: string): boolean {
+    if (this.foldedKeys.has(key)) return true;
+    if (!this.foldedDigestSet.size && !this.retiredFoldedDigests.size) return false;
+    const digest = keyDigest(key);
+    return this.foldedDigestSet.has(digest) || this.retiredFoldedDigests.has(digest);
+  }
+
+  private rememberFoldedDigest(utcDayEpoch: number, digest: bigint): void {
+    if (utcDayEpoch < this.cutoff) {
+      this.rememberRetiredDigest(digest);
+      return;
+    }
+    if (this.maxFoldedDigests === 0 || this.foldedDigestSet.has(digest)) return;
+    let bucket = this.foldedDigestsByDay.get(utcDayEpoch);
+    if (!bucket) {
+      bucket = new Set<bigint>();
+      this.foldedDigestsByDay.set(utcDayEpoch, bucket);
+    }
+    bucket.add(digest);
+    this.foldedDigestSet.add(digest);
+    if (this.foldedDigestSet.size > this.maxFoldedDigests) {
+      this.evictOldestFoldedDigest();
+    }
+  }
+
+  private evictOldestFoldedDigest(): void {
+    let oldestDay = Infinity;
+    for (const day of this.foldedDigestsByDay.keys()) {
+      if (day < oldestDay) oldestDay = day;
+    }
+    if (!Number.isFinite(oldestDay)) return;
+    const bucket = this.foldedDigestsByDay.get(oldestDay);
+    if (!bucket) return;
+    const first = bucket.values().next().value;
+    if (first !== undefined) {
+      bucket.delete(first);
+      this.foldedDigestSet.delete(first);
+    }
+    if (bucket.size === 0) this.foldedDigestsByDay.delete(oldestDay);
+  }
+
+  private packFoldedKeyDays(): number[] {
+    const out: number[] = new Array(this.foldedKeys.size);
+    let i = 0;
+    for (const day of this.foldedKeys.values()) {
+      out[i++] = Math.floor(day / DAY_MS);
+    }
+    return out;
+  }
+
+  private packFoldedDigests(): PackedFoldedDigests {
+    const days = [...this.foldedDigestsByDay.keys()].sort((a, b) => a - b);
+    const out: PackedFoldedDigests = [];
+    for (const day of days) {
+      const bucket = this.foldedDigestsByDay.get(day);
+      if (!bucket || bucket.size === 0) continue;
+      out.push([day, packDigests(bucket)]);
+    }
+    return out;
   }
 
   private markDataChanged(): void {
@@ -1629,8 +1994,24 @@ export class TokenStatsStore {
 
   private fold(call: StoredCall): void {
     addToRollups(this.hourlyRollups, call);
-    this.foldedKeys.add(call.key);
-    if (this.foldedKeys.size > MAX_FOLDED_KEYS) this.foldedKeys.delete(this.foldedKeys.values().next().value!);
+    const day = Math.floor(call.at / DAY_MS) * DAY_MS;
+    if (this.maxFoldedKeys === 0) {
+      this.rememberFoldedDigest(day, keyDigest(call.key));
+      return;
+    }
+    this.foldedKeys.set(call.key, day);
+    if (this.foldedKeys.size > this.maxFoldedKeys) {
+      const oldest = this.foldedKeys.entries().next().value!;
+      this.foldedKeys.delete(oldest[0]);
+      this.rememberFoldedDigest(oldest[1], keyDigest(oldest[0]));
+    }
+  }
+
+  private rememberRetiredDigest(digest: bigint): void {
+    this.retiredFoldedDigests.add(digest);
+    if (this.retiredFoldedDigests.size > MAX_RETIRED_FOLDED_DIGESTS) {
+      this.retiredFoldedDigests = new Set([...this.retiredFoldedDigests].slice(4_096));
+    }
   }
 
   private prune(now: number): boolean {
@@ -1655,6 +2036,21 @@ export class TokenStatsStore {
     }
     if (cutoff > this.cutoff) {
       this.cutoff = cutoff;
+      for (const [day, digests] of this.foldedDigestsByDay) {
+        if (day >= cutoff) continue;
+        this.foldedDigestsByDay.delete(day);
+        for (const digest of digests) {
+          this.foldedDigestSet.delete(digest);
+          this.rememberRetiredDigest(digest);
+        }
+        changed = true;
+      }
+      for (const [key, day] of this.foldedKeys) {
+        if (day >= cutoff) continue;
+        this.foldedKeys.delete(key);
+        this.rememberRetiredDigest(keyDigest(key));
+        changed = true;
+      }
       for (const [key, bucket] of this.hourlyRollups) {
         if (bucket.utcHourEpoch >= cutoff) continue;
         this.hourlyRollups.delete(key);

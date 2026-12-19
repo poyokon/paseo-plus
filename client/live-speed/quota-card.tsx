@@ -1,7 +1,9 @@
+import { quotaRisk, quotaSummary } from "./quota-summary";
+import { Badge, Button, SectionHeader, row } from "../ui/primitives";
 import type { PluginTheme } from "@getpaseo/plugin";
 import { Icon, ProviderIcon } from "@getpaseo/plugin/client/ui";
 import { useEffect, useState } from "react";
-import { Pressable, Text, View } from "react-native";
+import { Text, View } from "react-native";
 import type { QuotaAccount, QuotaSnapshot, QuotaWindow } from "../../shared/quota";
 import { formatRate, providerColor } from "./format";
 import { createLiveSpeedPalette, type LiveSpeedPalette } from "./palette";
@@ -38,13 +40,6 @@ function windowLabel(quota: QuotaWindow): string {
   return "额度窗口";
 }
 
-function quotaRisk({ usedPct, resetsAt, projectedDepleteAt }: QuotaWindow): string | null {
-  if (projectedDepleteAt !== null && resetsAt !== null && projectedDepleteAt < resetsAt) {
-    return "即将耗尽";
-  }
-  return usedPct !== null && usedPct >= 90 ? "额度紧张" : null;
-}
-
 function QuotaWindowRow({ quota, theme, now, palette }: {
   quota: QuotaWindow;
   theme: PluginTheme;
@@ -73,18 +68,7 @@ function QuotaWindowRow({ quota, theme, now, palette }: {
       <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 6 }}>
         <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", flexShrink: 1, gap: 6 }}>
           <Text style={{ color: colors.foreground, flexShrink: 1, fontSize: 12, fontWeight: "600" }}>{label}</Text>
-          {risk && (
-            <View style={{
-              backgroundColor: palette.dangerSoft,
-              borderWidth: 1,
-              borderColor: palette.dangerBorder,
-              borderRadius: 999,
-              paddingHorizontal: 7,
-              paddingVertical: 1,
-            }}>
-              <Text style={{ color: danger, fontSize: 11, fontWeight: "700" }}>{risk}</Text>
-            </View>
-          )}
+          {risk && <Badge theme={theme} label={risk} tone="danger" />}
         </View>
         <Text style={{ color, fontSize: 12, fontVariant: ["tabular-nums"], marginLeft: "auto" }}>{usedLabel}</Text>
       </View>
@@ -99,7 +83,7 @@ function QuotaWindowRow({ quota, theme, now, palette }: {
         )}
       </View>
       <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-        <Text style={{ color: colors.foregroundMuted, fontSize: 11, flexShrink: 1 }}>
+        <Text style={{ color: colors.foregroundMuted, fontSize: 12, flexShrink: 1 }}>
           {untilReset === null ? "重置时间未知" : untilReset > 0 ? `${timeLeft(untilReset)}后重置` : "已到重置时间，等待下次采样"}
         </Text>
         {history.length >= 2 && (
@@ -126,7 +110,7 @@ function QuotaWindowRow({ quota, theme, now, palette }: {
           padding: 6, borderRadius: 6, backgroundColor: palette.dangerSoft,
         }}>
           <Icon name="TriangleAlert" size={12} color={danger} />
-          <Text style={{ color: danger, fontSize: 11, flexShrink: 1 }}>{depletion}</Text>
+          <Text style={{ color: danger, fontSize: 12, flexShrink: 1 }}>{depletion}</Text>
         </View>
       )}
     </View>
@@ -147,7 +131,7 @@ function AccountCard({ account, theme, compact, now, palette }: {
   return (
     <View style={{
       flexGrow: compact ? 0 : 1, flexBasis: compact ? "auto" : 275, minWidth: 0,
-      borderColor: palette.divider, borderWidth: 1, borderRadius: 12,
+      borderRadius: 8,
       borderLeftWidth: atRisk ? 3 : 1,
       borderLeftColor: atRisk ? palette.danger : palette.divider,
       backgroundColor: colors.surface0, padding: compact ? 12 : 14, gap: 8,
@@ -156,32 +140,35 @@ function AccountCard({ account, theme, compact, now, palette }: {
         <ProviderIcon provider={account.providerId} size={16} color={providerColor(account.providerId, palette.dark)} />
         <Text style={{ color: colors.foreground, fontSize: 13, fontWeight: "700", flexShrink: 1 }}>{account.source}</Text>
         {account.maskedAccount && (
-          <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>{account.maskedAccount}</Text>
+          <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>{account.maskedAccount}</Text>
         )}
         {account.plan && (
           <Text style={{
-            color: colors.foregroundMuted, fontSize: 11, backgroundColor: colors.surface2,
+            color: colors.foregroundMuted, fontSize: 12, backgroundColor: colors.surface2,
             borderRadius: 4, paddingHorizontal: 5, paddingVertical: 2,
           }}>{account.plan}</Text>
         )}
         <View style={{ flexDirection: "row", alignItems: "center", gap: 4, marginLeft: "auto" }}>
           <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: statusColor }} />
-          <Text style={{ color: statusColor, fontSize: 11 }}>{statusLabels[account.status]}</Text>
+          <Text style={{ color: statusColor, fontSize: 12 }}>{statusLabels[account.status]}</Text>
         </View>
       </View>
       {account.windows.map(quota => (
         <QuotaWindowRow key={quota.id} quota={quota} theme={theme} now={now} palette={palette} />
       ))}
       {account.windows.length === 0 && (
-        <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>暂无额度窗口</Text>
+        <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>暂无额度窗口</Text>
       )}
     </View>
   );
 }
 
 export function QuotaCard({ theme, compact, snapshot, loading, onRefresh }: QuotaCardProps) {
+  const [expanded, setExpanded] = useState(false);
   const [clock, setClock] = useState(Date.now);
   const accounts = snapshot?.accounts ?? [];
+  const { atRisk, unavailable, highest } = quotaSummary(accounts);
+  const showDetails = expanded || (!compact && accounts.length <= 2);
   const hasCountdown = accounts.some(account => account.windows.some(quota => quota.resetsAt !== null));
   useEffect(() => {
     if (!hasCountdown) return;
@@ -197,31 +184,26 @@ export function QuotaCard({ theme, compact, snapshot, loading, onRefresh }: Quot
 
   return (
     <View style={{ gap: 8 }}>
-      <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-        <Text accessibilityRole="header" style={{ color: colors.foreground, fontSize: 14, fontWeight: "700" }}>
-          Provider 额度
-        </Text>
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel="刷新 Provider 额度"
-          accessibilityState={{ busy: refreshing, disabled: refreshing }}
-          disabled={refreshing}
-          onPress={onRefresh}
-          style={({ pressed }) => ({
-            flexDirection: "row", alignItems: "center", gap: 5, paddingHorizontal: 8,
-            minHeight: 44, borderRadius: 7, backgroundColor: pressed ? colors.surface2 : "transparent",
-          })}
-        >
-          <Icon name="RefreshCw" size={13} color={colors.foregroundMuted} />
-          <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>{refreshing ? "刷新中…" : "刷新"}</Text>
-        </Pressable>
-      </View>
+      <SectionHeader theme={theme} title="服务商额度">
+        <Button theme={theme} size="sm" variant="ghost" label={refreshing ? "刷新中…" : "刷新"}
+          icon="RefreshCw" accessibilityLabel="刷新服务商额度" onPress={onRefresh} busy={refreshing} disabled={refreshing} />
+      </SectionHeader>
       {accounts.length === 0 && !error && (
         <Text style={{ color: colors.foregroundMuted, fontSize: 12 }}>
           {refreshing ? "正在读取额度…" : "暂无 Provider 额度数据"}
         </Text>
       )}
-      {accounts.length > 0 && (
+      {(compact || accounts.length > 2) && accounts.length > 0 && (
+        <View style={row}>
+          <Button theme={theme} size="sm" label={`${accounts.length} 个账号`}
+            icon={expanded ? "ChevronUp" : "ChevronDown"} expanded={expanded}
+            onPress={() => setExpanded(open => !open)} />
+          <Badge theme={theme} label={highest === null ? "用量未知" : `最高已用 ${formatRate(highest)}%`} />
+          {atRisk > 0 && <Badge theme={theme} tone="danger" label={`${atRisk} 个账号额度紧张`} />}
+          {unavailable > 0 && <Badge theme={theme} tone="warning" label={`${unavailable} 个账号不可用`} />}
+        </View>
+      )}
+      {accounts.length > 0 && showDetails && (
         <View style={{ flexDirection: compact ? "column" : "row", flexWrap: compact ? "nowrap" : "wrap", gap: 8 }}>
           {accounts.map(account => (
             <AccountCard key={account.key} account={account} theme={theme} compact={compact} palette={palette} now={now} />

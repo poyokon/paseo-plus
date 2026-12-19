@@ -20,7 +20,7 @@ const loader = registerHooks({
 });
 
 const {
-  createTokenParserState, discoverTokenLogRoots, parseAntigravityLine, parseClaudeHistoryLine,
+  createTokenParserState, discoverTokenLogRoots, parseAntigravityLine, parseAntigravityNativeLine, parseClaudeHistoryLine,
   parseCodexHistoryLine, parsePiHistoryLine, TokenLogIngester,
 } = await import("./parsers");
 
@@ -363,10 +363,11 @@ test("portion is additive across shared boundaries and includes calls ending now
   assert.equal(portion(timed, at, mid) + portion(timed, mid, now), 7);
 });
 
-test("native polling waits for a newline, preserves split UTF-8 and follows archived rollouts", async (t) => {
+test("native polling waits for a newline, preserves split UTF-8, follows moved rollouts, and skips archived_sessions", async (t) => {
   const { NativeLogTailer } = await import("../live-speed/native-logs");
   const home = await fixture(t);
   const path = join(home, "sessions/rollout-thread.jsonl");
+  const moved = join(home, "sessions/moved/rollout-thread.jsonl");
   const archived = join(home, "archived_sessions/rollout-thread.jsonl");
   const head = Buffer.from(lines(codex("session_meta", 0, { id: "thread", cwd: "/中文" })));
   const split = head.indexOf(Buffer.from("中")) + 1;
@@ -374,7 +375,10 @@ test("native polling waits for a newline, preserves split UTF-8 and follows arch
   await appendFile(path, head.subarray(0, split));
   const calls: Array<[string, number, string | undefined]> = [];
   const tailer = new NativeLogTailer({
-    roots: [{ source: "codex", path: dirname(path) }, { source: "codex", path: dirname(archived) }],
+    roots: [
+      { source: "codex", path: dirname(path) },
+      { source: "codex", path: dirname(archived) },
+    ],
     onCall: (call, previous) => calls.push([call.cwd, call.at, previous?.key]),
     now: () => Date.now(),
   });
@@ -385,14 +389,19 @@ test("native polling waits for a newline, preserves split UTF-8 and follows arch
   assert.equal(await tailer.poll(false), true);
   assert.deepEqual(calls, [["/中文", at + 150, undefined]]);
 
-  await mkdir(dirname(archived));
-  await rename(path, archived);
-  await appendFile(archived, lines(legacyPair));
+  await mkdir(dirname(moved), { recursive: true });
+  await rename(path, moved);
+  await appendFile(moved, lines(legacyPair));
   assert.equal(await tailer.poll(true), true);
   assert.equal(calls.length, 2);
   assert.deepEqual(calls[1]?.slice(0, 2), ["/中文", at + 1_000]);
   assert.ok(calls[1]?.[2]);
   assert.equal(await tailer.poll(true), false);
+
+  await mkdir(dirname(archived), { recursive: true });
+  await writeFile(archived, lines(codex("session_meta", 0, { id: "archived-thread", cwd: "/中文" }), nativeRecord));
+  assert.equal(await tailer.poll(true), false);
+  assert.equal(calls.length, 2);
 });
 
 test("Codex ingests .jsonl.zst archives, extracts session UUID, skips them in live tailer, and tolerates corrupt zst", async (t) => {
@@ -638,4 +647,540 @@ test("Antigravity subagent transcripts extract step-0 sender parent UUID without
   assert.equal(res.calls[0]?.parentSessionId, parentId);
   assert.equal(res.calls[0]?.isSubagent, true);
   assert.equal(JSON.stringify(ingester.exportState()).includes(secretPrompt), false);
+});
+
+test("Antigravity /swarm workers extract parent UUID past leading system board notices across byte-limited restarts without false-matching coordinator replies", async (t) => {
+  const home = await fixture(t);
+  const brain = join(home, "brain");
+  const coordinatorId = "4aeab8fd-872a-4ef7-9cc4-9830baf6a415";
+  const workerId = "b9b36d7e-4c97-4929-849b-be7ac880c3d0";
+  const secretPrompt = "SWARM_SECRET_BRIEF_MUST_NOT_LEAK";
+
+  // 1. Swarm worker: step 0 is sender=system board notice, step 1 is sender=<coordinator>, step 2 is PLANNER_RESPONSE.
+  const workerFile = join(brain, workerId, ".system_generated", "logs", "transcript.jsonl");
+  const workerData = lines(
+    {
+      step_index: 0,
+      source: "SYSTEM",
+      type: "SYSTEM_MESSAGE",
+      status: "DONE",
+      created_at: time(0),
+      content: `[Message] timestamp=${time(0)} sender=system priority=MESSAGE_PRIORITY_HIGH content=[swarm] new board message #17`,
+    },
+    {
+      step_index: 1,
+      source: "SYSTEM",
+      type: "SYSTEM_MESSAGE",
+      status: "DONE",
+      created_at: time(100),
+      content: `[Message] timestamp=${time(100)} sender=${coordinatorId} priority=MESSAGE_PRIORITY_HIGH content=You have just started. ${secretPrompt}`,
+    },
+    {
+      step_index: 2,
+      type: "PLANNER_RESPONSE",
+      status: "DONE",
+      created_at: time(1_000),
+      model: "gemini-4-neon-high",
+      input_tokens: 15_000,
+      cache_read_tokens: 5_000,
+      output_tokens: 420,
+    },
+  );
+  await log(workerFile, workerData);
+
+  // 2. Coordinator: step 0 is USER_INPUT, later step has SYSTEM_MESSAGE with sender=<workerId>.
+  // Coordinator must NEVER treat a worker's reply as its own parent!
+  const coordFile = join(brain, coordinatorId, ".system_generated", "logs", "transcript.jsonl");
+  await log(coordFile, lines(
+    {
+      step_index: 0,
+      source: "USER_EXPLICIT",
+      type: "USER_INPUT",
+      status: "DONE",
+      created_at: time(0),
+      content: "<USER_REQUEST>/swarm fix bug</USER_REQUEST>",
+    },
+    {
+      step_index: 1,
+      type: "PLANNER_RESPONSE",
+      status: "DONE",
+      created_at: time(500),
+      model: "gemini-4-neon-high",
+      input_tokens: 10_000,
+      cache_read_tokens: 0,
+      output_tokens: 200,
+    },
+    {
+      step_index: 2,
+      source: "SYSTEM",
+      type: "SYSTEM_MESSAGE",
+      status: "DONE",
+      created_at: time(2_000),
+      content: `[Message] timestamp=${time(2_000)} sender=${workerId} priority=MESSAGE_PRIORITY_HIGH content=Worker finished`,
+    },
+    {
+      step_index: 3,
+      type: "PLANNER_RESPONSE",
+      status: "DONE",
+      created_at: time(3_000),
+      model: "gemini-4-neon-high",
+      input_tokens: 2_000,
+      cache_read_tokens: 10_000,
+      output_tokens: 150,
+    },
+  ));
+
+  const roots: DiscoveredLogRoot[] = [{ source: "antigravity", path: brain, archived: false }];
+
+  // Byte-limited scan (17B per batch) with mid-line restart verifies streaming sender detection + zero prompt leak.
+  let ingester = new TokenLogIngester({ roots });
+  const collected = [];
+  let latestParentLinks: Array<{ source: string; sessionId: string; parentSessionId: string }> = [];
+  let restarted = false;
+  let guard = 0;
+  while (guard++ < 2_000) {
+    const res = await ingester.scanStep({ maxFilesPerBatch: 2, maxBytesPerBatch: 17 });
+    collected.push(...res.calls);
+    if (res.parentLinks) latestParentLinks = res.parentLinks;
+    const checkpoint = JSON.stringify(ingester.exportState());
+    assert.equal(checkpoint.includes(secretPrompt), false, "checkpoint must never retain swarm brief text");
+    if (!restarted && res.backfill.bytesDone > 120) {
+      ingester = new TokenLogIngester({ roots });
+      ingester.importState(JSON.parse(checkpoint));
+      restarted = true;
+    }
+    if (res.backfill.status === "complete") break;
+  }
+  assert.ok(restarted);
+  const workerCall = collected.find((c) => c.sessionId === workerId);
+  assert.ok(workerCall, "expected worker PLANNER_RESPONSE call");
+  assert.equal(workerCall.parentSessionId, coordinatorId);
+  assert.equal(workerCall.isSubagent, true);
+  assert.equal(workerCall.output, 420);
+
+  const coordCalls = collected.filter((c) => c.sessionId === coordinatorId);
+  assert.equal(coordCalls.length, 2);
+  for (const call of coordCalls) {
+    assert.equal(call.parentSessionId, null);
+    assert.equal(call.isSubagent, undefined);
+  }
+  assert.deepEqual(latestParentLinks, [
+    { source: "antigravity", sessionId: workerId, parentSessionId: coordinatorId },
+  ]);
+});
+
+test("Antigravity ingester resolves forked /swarm parents from conversation_summaries.db and migrates legacy cursors", async (t) => {
+  const home = await fixture(t);
+  const brain = join(home, "brain");
+  const coordinatorId = "b27cd53d-eb91-4dba-b9fc-0a05b33eb8f8";
+  const forkedWorkerId = "5c92a640-a182-4186-95da-76a7d63f375a";
+  const legacyWorkerId = "97bc8ed1-63a2-4f8b-aec6-5a537f562d69";
+  const secretPrompt = "LEGACY_MIGRATION_SECRET_TEXT";
+
+  // Forked worker starts with copied USER_INPUT (no leading SYSTEM_MESSAGE), parent only in conversation_summaries.db.
+  await log(join(brain, forkedWorkerId, ".system_generated", "logs", "transcript.jsonl"), lines(
+    { step_index: 0, type: "USER_INPUT", status: "DONE", created_at: time(0), content: "copied parent prompt" },
+    { step_index: 1, type: "PLANNER_RESPONSE", status: "DONE", created_at: time(1_000), model: "gemini-4-neon-high", input_tokens: 1_000, output_tokens: 250 },
+  ));
+
+  // Legacy worker has L0 sender=system, L1 sender=<coordinator>, simulating an already-scanned pre-fix cursor.
+  const legacyFile = join(brain, legacyWorkerId, ".system_generated", "logs", "transcript.jsonl");
+  await log(legacyFile, lines(
+    { step_index: 0, type: "SYSTEM_MESSAGE", status: "DONE", created_at: time(0), content: `sender=system [swarm] #6` },
+    { step_index: 1, type: "SYSTEM_MESSAGE", status: "DONE", created_at: time(100), content: `sender=${coordinatorId} ${secretPrompt}` },
+    { step_index: 2, type: "PLANNER_RESPONSE", status: "DONE", created_at: time(2_000), model: "gemini-4-neon-high", input_tokens: 2_000, output_tokens: 300 },
+  ));
+
+  // 1. Write sibling conversation_summaries.db with forked worker's parent_conversation_id.
+  const dbPath = join(home, "conversation_summaries.db");
+  const db = new DatabaseSync(dbPath);
+  db.exec(`
+    CREATE TABLE conversation_summaries (
+      conversation_id TEXT PRIMARY KEY,
+      parent_conversation_id TEXT
+    );
+  `);
+  db.prepare("INSERT INTO conversation_summaries VALUES (?, ?)").run(forkedWorkerId, coordinatorId);
+  db.close();
+
+  const roots: DiscoveredLogRoot[] = [{ source: "antigravity", path: brain, archived: false }];
+  const initial = new TokenLogIngester({ roots });
+  const first = await initial.scanStep();
+  const forkedCall = first.calls.find((c) => c.sessionId === forkedWorkerId);
+  assert.equal(forkedCall?.parentSessionId, coordinatorId);
+  assert.equal(forkedCall?.isSubagent, true);
+
+  // 2. Simulate pre-fix persisted state WITHOUT conversation_summaries.db: legacy cursor at EOF with parentSessionId: null
+  //    and agyLeadingSystem: undefined. Migration must recover parentSessionId via bounded head peek without leaking prompt.
+  await rm(dbPath);
+  const legacyState = initial.exportState();
+  const legacyCursor = legacyState.files.find((f) => f.parserState.sessionId === legacyWorkerId)!;
+  legacyCursor.parserState.parentSessionId = null;
+  delete legacyCursor.parserState.agyLeadingSystem;
+
+  const migrated = new TokenLogIngester({ roots });
+  migrated.importState(legacyState);
+  const migratedRes = await migrated.scanStep();
+  assert.equal(migratedRes.calls.length, 0, "migrated EOF file should not re-emit historical calls");
+  assert.ok(
+    migratedRes.parentLinks?.some((l) => l.sessionId === legacyWorkerId && l.parentSessionId === coordinatorId),
+    "legacy swarm cursor must emit recovered parent link",
+  );
+  assert.equal(JSON.stringify(migrated.exportState()).includes(secretPrompt), false);
+
+  // 3. Corrupt conversation_summaries.db degrades gracefully without failing scan coverage.
+  await writeFile(dbPath, "not-a-sqlite-db");
+  const resilient = new TokenLogIngester({ roots });
+  const res = await resilient.scanStep();
+  assert.equal(res.roots[0]?.error, null);
+  assert.equal(res.calls.find((c) => c.sessionId === legacyWorkerId)?.parentSessionId, coordinatorId);
+});
+
+test("Codex .jsonl to .jsonl.zst compression and cross-device moves carry cursor completion without re-emitting", async (t) => {
+  const home = await fixture(t);
+  const roots = discoverTokenLogRoots({ CODEX_HOME: home }, home).filter(({ source }) => source === "codex");
+  const uuid = "01a258f9-4d48-76a3-a94c-5ac759ddebc1";
+  const rawPath = join(home, `sessions/2026/12/09/rollout-2026-12-09T14-41-18-${uuid}.jsonl`);
+  const zstPath = join(home, `sessions/2026/12/09/rollout-2026-12-09T14-41-18-${uuid}.jsonl.zst`);
+  const archivedZstPath = join(home, `archived_sessions/rollout-2026-12-09T14-41-18-${uuid}.jsonl.zst`);
+  const payload = lines(
+    codex("session_meta", 0, { id: uuid, cwd: "/repo" }),
+    codex("turn_context", 0, { cwd: "/repo", model: "gpt-6.3-astra" }),
+    codex("event_msg", 50, { type: "user_message" }),
+    nativeRecord,
+    legacyPair,
+  );
+  await log(rawPath, payload);
+
+  const ingester1 = new TokenLogIngester({ roots });
+  const first = await ingester1.scanStep();
+  assert.equal(first.calls.length, 1);
+  assert.equal(first.backfill.status, "complete");
+
+  // Compress .jsonl -> .jsonl.zst (brand-new inode) and remove .jsonl.
+  await writeFile(zstPath, zstdCompressSync(Buffer.from(payload, "utf8")));
+  await rm(rawPath);
+
+  const ingester2 = new TokenLogIngester({ roots });
+  ingester2.importState(JSON.parse(JSON.stringify(ingester1.exportState())));
+  const afterCompress = await ingester2.scanStep();
+  assert.equal(afterCompress.calls.length, 0);
+  assert.equal(afterCompress.replacedKeys.length, 0);
+  assert.equal(afterCompress.backfill.status, "complete");
+  assert.equal(afterCompress.backfill.filesDone, 1);
+  const stateAfterCompress = ingester2.exportState();
+  assert.equal(stateAfterCompress.files.length, 0);
+  assert.equal(stateAfterCompress.completedArchives?.length, 1);
+  const firstArchiveId = stateAfterCompress.completedArchives![0]!.fileId;
+
+  // Simulate cross-device copy to archived_sessions (new inode, same logical stem & size).
+  await mkdir(dirname(archivedZstPath), { recursive: true });
+  await writeFile(archivedZstPath, zstdCompressSync(Buffer.from(payload, "utf8")));
+  await rm(zstPath);
+  const afterArchiveCopy = await ingester2.scanStep();
+  assert.equal(afterArchiveCopy.calls.length, 0);
+  assert.equal(afterArchiveCopy.backfill.filesDone, 1);
+  const stateAfterCopy = ingester2.exportState();
+  assert.equal(stateAfterCopy.files.length, 0);
+  assert.equal(stateAfterCopy.completedArchives?.length, 1);
+  assert.notEqual(stateAfterCopy.completedArchives![0]!.fileId, firstArchiveId);
+
+  // Simulate cross-device copy of an uncompressed .jsonl with newly appended turn.
+  const uuid2 = "01a258f9-4d48-76a3-a94c-5ac759ddebc2";
+  const raw2 = join(home, `sessions/2026/12/10/rollout-2026-12-10T01-00-00-${uuid2}.jsonl`);
+  const archived2 = join(home, `archived_sessions/rollout-2026-12-10T01-00-00-${uuid2}.jsonl`);
+  await log(raw2, payload);
+  const scan2 = await ingester2.scanStep();
+  assert.equal(scan2.calls.length, 1);
+  const nextUsage = { ...usage, output_tokens: 40, total_tokens: 155 };
+  const nextCount = codex("event_msg", 3_000, {
+    type: "token_count",
+    info: { last_token_usage: nextUsage, total_token_usage: { ...usage, total_tokens: 270 } },
+  });
+  await writeFile(archived2, payload + lines(nextCount));
+  await rm(raw2);
+  const afterMoveAppend = await ingester2.scanStep();
+  assert.equal(afterMoveAppend.calls.length, 1);
+  assert.equal(afterMoveAppend.calls[0]?.output, 40);
+});
+
+test("OpenCode SQLite cursor watermark prevents re-reading historical rows on WAL touches and reads only new messages", async (t) => {
+  const home = await fixture(t);
+  const dbPath = join(home, "opencode.db");
+  const db = new DatabaseSync(dbPath);
+  db.exec(`
+    PRAGMA journal_mode = WAL;
+    CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT, parent_id TEXT);
+    CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT);
+    CREATE TABLE noise (id INTEGER PRIMARY KEY, note TEXT);
+  `);
+  db.prepare("INSERT INTO session VALUES (?, ?, ?)").run("ses-1", "/work/app", null);
+  db.prepare("INSERT INTO message VALUES (?, ?, ?, ?, ?)").run(
+    "msg-1",
+    "ses-1",
+    at,
+    at + 5_000,
+    JSON.stringify({
+      role: "assistant",
+      modelID: "gemini-4-neon",
+      time: { created: at, completed: at + 5_000 },
+      tokens: { input: 1_000, output: 100, reasoning: 20, cache: { read: 500, write: 0 } },
+    }),
+  );
+
+  const roots: DiscoveredLogRoot[] = [{ source: "opencode", path: home, archived: false }];
+  const ingester = new TokenLogIngester({ roots });
+  const first = await ingester.scanStep();
+  assert.equal(first.calls.length, 1);
+  assert.equal(first.calls[0]?.output, 120);
+
+  // Touching WAL with unrelated writes or checkpointing must emit 0 calls.
+  db.prepare("INSERT INTO noise (note) VALUES (?)").run("wal-touch");
+  const afterWalTouch = await ingester.scanStep();
+  assert.equal(afterWalTouch.calls.length, 0);
+
+  db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+  const afterCheckpoint = await ingester.scanStep();
+  assert.equal(afterCheckpoint.calls.length, 0);
+
+  // Persisted watermark survives restart and only reads newly inserted messages.
+  const restarted = new TokenLogIngester({ roots });
+  const checkpoint = ingester.exportState();
+  assert.deepEqual(Object.keys(checkpoint.files[0]!.parserState).sort(), ["sessionId", "source"]);
+  restarted.importState(JSON.parse(JSON.stringify(checkpoint)));
+  db.prepare("INSERT INTO message VALUES (?, ?, ?, ?, ?)").run(
+    "msg-2",
+    "ses-1",
+    at + 8_000,
+    at + 10_000,
+    JSON.stringify({
+      role: "assistant",
+      modelID: "gemini-4-neon",
+      time: { created: at + 8_000, completed: at + 10_000 },
+      tokens: { input: 2_000, output: 200, reasoning: 50, cache: { read: 0, write: 0 } },
+    }),
+  );
+  const afterInsert = await restarted.scanStep();
+  assert.equal(afterInsert.calls.length, 1);
+  assert.equal(afterInsert.calls[0]?.output, 250);
+
+  // Touching WAL again after restart emits 0 calls.
+  db.prepare("INSERT INTO noise (note) VALUES (?)").run("wal-touch-2");
+  assert.equal((await restarted.scanStep()).calls.length, 0);
+  db.close();
+});
+
+test("Antigravity includes CHECKPOINT and CANCELED usage while keeping live-speed untimed and pairing intact", () => {
+  const hist0 = createTokenParserState("antigravity", "/brain/c1/.system_generated/logs/transcript.jsonl");
+  const doneRow = {
+    type: "PLANNER_RESPONSE",
+    status: "DONE",
+    created_at: time(0),
+    step_index: 10,
+    model: "gemini-4-neon-high",
+    input_tokens: 1_000,
+    cache_read_tokens: 5_000,
+    output_tokens: 200,
+  };
+  const checkpointRow = {
+    type: "CHECKPOINT",
+    status: "DONE",
+    created_at: time(2_000),
+    step_index: 11,
+    input_tokens: 3_901,
+    cache_read_tokens: 510_488,
+    cache_write_tokens: 120,
+    output_tokens: 6_402,
+  };
+  const canceledRow = {
+    type: "PLANNER_RESPONSE",
+    status: "CANCELED",
+    created_at: time(4_000),
+    step_index: 12,
+    model: "gemini-4-neon-xhigh",
+    input_tokens: 3_295,
+    cache_read_tokens: 347_796,
+    output_tokens: 2_785,
+  };
+  const runningCheckpoint = {
+    type: "CHECKPOINT",
+    status: "RUNNING",
+    created_at: time(5_000),
+    step_index: 13,
+    input_tokens: 100,
+    output_tokens: 10,
+  };
+
+  const r1 = parseAntigravityLine(row(doneRow), hist0);
+  assert.equal(r1.call?.output, 200);
+  assert.equal(r1.state.model, "gemini-4-neon-high");
+
+  const r2 = parseAntigravityLine(row(checkpointRow), r1.state);
+  assert.equal(r2.call?.key, "agy:c1:11");
+  assert.equal(r2.call?.model, "gemini-4-neon-high");
+  assert.equal(r2.call?.input, 3_901);
+  assert.equal(r2.call?.cacheRead, 510_488);
+  assert.equal(r2.call?.cacheWrite, 120);
+  assert.equal(r2.call?.output, 6_402);
+
+  const r3 = parseAntigravityLine(row(canceledRow), r2.state);
+  assert.equal(r3.call?.key, "agy:c1:12");
+  assert.equal(r3.call?.model, "gemini-4-neon-xhigh");
+  assert.equal(r3.call?.output, 2_785);
+
+  assert.equal(parseAntigravityLine(row(runningCheckpoint), r3.state).call, undefined);
+
+  // Live native line parser: CHECKPOINT and CANCELED emit start: null without breaking open PLANNER_RESPONSE + GENERIC pairing.
+  const nativeState = createTokenParserState("antigravity", "/brain/c1/.system_generated/logs/transcript.jsonl");
+  const emitted: Array<{ key: string; start: number | null; at: number; output: number; replaced: boolean }> = [];
+  const sink = (call: { key: string; start: number | null; at: number; output: number }, previous: unknown) => {
+    emitted.push({ key: call.key, start: call.start, at: call.at, output: call.output, replaced: previous !== null });
+  };
+  parseAntigravityNativeLine(row(doneRow), nativeState, sink);
+  parseAntigravityNativeLine(row(checkpointRow), nativeState, sink);
+  parseAntigravityNativeLine(row({ type: "GENERIC", status: "DONE", created_at: time(5_000), step_index: 14 }), nativeState, sink);
+  parseAntigravityNativeLine(row(canceledRow), nativeState, sink);
+
+  assert.equal(emitted.length, 4);
+  assert.deepEqual(emitted[0], { key: "agy:c1:10", start: null, at, output: 200, replaced: false });
+  assert.deepEqual(emitted[1], { key: "agy:c1:11", start: null, at: at + 2_000, output: 6_402, replaced: false });
+  assert.deepEqual(emitted[2], { key: "agy:c1:10", start: at, at: at + 5_000, output: 200, replaced: true });
+  assert.deepEqual(emitted[3], { key: "agy:c1:12", start: null, at: at + 4_000, output: 2_785, replaced: false });
+
+  // A standalone CANCELED or CHECKPOINT followed by GENERIC must remain start: null (untimed).
+  const standaloneState = createTokenParserState("antigravity", "/brain/c2/.system_generated/logs/transcript.jsonl");
+  const standaloneEmitted: Array<{ key: string; start: number | null }> = [];
+  parseAntigravityNativeLine(row(canceledRow), standaloneState, (c) => standaloneEmitted.push({ key: c.key, start: c.start }));
+  parseAntigravityNativeLine(row({ type: "GENERIC", status: "DONE", created_at: time(9_000), step_index: 15 }), standaloneState, (c) => standaloneEmitted.push({ key: c.key, start: c.start }));
+  assert.deepEqual(standaloneEmitted, [{ key: "agy:c2:12", start: null }]);
+  assert.equal(standaloneState.open, null);
+});
+
+test("completed immutable .zst archives persist minimal metadata, fast-skip on incremental scans, and migrate legacy cursors", async (t) => {
+  const { LogScanner, statLogFile } = await import("./parsers");
+  const home = await fixture(t);
+  const roots = discoverTokenLogRoots({ CODEX_HOME: home }, home).filter(({ source }) => source === "codex");
+  const uuid = "01a258f9-4d48-76a3-a94c-5ac759ddebf9";
+  const parent = "01a24717-2525-72f0-84f3-01ed9ed8eb86";
+  const zstPath = join(home, `archived_sessions/rollout-2026-12-09T14-41-18-${uuid}.jsonl.zst`);
+  const payload = lines(
+    codex("session_meta", 0, { id: uuid, cwd: "/repo", parent_thread_id: parent }),
+    codex("turn_context", 0, { cwd: "/repo", model: "gpt-6.3-astra" }),
+    codex("event_msg", 50, { type: "user_message" }),
+    nativeRecord,
+    legacyPair,
+  );
+  await mkdir(dirname(zstPath), { recursive: true });
+  await writeFile(zstPath, zstdCompressSync(Buffer.from(payload, "utf8")));
+  const info = (await statLogFile(zstPath, "codex"))!;
+
+  const ingester1 = new TokenLogIngester({ roots });
+  const first = await ingester1.scanStep();
+  assert.equal(first.calls.length, 1);
+  assert.equal(first.backfill.status, "complete");
+
+  const exported = ingester1.exportState();
+  assert.equal(exported.files.length, 0);
+  const parentLink = { source: "codex", sessionId: uuid, parentSessionId: parent };
+  assert.deepEqual(exported.completedArchives, [{ fileId: info.fileId, size: info.size, mtimeMs: info.mtimeMs, parentLink }]);
+  assert.equal(JSON.stringify(exported).includes("parserState"), false);
+  assert.equal(JSON.stringify(exported).includes(zstPath), false);
+
+  // Reloading persisted state fast-skips unchanged .zst archives without invoking LogScanner.read.
+  const readSpy = t.mock.method(LogScanner.prototype, "read");
+  const ingester2 = new TokenLogIngester({ roots });
+  ingester2.importState(JSON.parse(JSON.stringify(exported)));
+  const second = await ingester2.scanStep();
+  assert.equal(second.calls.length, 0);
+  assert.equal(second.backfill.status, "complete");
+  assert.equal(second.backfill.filesDone, 1);
+  assert.deepEqual(second.parentLinks, [parentLink]);
+  assert.equal(readSpy.mock.callCount(), 0);
+  const third = await ingester2.scanStep();
+  assert.equal(third.changed, false);
+  assert.equal(readSpy.mock.callCount(), 0);
+
+  // Backward-compatible import of a legacy cursor entry for a completed .zst promotes it to completedArchives and fast-skips.
+  const legacyState = {
+    version: 1 as const,
+    files: [
+      {
+        ...info,
+        offset: info.size,
+        parserState: createTokenParserState("codex", zstPath),
+        partial: null,
+      },
+    ],
+    claudeCalls: [],
+  };
+  const ingester3 = new TokenLogIngester({ roots });
+  ingester3.importState(legacyState);
+  const migratedExport = ingester3.exportState();
+  assert.equal(migratedExport.files.length, 0);
+  assert.deepEqual(migratedExport.completedArchives, [{ fileId: info.fileId, size: info.size, mtimeMs: info.mtimeMs }]);
+  const migratedScan = await ingester3.scanStep();
+  assert.equal(migratedScan.calls.length, 0);
+  assert.equal(migratedScan.backfill.filesDone, 1);
+  assert.equal(readSpy.mock.callCount(), 0);
+
+  // Overwriting the .zst with a different size invalidates the fast-skip and re-parses it.
+  const nextUsage = { ...usage, output_tokens: 77, total_tokens: 192 };
+  const updatedPayload = payload + lines(codex("event_msg", 2_000, {
+    type: "token_count",
+    info: { last_token_usage: nextUsage, total_token_usage: { ...usage, total_tokens: 307 } },
+  }));
+  await writeFile(zstPath, zstdCompressSync(Buffer.from(updatedPayload, "utf8")));
+  const afterRewrite = await ingester3.scanStep();
+  assert.equal(afterRewrite.calls.length, 2);
+  assert.equal(readSpy.mock.callCount(), 1);
+  assert.equal(ingester3.exportState().files.length, 0);
+  assert.equal(ingester3.exportState().completedArchives?.length, 1);
+});
+
+test("hot scans avoid old Codex shards and archives; a compact cursor replays an edited file without doubling folded calls", async (t) => {
+  const { TokenStatsStore } = await import("./store");
+  const home = await fixture(t);
+  const now = at + 10 * 86_400_000;
+  t.mock.method(Date, "now", () => now);
+  const cold = join(home, "sessions/2026/12/06/rollout-child.jsonl");
+  const hot = join(home, "sessions/2026/12/16/rollout-hot.jsonl");
+  const archive = join(home, "archived_sessions/rollout-archive.jsonl");
+  const parent = "01a24717-2525-72f0-84f3-01ed9ed8eb86";
+  const child = "01a2472d-ce6e-78f2-b100-158584794f82";
+  await log(cold, lines(
+    codex("session_meta", 0, { id: child, cwd: "/repo", parent_thread_id: parent }),
+    codex("turn_context", 0, { cwd: "/repo", model: "gpt", effort: "high" }),
+    nativeRecord, legacyPair,
+  ));
+  await utimes(cold, new Date(at), new Date(at));
+  const roots = discoverTokenLogRoots({ CODEX_HOME: home }, home).filter(({ source }) => source === "codex");
+  const first = new TokenLogIngester({ roots });
+  const scanned = await first.scanStep();
+  assert.equal(scanned.calls.length, 1);
+  const saved = first.exportState();
+  assert.deepEqual(saved.files[0]?.parserState, { source: "codex", sessionId: child, parentSessionId: parent });
+  const store = new TokenStatsStore({ maxFoldedKeys: 0 });
+  assert.equal(store.ingestCalls(scanned.calls, now), true);
+
+  const ingester = new TokenLogIngester({ roots });
+  ingester.importState(saved);
+  assert.deepEqual((await ingester.scanStep()).parentLinks, [{ source: "codex", sessionId: child, parentSessionId: parent }]);
+  const secondUsage = { ...usage, output_tokens: 75, total_tokens: 165 };
+  await appendFile(cold, lines(codex("event_msg", 2_000, {
+    type: "token_count", info: {
+      last_token_usage: secondUsage,
+      total_token_usage: { ...secondUsage, total_tokens: 280 },
+    },
+  })));
+  await log(hot, lines(codex("session_meta", 0, { id: "hot", cwd: "/repo" }), legacyPair));
+  await log(archive, lines(codex("session_meta", 0, { id: "archive", cwd: "/repo" }), legacyPair));
+  const hotScan = await ingester.scanStep({ hotOnly: true });
+  assert.deepEqual(hotScan.calls.map((call) => call.sessionId), ["hot"]);
+  const repaired = await ingester.scanStep();
+  const replayed = repaired.calls.filter((call) => call.sessionId === child);
+  assert.deepEqual(replayed.map((call) => call.model), ["gpt", "gpt"]);
+  assert.equal(replayed[0]?.key, scanned.calls[0]?.key);
+  assert.equal(store.ingestCalls(replayed, now), true);
+  assert.equal(store.buildSnapshot({ range: "30d", utcOffsetMinutes: 0, now }).totals.calls, 2);
+  assert.ok(repaired.calls.some((call) => call.sessionId === "archive"));
 });

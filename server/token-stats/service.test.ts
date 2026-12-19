@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
-import { appendFile, mkdir, mkdtemp, readdir, realpath, rm, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test, { type TestContext } from "node:test";
+import { brotliCompressSync } from "node:zlib";
 
 const sourceDir = new URL("../../", import.meta.url).href;
 const loader = registerHooks({
@@ -150,7 +151,9 @@ test("slow incremental scans release concurrent RPCs at 2.5 seconds and persist 
   await scan.mock.calls[1]?.result;
   await turn();
   assert.equal((await service.read(query, paseo)).totals.output, 29);
-  t.mock.timers.tick(5_000);
+  t.mock.timers.tick(89_999);
+  assert.equal(save.mock.callCount(), 0);
+  t.mock.timers.tick(1);
   assert.equal(save.mock.callCount(), 1);
   await save.mock.calls[0]?.result;
   const restored = new TokenStatsStore();
@@ -164,7 +167,7 @@ test("notifyActivity coalesces a burst and adds new transcript calls without an 
   await appendFile(transcript, logRow(1, 31));
   service.notifyActivity();
   service.notifyActivity();
-  t.mock.timers.tick(799);
+  t.mock.timers.tick(3_999);
   await turn();
   assert.equal(scan.mock.callCount(), 1);
   assert.equal(store.buildSnapshot(query).totals.output, 12);
@@ -173,7 +176,7 @@ test("notifyActivity coalesces a burst and adds new transcript calls without an 
 
   assert.equal(scan.mock.callCount(), 2);
   const activityScan = scan.mock.calls[1]!;
-  assert.deepEqual(activityScan.arguments[0], { maxFilesPerBatch: 16, maxBytesPerBatch: 4 * 1024 * 1024 });
+  assert.deepEqual(activityScan.arguments[0], { maxFilesPerBatch: 16, maxBytesPerBatch: 4 * 1024 * 1024, hotOnly: true });
   await activityScan.result;
   await turn();
   assert.equal(store.buildSnapshot(query).totals.output, 43);
@@ -200,13 +203,13 @@ test("close clears pending timers, releases a waiting RPC and atomically saves l
   await close;
   assert.equal((await read).totals.output, 12);
   listing.resolve({ entries: [] });
-  for (const delay of [250, 800, 2_000, 5_000]) {
+  for (const delay of [250, 4_000, 2_000, 90_000]) {
     const pending = setTimer.mock.calls.findLast((call) => call.arguments[1] === delay);
     assert.ok(pending, `expected a timer for ${delay}ms`);
     assert.ok(clearTimer.mock.calls.some((call) => call.arguments[0] === pending.result),
       `expected close to clear the ${delay}ms timer`);
   }
-  t.mock.timers.tick(10_000);
+  t.mock.timers.tick(50_000);
   await turn();
   assert.equal(scan.mock.callCount(), 1);
   assert.deepEqual((await readdir(root)).sort(), ["brain", "token-stats.json"]);
@@ -294,4 +297,139 @@ test("directory sync maps custom project names and paginated workspace entries v
   assert.equal(wsCalls.length, 2);
   assert.equal(refreshed.sessions[0]?.agentId, "agent-ws");
   assert.equal(refreshed.sessions[0]?.project, "Custom Display");
+});
+
+test("service rolls up /swarm worker tokens into the coordinator session and project across persisted restarts", async (t) => {
+  const root = await mkdtemp(join(await realpath(tmpdir()), "paseo-token-swarm-service-"));
+  const filePath = join(root, "token-stats.json");
+  const brain = join(root, "brain");
+  const coordId = "4aeab8fd-872a-4ef7-9cc4-9830baf6a415";
+  const workerId = "b9b36d7e-4c97-4929-849b-be7ac880c3d0";
+
+  const coordLog = join(brain, coordId, ".system_generated", "logs", "transcript.jsonl");
+  const workerLog = join(brain, workerId, ".system_generated", "logs", "transcript.jsonl");
+  await mkdir(dirname(coordLog), { recursive: true });
+  await mkdir(dirname(workerLog), { recursive: true });
+  await writeFile(coordLog, [
+    JSON.stringify({ step_index: 0, type: "USER_INPUT", status: "DONE", created_at: new Date().toISOString(), content: "/swarm go" }),
+    logRow(1, 100).trim(),
+  ].join("\n") + "\n");
+  await writeFile(workerLog, [
+    JSON.stringify({ step_index: 0, type: "SYSTEM_MESSAGE", status: "DONE", created_at: new Date().toISOString(), content: "sender=system [swarm] #1" }),
+    JSON.stringify({ step_index: 1, type: "SYSTEM_MESSAGE", status: "DONE", created_at: new Date().toISOString(), content: `sender=${coordId} assignment` }),
+    logRow(2, 400).trim(),
+  ].join("\n") + "\n");
+
+  const paseo = host(async () => ({
+    entries: [{
+      agent: {
+        id: "agent-coord",
+        provider: "antigravity",
+        title: "Swarm Main",
+        cwd: "/repos/paseo-plus",
+        runtimeInfo: { sessionId: coordId },
+      },
+    }] as AgentPage["entries"],
+  }));
+
+  const service1 = createTokenStatsService({
+    filePath,
+    store: new TokenStatsStore(),
+    ingester: new TokenLogIngester({ roots: [{ source: "antigravity", path: brain, archived: false }] }),
+  });
+  let service2: ReturnType<typeof createTokenStatsService> | null = null;
+  t.after(async () => {
+    await service1.close();
+    if (service2) await service2.close();
+    await rm(root, { recursive: true, force: true });
+  });
+
+  const snap1 = await service1.read({ ...query, forceRefresh: true }, paseo);
+  assert.equal(snap1.paseoShare, 1);
+  assert.equal(snap1.sessions.length, 1);
+  assert.equal(snap1.sessions[0]?.sessionId, coordId);
+  assert.equal(snap1.sessions[0]?.output, 500);
+  assert.equal(snap1.sessions[0]?.subagentCalls, 1);
+  assert.equal(snap1.projects.length, 1);
+  assert.equal(snap1.projects[0]?.label, "paseo-plus");
+  await service1.close();
+
+  // Reload in a fresh service instance to verify persistence + parentLinks round-trip.
+  service2 = createTokenStatsService({
+    filePath,
+    store: new TokenStatsStore(),
+    ingester: new TokenLogIngester({ roots: [{ source: "antigravity", path: brain, archived: false }] }),
+  });
+  const snap2 = await service2.read({ ...query, forceRefresh: true }, paseo);
+  assert.equal(snap2.paseoShare, 1);
+  assert.equal(snap2.sessions.length, 1);
+  assert.equal(snap2.sessions[0]?.output, 500);
+  assert.equal(snap2.sessions[0]?.subagentCalls, 1);
+  await service2.close();
+  service2 = null;
+});
+
+test("service triggers one-time clean rebuild from prior-schema ledger while preserving plausible timings", async (t) => {
+  const root = await mkdtemp(join(await realpath(tmpdir()), "paseo-token-schema-rebuild-"));
+  const filePath = join(root, "token-stats.json");
+  const brain = join(root, "brain");
+  const transcript = join(brain, "session-1", ".system_generated", "logs", "transcript.jsonl");
+  await mkdir(dirname(transcript), { recursive: true });
+  await writeFile(transcript, logRow(0, 120));
+
+  const now = Date.now();
+  const priorPayload = {
+    version: 1,
+    dimensions: [{ source: "antigravity", sessionId: "session-1", parentSessionId: null, model: "gemini", project: "p", subagent: false }],
+    calls: [
+      ["agy:session-1:0", now - 1_000, 0, 2, 0, 0, 0, 240, 0, 0, 0],
+    ],
+    hourlyRollups: [],
+    foldedKeys: [],
+    timings: [
+      { source: "antigravity", sessionId: "session-1", agentId: null, model: "gemini", at: now - 2_000, decodeMs: 1_000, output: 120 },
+      { source: "antigravity", sessionId: "session-1", agentId: null, model: "gemini", at: now - 1_500, decodeMs: 1_635, output: 3_031 },
+    ],
+    archivedCalls: [],
+    archive: { counts: { calls: 0, input: 0, cacheWrite: 0, cacheRead: 0, output: 0, reasoning: 0, genMs: 0, genOutput: 0 }, earliestAt: null, latestAt: null },
+    coverage: { earliestAt: null, latestAt: null, backfill: { status: "complete", files: 1, filesDone: 1, bytes: 999, bytesDone: 999 }, roots: [] },
+    ingesterState: { version: 1, files: [{ source: "antigravity", path: transcript, fileId: "stale", size: 999, mtimeMs: now, offset: 999, parserState: { source: "antigravity", sessionId: "session-1", parentSessionId: null, cwd: "", model: null, inputAt: null, lastTotal: null, pendingRecord: false, open: null, openInputAt: null }, partial: null }], claudeCalls: [] },
+  };
+  await writeFile(filePath, JSON.stringify({
+    version: 1,
+    encoding: "br+base64",
+    data: brotliCompressSync(JSON.stringify(priorPayload)).toString("base64"),
+  }));
+
+  const service = createTokenStatsService({
+    filePath,
+    store: new TokenStatsStore(),
+    ingester: new TokenLogIngester({ roots: [{ source: "antigravity", path: brain, archived: false }] }),
+  });
+  let service2: ReturnType<typeof createTokenStatsService> | null = null;
+  t.after(async () => {
+    await service.close();
+    if (service2) await service2.close();
+    await rm(root, { recursive: true, force: true });
+  });
+
+  const snap = await service.read({ ...query, forceRefresh: true }, host());
+  assert.equal(snap.totals.calls, 1);
+  assert.equal(snap.totals.output, 120);
+  assert.equal(snap.records.fastest?.tps, 120);
+  await service.close();
+
+  const saved = JSON.parse(await readFile(filePath, "utf8")) as { version: number };
+  assert.equal(saved.version, 2);
+
+  // Second startup loads the upgraded ledger cleanly without rebuilding.
+  const ingester2 = new TokenLogIngester({ roots: [{ source: "antigravity", path: brain, archived: false }] });
+  const scan2 = t.mock.method(ingester2, "scanStep");
+  service2 = createTokenStatsService({ filePath, store: new TokenStatsStore(), ingester: ingester2 });
+  const snap2 = await service2.read({ ...query, forceRefresh: true }, host());
+  assert.equal(snap2.totals.output, 120);
+  assert.equal(snap2.records.fastest?.tps, 120);
+  assert.equal(scan2.mock.calls[0] !== undefined, true);
+  await service2.close();
+  service2 = null;
 });

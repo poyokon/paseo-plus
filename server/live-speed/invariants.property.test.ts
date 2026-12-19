@@ -239,13 +239,13 @@ test("P5 calibration stays within bounds and seeded usage never becomes a timing
     const values: number[] = [];
     const closed: number[] = [];
     const tracker = new AgentTurnTracker(
-      { agentId: "agy", provider: "antigravity", model: "gemini" },
+      { agentId: "claude", provider: "claude", model: "claude-sonnet" },
       {
         now: () => clock,
         charsPerToken: () => learned ?? DEFAULT_CHARS_PER_TOKEN,
         learnedCharsPerToken: () => learned,
         onCalibration: (model, value) => {
-          assert.equal(model, "gemini");
+          assert.equal(model, "claude-sonnet");
           bounded(value);
           learned = value;
           values.push(value);
@@ -520,14 +520,15 @@ test("P8 all token dimensions conserve counts across three zones, DST and three 
       transition - rng.int(1, 20) * MINUTE,
       transition + rng.int(1, 20) * MINUTE,
       transition + 7 * MINUTE - 8 * DAY,
+      halfHour - DAY - rng.int(1, 59_000), halfHour - DAY + rng.int(1, 59_000),
       halfHour - 8 * DAY - rng.int(1, 59_000), halfHour - 8 * DAY + rng.int(1, 59_000),
       now - rng.int(175, 180) * DAY,
       ...Array.from({ length: rng.int(24, 38) }, (_, index) => now -
         rng.int(index % 3 === 0 ? 0 : 8 * DAY, index % 3 === 0 ? 6 * DAY : 180 * DAY)),
     ];
     const calls = times.map((at, index) => {
-      // Keep both sides of Kolkata midnight in the same dimension and UTC hour.
-      const session = index === 4 ? 3 : index < TOKEN_SOURCES.length ? index : rng.int(0, 7);
+      // Keep both sides of Kolkata midnight (both <=48h and >48h) in the same dimension and UTC hour.
+      const session = index === 4 ? 3 : index === 6 ? 5 : index < TOKEN_SOURCES.length ? index : rng.int(0, 7);
       const source = TOKEN_SOURCES[session % TOKEN_SOURCES.length]!;
       const output = rng.int(1, 2_000);
       return tokenCall(`call-${index}`, at, {

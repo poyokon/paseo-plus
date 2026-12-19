@@ -1,0 +1,141 @@
+import type { PluginTheme } from "@getpaseo/plugin";
+import { Icon, TextInput } from "@getpaseo/plugin/client/ui";
+import type { ReactNode, ComponentProps } from "react";
+import { Pressable, Text, View, type StyleProp, type ViewStyle } from "react-native";
+import { createUiTokens, fieldStyle, font, radius, space, type Tone } from "./tokens";
+
+type Themed = { theme: PluginTheme };
+export const row = { flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: space.sm } as const;
+
+export function Card({ theme, children, tone, color, compact, style }: Themed & {
+  children: ReactNode; tone?: Tone; color?: string; compact?: boolean; style?: StyleProp<ViewStyle>;
+}) {
+  const t = createUiTokens(theme);
+  const borderLeftColor = color ?? (tone && tone !== "muted" ? t.tones[tone] : undefined);
+  return <View style={[{
+    backgroundColor: t.surface1, borderRadius: radius.large, minWidth: 0,
+    padding: compact ? space.md : space.lg, gap: space.md,
+  }, borderLeftColor && { borderLeftWidth: 3, borderLeftColor }, style]}>
+    {children}
+  </View>;
+}
+
+export type ButtonProps = Themed & {
+  label: string; onPress(): void; hint?: string; icon?: string;
+  variant?: "primary" | "secondary" | "danger" | "ghost";
+  busy?: boolean; disabled?: boolean; selected?: boolean; expanded?: boolean; size?: "default" | "sm";
+  tone?: Tone; accessibilityLabel?: string;
+};
+
+export function Button({ theme, label, onPress, hint, icon, variant = "secondary",
+  busy, disabled, selected, expanded, size, tone, accessibilityLabel }: ButtonProps) {
+  const t = createUiTokens(theme);
+  const small = size === "sm";
+  const primary = variant === "primary";
+  const danger = variant === "danger";
+  const color = primary ? t.accentForeground : danger ? t.danger : tone ? t.tones[tone] :
+    selected ? t.accent : variant === "ghost" ? t.muted : t.foreground;
+  const backgroundColor = primary ? t.accent : danger ? t.tint(t.danger) :
+    selected ? t.accentSoft : variant === "ghost" ? "transparent" : t.surface2;
+  const hasLabel = label.length > 0;
+  const hasHint = Boolean(hint);
+  const iconOnly = !hasLabel && !hasHint;
+  return <Pressable accessibilityRole="button" accessibilityLabel={accessibilityLabel}
+    accessibilityState={{ busy, disabled, selected, expanded }} disabled={disabled} onPress={onPress}
+    style={({ pressed }) => ({
+      flexDirection: "row", alignItems: "center", justifyContent: "center", gap: space.xs,
+      maxWidth: "100%", minHeight: small ? 36 : 44, minWidth: iconOnly ? (small ? 36 : 44) : undefined,
+      borderRadius: radius.medium,
+      paddingHorizontal: small ? space.sm : space.md, paddingVertical: small ? space.xs : space.sm,
+      backgroundColor, opacity: disabled ? 0.48 : pressed ? 0.72 : 1,
+      borderWidth: selected || danger ? t.stroke.thin : t.stroke.none,
+      borderColor: danger ? t.danger : t.accent,
+    })}>
+    {icon ? <Icon name={icon} size={small ? 14 : 16} color={color} /> : null}
+    {(hasLabel || hasHint) ? (
+      <View style={{ flexShrink: 1 }}>
+        {hasLabel ? <Text style={{ color, fontSize: small ? font.small : font.body, fontWeight: "600" }}>{label}</Text> : null}
+        {hasHint ? <Text style={{ color: primary ? color : t.muted, fontSize: font.small }}>{hint}</Text> : null}
+      </View>
+    ) : null}
+  </Pressable>;
+}
+
+export function Badge({ theme, label, icon, tone = "muted", color: customColor }: Themed & {
+  label: string; icon?: string; tone?: Tone; color?: string;
+}) {
+  const t = createUiTokens(theme);
+  const color = customColor ?? t.tones[tone];
+  return <View style={{
+    flexDirection: "row", alignItems: "center", alignSelf: "flex-start", maxWidth: "100%",
+    gap: space.xs, borderRadius: radius.small, paddingHorizontal: space.sm, paddingVertical: space.xs,
+    backgroundColor: !customColor && tone === "muted" ? t.surface2 : t.tint(color),
+  }}>
+    {icon && <Icon name={icon} size={13} color={color} />}
+    <Text numberOfLines={1} style={{ color, flexShrink: 1, fontSize: font.small, fontWeight: "600" }}>{label}</Text>
+  </View>;
+}
+
+export function StatusDot({ theme, tone = "muted", size = 8 }: Themed & {
+  tone?: Tone; size?: number;
+}) {
+  const t = createUiTokens(theme);
+  return <View style={{
+    width: size, height: size, borderRadius: size / 2,
+    backgroundColor: t.statusTones[tone], flexShrink: 0,
+  }} />;
+}
+
+export function SegmentedControl<T extends string>({ theme, options, value, onChange }: Themed & {
+  options: readonly (readonly [T, string])[]; value: T; onChange(value: T): void;
+}) {
+  return <View style={{ ...row, gap: space.xs, maxWidth: "100%", backgroundColor: theme.colors.surface1, borderRadius: radius.medium }}>
+    {options.map(([id, label]) => <Button key={id} theme={theme} label={label} size="sm"
+      variant="ghost" selected={value === id} onPress={() => onChange(id)} />)}
+  </View>;
+}
+
+export function SearchField({ theme, value, onChangeText, ...props }: Themed &
+  ComponentProps<typeof TextInput> & { value: string; onChangeText(value: string): void }) {
+  const { color, fontSize, ...box } = fieldStyle(theme);
+  return <View style={{ ...box, flexDirection: "row", alignItems: "center", gap: space.sm, paddingVertical: 0 }}>
+    <Icon name="Search" size={16} color={theme.colors.foregroundMuted} />
+    <TextInput autoCapitalize="none" autoCorrect={false} returnKeyType="search"
+      placeholderTextColor={theme.colors.foregroundMuted} value={value} onChangeText={onChangeText}
+      style={{ color, fontSize, minWidth: 0, flex: 1, paddingVertical: space.sm }} {...props} />
+    {value.length > 0 && <Pressable accessibilityLabel="清空搜索" accessibilityRole="button"
+      onPress={() => onChangeText("")} hitSlop={6} style={{ padding: space.sm }}>
+      <Icon name="X" size={16} color={theme.colors.foregroundMuted} />
+    </Pressable>}
+  </View>;
+}
+
+export function SectionHeader({ theme, title, children }: Themed & { title: string; children?: ReactNode }) {
+  return <View style={{ ...row, justifyContent: "space-between" }}>
+    <Text accessibilityRole="header" style={{ color: theme.colors.foreground, fontSize: font.title,
+      fontWeight: "700", flexShrink: 1 }}>{title}</Text>
+    {children}
+  </View>;
+}
+
+export function Notice({ theme, message, tone = "muted", children }: Themed & {
+  message: string; tone?: Tone; children?: ReactNode;
+}) {
+  const t = createUiTokens(theme);
+  return <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between",
+    padding: space.md, gap: space.sm, borderRadius: radius.medium,
+    backgroundColor: tone === "muted" ? t.surface1 : t.tint(t.tones[tone]) }}>
+    <Text accessibilityRole={tone === "danger" ? "alert" : undefined} selectable accessibilityLiveRegion="polite" style={{ color: t.tones[tone], fontSize: font.body,
+      lineHeight: 21, flexShrink: 1, minWidth: 0 }}>{message}</Text>
+    {children && <View style={row}>{children}</View>}
+  </View>;
+}
+
+export function ConfirmBar({ theme, message, label, onConfirm, onCancel, disabled }: Themed & {
+  message: string; label: string; onConfirm(): void; onCancel(): void; disabled?: boolean;
+}) {
+  return <Notice theme={theme} message={message} tone="danger">
+    <Button theme={theme} label="取消" onPress={onCancel} disabled={disabled} />
+    <Button theme={theme} label={label} variant="danger" onPress={onConfirm} disabled={disabled} />
+  </Notice>;
+}

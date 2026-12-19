@@ -1,0 +1,288 @@
+import { defineRpc, defineSettings, defineSubscription } from "@getpaseo/plugin";
+import { z } from "zod";
+import { nextBotCron } from "./bot-cron";
+import { FACTORY_RUN_LABEL, FACTORY_SLOT_LABEL } from "./factory";
+
+export const botsSettings = defineSettings({
+  id: "bots",
+  scope: "host",
+  version: 1,
+  schema: z.object({
+    openMode: z.enum(["native", "chatroom"]).default("native"),
+    projectMode: z.enum(["per_bot", "shared"]).default("per_bot"),
+    workspaceRoot: z.string().trim().default(""),
+    projectId: z.string().trim().nullable().default(null),
+  }),
+});
+
+export const DEFAULT_BOTS_SETTINGS = botsSettings.schema.parse({});
+export type BotsSettingsValues = typeof DEFAULT_BOTS_SETTINGS;
+
+export const BOT_ID_METADATA_KEY = "paseo-plus.bot-id";
+export const BOT_TOPIC_WORKSPACE_METADATA_KEY = "paseo-plus.bot-topic-workspace";
+export const BOT_HANDOFF_METADATA_KEY = "paseo-plus.bot-handoff";
+export const BOT_HANDOFF_MARKER = "[paseo-plus:bot-handoff]";
+export const BOT_PROMPT_MARKER = "[paseo-plus:bot]";
+export const BOT_MAX_OPEN_THREADS = 12;
+export const BOT_DEFAULT_ACTIONS = [
+  "factory_launch_preview",
+  "factory_control_change",
+  "factory_control_retry",
+  "factory_control_resume",
+  "dispatch_readonly_review",
+] as const;
+
+export const BOT_AVATAR_ICONS = ["Bot", "Sparkles", "Star", "Heart", "Bookmark"] as const;
+export const botIdSchema = z.string().regex(/^[A-Za-z0-9_-]{1,80}$/);
+const entityId = z.string().min(1);
+const timestamp = z.iso.datetime();
+export const botAvatarSchema = z.object({
+  kind: z.enum(["icon", "emoji", "monogram"]),
+  value: z.string().trim().min(1).max(32),
+  accent: z.string().regex(/^#[0-9a-fA-F]{6}$/),
+}).refine((avatar) => avatar.kind !== "icon" || BOT_AVATAR_ICONS.some((icon) => icon === avatar.value), "请选择有效的头像图标");
+export const botRuntimeSchema = z.object({
+  provider: z.string().trim().min(1),
+  model: z.string().trim().min(1),
+  thinkingOptionId: z.string().trim().min(1).optional(),
+  modeId: z.string().trim().min(1).optional(),
+  options: z.record(z.string(), z.json()).optional(),
+});
+export const botScopeSchema = z.object({
+  mode: z.enum(["all_projects", "selected_projects", "home_only"]),
+  projectIds: z.array(entityId),
+  defaultWorkspaceId: entityId.optional(),
+});
+export const botAutonomySchema = z.object({
+  mode: z.enum(["internal_autonomous", "confirm_each_action", "report_only", "custom"]).default("internal_autonomous"),
+  allowedActions: z.array(z.enum(BOT_DEFAULT_ACTIONS)).default([...BOT_DEFAULT_ACTIONS]),
+  autoHandoffOnContextRatio: z.number().min(0).max(1).default(0.85),
+  autoHandoffMode: z.enum(["prompt", "auto_when_idle", "off"]).default("prompt"),
+});
+export const botMemorySettingsSchema = z.object({
+  enabled: z.boolean().default(true),
+  maxInjectedChars: z.number().int().nonnegative().default(4000),
+  agentMemorySpace: z.string().nullable().optional(),
+});
+export const BOT_MEMORY_LIMIT = 200;
+export const botMemoryEditSchema = z.strictObject({
+  id: entityId.max(80).optional(),
+  content: z.string().trim().min(1).max(2000),
+  category: z.string().trim().min(1).max(80),
+  pinned: z.boolean().default(false),
+});
+export const botMemoryItemSchema = botMemoryEditSchema.extend({
+  id: entityId.max(80),
+  source: z.enum(["user", "bot"]),
+  createdAt: timestamp,
+  updatedAt: timestamp,
+});
+export type BotMemoryItem = z.infer<typeof botMemoryItemSchema>;
+export const botMemoryListSchema = z.object({ items: z.array(botMemoryItemSchema).max(BOT_MEMORY_LIMIT) });
+
+const clockTime = z.string().regex(/^(?:[01]\d|2[0-3]):[0-5]\d$/, "请输入 HH:mm 格式的时间");
+export const botScheduleEditSchema = z.strictObject({
+  id: entityId.max(80).optional(),
+  name: z.string().trim().min(1).max(80),
+  enabled: z.boolean().default(true),
+  kind: z.enum(["interval", "cron"]),
+  intervalMs: z.number().int().min(60_000).max(365 * 86_400_000).optional(),
+  cron: z.string().trim().max(120).optional(),
+  prompt: z.string().trim().min(1).max(8000),
+  quietHours: z.object({ start: clockTime, end: clockTime }).nullable().optional(),
+  skipIfBusy: z.boolean().default(true),
+  missedPolicy: z.enum(["skip", "run_once"]).default("skip"),
+  notifyOnResult: z.boolean().default(false),
+}).refine((rule) => rule.kind === "interval"
+  ? rule.intervalMs !== undefined
+  : Boolean(rule.cron && nextBotCron(rule.cron, Date.UTC(2000, 0, 1))),
+"请输入有效的五字段 cron 或至少 60 秒的间隔");
+export const botScheduleSchema = botScheduleEditSchema.safeExtend({
+  id: entityId.max(80),
+  lastRunAt: timestamp.nullable().default(null),
+  nextRunAt: timestamp.nullable().default(null),
+  lastStatus: z.enum(["queued", "completed", "failed", "skipped_busy", "skipped_quiet", "skipped_missed", "skipped_unavailable"]).nullable().default(null),
+  lastError: z.string().nullable().default(null),
+  pendingRun: z.object({ agentId: entityId, messageId: entityId }).optional(),
+  updatedAt: timestamp,
+});
+export type BotSchedule = z.infer<typeof botScheduleSchema>;
+export const botThreadRefSchema = z.object({
+  agentId: entityId,
+  workspaceId: entityId,
+  provider: z.string().optional(),
+  model: z.string().optional(),
+  title: z.string().trim().max(120).optional(),
+  endedAt: timestamp.nullable().optional(),
+  lastReadAt: timestamp.nullable().optional(),
+  handoffFile: z.string().nullable().optional(),
+  createdAt: timestamp,
+});
+export type BotThreadRef = z.infer<typeof botThreadRefSchema>;
+
+export const botDraftSchema = z.object({
+  name: z.string().trim().min(1).max(80),
+  roleTitle: z.string().trim().max(120),
+  avatar: botAvatarSchema,
+  persona: z.object({
+    systemPrompt: z.string().max(32000),
+    tone: z.string().max(1000),
+    greeting: z.string().max(2000).optional(),
+  }),
+  runtime: botRuntimeSchema,
+  scope: botScopeSchema,
+  autonomy: botAutonomySchema.prefault({}),
+  pinned: z.boolean().default(false),
+  memory: botMemorySettingsSchema.optional(),
+});
+export type BotDraft = z.input<typeof botDraftSchema>;
+export const botRecordSchema = botDraftSchema.extend({
+  id: botIdSchema,
+  memory: botMemorySettingsSchema.prefault({}),
+  schedules: z.array(botScheduleSchema).default([]),
+  activeAgentId: entityId.nullable().default(null),
+  activeWorkspaceId: entityId.nullable().default(null),
+  threads: z.array(botThreadRefSchema).default([]),
+  lastReadAt: timestamp.nullable().default(null),
+  createdAt: timestamp,
+  updatedAt: timestamp,
+});
+export type BotRecord = z.infer<typeof botRecordSchema>;
+
+const byId = z.object({ id: botIdSchema });
+export const botListSchema = z.object({ bots: z.array(botRecordSchema), hostId: entityId.nullable(), error: z.string().nullable() });
+export const listBotsRpc = defineRpc({ name: "bots.list", input: z.object({}), output: botListSchema });
+export const watchBotsSubscription = defineSubscription({ name: "bots.watch", input: z.object({}), event: botListSchema });
+export const createBotRpc = defineRpc({ name: "bots.create", input: botDraftSchema, output: botRecordSchema });
+export const updateBotRpc = defineRpc({
+  name: "bots.update",
+  input: byId.extend({
+    patch: botDraftSchema.omit({ autonomy: true, pinned: true }).partial().extend({
+      autonomy: botAutonomySchema.optional(),
+      pinned: z.boolean().optional(),
+    }),
+  }),
+  output: botRecordSchema,
+});
+export const deleteBotRpc = defineRpc({ name: "bots.delete", input: byId, output: z.object({ deleted: z.boolean() }) });
+export const adoptBotAgentRpc = defineRpc({
+  name: "bots.adopt-agent",
+  input: z.union([
+    byId.extend({ agentId: entityId, reloadNow: z.boolean().default(false), claimFactoryRuns: z.boolean().default(true), draft: z.never().optional() }),
+    z.object({ agentId: entityId, reloadNow: z.boolean().default(false), claimFactoryRuns: z.boolean().default(true), draft: botDraftSchema, id: z.never().optional() }),
+  ]),
+  output: z.object({ bot: botRecordSchema, reload: z.enum(["omitted", "done", "busy", "failed"]) }),
+});
+export const ensureBotAgentRpc = defineRpc({
+  name: "bots.ensure-active-agent", input: byId, output: z.object({ agentId: entityId, workspaceId: entityId }),
+});
+
+export const handoffBotThreadRpc = defineRpc({
+  name: "bots.handoff",
+  input: byId.extend({ agentId: entityId.optional(), runtime: botRuntimeSchema.optional(), archivePrevious: z.boolean().optional(), note: z.string().max(6000).optional() }),
+  output: z.object({ bot: botRecordSchema, agentId: entityId, workspaceId: entityId, handoffFile: entityId }),
+});
+export const createBotThreadRpc = defineRpc({
+  name: "bots.thread.create",
+  input: byId.extend({ title: z.string().trim().max(120).optional() }),
+  output: z.object({ agentId: entityId, workspaceId: entityId, thread: botThreadRefSchema }),
+});
+export const selectBotThreadRpc = defineRpc({
+  name: "bots.thread.select",
+  input: byId.extend({ agentId: entityId }),
+  output: z.object({ agentId: entityId, workspaceId: entityId }),
+});
+export const closeBotThreadRpc = defineRpc({
+  name: "bots.thread.close",
+  input: byId.extend({ agentId: entityId, archive: z.boolean().optional() }),
+  output: z.object({ closed: z.boolean(), activeAgentId: entityId.nullable(), activeWorkspaceId: entityId.nullable() }),
+});
+export const renameBotThreadRpc = defineRpc({
+  name: "bots.thread.rename",
+  input: byId.extend({ agentId: entityId, title: z.string().trim().max(120) }),
+  output: botThreadRefSchema,
+});
+export const readBotHandoffRpc = defineRpc({
+  name: "bots.read-handoff",
+  input: byId.extend({ file: entityId }),
+  output: z.object({ content: z.string() }),
+});
+
+const botItemId = byId.extend({ itemId: entityId.max(80) });
+const botScheduleId = byId.extend({ scheduleId: entityId.max(80) });
+export const listBotMemoryRpc = defineRpc({ name: "bots.memory.list", input: byId, output: botMemoryListSchema });
+export const watchBotMemorySubscription = defineSubscription({ name: "bots.memory.watch", input: byId, event: botMemoryListSchema });
+export const upsertBotMemoryRpc = defineRpc({
+  name: "bots.memory.upsert", input: byId.extend({ item: botMemoryEditSchema }), output: botMemoryItemSchema,
+});
+export const deleteBotMemoryRpc = defineRpc({
+  name: "bots.memory.delete", input: botItemId, output: z.object({ deleted: z.boolean() }),
+});
+export const upsertBotScheduleRpc = defineRpc({
+  name: "bots.schedule.upsert", input: byId.extend({ schedule: botScheduleEditSchema }), output: botScheduleSchema,
+});
+export const deleteBotScheduleRpc = defineRpc({
+  name: "bots.schedule.delete", input: botScheduleId, output: z.object({ deleted: z.boolean() }),
+});
+export const toggleBotScheduleRpc = defineRpc({
+  name: "bots.schedule.toggle", input: botScheduleId.extend({ enabled: z.boolean() }), output: botScheduleSchema,
+});
+export const runBotScheduleRpc = defineRpc({
+  name: "bots.schedule.run-now", input: botScheduleId, output: botScheduleSchema,
+});
+
+const excludedKeys = [
+  "paseo.parent-agent-id",
+  "paseo.parent-server-id",
+  "paseo-team-manager.role",
+  FACTORY_RUN_LABEL,
+  FACTORY_SLOT_LABEL,
+  "paseo.schedule-id",
+  "paseo.schedule-run",
+  "observatory.role",
+];
+
+interface SessionIdentity {
+  background?: boolean;
+  parentAgentId?: string | null;
+  labels?: Readonly<Record<string, unknown>>;
+  metadata?: Readonly<Record<string, unknown>>;
+}
+
+export function isExcludedBotSession(session: SessionIdentity): boolean {
+  return Boolean(session.background || session.parentAgentId || excludedKeys.some(
+    (key) => Object.hasOwn(session.labels ?? {}, key) || Object.hasOwn(session.metadata ?? {}, key),
+  ));
+}
+
+export function boundBotId(session: SessionIdentity): string | null {
+  const result = botIdSchema.safeParse(session.metadata?.[BOT_ID_METADATA_KEY] ?? session.labels?.[BOT_ID_METADATA_KEY]);
+  return result.success ? result.data : null;
+}
+
+export function allowsBotProject(scope: BotDraft["scope"], projectId: string | null): boolean {
+  return scope.mode === "all_projects" || (
+    scope.mode === "selected_projects" && projectId !== null && scope.projectIds.includes(projectId)
+  );
+}
+
+export function isOpenBotThread(thread: Pick<BotThreadRef, "endedAt">): boolean {
+  return !thread.endedAt;
+}
+
+export function getOpenBotThreads(bot: Pick<BotRecord, "threads">): BotThreadRef[] {
+  return bot.threads.filter(isOpenBotThread);
+}
+
+export function isActiveBotAgent(bot: Pick<BotRecord, "activeAgentId" | "threads">, agentId: string): boolean {
+  const thread = bot.threads.find((entry) => entry.agentId === agentId);
+  if (thread) return !thread.endedAt;
+  return bot.activeAgentId === agentId;
+}
+
+export function botProviderModel(runtime: BotDraft["runtime"]): string {
+  const provider = runtime.provider.split("/")[0];
+  return runtime.model.startsWith(`${provider}/`)
+    ? runtime.model
+    : `${provider}/${runtime.model}`;
+}

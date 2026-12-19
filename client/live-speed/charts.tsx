@@ -1,3 +1,4 @@
+import { font } from "../ui/tokens";
 import { Fragment, memo, useState, type ReactNode } from "react";
 import { Platform, Pressable, StyleSheet, Text, View, type ViewStyle } from "react-native";
 import type { PluginTheme } from "@getpaseo/plugin";
@@ -399,10 +400,10 @@ const styles = StyleSheet.create({
   sparkline: { flexDirection: "row", alignItems: "flex-end" },
   defaultSparkline: { gap: 2 },
   chip: { flexDirection: "row", alignItems: "center", alignSelf: "flex-start", gap: 2, paddingHorizontal: 6, paddingVertical: 2, borderRadius: 999 },
-  delta: { fontSize: 10, fontWeight: "700", fontVariant: ["tabular-nums"] },
+  delta: { fontSize: font.small, fontWeight: "700", fontVariant: ["tabular-nums"] },
   center: { alignItems: "center", justifyContent: "center" },
   bar: { flexDirection: "row", overflow: "hidden" },
-  axis: { fontSize: 10, fontVariant: ["tabular-nums"] },
+  axis: { fontSize: font.small, fontVariant: ["tabular-nums"] },
   detailNavigation: { flexDirection: "row", gap: 8, paddingTop: 4 },
   detailButton: {
     alignItems: "center", justifyContent: "center", borderRadius: 8,

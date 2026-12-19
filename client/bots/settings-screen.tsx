@@ -1,0 +1,143 @@
+import { useSettings, type PluginSurfaceProps } from "@getpaseo/plugin/client";
+import { SettingsCard, SettingsInput, SettingsSection, useToast, type SettingsInputHandle } from "@getpaseo/plugin/client/ui";
+import { useCallback, useRef, useState } from "react";
+import { Text, View } from "react-native";
+import { botsSettings, type BotsSettingsValues } from "../../shared/bots";
+import { Button, Notice, row } from "../ui/primitives";
+import { SettingsFeedback } from "../ui/settings-page";
+import { font, space } from "../ui/tokens";
+import { formatBotRpcError } from "./model";
+
+export function BotsSettingsScreen({ theme }: PluginSurfaceProps) {
+  const settings = useSettings(botsSettings);
+  const toast = useToast();
+  const [error, setError] = useState<string | null>(null);
+  const [draft, setDraft] = useState<{ revision: string; workspaceRoot: string }>();
+  const workspaceInputRef = useRef<SettingsInputHandle | null>(null);
+  const syncedRevisionRef = useRef<string | null>(null);
+  const ignoringInputRef = useRef(false);
+
+  const readyRevision = settings.status === "ready" ? settings.revision : null;
+  const readyWorkspaceRoot = settings.status === "ready" ? settings.values.workspaceRoot : "";
+  const isDirty = Boolean(draft && settings.status === "ready" && draft.workspaceRoot !== readyWorkspaceRoot);
+
+  const syncWorkspaceInput = useCallback((handle: SettingsInputHandle | null, text: string, revision: string | null) => {
+    if (!handle || revision === null) return;
+    syncedRevisionRef.current = revision;
+    if (handle.getText() === text) return;
+    ignoringInputRef.current = true;
+    try {
+      handle.replaceText(text);
+    } finally {
+      ignoringInputRef.current = false;
+    }
+  }, []);
+
+  const bindWorkspaceInput = useCallback((handle: SettingsInputHandle | null) => {
+    workspaceInputRef.current = handle;
+    if (handle && readyRevision !== null && !isDirty && syncedRevisionRef.current !== readyRevision) {
+      syncWorkspaceInput(handle, readyWorkspaceRoot, readyRevision);
+    }
+  }, [isDirty, readyRevision, readyWorkspaceRoot, syncWorkspaceInput]);
+
+  if (settings.status !== "ready") {
+    return <View style={{ width: "100%", paddingVertical: space.sm }}>
+      <SettingsFeedback theme={theme} source={settings} />
+    </View>;
+  }
+
+  const activeDraft = isDirty ? draft : undefined;
+  const workspaceRoot = activeDraft ? activeDraft.workspaceRoot : settings.values.workspaceRoot;
+  const hasExternalUpdate = Boolean(activeDraft && activeDraft.revision !== settings.revision);
+
+  const updateWorkspaceRoot = (nextRoot: string) => {
+    setError(null);
+    const baseRevision = activeDraft?.revision ?? settings.revision;
+    if (baseRevision === settings.revision && nextRoot === settings.values.workspaceRoot) {
+      setDraft(undefined);
+      return;
+    }
+    setDraft({ revision: baseRevision, workspaceRoot: nextRoot });
+  };
+
+  function reload() {
+    setError(null);
+    setDraft(undefined);
+    syncWorkspaceInput(workspaceInputRef.current, readyWorkspaceRoot, readyRevision);
+    void settings.reload();
+  }
+
+  async function save() {
+    if (settings.status !== "ready" || settings.saving) return;
+    const payload: BotsSettingsValues = {
+      openMode: "native",
+      projectMode: "per_bot",
+      workspaceRoot,
+      projectId: null,
+    };
+    const parsed = botsSettings.schema.safeParse(payload);
+    if (!parsed.success) {
+      setError("请检查设置项格式后重试。");
+      return;
+    }
+    if (parsed.data.workspaceRoot && !parsed.data.workspaceRoot.startsWith("/")) {
+      setError("默认工作区目录必须是宿主机上的绝对路径（以 / 开头）。");
+      return;
+    }
+    setError(null);
+    try {
+      const saveRevision = draft?.revision ?? settings.revision;
+      if (await settings.save(parsed.data, saveRevision)) {
+        setDraft(undefined);
+        syncedRevisionRef.current = null;
+        toast.show("已保存 Bot 设置", { variant: "success" });
+      } else {
+        setError("设置已在其他地方更新，请重新加载后重试。");
+      }
+    } catch (failure) {
+      setError(formatBotRpcError(failure, "保存 Bot 设置失败，请稍后重试。"));
+    }
+  }
+
+  const errorMessage = error ?? (settings.saveError ? formatBotRpcError(settings.saveError, "保存 Bot 设置失败，请稍后重试。") : null);
+
+  return <View style={{ width: "100%", gap: space.lg, paddingTop: space.sm, paddingBottom: 24 }}>
+    {hasExternalUpdate && <Notice theme={theme} tone="warning" message="设置已在其他位置更新，当前已保留你的未保存修改。">
+      <Button theme={theme} label="放弃并重新加载" disabled={settings.saving} onPress={reload} />
+    </Notice>}
+    {errorMessage && <Notice theme={theme} tone="danger" message={errorMessage}>
+      <Button theme={theme} label="重新加载" disabled={settings.saving} onPress={reload} />
+    </Notice>}
+    <SettingsSection title="Bot 设置">
+      <SettingsCard>
+        <View style={{ paddingHorizontal: space.md, paddingTop: space.md, paddingBottom: space.xs }}>
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: font.small, lineHeight: 18 }}>
+            Bot 统一显示在侧边栏「Bots」分区中，点击后直接以原生会话打开。
+          </Text>
+        </View>
+        <SettingsInput
+          ref={bindWorkspaceInput}
+          label="默认工作区目录"
+          initialValue={workspaceRoot}
+          placeholder="例如 /path/to/bots"
+          hint="留空时自动存放在插件数据目录的 bot-workspaces/ 下。如需自定义，请填写宿主机上的绝对路径。"
+          disabled={settings.saving}
+          onChangeText={(nextRoot) => { if (!ignoringInputRef.current) updateWorkspaceRoot(nextRoot); }}
+        />
+      </SettingsCard>
+    </SettingsSection>
+    <View style={{ ...row, alignItems: "center" }}>
+      <Button
+        theme={theme}
+        label={settings.saving ? "保存中…" : "保存设置"}
+        variant="primary"
+        busy={settings.saving}
+        disabled={!isDirty || settings.saving}
+        onPress={() => void save()}
+      />
+      {isDirty && (
+        <Text style={{ color: theme.colors.foregroundMuted, fontSize: font.small }}>有未保存的更改</Text>
+      )}
+    </View>
+  </View>;
+}

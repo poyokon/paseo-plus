@@ -1,0 +1,1529 @@
+import { createHash } from "node:crypto";
+import assert from "node:assert/strict";
+import { mkdir, mkdtemp, realpath, rename, rm, symlink } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, test, type TestContext } from "node:test";
+import { registerLocalTs } from "../../test-support/local-ts.mjs";
+
+const loader = registerLocalTs();
+after(() => loader.deregister());
+const { BotService, registerBots } = await import("./service");
+const { BotStore } = await import("./store");
+const {
+  BOT_ID_METADATA_KEY, BOT_MAX_OPEN_THREADS, BOT_TOPIC_WORKSPACE_METADATA_KEY,
+  botDraftSchema, botsSettings, getOpenBotThreads,
+} = await import("../../shared/bots");
+type Paseo = Parameters<InstanceType<typeof BotService>["ensure"]>[1];
+
+const draft = botDraftSchema.parse({
+  name: "Assistant", roleTitle: "Reviewer",
+  avatar: { kind: "icon", value: "Bot", accent: "#112233" },
+  persona: { systemPrompt: "Review", tone: "Direct" },
+  runtime: { provider: "codex", model: "gpt-5", thinkingOptionId: "high", modeId: "default" },
+  scope: { mode: "selected_projects", projectIds: ["allowed"], defaultWorkspaceId: "project-workspace" },
+});
+
+function mockHost() {
+  const workspaces = new Map<string, {
+    id: string; projectId: string; title?: string; projectRootPath?: string; workspaceDirectory?: string;
+    archivingAt?: string; metadata?: Record<string, unknown>; source?: { path: string; projectId?: string };
+  }>([
+    ["project-workspace", { id: "project-workspace", projectId: "allowed" }],
+    ["original", { id: "original", projectId: "allowed" }],
+  ]);
+  const projects = [{ projectId: "allowed", projectRootPath: "/allowed" }];
+  const agents = new Map<string, {
+    id: string; workspaceId: string; status: string; title?: string; archivedAt?: string; activeTurn?: object;
+    metadata: Record<string, unknown>; labels?: Record<string, string>; timeline: string[];
+  }>();
+  const calls = { metadata: 0, reload: 0, create: 0, workspaces: 0, config: "" };
+  const archivedWorkspaces: string[] = [];
+  const idempotencyKeys = new Map<string, string>();
+  let beforeAgentCreate: ((input: { agentId: string; title?: string; metadata: Record<string, unknown> }) => Promise<void>) | undefined;
+  let afterCreate: ((input: { agentId: string; title?: string; metadata: Record<string, unknown> }) => Promise<void>) | undefined;
+  let onArchive: ((agentId: string) => Promise<void>) | undefined;
+  let onWorkspaceArchive: ((workspaceId: string) => Promise<void>) | undefined;
+  let workspaceCreateOverride: ((
+    input: { workspaceId: string; idempotencyKey?: string; title?: string; metadata: Record<string, unknown>; source: { path: string; projectId?: string } },
+    defaultCreate: () => Promise<{ id: string; projectId: string; title?: string; projectRootPath?: string; workspaceDirectory?: string; metadata?: Record<string, unknown>; source?: { path: string; projectId?: string } }>,
+  ) => Promise<unknown>) | undefined;
+  let onAgentsList: (() => Promise<void>) | undefined;
+  let agentsListError: Error | undefined;
+  let metadataError: Error | undefined;
+  let readProvidersSnapshot: (() => Promise<{
+    entries: Array<{ provider: string; status: "ready" | "loading" | "error" | "unavailable"; enabled?: boolean }>;
+    notModified?: boolean;
+    compactSnapshot?: object;
+  }>) | undefined = async () => ({ entries: [{ provider: "codex", status: "ready", enabled: true }] });
+  const api = {
+    hosts: { list: async () => ({ self: { serverId: "test-host" } }) },
+    get providers() {
+      return readProvidersSnapshot ? { snapshot: () => readProvidersSnapshot!() } : undefined;
+    },
+    agents: {
+      list: async (options?: { filter?: { includeArchived?: boolean } }) => {
+        await onAgentsList?.();
+        if (agentsListError) throw agentsListError;
+        const includeArchived = Boolean(options?.filter?.includeArchived);
+        return {
+          entries: [...agents.values()]
+            .filter((agent) => includeArchived || !agent.archivedAt)
+            .map((agent) => ({ agent })),
+          pageInfo: { hasMore: false, nextCursor: null },
+        };
+      },
+      ref: (id: string) => ({
+        refresh: async () => agents.has(id) ? { agent: agents.get(id) } : null,
+        setMetadata: async (patch: Record<string, unknown>) => {
+          calls.metadata++;
+          if (metadataError) throw metadataError;
+          const target = agents.get(id);
+          assert.ok(target);
+          for (const [key, value] of Object.entries(patch)) {
+            if (value === null) delete target.metadata[key];
+            else target.metadata[key] = value;
+          }
+        },
+        reload: async () => { calls.reload++; return { agent: agents.get(id) }; },
+        archive: async () => {
+          await onArchive?.(id);
+          const target = agents.get(id);
+          if (target) target.archivedAt = new Date().toISOString();
+        },
+      }),
+    },
+    projects: { list: async () => ({ projects }) },
+    workspaces: {
+      ref: (id: string) => ({
+        refresh: async () => workspaces.get(id) ?? null,
+        agents: {
+          create: async (input: { agentId: string; title?: string; metadata: Record<string, unknown>; config: { provider: string; thinkingOptionId: string; modeId: string } }) => {
+            await beforeAgentCreate?.(input);
+            calls.create++;
+            calls.config = JSON.stringify(input.config);
+            agents.set(input.agentId, { id: input.agentId, workspaceId: id, status: "idle", title: input.title, metadata: input.metadata, timeline: [] });
+            await afterCreate?.(input);
+            return { id: input.agentId };
+          },
+        },
+      }),
+      archive: async (id: string) => {
+        archivedWorkspaces.push(id);
+        await onWorkspaceArchive?.(id);
+        const target = workspaces.get(id);
+        if (target) target.archivingAt = new Date().toISOString();
+      },
+      create: async (input: { workspaceId: string; idempotencyKey?: string; title?: string; metadata: Record<string, unknown>; source: { path: string; projectId?: string } }) => {
+        const defaultCreate = async () => {
+          if (input.idempotencyKey) {
+            const fingerprint = JSON.stringify({ title: input.title, source: input.source });
+            const previous = idempotencyKeys.get(input.idempotencyKey);
+            if (previous && previous !== fingerprint) throw new Error("Request failed: workspace_request_key_conflict");
+            idempotencyKeys.set(input.idempotencyKey, fingerprint);
+          }
+          calls.workspaces++;
+          let projectId = input.source.projectId;
+          if (!projectId) {
+            projectId = `directory-project-${projects.length}`;
+            projects.push({ projectId, projectRootPath: input.source.path });
+          }
+          const projectRootPath = projects.find((entry) => entry.projectId === projectId)?.projectRootPath ?? input.source.path;
+          const workspace = {
+            id: input.workspaceId, projectId, title: input.title, projectRootPath,
+            workspaceDirectory: input.source.path, metadata: input.metadata, source: input.source,
+          };
+          workspaces.set(workspace.id, workspace);
+          return workspace;
+        };
+        if (workspaceCreateOverride) {
+          return workspaceCreateOverride(input, defaultCreate);
+        }
+        return defaultCreate();
+      },
+    },
+  };
+  return {
+    paseo: api as unknown as Paseo, agents, workspaces, projects, calls, archivedWorkspaces, idempotencyKeys,
+    failMetadata: (error: Error) => { metadataError = error; },
+    onAgentsList: (callback?: typeof onAgentsList) => { onAgentsList = callback; },
+    failAgentsList: (error?: Error) => { agentsListError = error; },
+    onBeforeAgentCreate: (callback?: typeof beforeAgentCreate) => { beforeAgentCreate = callback; },
+    onAgentCreate: (callback?: typeof afterCreate) => { afterCreate = callback; },
+    onAgentArchive: (callback?: typeof onArchive) => { onArchive = callback; },
+    onWorkspaceArchive: (callback?: typeof onWorkspaceArchive) => { onWorkspaceArchive = callback; },
+    onWorkspaceCreate: (callback?: typeof workspaceCreateOverride) => { workspaceCreateOverride = callback; },
+    setProvidersSnapshot: (callback: typeof readProvidersSnapshot) => { readProvidersSnapshot = callback; },
+  };
+}
+
+async function fixture(t: TestContext) {
+  const root = await mkdtemp(join(tmpdir(), "bot-service-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const file = join(root, "bots.json");
+  const store = new BotStore(file, root);
+  return { service: new BotService(store), store, root, file, ...mockHost() };
+}
+
+test("concurrent opens reuse one active session and replace an archived thread", async (t) => {
+  const { service, paseo, agents, calls, store } = await fixture(t);
+  const bot = await service.create(draft);
+  const opened = await Promise.all(Array.from({ length: 8 }, () => service.ensure(bot.id, paseo)));
+  assert.ok(opened.every((item) => item.agentId === opened[0].agentId));
+  assert.equal(opened[0].workspaceId, "project-workspace");
+  assert.equal(calls.create, 1);
+  assert.deepEqual(JSON.parse(calls.config), { provider: "codex/gpt-5", thinkingOptionId: "high", modeId: "default" });
+  const original = agents.get(opened[0].agentId)!;
+  original.status = "closed";
+  assert.equal((await service.ensure(bot.id, paseo)).agentId, original.id);
+  original.archivedAt = new Date().toISOString();
+  const replacement = await service.ensure(bot.id, paseo);
+  assert.notEqual(replacement.agentId, opened[0].agentId);
+  assert.equal((await store.read())[0].threads.length, 2);
+});
+
+test("selected scope rejects an out-of-scope default and reuses home for replacement threads", async (t) => {
+  const { store, paseo, workspaces, agents, calls, root } = await fixture(t);
+  const service = new BotService(store, { readSettings: async () => botsSettings.schema.parse({ projectMode: "shared" }) });
+  workspaces.get("project-workspace")!.projectId = "outside";
+  const bot = await service.create(draft);
+  const first = await service.ensure(bot.id, paseo);
+  assert.match(first.workspaceId, /^wks_[a-f0-9]{16}$/);
+  assert.match(first.agentId, /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-8[a-f0-9]{3}-[a-f0-9]{12}$/);
+  assert.equal(workspaces.get(first.workspaceId)?.source?.path, join(root, "bot-workspaces"));
+  agents.delete(first.agentId);
+  const next = await service.ensure(bot.id, paseo);
+  assert.equal(next.workspaceId, first.workspaceId);
+  assert.notEqual(next.agentId, first.agentId);
+  assert.equal(calls.workspaces, 1);
+});
+
+const homeDraft = { ...draft, scope: { mode: "home_only", projectIds: [] } } as const;
+
+test("concurrent first opens create one shared project and use Bot subdirectories thereafter", async (t) => {
+  const { store, paseo, workspaces, projects, root } = await fixture(t);
+  const service = new BotService(store, { readSettings: async () => botsSettings.schema.parse({ projectMode: "shared" }) });
+  const first = await service.create(botDraftSchema.parse(homeDraft));
+  const second = await service.create(botDraftSchema.parse(homeDraft));
+  const [a, b] = await Promise.all([service.ensure(first.id, paseo), service.ensure(second.id, paseo)]);
+  const entries = [
+    { bot: first, workspace: workspaces.get(a.workspaceId)! },
+    { bot: second, workspace: workspaces.get(b.workspaceId)! },
+  ];
+  assert.notEqual(a.workspaceId, b.workspaceId);
+  assert.equal(projects.length, 2);
+  const rootEntry = entries.find((entry) => !entry.workspace.source?.projectId);
+  const childEntry = entries.find((entry) => Boolean(entry.workspace.source?.projectId));
+  assert.ok(rootEntry && childEntry);
+  assert.deepEqual(rootEntry.workspace.source, { kind: "directory", path: join(root, "bot-workspaces") });
+  assert.deepEqual(childEntry.workspace.source, {
+    kind: "directory", path: join(root, "bot-workspaces", childEntry.bot.id), projectId: rootEntry.workspace.projectId,
+  });
+  assert.equal(rootEntry.workspace.projectId, childEntry.workspace.projectId);
+});
+
+test("a configured project takes precedence over the root project", async (t) => {
+  const { store, paseo, root, projects, workspaces } = await fixture(t);
+  const workspaceRoot = join(await realpath(root), "custom", "bots");
+  projects.push({ projectId: "automatic", projectRootPath: workspaceRoot });
+  const service = new BotService(store, {
+    readSettings: async () => botsSettings.schema.parse({ projectMode: "shared", workspaceRoot, projectId: "allowed" }),
+  });
+  const bot = await service.create(botDraftSchema.parse(homeDraft));
+  const opened = await service.ensure(bot.id, paseo);
+  assert.deepEqual(workspaces.get(opened.workspaceId)?.source, {
+    kind: "directory", path: join(workspaceRoot, bot.id), projectId: "allowed",
+  });
+  assert.equal(projects.length, 2);
+});
+
+test("a custom root rejects relative paths and symlink ancestors before workspace creation", async (t) => {
+  const { store, paseo, root, calls } = await fixture(t);
+  const canonical = await realpath(root);
+  const link = join(canonical, "link");
+  await symlink(canonical, link);
+  for (const [workspaceRoot, message] of [["relative/bots", /绝对路径/], [join(link, "bots"), /普通目录/]] as const) {
+    const service = new BotService(store, { readSettings: async () => botsSettings.schema.parse({ workspaceRoot }) });
+    const bot = await service.create(botDraftSchema.parse(homeDraft));
+    await assert.rejects(service.ensure(bot.id, paseo), message);
+  }
+  assert.equal(calls.workspaces, 0);
+});
+
+test("a legacy home workspace is reused before reading new placement settings", async (t) => {
+  const { store, paseo, workspaces, calls, root } = await fixture(t);
+  const service = new BotService(store, { readSettings: async () => { throw new Error("unexpected settings read"); } });
+  const bot = await service.create(botDraftSchema.parse(homeDraft));
+  const hash = createHash("sha256").update(JSON.stringify(["bot-home", bot.id])).digest("hex");
+  const workspaceId = `wks_${hash.slice(0, 16)}`;
+  workspaces.set(workspaceId, {
+    id: workspaceId, projectId: "legacy", source: { path: join(root, "bots", bot.id, "home") },
+    metadata: { [BOT_ID_METADATA_KEY]: bot.id },
+  });
+  assert.equal((await service.ensure(bot.id, paseo)).workspaceId, workspaceId);
+  assert.equal(calls.workspaces, 0);
+});
+
+test("reopening after archiving a legacy or conflicting workspace avoids key conflicts and reuses the replacement", async (t) => {
+  const { service, store, paseo, workspaces, agents, calls, idempotencyKeys, root } = await fixture(t);
+  const bot = await service.create(botDraftSchema.parse(homeDraft));
+  idempotencyKeys.set(`bot-home:${bot.id}`, JSON.stringify({ title: bot.name, source: { kind: "directory", path: join(root, "bots", bot.id, "home") } }));
+  const first = await service.ensure(bot.id, paseo);
+  const legacyHash = createHash("sha256").update(JSON.stringify(["bot-home", bot.id])).digest("hex");
+  assert.notEqual(first.workspaceId, `wks_${legacyHash.slice(0, 16)}`);
+  assert.equal(calls.workspaces, 1);
+
+  workspaces.delete(first.workspaceId);
+  agents.delete(first.agentId);
+  await service.update({ id: bot.id, patch: { ...botDraftSchema.parse(homeDraft), name: "Renamed" } });
+  await store.transaction((bots) => {
+    bots[0].activeAgentId = null;
+    bots[0].activeWorkspaceId = null;
+  });
+  const second = await service.ensure(bot.id, paseo);
+  assert.notEqual(second.workspaceId, first.workspaceId);
+  assert.equal(calls.workspaces, 2);
+
+  agents.delete(second.agentId);
+  const reused = await service.ensure(bot.id, paseo);
+  assert.equal(reused.workspaceId, second.workspaceId);
+  assert.equal(calls.workspaces, 2);
+
+  workspaces.delete(second.workspaceId);
+  agents.delete(reused.agentId);
+  await service.update({ id: bot.id, patch: { ...botDraftSchema.parse(homeDraft), name: "Renamed Again" } });
+  await store.transaction((bots) => {
+    bots[0].activeAgentId = null;
+    bots[0].activeWorkspaceId = null;
+  });
+  const third = await service.ensure(bot.id, paseo);
+  assert.notEqual(third.workspaceId, second.workspaceId);
+  assert.equal(calls.workspaces, 3);
+});
+
+test("home-only ignores a project default and all-projects accepts one", async (t) => {
+  const { service, paseo } = await fixture(t);
+  const home = await service.create({ ...draft, scope: { ...draft.scope, mode: "home_only" } });
+  const all = await service.create({ ...draft, scope: { ...draft.scope, mode: "all_projects", projectIds: [] } });
+  assert.notEqual((await service.ensure(home.id, paseo)).workspaceId, "project-workspace");
+  assert.equal((await service.ensure(all.id, paseo)).workspaceId, "project-workspace");
+});
+
+test("adoption preserves history and workspace, skips busy reload and rejects duplicate or excluded threads", async (t) => {
+  const { service, paseo, agents, calls } = await fixture(t);
+  const history = ["existing turn"];
+  const agent = { id: "existing", workspaceId: "original", status: "running", metadata: {}, timeline: history };
+  agents.set(agent.id, agent);
+  const target = await service.create({ ...draft, pinned: true });
+  const first = await service.adopt({ id: target.id, agentId: agent.id, reloadNow: true }, paseo);
+  assert.equal(first.reload, "busy");
+  assert.equal(calls.reload, 0);
+  assert.equal(first.bot.activeWorkspaceId, "original");
+  assert.deepEqual(first.bot.threads.map((thread) => thread.agentId), [agent.id]);
+  assert.equal(agents.get(agent.id)?.metadata[BOT_ID_METADATA_KEY], target.id);
+  assert.equal(agents.get(agent.id)?.timeline, history);
+  assert.equal((await service.ensure(target.id, paseo)).agentId, agent.id);
+  await assert.rejects(service.adopt({ draft, agentId: agent.id, reloadNow: false }, paseo), /其他 Bot/);
+  for (const key of ["paseo-plus.factory-slot", "paseo.parent-agent-id"]) {
+    const labels = { [key]: "excluded" };
+    agents.set("excluded", { ...agent, id: "excluded", metadata: {}, labels });
+    await assert.rejects(service.adopt({ draft, agentId: "excluded", reloadNow: false }, paseo), /不可收编/);
+  }
+  agent.status = "idle";
+  assert.equal((await service.adopt({ id: target.id, agentId: agent.id, reloadNow: true }, paseo)).reload, "done");
+  assert.equal(calls.reload, 1);
+  const updated = await service.update({ id: target.id, patch: { roleTitle: "Updated" } });
+  assert.equal(updated.pinned, true);
+  assert.equal(updated.activeAgentId, agent.id);
+  assert.deepEqual(await service.delete(target.id), { deleted: true });
+  assert.equal(agents.get(agent.id)?.timeline, history);
+  const readopted = await service.adopt({ draft, agentId: agent.id, reloadNow: false }, paseo);
+  assert.notEqual(readopted.bot.id, target.id);
+  assert.equal(calls.reload, 1);
+});
+
+for (const state of ["idle", "closed", "archived"]) {
+  test(`retries after a storage failure with an orphaned ${state} session`, async (t) => {
+    const { service, paseo, agents, calls, file, onAgentCreate } = await fixture(t);
+    const bot = await service.create(draft);
+    const backup = file + ".backup";
+    onAgentCreate(async () => {
+      await rename(file, backup);
+      await mkdir(file);
+    });
+    await assert.rejects(service.ensure(bot.id, paseo));
+    await rm(file, { recursive: true });
+    await rename(backup, file);
+    onAgentCreate();
+    const [orphan] = agents.values();
+    orphan.status = state === "idle" ? "idle" : "closed";
+    if (state === "archived") orphan.archivedAt = new Date().toISOString();
+    const result = await service.ensure(bot.id, paseo);
+    assert.equal(calls.create, state === "archived" ? 2 : 1);
+    assert.equal(result.agentId === orphan.id, state !== "archived");
+    assert.equal((await service.list()).bots[0].activeAgentId, result.agentId);
+    assert.deepEqual(await service.ensure(bot.id, paseo), result);
+  });
+}
+
+test("does not create a thread in an archiving home workspace", async (t) => {
+  const { service, paseo, workspaces, agents, calls } = await fixture(t);
+  const bot = await service.create({ ...draft, scope: { mode: "home_only", projectIds: [] } });
+  const first = await service.ensure(bot.id, paseo);
+  agents.delete(first.agentId);
+  workspaces.get(first.workspaceId)!.archivingAt = new Date().toISOString();
+  await assert.rejects(service.ensure(bot.id, paseo), /正在归档/);
+  assert.equal(calls.create, 1);
+});
+
+test("adoption protects a closed active thread and allows replacing it after archival", async (t) => {
+  const { service, paseo, agents } = await fixture(t);
+  const bot = await service.create(draft);
+  const first = await service.ensure(bot.id, paseo);
+  const active = agents.get(first.agentId)!;
+  active.status = "closed";
+  agents.set("candidate", { id: "candidate", workspaceId: first.workspaceId, status: "idle", metadata: {}, timeline: [] });
+  const input = { id: bot.id, agentId: "candidate", reloadNow: false };
+  await assert.rejects(service.adopt(input, paseo), /已有活跃会话/);
+  active.archivedAt = new Date().toISOString();
+  const { bot: adopted } = await service.adopt(input, paseo);
+  assert.equal(adopted.activeAgentId, input.agentId);
+  assert.deepEqual(adopted.threads.map(({ agentId }) => agentId), [first.agentId, input.agentId]);
+});
+
+test("a failed metadata update does not trigger rollback", async (t) => {
+  const { service, paseo, agents, calls, failMetadata } = await fixture(t);
+  agents.set("candidate", { id: "candidate", workspaceId: "original", status: "idle", metadata: {}, timeline: [] });
+  const failure = new Error("metadata update failed");
+  failMetadata(failure);
+  await assert.rejects(service.adopt({ draft, agentId: "candidate", reloadNow: false }, paseo), (error) => error === failure);
+  assert.equal(calls.metadata, 1);
+  assert.deepEqual((await service.list()).bots, []);
+});
+
+test("registration serves an initial snapshot and releases subscribers on abort and unload", async (t) => {
+  const { store, service, paseo } = await fixture(t);
+  type Server = Parameters<typeof registerBots>[0];
+  type Watch = (input: object, context: {
+    paseo: Paseo; signal: AbortSignal; push: (event: { bots: unknown[]; hostId: string }) => Promise<void>;
+  }) => void;
+  let watch: Watch | undefined;
+  let removed = false;
+  const server = {
+    addHook: () => () => { removed = true; },
+    handle: (contract: { name: string }, callback: Watch) => { if (contract.name === "bots.watch") watch = callback; },
+  } as unknown as Server;
+  const cleanup = registerBots(server, store);
+  t.after(cleanup);
+  const signal = new AbortController();
+  const events: number[] = [];
+  let initial!: () => void;
+  const ready = new Promise<void>((resolve) => { initial = resolve; });
+  watch?.({}, { paseo, signal: signal.signal, push: async (event) => {
+    assert.equal(event.hostId, "test-host");
+    events.push(event.bots.length);
+    initial();
+  } });
+  await ready;
+  await service.create(draft);
+  assert.deepEqual(events, [0, 1]);
+  signal.abort();
+  await service.create(draft);
+  assert.deepEqual(events, [0, 1]);
+  await cleanup();
+  assert.equal(removed, true);
+});
+
+test("subscription retries a failed host lookup and caches the recovered ID", async (t) => {
+  const { store, service, paseo } = await fixture(t);
+  type Server = Parameters<typeof registerBots>[0];
+  type Watch = (input: object, context: {
+    paseo: Paseo; signal: AbortSignal; push: (event: { hostId: string | null; error: string | null }) => void;
+  }) => void;
+  let watch!: Watch;
+  const server = {
+    addHook: () => () => {},
+    handle: (contract: { name: string }, callback: Watch) => { if (contract.name === "bots.watch") watch = callback; },
+  } as unknown as Server;
+  t.after(registerBots(server, store));
+  let lookups = 0;
+  const hostList = paseo.hosts.list;
+  paseo.hosts.list = async () => {
+    if (++lookups === 1) throw new Error("host disconnected");
+    return hostList();
+  };
+  const events: { hostId: string | null; error: string | null }[] = [];
+  const ready = new Promise<void>((resolve) => {
+    watch({}, { paseo, signal: new AbortController().signal, push: (event) => {
+      events.push({ hostId: event.hostId, error: event.error });
+      resolve();
+    } });
+  });
+  await ready;
+  await service.create(draft);
+  await service.create(draft);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.deepEqual(events, [
+    { hostId: null, error: "无法获取 Bot 所属主机" },
+    { hostId: "test-host", error: null },
+    { hostId: "test-host", error: null },
+  ]);
+  assert.equal(lookups, 2);
+});
+
+async function turnFixture(t: TestContext) {
+  const { store, service } = await fixture(t);
+  const bot = await service.create(draft);
+  let readTimeline = (): Promise<object> => Promise.resolve({ entries: [] });
+  let onRefresh: (() => void) | undefined;
+  let refreshCount = 0;
+  let refetchCount = 0;
+  const paseo = {
+    agents: { ref: () => ({
+      refresh: async () => {
+        refreshCount += 1;
+        onRefresh?.();
+        return null;
+      },
+      timeline: { refetch: () => {
+        refetchCount += 1;
+        return readTimeline();
+      } },
+    }) },
+  } as unknown as Paseo;
+  type Server = Parameters<typeof registerBots>[0];
+  type TurnHook = (payload: {
+    agent: typeof agent; turnId: string; outcome: { kind: "completed" };
+  }, context: { paseo: Paseo }) => Promise<void>;
+  const hooks = new Map<string, TurnHook>();
+  const server = {
+    addHook: (name: string, hook: TurnHook) => { hooks.set(name, hook); return () => hooks.delete(name); },
+    handle: () => {},
+  } as unknown as Server;
+  const agent = { id: "agent", metadata: { [BOT_ID_METADATA_KEY]: bot.id } };
+  const start = () => {
+    const registration = registerBots(server, store);
+    t.after(registration);
+    return registration;
+  };
+  return {
+    bot, store, start,
+    counts: () => ({ refresh: refreshCount, refetch: refetchCount }),
+    onRefresh: (cb: (() => void) | undefined) => { onRefresh = cb; },
+    setTimeline: (read: () => Promise<object>) => { readTimeline = read; },
+    fire: (name: "before" | "after", turnId: string) => {
+      const hook = hooks.get(`agent.turn.${name}`);
+      assert.ok(hook);
+      return hook({ agent, turnId, outcome: { kind: "completed" } }, { paseo });
+    },
+  };
+}
+
+function turnPage(turnId: string, messageId: string, text = "[paseo-plus:bot-schedule]\nInspect") {
+  return { entries: [{ turnId, item: { type: "user_message", messageId, text } }] };
+}
+
+test("a delayed turn-before lookup cannot restore a completed inspection or replace a newer turn", async (t) => {
+  const { store, setTimeline, start, fire } = await turnFixture(t);
+  const date = new Date().toISOString();
+  await store.transaction((bots) => {
+    bots[0].schedules.push({
+      id: "schedule", name: "Check", enabled: true, kind: "interval", intervalMs: 60_000,
+      prompt: "Inspect", skipIfBusy: true, missedPolicy: "skip", notifyOnResult: false,
+      lastRunAt: null, nextRunAt: new Date(Date.now() + 60_000).toISOString(), lastStatus: null,
+      lastError: null, updatedAt: date,
+    });
+  });
+  const registration = start();
+  let release!: (page: object) => void;
+  let lookupStarted!: () => void;
+  const delayed = new Promise<object>((resolve) => { release = resolve; });
+  const lookup = new Promise<void>((resolve) => { lookupStarted = resolve; });
+  setTimeline(() => {
+    lookupStarted();
+    return delayed;
+  });
+  const before = fire("before", "old");
+  await lookup;
+  await fire("after", "old");
+  setTimeline(async () => turnPage("new", "manual", "user input"));
+  await fire("before", "new");
+  release(turnPage("old", "completed"));
+  await before;
+  assert.equal(registration.isInspection("agent"), false);
+  registration.bridge.autonomy.markAutomatedTurn("agent", { botId: "bot", messageId: "queued", kind: "schedule" });
+  assert.equal(registration.isInspection("agent"), false);
+  await fire("after", "new");
+});
+
+test("zero-schedule bots skip per-turn timeline refetch and agent refresh when auto-handoff is inactive", async (t) => {
+  const { bot, store, start, fire, counts, onRefresh, setTimeline } = await turnFixture(t);
+  const flushAsync = async () => {
+    await store.read();
+    await new Promise<void>((resolve) => setTimeout(resolve, 15));
+  };
+  await store.transaction((bots) => {
+    bots[0].activeAgentId = "agent";
+    bots[0].autonomy.autoHandoffMode = "prompt";
+  });
+  const registration = start();
+  await fire("before", "manual-0");
+  await fire("after", "manual-0");
+  await flushAsync();
+  assert.deepEqual(counts(), { refresh: 0, refetch: 0 });
+
+  await fire("before", "manual-1");
+  assert.equal(counts().refetch, 0);
+  registration.bridge.autonomy.markAutomatedTurn("agent", { botId: bot.id, messageId: "mid-turn", kind: "schedule" });
+  assert.equal(registration.isInspection("agent"), false);
+  await fire("after", "manual-1");
+  await flushAsync();
+  assert.equal(counts().refresh, 0);
+  registration.bridge.autonomy.clearAutomatedTurn("agent");
+
+  const beforeDisabled = counts().refetch;
+  const date = new Date().toISOString();
+  await store.transaction((bots) => {
+    bots[0].schedules.push({
+      id: "disabled-schedule", name: "Disabled", enabled: false, kind: "interval", intervalMs: 60_000,
+      prompt: "Inspect", skipIfBusy: true, missedPolicy: "skip", notifyOnResult: false,
+      lastRunAt: null, nextRunAt: null, lastStatus: null, lastError: null, updatedAt: date,
+    });
+  });
+  await fire("before", "manual-2");
+  await fire("after", "manual-2");
+  await flushAsync();
+  assert.equal(counts().refetch, beforeDisabled);
+  assert.equal(counts().refresh, 0);
+
+  await store.transaction((bots) => {
+    bots[0].autonomy.autoHandoffMode = "auto_when_idle";
+  });
+  const refreshed = new Promise<void>((resolve) => onRefresh(resolve));
+  await fire("before", "manual-3");
+  await fire("after", "manual-3");
+  await refreshed;
+  onRefresh(undefined);
+  assert.equal(counts().refetch, beforeDisabled);
+  assert.equal(counts().refresh, 1);
+
+  setTimeline(async () => turnPage("sched-1", "sched-msg"));
+  await store.transaction((bots) => {
+    bots[0].schedules[0].enabled = true;
+  });
+  await fire("before", "sched-1");
+  assert.equal(counts().refetch, beforeDisabled + 1);
+  assert.equal(registration.isInspection("agent"), true);
+  await fire("after", "sched-1");
+  await flushAsync();
+  assert.equal(counts().refresh, 1);
+});
+
+test("ensure rejects unconfigured providers before creating a workspace", async (t) => {
+  const { service, paseo, calls, setProvidersSnapshot } = await fixture(t);
+  for (const entries of [
+    [{ provider: "codex", status: "ready" as const, enabled: true }],
+    [],
+    [{ provider: "openai", status: "ready" as const, enabled: false }],
+    [{ provider: "openai", status: "unavailable" as const, enabled: true }],
+  ]) {
+    setProvidersSnapshot(async () => ({ entries }));
+    const bot = await service.create(botDraftSchema.parse({
+      ...homeDraft,
+      runtime: { provider: "openai", model: "gpt-4o" },
+    }));
+    await assert.rejects(
+      service.ensure(bot.id, paseo),
+      { message: "模型服务商「openai」尚未配置，请先在设置中配置或在编辑 Bot 时更换模型。" },
+    );
+  }
+  assert.equal(calls.workspaces, 0);
+  assert.equal(calls.create, 0);
+
+  setProvidersSnapshot(async () => ({ entries: [{ provider: "codex", status: "ready", enabled: true }] }));
+  const configured = await service.create(botDraftSchema.parse({
+    ...homeDraft,
+    runtime: { provider: "codex/gpt-5", model: "gpt-5" },
+  }));
+  const opened = await service.ensure(configured.id, paseo);
+  assert.equal(calls.workspaces, 1);
+  assert.equal(calls.create, 1);
+
+  setProvidersSnapshot(async () => ({ entries: [] }));
+  assert.deepEqual(await service.ensure(configured.id, paseo), opened);
+
+  for (const callback of [
+    async () => ({ entries: [{ provider: "claude", status: "loading" as const, enabled: true }] }),
+    async () => ({ entries: [{ provider: "claude", status: "error" as const, enabled: true }] }),
+    async () => { throw new Error("transient probe failure"); },
+    undefined,
+  ]) {
+    setProvidersSnapshot(callback);
+    const bot = await service.create(botDraftSchema.parse({
+      ...homeDraft,
+      runtime: { provider: "claude", model: "sonnet" },
+    }));
+    await service.ensure(bot.id, paseo);
+  }
+  assert.equal(calls.workspaces, 5);
+  assert.equal(calls.create, 5);
+});
+
+test("a first turn-after event after reload completes a persisted inspection", async (t) => {
+  const { bot, store, setTimeline, start, fire } = await turnFixture(t);
+  const date = new Date().toISOString();
+  await store.transaction((bots) => {
+    bots[0].activeAgentId = "agent";
+    bots[0].schedules.push({
+      id: "schedule", name: "Check", enabled: true, kind: "interval", intervalMs: 60_000,
+      prompt: "Inspect", skipIfBusy: true, missedPolicy: "skip", notifyOnResult: false,
+      lastRunAt: date, nextRunAt: new Date(Date.now() + 60_000).toISOString(), lastStatus: "queued",
+      lastError: null, updatedAt: date, pendingRun: { agentId: "agent", messageId: "inspection" },
+    });
+  });
+  const registration = start();
+  setTimeline(async () => ({ entries: [
+    ...turnPage("turn", "inspection").entries,
+    ...turnPage("newer", "manual", "user input").entries,
+  ] }));
+  await fire("after", "turn");
+  const schedule = (await store.read()).find(({ id }) => id === bot.id)?.schedules[0];
+  assert.equal(schedule?.lastStatus, "completed");
+  assert.equal(schedule?.pendingRun, undefined);
+  assert.equal(registration.isInspection("agent"), false);
+});
+
+test("adopt rejects out-of-scope workspaces and allows bot-owned or in-scope ones", async (t) => {
+  const { service, paseo, agents, workspaces, calls } = await fixture(t);
+  workspaces.set("outside-ws", { id: "outside-ws", projectId: "outside" });
+  agents.set("outside-agent", { id: "outside-agent", workspaceId: "outside-ws", status: "idle", metadata: {}, timeline: [] });
+  await assert.rejects(
+    service.adopt({ draft, agentId: "outside-agent", reloadNow: false }, paseo),
+    { message: "该会话所在项目不在当前 Bot 的允许范围内。" },
+  );
+  await assert.rejects(
+    service.adopt({ draft: botDraftSchema.parse(homeDraft), agentId: "outside-agent", reloadNow: false }, paseo),
+    { message: "该会话所在项目不在当前 Bot 的允许范围内。" },
+  );
+  assert.equal(calls.metadata, 0);
+  assert.deepEqual((await service.list()).bots, []);
+
+  const homeBot = await service.create(botDraftSchema.parse(homeDraft));
+  workspaces.set("owned-ws", { id: "owned-ws", projectId: "outside", metadata: { [BOT_ID_METADATA_KEY]: homeBot.id } });
+  agents.set("owned-agent", { id: "owned-agent", workspaceId: "owned-ws", status: "idle", metadata: {}, timeline: [] });
+  const adopted = await service.adopt({ id: homeBot.id, agentId: "owned-agent", reloadNow: false }, paseo);
+  assert.equal(adopted.bot.activeAgentId, "owned-agent");
+
+  agents.set("missing-ws-agent", { id: "missing-ws-agent", workspaceId: "missing-ws", status: "idle", metadata: {}, timeline: [] });
+  await assert.rejects(
+    service.adopt({ draft, agentId: "missing-ws-agent", reloadNow: false }, paseo),
+    { message: "无法确认该会话所属工作区，请稍后重试。" },
+  );
+  await assert.rejects(
+    service.adopt({ draft: botDraftSchema.parse(homeDraft), agentId: "missing-ws-agent", reloadNow: false }, paseo),
+    { message: "无法确认该会话所属工作区，请稍后重试。" },
+  );
+  const allProjects = await service.adopt({
+    draft: botDraftSchema.parse({ ...draft, scope: { mode: "all_projects", projectIds: [] } }),
+    agentId: "missing-ws-agent",
+    reloadNow: false,
+  }, paseo);
+  assert.equal(allProjects.bot.activeAgentId, "missing-ws-agent");
+});
+
+test("ensure stops reusing an active thread when bot scope is narrowed outside its workspace", async (t) => {
+  const { service, paseo, agents, workspaces, calls } = await fixture(t);
+  const bot = await service.create(draft);
+  const first = await service.ensure(bot.id, paseo);
+  assert.equal(first.workspaceId, "project-workspace");
+  assert.equal(calls.create, 1);
+
+  await service.update({ id: bot.id, patch: { scope: { mode: "selected_projects", projectIds: ["other"] } } });
+  agents.get(first.agentId)!.status = "running";
+  await assert.rejects(
+    service.ensure(bot.id, paseo),
+    { message: "当前会话正在运行或等待审批，请完成后再切换工作区。" },
+  );
+  assert.equal(calls.create, 1);
+
+  agents.get(first.agentId)!.status = "idle";
+  const next = await service.ensure(bot.id, paseo);
+  assert.notEqual(next.workspaceId, "project-workspace");
+  assert.notEqual(next.agentId, first.agentId);
+  assert.equal(workspaces.get(next.workspaceId)?.metadata?.[BOT_ID_METADATA_KEY], bot.id);
+  assert.equal(calls.create, 2);
+
+  workspaces.delete(next.workspaceId);
+  agents.get(next.agentId)!.activeTurn = {};
+  await assert.rejects(
+    service.ensure(bot.id, paseo),
+    { message: "当前会话正在运行或等待审批，请完成后再切换工作区。" },
+  );
+  assert.equal(calls.create, 2);
+});
+
+test("createThread creates multiple open threads and enforces BOT_MAX_OPEN_THREADS", async (t) => {
+  const { service, paseo, agents, store } = await fixture(t);
+  const bot = await service.create(draft);
+  const first = await service.createThread({ id: bot.id, title: "需求 A" }, paseo);
+  assert.equal(first.thread.title, "需求 A");
+  assert.equal(first.thread.provider, "codex");
+  assert.equal(first.thread.model, "gpt-5");
+  assert.equal(first.thread.endedAt, null);
+  assert.equal(agents.get(first.agentId)?.title, "Assistant · 需求 A");
+
+  const ids = new Set([first.agentId]);
+  for (let i = 1; i < BOT_MAX_OPEN_THREADS; i++) {
+    const next = await service.createThread({ id: bot.id }, paseo);
+    ids.add(next.agentId);
+  }
+  assert.equal(ids.size, BOT_MAX_OPEN_THREADS);
+  const [saved] = await store.read();
+  assert.equal(getOpenBotThreads(saved).length, BOT_MAX_OPEN_THREADS);
+
+  await assert.rejects(
+    service.createThread({ id: bot.id, title: "超限" }, paseo),
+    { message: "此 Bot 已达到 12 个同时进行的话题上限，请先结束部分话题。" },
+  );
+});
+
+test("selectThread switches active thread and rejects archived, closed, ended, or out-of-scope threads", async (t) => {
+  const { service, paseo, agents, workspaces, store } = await fixture(t);
+  const bot = await service.create(draft);
+  const a = await service.createThread({ id: bot.id, title: "A" }, paseo);
+  const b = await service.createThread({ id: bot.id, title: "B" }, paseo);
+  assert.equal((await store.read())[0].activeAgentId, b.agentId);
+
+  const selected = await service.selectThread({ id: bot.id, agentId: a.agentId }, paseo);
+  assert.deepEqual(selected, { agentId: a.agentId, workspaceId: a.workspaceId });
+  assert.equal((await store.read())[0].activeAgentId, a.agentId);
+
+  agents.get(b.agentId)!.archivedAt = new Date().toISOString();
+  await assert.rejects(
+    service.selectThread({ id: bot.id, agentId: b.agentId }, paseo),
+    { message: "该话题已归档或关闭" },
+  );
+  const afterArchive = (await store.read())[0].threads.find((item) => item.agentId === b.agentId);
+  assert.ok(afterArchive?.endedAt);
+
+  await assert.rejects(
+    service.selectThread({ id: bot.id, agentId: b.agentId }, paseo),
+    { message: "话题不存在或已结束" },
+  );
+
+  agents.get(a.agentId)!.status = "closed";
+  await assert.rejects(
+    service.selectThread({ id: bot.id, agentId: a.agentId }, paseo),
+    { message: "该话题已归档或关闭" },
+  );
+
+  const c = await service.createThread({ id: bot.id, title: "C" }, paseo);
+  workspaces.get("project-workspace")!.projectId = "outside";
+  await assert.rejects(
+    service.selectThread({ id: bot.id, agentId: c.agentId }, paseo),
+    { message: "该会话所在项目不在当前 Bot 的允许范围内。" },
+  );
+});
+
+test("closeThread rejects busy threads, promotes next open thread or null, and archives when requested", async (t) => {
+  const { service, paseo, agents, store } = await fixture(t);
+  const bot = await service.create(draft);
+  const a = await service.createThread({ id: bot.id, title: "A" }, paseo);
+  const b = await service.createThread({ id: bot.id, title: "B" }, paseo);
+
+  agents.get(b.agentId)!.status = "running";
+  await assert.rejects(
+    service.closeThread({ id: bot.id, agentId: b.agentId }, paseo),
+    { message: "当前话题正在运行或等待审批，请完成后再结束。" },
+  );
+
+  agents.get(b.agentId)!.status = "idle";
+  const closedB = await service.closeThread({ id: bot.id, agentId: b.agentId, archive: true }, paseo);
+  assert.deepEqual(closedB, { closed: true, activeAgentId: a.agentId, activeWorkspaceId: a.workspaceId });
+  assert.ok(agents.get(b.agentId)?.archivedAt);
+  assert.ok((await store.read())[0].threads.find((item) => item.agentId === b.agentId)?.endedAt);
+
+  const closedBAgain = await service.closeThread({ id: bot.id, agentId: b.agentId }, paseo);
+  assert.deepEqual(closedBAgain, { closed: false, activeAgentId: a.agentId, activeWorkspaceId: a.workspaceId });
+
+  const closedA = await service.closeThread({ id: bot.id, agentId: a.agentId }, paseo);
+  assert.deepEqual(closedA, { closed: true, activeAgentId: null, activeWorkspaceId: null });
+  assert.equal(agents.get(a.agentId)?.archivedAt, undefined);
+});
+
+test("renameThread updates and clears thread title", async (t) => {
+  const { service, paseo } = await fixture(t);
+  const bot = await service.create(draft);
+  const thread = await service.createThread({ id: bot.id }, paseo);
+  const renamed = await service.renameThread({ id: bot.id, agentId: thread.agentId, title: "  发布计划  " });
+  assert.equal(renamed.title, "发布计划");
+  const cleared = await service.renameThread({ id: bot.id, agentId: thread.agentId, title: "   " });
+  assert.equal(cleared.title, undefined);
+  await assert.rejects(
+    service.renameThread({ id: bot.id, agentId: "missing", title: "X" }),
+    { message: "话题不存在或已结束" },
+  );
+});
+
+test("agent.archive.after marks matching thread ended and promotes next open thread", async (t) => {
+  const { store, service, paseo } = await fixture(t);
+  type Server = Parameters<typeof registerBots>[0];
+  type ArchiveHook = (payload: { agent: { id: string; metadata: Record<string, unknown> } }) => Promise<void>;
+  const hooks = new Map<string, ArchiveHook>();
+  const server = {
+    addHook: (name: string, hook: ArchiveHook) => { hooks.set(name, hook); return () => hooks.delete(name); },
+    handle: () => {},
+  } as unknown as Server;
+  const registration = registerBots(server, store);
+  t.after(registration);
+
+  const bot = await service.create(draft);
+  assert.equal((await registration.bridge.resolveBotById?.(bot.id))?.id, bot.id);
+  assert.equal(await registration.bridge.resolveBotById?.("missing-bot"), undefined);
+  const a = await service.createThread({ id: bot.id, title: "A" }, paseo);
+  const b = await service.createThread({ id: bot.id, title: "B" }, paseo);
+
+  assert.equal((await registration.bridge.resolveBotForAgent(a.agentId))?.id, bot.id);
+  assert.equal((await registration.bridge.resolveTargetAgentForRun?.(bot.id, a.agentId))?.agentId, a.agentId);
+
+  const archiveHook = hooks.get("agent.archive.after");
+  assert.ok(archiveHook);
+  await archiveHook({ agent: { id: b.agentId, metadata: { [BOT_ID_METADATA_KEY]: bot.id } } });
+
+  const [saved] = await store.read();
+  assert.ok(saved.threads.find((item) => item.agentId === b.agentId)?.endedAt);
+  assert.equal(saved.activeAgentId, a.agentId);
+  assert.equal((await registration.bridge.resolveTargetAgentForRun?.(bot.id, b.agentId))?.agentId, a.agentId);
+});
+
+test("ensure skips archived open threads and promotes a valid remaining thread before creating a new one", async (t) => {
+  const { service, paseo, agents, store } = await fixture(t);
+  const bot = await service.create(draft);
+  const a = await service.createThread({ id: bot.id, title: "A" }, paseo);
+  const b = await service.createThread({ id: bot.id, title: "B" }, paseo);
+
+  agents.get(b.agentId)!.archivedAt = new Date().toISOString();
+  const promoted = await service.ensure(bot.id, paseo);
+  assert.equal(promoted.agentId, a.agentId);
+  assert.ok((await store.read())[0].threads.find((item) => item.agentId === b.agentId)?.endedAt);
+
+  agents.get(a.agentId)!.archivedAt = new Date().toISOString();
+  await store.transaction((bots) => { bots[0].activeAgentId = null; });
+  const fresh = await service.ensure(bot.id, paseo);
+  assert.notEqual(fresh.agentId, a.agentId);
+  assert.notEqual(fresh.agentId, b.agentId);
+  assert.ok((await store.read())[0].threads.find((item) => item.agentId === a.agentId)?.endedAt);
+});
+
+test("per-Bot concurrency allows Bot B ensure and createThread while Bot A RPC is blocked", async (t) => {
+  const { service, paseo, projects, root, onAgentCreate } = await fixture(t);
+  projects.push({ projectId: "shared-bots", projectRootPath: join(root, "bot-workspaces") });
+  const botA = await service.create(botDraftSchema.parse({ ...homeDraft, name: "Bot A" }));
+  const botB = await service.create(botDraftSchema.parse({ ...homeDraft, name: "Bot B" }));
+
+  let botAStarted!: () => void;
+  let releaseBotA!: () => void;
+  const started = new Promise<void>((resolve) => { botAStarted = resolve; });
+  const blocker = new Promise<void>((resolve) => { releaseBotA = resolve; });
+  onAgentCreate(async (input) => {
+    if (input.metadata[BOT_ID_METADATA_KEY] === botA.id) {
+      botAStarted();
+      await blocker;
+    }
+  });
+
+  const pendingA = service.ensure(botA.id, paseo);
+  await started;
+
+  let botADone = false;
+  void pendingA.then(() => { botADone = true; });
+  const ensuredB = await service.ensure(botB.id, paseo);
+  const createdB = await service.createThread({ id: botB.id, title: "并行话题" }, paseo);
+  assert.equal(botADone, false);
+  assert.ok(ensuredB.agentId);
+  assert.notEqual(createdB.agentId, ensuredB.agentId);
+
+  releaseBotA();
+  const ensuredA = await pendingA;
+  assert.ok(ensuredA.agentId);
+});
+
+test("ensure does not resurrect a closed unarchived thread via deterministic ID", async (t) => {
+  const { service, paseo, agents, store } = await fixture(t);
+  const bot = await service.create(draft);
+  const first = await service.ensure(bot.id, paseo);
+  await service.closeThread({ id: bot.id, agentId: first.agentId }, paseo);
+  assert.equal(agents.get(first.agentId)?.archivedAt, undefined);
+
+  await assert.rejects(
+    service.adopt({ id: bot.id, agentId: first.agentId, reloadNow: false }, paseo),
+    { message: "该话题已结束，无法重新收编。" },
+  );
+
+  const second = await service.ensure(bot.id, paseo);
+  assert.notEqual(second.agentId, first.agentId);
+  const [saved] = await store.read();
+  assert.ok(saved.threads.find((item) => item.agentId === first.agentId)?.endedAt);
+  assert.equal(saved.activeAgentId, second.agentId);
+});
+
+test("BOT_MAX_OPEN_THREADS is enforced on adopt and ensure, while out-of-scope replacement stays within cap", async (t) => {
+  const { service, paseo, agents, store } = await fixture(t);
+  const bot = await service.create(draft);
+  const created: Array<{ agentId: string }> = [];
+  for (let i = 0; i < BOT_MAX_OPEN_THREADS; i++) {
+    created.push(await service.createThread({ id: bot.id, title: `T${i}` }, paseo));
+  }
+
+  await store.transaction((bots) => { bots[0].activeAgentId = null; });
+  agents.set("extra-adopt", { id: "extra-adopt", workspaceId: "project-workspace", status: "idle", metadata: {}, timeline: [] });
+  await assert.rejects(
+    service.adopt({ id: bot.id, agentId: "extra-adopt", reloadNow: false }, paseo),
+    { message: "此 Bot 已达到 12 个同时进行的话题上限，请先结束部分话题。" },
+  );
+
+  await service.update({ id: bot.id, patch: { scope: { mode: "selected_projects", projectIds: ["other"] } } });
+  await assert.rejects(
+    service.ensure(bot.id, paseo),
+    { message: "此 Bot 已达到 12 个同时进行的话题上限，请先结束部分话题。" },
+  );
+
+  await store.transaction((bots) => { bots[0].activeAgentId = created[0].agentId; });
+  const replaced = await service.ensure(bot.id, paseo);
+  assert.notEqual(replaced.agentId, created[0].agentId);
+  const [saved] = await store.read();
+  assert.ok(saved.threads.find((item) => item.agentId === created[0].agentId)?.endedAt);
+  assert.equal(getOpenBotThreads(saved).length, BOT_MAX_OPEN_THREADS);
+});
+
+test("renameThread rejects ended threads", async (t) => {
+  const { service, paseo } = await fixture(t);
+  const bot = await service.create(draft);
+  const thread = await service.createThread({ id: bot.id, title: "旧标题" }, paseo);
+  await service.closeThread({ id: bot.id, agentId: thread.agentId }, paseo);
+  await assert.rejects(
+    service.renameThread({ id: bot.id, agentId: thread.agentId, title: "新标题" }),
+    { message: "已结束的话题无法重命名" },
+  );
+});
+
+test("rollback archive runs outside store.transaction without deadlocking", async (t) => {
+  const { service, store, paseo, onAgentCreate, onAgentArchive } = await fixture(t);
+  const bot = await service.create(draft);
+
+  let inTransaction = 0;
+  let archiveInTransaction: boolean | undefined;
+  let nestedTxResult: string | undefined;
+  let archivedId: string | undefined;
+  const origTx = store.transaction.bind(store);
+  store.transaction = (async (...args: Parameters<typeof store.transaction>) => {
+    inTransaction++;
+    try {
+      return await origTx(...args);
+    } finally {
+      inTransaction--;
+    }
+  }) as typeof store.transaction;
+
+  onAgentCreate(async () => {
+    await service.delete(bot.id);
+  });
+  onAgentArchive(async (agentId) => {
+    archivedId = agentId;
+    archiveInTransaction = inTransaction > 0;
+    nestedTxResult = await store.transaction(() => "no-deadlock");
+  });
+
+  await assert.rejects(
+    service.createThread({ id: bot.id, title: "并发删除" }, paseo),
+    { message: "Bot 已不存在" },
+  );
+  assert.ok(archivedId);
+  assert.equal(archiveInTransaction, false);
+  assert.equal(nestedTxResult, "no-deadlock");
+});
+
+test("per_bot mode creates separate projects at each Bot directory without occupying the root", async (t) => {
+  const { service, paseo, workspaces, projects, root } = await fixture(t);
+  const botA = await service.create(botDraftSchema.parse({ ...homeDraft, name: "Bot A" }));
+  const botB = await service.create(botDraftSchema.parse({ ...homeDraft, name: "Bot B" }));
+  const [a, b] = await Promise.all([service.ensure(botA.id, paseo), service.ensure(botB.id, paseo)]);
+  const wsA = workspaces.get(a.workspaceId)!;
+  const wsB = workspaces.get(b.workspaceId)!;
+  assert.notEqual(wsA.projectId, wsB.projectId);
+  assert.deepEqual(wsA.source, { kind: "directory", path: join(root, "bot-workspaces", botA.id) });
+  assert.deepEqual(wsB.source, { kind: "directory", path: join(root, "bot-workspaces", botB.id) });
+  assert.equal(projects.some((project) => project.projectRootPath === join(root, "bot-workspaces")), false);
+  assert.equal(projects.length, 3);
+});
+
+test("per_bot createThread creates separate topic workspaces under the Bot project and rolls back outside store.transaction", async (t) => {
+  const {
+    service, store, paseo, workspaces, projects, root, archivedWorkspaces,
+    onBeforeAgentCreate, onAgentCreate, onAgentArchive, onWorkspaceArchive,
+  } = await fixture(t);
+  const bot = await service.create(botDraftSchema.parse(homeDraft));
+  const botDir = join(root, "bot-workspaces", bot.id);
+
+  const t1 = await service.createThread({ id: bot.id, title: "需求评审" }, paseo);
+  const t2 = await service.createThread({ id: bot.id }, paseo);
+  assert.notEqual(t1.workspaceId, t2.workspaceId);
+  assert.match(t1.workspaceId, /^wks_[a-f0-9]{16}$/);
+  assert.match(t2.workspaceId, /^wks_[a-f0-9]{16}$/);
+  const ws1 = workspaces.get(t1.workspaceId)!;
+  const ws2 = workspaces.get(t2.workspaceId)!;
+  assert.equal(ws1.projectId, ws2.projectId);
+  assert.equal(ws1.title, "需求评审");
+  assert.equal(ws2.title, "话题 2");
+  assert.equal(typeof ws1.metadata?.[BOT_TOPIC_WORKSPACE_METADATA_KEY], "string");
+  assert.equal(typeof ws2.metadata?.[BOT_TOPIC_WORKSPACE_METADATA_KEY], "string");
+  assert.notEqual(ws1.metadata?.[BOT_TOPIC_WORKSPACE_METADATA_KEY], ws2.metadata?.[BOT_TOPIC_WORKSPACE_METADATA_KEY]);
+  assert.deepEqual(ws1.source, { kind: "directory", path: botDir });
+  assert.deepEqual(ws2.source, { kind: "directory", path: botDir, projectId: ws1.projectId });
+
+  projects.splice(1);
+  const t3 = await service.createThread({ id: bot.id, title: "缓存未刷新" }, paseo);
+  const ws3 = workspaces.get(t3.workspaceId)!;
+  assert.equal(ws3.projectId, ws1.projectId);
+  assert.deepEqual(ws3.source, { kind: "directory", path: botDir, projectId: ws1.projectId });
+
+  let inTransaction = 0;
+  const workspaceArchiveInTx: boolean[] = [];
+  const origTx = store.transaction.bind(store);
+  store.transaction = (async (...args: Parameters<typeof store.transaction>) => {
+    inTransaction++;
+    try {
+      return await origTx(...args);
+    } finally {
+      inTransaction--;
+    }
+  }) as typeof store.transaction;
+  onWorkspaceArchive(async () => {
+    workspaceArchiveInTx.push(inTransaction > 0);
+  });
+
+  const beforeFailCount = workspaces.size;
+  onBeforeAgentCreate(async () => {
+    throw new Error("agent create failed");
+  });
+  await assert.rejects(
+    service.createThread({ id: bot.id, title: "创建失败" }, paseo),
+    { message: "agent create failed" },
+  );
+  onBeforeAgentCreate();
+  assert.equal(workspaces.size, beforeFailCount + 1);
+  assert.equal(archivedWorkspaces.length, 1);
+  assert.deepEqual(workspaceArchiveInTx, [false]);
+
+  let archivedAgentInTx: boolean | undefined;
+  onAgentCreate(async () => {
+    await service.delete(bot.id);
+  });
+  onAgentArchive(async () => {
+    archivedAgentInTx = inTransaction > 0;
+  });
+  await assert.rejects(
+    service.createThread({ id: bot.id, title: "提交失败" }, paseo),
+    { message: "Bot 已不存在" },
+  );
+  assert.equal(archivedWorkspaces.length, 2);
+  assert.equal(archivedAgentInTx, false);
+  assert.deepEqual(workspaceArchiveInTx, [false, false]);
+});
+
+test("closeThread with archive archives a dedicated topic workspace outside store.transaction only when unshared", async (t) => {
+  const { service, store, paseo, workspaces, agents, archivedWorkspaces, onWorkspaceArchive } = await fixture(t);
+  const bot = await service.create(botDraftSchema.parse(homeDraft));
+  const t1 = await service.createThread({ id: bot.id, title: "T1" }, paseo);
+  const t2 = await service.createThread({ id: bot.id, title: "T2" }, paseo);
+
+  await store.transaction((bots) => {
+    bots[0].threads.push({
+      agentId: "shared-open-agent",
+      workspaceId: t2.workspaceId,
+      createdAt: new Date().toISOString(),
+      endedAt: null,
+    });
+  });
+
+  let inTransaction = 0;
+  let archiveInTx: boolean | undefined;
+  const origTx = store.transaction.bind(store);
+  store.transaction = (async (...args: Parameters<typeof store.transaction>) => {
+    inTransaction++;
+    try {
+      return await origTx(...args);
+    } finally {
+      inTransaction--;
+    }
+  }) as typeof store.transaction;
+  onWorkspaceArchive(async () => {
+    archiveInTx = inTransaction > 0;
+    const nested = await store.transaction(() => "ok");
+    assert.equal(nested, "ok");
+  });
+
+  await service.closeThread({ id: bot.id, agentId: t2.agentId, archive: true }, paseo);
+  assert.deepEqual(archivedWorkspaces, []);
+
+  await service.closeThread({ id: bot.id, agentId: t1.agentId, archive: true }, paseo);
+  assert.deepEqual(archivedWorkspaces, [t1.workspaceId]);
+  assert.equal(archiveInTx, false);
+  assert.equal(workspaces.get(t2.workspaceId)?.archivingAt, undefined);
+
+  const legacyId = `wks_${createHash("sha256").update(JSON.stringify(["bot-home", bot.id])).digest("hex").slice(0, 16)}`;
+  workspaces.set(legacyId, { id: legacyId, projectId: "legacy", metadata: { [BOT_ID_METADATA_KEY]: bot.id } });
+  agents.set("legacy-agent", { id: "legacy-agent", workspaceId: legacyId, status: "idle", metadata: { [BOT_ID_METADATA_KEY]: bot.id }, timeline: [] });
+  await store.transaction((bots) => {
+    bots[0].threads.push({ agentId: "legacy-agent", workspaceId: legacyId, createdAt: new Date().toISOString(), endedAt: null });
+  });
+  await service.closeThread({ id: bot.id, agentId: "legacy-agent", archive: true }, paseo);
+  assert.deepEqual(archivedWorkspaces, [t1.workspaceId]);
+});
+
+test("settings.projectId is ignored in per_bot mode and honored in shared mode", async (t) => {
+  const { store, paseo, workspaces, root } = await fixture(t);
+  const perBotService = new BotService(store, {
+    readSettings: async () => botsSettings.schema.parse({ projectMode: "per_bot", projectId: "allowed" }),
+  });
+  const sharedService = new BotService(store, {
+    readSettings: async () => botsSettings.schema.parse({ projectMode: "shared", projectId: "allowed" }),
+  });
+  const botPer = await perBotService.create(botDraftSchema.parse({ ...homeDraft, name: "Per" }));
+  const botShared = await sharedService.create(botDraftSchema.parse({ ...homeDraft, name: "Shared" }));
+
+  const openedPer = await perBotService.ensure(botPer.id, paseo);
+  const openedShared = await sharedService.ensure(botShared.id, paseo);
+  assert.deepEqual(workspaces.get(openedPer.workspaceId)?.source, {
+    kind: "directory", path: join(root, "bot-workspaces", botPer.id),
+  });
+  assert.notEqual(workspaces.get(openedPer.workspaceId)?.projectId, "allowed");
+  assert.deepEqual(workspaces.get(openedShared.workspaceId)?.source, {
+    kind: "directory", path: join(root, "bot-workspaces", botShared.id), projectId: "allowed",
+  });
+});
+
+test("existing activeWorkspaceId is reused before reading placement settings", async (t) => {
+  const { store, paseo, workspaces, calls } = await fixture(t);
+  const service = new BotService(store, { readSettings: async () => { throw new Error("unexpected settings read"); } });
+  const bot = await service.create(botDraftSchema.parse(homeDraft));
+  workspaces.set("existing-active-ws", {
+    id: "existing-active-ws", projectId: "legacy", metadata: { [BOT_ID_METADATA_KEY]: bot.id },
+  });
+  await store.transaction((bots) => {
+    bots[0].activeWorkspaceId = "existing-active-ws";
+  });
+  assert.equal((await service.ensure(bot.id, paseo)).workspaceId, "existing-active-ws");
+  assert.equal(calls.workspaces, 0);
+});
+
+test("closeThread with archive preserves non-topic, cross-bot referenced, agent-occupied, and unverifiable workspaces", async (t) => {
+  const { service, store, paseo, workspaces, agents, archivedWorkspaces, failAgentsList } = await fixture(t);
+  const botA = await service.create(botDraftSchema.parse({ ...homeDraft, name: "Bot A" }));
+  const botB = await service.create(botDraftSchema.parse({ ...homeDraft, name: "Bot B" }));
+
+  const homeEnsured = await service.ensure(botA.id, paseo);
+  assert.equal(workspaces.get(homeEnsured.workspaceId)?.metadata?.[BOT_TOPIC_WORKSPACE_METADATA_KEY], undefined);
+  await service.closeThread({ id: botA.id, agentId: homeEnsured.agentId, archive: true }, paseo);
+  assert.deepEqual(archivedWorkspaces, []);
+
+  const sharedService = new BotService(store, {
+    readSettings: async () => botsSettings.schema.parse({ projectMode: "shared" }),
+  });
+  const sharedBot = await sharedService.create(botDraftSchema.parse({ ...homeDraft, name: "Shared" }));
+  const sharedThread = await sharedService.createThread({ id: sharedBot.id, title: "S1" }, paseo);
+  await sharedService.closeThread({ id: sharedBot.id, agentId: sharedThread.agentId, archive: true }, paseo);
+  assert.deepEqual(archivedWorkspaces, []);
+
+  const topicForDefault = await service.createThread({ id: botA.id, title: "Default Ref" }, paseo);
+  await service.update({ id: botB.id, patch: { scope: { mode: "all_projects", projectIds: [], defaultWorkspaceId: topicForDefault.workspaceId } } });
+  await service.closeThread({ id: botA.id, agentId: topicForDefault.agentId, archive: true }, paseo);
+  assert.deepEqual(archivedWorkspaces, []);
+
+  const topicForOtherBot = await service.createThread({ id: botA.id, title: "Other Bot Thread" }, paseo);
+  await store.transaction((bots) => {
+    const other = bots.find((entry) => entry.id === botB.id)!;
+    other.threads.push({ agentId: "other-open", workspaceId: topicForOtherBot.workspaceId, createdAt: new Date().toISOString(), endedAt: null });
+  });
+  await service.closeThread({ id: botA.id, agentId: topicForOtherBot.agentId, archive: true }, paseo);
+  assert.deepEqual(archivedWorkspaces, []);
+
+  const topicWithOrdinaryAgent = await service.createThread({ id: botA.id, title: "Occupied" }, paseo);
+  agents.set("ordinary-agent", {
+    id: "ordinary-agent", workspaceId: topicWithOrdinaryAgent.workspaceId, status: "idle", metadata: {}, timeline: [],
+  });
+  await service.closeThread({ id: botA.id, agentId: topicWithOrdinaryAgent.agentId, archive: true }, paseo);
+  assert.deepEqual(archivedWorkspaces, []);
+
+  const topicWithListError = await service.createThread({ id: botA.id, title: "Unverifiable" }, paseo);
+  failAgentsList(new Error("host list failed"));
+  await service.closeThread({ id: botA.id, agentId: topicWithListError.agentId, archive: true }, paseo);
+  failAgentsList();
+  assert.deepEqual(archivedWorkspaces, []);
+});
+
+test("createThread cleans up orphan workspace on workspaces.create timeout or mismatch without touching foreign workspaces", async (t) => {
+  const { service, store, paseo, workspaces, archivedWorkspaces, onWorkspaceCreate, onWorkspaceArchive } = await fixture(t);
+  const bot = await service.create(botDraftSchema.parse(homeDraft));
+
+  let inTransaction = 0;
+  const archiveInTx: boolean[] = [];
+  const origTx = store.transaction.bind(store);
+  store.transaction = (async (...args: Parameters<typeof store.transaction>) => {
+    inTransaction++;
+    try {
+      return await origTx(...args);
+    } finally {
+      inTransaction--;
+    }
+  }) as typeof store.transaction;
+  onWorkspaceArchive(async () => {
+    archiveInTx.push(inTransaction > 0);
+  });
+
+  let timedOutId = "";
+  onWorkspaceCreate(async (input, defaultCreate) => {
+    timedOutId = input.workspaceId;
+    await defaultCreate();
+    throw new Error("request timeout");
+  });
+  await assert.rejects(service.createThread({ id: bot.id, title: "Timeout" }, paseo), { message: "request timeout" });
+  assert.deepEqual(archivedWorkspaces, [timedOutId]);
+  assert.deepEqual(archiveInTx, [false]);
+
+  onWorkspaceCreate(async (input) => {
+    workspaces.set(input.workspaceId, {
+      id: input.workspaceId,
+      projectId: "foreign-project",
+      metadata: { [BOT_ID_METADATA_KEY]: bot.id, [BOT_TOPIC_WORKSPACE_METADATA_KEY]: "older-token" },
+    });
+    throw new Error("workspace_request_key_conflict");
+  });
+  await assert.rejects(service.createThread({ id: bot.id, title: "Conflict" }, paseo), { message: "workspace_request_key_conflict" });
+  assert.deepEqual(archivedWorkspaces, [timedOutId]);
+
+  let mismatchedId = "";
+  onWorkspaceCreate(async (input, defaultCreate) => {
+    mismatchedId = input.workspaceId;
+    await defaultCreate();
+    return { id: "wks_different", metadata: input.metadata, projectId: "wrong-project" };
+  });
+  await assert.rejects(service.createThread({ id: bot.id, title: "Mismatch" }, paseo), { message: "无法确认 Bot 专属工作区" });
+  assert.deepEqual(archivedWorkspaces, [timedOutId, mismatchedId]);
+  assert.deepEqual(archiveInTx, [false, false]);
+  onWorkspaceCreate();
+});
+
+test("project path matching normalizes trailing slashes, rejects mismatched activeWorkspace root, and supports per_bot/shared switching", async (t) => {
+  const { store, paseo, workspaces, projects, root } = await fixture(t);
+  let projectMode: "per_bot" | "shared" = "per_bot";
+  const service = new BotService(store, {
+    readSettings: async () => botsSettings.schema.parse({ projectMode }),
+  });
+  const bot = await service.create(botDraftSchema.parse(homeDraft));
+  const botDir = join(root, "bot-workspaces", bot.id);
+
+  projects.push({ projectId: "proj-with-slash", projectRootPath: `${botDir}/` });
+  const t1 = await service.createThread({ id: bot.id, title: "Slash Match" }, paseo);
+  assert.equal(workspaces.get(t1.workspaceId)?.projectId, "proj-with-slash");
+
+  projectMode = "shared";
+  const t2 = await service.createThread({ id: bot.id, title: "Shared Reuses Active" }, paseo);
+  assert.equal(t2.workspaceId, t1.workspaceId);
+
+  const bot2 = await service.create(botDraftSchema.parse({ ...homeDraft, name: "Switcher" }));
+  const sharedFirst = await service.ensure(bot2.id, paseo);
+  const sharedProjectId = workspaces.get(sharedFirst.workspaceId)!.projectId;
+  assert.equal(projects.find((entry) => entry.projectId === sharedProjectId)?.projectRootPath, join(root, "bot-workspaces"));
+
+  projectMode = "per_bot";
+  const perBotTopic = await service.createThread({ id: bot2.id, title: "Dedicated After Shared" }, paseo);
+  const perBotWs = workspaces.get(perBotTopic.workspaceId)!;
+  assert.notEqual(perBotWs.id, sharedFirst.workspaceId);
+  assert.notEqual(perBotWs.projectId, sharedProjectId);
+  assert.equal(perBotWs.projectRootPath, join(root, "bot-workspaces", bot2.id));
+
+  projectMode = "shared";
+  await store.transaction((bots) => {
+    const entry = bots.find((item) => item.id === bot2.id)!;
+    entry.activeWorkspaceId = null;
+  });
+  const backToShared = await service.createThread({ id: bot2.id, title: "Back Shared" }, paseo);
+  assert.equal(workspaces.get(backToShared.workspaceId)?.projectId, sharedProjectId);
+});
+
+test("rollback archive preserves workspace if another Bot claims defaultWorkspaceId during agents.list or store.read fails", async (t) => {
+  const {
+    service, store, paseo, archivedWorkspaces, onBeforeAgentCreate, onAgentsList,
+  } = await fixture(t);
+  const botA = await service.create(botDraftSchema.parse({ ...homeDraft, name: "Bot A" }));
+  const botB = await service.create(botDraftSchema.parse({ ...homeDraft, name: "Bot B" }));
+
+  let createdWsId = "";
+  const origCreate = paseo.workspaces.create;
+  paseo.workspaces.create = async (input) => {
+    createdWsId = input.workspaceId ?? "";
+    return origCreate(input);
+  };
+
+  onBeforeAgentCreate(async () => {
+    throw new Error("create agent boom");
+  });
+  let claimed = false;
+  onAgentsList(async () => {
+    if (!claimed && createdWsId) {
+      claimed = true;
+      await service.update({
+        id: botB.id,
+        patch: { scope: { mode: "all_projects", projectIds: [], defaultWorkspaceId: createdWsId } },
+      });
+    }
+  });
+  await assert.rejects(
+    service.createThread({ id: botA.id, title: "Claimed Mid-Rollback" }, paseo),
+    { message: "create agent boom" },
+  );
+  assert.equal(claimed, true);
+  assert.deepEqual(archivedWorkspaces, []);
+
+  onAgentsList();
+  const origRead = store.read.bind(store);
+  onAgentsList(async () => {
+    store.read = async () => { throw new Error("store read failed"); };
+  });
+  await assert.rejects(
+    service.createThread({ id: botA.id, title: "Store Read Fails" }, paseo),
+    { message: "create agent boom" },
+  );
+  store.read = origRead;
+  assert.deepEqual(archivedWorkspaces, []);
+});
+
+test("createTopicWorkspace and per_bot ensureHomeInSource fail when refresh cannot confirm projectRootPath after retry", async (t) => {
+  const { service, paseo, workspaces, projects, calls, archivedWorkspaces, onWorkspaceCreate } = await fixture(t);
+  const bot = await service.create(botDraftSchema.parse(homeDraft));
+
+  let vanishId = "";
+  onWorkspaceCreate(async (input, defaultCreate) => {
+    vanishId = input.workspaceId;
+    const ws = await defaultCreate();
+    workspaces.delete(input.workspaceId);
+    return ws;
+  });
+  await assert.rejects(
+    service.createThread({ id: bot.id, title: "Vanished" }, paseo),
+    { message: "无法确认 Bot 专属项目" },
+  );
+  assert.ok(vanishId);
+  assert.deepEqual(archivedWorkspaces, []);
+
+  const bot2 = await service.create(botDraftSchema.parse({ ...homeDraft, name: "Home Mismatch" }));
+  const projectCountBefore = projects.length;
+  onWorkspaceCreate(async (input, defaultCreate) => {
+    const ws = await defaultCreate();
+    workspaces.get(input.workspaceId)!.projectRootPath = "/wrong/root";
+    return ws;
+  });
+  await assert.rejects(
+    service.ensure(bot2.id, paseo),
+    { message: "无法确认 Bot 专属项目" },
+  );
+  onWorkspaceCreate();
+  projects.splice(projectCountBefore);
+  const workspaceCallsBeforeRetry = calls.workspaces;
+  await assert.rejects(
+    service.ensure(bot2.id, paseo),
+    { message: "无法确认 Bot 专属项目" },
+  );
+  assert.equal(calls.workspaces, workspaceCallsBeforeRetry);
+});
+
+test("provider probes share positive cache and in-flight work, expire, and retry misses and errors", async (t) => {
+  const { ensureProviderConfigured } = await import("./provider");
+  const first = mockHost();
+  const second = mockHost();
+  let time = 1000;
+  t.mock.method(Date, "now", () => time);
+  let probes = 0;
+  first.setProvidersSnapshot(async () => {
+    probes++;
+    if (probes === 3) throw new Error("offline");
+    return { entries: [{ provider: "codex", status: "ready" }, ...(probes === 1 ? [] : [
+      { provider: "claude", status: "ready" as const },
+    ])] };
+  });
+  await Promise.all([
+    ensureProviderConfigured(first.paseo, "codex/gpt-5"),
+    ensureProviderConfigured(first.paseo, "codex"),
+  ]);
+  await ensureProviderConfigured(first.paseo, "codex");
+  assert.equal(probes, 1);
+  await assert.rejects(ensureProviderConfigured(second.paseo, "claude"), /尚未配置/);
+  await ensureProviderConfigured(first.paseo, "claude");
+  assert.equal(probes, 2);
+  time += 60_001;
+  await ensureProviderConfigured(first.paseo, "claude");
+  await ensureProviderConfigured(first.paseo, "claude");
+  assert.equal(probes, 4);
+});
+
+test("createThread reuses default and dedicated workspace snapshots", async (t) => {
+  const { service, paseo } = await fixture(t);
+  const ref = paseo.workspaces.ref.bind(paseo.workspaces);
+  const refreshes = new Map<string, number>();
+  paseo.workspaces.ref = (id) => {
+    const handle = ref(id);
+    const refresh = handle.refresh.bind(handle);
+    handle.refresh = async () => {
+      const key = typeof id === "string" ? id : id.id;
+      refreshes.set(key, (refreshes.get(key) ?? 0) + 1);
+      return refresh();
+    };
+    return handle;
+  };
+  const defaultBot = await service.create(draft);
+  const defaultThread = await service.createThread({ id: defaultBot.id }, paseo);
+  assert.equal(refreshes.get(defaultThread.workspaceId), 1);
+  const dedicatedBot = await service.create(botDraftSchema.parse(homeDraft));
+  const dedicatedThread = await service.createThread({ id: dedicatedBot.id }, paseo);
+  assert.equal(refreshes.get(dedicatedThread.workspaceId), 1);
+});
+
+test("adopt leaves other Bots free during metadata RPC and rolls back on conflict", { timeout: 5000 }, async (t) => {
+  const { service, paseo, agents, store } = await fixture(t);
+  const bot = await service.create(draft);
+  const other = await service.create(draft);
+  const agentId = "adopt-concurrent";
+  agents.set(agentId, { id: agentId, workspaceId: "project-workspace", status: "idle", metadata: {}, timeline: [] });
+  let enter!: () => void;
+  let release!: () => void;
+  const entered = new Promise<void>((resolve) => { enter = resolve; });
+  const released = new Promise<void>((resolve) => { release = resolve; });
+  const ref = paseo.agents.ref.bind(paseo.agents);
+  paseo.agents.ref = (id) => {
+    const handle = ref(id);
+    const setMetadata = handle.setMetadata.bind(handle);
+    handle.setMetadata = async (patch) => {
+      await setMetadata(patch);
+      if (id === agentId && patch[BOT_ID_METADATA_KEY] === bot.id) {
+        enter();
+        await released;
+      }
+    };
+    return handle;
+  };
+  const adopted = service.adopt({ id: bot.id, agentId, reloadNow: false }, paseo);
+  const rejected = assert.rejects(adopted, /Bot 状态已变更/);
+  await entered;
+  try {
+    const thread = await service.createThread({ id: other.id }, paseo);
+    await service.selectThread({ id: other.id, agentId: thread.agentId }, paseo);
+    assert.equal((await service.list()).bots.length, 2);
+    await service.update({ id: bot.id, patch: { name: "Changed" } });
+  } finally {
+    release();
+  }
+  await rejected;
+  assert.equal(agents.get(agentId)?.metadata[BOT_ID_METADATA_KEY], undefined);
+  assert.equal((await store.read()).find(({ id }) => id === bot.id)?.name, "Changed");
+});

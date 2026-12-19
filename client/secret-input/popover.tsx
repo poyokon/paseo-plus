@@ -1,3 +1,5 @@
+import { Badge, Button, Card, Notice, SectionHeader, SegmentedControl, row } from "../ui/primitives";
+import { fieldFrame, font, popoverSize, space } from "../ui/tokens";
 import { useMemo, useState } from "react";
 import {
   type PluginAgentPanelProps,
@@ -5,6 +7,8 @@ import {
   type PluginButtonRegistration,
   type PluginClientContext,
   useComposers,
+  usePaseo,
+  useSettings,
 } from "@getpaseo/plugin/client";
 import { Icon, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import { Pressable, Text, View } from "react-native";
@@ -13,9 +17,11 @@ import {
   formatSecretRemainingTtl,
   MAX_SECRET_FIELDS,
   SECRET_TTL_OPTIONS,
+  secretInputSettings,
+  type SecretAgentSummary,
   type SecretKind,
   type SecretMetadata,
-  watchSecretsSub,
+  watchActiveSecretsSub,
 } from "../../shared/secret-input";
 import {
   buildSecretCreatePayload,
@@ -48,11 +54,35 @@ function errorMessage(error: unknown): string {
 interface PillEntry {
   workspaceId: string;
   registration: PluginButtonRegistration;
-  stopWatch: () => void;
+}
+
+const DEFAULT_PILL_APPEARANCE = {
+  icon: "KeyRound",
+  label: "加密输入",
+  title: "临时加密输入",
+} as const;
+
+function pillAppearanceFor(summary?: SecretAgentSummary) {
+  if (summary?.hasPending) {
+    return {
+      icon: "AlertTriangle",
+      label: "凭据待确认",
+      title: "查看并确认本次凭据使用请求",
+    };
+  }
+  if (summary && summary.count > 0) {
+    return {
+      icon: "ShieldCheck",
+      label: `加密输入 (${summary.count})`,
+      title: `临时加密输入（当前会话已暂存 ${summary.count} 条）`,
+    };
+  }
+  return DEFAULT_PILL_APPEARANCE;
 }
 
 export function registerSecretInputPills(client: PluginClientContext): () => void {
   const pills = new Map<string, PillEntry>();
+  const summaries = new Map<string, SecretAgentSummary>();
   let stopped = false;
   let detachListener: (() => void) | undefined;
   let releaseSubscription: (() => Promise<void>) | undefined;
@@ -61,7 +91,6 @@ export function registerSecretInputPills(client: PluginClientContext): () => voi
   const removePill = (agentId: string) => {
     const existing = pills.get(agentId);
     if (!existing) return;
-    existing.stopWatch();
     existing.registration.remove();
     pills.delete(agentId);
   };
@@ -80,9 +109,7 @@ export function registerSecretInputPills(client: PluginClientContext): () => voi
       workspaceId: agent.workspaceId,
       agentId: agent.id,
       button: {
-        title: "临时加密输入",
-        icon: "KeyRound",
-        label: "加密输入",
+        ...pillAppearanceFor(summaries.get(agent.id)),
         behavior: {
           kind: "popover",
           Content: SecretInputPopover,
@@ -90,35 +117,29 @@ export function registerSecretInputPills(client: PluginClientContext): () => voi
       },
     });
 
-    const handle = client.subscribe(
-      watchSecretsSub,
-      { agentId: agent.id },
-      (snapshot) => {
-        if (stopped) return;
-        if (snapshot.pending) {
-          registration.update({ icon: "AlertTriangle", label: "凭据待确认", title: "查看并确认本次凭据使用请求" });
-          return;
-        }
-        const count = snapshot.secrets.length;
-        registration.update({
-          icon: count > 0 ? "ShieldCheck" : "KeyRound",
-          label: count > 0 ? `加密输入 (${count})` : "加密输入",
-          title:
-            count > 0
-              ? `临时加密输入（当前会话已暂存 ${count} 条）`
-              : "临时加密输入",
-        });
-      },
-    );
-
     pills.set(agent.id, {
       workspaceId: agent.workspaceId,
       registration,
-      stopWatch: () => {
-        void handle.release().catch(() => undefined);
-      },
     });
   };
+
+  const activeWatch = client.subscribe(watchActiveSecretsSub, {}, (snapshot) => {
+    if (stopped) return;
+    const affected = new Set<string>(summaries.keys());
+    summaries.clear();
+    for (const entry of snapshot.agents) {
+      if (entry.count > 0 || entry.hasPending) {
+        summaries.set(entry.agentId, entry);
+        affected.add(entry.agentId);
+      }
+    }
+    for (const agentId of affected) {
+      const pill = pills.get(agentId);
+      if (pill) {
+        pill.registration.update(pillAppearanceFor(summaries.get(agentId)));
+      }
+    }
+  });
 
   void client.paseo.agents
     .list({ subscribe: {}, signal: lifetime.signal })
@@ -159,6 +180,8 @@ export function registerSecretInputPills(client: PluginClientContext): () => voi
     const release = releaseSubscription;
     releaseSubscription = undefined;
     if (release) void release();
+    void activeWatch.release().catch(() => undefined);
+    summaries.clear();
     for (const agentId of [...pills.keys()]) {
       removePill(agentId);
     }
@@ -217,6 +240,8 @@ function SecretInputBody({
 }) {
   const selector = useMemo(() => ({ agentId }), [agentId]);
   const [composer] = useComposers(selector);
+  const paseo = usePaseo();
+  const settings = useSettings(secretInputSettings);
   const store = useAgentSecrets(agentId);
   const toast = useToast();
 
@@ -228,6 +253,13 @@ function SecretInputBody({
   const [nextFieldSeq, setNextFieldSeq] = useState(2);
   const [formError, setFormError] = useState<string | null>(null);
   const [confirmClearAll, setConfirmClearAll] = useState(false);
+  const [savingSettings, setSavingSettings] = useState(false);
+  const [reloadingSession, setReloadingSession] = useState(false);
+
+  const settingsReady = settings.status === "ready";
+  const settingsEnabled = settingsReady ? settings.values.enabled : false;
+  const toolsReady = store.toolsReady;
+  const canCreateSecret = store.status === "ready" && toolsReady;
 
   const isPopover = mode === "popover";
 
@@ -237,7 +269,7 @@ function SecretInputBody({
         ? {
             flex: 1,
             minHeight: 0,
-            width: layout.compact ? ("100%" as const) : 408,
+            ...popoverSize(layout.compact),
             maxHeight: layout.compact ? undefined : 430,
             backgroundColor: theme.colors.surface0,
           }
@@ -250,80 +282,20 @@ function SecretInputBody({
             backgroundColor: theme.colors.surface0,
           },
       header: {
-        paddingHorizontal: isPopover ? 14 : layout.compact ? 16 : 24,
+        paddingHorizontal: isPopover || layout.compact ? space.lg : space.xl,
         paddingTop: isPopover ? 12 : 18,
         paddingBottom: 10,
         borderBottomWidth: 1,
         borderBottomColor: theme.colors.border,
         gap: 8,
       },
-      headerRow: {
-        flexDirection: "row" as const,
-        alignItems: "center" as const,
-        justifyContent: "space-between" as const,
-        gap: 8,
-      },
-      headerTitleRow: {
-        flexDirection: "row" as const,
-        alignItems: "center" as const,
-        gap: 6,
-      },
-      headerTitle: {
-        color: theme.colors.foreground,
-        fontSize: 14,
-        fontWeight: "600" as const,
-      },
-      securityPill: {
-        flexDirection: "row" as const,
-        alignItems: "center" as const,
-        gap: 4,
-        paddingHorizontal: 8,
-        paddingVertical: 3,
-        borderRadius: 999,
-        backgroundColor: theme.colors.surface2,
-      },
-      securityPillText: {
-        color: theme.colors.foregroundMuted,
-        fontSize: 11,
-        fontWeight: "500" as const,
-      },
-      viewTabs: {
-        flexDirection: "row" as const,
-        gap: 6,
-      },
-      viewTab: {
-        flex: 1,
-        flexDirection: "row" as const,
-        alignItems: "center" as const,
-        justifyContent: "center" as const,
-        gap: 6,
-        paddingVertical: 6,
-        paddingHorizontal: 10,
-        borderRadius: 8,
-        borderWidth: 1,
-      },
       scroll: {
         flex: 1,
       },
       scrollContent: {
-        paddingHorizontal: isPopover ? 14 : layout.compact ? 16 : 24,
+        paddingHorizontal: isPopover || layout.compact ? space.lg : space.xl,
         paddingVertical: 12,
         gap: 10,
-      },
-      kindRow: {
-        flexDirection: "row" as const,
-        gap: 6,
-      },
-      kindChip: {
-        flex: 1,
-        flexDirection: "row" as const,
-        alignItems: "center" as const,
-        justifyContent: "center" as const,
-        gap: 4,
-        paddingVertical: 6,
-        paddingHorizontal: 8,
-        borderRadius: 8,
-        borderWidth: 1,
       },
       fieldGroup: {
         gap: 4,
@@ -339,22 +311,14 @@ function SecretInputBody({
         fontWeight: "500" as const,
       },
       inputWrap: {
-        flexDirection: "row" as const,
-        alignItems: "center" as const,
-        gap: 6,
-        paddingHorizontal: 10,
-        paddingVertical: 7,
-        borderRadius: 8,
-        borderWidth: 1,
-        borderColor: theme.colors.border,
-        backgroundColor: theme.colors.surface1,
+        ...fieldFrame(theme), flexDirection: "row" as const, alignItems: "center" as const, gap: space.sm,
       },
       input: {
         flex: 1,
         minHeight: 20,
         padding: 0,
         color: theme.colors.foreground,
-        fontSize: 13,
+        fontSize: font.body,
       },
       multilineInput: {
         flex: 1,
@@ -362,7 +326,7 @@ function SecretInputBody({
         maxHeight: 140,
         padding: 0,
         color: theme.colors.foreground,
-        fontSize: 13,
+        fontSize: font.body,
         textAlignVertical: "top" as const,
       },
       iconBtn: {
@@ -418,7 +382,7 @@ function SecretInputBody({
       },
       toggleHint: {
         color: theme.colors.foregroundMuted,
-        fontSize: 11,
+        fontSize: font.small,
         lineHeight: 15,
       },
       checkbox: {
@@ -442,7 +406,7 @@ function SecretInputBody({
       warningText: {
         flex: 1,
         color: theme.colors.statusWarning,
-        fontSize: 11,
+        fontSize: font.small,
         lineHeight: 16,
       },
       errorBox: {
@@ -469,65 +433,13 @@ function SecretInputBody({
         fontSize: 12,
       },
       footer: {
-        paddingHorizontal: isPopover ? 14 : layout.compact ? 16 : 24,
+        paddingHorizontal: isPopover || layout.compact ? space.lg : space.xl,
         paddingVertical: 10,
         borderTopWidth: 1,
         borderTopColor: theme.colors.border,
         flexDirection: "row" as const,
         alignItems: "center" as const,
         gap: 8,
-      },
-      primaryBtn: {
-        flex: 1,
-        flexDirection: "row" as const,
-        alignItems: "center" as const,
-        justifyContent: "center" as const,
-        gap: 6,
-        paddingHorizontal: 14,
-        paddingVertical: 9,
-        borderRadius: 8,
-        backgroundColor: theme.colors.accent,
-      },
-      primaryBtnText: {
-        color: theme.colors.accentForeground,
-        fontSize: 13,
-        fontWeight: "600" as const,
-      },
-      secondaryBtn: {
-        flexDirection: "row" as const,
-        alignItems: "center" as const,
-        justifyContent: "center" as const,
-        gap: 4,
-        paddingHorizontal: 10,
-        paddingVertical: 6,
-        borderRadius: 7,
-        borderWidth: 1,
-        borderColor: theme.colors.border,
-        backgroundColor: theme.colors.surface2,
-      },
-      secondaryBtnText: {
-        color: theme.colors.foreground,
-        fontSize: 12,
-        fontWeight: "500" as const,
-      },
-      dangerBtn: {
-        flexDirection: "row" as const,
-        alignItems: "center" as const,
-        justifyContent: "center" as const,
-        gap: 4,
-        paddingHorizontal: 10,
-        paddingVertical: 6,
-        borderRadius: 7,
-        borderWidth: 1,
-        borderColor: theme.colors.statusDanger,
-      },
-      secretCard: {
-        padding: 10,
-        borderRadius: 9,
-        borderWidth: 1,
-        borderColor: theme.colors.border,
-        backgroundColor: theme.colors.surface1,
-        gap: 6,
       },
       secretCardTop: {
         flexDirection: "row" as const,
@@ -538,30 +450,8 @@ function SecretInputBody({
       secretTitle: {
         flex: 1,
         color: theme.colors.foreground,
-        fontSize: 13,
+        fontSize: font.body,
         fontWeight: "600" as const,
-      },
-      badgeRow: {
-        flexDirection: "row" as const,
-        flexWrap: "wrap" as const,
-        gap: 5,
-      },
-      badge: {
-        paddingHorizontal: 6,
-        paddingVertical: 2,
-        borderRadius: 5,
-        backgroundColor: theme.colors.surface2,
-      },
-      badgeText: {
-        color: theme.colors.foregroundMuted,
-        fontSize: 11,
-      },
-      secretActions: {
-        flexDirection: "row" as const,
-        alignItems: "center" as const,
-        justifyContent: "flex-end" as const,
-        gap: 6,
-        paddingTop: 2,
       },
       emptyBox: {
         paddingVertical: 20,
@@ -571,7 +461,11 @@ function SecretInputBody({
       },
       mutedText: {
         color: theme.colors.foregroundMuted,
-        fontSize: 12,
+        fontSize: font.small,
+        lineHeight: 16,
+        textAlign: "left" as const,
+      },
+      centered: {
         textAlign: "center" as const,
       },
     }),
@@ -588,8 +482,86 @@ function SecretInputBody({
     return true;
   }
 
+  async function reloadSessionForTools(): Promise<"done" | "busy" | "failed"> {
+    setReloadingSession(true);
+    try {
+      const handle = paseo.agents.ref(agentId);
+      const agent = (await handle.refresh())?.agent;
+      if (!agent) return "failed";
+      if (
+        agent.status === "running" ||
+        agent.status === "initializing" ||
+        agent.activeTurn ||
+        agent.pendingPermissions?.length
+      ) {
+        return "busy";
+      }
+      const reloaded = await handle.reload();
+      if (!reloaded) return "failed";
+      await store.reload();
+      return "done";
+    } catch {
+      return "failed";
+    } finally {
+      setReloadingSession(false);
+    }
+  }
+
+  async function handleToggleSecretInput(nextEnabled: boolean, autoReload = false) {
+    if (settings.status !== "ready" || savingSettings) return;
+    setFormError(null);
+    setSavingSettings(true);
+    try {
+      const ok = await settings.save({ enabled: nextEnabled }, settings.revision);
+      if (!ok) {
+        toast.error("设置已被其他窗口更新，请重试。");
+        return;
+      }
+      if (!nextEnabled) {
+        toast.show("已关闭临时加密输入默认注入（对新会话或重载后的会话生效）", { variant: "info" });
+        return;
+      }
+      if (autoReload && !toolsReady) {
+        const outcome = await reloadSessionForTools();
+        if (outcome === "done") {
+          toast.show("已开启临时加密输入并重新加载当前会话", { variant: "success" });
+        } else if (outcome === "busy") {
+          toast.show("已开启临时加密输入；当前会话运行中，请待本轮结束后点击「重新加载当前会话」或新建会话", { variant: "info" });
+        } else {
+          toast.show("已开启临时加密输入；请重新加载当前会话或新建会话以加载凭据工具", { variant: "info" });
+        }
+      } else {
+        toast.show("已开启临时加密输入（新会话将自动加载凭据工具）", { variant: "success" });
+      }
+    } catch (error) {
+      toast.error(`更新设置失败：${errorMessage(error)}`);
+    } finally {
+      setSavingSettings(false);
+    }
+  }
+
+  async function handleReloadSession() {
+    if (reloadingSession) return;
+    const outcome = await reloadSessionForTools();
+    if (outcome === "done") {
+      toast.show("当前会话已重新加载", { variant: "success" });
+    } else if (outcome === "busy") {
+      toast.show("当前会话正在运行，请待本轮结束后再重试", { variant: "info" });
+    } else {
+      toast.error("无法重新加载当前会话，请新建会话后使用临时加密输入。");
+    }
+  }
+
   async function handleCreate() {
     setFormError(null);
+    if (!canCreateSecret) {
+      setFormError(
+        settingsEnabled
+          ? "当前会话尚未加载加密凭据工具，请先点击「重新加载当前会话」或新建会话。"
+          : "临时加密输入当前处于关闭状态，请先开启并加载到当前会话后再暂存凭据。",
+      );
+      return;
+    }
     const built = buildSecretCreatePayload(agentId, draft);
     if (!built.ok) {
       setFormError(built.error);
@@ -698,24 +670,19 @@ function SecretInputBody({
     return (
       <View style={styles.root} key={pending.id}>
         <View style={styles.header}>
-          <Text style={styles.headerTitle}>确认使用凭据 · {heading}</Text>
+          <SectionHeader theme={theme} title={`确认使用凭据 · ${heading}`} />
         </View>
-        <ScrollView style={styles.scroll} contentContainerStyle={styles.scrollContent}>
-          <Text style={styles.warningText}>{caution}</Text>
+        <ScrollView keyboardShouldPersistTaps="handled" style={styles.scroll} contentContainerStyle={styles.scrollContent}>
+          <Notice theme={theme} message={caution} tone="warning" />
           <Text style={styles.fieldLabel}>以下内容由会话工具提供，凭据保留为占位符。</Text>
           <Text selectable style={{ fontSize: 12, color: theme.colors.foreground }}>{pending.preview}</Text>
-          <Text style={styles.mutedText}>本次确认仅生效一次。请求超过两分钟自动拒绝。</Text>
-          <Pressable accessibilityRole="button" accessibilityLabel="确认本次使用凭据"
-            disabled={store.deciding} onPress={() => void decide(true)}
-            style={[styles.primaryBtn, { flex: 0 }]}>
-            <Text style={styles.primaryBtnText}>仅允许这一次</Text>
-          </Pressable>
+          <Text style={[styles.mutedText, styles.centered]}>本次确认仅生效一次。请求超过两分钟自动拒绝。</Text>
+          <Button theme={theme} label="仅允许这一次" variant="primary" accessibilityLabel="确认本次使用凭据"
+            disabled={store.deciding} onPress={() => void decide(true)} />
         </ScrollView>
         <View style={styles.footer}>
-          <Pressable accessibilityRole="button" accessibilityLabel="拒绝本次使用凭据"
-            disabled={store.deciding} onPress={() => void decide(false)} style={styles.secondaryBtn}>
-            <Text style={styles.secondaryBtnText}>拒绝</Text>
-          </Pressable>
+          <Button theme={theme} label="拒绝" accessibilityLabel="拒绝本次使用凭据"
+            disabled={store.deciding} onPress={() => void decide(false)} />
         </View>
       </View>
     );
@@ -724,132 +691,94 @@ function SecretInputBody({
   return (
     <View style={styles.root}>
       <View style={styles.header}>
-        <View style={styles.headerRow}>
-          <View style={styles.headerTitleRow}>
-            <Icon name="ShieldCheck" size={16} color={theme.colors.accent} />
-            <Text style={styles.headerTitle}>临时加密输入</Text>
-          </View>
-          <View style={styles.securityPill}>
-            <Icon name="Lock" size={11} color={theme.colors.foregroundMuted} />
-            <Text style={styles.securityPillText}>会话内加密暂存</Text>
-          </View>
-        </View>
-
-        <View style={styles.viewTabs}>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="新增临时加密凭据"
-            onPress={() => {
-              setActiveView("create");
-              setConfirmClearAll(false);
-            }}
-            style={[
-              styles.viewTab,
-              {
-                borderColor: activeView === "create" ? theme.colors.accent : theme.colors.border,
-                backgroundColor:
-                  activeView === "create" ? theme.colors.surface2 : theme.colors.surface1,
-              },
-            ]}
-          >
-            <Icon
-              name="Plus"
-              size={13}
-              color={
-                activeView === "create" ? theme.colors.foreground : theme.colors.foregroundMuted
-              }
-            />
-            <Text
-              style={{
-                color:
-                  activeView === "create" ? theme.colors.foreground : theme.colors.foregroundMuted,
-                fontSize: 12,
-                fontWeight: activeView === "create" ? "600" : "500",
-              }}
-            >
-              新增凭据
-            </Text>
-          </Pressable>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={`查看当前会话已暂存凭据，共 ${activeCount} 条`}
-            onPress={() => {
-              setActiveView("list");
-              setConfirmClearAll(false);
-            }}
-            style={[
-              styles.viewTab,
-              {
-                borderColor: activeView === "list" ? theme.colors.accent : theme.colors.border,
-                backgroundColor:
-                  activeView === "list" ? theme.colors.surface2 : theme.colors.surface1,
-              },
-            ]}
-          >
-            <Icon
-              name="KeyRound"
-              size={13}
-              color={activeView === "list" ? theme.colors.foreground : theme.colors.foregroundMuted}
-            />
-            <Text
-              style={{
-                color:
-                  activeView === "list" ? theme.colors.foreground : theme.colors.foregroundMuted,
-                fontSize: 12,
-                fontWeight: activeView === "list" ? "600" : "500",
-              }}
-            >
-              已暂存 ({activeCount})
-            </Text>
-          </Pressable>
-        </View>
+        <SectionHeader theme={theme} title="临时加密输入">
+          <Badge theme={theme} label="会话内加密暂存" icon="Lock" />
+        </SectionHeader>
+        <SegmentedControl<ActiveView> theme={theme} value={activeView}
+          options={[["create", "新增凭据"], ["list", `已暂存 (${activeCount})`]]}
+          onChange={view => {
+            setActiveView(view);
+            setConfirmClearAll(false);
+          }} />
       </View>
 
       {activeView === "create" ? (
         <>
-          <ScrollView style={styles.scroll} contentContainerStyle={styles.scrollContent}>
-            <Text style={styles.mutedText}>
-              名称和字段名会出现在聊天中。执行命令或写入文件前，请在此核对并确认操作。
-            </Text>
-            <View style={styles.kindRow}>
-              {KIND_OPTIONS.map((option) => {
-                const selected = draft.kind === option.kind;
-                return (
-                  <Pressable
-                    key={option.kind}
-                    accessibilityRole="button"
-                    accessibilityLabel={`切换为${option.label}`}
-                    onPress={() => {
-                      setFormError(null);
-                      setShowPassword(false);
-                      setShowToken(false);
-                      setDraft((prev) => ({ ...prev, kind: option.kind, allowPlaintextRead: false }));
-                    }}
+          <ScrollView keyboardShouldPersistTaps="handled" style={styles.scroll} contentContainerStyle={styles.scrollContent}>
+            {settingsReady && !settingsEnabled && !toolsReady ? (
+              <Notice
+                theme={theme}
+                tone="warning"
+                message="临时加密输入默认关闭，以避免向普通会话注入额外工具与提示词。开启并重载当前会话（或新建会话）后即可安全暂存凭据。"
+              >
+                <Button
+                  theme={theme}
+                  size="sm"
+                  variant="primary"
+                  label={savingSettings || reloadingSession ? "正在开启…" : "开启并加载到当前会话"}
+                  disabled={savingSettings || reloadingSession}
+                  onPress={() => void handleToggleSecretInput(true, true)}
+                />
+              </Notice>
+            ) : settingsReady && settingsEnabled && store.status === "ready" && !toolsReady ? (
+              <Notice
+                theme={theme}
+                tone="warning"
+                message="已开启临时加密输入，但当前会话尚未加载凭据工具（在开启前创建，或属于后台/子代理会话）。"
+              >
+                <Button
+                  theme={theme}
+                  size="sm"
+                  variant="primary"
+                  label={reloadingSession ? "正在重新加载…" : "重新加载当前会话"}
+                  disabled={reloadingSession}
+                  onPress={() => void handleReloadSession()}
+                />
+              </Notice>
+            ) : null}
+            {settingsReady && (settingsEnabled || toolsReady) ? (
+              <View style={styles.toggleCard}>
+                <Pressable
+                  accessibilityRole="checkbox"
+                  accessibilityState={{ checked: settingsEnabled, disabled: savingSettings }}
+                  disabled={savingSettings}
+                  onPress={() => void handleToggleSecretInput(!settingsEnabled, false)}
+                  style={styles.toggleRow}
+                >
+                  <View style={styles.toggleMeta}>
+                    <Text style={styles.toggleTitle}>新会话默认启用临时加密输入工具</Text>
+                    <Text style={styles.toggleHint}>
+                      关闭后新会话不再自动注入 5 个凭据工具与提示词，仅在已暂存凭据或重新开启时加载。
+                    </Text>
+                  </View>
+                  <View
                     style={[
-                      styles.kindChip,
+                      styles.checkbox,
                       {
-                        borderColor: selected ? theme.colors.accent : theme.colors.border,
-                        backgroundColor: selected ? theme.colors.surface2 : theme.colors.surface1,
+                        borderColor: settingsEnabled ? theme.colors.accent : theme.colors.border,
+                        backgroundColor: settingsEnabled ? theme.colors.accent : "transparent",
                       },
                     ]}
                   >
-                    <Icon
-                      name={option.icon}
-                      size={13}
-                      color={selected ? theme.colors.foreground : theme.colors.foregroundMuted}
-                    />
-                    <Text
-                      style={{
-                        color: selected ? theme.colors.foreground : theme.colors.foregroundMuted,
-                        fontSize: 12,
-                        fontWeight: selected ? "600" : "500",
-                      }}
-                    >
-                      {option.label}
-                    </Text>
-                  </Pressable>
-                );
-              })}
+                    {settingsEnabled ? (
+                      <Icon name="Check" size={12} color={theme.colors.accentForeground} />
+                    ) : null}
+                  </View>
+                </Pressable>
+              </View>
+            ) : null}
+            <Text style={styles.mutedText}>
+              名称和字段名会出现在聊天中。执行命令或写入文件前，请在此核对并确认操作。
+            </Text>
+            <View style={row}>
+              {KIND_OPTIONS.map(option => <Button key={option.kind} theme={theme} size="sm"
+                label={option.label} icon={option.icon} selected={draft.kind === option.kind}
+                accessibilityLabel={`切换为${option.label}`} onPress={() => {
+                  setFormError(null);
+                  setShowPassword(false);
+                  setShowToken(false);
+                  setDraft(prev => ({ ...prev, kind: option.kind, allowPlaintextRead: false }));
+                }} />)}
             </View>
 
             <View style={styles.fieldGroup}>
@@ -1104,7 +1033,7 @@ function SecretInputBody({
                       <Text
                         style={{
                           color: selected ? theme.colors.foreground : theme.colors.foregroundMuted,
-                          fontSize: 11,
+                          fontSize: font.small,
                           fontWeight: selected ? "600" : "500",
                         }}
                       >
@@ -1191,36 +1120,19 @@ function SecretInputBody({
               ) : null}
             </View>
 
-            {formError ? (
-              <View style={styles.errorBox}>
-                <Text style={styles.errorText}>{formError}</Text>
-              </View>
-            ) : null}
+            {formError && <Notice theme={theme} tone="danger" message={formError} />}
           </ScrollView>
-
           <View style={styles.footer}>
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="加密暂存并插入占位符"
-              disabled={store.creating}
-              onPress={() => {
-                void handleCreate();
-              }}
-              style={[styles.primaryBtn, { opacity: store.creating ? 0.6 : 1 }]}
-            >
-              <Icon name="Lock" size={14} color={theme.colors.accentForeground} />
-              <Text style={styles.primaryBtnText}>
-                {store.creating ? "正在加密暂存…" : "加密暂存并插入占位符"}
-              </Text>
-            </Pressable>
+            <Button theme={theme} label={store.creating ? "正在加密暂存…" : !canCreateSecret && store.status === "ready" ? "请先开启并加载凭据工具" : "加密暂存并插入占位符"}
+              icon="Lock" variant="primary" disabled={store.creating || !canCreateSecret} onPress={() => void handleCreate()} />
           </View>
         </>
       ) : (
         <>
-          <ScrollView style={styles.scroll} contentContainerStyle={styles.scrollContent}>
+          <ScrollView keyboardShouldPersistTaps="handled" style={styles.scroll} contentContainerStyle={styles.scrollContent}>
             {store.status === "loading" ? (
               <View style={styles.emptyBox}>
-                <Text style={styles.mutedText}>正在读取本会话已暂存的加密凭据…</Text>
+                <Text style={[styles.mutedText, styles.centered]}>正在读取本会话已暂存的加密凭据…</Text>
               </View>
             ) : store.status === "error" ? (
               <View style={styles.errorBox}>
@@ -1229,59 +1141,28 @@ function SecretInputBody({
             ) : store.secrets.length === 0 ? (
               <View style={styles.emptyBox}>
                 <Icon name="ShieldCheck" size={20} color={theme.colors.foregroundMuted} />
-                <Text style={styles.mutedText}>当前会话没有暂存的加密凭据。</Text>
-                <Text style={styles.mutedText}>
+                <Text style={[styles.mutedText, styles.centered]}>当前会话没有暂存的加密凭据。</Text>
+                <Text style={[styles.mutedText, styles.centered]}>
                   在「新增凭据」中输入内容。名称和字段名会随占位符进入聊天。
                 </Text>
               </View>
             ) : (
               store.secrets.map((secret) => (
-                <View key={secret.id} style={styles.secretCard}>
+                <Card key={secret.id} theme={theme} compact>
                   <View style={styles.secretCardTop}>
-                    <Text numberOfLines={1} style={styles.secretTitle}>
-                      {secret.label}
-                    </Text>
-                    <View style={styles.badge}>
-                      <Text style={styles.badgeText}>{kindLabel(secret.kind)}</Text>
-                    </View>
+                    <Text numberOfLines={2} style={styles.secretTitle}>{secret.label}</Text>
+                    <Badge theme={theme} label={kindLabel(secret.kind)} />
                   </View>
-
-                  <View style={styles.badgeRow}>
-                    <View style={styles.badge}>
-                      <Text style={styles.badgeText}>字段: {secret.fieldNames.join(", ")}</Text>
-                    </View>
-                    <View style={styles.badge}>
-                      <Text
-                        style={{
-                          fontSize: 11,
-                          color: secret.allowPlaintextRead
-                            ? theme.colors.statusWarning
-                            : theme.colors.statusSuccess,
-                        }}
-                      >
-                        {secret.allowPlaintextRead ? "可单次明文读取" : "禁用直接读取"}
-                      </Text>
-                    </View>
-                    {secret.oneTime ? (
-                      <View style={styles.badge}>
-                        <Text style={styles.badgeText}>单次即焚</Text>
-                      </View>
-                    ) : null}
-                    <View style={styles.badge}>
-                      <Text style={styles.badgeText}>
-                        {formatSecretRemainingTtl(secret.expiresAt)}
-                      </Text>
-                    </View>
-                    {secret.useCount > 0 ? (
-                      <View style={styles.badge}>
-                        <Text style={styles.badgeText}>已用 {secret.useCount} 次</Text>
-                      </View>
-                    ) : null}
+                  <Text style={styles.mutedText}>字段 · {secret.fieldNames.join("、")}</Text>
+                  <View style={row}>
+                    <Badge theme={theme} tone={secret.allowPlaintextRead ? "warning" : "success"}
+                      label={secret.allowPlaintextRead ? "可单次明文读取" : "禁用直接读取"} />
+                    {secret.oneTime && <Badge theme={theme} label="单次即焚" />}
+                    <Badge theme={theme} label={formatSecretRemainingTtl(secret.expiresAt)} />
+                    {secret.useCount > 0 && <Badge theme={theme} label={`已用 ${secret.useCount} 次`} />}
                   </View>
-
-                  <View style={styles.secretActions}>
-                    <Pressable
-                      accessibilityRole="button"
+                  <View style={row}>
+                    <Button theme={theme} label="插入引用" icon="CornerDownLeft" size="sm"
                       accessibilityLabel={`插入 ${secret.label} 的占位符引用`}
                       onPress={() => {
                         const inserted = insertIntoComposer(formatSecretPromptReference(secret));
@@ -1289,67 +1170,22 @@ function SecretInputBody({
                           toast.show(`已插入「${secret.label}」占位符`, { variant: "success" });
                           onClose?.();
                         }
-                      }}
-                      style={styles.secondaryBtn}
-                    >
-                      <Icon name="CornerDownLeft" size={12} color={theme.colors.foreground} />
-                      <Text style={styles.secondaryBtnText}>插入引用</Text>
-                    </Pressable>
-                    <Pressable
-                      accessibilityRole="button"
-                      accessibilityLabel={`销毁 ${secret.label}`}
-                      disabled={store.revoking}
-                      onPress={() => {
-                        void handleRevoke(secret);
-                      }}
-                      style={styles.dangerBtn}
-                    >
-                      <Icon name="Trash2" size={12} color={theme.colors.statusDanger} />
-                      <Text style={{ color: theme.colors.statusDanger, fontSize: 12 }}>销毁</Text>
-                    </Pressable>
+                      }} />
+                    <Button theme={theme} label="销毁" variant="danger" icon="Trash2" size="sm"
+                      accessibilityLabel={`销毁 ${secret.label}`} disabled={store.revoking}
+                      onPress={() => void handleRevoke(secret)} />
                   </View>
-                </View>
+                </Card>
               ))
             )}
           </ScrollView>
 
           {store.secrets.length > 0 ? (
             <View style={styles.footer}>
-              <Pressable
-                accessibilityRole="button"
+              <Button theme={theme} variant="danger" icon="Trash2" disabled={store.revoking}
                 accessibilityLabel={confirmClearAll ? "确认全部销毁" : "全部销毁本会话加密凭据"}
-                disabled={store.revoking}
-                onPress={() => {
-                  void handleRevokeAll();
-                }}
-                style={[
-                  styles.dangerBtn,
-                  {
-                    flex: 1,
-                    paddingVertical: 8,
-                    backgroundColor: confirmClearAll ? theme.colors.statusDanger : "transparent",
-                  },
-                ]}
-              >
-                <Icon
-                  name="Trash2"
-                  size={13}
-                  color={
-                    confirmClearAll ? theme.colors.accentForeground : theme.colors.statusDanger
-                  }
-                />
-                <Text
-                  style={{
-                    color: confirmClearAll
-                      ? theme.colors.accentForeground
-                      : theme.colors.statusDanger,
-                    fontSize: 13,
-                    fontWeight: "600",
-                  }}
-                >
-                  {confirmClearAll ? "确认全部销毁" : `全部销毁 (${store.secrets.length})`}
-                </Text>
-              </Pressable>
+                label={confirmClearAll ? "确认全部销毁" : `全部销毁 (${store.secrets.length})`}
+                onPress={() => void handleRevokeAll()} />
             </View>
           ) : null}
         </>

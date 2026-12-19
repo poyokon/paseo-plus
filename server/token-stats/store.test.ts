@@ -193,6 +193,8 @@ test("advancing the clock archives native usage and retires unmatched live sampl
   }, NOW);
   store.buildSnapshot({ ...options, now: NOW + 8 * DAY, range: "30d" });
   assert.equal(store.serialize().hourlyRollups.length, 1);
+  assert.equal(store.serialize().hourlyRollups[0]?.minutes.length, 1);
+  assert.equal(store.ingestCalls([call("one", NOW)], NOW + 8 * DAY), false);
   const later = NOW + 190 * DAY;
   const snapshot = store.buildSnapshot({ ...options, now: later, range: "90d" });
   assert.equal(snapshot.totals.calls, 0);
@@ -201,9 +203,12 @@ test("advancing the clock archives native usage and retires unmatched live sampl
   assert.equal(snapshot.allTime.output, 100);
   assert.equal(snapshot.allTime.genMs, 1_000);
   assert.equal(snapshot.allTime.genOutput, 100);
-  assert.equal(store.serialize().calls.length, 0);
-  assert.equal(store.serialize().hourlyRollups.length, 0);
-  assert.equal(store.serialize().timings.length, 0);
+  const serialized = store.serialize();
+  assert.equal(serialized.calls.length, 0);
+  assert.equal(serialized.hourlyRollups.length, 0);
+  assert.equal(serialized.timings.length, 0);
+  assert.equal(serialized.foldedKeys.length, 0);
+  assert.equal(serialized.foldedDigests.length, 0);
   assert.equal(store.ingestCalls([call("one", NOW)], later), false);
 });
 
@@ -284,37 +289,42 @@ test("speed records reject above-cap samples on ingestion and hydration while pr
   const store = new TokenStatsStore();
   const live = {
     source: "antigravity", sessionId: "agy", model: "gemini-fast", at: NOW - 1,
-    output: 2_000, decodeMs: 1_000,
+    output: 500, decodeMs: 1_000,
   } as const;
   assert.equal(store.recordLiveTiming(live, NOW), true);
-  assert.equal(store.recordLiveTiming({ ...live, output: 2_001 }, NOW), false);
+  assert.equal(store.recordLiveTiming({ ...live, output: 501 }, NOW), false);
+  assert.equal(store.recordLiveTiming({ ...live, output: 3_031, decodeMs: 1_635 }, NOW), false);
+  assert.equal(store.recordLiveTiming({ ...live, output: 207, decodeMs: 317 }, NOW), false);
   assert.equal(store.recordLiveTiming({ ...live, output: 100, decodeMs: 99 }, NOW), false);
   store.ingestCalls([
-    call("native-fast", NOW - 2 * DAY, { start: NOW - 2 * DAY - 1_000, output: 1_600 }),
-    call("native-spike", NOW, { start: NOW - 1_000, output: 3_000 }),
+    call("native-fast", NOW - 2 * DAY, { start: NOW - 2 * DAY - 1_000, output: 400 }),
+    call("native-spike", NOW, { start: NOW - 1_000, output: 800 }),
     call("agy-transcript", NOW, { source: "antigravity", sessionId: live.sessionId, output: 4_000 }),
   ], NOW);
   const reference = store.buildSnapshot(options);
-  assert.equal(reference.records.fastest?.tps, 2_000);
-  assert.deepEqual(reference.speed, { p50: 1_800, p90: 1_960 });
-  assert.equal(reference.totals.output, 8_600);
+  assert.equal(reference.records.fastest?.tps, 500);
+  assert.deepEqual(reference.speed, { p50: 450, p90: 490 });
+  assert.equal(reference.totals.output, 5_200);
+  const agySession = reference.sessions.find((s) => s.sessionId === live.sessionId);
+  assert.equal(agySession?.genOutput, 500);
+  assert.equal(agySession?.genMs, 1_000);
 
   const envelope = store.serializeEnvelope();
-  const persisted: { timings: unknown[]; hourlyRollups: [number, number, unknown[], unknown[][]][] } =
+  const persisted: { timings: unknown[]; calls: unknown[][]; hourlyRollups: [number, number, unknown[], unknown[][]][] } =
     JSON.parse(brotliDecompressSync(Buffer.from(envelope.data, "base64")).toString("utf8"));
   const [timing] = store.serialize().timings;
-  persisted.timings.push({ ...timing, at: NOW, output: 4_000 });
+  persisted.timings.push({ ...timing, at: NOW, output: 3_031, decodeMs: 1_635 });
   const [, , rollup, minutes] = persisted.hourlyRollups[0]!;
-  rollup[12] = [3_000, 3_000, rollup[10]];
+  rollup[12] = [1_853.8, 3_031, rollup[10]];
   for (const summary of [rollup, ...minutes]) {
-    summary[13] = [[1_600, 1], [3_000, 1]];
+    summary[13] = [[400, 1], [1_853.8, 1]];
   }
   const restored = new TokenStatsStore();
   assert.equal(restored.hydrate({
     ...envelope, data: brotliCompressSync(JSON.stringify(persisted)).toString("base64"),
   }, NOW), true);
   assert.deepEqual(restored.serialize().timings, [timing]);
-  assert.equal(restored.serialize().hourlyRollups[0]?.fastest?.tps, 1_600);
+  assert.equal(restored.serialize().hourlyRollups[0]?.fastest?.tps, 400);
   assert.deepEqual(restored.buildSnapshot(options), reference);
 });
 
@@ -411,8 +421,8 @@ test("hydration compacts warm calls, preserves snapshots across time zones and r
       cwd: `/workspace/project-${i}`, output: 500 + i,
     })),
     ...[nyFall, lordHoweSpring, fixedMidnight].flatMap((boundary, i) => [
-      call(`before-${i}`, boundary - 1, { output: 900, start: boundary - 1_001 }),
-      call(`after-${i}`, boundary, { output: 900, start: boundary - 1_000 }),
+      call(`before-${i}`, boundary - 1, { output: 450, start: boundary - 1_001 }),
+      call(`after-${i}`, boundary, { output: 450, start: boundary - 1_000 }),
       call(`short-${i}`, boundary + 250, { output: 2_000, start: boundary - 250 }),
       call(`small-${i}`, boundary + 500, { output: 99, start: boundary - 1_000 }),
     ]),
@@ -429,7 +439,7 @@ test("hydration compacts warm calls, preserves snapshots across time zones and r
   const compact = new TokenStatsStore();
   assert.equal(compact.hydrate(envelope, NOW), true);
   const compacted = compact.serialize();
-  assert.equal(compacted.version, 1);
+  assert.equal(compacted.version, 2);
   assert.deepEqual(compacted.ingesterState, cursor);
   assert.equal(compacted.calls.length, 2);
   assert.equal(compacted.foldedKeys.length, calls.length - 2);
@@ -456,7 +466,7 @@ test("hydration compacts warm calls, preserves snapshots across time zones and r
   const snapshot = compact.buildSnapshot({ ...options, range: "90d" });
   assert.equal(snapshot.sessions.length, 20);
   assert.equal(snapshot.previous.calls, 1);
-  assert.equal(snapshot.records.fastest?.tps, 900);
+  assert.equal(snapshot.records.fastest?.tps, 450);
   assert.equal(snapshot.records.biggest?.output, 2_000);
   assert.ok(snapshot.models.some((row) => row.key === TOKEN_OTHER));
 });
@@ -498,11 +508,11 @@ test("100,000 calls across 90 days compact below 5 MB with weighted speed sample
   const compressedBytes = (await stat(file)).size;
   t.diagnostic(`ledger bytes ${rawBytes} → ${compressedBytes} (${(rawBytes / compressedBytes).toFixed(2)}x smaller)`);
   assert.ok(compressedBytes < 5_000_000 && compressedBytes < rawBytes / 6);
-  assert.equal(JSON.parse(await readFile(file, "utf8")).version, 1);
+  assert.equal(JSON.parse(await readFile(file, "utf8")).version, 2);
   const reloaded = new TokenStatsStore();
   assert.deepEqual(await reloaded.loadFromFile(file), cursor);
   const serialized = reloaded.serialize();
-  assert.equal(serialized.version, 1);
+  assert.equal(serialized.version, 2);
   assert.ok(serialized.calls.length < 2_000);
   assert.ok(serialized.hourlyRollups.every((bucket) => bucket.speedSamples.length <= 16));
   for (const range of ["7d", "30d", "90d"] as const) {
@@ -594,4 +604,388 @@ test("previousSessions and multi-hop subagents resolve to the root Paseo agent",
   assert.equal(snapshot.projects.length, 1);
   assert.equal(snapshot.projects[0]?.label, "opyc");
   assert.ok(snapshot.sessions.every((s) => s.agentId === "agent-switched" && s.title === "Switched Paseo Session"));
+});
+
+test("external parentLinks repair both folded and hot legacy /swarm calls, conserve totals, and survive cycles", () => {
+  const store = new TokenStatsStore();
+  // Folded call (>24h ago) + hot call (<24h ago) both ingested WITHOUT parentSessionId (pre-fix bug state)
+  const foldedAt = NOW - 2 * DAY;
+  const hotAt = NOW - 60_000;
+  store.ingestCalls([
+    call("coord-folded", foldedAt, { source: "antigravity", sessionId: "coord", cwd: null, input: 1_000, output: 200 }),
+    call("worker-folded", foldedAt + 500, { source: "antigravity", sessionId: "worker-1", cwd: null, input: 2_000, output: 300 }),
+    call("worker-hot", hotAt, { source: "antigravity", sessionId: "worker-2", cwd: null, input: 3_000, output: 400 }),
+    call("helper-hot", hotAt + 100, { source: "antigravity", sessionId: "helper-1", cwd: null, input: 500, output: 100 }),
+  ], NOW);
+
+  // Reload from serialized envelope to ensure folded calls live in hourlyRollups and foldedKeys.
+  const reloaded = new TokenStatsStore();
+  assert.equal(reloaded.hydrate(store.serializeEnvelope(), NOW), true);
+  reloaded.updateDirectory([
+    agent({
+      agentId: "paseo-coord",
+      provider: "antigravity",
+      sessionId: "coord",
+      title: "Swarm Coordinator",
+      projectName: "paseo-plus",
+    }),
+  ]);
+
+  const before = reloaded.buildSnapshot(options);
+  assert.equal(before.sessions.find((s) => s.sessionId === "coord")?.subagentCalls, 0);
+  assert.ok(before.providers.some((p) => p.key === TOKEN_UNMATCHED));
+  assert.ok(before.paseoShare! < 0.5);
+
+  // Applying external parent links (including multi-hop helper-1 -> worker-2 -> coord) repairs everything.
+  assert.equal(reloaded.updateParentLinks([
+    { source: "antigravity", sessionId: "worker-1", parentSessionId: "coord" },
+    { source: "antigravity", sessionId: "worker-2", parentSessionId: "coord" },
+    { source: "antigravity", sessionId: "helper-1", parentSessionId: "worker-2" },
+  ]), true);
+  assert.equal(reloaded.updateParentLinks([
+    { source: "antigravity", sessionId: "worker-1", parentSessionId: "coord" },
+    { source: "antigravity", sessionId: "worker-2", parentSessionId: "coord" },
+    { source: "antigravity", sessionId: "helper-1", parentSessionId: "worker-2" },
+  ]), false, "identical parent links must not invalidate snapshot cache");
+
+  const after = reloaded.buildSnapshot(options);
+  assert.deepEqual(after.totals, before.totals, "totals must be strictly conserved");
+  assert.deepEqual(after.allTime, before.allTime, "allTime must be strictly conserved");
+  assert.equal(after.paseoShare, 1);
+  assert.equal(after.providers.some((p) => p.key === TOKEN_UNMATCHED), false);
+  assert.equal(after.projects.length, 1);
+  assert.equal(after.projects[0]?.label, "paseo-plus");
+  assert.equal(after.sessions.length, 1);
+  assert.equal(after.sessions[0]?.sessionId, "coord");
+  assert.equal(after.sessions[0]?.calls, 4);
+  assert.equal(after.sessions[0]?.subagentCalls, 3);
+  assert.equal(after.sessions[0]?.title, "Swarm Coordinator");
+
+  // Cyclic external links must never hang and must still conserve totals.
+  reloaded.updateParentLinks([
+    { source: "antigravity", sessionId: "worker-1", parentSessionId: "worker-2" },
+    { source: "antigravity", sessionId: "worker-2", parentSessionId: "worker-1" },
+  ]);
+  const cyclic = reloaded.buildSnapshot(options);
+  assert.deepEqual(cyclic.totals, before.totals);
+});
+
+test("folded digest index prevents double-counting after foldedKeys eviction and survives round-trip", () => {
+  const store = new TokenStatsStore({ maxFoldedKeys: 4, maxFoldedDigests: 100 });
+  const batch = Array.from({ length: 24 }, (_, i) =>
+    call(`folded-key-${i}`, NOW - (3 + (i % 6)) * DAY - i * 1_000, {
+      sessionId: `s-${i % 3}`,
+      output: 120 + i,
+    }),
+  );
+  assert.equal(store.ingestCalls(batch, NOW), true);
+  const serialized = store.serialize();
+  assert.equal(serialized.foldedKeys.length, 4);
+  assert.ok(serialized.foldedDigests.length > 0);
+  const expected = store.buildSnapshot({ ...options, range: "30d" });
+  assert.equal(expected.totals.calls, 24);
+
+  // Re-ingesting evicted keys in-memory must never double-count.
+  assert.equal(store.ingestCalls(batch, NOW), false);
+  assert.equal(store.buildSnapshot({ ...options, range: "30d" }).totals.calls, 24);
+
+  // Re-ingesting evicted keys after serialize/hydrate must also never double-count.
+  const restored = new TokenStatsStore({ maxFoldedKeys: 4, maxFoldedDigests: 100 });
+  assert.equal(restored.hydrate(store.serializeEnvelope(), NOW), true);
+  assert.equal(restored.ingestCalls(batch, NOW), false);
+  assert.deepEqual(restored.buildSnapshot({ ...options, range: "30d" }), expected);
+});
+
+test("prior-schema ledger triggers clean rebuild on loadFromFile while preserving only plausible timings", async () => {
+  const root = await mkdtemp(join(tmpdir(), "token-stats-schema-migrate-"));
+  const file = join(root, "token-stats.json");
+  try {
+    const validTiming = {
+      source: "antigravity",
+      sessionId: "agy-1",
+      agentId: "agent-1",
+      model: "gemini-4-neon",
+      at: NOW - 10_000,
+      decodeMs: 2_000,
+      output: 300,
+    };
+    const spikeTiming = {
+      source: "antigravity",
+      sessionId: null,
+      agentId: "agent-1",
+      model: "gemini-4-neon",
+      at: NOW - 5_000,
+      decodeMs: 1_635,
+      output: 3_031,
+    };
+    const expiredTiming = {
+      source: "antigravity",
+      sessionId: "old",
+      agentId: null,
+      model: "gemini-4-neon",
+      at: NOW - 200 * DAY,
+      decodeMs: 2_000,
+      output: 200,
+    };
+    const priorPayload = {
+      version: 1,
+      dimensions: [{ source: "codex", sessionId: "s", parentSessionId: null, model: "gpt", project: "p", subagent: false }],
+      calls: [["corrupt-call", NOW - 1_000, 0, 1, 999, 0, 0, 500, 0, 0, 0]],
+      hourlyRollups: [],
+      foldedKeys: [],
+      timings: [validTiming, spikeTiming, expiredTiming],
+      archivedCalls: [],
+      archive: { counts: { calls: 0, input: 0, cacheWrite: 0, cacheRead: 0, output: 0, reasoning: 0, genMs: 0, genOutput: 0 }, earliestAt: null, latestAt: null },
+      coverage: { earliestAt: null, latestAt: null, backfill: { status: "complete", files: 1, filesDone: 1, bytes: 100, bytesDone: 100 }, roots: [] },
+      ingesterState: { version: 1, files: [{ offset: 100 }], claudeCalls: [] },
+    };
+    const priorEnvelope = {
+      version: 1,
+      encoding: "br+base64",
+      data: brotliCompressSync(JSON.stringify(priorPayload)).toString("base64"),
+    };
+    await writeFile(file, JSON.stringify(priorEnvelope));
+
+    // Strict hydrate rejects schema version 1 directly.
+    assert.equal(new TokenStatsStore().hydrate(priorEnvelope, NOW), false);
+
+    // loadFromFile migrates schema version 1: clears inflated calls/cursors, preserves valid <=500 tok/s timings, sets pendingRebuild.
+    const store = new TokenStatsStore();
+    const cursor = await store.loadFromFile(file, NOW);
+    assert.equal(cursor, undefined);
+    assert.equal(store.consumePendingRebuild(), true);
+    assert.equal(store.consumePendingRebuild(), false);
+    const snap = store.buildSnapshot(options);
+    assert.equal(snap.totals.calls, 0);
+    assert.equal(snap.records.fastest?.tps, 150);
+    assert.deepEqual(store.serialize().timings, [validTiming]);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("legacy v2 minute summaries collapse into four quarters with speed attribution at local midnight", () => {
+  const hour = Date.parse("2026-11-30T18:00:00Z");
+  const calls = Array.from({ length: 60 }, (_, minute) => {
+    const at = hour + minute * 60_000;
+    return call(`legacy-minute-${minute}`, at, { start: at - 1_000, output: 100 + minute });
+  });
+  const store = new TokenStatsStore();
+  store.ingestCalls(calls, NOW);
+  const envelope = store.serializeEnvelope();
+  const legacy = JSON.parse(brotliDecompressSync(Buffer.from(envelope.data, "base64")).toString());
+  const [dimension, epoch, summary] = legacy.hourlyRollups[0];
+  legacy.hourlyRollups[0] = [dimension, epoch, summary, calls.map(({ at, output }) => {
+    const offset = at - epoch;
+    return [1, 200, 30, 50, output, 20, 1_000, output, offset, offset, output, offset,
+      [output, output, offset], [[output, 1]]];
+  })];
+  const loaded = new TokenStatsStore();
+  assert.ok(loaded.hydrate({
+    ...envelope,
+    data: brotliCompressSync(JSON.stringify(legacy)).toString("base64"),
+  }, NOW));
+  const [bucket] = loaded.serialize().hourlyRollups;
+  assert.equal(bucket?.minutes.length, 4);
+  assert.ok(bucket?.minutes.every((slice) => slice.calls === 15 && slice.speedSamples.length === 0));
+  for (const [timeZone, count, median] of [
+    ["Asia/Kathmandu", 45, 128.5],
+    ["Asia/Kolkata", 30, 130],
+  ] as const) {
+    const opts = { ...options, timeZone };
+    const snapshot = loaded.buildSnapshot(opts);
+    assert.equal(snapshot.totals.calls, count);
+    assert.equal(snapshot.previous.calls, 60 - count);
+    assert.equal(snapshot.allTime.calls, 60);
+    assert.equal(snapshot.sessions[0]?.calls, count);
+    assert.equal(snapshot.models[0]?.calls, count);
+    assert.equal(snapshot.speed.p50, median);
+    assert.equal(snapshot.records.fastest?.tps, 159);
+    const restored = new TokenStatsStore();
+    assert.ok(restored.hydrate(loaded.serializeEnvelope(), NOW));
+    assert.deepEqual(restored.buildSnapshot(opts), snapshot);
+  }
+});
+
+test("expired folded keys and digests leave the active indexes and replay uses bounded retired digests", () => {
+  const at = Math.floor(NOW / DAY) * DAY - 181 * DAY;
+  const store = new TokenStatsStore({ maxFoldedKeys: 1 });
+  const expired = [call("expired-digest", at), call("expired-key", at + 1)];
+  store.ingestCalls(expired, NOW);
+  assert.equal(store.serialize().foldedKeys.length, 1);
+  assert.equal(store.serialize().foldedDigests.length, 1);
+  const later = NOW + DAY;
+  assert.equal(store.buildSnapshot({ ...options, now: later }).allTime.calls, 2);
+  assert.deepEqual(store.serialize().foldedKeys, []);
+  assert.deepEqual(store.serialize().foldedDigests, []);
+  const restored = new TokenStatsStore();
+  assert.ok(restored.hydrate(store.serializeEnvelope(), later));
+  assert.equal(restored.ingestCalls(expired, later), false);
+  assert.equal(restored.buildSnapshot({ ...options, now: later }).allTime.calls, 2);
+});
+
+test("cold hourlyRollups collapse into quarter slices while preserving exact sub-hour splits across time zones", () => {
+  const singleQuarterHour = Date.parse("2026-12-03T18:00:00.000Z");
+  const splitHour = Date.parse("2026-12-05T14:00:00.000Z");
+  const store = new TokenStatsStore();
+  store.ingestCalls([
+    call("sq-1", singleQuarterHour + 2 * 60_000, { input: 100, cacheWrite: 10, cacheRead: 20, output: 150, reasoning: 30, start: singleQuarterHour + 2 * 60_000 - 1_000 }),
+    call("sq-2", singleQuarterHour + 10 * 60_000, { input: 250, cacheWrite: 15, cacheRead: 40, output: 200, reasoning: 50, start: singleQuarterHour + 10 * 60_000 - 1_000 }),
+    call("split-1", splitHour + 20 * 60_000, { output: 110 }),
+    call("split-2", splitHour + 40 * 60_000, { output: 140 }),
+  ], NOW);
+
+  const envelope = store.serializeEnvelope();
+  const restored = new TokenStatsStore();
+  assert.equal(restored.hydrate(envelope, NOW), true);
+  const restoredSingle = restored.serialize().hourlyRollups.find((b) => b.utcHourEpoch === singleQuarterHour);
+  const restoredSplit = restored.serialize().hourlyRollups.find((b) => b.utcHourEpoch === splitHour);
+  assert.equal(restoredSingle?.minutes.length, 1);
+  assert.equal(restoredSingle?.calls, 2);
+  assert.equal(restoredSingle?.output, 350);
+  assert.equal(restoredSplit?.minutes.length, 2);
+  for (const tz of ["UTC", "Asia/Shanghai", "America/New_York", "Asia/Kolkata", "Asia/Kathmandu"]) {
+    assert.deepEqual(
+      restored.buildSnapshot({ ...options, timeZone: tz }),
+      store.buildSnapshot({ ...options, timeZone: tz }),
+    );
+  }
+  const kolkata = restored.buildSnapshot({ ...options, timeZone: "Asia/Kolkata" });
+  assert.equal(kolkata.hours[19], 200 + 30 + 50 + 110);
+  assert.equal(kolkata.hours[20], 200 + 30 + 50 + 140);
+});
+
+test("prune removes expired foldedKeys and foldedDigestsByDay entries while preserving in-window and retired dedup", () => {
+  const store = new TokenStatsStore({ maxFoldedKeys: 4, maxFoldedDigests: 100 });
+  const olderBatch = Array.from({ length: 12 }, (_, i) =>
+    call(`old-k-${i}`, NOW - 10 * DAY + i * 1_000, { sessionId: "s-old", output: 110 + i }),
+  );
+  const newerBatch = Array.from({ length: 12 }, (_, i) =>
+    call(`new-k-${i}`, NOW - 2 * DAY + i * 1_000, { sessionId: "s-new", output: 210 + i }),
+  );
+  assert.equal(store.ingestCalls([...olderBatch, ...newerBatch], NOW), true);
+  assert.equal(store.serialize().foldedKeys.length, 4);
+  assert.ok(store.serialize().foldedDigests.length >= 2);
+  assert.equal(store.ingestCalls([...olderBatch, ...newerBatch], NOW), false);
+
+  // At NOW + 175d, olderBatch (185d old) is past the 181d retention cutoff while newerBatch (177d old) is still retained.
+  const midFuture = NOW + 175 * DAY;
+  const midCutoff = (Math.floor(midFuture / DAY) - 181) * DAY;
+  assert.equal(store.ingestCalls([], midFuture), true);
+  const midState = store.serialize();
+  assert.ok(midState.foldedDigests.every(([day]) => day >= midCutoff));
+  assert.equal(midState.foldedDigests.some(([day]) => day < midCutoff), false);
+  assert.equal(store.ingestCalls(newerBatch, midFuture), false);
+  assert.equal(store.ingestCalls(olderBatch, midFuture), false);
+  assert.equal(store.buildSnapshot({ ...options, now: midFuture, range: "90d" }).allTime.calls, 24);
+
+  // At NOW + 200d, all active folded keys and digests are expired and pruned, while retired dedup and allTime remain exact.
+  const farFuture = NOW + 200 * DAY;
+  assert.equal(store.ingestCalls([], farFuture), true);
+  const farState = store.serialize();
+  assert.equal(farState.foldedKeys.length, 0);
+  assert.equal(farState.foldedDigests.length, 0);
+  assert.equal(farState.hourlyRollups.length, 0);
+  assert.equal(store.ingestCalls([...olderBatch, ...newerBatch], farFuture), false);
+  assert.equal(store.buildSnapshot({ ...options, now: farFuture, range: "90d" }).allTime.calls, 24);
+});
+
+test("backward-compatible load prunes expired foldedKeys and foldedDigests from existing v2 files", () => {
+  const oldHour = Date.parse("2026-11-26T10:00:00.000Z");
+  const expiredDay = (Math.floor(NOW / DAY) - 200) * DAY;
+  const activeDay = (Math.floor(NOW / DAY) - 10) * DAY;
+
+  const base = new TokenStatsStore({ maxFoldedKeys: 2, maxFoldedDigests: 100 });
+  base.ingestCalls([
+    call("active-1", activeDay + 1_000, { output: 120 }),
+    call("active-2", activeDay + 2_000, { output: 130 }),
+    call("active-3", activeDay + 3_000, { output: 140 }),
+    call("old-1", oldHour + 10 * 60_000, { output: 150, start: oldHour + 10 * 60_000 - 1_000 }),
+    call("old-2", oldHour + 40 * 60_000, { output: 250, start: oldHour + 40 * 60_000 - 1_000 }),
+  ], NOW);
+
+  const envelope = base.serializeEnvelope();
+  const payload = JSON.parse(brotliDecompressSync(Buffer.from(envelope.data, "base64")).toString("utf8")) as {
+    hourlyRollups: unknown[][];
+    foldedKeys: string[];
+    foldedKeyDays: number[];
+    foldedDigests: Array<[number, string]>;
+  };
+  payload.foldedKeys.unshift("expired-folded-key");
+  payload.foldedKeyDays.unshift(Math.floor(expiredDay / DAY));
+  const expiredBuf = Buffer.allocUnsafe(8);
+  expiredBuf.writeBigUInt64LE(0xdeadbeefcafebaben, 0);
+  payload.foldedDigests.unshift([expiredDay, expiredBuf.toString("base64")]);
+
+  const legacyEnvelope = {
+    ...envelope,
+    data: brotliCompressSync(JSON.stringify(payload)).toString("base64"),
+  };
+
+  const loaded = new TokenStatsStore({ maxFoldedKeys: 2, maxFoldedDigests: 100 });
+  assert.equal(loaded.hydrate(legacyEnvelope, NOW), true);
+  const state = loaded.serialize();
+  assert.equal(state.foldedKeys.includes("expired-folded-key"), false);
+  assert.equal(state.foldedDigests.some(([day]) => day === expiredDay), false);
+  assert.ok(state.foldedDigests.some(([day]) => day === activeDay));
+  assert.equal(loaded.ingestCalls([call("active-1", activeDay + 1_000, { output: 120 })], NOW), false);
+  assert.deepEqual(loaded.buildSnapshot({ ...options, range: "30d" }), base.buildSnapshot({ ...options, range: "30d" }));
+});
+
+
+test("equivalent nested coverage and directory entries reuse the snapshot cache", () => {
+  const store = new TokenStatsStore();
+  const coverage = { roots: [{ source: "codex" as const, path: "/logs", archived: false, files: 1, error: null }] };
+  const entries = [agent({ previousSessions: [{ provider: "codex", sessionId: "old", model: "old-model" }] })];
+  store.setCoverage(coverage);
+  store.updateDirectory(entries);
+  const snapshot = store.buildSnapshot(options);
+  store.setCoverage(structuredClone(coverage));
+  store.updateDirectory(structuredClone(entries));
+  assert.equal(store.buildSnapshot(options).daily, snapshot.daily);
+  store.updateDirectory([agent({ previousSessions: [{ provider: "codex", sessionId: "old", model: "new-model" }] })]);
+  const directoryChanged = store.buildSnapshot(options);
+  assert.notEqual(directoryChanged.daily, snapshot.daily);
+  store.setCoverage({ roots: [{ ...coverage.roots[0]!, files: 2 }] });
+  assert.notEqual(store.buildSnapshot(options).daily, directoryChanged.daily);
+});
+
+test("v2 fifth rollup field is ignored and removed when saving with a handed-off cursor", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "token-stats-v2-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const filePath = join(dir, "token-stats.json");
+  const store = new TokenStatsStore();
+  store.ingestCalls([call("old", NOW - 2 * DAY, { start: NOW - 2 * DAY - 1_333, output: 100 })], NOW);
+  const cursor = { version: 1, files: [], claudeCalls: [] };
+  const envelope = store.serializeEnvelope(cursor);
+  const packed = JSON.parse(brotliDecompressSync(Buffer.from(envelope.data, "base64")).toString());
+  packed.hourlyRollups[0].push([[0, [[75.018, 1]]]]);
+  await writeFile(filePath, JSON.stringify({ ...envelope, data: brotliCompressSync(JSON.stringify(packed)).toString("base64") }));
+
+  const loaded = new TokenStatsStore();
+  assert.deepEqual(await loaded.loadFromFile(filePath, NOW), cursor);
+  assert.equal(loaded.consumePendingRebuild(), false);
+  assert.equal(loaded.serialize().ingesterState, undefined);
+  assert.equal(loaded.buildSnapshot(options).records.fastest?.tps, 75);
+  await loaded.saveToFile(filePath, cursor);
+  assert.equal(loaded.serialize().ingesterState, undefined);
+  const saved = JSON.parse(await readFile(filePath, "utf8"));
+  const payload = JSON.parse(brotliDecompressSync(Buffer.from(saved.data, "base64")).toString());
+  assert.equal(payload.hourlyRollups[0].length, 4);
+  assert.deepEqual(payload.ingesterState, cursor);
+});
+
+test("fractional cold speed weights converge with one of nine calls after local midnight", () => {
+  const hour = Date.parse("2026-11-30T18:00:00Z");
+  const calls = Array.from({ length: 9 }, (_, index) => {
+    const at = hour + (index === 8 ? 35 : index) * 60_000;
+    return call(`fractional-${index}`, at, { start: at - 1_000, output: 100 + index });
+  });
+  const store = new TokenStatsStore();
+  store.ingestCalls(calls, NOW);
+  const snapshot = store.buildSnapshot({ ...options, timeZone: "Asia/Kolkata" });
+  assert.equal(snapshot.totals.calls, 1);
+  assert.equal(snapshot.previous.calls, 8);
+  assert.deepEqual(snapshot.speed, { p50: 100, p90: 100 });
+  assert.equal(snapshot.records.fastest?.tps, 108);
 });

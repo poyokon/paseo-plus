@@ -279,17 +279,19 @@ async function localExecutable(path: string, fallback: string): Promise<string> 
   }
 }
 
-function executeAgy(executable: string, args: string[], cwd: string, signal: AbortSignal) {
+function executeCli(executable: string, args: string[], cwd: string, signal: AbortSignal, input?: string, capture = true) {
   return new Promise<{ stdout: string; code: number | null; failure?: string }>((resolve) => {
-    const child = spawn(executable, args, { cwd, stdio: ["ignore", "pipe", "ignore"], signal, killSignal: "SIGKILL" });
+    const child = spawn(executable, args, { cwd, stdio: [input === undefined ? "ignore" : "pipe", capture ? "pipe" : "ignore", "ignore"], signal, killSignal: "SIGKILL" });
     const chunks: Buffer[] = [];
     let bytes = 0;
     let failure: string | undefined;
-    child.stdout.on("data", (chunk: Buffer) => {
+    child.stdin?.on("error", () => {});
+    child.stdin?.end(input);
+    child.stdout?.on("data", (chunk: Buffer) => {
       bytes += chunk.length;
       if (bytes > AGY_OUTPUT_LIMIT_BYTES) {
         failure = "output-limit";
-        child.stdout.destroy();
+        child.stdout?.destroy();
         child.kill("SIGKILL");
         return;
       }
@@ -297,30 +299,36 @@ function executeAgy(executable: string, args: string[], cwd: string, signal: Abo
     });
     child.once("error", (error: NodeJS.ErrnoException) => {
       failure = error.code ?? "process-error";
-      child.stdout.destroy();
+      child.stdout?.destroy();
     });
     child.once("close", (code) => resolve({ stdout: Buffer.concat(chunks).toString("utf8"), code, failure }));
   });
 }
+
+type CompletionEffort = "low" | "medium" | "high";
+const PROBE_TIMEOUT_MS = 90_000;
 
 type AntigravityOptions = { agyBinaryPath?: string; agyBrainRoot?: string };
 
 async function runAntigravity(
   model: string, prompt: string, signal: AbortSignal,
   { agyBinaryPath, agyBrainRoot = join(homedir(), ".gemini", "antigravity-cli", "brain") }: AntigravityOptions,
+  probeEffort?: CompletionEffort,
 ): Promise<string[]> {
   const executable = agyBinaryPath ?? await localExecutable(join(homedir(), ".local", "bin", "agy"), "agy");
   signal.throwIfAborted();
   const directory = await mkdtemp(join(tmpdir(), "paseo-next-prompt-agy-"));
-  const deadline = AbortSignal.timeout(AGY_PROCESS_TIMEOUT_MS);
+  const deadline = AbortSignal.timeout(probeEffort ? PROBE_TIMEOUT_MS + 2_000 : AGY_PROCESS_TIMEOUT_MS);
   const requestSignal = AbortSignal.any([signal, deadline]);
   let conversationId: string | undefined;
   try {
     requestSignal.throwIfAborted();
-    const effort = /-(low|medium|high|xhigh|max)$/.test(model) ? [] : ["--effort", "low"];
-    const { stdout, code, failure } = await executeAgy(executable, [
-      "--model", model, ...effort, "--disable-slash-commands", "--output-format", "json",
-      "--print-timeout", `${AGY_PRINT_TIMEOUT_SECONDS}s`, `--print=${prompt}`,
+    const suffix = /-(low|medium|high|xhigh|max)$/;
+    const effort = probeEffort ? ["--effort", probeEffort] : suffix.test(model) ? [] : ["--effort", "low"];
+    const selectedModel = probeEffort ? model.replace(suffix, "") : model;
+    const { stdout, code, failure } = await executeCli(executable, [
+      "--model", selectedModel, ...effort, "--disable-slash-commands", "--output-format", "json",
+      "--print-timeout", `${probeEffort ? PROBE_TIMEOUT_MS / 1000 : AGY_PRINT_TIMEOUT_SECONDS}s`, `--print=${prompt}`,
     ], directory, requestSignal);
     const result = antigravityResultSchema.safeParse(parseJson(stdout));
     if (result.success) conversationId = result.data.conversation_id;
@@ -337,7 +345,7 @@ async function runAntigravity(
     return [preferred ?? "", response ?? ""];
   } finally {
     if (conversationId) {
-      await executeAgy(executable, ["conversations", "clean", "--yes", conversationId], directory,
+      await executeCli(executable, ["conversations", "clean", "--yes", conversationId], directory,
         AbortSignal.timeout(AGY_CLEAN_TIMEOUT_MS)).catch(() => {});
       const brainRoot = resolve(agyBrainRoot);
       const conversationDirectory = resolve(brainRoot, conversationId);
@@ -349,39 +357,43 @@ async function runAntigravity(
   }
 }
 
-async function runCodex(model: string, prompt: string, signal: AbortSignal): Promise<string> {
-  const deadline = AbortSignal.timeout(CODEX_TIMEOUT_MS);
+function readCodexText(stdout: string): string {
+  let answer = "";
+  let completed = false;
+  for (const line of stdout.split("\n")) {
+    const event = parseJson(line) as { type?: unknown; item?: { type?: unknown; text?: unknown } } | null;
+    if (event?.type === "turn.failed") throw new PredictionError("Codex CLI probe failed.");
+    if (event?.type === "item.completed" && event.item?.type === "agent_message") {
+      if (typeof event.item.text === "string") answer = event.item.text;
+    }
+    if (event?.type === "turn.completed") completed = true;
+  }
+  if (!completed) throw new PredictionError("Codex CLI probe did not finish.");
+  return answer;
+}
+
+async function runCodex(
+  model: string, prompt: string, signal: AbortSignal, schema: Record<string, unknown> | null,
+  effort: CompletionEffort = "low",
+): Promise<string> {
+  const deadline = AbortSignal.timeout(schema ? CODEX_TIMEOUT_MS : PROBE_TIMEOUT_MS);
   const requestSignal = AbortSignal.any([signal, deadline]);
   const directory = await mkdtemp(join(tmpdir(), "paseo-next-prompt-"));
   try {
     const schemaFile = join(directory, "schema.json");
     const outputFile = join(directory, "output.json");
-    await writeFile(schemaFile, JSON.stringify(SUGGESTION_SCHEMA));
+    if (schema) await writeFile(schemaFile, JSON.stringify(schema));
     const executable = await localExecutable("/opt/homebrew/bin/codex", "codex");
     requestSignal.throwIfAborted();
-    await new Promise<void>((resolve, reject) => {
-      const child = spawn(executable, [
-        "exec", "--ephemeral", "--ignore-user-config", "--ignore-rules",
-        "--skip-git-repo-check", "-s", "read-only", "-m", model,
-        "-c", 'model_reasoning_effort="low"', "--color", "never",
-        "--output-schema", schemaFile, "-o", outputFile, "-",
-      ], {
-        cwd: directory,
-        stdio: ["pipe", "ignore", "ignore"],
-        signal: requestSignal,
-        killSignal: "SIGKILL",
-      });
-      let spawnError: NodeJS.ErrnoException | undefined;
-      child.once("error", (error) => { spawnError = error; });
-      child.stdin.on("error", () => {});
-      child.once("close", (code) => {
-        if (spawnError?.code === "ENOENT") reject(new PredictionError("Codex CLI was not found on the host."));
-        else if (spawnError || code !== 0) reject(new PredictionError("Codex CLI prediction failed."));
-        else resolve();
-      });
-      child.stdin.end(prompt);
-    });
-    return await readFile(outputFile, { encoding: "utf8", signal: requestSignal });
+    const { stdout, code, failure } = await executeCli(executable, [
+      "exec", "--ephemeral", "--ignore-user-config", "--ignore-rules",
+      "--skip-git-repo-check", "-s", "read-only", "-m", model,
+      "-c", `model_reasoning_effort="${effort}"`, "--color", "never",
+      ...(schema ? ["--output-schema", schemaFile, "-o", outputFile] : ["--json"]), "-",
+    ], directory, requestSignal, prompt, !schema);
+    if (failure === "ENOENT") throw new PredictionError("Codex CLI was not found on the host.");
+    if (failure || code !== 0) throw new PredictionError("Codex CLI prediction failed.");
+    return schema ? await readFile(outputFile, { encoding: "utf8", signal: requestSignal }) : readCodexText(stdout);
   } catch (error) {
     signal.throwIfAborted();
     if (deadline.aborted) throw new PredictionError("Codex CLI prediction timed out.");
@@ -393,6 +405,7 @@ async function runCodex(model: string, prompt: string, signal: AbortSignal): Pro
 
 async function runCompatible(
   settings: NextPromptSettingsValues, instruction: string, conversation: string, signal: AbortSignal,
+  probeEffort?: CompletionEffort,
 ): Promise<string> {
   let endpoint: URL;
   try {
@@ -404,22 +417,22 @@ async function runCompatible(
     throw new PredictionError("The OpenAI-compatible base URL must be an HTTP or HTTPS URL without credentials.");
   }
   endpoint.pathname = endpoint.pathname.replace(/\/+$/, "") + "/chat/completions";
-  const deadline = AbortSignal.timeout(API_TIMEOUT_MS);
+  const deadline = AbortSignal.timeout(probeEffort ? PROBE_TIMEOUT_MS : API_TIMEOUT_MS);
   const requestSignal = AbortSignal.any([signal, deadline]);
-  const body = {
+  const baseBody = {
     model: settings.model,
-    messages: [
+    messages: probeEffort ? [{ role: "user", content: instruction }] : [
       { role: "system", content: instruction },
       { role: "user", content: conversation },
     ],
   };
   const headers = { "Content-Type": "application/json" };
   const authorization = settings.apiKey.trim();
-  const request = (jsonMode: boolean) => {
+  const request = (extra: Record<string, unknown>) => {
     const options = {
       method: "POST",
       headers: authorization ? { ...headers, Authorization: `Bearer ${authorization}` } : headers,
-      body: JSON.stringify(jsonMode ? { ...body, response_format: { type: "json_object" } } : body),
+      body: JSON.stringify({ ...baseBody, ...extra }),
       redirect: "error" as const,
       signal: requestSignal as NonNullable<RequestInit["signal"]>,
     };
@@ -427,10 +440,14 @@ async function runCompatible(
   };
 
   try {
-    let response = await request(true);
-    if ([400, 415, 422, 501].includes(response.status)) {
+    const attempts: Record<string, unknown>[] = probeEffort
+      ? [{ temperature: 1, reasoning_effort: probeEffort }, { temperature: 1 }, {}]
+      : [{ response_format: { type: "json_object" } }, {}];
+    const retryStatuses = probeEffort ? [400, 422] : [400, 415, 422, 501];
+    let response = await request(attempts[0]);
+    for (let index = 1; index < attempts.length && retryStatuses.includes(response.status); index++) {
       await response.body?.cancel();
-      response = await request(false);
+      response = await request(attempts[index]);
     }
     if (!response.ok) {
       await response.body?.cancel();
@@ -438,12 +455,60 @@ async function runCompatible(
     }
     const text = await response.text();
     const decoded = completionSchema.safeParse(parseJson(text));
+    if (probeEffort && !decoded.success) throw new PredictionError("Invalid probe completion response.");
     return decoded.success ? decoded.data.choices[0].message.content : text;
   } catch (error) {
     signal.throwIfAborted();
     if (deadline.aborted) throw new PredictionError("OpenAI-compatible prediction timed out.");
     if (error instanceof PredictionError) throw error;
     throw new PredictionError("Could not read a response from the OpenAI-compatible prediction endpoint.");
+  }
+}
+
+export function extractJsonCandidates(text: string): unknown[] {
+  const parsed: unknown[] = [];
+  for (const candidate of jsonCandidates(text)) {
+    const value = parseJson(candidate);
+    if (value !== undefined) parsed.push(value);
+  }
+  return parsed;
+}
+
+export async function runStructuredCompletion(
+  instruction: string,
+  payload: string,
+  schema: Record<string, unknown>,
+  settings: NextPromptSettingsValues,
+  signal: AbortSignal,
+  antigravityOptions: AntigravityOptions = {},
+): Promise<string[]> {
+  signal.throwIfAborted();
+  if (!settings.model) throw new PredictionError("Set a prediction model in Next Prompt settings.");
+  const prompt = instruction + "\n\n" + payload;
+  switch (settings.backend) {
+    case "antigravity-cli":
+      return runAntigravity(settings.model, prompt, signal, antigravityOptions);
+    case "codex-cli":
+      return [await runCodex(settings.model, prompt, signal, schema)];
+    case "openai-compatible":
+      return [await runCompatible(settings, instruction, payload, signal)];
+  }
+}
+
+export async function runPlainCompletion(
+  prompt: string, settings: NextPromptSettingsValues, effort: CompletionEffort, signal: AbortSignal,
+  antigravityOptions: AntigravityOptions = {},
+): Promise<string> {
+  signal.throwIfAborted();
+  switch (settings.backend) {
+    case "antigravity-cli": {
+      const [, response] = await runAntigravity(settings.model, prompt, signal, antigravityOptions, effort);
+      return response;
+    }
+    case "codex-cli":
+      return runCodex(settings.model, prompt, signal, null, effort);
+    case "openai-compatible":
+      return runCompatible(settings, prompt, "", signal, effort);
   }
 }
 
@@ -461,19 +526,9 @@ export async function predictNextPrompts(
     stylePreference: redactConfiguredKey(redactSecrets(settings.customInstruction), apiKey),
     conversation: messages.map(({ role, text }) => ({ role, text: redactConfiguredKey(text, apiKey) })),
   });
-  const prompt = instruction + "\n\n" + conversation;
-  let responses: string[];
-  switch (settings.backend) {
-    case "antigravity-cli":
-      responses = await runAntigravity(settings.model, prompt, signal, antigravityOptions);
-      break;
-    case "codex-cli":
-      responses = [await runCodex(settings.model, prompt, signal)];
-      break;
-    case "openai-compatible":
-      responses = [await runCompatible(settings, instruction, conversation, signal)];
-      break;
-  }
+  const responses = await runStructuredCompletion(
+    instruction, conversation, SUGGESTION_SCHEMA, settings, signal, antigravityOptions,
+  );
   signal.throwIfAborted();
   for (const response of responses) {
     const suggestions = parseSuggestions(response, settings.maxSuggestions, apiKey);

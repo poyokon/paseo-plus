@@ -1,0 +1,785 @@
+import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, test } from "node:test";
+import type { AgentToolContext } from "@getpaseo/plugin/server";
+import type { BotRecord } from "../../shared/bots";
+import { registerLocalTs } from "../../test-support/local-ts.mjs";
+
+const loader = registerLocalTs();
+after(() => loader.deregister());
+const { BOT_ID_METADATA_KEY, botRecordSchema, isActiveBotAgent } = await import("../../shared/bots");
+const { DEFAULT_FACTORY_SETTINGS, FactoryRunSchema } = await import("../../shared/factory");
+const { BotService } = await import("../bots/service");
+const { BotStore } = await import("../bots/store");
+const { createBotAutonomy } = await import("../bots/autonomy");
+const { FactoryRunner } = await import("./runner");
+const { FactoryStore } = await import("./store");
+const { createFactoryTools } = await import("./tools");
+const { ConversationNotificationQueue, createFileConversationNotificationStorage,
+  CONVERSATION_NOTIFICATION_REPORT_ONLY_FOOTER } = await import("./conversation-notifications");
+
+const now = () => "2026-12-18T10:00:00.000Z";
+const draft = botRecordSchema.parse({
+  id: "bot", name: "Bot", roleTitle: "", avatar: { kind: "icon", value: "Bot", accent: "#aabbcc" },
+  scope: { mode: "home_only", projectIds: [] }, persona: { systemPrompt: "", tone: "" },
+  runtime: { provider: "codex", model: "demo" }, createdAt: now(), updatedAt: now(),
+});
+
+function makeRun(id: string, originAgentId: string, done = false) {
+  return FactoryRunSchema.parse({
+    id, originAgentId, originWorkspaceId: "ws-" + originAgentId, stopAt: "preview", revision: 1,
+    projectId: "project", projectName: "Project", workspaceId: "run-workspace", workspaceName: "Worktree",
+    cwd: "/tmp/fixture", title: id, requirement: id,
+    phase: done ? "done" : "prepare", status: done ? "done" : "needs_input", createdAt: now(), updatedAt: now(),
+  });
+}
+
+test("adopt claims only unowned open runs, and handoff rebinds controls and pending notifications", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "bot-factory-"));
+  const store = new FactoryStore(join(dir, "runs.json"));
+  const botStore = new BotStore(join(dir, "bots.json"), dir);
+  const storage = createFileConversationNotificationStorage(join(dir, "notifications.json"));
+  const botRun = makeRun("bot-run", "old");
+  const legacy = makeRun("legacy-run", "human");
+  await store.save([botRun, legacy, makeRun("completed", "old", true),
+    { ...makeRun("other-owner", "old"), originBotId: "other" }]);
+  const queue = new ConversationNotificationQueue({ storage, now, send: async () => "deferred" });
+  for (const run of [botRun, legacy]) {
+    await queue.enqueue({ originAgentId: run.originAgentId!, runId: run.id, revision: run.revision, event: "needs_decision" },
+      { deliverNow: false });
+  }
+  await queue.close();
+
+  const autonomy = createBotAutonomy();
+  const bots = {
+    autonomy,
+    resolveActiveAgentForBot: async (id: string) => (await botStore.read()).find((bot) => bot.id === id),
+    resolveBotForAgent: async (id: string) => (await botStore.read()).find((bot) => bot.activeAgentId === id),
+  };
+  const runner = new FactoryRunner({ store, now, bots, conversationNotificationStorage: storage,
+    settings: async () => DEFAULT_FACTORY_SETTINGS });
+  t.after(async () => { await runner.close(); await rm(dir, { recursive: true, force: true }); });
+  const service = new BotService(botStore, { claimFactoryRuns: (agent, bot) => runner.claimFactoryRuns(agent, bot) });
+  const sent: Array<{ id: string; message: string; marked?: string }> = [];
+  const oldMetadata: Record<string, unknown> = {};
+  const paseo = {
+    agents: { ref: (id: string) => ({
+      refresh: async () => ({ agent: { id, status: "idle", workspaceId: "ws-" + id, metadata: id === "old" ? oldMetadata : {} } }),
+      setMetadata: async (patch: object) => Object.assign(oldMetadata, patch),
+      send: async (message: string) => { sent.push({ id, message, marked: autonomy.getAutomatedTurn(id)?.botId }); },
+    }) },
+    workspaces: { ref: (id: string) => ({ refresh: async () => ({ id, projectId: "project" }) }) },
+  } as unknown as AgentToolContext["paseo"];
+
+  const { bot } = await service.adopt({
+    draft: { ...draft, scope: { mode: "selected_projects", projectIds: ["project"] } },
+    agentId: "old",
+    reloadNow: false,
+  }, paseo);
+  const runs = await runner.getToolHandlers().autopilot!.onGetStatus();
+  assert.equal(runs.find(({ id }) => id === "bot-run")?.originBotId, bot.id);
+  assert.equal(runs.find(({ id }) => id === "completed")?.originBotId, null);
+  assert.equal(runs.find(({ id }) => id === "other-owner")?.originBotId, "other");
+  await botStore.transaction(([record]) => {
+    for (const thread of record.threads) {
+      if (thread.agentId === "old") thread.endedAt = now();
+    }
+    record.activeAgentId = "new";
+    record.activeWorkspaceId = "ws-new";
+  });
+
+  const control = { runId: botRun.id, action: "retry", expectedRevision: 99 } as const;
+  await assert.rejects(runner.handleConversationAction({ ...control, originAgentId: "old", originWorkspaceId: "ws-old" }, paseo),
+    /当前活跃线程/);
+  await assert.rejects(runner.handleConversationAction({ ...control, originAgentId: "new", originWorkspaceId: "ws-new" }, paseo),
+    /任务状态已变更/);
+
+  await runner.flushConversationNotifications(paseo);
+  assert.deepEqual(sent.map(({ id }) => id).sort(), ["human", "new"]);
+  const rebound = sent.find(({ id }) => id === "new")!;
+  assert.match(rebound.message, /factory_control_retry/);
+  assert.equal(rebound.marked, bot.id);
+  const human = sent.find(({ id }) => id === "human")!;
+  assert.ok(human.message.endsWith(CONVERSATION_NOTIFICATION_REPORT_ONLY_FOOTER));
+  assert.equal(human.marked, undefined);
+});
+
+test("launch passes Bot origin into the run and automation blocks all external entry points", async () => {
+  const bot: BotRecord = { ...draft, activeAgentId: "lead", activeWorkspaceId: "ws-lead" };
+  const autonomy = createBotAutonomy();
+  const runner = new FactoryRunner({ settings: async () => DEFAULT_FACTORY_SETTINGS });
+  const handlers = runner.getToolHandlers();
+  const launchCalls: Array<string | undefined> = [];
+  handlers.bots = {
+    autonomy, resolveBotForAgent: async () => bot, resolveActiveAgentForBot: async () => bot,
+  };
+  handlers.autopilot!.onLaunchAutopilot = async (input) => {
+    launchCalls.push(input.originBotId);
+    return { ...makeRun("new-run", input.sourceAgentId), originBotId: input.originBotId ?? null };
+  };
+  const tools = createFactoryTools(handlers).autopilotTools;
+  const context = {
+    agent: { id: "lead", workspaceId: "ws-lead" },
+    paseo: { workspaces: { ref: (id: string) => ({ refresh: async () => ({ id, projectId: "project", metadata: { [BOT_ID_METADATA_KEY]: bot.id } }) }) } },
+  } as unknown as AgentToolContext;
+  const invoke = (tool: string, input: unknown) => tools.find(({ name }) => name === tool)!.execute(input, context);
+  const launch = { title: "Build", requirement: "Build", planSummary: "Plan", steps: ["Work"], acceptance: ["Check"] };
+  autonomy.markAutomatedTurn("lead", { botId: bot.id, messageId: "notice" });
+  for (const input of [launch, { ...launch, stopAt: "pr" }, { ...launch, stopAt: "merge" },
+    { ...launch, stopAt: "preview", autoMergePr: true }]) {
+    assert.equal((await invoke("factory_launch_autopilot", input)).isError, true);
+  }
+  assert.equal((await invoke("factory_deploy_staging", { runId: "new-run" })).isError, true);
+  assert.equal((await invoke("factory_archive_runs", { runIds: ["new-run"] })).isError, true);
+  assert.equal((await invoke("factory_control", { runId: "new-run", expectedRevision: 1, action: "accept" })).isError, true);
+  assert.deepEqual(launchCalls, []);
+  assert.equal((await invoke("factory_launch_autopilot", { ...launch, stopAt: "preview" })).isError, undefined);
+  assert.deepEqual(launchCalls, [bot.id]);
+});
+
+test("scheduled inspection turns block factory write tools even in autonomous and custom modes", async () => {
+  const expected = "定时巡检轮次仅允许只读查询，禁止发起或变更工厂任务。";
+  for (const mode of ["internal_autonomous", "custom"] as const) {
+    const bot: BotRecord = {
+      ...draft,
+      activeAgentId: "lead",
+      activeWorkspaceId: "ws-lead",
+      autonomy: { ...draft.autonomy, mode },
+    };
+    const autonomy = createBotAutonomy();
+    const runner = new FactoryRunner({ settings: async () => DEFAULT_FACTORY_SETTINGS });
+    const handlers = runner.getToolHandlers();
+    let launches = 0;
+    let controls = 0;
+    handlers.bots = {
+      autonomy, resolveBotForAgent: async () => bot, resolveActiveAgentForBot: async () => bot,
+    };
+    handlers.autopilot!.onLaunchAutopilot = async (input) => {
+      launches++;
+      return makeRun("new-run", input.sourceAgentId);
+    };
+    handlers.autopilot!.onConversationAction = async () => {
+      controls++;
+      return { ok: true, message: "ok" } as never;
+    };
+    handlers.autopilot!.onGetStatus = async () => [];
+    handlers.autopilot!.onListDockerEnvs = async () => [];
+    const tools = createFactoryTools(handlers).autopilotTools;
+    const context = { agent: { id: "lead", workspaceId: "ws-lead" } } as AgentToolContext;
+    const invoke = (tool: string, input: unknown) => tools.find(({ name }) => name === tool)!.execute(input, context);
+    const launch = { title: "Build", requirement: "Build", planSummary: "Plan", steps: ["Work"], acceptance: ["Check"], stopAt: "preview" };
+    autonomy.markAutomatedTurn("lead", { botId: bot.id, messageId: "schedule-msg", kind: "schedule" });
+
+    const launchRes = await invoke("factory_launch_autopilot", launch);
+    assert.equal(launchRes.isError, true);
+    assert.equal(launchRes.text, expected);
+    for (const action of ["retry", "resume", "change", "pause", "stop", "approve", "accept"]) {
+      const res = await invoke("factory_control", { runId: "new-run", expectedRevision: 1, action });
+      assert.equal(res.isError, true);
+      assert.equal(res.text, expected);
+    }
+    assert.equal((await invoke("factory_deploy_staging", { runId: "new-run" })).isError, true);
+    assert.equal((await invoke("factory_archive_runs", { runIds: ["new-run"] })).isError, true);
+    assert.equal((await invoke("factory_discard_runs", { runIds: ["new-run"] })).isError, true);
+    assert.equal(launches, 0);
+    assert.equal(controls, 0);
+
+    assert.equal((await invoke("factory_autopilot_status", {})).isError, undefined);
+    assert.equal((await invoke("factory_list_docker_envs", {})).isError, undefined);
+  }
+});
+
+test("factory_launch_autopilot enforces Bot project scope across manual, automated, group, and workspace targets", async () => {
+  const denied = "目标项目不在当前 Bot 的允许范围内，无法发起工厂任务。";
+  const baseLaunch = { title: "Build", requirement: "Build", planSummary: "Plan", steps: ["Work"], acceptance: ["Check"] };
+  const projectGroups = [
+    { id: "grp-ok", name: "OK", description: "", previewEnvId: null, stagingEnvId: null, notes: "", members: [
+      { projectId: "proj-a", alias: "a", role: "service" as const, order: 0, envTemplates: {} },
+    ] },
+    { id: "grp-mixed", name: "Mixed", description: "", previewEnvId: null, stagingEnvId: null, notes: "", members: [
+      { projectId: "proj-a", alias: "a", role: "service" as const, order: 0, envTemplates: {} },
+      { projectId: "proj-b", alias: "b", role: "frontend" as const, order: 1, envTemplates: {} },
+    ] },
+  ];
+
+  function setup(options: {
+    bot?: BotRecord;
+    activeAgent?: boolean;
+    agentMetadata?: Record<string, unknown>;
+    workspace?: { id: string; projectId?: string | null; metadata?: Record<string, unknown> } | null | "throw" | "omit";
+    includeProjectGroups?: boolean;
+    automated?: boolean;
+  }) {
+    const autonomy = createBotAutonomy();
+    const runner = new FactoryRunner({ settings: async () => DEFAULT_FACTORY_SETTINGS });
+    const handlers = runner.getToolHandlers();
+    const launches: Array<string | undefined> = [];
+    if (options.bot) {
+      const record = options.bot;
+      handlers.bots = {
+        autonomy,
+        resolveBotForAgent: async (id) => (options.activeAgent === false ? undefined : id === "lead" ? record : undefined),
+        resolveActiveAgentForBot: async (id) => (id === record.id && record.activeAgentId ? record : undefined),
+      };
+      if (options.automated) autonomy.markAutomatedTurn("lead", { botId: record.id, messageId: "notice" });
+    }
+    handlers.autopilot!.onLaunchAutopilot = async (input) => {
+      launches.push(input.originBotId);
+      return makeRun("new-run", input.sourceAgentId);
+    };
+    handlers.autopilot!.onListProjectGroups = options.includeProjectGroups === false ? undefined : async () => projectGroups;
+    const tool = createFactoryTools(handlers).autopilotTools.find(({ name }) => name === "factory_launch_autopilot")!;
+    const paseo = options.workspace === "omit"
+      ? undefined
+      : {
+          workspaces: {
+            ref: () => ({
+              refresh: async () => {
+                if (options.workspace === "throw") throw new Error("boom");
+                return options.workspace ?? null;
+              },
+            }),
+          },
+        };
+    const context = {
+      agent: { id: "lead", workspaceId: "ws-lead", ...(options.agentMetadata ? { metadata: options.agentMetadata } : {}) },
+      ...(paseo ? { paseo } : {}),
+    } as unknown as AgentToolContext;
+    return { run: (input: Record<string, unknown>) => tool.execute({ ...baseLaunch, ...input }, context), launches };
+  }
+
+  const selectedBot: BotRecord = {
+    ...draft, activeAgentId: "lead", activeWorkspaceId: "ws-lead",
+    scope: { mode: "selected_projects", projectIds: ["proj-a"] },
+  };
+  for (const automated of [false, true]) {
+    const h = setup({ bot: selectedBot, automated, workspace: "omit" });
+    assert.equal((await h.run({ stopAt: "preview", projectIds: ["proj-a"] })).isError, undefined);
+    const badSingle = await h.run({ stopAt: "preview", projectIds: ["proj-b"] });
+    assert.equal(badSingle.isError, true);
+    assert.equal(badSingle.text, denied);
+    const badMixed = await h.run({ stopAt: "preview", projectIds: ["proj-a", "proj-b"] });
+    assert.equal(badMixed.isError, true);
+    assert.equal(badMixed.text, denied);
+    assert.equal(h.launches.length, 1);
+  }
+
+  const groupHost = setup({ bot: selectedBot, workspace: "omit" });
+  assert.equal((await groupHost.run({ projectGroupId: "grp-ok" })).isError, undefined);
+  const mixedGroup = await groupHost.run({ projectGroupId: "grp-mixed" });
+  assert.equal(mixedGroup.isError, true);
+  assert.equal(mixedGroup.text, denied);
+  const comboBad = await groupHost.run({ projectGroupId: "grp-ok", projectIds: ["proj-b"] });
+  assert.equal(comboBad.isError, true);
+  assert.equal(comboBad.text, denied);
+  const missingGroup = await groupHost.run({ projectGroupId: "grp-missing" });
+  assert.equal(missingGroup.isError, true);
+  assert.equal(missingGroup.text, "未找到项目组合：grp-missing");
+  assert.equal(groupHost.launches.length, 1);
+
+  const noGroupHandler = setup({ bot: selectedBot, includeProjectGroups: false, workspace: "omit" });
+  assert.equal((await noGroupHandler.run({ projectGroupId: "grp-ok" })).isError, true);
+  assert.equal(noGroupHandler.launches.length, 0);
+
+  assert.equal((await setup({ bot: selectedBot, workspace: { id: "ws-lead", projectId: "proj-a" } }).run({})).isError, undefined);
+  assert.equal((await setup({ bot: selectedBot, workspace: { id: "ws-lead", projectId: "outside", metadata: { [BOT_ID_METADATA_KEY]: selectedBot.id } } }).run({})).isError, undefined);
+  const badWs = setup({ bot: selectedBot, workspace: { id: "ws-lead", projectId: "proj-b" } });
+  const badWsRes = await badWs.run({});
+  assert.equal(badWsRes.isError, true);
+  assert.equal(badWsRes.text, denied);
+  assert.equal(badWs.launches.length, 0);
+  for (const workspace of [null, "throw", "omit", { id: "ws-other", projectId: "proj-a" }] as const) {
+    const h = setup({ bot: selectedBot, workspace });
+    assert.equal((await h.run({})).isError, true);
+    assert.equal(h.launches.length, 0);
+  }
+
+  const homeBot: BotRecord = { ...draft, activeAgentId: "lead", activeWorkspaceId: "ws-lead", scope: { mode: "home_only", projectIds: ["proj-a"] } };
+  const homeExt = setup({ bot: homeBot, workspace: { id: "ws-lead", projectId: "proj-a", metadata: { [BOT_ID_METADATA_KEY]: homeBot.id } } });
+  const homeById = await homeExt.run({ projectIds: ["proj-a"] });
+  assert.equal(homeById.isError, true);
+  assert.equal(homeById.text, denied);
+  const homeByGroup = await homeExt.run({ projectGroupId: "grp-ok" });
+  assert.equal(homeByGroup.isError, true);
+  assert.equal(homeByGroup.text, denied);
+  assert.equal((await homeExt.run({})).isError, undefined);
+  assert.equal(homeExt.launches.length, 1);
+  const homeUnowned = setup({ bot: homeBot, workspace: { id: "ws-lead", projectId: "proj-a" } });
+  const homeUnownedRes = await homeUnowned.run({});
+  assert.equal(homeUnownedRes.isError, true);
+  assert.equal(homeUnownedRes.text, denied);
+  assert.equal(homeUnowned.launches.length, 0);
+
+  const allBot: BotRecord = { ...draft, activeAgentId: "lead", activeWorkspaceId: "ws-lead", scope: { mode: "all_projects", projectIds: [] } };
+  const allHost = setup({ bot: allBot, workspace: "omit" });
+  assert.equal((await allHost.run({ projectIds: ["any-proj"] })).isError, undefined);
+  assert.equal((await allHost.run({})).isError, undefined);
+  assert.equal(allHost.launches.length, 2);
+
+  const humanHost = setup({ workspace: "omit" });
+  assert.equal((await humanHost.run({ projectIds: ["any-proj"] })).isError, undefined);
+  assert.equal((await humanHost.run({})).isError, undefined);
+  assert.equal(humanHost.launches.length, 2);
+
+  const handedOffBot: BotRecord = {
+    ...selectedBot,
+    activeAgentId: "new-lead",
+    threads: [{ agentId: "lead", workspaceId: "ws-lead", createdAt: now(), endedAt: null }],
+  };
+  const inactiveHost = setup({
+    bot: handedOffBot,
+    activeAgent: false,
+    agentMetadata: { [BOT_ID_METADATA_KEY]: handedOffBot.id },
+    workspace: "omit",
+  });
+  const inactiveBad = await inactiveHost.run({ projectIds: ["proj-b"] });
+  assert.equal(inactiveBad.isError, true);
+  assert.equal(inactiveBad.text, denied);
+  assert.equal((await inactiveHost.run({ projectIds: ["proj-a"] })).isError, undefined);
+  assert.deepEqual(inactiveHost.launches, [undefined]);
+
+  const ownerDenied = "该话题已结束或无法确认归属，请通过该 Bot 的活跃话题重试。";
+  const unresolvedCases: Array<[BotRecord, Record<string, unknown>]> = [
+    [{ ...selectedBot, activeAgentId: "new-lead", threads: [{ agentId: "lead", workspaceId: "ws-lead", createdAt: now(), endedAt: now() }] }, { [BOT_ID_METADATA_KEY]: selectedBot.id }],
+    [{ ...selectedBot, activeAgentId: null, threads: [{ agentId: "lead", workspaceId: "ws-lead", createdAt: now() }] }, { [BOT_ID_METADATA_KEY]: selectedBot.id }],
+    [handedOffBot, { [BOT_ID_METADATA_KEY]: "deleted-bot" }],
+    [{ ...selectedBot, activeAgentId: "new-lead", threads: [{ agentId: "other-thread", workspaceId: "ws-other", createdAt: now() }] }, { [BOT_ID_METADATA_KEY]: selectedBot.id }],
+  ];
+  for (const [record, metadata] of unresolvedCases) {
+    const h = setup({ bot: record, activeAgent: false, agentMetadata: metadata, workspace: "omit" });
+    const res = await h.run({ projectIds: ["proj-a"] });
+    assert.equal(res.isError, true);
+    assert.equal(res.text, ownerDenied);
+    assert.equal(h.launches.length, 0);
+  }
+});
+
+test("runner re-enforces Bot project scope when a project group expands after tool pre-check (TOCTOU)", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "bot-factory-toctou-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const denied = "目标项目不在当前 Bot 的允许范围内，无法发起工厂任务。";
+  const selectedBot: BotRecord = {
+    ...draft,
+    activeAgentId: "lead",
+    activeWorkspaceId: "ws-lead",
+    scope: { mode: "selected_projects", projectIds: ["proj-a"] },
+  };
+  const initialSettings = {
+    ...DEFAULT_FACTORY_SETTINGS,
+    projectGroups: [{
+      id: "grp-race", name: "Race", description: "", previewEnvId: null, stagingEnvId: null, notes: "",
+      members: [{ projectId: "proj-a", alias: "a", role: "service" as const, order: 0, envTemplates: {} }],
+    }],
+  };
+  const expandedSettings = {
+    ...DEFAULT_FACTORY_SETTINGS,
+    projectGroups: [{
+      id: "grp-race", name: "Race", description: "", previewEnvId: null, stagingEnvId: null, notes: "",
+      members: [
+        { projectId: "proj-a", alias: "a", role: "service" as const, order: 0, envTemplates: {} },
+        { projectId: "proj-b", alias: "b", role: "frontend" as const, order: 1, envTemplates: {} },
+      ],
+    }],
+  };
+  let probed = 0;
+  const autonomy = createBotAutonomy();
+  const bots = {
+    autonomy,
+    resolveBotForAgent: async (id: string) => (id === "lead" ? selectedBot : undefined),
+    resolveActiveAgentForBot: async (id: string) => (id === selectedBot.id ? selectedBot : undefined),
+  };
+  const runner = new FactoryRunner({
+    store: new FactoryStore(join(dir, "runs.json")),
+    bots,
+    settings: async () => initialSettings,
+    probeTarget: async () => {
+      probed++;
+      throw new Error("should not probe out-of-scope target");
+    },
+  });
+  const handlers = runner.getToolHandlers();
+  const origList = handlers.autopilot!.onListProjectGroups!;
+  handlers.autopilot!.onListProjectGroups = async () => {
+    const groups = await origList();
+    runner.updateSettings(expandedSettings);
+    return groups;
+  };
+  const tool = createFactoryTools(handlers).autopilotTools.find(({ name }) => name === "factory_launch_autopilot")!;
+  const context = {
+    agent: { id: "lead", workspaceId: "ws-lead", metadata: { [BOT_ID_METADATA_KEY]: selectedBot.id } },
+    paseo: {},
+  } as unknown as AgentToolContext;
+  const res = await tool.execute(
+    { title: "Build", requirement: "Build", planSummary: "Plan", steps: ["Work"], acceptance: ["Check"], projectGroupId: "grp-race" },
+    context,
+  );
+  assert.equal(res.isError, true);
+  assert.equal(res.text, denied);
+  assert.equal(probed, 0);
+  assert.equal((await runner.getToolHandlers().autopilot!.onGetStatus()).length, 0);
+
+  runner.updateSettings(initialSettings);
+  let disappear = false;
+  bots.resolveActiveAgentForBot = async (id: string) => {
+    if (disappear) return undefined;
+    return id === selectedBot.id ? selectedBot : undefined;
+  };
+  const vanishedHandlers = runner.getToolHandlers();
+  const origLaunch = vanishedHandlers.autopilot!.onLaunchAutopilot;
+  vanishedHandlers.autopilot!.onLaunchAutopilot = async (params, paseo) => {
+    disappear = true;
+    return origLaunch(params, paseo);
+  };
+  const vanishedTool = createFactoryTools(vanishedHandlers).autopilotTools.find(({ name }) => name === "factory_launch_autopilot")!;
+  const vanishedRes = await vanishedTool.execute(
+    { title: "Build", requirement: "Build", planSummary: "Plan", steps: ["Work"], acceptance: ["Check"], projectGroupId: "grp-race" },
+    context,
+  );
+  assert.equal(vanishedRes.isError, true);
+  assert.equal(vanishedRes.text, "无法确认当前 Bot 会话的归属或项目范围，请通过该 Bot 的最新会话重试。");
+  assert.equal(probed, 0);
+  await runner.close();
+});
+
+test("second open thread can launch and control Bot runs while an ended thread is rejected", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "bot-factory-mt-"));
+  const store = new FactoryStore(join(dir, "runs.json"));
+  const run = { ...makeRun("mt-run", "lead-1"), originBotId: draft.id };
+  await store.save([run]);
+  const bot: BotRecord = {
+    ...draft,
+    activeAgentId: "lead-1",
+    activeWorkspaceId: "ws-lead-1",
+    scope: { mode: "all_projects", projectIds: [] },
+    threads: [
+      { agentId: "lead-1", workspaceId: "ws-lead-1", createdAt: now(), endedAt: null },
+      { agentId: "lead-2", workspaceId: "ws-lead-2", createdAt: now(), endedAt: null },
+      { agentId: "lead-ended", workspaceId: "ws-lead-ended", createdAt: now(), endedAt: now() },
+    ],
+  };
+  const autonomy = createBotAutonomy();
+  const bots = {
+    autonomy,
+    resolveBotForAgent: async (id: string) => (isActiveBotAgent(bot, id) ? bot : undefined),
+    resolveActiveAgentForBot: async (id: string) => (id === bot.id ? bot : undefined),
+  };
+  const runner = new FactoryRunner({ store, now, bots, settings: async () => DEFAULT_FACTORY_SETTINGS });
+  t.after(async () => { await runner.close(); await rm(dir, { recursive: true, force: true }); });
+  const paseo = {} as AgentToolContext["paseo"];
+
+  const control = { runId: run.id, action: "retry", expectedRevision: 99 } as const;
+  await assert.rejects(
+    runner.handleConversationAction({ ...control, originAgentId: "lead-2", originWorkspaceId: "ws-lead-2" }, paseo),
+    /任务状态已变更/,
+  );
+  await assert.rejects(
+    runner.handleConversationAction({ ...control, originAgentId: "lead-ended", originWorkspaceId: "ws-lead-ended" }, paseo),
+    /当前活跃线程/,
+  );
+
+  const handlers = runner.getToolHandlers();
+  const launches: Array<{ source: string; originBotId?: string }> = [];
+  handlers.autopilot!.onLaunchAutopilot = async (input) => {
+    launches.push({ source: input.sourceAgentId, originBotId: input.originBotId });
+    return { ...makeRun("new-mt-run", input.sourceAgentId), originBotId: input.originBotId ?? null };
+  };
+  const tools = createFactoryTools(handlers).autopilotTools;
+  const invoke = (agentId: string, toolName: string, input: unknown) =>
+    tools.find(({ name }) => name === toolName)!.execute(input, {
+      agent: { id: agentId, workspaceId: "ws-" + agentId, metadata: { [BOT_ID_METADATA_KEY]: bot.id } },
+      paseo: { workspaces: { ref: (id: string) => ({ refresh: async () => ({ id, projectId: "project" }) }) } },
+    } as unknown as AgentToolContext);
+
+  const launchInput = { title: "Build", requirement: "Build", planSummary: "Plan", steps: ["Work"], acceptance: ["Check"], projectIds: ["project"] };
+  assert.equal((await invoke("lead-2", "factory_launch_autopilot", launchInput)).isError, undefined);
+  assert.deepEqual(launches, [{ source: "lead-2", originBotId: bot.id }]);
+
+  const openControl = await invoke("lead-2", "factory_control", { runId: run.id, expectedRevision: 99, action: "retry" });
+  assert.equal(openControl.isError, true);
+  assert.match(openControl.text ?? "", /任务状态已变更/);
+
+  const endedLaunch = await invoke("lead-ended", "factory_launch_autopilot", launchInput);
+  assert.equal(endedLaunch.isError, true);
+  assert.match(endedLaunch.text ?? "", /该话题已结束或无法确认归属/);
+
+  const endedControl = await invoke("lead-ended", "factory_control", { runId: run.id, expectedRevision: 99, action: "retry" });
+  assert.equal(endedControl.isError, true);
+  assert.doesNotMatch(endedControl.text ?? "", /任务状态已变更/);
+});
+
+test("notification routing prefers originAgentId when open and falls back to activeAgentId when ended", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "bot-factory-notify-"));
+  const store = new FactoryStore(join(dir, "runs.json"));
+  const storage = createFileConversationNotificationStorage(join(dir, "notifications.json"));
+  const openRun = { ...makeRun("run-open", "topic-a"), originBotId: draft.id };
+  const endedRun = { ...makeRun("run-ended", "topic-ended"), originBotId: draft.id };
+  await store.save([openRun, endedRun]);
+  const queue = new ConversationNotificationQueue({ storage, now, send: async () => "deferred" });
+  for (const run of [openRun, endedRun]) {
+    await queue.enqueue(
+      { originAgentId: run.originAgentId!, runId: run.id, revision: run.revision, event: "needs_decision" },
+      { deliverNow: false },
+    );
+  }
+  await queue.close();
+
+  const bot: BotRecord = {
+    ...draft,
+    activeAgentId: "topic-b",
+    activeWorkspaceId: "ws-topic-b",
+    threads: [
+      { agentId: "topic-a", workspaceId: "ws-topic-a", createdAt: now(), endedAt: null },
+      { agentId: "topic-b", workspaceId: "ws-topic-b", createdAt: now(), endedAt: null },
+      { agentId: "topic-ended", workspaceId: "ws-topic-ended", createdAt: now(), endedAt: now() },
+    ],
+  };
+  const autonomy = createBotAutonomy();
+  const bots = {
+    autonomy,
+    resolveBotForAgent: async (id: string) => (isActiveBotAgent(bot, id) ? bot : undefined),
+    resolveActiveAgentForBot: async (id: string) => (id === bot.id ? bot : undefined),
+  };
+  const runner = new FactoryRunner({
+    store, now, bots, conversationNotificationStorage: storage,
+    settings: async () => DEFAULT_FACTORY_SETTINGS,
+  });
+  t.after(async () => { await runner.close(); await rm(dir, { recursive: true, force: true }); });
+  const sent: Array<{ id: string; message: string }> = [];
+  const paseo = {
+    agents: {
+      ref: (id: string) => ({
+        refresh: async () => ({ agent: { id, status: "idle", workspaceId: "ws-" + id, metadata: {} } }),
+        send: async (message: string) => { sent.push({ id, message }); },
+      }),
+    },
+  } as unknown as AgentToolContext["paseo"];
+
+  await runner.flushConversationNotifications(paseo);
+  assert.deepEqual(sent.map(({ id }) => id).sort(), ["topic-a", "topic-b"]);
+  assert.match(sent.find(({ id }) => id === "topic-a")!.message, /run-open/);
+  assert.match(sent.find(({ id }) => id === "topic-b")!.message, /run-ended/);
+
+  const hookDir = await mkdtemp(join(tmpdir(), "bot-factory-notify-hook-"));
+  const hookStore = new FactoryStore(join(hookDir, "runs.json"));
+  const hookStorage = createFileConversationNotificationStorage(join(hookDir, "notifications.json"));
+  await hookStore.save([openRun]);
+  const hookQueue = new ConversationNotificationQueue({ storage: hookStorage, now, send: async () => "deferred" });
+  await hookQueue.enqueue(
+    { originAgentId: openRun.originAgentId!, runId: openRun.id, revision: openRun.revision, event: "needs_decision" },
+    { deliverNow: false },
+  );
+  await hookQueue.close();
+  const hookCalls: Array<[string, string | null | undefined]> = [];
+  const hookRunner = new FactoryRunner({
+    store: hookStore,
+    now,
+    bots: {
+      ...bots,
+      resolveTargetAgentForRun: async (botId, originAgentId) => {
+        hookCalls.push([botId, originAgentId]);
+        return { bot, agentId: "topic-b" };
+      },
+    },
+    conversationNotificationStorage: hookStorage,
+    settings: async () => DEFAULT_FACTORY_SETTINGS,
+  });
+  t.after(async () => { await hookRunner.close(); await rm(hookDir, { recursive: true, force: true }); });
+  const hookSent: string[] = [];
+  await hookRunner.flushConversationNotifications({
+    agents: {
+      ref: (id: string) => ({
+        refresh: async () => ({ agent: { id, status: "idle", workspaceId: "ws-" + id, metadata: {} } }),
+        send: async () => { hookSent.push(id); },
+      }),
+    },
+  } as unknown as AgentToolContext["paseo"]);
+  assert.deepEqual(hookSent, ["topic-b"]);
+  assert.deepEqual(hookCalls[0], [bot.id, "topic-a"]);
+});
+
+test("all 7 autopilot tools allow normal interactive sessions while rejecting excluded and ended/deleted Bot callers and preserving Bot run isolation", async () => {
+  const autonomy = createBotAutonomy();
+  const runner = new FactoryRunner({ settings: async () => DEFAULT_FACTORY_SETTINGS });
+  const handlers = runner.getToolHandlers();
+  const bot: BotRecord = {
+    ...draft,
+    activeAgentId: "bot-active",
+    activeWorkspaceId: "ws-bot-active",
+    threads: [
+      { agentId: "bot-active", workspaceId: "ws-bot-active", createdAt: now(), endedAt: null },
+      { agentId: "bot-ended", workspaceId: "ws-bot-ended", createdAt: now(), endedAt: now() },
+    ],
+  };
+  const humanRun = {
+    ...makeRun("r-human", "human-1"),
+    originWorkspaceId: "ws-human",
+    originBotId: null,
+    phase: "review" as const,
+    status: "ready" as const,
+  };
+  const humanDoneRun = {
+    ...makeRun("r-human-done", "human-1"),
+    originWorkspaceId: "ws-human",
+    originBotId: null,
+    phase: "done" as const,
+    status: "done" as const,
+  };
+  const botRun = {
+    ...makeRun("r-bot", "bot-active"),
+    originWorkspaceId: "ws-bot-active",
+    originBotId: bot.id,
+    phase: "review" as const,
+    status: "ready" as const,
+  };
+  const botDoneRun = {
+    ...makeRun("r-bot-done", "bot-active"),
+    originWorkspaceId: "ws-bot-active",
+    originBotId: bot.id,
+    phase: "done" as const,
+    status: "done" as const,
+  };
+  const allRuns = [humanRun, humanDoneRun, botRun, botDoneRun];
+  const calls: string[] = [];
+  const launches: Array<{ sourceAgentId: string; originBotId?: string }> = [];
+  const otherBot: BotRecord = {
+    ...draft,
+    id: "other-bot",
+    name: "Other Bot",
+    activeAgentId: "other-bot-active",
+    activeWorkspaceId: "ws-other-bot",
+    threads: [
+      { agentId: "other-bot-active", workspaceId: "ws-other-bot", createdAt: now(), endedAt: null },
+    ],
+  };
+  handlers.bots = {
+    autonomy,
+    resolveBotById: async (id) => (id === bot.id ? bot : id === otherBot.id ? otherBot : undefined),
+    resolveBotForAgent: async (id) =>
+      isActiveBotAgent(bot, id) ? bot : isActiveBotAgent(otherBot, id) ? otherBot : undefined,
+    resolveActiveAgentForBot: async (id) => (id === bot.id ? bot : id === otherBot.id ? otherBot : undefined),
+  };
+  handlers.autopilot = {
+    onLaunchAutopilot: async (params) => {
+      calls.push("launch");
+      launches.push({ sourceAgentId: params.sourceAgentId, originBotId: params.originBotId });
+      return { ...humanRun, id: "r-launched" };
+    },
+    onGetStatus: async (runId) => {
+      calls.push("status");
+      return runId ? allRuns.filter((run) => run.id === runId) : allRuns;
+    },
+    onDeployStaging: async (runId) => {
+      calls.push("deploy");
+      return {
+        run: { ...humanRun, id: runId },
+        deployment: { status: "ready", source: "remote-docker", url: "https://staging.test", note: null, updatedAt: now() },
+      };
+    },
+    onListDockerEnvs: async () => { calls.push("envs"); return []; },
+    onConversationAction: async (input) => {
+      calls.push("control");
+      return { ...humanRun, id: input.runId, revision: input.expectedRevision + 1 };
+    },
+    onArchiveRuns: async (input) => {
+      calls.push("archive");
+      return { archivedIds: [...input.runIds], skippedIds: [], skipped: [], runs: [humanDoneRun] };
+    },
+    onInspectRunWorktrees: async (ids) => ids.map((runId) => ({ runId, worktreeStatus: "clean" as const })),
+    onDiscardRuns: async (input) => {
+      calls.push("discard");
+      return { discardedIds: [...input.runIds], skippedIds: [], skipped: [], runs: [humanRun] };
+    },
+  };
+  const tools = createFactoryTools(handlers).autopilotTools;
+  const paseo = {
+    agents: {
+      ref: () => ({
+        timeline: {
+          refetch: async () => ({ entries: [{ item: { type: "user_message", text: "请执行" } }] }),
+        },
+      }),
+    },
+  };
+  const invoke = (tool: string, input: unknown, agent: Record<string, unknown>) =>
+    tools.find(({ name }) => name === tool)!.execute(input, { agent, paseo } as unknown as AgentToolContext);
+
+  const launch = { title: "Build", requirement: "Build", planSummary: "Plan", steps: ["Work"], acceptance: ["Check"] };
+  const samples: Array<[string, unknown]> = [
+    ["factory_launch_autopilot", launch],
+    ["factory_autopilot_status", {}],
+    ["factory_deploy_staging", { runId: humanRun.id }],
+    ["factory_list_docker_envs", {}],
+    ["factory_control", { runId: humanRun.id, expectedRevision: humanRun.revision, action: "pause" }],
+    ["factory_archive_runs", { runIds: [humanDoneRun.id] }],
+    ["factory_discard_runs", { runIds: [humanRun.id] }],
+  ];
+
+  // Excluded sessions (both normal and Bot-bound) are rejected across all 7 tools.
+  for (const agent of [
+    { id: "bg-human", workspaceId: "ws-bg", background: true, metadata: {} },
+    { id: "bg-bot", workspaceId: "ws-bg", background: true, metadata: { [BOT_ID_METADATA_KEY]: bot.id } },
+    { id: "sub-human", workspaceId: "ws-sub", parentAgentId: "human-1", metadata: {} },
+  ]) {
+    for (const [name, input] of samples) {
+      const res = await invoke(name, input, agent);
+      assert.equal(res.isError, true, `${name} must reject excluded caller ${String(agent.id)}`);
+      assert.equal(res.text, "当前后台或子会话不支持调用软件工厂工具。");
+    }
+  }
+
+  // Ended Bot threads and deleted Bots are rejected across all 7 tools and never degrade to normal sessions.
+  for (const agent of [
+    { id: "bot-ended", workspaceId: "ws-bot-ended", metadata: { [BOT_ID_METADATA_KEY]: bot.id } },
+    { id: "ghost-agent", workspaceId: "ws-ghost", metadata: { [BOT_ID_METADATA_KEY]: "deleted-bot" } },
+  ]) {
+    for (const [name, input] of samples) {
+      const res = await invoke(name, input, agent);
+      assert.equal(res.isError, true, `${name} must reject stale Bot caller ${String(agent.id)}`);
+      assert.equal(res.text, "该话题已结束或无法确认归属，请通过该 Bot 的活跃话题重试。");
+    }
+  }
+  assert.deepEqual(calls, []);
+
+  // Normal interactive sessions succeed across all 7 tools and launch without originBotId.
+  const humanAgent = { id: "human-1", workspaceId: "ws-human", metadata: {} };
+  for (const [name, input] of samples) {
+    const res = await invoke(name, input, humanAgent);
+    assert.equal(res.isError, undefined, `${name} must allow normal interactive caller: ${res.text ?? ""}`);
+  }
+  assert.deepEqual(launches, [{ sourceAgentId: "human-1", originBotId: undefined }]);
+
+  // Normal interactive sessions see Bot runs read-only in waiting/terminal inventory (for quick panels),
+  // hide Bot runs in session scope, and stay blocked from mutating Bot runs.
+  const sessionRes = await invoke("factory_autopilot_status", { scope: "session" }, humanAgent);
+  assert.equal(sessionRes.isError, undefined);
+  const sessionParsed = JSON.parse(sessionRes.text ?? "{}") as { runs: Array<{ id: string }> };
+  assert.equal(sessionParsed.runs.some((run) => run.id === botRun.id || run.id === botDoneRun.id), false);
+
+  const waitingRes = await invoke("factory_autopilot_status", { scope: "waiting" }, humanAgent);
+  assert.equal(waitingRes.isError, undefined);
+  const waitingParsed = JSON.parse(waitingRes.text ?? "{}") as { runs: Array<{ id: string; botOwned?: boolean }> };
+  assert.equal(waitingParsed.runs.find((run) => run.id === botRun.id)?.botOwned, true);
+
+  const terminalRes = await invoke("factory_autopilot_status", { scope: "terminal" }, humanAgent);
+  assert.equal(terminalRes.isError, undefined);
+  const terminalParsed = JSON.parse(terminalRes.text ?? "{}") as { runs: Array<{ id: string; botOwned?: boolean }> };
+  assert.equal(terminalParsed.runs.find((run) => run.id === botDoneRun.id)?.botOwned, true);
+
+  assert.equal((await invoke("factory_deploy_staging", { runId: botRun.id }, humanAgent)).isError, true);
+  assert.equal((await invoke("factory_control", { runId: botRun.id, expectedRevision: botRun.revision, action: "pause" }, humanAgent)).isError, true);
+  assert.equal((await invoke("factory_archive_runs", { runIds: [botDoneRun.id] }, humanAgent)).isError, true);
+  assert.equal((await invoke("factory_discard_runs", { runIds: [botRun.id] }, humanAgent)).isError, true);
+
+  // Another Bot remains strictly isolated from the first Bot's runs across all scopes.
+  const otherBotAgent = { id: "other-bot-active", workspaceId: "ws-other-bot", metadata: { [BOT_ID_METADATA_KEY]: otherBot.id } };
+  for (const scope of ["session", "waiting", "terminal"] as const) {
+    const res = await invoke("factory_autopilot_status", { scope }, otherBotAgent);
+    assert.equal(res.isError, undefined);
+    const parsed = JSON.parse(res.text ?? "{}") as { runs: Array<{ id: string }> };
+    assert.equal(parsed.runs.some((run) => run.id === botRun.id || run.id === botDoneRun.id), false, `other Bot must not see bot runs in scope=${scope}`);
+  }
+
+  await runner.close();
+});

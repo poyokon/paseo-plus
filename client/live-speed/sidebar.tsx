@@ -1,29 +1,24 @@
+import { font } from "../ui/tokens";
 import { type PluginSidebarItemProps, useSubscription } from "@getpaseo/plugin/client";
 import { SidebarRow } from "@getpaseo/plugin/client/ui";
-import { useCallback, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 import { Text, View } from "react-native";
 import {
   LIVE_SPEED_SCREEN_ID,
-  resolveHeadlineRate,
-  watchLiveSpeedSubscription,
-  type LiveSpeedSnapshot,
+  watchLiveSpeedSummary,
+  type LiveSpeedSummary,
 } from "../../shared/live-speed";
 import { formatRate } from "./format";
 import { createLiveSpeedPalette } from "./palette";
 
 export function LiveSpeedSidebarItem({ theme, currentScreen, openScreen }: PluginSidebarItemProps) {
-  const [snapshot, setSnapshot] = useState<LiveSpeedSnapshot | null>(null);
-  const subInput = useMemo(() => ({ windowMinutes: 30 as const }), []);
-  const handleEvent = useCallback((next: LiveSpeedSnapshot) => {
-    setSnapshot(next);
-  }, []);
-
-  const subState = useSubscription(watchLiveSpeedSubscription, subInput, handleEvent);
+  const [display, setDisplay] = useState<LiveSpeedSummary>({ liveRate: 0, runningCount: 0, waiting: false });
+  const subInput = useMemo(() => ({}), []);
+  const subState = useSubscription(watchLiveSpeedSummary, subInput, setDisplay);
 
   const palette = createLiveSpeedPalette(theme);
   const active = currentScreen?.screenId === LIVE_SPEED_SCREEN_ID;
-  const liveRate = resolveHeadlineRate(snapshot).rate;
-  const runningCount = snapshot?.now.activeAgents ?? 0;
+  const { liveRate, runningCount, waiting } = display;
   const accent = palette.accent;
   const warn = palette.warning;
   let trailing = null;
@@ -42,7 +37,7 @@ export function LiveSpeedSidebarItem({ theme, currentScreen, openScreen }: Plugi
         <Text
           style={{
             color: accent,
-            fontSize: 11,
+            fontSize: font.small,
             fontWeight: "700",
             fontVariant: ["tabular-nums"],
           }}
@@ -58,7 +53,7 @@ export function LiveSpeedSidebarItem({ theme, currentScreen, openScreen }: Plugi
           width: 8,
           height: 8,
           borderRadius: 4,
-          backgroundColor: snapshot?.now.waitingAgents ? warn : accent,
+          backgroundColor: waiting ? warn : accent,
         }}
       />
     );

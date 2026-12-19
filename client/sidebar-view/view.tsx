@@ -1,46 +1,19 @@
-import type { WorkspaceIndicator } from "@getpaseo/plugin";
 import {
-  useAgents,
-  useHosts,
   usePaseo,
-  useProjects,
-  useWorkspaces,
+  type PluginClientContext,
   type PluginSidebarViewProps,
-  type ProjectRef,
   type WorkspaceRef,
 } from "@getpaseo/plugin/client";
-import { Icon, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
+import { Icon, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ActivityIndicator, Pressable, Text, View } from "react-native";
-import type { SidebarGroupingMode } from "../../shared/sidebar-view";
+import type { SidebarDecision } from "../../shared/sidebar-pending";
+import type { SidebarGroupingMode, SidebarViewSettings } from "../../shared/sidebar-view";
+import { BotsSection } from "../bots/sidebar-section";
+import { Button } from "../ui/primitives";
 import { SectionErrorBoundary } from "./error-boundary";
-import {
-  DEFAULT_RECENT_WORKSPACE_LIMIT,
-  buildSidebarProjection,
-  classifySidebarEmptyState,
-  collectFolderKeys,
-  compareByIndicatorSeverity,
-  comparePinnedWorkspaces,
-  compareProjectsForMode,
-  compareRecentWorkspaces,
-  compareRunningWorkspaces,
-  compareUnreadWorkspaces,
-  compareWorkspacesByActivity,
-  isAgentUnread,
-  isEffectivelyPinned,
-  isWorkspaceIndicator,
-  isWorkspaceRecentCandidate,
-  isWorkspaceRunning,
-  isWorkspaceUnread,
-  matchesProjectQuery,
-  matchesWorkspaceQuery,
-  parseProjectGroup,
-  resolveEffectivePinnedAt,
-  setAllGroupsCollapsed,
-  toggleCollapsedKey,
-  tokenizeSearchQuery,
-  type SidebarGroupEntry,
-} from "./model";
+import { SidebarFilterPanel } from "./filter-panel";
+import { setAllGroupsCollapsed, toggleCollapsedKey } from "./model";
 import {
   DEFAULT_COYOTE_TIME_MS,
   createOptimisticWorkspaceController,
@@ -48,13 +21,22 @@ import {
   type PendingArchiveEntry,
 } from "./optimistic";
 import {
-  GroupHeaderRow,
-  ProjectHeaderRow,
-  WorkspaceItemRow,
-  getProjectWorkspaceRailLeft,
-  indicatorColor,
-} from "./rows";
+  EmptyProjectsSection,
+  PinnedWorkspacesSection,
+  ProjectGroupsSection,
+  SidebarEmptyState,
+  SidebarIdleProjectsHint,
+  SidebarWorkspaceSections,
+  type ProjectTreeContext,
+  type SidebarRowSharedProps,
+} from "./sections";
+import { sidebarStyles } from "./styles";
 import { useSidebarDeviceState } from "./use-device-state";
+import { useSidebarData } from "./use-sidebar-data";
+
+type BooleanSidebarSettingKey = {
+  [K in keyof SidebarViewSettings]: SidebarViewSettings[K] extends boolean ? K : never;
+}[keyof SidebarViewSettings];
 
 function ArchiveUndoBanner({
   entries,
@@ -92,7 +74,7 @@ function ArchiveUndoBanner({
   }
 
   return (
-    <View style={{ paddingHorizontal: 8, paddingTop: 6, gap: 4 }}>
+    <View style={sidebarStyles.bannerStack}>
       {graceEntries.map((entry) => {
         const total = Math.max(1, entry.commitAtMs - entry.queuedAtMs);
         const remainingMs = Math.max(0, entry.commitAtMs - tickNow);
@@ -102,96 +84,62 @@ function ArchiveUndoBanner({
         return (
           <View
             key={entry.ref.key}
-            style={{
-              borderRadius: 7,
-              borderWidth: 1,
-              borderColor: colors.border,
-              backgroundColor: colors.surface1,
-              overflow: "hidden",
-            }}
+            style={[
+              sidebarStyles.bannerCard,
+              {
+                borderColor: colors.border,
+                backgroundColor: colors.surface1,
+              },
+            ]}
           >
             <View
-              style={{
-                flexDirection: "row",
-                alignItems: "center",
-                paddingHorizontal: 9,
-                paddingVertical: compact ? 8 : 6,
-                gap: 6,
-              }}
+              style={[
+                sidebarStyles.bannerRow,
+                compact ? sidebarStyles.bannerRowCompact : null,
+              ]}
             >
               <Icon name="Archive" size={13} color={colors.foregroundMuted} />
               <Text
                 numberOfLines={1}
-                style={{
-                  flex: 1,
-                  minWidth: 0,
-                  color: colors.foreground,
-                  fontSize: 12,
-                  lineHeight: 16,
-                }}
+                style={[sidebarStyles.bannerTitle, { color: colors.foreground }]}
               >
                 已归档「{entry.title}」
               </Text>
               <Text
-                style={{
-                  color: colors.foregroundMuted,
-                  fontSize: 11,
-                  fontVariant: ["tabular-nums"],
-                }}
+                style={[sidebarStyles.tabularSmallText, { color: colors.foregroundMuted }]}
               >
                 {remainingSec}s
               </Text>
-              <Pressable
-                accessibilityRole="button"
+              <Button
+                theme={theme}
+                label="撤销"
+                variant="primary"
+                size="sm"
                 accessibilityLabel={`撤销归档 ${entry.title}`}
                 onPress={() => onUndo(entry.ref.key)}
-                style={({ pressed }) => ({
-                  paddingHorizontal: 8,
-                  paddingVertical: compact ? 4 : 2,
-                  borderRadius: 5,
-                  backgroundColor: pressed ? colors.surface2 : colors.accent,
-                })}
-              >
-                <Text
-                  style={{
-                    color: colors.accentForeground,
-                    fontSize: 12,
-                    fontWeight: "600",
-                  }}
-                >
-                  撤销
-                </Text>
-              </Pressable>
+              />
               <Pressable
                 accessibilityRole="button"
                 accessibilityLabel={`立即归档 ${entry.title}`}
                 onPress={() => onCommitNow(entry.ref.key)}
                 hitSlop={4}
-                style={({ pressed }) => ({
-                  width: 22,
-                  height: 22,
-                  borderRadius: 5,
-                  alignItems: "center",
-                  justifyContent: "center",
-                  backgroundColor: pressed ? colors.surface2 : "transparent",
-                })}
+                style={({ pressed }) => [
+                  sidebarStyles.bannerCloseButton,
+                  { backgroundColor: pressed ? colors.surface2 : "transparent" },
+                ]}
               >
                 <Icon name="X" size={12} color={colors.foregroundMuted} />
               </Pressable>
             </View>
-            <View
-              style={{
-                height: 2,
-                backgroundColor: colors.surface2,
-                width: "100%",
-              }}
-            >
+            <View style={[sidebarStyles.progressTrack, { backgroundColor: colors.surface2 }]}>
               <View
-                style={{
-                  height: 2,
-                  backgroundColor: colors.accent,
-                  width: `${progressPct}%`,
-                }}
+                style={[
+                  sidebarStyles.progressFill,
+                  {
+                    backgroundColor: colors.accent,
+                    width: `${progressPct}%`,
+                  },
+                ]}
               />
             </View>
           </View>
@@ -201,22 +149,18 @@ function ArchiveUndoBanner({
       {committingEntries.map((entry) => (
         <View
           key={`committing:${entry.ref.key}`}
-          style={{
-            flexDirection: "row",
-            alignItems: "center",
-            paddingHorizontal: 9,
-            paddingVertical: 6,
-            gap: 8,
-            borderRadius: 7,
-            borderWidth: 1,
-            borderColor: colors.border,
-            backgroundColor: colors.surface1,
-          }}
+          style={[
+            sidebarStyles.committingCard,
+            {
+              borderColor: colors.border,
+              backgroundColor: colors.surface1,
+            },
+          ]}
         >
           <ActivityIndicator size="small" color={colors.accent} />
           <Text
             numberOfLines={1}
-            style={{ flex: 1, color: colors.foregroundMuted, fontSize: 12 }}
+            style={[sidebarStyles.committingText, { color: colors.foregroundMuted }]}
           >
             正在归档「{entry.title}」…
           </Text>
@@ -226,7 +170,9 @@ function ArchiveUndoBanner({
   );
 }
 
-export function GroupedSidebarView(view: PluginSidebarViewProps) {
+export function GroupedSidebarView(
+  view: PluginSidebarViewProps & Pick<PluginClientContext, "openScreen">,
+) {
   const { theme, layout, active, navigation } = view;
   const { colors } = theme;
   const compact = layout.compact;
@@ -234,6 +180,7 @@ export function GroupedSidebarView(view: PluginSidebarViewProps) {
   const paseo = usePaseo();
   const toast = useToast();
   const device = useSidebarDeviceState();
+  const updateDevice = device.update;
   const {
     groupingMode,
     collapsedGroups,
@@ -241,13 +188,20 @@ export function GroupedSidebarView(view: PluginSidebarViewProps) {
     hideEmptyProjects,
     emptySectionExpanded,
     unreadSectionCollapsed,
+    pendingSectionCollapsed,
+    botsSectionCollapsed,
     runningSectionCollapsed,
+    factoryTaskSectionCollapsed,
+    factoryRunningSectionCollapsed,
     recentSectionCollapsed,
+    showDiffStat,
+    hideBotThreads,
   } = device.values;
 
   const [query, setQuery] = useState("");
   const [selectedHostId, setSelectedHostId] = useState<string | null>(null);
   const [optionsExpanded, setOptionsExpanded] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
   const [optimistic, setOptimistic] = useState<OptimisticWorkspaceState<WorkspaceRef>>(() => ({
     pinOverrides: new Map(),
     pendingArchives: new Map(),
@@ -269,17 +223,54 @@ export function GroupedSidebarView(view: PluginSidebarViewProps) {
         await paseoRef.current.workspaces.ref(ref).setPinned(pinned);
       },
       commitArchive: async (ref) => {
-        const result = await paseoRef.current.workspaces.ref(ref).archive();
-        return { error: result?.error ?? null };
+        try {
+          const result = await paseoRef.current.workspaces.ref(ref).archive();
+          if (result?.error) {
+            console.error("[sidebar-view] archive returned error", {
+              workspaceId: ref.id,
+              hostId: ref.hostId,
+              error: result.error,
+            });
+            return { error: result.error };
+          }
+          if (result && "canceled" in result && result.canceled) {
+            console.warn("[sidebar-view] archive canceled", {
+              workspaceId: ref.id,
+              hostId: ref.hostId,
+            });
+            return { error: "归档已取消" };
+          }
+          if (result && "archivedAt" in result && !result.archivedAt) {
+            console.warn("[sidebar-view] archive returned without archivedAt", {
+              workspaceId: ref.id,
+              hostId: ref.hostId,
+            });
+            return { error: "服务端未确认归档完成" };
+          }
+          setActionError(null);
+          return { error: null };
+        } catch (error) {
+          console.error("[sidebar-view] archive threw", {
+            workspaceId: ref.id,
+            hostId: ref.hostId,
+            error: error instanceof Error ? error.message : String(error),
+          });
+          throw error;
+        }
       },
       onChange: (nextState) => {
         setOptimistic(nextState);
       },
       onNotice: (message, variant) => {
         if (variant === "error") {
-          toastRef.current.error(message);
+          setActionError(message);
+          try {
+            toastRef.current.error(message);
+          } catch {}
         } else {
-          toastRef.current.show(message, { variant: "info" });
+          try {
+            toastRef.current.show(message, { variant: "info" });
+          } catch {}
         }
       },
     });
@@ -287,6 +278,7 @@ export function GroupedSidebarView(view: PluginSidebarViewProps) {
 
   useEffect(() => {
     const controller = optimisticControllerRef.current;
+    controller?.revive();
     return () => {
       controller?.dispose();
     };
@@ -308,1220 +300,295 @@ export function GroupedSidebarView(view: PluginSidebarViewProps) {
     optimisticControllerRef.current?.commitArchiveNow(key);
   }, []);
 
-  const hosts = useHosts();
-  const hostLabelsById = useMemo(() => {
-    const map = new Map<string, string>();
-    for (const host of hosts) {
-      map.set(host.serverId, host.label);
-    }
-    return map;
-  }, [hosts]);
-
-  const showHostPicker = hosts.length > 1;
-  const hostFilter = useMemo(
-    () =>
-      selectedHostId && hosts.some((host) => host.serverId === selectedHostId)
-        ? [selectedHostId]
-        : undefined,
-    [selectedHostId, hosts],
-  );
-  const showHostBadges = showHostPicker && !hostFilter;
-
-  const searchTerms = useMemo(() => tokenizeSearchQuery(query), [query]);
-  const isSearching = searchTerms.length > 0;
+  const data = useSidebarData({
+    groupingMode,
+    collapsedGroups,
+    collapsedProjects,
+    hideEmptyProjects,
+    emptySectionExpanded,
+    botsSectionCollapsed,
+    hideBotThreads,
+    query,
+    selectedHostId,
+    activeWorkspaceKey: active.workspace?.key ?? null,
+    optimistic,
+  });
 
   const { pinOverrides, pendingArchives, hitstopKeys } = optimistic;
-
-  const liveWorkspacePinGroups = useWorkspaces({
-    where: (ws) => !ws.background,
-    groupBy: (ws) => ({ key: ws.ref.key, title: ws.pinnedAt ?? "" }),
-  });
 
   useEffect(() => {
     if (pinOverrides.size === 0 && pendingArchives.size === 0) {
       return;
     }
     const liveMap = new Map<string, { readonly pinnedAt: string | null }>();
-    for (const group of liveWorkspacePinGroups) {
-      liveMap.set(group.key, { pinnedAt: group.title || null });
+    for (const group of data.pinnedAndLiveWorkspaceGroups) {
+      if (group.key.startsWith("live:")) {
+        liveMap.set(group.key.slice("live:".length), { pinnedAt: group.title || null });
+      }
     }
     optimisticControllerRef.current?.reconcile(liveMap);
-  }, [liveWorkspacePinGroups, pinOverrides.size, pendingArchives.size]);
-
-  const unreadAgentGroups = useAgents({
-    hosts: hostFilter,
-    where: isAgentUnread,
-    groupBy: (agent) => agent.workspace.key,
-  });
-
-  const unreadAgentWorkspaceKeys = useMemo(
-    () => new Set(unreadAgentGroups.map((group) => group.key)),
-    [unreadAgentGroups],
-  );
-
-  const unreadWorkspaces = useWorkspaces({
-    hosts: hostFilter,
-    where: (ws) =>
-      !pendingArchives.has(ws.ref.key) &&
-      isWorkspaceUnread(ws, unreadAgentWorkspaceKeys) &&
-      (!isSearching || matchesWorkspaceQuery(ws, searchTerms)),
-    orderBy: compareUnreadWorkspaces,
-  });
-
-  const unreadWorkspaceKeys = useMemo(
-    () => new Set(unreadWorkspaces.map((ref) => ref.key)),
-    [unreadWorkspaces],
-  );
-
-  const runningAgentGroups = useAgents({
-    hosts: hostFilter,
-    where: (agent) =>
-      !agent.background &&
-      (agent.status === "running" || agent.status === "initializing") &&
-      agent.attentionReason !== "permission",
-    groupBy: (agent) => agent.workspace.key,
-  });
-
-  const runningAgentWorkspaceKeys = useMemo(
-    () => new Set(runningAgentGroups.map((group) => group.key)),
-    [runningAgentGroups],
-  );
-
-  const runningWorkspaces = useWorkspaces({
-    hosts: hostFilter,
-    where: (ws) =>
-      !pendingArchives.has(ws.ref.key) &&
-      isWorkspaceRunning(ws, runningAgentWorkspaceKeys, unreadWorkspaceKeys) &&
-      (!isSearching || matchesWorkspaceQuery(ws, searchTerms)),
-    orderBy: compareRunningWorkspaces,
-  });
-
-  const recentExcludedKeys = useMemo(() => {
-    const set = new Set<string>(unreadWorkspaceKeys);
-    for (const ref of runningWorkspaces) {
-      set.add(ref.key);
-    }
-    return set;
-  }, [unreadWorkspaceKeys, runningWorkspaces]);
-
-  const recentCandidateWorkspaces = useWorkspaces({
-    hosts: hostFilter,
-    where: (ws) =>
-      !pendingArchives.has(ws.ref.key) &&
-      !isEffectivelyPinned(ws.ref.key, ws.pinnedAt, pinOverrides) &&
-      isWorkspaceRecentCandidate(ws, recentExcludedKeys) &&
-      (!isSearching || matchesWorkspaceQuery(ws, searchTerms)),
-    orderBy: compareRecentWorkspaces,
-  });
-
-  const recentWorkspaces = useMemo(
-    () => recentCandidateWorkspaces.slice(0, DEFAULT_RECENT_WORKSPACE_LIMIT),
-    [recentCandidateWorkspaces],
-  );
-
-  const projectGroups = useProjects({
-    hosts: hostFilter,
-    orderBy: (left, right) => compareProjectsForMode(left, right, groupingMode),
-    groupBy: (project) => {
-      const info = parseProjectGroup(project, groupingMode);
-      return { key: info.groupKey, title: info.groupTitle };
-    },
-  });
-
-  const matchedProjectRefs = useProjects({
-    hosts: hostFilter,
-    where: (project) =>
-      isSearching && matchesProjectQuery(project, groupingMode, searchTerms),
-  });
-
-  const pinnedWorkspaces = useWorkspaces({
-    hosts: hostFilter,
-    where: (ws) =>
-      !ws.background &&
-      !pendingArchives.has(ws.ref.key) &&
-      isEffectivelyPinned(ws.ref.key, ws.pinnedAt, pinOverrides) &&
-      (!isSearching || matchesWorkspaceQuery(ws, searchTerms)),
-    orderBy: (left, right) =>
-      comparePinnedWorkspaces(
-        { ...left, pinnedAt: resolveEffectivePinnedAt(left.ref.key, left.pinnedAt, pinOverrides) },
-        { ...right, pinnedAt: resolveEffectivePinnedAt(right.ref.key, right.pinnedAt, pinOverrides) },
-      ),
-  });
-
-  const pinnedByProjectGroups = useWorkspaces({
-    hosts: hostFilter,
-    where: (ws) =>
-      !ws.background &&
-      !pendingArchives.has(ws.ref.key) &&
-      isEffectivelyPinned(ws.ref.key, ws.pinnedAt, pinOverrides),
-    groupBy: (ws) => ws.project.key,
-  });
-
-  const unpinnedByProjectGroups = useWorkspaces({
-    hosts: hostFilter,
-    where: (ws) =>
-      !ws.background &&
-      !pendingArchives.has(ws.ref.key) &&
-      !isEffectivelyPinned(ws.ref.key, ws.pinnedAt, pinOverrides),
-    orderBy: compareWorkspacesByActivity,
-    groupBy: (ws) => ws.project.key,
-  });
-
-  const matchedUnpinnedByProjectGroups = useWorkspaces({
-    hosts: hostFilter,
-    where: (ws) =>
-      isSearching &&
-      !ws.background &&
-      !pendingArchives.has(ws.ref.key) &&
-      !isEffectivelyPinned(ws.ref.key, ws.pinnedAt, pinOverrides) &&
-      matchesWorkspaceQuery(ws, searchTerms),
-    orderBy: compareWorkspacesByActivity,
-    groupBy: (ws) => ws.project.key,
-  });
-
-  const indicatorByProjectGroups = useWorkspaces({
-    hosts: hostFilter,
-    where: (ws) =>
-      !ws.background &&
-      !pendingArchives.has(ws.ref.key) &&
-      !isEffectivelyPinned(ws.ref.key, ws.pinnedAt, pinOverrides) &&
-      ws.indicator !== "done",
-    orderBy: compareByIndicatorSeverity,
-    groupBy: (ws) => ({ key: ws.project.key, title: ws.indicator }),
-  });
-
-  const allUnpinnedByProject = useMemo(() => {
-    const map = new Map<string, readonly WorkspaceRef[]>();
-    for (const group of unpinnedByProjectGroups) {
-      map.set(group.key, group.items);
-    }
-    return map;
-  }, [unpinnedByProjectGroups]);
-
-  const matchedUnpinnedByProject = useMemo(() => {
-    const map = new Map<string, readonly WorkspaceRef[]>();
-    for (const group of matchedUnpinnedByProjectGroups) {
-      map.set(group.key, group.items);
-    }
-    return map;
-  }, [matchedUnpinnedByProjectGroups]);
-
-  const pinnedCountByProject = useMemo(() => {
-    const map = new Map<string, number>();
-    for (const group of pinnedByProjectGroups) {
-      map.set(group.key, group.items.length);
-    }
-    return map;
-  }, [pinnedByProjectGroups]);
-
-  const indicatorByProject = useMemo(() => {
-    const map = new Map<string, WorkspaceIndicator>();
-    for (const group of indicatorByProjectGroups) {
-      if (isWorkspaceIndicator(group.title)) {
-        map.set(group.key, group.title);
-      }
-    }
-    return map;
-  }, [indicatorByProjectGroups]);
-
-  const matchedProjectKeys = useMemo(
-    () => new Set(matchedProjectRefs.map((ref) => ref.key)),
-    [matchedProjectRefs],
-  );
-
-  const projection = useMemo(
-    () =>
-      buildSidebarProjection({
-        groupingMode,
-        projectGroups,
-        allUnpinnedByProject,
-        matchedUnpinnedByProject,
-        pinnedCountByProject,
-        indicatorByProject,
-        matchedProjectKeys,
-        activeWorkspaceKey: active.workspace?.key ?? null,
-        isSearching,
-        hideEmptyProjects,
-      }),
-    [
-      groupingMode,
-      projectGroups,
-      allUnpinnedByProject,
-      matchedUnpinnedByProject,
-      pinnedCountByProject,
-      indicatorByProject,
-      matchedProjectKeys,
-      active.workspace?.key,
-      isSearching,
-      hideEmptyProjects,
-    ],
-  );
-
-  const effectivePinnedKeys = useMemo(() => {
-    const set = new Set<string>();
-    for (const group of pinnedByProjectGroups) {
-      for (const ref of group.items) {
-        set.add(ref.key);
-      }
-    }
-    return set;
-  }, [pinnedByProjectGroups]);
-
-  const collapsedGroupSet = useMemo(() => new Set(collapsedGroups), [collapsedGroups]);
-  const collapsedProjectSet = useMemo(() => new Set(collapsedProjects), [collapsedProjects]);
-
-  const visibleGroupKeys = useMemo(() => {
-    const mainKeys = collectFolderKeys(projection.mainGroups);
-    if (!isSearching && hideEmptyProjects && emptySectionExpanded && projection.emptyGroups.length > 0) {
-      return [
-        ...mainKeys,
-        ...collectFolderKeys(projection.emptyGroups).map((key) => `empty:${key}`),
-      ];
-    }
-    return mainKeys;
-  }, [projection.mainGroups, projection.emptyGroups, isSearching, hideEmptyProjects, emptySectionExpanded]);
-  const allVisibleGroupsCollapsed =
-    visibleGroupKeys.length > 0 && visibleGroupKeys.every((key) => collapsedGroupSet.has(key));
+  }, [data.pinnedAndLiveWorkspaceGroups, pinOverrides.size, pendingArchives.size]);
 
   const hasNonDefaultOptions =
-    groupingMode !== "prefix" || !hideEmptyProjects || selectedHostId !== null;
+    groupingMode !== "prefix" ||
+    !hideEmptyProjects ||
+    !showDiffStat ||
+    !hideBotThreads ||
+    pendingSectionCollapsed ||
+    selectedHostId !== null;
 
   const setGroupingMode = useCallback(
     (nextMode: SidebarGroupingMode) => {
       if (nextMode === groupingMode) {
         return;
       }
-      device.update((current) => ({ ...current, groupingMode: nextMode }));
+      updateDevice((current) => ({ ...current, groupingMode: nextMode }));
     },
-    [device, groupingMode],
+    [updateDevice, groupingMode],
   );
 
-  const toggleHideEmptyProjects = useCallback(() => {
-    device.update((current) => ({
-      ...current,
-      hideEmptyProjects: !current.hideEmptyProjects,
-    }));
-  }, [device]);
+  const toggles = useMemo(() => {
+    const makeToggle = (key: BooleanSidebarSettingKey) => () => {
+      updateDevice((current) => ({ ...current, [key]: !current[key] }));
+    };
+    return {
+      hideEmptyProjects: makeToggle("hideEmptyProjects"),
+      showDiffStat: makeToggle("showDiffStat"),
+      hideBotThreads: makeToggle("hideBotThreads"),
+      emptySection: makeToggle("emptySectionExpanded"),
+      unreadSection: makeToggle("unreadSectionCollapsed"),
+      pendingSection: makeToggle("pendingSectionCollapsed"),
+      botsSection: makeToggle("botsSectionCollapsed"),
+      runningSection: makeToggle("runningSectionCollapsed"),
+      factoryTaskSection: makeToggle("factoryTaskSectionCollapsed"),
+      factoryRunningSection: makeToggle("factoryRunningSectionCollapsed"),
+      recentSection: makeToggle("recentSectionCollapsed"),
+    };
+  }, [updateDevice]);
 
-  const toggleEmptySection = useCallback(() => {
-    device.update((current) => ({
-      ...current,
-      emptySectionExpanded: !current.emptySectionExpanded,
-    }));
-  }, [device]);
-
-  const toggleUnreadSection = useCallback(() => {
-    device.update((current) => ({
-      ...current,
-      unreadSectionCollapsed: !current.unreadSectionCollapsed,
-    }));
-  }, [device]);
-
-  const toggleRunningSection = useCallback(() => {
-    device.update((current) => ({
-      ...current,
-      runningSectionCollapsed: !current.runningSectionCollapsed,
-    }));
-  }, [device]);
-
-  const toggleRecentSection = useCallback(() => {
-    device.update((current) => ({
-      ...current,
-      recentSectionCollapsed: !current.recentSectionCollapsed,
-    }));
-  }, [device]);
+  const ignorePendingDecision = useCallback(
+    (decision: SidebarDecision) => {
+      void data.ignorePending(decision).catch(() => {
+        toastRef.current.error("无法忽略待决策，请重试");
+      });
+    },
+    [data.ignorePending],
+  );
 
   const toggleGroup = useCallback(
     (groupKey: string) => {
-      device.update((current) => ({
+      updateDevice((current) => ({
         ...current,
         collapsedGroups: toggleCollapsedKey(current.collapsedGroups, groupKey),
       }));
     },
-    [device],
+    [updateDevice],
   );
 
   const toggleProject = useCallback(
     (projectKey: string) => {
-      device.update((current) => ({
+      updateDevice((current) => ({
         ...current,
         collapsedProjects: toggleCollapsedKey(current.collapsedProjects, projectKey),
       }));
     },
-    [device],
+    [updateDevice],
   );
 
   const toggleAllGroups = useCallback(() => {
-    if (visibleGroupKeys.length === 0) {
+    if (data.visibleGroupKeys.length === 0) {
       return;
     }
-    const nextCollapse = !allVisibleGroupsCollapsed;
-    device.update((current) => setAllGroupsCollapsed(current, visibleGroupKeys, nextCollapse));
-  }, [device, visibleGroupKeys, allVisibleGroupsCollapsed]);
+    const nextCollapse = !data.allVisibleGroupsCollapsed;
+    updateDevice((current) => setAllGroupsCollapsed(current, data.visibleGroupKeys, nextCollapse));
+  }, [updateDevice, data.visibleGroupKeys, data.allVisibleGroupsCollapsed]);
 
   const clearQuery = useCallback(() => {
     setQuery("");
   }, []);
 
-  const emptyStateKind = classifySidebarEmptyState({
-    hosts,
-    unreadCount: unreadWorkspaces.length,
-    runningCount: runningWorkspaces.length,
-    recentCount: recentWorkspaces.length,
-    pinnedCount: pinnedWorkspaces.length,
-    mainGroupCount: projection.mainGroups.length,
-    emptyProjectCount: projection.emptyProjectCount,
-    isSearching,
-  });
+  const toggleOptionsExpanded = useCallback(() => {
+    setOptionsExpanded((open) => !open);
+  }, []);
 
-  const hasSectionsBelowUnread =
-    runningWorkspaces.length > 0 ||
-    recentWorkspaces.length > 0 ||
-    pinnedWorkspaces.length > 0 ||
-    projection.mainGroups.length > 0 ||
-    projection.emptyProjectCount > 0;
-
-  const hasSectionsBelowRunning =
-    recentWorkspaces.length > 0 ||
-    pinnedWorkspaces.length > 0 ||
-    projection.mainGroups.length > 0 ||
-    projection.emptyProjectCount > 0;
-
-  const hasSectionsBelowRecent =
-    pinnedWorkspaces.length > 0 ||
-    projection.mainGroups.length > 0 ||
-    projection.emptyProjectCount > 0;
-
-  const pendingArchiveList = useMemo(
-    () => Array.from(pendingArchives.values()),
-    [pendingArchives],
-  );
-
-  const renderFolderNode = (group: SidebarGroupEntry<ProjectRef, WorkspaceRef>, emptyMode = false) => {
-    const collapseKey = emptyMode ? `empty:${group.key}` : group.key;
-    const isGroupCollapsed = !isSearching && collapsedGroupSet.has(collapseKey);
-    const childDepth = group.depth + 1;
-    return (
-      <View key={collapseKey}>
-        <GroupHeaderRow
-          title={group.title}
-          subtitle={group.subtitle}
-          depth={group.depth}
-          workspaceCount={emptyMode ? 0 : group.workspaceCount}
-          projectCount={group.projectCount}
-          collapsed={isGroupCollapsed}
-          indicator={emptyMode ? null : group.indicator}
-          containsActive={emptyMode ? false : group.containsActive}
-          groupingMode={groupingMode}
-          theme={theme}
-          compact={compact}
-          onToggle={() => toggleGroup(collapseKey)}
-        />
-
-        {!isGroupCollapsed ? (
-          <>
-            {group.subfolders.map((sub) => renderFolderNode(sub, emptyMode))}
-            {group.projects.map((projectEntry) => {
-              const isProjectCollapsed =
-                !emptyMode && !isSearching && collapsedProjectSet.has(projectEntry.ref.key);
-              const showWorkspaces =
-                !emptyMode && !isProjectCollapsed && projectEntry.workspaces.length > 0;
-              return (
-                <View
-                  key={projectEntry.ref.key}
-                  style={{
-                    marginTop: 2,
-                    marginBottom: showWorkspaces ? 6 : 0,
-                  }}
-                >
-                  <ProjectHeaderRow
-                    reference={projectEntry.ref}
-                    groupingMode={groupingMode}
-                    workspaceCount={emptyMode ? 0 : projectEntry.workspaces.length}
-                    pinnedCount={projectEntry.pinnedCount}
-                    isEmpty={emptyMode ? true : projectEntry.isEmpty}
-                    collapsed={isProjectCollapsed}
-                    indicator={emptyMode ? null : projectEntry.indicator}
-                    containsActive={emptyMode ? false : projectEntry.containsActive}
-                    hostLabel={
-                      showHostBadges
-                        ? (hostLabelsById.get(projectEntry.ref.hostId) ?? null)
-                        : null
-                    }
-                    depth={childDepth}
-                    navigation={navigation}
-                    theme={theme}
-                    compact={compact}
-                    onToggle={
-                      emptyMode
-                        ? () => navigation.openProject(projectEntry.ref)
-                        : () => toggleProject(projectEntry.ref.key)
-                    }
-                  />
-
-                  {showWorkspaces ? (
-                    <View
-                      style={{
-                        marginLeft: getProjectWorkspaceRailLeft(childDepth),
-                        paddingLeft: 7,
-                        marginTop: 3,
-                        borderLeftWidth: projectEntry.containsActive ? 1.5 : 1,
-                        borderLeftColor: projectEntry.containsActive
-                          ? colors.accent
-                          : colors.border,
-                      }}
-                    >
-                      {projectEntry.workspaces.map((workspaceRef) => (
-                        <WorkspaceItemRow
-                          key={workspaceRef.key}
-                          reference={workspaceRef}
-                          active={active.workspace?.key === workspaceRef.key}
-                          effectivePinned={false}
-                          hitstopActive={hitstopKeys.has(workspaceRef.key)}
-                          showProjectName={false}
-                          nested
-                          hostLabel={null}
-                          navigation={navigation}
-                          theme={theme}
-                          compact={compact}
-                          onTogglePin={handleTogglePin}
-                          onRequestArchive={handleRequestArchive}
-                        />
-                      ))}
-                    </View>
-                  ) : null}
-                </View>
-              );
-            })}
-          </>
-        ) : null}
-      </View>
-    );
+  const sharedRowProps: SidebarRowSharedProps = {
+    activeWorkspaceKey: active.workspace?.key ?? null,
+    effectivePinnedKeys: data.effectivePinnedKeys,
+    runningAgentWorkspaceKeys: data.runningAgentWorkspaceKeys,
+    hitstopKeys,
+    showDiffStat,
+    showHostBadges: data.showHostBadges,
+    hostLabelsById: data.hostLabelsById,
+    botRowContext: data.botRowContext,
+    pendingSignals: data.pendingSignals,
+    onIgnorePendingDecision: ignorePendingDecision,
+    onTogglePin: handleTogglePin,
+    onRequestArchive: handleRequestArchive,
+    navigation,
+    theme,
+    compact,
   };
 
-  const renderCollapsibleSection = (config: {
-    readonly keyPrefix: string;
-    readonly boundaryLabel: string;
-    readonly title: string;
-    readonly iconName: "BellDot" | "Activity" | "Clock";
-    readonly iconColor: string;
-    readonly badgeBg: string;
-    readonly badgeColor: string;
-    readonly badgeWeight: "600" | "700";
-    readonly collapsed: boolean;
-    readonly onToggle: () => void;
-    readonly workspaces: readonly WorkspaceRef[];
-    readonly showDivider: boolean;
-  }) => {
-    if (config.workspaces.length === 0) return null;
-    const isCollapsed = config.collapsed && !isSearching;
-    return (
-      <SectionErrorBoundary label={config.boundaryLabel} theme={theme}>
-        <View style={{ paddingBottom: 4 }}>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={`${isCollapsed ? "展开" : "折叠"}${config.title}工作区，共 ${config.workspaces.length} 个`}
-            onPress={config.onToggle}
-            style={({ pressed }) => ({
-              flexDirection: "row",
-              alignItems: "center",
-              minHeight: compact ? 34 : 28,
-              paddingHorizontal: 10,
-              paddingVertical: 4,
-              marginHorizontal: 4,
-              borderRadius: 6,
-              gap: 6,
-              backgroundColor: pressed ? colors.surface2 : "transparent",
-            })}
-          >
-            <Icon
-              name={isCollapsed ? "ChevronRight" : "ChevronDown"}
-              size={13}
-              color={colors.foregroundMuted}
-            />
-            <Icon name={config.iconName} size={13} color={config.iconColor} />
-            <Text
-              accessibilityRole="header"
-              style={{
-                color: colors.foreground,
-                fontSize: 12,
-                fontWeight: "600",
-                lineHeight: 16,
-                flex: 1,
-              }}
-            >
-              {config.title}
-            </Text>
-            <View
-              style={{
-                minWidth: 20,
-                paddingHorizontal: 6,
-                height: 18,
-                borderRadius: 999,
-                backgroundColor: config.badgeBg,
-                alignItems: "center",
-                justifyContent: "center",
-              }}
-            >
-              <Text
-                style={{
-                  color: config.badgeColor,
-                  fontSize: 11,
-                  fontWeight: config.badgeWeight,
-                  fontVariant: ["tabular-nums"],
-                }}
-              >
-                {config.workspaces.length}
-              </Text>
-            </View>
-          </Pressable>
-
-          {!isCollapsed
-            ? config.workspaces.map((workspaceRef) => (
-                <WorkspaceItemRow
-                  key={`${config.keyPrefix}:${workspaceRef.key}`}
-                  reference={workspaceRef}
-                  active={active.workspace?.key === workspaceRef.key}
-                  effectivePinned={effectivePinnedKeys.has(workspaceRef.key)}
-                  hitstopActive={hitstopKeys.has(workspaceRef.key)}
-                  showProjectName
-                  hostLabel={
-                    showHostBadges ? (hostLabelsById.get(workspaceRef.hostId) ?? null) : null
-                  }
-                  navigation={navigation}
-                  theme={theme}
-                  compact={compact}
-                  onTogglePin={handleTogglePin}
-                  onRequestArchive={handleRequestArchive}
-                />
-              ))
-            : null}
-
-          {config.showDivider ? (
-            <View
-              style={{
-                height: 1,
-                backgroundColor: colors.border,
-                marginHorizontal: 10,
-                marginTop: 6,
-              }}
-            />
-          ) : null}
-        </View>
-      </SectionErrorBoundary>
-    );
+  const projectTreeContext: ProjectTreeContext = {
+    groupingMode,
+    isSearching: data.isSearching,
+    collapsedGroupSet: data.collapsedGroupSet,
+    collapsedProjectSet: data.collapsedProjectSet,
+    projectDisplayNameByKey: data.projectDisplayNameByKey,
+    onToggleGroup: toggleGroup,
+    onToggleProject: toggleProject,
+    shared: sharedRowProps,
   };
 
   return (
-    <View style={{ flex: 1, minHeight: 0, backgroundColor: colors.surface0 }}>
-      <View
-        style={{
-          paddingHorizontal: 8,
-          paddingTop: 6,
-          paddingBottom: 8,
-          borderBottomWidth: 1,
-          borderBottomColor: colors.border,
-          gap: 6,
-        }}
-      >
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-          <View
-            style={{
-              flex: 1,
-              minWidth: 0,
-              flexDirection: "row",
-              alignItems: "center",
-              minHeight: compact ? 38 : 34,
-              paddingHorizontal: 9,
-              gap: 6,
-              borderRadius: 7,
-              borderWidth: 1,
-              borderColor: isSearching ? colors.accent : colors.border,
-              backgroundColor: colors.surface1,
-            }}
-          >
-            <Icon
-              name="Search"
-              size={14}
-              color={isSearching ? colors.accent : colors.foregroundMuted}
-            />
-            <TextInput
-              value={query}
-              onChangeText={setQuery}
-              placeholder="搜索工作区、项目、分支…"
-              placeholderTextColor={colors.foregroundMuted}
-              autoCapitalize="none"
-              autoCorrect={false}
-              returnKeyType="search"
-              accessibilityLabel="搜索工作区、项目或分支"
-              style={{
-                flex: 1,
-                minWidth: 0,
-                color: colors.foreground,
-                fontSize: 13,
-                paddingVertical: compact ? 6 : 4,
-              }}
-            />
-            {query.length > 0 ? (
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel="清除搜索"
-                onPress={clearQuery}
-                hitSlop={6}
-                style={({ pressed }) => ({
-                  width: 22,
-                  height: 22,
-                  borderRadius: 11,
-                  alignItems: "center",
-                  justifyContent: "center",
-                  backgroundColor: pressed ? colors.surface2 : "transparent",
-                })}
-              >
-                <Icon name="X" size={14} color={colors.foregroundMuted} />
-              </Pressable>
-            ) : null}
-          </View>
-
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={optionsExpanded ? "收起视图选项" : "展开视图选项"}
-            onPress={() => setOptionsExpanded((open) => !open)}
-            style={({ pressed }) => ({
-              width: compact ? 38 : 34,
-              height: compact ? 38 : 34,
-              borderRadius: 7,
-              borderWidth: 1,
-              borderColor: optionsExpanded || hasNonDefaultOptions ? colors.accent : colors.border,
-              backgroundColor: pressed || optionsExpanded ? colors.surface2 : colors.surface1,
-              alignItems: "center",
-              justifyContent: "center",
-              position: "relative",
-            })}
-          >
-            <Icon
-              name="SlidersHorizontal"
-              size={15}
-              color={optionsExpanded || hasNonDefaultOptions ? colors.accent : colors.foregroundMuted}
-            />
-            {hasNonDefaultOptions && !optionsExpanded ? (
-              <View
-                style={{
-                  position: "absolute",
-                  top: 5,
-                  right: 5,
-                  width: 6,
-                  height: 6,
-                  borderRadius: 3,
-                  backgroundColor: colors.accent,
-                }}
-              />
-            ) : null}
-          </Pressable>
-        </View>
-
-        {optionsExpanded ? (
-          <View style={{ gap: 6, paddingTop: 2 }}>
-            <View
-              style={{
-                flexDirection: "row",
-                alignItems: "center",
-                justifyContent: "space-between",
-                gap: 6,
-              }}
-            >
-              <View
-                style={{
-                  flexDirection: "row",
-                  alignItems: "center",
-                  backgroundColor: colors.surface1,
-                  borderRadius: 6,
-                  padding: 2,
-                  borderWidth: 1,
-                  borderColor: colors.border,
-                }}
-              >
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel="按名称前缀分组"
-                  onPress={() => setGroupingMode("prefix")}
-                  style={{
-                    paddingHorizontal: 7,
-                    paddingVertical: compact ? 4 : 3,
-                    borderRadius: 4,
-                    backgroundColor: groupingMode === "prefix" ? colors.surface2 : "transparent",
-                  }}
-                >
-                  <Text
-                    numberOfLines={1}
-                    style={{
-                      fontSize: 12,
-                      fontWeight: groupingMode === "prefix" ? "600" : "400",
-                      color: groupingMode === "prefix" ? colors.foreground : colors.foregroundMuted,
-                    }}
-                  >
-                    前缀
-                  </Text>
-                </Pressable>
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel="按目录路径分组"
-                  onPress={() => setGroupingMode("path")}
-                  style={{
-                    paddingHorizontal: 7,
-                    paddingVertical: compact ? 4 : 3,
-                    borderRadius: 4,
-                    backgroundColor: groupingMode === "path" ? colors.surface2 : "transparent",
-                  }}
-                >
-                  <Text
-                    numberOfLines={1}
-                    style={{
-                      fontSize: 12,
-                      fontWeight: groupingMode === "path" ? "600" : "400",
-                      color: groupingMode === "path" ? colors.foreground : colors.foregroundMuted,
-                    }}
-                  >
-                    路径
-                  </Text>
-                </Pressable>
-              </View>
-
-              <View
-                style={{
-                  flexDirection: "row",
-                  alignItems: "center",
-                  gap: 6,
-                  flexShrink: 1,
-                }}
-              >
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel={hideEmptyProjects ? "显示全部空闲项目" : "折叠隐藏空闲项目"}
-                  onPress={toggleHideEmptyProjects}
-                  style={({ pressed }) => ({
-                    flexDirection: "row",
-                    alignItems: "center",
-                    gap: 4,
-                    paddingHorizontal: 7,
-                    paddingVertical: compact ? 5 : 4,
-                    borderRadius: 6,
-                    borderWidth: 1,
-                    borderColor: hideEmptyProjects ? colors.border : colors.accent,
-                    backgroundColor: pressed
-                      ? colors.surface2
-                      : hideEmptyProjects
-                        ? colors.surface1
-                        : colors.surface2,
-                  })}
-                >
-                  <Icon
-                    name={hideEmptyProjects ? "EyeOff" : "Eye"}
-                    size={13}
-                    color={hideEmptyProjects ? colors.foregroundMuted : colors.accent}
-                  />
-                  <Text
-                    numberOfLines={1}
-                    style={{
-                      fontSize: 12,
-                      color: hideEmptyProjects ? colors.foregroundMuted : colors.foreground,
-                    }}
-                  >
-                    空闲项目
-                  </Text>
-                </Pressable>
-
-                {visibleGroupKeys.length > 0 && !isSearching ? (
-                  <Pressable
-                    accessibilityRole="button"
-                    accessibilityLabel={allVisibleGroupsCollapsed ? "展开全部分组" : "折叠全部分组"}
-                    onPress={toggleAllGroups}
-                    style={({ pressed }) => ({
-                      flexDirection: "row",
-                      alignItems: "center",
-                      gap: 4,
-                      paddingHorizontal: 7,
-                      paddingVertical: compact ? 5 : 4,
-                      borderRadius: 6,
-                      borderWidth: 1,
-                      borderColor: colors.border,
-                      backgroundColor: pressed ? colors.surface2 : colors.surface1,
-                    })}
-                  >
-                    <Icon
-                      name={allVisibleGroupsCollapsed ? "ChevronsUpDown" : "ChevronsDownUp"}
-                      size={13}
-                      color={colors.foregroundMuted}
-                    />
-                    <Text numberOfLines={1} style={{ fontSize: 12, color: colors.foregroundMuted }}>
-                      {allVisibleGroupsCollapsed ? "展开" : "折叠"}
-                    </Text>
-                  </Pressable>
-                ) : null}
-              </View>
-            </View>
-
-            {showHostPicker ? (
-              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 4 }}>
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel="显示全部主机"
-                  onPress={() => setSelectedHostId(null)}
-                  style={{
-                    paddingHorizontal: 8,
-                    paddingVertical: 3,
-                    borderRadius: 999,
-                    backgroundColor: selectedHostId === null ? colors.surface2 : colors.surface1,
-                    borderWidth: 1,
-                    borderColor: selectedHostId === null ? colors.accent : colors.border,
-                  }}
-                >
-                  <Text
-                    style={{
-                      fontSize: 11,
-                      color: selectedHostId === null ? colors.foreground : colors.foregroundMuted,
-                      fontWeight: selectedHostId === null ? "600" : "400",
-                    }}
-                  >
-                    全部主机
-                  </Text>
-                </Pressable>
-                {hosts.map((host) => {
-                  const selected = selectedHostId === host.serverId;
-                  const statusDotColor =
-                    host.status === "online"
-                      ? colors.statusSuccess
-                      : host.status === "connecting"
-                        ? colors.statusWarning
-                        : colors.statusDanger;
-                  return (
-                    <Pressable
-                      key={host.serverId}
-                      accessibilityRole="button"
-                      accessibilityLabel={`仅看主机 ${host.label}`}
-                      onPress={() => setSelectedHostId(selected ? null : host.serverId)}
-                      style={{
-                        flexDirection: "row",
-                        alignItems: "center",
-                        gap: 5,
-                        paddingHorizontal: 8,
-                        paddingVertical: 3,
-                        borderRadius: 999,
-                        backgroundColor: selected ? colors.surface2 : colors.surface1,
-                        borderWidth: 1,
-                        borderColor: selected ? colors.accent : colors.border,
-                      }}
-                    >
-                      <View
-                        style={{
-                          width: 6,
-                          height: 6,
-                          borderRadius: 3,
-                          backgroundColor: statusDotColor,
-                        }}
-                      />
-                      <Text
-                        numberOfLines={1}
-                        style={{
-                          fontSize: 11,
-                          maxWidth: 100,
-                          color: selected ? colors.foreground : colors.foregroundMuted,
-                          fontWeight: selected ? "600" : "400",
-                        }}
-                      >
-                        {host.label}
-                      </Text>
-                    </Pressable>
-                  );
-                })}
-              </View>
-            ) : null}
-          </View>
-        ) : null}
-      </View>
+    <View style={[sidebarStyles.root, { backgroundColor: colors.surface0 }]}>
+      <SidebarFilterPanel
+        theme={theme}
+        query={query}
+        onChangeQuery={setQuery}
+        optionsExpanded={optionsExpanded}
+        onToggleOptions={toggleOptionsExpanded}
+        hiddenUnreadCount={data.hiddenUnreadCount}
+        hasNonDefaultOptions={hasNonDefaultOptions}
+        groupingMode={groupingMode}
+        onChangeGroupingMode={setGroupingMode}
+        hideEmptyProjects={hideEmptyProjects}
+        onToggleHideEmptyProjects={toggles.hideEmptyProjects}
+        pendingSectionCollapsed={pendingSectionCollapsed}
+        onTogglePendingSection={toggles.pendingSection}
+        showDiffStat={showDiffStat}
+        onToggleShowDiffStat={toggles.showDiffStat}
+        hideBotThreads={hideBotThreads}
+        onToggleHideBotThreads={toggles.hideBotThreads}
+        showCollapseAllGroups={data.visibleGroupKeys.length > 0 && !data.isSearching}
+        allVisibleGroupsCollapsed={data.allVisibleGroupsCollapsed}
+        onToggleAllGroups={toggleAllGroups}
+        showHostPicker={data.showHostPicker}
+        hosts={data.hosts}
+        selectedHostId={selectedHostId}
+        onSelectHostId={setSelectedHostId}
+      />
 
       <ArchiveUndoBanner
-        entries={pendingArchiveList}
+        entries={data.pendingArchiveList}
         theme={theme}
         compact={compact}
         onUndo={handleUndoArchive}
         onCommitNow={handleCommitArchiveNow}
       />
 
+      {actionError ? (
+        <View
+          style={[
+            sidebarStyles.actionErrorBanner,
+            {
+              borderColor: colors.statusDanger,
+              backgroundColor: colors.surface1,
+            },
+          ]}
+        >
+          <Icon name="AlertTriangle" size={13} color={colors.statusDanger} />
+          <Text style={[sidebarStyles.actionErrorText, { color: colors.statusDanger }]}>
+            {actionError}
+          </Text>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="关闭归档错误提示"
+            onPress={() => setActionError(null)}
+            hitSlop={4}
+            style={sidebarStyles.actionErrorCloseButton}
+          >
+            <Icon name="X" size={12} color={colors.foregroundMuted} />
+          </Pressable>
+        </View>
+      ) : null}
+
       <ScrollView
-        style={{ flex: 1 }}
-        contentContainerStyle={{ paddingTop: 4, paddingBottom: 20 }}
+        style={sidebarStyles.scroll}
+        contentContainerStyle={sidebarStyles.scrollContent}
         keyboardShouldPersistTaps="handled"
       >
-        {renderCollapsibleSection({
-          keyPrefix: "unread",
-          boundaryLabel: "未读区",
-          title: "未读",
-          iconName: "BellDot",
-          iconColor: colors.statusWarning,
-          badgeBg: colors.surface2,
-          badgeColor: colors.statusWarning,
-          badgeWeight: "700",
-          collapsed: unreadSectionCollapsed,
-          onToggle: toggleUnreadSection,
-          workspaces: unreadWorkspaces,
-          showDivider: hasSectionsBelowUnread,
-        })}
-        {renderCollapsibleSection({
-          keyPrefix: "running",
-          boundaryLabel: "运行中区",
-          title: "运行中",
-          iconName: "Activity",
-          iconColor: indicatorColor("running", colors),
-          badgeBg: colors.surface2,
-          badgeColor: indicatorColor("running", colors),
-          badgeWeight: "700",
-          collapsed: runningSectionCollapsed,
-          onToggle: toggleRunningSection,
-          workspaces: runningWorkspaces,
-          showDivider: hasSectionsBelowRunning,
-        })}
-        {renderCollapsibleSection({
-          keyPrefix: "recent",
-          boundaryLabel: "最近区",
-          title: "最近",
-          iconName: "Clock",
-          iconColor: colors.foregroundMuted,
-          badgeBg: colors.surface1,
-          badgeColor: colors.foregroundMuted,
-          badgeWeight: "600",
-          collapsed: recentSectionCollapsed,
-          onToggle: toggleRecentSection,
-          workspaces: recentWorkspaces,
-          showDivider: hasSectionsBelowRecent,
-        })}
+        <SectionErrorBoundary label="Bots" theme={theme}>
+          <BotsSection
+            theme={theme}
+            store={data.bots}
+            compact={compact}
+            searchQuery={query}
+            collapsed={botsSectionCollapsed}
+            onToggleCollapsed={toggles.botsSection}
+            activeAgentId={
+              active.agent && active.agent.hostId === data.bots.hostId ? active.agent.id : null
+            }
+            showDivider={data.unreadWorkspaces.length > 0 || data.sectionDividers.belowUnread}
+            openScreen={view.openScreen}
+            open={(id, hostId) =>
+              navigation.openAgent(
+                data.botHostAgents.find((agent) => agent.id === id) ?? {
+                  kind: "agent",
+                  id,
+                  hostId,
+                  key: JSON.stringify([hostId, id]),
+                },
+              )
+            }
+          />
+        </SectionErrorBoundary>
 
-        {pinnedWorkspaces.length > 0 ? (
-          <SectionErrorBoundary label="置顶区" theme={theme}>
-            <View style={{ paddingBottom: 6 }}>
-              <View
-                style={{
-                  flexDirection: "row",
-                  alignItems: "center",
-                  paddingHorizontal: 12,
-                  paddingTop: 6,
-                  paddingBottom: 4,
-                  gap: 6,
-                }}
-              >
-                <Icon name="Pin" size={13} color={colors.accent} />
-                <Text
-                  accessibilityRole="header"
-                  style={{
-                    color: colors.foregroundMuted,
-                    fontSize: 12,
-                    fontWeight: "600",
-                    lineHeight: 16,
-                    flex: 1,
-                  }}
-                >
-                  置顶
-                </Text>
-                <Text
-                  style={{
-                    color: colors.foregroundMuted,
-                    fontSize: 11,
-                    fontVariant: ["tabular-nums"],
-                  }}
-                >
-                  {pinnedWorkspaces.length}
-                </Text>
-              </View>
+        <SidebarWorkspaceSections
+          isSearching={data.isSearching}
+          unreadWorkspaces={data.unreadWorkspaces}
+          pendingWorkspaces={data.pendingWorkspaces}
+          standardRunningWorkspaces={data.standardRunningWorkspaces}
+          factoryTaskWorkspaces={data.factoryTaskWorkspaces}
+          factoryRunningWorkspaces={data.factoryRunningWorkspaces}
+          recentWorkspaces={data.recentWorkspaces}
+          unreadSectionCollapsed={unreadSectionCollapsed}
+          pendingSectionCollapsed={pendingSectionCollapsed}
+          runningSectionCollapsed={runningSectionCollapsed}
+          factoryTaskSectionCollapsed={factoryTaskSectionCollapsed}
+          factoryRunningSectionCollapsed={factoryRunningSectionCollapsed}
+          recentSectionCollapsed={recentSectionCollapsed}
+          onToggleUnread={toggles.unreadSection}
+          onTogglePending={toggles.pendingSection}
+          onToggleRunning={toggles.runningSection}
+          onToggleFactoryTask={toggles.factoryTaskSection}
+          onToggleFactoryRunning={toggles.factoryRunningSection}
+          onToggleRecent={toggles.recentSection}
+          dividers={data.sectionDividers}
+          shared={sharedRowProps}
+        />
 
-              {pinnedWorkspaces.map((workspaceRef) => (
-                <WorkspaceItemRow
-                  key={workspaceRef.key}
-                  reference={workspaceRef}
-                  active={active.workspace?.key === workspaceRef.key}
-                  effectivePinned
-                  hitstopActive={hitstopKeys.has(workspaceRef.key)}
-                  showProjectName
-                  hostLabel={
-                    showHostBadges ? (hostLabelsById.get(workspaceRef.hostId) ?? null) : null
-                  }
-                  navigation={navigation}
-                  theme={theme}
-                  compact={compact}
-                  onTogglePin={handleTogglePin}
-                  onRequestArchive={handleRequestArchive}
-                />
-              ))}
+        <PinnedWorkspacesSection
+          workspaces={data.pinnedWorkspaces}
+          showDivider={
+            data.projection.mainGroups.length > 0 || data.projection.emptyProjectCount > 0
+          }
+          shared={sharedRowProps}
+        />
 
-              {projection.mainGroups.length > 0 || projection.emptyProjectCount > 0 ? (
-                <View
-                  style={{
-                    height: 1,
-                    backgroundColor: colors.border,
-                    marginHorizontal: 10,
-                    marginTop: 6,
-                  }}
-                />
-              ) : null}
-            </View>
-          </SectionErrorBoundary>
-        ) : null}
+        <ProjectGroupsSection groups={data.projection.mainGroups} tree={projectTreeContext} />
 
-        {projection.mainGroups.length > 0 ? (
-          <SectionErrorBoundary label="项目分组" theme={theme}>
-            <View>{projection.mainGroups.map((group) => renderFolderNode(group))}</View>
-          </SectionErrorBoundary>
-        ) : null}
+        <SidebarIdleProjectsHint emptyStateKind={data.emptyStateKind} theme={theme} />
 
-        {emptyStateKind === "all-projects-idle" ? (
-          <View style={{ paddingHorizontal: 14, paddingTop: 14, paddingBottom: 6 }}>
-            <Text style={{ color: colors.foregroundMuted, fontSize: 12, lineHeight: 18 }}>
-              当前没有活跃工作区，展开下方空闲项目可快速新建。
-            </Text>
-          </View>
-        ) : null}
+        <EmptyProjectsSection
+          isSearching={data.isSearching}
+          hideEmptyProjects={hideEmptyProjects}
+          emptyProjectCount={data.projection.emptyProjectCount}
+          emptySectionExpanded={emptySectionExpanded}
+          emptyGroups={data.projection.emptyGroups}
+          onToggleEmptySection={toggles.emptySection}
+          tree={projectTreeContext}
+        />
 
-        {!isSearching && hideEmptyProjects && projection.emptyProjectCount > 0 ? (
-          <SectionErrorBoundary label="空闲项目" theme={theme}>
-            <View style={{ marginTop: 8 }}>
-              <View
-                style={{
-                  height: 1,
-                  backgroundColor: colors.border,
-                  marginHorizontal: 10,
-                  marginBottom: 4,
-                }}
-              />
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel={`${emptySectionExpanded ? "收起" : "展开"} ${projection.emptyProjectCount} 个空闲项目`}
-                onPress={toggleEmptySection}
-                style={({ pressed }) => ({
-                  flexDirection: "row",
-                  alignItems: "center",
-                  minHeight: compact ? 36 : 30,
-                  paddingLeft: 8,
-                  paddingRight: 10,
-                  paddingVertical: compact ? 6 : 4,
-                  marginHorizontal: 4,
-                  borderRadius: 6,
-                  gap: 6,
-                  backgroundColor: pressed ? colors.surface2 : "transparent",
-                })}
-              >
-                <Icon
-                  name={emptySectionExpanded ? "ChevronDown" : "ChevronRight"}
-                  size={14}
-                  color={colors.foregroundMuted}
-                />
-                <Icon name="FolderClock" size={13} color={colors.foregroundMuted} />
-                <Text
-                  style={{
-                    flex: 1,
-                    color: colors.foregroundMuted,
-                    fontSize: 12,
-                    fontWeight: "600",
-                    lineHeight: 16,
-                  }}
-                >
-                  空闲项目
-                </Text>
-                <View
-                  style={{
-                    minWidth: 20,
-                    paddingHorizontal: 6,
-                    height: 18,
-                    borderRadius: 999,
-                    backgroundColor: colors.surface1,
-                    alignItems: "center",
-                    justifyContent: "center",
-                  }}
-                >
-                  <Text
-                    style={{
-                      color: colors.foregroundMuted,
-                      fontSize: 11,
-                      fontWeight: "600",
-                      fontVariant: ["tabular-nums"],
-                    }}
-                  >
-                    {projection.emptyProjectCount}
-                  </Text>
-                </View>
-              </Pressable>
-
-              {emptySectionExpanded
-                ? projection.emptyGroups.map((group) => renderFolderNode(group, true))
-                : null}
-            </View>
-          </SectionErrorBoundary>
-        ) : null}
-
-        {emptyStateKind === "connecting" ||
-        emptyStateKind === "offline" ||
-        emptyStateKind === "no-search-matches" ||
-        emptyStateKind === "no-projects" ? (
-          <View
-            style={{
-              paddingHorizontal: 16,
-              paddingVertical: 28,
-              alignItems: "center",
-              gap: emptyStateKind === "connecting" ? 10 : 8,
-            }}
-          >
-            {emptyStateKind === "connecting" ? (
-              <ActivityIndicator size="small" color={colors.accent} />
-            ) : (
-              <Icon
-                name={
-                  emptyStateKind === "offline"
-                    ? "WifiOff"
-                    : emptyStateKind === "no-search-matches"
-                      ? "SearchX"
-                      : "FolderOpen"
-                }
-                size={22}
-                color={emptyStateKind === "offline" ? colors.statusDanger : colors.foregroundMuted}
-              />
-            )}
-            <Text style={{ color: colors.foregroundMuted, fontSize: 13, textAlign: "center" }}>
-              {emptyStateKind === "connecting"
-                ? "正在连接主机…"
-                : emptyStateKind === "offline"
-                  ? "当前主机未连接"
-                  : emptyStateKind === "no-search-matches"
-                    ? `未找到匹配「${query.trim()}」的工作区或项目`
-                    : "尚未添加项目"}
-            </Text>
-            {emptyStateKind === "no-search-matches" ? (
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel="清除搜索条件"
-                onPress={clearQuery}
-                style={({ pressed }) => ({
-                  paddingHorizontal: 12,
-                  paddingVertical: 6,
-                  borderRadius: 6,
-                  borderWidth: 1,
-                  borderColor: colors.border,
-                  backgroundColor: pressed ? colors.surface2 : colors.surface1,
-                })}
-              >
-                <Text style={{ color: colors.foreground, fontSize: 12, fontWeight: "500" }}>
-                  清除搜索
-                </Text>
-              </Pressable>
-            ) : null}
-          </View>
-        ) : null}
+        <SidebarEmptyState
+          emptyStateKind={data.emptyStateKind}
+          query={query}
+          onClearQuery={clearQuery}
+          theme={theme}
+        />
 
         {device.degraded || device.saveError ? (
-          <Text
-            style={{
-              color: colors.statusWarning,
-              fontSize: 11,
-              paddingHorizontal: 12,
-              paddingTop: 8,
-            }}
-          >
+          <Text style={[sidebarStyles.degradedNotice, { color: colors.statusWarning }]}>
             {device.saveError ?? "本机偏好存储暂不可用，当前仅在本次会话生效"}
           </Text>
         ) : null}

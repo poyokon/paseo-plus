@@ -1,0 +1,827 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { registerLocalTs } from "../../test-support/local-ts.mjs";
+import { test } from "node:test";
+import { compileFunction } from "node:vm";
+import type { PluginHostProps } from "@getpaseo/plugin/client";
+import ts from "typescript";
+import type { FactoryCheckRun, FactoryRun, FactorySnapshot } from "../../shared/factory";
+import type { ConversationCardProps } from "./conversation-card";
+import type { FactoryConnectionState } from "./store";
+
+const loader = registerLocalTs();
+const sharedFactory = await import("../../shared/factory");
+const factoryEvidence = await import("../../shared/factory-evidence");
+const factoryModel = await import("./model");
+const conversationModel = await import("./conversation-model");
+const uiTokens = await import("../ui/tokens");
+loader.deregister();
+
+type ModLoader = (exports: Record<string, unknown>, req: (id: string) => unknown) => unknown;
+const compileTsx = (rel: string): ModLoader =>
+  compileFunction(
+    ts.transpileModule(readFileSync(new URL(rel, import.meta.url), "utf8"), {
+      fileName: rel,
+      compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX },
+    }).outputText,
+    ["exports", "require"],
+  ) as ModLoader;
+
+const loadPrimitives = compileTsx("../ui/primitives.tsx");
+const loadDispatchHistory = compileTsx("./dispatch-history.tsx");
+const loadConversationCard = compileTsx("./conversation-card.tsx");
+const theme: PluginHostProps["theme"] = {
+  colors: {
+    surface0: "#0D0E11", surface1: "#14161B", surface2: "#1C1F28", border: "#23262E",
+    foreground: "#F3F4F6", foregroundMuted: "#9BA1AE", accent: "#5E6AD2", accentForeground: "#FFFFFF",
+    statusWarning: "#F59E0B", statusSuccess: "#10B981", statusDanger: "#EF4444",
+  },
+};
+
+type VNode = { type: unknown; props: Record<string, unknown>; key: string | null };
+type LayoutEffect = { deps: readonly unknown[]; cleanup?: () => void };
+type HookBucket = { effects: LayoutEffect[]; states: unknown[]; memos: { deps?: readonly unknown[]; value: unknown }[]; refs: { current: unknown }[] };
+const FRAGMENT = Symbol("Fragment");
+const isVNode = (v: unknown): v is VNode => typeof v === "object" && v !== null && "type" in v && "props" in v;
+
+function createRenderer() {
+  const buckets = new Map<string, HookBucket>();
+  const layoutEffects: (() => void)[] = [];
+  let effectIndex = 0;
+  let path = "root", sIdx = 0, mIdx = 0, rIdx = 0, rootEl: VNode | null = null;
+  const bucket = (p: string) => buckets.get(p) ?? (buckets.set(p, { effects: [], states: [], memos: [], refs: [] }), buckets.get(p)!);
+  const mkEl = (type: unknown, props: Record<string, unknown>, key?: string | number): VNode => ({
+    type, props: props ?? {}, key: key !== undefined ? String(key) : null,
+  });
+  const reactRuntime = { Fragment: FRAGMENT, jsx: mkEl, jsxs: mkEl };
+  const react = {
+    Fragment: FRAGMENT,
+    useState<T>(init: T | (() => T)): [T, (next: T | ((prev: T) => T)) => void] {
+      const b = bucket(path), i = sIdx++;
+      if (!(i in b.states)) b.states[i] = typeof init === "function" ? (init as () => T)() : init;
+      return [b.states[i] as T, (n) => { b.states[i] = typeof n === "function" ? (n as (p: T) => T)(b.states[i] as T) : n; }];
+    },
+    useMemo<T>(fn: () => T, deps?: readonly unknown[]): T {
+      const b = bucket(path), i = mIdx++, c = b.memos[i];
+      if (c?.deps && deps && c.deps.length === deps.length && c.deps.every((v, k) => Object.is(v, deps[k]))) return c.value as T;
+      const value = fn();
+      b.memos[i] = { deps, value };
+      return value;
+    },
+    useLayoutEffect(setup: () => void | (() => void), deps: readonly unknown[]) {
+      const b = bucket(path), i = effectIndex++;
+      const previous = b.effects[i];
+      if (previous?.deps.length === deps.length && deps.every((v, k) => Object.is(v, previous.deps[k]))) return;
+      layoutEffects.push(() => {
+        previous?.cleanup?.();
+        const cleanup = setup();
+        b.effects[i] = { deps, cleanup: cleanup || undefined };
+      });
+    },
+    useRef<T>(init: T): { current: T } {
+      const b = bucket(path), i = rIdx++;
+      if (!(i in b.refs)) b.refs[i] = { current: init };
+      return b.refs[i] as { current: T };
+    },
+  };
+
+  function expand(node: unknown, cur: string, used: Set<string>): unknown {
+    if (node == null || typeof node !== "object") return node;
+    if (Array.isArray(node)) return node.map((c, i) => expand(c, `${cur}[${i}]`, used));
+    if (!isVNode(node)) return node;
+    const next = `${cur}/${node.key !== null ? `k:${node.key}` : typeof node.type === "function" ? node.type.name || "fn" : String(node.type)}`;
+    if (node.type === FRAGMENT) return expand(node.props.children, next, used);
+    if (typeof node.type === "function") {
+      used.add(next);
+      const saved = [path, sIdx, mIdx, rIdx, effectIndex] as const;
+      path = next; sIdx = mIdx = rIdx = effectIndex = 0;
+      try { return expand((node.type as (p: Record<string, unknown>) => unknown)(node.props), `${next}>`, used); }
+      finally { [path, sIdx, mIdx, rIdx, effectIndex] = saved; }
+    }
+    const props = { ...node.props };
+    if ("children" in props) props.children = expand(props.children, `${next}.c`, used);
+    return { type: node.type, props, key: node.key };
+  }
+
+  function render(el: VNode): unknown {
+    rootEl = el;
+    const used = new Set<string>();
+    const tree = expand(el, "root", used);
+    for (const [key, hooks] of buckets) {
+      if (used.has(key)) continue;
+      for (const effect of hooks.effects) effect.cleanup?.();
+      buckets.delete(key);
+    }
+    for (const effect of layoutEffects.splice(0)) effect();
+    return tree;
+  }
+  return { react, reactRuntime, render, rerender: () => render(rootEl!) };
+}
+
+function collectText(node: unknown): string {
+  if (node == null || typeof node === "boolean") return "";
+  if (typeof node === "string" || typeof node === "number") return String(node);
+  if (Array.isArray(node)) return node.map(collectText).join(" ");
+  if (!isVNode(node)) return "";
+  return [node.props.label, node.props.message, collectText(node.props.children)]
+    .filter((v): v is string => typeof v === "string" && v.length > 0).join(" ");
+}
+
+function findAll(node: unknown, predicate: (vnode: VNode) => boolean, out: VNode[] = []): VNode[] {
+  if (Array.isArray(node)) { for (const c of node) findAll(c, predicate, out); return out; }
+  if (!isVNode(node)) return out;
+  if (predicate(node)) out.push(node);
+  if ("children" in node.props) findAll(node.props.children, predicate, out);
+  return out;
+}
+
+function findPressables(node: unknown, match: string | RegExp, out: VNode[] = []): VNode[] {
+  if (Array.isArray(node)) { for (const c of node) findPressables(c, match, out); return out; }
+  if (!isVNode(node)) return out;
+  if (node.type === "Pressable") {
+    const label = `${collectText(node)} ${typeof node.props.accessibilityLabel === "string" ? node.props.accessibilityLabel : ""}`;
+    if (typeof match === "string" ? label.includes(match) : match.test(label)) out.push(node);
+  }
+  if ("children" in node.props) findPressables(node.props.children, match, out);
+  return out;
+}
+
+const makeCheck = (overrides: Partial<FactoryCheckRun> = {}): FactoryCheckRun => ({
+  id: "chk-1", command: "npm test", kind: "test", exitCode: 0, passed: 6, failed: 0, skipped: 0,
+  durationMs: 420, summary: "6 passed", logUrl: null, at: "2026-12-16T15:00:00.000Z", source: "local-host",
+  ...overrides,
+});
+
+const makeReviewRun = (overrides: Partial<FactoryRun> = {}): FactoryRun =>
+  sharedFactory.FactoryRunSchema.parse({
+    id: "run-1", revision: 3, projectId: "proj-1", projectName: "paseo-plus",
+    workspaceId: "ws-1", workspaceName: "factory/run-1", cwd: "/workspace/paseo-plus", branch: "factory/run-1",
+    title: "修复会话卡片验收", requirement: "仅保留安全验收入口", phase: "review", status: "ready",
+    originAgentId: "agent-main", originWorkspaceId: "ws-source",
+    review: { verdict: "approved", summary: "复核通过", blockers: [], advisories: [], unverified: [], commitSha: "abc1234", at: "2026-12-16T15:00:00.000Z" },
+    checkRuns: [makeCheck()], createdAt: "2026-12-16T14:50:00.000Z", updatedAt: "2026-12-16T15:00:00.000Z",
+    ...overrides,
+  });
+
+function createHarness(opts: {
+  runs?: FactoryRun[]; hasSnapshot?: boolean; connectionState?: FactoryConnectionState; error?: string | null;
+  controlRun?: (input: unknown) => Promise<FactoryRun>;
+  requestChanges?: (input: unknown) => Promise<FactoryRun>;
+  syncPrStatus?: () => Promise<{ summary: string }>;
+  skipDelete?: boolean;
+  skipArchive?: boolean;
+}) {
+  const renderer = createRenderer();
+  const calls = {
+    acceptRun: [] as unknown[], refresh: 0, openExternalUrl: [] as string[], errors: [] as string[],
+    syncPrStatus: [] as unknown[], syncRemoteHead: [] as unknown[], closeExternalPr: [] as unknown[],
+    discardRun: [] as unknown[], archiveRuns: [] as unknown[], deleteRuns: [] as unknown[],
+  };
+  const runs = opts.runs ?? [];
+  const snapshot: FactorySnapshot | null = opts.hasSnapshot === false ? null : {
+    runs, profiles: [], slotBindings: { planner: null, builder: null, reviewer: null }, settings: sharedFactory.DEFAULT_FACTORY_SETTINGS,
+  };
+  const feed = {
+    snapshot, runs, connectionState: opts.connectionState ?? "connected", error: opts.error ?? null, actionError: null,
+    busyRunIds: new Set<string>(), isRunBusy: () => false, openOverview: () => true, clearActionError: () => {},
+    refresh: async () => { calls.refresh += 1; },
+    acceptRun: async (input: unknown) => { calls.acceptRun.push(input); return makeReviewRun({ phase: "done", status: "done" }); },
+    async syncPrStatus(input: unknown) {
+      calls.syncPrStatus.push(input);
+      return opts.syncPrStatus ? opts.syncPrStatus() : { summary: "已同步测试 PR" };
+    },
+    async syncRemoteHead(input: unknown) { calls.syncRemoteHead.push(input); },
+    async closeExternalPr(input: unknown) { calls.closeExternalPr.push(input); },
+    async discardRun(input: unknown) { calls.discardRun.push(input); },
+    async archiveRuns(input: { runIds: string[]; archived: boolean }) {
+      calls.archiveRuns.push(input);
+      if (opts.skipArchive) return { archivedIds: [] };
+      feed.runs = feed.runs.map((run) => input.runIds.includes(run.id)
+        ? { ...run, revision: run.revision + 1, archivedAt: input.archived ? "2026-12-16T15:00:00Z" : null }
+        : run);
+      return { archivedIds: input.runIds };
+    },
+    async deleteRuns(input: { runIds: string[] }) {
+      calls.deleteRuns.push(input);
+      if (opts.skipDelete) return { deletedIds: [] };
+      feed.runs = feed.runs.filter((run) => !input.runIds.includes(run.id));
+      return { deletedIds: input.runIds };
+    },
+    controlRun: opts.controlRun ?? (async () => makeReviewRun()), approvePlan: async () => makeReviewRun(),
+    revisePlan: async () => makeReviewRun(), requestChanges: opts.requestChanges ?? (async () => makeReviewRun()),
+  };
+  const host = (type: string) => (props: Record<string, unknown>) => ({ type, props, key: null });
+  const modules: Record<string, unknown> = {
+    react: renderer.react, "react/jsx-runtime": renderer.reactRuntime,
+    "react-native": { Platform: { OS: "macos" }, Pressable: host("Pressable"), Text: host("Text"), View: host("View") },
+    "@getpaseo/plugin/client": { openExternalUrl: async (url: string) => { calls.openExternalUrl.push(url); } },
+    "@getpaseo/plugin/client/ui": { Icon: host("Icon"), TextInput: host("TextInput"), useToast: () => ({ show() {}, error: (message: string) => calls.errors.push(message) }) },
+    "../../shared/factory": sharedFactory, "../../shared/factory-evidence": factoryEvidence,
+    "../ui/tokens": uiTokens, "./tokens": uiTokens,
+    "./model": factoryModel, "./conversation-model": conversationModel, "./session-detail": { CompactProgressBar: () => null },
+    "./store": { useFactoryFeed: () => feed, useFactoryClock: () => Date.parse("2026-12-16T15:01:00.000Z") },
+  };
+  const req = (id: string) => { if (id in modules) return modules[id]; throw new Error(`Unexpected require: ${id}`); };
+  const primitives: Record<string, unknown> = {};
+  loadPrimitives(primitives, req);
+  modules["../ui/primitives"] = primitives;
+  const dispatchMod: Record<string, unknown> = {};
+  loadDispatchHistory(dispatchMod, req);
+  modules["./dispatch-history"] = dispatchMod;
+  const cardMod: Record<string, unknown> = {};
+  loadConversationCard(cardMod, req);
+  const ConversationCard = cardMod.ConversationCard as (props: ConversationCardProps) => unknown;
+  return {
+    calls,
+    feed,
+    primitives,
+    render: renderer.render,
+    renderCard: (agentId: string, runId = "run-1", activeTheme: PluginHostProps["theme"] = theme, workspaceId = "ws-source") =>
+      renderer.render({ type: ConversationCard, props: { agentId, workspaceId, runId, theme: activeTheme }, key: null }),
+    rerender: renderer.rerender,
+  };
+}
+
+test("跨主管不渲染：仅匹配 originAgentId 时渲染卡片", () => {
+  const h = createHarness({ runs: [makeReviewRun({ originAgentId: "agent-other" })] });
+  assert.equal(h.renderCard("agent-main", "run-1"), null);
+  assert.equal(h.renderCard("  ", "run-1"), null);
+  assert.equal(h.renderCard("agent-other", "run-1", undefined, "ws-1"), null);
+  const matched = h.renderCard("agent-other", "run-1");
+  assert.notEqual(matched, null);
+  assert.match(collectText(matched), /修复会话卡片验收/);
+});
+
+test("断线只读：重连或报错时禁点操作并拦截提交，刷新仍可用", async () => {
+  const h = createHarness({ runs: [makeReviewRun()], connectionState: "reconnecting", error: "主机连接中断" });
+  const tree = h.renderCard("agent-main");
+  assert.match(collectText(tree), /只读模式.*主机连接中断/);
+  const acceptBtn = findPressables(tree, "验收（仅保留分支）")[0];
+  const reworkBtn = findPressables(tree, "反馈返工")[0];
+  const refreshBtn = findPressables(tree, "刷新")[0];
+  assert.ok(acceptBtn && reworkBtn && refreshBtn);
+  assert.equal(acceptBtn.props.disabled, true);
+  assert.equal(reworkBtn.props.disabled, true);
+  (acceptBtn.props.onPress as () => void)();
+  (refreshBtn.props.onPress as () => void)();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(h.calls.acceptRun.length, 0);
+  assert.equal(h.calls.refresh, 1);
+
+  const noSnap = createHarness({ hasSnapshot: false, connectionState: "error", error: "连接超时" }).renderCard("agent-main");
+  assert.match(collectText(noSnap), /只读.*连接超时/);
+  assert.equal(findPressables(noSnap, /验收/).length, 0);
+});
+
+test("继续和失败重试按实际回执显示结果", async () => {
+  const interrupted = makeReviewRun({
+    phase: "build", status: "interrupted", review: null,
+    lastError: "中断对账保留（dirty_worktree）：工作树存在未提交改动",
+  });
+  for (const [label, action, returned] of [
+    ["保留改动继续", "resume", interrupted],
+    ["重试", "retry", makeReviewRun({
+      ...interrupted, revision: 4, lastError: "中断对账保留（branch_mismatch）：分支不匹配",
+    })],
+    ["保留改动继续", "resume", makeReviewRun({ revision: 4, phase: "prepare", status: "needs_input" })],
+    ["保留改动继续", "resume", makeReviewRun({ revision: 4, phase: "build", status: "failed", lastError: "主机启动执行失败" })],
+    ["保留改动继续", "resume", makeReviewRun({ revision: 4, prNumber: 58 })],
+    ["保留改动继续", "resume", makeReviewRun({ revision: 4, phase: "build", status: "running" })],
+  ] as const) {
+    const calls: unknown[] = [];
+    const h = createHarness({
+      runs: [action === "retry" ? { ...interrupted, status: "failed" } : interrupted],
+      controlRun: async (input) => { calls.push(input); return returned; },
+    });
+    const button = findPressables(h.renderCard("agent-main"), label)[0]!;
+    assert.equal(button.props.disabled, false);
+    const press = button.props.onPress as () => void;
+    press();
+    press();
+    if (action === "resume") {
+      assert.match(collectText(h.rerender()), /正在等待主机回执/);
+      assert.equal(findPressables(h.rerender(), "重试").length, 0);
+    }
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(calls, [{ runId: interrupted.id, expectedRevision: interrupted.revision, action,
+      ...(action === "resume" ? { preserveChanges: true } : {}) }]);
+    const feedback = collectText(h.rerender());
+    if (returned.status === "interrupted") {
+      assert.match(feedback, /任务仍处于中断状态/);
+      assert.ok(feedback.includes(returned.lastError!));
+      assert.doesNotMatch(feedback, /已恢复后台执行|已触发当前阶段重试/);
+      if (action === "resume") assert.match(feedback, /先核对.*保留改动继续/s);
+      else assert.doesNotMatch(feedback, /先核对工作树/);
+    } else if (returned.status === "ready") {
+      assert.match(feedback, /已找到 PR #58，等待验收/);
+      assert.doesNotMatch(feedback, /已恢复后台执行/);
+    } else if (returned.status === "needs_input" || returned.status === "failed") {
+      assert.match(feedback, returned.status === "needs_input" ? /等待确认方案/ : /主机启动执行失败/);
+      assert.doesNotMatch(feedback, /已恢复后台执行/);
+    } else {
+      assert.match(feedback, /已恢复后台执行/);
+    }
+  }
+});
+
+test("验收未检查与检查失败时禁止点击验收", () => {
+  const unchecked = createHarness({ runs: [makeReviewRun({ checkRuns: [] })] }).renderCard("agent-main");
+  assert.equal(findPressables(unchecked, /验收/).length, 0);
+  assert.match(collectText(unchecked), /未跑自动检查.*当前暂不可直接验收/s);
+  assert.equal(findPressables(unchecked, "反馈返工")[0]?.props.disabled, false);
+
+  const failed = createHarness({
+    runs: [makeReviewRun({ checkRuns: [makeCheck({ exitCode: 1, passed: 5, failed: 1 })] })],
+  }).renderCard("agent-main");
+  assert.equal(findPressables(failed, /验收/).length, 0);
+  assert.match(collectText(failed), /有阻塞待处理/);
+  assert.match(collectText(failed), /1 ✗/);
+  assert.match(collectText(failed), /当前暂不可直接验收/);
+});
+
+test("当前失败优先于五条更新的成功检查", () => {
+  const h = createHarness({
+    runs: [makeReviewRun({
+      checkRuns: [
+        makeCheck({ command: "npm run blocked", exitCode: 2 }),
+        ...Array.from({ length: 5 }, (_, i) => makeCheck({
+          id: `pass-${i}`, command: `npm run pass-${i}`, at: "2026-12-16T15:01:00.000Z",
+        })),
+      ],
+    })],
+  });
+  const tree = h.renderCard("agent-main");
+  assert.doesNotMatch(collectText(tree), /npm run blocked/);
+  const toggle = findPressables(tree, "查看失败原因（1）")[0]!;
+  assert.equal(toggle.props.accessibilityRole, "button");
+  assert.equal((toggle.props.accessibilityState as { expanded: boolean }).expanded, false);
+  (toggle.props.onPress as () => void)();
+  const expanded = h.rerender();
+  assert.match(collectText(expanded), /当前检查（5\/6）.*npm run blocked.*exit 2.*npm run pass-4/s);
+  assert.doesNotMatch(collectText(expanded), /npm run pass-0/);
+  const more = findPressables(expanded, "展开更多检查（1）")[0]!;
+  (more.props.onPress as () => void)();
+  const all = h.rerender();
+  assert.match(collectText(all), /当前检查（6\/6）.*npm run pass-0/s);
+  const less = findPressables(all, "收起更多检查")[0]!;
+  assert.equal((less.props.accessibilityState as { expanded: boolean }).expanded, true);
+  (less.props.onPress as () => void)();
+  assert.doesNotMatch(collectText(h.rerender()), /npm run pass-0/);
+});
+
+test("同仓库命令重跑成功后只显示当前结果", () => {
+  const h = createHarness({
+    runs: [makeReviewRun({
+      checkRuns: [
+        makeCheck({ id: "old", repoId: "app", repoName: "App", exitCode: 2 }),
+        makeCheck({ id: "new", repoId: "app", repoName: "App", at: "2026-12-16T15:01:00.000Z" }),
+      ],
+    })],
+  });
+  const tree = h.renderCard("agent-main");
+  assert.equal(findPressables(tree, "查看失败原因").length, 0);
+  const toggle = findPressables(tree, "证据明细")[0]!;
+  (toggle.props.onPress as () => void)();
+  assert.equal(findAll(h.rerender(), (node) => node.type === "Text" && collectText(node) === "[App] npm test").length, 1);
+});
+
+test("断连可查看多仓当前失败，只有安全日志链接可打开", () => {
+  const runs = [makeReviewRun({
+    checkRuns: [
+      makeCheck({ id: "old", repoId: "app", repoName: "App", exitCode: 7, logUrl: "https://logs.example.invalid/old" }),
+      makeCheck({ id: "empty", repoId: "api", passed: 0, logUrl: "https://user:pass@logs.example.invalid/empty" }),
+      makeCheck({ id: "failed", repoId: "worker", passed: 5, failed: 1, summary: "RAW_LOG_FIXTURE" }),
+      makeCheck({ id: "pass", repoId: "app", repoName: "App", at: "2026-12-16T15:01:00.000Z", logUrl: "https://logs.example.invalid/current" }),
+    ],
+  })];
+  const h = createHarness({ runs, connectionState: "reconnecting" });
+  const tree = h.renderCard("agent-main");
+  const toggle = findPressables(tree, "查看失败原因（2）")[0]!;
+  assert.notEqual(toggle.props.disabled, true);
+  (toggle.props.onPress as () => void)();
+  const details = h.rerender();
+  assert.match(collectText(details), /\[worker\] npm test.*failed 1, exit 0.*\[api\] npm test.*未执行有效测试.*\[App\] npm test.*6✓/s);
+  assert.doesNotMatch(collectText(details), /exit 7|RAW_LOG_FIXTURE|user:pass/);
+  const links = findPressables(details, "日志");
+  assert.equal(links.length, 1);
+  assert.equal(links[0]?.props.accessibilityRole, "link");
+  (links[0]!.props.onPress as () => void)();
+  assert.deepEqual(h.calls.openExternalUrl, ["https://logs.example.invalid/current"]);
+  assert.equal(findPressables(details, "反馈返工")[0]?.props.disabled, true);
+  assert.notEqual(findPressables(details, "刷新")[0]?.props.disabled, true);
+  (findPressables(details, "收起证据")[0]!.props.onPress as () => void)();
+  assert.doesNotMatch(collectText(h.rerender()), /\[worker\] npm test/);
+});
+
+test("检查与复核通过后仅提供 keep-branch 安全验收且不清理工作树", async () => {
+  const h = createHarness({ runs: [makeReviewRun()] });
+  const tree = h.renderCard("agent-main");
+  assert.match(collectText(tree), /保留分支与工作树（不合并、不推送/);
+  assert.equal(findPressables(tree, /合并|推送|清理/).length, 0);
+  const acceptBtn = findPressables(tree, "验收（仅保留分支）")[0];
+  assert.ok(acceptBtn && acceptBtn.props.disabled === false);
+  (acceptBtn.props.onPress as () => void)();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(h.calls.acceptRun, [
+    { runId: "run-1", expectedRevision: 3, mode: "keep-branch", cleanupWorktree: false },
+  ]);
+  assert.match(collectText(h.rerender()), /已结束任务 · 已保留分支与工作树/);
+});
+
+test("运行中状态指示在绿色主题 accent 下使用标准蓝，默认 info 徽章保持 accent", () => {
+  const greenTheme: PluginHostProps["theme"] = {
+    colors: { ...theme.colors, accent: "#0F766E" },
+  };
+  const h = createHarness({
+    runs: [makeReviewRun({ phase: "build", status: "running", activeSlot: "builder" })],
+  });
+  const tree = h.renderCard("agent-main", "run-1", greenTheme);
+  const views = findAll(tree, (n) => n.type === "View");
+  const texts = findAll(tree, (n) => n.type === "Text");
+  const flatStyle = (style: unknown): Record<string, unknown> =>
+    Array.isArray(style)
+      ? Object.assign({}, ...style.filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object")))
+      : style && typeof style === "object"
+        ? (style as Record<string, unknown>)
+        : {};
+
+  assert.ok(
+    views.some((v) => flatStyle(v.props.style).borderLeftColor === "#60A5FA"),
+    "Running card left border should use standard status blue",
+  );
+  assert.ok(
+    views.some((v) => {
+      const s = flatStyle(v.props.style);
+      return s.width === 7 && s.height === 7 && s.backgroundColor === "#60A5FA";
+    }),
+    "Running status dot should use standard status blue",
+  );
+  const statusBadgeText = texts.find((n) => collectText(n) === "正在做");
+  assert.equal(flatStyle(statusBadgeText?.props.style).color, "#60A5FA");
+
+  const Badge = h.primitives.Badge as (props: Record<string, unknown>) => unknown;
+  const defaultInfoBadge = h.render({ type: Badge, props: { theme: greenTheme, tone: "info", label: "推荐" }, key: null });
+  const defaultInfoText = findAll(defaultInfoBadge, (n) => n.type === "Text")[0];
+  assert.equal(flatStyle(defaultInfoText?.props.style).color, "#0F766E");
+});
+
+test("反馈草稿清空、撤销与版本隔离", () => {
+  const review = makeReviewRun();
+  review.review!.advisories = ["补回归"];
+  const other = makeReviewRun({ id: "run-2" });
+  const h = createHarness({ runs: [review, other] });
+  const press = (label: string) => {
+    const button = findPressables(h.rerender(), label)[0];
+    assert.ok(button, label);
+    (button.props.onPress as () => void)();
+  };
+  const input = () => findAll(h.rerender(), (node) => node.type === "TextInput")[0]!;
+
+  h.renderCard("agent-main");
+  press("反馈返工");
+  (input().props.onChangeText as (text: string) => void)(" 保留原文 ");
+  press("补回归");
+  press("清空草稿");
+  assert.equal(input().props.value, "");
+  assert.equal((findPressables(h.rerender(), "补回归")[0]!.props.accessibilityState as { selected: boolean }).selected, false);
+  h.feed.runs = [{ ...review, revision: 4 }, other];
+  press("撤销清空");
+  assert.equal(input().props.value, " 保留原文 ");
+  assert.equal((findPressables(h.rerender(), "补回归")[0]!.props.accessibilityState as { selected: boolean }).selected, true);
+
+  press("清空草稿");
+  press("补回归");
+  assert.equal(findPressables(h.rerender(), "撤销清空").length, 0);
+  press("清空草稿");
+  (input().props.onChangeText as (text: string) => void)("新草稿");
+  assert.equal(findPressables(h.rerender(), "撤销清空").length, 0);
+  press("清空草稿");
+  h.feed.connectionState = "reconnecting";
+  assert.equal(input().props.editable, false);
+  assert.equal(findPressables(h.rerender(), "撤销清空")[0]?.props.disabled, true);
+  press("撤销清空");
+  assert.equal(input().props.value, "");
+  h.feed.connectionState = "connected";
+  h.feed.runs = [{ ...review, requirementRevision: review.requirementRevision + 1 }, other];
+  press("反馈返工");
+  assert.equal(input().props.value, "");
+  assert.equal(findPressables(h.rerender(), "撤销清空").length, 0);
+
+  (input().props.onChangeText as (text: string) => void)("切换前草稿");
+  press("清空草稿");
+  h.renderCard("agent-main", "run-2");
+  h.renderCard("agent-main");
+  press("反馈返工");
+  assert.equal(input().props.value, "");
+  assert.equal(findPressables(h.rerender(), "撤销清空").length, 0);
+});
+
+test("提交反馈即时防重，失败保留草稿，成功换版后仍可看到回执", async () => {
+  const review = makeReviewRun();
+  review.review!.advisories = ["补回归"];
+  const next = makeReviewRun({
+    phase: "build", status: "running", revision: 4, requirementRevision: review.requirementRevision + 1,
+  });
+  const calls: unknown[] = [];
+  let rejectFirst!: (error: Error) => void;
+  const first = new Promise<FactoryRun>((_resolve, reject) => { rejectFirst = reject; });
+  let resolveSecond!: (run: FactoryRun) => void;
+  const second = new Promise<FactoryRun>((resolve) => { resolveSecond = resolve; });
+  const h = createHarness({
+    runs: [review, { ...review, id: "run-2" }],
+    requestChanges: (input) => {
+      calls.push(input);
+      return calls.length === 1 ? first : second;
+    },
+  });
+  const button = (label: string) => {
+    const match = findPressables(h.rerender(), label)[0];
+    assert.ok(match, label);
+    return match;
+  };
+  const press = (label: string) => (button(label).props.onPress as () => void)();
+  const input = () => findAll(h.rerender(), (node) => node.type === "TextInput")[0]!;
+  const edit = (text: string) => (input().props.onChangeText as (value: string) => void)(text);
+
+  h.renderCard("agent-main");
+  press("反馈返工");
+  edit("首稿");
+  press("补回归");
+  const submit = button("提交返工").props.onPress as () => void;
+  submit();
+  submit();
+  assert.deepEqual(calls, [{ runId: review.id, expectedRevision: 3, feedback: "首稿", selectedAdvisories: ["补回归"] }]);
+  assert.equal(button("提交中…").props.disabled, true);
+  assert.equal(input().props.editable, false);
+  assert.doesNotMatch(collectText(h.rerender()), /已提交/);
+
+  rejectFirst(new Error("离线夹具：提交失败"));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.match(collectText(h.rerender()), /离线夹具：提交失败/);
+  assert.equal(input().props.value, "首稿");
+  edit("修订稿");
+  press("提交返工");
+  assert.deepEqual(calls[1], { runId: review.id, expectedRevision: 3, feedback: "修订稿", selectedAdvisories: ["补回归"] });
+  h.feed.runs = [next, h.feed.runs[1]!];
+  assert.match(collectText(h.rerender()), /提交中…/);
+  assert.doesNotMatch(collectText(h.rerender()), /已提交/);
+  resolveSecond(next);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.match(collectText(h.rerender()), /返工反馈已提交/);
+  press("变更需求");
+  assert.equal(input().props.value, "");
+  assert.equal(findPressables(h.rerender(), "撤销清空").length, 0);
+  h.renderCard("agent-main", "run-2");
+  assert.doesNotMatch(collectText(h.renderCard("agent-main")), /返工反馈已提交/);
+});
+
+test("运行中变更只读可保留草稿，收到未换版响应时不显示回执", async () => {
+  const run = makeReviewRun({ phase: "build", status: "running", review: null });
+  const updated = { ...run, revision: 4, requirementRevision: run.requirementRevision + 1 };
+  const calls: unknown[] = [];
+  const h = createHarness({
+    runs: [run],
+    requestChanges: async (input) => {
+      calls.push(input);
+      if (calls.length === 1) return run;
+      h.feed.runs = [updated];
+      return updated;
+    },
+  });
+  const input = () => findAll(h.rerender(), (node) => node.type === "TextInput")[0]!;
+  const press = (label: string) => {
+    const button = findPressables(h.rerender(), label)[0];
+    assert.ok(button, label);
+    (button.props.onPress as () => void)();
+  };
+  h.renderCard("agent-main");
+  press("变更需求");
+  (input().props.onChangeText as (text: string) => void)("追加要求");
+  press("清空草稿");
+  press("撤销清空");
+
+  h.feed.connectionState = "reconnecting";
+  press("清空草稿");
+  press("提交变更");
+  assert.equal(input().props.value, "追加要求");
+  assert.equal(calls.length, 0);
+  h.feed.connectionState = "connected";
+  press("提交变更");
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.match(collectText(h.rerender()), /主机未确认反馈提交/);
+  assert.doesNotMatch(collectText(h.rerender()), /需求变更已提交/);
+  assert.equal(input().props.value, "追加要求");
+  press("提交变更");
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(calls.length, 2);
+  assert.match(collectText(h.rerender()), /需求变更已提交/);
+});
+
+function pressCardButton(tree: unknown, label: string | RegExp) {
+  const button = findPressables(tree, label)[0];
+  assert.ok(button, String(label));
+  (button.props.onPress as () => void)();
+}
+
+const flushCardAction = () => new Promise<void>((resolve) => setImmediate(resolve));
+const checkedAt = "2026-12-16T15:00:00.000Z";
+const makePrDelivery = (prState: "merged" | "closed" | "open") => ({
+  mode: "push-pr" as const, targetBranch: "main", prUrl: null, prNumber: 42, prState,
+  prCheckedAt: checkedAt, commitSha: null, worktreeCleaned: false, summary: "", at: checkedAt,
+});
+
+const makePausedPrRun = (prNumber?: number) => makeReviewRun({
+  status: "interrupted", lastError: "远端对账暂停：HEAD 已变化",
+  remoteDelivery: [{
+    projectId: "proj-1", workspaceId: "ws-1", cwd: "/workspace/paseo-plus", projectCwd: "/workspace/paseo-plus",
+    branch: "factory/run-1", baseSha: null, targetBranch: "main", host: "github.com", slug: "org/repo",
+    platform: "github", headSha: "a".repeat(40), step: "create", prNumber,
+  }],
+});
+
+test("PR 状态条显示同步时间和收尾状态，并提交对应 RPC", async () => {
+  const h = createHarness({ runs: [makeReviewRun({ delivery: makePrDelivery("merged") })] });
+  let tree = h.renderCard("agent-main");
+  assert.match(collectText(tree), /PR #42 已在外部合并.*清理干净的隔离工作树.*上次同步：\s*2026-12-16 15:00:00/);
+  assert.equal(findPressables(tree, "确认外部已关闭").length, 0);
+  const mergeButton = findPressables(tree, "确认外部已合并")[0];
+  assert.equal((mergeButton.props.style as (state: { pressed: boolean }) => { backgroundColor: string })({ pressed: false }).backgroundColor, theme.colors.accent);
+  pressCardButton(tree, "刷新 PR 状态");
+  await flushCardAction();
+  assert.match(collectText(h.rerender()), /已同步测试 PR/);
+  assert.deepEqual(h.calls.syncPrStatus, [{ runId: "run-1" }]);
+  pressCardButton(h.rerender(), "确认外部已合并");
+  await flushCardAction();
+
+  h.feed.runs = [makeReviewRun({ revision: 4, delivery: makePrDelivery("closed") })];
+  tree = h.rerender();
+  assert.match(collectText(tree), /已在外部关闭/);
+  pressCardButton(tree, "确认外部已关闭");
+  await flushCardAction();
+  assert.deepEqual(h.calls.closeExternalPr, [
+    { runId: "run-1", expectedRevision: 3, outcome: "merged" },
+    { runId: "run-1", expectedRevision: 4, outcome: "closed" },
+  ]);
+});
+
+test("对账暂停支持刷新、同步 HEAD 和确认外部状态，未知 PR 编号时限制操作", async () => {
+  const h = createHarness({ runs: [makePausedPrRun(42)] });
+  const tree = h.renderCard("agent-main");
+  assert.match(collectText(tree), /远端 PR 漂移 \/ 对账暂停/);
+  for (const label of ["刷新 PR 状态", "同步远端 HEAD", "确认外部已合并", "确认外部已关闭"]) {
+    pressCardButton(h.rerender(), label);
+    await flushCardAction();
+  }
+  assert.deepEqual(h.calls.syncPrStatus, [{ runId: "run-1" }]);
+  assert.deepEqual(h.calls.syncRemoteHead, [{ runId: "run-1", expectedRevision: 3 }]);
+  assert.deepEqual(h.calls.closeExternalPr, ["merged", "closed"].map((outcome) => ({
+    runId: "run-1", expectedRevision: 3, outcome,
+  })));
+  const unknown = createHarness({ runs: [makePausedPrRun()] }).renderCard("agent-main");
+  assert.equal(findPressables(unknown, "刷新 PR 状态")[0].props.disabled, true);
+  assert.equal(findPressables(unknown, /同步远端 HEAD|确认外部已/).length, 0);
+});
+
+test("丢弃可撤销，满 3 秒才提交，并保留隔离工作树", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const h = createHarness({ runs: [makePausedPrRun(42)] });
+  pressCardButton(h.renderCard("agent-main"), "丢弃");
+  assert.match(collectText(h.rerender()), /3 秒后丢弃任务，保留隔离工作树/);
+  t.mock.timers.tick(2999);
+  assert.deepEqual(h.calls.discardRun, []);
+  pressCardButton(h.rerender(), "撤销");
+  assert.match(collectText(h.rerender()), /已撤销/);
+  t.mock.timers.tick(3000);
+  assert.deepEqual(h.calls.discardRun, []);
+
+  pressCardButton(h.rerender(), "丢弃");
+  t.mock.timers.tick(3000);
+  await flushCardAction();
+  assert.deepEqual(h.calls.discardRun, [{ runId: "run-1", expectedRevision: 3, cleanupWorktree: false }]);
+  assert.match(collectText(h.rerender()), /已丢弃任务/);
+  t.mock.timers.tick(1600);
+  assert.doesNotMatch(collectText(h.rerender()), /已丢弃任务/);
+});
+
+test("删除记录可撤销或立即执行，成功后卡片安全消失", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const h = createHarness({ runs: [makeReviewRun({ phase: "canceled", status: "canceled" })] });
+  pressCardButton(h.renderCard("agent-main"), "删除记录");
+  assert.match(collectText(h.rerender()), /3 秒后删除任务记录/);
+  t.mock.timers.tick(2999);
+  pressCardButton(h.rerender(), "撤销");
+  t.mock.timers.tick(3000);
+  assert.deepEqual(h.calls.deleteRuns, []);
+  pressCardButton(h.rerender(), "删除记录");
+  pressCardButton(h.rerender(), "立即执行");
+  await flushCardAction();
+  t.mock.timers.tick(3000);
+  assert.deepEqual(h.calls.deleteRuns, [{ runIds: ["run-1"] }]);
+  assert.equal(h.rerender(), null);
+});
+
+test("切换任务、更新 revision 或进入忙碌/只读会取消待执行操作", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const run = makeReviewRun({ phase: "done", status: "done" });
+  const other = makeReviewRun({ id: "run-2" });
+  const h = createHarness({ runs: [run, other] });
+  pressCardButton(h.renderCard("agent-main"), "删除记录");
+  const stale = findPressables(h.rerender(), "立即执行")[0].props.onPress as () => void;
+  h.feed.runs = [{ ...run, revision: 4 }, other];
+  h.rerender();
+  stale();
+  assert.equal(findPressables(h.rerender(), "立即执行").length, 0);
+  t.mock.timers.tick(3000);
+  assert.deepEqual(h.calls.deleteRuns, []);
+
+  pressCardButton(h.renderCard("agent-main", "run-2"), "丢弃");
+  h.feed.runs = [{ ...run, revision: 4 }, { ...other, revision: 4 }];
+  h.rerender();
+  t.mock.timers.tick(3000);
+  assert.deepEqual(h.calls.discardRun, []);
+
+  pressCardButton(h.rerender(), "丢弃");
+  h.renderCard("agent-main");
+  t.mock.timers.tick(3000);
+  assert.deepEqual(h.calls.discardRun, []);
+
+  pressCardButton(h.rerender(), "删除记录");
+  h.feed.busyRunIds.add("run-1");
+  h.rerender();
+  t.mock.timers.tick(3000);
+  assert.deepEqual(h.calls.deleteRuns, []);
+
+  h.feed.busyRunIds.clear();
+  pressCardButton(h.rerender(), "删除记录");
+  h.feed.connectionState = "reconnecting";
+  h.rerender();
+  t.mock.timers.tick(3000);
+  assert.deepEqual(h.calls.deleteRuns, []);
+});
+
+test("终态可归档及恢复归档，接口跳过会提示失败", async () => {
+  const run = makeReviewRun({ phase: "done", status: "done" });
+  const h = createHarness({ runs: [run] });
+  pressCardButton(h.renderCard("agent-main"), "归档");
+  await flushCardAction();
+  pressCardButton(h.rerender(), "恢复归档");
+  await flushCardAction();
+  assert.deepEqual(h.calls.archiveRuns, [
+    { runIds: ["run-1"], archived: true },
+    { runIds: ["run-1"], archived: false },
+  ]);
+  const skipped = createHarness({ runs: [run], skipArchive: true, skipDelete: true });
+  pressCardButton(skipped.renderCard("agent-main"), "归档");
+  await flushCardAction();
+  pressCardButton(skipped.rerender(), "删除记录");
+  pressCardButton(skipped.rerender(), "立即执行");
+  await flushCardAction();
+  assert.deepEqual(skipped.calls.errors, ["归档任务记录失败", "删除记录失败"]);
+  assert.ok(skipped.rerender());
+});
+
+test("只读与 pendingAction 禁用新增按钮，RPC 失败走 toast", async () => {
+  for (const run of [makePausedPrRun(42), makeReviewRun({ phase: "done", status: "done" })]) {
+    const h = createHarness({ runs: [run], connectionState: "reconnecting" });
+    const tree = h.renderCard("agent-main");
+    const buttons = findPressables(tree, /刷新 PR 状态|同步远端 HEAD|确认外部已|丢弃|归档|删除记录/);
+    assert.equal(buttons.length, run.phase === "done" ? 2 : 5);
+    for (const button of buttons) {
+      assert.equal(button.props.disabled, true);
+      (button.props.onPress as () => void)();
+    }
+    assert.equal(Object.entries(h.calls).filter(([, value]) => Array.isArray(value)).flatMap(([, value]) => value).length, 0);
+  }
+
+  let failSync!: (reason: Error) => void;
+  const h = createHarness({
+    runs: [makePausedPrRun(42)],
+    syncPrStatus: () => new Promise((_resolve, reject) => { failSync = reject; }),
+  });
+  pressCardButton(h.renderCard("agent-main"), "刷新 PR 状态");
+  const busyButtons = findPressables(h.rerender(), /刷新 PR 状态|同步远端 HEAD|确认外部已|丢弃/);
+  assert.equal(busyButtons.length, 5);
+  for (const button of busyButtons) assert.equal(button.props.disabled, true);
+  failSync(new Error("远端查询失败"));
+  await flushCardAction();
+  assert.deepEqual(h.calls.errors, ["远端查询失败"]);
+});
+
+test("调度记录区分请求与实际，展开显示返工依据、额度和本轮用量", () => {
+  const run = makeReviewRun({ dispatches: [{
+    executionId: "e", agentId: "b", slot: "builder", role: "前端", profileId: "profile",
+    provider: "antigravity", model: "gemini-helium", observedModel: "gemini-helium",
+    modeId: "default", effort: "xhigh", observedEffort: null, complexity: "complex",
+    reason: "推理缺陷返工", startedAt: "2026-12-19T01:00:00Z", finishedAt: "2026-12-19T01:00:02Z",
+    requirementRevision: 1, reworkRound: 1, quotaPct: 17, inputTokens: 300, outputTokens: 55,
+  }] });
+  const h = createHarness({ runs: [run] });
+  const tree = h.renderCard("agent-main");
+  assert.match(collectText(tree), /gemini-helium.*xhigh（请求）/);
+  assert.doesNotMatch(collectText(tree), /推理缺陷返工/);
+  (findPressables(tree, /调度记录/)[0].props.onPress as () => void)();
+  const text = collectText(h.rerender());
+  assert.match(text, /推理缺陷返工/);
+  assert.match(text, /17%/);
+  assert.match(text, /300\s*\/\s*55/);
+});

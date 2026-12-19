@@ -52,6 +52,7 @@ export const LiveSpeedAgentSchema = z.object({
   lastWaitMs: nonNegInt,
   recent: z.array(nonNegNumber).length(12),
   lastActiveAt: nonNegInt,
+  lastOutputAt: nonNegInt.nullable().optional(),
 });
 export type LiveSpeedAgent = z.infer<typeof LiveSpeedAgentSchema>;
 
@@ -109,6 +110,19 @@ export const watchLiveSpeedSubscription = defineSubscription({
   event: LiveSpeedSnapshotSchema,
 });
 
+export const LiveSpeedSummarySchema = z.object({
+  liveRate: nonNegNumber,
+  runningCount: nonNegInt,
+  waiting: z.boolean(),
+});
+export type LiveSpeedSummary = z.infer<typeof LiveSpeedSummarySchema>;
+
+export const watchLiveSpeedSummary = defineSubscription({
+  name: "livespeed.summary",
+  input: z.object({}),
+  event: LiveSpeedSummarySchema,
+});
+
 export interface LiveSpeedHeadlineRate {
   rate: number;
   mode: "live" | "idle";
@@ -120,6 +134,7 @@ export interface LiveSpeedAgentRate {
 }
 
 const TOOL_BRIDGE_MS = 5_000;
+export const DECODE_BRIDGE_MS = 6_000;
 
 export function resolveAgentDisplayRate(
   agent: LiveSpeedAgent,
@@ -131,13 +146,20 @@ export function resolveAgentDisplayRate(
   if (agent.waiting === "permission" || agent.waiting === "delegated") {
     return { rate: 0, mode: "idle" };
   }
-  if (agent.waiting === "tool" && now !== undefined && now - agent.lastActiveAt > TOOL_BRIDGE_MS) {
+  const outputAt = agent.lastOutputAt === undefined ? agent.lastActiveAt : agent.lastOutputAt;
+  if (agent.waiting === "tool" && now !== undefined && (outputAt === null || now - outputAt > TOOL_BRIDGE_MS)) {
     return { rate: 0, mode: "idle" };
   }
   if (agent.waiting === null && agent.liveTokPerSec !== null && agent.liveTokPerSec > 0) {
+    if (now !== undefined && (outputAt === null || now - outputAt > DECODE_BRIDGE_MS)) {
+      return { rate: 0, mode: "idle" };
+    }
     return { rate: agent.liveTokPerSec, mode: "live" };
   }
   if (agent.decodeTokPerSec !== null && agent.decodeTokPerSec > 0) {
+    if (now !== undefined && (outputAt === null || now - outputAt > DECODE_BRIDGE_MS)) {
+      return { rate: 0, mode: "idle" };
+    }
     return { rate: agent.decodeTokPerSec, mode: "decode" };
   }
   return { rate: 0, mode: "idle" };
@@ -151,7 +173,7 @@ export function isAgentActivelyOutputting(
 }
 
 export function resolveHeadlineRate(
-  snapshot: LiveSpeedSnapshot | null | undefined,
+  snapshot: Pick<LiveSpeedSnapshot, "agents" | "generatedAt"> & { now: Pick<LiveSpeedSnapshot["now"], "liveTokPerSec"> } | null | undefined,
 ): LiveSpeedHeadlineRate {
   if (!snapshot) return { rate: 0, mode: "idle" };
   let activeSum = 0;

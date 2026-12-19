@@ -14,8 +14,14 @@ export const sidebarViewSettingsSchema = z.object({
   hideEmptyProjects: z.boolean().default(true),
   emptySectionExpanded: z.boolean().default(false),
   unreadSectionCollapsed: z.boolean().default(false),
+  pendingSectionCollapsed: z.boolean().default(false),
+  botsSectionCollapsed: z.boolean().default(false),
   runningSectionCollapsed: z.boolean().default(false),
+  factoryTaskSectionCollapsed: z.boolean().default(false),
+  factoryRunningSectionCollapsed: z.boolean().default(false),
   recentSectionCollapsed: z.boolean().default(false),
+  hideBotThreads: z.boolean().default(true),
+  showDiffStat: z.boolean().default(true),
 });
 
 export type SidebarViewSettings = z.infer<typeof sidebarViewSettingsSchema>;
@@ -27,13 +33,32 @@ export const DEFAULT_SIDEBAR_VIEW_SETTINGS: SidebarViewSettings = {
   hideEmptyProjects: true,
   emptySectionExpanded: false,
   unreadSectionCollapsed: false,
+  pendingSectionCollapsed: false,
+  botsSectionCollapsed: false,
   runningSectionCollapsed: false,
+  factoryTaskSectionCollapsed: false,
+  factoryRunningSectionCollapsed: false,
   recentSectionCollapsed: false,
+  hideBotThreads: true,
+  showDiffStat: true,
 };
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
 
 export const sidebarViewSettings = defineSettings({
   id: SIDEBAR_VIEW_SETTINGS_ID,
   scope: "device",
-  version: 1,
+  version: 2,
   schema: sidebarViewSettingsSchema,
+  migrate(values, fromVersion) {
+    if (fromVersion < 2 && isPlainRecord(values)) {
+      return {
+        ...values,
+        hideBotThreads: true,
+      };
+    }
+    return values;
+  },
 });

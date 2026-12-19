@@ -1,3 +1,4 @@
+import type { SidebarPendingSignal } from "../../shared/sidebar-pending";
 import type { WorkspaceIndicator } from "@getpaseo/plugin";
 import {
   useProject,
@@ -10,8 +11,16 @@ import { Icon } from "@getpaseo/plugin/client/ui";
 import { memo, useCallback, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import type { SidebarGroupingMode } from "../../shared/sidebar-view";
-import { isDarkSurface } from "../live-speed/palette";
-import { parseProjectGroup } from "./model";
+import { alphaHex, font, radius, space, statusInfoColor, stroke } from "../ui/tokens";
+import {
+  formatWorkspaceDiffStat,
+  formatWorkspaceRowLabels,
+  pendingLabel,
+  parseProjectGroup,
+  resolveEffectiveWorkspaceIndicator,
+  resolveEffectiveWorkspaceIndicatorLabel,
+  type WorkspaceDiffStatDisplay,
+} from "./model";
 
 export const SIDEBAR_MAX_INDENT_DEPTH = 4;
 export const SIDEBAR_DEPTH_STEP = 10;
@@ -44,7 +53,7 @@ export function indicatorColor(
     case "attention":
       return colors.statusWarning;
     case "running":
-      return isDarkSurface(colors.surface0) ? "#60A5FA" : "#3B82F6";
+      return statusInfoColor(colors.surface0);
     case "done":
       return colors.statusSuccess;
     default:
@@ -79,6 +88,56 @@ export function IndicatorDot({
         flexShrink: 0,
       }}
     />
+  );
+}
+
+function DiffStatBadge({
+  diffStat,
+  colors,
+}: {
+  diffStat: WorkspaceDiffStatDisplay;
+  colors: PluginSidebarViewProps["theme"]["colors"];
+}) {
+  return (
+    <View
+      accessible
+      accessibilityLabel={diffStat.accessibilityLabel}
+      style={{
+        flexDirection: "row",
+        alignItems: "center",
+        gap: space.xs,
+        flexShrink: 0,
+      }}
+    >
+      {diffStat.additionsLabel ? (
+        <Text
+          numberOfLines={1}
+          style={{
+            color: colors.statusSuccess,
+            fontSize: font.small,
+            fontWeight: "600",
+            lineHeight: 16,
+            fontVariant: ["tabular-nums"],
+          }}
+        >
+          {diffStat.additionsLabel}
+        </Text>
+      ) : null}
+      {diffStat.deletionsLabel ? (
+        <Text
+          numberOfLines={1}
+          style={{
+            color: colors.statusDanger,
+            fontSize: font.small,
+            fontWeight: "600",
+            lineHeight: 16,
+            fontVariant: ["tabular-nums"],
+          }}
+        >
+          {diffStat.deletionsLabel}
+        </Text>
+      ) : null}
+    </View>
   );
 }
 
@@ -122,10 +181,10 @@ export const GroupHeaderRow = memo(function GroupHeaderRow({
         minHeight: compact ? 38 : depth > 0 ? 30 : 32,
         paddingLeft: leftPadding,
         paddingRight: 10,
-        paddingVertical: compact ? 7 : depth > 0 ? 4 : 5,
+        paddingVertical: compact ? space.sm : 6,
         marginTop: depth === 0 ? 6 : 2,
-        gap: 6,
-        borderRadius: 6,
+        gap: space.sm,
+        borderRadius: radius.medium,
         marginHorizontal: 4,
         backgroundColor: pressed
           ? colors.surface2
@@ -155,7 +214,7 @@ export const GroupHeaderRow = memo(function GroupHeaderRow({
           numberOfLines={1}
           style={{
             color: colors.foreground,
-            fontSize: 13,
+            fontSize: font.body,
             fontWeight: depth === 0 ? "600" : "500",
             lineHeight: 18,
           }}
@@ -167,7 +226,7 @@ export const GroupHeaderRow = memo(function GroupHeaderRow({
             numberOfLines={1}
             style={{
               color: colors.foregroundMuted,
-              fontSize: 11,
+              fontSize: font.small,
               lineHeight: 14,
             }}
           >
@@ -175,7 +234,7 @@ export const GroupHeaderRow = memo(function GroupHeaderRow({
           </Text>
         ) : null}
       </View>
-      <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 0 }}>
+      <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm, flexShrink: 0 }}>
         {collapsed && indicator ? (
           <IndicatorDot indicator={indicator} colors={colors} size={7} />
         ) : null}
@@ -184,7 +243,7 @@ export const GroupHeaderRow = memo(function GroupHeaderRow({
             minWidth: 20,
             paddingHorizontal: 6,
             height: 18,
-            borderRadius: 999,
+            borderRadius: radius.medium,
             backgroundColor: colors.surface1,
             alignItems: "center",
             justifyContent: "center",
@@ -193,7 +252,7 @@ export const GroupHeaderRow = memo(function GroupHeaderRow({
           <Text
             style={{
               color: colors.foregroundMuted,
-              fontSize: 11,
+              fontSize: font.small,
               fontWeight: "600",
               fontVariant: ["tabular-nums"],
             }}
@@ -208,6 +267,7 @@ export const GroupHeaderRow = memo(function GroupHeaderRow({
 
 export const ProjectHeaderRow = memo(function ProjectHeaderRow({
   reference,
+  displayNameOverride,
   groupingMode,
   workspaceCount,
   pinnedCount,
@@ -223,6 +283,7 @@ export const ProjectHeaderRow = memo(function ProjectHeaderRow({
   onToggle,
 }: {
   reference: ProjectRef;
+  displayNameOverride?: string;
   groupingMode: SidebarGroupingMode;
   workspaceCount: number;
   pinnedCount: number;
@@ -249,7 +310,11 @@ export const ProjectHeaderRow = memo(function ProjectHeaderRow({
     return null;
   }
 
-  const parsed = parseProjectGroup(project, groupingMode);
+  const effectiveDisplayName = displayNameOverride ?? project.displayName;
+  const parsed = parseProjectGroup(
+    effectiveDisplayName === project.displayName ? project : { ...project, displayName: effectiveDisplayName },
+    groupingMode,
+  );
   const label = parsed.projectLabel;
   const marginLeft = getProjectHeaderMarginLeft(depth);
   const projectIconName = project.kind === "git" ? "BookMarked" : "Box";
@@ -262,7 +327,7 @@ export const ProjectHeaderRow = memo(function ProjectHeaderRow({
         minHeight: compact ? 34 : 26,
         marginLeft,
         marginRight: 6,
-        borderRadius: 6,
+        borderRadius: radius.medium,
         backgroundColor:
           headerHovered || (!isEmpty && collapsed && containsActive)
             ? colors.surface2
@@ -273,8 +338,8 @@ export const ProjectHeaderRow = memo(function ProjectHeaderRow({
         accessibilityRole="button"
         accessibilityLabel={
           isEmpty
-            ? `在项目 ${project.displayName} 中新建工作区`
-            : `${collapsed ? "展开" : "折叠"}项目 ${project.displayName}`
+            ? `在项目 ${effectiveDisplayName} 中新建工作区`
+            : `${collapsed ? "展开" : "折叠"}项目 ${effectiveDisplayName}`
         }
         onPress={isEmpty ? openNewWorkspace : onToggle}
         onHoverIn={() => setHeaderHovered(true)}
@@ -286,9 +351,9 @@ export const ProjectHeaderRow = memo(function ProjectHeaderRow({
           alignItems: "center",
           paddingLeft: 7,
           paddingRight: 4,
-          paddingVertical: compact ? 6 : 3,
+          paddingVertical: compact ? space.sm : 6,
           gap: 5,
-          borderRadius: 6,
+          borderRadius: radius.medium,
           backgroundColor: pressed ? colors.surface2 : "transparent",
         })}
       >
@@ -318,7 +383,7 @@ export const ProjectHeaderRow = memo(function ProjectHeaderRow({
             minWidth: 0,
             color:
               !isEmpty && containsActive ? colors.foreground : colors.foregroundMuted,
-            fontSize: 12,
+            fontSize: font.small,
             fontWeight: isEmpty ? "500" : "600",
             lineHeight: 16,
             letterSpacing: 0.15,
@@ -331,7 +396,7 @@ export const ProjectHeaderRow = memo(function ProjectHeaderRow({
             numberOfLines={1}
             style={{
               color: colors.foregroundMuted,
-              fontSize: 11,
+              fontSize: font.small,
               maxWidth: 72,
             }}
           >
@@ -342,14 +407,14 @@ export const ProjectHeaderRow = memo(function ProjectHeaderRow({
           <IndicatorDot indicator={indicator} colors={colors} size={7} />
         ) : null}
         {isEmpty && pinnedCount > 0 ? (
-          <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>
+          <Text style={{ color: colors.foregroundMuted, fontSize: font.small }}>
             仅置顶 ({pinnedCount})
           </Text>
         ) : !isEmpty && collapsed ? (
           <Text
             style={{
               color: colors.foregroundMuted,
-              fontSize: 11,
+              fontSize: font.small,
               fontVariant: ["tabular-nums"],
             }}
           >
@@ -360,7 +425,7 @@ export const ProjectHeaderRow = memo(function ProjectHeaderRow({
 
       <Pressable
         accessibilityRole="button"
-        accessibilityLabel={`在 ${project.displayName} 中新建工作区`}
+        accessibilityLabel={`在 ${effectiveDisplayName} 中新建工作区`}
         onPress={openNewWorkspace}
         onHoverIn={() => setHeaderHovered(true)}
         onHoverOut={() => setHeaderHovered(false)}
@@ -368,7 +433,7 @@ export const ProjectHeaderRow = memo(function ProjectHeaderRow({
         style={({ pressed }) => ({
           width: compact ? 32 : 24,
           height: compact ? 32 : 24,
-          borderRadius: 5,
+          borderRadius: radius.medium,
           alignItems: "center",
           justifyContent: "center",
           marginRight: 2,
@@ -382,30 +447,58 @@ export const ProjectHeaderRow = memo(function ProjectHeaderRow({
   );
 });
 
+export interface WorkspaceRowBotBadge {
+  readonly name: string;
+  readonly avatar: {
+    readonly kind: "icon" | "emoji" | "monogram";
+    readonly value: string;
+    readonly accent: string;
+  };
+}
+
+export interface WorkspaceRowBotContext {
+  readonly resolveBot: (workspace: {
+    readonly ref: { readonly key: string };
+    readonly hostId: string;
+    readonly metadata?: Readonly<Record<string, unknown>> | null;
+  }) => WorkspaceRowBotBadge | null;
+  readonly projectDisplayNameByKey: ReadonlyMap<string, string>;
+}
+
 export const WorkspaceItemRow = memo(function WorkspaceItemRow({
   reference,
   active,
   effectivePinned,
+  hasRunningAgent = false,
   hitstopActive,
   showProjectName,
+  showDiffStat = true,
   nested = false,
   hostLabel,
+  botContext,
   navigation,
   theme,
   compact,
+  pendingStatus,
+  onIgnorePending,
   onTogglePin,
   onRequestArchive,
 }: {
   reference: WorkspaceRef;
   active: boolean;
   effectivePinned: boolean;
+  hasRunningAgent?: boolean;
   hitstopActive: boolean;
   showProjectName: boolean;
+  showDiffStat?: boolean;
   nested?: boolean;
   hostLabel: string | null;
+  botContext?: WorkspaceRowBotContext | null;
   navigation: PluginSidebarViewProps["navigation"];
   theme: PluginSidebarViewProps["theme"];
   compact: boolean;
+  pendingStatus?: SidebarPendingSignal;
+  onIgnorePending?: () => void;
   onTogglePin: (ref: WorkspaceRef, currentPinned: boolean) => void;
   onRequestArchive: (ref: WorkspaceRef, title: string) => void;
 }) {
@@ -436,17 +529,37 @@ export const WorkspaceItemRow = memo(function WorkspaceItemRow({
   const title = workspace.title?.trim() || workspace.name;
   const isArchiving = Boolean(workspace.archivingAt);
 
-  const isUrgentFailed = workspace.indicator === "failed";
-  const isUrgentInput = workspace.indicator === "needs_input";
+  const effectiveIndicator = resolveEffectiveWorkspaceIndicator(
+    workspace.indicator,
+    hasRunningAgent,
+  );
+  const effectiveIndicatorLabel = resolveEffectiveWorkspaceIndicatorLabel(
+    workspace.indicator,
+    workspace.indicatorLabel,
+    hasRunningAgent,
+  );
+
+  const isUrgentFailed = effectiveIndicator === "failed";
+  const isUrgentInput = effectiveIndicator === "needs_input";
   const impactRailColor = isUrgentFailed
     ? colors.statusDanger
     : isUrgentInput
       ? colors.statusWarning
       : null;
 
+  const botBadge = showProjectName && botContext ? botContext.resolveBot(workspace) : null;
+  const projectDisplayNameOverride = showProjectName && botContext && workspace.project?.key
+    ? botContext.projectDisplayNameByKey.get(workspace.project.key) ?? null
+    : null;
   const metaParts: string[] = [];
   if (showProjectName) {
-    metaParts.push(workspace.projectDisplayName);
+    if (botBadge) {
+      if (!projectDisplayNameOverride && workspace.projectDisplayName) {
+        metaParts.push(workspace.projectDisplayName);
+      }
+    } else if (projectDisplayNameOverride ?? workspace.projectDisplayName) {
+      metaParts.push(projectDisplayNameOverride ?? workspace.projectDisplayName);
+    }
   }
   if (hostLabel) {
     metaParts.push(hostLabel);
@@ -454,16 +567,35 @@ export const WorkspaceItemRow = memo(function WorkspaceItemRow({
   if (workspace.branch && workspace.branch.trim().length > 0) {
     metaParts.push(workspace.branch.trim());
   }
-  if (workspace.indicator !== "done" && workspace.indicatorLabel) {
-    metaParts.push(workspace.indicatorLabel);
-  }
-  if (
-    workspace.diffStat &&
-    (workspace.diffStat.additions > 0 || workspace.diffStat.deletions > 0)
-  ) {
-    metaParts.push(`+${workspace.diffStat.additions} -${workspace.diffStat.deletions}`);
+  if (effectiveIndicator !== "done" && effectiveIndicatorLabel) {
+    metaParts.push(effectiveIndicatorLabel);
   }
   const metaText = metaParts.join(" · ");
+  const visibleDiffStat = showDiffStat ? formatWorkspaceDiffStat(workspace.diffStat) : null;
+  const labelSummary = formatWorkspaceRowLabels(workspace.labels);
+  const statusBadge = pendingStatus ? pendingLabel(pendingStatus) :
+    isUrgentFailed ? "出错" : isUrgentInput ? "待确认" : null;
+  const badgeColor = isUrgentFailed || statusBadge === "待介入" ? colors.statusDanger : colors.statusWarning;
+  const accessibilityLabel = [
+    `打开工作区 ${title}`,
+    botBadge ? `Bot ${botBadge.name}` : null,
+    labelSummary.visible.length > 0 ? `标签 ${labelSummary.visible.join("、")}` : null,
+    labelSummary.overflowCount > 0 ? `另有 ${labelSummary.overflowCount} 个标签` : null,
+    statusBadge ? `状态 ${statusBadge}` : null,
+  ].filter(Boolean).join("，");
+  const labelPillStyle = {
+    paddingHorizontal: space.xs,
+    paddingVertical: 1,
+    borderRadius: radius.small,
+    backgroundColor: active || rowHovered ? colors.surface0 : colors.surface1,
+    borderWidth: stroke.none,
+  };
+  const labelTextStyle = {
+    color: colors.foregroundMuted,
+    fontSize: font.small,
+    fontWeight: "500",
+    lineHeight: 16,
+  } as const;
   const leftPadding = nested ? 9 : 12;
   const actionButtonSize = compact ? 32 : 26;
 
@@ -475,7 +607,7 @@ export const WorkspaceItemRow = memo(function WorkspaceItemRow({
         marginLeft: nested ? 0 : 6,
         marginRight: 6,
         marginVertical: 1,
-        borderRadius: 6,
+        borderRadius: radius.medium,
         overflow: "hidden",
         borderWidth: hitstopActive ? 1 : 0,
         borderColor: hitstopActive ? colors.accent : "transparent",
@@ -499,7 +631,7 @@ export const WorkspaceItemRow = memo(function WorkspaceItemRow({
 
       <Pressable
         accessibilityRole="button"
-        accessibilityLabel={`打开工作区 ${title}`}
+        accessibilityLabel={accessibilityLabel}
         onPress={openWorkspace}
         onLongPress={handleTogglePin}
         onHoverIn={() => setRowHovered(true)}
@@ -512,66 +644,164 @@ export const WorkspaceItemRow = memo(function WorkspaceItemRow({
           minHeight: compact ? 44 : 34,
           paddingLeft: impactRailColor ? Math.max(6, leftPadding - 3) : leftPadding,
           paddingRight: 4,
-          paddingVertical: compact ? 7 : 5,
+          paddingVertical: compact ? space.sm : 6,
           gap: 8,
           backgroundColor: pressed && !active ? colors.surface1 : "transparent",
         })}
       >
-        <IndicatorDot indicator={workspace.indicator} colors={colors} size={8} />
+        <IndicatorDot indicator={effectiveIndicator} colors={colors} size={8} />
         <View style={{ flex: 1, minWidth: 0 }}>
           <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
             <Text
               numberOfLines={1}
               style={{
-                flexShrink: 1,
+                flex: 1,
+                minWidth: 0,
                 color: colors.foreground,
-                fontSize: 14,
+                fontSize: font.body,
                 lineHeight: 20,
                 fontWeight: active || isUrgentFailed || isUrgentInput ? "500" : "400",
               }}
             >
               {title}
             </Text>
-            {isUrgentFailed || isUrgentInput ? (
+            {labelSummary.visible.length > 0 || labelSummary.overflowCount > 0 ? (
+              <View
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: space.xs,
+                  maxWidth: statusBadge ? "30%" : "40%",
+                  minWidth: 0,
+                  flexShrink: 0,
+                  overflow: "hidden",
+                }}
+              >
+                {labelSummary.visible.map((label) => (
+                  <View
+                    key={label.toLowerCase()}
+                    style={{
+                      ...labelPillStyle,
+                      maxWidth: 108,
+                      minWidth: 0,
+                      flexShrink: 1,
+                    }}
+                  >
+                    <Text
+                      numberOfLines={1}
+                      style={labelTextStyle}
+                    >
+                      {label}
+                    </Text>
+                  </View>
+                ))}
+                {labelSummary.overflowCount > 0 ? (
+                  <View
+                    style={{
+                      ...labelPillStyle,
+                      flexShrink: 0,
+                    }}
+                  >
+                    <Text
+                      numberOfLines={1}
+                      style={{
+                        ...labelTextStyle,
+                        fontVariant: ["tabular-nums"],
+                      }}
+                    >
+                      {`+${labelSummary.overflowCount}`}
+                    </Text>
+                  </View>
+                ) : null}
+              </View>
+            ) : null}
+            {statusBadge ? (
               <View
                 style={{
                   paddingHorizontal: 5,
                   paddingVertical: 1,
                   borderRadius: 4,
-                  backgroundColor: colors.surface2,
-                  borderWidth: 1,
-                  borderColor: isUrgentFailed ? colors.statusDanger : colors.statusWarning,
+                  backgroundColor: active ? colors.surface0 : colors.surface2,
+                  borderWidth: stroke.thin,
+                  borderColor: badgeColor,
                   flexShrink: 0,
                 }}
               >
                 <Text
                   style={{
-                    color: isUrgentFailed ? colors.statusDanger : colors.statusWarning,
-                    fontSize: 10,
+                    color: badgeColor,
+                    fontSize: font.small,
                     fontWeight: "700",
-                    lineHeight: 13,
+                    lineHeight: 16,
                   }}
                 >
-                  {isUrgentFailed ? "出错" : "待确认"}
+                  {statusBadge}
                 </Text>
               </View>
             ) : null}
           </View>
-          {metaText.length > 0 ? (
-            <Text
-              numberOfLines={1}
+          {botBadge || metaText.length > 0 || visibleDiffStat ? (
+            <View
               style={{
-                color: isUrgentFailed
-                  ? colors.statusDanger
-                  : isUrgentInput || workspace.indicator === "attention"
-                    ? colors.statusWarning
-                    : colors.foregroundMuted,
-                fontSize: 12,
-                lineHeight: 16,
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 6,
+                minWidth: 0,
               }}
             >
-              {metaText}
-            </Text>
+              {botBadge ? (
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 4, flexShrink: 0 }}>
+                  <View style={{
+                    width: 14, height: 14, borderRadius: 4, borderWidth: 1,
+                    borderColor: alphaHex(botBadge.avatar.accent, 0.55),
+                    backgroundColor: alphaHex(botBadge.avatar.accent, 0.14),
+                    alignItems: "center", justifyContent: "center", flexShrink: 0,
+                  }}>
+                    {botBadge.avatar.kind === "icon" ? (
+                      <Icon name={botBadge.avatar.value} size={9} color={botBadge.avatar.accent} />
+                    ) : (
+                      <Text numberOfLines={1} style={{
+                        color: botBadge.avatar.accent, fontSize: 8, fontWeight: "700",
+                      }}>
+                        {botBadge.avatar.value}
+                      </Text>
+                    )}
+                  </View>
+                  <Text
+                    numberOfLines={1}
+                    style={{
+                      color: colors.foregroundMuted,
+                      fontSize: font.small,
+                      fontWeight: "500",
+                      lineHeight: 16,
+                    }}
+                  >
+                    {botBadge.name}
+                  </Text>
+                </View>
+              ) : null}
+              {metaText.length > 0 ? (
+                <Text
+                  numberOfLines={1}
+                  style={{
+                    flex: 1,
+                    minWidth: 0,
+                    color: isUrgentFailed
+                      ? colors.statusDanger
+                      : isUrgentInput || effectiveIndicator === "attention"
+                        ? colors.statusWarning
+                        : colors.foregroundMuted,
+                    fontSize: font.small,
+                    lineHeight: 16,
+                  }}
+                >
+                  {botBadge ? `· ${metaText}` : metaText}
+                </Text>
+              ) : null}
+              {visibleDiffStat ? (
+                <DiffStatBadge diffStat={visibleDiffStat} colors={colors} />
+              ) : null}
+            </View>
           ) : null}
         </View>
       </Pressable>
@@ -585,6 +815,23 @@ export const WorkspaceItemRow = memo(function WorkspaceItemRow({
           flexShrink: 0,
         }}
       >
+        {pendingStatus?.kind === "decision" && onIgnorePending ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={`忽略本轮待决策 ${title}`}
+            disabled={isArchiving}
+            onPress={onIgnorePending}
+            style={({ pressed }) => ({
+              minHeight: actionButtonSize,
+              justifyContent: "center",
+              paddingHorizontal: space.xs,
+              borderRadius: radius.medium,
+              backgroundColor: pressed ? colors.surface2 : "transparent",
+            })}
+          >
+            <Text style={labelTextStyle}>忽略</Text>
+          </Pressable>
+        ) : null}
         <Pressable
           accessibilityRole="button"
           accessibilityLabel={effectivePinned ? `取消置顶 ${title}` : `置顶 ${title}`}
@@ -596,7 +843,7 @@ export const WorkspaceItemRow = memo(function WorkspaceItemRow({
           style={({ pressed }) => ({
             width: actionButtonSize,
             height: actionButtonSize,
-            borderRadius: 6,
+            borderRadius: radius.medium,
             alignItems: "center",
             justifyContent: "center",
             backgroundColor: pressed ? colors.surface2 : "transparent",
@@ -627,7 +874,7 @@ export const WorkspaceItemRow = memo(function WorkspaceItemRow({
           style={({ pressed }) => ({
             width: actionButtonSize,
             height: actionButtonSize,
-            borderRadius: 6,
+            borderRadius: radius.medium,
             alignItems: "center",
             justifyContent: "center",
             backgroundColor: pressed ? colors.surface2 : "transparent",

@@ -3,7 +3,7 @@ import { homedir } from "node:os";
 import { basename, join } from "node:path";
 import type { RpcInput } from "@getpaseo/plugin";
 import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
-import { readTokenStatsRpc, type ParsedTokenCall } from "../../shared/token-stats";
+import { readTokenStatsRpc } from "../../shared/token-stats";
 import { pluginDataFile } from "../data-dir";
 import { extractSessionId } from "../paseo-session";
 import { discoverTokenLogRoots, TokenLogIngester } from "./parsers";
@@ -19,11 +19,12 @@ type PaseoApi = PluginHandlerContext["paseo"];
 const STATE_FILE = "token-stats.json";
 const BACKFILL_STEP_DELAY_MS = 250;
 const DIRECTORY_CACHE_MS = 30_000;
-const PERSIST_DEBOUNCE_MS = 5_000;
+const PERSIST_DEBOUNCE_MS = 90_000;
 const ACTIVE_SCAN_MIN_INTERVAL_MS = 3_000;
 const DIRECTORY_TIMEOUT_MS = 2_000;
 const INCREMENTAL_SCAN_TIMEOUT_MS = 2_500;
-const ACTIVITY_DEBOUNCE_MS = 800;
+const ACTIVITY_DEBOUNCE_MS = 4_000;
+const FULL_SCAN_INTERVAL_MS = 20 * 60_000;
 
 function projectNameFromPath(path: string | null | undefined): string | null {
   if (!path) return null;
@@ -152,29 +153,25 @@ interface TokenStatsServiceDeps {
   filePath: string;
   store: TokenStatsStore;
   ingester: Pick<TokenLogIngester, "scanStep" | "importState" | "exportState">;
-  onRawCalls?: (calls: readonly ParsedTokenCall[]) => void;
   paseoHomeDir?: string | null;
-}
-
-export interface RegisterTokenStatsOptions {
-  onRawCalls?: (calls: readonly ParsedTokenCall[]) => void;
 }
 
 export function createTokenStatsService({
   filePath,
   store,
   ingester,
-  onRawCalls,
   paseoHomeDir = null,
 }: TokenStatsServiceDeps) {
   let disposed = false;
   let dirty = false;
   let persistTimer: ReturnType<typeof setTimeout> | null = null;
-  let persistInFlight: Promise<void> = Promise.resolve();
+  let persistInFlight: Promise<void> | null = null;
   let backfillTimer: ReturnType<typeof setTimeout> | null = null;
   let backfillRunning = false;
   let activityTimer: ReturnType<typeof setTimeout> | null = null;
   let activityPending = false;
+  let fullScanInFlight = false;
+  let fullScanTimer: ReturnType<typeof setInterval> | null = null;
   let scanInFlight: Promise<boolean> | null = null;
   let lastScanAt: number | null = null;
   let lastDirSyncAt = 0;
@@ -188,6 +185,8 @@ export function createTokenStatsService({
       const cursor = await store.loadFromFile(filePath);
       if (cursor !== undefined) {
         ingester.importState(cursor);
+      } else if (store.consumePendingRebuild()) {
+        dirty = true;
       }
     } catch (error) {
       console.warn("[token-stats] failed to load persisted ledger; starting fresh:", error);
@@ -205,7 +204,9 @@ export function createTokenStatsService({
   }
 
   async function flushPersist(): Promise<void> {
-    while (scanInFlight) await scanInFlight.catch(() => {});
+    while (scanInFlight || persistInFlight) {
+      await (scanInFlight ?? persistInFlight)?.catch(() => {});
+    }
     if (persistTimer !== null) {
       clearTimeout(persistTimer);
       persistTimer = null;
@@ -216,47 +217,54 @@ export function createTokenStatsService({
       persistInFlight = store.saveToFile(filePath, cursor).catch((error) => {
         dirty = true;
         console.warn("[token-stats] failed to persist ledger:", error);
+      }).finally(() => {
+        persistInFlight = null;
       });
     }
     await persistInFlight;
   }
 
-  function runOneScan(maxFilesPerBatch = 40, maxBytesPerBatch = 8 * 1024 * 1024): Promise<boolean> {
+  function runOneScan(maxFilesPerBatch: number, maxBytesPerBatch: number, full: boolean): Promise<boolean> {
     if (disposed) return Promise.resolve(true);
-    if (scanInFlight) return scanInFlight;
+    if (scanInFlight) {
+      if (!full || fullScanInFlight) return scanInFlight;
+      return scanInFlight.catch(() => {}).then(() => runOneScan(maxFilesPerBatch, maxBytesPerBatch, true));
+    }
+    fullScanInFlight = full;
     scanInFlight = loadReady.then(async () => {
-      const result = await ingester.scanStep({ maxFilesPerBatch, maxBytesPerBatch });
+      const result = await ingester.scanStep({ maxFilesPerBatch, maxBytesPerBatch, hotOnly: !full });
       lastScanAt = Date.now();
       const callsToIngest =
         result.replacedKeys.length > 0
           ? [...result.calls, ...result.replacedKeys.map((item) => item.next)]
           : result.calls;
-      if (callsToIngest.length > 0) {
-        onRawCalls?.(callsToIngest);
-      }
       const mutated = callsToIngest.length > 0 && store.ingestCalls(callsToIngest, lastScanAt);
+      if (result.parentLinks) {
+        store.updateParentLinks(result.parentLinks);
+      }
       store.setCoverage({ roots: result.roots, backfill: result.backfill });
       if (mutated || result.changed) schedulePersist();
       return result.backfill.status !== "scanning";
     }).finally(() => {
       scanInFlight = null;
+      fullScanInFlight = false;
     });
     return scanInFlight;
   }
 
-  function kickBackfill(): void {
+  function kickBackfill(full = true, startup = false): void {
     if (disposed || backfillRunning || backfillTimer !== null) return;
     backfillRunning = true;
     void (async () => {
       try {
-        const done = await runOneScan(80, 32 * 1024 * 1024);
+        const done = await runOneScan(80, 32 * 1024 * 1024, full);
         if (disposed) return;
         if (done) {
-          await flushPersist();
+          if (startup) await flushPersist();
         } else {
           backfillTimer = setTimeout(() => {
             backfillTimer = null;
-            kickBackfill();
+            kickBackfill(full, startup);
           }, BACKFILL_STEP_DELAY_MS);
           (backfillTimer as unknown as { unref?: () => void }).unref?.();
         }
@@ -441,9 +449,9 @@ export function createTokenStatsService({
     }
   }
 
-  async function scanAndContinue(maxFilesPerBatch: number, maxBytesPerBatch: number): Promise<void> {
+  async function scanAndContinue(maxFilesPerBatch: number, maxBytesPerBatch: number, full = false): Promise<void> {
     try {
-      if (!(await runOneScan(maxFilesPerBatch, maxBytesPerBatch))) kickBackfill();
+      if (!(await runOneScan(maxFilesPerBatch, maxBytesPerBatch, full))) kickBackfill(full);
     } catch (error) {
       console.warn("[token-stats] incremental scan failed:", error);
     }
@@ -466,7 +474,7 @@ export function createTokenStatsService({
       const cold = scanAt === null;
       const shouldScan = forceRefresh === true || cold || Date.now() - scanAt >= ACTIVE_SCAN_MIN_INTERVAL_MS;
       if (!disposed && shouldScan) {
-        const scan = scanAndContinue(forceRefresh ? 60 : 30, 8 * 1024 * 1024);
+        const scan = scanAndContinue(forceRefresh ? 60 : 30, 8 * 1024 * 1024, forceRefresh === true);
         if (directoryReady) {
           if (cold) await scan;
           else await waitForRpcWork(scan, INCREMENTAL_SCAN_TIMEOUT_MS);
@@ -482,7 +490,12 @@ export function createTokenStatsService({
     });
   }
 
-  void loadReady.then(kickBackfill);
+  void loadReady.then(() => {
+    if (disposed) return;
+    kickBackfill(true, true);
+    fullScanTimer = setInterval(() => void scanAndContinue(80, 32 * 1024 * 1024, true), FULL_SCAN_INTERVAL_MS);
+    (fullScanTimer as unknown as { unref?: () => void }).unref?.();
+  });
   return {
     read,
     recordLiveTiming(entry: LiveTimingEntry) {
@@ -503,6 +516,7 @@ export function createTokenStatsService({
     close() {
       if (closePromise) return closePromise;
       disposed = true;
+      if (fullScanTimer !== null) clearInterval(fullScanTimer);
       if (backfillTimer !== null) clearTimeout(backfillTimer);
       if (persistTimer !== null) clearTimeout(persistTimer);
       if (activityTimer !== null) clearTimeout(activityTimer);
@@ -516,13 +530,11 @@ export function createTokenStatsService({
 
 export function registerTokenStats(
   server: PluginServerContext,
-  options: RegisterTokenStatsOptions = {},
 ): TokenStatsController {
   const service = createTokenStatsService({
     filePath: pluginDataFile(STATE_FILE),
     store: new TokenStatsStore(),
     ingester: new TokenLogIngester({ roots: discoverTokenLogRoots() }),
-    onRawCalls: options.onRawCalls,
     paseoHomeDir: process.env.PASEO_HOME?.trim() || join(homedir(), ".paseo"),
   });
   server.handle(readTokenStatsRpc, (input, { paseo }) => service.read(input, paseo));
