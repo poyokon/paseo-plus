@@ -68,7 +68,7 @@ const FORBIDDEN_ENV_KEY_RE =
 const SLOT_HINTS: Record<FactorySlot, string> = {
   planner: "负责看代码并整理一份简短方案供你拍板。",
   builder: "负责在独立分支上写改动并跑自动检查。",
-  reviewer: "负责独立把关，建议选与写代码不同的模型。",
+  reviewer: "自动匹配测试或评审。复核须使用不同于编码岗位的预设，主管和顾问不能代审。",
 };
 
 const ROLE_DESCRIPTIONS: Record<FactoryDockerRole, string> = {
@@ -2065,14 +2065,14 @@ export function FactorySettingsScreen({ theme, host, layout }: PluginSurfaceProp
               <StatusDot theme={theme} tone={values.adaptiveRouting ? "info" : bindingOverview.isDualModel ? "success" : "muted"} size={6} />
               <Text style={{ color: t.muted, fontSize: font.small, flexShrink: 1 }}>
                 {values.adaptiveRouting ? "自动岗位按任务选择，手动绑定固定岗位和档位。实际分配见任务调度记录。" : bindingOverview.summaryText}
-                {values.adaptiveRouting && !bindingOverview.isDualModel && values.slotProfileIds.reviewer
+                {values.adaptiveRouting && !bindingOverview.isDualModel && (values.slotProfileIds.reviewer || !bindingOverview.slots.reviewer)
                   ? " 默认组合提示：" + bindingOverview.summaryText : ""}
               </Text>
             </View>
             <SettingsCard>
               <SettingsSwitch
                 label="智能选岗与推理升档"
-                hint="对新任务生效。按难度起档，仅推理缺陷返工逐级提高，最高 XHigh。已知剩余额度低于 10% 时不升档，耗尽时停止派发。"
+                hint="对新任务生效。按难度起档，仅推理缺陷返工逐级提高，最高 XHigh。剩余额度低于 10% 时不升档，未指定档位的自动岗位最高 Medium，耗尽时停止派发。"
                 value={values.adaptiveRouting}
                 disabled={readOnly}
                 onValueChange={(value) => update({ adaptiveRouting: value })}

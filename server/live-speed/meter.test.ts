@@ -3668,3 +3668,47 @@ test("Antigravity ignores stale usage after idle discovery and observer detach, 
     [1_000, 10, 500], [900, 9, 400],
   ]);
 });
+
+for (const changed of [false, true]) {
+  test(`serial persistence waits for pending writes at shutdown (new data: ${changed})`, async t => {
+    const dir = await mkdtemp(join(tmpdir(), "live-speed-flush-"));
+    const previous = process.env.PASEO_PLUS_DATA_DIR;
+    process.env.PASEO_PLUS_DATA_DIR = dir;
+    t.after(async () => {
+      if (previous === undefined) delete process.env.PASEO_PLUS_DATA_DIR;
+      else process.env.PASEO_PLUS_DATA_DIR = previous;
+      await rm(dir, { recursive: true, force: true });
+    });
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    let reset!: () => Promise<void>;
+    const server = {
+      addHook() { return () => {}; },
+      handle(contract: { name: string }, handler: () => Promise<void>) {
+        if (contract.name === "livespeed.reset") reset = handler;
+      },
+    } as unknown as PluginServerContext;
+    let release!: () => void;
+    const barrier = new Promise<void>(resolve => { release = resolve; });
+    const events: string[] = [];
+    let writes = 0;
+    const cleanup = registerLiveSpeed(server, {
+      async writeState() {
+        const index = ++writes;
+        events.push("begin " + index);
+        if (index === 1) await barrier;
+        events.push("end " + index);
+      },
+    });
+    await reset();
+    t.mock.timers.tick(2_000);
+    await setImmediate();
+    if (changed) await reset();
+    const close = cleanup().then(() => { events.push("closed"); });
+    await setImmediate();
+    const pending = events.slice();
+    release();
+    await close;
+    assert.deepEqual(pending, ["begin 1"]);
+    assert.deepEqual(events, ["begin 1", "end 1", ...(changed ? ["begin 2", "end 2"] : []), "closed"]);
+  });
+}

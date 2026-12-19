@@ -120,6 +120,12 @@ export const FactoryProfileInfoSchema = z.object({
 });
 export type FactoryProfileInfo = z.infer<typeof FactoryProfileInfoSchema>;
 
+export function isIndependentReviewerProfile(
+  profile: Pick<FactoryProfileInfo, "id" | "name">, builderId?: string | null,
+): boolean {
+  return profile.id !== builderId && !/主管|顾问|\b(?:supervisor|advisor)\b/i.test(profile.name);
+}
+
 export const FACTORY_PR_PLATFORMS = ["github", "gitea"] as const;
 export const FactoryPrPlatformSchema = z.enum(FACTORY_PR_PLATFORMS);
 export type FactoryPrPlatform = z.infer<typeof FactoryPrPlatformSchema>;

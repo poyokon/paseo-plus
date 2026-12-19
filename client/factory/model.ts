@@ -11,6 +11,7 @@ import {
   factoryRecoveryNotice,
   isFactoryActiveStatus,
   isFactoryTerminalPhase,
+  isIndependentReviewerProfile,
   isMultiRepoRun,
   type FactoryCheckRun,
   type FactoryControlAction,
@@ -1205,11 +1206,14 @@ export function slotBindingSummary(
   }
   const builderKey = profileModelSignature(slots.builder);
   const reviewerKey = profileModelSignature(slots.reviewer);
-  const isDualModel = Boolean(builderKey && reviewerKey && builderKey !== reviewerKey);
+  const independent = slots.reviewer && isIndependentReviewerProfile(slots.reviewer, slots.builder?.id);
+  const isDualModel = Boolean(independent && builderKey && reviewerKey && builderKey !== reviewerKey);
 
   let summaryText: string;
   if (!slots.builder || !slots.reviewer) {
-    summaryText = "还没选齐写代码和把关的模型，将自动匹配可用模型";
+    summaryText = "缺少编码或独立复核预设，请检查岗位分配。";
+  } else if (!independent) {
+    summaryText = "复核不能使用编码岗位、主管或顾问的预设，请另选独立复核岗位。";
   } else if (isDualModel) {
     summaryText = `已用不同模型分工：${slots.builder.name} 写代码，${slots.reviewer.name} 把关`;
   } else {

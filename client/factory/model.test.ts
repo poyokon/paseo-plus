@@ -500,7 +500,12 @@ test("workspace badge, dual-model summary, URL validation and formatting helpers
 
   const same = slotBindingSummary(profiles, { planner: "p-plan", builder: "p-build", reviewer: "p-build" });
   assert.equal(same.isDualModel, false);
-  assert.match(same.summaryText, /同一个模型/);
+  assert.match(same.summaryText, /复核不能使用编码岗位/);
+  const separate = slotBindingSummary([...profiles, { ...profiles[1], id: "qa", name: "QA" }],
+    { builder: "p-build", reviewer: "qa" });
+  assert.equal(separate.isDualModel, false);
+  assert.match(separate.summaryText, /同一个模型/);
+  assert.match(slotBindingSummary(profiles, { builder: "p-build" }).summaryText, /缺少/);
 
   assert.equal(safeUrl("https://preview.example.com/app"), "https://preview.example.com/app");
   assert.equal(safeUrl("javascript:alert(1)"), null);

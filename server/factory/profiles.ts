@@ -1,6 +1,7 @@
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import {
   FACTORY_PROVIDER_ID,
+  isIndependentReviewerProfile,
   type FactoryProfileInfo,
   type FactorySettings,
   type FactorySlot,
@@ -16,7 +17,7 @@ export type PaseoAgentConfig = Parameters<WorkspaceRef["agents"]["create"]>[0]["
 const SLOT_PATTERNS: Record<FactorySlot, RegExp> = {
   planner: /架构|architect|规划|planner|主管|supervisor/i,
   builder: /主程|lead|开发|developer|engineer/i,
-  reviewer: /评审|review|测试|test|qa/i,
+  reviewer: /评审|测试|\b(?:review(?:ers?|ing)?|test(?:ers?|ing|s)?|qa)\b/i,
 };
 
 export async function readProfiles(paseo: PaseoApi): Promise<PaseoAgentProfile[]> {
@@ -67,26 +68,24 @@ function readExplicitOverride(
   };
 }
 
+export function isLeadProfile(profile: { name: string }): boolean {
+  return /主程|\blead\b/i.test(profile.name) &&
+    !/主管|顾问|评审|测试|\b(?:supervisor|advisor|qa|reviewer|tester)\b/i.test(profile.name);
+}
+
+export function canReview(
+  profile: { id: string; name: string }, builderId: string | null | undefined, explicit: boolean,
+): boolean {
+  return isIndependentReviewerProfile(profile, builderId) &&
+    (explicit || SLOT_PATTERNS.reviewer.test(profile.name));
+}
+
 function pickDefaultReviewer(
   profiles: readonly FactoryProfileInfo[],
   builderProfile: FactoryProfileInfo | null,
 ): FactoryProfileInfo | null {
-  if (profiles.length === 0) {
-    return null;
-  }
-  const matching = profiles.filter((profile) => SLOT_PATTERNS.reviewer.test(profile.name));
-  if (!builderProfile) {
-    return matching[0] ?? profiles[0] ?? null;
-  }
-  return (
-    matching.find((profile) => isDifferentModel(profile, builderProfile)) ??
-    matching.find((profile) => profile.id !== builderProfile.id) ??
-    profiles.find((profile) => isDifferentModel(profile, builderProfile)) ??
-    profiles.find((profile) => profile.id !== builderProfile.id) ??
-    matching[0] ??
-    profiles[0] ??
-    null
-  );
+  const matching = profiles.filter(profile => canReview(profile, builderProfile?.id, false));
+  return matching.find(profile => !builderProfile || isDifferentModel(profile, builderProfile)) ?? matching[0] ?? null;
 }
 
 export function canAutoAssign(profile: { provider: string; name: string }): boolean {
@@ -110,7 +109,8 @@ export function resolveSlotBindings(
 
   const reviewerOverride = readExplicitOverride(profiles, overrides, "reviewer");
   const reviewerProfile = reviewerOverride.explicit
-    ? reviewerOverride.profile
+    ? reviewerOverride.profile && isIndependentReviewerProfile(reviewerOverride.profile, builderProfile?.id)
+      ? reviewerOverride.profile : null
     : pickDefaultReviewer(candidates, builderProfile);
 
   return {

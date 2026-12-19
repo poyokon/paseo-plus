@@ -144,7 +144,7 @@ describe("resolveSlotBindings & dual-model cross-review", () => {
     assert.equal(isDualModelCrossReview(profiles, bindings), true);
   });
 
-  test("falls back to a distinct model for reviewer even when no profile matches reviewer keywords", () => {
+  test("does not use a supervisor as reviewer even when it has a different model", () => {
     const profiles = [
       toProfileInfo(makeProfile({ id: "lead", name: "Lead Engineer", provider: "codex", model: "gpt-5.4" })),
       toProfileInfo(makeProfile({ id: "planner", name: "Supervisor Planner", provider: "claude", model: "claude-sonnet-4-6" })),
@@ -154,18 +154,21 @@ describe("resolveSlotBindings & dual-model cross-review", () => {
     assert.deepEqual(bindings, {
       planner: "planner",
       builder: "lead",
-      reviewer: "planner",
+      reviewer: null,
     });
-    assert.equal(isDualModelCrossReview(profiles, bindings), true);
+    assert.equal(isDualModelCrossReview(profiles, bindings), false);
+    assert.equal(resolveSlotBindings(profiles, { reviewer: "planner" }).reviewer, null);
+    assert.equal(resolveSlotBindings(profiles, { reviewer: "lead" }).reviewer, null);
   });
 
-  test("prefers distinct profile id for reviewer when all profiles share the same model", () => {
+  test("allows an explicitly assigned distinct reviewer when all profiles share the same model", () => {
     const profiles = [
       toProfileInfo(makeProfile({ id: "p1", name: "Engineer A", provider: "codex", model: "gpt-5.4" })),
       toProfileInfo(makeProfile({ id: "p2", name: "Engineer B", provider: "codex", model: "gpt-5.4" })),
     ];
 
-    const bindings = resolveSlotBindings(profiles);
+    assert.equal(resolveSlotBindings(profiles).reviewer, null);
+    const bindings = resolveSlotBindings(profiles, { reviewer: "p2" });
     assert.deepEqual(bindings, {
       planner: "p1",
       builder: "p1",
@@ -214,7 +217,7 @@ describe("resolveSlotBindings & dual-model cross-review", () => {
     assert.deepEqual(resolveSlotBindings(solo), {
       planner: "solo",
       builder: "solo",
-      reviewer: "solo",
+      reviewer: null,
     });
     assert.equal(isDualModelCrossReview(solo, resolveSlotBindings(solo)), false);
 
