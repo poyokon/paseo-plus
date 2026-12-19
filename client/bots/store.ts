@@ -1,23 +1,30 @@
 import { usePaseo, useRpc, useSubscription } from "@getpaseo/plugin/client";
 import { useMemo, useState } from "react";
+import type { z } from "zod";
 import {
   adoptBotAgentRpc, closeBotThreadRpc, commitBotDraftRpc, createBotRpc, deleteBotRpc, findBotAgentRpc,
   handoffBotThreadRpc, readBotHandoffRpc, renameBotThreadRpc, selectBotThreadRpc, updateBotRpc,
-  watchBotsSubscription, type BotRecord,
+  watchBotsSubscription, type botListSchema, type BotRecord,
 } from "../../shared/bots";
 
 export type BotHandle = ReturnType<ReturnType<typeof usePaseo>["agents"]["ref"]>;
 
 const noBots: BotRecord[] = [];
 
-export function useBots() {
-  const [snapshot, setSnapshot] = useState<{ bots: BotRecord[]; error: string | null; hostId: string | null } | null>(null);
+export function useBotList() {
+  const [snapshot, setSnapshot] = useState<z.output<typeof botListSchema> | null>(null);
   const subscription = useSubscription(watchBotsSubscription, {}, setSnapshot);
   const error = subscription.status === "error" ? "无法订阅 Bot 列表"
     : subscription.status === "closed" ? "Bot 列表连接已关闭" : snapshot?.error ?? null;
+  return { snapshot, error };
+}
+
+export function useBots() {
+  const { snapshot, error } = useBotList();
   return {
     bots: snapshot?.bots ?? noBots,
     hostId: snapshot?.hostId ?? null,
+    layoutPreview: snapshot?.layoutPreview === true,
     loading: !snapshot && !error,
     error,
     create: useRpc(createBotRpc),

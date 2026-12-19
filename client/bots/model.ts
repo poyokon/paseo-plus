@@ -1,4 +1,4 @@
-import { BOT_ID_METADATA_KEY, boundBotId, isExcludedBotSession, normalizeProviderId, type BotDraft, type BotRecord, type BotThreadRef } from "../../shared/bots";
+import { BOT_ID_METADATA_KEY, boundBotId, getOpenBotThreads, isActiveBotAgent, isExcludedBotSession, normalizeProviderId, type BotDraft, type BotRecord, type BotThreadRef } from "../../shared/bots";
 
 export function newBotDraft(): BotDraft {
   return {
@@ -11,7 +11,7 @@ export function newBotDraft(): BotDraft {
   };
 }
 
-export function sortBots(bots: readonly BotRecord[]) {
+export function sortBots<T extends Pick<BotRecord, "id" | "name" | "pinned">>(bots: readonly T[]) {
   return [...bots].sort((a, b) => Number(b.pinned) - Number(a.pinned) ||
     a.name.localeCompare(b.name, "zh-CN") || a.id.localeCompare(b.id));
 }
@@ -390,6 +390,15 @@ export function chunkBotGridRows<T>(items: readonly T[], columns = 2): readonly 
   return rows;
 }
 
+export function sidebarBotTopics(bot: Pick<BotRecord, "threads" | "activeAgentId">): (Pick<BotThreadRef, "agentId" | "title"> & Partial<Pick<BotThreadRef, "createdAt">>)[] {
+  const openThreads = getOpenBotThreads(bot);
+  const active = bot.activeAgentId;
+  if (active && isActiveBotAgent(bot, active) && !openThreads.some(({ agentId }) => agentId === active)) {
+    return [{ agentId: active }, ...openThreads];
+  }
+  return openThreads;
+}
+
 export function toggleExpandedBotId(current: string | null, botId: string): string | null {
   return current === botId ? null : botId;
 }
@@ -416,14 +425,8 @@ export function findActiveBotId(
   return null;
 }
 
-export function isBotTopicActive(
-  bot: Pick<BotRecord, "activeAgentId">,
-  threadAgentId: string,
-  activeAgentId: string | null | undefined,
-  botIsActive: boolean,
-): boolean {
-  if (botIsActive && activeAgentId) return threadAgentId === activeAgentId;
-  return threadAgentId === bot.activeAgentId;
+export function isBotTopicActive(threadAgentId: string, activeAgentId: string | null | undefined): boolean {
+  return threadAgentId === activeAgentId;
 }
 
 export interface BotWorkspaceLookup<BotT extends Pick<BotRecord, "id" | "name" | "avatar"> = BotRecord> {

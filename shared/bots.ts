@@ -150,7 +150,11 @@ export const botRecordSchema = botDraftSchema.extend({
 export type BotRecord = z.infer<typeof botRecordSchema>;
 
 const byId = z.object({ id: botIdSchema });
-export const botListSchema = z.object({ bots: z.array(botRecordSchema), hostId: entityId.nullable(), error: z.string().nullable() });
+export const BOTS_PREVIEW_SERVER_ID = "srv_paseopreview";
+export const botListSchema = z.object({
+  bots: z.array(botRecordSchema), hostId: entityId.nullable(), error: z.string().nullable(),
+  layoutPreview: z.literal(true).optional(),
+});
 export const listBotsRpc = defineRpc({ name: "bots.list", input: z.object({}), output: botListSchema });
 export const watchBotsSubscription = defineSubscription({ name: "bots.watch", input: z.object({}), event: botListSchema });
 export const createBotRpc = defineRpc({ name: "bots.create", input: botDraftSchema, output: botRecordSchema });

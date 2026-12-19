@@ -1,6 +1,6 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import { Icon, TextInput } from "@getpaseo/plugin/client/ui";
-import { useId, useLayoutEffect, type ReactNode, type ComponentProps } from "react";
+import { useId, useLayoutEffect, type ReactNode, type ComponentProps, type Ref, type ComponentRef } from "react";
 import { ActivityIndicator, Platform, Pressable, Text, View, type StyleProp, type ViewStyle } from "react-native";
 import { createUiTokens, fieldStyle, readableTextColor, font, radius, space, type Tone } from "./tokens";
 
@@ -26,10 +26,11 @@ export function Card({ theme, children, tone, color, compact, style }: Themed & 
 }
 
 export type ButtonProps = Themed & {
-  label: string; onPress(): void; hint?: string; icon?: string;
+  label: string; onPress(event?: { currentTarget?: unknown }): void; hint?: string; icon?: string;
   variant?: "primary" | "secondary" | "danger" | "ghost";
   busy?: boolean; showBusyIndicator?: boolean; disabled?: boolean; selected?: boolean; expanded?: boolean; size?: "default" | "sm";
   tone?: Tone; accessibilityLabel?: string;
+  minTargetSize?: number; pressableRef?: Ref<ComponentRef<typeof Pressable>>;
 };
 
 function ButtonProgressIcon({ icon, size, color, busy }: {
@@ -49,7 +50,7 @@ function ButtonProgressIcon({ icon, size, color, busy }: {
 }
 
 export function Button({ theme, label, onPress, hint, icon, variant = "secondary",
-  busy, showBusyIndicator, disabled, selected, expanded, size, tone, accessibilityLabel }: ButtonProps) {
+  busy, showBusyIndicator, disabled, selected, expanded, size, tone, accessibilityLabel, minTargetSize, pressableRef }: ButtonProps) {
   const t = createUiTokens(theme);
   const small = size === "sm";
   const primary = variant === "primary";
@@ -63,11 +64,13 @@ export function Button({ theme, label, onPress, hint, icon, variant = "secondary
   const iconOnly = !hasLabel && !hasHint;
   const iconSize = small ? 14 : 16;
   const showingProgress = showBusyIndicator && busy;
-  return <Pressable accessibilityRole="button" accessibilityLabel={accessibilityLabel}
+  const targetSize = Math.max(small ? 36 : 44, minTargetSize ?? 0);
+  return <Pressable ref={pressableRef} accessibilityRole="button" accessibilityLabel={accessibilityLabel}
+    aria-expanded={expanded}
     accessibilityState={{ busy, disabled, selected, expanded }} disabled={disabled} onPress={onPress}
     style={({ pressed }) => ({
       flexDirection: "row", alignItems: "center", justifyContent: "center", gap: space.xs,
-      maxWidth: "100%", minHeight: small ? 36 : 44, minWidth: iconOnly ? (small ? 36 : 44) : undefined,
+      maxWidth: "100%", minHeight: targetSize, minWidth: iconOnly || minTargetSize ? targetSize : undefined,
       borderRadius: radius.medium,
       paddingHorizontal: small ? space.sm : space.md, paddingVertical: small ? space.xs : space.sm,
       backgroundColor, opacity: disabled && !showingProgress ? 0.48 : pressed ? 0.72 : 1,

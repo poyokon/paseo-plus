@@ -5,7 +5,8 @@ import { ScrollView } from "@getpaseo/plugin/client/ui";
 import { Text, View } from "react-native";
 import { BotsSection } from "./sidebar-section";
 import { BotTopicDraft } from "./draft";
-import { Button, row } from "../ui/primitives";
+import { useBotsPreviewHost } from "./layout-preview";
+import { Button, Notice, row } from "../ui/primitives";
 import { useBots } from "./store";
 
 const subscribeEmpty = () => () => {};
@@ -17,12 +18,14 @@ type BotsScreenProps = PluginScreenProps & { launcher?: BotLauncher } &
 
 export function BotsScreen({ host, params, theme, navigation, launcher, openScreen, openSettings, composers }: BotsScreenProps) {
   const store = useBots();
+  const preview = useBotsPreviewHost() || store.layoutPreview;
   useSyncExternalStore(launcher?.subscribe ?? subscribeEmpty, launcher?.snapshot ?? emptySnapshot);
   useLayoutEffect(() => {
-    if (!navigation || !params.launch) return;
+    if (preview || !navigation || !params.launch) return;
     const target = launcher?.take(params.launch, host.id);
     if (target) navigation.openAgent(target);
-  }, [launcher, navigation, params.launch, host.id]);
+  }, [launcher, navigation, params.launch, host.id, preview]);
+  if (preview) return <Notice theme={theme} message="隔离预览使用示例数据，请从侧栏 Bots 操作。" />;
   const draft = params.botId && params.draftId && launcher?.getDraft(host.id, params.botId, params.draftId);
   if (draft && launcher) {
     return <BotTopicDraft key={draft.id} draft={draft} store={store} launcher={launcher} theme={theme} composers={composers}

@@ -3,6 +3,7 @@ import { BotComposer, BotShortcuts } from "./client/bots/quick-start";
 import { BotAgentPanel } from "./client/bots/agent-panel";
 import { BotsSettingsScreen } from "./client/bots/settings-screen";
 import { BotsScreen } from "./client/bots/screen";
+import { BotsPreviewSidebarItem } from "./client/bots/layout-preview";
 import { BOTS_SCREEN_ID } from "./client/bots/sidebar-section";
 import type {
   PluginButtonRegistration,
@@ -398,6 +399,9 @@ export default function contribute(client: PluginClientContext) {
     description: "按名称前缀或目录路径多级递归分组折叠，提供未读、待处理、运行中、工厂任务、工厂执行中、最近与置顶分区，支持快捷归档与实时搜索。",
     Component: (props) => <FactoryGroupedSidebarView {...props} openBotDraft={launcher.openDraft} openScreen={openBotsScreen} />,
   });
+  const removeBotsPreview = client.addSidebarHeaderItem({
+    id: "bots-layout-preview", title: "Bots 预览示例", Component: BotsPreviewSidebarItem,
+  });
   const removeLiveSpeedCommand = client.addCommandCenterItem({
     id: "open-live-speed",
     title: "打开 Token 与速度大盘",
@@ -560,6 +564,7 @@ export default function contribute(client: PluginClientContext) {
     removeBotShortcuts();
     removeBotsScreen();
     removeBotsSettings();
+    removeBotsPreview();
     removeGroupedSidebarView();
     removeWorktreesCommand();
     removeWorktreesScreen();

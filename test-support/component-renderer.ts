@@ -35,6 +35,7 @@ type HookBucket = {
   states: unknown[];
   memos: { deps: readonly unknown[] | undefined; value: unknown }[];
   refs: { current: unknown }[];
+  layoutEffects: { deps: readonly unknown[]; cleanup?: () => void }[];
 };
 
 export function createTestRenderer() {
@@ -43,13 +44,15 @@ export function createTestRenderer() {
   let stateCursor = 0;
   let memoCursor = 0;
   let refCursor = 0;
+  let effectCursor = 0;
+  const pendingEffects: (() => void)[] = [];
   let lastRootElement: VNode | null = null;
   let renderedTree: unknown = null;
 
   function bucketFor(path: string): HookBucket {
     let bucket = buckets.get(path);
     if (!bucket) {
-      bucket = { states: [], memos: [], refs: [] };
+      bucket = { states: [], memos: [], refs: [], layoutEffects: [] };
       buckets.set(path, bucket);
     }
     return bucket;
@@ -102,6 +105,17 @@ export function createTestRenderer() {
       bucket.memos[index] = { deps, value };
       return value;
     },
+    useLayoutEffect(effect: () => void | (() => void), deps: readonly unknown[]) {
+      const { layoutEffects } = bucketFor(activePath);
+      const index = effectCursor++;
+      const previous = layoutEffects[index];
+      if (previous && depsEqual(previous.deps, deps)) return;
+      pendingEffects.push(() => {
+        previous?.cleanup?.();
+        layoutEffects[index] = { deps, cleanup: effect() ?? undefined };
+      });
+    },
+    useId() { return activePath; },
     useRef<T>(initial: T): { current: T } {
       const path = activePath;
       const index = refCursor;
@@ -136,10 +150,12 @@ export function createTestRenderer() {
       const prevState = stateCursor;
       const prevMemo = memoCursor;
       const prevRef = refCursor;
+      const prevEffect = effectCursor;
       activePath = nodePath;
       stateCursor = 0;
       memoCursor = 0;
       refCursor = 0;
+      effectCursor = 0;
       let output: unknown;
       try {
         output = (node.type as (props: Record<string, unknown>) => unknown)(node.props);
@@ -148,6 +164,7 @@ export function createTestRenderer() {
         stateCursor = prevState;
         memoCursor = prevMemo;
         refCursor = prevRef;
+        effectCursor = prevEffect;
       }
       return expand(output, `${nodePath}>`, usedPaths);
     }
@@ -167,8 +184,12 @@ export function createTestRenderer() {
     const usedPaths = new Set<string>();
     renderedTree = expand(element, "root", usedPaths);
     for (const key of [...buckets.keys()]) {
-      if (!usedPaths.has(key)) buckets.delete(key);
+      if (!usedPaths.has(key)) {
+        for (const effect of buckets.get(key)?.layoutEffects ?? []) effect.cleanup?.();
+        buckets.delete(key);
+      }
     }
+    for (const effect of pendingEffects.splice(0)) effect();
     return renderedTree;
   }
 

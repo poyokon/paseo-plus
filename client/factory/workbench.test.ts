@@ -18,6 +18,8 @@ const loader = registerLocalTs();
 const factoryEvidence = await import("../../shared/factory-evidence");
 const sharedFactory = await import("../../shared/factory");
 const factoryModel = await import("./model");
+const botModel = await import("../bots/model");
+const sharedBots = await import("../../shared/bots");
 const uiTokens = await import("../ui/tokens");
 const componentRenderer = await import("../../test-support/component-renderer");
 loader.deregister();
@@ -1689,6 +1691,7 @@ test("Workbench surfaces the conversation action and /factory slash command star
     return () => botEntries.delete(id);
   };
   const entryModules: Record<string, unknown> = {
+    "./client/bots/layout-preview": { BotsPreviewSidebarItem: () => null },
     "./client/bots/launch": { createBotLauncher: () => ({}) },
     "./client/factory/conversation-card": { ConversationCard: card },
     "./client/factory/conversation-model": model,
@@ -1748,6 +1751,7 @@ test("Workbench surfaces the conversation action and /factory slash command star
     addTimelineRenderer: noop,
     addHeaderButton: () => ({ remove() {} }),
     workspaceLayout: () => ({ open() {} }),
+    rpc: async () => ({ enabled: false }),
     paseo: {
       workspaces: {
         list: async () => ({
@@ -2944,6 +2948,316 @@ test("session detail channels reuse recent idle data and release evicted, expire
   await refresh;
   assert.equal(read!().detail, null);
   unsubscribe!();
+});
+
+function createBotsHarness() {
+  const renderer = createTestRenderer();
+  const now = "2026-12-19T08:00:00.000Z";
+  let liveAgent: { status: string; requiresAttention: boolean; attentionReason?: string } | null = null;
+  let hosts = [{ serverId: sharedBots.BOTS_PREVIEW_SERVER_ID, status: "online" }];
+  let subscriptionStatus = "live";
+  let receive: (event: unknown) => void = () => assert.fail("preview did not subscribe");
+  const modules: Record<string, unknown> = {
+    react: {
+      ...renderer.react, useCallback: (callback: unknown) => callback,
+      useSyncExternalStore: (_subscribe: unknown, snapshot: () => boolean) => snapshot(),
+    },
+    "react/jsx-runtime": renderer.reactRuntime,
+    "react-native": { View: "View", Pressable: "Pressable", ScrollView: "ScrollView",
+      Text: "Text", TextInput: "TextInput", Platform: { OS: "web" } },
+    "@getpaseo/plugin/client/ui": { Icon: "Icon", useToast: () => ({ show() {} }) },
+    "@getpaseo/plugin/client": {
+      useHosts: () => hosts,
+      useSubscription: (_contract: unknown, _input: unknown, onEvent: typeof receive) => {
+        receive = onEvent;
+        return { status: subscriptionStatus };
+      },
+    },
+    "../../shared/bots": sharedBots,
+    "../ui/tokens": uiTokens,
+    "../factory/model": factoryModel,
+    "./model": botModel,
+    "./identity": { BotAvatar: "Avatar", useBotAgent: (id: string, hostId: string) =>
+      id === "topic-a" && hostId === "host-a" ? liveAgent : null },
+    "./adopt-modal": { AdoptModal: "AdoptModal" },
+    "./bot-editor-modal": { BotEditorModal: "BotEditorModal" },
+  };
+  function load(path: string) {
+    const exports: Record<string, unknown> = {};
+    compileTsx(path)(exports, (id) => {
+      assert.ok(Object.hasOwn(modules, id), `Missing component dependency ${id}`);
+      return modules[id];
+    });
+    return exports;
+  }
+  modules["./tokens"] = uiTokens;
+  modules["../ui/primitives"] = load("../ui/primitives.tsx");
+  modules["./avatar-strip"] = load("../bots/avatar-strip.tsx");
+  modules["./store"] = load("../bots/store.ts");
+  modules["./sidebar-section"] = load("../bots/sidebar-section.tsx");
+  const { BotsSection } = modules["./sidebar-section"] as Record<string, unknown>;
+  const { BotsPreviewSidebarItem } = load("../bots/layout-preview.tsx");
+  const bot = (id: string, name: string) => sharedBots.botRecordSchema.parse({
+    ...botModel.newBotDraft(), id, name, runtime: { provider: "codex", model: "gpt-5" }, createdAt: now, updatedAt: now,
+    threads: [{ agentId: `topic-${id}`, workspaceId: "workspace", createdAt: now, title: `话题 ${id}` }],
+  });
+  function control(label: string | RegExp) {
+    return findPressableByText(renderer.getTree(), label);
+  }
+  function tap(label: string | RegExp) {
+    (control(label).props.onPress as () => void)();
+    renderer.rerender();
+  }
+  return { ...renderer, control, tap, bot, BotsSection, BotsPreviewSidebarItem,
+    setAgent: (value: typeof liveAgent) => { liveAgent = value; },
+    push: (event: unknown) => receive(event),
+    setStatus: (status: string) => { subscriptionStatus = status; },
+    setHosts: (value: typeof hosts) => { hosts = value; },
+  };
+}
+
+test("BotsSection keeps first topic and create presses, clears tools and honors controlled collapse", async () => {
+  const h = createBotsHarness();
+  const opened: unknown[][] = [];
+  const created: unknown[] = [];
+
+  const props = {
+    theme: baseTheme, collapsed: false, searchQuery: "", activeAgentId: "topic-a",
+    onToggleCollapsed: () => { toggles++; },
+    open: (...args: unknown[]) => opened.push(args),
+    openDraft: (hostId: string, id: string) => created.push({ hostId, id }),
+    store: { bots: [h.bot("a", "阿明"), h.bot("b", "小安")], hostId: "host-a" },
+  };
+  let toggles = 0;
+  const render = () => h.render(h.reactRuntime.jsx(h.BotsSection, { ...props }));
+  const expanded = (label: string | RegExp) => h.control(label).props["aria-expanded"];
+  const pressable = (label: string) => findAll(h.getTree(), (node) => node.props.accessibilityLabel === label);
+  render();
+  (h.control(/^ *阿明，/).props.onHoverIn as () => void)();
+  h.rerender();
+  const [hint] = findAll(h.getTree(), (node) => node.props.children === "阿明" && (node.props.style as { position?: string })?.position === "absolute");
+  assert.equal((hint?.props.style as { position?: string })?.position, "absolute");
+  h.tap(/^ *阿明，/);
+  assert.equal(findAll(h.getTree(), (node) => node.props.pointerEvents === "none" && Boolean(node.props.children)).length, 0);
+  assert.equal(expanded("管理 阿明"), false);
+  h.tap("管理 阿明");
+  assert.equal(expanded("管理 阿明"), true);
+  h.tap("打开 阿明 的话题 话题 a");
+  assert.deepEqual(opened, [["topic-a", "host-a"]]);
+  assert.equal(expanded("管理 阿明"), false);
+  h.tap("管理 阿明");
+  h.tap("为 阿明 新建话题");
+  assert.deepEqual(created, [{ hostId: "host-a", id: "a" }]);
+  assert.equal(expanded("管理 阿明"), false);
+  assert.doesNotMatch(collectText(h.getTree()), /正在新建话题/);
+
+  h.tap(/^ *小安$/);
+  assert.equal(h.control(/^ *小安$/).props["aria-current"], undefined);
+  assert.equal(h.control(/^ *阿明，/).props["aria-current"], true);
+  h.tap(/^ *小安$/);
+  assert.equal(pressable("管理 小安").length, 0);
+  assert.equal(opened.length, 1);
+
+  h.tap("Bots 管理选项");
+  assert.equal(expanded("Bots 管理选项"), true);
+  h.tap("折叠 Bots");
+  assert.equal(toggles, 1);
+  assert.equal(expanded("Bots 管理选项"), false);
+  props.collapsed = true;
+  render();
+  assert.equal(pressable("Bots 管理选项").length, 0);
+  props.searchQuery = "小安";
+  render();
+  h.tap(/^ *小安$/);
+  h.tap("管理 小安");
+  assert.equal(expanded("管理 小安"), true);
+  props.searchQuery = "";
+  render();
+  props.collapsed = false;
+  render();
+  h.rerender();
+  assert.equal(expanded("管理 小安"), false);
+});
+
+test("Live BotsSection reflects unread, running, waiting and failed agent updates", () => {
+  const h = createBotsHarness();
+  h.render(h.reactRuntime.jsx(h.BotsSection, {
+    theme: baseTheme, store: { bots: [h.bot("a", "阿明")], hostId: "host-a" },
+  }));
+  h.tap("阿明");
+  function update(status: string, requiresAttention: boolean, attentionReason?: string) {
+    h.setAgent({ status, requiresAttention, attentionReason });
+    h.rerender();
+    h.rerender();
+  }
+  const label = (prefix: RegExp) => findAll(h.getTree(), (node) =>
+    node.type === "Pressable" && typeof node.props.accessibilityLabel === "string" &&
+    prefix.test(node.props.accessibilityLabel))[0]?.props.accessibilityLabel;
+  update("running", true);
+  assert.equal(label(/^阿明/), "阿明，1 个未读话题，运行中");
+  assert.equal(label(/^打开 阿明/), "打开 阿明 的话题 话题 a，有未读消息，运行中");
+  update("running", true, "permission");
+  assert.equal(label(/^打开 阿明/), "打开 阿明 的话题 话题 a，有未读消息，等待处理");
+  update("error", false);
+  assert.equal(label(/^打开 阿明/), "打开 阿明 的话题 话题 a，异常");
+  update("idle", false);
+  assert.equal(label(/^阿明/), "阿明");
+  assert.equal(label(/^打开 阿明/), "打开 阿明 的话题 话题 a");
+});
+
+test("Focused Bot avatars consume Enter and Space once and Escape returns to the active trigger", () => {
+  const h = createBotsHarness();
+  const props = {
+    theme: baseTheme, store: { bots: [h.bot("a", "阿明")], hostId: "host-a" },
+  };
+  h.render(h.reactRuntime.jsx(h.BotsSection, props));
+  const listeners = new Map<string, (event: unknown) => void>();
+  const element = {
+    addEventListener: (type: string, callback: (event: unknown) => void) => listeners.set(type, callback),
+    removeEventListener: (type: string) => listeners.delete(type),
+  };
+  const [avatar] = findAll(h.getTree(), (node) => node.props.testID === "bots-avatar-trigger");
+  const attach = avatar.props.ref as (target: typeof element) => () => void;
+  const detach = attach(element);
+  const focused: string[] = [];
+  const root = h.getTree() as VNode;
+  const attachEscape = root.props.ref as (target: typeof element & { querySelector(selector: string): unknown }) => () => void;
+  let consumed = 0;
+  const dispatch = (callback: ((event: unknown) => void) | undefined, key: string, repeat = false) => {
+    assert.ok(callback);
+    callback({ key, repeat, preventDefault() { consumed++; }, stopPropagation() {} });
+    h.rerender();
+  };
+  const activate = listeners.get("keydown");
+  dispatch(activate, "Enter");
+  assert.equal(h.control("阿明").props["aria-expanded"], true);
+  dispatch(activate, "Enter", true);
+  assert.equal(h.control("阿明").props["aria-expanded"], true);
+  dispatch(activate, " ");
+  dispatch(activate, " ", true);
+  assert.equal(h.control("阿明").props["aria-expanded"], true);
+  dispatch(listeners.get("keyup"), " ");
+  assert.equal(h.control("阿明").props["aria-expanded"], false);
+  assert.equal(consumed, 5);
+  dispatch(listeners.get("keyup"), " ");
+  assert.equal(h.control("阿明").props["aria-expanded"], false);
+  dispatch(activate, " ");
+  const blur = listeners.get("blur");
+  assert.ok(blur, "Space tracking must be cleared as soon as the trigger loses focus");
+  blur({});
+  dispatch(listeners.get("keyup"), " ");
+  assert.equal(h.control("阿明").props["aria-expanded"], false);
+  dispatch(activate, " ");
+  dispatch(listeners.get("keyup"), " ");
+  assert.equal(h.control("阿明").props["aria-expanded"], true);
+  h.tap("管理 阿明");
+  const detachEscape = attachEscape({ ...element, querySelector(selector) {
+    if (selector.includes("management") && h.control("管理 阿明").props["aria-expanded"]) {
+      return { focus: () => focused.push("menu") };
+    }
+    return selector.includes("avatar") ? { focus: () => focused.push("avatar") } : null;
+  } });
+  dispatch(listeners.get("keydown"), "Escape");
+  assert.equal(h.control("管理 阿明").props["aria-expanded"], false);
+  assert.equal(h.control("阿明").props["aria-expanded"], true);
+  dispatch(listeners.get("keydown"), "Escape");
+  assert.equal(h.control("阿明").props["aria-expanded"], false);
+  assert.deepEqual(focused, ["menu", "avatar"]);
+  detachEscape();
+  detach();
+  assert.equal(listeners.size, 0);
+});
+
+test("Focused Bots sidebar controls each consume Enter and Space once", () => {
+  const h = createBotsHarness();
+  let opened = 0;
+  let created = 0;
+  h.render(h.reactRuntime.jsx(h.BotsSection, {
+    theme: baseTheme, open: () => { opened++; },
+    store: { bots: [h.bot("a", "阿明")], hostId: "host-a" },
+    openDraft: () => { created++; },
+  }));
+  function activate(label: string, key: string) {
+    const control = h.control(label);
+    const events = new Map<string, (event: unknown) => void>();
+    const attach = control.props.ref as (node: unknown) => () => void;
+    const detach = attach({
+      addEventListener: (type: string, listener: (event: unknown) => void) => events.set(type, listener),
+      removeEventListener: (type: string) => events.delete(type),
+    });
+    for (const [type, repeat] of [["keydown", false], ["keydown", true], ["keyup", false]] as const) {
+      const listener = events.get(type);
+      assert.ok(listener, `${label} needs a keyboard listener`);
+      let prevented = false;
+      listener({ key, repeat, preventDefault: () => { prevented = true; }, stopPropagation() {} });
+      assert.equal(prevented, true);
+    }
+    detach();
+    h.rerender();
+  }
+  activate("折叠 Bots", "Enter");
+  activate("展开 Bots", " ");
+  activate("Bots 管理选项", "Enter");
+  assert.equal(h.control("Bots 管理选项").props["aria-expanded"], true);
+  activate("Bots 管理选项", " ");
+  assert.equal(h.control("Bots 管理选项").props["aria-expanded"], false);
+  h.tap("阿明");
+  activate("管理 阿明", " ");
+  assert.equal(h.control("管理 阿明").props["aria-expanded"], true);
+  activate("打开 阿明 的话题 话题 a", "Enter");
+  activate("打开 阿明 的话题 话题 a", " ");
+  assert.equal(opened, 2);
+  activate("为 阿明 新建话题", " ");
+  assert.equal(created, 1);
+  activate("为 阿明 新建话题", "Enter");
+  assert.equal(created, 2);
+});
+
+test("Preview blocks a duplicate create while a fixture topic is pending", async () => {
+  const h = createBotsHarness();
+  const id = sharedBots.BOTS_PREVIEW_SERVER_ID;
+  h.render(h.reactRuntime.jsx(h.BotsPreviewSidebarItem, { theme: baseTheme, host: { id } }));
+  h.push({ bots: [], hostId: null, error: null, layoutPreview: true });
+  h.rerender();
+  h.tap("小核");
+  h.tap("为 小核 · 部署环境与构建记录助手 新建话题");
+  assert.equal(h.control("为 小核 · 部署环境与构建记录助手 新建话题").props.disabled, true);
+  assert.match(collectText(h.getTree()), /正在新建话题/);
+  h.tap("为 小核 · 部署环境与构建记录助手 新建话题");
+  await new Promise(resolve => setTimeout(resolve, 400));
+  h.rerender();
+  assert.equal(findAll(h.getTree(), node => node.type === "Pressable" &&
+    String(node.props.accessibilityLabel).includes("打开 小核 · 部署环境与构建记录助手 的话题 新话题")).length, 1);
+});
+
+test("Bots preview isolates fixtures through subscription errors and host switches", () => {
+  const h = createBotsHarness();
+  const id = sharedBots.BOTS_PREVIEW_SERVER_ID;
+  const props = { theme: baseTheme, host: { id } };
+  h.render(h.reactRuntime.jsx(h.BotsPreviewSidebarItem, props));
+  h.push({ bots: [], hostId: null, error: null, layoutPreview: true });
+  h.rerender();
+  h.tap("Bots 管理选项");
+  assert.equal(h.control("Bots 管理选项").props["aria-expanded"], true);
+  h.setStatus("error");
+  h.rerender();
+  assert.match(collectText(h.getTree()), /无法连接 Bots 预览/);
+  h.setStatus("closed");
+  h.rerender();
+  assert.match(collectText(h.getTree()), /无法连接 Bots 预览/);
+  h.setHosts([{ serverId: "real-host", status: "online" }]);
+  assert.equal(h.rerender(), null);
+  h.setHosts([{ serverId: id, status: "online" }]);
+  h.setStatus("live");
+  assert.equal(h.rerender(), null);
+  h.push({ bots: [h.bot("real", "真实 Bot")], hostId: "real-host", error: null });
+  h.rerender();
+  assert.match(collectText(h.getTree()), /未启用 Bots 隔离预览/);
+  assert.doesNotMatch(collectText(h.getTree()), /真实 Bot/);
+  h.push({ bots: [], hostId: null, error: null, layoutPreview: true });
+  h.rerender();
+  assert.equal(h.control("Bots 管理选项").props["aria-expanded"], false);
+  assert.equal(h.render(h.reactRuntime.jsx(h.BotsPreviewSidebarItem, { ...props, host: { id: "real-host" } })), null);
 });
 
 test("任务详情在自动执行、等待、失败及完成时原地展示同一份规划", () => {
