@@ -6,11 +6,11 @@ const loader = registerLocalTs();
 after(() => loader.deregister());
 const {
   BOT_ACTION_LABELS, BOT_AUTONOMY_LABELS, aggregateBotSignals, botAgentIndicator, botOnlyWorkspaceKeys, botOwnerIds,
-  botProjectDisplayName, botStatus, buildBotProjectDisplayNameIndex, chunkBotGridRows, findActiveBotId,
-  formatBotRpcError, formatUtcOffsetLabel, idleAdoptionBots, isAdoptable, isBotAgentUnread, isBotTopicActive,
-  isDedicatedBotProject, isVisibleUnarchivedAgent, localClockToUtc, newBotDraft, normalizeProviderId,
-  resolveBotProjectDisplayName, resolveExpandedBotId, sortBots, threadDisplayTitle, toggleExpandedBotId,
-  transitionBotRuntime, utcClockToLocal,
+  botProjectDisplayName, botStatus, buildBotProjectDisplayNameIndex, buildBotWorkspaceLookup, chunkBotGridRows,
+  findActiveBotId, formatBotRpcError, formatUtcOffsetLabel, idleAdoptionBots, isAdoptable, isBotAgentUnread,
+  isBotTopicActive, isDedicatedBotProject, isVisibleUnarchivedAgent, localClockToUtc, newBotDraft,
+  normalizeProviderId, resolveBotProjectDisplayName, resolveExpandedBotId, resolveWorkspaceBot, sortBots,
+  threadDisplayTitle, toggleExpandedBotId, transitionBotRuntime, utcClockToLocal,
 } = await import("./model");
 const { BOT_DEFAULT_ACTIONS, BOT_ID_METADATA_KEY, botRecordSchema } = await import("../../shared/bots");
 
@@ -581,4 +581,53 @@ test("findActiveBotId and isBotTopicActive resolve live focused bot and topic", 
   assert.equal(isBotTopicActive(bots[0]!, "agent-a1", "agent-a2", true), false);
   assert.equal(isBotTopicActive(bots[0]!, "agent-a1", "agent-b1", false), true);
   assert.equal(isBotTopicActive(bots[0]!, "agent-a2", "agent-b1", false), false);
+});
+
+test("buildBotWorkspaceLookup and resolveWorkspaceBot match by metadata or thread workspace scoped to host", () => {
+  const ming = {
+    id: "bot-ming",
+    name: "阿明",
+    avatar: { kind: "icon" as const, value: "Bot", accent: "#6366F1" },
+    threads: [{ workspaceId: "ws-thread-1" }],
+  };
+  const an = {
+    id: "bot-an",
+    name: "小安",
+    avatar: { kind: "emoji" as const, value: "🛡️", accent: "#F59E0B" },
+    threads: [],
+  };
+  const lookup = buildBotWorkspaceLookup([ming, an], "host-a");
+
+  assert.equal(
+    resolveWorkspaceBot(
+      { ref: { key: JSON.stringify(["host-a", "ws-meta-only"]) }, hostId: "host-a", metadata: { [BOT_ID_METADATA_KEY]: "bot-an" } },
+      lookup,
+      "host-a",
+    )?.name,
+    "小安",
+  );
+  assert.equal(
+    resolveWorkspaceBot(
+      { ref: { key: JSON.stringify(["host-a", "ws-thread-1"]) }, hostId: "host-a", metadata: null },
+      lookup,
+      "host-a",
+    )?.name,
+    "阿明",
+  );
+  assert.equal(
+    resolveWorkspaceBot(
+      { ref: { key: JSON.stringify(["host-b", "ws-thread-1"]) }, hostId: "host-b", metadata: { [BOT_ID_METADATA_KEY]: "bot-ming" } },
+      lookup,
+      "host-a",
+    ),
+    null,
+  );
+  assert.equal(
+    resolveWorkspaceBot(
+      { ref: { key: JSON.stringify(["host-a", "ws-ordinary"]) }, hostId: "host-a", metadata: { [BOT_ID_METADATA_KEY]: "deleted-bot" } },
+      lookup,
+      "host-a",
+    ),
+    null,
+  );
 });

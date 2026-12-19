@@ -152,4 +152,9 @@ test("new turns invalidate an in-flight timeline read and background or delegate
   service.agent.parentAgentId = "parent";
   await service.hook("agent.turn.after");
   assert.equal(service.readCount(), 1);
+  service.agent.parentAgentId = null;
+  service.agent.metadata = { "paseo-plus.bot-id": "bot-ming" };
+  await service.hook("agent.turn.after");
+  await until(() => service.frame()?.decisions[0]?.turnId === "two");
+  assert.equal(service.readCount(), 2);
 });
