@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { registerLocalTs } from "../../test-support/local-ts.mjs";
 import { test } from "node:test";
+import { setImmediate as yieldToEventLoop } from "node:timers/promises";
 import type { PluginProjectSnapshot } from "@getpaseo/plugin";
 import type {
   FactoryCheckRun,
@@ -28,6 +29,7 @@ type VNode = import("../../test-support/component-renderer").VNode;
 const loadPrimitives = compileTsx("../ui/primitives.tsx");
 const loadSettingsPage = compileTsx("../ui/settings-page.tsx");
 const loadSessionDetail = compileTsx("./session-detail.tsx");
+const loadDispatchHistory = compileTsx("./dispatch-history.tsx");
 const loadArtifactBench = compileTsx("./artifact-bench.tsx");
 const loadStartModal = compileTsx("./start-modal.tsx");
 const loadSettings = compileTsx("./settings.tsx");
@@ -619,6 +621,7 @@ function createWorkbenchHarness(options: MockEnvOptions = {}) {
   const settingsPageMod = loadMod(loadSettingsPage);
   baseModules["../ui/settings-page"] = settingsPageMod;
 
+  baseModules["./dispatch-history"] = loadMod(loadDispatchHistory);
   const sessionDetailMod = loadMod(loadSessionDetail);
   baseModules["./session-detail"] = sessionDetailMod;
 
@@ -1534,7 +1537,7 @@ test("Artifact Bench renders 3 visual MetricTiles, clickable file diff with Grac
   h.cleanupRefs(tree);
 });
 
-test("3-slot Settings Screen displays dual-model cross-review indicator, manages Preview and Staging Docker environments, and probes connectivity", async () => {
+test("3-slot Settings Screen distinguishes adaptive routing from fixed dual-model indicators, manages Preview and Staging Docker environments, and probes connectivity", async () => {
   const h = createWorkbenchHarness({
     slotBindings: {
       planner: "prof-planner",
@@ -1567,8 +1570,8 @@ test("3-slot Settings Screen displays dual-model cross-review indicator, manages
   assert.ok(initText.includes("合并后删除远程开发分支"));
   assert.ok(initText.includes("完成后释放 Preview 预览容器"));
   assert.ok(
-    initText.includes("已用不同模型分工：主程开发 写代码，独立复核官 把关"),
-    `Expected dual-model cross-review indicator, got: ${initText}`,
+    initText.includes("智能选岗与推理升档") && initText.includes("实际分配见任务调度记录") && !initText.includes("已用不同模型分工"),
+    `Dynamic routing must not claim static bindings, got: ${initText}`,
   );
   assert.ok(initText.includes("Preview（实时预览）"));
   assert.ok(initText.includes("Staging（稳定测试）"));
@@ -1702,13 +1705,11 @@ test("Inbox surfaces 进入对话处理 action and /factory slash command starts
     "./client/fingerprint/store": { connectFingerprintStore: () => () => {} },
     "./client/live-speed/screen": { LiveSpeedScreen: () => null },
     "./client/live-speed/sidebar": { LiveSpeedSidebarItem: () => null },
-    "./client/location-settings": { LocationSettings: () => null },
     "./client/next-prompt/pills": { mountNextPromptPills: () => () => {} },
     "./client/next-prompt/settings-screen": { NextPromptSettingsScreen: () => null },
     "./client/next-prompt/store": { connectNextPromptStore: () => () => {} },
     "./client/prompt-bookmark-popover": { registerPromptBookmarkPills: () => () => {} },
     "./client/prompt-bookmark-settings": { PromptBookmarkSettings: () => null },
-    "./client/repository-field": { RepositoryField: () => null, RepositoryIsolationField: () => null },
     "./client/secret-input/popover": { registerSecretInputPills: () => () => {}, SecretInputAgentPanel: () => null },
     "./client/sidebar-view/view": { GroupedSidebarView: () => null },
     "./shared/auto-review": { autoReviewSettings: { id: "auto-review" } },
@@ -2804,4 +2805,80 @@ test("workbench batch cleanup preselects safe rows, reports actual skips and con
   await new Promise((resolve) => setImmediate(resolve));
   assert.deepEqual(h.calls.deleteRuns, [{ runIds: ["delete"], protectPendingWorktrees: true }]);
   assert.match(collectText(render()), /已永久删除记录 1 项/);
+});
+
+test("session detail channels reuse recent idle data and release evicted, expired and removed runs", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  type StoreModule = typeof import("./store");
+  type FactoryStore = ReturnType<StoreModule["createFactoryStore"]>;
+  type DetailHandle = ReturnType<StoreModule["useFactorySessionDetail"]>;
+  const exports: Record<string, unknown> = {};
+  let store: FactoryStore;
+  let unsubscribe: () => void;
+  let read: () => DetailHandle;
+  compileTsx("./store.ts")(exports, (id) => {
+    switch (id) {
+      case "@getpaseo/plugin": return { settingsRpc: () => ({}) };
+      case "../../shared/factory": return sharedFactory;
+      case "./model": return factoryModel;
+      case "react": return {
+        createContext: () => ({}),
+        useContext: () => store,
+        useMemo: (compute: () => unknown) => compute(),
+        useSyncExternalStore: (subscribe: (fn: () => void) => () => void, snapshot: typeof read) => {
+          read = snapshot;
+          unsubscribe = subscribe(() => {});
+          return snapshot();
+        },
+      };
+      default: throw new Error(`Unexpected module ${id}`);
+    }
+  });
+  const { createFactoryStore, useFactorySessionDetail } = exports as unknown as StoreModule;
+  const pending = new Map<string, (detail: FactorySessionDetail) => void>();
+  store = createFactoryStore({
+    rpc: (_contract: unknown, input: { runId: string; agentId: string }) => {
+      return new Promise<FactorySessionDetail>((resolve) => { pending.set(input.runId, resolve); });
+    },
+  } as unknown as Parameters<typeof createFactoryStore>[0]);
+  t.after(() => store.dispose());
+  async function fill(runId: string) {
+    const detail = { runId, agentId: "agent", error: null } as FactorySessionDetail;
+    pending.get(runId)?.(detail);
+    await yieldToEventLoop();
+    assert.deepEqual(read().detail, detail);
+  }
+
+  useFactorySessionDetail("pinned", "agent");
+  const stopPinned = unsubscribe!;
+  await fill("pinned");
+  useFactorySessionDetail("oldest", "agent");
+  await fill("oldest");
+  unsubscribe!();
+  for (let i = 0; i < 32; i++) {
+    useFactorySessionDetail(`idle-${i}`, "agent");
+    await fill(`idle-${i}`);
+    unsubscribe!();
+  }
+  useFactorySessionDetail("idle-31", "agent");
+  assert.equal(read!().detail?.runId, "idle-31");
+  unsubscribe!();
+  useFactorySessionDetail("oldest", "agent");
+  assert.equal(read!().detail, null);
+  unsubscribe!();
+
+  useFactorySessionDetail("pinned", "agent");
+  assert.equal(read!().detail?.runId, "pinned");
+  unsubscribe!();
+  stopPinned();
+  t.mock.timers.tick(60_001);
+  const handle = useFactorySessionDetail("pinned", "agent");
+  assert.equal(read!().detail, null);
+  await fill("pinned");
+  const refresh = handle.refresh();
+  store.removeRuns(["pinned"]);
+  pending.get("pinned")?.({ runId: "pinned" } as FactorySessionDetail);
+  await refresh;
+  assert.equal(read!().detail, null);
+  unsubscribe!();
 });

@@ -1670,7 +1670,7 @@ test("active factory origins are deduplicated and fall back when runs end or the
 });
 
 test("factory pending follows the origin workspace and clears on running, archived or terminal states", () => {
-  const run = { id: "r", workspaceId: "worker", originWorkspaceId: "origin", phase: "build",
+  const run = { id: "r", workspaceId: "worker", originWorkspaceId: "origin", originAgentId: null, phase: "build",
     createdAt: "", updatedAt: "", archivedAt: null } as const;
   for (const [status, label] of [
     ["needs_input", "待确认"], ["ready", "待验收"], ["interrupted", "待介入"], ["failed", "待介入"],
@@ -1688,6 +1688,25 @@ test("factory pending follows the origin workspace and clears on running, archiv
   assert.ok(model.factoryPendingByWorkspace([{ ...run, status: "ready", originWorkspaceId: null }]).has("worker"));
 });
 
+test("running work suppresses only earlier failures from the same workspace and conversation", () => {
+  const old = { id: "old", workspaceId: "worker", originWorkspaceId: "origin", originAgentId: "chat",
+    phase: "build", status: "interrupted", archivedAt: null,
+    createdAt: "2026-12-19T06:30:00Z", updatedAt: "2026-12-19T06:55:00Z" } as const;
+  const active = { ...old, id: "new", workspaceId: "other-worker", status: "running",
+    createdAt: "2026-12-19T06:59:00Z", updatedAt: "2026-12-19T07:09:00Z" } as const;
+  const pending = model.factoryPendingByWorkspace;
+  assert.equal(pending([old, active]).size, 0);
+  assert.equal(pending([active, { ...old, status: "failed" }]).size, 0);
+  for (const other of [
+    { ...active, originAgentId: "another" }, { ...active, originWorkspaceId: "elsewhere" },
+    { ...active, archivedAt: "now" }, { ...active, phase: "done" },
+  ] as const) assert.equal(pending([other, old]).get("origin")?.label, "待介入");
+  assert.equal(pending([active, { ...old, updatedAt: "2026-12-19T07:01:00Z" }]).get("origin")?.label, "待介入");
+  for (const [status, label] of [["needs_input", "待确认"], ["ready", "待验收"]] as const) {
+    assert.equal(pending([active, { ...old, status }]).get("origin")?.label, label);
+  }
+});
+
 test("pending alone is visible in search and the collapse flag participates in settings equality", () => {
   assert.equal(model.classifySidebarEmptyState({
     hosts: [], unreadCount: 0, pendingCount: 1, runningCount: 0, factoryTaskCount: 0, recentCount: 0, pinnedCount: 0,
@@ -1696,4 +1715,104 @@ test("pending alone is visible in search and the collapse flag participates in s
   assert.equal(areSidebarSettingsEqual(DEFAULT_SIDEBAR_VIEW_SETTINGS, {
     ...DEFAULT_SIDEBAR_VIEW_SETTINGS, pendingSectionCollapsed: true,
   }), false);
+});
+
+test("collectSurfacedBotTargets collects open bot threads or fallback active thread only when Bots section is visible", () => {
+  const bots = [
+    {
+      activeAgentId: "agent-fallback-ignored",
+      activeWorkspaceId: "ws-fallback-ignored",
+      threads: [
+        { agentId: " agent-open-1 ", workspaceId: " ws-bot-1 ", endedAt: null },
+        { agentId: "agent-closed", workspaceId: "ws-bot-closed", endedAt: "2026-12-19T00:00:00Z" },
+      ],
+    },
+    {
+      activeAgentId: "agent-active-only",
+      activeWorkspaceId: "ws-bot-active",
+      threads: [
+        { agentId: "agent-ended", workspaceId: "ws-bot-ended", endedAt: "2026-12-19T00:00:00Z" },
+      ],
+    },
+    {
+      activeAgentId: "   ",
+      activeWorkspaceId: "   ",
+      threads: [],
+    },
+  ];
+
+  const visible = model.collectSurfacedBotTargets({
+    bots,
+    hostId: "host-a",
+    collapsed: false,
+    hasError: false,
+  });
+  assert.deepEqual([...visible.agentIds], ["agent-open-1", "agent-active-only"]);
+  assert.deepEqual(
+    [...visible.workspaceKeys],
+    [JSON.stringify(["host-a", "ws-bot-1"]), JSON.stringify(["host-a", "ws-bot-active"])],
+  );
+
+  for (const hiddenCase of [
+    { bots, hostId: "host-a", collapsed: true, hasError: false },
+    { bots, hostId: "host-a", collapsed: false, hasError: true },
+    { bots, hostId: null, collapsed: false, hasError: false },
+  ]) {
+    const empty = model.collectSurfacedBotTargets(hiddenCase);
+    assert.equal(empty.agentIds.size, 0);
+    assert.equal(empty.workspaceKeys.size, 0);
+  }
+});
+
+test("countHiddenUnreadWorkspaces counts masked unreads without double-counting visible unread, pending, or surfaced Bot chips", () => {
+  const wsVisible = JSON.stringify(["host-a", "ws-visible"]);
+  const wsOtherHost = JSON.stringify(["host-b", "ws-other"]);
+  const wsPending = JSON.stringify(["host-b", "ws-pending"]);
+  const wsBotOnly = JSON.stringify(["host-b", "ws-bot"]);
+  const wsBotMixed = JSON.stringify(["host-b", "ws-bot-mixed"]);
+
+  const allUnreadWorkspaceKeys = new Set([
+    wsVisible,
+    wsOtherHost,
+    wsPending,
+    wsBotOnly,
+    wsBotMixed,
+  ]);
+  const visibleUnreadWorkspaceKeys = new Set([wsVisible]);
+  const surfacedPendingWorkspaceKeys = new Set([wsPending]);
+  const surfacedBotWorkspaceKeys = new Set([wsBotOnly, wsBotMixed]);
+
+  // All visible => 0 hidden
+  assert.equal(
+    model.countHiddenUnreadWorkspaces({
+      allUnreadWorkspaceKeys: new Set([wsVisible]),
+      visibleUnreadWorkspaceKeys,
+    }),
+    0,
+  );
+
+  // wsOtherHost is hidden; wsPending is surfaced in 待处理; wsBotOnly is surfaced in Bots chips;
+  // wsBotMixed has a non-bot unread agent so Bots chip does not cover it -> 2 hidden total
+  assert.equal(
+    model.countHiddenUnreadWorkspaces({
+      allUnreadWorkspaceKeys,
+      visibleUnreadWorkspaceKeys,
+      surfacedPendingWorkspaceKeys,
+      surfacedBotWorkspaceKeys,
+      unreadNonBotAgentWorkspaceKeys: new Set([wsBotMixed]),
+    }),
+    2,
+  );
+
+  // When Bots section is collapsed (no surfacedBotWorkspaceKeys), wsBotOnly is also counted -> 3 hidden
+  assert.equal(
+    model.countHiddenUnreadWorkspaces({
+      allUnreadWorkspaceKeys,
+      visibleUnreadWorkspaceKeys,
+      surfacedPendingWorkspaceKeys,
+      surfacedBotWorkspaceKeys: new Set(),
+      unreadNonBotAgentWorkspaceKeys: new Set([wsBotMixed]),
+    }),
+    3,
+  );
 });

@@ -1,3 +1,4 @@
+import { DispatchHistory } from "./dispatch-history";
 import { matchesConversationOrigin } from "./conversation-model";
 import { openExternalUrl, type PluginHostProps } from "@getpaseo/plugin/client";
 import { Icon, TextInput, useToast } from "@getpaseo/plugin/client/ui";
@@ -1024,6 +1025,7 @@ function ConversationCardContent({
           </Text>
         </View>
 
+        <DispatchHistory key={activeRun.id} run={activeRun} theme={theme} />
         <CompactProgressBar
           theme={theme}
           percent={progress.percent}

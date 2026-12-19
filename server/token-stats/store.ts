@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { basename } from "node:path";
-import { promisify } from "node:util";
+import { isDeepStrictEqual, promisify } from "node:util";
 import { brotliCompress, brotliCompressSync, brotliDecompressSync, constants } from "node:zlib";
 import { z } from "zod";
 import {
@@ -84,7 +84,6 @@ interface UsageSummary extends TokenCounts {
 interface HourlyRollup extends UsageSummary, Dimensions {
   utcHourEpoch: number;
   minutes: UsageSummary[];
-  boundarySpeeds?: Array<[number, WeightedSpeed[]]>;
 }
 type IndexedRollup = HourlyRollup & { instants?: Map<number, Map<number, UsageSummary>> };
 interface HotHour {
@@ -150,7 +149,7 @@ type PackedSummary = [
   [number, number, number] | null,
   WeightedSpeed[],
 ];
-type PackedHour = [number, number, PackedSummary, PackedSummary[], HourlyRollup["boundarySpeeds"]?];
+type PackedHour = [number, number, PackedSummary, PackedSummary[]];
 interface CompactLedger extends Omit<PersistedLedger, "calls" | "hourlyRollups"> {
   calls: PackedCall[];
   hourlyRollups: PackedHour[];
@@ -236,8 +235,12 @@ function parseDimensionsObject(raw: unknown): Dimensions | null {
   return { source, sessionId, parentSessionId, model, project, subagent };
 }
 
-function parseSpeedSamples(raw: unknown, limit = MAX_SPEED_SAMPLES): WeightedSpeed[] | null {
-  if (!Array.isArray(raw) || raw.length > limit) return null;
+function roundTps(value: number): number {
+  return Math.round(value * 10) / 10;
+}
+
+function parseSpeedSamples(raw: unknown): WeightedSpeed[] | null {
+  if (!Array.isArray(raw) || raw.length > MAX_SPEED_SAMPLES) return null;
   const out: WeightedSpeed[] = [];
   for (let i = 0; i < raw.length; i++) {
     const item = raw[i];
@@ -251,7 +254,7 @@ function parseSpeedSamples(raw: unknown, limit = MAX_SPEED_SAMPLES): WeightedSpe
     ) {
       return null;
     }
-    if (item[0] <= MAX_PLAUSIBLE_TIMING_TPS) out.push([item[0], item[1]]);
+    if (item[0] <= MAX_PLAUSIBLE_TIMING_TPS) out.push([roundTps(item[0]), item[1]]);
   }
   return out;
 }
@@ -316,7 +319,7 @@ function unpackSummaryTuple(raw: unknown, hour: number): UsageSummary | null {
       return null;
     }
     if (speed[0] <= MAX_PLAUSIBLE_TIMING_TPS) {
-      fastest = { tps: speed[0], output: speed[1], at: hour + speed[2] };
+      fastest = { tps: roundTps(speed[0]), output: speed[1], at: hour + speed[2] };
     }
   }
   const parsedSpeeds = parseSpeedSamples(speedSamples);
@@ -501,7 +504,6 @@ function cloneRollup(bucket: HourlyRollup): HourlyRollup {
     subagent: bucket.subagent,
     utcHourEpoch: bucket.utcHourEpoch,
     minutes: clonedMinutes,
-    ...(bucket.boundarySpeeds && { boundarySpeeds: structuredClone(bucket.boundarySpeeds) }),
   };
 }
 
@@ -538,7 +540,6 @@ function packLedger(state: Omit<PersistedLedger, "calls" | "hourlyRollups"> & {
     const hour = entry.utcHourEpoch;
     const packed: PackedHour = [dimension(entry), hour, summary(entry, hour),
       entry.minutes.map((slice) => summary(slice, hour))];
-    if (entry.boundarySpeeds) packed.push(entry.boundarySpeeds);
     return packed;
   });
   return {
@@ -608,49 +609,24 @@ function parseLedger(raw: unknown): HydratedLedger | null {
     for (let i = 0; i < decoded.hourlyRollups.length; i++) {
       const entry = decoded.hourlyRollups[i];
       if (!Array.isArray(entry) || (entry.length !== 4 && entry.length !== 5)) return null;
-      const [index, utcHourEpoch, rawSummary, rawMinutes, rawBoundarySpeeds] = entry;
+      const [index, utcHourEpoch, rawSummary, rawMinutes] = entry;
       const dim = isNonNegInt(index) ? dimensions[index] : undefined;
       if (!dim || !isValidStamp(utcHourEpoch) || utcHourEpoch % HOUR_MS !== 0) return null;
       const summary = unpackSummaryTuple(rawSummary, utcHourEpoch);
       if (!summary || !Array.isArray(rawMinutes) || rawMinutes.length < 1 || rawMinutes.length > 60) return null;
       const quarters = new Map<number, UsageSummary>();
-      const legacySpeeds = new Map<number, Map<number, number>>();
       for (const rawMinute of rawMinutes) {
         const minute = unpackSummaryTuple(rawMinute, utcHourEpoch);
         if (!minute) return null;
         const quarter = quarterOf(minute.firstAt, utcHourEpoch);
         if (quarter !== quarterOf(minute.lastAt, utcHourEpoch)) return null;
         if (minute.fastest && isFaster(minute.fastest, summary.fastest)) summary.fastest = minute.fastest;
-        if (minute.speedSamples.length) {
-          let bins = legacySpeeds.get(quarter);
-          if (!bins) legacySpeeds.set(quarter, bins = new Map());
-          for (const [speed, weight] of minute.speedSamples) bins.set(speed, (bins.get(speed) ?? 0) + weight);
-          minute.speedSamples = [];
-        }
+        minute.speedSamples = [];
         const slice = quarters.get(quarter);
         if (slice) mergeSlice(slice, minute);
         else quarters.set(quarter, minute);
       }
-      const boundarySpeeds: NonNullable<HourlyRollup["boundarySpeeds"]> = [];
-      if (rawBoundarySpeeds !== undefined) {
-        if (!Array.isArray(rawBoundarySpeeds) || rawBoundarySpeeds.length > 4 || legacySpeeds.size) return null;
-        const seen = new Set<number>();
-        for (const entry of rawBoundarySpeeds) {
-          if (!Array.isArray(entry) || entry.length !== 2) return null;
-          const [quarter, rawBins] = entry;
-          if (!quarters.has(quarter) || seen.has(quarter)) return null;
-          const bins = parseSpeedSamples(rawBins, 15 * MAX_SPEED_SAMPLES);
-          if (!bins) return null;
-          seen.add(quarter);
-          boundarySpeeds.push([quarter, bins.sort((a, b) => a[0] - b[0])]);
-        }
-      } else if (legacySpeeds.size && quarters.size > 1) {
-        for (const [quarter, bins] of legacySpeeds) {
-          boundarySpeeds.push([quarter, [...bins].sort((a, b) => a[0] - b[0])]);
-        }
-      }
-      hourlyRollups[i] = { ...dim, ...summary, utcHourEpoch, minutes: [...quarters.values()],
-        ...(boundarySpeeds.length && { boundarySpeeds }) };
+      hourlyRollups[i] = { ...dim, ...summary, utcHourEpoch, minutes: [...quarters.values()] };
     }
     return {
       version: LEDGER_VERSION, calls, hourlyRollups, foldedKeys, foldedKeyDays, foldedDigests,
@@ -967,7 +943,7 @@ function isPlausibleLiveTiming(timing: StoredTiming): boolean {
 function speedOf(genMs: number, output: number, at: number): UsageSummary["fastest"] {
   if (genMs < 1_000 || output < 100) return null;
   const tps = (output * 1_000) / genMs;
-  return tps <= MAX_PLAUSIBLE_TIMING_TPS ? { tps, output, at } : null;
+  return tps <= MAX_PLAUSIBLE_TIMING_TPS ? { tps: roundTps(tps), output, at } : null;
 }
 
 function isFaster(sample: NonNullable<UsageSummary["fastest"]>, best: UsageSummary["fastest"]): boolean {
@@ -1017,7 +993,7 @@ function addSpeed(samples: WeightedSpeed[], speed: number, limit = MAX_SPEED_SAM
   const [left, leftCount] = samples[closest]!;
   const [right, rightCount] = samples[closest + 1]!;
   const count = leftCount + rightCount;
-  samples.splice(closest, 2, [left + (right - left) * rightCount / count, count]);
+  samples.splice(closest, 2, [roundTps(left + (right - left) * rightCount / count), count]);
 }
 
 function accumulate(summary: UsageSummary, call: StoredCall, speed: UsageSummary["fastest"], sample = true): void {
@@ -1038,8 +1014,8 @@ function speedQuantiles(samples: WeightedSpeed[]): TokenStatsSnapshot["speed"] {
   const count = samples.reduce((total, [, weight]) => total + weight, 0);
   if (!count) return { p50: null, p90: null };
 
-  const median = (count - 1) * 0.5;
-  const tail = (count - 1) * 0.9;
+  const median = Math.max(0, count - 1) * 0.5;
+  const tail = Math.max(0, count - 1) * 0.9;
   const ranks = [...new Set([Math.floor(median), Math.ceil(median), Math.floor(tail), Math.ceil(tail)])]
     .sort((a, b) => a - b);
   const values: number[] = [];
@@ -1066,9 +1042,11 @@ function speedQuantiles(samples: WeightedSpeed[]): TokenStatsSnapshot["speed"] {
     const lowerEnd = skipped + lowerWeight;
     const equalEnd = lowerEnd + equalWeight;
     let rank = first;
-    while (rank < limit && ranks[rank]! < lowerEnd) rank++;
-    if (first < rank) pending.push({ start, end: left - 1, skipped, first, limit: rank });
-    while (rank < limit && ranks[rank]! < equalEnd) values[rank++] = pivot;
+    if (left > start) {
+      while (rank < limit && ranks[rank]! < lowerEnd) rank++;
+      if (first < rank) pending.push({ start, end: left - 1, skipped, first, limit: rank });
+    }
+    while (rank < limit && (right === end || ranks[rank]! < equalEnd)) values[rank++] = pivot;
     if (rank < limit) pending.push({ start: right + 1, end, skipped: equalEnd, first: rank, limit });
   }
   const percentile = (at: number) => {
@@ -1095,19 +1073,6 @@ function mergeSlice(target: UsageSummary, source: UsageSummary): void {
   if (source.fastest && isFaster(source.fastest, target.fastest)) target.fastest = source.fastest;
 }
 
-function recordBoundarySpeed(bucket: HourlyRollup, at: number, speed: number): void {
-  const quarter = quarterOf(at, bucket.utcHourEpoch);
-  if (!bucket.boundarySpeeds) {
-    if (!bucket.fastest) return;
-    const previous = quarterOf(bucket.fastest.at, bucket.utcHourEpoch);
-    if (quarter === previous) return;
-    bucket.boundarySpeeds = [[previous, bucket.speedSamples.map(([s, weight]) => [s, weight])]];
-  }
-  let bins = bucket.boundarySpeeds.find(([part]) => part === quarter)?.[1];
-  if (!bins) bucket.boundarySpeeds.push([quarter, bins = []]);
-  addSpeed(bins, speed);
-}
-
 function addToRollups(rollups: Map<string, IndexedRollup>, call: StoredCall, hot = false): void {
   const utcHourEpoch = Math.floor(call.at / HOUR_MS) * HOUR_MS;
   const key = hourlyKey(utcHourEpoch, call);
@@ -1126,7 +1091,6 @@ function addToRollups(rollups: Map<string, IndexedRollup>, call: StoredCall, hot
   if (!slice) bucket.minutes.push(slice = summarize(call));
   const speed = speedOf(call.genMs, call.genOutput, call.at);
   accumulate(slice, call, speed, hot);
-  if (!hot && speed) recordBoundarySpeed(bucket, call.at, speed.tps);
   accumulate(bucket, call, speed);
   if (bucket.instants) {
     let byTime = bucket.instants.get(minute);
@@ -1177,6 +1141,7 @@ export class TokenStatsStore {
   };
   private ingesterState: unknown;
   private pendingRebuild = false;
+  private queuedSaveCursor: unknown;
   private pendingSave = Promise.resolve();
 
   constructor(options: TokenStatsStoreOptions = {}) {
@@ -1256,6 +1221,8 @@ export class TokenStatsStore {
   }
 
   updateDirectory(entries: readonly DirectoryAgentEntry[]): void {
+    const valid = entries.filter((entry) => entry.agentId && entry.provider);
+    if (isDeepStrictEqual(valid, [...this.agents.values()])) return;
     this.dirVersion++;
     this.agents.clear();
     this.sessions.clear();
@@ -1273,9 +1240,8 @@ export class TokenStatsStore {
       }
     };
     const previousBindings: Array<{ provider: string; sessionId: string; record: DirectoryAgentEntry }> = [];
-    for (const entry of entries) {
-      if (!entry.agentId || !entry.provider) continue;
-      const agent = { ...entry };
+    for (const entry of valid) {
+      const agent = structuredClone(entry);
       this.agents.set(agent.agentId, agent);
       if (agent.sessionId) {
         bindSession(agent.provider, agent.sessionId, agent, true);
@@ -1328,7 +1294,7 @@ export class TokenStatsStore {
   }
 
   setCoverage(update: CoverageUpdate): void {
-    this.coverage = coverageSchema.parse({
+    const next = coverageSchema.parse({
       ...this.coverage,
       ...update,
       backfill: { ...this.coverage.backfill, ...update.backfill },
@@ -1338,6 +1304,8 @@ export class TokenStatsStore {
         }))
         : this.coverage.roots,
     });
+    if (isDeepStrictEqual(this.coverage, next)) return;
+    this.coverage = next;
     this.dataVersion++;
   }
 
@@ -1563,13 +1531,26 @@ export class TokenStatsStore {
         addUsage(entry, bucket, last);
         return;
       }
+      const completeCold = instants === undefined && bucket.lastAt <= now;
+      const windowStart = firstDay * 24;
+      const windowCalls = completeCold
+        ? bucket.minutes.reduce((sum, slice) => clock.hour(slice.lastAt) >= windowStart ? sum + slice.calls : sum, 0)
+        : 0;
+      let emitSpeed = windowCalls > 0;
       for (const summary of bucket.minutes) {
         const hour = clock.hour(summary.lastAt);
         if (summary.lastAt <= now && (!instants || clock.hour(summary.firstAt) === hour)) {
-          const bins = instants ? undefined : bucket.boundarySpeeds
-            ? bucket.boundarySpeeds.find(([quarter]) => quarter === quarterOf(summary.firstAt, bucket.utcHourEpoch))?.[1]
-            : summary.fastest ? bucket.speedSamples : undefined;
-          addUsage({ ...entry, at: summary.lastAt }, bins ? { ...summary, speedSamples: bins } : summary, hour);
+          let projected = summary;
+          if (emitSpeed && hour >= windowStart) {
+            emitSpeed = false;
+            const speedSamples: WeightedSpeed[] = windowCalls === bucket.calls
+              ? bucket.speedSamples
+              : bucket.speedSamples.map(([speed, weight]) => [speed, weight * windowCalls / bucket.calls]);
+            projected = { ...summary, speedSamples };
+          } else if (!instants && !completeCold && summary.fastest) {
+            projected = { ...summary, speedSamples: [[summary.fastest.tps, 1]] };
+          }
+          addUsage({ ...entry, at: summary.lastAt }, projected, hour);
         } else if (summary.firstAt > now || !instants) {
           until = Math.min(until, instants ? summary.firstAt : summary.lastAt);
         } else {
@@ -1777,18 +1758,23 @@ export class TokenStatsStore {
   }
 
   async saveToFile(filePath = pluginDataFile("token-stats.json"), ingesterState?: unknown): Promise<void> {
+    if (ingesterState !== undefined) this.queuedSaveCursor = ingesterState;
+    const cursor = this.queuedSaveCursor === undefined ? this.ingesterState : this.queuedSaveCursor;
     const write = this.pendingSave.then(async () => {
-      const cursor = ingesterState === undefined ? this.ingesterState : ingesterState;
       const data = await compress(this.encodeLedger(cursor), {
         params: { [constants.BROTLI_PARAM_QUALITY]: 2 },
       });
       const content = JSON.stringify({ version: LEDGER_VERSION, encoding: "br+base64", data: data.toString("base64") });
       await writeTextAtomic(filePath, content);
-      this.ingesterState = cursor;
       this.pendingRebuild = false;
     });
-    this.pendingSave = write.catch(() => {});
-    await write;
+    const settled = write.catch(() => {});
+    this.pendingSave = settled;
+    try {
+      await write;
+    } finally {
+      if (this.pendingSave === settled) this.queuedSaveCursor = undefined;
+    }
   }
 
   async loadFromFile(filePath = pluginDataFile("token-stats.json"), now = Date.now()): Promise<unknown> {
@@ -1801,7 +1787,11 @@ export class TokenStatsStore {
       throw error;
     }
     const parsed: unknown = JSON.parse(text);
-    if (this.hydrate(parsed, now)) return this.ingesterState;
+    if (this.hydrate(parsed, now)) {
+      const cursor = this.ingesterState;
+      this.ingesterState = undefined;
+      return cursor;
+    }
     const legacyTimings = extractLegacyTimings(parsed);
     if (legacyTimings !== null) {
       this.resetWithTimings(legacyTimings, now);

@@ -471,34 +471,24 @@ test("subscription retries a failed host lookup and caches the recovered ID", as
   assert.equal(lookups, 2);
 });
 
-test("markRead persists monotonically through concurrent updates", async (t) => {
-  const { service, store } = await fixture(t);
-  const bot = await service.create(draft);
-  const first = "2026-01-01T00:00:00Z";
-  const later = "2026-01-01T00:00:01.001Z";
-  assert.equal(bot.lastReadAt, null);
-  assert.deepEqual(await service.markRead({ id: bot.id, readAt: first }), { lastReadAt: first });
-  await Promise.all([
-    service.markRead({ id: bot.id, readAt: later }),
-    service.update({ id: bot.id, patch: { name: "Updated" } }),
-    service.markRead({ id: bot.id, readAt: "2026-01-01T00:00:01Z" }),
-  ]);
-  const [saved] = await store.read();
-  assert.equal(saved.lastReadAt, later);
-  assert.equal(saved.name, "Updated");
-  const result = await service.markRead({ id: bot.id });
-  assert.ok(Date.parse(result.lastReadAt) >= Date.parse(later));
-  await assert.rejects(service.markRead({ id: "missing" }), /Bot 已不存在/);
-});
-
 async function turnFixture(t: TestContext) {
   const { store, service } = await fixture(t);
   const bot = await service.create(draft);
   let readTimeline = (): Promise<object> => Promise.resolve({ entries: [] });
+  let onRefresh: (() => void) | undefined;
+  let refreshCount = 0;
+  let refetchCount = 0;
   const paseo = {
     agents: { ref: () => ({
-      refresh: async () => null,
-      timeline: { refetch: () => readTimeline() },
+      refresh: async () => {
+        refreshCount += 1;
+        onRefresh?.();
+        return null;
+      },
+      timeline: { refetch: () => {
+        refetchCount += 1;
+        return readTimeline();
+      } },
     }) },
   } as unknown as Paseo;
   type Server = Parameters<typeof registerBots>[0];
@@ -516,11 +506,17 @@ async function turnFixture(t: TestContext) {
     t.after(registration);
     return registration;
   };
-  return { bot, store, start, setTimeline: (read: () => Promise<object>) => { readTimeline = read; }, fire: (name: "before" | "after", turnId: string) => {
-    const hook = hooks.get(`agent.turn.${name}`);
-    assert.ok(hook);
-    return hook({ agent, turnId, outcome: { kind: "completed" } }, { paseo });
-  } };
+  return {
+    bot, store, start,
+    counts: () => ({ refresh: refreshCount, refetch: refetchCount }),
+    onRefresh: (cb: (() => void) | undefined) => { onRefresh = cb; },
+    setTimeline: (read: () => Promise<object>) => { readTimeline = read; },
+    fire: (name: "before" | "after", turnId: string) => {
+      const hook = hooks.get(`agent.turn.${name}`);
+      assert.ok(hook);
+      return hook({ agent, turnId, outcome: { kind: "completed" } }, { paseo });
+    },
+  };
 }
 
 function turnPage(turnId: string, messageId: string, text = "[paseo-plus:bot-schedule]\nInspect") {
@@ -528,7 +524,16 @@ function turnPage(turnId: string, messageId: string, text = "[paseo-plus:bot-sch
 }
 
 test("a delayed turn-before lookup cannot restore a completed inspection or replace a newer turn", async (t) => {
-  const { setTimeline, start, fire } = await turnFixture(t);
+  const { store, setTimeline, start, fire } = await turnFixture(t);
+  const date = new Date().toISOString();
+  await store.transaction((bots) => {
+    bots[0].schedules.push({
+      id: "schedule", name: "Check", enabled: true, kind: "interval", intervalMs: 60_000,
+      prompt: "Inspect", skipIfBusy: true, missedPolicy: "skip", notifyOnResult: false,
+      lastRunAt: null, nextRunAt: new Date(Date.now() + 60_000).toISOString(), lastStatus: null,
+      lastError: null, updatedAt: date,
+    });
+  });
   const registration = start();
   let release!: (page: object) => void;
   let lookupStarted!: () => void;
@@ -549,6 +554,69 @@ test("a delayed turn-before lookup cannot restore a completed inspection or repl
   registration.bridge.autonomy.markAutomatedTurn("agent", { botId: "bot", messageId: "queued", kind: "schedule" });
   assert.equal(registration.isInspection("agent"), false);
   await fire("after", "new");
+});
+
+test("zero-schedule bots skip per-turn timeline refetch and agent refresh when auto-handoff is inactive", async (t) => {
+  const { bot, store, start, fire, counts, onRefresh, setTimeline } = await turnFixture(t);
+  const flushAsync = async () => {
+    await store.read();
+    await new Promise<void>((resolve) => setTimeout(resolve, 15));
+  };
+  await store.transaction((bots) => {
+    bots[0].activeAgentId = "agent";
+    bots[0].autonomy.autoHandoffMode = "prompt";
+  });
+  const registration = start();
+  await fire("before", "manual-0");
+  await fire("after", "manual-0");
+  await flushAsync();
+  assert.deepEqual(counts(), { refresh: 0, refetch: 0 });
+
+  await fire("before", "manual-1");
+  assert.equal(counts().refetch, 0);
+  registration.bridge.autonomy.markAutomatedTurn("agent", { botId: bot.id, messageId: "mid-turn", kind: "schedule" });
+  assert.equal(registration.isInspection("agent"), false);
+  await fire("after", "manual-1");
+  await flushAsync();
+  assert.equal(counts().refresh, 0);
+  registration.bridge.autonomy.clearAutomatedTurn("agent");
+
+  const beforeDisabled = counts().refetch;
+  const date = new Date().toISOString();
+  await store.transaction((bots) => {
+    bots[0].schedules.push({
+      id: "disabled-schedule", name: "Disabled", enabled: false, kind: "interval", intervalMs: 60_000,
+      prompt: "Inspect", skipIfBusy: true, missedPolicy: "skip", notifyOnResult: false,
+      lastRunAt: null, nextRunAt: null, lastStatus: null, lastError: null, updatedAt: date,
+    });
+  });
+  await fire("before", "manual-2");
+  await fire("after", "manual-2");
+  await flushAsync();
+  assert.equal(counts().refetch, beforeDisabled);
+  assert.equal(counts().refresh, 0);
+
+  await store.transaction((bots) => {
+    bots[0].autonomy.autoHandoffMode = "auto_when_idle";
+  });
+  const refreshed = new Promise<void>((resolve) => onRefresh(resolve));
+  await fire("before", "manual-3");
+  await fire("after", "manual-3");
+  await refreshed;
+  onRefresh(undefined);
+  assert.equal(counts().refetch, beforeDisabled);
+  assert.equal(counts().refresh, 1);
+
+  setTimeline(async () => turnPage("sched-1", "sched-msg"));
+  await store.transaction((bots) => {
+    bots[0].schedules[0].enabled = true;
+  });
+  await fire("before", "sched-1");
+  assert.equal(counts().refetch, beforeDisabled + 1);
+  assert.equal(registration.isInspection("agent"), true);
+  await fire("after", "sched-1");
+  await flushAsync();
+  assert.equal(counts().refresh, 1);
 });
 
 test("ensure rejects unconfigured providers before creating a workspace", async (t) => {
@@ -795,24 +863,6 @@ test("renameThread updates and clears thread title", async (t) => {
     service.renameThread({ id: bot.id, agentId: "missing", title: "X" }),
     { message: "话题不存在或已结束" },
   );
-});
-
-test("markRead updates per-thread lastReadAt monotonically", async (t) => {
-  const { service, paseo, store } = await fixture(t);
-  const bot = await service.create(draft);
-  const a = await service.createThread({ id: bot.id }, paseo);
-  const b = await service.createThread({ id: bot.id }, paseo);
-  const t1 = "2026-01-01T00:00:01Z";
-  const t2 = "2026-01-01T00:00:02Z";
-
-  await service.markRead({ id: bot.id, agentId: a.agentId, readAt: t2 });
-  await service.markRead({ id: bot.id, agentId: a.agentId, readAt: t1 });
-  await service.markRead({ id: bot.id, agentId: b.agentId, readAt: t1 });
-
-  const [saved] = await store.read();
-  assert.equal(saved.lastReadAt, t2);
-  assert.equal(saved.threads.find((item) => item.agentId === a.agentId)?.lastReadAt, t2);
-  assert.equal(saved.threads.find((item) => item.agentId === b.agentId)?.lastReadAt, t1);
 });
 
 test("agent.archive.after marks matching thread ended and promotes next open thread", async (t) => {
@@ -1386,4 +1436,94 @@ test("createTopicWorkspace and per_bot ensureHomeInSource fail when refresh cann
     { message: "无法确认 Bot 专属项目" },
   );
   assert.equal(calls.workspaces, workspaceCallsBeforeRetry);
+});
+
+test("provider probes share positive cache and in-flight work, expire, and retry misses and errors", async (t) => {
+  const { ensureProviderConfigured } = await import("./provider");
+  const first = mockHost();
+  const second = mockHost();
+  let time = 1000;
+  t.mock.method(Date, "now", () => time);
+  let probes = 0;
+  first.setProvidersSnapshot(async () => {
+    probes++;
+    if (probes === 3) throw new Error("offline");
+    return { entries: [{ provider: "codex", status: "ready" }, ...(probes === 1 ? [] : [
+      { provider: "claude", status: "ready" as const },
+    ])] };
+  });
+  await Promise.all([
+    ensureProviderConfigured(first.paseo, "codex/gpt-5"),
+    ensureProviderConfigured(first.paseo, "codex"),
+  ]);
+  await ensureProviderConfigured(first.paseo, "codex");
+  assert.equal(probes, 1);
+  await assert.rejects(ensureProviderConfigured(second.paseo, "claude"), /尚未配置/);
+  await ensureProviderConfigured(first.paseo, "claude");
+  assert.equal(probes, 2);
+  time += 60_001;
+  await ensureProviderConfigured(first.paseo, "claude");
+  await ensureProviderConfigured(first.paseo, "claude");
+  assert.equal(probes, 4);
+});
+
+test("createThread reuses default and dedicated workspace snapshots", async (t) => {
+  const { service, paseo } = await fixture(t);
+  const ref = paseo.workspaces.ref.bind(paseo.workspaces);
+  const refreshes = new Map<string, number>();
+  paseo.workspaces.ref = (id) => {
+    const handle = ref(id);
+    const refresh = handle.refresh.bind(handle);
+    handle.refresh = async () => {
+      const key = typeof id === "string" ? id : id.id;
+      refreshes.set(key, (refreshes.get(key) ?? 0) + 1);
+      return refresh();
+    };
+    return handle;
+  };
+  const defaultBot = await service.create(draft);
+  const defaultThread = await service.createThread({ id: defaultBot.id }, paseo);
+  assert.equal(refreshes.get(defaultThread.workspaceId), 1);
+  const dedicatedBot = await service.create(botDraftSchema.parse(homeDraft));
+  const dedicatedThread = await service.createThread({ id: dedicatedBot.id }, paseo);
+  assert.equal(refreshes.get(dedicatedThread.workspaceId), 1);
+});
+
+test("adopt leaves other Bots free during metadata RPC and rolls back on conflict", { timeout: 5000 }, async (t) => {
+  const { service, paseo, agents, store } = await fixture(t);
+  const bot = await service.create(draft);
+  const other = await service.create(draft);
+  const agentId = "adopt-concurrent";
+  agents.set(agentId, { id: agentId, workspaceId: "project-workspace", status: "idle", metadata: {}, timeline: [] });
+  let enter!: () => void;
+  let release!: () => void;
+  const entered = new Promise<void>((resolve) => { enter = resolve; });
+  const released = new Promise<void>((resolve) => { release = resolve; });
+  const ref = paseo.agents.ref.bind(paseo.agents);
+  paseo.agents.ref = (id) => {
+    const handle = ref(id);
+    const setMetadata = handle.setMetadata.bind(handle);
+    handle.setMetadata = async (patch) => {
+      await setMetadata(patch);
+      if (id === agentId && patch[BOT_ID_METADATA_KEY] === bot.id) {
+        enter();
+        await released;
+      }
+    };
+    return handle;
+  };
+  const adopted = service.adopt({ id: bot.id, agentId, reloadNow: false }, paseo);
+  const rejected = assert.rejects(adopted, /Bot 状态已变更/);
+  await entered;
+  try {
+    const thread = await service.createThread({ id: other.id }, paseo);
+    await service.selectThread({ id: other.id, agentId: thread.agentId }, paseo);
+    assert.equal((await service.list()).bots.length, 2);
+    await service.update({ id: bot.id, patch: { name: "Changed" } });
+  } finally {
+    release();
+  }
+  await rejected;
+  assert.equal(agents.get(agentId)?.metadata[BOT_ID_METADATA_KEY], undefined);
+  assert.equal((await store.read()).find(({ id }) => id === bot.id)?.name, "Changed");
 });

@@ -2,11 +2,13 @@ import { readFile, stat } from "node:fs/promises";
 import {
   FactoryRunSchema,
   isFactoryActiveStatus,
+  isFactoryTerminalPhase,
   type FactoryRun,
 } from "../../shared/factory";
 import { pluginDataFile, writeJsonAtomic } from "../data-dir";
 
 const MAX_RETAINED_RUNS = 100;
+const MAX_ARCHIVED_RUNS = 100;
 
 type FileStamp =
   | { exists: false }
@@ -50,7 +52,11 @@ export function retainRuns(runs: Iterable<FactoryRun>): FactoryRun[] {
   const activeCount = ordered.filter((run) => !run.archivedAt && isFactoryActiveStatus(run.status)).length;
   const limit = Math.max(MAX_RETAINED_RUNS, activeCount);
   let unarchivedCount = 0;
-  return ordered.filter((run) => run.archivedAt || unarchivedCount++ < limit);
+  const evictable = ordered.filter((run) =>
+    run.archivedAt && isFactoryTerminalPhase(run.phase) && !isFactoryActiveStatus(run.status),
+  ).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || b.archivedAt!.localeCompare(a.archivedAt!));
+  const evicted = new Set(evictable.slice(MAX_ARCHIVED_RUNS));
+  return ordered.filter((run) => run.archivedAt ? !evicted.has(run) : unarchivedCount++ < limit);
 }
 
 export class FactoryStore {

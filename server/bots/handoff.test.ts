@@ -200,6 +200,8 @@ test("handoff rejects unconfigured target provider before writing handoff file o
   const handoffs = await readdir(join(f.root, "bots", f.bot.id, "handoffs")).catch(() => []);
   assert.deepEqual(handoffs, []);
 
+  const expiredAt = Date.now() + 60_001;
+  t.mock.method(Date, "now", () => expiredAt);
   f.setProvidersSnapshot(async () => ({ entries: [{ provider: "codex", status: "unavailable", enabled: true }] }));
   await assert.rejects(
     f.service.handoff({ id: f.bot.id }, f.paseo),
@@ -338,4 +340,44 @@ test("per_bot handoff creates a fresh topic workspace when the source workspace 
   await assert.rejects(f.service.handoff({ id: f.bot.id, agentId: result.agentId }, f.paseo), { message: "agent boom" });
   assert.equal(f.archivedWorkspaces.length, 1);
   assert.equal(archiveInTx, false);
+});
+
+test("handoff releases the store during timeline reads and cleans up after a concurrent edit", { timeout: 5000 }, async (t) => {
+  const f = await fixture(t, { projectMode: "per_bot" });
+  const other = await f.service.create(f.bot);
+  let enter!: () => void;
+  let release!: () => void;
+  const entered = new Promise<void>((resolve) => { enter = resolve; });
+  const released = new Promise<void>((resolve) => { release = resolve; });
+  const ref = f.paseo.agents.ref.bind(f.paseo.agents);
+  f.paseo.agents.ref = (id) => {
+    const handle = ref(id);
+    const refetch = handle.timeline.refetch.bind(handle.timeline);
+    handle.timeline.refetch = async (input) => {
+      enter();
+      await released;
+      return refetch(input);
+    };
+    return handle;
+  };
+  const handoff = f.service.handoff({ id: f.bot.id }, f.paseo);
+  const rejected = assert.rejects(handoff, /Bot 状态已变更/);
+  await entered;
+  try {
+    const thread = await f.service.createThread({ id: other.id }, f.paseo);
+    await f.service.selectThread({ id: other.id, agentId: thread.agentId }, f.paseo);
+    assert.equal((await f.service.list()).bots.length, 2);
+    await f.service.update({ id: f.bot.id, patch: { name: "Changed" } });
+  } finally {
+    release();
+  }
+  await rejected;
+  const record = (await f.store.read()).find(({ id }) => id === f.bot.id);
+  assert.equal(record?.activeAgentId, f.old.id);
+  assert.equal(record?.name, "Changed");
+  const orphan = f.created.find(({ metadata }) => metadata[BOT_HANDOFF_METADATA_KEY]);
+  assert.ok(orphan);
+  assert.deepEqual(f.archived, [orphan.agentId]);
+  assert.deepEqual(f.archivedWorkspaces, [orphan.workspaceId]);
+  assert.deepEqual(await readdir(await f.store.handoffsDir(f.bot.id)), []);
 });

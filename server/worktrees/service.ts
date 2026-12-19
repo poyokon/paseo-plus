@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
-import { lstat, realpath, rmdir, symlink, unlink } from "node:fs/promises";
-import { dirname, isAbsolute, join, relative, sep } from "node:path";
+import type { Dirent } from "node:fs";
+import { lstat, readdir, realpath, rmdir, symlink, unlink } from "node:fs/promises";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
 import { FACTORY_RUN_LABEL, isFactoryTerminalPhase, type FactoryCleanupReceipt, type FactoryRun } from "../../shared/factory";
 import {
@@ -9,7 +10,6 @@ import {
 import { readPreparedDependencyLink, verifyIsolatedWorktree } from "../factory/workspace-prep";
 import { boundedProbe, FACTORY_WORKSPACE_BRANCH_KEY, FACTORY_WORKSPACE_OWNER_KEY, FACTORY_WORKSPACE_PROJECT_KEY, FACTORY_WORKSPACE_RUN_KEY } from "./cleanup-safety";
 import { getLocation } from "../location";
-import { listProjectRepositories } from "../repositories";
 import {
   createRemoteEvidenceCache, git, protectedName, readCommand, registrations, remoteEvidence, unknownRemote,
   type RemoteEvidence, type RemoteEvidenceCache,
@@ -146,6 +146,47 @@ type ListOptions = { includeRemote?: boolean; remoteTimeoutMs?: number };
 
 const DEFAULT_LIST_CONCURRENCY = 8;
 const DEFAULT_LIST_REMOTE_TIMEOUT_MS = 15_000;
+const REPOSITORY_CONTAINERS = ["app", "apps"] as const;
+
+async function childRepository(root: string, parts: readonly string[]) {
+  if (parts.some((name) => !name || name === "." || name === ".." || /[\\\0]/u.test(name))) return null;
+  const path = resolve(root, ...parts);
+  if (relative(root, path) !== join(...parts)) return null;
+  try {
+    if (!(await lstat(path)).isDirectory()) return null;
+    const marker = await lstat(join(path, ".git"));
+    if ((!marker.isFile() && !marker.isDirectory()) || (await realpath(path)) !== path) return null;
+    const stdout = await git(path, "rev-parse", "--show-toplevel");
+    const topLevel = await realpath(stdout.replace(/\r?\n$/u, ""));
+    return topLevel === path ? path : null;
+  } catch {
+    return null;
+  }
+}
+
+async function scanChildRepositories(root: string, entries: Dirent[], prefix: readonly string[] = []) {
+  const directories = entries.filter((entry) => entry.isDirectory());
+  const results = await mapConcurrent(directories, DEFAULT_LIST_CONCURRENCY, async ({ name }) => {
+    const parts = [...prefix, name];
+    return (await childRepository(root, parts)) ? parts.join("/") : null;
+  });
+  return results.filter((entry): entry is string => entry !== null);
+}
+
+async function listChildRepositories(root: string) {
+  const entries = await readdir(root, { withFileTypes: true });
+  const repositories = await scanChildRepositories(root, entries);
+  for (const container of REPOSITORY_CONTAINERS) {
+    if (!entries.some((entry) => entry.name === container && entry.isDirectory())
+      || repositories.includes(container)) continue;
+    const path = join(root, container);
+    const resolved = await canonical(path);
+    if (resolved !== path) continue;
+    const children = await readdir(path, { withFileTypes: true }).catch(() => []);
+    repositories.push(...await scanChildRepositories(root, children, [container]));
+  }
+  return repositories.sort((left, right) => left.localeCompare(right));
+}
 
 async function mapConcurrent<T, R>(items: readonly T[], limit: number, run: (item: T) => Promise<R>): Promise<R[]> {
   if (items.length === 0) return [];
@@ -224,7 +265,7 @@ export function createWorktreeManager(
       const top = await git(root, "rev-parse", "--show-toplevel").catch(() => "");
       if (top && await canonical(top.replace(/\n$/, "")) === root) repositories.push(root);
       if (project.projectKind !== "git") {
-        const children = await listProjectRepositories(root).catch(() => {
+        const children = await listChildRepositories(root).catch(() => {
           localWarnings.push(label + " · 子仓库枚举失败");
           return [];
         });

@@ -21,6 +21,9 @@ import {
   FactoryReviewVerdictSchema,
   FactoryReviewScopeNotesSchema,
   FactoryRiskLevelSchema,
+  FactoryTaskKindSchema,
+  FactoryComplexitySchema,
+  FactoryFailureKindSchema,
   FactoryPrTitleSchema,
   FactorySlotSchema,
   FactoryStopAtSchema,
@@ -145,6 +148,7 @@ Explicitly set executionKind: "ops-local" for local ops, environment, or researc
 Finish by calling ${FACTORY_TOOL_NAMES.submitPlan} with complete, unclipped decision statements:
 - summary: one clear decision statement (max ${FACTORY_LIMITS.planSummaryMax} chars)
 - executionKind: "git-code" | "ops-local"
+- taskKind: general, frontend (UI only), architecture or operations. Rate reasoning complexity independently of risk: routine, complex or critical.
 - impact: optional short impact tag (max ${FACTORY_LIMITS.planImpactMax} chars) and riskLevel ("low" | "medium" | "high")
 - steps: 1-${FACTORY_LIMITS.planStepsMax} concrete steps (max ${FACTORY_LIMITS.planStepMaxChars} chars each)
 - acceptance: 1-${FACTORY_LIMITS.planAcceptanceMax} verifiable outcomes (max ${FACTORY_LIMITS.planAcceptanceMaxChars} chars each)
@@ -175,6 +179,8 @@ export const FactorySubmitPlanInputSchema = z.object({
   summary: z.string().min(1),
   executionKind: FactoryExecutionKindSchema.optional(),
   impact: z.string().optional(),
+  taskKind: FactoryTaskKindSchema.optional().describe("仅局部界面用 frontend，跨模块或架构改动用 architecture，运维用 operations，其余 general。"),
+  complexity: FactoryComplexitySchema.optional().describe("推理难度，独立于风险。常规 routine，复杂 complex，重大疑难 critical。"),
   riskLevel: FactoryRiskLevelSchema.optional(),
   steps: z.array(z.string().min(1)).min(1).max(FACTORY_LIMITS.planStepsMax),
   acceptance: z.array(z.string().min(1)).min(1).max(FACTORY_LIMITS.planAcceptanceMax),
@@ -205,6 +211,7 @@ export type FactorySubmitBuildInput = {
 };
 
 export const FactorySubmitReviewInputSchema = z.object({
+  failureKind: FactoryFailureKindSchema.optional().describe("仅设计或逻辑推理缺陷用 reasoning，编译和实现问题用 implementation。"),
   executionId: z.string().uuid().optional(),
   verdict: FactoryReviewVerdictSchema,
   summary: z.string().trim().min(1),
@@ -219,6 +226,7 @@ export const FactorySubmitReviewInputSchema = z.object({
   commitSha: z.string().optional(),
 });
 export type FactorySubmitReviewInput = {
+  failureKind?: z.infer<typeof FactoryFailureKindSchema>;
   verdict: FactoryReviewVerdict;
   summary: string;
   blockers: string[];
@@ -256,6 +264,9 @@ export const FactoryLaunchAutopilotInputSchema = z.object({
   title: z.string().trim().min(1).max(120).describe("使用用户的语言填写任务显示名，用于任务、工作区和岗位。"),
   prTitle: FactoryPrTitleSchema.optional().describe("可选的 PR 交付标题，建议使用 Conventional Commits 格式，例如 feat(api): add health endpoint。"),
   requirement: z.string().trim().min(1),
+  taskKind: FactoryTaskKindSchema.optional().describe("仅局部界面用 frontend，跨模块或架构改动用 architecture，运维用 operations，其余 general。"),
+  complexity: FactoryComplexitySchema.optional().describe("推理难度，独立于风险。常规 routine，复杂 complex，重大疑难 critical。"),
+  riskLevel: FactoryRiskLevelSchema.optional(),
   planSummary: z.string().trim().min(1).max(200),
   steps: z.array(z.string().trim().min(1)).min(1).max(6),
   acceptance: z.array(z.string().trim().min(1)).min(1).max(6),
@@ -781,6 +792,8 @@ export function createFactoryTools(handlers: FactoryToolHandlers): FactoryToolSe
         summary: input.summary.trim(),
         ...(input.executionKind ? { executionKind: input.executionKind } : {}),
         ...(impact ? { impact } : {}),
+        ...(input.taskKind ? { taskKind: input.taskKind } : {}),
+        ...(input.complexity ? { complexity: input.complexity } : {}),
         ...(input.riskLevel ? { riskLevel: input.riskLevel } : {}),
         steps: cleanStringList(input.steps),
         acceptance: cleanStringList(input.acceptance),
@@ -882,6 +895,7 @@ export function createFactoryTools(handlers: FactoryToolHandlers): FactoryToolSe
     input: FactorySubmitReviewInputSchema,
     execute: async (input, context) => {
       const normalized: FactorySubmitReviewInput = {
+        ...(input.failureKind ? { failureKind: input.failureKind } : {}),
         verdict: input.verdict,
         summary: input.summary.trim(),
         blockers: cleanStringList(input.blockers ?? []),
@@ -931,6 +945,9 @@ export function createFactoryTools(handlers: FactoryToolHandlers): FactoryToolSe
               const executionKind = input.executionKind ?? "git-code";
               const approvedPlan: FactoryPlan = {
                 summary: input.planSummary.trim(),
+                ...(input.taskKind ? { taskKind: input.taskKind } : {}),
+                ...(input.complexity ? { complexity: input.complexity } : {}),
+                ...(input.riskLevel ? { riskLevel: input.riskLevel } : {}),
                 executionKind,
                 steps: cleanStringList(input.steps),
                 acceptance: cleanStringList(input.acceptance),
@@ -1126,11 +1143,14 @@ export function createFactoryTools(handlers: FactoryToolHandlers): FactoryToolSe
                 ...(run.plan
                   ? {
                       planSummary: run.plan.summary,
+                      taskKind: run.plan.taskKind,
+                      complexity: run.plan.complexity,
                       ...(run.plan.questions && run.plan.questions.length > 0
                         ? { pendingQuestions: run.plan.questions }
                         : {}),
                     }
                   : {}),
+                ...(run.dispatches?.length ? { dispatches: run.dispatches.slice(-6) } : {}),
                 ...(run.checkRuns && run.checkRuns.length > 0
                   ? { checkRuns: summarizeCheckRuns(run.checkRuns) }
                   : {}),

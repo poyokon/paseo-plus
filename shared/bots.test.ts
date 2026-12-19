@@ -7,7 +7,7 @@ after(() => loader.deregister());
 const {
   BOT_DEFAULT_ACTIONS, BOT_MAX_OPEN_THREADS, allowsBotProject, botAvatarSchema, botDraftSchema, botIdSchema,
   botProviderModel, botThreadRefSchema, botsSettings, botRecordSchema, closeBotThreadRpc, createBotThreadRpc,
-  getOpenBotThreads, handoffBotThreadRpc, isActiveBotAgent, isOpenBotThread, markBotReadRpc, renameBotThreadRpc,
+  getOpenBotThreads, handoffBotThreadRpc, isActiveBotAgent, isOpenBotThread, renameBotThreadRpc,
   selectBotThreadRpc, updateBotRpc, adoptBotAgentRpc,
 } = await import("./bots");
 
@@ -87,11 +87,6 @@ test("multi-thread helpers, thread schema extensions, and RPC contracts", () => 
   assert.equal(isActiveBotAgent({ activeAgentId: null, threads: [open, ended] }, "a-1"), true);
   assert.equal(isActiveBotAgent({ activeAgentId: null, threads: [open, ended] }, "a-3"), false);
   assert.equal(isActiveBotAgent({ activeAgentId: "a-3", threads: [open, ended] }, "a-3"), false);
-
-  assert.deepEqual(markBotReadRpc.input.parse({ id: "bot-1" }), { id: "bot-1" });
-  assert.deepEqual(markBotReadRpc.input.parse({ id: "bot-1", readAt: date }), { id: "bot-1", readAt: date });
-  assert.deepEqual(markBotReadRpc.input.parse({ id: "bot-1", agentId: "a-1" }), { id: "bot-1", agentId: "a-1" });
-  assert.deepEqual(markBotReadRpc.input.parse({ id: "bot-1", readAt: date, agentId: "a-1" }), { id: "bot-1", readAt: date, agentId: "a-1" });
 
   assert.deepEqual(handoffBotThreadRpc.input.parse({ id: "bot-1" }), { id: "bot-1" });
   assert.deepEqual(handoffBotThreadRpc.input.parse({ id: "bot-1", agentId: "a-1" }), { id: "bot-1", agentId: "a-1" });

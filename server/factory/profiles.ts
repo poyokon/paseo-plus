@@ -89,24 +89,29 @@ function pickDefaultReviewer(
   );
 }
 
+export function canAutoAssign(profile: { provider: string; name: string }): boolean {
+  return profile.provider !== "pi" && profile.name !== "黑客";
+}
+
 export function resolveSlotBindings(
   profiles: readonly FactoryProfileInfo[],
   overrides?: FactorySettings["slotProfileIds"],
 ): FactorySnapshot["slotBindings"] {
+  const candidates = profiles.filter(canAutoAssign);
   const plannerOverride = readExplicitOverride(profiles, overrides, "planner");
   const plannerProfile = plannerOverride.explicit
     ? plannerOverride.profile
-    : profiles.find((profile) => SLOT_PATTERNS.planner.test(profile.name)) ?? profiles[0] ?? null;
+    : candidates.find((profile) => SLOT_PATTERNS.planner.test(profile.name)) ?? candidates[0] ?? null;
 
   const builderOverride = readExplicitOverride(profiles, overrides, "builder");
   const builderProfile = builderOverride.explicit
     ? builderOverride.profile
-    : profiles.find((profile) => SLOT_PATTERNS.builder.test(profile.name)) ?? profiles[0] ?? null;
+    : candidates.find((profile) => SLOT_PATTERNS.builder.test(profile.name)) ?? candidates[0] ?? null;
 
   const reviewerOverride = readExplicitOverride(profiles, overrides, "reviewer");
   const reviewerProfile = reviewerOverride.explicit
     ? reviewerOverride.profile
-    : pickDefaultReviewer(profiles, builderProfile);
+    : pickDefaultReviewer(candidates, builderProfile);
 
   return {
     planner: plannerProfile?.id ?? null,
@@ -150,11 +155,7 @@ function buildSlotOptions(profile: PaseoAgentProfile): Record<string, unknown> |
     return undefined;
   }
   const nextOptions: Record<string, unknown> = { ...rawOptions };
-  if (profile.provider === "codex") {
-    if (Object.hasOwn(nextOptions, "plan_mode")) {
-      nextOptions.plan_mode = false;
-    }
-  } else {
+  if (profile.provider !== "codex") {
     delete nextOptions.plan_mode;
   }
   return Object.keys(nextOptions).length > 0 ? nextOptions : undefined;
@@ -165,7 +166,7 @@ function resolveSlotModeId(modeId: string | undefined): string | undefined {
   if (!trimmed) {
     return undefined;
   }
-  return trimmed.toLowerCase() === "plan" ? "auto" : trimmed;
+  return trimmed.toLowerCase() === "plan" ? "plan" : trimmed;
 }
 
 export function buildSlotAgentConfig(profile: PaseoAgentProfile, slot: FactorySlot): PaseoAgentConfig {

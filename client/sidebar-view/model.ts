@@ -432,20 +432,30 @@ export function pendingLabel(signal: SidebarPendingSignal): string {
 }
 
 type FactoryPendingInput = Pick<FactoryRun,
-  "id" | "workspaceId" | "originWorkspaceId" | "archivedAt" | "phase" | "status" | "createdAt" | "updatedAt"
+  "id" | "workspaceId" | "originWorkspaceId" | "originAgentId" | "archivedAt" | "phase" | "status" | "createdAt" | "updatedAt"
 >;
 
 export function factoryPendingByWorkspace(runs: readonly FactoryPendingInput[]) {
   const result = new Map<string, Extract<SidebarPendingSignal, { kind: "factory" }>>();
+  const runningSince = new Map<string, number>();
   for (const run of [...runs].sort(newestRunsFirst)) {
     if (isArchivedRun(run) || isTerminalRun(run)) continue;
     const workspaceId = run.originWorkspaceId ?? run.workspaceId;
     if (!workspaceId || result.has(workspaceId)) continue;
+    const key = run.originAgentId && JSON.stringify([workspaceId, run.originAgentId]);
     switch (run.status) {
+      case "running": {
+        const start = Date.parse(run.createdAt);
+        if (key && start > (runningSince.get(key) ?? 0)) runningSince.set(key, start);
+        break;
+      }
       case "needs_input": result.set(workspaceId, { kind: "factory", label: "待确认" }); break;
       case "ready": result.set(workspaceId, { kind: "factory", label: "待验收" }); break;
       case "interrupted":
-      case "failed": result.set(workspaceId, { kind: "factory", label: "待介入" }); break;
+      case "failed":
+        if (key && (runningSince.get(key) ?? 0) > Date.parse(run.updatedAt)) break;
+        result.set(workspaceId, { kind: "factory", label: "待介入" });
+        break;
     }
   }
   return result;
@@ -1463,4 +1473,80 @@ export function buildSidebarProjection<
 
 export function countsForBotWorkspaceVisibility(agent: { background?: boolean; archivedAt?: string | null }) {
   return !agent.archivedAt && !agent.background;
+}
+
+export interface SurfacedBotInput {
+  readonly activeAgentId?: string | null;
+  readonly activeWorkspaceId?: string | null;
+  readonly threads: readonly {
+    readonly agentId: string;
+    readonly workspaceId: string;
+    readonly endedAt?: string | null;
+  }[];
+}
+
+export interface SurfacedBotTargets {
+  readonly agentIds: ReadonlySet<string>;
+  readonly workspaceKeys: ReadonlySet<string>;
+}
+
+export function collectSurfacedBotTargets(input: {
+  readonly bots: readonly SurfacedBotInput[];
+  readonly hostId: string | null;
+  readonly collapsed: boolean;
+  readonly hasError: boolean;
+}): SurfacedBotTargets {
+  const agentIds = new Set<string>();
+  const workspaceKeys = new Set<string>();
+  if (!input.hostId || input.collapsed || input.hasError) {
+    return { agentIds, workspaceKeys };
+  }
+  for (const bot of input.bots) {
+    const openThreads = bot.threads.filter((thread) => !thread.endedAt);
+    if (openThreads.length > 0) {
+      for (const thread of openThreads) {
+        const agentId = thread.agentId.trim();
+        if (agentId) {
+          agentIds.add(agentId);
+        }
+        const workspaceId = thread.workspaceId.trim();
+        if (workspaceId) {
+          workspaceKeys.add(JSON.stringify([input.hostId, workspaceId]));
+        }
+      }
+    } else if (bot.activeAgentId?.trim()) {
+      agentIds.add(bot.activeAgentId.trim());
+      const activeWorkspaceId = bot.activeWorkspaceId?.trim();
+      if (activeWorkspaceId) {
+        workspaceKeys.add(JSON.stringify([input.hostId, activeWorkspaceId]));
+      }
+    }
+  }
+  return { agentIds, workspaceKeys };
+}
+
+export function countHiddenUnreadWorkspaces(input: {
+  readonly allUnreadWorkspaceKeys: ReadonlySet<string>;
+  readonly visibleUnreadWorkspaceKeys: ReadonlySet<string>;
+  readonly surfacedPendingWorkspaceKeys?: ReadonlySet<string>;
+  readonly surfacedBotWorkspaceKeys?: ReadonlySet<string>;
+  readonly unreadNonBotAgentWorkspaceKeys?: ReadonlySet<string>;
+}): number {
+  let hiddenCount = 0;
+  for (const key of input.allUnreadWorkspaceKeys) {
+    if (input.visibleUnreadWorkspaceKeys.has(key)) {
+      continue;
+    }
+    if (input.surfacedPendingWorkspaceKeys?.has(key)) {
+      continue;
+    }
+    if (
+      input.surfacedBotWorkspaceKeys?.has(key) &&
+      !(input.unreadNonBotAgentWorkspaceKeys?.has(key) ?? false)
+    ) {
+      continue;
+    }
+    hiddenCount += 1;
+  }
+  return hiddenCount;
 }
