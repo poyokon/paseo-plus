@@ -3012,3 +3012,78 @@ test("workbench batch cleanup preselects safe rows, reports actual skips and con
   assert.deepEqual(h.calls.deleteRuns, [{ runIds: ["delete"], protectPendingWorktrees: true }]);
   assert.match(collectText(render()), /已永久删除记录 1 项/);
 });
+
+const loadBotPicker = compileTsx("../bots/quick-start.tsx");
+
+function renderBotPicker(compact: boolean, composer = false) {
+  const renderer = createTestRenderer();
+  const entry: Record<string, unknown> = {};
+  const store = { hostId: "host", bots: [
+    { id: "a", name: "Avery", roleTitle: "Design" },
+    { id: "b", name: "Blair", roleTitle: "Engineering" },
+  ] };
+  const modules: Record<string, unknown> = {
+    react: { ...renderer.react, useLayoutEffect: (fn: () => void) => fn() },
+    "react/jsx-runtime": renderer.reactRuntime,
+    "react-native": { Text: "Text", View: "View" },
+    "@getpaseo/plugin/client": {
+      useComposer: () => ({ context: "new-workspace", prompt: "Desktop draft" }),
+      useNewWorkspace: () => ({ host: { id: "host" } }), usePaseo: () => ({}),
+    },
+    "@getpaseo/plugin/client/ui": {
+      Action: "Action", TextInput: "TextInput", Modal: { Content: "Content" }, useToast: () => ({}),
+    },
+    "../ui/primitives": { Button: "Button", SearchField: "SearchField" },
+    "../ui/tokens": uiTokens,
+    "./identity": { BotAvatar: "Avatar" },
+    "./model": { sortBots: (bots: unknown) => bots },
+    "./store": { useBots: () => store },
+    "./launch": {},
+  };
+  loadBotPicker(entry, id => modules[id]);
+  renderer.render({ type: composer ? entry.BotComposer : entry.BotShortcuts, key: null,
+    props: { host: { id: "host" }, layout: { compact }, theme: baseTheme } });
+  const nodes = (type: string) => findAll(renderer.getTree(), node => node.type === type);
+  function press(label: string) {
+    const button = [...nodes("Button"), ...nodes("Action")].find(n => (n.props.label ?? n.props.title) === label);
+    assert.ok(button && !button.props.disabled);
+    (button.props.onPress as () => void)();
+    renderer.rerender();
+  }
+  function input(type: string, value: string) {
+    (nodes(type)[0].props.onChangeText as (text: string) => void)(value);
+    renderer.rerender();
+  }
+  return { nodes, press, input, text: () => collectText(renderer.getTree()) };
+}
+
+test("desktop workspace uses a single bot trigger and a searchable recipient list", () => {
+  const ui = renderBotPicker(false);
+  assert.equal(ui.text().trim(), "Bot 会话");
+  ui.press("Bot 会话");
+  assert.equal(ui.nodes("Avatar").length, 2);
+  ui.input("SearchField", " ENGINEER ");
+  assert.match(ui.text(), /Blair/);
+  assert.doesNotMatch(ui.text(), /Avery/);
+  ui.input("SearchField", "nothing");
+  assert.match(ui.text(), /未找到/);
+  const composer = renderBotPicker(false, true);
+  composer.press("发给 Bot");
+  assert.match(composer.text(), /Desktop draft/);
+  assert.equal(composer.nodes("TextInput").length, 0);
+});
+
+test("compact workspace offers independent bot text without a composer contribution", () => {
+  const ui = renderBotPicker(true);
+  const send = () => ui.nodes("Button").filter(n => n.props.label === "发送");
+  assert.match(ui.text(), /Bot 会话/);
+  ui.press("发给 Bot");
+  assert.equal(send().length, 2);
+  ui.input("TextInput", "   ");
+  assert.ok(send().every(n => n.props.disabled));
+  ui.input("TextInput", "Mobile draft");
+  ui.input("SearchField", "avery");
+  assert.equal(send().length, 1);
+  assert.equal(send()[0].props.disabled, false);
+  assert.equal(ui.nodes("TextInput")[0].props.value, "Mobile draft");
+});
