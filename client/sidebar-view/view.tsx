@@ -3,6 +3,7 @@ import {
   botOnlyWorkspaceKeys,
   botOwnerIds,
   buildBotProjectDisplayNameIndex,
+  isDedicatedBotProject,
   resolveBotProjectDisplayName,
 } from "../bots/model";
 import { BotsSection } from "../bots/sidebar-section";
@@ -229,7 +230,7 @@ function ArchiveUndoBanner({
 }
 
 export function GroupedSidebarView(view: PluginSidebarViewProps & Pick<
-  PluginClientContext, "openScreen" | "workspaceLayout"
+  PluginClientContext, "openScreen"
 >) {
   const { theme, layout, active, navigation } = view;
   const { colors } = theme;
@@ -556,6 +557,58 @@ export function GroupedSidebarView(view: PluginSidebarViewProps & Pick<
     [recentCandidateWorkspaces],
   );
 
+  const pinnedByProjectGroups = useWorkspaces({
+    hosts: hostFilter,
+    where: (ws) =>
+      !ws.background &&
+      !isHiddenBotWorkspace(ws) &&
+      !pendingArchives.has(ws.ref.key) &&
+      isEffectivelyPinned(ws.ref.key, ws.pinnedAt, pinOverrides),
+    groupBy: (ws) => ws.project.key,
+  });
+
+  const unpinnedByProjectGroups = useWorkspaces({
+    hosts: hostFilter,
+    where: (ws) =>
+      !ws.background &&
+      !isHiddenBotWorkspace(ws) &&
+      !pendingArchives.has(ws.ref.key) &&
+      !isEffectivelyPinned(ws.ref.key, ws.pinnedAt, pinOverrides),
+    orderBy: (left, right) =>
+      compareWorkspacesByActivity(
+        {
+          ...left,
+          indicator: resolveEffectiveWorkspaceIndicator(
+            left.indicator,
+            runningAgentWorkspaceKeys.has(left.ref.key),
+          ),
+        },
+        {
+          ...right,
+          indicator: resolveEffectiveWorkspaceIndicator(
+            right.indicator,
+            runningAgentWorkspaceKeys.has(right.ref.key),
+          ),
+        },
+      ),
+    groupBy: (ws) => ws.project.key,
+  });
+
+  const projectsWithVisibleWorkspaces = useMemo(() => {
+    const set = new Set<string>();
+    for (const group of unpinnedByProjectGroups) {
+      if (group.items.length > 0) {
+        set.add(group.key);
+      }
+    }
+    for (const group of pinnedByProjectGroups) {
+      if (group.items.length > 0) {
+        set.add(group.key);
+      }
+    }
+    return set;
+  }, [unpinnedByProjectGroups, pinnedByProjectGroups]);
+
   const botWorkspaceRoot = botSettings.status === "ready" ? botSettings.values.workspaceRoot : null;
   const botProjectIndex = useMemo(
     () => buildBotProjectDisplayNameIndex(bots.bots, botWorkspaceRoot),
@@ -567,9 +620,16 @@ export function GroupedSidebarView(view: PluginSidebarViewProps & Pick<
     const displayName = resolveBotProjectDisplayName(project, botProjectIndex, bots.hostId);
     return displayName === project.displayName ? project : { ...project, displayName };
   };
+  const isHiddenBotProject = (
+    project: Pick<PluginProjectSnapshot, "ref" | "hostId" | "displayName" | "rootPath">,
+  ) =>
+    hideBotThreads &&
+    isDedicatedBotProject(project, botProjectIndex, bots.hostId) &&
+    !projectsWithVisibleWorkspaces.has(project.ref.key);
 
   const projectGroups = useProjects({
     hosts: hostFilter,
+    where: (project) => !isHiddenBotProject(project),
     orderBy: (left, right) =>
       compareProjectsForMode(
         withBotProjectDisplayName(left),
@@ -586,6 +646,7 @@ export function GroupedSidebarView(view: PluginSidebarViewProps & Pick<
     hosts: hostFilter,
     where: (project) =>
       isSearching &&
+      !isHiddenBotProject(project) &&
       matchesProjectQuery(withBotProjectDisplayName(project), groupingMode, searchTerms),
   });
 
@@ -628,43 +689,6 @@ export function GroupedSidebarView(view: PluginSidebarViewProps & Pick<
           pinnedAt: resolveEffectivePinnedAt(right.ref.key, right.pinnedAt, pinOverrides),
         },
       ),
-  });
-
-  const pinnedByProjectGroups = useWorkspaces({
-    hosts: hostFilter,
-    where: (ws) =>
-      !ws.background &&
-      !isHiddenBotWorkspace(ws) &&
-      !pendingArchives.has(ws.ref.key) &&
-      isEffectivelyPinned(ws.ref.key, ws.pinnedAt, pinOverrides),
-    groupBy: (ws) => ws.project.key,
-  });
-
-  const unpinnedByProjectGroups = useWorkspaces({
-    hosts: hostFilter,
-    where: (ws) =>
-      !ws.background &&
-      !isHiddenBotWorkspace(ws) &&
-      !pendingArchives.has(ws.ref.key) &&
-      !isEffectivelyPinned(ws.ref.key, ws.pinnedAt, pinOverrides),
-    orderBy: (left, right) =>
-      compareWorkspacesByActivity(
-        {
-          ...left,
-          indicator: resolveEffectiveWorkspaceIndicator(
-            left.indicator,
-            runningAgentWorkspaceKeys.has(left.ref.key),
-          ),
-        },
-        {
-          ...right,
-          indicator: resolveEffectiveWorkspaceIndicator(
-            right.indicator,
-            runningAgentWorkspaceKeys.has(right.ref.key),
-          ),
-        },
-      ),
-    groupBy: (ws) => ws.project.key,
   });
 
   const matchedUnpinnedByProjectGroups = useWorkspaces({
@@ -835,7 +859,7 @@ export function GroupedSidebarView(view: PluginSidebarViewProps & Pick<
     visibleGroupKeys.length > 0 && visibleGroupKeys.every((key) => collapsedGroupSet.has(key));
 
   const hasNonDefaultOptions =
-    groupingMode !== "prefix" || !hideEmptyProjects || !showDiffStat || hideBotThreads || selectedHostId !== null;
+    groupingMode !== "prefix" || !hideEmptyProjects || !showDiffStat || !hideBotThreads || selectedHostId !== null;
 
   const setGroupingMode = useCallback(
     (nextMode: SidebarGroupingMode) => {
@@ -1257,9 +1281,9 @@ export function GroupedSidebarView(view: PluginSidebarViewProps & Pick<
               <Button theme={theme} label="变更行数" size="sm" selected={showDiffStat}
                 icon="Diff" onPress={toggleShowDiffStat}
                 accessibilityLabel={showDiffStat ? "隐藏 Git 变更行数" : "显示 Git 变更行数"} />
-              <Button theme={theme} label="隐藏 Bot 工作区" size="sm" selected={hideBotThreads}
+              <Button theme={theme} label="隐藏 Bot 项目与工作区" size="sm" selected={hideBotThreads}
                 icon={hideBotThreads ? "EyeOff" : "Bot"} onPress={toggleHideBotThreads}
-                accessibilityLabel={hideBotThreads ? "显示仅含 Bot 的工作区" : "隐藏仅含 Bot 的工作区"} />
+                accessibilityLabel={hideBotThreads ? "显示 Bot 项目与工作区" : "隐藏 Bot 项目与工作区"} />
               {visibleGroupKeys.length > 0 && !isSearching && (
                 <Button theme={theme} variant="ghost" size="sm" onPress={toggleAllGroups}
                   label={allVisibleGroupsCollapsed ? "全部展开" : "全部折叠"} />
@@ -1380,7 +1404,7 @@ export function GroupedSidebarView(view: PluginSidebarViewProps & Pick<
         <SectionErrorBoundary label="Bots" theme={theme}>
           <BotsSection theme={theme} store={bots} compact={compact} searchQuery={query}
             showDivider={unreadWorkspaces.length > 0 || hasSectionsBelowUnread}
-            openScreen={view.openScreen} workspaceLayout={view.workspaceLayout}
+            openScreen={view.openScreen}
             open={(id, hostId) => navigation.openAgent(
               botHostAgents.find((agent) => agent.id === id) ?? { kind: "agent", id, hostId, key: JSON.stringify([hostId, id]) },
             )} />

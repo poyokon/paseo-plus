@@ -1,17 +1,19 @@
 import type { PluginTheme } from "@getpaseo/plugin";
-import { useAgent, useSettings, type PluginClientContext, type PluginSidebarItemProps, type PluginOpenScreenInput } from "@getpaseo/plugin/client";
-import { Icon, SidebarRow, useToast } from "@getpaseo/plugin/client/ui";
-import { useRef, useState, type ReactNode } from "react";
+import type { PluginClientContext, PluginOpenScreenInput } from "@getpaseo/plugin/client";
+import { Icon, useToast } from "@getpaseo/plugin/client/ui";
+import { useCallback, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { ActivityIndicator, Pressable, Text, View } from "react-native";
-import { BOT_MAX_OPEN_THREADS, botDraftSchema, botsSettings, getOpenBotThreads, type BotRecord, type BotThreadRef } from "../../shared/bots";
+import { BOT_MAX_OPEN_THREADS, botDraftSchema, getOpenBotThreads, type BotRecord, type BotThreadRef } from "../../shared/bots";
 import { Button, Card, Notice, StatusDot, row } from "../ui/primitives";
 import { font, radius, space } from "../ui/tokens";
 import { AdoptModal } from "./adopt-modal";
 import { BotEditorModal } from "./bot-editor-modal";
-import { BotAvatar, useBotAgent } from "./inbox-pane";
-import { botStatus, formatBotRpcError, newBotDraft, sortBots, threadDisplayTitle } from "./model";
-import { useBots, type Bots } from "./store";
-import { hasUnread } from "./timeline";
+import { BotAvatar, useBotAgent } from "./identity";
+import {
+  aggregateBotSignals, botAgentIndicator, formatBotRpcError, isBotAgentUnread, newBotDraft, sortBots,
+  threadDisplayTitle, type BotThreadSignal,
+} from "./model";
+import type { Bots } from "./store";
 
 export const BOTS_SCREEN_ID = "bots";
 type Editor = { kind: "create" | "adopt" } | { kind: "edit"; id: string } | null;
@@ -19,15 +21,26 @@ type Open = (agentId: string, hostId: string) => void;
 type WorkspaceLayout = PluginClientContext["workspaceLayout"];
 
 export function openBotThread(
-  { agentId, workspaceId }: { agentId: string; workspaceId: string },
-  hostId: string, open: Open, workspaceLayout: WorkspaceLayout,
+  { agentId }: { agentId: string; workspaceId?: string },
+  hostId: string,
+  open: Open,
 ) {
   open(agentId, hostId);
-  try {
-    workspaceLayout(workspaceId).open({ panelId: "bots-profile", params: { agentId } }, { placement: { type: "beside" } });
-  } catch {
-    // The native conversation remains available when the layout cannot open a side pane.
-  }
+}
+
+function BotThreadProbe({ thread, hostId, onReport }: {
+  thread: BotThreadRef;
+  hostId: string;
+  onReport(agentId: string, signal: BotThreadSignal | null): void;
+}) {
+  const agent = useBotAgent(thread.agentId, hostId);
+  const tone = botAgentIndicator(agent).tone;
+  const unread = isBotAgentUnread(agent);
+  useLayoutEffect(() => {
+    onReport(thread.agentId, { tone, unread });
+    return () => onReport(thread.agentId, null);
+  }, [thread.agentId, tone, unread, onReport]);
+  return null;
 }
 
 function BotTopicRow({ thread, index, botName, hostId, theme, compact, active, onPress }: {
@@ -36,14 +49,8 @@ function BotTopicRow({ thread, index, botName, hostId, theme, compact, active, o
 }) {
   const agent = useBotAgent(thread.agentId, hostId);
   const title = threadDisplayTitle(thread, index, agent?.title, botName);
-  const unread = !active && hasUnread(thread.lastReadAt ?? thread.createdAt, agent?.lastActivityAt ?? null);
-  const tone = agent?.attentionReason === "permission"
-    ? "warning"
-    : agent?.status === "error"
-      ? "danger"
-      : agent?.status === "running" || agent?.status === "initializing"
-        ? "info"
-        : "muted";
+  const unread = isBotAgentUnread(agent);
+  const tone = botAgentIndicator(agent).tone;
   const { colors } = theme;
   return <Pressable accessibilityRole="button"
     accessibilityLabel={`打开 ${botName} 的话题 ${title}${unread ? "，有未读消息" : ""}`}
@@ -70,12 +77,40 @@ function BotRow({ bot, hostId, theme, onOpen, onEdit, busy, trailing, expanded, 
   bot: BotRecord; hostId: string; theme: PluginTheme; onOpen?: () => void; onEdit?: () => void;
   busy: boolean; trailing?: ReactNode; expanded?: boolean; onToggleExpand?: () => void;
 }) {
-  const status = useAgent(bot.activeAgentId ?? "", (agent) => agent.hostId === hostId ? agent.status : null);
-  const state = botStatus(status);
-  const openCount = getOpenBotThreads(bot).length;
+  const openThreads = getOpenBotThreads(bot);
+  const openCount = openThreads.length;
+  const fallbackAgent = useBotAgent(openCount === 0 ? bot.activeAgentId : null, hostId);
+  const [signalsById, setSignalsById] = useState<Readonly<Record<string, BotThreadSignal>>>({});
+  const reportThread = useCallback((agentId: string, signal: BotThreadSignal | null) => {
+    setSignalsById((current) => {
+      const prev = current[agentId];
+      if (signal === null) {
+        if (prev === undefined) return current;
+        const next = { ...current };
+        delete next[agentId];
+        return next;
+      }
+      if (prev && prev.tone === signal.tone && prev.unread === signal.unread) return current;
+      return { ...current, [agentId]: signal };
+    });
+  }, []);
+  const aggregated = openCount > 0
+    ? aggregateBotSignals(openThreads.flatMap((thread) => {
+      const signal = signalsById[thread.agentId];
+      return signal ? [signal] : [];
+    }))
+    : {
+      ...botAgentIndicator(fallbackAgent),
+      unreadCount: isBotAgentUnread(fallbackAgent) ? 1 : 0,
+    };
+  const hasAnyUnread = aggregated.unreadCount > 0;
   const { colors } = theme;
   return <View style={{ flexDirection: "row", alignItems: "center", minWidth: 0, gap: 4 }}>
-    <Pressable accessibilityRole="button" accessibilityLabel={`${bot.name}，${state.label}`}
+    {openThreads.map((thread) => (
+      <BotThreadProbe key={thread.agentId} thread={thread} hostId={hostId} onReport={reportThread} />
+    ))}
+    <Pressable accessibilityRole="button"
+      accessibilityLabel={`${bot.name}，${aggregated.label}${hasAnyUnread ? `，有 ${aggregated.unreadCount} 个未读话题` : ""}`}
       accessibilityState={{ busy, disabled: !onOpen || busy }}
       disabled={!onOpen || busy} onPress={onOpen}
       style={({ pressed }) => ({
@@ -86,7 +121,9 @@ function BotRow({ bot, hostId, theme, onOpen, onEdit, busy, trailing, expanded, 
       })}>
       <BotAvatar bot={bot} size={28} />
       <View style={{ flex: 1, minWidth: 0 }}>
-        <Text numberOfLines={1} style={{ color: colors.foreground, fontWeight: "600", fontSize: font.body }}>{bot.name}</Text>
+        <Text numberOfLines={1} style={{ color: colors.foreground, fontWeight: hasAnyUnread ? "700" : "600", fontSize: font.body }}>
+          {bot.name}
+        </Text>
         {bot.roleTitle ? <Text numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: font.small }}>{bot.roleTitle}</Text> : null}
       </View>
       {openCount > 1 && !onToggleExpand && <View style={{
@@ -98,21 +135,33 @@ function BotRow({ bot, hostId, theme, onOpen, onEdit, busy, trailing, expanded, 
         </Text>
       </View>}
       {bot.pinned && <Icon name="Pin" size={12} color={colors.foregroundMuted} />}
-      {busy ? <ActivityIndicator size="small" color={colors.accent} /> : <StatusDot theme={theme} tone={state.tone} />}
+      {hasAnyUnread && (aggregated.unreadCount > 1 ? (
+        <View style={{
+          minWidth: 16, height: 16, paddingHorizontal: 4, borderRadius: 8,
+          backgroundColor: colors.accent, alignItems: "center", justifyContent: "center", flexShrink: 0,
+        }}>
+          <Text style={{ color: colors.accentForeground, fontSize: 10, fontWeight: "700", fontVariant: ["tabular-nums"] }}>
+            {aggregated.unreadCount}
+          </Text>
+        </View>
+      ) : (
+        <View style={{ width: 8, height: 8, borderRadius: 4, backgroundColor: colors.accent, flexShrink: 0 }} />
+      ))}
+      {busy ? <ActivityIndicator size="small" color={colors.accent} /> : <StatusDot theme={theme} tone={aggregated.tone} />}
     </Pressable>
     {onToggleExpand && openCount > 0 && <Pressable accessibilityRole="button"
       accessibilityLabel={`${expanded ? "收起" : "展开"} ${bot.name} 的 ${openCount} 个话题`}
       accessibilityState={{ expanded: Boolean(expanded) }}
       hitSlop={4} onPress={onToggleExpand}
       style={({ pressed }) => ({
-        flexDirection: "row", alignItems: "center", gap: 2, flexShrink: 0,
+        flexDirection: "row", alignItems: "center", gap: 3, flexShrink: 0,
         minHeight: 28, paddingHorizontal: openCount > 1 ? 6 : 4,
         borderRadius: radius.small,
         backgroundColor: pressed ? colors.surface2 : openCount > 1 ? colors.surface1 : "transparent",
       })}>
       {openCount > 1 && <Text style={{
         color: colors.foregroundMuted, fontSize: 11, fontWeight: "600", fontVariant: ["tabular-nums"],
-      }}>{openCount}</Text>}
+      }}>{openCount} 话题</Text>}
       <Icon name={expanded ? "ChevronDown" : "ChevronRight"} size={13} color={colors.foregroundMuted} />
     </Pressable>}
     {trailing}
@@ -121,16 +170,15 @@ function BotRow({ bot, hostId, theme, onOpen, onEdit, busy, trailing, expanded, 
   </View>;
 }
 
-export function BotsSection({ theme, store, open, openScreen, workspaceLayout, management, compact, showDivider, searchQuery }: {
+export function BotsSection({ theme, store, open, management, compact, showDivider, searchQuery }: {
   theme: PluginTheme; store: Bots; open?: Open;
-  openScreen: (input: PluginOpenScreenInput) => void;
-  workspaceLayout: WorkspaceLayout;
+  openScreen?: (input: PluginOpenScreenInput) => void;
+  workspaceLayout?: WorkspaceLayout;
   management?: { action?: string; agentId?: string; openSettings(): void };
   compact?: boolean;
   showDivider?: boolean;
   searchQuery?: string;
 }) {
-  const settings = useSettings(botsSettings);
   const toast = useToast();
   const [editor, setEditor] = useState<Editor>(
     management?.action === "create" || management?.action === "adopt" ? { kind: management.action } : null,
@@ -146,33 +194,18 @@ export function BotsSection({ theme, store, open, openScreen, workspaceLayout, m
   const hostId = store.hostId;
   const { colors } = theme;
 
-  const openChatroom = (id?: string, agentId?: string) =>
-    openScreen({
-      screenId: BOTS_SCREEN_ID,
-      params: id
-        ? (agentId ? { botId: id, agentId, view: "chatroom" } : { botId: id, view: "chatroom" })
-        : { view: "chatroom" },
-    });
-
-  function openTopic(botId: string, thread: BotThreadRef) {
-    if ((!management && settings.status === "ready" && settings.values.openMode === "chatroom") || !open || !hostId) {
-      openChatroom(botId, thread.agentId);
-      return;
-    }
-    openBotThread(thread, hostId, open, workspaceLayout);
+  function openTopic(thread: BotThreadRef) {
+    if (!open || !hostId) return;
+    openBotThread(thread, hostId, open);
   }
 
   async function openBot(id: string) {
-    if ((!management && settings.status === "ready" && settings.values.openMode === "chatroom") || !open) {
-      openChatroom(id);
-      return;
-    }
     if (!hostId || !open || opening) return;
     setError(null);
     setOpening(id);
     try {
       const result = await store.ensure({ id });
-      openBotThread(result, hostId, open, workspaceLayout);
+      openBotThread(result, hostId, open);
     } catch (failure) {
       setError(formatBotRpcError(failure, "无法打开 Bot 会话"));
     } finally {
@@ -195,12 +228,12 @@ export function BotsSection({ theme, store, open, openScreen, workspaceLayout, m
       creatingLock.current = false;
       setCreating(null);
     }
+    if (!open) {
+      toast.show("话题已创建", { variant: "success" });
+      return;
+    }
     try {
-      if ((settings.status === "ready" && settings.values.openMode === "chatroom") || !open) {
-        openChatroom(id, created.agentId);
-      } else {
-        openBotThread(created, hostId, open, workspaceLayout);
-      }
+      openBotThread(created, hostId, open);
     } catch {
       toast.show("话题已创建，请从列表中打开", { variant: "warning" });
     }
@@ -223,8 +256,6 @@ export function BotsSection({ theme, store, open, openScreen, workspaceLayout, m
         disabled={disabledActions} onPress={() => setEditor({ kind: "create" })} />
       <Button theme={theme} label="收编会话" icon="UserPlus" size="sm"
         disabled={disabledActions} onPress={() => setEditor({ kind: "adopt" })} />
-      <Button theme={theme} label="独立聊天室" icon="MessageSquare" size="sm" variant="ghost"
-        onPress={() => openChatroom()} />
       <Button theme={theme} label="设置" icon="Settings" size="sm" variant="ghost"
         onPress={management.openSettings} />
     </View> : <View style={{
@@ -294,9 +325,7 @@ export function BotsSection({ theme, store, open, openScreen, workspaceLayout, m
         </Text>)}
       {hostId && visibleBots.map((entry) => {
         const openThreads = getOpenBotThreads(entry);
-        const isExpanded = Object.hasOwn(topicToggles, entry.id)
-          ? Boolean(topicToggles[entry.id])
-          : Boolean(compact && openThreads.length > 1);
+        const isExpanded = Boolean(topicToggles[entry.id]);
         const toggleExpand = () => setTopicToggles((current) => ({ ...current, [entry.id]: !isExpanded }));
         return management ? (
           <Card key={entry.id} theme={theme} compact style={{ borderWidth: 1, borderColor: colors.border }}>
@@ -307,8 +336,6 @@ export function BotsSection({ theme, store, open, openScreen, workspaceLayout, m
                 busy={creating === entry.id}
                 disabled={creating !== null || opening === entry.id || openThreads.length >= BOT_MAX_OPEN_THREADS}
                 onPress={() => void createAndOpenTopic(entry.id)} />
-              <Button theme={theme} label="聊天室" icon="MessageSquare" size="sm"
-                onPress={() => openChatroom(entry.id)} />
               <Button theme={theme} label="编辑" variant="ghost" icon="Pencil" size="sm"
                 accessibilityLabel={`编辑 ${entry.name}`} onPress={() => setEditor({ kind: "edit", id: entry.id })} />
             </View>
@@ -327,7 +354,7 @@ export function BotsSection({ theme, store, open, openScreen, workspaceLayout, m
                 <BotTopicRow key={thread.agentId} thread={thread} index={index} botName={entry.name}
                   hostId={hostId} theme={theme} compact={compact}
                   active={thread.agentId === entry.activeAgentId}
-                  onPress={() => openTopic(entry.id, thread)} />
+                  onPress={() => openTopic(thread)} />
               ))}
               {openThreads.length < BOT_MAX_OPEN_THREADS && <Pressable accessibilityRole="button"
                 accessibilityLabel={`为 ${entry.name} 新建话题`}
@@ -364,9 +391,4 @@ export function BotsSection({ theme, store, open, openScreen, workspaceLayout, m
       }}
       onDelete={bot ? async () => { await store.remove({ id: bot.id }); } : undefined} />}
   </View>;
-}
-
-export function BotsSidebarItem({ currentScreen, openScreen }: PluginSidebarItemProps) {
-  return <SidebarRow label="Bots" icon="Bot" active={currentScreen?.screenId === BOTS_SCREEN_ID}
-    onPress={() => openScreen({ screenId: BOTS_SCREEN_ID })} />;
 }

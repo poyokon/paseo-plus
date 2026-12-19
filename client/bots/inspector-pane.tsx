@@ -8,7 +8,7 @@ import { FACTORY_STATUS_LABELS, FACTORY_SLOT_LABELS, type FactoryRun } from "../
 import { Badge, Button, Card, ConfirmBar, Notice, SegmentedControl, StatusDot, row } from "../ui/primitives";
 import { fieldStyle, font } from "../ui/tokens";
 import { BotMemoryTab, BotSchedulesTab } from "./management-tabs";
-import { BotIdentity, useBotAgent } from "./inbox-pane";
+import { BotIdentity, useBotAgent } from "./identity";
 import { BOT_ACTION_LABELS, BOT_AUTONOMY_LABELS, botStatus, formatBotRpcError, threadDisplayTitle } from "./model";
 import { useBotHandle, type Bots } from "./store";
 

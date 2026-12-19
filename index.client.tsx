@@ -1,7 +1,7 @@
 import { BotAgentPanel } from "./client/bots/agent-panel";
 import { BotsSettingsScreen } from "./client/bots/settings-screen";
 import { BotsScreen } from "./client/bots/screen";
-import { BOTS_SCREEN_ID, BotsSidebarItem } from "./client/bots/sidebar-section";
+import { BOTS_SCREEN_ID } from "./client/bots/sidebar-section";
 import type {
   PluginButtonRegistration,
   PluginClientContext,
@@ -361,7 +361,6 @@ export default function contribute(client: PluginClientContext) {
     Component: withFactoryStore(client, (props: Omit<Parameters<typeof BotAgentPanel>[0], "openScreen" | "workspaceLayout">) =>
       <BotAgentPanel {...props} openScreen={openBotsScreen} workspaceLayout={botWorkspaceLayout} />),
   });
-  const removeBotsSidebar = client.addSidebarHeaderItem({ id: BOTS_SCREEN_ID, title: "Bots", Component: BotsSidebarItem });
   const removeCreateBotCommand = client.addCommandCenterItem({
     id: "bots-create", title: "新建 Bot", icon: "Plus", context: "global",
     onSelect: ({ openScreen }) => openScreen({ screenId: BOTS_SCREEN_ID, params: { action: "create" } }),
@@ -378,7 +377,7 @@ export default function contribute(client: PluginClientContext) {
     id: SIDEBAR_VIEW_ID,
     title: "分组折叠项目视图",
     description: "按名称前缀或目录路径多级递归分组折叠，提供顶部未读/运行中/最近/置顶分区、空闲项目抽屉、快捷归档与实时搜索。",
-    Component: (props) => <GroupedSidebarView {...props} openScreen={openBotsScreen} workspaceLayout={botWorkspaceLayout} />,
+    Component: (props) => <GroupedSidebarView {...props} openScreen={openBotsScreen} />,
   });
   const removeLiveSpeedCommand = client.addCommandCenterItem({
     id: "open-live-speed",
@@ -537,7 +536,6 @@ export default function contribute(client: PluginClientContext) {
     removeManageBotsCommand();
     removeAdoptBotCommand();
     removeCreateBotCommand();
-    removeBotsSidebar();
     removeBotProfile();
     removeBotsScreen();
     removeBotsSettings();
