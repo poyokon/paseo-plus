@@ -1879,7 +1879,13 @@ test("Inbox surfaces 进入对话处理 action and /factory slash command starts
       lifecycle.push(name);
       return () => lifecycle.push("remove " + name);
     };
+  const botEntries = new Set<string>();
+  const registerEntry = ({ id }: { id: string }) => {
+    if (id.startsWith("bot-")) botEntries.add(id);
+    return () => botEntries.delete(id);
+  };
   const entryModules: Record<string, unknown> = {
+    "./client/bots/launch": { createBotLauncher: () => ({}) },
     "./client/factory/conversation-card": { ConversationCard: card },
     "./client/factory/conversation-model": model,
     "./client/factory/conversation-timeline": { registerConversationTimeline: register("timeline", parser) },
@@ -1930,7 +1936,8 @@ test("Inbox surfaces 进入对话处理 action and /factory slash command starts
     addWorkspaceRowBadgeItem: noop,
     addSettingsScreen: noop,
     addCommandCenterItem: noop,
-    addNewWorkspaceItem: noop,
+    addNewWorkspaceItem: registerEntry,
+    addComposerItem: registerEntry,
     addAgentPanel: noop,
     addSidebarView: noop,
     addTimelineTransformer: noop,
@@ -2008,7 +2015,9 @@ test("Inbox surfaces 进入对话处理 action and /factory slash command starts
   }
   assert.equal(openedSidecars.length, 4);
   assert.deepEqual(lifecycle, ["timeline", "pill"]);
+  assert.deepEqual([...botEntries].sort(), ["bot-composer", "bot-shortcuts"]);
   dispose();
+  assert.equal(botEntries.size, 0);
   assert.deepEqual(lifecycle, ["timeline", "pill", "remove pill", "remove timeline", "stop store"]);
 });
 

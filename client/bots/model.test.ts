@@ -631,3 +631,67 @@ test("buildBotWorkspaceLookup and resolveWorkspaceBot match by metadata or threa
     null,
   );
 });
+
+const { createBotLauncher, launchBot } = await import("./launch");
+
+test("Bot shortcuts navigate once on the correct host without putting message data in URLs", async () => {
+  const screens: unknown[] = [];
+  const launcher = createBotLauncher(screen => screens.push(screen));
+  await launchBot({
+    id: "bot", hostId: "h", botHostId: "h", current: () => true,
+    ensure: async ({ id }) => { assert.equal(id, "bot"); return { agentId: "active" }; },
+    open: launcher.open,
+  });
+  assert.deepEqual(screens, [{ screenId: "bots", params: { launch: "1" } }]);
+  assert.equal(launcher.take("1", "other"), undefined);
+  assert.deepEqual(launcher.take("1", "h"), { agentId: "active", serverId: "h" });
+  assert.equal(launcher.take("1", "h"), undefined);
+});
+
+function botLaunchFixture() {
+  const events: string[] = [];
+  const input = {
+    id: "bot", hostId: "h", botHostId: "h", current: () => true,
+    ensure: async () => { events.push("ensure"); return { agentId: "active" }; },
+    open: (id: string, host: string) => { events.push(`open ${id} ${host}`); },
+    message: {
+      text: " hello ", draft: () => " hello ",
+      send: async (id: string, text: string) => { events.push(`send ${id} ${text}`); },
+      clear: () => { events.push("clear"); },
+    },
+  };
+  return { events, input };
+}
+
+test("Bot composer sends original text to ensured agent before clearing and opening", async () => {
+  const { events, input } = botLaunchFixture();
+  await launchBot(input);
+  assert.deepEqual(events, ["ensure", "send active  hello ", "clear", "open active h"]);
+});
+
+test("Bot composer rejects empty drafts and foreign hosts before creating a session", async () => {
+  const { events, input } = botLaunchFixture();
+  await launchBot({ ...input, botHostId: "other" });
+  input.message.text = "   ";
+  await launchBot(input);
+  assert.deepEqual(events, []);
+});
+
+test("Bot composer stops when the host or draft changes during ensure", async () => {
+  const { events, input } = botLaunchFixture();
+  input.current = () => !events.length;
+  await launchBot(input);
+  input.current = () => true;
+  input.message.draft = () => "edited";
+  await assert.rejects(launchBot(input), /草稿已修改/);
+  assert.deepEqual(events, ["ensure", "ensure"]);
+});
+
+test("Bot composer preserves drafts on failure or edits during delivery", async () => {
+  const { events, input } = botLaunchFixture();
+  input.message.send = async () => { throw new Error("offline"); };
+  await assert.rejects(launchBot(input), /offline/);
+  input.message.send = async () => { input.message.draft = () => "next"; };
+  await launchBot(input);
+  assert.deepEqual(events, ["ensure", "ensure"]);
+});

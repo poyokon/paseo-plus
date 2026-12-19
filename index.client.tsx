@@ -1,3 +1,5 @@
+import { createBotLauncher } from "./client/bots/launch";
+import { BotComposer, BotShortcuts } from "./client/bots/quick-start";
 import { BotAgentPanel } from "./client/bots/agent-panel";
 import { BotsSettingsScreen } from "./client/bots/settings-screen";
 import { BotsScreen } from "./client/bots/screen";
@@ -356,13 +358,20 @@ export default function contribute(client: PluginClientContext) {
     id: WORKTREES_SCREEN_ID, title: "Worktree 管理", Component: WorktreesSidebarItem,
   });
   const openBotsScreen: typeof client.openScreen = (input) => client.openScreen(input);
+  const launcher = createBotLauncher(openBotsScreen);
+  const removeBotShortcuts = client.addNewWorkspaceItem({
+    id: "bot-shortcuts", Component: props => <BotShortcuts {...props} launcher={launcher} />,
+  });
+  const removeBotComposer = client.addComposerItem({
+    id: "bot-composer", Component: props => <BotComposer {...props} launcher={launcher} />,
+  });
   const botWorkspaceLayout: typeof client.workspaceLayout = (workspaceId) => client.workspaceLayout(workspaceId);
   const removeBotsSettings = client.addSettingsScreen({
     id: "bots", title: "Bots", icon: "Bot", Component: BotsSettingsScreen,
   });
   const removeBotsScreen = client.addScreen({ id: BOTS_SCREEN_ID, title: "Bots",
     Component: withFactoryStore(client, (props: Omit<Parameters<typeof BotsScreen>[0], "openScreen" | "openSettings" | "workspaceLayout">) =>
-      <BotsScreen {...props} openScreen={openBotsScreen} openSettings={(id) => client.openSettings(id)}
+      <BotsScreen {...props} launcher={launcher} openScreen={openBotsScreen} openSettings={(id) => client.openSettings(id)}
         workspaceLayout={botWorkspaceLayout} />) });
   const removeBotProfile = client.addAgentPanel({
     id: "bots-profile", title: "Bot 档案", icon: "Bot",
@@ -546,6 +555,8 @@ export default function contribute(client: PluginClientContext) {
     removeAdoptBotCommand();
     removeCreateBotCommand();
     removeBotProfile();
+    removeBotComposer();
+    removeBotShortcuts();
     removeBotsScreen();
     removeBotsSettings();
     removeGroupedSidebarView();
