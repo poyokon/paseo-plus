@@ -23,10 +23,11 @@ const loader = registerHooks({
   },
 });
 
-const [{ createPrefillController }, storeModule, sharedModule] = await Promise.all([
+const [{ createPrefillController }, storeModule, sharedModule, { createComposerInputs }] = await Promise.all([
   import("./prefill"),
   import("./store"),
   import("../../shared/next-prompt"),
+  import("../web"),
 ]).finally(() => loader.deregister());
 
 const {
@@ -255,6 +256,253 @@ test("missed remove before new ready safely replaces unmodified old prefill with
     true,
   );
   assert.equal(composer.prompt, "用户刚改的文本");
+});
+
+const batch = makeState({
+  status: "ready",
+  suggestions: [makeSuggestion("1", "第一条", "继续检查"), makeSuggestion("2", "第二条", "补充测试")],
+});
+
+function snapshotFixture() {
+  const draft = { text: "", ignoreWrites: false, available: true };
+  const read = () => draft.available ? Object.freeze({
+    prompt: draft.text,
+    setPrompt(text: string) {
+      if (!draft.ignoreWrites) draft.text = text;
+    },
+  }) : undefined;
+  const controller = createPrefillController(read);
+  return { draft, controller };
+}
+
+test("a silent write failure is not a prefill and the same ready batch can recover", () => {
+  const { draft, controller } = snapshotFixture();
+  draft.ignoreWrites = true;
+  controller.handleState(batch, true);
+  assert.equal(controller.get(batch.agentId)?.lastFilledPrompt, null);
+  assert.equal(controller.get(batch.agentId)?.appliedUpdatedAt, null);
+  draft.ignoreWrites = false;
+  controller.handleState(batch, true);
+  assert.equal(draft.text, "继续检查");
+  assert.equal(controller.get(batch.agentId)?.lastFilledPrompt, draft.text);
+});
+
+test("a failed cycle keeps the confirmed index until a fresh snapshot contains the next prompt", () => {
+  const { draft, controller } = snapshotFixture();
+  controller.handleState(batch, true);
+  draft.ignoreWrites = true;
+  assert.equal(controller.cycle(batch.agentId, batch.suggestions), "failed");
+  assert.equal(controller.get(batch.agentId)?.activeIndex, 0);
+  assert.equal(controller.get(batch.agentId)?.lastFilledPrompt, draft.text);
+  draft.ignoreWrites = false;
+  assert.equal(controller.cycle(batch.agentId, batch.suggestions), "cycled");
+  assert.equal(draft.text, "补充测试");
+  assert.equal(controller.get(batch.agentId)?.activeIndex, 1);
+});
+
+test("clear retains ownership on silent failure or missing composer and can be retried", () => {
+  const { draft, controller } = snapshotFixture();
+  controller.handleState(batch, true);
+  controller.cycle(batch.agentId, batch.suggestions);
+  draft.ignoreWrites = true;
+  assert.equal(controller.clearAndReset(batch.agentId), false);
+  draft.available = false;
+  assert.equal(controller.clearAndReset(batch.agentId), false);
+  assert.equal(controller.get(batch.agentId)?.activeIndex, 1);
+  assert.equal(controller.get(batch.agentId)?.lastFilledPrompt, "补充测试");
+  draft.available = true;
+  draft.ignoreWrites = false;
+  assert.equal(controller.clearAndReset(batch.agentId), true);
+  assert.equal(draft.text, "");
+  assert.equal(controller.get(batch.agentId)?.lastFilledPrompt, null);
+});
+
+test("an unavailable composer can mount later without losing the ready batch", () => {
+  const { draft, controller } = snapshotFixture();
+  draft.available = false;
+  controller.handleState(batch, true);
+  draft.available = true;
+  controller.handleState(batch, true);
+  assert.equal(draft.text, "继续检查");
+});
+
+test("whitespace and edits detach the prefill without replacing or clearing the draft", () => {
+  for (const edit of ["  \n", "继续检查！"]) {
+    const { draft, controller } = snapshotFixture();
+    controller.handleState(batch, true);
+    draft.text = edit;
+    assert.equal(controller.cycle(batch.agentId, batch.suggestions), "detached");
+    assert.equal(controller.clearAndReset(batch.agentId), false);
+    controller.handleState({ ...batch, updatedAt: "next" }, true);
+    assert.equal(draft.text, edit);
+  }
+});
+
+function desktopFixture() {
+  const inputs = createComposerInputs({ OS: "web" })!;
+  const composer = createMockComposer();
+  const events: string[] = [];
+  const field = {
+    value: "",
+    isConnected: true,
+    readOnly: false,
+    disabled: false,
+    getClientRects: () => [{}],
+    ownerDocument: { defaultView: { Event } },
+    setRangeText(text: string, start: number, end: number, mode: string) {
+      assert.deepEqual([start, end, mode], [0, field.value.length, "end"]);
+      field.value = text;
+    },
+    dispatchEvent(event: Event) {
+      assert.ok(event.bubbles);
+      events.push(event.type);
+    },
+    focus: () => events.push("focus"),
+  };
+  const fields = [field];
+  type Listener = (event: { target: typeof field }) => void;
+  const listeners = new Map<string, Listener>();
+  const release = inputs.bind(composer, {
+    closest: (selector: string) => selector === '[data-testid="message-input-root"]' ? {
+      querySelectorAll: (selector: string) => selector === "textarea[data-composer-input]" ? fields : [],
+      addEventListener: (name: string, fn: Listener) => listeners.set(name, fn),
+      removeEventListener: (name: string) => listeners.delete(name),
+    } : null,
+  })!;
+  const controller = createPrefillController(() => composer, inputs.get);
+  return { inputs, controller, composer, field, fields, events, release, listeners };
+}
+
+test("desktop synchronizes a stale visible field after SDK-only prefill, cycle and clear", () => {
+  const { controller, composer, field, events } = desktopFixture();
+  controller.handleState(batch, true);
+  assert.equal(field.value, "继续检查");
+  assert.deepEqual(events, ["input"]);
+  assert.equal(controller.cycle(batch.agentId, batch.suggestions), "cycled");
+  assert.equal(field.value, "补充测试");
+  assert.equal(controller.clearAndReset(batch.agentId), true);
+  assert.equal(field.value, "");
+  assert.deepEqual(composer.setPromptCalls, ["继续检查", "补充测试", ""]);
+  assert.deepEqual(events, ["input", "input", "focus", "input"]);
+});
+
+test("a live desktop field needs no duplicate input event and is scoped to its own composer", () => {
+  const { inputs, controller, composer, field, events, release } = desktopFixture();
+  assert.equal(createComposerInputs({ OS: "ios" }), undefined);
+  assert.equal(inputs.get(createMockComposer()), undefined);
+  composer.setPrompt = (text) => { composer.prompt = field.value = text; };
+  controller.handleState(batch, true);
+  assert.equal(controller.cycle(batch.agentId, batch.suggestions), "cycled");
+  assert.deepEqual(events, ["focus"]);
+  release();
+  assert.equal(inputs.get(composer), undefined);
+  assert.equal(controller.clearAndReset(batch.agentId), false);
+  assert.equal(field.value, "补充测试");
+});
+
+test("an ignored desktop SDK write can recover through an input event only after both values agree", () => {
+  const { controller, composer, field } = desktopFixture();
+  composer.setPrompt = () => {};
+  field.dispatchEvent = () => { composer.prompt = field.value; };
+  controller.handleState(batch, true);
+  assert.equal(composer.prompt, "继续检查");
+  assert.equal(controller.cycle(batch.agentId, batch.suggestions), "cycled");
+  assert.equal(field.value, "补充测试");
+  assert.equal(controller.clearAndReset(batch.agentId), true);
+  assert.equal(composer.prompt, "");
+  field.dispatchEvent = () => {};
+  controller.handleState({ ...batch, updatedAt: "new" }, true);
+  assert.equal(controller.get(batch.agentId)?.lastFilledPrompt, null);
+});
+
+test("IME composition blocks prefill and cleanup releases the field listeners", () => {
+  const { controller, composer, field, listeners, release } = desktopFixture();
+  listeners.get("compositionstart")!({ target: field });
+  controller.handleState(batch, true);
+  assert.deepEqual(composer.setPromptCalls, []);
+  listeners.get("compositionend")!({ target: field });
+  controller.handleState(batch, true);
+  assert.equal(field.value, "继续检查");
+  release();
+  assert.equal(listeners.size, 0);
+});
+
+test("desktop rejects ambiguous, read-only, disconnected and diverging drafts before mutation", () => {
+  const { controller, composer, field, fields } = desktopFixture();
+  fields.push({ ...field });
+  controller.handleState(batch, true);
+  fields.pop();
+  field.readOnly = true;
+  controller.handleState(batch, true);
+  field.readOnly = false;
+  field.isConnected = false;
+  controller.handleState(batch, true);
+  field.isConnected = true;
+  field.value = "用户草稿";
+  controller.handleState(batch, true);
+  assert.equal(controller.select(batch.agentId, "手动选取"), false);
+  assert.equal(field.value, "用户草稿");
+  assert.deepEqual(composer.setPromptCalls, []);
+  assert.equal(controller.get(batch.agentId)?.lastFilledPrompt, null);
+});
+
+test("a concurrent desktop edit or rejected synchronization never advances the badge", () => {
+  for (const newValue of ["用户刚输入", "继续检查"]) {
+    const { controller, composer, field, events } = desktopFixture();
+    controller.handleState(batch, true);
+    composer.setPrompt = (text) => { composer.prompt = text; field.value = newValue; };
+    field.setRangeText = () => {};
+    assert.equal(controller.cycle(batch.agentId, batch.suggestions), "failed");
+    assert.equal(controller.get(batch.agentId)?.activeIndex, 0);
+    assert.equal(field.value, newValue);
+    assert.ok(!events.includes("focus"));
+    assert.equal(controller.clearAndReset(batch.agentId), false);
+    assert.equal(field.value, newValue);
+  }
+});
+
+test("manual insertion verifies a changed snapshot before closing and never retries on focus failure", async () => {
+  let draft = "已有草稿";
+  let ignore = true;
+  let closed = 0;
+  const calls: string[] = [];
+  const controller = createPrefillController(() => ({
+    prompt: draft,
+    setPrompt() { assert.fail("must not replace a draft"); },
+    insertText(text) {
+      calls.push(text);
+      if (!ignore) draft += text;
+    },
+    async focus() {
+      calls.push("focus");
+      throw new Error("The composer input could not take focus.");
+    },
+  }));
+  const select = () => controller.select(batch.agentId, "草稿", () => { closed++; });
+  assert.equal(select(), false);
+  assert.equal(closed, 0);
+  ignore = false;
+  assert.equal(select(), true);
+  await Promise.resolve();
+  assert.equal(closed, 1);
+  assert.equal(draft, "已有草稿草稿");
+  assert.deepEqual(calls, ["草稿", "草稿", "focus"]);
+});
+
+test("exceptions while writing leave manual selection, cycle and clear retryable", () => {
+  const composer = createMockComposer();
+  const controller = createPrefillController(() => composer);
+  controller.handleState(batch, true);
+  const write = composer.setPrompt;
+  composer.setPrompt = () => { throw new Error("input unavailable"); };
+  assert.equal(controller.select(batch.agentId, "手动选取"), false);
+  assert.equal(controller.cycle(batch.agentId, batch.suggestions), "failed");
+  assert.equal(controller.clearAndReset(batch.agentId), false);
+  assert.equal(controller.get(batch.agentId)?.lastFilledPrompt, "继续检查");
+  composer.setPrompt = write;
+  assert.equal(controller.select(batch.agentId, "手动选取"), true);
+  controller.pruneRemoved(new Set());
+  assert.equal(composer.prompt, "手动选取");
 });
 
 type Unit = void;
