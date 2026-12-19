@@ -177,6 +177,11 @@ export const ensureBotAgentRpc = defineRpc({
   name: "bots.ensure-active-agent", input: byId, output: z.object({ agentId: entityId, workspaceId: entityId }),
 });
 
+export const findBotAgentRpc = defineRpc({
+  name: "bots.find-active-agent", input: byId,
+  output: z.object({ agentId: entityId, workspaceId: entityId }).nullable(),
+});
+
 export const handoffBotThreadRpc = defineRpc({
   name: "bots.handoff",
   input: byId.extend({ agentId: entityId.optional(), runtime: botRuntimeSchema.optional(), archivePrevious: z.boolean().optional(), note: z.string().max(6000).optional() }),
@@ -186,6 +191,25 @@ export const createBotThreadRpc = defineRpc({
   name: "bots.thread.create",
   input: byId.extend({ title: z.string().trim().max(120).optional() }),
   output: z.object({ agentId: entityId, workspaceId: entityId, thread: botThreadRefSchema }),
+});
+export const commitBotDraftRpc = defineRpc({
+  name: "bots.draft.commit",
+  input: byId.extend({
+    hostId: entityId,
+    provider: z.string().trim().min(1).max(256),
+    draftId: z.string().regex(/^draft-[A-Za-z0-9-]{12,70}$/),
+    model: z.string().trim().min(1).max(256),
+    thinkingOptionId: z.string().trim().min(1).max(128).nullable().optional(),
+    checkOnly: z.boolean().optional(),
+    submission: z.discriminatedUnion("kind", [
+      z.object({ kind: z.literal("text"), text: z.string().max(100_000).refine(text => Boolean(text.trim())) }),
+      z.object({ kind: z.literal("attachment") }),
+    ]),
+  }),
+  output: z.union([
+    z.object({ agentId: entityId, status: z.enum(["ready", "sent", "uncertain", "pending"]) }),
+    z.object({ status: z.literal("unstarted"), error: z.string() }),
+  ]),
 });
 export const selectBotThreadRpc = defineRpc({
   name: "bots.thread.select",
@@ -280,8 +304,12 @@ export function isActiveBotAgent(bot: Pick<BotRecord, "activeAgentId" | "threads
   return bot.activeAgentId === agentId;
 }
 
+export function normalizeProviderId(provider: string): string {
+  return provider.trim().split("/")[0]?.trim() ?? "";
+}
+
 export function botProviderModel(runtime: BotDraft["runtime"]): string {
-  const provider = runtime.provider.split("/")[0];
+  const provider = normalizeProviderId(runtime.provider);
   return runtime.model.startsWith(`${provider}/`)
     ? runtime.model
     : `${provider}/${runtime.model}`;

@@ -1,9 +1,10 @@
 import type { PluginTheme } from "@getpaseo/plugin";
-import type { PluginClientContext, PluginOpenScreenInput } from "@getpaseo/plugin/client";
-import { Icon, useToast } from "@getpaseo/plugin/client/ui";
-import { useCallback, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import type { PluginClientContext } from "@getpaseo/plugin/client";
+import type { BotLauncher } from "./launch";
+import { Icon } from "@getpaseo/plugin/client/ui";
+import { useCallback, useLayoutEffect, useState, type ReactNode } from "react";
 import { ActivityIndicator, Pressable, Text, View } from "react-native";
-import { BOT_MAX_OPEN_THREADS, botDraftSchema, getOpenBotThreads, type BotRecord, type BotThreadRef } from "../../shared/bots";
+import { botDraftSchema, getOpenBotThreads, type BotRecord, type BotThreadRef } from "../../shared/bots";
 import { Button, Card, Notice, StatusDot, row } from "../ui/primitives";
 import { alphaHex, createUiTokens, font, radius, space } from "../ui/tokens";
 import { AdoptModal } from "./adopt-modal";
@@ -104,11 +105,10 @@ function BotTopicRow({ thread, index, botName, hostId, theme, compact, active, o
   </Pressable>;
 }
 
-function BotChip({ bot, hostId, theme, compact, active, drawerOpen, busy, onOpen, onToggleDrawer }: {
+function BotChip({ bot, hostId, theme, active, drawerOpen, busy, onOpen, onToggleDrawer }: {
   bot: BotRecord;
   hostId: string;
   theme: PluginTheme;
-  compact?: boolean;
   active: boolean;
   drawerOpen: boolean;
   busy: boolean;
@@ -131,7 +131,7 @@ function BotChip({ bot, hostId, theme, compact, active, drawerOpen, busy, onOpen
 
   return <View style={{
     flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center",
-    minHeight: compact ? 40 : 34,
+    minHeight: 44, gap: 8,
     borderRadius: radius.medium, borderWidth: 1, borderColor,
     backgroundColor: surfaceBg, overflow: "hidden",
     opacity: busy ? 0.65 : 1,
@@ -162,8 +162,8 @@ function BotChip({ bot, hostId, theme, compact, active, drawerOpen, busy, onOpen
         }} />}
       </View>
       <View style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 3 }}>
-        <Text numberOfLines={1} style={{
-          flexShrink: 1, minWidth: 0, fontSize: 13, lineHeight: 16,
+        <Text style={{
+          flexShrink: 1, minWidth: 0, fontSize: 13, lineHeight: 18,
           color: colors.foreground,
           fontWeight: hasAnyUnread || active || drawerOpen ? "700" : "500",
         }}>
@@ -191,11 +191,10 @@ function BotChip({ bot, hostId, theme, compact, active, drawerOpen, busy, onOpen
     <Pressable accessibilityRole="button"
       accessibilityLabel={`${drawerOpen ? "收起" : "展开"} ${bot.name} 的话题与操作${openCount > 0 ? `（${openCount} 个话题）` : ""}`}
       accessibilityState={{ expanded: drawerOpen }}
-      hitSlop={{ top: 4, bottom: 4, right: 4 }}
       onPress={onToggleDrawer}
       style={({ pressed }) => ({
         alignSelf: "stretch", flexDirection: "row", alignItems: "center", justifyContent: "center",
-        gap: 2, flexShrink: 0,
+        gap: 4, flexShrink: 0, minWidth: 44, minHeight: 44,
         paddingHorizontal: openCount > 1 ? 6 : 5,
         borderLeftWidth: 1, borderLeftColor: alphaHex(colors.border, 0.5),
         backgroundColor: pressed || drawerOpen ? alphaHex(colors.accent, drawerOpen ? 0.14 : 0.08) : "transparent",
@@ -211,7 +210,7 @@ function BotChip({ bot, hostId, theme, compact, active, drawerOpen, busy, onOpen
 }
 
 function BotTopicDrawer({
-  bot, hostId, theme, compact, activeAgentId, botIsActive, creating, opening,
+  bot, hostId, theme, compact, activeAgentId, botIsActive, opening,
   onOpenTopic, onCreateTopic, onEdit, onClose,
 }: {
   bot: BotRecord;
@@ -220,17 +219,15 @@ function BotTopicDrawer({
   compact?: boolean;
   activeAgentId?: string | null;
   botIsActive: boolean;
-  creating: boolean;
   opening: boolean;
   onOpenTopic(thread: BotThreadRef): void;
-  onCreateTopic(): void;
+  onCreateTopic?: () => void;
   onEdit(): void;
   onClose(): void;
 }) {
   const openThreads = getOpenBotThreads(bot);
-  const canCreateTopic = !creating && !opening && openThreads.length < BOT_MAX_OPEN_THREADS;
+  const canCreateTopic = !opening && !!onCreateTopic;
   const { colors } = theme;
-  const iconButtonSize = compact ? 28 : 24;
 
   return <View style={{
     marginTop: 6, borderRadius: radius.medium,
@@ -245,7 +242,7 @@ function BotTopicDrawer({
       <BotAvatar bot={bot} size={20} />
       <View style={{ flex: 1, minWidth: 0 }}>
         <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
-          <Text numberOfLines={1} style={{
+          <Text style={{
             color: colors.foreground, fontSize: font.small, fontWeight: "700", flexShrink: 1,
           }}>
             {bot.name}
@@ -262,32 +259,28 @@ function BotTopicDrawer({
           {bot.roleTitle}
         </Text> : null}
       </View>
-      <View style={{ flexDirection: "row", alignItems: "center", gap: 2, flexShrink: 0 }}>
+      <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexShrink: 0 }}>
         <Pressable accessibilityRole="button"
           accessibilityLabel={`为 ${bot.name} 新建话题`}
-          accessibilityState={{ busy: creating, disabled: !canCreateTopic }}
+          accessibilityState={{ disabled: !canCreateTopic }}
           disabled={!canCreateTopic}
-          hitSlop={4}
           onPress={onCreateTopic}
           style={({ pressed }) => ({
             flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 3,
-            minWidth: iconButtonSize, height: iconButtonSize,
+            minWidth: 44, minHeight: 44,
             paddingHorizontal: compact ? 0 : 7,
             borderRadius: radius.small,
             backgroundColor: pressed ? colors.surface0 : colors.surface2,
             opacity: canCreateTopic ? 1 : 0.45,
           })}>
-          {creating
-            ? <ActivityIndicator size="small" color={colors.accent} />
-            : <Icon name="Plus" size={12} color={colors.foreground} />}
+          <Icon name="Plus" size={12} color={colors.foreground} />
           {!compact && <Text style={{ fontSize: 11, fontWeight: "600", color: colors.foreground }}>新话题</Text>}
         </Pressable>
         <Pressable accessibilityRole="button"
           accessibilityLabel={`编辑 ${bot.name}`}
-          hitSlop={4}
           onPress={onEdit}
           style={({ pressed }) => ({
-            width: iconButtonSize, height: iconButtonSize, borderRadius: radius.small,
+            width: 44, height: 44, borderRadius: radius.small,
             alignItems: "center", justifyContent: "center",
             backgroundColor: pressed ? colors.surface2 : "transparent",
           })}>
@@ -295,10 +288,9 @@ function BotTopicDrawer({
         </Pressable>
         <Pressable accessibilityRole="button"
           accessibilityLabel={`收起 ${bot.name} 的话题面板`}
-          hitSlop={4}
           onPress={onClose}
           style={({ pressed }) => ({
-            width: iconButtonSize, height: iconButtonSize, borderRadius: radius.small,
+            width: 44, height: 44, borderRadius: radius.small,
             alignItems: "center", justifyContent: "center",
             backgroundColor: pressed ? colors.surface2 : "transparent",
           })}>
@@ -317,7 +309,7 @@ function BotTopicDrawer({
           fontSize: font.small, color: colors.foregroundMuted,
           paddingHorizontal: 8, paddingVertical: 6,
         }}>
-          暂无已打开话题，点击「新话题」或直接点击 Bot 开始会话。
+          {compact ? "暂无已打开话题，点击 + 或 Bot 开始会话。" : "暂无已打开话题，点击「新话题」或 Bot 开始会话。"}
         </Text>
       )}
     </View>
@@ -340,7 +332,7 @@ function BotRow({ bot, hostId, theme, onOpen, onEdit, busy, trailing }: {
       accessibilityState={{ busy, disabled: !onOpen || busy }}
       disabled={!onOpen || busy} onPress={onOpen}
       style={({ pressed }) => ({
-        flex: 1, minWidth: 0, minHeight: 40, flexDirection: "row", alignItems: "center",
+        flex: 1, minWidth: 0, minHeight: 44, flexDirection: "row", alignItems: "center",
         borderRadius: radius.medium, gap: space.sm, paddingHorizontal: 6, paddingVertical: 4,
         backgroundColor: pressed ? colors.surface2 : "transparent",
         opacity: busy ? 0.55 : 1,
@@ -382,12 +374,13 @@ function BotRow({ bot, hostId, theme, onOpen, onEdit, busy, trailing }: {
 }
 
 export function BotsSection({
-  theme, store, open, openScreen, management, compact, showDivider, searchQuery,
+  theme, store, open, openScreen, openDraft, management, compact, showDivider, searchQuery,
   collapsed: controlledCollapsed, onToggleCollapsed, activeAgentId,
 }: {
   theme: PluginTheme; store: Bots; open?: Open;
-  openScreen?: (input: PluginOpenScreenInput) => void;
+  openScreen?: BotLauncher["openScreen"];
   workspaceLayout?: WorkspaceLayout;
+  openDraft?: import("./launch").BotLauncher["openDraft"];
   management?: { action?: string; agentId?: string; openSettings(): void };
   compact?: boolean;
   showDivider?: boolean;
@@ -396,15 +389,13 @@ export function BotsSection({
   onToggleCollapsed?: () => void;
   activeAgentId?: string | null;
 }) {
-  const toast = useToast();
   const [editor, setEditor] = useState<Editor>(
     management?.action === "create" || management?.action === "adopt" ? { kind: management.action } : null,
   );
   const [localCollapsed, setLocalCollapsed] = useState(false);
   const [expandedBotId, setExpandedBotId] = useState<string | null>(null);
   const [opening, setOpening] = useState<string | null>(null);
-  const [creating, setCreating] = useState<string | null>(null);
-  const creatingLock = useRef(false);
+  const [wideBotGrid, setWideBotGrid] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const bot = editor?.kind === "edit" ? store.bots.find((entry) => entry.id === editor.id) : undefined;
   const close = () => setEditor(null);
@@ -424,11 +415,18 @@ export function BotsSection({
 
   async function openBot(id: string) {
     if (!hostId || !open || opening) return;
+    const target = store.bots.find(entry => entry.id === id);
+    if (!target) return;
+    if (!target.activeAgentId && !getOpenBotThreads(target).length && openDraft) {
+      openDraft(hostId, id, target.runtime);
+      return;
+    }
     setError(null);
     setOpening(id);
     try {
-      const result = await store.ensure({ id });
-      openBotThread(result, hostId, open);
+      const result = await store.findAgent({ id });
+      if (result) openBotThread(result, hostId, open);
+      else openDraft?.(hostId, id, target.runtime);
     } catch (failure) {
       setError(formatBotRpcError(failure, "无法打开 Bot 会话"));
     } finally {
@@ -436,30 +434,9 @@ export function BotsSection({
     }
   }
 
-  async function createAndOpenTopic(id: string) {
-    if (!hostId || creatingLock.current || opening) return;
-    creatingLock.current = true;
-    setError(null);
-    setCreating(id);
-    let created: { agentId: string; workspaceId: string };
-    try {
-      created = await store.createThread({ id });
-    } catch (failure) {
-      setError(formatBotRpcError(failure, "创建新话题失败"));
-      return;
-    } finally {
-      creatingLock.current = false;
-      setCreating(null);
-    }
-    if (!open) {
-      toast.show("话题已创建", { variant: "success" });
-      return;
-    }
-    try {
-      openBotThread(created, hostId, open);
-    } catch {
-      toast.show("话题已创建，请从列表中打开", { variant: "warning" });
-    }
+  function openTopicDraft(id: string) {
+    const target = store.bots.find(entry => entry.id === id);
+    if (target && hostId) openDraft?.(hostId, id, target.runtime);
   }
 
   const term = (searchQuery ?? "").trim().toLowerCase();
@@ -475,7 +452,7 @@ export function BotsSection({
   const expandedBot = resolvedExpandedBotId
     ? visibleBots.find((entry) => entry.id === resolvedExpandedBotId) ?? null
     : null;
-  const gridRows = chunkBotGridRows(visibleBots, 2);
+  const gridRows = chunkBotGridRows(visibleBots, wideBotGrid ? 2 : 1);
 
   if (isSearching && visibleBots.length === 0) return null;
 
@@ -535,7 +512,7 @@ export function BotsSection({
         <Icon name="UserPlus" size={13} color={colors.foregroundMuted} />
       </Pressable>
       {openScreen && <Pressable accessibilityRole="button" accessibilityLabel="打开 Bot 管理台" hitSlop={4}
-        onPress={() => openScreen({ screenId: BOTS_SCREEN_ID })}
+        onPress={event => openScreen({ screenId: BOTS_SCREEN_ID }, event.currentTarget)}
         style={({ pressed }) => ({
           width: 24, height: 24, borderRadius: radius.small, alignItems: "center", justifyContent: "center",
           backgroundColor: pressed ? colors.surface2 : "transparent",
@@ -560,34 +537,29 @@ export function BotsSection({
         : <Text style={{ color: colors.foregroundMuted, fontSize: font.small, paddingHorizontal: 6, paddingVertical: 4 }}>
           暂无 Bot
         </Text>)}
-      {hostId && (management ? visibleBots.map((entry) => {
-        const openThreads = getOpenBotThreads(entry);
-        return (
+      {hostId && (management ? visibleBots.map((entry) => (
           <Card key={entry.id} theme={theme} compact style={{ borderWidth: 1, borderColor: colors.border }}>
             <BotRow bot={entry} hostId={hostId} theme={theme} busy={opening === entry.id}
               onOpen={() => void openBot(entry.id)} />
-            <View style={{ ...row, flexWrap: "wrap", justifyContent: "flex-end", gap: 6 }}>
-              <Button theme={theme} label="新话题" icon="Plus" size="sm"
-                busy={creating === entry.id}
-                disabled={creating !== null || opening === entry.id || openThreads.length >= BOT_MAX_OPEN_THREADS}
-                onPress={() => void createAndOpenTopic(entry.id)} />
-              <Button theme={theme} label="编辑" variant="ghost" icon="Pencil" size="sm"
+            <View style={{ ...row, flexWrap: "wrap", justifyContent: "flex-end", gap: 8 }}>
+              <Button theme={theme} label="新话题" icon="Plus" accessibilityLabel={`为 ${entry.name} 新建话题`}
+                disabled={!openDraft || opening === entry.id}
+                onPress={() => openTopicDraft(entry.id)} />
+              <Button theme={theme} label="编辑" variant="ghost" icon="Pencil"
                 accessibilityLabel={`编辑 ${entry.name}`} onPress={() => setEditor({ kind: "edit", id: entry.id })} />
             </View>
           </Card>
-        );
-      }) : visibleBots.length > 0 ? (
+      )) : visibleBots.length > 0 ? (
         <View>
-          <View style={{ gap: 6 }}>
+          <View style={{ gap: 8 }} onLayout={({ nativeEvent }) => setWideBotGrid(nativeEvent.layout.width >= 376)}>
             {gridRows.map((pair) => (
-              <View key={pair.map((entry) => entry.id).join(":")} style={{ flexDirection: "row", gap: 6 }}>
+              <View key={pair.map((entry) => entry.id).join(":")} style={{ flexDirection: "row", gap: 8 }}>
                 {pair.map((entry) => (
                   <BotChip
                     key={entry.id}
                     bot={entry}
                     hostId={hostId}
                     theme={theme}
-                    compact={compact}
                     active={entry.id === activeBotId}
                     drawerOpen={entry.id === resolvedExpandedBotId}
                     busy={opening === entry.id}
@@ -595,7 +567,6 @@ export function BotsSection({
                     onToggleDrawer={() => setExpandedBotId((current) => toggleExpandedBotId(current, entry.id))}
                   />
                 ))}
-                {pair.length === 1 && <View style={{ flex: 1 }} />}
               </View>
             ))}
           </View>
@@ -607,10 +578,9 @@ export function BotsSection({
               compact={compact}
               activeAgentId={activeAgentId}
               botIsActive={expandedBot.id === activeBotId}
-              creating={creating === expandedBot.id}
               opening={opening === expandedBot.id}
               onOpenTopic={openTopic}
-              onCreateTopic={() => void createAndOpenTopic(expandedBot.id)}
+              onCreateTopic={openDraft && (() => openTopicDraft(expandedBot.id))}
               onEdit={() => setEditor({ kind: "edit", id: expandedBot.id })}
               onClose={() => setExpandedBotId(null)}
             />

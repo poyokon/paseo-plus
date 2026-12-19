@@ -2,10 +2,24 @@ import { lstat, mkdir, open, stat } from "node:fs/promises";
 import { constants, type BigIntStats } from "node:fs";
 import { isAbsolute, join, parse, relative, resolve, sep } from "node:path";
 import { z } from "zod";
-import { botIdSchema, botRecordSchema, botMemoryListSchema, type BotMemoryItem, type BotRecord } from "../../shared/bots";
+import { botIdSchema, botRecordSchema, botRuntimeSchema, botMemoryListSchema, type BotMemoryItem, type BotRecord } from "../../shared/bots";
 import { pluginDataDir, pluginDataFile, writeJsonAtomic, writeTextAtomic } from "../data-dir";
 
-const fileSchema = z.object({ version: z.literal(1), bots: z.array(botRecordSchema) }).refine(({ bots }) => {
+const draftReceiptSchema = z.object({
+  hostId: z.string(),
+  agentId: z.string(),
+  runtime: botRuntimeSchema,
+  workspaceId: z.string().optional(),
+  submission: z.string(),
+  state: z.enum(["creating", "ready", "sending", "sent"]),
+});
+export type DraftReceipt = z.infer<typeof draftReceiptSchema>;
+const storedBotSchema = botRecordSchema.extend({
+  draftReceipts: z.record(botIdSchema, draftReceiptSchema).optional(),
+});
+export type StoredBot = z.infer<typeof storedBotSchema>;
+
+const fileSchema = z.object({ version: z.literal(1), bots: z.array(storedBotSchema) }).refine(({ bots }) => {
   const ids = new Set<string>();
   const owners = new Map<string, string>();
   for (const bot of bots) {
@@ -60,7 +74,7 @@ export class BotStore {
     this.root = root;
   }
 
-  async read(): Promise<BotRecord[]> {
+  async read(): Promise<StoredBot[]> {
     let info: BigIntStats;
     try {
       info = await stat(this.file, { bigint: true });
@@ -101,7 +115,7 @@ export class BotStore {
   }
 
   transaction<T>(
-    edit: (bots: BotRecord[]) => Promise<T> | T,
+    edit: (bots: StoredBot[]) => Promise<T> | T,
     rollback?: () => Promise<void>,
   ): Promise<T> {
     const operation = this.tail.then(async () => {
@@ -127,7 +141,7 @@ export class BotStore {
       if (next) {
         for (const listener of this.listeners) {
           try {
-            listener(next.bots);
+            listener(next.bots.map((bot) => botRecordSchema.parse(bot)));
           } catch {
             console.warn("[bots] 无法通知 Bot 数据订阅者");
           }

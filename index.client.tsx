@@ -358,8 +358,8 @@ export default function contribute(client: PluginClientContext) {
       openScreen({ screenId: WORKTREES_SCREEN_ID });
     },
   });
-  const openBotsScreen: typeof client.openScreen = (input) => client.openScreen(input);
-  const launcher = createBotLauncher(openBotsScreen);
+  const launcher = createBotLauncher(input => client.openScreen(input));
+  const openBotsScreen = launcher.openScreen;
   const removeBotShortcuts = client.addNewWorkspaceItem({
     id: "bot-shortcuts", Component: props => <BotShortcuts {...props} launcher={launcher} />,
   });
@@ -371,32 +371,32 @@ export default function contribute(client: PluginClientContext) {
     id: "bots", title: "Bots", icon: "Bot", Component: BotsSettingsScreen,
   });
   const removeBotsScreen = client.addScreen({ id: BOTS_SCREEN_ID, title: "Bots",
-    Component: withFactoryStore(client, (props: Omit<Parameters<typeof BotsScreen>[0], "openScreen" | "openSettings" | "workspaceLayout">) =>
-      <BotsScreen {...props} launcher={launcher} openScreen={openBotsScreen} openSettings={(id) => client.openSettings(id)}
+    Component: withFactoryStore(client, (props: Omit<Parameters<typeof BotsScreen>[0], "openScreen" | "openSettings" | "workspaceLayout" | "composers">) =>
+      <BotsScreen {...props} composers={selector => client.composers(selector)} launcher={launcher} openScreen={openBotsScreen} openSettings={(id) => client.openSettings(id)}
         workspaceLayout={botWorkspaceLayout} />) });
   const removeBotProfile = client.addAgentPanel({
     id: "bots-profile", title: "Bot 档案", icon: "Bot",
-    Component: withFactoryStore(client, (props: Omit<Parameters<typeof BotAgentPanel>[0], "openScreen" | "workspaceLayout">) =>
-      <BotAgentPanel {...props} openScreen={openBotsScreen} workspaceLayout={botWorkspaceLayout} />),
+    Component: withFactoryStore(client, (props: Omit<Parameters<typeof BotAgentPanel>[0], "openScreen" | "workspaceLayout" | "openDraft">) =>
+      <BotAgentPanel {...props} openDraft={launcher.openDraft} openScreen={openBotsScreen} workspaceLayout={botWorkspaceLayout} />),
   });
   const removeCreateBotCommand = client.addCommandCenterItem({
     id: "bots-create", title: "新建 Bot", icon: "Plus", context: "global",
-    onSelect: ({ openScreen }) => openScreen({ screenId: BOTS_SCREEN_ID, params: { action: "create" } }),
+    onSelect: () => openBotsScreen({ screenId: BOTS_SCREEN_ID, params: { action: "create" } }),
   });
   const removeAdoptBotCommand = client.addCommandCenterItem({
     id: "bots-adopt-current", title: "收编当前会话为 Bot", icon: "Sparkles", context: "agent",
-    onSelect: ({ openScreen, agent }) => openScreen({ screenId: BOTS_SCREEN_ID, params: { action: "adopt", agentId: agent.id } }),
+    onSelect: ({ agent }) => openBotsScreen({ screenId: BOTS_SCREEN_ID, params: { action: "adopt", agentId: agent.id } }),
   });
   const removeManageBotsCommand = client.addCommandCenterItem({
     id: "bots-manage", title: "管理 Bots", icon: "ListChecks", context: "global",
-    onSelect: ({ openScreen }) => openScreen({ screenId: BOTS_SCREEN_ID }),
+    onSelect: () => openBotsScreen({ screenId: BOTS_SCREEN_ID }),
   });
   const FactoryGroupedSidebarView = withFactoryStore(client, GroupedSidebarView);
   const removeGroupedSidebarView = client.addSidebarView({
     id: SIDEBAR_VIEW_ID,
     title: "分组折叠项目视图",
     description: "按名称前缀或目录路径多级递归分组折叠，提供未读、待处理、运行中、工厂任务、工厂执行中、最近与置顶分区，支持快捷归档与实时搜索。",
-    Component: (props) => <FactoryGroupedSidebarView {...props} openScreen={openBotsScreen} />,
+    Component: (props) => <FactoryGroupedSidebarView {...props} openBotDraft={launcher.openDraft} openScreen={openBotsScreen} />,
   });
   const removeLiveSpeedCommand = client.addCommandCenterItem({
     id: "open-live-speed",

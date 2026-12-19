@@ -1,7 +1,7 @@
 import { usePaseo, useRpc, useSubscription } from "@getpaseo/plugin/client";
 import { useMemo, useState } from "react";
 import {
-  adoptBotAgentRpc, closeBotThreadRpc, createBotRpc, createBotThreadRpc, deleteBotRpc, ensureBotAgentRpc,
+  adoptBotAgentRpc, closeBotThreadRpc, commitBotDraftRpc, createBotRpc, deleteBotRpc, findBotAgentRpc,
   handoffBotThreadRpc, readBotHandoffRpc, renameBotThreadRpc, selectBotThreadRpc, updateBotRpc,
   watchBotsSubscription, type BotRecord,
 } from "../../shared/bots";
@@ -26,8 +26,8 @@ export function useBots() {
     adopt: useRpc(adoptBotAgentRpc),
     handoff: useRpc(handoffBotThreadRpc),
     readHandoff: useRpc(readBotHandoffRpc),
-    ensure: useRpc(ensureBotAgentRpc),
-    createThread: useRpc(createBotThreadRpc),
+    findAgent: useRpc(findBotAgentRpc),
+    commitDraft: useRpc(commitBotDraftRpc),
     selectThread: useRpc(selectBotThreadRpc),
     closeThread: useRpc(closeBotThreadRpc),
     renameThread: useRpc(renameBotThreadRpc),

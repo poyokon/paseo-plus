@@ -1,3 +1,4 @@
+import { normalizeProviderId } from "../../shared/bots";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 
 type Paseo = PluginHandlerContext["paseo"];
@@ -23,7 +24,7 @@ function fetchProviders(paseo: Paseo) {
 
 export async function ensureProviderConfigured(paseo: Paseo, rawProvider: string): Promise<void> {
   if (typeof paseo.providers?.snapshot !== "function") return;
-  const provider = rawProvider.split("/")[0];
+  const provider = normalizeProviderId(rawProvider);
   const isConfigured = (entries: ProviderEntries) => {
     const entry = entries.find((item) => item.provider === provider);
     return entry && entry.enabled !== false && entry.status !== "unavailable";

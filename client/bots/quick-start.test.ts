@@ -5,6 +5,7 @@ import { registerLocalTs } from "../../test-support/local-ts.mjs";
 const loader = registerLocalTs();
 const { compileTsx, createTestRenderer, findAll, collectText } = await import("../../test-support/component-renderer");
 const uiTokens = await import("../ui/tokens");
+const shared = await import("../../shared/bots");
 const launch = await import("./launch");
 const model = await import("./model");
 loader.deregister();
@@ -19,10 +20,10 @@ function renderBotPicker(compact: boolean, composer = false) {
   const calls: string[] = [];
   const draft = { context: "new-workspace", prompt: "Desktop draft", setPrompt: (text: string) => { draft.prompt = text; } };
   const transport = { async send(text: string) { calls.push(text); } };
-  const launcher = { open(id: string) { calls.push("open:" + id); } };
-  const store = { error: "", async ensure({ id }: { id: string }) { calls.push("ensure:" + id); return { agentId: id }; }, hostId: "host", bots: [
-    { id: "a", name: "Avery", roleTitle: "Design" },
-    { id: "b", name: "Blair", roleTitle: "Engineering" },
+  const launcher = { getActive: () => undefined, recoveries: () => [], open(id: string) { calls.push("open:" + id); } };
+  const store = { error: "", async findAgent({ id }: { id: string }) { calls.push("ensure:" + id); return { agentId: id }; }, hostId: "host", bots: [
+    { id: "a", name: "Avery", roleTitle: "Design", activeAgentId: "a" },
+    { id: "b", name: "Blair", roleTitle: "Engineering", activeAgentId: "b" },
   ] };
   let cleanup: (() => void) | undefined;
   const modules: Record<string, unknown> = {
@@ -42,6 +43,7 @@ function renderBotPicker(compact: boolean, composer = false) {
     "./model": model,
     "./store": { useBots: () => store },
     "./launch": launch,
+    "../../shared/bots": shared,
   };
   loadBotPicker(entry, id => modules[id]);
   renderer.render({ type: composer ? entry.BotComposer : entry.BotShortcuts, key: null,
