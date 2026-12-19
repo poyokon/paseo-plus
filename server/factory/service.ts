@@ -30,7 +30,6 @@ export function registerFactory(server: PluginServerContext, options?: { bots?: 
   const settings = server.registerSettings(factorySettings);
   const runner = new FactoryRunner({
     bots: options?.bots,
-    notifications: server.notifications,
     async settings() {
       const state = await settings.read();
       if (state.status !== "ready") {

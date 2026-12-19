@@ -22,6 +22,7 @@ import type {
 
 const loader = registerLocalTs();
 
+const { BOT_ID_METADATA_KEY } = await import("../../shared/bots");
 const { FACTORY_RUN_LABEL, FACTORY_SLOT_LABEL, FactoryStopAtSchema: SharedFactoryStopAtSchema } = await import(
   "../../shared/factory"
 );
@@ -923,7 +924,7 @@ describe("createFactoryOpenHook slot-scoped tool injection", () => {
     assert.equal(second, undefined);
   });
 
-  test("injects 6 chat-level Autopilot tools into normal user sessions while skipping background and history opens", async () => {
+  test("injects 6 chat-level Autopilot tools only into Bot sessions while skipping non-Bot, background, and history opens", async () => {
     const launchCalls: FactoryLaunchAutopilotParams[] = [];
     const statusCalls: Array<string | undefined> = [];
     const stagingCalls: Array<{ runId: string; stagingEnvId?: string; repoId?: string }> = [];
@@ -1061,8 +1062,21 @@ describe("createFactoryOpenHook slot-scoped tool injection", () => {
       "History opens must not receive chat-level Autopilot tools",
     );
 
+    assert.equal(
+      await hook({ request: makeOpenRequest({ background: false, purpose: "interactive", labels: {}, metadata: {} }) }, ctx),
+      undefined,
+      "Non-Bot interactive sessions must not receive chat-level Autopilot tools",
+    );
+
     const injected = await hook(
-      { request: makeOpenRequest({ background: false, purpose: "interactive", labels: {} }) },
+      {
+        request: makeOpenRequest({
+          background: false,
+          purpose: "interactive",
+          labels: {},
+          metadata: { [BOT_ID_METADATA_KEY]: "bot-lead" },
+        }),
+      },
       ctx,
     );
     assert.ok(injected);
@@ -1085,6 +1099,7 @@ describe("createFactoryOpenHook slot-scoped tool injection", () => {
           background: false,
           purpose: "interactive",
           labels: {},
+          metadata: { [BOT_ID_METADATA_KEY]: "bot-lead" },
           tools: injected.tools,
           appendSystemPrompt: injected.appendSystemPrompt,
         }),
@@ -1589,16 +1604,17 @@ describe("createFactoryOpenHook slot-scoped tool injection", () => {
     const ctx = makeHookContext();
 
     const excludedCases: OpenRequestOverrides[] = [
-      { background: true, labels: {} },
-      { background: false, purpose: "history", labels: {} },
-      { background: false, parentAgentId: "lead-1", labels: {} },
-      { background: false, labels: { "paseo.parent-agent-id": "lead-1" } },
-      { background: false, labels: { "paseo.parent-server-id": "srv-1" } },
-      { background: false, labels: { "paseo-team-manager.role": "worker" } },
-      { background: false, labels: { "paseo.schedule-id": "sched-1" } },
-      { background: false, labels: { "paseo.schedule-run": "run-1" } },
-      { background: false, labels: { "observatory.role": "auditor" } },
-      { background: false, capabilities: { appendSystemPrompt: false }, labels: {} },
+      { background: false, purpose: "interactive", capabilities: { appendSystemPrompt: true }, labels: {}, metadata: {} },
+      { background: true, labels: {}, metadata: { [BOT_ID_METADATA_KEY]: "bot-1" } },
+      { background: false, purpose: "history", labels: {}, metadata: { [BOT_ID_METADATA_KEY]: "bot-1" } },
+      { background: false, parentAgentId: "lead-1", labels: {}, metadata: { [BOT_ID_METADATA_KEY]: "bot-1" } },
+      { background: false, labels: { "paseo.parent-agent-id": "lead-1" }, metadata: { [BOT_ID_METADATA_KEY]: "bot-1" } },
+      { background: false, labels: { "paseo.parent-server-id": "srv-1" }, metadata: { [BOT_ID_METADATA_KEY]: "bot-1" } },
+      { background: false, labels: { "paseo-team-manager.role": "worker" }, metadata: { [BOT_ID_METADATA_KEY]: "bot-1" } },
+      { background: false, labels: { "paseo.schedule-id": "sched-1" }, metadata: { [BOT_ID_METADATA_KEY]: "bot-1" } },
+      { background: false, labels: { "paseo.schedule-run": "run-1" }, metadata: { [BOT_ID_METADATA_KEY]: "bot-1" } },
+      { background: false, labels: { "observatory.role": "auditor" }, metadata: { [BOT_ID_METADATA_KEY]: "bot-1" } },
+      { background: false, capabilities: { appendSystemPrompt: false }, labels: {}, metadata: { [BOT_ID_METADATA_KEY]: "bot-1" } },
     ];
 
     for (const overrides of excludedCases) {
@@ -1634,19 +1650,97 @@ describe("createFactoryOpenHook slot-scoped tool injection", () => {
       ),
     );
 
-    const normalLead = await hook(
+    const botLead = await hook(
       {
         request: makeOpenRequest({
           background: false,
           purpose: "interactive",
           capabilities: { appendSystemPrompt: true },
           labels: {},
+          metadata: { [BOT_ID_METADATA_KEY]: "bot-1" },
         }),
       },
       ctx,
     );
-    assert.ok(normalLead);
-    assert.equal(normalLead.tools.length, 6);
+    assert.ok(botLead);
+    assert.equal(botLead.tools.length, 6);
+  });
+
+  test("createFactoryOpenHook verifies registered Bot existence and skips deleted Bots or ended threads", async () => {
+    const { handlers } = makeRecordingHandlers();
+    const botRecord = {
+      id: "bot-real",
+      threads: [
+        { agentId: "thread-open", workspaceId: "ws-1", createdAt: "2026-12-18T10:00:00.000Z", endedAt: null },
+        { agentId: "thread-ended", workspaceId: "ws-2", createdAt: "2026-12-18T10:00:00.000Z", endedAt: "2026-12-18T11:00:00.000Z" },
+      ],
+    } as never;
+    handlers.autopilot = {
+      onLaunchAutopilot: async () => ({ id: "r1" }) as never,
+      onGetStatus: async () => [],
+      onDeployStaging: async () => ({
+        run: { id: "r1" } as never,
+        deployment: { status: "ready", source: "remote-docker", url: null, note: null, updatedAt: "2026-12-18T10:00:00.000Z" },
+      }),
+      onListDockerEnvs: async () => [],
+    };
+    handlers.bots = {
+      autonomy: {
+        getAutomatedTurn: () => undefined,
+      } as never,
+      resolveBotById: async (botId) => (botId === "bot-real" ? botRecord : undefined),
+      resolveBotForAgent: async () => undefined,
+      resolveActiveAgentForBot: async () => undefined,
+    };
+
+    const hook = createFactoryOpenHook(handlers);
+    const ctx = makeHookContext();
+
+    assert.equal(
+      await hook({
+        request: makeOpenRequest({
+          agentId: "thread-new",
+          background: false,
+          purpose: "interactive",
+          metadata: { [BOT_ID_METADATA_KEY]: "bot-deleted" },
+        }),
+      }, ctx),
+      undefined,
+    );
+    assert.equal(
+      await hook({
+        request: makeOpenRequest({
+          agentId: "thread-ended",
+          background: false,
+          purpose: "interactive",
+          metadata: { [BOT_ID_METADATA_KEY]: "bot-real" },
+        }),
+      }, ctx),
+      undefined,
+    );
+
+    const newThread = await hook({
+      request: makeOpenRequest({
+        agentId: "thread-brand-new",
+        background: false,
+        purpose: "interactive",
+        metadata: { [BOT_ID_METADATA_KEY]: "bot-real" },
+      }),
+    }, ctx);
+    assert.ok(newThread);
+    assert.equal(newThread.tools.length, 6);
+    assert.ok(newThread.appendSystemPrompt?.some((chunk) => chunk.includes("Bot-specific internal authorization")));
+
+    const openThread = await hook({
+      request: makeOpenRequest({
+        agentId: "thread-open",
+        background: false,
+        purpose: "interactive",
+        metadata: { [BOT_ID_METADATA_KEY]: "bot-real" },
+      }),
+    }, ctx);
+    assert.ok(openThread);
+    assert.equal(openThread.tools.length, 6);
   });
 
   test("factory_autopilot_status paginates within authorized scopedRuns using offset and skips pagination for single-run queries", async () => {

@@ -828,6 +828,8 @@ test("agent.archive.after marks matching thread ended and promotes next open thr
   t.after(registration);
 
   const bot = await service.create(draft);
+  assert.equal((await registration.bridge.resolveBotById?.(bot.id))?.id, bot.id);
+  assert.equal(await registration.bridge.resolveBotById?.("missing-bot"), undefined);
   const a = await service.createThread({ id: bot.id, title: "A" }, paseo);
   const b = await service.createThread({ id: bot.id, title: "B" }, paseo);
 

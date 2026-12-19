@@ -964,6 +964,7 @@ export function registerBots(server: PluginServerContext, store = new BotStore()
   const removePrompt = registerBotPrompt(server, () => store.read(), (id, file) => store.readHandoff(id, file),
     (id) => store.readMemory(id));
   const bridge: FactoryBotsBridge = {
+    resolveBotById: async (botId) => (await store.read()).find((bot) => bot.id === botId),
     resolveBotForAgent: async (agentId) => (await store.read()).find((bot) => isActiveBotAgent(bot, agentId)),
     resolveActiveAgentForBot: async (botId) => (await store.read()).find(
       (bot) => bot.id === botId && (bot.activeAgentId || getOpenBotThreads(bot).length > 0),

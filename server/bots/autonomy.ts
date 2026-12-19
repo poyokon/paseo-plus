@@ -108,6 +108,7 @@ export function evaluateBotToolAction(bot: Pick<BotRecord, "autonomy">, toolName
 }
 
 export interface FactoryBotsBridge {
+  resolveBotById?(botId: string): Promise<BotRecord | undefined>;
   resolveBotForAgent(agentId: string): Promise<BotRecord | undefined>;
   resolveActiveAgentForBot(botId: string): Promise<BotRecord | undefined>;
   resolveTargetAgentForRun?(botId: string, originAgentId?: string | null): Promise<{ bot: BotRecord; agentId: string } | undefined>;

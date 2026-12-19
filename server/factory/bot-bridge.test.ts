@@ -597,3 +597,49 @@ test("notification routing prefers originAgentId when open and falls back to act
   assert.deepEqual(hookSent, ["topic-b"]);
   assert.deepEqual(hookCalls[0], [bot.id, "topic-a"]);
 });
+
+test("all 6 autopilot tools reject non-Bot and excluded callers when Bot bridge is active", async () => {
+  const autonomy = createBotAutonomy();
+  const runner = new FactoryRunner({ settings: async () => DEFAULT_FACTORY_SETTINGS });
+  const handlers = runner.getToolHandlers();
+  let calls = 0;
+  handlers.bots = {
+    autonomy,
+    resolveBotById: async () => undefined,
+    resolveBotForAgent: async () => undefined,
+    resolveActiveAgentForBot: async () => undefined,
+  };
+  handlers.autopilot = {
+    onLaunchAutopilot: async () => { calls++; return makeRun("r", "human"); },
+    onGetStatus: async () => { calls++; return []; },
+    onDeployStaging: async () => { calls++; throw new Error("unexpected"); },
+    onListDockerEnvs: async () => { calls++; return []; },
+    onConversationAction: async () => { calls++; return makeRun("r", "human"); },
+    onArchiveRuns: async () => { calls++; return { archivedIds: [], skippedIds: [], skipped: [], runs: [] }; },
+  };
+  const tools = createFactoryTools(handlers).autopilotTools;
+  const invoke = (tool: string, input: unknown, agent: Record<string, unknown>) =>
+    tools.find(({ name }) => name === tool)!.execute(input, { agent, paseo: {} } as unknown as AgentToolContext);
+
+  const launch = { title: "Build", requirement: "Build", planSummary: "Plan", steps: ["Work"], acceptance: ["Check"] };
+  const samples: Array<[string, unknown]> = [
+    ["factory_launch_autopilot", launch],
+    ["factory_autopilot_status", {}],
+    ["factory_deploy_staging", { runId: "r-1" }],
+    ["factory_list_docker_envs", {}],
+    ["factory_control", { runId: "r-1", expectedRevision: 1, action: "pause" }],
+    ["factory_archive_runs", { runIds: ["r-1"] }],
+  ];
+  for (const agent of [
+    { id: "human-1", workspaceId: "ws-human", metadata: {} },
+    { id: "bg-1", workspaceId: "ws-bg", background: true, metadata: { [BOT_ID_METADATA_KEY]: "bot" } },
+  ]) {
+    for (const [name, input] of samples) {
+      const res = await invoke(name, input, agent);
+      assert.equal(res.isError, true, `${name} must reject ${String(agent.id)}`);
+      assert.equal(res.text, "软件工厂工具仅向 Bot 活跃会话开放。");
+    }
+  }
+  assert.equal(calls, 0);
+  await runner.close();
+});
