@@ -903,7 +903,7 @@ test("archiveRuns finds historical worker sessions and checks their fresh owners
   assert.ok((await new FactoryStore(store.filePath).load())[0]?.archivedAt);
 });
 
-test("registerFactory never calls server.notifications.send and restricts open hook to Bot sessions", async () => {
+test("registerFactory never calls server.notifications.send and injects open hook for normal and active Bot sessions", async () => {
   const sent: unknown[] = [];
   const hooks = new Map<string, (input: unknown, context: unknown) => Promise<unknown>>();
   const server = {
@@ -950,12 +950,32 @@ test("registerFactory never calls server.notifications.send and restricts open h
     mcpServers: {},
   };
   const fakeCtx = { paseo: {} };
-  assert.equal(await openBefore({ request: baseRequest }, fakeCtx), undefined);
+  const normalInjected = await openBefore({ request: baseRequest }, fakeCtx) as {
+    tools?: unknown[];
+    appendSystemPrompt?: string[];
+  } | undefined;
+  assert.equal(normalInjected?.tools?.length, 7);
+  assert.equal(
+    normalInjected?.appendSystemPrompt?.some((chunk) => chunk.includes("Bot-specific internal authorization")),
+    false,
+  );
+  assert.equal(
+    await openBefore({ request: { ...baseRequest, background: true } }, fakeCtx),
+    undefined,
+  );
+  assert.equal(
+    await openBefore({ request: { ...baseRequest, metadata: { "paseo-plus.bot-id": "deleted-bot" } } }, fakeCtx),
+    undefined,
+  );
   const botInjected = await openBefore(
     { request: { ...baseRequest, metadata: { "paseo-plus.bot-id": "bot-1" } } },
     fakeCtx,
-  ) as { tools?: unknown[] } | undefined;
+  ) as { tools?: unknown[]; appendSystemPrompt?: string[] } | undefined;
   assert.equal(botInjected?.tools?.length, 7);
+  assert.equal(
+    botInjected?.appendSystemPrompt?.some((chunk) => chunk.includes("Bot-specific internal authorization")),
+    true,
+  );
   await registration();
   assert.deepEqual(sent, []);
 });

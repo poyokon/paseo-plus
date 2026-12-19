@@ -599,50 +599,187 @@ test("notification routing prefers originAgentId when open and falls back to act
   assert.deepEqual(hookCalls[0], [bot.id, "topic-a"]);
 });
 
-test("all 7 autopilot tools reject non-Bot and excluded callers when Bot bridge is active", async () => {
+test("all 7 autopilot tools allow normal interactive sessions while rejecting excluded and ended/deleted Bot callers and preserving Bot run isolation", async () => {
   const autonomy = createBotAutonomy();
   const runner = new FactoryRunner({ settings: async () => DEFAULT_FACTORY_SETTINGS });
   const handlers = runner.getToolHandlers();
-  let calls = 0;
+  const bot: BotRecord = {
+    ...draft,
+    activeAgentId: "bot-active",
+    activeWorkspaceId: "ws-bot-active",
+    threads: [
+      { agentId: "bot-active", workspaceId: "ws-bot-active", createdAt: now(), endedAt: null },
+      { agentId: "bot-ended", workspaceId: "ws-bot-ended", createdAt: now(), endedAt: now() },
+    ],
+  };
+  const humanRun = {
+    ...makeRun("r-human", "human-1"),
+    originWorkspaceId: "ws-human",
+    originBotId: null,
+    phase: "review" as const,
+    status: "ready" as const,
+  };
+  const humanDoneRun = {
+    ...makeRun("r-human-done", "human-1"),
+    originWorkspaceId: "ws-human",
+    originBotId: null,
+    phase: "done" as const,
+    status: "done" as const,
+  };
+  const botRun = {
+    ...makeRun("r-bot", "bot-active"),
+    originWorkspaceId: "ws-bot-active",
+    originBotId: bot.id,
+    phase: "review" as const,
+    status: "ready" as const,
+  };
+  const botDoneRun = {
+    ...makeRun("r-bot-done", "bot-active"),
+    originWorkspaceId: "ws-bot-active",
+    originBotId: bot.id,
+    phase: "done" as const,
+    status: "done" as const,
+  };
+  const allRuns = [humanRun, humanDoneRun, botRun, botDoneRun];
+  const calls: string[] = [];
+  const launches: Array<{ sourceAgentId: string; originBotId?: string }> = [];
+  const otherBot: BotRecord = {
+    ...draft,
+    id: "other-bot",
+    name: "Other Bot",
+    activeAgentId: "other-bot-active",
+    activeWorkspaceId: "ws-other-bot",
+    threads: [
+      { agentId: "other-bot-active", workspaceId: "ws-other-bot", createdAt: now(), endedAt: null },
+    ],
+  };
   handlers.bots = {
     autonomy,
-    resolveBotById: async () => undefined,
-    resolveBotForAgent: async () => undefined,
-    resolveActiveAgentForBot: async () => undefined,
+    resolveBotById: async (id) => (id === bot.id ? bot : id === otherBot.id ? otherBot : undefined),
+    resolveBotForAgent: async (id) =>
+      isActiveBotAgent(bot, id) ? bot : isActiveBotAgent(otherBot, id) ? otherBot : undefined,
+    resolveActiveAgentForBot: async (id) => (id === bot.id ? bot : id === otherBot.id ? otherBot : undefined),
   };
   handlers.autopilot = {
-    onLaunchAutopilot: async () => { calls++; return makeRun("r", "human"); },
-    onGetStatus: async () => { calls++; return []; },
-    onDeployStaging: async () => { calls++; throw new Error("unexpected"); },
-    onListDockerEnvs: async () => { calls++; return []; },
-    onConversationAction: async () => { calls++; return makeRun("r", "human"); },
-    onArchiveRuns: async () => { calls++; return { archivedIds: [], skippedIds: [], skipped: [], runs: [] }; },
-    onDiscardRuns: async () => { calls++; return { discardedIds: [], skippedIds: [], skipped: [], runs: [] }; },
+    onLaunchAutopilot: async (params) => {
+      calls.push("launch");
+      launches.push({ sourceAgentId: params.sourceAgentId, originBotId: params.originBotId });
+      return { ...humanRun, id: "r-launched" };
+    },
+    onGetStatus: async (runId) => {
+      calls.push("status");
+      return runId ? allRuns.filter((run) => run.id === runId) : allRuns;
+    },
+    onDeployStaging: async (runId) => {
+      calls.push("deploy");
+      return {
+        run: { ...humanRun, id: runId },
+        deployment: { status: "ready", source: "remote-docker", url: "https://staging.test", note: null, updatedAt: now() },
+      };
+    },
+    onListDockerEnvs: async () => { calls.push("envs"); return []; },
+    onConversationAction: async (input) => {
+      calls.push("control");
+      return { ...humanRun, id: input.runId, revision: input.expectedRevision + 1 };
+    },
+    onArchiveRuns: async (input) => {
+      calls.push("archive");
+      return { archivedIds: [...input.runIds], skippedIds: [], skipped: [], runs: [humanDoneRun] };
+    },
+    onInspectRunWorktrees: async (ids) => ids.map((runId) => ({ runId, worktreeStatus: "clean" as const })),
+    onDiscardRuns: async (input) => {
+      calls.push("discard");
+      return { discardedIds: [...input.runIds], skippedIds: [], skipped: [], runs: [humanRun] };
+    },
   };
   const tools = createFactoryTools(handlers).autopilotTools;
+  const paseo = {
+    agents: {
+      ref: () => ({
+        timeline: {
+          refetch: async () => ({ entries: [{ item: { type: "user_message", text: "请执行" } }] }),
+        },
+      }),
+    },
+  };
   const invoke = (tool: string, input: unknown, agent: Record<string, unknown>) =>
-    tools.find(({ name }) => name === tool)!.execute(input, { agent, paseo: {} } as unknown as AgentToolContext);
+    tools.find(({ name }) => name === tool)!.execute(input, { agent, paseo } as unknown as AgentToolContext);
 
   const launch = { title: "Build", requirement: "Build", planSummary: "Plan", steps: ["Work"], acceptance: ["Check"] };
   const samples: Array<[string, unknown]> = [
     ["factory_launch_autopilot", launch],
     ["factory_autopilot_status", {}],
-    ["factory_deploy_staging", { runId: "r-1" }],
+    ["factory_deploy_staging", { runId: humanRun.id }],
     ["factory_list_docker_envs", {}],
-    ["factory_control", { runId: "r-1", expectedRevision: 1, action: "pause" }],
-    ["factory_archive_runs", { runIds: ["r-1"] }],
-    ["factory_discard_runs", { runIds: ["r-1"] }],
+    ["factory_control", { runId: humanRun.id, expectedRevision: humanRun.revision, action: "pause" }],
+    ["factory_archive_runs", { runIds: [humanDoneRun.id] }],
+    ["factory_discard_runs", { runIds: [humanRun.id] }],
   ];
+
+  // Excluded sessions (both normal and Bot-bound) are rejected across all 7 tools.
   for (const agent of [
-    { id: "human-1", workspaceId: "ws-human", metadata: {} },
-    { id: "bg-1", workspaceId: "ws-bg", background: true, metadata: { [BOT_ID_METADATA_KEY]: "bot" } },
+    { id: "bg-human", workspaceId: "ws-bg", background: true, metadata: {} },
+    { id: "bg-bot", workspaceId: "ws-bg", background: true, metadata: { [BOT_ID_METADATA_KEY]: bot.id } },
+    { id: "sub-human", workspaceId: "ws-sub", parentAgentId: "human-1", metadata: {} },
   ]) {
     for (const [name, input] of samples) {
       const res = await invoke(name, input, agent);
-      assert.equal(res.isError, true, `${name} must reject ${String(agent.id)}`);
-      assert.equal(res.text, "软件工厂工具仅向 Bot 活跃会话开放。");
+      assert.equal(res.isError, true, `${name} must reject excluded caller ${String(agent.id)}`);
+      assert.equal(res.text, "当前后台或子会话不支持调用软件工厂工具。");
     }
   }
-  assert.equal(calls, 0);
+
+  // Ended Bot threads and deleted Bots are rejected across all 7 tools and never degrade to normal sessions.
+  for (const agent of [
+    { id: "bot-ended", workspaceId: "ws-bot-ended", metadata: { [BOT_ID_METADATA_KEY]: bot.id } },
+    { id: "ghost-agent", workspaceId: "ws-ghost", metadata: { [BOT_ID_METADATA_KEY]: "deleted-bot" } },
+  ]) {
+    for (const [name, input] of samples) {
+      const res = await invoke(name, input, agent);
+      assert.equal(res.isError, true, `${name} must reject stale Bot caller ${String(agent.id)}`);
+      assert.equal(res.text, "该话题已结束或无法确认归属，请通过该 Bot 的活跃话题重试。");
+    }
+  }
+  assert.deepEqual(calls, []);
+
+  // Normal interactive sessions succeed across all 7 tools and launch without originBotId.
+  const humanAgent = { id: "human-1", workspaceId: "ws-human", metadata: {} };
+  for (const [name, input] of samples) {
+    const res = await invoke(name, input, humanAgent);
+    assert.equal(res.isError, undefined, `${name} must allow normal interactive caller: ${res.text ?? ""}`);
+  }
+  assert.deepEqual(launches, [{ sourceAgentId: "human-1", originBotId: undefined }]);
+
+  // Normal interactive sessions see Bot runs read-only in waiting/terminal inventory (for quick panels),
+  // hide Bot runs in session scope, and stay blocked from mutating Bot runs.
+  const sessionRes = await invoke("factory_autopilot_status", { scope: "session" }, humanAgent);
+  assert.equal(sessionRes.isError, undefined);
+  const sessionParsed = JSON.parse(sessionRes.text ?? "{}") as { runs: Array<{ id: string }> };
+  assert.equal(sessionParsed.runs.some((run) => run.id === botRun.id || run.id === botDoneRun.id), false);
+
+  const waitingRes = await invoke("factory_autopilot_status", { scope: "waiting" }, humanAgent);
+  assert.equal(waitingRes.isError, undefined);
+  const waitingParsed = JSON.parse(waitingRes.text ?? "{}") as { runs: Array<{ id: string; botOwned?: boolean }> };
+  assert.equal(waitingParsed.runs.find((run) => run.id === botRun.id)?.botOwned, true);
+
+  const terminalRes = await invoke("factory_autopilot_status", { scope: "terminal" }, humanAgent);
+  assert.equal(terminalRes.isError, undefined);
+  const terminalParsed = JSON.parse(terminalRes.text ?? "{}") as { runs: Array<{ id: string; botOwned?: boolean }> };
+  assert.equal(terminalParsed.runs.find((run) => run.id === botDoneRun.id)?.botOwned, true);
+
+  assert.equal((await invoke("factory_deploy_staging", { runId: botRun.id }, humanAgent)).isError, true);
+  assert.equal((await invoke("factory_control", { runId: botRun.id, expectedRevision: botRun.revision, action: "pause" }, humanAgent)).isError, true);
+  assert.equal((await invoke("factory_archive_runs", { runIds: [botDoneRun.id] }, humanAgent)).isError, true);
+  assert.equal((await invoke("factory_discard_runs", { runIds: [botRun.id] }, humanAgent)).isError, true);
+
+  // Another Bot remains strictly isolated from the first Bot's runs across all scopes.
+  const otherBotAgent = { id: "other-bot-active", workspaceId: "ws-other-bot", metadata: { [BOT_ID_METADATA_KEY]: otherBot.id } };
+  for (const scope of ["session", "waiting", "terminal"] as const) {
+    const res = await invoke("factory_autopilot_status", { scope }, otherBotAgent);
+    assert.equal(res.isError, undefined);
+    const parsed = JSON.parse(res.text ?? "{}") as { runs: Array<{ id: string }> };
+    assert.equal(parsed.runs.some((run) => run.id === botRun.id || run.id === botDoneRun.id), false, `other Bot must not see bot runs in scope=${scope}`);
+  }
+
   await runner.close();
 });
