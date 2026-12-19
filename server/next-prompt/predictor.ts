@@ -8,6 +8,7 @@ import { dirname, join, resolve } from "node:path";
 import { URL } from "node:url";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import { z } from "zod";
+import { decisionTable, parseChoicesBlock, segmentQuickChoicesMessage } from "../../shared/quick-choices";
 import type { NextPromptSettingsValues, PromptSuggestion } from "../../shared/next-prompt";
 
 type Paseo = PluginHandlerContext["paseo"];
@@ -225,7 +226,8 @@ export async function readRecentConversation(
   agentId: string,
   signal: AbortSignal,
   expectedTurnId?: string,
-): Promise<{ agent: TimelinePage["agent"]; messages: ConversationMessage[]; latestTurnHasAssistant: boolean } | null> {
+  observeUser?: (turnId: string, text: string) => void,
+): Promise<{ agent: TimelinePage["agent"]; messages: ConversationMessage[]; latestTurnHasAssistant: boolean; hasChoices?: boolean } | null> {
   signal.throwIfAborted();
   const timeline = paseo.agents.ref(agentId).timeline;
   const tail = await withAbort(timeline.refetch({ direction: "tail", limit: 2, wholeTurns: true }), signal);
@@ -250,10 +252,17 @@ export async function readRecentConversation(
   }
 
   const tailTurns = turns.slice(-2);
+  const user = tail.entries.find(entry => entry.turnId === latestId && entry.item.type === "user_message")?.item;
+  if (latestId && user?.type === "user_message") observeUser?.(latestId, user.text.trim());
+  const reply = tailTurns.at(-1)?.flatMap(({ item }) => item.type === "assistant_message" ? [item.text] : []).join("") ?? "";
+  const hasChoices = Boolean(decisionTable(reply)) || (reply.includes("choices") &&
+    segmentQuickChoicesMessage(reply, "complete").some(part =>
+      part.kind === "choices" && part.complete && parseChoicesBlock(part.code).ok));
   const nearestUserTurn = tailTurns.some(hasUserMessage) ? undefined : turns.slice(0, -2).findLast(hasUserMessage);
   return {
     agent,
     messages: extractMessages(nearestUserTurn ? [nearestUserTurn, ...tailTurns] : tailTurns),
+    ...(hasChoices ? { hasChoices: true } : {}),
     latestTurnHasAssistant: extractMessages(tailTurns.slice(-1)).some(({ role }) => role === "assistant"),
   };
 }

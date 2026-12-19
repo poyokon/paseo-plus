@@ -5,6 +5,7 @@ import {
   dismissNextPromptRpc,
   nextPromptSettings,
   nextPromptSubscription,
+  PENDING_ELIGIBLE_TTL_MS,
   refreshNextPromptRpc,
   type NextPromptSettingsValues,
 } from "../../shared/next-prompt";
@@ -31,7 +32,7 @@ const EXCLUDED_LABELS = [
 ];
 const AUTO_DEBOUNCE_MS = 1_500;
 const CANCELED = { ok: false, error: null } satisfies RefreshResult;
-type SkipReason = "factory-notification" | "settings-invalid" | "settings-disabled" | "no-recent" | "agent-ineligible" | "agent-busy"
+type SkipReason = "has-choices" | "bot-schedule" | "factory-notification" | "settings-invalid" | "settings-disabled" | "no-recent" | "agent-ineligible" | "agent-busy"
   | "excluded-label" | "background-work" | "active-child" | "no-assistant-reply" | "canceled" | "preflight-error";
 
 function trace(fields: Record<string, string | number | boolean | null | undefined>): void {
@@ -80,10 +81,20 @@ export function registerNextPrompt(
   }>();
   const automaticTimers = new Map<string, ReturnType<typeof setTimeout>>();
   const stopSubscriptions = new Set<() => void>();
+  const tickets = new Map<string, { turnId: string | null; expiresAt: number }>();
+  const adoptionSamples = new Map<string, { turnId: string; prompts: string[] }>();
+  let resolved = 0;
+  let accepted = 0;
   let cachedAutoPredict: boolean | null = null;
   let stopSettings: (() => void) | undefined;
   if (typeof settings.subscribe === "function") {
     stopSettings = settings.subscribe((state) => {
+      if (state.status !== "ready" || !state.values.enabled || !state.values.autoPredictOnTurnEnd) {
+        tickets.clear();
+        adoptionSamples.clear();
+        for (const id of automaticTimers.keys()) cancelAutomaticTimer(id);
+        for (const [id, job] of pending) if (job.automatic) store.remove(id);
+      }
       cachedAutoPredict = state.status === "ready" ? (state.values.enabled && state.values.autoPredictOnTurnEnd) : false;
     });
     void settings.read().then((state) => {
@@ -102,6 +113,8 @@ export function registerNextPrompt(
   }
 
   const store = new SuggestionStore((agentId) => {
+    tickets.delete(agentId);
+    adoptionSamples.delete(agentId);
     cancelAutomaticTimer(agentId);
     const job = pending.get(agentId);
     pending.delete(agentId);
@@ -132,13 +145,32 @@ export function registerNextPrompt(
       }
       if (automatic && (!state.values.enabled || !state.values.autoPredictOnTurnEnd)) return skip("settings-disabled");
 
-      const recent = await readRecentConversation(paseo, agentId, signal, automatic?.turnId ?? undefined);
+      if (automatic?.source === "hook" && state.values.onlyPredictFocusedAgent) {
+        tickets.delete(agentId);
+        tickets.set(agentId, { turnId: automatic.turnId, expiresAt: Date.now() + PENDING_ELIGIBLE_TTL_MS });
+        if (tickets.size > 100) tickets.delete(tickets.keys().next().value!);
+        trace({ event: "eligible", agent, turnId: shortId(automatic.turnId), subscribers: store.subscriberCount });
+        store.notify({ kind: "eligible", agentId, workspaceId: workspaceId ?? null, turnId: automatic.turnId ?? null });
+        return CANCELED;
+      }
+
+      const recent = await readRecentConversation(paseo, agentId, signal, automatic?.turnId ?? undefined, (turnId, text) => {
+        const sample = adoptionSamples.get(agentId);
+        if (!sample || signal.aborted || sample.turnId !== turnId) return;
+        adoptionSamples.delete(agentId);
+        if (!text || /^(?:\[软件工厂｜|\[paseo-plus:bot-schedule\])/.test(text)) return;
+        resolved++;
+        if (sample.prompts.includes(text)) accepted++;
+        trace({ event: "adoption", accepted, resolved, percent: Math.round(100 * accepted / resolved) });
+      });
       signal.throwIfAborted();
       if (!recent) return skip("no-recent");
 
       const snapshot = recent.agent;
       if (automatic) {
         const latest = recent.messages.findLast(message => message.role === "user");
+        if (recent.hasChoices) return skip("has-choices");
+        if (latest?.text.startsWith("[paseo-plus:bot-schedule]")) return skip("bot-schedule");
         if (latest?.text.startsWith("[软件工厂｜")) return skip("factory-notification");
         if (!snapshot || snapshot.archivedAt || snapshot.status === "closed" || snapshot.background || snapshot.internal) {
           return skip("agent-ineligible");
@@ -152,12 +184,6 @@ export function registerNextPrompt(
       }
 
       if (workspaceId === undefined) workspaceId = snapshot?.workspaceId ?? null;
-      if (automatic?.source === "hook" && state.values.onlyPredictFocusedAgent) {
-        trace({ event: "eligible", agent, turnId: shortId(automatic.turnId), subscribers: store.subscriberCount });
-        store.notify({ kind: "eligible", agentId, workspaceId: workspaceId ?? null, turnId: automatic.turnId ?? null });
-        return CANCELED;
-      }
-
       eligible = true;
       publish("loading");
       trace({ event: "predict.start", agent, backend: state.values.backend, model: modelForLog(state.values.model, state.values.apiKey) });
@@ -179,7 +205,10 @@ export function registerNextPrompt(
 
   function refresh(target: PredictionTarget, context: PluginHandlerContext): Promise<RefreshResult> {
     if (disposed) return Promise.resolve(CANCELED);
-    if (!target.automatic) cancelAutomaticTimer(target.agentId);
+    if (!target.automatic) {
+      tickets.delete(target.agentId);
+      cancelAutomaticTimer(target.agentId);
+    }
     const existing = pending.get(target.agentId);
     if (existing) {
       if (target.automatic?.source === "hook") return existing.result;
@@ -226,8 +255,16 @@ export function registerNextPrompt(
     send({ kind: "snapshot", items: store.snapshot() });
   });
 
-  server.handle(refreshNextPromptRpc, ({ agentId, workspaceId, auto, turnId }, context) => {
+  server.handle(refreshNextPromptRpc, ({ agentId, workspaceId, auto, turnId, enqueue }, context) => {
     trace({ event: "rpc.refresh", agent: shortId(agentId), auto: Boolean(auto), turnId: shortId(turnId) });
+    if (auto && enqueue) {
+      const ticket = tickets.get(agentId);
+      if (disposed || !ticket || ticket.turnId !== (turnId ?? null) || ticket.expiresAt <= Date.now()) return CANCELED;
+      tickets.delete(agentId);
+      void refresh({ agentId, workspaceId, automatic: { source: "rpc", turnId: turnId ?? null } }, context)
+        .catch(() => trace({ event: "queue.failed", agent: shortId(agentId) }));
+      return { ok: true, error: null };
+    }
     return refresh({
       agentId,
       workspaceId,
@@ -240,7 +277,13 @@ export function registerNextPrompt(
   });
 
   const removeHooks = [
-    server.addHook("agent.turn.before", async ({ agent }) => { store.remove(agent.id); }),
+    server.addHook("agent.turn.before", async ({ agent, turnId }) => {
+      const previous = store.snapshot().find(item => item.agentId === agent.id);
+      store.remove(agent.id);
+      if (!turnId || previous?.status !== "ready" || !previous.suggestions.length) return;
+      adoptionSamples.set(agent.id, { turnId, prompts: previous.suggestions.map(s => s.prompt.trim()) });
+      if (adoptionSamples.size > 50) adoptionSamples.delete(adoptionSamples.keys().next().value!);
+    }),
     server.addHook("agent.turn.after", async ({ agent, turnId, outcome }, context) => {
       let skipped: string | undefined;
       if (disposed) skipped = "disposed";
@@ -250,6 +293,7 @@ export function registerNextPrompt(
       else if (cachedAutoPredict === false) skipped = "settings-disabled";
       trace({ event: "turn.after", agent: shortId(agent.id), outcome: outcome.kind, turnId: shortId(turnId), skipped });
       if (skipped) return;
+      tickets.delete(agent.id);
       cancelAutomaticTimer(agent.id);
       automaticTimers.set(agent.id, setTimeout(() => {
         automaticTimers.delete(agent.id);
@@ -268,6 +312,8 @@ export function registerNextPrompt(
     for (const removeHook of removeHooks) removeHook();
     for (const timer of automaticTimers.values()) clearTimeout(timer);
     automaticTimers.clear();
+    tickets.clear();
+    adoptionSamples.clear();
     const jobs = [...pending.values()];
     pending.clear();
     for (const stop of stopSubscriptions) stop();

@@ -433,3 +433,29 @@ test("service triggers one-time clean rebuild from prior-schema ledger while pre
   await service2.close();
   service2 = null;
 });
+
+test("warm automatic reads return cached totals after 200ms and finish scanning in background", async t => {
+  const { transcript, scan, scanStep, service, paseo } = await fixture(t);
+  await appendFile(transcript, logRow(1, 17));
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.now() });
+  t.mock.timers.tick(3100);
+  const started = deferred<void>();
+  const gate = deferred<void>();
+  scan.mock.mockImplementationOnce(async (options: ScanOptions) => {
+    started.resolve();
+    await gate.promise;
+    return scanStep(options);
+  });
+  try {
+    const read = service.read(query, paseo);
+    await started.promise;
+    await turn();
+    t.mock.timers.tick(200);
+    assert.equal((await read).totals.output, 12);
+  } finally {
+    gate.resolve();
+  }
+  await scan.mock.calls[1]?.result;
+  await turn();
+  assert.equal((await service.read(query, paseo)).totals.output, 29);
+});
