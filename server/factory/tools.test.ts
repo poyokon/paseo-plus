@@ -54,10 +54,18 @@ function makeToolContext(agentId = "agent-1", workspaceId: string | null = "ws-1
       provider: "codex",
       cwd: "/tmp/worktree-1",
       title: "Worker",
-      background: true,
+      background: false,
       metadata: {},
     },
-    paseo: {} as AgentToolContext["paseo"],
+    paseo: {
+      agents: {
+        ref: () => ({
+          timeline: {
+            refetch: async () => ({ entries: [{ item: { type: "user_message", text: "请处理工厂任务" } }] }),
+          },
+        }),
+      },
+    } as unknown as AgentToolContext["paseo"],
     signal: new AbortController().signal,
   };
 }
@@ -2679,24 +2687,63 @@ test("waiting status and batch discard enforce Bot ownership and notification re
   const result = await status.execute({ scope: "waiting" }, ctx);
   assert.deepEqual(JSON.parse(result.text!).runs, [
     {
-      id: "waiting", title: "Pending", phase: "review", status: "ready", prUrl: "https://example.test/pr/1",
+      id: "waiting", revision: 0, title: "Pending", phase: "review", status: "ready", prUrl: "https://example.test/pr/1",
       worktreeStatus: "dirty", dirtyFileCount: 2,
     },
     {
-      id: "bot", phase: "review", status: "ready", botOwned: true, prUrl: null,
+      id: "bot", revision: 0, phase: "review", status: "ready", botOwned: true, prUrl: null,
       worktreeStatus: "unknown",
     },
   ]);
   assert.deepEqual(inspections, [["waiting", "bot"]]);
   assert.match(FACTORY_AUTOPILOT_SYSTEM_PROMPT, /```factory-panel/);
+  assert.match(FACTORY_AUTOPILOT_SYSTEM_PROMPT, /crossSession: true/);
   assert.equal((await status.execute({ scope: "waiting", runId: "running" }, ctx)).isError, true);
-  assert.equal((await discard.execute({ runIds: ["bot"] }, ctx)).isError, true);
   assert.equal((await discard.execute({ runIds: ["waiting"], cleanupWorktree: true }, ctx)).isError, true);
   message = "[软件工厂｜完成] status";
   assert.equal((await discard.execute({ runIds: ["waiting"] }, ctx)).isError, true);
+  assert.equal((await discard.execute({ runIds: ["bot"] }, ctx)).isError, true);
   assert.deepEqual(calls, []);
   message = "清理待处理任务";
+  const allowedBot = await discard.execute({ runIds: ["bot"] }, ctx);
+  assert.equal(allowedBot.isError, undefined);
+  assert.deepEqual(calls, [{ runIds: ["bot"] }]);
+  calls.length = 0;
   const allowed = await discard.execute({ runIds: ["waiting", " waiting "] }, ctx);
   assert.deepEqual(calls, [{ runIds: ["waiting"] }]);
   assert.deepEqual(JSON.parse(allowed.text!).skipped, [{ runId: "waiting", reason: "dirty_worktree" }]);
+
+  // Even without handlers.bots, excluded sessions, automated prefixes, page.error, and boundBotId callers stay blocked.
+  const baseBg = makeToolContext("bg-1", "ws-1");
+  const bgCtx: AgentToolContext = { ...baseBg, agent: { ...baseBg.agent, background: true } };
+  assert.equal((await discard.execute({ runIds: ["waiting"] }, bgCtx)).isError, true);
+
+  for (const autoText of [
+    "[软件工厂全自动交付完成] runId=waiting",
+    "[软件工厂全自动多仓交付完成] runId=waiting",
+    "[paseo-plus:bot-schedule] 定时巡检",
+  ]) {
+    message = autoText;
+    assert.equal((await discard.execute({ runIds: ["waiting"] }, ctx)).isError, true, autoText);
+  }
+  ctx.paseo = { agents: { ref: () => ({ timeline: {
+    refetch: async () => ({ entries: [{ item: { type: "user_message", text: "正常消息" } }], error: "unavailable" }),
+  } }) } } as never;
+  assert.equal((await discard.execute({ runIds: ["waiting"] }, ctx)).isError, true);
+
+  const botLabeledCtx = makeToolContext("bot-other", "ws-bot-other");
+  botLabeledCtx.agent.metadata = { [BOT_ID_METADATA_KEY]: "bot-other" };
+  const botWaiting = await status.execute({ scope: "waiting" }, botLabeledCtx);
+  assert.equal(botWaiting.isError, undefined);
+  assert.equal(
+    (JSON.parse(botWaiting.text!) as { runs: Array<{ id: string }> }).runs.some((entry) => entry.id === "bot"),
+    false,
+  );
+  assert.equal((await discard.execute({ runIds: ["bot"] }, botLabeledCtx)).isError, true);
+  const archive = tools.find(({ name }) => name === "factory_archive_runs")!;
+  handlers.autopilot.onArchiveRuns = async ({ runIds }) => ({
+    runs: [], archivedIds: [...runIds], skippedIds: [], skipped: [],
+  });
+  assert.equal((await archive.execute({ runIds: ["bot"] }, botLabeledCtx)).isError, true);
+  assert.equal((await archive.execute({ runIds: ["waiting"] }, ctx)).isError, true);
 });

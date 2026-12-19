@@ -2464,7 +2464,13 @@ export class FactoryRunner {
       throw new Error("当前会话缺少有效的 originAgentId 或 originWorkspaceId，拒绝执行控制操作");
     }
     const current = this.requireRun(input.runId);
-    if (current.originBotId && this.bots) {
+    if (input.crossSessionSupervisor) {
+      if (this.bots && (await this.bots.resolveBotForAgent(input.originAgentId) ||
+          await this.bots.isKnownBotAgent?.(input.originAgentId) ||
+          this.bots.autonomy.getAutomatedTurn(input.originAgentId))) {
+        throw new Error("跨会话控制仅限普通人工主管会话，Bot 会话仅可控制本 Bot 归属任务");
+      }
+    } else if (current.originBotId && this.bots) {
       const owner = await this.bots.resolveActiveAgentForBot(current.originBotId);
       if (!owner || !isActiveBotAgent(owner, input.originAgentId)) {
         throw new Error("仅归属 Bot 的当前活跃线程可以控制此任务");
@@ -2542,7 +2548,7 @@ export class FactoryRunner {
         );
       }
       case "accept": {
-        const mode = current.executionKind === "ops-local" ? "complete-report" : "keep-branch";
+        const mode = input.acceptMode ?? (current.executionKind === "ops-local" ? "complete-report" : "keep-branch");
         return this.acceptRun(
           {
             runId: input.runId,

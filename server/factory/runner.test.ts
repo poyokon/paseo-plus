@@ -1676,9 +1676,23 @@ test("discardRun cleans up and cancels run, and deleteRuns skips running runs wh
   assert.deepEqual(skipArchiveRunning.archivedIds, []);
   assert.deepEqual(skipArchiveRunning.skippedIds, [started.id, "non-existent"]);
   assert.equal("skipped" in skipArchiveRunning, false);
+  const archiveToolPaseo = {
+    ...paseo,
+    agents: {
+      ...paseo.agents,
+      ref: () => ({
+        timeline: {
+          refetch: async () => ({ entries: [{ item: { type: "user_message", text: "请归档已结束任务" } }] }),
+        },
+      }),
+    },
+  };
   const skipArchiveTool = await createFactoryTools(runner.getToolHandlers())
     .autopilotTools.find(({ name }) => name === "factory_archive_runs")!
-    .execute({ runIds: [started.id, "non-existent"] }, { agent: { id: "lead-other", workspaceId: "ws-other" }, paseo } as never);
+    .execute(
+      { runIds: [started.id, "non-existent"] },
+      { agent: { id: "lead-other", workspaceId: "ws-other" }, paseo: archiveToolPaseo } as never,
+    );
   assert.deepEqual(
     (JSON.parse(skipArchiveTool.text ?? "{}") as { skipped: Array<{ runId: string; reason: string }> }).skipped,
     [
@@ -1766,7 +1780,7 @@ test("discardRun cleans up and cancels run, and deleteRuns skips running runs wh
   const archiveTool = createFactoryTools(runner.getToolHandlers()).autopilotTools.find(
     ({ name }) => name === "factory_archive_runs",
   )!;
-  const foreignCtx = { agent: { id: "lead-other", workspaceId: "ws-other" }, paseo } as never;
+  const foreignCtx = { agent: { id: "lead-other", workspaceId: "ws-other" }, paseo: archiveToolPaseo } as never;
   const toolArchive = JSON.parse(
     (await archiveTool.execute({ runIds: [started.id, "non-existent"] }, foreignCtx)).text ?? "{}",
   ) as {

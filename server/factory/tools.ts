@@ -23,6 +23,7 @@ import {
   FactoryRiskLevelSchema,
   FactoryTaskKindSchema,
   FactoryComplexitySchema,
+  FactoryDeliveryModeSchema,
   FactoryFailureKindSchema,
   FactoryPrTitleSchema,
   FactorySlotSchema,
@@ -36,6 +37,7 @@ import {
   type FactoryArchiveRunsInput,
   type FactoryRun,
   type FactoryCheckRun,
+  type FactoryDeliveryMode,
   type FactoryDockerEnv,
   type FactoryExecutionKind,
   type FactoryPlan,
@@ -84,6 +86,8 @@ export type ConversationAction = {
   originAgentId: string;
   originWorkspaceId: string;
   action: "pause" | "resume" | "retry" | "stop" | "approve" | "change" | "accept";
+  acceptMode?: FactoryDeliveryMode;
+  crossSessionSupervisor?: boolean;
   preserveChanges?: boolean;
   feedback?: string;
   answers?: Record<string, string>;
@@ -102,8 +106,8 @@ export const FACTORY_AUTOPILOT_SYSTEM_PROMPT = [
   "```factory",
   '{"runId":"<runId>"}',
   "```",
-  'When the user asks to inspect, accept, or clean up runs across other sessions, the board, or Bots (which this session cannot directly control or modify), output a standalone triple-backtick ```factory-panel fenced block containing ONLY strict JSON (either {"view":"waiting"|"review"|"terminal","title"?:string} or {"runIds":["<runId>"],"title"?:string}) so the user gets an interactive quick-action panel directly in chat.',
-  `The user can control active factory runs from this conversation in natural language (pause, resume, retry, stop/cancel, approve plan or answer questions, request changes with feedback, or accept and continue). Check the current run state and revision with ${FACTORY_TOOL_NAMES.autopilotStatus}, then call ${FACTORY_TOOL_NAMES.control} with runId, expectedRevision, action ("pause" | "resume" | "retry" | "stop" | "approve" | "change" | "accept"), and optional feedback or answers. If the user explicitly chooses to preserve an interrupted worktree, send action "resume" with preserveChanges: true.`,
+  `In a normal human supervisor session (non-Bot, manual user turn), when the user explicitly instructs inspecting, accepting, approving, resuming, changing, archiving, or discarding runs across other sessions, the board, or Bots, query ${FACTORY_TOOL_NAMES.autopilotStatus} with scope: "waiting" (or "terminal") to get runId and revision, then execute directly via ${FACTORY_TOOL_NAMES.control} with crossSession: true (optional acceptMode for "accept"), ${FACTORY_TOOL_NAMES.discardRuns}, or ${FACTORY_TOOL_NAMES.archiveRuns}. You may also output a standalone triple-backtick \`\`\`factory-panel fenced block containing ONLY strict JSON (either {"view":"waiting"|"review"|"terminal","title"?:string} or {"runIds":["<runId>"],"title"?:string}) when the user wants an interactive panel in chat.`,
+  `The user can control active factory runs from this conversation in natural language (pause, resume, retry, stop/cancel, approve plan or answer questions, request changes with feedback, or accept and continue). Check the current run state and revision with ${FACTORY_TOOL_NAMES.autopilotStatus}, then call ${FACTORY_TOOL_NAMES.control} with runId, expectedRevision, action ("pause" | "resume" | "retry" | "stop" | "approve" | "change" | "accept"), and optional acceptMode, crossSession, feedback, or answers. If the user explicitly chooses to preserve an interrupted worktree, send action "resume" with preserveChanges: true.`,
   `Use ${FACTORY_TOOL_NAMES.listDockerEnvs} to inspect configured Preview/Staging Docker environments and project groups, and call ${FACTORY_TOOL_NAMES.deployStaging} ONLY when the user explicitly requests releasing a verified version to Staging.`,
   `Use ${FACTORY_TOOL_NAMES.archiveRuns} with runIds (1–50) and optional archived (default true; false to restore) to archive or restore terminal runs (done/canceled) across all sessions and board history. Query ${FACTORY_TOOL_NAMES.autopilotStatus} with scope: "terminal" and optional archived (true/false) to inspect terminal runs before archiving or restoring.`,
   `Use ${FACTORY_TOOL_NAMES.autopilotStatus} with scope: "waiting" to inspect pending runs across sessions. Use ${FACTORY_TOOL_NAMES.discardRuns} only on explicit user request to soft-discard selected runs and archive them by default while keeping all worktrees. Set allowDirtyWorktree only when the user explicitly authorizes discarding runs with dirty or unverifiable worktrees. Never invoke this tool in an automated turn.`,
@@ -287,6 +291,8 @@ export const FactoryControlInputSchema = z.object({
   runId: z.string().trim().min(1),
   expectedRevision: z.number().int().nonnegative(),
   action: FactoryConversationActionTypeSchema,
+  acceptMode: FactoryDeliveryModeSchema.optional(),
+  crossSession: z.boolean().optional(),
   preserveChanges: z.boolean().optional(),
   feedback: z.string().trim().min(1).optional(),
   answers: z.record(z.string().trim().min(1), z.string().trim().min(1)).optional(),
@@ -739,6 +745,12 @@ export function validateReviewSubmission(
 }
 
 const EXCLUDED_SESSION_TOOL_ERROR = "当前后台或子会话不支持调用软件工厂工具。";
+const AUTOMATED_TURN_PREFIXES = [
+  "[软件工厂｜",
+  "[软件工厂全自动交付完成]",
+  "[软件工厂全自动多仓交付完成]",
+  "[paseo-plus:bot-schedule]",
+] as const;
 
 export function createFactoryTools(handlers: FactoryToolHandlers): FactoryToolSet {
   async function guard(agentId: string, name: string, input: Parameters<typeof evaluateBotToolAction>[2]) {
@@ -753,21 +765,49 @@ export function createFactoryTools(handlers: FactoryToolHandlers): FactoryToolSe
     }
   }
 
+  async function verifyManualUserTurn(context: AgentToolContext, agentId: string): Promise<string | null> {
+    const ref = context.paseo?.agents?.ref?.(agentId);
+    if (!ref?.timeline?.refetch) {
+      return "无法核实当前为手动用户轮次，已拒绝跨会话写操作";
+    }
+    let page: Awaited<ReturnType<typeof ref.timeline.refetch>>;
+    try {
+      page = await ref.timeline.refetch({ direction: "tail", limit: 1, wholeTurns: true });
+    } catch {
+      return "无法读取当前会话消息以核实手动用户轮次，已拒绝跨会话写操作";
+    }
+    if (page.error) {
+      return "无法读取当前会话消息以核实手动用户轮次，已拒绝跨会话写操作";
+    }
+    const user = page.entries.findLast(({ item }) => item.type === "user_message")?.item;
+    const trimmed = user?.type === "user_message" ? user.text.trimStart() : "";
+    if (
+      user?.type !== "user_message" ||
+      AUTOMATED_TURN_PREFIXES.some((prefix) => trimmed.startsWith(prefix))
+    ) {
+      return "跨会话操作需要手动用户轮次，工厂自动通知仅允许查询";
+    }
+    return null;
+  }
+
   async function resolveToolCaller(
     context: AgentToolContext,
     caller: CallerOrigin,
   ): Promise<{ bot?: BotRecord; scopedBot?: BotRecord; error?: string }> {
-    const bots = handlers.bots;
-    if (!bots) return {};
     if (isExcludedBotSession(context.agent)) {
       return { error: EXCLUDED_SESSION_TOOL_ERROR };
     }
+    const bots = handlers.bots;
+    if (!bots) return {};
     const bot = await bots.resolveBotForAgent(caller.originAgentId);
     if (bot) {
       return { bot, scopedBot: bot };
     }
     const boundId = boundBotId(context.agent);
     if (!boundId) {
+      if (await bots.isKnownBotAgent?.(caller.originAgentId)) {
+        return { error: "该话题已结束或无法确认归属，请通过该 Bot 的活跃话题重试。" };
+      }
       return {};
     }
     const resolved = await bots.resolveActiveAgentForBot(boundId);
@@ -1060,12 +1100,13 @@ export function createFactoryTools(handlers: FactoryToolHandlers): FactoryToolSe
               }
               const requestedRunId = cleanOptionalText(input.runId);
               const runs = await autopilotHandlers.onGetStatus(requestedRunId);
-              const isBotCaller = Boolean(resolvedCaller.bot || resolvedCaller.scopedBot);
+              const isBotCaller = Boolean(resolvedCaller.bot || resolvedCaller.scopedBot || boundBotId(context.agent));
               const visibleRuns = await Promise.all(runs.map(async (run) => {
                 if (scope === "session") return await matchesCallerOrigin(run, caller, handlers.bots) ? run : null;
                 if (scope === "waiting" && !isFactoryWaitingRun(run)) return null;
                 if (scope === "terminal" && !isFactoryTerminalPhase(run.phase)) return null;
-                if (run.originBotId && isBotCaller && !(await matchesCallerOrigin(run, caller, handlers.bots))) {
+                if (run.originBotId && isBotCaller &&
+                    (!handlers.bots || !(await matchesCallerOrigin(run, caller, handlers.bots)))) {
                   return null;
                 }
                 return run;
@@ -1099,11 +1140,17 @@ export function createFactoryTools(handlers: FactoryToolHandlers): FactoryToolSe
                         safety?.skipReason === "not_found") return [];
                     return [{
                       id: run.id,
+                      revision: run.revision ?? 0,
                       title: run.title,
                       phase: run.phase,
                       status: run.status,
                       ...(run.originBotId ? { botOwned: true } : {}),
+                      ...(run.stopAt ? { stopAt: readRunStopAt(run) } : {}),
                       prUrl: run.prUrl ?? run.delivery?.prUrl ?? null,
+                      ...(visiblePreviewUrl(run, run.preview) ? { previewUrl: visiblePreviewUrl(run, run.preview) } : {}),
+                      ...(run.review?.verdict ? { reviewVerdict: run.review.verdict } : {}),
+                      ...(run.review?.summary ? { reviewSummary: run.review.summary } : {}),
+                      ...(run.lastError ? { lastError: run.lastError } : {}),
                       worktreeStatus: safety?.worktreeStatus ?? "unknown",
                       dirtyFileCount: safety?.dirtyFileCount,
                       skipReason: safety?.skipReason,
@@ -1303,6 +1350,18 @@ export function createFactoryTools(handlers: FactoryToolHandlers): FactoryToolSe
                 '无效的 action 参数：仅支持 "pause"、"resume"、"retry"、"stop"、"approve"、"change"、"accept"',
               );
             }
+            let acceptMode: FactoryDeliveryMode | undefined;
+            if (input.acceptMode !== undefined) {
+              if (actionParsed.data !== "accept") {
+                return toolError('仅当 action="accept" 时允许传入 acceptMode');
+              }
+              const modeParsed = FactoryDeliveryModeSchema.safeParse(input.acceptMode);
+              if (!modeParsed.success) {
+                return toolError('无效的 acceptMode 参数：仅支持 "keep-branch"、"push-pr"、"merge-local" 或 "complete-report"');
+              }
+              acceptMode = modeParsed.data;
+            }
+            const crossSession = input.crossSession === true;
             const feedback = cleanOptionalText(input.feedback);
             const answers = cleanStringRecord(input.answers);
             const actionPayload: ConversationAction = {
@@ -1312,6 +1371,8 @@ export function createFactoryTools(handlers: FactoryToolHandlers): FactoryToolSe
               originAgentId: caller.originAgentId,
               originWorkspaceId: caller.originWorkspaceId,
               action: actionParsed.data,
+              ...(acceptMode !== undefined ? { acceptMode } : {}),
+              ...(crossSession ? { crossSessionSupervisor: true } : {}),
               ...(feedback !== undefined ? { feedback } : {}),
               ...(answers !== undefined ? { answers } : {}),
             };
@@ -1320,7 +1381,19 @@ export function createFactoryTools(handlers: FactoryToolHandlers): FactoryToolSe
               if (resolvedCaller.error) {
                 return toolError(resolvedCaller.error);
               }
-              if (handlers.bots) {
+              const isBotCaller = Boolean(resolvedCaller.bot || resolvedCaller.scopedBot || boundBotId(context.agent));
+              if (crossSession) {
+                if (isExcludedBotSession(context.agent)) {
+                  return toolError(EXCLUDED_SESSION_TOOL_ERROR);
+                }
+                if (isBotCaller) {
+                  return toolError("跨会话控制仅限普通人工主管会话，Bot 会话仅可控制本 Bot 归属任务");
+                }
+                const manualTurnError = await verifyManualUserTurn(context, caller.originAgentId);
+                if (manualTurnError) {
+                  return toolError(manualTurnError);
+                }
+              } else if (handlers.bots) {
                 const target = (await autopilotHandlers.onGetStatus(runId)).find((run) => run.id === runId);
                 if (target?.originBotId && !(await matchesCallerOrigin(target, caller, handlers.bots))) {
                   return toolError("仅归属 Bot 的当前活跃线程可以控制此任务");
@@ -1396,12 +1469,16 @@ export function createFactoryTools(handlers: FactoryToolHandlers): FactoryToolSe
               if (resolvedCaller.error) {
                 return toolError(resolvedCaller.error);
               }
-              if (handlers.bots) {
-                for (const id of runIds) {
-                  const run = (await autopilotHandlers.onGetStatus(id)).find((entry) => entry.id === id);
-                  if (run?.originBotId && !(await matchesCallerOrigin(run, caller, handlers.bots))) {
-                    return toolError("拒绝归档不属于当前活跃 Bot 线程的任务。");
-                  }
+              const manualTurnError = await verifyManualUserTurn(context, caller.originAgentId);
+              if (manualTurnError) {
+                return toolError(manualTurnError);
+              }
+              const isBotCaller = Boolean(resolvedCaller.bot || resolvedCaller.scopedBot || boundBotId(context.agent));
+              for (const id of runIds) {
+                const run = (await autopilotHandlers.onGetStatus(id)).find((entry) => entry.id === id);
+                if (run?.originBotId && isBotCaller &&
+                    (!handlers.bots || !(await matchesCallerOrigin(run, caller, handlers.bots)))) {
+                  return toolError("拒绝归档不属于当前活跃 Bot 线程的任务。");
                 }
               }
               const result = await autopilotHandlers.onArchiveRuns({ runIds, archived });
@@ -1445,17 +1522,15 @@ export function createFactoryTools(handlers: FactoryToolHandlers): FactoryToolSe
               if (resolvedCaller.error) {
                 return toolError(resolvedCaller.error);
               }
-              const page = await context.paseo.agents.ref(caller.originAgentId).timeline.refetch({
-                direction: "tail", limit: 1, wholeTurns: true,
-              });
-              const user = page.entries.findLast(({ item }) => item.type === "user_message")?.item;
-              if (user?.type !== "user_message" || user.text.trimStart().startsWith("[软件工厂｜")) {
-                return toolError("批量放弃需要手动用户轮次，工厂自动通知仅允许查询");
+              const manualTurnError = await verifyManualUserTurn(context, caller.originAgentId);
+              if (manualTurnError) {
+                return toolError(manualTurnError);
               }
+              const isBotCaller = Boolean(resolvedCaller.bot || resolvedCaller.scopedBot || boundBotId(context.agent));
               const runIds = [...new Set(parsed.data.runIds)];
               for (const id of runIds) {
                 const run = (await autopilotHandlers.onGetStatus(id)).find((item) => item.id === id);
-                if (run?.originBotId &&
+                if (run?.originBotId && isBotCaller &&
                     (!handlers.bots || !(await matchesCallerOrigin(run, caller, handlers.bots)))) {
                   return toolError("拒绝放弃不属于当前活跃 Bot 线程的任务。");
                 }
