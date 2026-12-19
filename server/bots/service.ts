@@ -7,7 +7,7 @@ import {
   BOT_TOPIC_WORKSPACE_METADATA_KEY,
   adoptBotAgentRpc, allowsBotProject, botProviderModel, botRecordSchema, boundBotId,
   closeBotThreadRpc, createBotRpc, createBotThreadRpc, deleteBotRpc, ensureBotAgentRpc,
-  getOpenBotThreads, isActiveBotAgent, isExcludedBotSession, listBotsRpc, markBotReadRpc,
+  getOpenBotThreads, isActiveBotAgent, isExcludedBotSession, listBotsRpc,
   renameBotThreadRpc, selectBotThreadRpc,
   upsertBotScheduleRpc, deleteBotScheduleRpc, toggleBotScheduleRpc, runBotScheduleRpc,
   handoffBotThreadRpc, readBotHandoffRpc, updateBotRpc, watchBotsSubscription,
@@ -296,22 +296,6 @@ export class BotService {
       const bot = findBot(bots, id);
       Object.assign(bot, patch, { updatedAt: now() });
       return bot;
-    });
-  }
-
-  markRead({ id, agentId, readAt = now() }: RpcInput<typeof markBotReadRpc>) {
-    return this.store.transaction((bots) => {
-      const bot = findBot(bots, id);
-      if (!bot.lastReadAt || Date.parse(readAt) > Date.parse(bot.lastReadAt)) {
-        bot.lastReadAt = readAt;
-      }
-      if (agentId) {
-        const thread = bot.threads.find((entry) => entry.agentId === agentId);
-        if (thread && (!thread.lastReadAt || Date.parse(readAt) > Date.parse(thread.lastReadAt))) {
-          thread.lastReadAt = readAt;
-        }
-      }
-      return { lastReadAt: bot.lastReadAt };
     });
   }
 
@@ -998,6 +982,14 @@ export function registerBots(server: PluginServerContext, store = new BotStore()
     if (!turnId || (!botId && !bridge.autonomy.hasAutomatedTurn(agent.id))) return;
     bridge.autonomy.beginTurn(agent.id, turnId);
     await recovery;
+    let shouldInspect = bridge.autonomy.hasAutomatedTurn(agent.id);
+    if (!shouldInspect && botId) {
+      const bots = await store.read().catch(() => null);
+      shouldInspect = bots === null || bots.some(
+        (entry) => entry.id === botId && entry.schedules.some((rule) => rule.enabled || Boolean(rule.pendingRun)),
+      );
+    }
+    if (!shouldInspect) return;
     const user = await turnMessage(agent.id, turnId, paseo).catch(() => undefined);
     if (!user?.messageId) return;
     const inspection = botId && user.text.startsWith(BOT_SCHEDULE_MARKER + "\n")
@@ -1020,7 +1012,7 @@ export function registerBots(server: PluginServerContext, store = new BotStore()
     const botId = isExcludedBotSession(agent) ? null : boundBotId(agent);
     const user = turnId && !mark && bridge.autonomy.hasAutomatedTurn(agent.id)
       ? await turnMessage(agent.id, turnId, paseo, 4).catch(() => undefined) : undefined;
-    const messageId = mark?.messageId ?? user?.messageId;
+    const messageId = mark?.kind === "schedule" ? mark.messageId : (!mark ? user?.messageId : undefined);
     if (messageId) await scheduler.finish(agent.id, messageId, outcome).catch(() => {
       console.warn("[bots] 无法记录巡检结果");
     });
@@ -1048,7 +1040,6 @@ export function registerBots(server: PluginServerContext, store = new BotStore()
   });
   server.handle(createBotRpc, (draft) => service.create(draft));
   server.handle(updateBotRpc, (input) => service.update(input));
-  server.handle(markBotReadRpc, (input) => service.markRead(input));
   server.handle(deleteBotRpc, ({ id }) => service.delete(id));
   server.handle(adoptBotAgentRpc, (input, { paseo }) => service.adopt(input, paseo));
   server.handle(ensureBotAgentRpc, ({ id }, { paseo }) => service.ensure(id, paseo));

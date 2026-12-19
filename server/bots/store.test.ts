@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { lstat, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { after, test } from "node:test";
@@ -83,4 +83,62 @@ test("a rollback failure preserves the original atomic write error", async (t) =
     throw new Error("rollback failed");
   }), { code: "EISDIR" });
   assert.equal(rolledBack, true);
+});
+
+test("read caches parsed records by file stamp with clone isolation and reflects external edits, renames, and deletes", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "bot-store-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const file = join(root, "bots.json");
+  const store = new BotStore(file, root);
+  const date = new Date().toISOString();
+  const makeRecord = (name: string) => botRecordSchema.parse({
+    id: "cached-bot", name, roleTitle: "",
+    avatar: { kind: "icon", value: "Bot", accent: "#112233" },
+    persona: { systemPrompt: "", tone: "" },
+    runtime: { provider: "codex", model: "gpt-5" },
+    scope: { mode: "home_only", projectIds: [] },
+    createdAt: date, updatedAt: date,
+  });
+
+  await writeFile(file, JSON.stringify({ version: 1, bots: [makeRecord("Alpha")] }));
+
+  const originalParse = JSON.parse;
+  let parseCalls = 0;
+  JSON.parse = ((...args: Parameters<typeof JSON.parse>) => {
+    parseCalls += 1;
+    return originalParse(...args);
+  }) as typeof JSON.parse;
+  t.after(() => { JSON.parse = originalParse; });
+
+  const first = await store.read();
+  assert.equal(first[0]?.name, "Alpha");
+  assert.equal(parseCalls, 1);
+
+  first[0].name = "Mutated In Caller";
+  const second = await store.read();
+  const third = await store.read();
+  assert.equal(second[0]?.name, "Alpha");
+  assert.equal(third[0]?.name, "Alpha");
+  assert.equal(parseCalls, 1);
+
+  await writeFile(file, JSON.stringify({ version: 1, bots: [makeRecord("Bravo-Edited")] }));
+  const afterEdit = await store.read();
+  assert.equal(afterEdit[0]?.name, "Bravo-Edited");
+  assert.equal(parseCalls, 2);
+
+  const replacement = join(root, "bots.replacement.json");
+  await writeFile(replacement, JSON.stringify({ version: 1, bots: [makeRecord("Charl-Rename")] }));
+  await rename(replacement, file);
+  const afterRename = await store.read();
+  assert.equal(afterRename[0]?.name, "Charl-Rename");
+  assert.equal(parseCalls, 3);
+
+  await rm(file);
+  assert.deepEqual(await store.read(), []);
+  assert.equal(parseCalls, 3);
+
+  await writeFile(file, JSON.stringify({ version: 1, bots: [makeRecord("Delta")] }));
+  const afterRecreate = await store.read();
+  assert.equal(afterRecreate[0]?.name, "Delta");
+  assert.equal(parseCalls, 4);
 });

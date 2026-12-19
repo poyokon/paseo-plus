@@ -1,14 +1,15 @@
-import { useRpc, type PluginScreenProps, type PluginSidebarItemProps } from "@getpaseo/plugin/client";
-import { Modal, ScrollView, SidebarRow } from "@getpaseo/plugin/client/ui";
+import { useRpc, type PluginScreenProps } from "@getpaseo/plugin/client";
+import { Modal, ScrollView } from "@getpaseo/plugin/client/ui";
 import { useQuery } from "@tanstack/react-query";
 import { useCallback, useRef, useState } from "react";
 import { Text, View } from "react-native";
 import type { z } from "zod";
 import {
-  WORKTREES_SCREEN_ID, executeWorktreeCleanup, inspectWorktree, listWorktrees, prepareWorktreeCleanup, type WorktreeRow,
+  executeWorktreeCleanup, inspectWorktree, listWorktrees, prepareWorktreeCleanup, type WorktreeRow,
 } from "../../shared/worktrees";
 import { Badge, Button, Card, Notice, SearchField, SegmentedControl, row } from "../ui/primitives";
 import { createUiTokens, font, space } from "../ui/tokens";
+import { LocationSettingsCard } from "./location-card";
 
 type Plan = z.output<typeof prepareWorktreeCleanup.output>;
 type Outcome = z.output<typeof executeWorktreeCleanup.output>["results"];
@@ -21,11 +22,6 @@ const isSafe = (item: WorktreeRow) => item.merge === "merged" && item.blockers.l
 const showBytes = (bytes: number | null) => bytes === null ? "未知" :
   bytes >= 1024 ** 3 ? (bytes / 1024 ** 3).toFixed(1) + " GiB" : (bytes / 1024 ** 2).toFixed(1) + " MiB";
 const yesNo = (value: boolean | null) => value === null ? "未知" : value ? "有" : "无";
-
-export function WorktreesSidebarItem({ currentScreen, openScreen }: PluginSidebarItemProps) {
-  return <SidebarRow icon="GitBranch" label="Worktree 管理" active={currentScreen?.screenId === WORKTREES_SCREEN_ID}
-    onPress={() => openScreen({ screenId: WORKTREES_SCREEN_ID })} />;
-}
 
 export function WorktreesScreen(props: PluginScreenProps) {
   return <WorktreesContent key={props.host.id} {...props} />;
@@ -53,6 +49,7 @@ function WorktreesContent({ host, theme }: PluginScreenProps) {
     ? remoteWorktrees.data
     : localWorktrees.data;
   const [query, setQuery] = useState("");
+  const [showLocation, setShowLocation] = useState(false);
   const [filter, setFilter] = useState<Filter>("all");
   const [selected, setSelected] = useState<string[]>([]);
   const [expanded, setExpanded] = useState<string>();
@@ -125,8 +122,11 @@ function WorktreesContent({ host, theme }: PluginScreenProps) {
     <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: space.lg, gap: space.md }}>
     <View style={row}>
       <Text style={{ ...title, fontSize: font.title, flex: 1 }}>Worktree 管理</Text>
+      <Button theme={theme} label="默认目录" icon="Folder" expanded={showLocation} selected={showLocation}
+        onPress={() => setShowLocation((open) => !open)} />
       <Button theme={theme} label="刷新" icon="RefreshCw" disabled={Boolean(refreshing)} onPress={() => void run("刷新", refresh)} />
     </View>
+    {showLocation && <LocationSettingsCard host={host} theme={theme} />}
     <View style={row}>
       <Badge theme={theme} label={`全部 ${rows.length}`} />
       <Badge theme={theme} tone="success" label={`可批量 ${rows.filter(isSafe).length}`} />
