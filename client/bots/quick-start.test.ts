@@ -1,0 +1,179 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { registerLocalTs } from "../../test-support/local-ts.mjs";
+
+const loader = registerLocalTs();
+const { compileTsx, createTestRenderer, findAll, collectText } = await import("../../test-support/component-renderer");
+const uiTokens = await import("../ui/tokens");
+const launch = await import("./launch");
+const model = await import("./model");
+loader.deregister();
+
+const baseTheme = { colors: { surface0: "#000000", surface1: "#222222" } };
+const loadBotPicker = compileTsx("./quick-start.tsx", import.meta.url);
+
+function renderBotPicker(compact: boolean, composer = false) {
+  const renderer = createTestRenderer();
+  const entry: Record<string, unknown> = {};
+  const calls: string[] = [];
+  const draft = { context: "new-workspace", prompt: "Desktop draft", setPrompt: (text: string) => { draft.prompt = text; } };
+  const transport = { async send(text: string) { calls.push(text); } };
+  const store = { async ensure({ id }: { id: string }) { calls.push("ensure:" + id); return { agentId: id }; }, hostId: "host", bots: [
+    { id: "a", name: "Avery", roleTitle: "Design" },
+    { id: "b", name: "Blair", roleTitle: "Engineering" },
+  ] };
+  const modules: Record<string, unknown> = {
+    react: { ...renderer.react, useLayoutEffect: (fn: () => void) => fn() },
+    "react/jsx-runtime": renderer.reactRuntime,
+    "react-native": { Text: "Text", View: "View", Pressable: "Pressable" },
+    "@getpaseo/plugin/client": {
+      useComposer: () => draft,
+      useNewWorkspace: () => ({ host: { id: "host" } }), usePaseo: () => ({ agents: { ref: () => transport } }),
+    },
+    "@getpaseo/plugin/client/ui": {
+      Icon: "Icon", Action: "Action", ScrollView: "ScrollView", TextInput: "TextInput", Modal: { Content: "Content" }, useToast: () => ({ show: (text: string) => calls.push(text) }),
+    },
+    "../ui/primitives": { Button: "Button" },
+    "../ui/tokens": uiTokens,
+    "./identity": { BotAvatar: "Avatar" },
+    "./model": model,
+    "./store": { useBots: () => store },
+    "./launch": launch,
+  };
+  loadBotPicker(entry, id => modules[id]);
+  renderer.render({ type: composer ? entry.BotComposer : entry.BotShortcuts, key: null,
+    props: { launcher: { open: (id: string) => calls.push("open:" + id) }, host: { id: "host" }, layout: { compact }, theme: baseTheme } });
+  const nodes = (type: string) => findAll(renderer.getTree(), node => {
+    if (node.type === "TextInput") return type === (node.props.multiline ? "TextInput" : "SearchField");
+    return node.type === type;
+  });
+  function press(label: string) {
+    const button = [...nodes("Button"), ...nodes("Action"), ...nodes("Pressable")].find(n => (n.props.label ?? n.props.title ?? n.props.accessibilityLabel) === label);
+    assert.ok(button && !button.props.disabled);
+    (button.props.onPress as () => void)();
+    renderer.rerender();
+  }
+  function input(type: string, value: string) {
+    (nodes(type)[0].props.onChangeText as (text: string) => void)(value);
+    renderer.rerender();
+  }
+  return { nodes, press, input, calls, draft, transport, renderer, text: () => collectText(renderer.getTree()) };
+}
+
+test("desktop workspace uses a single bot trigger and a searchable recipient list", () => {
+  const ui = renderBotPicker(false);
+  assert.equal(ui.text().trim(), "Bot 会话");
+  ui.press("Bot 会话");
+  assert.equal(ui.nodes("Avatar").length, 2);
+  ui.input("SearchField", " ENGINEER ");
+  assert.match(ui.text(), /Blair/);
+  assert.doesNotMatch(ui.text(), /Avery/);
+  ui.input("SearchField", "nothing");
+  assert.match(ui.text(), /未找到/);
+  const composer = renderBotPicker(false, true);
+  composer.press("发给 Bot");
+  assert.equal(composer.nodes("TextInput")[0].props.value, "Desktop draft");
+  composer.input("TextInput", "");
+  assert.equal(composer.draft.prompt, "");
+  composer.input("TextInput", "New text");
+  assert.equal(composer.draft.prompt, "New text");
+});
+
+test("compact workspace offers independent bot text without a composer contribution", () => {
+  const ui = renderBotPicker(true);
+  const send = () => ui.nodes("Button").filter(n => n.props.label === "发送");
+  assert.match(ui.text(), /Bot 会话/);
+  ui.press("写给 Bot");
+  assert.equal(send().length, 2);
+  ui.input("TextInput", "   ");
+  assert.ok(send().every(n => n.props.disabled));
+  ui.input("TextInput", "Mobile draft");
+  ui.input("SearchField", "avery");
+  assert.equal(send().length, 1);
+  assert.equal(send()[0].props.disabled, false);
+  assert.equal(ui.nodes("TextInput")[0].props.value, "Mobile draft");
+});
+
+const settle = () => new Promise<void>(resolve => setImmediate(resolve));
+
+test("opens the selected conversation without sending and prevents double submission", async () => {
+  const ui = renderBotPicker(false);
+  ui.press("Bot 会话");
+  ui.input("SearchField", "engineering");
+  const click = ui.nodes("Button").find(node => node.props.label === "打开")!.props.onPress as () => void;
+  click();
+  click();
+  await settle();
+  assert.deepEqual(ui.calls, ["ensure:b", "open:b"]);
+});
+
+test("sending compact text keeps the workspace draft and clears only the delivered message", async () => {
+  const ui = renderBotPicker(true);
+  ui.press("写给 Bot");
+  ui.input("TextInput", "Mobile");
+  ui.press("发送");
+  await settle();
+  assert.deepEqual(ui.calls, ["ensure:a", "Mobile", "文字已发送给 Avery", "open:a"]);
+  assert.equal(ui.draft.prompt, "Desktop draft");
+  ui.renderer.rerender();
+  ui.press("写给 Bot");
+  assert.equal(ui.nodes("TextInput")[0].props.value, "");
+});
+
+test("desktop delivery rejects stale text, retains failed drafts and unlocks for retry", async () => {
+  const ui = renderBotPicker(false, true);
+  ui.press("发给 Bot");
+  ui.press("发送");
+  ui.draft.prompt = "Edited";
+  ui.renderer.rerender();
+  await settle();
+  assert.match(ui.calls.at(-1)!, /草稿已修改/);
+  const send = ui.transport.send;
+  ui.transport.send = async () => { throw new Error("offline"); };
+  ui.renderer.rerender();
+  ui.press("发送");
+  await settle();
+  assert.match(ui.calls.at(-1)!, /offline/);
+  assert.equal(ui.draft.prompt, "Edited");
+  ui.transport.send = send;
+  ui.renderer.rerender();
+  ui.press("发送");
+  await settle();
+  assert.deepEqual(ui.calls.slice(-3), ["Edited", "文字已发送给 Avery", "open:a"]);
+  assert.equal(ui.draft.prompt, "");
+});
+
+test("compact picker restores only its own text across mode switches and resets search", () => {
+  const ui = renderBotPicker(true);
+  const close = () => {
+    const modal = findModal();
+    (modal.props.onOpenChange as (open: boolean) => void)(false);
+    ui.renderer.rerender();
+  };
+  function findModal() {
+    return findAll(ui.renderer.getTree(), node => typeof node.props.onOpenChange === "function")[0];
+  }
+  ui.press("写给 Bot");
+  ui.input("TextInput", "Keep me");
+  ui.input("SearchField", "unknown");
+  assert.match(ui.text(), /未找到/);
+  close();
+  ui.press("Bot 会话");
+  assert.equal(ui.nodes("TextInput").length, 0);
+  assert.equal(ui.nodes("Avatar").length, 2);
+  close();
+  ui.press("写给 Bot");
+  assert.equal(ui.nodes("TextInput")[0].props.value, "Keep me");
+  const clear = ui.nodes("Button").find(n => n.props.accessibilityLabel === "清空 Bot 消息")!;
+  (clear.props.onPress as () => void)();
+  ui.renderer.rerender();
+  assert.equal(ui.nodes("TextInput")[0].props.value, "");
+  assert.equal(ui.draft.prompt, "Desktop draft");
+  assert.deepEqual(ui.calls, []);
+});
+
+test("compact composer does not duplicate the mobile actions", () => {
+  const ui = renderBotPicker(true, true);
+  assert.equal(ui.text().trim(), "");
+  assert.equal(ui.nodes("Action").length, 0);
+});

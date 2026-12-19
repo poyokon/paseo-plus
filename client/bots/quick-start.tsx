@@ -1,8 +1,8 @@
 import { useComposer, useNewWorkspace, usePaseo, type PluginHostProps } from "@getpaseo/plugin/client";
-import { Action, Modal, TextInput, useToast } from "@getpaseo/plugin/client/ui";
+import { Action, Icon, Modal, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import { useLayoutEffect, useRef, useState } from "react";
-import { Text, View } from "react-native";
-import { Button, SearchField } from "../ui/primitives";
+import { Pressable, Text, View } from "react-native";
+import { Button } from "../ui/primitives";
 import { fieldStyle, font, radius, space } from "../ui/tokens";
 import { BotAvatar } from "./identity";
 import { launchBot, type BotLauncher } from "./launch";
@@ -19,7 +19,7 @@ export function BotShortcuts(props: Props) {
 
 export function BotComposer(props: Props) {
   const composer = useComposer();
-  if (composer.context !== "new-workspace") return null;
+  if (props.layout.compact || composer.context !== "new-workspace") return null;
   return <BotActions key={props.host.id} {...props} composer={composer} />;
 }
 
@@ -85,40 +85,49 @@ function BotActions({ host, theme, layout, launcher, composer }: Props & { compo
     setVisible(true);
   }
 
-  const composerButton = <Button theme={theme} variant="ghost" size={layout.compact ? "default" : "sm"}
-    icon="Bot" label="发给 Bot" disabled={!!busy} onPress={() => show("send")} />;
+  const { compact } = layout;
+  const { colors } = theme;
+  const field = (label: string, value: string, update: (text: string) => void, multiline = false) =>
+    <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs }}>
+      <TextInput multiline={multiline} editable={!busy} value={value} onChangeText={update}
+        autoCapitalize="none" autoCorrect={false} accessibilityLabel={label}
+        placeholder={multiline ? "输入 Bot 消息" : "搜索名称或角色"} placeholderTextColor={colors.foregroundMuted}
+        style={{ ...fieldStyle(theme), flex: 1, minWidth: 0, ...(multiline ? { height: 64, textAlignVertical: "top" } : {}) }} />
+      {!!value && <Button theme={theme} icon="X" label="" variant="ghost" disabled={!!busy}
+        accessibilityLabel={multiline ? "清空 Bot 消息" : "清空搜索"} onPress={() => update("")} />}
+    </View>;
 
   return <>
-    {composer ? composerButton : layout.compact ?
-      <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-evenly",
-        backgroundColor: theme.colors.surface1, borderRadius: radius.large, minHeight: 56 }}>
-        <Button theme={theme} variant="ghost" icon="MessageCircle" label="Bot 会话"
-          disabled={!!busy} onPress={() => show("open")} />
-        <View style={{ width: 1, height: 20, backgroundColor: theme.colors.border }} />
-        {composerButton}
+    {composer ? <Action icon="Bot" title="发给 Bot" disabled={!!busy} onPress={() => show("send")} /> : compact ?
+      <View style={{ flexDirection: "row", backgroundColor: colors.surface1, borderRadius: radius.large }}>
+        {(["open", "send"] as const).map(action => {
+          const label = action === "open" ? "Bot 会话" : "写给 Bot";
+          return <Pressable key={action} accessibilityRole="button" accessibilityLabel={label}
+            accessibilityState={{ disabled: !!busy }} disabled={!!busy} onPress={() => show(action)}
+            style={({ pressed }) => ({ flex: 1, minWidth: 0, minHeight: 56, flexDirection: "row", gap: space.sm,
+              justifyContent: "center", alignItems: "center", opacity: pressed || busy ? 0.6 : 1 })}>
+            <Icon name={action === "open" ? "Bot" : "Send"} color={colors.foreground} size={16} />
+            <Text style={{ color: colors.foreground, fontSize: font.body }}>{label}</Text>
+          </Pressable>;
+        })}
+        <View pointerEvents="none" style={{ position: "absolute", left: "50%", top: 16, height: 24,
+          width: 1, backgroundColor: colors.foregroundMuted, opacity: 0.45 }} />
       </View> :
       <Action icon="Bot" title="Bot 会话" disabled={!!busy} onPress={() => show("open")} />}
     {visible && <Modal open title={sending ? "发给 Bot" : "Bot 会话"}
       onOpenChange={open => { if (!locked.current) setVisible(open); }}>
-      <Modal.Content>
+      <Modal.Content contentContainerStyle={{ padding: compact ? space.md : space.lg, gap: space.sm }}>
         {sending && <View style={{ gap: space.sm }}>
-          {composer ? <View style={{ backgroundColor: theme.colors.surface2, padding: space.md, borderRadius: radius.medium }}>
-            <Text style={{ color: empty ? theme.colors.foregroundMuted : theme.colors.foreground }}>
-              {empty ? "请先在输入框中填写消息。" : prompt}
-            </Text>
-          </View> : <TextInput multiline editable={!busy} value={localDraft} onChangeText={setLocalDraft}
-            accessibilityLabel="Bot 消息" placeholder="输入要发送给 Bot 的文字" placeholderTextColor={theme.colors.foregroundMuted}
-            style={{ ...fieldStyle(theme), minHeight: 80, maxHeight: 160, textAlignVertical: "top" }} />}
-          <Text style={{ color: theme.colors.foregroundMuted, fontSize: font.small }}>
-            {composer ? "仅发送文字，不包含附件。原输入框回车仍会创建普通会话。" : "仅发送这里的文字，工作区草稿保持不变。"}
+          <Text style={{ color: colors.foreground, fontSize: font.small }}>
+            {composer ? "与工作区草稿同步，仅发送文字，不含附件。" : "单独写给 Bot，不带入工作区草稿。"}
           </Text>
+          {field("Bot 消息", prompt, composer ? text => composer.setPrompt(text) : setLocalDraft, true)}
         </View>}
-        <SearchField theme={theme} value={query} onChangeText={setQuery} editable={!busy}
-          placeholder="搜索名称或角色" accessibilityLabel="搜索 Bot 名称或角色" />
-        <View>
+        {field("搜索 Bot 名称或角色", query, setQuery)}
+        <ScrollView style={{ maxHeight: compact ? 260 : 336 }} keyboardShouldPersistTaps="handled">
           {!bots.length && <Text style={{ color: theme.colors.foregroundMuted, padding: space.md }}>未找到匹配的 Bot</Text>}
           {bots.map((bot, index) => <View key={bot.id} style={{ flexDirection: "row", alignItems: "center",
-            gap: space.md, paddingVertical: space.sm, minHeight: 56, borderTopWidth: index ? 1 : 0, borderColor: theme.colors.border }}>
+            gap: space.md, paddingVertical: compact ? 3 : space.sm, minHeight: compact ? 52 : 56, borderTopWidth: index ? 1 : 0, borderColor: theme.colors.border }}>
             <BotAvatar bot={bot} size={32} />
             <View style={{ flex: 1, minWidth: 0 }}>
               <Text numberOfLines={1} style={{ color: theme.colors.foreground, fontWeight: "600" }}>{bot.name}</Text>
@@ -128,7 +137,7 @@ function BotActions({ host, theme, layout, launcher, composer }: Props & { compo
               accessibilityLabel={sending ? `仅发送文字给 ${bot.name}` : `打开 ${bot.name} 会话`}
               disabled={!!busy || empty} busy={busy === bot.id} onPress={() => void start(bot.id, bot.name)} />
           </View>)}
-        </View>
+        </ScrollView>
       </Modal.Content>
     </Modal>}
   </>;

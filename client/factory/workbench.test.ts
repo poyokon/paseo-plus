@@ -1,9 +1,6 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import { registerLocalTs } from "../../test-support/local-ts.mjs";
 import { test } from "node:test";
-import { compileFunction } from "node:vm";
-import ts from "typescript";
 import type { PluginProjectSnapshot } from "@getpaseo/plugin";
 import type {
   FactoryCheckRun,
@@ -21,23 +18,12 @@ const factoryEvidence = await import("../../shared/factory-evidence");
 const sharedFactory = await import("../../shared/factory");
 const factoryModel = await import("./model");
 const uiTokens = await import("../ui/tokens");
+const componentRenderer = await import("../../test-support/component-renderer");
 loader.deregister();
 
-function compileTsx(relativePath: string): (exports: Record<string, unknown>, require: (id: string) => unknown) => unknown {
-  const source = readFileSync(new URL(relativePath, import.meta.url), "utf8");
-  const { outputText } = ts.transpileModule(source, {
-    fileName: relativePath,
-    compilerOptions: {
-      target: ts.ScriptTarget.ES2022,
-      module: ts.ModuleKind.CommonJS,
-      jsx: ts.JsxEmit.ReactJSX,
-    },
-  });
-  return compileFunction(outputText, ["exports", "require"]) as (
-    exports: Record<string, unknown>,
-    require: (id: string) => unknown,
-  ) => unknown;
-}
+const compileTsx = (path: string) => componentRenderer.compileTsx(path, import.meta.url);
+const { isVNode, createTestRenderer, collectText, findAll } = componentRenderer;
+type VNode = import("../../test-support/component-renderer").VNode;
 
 const loadPrimitives = compileTsx("../ui/primitives.tsx");
 const loadSettingsPage = compileTsx("../ui/settings-page.tsx");
@@ -65,199 +51,6 @@ const baseTheme = {
     statusInfo: "#60A5FA",
   },
 };
-
-type VNode = {
-  type: unknown;
-  props: Record<string, unknown>;
-  key: string | null;
-};
-
-const FRAGMENT = Symbol("Fragment");
-
-function isVNode(value: unknown): value is VNode {
-  return typeof value === "object" && value !== null && "type" in value && "props" in value;
-}
-
-type HookBucket = {
-  states: unknown[];
-  memos: { deps: readonly unknown[] | undefined; value: unknown }[];
-  refs: { current: unknown }[];
-};
-
-function createTestRenderer() {
-  const buckets = new Map<string, HookBucket>();
-  let activePath = "root";
-  let stateCursor = 0;
-  let memoCursor = 0;
-  let refCursor = 0;
-  let lastRootElement: VNode | null = null;
-  let renderedTree: unknown = null;
-
-  function bucketFor(path: string): HookBucket {
-    let bucket = buckets.get(path);
-    if (!bucket) {
-      bucket = { states: [], memos: [], refs: [] };
-      buckets.set(path, bucket);
-    }
-    return bucket;
-  }
-
-  function depsEqual(a: readonly unknown[] | undefined, b: readonly unknown[] | undefined): boolean {
-    if (!a || !b || a.length !== b.length) return false;
-    for (let i = 0; i < a.length; i += 1) {
-      if (!Object.is(a[i], b[i])) return false;
-    }
-    return true;
-  }
-
-  const reactRuntime = {
-    Fragment: FRAGMENT,
-    jsx(type: unknown, props: Record<string, unknown>, key?: string | number) {
-      return { type, props: props ?? {}, key: key !== undefined ? String(key) : null };
-    },
-    jsxs(type: unknown, props: Record<string, unknown>, key?: string | number) {
-      return { type, props: props ?? {}, key: key !== undefined ? String(key) : null };
-    },
-  };
-
-  const react = {
-    Fragment: FRAGMENT,
-    useState<T>(initial: T | (() => T)): [T, (next: T | ((prev: T) => T)) => void] {
-      const path = activePath;
-      const index = stateCursor;
-      stateCursor += 1;
-      const bucket = bucketFor(path);
-      if (!(index in bucket.states)) {
-        bucket.states[index] = typeof initial === "function" ? (initial as () => T)() : initial;
-      }
-      const setState = (next: T | ((prev: T) => T)) => {
-        const current = bucket.states[index] as T;
-        bucket.states[index] = typeof next === "function" ? (next as (prev: T) => T)(current) : next;
-      };
-      return [bucket.states[index] as T, setState];
-    },
-    useMemo<T>(factory: () => T, deps?: readonly unknown[]): T {
-      const path = activePath;
-      const index = memoCursor;
-      memoCursor += 1;
-      const bucket = bucketFor(path);
-      const cached = bucket.memos[index];
-      if (cached && depsEqual(cached.deps, deps)) {
-        return cached.value as T;
-      }
-      const value = factory();
-      bucket.memos[index] = { deps, value };
-      return value;
-    },
-    useRef<T>(initial: T): { current: T } {
-      const path = activePath;
-      const index = refCursor;
-      refCursor += 1;
-      const bucket = bucketFor(path);
-      if (!(index in bucket.refs)) {
-        bucket.refs[index] = { current: initial };
-      }
-      return bucket.refs[index] as { current: T };
-    },
-  };
-
-  function expand(node: unknown, path: string, usedPaths: Set<string>): unknown {
-    if (node == null || typeof node === "boolean" || typeof node === "string" || typeof node === "number") {
-      return node;
-    }
-    if (Array.isArray(node)) {
-      return node.map((child, idx) => expand(child, `${path}[${idx}]`, usedPaths));
-    }
-    if (!isVNode(node)) return node;
-
-    const seg = node.key !== null ? `k:${node.key}` : typeof node.type === "function" ? node.type.name || "fn" : String(node.type);
-    const nodePath = `${path}/${seg}`;
-
-    if (node.type === FRAGMENT) {
-      return expand(node.props.children, nodePath, usedPaths);
-    }
-
-    if (typeof node.type === "function") {
-      usedPaths.add(nodePath);
-      const prevPath = activePath;
-      const prevState = stateCursor;
-      const prevMemo = memoCursor;
-      const prevRef = refCursor;
-      activePath = nodePath;
-      stateCursor = 0;
-      memoCursor = 0;
-      refCursor = 0;
-      let output: unknown;
-      try {
-        output = (node.type as (props: Record<string, unknown>) => unknown)(node.props);
-      } finally {
-        activePath = prevPath;
-        stateCursor = prevState;
-        memoCursor = prevMemo;
-        refCursor = prevRef;
-      }
-      return expand(output, `${nodePath}>`, usedPaths);
-    }
-
-    const nextProps = { ...node.props };
-    if ("children" in nextProps) {
-      nextProps.children = expand(nextProps.children, `${nodePath}.c`, usedPaths);
-    }
-    if ("trailing" in nextProps && nextProps.trailing !== undefined) {
-      nextProps.trailing = expand(nextProps.trailing, `${nodePath}.t`, usedPaths);
-    }
-    return { type: node.type, props: nextProps, key: node.key };
-  }
-
-  function render(element: VNode): unknown {
-    lastRootElement = element;
-    const usedPaths = new Set<string>();
-    renderedTree = expand(element, "root", usedPaths);
-    for (const key of [...buckets.keys()]) {
-      if (!usedPaths.has(key)) buckets.delete(key);
-    }
-    return renderedTree;
-  }
-
-  function rerender(): unknown {
-    assert.ok(lastRootElement, "rerender called before initial render");
-    return render(lastRootElement);
-  }
-
-  return { react, reactRuntime, render, rerender, getTree: () => renderedTree };
-}
-
-function collectText(node: unknown): string {
-  if (node == null || typeof node === "boolean") return "";
-  if (typeof node === "string" || typeof node === "number") return String(node);
-  if (Array.isArray(node)) return node.map(collectText).join(" ");
-  if (isVNode(node)) {
-    const own = [
-      typeof node.props.label === "string" ? node.props.label : "",
-      typeof node.props.title === "string" ? node.props.title : "",
-      typeof node.props.message === "string" ? node.props.message : "",
-      typeof node.props.hint === "string" ? node.props.hint : "",
-    ]
-      .filter(Boolean)
-      .join(" ");
-    const children = collectText(node.props.children);
-    const trailing = collectText(node.props.trailing);
-    return [own, children, trailing].filter(Boolean).join(" ");
-  }
-  return "";
-}
-
-function findAll(node: unknown, predicate: (vnode: VNode) => boolean, out: VNode[] = []): VNode[] {
-  if (Array.isArray(node)) {
-    for (const child of node) findAll(child, predicate, out);
-    return out;
-  }
-  if (!isVNode(node)) return out;
-  if (predicate(node)) out.push(node);
-  if ("children" in node.props) findAll(node.props.children, predicate, out);
-  if ("trailing" in node.props) findAll(node.props.trailing, predicate, out);
-  return out;
-}
 
 function findPressableByText(tree: unknown, textMatch: string | RegExp): VNode {
   const matches = findAll(tree, (vnode) => {
@@ -3011,79 +2804,4 @@ test("workbench batch cleanup preselects safe rows, reports actual skips and con
   await new Promise((resolve) => setImmediate(resolve));
   assert.deepEqual(h.calls.deleteRuns, [{ runIds: ["delete"], protectPendingWorktrees: true }]);
   assert.match(collectText(render()), /已永久删除记录 1 项/);
-});
-
-const loadBotPicker = compileTsx("../bots/quick-start.tsx");
-
-function renderBotPicker(compact: boolean, composer = false) {
-  const renderer = createTestRenderer();
-  const entry: Record<string, unknown> = {};
-  const store = { hostId: "host", bots: [
-    { id: "a", name: "Avery", roleTitle: "Design" },
-    { id: "b", name: "Blair", roleTitle: "Engineering" },
-  ] };
-  const modules: Record<string, unknown> = {
-    react: { ...renderer.react, useLayoutEffect: (fn: () => void) => fn() },
-    "react/jsx-runtime": renderer.reactRuntime,
-    "react-native": { Text: "Text", View: "View" },
-    "@getpaseo/plugin/client": {
-      useComposer: () => ({ context: "new-workspace", prompt: "Desktop draft" }),
-      useNewWorkspace: () => ({ host: { id: "host" } }), usePaseo: () => ({}),
-    },
-    "@getpaseo/plugin/client/ui": {
-      Action: "Action", TextInput: "TextInput", Modal: { Content: "Content" }, useToast: () => ({}),
-    },
-    "../ui/primitives": { Button: "Button", SearchField: "SearchField" },
-    "../ui/tokens": uiTokens,
-    "./identity": { BotAvatar: "Avatar" },
-    "./model": { sortBots: (bots: unknown) => bots },
-    "./store": { useBots: () => store },
-    "./launch": {},
-  };
-  loadBotPicker(entry, id => modules[id]);
-  renderer.render({ type: composer ? entry.BotComposer : entry.BotShortcuts, key: null,
-    props: { host: { id: "host" }, layout: { compact }, theme: baseTheme } });
-  const nodes = (type: string) => findAll(renderer.getTree(), node => node.type === type);
-  function press(label: string) {
-    const button = [...nodes("Button"), ...nodes("Action")].find(n => (n.props.label ?? n.props.title) === label);
-    assert.ok(button && !button.props.disabled);
-    (button.props.onPress as () => void)();
-    renderer.rerender();
-  }
-  function input(type: string, value: string) {
-    (nodes(type)[0].props.onChangeText as (text: string) => void)(value);
-    renderer.rerender();
-  }
-  return { nodes, press, input, text: () => collectText(renderer.getTree()) };
-}
-
-test("desktop workspace uses a single bot trigger and a searchable recipient list", () => {
-  const ui = renderBotPicker(false);
-  assert.equal(ui.text().trim(), "Bot 会话");
-  ui.press("Bot 会话");
-  assert.equal(ui.nodes("Avatar").length, 2);
-  ui.input("SearchField", " ENGINEER ");
-  assert.match(ui.text(), /Blair/);
-  assert.doesNotMatch(ui.text(), /Avery/);
-  ui.input("SearchField", "nothing");
-  assert.match(ui.text(), /未找到/);
-  const composer = renderBotPicker(false, true);
-  composer.press("发给 Bot");
-  assert.match(composer.text(), /Desktop draft/);
-  assert.equal(composer.nodes("TextInput").length, 0);
-});
-
-test("compact workspace offers independent bot text without a composer contribution", () => {
-  const ui = renderBotPicker(true);
-  const send = () => ui.nodes("Button").filter(n => n.props.label === "发送");
-  assert.match(ui.text(), /Bot 会话/);
-  ui.press("发给 Bot");
-  assert.equal(send().length, 2);
-  ui.input("TextInput", "   ");
-  assert.ok(send().every(n => n.props.disabled));
-  ui.input("TextInput", "Mobile draft");
-  ui.input("SearchField", "avery");
-  assert.equal(send().length, 1);
-  assert.equal(send()[0].props.disabled, false);
-  assert.equal(ui.nodes("TextInput")[0].props.value, "Mobile draft");
 });
