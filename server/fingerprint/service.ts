@@ -278,8 +278,13 @@ export class FingerprintMonitor {
         const initial = projectFeatures(await sample(), scaler);
         const initialDistance = cosineDistance(initial, baseline.centroid);
         let outliers = Number(initialDistance > baseline.threshold);
-        const initialOther = rank(initial).find((item) => item.key !== key) ?? null;
-        const needsConfirm = outliers > 0 || (initialOther !== null && initialDistance - initialOther.distance > CONFIRM_MARGIN);
+        const initialRanked = rank(initial);
+        const initialBest = initialRanked[0] ?? null;
+        const initialOther = initialRanked.find((item) => item.key !== key) ?? null;
+        const initialClosestOther = initialBest !== null && initialBest.key !== key;
+        const needsConfirm =
+          initialClosestOther &&
+          (outliers > 0 || (initialOther !== null && initialDistance - initialOther.distance > CONFIRM_MARGIN));
         const projected = [initial];
         if (needsConfirm) {
           for (let round = 0; round < confirmRounds; round++) {
@@ -293,9 +298,11 @@ export class FingerprintMonitor {
         const ranked = rank(combined);
         const best = ranked[0] ?? null;
         const bestOther = ranked.find((item) => item.key !== key) ?? null;
+        const closestIsOther = best !== null && best.key !== key;
         const driftByMargin = bestOther !== null && distance - bestOther.distance > DRIFT_MARGIN;
+        const isDrift = closestIsOther && (outliers >= 2 || driftByMargin);
         result = {
-          status: outliers >= 2 || driftByMargin ? "drift" : needsConfirm ? "warn" : "normal",
+          status: isDrift ? "drift" : needsConfirm ? "warn" : "normal",
           distance,
           closestTarget: best ? { target: best.target, distance: best.distance } : null,
           error: null,

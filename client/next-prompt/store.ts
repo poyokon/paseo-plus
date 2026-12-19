@@ -42,6 +42,8 @@ export interface EligiblePredictionClient {
 export interface EligiblePredictionControllerOptions {
   now?: () => number;
   pollIntervalMs?: number;
+  maxPollAttempts?: number;
+  enabled?: boolean;
 }
 
 interface PendingEligibleEntry {
@@ -52,7 +54,9 @@ interface PendingEligibleEntry {
 const MAX_TRIGGERED_TURN_KEYS = 200;
 const MAX_PENDING_ELIGIBLE = 50;
 const PENDING_ELIGIBLE_TTL_MS = 15 * 60_000;
-const DEFAULT_POLL_INTERVAL_MS = 500;
+const DEFAULT_POLL_BASE_MS = 2_000;
+const MAX_POLL_INTERVAL_MS = 30_000;
+const DEFAULT_MAX_POLL_ATTEMPTS = 6;
 const MAX_ERROR_MESSAGE_LENGTH = 200;
 
 export function shortAgentId(agentId: string | null | undefined): string | null {
@@ -208,12 +212,15 @@ export function createEligiblePredictionController(
   options?: EligiblePredictionControllerOptions,
 ) {
   const now = options?.now ?? Date.now;
-  const pollIntervalMs = options?.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
+  const pollIntervalMs = options?.pollIntervalMs ?? DEFAULT_POLL_BASE_MS;
+  const maxPollAttempts = Math.max(0, options?.maxPollAttempts ?? DEFAULT_MAX_POLL_ATTEMPTS);
 
   const triggeredTurnKeys = new Set<DedupeKey>();
   const inFlightNullTurnAgents = new Set<AgentId>();
   const pendingEligible = new Map<AgentId, PendingEligibleEntry>();
   const workspaceLayoutUnsubs = new Map<WorkspaceId, UnsubscribeFn>();
+  let enabled = options?.enabled ?? true;
+  let pollAttempts = 0;
   let stopPolling: UnsubscribeFn | null = null;
   let disposed = false;
 
@@ -244,9 +251,29 @@ export function createEligiblePredictionController(
     }
   };
 
+  const scheduleNextPoll = (): void => {
+    if (disposed || !enabled || pendingEligible.size === 0 || pollAttempts >= maxPollAttempts) {
+      stopPollingTimer();
+      return;
+    }
+    if (stopPolling !== null) {
+      return;
+    }
+    const delay = Math.min(MAX_POLL_INTERVAL_MS, pollIntervalMs * 2 ** pollAttempts);
+    const timer = setTimeout(() => {
+      stopPolling = null;
+      pollAttempts += 1;
+      flushFocused("poll");
+      scheduleNextPoll();
+    }, delay);
+    stopPolling = () => {
+      clearTimeout(timer);
+    };
+  };
+
   const syncWatchers = (): void => {
     const neededWorkspaces = new Set<WorkspaceId>();
-    if (!disposed) {
+    if (!disposed && enabled) {
       for (const entry of pendingEligible.values()) {
         if (typeof entry.event.workspaceId === "string" && entry.event.workspaceId.length > 0) {
           neededWorkspaces.add(entry.event.workspaceId);
@@ -255,7 +282,7 @@ export function createEligiblePredictionController(
     }
 
     for (const [workspaceId, unsub] of Array.from(workspaceLayoutUnsubs.entries())) {
-      if (disposed || !neededWorkspaces.has(workspaceId)) {
+      if (disposed || !enabled || !neededWorkspaces.has(workspaceId)) {
         workspaceLayoutUnsubs.delete(workspaceId);
         try {
           unsub();
@@ -264,7 +291,7 @@ export function createEligiblePredictionController(
       }
     }
 
-    if (!disposed && typeof client.workspaceLayout === "function") {
+    if (!disposed && enabled && typeof client.workspaceLayout === "function") {
       for (const workspaceId of neededWorkspaces) {
         if (workspaceLayoutUnsubs.has(workspaceId)) {
           continue;
@@ -273,7 +300,7 @@ export function createEligiblePredictionController(
           const unsub = client.workspaceLayout(workspaceId).subscribe(() => {
             flushFocused("layout");
           });
-          if (disposed || !hasPendingWorkspace(workspaceId)) {
+          if (disposed || !enabled || !hasPendingWorkspace(workspaceId)) {
             try {
               unsub();
             } catch {
@@ -286,15 +313,11 @@ export function createEligiblePredictionController(
       }
     }
 
-    if (disposed || pendingEligible.size === 0) {
+    if (disposed || !enabled || pendingEligible.size === 0) {
+      pollAttempts = 0;
       stopPollingTimer();
-    } else if (stopPolling === null) {
-      const timer = setInterval(() => {
-        flushFocused("poll");
-      }, pollIntervalMs);
-      stopPolling = () => {
-        clearInterval(timer);
-      };
+    } else {
+      scheduleNextPoll();
     }
   };
 
@@ -392,11 +415,12 @@ export function createEligiblePredictionController(
       }
       pendingEligible.delete(oldest);
     }
+    pollAttempts = 0;
     syncWatchers();
   };
 
-  const flushFocused = (via?: "layout" | "poll"): void => {
-    if (disposed || pendingEligible.size === 0) {
+  const flushFocused = (via?: "layout" | "focus" | "poll"): void => {
+    if (disposed || !enabled || pendingEligible.size === 0) {
       return;
     }
 
@@ -450,7 +474,7 @@ export function createEligiblePredictionController(
   };
 
   const handleEligible = (event: EligibleNextPromptEvent): boolean => {
-    if (disposed) {
+    if (disposed || !enabled) {
       return false;
     }
 
@@ -497,9 +521,26 @@ export function createEligiblePredictionController(
     return false;
   };
 
+  const setEnabled = (nextEnabled: boolean): void => {
+    if (disposed || enabled === nextEnabled) {
+      return;
+    }
+    enabled = nextEnabled;
+    if (!enabled) {
+      pendingEligible.clear();
+      pollAttempts = 0;
+      syncWatchers();
+    }
+  };
+
+  const hasPending = (agentId: AgentId): boolean => {
+    return !disposed && enabled && pendingEligible.has(agentId);
+  };
+
   const dispose = (): void => {
     disposed = true;
     pendingEligible.clear();
+    pollAttempts = 0;
     syncWatchers();
     triggeredTurnKeys.clear();
     inFlightNullTurnAgents.clear();
@@ -509,6 +550,8 @@ export function createEligiblePredictionController(
     handleEligible,
     clearPending,
     flushFocused,
+    setEnabled,
+    hasPending,
     dispose,
   };
 }

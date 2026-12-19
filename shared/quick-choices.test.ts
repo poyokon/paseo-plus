@@ -36,7 +36,6 @@ const {
   quickChoicesBlockDataSchema,
   quickChoicesSettings,
   quickChoicesTextDataSchema,
-  segmentQuickChoicesMessage,
   splitQuickChoicesTimelineMessage,
 } = await import("./quick-choices");
 
@@ -156,7 +155,6 @@ test("parseChoicesBlock rejects invalid JSON and malformed schemas without throw
     "",
     "   \n  ",
     "{invalid json",
-    '{"options": [{"label": "A"}],}',
     "null",
     "[]",
     "42",
@@ -238,19 +236,62 @@ test("splitQuickChoicesTimelineMessage splits prose and top-level choices fences
   });
 });
 
-test("segmentQuickChoicesMessage handles tilde fences, indentation, multiple fences, and streaming", () => {
-  const streamingUnclosed = '先看看：\n\n~~~choices\n{"options":[{"label":"A"';
-  const unclosedSegments = segmentQuickChoicesMessage(streamingUnclosed, "streaming");
-  assert.deepEqual(unclosedSegments, [
-    { kind: "text", text: "先看看：", phase: "complete" },
-    { kind: "choices", code: '{"options":[{"label":"A"', complete: false, fenceIndex: 0 },
-  ]);
+test("parseChoicesBlock repairs unescaped quotes and trailing commas while preserving valid JSON", () => {
+  const repairedRealBug = parseChoicesBlock(`{
+    "title": "选择格式",
+    "options": [
+      {
+        "label": "兼容 \`{"key","value"}\` 写法",
+        "description": "支持 \`{"key":"value"}\` 与 "foo "bar" baz" 描述",
+      },
+      {
+        "label": "仅严格模式",
+      },
+    ],
+  }`);
 
-  const completedUnclosed = segmentQuickChoicesMessage(streamingUnclosed, "complete");
-  assert.equal(completedUnclosed[1]?.kind, "choices");
-  if (completedUnclosed[1]?.kind === "choices") {
-    assert.equal(completedUnclosed[1].complete, true);
+  assert.equal(repairedRealBug.ok, true);
+  if (repairedRealBug.ok) {
+    assert.equal(repairedRealBug.spec.title, "选择格式");
+    assert.equal(repairedRealBug.spec.questions[0]?.options[0]?.label, '兼容 `{"key","value"}` 写法');
+    assert.equal(
+      repairedRealBug.spec.questions[0]?.options[0]?.description,
+      '支持 `{"key":"value"}` 与 "foo "bar" baz" 描述',
+    );
+    assert.equal(repairedRealBug.spec.questions[0]?.options[1]?.label, "仅严格模式");
   }
+
+  const trailingOnly = parseChoicesBlock('{"options": [{"label": "A"}],}');
+  assert.equal(trailingOnly.ok, true);
+  if (trailingOnly.ok) {
+    assert.equal(trailingOnly.spec.questions[0]?.options[0]?.label, "A");
+  }
+
+  const valid = parseChoicesBlock(JSON.stringify({ options: [{ label: 'Keep "A", [1,]' }] }));
+  assert.equal(valid.ok, true);
+  if (valid.ok) {
+    assert.equal(valid.spec.questions[0]?.options[0]?.label, 'Keep "A", [1,]');
+  }
+});
+
+test("splitQuickChoicesTimelineMessage handles tilde fences, indentation, multiple fences, and streaming", () => {
+  const streamingUnclosed = '先看看：\n\n~~~choices\n{"options":[{"label":"A"';
+  const unclosedResult = splitQuickChoicesTimelineMessage(streamingUnclosed, "streaming");
+  assert.ok(unclosedResult);
+  assert.equal(unclosedResult.items.length, 2);
+  assert.deepEqual(quickChoicesTextDataSchema.parse(unclosedResult.items[0].data), {
+    text: "先看看：",
+    phase: "complete",
+  });
+  assert.deepEqual(quickChoicesBlockDataSchema.parse(unclosedResult.items[1].data), {
+    code: '{"options":[{"label":"A"',
+    complete: false,
+    fenceIndex: 0,
+  });
+
+  const completedUnclosed = splitQuickChoicesTimelineMessage(streamingUnclosed, "complete");
+  assert.ok(completedUnclosed);
+  assert.equal(quickChoicesBlockDataSchema.parse(completedUnclosed.items[1].data).complete, true);
 
   const streamingTrailing = [
     "开头",
@@ -259,11 +300,13 @@ test("segmentQuickChoicesMessage handles tilde fences, indentation, multiple fen
     "  ```",
     "仍在输出",
   ].join("\n");
-  assert.deepEqual(segmentQuickChoicesMessage(streamingTrailing, "streaming"), [
-    { kind: "text", text: "开头", phase: "complete" },
-    { kind: "choices", code: '{"options":[{"label":"A"}]}', complete: true, fenceIndex: 0 },
-    { kind: "text", text: "仍在输出", phase: "streaming" },
-  ]);
+  const trailingResult = splitQuickChoicesTimelineMessage(streamingTrailing, "streaming");
+  assert.ok(trailingResult);
+  assert.equal(trailingResult.items.length, 3);
+  assert.deepEqual(quickChoicesTextDataSchema.parse(trailingResult.items[2].data), {
+    text: "仍在输出",
+    phase: "streaming",
+  });
 
   const multiple = [
     "```choices",

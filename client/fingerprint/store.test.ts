@@ -335,3 +335,23 @@ test("uptime helpers pad slots oldest-first, compute rates, and summarize enable
   assert.equal(withDrift.tone, "danger");
   assert.match(withDrift.title, /1 个目标确认偏离/);
 });
+
+test("fingerprint defaults disable unattended polling and v1 migration preserves configured targets", () => {
+  assert.equal(sharedModule.DEFAULT_FINGERPRINT_SETTINGS.enabled, false);
+  assert.equal(sharedModule.DEFAULT_FINGERPRINT_SETTINGS.intervalMinutes, 120);
+  assert.equal(sharedModule.fingerprintSettings.version, 2);
+
+  const migrated = sharedModule.fingerprintSettingsSchema.parse(
+    sharedModule.fingerprintSettings.migrate?.({
+      enabled: true,
+      intervalMinutes: 30,
+      targets: [{ backend: "antigravity-cli", model: "gemini-4-carbon", effort: "low", enabled: true, sessionProvider: "" }],
+      pillMode: "always",
+    }, 1),
+  );
+  assert.equal(migrated.enabled, false);
+  assert.equal(migrated.intervalMinutes, 120);
+  assert.equal(migrated.targets.length, 1);
+  assert.equal(migrated.targets[0]?.model, "gemini-4-carbon");
+  assert.equal(migrated.pillMode, "always");
+});

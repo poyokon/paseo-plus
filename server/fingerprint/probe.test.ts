@@ -21,7 +21,7 @@ const [
     InsufficientProbeSample, isValidStoredSample, parseProbeNumbers, projectFeatures,
   },
   {
-    DEFAULT_FINGERPRINT_SETTINGS, FINGERPRINT_HISTORY_LIMIT, fingerprintSettingsSchema, matchFingerprintTarget,
+    DEFAULT_FINGERPRINT_SETTINGS, FINGERPRINT_HISTORY_LIMIT, fingerprintSettings, fingerprintSettingsSchema, matchFingerprintTarget,
     targetKey, targetSchema, watchFingerprintSubscription,
   },
   { DEFAULT_NEXT_PROMPT_SETTINGS },
@@ -80,9 +80,40 @@ test("extracts 429d Hellinger features, parses longest integer run, and rejects 
   assert.doesNotThrow(() => extractProbeFeatures(Array(150).fill("355").join(",")));
 });
 
-test("migrates the passive pill setting and matches normalized provider/model/effort", () => {
+test("migrates the passive pill setting, upgrades v1 defaults safely, and matches normalized provider/model/effort", () => {
   const defaults = fingerprintSettingsSchema.parse({ pillMode: "mismatch", showDashboardBadges: true });
-  assert.deepEqual(defaults, { enabled: true, intervalMinutes: 30, baselineRounds: 5, confirmRounds: 2, targets: [], pillMode: "drift" });
+  assert.deepEqual(defaults, { enabled: false, intervalMinutes: 120, baselineRounds: 5, confirmRounds: 2, targets: [], pillMode: "drift" });
+  assert.equal(fingerprintSettings.version, 2);
+  const migratedV1 = fingerprintSettingsSchema.parse(
+    fingerprintSettings.migrate?.({
+      enabled: true,
+      intervalMinutes: 30,
+      baselineRounds: 6,
+      confirmRounds: 3,
+      targets: [big, small],
+      pillMode: "always",
+    }, 1),
+  );
+  assert.deepEqual(migratedV1, {
+    enabled: false,
+    intervalMinutes: 120,
+    baselineRounds: 6,
+    confirmRounds: 3,
+    targets: [big, small],
+    pillMode: "always",
+  });
+  const migratedCustomInterval = fingerprintSettingsSchema.parse(
+    fingerprintSettings.migrate?.({ enabled: true, intervalMinutes: 60, targets: [big] }, 1),
+  );
+  assert.equal(migratedCustomInterval.enabled, false);
+  assert.equal(migratedCustomInterval.intervalMinutes, 60);
+  assert.deepEqual(migratedCustomInterval.targets, [big]);
+  const keptV2 = fingerprintSettingsSchema.parse(
+    fingerprintSettings.migrate?.({ enabled: true, intervalMinutes: 30, targets: [big] }, 2),
+  );
+  assert.equal(keptV2.enabled, true);
+  assert.equal(keptV2.intervalMinutes, 30);
+  assert.equal(fingerprintSettings.migrate?.(null, 1), null);
   assert.equal(fingerprintSettingsSchema.safeParse({ targets: [big, big] }).success, false);
   const candidate = { target: big, status: "normal", history: [], threshold: 0.05, baselineCount: 5 } as const;
   const items = [{ ...candidate, history: [] }];
@@ -230,7 +261,52 @@ test("serializes concurrent jobs sharing the same backend and releases queued jo
   assert.equal(inFlight, 0);
 });
 
-test("uses a 30-minute timer, backs off after errors and aborts pending work on close", async (t) => {
+test("does not trigger re-probe storms or false drift when self-variance stays closest to itself", async (t) => {
+  const file = await fileFor(t);
+  const noisyBigText = Array.from({ length: 300 }, (_, i) => i < 60 ? 1 + (i * 19) % 355 : 1 + (i * 137) % 355).join(",");
+  const bigVec = extractProbeFeatures(bigText);
+  const smallVec = extractProbeFeatures(smallText);
+  const noisyVec = extractProbeFeatures(noisyBigText);
+  const scaler = buildFeatureScaler([bigVec, bigVec, smallVec, smallVec], 2);
+  const bigBaseline = buildBaseline([bigVec, bigVec], scaler);
+  const smallBaseline = buildBaseline([smallVec, smallVec], scaler);
+  const projNoisy = projectFeatures(noisyVec, scaler);
+  assert.ok(cosineDistance(projNoisy, bigBaseline.centroid) > bigBaseline.threshold);
+  assert.ok(cosineDistance(projNoisy, bigBaseline.centroid) < cosineDistance(projNoisy, smallBaseline.centroid));
+
+  let scripted: string[] = [];
+  let calls = 0;
+  const monitor = new FingerprintMonitor(file, async (target) => {
+    calls++;
+    return scripted.shift() ?? (target.model === big.model ? bigText : smallText);
+  }, () => {}, Date.now, { roundRetries: 0, roundRetryDelayMs: 0 });
+  t.after(() => monitor.close());
+  await monitor.ready;
+  monitor.configure({ ...settings, baselineRounds: 2 });
+
+  assert.equal(monitor.start(targetKey(big), true), true);
+  assert.equal(monitor.start(targetKey(small), true), true);
+  await flushTicks();
+  assert.equal(calls, 4);
+
+  scripted = [noisyBigText];
+  assert.equal(monitor.start(targetKey(big), false), true);
+  await flushTicks();
+  assert.equal(calls, 5);
+  const selfVarianceResult = monitor.snapshot().items[0].history[0];
+  assert.equal(selfVarianceResult.status, "normal");
+  assert.equal(selfVarianceResult.closestTarget?.target.model, big.model);
+
+  scripted = [smallText, noisyBigText, bigText];
+  assert.equal(monitor.start(targetKey(big), false), true);
+  await flushTicks();
+  assert.equal(calls, 8);
+  const selfClosestAfterConfirm = monitor.snapshot().items[0].history[0];
+  assert.equal(selfClosestAfterConfirm.status, "warn");
+  assert.equal(selfClosestAfterConfirm.closestTarget?.target.model, big.model);
+});
+
+test("uses a 30-minute timer when enabled, backs off after errors, stays idle when disabled, and aborts pending work on close", async (t) => {
   const file = await fileFor(t);
   t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_000 });
   let calls = 0;
@@ -247,10 +323,14 @@ test("uses a 30-minute timer, backs off after errors and aborts pending work on 
   t.after(() => monitor.close());
   await monitor.ready;
   monitor.configure({ ...settings, targets: [big, { ...small, enabled: false }] });
-  t.mock.timers.tick(1_800_000);
-  assert.equal(calls, 0);
   monitor.start(targetKey(big), true);
   await flushTicks();
+  assert.equal(calls, 5);
+  t.mock.timers.tick(10_800_000);
+  await flushTicks();
+  assert.equal(calls, 5);
+
+  monitor.configure({ ...settings, enabled: true, intervalMinutes: 30, targets: [big, { ...small, enabled: false }] });
   t.mock.timers.tick(1_799_999);
   await flushTicks();
   assert.equal(calls, 5);

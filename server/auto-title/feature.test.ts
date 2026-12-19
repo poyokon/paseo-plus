@@ -345,6 +345,77 @@ test("agent.turn.after skips factory/subagent/manual titles and aborts if rename
   }
 });
 
+test("agent.turn.after skips excluded labels and internal agents pre-timer without scheduling IPC", async () => {
+  let settingsReads = 0;
+  let timelineRefetches = 0;
+  const hooks: HookMap = new Map();
+  const server = {
+    registerSettings() {
+      return {
+        read: async () => {
+          settingsReads += 1;
+          return { status: "ready" as const, revision: "1", values: DEFAULT_AUTO_TITLE_SETTINGS };
+        },
+        subscribe: () => () => {},
+      };
+    },
+    addHook(name: string, handler: (payload: unknown, ctx: PluginHandlerContext) => Promise<unknown>) {
+      hooks.set(name, handler);
+      return () => {
+        hooks.delete(name);
+      };
+    },
+    handle() {},
+  } as unknown as PluginServerContext;
+
+  const cleanup = registerAutoTitle(server, {
+    debounceMs: 5,
+    readPaseoInstructions: async () => null,
+    async generateTitle() {
+      throw new Error("generateTitle must not be called");
+    },
+    async applyTitle() {
+      throw new Error("applyTitle must not be called");
+    },
+  });
+
+  const ctx = {
+    paseo: {
+      agents: {
+        ref() {
+          return {
+            timeline: {
+              async refetch() {
+                timelineRefetches += 1;
+                throw new Error("refetch must not be called");
+              },
+            },
+          };
+        },
+      },
+    },
+    signal: new AbortController().signal,
+  } as unknown as PluginHandlerContext;
+
+  try {
+    const turnAfter = hooks.get("agent.turn.after")!;
+    for (const agent of [
+      { id: "ag-factory-slot", workspaceId: "ws-1", parentAgentId: null, background: false, labels: { "paseo-plus.factory-run": "run-1" }, metadata: {} },
+      { id: "ag-scheduled", workspaceId: "ws-1", parentAgentId: null, background: false, labels: { "paseo.schedule-id": "sched-1" }, metadata: {} },
+      { id: "ag-subagent-label", workspaceId: "ws-1", parentAgentId: null, background: false, labels: { "paseo.parent-agent-id": "parent-1" }, metadata: {} },
+      { id: "ag-internal", workspaceId: "ws-1", parentAgentId: null, background: false, internal: true, labels: {}, metadata: {} },
+    ]) {
+      await turnAfter({ agent, turnId: "turn-1", outcome: { kind: "completed" } }, ctx);
+    }
+
+    await waitTick();
+    assert.equal(settingsReads, 0);
+    assert.equal(timelineRefetches, 0);
+  } finally {
+    await cleanup();
+  }
+});
+
 test("renameAgentTitleRpc supports direct custom rename and model-generated rename", async () => {
   const harness = createHarness();
   const applied: Array<{ agentId: string; title: string }> = [];

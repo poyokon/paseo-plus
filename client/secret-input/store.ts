@@ -22,6 +22,7 @@ export interface AgentSecretsStore {
   status: "loading" | "error" | "ready";
   error: string | null;
   secrets: SecretMetadata[];
+  toolsReady: boolean;
   creating: boolean;
   pending: SecretApproval | null;
   deciding: boolean;
@@ -79,10 +80,11 @@ export function useAgentSecrets(agentId: string): AgentSecretsStore {
   const revokeAllMutation = useMutation({
     mutationFn: () => revokeAllRpc({ agentId }),
     onSuccess: () => {
-      queryClient.setQueryData<SecretListSnapshot>(queryKey, {
+      queryClient.setQueryData<SecretListSnapshot>(queryKey, (previous) => ({
         agentId,
         secrets: [],
-      });
+        toolsReady: previous?.toolsReady,
+      }));
     },
   });
 
@@ -90,6 +92,7 @@ export function useAgentSecrets(agentId: string): AgentSecretsStore {
     status: query.isPending ? "loading" : query.isError ? "error" : "ready",
     error: query.isError ? errorMessage(query.error) : null,
     secrets: query.data?.secrets ?? [],
+    toolsReady: query.data?.toolsReady ?? false,
     creating,
     pending: query.data?.pending ?? null,
     deciding: decision.isPending,

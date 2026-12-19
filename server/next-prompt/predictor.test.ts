@@ -21,7 +21,7 @@ const loader = registerHooks({
 });
 const [
   { registerNextPrompt: contribute },
-  { DEFAULT_NEXT_PROMPT_SETTINGS, dismissNextPromptRpc, nextPromptSettingsSchema, nextPromptSubscription, refreshNextPromptRpc },
+  { DEFAULT_NEXT_PROMPT_SETTINGS, dismissNextPromptRpc, nextPromptSettings, nextPromptSettingsSchema, nextPromptSubscription, refreshNextPromptRpc },
   { parseSuggestions, predictNextPrompts, readRecentConversation, redactSecrets, runPlainCompletion },
   { SuggestionStore },
 ] = await Promise.all([
@@ -104,6 +104,51 @@ test("prefills an empty composer by default and preserves an explicit opt-out", 
 test("defaults automatic predictions to the focused agent and preserves an explicit opt-out", () => {
   assert.equal(nextPromptSettingsSchema.parse({}).onlyPredictFocusedAgent, true);
   assert.equal(nextPromptSettingsSchema.parse({ onlyPredictFocusedAgent: false }).onlyPredictFocusedAgent, false);
+});
+
+test("defaults autoPredictOnTurnEnd to false and migrates v1 settings safely while preserving custom fields", () => {
+  const defaults = nextPromptSettingsSchema.parse({});
+  assert.equal(defaults.autoPredictOnTurnEnd, false);
+  assert.equal(nextPromptSettingsSchema.parse({ autoPredictOnTurnEnd: true }).autoPredictOnTurnEnd, true);
+  assert.equal(nextPromptSettings.version, 2);
+
+  const migratedV1 = nextPromptSettingsSchema.parse(
+    nextPromptSettings.migrate?.(
+      {
+        enabled: true,
+        autoPredictOnTurnEnd: true,
+        onlyPredictFocusedAgent: false,
+        autoFillEmptyComposer: false,
+        backend: "openai-compatible",
+        model: "custom-model",
+        maxSuggestions: 2,
+        apiBaseUrl: "http://127.0.0.1:9999/v1",
+        apiKey: "secret-key",
+        customInstruction: "keep concise",
+      },
+      1,
+    ),
+  );
+  assert.deepEqual(migratedV1, {
+    enabled: true,
+    autoPredictOnTurnEnd: false,
+    onlyPredictFocusedAgent: false,
+    autoFillEmptyComposer: false,
+    backend: "openai-compatible",
+    model: "custom-model",
+    maxSuggestions: 2,
+    apiBaseUrl: "http://127.0.0.1:9999/v1",
+    apiKey: "secret-key",
+    customInstruction: "keep concise",
+  });
+
+  const keptV2 = nextPromptSettingsSchema.parse(
+    nextPromptSettings.migrate?.({ autoPredictOnTurnEnd: true, model: "v2-model" }, 2),
+  );
+  assert.equal(keptV2.autoPredictOnTurnEnd, true);
+  assert.equal(keptV2.model, "v2-model");
+  assert.equal(nextPromptSettings.migrate?.(null, 1), null);
+  assert.deepEqual(nextPromptSettings.migrate?.(["invalid"], 1), ["invalid"]);
 });
 
 test("defaults to Antigravity CLI and Gemini 4 Hydrogen Low", () => {
@@ -443,7 +488,7 @@ const conversation = [
   entry("current", "assistant_message", "The interface is ready."),
 ];
 const directAutomaticSettings = {
-  ...DEFAULT_NEXT_PROMPT_SETTINGS, backend: "openai-compatible", onlyPredictFocusedAgent: false,
+  ...DEFAULT_NEXT_PROMPT_SETTINGS, autoPredictOnTurnEnd: true, backend: "openai-compatible", onlyPredictFocusedAgent: false,
 } as const;
 
 test("debounces successful turns and cancels scheduled work on turn start, archive, close, dismiss, or disposal", async (t) => {
@@ -580,7 +625,7 @@ test("broadcasts focused eligibility without caching or predicting, then predict
     entry(turnId, "user_message", "Private timeline text"),
     entry(turnId, "assistant_message", "Private assistant reply"),
   ], { agent }), async () => { throw new Error("Agent list unavailable"); });
-  const plugin = startPlugin(paseo, { ...DEFAULT_NEXT_PROMPT_SETTINGS, backend: "openai-compatible" }, agentId);
+  const plugin = startPlugin(paseo, { ...DEFAULT_NEXT_PROMPT_SETTINGS, autoPredictOnTurnEnd: true, backend: "openai-compatible" }, agentId);
   t.after(plugin.cleanup);
   const events: NextPromptEvent[] = [];
   const firstSubscription = new AbortController();
@@ -631,7 +676,10 @@ test("broadcasts focused eligibility without caching or predicting, then predict
 
 test("normalizes a missing hook turn ID to null before broadcasting eligibility", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
-  const plugin = startPlugin(fakePaseo(async () => page(conversation)));
+  const plugin = startPlugin(fakePaseo(async () => page(conversation)), {
+    ...DEFAULT_NEXT_PROMPT_SETTINGS,
+    autoPredictOnTurnEnd: true,
+  });
   t.after(plugin.cleanup);
   const events: NextPromptEvent[] = [];
   plugin.listen(events, new AbortController().signal);
@@ -639,6 +687,81 @@ test("normalizes a missing hook turn ID to null before broadcasting eligibility"
   t.mock.timers.tick(1_500);
   await setImmediate();
   assert.deepEqual(events.at(-1), { kind: "eligible", agentId: "agent", workspaceId: "workspace", turnId: null });
+});
+
+test("skips automatic prediction pre-timer for excluded labels, internal/background/child agents, and default-off settings while keeping manual refresh working", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let timelineReads = 0;
+  let settingsReads = 0;
+  let settingsListener: ((state: { status: "ready"; values: typeof DEFAULT_NEXT_PROMPT_SETTINGS }) => void) | undefined;
+  const hooks = new Map<string, (event: unknown, context: PluginHandlerContext) => Promise<void>>();
+  const handlers = new Map<string, (input: unknown, context: unknown) => unknown>();
+  let currentSettings = { ...DEFAULT_NEXT_PROMPT_SETTINGS, backend: "openai-compatible" as const };
+  const fetch = t.mock.method(globalThis, "fetch", async () => chatResponse());
+  const paseo = fakePaseo(async () => {
+    timelineReads++;
+    return page(conversation);
+  });
+
+  const cleanup = contribute({
+    registerSettings: () => ({
+      read: async () => {
+        settingsReads++;
+        return { status: "ready" as const, values: currentSettings };
+      },
+      subscribe: (listener: (state: { status: "ready"; values: typeof DEFAULT_NEXT_PROMPT_SETTINGS }) => void) => {
+        settingsListener = listener;
+        return () => { settingsListener = undefined; };
+      },
+    }),
+    handle: ({ name }: { name: string }, handler: (input: unknown, context: unknown) => unknown) => handlers.set(name, handler),
+    addHook: (name: string, hook: (event: unknown, context: PluginHandlerContext) => Promise<void>) => {
+      hooks.set(name, hook);
+      return () => { hooks.delete(name); };
+    },
+  } as unknown as PluginServerContext);
+  t.after(cleanup);
+  await setImmediate();
+  const initialSettingsReads = settingsReads;
+
+  const turnAfter = hooks.get("agent.turn.after")!;
+  const baseAgent = { id: "agent", workspaceId: "workspace", background: false, parentAgentId: null };
+
+  await turnAfter({ agent: baseAgent, turnId: "t1", ...completed }, { paseo } as PluginHandlerContext);
+  t.mock.timers.tick(2_000);
+  await setImmediate();
+  assert.equal(timelineReads, 0);
+  assert.equal(settingsReads, initialSettingsReads);
+  assert.equal(fetch.mock.callCount(), 0);
+
+  const manualResult = await handlers.get(refreshNextPromptRpc.name)!(
+    refreshNextPromptRpc.input.parse({ agentId: "agent" }),
+    { paseo },
+  );
+  assert.deepEqual(manualResult, { ok: true, error: null });
+  assert.equal(fetch.mock.callCount(), 1);
+
+  currentSettings = { ...currentSettings, autoPredictOnTurnEnd: true, onlyPredictFocusedAgent: false };
+  settingsListener?.({ status: "ready", values: currentSettings });
+  const readsBeforeGuards = timelineReads;
+  const settingsBeforeGuards = settingsReads;
+
+  for (const guardedAgent of [
+    { ...baseAgent, background: true },
+    { ...baseAgent, internal: true },
+    { ...baseAgent, parentAgentId: "parent-1" },
+    { ...baseAgent, labels: { "paseo-plus.factory-run": "run-1" } },
+    { ...baseAgent, labels: { "paseo.schedule-id": "sched-1" } },
+    { ...baseAgent, labels: { "paseo.parent-agent-id": "parent-1" } },
+    { ...baseAgent, labels: { "observatory.role": "observer" } },
+  ]) {
+    await turnAfter({ agent: guardedAgent, turnId: "t2", ...completed }, { paseo } as PluginHandlerContext);
+  }
+  t.mock.timers.tick(2_000);
+  await setImmediate();
+  assert.equal(timelineReads, readsBeforeGuards);
+  assert.equal(settingsReads, settingsBeforeGuards);
+  assert.equal(fetch.mock.callCount(), 1);
 });
 
 test("revalidates deferred automatic refreshes and silently skips stale or busy sessions", async (t) => {
@@ -655,7 +778,7 @@ test("revalidates deferred automatic refreshes and silently skips stale or busy 
     }] : [],
     pageInfo: { nextCursor: null, prevCursor: null, hasMore: false },
   }) as unknown as AgentList);
-  const settings = { ...DEFAULT_NEXT_PROMPT_SETTINGS, backend: "openai-compatible" as const };
+  const settings = { ...DEFAULT_NEXT_PROMPT_SETTINGS, autoPredictOnTurnEnd: true, backend: "openai-compatible" as const };
   const plugin = startPlugin(paseo, settings);
   t.after(plugin.cleanup);
   const events: NextPromptEvent[] = [];

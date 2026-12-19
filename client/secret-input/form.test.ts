@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { registerHooks } from "node:module";
 import { test } from "node:test";
+import { compileFunction } from "node:vm";
+import ts from "typescript";
 
 const sourceDir = new URL("../../", import.meta.url).href;
 registerHooks({
@@ -18,9 +21,17 @@ registerHooks({
 });
 
 const [
-  { formatSecretPromptReference, formatSecretRemainingTtl },
-  { buildSecretCreatePayload, createInitialDraft, formatInsertSnippet },
+  sharedSecretInput,
+  formModule,
 ] = await Promise.all([import("../../shared/secret-input"), import("./form")]);
+
+const {
+  formatSecretPromptReference,
+  formatSecretRemainingTtl,
+  secretInputSettings,
+  watchActiveSecretsSub,
+} = sharedSecretInput;
+const { buildSecretCreatePayload, createInitialDraft, formatInsertSnippet } = formModule;
 
 test("buildSecretCreatePayload validates credentials, infers label, and forces oneTime when allowPlaintextRead is enabled", () => {
   const empty = createInitialDraft("credentials");
@@ -124,4 +135,139 @@ test("credential labels never reuse a login, a URL with credentials, or its quer
   });
   assert.doesNotMatch(snippet, /private|example\.test/);
   assert.equal(buildSecretCreatePayload("a", { ...createInitialDraft(), url: "https://example.test" }).ok, false);
+});
+
+test("secretInputSettings defaults to disabled", () => {
+  assert.deepEqual(secretInputSettings.schema.parse({}), { enabled: false });
+});
+
+test("registerSecretInputPills uses one global active summary watch, avoids per-agent watches, and handles reload/recreation races", async () => {
+  const { outputText } = ts.transpileModule(readFileSync(new URL("./popover.tsx", import.meta.url), "utf8"), {
+    fileName: "./popover.tsx",
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX },
+  });
+  const runner = compileFunction(outputText, ["exports", "require"]) as (
+    exports: Record<string, unknown>,
+    require: (id: string) => unknown,
+  ) => unknown;
+  const modExports: Record<string, unknown> = {};
+  runner(modExports, (id: string) => {
+    if (id === "../../shared/secret-input") return sharedSecretInput;
+    if (id === "./form") return formModule;
+    if (id === "react" || id === "react/jsx-runtime") {
+      return { jsx: () => null, jsxs: () => null, Fragment: Symbol("Fragment"), useMemo: (f: () => unknown) => f(), useState: (v: unknown) => [v, () => {}] };
+    }
+    if (id === "react-native" || id === "@getpaseo/plugin/client" || id === "@getpaseo/plugin/client/ui" || id === "./store" || id === "../ui/primitives" || id === "../ui/tokens") {
+      return {};
+    }
+    throw new Error(`Unexpected import: ${id}`);
+  });
+
+  const registerSecretInputPills = modExports.registerSecretInputPills as (client: unknown) => () => void;
+
+  type AgentListener = {
+    snapshot: (payload: { entries: Array<{ agent: { id: string; workspaceId: string } }> }) => void;
+    update: (message: { type: string; payload: { kind: string; agent?: { id: string; workspaceId: string }; agentId?: string } }) => void;
+  };
+  let agentListener: AgentListener | null = null;
+  const pills = new Map<string, {
+    workspaceId: string;
+    initial: { icon?: string; label?: string; title?: string };
+    updates: Array<{ icon?: string; label?: string; title?: string }>;
+  }>();
+  const watches: Array<{
+    sub: unknown;
+    callback: (snapshot: { agents: Array<{ agentId: string; count: number; hasPending: boolean }> }) => void;
+    released: boolean;
+  }> = [];
+
+  const client = {
+    addComposerPill({ agentId, workspaceId, button }: { agentId: string; workspaceId: string; button: { icon?: string; label?: string; title?: string } }) {
+      const record = { workspaceId, initial: button, updates: [] as Array<{ icon?: string; label?: string; title?: string }> };
+      pills.set(agentId, record);
+      return {
+        update(patch: { icon?: string; label?: string; title?: string }) {
+          record.updates.push(patch);
+        },
+        remove() {
+          if (pills.get(agentId) === record) pills.delete(agentId);
+        },
+      };
+    },
+    subscribe(sub: unknown, _input: unknown, callback: (snapshot: { agents: Array<{ agentId: string; count: number; hasPending: boolean }> }) => void) {
+      const record = { sub, callback, released: false };
+      watches.push(record);
+      return {
+        async release() {
+          record.released = true;
+        },
+      };
+    },
+    paseo: {
+      agents: {
+        async list() {
+          return {
+            subscription: {
+              subscribe(listener: AgentListener) {
+                agentListener = listener;
+                return () => {
+                  agentListener = null;
+                };
+              },
+              async release() {},
+            },
+          };
+        },
+      },
+    },
+  };
+
+  const cleanup = registerSecretInputPills(client);
+  try {
+    assert.equal(watches.length, 1);
+    assert.equal(watches[0]!.sub, watchActiveSecretsSub);
+
+    watches[0]!.callback({
+      agents: [{ agentId: "a1", count: 2, hasPending: true }],
+    });
+
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.ok(agentListener);
+    (agentListener as AgentListener).snapshot({
+      entries: [
+        { agent: { id: "a1", workspaceId: "ws-1" } },
+        { agent: { id: "a2", workspaceId: "ws-1" } },
+        { agent: { id: "a3", workspaceId: "ws-2" } },
+      ],
+    });
+
+    assert.equal(watches.length, 1);
+    assert.equal(pills.size, 3);
+    assert.equal(pills.get("a1")?.initial.label, "凭据待确认");
+    assert.equal(pills.get("a1")?.initial.icon, "AlertTriangle");
+    assert.equal(pills.get("a2")?.initial.label, "加密输入");
+
+    (agentListener as AgentListener).update({
+      type: "agent_update",
+      payload: { kind: "upsert", agent: { id: "a1", workspaceId: "ws-2" } },
+    });
+    assert.equal(pills.get("a1")?.workspaceId, "ws-2");
+    assert.equal(pills.get("a1")?.initial.label, "凭据待确认");
+
+    watches[0]!.callback({
+      agents: [
+        { agentId: "a1", count: 2, hasPending: false },
+        { agentId: "a2", count: 1, hasPending: false },
+      ],
+    });
+    assert.equal(pills.get("a1")?.updates.at(-1)?.label, "加密输入 (2)");
+    assert.equal(pills.get("a2")?.updates.at(-1)?.label, "加密输入 (1)");
+
+    watches[0]!.callback({ agents: [] });
+    assert.equal(pills.get("a1")?.updates.at(-1)?.label, "加密输入");
+    assert.equal(pills.get("a2")?.updates.at(-1)?.label, "加密输入");
+  } finally {
+    cleanup();
+  }
+  assert.equal(watches[0]!.released, true);
 });

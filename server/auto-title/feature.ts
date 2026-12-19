@@ -114,6 +114,17 @@ function hasExcludedLabel(labels: Readonly<Record<string, string>> | null | unde
   return EXCLUDED_LABELS.some((label) => Object.hasOwn(labels, label));
 }
 
+function readHookAgentLabels(agent: unknown): Readonly<Record<string, string>> | undefined {
+  if (typeof agent !== "object" || agent === null || !("labels" in agent)) return undefined;
+  const candidate = (agent as { labels?: unknown }).labels;
+  if (typeof candidate !== "object" || candidate === null || Array.isArray(candidate)) return undefined;
+  return candidate as Readonly<Record<string, string>>;
+}
+
+function isHookAgentInternal(agent: unknown): boolean {
+  return typeof agent === "object" && agent !== null && "internal" in agent && Boolean((agent as { internal?: unknown }).internal);
+}
+
 export function registerAutoTitle(
   server: PluginServerContext,
   options: RegisterAutoTitleOptions = {},
@@ -388,7 +399,11 @@ export function registerAutoTitle(
     }),
     server.addHook("agent.turn.after", async ({ agent, turnId, outcome }, context) => {
       if (disposed || outcome.kind !== "completed") return;
-      if (agent.background || agent.parentAgentId) return;
+      if (agent.background || isHookAgentInternal(agent) || agent.parentAgentId) return;
+      if (hasExcludedLabel(readHookAgentLabels(agent))) {
+        completedAgents.add(agent.id);
+        return;
+      }
       if (completedAgents.has(agent.id)) return;
       if (
         readMetadataFlag(agent.metadata, AUTO_TITLE_EXPLICIT_METADATA_KEY) ||
