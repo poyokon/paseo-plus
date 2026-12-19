@@ -99,7 +99,7 @@ async function setup(t: TestContext, theme = light, width = 375) {
 
   let beforeRequest: (() => Promise<void>) | undefined;
   let afterRequest: (() => Promise<void>) | undefined;
-  let mode: "screen" | "shortcut" = "screen";
+  let mode: "screen" | "shortcut" | "new-workspace" = "screen";
   let params: Record<string, string> = {};
   const route = new EventTarget();
   const location = { href: "http://fixture.invalid/bots" };
@@ -207,7 +207,7 @@ async function setup(t: TestContext, theme = light, width = 375) {
       useToast: () => ({ show() {} }),
     },
     "@getpaseo/plugin/client": {
-      useComposer: () => composer, useComposers: () => composerSnapshot,
+      useComposer: () => composer, useComposers: () => composerSnapshot, useNewWorkspace: () => ({ host }),
       usePaseo: () => ({
         providers: {
           listAvailable: async () => ({ providers: [{ provider: "codex", available: true }] }),
@@ -249,7 +249,9 @@ async function setup(t: TestContext, theme = light, width = 375) {
   const { BotsSection } = load("./sidebar-section", "../client/bots/sidebar-section.tsx");
   load("./draft", "../client/bots/draft.tsx");
   const { BotsScreen } = load("./screen", "../client/bots/screen.tsx");
-  const { BotComposer } = load("./quick-start", "../client/bots/quick-start.tsx");
+  load("../web", "../client/web.ts");
+  load("./topic-picker", "../client/bots/topic-picker.tsx");
+  const { BotComposer, BotShortcuts } = load("./quick-start", "../client/bots/quick-start.tsx");
   const openScreen = (next: { params?: Record<string, string> }) => navigate(next.params, "screen",
     webDocument.activeElement === managementButton ? managementButton : body);
   const launcher = launch.createBotLauncher(openScreen as Parameters<typeof launch.createBotLauncher>[0]);
@@ -261,7 +263,8 @@ async function setup(t: TestContext, theme = light, width = 375) {
     type: renderer.reactRuntime.Fragment, key: null, props: { children: [
       includeSidebar && { type: BotsSection, key: "sidebar",
         props: { theme, store, openScreen: launcher.openScreen } },
-      { key: null, type: mode === "screen" ? BotsScreen : BotComposer, props: { ...screenProps, params } },
+      { key: null, type: mode === "screen" ? BotsScreen : mode === "new-workspace" ? BotShortcuts : BotComposer,
+        props: { ...screenProps, params } },
     ] },
   });
   const buttons = (label: string) => findAll(render(), node => node.type === "Pressable" &&
@@ -292,7 +295,7 @@ async function setup(t: TestContext, theme = light, width = 375) {
     await unregister();
   };
   return {
-    launcher, provider, host, bot, requests, opened, verified,
+    launcher, provider, host, bot, service, requests, opened, verified,
     gate, attach, navigate, render, button, press, input, change, select, draft,
     openDraft() {
       webDocument.activeElement = otherButton;
@@ -489,6 +492,30 @@ test("rendered draft retries the catalog and sends the selected model once via k
   assert.equal(JSON.parse(h.provider.calls.config).provider, "codex/fast");
   assert.equal(JSON.parse(h.provider.calls.config).thinkingOptionId, "low");
   assert.equal(h.opened[0].agentId, h.provider.sent[0].agentId);
+});
+
+test("New workspace starts a separate topic and sends only to the newly created agent", async t => {
+  const h = await setup(t, dark, 1060);
+  const previous = await h.service.createThread({ id: h.bot.id }, h.provider.paseo);
+  Object.assign(h.bot, (await h.service.list()).bots[0]);
+  assert.equal(h.bot.activeAgentId, previous.agentId);
+  h.catalogReady();
+  h.setSource("工作区原文");
+  h.navigate({}, "new-workspace");
+  const picker = findAll(h.render(), node => node.type === "Combobox")[0];
+  await (picker.props.onSelect as Action)({ item: { id: h.bot.id, label: h.bot.name } });
+  assert.equal(h.input().props.value, "");
+  assert.equal(h.source(), "工作区原文");
+  assert.equal(h.opened.length + h.requests.length + h.provider.sent.length, 0);
+  assert.equal(h.provider.calls.create, 1);
+  h.change("新话题首条消息");
+  await until(() => h.select()?.props.value === "wide" ? true : undefined);
+  h.press("发送");
+  const target = await until(() => h.opened[0]);
+  assert.notEqual(target.agentId, previous.agentId);
+  assert.equal(h.provider.calls.create, 2);
+  assert.deepEqual(h.provider.sent.map(({ agentId, text }) => [agentId, text]), [[target.agentId, "新话题首条消息"]]);
+  assert.equal(h.source(), "工作区原文");
 });
 
 test("rendered quick start keeps the source and old draft until the user confirms transfer", async t => {

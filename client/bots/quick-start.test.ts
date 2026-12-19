@@ -8,28 +8,33 @@ const uiTokens = await import("../ui/tokens");
 const shared = await import("../../shared/bots");
 const launch = await import("./launch");
 const model = await import("./model");
+const web = await import("../web");
 loader.deregister();
 
-const baseTheme = { colors: { surface0: "#000000", surface1: "#222222" } };
+const baseTheme = { colors: { surface0: "#000000", surface1: "#222222", statusSuccess: "#33cc88" } };
 const loadBotPicker = compileTsx("./quick-start.tsx", import.meta.url);
+const loadTopicPicker = compileTsx("./topic-picker.tsx", import.meta.url);
 
-function renderBotPicker(compact: boolean, composer = false) {
+function renderBotPicker(compact: boolean, composer = false, layer?: unknown) {
   const renderer = createTestRenderer();
   const layout = { compact };
   const entry: Record<string, unknown> = {};
   const calls: string[] = [];
   const draft = { context: "new-workspace", prompt: "Desktop draft", setPrompt: (text: string) => { draft.prompt = text; } };
   const transport = { async send(text: string) { calls.push(text); } };
-  const launcher = { getActive: () => undefined, recoveries: () => [], open(id: string) { calls.push("open:" + id); } };
+  const launcher = {
+    ...launch.createBotLauncher(({ params }) => { calls.push(params?.action ?? "draft:" + params?.botId); }),
+    open(id: string) { calls.push("open:" + id); },
+  };
+  const runtime = { provider: "codex", model: "fast" };
   const store = { error: "", async findAgent({ id }: { id: string }) { calls.push("ensure:" + id); return { agentId: id }; }, hostId: "host", bots: [
-    { id: "a", name: "Avery", roleTitle: "Design", activeAgentId: "a" },
-    { id: "b", name: "Blair", roleTitle: "Engineering", activeAgentId: "b" },
+    { id: "a", name: "Avery", roleTitle: "Design", activeAgentId: "a", runtime, threads: [{ agentId: "a" }] },
+    { id: "b", name: "Blair", roleTitle: "Engineering", activeAgentId: null, runtime, threads: [{ agentId: "b" }] },
   ] };
-  let cleanup: (() => void) | undefined;
   const modules: Record<string, unknown> = {
-    react: { ...renderer.react, useLayoutEffect: (fn: () => () => void) => { cleanup?.(); cleanup = fn(); } },
+    react: renderer.react,
     "react/jsx-runtime": renderer.reactRuntime,
-    "react-native": { Text: "Text", View: "View", Pressable: "Pressable" },
+    "react-native": { Text: "Text", View: "View", Pressable: "Pressable", Platform: { OS: "web" } },
     "@getpaseo/plugin/client": {
       useComposer: () => draft,
       useNewWorkspace: () => ({ host: { id: "host" } }), usePaseo: () => ({ agents: { ref: () => transport } }),
@@ -44,7 +49,16 @@ function renderBotPicker(compact: boolean, composer = false) {
     "./store": { useBots: () => store },
     "./launch": launch,
     "../../shared/bots": shared,
+    "../web": {
+      dockTopicPicker: (platform: string, _: unknown, update: Parameters<typeof web.dockTopicPicker>[2]) =>
+        web.dockTopicPicker(platform, layer, update),
+      bindTopicPicker: (platform: string, _: unknown, close: Parameters<typeof web.bindTopicPicker>[2], choose: Parameters<typeof web.bindTopicPicker>[3]) =>
+        web.bindTopicPicker(platform, layer, close, choose),
+    },
   };
+  const topic = {};
+  loadTopicPicker(topic, id => modules[id]);
+  modules["./topic-picker"] = topic;
   loadBotPicker(entry, id => modules[id]);
   renderer.render({ type: composer ? entry.BotComposer : entry.BotShortcuts, key: null,
     props: { launcher, host: { id: "host" }, layout, theme: baseTheme } });
@@ -67,25 +81,178 @@ function renderBotPicker(compact: boolean, composer = false) {
   const select = (id = "a", label = "Avery") =>
     (picker().onSelect as (input: { item: { id: string; label: string } }) => void | Promise<void>)({ item: { id, label } });
   const send = () => nodes("Pressable").find(n => n.props.accessibilityLabel === "仅发送文字给 Avery")!;
-  return { layout, nodes, press, input, search, select, send, calls, draft, transport, renderer, store, launcher, unmount: () => cleanup?.(), text: () => collectText(renderer.getTree()) };
+  const unmount = () => renderer.render({ type: "View", props: {}, key: null });
+  return { layout, nodes, press, input, search, select, send, calls, draft, transport, renderer, store, launcher, unmount, text: () => collectText(renderer.getTree()) };
 }
 
 const settle = () => new Promise<void>(resolve => setImmediate(resolve));
 
-test("desktop selection opens directly and searches by role or name", async () => {
+function renderDock() {
+  const listeners = new Map<string, (event: object) => void>();
+  const input = {};
+  let height = 820;
+  let width = 860;
+  let present = true;
+  let resize: (() => void) | undefined;
+  const viewport = {
+    get innerHeight() { return height; },
+    ResizeObserver: class {
+      constructor(fn: () => void) { resize = fn; }
+      observe() {}
+      disconnect() { resize = undefined; }
+    },
+    addEventListener(name: string, fn: () => void) { listeners.set(name, fn); },
+    removeEventListener(name: string) { listeners.delete(name); },
+  };
+  const button = { getBoundingClientRect: () => ({ top: 372, bottom: 404, right: 220, height: 32 }) };
+  const form = {
+    querySelector: (selector: string) => present && selector.includes("import-session") ? button : null,
+    querySelectorAll: () => [button],
+    contains: () => present,
+    getBoundingClientRect: () => ({ top: 80, bottom: 404, left: 80, right: width }),
+    appendChild: (child: { parentElement: unknown }) => { child.parentElement = form; },
+  };
+  const row = { parentElement: form, getBoundingClientRect: () => ({ bottom: 180 }) };
+  const origin = {
+    closest: () => row,
+    appendChild: (child: { parentElement: unknown }) => { child.parentElement = origin; },
+  };
+  const layer = {
+    parentElement: origin as unknown,
+    ownerDocument: { ...viewport, defaultView: viewport },
+    contains: (target: unknown) => target === input,
+    querySelector: () => input,
+  };
+  const ui = renderBotPicker(false, false, layer);
+  ui.renderer.rerender();
+  function event(type: string, props: object) {
+    let consumed = false;
+    listeners.get(type)?.({ target: input, preventDefault() { consumed = true; }, stopPropagation() {}, ...props });
+    ui.renderer.rerender();
+    return consumed;
+  }
+  return {
+    ...ui, layer, origin, form, listeners,
+    key: (key: string, props?: object) => event("keydown", { key, ...props }),
+    outside: () => event("pointerdown", { target: {} }),
+    resize(w: number, h: number, hasButton = true) {
+      width = w;
+      height = h;
+      present = hasButton;
+      resize?.();
+      ui.renderer.rerender();
+    },
+    observing: () => !!resize,
+  };
+}
+
+test("desktop places the picker beside import, flips it when short and cleans up on leave", () => {
+  const ui = renderDock();
+  const panel = () => ui.nodes("View").map(node => node.props.style as Record<string, number>)
+    .find(style => style?.width === 320)!;
+  assert.equal(ui.layer.parentElement, ui.form);
+  assert.equal(ui.nodes("Combobox").length, 0);
+  assert.ok(ui.nodes("View").some(node => {
+    const style = node.props.style as { left?: number; bottom?: number };
+    return style?.left === 150 && style.bottom === 0;
+  }));
+  ui.press("新建 Bot 话题");
+  assert.equal(panel().top, 40);
+  assert.equal(ui.nodes("Avatar").length, 2);
+  assert.match(ui.text(), /Engineering/);
+  ui.resize(500, 476);
+  assert.equal(panel().bottom, 40);
+  assert.equal(panel().left, -62);
+  ui.outside();
+  assert.equal(ui.nodes("SearchField").length, 0);
+  ui.press("新建 Bot 话题");
+  assert.equal(ui.key("Escape"), true);
+  assert.equal(ui.nodes("SearchField").length, 0);
+  ui.resize(320, 480);
+  assert.equal(ui.nodes("Combobox").length, 1);
+  ui.resize(860, 820, false);
+  assert.equal(ui.nodes("Combobox").length, 1);
+  ui.resize(860, 820);
+  ui.press("新建 Bot 话题");
+  ui.unmount();
+  assert.equal(ui.layer.parentElement, ui.origin);
+  assert.equal(ui.listeners.size, 0);
+  assert.equal(ui.observing(), false);
+  assert.deepEqual(ui.calls, []);
+});
+
+test("topic menu supports arrow keys and ignores IME, empty results and repeated Enter", () => {
+  const ui = renderDock();
+  ui.press("新建 Bot 话题");
+  ui.input("SearchField", " ENGINEER ");
+  assert.equal(ui.nodes("Avatar").length, 1);
+  assert.match(ui.text(), /Blair/);
+  ui.input("SearchField", "missing");
+  assert.match(ui.text(), /未找到/);
+  assert.equal(ui.key("Enter"), true);
+  ui.input("SearchField", "");
+  assert.equal(ui.key("ArrowUp"), true);
+  assert.equal(ui.key("ArrowDown"), true);
+  assert.equal(ui.key("Enter", { isComposing: true }), false);
+  assert.equal(ui.key("Enter", { keyCode: 229 }), false);
+  assert.equal(ui.key("Enter", { repeat: true }), true);
+  assert.deepEqual(ui.calls, []);
+  assert.equal(ui.key("ArrowDown"), true);
+  assert.equal(ui.key("Enter"), true);
+  assert.deepEqual(ui.calls, ["draft:b"]);
+  assert.equal(ui.launcher.getActive("host", "b")?.text, "");
+  assert.equal(ui.draft.prompt, "Desktop draft");
+  ui.unmount();
+});
+
+test("the empty list still offers Bot creation without creating an agent or losing text", async () => {
+  const ui = renderDock();
+  ui.store.bots = [];
+  ui.renderer.rerender();
+  ui.press("新建 Bot 话题");
+  assert.match(ui.text(), /暂无 Bot/);
+  ui.press("创建新 Bot");
+  assert.deepEqual(ui.calls, ["create"]);
+  assert.equal(ui.draft.prompt, "Desktop draft");
+  ui.unmount();
+  const fallback = renderBotPicker(false);
+  fallback.store.bots = [];
+  fallback.renderer.rerender();
+  const [create] = await fallback.search("");
+  await fallback.select(create.id, create.label);
+  assert.deepEqual(fallback.calls, ["create"]);
+  const compact = renderBotPicker(true);
+  compact.store.bots = [];
+  compact.renderer.rerender();
+  compact.press("创建新 Bot");
+  assert.deepEqual(compact.calls, ["create"]);
+});
+
+test("new workspace searches by role or name and starts a new topic even with an open thread", async () => {
   const ui = renderBotPicker(false);
-  assert.equal(ui.text().trim(), "Bot 会话");
-  assert.deepEqual((await ui.search(" ENGINEER ")).map(b => b.id), ["b"]);
+  assert.equal(ui.text().trim(), "Bot");
+  assert.deepEqual(await ui.search(" ENGINEER "), [{ id: "b", label: "Blair", description: "新话题 · Engineering" }]);
   assert.deepEqual((await ui.search("avery")).map(b => b.id), ["a"]);
   assert.deepEqual(await ui.search("no match"), []);
   await ui.select("b", "Blair");
-  assert.deepEqual(ui.calls, ["ensure:b", "open:b"]);
+  assert.deepEqual(ui.calls, ["draft:b"]);
+  assert.equal(ui.launcher.getActive("host", "b")?.text, "");
+  assert.equal(ui.draft.prompt, "Desktop draft");
 });
 
-test("rapid selection can only open once", async () => {
+test("rapid selection creates just one blank topic and keeps the previous draft recoverable", async () => {
   const ui = renderBotPicker(false);
+  ui.launcher.openDraft("host", "a", ui.store.bots[0].runtime, "Keep me");
+  const previous = ui.launcher.getActive("host", "a")!;
+  ui.calls.length = 0;
   await Promise.all([ui.select(), ui.select()]);
-  assert.deepEqual(ui.calls, ["ensure:a", "open:a"]);
+  assert.deepEqual(ui.calls, ["draft:a"]);
+  const fresh = ui.launcher.getActive("host", "a")!;
+  assert.notEqual(fresh.id, previous.id);
+  assert.equal(fresh.text, "");
+  assert.equal(fresh.model, "fast");
+  assert.equal(previous.text, "Keep me");
+  assert.deepEqual(ui.launcher.recoveries("host"), [previous]);
 });
 
 function withRecipient() {
@@ -121,14 +288,14 @@ test("desktop sends the current text once despite repeat presses", async () => {
   assert.equal(ui.draft.prompt, "");
 });
 
-test("mobile list expands inline, filters, and opens a row in one tap", async () => {
+test("mobile list expands inline, filters, and starts a topic in one tap", async () => {
   const ui = renderBotPicker(true);
-  ui.press("Bot 会话");
+  ui.press("新话题");
   ui.input("SearchField", "engineering");
   assert.equal(ui.nodes("Avatar").length, 1);
-  ui.press("打开 Blair");
+  ui.press("为 Blair 新建话题");
   await settle();
-  assert.deepEqual(ui.calls, ["ensure:b", "open:b"]);
+  assert.deepEqual(ui.calls, ["draft:b"]);
 });
 
 test("mobile text is independent, survives reselection and clears on success", async () => {
@@ -152,21 +319,20 @@ test("mobile text is independent, survives reselection and clears on success", a
 
 test("mobile search empty state and collapse", () => {
   const ui = renderBotPicker(true);
-  ui.press("Bot 会话");
+  ui.press("新话题");
   ui.input("SearchField", "missing");
   assert.match(ui.text(), /未找到/);
-  ui.press("Bot 会话");
+  ui.press("新话题");
   assert.equal(ui.nodes("SearchField").length, 0);
   assert.equal(renderBotPicker(true, true).text(), "");
 });
 
 test("unavailable stores hide both entries", () => {
-  for (const state of ["offline", "other", "empty"]) {
+  for (const state of ["offline", "other"]) {
     for (const [compact, composer] of [[false, false], [false, true], [true, false]]) {
       const ui = renderBotPicker(compact, composer);
       if (state === "offline") ui.store.error = "offline";
       if (state === "other") ui.store.hostId = "other";
-      if (state === "empty") ui.store.bots = [];
       assert.equal(ui.renderer.rerender(), null);
     }
   }
@@ -176,6 +342,27 @@ test("stale selection cannot open a missing bot", async () => {
   const ui = renderBotPicker(false);
   await ui.select("gone");
   assert.deepEqual(ui.calls, []);
+});
+
+test("leaving the new workspace invalidates a pending picker selection", async () => {
+  const ui = renderBotPicker(false);
+  const choose = ui.nodes("Combobox")[0].props.onSelect as (event: { item: { id: string } }) => void;
+  ui.unmount();
+  choose({ item: { id: "a" } });
+  assert.deepEqual(ui.calls, []);
+});
+
+test("a bot with no threads takes workspace text only through the explicit send action", async () => {
+  for (const send of [false, true]) {
+    const ui = renderBotPicker(false, send);
+    ui.store.bots[1].threads = [];
+    await ui.select("b", "Blair");
+    ui.renderer.rerender();
+    if (send) ui.press("仅发送文字给 Blair");
+    assert.deepEqual(ui.calls, ["draft:b"]);
+    assert.equal(ui.launcher.getActive("host", "b")?.text, send ? "Desktop draft" : "");
+    assert.equal(ui.draft.prompt, send ? "" : "Desktop draft");
+  }
 });
 
 test("unmount and host switch cancel delivery during ensure", async () => {
@@ -229,7 +416,7 @@ test("failed navigation after success produces one receipt and clears selection"
   assert.equal(ui.nodes("Combobox").length, 1);
 });
 
-test("switching from a compact draft to the desktop shortcut can only open a conversation", async () => {
+test("switching from a compact draft to the desktop shortcut starts a blank topic without sending", async () => {
   const ui = renderBotPicker(true);
   ui.press("写给 Bot");
   ui.press("选择 Avery");
@@ -237,7 +424,8 @@ test("switching from a compact draft to the desktop shortcut can only open a con
   ui.layout.compact = false;
   ui.renderer.rerender();
   await ui.select("b", "Blair");
-  assert.deepEqual(ui.calls, ["ensure:b", "open:b"]);
+  assert.deepEqual(ui.calls, ["draft:b"]);
+  assert.equal(ui.launcher.getActive("host", "b")?.text, "");
 });
 
 test("compact search and expandable text clear independently", () => {
@@ -268,10 +456,10 @@ test("switching actions clears selection and filter but keeps independently writ
   ui.input("TextInput", "   ");
   assert.equal(ui.nodes("Pressable").find(n => n.props.accessibilityLabel === "仅发送文字给 Blair")!.props.disabled, true);
   ui.input("TextInput", "Keep me");
-  ui.press("Bot 会话");
+  ui.press("新话题");
   assert.equal(ui.nodes("Avatar").length, 2);
   assert.equal(ui.nodes("SearchField")[0].props.value, "");
-  assert.match(ui.text(), /打开/);
+  assert.match(ui.text(), /新建/);
   ui.press("写给 Bot");
   assert.match(ui.text(), /选择/);
   ui.press("选择 Avery");
@@ -289,7 +477,7 @@ test("sending locks cancellation, reselection and action switching", async () =>
     } else assert.match(ui.text(), /回车新建普通会话/);
     ui.press("仅发送文字给 Avery");
     const buttons = [...ui.nodes("Pressable"), ...ui.nodes("Button")];
-    for (const label of compact ? ["重选", "写给 Bot", "Bot 会话"] : ["取消选择 Bot"]) {
+    for (const label of compact ? ["重选", "写给 Bot", "新话题"] : ["取消选择 Bot"]) {
       assert.equal(buttons.find(n => (n.props.label || n.props.accessibilityLabel) === label)?.props.disabled, true);
     }
     await settle();
