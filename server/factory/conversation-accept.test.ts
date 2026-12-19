@@ -282,3 +282,114 @@ test("ops-local acceptance without checks completes the report without cleanup",
   assert.equal(deliverCalls[0]?.cleanupWorktree, false);
   assert.equal((await runner.getRun(run.id))?.status, "done");
 });
+
+test("human supervisor can accept another session's ready run via crossSession=true with explicit acceptMode only on manual user turns", async (t) => {
+  const run = makeReadyRun();
+  run.originBotId = "bot-owner";
+  const { runner, paseo, controlTool, deliverCalls } = await createOfflineHarness(t, run);
+  let lastUserMessage = "[软件工厂｜待验收] runId=run-conv-accept-1";
+  const supervisorPaseo = {
+    ...paseo,
+    agents: {
+      ...(paseo.agents as unknown as Record<string, unknown>),
+      ref(id: string) {
+        const base = paseo.agents.ref(id) as unknown as Record<string, unknown>;
+        return {
+          ...base,
+          timeline: {
+            refetch: async () => ({
+              entries: [{ item: { type: "user_message", text: lastUserMessage } }],
+            }),
+          },
+        };
+      },
+    },
+  } as unknown as typeof paseo;
+  const supervisorCtx = makeToolContext(supervisorPaseo, "human-supervisor", "ws-supervisor");
+
+  const withoutFlag = await controlTool.execute(
+    { runId: run.id, expectedRevision: run.revision, action: "accept" },
+    supervisorCtx,
+  );
+  assert.equal(withoutFlag.isError, true);
+
+  const onAutoTurn = await controlTool.execute(
+    { runId: run.id, expectedRevision: run.revision, action: "accept", crossSession: true },
+    supervisorCtx,
+  );
+  assert.equal(onAutoTurn.isError, true);
+  assert.match(onAutoTurn.text ?? "", /手动用户轮次/);
+
+  const wrongActionForMode = await controlTool.execute(
+    { runId: run.id, expectedRevision: run.revision, action: "pause", acceptMode: "push-pr", crossSession: true },
+    supervisorCtx,
+  );
+  assert.equal(wrongActionForMode.isError, true);
+  assert.equal(deliverCalls.length, 0);
+
+  lastUserMessage = "帮我验收这个任务并推 PR";
+  const blockedByStopAt = await controlTool.execute(
+    {
+      runId: run.id,
+      expectedRevision: run.revision,
+      action: "accept",
+      acceptMode: "push-pr",
+      crossSession: true,
+    },
+    supervisorCtx,
+  );
+  assert.equal(blockedByStopAt.isError, true);
+  assert.match(blockedByStopAt.text ?? "", /stopAt=preview/);
+  assert.equal(deliverCalls.length, 0);
+
+  const accepted = await controlTool.execute(
+    {
+      runId: run.id,
+      expectedRevision: run.revision,
+      action: "accept",
+      crossSession: true,
+    },
+    supervisorCtx,
+  );
+  assert.notEqual(accepted.isError, true, accepted.text);
+  assert.equal(deliverCalls.length, 1);
+  assert.equal(deliverCalls[0]?.mode, "keep-branch");
+  assert.equal(deliverCalls[0]?.cleanupWorktree, false);
+  assert.equal((await runner.getRun(run.id))?.status, "done");
+
+  const prRun = makeReadyRun();
+  prRun.id = "run-conv-accept-pr";
+  prRun.originBotId = "bot-owner";
+  prRun.stopAt = "pr";
+  const prHarness = await createOfflineHarness(t, prRun);
+  const prSupervisorPaseo = {
+    ...prHarness.paseo,
+    agents: {
+      ...(prHarness.paseo.agents as unknown as Record<string, unknown>),
+      ref(id: string) {
+        const base = prHarness.paseo.agents.ref(id) as unknown as Record<string, unknown>;
+        return {
+          ...base,
+          timeline: {
+            refetch: async () => ({
+              entries: [{ item: { type: "user_message", text: "验收并推 PR" } }],
+            }),
+          },
+        };
+      },
+    },
+  } as unknown as typeof paseo;
+  const acceptedPr = await prHarness.controlTool.execute(
+    {
+      runId: prRun.id,
+      expectedRevision: prRun.revision,
+      action: "accept",
+      acceptMode: "push-pr",
+      crossSession: true,
+    },
+    makeToolContext(prSupervisorPaseo, "human-supervisor", "ws-supervisor"),
+  );
+  assert.notEqual(acceptedPr.isError, true, acceptedPr.text);
+  assert.equal(prHarness.deliverCalls.length, 1);
+  assert.equal(prHarness.deliverCalls[0]?.mode, "push-pr");
+});

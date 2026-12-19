@@ -1158,6 +1158,10 @@ export function registerBots(server: PluginServerContext, store = new BotStore()
   const bridge: FactoryBotsBridge = {
     resolveBotById: async (botId) => (await store.read()).find((bot) => bot.id === botId),
     resolveBotForAgent: async (agentId) => (await store.read()).find((bot) => isActiveBotAgent(bot, agentId)),
+    isKnownBotAgent: async (agentId) =>
+      (await store.read()).some(
+        (bot) => bot.activeAgentId === agentId || Boolean(bot.threads?.some((thread) => thread.agentId === agentId)),
+      ),
     resolveActiveAgentForBot: async (botId) => (await store.read()).find(
       (bot) => bot.id === botId && (bot.activeAgentId || getOpenBotThreads(bot).length > 0),
     ),
