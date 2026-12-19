@@ -1712,6 +1712,8 @@ test("Inbox surfaces 进入对话处理 action and /factory slash command starts
     "./client/prompt-bookmark-settings": { PromptBookmarkSettings: () => null },
     "./client/secret-input/popover": { registerSecretInputPills: () => () => {}, SecretInputAgentPanel: () => null },
     "./client/sidebar-view/view": { GroupedSidebarView: () => null },
+    "./client/supervisor-settings": { SupervisorSettingsScreen: () => null },
+    "./shared/supervisor-workspaces": { supervisorSettings: { id: "supervisor-workspaces" } },
     "./shared/auto-review": { autoReviewSettings: { id: "auto-review" } },
     "./shared/factory": sharedFactory,
     "./shared/fingerprint": { FINGERPRINT_PANEL_ID: "fp-panel", FINGERPRINT_SETTINGS_ID: "fp-settings" },

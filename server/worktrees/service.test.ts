@@ -405,3 +405,44 @@ test("factory cleanup shares manual protections and confirms removal, archive, a
   assert.equal(partial.archivedAt, undefined);
   assert.equal(partial.reason, "denied");
 });
+
+test("supervisor archive requires an exact merged PR, unchanged ownership and fresh authorization", async (t) => {
+  const f = await fixture(t);
+  const { workspace, path, branch } = await f.add("feature/supervised");
+  const head = (await git(path, "rev-parse", "HEAD")).trim();
+  workspace.metadata = { "paseo-plus.workspaceSource": "supervisor", "paseo-plus.supervisorAgentId": "creator" };
+  workspace.parentWorkspaceId = "parent";
+  workspace.createdAt = "created";
+  workspace.githubRuntime = { pullRequest: {
+    headRefName: branch, baseRefName: "main", title: "PR", url: merged.pr!, isMerged: true, state: "MERGED",
+  } };
+  const created = structuredClone(workspace);
+  const run = (authorized = async () => true) =>
+    f.manager.archiveSupervisor(f.paseo, created, merged.pr!, authorized);
+  assert.equal(await run(), false);
+  f.setEvidence({ ...merged, mergedPrHead: head });
+  workspace.pinnedAt = "pinned";
+  assert.equal(await run(), false);
+  workspace.pinnedAt = null;
+  workspace.lastUserMessageAt = "recent";
+  assert.equal(await run(), false);
+  workspace.lastUserMessageAt = null;
+  f.terminals.push("shell");
+  assert.equal(await run(), false);
+  f.terminals.pop();
+  await writeFile(join(path, "scratch"), "ignored but valuable");
+  assert.equal(await run(), false);
+  await rm(join(path, "scratch"));
+  let checks = 0;
+  assert.equal(await run(async () => ++checks === 1), false);
+  assert.equal(checks, 2);
+  f.setBeforeRemote(async () => { workspace.parentWorkspaceId = "other"; });
+  assert.equal(await run(), false);
+  workspace.parentWorkspaceId = "parent";
+  f.setBeforeRemote(async () => {});
+  assert.deepEqual(f.archive, []);
+  assert.equal(await run(), true);
+  assert.deepEqual(f.archive, [workspace.id]);
+  assert.equal((await git(f.root, "rev-parse", "refs/heads/" + branch)).trim(), head);
+  assert.ok(await lstat(path));
+});

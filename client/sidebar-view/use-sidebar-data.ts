@@ -14,6 +14,7 @@ import {
 } from "@getpaseo/plugin/client";
 import { useMemo } from "react";
 import { BOT_ID_METADATA_KEY, botsSettings } from "../../shared/bots";
+import { showSupervisorInRecent, supervisorSettings } from "../../shared/supervisor-workspaces";
 import type { SidebarDecision, SidebarPendingSignal } from "../../shared/sidebar-pending";
 import type { SidebarGroupingMode } from "../../shared/sidebar-view";
 import {
@@ -150,6 +151,8 @@ export function useSidebarData(options: UseSidebarDataOptions): SidebarDataResul
   } = useFactoryFeed();
   const { hostId: pendingHostId, decisions, ignore } = useSidebarPending();
   const botSettings = useSettings(botsSettings);
+  const supervisor = useSettings(supervisorSettings);
+  const showSupervisor = supervisor.status !== "ready" || supervisor.values.showInRecent;
   const hosts = useHosts();
 
   const factoryTaskWorkspaceKeys = useMemo(
@@ -518,6 +521,7 @@ export function useSidebarData(options: UseSidebarDataOptions): SidebarDataResul
       if (
         !isPending &&
         !isFactoryTask &&
+        (isSearching || ws.hostId !== (pendingHostId ?? bots.hostId) || showSupervisorInRecent(ws, showSupervisor)) &&
         !unreadWorkspaceKeys.has(ws.ref.key) &&
         !runningWorkspaceKeys.has(ws.ref.key) &&
         !isFactoryOnlyWorkspace(ws, factoryAgentWorkspaceKeys, ordinaryAgentWorkspaceKeys) &&

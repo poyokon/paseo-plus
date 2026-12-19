@@ -41,6 +41,7 @@ const pull = z.object({
 });
 export type RemoteEvidence = {
   merge: "unknown" | "unmerged" | "merged";
+  mergedPrHead?: string;
   pr: string | null;
   unpublished: boolean | null;
   protected: boolean | null;
@@ -124,6 +125,7 @@ export async function remoteEvidence(
     pr.base.repo?.full_name.toLowerCase() === slug.toLowerCase() && pr.base.ref === target);
   const exact = matches?.filter((pr) => pr.head.sha === head);
   const merged = exact?.find((pr) => pr.merged_at);
+  if (merged) result.mergedPrHead = merged.head.sha;
   const pr = merged ?? exact?.[0] ?? matches?.[0];
   if (pr && pr.html_url.startsWith("https://" + host + "/")) result.pr = pr.html_url;
   const defaultHead = defaultBranch?.sha ?? defaultBranch?.id;
