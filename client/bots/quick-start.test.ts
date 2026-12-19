@@ -192,6 +192,9 @@ test("clear controls overlay their fields without changing text width", () => {
     (node.props.style as { position?: string })?.position === "absolute" &&
     findAll(node, child => child.type === "Button" && child.props.icon === "X").length === 1);
   assert.equal(overlays.length, 2);
+  const [messageClear, searchClear] = overlays.map(node => (node.props.style as { right: number }).right);
+  assert.ok(messageClear >= 16);
+  assert.equal(messageClear, searchClear);
   assert.deepEqual(styles(), initial);
   const clear = ui.nodes("Button").find(n => n.props.accessibilityLabel === "清空搜索")!;
   (clear.props.onPress as () => void)();
@@ -262,6 +265,12 @@ test("long drafts can expand and collapse without changing the message or search
     assert.equal(height(), initial);
     assert.equal(ui.nodes("TextInput")[0].props.value, text);
     assert.equal(ui.nodes("SearchField")[0].props.value, "design");
+    assert.equal(ui.nodes("Button").find(n => n.props.label === "展开")?.props.size, compact ? "default" : "sm");
+    ui.press("展开");
+    ui.input("TextInput", "短句");
+    assert.equal(height(), initial);
+    ui.input("TextInput", text);
+    assert.equal(height(), initial);
     ui.press("展开");
     ui.input("TextInput", "");
     assert.equal(height(), initial);
