@@ -14,7 +14,7 @@ import {
 } from "../../shared/factory";
 import type { SidebarPendingSignal } from "../../shared/sidebar-pending";
 import type { SidebarGroupingMode, SidebarViewSettings } from "../../shared/sidebar-view";
-import { isArchivedRun, isTerminalRun, newestRunsFirst } from "../factory/model";
+import { deliveryPresentation, isArchivedRun, isTerminalRun, newestCreatedRunsFirst, reviewReadyPresentation } from "../factory/model";
 import type { FactoryConnectionState } from "../factory/store";
 
 export const UNGROUPED_KEY = "prefix:__ungrouped__";
@@ -433,27 +433,46 @@ export function pendingLabel(signal: SidebarPendingSignal): string {
 
 type FactoryPendingInput = Pick<FactoryRun,
   "id" | "workspaceId" | "originWorkspaceId" | "originAgentId" | "archivedAt" | "phase" | "status" | "createdAt" | "updatedAt"
+> & Parameters<typeof reviewReadyPresentation>[0] & Parameters<typeof deliveryPresentation>[0];
+
+type FactoryOrigin = Pick<FactoryPendingInput,
+  "id" | "createdAt" | "workspaceId" | "originWorkspaceId" | "originAgentId" | "archivedAt" | "phase" | "status"
 >;
+
+function factoryOriginWorkspace(run: FactoryOrigin) {
+  return run.originWorkspaceId?.trim() || run.workspaceId?.trim();
+}
+
+function latestFactoryConversationRuns<T extends FactoryOrigin>(runs: readonly T[]): T[] {
+  const latest = new Map<string, T>();
+  for (const run of runs) {
+    if (isArchivedRun(run)) continue;
+    const agent = run.originAgentId?.trim();
+    const key = agent ? JSON.stringify([factoryOriginWorkspace(run), agent]) : run.id;
+    const previous = latest.get(key);
+    if (!previous || newestCreatedRunsFirst(run, previous) < 0) latest.set(key, run);
+  }
+  return [...latest.values()];
+}
 
 export function factoryPendingByWorkspace(runs: readonly FactoryPendingInput[]) {
   const result = new Map<string, Extract<SidebarPendingSignal, { kind: "factory" }>>();
-  const runningSince = new Map<string, number>();
-  for (const run of [...runs].sort(newestRunsFirst)) {
-    if (isArchivedRun(run) || isTerminalRun(run)) continue;
-    const workspaceId = run.originWorkspaceId ?? run.workspaceId;
+  for (const run of latestFactoryConversationRuns(runs).sort(newestCreatedRunsFirst)) {
+    if (isTerminalRun(run)) continue;
+    const workspaceId = factoryOriginWorkspace(run);
     if (!workspaceId || result.has(workspaceId)) continue;
-    const key = run.originAgentId && JSON.stringify([workspaceId, run.originAgentId]);
     switch (run.status) {
-      case "running": {
-        const start = Date.parse(run.createdAt);
-        if (key && start > (runningSince.get(key) ?? 0)) runningSince.set(key, start);
+      case "needs_input": result.set(workspaceId, { kind: "factory", label: "待确认" }); break;
+      case "ready": {
+        const delivery = deliveryPresentation(run);
+        if (delivery?.active) break;
+        const label = delivery ? "待核对交付"
+          : ({ blocked: "待介入", "preview-failed": "预览失败", ready: "待验收" } as const)[reviewReadyPresentation(run).kind];
+        result.set(workspaceId, { kind: "factory", label });
         break;
       }
-      case "needs_input": result.set(workspaceId, { kind: "factory", label: "待确认" }); break;
-      case "ready": result.set(workspaceId, { kind: "factory", label: "待验收" }); break;
       case "interrupted":
       case "failed":
-        if (key && (runningSince.get(key) ?? 0) > Date.parse(run.updatedAt)) break;
         result.set(workspaceId, { kind: "factory", label: "待介入" });
         break;
     }
@@ -714,8 +733,8 @@ export function factoryStoreRunningWorkspaceKeys(
   const keys = new Set<string>();
   if (!connected || !snapshot?.hostId) return keys;
   const { hostId } = snapshot;
-  for (const run of snapshot.runs) {
-    if (run.status !== "running" || run.archivedAt) continue;
+  for (const run of latestFactoryConversationRuns(snapshot.runs)) {
+    if (run.status !== "running" || isTerminalRun(run)) continue;
     for (const id of [run.workspaceId, ...run.repos.map((repo) => repo.workspaceId)]) {
       if (id && id !== run.originWorkspaceId) keys.add(JSON.stringify([hostId, id]));
     }
@@ -734,23 +753,47 @@ export function isFactoryRunningWorkspace(
   );
 }
 
-type FactoryOrigin = Pick<FactoryRun, "phase" | "status" | "archivedAt" | "originWorkspaceId" | "originAgentId">;
+type FactorySidebarSnapshot<T extends FactoryOrigin> = {
+  readonly hostId?: string | null;
+  readonly runs: readonly T[];
+};
+
+function factorySidebarHost(
+  snapshot: FactorySidebarSnapshot<FactoryOrigin> | null,
+  connectionState: FactoryConnectionState,
+  error: string | null,
+  hosts: readonly { readonly serverId: string }[],
+) {
+  if (!snapshot || connectionState !== "connected" || error !== null) return null;
+  return snapshot.hostId === undefined && hosts.length === 1 ? hosts[0]?.serverId : snapshot.hostId;
+}
+
+export function buildFactoryPendingWorkspaceSignals(
+  snapshot: FactorySidebarSnapshot<FactoryPendingInput> | null,
+  connectionState: FactoryConnectionState,
+  error: string | null,
+  hosts: readonly { readonly serverId: string }[],
+) {
+  const hostId = factorySidebarHost(snapshot, connectionState, error, hosts);
+  const result = new Map<string, Extract<SidebarPendingSignal, { kind: "factory" }>>();
+  if (!hostId || !snapshot) return result;
+  for (const [workspaceId, signal] of factoryPendingByWorkspace(snapshot.runs)) {
+    result.set(JSON.stringify([hostId, workspaceId]), signal);
+  }
+  return result;
+}
 
 export function buildFactoryTaskWorkspaceKeys(
-  snapshot: { readonly hostId?: string | null; readonly runs: readonly FactoryOrigin[] } | null,
+  snapshot: FactorySidebarSnapshot<FactoryOrigin> | null,
   connectionState: FactoryConnectionState,
   error: string | null,
   hosts: readonly { readonly serverId: string }[],
 ): ReadonlySet<string> {
   const keys = new Set<string>();
-  if (!snapshot || connectionState !== "connected" || error !== null) return keys;
+  const hostId = factorySidebarHost(snapshot, connectionState, error, hosts);
+  if (!hostId || !snapshot) return keys;
 
-  const hostId = snapshot.hostId === undefined && hosts.length === 1
-    ? hosts[0]?.serverId
-    : snapshot.hostId;
-  if (!hostId) return keys;
-
-  for (const run of snapshot.runs) {
+  for (const run of latestFactoryConversationRuns(snapshot.runs)) {
     const workspaceId = run.originWorkspaceId?.trim();
     if (workspaceId && run.originAgentId?.trim() && !isTerminalRun(run) && !isArchivedRun(run)) {
       keys.add(JSON.stringify([hostId, workspaceId]));

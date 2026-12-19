@@ -43,7 +43,7 @@ import {
   compareWorkspacesByActivity,
   countHiddenUnreadWorkspaces,
   countsForBotWorkspaceVisibility,
-  factoryPendingByWorkspace,
+  buildFactoryPendingWorkspaceSignals,
   factoryStoreRunningWorkspaceKeys,
   isAgentUnread,
   isEffectivelyPinned,
@@ -144,7 +144,6 @@ export function useSidebarData(options: UseSidebarDataOptions): SidebarDataResul
 
   const bots = useBots();
   const {
-    runs,
     snapshot: factorySnapshot,
     connectionState: factoryConnectionState,
     error: factoryError,
@@ -341,8 +340,8 @@ export function useSidebarData(options: UseSidebarDataOptions): SidebarDataResul
   };
 
   const factoryStoreRunningKeys = useMemo(
-    () => factoryStoreRunningWorkspaceKeys(factorySnapshot, factoryConnectionState === "connected"),
-    [factorySnapshot, factoryConnectionState],
+    () => factoryStoreRunningWorkspaceKeys(factorySnapshot, factoryConnectionState === "connected" && !factoryError),
+    [factorySnapshot, factoryConnectionState, factoryError],
   );
   const factoryRunningAgentWorkspaceKeys = useMemo(
     () => new Set([...factoryStoreRunningKeys, ...factoryRunningAgentGroupKeys]),
@@ -450,26 +449,17 @@ export function useSidebarData(options: UseSidebarDataOptions): SidebarDataResul
     [standardRunningWorkspaces],
   );
 
-  const factoryPending = useMemo(() => factoryPendingByWorkspace(runs), [runs]);
   const pendingSignals = useMemo(() => {
-    const signals = new Map<string, SidebarPendingSignal>();
+    const signals = new Map<string, SidebarPendingSignal>(
+      buildFactoryPendingWorkspaceSignals(factorySnapshot, factoryConnectionState, factoryError, hosts),
+    );
     for (const decision of decisions) {
       if (!pendingHostId || !ordinaryAgentKeys.has(JSON.stringify([pendingHostId, decision.agentId]))) continue;
       const key = JSON.stringify([pendingHostId, decision.workspaceId]);
-      if (!signals.has(key)) signals.set(key, decision);
-    }
-    const factoryHostId =
-      factorySnapshot?.hostId ??
-      pendingHostId ??
-      bots.hostId ??
-      (hosts.length === 1 ? hosts[0]?.serverId ?? null : null);
-    if (factoryHostId) {
-      for (const [workspaceId, signal] of factoryPending) {
-        signals.set(JSON.stringify([factoryHostId, workspaceId]), signal);
-      }
+      if (signals.get(key)?.kind !== "decision") signals.set(key, decision);
     }
     return signals;
-  }, [ordinaryAgentKeys, decisions, pendingHostId, factoryPending, factorySnapshot?.hostId, bots.hostId, hosts]);
+  }, [ordinaryAgentKeys, decisions, pendingHostId, factorySnapshot, factoryConnectionState, factoryError, hosts]);
 
   const recentOrderedGroups = useWorkspaces({
     hosts: hostFilter,

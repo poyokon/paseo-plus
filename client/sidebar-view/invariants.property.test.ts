@@ -470,6 +470,7 @@ test("factory origins respect top-section precedence and are independent of pin 
       hostId: "host-a",
       runs: workspaces.filter((ws) => ws.onSourceHost && ws.activeOrigin).map((ws) => ({
         phase: "build" as const, status: "running" as const, archivedAt: null,
+        id: ws.originWorkspaceId, createdAt: "2026-12-19T00:00:00Z", workspaceId: ws.originWorkspaceId,
         originWorkspaceId: ws.originWorkspaceId, originAgentId: "agent",
       })),
     };

@@ -15,19 +15,16 @@ import {
   type FactoryRun,
 } from "../../shared/factory";
 import { Button, ConfirmBar, Notice, SearchField, StatusDot } from "../ui/primitives";
-import { alphaHex, createUiTokens, font, radius, space, stroke } from "../ui/tokens";
+import { alphaHex, createUiTokens, readableTextColor, readableSurfaceTheme, font, radius, space, stroke } from "../ui/tokens";
 import { FactoryArtifactBench } from "./artifact-bench";
 import {
   batchCleanupRows,
   batchSkipLabel,
-  buildArtifactStats,
   buildKanbanColumns,
-  buildRunProgress,
   buildRunSessions,
-  formatCompactTime,
+  workbenchRunOverview,
   primaryConversationAgentId,
   resolveWorkbenchSelection,
-  runProjectDisplayLabel,
   runTitle,
   sessionSelectionId,
   summarizeSidebarIndicators,
@@ -36,13 +33,11 @@ import {
   type RunSessionItem,
 } from "./model";
 import {
-  CompactProgressBar,
   FactorySessionDetailView,
-  useLiveSession,
 } from "./session-detail";
 import { FactorySettingsScreen } from "./settings";
 import { FactoryStartModal } from "./start-modal";
-import { openFactoryPanel, useFactoryFeed, type FactoryFeed } from "./store";
+import { openFactoryPanel, useFactoryClock, useFactoryFeed, type FactoryFeed } from "./store";
 
 const DUAL_PANE_MIN_WIDTH = 840;
 const KANBAN_BOARD_MIN_WIDTH = 920;
@@ -144,6 +139,8 @@ function ViewModeToggle({
             accessibilityState={{ selected: active }}
             onPress={() => onChange(id)}
             style={({ pressed }) => ({
+              minHeight: 44,
+              justifyContent: "center",
               paddingHorizontal: 10,
               paddingVertical: 5,
               borderRadius: radius.small,
@@ -205,59 +202,37 @@ function MonoNewButton({
   );
 }
 
-function LiveTreeSessionRow({
-  theme,
-  session: baseSession,
-  selected,
-  onSelect,
-}: {
+function WorkbenchTaskRow({ theme, run, selected, onSelect }: {
   theme: PluginTheme;
-  session: RunSessionItem;
+  run: FactoryRun;
   selected: boolean;
   onSelect(): void;
 }) {
   const t = createUiTokens(theme);
-  const sessionItem = useLiveSession(baseSession);
+  const overview = workbenchRunOverview(run);
+  const statusColor = overview.tone
+    ? readableTextColor(t.statusTones[overview.tone], t.surface0, t.surface1, t.surface2)
+    : t.muted;
   return (
     <Pressable
       accessibilityRole="button"
       accessibilityState={{ selected }}
-      accessibilityLabel={`${sessionItem.roleLabel}会话 ${sessionItem.statusLabel}`}
       onPress={onSelect}
       style={({ pressed }) => ({
-        flexDirection: "row",
-        alignItems: "center",
-        justifyContent: "space-between",
-        gap: space.xs,
-        paddingLeft: 28,
-        paddingRight: 14,
-        paddingVertical: 6,
-        borderLeftWidth: selected ? 2 : 0,
+        paddingHorizontal: space.md,
+        paddingVertical: space.sm,
+        gap: 3,
+        backgroundColor: selected || pressed ? t.surface2 : "transparent",
+        borderLeftWidth: 2,
         borderLeftColor: selected ? t.accent : "transparent",
-        backgroundColor: selected ? t.surface2 : pressed ? t.surface2 : "transparent",
       })}
     >
-      <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flex: 1, minWidth: 0 }}>
-        <StatusDot theme={theme} tone={sessionItem.tone} size={6} />
-        <Text
-          numberOfLines={1}
-          style={{
-            color: selected ? t.foreground : t.muted,
-            fontSize: 12,
-            fontWeight: selected ? "600" : "500",
-          }}
-        >
-          {sessionItem.roleLabel}
-        </Text>
-        <Text numberOfLines={1} style={{ color: t.muted, fontSize: 11, flexShrink: 1 }}>
-          · {sessionItem.statusLabel}
-        </Text>
-      </View>
-      {sessionItem.updatedAt ? (
-        <Text style={{ color: t.muted, fontSize: 10, fontVariant: ["tabular-nums"], flexShrink: 0 }}>
-          {formatCompactTime(sessionItem.updatedAt)}
-        </Text>
-      ) : null}
+      <Text numberOfLines={2} style={{ color: t.foreground, fontSize: font.body, lineHeight: 20, fontWeight: "600" }}>
+        {runTitle(run)}
+      </Text>
+      <Text style={{ color: statusColor, fontSize: font.small, lineHeight: 18 }}>
+        {overview.status}
+      </Text>
     </Pressable>
   );
 }
@@ -266,28 +241,16 @@ function KanbanTaskCard({
   theme,
   run,
   selected,
-  selectedSessionAgentId = null,
-  sessions = [],
-  showSessionTree = false,
-  expanded = false,
   first = false,
   onSelect,
-  onSelectSession,
-  onToggleExpand,
   onOpenChat,
   archiveAction,
 }: {
   theme: PluginTheme;
   run: FactoryRun;
   selected: boolean;
-  selectedSessionAgentId?: string | null;
-  sessions?: readonly RunSessionItem[];
-  showSessionTree?: boolean;
-  expanded?: boolean;
   first?: boolean;
   onSelect(): void;
-  onSelectSession?: (agentId: string) => void;
-  onToggleExpand?: () => void;
   onOpenChat?: () => void;
   archiveAction?: {
     label: string;
@@ -298,22 +261,6 @@ function KanbanTaskCard({
 }) {
   const t = createUiTokens(theme);
   const workspaceLayout = useWorkspaceLayout(run.workspaceId);
-  const stats = buildArtifactStats(run);
-  const progress = buildRunProgress(run);
-  const projectLabel = runProjectDisplayLabel(run);
-  const timeLabel = formatCompactTime(run.updatedAt);
-  const metaLabel = [stats.teamPulse.roleLabel, projectLabel, timeLabel].filter(Boolean).join(" · ");
-  const hasTreeChildren = showSessionTree && sessions.length > 0;
-  const runHeaderSelected = selected && !selectedSessionAgentId;
-  const multiRepoPrs = (run.repos ?? []).filter((repo) => Boolean(repo.prNumber || repo.prUrl));
-  const mergeNeedsReview = run.status === "interrupted" || run.status === "failed";
-  const allMultiRepoPrsMerged =
-    !mergeNeedsReview && multiRepoPrs.length > 1 &&
-    multiRepoPrs.every((repo) => {
-      if (repo.merged) return true;
-      const delivered = run.delivery?.repos?.find((item) => item.projectId === repo.projectId);
-      return Boolean(delivered?.merged);
-    });
 
   return (
     <View
@@ -322,207 +269,70 @@ function KanbanTaskCard({
         borderTopColor: t.border,
       }}
     >
-      <Pressable
-        accessibilityRole="button"
-        accessibilityState={{ selected: runHeaderSelected }}
-        onPress={onSelect}
-        style={({ pressed }) => ({
-          backgroundColor: runHeaderSelected ? t.surface2 : pressed ? t.surface2 : "transparent",
-          borderLeftWidth: runHeaderSelected ? 2 : 0,
-          borderLeftColor: runHeaderSelected ? alphaHex(t.foreground, 0.72) : "transparent",
-          paddingHorizontal: 14,
-          paddingVertical: 11,
-          gap: 6,
-        })}
-      >
-        <View style={{ flexDirection: "row", alignItems: "flex-start", gap: space.sm }}>
-          <View style={{ paddingTop: 6 }}>
-            <StatusDot theme={theme} tone={stats.teamPulse.dotTone} size={7} />
-          </View>
-          <Text
-            numberOfLines={2}
-            style={{
-              color: t.foreground,
-              fontSize: 13,
-              lineHeight: 19,
-              fontWeight: selected ? "700" : "600",
-              flex: 1,
-            }}
-          >
-            {runTitle(run)}
-          </Text>
-          {hasTreeChildren && onToggleExpand ? (
+      <WorkbenchTaskRow theme={theme} run={run} selected={selected} onSelect={onSelect} />
+      {archiveAction || onOpenChat ? (
+        <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs, paddingHorizontal: space.md, paddingBottom: space.sm }}>
+          {archiveAction ? (
             <Pressable
               accessibilityRole="button"
-              accessibilityLabel={expanded ? "收起会话列表" : "展开会话列表"}
+              accessibilityLabel={archiveAction.label}
+              disabled={archiveAction.disabled}
               onPress={(event) => {
                 event.stopPropagation?.();
-                onToggleExpand();
+                archiveAction.onPress();
               }}
-              style={{
+              style={({ pressed }) => ({
                 flexDirection: "row",
                 alignItems: "center",
-                gap: 2,
-                paddingHorizontal: 4,
-                paddingVertical: 2,
-              }}
+                gap: 3,
+                paddingHorizontal: 6,
+                paddingVertical: 3,
+                minHeight: 44,
+                borderRadius: radius.small,
+                borderWidth: stroke.thin,
+                borderColor: t.border,
+                backgroundColor: pressed ? t.surface2 : t.surface0,
+                opacity: archiveAction.disabled ? 0.45 : 1,
+              })}
             >
-              <Text style={{ color: t.muted, fontSize: 11, fontVariant: ["tabular-nums"] }}>
-                {sessions.length}
+              <Icon name={archiveAction.icon} size={11} color={t.muted} />
+              <Text style={{ color: t.muted, fontSize: 11, fontWeight: "500" }}>
+                {archiveAction.label}
               </Text>
-              <Icon name={expanded ? "ChevronDown" : "ChevronRight"} size={12} color={t.muted} />
+            </Pressable>
+          ) : null}
+          {onOpenChat ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="进入对话处理"
+              onPress={(event) => {
+                event.stopPropagation?.();
+                try {
+                  openFactoryPanel(workspaceLayout, run.id);
+                } catch {
+                }
+                onOpenChat();
+              }}
+              style={({ pressed }) => ({
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 4,
+                paddingHorizontal: 7,
+                paddingVertical: 3,
+                minHeight: 44,
+                borderRadius: radius.small,
+                borderWidth: stroke.thin,
+                borderColor: t.border,
+                backgroundColor: pressed ? t.surface2 : t.surface0,
+              })}
+            >
+              <Icon name="MessageSquare" size={11} color={t.foreground} />
+              <Text style={{ color: t.foreground, fontSize: 11, fontWeight: "500" }}>对话</Text>
             </Pressable>
           ) : null}
         </View>
-
-        <View style={{ paddingLeft: 15, gap: 4 }}>
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-            <View style={{ flex: 1 }}>
-              <CompactProgressBar theme={theme} percent={progress.percent} tone={progress.tone} height={3} />
-            </View>
-            <Text style={{ color: t.muted, fontSize: 10, fontVariant: ["tabular-nums"] }}>
-              {progress.percent}%
-            </Text>
-          </View>
-        </View>
-
-        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: space.xs, paddingLeft: 15 }}>
-          <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6, flex: 1, minWidth: 0 }}>
-            <Text numberOfLines={1} style={{ color: t.muted, fontSize: 11, flexShrink: 1, fontVariant: ["tabular-nums"] }}>
-              {metaLabel}
-            </Text>
-            {run.executionKind === "git-code" && stats.fileCount > 0 ? (
-              <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
-                <Text style={{ color: t.muted, fontSize: 11, fontVariant: ["tabular-nums"] }}>
-                  {stats.fileCount}f
-                </Text>
-                {stats.insertions > 0 ? (
-                  <Text style={{ color: t.success, fontSize: 11, fontWeight: "600", fontVariant: ["tabular-nums"] }}>
-                    +{stats.insertions}
-                  </Text>
-                ) : null}
-                {stats.deletions > 0 ? (
-                  <Text style={{ color: t.danger, fontSize: 11, fontWeight: "600", fontVariant: ["tabular-nums"] }}>
-                    -{stats.deletions}
-                  </Text>
-                ) : null}
-              </View>
-            ) : null}
-            {stats.totalChecks > 0 ? (
-              <Text
-                style={{
-                  color: stats.checkBadgeTone === "success" ? t.success : stats.checkBadgeTone === "danger" ? t.danger : t.muted,
-                  fontSize: 11,
-                  fontWeight: "600",
-                  fontVariant: ["tabular-nums"],
-                }}
-              >
-                {stats.checkBadgeLabel}
-              </Text>
-            ) : null}
-            {stats.previewUrl ? (
-              <Text style={{ color: t.foreground, fontSize: 11, fontWeight: "600" }}>● 预览</Text>
-            ) : null}
-            {multiRepoPrs.length > 1 ? (
-              <Text
-                style={{
-                  color: allMultiRepoPrsMerged ? t.success : t.foreground,
-                  fontSize: 11,
-                  fontWeight: "600",
-                  fontVariant: ["tabular-nums"],
-                }}
-              >
-                {multiRepoPrs.length} PR
-              </Text>
-            ) : run.prNumber || run.delivery?.prNumber ? (
-              <Text style={{ color: run.delivery?.merged && !mergeNeedsReview ? t.success : t.foreground, fontSize: 11, fontWeight: "600", fontVariant: ["tabular-nums"] }}>
-                PR #{run.delivery?.prNumber ?? run.prNumber}
-              </Text>
-            ) : run.autopilot && run.phase !== "done" && run.phase !== "canceled" ? (
-              <Text style={{ color: t.muted, fontSize: 11, fontWeight: "500" }}>全自动</Text>
-            ) : null}
-          </View>
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 4, flexShrink: 0 }}>
-            {archiveAction ? (
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel={archiveAction.label}
-                disabled={archiveAction.disabled}
-                onPress={(event) => {
-                  event.stopPropagation?.();
-                  archiveAction.onPress();
-                }}
-                style={({ pressed }) => ({
-                  flexDirection: "row",
-                  alignItems: "center",
-                  gap: 3,
-                  paddingHorizontal: 6,
-                  paddingVertical: 3,
-                  borderRadius: radius.small,
-                  borderWidth: stroke.thin,
-                  borderColor: t.border,
-                  backgroundColor: pressed ? t.surface2 : t.surface0,
-                  opacity: archiveAction.disabled ? 0.45 : 1,
-                })}
-              >
-                <Icon name={archiveAction.icon} size={11} color={t.muted} />
-                <Text style={{ color: t.muted, fontSize: 11, fontWeight: "500" }}>
-                  {archiveAction.label}
-                </Text>
-              </Pressable>
-            ) : null}
-            {onOpenChat ? (
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel="进入对话处理"
-                onPress={(event) => {
-                  event.stopPropagation?.();
-                  try {
-                    openFactoryPanel(workspaceLayout, run.id);
-                  } catch {
-                  }
-                  onOpenChat();
-                }}
-                style={({ pressed }) => ({
-                  flexDirection: "row",
-                  alignItems: "center",
-                  gap: 4,
-                  paddingHorizontal: 7,
-                  paddingVertical: 3,
-                  borderRadius: radius.small,
-                  borderWidth: stroke.thin,
-                  borderColor: t.border,
-                  backgroundColor: pressed ? t.surface2 : t.surface0,
-                })}
-              >
-                <Icon name="MessageSquare" size={11} color={t.foreground} />
-                <Text style={{ color: t.foreground, fontSize: 11, fontWeight: "500" }}>对话</Text>
-              </Pressable>
-            ) : null}
-          </View>
-        </View>
-      </Pressable>
-
-      {hasTreeChildren && expanded && onSelectSession ? (
-        <View
-          style={{
-            borderTopWidth: stroke.thin,
-            borderTopColor: alphaHex(t.border, 0.7),
-            backgroundColor: alphaHex(t.surface0, 0.55),
-            paddingVertical: 4,
-          }}
-        >
-          {sessions.map((sessionItem) => (
-            <LiveTreeSessionRow
-              key={sessionItem.agentId}
-              theme={theme}
-              session={sessionItem}
-              selected={selected && selectedSessionAgentId === sessionItem.agentId}
-              onSelect={() => onSelectSession(sessionItem.agentId)}
-            />
-          ))}
-        </View>
       ) : null}
+
     </View>
   );
 }
@@ -586,12 +396,13 @@ function SelectedRunBenchPane({
 
   return (
     <ScrollView
+      key={selectedAgentId ? sessionSelectionId(run.id, selectedAgentId) : run.id}
       style={{ flex: 1 }}
       contentContainerStyle={{
         padding: layout.compact ? space.md : space.xl,
-        maxWidth: 860,
+        maxWidth: 780,
         width: "100%",
-        alignSelf: "center",
+        alignSelf: "flex-start",
       }}
     >
       {activeSession ? (
@@ -613,6 +424,11 @@ function SelectedRunBenchPane({
           run={run}
           readOnly={readOnly}
           showTitle
+          workbench
+          showConversationLink={Boolean(navigation || workspaceLayout)}
+          onOpenWorkspace={navigation ? () => {
+            navigation.openWorkspace({ workspaceId: run.workspaceId, serverId: host.id });
+          } : undefined}
           sessions={sessions}
           onSelectSession={onSelectSession}
           onOpenAgent={openAgent}
@@ -740,7 +556,7 @@ function KanbanColumnView({
   theme: PluginTheme;
   column: KanbanColumn;
   onSelect(id: string): void;
-  onOpenChat(run: FactoryRun): void;
+  onOpenChat?(run: FactoryRun): void;
   onArchiveRun?: (runId: string) => void;
   onArchiveAll?: () => void;
   onBatchCleanup?: () => void;
@@ -790,6 +606,7 @@ function KanbanColumnView({
                 gap: 4,
                 paddingHorizontal: 7,
                 paddingVertical: 3,
+                minHeight: 44,
                 borderRadius: radius.small,
                 borderWidth: stroke.thin,
                 borderColor: t.border,
@@ -821,7 +638,7 @@ function KanbanColumnView({
               selected={false}
               first={idx === 0}
               onSelect={() => onSelect(run.id)}
-              onOpenChat={() => onOpenChat(run)}
+              onOpenChat={onOpenChat ? () => onOpenChat(run) : undefined}
               archiveAction={
                 column.key === "done" && onArchiveRun
                   ? {
@@ -840,8 +657,27 @@ function KanbanColumnView({
   );
 }
 
-export function FactoryScreen(props: PluginScreenProps) {
-  const { theme, layout, host, params, navigation } = props;
+function WorkbenchGroupHeading({ theme, title, expanded, onToggle }: {
+  theme: PluginTheme;
+  title: string;
+  expanded: boolean;
+  onToggle?: () => void;
+}) {
+  const t = createUiTokens(theme);
+  const label = <Text style={{ color: t.foreground, fontSize: 14, fontWeight: "600" }}>{title}</Text>;
+  if (!onToggle) return <View accessibilityRole="header" style={{ minHeight: 44, justifyContent: "center" }}>{label}</View>;
+  return (
+    <Pressable accessibilityRole="button" accessibilityState={{ expanded }} onPress={onToggle}
+      style={{ flexDirection: "row", alignItems: "center", gap: space.xs, flex: 1, minWidth: 0, minHeight: 44 }}>
+      <Icon name={expanded ? "ChevronDown" : "ChevronRight"} size={13} color={t.muted} />
+      {label}
+    </Pressable>
+  );
+}
+
+export function FactoryScreen(props: PluginScreenProps & { staticPreview?: boolean }) {
+  const { layout, host, params, navigation } = props;
+  const theme = readableSurfaceTheme(props.theme);
   const t = createUiTokens(theme);
   const feed = useFactoryFeed();
 
@@ -854,7 +690,6 @@ export function FactoryScreen(props: PluginScreenProps) {
   const [narrowDetailOpen, setNarrowDetailOpen] = useState(Boolean(params.runId));
   const [archivedOpen, setArchivedOpen] = useState(false);
   const [collapsedCols, setCollapsedCols] = useState<Partial<Record<KanbanColumnKey, boolean>>>({});
-  const [expandedRunIds, setExpandedRunIds] = useState<Record<string, boolean>>({});
   const [startOpen, setStartOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
 
@@ -868,19 +703,25 @@ export function FactoryScreen(props: PluginScreenProps) {
   }
 
   const readOnly = feed.connectionState !== "connected" || Boolean(feed.error);
+  const nowMs = useFactoryClock(feed.runs.some((run) => run.status === "running"));
   const board = useMemo(
-    () => buildKanbanColumns(feed.runs, query),
-    [feed.runs, query],
+    () => buildKanbanColumns(feed.runs, query, nowMs),
+    [feed.runs, query, nowMs],
   );
   const fallbackQueue = useMemo(
     () => ({
       needsYou: board.columns[1].runs,
       active: board.columns[0].runs,
-      completed: board.columns[2].runs,
+      completed: query.trim() ? board.columns[2].runs.concat(board.archived) : board.columns[2].runs,
     }),
+    [board, query],
+  );
+  const searching = Boolean(query.trim());
+  const matchingRuns = useMemo(
+    () => board.columns.flatMap((column) => column.runs).concat(board.archived),
     [board],
   );
-  const selection = resolveWorkbenchSelection(selectedId, feed.runs, fallbackQueue);
+  const selection = resolveWorkbenchSelection(selectedId, searching ? matchingRuns : feed.runs, fallbackQueue);
   const effectiveSelectedRunId =
     selection?.kind === "run" || selection?.kind === "session" ? selection.runId : null;
   const effectiveSelectedSessionAgentId =
@@ -888,14 +729,10 @@ export function FactoryScreen(props: PluginScreenProps) {
   const selectedRun = effectiveSelectedRunId
     ? feed.runs.find((item) => item.id === effectiveSelectedRunId) ?? null
     : null;
-  const sessionsByRunId = useMemo(() => {
-    const map = new Map<string, RunSessionItem[]>();
-    for (const run of feed.runs) {
-      map.set(run.id, buildRunSessions(run, feed.profiles, feed.slotBindings));
-    }
-    return map;
-  }, [feed.runs, feed.profiles, feed.slotBindings]);
-  const selectedRunSessions = selectedRun ? sessionsByRunId.get(selectedRun.id) ?? [] : [];
+  const selectedRunSessions = useMemo(
+    () => selectedRun ? buildRunSessions(selectedRun, feed.profiles, feed.slotBindings) : [],
+    [selectedRun, feed.profiles, feed.slotBindings],
+  );
 
   const dualPane = isDualPaneWorkbench(layout.compact, containerWidth);
   const canShowBoard = !layout.compact && containerWidth >= KANBAN_BOARD_MIN_WIDTH;
@@ -917,7 +754,6 @@ export function FactoryScreen(props: PluginScreenProps) {
   }
 
   function handleSelectSession(runId: string, agentId: string) {
-    setExpandedRunIds((prev) => ({ ...prev, [runId]: true }));
     handleSelect(sessionSelectionId(runId, agentId));
   }
 
@@ -957,24 +793,22 @@ export function FactoryScreen(props: PluginScreenProps) {
   }
   const archivedExpanded = archivedOpen || (query.trim().length > 0 && board.archived.length > 0);
 
+  const noMatches = searching && board.totalCount === 0 && board.archived.length === 0;
+  const noMatchesMessage = <Text accessibilityLiveRegion="polite" style={{ color: t.foreground, padding: space.md }}>没有匹配的任务</Text>;
+
   const railContent = (
     <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: space.sm, gap: space.md }}>
-      {board.columns.map((col) => {
+      {noMatches ? noMatchesMessage : null}
+      {[board.columns[1], board.columns[0], board.columns[2]].map((col) => {
         if (col.runs.length === 0) return null;
-        const collapsed = collapsedCols[col.key] ?? (col.key === "done" && (board.columns[0].runs.length > 0 || board.columns[1].runs.length > 0));
+        const collapsed = !searching && (collapsedCols[col.key] ?? (col.key === "done" && (board.columns[0].runs.length > 0 || board.columns[1].runs.length > 0)));
         return (
           <View key={col.key} style={{ gap: space.xs }}>
             <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", paddingHorizontal: space.xs }}>
-              <Pressable
-                accessibilityRole="button"
-                onPress={() => setCollapsedCols((prev) => ({ ...prev, [col.key]: !collapsed }))}
-                style={{ flexDirection: "row", alignItems: "center", gap: space.xs, flex: 1, minWidth: 0 }}
-              >
-                <Icon name={collapsed ? "ChevronRight" : "ChevronDown"} size={13} color={t.muted} />
-                <Text style={{ color: t.muted, fontSize: font.small, fontWeight: "600" }}>{col.title}</Text>
-              </Pressable>
+              <WorkbenchGroupHeading theme={theme} title={col.title} expanded={!collapsed}
+                onToggle={searching ? undefined : () => setCollapsedCols((prev) => ({ ...prev, [col.key]: !collapsed }))} />
               <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm }}>
-                {(col.key === "done" && doneRunIds.length > 0) || (col.key === "attention" && waitingRuns.length > 0) ? (
+                {!readOnly && ((col.key === "done" && doneRunIds.length > 0) || (col.key === "attention" && waitingRuns.length > 0)) ? (
                   <Pressable
                     accessibilityRole="button"
                     accessibilityLabel={col.key === "attention" ? "批量清理" : "全部归档已完成任务"}
@@ -985,7 +819,8 @@ export function FactoryScreen(props: PluginScreenProps) {
                       alignItems: "center",
                       gap: 3,
                       paddingHorizontal: 6,
-                      paddingVertical: 2,
+                      minHeight: 44,
+                    paddingVertical: 2,
                       borderRadius: radius.small,
                       backgroundColor: pressed ? t.surface2 : "transparent",
                       opacity: readOnly ? 0.45 : 1,
@@ -995,54 +830,19 @@ export function FactoryScreen(props: PluginScreenProps) {
                     <Text style={{ color: t.muted, fontSize: 11, fontWeight: "500" }}>{col.key === "attention" ? "批量清理" : "全部归档"}</Text>
                   </Pressable>
                 ) : null}
-                <Text style={{ color: t.muted, fontSize: 11, fontVariant: ["tabular-nums"] }}>{col.runs.length}</Text>
               </View>
             </View>
             {!collapsed ? (
-              <View
-                style={{
-                  backgroundColor: t.surface1,
-                  borderWidth: stroke.thin,
-                  borderColor: t.border,
-                  borderRadius: 10,
-                  overflow: "hidden",
-                }}
-              >
-                {col.runs.map((run, idx) => {
-                  const runSessions = sessionsByRunId.get(run.id) ?? [];
-                  const isRunSelected = effectiveSelectedRunId === run.id;
-                  const isExpanded =
-                    expandedRunIds[run.id] ?? (isRunSelected || run.status === "running");
-                  return (
-                    <KanbanTaskCard
-                      key={run.id}
-                      theme={theme}
-                      run={run}
-                      selected={isRunSelected}
-                      selectedSessionAgentId={isRunSelected ? effectiveSelectedSessionAgentId : null}
-                      sessions={runSessions}
-                      showSessionTree
-                      expanded={isExpanded}
-                      first={idx === 0}
-                      onSelect={() => handleSelect(run.id)}
-                      onSelectSession={(agentId) => handleSelectSession(run.id, agentId)}
-                      onToggleExpand={() =>
-                        setExpandedRunIds((prev) => ({ ...prev, [run.id]: !isExpanded }))
-                      }
-                      onOpenChat={() => openRunChat(run)}
-                      archiveAction={
-                        col.key === "done"
-                          ? {
-                              label: "归档",
-                              icon: "Archive",
-                              disabled: readOnly || feed.isRunBusy(run.id),
-                              onPress: () => void handleArchiveRuns([run.id], true),
-                            }
-                          : undefined
-                      }
-                    />
-                  );
-                })}
+              <View style={{ gap: 2 }}>
+                {col.runs.map((run) => (
+                  <WorkbenchTaskRow
+                    key={run.id}
+                    theme={theme}
+                    run={run}
+                    selected={effectiveSelectedRunId === run.id}
+                    onSelect={() => handleSelect(run.id)}
+                  />
+                ))}
               </View>
             ) : null}
           </View>
@@ -1051,61 +851,19 @@ export function FactoryScreen(props: PluginScreenProps) {
 
       {board.archived.length > 0 ? (
         <View style={{ gap: space.xs }}>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityState={{ expanded: archivedExpanded }}
-            onPress={() => setArchivedOpen((v) => !v)}
-            style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", paddingHorizontal: space.xs }}
-          >
-            <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs }}>
-              <Icon name={archivedExpanded ? "ChevronDown" : "ChevronRight"} size={13} color={t.muted} />
-              <Icon name="Archive" size={12} color={t.muted} />
-              <Text style={{ color: t.muted, fontSize: font.small, fontWeight: "600" }}>
-                已归档
-              </Text>
-            </View>
-            <Text style={{ color: t.muted, fontSize: 11, fontVariant: ["tabular-nums"] }}>{board.archived.length}</Text>
-          </Pressable>
+          <WorkbenchGroupHeading theme={theme} title="已归档" expanded={archivedExpanded}
+            onToggle={searching ? undefined : () => setArchivedOpen((open) => !open)} />
           {archivedExpanded ? (
-            <View
-              style={{
-                backgroundColor: t.surface1,
-                borderWidth: stroke.thin,
-                borderColor: t.border,
-                borderRadius: 10,
-                overflow: "hidden",
-                opacity: 0.88,
-              }}
-            >
-              {board.archived.map((run, idx) => {
-                const runSessions = sessionsByRunId.get(run.id) ?? [];
-                const isRunSelected = effectiveSelectedRunId === run.id;
-                const isExpanded = expandedRunIds[run.id] ?? isRunSelected;
-                return (
-                  <KanbanTaskCard
-                    key={run.id}
-                    theme={theme}
-                    run={run}
-                    selected={isRunSelected}
-                    selectedSessionAgentId={isRunSelected ? effectiveSelectedSessionAgentId : null}
-                    sessions={runSessions}
-                    showSessionTree
-                    expanded={isExpanded}
-                    first={idx === 0}
-                    onSelect={() => handleSelect(run.id)}
-                    onSelectSession={(agentId) => handleSelectSession(run.id, agentId)}
-                    onToggleExpand={() =>
-                      setExpandedRunIds((prev) => ({ ...prev, [run.id]: !isExpanded }))
-                    }
-                    archiveAction={{
-                      label: "恢复",
-                      icon: "RotateCcw",
-                      disabled: readOnly || feed.isRunBusy(run.id),
-                      onPress: () => void handleArchiveRuns([run.id], false),
-                    }}
-                  />
-                );
-              })}
+            <View style={{ gap: 2 }}>
+              {board.archived.map((run) => (
+                <WorkbenchTaskRow
+                  key={run.id}
+                  theme={theme}
+                  run={run}
+                  selected={effectiveSelectedRunId === run.id}
+                  onSelect={() => handleSelect(run.id)}
+                />
+              ))}
             </View>
           ) : null}
         </View>
@@ -1114,9 +872,9 @@ export function FactoryScreen(props: PluginScreenProps) {
     </ScrollView>
   );
 
-  const detailContent = selectedRun ? (
+  const detailContent = noMatches ? null : selectedRun ? (
     <SelectedRunBenchPane
-      props={props}
+      props={{ ...props, theme }}
       run={selectedRun}
       sessions={selectedRunSessions}
       selectedAgentId={effectiveSelectedSessionAgentId}
@@ -1126,21 +884,15 @@ export function FactoryScreen(props: PluginScreenProps) {
     />
   ) : (
     <View style={{ flex: 1, alignItems: "center", justifyContent: "center", padding: space.xl, gap: space.md }}>
-      <Icon name="Factory" size={28} color={t.muted} />
-      <Text style={{ color: t.foreground, fontSize: font.title, fontWeight: "700" }}>还没有进行中的任务</Text>
-      <MonoNewButton
-        theme={theme}
-        label="新建任务"
-        disabled={readOnly}
-        onPress={() => setStartOpen(true)}
-      />
+      <Text style={{ color: t.foreground, fontSize: font.title, fontWeight: "600" }}>还没有任务</Text>
+      {!readOnly ? <MonoNewButton theme={theme} label="新建任务" onPress={() => setStartOpen(true)} /> : null}
     </View>
   );
 
   const toolbarSummary = [
     board.columns[0].runs.length > 0 ? `进行中 ${board.columns[0].runs.length}` : null,
     board.columns[1].runs.length > 0 ? `待处理 ${board.columns[1].runs.length}` : null,
-    board.columns[2].runs.length > 0 ? `已完成 ${board.columns[2].runs.length}` : null,
+    board.columns[2].runs.length > 0 ? `已结束 ${board.columns[2].runs.length}` : null,
   ]
     .filter(Boolean)
     .join(" · ");
@@ -1158,14 +910,13 @@ export function FactoryScreen(props: PluginScreenProps) {
           alignItems: "center",
           justifyContent: "space-between",
           gap: space.md,
-          flexWrap: layout.compact ? "wrap" : "nowrap",
+          flexWrap: dualPane ? "nowrap" : "wrap",
         }}
       >
-        <View style={{ flexDirection: "row", alignItems: "center", gap: space.md, flexShrink: 0 }}>
+        {canShowBoard || (!dualPane && narrowDetailOpen) ? <View style={{ flexDirection: "row", alignItems: "center", gap: space.md, flexShrink: 0 }}>
           {!dualPane && narrowDetailOpen ? (
             <Button
               theme={theme}
-              size="sm"
               variant="ghost"
               icon="ChevronLeft"
               label="任务列表"
@@ -1175,15 +926,15 @@ export function FactoryScreen(props: PluginScreenProps) {
           {canShowBoard ? (
             <ViewModeToggle theme={theme} value={viewMode} onChange={setViewMode} />
           ) : null}
-          {toolbarSummary ? (
+          {canShowBoard && viewMode === "board" && toolbarSummary ? (
             <Text style={{ color: t.muted, fontSize: font.small, fontVariant: ["tabular-nums"] }}>
               {toolbarSummary}
             </Text>
           ) : null}
-        </View>
+        </View> : null}
 
-        <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm, flexShrink: 1, minWidth: 0 }}>
-          <View style={{ width: layout.compact ? 140 : 200, minWidth: 100, flexShrink: 1 }}>
+        {dualPane || !narrowDetailOpen || !selectedRun ? <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm, flex: dualPane ? undefined : 1, flexShrink: 1, minWidth: 0 }}>
+          <View style={{ width: dualPane ? 200 : undefined, flex: dualPane ? undefined : 1, minWidth: 0 }}>
             <SearchField
               theme={theme}
               value={query}
@@ -1192,13 +943,13 @@ export function FactoryScreen(props: PluginScreenProps) {
               accessibilityLabel="搜索任务"
             />
           </View>
-          <MonoNewButton
+          {!readOnly ? <MonoNewButton
             theme={theme}
             label="新建任务"
             disabled={readOnly}
             onPress={() => setStartOpen(true)}
-          />
-          <Button
+          /> : null}
+          {!props.staticPreview ? <Button
             theme={theme}
             size="sm"
             variant="ghost"
@@ -1206,8 +957,8 @@ export function FactoryScreen(props: PluginScreenProps) {
             label=""
             accessibilityLabel="设置"
             onPress={() => setSettingsOpen(true)}
-          />
-        </View>
+          /> : null}
+        </View> : null}
       </View>
 
       {feed.error ? (
@@ -1237,7 +988,7 @@ export function FactoryScreen(props: PluginScreenProps) {
             alignSelf: "center",
           }}
         >
-          {board.totalCount === 0 && board.archived.length === 0 ? (
+          {noMatches ? noMatchesMessage : board.totalCount === 0 && board.archived.length === 0 ? (
             <View style={{ alignItems: "center", justifyContent: "center", paddingVertical: space.xxl, gap: space.md }}>
               <Icon name="Factory" size={28} color={t.muted} />
               <Text style={{ color: t.foreground, fontSize: font.title, fontWeight: "700" }}>
@@ -1259,10 +1010,10 @@ export function FactoryScreen(props: PluginScreenProps) {
                   column={col}
                   readOnly={readOnly}
                   onSelect={handleSelect}
-                  onOpenChat={openRunChat}
-                  onArchiveRun={col.key === "done" ? (runId) => void handleArchiveRuns([runId], true) : undefined}
-                  onBatchCleanup={col.key === "attention" && waitingRuns.length > 0 ? openBatchCleanup : undefined}
-                  onArchiveAll={col.key === "done" && doneRunIds.length > 0 ? () => void handleArchiveRuns(doneRunIds, true) : undefined}
+                  onOpenChat={navigation ? openRunChat : undefined}
+                  onArchiveRun={!readOnly && col.key === "done" ? (runId) => void handleArchiveRuns([runId], true) : undefined}
+                  onBatchCleanup={!readOnly && col.key === "attention" && waitingRuns.length > 0 ? openBatchCleanup : undefined}
+                  onArchiveAll={!readOnly && col.key === "done" && doneRunIds.length > 0 ? () => void handleArchiveRuns(doneRunIds, true) : undefined}
                 />
               ))}
             </View>
@@ -1270,18 +1021,8 @@ export function FactoryScreen(props: PluginScreenProps) {
 
           {board.archived.length > 0 ? (
             <View style={{ gap: space.xs, paddingTop: space.sm }}>
-              <Pressable
-                accessibilityRole="button"
-                accessibilityState={{ expanded: archivedExpanded }}
-                onPress={() => setArchivedOpen((v) => !v)}
-                style={{ flexDirection: "row", alignItems: "center", gap: space.xs }}
-              >
-                <Icon name={archivedExpanded ? "ChevronDown" : "ChevronRight"} size={13} color={t.muted} />
-                <Icon name="Archive" size={12} color={t.muted} />
-                <Text style={{ color: t.muted, fontSize: font.small, fontWeight: "600" }}>
-                  已归档（{board.archived.length}）
-                </Text>
-              </Pressable>
+              <WorkbenchGroupHeading theme={theme} title={`已归档（${board.archived.length}）`} expanded={archivedExpanded}
+                onToggle={searching ? undefined : () => setArchivedOpen((open) => !open)} />
               {archivedExpanded ? (
                 <View
                   style={{

@@ -56,6 +56,7 @@ const {
   slotBindingSummary,
   summarizeSidebarIndicators,
   summarizeWorkspaceBadge,
+  workbenchRunOverview,
 } = await import("./model");
 const {
   createFactoryStore,
@@ -1394,7 +1395,7 @@ test("buildArtifactStats computes file metrics, Vacuously True check badge, prev
   assert.equal(uncheckedStats.checkBadgeLabel, "未检查");
   assert.equal(uncheckedStats.checkBadgeTone, "muted");
   assert.equal(uncheckedStats.teamPulse.dotTone, "warning");
-  assert.equal(uncheckedStats.teamPulse.roleLabel, "待独立复核");
+  assert.equal(uncheckedStats.teamPulse.roleLabel, "待独立复核 · 未跑自动检查");
 
   const coding = makeRun("art-coding", {
     phase: "build",
@@ -1425,8 +1426,8 @@ test("buildKanbanColumns organizes runs into active, attention, and done columns
     board.columns.map((col) => [col.key, col.title, col.runs.map((r) => r.id)]),
     [
       ["active", "进行中", ["kb-active"]],
-      ["attention", "待处理 / 验收", ["kb-ready"]],
-      ["done", "已完成", ["kb-done"]],
+      ["attention", "待处理", ["kb-ready"]],
+      ["done", "已结束", ["kb-done"]],
     ],
   );
   assert.equal(board.totalCount, 3);
@@ -1485,7 +1486,8 @@ test("buildRunProgress computes accurate 4-stage pipeline progress across lifecy
   assert.equal(ready.percent, 88);
   assert.equal(ready.completedStages, 3);
   assert.equal(ready.stages[2].status, "done");
-  assert.equal(ready.stages[3].status, "waiting");
+  assert.equal(ready.stages[3].status, "pending");
+  assert.equal(ready.stages[3].detailLabel, "待开始");
 
   const done = buildRunProgress(makeRun("p-done", { phase: "done", status: "done" }));
   assert.equal(done.percent, 100);
@@ -1750,7 +1752,7 @@ test("zero-exit check runs with failed > 0 are classified as failed across summa
   assert.equal(singleStats.checkBadgeLabel, "2 ✗");
   assert.equal(singleStats.checkBadgeTone, "danger");
   assert.equal(singleStats.teamPulse.dotTone, "danger");
-  assert.equal(singleStats.teamPulse.roleLabel, "有阻塞待处理");
+  assert.equal(singleStats.teamPulse.roleLabel, "自动检查未通过");
 
   const mixedZeroExitFail = makeRun("zero-exit-mixed", {
     phase: "review",
@@ -1777,7 +1779,7 @@ test("zero-exit check runs with failed > 0 are classified as failed across summa
   assert.equal(mixedStats.checkBadgeLabel, "1 ✗");
   assert.equal(mixedStats.checkBadgeTone, "danger");
   assert.equal(mixedStats.teamPulse.dotTone, "danger");
-  assert.equal(mixedStats.teamPulse.roleLabel, "有阻塞待处理");
+  assert.equal(mixedStats.teamPulse.roleLabel, "自动检查未通过");
 
   const recovered = makeRun("zero-exit-recovered", {
     phase: "review",
@@ -1900,4 +1902,133 @@ test("远端漂移优先显示恢复条，部分 PR 已知可刷新但不能同�
   assert.equal(partial.allPrsKnown, false);
   assert.equal(resolveExternalPrUiState({ ...run, events: [] }).showRemoteRecoveryBanner, false);
   assert.equal(resolveExternalPrUiState({ ...run, phase: "done", status: "done" }).showRemoteRecoveryBanner, false);
+});
+
+test("delivery remains pending until review and checks allow acceptance", () => {
+  const ready = makeRun("deliverable", {
+    phase: "review", status: "ready",
+    review: { verdict: "approved", summary: "已复核", blockers: [], advisories: [], unverified: [], commitSha: null, at: T3 },
+    checkRuns: [makeCheck("delivery-check", { command: "npm test", exitCode: 0, passed: 1, failed: 0 })],
+  });
+  assert.equal(buildRunProgress(ready).stages[3].detailLabel, "待验收");
+
+  for (const overrides of [
+    { phase: "prepare", status: "running" },
+    { phase: "build", status: "failed" },
+    { phase: "build", status: "interrupted" },
+    { phase: "review", status: "ready" },
+    { ...ready, review: { ...ready.review!, verdict: "rework", blockers: ["需修改"] } },
+    { ...ready, review: { ...ready.review!, unverified: ["仍需验证"] } },
+    { ...ready, checkRuns: [makeCheck("failed-check", { exitCode: 1, failed: 1 })] },
+  ] satisfies Partial<FactoryRun>[]) {
+    const stage = buildRunProgress(makeRun("undeliverable", overrides)).stages[3];
+    assert.equal(stage.status, "pending");
+    assert.equal(stage.detailLabel, "待开始");
+  }
+});
+
+test("review readiness agrees across the overview, badge and pipeline", () => {
+  const approved: NonNullable<FactoryRun["review"]> = {
+    verdict: "approved", summary: "已复核", blockers: [], advisories: [], unverified: [], commitSha: null, at: T3,
+  };
+  const pass = makeCheck("pass", { command: "npm test", exitCode: 0, passed: 2, failed: 0, at: T3 });
+  const fail = makeCheck("fail", { command: pass.command, exitCode: 1, failed: 1, at: T2 });
+  const cases = [
+    ["复核发现问题", "danger", { review: { ...approved, verdict: "rework", blockers: ["需复查权限"] } }],
+    ["复核发现问题 · 自动检查未通过", "danger", { review: { ...approved, verdict: "rework", blockers: ["需复查权限"] }, checkRuns: [fail] }],
+    ["待独立复核", "warning", { review: null }],
+    ["未跑自动检查", "warning", { checkRuns: [] }],
+    ["部分未验证", "warning", { review: { ...approved, unverified: ["实机"] } }],
+    ["自动检查未通过", "danger", { checkRuns: [fail] }],
+    ["可以验收", "success", { checkRuns: [pass, fail] }],
+    ["可以验收", "success", {}],
+  ] satisfies [string, string, Partial<FactoryRun>][];
+  for (const [label, tone, overrides] of cases) {
+    const run = makeRun("ready", { phase: "review", status: "ready", review: approved, checkRuns: [pass], ...overrides });
+    const overview = workbenchRunOverview(run);
+    assert.equal(overview.status, tone === "success" ? "复核完成" : label);
+    assert.equal(overview.tone, tone);
+    assert.deepEqual(runStatusBadge(run), { label, tone });
+    const progress = buildRunProgress(run);
+    assert.equal(progress.label.split(" · ").slice(1).join(" · "), label);
+    assert.equal(progress.tone, tone);
+    assert.equal(progress.stages[3].detailLabel, tone === "success" ? "待验收" : "待开始");
+
+    const previewFailed = { ...run, preview: {
+      status: "failed", url: null, note: null, source: "remote-docker", updatedAt: T3,
+    } } satisfies FactoryRun;
+    const primary = tone === "success" ? "预览失败" : label;
+    const primaryTone = tone === "success" ? "danger" : tone;
+    const combinedOverview = workbenchRunOverview(previewFailed);
+    assert.equal(combinedOverview.status, primary);
+    assert.equal(combinedOverview.tone, primaryTone);
+    assert.match(combinedOverview.impact ?? "", /预览未能启动/);
+    if (run.review?.blockers.length) assert.match(combinedOverview.issue ?? "", /需复查权限/);
+    assert.deepEqual(runStatusBadge(previewFailed), { label: primary, tone: primaryTone });
+    const combinedProgress = buildRunProgress(previewFailed);
+    assert.equal(combinedProgress.label.split(" · ").slice(1).join(" · "), primary);
+    assert.equal(combinedProgress.tone, primaryTone);
+    assert.equal(buildTriageQueue([previewFailed], primary.split(" · ")[0]).counts.matched, 1);
+    assert.equal(buildTriageQueue([previewFailed], "预览失败").counts.matched, tone === "success" ? 1 : 0);
+  }
+});
+
+test("review-ready progress preserves preview and PR outcomes over verification success", () => {
+  const at = T3;
+  const ready = makeRun("verified", {
+    phase: "review", status: "ready",
+    review: { verdict: "approved", summary: "已复核", blockers: [], advisories: [], unverified: [], commitSha: null, at },
+    checkRuns: [makeCheck("passed", { exitCode: 0, passed: 1, failed: 0 })],
+  });
+  const previewFailed = makeRun("preview-failed", { ...ready,
+    preview: { status: "failed", url: null, note: null, source: "remote-docker", updatedAt: at },
+  });
+  assert.equal(buildRunProgress(previewFailed).tone, "danger");
+  assert.match(buildRunProgress(previewFailed).label, /预览失败/);
+
+  const delivery = { mode: "push-pr", targetBranch: "main", prUrl: "https://example.test/pull/42", prNumber: 42, prState: "open", summary: "示例", at,
+    commitSha: null, worktreeCleaned: false } as const;
+  const prEvent = { id: "pr", at, phase: "review", slot: "host", detail: "示例" } as const;
+  for (const overrides of [
+    { stopAt: "pr", events: [] },
+    { stopAt: "preview", events: [{ ...prEvent, kind: "pr_ready" }] },
+    { stopAt: "pr", events: [{ ...prEvent, kind: "pr_reconciled" }] },
+  ] satisfies Partial<FactoryRun>[]) {
+    const pr = makeRun("open-pr", { ...ready, delivery, ...overrides });
+    assert.equal(buildRunProgress(pr).tone, "info");
+    assert.match(buildRunProgress(pr).label, /已有 PR，待核对|PR 待人工合并/);
+  }
+  const legacyPr = buildRunProgress(makeRun("legacy-pr", { ...ready, prNumber: 42 }));
+  assert.equal(legacyPr.tone, "warning");
+  assert.match(legacyPr.label, /已有 PR，待核对/);
+  for (const [prState, tone] of [["merged", "success"], ["closed", "warning"]] as const) {
+    assert.equal(buildRunProgress(makeRun(prState, { ...ready, delivery: { ...delivery, prState } })).tone, tone);
+  }
+});
+
+test("active reviewers keep the review stage active across canonical and legacy phases", () => {
+  for (const phase of ["build", "review"] as const) {
+    const progress = buildRunProgress(makeRun("reviewing", { phase, status: "running", activeSlot: "reviewer" }));
+    assert.equal(progress.label, "2/4 · 独立复核中");
+    assert.equal(progress.percent, 75);
+    assert.equal(progress.stages[2].status, "active");
+    assert.equal(progress.stages[2].detailLabel, "复核中");
+    assert.equal(progress.stages[3].status, "pending");
+    assert.equal(progress.stages[3].detailLabel, "待开始");
+  }
+});
+
+test("delivery failure and pre-delivery interruption have distinct progress states", () => {
+  const progress = (status: FactoryRun["status"], prNumber: number | null = null) =>
+    buildRunProgress(makeRun("delivery-progress", { phase: "review", status, prNumber }));
+  const stageState = ({ stages }: ReturnType<typeof buildRunProgress>) => [stages[3].status, stages[3].detailLabel];
+
+  assert.deepEqual(stageState(progress("running")), ["active", "交付中"]);
+  assert.deepEqual(stageState(progress("failed")), ["error", "交付失败"]);
+  assert.match(progress("failed").label, /交付失败$/);
+  assert.deepEqual(stageState(progress("interrupted")), ["pending", "待开始"]);
+  assert.match(progress("interrupted").label, /已暂停$/);
+  assert.deepEqual(stageState(progress("ready", 42)), ["waiting", "已有 PR，待核对"]);
+  assert.deepEqual(stageState(progress("failed", 42)), ["error", "合并状态未确认"]);
+  assert.deepEqual(stageState(progress("interrupted", 42)), ["waiting", "合并状态未确认"]);
 });

@@ -6,15 +6,48 @@ export const radius = { small: 6, medium: 8, large: 12 } as const;
 export const stroke = { none: 0, thin: 1 } as const;
 export type Tone = "muted" | "success" | "warning" | "danger" | "info";
 
-export function isDarkSurface(hexColor: string): boolean {
+function relativeLuminance(hexColor: string | undefined): number | undefined {
+  if (typeof hexColor !== "string") return undefined;
   const hex = hexColor.replace(/^#/, "");
-  if (!/^(?:[0-9a-f]{3}|[0-9a-f]{6}|[0-9a-f]{8})$/i.test(hex)) return false;
+  if (!/^(?:[0-9a-f]{3}|[0-9a-f]{6}|[0-9a-f]{8})$/i.test(hex)) return undefined;
   const full = hex.length === 3 ? hex.split("").map((c) => c + c).join("") : hex;
   const [r, g, b] = [0, 2, 4].map((offset) => {
     const v = parseInt(full.slice(offset, offset + 2), 16) / 255;
     return v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4;
   });
-  return 0.2126 * r! + 0.7152 * g! + 0.0722 * b! < 0.18;
+  return 0.2126 * r! + 0.7152 * g! + 0.0722 * b!;
+}
+
+export function isDarkSurface(hexColor: string): boolean {
+  return (relativeLuminance(hexColor) ?? 1) < 0.18;
+}
+
+export function readableTextColor(color: string, ...surfaces: string[]): string {
+  const backgrounds = surfaces.map(relativeLuminance);
+  if (backgrounds.some((background) => background === undefined)) return color;
+  const score = (candidate: string) => {
+    const luminance = relativeLuminance(candidate);
+    if (luminance === undefined) return 0;
+    return Math.min(...backgrounds.map((background) =>
+      (Math.max(luminance, background!) + 0.05) / (Math.min(luminance, background!) + 0.05)));
+  };
+  if (score(color) >= 4.5) return color;
+  return score("#000000") >= score("#ffffff") ? "#000000" : "#ffffff";
+}
+
+export function readableSurfaceTheme(theme: PluginTheme): PluginTheme {
+  const { colors } = theme;
+  const surfaces = [colors.surface0, colors.surface1, colors.surface2];
+  const text = (color: string) => readableTextColor(color, ...surfaces);
+  return { ...theme, colors: {
+    ...colors,
+    foreground: text(colors.foreground),
+    foregroundMuted: text(colors.foregroundMuted),
+    accentForeground: readableTextColor(colors.accentForeground, colors.accent),
+    statusSuccess: text(colors.statusSuccess),
+    statusWarning: text(colors.statusWarning),
+    statusDanger: text(colors.statusDanger),
+  } };
 }
 
 export function alphaHex(hex: string, alpha: number): string {

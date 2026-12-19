@@ -147,7 +147,7 @@ function buildBlockedReasons(run: FactoryRun, evidence: ReturnType<typeof analyz
   } else if (evidence.verifiedChecks.length === 0) {
     reasons.push("未运行自动检查");
   }
-  if (evidence.blockers.length === 0 && evidence.failedChecks.length === 0 && evidence.reviewRework) {
+  if (evidence.blockers.length === 0 && evidence.reviewRework) {
     reasons.push("复核要求继续修改");
   }
   return reasons;
@@ -305,7 +305,7 @@ export function conversationCard(
       return card(readiness, ["change"], checkSummary, "尚未完成复核把关");
     }
 
-    if (readiness === "部分未验证") {
+    if (evidence.unverified.length > 0) {
       const checkSummary =
         evidence.verifiedChecks.length > 0
           ? `自动检查 ${evidence.verifiedChecks.length}/${evidence.totalChecks} 项通过`
@@ -315,7 +315,7 @@ export function conversationCard(
 
     if (evidence.verifiedChecks.length === 0) {
       if (isOpsLocal) {
-        return card(readiness, ["accept", "change"], "报告已就绪", "未运行自动检查，请人工核对后归档");
+        return card(readiness, ["accept", "change"], "报告已就绪，请人工核对后归档");
       }
       return card(readiness, ["change"], "尚未运行自动检查，请在详情中补充验证后再验收");
     }

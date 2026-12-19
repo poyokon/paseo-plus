@@ -421,7 +421,7 @@ test("conversationCard gates git-code review/ready acceptance by evidence, block
       review: makeReview({ unverified: ["尚未执行自动验证命令"] }),
     }),
   );
-  assert.equal(noChecks.status, "未跑自动检查");
+  assert.equal(noChecks.status, "未跑自动检查 · 部分未验证");
   assert.ok(!noChecks.status.includes("通过"));
   assert.ok(!noChecks.detail.includes("通过"));
   assert.deepEqual(noChecks.actions, ["change", "details"]);
@@ -438,7 +438,7 @@ test("conversationCard gates git-code review/ready acceptance by evidence, block
       review: makeReview(),
     }),
   );
-  assert.equal(failedCheck.status, "有阻塞待处理");
+  assert.equal(failedCheck.status, "自动检查未通过");
   assert.match(failedCheck.detail, /1\/1 项未通过/);
   assert.deepEqual(failedCheck.actions, ["change", "details"]);
 
@@ -451,7 +451,7 @@ test("conversationCard gates git-code review/ready acceptance by evidence, block
       review: makeReview(),
     }),
   );
-  assert.equal(zeroExitWithFailedTests.status, "有阻塞待处理");
+  assert.equal(zeroExitWithFailedTests.status, "自动检查未通过");
   assert.ok(!zeroExitWithFailedTests.actions.includes("accept"));
 
   const recoveredCheck = conversationCard(
@@ -481,7 +481,7 @@ test("conversationCard gates git-code review/ready acceptance by evidence, block
       review: makeReview(),
     }),
   );
-  assert.equal(multiRepoOneFailed.status, "有阻塞待处理");
+  assert.equal(multiRepoOneFailed.status, "自动检查未通过");
   assert.match(multiRepoOneFailed.detail, /1\/2 项未通过/);
   assert.ok(!multiRepoOneFailed.actions.includes("accept"));
 
@@ -496,7 +496,7 @@ test("conversationCard gates git-code review/ready acceptance by evidence, block
       review: makeReview({ verdict: "rework", blockers: ["权限校验缺失"] }),
     }),
   );
-  assert.equal(blockedCapHit.status, "有阻塞待处理");
+  assert.equal(blockedCapHit.status, "复核发现问题");
   assert.match(blockedCapHit.detail, /已达自动返工上限/);
   assert.deepEqual(blockedCapHit.actions, ["change", "details"]);
 
@@ -539,7 +539,7 @@ test("conversationCard distinguishes ops-local task type in review/ready and sti
   assert.equal(opsNoChecks.status, "待核对归档");
   assert.ok(!opsNoChecks.status.includes("通过"));
   assert.ok(!opsNoChecks.detail.includes("通过"));
-  assert.match(opsNoChecks.detail, /未运行自动检查/);
+  assert.match(opsNoChecks.detail, /请人工核对后归档/);
   assert.deepEqual(opsNoChecks.actions, ["accept", "change", "details"]);
   assertValidActions(opsNoChecks.actions);
 
@@ -564,7 +564,7 @@ test("conversationCard distinguishes ops-local task type in review/ready and sti
       review: makeReview({ verdict: "rework", blockers: ["关键日志未核实"] }),
     }),
   );
-  assert.equal(opsBlocked.status, "有阻塞待处理");
+  assert.equal(opsBlocked.status, "复核发现问题");
   assert.deepEqual(opsBlocked.actions, ["change", "details"]);
 
   const opsCustomUnverified = conversationCard(
@@ -824,7 +824,7 @@ test("persisted PR evidence respects the current attempt and cleanup receipts", 
     ...run, status: "interrupted", lastError: "远端对账暂停：HEAD 不一致",
   })));
   const held = conversationCard(reloaded);
-  assert.equal(held.status, "交付待核对");
+  assert.equal(held.status, "合并状态未确认");
   assert.match(held.detail, /HEAD 不一致/);
   assert.ok(!held.actions.includes("accept"));
   assert.deepEqual(conversationRuns([reloaded], "supervisor", "source").map((entry) => entry.id), [run.id]);
