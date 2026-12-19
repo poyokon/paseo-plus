@@ -6,6 +6,8 @@ import { registerLocalTs } from "./local-ts.mjs";
 const loader = registerLocalTs();
 const { compileTsx, createRenderer, collectText, findPressables } = await import("./tsx-renderer");
 const layout = await import("../client/live-speed/layout");
+const insights = await import("../shared/insights");
+const preview = await import("../client/insights/preview");
 const stats = await import("../shared/observatory-stats");
 const view = await import("../shared/stats-view");
 const text = await import("../shared/stats-text");
@@ -30,9 +32,13 @@ const dark: PluginHostProps["theme"] = { colors: {
 } };
 
 test("navigation keeps the legacy entry and fingerprint deep link", () => {
+  assert.equal(layout.dashboardTab("insights"), "insights");
+  assert.equal(layout.dashboardTab(undefined, "?tab=insights"), "insights");
+  assert.equal(layout.dashboardTab("fingerprint", "?tab=insights"), "fingerprint");
+  assert.equal(layout.dashboardTab(undefined, "?tab=unknown"), "tokens");
   assert.equal(layout.dashboardTab(undefined), "tokens");
   assert.equal(layout.dashboardTab("fingerprint"), "fingerprint");
-  assert.deepEqual(layout.dashboardTabs.map(tab => tab.label), ["看板", "Token", "明细", "横评", "会话指纹"]);
+  assert.deepEqual(layout.dashboardTabs.map(tab => tab.label), ["看板", "Token", "明细", "横评", "智能分析", "会话指纹"]);
 });
 
 for (const compact of [false, true]) test("renders execution and Token panels in " + (compact ? "compact dark" : "wide light"), () => {
@@ -59,6 +65,57 @@ for (const compact of [false, true]) test("renders execution and Token panels in
   for (const name of ["kit", "ui", "charts", "stats-common"]) {
     modules["../observatory/" + name] = modules["./" + name] = load("observatory/" + name);
   }
+  modules["../../shared/insights"] = insights;
+  modules["./preview"] = preview;
+  modules["@getpaseo/plugin/client"] = {useRpc: () => () => assert.fail("preview called live RPC")};
+  modules["@tanstack/react-query"] = {useQuery: () => ({})};
+  Object.assign(modules["@getpaseo/plugin/client/ui"]!, {
+    useToast: () => ({show() {}, error:assert.fail}), TextInput:"TextInput",
+    Modal:Object.assign(({open,children}:{open:boolean;children:unknown}) => open ? children : null,{Content:"Content"}),
+  });
+  modules["./views"] = load("insights/views");
+  const panel = load("insights/panel").InsightsPanel;
+  let insightsTree = renderer.render(renderer.reactRuntime.jsx(panel,{theme:compact ? dark : light,wide:!compact,preview:true,host:"test",top() {}}));
+  const press = (label:string) => {
+    const button = findPressables(insightsTree,label)[0];
+    assert.ok(button,label);
+    (button.props.onPress as () => void)();
+    insightsTree=renderer.rerender();
+  };
+  assert.match(collectText(insightsTree),/智能分析总览.*待处理问题.*跨 Agent 建议.*复制规则指令/);
+  press("已采纳");
+  press("交给 Agent");
+  assert.match(collectText(insightsTree),/Mercury.*主管.*确认创建并发送/);
+  assert.equal(findPressables(insightsTree,"确认创建并发送")[0].props.disabled,true);
+  press("Mercury · web");
+  press("主管");
+  assert.equal(findPressables(insightsTree,"确认创建并发送")[0].props.disabled,false);
+  press("确认创建并发送");
+  press("证据 · 支付");
+  assert.match(collectText(insightsTree),/置信度.*原始轨迹证据.*发给这个 Agent/s);
+  press("已解决");
+  assert.match(collectText(insightsTree),/支付重试.*?1\s+个问题 ·\s+0\s+未解决/);
+  press("定位证据");
+  assert.match(collectText(insightsTree),/引用位置.*打开原会话/);
+  renderer.render(renderer.reactRuntime.jsx("View",{}));
+  insightsTree = renderer.render(renderer.reactRuntime.jsx(panel,{theme:compact ? dark : light,wide:!compact,preview:true,host:"test",top() {}}));
+  press("证据 · 支付");
+  press("发给这个 Agent");
+  assert.match(collectText(insightsTree),/确认发送/);
+  renderer.render(renderer.reactRuntime.jsx("View",{}));
+  insightsTree = renderer.render(renderer.reactRuntime.jsx(panel,{theme:compact ? dark : light,wide:!compact,preview:true,host:"test",top() {}}));
+  press("空态");
+  assert.match(collectText(insightsTree),/还没有分析报告/);
+  assert.equal(findPressables(insightsTree,"生成建议")[0].props.disabled,true);
+  press("新建分析");
+  assert.match(collectText(insightsTree),/支付重试.*Paseo Profile.*Grok CLI.*开始分析/);
+  press("支付重试");
+  press("开始分析");
+  assert.match(collectText(insightsTree),/排队.*取消/);
+  press("取消");
+  assert.match(collectText(insightsTree),/已取消/);
+  press("分析设置");
+  assert.match(collectText(insightsTree),/自动分析.*保存设置/);
   const now = Date.parse("2026-05-15T12:00Z");
   const stamp = new Date(now).toISOString();
   const metrics = { ...stats.emptyStatsMetrics(), turns: 2, completed: 2, toolCalls: 3, runMs: 1000, runSamples: 2 };

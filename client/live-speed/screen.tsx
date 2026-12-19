@@ -1,3 +1,4 @@
+import { InsightsPanel } from "../insights/panel";
 import { previewThemes, sampleQuota, sampleStats, sampleTokens } from "../observatory/preview";
 import { BOTS_PREVIEW_SERVER_ID } from "../../shared/bots";
 import { Button, Card, Notice } from "../ui/primitives";
@@ -103,7 +104,8 @@ export function LiveSpeedScreen(props: PluginScreenProps) {
 }
 
 function LiveSpeedDashboard({ host, theme: hostTheme, layout, navigation, params }: PluginScreenProps) {
-  const requestedTab: DashboardTab = dashboardTab(params?.tab);
+  const search = (globalThis as { location?: { search?: string } }).location?.search;
+  const requestedTab = dashboardTab(params?.tab, search);
   const [activeTab, setActiveTab] = useState<DashboardTab>(requestedTab);
   const [example, setExample] = useState<keyof typeof previewThemes | null>(null);
   const canPreview = host.id === BOTS_PREVIEW_SERVER_ID && activeTab !== "fingerprint";
@@ -118,7 +120,7 @@ function LiveSpeedDashboard({ host, theme: hostTheme, layout, navigation, params
   const forceWalk = useRef(false);
   const execution = useQuery({
     queryKey: ["paseo-plus", "execution-stats", host.id, range, timeZone, utcOffsetMinutes],
-    enabled: activeTab !== "fingerprint" && activeTab !== "tokens",
+    enabled: activeTab !== "insights" && activeTab !== "fingerprint" && activeTab !== "tokens",
     queryFn: async () => {
       const forceRefresh = forceWalk.current;
       forceWalk.current = false;
@@ -156,10 +158,10 @@ function LiveSpeedDashboard({ host, theme: hostTheme, layout, navigation, params
   const quotaReqIdRef = useRef(0);
   const feedbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const resetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const [prevParamTab, setPrevParamTab] = useState(params?.tab);
+  const [prevParamTab, setPrevParamTab] = useState(requestedTab);
 
-  if (params?.tab !== prevParamTab) {
-    setPrevParamTab(params?.tab);
+  if (requestedTab !== prevParamTab) {
+    setPrevParamTab(requestedTab);
     setActiveTab(requestedTab);
   }
 
@@ -364,13 +366,13 @@ function LiveSpeedDashboard({ host, theme: hostTheme, layout, navigation, params
               accessibilityLabel={label} onPress={() => showTab(key)}
               style={({ pressed }) => [styles.rowCenter, { gap: compactStats ? 3 : 6 },
                 { borderRadius: 24, paddingHorizontal: compactStats ? 5 : 16, minHeight: 38, opacity: pressed ? 0.75 : 1 },
-                selected && gradient(theme, stops)]}>
+                selected && gradient(theme, stops), key === "insights" && (selected ? { boxShadow: "0 2px 10px #10b98166" } : { backgroundColor: "#10b98119" })]}>
               <Icon name={icon} size={compactStats ? 14 : 16} color={selected ? "#ffffff" : stops[0]} />
               <Text numberOfLines={1} style={{ fontWeight: "700", fontSize: compactStats ? 13 : 14, color: selected ? "#ffffff" : colors.foreground }}>{label}</Text>
             </Pressable>;
           })}
         </ScrollView>
-        {canPreview && <View style={[styles.rowCenter, styles.gap8]}>
+        {canPreview && <View style={[styles.rowCenter, styles.gap8, { flexWrap: "wrap" }]}>
           <Text style={[muted, styles.text12]}>{demo ? "示例数据" : "隔离预览"}</Text>
           {(["light", "dark"] as const).map(mode => <Button key={mode} theme={theme} size="sm" variant="ghost"
             label={mode === "light" ? "浅色示例" : "深色示例"} onPress={() => setExample(mode)} />)}
@@ -397,6 +399,11 @@ function LiveSpeedDashboard({ host, theme: hostTheme, layout, navigation, params
           </SectionErrorBoundary>
         ) : activeTab === "compare" ? (
           <SectionErrorBoundary theme={theme} sectionName="横评"><StatsCompare {...statsProps} /></SectionErrorBoundary>
+        ) : activeTab === "insights" ? (
+          <SectionErrorBoundary theme={theme} sectionName="智能分析">
+            <InsightsPanel host={host.id} theme={theme} wide={wide} preview={canPreview} openAgent={openAgent}
+              top={() => scrollRef.current?.scrollTo({ y: 0, animated: false })} />
+          </SectionErrorBoundary>
         ) : activeTab === "fingerprint" ? (
           <SectionErrorBoundary sectionName="会话指纹总览" theme={theme}>
             <FingerprintOverviewTab theme={theme} twoColumns={contentWidth >= 960} />
