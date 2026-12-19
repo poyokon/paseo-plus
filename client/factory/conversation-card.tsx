@@ -43,6 +43,7 @@ import {
   safeUrl,
   type FactoryTone,
   type RunProgressStage,
+  describeLocalBranchCleanup,
 } from "./model";
 import { CompactProgressBar } from "./session-detail";
 import { useFactoryClock, useFactoryFeed, type FactoryFeed } from "./store";
@@ -1825,6 +1826,9 @@ function ConversationCardContent({
               )}
             </Text>
           ) : null}
+          {describeLocalBranchCleanup(activeRun.delivery).map((detail) => (
+            <Text key={detail} style={{ color: t.muted, fontSize: 11 }}>{detail}</Text>
+          ))}
           {activeRun.completedAt ? (
             <Text style={{ color: t.muted, fontSize: 11 }}>
               {`结束于 ${formatCompactTime(activeRun.completedAt, nowMs)}`}

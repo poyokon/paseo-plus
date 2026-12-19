@@ -1,7 +1,7 @@
 import type { FactoryWorktreeSafety } from "../../shared/factory";
 import { execFile } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { access, lstat, readFile, realpath, stat, symlink } from "node:fs/promises";
+import { access, lstat, readFile, readlink, realpath, stat, symlink } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
@@ -1117,6 +1117,13 @@ export async function prepareProjectWorktree(input: PrepareProjectWorktreeInput)
       { compensated: compensation.compensated, cause: error },
     );
   }
+}
+
+export async function readPreparedDependencyLink(cwd: string, projectCwd: string): Promise<string | null> {
+  const source = await realpath(join(projectCwd, "node_modules")).catch(() => null);
+  if (!source || !(await stat(source).catch(() => null))?.isDirectory()) return null;
+  const target = await readlink(join(cwd, "node_modules")).catch(() => null);
+  return target === source ? target : null;
 }
 
 export async function cleanupPreparedWorktree(input: CleanupPreparedWorktreeInput): Promise<CleanupPreparedWorktreeResult> {

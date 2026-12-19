@@ -12,6 +12,7 @@ import type { WorkspacePrepPaseoApi } from "./workspace-prep";
 const loader = registerLocalTs();
 
 const {
+  checkMergedLocalBranch,
   checkPrCiStatus,
   deliverRun,
   discardDelivery,
@@ -2897,10 +2898,23 @@ test("inspectRemotePr verifies identity and ls-remote while allowing head SHA dr
   );
 });
 
+test("checkMergedLocalBranch deletes the exact mixed-case SHA once the worktree is gone", async (t) => {
+  const { mainDir, worktreeDir, baseSha, branch } = await createRepoWithWorktree(t);
+  const input = {
+    projectCwd: mainDir, branch, targetBranch: "main", expectedHeadSha: baseSha.toUpperCase(), worktreeCwd: worktreeDir,
+  };
+  assert.equal((await checkMergedLocalBranch(input, true)).localBranchDeleted, false);
+  await runGit(mainDir, ["worktree", "remove", worktreeDir]);
+  assert.equal((await checkMergedLocalBranch(input, true)).localBranchDeleted, true);
+  const absent = await checkMergedLocalBranch(input, true);
+  assert.equal(absent.localBranchDeleted, false);
+  assert.equal(absent.localBranchRetained, false);
+});
+
 test("inspectRemotePrStatus returns structured states without throwing and skips pagination", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "factory-pr-status-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
-  const headSha = "1".repeat(40);
+  const headSha = "a".repeat(40);
   const driftedSha = "2".repeat(40);
   const mergeSha = "3".repeat(40);
   const endpoints: string[] = [];
@@ -2944,6 +2958,15 @@ test("inspectRemotePrStatus returns structured states without throwing and skips
   );
   assert.equal(mergedNoSha.ok, false);
   assert.equal(mergedNoSha.status, "unavailable");
+
+  for (const [sha, mismatch] of [[headSha, false], ["", true]] as const) {
+    const result = await inspectRemotePrStatus(
+      { projectId: "p1", prNumber: 79, expectedHeadSha: headSha.toUpperCase(), cwd: dir },
+      makeExec({ ...base(), state: "closed", merged: true, merge_commit_sha: mergeSha, head: { ...base().head, sha } }),
+    );
+    assert.ok(result.ok);
+    assert.equal(result.headShaMismatch, mismatch);
+  }
 
   const mergedDrifted = await inspectRemotePrStatus(
     { projectId: "p1", prNumber: 79, branch: "factory/1-4", expectedHeadSha: headSha, cwd: dir },

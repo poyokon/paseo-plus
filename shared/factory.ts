@@ -226,6 +226,10 @@ export const FactorySettingsSchema = z.object({
   deleteRemoteBranchOnMerge: z.boolean().default(true),
   cleanupWorktreeOnFinish: z.boolean().default(true),
   releasePreviewOnFinish: z.boolean().default(true),
+  autoFinalizeMergedPr: z.boolean().default(false),
+  deleteLocalBranchOnMergedCleanup: z.boolean().default(true),
+  autoArchiveOnExternalFinalize: z.boolean().default(true),
+  prPollIntervalSeconds: z.number().int().min(60).max(1800).default(180),
   workspaceLabel: z
     .string()
     .trim()
@@ -402,6 +406,10 @@ export function migrateFactorySettings(values: unknown, fromVersion: number): Fa
       : undefined,
     releasePreviewOnFinish:
       typeof values.releasePreviewOnFinish === "boolean" ? values.releasePreviewOnFinish : undefined,
+    autoFinalizeMergedPr: FactorySettingsSchema.shape.autoFinalizeMergedPr.safeParse(values.autoFinalizeMergedPr).data,
+    deleteLocalBranchOnMergedCleanup: FactorySettingsSchema.shape.deleteLocalBranchOnMergedCleanup.safeParse(values.deleteLocalBranchOnMergedCleanup).data,
+    autoArchiveOnExternalFinalize: FactorySettingsSchema.shape.autoArchiveOnExternalFinalize.safeParse(values.autoArchiveOnExternalFinalize).data,
+    prPollIntervalSeconds: FactorySettingsSchema.shape.prPollIntervalSeconds.safeParse(values.prPollIntervalSeconds).data,
     workspaceLabel:
       typeof values.workspaceLabel === "string"
         ? normalizeFactoryWorkspaceLabel(values.workspaceLabel)
@@ -535,6 +543,8 @@ export const FactoryCleanupReceiptSchema = z.object({
   directoryRemoved: z.boolean().optional(),
   archivedAt: nullableString.optional(),
   localBranchRetained: z.boolean().optional(),
+  localBranchDeleted: z.boolean().optional(),
+  localBranchCleanupReason: z.string().optional(),
   previewReleased: z.boolean().optional(),
 });
 export type FactoryCleanupReceipt = z.infer<typeof FactoryCleanupReceiptSchema>;
@@ -562,6 +572,8 @@ export const FactoryRepoDeliverySchema = z.object({
   skipped: z.boolean().optional(),
   merged: z.boolean().optional(),
   remoteBranchDeleted: z.boolean().optional(),
+  localBranchDeleted: z.boolean().optional(),
+  localBranchCleanupReason: z.string().optional(),
   cleanup: FactoryCleanupReceiptSchema.optional(),
   worktreeCleaned: z.boolean().default(false),
   workspaceArchived: z.boolean().optional(),
@@ -583,6 +595,8 @@ export const FactoryDeliverySchema = z.object({
   mergeCommitSha: z.string().optional(),
   merged: z.boolean().optional(),
   remoteBranchDeleted: z.boolean().optional(),
+  localBranchDeleted: z.boolean().optional(),
+  localBranchCleanupReason: z.string().optional(),
   cleanup: FactoryCleanupReceiptSchema.optional(),
   worktreeCleaned: z.boolean(),
   workspaceArchived: z.boolean().optional(),

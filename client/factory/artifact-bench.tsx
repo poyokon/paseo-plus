@@ -46,6 +46,7 @@ import {
   runTitle,
   safeUrl,
   type RunSessionItem,
+  describeLocalBranchCleanup,
 } from "./model";
 import { RunProgressTrack, useLiveSession } from "./session-detail";
 import { useFactoryClock, useFactoryFeed } from "./store";
@@ -1272,6 +1273,7 @@ export function FactoryArtifactBench({
   const cleanupReceiptItems = run.delivery
     ? [
         run.delivery.remoteBranchDeleted ? "远程分支 ✓" : null,
+        ...describeLocalBranchCleanup(run.delivery),
         run.delivery.worktreeCleaned ? "本地 Worktree ✓" : null,
         run.delivery.workspaceArchived ? "临时工作区归档 ✓" : null,
         run.delivery.previewReleased ? "Preview 释放 ✓" : null,

@@ -51,6 +51,7 @@ export type DeliveryCommandRunner = (
   command: string,
   args: readonly string[],
   cwd: string,
+  signal?: AbortSignal,
 ) => Promise<{ stdout: string; stderr: string }>;
 
 type RemoteDeliveryOptions = {
@@ -117,9 +118,10 @@ function sanitizeGitEnv(): NodeJS.ProcessEnv {
   return env;
 }
 
-const defaultExec: DeliveryCommandRunner = async (command, args, cwd) => {
+const defaultExec: DeliveryCommandRunner = async (command, args, cwd, signal) => {
   const result = await execFileAsync(command, [...args], {
     cwd,
+    signal,
     env: sanitizeGitEnv(),
     timeout: 60_000,
     maxBuffer: 4 * 1024 * 1024,
@@ -553,6 +555,55 @@ async function readRemotePr(
   return JSON.parse(result.stdout);
 }
 
+export async function checkMergedLocalBranch(input: {
+  projectCwd: string;
+  branch: string | null;
+  targetBranch: string | null;
+  expectedHeadSha: string;
+  worktreeCwd: string;
+  exec?: DeliveryCommandRunner;
+  signal?: AbortSignal;
+}, deleteBranch = false): Promise<{ localBranchDeleted: boolean; localBranchRetained?: boolean; localBranchCleanupReason?: string }> {
+  const { branch, targetBranch, projectCwd, expectedHeadSha, worktreeCwd, signal } = input;
+  const skip = (localBranchCleanupReason: string) => ({ localBranchDeleted: false, localBranchCleanupReason });
+  if (!branch?.startsWith("factory/") || isProtectedBranchName(branch) || !targetBranch || branch === targetBranch) {
+    return skip("源分支不符合工厂分支清理规则");
+  }
+  if (!GIT_FULL_SHA_RE.test(expectedHeadSha)) return skip("缺少已核实的完整 PR HEAD");
+  const execute = input.exec ?? defaultExec;
+  const gitHere = (args: readonly string[]) => {
+    signal?.throwIfAborted();
+    return git((command, args, cwd) => execute(command, args, cwd, signal), projectCwd, args);
+  };
+  try {
+    const ref = `refs/heads/${branch}`;
+    await gitHere(["check-ref-format", ref]);
+    const head = await gitHere(["rev-parse", "--verify", ref]).catch(async (error) => {
+      if (await gitHere(["for-each-ref", "--format=%(refname)", ref]) === "") return null;
+      throw error;
+    });
+    if (head === null) return { ...skip("本地分支已不存在"), localBranchRetained: false };
+    if (head.toLowerCase() !== expectedHeadSha.toLowerCase()) return skip("本地分支 HEAD 与已合并 PR 不一致，可能有额外提交");
+    const worktrees = await gitHere(["worktree", "list", "--porcelain", "-z"]);
+    for (const entry of worktrees.split("\0\0")) {
+      const fields = entry.split("\0");
+      if (fields.includes(`branch ${ref}`) && (deleteBranch || fields[0] !== `worktree ${worktreeCwd}`)) {
+        return skip("本地分支仍在其他 Worktree 中检出");
+      }
+    }
+    if (!deleteBranch) return { localBranchDeleted: false };
+    const absent = await lstat(worktreeCwd).then(() => false, (error) => {
+      if (error?.code === "ENOENT") return true;
+      throw error;
+    });
+    if (!absent) return skip("工作树目录仍在或已重新出现");
+    await gitHere(["update-ref", "--no-deref", "-d", ref, expectedHeadSha.toLowerCase()]);
+    return { localBranchDeleted: true };
+  } catch {
+    return skip("无法核实或删除本地分支，已保留");
+  }
+}
+
 export type RemotePrInspection = {
   prUrl: string;
   prNumber: number;
@@ -605,7 +656,7 @@ export async function inspectRemotePrStatus(
   }
   const exec: DeliveryCommandRunner = (command, args, directory) => {
     signal?.throwIfAborted();
-    return execute(command, args, directory);
+    return execute(command, args, directory, signal);
   };
   try {
     await access(target.cwd);
@@ -641,7 +692,7 @@ export async function inspectRemotePrStatus(
       : undefined;
     const headShaMismatch = Boolean(
       target.expectedHeadSha && GIT_FULL_SHA_RE.test(target.expectedHeadSha) &&
-      headSha && headSha !== target.expectedHeadSha.toLowerCase(),
+      headSha !== target.expectedHeadSha.toLowerCase(),
     );
     if (rawState === "closed" && merged) {
       if (!mergeCommitSha) {
@@ -678,7 +729,7 @@ export async function inspectRemotePr(
 ): Promise<RemotePrInspection> {
   const exec: DeliveryCommandRunner = (command, args, directory) => {
     signal?.throwIfAborted();
-    return execute(command, args, directory);
+    return execute(command, args, directory, signal);
   };
   if (!intent.prNumber || !Number.isSafeInteger(intent.prNumber) || intent.prNumber < 1) {
     throw new Error("缺少远端 PR 编号，无法核验");
@@ -729,7 +780,7 @@ export async function reconcileRemoteDelivery(
 ): Promise<{ prUrl: string; prNumber: number; merged: boolean; mergeCommitSha?: string; previousHead?: boolean } | null> {
   const exec: DeliveryCommandRunner = (command, args, directory) => {
     signal?.throwIfAborted();
-    return execute(command, args, directory);
+    return execute(command, args, directory, signal);
   };
   const remote = parseRemotePlatform(await git(exec, cwd, ["remote", "get-url", "origin"]));
   if (!remote || remote.platform !== intent.platform || remote.host !== intent.host ||
