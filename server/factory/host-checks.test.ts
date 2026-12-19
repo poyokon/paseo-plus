@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { access, chmod, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { createServer as createNetServer } from "node:net";
 import { registerLocalTs } from "../../test-support/local-ts.mjs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -26,6 +27,30 @@ const {
 } = await import("./host-checks");
 
 const execFileAsync = promisify(execFile);
+
+let loopbackBindPromise: Promise<boolean> | null = null;
+function canBindLoopback(): Promise<boolean> {
+  if (!loopbackBindPromise) {
+    loopbackBindPromise = new Promise<boolean>((resolve, reject) => {
+      const srv = createNetServer();
+      srv.once("error", (err: NodeJS.ErrnoException) => {
+        srv.close();
+        if (err.code === "EPERM") {
+          resolve(false);
+          return;
+        }
+        reject(err);
+      });
+      srv.listen(0, "127.0.0.1", () => {
+        srv.close((closeErr) => {
+          if (closeErr) reject(closeErr);
+          else resolve(true);
+        });
+      });
+    });
+  }
+  return loopbackBindPromise;
+}
 
 test.after(() => loader.deregister());
 
@@ -434,7 +459,11 @@ test("runHostCheck distinguishes four real Node test outcomes without a report s
   }
 });
 
-test("runHostCheck executes real commands, serves full logs, enforces timeout/abort, and blocks dangerous commands", async () => {
+test("runHostCheck executes real commands, serves full logs, enforces timeout/abort, and blocks dangerous commands", async (t) => {
+  if (!(await canBindLoopback())) {
+    t.skip("loopback bind EPERM in sandbox");
+    return;
+  }
   const root = await mkdtemp(join(tmpdir(), "paseo-factory-checks-"));
   const repo = join(root, "repo");
   const reportsRoot = join(root, "reports");
@@ -583,6 +612,10 @@ test("runHostCheck executes real commands, serves full logs, enforces timeout/ab
 });
 
 test("Hybrid preview manager handles unavailable, local-host ready/failed, and remote-docker on-demand/failure without throwing", async (t) => {
+  if (!(await canBindLoopback())) {
+    t.skip("loopback bind EPERM in sandbox");
+    return;
+  }
   const root = await mkdtemp(join(tmpdir(), "paseo-factory-preview-"));
   const reportsRoot = join(root, "reports");
   const libDir = join(root, "pure-lib");

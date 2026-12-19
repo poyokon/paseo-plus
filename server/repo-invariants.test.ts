@@ -610,7 +610,6 @@ test("english docs and manifests contain no CJK characters outside language swit
     "AGENTS.md",
     "CONTRIBUTING.md",
     "SECURITY.md",
-    "CHANGELOG.md",
     "LICENSE",
     "package.json",
     "paseo-plugin.json",

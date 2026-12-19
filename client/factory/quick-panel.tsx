@@ -49,6 +49,7 @@ export function FactoryQuickPanel({ agentId, workspaceId, spec, theme }: Factory
   const [receipt, setReceipt] = useState<{ tone: "info" | "success" | "warning" | "danger"; message: string } | null>(null);
   const [batchCleanup, setBatchCleanup] = useState<BatchCleanupState | null>(null);
   const [batchSelected, setBatchSelected] = useState<string[] | null>(null);
+  const [includeDirtyBatch, setIncludeDirtyBatch] = useState(false);
   const [batchSkips, setBatchSkips] = useState<FactoryRunSafety[]>([]);
 
   const readOnly = feed.connectionState !== "connected" || Boolean(feed.error);
@@ -227,8 +228,12 @@ export function FactoryQuickPanel({ agentId, workspaceId, spec, theme }: Factory
           message: `已丢弃「${item.title}」（保留工作树）`,
         };
       }
-      const result = await feed.discardRuns({ runIds: [item.runId] });
+      const result = await feed.discardRuns({
+        runIds: [item.runId],
+        ...(item.canConfirmDirtyDiscard ? { allowDirtyWorktree: true } : {}),
+      });
       if (result.discardedIds.includes(item.runId)) {
+        setBatchSkips((prev) => prev.filter((entry) => entry.runId !== item.runId));
         return {
           tone: "success",
           message: `已放弃并归档「${item.title}」（保留工作树）`,
@@ -238,12 +243,19 @@ export function FactoryQuickPanel({ agentId, workspaceId, spec, theme }: Factory
       if (skip) {
         setBatchSkips((prev) => [
           ...prev.filter((entry) => entry.runId !== item.runId),
-          { runId: item.runId, worktreeStatus: "unknown", skipReason: skip.reason },
+          {
+            runId: item.runId,
+            worktreeStatus: skip.reason === "dirty_worktree" ? "dirty" : "unknown",
+            skipReason: skip.reason,
+          },
         ]);
       }
+      const needsDirtyConfirm = skip?.reason === "dirty_worktree" || skip?.reason === "worktree_check_failed";
       return {
         tone: "warning",
-        message: `已跳过「${item.title}」：${batchSkipLabel(skip?.reason)}`,
+        message: needsDirtyConfirm
+          ? `已跳过「${item.title}」：${batchSkipLabel(skip?.reason)}（再点「确认放弃（保留改动）」可保留工作树并放弃）`
+          : `已跳过「${item.title}」：${batchSkipLabel(skip?.reason)}`,
       };
     });
   }
@@ -268,6 +280,7 @@ export function FactoryQuickPanel({ agentId, workspaceId, spec, theme }: Factory
     const nextState: BatchCleanupState = { runIds: ids, loading: true };
     setBatchCleanup(nextState);
     setBatchSelected(null);
+    setIncludeDirtyBatch(false);
     setReceipt(null);
     try {
       const safety = await feed.inspectRunWorktrees(ids);
@@ -292,28 +305,52 @@ export function FactoryQuickPanel({ agentId, workspaceId, spec, theme }: Factory
     () => cleanupRows.filter((entry) => entry.safe).map((entry) => entry.runId),
     [cleanupRows],
   );
+  const dirtyCleanupIds = useMemo(
+    () =>
+      cleanupRows
+        .filter((entry) => {
+          if (entry.safe) return false;
+          const safety = safetyById.get(entry.runId);
+          if (safety?.skipReason) {
+            return safety.skipReason === "dirty_worktree" || safety.skipReason === "worktree_check_failed";
+          }
+          return safety?.worktreeStatus === "dirty" || safety?.worktreeStatus === "unknown";
+        })
+        .map((entry) => entry.runId),
+    [cleanupRows, safetyById],
+  );
+  const selectableCleanupIds = useMemo(
+    () => (includeDirtyBatch ? [...safeCleanupIds, ...dirtyCleanupIds] : safeCleanupIds),
+    [dirtyCleanupIds, includeDirtyBatch, safeCleanupIds],
+  );
   const selectedCleanupIds = batchSelected
-    ? batchSelected.filter((id) => safeCleanupIds.includes(id))
+    ? batchSelected.filter((id) => selectableCleanupIds.includes(id))
     : safeCleanupIds.slice(0, 50);
+  const selectedIncludesDirty = selectedCleanupIds.some((id) => !safeCleanupIds.includes(id));
 
   function handleConfirmBatchDiscard() {
     if (actionsDisabled || batchCleanup?.loading || selectedCleanupIds.length === 0) return;
     const ids = [...selectedCleanupIds];
+    const allowDirtyWorktree = selectedIncludesDirty;
     void runAction("batch-discard", "批量放弃失败", async () => {
-      const result = await feed.discardRuns({ runIds: ids });
+      const result = await feed.discardRuns({
+        runIds: ids,
+        ...(allowDirtyWorktree ? { allowDirtyWorktree: true } : {}),
+      });
       setBatchSelected([]);
       if (result.skipped.length > 0) {
         setBatchSkips((prev) => [
           ...prev,
           ...result.skipped.map(({ runId, reason }) => ({
             runId,
-            worktreeStatus: "unknown" as const,
+            worktreeStatus: reason === "dirty_worktree" ? ("dirty" as const) : ("unknown" as const),
             skipReason: reason,
           })),
         ]);
       }
       if (result.skippedIds.length === 0) {
         setBatchCleanup(null);
+        setIncludeDirtyBatch(false);
       }
       return {
         tone: result.discardedIds.length > 0 ? "success" : "warning",
@@ -427,10 +464,36 @@ export function FactoryQuickPanel({ agentId, workspaceId, spec, theme }: Factory
           {batchCleanup.error ? <Notice theme={theme} tone="danger" message={batchCleanup.error} /> : null}
           {!batchCleanup.loading && !batchCleanup.error ? (
             <>
+              {dirtyCleanupIds.length > 0 ? (
+                <Pressable
+                  accessibilityRole="checkbox"
+                  accessibilityLabel="包含有未提交改动或未核实工作树的任务"
+                  accessibilityState={{ checked: includeDirtyBatch, disabled: actionsDisabled }}
+                  disabled={actionsDisabled}
+                  onPress={() => {
+                    const next = !includeDirtyBatch;
+                    setIncludeDirtyBatch(next);
+                    if (!next) {
+                      setBatchSelected(selectedCleanupIds.filter((id) => safeCleanupIds.includes(id)));
+                    }
+                  }}
+                  style={{
+                    paddingVertical: space.xs,
+                    paddingHorizontal: space.sm,
+                    borderRadius: radius.small,
+                    backgroundColor: t.surface2,
+                  }}
+                >
+                  <Text style={{ color: t.warning, fontSize: font.small }}>
+                    {includeDirtyBatch ? "☑" : "☐"} 允许勾选脏/未核实工作树任务（{dirtyCleanupIds.length} 项，仍保留磁盘代码）
+                  </Text>
+                </Pressable>
+              ) : null}
               {cleanupRows.map((entry) => {
                 const checked = selectedCleanupIds.includes(entry.runId);
+                const selectable = selectableCleanupIds.includes(entry.runId);
                 const disabled =
-                  actionsDisabled || !entry.safe || (!checked && selectedCleanupIds.length >= 50);
+                  actionsDisabled || !selectable || (!checked && selectedCleanupIds.length >= 50);
                 return (
                   <Pressable
                     key={entry.runId}
@@ -465,7 +528,7 @@ export function FactoryQuickPanel({ agentId, workspaceId, spec, theme }: Factory
               })}
               <View style={[row, { justifyContent: "space-between", marginTop: space.xs }]}>
                 <Text style={{ color: t.muted, fontSize: font.small }}>
-                  已选 {selectedCleanupIds.length} 项（自动跳过脏/未知工作树）
+                  已选 {selectedCleanupIds.length} 项（{selectedIncludesDirty ? "含未提交改动任务，保留工作树" : "自动跳过脏/未知工作树"}）
                 </Text>
                 <Button
                   theme={theme}
@@ -617,8 +680,14 @@ export function FactoryQuickPanel({ agentId, workspaceId, spec, theme }: Factory
                     <Button
                       theme={theme}
                       size="sm"
-                      variant="ghost"
-                      label={item.canDiscardDirectly ? "强制丢弃" : "放弃"}
+                      variant={item.canConfirmDirtyDiscard ? "secondary" : "ghost"}
+                      label={
+                        item.canDiscardDirectly
+                          ? "强制丢弃"
+                          : item.canConfirmDirtyDiscard
+                            ? "确认放弃（保留改动）"
+                            : "放弃"
+                      }
                       disabled={rowDisabled}
                       onPress={() => handleDiscardOne(item)}
                     />
