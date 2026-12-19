@@ -690,6 +690,7 @@ export class FactoryRunner {
   private readonly activeLoops = new Map<string, Promise<void>>();
   private readonly startupRecovery = new Map<string, Promise<void>>();
   private readonly startupCandidates = new Set<string>();
+  private startupWaitingWorkersChecked = false;
   private readonly recoveredAgents = new Map<string, AgentHandle>();
   private readonly activeReconciliations = new Map<string, Promise<void>>();
   private prPollTimer?: ReturnType<typeof setPrPollTimeout>;
@@ -1042,6 +1043,15 @@ export class FactoryRunner {
   private scheduleExecutionRecovery(): void {
     const paseo = this.lastPaseo;
     if (!paseo || !this.loaded || this.closed || this.store.storageWarning) return;
+    if (!this.startupWaitingWorkersChecked) {
+      this.startupWaitingWorkersChecked = true;
+      for (const run of this.runs.values()) {
+        if (run.phase === "review" && run.status === "ready" &&
+            (!canOpenPr(run) || run.remoteActivity === "manual" || run.executionKind !== "git-code")) {
+          void this.retireWaitingWorkers(run.id, paseo).catch(() => {});
+        }
+      }
+    }
     for (const id of this.startupCandidates) {
       this.startupCandidates.delete(id);
       const recovery = this.enqueue(id, async () => {
@@ -1229,7 +1239,9 @@ export class FactoryRunner {
         }
       }
       this.invalidateRunAgents(run);
-      return this.commitRun(next);
+      await this.persistRun(next);
+      await this.retireRunAgents(next, this.runAgentIds(run), paseo);
+      return this.publishRunChange(run, next);
     } catch (error) {
       this.assertOpen();
       return this.commitRun(this.holdForRecovery(run, formatError(error)));
@@ -2347,15 +2359,18 @@ export class FactoryRunner {
     };
   }
 
-  private persistRun(next: FactoryRun, insert = false): Promise<void> {
+  private async persistRun(next: FactoryRun, insert = false): Promise<void> {
     let previous: FactoryRun | undefined;
-    return this.saveRuns((snapshot) => {
+    await this.saveRuns((snapshot) => {
       previous = snapshot.get(next.id);
       if (!insert && !previous) throw new Error(`未找到工厂任务：${next.id}`);
       if (previous?.originBotId) next.originBotId = previous.originBotId;
       snapshot.set(next.id, next);
       return true;
     }, () => this.enqueueConversationNotificationIfNeeded(previous, next));
+    if (previous && !isFactoryTerminalPhase(previous.phase) && isFactoryTerminalPhase(next.phase) && this.lastPaseo) {
+      await this.retireRunAgents(next, null, this.lastPaseo);
+    }
   }
 
   private async archiveSlotAgents(run: FactoryRun, paseo = this.lastPaseo): Promise<void> {
@@ -3361,11 +3376,12 @@ export class FactoryRunner {
                 this.now(),
               );
             })();
+      next.slotExecution = null;
       await this.persistRun(next);
       this.invalidateRunAgents(current);
       this.bumpTurnToken(current.id);
       this.pendingSubmissions.delete(current.id);
-      await this.interruptActiveAgent(current, paseo);
+      await this.retireRunAgents(next, this.runAgentIds(current), paseo);
       await this.hostChecks.releaseRunPreview(current.id).catch(() => {});
       return this.publishRunChange(current, next);
     });
@@ -4222,11 +4238,10 @@ export class FactoryRunner {
     return this.commitRun(done);
   }
 
-  private async stopDiscardedRun(current: FactoryRun, paseo: PaseoApi): Promise<void> {
+  private stopDiscardedRun(current: FactoryRun): void {
     this.invalidateRunAgents(current);
     this.bumpTurnToken(current.id);
     this.pendingSubmissions.delete(current.id);
-    await this.interruptActiveAgent(current, paseo);
   }
 
   async discardRun(input: FactoryDiscardRunInput, paseo: PaseoApi): Promise<FactoryRun> {
@@ -4238,7 +4253,7 @@ export class FactoryRunner {
       const current = this.requireRun(input.runId);
       const canceled = applyDiscardRun(current, input.expectedRevision, input.reason, this.now());
       await this.persistRun(canceled);
-      await this.stopDiscardedRun(current, paseo);
+      this.stopDiscardedRun(current);
       const previewReleased = await this.releaseDeliveryPreview(current.id).then(() => true, () => false);
       if (current.recoveryPending) return this.publishRunChange(current, canceled);
       const settings = await this.readSettings();
@@ -4305,12 +4320,14 @@ export class FactoryRunner {
         if (current.recoveryPending || this.recoveredAgents.has(current.id)) {
           paused.recoveryPending = true;
           this.recoveredAgents.delete(current.id);
+        } else {
+          paused.slotExecution = null;
         }
         await this.persistRun(paused);
         this.invalidateRunAgents(current);
         this.bumpTurnToken(current.id);
         this.pendingSubmissions.delete(current.id);
-        await this.interruptActiveAgent(current, paseo);
+        await this.retireRunAgents(paused, this.runAgentIds(current), paseo);
         return this.publishRunChange(current, paused);
       }
       if (input.action === "resume" || input.action === "retry") {
@@ -4358,7 +4375,7 @@ export class FactoryRunner {
       this.invalidateRunAgents(current);
       this.bumpTurnToken(current.id);
       this.pendingSubmissions.delete(current.id);
-      await this.interruptActiveAgent(current, paseo);
+      await this.retireRunAgents(retried, this.runAgentIds(current), paseo);
       return this.publishRunChange(current, retried);
     });
 
@@ -4791,7 +4808,8 @@ export class FactoryRunner {
       });
       const runs: FactoryRun[] = [];
       for (const { previous, next } of transitions) {
-        await this.stopDiscardedRun(previous, paseo);
+        this.stopDiscardedRun(previous);
+        await this.retireRunAgents(next, null, paseo);
         await this.releaseDeliveryPreview(next.id).catch(() => {});
         runs.push(await this.publishRunChange(previous, next));
       }
@@ -5581,12 +5599,72 @@ export class FactoryRunner {
     return null;
   }
 
-  private async interruptActiveAgent(run: FactoryRun, paseo: PaseoApi): Promise<void> {
-    if (this.closed || !run.activeAgentId) return;
-    const agent = paseo.agents.ref(run.activeAgentId);
-    if (typeof agent.reload === "function") {
-      await agent.reload().catch(() => null);
+  private runAgentIds(run: FactoryRun): Set<string> {
+    const ids = new Set(Object.values(run.slotAgentIds ?? {}).filter((id): id is string => Boolean(id)));
+    if (run.activeAgentId) ids.add(run.activeAgentId);
+    if (run.slotExecution) ids.add(run.slotExecution.agentId);
+    return ids;
+  }
+
+  private async retireRunAgents(run: FactoryRun, candidateIds: Iterable<string> | null, paseo: PaseoApi): Promise<void> {
+    if (this.closed) return;
+    const terminal = isFactoryTerminalPhase(run.phase);
+    const waiting = run.phase === "review" && run.status === "ready";
+    const boundSlots = Object.values(run.slotAgentIds ?? {});
+    const candidates = new Set(candidateIds ?? this.runAgentIds(run));
+    if (candidateIds === null) {
+      try {
+        const cursors = new Set<string>();
+        let cursor: string | undefined;
+        do {
+          const listed = await paseo.agents.list({
+            filter: { includeBackground: true, includeInternal: true },
+            page: { limit: 100, cursor },
+          });
+          for (const { agent } of listed.entries) {
+            if (agent.labels?.[FACTORY_RUN_LABEL] === run.id) candidates.add(agent.id);
+          }
+          cursor = listed.pageInfo.hasMore ? listed.pageInfo.nextCursor ?? undefined : undefined;
+          if (!cursor || cursors.has(cursor)) break;
+          cursors.add(cursor);
+        } while (!this.closed);
+      } catch {
+        // Known slot IDs can still be retired if the agent list is unavailable.
+      }
     }
+
+    for (const id of candidates) {
+      if (this.closed || id === run.originAgentId) continue;
+      if (!terminal && (id === run.slotExecution?.agentId ||
+          run.recoveryPending && (id === run.activeAgentId || !run.slotExecution))) continue;
+      try {
+        const handle = paseo.agents.ref(id);
+        const agent = (await handle.refresh())?.agent;
+        if (!agent || agent.id !== id || agent.labels?.[FACTORY_RUN_LABEL] !== run.id ||
+            agent.archivedAt || agent.status === "closed") continue;
+        const slotLabel = agent.labels?.[FACTORY_SLOT_LABEL];
+        if (id === run.leadAgentId && !boundSlots.includes(id) &&
+            (typeof slotLabel !== "string" || !Object.hasOwn(FACTORY_SLOT_LABELS, slotLabel))) continue;
+        if (!terminal && (run.recoveryPending || waiting) &&
+            (isAgentBusy(agent) || (await handle.queue.list()).items.length)) continue;
+        this.invalidatedAgentIds.add(id);
+        await handle.archive();
+      } catch {
+        // Retirement is best-effort for each worker.
+      }
+    }
+  }
+
+  private retireWaitingWorkers(runId: string, paseo: PaseoApi): Promise<void> {
+    return this.enqueue(runId, async () => {
+      const latest = this.runs.get(runId);
+      if (latest?.phase === "review" && latest.status === "ready" &&
+          !latest.activeSlot && !latest.slotExecution && !latest.recoveryPending &&
+          !this.recoveredAgents.has(runId) && latest.remoteActivity !== "automatic" &&
+          !this.criticalRemoteSteps.has(runId)) {
+        await this.retireRunAgents(latest, null, paseo);
+      }
+    });
   }
 
   private scheduleDrive(runId: string, paseo: PaseoApi): void {
@@ -5772,6 +5850,7 @@ export class FactoryRunner {
         agent &&
         matchesSlot(agent, existingId, run, slot) &&
         !agent.lastError &&
+        !agent.archivedAt &&
         agent.status !== "closed" &&
         agent.status !== "error" &&
         !isAgentBusy(agent) &&
@@ -5784,6 +5863,13 @@ export class FactoryRunner {
       }
     }
 
+    assertCurrent();
+    if (existingId) {
+      await this.enqueue(run.id, async () => {
+        assertCurrent();
+        await this.retireRunAgents(this.requireRun(run.id), [existingId], paseo);
+      });
+    }
     assertCurrent();
     const agentId = randomUUID();
     try {
@@ -5805,6 +5891,10 @@ export class FactoryRunner {
       return created;
     } catch (error) {
       this.agentBindings.delete(agentId);
+      await this.enqueue(run.id, async () => {
+        const latest = this.runs.get(run.id);
+        if (latest) await this.retireRunAgents(latest, [agentId], paseo);
+      });
       if (tracker.agentId === agentId) {
         tracker.agentId = null;
       }
@@ -7360,11 +7450,13 @@ export class FactoryRunner {
       }
       if (!current || current.status !== "running" || !current.activeSlot) {
         if (current && current.phase === "review" && current.status === "ready") {
+          if (current.slotExecution || current.recoveryPending) return;
           if (current.preview === null && !current.remoteActivity && !current.remoteDelivery?.length) {
             await this.syncPreviewIfNeeded(runId);
           }
           const requeued = await this.runAutopilotDeliveryIfEnabled(runId, paseo);
           if (requeued) continue;
+          await this.retireWaitingWorkers(runId, paseo);
         }
         return;
       }
