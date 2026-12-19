@@ -1,0 +1,63 @@
+diff --git a/packages/app/src/composer/index.tsx b/packages/app/src/composer/index.tsx
+--- a/packages/app/src/composer/index.tsx
++++ b/packages/app/src/composer/index.tsx
+@@ -647,7 +647,12 @@
+   const passthroughAction = resolveMessageInputPassthroughAction(invocation.actionId);
+   if (!passthroughAction) return DECLINED;
+   const result = messageInputRef.current?.runKeyboardAction(passthroughAction);
+-  if (passthroughAction === "dictation-confirm" && result !== true) return DECLINED;
++  if (
++    (passthroughAction === "dictation-confirm" || passthroughAction === "voice-mute-toggle") &&
++    result !== true
++  ) {
++    return DECLINED;
++  }
+ }
+ 
+ /** Runs the composer's keyboard actions; it sits inside the composer's action scope. */
+diff --git a/packages/app/src/composer/input/state.ts b/packages/app/src/composer/input/state.ts
+--- a/packages/app/src/composer/input/state.ts
++++ b/packages/app/src/composer/input/state.ts
+@@ -213,9 +213,8 @@
+     return true;
+   }
+   if (action === "voice-mute-toggle") {
+-    if (actions.isRealtimeVoiceActive) {
+-      actions.toggleRealtimeVoiceMute();
+-    }
++    if (!actions.isRealtimeVoiceActive) return false;
++    actions.toggleRealtimeVoiceMute();
+     return true;
+   }
+   if (action === "dictation-cancel") {
+diff --git a/packages/app/src/composer/input/state.test.ts b/packages/app/src/composer/input/state.test.ts
+--- a/packages/app/src/composer/input/state.test.ts
++++ b/packages/app/src/composer/input/state.test.ts
+@@ -152,6 +152,27 @@
+   });
+ });
+ 
++describe("voice mute keyboard behavior", () => {
++  it.each([false, true])("handles mute only when voice is active (%s)", (active) => {
++    const mute = vi.fn();
++    const noOp = () => undefined;
++    expect(
++      runMessageInputKeyboardAction("voice-mute-toggle", {
++        focusInput: noOp,
++        isDictationRecording: () => false,
++        markTranscriptForSend: noOp,
++        startDictation: noOp,
++        confirmDictation: noOp,
++        cancelDictation: noOp,
++        toggleRealtimeVoice: noOp,
++        isRealtimeVoiceActive: active,
++        toggleRealtimeVoiceMute: mute,
++      }),
++    ).toBe(active);
++    expect(mute).toHaveBeenCalledTimes(active ? 1 : 0);
++  });
++});
++
+ describe("dictation keyboard behavior", () => {
+   it("starts dictation again after the previous dictation finishes", () => {
+     const keyboard = createDictationKeyboard({ startsRecording: true });

@@ -695,7 +695,7 @@ export function BotForm({
       backgroundColor: theme.colors.surface1, borderRadius: radius.large,
       borderWidth: 1, borderColor: theme.colors.border,
     }}>
-      <BotAvatar bot={previewBot} size={48} />
+      <BotAvatar bot={previewBot} size={48} surface={theme.colors.surface1} />
       <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
         <Text numberOfLines={1} style={{ color: theme.colors.foreground, fontSize: font.title, fontWeight: "700" }}>
           {draft.name.trim() || "未命名 Bot"}

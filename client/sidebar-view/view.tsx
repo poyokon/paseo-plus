@@ -10,6 +10,7 @@ import {
 } from "../bots/model";
 import { BotsSection } from "../bots/sidebar-section";
 import { useBots } from "../bots/store";
+import { useBotsPreviewHost } from "../bots/layout-preview";
 import { useFactoryFeed } from "../factory/store";
 import { useSidebarPending } from "./use-pending";
 import type { SidebarPendingSignal } from "../../shared/sidebar-pending";
@@ -254,6 +255,7 @@ export function GroupedSidebarView(view: PluginSidebarViewProps & Pick<
   const toast = useToast();
   const device = useSidebarDeviceState();
   const bots = useBots();
+  const botsPreviewHost = useBotsPreviewHost();
   const {
     runs,
     snapshot: factorySnapshot,
@@ -1777,7 +1779,7 @@ export function GroupedSidebarView(view: PluginSidebarViewProps & Pick<
         keyboardShouldPersistTaps="handled"
       >
         <SectionErrorBoundary label="Bots" theme={theme}>
-          <BotsSection theme={theme} store={bots} compact={compact} searchQuery={query}
+          {hosts.length > 0 && !botsPreviewHost && !bots.layoutPreview && <BotsSection theme={theme} store={bots} compact={compact} searchQuery={query}
             collapsed={botsSectionCollapsed}
             onToggleCollapsed={toggleBotsSection}
             activeAgentId={active.agent && active.agent.hostId === bots.hostId ? active.agent.id : null}
@@ -1785,7 +1787,7 @@ export function GroupedSidebarView(view: PluginSidebarViewProps & Pick<
             openScreen={view.openScreen}
             open={(id, hostId) => navigation.openAgent(
               botHostAgents.find((agent) => agent.id === id) ?? { kind: "agent", id, hostId, key: JSON.stringify([hostId, id]) },
-            )} />
+            )} />}
         </SectionErrorBoundary>
         {renderCollapsibleSection({
           keyPrefix: "unread",

@@ -4,7 +4,7 @@ import { resolve } from "node:path";
 import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
 import type { RpcInput } from "@getpaseo/plugin";
 import {
-  DEFAULT_BOTS_SETTINGS, type BotsSettingsValues, BOT_ID_METADATA_KEY, BOT_MAX_OPEN_THREADS,
+  DEFAULT_BOTS_SETTINGS, type BotsSettingsValues, BOTS_PREVIEW_SERVER_ID, BOT_ID_METADATA_KEY, BOT_MAX_OPEN_THREADS,
   BOT_TOPIC_WORKSPACE_METADATA_KEY,
   adoptBotAgentRpc, allowsBotProject, botProviderModel, botRecordSchema, boundBotId,
   closeBotThreadRpc, createBotRpc, createBotThreadRpc, deleteBotRpc, ensureBotAgentRpc,
@@ -978,6 +978,11 @@ export class BotService {
 }
 
 export function registerBots(server: PluginServerContext, store = new BotStore(), options: BotServiceOptions = {}) {
+  const hostIdFor = (paseo: Paseo) => paseo.hosts.list().then(({ self }) => self.serverId, () => null);
+  const layoutPreview = process.env.PREVIEW_MODE === "true";
+  const requireBotAccess = layoutPreview ? async (_context: PluginHandlerContext) => {
+    throw new Error("Bots 隔离预览不提供真实数据接口");
+  } : undefined;
   const autonomy = createBotAutonomy();
   const service = new BotService(store, {
     ...options,
@@ -1004,7 +1009,7 @@ export function registerBots(server: PluginServerContext, store = new BotStore()
   };
   const scheduler = new BotScheduler(store, bridge.autonomy, server.notifications);
   const isInspection = (agentId: string) => bridge.autonomy.getAutomatedTurn(agentId)?.kind === "schedule";
-  const removeMemory = registerBotMemory(server, store, new BotMemory(store), isInspection);
+  const removeMemory = registerBotMemory(server, store, new BotMemory(store), isInspection, requireBotAccess);
   const removeObserve = server.addHook("agent.open.before", async (_input, { paseo }) => {
     scheduler.observe(paseo);
   });
@@ -1071,63 +1076,122 @@ export function registerBots(server: PluginServerContext, store = new BotStore()
   ];
   const subscriptions = new Set<() => void>();
 
-  const hostIdFor = (paseo: Paseo) => paseo.hosts.list().then(({ self }) => self.serverId, () => null);
-  server.handle(listBotsRpc, async (_input, { paseo }) => {
+  server.handle(listBotsRpc, async (_input, context) => {
+    await requireBotAccess?.(context);
+    const { paseo } = context;
     scheduler.observe(paseo);
     return { ...await service.list(), hostId: await hostIdFor(paseo) };
   });
-  server.handle(createBotRpc, (draft) => service.create(draft));
-  server.handle(updateBotRpc, (input) => service.update(input));
-  server.handle(deleteBotRpc, ({ id }) => service.delete(id));
-  server.handle(adoptBotAgentRpc, (input, { paseo }) => service.adopt(input, paseo));
-  server.handle(ensureBotAgentRpc, ({ id }, { paseo }) => service.ensure(id, paseo));
-  server.handle(createBotThreadRpc, (input, { paseo }) => service.createThread(input, paseo));
-  server.handle(selectBotThreadRpc, (input, { paseo }) => service.selectThread(input, paseo));
-  server.handle(closeBotThreadRpc, (input, { paseo }) => service.closeThread(input, paseo));
-  server.handle(renameBotThreadRpc, (input) => service.renameThread(input));
-  server.handle(handoffBotThreadRpc, (input, { paseo }) => service.handoff(input, paseo));
-  server.handle(readBotHandoffRpc, async ({ id, file }) => ({ content: await store.readHandoff(id, file) }));
-  server.handle(upsertBotScheduleRpc, ({ id, schedule }, { paseo }) => {
-    scheduler.observe(paseo);
+  server.handle(createBotRpc, async (draft, context) => {
+    await requireBotAccess?.(context);
+    return service.create(draft);
+  });
+  server.handle(updateBotRpc, async (input, context) => {
+    await requireBotAccess?.(context);
+    return service.update(input);
+  });
+  server.handle(deleteBotRpc, async ({ id }, context) => {
+    await requireBotAccess?.(context);
+    return service.delete(id);
+  });
+  server.handle(adoptBotAgentRpc, async (input, context) => {
+    await requireBotAccess?.(context);
+    return service.adopt(input, context.paseo);
+  });
+  server.handle(ensureBotAgentRpc, async ({ id }, context) => {
+    await requireBotAccess?.(context);
+    return service.ensure(id, context.paseo);
+  });
+  server.handle(createBotThreadRpc, async (input, context) => {
+    await requireBotAccess?.(context);
+    return service.createThread(input, context.paseo);
+  });
+  server.handle(selectBotThreadRpc, async (input, context) => {
+    await requireBotAccess?.(context);
+    return service.selectThread(input, context.paseo);
+  });
+  server.handle(closeBotThreadRpc, async (input, context) => {
+    await requireBotAccess?.(context);
+    return service.closeThread(input, context.paseo);
+  });
+  server.handle(renameBotThreadRpc, async (input, context) => {
+    await requireBotAccess?.(context);
+    return service.renameThread(input);
+  });
+  server.handle(handoffBotThreadRpc, async (input, context) => {
+    await requireBotAccess?.(context);
+    return service.handoff(input, context.paseo);
+  });
+  server.handle(readBotHandoffRpc, async ({ id, file }, context) => {
+    await requireBotAccess?.(context);
+    return { content: await store.readHandoff(id, file) };
+  });
+  server.handle(upsertBotScheduleRpc, async ({ id, schedule }, context) => {
+    await requireBotAccess?.(context);
+    scheduler.observe(context.paseo);
     return scheduler.upsert(id, schedule);
   });
-  server.handle(deleteBotScheduleRpc, ({ id, scheduleId }) => scheduler.delete(id, scheduleId));
-  server.handle(toggleBotScheduleRpc, ({ id, scheduleId, enabled }, { paseo }) => {
-    scheduler.observe(paseo);
+  server.handle(deleteBotScheduleRpc, async ({ id, scheduleId }, context) => {
+    await requireBotAccess?.(context);
+    return scheduler.delete(id, scheduleId);
+  });
+  server.handle(toggleBotScheduleRpc, async ({ id, scheduleId, enabled }, context) => {
+    await requireBotAccess?.(context);
+    scheduler.observe(context.paseo);
     return scheduler.toggle(id, scheduleId, enabled);
   });
-  server.handle(runBotScheduleRpc, ({ id, scheduleId }, { paseo }) => scheduler.runNow(id, scheduleId, paseo));
-  server.handle(watchBotsSubscription, (_input, { paseo, push, signal }) => {
-    if (signal.aborted) return;
-    scheduler.observe(paseo);
-    let changed = false;
-    let host: ReturnType<typeof hostIdFor> | undefined;
-    const getHost = () => host ??= hostIdFor(paseo).then((hostId) => {
-      if (!hostId) host = undefined;
-      return hostId;
-    });
-    const initialHost = getHost();
-    const unsubscribe = store.subscribe((bots) => {
-      changed = true;
-      void getHost().then((hostId) => {
-        if (subscriptions.has(stop)) return push({ bots, hostId, error: hostId ? null : "无法获取 Bot 所属主机" });
+  server.handle(runBotScheduleRpc, async ({ id, scheduleId }, context) => {
+    await requireBotAccess?.(context);
+    return scheduler.runNow(id, scheduleId, context.paseo);
+  });
+  let disposed = false;
+  server.handle(watchBotsSubscription, (_input, { paseo, push, signal }): void => {
+    if (signal.aborted || disposed) return;
+
+    function subscribeToStore() {
+      scheduler.observe(paseo);
+      let changed = false;
+      let host: ReturnType<typeof hostIdFor> | undefined;
+      const getHost = () => host ??= hostIdFor(paseo).then((hostId) => {
+        if (!hostId) host = undefined;
+        return hostId;
+      });
+      const initialHost = getHost();
+      const unsubscribe = store.subscribe((bots) => {
+        changed = true;
+        void getHost().then((hostId) => {
+          if (subscriptions.has(stop)) return push({ bots, hostId, error: hostId ? null : "无法获取 Bot 所属主机" });
+        }).catch(stop);
+      });
+      const stop = () => {
+        unsubscribe();
+        signal.removeEventListener("abort", stop);
+        subscriptions.delete(stop);
+      };
+      subscriptions.add(stop);
+      signal.addEventListener("abort", stop, { once: true });
+      void Promise.all([service.list(), initialHost]).then(([snapshot, hostId]) => {
+        if (subscriptions.has(stop) && !changed) {
+          return push({ ...snapshot, hostId, error: snapshot.error ?? (hostId ? null : "无法获取 Bot 所属主机") });
+        }
       }).catch(stop);
-    });
-    const stop = () => {
-      unsubscribe();
-      signal.removeEventListener("abort", stop);
-      subscriptions.delete(stop);
-    };
-    subscriptions.add(stop);
-    signal.addEventListener("abort", stop, { once: true });
-    void Promise.all([service.list(), initialHost]).then(([snapshot, hostId]) => {
-      if (subscriptions.has(stop) && !changed) {
-        return push({ ...snapshot, hostId, error: snapshot.error ?? (hostId ? null : "无法获取 Bot 所属主机") });
+    }
+
+    if (!layoutPreview) {
+      subscribeToStore();
+      return;
+    }
+    void hostIdFor(paseo).then((hostId) => {
+      if (signal.aborted || disposed) return;
+      if (hostId !== BOTS_PREVIEW_SERVER_ID) {
+        return push({ bots: [], hostId: null, error: "无法确认 Bots 预览主机" });
       }
-    }).catch(stop);
+      return push({ bots: [], hostId: null, error: null, layoutPreview: true });
+    }).catch(() => {});
   });
 
   const cleanup = async () => {
+    disposed = true;
     scheduler.close();
     removeObserve();
     removePermission();
