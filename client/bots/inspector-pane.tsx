@@ -236,14 +236,13 @@ function OpenThreadCard({ thread, index, botName, hostId, theme, current, openAg
 
 export function InspectorPane({
   bot, theme, hostId, runs, openAgent, onEdit, openRun, readHandoff,
-  activeThreadId, onCreateThread, onSelectThread, onCloseThread, onRenameThread, creatingThread = false,
+  activeThreadId, onCreateThread, onSelectThread, onCloseThread, onRenameThread,
 }: {
   bot: BotRecord; theme: PluginTheme; hostId: string; runs: readonly FactoryRun[]; readHandoff: Bots["readHandoff"];
   openAgent?: OpenAgent; onEdit(): void; openRun(runId: string): void;
   activeThreadId?: string | null; onCreateThread?: () => void;
   onSelectThread?: (agentId: string) => void; onCloseThread?: (agentId: string) => void | Promise<void>;
   onRenameThread?: (agentId: string, title: string) => void | Promise<void>;
-  creatingThread?: boolean;
 }) {
   const [tab, setTab] = useState<(typeof tabs)[number][0]>("profile");
   const openThreads = getOpenBotThreads(bot);
@@ -269,9 +268,7 @@ export function InspectorPane({
       {tab === "schedules" && <BotSchedulesTab key={bot.id} bot={bot} theme={theme} />}
       {tab === "threads" && <>
         {onCreateThread && <View style={{ alignItems: "flex-start" }}>
-          <Button theme={theme} size="sm" icon="Plus" label="新话题"
-            busy={creatingThread}
-            disabled={creatingThread || openThreads.length >= BOT_MAX_OPEN_THREADS}
+          <Button theme={theme} icon="Plus" label="新话题" accessibilityLabel={`为 ${bot.name} 新建话题`}
             onPress={onCreateThread} />
         </View>}
         <Text style={{ color: theme.colors.foregroundMuted, fontSize: font.small, fontWeight: "600" }}>

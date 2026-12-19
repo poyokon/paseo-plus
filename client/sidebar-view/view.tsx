@@ -170,9 +170,9 @@ function ArchiveUndoBanner({
   );
 }
 
-export function GroupedSidebarView(
-  view: PluginSidebarViewProps & Pick<PluginClientContext, "openScreen">,
-) {
+export function GroupedSidebarView(view: PluginSidebarViewProps & Pick<
+  PluginClientContext, "openScreen"
+> & { openBotDraft: import("../bots/launch").BotLauncher["openDraft"] }) {
   const { theme, layout, active, navigation } = view;
   const { colors } = theme;
   const compact = layout.compact;
@@ -512,6 +512,7 @@ export function GroupedSidebarView(
           <BotsSection
             theme={theme}
             store={data.bots}
+            openDraft={view.openBotDraft}
             compact={compact}
             searchQuery={query}
             collapsed={botsSectionCollapsed}

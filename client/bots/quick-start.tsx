@@ -1,11 +1,12 @@
 import { useComposer, useNewWorkspace, usePaseo, type PluginHostProps } from "@getpaseo/plugin/client";
-import { Combobox, Icon, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
+import { Combobox, Modal, Icon, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import { useLayoutEffect, useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
-import { Button } from "../ui/primitives";
+import { getOpenBotThreads } from "../../shared/bots";
+import { Button, row } from "../ui/primitives";
 import { fieldStyle, font, radius, space } from "../ui/tokens";
 import { BotAvatar } from "./identity";
-import { launchBot, type BotLauncher } from "./launch";
+import { launchBot, type BotLauncher, type TopicDraft, type TopicRuntime } from "./launch";
 import { formatBotRpcError, sortBots } from "./model";
 import { useBots } from "./store";
 
@@ -28,6 +29,7 @@ function BotActions({ host, theme, layout, launcher, composer }: Props & { compo
   const paseo = usePaseo();
   const toast = useToast();
   const [visible, setVisible] = useState(false);
+  const [choice, setChoice] = useState<{ draft: TopicDraft; text: string; runtime: TopicRuntime }>();
   const [busy, setBusy] = useState<string | null>(null);
   const [query, setQuery] = useState("");
   const [recipient, setRecipient] = useState<string | null>(null);
@@ -51,19 +53,41 @@ function BotActions({ host, theme, layout, launcher, composer }: Props & { compo
     [bot.name, bot.roleTitle].some(text => text.toLowerCase().includes(search)));
   const empty = sending && !prompt.trim();
 
+  const clearSource = () => composer ? composer.setPrompt("") : setLocalDraft("");
+
   async function start(id: string, name: string, deliver = false) {
-    if (locked.current || empty || !bots.some(bot => bot.id === id)) return;
+    if (locked.current || empty) return;
+    const bot = bots.find(entry => entry.id === id);
+    if (!bot) return;
+    const draftTopic = () => {
+      const text = deliver ? prompt : "";
+      const draft = launcher.getActive(host.id, id) ??
+        launcher.recoveries(host.id).find(item => item.botId === id && !item.completed);
+      if (deliver && draft) {
+        setChoice({ draft, text, runtime: bot.runtime });
+        return;
+      }
+      launcher.openDraft(host.id, id, bot.runtime, text);
+      if (deliver && live.current?.prompt === text) clearSource();
+    };
+    const opensDraft = !bot.activeAgentId && !getOpenBotThreads(bot).length;
     locked.current = true;
     setBusy(id);
     let sent = false;
     try {
+      if (opensDraft || (deliver && (launcher.getActive(host.id, id) ||
+          launcher.recoveries(host.id).some(item => item.botId === id && !item.completed)))) {
+        setVisible(false);
+        draftTopic();
+        return;
+      }
       await launchBot({
-        id, hostId: host.id, botHostId: store.hostId, ensure: store.ensure,
+        id, hostId: host.id, botHostId: store.hostId, ensure: store.findAgent, draftTopic,
         current: () => live.current?.hostId === host.id,
         message: deliver ? {
           text: prompt,
           draft: () => live.current?.prompt ?? "",
-          clear: () => composer ? composer.setPrompt("") : setLocalDraft(""),
+          clear: clearSource,
           async send(agentId, text) {
             const hostId = host.id;
             await paseo.agents.ref({ kind: "agent", id: agentId, hostId, key: JSON.stringify([hostId, agentId]) }).send(text);
@@ -88,6 +112,37 @@ function BotActions({ host, theme, layout, launcher, composer }: Props & { compo
       setBusy(null);
     }
   }
+
+  if (choice) return <Modal open title="已有 Bot 草稿" onOpenChange={open => { if (!open) setChoice(undefined); }}>
+      <Modal.Content>
+        <View style={{ gap: space.md }}>
+          <Text style={{ color: theme.colors.foreground }}>可以打开已有草稿并保留来源文字，或把这段文字移入一份新草稿。</Text>
+          <Text selectable style={{ color: theme.colors.foreground }}>{choice.text}</Text>
+          <View style={{ ...row, flexWrap: "wrap" }}>
+            <Button theme={theme} label="打开已有草稿" onPress={() => {
+              const draft = launcher.getDraft(host.id, choice.draft.botId, choice.draft.id);
+              setChoice(undefined);
+              if (draft) launcher.showDraft(draft);
+              else toast.show("已有草稿已关闭，来源文字仍保留", { variant: "error" });
+            }} />
+            <Button theme={theme} variant="primary" label="移到新草稿" onPress={() => {
+              if (live.current?.hostId !== host.id || live.current.prompt !== choice.text) {
+                setChoice(undefined);
+                toast.show("来源文字已更改，请重新选择 Bot", { variant: "error" });
+                return;
+              }
+              try {
+                launcher.openDraft(host.id, choice.draft.botId, choice.runtime, choice.text, true);
+                if (live.current?.prompt === choice.text) clearSource();
+              } catch (error) {
+                toast.show(formatBotRpcError(error, "无法移动文字"), { variant: "error" });
+              }
+              setChoice(undefined);
+            }} />
+          </View>
+        </View>
+      </Modal.Content>
+    </Modal>;
 
   const { colors } = theme;
   const sendButton = selected && <Pressable accessibilityRole="button"

@@ -1,8 +1,8 @@
 import type { PluginAgentPanelProps, PluginClientContext } from "@getpaseo/plugin/client";
 import { ScrollView } from "@getpaseo/plugin/client/ui";
-import { useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { useMemo, useState, useSyncExternalStore } from "react";
 import { Text, View } from "react-native";
-import { BOT_MAX_OPEN_THREADS, botDraftSchema, boundBotId, getOpenBotThreads, isActiveBotAgent } from "../../shared/bots";
+import { botDraftSchema, boundBotId, getOpenBotThreads, isActiveBotAgent } from "../../shared/bots";
 import { FACTORY_SCREEN_ID } from "../../shared/factory";
 import { useFactoryFeed } from "../factory/store";
 import { Button, Notice } from "../ui/primitives";
@@ -80,7 +80,7 @@ function useAgentDetail(handle: BotHandle | null) {
   return { ...useSyncExternalStore(store.subscribe, store.read, store.read), retry: store.retry };
 }
 
-export function BotAgentPanel({ params, theme, host, navigation, openScreen }: PluginAgentPanelProps &
+export function BotAgentPanel({ params, theme, host, navigation, openScreen, openDraft }: PluginAgentPanelProps & { openDraft: import("./launch").BotLauncher["openDraft"] } &
   Pick<PluginClientContext, "openScreen"> &
   Partial<Pick<PluginClientContext, "workspaceLayout">>) {
   const store = useBots();
@@ -88,8 +88,6 @@ export function BotAgentPanel({ params, theme, host, navigation, openScreen }: P
   const [modal, setModal] = useState<{ kind: "edit" } | { kind: "handoff"; agentId: string } | null>(null);
   const [navigationError, setNavigationError] = useState(false);
   const [threadActionError, setThreadActionError] = useState<string | null>(null);
-  const [creatingThread, setCreatingThread] = useState(false);
-  const creatingLock = useRef(false);
   const agent = useBotAgent(params.agentId, host.id);
   const bot = store.hostId === host.id ? store.bots.find((entry) =>
     entry.activeAgentId === params.agentId || entry.threads.some(({ agentId }) => agentId === params.agentId) ||
@@ -117,29 +115,6 @@ export function BotAgentPanel({ params, theme, host, navigation, openScreen }: P
   const open = navigation && ((agentId: string, serverId: string) => navigation.openAgent({ agentId, serverId }));
   const close = () => setModal(null);
 
-  async function handleCreateThread() {
-    if (!bot || creatingLock.current) return;
-    creatingLock.current = true;
-    setCreatingThread(true);
-    setThreadActionError(null);
-    setNavigationError(false);
-    try {
-      const result = await store.createThread({ id: bot.id });
-      if (open) {
-        try {
-          open(result.agentId, host.id);
-        } catch {
-          setThreadActionError("已创建新话题，请在线程标签中打开。");
-        }
-      }
-    } catch (failure) {
-      setThreadActionError(formatBotRpcError(failure, "创建新话题失败"));
-    } finally {
-      creatingLock.current = false;
-      setCreatingThread(false);
-    }
-  }
-
   async function handleCloseThread(threadAgentId: string) {
     if (!bot) return;
     setThreadActionError(null);
@@ -157,10 +132,8 @@ export function BotAgentPanel({ params, theme, host, navigation, openScreen }: P
       <View style={{ borderBottomWidth: 1, borderBottomColor: theme.colors.border }}>
         <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ flexGrow: 0 }}
           contentContainerStyle={{ flexDirection: "row", alignItems: "center", gap: 4, paddingHorizontal: 8, paddingVertical: 6 }}>
-          <Button theme={theme} size="sm" variant="ghost" icon="Plus" label="新话题"
-            accessibilityLabel="新建并发话题" busy={creatingThread}
-            disabled={creatingThread || openThreads.length >= BOT_MAX_OPEN_THREADS}
-            onPress={() => void handleCreateThread()} />
+          <Button theme={theme} variant="ghost" icon="Plus" label="新话题" accessibilityLabel={`为 ${bot.name} 新建话题`}
+            onPress={() => openDraft(host.id, bot.id, bot.runtime)} />
           <Button theme={theme} size="sm" variant="ghost" icon="RefreshCw" label="换线程"
             accessibilityLabel="续命换线程" disabled={!handoffTargetId}
             onPress={() => {
@@ -186,8 +159,8 @@ export function BotAgentPanel({ params, theme, host, navigation, openScreen }: P
         runs={botRuns(bot, feed.runs)} readHandoff={store.readHandoff}
         onEdit={() => setModal({ kind: "edit" })} openAgent={open && ((id) => open(id, host.id))}
         openRun={(runId) => openScreen({ screenId: FACTORY_SCREEN_ID, params: { runId } })}
-        activeThreadId={params.agentId} creatingThread={creatingThread}
-        onCreateThread={() => void handleCreateThread()}
+        activeThreadId={params.agentId}
+        onCreateThread={() => openDraft(host.id, bot.id, bot.runtime)}
         onSelectThread={open ? (id) => open(id, host.id) : undefined}
         onCloseThread={handleCloseThread} />
       {modal?.kind === "edit" && <BotEditorModal key={bot.id} theme={theme} hostId={host.id} bot={bot} initial={bot} onClose={close}

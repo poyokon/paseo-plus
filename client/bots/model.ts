@@ -1,4 +1,4 @@
-import { BOT_ID_METADATA_KEY, boundBotId, isExcludedBotSession, type BotDraft, type BotRecord, type BotThreadRef } from "../../shared/bots";
+import { BOT_ID_METADATA_KEY, boundBotId, isExcludedBotSession, normalizeProviderId, type BotDraft, type BotRecord, type BotThreadRef } from "../../shared/bots";
 
 export function newBotDraft(): BotDraft {
   return {
@@ -120,9 +120,7 @@ export type BotRuntimeTransition = {
   allowedThinkingOptionIds?: readonly string[];
 };
 
-export function normalizeProviderId(provider: string): string {
-  return provider.trim().split("/")[0] ?? "";
-}
+export { normalizeProviderId };
 
 function buildBotRuntime(
   provider: string,
