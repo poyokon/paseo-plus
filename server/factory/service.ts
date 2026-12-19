@@ -56,7 +56,9 @@ export function registerFactory(server: PluginServerContext, options?: { bots?: 
     observeHost(context.paseo);
     return factoryOpen(input, context);
   });
-  const removeTurnEnd = server.addHook("agent.turn.after", async (_input, { paseo }) => observeHost(paseo));
+  const removeTurnEnd = server.addHook("agent.turn.after", async ({ agent }, { paseo }) => {
+    void runner.peerTurnEnded(agent.id, paseo).catch(() => {});
+  });
   const removeArchive = server.addHook("workspace.archive.after", async ({ workspace }) => {
     void runner.releaseWorkspacePreviews(workspace.id).catch((error) => {
       console.warn("[factory] workspace archive preview cleanup failed", workspace.id, error);

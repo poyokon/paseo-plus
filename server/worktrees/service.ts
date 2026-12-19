@@ -418,6 +418,27 @@ export function createWorktreeManager(
     return inspect(paseo, state, target, { existingRemote });
   }
 
+  async function scanList(paseo: Paseo, options: ListOptions = {}) {
+    const includeRemote = options.includeRemote ?? true;
+    const remoteTimeoutMs = options.remoteTimeoutMs ?? DEFAULT_LIST_REMOTE_TIMEOUT_MS;
+    const state = await inventory(paseo);
+    const cache = createRemoteEvidenceCache();
+    const remoteDeadline = includeRemote ? Date.now() + remoteTimeoutMs : undefined;
+    let timedOut = false;
+    const checks = await mapConcurrent(state.targets, DEFAULT_LIST_CONCURRENCY, (target) => inspect(paseo, state, target, {
+      includeRemote,
+      skipMainWorkingFiles: true,
+      cache,
+      remoteDeadline,
+      onRemoteTimeout: () => { timedOut = true; },
+    }));
+    const warnings = timedOut
+      ? [...state.warnings, "部分远程状态检查超时，已先显示本地信息；可点击刷新重试"]
+      : state.warnings;
+    return { rows: checks.map(({ row }) => row), warnings };
+  }
+  const listings = new WeakMap<Paseo, Map<string, ReturnType<typeof scanList>>>();
+
   return {
     async cleanupMissingFactory(paseo: Paseo, input: FactoryCleanupTarget, context: FactoryContext): Promise<FactoryCleanupReceipt> {
       const receipt: FactoryCleanupReceipt = { workspaceId: input.workspaceId, status: "skipped", directoryRemoved: true };
@@ -584,23 +605,18 @@ export function createWorktreeManager(
       return execution;
     },
     async list(paseo: Paseo, options: ListOptions = {}) {
-      const includeRemote = options.includeRemote ?? true;
-      const remoteTimeoutMs = options.remoteTimeoutMs ?? DEFAULT_LIST_REMOTE_TIMEOUT_MS;
-      const state = await inventory(paseo);
-      const cache = createRemoteEvidenceCache();
-      const remoteDeadline = includeRemote ? Date.now() + remoteTimeoutMs : undefined;
-      let timedOut = false;
-      const checks = await mapConcurrent(state.targets, DEFAULT_LIST_CONCURRENCY, (target) => inspect(paseo, state, target, {
-        includeRemote,
-        skipMainWorkingFiles: true,
-        cache,
-        remoteDeadline,
-        onRemoteTimeout: () => { timedOut = true; },
-      }));
-      const warnings = timedOut
-        ? [...state.warnings, "部分远程状态检查超时，已先显示本地信息；可点击刷新重试"]
-        : state.warnings;
-      return { rows: checks.map(({ row }) => row), warnings };
+      const key = JSON.stringify([options.includeRemote ?? true, options.remoteTimeoutMs ?? DEFAULT_LIST_REMOTE_TIMEOUT_MS]);
+      let pending = listings.get(paseo);
+      if (!pending) listings.set(paseo, pending = new Map());
+      const current = pending.get(key);
+      if (current) return structuredClone(await current);
+      const request = scanList(paseo, options);
+      pending.set(key, request);
+      try {
+        return await request;
+      } finally {
+        pending.delete(key);
+      }
     },
     async detail(paseo: Paseo, id: string, size: boolean) {
       const { row, target } = await find(paseo, id);

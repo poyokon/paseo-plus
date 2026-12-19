@@ -278,6 +278,8 @@ export class FactoryRunner {
   private readonly criticalRemoteSteps = new Map<string, CriticalRemoteStep>();
   private readonly activeLoops = new Map<string, Promise<void>>();
   private readonly startupRecovery = new Map<string, Promise<void>>();
+  private readonly recoveryPeers = new Map<string, { agentId: string; revision: number }>();
+  private readonly notificationCounts = { deferred: 0, queued: 0, deduplicated: 0, rechecks: 0, sends: 0, botSends: 0, blockedSends: 0 };
   private readonly startupCandidates = new Set<string>();
   private startupWaitingWorkersChecked = false;
   private readonly recoveredAgents = new Map<string, AgentHandle>();
@@ -629,7 +631,22 @@ export class FactoryRunner {
     await this.ensureLoaded();
   }
 
-  private scheduleExecutionRecovery(): void {
+  async peerTurnEnded(agentId: string, paseo: PaseoApi): Promise<void> {
+    await this.observeHost(paseo);
+    if (this.startupRecovery.size) await Promise.allSettled(this.startupRecovery.values());
+    if (this.closed || this.store.storageWarning) return;
+    for (const [id, peer] of this.recoveryPeers) {
+      if (peer.agentId !== agentId) continue;
+      const run = this.runs.get(id);
+      this.recoveryPeers.delete(id);
+      if (!run?.recoveryPending || run.revision !== peer.revision || !isServiceInterruptedRun(run)) continue;
+      this.notificationCounts.rechecks++;
+      this.startupCandidates.add(id);
+      this.scheduleExecutionRecovery({ id, revision: peer.revision });
+    }
+  }
+
+  private scheduleExecutionRecovery(recheck?: { id: string; revision: number }): void {
     const paseo = this.lastPaseo;
     if (!paseo || !this.loaded || this.closed || this.store.storageWarning) return;
     if (!this.startupWaitingWorkersChecked) {
@@ -645,6 +662,7 @@ export class FactoryRunner {
       this.startupCandidates.delete(id);
       const recovery = this.enqueue(id, async () => {
         const run = this.requireRun(id);
+        if (recheck?.id === id && run.revision !== recheck.revision) return;
         if (isFactoryTerminalPhase(run.phase) || !run.recoveryPending || !(isServiceInterruptedRun(run) ||
             ["ready", "needs_input"].includes(run.status))) return;
         await this.recoverExecution(run, paseo);
@@ -798,7 +816,10 @@ export class FactoryRunner {
     control?: FactoryControlRunInput,
     incomingReceipt = false,
   ): Promise<FactoryRun> {
-    return recoverExecutionHelper(this.recoveryHost(), run, paseo, control, incomingReceipt);
+    if (!control && !incomingReceipt) this.recoveryPeers.delete(run.id);
+    return recoverExecutionHelper(this.recoveryHost(), run, paseo, control, incomingReceipt, (agentId, revision) => {
+      this.recoveryPeers.set(run.id, { agentId, revision });
+    });
   }
 
   private waitForRecoveredExecution(run: FactoryRun, agent: AgentHandle): Promise<boolean> {
@@ -1041,7 +1062,12 @@ export class FactoryRunner {
   ): Promise<void> {
     if (!this.runs.has(next.id)) return;
     const event = conversationEvent(previous, next);
-    if (!event) return;
+    if (!event) {
+      if (next.originAgentId && previous?.status === "running" && next.recoveryPending && next.events.at(-1)?.kind === "run_interrupted") {
+        this.notificationCounts.deferred++;
+      }
+      return;
+    }
     const originAgentId = next.originAgentId?.trim();
     if (!originAgentId) return;
     const result = await this.conversationNotifications
@@ -1058,6 +1084,7 @@ export class FactoryRunner {
         console.warn("[factory] 无法保存待发会话通知");
         return null;
       });
+    if (result?.status === "queued" || result?.status === "deduplicated") this.notificationCounts[result.status]++;
     if (result?.status === "queued" && !this.lastPaseo) {
       this.pendingRecoveryFlush = true;
     }
@@ -1301,6 +1328,9 @@ export class FactoryRunner {
       });
       const sent = await this.waitForNotificationHost(originAgentId, send, "发送主管会话通知超时");
       if (!sent.aborted) {
+        this.notificationCounts.sends++;
+        if (latestBot) this.notificationCounts.botSends++;
+        if (first.event === "blocked") this.notificationCounts.blockedSends++;
         for (const { key } of ready) outcomes.set(key, undefined);
       }
     } catch (error) {
@@ -1873,6 +1903,7 @@ export class FactoryRunner {
   }
 
   private async publishRunChange(previous: FactoryRun | undefined, next: FactoryRun): Promise<FactoryRun> {
+    if (!next.recoveryPending || next.status !== "interrupted") this.recoveryPeers.delete(next.id);
     void this.broadcast();
     if (!this.closed && this.lastPaseo && !this.store.storageWarning &&
         this.runs.has(next.id) && conversationEvent(previous, next)) {
@@ -3860,6 +3891,9 @@ export class FactoryRunner {
         const settled = await receipts;
         await this.saveQueue;
         await this.conversationNotifications.close();
+        if (Object.values(this.notificationCounts).some(Boolean)) {
+          console.info("[factory] notification totals", JSON.stringify(this.notificationCounts));
+        }
         const failed = settled.find((result) => result.status === "rejected");
         if (failed) throw failed.reason;
       });

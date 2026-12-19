@@ -279,6 +279,13 @@ describe("needs_decision, blocked, completed, and canceled transitions", () => {
     assert.equal(conversationEvent(retried, hostInterrupted), "blocked");
     assert.equal(conversationEvent(running, userPaused), null);
     assert.equal(conversationEvent(running, syntheticInterrupted), "blocked");
+    const inspecting = { ...hostInterrupted, recoveryPending: true };
+    assert.equal(conversationEvent(running, inspecting), null);
+    assert.equal(conversationEvent(undefined, inspecting), null);
+    assert.equal(conversationEvent(inspecting, running), null);
+    const held = withAppendedEvent(inspecting, makeEvent("execution_recovery_held"), { lastError: "dirty" });
+    assert.equal(conversationEvent(inspecting, held), "blocked");
+    assert.equal(conversationEvent(held, { ...held, revision: held.revision + 1 }), null);
   });
 
   test("emits completed once on done transition and returns null for canceled", () => {

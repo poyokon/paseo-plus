@@ -40,6 +40,7 @@ const {
   FactoryRunSchema,
   FactorySnapshotSchema,
 } = await import("../../shared/factory");
+const { recoveryInventory } = await import("./runner-recovery");
 const { FactoryRunner: ProductionRunner, buildRepoLeaseKey } = await import("./runner");
 class FactoryRunner extends ProductionRunner {
   constructor(options: import("./runner").FactoryRunnerOptions) {
@@ -14623,11 +14624,18 @@ test("reload recovery falls back to listed archived non-busy snapshot when refre
   let builderListedArchived: string | null = archivedAt;
   const builderQueueCalls: number[] = [];
 
+  let peerBusy = false;
+  let finishDuringRefresh = false;
+  let ended: Promise<void> | undefined;
+  let recoveryPaseo!: PaseoApi;
   const runScenario = async () => {
     await new FactoryStore(storePath).save([persisted]);
     let runner!: InstanceType<typeof FactoryRunner>;
     const fake = createFakePaseo(() => runner.getToolHandlers(), async () => {});
+    recoveryPaseo = fake.paseo;
     const hostRef = fake.paseo.agents.ref.bind(fake.paseo.agents);
+    const peer = () => ({ id: "peer", cwd, workspaceId: persisted.workspaceId, labels: { role: "测试" },
+      status: peerBusy ? "running" : "idle", archivedAt: null });
     const builderSnap = () => ({
       id: builderId,
       cwd,
@@ -14647,6 +14655,18 @@ test("reload recovery falls back to listed archived non-busy snapshot when refre
       labels: { [FACTORY_RUN_LABEL]: persisted.id, [FACTORY_SLOT_LABEL]: "reviewer" },
     });
     fake.paseo.agents.ref = ((id: string) => {
+      if (id === "peer") return {
+        id,
+        refresh: async () => {
+          const agent = peer();
+          if (finishDuringRefresh && peerBusy) {
+            peerBusy = false;
+            ended = runner.peerTurnEnded(id, fake.paseo);
+          }
+          return { agent };
+        },
+        queue: { list: async () => ({ items: [] }) },
+      };
       if (id === builderId) {
         return {
           id,
@@ -14675,7 +14695,7 @@ test("reload recovery falls back to listed archived non-busy snapshot when refre
       return hostRef(id);
     }) as typeof hostRef;
     fake.paseo.agents.list = (async () => ({
-      entries: [{ agent: builderSnap() }, { agent: reviewerSnap() }],
+      entries: [{ agent: builderSnap() }, { agent: reviewerSnap() }, { agent: peer() }],
       pageInfo: { hasMore: false },
     })) as unknown as typeof fake.paseo.agents.list;
 
@@ -14706,6 +14726,26 @@ test("reload recovery falls back to listed archived non-busy snapshot when refre
   assert.equal(okRun.events.some((event) => event.kind === "execution_recovery_held"), false);
   assert.equal(builderQueueCalls.length, 0);
   await okRunner.close();
+
+  peerBusy = true;
+  const peerRunner = await runScenario();
+  await peerRunner.waitForIdle(persisted.id);
+  const held = (await peerRunner.getRun(persisted.id))!;
+  assert.match(held.lastError ?? "", /原会话 peer/);
+  await peerRunner.peerTurnEnded("other", recoveryPaseo);
+  assert.equal((await peerRunner.getRun(persisted.id))!.revision, held.revision);
+  peerBusy = false;
+  await peerRunner.peerTurnEnded("peer", recoveryPaseo);
+  await waitForRunCondition("recheck when peer finishes", () => peerRunner.getRun(persisted.id),
+    (run) => run.events.some(event => event.kind === "execution_reattached"));
+  await peerRunner.close();
+
+  peerBusy = finishDuringRefresh = true;
+  const racingRunner = await runScenario();
+  await waitForRunCondition("peer finishes before hold is persisted", () => racingRunner.getRun(persisted.id),
+    (run) => run.events.some(event => event.kind === "execution_reattached"));
+  await ended;
+  await racingRunner.close();
 
   builderListedArchived = null;
   const nonArchivedRunner = await runScenario();
@@ -15331,4 +15371,17 @@ test("guarded routing caps an unset effort below 10 percent without overriding f
   assert.match(capped.reason, /额度/);
   await assert.rejects(effortCase(undefined, "high", ["high", "xhigh"], 5).pick(), /额度/);
   await assert.rejects(effortCase(undefined, undefined, [], 5).pick(), /额度/);
+});
+
+test("simultaneous recovery scans share pagination without retaining stale snapshots", async () => {
+  let calls = 0;
+  const paseo = { agents: { list: async () => {
+    calls++;
+    return { entries: [{ agent: { id: String(calls) } }], pageInfo: { hasMore: calls === 1, nextCursor: "2" } };
+  } } } as unknown as PaseoApi;
+  const [a, b] = await Promise.all([recoveryInventory(paseo), recoveryInventory(paseo)]);
+  assert.equal(calls, 2);
+  assert.deepEqual([...a.keys()], ["1", "2"]);
+  assert.equal(a, b);
+  assert.deepEqual([...(await recoveryInventory(paseo)).keys()], ["3"]);
 });
