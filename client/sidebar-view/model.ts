@@ -9,9 +9,12 @@ import {
   FACTORY_SLOT_LABEL,
   FACTORY_SLOTS,
   FACTORY_WORKSPACE_OWNER_KEY,
+  type FactoryRun,
   type FactorySnapshot,
 } from "../../shared/factory";
 import type { SidebarGroupingMode, SidebarViewSettings } from "../../shared/sidebar-view";
+import { isArchivedRun, isTerminalRun } from "../factory/model";
+import type { FactoryConnectionState } from "../factory/store";
 
 export const UNGROUPED_KEY = "prefix:__ungrouped__";
 export const UNGROUPED_TITLE = "未分组";
@@ -681,6 +684,42 @@ export function isFactoryRunningWorkspace(
   );
 }
 
+type FactoryOrigin = Pick<FactoryRun, "phase" | "status" | "archivedAt" | "originWorkspaceId" | "originAgentId">;
+
+export function buildFactoryTaskWorkspaceKeys(
+  snapshot: { readonly hostId?: string | null; readonly runs: readonly FactoryOrigin[] } | null,
+  connectionState: FactoryConnectionState,
+  error: string | null,
+  hosts: readonly { readonly serverId: string }[],
+): ReadonlySet<string> {
+  const keys = new Set<string>();
+  if (!snapshot || connectionState !== "connected" || error !== null) return keys;
+
+  const hostId = snapshot.hostId === undefined && hosts.length === 1
+    ? hosts[0]?.serverId
+    : snapshot.hostId;
+  if (!hostId) return keys;
+
+  for (const run of snapshot.runs) {
+    const workspaceId = run.originWorkspaceId?.trim();
+    if (workspaceId && run.originAgentId?.trim() && !isTerminalRun(run) && !isArchivedRun(run)) {
+      keys.add(JSON.stringify([hostId, workspaceId]));
+    }
+  }
+  return keys;
+}
+
+export function isWorkspaceFactoryTask(
+  workspace: Pick<WorkspaceUnreadInput, "background" | "ref">,
+  factoryTaskWorkspaceKeys: ReadonlySet<string>,
+  unreadWorkspaceKeys: ReadonlySet<string>,
+  standardRunningWorkspaceKeys: ReadonlySet<string>,
+): boolean {
+  const { key } = workspace.ref;
+  return !workspace.background && factoryTaskWorkspaceKeys.has(key) &&
+    !unreadWorkspaceKeys.has(key) && !standardRunningWorkspaceKeys.has(key);
+}
+
 export interface PartitionedRunningWorkspaces<WorkspaceRefT extends { readonly key: string }> {
   readonly standard: readonly WorkspaceRefT[];
   readonly factory: readonly WorkspaceRefT[];
@@ -878,6 +917,7 @@ export function areSidebarSettingsEqual(
     left.emptySectionExpanded === right.emptySectionExpanded &&
     left.unreadSectionCollapsed === right.unreadSectionCollapsed &&
     left.runningSectionCollapsed === right.runningSectionCollapsed &&
+    left.factoryTaskSectionCollapsed === right.factoryTaskSectionCollapsed &&
     left.factoryRunningSectionCollapsed === right.factoryRunningSectionCollapsed &&
     left.recentSectionCollapsed === right.recentSectionCollapsed &&
     left.showDiffStat === right.showDiffStat &&
@@ -926,6 +966,7 @@ export function classifySidebarEmptyState(input: {
   readonly hosts: readonly { readonly status: HostConnectionStatus }[];
   readonly unreadCount: number;
   readonly runningCount: number;
+  readonly factoryTaskCount: number;
   readonly recentCount: number;
   readonly pinnedCount: number;
   readonly mainGroupCount: number;
@@ -936,6 +977,7 @@ export function classifySidebarEmptyState(input: {
     hosts,
     unreadCount,
     runningCount,
+    factoryTaskCount,
     recentCount,
     pinnedCount,
     mainGroupCount,
@@ -946,6 +988,7 @@ export function classifySidebarEmptyState(input: {
   const hasVisibleItems =
     unreadCount > 0 ||
     runningCount > 0 ||
+    factoryTaskCount > 0 ||
     recentCount > 0 ||
     pinnedCount > 0 ||
     mainGroupCount > 0;

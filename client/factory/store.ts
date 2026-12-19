@@ -426,6 +426,15 @@ export function createFactoryStore(
   }
 
   function receive(snapshot: FactorySnapshot, live: boolean): void {
+    if (initialized && confirmedSnapshot && confirmedSnapshot.hostId !== snapshot.hostId) {
+      confirmedSnapshot = null;
+      known.clear();
+      unconfirmed.clear();
+      removed.clear();
+      revisionFloor.clear();
+      optimisticRuns.clear();
+      initialized = false;
+    }
     const current = confirmedSnapshot;
     const snapshotUpdatedAt = snapshot.updatedAt ?? "";
     const currentUpdatedAt = current?.updatedAt ?? "";

@@ -589,8 +589,9 @@ test("createFactoryStore manages subscription, busy states, revision merge, reco
   assert.equal(subscribeCalls, 1);
   assert.ok(watchCallback);
 
-  (watchCallback as WatchCallback)(makeSnapshot([runRevision1], { updatedAt: T1 }));
+  (watchCallback as WatchCallback)(makeSnapshot([runRevision1], { updatedAt: T1, hostId: "host-a" }));
   assert.equal(store.read().connectionState, "connected");
+  assert.equal(store.read().snapshot?.hostId, "host-a");
   assert.equal(store.read().runs[0]?.revision, 1);
 
   const approvePromise = store.actions.approvePlan({ runId: "run-1", expectedRevision: 1 });
@@ -602,8 +603,9 @@ test("createFactoryStore manages subscription, busy states, revision merge, reco
   assert.equal(updated.revision, 2);
   assert.equal(store.read().isRunBusy("run-1"), false);
   assert.equal(store.read().runs[0]?.revision, 2);
+  assert.equal(store.read().snapshot?.hostId, "host-a");
 
-  (watchCallback as WatchCallback)(makeSnapshot([runRevision1], { updatedAt: T1 }));
+  (watchCallback as WatchCallback)(makeSnapshot([runRevision1], { updatedAt: T1, hostId: "host-a" }));
   assert.equal(store.read().runs[0]?.revision, 2);
 
   await assert.rejects(
@@ -619,7 +621,7 @@ test("createFactoryStore manages subscription, busy states, revision merge, reco
 
   await store.actions.deleteRuns({ runIds: ["run-1"] });
   assert.equal(store.read().runs.length, 0);
-  (watchCallback as WatchCallback)(makeSnapshot([runRevision1], { updatedAt: T1 }));
+  (watchCallback as WatchCallback)(makeSnapshot([runRevision1], { updatedAt: T1, hostId: "host-a" }));
   assert.equal(store.read().runs.length, 0);
 
   assert.equal(store.actions.openOverview("run-1"), true);
@@ -629,6 +631,10 @@ test("createFactoryStore manages subscription, busy states, revision merge, reco
   assert.equal(store.read().connectionState, "reconnecting");
   await new Promise((resolve) => setTimeout(resolve, 40));
   assert.equal(subscribeCalls, 2);
+  (watchCallback as WatchCallback)(makeSnapshot([runRevision1], { updatedAt: T1, hostId: "host-b" }));
+  assert.equal(store.read().connectionState, "connected");
+  assert.equal(store.read().snapshot?.hostId, "host-b");
+  assert.equal(store.read().runs[0]?.revision, 1);
 
   unsubscribe();
   assert.ok(releaseCalls >= 2);

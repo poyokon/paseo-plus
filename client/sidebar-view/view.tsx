@@ -7,8 +7,8 @@ import {
   resolveBotProjectDisplayName,
 } from "../bots/model";
 import { BotsSection } from "../bots/sidebar-section";
-import { useFactoryFeed } from "../factory/store";
 import { useBots } from "../bots/store";
+import { useFactoryFeed } from "../factory/store";
 import { Button, SearchField, SegmentedControl } from "../ui/primitives";
 import { font, radius, space } from "../ui/tokens";
 import type { PluginProjectSnapshot, WorkspaceIndicator } from "@getpaseo/plugin";
@@ -31,6 +31,7 @@ import type { SidebarGroupingMode } from "../../shared/sidebar-view";
 import { SectionErrorBoundary } from "./error-boundary";
 import {
   DEFAULT_RECENT_WORKSPACE_LIMIT,
+  buildFactoryTaskWorkspaceKeys,
   buildSidebarProjection,
   classifySidebarEmptyState,
   collectFolderKeys,
@@ -50,6 +51,7 @@ import {
   isOpenFactoryRunAgent,
   isOpenOrdinaryTopLevelAgent,
   isOrdinaryAgentRunningForSidebar,
+  isWorkspaceFactoryTask,
   isWorkspaceIndicator,
   isWorkspaceRecentCandidate,
   isWorkspaceRunning,
@@ -242,7 +244,7 @@ export function GroupedSidebarView(view: PluginSidebarViewProps & Pick<
   const toast = useToast();
   const device = useSidebarDeviceState();
   const bots = useBots();
-  const { snapshot: factorySnapshot, connectionState: factoryConnection } = useFactoryFeed();
+  const { snapshot: factorySnapshot, connectionState: factoryConnectionState, error: factoryError } = useFactoryFeed();
   const botSettings = useSettings(botsSettings);
   const {
     groupingMode,
@@ -252,6 +254,7 @@ export function GroupedSidebarView(view: PluginSidebarViewProps & Pick<
     emptySectionExpanded,
     unreadSectionCollapsed,
     runningSectionCollapsed,
+    factoryTaskSectionCollapsed,
     factoryRunningSectionCollapsed,
     recentSectionCollapsed,
     showDiffStat,
@@ -360,6 +363,10 @@ export function GroupedSidebarView(view: PluginSidebarViewProps & Pick<
   }, []);
 
   const hosts = useHosts();
+  const factoryTaskWorkspaceKeys = useMemo(
+    () => buildFactoryTaskWorkspaceKeys(factorySnapshot, factoryConnectionState, factoryError, hosts),
+    [factorySnapshot, factoryConnectionState, factoryError, hosts],
+  );
   const hostLabelsById = useMemo(() => {
     const map = new Map<string, string>();
     for (const host of hosts) {
@@ -464,8 +471,8 @@ export function GroupedSidebarView(view: PluginSidebarViewProps & Pick<
   });
 
   const factoryStoreRunningKeys = useMemo(
-    () => factoryStoreRunningWorkspaceKeys(factorySnapshot, factoryConnection === "connected"),
-    [factorySnapshot, factoryConnection],
+    () => factoryStoreRunningWorkspaceKeys(factorySnapshot, factoryConnectionState === "connected"),
+    [factorySnapshot, factoryConnectionState],
   );
   const factoryRunningAgentWorkspaceKeys = useMemo(
     () => new Set([...factoryStoreRunningKeys, ...factoryRunningAgentGroups.map((group) => group.key)]),
@@ -529,7 +536,7 @@ export function GroupedSidebarView(view: PluginSidebarViewProps & Pick<
     orderBy: compareRunningWorkspaces,
   });
 
-  const { standard: standardRunningWorkspaces, factory: factoryRunningWorkspaces } = useMemo(
+  const { standard: standardRunningWorkspaces, factory: factoryRunningCandidates } = useMemo(
     () =>
       partitionRunningWorkspaces(
         runningWorkspaces,
@@ -539,13 +546,35 @@ export function GroupedSidebarView(view: PluginSidebarViewProps & Pick<
     [runningWorkspaces, factoryRunningAgentWorkspaceKeys, ordinaryRunningAgentWorkspaceKeys],
   );
 
+  const standardRunningWorkspaceKeys = useMemo(
+    () => new Set(standardRunningWorkspaces.map((ref) => ref.key)),
+    [standardRunningWorkspaces],
+  );
+  const factoryTaskWorkspaces = useWorkspaces({
+    hosts: hostFilter,
+    where: (ws) =>
+      !isHiddenBotWorkspace(ws) &&
+      !pendingArchives.has(ws.ref.key) &&
+      isWorkspaceFactoryTask(ws, factoryTaskWorkspaceKeys, unreadWorkspaceKeys, standardRunningWorkspaceKeys) &&
+      (!isSearching ||
+        matchesWorkspaceQuery(ws, searchTerms, runningAgentWorkspaceKeys.has(ws.ref.key))),
+    orderBy: compareRecentWorkspaces,
+  });
+  const visibleFactoryTaskWorkspaceKeys = useMemo(
+    () => new Set(factoryTaskWorkspaces.map((ref) => ref.key)),
+    [factoryTaskWorkspaces],
+  );
+  const factoryRunningWorkspaces = useMemo(
+    () => factoryRunningCandidates.filter((ref) => !visibleFactoryTaskWorkspaceKeys.has(ref.key)),
+    [factoryRunningCandidates, visibleFactoryTaskWorkspaceKeys],
+  );
+
   const recentExcludedKeys = useMemo(() => {
     const set = new Set(unreadWorkspaceKeys);
-    for (const ref of runningWorkspaces) {
-      set.add(ref.key);
-    }
+    for (const ref of runningWorkspaces) set.add(ref.key);
+    for (const ref of factoryTaskWorkspaces) set.add(ref.key);
     return set;
-  }, [unreadWorkspaceKeys, runningWorkspaces]);
+  }, [unreadWorkspaceKeys, runningWorkspaces, factoryTaskWorkspaces]);
 
   const recentCandidateWorkspaces = useWorkspaces({
     hosts: hostFilter,
@@ -920,6 +949,13 @@ export function GroupedSidebarView(view: PluginSidebarViewProps & Pick<
     }));
   }, [device]);
 
+  const toggleFactoryTaskSection = useCallback(() => {
+    device.update((current) => ({
+      ...current,
+      factoryTaskSectionCollapsed: !current.factoryTaskSectionCollapsed,
+    }));
+  }, [device]);
+
   const toggleFactoryRunningSection = useCallback(() => {
     device.update((current) => ({
       ...current,
@@ -969,7 +1005,8 @@ export function GroupedSidebarView(view: PluginSidebarViewProps & Pick<
   const emptyStateKind = classifySidebarEmptyState({
     hosts,
     unreadCount: unreadWorkspaces.length,
-    runningCount: runningWorkspaces.length,
+    runningCount: standardRunningWorkspaces.length + factoryRunningWorkspaces.length,
+    factoryTaskCount: factoryTaskWorkspaces.length,
     recentCount: recentWorkspaces.length,
     pinnedCount: pinnedWorkspaces.length,
     mainGroupCount: projection.mainGroups.length,
@@ -977,26 +1014,14 @@ export function GroupedSidebarView(view: PluginSidebarViewProps & Pick<
     isSearching,
   });
 
-  const hasSectionsBelowUnread =
-    runningWorkspaces.length > 0 ||
-    recentWorkspaces.length > 0 ||
-    pinnedWorkspaces.length > 0 ||
-    projection.mainGroups.length > 0 ||
-    projection.emptyProjectCount > 0;
-
-  const hasSectionsBelowFactoryRunning =
-    recentWorkspaces.length > 0 ||
-    pinnedWorkspaces.length > 0 ||
-    projection.mainGroups.length > 0 ||
-    projection.emptyProjectCount > 0;
-
-  const hasSectionsBelowRunning =
-    factoryRunningWorkspaces.length > 0 || hasSectionsBelowFactoryRunning;
-
   const hasSectionsBelowRecent =
     pinnedWorkspaces.length > 0 ||
     projection.mainGroups.length > 0 ||
     projection.emptyProjectCount > 0;
+  const hasSectionsBelowFactoryRunning = recentWorkspaces.length > 0 || hasSectionsBelowRecent;
+  const hasSectionsBelowFactoryTask = factoryRunningWorkspaces.length > 0 || hasSectionsBelowFactoryRunning;
+  const hasSectionsBelowRunning = factoryTaskWorkspaces.length > 0 || hasSectionsBelowFactoryTask;
+  const hasSectionsBelowUnread = standardRunningWorkspaces.length > 0 || hasSectionsBelowRunning;
 
   const pendingArchiveList = useMemo(
     () => Array.from(pendingArchives.values()),
@@ -1445,9 +1470,23 @@ export function GroupedSidebarView(view: PluginSidebarViewProps & Pick<
           showDivider: hasSectionsBelowRunning,
         })}
         {renderCollapsibleSection({
+          keyPrefix: "factory-task",
+          boundaryLabel: "工厂任务区",
+          title: "工厂任务",
+          iconName: "Factory",
+          iconColor: colors.foregroundMuted,
+          badgeBg: colors.surface1,
+          badgeColor: colors.foregroundMuted,
+          badgeWeight: "600",
+          collapsed: factoryTaskSectionCollapsed,
+          onToggle: toggleFactoryTaskSection,
+          workspaces: factoryTaskWorkspaces,
+          showDivider: hasSectionsBelowFactoryTask,
+        })}
+        {renderCollapsibleSection({
           keyPrefix: "factory-running",
-          boundaryLabel: "工厂运行中区",
-          title: "工厂运行中",
+          boundaryLabel: "工厂执行中区",
+          title: "工厂执行中",
           iconName: "Factory",
           iconColor: indicatorColor("running", colors),
           badgeBg: colors.surface2,
