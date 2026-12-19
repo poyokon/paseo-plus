@@ -330,6 +330,7 @@ test("S3 buildSidebarProjection conserves projects, workspaces, depth, and sever
     const emptyKind = classifySidebarEmptyState({
       hosts: [],
       unreadCount: 0,
+      pendingCount: 0,
       runningCount: 0,
       factoryTaskCount: 0,
       recentCount: 0,
@@ -497,5 +498,35 @@ test("factory origins respect top-section precedence and are independent of pin 
       assert.equal(factory.has(key), ws.executing && !ws.unread && !ws.running && !tasks.has(key));
       assert.equal(pinned.has(key), ws.pinnedAt !== null);
     }
+  }
+});
+
+test("pending workspaces remain disjoint from unread, running, factory tasks and recent across indicator combinations", () => {
+  const rng = createRng(39);
+  for (let index = 0; index < 200; index += 1) {
+    const workspace = { ref: { key: "target" }, indicator: pick(rng, INDICATORS), background: rng() < 0.25 };
+    const keys = () => new Set(rng() < 0.5 ? ["target"] : []);
+    const unreadAgents = keys();
+    const runningAgents = keys();
+    const factoryAgents = keys();
+    const ordinaryAgents = keys();
+    const unread = modelModule.isWorkspaceUnread(workspace, unreadAgents, factoryAgents);
+    const running = modelModule.isWorkspaceRunning(
+      workspace, runningAgents, new Set(unread ? ["target"] : []), factoryAgents,
+    );
+    const pending = modelModule.isWorkspacePendingCandidate(workspace, unreadAgents, runningAgents,
+      factoryAgents, ordinaryAgents);
+    const factoryTask = modelModule.isWorkspaceFactoryTask(
+      workspace,
+      new Set(["target"]),
+      new Set(unread ? ["target"] : []),
+      new Set(running ? ["target"] : []),
+      new Set(pending ? ["target"] : []),
+    );
+    const eligible = !workspace.background && !modelModule.isFactoryOnlyWorkspace(workspace, factoryAgents, ordinaryAgents);
+    const exclusiveKeys = new Set(unread || running || pending || factoryTask ? ["target"] : []);
+    const recent = eligible && modelModule.isWorkspaceRecentCandidate(workspace, exclusiveKeys);
+    assert.equal(pending, eligible && !unread && !running);
+    assert.ok(Number(unread) + Number(running) + Number(pending) + Number(factoryTask) + Number(recent) <= 1);
   }
 });

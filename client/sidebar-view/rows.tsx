@@ -1,3 +1,4 @@
+import type { SidebarPendingSignal } from "../../shared/sidebar-pending";
 import type { WorkspaceIndicator } from "@getpaseo/plugin";
 import {
   useProject,
@@ -14,6 +15,7 @@ import { font, radius, space, statusInfoColor, stroke } from "../ui/tokens";
 import {
   formatWorkspaceDiffStat,
   formatWorkspaceRowLabels,
+  pendingLabel,
   parseProjectGroup,
   resolveEffectiveWorkspaceIndicator,
   resolveEffectiveWorkspaceIndicatorLabel,
@@ -458,6 +460,8 @@ export const WorkspaceItemRow = memo(function WorkspaceItemRow({
   navigation,
   theme,
   compact,
+  pendingStatus,
+  onIgnorePending,
   onTogglePin,
   onRequestArchive,
 }: {
@@ -473,6 +477,8 @@ export const WorkspaceItemRow = memo(function WorkspaceItemRow({
   navigation: PluginSidebarViewProps["navigation"];
   theme: PluginSidebarViewProps["theme"];
   compact: boolean;
+  pendingStatus?: SidebarPendingSignal;
+  onIgnorePending?: () => void;
   onTogglePin: (ref: WorkspaceRef, currentPinned: boolean) => void;
   onRequestArchive: (ref: WorkspaceRef, title: string) => void;
 }) {
@@ -537,12 +543,14 @@ export const WorkspaceItemRow = memo(function WorkspaceItemRow({
   const metaText = metaParts.join(" · ");
   const visibleDiffStat = showDiffStat ? formatWorkspaceDiffStat(workspace.diffStat) : null;
   const labelSummary = formatWorkspaceRowLabels(workspace.labels);
-  const urgentStatus = isUrgentFailed ? "出错" : isUrgentInput ? "待确认" : null;
+  const statusBadge = pendingStatus ? pendingLabel(pendingStatus) :
+    isUrgentFailed ? "出错" : isUrgentInput ? "待确认" : null;
+  const badgeColor = isUrgentFailed || statusBadge === "待介入" ? colors.statusDanger : colors.statusWarning;
   const accessibilityLabel = [
     `打开工作区 ${title}`,
     labelSummary.visible.length > 0 ? `标签 ${labelSummary.visible.join("、")}` : null,
     labelSummary.overflowCount > 0 ? `另有 ${labelSummary.overflowCount} 个标签` : null,
-    urgentStatus ? `状态 ${urgentStatus}` : null,
+    statusBadge ? `状态 ${statusBadge}` : null,
   ].filter(Boolean).join("，");
   const labelPillStyle = {
     paddingHorizontal: space.xs,
@@ -632,7 +640,7 @@ export const WorkspaceItemRow = memo(function WorkspaceItemRow({
                   flexDirection: "row",
                   alignItems: "center",
                   gap: space.xs,
-                  maxWidth: urgentStatus ? "30%" : "40%",
+                  maxWidth: statusBadge ? "30%" : "40%",
                   minWidth: 0,
                   flexShrink: 0,
                   overflow: "hidden",
@@ -676,7 +684,7 @@ export const WorkspaceItemRow = memo(function WorkspaceItemRow({
                 ) : null}
               </View>
             ) : null}
-            {urgentStatus ? (
+            {statusBadge ? (
               <View
                 style={{
                   paddingHorizontal: 5,
@@ -684,19 +692,19 @@ export const WorkspaceItemRow = memo(function WorkspaceItemRow({
                   borderRadius: 4,
                   backgroundColor: active ? colors.surface0 : colors.surface2,
                   borderWidth: stroke.thin,
-                  borderColor: isUrgentFailed ? colors.statusDanger : colors.statusWarning,
+                  borderColor: badgeColor,
                   flexShrink: 0,
                 }}
               >
                 <Text
                   style={{
-                    color: isUrgentFailed ? colors.statusDanger : colors.statusWarning,
+                    color: badgeColor,
                     fontSize: font.small,
                     fontWeight: "700",
                     lineHeight: 16,
                   }}
                 >
-                  {urgentStatus}
+                  {statusBadge}
                 </Text>
               </View>
             ) : null}
@@ -745,6 +753,23 @@ export const WorkspaceItemRow = memo(function WorkspaceItemRow({
           flexShrink: 0,
         }}
       >
+        {pendingStatus?.kind === "decision" && onIgnorePending ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={`忽略本轮待决策 ${title}`}
+            disabled={isArchiving}
+            onPress={onIgnorePending}
+            style={({ pressed }) => ({
+              minHeight: actionButtonSize,
+              justifyContent: "center",
+              paddingHorizontal: space.xs,
+              borderRadius: radius.medium,
+              backgroundColor: pressed ? colors.surface2 : "transparent",
+            })}
+          >
+            <Text style={labelTextStyle}>忽略</Text>
+          </Pressable>
+        ) : null}
         <Pressable
           accessibilityRole="button"
           accessibilityLabel={effectivePinned ? `取消置顶 ${title}` : `置顶 ${title}`}

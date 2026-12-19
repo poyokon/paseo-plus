@@ -25,6 +25,7 @@ type VNode = {
     accessibilityLabel?: string;
     numberOfLines?: number;
     onHoverIn?: () => void;
+    onPress?: () => void;
   };
 };
 
@@ -43,10 +44,14 @@ function createRow({
   active = false,
   indicator = "done",
   labels = ["软件工厂", "前端"],
+  pendingStatus,
+  onIgnorePending,
 }: {
   active?: boolean;
   indicator?: PluginWorkspaceSnapshot["indicator"];
   labels?: string[];
+  pendingStatus?: Parameters<typeof WorkspaceItemRow>[0]["pendingStatus"];
+  onIgnorePending?: () => void;
 } = {}) {
   const workspace = { title, labels, indicator, indicatorLabel: null };
   let hovered = false;
@@ -83,6 +88,8 @@ function createRow({
       showProjectName: false,
       showDiffStat: false,
       hostLabel: null,
+      pendingStatus,
+      onIgnorePending,
       onTogglePin() {},
       onRequestArchive() {},
     });
@@ -162,4 +169,23 @@ test("long labels keep their full accessible text and empty rows announce only t
   assert.equal(children(pill)[0].props.numberOfLines, 1);
   assert.equal(open.props.accessibilityLabel, `打开工作区 ${title}，标签 ${longLabel}`);
   assert.equal(createRow({ labels: [] })().open.props.accessibilityLabel, `打开工作区 ${title}`);
+});
+
+test("pending rows announce their badge and offer an independent ignore action only for choices", () => {
+  let clicks = 0;
+  const decision = { kind: "decision", agentId: "a", workspaceId: "w", turnId: "t" } as const;
+  const row = createRow({ pendingStatus: decision, onIgnorePending: () => { clicks += 1; } })();
+  assert.equal(children(row.urgent)[0].props.children, "待决策");
+  assert.match(row.open.props.accessibilityLabel ?? "", /待决策/);
+  const actions = children(children(row.root).at(-1)!);
+  const ignore = actions.find(({ props }) => props.accessibilityLabel?.startsWith("忽略本轮待决策"));
+  assert.ok(ignore);
+  ignore.props.onPress?.();
+  assert.equal(clicks, 1);
+
+  for (const label of ["待确认", "待验收", "待介入"] as const) {
+    const factory = createRow({ pendingStatus: { kind: "factory", label }, onIgnorePending: () => {} })();
+    assert.equal(children(factory.urgent)[0].props.children, label);
+    assert.equal(children(children(factory.root).at(-1)!).length, 2);
+  }
 });

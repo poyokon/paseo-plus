@@ -9,6 +9,8 @@ import {
 import { BotsSection } from "../bots/sidebar-section";
 import { useBots } from "../bots/store";
 import { useFactoryFeed } from "../factory/store";
+import { useSidebarPending } from "./use-pending";
+import type { SidebarPendingSignal } from "../../shared/sidebar-pending";
 import { Button, SearchField, SegmentedControl } from "../ui/primitives";
 import { font, radius, space } from "../ui/tokens";
 import type { PluginProjectSnapshot, WorkspaceIndicator } from "@getpaseo/plugin";
@@ -53,6 +55,8 @@ import {
   isOrdinaryAgentRunningForSidebar,
   isWorkspaceFactoryTask,
   isWorkspaceIndicator,
+  factoryPendingByWorkspace,
+  isWorkspacePendingCandidate,
   isWorkspaceRecentCandidate,
   isWorkspaceRunning,
   isWorkspaceUnread,
@@ -244,7 +248,13 @@ export function GroupedSidebarView(view: PluginSidebarViewProps & Pick<
   const toast = useToast();
   const device = useSidebarDeviceState();
   const bots = useBots();
-  const { snapshot: factorySnapshot, connectionState: factoryConnectionState, error: factoryError } = useFactoryFeed();
+  const {
+    runs,
+    snapshot: factorySnapshot,
+    connectionState: factoryConnectionState,
+    error: factoryError,
+  } = useFactoryFeed();
+  const { hostId: pendingHostId, decisions, ignore } = useSidebarPending();
   const botSettings = useSettings(botsSettings);
   const {
     groupingMode,
@@ -253,6 +263,7 @@ export function GroupedSidebarView(view: PluginSidebarViewProps & Pick<
     hideEmptyProjects,
     emptySectionExpanded,
     unreadSectionCollapsed,
+    pendingSectionCollapsed,
     runningSectionCollapsed,
     factoryTaskSectionCollapsed,
     factoryRunningSectionCollapsed,
@@ -525,6 +536,7 @@ export function GroupedSidebarView(view: PluginSidebarViewProps & Pick<
     where: (ws) =>
       !isHiddenBotWorkspace(ws) &&
       !pendingArchives.has(ws.ref.key) &&
+      !isWorkspaceUnread(ws, unreadAgentWorkspaceKeys, factoryAgentWorkspaceKeys) &&
       isWorkspaceRunning(
         ws,
         runningAgentWorkspaceKeys,
@@ -546,6 +558,46 @@ export function GroupedSidebarView(view: PluginSidebarViewProps & Pick<
     [runningWorkspaces, factoryRunningAgentWorkspaceKeys, ordinaryRunningAgentWorkspaceKeys],
   );
 
+  const factoryPending = useMemo(() => factoryPendingByWorkspace(runs), [runs]);
+  const pendingSignals = useMemo(() => {
+    const signals = new Map<string, SidebarPendingSignal>();
+    const ordinaryAgentKeys = new Set(ordinaryAgentGroups.flatMap((group) => group.items.map((ref) => ref.key)));
+    for (const decision of decisions) {
+      if (!pendingHostId || botAgentIds.has(decision.agentId) ||
+          !ordinaryAgentKeys.has(JSON.stringify([pendingHostId, decision.agentId]))) continue;
+      const key = JSON.stringify([pendingHostId, decision.workspaceId]);
+      if (!signals.has(key)) signals.set(key, decision);
+    }
+    const factoryHostId =
+      factorySnapshot?.hostId ??
+      pendingHostId ??
+      bots.hostId ??
+      (hosts.length === 1 ? hosts[0]?.serverId ?? null : null);
+    if (factoryHostId) {
+      for (const [workspaceId, signal] of factoryPending) {
+        signals.set(JSON.stringify([factoryHostId, workspaceId]), signal);
+      }
+    }
+    return signals;
+  }, [ordinaryAgentGroups, decisions, pendingHostId, botAgentIds, factoryPending, factorySnapshot?.hostId, bots.hostId, hosts]);
+
+  const pendingCandidates = useWorkspaces({
+    hosts: hostFilter,
+    where: (ws) => pendingSignals.has(ws.ref.key) && !ws.archivingAt &&
+      !isHiddenBotWorkspace(ws) && !pendingArchives.has(ws.ref.key) &&
+      isWorkspacePendingCandidate(ws, unreadAgentWorkspaceKeys, runningAgentWorkspaceKeys,
+        factoryAgentWorkspaceKeys, ordinaryAgentWorkspaceKeys),
+    orderBy: compareRecentWorkspaces,
+  });
+  const pendingKeys = useMemo(() => new Set(pendingCandidates.map((ref) => ref.key)), [pendingCandidates]);
+  const pendingSearchMatches = useWorkspaces({
+    hosts: hostFilter,
+    where: (ws) => isSearching && pendingKeys.has(ws.ref.key) &&
+      matchesWorkspaceQuery(ws, searchTerms, false, pendingSignals.get(ws.ref.key)),
+    orderBy: compareRecentWorkspaces,
+  });
+  const pendingWorkspaces = isSearching ? pendingSearchMatches : pendingCandidates;
+
   const standardRunningWorkspaceKeys = useMemo(
     () => new Set(standardRunningWorkspaces.map((ref) => ref.key)),
     [standardRunningWorkspaces],
@@ -555,7 +607,7 @@ export function GroupedSidebarView(view: PluginSidebarViewProps & Pick<
     where: (ws) =>
       !isHiddenBotWorkspace(ws) &&
       !pendingArchives.has(ws.ref.key) &&
-      isWorkspaceFactoryTask(ws, factoryTaskWorkspaceKeys, unreadWorkspaceKeys, standardRunningWorkspaceKeys) &&
+      isWorkspaceFactoryTask(ws, factoryTaskWorkspaceKeys, unreadWorkspaceKeys, standardRunningWorkspaceKeys, pendingKeys) &&
       (!isSearching ||
         matchesWorkspaceQuery(ws, searchTerms, runningAgentWorkspaceKeys.has(ws.ref.key))),
     orderBy: compareRecentWorkspaces,
@@ -570,11 +622,11 @@ export function GroupedSidebarView(view: PluginSidebarViewProps & Pick<
   );
 
   const recentExcludedKeys = useMemo(() => {
-    const set = new Set(unreadWorkspaceKeys);
+    const set = new Set([...unreadWorkspaceKeys, ...pendingKeys]);
     for (const ref of runningWorkspaces) set.add(ref.key);
     for (const ref of factoryTaskWorkspaces) set.add(ref.key);
     return set;
-  }, [unreadWorkspaceKeys, runningWorkspaces, factoryTaskWorkspaces]);
+  }, [unreadWorkspaceKeys, pendingKeys, runningWorkspaces, factoryTaskWorkspaces]);
 
   const recentCandidateWorkspaces = useWorkspaces({
     hosts: hostFilter,
@@ -895,7 +947,7 @@ export function GroupedSidebarView(view: PluginSidebarViewProps & Pick<
     visibleGroupKeys.length > 0 && visibleGroupKeys.every((key) => collapsedGroupSet.has(key));
 
   const hasNonDefaultOptions =
-    groupingMode !== "prefix" || !hideEmptyProjects || !showDiffStat || !hideBotThreads || selectedHostId !== null;
+    groupingMode !== "prefix" || !hideEmptyProjects || !showDiffStat || !hideBotThreads || pendingSectionCollapsed || selectedHostId !== null;
 
   const setGroupingMode = useCallback(
     (nextMode: SidebarGroupingMode) => {
@@ -941,6 +993,21 @@ export function GroupedSidebarView(view: PluginSidebarViewProps & Pick<
       unreadSectionCollapsed: !current.unreadSectionCollapsed,
     }));
   }, [device]);
+
+  const togglePendingSection = useCallback(() => {
+    void device.update((current) => ({
+      ...current,
+      pendingSectionCollapsed: !current.pendingSectionCollapsed,
+    }));
+  }, [device]);
+
+  const ignorePendingDecision = useCallback(async (decision: Parameters<typeof ignore>[0]) => {
+    try {
+      await ignore(decision);
+    } catch {
+      toastRef.current.error("无法忽略待决策，请重试");
+    }
+  }, [ignore]);
 
   const toggleRunningSection = useCallback(() => {
     device.update((current) => ({
@@ -1005,6 +1072,7 @@ export function GroupedSidebarView(view: PluginSidebarViewProps & Pick<
   const emptyStateKind = classifySidebarEmptyState({
     hosts,
     unreadCount: unreadWorkspaces.length,
+    pendingCount: pendingWorkspaces.length,
     runningCount: standardRunningWorkspaces.length + factoryRunningWorkspaces.length,
     factoryTaskCount: factoryTaskWorkspaces.length,
     recentCount: recentWorkspaces.length,
@@ -1021,7 +1089,8 @@ export function GroupedSidebarView(view: PluginSidebarViewProps & Pick<
   const hasSectionsBelowFactoryRunning = recentWorkspaces.length > 0 || hasSectionsBelowRecent;
   const hasSectionsBelowFactoryTask = factoryRunningWorkspaces.length > 0 || hasSectionsBelowFactoryRunning;
   const hasSectionsBelowRunning = factoryTaskWorkspaces.length > 0 || hasSectionsBelowFactoryTask;
-  const hasSectionsBelowUnread = standardRunningWorkspaces.length > 0 || hasSectionsBelowRunning;
+  const hasSectionsBelowPending = standardRunningWorkspaces.length > 0 || hasSectionsBelowRunning;
+  const hasSectionsBelowUnread = pendingWorkspaces.length > 0 || hasSectionsBelowPending;
 
   const pendingArchiveList = useMemo(
     () => Array.from(pendingArchives.values()),
@@ -1146,6 +1215,7 @@ export function GroupedSidebarView(view: PluginSidebarViewProps & Pick<
     readonly onToggle: () => void;
     readonly workspaces: readonly WorkspaceRef[];
     readonly showDivider: boolean;
+    readonly showPendingStatus?: boolean;
   }) => {
     if (config.workspaces.length === 0) return null;
     const isCollapsed = config.collapsed && !isSearching;
@@ -1211,26 +1281,31 @@ export function GroupedSidebarView(view: PluginSidebarViewProps & Pick<
           </Pressable>
 
           {!isCollapsed
-            ? config.workspaces.map((workspaceRef) => (
-                <WorkspaceItemRow
-                  key={`${config.keyPrefix}:${workspaceRef.key}`}
-                  reference={workspaceRef}
-                  active={active.workspace?.key === workspaceRef.key}
-                  effectivePinned={effectivePinnedKeys.has(workspaceRef.key)}
-                  hasRunningAgent={runningAgentWorkspaceKeys.has(workspaceRef.key)}
-                  hitstopActive={hitstopKeys.has(workspaceRef.key)}
-                  showProjectName
-                  showDiffStat={showDiffStat}
-                  hostLabel={
-                    showHostBadges ? (hostLabelsById.get(workspaceRef.hostId) ?? null) : null
-                  }
-                  navigation={navigation}
-                  theme={theme}
-                  compact={compact}
-                  onTogglePin={handleTogglePin}
-                  onRequestArchive={handleRequestArchive}
-                />
-              ))
+            ? config.workspaces.map((workspaceRef) => {
+                const signal = config.showPendingStatus ? pendingSignals.get(workspaceRef.key) : undefined;
+                return (
+                  <WorkspaceItemRow
+                    key={`${config.keyPrefix}:${workspaceRef.key}`}
+                    reference={workspaceRef}
+                    active={active.workspace?.key === workspaceRef.key}
+                    effectivePinned={effectivePinnedKeys.has(workspaceRef.key)}
+                    hasRunningAgent={runningAgentWorkspaceKeys.has(workspaceRef.key)}
+                    hitstopActive={hitstopKeys.has(workspaceRef.key)}
+                    showProjectName
+                    showDiffStat={showDiffStat}
+                    hostLabel={
+                      showHostBadges ? (hostLabelsById.get(workspaceRef.hostId) ?? null) : null
+                    }
+                    navigation={navigation}
+                    theme={theme}
+                    compact={compact}
+                    pendingStatus={signal}
+                    onIgnorePending={signal?.kind === "decision" ? () => void ignorePendingDecision(signal) : undefined}
+                    onTogglePin={handleTogglePin}
+                    onRequestArchive={handleRequestArchive}
+                  />
+                );
+              })
             : null}
 
           {config.showDivider ? (
@@ -1310,6 +1385,9 @@ export function GroupedSidebarView(view: PluginSidebarViewProps & Pick<
               <Button theme={theme} label="空闲项目" size="sm" selected={!hideEmptyProjects}
                 icon={hideEmptyProjects ? "EyeOff" : "Eye"} onPress={toggleHideEmptyProjects}
                 accessibilityLabel={hideEmptyProjects ? "显示全部空闲项目" : "折叠隐藏空闲项目"} />
+              <Button theme={theme} label="待处理" size="sm" selected={!pendingSectionCollapsed}
+                icon={pendingSectionCollapsed ? "ChevronRight" : "ChevronDown"} onPress={togglePendingSection}
+                accessibilityLabel={pendingSectionCollapsed ? "展开待处理" : "折叠待处理"} />
               <Button theme={theme} label="变更行数" size="sm" selected={showDiffStat}
                 icon="Diff" onPress={toggleShowDiffStat}
                 accessibilityLabel={showDiffStat ? "隐藏 Git 变更行数" : "显示 Git 变更行数"} />
@@ -1454,6 +1532,21 @@ export function GroupedSidebarView(view: PluginSidebarViewProps & Pick<
           onToggle: toggleUnreadSection,
           workspaces: unreadWorkspaces,
           showDivider: hasSectionsBelowUnread,
+        })}
+        {renderCollapsibleSection({
+          keyPrefix: "pending",
+          boundaryLabel: "待处理区",
+          title: "待处理",
+          iconName: "Clock",
+          iconColor: colors.statusWarning,
+          badgeBg: colors.surface2,
+          badgeColor: colors.statusWarning,
+          badgeWeight: "700",
+          collapsed: pendingSectionCollapsed,
+          onToggle: togglePendingSection,
+          workspaces: pendingWorkspaces,
+          showDivider: hasSectionsBelowPending,
+          showPendingStatus: true,
         })}
         {renderCollapsibleSection({
           keyPrefix: "running",

@@ -1234,6 +1234,7 @@ test("sidebarViewSettings v2 migration defaults hideBotThreads to true while pre
   assert.equal(v1Settings.hideBotThreads, false);
   assert.deepEqual(sidebarViewSettingsSchema.parse(migratedV1), {
     ...v1Settings,
+    pendingSectionCollapsed: false,
     factoryTaskSectionCollapsed: false,
     hideBotThreads: true,
   });
@@ -1259,6 +1260,7 @@ test("sidebarViewSettings v2 migration defaults hideBotThreads to true while pre
   assert.deepEqual(keptV2, v2Settings);
   assert.deepEqual(sidebarViewSettingsSchema.parse(keptV2), {
     ...v2Settings,
+    pendingSectionCollapsed: false,
     factoryTaskSectionCollapsed: false,
   });
   assert.equal(sidebarViewSettingsSchema.parse(keptV2).hideBotThreads, false);
@@ -1642,6 +1644,7 @@ test("active factory origins are deduplicated and fall back when runs end or the
   assert.deepEqual([...keys], [key]);
   assert.equal(keys.has(otherKey), false);
   assert.equal(isWorkspaceFactoryTask(workspace, keys, none, none), true);
+  assert.equal(isWorkspaceFactoryTask(workspace, keys, none, none, new Set([key])), false);
   assert.equal(isWorkspaceFactoryTask({ ...workspace, background: true }, keys, none, none), false);
   for (const [frame, state, error] of [
     [{ ...snapshot, runs: inactive }, "connected", null],
@@ -1657,7 +1660,36 @@ test("active factory origins are deduplicated and fall back when runs end or the
   assert.deepEqual([...buildFactoryTaskWorkspaceKeys({ runs: [origin] }, "connected", null, hosts.slice(0, 1))], [key]);
   assert.equal(buildFactoryTaskWorkspaceKeys({ ...snapshot, hostId: null }, "connected", null, hosts.slice(0, 1)).size, 0);
   assert.equal(classifySidebarEmptyState({
-    hosts: [], unreadCount: 0, runningCount: 0, factoryTaskCount: 1,
+    hosts: [], unreadCount: 0, pendingCount: 0, runningCount: 0, factoryTaskCount: 1,
     recentCount: 0, pinnedCount: 0, mainGroupCount: 0, emptyProjectCount: 0, isSearching: true,
   }), "ready");
+});
+
+test("factory pending follows the origin workspace and clears on running, archived or terminal states", () => {
+  const run = { id: "r", workspaceId: "worker", originWorkspaceId: "origin", phase: "build",
+    createdAt: "", updatedAt: "", archivedAt: null } as const;
+  for (const [status, label] of [
+    ["needs_input", "待确认"], ["ready", "待验收"], ["interrupted", "待介入"], ["failed", "待介入"],
+  ] as const) {
+    const result = model.factoryPendingByWorkspace([{ ...run, status }]);
+    assert.deepEqual([...result], [["origin", { kind: "factory", label }]]);
+    const workspace = { title: "任务 A", name: "A", branch: null, labels: [],
+      projectDisplayName: "P", projectRootPath: "/project", indicatorLabel: null };
+    assert.equal(matchesWorkspaceQuery(workspace, ["任务", "待处理", label], false, result.get("origin")), true);
+    assert.equal(matchesWorkspaceQuery(workspace, ["待处理"]), false);
+  }
+  assert.equal(model.factoryPendingByWorkspace([{ ...run, status: "running" }]).size, 0);
+  assert.equal(model.factoryPendingByWorkspace([{ ...run, status: "ready", phase: "done" }]).size, 0);
+  assert.equal(model.factoryPendingByWorkspace([{ ...run, status: "interrupted", archivedAt: "now" }]).size, 0);
+  assert.ok(model.factoryPendingByWorkspace([{ ...run, status: "ready", originWorkspaceId: null }]).has("worker"));
+});
+
+test("pending alone is visible in search and the collapse flag participates in settings equality", () => {
+  assert.equal(model.classifySidebarEmptyState({
+    hosts: [], unreadCount: 0, pendingCount: 1, runningCount: 0, factoryTaskCount: 0, recentCount: 0, pinnedCount: 0,
+    mainGroupCount: 0, emptyProjectCount: 0, isSearching: true,
+  }), "ready");
+  assert.equal(areSidebarSettingsEqual(DEFAULT_SIDEBAR_VIEW_SETTINGS, {
+    ...DEFAULT_SIDEBAR_VIEW_SETTINGS, pendingSectionCollapsed: true,
+  }), false);
 });
