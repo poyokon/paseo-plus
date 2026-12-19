@@ -377,7 +377,7 @@ export default function contribute(client: PluginClientContext) {
   const removeGroupedSidebarView = client.addSidebarView({
     id: SIDEBAR_VIEW_ID,
     title: "分组折叠项目视图",
-    description: "按名称前缀或目录路径多级递归分组折叠，提供未读、运行中、工厂任务、工厂执行中、最近与置顶分区，支持快捷归档与实时搜索。",
+    description: "按名称前缀或目录路径多级递归分组折叠，提供未读、待处理、运行中、工厂任务、工厂执行中、最近与置顶分区，支持快捷归档与实时搜索。",
     Component: (props) => <FactoryGroupedSidebarView {...props} openScreen={openBotsScreen} />,
   });
   const removeLiveSpeedCommand = client.addCommandCenterItem({

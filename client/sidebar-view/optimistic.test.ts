@@ -304,6 +304,7 @@ test("classifySidebarEmptyState avoids vacuously-true offline states on empty ho
     classifySidebarEmptyState({
       hosts: [],
       unreadCount: 0,
+      pendingCount: 0,
       runningCount: 0,
       factoryTaskCount: 0,
       recentCount: 0,
@@ -319,6 +320,7 @@ test("classifySidebarEmptyState avoids vacuously-true offline states on empty ho
     classifySidebarEmptyState({
       hosts: [{ status: "connecting" }],
       unreadCount: 0,
+      pendingCount: 0,
       runningCount: 0,
       factoryTaskCount: 0,
       recentCount: 0,
@@ -334,6 +336,7 @@ test("classifySidebarEmptyState avoids vacuously-true offline states on empty ho
     classifySidebarEmptyState({
       hosts: [{ status: "offline" }],
       unreadCount: 0,
+      pendingCount: 0,
       runningCount: 0,
       factoryTaskCount: 0,
       recentCount: 0,
@@ -349,6 +352,7 @@ test("classifySidebarEmptyState avoids vacuously-true offline states on empty ho
     classifySidebarEmptyState({
       hosts: [{ status: "online" }],
       unreadCount: 0,
+      pendingCount: 0,
       runningCount: 0,
       factoryTaskCount: 0,
       recentCount: 0,
@@ -364,6 +368,7 @@ test("classifySidebarEmptyState avoids vacuously-true offline states on empty ho
     classifySidebarEmptyState({
       hosts: [{ status: "online" }],
       unreadCount: 0,
+      pendingCount: 0,
       runningCount: 2,
       factoryTaskCount: 0,
       recentCount: 0,
@@ -379,6 +384,7 @@ test("classifySidebarEmptyState avoids vacuously-true offline states on empty ho
     classifySidebarEmptyState({
       hosts: [{ status: "online" }],
       unreadCount: 0,
+      pendingCount: 0,
       runningCount: 0,
       factoryTaskCount: 0,
       recentCount: 3,
@@ -394,6 +400,7 @@ test("classifySidebarEmptyState avoids vacuously-true offline states on empty ho
     classifySidebarEmptyState({
       hosts: [{ status: "online" }],
       unreadCount: 0,
+      pendingCount: 0,
       runningCount: 0,
       factoryTaskCount: 0,
       recentCount: 0,

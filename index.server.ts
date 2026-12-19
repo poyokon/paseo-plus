@@ -11,6 +11,7 @@ import { registerLiveSpeed } from "./server/live-speed/collector";
 import { getLocation, setLocation } from "./server/location";
 import { registerNextPrompt } from "./server/next-prompt/feature";
 import { readBookmarks, subscribeBookmarks, writeBookmarks } from "./server/prompt-bookmarks";
+import { registerSidebarPending } from "./server/sidebar-pending/feature";
 import { registerQuickChoices } from "./server/quick-choices/feature";
 import { registerRichReply } from "./server/rich-reply/feature";
 import { registerQuota } from "./server/quota/service";
@@ -62,6 +63,7 @@ export default function contribute(server: PluginServerContext) {
   const cleanupAutoReview = registerAutoReview(server, undefined, undefined, undefined, cleanupBots.isInspection);
   const cleanupFactory = registerFactory(server, { bots: cleanupBots.bridge });
   const stopBotRouting = cleanupBots.subscribe(cleanupFactory.refreshBotNotifications);
+  const cleanupSidebarPending = registerSidebarPending(server, cleanupBots.isInspection);
   const cleanupQuickChoices = registerQuickChoices(server);
   const cleanupRichReply = registerRichReply(server);
   const cleanupSecretInput = registerSecretInput(server);
@@ -120,6 +122,7 @@ export default function contribute(server: PluginServerContext) {
     for (const timer of tokenRefreshTimers) clearTimeout(timer);
     await fingerprint.close();
     stopBotRouting();
+    await cleanupSidebarPending();
     await cleanupBots();
     await cleanupFactory();
     await cleanupAutoReview();

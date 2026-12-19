@@ -12,8 +12,9 @@ import {
   type FactoryRun,
   type FactorySnapshot,
 } from "../../shared/factory";
+import type { SidebarPendingSignal } from "../../shared/sidebar-pending";
 import type { SidebarGroupingMode, SidebarViewSettings } from "../../shared/sidebar-view";
-import { isArchivedRun, isTerminalRun } from "../factory/model";
+import { isArchivedRun, isTerminalRun, newestRunsFirst } from "../factory/model";
 import type { FactoryConnectionState } from "../factory/store";
 
 export const UNGROUPED_KEY = "prefix:__ungrouped__";
@@ -394,6 +395,7 @@ export function matchesWorkspaceQuery(
   workspace: WorkspaceSearchInput,
   terms: readonly string[],
   hasRunningAgent = false,
+  pending?: SidebarPendingSignal,
 ): boolean {
   if (terms.length === 0) {
     return true;
@@ -418,10 +420,48 @@ export function matchesWorkspaceQuery(
       ...(hasRunningAgent && effectiveIndicator === "running"
         ? ["running", RUNNING_INDICATOR_LABEL]
         : []),
+      ...(pending ? ["待处理", pendingLabel(pending)] : []),
       ...workspace.labels,
     ],
     terms,
   );
+}
+
+export function pendingLabel(signal: SidebarPendingSignal): string {
+  return signal.kind === "decision" ? "待决策" : signal.label;
+}
+
+type FactoryPendingInput = Pick<FactoryRun,
+  "id" | "workspaceId" | "originWorkspaceId" | "archivedAt" | "phase" | "status" | "createdAt" | "updatedAt"
+>;
+
+export function factoryPendingByWorkspace(runs: readonly FactoryPendingInput[]) {
+  const result = new Map<string, Extract<SidebarPendingSignal, { kind: "factory" }>>();
+  for (const run of [...runs].sort(newestRunsFirst)) {
+    if (isArchivedRun(run) || isTerminalRun(run)) continue;
+    const workspaceId = run.originWorkspaceId ?? run.workspaceId;
+    if (!workspaceId || result.has(workspaceId)) continue;
+    switch (run.status) {
+      case "needs_input": result.set(workspaceId, { kind: "factory", label: "待确认" }); break;
+      case "ready": result.set(workspaceId, { kind: "factory", label: "待验收" }); break;
+      case "interrupted":
+      case "failed": result.set(workspaceId, { kind: "factory", label: "待介入" }); break;
+    }
+  }
+  return result;
+}
+
+export function isWorkspacePendingCandidate(
+  workspace: WorkspaceUnreadInput,
+  unreadAgents: ReadonlySet<string>,
+  runningAgents: ReadonlySet<string>,
+  factoryAgents: ReadonlySet<string>,
+  ordinaryAgents: ReadonlySet<string>,
+): boolean {
+  return !workspace.background &&
+    !isFactoryOnlyWorkspace(workspace, factoryAgents, ordinaryAgents) &&
+    !isWorkspaceUnread(workspace, unreadAgents, factoryAgents) &&
+    !isWorkspaceRunning(workspace, runningAgents, undefined, factoryAgents);
 }
 
 export function compareProjectsForMode(
@@ -714,10 +754,12 @@ export function isWorkspaceFactoryTask(
   factoryTaskWorkspaceKeys: ReadonlySet<string>,
   unreadWorkspaceKeys: ReadonlySet<string>,
   standardRunningWorkspaceKeys: ReadonlySet<string>,
+  pendingWorkspaceKeys?: ReadonlySet<string>,
 ): boolean {
   const { key } = workspace.ref;
   return !workspace.background && factoryTaskWorkspaceKeys.has(key) &&
-    !unreadWorkspaceKeys.has(key) && !standardRunningWorkspaceKeys.has(key);
+    !unreadWorkspaceKeys.has(key) && !standardRunningWorkspaceKeys.has(key) &&
+    !(pendingWorkspaceKeys?.has(key) ?? false);
 }
 
 export interface PartitionedRunningWorkspaces<WorkspaceRefT extends { readonly key: string }> {
@@ -916,6 +958,7 @@ export function areSidebarSettingsEqual(
     left.hideEmptyProjects === right.hideEmptyProjects &&
     left.emptySectionExpanded === right.emptySectionExpanded &&
     left.unreadSectionCollapsed === right.unreadSectionCollapsed &&
+    left.pendingSectionCollapsed === right.pendingSectionCollapsed &&
     left.runningSectionCollapsed === right.runningSectionCollapsed &&
     left.factoryTaskSectionCollapsed === right.factoryTaskSectionCollapsed &&
     left.factoryRunningSectionCollapsed === right.factoryRunningSectionCollapsed &&
@@ -965,6 +1008,7 @@ export type SidebarEmptyStateKind =
 export function classifySidebarEmptyState(input: {
   readonly hosts: readonly { readonly status: HostConnectionStatus }[];
   readonly unreadCount: number;
+  readonly pendingCount: number;
   readonly runningCount: number;
   readonly factoryTaskCount: number;
   readonly recentCount: number;
@@ -976,6 +1020,7 @@ export function classifySidebarEmptyState(input: {
   const {
     hosts,
     unreadCount,
+    pendingCount,
     runningCount,
     factoryTaskCount,
     recentCount,
@@ -987,6 +1032,7 @@ export function classifySidebarEmptyState(input: {
 
   const hasVisibleItems =
     unreadCount > 0 ||
+    pendingCount > 0 ||
     runningCount > 0 ||
     factoryTaskCount > 0 ||
     recentCount > 0 ||

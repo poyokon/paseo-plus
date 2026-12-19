@@ -198,7 +198,9 @@ function parseTimestamp(iso: string | null | undefined): number {
   return Number.isFinite(parsed) ? parsed : 0;
 }
 
-export function newestRunsFirst(left: FactoryRun, right: FactoryRun): number {
+type RunTimestamps = Pick<FactoryRun, "id" | "createdAt" | "updatedAt">;
+
+export function newestRunsFirst(left: RunTimestamps, right: RunTimestamps): number {
   return (
     parseTimestamp(right.updatedAt) - parseTimestamp(left.updatedAt) ||
     parseTimestamp(right.createdAt) - parseTimestamp(left.createdAt) ||
