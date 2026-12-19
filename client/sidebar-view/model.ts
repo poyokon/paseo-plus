@@ -442,8 +442,6 @@ export function factoryPendingByWorkspace(runs: readonly FactoryPendingInput[]) 
     if (isArchivedRun(run) || isTerminalRun(run)) continue;
     const workspaceId = run.originWorkspaceId ?? run.workspaceId;
     if (!workspaceId || result.has(workspaceId)) continue;
-    // Newest updates come first. A later start can mask a stale failure, never a
-    // fresh failure during parallel work or a request for an explicit decision.
     const key = run.originAgentId && JSON.stringify([workspaceId, run.originAgentId]);
     switch (run.status) {
       case "running": {
