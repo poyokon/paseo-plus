@@ -948,7 +948,7 @@ test("registerFactory never calls server.notifications.send and restricts open h
     { request: { ...baseRequest, metadata: { "paseo-plus.bot-id": "bot-1" } } },
     fakeCtx,
   ) as { tools?: unknown[] } | undefined;
-  assert.equal(botInjected?.tools?.length, 6);
+  assert.equal(botInjected?.tools?.length, 7);
   await registration();
   assert.deepEqual(sent, []);
 });
@@ -1615,6 +1615,10 @@ test("discardRun cleans up and cancels run, and deleteRuns skips running runs wh
   const skipRunning = await runner.deleteRuns({ runIds: [started.id, "non-existent"] });
   assert.deepEqual(skipRunning.deletedIds, []);
   assert.deepEqual(skipRunning.skippedIds, [started.id, "non-existent"]);
+
+  assert.deepEqual((await runner.discardRuns({ runIds: [started.id] }, paseo)).skipped, [
+    { runId: started.id, reason: "running" },
+  ]);
 
   const skipArchiveRunning = await runner.archiveRuns({ runIds: [started.id, "non-existent"], archived: true });
   assert.deepEqual(skipArchiveRunning.archivedIds, []);
@@ -8886,6 +8890,8 @@ for (const fails of [false, true]) {
           assert.deepEqual(await runner.deleteRuns({ runIds: [ready.id, ready.id] }), {
             deletedIds: [], skippedIds: [ready.id],
           });
+          assert.deepEqual((await runner.discardRuns({ runIds: [ready.id] }, paseo)).skipped,
+            [{ runId: ready.id, reason: "active_remote_step" }]);
           assert.equal(writes, writesBeforeDelete);
           assert.deepEqual(hostChecks.releasedRunIds, []);
           assert.deepEqual(await runner.deleteRuns({
@@ -13275,4 +13281,68 @@ test("a delivered send that throws after resume accepts only the current planner
   await runner.waitForIdle();
   assert.equal((await runner.getRun(original.id))?.status, "needs_input");
   assert.equal(sentPrompts.length, 1);
+});
+
+test("batch discard protects dirty and unknown worktrees and preserves code and archived records", async (t) => {
+  const dir = await makeTempDir(t);
+  const store = new FactoryStore(join(dir, "runs.json"));
+  const git = promisify(execFile);
+  const project = join(dir, "source");
+  const clean = join(dir, "clean");
+  const dirty = join(dir, "dirty");
+  const unknown = join(dir, "unknown");
+  await mkdir(project);
+  await mkdir(unknown);
+  const gitArgs = ["-C", project, "-c", "user.name=Test", "-c", "user.email=test@example.test"];
+  await git("git", [...gitArgs, "init"]);
+  await git("git", [...gitArgs, "commit", "--allow-empty", "-m", "fixture"]);
+  await git("git", [...gitArgs, "worktree", "add", "--detach", clean]);
+  await git("git", [...gitArgs, "worktree", "add", "--detach", dirty]);
+  await writeFile(join(dirty, "uncommitted.txt"), "preserve");
+  const timestamp = "2026-12-19T00:00:00Z";
+  function pending(id: string, cwd: string, worktreeIsolated = true) {
+    return FactoryRunSchema.parse({
+      ...createRun({ id, projectId: "p", projectName: "Fixture", workspaceId: id, workspaceName: id,
+        cwd, worktreeIsolated, requirement: id }, timestamp),
+      phase: "build", status: "interrupted",
+    });
+  }
+  const ready = pending("clean", clean);
+  const terminalPending = pending("terminal", project, false);
+  const terminal = discardRun(terminalPending, terminalPending.revision, undefined, timestamp);
+  await store.save([ready, pending("dirty", dirty), pending("unknown", unknown),
+    pending("main", project, false), { ...terminal, archivedAt: timestamp },
+    { ...pending("remote", project, false), remoteActivity: "manual" },
+    ...Array.from({ length: 101 }, (_, i) => pending(`backlog-${i}`, project, false))]);
+  const host = createFakeHostChecks();
+  const runner = new FactoryRunner({
+    store, settings: async () => ({ ...DEFAULT_FACTORY_SETTINGS, cleanupWorktreeOnFinish: true }),
+    hostChecks: host.manager,
+    discard: async () => assert.fail("batch operations must preserve worktrees"),
+  });
+  t.after(() => runner.close());
+  const { paseo } = createFakePaseo(() => runner.getToolHandlers(), async () => ({ status: "idle" }));
+  assert.deepEqual((await runner.inspectRunWorktrees(["clean", "dirty", "unknown", "main"]))
+    .map(({ worktreeStatus, dirtyFileCount }) => [worktreeStatus, dirtyFileCount]),
+    [["clean", 0], ["dirty", 1], ["unknown", undefined], ["missing", undefined]]);
+  const result = await runner.discardRuns({
+    runIds: ["clean", "dirty", "unknown", "main", "terminal", "remote", "missing", "clean"],
+  }, paseo);
+  assert.deepEqual(result.discardedIds, ["clean", "main"]);
+  assert.deepEqual(result.skipped.map(({ reason }) => reason), [
+    "dirty_worktree", "worktree_check_failed", "already_terminal", "active_remote_step", "not_found",
+  ]);
+  assert.deepEqual(host.releasedRunIds.sort(), ["clean", "main"]);
+  const archived = (await new FactoryStore(store.filePath).load()).find((run) => run.id === "clean");
+  assert.equal(archived?.status, "canceled");
+  assert.equal(archived?.revision, ready.revision + 2);
+  assert.ok(archived?.archivedAt);
+  assert.deepEqual((await runner.deleteRuns({ runIds: ["dirty"], protectPendingWorktrees: true })).skipped,
+    [{ runId: "dirty", reason: "dirty_worktree" }]);
+  const forced = await runner.discardRuns({ runIds: ["dirty", "unknown"], allowDirtyWorktree: true,
+    archiveAfterDiscard: false }, paseo);
+  assert.deepEqual(forced.discardedIds, ["dirty", "unknown"]);
+  assert.ok(forced.runs.every((run) => run.archivedAt === null));
+  assert.equal(await readFile(join(dirty, "uncommitted.txt"), "utf8"), "preserve");
+  assert.ok(await readFile(join(clean, ".git"), "utf8"));
 });

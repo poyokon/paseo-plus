@@ -9,6 +9,8 @@ import {
   factoryDeleteRunsRpc,
   factoryDeployStagingRpc,
   factoryDiscardRunRpc,
+  factoryDiscardRunsRpc,
+  factoryInspectRunWorktreesRpc,
   factoryGetDiffRpc,
   factoryGetSessionDetailRpc,
   factoryProbeDockerRpc,
@@ -103,6 +105,10 @@ export function registerFactory(server: PluginServerContext, options?: { bots?: 
     run: await runner.closeExternalPr(input, paseo),
   }));
   server.handle(factoryRunChecksRpc, (input, { paseo }) => runner.runChecks(input, paseo));
+  server.handle(factoryDiscardRunsRpc, (input, { paseo }) => runner.discardRuns(input, paseo));
+  server.handle(factoryInspectRunWorktreesRpc, async ({ runIds }) => ({
+    items: await runner.inspectRunWorktrees(runIds),
+  }));
   server.handle(factoryDeleteRunsRpc, (input) => runner.deleteRuns(input));
   server.handle(factoryArchiveRunsRpc, (input, { paseo }) => runner.archiveRuns(input, paseo));
   server.handle(factoryGetDiffRpc, (input) => runner.getDiff(input));

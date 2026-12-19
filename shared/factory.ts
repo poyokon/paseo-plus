@@ -1163,14 +1163,66 @@ export const factoryRunChecksRpc = defineRpc({
   }),
 });
 
+const FactoryBatchRunIdsSchema = z.array(z.string().trim().min(1)).min(1).max(50);
+export const FactoryDiscardRunsInputSchema = z.strictObject({
+  runIds: FactoryBatchRunIdsSchema,
+  archiveAfterDiscard: z.boolean().optional(),
+  allowDirtyWorktree: z.boolean().optional(),
+  reason: z.string().trim().max(1000).optional(),
+});
+
+const FactoryBatchSkipReasonSchema = z.enum([
+  "not_found", "already_terminal", "running", "active_remote_step",
+  "active_preview_sync", "dirty_worktree", "worktree_check_failed",
+]);
+const FactoryBatchSkipSchema = z.object({ runId: z.string(), reason: FactoryBatchSkipReasonSchema });
+const FactoryWorktreeSafetySchema = z.object({
+  worktreeStatus: z.enum(["missing", "clean", "dirty", "unknown"]),
+  dirtyFileCount: nonNegativeInt.optional(),
+});
+const FactoryRunSafetySchema = FactoryWorktreeSafetySchema.extend({
+  runId: z.string(),
+  skipReason: FactoryBatchSkipReasonSchema.optional(),
+});
+
+export const factoryInspectRunWorktreesRpc = defineRpc({
+  name: "factory.inspect-run-worktrees",
+  input: z.object({ runIds: FactoryBatchRunIdsSchema }),
+  output: z.object({ items: z.array(FactoryRunSafetySchema) }),
+});
+
+export const factoryDiscardRunsRpc = defineRpc({
+  name: "factory.discard-runs",
+  input: FactoryDiscardRunsInputSchema,
+  output: z.object({
+    discardedIds: strings,
+    skippedIds: strings,
+    skipped: z.array(FactoryBatchSkipSchema),
+    runs: z.array(FactoryRunSchema),
+  }),
+});
+
+export type FactoryDiscardRunsInput = z.infer<typeof FactoryDiscardRunsInputSchema>;
+export type FactoryDiscardRunsResult = z.infer<typeof factoryDiscardRunsRpc.output>;
+export type FactoryBatchSkipReason = z.infer<typeof FactoryBatchSkipReasonSchema>;
+export type FactoryBatchSkip = z.infer<typeof FactoryBatchSkipSchema>;
+export type FactoryWorktreeSafety = z.infer<typeof FactoryWorktreeSafetySchema>;
+export type FactoryRunSafety = z.infer<typeof FactoryRunSafetySchema>;
+
+export function isFactoryWaitingRun(run: Pick<FactoryRun, "archivedAt" | "phase" | "status">): boolean {
+  return !run.archivedAt && !isFactoryTerminalPhase(run.phase) && isFactoryActiveStatus(run.status) && run.status !== "running";
+}
+
 export const factoryDeleteRunsRpc = defineRpc({
   name: "factory.delete-runs",
   input: z.object({
     runIds: z.array(z.string().min(1)).min(1).max(50),
+    protectPendingWorktrees: z.boolean().optional(),
   }),
   output: z.object({
     deletedIds: strings,
     skippedIds: strings,
+    skipped: z.array(FactoryBatchSkipSchema).optional(),
   }),
 });
 
