@@ -186,6 +186,8 @@ function normalizeCallSpans(call: LedgerCall): LedgerCall {
 
 interface SettledBucketTotals {
   outputTokens: number;
+  arrivalTokens?: number;
+  nativePulse?: number;
   byProvider: Record<string, number>;
   calls: number;
   callsByProvider: Record<string, number>;
@@ -390,6 +392,7 @@ export class UnifiedSpeedLedger {
       const delta = sign * share;
       const b = sign === 1 ? this.ensureSettledBucket(bucketAt) : this.settledBuckets.get(bucketAt);
       if (!b) continue;
+      b.arrivalTokens = (b.arrivalTokens ?? 0) + delta;
       let pw = b.providerWindow.get(provider);
       if (!pw && sign === 1) {
         pw = { source: call.source, outputWindow: 0, callsWindow: 0, genTokens: 0, genMs: 0 };
@@ -408,6 +411,10 @@ export class UnifiedSpeedLedger {
 
     const endB = sign === 1 ? this.ensureSettledBucket(endBucket) : this.settledBuckets.get(endBucket);
     if (!endB) return;
+    if (!spreadOutputWindow && call.start === null) {
+      endB.arrivalTokens = (endB.arrivalTokens ?? 0) + sign * call.output;
+      if (call.source === "native-log") endB.nativePulse = (endB.nativePulse ?? 0) + sign * call.output;
+    }
     endB.calls += sign;
     const nextCalls = (endB.callsByProvider[provider] ?? 0) + sign;
     if (nextCalls > 0) endB.callsByProvider[provider] = nextCalls;
@@ -901,6 +908,7 @@ export class UnifiedSpeedLedger {
     let callsPerMin = 0;
 
     const buckets: LiveSpeedBucket[] = [];
+    const pendingPulses = new Map<number, number>();
     if (!summaryOnly && now >= this.maxCallAt) {
       for (let i = 0; i < bucketCount; i++) {
         const bucketAt = startAt + i * LIVE_SPEED_BUCKET_MS;
@@ -918,6 +926,8 @@ export class UnifiedSpeedLedger {
         buckets[i] = {
           at: bucketAt,
           outputTokens: settled.outputTokens,
+          ...(settled.nativePulse ? { measuredTokens: Math.max(0, settled.outputTokens - settled.nativePulse) } : {}),
+          ...(settled.arrivalTokens ? { arrivalTokens: settled.arrivalTokens } : {}),
           byProvider: { ...settled.byProvider },
           calls: settled.calls,
           callsByProvider: { ...settled.callsByProvider },
@@ -959,7 +969,11 @@ export class UnifiedSpeedLedger {
           }
           if (untimedOutputs !== null) {
             for (const u of untimedOutputs) {
-              if (u.at >= startAt && u.at <= now) pRow.outputWindow += u.output;
+              if (u.at >= startAt && u.at <= now) {
+                pRow.outputWindow += u.output;
+                const bucket = buckets[Math.floor((u.at - startAt) / LIVE_SPEED_BUCKET_MS)];
+                if (bucket && u.output) bucket.arrivalTokens = (bucket.arrivalTokens ?? 0) + u.output;
+              }
             }
           }
         } else {
@@ -979,6 +993,10 @@ export class UnifiedSpeedLedger {
         const endIdx = Math.floor((call.at - startAt) / LIVE_SPEED_BUCKET_MS);
         if (endIdx >= 0 && endIdx < bucketCount) {
           const bucket = buckets[endIdx]!;
+          if (!outputSpans && !untimedOutputs && call.start === null && call.output) {
+            bucket.arrivalTokens = (bucket.arrivalTokens ?? 0) + call.output;
+            if (call.source === "native-log") pendingPulses.set(bucket.at, (pendingPulses.get(bucket.at) ?? 0) + call.output);
+          }
           bucket.calls += 1;
           bucket.callsByProvider[call.provider] = (bucket.callsByProvider[call.provider] ?? 0) + 1;
         }
@@ -1288,7 +1306,11 @@ export class UnifiedSpeedLedger {
       for (const k of Object.keys(bucket.byProvider)) {
         bucket.byProvider[k] = round1(bucket.byProvider[k]!);
       }
-      const rate = bucket.outputTokens / (LIVE_SPEED_BUCKET_MS / 1000);
+      const pulse = pendingPulses.get(bucket.at);
+      if (pulse) {
+        bucket.measuredTokens = Math.max(0, bucket.outputTokens - pulse);
+      }
+      const rate = (bucket.measuredTokens ?? bucket.outputTokens) / (LIVE_SPEED_BUCKET_MS / 1000);
       if (rate > 0 && (!peak || rate > peak.outputPerSec)) {
         peak = { outputPerSec: round1(rate), at: bucket.at };
       }

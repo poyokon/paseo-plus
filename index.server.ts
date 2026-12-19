@@ -1,3 +1,5 @@
+import { registerInsights } from "./server/insights/service";
+import { registerObservatoryStats } from "./server/observatory-stats/service";
 import { botsSettings, DEFAULT_BOTS_SETTINGS } from "./shared/bots";
 import { registerBots } from "./server/bots/service";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
@@ -41,6 +43,8 @@ export default function contribute(server: PluginServerContext) {
   const stopTokenRefresh = server.addHook("agent.turn.after", async () => {
     tokenStats.notifyActivity();
   });
+  const cleanupStats = registerObservatoryStats(server);
+  const cleanupInsights = registerInsights(server);
   const cleanupQuota = registerQuota(server);
   const botSettings = server.registerSettings(botsSettings);
   const cleanupBots = registerBots(server, undefined, {
@@ -77,6 +81,7 @@ export default function contribute(server: PluginServerContext) {
 
   return async () => {
     stopTokenRefresh();
+    await cleanupInsights();
     await fingerprint.close();
     stopBotRouting();
     await cleanupSidebarPending();
@@ -89,6 +94,7 @@ export default function contribute(server: PluginServerContext) {
     await cleanupRichReply();
     await cleanupQuickChoices();
     await cleanupSecretInput();
+    await cleanupStats();
     await cleanupQuota();
     await tokenStats.close();
     await cleanupAutoTitle();

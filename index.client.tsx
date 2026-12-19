@@ -411,6 +411,12 @@ export default function contribute(client: PluginClientContext) {
       openScreen({ screenId: LIVE_SPEED_SCREEN_ID });
     },
   });
+  const removeInsightsCommand = client.addCommandCenterItem({
+    id: "open-insights", title: "打开智能分析", icon: "Sparkles", context: "global",
+    onSelect({ openScreen }) {
+      openScreen({ screenId: LIVE_SPEED_SCREEN_ID, params: { tab: "insights" } });
+    },
+  });
   const removeFingerprintOverviewCommand = client.addCommandCenterItem({
     id: "open-fingerprint-overview",
     title: "打开会话指纹总览",
@@ -554,6 +560,7 @@ export default function contribute(client: PluginClientContext) {
     removeFactorySidebar();
     removeFactoryScreen();
     removeFactoryPanel();
+    removeInsightsCommand();
     removeFingerprintOverviewCommand();
     removeLiveSpeedCommand();
     removeManageBotsCommand();

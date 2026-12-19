@@ -1334,6 +1334,10 @@ export class TokenStatsStore {
     const firstDay = today - length + 1;
     const from = utcDay(firstDay * DAY_MS);
     const previousFirstDay = firstDay - length;
+    const recent = Array.from({ length: 14 }, (_, index): TokenDay => ({
+      day: utcDay((today - 13 + index) * DAY_MS),
+      ...emptyTokenCounts(),
+    }));
     const daily = Array.from({ length }, (_, index): TokenDay => ({
       day: utcDay((firstDay + index) * DAY_MS),
       ...emptyTokenCounts(),
@@ -1374,6 +1378,8 @@ export class TokenStatsStore {
       const { at, source, sessionId, session, model, agent } = entry;
       const day = Math.floor(localHour / 24);
       if (day < previousFirstDay) return;
+      const sparkDay = recent[day - today + 13];
+      if (sparkDay) addTokenCounts(sparkDay, counts);
       if (day < firstDay) {
         addTokenCounts(previous, counts);
         return;
@@ -1609,6 +1615,7 @@ export class TokenStatsStore {
       previous,
       allTime,
       daily,
+      recent,
       hours,
       models: rankedRows(models, 24),
       sources: rankedRows(sources, TOKEN_SOURCES.length),

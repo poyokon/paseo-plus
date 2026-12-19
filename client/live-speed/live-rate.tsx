@@ -1,3 +1,4 @@
+import { gradient } from "../observatory/kit";
 import { Card } from "../ui/primitives";
 import type { PluginTheme } from "@getpaseo/plugin";
 import { Icon } from "@getpaseo/plugin/client/ui";
@@ -90,7 +91,7 @@ function useReducedMotion(): boolean {
   return useSyncExternalStore(subscribeReducedMotion, () => reducedMotion, () => reducedMotion);
 }
 
-function Ping({ size, color, active = true }: { size: number; color: string; active?: boolean }) {
+export function Ping({ size, color, active = true }: { size: number; color: string; active?: boolean }) {
   const reduced = useReducedMotion();
   const running = active && !reduced;
   const value = useRef(new Animated.Value(0)).current;
@@ -149,7 +150,10 @@ const LiveRateChart = memo(function LiveRateChart({
   const [width, setWidth] = useState(0);
   const [pickedMinute, setPickedMinute] = useState<number | null>(null);
 
-  const { buckets, bucketMs, startAt, windowMinutes } = snapshot;
+  const { bucketMs, startAt, windowMinutes } = snapshot;
+  const buckets = useMemo(() => snapshot.buckets.map(bucket => ({
+    ...bucket, outputTokens: bucket.measuredTokens ?? bucket.outputTokens,
+  })), [snapshot.buckets]);
   const count = buckets.length;
   const secPerBucket = bucketMs / 1000;
   const plotWidth = Math.max(0, width - AXIS_WIDTH);
@@ -177,13 +181,15 @@ const LiveRateChart = memo(function LiveRateChart({
     if (!slice.length) return null;
     let tokens = 0;
     let calls = 0;
+    let arrivals = 0;
     for (const bucket of slice) {
       tokens += bucket.outputTokens;
       calls += bucket.calls;
+      arrivals += bucket.arrivalTokens ?? 0;
     }
     return {
       time: formatClock(startAt + pickedMinute * 60_000),
-      avgRate: tokens / 60,
+      avgRate: tokens / 60, arrivals,
       calls,
     };
   }, [pickedMinute, buckets, startAt]);
@@ -210,13 +216,17 @@ const LiveRateChart = memo(function LiveRateChart({
 
         {width > 0 &&
           buckets.map((bucket, index) => {
-            if (bucket.outputTokens <= 0) return null;
+            if (bucket.outputTokens <= 0 && !bucket.arrivalTokens) return null;
             const perSec = bucket.outputTokens / secPerBucket;
             const barHeight = Math.max(2, scaleY(perSec));
             const isLast = index === count - 1;
             return (
-              <View
-                key={bucket.at}
+              <View key={bucket.at} pointerEvents="none" style={StyleSheet.absoluteFill}>
+              {!!bucket.arrivalTokens && <View style={[styles.bar, {
+                left: AXIS_WIDTH + index * colWidth, width: Math.max(2, barWidth),
+                height: height * 0.28, backgroundColor: pink, opacity: 0.35,
+              }]} />}
+              {bucket.outputTokens > 0 && <View
                 style={[
                   styles.bar,
                   {
@@ -225,10 +235,11 @@ const LiveRateChart = memo(function LiveRateChart({
                     height: barHeight,
                   },
                   isLast
-                    ? { backgroundColor: orange, opacity: 1 }
+                    ? gradient(theme, ["pink", "orange", "amber"], { angle: 180 })
                     : { backgroundColor: orange, opacity: 0.3 + 0.7 * (index / Math.max(1, count)) },
                 ]}
-              />
+              />}
+              </View>
             );
           })}
 
@@ -282,11 +293,14 @@ const LiveRateChart = memo(function LiveRateChart({
         <Text style={[styles.timeNow, { color: mutedColor }]}>现在</Text>
       </View>
 
+      {buckets.some(bucket => bucket.arrivalTokens) && <Text style={{ fontSize: 12, color: mutedColor }}>
+        半透明柱标记整轮输出到达，不计入速率和峰值
+      </Text>}
       {pickedSummary && (
         <Text style={[styles.pickedText, styles.tabular, { color: theme.colors.foreground }]}>
           {pickedSummary.time} 这一分钟 ·{" "}
           <Text style={[styles.pickedRate, { color: orangeText }]}>{formatRate(pickedSummary.avgRate)} tok/s</Text> ·{" "}
-          {pickedSummary.calls} 次调用
+          {pickedSummary.calls} 次调用{pickedSummary.arrivals ? " · 无时长输出 " + formatTokens(pickedSummary.arrivals) : ""}
         </Text>
       )}
     </View>

@@ -1,5 +1,16 @@
-import { Button, Card, Notice, SegmentedControl } from "../ui/primitives";
-import { dashboardLayout } from "./layout";
+import { InsightsPanel } from "../insights/panel";
+import { previewThemes, sampleQuota, sampleStats, sampleTokens } from "../observatory/preview";
+import { BOTS_PREVIEW_SERVER_ID } from "../../shared/bots";
+import { Button, Card, Notice } from "../ui/primitives";
+import { useQuery } from "@tanstack/react-query";
+import { getStats, mergeStats } from "../../shared/observatory-stats";
+import { currentReading } from "../../shared/quota";
+import { StatsBoard, type SessionScopeTarget } from "../observatory/stats-board";
+import { StatsBreakdown, type BreakdownDimension } from "../observatory/stats-breakdown";
+import { StatsCompare } from "../observatory/stats-compare";
+import { GlassPill, StatsHeader } from "../observatory/stats-common";
+import { gradient, IconButton, Sheet } from "../observatory/kit";
+import { dashboardLayout, dashboardTabs, dashboardTab, type DashboardTab } from "./layout";
 import type { PluginTheme } from "@getpaseo/plugin";
 import { type PluginScreenProps, useRpc, useSubscription } from "@getpaseo/plugin/client";
 import { Icon, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
@@ -10,11 +21,11 @@ import {
   type LiveSpeedSnapshot, type LiveSpeedWindow,
 } from "../../shared/live-speed";
 import { readQuotaRpc, type QuotaSnapshot } from "../../shared/quota";
-import { TOKEN_STATS_RANGES, readTokenStatsRpc, tokenTotal, type TokenStatsRange, type TokenStatsSnapshot } from "../../shared/token-stats";
+import { readTokenStatsRpc, tokenTotal, type TokenStatsRange, type TokenStatsSnapshot } from "../../shared/token-stats";
 import { FingerprintOverviewTab } from "../fingerprint/overview-tab";
-import { withAlpha } from "./format";
+
 import { LiveRateCard } from "./live-rate";
-import { createLiveSpeedPalette, hueColor, type HueName } from "./palette";
+import { hueColor, type HueName } from "./palette";
 import { QuotaCard } from "./quota-card";
 import {
   BackfillProgress, BreakdownCard, CoverageFooter, DailyTrendCard, HeroSummaryCard, HoursAndRecordsCard,
@@ -22,8 +33,6 @@ import {
 } from "./token-sections";
 
 const HAIRLINE = Platform.OS === "web" ? 1 : StyleSheet.hairlineWidth;
-const CONTROL_HEIGHT = Platform.OS === "android" ? 40 : 32;
-const HEADER_MIN_HEIGHT = Math.max(CONTROL_HEIGHT, 36);
 const RESET_CONFIRM_MS = 3_000;
 const REFRESH_FEEDBACK_MS = 2_500;
 type Colors = PluginTheme["colors"];
@@ -90,24 +99,46 @@ type TokenRangeEntry = {
 type TokenRangeCache = Partial<Record<TokenStatsRange, TokenRangeEntry>>;
 const errorMessage = (error: unknown) => error instanceof Error ? error.message : String(error);
 
-type DashboardTab = "tokens" | "fingerprint";
-
 export function LiveSpeedScreen(props: PluginScreenProps) {
   return <LiveSpeedDashboard key={props.host.id} {...props} />;
 }
 
-function LiveSpeedDashboard({ theme, layout, navigation, params }: PluginScreenProps) {
-  const requestedTab: DashboardTab = params?.tab === "fingerprint" ? "fingerprint" : "tokens";
+function LiveSpeedDashboard({ host, theme: hostTheme, layout, navigation, params }: PluginScreenProps) {
+  const search = (globalThis as { location?: { search?: string } }).location?.search;
+  const requestedTab = dashboardTab(params?.tab, search);
   const [activeTab, setActiveTab] = useState<DashboardTab>(requestedTab);
+  const [example, setExample] = useState<keyof typeof previewThemes | null>(null);
+  const canPreview = host.id === BOTS_PREVIEW_SERVER_ID && activeTab !== "fingerprint";
+  const demo = canPreview && example;
+  const theme = demo ? previewThemes[demo] : hostTheme;
   const [range, setRange] = useState<TokenStatsRange>("7d");
+  const [dimension, setDimension] = useState<BreakdownDimension>("models");
+  const [scope, setScope] = useState<SessionScopeTarget | null>(null);
+  const getExecutionStats = useRpc(getStats);
+  const timeZone = localTimeZone();
+  const utcOffsetMinutes = -new Date().getTimezoneOffset();
+  const forceWalk = useRef(false);
+  const execution = useQuery({
+    queryKey: ["paseo-plus", "execution-stats", host.id, range, timeZone, utcOffsetMinutes],
+    enabled: activeTab !== "insights" && activeTab !== "fingerprint" && activeTab !== "tokens",
+    queryFn: async () => {
+      const forceRefresh = forceWalk.current;
+      forceWalk.current = false;
+      return mergeStats(undefined, await getExecutionStats({ range, timeZone, utcOffsetMinutes, forceRefresh }));
+    },
+    refetchInterval: 30_000, retry: false,
+  });
   const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
   const [windowMinutes, setWindowMinutes] = useState<LiveSpeedWindow>(30);
   const [snapshot, setSnapshot] = useState<LiveSpeedSnapshot | null>(null);
   const tokenCacheRef = useRef<TokenRangeCache>({});
   const [tokenCache, setTokenCache] = useState(tokenCacheRef.current);
   const tokenEntry = tokenCache[range];
-  const tokenStats = tokenEntry?.snapshot ?? null;
-  const [quota, setQuota] = useState<QuotaSnapshot | null>(null);
+  const tokenStats = useMemo(() => tokenEntry?.snapshot && demo ? sampleTokens(tokenEntry.snapshot)
+    : tokenEntry?.snapshot ?? null, [tokenEntry?.snapshot, demo]);
+  const stats = useMemo(() => execution.data && demo ? sampleStats(execution.data) : execution.data, [demo, execution.data]);
+  const [reading, setQuota] = useState<QuotaSnapshot | null>(null);
+  const quota = useMemo(() => demo ? sampleQuota(Date.now()) : reading, [demo, reading]);
   const [quotaLoading, setQuotaLoading] = useState(false);
   const [contentWidth, setContentWidth] = useState(0);
   const [resetting, setResetting] = useState(false);
@@ -127,13 +158,11 @@ function LiveSpeedDashboard({ theme, layout, navigation, params }: PluginScreenP
   const quotaReqIdRef = useRef(0);
   const feedbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const resetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const [prevParamTab, setPrevParamTab] = useState(params?.tab);
+  const [prevParamTab, setPrevParamTab] = useState(requestedTab);
 
-  if (params?.tab !== prevParamTab) {
-    setPrevParamTab(params?.tab);
-    if (params?.tab === "fingerprint" || params?.tab === "tokens") {
-      setActiveTab(params.tab);
-    }
+  if (requestedTab !== prevParamTab) {
+    setPrevParamTab(requestedTab);
+    setActiveTab(requestedTab);
   }
 
   useEffect(() => {
@@ -228,8 +257,8 @@ function LiveSpeedDashboard({ theme, layout, navigation, params }: PluginScreenP
   const subInput = useMemo(() => ({ windowMinutes }), [windowMinutes]);
   const subState = useSubscription(watchLiveSpeedSubscription, subInput, setSnapshot);
 
-  const palette = createLiveSpeedPalette(theme);
-  const { dark, accent } = palette;
+
+
   const padding = layout.compact ? 16 : 24;
   const { wide, compact: compactStats } = dashboardLayout(contentWidth, layout.compact);
 
@@ -306,107 +335,90 @@ function LiveSpeedDashboard({ theme, layout, navigation, params }: PluginScreenP
   const refreshing = refreshPhase !== "idle";
   const confirmingReset = resetDeadline > 0;
 
+  const statsProps = {
+    theme, compact: layout.compact || contentWidth < 850, stats, loading: execution.isFetching,
+    error: execution.error?.message, range, onRange: setRange,
+    onRefresh: () => {
+      forceWalk.current = true;
+      void execution.refetch();
+      if (activeTab === "board") void handleRefreshAll();
+    },
+  };
+  const showTab = (next: DashboardTab) => {
+    setActiveTab(next);
+    scrollRef.current?.scrollTo({ y: 0, animated: false });
+  };
+  const toTokens = () => showTab("tokens");
+  const tightest = quota?.accounts.flatMap(account => account.windows.map(item => ({
+    item, source: account.source, current: !quota.error && currentReading(account, item, Date.now()),
+  }))).filter(entry => entry.item.usedPct !== null).sort((a, b) => Number(b.current) - Number(a.current)
+    || Number(b.item.alarm) - Number(a.item.alarm) || b.item.usedPct! - a.item.usedPct!)[0];
+  const scopes = execution.data?.scopes.filter(entry => entry.scope === scope) ?? [];
   return (
     <ScrollView ref={scrollRef} style={[styles.flex, { backgroundColor: colors.surface0 }]}
       contentContainerStyle={[styles.scrollContent, styles.gap14, { padding, paddingBottom: padding + 20 }]}>
       <View onLayout={({ nativeEvent }) => setContentWidth(Math.round(nativeEvent.layout.width))} style={styles.screenContent}>
-        <View
-          style={[
-            styles.header,
-            compactStats ? styles.compactHeader : styles.rowCenter,
-          ]}
-        >
-          <View style={styles.shrink}>
-            <View style={[styles.rowCenter, styles.gap8]}>
-              <Icon name={activeTab === "fingerprint" ? "Fingerprint" : "Gauge"} size={20} color={accent} />
-              <Text style={[styles.heavy, foreground, { fontSize: layout.compact ? 18 : 22 }]} numberOfLines={1}>
-                {activeTab === "fingerprint" ? "会话指纹" : "Token 与速度"}
-              </Text>
-            </View>
-          </View>
-          {activeTab === "tokens" && (
-            <View style={styles.controls}>
-              <SegmentedControl<TokenStatsRange> theme={theme} options={TOKEN_STATS_RANGES.map(item => [item, `${item.slice(0, -1)} 天`] as const)}
-                value={range} onChange={setRange} />
-              <Button theme={theme} size="sm" variant="ghost"
-                label={refreshing ? "刷新中…" : "刷新"}
-                accessibilityLabel="刷新统计与额度"
-                icon="RefreshCw"
-                disabled={refreshing}
-                busy={refreshing}
-                onPress={handleRefreshAll}
-              />
-              {updatedAt !== null && !compactStats && (
-                <View style={[styles.rowCenter, styles.gap4]}>
-                  <Icon name="Check" size={14} color={palette.positive} />
-                  <Text accessibilityLiveRegion="polite" style={[styles.text12, styles.semibold, { color: palette.positive }]}>
-                    已更新 {new Date(updatedAt).toLocaleTimeString("zh-CN", { hour12: false })}
-                  </Text>
-                </View>
-              )}
-              {tokenStats && tokenEntry?.request && !tokenEntry.request.force && (
-                <Text accessibilityLiveRegion="polite" style={[styles.text12, muted]}>同步中…</Text>
-              )}
-            </View>
-          )}
-        </View>
-
-        <View
-          accessibilityRole="tablist"
-          style={[
-            styles.segments,
-            styles.tabs,
-            compactStats && styles.tabsCompact,
-            styles.border,
-            { borderColor: colors.border, backgroundColor: colors.surface2 },
-          ]}
-        >
-          {(
-            [
-              { key: "tokens", label: "Token 与速度", icon: "Gauge" as IconName },
-              { key: "fingerprint", label: "会话指纹", icon: "Fingerprint" as IconName },
-            ] as const
-          ).map((item) => {
-            const selected = activeTab === item.key;
-            return (
-              <Pressable
-                key={item.key}
-                accessibilityRole="tab"
-                accessibilityState={{ selected }}
-                onPress={() => setActiveTab(item.key)}
-                style={({ pressed }) => [
-                  styles.control,
-                  styles.tab,
-                  compactStats && styles.tabCompact,
-                  styles.rowCenter,
-                  styles.gap6,
-                  {
-                    backgroundColor: selected ? colors.surface0 : "transparent",
-                    opacity: pressed ? 0.72 : 1,
-                  },
-                ]}
-              >
-                <Icon name={item.icon} size={14} color={selected ? accent : colors.foregroundMuted} />
-                <Text
-                  numberOfLines={1}
-                  style={[
-                    styles.text12, styles.shrink, styles.semibold,
-                    { color: selected ? colors.foreground : colors.foregroundMuted },
-                  ]}
-                >
-                  {item.label}
-                </Text>
-              </Pressable>
-            );
+        <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ flexGrow: 0 }}
+          contentContainerStyle={{ gap: 4, alignItems: "center" }} accessibilityRole="tablist">
+          {dashboardTabs.map(({ key, label, icon, stops }) => {
+            const selected = activeTab === key;
+            return <Pressable key={key} accessibilityRole="tab" accessibilityState={{ selected }} aria-selected={selected}
+              accessibilityLabel={label} onPress={() => showTab(key)}
+              style={({ pressed }) => [styles.rowCenter, { gap: compactStats ? 3 : 6 },
+                { borderRadius: 24, paddingHorizontal: compactStats ? 5 : 16, minHeight: 38, opacity: pressed ? 0.75 : 1 },
+                selected && gradient(theme, stops), key === "insights" && (selected ? { boxShadow: "0 2px 10px #10b98166" } : { backgroundColor: "#10b98119" })]}>
+              <Icon name={icon} size={compactStats ? 14 : 16} color={selected ? "#ffffff" : stops[0]} />
+              <Text numberOfLines={1} style={{ fontWeight: "700", fontSize: compactStats ? 13 : 14, color: selected ? "#ffffff" : colors.foreground }}>{label}</Text>
+            </Pressable>;
           })}
-        </View>
-
-        {activeTab === "fingerprint" ? (
+        </ScrollView>
+        {canPreview && <View style={[styles.rowCenter, styles.gap8, { flexWrap: "wrap" }]}>
+          <Text style={[muted, styles.text12]}>{demo ? "示例数据" : "隔离预览"}</Text>
+          {(["light", "dark"] as const).map(mode => <Button key={mode} theme={theme} size="sm" variant="ghost"
+            label={mode === "light" ? "浅色示例" : "深色示例"} onPress={() => setExample(mode)} />)}
+          {demo && <Button theme={theme} size="sm" variant="ghost" label="退出" onPress={() => setExample(null)} />}
+        </View>}
+        {activeTab === "board" ? (
+          <SectionErrorBoundary theme={theme} sectionName="看板">
+            <StatsBoard {...statsProps} onOpenAgent={openAgent} onOpenScope={setScope}
+              onOpenBreakdown={() => { setDimension("models"); showTab("breakdown"); }}
+              tokens={tokenStats ? { today: tokenStats.daily.at(-1) ? tokenTotal(tokenStats.daily.at(-1)!) : 0, onOpen: toTokens } : undefined}
+              quota={tightest && <GlassPill label={tightest.source + (tightest.current ? " 额度" : " 旧读数")}
+                value={Math.round(tightest.item.usedPct!) + "%"} icon="Gauge" onPress={toTokens} />} />
+            <Sheet title="会话状态 · 最多显示 40 个" open={scope !== null} onClose={() => setScope(null)}>
+              {scopes.length === 0 && <Text style={muted}>暂无匹配会话</Text>}
+              {scopes.map(entry => <Pressable key={entry.id} accessibilityRole="button"
+                onPress={() => { setScope(null); openAgent(entry.id); }}>
+                <Text style={[foreground, { paddingVertical: 10 }]}>{entry.title}</Text>
+              </Pressable>)}
+            </Sheet>
+          </SectionErrorBoundary>
+        ) : activeTab === "breakdown" ? (
+          <SectionErrorBoundary theme={theme} sectionName="明细">
+            <StatsBreakdown {...statsProps} dimension={dimension} onDimension={setDimension} />
+          </SectionErrorBoundary>
+        ) : activeTab === "compare" ? (
+          <SectionErrorBoundary theme={theme} sectionName="横评"><StatsCompare {...statsProps} /></SectionErrorBoundary>
+        ) : activeTab === "insights" ? (
+          <SectionErrorBoundary theme={theme} sectionName="智能分析">
+            <InsightsPanel host={host.id} theme={theme} wide={wide} preview={canPreview} openAgent={openAgent}
+              top={() => scrollRef.current?.scrollTo({ y: 0, animated: false })} />
+          </SectionErrorBoundary>
+        ) : activeTab === "fingerprint" ? (
           <SectionErrorBoundary sectionName="会话指纹总览" theme={theme}>
             <FingerprintOverviewTab theme={theme} twoColumns={contentWidth >= 960} />
           </SectionErrorBoundary>
         ) : (
           <>
+        <StatsHeader theme={theme} compact={compactStats} range={range} onRange={setRange}
+          onRefresh={handleRefreshAll} loading={refreshing} generatedAt={tokenStats ? new Date(updatedAt ?? tokenStats.generatedAt).toISOString() : undefined}
+          extra={<IconButton theme={theme} icon="SlidersHorizontal" size="sm" label="实时诊断与校准" onPress={() => setDiagnosticsOpen(true)} />}
+          infoTitle="Token 与速度统计口径" info={[
+            "按设备时区汇总本机 CLI 日志。总量含缓存读写与新输入，输出含日志报告的思考 Token。环比取上一等长周期。",
+            "实时值汇总流式估测与净解码速率。空闲时归零。半透明脉冲代表缺少时长的整轮输出，不计入速率和峰值。",
+            "额度由 Paseo 提供。进度条刻度表示已过时间占比，超前超过一个百分点时发光。短窗按近期速率，长窗按本期节奏预测。",
+            "读取失败或读数超过 15 分钟后停用告警。虚线仅为估算，实际额度以服务商为准。",
+          ]} />
         {errors.map((message) => message && <Notice key={message} theme={theme} message={message} tone="danger" />)}
 
         {!tokenStats && (!tokenError || tokenEntry?.request) && <SkeletonOverview colors={colors} compact={compactStats} />}
@@ -485,14 +497,7 @@ function LiveSpeedDashboard({ theme, layout, navigation, params }: PluginScreenP
             <CoverageFooter theme={theme} tokenStats={tokenStats} />
           </SectionErrorBoundary>
         )}
-        <Card theme={theme} compact={compactStats} style={styles.diagnosticsCard}>
-          <Pressable accessibilityRole="button" accessibilityState={{ expanded: diagnosticsOpen }}
-            onPress={() => setDiagnosticsOpen((open) => !open)}
-            style={({ pressed }) => [styles.rowCenter, styles.spread, styles.control, styles.gap8, { opacity: pressed ? 0.7 : 1 }]}>
-            <Text style={[styles.text13, styles.bold, foreground]}>诊断与口径说明</Text>
-            <Icon name={diagnosticsOpen ? "ChevronUp" : "ChevronDown"} size={16} color={colors.foregroundMuted} />
-          </Pressable>
-          {diagnosticsOpen && (
+        <Sheet title="实时诊断与校准" open={diagnosticsOpen} onClose={() => setDiagnosticsOpen(false)}>
             <View style={[styles.gap8, styles.diagnosticsBody, { borderTopColor: colors.border }]}>
               <Text style={[styles.text12, muted]}>
                 Token 统计以本机 CLI 日志为准。输入含缓存，输出含日志上报的思考 Token；实时流速汇总当前运行中会话的实时流与净解码速度，全部空闲时归零。
@@ -514,8 +519,7 @@ function LiveSpeedDashboard({ theme, layout, navigation, params }: PluginScreenP
                   busy={resetting} onPress={() => void handleReset()} />
               </View>
             </View>
-          )}
-        </Card>
+        </Sheet>
           </>
         )}
       </View>
@@ -545,20 +549,10 @@ const styles = StyleSheet.create({
   tabular: { fontVariant: ["tabular-nums"] },
   scrollContent: { maxWidth: 1180, width: "100%", alignSelf: "center" },
   screenContent: { gap: 14, width: "100%" },
-  header: { flexWrap: "wrap", justifyContent: "space-between", gap: 10, minHeight: HEADER_MIN_HEIGHT },
-  compactHeader: { flexDirection: "column", alignItems: "flex-start" },
-  controls: { flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 8 },
-  control: { minHeight: CONTROL_HEIGHT },
-  segments: { flexDirection: "row" },
-  tabs: { alignSelf: "flex-start", gap: 4, padding: 3, borderRadius: 10 },
-  tabsCompact: { alignSelf: "stretch" },
-  tab: { alignItems: "center", justifyContent: "center", paddingHorizontal: 14, borderRadius: 8 },
-  tabCompact: { flex: 1, minWidth: 0, paddingHorizontal: 4 },
   smallCard: { borderRadius: 14, padding: 14 },
   skeletonCard: { gap: 10 },
   placeholder: { borderRadius: 5 },
   pair: { gap: 14, alignItems: "stretch" },
-  diagnosticsCard: { paddingVertical: 0, gap: 0 },
   diagnosticsBody: { paddingBottom: 14, paddingTop: 10, borderTopWidth: HAIRLINE },
   diagnosticsActions: { flexDirection: "row", paddingTop: 4 },
 });

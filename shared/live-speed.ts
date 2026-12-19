@@ -20,6 +20,8 @@ export type LiveSpeedWaiting = z.infer<typeof LiveSpeedWaitingSchema>;
 export const LiveSpeedBucketSchema = z.object({
   at: nonNegInt,
   outputTokens: nonNegNumber,
+  measuredTokens: nonNegNumber.optional(),
+  arrivalTokens: nonNegNumber.optional(),
   byProvider: z.record(z.string(), nonNegNumber),
   calls: nonNegInt,
   callsByProvider: z.record(z.string(), nonNegInt),
