@@ -153,6 +153,7 @@ function classifyRun(run: FactoryRun): ConversationNotificationEvent | null {
     return "blocked";
   }
   if (run.status === "interrupted") {
+    if (run.recoveryPending && run.events.at(-1)?.kind === "run_interrupted") return null;
     return isUserPaused(run) ? null : "blocked";
   }
   if (run.phase === "review" && run.status === "ready") {

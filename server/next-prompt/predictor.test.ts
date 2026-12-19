@@ -930,3 +930,17 @@ test("plain Antigravity probe applies effort and cleans its isolated conversatio
   await assert.rejects(access(request.cwd), { code: "ENOENT" });
   await assert.rejects(access(brain), { code: "ENOENT" });
 });
+
+test("factory updates skip automatic predictions but allow explicit requests", async t => {
+  const fetch = t.mock.method(globalThis, "fetch", async () => chatResponse());
+  const paseo = fakePaseo(async () => page([
+    entry("current", "user_message", "[软件工厂｜阻塞] runId=abc (v10)"),
+    entry("current", "assistant_message", "Checking"),
+  ]));
+  const plugin = startPlugin(paseo, directAutomaticSettings);
+  t.after(plugin.cleanup);
+  assert.deepEqual(await plugin.refresh({ auto: true, turnId: "current" }), { ok: false, error: null });
+  assert.equal(fetch.mock.callCount(), 0);
+  await plugin.refresh({ auto: false });
+  assert.equal(fetch.mock.callCount(), 1);
+});

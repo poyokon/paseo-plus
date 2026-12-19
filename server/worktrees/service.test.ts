@@ -341,7 +341,12 @@ test("list supports local-only mode, skips false main-file blockers, and bounds 
   assert.ok(mainRow && !mainRow.blockers.includes("无法核验本地文件"));
   assert.equal(topicRow?.merge, "unknown");
 
-  const timedOut = await manager.list(f.paseo, { includeRemote: true, remoteTimeoutMs: 25 });
+  const [timedOut, duplicate] = await Promise.all([
+    manager.list(f.paseo, { includeRemote: true, remoteTimeoutMs: 25 }),
+    manager.list(f.paseo, { includeRemote: true, remoteTimeoutMs: 25 }),
+  ]);
+  assert.deepEqual(timedOut, duplicate);
+  assert.notEqual(timedOut.rows, duplicate.rows);
   assert.equal(remoteCalls, 1);
   assert.ok(timedOut.warnings.some((warning) => warning.includes("超时")));
   assert.equal(timedOut.rows.find((item) => item.path === topic.path)?.merge, "unknown");

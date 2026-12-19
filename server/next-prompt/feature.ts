@@ -31,7 +31,7 @@ const EXCLUDED_LABELS = [
 ];
 const AUTO_DEBOUNCE_MS = 1_500;
 const CANCELED = { ok: false, error: null } satisfies RefreshResult;
-type SkipReason = "settings-invalid" | "settings-disabled" | "no-recent" | "agent-ineligible" | "agent-busy"
+type SkipReason = "factory-notification" | "settings-invalid" | "settings-disabled" | "no-recent" | "agent-ineligible" | "agent-busy"
   | "excluded-label" | "background-work" | "active-child" | "no-assistant-reply" | "canceled" | "preflight-error";
 
 function trace(fields: Record<string, string | number | boolean | null | undefined>): void {
@@ -138,6 +138,8 @@ export function registerNextPrompt(
 
       const snapshot = recent.agent;
       if (automatic) {
+        const latest = recent.messages.findLast(message => message.role === "user");
+        if (latest?.text.startsWith("[软件工厂｜")) return skip("factory-notification");
         if (!snapshot || snapshot.archivedAt || snapshot.status === "closed" || snapshot.background || snapshot.internal) {
           return skip("agent-ineligible");
         }

@@ -80,6 +80,15 @@ export interface RecoveryHost {
   ): Promise<TurnOutcome | null>;
 }
 
+class BusyPeerError extends Error {
+  readonly agentId: string;
+
+  constructor(id: string) {
+    super(`原会话 ${id} 仍在运行或等待权限，且无法唯一关联本轮，请先检查原会话`);
+    this.agentId = id;
+  }
+}
+
 export function holdForRecovery(host: Pick<RecoveryHost, "now">, run: FactoryRun, reason: string): FactoryRun {
   const detail = `执行恢复暂缓：${reason}`;
   if (run.recoveryPending && run.status === "interrupted" && run.lastError === detail) return run;
@@ -95,6 +104,40 @@ export function holdForRecovery(host: Pick<RecoveryHost, "now">, run: FactoryRun
   };
 }
 
+const inventories = new WeakMap<PaseoApi, Promise<Map<string, AgentSnapshot>>>();
+
+export function recoveryInventory(paseo: PaseoApi): Promise<Map<string, AgentSnapshot>> {
+  const current = inventories.get(paseo);
+  if (current) return current;
+  const request = new Promise<void>(resolve => setTimeout(resolve, 12)).then(() => {
+    inventories.delete(paseo);
+    return listRecoveryAgents(paseo);
+  });
+  inventories.set(paseo, request);
+  return request;
+}
+
+async function listRecoveryAgents(paseo: PaseoApi) {
+  const listedById = new Map<string, AgentSnapshot>();
+  const cursors = new Set<string>();
+  let cursor: string | undefined;
+  do {
+    const listed = await paseo.agents.list({
+      filter: { includeBackground: true, includeArchived: true },
+      page: { limit: 100, cursor },
+    });
+    for (const { agent } of listed.entries) {
+      listedById.set(agent.id, agent);
+    }
+    if (!listed.pageInfo.hasMore) break;
+    cursor = listed.pageInfo.nextCursor ?? undefined;
+    if (!cursor || cursors.has(cursor)) throw new Error("原岗位列表不完整，请检查任务会话");
+    cursors.add(cursor);
+  } while (cursor);
+
+  return listedById;
+}
+
 export async function inspectRecoveryAgents(
   host: Pick<RecoveryHost, "runs">,
   run: FactoryRun,
@@ -107,30 +150,16 @@ export async function inspectRecoveryAgents(
   if (execution) known.add(execution.agentId);
   const workspaces = new Set(repos.map((repo) => repo.workspaceId));
   const isolatedDirectories = new Set(repos.filter((repo) => repo.worktreeIsolated === true).map((repo) => repo.cwd));
-  const listedById = new Map<string, AgentSnapshot>();
-  const cursors = new Set<string>();
-  let cursor: string | undefined;
-  do {
-    const listed = await paseo.agents.list({
-      filter: { includeBackground: true, includeArchived: true },
-      page: { limit: 100, cursor },
-    });
-    for (const { agent } of listed.entries) {
-      listedById.set(agent.id, agent);
-      if (
-        agent.labels?.[FACTORY_RUN_LABEL] === run.id ||
-        workspaces.has(agent.workspaceId ?? "") ||
-        isolatedDirectories.has(agent.cwd)
-      ) {
-        known.add(agent.id);
-      }
+  const listedById = await recoveryInventory(paseo);
+  for (const agent of listedById.values()) {
+    if (
+      agent.labels?.[FACTORY_RUN_LABEL] === run.id ||
+      workspaces.has(agent.workspaceId ?? "") ||
+      isolatedDirectories.has(agent.cwd)
+    ) {
+      known.add(agent.id);
     }
-    if (!listed.pageInfo.hasMore) break;
-    cursor = listed.pageInfo.nextCursor ?? undefined;
-    if (!cursor || cursors.has(cursor)) throw new Error("原岗位列表不完整，请检查任务会话");
-    cursors.add(cursor);
-  } while (cursor);
-
+  }
   let active: AgentHandle | null = null;
   let originalIdle: AgentHandle | null = null;
   let completed: AgentSnapshot | null = null;
@@ -187,7 +216,7 @@ export async function inspectRecoveryAgents(
         ownedExecution.agentId !== id ||
         !matchesSlot(snapshot, id, run, ownedExecution.slot)
       ) {
-        throw new Error(`原会话 ${id} 仍在运行或等待权限，且无法唯一关联本轮，请先检查原会话`);
+        throw new BusyPeerError(id);
       }
       active = handle;
     } else if (!["idle", "closed", "error"].includes(snapshot.status)) {
@@ -278,6 +307,7 @@ export async function recoverExecution(
   paseo: PaseoApi,
   control?: FactoryControlRunInput,
   incomingReceipt = false,
+  onBusyPeer?: (agentId: string, revision: number) => void,
 ): Promise<FactoryRun> {
   try {
     const inspected = await host.raceWithAbort(
@@ -376,7 +406,10 @@ export async function recoverExecution(
     return host.publishRunChange(run, next);
   } catch (error) {
     host.assertOpen();
-    return host.commitRun(holdForRecovery(host, run, formatError(error)));
+    const held = await host.commitRun(holdForRecovery(host, run, formatError(error)));
+    if (error instanceof BusyPeerError && !control && !incomingReceipt && run.slotExecution &&
+        error.agentId !== run.slotExecution.agentId) onBusyPeer?.(error.agentId, held.revision);
+    return held;
   }
 }
 
