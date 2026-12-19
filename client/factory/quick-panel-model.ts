@@ -1,7 +1,9 @@
 import {
   factoryCanPreserveChanges,
+  getRunRepos,
   isFactoryTerminalPhase,
   isFactoryWaitingRun,
+  isMultiRepoRun,
   type FactoryControlAction,
   type FactoryDeliveryMode,
   type FactoryRun,
@@ -12,6 +14,9 @@ import type { FactoryPanelSpec } from "../../shared/factory-panel";
 import {
   FACTORY_CONTINUE_LABEL,
   batchSkipLabel,
+  canRecoverRemoteDelivery,
+  deliveryPresentation,
+  isTerminalRun,
   newestRunsFirst,
   runStatusBadge,
   runTitle,
@@ -40,12 +45,16 @@ export type QuickPanelRowModel = {
   canAccept: boolean;
   acceptMode: FactoryDeliveryMode;
   acceptLabel: string;
+  canSyncPrStatus: boolean;
+  canConfirmExternalMerge: boolean;
+  canConfirmExternalClose: boolean;
   canApprovePlan: boolean;
   hasPlanQuestions: boolean;
   canResume: boolean;
   resumeAction: FactoryControlAction | null;
   resumeLabel: string | null;
   canDiscard: boolean;
+  canDiscardDirectly: boolean;
   canArchive: boolean;
   worktreeLabel: string | null;
   worktreeSafe: boolean;
@@ -174,11 +183,35 @@ export function buildQuickPanelRow(
   const inReviewReady = !run.archivedAt && run.phase === "review" && run.status === "ready";
   const verificationBlockReason = inReviewReady ? getVerificationBlockReason(run) : null;
   const isRemoteAuto = run.remoteActivity === "automatic";
+  const canRecover = canRecoverRemoteDelivery(run);
+  const receiptsByProject = new Map(run.delivery?.repos?.map((receipt) => [receipt.projectId, receipt]));
+  const multiRepo = isMultiRepoRun(run);
+  const prNumbers = multiRepo
+    ? getRunRepos(run)
+        .filter((repo) => !receiptsByProject.get(repo.projectId)?.skipped)
+        .map((repo) => receiptsByProject.get(repo.projectId)?.prNumber ?? repo.prNumber)
+    : [run.delivery?.prNumber ?? run.prNumber];
+  const intents = (run.remoteDelivery ?? []).filter((intent) => !receiptsByProject.get(intent.projectId)?.skipped);
+  const hasLinkedPr = prNumbers.some((number) => typeof number === "number") ||
+    intents.some((intent) => typeof intent.prNumber === "number");
+  const requiredPrNumbers = run.remoteDelivery?.length
+    ? intents.map((intent) => intent.prNumber)
+    : prNumbers;
+  const allPrsKnown = requiredPrNumbers.length > 0 && requiredPrNumbers.every((number) => typeof number === "number");
+  const canSyncPrStatus =
+    !run.archivedAt && !isTerminalRun(run) && run.executionKind !== "ops-local" && !run.remoteActivity &&
+    (canRecover || (inReviewReady && hasLinkedPr));
+  const canConfirmExternalMerge = canSyncPrStatus && allPrsKnown;
+  const canConfirmExternalClose = canConfirmExternalMerge &&
+    (canRecover || (run.delivery?.prState === "closed" && !run.delivery.merged));
   const canAccept =
     inReviewReady &&
     !run.recoveryPending &&
-    !isRemoteAuto &&
-    verificationBlockReason === null;
+    !run.remoteActivity &&
+    verificationBlockReason === null &&
+    deliveryPresentation(run) === null &&
+    !canRecover &&
+    !hasLinkedPr;
   const acceptMode: FactoryDeliveryMode =
     run.executionKind === "ops-local" ? "complete-report" : "keep-branch";
   const acceptLabel = run.executionKind === "ops-local" ? "验收完成" : "验收保留分支";
@@ -205,7 +238,8 @@ export function buildQuickPanelRow(
         ? "保留改动继续"
         : FACTORY_CONTINUE_LABEL;
 
-  const canDiscard = isFactoryWaitingRun(run) && !isRemoteAuto;
+  const canDiscard = isFactoryWaitingRun(run) && !run.remoteActivity;
+  const canDiscardDirectly = canDiscard && (canRecover || safety?.skipReason === "active_remote_step");
   const canArchive = !run.archivedAt && isFactoryTerminalPhase(run.phase);
   const safetyInfo = describeWorktreeSafety(safety);
 
@@ -225,12 +259,16 @@ export function buildQuickPanelRow(
     canAccept,
     acceptMode,
     acceptLabel,
+    canSyncPrStatus,
+    canConfirmExternalMerge,
+    canConfirmExternalClose,
     canApprovePlan,
     hasPlanQuestions,
     canResume,
     resumeAction,
     resumeLabel,
     canDiscard,
+    canDiscardDirectly,
     canArchive,
     worktreeLabel: safetyInfo.label,
     worktreeSafe: safetyInfo.safe,

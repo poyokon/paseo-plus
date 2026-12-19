@@ -189,9 +189,44 @@ export function FactoryQuickPanel({ agentId, workspaceId, spec, theme }: Factory
     });
   }
 
+  function handleSyncPrStatus(item: QuickPanelRowModel) {
+    if (!item.canSyncPrStatus || feed.isRunBusy(item.runId)) return;
+    void runAction(`sync-pr:${item.runId}`, "刷新 PR 状态失败", async () => {
+      const result = await feed.syncPrStatus({ runId: item.runId });
+      return {
+        tone: "info",
+        message: result.summary || `已刷新「${item.title}」的 PR 状态`,
+      };
+    });
+  }
+
+  function handleCloseExternalPr(item: QuickPanelRowModel, outcome: "merged" | "closed") {
+    const allowed = outcome === "merged" ? item.canConfirmExternalMerge : item.canConfirmExternalClose;
+    if (!allowed || feed.isRunBusy(item.runId)) return;
+    const label = outcome === "merged" ? "外部合并" : "外部关闭";
+    void runAction(`close-pr:${item.runId}`, `确认${label}失败`, async () => {
+      await feed.closeExternalPr({ runId: item.runId, expectedRevision: item.run.revision, outcome });
+      return {
+        tone: "success",
+        message: `已确认${label}「${item.title}」`,
+      };
+    });
+  }
+
   function handleDiscardOne(item: QuickPanelRowModel) {
-    if (!item.canDiscard) return;
+    if (!item.canDiscard || feed.isRunBusy(item.runId)) return;
     void runAction(`discard:${item.runId}`, "放弃任务失败", async () => {
+      if (item.canDiscardDirectly) {
+        await feed.discardRun({
+          runId: item.runId,
+          expectedRevision: item.run.revision,
+          cleanupWorktree: false,
+        });
+        return {
+          tone: "success",
+          message: `已丢弃「${item.title}」（保留工作树）`,
+        };
+      }
       const result = await feed.discardRuns({ runIds: [item.runId] });
       if (result.discardedIds.includes(item.runId)) {
         return {
@@ -548,12 +583,42 @@ export function FactoryQuickPanel({ agentId, workspaceId, spec, theme }: Factory
                       onPress={() => handleResume(item)}
                     />
                   ) : null}
+                  {item.canSyncPrStatus ? (
+                    <Button
+                      theme={theme}
+                      size="sm"
+                      variant="secondary"
+                      label="刷新 PR"
+                      disabled={rowDisabled}
+                      onPress={() => handleSyncPrStatus(item)}
+                    />
+                  ) : null}
+                  {item.canConfirmExternalMerge ? (
+                    <Button
+                      theme={theme}
+                      size="sm"
+                      variant="secondary"
+                      label="确认外部已合并"
+                      disabled={rowDisabled}
+                      onPress={() => handleCloseExternalPr(item, "merged")}
+                    />
+                  ) : null}
+                  {item.canConfirmExternalClose ? (
+                    <Button
+                      theme={theme}
+                      size="sm"
+                      variant="secondary"
+                      label="确认外部已关闭"
+                      disabled={rowDisabled}
+                      onPress={() => handleCloseExternalPr(item, "closed")}
+                    />
+                  ) : null}
                   {item.canDiscard ? (
                     <Button
                       theme={theme}
                       size="sm"
                       variant="ghost"
-                      label="放弃"
+                      label={item.canDiscardDirectly ? "强制丢弃" : "放弃"}
                       disabled={rowDisabled}
                       onPress={() => handleDiscardOne(item)}
                     />
