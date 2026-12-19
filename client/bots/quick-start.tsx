@@ -87,18 +87,25 @@ function BotActions({ host, theme, layout, launcher, composer }: Props & { compo
 
   const { compact } = layout;
   const { colors } = theme;
+  const longList = store.bots.length > 5;
+  const List = longList ? ScrollView : View;
   const field = (label: string, value: string, update: (text: string) => void, multiline = false) =>
-    <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs }}>
+    <View style={{ justifyContent: "center" }}>
       <TextInput multiline={multiline} editable={!busy} value={value} onChangeText={update}
-        autoCapitalize="none" autoCorrect={false} accessibilityLabel={label}
+        autoCapitalize={multiline ? "sentences" : "none"} autoCorrect={multiline ? undefined : false} accessibilityLabel={label}
         placeholder={multiline ? "输入 Bot 消息" : "搜索名称或角色"} placeholderTextColor={colors.foregroundMuted}
-        style={{ ...fieldStyle(theme), flex: 1, minWidth: 0, ...(multiline ? { height: 64, textAlignVertical: "top" } : {}) }} />
-      {!!value && <Button theme={theme} icon="X" label="" variant="ghost" disabled={!!busy}
-        accessibilityLabel={multiline ? "清空 Bot 消息" : "清空搜索"} onPress={() => update("")} />}
+        style={{ ...fieldStyle(theme), minWidth: 0, paddingLeft: multiline ? space.md : 36, paddingRight: 52, ...(multiline ? { height: 64, textAlignVertical: "top" } : {}) }} />
+      {!multiline && <View pointerEvents="none" style={{ position: "absolute", left: space.md }}>
+        <Icon name="Search" size={16} color={colors.foregroundMuted} />
+      </View>}
+      {!!value && <View style={{ position: "absolute", right: space.xs }}>
+        <Button theme={theme} icon="X" label="" variant="ghost" disabled={!!busy}
+          accessibilityLabel={multiline ? "清空 Bot 消息" : "清空搜索"} onPress={() => update("")} />
+      </View>}
     </View>;
 
   return <>
-    {composer ? <Action icon="Bot" title="发给 Bot" disabled={!!busy} onPress={() => show("send")} /> : compact ?
+    {composer ? <Action icon="Send" title="发给 Bot" disabled={!!busy} onPress={() => show("send")} /> : compact ?
       <View style={{ flexDirection: "row", backgroundColor: colors.surface1, borderRadius: radius.large }}>
         {(["open", "send"] as const).map(action => {
           const label = action === "open" ? "Bot 会话" : "写给 Bot";
@@ -114,9 +121,16 @@ function BotActions({ host, theme, layout, launcher, composer }: Props & { compo
           width: 1, backgroundColor: colors.foregroundMuted, opacity: 0.45 }} />
       </View> :
       <Action icon="Bot" title="Bot 会话" disabled={!!busy} onPress={() => show("open")} />}
-    {visible && <Modal open title={sending ? "发给 Bot" : "Bot 会话"}
+    {visible && <Modal open title={sending ? (composer ? "发给 Bot" : "写给 Bot") : "Bot 会话"}
       onOpenChange={open => { if (!locked.current) setVisible(open); }}>
-      <Modal.Content contentContainerStyle={{ padding: compact ? space.md : space.lg, gap: space.sm }}>
+      <Modal.Content scrollable={!longList}
+        contentContainerStyle={{ padding: compact ? space.md : space.lg, gap: space.sm }}>
+        {!sending && !compact && <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs }}>
+          <Icon name="Send" size={16} color={colors.foregroundMuted} />
+          <Text style={{ flexShrink: 1, color: colors.foregroundMuted, fontSize: font.small }}>
+            要发送工作区草稿，请点输入框工具栏里的纸飞机图标。
+          </Text>
+        </View>}
         {sending && <View style={{ gap: space.sm }}>
           <Text style={{ color: colors.foreground, fontSize: font.small }}>
             {composer ? "与工作区草稿同步，仅发送文字，不含附件。" : "单独写给 Bot，不带入工作区草稿。"}
@@ -124,7 +138,7 @@ function BotActions({ host, theme, layout, launcher, composer }: Props & { compo
           {field("Bot 消息", prompt, composer ? text => composer.setPrompt(text) : setLocalDraft, true)}
         </View>}
         {field("搜索 Bot 名称或角色", query, setQuery)}
-        <ScrollView style={{ maxHeight: compact ? 260 : 336 }} keyboardShouldPersistTaps="handled">
+        <List {...(longList ? { style: { flex: 1 }, keyboardShouldPersistTaps: "handled" as const } : {})}>
           {!bots.length && <Text style={{ color: theme.colors.foregroundMuted, padding: space.md }}>未找到匹配的 Bot</Text>}
           {bots.map((bot, index) => <View key={bot.id} style={{ flexDirection: "row", alignItems: "center",
             gap: space.md, paddingVertical: compact ? 3 : space.sm, minHeight: compact ? 52 : 56, borderTopWidth: index ? 1 : 0, borderColor: theme.colors.border }}>
@@ -137,7 +151,7 @@ function BotActions({ host, theme, layout, launcher, composer }: Props & { compo
               accessibilityLabel={sending ? `仅发送文字给 ${bot.name}` : `打开 ${bot.name} 会话`}
               disabled={!!busy || empty} busy={busy === bot.id} onPress={() => void start(bot.id, bot.name)} />
           </View>)}
-        </ScrollView>
+        </List>
       </Modal.Content>
     </Modal>}
   </>;

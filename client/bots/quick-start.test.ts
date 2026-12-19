@@ -22,8 +22,9 @@ function renderBotPicker(compact: boolean, composer = false) {
     { id: "a", name: "Avery", roleTitle: "Design" },
     { id: "b", name: "Blair", roleTitle: "Engineering" },
   ] };
+  let cleanup: (() => void) | undefined;
   const modules: Record<string, unknown> = {
-    react: { ...renderer.react, useLayoutEffect: (fn: () => void) => fn() },
+    react: { ...renderer.react, useLayoutEffect: (fn: () => () => void) => { cleanup?.(); cleanup = fn(); } },
     "react/jsx-runtime": renderer.reactRuntime,
     "react-native": { Text: "Text", View: "View", Pressable: "Pressable" },
     "@getpaseo/plugin/client": {
@@ -57,7 +58,7 @@ function renderBotPicker(compact: boolean, composer = false) {
     (nodes(type)[0].props.onChangeText as (text: string) => void)(value);
     renderer.rerender();
   }
-  return { nodes, press, input, calls, draft, transport, renderer, text: () => collectText(renderer.getTree()) };
+  return { nodes, press, input, calls, draft, transport, renderer, store, unmount: () => cleanup?.(), text: () => collectText(renderer.getTree()) };
 }
 
 test("desktop workspace uses a single bot trigger and a searchable recipient list", () => {
@@ -176,4 +177,71 @@ test("compact composer does not duplicate the mobile actions", () => {
   const ui = renderBotPicker(true, true);
   assert.equal(ui.text().trim(), "");
   assert.equal(ui.nodes("Action").length, 0);
+});
+
+test("clear controls overlay their fields without changing text width", () => {
+  const ui = renderBotPicker(true);
+  ui.press("写给 Bot");
+  const styles = () => ["SearchField", "TextInput"].map(type => ui.nodes(type)[0].props.style);
+  const initial = styles();
+  ui.input("TextInput", "message");
+  assert.deepEqual(styles(), initial);
+  ui.input("SearchField", "design");
+  const overlays = findAll(ui.renderer.getTree(), node => node.type === "View" &&
+    (node.props.style as { position?: string })?.position === "absolute" &&
+    findAll(node, child => child.type === "Button" && child.props.icon === "X").length === 1);
+  assert.equal(overlays.length, 2);
+  assert.deepEqual(styles(), initial);
+  const clear = ui.nodes("Button").find(n => n.props.accessibilityLabel === "清空搜索")!;
+  (clear.props.onPress as () => void)();
+  ui.renderer.rerender();
+  assert.equal(ui.nodes("Avatar").length, 2);
+  assert.equal(ui.nodes("TextInput")[0].props.value, "message");
+});
+
+test("dialog has one scrolling list and leaves message correction enabled", () => {
+  const ui = renderBotPicker(false, true);
+  assert.equal(ui.nodes("Action")[0].props.icon, "Send");
+  ui.press("发给 Bot");
+  assert.equal(ui.nodes("Content")[0].props.scrollable, true);
+  assert.equal(ui.nodes("ScrollView").length, 0);
+  for (let i = 0; i < 10; i++) ui.store.bots.push({ id: String(i), name: "Extra " + i, roleTitle: "Sample" });
+  ui.renderer.rerender();
+  assert.equal(ui.nodes("Content")[0].props.scrollable, false);
+  assert.equal(ui.nodes("ScrollView").length, 1);
+  assert.equal(ui.nodes("SearchField")[0].props.autoCorrect, false);
+  assert.notEqual(ui.nodes("TextInput")[0].props.autoCorrect, false);
+  assert.ok(ui.nodes("Icon").some(n => n.props.name === "Search"));
+});
+
+test("unmounting or changing host during ensure stops delivery", async () => {
+  for (const leave of ["unmount", "switch"]) {
+    const ui = renderBotPicker(false, true);
+    ui.press("发给 Bot");
+    ui.press("发送");
+    if (leave === "unmount") ui.unmount();
+    else {
+      ui.store.hostId = "other";
+      ui.renderer.rerender();
+    }
+    await settle();
+    assert.deepEqual(ui.calls, ["ensure:a"]);
+    assert.equal(ui.draft.prompt, "Desktop draft");
+  }
+});
+
+test("late success after unmount never clears the draft or navigates", async () => {
+  const ui = renderBotPicker(false, true);
+  let finish!: () => void;
+  const pending = new Promise<void>(resolve => { finish = resolve; });
+  ui.transport.send = async text => { ui.calls.push(text); await pending; };
+  ui.press("发给 Bot");
+  ui.press("发送");
+  await settle();
+  ui.unmount();
+  finish();
+  await settle();
+  assert.equal(ui.draft.prompt, "Desktop draft");
+  assert.ok(ui.calls.includes("Desktop draft"));
+  assert.ok(!ui.calls.some(call => call.startsWith("open:")));
 });
