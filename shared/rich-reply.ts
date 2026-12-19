@@ -48,10 +48,11 @@ export const RICH_REPLY_PROMPT_MARKER = "[paseo-plus:rich-reply]";
 
 export const RICH_REPLY_SYSTEM_PROMPT = [
   RICH_REPLY_PROMPT_MARKER,
-  "For long or multi-part replies (investigations, audits, reviews, comparisons, summaries with 2+ sections), open with ONE plain sentence giving the direct answer (for previews and not-yet-loaded clients), then format the remaining details as ONE ```reply fenced strict JSON block without repeating that sentence verbatim. Keep short replies as normal Markdown.",
+  "For long or multi-part replies, give the direct answer in ONE plain sentence, then put the remaining details in ONE ```reply fenced strict JSON block without repeating that sentence. Keep short replies as normal Markdown. For a brief decision, use ordinary prose plus ```choices without a ```reply card.",
   "Minimal default shape: {\"title\"?: string, \"summary\"?: string, \"sections\": [{\"title\": string, \"body\"?: string, \"items\"?: string[], \"collapsed\"?: boolean}]}.",
   "Optional fields (include ONLY when genuinely helpful; do not fill every field): \"status\" (short label), \"tone\" (\"neutral\"|\"info\"|\"success\"|\"warning\"|\"danger\"), \"metrics\" ([{\"label\": string, \"value\": string|number, \"tone\"?: tone}]), \"callouts\" ([{\"tone\"?: \"info\"|\"warning\"|\"danger\"|\"success\", \"title\"?: string, \"body\": string}]), \"footer\" (brief note).",
-  "When 2+ sections exist, section 1 stays expanded and sections 2+ collapse by default unless collapsed is set explicitly. Use Markdown inside summary/body/items. Emit strict JSON only. Append ```choices right after ```reply when asking the user to decide.",
+  "All sections are expanded by default. Set collapsed: true only for a very long secondary appendix. Use Markdown inside summary/body/items.",
+  "When both blocks are useful, use ```reply for background, trade-offs, and detailed analysis. Put the selectable options only in the final ```choices block. Omit any footer that prompts the user to choose.",
 ].join("\n");
 
 export type ReplyTone = "neutral" | "info" | "success" | "warning" | "danger";
@@ -233,8 +234,7 @@ function normalizeSections(
     if (!badgeRes.ok) return badgeRes;
     const toneRes = parseOptionalTone(entry.tone, `section ${i + 1}.tone`);
     if (!toneRes.ok) return toneRes;
-    const defaultCollapsed = raw.length >= 2 && i > 0;
-    const collapsedRes = parseOptionalBoolean(entry.collapsed, defaultCollapsed, `section ${i + 1}.collapsed`);
+    const collapsedRes = parseOptionalBoolean(entry.collapsed, false, `section ${i + 1}.collapsed`);
     if (!collapsedRes.ok) return collapsedRes;
     const bodyRes = parseOptionalText(entry.body, `section ${i + 1}.body`);
     if (!bodyRes.ok) return bodyRes;
@@ -402,8 +402,7 @@ function normalizePartialRichReply(parsed: unknown): NormalizedRichReplySpec | n
         typeof entry.tone === "string" && REPLY_TONES.has(entry.tone) ? (entry.tone as ReplyTone) : "neutral";
       const badge =
         typeof entry.badge === "string" && entry.badge.trim().length > 0 ? entry.badge.trim() : undefined;
-      const defaultCollapsed = parsed.sections.length >= 2 && i > 0;
-      const collapsed = typeof entry.collapsed === "boolean" ? entry.collapsed : defaultCollapsed;
+      const collapsed = entry.collapsed === true;
       let id = typeof entry.id === "string" && entry.id.trim().length > 0 ? entry.id.trim() : `s${i + 1}`;
       if (usedIds.has(id)) {
         let suffix = i + 1;

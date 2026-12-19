@@ -65,18 +65,18 @@ export function RichReplySettingsScreen({ theme, layout }: PluginSurfaceProps) {
         <SettingsCard>
           <SettingsSwitch
             label="新会话自动启用结构化回复卡片"
-            hint="开启后，新建主会话会自动注入精简的 ```reply 协议说明，仅在排查、会审、对比或长总结时以可折叠卡片呈现；短回复保持普通文本，子代理不注入。"
+            hint="开启后，新建主会话的长回复或多部分分析会以结构化卡片呈现。分区默认展开，可手动折叠。此设置仅适用于主会话。"
             value={draft.autoInstructions}
             disabled={saving}
             onValueChange={(autoInstructions) => void commit({ autoInstructions })}
           />
           <SettingsRow
             label="已有会话手动启用"
-            hint="在当前会话输入 /reply 即可注入结构化回复协议说明，使后续长回复以分块卡片呈现。"
+            hint="在当前会话输入 /reply，可为后续长回复启用结构化卡片。"
           />
           <SettingsRow
             label="共存与容错说明"
-            hint="支持与 ```choices 快捷选项卡片及软件工厂卡片在同一条回复中共存。无法解析的块会自动静默回退为普通代码块渲染。"
+            hint="简短选择用正文和快捷选项。两种卡片共存时，结构化卡片呈现背景和权衡，待选项集中在快捷选项卡片。也支持与软件工厂卡片共存。无法解析的块会显示为普通代码块。"
           />
         </SettingsCard>
       </SettingsSection>
