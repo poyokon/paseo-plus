@@ -19,6 +19,7 @@ import {
   getRunRepos,
   interpolateRepoEnvTemplates,
   isFactoryTerminalPhase,
+  isFactoryActiveStatus,
   isMultiRepoRun,
   normalizeRepoAlias,
   resolveDockerEnvByRole,
@@ -40,6 +41,12 @@ import {
   type FactoryDiffFile,
   type FactoryDiffStats,
   type FactoryDiscardRunInput,
+  type FactoryDiscardRunsInput,
+  type FactoryDiscardRunsResult,
+  type FactoryBatchSkip,
+  type FactoryBatchSkipReason,
+  type FactoryRunSafety,
+  type FactoryWorktreeSafety,
   type FactoryDockerEnv,
   type FactoryDockerProbeResult,
   type FactoryGetDiffInput,
@@ -178,6 +185,7 @@ import {
   archiveOwnedInvestigationWorkspace,
   buildFactoryBranchName,
   detectVerificationCommands,
+  inspectIsolatedWorktree,
   prepareInvestigationWorkspace,
   prepareProjectWorktree,
   probeFactoryTarget,
@@ -770,6 +778,8 @@ export class FactoryRunner {
           return settings.projectGroups;
         },
         onConversationAction: (input, paseo) => this.handleConversationAction(input, paseo),
+        onInspectRunWorktrees: (runIds) => this.inspectRunWorktrees(runIds),
+        onDiscardRuns: (input, paseo) => this.discardRuns(input, paseo),
         onArchiveRuns: (input) => this.applyArchiveRuns(input),
       },
     };
@@ -3784,6 +3794,13 @@ export class FactoryRunner {
     });
   }
 
+  private async stopDiscardedRun(current: FactoryRun, paseo: PaseoApi): Promise<void> {
+    this.invalidateRunAgents(current);
+    this.bumpTurnToken(current.id);
+    this.pendingSubmissions.delete(current.id);
+    await this.interruptActiveAgent(current, paseo);
+  }
+
   async discardRun(input: FactoryDiscardRunInput, paseo: PaseoApi): Promise<FactoryRun> {
     await this.ensureWritable();
     this.bindPaseo(paseo);
@@ -3793,10 +3810,7 @@ export class FactoryRunner {
       const current = this.requireRun(input.runId);
       const canceled = applyDiscardRun(current, input.expectedRevision, input.reason, this.now());
       await this.persistRun(canceled);
-      this.invalidateRunAgents(current);
-      this.bumpTurnToken(current.id);
-      this.pendingSubmissions.delete(current.id);
-      await this.interruptActiveAgent(current, paseo);
+      await this.stopDiscardedRun(current, paseo);
       const previewReleased = await this.releaseDeliveryPreview(current.id).then(() => true, () => false);
       if (current.recoveryPending) return this.publishRunChange(current, canceled);
       const settings = await this.readSettings();
@@ -4251,21 +4265,148 @@ export class FactoryRunner {
     });
   }
 
-  async deleteRuns(input: FactoryDeleteRunsInput): Promise<{ deletedIds: string[]; skippedIds: string[] }> {
-    const runIds = [...new Set(input.runIds)];
-    const isProtected = (runId: string, run: FactoryRun | undefined) =>
-      this.criticalRemoteSteps.has(runId) ||
+  private hasRemoteBatchProtection(runId: string, run?: FactoryRun): boolean {
+    return this.criticalRemoteSteps.has(runId) ||
       Boolean(run && !isFactoryTerminalPhase(run.phase) && (run.remoteActivity || run.remoteDelivery?.length));
+  }
+
+  private pendingBatchSkipReason(runId: string, run?: FactoryRun): FactoryBatchSkipReason | undefined {
+    if (!run) return "not_found";
+    if (isFactoryTerminalPhase(run.phase) || !isFactoryActiveStatus(run.status)) return "already_terminal";
+    if (this.hasRemoteBatchProtection(runId, run)) return "active_remote_step";
+    if (run.status === "running") return "running";
+    if (this.activePreviewSyncs.has(runId)) return "active_preview_sync";
+  }
+
+  private async inspectWorktrees(run: FactoryRun): Promise<FactoryWorktreeSafety> {
+    const paths = new Set(getRunRepos(run).filter((repo) => repo.worktreeIsolated).map((repo) => repo.cwd));
+    const results = await Promise.all([...paths].map(inspectIsolatedWorktree));
+    const dirtyFileCount = results.reduce((sum, result) => sum + (result.dirtyFileCount ?? 0), 0);
+    if (dirtyFileCount) return { worktreeStatus: "dirty", dirtyFileCount };
+    if (results.some((result) => result.worktreeStatus === "unknown")) return { worktreeStatus: "unknown" };
+    if (results.some((result) => result.worktreeStatus === "clean")) return { worktreeStatus: "clean", dirtyFileCount: 0 };
+    return { worktreeStatus: "missing" };
+  }
+
+  async inspectRunWorktrees(runIds: readonly string[]): Promise<FactoryRunSafety[]> {
+    await this.ensureLoaded();
+    const items: FactoryRunSafety[] = [];
+    for (const runId of new Set(runIds)) {
+      const run = this.runs.get(runId);
+      const safety = run && !isFactoryTerminalPhase(run.phase) && run.status !== "running"
+        ? await this.inspectWorktrees(run)
+        : { worktreeStatus: "unknown" as const };
+      items.push({ runId, ...safety, skipReason: this.pendingBatchSkipReason(runId, this.runs.get(runId)) });
+    }
+    return items;
+  }
+
+  private async pendingWorktreeSkipReason(
+    runId: string, run?: FactoryRun, allowDirtyWorktree = false,
+  ): Promise<FactoryBatchSkipReason | undefined> {
+    const skip = this.pendingBatchSkipReason(runId, run);
+    if (skip || !run || allowDirtyWorktree) return skip;
+    const { worktreeStatus } = await this.inspectWorktrees(run);
+    return this.pendingBatchSkipReason(runId, this.runs.get(runId)) ??
+      (worktreeStatus === "dirty" ? "dirty_worktree" :
+        worktreeStatus === "unknown" ? "worktree_check_failed" : undefined);
+  }
+
+  async discardRuns(input: FactoryDiscardRunsInput, paseo: PaseoApi): Promise<FactoryDiscardRunsResult> {
+    const runIds = [...new Set(input.runIds)];
+    const skippedById = new Map<string, FactoryBatchSkipReason>();
+    const protectRemoteSteps = () => {
+      for (const runId of runIds) {
+        if (this.hasRemoteBatchProtection(runId, this.runs.get(runId))) {
+          skippedById.set(runId, "active_remote_step");
+        }
+      }
+    };
+    protectRemoteSteps();
+    await this.ensureWritable();
+    this.bindPaseo(paseo);
+    protectRemoteSteps();
+    const candidates = runIds.filter((id) => !skippedById.has(id));
+    const receipt = (runs: FactoryRun[]): FactoryDiscardRunsResult => {
+      const skipped = runIds.flatMap((runId) => {
+        const reason = skippedById.get(runId);
+        return reason ? [{ runId, reason }] : [];
+      });
+      return { runs, discardedIds: runs.map((run) => run.id), skippedIds: skipped.map((item) => item.runId), skipped };
+    };
+    if (!candidates.length) return receipt([]);
+    return this.enqueueRuns(candidates, async () => {
+      for (const runId of candidates) {
+        const reason = await this.pendingWorktreeSkipReason(runId, this.runs.get(runId), input.allowDirtyWorktree === true);
+        if (reason) skippedById.set(runId, reason);
+      }
+      const transitions: Array<{ previous: FactoryRun; next: FactoryRun }> = [];
+      await this.saveRuns((snapshot) => {
+        const nowIso = this.now();
+        for (const runId of candidates) {
+          if (skippedById.has(runId)) continue;
+          const previous = snapshot.get(runId);
+          const reason = this.pendingBatchSkipReason(runId, previous);
+          if (reason) skippedById.set(runId, reason);
+          if (reason || !previous) continue;
+          const next = applyDiscardRun(previous, previous.revision, input.reason, nowIso);
+          if (input.archiveAfterDiscard !== false) {
+            next.archivedAt = nowIso;
+            next.revision += 1;
+          }
+          snapshot.set(runId, next);
+          transitions.push({ previous, next });
+        }
+        return transitions.length > 0;
+      }, async () => {
+        for (const { previous, next } of transitions) await this.enqueueConversationNotificationIfNeeded(previous, next);
+      });
+      const runs: FactoryRun[] = [];
+      for (const { previous, next } of transitions) {
+        await this.stopDiscardedRun(previous, paseo);
+        await this.releaseDeliveryPreview(next.id).catch(() => {});
+        runs.push(await this.publishRunChange(previous, next));
+      }
+      return receipt(runs);
+    });
+  }
+
+  async deleteRuns(input: FactoryDeleteRunsInput): Promise<{ deletedIds: string[]; skippedIds: string[]; skipped?: FactoryBatchSkip[] }> {
+    const runIds = [...new Set(input.runIds)];
+    const isProtected = (runId: string, run: FactoryRun | undefined) => this.hasRemoteBatchProtection(runId, run);
     const protectedIds = new Set(runIds.filter((runId) => isProtected(runId, this.runs.get(runId))));
     await this.ensureWritable();
     const candidates = runIds.filter((runId) => !protectedIds.has(runId) && !isProtected(runId, this.runs.get(runId)));
-    if (candidates.length === 0) return { deletedIds: [], skippedIds: runIds };
+    const skipped = new Map<string, FactoryBatchSkipReason>();
+    for (const runId of runIds) {
+      if (!candidates.includes(runId)) skipped.set(runId, "active_remote_step");
+    }
+    const receipt = (deletedIds: string[]) => ({
+      deletedIds,
+      skippedIds: runIds.filter((id) => !deletedIds.includes(id)),
+      ...(input.protectPendingWorktrees && {
+        skipped: runIds.flatMap((runId) => {
+          const reason = skipped.get(runId);
+          return reason ? [{ runId, reason }] : [];
+        }),
+      }),
+    });
+    if (candidates.length === 0) return receipt([]);
     return this.enqueueRuns(candidates, async () => {
       const deletedIds = new Set<string>();
+      if (input.protectPendingWorktrees) {
+        for (const runId of candidates) {
+          const reason = await this.pendingWorktreeSkipReason(runId, this.runs.get(runId));
+          if (reason) skipped.set(runId, reason);
+        }
+      }
       await this.saveRuns((snapshot) => {
         for (const runId of candidates) {
           const existing = snapshot.get(runId);
-          if (!existing || existing.status === "running" || isProtected(runId, existing)) {
+          if (skipped.has(runId)) continue;
+          const reason = input.protectPendingWorktrees ? this.pendingBatchSkipReason(runId, existing) : undefined;
+          if (reason) skipped.set(runId, reason);
+          if (reason || !existing || existing.status === "running" || isProtected(runId, existing)) {
             continue;
           }
           snapshot.delete(runId);
@@ -4289,7 +4430,7 @@ export class FactoryRunner {
         await this.hostChecks.releaseRunPreview(runId).catch(() => {});
       }
       if (deletedIds.size > 0) void this.broadcast();
-      return { deletedIds: [...deletedIds], skippedIds: runIds.filter((runId) => !deletedIds.has(runId)) };
+      return receipt([...deletedIds]);
     });
   }
 

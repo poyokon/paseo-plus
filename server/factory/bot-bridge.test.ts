@@ -182,6 +182,7 @@ test("scheduled inspection turns block factory write tools even in autonomous an
     }
     assert.equal((await invoke("factory_deploy_staging", { runId: "new-run" })).isError, true);
     assert.equal((await invoke("factory_archive_runs", { runIds: ["new-run"] })).isError, true);
+    assert.equal((await invoke("factory_discard_runs", { runIds: ["new-run"] })).isError, true);
     assert.equal(launches, 0);
     assert.equal(controls, 0);
 
@@ -598,7 +599,7 @@ test("notification routing prefers originAgentId when open and falls back to act
   assert.deepEqual(hookCalls[0], [bot.id, "topic-a"]);
 });
 
-test("all 6 autopilot tools reject non-Bot and excluded callers when Bot bridge is active", async () => {
+test("all 7 autopilot tools reject non-Bot and excluded callers when Bot bridge is active", async () => {
   const autonomy = createBotAutonomy();
   const runner = new FactoryRunner({ settings: async () => DEFAULT_FACTORY_SETTINGS });
   const handlers = runner.getToolHandlers();
@@ -616,6 +617,7 @@ test("all 6 autopilot tools reject non-Bot and excluded callers when Bot bridge 
     onListDockerEnvs: async () => { calls++; return []; },
     onConversationAction: async () => { calls++; return makeRun("r", "human"); },
     onArchiveRuns: async () => { calls++; return { archivedIds: [], skippedIds: [], skipped: [], runs: [] }; },
+    onDiscardRuns: async () => { calls++; return { discardedIds: [], skippedIds: [], skipped: [], runs: [] }; },
   };
   const tools = createFactoryTools(handlers).autopilotTools;
   const invoke = (tool: string, input: unknown, agent: Record<string, unknown>) =>
@@ -629,6 +631,7 @@ test("all 6 autopilot tools reject non-Bot and excluded callers when Bot bridge 
     ["factory_list_docker_envs", {}],
     ["factory_control", { runId: "r-1", expectedRevision: 1, action: "pause" }],
     ["factory_archive_runs", { runIds: ["r-1"] }],
+    ["factory_discard_runs", { runIds: ["r-1"] }],
   ];
   for (const agent of [
     { id: "human-1", workspaceId: "ws-human", metadata: {} },
