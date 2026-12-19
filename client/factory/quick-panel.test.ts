@@ -585,16 +585,20 @@ test("batch cleanup opt-in allows selecting dirty runs while keeping clean defau
   const dirtyCheckboxBefore = findPressables(afterInspect, /脏改动卡/)[0]!;
   assert.equal(dirtyCheckboxBefore.props.disabled, true);
 
-  await press(afterInspect, /允许勾选脏\/未核实工作树任务/);
+  await press(afterInspect, /包含脏\/未核实工作树任务/);
   const afterOptIn = mounted.rerender();
   const dirtyCheckboxAfter = findPressables(afterOptIn, /脏改动卡/)[0]!;
   const remoteCheckboxAfter = findPressables(afterOptIn, /远端中卡/)[0]!;
   assert.equal(dirtyCheckboxAfter.props.disabled, false);
   assert.equal(remoteCheckboxAfter.props.disabled, true);
+  assert.match(collectText(afterOptIn), /确认放弃并归档 \(2\)/);
 
-  (dirtyCheckboxAfter.props.onPress as () => void)();
-  await flushAsync();
-  const afterSelectDirty = mounted.rerender();
-  await press(afterSelectDirty, "确认放弃并归档 (2)");
+  await press(afterOptIn, /包含脏\/未核实工作树任务/);
+  const afterOptOut = mounted.rerender();
+  assert.match(collectText(afterOptOut), /确认放弃并归档 \(1\)/);
+
+  await press(afterOptOut, /包含脏\/未核实工作树任务/);
+  const afterReOptIn = mounted.rerender();
+  await press(afterReOptIn, "确认放弃并归档 (2)");
   assert.deepEqual(discarded, [{ runIds: [cleanRun.id, dirtyRun.id], allowDirtyWorktree: true }]);
 });
