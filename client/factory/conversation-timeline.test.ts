@@ -1189,6 +1189,34 @@ test("factory-panel timeline integration transforms completed blocks, skips stre
     ],
   );
 
+  const withChoices = [
+    "先勾选面板里的过期卡片：",
+    "",
+    "```factory-panel",
+    '{"runIds":["run-1"],"title":"待清理"}',
+    "```",
+    "",
+    "再选下一步：",
+    "",
+    "```choices",
+    '{"title":"下一步","options":[{"key":"A","label":"继续"}]}',
+    "```",
+  ].join("\n");
+  const transformedWithChoices = transformer.transform({
+    item: { type: "assistant_message", text: withChoices, messageId: "msg-p-2" },
+    phase: "complete",
+  } as never);
+  assert.ok(transformedWithChoices);
+  assert.deepEqual(
+    transformedWithChoices.items.map((item) => ({ id: item.id, kind: item.type === "plugin" ? item.kind : item.type })),
+    [
+      { id: "msg-p-2:factory-text:0", kind: mod.FACTORY_CONVERSATION_TEXT_KIND },
+      { id: "msg-p-2:factory-panel", kind: mod.FACTORY_CONVERSATION_PANEL_KIND },
+      { id: "msg-p-2:factory-text:1", kind: mod.FACTORY_CONVERSATION_TEXT_KIND },
+      { id: "msg-p-2:choices:0", kind: "paseo-plus-choices-block" },
+    ],
+  );
+
   const panelRenderer = mock.renderers.find((r) => r.kind === mod.FACTORY_CONVERSATION_PANEL_KIND);
   assert.ok(panelRenderer);
   assert.equal(storeWrapCalls.length, 2);

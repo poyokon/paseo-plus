@@ -61,7 +61,7 @@ describe("parseFactoryPanel", () => {
     }
   });
 
-  test("rejects unclosed, nested, multiple, or conflicting choices/factory blocks", () => {
+  test("rejects unclosed, nested, multiple, or conflicting factory blocks", () => {
     assert.equal(parseFactoryPanel('```factory-panel\n{"view":"waiting"}'), null);
     assert.equal(parseFactoryPanel('~~~factory-panel\n{"view":"waiting"}\n~~~'), null);
     assert.equal(parseFactoryPanel('> ```factory-panel\n> {"view":"waiting"}\n> ```'), null);
@@ -88,18 +88,6 @@ describe("parseFactoryPanel", () => {
     );
     assert.equal(
       parseFactoryPanel([
-        "```factory-panel",
-        '{"view":"waiting"}',
-        "```",
-        "",
-        "```choices",
-        '{"options":[{"label":"A"}]}',
-        "```",
-      ].join("\n")),
-      null,
-    );
-    assert.equal(
-      parseFactoryPanel([
         "```factory",
         '{"runId":"run-1"}',
         "```",
@@ -112,7 +100,7 @@ describe("parseFactoryPanel", () => {
     );
   });
 
-  test("preserves reply blocks alongside factory-panel", () => {
+  test("preserves reply and choices blocks alongside factory-panel", () => {
     const text = [
       "```reply",
       '{"title":"盘点结果","sections":[{"title":"摘要","body":"共 2 项"}]}',
@@ -121,12 +109,16 @@ describe("parseFactoryPanel", () => {
       "```factory-panel",
       '{"view":"review"}',
       "```",
+      "",
+      "```choices",
+      '{"options":[{"label":"A"}]}',
+      "```",
     ].join("\n");
 
     const parsed = parseFactoryPanel(text);
     assert.ok(parsed);
     assert.deepEqual(parsed.spec, { view: "review" });
     assert.match(parsed.before, /```reply/);
-    assert.equal(parsed.after, "");
+    assert.match(parsed.after, /```choices/);
   });
 });

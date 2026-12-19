@@ -55,6 +55,7 @@ export type QuickPanelRowModel = {
   resumeLabel: string | null;
   canDiscard: boolean;
   canDiscardDirectly: boolean;
+  canConfirmDirtyDiscard: boolean;
   canArchive: boolean;
   worktreeLabel: string | null;
   worktreeSafe: boolean;
@@ -240,6 +241,13 @@ export function buildQuickPanelRow(
 
   const canDiscard = isFactoryWaitingRun(run) && !run.remoteActivity;
   const canDiscardDirectly = canDiscard && (canRecover || safety?.skipReason === "active_remote_step");
+  const canConfirmDirtyDiscard =
+    canDiscard &&
+    !canDiscardDirectly &&
+    (safety?.skipReason === "dirty_worktree" ||
+      safety?.skipReason === "worktree_check_failed" ||
+      (!safety?.skipReason &&
+        (safety?.worktreeStatus === "dirty" || safety?.worktreeStatus === "unknown")));
   const canArchive = !run.archivedAt && isFactoryTerminalPhase(run.phase);
   const safetyInfo = describeWorktreeSafety(safety);
 
@@ -269,6 +277,7 @@ export function buildQuickPanelRow(
     resumeLabel,
     canDiscard,
     canDiscardDirectly,
+    canConfirmDirtyDiscard,
     canArchive,
     worktreeLabel: safetyInfo.label,
     worktreeSafe: safetyInfo.safe,
