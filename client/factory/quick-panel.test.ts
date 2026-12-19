@@ -148,6 +148,10 @@ function mountPanel(
     acceptRun?: (input: unknown) => Promise<FactoryRun>;
     approvePlan?: (input: unknown) => Promise<FactoryRun>;
     controlRun?: (input: unknown) => Promise<FactoryRun>;
+    isRunBusy?: (runId: string) => boolean;
+    syncPrStatus?: (input: unknown) => Promise<unknown>;
+    closeExternalPr?: (input: unknown) => Promise<FactoryRun>;
+    discardRun?: (input: unknown) => Promise<FactoryRun>;
     discardRuns?: (input: unknown) => Promise<unknown>;
     archiveRuns?: (input: unknown) => Promise<unknown>;
     inspectRunWorktrees?: (ids: readonly string[]) => Promise<FactoryRunSafety[]>;
@@ -162,12 +166,15 @@ function mountPanel(
     runs,
     connectionState: options.connectionState ?? ("connected" as FactoryConnectionState),
     error: options.error ?? null,
-    isRunBusy: () => false,
+    isRunBusy: options.isRunBusy ?? (() => false),
     refresh: async () => {},
     openOverview: (id?: string) => { openedOverviews.push(id); return true; },
     acceptRun: options.acceptRun ?? (async () => runs[0]!),
     approvePlan: options.approvePlan ?? (async () => runs[0]!),
     controlRun: options.controlRun ?? (async () => runs[0]!),
+    syncPrStatus: options.syncPrStatus ?? (async () => ({ run: runs[0], changed: false, summary: "" })),
+    closeExternalPr: options.closeExternalPr ?? (async () => runs[0]!),
+    discardRun: options.discardRun ?? (async () => runs[0]!),
     discardRuns: options.discardRuns ?? (async () => ({ discardedIds: [], skippedIds: [], skipped: [], runs: [] })),
     archiveRuns: options.archiveRuns ?? (async () => ({ archivedIds: [], skippedIds: [], runs: [] })),
     inspectRunWorktrees: options.inspectRunWorktrees ?? (async () => []),
@@ -354,4 +361,171 @@ test("terminal view batches archive and read-only connection state disables muta
   assert.match(collectText(disconnected.tree), /只读/);
   const disabledArchiveBtn = findPressables(disconnected.tree, "批量归档终态 (1)")[0]!;
   assert.equal(disabledArchiveBtn.props.disabled, true);
+});
+
+
+const makePrDelivery = (merged: boolean): NonNullable<FactoryRun["delivery"]> => ({
+  mode: "push-pr", targetBranch: "main", prUrl: null, prNumber: 42,
+  prState: merged ? "merged" : "closed", merged, commitSha: null,
+  worktreeCleaned: true, summary: "PR #42", at: "2026-12-19T05:02:00.000Z",
+});
+
+const makeDriftRun = () => makeRun({
+  events: [{
+    id: "drift", at: "2026-12-19T05:02:00.000Z", phase: "review",
+    slot: "host", kind: "remote_head_drifted", detail: "远端 HEAD 已变化",
+  }],
+  remoteDelivery: [{
+    projectId: "proj-1", workspaceId: "ws-1", cwd: "/workspace/paseo-plus",
+    projectCwd: "/workspace/main", branch: "factory/run-1", baseSha: null, targetBranch: "main",
+    headSha: "a".repeat(40), step: "create", platform: "github", host: "github.com",
+    slug: "org/repo", prNumber: 42,
+  }],
+});
+
+async function press(tree: unknown, label: string | RegExp) {
+  const buttons = findPressables(tree, label);
+  assert.equal(buttons.length, 1, String(label));
+  (buttons[0]!.props.onPress as () => void)();
+  await flushAsync();
+}
+
+test("linked PRs replace direct acceptance with refresh and applicable external closeout actions", async () => {
+  for (const merged of [true, false]) {
+    const run = makeRun({ delivery: makePrDelivery(merged) });
+    const calls: unknown[] = [];
+    const mounted = mountPanel([run], { view: "review" }, {
+      syncPrStatus: async (input) => {
+        calls.push(input);
+        return { run, changed: false, summary: "PR #42 状态已刷新" };
+      },
+      closeExternalPr: async (input) => {
+        calls.push(input);
+        return run;
+      },
+    });
+
+    assert.equal(findPressables(mounted.tree, "验收保留分支").length, 0);
+    assert.equal(findPressables(mounted.tree, "确认外部已关闭").length, merged ? 0 : 1);
+    await press(mounted.tree, "刷新 PR");
+    assert.match(collectText(mounted.rerender()), /PR #42 状态已刷新/);
+    await press(mounted.rerender(), merged ? "确认外部已合并" : "确认外部已关闭");
+    assert.match(collectText(mounted.rerender()), merged ? /已确认外部合并/ : /已确认外部关闭/);
+    assert.deepEqual(calls, [
+      { runId: run.id },
+      { runId: run.id, expectedRevision: run.revision, outcome: merged ? "merged" : "closed" },
+    ]);
+  }
+});
+
+test("remote head drift offers PR recovery and direct discard that preserves the worktree", async () => {
+  const run = makeDriftRun();
+  const calls: unknown[] = [];
+  const mounted = mountPanel([run], { view: "waiting" }, {
+    discardRun: async (input) => {
+      calls.push(input);
+      return run;
+    },
+    discardRuns: async () => assert.fail("remote recovery must use single discard"),
+    syncPrStatus: async () => { throw new Error("远端无法访问"); },
+  });
+
+  assert.equal(findPressables(mounted.tree, "验收保留分支").length, 0);
+  assert.equal(findPressables(mounted.tree, "确认外部已合并").length, 1);
+  assert.equal(findPressables(mounted.tree, "确认外部已关闭").length, 1);
+  await press(mounted.tree, "刷新 PR");
+  assert.match(collectText(mounted.rerender()), /远端无法访问/);
+  await press(mounted.rerender(), "强制丢弃");
+  assert.deepEqual(calls, [{ runId: run.id, expectedRevision: run.revision, cleanupWorktree: false }]);
+  assert.match(collectText(mounted.rerender()), /已丢弃「示例任务」（保留工作树）/);
+});
+
+test("a single batch discard skipped for active_remote_step can be retried as direct discard", async () => {
+  const run = makeRun({ prNumber: 42 });
+  const calls: unknown[] = [];
+  const mounted = mountPanel([run], { view: "waiting" }, {
+    discardRuns: async (input) => {
+      calls.push(input);
+      return { discardedIds: [], skippedIds: [run.id], skipped: [{ runId: run.id, reason: "active_remote_step" }] };
+    },
+    discardRun: async (input) => {
+      calls.push(input);
+      return run;
+    },
+  });
+
+  await press(mounted.tree, /^ 放弃 |^放弃$/);
+  await press(mounted.rerender(), "强制丢弃");
+  assert.deepEqual(calls, [
+    { runIds: [run.id] },
+    { runId: run.id, expectedRevision: run.revision, cleanupWorktree: false },
+  ]);
+});
+
+test("PR actions and direct discard are disabled when the feed is read-only or the row is busy", async () => {
+  for (const options of [{ connectionState: "reconnecting" as const }, { isRunBusy: () => true }]) {
+    const run = makeDriftRun();
+    const calls: unknown[] = [];
+    const mounted = mountPanel([run], { view: "waiting" }, {
+      ...options,
+      syncPrStatus: async (input) => { calls.push(input); },
+      closeExternalPr: async (input) => { calls.push(input); return run; },
+      discardRun: async (input) => { calls.push(input); return run; },
+    });
+    for (const label of ["刷新 PR", "确认外部已合并", "确认外部已关闭", "强制丢弃"]) {
+      const [button] = findPressables(mounted.tree, label);
+      assert.equal(button?.props.disabled, true, label);
+      (button!.props.onPress as () => void)();
+    }
+    await flushAsync();
+    assert.deepEqual(calls, []);
+  }
+});
+
+test("multi-repo closeout requires PR numbers for all non-skipped repositories", () => {
+  const first = sharedFactory.FactoryRepoTargetSchema.parse({
+    projectId: "proj-1", projectName: "api", alias: "api",
+    workspaceId: "ws-1", workspaceName: "api", cwd: "/workspace/api",
+  });
+  const second = {
+    ...first, projectId: "proj-2", projectName: "web", alias: "web",
+    workspaceId: "ws-2", workspaceName: "web", cwd: "/workspace/web", order: 1,
+  };
+  const closed = makePrDelivery(false);
+  for (const skipped of [true, false]) {
+    const run = makeRun({
+      repos: [first, second],
+      delivery: {
+        ...closed, prNumber: null,
+        repos: [
+          { ...first, targetBranch: "main", commitSha: null, prNumber: 42, summary: "PR #42" },
+          { ...second, targetBranch: "main", commitSha: null, skipped, summary: "web" },
+        ],
+      },
+    });
+    const model = quickPanelModel.buildQuickPanelRow(run, "human-1", "ws-human");
+    assert.equal(model.canAccept, false);
+    assert.equal(model.canSyncPrStatus, true);
+    assert.equal(model.canConfirmExternalMerge, skipped);
+    assert.equal(model.canConfirmExternalClose, skipped);
+  }
+});
+
+test("missing remote PR numbers allow refresh only, and remote activity blocks PR actions and discard", () => {
+  const drift = makeDriftRun();
+  const run = { ...drift, remoteDelivery: drift.remoteDelivery!.map((intent) => ({ ...intent, prNumber: undefined })) };
+  const incomplete = quickPanelModel.buildQuickPanelRow(run, "human-1", "ws-human");
+  assert.equal(incomplete.canAccept, false);
+  assert.equal(incomplete.canSyncPrStatus, true);
+  assert.equal(incomplete.canConfirmExternalMerge, false);
+  assert.equal(incomplete.canConfirmExternalClose, false);
+
+  const active = quickPanelModel.buildQuickPanelRow(
+    { ...drift, prNumber: 42, remoteActivity: "manual" }, "human-1", "ws-human",
+    { runId: drift.id, worktreeStatus: "unknown", skipReason: "active_remote_step" },
+  );
+  assert.equal(active.canSyncPrStatus, false);
+  assert.equal(active.canConfirmExternalMerge, false);
+  assert.equal(active.canConfirmExternalClose, false);
+  assert.equal(active.canDiscardDirectly, false);
 });
