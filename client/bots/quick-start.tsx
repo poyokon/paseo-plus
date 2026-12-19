@@ -1,9 +1,10 @@
 import { useComposer, useNewWorkspace, usePaseo, type PluginHostProps } from "@getpaseo/plugin/client";
-import { Combobox, Modal, useToast } from "@getpaseo/plugin/client/ui";
+import { Combobox, Modal, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
 import { useLayoutEffect, useRef, useState } from "react";
 import { Text, View } from "react-native";
-import { Button, row } from "../ui/primitives";
-import { space } from "../ui/tokens";
+import { Button } from "../ui/primitives";
+import { font, radius, space } from "../ui/tokens";
+import { BotAvatar } from "./identity";
 import { launchBot, type BotLauncher } from "./launch";
 import { formatBotRpcError, sortBots } from "./model";
 import { useBots } from "./store";
@@ -22,7 +23,7 @@ export function BotComposer(props: Props) {
   return <BotActions key={props.host.id} {...props} composer={composer} />;
 }
 
-function BotActions({ host, theme, launcher, composer }: Props & { composer?: ReturnType<typeof useComposer> }) {
+function BotActions({ host, theme, layout, launcher, composer }: Props & { composer?: ReturnType<typeof useComposer> }) {
   const store = useBots();
   const paseo = usePaseo();
   const toast = useToast();
@@ -71,7 +72,7 @@ function BotActions({ host, theme, launcher, composer }: Props & { composer?: Re
   }
 
   if (!composer) {
-    return <Combobox title="Bot" icon="Bot" value={null} disabled={!!busy}
+    return <Combobox title="快捷会话" icon="Bot" value={{ id: "", label: layout.compact ? "选择 Bot" : "Bot" }} disabled={!!busy}
       search={async ({ query }) => {
         const needle = query.trim().toLowerCase();
         return bots.filter(bot => [bot.name, bot.roleTitle].some(text => text?.toLowerCase().includes(needle)))
@@ -80,24 +81,35 @@ function BotActions({ host, theme, launcher, composer }: Props & { composer?: Re
       onSelect={({ item }) => start(item.id, item.label)} />;
   }
 
-  return <View style={row}>
+  return <>
     <Button theme={theme} size="sm" variant="ghost" icon="Bot" label="发给 Bot"
       disabled={!!busy} onPress={() => setVisible(true)} />
     {visible && <Modal open title="仅发送文字给 Bot"
       onOpenChange={open => { if (!locked.current) setVisible(open); }}>
       <Modal.Content>
         <View style={{ gap: space.md }}>
-          <Text style={{ color: theme.colors.foreground }} numberOfLines={4}>
-            {empty ? "请先在输入框中填写消息。" : composer.prompt}
-          </Text>
-          <Text style={{ color: theme.colors.foreground }}>不发送附件。原输入框的回车键仍会创建普通会话。</Text>
-          <View style={row}>
-            {bots.map(({ id, name }) => <Button key={id} theme={theme} size="sm" icon="Send"
-              label={`发送给 ${name}`} accessibilityLabel={`仅发送文字给 ${name}`}
-              disabled={!!busy || empty} busy={busy === id} onPress={() => void start(id, name)} />)}
+          <View style={{ backgroundColor: theme.colors.surface2, padding: space.md, borderRadius: radius.medium }}>
+            <Text style={{ color: empty ? theme.colors.foregroundMuted : theme.colors.foreground }} numberOfLines={4}>
+              {empty ? "请先在输入框中填写消息。" : composer.prompt}
+            </Text>
           </View>
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: font.small }}>
+            仅发送上方文字，不包含附件。原输入框回车仍会创建普通会话。
+          </Text>
+          <ScrollView style={{ maxHeight: 280 }}>
+            {bots.map(bot => <View key={bot.id} style={{ flexDirection: "row", alignItems: "center",
+              gap: space.md, paddingHorizontal: space.sm, minHeight: 52 }}>
+              <BotAvatar bot={bot} size={32} />
+              <View style={{ flex: 1, minWidth: 0 }}>
+                <Text numberOfLines={1} style={{ color: theme.colors.foreground, fontWeight: "600" }}>{bot.name}</Text>
+                {!!bot.roleTitle && <Text numberOfLines={1} style={{ color: theme.colors.foregroundMuted, fontSize: font.small }}>{bot.roleTitle}</Text>}
+              </View>
+              <Button theme={theme} size="sm" label="发送" icon="Send" accessibilityLabel={`仅发送文字给 ${bot.name}`}
+                disabled={!!busy || empty} busy={busy === bot.id} onPress={() => void start(bot.id, bot.name)} />
+            </View>)}
+          </ScrollView>
         </View>
       </Modal.Content>
     </Modal>}
-  </View>;
+  </>;
 }
