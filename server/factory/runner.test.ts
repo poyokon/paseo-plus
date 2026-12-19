@@ -13184,7 +13184,7 @@ test("external merge polling preflights every repository before squash-merge cle
         await symlink(join(projectCwd, "node_modules"), join(cwd, "node_modules"), "dir");
         return {
           projectId: id, projectName: id, alias: id, workspaceId: "ws-" + id, workspaceName: id,
-          order, cwd, projectCwd, worktreeIsolated: true, branch, baseSha, baseBranch: "main", headSha,
+          order, cwd, projectCwd, worktreeIsolated: true, branch, baseSha, baseBranch: "main", headSha: headSha.toUpperCase(),
           slug: "org/" + id, host: "github.com", platform: "github" as const, prNumber: order + 1,
           targetBranch: "main", requirementRevision: 1, step: "create" as const,
         };
@@ -13252,7 +13252,6 @@ test("external merge polling preflights every repository before squash-merge cle
       } as unknown as PaseoApi;
       let terminalBusy = false;
       let investigationAgentBusy = false;
-      let remoteDrift = false;
       let apiCalls = 0;
       const runner = new FactoryRunner({
         store: new FactoryStore(storePath), hostChecks: createFakeHostChecks().manager,
@@ -13265,7 +13264,7 @@ test("external merge polling preflights every repository before squash-merge cle
           return { stderr: "", stdout: JSON.stringify({
             number: intent.prNumber, html_url: `https://github.com/${intent.slug}/pull/${intent.prNumber}`,
             state: "closed", merged: true, merge_commit_sha: "a".repeat(40),
-            head: { ref: intent.branch, sha: remoteDrift ? "b".repeat(40) : intent.headSha, repo: { full_name: intent.slug } },
+            head: { ref: intent.branch, sha: intent.headSha.toLowerCase(), repo: { full_name: intent.slug } },
             base: { ref: "main", repo: { full_name: intent.slug } },
           }) };
         },
@@ -13285,9 +13284,6 @@ test("external merge polling preflights every repository before squash-merge cle
         assert.deepEqual(archived, []);
         assert.equal((await sync()).run.revision, held.run.revision);
         await rm(dirty);
-        remoteDrift = true;
-        assert.equal((await sync()).run.phase, "review");
-        remoteDrift = false;
         terminalBusy = true;
         assert.match((await sync()).run.events.at(-1)?.detail ?? "", /存在终端占用/);
         terminalBusy = false;
@@ -13313,16 +13309,19 @@ test("external merge polling preflights every repository before squash-merge cle
         await assert.rejects(realpath(intent.cwd), { code: "ENOENT" });
         await assert.rejects(git(intent.projectCwd, "rev-parse", "--verify", "refs/heads/" + intent.branch));
       }
-      assert.equal((await new FactoryStore(storePath).load())[0]?.delivery?.localBranchDeleted, true);
+      const persisted = (await new FactoryStore(storePath).load())[0]?.delivery;
+      assert.equal(persisted?.localBranchDeleted, true);
+      if (scenario === "multi") {
+        for (const repo of persisted?.repos ?? []) assert.equal(repo.cleanup?.localBranchRetained, false);
+      } else {
+        assert.equal(persisted?.cleanup?.localBranchRetained, false);
+      }
     });
   }
 });
 
-test("external PR poller backs off across runs and aborts immediately on close", async (t) => {
-  const dir = await makeTempDir(t);
-  const storePath = join(dir, "runs.json");
-  const timestamp = new Date().toISOString();
-  const seed = (id: string, current: boolean) => FactoryRunSchema.parse({
+function makePrPollRun(dir: string, timestamp: string, id: string, current = true): FactoryRun {
+  return FactoryRunSchema.parse({
     ...createRun({ id, projectId: id, projectName: id, workspaceId: id, workspaceName: id, cwd: dir, requirement: "Poll", stopAt: "pr" }, timestamp),
     phase: "review", status: "ready", activeSlot: null, activeAgentId: null, baseSha: "a".repeat(40),
     branch: "factory/" + id, prNumber: 1,
@@ -13333,7 +13332,16 @@ test("external PR poller backs off across runs and aborts immediately on close",
       requirementRevision: 1,
     }] } : {}),
   });
-  await new FactoryStore(storePath).save([seed("current1", true), seed("current2", true), seed("legacy", false)]);
+}
+
+test("external PR poller backs off across runs and aborts immediately on close", async (t) => {
+  const dir = await makeTempDir(t);
+  const storePath = join(dir, "runs.json");
+  const timestamp = new Date().toISOString();
+  await new FactoryStore(storePath).save([
+    makePrPollRun(dir, timestamp, "current1"), makePrPollRun(dir, timestamp, "current2"),
+    makePrPollRun(dir, timestamp, "legacy", false),
+  ]);
   const starts: number[] = [];
   const started = shutdownBarrier();
   const aborted = shutdownBarrier();
@@ -13362,6 +13370,13 @@ test("external PR poller backs off across runs and aborts immediately on close",
   await delay(65);
   assert.deepEqual(starts, []);
   runner.updateSettings({ ...DEFAULT_FACTORY_SETTINGS, autoFinalizeMergedPr: true, prPollIntervalSeconds: 0.025 });
+  await delay(65);
+  assert.deepEqual(starts, []);
+  const agents = { list: async () => ({ entries: [], pageInfo: { hasMore: false } }) };
+  await runner.observeHost({ agents } as unknown as PaseoApi);
+  await delay(65);
+  assert.deepEqual(starts, []);
+  await runner.observeHost({ agents, terminals: { list: async () => ({ entries: [] }) } } as unknown as PaseoApi);
   await Promise.race([started.promise, delay(1_000).then(() => assert.fail("poll did not resume"))]);
   assert.ok(starts[1]! - starts[0]! >= 45);
   assert.ok(starts[2]! - starts[1]! >= 95);
@@ -13369,4 +13384,60 @@ test("external PR poller backs off across runs and aborts immediately on close",
   await aborted.promise;
   await delay(35);
   assert.equal(starts.length, 3);
+});
+
+test("external PR polling stops on closed and head drift holds and resumes after reopening", async (t) => {
+  const dir = await makeTempDir(t);
+  const storePath = join(dir, "runs.json");
+  const runId = "held";
+  const seed = makePrPollRun(dir, new Date().toISOString(), runId);
+  await new FactoryStore(storePath).save([seed]);
+  const host = {
+    agents: { list: async () => ({ entries: [], pageInfo: { hasMore: false } }) },
+    terminals: { list: async () => ({ entries: [] }) },
+  } as unknown as PaseoApi;
+  const settings = { ...DEFAULT_FACTORY_SETTINGS, autoFinalizeMergedPr: true, prPollIntervalSeconds: 0.025 };
+  let apiCalls = 0;
+  let state = "closed";
+  let headSha = seed.remoteDelivery![0]!.headSha;
+  const makeRunner = () => new FactoryRunner({
+    store: new FactoryStore(storePath),
+    hostChecks: createFakeHostChecks().manager,
+    settings: async () => settings,
+    exec: async (command) => {
+      if (command === "git") return { stdout: "https://github.com/org/test.git", stderr: "" };
+      apiCalls++;
+      return { stderr: "", stdout: JSON.stringify({
+        number: 1, html_url: "https://github.com/org/test/pull/1", state, merged: false,
+        head: { ref: seed.branch, sha: headSha, repo: { full_name: "org/test" } },
+        base: { ref: "main", repo: { full_name: "org/test" } },
+      }) };
+    },
+  });
+  const runner = makeRunner();
+  t.after(() => runner.close());
+  await runner.observeHost(host);
+  const read = () => runner.getRun(runId);
+  const hold = () => waitForRunCondition("polling hold", read,
+    (run) => run.events.at(-1)?.kind === "external_finalize_held");
+  assert.equal((await hold()).delivery?.prState, "closed");
+  await delay(85);
+  assert.equal(apiCalls, 1);
+
+  state = "open";
+  const reopened = await runner.syncPrStatus({ runId }, host);
+  assert.equal(reopened.run.events.at(-1)?.kind, "pr_reopened");
+  headSha = "c".repeat(40);
+  const drifted = await hold();
+  assert.equal(drifted.delivery?.prState, "open");
+  assert.match(drifted.events.at(-1)?.detail ?? "", /精确 HEAD/);
+  await delay(85);
+  assert.equal(apiCalls, 3);
+
+  await runner.close();
+  const restarted = makeRunner();
+  t.after(() => restarted.close());
+  await restarted.observeHost(host);
+  await delay(85);
+  assert.equal(apiCalls, 3);
 });
