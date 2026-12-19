@@ -29,6 +29,7 @@ const compileTsx = (rel: string): ModLoader =>
 
 const loadPrimitives = compileTsx("../ui/primitives.tsx");
 const loadDispatchHistory = compileTsx("./dispatch-history.tsx");
+const loadPlanDisclosure = compileTsx("./plan-disclosure.tsx");
 const loadConversationCard = compileTsx("./conversation-card.tsx");
 const theme: PluginHostProps["theme"] = {
   colors: {
@@ -170,6 +171,7 @@ function createHarness(opts: {
   syncPrStatus?: () => Promise<{ summary: string }>;
   skipDelete?: boolean;
   skipArchive?: boolean;
+  staticPreview?: boolean;
 }) {
   const renderer = createRenderer();
   const calls = {
@@ -218,7 +220,7 @@ function createHarness(opts: {
     "@getpaseo/plugin/client/ui": { Icon: host("Icon"), TextInput: host("TextInput"), useToast: () => ({ show() {}, error: (message: string) => calls.errors.push(message) }) },
     "../../shared/factory": sharedFactory, "../../shared/factory-evidence": factoryEvidence,
     "../ui/tokens": uiTokens, "./tokens": uiTokens,
-    "./model": factoryModel, "./conversation-model": conversationModel, "./session-detail": { CompactProgressBar: () => null },
+    "./model": factoryModel, "./conversation-model": conversationModel, "./session-detail": { CompactProgressBar: host("CompactProgressBar") },
     "./store": { useFactoryFeed: () => feed, useFactoryClock: () => Date.parse("2026-12-16T15:01:00.000Z") },
   };
   const req = (id: string) => { if (id in modules) return modules[id]; throw new Error(`Unexpected require: ${id}`); };
@@ -228,6 +230,9 @@ function createHarness(opts: {
   const dispatchMod: Record<string, unknown> = {};
   loadDispatchHistory(dispatchMod, req);
   modules["./dispatch-history"] = dispatchMod;
+  const planDisclosure: Record<string, unknown> = {};
+  loadPlanDisclosure(planDisclosure, req);
+  modules["./plan-disclosure"] = planDisclosure;
   const cardMod: Record<string, unknown> = {};
   loadConversationCard(cardMod, req);
   const ConversationCard = cardMod.ConversationCard as (props: ConversationCardProps) => unknown;
@@ -237,7 +242,7 @@ function createHarness(opts: {
     primitives,
     render: renderer.render,
     renderCard: (agentId: string, runId = "run-1", activeTheme: PluginHostProps["theme"] = theme, workspaceId = "ws-source") =>
-      renderer.render({ type: ConversationCard, props: { agentId, workspaceId, runId, theme: activeTheme }, key: null }),
+      renderer.render({ type: ConversationCard, props: { agentId, workspaceId, runId, theme: activeTheme, staticPreview: opts.staticPreview }, key: null }),
     rerender: renderer.rerender,
   };
 }
@@ -334,9 +339,37 @@ test("验收未检查与检查失败时禁止点击验收", () => {
     runs: [makeReviewRun({ checkRuns: [makeCheck({ exitCode: 1, passed: 5, failed: 1 })] })],
   }).renderCard("agent-main");
   assert.equal(findPressables(failed, /验收/).length, 0);
-  assert.match(collectText(failed), /有阻塞待处理/);
+  assert.match(collectText(failed), /自动检查未通过/);
   assert.match(collectText(failed), /1 ✗/);
   assert.match(collectText(failed), /当前暂不可直接验收/);
+});
+
+test("无需自动检查的本地任务展示可核对归档的绿色结论", () => {
+  const tree = createHarness({
+    runs: [makeReviewRun({ executionKind: "ops-local", checkRuns: [] })],
+  }).renderCard("agent-main");
+  assert.match(collectText(tree), /报告已就绪，请人工核对后归档/);
+  assert.doesNotMatch(collectText(tree), /未跑.*检查|跑一下检查/);
+  const verdict = findAll(tree, (node) => node.type === "Text" && node.props.children === "待核对归档" && node.props.numberOfLines === 1).at(-1);
+  assert.equal((verdict?.props.style as { color?: string } | undefined)?.color, theme.colors.statusSuccess);
+});
+
+test("聊天卡预览失败用危险色，待合并 PR 用提示色", () => {
+  const ready = makeReviewRun();
+  const colors = uiTokens.createUiTokens(uiTokens.readableSurfaceTheme(theme));
+  const cases = [
+    [makeReviewRun({ preview: { status: "failed", url: null, note: null, source: "remote-docker", updatedAt: ready.updatedAt } }),
+      "预览失败", colors.danger],
+    [makeReviewRun({ delivery: {
+      mode: "push-pr", targetBranch: "main", prUrl: "https://example.test/pull/7", prNumber: 7, prState: "open", summary: "已创建示例 PR", at: ready.updatedAt,
+      commitSha: null, worktreeCleaned: false,
+    } }), "等待合并", colors.statusInfo],
+  ] as const;
+  for (const [run, label, color] of cases) {
+    const tree = createHarness({ runs: [run] }).renderCard("agent-main");
+    const badge = findAll(tree, (node) => node.type === "Text" && node.props.children === label)[0];
+    assert.equal((badge?.props.style as { color?: string } | undefined)?.color, uiTokens.readableTextColor(color, colors.surface2), label);
+  }
 });
 
 test("当前失败优先于五条更新的成功检查", () => {
@@ -428,7 +461,7 @@ test("检查与复核通过后仅提供 keep-branch 安全验收且不清理工�
   assert.match(collectText(h.rerender()), /已结束任务 · 已保留分支与工作树/);
 });
 
-test("运行中状态指示在绿色主题 accent 下使用标准蓝，默认 info 徽章保持 accent", () => {
+test("运行中状态指示在绿色主题 accent 下使用标准蓝，默认 info 徽章校正低对比度", () => {
   const greenTheme: PluginHostProps["theme"] = {
     colors: { ...theme.colors, accent: "#0F766E" },
   };
@@ -456,13 +489,13 @@ test("运行中状态指示在绿色主题 accent 下使用标准蓝，默认 in
     }),
     "Running status dot should use standard status blue",
   );
-  const statusBadgeText = texts.find((n) => collectText(n) === "正在做");
+  const statusBadgeText = texts.find((n) => collectText(n) === "正在实现改动");
   assert.equal(flatStyle(statusBadgeText?.props.style).color, "#60A5FA");
 
   const Badge = h.primitives.Badge as (props: Record<string, unknown>) => unknown;
   const defaultInfoBadge = h.render({ type: Badge, props: { theme: greenTheme, tone: "info", label: "推荐" }, key: null });
   const defaultInfoText = findAll(defaultInfoBadge, (n) => n.type === "Text")[0];
-  assert.equal(flatStyle(defaultInfoText?.props.style).color, "#0F766E");
+  assert.equal(flatStyle(defaultInfoText?.props.style).color, "#ffffff");
 });
 
 test("反馈草稿清空、撤销与版本隔离", () => {
@@ -824,4 +857,164 @@ test("调度记录区分请求与实际，展开显示返工依据、额度和�
   assert.match(text, /推理缺陷返工/);
   assert.match(text, /17%/);
   assert.match(text, /300\s*\/\s*55/);
+});
+
+test("聊天卡始终可只读展开规划，包括自动执行、失败和已完成", () => {
+  const plan = sharedFactory.FactoryPlanSchema.parse({
+    summary: "规划摘要示例", steps: ["执行步骤示例"], acceptance: ["验收标准示例"],
+  });
+  const states: Partial<FactoryRun>[] = [
+    { phase: "prepare", status: "running", plan: null },
+    { phase: "prepare", status: "needs_input", plan },
+    { phase: "build", status: "running", plan, skipPlanConfirm: true, checkRuns: [], review: null },
+    { phase: "build", status: "failed", plan },
+    { phase: "done", status: "done", plan },
+  ];
+
+  for (const state of states) {
+    const h = createHarness({ runs: [makeReviewRun(state)] });
+    const tree = h.renderCard("agent-main");
+    if (state.skipPlanConfirm) {
+      assert.match(collectText(tree), /正在实现改动/);
+      assert.doesNotMatch(collectText(tree), /待产出改动|未跑检查/);
+    }
+    const [toggle] = findAll(tree, (node) => node.type === "Pressable" && collectText(node).trim() === "查看规划");
+    assert.ok(toggle, state.status);
+    assert.doesNotMatch(collectText(tree), /规划摘要示例|执行步骤示例|验收标准示例/);
+    (toggle.props.onPress as () => void)();
+    const opened = h.rerender();
+    if (state.plan) {
+      assert.equal(collectText(opened).match(/规划摘要示例/g)?.length, 1);
+      assert.match(collectText(opened), /执行步骤示例.*验收标准示例/);
+    } else {
+      assert.match(collectText(opened), /暂无规划/);
+    }
+    const [close] = findAll(opened, (node) => node.type === "Pressable" && collectText(node).trim() === "收起规划");
+    assert.ok(close);
+    (close.props.onPress as () => void)();
+    assert.doesNotMatch(collectText(h.rerender()), /规划摘要示例|暂无规划/);
+    assert.equal(h.feed.runs[0]?.status, state.status);
+    assert.deepEqual(h.calls.acceptRun, []);
+  }
+});
+
+test("静态已完成卡显示成果与规划，省去连接和空证据提示", () => {
+  const h = createHarness({
+    staticPreview: true, connectionState: "connecting",
+    runs: [makeReviewRun({
+      phase: "done", status: "done", checkRuns: [], review: null,
+      build: { summary: "最近更新的资料排在前面。", changedFiles: [], commitSha: null, at: "2026-12-19T06:00:00Z" },
+    })],
+  });
+  const tree = h.renderCard("agent-main");
+  const copy = collectText(tree);
+  assert.match(copy, /最近更新的资料排在前面。/);
+  assert.match(copy, /查看规划/);
+  assert.equal(copy.match(/已完成/g)?.length, 1);
+  assert.doesNotMatch(copy, /正在重新连接|刷新|未跑|0 文件|已结束任务|删除记录/);
+  assert.equal(h.calls.refresh, 0);
+});
+
+test("失败卡在规划前显示可读原因与影响，并过滤技术异常", () => {
+  const lastError = "CSV 导入失败：缺少日期列。";
+  for (const input of [lastError, "TypeError: 解析失败 /sample/private.ts token=secret-value"]) {
+    const h = createHarness({
+      staticPreview: true,
+      runs: [makeReviewRun({ phase: "build", status: "failed", lastError: input })],
+    });
+    const copy = collectText(h.renderCard("agent-main"));
+    const reason = input === lastError ? lastError : "记录中没有可显示的具体原因。";
+    assert.ok(copy.includes(reason));
+    assert.equal(copy.includes("补齐日期列后重试"), input === lastError);
+    assert.ok(copy.indexOf(reason) < copy.indexOf("查看规划"));
+    assert.match(copy, /改动未完成|仍可查看上一次生成的效果/);
+    assert.doesNotMatch(copy, /TypeError|private\.ts|secret-value/);
+  }
+});
+
+test("技术证据可展开查看英文 API 错误，过滤后续堆栈和凭据", () => {
+  const h = createHarness({ staticPreview: true, connectionState: "reconnecting",
+    runs: [makeReviewRun({ phase: "build", status: "failed", review: null, checkRuns: [],
+      lastError: "API request failed: server returned 503.\n  at sync (/private/sync.ts:12:3)\nAuthorization: Bearer example-secret" })] });
+  const card = h.renderCard("agent-main");
+  assert.match(collectText(card), /上游服务暂时不可用（HTTP 503）/);
+  assert.match(collectText(card), /等待服务恢复后，由有权限的人员重试/);
+  assert.doesNotMatch(collectText(card), /server returned 503/);
+  pressCardButton(card, "证据明细");
+  const copy = collectText(h.rerender());
+  assert.match(copy, /API request failed: server returned 503/);
+  assert.doesNotMatch(copy, /private\/sync|example-secret|Authorization/);
+});
+
+test("failure evidence excludes the reason already shown above the plan", () => {
+  const lastError = "CSV 导入失败：缺少日期列。";
+  const run = makeReviewRun({ phase: "build", status: "failed", lastError, build: null, review: null,
+    checkRuns: [], branch: null, confirmedConstraints: [] });
+  const withoutEvidence = createHarness({ staticPreview: true, runs: [run] });
+  assert.doesNotMatch(collectText(withoutEvidence.renderCard("agent-main")), /证据明细/);
+  const withBranch = createHarness({ staticPreview: true, runs: [{ ...run, branch: "factory/sample-import" }] });
+  pressCardButton(withBranch.renderCard("agent-main"), "证据明细");
+  const copy = collectText(withBranch.rerender());
+  assert.match(copy, /sample-import/);
+  assert.equal(copy.split(lastError).length - 1, 1);
+});
+
+test("unclassified safe technical info points to details", () => {
+  const h = createHarness({ staticPreview: true, runs: [makeReviewRun({
+    phase: "build", status: "failed", lastError: "Invalid response format.",
+  })] });
+  const card = h.renderCard("agent-main");
+  assert.match(collectText(card), /下方详情中有失败原因/);
+  pressCardButton(card, "证据明细");
+  assert.match(collectText(h.rerender()), /Invalid response format/);
+});
+
+
+test("failed preview yields to blocked verification and preserves the acceptance badge", () => {
+  const approved = makeReviewRun();
+  const preview: FactoryRun["preview"] = {
+    status: "failed", source: "local-host", url: "https://stale.example.test",
+    note: "示例预览失败", updatedAt: approved.updatedAt,
+  };
+  for (const [run, label, tone] of [
+    [approved, "可以验收", "success"],
+    [makeReviewRun({ review: { ...approved.review!, verdict: "rework", blockers: ["权限未核对"] } }),
+      "复核发现问题", "danger"],
+    [makeReviewRun({ checkRuns: [] }), "未跑自动检查", "warning"],
+  ] as const) {
+    const h = createHarness({ staticPreview: true, runs: [{ ...run, preview }] });
+    const tree = h.renderCard("agent-main");
+    const tokens = uiTokens.createUiTokens(uiTokens.readableSurfaceTheme(theme));
+    const badgeColor = (copy: string) => {
+      const [badge] = findAll(tree, (node) => node.type === "Text" && node.props.children === copy);
+      return (badge?.props.style as { color?: string } | undefined)?.color;
+    };
+    assert.equal(badgeColor(tone === "success" ? "预览失败" : label),
+      uiTokens.readableTextColor(tokens.tones[tone === "success" ? "danger" : tone], tokens.surface2));
+    assert.equal(findAll(tree, (node) => node.type === "CompactProgressBar")[0]?.props.tone, tone === "success" ? "danger" : tone);
+    assert.match(collectText(tree), /预览未能启动/);
+    assert.equal(badgeColor(label), uiTokens.readableTextColor(tokens.tones[tone], tokens.surface2), label);
+    assert.equal(findPressables(tree, "看效果").length, 0);
+  }
+});
+
+test("static PR status retains context without host actions and uses readable progress text", () => {
+  const run = makeReviewRun({ delivery: makePrDelivery("open") });
+  const h = createHarness({ staticPreview: true, runs: [run] });
+  const progress = factoryModel.buildRunProgress(run);
+  assert.equal(progress.tone, "info");
+  const lightTheme = { ...theme, colors: { ...theme.colors, surface0: "#ffffff" } };
+  for (const activeTheme of [lightTheme, theme]) {
+    const tree = h.renderCard("agent-main", run.id, activeTheme);
+    assert.match(collectText(tree), /PR #42 等待人工合并/);
+    assert.doesNotMatch(collectText(tree), /可刷新状态|直接确认收尾/);
+    assert.equal(findPressables(tree, /刷新 PR 状态|同步远端 HEAD|确认外部已/).length, 0);
+    const [label] = findAll(tree, (node) => node.type === "Text" && node.props.children === progress.label);
+    const tokens = uiTokens.createUiTokens(activeTheme);
+    assert.equal((label?.props.style as { color: string }).color, activeTheme === lightTheme ? "#000000" : tokens.statusInfo);
+    assert.equal(findAll(tree, (node) => node.type === "CompactProgressBar")[0]?.props.tone, "info");
+  }
+
+  const recovery = createHarness({ staticPreview: true, runs: [makePausedPrRun(42)] }).renderCard("agent-main");
+  assert.equal(findPressables(recovery, /刷新 PR 状态|同步远端 HEAD|确认外部已/).length, 0);
 });

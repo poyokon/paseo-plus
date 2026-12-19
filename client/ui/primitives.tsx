@@ -2,7 +2,7 @@ import type { PluginTheme } from "@getpaseo/plugin";
 import { Icon, TextInput } from "@getpaseo/plugin/client/ui";
 import type { ReactNode, ComponentProps } from "react";
 import { Pressable, Text, View, type StyleProp, type ViewStyle } from "react-native";
-import { createUiTokens, fieldStyle, font, radius, space, type Tone } from "./tokens";
+import { createUiTokens, fieldStyle, readableTextColor, font, radius, space, type Tone } from "./tokens";
 
 type Themed = { theme: PluginTheme };
 export const row = { flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: space.sm } as const;
@@ -65,13 +65,14 @@ export function Badge({ theme, label, icon, tone = "muted", color: customColor }
   label: string; icon?: string; tone?: Tone; color?: string;
 }) {
   const t = createUiTokens(theme);
-  const color = customColor ?? t.tones[tone];
+  const toneColor = customColor ?? t.tones[tone];
+  const color = readableTextColor(toneColor, t.surface2);
   return <View style={{
     flexDirection: "row", alignItems: "center", alignSelf: "flex-start", maxWidth: "100%",
     gap: space.xs, borderRadius: radius.small, paddingHorizontal: space.sm, paddingVertical: space.xs,
-    backgroundColor: !customColor && tone === "muted" ? t.surface2 : t.tint(color),
+    backgroundColor: t.surface2,
   }}>
-    {icon && <Icon name={icon} size={13} color={color} />}
+    {icon && <Icon name={icon} size={13} color={toneColor} />}
     <Text numberOfLines={1} style={{ color, flexShrink: 1, fontSize: font.small, fontWeight: "600" }}>{label}</Text>
   </View>;
 }

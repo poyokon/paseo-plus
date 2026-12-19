@@ -11,7 +11,7 @@ import { Icon } from "@getpaseo/plugin/client/ui";
 import { memo, useCallback, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import type { SidebarGroupingMode } from "../../shared/sidebar-view";
-import { alphaHex, font, radius, space, statusInfoColor, stroke } from "../ui/tokens";
+import { alphaHex, font, radius, space, statusInfoColor, stroke, readableTextColor } from "../ui/tokens";
 import {
   formatWorkspaceDiffStat,
   formatWorkspaceRowLabels,
@@ -499,8 +499,8 @@ export const WorkspaceItemRow = memo(function WorkspaceItemRow({
   compact: boolean;
   pendingStatus?: SidebarPendingSignal;
   onIgnorePending?: () => void;
-  onTogglePin: (ref: WorkspaceRef, currentPinned: boolean) => void;
-  onRequestArchive: (ref: WorkspaceRef, title: string) => void;
+  onTogglePin?: (ref: WorkspaceRef, currentPinned: boolean) => void;
+  onRequestArchive?: (ref: WorkspaceRef, title: string) => void;
 }) {
   const workspace = useWorkspace(reference);
   const [rowHovered, setRowHovered] = useState(false);
@@ -510,7 +510,7 @@ export const WorkspaceItemRow = memo(function WorkspaceItemRow({
   }, [navigation, reference]);
 
   const handleTogglePin = useCallback(() => {
-    onTogglePin(reference, effectivePinned);
+    onTogglePin?.(reference, effectivePinned);
   }, [onTogglePin, reference, effectivePinned]);
 
   const handleRequestArchive = useCallback(() => {
@@ -518,7 +518,7 @@ export const WorkspaceItemRow = memo(function WorkspaceItemRow({
       return;
     }
     const title = workspace.title?.trim() || workspace.name;
-    onRequestArchive(reference, title);
+    onRequestArchive?.(reference, title);
   }, [workspace, onRequestArchive, reference]);
 
   if (!workspace) {
@@ -575,7 +575,8 @@ export const WorkspaceItemRow = memo(function WorkspaceItemRow({
   const labelSummary = formatWorkspaceRowLabels(workspace.labels);
   const statusBadge = pendingStatus ? pendingLabel(pendingStatus) :
     isUrgentFailed ? "出错" : isUrgentInput ? "待确认" : null;
-  const badgeColor = isUrgentFailed || statusBadge === "待介入" ? colors.statusDanger : colors.statusWarning;
+  const badgeColor = isUrgentFailed || statusBadge === "待介入" || statusBadge === "预览失败"
+    ? colors.statusDanger : colors.statusWarning;
   const accessibilityLabel = [
     `打开工作区 ${title}`,
     botBadge ? `Bot ${botBadge.name}` : null,
@@ -729,7 +730,7 @@ export const WorkspaceItemRow = memo(function WorkspaceItemRow({
               >
                 <Text
                   style={{
-                    color: badgeColor,
+                    color: readableTextColor(badgeColor, active ? colors.surface0 : colors.surface2),
                     fontSize: font.small,
                     fontWeight: "700",
                     lineHeight: 16,
@@ -832,7 +833,7 @@ export const WorkspaceItemRow = memo(function WorkspaceItemRow({
             <Text style={labelTextStyle}>忽略</Text>
           </Pressable>
         ) : null}
-        <Pressable
+        {onTogglePin ? <Pressable
           accessibilityRole="button"
           accessibilityLabel={effectivePinned ? `取消置顶 ${title}` : `置顶 ${title}`}
           disabled={isArchiving}
@@ -861,9 +862,9 @@ export const WorkspaceItemRow = memo(function WorkspaceItemRow({
             size={14}
             color={hitstopActive || effectivePinned ? colors.accent : colors.foregroundMuted}
           />
-        </Pressable>
+        </Pressable> : null}
 
-        <Pressable
+        {onRequestArchive ? <Pressable
           accessibilityRole="button"
           accessibilityLabel={`归档工作区 ${title}`}
           disabled={isArchiving}
@@ -882,7 +883,7 @@ export const WorkspaceItemRow = memo(function WorkspaceItemRow({
           })}
         >
           <Icon name="Archive" size={14} color={colors.foregroundMuted} />
-        </Pressable>
+        </Pressable> : null}
       </View>
     </View>
   );

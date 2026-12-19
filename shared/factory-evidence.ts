@@ -37,7 +37,7 @@ export function latestCheckRunsByCommand(checks: readonly FactoryCheckRun[]): Fa
 }
 
 export function getVerificationBlockReason(
-  run: FactoryRun,
+  run: Pick<FactoryRun, "phase" | "status" | "review" | "checkRuns" | "executionKind" | "repos">,
   requiredRepoIds?: readonly string[],
 ): string | null {
   if (run.phase !== "review" || run.status !== "ready") {

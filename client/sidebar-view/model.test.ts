@@ -822,6 +822,7 @@ test("factory-only workspaces stay excluded when factory agents close or only de
 
 test("FactoryStore classifies running workspaces when background workers are absent", () => {
   const run = {
+    id: "running", createdAt: "2026-12-19T01:00:00Z", phase: "build",
     status: "running",
     archivedAt: null,
     workspaceId: "shared-id",
@@ -830,7 +831,7 @@ test("FactoryStore classifies running workspaces when background workers are abs
   } as import("../../shared/factory").FactoryRun;
   const snapshot = {
     hostId: "host-a",
-    runs: [run, { ...run, status: "done" as const, workspaceId: "done" }],
+    runs: [run, { ...run, id: "done", status: "done" as const, workspaceId: "done" }],
   };
   const keys = factoryStoreRunningWorkspaceKeys(snapshot, true);
   assert.deepEqual([...keys], ['["host-a","shared-id"]', '["host-a","repo"]']);
@@ -1624,6 +1625,7 @@ test("Bot workspace visibility counts closed foreground threads on either side",
 
 test("active factory origins are deduplicated and fall back when runs end or the feed is unreliable", () => {
   const origin = {
+    id: "active", createdAt: "2026-12-19T02:00:00Z", workspaceId: "worker",
     phase: "build",
     status: "running",
     archivedAt: null,
@@ -1634,8 +1636,8 @@ test("active factory origins are deduplicated and fall back when runs end or the
   const otherKey = JSON.stringify(["host-b", "workspace"]);
   const hosts = [{ serverId: "host-a" }, { serverId: "host-b" }];
   const inactive = [
-    { ...origin, phase: "done", status: "done" },
-    { ...origin, phase: "canceled", status: "canceled" },
+    { ...origin, id: "done", createdAt: "2026-12-19T01:00:00Z", phase: "done", status: "done" },
+    { ...origin, id: "canceled", createdAt: "2026-12-19T01:00:00Z", phase: "canceled", status: "canceled" },
     { ...origin, archivedAt: "2026-12-19T00:00:00Z" },
     { ...origin, originAgentId: " " },
     { ...origin, originWorkspaceId: " " },
@@ -1669,8 +1671,53 @@ test("active factory origins are deduplicated and fall back when runs end or the
   }), "ready");
 });
 
+const approvedReview = {
+  verdict: "approved", summary: "已复核", blockers: [], advisories: [], unverified: [], commitSha: null, at: "",
+} satisfies NonNullable<import("../../shared/factory").FactoryRun["review"]>;
+const passedCheck = factoryShared.FactoryCheckRunSchema.parse({
+  id: "test", command: "npm test", kind: "test", exitCode: 0, passed: 1, failed: 0,
+  durationMs: 1, summary: "通过", logUrl: null, at: "2026-12-19T01:00:00Z", source: "local-host",
+});
+const verified = { executionKind: "git-code" as const, review: approvedReview, checkRuns: [passedCheck], repos: [] };
+const failedPreview = { status: "failed", url: null, note: null, source: "remote-docker", updatedAt: "" } as const;
+
+test("ready sidebar labels require the same verification evidence as the workbench", () => {
+  const run = factoryShared.FactoryRunSchema.parse({
+    ...verified, id: "ready", phase: "review", status: "ready", projectId: "p", projectName: "P",
+    workspaceId: "worker", workspaceName: "Worker", originWorkspaceId: "origin",
+    cwd: "/fixture", title: "任务", requirement: "检查", createdAt: "", updatedAt: "",
+  });
+  const workspace = { title: "任务", name: "任务", branch: null, labels: [],
+    projectDisplayName: "P", projectRootPath: "/fixture", indicatorLabel: null };
+  const cases: [typeof run, string][] = [
+    [{ ...run, review: { ...approvedReview, verdict: "rework", blockers: ["仍有阻塞"] },
+      reworkRound: run.maxRework }, "待介入"],
+    [{ ...run, review: { ...approvedReview, blockers: ["仍有阻塞"] } }, "待介入"],
+    [{ ...run, review: null }, "待介入"],
+    [{ ...run, checkRuns: [] }, "待介入"],
+    [{ ...run, checkRuns: [{ ...passedCheck, exitCode: 1 }] }, "待介入"],
+    [{ ...run, checkRuns: [{ ...passedCheck, passed: 0 }] }, "待介入"],
+    [{ ...run, review: { ...approvedReview, unverified: ["仍待验证"] } }, "待介入"],
+    [{ ...run, preview: failedPreview }, "预览失败"],
+    [{ ...run, preview: failedPreview, checkRuns: [] }, "待介入"],
+    [{ ...run, preview: failedPreview, review: { ...approvedReview, blockers: ["仍有阻塞"] } }, "待介入"],
+    [{ ...run, preview: failedPreview, checkRuns: [{ ...passedCheck, exitCode: 1 }] }, "待介入"],
+    [{ ...run, preview: failedPreview, review: { ...approvedReview, unverified: ["仍待验证"] } }, "待介入"],
+    [{ ...run, prNumber: 18, checkRuns: [] }, "待核对交付"],
+    [{ ...run, executionKind: "ops-local", checkRuns: [] }, "待验收"],
+    [{ ...run, checkRuns: [...run.checkRuns, { ...passedCheck, exitCode: 1, at: "2026-12-18T01:00:00Z" }] }, "待验收"],
+    [run, "待验收"],
+  ];
+  for (const [input, label] of cases) {
+    const signal = model.factoryPendingByWorkspace([input]).get("origin");
+    assert.equal(signal?.label, label);
+    assert.equal(matchesWorkspaceQuery(workspace, ["待处理", label], false, signal), true);
+    assert.equal(matchesWorkspaceQuery(workspace, ["待验收"], false, signal), label === "待验收");
+  }
+});
+
 test("factory pending follows the origin workspace and clears on running, archived or terminal states", () => {
-  const run = { id: "r", workspaceId: "worker", originWorkspaceId: "origin", originAgentId: null, phase: "build",
+  const run = { ...verified, id: "r", workspaceId: "worker", originWorkspaceId: "origin", originAgentId: null, phase: "review",
     createdAt: "", updatedAt: "", archivedAt: null } as const;
   for (const [status, label] of [
     ["needs_input", "待确认"], ["ready", "待验收"], ["interrupted", "待介入"], ["failed", "待介入"],
@@ -1689,7 +1736,7 @@ test("factory pending follows the origin workspace and clears on running, archiv
 });
 
 test("running work suppresses only earlier failures from the same workspace and conversation", () => {
-  const old = { id: "old", workspaceId: "worker", originWorkspaceId: "origin", originAgentId: "chat",
+  const old = { ...verified, id: "old", workspaceId: "worker", originWorkspaceId: "origin", originAgentId: "chat",
     phase: "build", status: "interrupted", archivedAt: null,
     createdAt: "2026-12-19T06:30:00Z", updatedAt: "2026-12-19T06:55:00Z" } as const;
   const active = { ...old, id: "new", workspaceId: "other-worker", status: "running",
@@ -1699,12 +1746,25 @@ test("running work suppresses only earlier failures from the same workspace and 
   assert.equal(pending([active, { ...old, status: "failed" }]).size, 0);
   for (const other of [
     { ...active, originAgentId: "another" }, { ...active, originWorkspaceId: "elsewhere" },
-    { ...active, archivedAt: "now" }, { ...active, phase: "done" },
+    { ...active, archivedAt: "now" },
   ] as const) assert.equal(pending([other, old]).get("origin")?.label, "待介入");
-  assert.equal(pending([active, { ...old, updatedAt: "2026-12-19T07:01:00Z" }]).get("origin")?.label, "待介入");
-  for (const [status, label] of [["needs_input", "待确认"], ["ready", "待验收"]] as const) {
-    assert.equal(pending([active, { ...old, status }]).get("origin")?.label, label);
+  for (const status of ["ready", "needs_input", "interrupted", "failed"] as const) {
+    const stale = { ...old, status, updatedAt: "2026-12-19T07:01:00Z" };
+    for (const latest of [active, { ...active, phase: "done", status: "done" }] as const) {
+      assert.equal(pending([latest, stale]).size, 0);
+      assert.equal(pending([stale, latest]).size, 0);
+      const snapshot = { hostId: "host-a", runs: [stale, latest] };
+      assert.equal(buildFactoryTaskWorkspaceKeys(snapshot, "connected", null, []).size, Number(latest.status === "running"));
+      assert.equal(model.buildFactoryPendingWorkspaceSignals(snapshot, "connected", null, []).size, 0);
+    }
   }
+  const snapshot = { hostId: "host-a", runs: [old] };
+  assert.deepEqual([...model.buildFactoryPendingWorkspaceSignals(snapshot, "connected", null, [])],
+    [[JSON.stringify(["host-a", "origin"]), { kind: "factory", label: "待介入" }]]);
+  assert.equal(model.buildFactoryPendingWorkspaceSignals(snapshot, "reconnecting", null, []).size, 0);
+  assert.equal(model.buildFactoryPendingWorkspaceSignals(snapshot, "connected", "stale", []).size, 0);
+  assert.equal(model.buildFactoryPendingWorkspaceSignals({ runs: [old] }, "connected", null,
+    [{ serverId: "host-a" }, { serverId: "host-b" }]).size, 0);
 });
 
 test("pending alone is visible in search and the collapse flag participates in settings equality", () => {
@@ -1815,4 +1875,48 @@ test("countHiddenUnreadWorkspaces counts masked unreads without double-counting 
     }),
     3,
   );
+});
+
+test("newer running or completed work supersedes stale acceptance in the same conversation", () => {
+  const old = {
+    ...verified, id: "old", workspaceId: "worker", originWorkspaceId: "origin", originAgentId: "chat", archivedAt: null,
+    phase: "review", status: "ready", createdAt: "2026-12-19T01:00:00Z",
+    updatedAt: "2026-12-19T10:00:00Z", preview: failedPreview,
+  } as const;
+  const running = { ...old, id: "running", status: "running", createdAt: "2026-12-19T02:00:00Z" } as const;
+  const latest = { ...running, id: "a-latest", createdAt: "2026-12-19T03:00:00Z",
+    updatedAt: "2026-12-19T03:00:00Z" } as const;
+  const other = { ...old, id: "other", workspaceId: "other", originWorkspaceId: null, preview: undefined };
+  const workspaces = ["origin", "other"].map((key) => ({
+    ref: { key }, title: key, name: key, branch: null, labels: [], background: false,
+    projectDisplayName: "P", projectRootPath: "/project", indicatorLabel: null, indicator: "done" as const,
+  }));
+  const pendingWorkspaces = (signals: ReturnType<typeof model.factoryPendingByWorkspace>, query: string) =>
+    workspaces.filter((ws) => signals.has(ws.ref.key) &&
+      model.isWorkspacePendingCandidate(ws, new Set(), new Set(), new Set(), new Set()) &&
+      matchesWorkspaceQuery(ws, tokenizeSearchQuery(query), false, signals.get(ws.ref.key)))
+      .map((ws) => ws.ref.key);
+
+  for (const winner of [latest, { ...latest, phase: "done", status: "done" }] as const) {
+    const shuffled = [running, other, winner, old];
+    for (const input of [shuffled, [...shuffled].reverse()]) {
+      const signals = model.factoryPendingByWorkspace(input);
+      assert.equal(signals.has("origin"), false);
+      assert.deepEqual(pendingWorkspaces(signals, "待处理"), ["other"]);
+      assert.deepEqual(pendingWorkspaces(signals, "待验收"), ["other"]);
+    }
+  }
+
+  const tied = { ...old, id: "z-tied", createdAt: latest.createdAt };
+  assert.equal(model.factoryPendingByWorkspace([tied, latest, old]).has("origin"), false);
+  assert.equal(model.factoryPendingByWorkspace([latest, old, tied]).has("origin"), false);
+
+  const archived = "2026-12-19T04:00:00Z";
+  const signals = model.factoryPendingByWorkspace([
+    { ...latest, archivedAt: archived }, old, { ...running, archivedAt: archived }, other,
+  ]);
+  assert.deepEqual(signals.get("origin"), { kind: "factory", label: "预览失败" });
+  assert.equal(pendingWorkspaces(signals, "待处理").length, 2);
+  assert.deepEqual(pendingWorkspaces(signals, "预览失败"), ["origin"]);
+  assert.deepEqual(pendingWorkspaces(signals, "待验收"), ["other"]);
 });
