@@ -9,8 +9,13 @@ export const DEFAULT_AUTO_TITLE_CATEGORIES = "开发,修复,排查,调研,讨论
 export const DEFAULT_AUTO_TITLE_TEMPLATE = "{type}｜{topic}";
 export const DEFAULT_AUTO_TITLE_MAX_LENGTH = 24;
 
+export const autoTitleNamingModeSchema = z.enum(["paseo", "template"]);
+export type AutoTitleNamingMode = z.infer<typeof autoTitleNamingModeSchema>;
+export const DEFAULT_AUTO_TITLE_NAMING_MODE: AutoTitleNamingMode = "paseo";
+
 export const autoTitleSettingsSchema = z.object({
   enabled: z.boolean().default(true),
+  namingMode: autoTitleNamingModeSchema.default(DEFAULT_AUTO_TITLE_NAMING_MODE),
   categories: z.string().trim().max(120).default(DEFAULT_AUTO_TITLE_CATEGORIES),
   formatTemplate: z.string().trim().max(60).default(DEFAULT_AUTO_TITLE_TEMPLATE),
   maxLength: z.number().int().min(10).max(40).default(DEFAULT_AUTO_TITLE_MAX_LENGTH),
@@ -19,11 +24,44 @@ export const autoTitleSettingsSchema = z.object({
 export type AutoTitleSettingsValues = z.infer<typeof autoTitleSettingsSchema>;
 export const DEFAULT_AUTO_TITLE_SETTINGS: AutoTitleSettingsValues = autoTitleSettingsSchema.parse({});
 
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function hasCustomTemplateConfig(values: Record<string, unknown>): boolean {
+  const formatTemplate = typeof values.formatTemplate === "string" ? values.formatTemplate.trim() : "";
+  const categories = typeof values.categories === "string" ? values.categories.trim() : "";
+  const customInstruction = typeof values.customInstruction === "string" ? values.customInstruction.trim() : "";
+  return (
+    (formatTemplate.length > 0 && formatTemplate !== DEFAULT_AUTO_TITLE_TEMPLATE) ||
+    (categories.length > 0 && categories !== DEFAULT_AUTO_TITLE_CATEGORIES) ||
+    customInstruction.length > 0
+  );
+}
+
 export const autoTitleSettings = defineSettings({
   id: AUTO_TITLE_SETTINGS_ID,
   scope: "host",
-  version: 1,
+  version: 2,
   schema: autoTitleSettingsSchema,
+  migrate(values, fromVersion) {
+    if (fromVersion < 2 && isPlainRecord(values)) {
+      return {
+        ...values,
+        namingMode: hasCustomTemplateConfig(values) ? "template" : DEFAULT_AUTO_TITLE_NAMING_MODE,
+      };
+    }
+    return values;
+  },
+});
+
+export const readPaseoTitlePromptRpc = defineRpc({
+  name: "autotitle.paseo-prompt",
+  input: z.object({}),
+  output: z.object({
+    available: z.boolean(),
+    instructions: z.string().nullable().default(null),
+  }),
 });
 
 export const renameAgentTitleRpc = defineRpc({
@@ -78,6 +116,42 @@ function formatMonthDay(now: Date): string {
   return `${month}-${day}`;
 }
 
+function normalizeTitleMaxLength(maxLength: number): number {
+  return Math.max(10, Math.min(40, Math.floor(maxLength || DEFAULT_AUTO_TITLE_MAX_LENGTH)));
+}
+
+const WRAPPING_QUOTE_PAIRS: ReadonlyArray<readonly [string, string]> = [
+  ['"', '"'],
+  ["'", "'"],
+  ["“", "”"],
+  ["‘", "’"],
+  ["「", "」"],
+  ["『", "』"],
+  ["《", "》"],
+];
+
+function stripOuterQuotesAndTrailingPunctuation(value: string): string {
+  let current = value.trim();
+  let stripped = true;
+  while (stripped && current.length >= 2) {
+    stripped = false;
+    for (const [open, close] of WRAPPING_QUOTE_PAIRS) {
+      if (current.startsWith(open) && current.endsWith(close)) {
+        current = current.slice(open.length, current.length - close.length).trim();
+        stripped = true;
+        break;
+      }
+    }
+  }
+  return current.replace(/[。！？!?.，,；;：:\s]+$/gu, "").trim();
+}
+
+export function formatFreeAutoAgentTitle(rawTitle: string, maxLength: number): string | null {
+  const normalized = stripOuterQuotesAndTrailingPunctuation(sanitizeAutoTitleText(rawTitle));
+  if (!normalized) return null;
+  return clipText(normalized, normalizeTitleMaxLength(maxLength));
+}
+
 export function formatAutoAgentTitle(
   parts: { type: string; topic: string },
   settings: Pick<AutoTitleSettingsValues, "categories" | "formatTemplate" | "maxLength">,
@@ -102,11 +176,10 @@ export function formatAutoAgentTitle(
 
   const normalized = sanitizeAutoTitleText(rendered);
   if (!normalized) return null;
-  const limit = Math.max(10, Math.min(40, Math.floor(settings.maxLength || DEFAULT_AUTO_TITLE_MAX_LENGTH)));
-  return clipText(normalized, limit);
+  return clipText(normalized, normalizeTitleMaxLength(settings.maxLength));
 }
 
-const ALREADY_FORMATTED_TITLE_PATTERN = /^(?:[\u4e00-\u9fffA-Za-z0-9_-]{1,8}[｜|]\S|\[[^\]]{1,12}\]\s*\S|\d{2}-\d{2}[｜|\s]\S)/u;
+const ALREADY_FORMATTED_TITLE_PATTERN = /^(?:[\u4e00-\u9fffA-Za-z0-9_-]{1,8}[｜|]\S|\[[^\]]{1,12}\]\s*\S|(?:\d{4}-)?\d{2}-\d{2}[｜|\s]\S)/u;
 
 export function isAlreadyFormattedAgentTitle(title: string | null | undefined): boolean {
   const cleaned = sanitizeAutoTitleText(title ?? "");
