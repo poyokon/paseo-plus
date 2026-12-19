@@ -13814,3 +13814,128 @@ test("workbench builder lead is archived on profile replacement and new workers 
   assert.ok(builders.every((id) => archivedIds.filter((archived) => archived === id).length === 1));
   assert.deepEqual(reloadedIds, []);
 });
+
+test("startup reconciliation checks old ready PR runs idempotently and syncPrStatus loads lazily", async (t) => {
+  const dir = await makeTempDir(t);
+  const storePath = join(dir, "runs.json");
+  const oldTimestamp = "2026-01-15T00:00:00.000Z";
+  const nowTimestamp = "2026-12-19T06:00:00.000Z";
+  const headSha = "1".repeat(40);
+  const mergeCommitSha = "2".repeat(40);
+  const oldReady = FactoryRunSchema.parse({
+    ...createRun({
+      id: "stale-ready-pr",
+      projectId: "proj-stale",
+      projectName: "Stale Project",
+      workspaceId: "ws-stale",
+      workspaceName: "ws-stale",
+      cwd: dir,
+      requirement: "Old ready PR run",
+      stopAt: "pr",
+    }, oldTimestamp),
+    phase: "review",
+    status: "ready",
+    activeSlot: null,
+    activeAgentId: null,
+    baseSha: "a".repeat(40),
+    baseBranch: "main",
+    branch: "factory/stale-ready-pr",
+    prNumber: 42,
+    prUrl: "https://github.com/org/stale/pull/42",
+    prPlatform: "github",
+    delivery: {
+      mode: "push-pr",
+      targetBranch: "main",
+      prUrl: "https://github.com/org/stale/pull/42",
+      prPlatform: "github",
+      prNumber: 42,
+      commitSha: headSha,
+      merged: false,
+      worktreeCleaned: false,
+      summary: "PR #42",
+      at: oldTimestamp,
+    },
+    remoteDelivery: [{
+      projectId: "proj-stale",
+      workspaceId: "ws-stale",
+      cwd: dir,
+      projectCwd: dir,
+      branch: "factory/stale-ready-pr",
+      baseSha: "a".repeat(40),
+      headSha,
+      targetBranch: "main",
+      host: "github.com",
+      slug: "org/stale",
+      platform: "github",
+      prNumber: 42,
+      step: "create",
+      requirementRevision: 1,
+    }],
+  });
+  await new FactoryStore(storePath).save([oldReady]);
+
+  let apiReads = 0;
+  const makeExec = () => async (command: string, args: readonly string[]) => {
+    if (command === "git" && args.includes("get-url")) {
+      return { stdout: "https://github.com/org/stale.git", stderr: "" };
+    }
+    apiReads += 1;
+    return {
+      stdout: JSON.stringify({
+        number: 42,
+        html_url: "https://github.com/org/stale/pull/42",
+        state: "closed",
+        merged: true,
+        merge_commit_sha: mergeCommitSha,
+        head: { ref: "factory/stale-ready-pr", sha: headSha, repo: { full_name: "org/stale" } },
+        base: { ref: "main", repo: { full_name: "org/stale" } },
+      }),
+      stderr: "",
+    };
+  };
+
+  const runner1 = new FactoryRunner({
+    store: new FactoryStore(storePath),
+    hostChecks: createFakeHostChecks().manager,
+    settings: async () => DEFAULT_FACTORY_SETTINGS,
+    now: () => nowTimestamp,
+    exec: makeExec(),
+  });
+  try {
+    await runner1.getRun(oldReady.id);
+    await runner1.waitForIdle(oldReady.id);
+    const reconciled = await runner1.getRun(oldReady.id);
+    assert.ok(reconciled);
+    assert.equal(reconciled.status, "ready");
+    assert.equal(reconciled.delivery?.merged, true);
+    assert.equal(reconciled.delivery?.prState, "merged");
+    assert.equal(reconciled.delivery?.prMergedBy, "external");
+    assert.equal(reconciled.delivery?.mergeCommitSha, mergeCommitSha);
+    assert.equal(apiReads, 1);
+
+    const archiveAttempt = await runner1.archiveRuns({ runIds: [oldReady.id], archived: true });
+    assert.deepEqual(archiveAttempt.archivedIds, []);
+    assert.deepEqual(archiveAttempt.skippedIds, [oldReady.id]);
+  } finally {
+    await runner1.close();
+  }
+
+  const afterFirst = (await new FactoryStore(storePath).load())[0]!;
+  const runner2 = new FactoryRunner({
+    store: new FactoryStore(storePath),
+    hostChecks: createFakeHostChecks().manager,
+    settings: async () => DEFAULT_FACTORY_SETTINGS,
+    now: () => nowTimestamp,
+    exec: makeExec(),
+  });
+  try {
+    const synced = await runner2.syncPrStatus({ runId: oldReady.id });
+    assert.equal(synced.run.id, oldReady.id);
+    assert.equal(synced.changed, false);
+    await runner2.waitForIdle(oldReady.id);
+    const afterSecond = (await new FactoryStore(storePath).load())[0]!;
+    assert.equal(afterSecond.revision, afterFirst.revision);
+  } finally {
+    await runner2.close();
+  }
+});

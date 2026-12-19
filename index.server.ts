@@ -40,15 +40,8 @@ export default function contribute(server: PluginServerContext) {
   const cleanupCodexReadSync = registerCodexReadSync(server);
   const fingerprint = registerFingerprint(server, () => readNextPromptSettings());
   const tokenStats = registerTokenStats(server);
-  const tokenRefreshTimers = new Set<ReturnType<typeof setTimeout>>();
   const stopTokenRefresh = server.addHook("agent.turn.after", async () => {
     tokenStats.notifyActivity();
-    const timer = setTimeout(() => {
-      tokenRefreshTimers.delete(timer);
-      tokenStats.notifyActivity();
-    }, 900);
-    (timer as unknown as { unref?: () => void }).unref?.();
-    tokenRefreshTimers.add(timer);
   });
   const cleanupQuota = registerQuota(server);
   const botSettings = server.registerSettings(botsSettings);
@@ -119,7 +112,6 @@ export default function contribute(server: PluginServerContext) {
   return async () => {
     removeWorkspaceHook();
     stopTokenRefresh();
-    for (const timer of tokenRefreshTimers) clearTimeout(timer);
     await fingerprint.close();
     stopBotRouting();
     await cleanupSidebarPending();

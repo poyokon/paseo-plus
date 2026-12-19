@@ -26,7 +26,7 @@ const loader = registerHooks({
   },
 });
 
-const [bucketsMod, nativeMod, turnSpeedMod, ledgerMod, sharedMod, { registerLiveSpeed }] = await Promise.all([
+const [bucketsMod, nativeMod, turnSpeedMod, ledgerMod, sharedMod, collectorMod] = await Promise.all([
   import("./buckets"),
   import("./native-logs"),
   import("./turn-speed-meter"),
@@ -34,6 +34,7 @@ const [bucketsMod, nativeMod, turnSpeedMod, ledgerMod, sharedMod, { registerLive
   import("../../shared/live-speed"),
   import("./collector"),
 ]);
+const { registerLiveSpeed } = collectorMod;
 
 test.after(() => {
   loader.deregister();
@@ -3162,4 +3163,382 @@ test("active external swarm children clear parent tool wait when producing token
   const permSnap = sharedMod.LiveSpeedSnapshotSchema.parse(ledger.buildSnapshot(now, 30, [tracker]));
   assert.equal(permSnap.agents[0]!.waiting, "permission");
   assert.deepEqual(sharedMod.resolveAgentDisplayRate(permSnap.agents[0]!, now), { rate: 0, mode: "idle" });
+});
+
+test("NativeLogTailer excludes codex archived_sessions roots and directories while tailing active sessions", async (t) => {
+  const defaultLive = nativeMod.liveNativeLogRoots("/fake/home", {});
+  assert.ok(
+    defaultLive.some((r) => r.source === "codex" && r.path.endsWith("/.codex/sessions")),
+    "active codex sessions root must be included",
+  );
+  assert.ok(
+    !defaultLive.some((r) => r.source === "codex" && r.path.includes("archived_sessions")),
+    "codex archived_sessions root must be excluded from live roots",
+  );
+
+  const customLive = nativeMod.liveNativeLogRoots("/fake/home", { CODEX_HOME: "/custom/codex" });
+  assert.ok(customLive.some((r) => r.source === "codex" && r.path === "/custom/codex/sessions"));
+  assert.ok(!customLive.some((r) => r.source === "codex" && r.path.includes("archived_sessions")));
+
+  const dir = await mkdtemp(join(tmpdir(), "live-speed-codex-archived-"));
+  t.after(async () => {
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const sessionsDir = join(dir, "codex", "sessions", "2026", "12", "19");
+  const archivedDir = join(dir, "codex", "archived_sessions");
+  await mkdir(sessionsDir, { recursive: true });
+  await mkdir(archivedDir, { recursive: true });
+
+  const makeCodexJsonl = (sessionId: string, responseId: string, output: number) =>
+    [
+      JSON.stringify({
+        timestamp: "2026-12-19T06:00:00.000Z",
+        type: "session_meta",
+        payload: { id: sessionId, cwd: "/tmp/proj" },
+      }),
+      JSON.stringify({
+        timestamp: "2026-12-19T06:00:01.000Z",
+        type: "event_msg",
+        payload: { type: "user_message" },
+      }),
+      JSON.stringify({
+        timestamp: "2026-12-19T06:00:05.000Z",
+        type: "token_usage_record",
+        payload: {
+          response_id: responseId,
+          thread_id: sessionId,
+          usage: { input_tokens: 500, cached_input_tokens: 100, output_tokens: output, reasoning_output_tokens: 0 },
+          thread_token_usage: {
+            input_tokens: 500,
+            cached_input_tokens: 100,
+            output_tokens: output,
+            reasoning_output_tokens: 0,
+            total_tokens: 500 + output,
+          },
+        },
+      }),
+    ].join("\n") + "\n";
+
+  await writeFile(join(sessionsDir, "rollout-2026-12-19T06-00-00-active-1.jsonl"), makeCodexJsonl("active-1", "resp-active", 320));
+  await writeFile(join(archivedDir, "rollout-2026-12-19T06-00-00-archived-1.jsonl"), makeCodexJsonl("archived-1", "resp-archived", 999));
+
+  const seenExplicit: string[] = [];
+  const tailerExplicit = new nativeMod.NativeLogTailer({
+    roots: [
+      { source: "codex", path: join(dir, "codex", "sessions") },
+      { source: "codex", path: archivedDir },
+    ],
+    onCall: (call) => seenExplicit.push(call.sessionId),
+  });
+  await tailerExplicit.poll(true);
+  assert.deepEqual(seenExplicit, ["active-1"]);
+
+  const seenParent: string[] = [];
+  const tailerParent = new nativeMod.NativeLogTailer({
+    roots: [{ source: "codex", path: join(dir, "codex") }],
+    onCall: (call) => seenParent.push(call.sessionId),
+  });
+  await tailerParent.poll(true);
+  assert.deepEqual(seenParent, ["active-1"]);
+});
+
+test("collector backs off native polling and suppresses duplicate broadcasts when idle, polls fast while active and during post-turn grace, and wakes immediately on turn hooks", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "live-speed-idle-backoff-"));
+  const originalDir = process.env.PASEO_PLUS_DATA_DIR;
+  process.env.PASEO_PLUS_DATA_DIR = dir;
+  t.after(async () => {
+    if (originalDir === undefined) delete process.env.PASEO_PLUS_DATA_DIR;
+    else process.env.PASEO_PLUS_DATA_DIR = originalDir;
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const base = Date.parse("2026-12-19T06:00:00.000Z");
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: base });
+
+  const pollCalls: Array<{ at: number; rescan: boolean }> = [];
+  t.mock.method(nativeMod.NativeLogTailer.prototype, "poll", async (rescan: boolean) => {
+    pollCalls.push({ at: Date.now() - base, rescan });
+    return false;
+  });
+
+  const hooks = new Map<string, (event: unknown, context: unknown) => Promise<void>>();
+  let watchHandler:
+    | ((input: { windowMinutes: 30 | 60 }, ctx: { paseo: unknown; push: (s: unknown) => Promise<void>; signal: AbortSignal }) => void)
+    | null = null;
+  const server = {
+    addHook(name: string, handler: (event: unknown, context: unknown) => Promise<void>) {
+      hooks.set(name, handler);
+      return () => hooks.delete(name);
+    },
+    handle(contract: { name?: string }, handler: unknown) {
+      if (contract?.name === "livespeed.updates") watchHandler = handler as typeof watchHandler;
+    },
+  } as unknown as PluginServerContext;
+
+  const agent = {
+    id: "claude-idle-test",
+    provider: "claude",
+    model: "claude-sonnet",
+    title: "Idle Test",
+    workspaceId: "ws-1",
+    status: "idle",
+  };
+  let agentStatus = "idle";
+  const paseo = {
+    agents: {
+      list: async () => ({ entries: [], subscription: { release: async () => {} } }),
+      subscribe: () => () => {},
+      ref: () => ({
+        refresh: async () => ({ agent: { ...agent, status: agentStatus } }),
+        subscribe: () => () => {},
+        timeline: {
+          subscribe: () => Object.assign(() => {}, { ready: Promise.resolve() }),
+        },
+      }),
+    },
+  };
+
+  const cleanup = registerLiveSpeed(server);
+  const abort = new AbortController();
+  const pushed: Array<ReturnType<typeof sharedMod.LiveSpeedSnapshotSchema.parse>> = [];
+
+  const drain = async () => {
+    for (let i = 0; i < 6; i += 1) await setImmediate();
+  };
+
+  try {
+    watchHandler!(
+      { windowMinutes: 30 },
+      {
+        paseo,
+        signal: abort.signal,
+        push: async (snap) => {
+          pushed.push(sharedMod.LiveSpeedSnapshotSchema.parse(snap));
+        },
+      },
+    );
+    await drain();
+    assert.equal(pushed.length, 1, "initial subscribe pushes initial snapshot once");
+    pollCalls.length = 0;
+    pushed.length = 0;
+
+    // 1. Completely idle: no 3s/9s native scans and no 5s duplicate broadcasts for 55s
+    t.mock.timers.tick(55_000);
+    await drain();
+    assert.equal(pollCalls.length, 0, "must not poll native logs during idle backoff window");
+    assert.equal(pushed.length, 0, "must not push unchanged snapshots while idle");
+
+    // 2. Reaching 60s idle interval runs one idle rescan and still suppresses unchanged idle broadcast
+    t.mock.timers.tick(5_000);
+    await drain();
+    assert.deepEqual(pollCalls, [{ at: 60_000, rescan: true }]);
+    assert.equal(pushed.length, 0, "unchanged idle snapshot must not broadcast even at 60s tick");
+
+    // 3. Another 50s passes while still idle (mid-way through second 60s idle wait)
+    t.mock.timers.tick(50_000);
+    await drain();
+    assert.equal(pollCalls.length, 1);
+    assert.equal(pushed.length, 0);
+
+    // 4. Wake immediately on agent.turn.before (canceling remaining idle wait)
+    pollCalls.length = 0;
+    agentStatus = "running";
+    await hooks.get("agent.turn.before")!({ agent, turnId: "turn-wake" }, { paseo });
+    await drain();
+
+    t.mock.timers.tick(collectorMod.ACTIVE_NATIVE_POLL_MS);
+    await drain();
+    assert.equal(pollCalls.length, 1, "must wake immediately to 3s polling on agent.turn.before");
+    assert.equal(pollCalls[0]!.rescan, true, "first active poll after waking from idle must rescan");
+    assert.ok(pushed.length >= 1, "active running turn must broadcast live updates");
+    assert.equal(pushed.at(-1)!.now.activeAgents, 1);
+
+    t.mock.timers.tick(collectorMod.ACTIVE_NATIVE_POLL_MS);
+    await drain();
+    t.mock.timers.tick(collectorMod.ACTIVE_NATIVE_POLL_MS);
+    await drain();
+    t.mock.timers.tick(collectorMod.ACTIVE_NATIVE_POLL_MS);
+    await drain();
+    assert.deepEqual(
+      pollCalls.map((c) => c.rescan),
+      [true, false, false, true],
+      "active polling keeps 3s tail / 9s rescan cadence while running",
+    );
+
+    // Stay running past ACTIVE_GRACE_MS to verify fast polling continues while hasAnyRunning() is true
+    const countBeforeLongRun = pollCalls.length;
+    for (let i = 0; i < 8; i += 1) {
+      t.mock.timers.tick(collectorMod.ACTIVE_NATIVE_POLL_MS);
+      await drain();
+    }
+    assert.equal(pollCalls.length - countBeforeLongRun, 8, "fast polling continues as long as agent is running");
+
+    // 5. Turn finishes: stays in fast polling during post-turn grace window, then backs off to 60s idle
+    pollCalls.length = 0;
+    pushed.length = 0;
+    agentStatus = "idle";
+    await hooks.get("agent.turn.after")!(
+      { agent, turnId: "turn-wake", outcome: { kind: "completed" } },
+      { paseo },
+    );
+    await drain();
+    assert.ok(pushed.length >= 1, "turn end broadcasts transition to idle immediately");
+    assert.equal(pushed.at(-1)!.now.activeAgents, 0);
+
+    for (let i = 0; i < 6; i += 1) {
+      t.mock.timers.tick(collectorMod.ACTIVE_NATIVE_POLL_MS);
+      await drain();
+    }
+    assert.ok(pollCalls.length >= 5, `expected fast polling during grace window, got ${pollCalls.length}`);
+
+    // Cross out of ACTIVE_GRACE_MS (20s)
+    t.mock.timers.tick(collectorMod.ACTIVE_NATIVE_POLL_MS);
+    await drain();
+    pollCalls.length = 0;
+    pushed.length = 0;
+
+    // Next 50s must have ZERO native polls and ZERO duplicate broadcasts
+    t.mock.timers.tick(50_000);
+    await drain();
+    assert.equal(pollCalls.length, 0, "must back off to idle interval after post-turn grace window");
+    assert.equal(pushed.length, 0, "must suppress duplicate broadcasts once idle");
+
+    // Reaching 60s after backoff runs one idle rescan
+    t.mock.timers.tick(15_000);
+    await drain();
+    assert.equal(pollCalls.length, 1);
+    assert.equal(pollCalls[0]!.rescan, true);
+  } finally {
+    abort.abort();
+    await cleanup();
+  }
+});
+
+test("collector wakes immediately on agent status running snapshot update and suppresses identical idle pushes", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "live-speed-status-wake-"));
+  const originalDir = process.env.PASEO_PLUS_DATA_DIR;
+  process.env.PASEO_PLUS_DATA_DIR = dir;
+  t.after(async () => {
+    if (originalDir === undefined) delete process.env.PASEO_PLUS_DATA_DIR;
+    else process.env.PASEO_PLUS_DATA_DIR = originalDir;
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const base = Date.parse("2026-12-19T06:30:00.000Z");
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: base });
+
+  const pollCalls: Array<{ at: number; rescan: boolean }> = [];
+  t.mock.method(nativeMod.NativeLogTailer.prototype, "poll", async (rescan: boolean) => {
+    pollCalls.push({ at: Date.now() - base, rescan });
+    return false;
+  });
+
+  let watchHandler:
+    | ((input: { windowMinutes: 30 | 60 }, ctx: { paseo: unknown; push: (s: unknown) => Promise<void>; signal: AbortSignal }) => void)
+    | null = null;
+  const server = {
+    addHook: () => () => {},
+    handle(contract: { name?: string }, handler: unknown) {
+      if (contract?.name === "livespeed.updates") watchHandler = handler as typeof watchHandler;
+    },
+  } as unknown as PluginServerContext;
+
+  const baseAgent = {
+    id: "agy-status-wake",
+    provider: "antigravity",
+    model: "gemini-4-neon",
+    title: "Status Wake",
+    workspaceId: "ws-1",
+    status: "idle",
+  };
+  let agentUpdate: (update: unknown) => void = () => assert.fail("snapshot listener missing");
+  let agentSubscribed = false;
+  const paseo = {
+    agents: {
+      list: async () => ({ entries: [{ agent: baseAgent }], subscription: { release: async () => {} } }),
+      subscribe: () => () => {},
+      ref: () => ({
+        refresh: async () => ({ agent: baseAgent }),
+        subscribe(listener: (update: unknown) => void) {
+          agentSubscribed = true;
+          agentUpdate = listener;
+          return () => {};
+        },
+        timeline: {
+          subscribe: () => Object.assign(() => {}, { ready: Promise.resolve() }),
+        },
+      }),
+    },
+  };
+
+  const cleanup = registerLiveSpeed(server);
+  const abort = new AbortController();
+  const pushed: Array<ReturnType<typeof sharedMod.LiveSpeedSnapshotSchema.parse>> = [];
+
+  const drain = async () => {
+    for (let i = 0; i < 6; i += 1) await setImmediate();
+  };
+
+  try {
+    watchHandler!(
+      { windowMinutes: 30 },
+      {
+        paseo,
+        signal: abort.signal,
+        push: async (snap) => {
+          pushed.push(sharedMod.LiveSpeedSnapshotSchema.parse(snap));
+        },
+      },
+    );
+    await drain();
+    assert.equal(agentSubscribed, true, "agent snapshot listener must be attached");
+    assert.equal(pushed.length, 1);
+    pollCalls.length = 0;
+    pushed.length = 0;
+
+    // Idle for 30s -> zero polls, zero broadcasts
+    t.mock.timers.tick(30_000);
+    await drain();
+    assert.equal(pollCalls.length, 0);
+    assert.equal(pushed.length, 0);
+
+    // Agent status flips to running via snapshot update -> wakes immediately
+    agentUpdate({
+      kind: "upsert",
+      agent: {
+        ...baseAgent,
+        status: "running",
+        activeTurn: { turnId: "t-status-1", startedAt: new Date(Date.now()).toISOString() },
+      },
+    });
+    await drain();
+
+    t.mock.timers.tick(collectorMod.ACTIVE_NATIVE_POLL_MS);
+    await drain();
+    assert.equal(pollCalls.length, 1);
+    assert.equal(pollCalls[0]!.rescan, true);
+    assert.equal(pushed.length, 1);
+    assert.equal(pushed[0]!.now.activeAgents, 1);
+
+    // Agent status flips back to idle -> backs off after grace window
+    agentUpdate({ kind: "upsert", agent: { ...baseAgent, status: "idle" } });
+    await drain();
+    assert.equal(pushed.at(-1)!.now.activeAgents, 0);
+
+    for (let i = 0; i < 7; i += 1) {
+      t.mock.timers.tick(collectorMod.ACTIVE_NATIVE_POLL_MS);
+      await drain();
+    }
+    pollCalls.length = 0;
+    pushed.length = 0;
+
+    t.mock.timers.tick(50_000);
+    await drain();
+    assert.equal(pollCalls.length, 0);
+    assert.equal(pushed.length, 0);
+  } finally {
+    abort.abort();
+    await cleanup();
+  }
 });

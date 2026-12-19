@@ -6,7 +6,7 @@ import { homedir, tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import type { MergeTarget } from "../factory/local-checks";
-import { containsCredential, factorySensitive, featureBranch, readOnlyFileTool, sensitive, type Operation } from "./policy";
+import { analyzeLocalCommand, containsCredential, factorySensitive, featureBranch, readOnlyFileTool, sensitive, type Operation } from "./policy";
 
 const runFile = promisify(execFile);
 
@@ -342,7 +342,8 @@ async function verificationInputs(cwd: string, signal: AbortSignal) {
 export async function testFileProof(operation: Operation, cwd: string, signal: AbortSignal) {
   const proof = await localProof(operation, cwd, signal, true);
   if (operation.kind !== "inspect" && operation.kind !== "test") throw new Error("Not a test operation");
-  const path = operation.path ?? (operation.command.startsWith("npm ") ? "package.json" : undefined);
+  const analyzed = analyzeLocalCommand(operation.command);
+  const path = operation.path ?? (analyzed?.script ? "package.json" : undefined);
   if (!path) return proof;
   if (!proof || !("directory" in proof) || proof.directory) throw new Error("Missing file evidence");
   const file = await open(join(cwd, path), constants.O_RDONLY | constants.O_NOFOLLOW);
@@ -362,29 +363,60 @@ export async function testFileProof(operation: Operation, cwd: string, signal: A
 export async function localProof(operation: Operation, cwd: string, signal: AbortSignal, stageReview = false) {
   if (operation.kind === "tool") return toolProof(operation, cwd, signal, stageReview);
   if (operation.kind !== "inspect" && operation.kind !== "test") return null;
-  if (operation.command.startsWith("git ") && operation.command !== "git --version" && !await verifiedGit(cwd, signal)) {
+  const analyzed = analyzeLocalCommand(operation.command);
+  if (!analyzed && !(stageReview && /^(?:bash|sh|zsh) -n /.test(operation.command))) {
+    throw new Error("Unrecognized local operation");
+  }
+  if (analyzed?.usesGit && !await verifiedGit(cwd, signal)) {
     throw new Error("Unverified repository root");
   }
-  const script = /^(?:npm|pnpm|yarn|bun) (?:run )?(test|check|typecheck|lint|build)$/.exec(operation.command)?.[1];
-  const path = operation.path ?? (script ? "package.json" : undefined);
-  if (!path) return null;
-  let current = await realpath(cwd);
-  for (const part of path.split("/")) {
-    signal.throwIfAborted();
-    current = join(current, part);
-    if ((await lstat(current)).isSymbolicLink()) throw new Error("Indirect path");
+  const script = analyzed?.script;
+  const allowMissing = Boolean(stageReview && analyzed?.allowMissingStageTarget);
+  const fileOnlyByPath = new Map(analyzed?.paths.map((entry) => [entry.path, entry.fileOnly]) ?? []);
+  const targetPaths = operation.paths ?? (operation.path ? [operation.path] : script ? ["package.json"] : []);
+  if (!targetPaths.length) return null;
+  const root = await realpath(cwd);
+  const entries: ({ directory: boolean; size: number; device: number; inode: number; modified: number } | { path: string; missing: true })[] = [];
+  for (const path of targetPaths) {
+    let current = root;
+    let missing = false;
+    for (const part of path.split("/")) {
+      signal.throwIfAborted();
+      current = join(current, part);
+      const stat = await lstat(current).catch((error) => {
+        if (allowMissing && error && typeof error === "object" && "code" in error && error.code === "ENOENT") {
+          return null;
+        }
+        throw error;
+      });
+      if (!stat) {
+        missing = true;
+        break;
+      }
+      if (stat.isSymbolicLink()) throw new Error("Indirect path");
+    }
+    if (missing) {
+      entries.push({ path, missing: true });
+      continue;
+    }
+    const info = await lstat(current);
+    const isFile = info.isFile() && info.nlink === 1 && info.size <= 512_000;
+    const isDir = info.isDirectory();
+    const isScriptManifest = Boolean(script && (path === "package.json" || path.endsWith("/package.json")));
+    const analyzedFileOnly = fileOnlyByPath.get(path) ?? analyzed?.paths.find((entry) => path.endsWith("/" + entry.path))?.fileOnly;
+    const fileOnly = !analyzed || isScriptManifest || analyzedFileOnly === true;
+    if (fileOnly ? !isFile : !isDir && !isFile) {
+      throw new Error("Unsafe local target");
+    }
+    if (isScriptManifest && script) {
+      const manifest = JSON.parse(await readFile(current, { encoding: "utf8", signal }));
+      const scripts = manifest?.scripts;
+      if (!scripts || !safeScript(scripts, script, stageReview)) throw new Error("Opaque project script");
+    }
+    entries.push({ directory: isDir, size: info.size, device: info.dev, inode: info.ino, modified: info.ctimeMs });
   }
-  const info = await lstat(current);
-  const directory = operation.command.startsWith("ls ");
-  if (directory ? !info.isDirectory() : !info.isFile() || info.nlink !== 1 || info.size > 512_000) {
-    throw new Error("Unsafe local target");
-  }
-  if (script) {
-    const manifest = JSON.parse(await readFile(current, { encoding: "utf8", signal }));
-    const scripts = manifest?.scripts;
-    if (!scripts || !safeScript(scripts, script, stageReview)) throw new Error("Opaque project script");
-  }
-  return { directory, size: info.size, device: info.dev, inode: info.ino, modified: info.ctimeMs };
+  if (entries.length === 1) return entries[0];
+  return { entries };
 }
 
 const basicScript = /^(?:tsc --noEmit|eslint \.|vitest run|jest|node --test(?: [\w][\w/-]*\.test\.[cm]?[jt]s)*)$/;

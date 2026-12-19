@@ -1861,6 +1861,10 @@ export class TokenStatsStore {
   }
 
   private rememberFoldedDigest(utcDayEpoch: number, digest: bigint): void {
+    if (utcDayEpoch < this.cutoff) {
+      this.rememberRetiredDigest(digest);
+      return;
+    }
     if (this.maxFoldedDigests === 0 || this.foldedDigestSet.has(digest)) return;
     let bucket = this.foldedDigestsByDay.get(utcDayEpoch);
     if (!bucket) {

@@ -32,15 +32,19 @@ import {
 } from "./turn-speed-meter";
 
 const STATE_FILE_NAME = "live-speed.json";
-const ACTIVE_TICK_MS = 3_000;
-const IDLE_TICK_MS = 5_000;
-const NATIVE_POLL_MS = 3_000;
+export const ACTIVE_TICK_MS = 3_000;
+export const IDLE_TICK_MS = 60_000;
+export const ACTIVE_NATIVE_POLL_MS = 3_000;
+export const IDLE_NATIVE_POLL_MS = 60_000;
+export const ACTIVE_GRACE_MS = 20_000;
 const NATIVE_RESCAN_EVERY = 3;
 const PERSIST_DEBOUNCE_MS = 2_000;
 const MAX_CLOCK_SKEW_MS = 5_000;
 const MAX_LIVE_SPAN_TOK_PER_SEC = 300;
 const HIDDEN_OUTPUT_RATIO = 1.5;
 const SUB_AGENT_TOOL_NAME = /^sub[-_. ]?agent$/i;
+
+type PollMode = "active" | "idle";
 
 type PaseoApi = PluginHandlerContext["paseo"];
 type AgentHandle = ReturnType<PaseoApi["agents"]["ref"]>;
@@ -53,6 +57,24 @@ interface Subscriber {
   windowMinutes: LiveSpeedWindow;
   push: (snapshot: LiveSpeedSnapshot) => void;
   stop: () => void;
+  lastSignature: string | null;
+}
+
+function snapshotSignature(snapshot: LiveSpeedSnapshot): string {
+  const nonEmptyBuckets: LiveSpeedSnapshot["buckets"] = [];
+  for (const bucket of snapshot.buckets) {
+    if (bucket.outputTokens > 0 || bucket.calls > 0) nonEmptyBuckets.push(bucket);
+  }
+  return JSON.stringify({
+    windowMinutes: snapshot.windowMinutes,
+    startAt: nonEmptyBuckets.length > 0 ? snapshot.startAt : 0,
+    buckets: nonEmptyBuckets,
+    now: snapshot.now,
+    peak: snapshot.peak,
+    providers: snapshot.providers,
+    agents: snapshot.agents,
+    calibrations: snapshot.calibrations,
+  });
 }
 
 interface LiveObserver {
@@ -335,8 +357,12 @@ export function registerLiveSpeed(
   let dirty = false;
   let persistTimer: ReturnType<typeof setTimeout> | null = null;
   let broadcastTimer: ReturnType<typeof setTimeout> | null = null;
-  let nativePollTimer: ReturnType<typeof setInterval> | null = null;
+  let broadcastMode: PollMode | null = null;
+  let nativePollTimer: ReturnType<typeof setTimeout> | null = null;
+  let nativePollMode: PollMode | null = null;
+  let nativePollInFlight = false;
   let nativePollCount = 0;
+  let lastActivityAt: number | null = null;
   let agentFeedRelease: (() => Promise<void>) | null = null;
   let agentFeedStarting: Promise<void> | null = null;
   let globalAgentUnsub: (() => void) | null = null;
@@ -387,9 +413,15 @@ export function registerLiveSpeed(
       }
     },
     onActiveSessions(sessions) {
-      if (ledger.updateActiveExternalSessions(sessions)) {
+      const now = Date.now();
+      const hadActive = ledger.hasActiveExternalSessions();
+      const changed = ledger.updateActiveExternalSessions(sessions);
+      if (ledger.hasActiveExternalSessions() || hadActive) {
+        noteActivity(now);
+      }
+      if (changed) {
         broadcastNow();
-        scheduleBroadcast();
+        scheduleBroadcast(now);
       }
     },
     onCall(call) {
@@ -400,6 +432,7 @@ export function registerLiveSpeed(
         call.source === "antigravity" && call.start === null && call.output > 0
           ? [{ at: call.at, output: call.output }]
           : undefined;
+      const now = Date.now();
       const changed = ledger.upsertCall(
         {
           key: `native:${call.source}:${call.key}`,
@@ -417,11 +450,15 @@ export function registerLiveSpeed(
           output: call.output,
           ...(untimed !== undefined ? { untimed } : {}),
         },
-        Date.now(),
+        now,
       );
       if (changed) {
         schedulePersist();
-        scheduleBroadcast();
+        if (now - call.at <= IDLE_NATIVE_POLL_MS) {
+          noteActivity(now);
+        } else {
+          scheduleBroadcast(now);
+        }
         options.onActivity?.();
       }
     },
@@ -469,52 +506,124 @@ export function registerLiveSpeed(
     return ledger.hasActiveExternalSessions();
   }
 
+  function isPollingActive(now: number): boolean {
+    return hasAnyRunning() || (lastActivityAt !== null && now - lastActivityAt < ACTIVE_GRACE_MS);
+  }
+
+  function noteActivity(now = Date.now()): void {
+    if (disposed) return;
+    if (lastActivityAt === null || now > lastActivityAt) {
+      lastActivityAt = now;
+    }
+    syncNativePolling(now);
+    scheduleBroadcast(now);
+  }
+
   function liveTrackers(): AgentTurnTracker[] {
     const list: AgentTurnTracker[] = [];
     for (const obs of observers.values()) list.push(obs.tracker);
     return list;
   }
 
-  function broadcastNow(): void {
+  function pushIfChanged(
+    sub: Subscriber,
+    snapshot: LiveSpeedSnapshot,
+    signature: string,
+    force: boolean,
+  ): void {
+    if (!force && sub.lastSignature === signature) return;
+    sub.lastSignature = signature;
+    sub.push(snapshot);
+  }
+
+  function broadcastNow(force = false): void {
     if (disposed || subscribers.size === 0) return;
     const now = Date.now();
-    const cache = new Map<LiveSpeedWindow, LiveSpeedSnapshot>();
+    const running = hasAnyRunning();
+    const cache = new Map<LiveSpeedWindow, { snapshot: LiveSpeedSnapshot; signature: string }>();
     const trackers = liveTrackers();
     for (const sub of subscribers) {
-      let snapshot = cache.get(sub.windowMinutes);
-      if (!snapshot) {
-        snapshot = ledger.buildSnapshot(now, sub.windowMinutes, trackers);
-        cache.set(sub.windowMinutes, snapshot);
+      let entry = cache.get(sub.windowMinutes);
+      if (!entry) {
+        const snapshot = ledger.buildSnapshot(now, sub.windowMinutes, trackers);
+        entry = { snapshot, signature: snapshotSignature(snapshot) };
+        cache.set(sub.windowMinutes, entry);
       }
-      sub.push(snapshot);
+      const alwaysPush = force || running || entry.snapshot.now.activeAgents > 0;
+      pushIfChanged(sub, entry.snapshot, entry.signature, alwaysPush);
     }
   }
 
-  function scheduleBroadcast(): void {
-    if (disposed || subscribers.size === 0 || broadcastTimer !== null) return;
-    const interval = hasAnyRunning() ? ACTIVE_TICK_MS : IDLE_TICK_MS;
+  function scheduleBroadcast(now = Date.now()): void {
+    if (disposed || subscribers.size === 0) return;
+    const nextMode: PollMode = isPollingActive(now) ? "active" : "idle";
+    if (broadcastTimer !== null) {
+      if (broadcastMode === nextMode) return;
+      if (broadcastMode === "active" && nextMode === "idle") return;
+      clearTimeout(broadcastTimer);
+      broadcastTimer = null;
+      broadcastMode = null;
+    }
+    const interval = nextMode === "active" ? ACTIVE_TICK_MS : IDLE_TICK_MS;
+    broadcastMode = nextMode;
     broadcastTimer = setTimeout(() => {
       broadcastTimer = null;
+      broadcastMode = null;
       broadcastNow();
       if (subscribers.size > 0) scheduleBroadcast();
     }, interval);
   }
 
-  function startNativePolling(): void {
-    if (disposed || nativePollTimer !== null) return;
-    nativePollTimer = setInterval(() => {
-      if (disposed) return;
-      nativePollCount += 1;
-      const rescan = nativePollCount % NATIVE_RESCAN_EVERY === 0;
-      void nativeTailer.poll(rescan).catch(() => {});
-    }, NATIVE_POLL_MS);
+  function syncNativePolling(now = Date.now()): void {
+    if (disposed || subscribers.size === 0 || nativePollInFlight) return;
+    const nextMode: PollMode = isPollingActive(now) ? "active" : "idle";
+    if (nativePollTimer !== null) {
+      if (nativePollMode === nextMode) return;
+      if (nativePollMode === "active" && nextMode === "idle") return;
+      clearTimeout(nativePollTimer);
+      nativePollTimer = null;
+      nativePollMode = null;
+      nativePollCount = NATIVE_RESCAN_EVERY - 1;
+    }
+    const scheduledMode = nextMode;
+    const interval = scheduledMode === "active" ? ACTIVE_NATIVE_POLL_MS : IDLE_NATIVE_POLL_MS;
+    nativePollMode = scheduledMode;
+    nativePollTimer = setTimeout(() => {
+      nativePollTimer = null;
+      nativePollMode = null;
+      if (disposed || subscribers.size === 0) return;
+      const tickNow = Date.now();
+      const active = isPollingActive(tickNow);
+      if (scheduledMode === "active" && !active) {
+        nativePollCount = 0;
+        syncNativePolling(tickNow);
+        return;
+      }
+      if (active) {
+        nativePollCount += 1;
+      } else {
+        nativePollCount = 0;
+      }
+      const rescan = !active || nativePollCount % NATIVE_RESCAN_EVERY === 0;
+      nativePollInFlight = true;
+      void nativeTailer
+        .poll(rescan)
+        .catch(() => {})
+        .finally(() => {
+          nativePollInFlight = false;
+          if (!disposed && subscribers.size > 0) {
+            syncNativePolling(Date.now());
+          }
+        });
+    }, interval);
   }
 
   function stopNativePolling(): void {
     if (nativePollTimer !== null) {
-      clearInterval(nativePollTimer);
+      clearTimeout(nativePollTimer);
       nativePollTimer = null;
     }
+    nativePollMode = null;
   }
 
   function upsertStepLedgerCall(
@@ -695,7 +804,11 @@ export function registerLiveSpeed(
     if (sig === obs.lastUsageSig) return;
     obs.lastUsageSig = sig;
     if (obs.tracker.dispatch({ t: "usage", at, usage: mapped, maxTokPerSec: DEFAULT_MAX_TOK_PER_SEC })) {
-      scheduleBroadcast();
+      if (obs.tracker.state.phase === "running" || obs.tracker.state.provisional) {
+        noteActivity(at);
+      } else {
+        scheduleBroadcast(at);
+      }
     }
   }
 
@@ -744,8 +857,8 @@ export function registerLiveSpeed(
         if (obs.openTools.size > 0) obs.tracker.dispatch({ t: "tool_started", at: now });
         if (obs.openSubCalls.size > 0) obs.tracker.dispatch({ t: "delegated_started", at: now });
         if (obs.pendingWaits.size > 0) obs.tracker.dispatch({ t: "user_wait_started", at: now });
-        scheduleBroadcast();
       }
+      noteActivity(now);
       syncWaitsFromSnapshot(obs, snapshot, now);
     } else if (obs.tracker.state.phase === "running") {
       const kind = snapshot.status === "error" ? "failed" : "completed";
@@ -763,8 +876,8 @@ export function registerLiveSpeed(
           obs.openSubCalls.clear();
           obs.pendingWaits.clear();
         }
+        noteActivity(now);
         broadcastNow();
-        scheduleBroadcast();
       }
     }
   }
@@ -858,7 +971,7 @@ export function registerLiveSpeed(
             openTools.clear();
             openSubCalls.clear();
             pendingWaits.clear();
-            scheduleBroadcast();
+            noteActivity(now);
           }
           break;
         }
@@ -884,8 +997,8 @@ export function registerLiveSpeed(
               openSubCalls.clear();
               pendingWaits.clear();
             }
+            noteActivity(now);
             broadcastNow();
-            scheduleBroadcast();
           }
           break;
         }
@@ -894,7 +1007,7 @@ export function registerLiveSpeed(
           if (reqId) {
             pendingWaits.add(reqId);
             if (tracker.state.pausedAt === null && tracker.dispatch({ t: "user_wait_started", at: now })) {
-              scheduleBroadcast();
+              noteActivity(now);
             }
           }
           break;
@@ -902,7 +1015,7 @@ export function registerLiveSpeed(
         case "permission_resolved": {
           const reqId = "requestId" in ev && typeof ev.requestId === "string" ? ev.requestId : null;
           if (reqId && pendingWaits.delete(reqId) && pendingWaits.size === 0) {
-            if (tracker.dispatch({ t: "user_wait_ended", at: now })) scheduleBroadcast();
+            if (tracker.dispatch({ t: "user_wait_ended", at: now })) noteActivity(now);
           }
           break;
         }
@@ -918,7 +1031,7 @@ export function registerLiveSpeed(
                 kind: "visible",
               })
             ) {
-              scheduleBroadcast();
+              noteActivity(now);
             }
           } else if (item.type === "reasoning") {
             const turnId = "turnId" in ev && typeof ev.turnId === "string" ? ev.turnId : "current";
@@ -931,26 +1044,26 @@ export function registerLiveSpeed(
                 kind: "reasoning",
               })
             ) {
-              scheduleBroadcast();
+              noteActivity(now);
             }
           } else if (item.type === "tool_call" && item.callId) {
             if (isSubAgentCall(item)) {
               if (item.status === "running") {
                 openSubCalls.add(item.callId);
                 if (tracker.state.delegatedAt === null && tracker.dispatch({ t: "delegated_started", at: now })) {
-                  scheduleBroadcast();
+                  noteActivity(now);
                 }
               } else if (openSubCalls.delete(item.callId) && openSubCalls.size === 0) {
-                if (tracker.dispatch({ t: "delegated_ended", at: now })) scheduleBroadcast();
+                if (tracker.dispatch({ t: "delegated_ended", at: now })) noteActivity(now);
               }
             } else {
               if (item.status === "running") {
                 openTools.add(item.callId);
                 if (tracker.state.toolAt === null && tracker.dispatch({ t: "tool_started", at: now })) {
-                  scheduleBroadcast();
+                  noteActivity(now);
                 }
               } else if (openTools.delete(item.callId) && openTools.size === 0) {
-                if (tracker.dispatch({ t: "tool_ended", at: now })) scheduleBroadcast();
+                if (tracker.dispatch({ t: "tool_ended", at: now })) noteActivity(now);
               }
             }
           }
@@ -1048,6 +1161,8 @@ export function registerLiveSpeed(
     );
     if (obs && obs.listening) {
       reconcileAgentSnapshot(obs, agent, true);
+    } else if (agent.status === "running") {
+      noteActivity(Date.now());
     }
   }
 
@@ -1090,6 +1205,7 @@ export function registerLiveSpeed(
   const removeHooks = [
     server.addHook("agent.turn.before", async ({ agent, turnId }, context) => {
       if (disposed) return;
+      const now = Date.now();
       void ensureAgentFeed(context.paseo);
       if (NATIVE_LOG_PROVIDERS.has(agent.provider)) {
         ledger.updateDirectory({
@@ -1119,19 +1235,18 @@ export function registerLiveSpeed(
         context.paseo,
       );
       if (obs) {
-        if (obs.tracker.dispatch({ t: "turn_started", at: Date.now(), turnId })) {
+        if (obs.tracker.dispatch({ t: "turn_started", at: now, turnId })) {
           obs.openTools.clear();
           obs.openSubCalls.clear();
           obs.pendingWaits.clear();
-          scheduleBroadcast();
         }
-      } else if (NATIVE_LOG_PROVIDERS.has(agent.provider)) {
-        scheduleBroadcast();
       }
+      noteActivity(now);
     }),
     server.addHook("agent.turn.after", async ({ agent, turnId, outcome }, context) => {
       if (disposed) return;
       const endedAt = Date.now();
+      noteActivity(endedAt);
       const isNativeLog = NATIVE_LOG_PROVIDERS.has(agent.provider);
       if (isNativeLog) {
         void nativeTailer.poll(true).catch(() => {});
@@ -1146,7 +1261,7 @@ export function registerLiveSpeed(
               if (!disposed && r?.agent) ingestAgentSnapshot(r.agent, context.paseo);
             })
             .catch(() => {});
-          scheduleBroadcast();
+          scheduleBroadcast(endedAt);
         }
         return;
       }
@@ -1191,25 +1306,27 @@ export function registerLiveSpeed(
           obs.openSubCalls.clear();
           obs.pendingWaits.clear();
         }
+        noteActivity(Date.now());
         broadcastNow();
-        scheduleBroadcast();
       }
     }),
     server.addHook("agent.permission.before", async ({ agent, request }) => {
       if (disposed) return;
+      const now = Date.now();
       const obs = observers.get(agent.id);
       if (!obs) return;
       obs.pendingWaits.add(request.id);
-      if (obs.tracker.state.pausedAt === null && obs.tracker.dispatch({ t: "user_wait_started", at: Date.now() })) {
-        scheduleBroadcast();
+      if (obs.tracker.state.pausedAt === null && obs.tracker.dispatch({ t: "user_wait_started", at: now })) {
+        noteActivity(now);
       }
     }),
     server.addHook("agent.permission.after", async ({ agent, requestId }) => {
       if (disposed) return;
+      const now = Date.now();
       const obs = observers.get(agent.id);
       if (!obs) return;
       if (obs.pendingWaits.delete(requestId) && obs.pendingWaits.size === 0) {
-        if (obs.tracker.dispatch({ t: "user_wait_ended", at: Date.now() })) scheduleBroadcast();
+        if (obs.tracker.dispatch({ t: "user_wait_ended", at: now })) noteActivity(now);
       }
     }),
     server.addHook("agent.close.after", async ({ agent }) => {
@@ -1228,7 +1345,7 @@ export function registerLiveSpeed(
     await loadReady;
     ledger.reset(Date.now());
     schedulePersist();
-    broadcastNow();
+    broadcastNow(true);
     return { ok: true };
   });
 
@@ -1243,7 +1360,7 @@ export function registerLiveSpeed(
         })
         .catch(stop);
     };
-    const sub: Subscriber = { windowMinutes, push: send, stop };
+    const sub: Subscriber = { windowMinutes, push: send, stop, lastSignature: null };
     function stop() {
       if (stopped) return;
       stopped = true;
@@ -1254,6 +1371,7 @@ export function registerLiveSpeed(
           clearTimeout(broadcastTimer);
           broadcastTimer = null;
         }
+        broadcastMode = null;
         stopNativePolling();
       }
     }
@@ -1265,9 +1383,11 @@ export function registerLiveSpeed(
       .then(() => {
         if (stopped || signal.aborted || disposed) return;
         subscribers.add(sub);
-        startNativePolling();
-        send(ledger.buildSnapshot(Date.now(), windowMinutes, liveTrackers()));
-        scheduleBroadcast();
+        const now = Date.now();
+        const initial = ledger.buildSnapshot(now, windowMinutes, liveTrackers());
+        pushIfChanged(sub, initial, snapshotSignature(initial), true);
+        syncNativePolling(now);
+        scheduleBroadcast(now);
       })
       .catch(() => {});
   });
@@ -1278,6 +1398,7 @@ export function registerLiveSpeed(
       clearTimeout(broadcastTimer);
       broadcastTimer = null;
     }
+    broadcastMode = null;
     if (persistTimer !== null) {
       clearTimeout(persistTimer);
       persistTimer = null;

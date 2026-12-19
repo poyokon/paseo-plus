@@ -7,7 +7,7 @@ import { autoReviewSettings, readReviews, type ReviewRecord } from "../../shared
 import { withAbort } from "../next-prompt/predictor";
 import { collectContext, collectRootEvidence, continuation, followUp, injection, type RootEvidence } from "./context";
 import type { TestAssessment } from "../../shared/factory";
-import { testReadTarget, testCategory, authorizedShape, classifyOperation, explicitProhibition, factorySensitive, readOnlyFileTool, restriction, onceActions, sensitive } from "./policy";
+import { testReadTarget, testCategory, authorizedShape, classifyOperation, explicitProhibition, factorySensitive, isDirectTypecheck, readOnlyFileTool, restriction, onceActions, sensitive } from "./policy";
 import { testFileProof, localProof, publicationTarget, verifyApprovedMerge } from "./repository";
 import { assessment, verdict, type Reviewer } from "./reviewer";
 import { guardianBackend, type GuardianMeta } from "./guardian";
@@ -38,6 +38,25 @@ function samePermission(a: Event["request"], b: Event["request"]) {
     isDeepStrictEqual(("mcp" in a ? a.mcp : null) ?? null, ("mcp" in b ? b.mcp : null) ?? null);
 }
 
+type ParentSource = { parentAgentId?: unknown; labels?: Readonly<Record<string, unknown>> };
+
+function readParentId(source: ParentSource): { ok: true; id: string | null } | { ok: false } {
+  const rawDirect = "parentAgentId" in source ? source.parentAgentId : undefined;
+  if (rawDirect !== undefined && rawDirect !== null && typeof rawDirect !== "string") return { ok: false };
+  const direct = typeof rawDirect === "string" ? rawDirect : null;
+  if (direct !== null && (!direct || direct !== direct.trim())) return { ok: false };
+
+  const rawLabel = source.labels && Object.hasOwn(source.labels, "paseo.parent-agent-id")
+    ? source.labels["paseo.parent-agent-id"]
+    : undefined;
+  if (rawLabel !== undefined && rawLabel !== null && typeof rawLabel !== "string") return { ok: false };
+  const label = typeof rawLabel === "string" ? rawLabel : null;
+  if (label !== null && (!label || label !== label.trim())) return { ok: false };
+
+  if (direct && label && direct !== label) return { ok: false };
+  return { ok: true, id: direct ?? label };
+}
+
 type TurnCheck =
   | { ok: true; turnId: string; model: string | null; mode: string | null; parentAgentId: string | null }
   | { ok: false; skip: string; mode?: string | null; model?: string | null; status?: string | null; bg?: boolean };
@@ -61,10 +80,12 @@ async function currentTurn(handle: Handle, { agent, request }: Event, signal: Ab
       snapshot.labels["paseo-plus.factory-role"] !== checks.role)) return { ok: false, skip: "worker_identity", ...meta };
   if (snapshot.internal || snapshot.archivedAt) return { ok: false, skip: "archived_or_internal", ...meta };
   if (snapshot.status !== "running") return { ok: false, skip: "status", ...meta };
-  const snapshotParent = ("parentAgentId" in snapshot && typeof snapshot.parentAgentId === "string" ? snapshot.parentAgentId : null) ?? null;
-  if (snapshotParent !== (agent.parentAgentId ?? null)) return { ok: false, skip: "parent_mismatch", ...meta };
-  const rawParent = snapshotParent || (typeof snapshot.labels?.["paseo.parent-agent-id"] === "string" ? snapshot.labels["paseo.parent-agent-id"] : null);
-  const parentAgentId = rawParent || null;
+  const agentParent = readParentId(agent as ParentSource);
+  const snapshotParent = readParentId(snapshot as ParentSource);
+  if (!agentParent.ok || !snapshotParent.ok || snapshotParent.id !== agentParent.id || snapshotParent.id === agent.id) {
+    return { ok: false, skip: "parent_mismatch", ...meta };
+  }
+  const parentAgentId = snapshotParent.id;
   if (checks && parentAgentId) return { ok: false, skip: "parent_agent", ...meta };
   const turnId = snapshot.activeTurn?.turnId;
   if (!turnId) return { ok: false, skip: "no_turn", ...meta };
@@ -92,14 +113,14 @@ async function resolveRootEvidence(
     const snapshot = (await withAbort(parentHandle.refresh(), signal).catch(() => null))?.agent;
     if (!snapshot || snapshot.id !== currentId || snapshot.internal || snapshot.archivedAt || snapshot.background) return null;
     if (["paseo.schedule-id", "paseo.schedule-run"].some((key) => Object.hasOwn(snapshot.labels, key))) return null;
-    const nextParent = ("parentAgentId" in snapshot && typeof snapshot.parentAgentId === "string" && snapshot.parentAgentId)
-      || (typeof snapshot.labels?.["paseo.parent-agent-id"] === "string" ? snapshot.labels["paseo.parent-agent-id"] : null);
-    if (!nextParent) {
+    const nextParent = readParentId(snapshot as ParentSource);
+    if (!nextParent.ok) return null;
+    if (!nextParent.id) {
       const page = await withAbort(parentHandle.timeline.refetch({ direction: "tail", limit: 64, wholeTurns: true }), signal).catch(() => null);
       if (!page || page.error) return null;
       return collectRootEvidence(page.entries);
     }
-    currentId = nextParent;
+    currentId = nextParent.id;
   }
   return null;
 }
@@ -196,13 +217,14 @@ export function registerAutoReview(
   ) {
     const event = structuredClone(incoming);
     const { agent, request } = event;
+    const agentParent = readParentId(agent as ParentSource);
     if (closed || ctx.signal.aborted || agent.provider !== "antigravity" ||
-        (checks && agent.parentAgentId) || !agent.workspaceId || !agent.cwd || agent.cwd.length > 1024 ||
+        !agentParent.ok || (checks && agentParent.id) || !agent.workspaceId || !agent.cwd || agent.cwd.length > 1024 ||
         (checks?.stageId ? factorySensitive(agent.cwd) : sensitive(agent.cwd, false)) || injection.test(agent.cwd)) {
       if (!closed && !ctx.signal.aborted) {
         logReview({
           event: "skip", skip: "enqueue_guard", agent: agent.id.slice(0, 8),
-          provider: agent.provider, hasParent: Boolean(agent.parentAgentId),
+          provider: agent.provider, hasParent: Boolean(agentParent.ok && agentParent.id),
           hasWorkspace: Boolean(agent.workspaceId),
         });
         checks?.reportReview?.(request.id, "skipped", "enqueue_guard");
@@ -420,10 +442,15 @@ export function registerAutoReview(
       record.verified = target ? "git" : proof ? "file" : "workspace";
       reviewed = true;
       const testerDirectRead = Boolean(active && test?.eligible && ["git", "source", "evidence"].includes(test.category) && !prohibited);
-      const interactiveDirectRead = Boolean(!checks && !prohibited && !context.hasImages &&
+      const rootRestricted = Boolean(rootEvidence?.messages.some((message) =>
+        message.role === "user" && (explicitProhibition(message.text, operation) ||
+          restriction(message.text.replace(/只读|\bread.only\b/gi, "")))));
+      const interactiveDirectRead = Boolean(!checks && !prohibited && !rootRestricted && !context.hasImages &&
         !restriction(instruction.replace(/只读|\bread.only\b/gi, "")) &&
         (operation.kind === "inspect" ||
+          (operation.kind === "test" && isDirectTypecheck(operation.command)) ||
           (operation.kind === "tool" && !operation.mcp && readOnlyFileTool(operation.toolName, operation.detailType))));
+      const directFastPath = testerDirectRead || interactiveDirectRead;
       const meta: GuardianMeta = {};
       const result = assessment.safeParse(testerDirectRead
         ? { decision: "allow", risk: "low", authorization: "explicit" }
@@ -442,27 +469,32 @@ export function registerAutoReview(
       const nativeDenial = decision === "deny" && record.backend === "guardian";
       if (decision === "manual" || (!nativeDenial && (decision === "deny") !== prohibited)) return;
       record.reason = "changed";
-      if (target && !isDeepStrictEqual(target, await withAbort(publicationTarget(operation, agent.cwd, signal), signal).catch(() => null))) {
-        detail = "target_changed"; return;
-      }
-      if (!await trustedWorkspace(paseo, workspaceId, agent.cwd, signal, active ? policy?.projectId : undefined)) { detail = "untrusted_workspace"; return; }
-      const latestContext = await contextFor(handle, turn.turnId, agent.cwd, signal, checks, { subagent: Boolean(turn.parentAgentId) });
-      if ("detail" in latestContext) { detail = latestContext.detail; return; }
-      if (latestContext.factoryPromptHash !== context.factoryPromptHash || latestContext.hasImages !== context.hasImages ||
-          !isDeepStrictEqual(context.messages, latestContext.messages) ||
-          (target && !isDeepStrictEqual(context.tools, latestContext.tools))) { detail = "context_changed"; return; }
-      await withAbort(verifyMerge(), signal);
-      const latest = await withAbort(settings.read(), signal);
-      if (latest.status !== "ready" || latest.revision !== revision || !isDeepStrictEqual(latest.values, values)) {
-        detail = "settings_changed"; return;
-      }
-      const recheck = await currentTurn(handle, event, signal, checks);
-      if (!recheck.ok) { detail = "turn_" + recheck.skip; return; }
-      if (!isDeepStrictEqual(recheck, turn)) { detail = "turn_changed"; return; }
-      detail = "proof_changed";
-      if (!isDeepStrictEqual(targets, proofTargets()) ||
-          !isDeepStrictEqual(proofs, await withAbort(collectProofs(), signal))) return;
-      if (policy && (await withAbort(policy.read(), signal) !== mode || policy.revision() !== policyRevision)) {
+      if (!directFastPath) {
+        if (target && !isDeepStrictEqual(target, await withAbort(publicationTarget(operation, agent.cwd, signal), signal).catch(() => null))) {
+          detail = "target_changed"; return;
+        }
+        if (!await trustedWorkspace(paseo, workspaceId, agent.cwd, signal, active ? policy?.projectId : undefined)) { detail = "untrusted_workspace"; return; }
+        const latestContext = await contextFor(handle, turn.turnId, agent.cwd, signal, checks, { subagent: Boolean(turn.parentAgentId) });
+        if ("detail" in latestContext) { detail = latestContext.detail; return; }
+        if (latestContext.factoryPromptHash !== context.factoryPromptHash || latestContext.hasImages !== context.hasImages ||
+            !isDeepStrictEqual(context.messages, latestContext.messages) ||
+            (target && !isDeepStrictEqual(context.tools, latestContext.tools))) { detail = "context_changed"; return; }
+        await withAbort(verifyMerge(), signal);
+        const latest = await withAbort(settings.read(), signal);
+        if (latest.status !== "ready" || latest.revision !== revision || !isDeepStrictEqual(latest.values, values)) {
+          detail = "settings_changed"; return;
+        }
+        const recheck = await currentTurn(handle, event, signal, checks);
+        if (!recheck.ok) { detail = "turn_" + recheck.skip; return; }
+        if (!isDeepStrictEqual(recheck, turn)) { detail = "turn_changed"; return; }
+        detail = "proof_changed";
+        if (!isDeepStrictEqual(targets, proofTargets()) ||
+            !isDeepStrictEqual(proofs, await withAbort(collectProofs(), signal))) return;
+        if (policy && (await withAbort(policy.read(), signal) !== mode || policy.revision() !== policyRevision)) {
+          detail = "test_policy_changed";
+          return;
+        }
+      } else if (policy && policy.revision() !== policyRevision) {
         detail = "test_policy_changed";
         return;
       }
