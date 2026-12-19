@@ -14390,3 +14390,827 @@ for (const kind of ["refreshes incomplete snapshot", "refreshes incomplete snaps
     assert.equal(result.dispatches![0].observedModel, "astra");
   });
 }
+
+test("reload recovery skips queue.list on archived historical workers and reattaches live reviewer", async (t) => {
+  const dir = await makeTempDir(t);
+  const cwd = join(dir, "wt");
+  await mkdir(cwd);
+  const clock = makeClock();
+  const executionId = "2d2f45c5-45e6-4902-98c0-b044f5c1a401";
+  const plannerId = "retired-planner";
+  const builderId = "retired-builder";
+  const reviewerId = "live-reviewer";
+  const persisted = FactoryRunSchema.parse({
+    ...createRun({
+      id: "recover-archived-workers",
+      projectId: "proj-1",
+      projectName: "Recovery",
+      workspaceId: "ws-proj-1",
+      workspaceName: "Recovery",
+      cwd,
+      branch: "factory/recover-archived-workers",
+      baseSha: "a".repeat(40),
+      worktreeIsolated: true,
+      requirement: "Complete independent review across reload",
+      stopAt: "preview",
+    }, clock()),
+    phase: "build",
+    status: "running",
+    activeSlot: "reviewer",
+    activeAgentId: reviewerId,
+    slotAgentIds: { planner: plannerId, builder: builderId, reviewer: reviewerId },
+    slotExecution: {
+      id: executionId,
+      agentId: reviewerId,
+      workspaceId: "ws-proj-1",
+      slot: "reviewer",
+      requirementRevision: 1,
+      reworkRound: 0,
+      received: false,
+    },
+  });
+  const storePath = join(dir, "factory-runs.json");
+  await new FactoryStore(storePath).save([persisted]);
+
+  const turnEnded = shutdownBarrier();
+  t.after(() => turnEnded.open());
+  let reviewerStatus: "running" | "idle" = "running";
+  const archivedQueueCalls: string[] = [];
+  const archivedAt = "2026-12-19T00:00:00.000Z";
+
+  let runner!: InstanceType<typeof FactoryRunner>;
+  const fake = createFakePaseo(() => runner.getToolHandlers(), async () => {});
+  const hostRef = fake.paseo.agents.ref.bind(fake.paseo.agents);
+  const plannerSnap = () => ({
+    id: plannerId,
+    cwd,
+    workspaceId: "ws-proj-1",
+    background: true,
+    status: "idle" as const,
+    archivedAt,
+    labels: { [FACTORY_RUN_LABEL]: persisted.id, [FACTORY_SLOT_LABEL]: "planner" },
+  });
+  const builderSnap = () => ({
+    id: builderId,
+    cwd,
+    workspaceId: "ws-proj-1",
+    background: true,
+    status: "idle" as const,
+    archivedAt,
+    labels: { [FACTORY_RUN_LABEL]: persisted.id, [FACTORY_SLOT_LABEL]: "builder" },
+  });
+  const reviewerSnap = () => ({
+    id: reviewerId,
+    cwd,
+    workspaceId: "ws-proj-1",
+    background: true,
+    status: reviewerStatus,
+    archivedAt: null,
+    labels: { [FACTORY_RUN_LABEL]: persisted.id, [FACTORY_SLOT_LABEL]: "reviewer" },
+  });
+
+  const makeArchivedHandle = (id: string, snapFn: () => ReturnType<typeof plannerSnap>) => ({
+    id,
+    refresh: async () => ({ agent: snapFn() }),
+    queue: {
+      list: async () => {
+        archivedQueueCalls.push(id);
+        throw new Error(`Agent is archived: ${id}`);
+      },
+    },
+    archive: async () => ({ archivedAt }),
+  });
+  const reviewerHandle = {
+    id: reviewerId,
+    refresh: async () => ({ agent: reviewerSnap() }),
+    queue: { list: async () => ({ items: [] }) },
+    waitForFinish: async () => {
+      await turnEnded.promise;
+      return { status: "idle" as const };
+    },
+    archive: async () => ({ archivedAt }),
+  };
+
+  fake.paseo.agents.ref = ((id: string) => {
+    if (id === plannerId) return makeArchivedHandle(plannerId, plannerSnap);
+    if (id === builderId) return makeArchivedHandle(builderId, builderSnap);
+    if (id === reviewerId) return reviewerHandle;
+    return hostRef(id);
+  }) as typeof hostRef;
+  fake.paseo.agents.list = (async () => ({
+    entries: [{ agent: plannerSnap() }, { agent: builderSnap() }, { agent: reviewerSnap() }],
+    pageInfo: { hasMore: false },
+  })) as unknown as typeof fake.paseo.agents.list;
+
+  runner = new FactoryRunner({
+    settings: async () => DEFAULT_FACTORY_SETTINGS,
+    store: new FactoryStore(storePath),
+    hostChecks: createFakeHostChecks().manager,
+    detectCommands: async () => [],
+    exec: async (_bin, args) => {
+      if (args.includes("merge-base")) return { stdout: "", stderr: "" };
+      if (args.includes("rev-parse")) return { stdout: "a".repeat(40), stderr: "" };
+      if (args.includes("status")) return { stdout: "", stderr: "" };
+      return { stdout: "", stderr: "" };
+    },
+    now: clock,
+  });
+  t.after(() => runner.close());
+
+  await runner.observeHost(fake.paseo);
+  await waitForRunCondition(
+    "live reviewer reattached without archived worker crash",
+    () => runner.getRun(persisted.id),
+    (run) => run.events.some((event) => event.kind === "execution_reattached"),
+  );
+  const reattached = (await runner.getRun(persisted.id))!;
+  assert.equal(reattached.events.some((event) => event.kind === "execution_recovery_held"), false);
+  assert.equal(reattached.lastError, null);
+  assert.deepEqual(archivedQueueCalls, []);
+
+  const submitRes = await createFactoryTools(runner.getToolHandlers()).submitReview.execute(
+    {
+      verdict: "approved",
+      summary: "Review passed",
+      blockers: [],
+      advisories: [],
+      unverified: [],
+      executionId,
+    },
+    { agent: { id: reviewerId, workspaceId: "ws-proj-1", cwd }, paseo: fake.paseo } as never,
+  );
+  assert.equal(Boolean(submitRes.isError), false);
+  reviewerStatus = "idle";
+  turnEnded.open();
+  await runner.waitForIdle(persisted.id);
+
+  const drained = (await runner.getRun(persisted.id))!;
+  assert.equal(drained.phase, "review");
+  assert.equal(drained.status, "ready");
+  assert.equal(drained.recoveryPending, false);
+  assert.equal(drained.lastError, null);
+  assert.ok(drained.events.some((event) => event.kind === "execution_drained"));
+  assert.deepEqual(archivedQueueCalls, []);
+});
+
+test("reload recovery falls back to listed archived non-busy snapshot when refresh throws Agent is archived", async (t) => {
+  const dir = await makeTempDir(t);
+  const cwd = join(dir, "wt");
+  await mkdir(cwd);
+  const clock = makeClock();
+  const executionId = "9f1024a1-6039-4a1f-a2b6-b6232d57c502";
+  const builderId = "archived-refresh-throws-builder";
+  const reviewerId = "live-reviewer-fallback";
+  const archivedAt = "2026-12-19T00:00:00.000Z";
+  const persisted = FactoryRunSchema.parse({
+    ...createRun({
+      id: "recover-refresh-fallback",
+      projectId: "proj-1",
+      projectName: "Recovery",
+      workspaceId: "ws-proj-1",
+      workspaceName: "Recovery",
+      cwd,
+      branch: "factory/recover-refresh-fallback",
+      baseSha: "a".repeat(40),
+      worktreeIsolated: true,
+      requirement: "Fallback to archived listed snapshot",
+      stopAt: "preview",
+    }, clock()),
+    phase: "build",
+    status: "running",
+    activeSlot: "reviewer",
+    activeAgentId: reviewerId,
+    slotAgentIds: { builder: builderId, reviewer: reviewerId },
+    slotExecution: {
+      id: executionId,
+      agentId: reviewerId,
+      workspaceId: "ws-proj-1",
+      slot: "reviewer",
+      requirementRevision: 1,
+      reworkRound: 0,
+      received: false,
+    },
+  });
+  const storePath = join(dir, "factory-runs.json");
+  await new FactoryStore(storePath).save([persisted]);
+
+  const turnEnded = shutdownBarrier();
+  t.after(() => turnEnded.open());
+  let builderListedStatus: "idle" | "running" = "idle";
+  let builderListedArchived: string | null = archivedAt;
+  const builderQueueCalls: number[] = [];
+
+  const runScenario = async () => {
+    await new FactoryStore(storePath).save([persisted]);
+    let runner!: InstanceType<typeof FactoryRunner>;
+    const fake = createFakePaseo(() => runner.getToolHandlers(), async () => {});
+    const hostRef = fake.paseo.agents.ref.bind(fake.paseo.agents);
+    const builderSnap = () => ({
+      id: builderId,
+      cwd,
+      workspaceId: "ws-proj-1",
+      background: true,
+      status: builderListedStatus,
+      archivedAt: builderListedArchived,
+      labels: { [FACTORY_RUN_LABEL]: persisted.id, [FACTORY_SLOT_LABEL]: "builder" },
+    });
+    const reviewerSnap = () => ({
+      id: reviewerId,
+      cwd,
+      workspaceId: "ws-proj-1",
+      background: true,
+      status: "running" as const,
+      archivedAt: null,
+      labels: { [FACTORY_RUN_LABEL]: persisted.id, [FACTORY_SLOT_LABEL]: "reviewer" },
+    });
+    fake.paseo.agents.ref = ((id: string) => {
+      if (id === builderId) {
+        return {
+          id,
+          refresh: async () => {
+            throw new Error(`Agent is archived: ${id}`);
+          },
+          queue: {
+            list: async () => {
+              builderQueueCalls.push(1);
+              throw new Error(`Agent is archived: ${id}`);
+            },
+          },
+        };
+      }
+      if (id === reviewerId) {
+        return {
+          id,
+          refresh: async () => ({ agent: reviewerSnap() }),
+          queue: { list: async () => ({ items: [] }) },
+          waitForFinish: async () => {
+            await turnEnded.promise;
+            return { status: "idle" as const };
+          },
+        };
+      }
+      return hostRef(id);
+    }) as typeof hostRef;
+    fake.paseo.agents.list = (async () => ({
+      entries: [{ agent: builderSnap() }, { agent: reviewerSnap() }],
+      pageInfo: { hasMore: false },
+    })) as unknown as typeof fake.paseo.agents.list;
+
+    runner = new FactoryRunner({
+      settings: async () => DEFAULT_FACTORY_SETTINGS,
+      store: new FactoryStore(storePath),
+      hostChecks: createFakeHostChecks().manager,
+      detectCommands: async () => [],
+      exec: async (_bin, args) => {
+        if (args.includes("merge-base")) return { stdout: "", stderr: "" };
+        if (args.includes("rev-parse")) return { stdout: "a".repeat(40), stderr: "" };
+        return { stdout: "", stderr: "" };
+      },
+      now: clock,
+    });
+    t.after(() => runner.close());
+    await runner.observeHost(fake.paseo);
+    return runner;
+  };
+
+  const okRunner = await runScenario();
+  await waitForRunCondition(
+    "reattached via listed archived snapshot",
+    () => okRunner.getRun(persisted.id),
+    (run) => run.events.some((event) => event.kind === "execution_reattached"),
+  );
+  const okRun = (await okRunner.getRun(persisted.id))!;
+  assert.equal(okRun.events.some((event) => event.kind === "execution_recovery_held"), false);
+  assert.equal(builderQueueCalls.length, 0);
+  await okRunner.close();
+
+  builderListedArchived = null;
+  const nonArchivedRunner = await runScenario();
+  await nonArchivedRunner.waitForIdle(persisted.id);
+  const heldNonArchived = (await nonArchivedRunner.getRun(persisted.id))!;
+  assert.equal(heldNonArchived.status, "interrupted");
+  assert.match(heldNonArchived.lastError ?? "", /Agent is archived/);
+  await nonArchivedRunner.close();
+
+  builderListedArchived = archivedAt;
+  builderListedStatus = "running";
+  const busyArchivedRunner = await runScenario();
+  await busyArchivedRunner.waitForIdle(persisted.id);
+  const heldBusyArchived = (await busyArchivedRunner.getRun(persisted.id))!;
+  assert.equal(heldBusyArchived.status, "interrupted");
+  assert.match(heldBusyArchived.lastError ?? "", /Agent is archived/);
+  await busyArchivedRunner.close();
+});
+
+test("reload recovery handles archive race between refresh and queue.list and rejects non-archived or busy races", async (t) => {
+  const dir = await makeTempDir(t);
+  const cwd = join(dir, "wt");
+  await mkdir(cwd);
+  const clock = makeClock();
+  const executionId = "41b7f2d0-8980-4e0e-8972-a9103f14c503";
+  const builderId = "raced-builder";
+  const reviewerId = "live-reviewer-race";
+  const archivedAt = "2026-12-19T00:00:00.000Z";
+  const persisted = FactoryRunSchema.parse({
+    ...createRun({
+      id: "recover-archive-race",
+      projectId: "proj-1",
+      projectName: "Recovery",
+      workspaceId: "ws-proj-1",
+      workspaceName: "Recovery",
+      cwd,
+      branch: "factory/recover-archive-race",
+      baseSha: "a".repeat(40),
+      worktreeIsolated: true,
+      requirement: "Handle archive race during queue.list",
+      stopAt: "preview",
+    }, clock()),
+    phase: "build",
+    status: "running",
+    activeSlot: "reviewer",
+    activeAgentId: reviewerId,
+    slotAgentIds: { builder: builderId, reviewer: reviewerId },
+    slotExecution: {
+      id: executionId,
+      agentId: reviewerId,
+      workspaceId: "ws-proj-1",
+      slot: "reviewer",
+      requirementRevision: 1,
+      reworkRound: 0,
+      received: false,
+    },
+  });
+  const storePath = join(dir, "factory-runs.json");
+  const turnEnded = shutdownBarrier();
+  t.after(() => turnEnded.open());
+
+  const runRaceCase = async (
+    secondRefresh:
+      | { archivedAt: string | null; status: "idle" | "running" }
+      | { throws: Error },
+  ) => {
+    await new FactoryStore(storePath).save([persisted]);
+    let refreshCount = 0;
+    let runner!: InstanceType<typeof FactoryRunner>;
+    const fake = createFakePaseo(() => runner.getToolHandlers(), async () => {});
+    const hostRef = fake.paseo.agents.ref.bind(fake.paseo.agents);
+    const builderFirstSnap = {
+      id: builderId,
+      cwd,
+      workspaceId: "ws-proj-1",
+      background: true,
+      status: "idle" as const,
+      archivedAt: null,
+      labels: { [FACTORY_RUN_LABEL]: persisted.id, [FACTORY_SLOT_LABEL]: "builder" },
+    };
+    const reviewerSnap = {
+      id: reviewerId,
+      cwd,
+      workspaceId: "ws-proj-1",
+      background: true,
+      status: "running" as const,
+      archivedAt: null,
+      labels: { [FACTORY_RUN_LABEL]: persisted.id, [FACTORY_SLOT_LABEL]: "reviewer" },
+    };
+    fake.paseo.agents.ref = ((id: string) => {
+      if (id === builderId) {
+        return {
+          id,
+          refresh: async () => {
+            refreshCount += 1;
+            if (refreshCount === 1) return { agent: builderFirstSnap };
+            if ("throws" in secondRefresh) throw secondRefresh.throws;
+            return {
+              agent: {
+                ...builderFirstSnap,
+                archivedAt: secondRefresh.archivedAt,
+                status: secondRefresh.status,
+              },
+            };
+          },
+          queue: {
+            list: async () => {
+              throw new Error(`Agent is archived: ${id}`);
+            },
+          },
+        };
+      }
+      if (id === reviewerId) {
+        return {
+          id,
+          refresh: async () => ({ agent: reviewerSnap }),
+          queue: { list: async () => ({ items: [] }) },
+          waitForFinish: async () => {
+            await turnEnded.promise;
+            return { status: "idle" as const };
+          },
+        };
+      }
+      return hostRef(id);
+    }) as typeof hostRef;
+    fake.paseo.agents.list = (async () => ({
+      entries: [{ agent: builderFirstSnap }, { agent: reviewerSnap }],
+      pageInfo: { hasMore: false },
+    })) as unknown as typeof fake.paseo.agents.list;
+
+    runner = new FactoryRunner({
+      settings: async () => DEFAULT_FACTORY_SETTINGS,
+      store: new FactoryStore(storePath),
+      hostChecks: createFakeHostChecks().manager,
+      detectCommands: async () => [],
+      exec: async (_bin, args) => {
+        if (args.includes("merge-base")) return { stdout: "", stderr: "" };
+        if (args.includes("rev-parse")) return { stdout: "a".repeat(40), stderr: "" };
+        return { stdout: "", stderr: "" };
+      },
+      now: clock,
+    });
+    t.after(() => runner.close());
+    await runner.observeHost(fake.paseo);
+    return { runner, getRefreshCount: () => refreshCount };
+  };
+
+  const okCase = await runRaceCase({ archivedAt, status: "idle" });
+  await waitForRunCondition(
+    "reattached after archive race confirmed archived idle",
+    () => okCase.runner.getRun(persisted.id),
+    (run) => run.events.some((event) => event.kind === "execution_reattached"),
+  );
+  assert.equal(okCase.getRefreshCount(), 2);
+  await okCase.runner.close();
+
+  const stillActiveCase = await runRaceCase({ archivedAt: null, status: "idle" });
+  await stillActiveCase.runner.waitForIdle(persisted.id);
+  const heldActive = (await stillActiveCase.runner.getRun(persisted.id))!;
+  assert.equal(heldActive.status, "interrupted");
+  assert.match(heldActive.lastError ?? "", /Agent is archived/);
+  assert.equal(stillActiveCase.getRefreshCount(), 2);
+  await stillActiveCase.runner.close();
+
+  const archivedBusyCase = await runRaceCase({ archivedAt, status: "running" });
+  await archivedBusyCase.runner.waitForIdle(persisted.id);
+  const heldBusy = (await archivedBusyCase.runner.getRun(persisted.id))!;
+  assert.equal(heldBusy.status, "interrupted");
+  assert.match(heldBusy.lastError ?? "", /Agent is archived/);
+  assert.equal(archivedBusyCase.getRefreshCount(), 2);
+  await archivedBusyCase.runner.close();
+
+  const retryThrowsCase = await runRaceCase({ throws: new Error("daemon refresh unavailable") });
+  await retryThrowsCase.runner.waitForIdle(persisted.id);
+  const heldRetryThrows = (await retryThrowsCase.runner.getRun(persisted.id))!;
+  assert.equal(heldRetryThrows.status, "interrupted");
+  assert.match(heldRetryThrows.lastError ?? "", /Agent is archived/);
+  assert.equal(retryThrowsCase.getRefreshCount(), 2);
+  await retryThrowsCase.runner.close();
+
+  await new FactoryStore(storePath).save([persisted]);
+  let execRefreshCount = 0;
+  let execRunner!: InstanceType<typeof FactoryRunner>;
+  const execFake = createFakePaseo(() => execRunner.getToolHandlers(), async () => {});
+  const execHostRef = execFake.paseo.agents.ref.bind(execFake.paseo.agents);
+  const archivedBuilder = {
+    id: builderId,
+    cwd,
+    workspaceId: "ws-proj-1",
+    background: true,
+    status: "idle" as const,
+    archivedAt,
+    labels: { [FACTORY_RUN_LABEL]: persisted.id, [FACTORY_SLOT_LABEL]: "builder" },
+  };
+  const reviewerFirst = {
+    id: reviewerId,
+    cwd,
+    workspaceId: "ws-proj-1",
+    background: true,
+    status: "idle" as const,
+    archivedAt: null,
+    labels: { [FACTORY_RUN_LABEL]: persisted.id, [FACTORY_SLOT_LABEL]: "reviewer" },
+  };
+  execFake.paseo.agents.ref = ((id: string) => {
+    if (id === builderId) {
+      return {
+        id,
+        refresh: async () => ({ agent: archivedBuilder }),
+        queue: { list: async () => { throw new Error(`Agent is archived: ${id}`); } },
+      };
+    }
+    if (id === reviewerId) {
+      return {
+        id,
+        refresh: async () => {
+          execRefreshCount += 1;
+          if (execRefreshCount === 1) return { agent: reviewerFirst };
+          return {
+            agent: {
+              ...reviewerFirst,
+              archivedAt,
+              workspaceId: "ws-foreign",
+            },
+          };
+        },
+        queue: { list: async () => { throw new Error(`Agent is archived: ${id}`); } },
+      };
+    }
+    return execHostRef(id);
+  }) as typeof execHostRef;
+  execFake.paseo.agents.list = (async () => ({
+    entries: [{ agent: archivedBuilder }, { agent: reviewerFirst }],
+    pageInfo: { hasMore: false },
+  })) as unknown as typeof execFake.paseo.agents.list;
+  execRunner = new FactoryRunner({
+    settings: async () => DEFAULT_FACTORY_SETTINGS,
+    store: new FactoryStore(storePath),
+    hostChecks: createFakeHostChecks().manager,
+    detectCommands: async () => [],
+    exec: async (_bin, args) => {
+      if (args.includes("merge-base")) return { stdout: "", stderr: "" };
+      if (args.includes("rev-parse")) return { stdout: "a".repeat(40), stderr: "" };
+      return { stdout: "", stderr: "" };
+    },
+    now: clock,
+  });
+  t.after(() => execRunner.close());
+  await execRunner.observeHost(execFake.paseo);
+  await execRunner.waitForIdle(persisted.id);
+  const heldOwnership = (await execRunner.getRun(persisted.id))!;
+  assert.equal(heldOwnership.status, "interrupted");
+  assert.match(heldOwnership.lastError ?? "", /归属或岗位不匹配/);
+  assert.equal(execRefreshCount, 2);
+  await execRunner.close();
+});
+
+test("reload recovery holds cleanly when slotExecution agent itself is archived and rejects busy archived or queued agents", async (t) => {
+  const dir = await makeTempDir(t);
+  const cwd = join(dir, "wt");
+  await mkdir(cwd);
+  const clock = makeClock();
+  const executionId = "b84f1d2e-60b4-41d4-b5e7-b0012c94c504";
+  const builderId = "slot-exec-builder";
+  const plannerId = "other-planner";
+  const archivedAt = "2026-12-19T00:00:00.000Z";
+  const persisted = FactoryRunSchema.parse({
+    ...createRun({
+      id: "recover-archived-slot-exec",
+      projectId: "proj-1",
+      projectName: "Recovery",
+      workspaceId: "ws-proj-1",
+      workspaceName: "Recovery",
+      cwd,
+      branch: "factory/recover-archived-slot-exec",
+      baseSha: "a".repeat(40),
+      worktreeIsolated: true,
+      requirement: "Hold cleanly when slotExecution agent is archived",
+      stopAt: "preview",
+    }, clock()),
+    phase: "build",
+    status: "running",
+    activeSlot: "builder",
+    activeAgentId: builderId,
+    slotAgentIds: { planner: plannerId, builder: builderId },
+    slotExecution: {
+      id: executionId,
+      agentId: builderId,
+      workspaceId: "ws-proj-1",
+      slot: "builder",
+      requirementRevision: 1,
+      reworkRound: 0,
+      received: false,
+    },
+  });
+  const storePath = join(dir, "factory-runs.json");
+
+  const runCase = async (opts: {
+    builder: { archivedAt: string | null; status: "idle" | "running" | "closed"; queued?: boolean };
+    planner: { archivedAt: string | null; status: "idle" | "running"; queued?: boolean };
+  }) => {
+    await new FactoryStore(storePath).save([persisted]);
+    let runner!: InstanceType<typeof FactoryRunner>;
+    const fake = createFakePaseo(() => runner.getToolHandlers(), async () => {});
+    const hostRef = fake.paseo.agents.ref.bind(fake.paseo.agents);
+    const builderSnap = {
+      id: builderId,
+      cwd,
+      workspaceId: "ws-proj-1",
+      background: true,
+      status: opts.builder.status,
+      archivedAt: opts.builder.archivedAt,
+      labels: { [FACTORY_RUN_LABEL]: persisted.id, [FACTORY_SLOT_LABEL]: "builder" },
+    };
+    const plannerSnap = {
+      id: plannerId,
+      cwd,
+      workspaceId: "ws-proj-1",
+      background: true,
+      status: opts.planner.status,
+      archivedAt: opts.planner.archivedAt,
+      labels: { [FACTORY_RUN_LABEL]: persisted.id, [FACTORY_SLOT_LABEL]: "planner" },
+    };
+    fake.paseo.agents.ref = ((id: string) => {
+      if (id === builderId) {
+        return {
+          id,
+          refresh: async () => ({ agent: builderSnap }),
+          queue: {
+            list: async () => {
+              if (opts.builder.archivedAt) throw new Error(`Agent is archived: ${id}`);
+              return { items: opts.builder.queued ? [{ id: "q-builder" }] : [] };
+            },
+          },
+        };
+      }
+      if (id === plannerId) {
+        return {
+          id,
+          refresh: async () => ({ agent: plannerSnap }),
+          queue: {
+            list: async () => {
+              if (opts.planner.archivedAt) throw new Error(`Agent is archived: ${id}`);
+              return { items: opts.planner.queued ? [{ id: "q-planner" }] : [] };
+            },
+          },
+        };
+      }
+      return hostRef(id);
+    }) as typeof hostRef;
+    fake.paseo.agents.list = (async () => ({
+      entries: [{ agent: plannerSnap }, { agent: builderSnap }],
+      pageInfo: { hasMore: false },
+    })) as unknown as typeof fake.paseo.agents.list;
+
+    runner = new FactoryRunner({
+      settings: async () => DEFAULT_FACTORY_SETTINGS,
+      store: new FactoryStore(storePath),
+      hostChecks: createFakeHostChecks().manager,
+      detectCommands: async () => [],
+      exec: async (_bin, args) => {
+        if (args.includes("merge-base")) return { stdout: "", stderr: "" };
+        if (args.includes("rev-parse")) return { stdout: "a".repeat(40), stderr: "" };
+        return { stdout: "", stderr: "" };
+      },
+      now: clock,
+    });
+    t.after(() => runner.close());
+    await runner.observeHost(fake.paseo);
+    await runner.waitForIdle(persisted.id);
+    const result = (await runner.getRun(persisted.id))!;
+    await runner.close();
+    return result;
+  };
+
+  const archivedSlotExec = await runCase({
+    builder: { archivedAt, status: "idle" },
+    planner: { archivedAt, status: "idle" },
+  });
+  assert.equal(archivedSlotExec.status, "interrupted");
+  assert.equal(archivedSlotExec.recoveryPending, true);
+  assert.match(archivedSlotExec.lastError ?? "", /原岗位已结束但未收到本轮回执/);
+  assert.doesNotMatch(archivedSlotExec.lastError ?? "", /Agent is archived/);
+  assert.equal(archivedSlotExec.events.some((event) => event.kind === "execution_reattached"), false);
+
+  const busyArchivedSlotExec = await runCase({
+    builder: { archivedAt, status: "running" },
+    planner: { archivedAt, status: "idle" },
+  });
+  assert.equal(busyArchivedSlotExec.status, "interrupted");
+  assert.match(busyArchivedSlotExec.lastError ?? "", /仍在运行或等待权限/);
+  assert.equal(busyArchivedSlotExec.events.some((event) => event.kind === "execution_reattached"), false);
+
+  const busyArchivedHistorical = await runCase({
+    builder: { archivedAt: null, status: "running" },
+    planner: { archivedAt, status: "running" },
+  });
+  assert.equal(busyArchivedHistorical.status, "interrupted");
+  assert.match(busyArchivedHistorical.lastError ?? "", /仍在运行或等待权限/);
+  assert.equal(busyArchivedHistorical.events.some((event) => event.kind === "execution_reattached"), false);
+
+  const queuedNonArchived = await runCase({
+    builder: { archivedAt: null, status: "running" },
+    planner: { archivedAt: null, status: "idle", queued: true },
+  });
+  assert.equal(queuedNonArchived.status, "interrupted");
+  assert.match(queuedNonArchived.lastError ?? "", /仍有排队消息/);
+  assert.equal(queuedNonArchived.events.some((event) => event.kind === "execution_reattached"), false);
+});
+
+test("controlRun retry on failed run tolerates archived prior-slot workers whose queue.list throws", async (t) => {
+  const dir = await makeTempDir(t);
+  const cwd = join(dir, "wt");
+  await mkdir(cwd);
+  const clock = makeClock();
+  const plannerId = "retired-planner-retry";
+  const builderId = "failed-builder-retry";
+  const archivedAt = "2026-12-19T00:00:00.000Z";
+  const failedRun = FactoryRunSchema.parse({
+    ...createRun({
+      id: "retry-with-archived-planner",
+      projectId: "proj-1",
+      projectName: "Retry",
+      workspaceId: "ws-proj-1",
+      workspaceName: "Retry",
+      cwd,
+      branch: "factory/retry-with-archived-planner",
+      baseSha: "a".repeat(40),
+      worktreeIsolated: true,
+      requirement: "Retry after builder failure",
+      stopAt: "preview",
+    }, clock()),
+    phase: "build",
+    status: "failed",
+    activeSlot: "builder",
+    activeAgentId: null,
+    lastError: "builder exited",
+    slotAgentIds: { planner: plannerId, builder: builderId },
+    slotExecution: {
+      id: "5c1421fb-2f44-4a51-9a2e-60b47bb2b505",
+      agentId: builderId,
+      workspaceId: "ws-proj-1",
+      slot: "builder",
+      requirementRevision: 1,
+      reworkRound: 0,
+      received: false,
+    },
+  });
+  const storePath = join(dir, "factory-runs.json");
+  await new FactoryStore(storePath).save([failedRun]);
+
+  const archivedQueueCalls: string[] = [];
+  let runner!: InstanceType<typeof FactoryRunner>;
+  const fake = createFakePaseo(
+    () => runner.getToolHandlers(),
+    async ({ agentId, slot, handlers }) => {
+      if (slot === "builder") {
+        await handlers.onSubmitBuild(agentId, { summary: "Retried ok", changedFiles: [], commitSha: null });
+      } else if (slot === "reviewer") {
+        await handlers.onSubmitReview(agentId, {
+          verdict: "approved",
+          summary: "Approved",
+          blockers: [],
+          advisories: [],
+          unverified: [],
+          commitSha: null,
+        });
+      }
+    },
+  );
+  const hostRef = fake.paseo.agents.ref.bind(fake.paseo.agents);
+  const plannerSnap = {
+    id: plannerId,
+    cwd,
+    workspaceId: "ws-proj-1",
+    background: true,
+    status: "idle" as const,
+    archivedAt,
+    labels: { [FACTORY_RUN_LABEL]: failedRun.id, [FACTORY_SLOT_LABEL]: "planner" },
+  };
+  const builderSnap = {
+    id: builderId,
+    cwd,
+    workspaceId: "ws-proj-1",
+    background: true,
+    status: "error" as const,
+    archivedAt,
+    labels: { [FACTORY_RUN_LABEL]: failedRun.id, [FACTORY_SLOT_LABEL]: "builder" },
+  };
+  fake.paseo.agents.ref = ((id: string) => {
+    if (id === plannerId || id === builderId) {
+      const snap = id === plannerId ? plannerSnap : builderSnap;
+      return {
+        id,
+        refresh: async () => ({ agent: snap }),
+        queue: {
+          list: async () => {
+            archivedQueueCalls.push(id);
+            throw new Error(`Agent is archived: ${id}`);
+          },
+        },
+        archive: async () => ({ archivedAt }),
+      };
+    }
+    return hostRef(id);
+  }) as typeof hostRef;
+  fake.paseo.agents.list = (async () => ({
+    entries: [{ agent: plannerSnap }, { agent: builderSnap }],
+    pageInfo: { hasMore: false },
+  })) as unknown as typeof fake.paseo.agents.list;
+
+  runner = new FactoryRunner({
+    settings: async () => DEFAULT_FACTORY_SETTINGS,
+    store: new FactoryStore(storePath),
+    hostChecks: createFakeHostChecks().manager,
+    detectCommands: async () => [],
+    exec: async () => ({ stdout: "", stderr: "" }),
+    now: clock,
+  });
+  t.after(() => runner.close());
+
+  const retried = await runner.controlRun(
+    { runId: failedRun.id, expectedRevision: failedRun.revision, action: "retry" },
+    fake.paseo,
+  );
+  assert.equal(retried.status, "running");
+  assert.deepEqual(archivedQueueCalls, []);
+  await runner.waitForIdle(failedRun.id);
+  const ready = (await runner.getRun(failedRun.id))!;
+  assert.equal(ready.phase, "review");
+  assert.equal(ready.status, "ready");
+});
