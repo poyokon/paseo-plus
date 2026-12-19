@@ -473,7 +473,14 @@ export function FactoryQuickPanel({ agentId, workspaceId, spec, theme }: Factory
                   onPress={() => {
                     const next = !includeDirtyBatch;
                     setIncludeDirtyBatch(next);
-                    if (!next) {
+                    if (next) {
+                      const merged = [...selectedCleanupIds];
+                      for (const id of dirtyCleanupIds) {
+                        if (merged.length >= 50) break;
+                        if (!merged.includes(id)) merged.push(id);
+                      }
+                      setBatchSelected(merged);
+                    } else {
                       setBatchSelected(selectedCleanupIds.filter((id) => safeCleanupIds.includes(id)));
                     }
                   }}
@@ -485,7 +492,7 @@ export function FactoryQuickPanel({ agentId, workspaceId, spec, theme }: Factory
                   }}
                 >
                   <Text style={{ color: t.warning, fontSize: font.small }}>
-                    {includeDirtyBatch ? "☑" : "☐"} 允许勾选脏/未核实工作树任务（{dirtyCleanupIds.length} 项，仍保留磁盘代码）
+                    {includeDirtyBatch ? "☑" : "☐"} 包含脏/未核实工作树任务（{dirtyCleanupIds.length} 项，仍保留磁盘代码）
                   </Text>
                 </Pressable>
               ) : null}
