@@ -13,7 +13,6 @@ after(() => {
   loader.deregister();
 });
 
-const { BOT_ID_METADATA_KEY } = await import("../../shared/bots");
 const { DEFAULT_FACTORY_SETTINGS, FactoryRunSchema } = await import("../../shared/factory");
 const { FactoryRunner } = await import("./runner");
 const { FactoryStore } = await import("./store");
@@ -127,20 +126,14 @@ async function createOfflineHarness(t: TestContext, initialRun: FactoryRun) {
   });
 
   const hook = createFactoryOpenHook(runner.getToolHandlers());
-  const nonBotReq: PluginSessionOpenRequest = {
+  const openReq: PluginSessionOpenRequest = {
     agentId: OWNER_AGENT, workspaceId: OWNER_WS, provider: "codex", cwd: "/tmp/offline-sup",
     reason: "create", purpose: "interactive", title: "Supervisor", background: false,
     labels: {}, metadata: {}, tools: [], env: {}, mcpServers: {},
   };
   const hookCtx: PluginHookContext = { paseo: paseo as unknown as PluginHookContext["paseo"], signal: new AbortController().signal };
-  assert.equal(await hook({ request: nonBotReq }, hookCtx), undefined, "non-Bot session must not receive injected factory tools");
-
-  const openReq: PluginSessionOpenRequest = {
-    ...nonBotReq,
-    metadata: { [BOT_ID_METADATA_KEY]: "bot-supervisor" },
-  };
   const injected = await hook({ request: openReq }, hookCtx);
-  assert.ok(injected, "Bot supervisor session must receive injected factory tools");
+  assert.ok(injected, "normal supervisor session must receive injected factory tools");
   assert.ok(injected.appendSystemPrompt?.some((chunk) => chunk.includes(FACTORY_AUTOPILOT_PROMPT_MARKER)));
 
   const statusTool = injected.tools.find((tool) => tool.name === FACTORY_TOOL_NAMES.autopilotStatus);

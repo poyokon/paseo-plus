@@ -10,6 +10,11 @@ import type { ComponentType } from "react";
 import { View } from "react-native";
 import { z } from "zod";
 import {
+  FactoryPanelSpecSchema,
+  type FactoryPanelMatch,
+  type FactoryPanelSpec,
+} from "../../shared/factory-panel";
+import {
   QUICK_CHOICES_BLOCK_KIND,
   QUICK_CHOICES_TIMELINE_VERSION,
   type QuickChoicesBlockData,
@@ -24,6 +29,7 @@ import { withFactoryStore } from "./store";
 
 export const FACTORY_CONVERSATION_TRANSFORMER_ID = "paseo-plus-factory-conversation";
 export const FACTORY_CONVERSATION_CARD_KIND = "paseo-plus-factory-card";
+export const FACTORY_CONVERSATION_PANEL_KIND = "paseo-plus-factory-panel";
 export const FACTORY_CONVERSATION_TEXT_KIND = "paseo-plus-factory-text";
 export const FACTORY_CONVERSATION_TIMELINE_VERSION = 1;
 
@@ -38,6 +44,9 @@ export const factoryConversationCardDataSchema = z.object({
 });
 export type FactoryConversationCardData = z.infer<typeof factoryConversationCardDataSchema>;
 
+export const factoryConversationPanelDataSchema = FactoryPanelSpecSchema;
+export type FactoryConversationPanelData = FactoryPanelSpec;
+
 export const factoryConversationTextDataSchema = z.object({
   text: z.string(),
 });
@@ -50,11 +59,19 @@ export type FactoryCardParseResult = {
 };
 
 export type ParseFactoryCard = (text: string) => FactoryCardParseResult | null;
+export type ParseFactoryPanel = (text: string) => FactoryPanelMatch | null;
 
 export type ConversationFactoryCardProps = {
   agentId: string;
   workspaceId: string;
   runId: string;
+  theme: PluginHostProps["theme"];
+};
+
+export type ConversationFactoryPanelProps = {
+  agentId: string;
+  workspaceId: string;
+  spec: FactoryPanelSpec;
   theme: PluginHostProps["theme"];
 };
 
@@ -186,36 +203,84 @@ function appendTextOrQuickChoicesItems(
   }
 }
 
+function parseValidatedFactoryPanel(
+  text: string,
+  parseFactoryPanel: ParseFactoryPanel | undefined,
+): FactoryPanelMatch | null {
+  if (typeof parseFactoryPanel !== "function") return null;
+  let parsed: unknown;
+  try {
+    parsed = parseFactoryPanel(text);
+  } catch {
+    return null;
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    return null;
+  }
+  const candidate = parsed as Record<string, unknown>;
+  const validated = factoryConversationPanelDataSchema.safeParse(candidate.spec);
+  if (!validated.success) return null;
+  if (typeof candidate.before !== "string" || typeof candidate.after !== "string") {
+    return null;
+  }
+  return {
+    spec: validated.data,
+    before: candidate.before,
+    after: candidate.after,
+  };
+}
+
 export function transformConversationTimelineMessage(
   text: string,
   phase: "streaming" | "complete",
   parseFactoryCard: ParseFactoryCard,
   messageId?: string,
+  parseFactoryPanel?: ParseFactoryPanel,
 ): PluginTimelineTransformResult | undefined {
   if (phase !== "complete" || typeof text !== "string" || text.length === 0) {
     return undefined;
   }
 
   const parsed = parseValidatedFactoryCard(text, parseFactoryCard);
-  if (!parsed) {
+  if (parsed) {
+    const items: PluginTimelineItem[] = [];
+    const counters = { textIndex: 0, choiceFenceIndex: 0, replyFenceIndex: 0 };
+
+    appendTextOrQuickChoicesItems(items, parsed.before, messageId, counters);
+
+    const cardData: FactoryConversationCardData = { runId: parsed.runId };
+    items.push({
+      type: "plugin",
+      id: messageId ? `${messageId}:factory-card` : `factory-card:${parsed.runId}`,
+      kind: FACTORY_CONVERSATION_CARD_KIND,
+      version: FACTORY_CONVERSATION_TIMELINE_VERSION,
+      data: cardData,
+    });
+
+    appendTextOrQuickChoicesItems(items, parsed.after, messageId, counters);
+
+    return { items };
+  }
+
+  const parsedPanel = parseValidatedFactoryPanel(text, parseFactoryPanel);
+  if (!parsedPanel) {
     return undefined;
   }
 
   const items: PluginTimelineItem[] = [];
   const counters = { textIndex: 0, choiceFenceIndex: 0, replyFenceIndex: 0 };
 
-  appendTextOrQuickChoicesItems(items, parsed.before, messageId, counters);
+  appendTextOrQuickChoicesItems(items, parsedPanel.before, messageId, counters);
 
-  const cardData: FactoryConversationCardData = { runId: parsed.runId };
   items.push({
     type: "plugin",
-    id: messageId ? `${messageId}:factory-card` : `factory-card:${parsed.runId}`,
-    kind: FACTORY_CONVERSATION_CARD_KIND,
+    id: messageId ? `${messageId}:factory-panel` : "factory-panel",
+    kind: FACTORY_CONVERSATION_PANEL_KIND,
     version: FACTORY_CONVERSATION_TIMELINE_VERSION,
-    data: cardData,
+    data: parsedPanel.spec,
   });
 
-  appendTextOrQuickChoicesItems(items, parsed.after, messageId, counters);
+  appendTextOrQuickChoicesItems(items, parsedPanel.after, messageId, counters);
 
   return { items };
 }
@@ -235,6 +300,8 @@ export function registerConversationTimeline(
   client: PluginClientContext,
   Card: ComponentType<ConversationFactoryCardProps>,
   parseFactoryCard: ParseFactoryCard,
+  Panel?: ComponentType<ConversationFactoryPanelProps>,
+  parseFactoryPanel?: ParseFactoryPanel,
 ): () => void {
   function ConversationFactoryCardItem({
     agentId,
@@ -247,6 +314,20 @@ export function registerConversationTimeline(
   }
 
   const WrappedCardItem = withFactoryStore(client, ConversationFactoryCardItem);
+  const WrappedPanelItem = Panel
+    ? withFactoryStore(
+        client,
+        function ConversationFactoryPanelItem({
+          agentId,
+          item,
+          theme,
+        }: PluginTimelineItemProps<FactoryConversationPanelData>) {
+          const agent = useAgent(agentId);
+          if (agent?.id !== agentId || !agent.workspaceId?.trim()) return null;
+          return <Panel agentId={agentId} workspaceId={agent.workspaceId} spec={item.data} theme={theme} />;
+        },
+      )
+    : null;
   const cleanups: Array<() => void | Promise<void>> = [];
 
   try {
@@ -258,6 +339,16 @@ export function registerConversationTimeline(
         Component: WrappedCardItem,
       }),
     );
+    if (WrappedPanelItem) {
+      cleanups.push(
+        client.addTimelineRenderer({
+          kind: FACTORY_CONVERSATION_PANEL_KIND,
+          version: FACTORY_CONVERSATION_TIMELINE_VERSION,
+          schema: factoryConversationPanelDataSchema,
+          Component: WrappedPanelItem,
+        }),
+      );
+    }
     cleanups.push(
       client.addTimelineRenderer({
         kind: FACTORY_CONVERSATION_TEXT_KIND,
@@ -276,6 +367,7 @@ export function registerConversationTimeline(
             phase,
             parseFactoryCard,
             item.messageId,
+            WrappedPanelItem ? parseFactoryPanel : undefined,
           );
         },
       }),

@@ -98,6 +98,7 @@ export const FACTORY_AUTOPILOT_SYSTEM_PROMPT = [
   "```factory",
   '{"runId":"<runId>"}',
   "```",
+  'When the user asks to inspect, accept, or clean up runs across other sessions, the board, or Bots (which this session cannot directly control or modify), output a standalone triple-backtick ```factory-panel fenced block containing ONLY strict JSON (either {"view":"waiting"|"review"|"terminal","title"?:string} or {"runIds":["<runId>"],"title"?:string}) so the user gets an interactive quick-action panel directly in chat.',
   `The user can control active factory runs from this conversation in natural language (pause, resume, retry, stop/cancel, approve plan or answer questions, request changes with feedback, or accept and continue). Check the current run state and revision with ${FACTORY_TOOL_NAMES.autopilotStatus}, then call ${FACTORY_TOOL_NAMES.control} with runId, expectedRevision, action ("pause" | "resume" | "retry" | "stop" | "approve" | "change" | "accept"), and optional feedback or answers. If the user explicitly chooses to preserve an interrupted worktree, send action "resume" with preserveChanges: true.`,
   `Use ${FACTORY_TOOL_NAMES.listDockerEnvs} to inspect configured Preview/Staging Docker environments and project groups, and call ${FACTORY_TOOL_NAMES.deployStaging} ONLY when the user explicitly requests releasing a verified version to Staging.`,
   `Use ${FACTORY_TOOL_NAMES.archiveRuns} with runIds (1–50) and optional archived (default true; false to restore) to archive or restore terminal runs (done/canceled) across all sessions and board history. Query ${FACTORY_TOOL_NAMES.autopilotStatus} with scope: "terminal" and optional archived (true/false) to inspect terminal runs before archiving or restoring.`,
@@ -725,7 +726,7 @@ export function validateReviewSubmission(
   return null;
 }
 
-const BOT_ONLY_TOOL_ERROR = "软件工厂工具仅向 Bot 活跃会话开放。";
+const EXCLUDED_SESSION_TOOL_ERROR = "当前后台或子会话不支持调用软件工厂工具。";
 
 export function createFactoryTools(handlers: FactoryToolHandlers): FactoryToolSet {
   async function guard(agentId: string, name: string, input: Parameters<typeof evaluateBotToolAction>[2]) {
@@ -740,14 +741,14 @@ export function createFactoryTools(handlers: FactoryToolHandlers): FactoryToolSe
     }
   }
 
-  async function resolveBotCaller(
+  async function resolveToolCaller(
     context: AgentToolContext,
     caller: CallerOrigin,
   ): Promise<{ bot?: BotRecord; scopedBot?: BotRecord; error?: string }> {
     const bots = handlers.bots;
     if (!bots) return {};
     if (isExcludedBotSession(context.agent)) {
-      return { error: BOT_ONLY_TOOL_ERROR };
+      return { error: EXCLUDED_SESSION_TOOL_ERROR };
     }
     const bot = await bots.resolveBotForAgent(caller.originAgentId);
     if (bot) {
@@ -755,7 +756,7 @@ export function createFactoryTools(handlers: FactoryToolHandlers): FactoryToolSe
     }
     const boundId = boundBotId(context.agent);
     if (!boundId) {
-      return { error: BOT_ONLY_TOOL_ERROR };
+      return {};
     }
     const resolved = await bots.resolveActiveAgentForBot(boundId);
     if (
@@ -936,7 +937,7 @@ export function createFactoryTools(handlers: FactoryToolHandlers): FactoryToolSe
                 affectedAreas: [],
                 questions: [],
               };
-              const resolvedCaller = await resolveBotCaller(context, caller);
+              const resolvedCaller = await resolveToolCaller(context, caller);
               if (resolvedCaller.error) {
                 return toolError(resolvedCaller.error);
               }
@@ -1035,18 +1036,20 @@ export function createFactoryTools(handlers: FactoryToolHandlers): FactoryToolSe
             }
             const offset = input.offset ?? 0;
             try {
-              const resolvedCaller = await resolveBotCaller(context, caller);
+              const resolvedCaller = await resolveToolCaller(context, caller);
               if (resolvedCaller.error) {
                 return toolError(resolvedCaller.error);
               }
               const requestedRunId = cleanOptionalText(input.runId);
               const runs = await autopilotHandlers.onGetStatus(requestedRunId);
+              const isBotCaller = Boolean(resolvedCaller.bot || resolvedCaller.scopedBot);
               const visibleRuns = await Promise.all(runs.map(async (run) => {
                 if (scope === "session") return await matchesCallerOrigin(run, caller, handlers.bots) ? run : null;
                 if (scope === "waiting" && !isFactoryWaitingRun(run)) return null;
                 if (scope === "terminal" && !isFactoryTerminalPhase(run.phase)) return null;
-                if (run.originBotId && (scope === "waiting" || handlers.bots) &&
-                    (!handlers.bots || !(await matchesCallerOrigin(run, caller, handlers.bots)))) return null;
+                if (run.originBotId && isBotCaller && !(await matchesCallerOrigin(run, caller, handlers.bots))) {
+                  return null;
+                }
                 return run;
               }));
               const scopedRuns = visibleRuns.filter((run) => run !== null);
@@ -1081,6 +1084,7 @@ export function createFactoryTools(handlers: FactoryToolHandlers): FactoryToolSe
                       title: run.title,
                       phase: run.phase,
                       status: run.status,
+                      ...(run.originBotId ? { botOwned: true } : {}),
                       prUrl: run.prUrl ?? run.delivery?.prUrl ?? null,
                       worktreeStatus: safety?.worktreeStatus ?? "unknown",
                       dirtyFileCount: safety?.dirtyFileCount,
@@ -1093,6 +1097,7 @@ export function createFactoryTools(handlers: FactoryToolHandlers): FactoryToolSe
                 title: run.title,
                 phase: run.phase,
                 status: run.status,
+                ...(run.originBotId ? { botOwned: true } : {}),
                 stopAt: readRunStopAt(run),
                 archivedAt: run.archivedAt ?? null,
                 activeSlot: run.activeSlot,
@@ -1179,7 +1184,7 @@ export function createFactoryTools(handlers: FactoryToolHandlers): FactoryToolSe
               return toolError("无效的 runId：不能为空");
             }
             try {
-              const resolvedCaller = await resolveBotCaller(context, caller);
+              const resolvedCaller = await resolveToolCaller(context, caller);
               if (resolvedCaller.error) {
                 return toolError(resolvedCaller.error);
               }
@@ -1217,11 +1222,18 @@ export function createFactoryTools(handlers: FactoryToolHandlers): FactoryToolSe
           execute: async (_input, context) => {
             try {
               if (handlers.bots) {
+                if (isExcludedBotSession(context.agent)) {
+                  return toolError(EXCLUDED_SESSION_TOOL_ERROR);
+                }
                 const caller = requireCallerOrigin(context);
                 if (!caller) {
-                  return toolError(BOT_ONLY_TOOL_ERROR);
+                  return toolError(
+                    boundBotId(context.agent)
+                      ? "该话题已结束或无法确认归属，请通过该 Bot 的活跃话题重试。"
+                      : "当前会话缺少有效的 agent.id 或 workspaceId，拒绝查看软件工厂环境",
+                  );
                 }
-                const resolvedCaller = await resolveBotCaller(context, caller);
+                const resolvedCaller = await resolveToolCaller(context, caller);
                 if (resolvedCaller.error) {
                   return toolError(resolvedCaller.error);
                 }
@@ -1283,7 +1295,7 @@ export function createFactoryTools(handlers: FactoryToolHandlers): FactoryToolSe
               ...(answers !== undefined ? { answers } : {}),
             };
             try {
-              const resolvedCaller = await resolveBotCaller(context, caller);
+              const resolvedCaller = await resolveToolCaller(context, caller);
               if (resolvedCaller.error) {
                 return toolError(resolvedCaller.error);
               }
@@ -1359,7 +1371,7 @@ export function createFactoryTools(handlers: FactoryToolHandlers): FactoryToolSe
             }
             const archived = input.archived ?? true;
             try {
-              const resolvedCaller = await resolveBotCaller(context, caller);
+              const resolvedCaller = await resolveToolCaller(context, caller);
               if (resolvedCaller.error) {
                 return toolError(resolvedCaller.error);
               }
@@ -1408,7 +1420,7 @@ export function createFactoryTools(handlers: FactoryToolHandlers): FactoryToolSe
             if (!parsed.success) return toolError("无效的批量放弃参数");
             if (!autopilotHandlers.onDiscardRuns) return toolError("当前运行环境未启用批量放弃");
             try {
-              const resolvedCaller = await resolveBotCaller(context, caller);
+              const resolvedCaller = await resolveToolCaller(context, caller);
               if (resolvedCaller.error) {
                 return toolError(resolvedCaller.error);
               }
@@ -1512,10 +1524,7 @@ export function createFactoryOpenHook(handlers: FactoryToolHandlers): FactoryOpe
         return;
       }
       const botId = boundBotId(request);
-      if (!botId) {
-        return;
-      }
-      if (handlers.bots?.resolveBotById) {
+      if (botId && handlers.bots?.resolveBotById) {
         const bot = await handlers.bots.resolveBotById(botId).catch(() => undefined);
         if (!bot || bot.threads.some((entry) => entry.agentId === request.agentId && Boolean(entry.endedAt))) {
           return;
@@ -1528,7 +1537,7 @@ export function createFactoryOpenHook(handlers: FactoryToolHandlers): FactoryOpe
       if (missingTools.length === 0 && hasPrompt) {
         return;
       }
-      const prompt = handlers.bots
+      const prompt = handlers.bots && botId
         ? FACTORY_AUTOPILOT_SYSTEM_PROMPT.replace(REPORT_ONLY_NOTIFICATION_INSTRUCTION,
           "For automated factory notifications, follow the Bot-specific internal authorization in the footer within server-enforced limits. If the footer is report-only, query status and report to the user.")
         : FACTORY_AUTOPILOT_SYSTEM_PROMPT;

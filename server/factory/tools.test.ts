@@ -924,7 +924,7 @@ describe("createFactoryOpenHook slot-scoped tool injection", () => {
     assert.equal(second, undefined);
   });
 
-  test("injects 7 chat-level Autopilot tools only into Bot sessions while skipping non-Bot, background, and history opens", async () => {
+  test("injects 7 chat-level Autopilot tools into normal and Bot sessions while skipping background and history opens", async () => {
     const launchCalls: FactoryLaunchAutopilotParams[] = [];
     const statusCalls: Array<string | undefined> = [];
     const stagingCalls: Array<{ runId: string; stagingEnvId?: string; repoId?: string }> = [];
@@ -1063,24 +1063,18 @@ describe("createFactoryOpenHook slot-scoped tool injection", () => {
       "History opens must not receive chat-level Autopilot tools",
     );
 
-    assert.equal(
-      await hook({ request: makeOpenRequest({ background: false, purpose: "interactive", labels: {}, metadata: {} }) }, ctx),
-      undefined,
-      "Non-Bot interactive sessions must not receive chat-level Autopilot tools",
-    );
-
     const injected = await hook(
       {
         request: makeOpenRequest({
           background: false,
           purpose: "interactive",
           labels: {},
-          metadata: { [BOT_ID_METADATA_KEY]: "bot-lead" },
+          metadata: {},
         }),
       },
       ctx,
     );
-    assert.ok(injected);
+    assert.ok(injected, "Normal interactive sessions must receive chat-level Autopilot tools");
     assert.deepEqual(
       injected.tools.map((t) => t.name),
       [
@@ -1094,6 +1088,11 @@ describe("createFactoryOpenHook slot-scoped tool injection", () => {
       ],
     );
     assert.ok(injected.appendSystemPrompt?.some((chunk) => chunk.includes(FACTORY_AUTOPILOT_PROMPT_MARKER)));
+    assert.equal(
+      injected.appendSystemPrompt?.some((chunk) => chunk.includes("Bot-specific internal authorization")),
+      false,
+      "Normal interactive sessions must receive report-only notification instructions",
+    );
 
     const secondPass = await hook(
       {
@@ -1101,7 +1100,7 @@ describe("createFactoryOpenHook slot-scoped tool injection", () => {
           background: false,
           purpose: "interactive",
           labels: {},
-          metadata: { [BOT_ID_METADATA_KEY]: "bot-lead" },
+          metadata: {},
           tools: injected.tools,
           appendSystemPrompt: injected.appendSystemPrompt,
         }),
@@ -1606,9 +1605,11 @@ describe("createFactoryOpenHook slot-scoped tool injection", () => {
     const ctx = makeHookContext();
 
     const excludedCases: OpenRequestOverrides[] = [
-      { background: false, purpose: "interactive", capabilities: { appendSystemPrompt: true }, labels: {}, metadata: {} },
+      { background: true, labels: {}, metadata: {} },
       { background: true, labels: {}, metadata: { [BOT_ID_METADATA_KEY]: "bot-1" } },
+      { background: false, purpose: "history", labels: {}, metadata: {} },
       { background: false, purpose: "history", labels: {}, metadata: { [BOT_ID_METADATA_KEY]: "bot-1" } },
+      { background: false, parentAgentId: "lead-1", labels: {}, metadata: {} },
       { background: false, parentAgentId: "lead-1", labels: {}, metadata: { [BOT_ID_METADATA_KEY]: "bot-1" } },
       { background: false, labels: { "paseo.parent-agent-id": "lead-1" }, metadata: { [BOT_ID_METADATA_KEY]: "bot-1" } },
       { background: false, labels: { "paseo.parent-server-id": "srv-1" }, metadata: { [BOT_ID_METADATA_KEY]: "bot-1" } },
@@ -1616,6 +1617,7 @@ describe("createFactoryOpenHook slot-scoped tool injection", () => {
       { background: false, labels: { "paseo.schedule-id": "sched-1" }, metadata: { [BOT_ID_METADATA_KEY]: "bot-1" } },
       { background: false, labels: { "paseo.schedule-run": "run-1" }, metadata: { [BOT_ID_METADATA_KEY]: "bot-1" } },
       { background: false, labels: { "observatory.role": "auditor" }, metadata: { [BOT_ID_METADATA_KEY]: "bot-1" } },
+      { background: false, capabilities: { appendSystemPrompt: false }, labels: {}, metadata: {} },
       { background: false, capabilities: { appendSystemPrompt: false }, labels: {}, metadata: { [BOT_ID_METADATA_KEY]: "bot-1" } },
     ];
 
@@ -1651,6 +1653,21 @@ describe("createFactoryOpenHook slot-scoped tool injection", () => {
         chunk.includes(FACTORY_SLOT_PROMPT_MARKERS.builder),
       ),
     );
+
+    const normalLead = await hook(
+      {
+        request: makeOpenRequest({
+          background: false,
+          purpose: "interactive",
+          capabilities: { appendSystemPrompt: true },
+          labels: {},
+          metadata: {},
+        }),
+      },
+      ctx,
+    );
+    assert.ok(normalLead);
+    assert.equal(normalLead.tools.length, 7);
 
     const botLead = await hook(
       {
@@ -1732,6 +1749,22 @@ describe("createFactoryOpenHook slot-scoped tool injection", () => {
     assert.ok(newThread);
     assert.equal(newThread.tools.length, 7);
     assert.ok(newThread.appendSystemPrompt?.some((chunk) => chunk.includes("Bot-specific internal authorization")));
+
+    const normalInteractive = await hook({
+      request: makeOpenRequest({
+        agentId: "human-chat-1",
+        background: false,
+        purpose: "interactive",
+        metadata: {},
+      }),
+    }, ctx);
+    assert.ok(normalInteractive);
+    assert.equal(normalInteractive.tools.length, 7);
+    assert.ok(normalInteractive.appendSystemPrompt?.some((chunk) => chunk.includes(FACTORY_AUTOPILOT_PROMPT_MARKER)));
+    assert.equal(
+      normalInteractive.appendSystemPrompt?.some((chunk) => chunk.includes("Bot-specific internal authorization")),
+      false,
+    );
 
     const openThread = await hook({
       request: makeOpenRequest({
@@ -2550,11 +2583,18 @@ test("waiting status and batch discard enforce Bot ownership and notification re
     refetch: async () => ({ entries: [{ item: { type: "user_message", text: message } }] }),
   } }) } } as never;
   const result = await status.execute({ scope: "waiting" }, ctx);
-  assert.deepEqual(JSON.parse(result.text!).runs, [{
-    id: "waiting", title: "Pending", phase: "review", status: "ready", prUrl: "https://example.test/pr/1",
-    worktreeStatus: "dirty", dirtyFileCount: 2,
-  }]);
-  assert.deepEqual(inspections, [["waiting"]]);
+  assert.deepEqual(JSON.parse(result.text!).runs, [
+    {
+      id: "waiting", title: "Pending", phase: "review", status: "ready", prUrl: "https://example.test/pr/1",
+      worktreeStatus: "dirty", dirtyFileCount: 2,
+    },
+    {
+      id: "bot", phase: "review", status: "ready", botOwned: true, prUrl: null,
+      worktreeStatus: "unknown",
+    },
+  ]);
+  assert.deepEqual(inspections, [["waiting", "bot"]]);
+  assert.match(FACTORY_AUTOPILOT_SYSTEM_PROMPT, /```factory-panel/);
   assert.equal((await status.execute({ scope: "waiting", runId: "running" }, ctx)).isError, true);
   assert.equal((await discard.execute({ runIds: ["bot"] }, ctx)).isError, true);
   assert.equal((await discard.execute({ runIds: ["waiting"], cleanupWorktree: true }, ctx)).isError, true);

@@ -15,6 +15,7 @@ import { conversationRuns, conversationSummary } from "./client/factory/conversa
 import { registerConversationPill } from "./client/factory/conversation-pill";
 import { registerConversationTimeline } from "./client/factory/conversation-timeline";
 import { FactoryPanel } from "./client/factory/panel";
+import { FactoryQuickPanel } from "./client/factory/quick-panel";
 import { FactoryScreen, FactorySidebarItem } from "./client/factory/screen";
 import { FactorySettingsScreen } from "./client/factory/settings";
 import { connectFactoryStore, openFactoryPanel, withFactoryStore } from "./client/factory/store";
@@ -52,6 +53,7 @@ import {
   factoryStartRunRpc,
 } from "./shared/factory";
 import { parseFactoryCard } from "./shared/factory-card";
+import { parseFactoryPanel } from "./shared/factory-panel";
 import {
   FINGERPRINT_PANEL_ID,
   FINGERPRINT_SETTINGS_ID,
@@ -252,7 +254,13 @@ export default function contribute(client: PluginClientContext) {
   });
   const removeFactoryHeaderButtons = registerFactoryHeaderButtons(client);
   const stopFactoryStore = connectFactoryStore(client);
-  const removeConversationTimeline = registerConversationTimeline(client, ConversationCard, parseFactoryCard);
+  const removeConversationTimeline = registerConversationTimeline(
+    client,
+    ConversationCard,
+    parseFactoryCard,
+    FactoryQuickPanel,
+    parseFactoryPanel,
+  );
   const removeConversationPill = registerConversationPill(client, ConversationCard, {
     conversationRuns,
     conversationSummary,

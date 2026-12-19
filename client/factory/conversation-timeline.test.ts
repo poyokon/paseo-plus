@@ -16,19 +16,24 @@ import ts from "typescript";
 import { z, type ZodType } from "zod";
 import type {
   ConversationFactoryCardProps,
+  ConversationFactoryPanelProps,
   FactoryCardParseResult,
   FactoryConversationCardData,
+  FactoryConversationPanelData,
   FactoryConversationTextData,
   ParseFactoryCard,
+  ParseFactoryPanel,
 } from "./conversation-timeline";
 
 const loader = registerLocalTs();
 const sharedFactoryCard = await import("../../shared/factory-card");
+const sharedFactoryPanel = await import("../../shared/factory-panel");
 const sharedQuickChoices = await import("../../shared/quick-choices");
 const sharedRichReply = await import("../../shared/rich-reply");
 loader.deregister();
 
 const { parseFactoryCard } = sharedFactoryCard;
+const { parseFactoryPanel } = sharedFactoryPanel;
 const {
   QUICK_CHOICES_BLOCK_KIND,
   QUICK_CHOICES_TEXT_KIND,
@@ -90,20 +95,25 @@ const loadConversationTimeline = compileTsx("./conversation-timeline.tsx");
 type ConversationTimelineModule = {
   FACTORY_CONVERSATION_TRANSFORMER_ID: string;
   FACTORY_CONVERSATION_CARD_KIND: string;
+  FACTORY_CONVERSATION_PANEL_KIND: string;
   FACTORY_CONVERSATION_TEXT_KIND: string;
   FACTORY_CONVERSATION_TIMELINE_VERSION: number;
   factoryConversationCardDataSchema: ZodType<FactoryConversationCardData>;
+  factoryConversationPanelDataSchema: ZodType<FactoryConversationPanelData>;
   factoryConversationTextDataSchema: ZodType<FactoryConversationTextData>;
   transformConversationTimelineMessage: (
     text: string,
     phase: "streaming" | "complete",
     parseCard: ParseFactoryCard,
     messageId?: string,
+    parsePanel?: ParseFactoryPanel,
   ) => PluginTimelineTransformResult | undefined;
   registerConversationTimeline: (
     client: PluginClientContext,
     Card: ComponentType<ConversationFactoryCardProps>,
     parseCard: ParseFactoryCard,
+    Panel?: ComponentType<ConversationFactoryPanelProps>,
+    parsePanel?: ParseFactoryPanel,
   ) => () => void;
 };
 
@@ -180,6 +190,7 @@ function createTimelineHarness() {
     "@getpaseo/plugin/client": { useAgent: (id: string) => ({ id, workspaceId: `ws-${id}` }) },
     "@getpaseo/plugin/client/ui": clientUi,
     "zod": { z },
+    "../../shared/factory-panel": sharedFactoryPanel,
     "../../shared/quick-choices": sharedQuickChoices,
     "../../shared/rich-reply": sharedRichReply,
     "./store": storeStub,
@@ -1124,6 +1135,89 @@ test("registerConversationTimeline registers cleanly, disposes idempotently in L
     `register:renderer:${mod.FACTORY_CONVERSATION_TEXT_KIND}`,
     `register:transformer:${mod.FACTORY_CONVERSATION_TRANSFORMER_ID}`,
     `cleanup:renderer:${mod.FACTORY_CONVERSATION_TEXT_KIND}`,
+    `cleanup:renderer:${mod.FACTORY_CONVERSATION_CARD_KIND}`,
+  ]);
+});
+
+test("factory-panel timeline integration transforms completed blocks, skips streaming, and wires wrapped panel renderer", () => {
+  const { mod, storeWrapCalls } = createTimelineHarness();
+  const mock = createMockTimelineClient();
+  const panelCalls: ConversationFactoryPanelProps[] = [];
+  const Panel: ComponentType<ConversationFactoryPanelProps> = (props) => {
+    panelCalls.push(props);
+    return { type: "StubPanel", props, key: null } as unknown as ReactElement;
+  };
+
+  const dispose = mod.registerConversationTimeline(
+    mock.client,
+    () => null,
+    parseFactoryCard,
+    Panel,
+    parseFactoryPanel,
+  );
+
+  const text = [
+    "已汇总工厂待处理任务：",
+    "",
+    "```factory-panel",
+    '{"view":"waiting","title":"待处理清单"}',
+    "```",
+    "",
+    "请直接点击处理。",
+  ].join("\n");
+
+  const transformer = mock.transformers[0]!;
+  assert.equal(
+    transformer.transform({
+      item: { type: "assistant_message", text, messageId: "msg-p-1" },
+      phase: "streaming",
+    } as never),
+    undefined,
+  );
+
+  const transformed = transformer.transform({
+    item: { type: "assistant_message", text, messageId: "msg-p-1" },
+    phase: "complete",
+  } as never);
+  assert.ok(transformed);
+  assert.deepEqual(
+    transformed.items.map((item) => ({ id: item.id, kind: item.type === "plugin" ? item.kind : item.type })),
+    [
+      { id: "msg-p-1:factory-text:0", kind: mod.FACTORY_CONVERSATION_TEXT_KIND },
+      { id: "msg-p-1:factory-panel", kind: mod.FACTORY_CONVERSATION_PANEL_KIND },
+      { id: "msg-p-1:factory-text:1", kind: mod.FACTORY_CONVERSATION_TEXT_KIND },
+    ],
+  );
+
+  const panelRenderer = mock.renderers.find((r) => r.kind === mod.FACTORY_CONVERSATION_PANEL_KIND);
+  assert.ok(panelRenderer);
+  assert.equal(storeWrapCalls.length, 2);
+  const rendered = expandVNode(
+    (panelRenderer.Component as (props: PluginTimelineItemProps<FactoryConversationPanelData>) => unknown)({
+      agentId: "agent-human",
+      item: transformed.items[1] as never,
+      theme: baseTheme,
+    } as never),
+  );
+  assert.ok(rendered);
+  assert.deepEqual(panelCalls, [
+    {
+      agentId: "agent-human",
+      workspaceId: "ws-agent-human",
+      spec: { view: "waiting", title: "待处理清单" },
+      theme: baseTheme,
+    },
+  ]);
+
+  dispose();
+  assert.deepEqual(mock.events, [
+    `register:renderer:${mod.FACTORY_CONVERSATION_CARD_KIND}`,
+    `register:renderer:${mod.FACTORY_CONVERSATION_PANEL_KIND}`,
+    `register:renderer:${mod.FACTORY_CONVERSATION_TEXT_KIND}`,
+    `register:transformer:${mod.FACTORY_CONVERSATION_TRANSFORMER_ID}`,
+    `cleanup:transformer:${mod.FACTORY_CONVERSATION_TRANSFORMER_ID}`,
+    `cleanup:renderer:${mod.FACTORY_CONVERSATION_TEXT_KIND}`,
+    `cleanup:renderer:${mod.FACTORY_CONVERSATION_PANEL_KIND}`,
     `cleanup:renderer:${mod.FACTORY_CONVERSATION_CARD_KIND}`,
   ]);
 });
