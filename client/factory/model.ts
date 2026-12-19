@@ -1,3 +1,4 @@
+import { isFactoryWaitingRun, type FactoryBatchSkipReason, type FactoryRunSafety } from "../../shared/factory";
 import { getVerificationBlockReason, isCheckUnsuccessful, latestCheckRunsByCommand } from "../../shared/factory-evidence";
 import {
   FACTORY_PHASE_LABELS,
@@ -1843,6 +1844,41 @@ export function buildArtifactStats(
     },
     hasTextNotes,
   };
+}
+
+const BATCH_SKIP_LABELS: Record<FactoryBatchSkipReason, string> = {
+  not_found: "任务已不存在",
+  already_terminal: "任务已结束",
+  running: "任务正在运行",
+  active_remote_step: "存在远端交付活动",
+  active_preview_sync: "Preview 正在同步",
+  dirty_worktree: "工作树有未提交改动",
+  worktree_check_failed: "工作树检查失败",
+};
+
+export function batchSkipLabel(reason?: FactoryBatchSkipReason): string {
+  return reason ? BATCH_SKIP_LABELS[reason] : "任务状态已变化，请重新检查";
+}
+
+export function batchCleanupRows(runs: readonly FactoryRun[], safety: readonly FactoryRunSafety[]) {
+  const byId = new Map(safety.map((item) => [item.runId, item]));
+  return runs.filter(isFactoryWaitingRun).map((run) => {
+    const item = byId.get(run.id);
+    const safe = !item?.skipReason && (item?.worktreeStatus === "clean" || item?.worktreeStatus === "missing");
+    const worktreeLabel = item?.worktreeStatus === "clean" ? "工作树干净"
+      : item?.worktreeStatus === "missing" ? "无现存隔离工作树"
+      : item?.worktreeStatus === "dirty" ? `有未提交改动（${item.dirtyFileCount ?? "未知数量"} 个文件）`
+      : "工作树状态未知";
+    return {
+      runId: run.id,
+      title: runTitle(run),
+      status: runStatusBadge(run).label,
+      prUrl: safeUrl(run.prUrl) ?? safeUrl(run.delivery?.prUrl),
+      worktreeLabel,
+      skipLabel: item?.skipReason ? batchSkipLabel(item.skipReason) : null,
+      safe,
+    };
+  });
 }
 
 export function buildKanbanColumns(

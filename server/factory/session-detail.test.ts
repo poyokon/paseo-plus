@@ -470,6 +470,7 @@ describe("fetchRunSessionDetail access control", () => {
         refresh: async () => ({
           agent: {
             id: "ag-build-labeled",
+            background: true,
             workspaceId: "ws-other-old-worktree",
             labels: {
               [FACTORY_RUN_LABEL]: "run-compat",

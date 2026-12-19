@@ -174,11 +174,13 @@ function createFakePaseo(
   observation: {
     refresh?: (workspaceId: string) => Promise<{ status: string; cwd?: string; pendingPermissions?: Array<{ id: string; name: string }> }>;
     afterSend?: () => void;
+    beforeArchive?: (id: string) => void;
     wait?: (timeoutMs: number, turn: Promise<TurnOutcome>) => Promise<TurnOutcome>;
   } = {},
 ) {
   const createdAgents: CreatedAgentRecord[] = [];
   const reloadedIds: string[] = [];
+  const archivedIds: string[] = [];
   const sentPrompts: Array<{ agentId: string; slot: FactorySlot; prompt: string; turnNumber: number }> = [];
 
   type FakeAgentState = {
@@ -239,6 +241,12 @@ function createFakePaseo(
         observation.afterSend?.();
       },
       waitForFinish: async (timeoutMs: number) => observation.wait?.(timeoutMs, state.pendingTurn) ?? state.pendingTurn,
+      archive: async () => {
+        observation.beforeArchive?.(state.id);
+        state.archivedAt = "2026-04-01T10:00:00.000Z";
+        archivedIds.push(state.id);
+        return { archivedAt: state.archivedAt };
+      },
       reload: async () => {
         reloadedIds.push(state.id);
         return null;
@@ -247,6 +255,9 @@ function createFakePaseo(
   }
 
   const paseo = {
+    hosts: {
+      list: async () => ({ self: { serverId: "factory-host" } }),
+    },
     config: {
       get: async () => ({
         config: {
@@ -318,7 +329,7 @@ function createFakePaseo(
     },
   } as unknown as PaseoApi;
 
-  return { paseo, createdAgents, sentPrompts, reloadedIds };
+  return { paseo, createdAgents, sentPrompts, reloadedIds, archivedIds };
 }
 
 function createFakeHostChecks(overrides: {
@@ -678,7 +689,8 @@ test("end-to-end structured tool flow with double confirmation, plan_mode=false,
   const deliverCalls: string[] = [];
   let runner!: InstanceType<typeof FactoryRunner>;
 
-  const { paseo, createdAgents } = createFakePaseo(
+  let failingArchiveId: string | undefined;
+  const { paseo, createdAgents, archivedIds } = createFakePaseo(
     () => runner.getToolHandlers(),
     async ({ agentId, slot, handlers }) => {
       if (slot === "planner") {
@@ -726,6 +738,9 @@ test("end-to-end structured tool flow with double confirmation, plan_mode=false,
         assert.equal(ack.status, "ready");
       }
     },
+    { beforeArchive: (id) => {
+      if (id === failingArchiveId) throw new Error("temporary archive failure");
+    } },
   );
 
   runner = new FactoryRunner({
@@ -763,6 +778,8 @@ test("end-to-end structured tool flow with double confirmation, plan_mode=false,
     paseo,
   );
   assert.equal(snapshots.length, 1);
+  assert.equal(snapshots[0]?.hostId, "factory-host");
+  assert.equal((await runner.snapshot({}, paseo)).hostId, "factory-host");
 
   const started = await runner.startRun(
     { projectId: "proj-1", title: "Feature X", requirement: "Implement Feature X" },
@@ -796,7 +813,7 @@ test("end-to-end structured tool flow with double confirmation, plan_mode=false,
   assert.equal(createdAgents.length, 3);
   assert.deepEqual(createdAgents.map((agent) => agent.slot), ["planner", "builder", "reviewer"]);
   for (const agent of createdAgents) {
-    assert.equal(agent.background, false, `${agent.slot} should be visible in its workspace`);
+    assert.equal(agent.background, true, `${agent.slot} should run in the background`);
     assert.equal(agent.labels[FACTORY_RUN_LABEL], started.id);
     assert.equal(agent.labels[FACTORY_SLOT_LABEL], agent.slot);
     if (agent.config.provider.startsWith("codex/")) {
@@ -816,6 +833,7 @@ test("end-to-end structured tool flow with double confirmation, plan_mode=false,
   const diff = await runner.getDiff({ runId: started.id });
   assert.equal(diff.files.length, 1);
 
+  failingArchiveId = createdAgents[0]!.agentId;
   const delivered = await runner.acceptRun(
     { runId: started.id, expectedRevision: ready.revision, mode: "keep-branch" },
     paseo,
@@ -823,9 +841,66 @@ test("end-to-end structured tool flow with double confirmation, plan_mode=false,
   assert.equal(delivered.phase, "done");
   assert.equal(delivered.status, "done");
   assert.deepEqual(deliverCalls, ["keep-branch"]);
+  assert.equal(delivered.delivery?.worktreeCleaned, false);
+  assert.deepEqual(new Set(archivedIds), new Set(createdAgents.slice(1).map(({ agentId }) => agentId)));
+  assert.equal((await new FactoryStore(store.filePath).load())[0]?.phase, "done");
+  failingArchiveId = undefined;
+  assert.deepEqual((await runner.archiveRuns({ runIds: [started.id], archived: true })).archivedIds, [started.id]);
+  assert.equal(archivedIds.length, 3);
+  assert.deepEqual(new Set(archivedIds), new Set(createdAgents.map(({ agentId }) => agentId)));
   assert.equal(snapshots.length > 1, true);
+  assert.ok(snapshots.every((snapshot) => snapshot.hostId === "factory-host"));
 
   abortController.abort();
+});
+
+test("archiveRuns finds historical worker sessions and checks their fresh ownership", async (t) => {
+  const dir = await makeTempDir(t);
+  const store = new FactoryStore(join(dir, "runs.json"));
+  const now = makeClock()();
+  const original = createRun({
+    id: "archive-history", projectId: "proj-1", projectName: "Demo", workspaceId: "ws-run",
+    workspaceName: "Run", cwd: dir, branch: "factory/history", baseSha: null, worktreeIsolated: true,
+    requirement: "Archive history",
+  }, now);
+  const terminal = {
+    ...discardRun(original, original.revision, undefined, now),
+    originAgentId: "supervisor",
+    slotAgentIds: { builder: "ordinary", reviewer: "already" },
+  };
+  terminal.events.push({
+    id: "historical-binding", at: now, phase: "prepare", kind: "agent_bound",
+    slot: "planner", detail: "已分配会话 old-planner",
+  });
+  await store.save([terminal]);
+  const labels = { [FACTORY_RUN_LABEL]: original.id, [FACTORY_SLOT_LABEL]: "builder" };
+  const agents = {
+    "old-planner": { workspaceId: "old-ws", labels: {
+      "paseo-plus.factory-v2-run": original.id, "paseo-plus.factory-v2-slot": "planner",
+    } },
+    "older-builder": { workspaceId: "old-ws", labels },
+    "ordinary": { workspaceId: "ws-run", labels: {} },
+    "foreign": { workspaceId: "ws-run", labels: { ...labels, [FACTORY_RUN_LABEL]: "other-run" } },
+    "already": { workspaceId: "ws-run", labels, archivedAt: now },
+    "supervisor": { workspaceId: "ws-run", labels },
+  };
+  const archived: string[] = [];
+  const paseo = { agents: {
+    list: async () => ({
+      entries: ["older-builder", "foreign", "supervisor"].map((id) => ({ agent: { id, labels } })),
+      pageInfo: { hasMore: false },
+    }),
+    ref: (id: keyof typeof agents) => ({
+      refresh: async () => ({ agent: { id, ...agents[id] } }),
+      archive: async () => { archived.push(id); return { archivedAt: now }; },
+    }),
+  } } as unknown as PaseoApi;
+  const runner = new FactoryRunner({ store, settings: async () => DEFAULT_FACTORY_SETTINGS });
+  t.after(() => runner.close());
+  const result = await runner.archiveRuns({ runIds: [original.id], archived: true }, paseo);
+  assert.deepEqual(result.archivedIds, [original.id]);
+  assert.deepEqual(archived.sort(), ["old-planner", "older-builder"]);
+  assert.ok((await new FactoryStore(store.filePath).load())[0]?.archivedAt);
 });
 
 test("registerFactory never calls server.notifications.send and restricts open hook to Bot sessions", async () => {
@@ -880,7 +955,7 @@ test("registerFactory never calls server.notifications.send and restricts open h
     { request: { ...baseRequest, metadata: { "paseo-plus.bot-id": "bot-1" } } },
     fakeCtx,
   ) as { tools?: unknown[] } | undefined;
-  assert.equal(botInjected?.tools?.length, 6);
+  assert.equal(botInjected?.tools?.length, 7);
   await registration();
   assert.deepEqual(sent, []);
 });
@@ -1471,7 +1546,7 @@ test("discardRun cleans up and cancels run, and deleteRuns skips running runs wh
   });
 
   let runner!: InstanceType<typeof FactoryRunner>;
-  const { paseo } = createFakePaseo(
+  const { paseo, archivedIds } = createFakePaseo(
     () => runner.getToolHandlers(),
     async () => {
       markSlowStarted();
@@ -1548,6 +1623,10 @@ test("discardRun cleans up and cancels run, and deleteRuns skips running runs wh
   assert.deepEqual(skipRunning.deletedIds, []);
   assert.deepEqual(skipRunning.skippedIds, [started.id, "non-existent"]);
 
+  assert.deepEqual((await runner.discardRuns({ runIds: [started.id] }, paseo)).skipped, [
+    { runId: started.id, reason: "running" },
+  ]);
+
   const skipArchiveRunning = await runner.archiveRuns({ runIds: [started.id, "non-existent"], archived: true });
   assert.deepEqual(skipArchiveRunning.archivedIds, []);
   assert.deepEqual(skipArchiveRunning.skippedIds, [started.id, "non-existent"]);
@@ -1579,6 +1658,7 @@ test("discardRun cleans up and cancels run, and deleteRuns skips running runs wh
   );
   assert.equal(canceled.phase, "canceled");
   assert.equal(canceled.status, "canceled");
+  assert.deepEqual(archivedIds, [runningNow.activeAgentId]);
   assert.deepEqual(discardedWorkspaces, [], "non-isolated Stage 1 workspace must never be deleted/archived on discard");
   assert.equal(hostChecks.releasedRunIds.includes(started.id), true);
 
@@ -8817,6 +8897,8 @@ for (const fails of [false, true]) {
           assert.deepEqual(await runner.deleteRuns({ runIds: [ready.id, ready.id] }), {
             deletedIds: [], skippedIds: [ready.id],
           });
+          assert.deepEqual((await runner.discardRuns({ runIds: [ready.id] }, paseo)).skipped,
+            [{ runId: ready.id, reason: "active_remote_step" }]);
           assert.equal(writes, writesBeforeDelete);
           assert.deepEqual(hostChecks.releasedRunIds, []);
           assert.deepEqual(await runner.deleteRuns({
@@ -12845,7 +12927,7 @@ async function recoveryFixture(t: TestContext, originalSlot: "builder" | "planne
   );
   const hostRef = fake.paseo.agents.ref.bind(fake.paseo.agents);
   const snapshot = () => ({
-    id: agentId, cwd, workspaceId: owner, status: state === "permission" ? "running" : state,
+    id: agentId, cwd, workspaceId: owner, background: false, status: state === "permission" ? "running" : state,
     labels: { [FACTORY_RUN_LABEL]: original.id, [FACTORY_SLOT_LABEL]: originalSlot },
     pendingPermissions: state === "permission" ? [{ id: "permission", name: "test" }] : [],
   });
@@ -13489,4 +13571,68 @@ test("external PR polling stops on closed and head drift holds and resumes after
   await restarted.observeHost(host);
   await delay(85);
   assert.equal(apiCalls, 3);
+});
+
+test("batch discard protects dirty and unknown worktrees and preserves code and archived records", async (t) => {
+  const dir = await makeTempDir(t);
+  const store = new FactoryStore(join(dir, "runs.json"));
+  const git = promisify(execFile);
+  const project = join(dir, "source");
+  const clean = join(dir, "clean");
+  const dirty = join(dir, "dirty");
+  const unknown = join(dir, "unknown");
+  await mkdir(project);
+  await mkdir(unknown);
+  const gitArgs = ["-C", project, "-c", "user.name=Test", "-c", "user.email=test@example.test"];
+  await git("git", [...gitArgs, "init"]);
+  await git("git", [...gitArgs, "commit", "--allow-empty", "-m", "fixture"]);
+  await git("git", [...gitArgs, "worktree", "add", "--detach", clean]);
+  await git("git", [...gitArgs, "worktree", "add", "--detach", dirty]);
+  await writeFile(join(dirty, "uncommitted.txt"), "preserve");
+  const timestamp = "2026-12-19T00:00:00Z";
+  function pending(id: string, cwd: string, worktreeIsolated = true) {
+    return FactoryRunSchema.parse({
+      ...createRun({ id, projectId: "p", projectName: "Fixture", workspaceId: id, workspaceName: id,
+        cwd, worktreeIsolated, requirement: id }, timestamp),
+      phase: "build", status: "interrupted",
+    });
+  }
+  const ready = pending("clean", clean);
+  const terminalPending = pending("terminal", project, false);
+  const terminal = discardRun(terminalPending, terminalPending.revision, undefined, timestamp);
+  await store.save([ready, pending("dirty", dirty), pending("unknown", unknown),
+    pending("main", project, false), { ...terminal, archivedAt: timestamp },
+    { ...pending("remote", project, false), remoteActivity: "manual" },
+    ...Array.from({ length: 101 }, (_, i) => pending(`backlog-${i}`, project, false))]);
+  const host = createFakeHostChecks();
+  const runner = new FactoryRunner({
+    store, settings: async () => ({ ...DEFAULT_FACTORY_SETTINGS, cleanupWorktreeOnFinish: true }),
+    hostChecks: host.manager,
+    discard: async () => assert.fail("batch operations must preserve worktrees"),
+  });
+  t.after(() => runner.close());
+  const { paseo } = createFakePaseo(() => runner.getToolHandlers(), async () => ({ status: "idle" }));
+  assert.deepEqual((await runner.inspectRunWorktrees(["clean", "dirty", "unknown", "main"]))
+    .map(({ worktreeStatus, dirtyFileCount }) => [worktreeStatus, dirtyFileCount]),
+    [["clean", 0], ["dirty", 1], ["unknown", undefined], ["missing", undefined]]);
+  const result = await runner.discardRuns({
+    runIds: ["clean", "dirty", "unknown", "main", "terminal", "remote", "missing", "clean"],
+  }, paseo);
+  assert.deepEqual(result.discardedIds, ["clean", "main"]);
+  assert.deepEqual(result.skipped.map(({ reason }) => reason), [
+    "dirty_worktree", "worktree_check_failed", "already_terminal", "active_remote_step", "not_found",
+  ]);
+  assert.deepEqual(host.releasedRunIds.sort(), ["clean", "main"]);
+  const archived = (await new FactoryStore(store.filePath).load()).find((run) => run.id === "clean");
+  assert.equal(archived?.status, "canceled");
+  assert.equal(archived?.revision, ready.revision + 2);
+  assert.ok(archived?.archivedAt);
+  assert.deepEqual((await runner.deleteRuns({ runIds: ["dirty"], protectPendingWorktrees: true })).skipped,
+    [{ runId: "dirty", reason: "dirty_worktree" }]);
+  const forced = await runner.discardRuns({ runIds: ["dirty", "unknown"], allowDirtyWorktree: true,
+    archiveAfterDiscard: false }, paseo);
+  assert.deepEqual(forced.discardedIds, ["dirty", "unknown"]);
+  assert.ok(forced.runs.every((run) => run.archivedAt === null));
+  assert.equal(await readFile(join(dirty, "uncommitted.txt"), "utf8"), "preserve");
+  assert.ok(await readFile(join(clean, ".git"), "utf8"));
 });

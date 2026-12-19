@@ -13,6 +13,8 @@ import {
   factoryDeleteRunsRpc,
   factoryDeployStagingRpc,
   factoryDiscardRunRpc,
+  factoryDiscardRunsRpc,
+  factoryInspectRunWorktreesRpc,
   factoryGetDiffRpc,
   factoryGetSessionDetailRpc,
   factoryProbeDockerRpc,
@@ -35,6 +37,10 @@ import {
   type FactoryDeployStagingInput,
   type FactoryDiff,
   type FactoryDiscardRunInput,
+  type FactoryDiscardRunsInput,
+  type FactoryDiscardRunsResult,
+  type FactoryBatchSkip,
+  type FactoryRunSafety,
   type FactoryDockerEnv,
   type FactoryDockerProbeResult,
   type FactoryGetDiffInput,
@@ -77,6 +83,7 @@ export type FactoryRunChecksResult = {
 export type FactoryDeleteRunsResult = {
   deletedIds: string[];
   skippedIds: string[];
+  skipped?: FactoryBatchSkip[];
 };
 
 export type FactoryArchiveRunsResult = {
@@ -97,6 +104,8 @@ export type FactoryActions = {
   syncRemoteHead(input: FactorySyncRemoteHeadInput): Promise<FactoryRun>;
   closeExternalPr(input: FactoryCloseExternalPrInput): Promise<FactoryRun>;
   runChecks(input: FactoryRunChecksInput): Promise<FactoryRunChecksResult>;
+  inspectRunWorktrees(runIds: readonly string[]): Promise<FactoryRunSafety[]>;
+  discardRuns(input: FactoryDiscardRunsInput): Promise<FactoryDiscardRunsResult>;
   deleteRuns(input: FactoryDeleteRunsInput): Promise<FactoryDeleteRunsResult>;
   archiveRuns(input: FactoryArchiveRunsInput): Promise<FactoryArchiveRunsResult>;
   getDiff(input: FactoryGetDiffInput): Promise<FactoryDiff>;
@@ -158,6 +167,8 @@ const emptyActions: FactoryActions = {
   async syncRemoteHead() { return disconnectedError(); },
   async closeExternalPr() { return disconnectedError(); },
   async runChecks() { return disconnectedError(); },
+  async inspectRunWorktrees() { return disconnectedError(); },
+  async discardRuns() { return disconnectedError(); },
   async deleteRuns() { return disconnectedError(); },
   async archiveRuns() { return disconnectedError(); },
   async getDiff() { return disconnectedError(); },
@@ -415,6 +426,15 @@ export function createFactoryStore(
   }
 
   function receive(snapshot: FactorySnapshot, live: boolean): void {
+    if (initialized && confirmedSnapshot && confirmedSnapshot.hostId !== snapshot.hostId) {
+      confirmedSnapshot = null;
+      known.clear();
+      unconfirmed.clear();
+      removed.clear();
+      revisionFloor.clear();
+      optimisticRuns.clear();
+      initialized = false;
+    }
     const current = confirmedSnapshot;
     const snapshotUpdatedAt = snapshot.updatedAt ?? "";
     const currentUpdatedAt = current?.updatedAt ?? "";
@@ -735,6 +755,23 @@ export function createFactoryStore(
     });
   }
 
+  async function inspectRunWorktrees(runIds: readonly string[]): Promise<FactoryRunSafety[]> {
+    const items: FactoryRunSafety[] = [];
+    for (let offset = 0; offset < runIds.length; offset += 50) {
+      const result = await client.rpc(factoryInspectRunWorktreesRpc, { runIds: runIds.slice(offset, offset + 50) });
+      items.push(...result.items);
+    }
+    return items;
+  }
+
+  async function discardRuns(input: FactoryDiscardRunsInput): Promise<FactoryDiscardRunsResult> {
+    return runAction(input.runIds, "批量放弃失败", async () => {
+      const result = await client.rpc(factoryDiscardRunsRpc, input);
+      for (const updated of result.runs) applyRun(updated);
+      return result;
+    });
+  }
+
   async function deleteRuns(input: FactoryDeleteRunsInput): Promise<FactoryDeleteRunsResult> {
     return runAction(input.runIds, "删除任务记录失败", async () => {
       const result = await client.rpc(factoryDeleteRunsRpc, input);
@@ -890,6 +927,8 @@ export function createFactoryStore(
     syncRemoteHead,
     closeExternalPr,
     runChecks,
+    inspectRunWorktrees,
+    discardRuns,
     deleteRuns,
     archiveRuns,
     getDiff,

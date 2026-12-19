@@ -18,8 +18,10 @@ export function retainRuns(runs: Iterable<FactoryRun>): FactoryRun[] {
   const ordered = [...runs].sort(
     (a, b) => runPriority(b) - runPriority(a) || b.updatedAt.localeCompare(a.updatedAt),
   );
-  const activeCount = ordered.filter((run) => isFactoryActiveStatus(run.status)).length;
-  return ordered.slice(0, Math.max(MAX_RETAINED_RUNS, activeCount));
+  const activeCount = ordered.filter((run) => !run.archivedAt && isFactoryActiveStatus(run.status)).length;
+  const limit = Math.max(MAX_RETAINED_RUNS, activeCount);
+  let unarchivedCount = 0;
+  return ordered.filter((run) => run.archivedAt || unarchivedCount++ < limit);
 }
 
 export class FactoryStore {

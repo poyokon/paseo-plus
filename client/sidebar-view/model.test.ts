@@ -30,7 +30,9 @@ const {
   UNGROUPED_TITLE,
   areSidebarSettingsEqual,
   buildDisambiguatedPathLabels,
+  buildFactoryTaskWorkspaceKeys,
   buildSidebarProjection,
+  classifySidebarEmptyState,
   collectFolderKeys,
   comparePinnedWorkspaces,
   compareProjectsForMode,
@@ -38,6 +40,7 @@ const {
   compareRunningWorkspaces,
   compareUnreadWorkspaces,
   compareWorkspacesByActivity,
+  factoryStoreRunningWorkspaceKeys,
   formatWorkspaceDiffStat,
   formatWorkspaceRowLabels,
   isAgentRunningForSidebar,
@@ -51,6 +54,7 @@ const {
   isOpenFactoryRunAgent,
   isOpenOrdinaryTopLevelAgent,
   isOrdinaryAgentRunningForSidebar,
+  isWorkspaceFactoryTask,
   isWorkspaceRecentCandidate,
   isWorkspaceRunning,
   isWorkspaceUnread,
@@ -816,6 +820,35 @@ test("factory-only workspaces stay excluded when factory agents close or only de
   assert.equal(isFactoryOnlyWorkspace(activeLegacy, openFactoryKeys, ordinaryTopLevelKeys), true);
 });
 
+test("FactoryStore classifies running workspaces when background workers are absent", () => {
+  const run = {
+    status: "running",
+    archivedAt: null,
+    workspaceId: "shared-id",
+    originWorkspaceId: "supervisor",
+    repos: [{ workspaceId: "repo" }, { workspaceId: "supervisor" }],
+  } as import("../../shared/factory").FactoryRun;
+  const snapshot = {
+    hostId: "host-a",
+    runs: [run, { ...run, status: "done" as const, workspaceId: "done" }],
+  };
+  const keys = factoryStoreRunningWorkspaceKeys(snapshot, true);
+  assert.deepEqual([...keys], ['["host-a","shared-id"]', '["host-a","repo"]']);
+  const refs = [
+    { key: '["host-a","shared-id"]' },
+    { key: '["host-b","shared-id"]' },
+  ];
+  const workspace = { ref: refs[0]!, indicator: "done" as const, background: false, metadata: {} };
+  assert.equal(isWorkspaceRunning(workspace, keys), true);
+  assert.equal(isWorkspaceRunning({ ...workspace, ref: refs[1]! }, keys), false);
+  assert.deepEqual(partitionRunningWorkspaces(refs, keys, new Set()), {
+    factory: [refs[0]], standard: [refs[1]],
+  });
+  assert.equal(factoryStoreRunningWorkspaceKeys(snapshot, false).size, 0);
+  assert.equal(factoryStoreRunningWorkspaceKeys({ runs: snapshot.runs }, true).size, 0);
+  assert.equal(factoryStoreRunningWorkspaceKeys(null, true).size, 0);
+});
+
 test("partitionRunningWorkspaces separates factory-driven runs from standard conversations and preserves order", () => {
   const ordinaryRunning = {
     background: false,
@@ -1118,6 +1151,10 @@ test("buildSidebarProjection only moves wholly idle top-level categories to empt
 test("device settings schema defaults and collapse helpers work cleanly", () => {
   const parsed = sidebarViewSettingsSchema.parse({});
   assert.deepEqual(parsed, DEFAULT_SIDEBAR_VIEW_SETTINGS);
+  const legacy = sidebarViewSettingsSchema.parse({ factoryRunningSectionCollapsed: true });
+  assert.equal(legacy.factoryRunningSectionCollapsed, true);
+  assert.equal(legacy.factoryTaskSectionCollapsed, false);
+  assert.equal(areSidebarSettingsEqual(legacy, { ...legacy, factoryTaskSectionCollapsed: true }), false);
 
   assert.deepEqual(toggleCollapsedKey([], "prefix:acme"), ["prefix:acme"]);
   assert.deepEqual(toggleCollapsedKey(["prefix:acme", "prefix:运维"], "prefix:acme"), [
@@ -1197,6 +1234,7 @@ test("sidebarViewSettings v2 migration defaults hideBotThreads to true while pre
   assert.equal(v1Settings.hideBotThreads, false);
   assert.deepEqual(sidebarViewSettingsSchema.parse(migratedV1), {
     ...v1Settings,
+    factoryTaskSectionCollapsed: false,
     hideBotThreads: true,
   });
 
@@ -1218,7 +1256,11 @@ test("sidebarViewSettings v2 migration defaults hideBotThreads to true while pre
     hideBotThreads: false,
   };
   const keptV2 = sidebarViewSettings.migrate!(v2Settings, 2);
-  assert.deepEqual(sidebarViewSettingsSchema.parse(keptV2), v2Settings);
+  assert.deepEqual(keptV2, v2Settings);
+  assert.deepEqual(sidebarViewSettingsSchema.parse(keptV2), {
+    ...v2Settings,
+    factoryTaskSectionCollapsed: false,
+  });
   assert.equal(sidebarViewSettingsSchema.parse(keptV2).hideBotThreads, false);
 
   assert.equal(sidebarViewSettings.migrate!(null, 1), null);
@@ -1572,4 +1614,50 @@ test("Bot workspace visibility counts closed foreground threads on either side",
   assert.equal(model.countsForBotWorkspaceVisibility(closed), true);
   assert.equal(model.countsForBotWorkspaceVisibility({ ...closed, archivedAt: "archived" }), false);
   assert.equal(model.countsForBotWorkspaceVisibility({ ...closed, background: true }), false);
+});
+
+test("active factory origins are deduplicated and fall back when runs end or the feed is unreliable", () => {
+  const origin = {
+    phase: "build",
+    status: "running",
+    archivedAt: null,
+    originWorkspaceId: " workspace ",
+    originAgentId: " agent ",
+  } as const;
+  const key = JSON.stringify(["host-a", "workspace"]);
+  const otherKey = JSON.stringify(["host-b", "workspace"]);
+  const hosts = [{ serverId: "host-a" }, { serverId: "host-b" }];
+  const inactive = [
+    { ...origin, phase: "done", status: "done" },
+    { ...origin, phase: "canceled", status: "canceled" },
+    { ...origin, archivedAt: "2026-12-19T00:00:00Z" },
+    { ...origin, originAgentId: " " },
+    { ...origin, originWorkspaceId: " " },
+  ] as const;
+  const active = ["running", "needs_input", "ready", "interrupted", "failed"] as const;
+  const snapshot = { hostId: "host-a", runs: [...inactive, ...active.map((status) => ({ ...origin, status }))] };
+  const workspace = { ref: { key }, background: false };
+  const none = new Set<string>();
+  const keys = buildFactoryTaskWorkspaceKeys(snapshot, "connected", null, hosts);
+  assert.deepEqual([...keys], [key]);
+  assert.equal(keys.has(otherKey), false);
+  assert.equal(isWorkspaceFactoryTask(workspace, keys, none, none), true);
+  assert.equal(isWorkspaceFactoryTask({ ...workspace, background: true }, keys, none, none), false);
+  for (const [frame, state, error] of [
+    [{ ...snapshot, runs: inactive }, "connected", null],
+    [snapshot, "connecting", null],
+    [snapshot, "reconnecting", null],
+    [snapshot, "connected", "subscription error"],
+    [{ ...snapshot, hostId: undefined }, "connected", null],
+  ] as const) {
+    const fallback = buildFactoryTaskWorkspaceKeys(frame, state, error, hosts);
+    assert.equal(isWorkspaceFactoryTask(workspace, fallback, none, none), false);
+    assert.equal(isWorkspaceRecentCandidate(workspace, fallback), true);
+  }
+  assert.deepEqual([...buildFactoryTaskWorkspaceKeys({ runs: [origin] }, "connected", null, hosts.slice(0, 1))], [key]);
+  assert.equal(buildFactoryTaskWorkspaceKeys({ ...snapshot, hostId: null }, "connected", null, hosts.slice(0, 1)).size, 0);
+  assert.equal(classifySidebarEmptyState({
+    hosts: [], unreadCount: 0, runningCount: 0, factoryTaskCount: 1,
+    recentCount: 0, pinnedCount: 0, mainGroupCount: 0, emptyProjectCount: 0, isSearching: true,
+  }), "ready");
 });

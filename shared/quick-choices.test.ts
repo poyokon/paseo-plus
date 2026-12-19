@@ -51,6 +51,9 @@ test("quickChoicesSettings uses host scope and defaults autoInstructions to true
 test("QUICK_CHOICES_SYSTEM_PROMPT is concise and includes marker and schema guidance", () => {
   assert.ok(QUICK_CHOICES_SYSTEM_PROMPT.includes(QUICK_CHOICES_PROMPT_MARKER));
   assert.ok(QUICK_CHOICES_SYSTEM_PROMPT.includes("```choices"));
+  assert.match(QUICK_CHOICES_SYSTEM_PROMPT, /ordinary prose plus ```choices without a ```reply card/);
+  assert.match(QUICK_CHOICES_SYSTEM_PROMPT, /concise and unique in ```choices without restating the analysis/);
+  assert.match(QUICK_CHOICES_SYSTEM_PROMPT, /omit any footer that prompts the user to choose/);
   assert.ok(QUICK_CHOICES_SYSTEM_PROMPT.length < 1500, `Prompt too long: ${QUICK_CHOICES_SYSTEM_PROMPT.length}`);
 });
 

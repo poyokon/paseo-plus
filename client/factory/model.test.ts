@@ -26,6 +26,7 @@ const {
   HUMAN_EXECUTION_KIND_LABELS,
   HUMAN_PHASE_LABELS,
   applyLiveAgentToSession,
+  batchCleanupRows,
   buildAcceptanceProofBrief,
   buildAcceptanceSummary,
   buildArtifactStats,
@@ -588,8 +589,9 @@ test("createFactoryStore manages subscription, busy states, revision merge, reco
   assert.equal(subscribeCalls, 1);
   assert.ok(watchCallback);
 
-  (watchCallback as WatchCallback)(makeSnapshot([runRevision1], { updatedAt: T1 }));
+  (watchCallback as WatchCallback)(makeSnapshot([runRevision1], { updatedAt: T1, hostId: "host-a" }));
   assert.equal(store.read().connectionState, "connected");
+  assert.equal(store.read().snapshot?.hostId, "host-a");
   assert.equal(store.read().runs[0]?.revision, 1);
 
   const approvePromise = store.actions.approvePlan({ runId: "run-1", expectedRevision: 1 });
@@ -601,8 +603,9 @@ test("createFactoryStore manages subscription, busy states, revision merge, reco
   assert.equal(updated.revision, 2);
   assert.equal(store.read().isRunBusy("run-1"), false);
   assert.equal(store.read().runs[0]?.revision, 2);
+  assert.equal(store.read().snapshot?.hostId, "host-a");
 
-  (watchCallback as WatchCallback)(makeSnapshot([runRevision1], { updatedAt: T1 }));
+  (watchCallback as WatchCallback)(makeSnapshot([runRevision1], { updatedAt: T1, hostId: "host-a" }));
   assert.equal(store.read().runs[0]?.revision, 2);
 
   await assert.rejects(
@@ -618,7 +621,7 @@ test("createFactoryStore manages subscription, busy states, revision merge, reco
 
   await store.actions.deleteRuns({ runIds: ["run-1"] });
   assert.equal(store.read().runs.length, 0);
-  (watchCallback as WatchCallback)(makeSnapshot([runRevision1], { updatedAt: T1 }));
+  (watchCallback as WatchCallback)(makeSnapshot([runRevision1], { updatedAt: T1, hostId: "host-a" }));
   assert.equal(store.read().runs.length, 0);
 
   assert.equal(store.actions.openOverview("run-1"), true);
@@ -628,6 +631,10 @@ test("createFactoryStore manages subscription, busy states, revision merge, reco
   assert.equal(store.read().connectionState, "reconnecting");
   await new Promise((resolve) => setTimeout(resolve, 40));
   assert.equal(subscribeCalls, 2);
+  (watchCallback as WatchCallback)(makeSnapshot([runRevision1], { updatedAt: T1, hostId: "host-b" }));
+  assert.equal(store.read().connectionState, "connected");
+  assert.equal(store.read().snapshot?.hostId, "host-b");
+  assert.equal(store.read().runs[0]?.revision, 1);
 
   unsubscribe();
   assert.ok(releaseCalls >= 2);
@@ -1801,4 +1808,19 @@ test("acceptance keeps distinct repository and command pairs and respects same-t
   const summary = buildAcceptanceSummary(run);
   assert.deepEqual(summary.failedChecks.map((check) => check.id), ["failed"]);
   assert.deepEqual(summary.verifiedChecks.map((check) => check.id), ["other", "retry"]);
+});
+
+test("batch cleanup choices protect unknown, dirty and remote worktrees", () => {
+  const runs = ["clean", "dirty", "unknown", "remote", "running", "archived"].map((id) => makeRun(id, {
+    status: id === "running" ? "running" : "ready",
+    archivedAt: id === "archived" ? T4 : null,
+  }));
+  const rows = batchCleanupRows(runs, [
+    { runId: "clean", worktreeStatus: "clean" },
+    { runId: "dirty", worktreeStatus: "dirty", dirtyFileCount: 3 },
+    { runId: "remote", worktreeStatus: "missing", skipReason: "active_remote_step" },
+  ]);
+  assert.deepEqual(rows.map(({ runId, safe }) => [runId, safe]),
+    [["clean", true], ["dirty", false], ["unknown", false], ["remote", false]]);
+  assert.match(rows[1]!.worktreeLabel, /3 个文件/);
 });

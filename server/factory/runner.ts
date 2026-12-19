@@ -21,6 +21,7 @@ import {
   getRunRepos,
   interpolateRepoEnvTemplates,
   isFactoryTerminalPhase,
+  isFactoryActiveStatus,
   isMultiRepoRun,
   normalizeRepoAlias,
   resolveDockerEnvByRole,
@@ -42,6 +43,12 @@ import {
   type FactoryDiffFile,
   type FactoryDiffStats,
   type FactoryDiscardRunInput,
+  type FactoryDiscardRunsInput,
+  type FactoryDiscardRunsResult,
+  type FactoryBatchSkip,
+  type FactoryBatchSkipReason,
+  type FactoryRunSafety,
+  type FactoryWorktreeSafety,
   type FactoryDockerEnv,
   type FactoryDockerProbeResult,
   type FactoryGetDiffInput,
@@ -125,7 +132,7 @@ import {
   toProfileInfo,
   type PaseoApi,
 } from "./profiles";
-import { fetchRunSessionDetail } from "./session-detail";
+import { AGENT_BOUND_DETAIL_PREFIX, fetchRunSessionDetail, resolveLabeledRunSlot } from "./session-detail";
 import {
   applyExternalPrSync,
   approvePlan as applyApprovePlan,
@@ -181,6 +188,7 @@ import {
   archiveOwnedInvestigationWorkspace,
   buildFactoryBranchName,
   detectVerificationCommands,
+  inspectIsolatedWorktree,
   prepareInvestigationWorkspace,
   prepareProjectWorktree,
   probeFactoryTarget,
@@ -271,7 +279,7 @@ function matchesSlot(
 ): boolean {
   return Boolean(agent && agent.id === id && agent.workspaceId === run.workspaceId &&
     run.workspaceId !== run.originWorkspaceId &&
-    (allowArchived || !agent.archivedAt) && agent.background !== true &&
+    (allowArchived || !agent.archivedAt) &&
     agent.labels?.[FACTORY_RUN_LABEL] === run.id && agent.labels?.[FACTORY_SLOT_LABEL] === slot);
 }
 
@@ -808,6 +816,8 @@ export class FactoryRunner {
           return settings.projectGroups;
         },
         onConversationAction: (input, paseo) => this.handleConversationAction(input, paseo),
+        onInspectRunWorktrees: (runIds) => this.inspectRunWorktrees(runIds),
+        onDiscardRuns: (input, paseo) => this.discardRuns(input, paseo),
         onArchiveRuns: (input) => this.applyArchiveRuns(input),
       },
     };
@@ -2348,6 +2358,61 @@ export class FactoryRunner {
     }, () => this.enqueueConversationNotificationIfNeeded(previous, next));
   }
 
+  private async archiveSlotAgents(run: FactoryRun, paseo = this.lastPaseo): Promise<void> {
+    if (!paseo || this.closed) return;
+    const ids = new Set(Object.values(run.slotAgentIds ?? {}));
+    for (const id of [run.activeAgentId, run.leadAgentId, run.slotExecution?.agentId]) {
+      if (id) ids.add(id);
+    }
+    for (const event of run.events) {
+      if (event.kind === "agent_bound" && event.detail.startsWith(AGENT_BOUND_DETAIL_PREFIX)) {
+        ids.add(event.detail.slice(AGENT_BOUND_DETAIL_PREFIX.length).trim());
+      }
+    }
+
+    const signal = AbortSignal.any([this.shutdownAbort.signal, AbortSignal.timeout(5_000)]);
+    try {
+      const cursors = new Set<string>();
+      let cursor: string | undefined;
+      do {
+        const result = await this.raceWithAbort(paseo.agents.list({
+          filter: { labels: { [FACTORY_RUN_LABEL]: run.id }, includeBackground: true },
+          page: { limit: 100, cursor },
+        }), signal, { ms: 2_000, message: "岗位会话列表读取超时" });
+        if (result.aborted) break;
+        for (const { agent } of result.value.entries) {
+          if (resolveLabeledRunSlot(agent.labels, run.id)) ids.add(agent.id);
+        }
+        if (!result.value.pageInfo.hasMore) break;
+        cursor = result.value.pageInfo.nextCursor ?? undefined;
+        if (!cursor || cursors.has(cursor)) throw new Error("岗位会话列表游标无效");
+        cursors.add(cursor);
+      } while (cursor && !signal.aborted);
+    } catch (error) {
+      console.warn("[factory] 无法列出历史岗位会话", run.id, formatError(error));
+    }
+
+    ids.delete(run.originAgentId ?? "");
+    ids.delete("");
+    await Promise.all([...ids].map(async (id) => {
+      try {
+        if (this.shutdownAbort.signal.aborted) return;
+        const handle = paseo.agents.ref(id);
+        const result = await this.raceWithAbort(handle.refresh(), this.shutdownAbort.signal, {
+          ms: 2_000, message: "岗位会话读取超时",
+        });
+        const agent = result.aborted ? null : result.value?.agent;
+        if (agent?.id !== id || agent.archivedAt || !agent.workspaceId ||
+            agent.workspaceId === run.originWorkspaceId || !resolveLabeledRunSlot(agent.labels, run.id)) return;
+        await this.raceWithAbort(handle.archive(), this.shutdownAbort.signal, {
+          ms: 2_000, message: "岗位会话归档超时",
+        });
+      } catch (error) {
+        console.warn("[factory] 无法归档岗位会话", run.id, id, formatError(error));
+      }
+    }));
+  }
+
   private async publishRunChange(previous: FactoryRun | undefined, next: FactoryRun): Promise<FactoryRun> {
     void this.broadcast();
     if (!this.closed && this.lastPaseo && !this.store.storageWarning &&
@@ -2355,6 +2420,9 @@ export class FactoryRunner {
       await this.flushPendingNotifications().catch(() => {
         console.warn("[factory] 无法刷新待发会话通知");
       });
+    }
+    if (isFactoryTerminalPhase(next.phase) && (!previous || !isFactoryTerminalPhase(previous.phase))) {
+      await this.archiveSlotAgents(next);
     }
     return structuredClone(next);
   }
@@ -2426,8 +2494,13 @@ export class FactoryRunner {
     await this.ensureLoaded();
     const activePaseo = paseo ?? this.lastPaseo;
     const settings = await this.readSettings();
+    let hostId: string | null = null;
     let profiles: FactoryProfileInfo[] = [];
     if (activePaseo) {
+      try {
+        const res = await activePaseo.hosts?.list();
+        hostId = res?.self?.serverId?.trim() || null;
+      } catch {}
       try {
         const rawProfiles = await readProfiles(activePaseo);
         profiles = rawProfiles.map(toProfileInfo);
@@ -2455,6 +2528,7 @@ export class FactoryRunner {
       return true;
     });
     return FactorySnapshotSchema.parse({
+      hostId,
       runs: filteredRuns,
       profiles,
       slotBindings,
@@ -3358,12 +3432,7 @@ export class FactoryRunner {
     const current = this.requireRun(runId);
     const detail = EXTERNAL_FINALIZE_HELD_PREFIX + reason.slice(0, 360);
     if (lastExternalFinalizeHold(current)?.detail === detail) return current;
-    const next = await this.commitRun(recordProgress(current, "host", "external_finalize_held", detail, this.now()));
-    void this.notify({
-      title: "软件工厂｜外部收尾需要处理", body: `「${current.title}」${detail}`,
-      key: `factory-external-held:${runId}:${next.revision}`,
-    });
-    return next;
+    return this.commitRun(recordProgress(current, "host", "external_finalize_held", detail, this.now()));
   }
 
   private async resolveGitCommandCwd(
@@ -4150,12 +4219,14 @@ export class FactoryRunner {
       allowBlockedAccept: true, allowExternalClosure: true,
     });
     done.archivedAt = automatic && settings.autoArchiveOnExternalFinalize ? this.now() : done.archivedAt;
-    const committed = await this.commitRun(done);
-    if (automatic) void this.notify({
-      title: "软件工厂｜外部合并已收尾", body: `「${current.title}」${delivery.summary}`,
-      key: `factory-external-done:${current.id}`,
-    });
-    return committed;
+    return this.commitRun(done);
+  }
+
+  private async stopDiscardedRun(current: FactoryRun, paseo: PaseoApi): Promise<void> {
+    this.invalidateRunAgents(current);
+    this.bumpTurnToken(current.id);
+    this.pendingSubmissions.delete(current.id);
+    await this.interruptActiveAgent(current, paseo);
   }
 
   async discardRun(input: FactoryDiscardRunInput, paseo: PaseoApi): Promise<FactoryRun> {
@@ -4167,10 +4238,7 @@ export class FactoryRunner {
       const current = this.requireRun(input.runId);
       const canceled = applyDiscardRun(current, input.expectedRevision, input.reason, this.now());
       await this.persistRun(canceled);
-      this.invalidateRunAgents(current);
-      this.bumpTurnToken(current.id);
-      this.pendingSubmissions.delete(current.id);
-      await this.interruptActiveAgent(current, paseo);
+      await this.stopDiscardedRun(current, paseo);
       const previewReleased = await this.releaseDeliveryPreview(current.id).then(() => true, () => false);
       if (current.recoveryPending) return this.publishRunChange(current, canceled);
       const settings = await this.readSettings();
@@ -4625,21 +4693,148 @@ export class FactoryRunner {
     });
   }
 
-  async deleteRuns(input: FactoryDeleteRunsInput): Promise<{ deletedIds: string[]; skippedIds: string[] }> {
-    const runIds = [...new Set(input.runIds)];
-    const isProtected = (runId: string, run: FactoryRun | undefined) =>
-      this.criticalRemoteSteps.has(runId) ||
+  private hasRemoteBatchProtection(runId: string, run?: FactoryRun): boolean {
+    return this.criticalRemoteSteps.has(runId) ||
       Boolean(run && !isFactoryTerminalPhase(run.phase) && (run.remoteActivity || run.remoteDelivery?.length));
+  }
+
+  private pendingBatchSkipReason(runId: string, run?: FactoryRun): FactoryBatchSkipReason | undefined {
+    if (!run) return "not_found";
+    if (isFactoryTerminalPhase(run.phase) || !isFactoryActiveStatus(run.status)) return "already_terminal";
+    if (this.hasRemoteBatchProtection(runId, run)) return "active_remote_step";
+    if (run.status === "running") return "running";
+    if (this.activePreviewSyncs.has(runId)) return "active_preview_sync";
+  }
+
+  private async inspectWorktrees(run: FactoryRun): Promise<FactoryWorktreeSafety> {
+    const paths = new Set(getRunRepos(run).filter((repo) => repo.worktreeIsolated).map((repo) => repo.cwd));
+    const results = await Promise.all([...paths].map(inspectIsolatedWorktree));
+    const dirtyFileCount = results.reduce((sum, result) => sum + (result.dirtyFileCount ?? 0), 0);
+    if (dirtyFileCount) return { worktreeStatus: "dirty", dirtyFileCount };
+    if (results.some((result) => result.worktreeStatus === "unknown")) return { worktreeStatus: "unknown" };
+    if (results.some((result) => result.worktreeStatus === "clean")) return { worktreeStatus: "clean", dirtyFileCount: 0 };
+    return { worktreeStatus: "missing" };
+  }
+
+  async inspectRunWorktrees(runIds: readonly string[]): Promise<FactoryRunSafety[]> {
+    await this.ensureLoaded();
+    const items: FactoryRunSafety[] = [];
+    for (const runId of new Set(runIds)) {
+      const run = this.runs.get(runId);
+      const safety = run && !isFactoryTerminalPhase(run.phase) && run.status !== "running"
+        ? await this.inspectWorktrees(run)
+        : { worktreeStatus: "unknown" as const };
+      items.push({ runId, ...safety, skipReason: this.pendingBatchSkipReason(runId, this.runs.get(runId)) });
+    }
+    return items;
+  }
+
+  private async pendingWorktreeSkipReason(
+    runId: string, run?: FactoryRun, allowDirtyWorktree = false,
+  ): Promise<FactoryBatchSkipReason | undefined> {
+    const skip = this.pendingBatchSkipReason(runId, run);
+    if (skip || !run || allowDirtyWorktree) return skip;
+    const { worktreeStatus } = await this.inspectWorktrees(run);
+    return this.pendingBatchSkipReason(runId, this.runs.get(runId)) ??
+      (worktreeStatus === "dirty" ? "dirty_worktree" :
+        worktreeStatus === "unknown" ? "worktree_check_failed" : undefined);
+  }
+
+  async discardRuns(input: FactoryDiscardRunsInput, paseo: PaseoApi): Promise<FactoryDiscardRunsResult> {
+    const runIds = [...new Set(input.runIds)];
+    const skippedById = new Map<string, FactoryBatchSkipReason>();
+    const protectRemoteSteps = () => {
+      for (const runId of runIds) {
+        if (this.hasRemoteBatchProtection(runId, this.runs.get(runId))) {
+          skippedById.set(runId, "active_remote_step");
+        }
+      }
+    };
+    protectRemoteSteps();
+    await this.ensureWritable();
+    this.bindPaseo(paseo);
+    protectRemoteSteps();
+    const candidates = runIds.filter((id) => !skippedById.has(id));
+    const receipt = (runs: FactoryRun[]): FactoryDiscardRunsResult => {
+      const skipped = runIds.flatMap((runId) => {
+        const reason = skippedById.get(runId);
+        return reason ? [{ runId, reason }] : [];
+      });
+      return { runs, discardedIds: runs.map((run) => run.id), skippedIds: skipped.map((item) => item.runId), skipped };
+    };
+    if (!candidates.length) return receipt([]);
+    return this.enqueueRuns(candidates, async () => {
+      for (const runId of candidates) {
+        const reason = await this.pendingWorktreeSkipReason(runId, this.runs.get(runId), input.allowDirtyWorktree === true);
+        if (reason) skippedById.set(runId, reason);
+      }
+      const transitions: Array<{ previous: FactoryRun; next: FactoryRun }> = [];
+      await this.saveRuns((snapshot) => {
+        const nowIso = this.now();
+        for (const runId of candidates) {
+          if (skippedById.has(runId)) continue;
+          const previous = snapshot.get(runId);
+          const reason = this.pendingBatchSkipReason(runId, previous);
+          if (reason) skippedById.set(runId, reason);
+          if (reason || !previous) continue;
+          const next = applyDiscardRun(previous, previous.revision, input.reason, nowIso);
+          if (input.archiveAfterDiscard !== false) {
+            next.archivedAt = nowIso;
+            next.revision += 1;
+          }
+          snapshot.set(runId, next);
+          transitions.push({ previous, next });
+        }
+        return transitions.length > 0;
+      }, async () => {
+        for (const { previous, next } of transitions) await this.enqueueConversationNotificationIfNeeded(previous, next);
+      });
+      const runs: FactoryRun[] = [];
+      for (const { previous, next } of transitions) {
+        await this.stopDiscardedRun(previous, paseo);
+        await this.releaseDeliveryPreview(next.id).catch(() => {});
+        runs.push(await this.publishRunChange(previous, next));
+      }
+      return receipt(runs);
+    });
+  }
+
+  async deleteRuns(input: FactoryDeleteRunsInput): Promise<{ deletedIds: string[]; skippedIds: string[]; skipped?: FactoryBatchSkip[] }> {
+    const runIds = [...new Set(input.runIds)];
+    const isProtected = (runId: string, run: FactoryRun | undefined) => this.hasRemoteBatchProtection(runId, run);
     const protectedIds = new Set(runIds.filter((runId) => isProtected(runId, this.runs.get(runId))));
     await this.ensureWritable();
     const candidates = runIds.filter((runId) => !protectedIds.has(runId) && !isProtected(runId, this.runs.get(runId)));
-    if (candidates.length === 0) return { deletedIds: [], skippedIds: runIds };
+    const skipped = new Map<string, FactoryBatchSkipReason>();
+    for (const runId of runIds) {
+      if (!candidates.includes(runId)) skipped.set(runId, "active_remote_step");
+    }
+    const receipt = (deletedIds: string[]) => ({
+      deletedIds,
+      skippedIds: runIds.filter((id) => !deletedIds.includes(id)),
+      ...(input.protectPendingWorktrees && {
+        skipped: runIds.flatMap((runId) => {
+          const reason = skipped.get(runId);
+          return reason ? [{ runId, reason }] : [];
+        }),
+      }),
+    });
+    if (candidates.length === 0) return receipt([]);
     return this.enqueueRuns(candidates, async () => {
       const deletedIds = new Set<string>();
+      if (input.protectPendingWorktrees) {
+        for (const runId of candidates) {
+          const reason = await this.pendingWorktreeSkipReason(runId, this.runs.get(runId));
+          if (reason) skipped.set(runId, reason);
+        }
+      }
       await this.saveRuns((snapshot) => {
         for (const runId of candidates) {
           const existing = snapshot.get(runId);
-          if (!existing || existing.status === "running" || isProtected(runId, existing)) {
+          if (skipped.has(runId)) continue;
+          const reason = input.protectPendingWorktrees ? this.pendingBatchSkipReason(runId, existing) : undefined;
+          if (reason) skipped.set(runId, reason);
+          if (reason || !existing || existing.status === "running" || isProtected(runId, existing)) {
             continue;
           }
           snapshot.delete(runId);
@@ -4663,14 +4858,15 @@ export class FactoryRunner {
         await this.hostChecks.releaseRunPreview(runId).catch(() => {});
       }
       if (deletedIds.size > 0) void this.broadcast();
-      return { deletedIds: [...deletedIds], skippedIds: runIds.filter((runId) => !deletedIds.has(runId)) };
+      return receipt([...deletedIds]);
     });
   }
 
   async archiveRuns(
     input: FactoryArchiveRunsInput,
+    paseo?: PaseoApi,
   ): Promise<{ runs: FactoryRun[]; archivedIds: string[]; skippedIds: string[] }> {
-    const result = await this.applyArchiveRuns(input);
+    const result = await this.applyArchiveRuns(input, paseo);
     return {
       runs: result.runs,
       archivedIds: result.archivedIds,
@@ -4678,7 +4874,7 @@ export class FactoryRunner {
     };
   }
 
-  private async applyArchiveRuns(input: FactoryArchiveRunsInput): Promise<FactoryArchiveRunsResult> {
+  private async applyArchiveRuns(input: FactoryArchiveRunsInput, paseo?: PaseoApi): Promise<FactoryArchiveRunsResult> {
     await this.ensureWritable();
     const targetArchived = input.archived ?? true;
     const runIds = [...new Set(input.runIds)];
@@ -4723,6 +4919,7 @@ export class FactoryRunner {
         return updatedRuns.length > 0;
       });
       if (updatedRuns.length > 0) void this.broadcast();
+      if (targetArchived) await Promise.all(updatedRuns.map((run) => this.archiveSlotAgents(run, paseo)));
       return {
         runs: structuredClone(updatedRuns),
         archivedIds: updatedRuns.map(({ id }) => id),
@@ -5592,7 +5789,7 @@ export class FactoryRunner {
     try {
       const created = await paseo.workspaces.ref(run.workspaceId).agents.create({
         agentId,
-        background: false,
+        background: true,
         config: buildSlotAgentConfig(profile, slot),
         title: `工厂｜${FACTORY_SLOT_LABELS[slot]}·${run.title}`.slice(0, 60),
         labels: {

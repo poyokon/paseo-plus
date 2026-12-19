@@ -36,6 +36,10 @@ test("RICH_REPLY_SYSTEM_PROMPT is concise and includes marker and schema guidanc
   assert.ok(RICH_REPLY_SYSTEM_PROMPT.includes(RICH_REPLY_PROMPT_MARKER));
   assert.ok(RICH_REPLY_SYSTEM_PROMPT.includes("```reply"));
   assert.ok(RICH_REPLY_SYSTEM_PROMPT.includes("```choices"));
+  assert.match(RICH_REPLY_SYSTEM_PROMPT, /ordinary prose plus ```choices without a ```reply card/);
+  assert.match(RICH_REPLY_SYSTEM_PROMPT, /selectable options only in the final ```choices block/);
+  assert.match(RICH_REPLY_SYSTEM_PROMPT, /Omit any footer that prompts the user to choose/);
+  assert.match(RICH_REPLY_SYSTEM_PROMPT, /All sections are expanded by default.*collapsed: true only for a very long secondary appendix/);
   assert.ok(RICH_REPLY_SYSTEM_PROMPT.length < 1500, `Prompt too long: ${RICH_REPLY_SYSTEM_PROMPT.length}`);
 });
 
@@ -195,27 +199,30 @@ test("segmentRichReplyMessage tracks streaming unclosed and closed reply fences"
   }
 });
 
-test("parseRichReplyBlock defaults section 2+ to collapsed unless explicitly set", () => {
+test("both rich reply parsers expand every section by default and respect explicit collapse", () => {
   const single = parseRichReplyBlock(JSON.stringify({ sections: [{ title: "唯一", body: "a" }] }));
   assert.equal(single.ok, true);
   if (single.ok) {
     assert.equal(single.spec.sections[0]?.collapsed, false);
   }
 
-  const multiDefault = parseRichReplyBlock(
-    JSON.stringify({
-      sections: [
-        { title: "一", body: "a" },
-        { title: "二", body: "b" },
-        { title: "三", body: "c", collapsed: false },
-      ],
-    }),
-  );
-  assert.equal(multiDefault.ok, true);
-  if (multiDefault.ok) {
+  const code = JSON.stringify({
+    sections: [
+      { title: "一", body: "a" },
+      { title: "二", body: "b" },
+      { title: "三", body: "c" },
+      { title: "附录", body: "d", collapsed: true },
+      { title: "五", body: "e", collapsed: false },
+    ],
+  });
+  for (const result of [
+    parseRichReplyBlock(code),
+    parseStreamingRichReplyBlock(code.slice(0, -2)),
+  ]) {
+    assert.ok(result.ok);
     assert.deepEqual(
-      multiDefault.spec.sections.map((s) => s.collapsed),
-      [false, true, false],
+      result.spec.sections.map((s) => s.collapsed),
+      [false, false, false, true, false],
     );
   }
 });

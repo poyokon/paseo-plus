@@ -1,3 +1,4 @@
+import type { FactoryWorktreeSafety } from "../../shared/factory";
 import { execFile } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { access, lstat, readFile, readlink, realpath, stat, symlink } from "node:fs/promises";
@@ -239,6 +240,24 @@ async function runGit(cwd: string, args: readonly string[]): Promise<string> {
 
 function isErrnoCode(error: unknown, code: string): boolean {
   return typeof error === "object" && error !== null && "code" in error && (error as { code?: unknown }).code === code;
+}
+
+export async function inspectIsolatedWorktree(cwd: string): Promise<FactoryWorktreeSafety> {
+  let root: string;
+  try {
+    root = await realpath(cwd);
+  } catch (error) {
+    return { worktreeStatus: isErrnoCode(error, "ENOENT") ? "missing" : "unknown" };
+  }
+  try {
+    const topLevel = await runGit(root, ["rev-parse", "--show-toplevel"]);
+    if (await realpath(topLevel) !== root) return { worktreeStatus: "unknown" };
+    const status = await runGit(root, ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=none", "--no-renames"]);
+    const dirtyFileCount = status.split("\0").filter(Boolean).length;
+    return { worktreeStatus: dirtyFileCount ? "dirty" : "clean", dirtyFileCount };
+  } catch {
+    return { worktreeStatus: "unknown" };
+  }
 }
 
 async function pathExists(targetPath: string): Promise<boolean> {

@@ -419,6 +419,7 @@ function makeProject(project: MockProject): PluginProjectSnapshot & { id: string
 
 type MockEnvOptions = {
   runs?: FactoryRun[];
+  batchCleanup?: boolean;
   profiles?: FactoryProfileInfo[];
   slotBindings?: Record<FactorySlot, string | null>;
   settings?: Partial<FactorySettings>;
@@ -446,6 +447,7 @@ function createWorkbenchHarness(options: MockEnvOptions = {}) {
     closeExternalPr: [] as unknown[],
     runChecks: [] as unknown[],
     deleteRuns: [] as unknown[],
+    discardRuns: [] as unknown[],
     archiveRuns: [] as unknown[],
     getDiff: [] as unknown[],
     getSessionDetail: [] as unknown[],
@@ -607,9 +609,18 @@ function createWorkbenchHarness(options: MockEnvOptions = {}) {
       calls.runChecks.push(input);
       return { run: makeRun((input as { runId: string }).runId), checkRun: makeCheckRun() };
     },
+    async inspectRunWorktrees(runIds: string[]) {
+      return runIds.map((runId) => runId === "dirty"
+        ? { runId, worktreeStatus: "dirty", dirtyFileCount: 2 }
+        : { runId, worktreeStatus: "clean" });
+    },
+    async discardRuns(input: { runIds: string[] }) {
+      calls.discardRuns.push(input);
+      return { discardedIds: ["clean"], skippedIds: ["changed"], skipped: [{ runId: "changed", reason: "dirty_worktree" }] };
+    },
     async deleteRuns(input: unknown) {
       calls.deleteRuns.push(input);
-      return { deletedIds: [], skippedIds: [] };
+      return { deletedIds: options.batchCleanup ? ["delete"] : [], skippedIds: [] };
     },
     async archiveRuns(input: { runIds: string[]; archived?: boolean }) {
       calls.archiveRuns.push(input);
@@ -2950,4 +2961,45 @@ test("Artifact Bench keeps the guarded reuse path for reloaded legacy PR receipt
   const receiptMissing = render({ ...resumed, delivery: null, prNumber: 99 });
   assert.doesNotMatch(collectText(receiptMissing), /复用原 PR|采纳交付/);
   h.cleanupRefs(receiptMissing);
+});
+
+test("workbench batch cleanup preselects safe rows, reports actual skips and confirms record deletion", async () => {
+  const runs = ["clean", "dirty", "changed", "delete"].map((id) => makeRun(id, {
+    title: id, status: "ready", phase: "review",
+  }));
+  const h = createWorkbenchHarness({ runs, batchCleanup: true });
+  const render = () => h.renderer.render({ type: h.screenMod.FactoryScreen, key: null, props: h.screenProps() });
+  const button = (tree: unknown, label: string) => findAll(tree, (node) =>
+    node.type === "Pressable" && node.props.accessibilityRole === "button" &&
+    (node.props.accessibilityLabel === label || collectText(node).trim() === label))[0]!;
+  const press = (node: VNode) => (node.props.onPress as () => void)();
+  let tree = render();
+  h.feedState.connectionState = "reconnecting";
+  assert.equal(button(render(), "批量清理").props.disabled, true);
+  h.feedState.connectionState = "connected";
+  tree = render();
+  press(button(tree, "批量清理"));
+  render();
+  await new Promise((resolve) => setImmediate(resolve));
+  tree = render();
+  const checkbox = (id: string) => findAll(tree, (node) =>
+    node.props.accessibilityRole === "checkbox" && node.props.accessibilityLabel === id)[0]!;
+  assert.deepEqual(checkbox("dirty").props.accessibilityState, { checked: false, disabled: true });
+  assert.deepEqual(checkbox("clean").props.accessibilityState, { checked: true, disabled: false });
+  press(checkbox("delete"));
+  press(button(render(), "放弃并归档（保留代码）"));
+  await new Promise((resolve) => setImmediate(resolve));
+  tree = render();
+  assert.equal(h.calls.discardRuns.length, 1);
+  assert.deepEqual(new Set((h.calls.discardRuns[0] as { runIds: string[] }).runIds), new Set(["clean", "changed"]));
+  assert.match(collectText(tree), /已放弃并归档 1 项，跳过 1 项/);
+  assert.match(collectText(tree), /changed：工作树有未提交改动/);
+  assert.equal(checkbox("changed").props.disabled, true);
+  press(checkbox("delete"));
+  press(button(render(), "永久删除记录（保留代码）"));
+  assert.deepEqual(h.calls.deleteRuns, []);
+  press(button(render(), "确认永久删除"));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(h.calls.deleteRuns, [{ runIds: ["delete"], protectPendingWorktrees: true }]);
+  assert.match(collectText(render()), /已永久删除记录 1 项/);
 });
