@@ -1922,6 +1922,7 @@ export function FactorySettingsScreen({ theme, host, layout }: PluginSurfaceProp
   const [creatingGroup, setCreatingGroup] = useState(false);
   const [probingId, setProbingId] = useState<string | null>(null);
   const [probeById, setProbeById] = useState<Record<string, FactoryDockerProbeResult>>({});
+  const [pollIntervalDraft, setPollIntervalDraft] = useState<string | null>(null);
   const [workspaceLabelDraft, setWorkspaceLabelDraft] = useState<string | null>(null);
   const [enqueue] = useState(() =>
     createSettingsQueue(setPending, (message) => toast.error(message)),
@@ -2309,6 +2310,46 @@ export function FactorySettingsScreen({ theme, host, layout }: PluginSurfaceProp
                 disabled={readOnly}
                 onValueChange={(value) => update({ autoOpenPanel: value })}
               />
+            </SettingsCard>
+          </SettingsSection>
+          <SettingsSection title="外部合并自动收尾">
+            <SettingsCard>
+              <SettingsSwitch
+                label="自动收尾已在外部合并的 PR"
+                hint="定期检查等待合并的 PR，通过安全校验后清理并完成任务。"
+                value={values.autoFinalizeMergedPr ?? false}
+                disabled={readOnly}
+                onValueChange={(value) => update({ autoFinalizeMergedPr: value })}
+              />
+              <SettingsSwitch
+                label="收尾时清理本地工厂分支"
+                value={values.deleteLocalBranchOnMergedCleanup ?? true}
+                disabled={readOnly}
+                onValueChange={(value) => update({ deleteLocalBranchOnMergedCleanup: value })}
+              />
+              <SettingsSwitch
+                label="自动归档已收尾的任务"
+                value={values.autoArchiveOnExternalFinalize ?? true}
+                disabled={readOnly}
+                onValueChange={(value) => update({ autoArchiveOnExternalFinalize: value })}
+              />
+              <SettingsRow label="PR 检查间隔（60–1800 秒）">
+                <TextInput
+                  accessibilityLabel="PR 检查间隔（秒）"
+                  value={pollIntervalDraft ?? String(values.prPollIntervalSeconds ?? 180)}
+                  onChangeText={setPollIntervalDraft}
+                  onBlur={() => {
+                    if (pollIntervalDraft === null) return;
+                    const parsed = FactorySettingsSchema.shape.prPollIntervalSeconds.safeParse(Number(pollIntervalDraft));
+                    setPollIntervalDraft(null);
+                    if (parsed.success) update({ prPollIntervalSeconds: parsed.data });
+                    else toast.error("PR 检查间隔必须为 60–1800 秒的整数");
+                  }}
+                  keyboardType="number-pad"
+                  editable={!readOnly}
+                  style={fieldStyle(theme)}
+                />
+              </SettingsRow>
             </SettingsCard>
           </SettingsSection>
         </>

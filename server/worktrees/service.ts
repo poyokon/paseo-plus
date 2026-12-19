@@ -1,12 +1,12 @@
 import { createHash, randomUUID } from "node:crypto";
-import { lstat, realpath, rmdir } from "node:fs/promises";
+import { lstat, realpath, rmdir, symlink, unlink } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
 import { FACTORY_RUN_LABEL, isFactoryTerminalPhase, type FactoryCleanupReceipt, type FactoryRun } from "../../shared/factory";
 import {
   executeWorktreeCleanup, inspectWorktree, listWorktrees, prepareWorktreeCleanup, type WorktreeRow,
 } from "../../shared/worktrees";
-import { verifyIsolatedWorktree } from "../factory/workspace-prep";
+import { readPreparedDependencyLink, verifyIsolatedWorktree } from "../factory/workspace-prep";
 import { boundedProbe, FACTORY_WORKSPACE_BRANCH_KEY, FACTORY_WORKSPACE_OWNER_KEY, FACTORY_WORKSPACE_PROJECT_KEY, FACTORY_WORKSPACE_RUN_KEY } from "./cleanup-safety";
 import { getLocation } from "../location";
 import { listProjectRepositories } from "../repositories";
@@ -79,7 +79,7 @@ async function pruneEmptyParent(worktreePath: string, worktreeRoot: string | nul
   await rmdir(resolvedParent).catch(() => undefined);
 }
 
-async function workingFiles(path: string) {
+async function workingFiles(path: string, preparedRoot?: string) {
   const [status, index, staged, operationPaths] = await Promise.all([
     git(path, "-c", "core.fsmonitor=false", "-c", "core.ignoreStat=false", "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=matching", "--ignore-submodules=none"),
     git(path, "ls-files", "-v", "-z"),
@@ -90,8 +90,13 @@ async function workingFiles(path: string) {
   ]);
   const markers = operationPaths.trimEnd().split("\n");
   const operation = markers.length !== 8 || (await Promise.all(markers.map(absent))).includes(false);
+  const dependencyLink = preparedRoot &&
+    !index.split("\0").some((entry) => entry.slice(2) === "node_modules") &&
+    await readPreparedDependencyLink(path, preparedRoot);
+  const changes = status.split("\0").filter(Boolean);
   return {
-    operation, dirty: status.length > 0,
+    dependencyLink: dependencyLink || null,
+    operation, dirty: changes.some((entry) => !dependencyLink || !["?? node_modules", "!! node_modules"].includes(entry)),
     hidden: index.split("\0").some((entry) => /^[a-zS] /.test(entry)),
     submodules: staged.split("\0").some((entry) => entry.startsWith("160000 ")),
   };
@@ -111,14 +116,15 @@ type FactoryContext = {
   runId: string;
   projectId: string;
   preparation?: boolean;
+  externalMerge?: { prUrl: string; preflight: boolean };
   previewReleased: () => boolean;
   assertOpen: () => void;
 };
 
-async function recheckGit(check: Check) {
+async function recheckGit(check: Check, externalMerge = false) {
   const { root, path, head, branch } = check.target;
   if (await canonical(path) !== path || await directoryIdentity(path) !== check.directoryIdentity) return false;
-  const files = await workingFiles(path);
+  const files = await workingFiles(path, externalMerge ? root : undefined);
   const verified = await verifyIsolatedWorktree({ cwd: path, projectCwd: root, expectedBranch: branch }).catch(() => null);
   const latest = registrations(await git(root, "worktree", "list", "--porcelain", "-z")).find((entry) => entry.path === path);
   return Boolean(verified?.headSha === head && verified?.cwd === path && latest && !latest.locked && !latest.residual && latest.head === head && latest.branch === branch &&
@@ -297,7 +303,7 @@ export function createWorktreeManager(
       if (context && (!own || context.preparation)) return true;
       if (!own && (!isFactoryTerminalPhase(run.phase) || run.activeSlot)) return true;
       const holdsPreview = (preview?: { status: string } | null) => preview?.status === "ready" || preview?.status === "failed";
-      if (own && context.previewReleased()) return false;
+      if (own && (context.previewReleased() || context.externalMerge?.preflight)) return false;
       return (holdsPreview(run.preview) && (own || !run.delivery?.previewReleased)) ||
         run.repos.some((repo) => holdsPreview(repo.preview) && (own || !repo.previewReleased));
     }))) {
@@ -315,7 +321,7 @@ export function createWorktreeManager(
     const shouldCheckRemote = options.existingRemote === undefined && options.includeRemote !== false &&
       validGit && !target.main && Boolean(target.branch) && Boolean(target.head);
     const [files, verified, remote, terminals, fingerprint] = await Promise.all([
-      shouldCheckFiles ? workingFiles(target.path).catch(() => null) : null,
+      shouldCheckFiles ? workingFiles(target.path, context?.externalMerge ? target.root : undefined).catch(() => null) : null,
       validGit && !target.main && target.branch
         ? verifyIsolatedWorktree({ cwd: target.path, projectCwd: target.root, expectedBranch: target.branch }).catch(() => null) : null,
       options.existingRemote ?? (shouldCheckRemote
@@ -371,6 +377,50 @@ export function createWorktreeManager(
   }
 
   return {
+    async cleanupMissingFactory(paseo: Paseo, input: FactoryCleanupTarget, context: FactoryContext): Promise<FactoryCleanupReceipt> {
+      const receipt: FactoryCleanupReceipt = { workspaceId: input.workspaceId, status: "skipped", directoryRemoved: true };
+      const signal = AbortSignal.timeout(30_000);
+      try {
+        return await boundedProbe(signal, async () => {
+          const [state, owner, missing] = await Promise.all([
+            inventory(paseo, context.projectId), paseo.workspaces.ref(input.workspaceId).refresh(), absent(input.cwd),
+          ]);
+          const run = state.runs?.find((item) => item.id === context.runId);
+          if (!missing || !state.targets.some((item) => item.root === input.projectCwd && item.main) ||
+              state.targets.some((item) => item.path === input.cwd && item.registered) ||
+              !run || ![run, ...run.repos].some((item) => item.workspaceId === input.workspaceId &&
+                item.projectId === context.projectId && item.cwd === input.cwd && item.branch === input.branch) ||
+              !input.ownershipToken || owner?.id !== input.workspaceId ||
+              owner.workspaceDirectory !== input.cwd || owner.workspaceKind !== "worktree" ||
+              owner.metadata?.[FACTORY_WORKSPACE_OWNER_KEY] !== input.ownershipToken ||
+              owner.metadata?.[FACTORY_WORKSPACE_RUN_KEY] !== context.runId ||
+              owner.metadata?.[FACTORY_WORKSPACE_PROJECT_KEY] !== context.projectId ||
+              owner.metadata?.[FACTORY_WORKSPACE_BRANCH_KEY] !== input.branch ||
+              owner.archivingAt || owner.pinnedAt || owner.setupStatus === "running" ||
+              owner.scripts.some(({ lifecycle }) => lifecycle === "running") ||
+              state.runs?.some((other) => other.id !== run.id &&
+                [other, ...other.repos, ...other.investigationWorkspaces].some((item) =>
+                  item.workspaceId === input.workspaceId || item.cwd === input.cwd))) {
+            throw new Error("无法核实已消失的 Worktree 或工作区归属");
+          }
+          context.assertOpen();
+          if (context.externalMerge?.preflight) {
+            return { ...receipt, status: "completed" };
+          }
+          signal.throwIfAborted();
+          if (!await absent(input.cwd)) throw new Error("工作区目录重新出现，归档待核实");
+          context.assertOpen();
+          const archive = await paseo.workspaces.archive(input.workspaceId);
+          if (archive.error || archive.workspaceId !== input.workspaceId || !archive.archivedAt) {
+            throw new Error(archive.error ?? "工作区归档尚未确认");
+          }
+          return { ...receipt, status: "completed", archivedAt: archive.archivedAt };
+        });
+      } catch (error) {
+        return { ...receipt, status: "pending", directoryRemoved: false,
+          reason: error instanceof Error ? error.message : String(error) };
+      }
+    },
     async cleanupFactory(paseo: Paseo, input: FactoryCleanupTarget, context: FactoryContext): Promise<FactoryCleanupReceipt> {
       const receipt: FactoryCleanupReceipt = { workspaceId: input.workspaceId, status: "skipped", previewReleased: context.previewReleased() };
       const runCheck = async (prior?: Check, afterRemoval = false) => {
@@ -384,7 +434,10 @@ export function createWorktreeManager(
           throw new Error("Git 注册或工作区目录重新出现，归档待核实");
         }
         const check = await inspect(paseo, state, target, {
-          existingRemote: afterRemoval ? prior?.remote : undefined, factoryContext: context, afterRemoval,
+          existingRemote: context.externalMerge
+            ? { merge: "merged", pr: context.externalMerge.prUrl, unpublished: false, protected: false }
+            : afterRemoval ? prior?.remote : undefined,
+          factoryContext: context, afterRemoval,
         });
         const owner = check.owner;
         if (!input.ownershipToken || owner?.id !== input.workspaceId ||
@@ -414,14 +467,25 @@ export function createWorktreeManager(
         const check = await boundedProbe(controller, async () => {
           const check = await runCheck();
           const fresh = await runCheck(check, false);
-          if (fresh.stamp !== check.stamp || !await recheckGit(fresh)) {
+          if (fresh.stamp !== check.stamp || !await recheckGit(fresh, Boolean(context.externalMerge))) {
             throw new Error("清理检查后工作区或 Git 状态已变化");
           }
           return fresh;
         });
         context.assertOpen();
+        if (context.externalMerge?.preflight) return { ...receipt, status: "completed" };
+        const linkPath = join(check.target.path, "node_modules");
+        const link = context.externalMerge
+          ? (await workingFiles(check.target.path, check.target.root)).dependencyLink : null;
+        context.assertOpen();
         removalStarted = true;
-        await boundedProbe(controller, () => remove(check.target.root, check.target.path));
+        if (link) await unlink(linkPath);
+        try {
+          await boundedProbe(controller, () => remove(check.target.root, check.target.path));
+        } catch (error) {
+          if (link) await symlink(link, linkPath, "dir").catch(() => {});
+          throw error;
+        }
         receipt.directoryRemoved = await absent(input.cwd);
         if (!receipt.directoryRemoved) throw new Error("Git 移除后目录仍在");
         const readLocalBranch = () => git(check.target.root, "show-ref", "--verify", "--quiet", "refs/heads/" + input.branch)

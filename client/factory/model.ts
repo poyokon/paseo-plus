@@ -940,6 +940,16 @@ function resolveVisiblePrimaryPreviewUrl(
   return visibleRepoPreviews[0]?.url ?? null;
 }
 
+export function describeLocalBranchCleanup(delivery: FactoryDelivery | null | undefined): string[] {
+  if (!delivery) return [];
+  const format = (label: string, item: Pick<FactoryDelivery, "localBranchDeleted" | "localBranchCleanupReason">) =>
+    item.localBranchDeleted ? [`${label}已删除`]
+      : item.localBranchCleanupReason ? [`${label}保留或跳过：${item.localBranchCleanupReason}`] : [];
+  return delivery.repos?.length
+    ? delivery.repos.flatMap((repo) => format(`${repo.alias} 本地分支`, repo))
+    : format("本地分支", delivery);
+}
+
 export function resolvePreviewReleased(delivery: FactoryDelivery | null | undefined): boolean | null {
   if (!delivery) return null;
   if (typeof delivery.previewReleased === "boolean") {

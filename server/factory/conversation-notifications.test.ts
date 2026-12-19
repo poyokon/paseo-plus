@@ -1259,3 +1259,35 @@ test("reports immediate expiry separately from delivery and saves dirty removal 
   await queue.close();
   assert.deepEqual(await storage.read(), cleared);
 });
+
+test("non-completed notifications expire by age or attempt count across restart", async () => {
+  const { storage } = createMemoryStorage();
+  let now = Date.parse("2026-12-19T01:00:00.000Z");
+  let sends = 0;
+  const open = () => new ConversationNotificationQueue({
+    storage, now: () => new Date(now).toISOString(), send: async () => {
+      sends++;
+      throw new Error("origin unavailable");
+    },
+  });
+  const input = { originAgentId: "expired-origin", runId: "expired-run", revision: 1, event: "blocked" as const };
+  let queue = open();
+  await queue.enqueue(input, { deliverNow: false });
+  now += 60 * 60_000;
+  await queue.close();
+  queue = open();
+  assert.equal((await queue.recover()).remaining, 0);
+  assert.equal(sends, 0);
+
+  await queue.enqueue({ ...input, revision: 2 });
+  for (let index = 1; index < 8; index++) {
+    now += 61_000;
+    await queue.flush();
+  }
+  assert.equal(sends, 8);
+  await queue.close();
+  queue = open();
+  assert.equal((await queue.recover()).remaining, 0);
+  assert.equal(sends, 8);
+  await queue.close();
+});

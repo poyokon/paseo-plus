@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { WorkspaceCreateRequestSchema } from "@getpaseo/protocol/messages";
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { registerLocalTs } from "../../test-support/local-ts.mjs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -33,6 +33,7 @@ const loader = registerLocalTs();
 const {
   DEFAULT_FACTORY_SETTINGS,
   FACTORY_RUN_LABEL,
+  FACTORY_WORKSPACE_OWNER_KEY,
   FACTORY_SLOT_LABEL,
   FACTORY_SLOT_LABELS,
   FactoryRepoTargetSchema,
@@ -13156,4 +13157,216 @@ test("a delivered send that throws after resume accepts only the current planner
   await runner.waitForIdle();
   assert.equal((await runner.getRun(original.id))?.status, "needs_input");
   assert.equal(sentPrompts.length, 1);
+});
+
+test("external merge polling preflights every repository before squash-merge cleanup", async (t) => {
+  for (const scenario of ["single", "multi", "manual"] as const) {
+    await t.test(scenario, async (t) => {
+      const root = await realpath(await makeTempDir(t));
+      const runGit = promisify(execFile);
+      const git = async (cwd: string, ...args: string[]) => (await runGit("git", args, { cwd })).stdout.trim();
+      const timestamp = new Date().toISOString();
+      const intents = await Promise.all((scenario === "multi" ? ["api", "web"] : ["api"]).map(async (id, order) => {
+        const projectCwd = join(root, id);
+        const cwd = join(root, "wt-" + id);
+        const branch = "factory/" + id;
+        await mkdir(projectCwd);
+        await git(projectCwd, "init", "-b", "main");
+        await git(projectCwd, "remote", "add", "origin", "https://github.com/org/" + id + ".git");
+        await git(projectCwd, "-c", "user.name=Test", "-c", "user.email=test@example.org",
+          "commit", "--allow-empty", "-m", "base");
+        const baseSha = await git(projectCwd, "rev-parse", "HEAD");
+        await git(projectCwd, "worktree", "add", "-b", branch, cwd);
+        await git(cwd, "-c", "user.name=Test", "-c", "user.email=test@example.org",
+          "commit", "--allow-empty", "-m", "head");
+        const headSha = await git(cwd, "rev-parse", "HEAD");
+        await mkdir(join(projectCwd, "node_modules"));
+        await symlink(join(projectCwd, "node_modules"), join(cwd, "node_modules"), "dir");
+        return {
+          projectId: id, projectName: id, alias: id, workspaceId: "ws-" + id, workspaceName: id,
+          order, cwd, projectCwd, worktreeIsolated: true, branch, baseSha, baseBranch: "main", headSha,
+          slug: "org/" + id, host: "github.com", platform: "github" as const, prNumber: order + 1,
+          targetBranch: "main", requirementRevision: 1, step: "create" as const,
+        };
+      }));
+      const runId = "external-cleanup-" + scenario;
+      const storePath = join(root, "runs.json");
+      const investigation = {
+        workspaceId: "investigation", projectId: intents[0]!.projectId,
+        cwd: intents[0]!.projectCwd, owner: "investigation-owner",
+      };
+      const initial = FactoryRunSchema.parse({
+        ...createRun({ ...intents[0]!, id: runId, requirement: "Close", stopAt: "pr" }, timestamp),
+        phase: "review", status: "ready", activeSlot: null, activeAgentId: null,
+        repos: intents.length > 1 ? intents : [], remoteDelivery: intents,
+        investigationWorkspaces: [investigation],
+      });
+      await new FactoryStore(storePath).save([initial]);
+      const archived: string[] = [];
+      const owners = intents.map((intent) => ({
+        id: intent.workspaceId, projectId: intent.projectId, status: "done", setupStatus: "done",
+        workspaceKind: "worktree", workspaceDirectory: intent.cwd, projectRootPath: intent.projectCwd,
+        gitRuntime: { isPaseoOwnedWorktree: true, currentBranch: intent.branch },
+        scripts: [], createdAt: timestamp,
+        metadata: {
+          [FACTORY_WORKSPACE_OWNER_KEY]: "owner-" + intent.projectId, "paseo-plus.factory.projectId": intent.projectId,
+          "paseo-plus.factory.branch": intent.branch, "paseo-plus.factory.runId": runId,
+        },
+      }));
+      const investigationOwner = {
+        id: investigation.workspaceId, projectId: investigation.projectId, workspaceKind: "directory",
+        workspaceDirectory: investigation.cwd, status: "done", setupStatus: "done", scripts: [],
+        metadata: {
+          [FACTORY_WORKSPACE_OWNER_KEY]: investigation.owner, "paseo-plus.factory.projectId": investigation.projectId,
+          "paseo-plus.factory.runId": runId,
+        },
+      };
+      const mainAgent = { id: "main-agent", cwd: investigation.cwd, workspaceId: "main", status: "running" };
+      const investigationAgent = { ...mainAgent, id: "investigation-agent", workspaceId: investigation.workspaceId };
+      const fakeHost = {
+        agents: {
+          list: async () => ({
+            entries: (investigationAgentBusy ? [mainAgent, investigationAgent] : [mainAgent]).map((agent) => ({ agent })),
+            pageInfo: { hasMore: false },
+          }),
+          ref: (id: string) => ({
+            refresh: async () => ({ agent: id === mainAgent.id ? mainAgent : investigationAgent }),
+            queue: { list: async () => ({ items: [] }) },
+          }),
+        },
+        terminals: { list: async ({ workspaceId, cwd }: { workspaceId?: string; cwd?: string }) => ({
+          entries: cwd === investigation.cwd || workspaceId === "main" ||
+            (terminalBusy && workspaceId === investigation.workspaceId) ? [{ id: "terminal" }] : [],
+        }) },
+        projects: { list: async () => ({ projects: intents.map((intent) => ({
+          projectId: intent.projectId, projectKind: "git", projectRootPath: intent.projectCwd,
+        })) }) },
+        workspaces: {
+          list: async () => ({ entries: [...owners, investigationOwner], pageInfo: { hasMore: false } }),
+          ref: (id: string) => ({ refresh: async () => [...owners, investigationOwner].find((item) => item.id === id) }),
+          archive: async (workspaceId: string) => {
+            archived.push(workspaceId);
+            return { workspaceId, archivedAt: timestamp };
+          },
+        },
+      } as unknown as PaseoApi;
+      let terminalBusy = false;
+      let investigationAgentBusy = false;
+      let remoteDrift = false;
+      let apiCalls = 0;
+      const runner = new FactoryRunner({
+        store: new FactoryStore(storePath), hostChecks: createFakeHostChecks().manager,
+        settings: async () => ({ ...DEFAULT_FACTORY_SETTINGS, autoFinalizeMergedPr: true }),
+        exec: async (command, args, cwd, signal) => {
+          if (command === "git") return runGit("git", [...args], { cwd, signal });
+          apiCalls++;
+          assert.ok(signal);
+          const intent = intents.find((item) => item.projectCwd === cwd)!;
+          return { stderr: "", stdout: JSON.stringify({
+            number: intent.prNumber, html_url: `https://github.com/${intent.slug}/pull/${intent.prNumber}`,
+            state: "closed", merged: true, merge_commit_sha: "a".repeat(40),
+            head: { ref: intent.branch, sha: remoteDrift ? "b".repeat(40) : intent.headSha, repo: { full_name: intent.slug } },
+            base: { ref: "main", repo: { full_name: intent.slug } },
+          }) };
+        },
+      });
+      t.after(() => runner.close());
+      await runner.observeHost(fakeHost);
+      await runner.waitForIdle(runId);
+      assert.equal(apiCalls, 0);
+      const sync = () => runner.syncPrStatus({ runId }, fakeHost, new AbortController().signal);
+      if (scenario === "multi") {
+        const dirty = join(intents[1]!.cwd, "dirty.txt");
+        await writeFile(dirty, "keep");
+        const held = await sync();
+        assert.equal(held.run.phase, "review");
+        assert.match(held.run.events.at(-1)?.detail ?? "", /存在修改/);
+        assert.equal(await readFile(dirty, "utf8"), "keep");
+        assert.deepEqual(archived, []);
+        assert.equal((await sync()).run.revision, held.run.revision);
+        await rm(dirty);
+        remoteDrift = true;
+        assert.equal((await sync()).run.phase, "review");
+        remoteDrift = false;
+        terminalBusy = true;
+        assert.match((await sync()).run.events.at(-1)?.detail ?? "", /存在终端占用/);
+        terminalBusy = false;
+        investigationAgentBusy = true;
+        assert.match((await sync()).run.events.at(-1)?.detail ?? "", /原会话 investigation-agent 仍在运行/);
+        investigationAgentBusy = false;
+        await git(intents[1]!.cwd, "-c", "user.name=Test", "-c", "user.email=test@example.org",
+          "commit", "--allow-empty", "-m", "local follow-up");
+        assert.match((await sync()).run.events.at(-1)?.detail ?? "", /额外提交/);
+        assert.deepEqual(archived, []);
+        await git(intents[1]!.cwd, "reset", "--soft", intents[1]!.headSha);
+      }
+      const done = scenario === "manual"
+        ? await runner.closeExternalPr({ runId, expectedRevision: initial.revision, outcome: "merged" }, fakeHost)
+        : (await sync()).run;
+      assert.equal(done.phase, "done");
+      assert.equal(Boolean(done.archivedAt), scenario !== "manual");
+      assert.equal(done.delivery?.prMergedBy, "external");
+      assert.equal(done.delivery?.worktreeCleaned, true);
+      assert.equal(done.delivery?.localBranchDeleted, true);
+      assert.deepEqual(archived, [...intents.map((intent) => intent.workspaceId), investigation.workspaceId]);
+      for (const intent of intents) {
+        await assert.rejects(realpath(intent.cwd), { code: "ENOENT" });
+        await assert.rejects(git(intent.projectCwd, "rev-parse", "--verify", "refs/heads/" + intent.branch));
+      }
+      assert.equal((await new FactoryStore(storePath).load())[0]?.delivery?.localBranchDeleted, true);
+    });
+  }
+});
+
+test("external PR poller backs off across runs and aborts immediately on close", async (t) => {
+  const dir = await makeTempDir(t);
+  const storePath = join(dir, "runs.json");
+  const timestamp = new Date().toISOString();
+  const seed = (id: string, current: boolean) => FactoryRunSchema.parse({
+    ...createRun({ id, projectId: id, projectName: id, workspaceId: id, workspaceName: id, cwd: dir, requirement: "Poll", stopAt: "pr" }, timestamp),
+    phase: "review", status: "ready", activeSlot: null, activeAgentId: null, baseSha: "a".repeat(40),
+    branch: "factory/" + id, prNumber: 1,
+    ...(current ? { remoteDelivery: [{
+      projectId: id, workspaceId: id, cwd: dir, projectCwd: dir, branch: "factory/" + id,
+      baseSha: "a".repeat(40), headSha: "b".repeat(40), targetBranch: "main",
+      host: "github.com", slug: "org/test", platform: "github", prNumber: 1, step: "create",
+      requirementRevision: 1,
+    }] } : {}),
+  });
+  await new FactoryStore(storePath).save([seed("current1", true), seed("current2", true), seed("legacy", false)]);
+  const starts: number[] = [];
+  const started = shutdownBarrier();
+  const aborted = shutdownBarrier();
+  const runner = new FactoryRunner({
+    store: new FactoryStore(storePath), hostChecks: createFakeHostChecks().manager,
+    settings: async () => ({ ...DEFAULT_FACTORY_SETTINGS, autoFinalizeMergedPr: true }),
+    exec: async (command, args, _cwd, signal) => {
+      assert.ok(signal, "every polling command receives an AbortSignal");
+      if (command === "git") {
+        assert.ok(args.includes("get-url"));
+        return { stdout: "https://github.com/org/test.git", stderr: "" };
+      }
+      starts.push(Date.now());
+      if (starts.length < 3) throw new Error(starts.length === 1 ? "HTTP 403" : "HTTP 429");
+      started.open();
+      await new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }));
+      aborted.open();
+      throw signal.reason;
+    },
+  });
+  t.after(() => runner.close());
+  await runner.getRun("current1");
+  await runner.waitForIdle();
+  assert.deepEqual(starts, []);
+  runner.updateSettings({ ...DEFAULT_FACTORY_SETTINGS, prPollIntervalSeconds: 0.025 });
+  await delay(65);
+  assert.deepEqual(starts, []);
+  runner.updateSettings({ ...DEFAULT_FACTORY_SETTINGS, autoFinalizeMergedPr: true, prPollIntervalSeconds: 0.025 });
+  await Promise.race([started.promise, delay(1_000).then(() => assert.fail("poll did not resume"))]);
+  assert.ok(starts[1]! - starts[0]! >= 45);
+  assert.ok(starts[2]! - starts[1]! >= 95);
+  await runner.close();
+  await aborted.promise;
+  await delay(35);
+  assert.equal(starts.length, 3);
 });

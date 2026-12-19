@@ -9,6 +9,8 @@ export const DEFAULT_MAX_DELIVERED_HISTORY = 500;
 export const DEFAULT_MAX_PENDING = 200;
 
 const MAX_ERROR_LENGTH = 120;
+const NOTIFICATION_TTL_MS = 60 * 60_000;
+const NOTIFICATION_MAX_ATTEMPTS = 8;
 const COMPLETION_NOTIFICATION_TTL_MS = 15 * 60_000;
 const SAFE_IDENTIFIER_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 
@@ -641,8 +643,17 @@ export class ConversationNotificationQueue {
       const removed = new Set<string>();
       const attempts: ConversationNotificationItem[] = [];
       for (const item of batch) {
-        if (this.deliveredKeys.has(item.key) || isExpiredCompletionNotification(item, attemptAt)) {
+        const transient = item.event !== "completed";
+        const expired = transient
+          ? Date.parse(attemptAt) - Date.parse(item.createdAt) >= NOTIFICATION_TTL_MS ||
+            item.attempts >= NOTIFICATION_MAX_ATTEMPTS
+          : isExpiredCompletionNotification(item, attemptAt);
+        if (this.deliveredKeys.has(item.key) || expired) {
           removed.add(item.key);
+          continue;
+        }
+        const elapsed = item.lastAttemptAt ? Date.parse(attemptAt) - Date.parse(item.lastAttemptAt) : Infinity;
+        if (transient && item.attempts > 1 && elapsed >= 0 && elapsed < Math.min(60_000, 1_000 * 2 ** (item.attempts - 1))) {
           continue;
         }
         attempts.push({ ...item, attempts: item.attempts + 1, lastAttemptAt: attemptAt });
@@ -671,7 +682,8 @@ export class ConversationNotificationQueue {
           if (outcome === "expired") {
             removed.add(item.key);
           } else {
-            failures.set(item.key, { ...item, lastError: sanitizeFailureReason(outcome.error) });
+            if (item.event !== "completed" && item.attempts >= NOTIFICATION_MAX_ATTEMPTS) removed.add(item.key);
+            else failures.set(item.key, { ...item, lastError: sanitizeFailureReason(outcome.error) });
             failedKeys.push(item.key);
           }
           continue;
