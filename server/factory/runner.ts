@@ -6,7 +6,6 @@ import { createWorktreeManager, type FactoryCleanupTarget } from "../worktrees/s
 import { createHash, randomUUID } from "node:crypto";
 import { access, lstat } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import type { PluginNotificationSendInput, PluginNotifications } from "@getpaseo/plugin/server";
 import {
   DEFAULT_FACTORY_SETTINGS,
   FACTORY_DOCKER_MODE_LABELS,
@@ -236,7 +235,6 @@ type CriticalRemoteStep = "pr_opening" | "pr_merging" | "push_pr";
 export type FactoryRunnerOptions = {
   bots?: FactoryBotsBridge;
   settings: () => Promise<FactorySettings>;
-  notifications?: PluginNotifications;
   store?: FactoryStore;
   conversationNotificationStorage?: ConversationNotificationStorage;
   notificationTimeoutMs?: number;
@@ -659,7 +657,6 @@ export class FactoryRunner {
   private readonly ciPollMaxAttempts: number;
   private readonly detectCommandsImpl: typeof detectVerificationCommands;
   private readonly readSettingsImpl: () => Promise<FactorySettings>;
-  private readonly notifications?: PluginNotifications;
   private readonly now: () => string;
   private readonly exec?: DeliveryCommandRunner;
   private readonly turnTimeoutMs: number;
@@ -713,7 +710,6 @@ export class FactoryRunner {
   constructor(options: FactoryRunnerOptions) {
     this.bots = options.bots;
     this.readSettingsImpl = options.settings;
-    this.notifications = options.notifications;
     this.store = options.store ?? new FactoryStore();
     this.hostChecks = options.hostChecks ?? new HostChecksManager({ now: options.now });
     this.verifyWorkspace = options.verifyWorkspace ?? verifyFactoryWorkspace;
@@ -2016,12 +2012,6 @@ export class FactoryRunner {
         );
       });
       if (!isCurrent() || signal.aborted) return null;
-      void this.notify({
-        title: "软件工厂｜等待会话权限",
-        body: `「${run.title}」的${FACTORY_SLOT_LABELS[slot]}岗位正在等待权限确认：${pending.title ?? pending.name}`,
-        key: `factory-perm:${run.id}:${pending.id}`,
-        open: { type: "agent", agentId: agent.id },
-      });
       await this.waitForPermissionCleared(agent, pending.id, signal, isCurrent);
       if (!isCurrent() || signal.aborted) return null;
       waitResult = await this.raceWaitForFinish(agent, signal);
@@ -2430,11 +2420,6 @@ export class FactoryRunner {
     };
     await this.persistRun(updated);
     return this.runs.get(run.id) ?? updated;
-  }
-
-  private async notify(input: PluginNotificationSendInput): Promise<void> {
-    if (this.closed || !this.notifications) return;
-    await this.notifications.send(input).catch(() => {});
   }
 
   private async buildSnapshot(filter: FactorySnapshotInput, paseo?: PaseoApi | null): Promise<FactorySnapshot> {
@@ -5129,14 +5114,7 @@ export class FactoryRunner {
       this.markSubmissionReceived(binding.runId, "planner", binding.turnToken);
       return this.publishRunChange(current, next);
     });
-    if (saved.status === "needs_input") {
-      void this.notify({
-        title: "软件工厂｜方案待确认",
-        body: `「${saved.title}」已生成实现方案，等待你确认后开始开发。`,
-        key: `factory-plan:${saved.id}:${saved.revision}`,
-        open: { type: "workspace", workspaceId: saved.workspaceId },
-      });
-    } else if (saved.status === "running" && this.lastPaseo && !this.activeLoops.has(saved.id)) {
+    if (saved.status === "running" && this.lastPaseo && !this.activeLoops.has(saved.id)) {
       this.scheduleDrive(saved.id, this.lastPaseo);
     }
     return { ok: true, phase: saved.phase, status: saved.status };
@@ -5369,14 +5347,7 @@ export class FactoryRunner {
       this.markSubmissionReceived(binding.runId, "reviewer", binding.turnToken);
       return this.publishRunChange(current, next);
     });
-    if (saved.phase === "review" && saved.status === "ready") {
-      void this.notify({
-        title: "软件工厂｜等待验收交付",
-        body: `「${saved.title}」已完成开发与独立复核，请验收交付。`,
-        key: `factory-review:${saved.id}:${saved.revision}`,
-        open: { type: "workspace", workspaceId: saved.workspaceId },
-      });
-    } else if (saved.status === "running" && this.lastPaseo && !this.activeLoops.has(saved.id)) {
+    if (saved.status === "running" && this.lastPaseo && !this.activeLoops.has(saved.id)) {
       this.scheduleDrive(saved.id, this.lastPaseo);
     }
     return {
@@ -6329,14 +6300,6 @@ export class FactoryRunner {
         return { acquired: true as const, blockReason: null };
       });
       if (!openCheck.acquired) {
-        if (openCheck.blockReason) {
-          void this.notify({
-            title: "软件工厂｜自动 PR 已拦截",
-            body: `「${current.title}」${openCheck.blockReason}`,
-            key: `factory-autopilot-blocked:${runId}:${current.revision}`,
-            open: { type: "workspace", workspaceId: current.workspaceId },
-          });
-        }
         return false;
       }
 
@@ -6384,7 +6347,7 @@ export class FactoryRunner {
         });
       }
       if (latestAfterPr.stopAt === "pr" && !canAutoMerge(latestAfterPr, latestSettingsAfterPr.autoMergePr)) {
-        const prReadyRun = await this.enqueue(runId, async () => {
+        await this.enqueue(runId, async () => {
           if (!isCurrent()) return null;
           const latest = this.runs.get(runId);
           if (!latest || latest.phase !== "review" || latest.status !== "ready") return null;
@@ -6397,12 +6360,6 @@ export class FactoryRunner {
               this.now(),
             ), remoteActivity: undefined },
           );
-        });
-        void this.notify({
-          title: "软件工厂｜PR 已创建待人工确认",
-          body: `「${latestBeforePr.title}」已创建 PR 并按策略（stopAt=pr）暂停（未校验远程 CI）：${pr.prUrl ?? pr.branch}`,
-          key: `factory-pr-ready:${runId}:${prReadyRun?.revision ?? latestAfterPr.revision}`,
-          open: { type: "workspace", workspaceId: latestBeforePr.workspaceId },
         });
         return false;
       }
@@ -6470,7 +6427,7 @@ export class FactoryRunner {
       const latestReady = this.runs.get(runId);
       const mergeSettings = await this.readSettings();
       if (!latestReady || !canAutoMerge(latestReady, mergeSettings.autoMergePr)) {
-        const prReadyRun = await this.enqueue(runId, async () => {
+        await this.enqueue(runId, async () => {
           if (!isCurrent()) return null;
           const latest = this.runs.get(runId);
           if (!latest || latest.phase !== "review" || latest.status !== "ready") return null;
@@ -6483,12 +6440,6 @@ export class FactoryRunner {
               this.now(),
             ), remoteActivity: undefined },
           );
-        });
-        void this.notify({
-          title: "软件工厂｜PR 已就绪待合并",
-          body: `「${latestBeforePr.title}」CI 与独立评审已全部通过：${pr.prUrl ?? pr.branch}`,
-          key: `factory-pr-ready:${runId}:${prReadyRun?.revision ?? latestReady?.revision ?? 0}`,
-          open: { type: "workspace", workspaceId: latestBeforePr.workspaceId },
         });
         return false;
       }
@@ -6577,11 +6528,6 @@ export class FactoryRunner {
       }
 
       if (completed) {
-        void this.notify({
-          title: "软件工厂｜PR 已自动合并",
-          body: `「${completed.title}」${delivery.summary}`,
-          key: `factory-autopilot-done:${completed.id}`,
-        });
         const reportLines = [
           `[软件工厂全自动交付完成] 「${completed.title}」已完成开发、验证与 PR 合并。`,
           ...(delivery.prUrl ? [`- PR：${delivery.prUrl}`] : []),
@@ -6603,12 +6549,6 @@ export class FactoryRunner {
           ? `部分仓库已合并，续跑仅处理其余仓库。 ${detail.slice(0, 240)}`
           : detail.slice(0, 240);
         await this.commitRun(paused);
-      });
-      void this.notify({
-        title: "软件工厂｜自动合并暂停",
-        body: `「${current.title}」自动 PR/合并遇到阻拦：${detail.slice(0, 140)}`,
-        key: `factory-autopilot-pause:${runId}:${current.revision}`,
-        open: { type: "workspace", workspaceId: current.workspaceId },
       });
       return false;
     }
@@ -6730,14 +6670,6 @@ export class FactoryRunner {
       return { acquired: true as const, blockReason: null };
     });
     if (!openCheck.acquired) {
-      if (openCheck.blockReason) {
-        void this.notify({
-          title: "软件工厂｜多仓自动 PR 已拦截",
-          body: `「${latestBeforePr.title}」${openCheck.blockReason}`,
-          key: `factory-autopilot-blocked:${runId}:${latestBeforePr.revision}`,
-          open: { type: "workspace", workspaceId: latestBeforePr.workspaceId },
-        });
-      }
       return false;
     }
 
@@ -6806,8 +6738,7 @@ export class FactoryRunner {
     const latestSettingsAfterPr = await this.readSettings();
     if (!latestAfterPr) return false;
     if (latestAfterPr.stopAt === "pr" && !canAutoMerge(latestAfterPr, latestSettingsAfterPr.autoMergePr)) {
-      const urls = openedPrs.map((item) => item.pr.prUrl ?? item.pr.branch).join(" , ");
-      const prReadyRun = await this.enqueue(runId, async () => {
+      await this.enqueue(runId, async () => {
         if (!isCurrent()) return null;
         const latest = this.runs.get(runId);
         if (!latest || latest.phase !== "review" || latest.status !== "ready") return null;
@@ -6820,12 +6751,6 @@ export class FactoryRunner {
             this.now(),
           ), remoteActivity: undefined },
         );
-      });
-      void this.notify({
-        title: "软件工厂｜多仓 PR 待人工确认",
-        body: `「${latestBeforePr.title}」已确认 ${openedPrs.length} 个开放 PR、${alreadyMergedRepos.length} 个已合并 PR，并按策略（stopAt=pr）暂停（未校验远程 CI）：${urls}`,
-        key: `factory-pr-ready:${runId}:${prReadyRun?.revision ?? latestAfterPr.revision}`,
-        open: { type: "workspace", workspaceId: latestBeforePr.workspaceId },
       });
       return false;
     }
@@ -6916,8 +6841,7 @@ export class FactoryRunner {
     const latestReady = this.runs.get(runId);
     const mergeSettings = await this.readSettings();
     if (!latestReady || !canAutoMerge(latestReady, mergeSettings.autoMergePr)) {
-      const urls = openedPrs.map((item) => item.pr.prUrl ?? item.pr.branch).join(" , ");
-      const prReadyRun = await this.enqueue(runId, async () => {
+      await this.enqueue(runId, async () => {
         if (!isCurrent()) return null;
         const latest = this.runs.get(runId);
         if (!latest || latest.phase !== "review" || latest.status !== "ready") return null;
@@ -6931,23 +6855,17 @@ export class FactoryRunner {
           ), remoteActivity: undefined },
         );
       });
-      void this.notify({
-        title: "软件工厂｜多仓 PR 已就绪待合并",
-        body: `「${latestBeforePr.title}」${openedPrs.length} 个 PR 已全部通过 CI 与复核：${urls}`,
-        key: `factory-pr-ready:${runId}:${prReadyRun?.revision ?? latestReady?.revision ?? 0}`,
-        open: { type: "workspace", workspaceId: latestBeforePr.workspaceId },
-      });
       return false;
     }
 
     const mergeCheck = await this.enqueue(runId, async () => {
-      if (!isCurrent()) return { acquired: false as const, run: null, giteaBlocked: null as string | null };
+      if (!isCurrent()) return { acquired: false as const, run: null };
       const latest = this.runs.get(runId);
       if (!latest || latest.phase !== "review" || latest.status !== "ready") {
-        return { acquired: false as const, run: null, giteaBlocked: null as string | null };
+        return { acquired: false as const, run: null };
       }
       if (!canAutoMerge(latest, mergeSettings.autoMergePr)) {
-        return { acquired: false as const, run: null, giteaBlocked: null as string | null };
+        return { acquired: false as const, run: null };
       }
       assertConversationDelivery(latest, "push-pr");
       const blockReason = getVerificationBlockReason(latest, changedRepoIds);
@@ -6955,7 +6873,7 @@ export class FactoryRunner {
         await this.commitRun(latest.remoteActivity
             ? this.pauseRemoteDelivery(latest, blockReason)
             : recordProgress(latest, "host", "autopilot_paused", blockReason, this.now()));
-        return { acquired: false as const, run: null, giteaBlocked: null as string | null };
+        return { acquired: false as const, run: null };
       }
       const giteaPrs = openedPrs.filter(({ pr }) => pr.platform === "gitea");
       if (giteaPrs.length > 0) {
@@ -6970,7 +6888,7 @@ export class FactoryRunner {
           ),
           remoteActivity: undefined,
         });
-        return { acquired: false as const, run: null, giteaBlocked: repoNames };
+        return { acquired: false as const, run: null };
       }
       const committed = await this.commitRun(
         recordProgress(
@@ -6982,17 +6900,9 @@ export class FactoryRunner {
         ),
       );
       this.criticalRemoteSteps.set(runId, "pr_merging");
-      return { acquired: true as const, run: committed, giteaBlocked: null as string | null };
+      return { acquired: true as const, run: committed };
     });
     if (!mergeCheck.acquired || !mergeCheck.run) {
-      if (mergeCheck.giteaBlocked) {
-        void this.notify({
-          title: "软件工厂｜多仓自动合并已停止（含 Gitea PR）",
-          body: `「${latestBeforePr.title}」含 Gitea PR（${mergeCheck.giteaBlocked}），无法锁 SHA，已整体停止等待人工处理`,
-          key: `factory-gitea-merge-stop:${runId}:${latestReady.revision}`,
-          open: { type: "workspace", workspaceId: latestBeforePr.workspaceId },
-        });
-      }
       return false;
     }
 
@@ -7225,11 +7135,6 @@ export class FactoryRunner {
 
     if (completed) {
       const activeDeliveries = repoDeliveries.filter((item) => !item.skipped);
-      void this.notify({
-        title: "软件工厂｜多仓 PR 已自动合并",
-        body: `「${completed.title}」${delivery.summary}`,
-        key: `factory-autopilot-done:${completed.id}`,
-      });
       const prLines = activeDeliveries
         .filter((item) => item.prUrl)
         .map((item) => `- [${item.alias}] ${item.projectName} PR：${item.prUrl}`);
