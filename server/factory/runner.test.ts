@@ -13779,7 +13779,7 @@ test("workbench builder lead is archived on profile replacement and new workers 
       } else if (slot === "reviewer") {
         const first = ++reviews === 1;
         if (first) runner.updateSettings({
-          ...DEFAULT_FACTORY_SETTINGS, slotProfileIds: { builder: "prof-reviewer" },
+          ...DEFAULT_FACTORY_SETTINGS, slotProfileIds: { builder: "replacement-builder" },
         });
         await handlers.onSubmitReview(agentId, {
           verdict: first ? "rework" : "approved", summary: "Reviewed",
@@ -13790,6 +13790,11 @@ test("workbench builder lead is archived on profile replacement and new workers 
     },
     { refresh: async () => ({ status: "idle", cwd: join(dir, "wt") }) },
   );
+  const agentProfiles = [...makeFakeProfiles(), {
+    id: "replacement-builder", name: "备用开发", provider: "claude", model: "claude-sonnet-4",
+    modeId: "default", thinkingOptionId: "medium",
+  }];
+  Object.assign(paseo, { config: { get: async () => ({ config: { agentProfiles } }) } });
   const runner = new FactoryRunner({
     store: new FactoryStore(join(dir, "runs.json")),
     settings: async () => DEFAULT_FACTORY_SETTINGS,
@@ -13816,6 +13821,8 @@ test("workbench builder lead is archived on profile replacement and new workers 
   const reworking = (await runner.getRun(started.id))!;
   assert.equal(reworking.leadAgentId, builders[0]);
   assert.equal(reworking.activeAgentId, builders[1]);
+  assert.deepEqual(reworking.dispatches?.filter(d => d.slot === "builder").map(d => d.profileId),
+    ["prof-builder", "replacement-builder"]);
   assert.deepEqual(archivedIds, [builders[0]]);
 
   await runner.requestChanges({ runId: started.id, expectedRevision: reworking.revision, feedback: "Change scope", selectedAdvisories: [] }, paseo);
@@ -14193,10 +14200,10 @@ for (const advisorVerdict of ["approved", "rework"] as const) {
   });
 }
 
-function effortCase(thinkingOptionId?: string, defaultThinkingOptionId?: string, options = ["low", "medium", "high", "xhigh", "max"]) {
+function effortCase(thinkingOptionId?: string, defaultThinkingOptionId?: string, options = ["low", "medium", "high", "xhigh", "max"], quota = 50) {
   const at = "2026-04-01T10:00:00Z";
   const profiles = routingProfiles.map(profile => ({ ...profile, thinkingOptionId }));
-  const providers = routingHost(50, options);
+  const providers = routingHost(quota, options);
   const paseo = { providers: {
     ...providers,
     listModels: async () => ({
@@ -14310,6 +14317,8 @@ test("reasoning about quota accounting is distinct from an exhausted provider qu
   run.reworkRound = 1;
   for (const [text, expected] of [
     ["P1: 额度窗口统计公式错误", "high"], ["P1: quota calculation double counts retries", "high"],
+    ["P1: rate limit calculation double counts requests", "high"], ["P1: HTTP 429 retry formula is wrong", "high"],
+    ["P1: API rate limit exceeded", "medium"], ["P1: HTTP 429 Too Many Requests", "medium"],
     ["P1: 服务额度已耗尽", "medium"], ["P1: provider quota exceeded", "medium"],
   ]) {
     run.review = { verdict: "rework", failureKind: "reasoning", summary: "reasoning",
@@ -15213,4 +15222,64 @@ test("controlRun retry on failed run tolerates archived prior-slot workers whose
   const ready = (await runner.getRun(failedRun.id))!;
   assert.equal(ready.phase, "review");
   assert.equal(ready.status, "ready");
+});
+
+test("guarded routing never silently downgrades protected tasks when the lead is unavailable", async () => {
+  const { run, at } = effortCase();
+  const profiles = routingProfiles.filter(p => p.name !== "主程");
+  const host = { providers: routingHost() } as unknown as PaseoApi;
+  const pick = (roster = profiles, pin?: string) => routeSlot(run, "builder", roster,
+    { ...DEFAULT_FACTORY_SETTINGS, slotProfileIds: { builder: pin } }, host, Date.parse(at));
+  assert.equal((await pick()).profile.name, "开发");
+  run.requirement = "支付权限变更";
+  await assert.rejects(pick(), /主程/);
+  assert.equal((await pick(profiles, "开发")).profile.name, "开发");
+  for (const name of ["主程开发", "Lead Engineer"]) {
+    const lead = { ...routingProfiles[2], name };
+    assert.equal((await pick([...profiles, lead])).profile.id, lead.id);
+  }
+  run.requirement = "跨模块并发控制";
+  await assert.rejects(pick(), /主程/);
+  run.executionKind = "ops-local";
+  assert.equal((await pick()).profile.name, "运维");
+  await assert.rejects(pick(profiles.filter(p => p.name !== "运维")), /主程/);
+});
+
+test("guarded routing requires a separate reviewer even without advisory review", async () => {
+  const { run, at, pick } = effortCase("medium");
+  const build = await pick();
+  run.dispatches = [{ ...build, agentId: "b", executionId: "e", startedAt: at,
+    observedModel: build.model, observedEffort: "medium" }];
+  const review = (roster = routingProfiles, pin?: string) => routeSlot(run, "reviewer", roster,
+    { ...DEFAULT_FACTORY_SETTINGS, slotProfileIds: { reviewer: pin } },
+    { providers: routingHost() } as unknown as PaseoApi, Date.parse(at));
+  const lacking = routingProfiles.filter(p => p.name !== "测试");
+  await assert.rejects(review(lacking), /独立复核/);
+  await assert.rejects(review([lacking[0]]), /独立复核/);
+  await assert.rejects(review(routingProfiles, build.profileId), /独立复核/);
+  await assert.rejects(review(routingProfiles, "主管"), /独立复核/);
+  const qa = { ...lacking[0], name: "QA", id: "qa" };
+  const { decision } = await review([...lacking, qa]);
+  assert.equal(decision.profileId, "qa");
+  assert.match(decision.reason, /同一模型/);
+  const renamed = { ...qa, id: build.profileId, name: "测试", model: "other" };
+  await assert.rejects(review([renamed]), /独立复核/);
+});
+
+test("guarded routing caps an unset effort below 10 percent without overriding fixed effort", async () => {
+  const options = ["low", "medium", "high", "xhigh"];
+  for (const [preset, fallback, quota, expected] of [
+    [undefined, "xhigh", 8, "medium"], [undefined, "low", 8, "low"],
+    ["high", "xhigh", 8, "high"], [undefined, "medium", 10, "xhigh"],
+  ] as const) {
+    const { run, pick } = effortCase(preset, fallback, options, quota);
+    run.plan!.complexity = "critical";
+    assert.equal((await pick()).effort, expected);
+  }
+  const routine = effortCase(undefined, "xhigh", ["low", "high", "xhigh"], 5);
+  const capped = await routine.pick();
+  assert.equal(capped.effort, "low");
+  assert.match(capped.reason, /额度/);
+  await assert.rejects(effortCase(undefined, "high", ["high", "xhigh"], 5).pick(), /额度/);
+  await assert.rejects(effortCase(undefined, undefined, [], 5).pick(), /额度/);
 });

@@ -1,5 +1,5 @@
 import { isMultiRepoRun, type FactoryDispatch, type FactoryRun, type FactorySettings, type FactorySlot } from "../../shared/factory";
-import { canAutoAssign, resolveSlotBindings, toProfileInfo, type PaseoAgentProfile, type PaseoApi } from "./profiles";
+import { canAutoAssign, canReview, isLeadProfile, resolveSlotBindings, toProfileInfo, type PaseoAgentProfile, type PaseoApi } from "./profiles";
 
 const levels = ["off", "minimal", "low", "medium", "high", "xhigh"];
 
@@ -73,8 +73,10 @@ export async function bounded<T>(read: () => Promise<T>): Promise<T | undefined>
 
 function eligibleForEscalation(run: FactoryRun) {
   const review = run.review;
-  return review?.verdict === "rework" && review.failureKind === "reasoning" && review.blockers.length > 0 &&
-    !/权限不足|额度(?:已|即将)?(?:耗尽|用尽|不足)|超时断网|网络故障|环境缺失|依赖缺失|需求不明|rate limit|quota (?:is )?(?:exceeded|exhausted)|insufficient[_ ]quota|permission denied|econnreset|enotfound/i.test(review.blockers.join(" "));
+  if (review?.verdict !== "rework" || review.failureKind !== "reasoning" || !review.blockers.length) return false;
+  const throttled = /\b(?:http\s*429$|too many requests|rate[ _-]limit(?:ed|[ _-](?:reached|exceeded)))\b/i;
+  const unavailable = /权限不足|额度(?:已|即将)?(?:耗尽|用尽|不足)|超时断网|网络故障|环境缺失|依赖缺失|需求不明|quota (?:is )?(?:exceeded|exhausted)|insufficient[_ ]quota|permission denied|econnreset|enotfound/i;
+  return !review.blockers.some(reason => throttled.test(reason.trim()) || unavailable.test(reason));
 }
 
 export async function routeSlot(
@@ -92,16 +94,28 @@ export async function routeSlot(
   const bindings = resolveSlotBindings(profiles.map(toProfileInfo), {
     ...settings.slotProfileIds, builder: builder?.profileId ?? settings.slotProfileIds.builder,
   });
+  const guardedBuild = adaptive && slot === "builder" && (task.protectedTask || task.complexity !== "routine");
+  const eligibleBuilder = (p: PaseoAgentProfile) =>
+    isLeadProfile(p) || (task.role === "运维" && p.name === "运维");
   const roleNames = slot === "builder" ? [task.role, "主程", "开发"] :
     slot === "planner" ? (task.architecture ? ["架构", "主管"] : ["主管", "架构"]) :
     advisory ? ["顾问"] : ["测试", "评审"];
   const independent = (p: PaseoAgentProfile) => slot !== "reviewer" || !builder ||
-    p.provider !== builder.provider || p.model !== builder.model;
+    (p.id !== builder.profileId && (p.provider !== builder.provider || p.model !== builder.model));
   const preferred = roleNames.map(name => candidates.find(p => p.name === name && independent(p))).find(Boolean);
   const carbon = slot === "planner" && task.architecture && task.complexity === "critical"
     ? candidates.find(p => p.model === "gemini-4-carbon" && /架构|规划|architect|planner/i.test(p.name)) : undefined;
-  const id = manual || (adaptive ? previous?.profileId ?? carbon?.id ?? preferred?.id : undefined) || bindings[slot];
+  const recommended = guardedBuild && (!preferred || !eligibleBuilder(preferred))
+    ? candidates.find(eligibleBuilder) : carbon ?? preferred;
+  const id = manual || (adaptive ? previous?.profileId ?? recommended?.id : undefined) || bindings[slot];
   const profile = profiles.find(p => p.id === id);
+  if (guardedBuild && (!profile || !eligibleBuilder(profile))) {
+    throw new Error("高风险或复杂任务需要主程预设，请配置主程或明确绑定编码岗位");
+  }
+  if (slot === "reviewer" && !advisory &&
+      (!profile || !canReview(profile, builder?.profileId ?? bindings.builder, Boolean(manual)))) {
+    throw new Error("需要独立复核岗位，请配置与编码岗位不同的测试或评审预设");
+  }
   if (!profile?.model) throw new Error("未找到可用岗位预设（" + slot + "），请检查软件工厂模型分配");
   if (advisory && (profile.name !== "顾问" || profile.modeId !== "plan" || !independent(profile))) {
     throw new Error("重大任务需配置独立的 Plan 只读顾问预设");
@@ -109,7 +123,7 @@ export async function routeSlot(
   if (slot === "reviewer" && run.advisorReport) {
     const advisor = run.dispatches?.findLast(d => d.advisory && d.requirementRevision === run.requirementRevision &&
       d.reworkRound === run.reworkRound);
-    if (profile.name === "顾问" || profile.id === advisor?.profileId || profile.id === builder?.profileId) {
+    if (profile.id === advisor?.profileId) {
       throw new Error("顾问意见须交由独立复核岗位，请配置测试或评审预设");
     }
   }
@@ -155,7 +169,14 @@ export async function routeSlot(
   const defaultId = normalizeEffort(model?.defaultThinkingOptionId ?? choices.find(o => o.isDefault)?.id);
   const fallback = defaultId && supported.includes(defaultId) ? defaultId :
     supported.includes("medium") ? "medium" : supported.at(0) ?? null;
-  const start = prior ?? fallback;
+  let start = prior ?? fallback;
+  const lowQuota = quotaPct != null && quotaPct < 10;
+  if (adaptive && !prior && lowQuota) {
+    const ceiling = Math.min(levels.indexOf("medium"), levels.indexOf(fallback ?? ""));
+    start = supported.filter(level => levels.indexOf(level) <= ceiling).at(-1) ?? null;
+    if (!start) throw new Error("额度低于 10%，未找到可用的 Medium 或更低档位，请明确绑定预设或等待额度恢复");
+    reasons.push("额度低于 10%，默认最高 Medium");
+  }
   let effort = adaptive ? start : base;
   if (adaptive && !prior && start) reasons.push("预设未指定，采用可用档位 " + start);
   if (initial || raising) {
@@ -164,8 +185,9 @@ export async function routeSlot(
     const target = task.complexity === "critical" ? "xhigh" : "high";
     const next = raising ? higher[0] : higher.filter(level => levels.indexOf(level) <= levels.indexOf(target)).at(-1);
     if (index < 0 || !supported.length) reasons.push("档位能力未知，保持原档");
-    else if (next && quotaPct != null && quotaPct < 10) reasons.push("额度低于 10%，保持原档");
-    else if (next) {
+    else if (next && lowQuota) {
+      if (prior) reasons.push("额度低于 10%，保持原档");
+    } else if (next) {
       effort = next;
       reasons.push((raising ? "推理缺陷返工 " : "按复杂度 ") + start + " → " + next);
     } else if (raising || index < levels.indexOf(target)) reasons.push("已达可用档位上限");

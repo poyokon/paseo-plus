@@ -1617,8 +1617,8 @@ test("3-slot Settings Screen distinguishes adaptive routing from fixed dual-mode
 
   tree = renderSettings();
   assert.ok(
-    collectText(tree).includes("写代码和把关目前是同一个模型（主程开发）"),
-    `Expected single-model warning after binding reviewer=builder, text=${collectText(tree)}`,
+    collectText(tree).includes("复核不能使用编码岗位"),
+    `Expected an independent review warning after binding reviewer=builder, text=${collectText(tree)}`,
   );
 });
 

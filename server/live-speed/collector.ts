@@ -342,6 +342,7 @@ async function readPersistedState(filePath: string): Promise<PersistedLiveSpeed 
 }
 
 export interface RegisterLiveSpeedOptions {
+  writeState?: (path: string, data: PersistedLiveSpeed) => Promise<void>;
   onLiveTiming?: (entry: LiveTimingEntry) => void;
   onActivity?: () => void;
 }
@@ -367,6 +368,7 @@ export function registerLiveSpeed(
 
   let disposed = false;
   let dirty = false;
+  let pendingWrite = Promise.resolve();
   let persistTimer: ReturnType<typeof setTimeout> | null = null;
   let broadcastTimer: ReturnType<typeof setTimeout> | null = null;
   let broadcastMode: PollMode | null = null;
@@ -498,14 +500,18 @@ export function registerLiveSpeed(
     }, PERSIST_DEBOUNCE_MS);
   }
 
-  async function flushPersist(): Promise<void> {
-    if (!dirty) return;
-    dirty = false;
-    try {
-      await writeJsonAtomic(stateFile, ledger.exportState(Date.now()));
-    } catch (error) {
-      console.warn("[live-speed] failed to persist state:", error);
-    }
+  function flushPersist(): Promise<void> {
+    pendingWrite = pendingWrite.then(async () => {
+      if (!dirty) return;
+      dirty = false;
+      try {
+        await (options.writeState ?? writeJsonAtomic)(stateFile, ledger.exportState(Date.now()));
+      } catch (error) {
+        dirty = true;
+        console.warn("[live-speed] failed to persist state:", error);
+      }
+    });
+    return pendingWrite;
   }
 
   function hasAnyRunning(): boolean {
