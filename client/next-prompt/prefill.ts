@@ -6,6 +6,14 @@ export type NullableString = string | null;
 export interface PrefillComposerTarget {
   readonly prompt: string;
   setPrompt(text: string): void;
+  insertText?(text: string): void;
+  focus?(options?: { selection: { start: number; end: number } }): Promise<void>;
+}
+
+export interface ComposerInput {
+  read(): string | undefined;
+  sync(previous: string, next: string): void;
+  focus(): void;
 }
 
 export interface AgentPrefillState {
@@ -14,192 +22,159 @@ export interface AgentPrefillState {
   lastFilledPrompt: NullableString;
 }
 
-export function createPrefillState(): AgentPrefillState {
-  return {
-    appliedUpdatedAt: null,
-    activeIndex: 0,
-    lastFilledPrompt: null,
-  };
-}
-
-export function canReplaceComposerPrompt(
-  composerPrompt: string,
-  lastFilledPrompt: NullableString,
-): boolean {
-  return (
-    composerPrompt.trim().length === 0 ||
-    (lastFilledPrompt !== null && composerPrompt === lastFilledPrompt)
-  );
-}
-
-export function clearUnmodifiedPrefill(
-  prefill: AgentPrefillState | undefined,
-  composer: PrefillComposerTarget | undefined,
-): boolean {
-  if (!prefill) {
-    return false;
-  }
-
-  let cleared = false;
-  if (
-    prefill.lastFilledPrompt !== null &&
-    composer !== undefined &&
-    composer.prompt === prefill.lastFilledPrompt
-  ) {
-    composer.setPrompt("");
-    cleared = true;
-  }
-
-  prefill.lastFilledPrompt = null;
-  prefill.activeIndex = 0;
-  return cleared;
-}
-
-export function applyReadyPrefill(
-  prefill: AgentPrefillState,
-  state: Pick<AgentSuggestionState, "updatedAt" | "suggestions">,
-  autoFillEmptyComposer: boolean,
-  composer: PrefillComposerTarget | undefined,
-): boolean {
-  if (prefill.appliedUpdatedAt === state.updatedAt) {
-    if (prefill.activeIndex >= state.suggestions.length) {
-      prefill.activeIndex = 0;
-    }
-    return false;
-  }
-
-  const previousFilledPrompt = prefill.lastFilledPrompt;
-  prefill.appliedUpdatedAt = state.updatedAt;
-  prefill.activeIndex = 0;
-  prefill.lastFilledPrompt = null;
-
-  const firstPrompt = state.suggestions[0]?.prompt;
-  if (
-    autoFillEmptyComposer &&
-    composer !== undefined &&
-    firstPrompt !== undefined &&
-    canReplaceComposerPrompt(composer.prompt, previousFilledPrompt)
-  ) {
-    composer.setPrompt(firstPrompt);
-    prefill.activeIndex = 0;
-    prefill.lastFilledPrompt = firstPrompt;
-    return true;
-  }
-
-  if (
-    !autoFillEmptyComposer &&
-    previousFilledPrompt !== null &&
-    composer !== undefined &&
-    composer.prompt === previousFilledPrompt
-  ) {
-    composer.setPrompt("");
-  }
-
-  return false;
-}
-
-export function cyclePrefillSuggestion(
-  prefill: AgentPrefillState,
-  suggestions: readonly PromptSuggestion[],
-  composer: PrefillComposerTarget | undefined,
-): "cycled" | "detached" | "noop" {
-  if (suggestions.length < 2) {
-    return "noop";
-  }
-
-  if (
-    composer === undefined ||
-    !canReplaceComposerPrompt(composer.prompt, prefill.lastFilledPrompt)
-  ) {
-    prefill.lastFilledPrompt = null;
-    prefill.activeIndex = 0;
-    return "detached";
-  }
-
-  const nextIndex = (prefill.activeIndex + 1) % suggestions.length;
-  const nextPrompt = suggestions[nextIndex].prompt;
-  composer.setPrompt(nextPrompt);
-  prefill.activeIndex = nextIndex;
-  prefill.lastFilledPrompt = nextPrompt;
-  return "cycled";
-}
+type Batch = Pick<AgentSuggestionState, "agentId" | "status" | "updatedAt" | "suggestions">;
+type WriteResult = "written" | "detached" | "failed";
 
 export function createPrefillController(
   getComposer: (agentId: AgentId) => PrefillComposerTarget | undefined,
+  getInput?: (composer: PrefillComposerTarget) => ComposerInput | undefined,
 ) {
   const states = new Map<AgentId, AgentPrefillState>();
-
-  const get = (agentId: AgentId): AgentPrefillState | undefined => states.get(agentId);
+  const get = (agentId: AgentId) => states.get(agentId);
 
   const ensure = (agentId: AgentId): AgentPrefillState => {
-    const existing = states.get(agentId);
-    if (existing) {
-      return existing;
-    }
-    const created = createPrefillState();
+    const existing = get(agentId);
+    if (existing) return existing;
+    const created = { appliedUpdatedAt: null, activeIndex: 0, lastFilledPrompt: null };
     states.set(agentId, created);
     return created;
   };
 
-  const clearAndReset = (agentId: AgentId): boolean =>
-    clearUnmodifiedPrefill(states.get(agentId), getComposer(agentId));
-
   const resetFieldsOnly = (agentId: AgentId): void => {
-    const existing = states.get(agentId);
-    if (!existing) {
-      return;
-    }
+    const existing = get(agentId);
+    if (!existing) return;
     existing.lastFilledPrompt = null;
     existing.activeIndex = 0;
   };
 
-  const handleState = (
-    state: Pick<AgentSuggestionState, "agentId" | "status" | "updatedAt" | "suggestions">,
-    autoFillEmptyComposer: boolean,
-  ): "cleared" | "ready" => {
-    if (
-      state.status === "idle" ||
-      state.status === "error" ||
-      state.status === "loading" ||
-      (state.status === "ready" && state.suggestions.length === 0)
-    ) {
-      const existing = states.get(state.agentId);
-      clearUnmodifiedPrefill(existing, getComposer(state.agentId));
-      if (existing && state.status !== "ready") {
-        existing.appliedUpdatedAt = null;
+  const write = (
+    agentId: AgentId,
+    text: string,
+    action: "auto" | "cycle" | "clear" | "select",
+    beforeFocus?: () => void,
+  ): WriteResult => {
+    const expected = get(agentId)?.lastFilledPrompt;
+    let input: ComposerInput | undefined;
+    let current: PrefillComposerTarget | undefined;
+    let insert = false;
+    try {
+      const composer = getComposer(agentId);
+      if (!composer) return "failed";
+      const previous = composer.prompt;
+      input = getInput?.(composer);
+      if (getInput && input?.read() !== previous) return "failed";
+
+      const allowEmpty = action === "auto" || action === "select";
+      if (previous !== expected && !(allowEmpty && previous === "")) {
+        if (action !== "select") return "detached";
+        insert = true;
       }
+      if (insert) {
+        if (!composer.insertText) return "failed";
+        composer.insertText(text);
+      } else {
+        composer.setPrompt(text);
+      }
+
+      current = getComposer(agentId);
+      if (!current) return "failed";
+      const next = insert ? current.prompt : text;
+      if (insert && (next === previous || !next.includes(text))) return "failed";
+      if (current.prompt !== next && current.prompt !== previous) return "failed";
+      if (input && previous !== next && input.read() === previous) {
+        input.sync(previous, next);
+        current = getComposer(agentId);
+      }
+      if (current?.prompt !== next || (input && input.read() !== next)) return "failed";
+    } catch {
+      return "failed";
+    }
+
+    if (action === "select" || action === "cycle") {
+      beforeFocus?.();
+      try {
+        if (input) input.focus();
+        else {
+          const selection = { start: text.length, end: text.length };
+          void current.focus?.(insert ? undefined : { selection }).catch(() => undefined);
+        }
+      } catch {
+      }
+    }
+    return "written";
+  };
+
+  const clearAndReset = (agentId: AgentId): boolean => {
+    if (get(agentId)?.lastFilledPrompt == null) return false;
+    const result = write(agentId, "", "clear");
+    if (result !== "failed") resetFieldsOnly(agentId);
+    return result === "written";
+  };
+
+  const handleState = (state: Batch, autoFillEmptyComposer: boolean): "cleared" | "ready" => {
+    const { agentId, updatedAt, suggestions } = state;
+    const first = suggestions[0];
+    if (state.status !== "ready" || !first) {
+      clearAndReset(agentId);
+      const existing = get(agentId);
+      if (existing) existing.appliedUpdatedAt = null;
       return "cleared";
     }
 
-    const prefill = ensure(state.agentId);
-    applyReadyPrefill(prefill, state, autoFillEmptyComposer, getComposer(state.agentId));
+    const prefill = ensure(agentId);
+    if (prefill.appliedUpdatedAt === updatedAt) return "ready";
+    if (!autoFillEmptyComposer) {
+      clearAndReset(agentId);
+      if (prefill.lastFilledPrompt === null) prefill.appliedUpdatedAt = updatedAt;
+      return "ready";
+    }
+
+    const result = write(agentId, first.prompt, "auto");
+    if (result !== "failed") {
+      prefill.appliedUpdatedAt = updatedAt;
+      prefill.activeIndex = 0;
+      prefill.lastFilledPrompt = result === "written" ? first.prompt : null;
+    }
     return "ready";
   };
 
   const pruneRemoved = (activeIds: ReadonlySet<AgentId>): void => {
-    for (const agentId of Array.from(states.keys())) {
+    for (const agentId of states.keys()) {
       if (!activeIds.has(agentId)) {
-        clearUnmodifiedPrefill(states.get(agentId), getComposer(agentId));
+        clearAndReset(agentId);
         states.delete(agentId);
       }
     }
   };
 
-  const cycle = (agentId: AgentId, suggestions: readonly PromptSuggestion[]) =>
-    cyclePrefillSuggestion(ensure(agentId), suggestions, getComposer(agentId));
+  const cycle = (agentId: AgentId, suggestions: readonly PromptSuggestion[]) => {
+    const prefill = get(agentId);
+    if (suggestions.length < 2 || prefill?.lastFilledPrompt == null) return "noop";
+    const nextIndex = (prefill.activeIndex + 1) % suggestions.length;
+    const nextPrompt = suggestions[nextIndex].prompt;
+    const result = write(agentId, nextPrompt, "cycle");
+    if (result === "detached") resetFieldsOnly(agentId);
+    if (result !== "written") return result;
+    prefill.activeIndex = nextIndex;
+    prefill.lastFilledPrompt = nextPrompt;
+    return "cycled";
+  };
 
-  const dispose = (): void => {
-    states.clear();
+  const select = (agentId: AgentId, prompt: string, beforeFocus?: () => void): boolean => {
+    return write(agentId, prompt, "select", () => {
+      resetFieldsOnly(agentId);
+      beforeFocus?.();
+    }) === "written";
   };
 
   return {
     get,
-    ensure,
     clearAndReset,
     resetFieldsOnly,
     handleState,
     pruneRemoved,
     cycle,
-    dispose,
+    select,
+    dispose: () => states.clear(),
   };
 }
