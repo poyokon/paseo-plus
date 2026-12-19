@@ -1535,6 +1535,15 @@ export interface TokenLogScanResult {
   changed: boolean;
 }
 
+export interface CompletedArchive {
+  fileId: string;
+  size: number;
+}
+
+interface CompletedArchiveEntry extends CompletedArchive {
+  stem?: string;
+}
+
 export interface TokenLogIngesterState {
   version: 1;
   files: Array<Omit<Cursor, "parserState"> & {
@@ -1542,7 +1551,12 @@ export interface TokenLogIngesterState {
       open?: (Omit<NativeLogCall, "cwd"> & { cwd?: string }) | null;
     };
   }>;
+  completedArchives?: CompletedArchive[];
   claudeCalls: ParsedTokenCall[];
+}
+
+function isImmutableArchivePath(path: string): boolean {
+  return path.endsWith(".zst");
 }
 
 function budget(value: number | undefined, fallback: number): number {
@@ -1564,6 +1578,7 @@ export class TokenLogIngester {
   private readonly reader = new LogScanner();
   private readonly agyParents = new AntigravityParentIndex();
   private files = new Map<string, Cursor>();
+  private completedArchives = new Map<string, CompletedArchiveEntry>();
   private claudeCalls = new Map<string, ParsedTokenCall>();
   private queue: Promise<void> = Promise.resolve();
   private lastCoverage = "";
@@ -1573,6 +1588,10 @@ export class TokenLogIngester {
   }
 
   exportState(): TokenLogIngesterState {
+    const completedArchives: CompletedArchive[] = [];
+    for (const archive of this.completedArchives.values()) {
+      completedArchives.push({ fileId: archive.fileId, size: archive.size });
+    }
     return {
       version: 1,
       files: Array.from(this.files.values(), (file) => {
@@ -1606,6 +1625,7 @@ export class TokenLogIngester {
           },
         };
       }),
+      ...(completedArchives.length > 0 ? { completedArchives } : {}),
       claudeCalls: structuredClone([...this.claudeCalls.values()]),
     };
   }
@@ -1613,28 +1633,61 @@ export class TokenLogIngester {
   importState(snapshot: unknown): void {
     const state = snapshot as Partial<TokenLogIngesterState> | null;
     if (state?.version !== 1 || !Array.isArray(state.files) || !Array.isArray(state.claudeCalls)) return;
-    const files = state.files.filter((file) =>
-      file && typeof file.path === "string" && typeof file.fileId === "string" &&
-      Number.isSafeInteger(file.offset) && file.offset >= 0 && file.offset <= file.size &&
-      file.parserState?.source === file.source);
-    this.files = new Map(structuredClone(files).map((snapshot): [string, Cursor] => {
+    const nextFiles = new Map<string, Cursor>();
+    const nextArchives = new Map<string, CompletedArchiveEntry>();
+    if (Array.isArray(state.completedArchives)) {
+      for (const archive of state.completedArchives) {
+        if (
+          archive &&
+          typeof archive.fileId === "string" &&
+          archive.fileId.length > 0 &&
+          Number.isSafeInteger(archive.size) &&
+          archive.size >= 0
+        ) {
+          nextArchives.set(archive.fileId, { fileId: archive.fileId, size: archive.size });
+        }
+      }
+    }
+    for (const entry of state.files) {
+      if (
+        !entry ||
+        typeof entry.path !== "string" ||
+        typeof entry.fileId !== "string" ||
+        !Number.isSafeInteger(entry.offset) ||
+        entry.offset < 0 ||
+        entry.offset > entry.size ||
+        entry.parserState?.source !== entry.source
+      ) {
+        continue;
+      }
+      if (isImmutableArchivePath(entry.path) && entry.offset >= entry.size) {
+        nextArchives.set(entry.fileId, {
+          fileId: entry.fileId,
+          size: entry.size,
+          stem: codexLogicalStem(entry.path),
+        });
+        continue;
+      }
+      const cloned = structuredClone(entry);
       const file: Cursor = {
-        ...snapshot,
+        ...cloned,
         parserState: {
-          ...createTokenParserState(snapshot.source, snapshot.path),
+          ...createTokenParserState(cloned.source, cloned.path),
           agyLeadingSystem: undefined,
           parentSessionId: null,
-          ...snapshot.parserState,
-          open: snapshot.parserState.open
-            ? { ...snapshot.parserState.open, cwd: snapshot.parserState.open.cwd ?? snapshot.parserState.cwd ?? "" }
+          ...cloned.parserState,
+          open: cloned.parserState.open
+            ? { ...cloned.parserState.open, cwd: cloned.parserState.open.cwd ?? cloned.parserState.cwd ?? "" }
             : null,
         },
       };
       const opencodeCursor = sanitizeOpenCodeWatermark(file.opencodeCursor);
       if (opencodeCursor) file.opencodeCursor = opencodeCursor;
       else delete file.opencodeCursor;
-      return [fileKey(file), file];
-    }));
+      nextFiles.set(fileKey(file), file);
+    }
+    this.files = nextFiles;
+    this.completedArchives = nextArchives;
     this.claudeCalls = new Map(structuredClone(state.claudeCalls).filter((call) =>
       call?.source === "claude" && typeof call.key === "string").map((call) => [call.key, call]));
   }
@@ -1650,12 +1703,14 @@ export class TokenLogIngester {
     const maxBytes = budget(options.maxBytesPerBatch, 8 * 1024 * 1024);
     const roots: TokenRootCoverage[] = [];
     const discovered = new Map<string, { file: LogFile; coverage: TokenRootCoverage }>();
+    const discoveredArchiveIds = new Set<string>();
     for (const root of this.roots) {
       const { files, coverage } = await scanLogRoot(root, { compressed: true });
       roots.push(coverage);
       for (const file of files) {
         const key = fileKey(file);
         if (!discovered.has(key)) discovered.set(key, { file, coverage });
+        if (isImmutableArchivePath(file.path)) discoveredArchiveIds.add(file.fileId);
       }
     }
     const agyRoots = this.roots.filter((r) => r.source === "antigravity").map((r) => r.path);
@@ -1671,6 +1726,12 @@ export class TokenLogIngester {
       status: "scanning", files: ordered.length, filesDone: 0, bytes: 0, bytesDone: 0,
     };
 
+    const seenArchiveIds = new Set<string>();
+    const archiveByStem = new Map<string, CompletedArchiveEntry>();
+    for (const archive of this.completedArchives.values()) {
+      if (archive.stem) archiveByStem.set(archive.stem, archive);
+    }
+
     const codexByStem = new Map<string, { key: string; cursor: Cursor }>();
     for (const [existingKey, existingCursor] of this.files) {
       if (existingCursor.source !== "codex") continue;
@@ -1684,32 +1745,74 @@ export class TokenLogIngester {
     }
 
     for (const { file, coverage } of ordered) {
+      const isArchive = isImmutableArchivePath(file.path);
+      if (isArchive) {
+        const completed = this.completedArchives.get(file.fileId);
+        if (completed && completed.size === file.size) {
+          if (!completed.stem) completed.stem = codexLogicalStem(file.path);
+          seenArchiveIds.add(file.fileId);
+          backfill.bytes += file.size;
+          backfill.bytesDone += file.size;
+          backfill.filesDone++;
+          continue;
+        }
+        if (completed) {
+          this.completedArchives.delete(file.fileId);
+          changed = true;
+        }
+        const stem = codexLogicalStem(file.path);
+        if (file.size === 0) {
+          const entry: CompletedArchiveEntry = { fileId: file.fileId, size: 0, stem };
+          this.completedArchives.set(file.fileId, entry);
+          archiveByStem.set(stem, entry);
+          seenArchiveIds.add(file.fileId);
+          changed = true;
+          backfill.filesDone++;
+          continue;
+        }
+        const rawMatch = file.source === "codex" ? codexByStem.get(stem) : undefined;
+        if (
+          rawMatch &&
+          rawMatch.cursor.offset >= rawMatch.cursor.size &&
+          rawMatch.cursor.size > 0 &&
+          !isImmutableArchivePath(rawMatch.cursor.path)
+        ) {
+          const entry: CompletedArchiveEntry = { fileId: file.fileId, size: file.size, stem };
+          this.completedArchives.set(file.fileId, entry);
+          archiveByStem.set(stem, entry);
+          seenArchiveIds.add(file.fileId);
+          if (!discovered.has(rawMatch.key)) this.files.delete(rawMatch.key);
+          changed = true;
+          backfill.bytes += file.size;
+          backfill.bytesDone += file.size;
+          backfill.filesDone++;
+          continue;
+        }
+        const archivedMatch = archiveByStem.get(stem);
+        if (archivedMatch && archivedMatch.size === file.size) {
+          const entry: CompletedArchiveEntry = { fileId: file.fileId, size: file.size, stem };
+          this.completedArchives.set(file.fileId, entry);
+          archiveByStem.set(stem, entry);
+          seenArchiveIds.add(file.fileId);
+          if (archivedMatch.fileId !== file.fileId && !discoveredArchiveIds.has(archivedMatch.fileId)) {
+            this.completedArchives.delete(archivedMatch.fileId);
+          }
+          changed = true;
+          backfill.bytes += file.size;
+          backfill.bytesDone += file.size;
+          backfill.filesDone++;
+          continue;
+        }
+      }
       const key = fileKey(file);
       let cursor = this.files.get(key);
-      if (!cursor && file.source === "codex") {
+      if (!cursor && file.source === "codex" && !isArchive) {
         const stem = codexLogicalStem(file.path);
         const match = codexByStem.get(stem);
         if (match) {
           const prev = match.cursor;
           if (
-            file.path.endsWith(".zst") &&
-            prev.offset >= prev.size &&
-            prev.size > 0 &&
-            (!prev.path.endsWith(".zst") || (file.path !== prev.path && file.size === prev.size))
-          ) {
-            cursor = {
-              ...prev,
-              ...file,
-              offset: file.size,
-              partial: null,
-            };
-            this.files.set(key, cursor);
-            if (!discovered.has(match.key)) this.files.delete(match.key);
-            codexByStem.set(stem, { key, cursor });
-            changed = true;
-          } else if (
-            !file.path.endsWith(".zst") &&
-            !prev.path.endsWith(".zst") &&
+            !isImmutableArchivePath(prev.path) &&
             file.path !== prev.path &&
             prev.offset > 0 &&
             file.size >= prev.offset
@@ -1819,6 +1922,15 @@ export class TokenLogIngester {
         const consumed = cursor.offset - offset;
         readBytes += consumed;
         changed ||= consumed > 0;
+        if (isArchive && cursor.offset >= file.size) {
+          this.files.delete(key);
+          const stem = codexLogicalStem(file.path);
+          const entry: CompletedArchiveEntry = { fileId: file.fileId, size: file.size, stem };
+          this.completedArchives.set(file.fileId, entry);
+          archiveByStem.set(stem, entry);
+          seenArchiveIds.add(file.fileId);
+          changed = true;
+        }
       }
       const offset = cursor?.offset ?? 0;
       backfill.bytes += file.size;
@@ -1830,6 +1942,12 @@ export class TokenLogIngester {
       for (const key of this.files.keys()) {
         if (!discovered.has(key)) {
           this.files.delete(key);
+          changed = true;
+        }
+      }
+      for (const fileId of this.completedArchives.keys()) {
+        if (!seenArchiveIds.has(fileId)) {
+          this.completedArchives.delete(fileId);
           changed = true;
         }
       }

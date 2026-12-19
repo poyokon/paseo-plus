@@ -648,10 +648,12 @@ test("recordCheckRun and recordPreview bound history arrays while keeping unique
 
   let manyEvents = makeRun();
   for (let i = 0; i < 210; i += 1) {
-    manyEvents = recordPreview(manyEvents, makePreview({ note: `tick ${i}` }), T4);
+    manyEvents = recordPreview(manyEvents, makePreview({ status: "unavailable", url: null, note: `tick ${i}` }), T4);
   }
-  assert.equal(manyEvents.events.length, 200);
-  assert.equal(new Set(manyEvents.events.map((event) => event.id)).size, 200);
+  assert.equal(manyEvents.events.length, 50);
+  assert.equal(new Set(manyEvents.events.map((event) => event.id)).size, 50);
+  assert.match(manyEvents.events[0]?.detail ?? "", /tick 160/);
+  assert.match(manyEvents.events.at(-1)?.detail ?? "", /tick 209/);
 });
 
 test("FactoryStore persists atomically, retains active runs over terminal ones, and guards corrupt files", async (t) => {
@@ -713,6 +715,65 @@ test("FactoryStore persists atomically, retains active runs over terminal ones, 
       }
     }
   }
+});
+
+test("FactoryStore skips redundant disk reads across consecutive saves while detecting external changes", async (t) => {
+  const dir = await makeTempDir(t);
+  const runsPath = join(dir, "factory-runs.json");
+  let readCount = 0;
+  const countingReadFile = ((...args: Parameters<typeof readFile>) => {
+    readCount += 1;
+    return readFile(...args);
+  }) as typeof readFile;
+
+  const store = new FactoryStore(runsPath, { readFile: countingReadFile });
+  const run1 = makeRun({ id: "cache-1" });
+  const run2 = recordProgress(run1, "host", "tick", "step 1", T1);
+  const run3 = recordProgress(run2, "host", "tick", "step 2", T2);
+
+  assert.deepEqual(await store.load(), []);
+  assert.equal(readCount, 0);
+
+  await store.save([run1]);
+  await store.assertWritable();
+  await store.save([run2]);
+  await store.assertWritable();
+  await store.save([run3]);
+  assert.equal(readCount, 0, "consecutive saves from the same store must not re-read from disk");
+
+  const loaded1 = await store.load();
+  assert.equal(readCount, 1);
+  assert.equal(loaded1[0]?.revision, run3.revision);
+
+  loaded1[0]!.title = "mutated-by-caller";
+  const loaded2 = await store.load();
+  assert.equal(readCount, 1, "repeated load on unchanged file should use cache");
+  assert.equal(loaded2[0]?.title, run3.title, "cached runs must be cloned on return");
+
+  await store.assertWritable();
+  await store.save([run3]);
+  assert.equal(readCount, 1, "save after cached load must not re-read from disk");
+
+  const externalStore = new FactoryStore(runsPath);
+  const run4 = recordProgress(run3, "host", "external", "written externally", T3);
+  await externalStore.save([run4]);
+
+  const loadedAfterExternal = await store.load();
+  assert.equal(readCount, 2, "external atomic write must invalidate cache");
+  assert.equal(loadedAfterExternal[0]?.revision, run4.revision);
+
+  const corrupt = '[{"id":';
+  await writeFile(runsPath, corrupt);
+  await assert.rejects(store.save([run4]), /已暂停覆盖写入/);
+  assert.equal(readCount, 3, "external corruption must trigger re-read and block overwrite");
+  assert.equal(await readFile(runsPath, "utf8"), corrupt);
+
+  await rm(runsPath);
+  assert.deepEqual(await store.load(), []);
+  assert.equal(store.storageWarning, null);
+  assert.equal(readCount, 3, "deleted file detected via stat without readFile");
+  await store.save([run4]);
+  assert.equal(readCount, 3);
 });
 
 test("recordReview enforces Vacuously True guard when checkRuns is empty and recordProgress records live events", () => {

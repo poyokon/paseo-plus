@@ -2086,7 +2086,7 @@ export class FactoryRunner {
   }
 
   private needsRemoteReconciliation(run: FactoryRun): boolean {
-    return run.phase === "review" && Boolean(run.remoteDelivery?.length);
+    return run.phase === "review" && !run.archivedAt && Boolean(run.remoteDelivery?.length);
   }
 
   private async reconcileDeliveryRun(run: FactoryRun, mode: "startup" | "action" = "action"): Promise<FactoryRun> {
@@ -2120,15 +2120,24 @@ export class FactoryRunner {
           throw new Error("远端结果与已保存的合并回执冲突");
         }
         if (previous?.prNumber === pr.prNumber && previous.merged === pr.merged &&
-            previous.commitSha === intent.headSha && previous.mergeCommitSha === pr.mergeCommitSha) continue;
+            previous.commitSha === intent.headSha && previous.mergeCommitSha === pr.mergeCommitSha &&
+            (!pr.merged || previous.prState === "merged")) continue;
         if (previous?.prNumber === pr.prNumber && !pr.merged && previous.commitSha === null) continue;
+        const nowIso = this.now();
         const receipt: FactoryDelivery = {
           mode: "push-pr", ...pr, prPlatform: intent.platform, commitSha: intent.headSha,
           targetBranch: intent.targetBranch, worktreeCleaned: previous?.worktreeCleaned ?? false,
           workspaceArchived: previous?.workspaceArchived, remoteBranchDeleted: previous?.remoteBranchDeleted,
           previewReleased: previous?.previewReleased,
+          ...(pr.merged
+            ? {
+                prState: "merged" as const,
+                prMergedBy: previous?.prMergedBy ?? ("external" as const),
+                prCheckedAt: nowIso,
+              }
+            : {}),
           summary: pr.merged ? `已对账：PR #${pr.prNumber} 已合并` : `已对账：PR #${pr.prNumber} 仍开放`,
-          at: this.now(),
+          at: nowIso,
         };
         receipt.cleanup = previous?.cleanup;
         next = this.applyRemoteDeliveryReceipt(next, receipt, isMultiRepoRun(run) ? intent.projectId : undefined);
@@ -3555,6 +3564,7 @@ export class FactoryRunner {
     pollSignal?: AbortSignal,
   ): Promise<FactorySyncPrStatusResult> {
     if (paseo) this.bindPaseo(paseo);
+    await this.ensureLoaded();
     const snapshot = this.requireRun(input.runId);
     if (snapshot.executionKind !== "git-code") {
       throw new Error("非 Git 任务无需刷新 PR 状态");

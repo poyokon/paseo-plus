@@ -363,10 +363,11 @@ test("portion is additive across shared boundaries and includes calls ending now
   assert.equal(portion(timed, at, mid) + portion(timed, mid, now), 7);
 });
 
-test("native polling waits for a newline, preserves split UTF-8 and follows archived rollouts", async (t) => {
+test("native polling waits for a newline, preserves split UTF-8, follows moved rollouts, and skips archived_sessions", async (t) => {
   const { NativeLogTailer } = await import("../live-speed/native-logs");
   const home = await fixture(t);
   const path = join(home, "sessions/rollout-thread.jsonl");
+  const moved = join(home, "sessions/moved/rollout-thread.jsonl");
   const archived = join(home, "archived_sessions/rollout-thread.jsonl");
   const head = Buffer.from(lines(codex("session_meta", 0, { id: "thread", cwd: "/中文" })));
   const split = head.indexOf(Buffer.from("中")) + 1;
@@ -374,7 +375,10 @@ test("native polling waits for a newline, preserves split UTF-8 and follows arch
   await appendFile(path, head.subarray(0, split));
   const calls: Array<[string, number, string | undefined]> = [];
   const tailer = new NativeLogTailer({
-    roots: [{ source: "codex", path: dirname(path) }, { source: "codex", path: dirname(archived) }],
+    roots: [
+      { source: "codex", path: dirname(path) },
+      { source: "codex", path: dirname(archived) },
+    ],
     onCall: (call, previous) => calls.push([call.cwd, call.at, previous?.key]),
     now: () => Date.now(),
   });
@@ -385,14 +389,19 @@ test("native polling waits for a newline, preserves split UTF-8 and follows arch
   assert.equal(await tailer.poll(false), true);
   assert.deepEqual(calls, [["/中文", at + 150, undefined]]);
 
-  await mkdir(dirname(archived));
-  await rename(path, archived);
-  await appendFile(archived, lines(legacyPair));
+  await mkdir(dirname(moved), { recursive: true });
+  await rename(path, moved);
+  await appendFile(moved, lines(legacyPair));
   assert.equal(await tailer.poll(true), true);
   assert.equal(calls.length, 2);
   assert.deepEqual(calls[1]?.slice(0, 2), ["/中文", at + 1_000]);
   assert.ok(calls[1]?.[2]);
   assert.equal(await tailer.poll(true), false);
+
+  await mkdir(dirname(archived), { recursive: true });
+  await writeFile(archived, lines(codex("session_meta", 0, { id: "archived-thread", cwd: "/中文" }), nativeRecord));
+  assert.equal(await tailer.poll(true), false);
+  assert.equal(calls.length, 2);
 });
 
 test("Codex ingests .jsonl.zst archives, extracts session UUID, skips them in live tailer, and tolerates corrupt zst", async (t) => {
@@ -859,7 +868,10 @@ test("Codex .jsonl to .jsonl.zst compression and cross-device moves carry cursor
   assert.equal(afterCompress.replacedKeys.length, 0);
   assert.equal(afterCompress.backfill.status, "complete");
   assert.equal(afterCompress.backfill.filesDone, 1);
-  assert.equal(ingester2.exportState().files[0]?.path, zstPath);
+  const stateAfterCompress = ingester2.exportState();
+  assert.equal(stateAfterCompress.files.length, 0);
+  assert.equal(stateAfterCompress.completedArchives?.length, 1);
+  const firstArchiveId = stateAfterCompress.completedArchives![0]!.fileId;
 
   // Simulate cross-device copy to archived_sessions (new inode, same logical stem & size).
   await mkdir(dirname(archivedZstPath), { recursive: true });
@@ -868,7 +880,10 @@ test("Codex .jsonl to .jsonl.zst compression and cross-device moves carry cursor
   const afterArchiveCopy = await ingester2.scanStep();
   assert.equal(afterArchiveCopy.calls.length, 0);
   assert.equal(afterArchiveCopy.backfill.filesDone, 1);
-  assert.equal(ingester2.exportState().files[0]?.path, archivedZstPath);
+  const stateAfterCopy = ingester2.exportState();
+  assert.equal(stateAfterCopy.files.length, 0);
+  assert.equal(stateAfterCopy.completedArchives?.length, 1);
+  assert.notEqual(stateAfterCopy.completedArchives![0]!.fileId, firstArchiveId);
 
   // Simulate cross-device copy of an uncompressed .jsonl with newly appended turn.
   const uuid2 = "01a258f9-4d48-76a3-a94c-5ac759ddebc2";
@@ -1039,4 +1054,84 @@ test("Antigravity includes CHECKPOINT and CANCELED usage while keeping live-spee
   parseAntigravityNativeLine(row({ type: "GENERIC", status: "DONE", created_at: time(9_000), step_index: 15 }), standaloneState, (c) => standaloneEmitted.push({ key: c.key, start: c.start }));
   assert.deepEqual(standaloneEmitted, [{ key: "agy:c2:12", start: null }]);
   assert.equal(standaloneState.open, null);
+});
+
+test("completed immutable .zst archives persist minimal { fileId, size }, fast-skip on incremental scans, and migrate legacy cursors", async (t) => {
+  const { LogScanner, statLogFile } = await import("./parsers");
+  const home = await fixture(t);
+  const roots = discoverTokenLogRoots({ CODEX_HOME: home }, home).filter(({ source }) => source === "codex");
+  const uuid = "01a258f9-4d48-76a3-a94c-5ac759ddebf9";
+  const zstPath = join(home, `archived_sessions/rollout-2026-12-09T14-41-18-${uuid}.jsonl.zst`);
+  const payload = lines(
+    codex("session_meta", 0, { id: uuid, cwd: "/repo" }),
+    codex("turn_context", 0, { cwd: "/repo", model: "gpt-6.3-astra" }),
+    codex("event_msg", 50, { type: "user_message" }),
+    nativeRecord,
+    legacyPair,
+  );
+  await mkdir(dirname(zstPath), { recursive: true });
+  await writeFile(zstPath, zstdCompressSync(Buffer.from(payload, "utf8")));
+  const info = (await statLogFile(zstPath, "codex"))!;
+
+  const ingester1 = new TokenLogIngester({ roots });
+  const first = await ingester1.scanStep();
+  assert.equal(first.calls.length, 1);
+  assert.equal(first.backfill.status, "complete");
+
+  const exported = ingester1.exportState();
+  assert.equal(exported.files.length, 0);
+  assert.deepEqual(exported.completedArchives, [{ fileId: info.fileId, size: info.size }]);
+  assert.equal(JSON.stringify(exported).includes("parserState"), false);
+  assert.equal(JSON.stringify(exported).includes(zstPath), false);
+
+  // Reloading persisted state fast-skips unchanged .zst archives without invoking LogScanner.read, even if mtime changes.
+  const readSpy = t.mock.method(LogScanner.prototype, "read");
+  const ingester2 = new TokenLogIngester({ roots });
+  ingester2.importState(JSON.parse(JSON.stringify(exported)));
+  const futureMtime = new Date(Date.now() + 60_000);
+  await utimes(zstPath, futureMtime, futureMtime);
+  const second = await ingester2.scanStep();
+  assert.equal(second.calls.length, 0);
+  assert.equal(second.backfill.status, "complete");
+  assert.equal(second.backfill.filesDone, 1);
+  assert.equal(readSpy.mock.callCount(), 0);
+  const third = await ingester2.scanStep();
+  assert.equal(third.changed, false);
+  assert.equal(readSpy.mock.callCount(), 0);
+
+  // Backward-compatible import of a legacy cursor entry for a completed .zst promotes it to completedArchives and fast-skips.
+  const legacyState = {
+    version: 1 as const,
+    files: [
+      {
+        ...info,
+        offset: info.size,
+        parserState: createTokenParserState("codex", zstPath),
+        partial: null,
+      },
+    ],
+    claudeCalls: [],
+  };
+  const ingester3 = new TokenLogIngester({ roots });
+  ingester3.importState(legacyState);
+  const migratedExport = ingester3.exportState();
+  assert.equal(migratedExport.files.length, 0);
+  assert.deepEqual(migratedExport.completedArchives, [{ fileId: info.fileId, size: info.size }]);
+  const migratedScan = await ingester3.scanStep();
+  assert.equal(migratedScan.calls.length, 0);
+  assert.equal(migratedScan.backfill.filesDone, 1);
+  assert.equal(readSpy.mock.callCount(), 0);
+
+  // Overwriting the .zst with a different size invalidates the fast-skip and re-parses it.
+  const nextUsage = { ...usage, output_tokens: 77, total_tokens: 192 };
+  const updatedPayload = payload + lines(codex("event_msg", 2_000, {
+    type: "token_count",
+    info: { last_token_usage: nextUsage, total_token_usage: { ...usage, total_tokens: 307 } },
+  }));
+  await writeFile(zstPath, zstdCompressSync(Buffer.from(updatedPayload, "utf8")));
+  const afterRewrite = await ingester3.scanStep();
+  assert.equal(afterRewrite.calls.length, 2);
+  assert.equal(readSpy.mock.callCount(), 1);
+  assert.equal(ingester3.exportState().files.length, 0);
+  assert.equal(ingester3.exportState().completedArchives?.length, 1);
 });

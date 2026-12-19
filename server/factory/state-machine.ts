@@ -33,7 +33,7 @@ import {
   type FactoryStopAt,
 } from "../../shared/factory";
 
-const MAX_EVENTS = 200;
+const MAX_EVENTS = 50;
 const MAX_CHECK_RUNS = 50;
 export const NO_CHECK_RUNS_UNVERIFIED_NOTE = "尚未执行自动验证命令";
 

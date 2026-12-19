@@ -1,4 +1,4 @@
-import { basename } from "node:path";
+import { basename, resolve, sep } from "node:path";
 import { validStart } from "./buckets";
 import {
   AntigravityParentIndex,
@@ -54,6 +54,21 @@ function track(file: LogFile): TrackedFile {
   return { ...file, offset: 0, pending: [], pendingBytes: 0, state: createTokenParserState(file.source, file.path) };
 }
 
+export function isArchivedCodexPath(filePath: string): boolean {
+  return resolve(filePath).split(sep).includes("archived_sessions");
+}
+
+export function filterLiveNativeLogRoots(roots: readonly NativeLogRoot[]): NativeLogRoot[] {
+  return roots.filter((root) => !(root.source === "codex" && isArchivedCodexPath(root.path)));
+}
+
+export function liveNativeLogRoots(
+  home?: string,
+  env?: Readonly<Record<string, string | undefined>>,
+): NativeLogRoot[] {
+  return filterLiveNativeLogRoots(defaultNativeLogRoots(home, env));
+}
+
 export class NativeLogTailer {
   private readonly roots: NativeLogRoot[];
   private readonly files = new Map<string, TrackedFile>();
@@ -74,7 +89,7 @@ export class NativeLogTailer {
     onParentLinks?: (links: readonly NativeParentLink[]) => void;
     onActiveSessions?: (sessions: readonly NativeActiveSession[]) => void;
   }) {
-    this.roots = options.roots ?? defaultNativeLogRoots();
+    this.roots = filterLiveNativeLogRoots(options.roots ?? defaultNativeLogRoots());
     this.now = options.now ?? Date.now;
     this.onCall = options.onCall;
     this.onParentLinks = options.onParentLinks;
@@ -153,10 +168,14 @@ export class NativeLogTailer {
 
     const found = new Map<string, LogFile>();
     for (const root of this.roots) {
+      if (root.source === "codex" && isArchivedCodexPath(root.path)) continue;
       const { files } = await scanLogRoot({ ...root, archived: false }, {
         maxDepth: MAX_SCAN_DEPTH, cutoff: now - FILE_LOOKBACK_MS,
       });
-      for (const file of files) if (!found.has(file.path)) found.set(file.path, file);
+      for (const file of files) {
+        if (file.source === "codex" && isArchivedCodexPath(file.path)) continue;
+        if (!found.has(file.path)) found.set(file.path, file);
+      }
     }
 
     const gone = new Map<string, TrackedFile>();

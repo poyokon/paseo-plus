@@ -13,18 +13,24 @@ import { formatRate } from "./format";
 import { createLiveSpeedPalette } from "./palette";
 
 export function LiveSpeedSidebarItem({ theme, currentScreen, openScreen }: PluginSidebarItemProps) {
-  const [snapshot, setSnapshot] = useState<LiveSpeedSnapshot | null>(null);
+  const [display, setDisplay] = useState({ liveRate: 0, runningCount: 0, waiting: false });
   const subInput = useMemo(() => ({ windowMinutes: 30 as const }), []);
   const handleEvent = useCallback((next: LiveSpeedSnapshot) => {
-    setSnapshot(next);
+    const liveRate = resolveHeadlineRate(next).rate;
+    const runningCount = next.now.activeAgents;
+    const waiting = next.now.waitingAgents > 0;
+    setDisplay((prev) =>
+      prev.liveRate === liveRate && prev.runningCount === runningCount && prev.waiting === waiting
+        ? prev
+        : { liveRate, runningCount, waiting },
+    );
   }, []);
 
   const subState = useSubscription(watchLiveSpeedSubscription, subInput, handleEvent);
 
   const palette = createLiveSpeedPalette(theme);
   const active = currentScreen?.screenId === LIVE_SPEED_SCREEN_ID;
-  const liveRate = resolveHeadlineRate(snapshot).rate;
-  const runningCount = snapshot?.now.activeAgents ?? 0;
+  const { liveRate, runningCount, waiting } = display;
   const accent = palette.accent;
   const warn = palette.warning;
   let trailing = null;
@@ -59,7 +65,7 @@ export function LiveSpeedSidebarItem({ theme, currentScreen, openScreen }: Plugi
           width: 8,
           height: 8,
           borderRadius: 4,
-          backgroundColor: snapshot?.now.waitingAgents ? warn : accent,
+          backgroundColor: waiting ? warn : accent,
         }}
       />
     );

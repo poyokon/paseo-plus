@@ -1,4 +1,4 @@
-import { readFile } from "node:fs/promises";
+import { readFile, stat } from "node:fs/promises";
 import {
   FactoryRunSchema,
   isFactoryActiveStatus,
@@ -7,6 +7,35 @@ import {
 import { pluginDataFile, writeJsonAtomic } from "../data-dir";
 
 const MAX_RETAINED_RUNS = 100;
+
+type FileStamp =
+  | { exists: false }
+  | {
+      exists: true;
+      dev: bigint;
+      ino: bigint;
+      size: bigint;
+      mtimeNs: bigint;
+      ctimeNs: bigint;
+    };
+
+export type FactoryStoreIo = {
+  readFile?: typeof readFile;
+  stat?: typeof stat;
+};
+
+function sameStamp(a: FileStamp | null, b: FileStamp): boolean {
+  if (!a) return false;
+  if (!a.exists && !b.exists) return true;
+  if (!a.exists || !b.exists) return false;
+  return (
+    a.dev === b.dev &&
+    a.ino === b.ino &&
+    a.size === b.size &&
+    a.mtimeNs === b.mtimeNs &&
+    a.ctimeNs === b.ctimeNs
+  );
+}
 
 function runPriority(run: FactoryRun): number {
   if (run.status === "running" || run.status === "needs_input" || run.status === "ready") return 2;
@@ -26,25 +55,98 @@ export function retainRuns(runs: Iterable<FactoryRun>): FactoryRun[] {
 
 export class FactoryStore {
   readonly filePath: string;
+  private readonly readFileImpl: typeof readFile;
+  private readonly statImpl: typeof stat;
   private warning: string | null = null;
+  private cachedStamp: FileStamp | null = null;
+  private cachedWarning: string | null = null;
+  private cachedRuns: FactoryRun[] | null = null;
+  private cacheGeneration = 0;
 
-  constructor(filePath = pluginDataFile("factory-runs.json")) {
+  constructor(filePath = pluginDataFile("factory-runs.json"), io?: FactoryStoreIo) {
     this.filePath = filePath;
+    this.readFileImpl = io?.readFile ?? readFile;
+    this.statImpl = io?.stat ?? stat;
   }
 
   get storageWarning(): string | null {
     return this.warning;
   }
 
+  private clearCache(): void {
+    this.cacheGeneration += 1;
+    this.cachedStamp = null;
+    this.cachedWarning = null;
+    this.cachedRuns = null;
+  }
+
+  private async readStamp(): Promise<FileStamp> {
+    try {
+      const info = await this.statImpl(this.filePath, { bigint: true });
+      return {
+        exists: true,
+        dev: info.dev,
+        ino: info.ino,
+        size: info.size,
+        mtimeNs: info.mtimeNs,
+        ctimeNs: info.ctimeNs,
+      };
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+        return { exists: false };
+      }
+      throw error;
+    }
+  }
+
+  private async readAndCache(): Promise<{ runs: FactoryRun[]; warning: string | null }> {
+    const generation = this.cacheGeneration;
+    const before = await this.readStamp();
+    if (!before.exists) {
+      if (this.cacheGeneration === generation) {
+        this.cachedStamp = before;
+        this.cachedWarning = null;
+        this.cachedRuns = [];
+      }
+      return { runs: [], warning: null };
+    }
+    const result = await this.read();
+    const after = await this.readStamp();
+    if (this.cacheGeneration === generation) {
+      if (sameStamp(before, after)) {
+        this.cachedStamp = after;
+        this.cachedWarning = result.warning;
+        this.cachedRuns = structuredClone(result.runs);
+      } else {
+        this.clearCache();
+      }
+    }
+    return result;
+  }
+
   async assertWritable(): Promise<void> {
     if (this.warning) throw new Error(this.warning);
-    const { warning } = await this.read();
+    const stamp = await this.readStamp();
+    if (sameStamp(this.cachedStamp, stamp)) {
+      if (this.cachedWarning) {
+        this.warning = this.cachedWarning;
+        throw new Error(this.warning);
+      }
+      return;
+    }
+    const { warning } = await this.readAndCache();
     if (warning) this.warning = warning;
     if (this.warning) throw new Error(this.warning);
   }
 
   async load(): Promise<FactoryRun[]> {
-    const { runs, warning } = await this.read();
+    const stamp = await this.readStamp();
+    if (sameStamp(this.cachedStamp, stamp) && this.cachedRuns !== null) {
+      this.warning = this.cachedWarning;
+      const runs = structuredClone(this.cachedRuns);
+      return this.warning ? runs : retainRuns(runs);
+    }
+    const { runs, warning } = await this.readAndCache();
     this.warning = warning;
     return warning ? runs : retainRuns(runs);
   }
@@ -52,7 +154,7 @@ export class FactoryStore {
   private async read(): Promise<{ runs: FactoryRun[]; warning: string | null }> {
     let raw: string;
     try {
-      raw = await readFile(this.filePath, "utf8");
+      raw = await this.readFileImpl(this.filePath, "utf8");
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return { runs: [], warning: null };
       throw error;
@@ -84,7 +186,15 @@ export class FactoryStore {
   async save(runs: Iterable<FactoryRun>): Promise<FactoryRun[]> {
     await this.assertWritable();
     const retained = retainRuns(runs);
+    this.clearCache();
+    const generation = this.cacheGeneration;
     await writeJsonAtomic(this.filePath, retained);
+    const stamp = await this.readStamp();
+    if (this.cacheGeneration === generation && stamp.exists) {
+      this.cachedStamp = stamp;
+      this.cachedWarning = null;
+      this.cachedRuns = null;
+    }
     return retained;
   }
 }

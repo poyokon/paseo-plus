@@ -151,7 +151,7 @@ test("slow incremental scans release concurrent RPCs at 2.5 seconds and persist 
   await scan.mock.calls[1]?.result;
   await turn();
   assert.equal((await service.read(query, paseo)).totals.output, 29);
-  t.mock.timers.tick(29_999);
+  t.mock.timers.tick(44_999);
   assert.equal(save.mock.callCount(), 0);
   t.mock.timers.tick(1);
   assert.equal(save.mock.callCount(), 1);
@@ -203,13 +203,13 @@ test("close clears pending timers, releases a waiting RPC and atomically saves l
   await close;
   assert.equal((await read).totals.output, 12);
   listing.resolve({ entries: [] });
-  for (const delay of [250, 800, 2_000, 30_000]) {
+  for (const delay of [250, 800, 2_000, 45_000]) {
     const pending = setTimer.mock.calls.findLast((call) => call.arguments[1] === delay);
     assert.ok(pending, `expected a timer for ${delay}ms`);
     assert.ok(clearTimer.mock.calls.some((call) => call.arguments[0] === pending.result),
       `expected close to clear the ${delay}ms timer`);
   }
-  t.mock.timers.tick(10_000);
+  t.mock.timers.tick(50_000);
   await turn();
   assert.equal(scan.mock.callCount(), 1);
   assert.deepEqual((await readdir(root)).sort(), ["brain", "token-stats.json"]);
