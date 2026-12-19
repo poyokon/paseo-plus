@@ -58,6 +58,59 @@ export function botStatus(status: string | null | undefined) {
   return { label: "待命", tone: "muted" } as const;
 }
 
+export type BotIndicatorTone = "warning" | "danger" | "info" | "success" | "muted";
+
+export type BotThreadSignal = {
+  readonly tone: BotIndicatorTone;
+  readonly unread: boolean;
+};
+
+const INDICATOR_PRIORITY: Record<BotIndicatorTone, number> = {
+  muted: 0,
+  success: 1,
+  info: 2,
+  danger: 3,
+  warning: 4,
+};
+
+const INDICATOR_LABELS: Record<BotIndicatorTone, string> = {
+  warning: "待审批",
+  danger: "在线，有错误",
+  info: "运行中",
+  success: "空闲",
+  muted: "待命",
+};
+
+export function botAgentIndicator(
+  agent: { status?: string | null; attentionReason?: string | null } | null | undefined,
+): { label: string; tone: BotIndicatorTone } {
+  if (agent?.attentionReason === "permission") return { label: INDICATOR_LABELS.warning, tone: "warning" };
+  if (agent?.status === "error") return { label: INDICATOR_LABELS.danger, tone: "danger" };
+  if (agent?.status === "running" || agent?.status === "initializing") return { label: INDICATOR_LABELS.info, tone: "info" };
+  if (agent?.status === "idle") return { label: INDICATOR_LABELS.success, tone: "success" };
+  return { label: INDICATOR_LABELS.muted, tone: "muted" };
+}
+
+export function isBotAgentUnread(
+  agent: { status?: string | null; requiresAttention?: boolean | null; background?: boolean | null } | null | undefined,
+): boolean {
+  return Boolean(agent && !agent.background && agent.status !== "closed" && agent.requiresAttention);
+}
+
+export function aggregateBotSignals(
+  signals: readonly BotThreadSignal[],
+): { label: string; tone: BotIndicatorTone; unreadCount: number } {
+  let bestTone: BotIndicatorTone = "muted";
+  let unreadCount = 0;
+  for (const signal of signals) {
+    if (INDICATOR_PRIORITY[signal.tone] > INDICATOR_PRIORITY[bestTone]) {
+      bestTone = signal.tone;
+    }
+    if (signal.unread) unreadCount += 1;
+  }
+  return { label: INDICATOR_LABELS[bestTone], tone: bestTone, unreadCount };
+}
+
 export type BotRuntime = BotDraft["runtime"];
 
 export type BotRuntimeTransition = {
@@ -261,6 +314,41 @@ export function buildBotProjectDisplayNameIndex(
   return { labelsById, workspaceRoot: normalizedWorkspaceRoot };
 }
 
+function matchDedicatedBotIdByRootPath(
+  rawRoot: string,
+  index: BotProjectDisplayNameIndex,
+): string | null {
+  const normalizedRoot = normalizeBotProjectPath(rawRoot);
+  const lastSlash = normalizedRoot.lastIndexOf("/");
+  if (lastSlash < 0) return null;
+  const parent = normalizedRoot.slice(0, lastSlash);
+  const leaf = normalizedRoot.slice(lastSlash + 1);
+  if (!leaf) return null;
+  const matchesWorkspaceRoot = index.workspaceRoot !== null && parent === index.workspaceRoot;
+  const matchesDefaultRoot = parent.endsWith(DEFAULT_BOT_WORKSPACES_SUFFIX);
+  if (!matchesWorkspaceRoot && !matchesDefaultRoot) return null;
+  return index.labelsById.has(leaf) ? leaf : null;
+}
+
+export function isDedicatedBotProject(
+  project: BotProjectNameInput,
+  index: BotProjectDisplayNameIndex,
+  botsHostId: string | null,
+): boolean {
+  if (!botsHostId || project.hostId !== botsHostId || index.labelsById.size === 0) {
+    return false;
+  }
+  const rawRoot = project.rootPath?.trim() ?? "";
+  if (rawRoot.length === 0) {
+    if (index.labelsById.has(project.displayName)) return true;
+    for (const label of index.labelsById.values()) {
+      if (label === project.displayName) return true;
+    }
+    return false;
+  }
+  return matchDedicatedBotIdByRootPath(rawRoot, index) !== null;
+}
+
 export function resolveBotProjectDisplayName(
   project: BotProjectNameInput,
   index: BotProjectDisplayNameIndex,
@@ -278,16 +366,8 @@ export function resolveBotProjectDisplayName(
   if (rawRoot.length === 0) {
     return index.labelsById.get(project.displayName) ?? project.displayName;
   }
-  const normalizedRoot = normalizeBotProjectPath(rawRoot);
-  const lastSlash = normalizedRoot.lastIndexOf("/");
-  if (lastSlash < 0) return project.displayName;
-  const parent = normalizedRoot.slice(0, lastSlash);
-  const leaf = normalizedRoot.slice(lastSlash + 1);
-  if (!leaf) return project.displayName;
-  const matchesWorkspaceRoot = index.workspaceRoot !== null && parent === index.workspaceRoot;
-  const matchesDefaultRoot = parent.endsWith(DEFAULT_BOT_WORKSPACES_SUFFIX);
-  if (!matchesWorkspaceRoot && !matchesDefaultRoot) return project.displayName;
-  return index.labelsById.get(leaf) ?? project.displayName;
+  const matchedId = matchDedicatedBotIdByRootPath(rawRoot, index);
+  return matchedId ? index.labelsById.get(matchedId) ?? project.displayName : project.displayName;
 }
 
 export function botProjectDisplayName(

@@ -10,7 +10,7 @@ import {
 } from "../../shared/bots";
 import { Button, ConfirmBar, Notice, SegmentedControl, row } from "../ui/primitives";
 import { fieldStyle, font, radius, space } from "../ui/tokens";
-import { BotAvatar } from "./inbox-pane";
+import { BotAvatar } from "./identity";
 import { BOT_ACTION_LABELS, BOT_AUTONOMY_LABELS, formatBotRpcError, normalizeProviderId, transitionBotRuntime } from "./model";
 
 type Theme = { theme: PluginTheme };
