@@ -1,5 +1,5 @@
 import { useComposer, useNewWorkspace, usePaseo, type PluginHostProps } from "@getpaseo/plugin/client";
-import { Modal, useToast } from "@getpaseo/plugin/client/ui";
+import { Combobox, Modal, useToast } from "@getpaseo/plugin/client/ui";
 import { useLayoutEffect, useRef, useState } from "react";
 import { Text, View } from "react-native";
 import { Button, row } from "../ui/primitives";
@@ -22,7 +22,7 @@ export function BotComposer(props: Props) {
   return <BotActions key={props.host.id} {...props} composer={composer} />;
 }
 
-function BotActions({ host, theme, layout, launcher, composer }: Props & { composer?: ReturnType<typeof useComposer> }) {
+function BotActions({ host, theme, launcher, composer }: Props & { composer?: ReturnType<typeof useComposer> }) {
   const store = useBots();
   const paseo = usePaseo();
   const toast = useToast();
@@ -37,7 +37,6 @@ function BotActions({ host, theme, layout, launcher, composer }: Props & { compo
 
   if (store.error || store.hostId !== host.id || !store.bots.length) return null;
   const bots = sortBots(store.bots);
-  const limit = layout.compact ? 1 : 3;
   const empty = composer && !composer.prompt.trim();
 
   async function start(id: string, name: string) {
@@ -71,27 +70,32 @@ function BotActions({ host, theme, layout, launcher, composer }: Props & { compo
     }
   }
 
-  const action = ({ id, name }: typeof bots[number], send = false) =>
-    <Button key={id} theme={theme} size="sm" icon={send ? "Send" : "Bot"}
-      label={send ? `发送给 ${name}` : name} accessibilityLabel={send ? `仅发送文字给 ${name}` : `打开 ${name} 会话`}
-      disabled={!!busy || !!empty} busy={busy === id} onPress={() => void start(id, name)} />;
+  if (!composer) {
+    return <Combobox title="Bot" icon="Bot" value={null} disabled={!!busy}
+      search={async ({ query }) => {
+        const needle = query.trim().toLowerCase();
+        return bots.filter(bot => [bot.name, bot.roleTitle].some(text => text?.toLowerCase().includes(needle)))
+          .map(bot => ({ id: bot.id, label: bot.name, description: bot.roleTitle || undefined }));
+      }}
+      onSelect={({ item }) => start(item.id, item.label)} />;
+  }
 
   return <View style={row}>
-    {!composer && bots.slice(0, limit).map(bot => action(bot))}
-    {(composer || bots.length > limit) && <Button theme={theme} size="sm" variant="ghost"
-      icon={composer ? "Bot" : "ChevronDown"} label={composer ? "发给 Bot" : "更多"}
-      disabled={!!busy} onPress={() => setVisible(true)} />}
-    {visible && <Modal open title={composer ? "仅发送文字给 Bot" : "打开 Bot 会话"}
+    <Button theme={theme} size="sm" variant="ghost" icon="Bot" label="发给 Bot"
+      disabled={!!busy} onPress={() => setVisible(true)} />
+    {visible && <Modal open title="仅发送文字给 Bot"
       onOpenChange={open => { if (!locked.current) setVisible(open); }}>
       <Modal.Content>
         <View style={{ gap: space.md }}>
-          {composer && <>
-            <Text style={{ color: theme.colors.foreground }} numberOfLines={4}>
-              {empty ? "请先在输入框中填写消息。" : composer.prompt}
-            </Text>
-            <Text style={{ color: theme.colors.foreground }}>不发送附件。原输入框的回车键仍会创建普通会话。</Text>
-          </>}
-          <View style={row}>{bots.map(bot => action(bot, !!composer))}</View>
+          <Text style={{ color: theme.colors.foreground }} numberOfLines={4}>
+            {empty ? "请先在输入框中填写消息。" : composer.prompt}
+          </Text>
+          <Text style={{ color: theme.colors.foreground }}>不发送附件。原输入框的回车键仍会创建普通会话。</Text>
+          <View style={row}>
+            {bots.map(({ id, name }) => <Button key={id} theme={theme} size="sm" icon="Send"
+              label={`发送给 ${name}`} accessibilityLabel={`仅发送文字给 ${name}`}
+              disabled={!!busy || empty} busy={busy === id} onPress={() => void start(id, name)} />)}
+          </View>
         </View>
       </Modal.Content>
     </Modal>}
