@@ -373,11 +373,12 @@ export default function contribute(client: PluginClientContext) {
     id: "bots-manage", title: "管理 Bots", icon: "ListChecks", context: "global",
     onSelect: ({ openScreen }) => openScreen({ screenId: BOTS_SCREEN_ID }),
   });
+  const FactoryGroupedSidebarView = withFactoryStore(client, GroupedSidebarView);
   const removeGroupedSidebarView = client.addSidebarView({
     id: SIDEBAR_VIEW_ID,
     title: "分组折叠项目视图",
     description: "按名称前缀或目录路径多级递归分组折叠，提供顶部未读/运行中/最近/置顶分区、空闲项目抽屉、快捷归档与实时搜索。",
-    Component: (props) => <GroupedSidebarView {...props} openScreen={openBotsScreen} />,
+    Component: (props) => <FactoryGroupedSidebarView {...props} openScreen={openBotsScreen} />,
   });
   const removeLiveSpeedCommand = client.addCommandCenterItem({
     id: "open-live-speed",

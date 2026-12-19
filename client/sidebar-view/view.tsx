@@ -7,6 +7,7 @@ import {
   resolveBotProjectDisplayName,
 } from "../bots/model";
 import { BotsSection } from "../bots/sidebar-section";
+import { useFactoryFeed } from "../factory/store";
 import { useBots } from "../bots/store";
 import { Button, SearchField, SegmentedControl } from "../ui/primitives";
 import { font, radius, space } from "../ui/tokens";
@@ -41,6 +42,7 @@ import {
   compareRunningWorkspaces,
   compareUnreadWorkspaces,
   compareWorkspacesByActivity,
+  factoryStoreRunningWorkspaceKeys,
   isAgentUnread,
   isEffectivelyPinned,
   isFactoryAgentRunningForSidebar,
@@ -240,6 +242,7 @@ export function GroupedSidebarView(view: PluginSidebarViewProps & Pick<
   const toast = useToast();
   const device = useSidebarDeviceState();
   const bots = useBots();
+  const { snapshot: factorySnapshot, connectionState: factoryConnection } = useFactoryFeed();
   const botSettings = useSettings(botsSettings);
   const {
     groupingMode,
@@ -460,9 +463,13 @@ export function GroupedSidebarView(view: PluginSidebarViewProps & Pick<
     groupBy: (agent) => agent.workspace.key,
   });
 
+  const factoryStoreRunningKeys = useMemo(
+    () => factoryStoreRunningWorkspaceKeys(factorySnapshot, factoryConnection === "connected"),
+    [factorySnapshot, factoryConnection],
+  );
   const factoryRunningAgentWorkspaceKeys = useMemo(
-    () => new Set(factoryRunningAgentGroups.map((group) => group.key)),
-    [factoryRunningAgentGroups],
+    () => new Set([...factoryStoreRunningKeys, ...factoryRunningAgentGroups.map((group) => group.key)]),
+    [factoryStoreRunningKeys, factoryRunningAgentGroups],
   );
 
   const runningAgentWorkspaceKeys = useMemo(
@@ -476,8 +483,8 @@ export function GroupedSidebarView(view: PluginSidebarViewProps & Pick<
     groupBy: (agent) => agent.workspace.key,
   });
   const factoryAgentWorkspaceKeys = useMemo(
-    () => new Set(factoryAgentGroups.map((group) => group.key)),
-    [factoryAgentGroups],
+    () => new Set([...factoryStoreRunningKeys, ...factoryAgentGroups.map((group) => group.key)]),
+    [factoryStoreRunningKeys, factoryAgentGroups],
   );
 
   const ordinaryAgentGroups = useAgents({
