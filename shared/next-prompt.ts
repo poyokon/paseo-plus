@@ -1,6 +1,7 @@
 import { defineRpc, defineSettings, defineSubscription } from "@getpaseo/plugin";
 import { z } from "zod";
 
+export const PENDING_ELIGIBLE_TTL_MS = 15 * 60_000;
 export const SETTINGS_ID = "next-prompt";
 
 export const NextPromptBackendSchema = z.enum(["antigravity-cli", "codex-cli", "openai-compatible"]);
@@ -83,6 +84,7 @@ export const refreshNextPromptRpc = defineRpc({
     agentId: z.string().min(1),
     workspaceId: z.string().nullable().optional(),
     auto: z.boolean().optional(),
+    enqueue: z.boolean().optional(),
     turnId: z.string().nullable().optional(),
   }),
   output: z.object({ ok: z.boolean(), error: z.string().nullable().default(null) }),

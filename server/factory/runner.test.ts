@@ -5173,7 +5173,7 @@ test("conversation launch persists origin and stopAt (defaults to preview), stop
     /stopAt=preview.*merge-local/,
   );
 
-  // Local-only accept via onConversationAction succeeds and preserves worktree
+  // Local-only accept follows the configured cleanup policy
   const acceptedLocal = await autopilot.onConversationAction!(
     {
       runId: previewRun.id,

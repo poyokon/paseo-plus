@@ -246,7 +246,7 @@ test("renders cross-session, Bot, and board runs with origin badges and lets use
   await (acceptButtons[0]!.props.onPress as () => Promise<void>)();
   await flushAsync();
   assert.deepEqual(accepted, [
-    { runId: "run-bot", expectedRevision: 7, mode: "keep-branch", cleanupWorktree: false },
+    { runId: "run-bot", expectedRevision: 7, mode: "keep-branch" },
   ]);
   const after = mounted.rerender();
   assert.match(collectText(after), /已验收「Bot 待验收任务」/);

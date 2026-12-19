@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { lstat, mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -385,6 +385,23 @@ test("factory cleanup shares manual protections and confirms removal, archive, a
     archivedAt: "today", localBranchRetained: true, previewReleased: true,
   });
   assert.deepEqual(f.archive, [safe.workspace.id]);
+
+  const local = await makeTarget("retained");
+  const retain = { ...local.context, retainBranch: true };
+  f.setEvidence({ merge: "unmerged", unpublished: true, protected: false, pr: null });
+  assert.match((await f.manager.cleanupFactory(f.paseo, local.input, local.context)).reason!, /未推送/);
+  assert.equal((await f.manager.cleanupFactory(f.paseo, { ...local.input, expectedHeadSha: "f".repeat(40) }, retain)).status, "skipped");
+  await mkdir(join(f.root, "node_modules"));
+  await symlink(join(f.root, "node_modules"), join(local.path, "node_modules"));
+  await writeFile(join(local.path, "scratch"), "private");
+  assert.equal((await f.manager.cleanupFactory(f.paseo, local.input, retain)).status, "skipped");
+  await rm(join(local.path, "scratch"));
+  const retained = await f.manager.cleanupFactory(f.paseo, local.input, retain);
+  assert.equal(retained.status, "completed", retained.reason);
+  assert.equal(retained.localBranchRetained, true);
+  assert.equal((await git(f.root, "rev-parse", local.input.branch)).trim(), local.input.expectedHeadSha);
+  assert.ok((await lstat(join(f.root, "node_modules"))).isDirectory());
+  f.setEvidence({ merge: "merged", unpublished: false, protected: false, pr: null });
 
   const raced = await makeTarget("drift");
   f.setBeforeRemote(async () => {

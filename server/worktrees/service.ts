@@ -117,6 +117,7 @@ type FactoryContext = {
   runId: string;
   projectId: string;
   preparation?: boolean;
+  retainBranch?: boolean;
   externalMerge?: { prUrl: string; preflight: boolean };
   previewReleased: () => boolean;
   assertOpen: () => void;
@@ -363,7 +364,7 @@ export function createWorktreeManager(
     const shouldCheckRemote = options.existingRemote === undefined && options.includeRemote !== false &&
       validGit && !target.main && Boolean(target.branch) && Boolean(target.head);
     const [files, verified, remote, terminals, fingerprint] = await Promise.all([
-      shouldCheckFiles ? workingFiles(target.path, context?.externalMerge ? target.root : undefined).catch(() => null) : null,
+      shouldCheckFiles ? workingFiles(target.path, context?.externalMerge || context?.retainBranch ? target.root : undefined).catch(() => null) : null,
       validGit && !target.main && target.branch
         ? verifyIsolatedWorktree({ cwd: target.path, projectCwd: target.root, expectedBranch: target.branch }).catch(() => null) : null,
       options.existingRemote ?? (shouldCheckRemote
@@ -387,7 +388,7 @@ export function createWorktreeManager(
     if (files?.hidden || files?.submodules) blockers.push("存在隐藏索引状态或子模块");
     if (owned && (!terminals || terminals.length)) blockers.push(terminals?.length ? "存在终端占用" : "终端状态未知");
     if (remote.protected !== false) blockers.push(remote.protected ? "远程默认分支或受保护" : "远程保护状态未知");
-    if (remote.unpublished !== false) blockers.push(remote.unpublished ? "存在未推送提交" : "推送状态未知");
+    if (!context?.retainBranch && remote.unpublished !== false) blockers.push(remote.unpublished ? "存在未推送提交" : "推送状态未知");
 
     const pr = remote.pr ?? [owner?.githubRuntime?.pullRequest?.url, ...relatedRuns.flatMap((run) =>
       [run, ...run.repos].filter((repo) => repo.workspaceId === owner?.id || repo.cwd === target.path).map((repo) => repo.prUrl),
@@ -486,7 +487,15 @@ export function createWorktreeManager(
     },
     async cleanupFactory(paseo: Paseo, input: FactoryCleanupTarget, context: FactoryContext): Promise<FactoryCleanupReceipt> {
       const receipt: FactoryCleanupReceipt = { workspaceId: input.workspaceId, status: "skipped", previewReleased: context.previewReleased() };
+      const verifyRetainedBranch = async () => {
+        if (!context.retainBranch) return;
+        if (!input.branch?.startsWith("factory/") || !input.expectedHeadSha || !context.previewReleased() ||
+            (await git(input.projectCwd, "rev-parse", "--verify", "refs/heads/" + input.branch)).trim() !== input.expectedHeadSha) {
+          throw new Error("无法核实保留分支的交付提交或预览释放状态");
+        }
+      };
       const runCheck = async (prior?: Check, afterRemoval = false) => {
+        await verifyRetainedBranch();
         const state = await inventory(paseo, context.projectId);
         const target = afterRemoval ? prior?.target
           : state.targets.find((item) => item.path === input.cwd && item.root === input.projectCwd);
@@ -530,7 +539,7 @@ export function createWorktreeManager(
         const check = await boundedProbe(controller, async () => {
           const check = await runCheck();
           const fresh = await runCheck(check, false);
-          if (fresh.stamp !== check.stamp || !await recheckGit(fresh, Boolean(context.externalMerge))) {
+          if (fresh.stamp !== check.stamp || !await recheckGit(fresh, Boolean(context.externalMerge || context.retainBranch))) {
             throw new Error("清理检查后工作区或 Git 状态已变化");
           }
           return fresh;
@@ -538,8 +547,10 @@ export function createWorktreeManager(
         context.assertOpen();
         if (context.externalMerge?.preflight) return { ...receipt, status: "completed" };
         const linkPath = join(check.target.path, "node_modules");
-        const link = context.externalMerge
+        const link = context.externalMerge || context.retainBranch
           ? (await workingFiles(check.target.path, check.target.root)).dependencyLink : null;
+        context.assertOpen();
+        await verifyRetainedBranch();
         context.assertOpen();
         removalStarted = true;
         if (link) await unlink(linkPath);
@@ -560,6 +571,7 @@ export function createWorktreeManager(
         if (!await absent(input.cwd)) throw new Error("工作区目录重新出现，归档待核实");
         const archive = await boundedProbe(controller, () => paseo.workspaces.archive(input.workspaceId));
         receipt.directoryRemoved = await absent(input.cwd);
+        await verifyRetainedBranch();
         const branchAfterArchive = await readLocalBranch();
         if (branchAfterArchive !== undefined) receipt.localBranchRetained = branchAfterArchive;
         if (archive.error) return { ...receipt, status: "failed", reason: archive.error };

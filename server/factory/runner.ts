@@ -233,6 +233,27 @@ const DEFAULT_CI_POLL_MAX_ATTEMPTS = 40;
 
 const DEFAULT_TURN_TIMEOUT_MS = 15 * 60_000;
 const DEFAULT_NOTIFICATION_TIMEOUT_MS = 5_000;
+const REVIEW_LINK = "paseo-plus.factory.review";
+const REVIEW_ROLES = new Set(["测试", "架构", "评审"]);
+
+function reviewParent(agent: AgentSnapshot) {
+  const direct = "parentAgentId" in agent ? agent.parentAgentId : null;
+  const label = agent.labels?.["paseo.parent-agent-id"];
+  if (direct && label && direct !== label) return false;
+  return direct || label || null;
+}
+
+function matchesReview(run: FactoryRun, agent: AgentSnapshot) {
+  const role = agent.labels?.role;
+  if (!role || !REVIEW_ROLES.has(role) || agent.labels?.[FACTORY_RUN_LABEL] || agent.archivedAt ||
+      !run.originAgentId || agent.id === run.originAgentId || agent.id === run.leadAgentId ||
+      !agent.workspaceId || agent.workspaceId === run.originWorkspaceId) return false;
+  const parent = reviewParent(agent);
+  if (parent !== null && parent !== run.originAgentId) return false;
+  const key = JSON.stringify([run.id, run.originAgentId, agent.id, role, agent.workspaceId]);
+  return (parent === run.originAgentId || agent.metadata?.[REVIEW_LINK] === key) &&
+    getRunRepos(run).some(repo => repo.worktreeIsolated && repo.workspaceId === agent.workspaceId && repo.cwd === agent.cwd);
+}
 
 export class FactoryRunner {
   private readonly store: FactoryStore;
@@ -631,10 +652,44 @@ export class FactoryRunner {
     await this.ensureLoaded();
   }
 
-  async peerTurnEnded(agentId: string, paseo: PaseoApi): Promise<void> {
+  async linkIndependentReview(agentId: string, workspaceId: string, parentId: string | null, paseo: PaseoApi): Promise<void> {
+    await this.observeHost(paseo);
+    if (this.closed || this.store.storageWarning) return;
+    const runs = [...this.runs.values()].filter(run => run.originAgentId && (!parentId || run.originAgentId === parentId) &&
+      !isFactoryTerminalPhase(run.phase) && getRunRepos(run).some(repo => repo.workspaceId === workspaceId && repo.worktreeIsolated));
+    if (runs.length !== 1) return;
+    const run = runs[0]!;
+    const handle = paseo.agents.ref(agentId);
+    const agent = (await handle.refresh())?.agent;
+    if (!agent || agent.id !== agentId || agent.workspaceId !== workspaceId ||
+        reviewParent(agent) !== run.originAgentId || !matchesReview(run, agent)) return;
+    await handle.setMetadata({ [REVIEW_LINK]: JSON.stringify([run.id, run.originAgentId, agentId, agent.labels?.role, workspaceId]) });
+  }
+
+  private async retireIndependentReview(run: FactoryRun, agent: AgentSnapshot, paseo: PaseoApi) {
+    if (!isFactoryTerminalPhase(run.phase) || !matchesReview(run, agent)) return;
+    const repo = getRunRepos(run).find(item => item.workspaceId === agent.workspaceId && item.worktreeIsolated);
+    if (!repo || await this.verifyWorkspace(paseo, repo, run.id) !== "owned") return;
+    const handle = paseo.agents.ref(agent.id);
+    if ((await handle.queue.list()).items.length) return;
+    const fresh = (await handle.refresh())?.agent;
+    if (this.closed || !fresh || fresh.id !== agent.id || !matchesReview(run, fresh) ||
+        (fresh.status !== "idle" && fresh.status !== "closed") || isAgentBusy(fresh)) return;
+    await handle.archive();
+  }
+
+  async peerTurnEnded(agentId: string, paseo: PaseoApi, reviewWorkspace?: string | null): Promise<void> {
     await this.observeHost(paseo);
     if (this.startupRecovery.size) await Promise.allSettled(this.startupRecovery.values());
     if (this.closed || this.store.storageWarning) return;
+    if (reviewWorkspace) {
+      const terminal = [...this.runs.values()].find(run => isFactoryTerminalPhase(run.phase) &&
+        getRunRepos(run).some(repo => repo.worktreeIsolated && repo.workspaceId === reviewWorkspace));
+      if (terminal) {
+        const agent = (await paseo.agents.ref(agentId).refresh())?.agent;
+        if (agent?.id === agentId) await this.retireIndependentReview(terminal, agent, paseo);
+      }
+    }
     for (const [id, peer] of this.recoveryPeers) {
       if (peer.agentId !== agentId) continue;
       const run = this.runs.get(id);
@@ -789,8 +844,8 @@ export class FactoryRunner {
       trackRemoteReceipt: (runId, execute, apply) => this.trackRemoteReceipt(runId, execute, apply),
       releaseDeliveryPreview: (runId) => this.releaseDeliveryPreview(runId),
       deliveryPreviewReleased: (runId) => this.deliveryPreviewReleased(runId),
-      worktreeCleanupFor: (runId, projectId, paseo, preparation, externalMerge) =>
-        this.worktreeCleanupFor(runId, projectId, paseo, preparation, externalMerge),
+      worktreeCleanupFor: (runId, projectId, paseo, preparation, externalMerge, retainBranch) =>
+        this.worktreeCleanupFor(runId, projectId, paseo, preparation, externalMerge, retainBranch),
       cleanupInvestigationWorkspaces: (run, paseo, enabled, bestEffort) =>
         this.cleanupInvestigationWorkspaces(run, paseo, enabled, bestEffort),
       notifyLeadAgent: (run, message, paseo) => this.notifyLeadAgent(run, message, paseo),
@@ -1753,6 +1808,15 @@ export class FactoryRunner {
     const keys = run?.repos.filter((repo) => mayHoldLease(repo.preview))
       .map((repo) => isMultiRepoRun(run) ? buildRepoLeaseKey("preview", runId, repo.alias) : runId) ?? [];
     if (!keys.length && mayHoldLease(run?.preview ?? null)) keys.push(runId);
+    if (run && keys.length && this.hostChecks.restorePreviewLease) {
+      const settings = await this.readSettings();
+      const env = resolveDockerEnvByRole(settings, "preview", run.previewEnvId);
+      for (const key of keys) {
+        const preview = key === runId ? run.preview :
+          run.repos.find(repo => buildRepoLeaseKey("preview", runId, repo.alias) === key)?.preview;
+        if (preview?.remoteLease) this.hostChecks.restorePreviewLease(runId, key, preview, env);
+      }
+    }
     const released = await this.raceWithAbort(this.hostChecks.releaseRunPreview(runId, keys), this.shutdownAbort.signal);
     if (released.aborted) this.assertOpen();
     if ((this.previewSyncGenerations.get(runId) ?? 0) !== generation) throw new Error("Preview 同步状态已变化");
@@ -1765,9 +1829,10 @@ export class FactoryRunner {
 
   private worktreeCleanupFor(runId: string, projectId: string, paseo: PaseoApi, preparation = false,
     externalMerge?: { prUrl: string; preflight: boolean; assertIdle: () => void },
+    retainBranch = false,
   ) {
     return (target: FactoryCleanupTarget) => this.worktreeCleanup.cleanupFactory(paseo, target, {
-      runId, projectId, preparation, externalMerge,
+      runId, projectId, preparation, externalMerge, retainBranch,
       previewReleased: () => this.deliveryPreviewReleased(runId),
       assertOpen: () => {
         this.assertOpen();
@@ -1921,6 +1986,50 @@ export class FactoryRunner {
     const previous = this.runs.get(next.id);
     await this.persistRun(next);
     return this.publishRunChange(previous, next);
+  }
+
+  private async cleanupRetainedBranches(run: FactoryRun, paseo: PaseoApi, meta?: WorktreeMeta): Promise<FactoryRun> {
+    const delivery = run.delivery;
+    if (!delivery || delivery.mode !== "keep-branch" || run.phase !== "done") return run;
+    const receipts = new Map<string, FactoryCleanupReceipt>();
+    const released = this.deliveryPreviewReleased(run.id);
+    for (const repo of getRunRepos(run)) {
+      if (!repo.isGitRepo || !repo.worktreeIsolated || repo.merged || this.closed) continue;
+      const item = delivery.repos?.find(entry => entry.projectId === repo.projectId);
+      const head = delivery.repos ? (item?.skipped ? repo.baseSha : item?.commitSha) : delivery.commitSha;
+      const saved = meta?.repos?.get(repo.projectId) ?? (repo.projectId === run.projectId ? meta : undefined);
+      const owners = new Map<string, string>();
+      try {
+        if (!released || !head || !repo.branch?.startsWith("factory/") || repo.workspaceId === run.originWorkspaceId) {
+          throw new Error("预览未释放或缺少独立交付分支及提交");
+        }
+        const ownership = await this.verifyWorkspace(paseo, repo, run.id, saved?.ownershipToken, owners);
+        const token = saved?.ownershipToken ?? owners.get(repo.workspaceId);
+        if (ownership !== "owned" || !token) throw new Error("工作区归属未确认");
+        const receipt = await cleanupDeliveryRepoHelper(this.deliveryHost(), run.id, repo,
+          { projectCwd: saved?.projectCwd, ownershipToken: token }, paseo, head, undefined, true);
+        receipts.set(repo.projectId, receipt);
+      } catch (error) {
+        receipts.set(repo.projectId, { workspaceId: repo.workspaceId, status: "skipped", reason: formatError(error) });
+      }
+    }
+    if (!receipts.size || this.closed) return run;
+    const fields = (cleanup: FactoryCleanupReceipt) => ({
+      cleanup, worktreeCleaned: cleanup.status === "completed" && Boolean(cleanup.directoryRemoved),
+      workspaceArchived: Boolean(cleanup.archivedAt), previewReleased: released,
+    });
+    const repos = delivery.repos?.map(item => {
+      const receipt = receipts.get(item.projectId);
+      return receipt ? { ...item, ...fields(receipt) } : item;
+    });
+    const primary = receipts.get(run.projectId);
+    const updated = { ...run, delivery: { ...delivery,
+      ...(repos ? { repos, worktreeCleaned: repos.every(item => item.worktreeCleaned),
+        workspaceArchived: repos.every(item => item.workspaceArchived) } : primary ? fields(primary) : {}), previewReleased: released,
+    }, cleanupReceipts: [...(run.cleanupReceipts ?? []).filter(item =>
+      ![...receipts.values()].some(receipt => receipt.workspaceId === item.workspaceId)), ...receipts.values()] };
+    await this.persistRun(updated);
+    return updated;
   }
 
   private async cleanupInvestigationWorkspaces(
@@ -2554,7 +2663,7 @@ export class FactoryRunner {
             runId: input.runId,
             expectedRevision: input.expectedRevision,
             mode,
-            cleanupWorktree: false,
+            cleanupWorktree: mode === "keep-branch" ? undefined : false,
             note: input.feedback,
           },
           paseo,
@@ -2679,8 +2788,9 @@ export class FactoryRunner {
         current.worktreeIsolated &&
         !current.legacyRemoteRecovery &&
         input.mode !== "complete-report" &&
-        (input.cleanupWorktree ?? (input.mode === "keep-branch" ? false : settings.cleanupWorktreeOnFinish));
+        (input.cleanupWorktree ?? settings.cleanupWorktreeOnFinish);
 
+      const cleanupDuringDelivery = shouldCleanup && input.mode !== "keep-branch";
       this.bindPaseo(paseo);
       const deliveryStarted = await this.commitRun({
         ...recordProgress(
@@ -2699,7 +2809,7 @@ export class FactoryRunner {
       }
       try {
         this.assertOpen();
-        if (shouldCleanup && !isRemotePush) {
+        if (cleanupDuringDelivery && !isRemotePush) {
           await this.releaseDeliveryPreview(deliveryStarted.id).catch(() => {});
           this.assertOpen();
         }
@@ -2715,7 +2825,7 @@ export class FactoryRunner {
             prTitle,
             prBody: input.prBody,
             note: input.note,
-            cleanupWorktree: shouldCleanup,
+            cleanupWorktree: cleanupDuringDelivery,
             paseo,
           });
         } else {
@@ -2733,7 +2843,7 @@ export class FactoryRunner {
             prTitle,
             prBody: input.prBody,
             note: input.note,
-            cleanupWorktree: shouldCleanup,
+            cleanupWorktree: cleanupDuringDelivery,
             ownershipToken: meta?.ownershipToken,
             cleanup: this.worktreeCleanupFor(deliveryStarted.id, deliveryStarted.projectId, paseo),
             paseo,
@@ -2763,9 +2873,11 @@ export class FactoryRunner {
           if (!this.closed && !latestForComplete.legacyRemoteRecovery && !(delivery.merged && isRemotePush)) {
             await this.releaseDeliveryPreview(deliveryStarted.id).catch(() => {});
           }
+          const settled = shouldCleanup && input.mode === "keep-branch" && !this.closed
+            ? await this.cleanupRetainedBranches(next, paseo, meta) : next;
           const finalRun = input.mode === "complete-report" || latestForComplete.legacyRemoteRecovery || delivery.merged && isRemotePush
             ? next
-            : await this.cleanupInvestigationWorkspaces(next, paseo, input.cleanupWorktree ?? settings.cleanupWorktreeOnFinish);
+            : await this.cleanupInvestigationWorkspaces(settled, paseo, input.cleanupWorktree ?? settings.cleanupWorktreeOnFinish);
           return this.publishRunChange(latestForComplete, finalRun);
         });
       } catch (error) {
@@ -3640,7 +3752,14 @@ export class FactoryRunner {
         return updatedRuns.length > 0;
       });
       if (updatedRuns.length > 0) void this.broadcast();
-      if (targetArchived) await Promise.all(updatedRuns.map((run) => this.archiveSlotAgents(run, paseo)));
+      if (targetArchived) await Promise.all(updatedRuns.map(async run => {
+        await this.archiveSlotAgents(run, paseo);
+        if (!this.closed && !run.delivery?.previewReleased &&
+            (run.preview?.remoteLease || run.repos.some(repo => repo.preview?.remoteLease))) {
+          await this.releaseDeliveryPreview(run.id).catch(error =>
+            console.warn("[factory] preview release unconfirmed", run.id, formatError(error)));
+        }
+      }));
       return {
         runs: structuredClone(updatedRuns),
         archivedIds: updatedRuns.map(({ id }) => id),
@@ -4334,7 +4453,7 @@ export class FactoryRunner {
             page: { limit: 100, cursor },
           });
           for (const { agent } of listed.entries) {
-            if (agent.labels?.[FACTORY_RUN_LABEL] === run.id) candidates.add(agent.id);
+            if (agent.labels?.[FACTORY_RUN_LABEL] === run.id || (terminal && matchesReview(run, agent))) candidates.add(agent.id);
           }
           cursor = listed.pageInfo.hasMore ? listed.pageInfo.nextCursor ?? undefined : undefined;
           if (!cursor || cursors.has(cursor)) break;
@@ -4351,6 +4470,10 @@ export class FactoryRunner {
       try {
         const handle = paseo.agents.ref(id);
         const agent = (await handle.refresh())?.agent;
+        if (terminal && agent?.id === id && !agent.labels?.[FACTORY_RUN_LABEL]) {
+          await this.retireIndependentReview(run, agent, paseo);
+          continue;
+        }
         if (!agent || agent.id !== id || agent.labels?.[FACTORY_RUN_LABEL] !== run.id ||
             agent.archivedAt || agent.status === "closed") continue;
         const slotLabel = agent.labels?.[FACTORY_SLOT_LABEL];

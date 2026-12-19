@@ -107,7 +107,7 @@ export function resolveArtifactDeliveryPolicy(
       allowsMergeLocal: false,
       allowsPushPr: false,
       boundarySummary:
-        "当前策略为「预览后停住」：仅验收并保留分支，禁止本地合并与推送 PR，不自动清理隔离工作树。",
+        "当前策略为「预览后停住」：仅验收并保留分支，禁止本地合并与推送 PR，按设置安全清理隔离工作树。",
     };
   }
   if (stopAt === "pr") {
@@ -154,7 +154,7 @@ export function shouldCleanupWorktreeOnAccept(
   const hasIsolatedWorktree =
     run.worktreeIsolated || (run.repos?.some((repo) => repo.worktreeIsolated) ?? false);
   if (!hasIsolatedWorktree) return false;
-  if (mode === "complete-report" || mode === "keep-branch") return false;
+  if (mode === "complete-report") return false;
   return cleanupWorktreeOnFinish;
 }
 
@@ -173,7 +173,7 @@ export function formatDeliveryBoundaryHint(
         ? "策略边界（预览后停住）：仅验收并保留分支，禁止本地合并与推送 PR"
         : "验收边界：仅保留分支，不合并目标分支、不推送 PR";
     return hasIsolatedWorktree
-      ? `${scope}，并保留隔离工作树（不自动清理）。`
+      ? willCleanupWorktree ? `${scope}，通过安全检查后清理隔离工作树。` : `${scope}，保留隔离工作树。`
       : `${scope}。`;
   }
   if (mode === "push-pr") {

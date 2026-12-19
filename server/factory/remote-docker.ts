@@ -54,6 +54,7 @@ export type RemoteDockerRunRef = {
   cwd?: string;
   projectName?: string;
   previewEnv: FactoryPreviewEnv | null;
+  previewMarker?: string;
 };
 
 export type RemoteExecFn = (
@@ -607,7 +608,7 @@ export class RemoteDockerRuntime {
 
   async sync(
     settings: FactoryRemoteSettings,
-    run: { id: string; cwd: string; projectName?: string; previewEnv: FactoryPreviewEnv | null },
+    run: RemoteDockerRunRef & { cwd: string },
     plan: ResolvedPreviewPlan,
     bundle: {
       files: readonly string[];
@@ -658,7 +659,7 @@ export class RemoteDockerRuntime {
 
     await this.execImpl("ssh", sshArgs(target, `cat > '${remoteDir}/compose.paseo.override.yml'`), {
       timeout: 15_000,
-      input: Buffer.from(overrideYaml, "utf8"),
+      input: Buffer.from(run.previewMarker ? `# factory-lease ${run.previewMarker}\n${overrideYaml}` : overrideYaml, "utf8"),
     });
 
     const baseDepHash = await computeDependencyHash(run.cwd, bundle.files);
@@ -738,7 +739,7 @@ export class RemoteDockerRuntime {
       const message = error instanceof Error ? error.message : String(error);
       if (!hadReady) {
         try {
-          await this.release(settings, { id: run.id, previewEnv: candidateLease });
+          await this.release(settings, { id: run.id, previewEnv: candidateLease, previewMarker: run.previewMarker });
         } catch (cleanupError) {
           const cleanupMsg = cleanupError instanceof Error ? cleanupError.message : String(cleanupError);
           throw new RemoteLeaseError(
@@ -842,8 +843,12 @@ export class RemoteDockerRuntime {
         return `docker compose -p '${project}' -f '${composeFile}' -f compose.paseo.override.yml down -v --remove-orphans`;
       })()
       : `docker compose -p '${project}' down -v --remove-orphans`;
+    if (run.previewMarker && !/^[0-9a-f-]{36}$/.test(run.previewMarker)) throw new Error("无效的预览标记");
+    const guard = run.previewMarker
+      ? `if [ ! -e '${remoteDir}' ]; then ids=$(docker ps -aq --filter 'label=com.docker.compose.project=${project}') && [ -z "$ids" ] && exit 0; exit 1; fi; [ ! -L '${remoteDir}' ] && [ ! -L '${remoteDir}/compose.paseo.override.yml' ] && [ "$(head -n 1 '${remoteDir}/compose.paseo.override.yml')" = '# factory-lease ${run.previewMarker}' ] || exit 1; `
+      : "";
     await this.execImpl("ssh", sshArgs(target,
-      `if [ -d '${remoteDir}' ]; then cd '${remoteDir}' && ${downCommand} && cd / && rm -rf '${remoteDir}'; else docker compose -p '${project}' down -v --remove-orphans; fi`), {
+      guard + `if [ -d '${remoteDir}' ]; then cd '${remoteDir}' && ${downCommand} && cd / && rm -rf '${remoteDir}'; else docker compose -p '${project}' down -v --remove-orphans; fi`), {
       timeout: 45_000,
     });
     this.depHashes.delete(slug);

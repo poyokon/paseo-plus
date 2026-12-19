@@ -326,17 +326,17 @@ test("断连可查看多仓当前失败，只有安全日志链接可打开", ()
   assert.doesNotMatch(collectText(h.rerender()), /\[worker\] npm test/);
 });
 
-test("检查与复核通过后仅提供 keep-branch 安全验收且不清理工作树", async () => {
+test("检查与复核通过后仅提供 keep-branch 安全验收并沿用服务端清理设置", async () => {
   const h = createHarness({ runs: [makeReviewRun()] });
   const tree = h.renderCard("agent-main");
-  assert.match(collectText(tree), /保留分支与工作树（不合并、不推送/);
+  assert.match(collectText(tree), /保留分支，按设置安全清理工作树（不合并、不推送/);
   assert.equal(findPressables(tree, /合并|推送|清理/).length, 0);
   const acceptBtn = findPressables(tree, "验收（仅保留分支）")[0];
   assert.ok(acceptBtn && acceptBtn.props.disabled === false);
   (acceptBtn.props.onPress as () => void)();
   await new Promise((resolve) => setImmediate(resolve));
   assert.deepEqual(h.calls.acceptRun, [
-    { runId: "run-1", expectedRevision: 3, mode: "keep-branch", cleanupWorktree: false },
+    { runId: "run-1", expectedRevision: 3, mode: "keep-branch" },
   ]);
   assert.match(collectText(h.rerender()), /已结束任务 · 已保留分支与工作树/);
 });

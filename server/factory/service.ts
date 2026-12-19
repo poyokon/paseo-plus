@@ -56,8 +56,13 @@ export function registerFactory(server: PluginServerContext, options?: { bots?: 
     observeHost(context.paseo);
     return factoryOpen(input, context);
   });
+  const removeCreate = server.addHook("agent.create.after", async ({ agent }, { paseo }) => {
+    if (agent.workspaceId && !agent.background) {
+      void runner.linkIndependentReview(agent.id, agent.workspaceId, agent.parentAgentId, paseo).catch(() => {});
+    }
+  });
   const removeTurnEnd = server.addHook("agent.turn.after", async ({ agent }, { paseo }) => {
-    void runner.peerTurnEnded(agent.id, paseo).catch(() => {});
+    void runner.peerTurnEnded(agent.id, paseo, agent.workspaceId).catch(() => {});
   });
   const removeArchive = server.addHook("workspace.archive.after", async ({ workspace }) => {
     void runner.releaseWorkspacePreviews(workspace.id).catch((error) => {
@@ -123,6 +128,7 @@ export function registerFactory(server: PluginServerContext, options?: { bots?: 
   const cleanup = async () => {
     try {
       removeOpen();
+      removeCreate();
       removeTurnEnd();
       removeArchive();
       await runner.close();

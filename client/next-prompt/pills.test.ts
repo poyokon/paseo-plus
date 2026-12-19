@@ -659,6 +659,7 @@ test("eligible event triggers refreshNextPromptRpc with auto=true and turnId for
       agentId: "agent-focused",
       workspaceId: "ws-1",
       auto: true,
+      enqueue: true,
       turnId: "turn-1",
     });
     // eligible must NOT write into suggestion state Map or notify store subscribers
@@ -706,6 +707,7 @@ test("eligible event triggers refreshNextPromptRpc with auto=true and turnId for
       agentId: "agent-focused",
       workspaceId: "ws-1",
       auto: true,
+      enqueue: true,
       turnId: "turn-2",
     });
 
@@ -731,6 +733,7 @@ test("eligible event triggers refreshNextPromptRpc with auto=true and turnId for
       agentId: "agent-background",
       workspaceId: "ws-2",
       auto: true,
+      enqueue: true,
       turnId: "turn-1",
     });
   } finally {
@@ -805,6 +808,7 @@ test("pending eligible triggers on workspaceLayout change and cross-workspace fo
       agentId: "agent-b",
       workspaceId: "ws-1",
       auto: true,
+      enqueue: true,
       turnId: "turn-b-1",
     });
     // Queue is now empty -> workspaceLayout subscription is released automatically
@@ -830,6 +834,7 @@ test("pending eligible triggers on workspaceLayout change and cross-workspace fo
       agentId: "agent-other-ws",
       workspaceId: "ws-2",
       auto: true,
+      enqueue: true,
       turnId: "turn-ws2-1",
     });
     assert.equal(layouts.activeCount(), 0);

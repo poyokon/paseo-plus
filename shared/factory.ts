@@ -522,6 +522,11 @@ export const FactoryCheckRunSchema = z.object({
 export type FactoryCheckRun = z.infer<typeof FactoryCheckRunSchema>;
 
 export const FactoryPreviewSchema = z.object({
+  remoteLease: z.object({
+    marker: z.string().uuid(),
+    composeFile: z.string().min(1),
+    binding: z.string().regex(/^[a-f0-9]{64}$/),
+  }).optional(),
   status: FactoryPreviewStatusSchema,
   source: FactoryExecutionSourceSchema,
   url: nullableString,

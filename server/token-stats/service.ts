@@ -21,6 +21,7 @@ const BACKFILL_STEP_DELAY_MS = 250;
 const DIRECTORY_CACHE_MS = 30_000;
 const PERSIST_DEBOUNCE_MS = 90_000;
 const ACTIVE_SCAN_MIN_INTERVAL_MS = 3_000;
+const WARM_READ_BUDGET_MS = 200;
 const DIRECTORY_TIMEOUT_MS = 2_000;
 const INCREMENTAL_SCAN_TIMEOUT_MS = 2_500;
 const ACTIVITY_DEBOUNCE_MS = 4_000;
@@ -469,7 +470,10 @@ export function createTokenStatsService({
   ) {
     await loadReady;
     if (!disposed) {
-      const directoryReady = await waitForRpcWork(syncDirectory(paseo, forceRefresh === true), DIRECTORY_TIMEOUT_MS);
+      const warm = lastScanAt !== null && lastDirSyncAt > 0 && !forceRefresh;
+      const deadline = Date.now() + WARM_READ_BUDGET_MS;
+      const directoryReady = await waitForRpcWork(syncDirectory(paseo, forceRefresh === true),
+        warm ? WARM_READ_BUDGET_MS : DIRECTORY_TIMEOUT_MS);
       const scanAt = lastScanAt;
       const cold = scanAt === null;
       const shouldScan = forceRefresh === true || cold || Date.now() - scanAt >= ACTIVE_SCAN_MIN_INTERVAL_MS;
@@ -477,7 +481,7 @@ export function createTokenStatsService({
         const scan = scanAndContinue(forceRefresh ? 60 : 30, 8 * 1024 * 1024, forceRefresh === true);
         if (directoryReady) {
           if (cold) await scan;
-          else await waitForRpcWork(scan, INCREMENTAL_SCAN_TIMEOUT_MS);
+          else await waitForRpcWork(scan, warm ? Math.max(0, deadline - Date.now()) : INCREMENTAL_SCAN_TIMEOUT_MS);
         }
       }
     }

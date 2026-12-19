@@ -5,6 +5,7 @@ import {
   QUICK_CHOICES_BLOCK_KIND,
   QUICK_CHOICES_TEXT_KIND,
   QUICK_CHOICES_TIMELINE_VERSION,
+  decisionTable,
   quickChoicesPhaseSchema,
   type QuickChoicesBlockData,
   type QuickChoicesPhase,
@@ -725,6 +726,10 @@ export function extractReadableReplyFallback(code: string): string {
 }
 
 export function segmentRichReplyMessage(text: string, phase: QuickChoicesPhase): RichReplySegment[] {
+  if (phase === "complete") {
+    const table = decisionTable(text);
+    if (table) return table;
+  }
   return segmentMarkdownFences(text, phase, (language) =>
     language === "reply" || language === "choices" ? language : null,
   );
