@@ -199,7 +199,7 @@ async function setup(t: TestContext, theme = light, width = 375) {
   const widgets = (names: string[]) => Object.fromEntries(names.map(name => [name, widget(name)]));
   const mods: Record<string, unknown> = {
     react: renderer.react, "react/jsx-runtime": renderer.reactRuntime,
-    "react-native": { ...widgets(["Text", "View", "Pressable", "ActivityIndicator", "KeyboardAvoidingView", "Switch"]),
+    "react-native": { ...widgets(["ScrollView", "Text", "View", "Pressable", "ActivityIndicator", "KeyboardAvoidingView", "Switch"]),
       Platform: { OS: "web" }, useWindowDimensions: () => ({ width, height: 812 }) },
     "@getpaseo/plugin/client/ui": {
       ...widgets(["Combobox", "Icon", "TextInput", "ScrollView", "SettingsCard", "SettingsSelect"]),
@@ -228,6 +228,8 @@ async function setup(t: TestContext, theme = light, width = 375) {
     "@tanstack/react-query": { useQuery },
     "../../shared/bots": shared, "./tokens": tokens, "../ui/tokens": tokens,
     "./store": { useBots: () => store }, "./model": model,
+    "./layout-preview": { useBotsPreviewHost: () => false },
+    "../factory/model": { formatCompactTime: () => "" },
     "./identity": { BotAvatar: widget("Avatar"), useBotAgent: () => null },
     "./adopt-modal": { AdoptModal: widget("AdoptModal") },
   };
@@ -243,6 +245,7 @@ async function setup(t: TestContext, theme = light, width = 375) {
   load("../ui/primitives", "../client/ui/primitives.tsx");
   const launch = load("./launch", "../client/bots/launch.ts") as { createBotLauncher: typeof import("../client/bots/launch").createBotLauncher };
   load("./bot-editor-modal", "../client/bots/bot-editor-modal.tsx");
+  load("./avatar-strip", "../client/bots/avatar-strip.tsx");
   const { BotsSection } = load("./sidebar-section", "../client/bots/sidebar-section.tsx");
   load("./draft", "../client/bots/draft.tsx");
   const { BotsScreen } = load("./screen", "../client/bots/screen.tsx");
@@ -321,6 +324,7 @@ async function setup(t: TestContext, theme = light, width = 375) {
       webDocument.activeElement === managementButton ? "management" : webDocument.activeElement === otherButton ? "other" : "body",
     openSidebarManagement() {
       includeSidebar = true;
+      press("Bots 管理选项");
       const target = button("打开 Bot 管理台");
       assert.ok(target);
       webDocument.activeElement = managementButton;

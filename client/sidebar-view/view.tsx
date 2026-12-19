@@ -9,6 +9,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ActivityIndicator, Pressable, Text, View } from "react-native";
 import type { SidebarDecision } from "../../shared/sidebar-pending";
 import type { SidebarGroupingMode, SidebarViewSettings } from "../../shared/sidebar-view";
+import { useBotsPreviewHost } from "../bots/layout-preview";
 import { BotsSection } from "../bots/sidebar-section";
 import { Button } from "../ui/primitives";
 import { SectionErrorBoundary } from "./error-boundary";
@@ -300,6 +301,7 @@ export function GroupedSidebarView(view: PluginSidebarViewProps & Pick<
     optimisticControllerRef.current?.commitArchiveNow(key);
   }, []);
 
+  const botsPreviewHost = useBotsPreviewHost();
   const data = useSidebarData({
     groupingMode,
     collapsedGroups,
@@ -509,7 +511,7 @@ export function GroupedSidebarView(view: PluginSidebarViewProps & Pick<
         keyboardShouldPersistTaps="handled"
       >
         <SectionErrorBoundary label="Bots" theme={theme}>
-          <BotsSection
+          {data.hosts.length > 0 && !botsPreviewHost && !data.bots.layoutPreview && <BotsSection
             theme={theme}
             store={data.bots}
             openDraft={view.openBotDraft}
@@ -532,7 +534,7 @@ export function GroupedSidebarView(view: PluginSidebarViewProps & Pick<
                 },
               )
             }
-          />
+          />}
         </SectionErrorBoundary>
 
         <SidebarWorkspaceSections

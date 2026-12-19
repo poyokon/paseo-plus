@@ -500,11 +500,13 @@ test("registration serves an initial snapshot and releases subscribers on abort 
   const events: number[] = [];
   let initial!: () => void;
   const ready = new Promise<void>((resolve) => { initial = resolve; });
-  watch?.({}, { paseo, signal: signal.signal, push: async (event) => {
+  assert.ok(watch);
+  const result = watch({}, { paseo, signal: signal.signal, push: async (event) => {
     assert.equal(event.hostId, "test-host");
     events.push(event.bots.length);
     initial();
   } });
+  assert.equal(result, undefined);
   await ready;
   await service.create(draft);
   assert.deepEqual(events, [0, 1]);
@@ -513,6 +515,77 @@ test("registration serves an initial snapshot and releases subscribers on abort 
   assert.deepEqual(events, [0, 1]);
   await cleanup();
   assert.equal(removed, true);
+});
+
+test("layout preview blocks Bot RPCs even if its host identity changes", async (t) => {
+  const { store, paseo } = await fixture(t);
+  const originalMode = process.env.PREVIEW_MODE;
+  t.after(() => {
+    if (originalMode === undefined) delete process.env.PREVIEW_MODE;
+    else process.env.PREVIEW_MODE = originalMode;
+  });
+  type Server = Parameters<typeof registerBots>[0];
+  let watch!: (input: object, context: {
+    paseo: Paseo; signal: AbortSignal; push(event: unknown): Promise<void>;
+  }) => void;
+  const rpcs = new Map<string, (input: unknown, context: { paseo: Paseo; signal: AbortSignal }) => Promise<unknown>>();
+  const server = {
+    addHook: () => () => {},
+    handle: (contract: { name: string }, callback: typeof watch) => {
+      if (contract.name === "bots.watch") watch = callback;
+      else rpcs.set(contract.name, callback as unknown as NonNullable<ReturnType<typeof rpcs.get>>);
+    },
+  } as unknown as Server;
+  let serverId = "srv_paseopreview";
+  t.mock.method(paseo.hosts, "list", async () => {
+    if (!serverId) throw new Error("Host lookup failed");
+    return { self: { serverId } };
+  });
+  const snapshot = async () => {
+    const controller = new AbortController();
+    try {
+      return await new Promise((resolve) => {
+        assert.equal(watch({}, {
+          paseo, signal: controller.signal, push: async (event) => { resolve(event); },
+        }), undefined);
+      });
+    } finally {
+      controller.abort();
+    }
+  };
+  delete process.env.PREVIEW_MODE;
+  const disabled = registerBots(server, store);
+  assert.deepEqual(await snapshot(), { bots: [], hostId: "srv_paseopreview", error: null });
+  const context = { paseo, signal: new AbortController().signal };
+  await rpcs.get("bots.create")!(draft, context);
+  assert.equal((await store.read()).length, 1);
+  await disabled();
+
+  process.env.PREVIEW_MODE = "true";
+  const { store: previewStore } = await fixture(t);
+  t.after(registerBots(server, previewStore));
+  assert.deepEqual(await snapshot(), { bots: [], hostId: null, error: null, layoutPreview: true });
+  const calls = [...rpcs.entries()];
+  assert.equal(calls.length, 22);
+  for (const [name, call] of calls) {
+    await assert.rejects(async () => call(name === "bots.create" ? draft : { id: "sample" }, context), /隔离预览/, name);
+  }
+  assert.deepEqual(await previewStore.read(), []);
+  serverId = "test-host";
+  assert.deepEqual(await snapshot(), { bots: [], hostId: null, error: "无法确认 Bots 预览主机" });
+  await assert.rejects(rpcs.get("bots.list")!({}, context), /隔离预览/);
+  await assert.rejects(rpcs.get("bots.create")!(draft, context), /隔离预览/);
+  assert.deepEqual(await previewStore.read(), []);
+  serverId = "";
+  await assert.rejects(rpcs.get("bots.list")!({}, context), /隔离预览/);
+  assert.deepEqual(await snapshot(), { bots: [], hostId: null, error: "无法确认 Bots 预览主机" });
+
+  const controller = new AbortController();
+  const events: unknown[] = [];
+  watch({}, { paseo, signal: controller.signal, push: async (event) => { events.push(event); } });
+  controller.abort();
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.deepEqual(events, []);
 });
 
 test("subscription retries a failed host lookup and caches the recovered ID", async (t) => {
