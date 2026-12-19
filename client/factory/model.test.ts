@@ -26,6 +26,7 @@ const {
   HUMAN_EXECUTION_KIND_LABELS,
   HUMAN_PHASE_LABELS,
   applyLiveAgentToSession,
+  batchCleanupRows,
   buildAcceptanceProofBrief,
   buildAcceptanceSummary,
   buildArtifactStats,
@@ -1801,4 +1802,19 @@ test("acceptance keeps distinct repository and command pairs and respects same-t
   const summary = buildAcceptanceSummary(run);
   assert.deepEqual(summary.failedChecks.map((check) => check.id), ["failed"]);
   assert.deepEqual(summary.verifiedChecks.map((check) => check.id), ["other", "retry"]);
+});
+
+test("batch cleanup choices protect unknown, dirty and remote worktrees", () => {
+  const runs = ["clean", "dirty", "unknown", "remote", "running", "archived"].map((id) => makeRun(id, {
+    status: id === "running" ? "running" : "ready",
+    archivedAt: id === "archived" ? T4 : null,
+  }));
+  const rows = batchCleanupRows(runs, [
+    { runId: "clean", worktreeStatus: "clean" },
+    { runId: "dirty", worktreeStatus: "dirty", dirtyFileCount: 3 },
+    { runId: "remote", worktreeStatus: "missing", skipReason: "active_remote_step" },
+  ]);
+  assert.deepEqual(rows.map(({ runId, safe }) => [runId, safe]),
+    [["clean", true], ["dirty", false], ["unknown", false], ["remote", false]]);
+  assert.match(rows[1]!.worktreeLabel, /3 个文件/);
 });

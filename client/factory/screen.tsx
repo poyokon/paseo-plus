@@ -1,5 +1,6 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import {
+  openExternalUrl,
   useWorkspaceLayout,
   type PluginScreenProps,
   type PluginSidebarItemProps,
@@ -9,12 +10,16 @@ import { useMemo, useState } from "react";
 import { Pressable, Text, View, type LayoutChangeEvent } from "react-native";
 import {
   FACTORY_SCREEN_ID,
+  isFactoryWaitingRun,
+  type FactoryRunSafety,
   type FactoryRun,
 } from "../../shared/factory";
-import { Button, Notice, SearchField, StatusDot } from "../ui/primitives";
+import { Button, ConfirmBar, Notice, SearchField, StatusDot } from "../ui/primitives";
 import { alphaHex, createUiTokens, font, radius, space, stroke } from "../ui/tokens";
 import { FactoryArtifactBench } from "./artifact-bench";
 import {
+  batchCleanupRows,
+  batchSkipLabel,
   buildArtifactStats,
   buildKanbanColumns,
   buildRunProgress,
@@ -37,7 +42,7 @@ import {
 } from "./session-detail";
 import { FactorySettingsScreen } from "./settings";
 import { FactoryStartModal } from "./start-modal";
-import { openFactoryPanel, useFactoryFeed } from "./store";
+import { openFactoryPanel, useFactoryFeed, type FactoryFeed } from "./store";
 
 const DUAL_PANE_MIN_WIDTH = 840;
 const KANBAN_BOARD_MIN_WIDTH = 920;
@@ -617,6 +622,111 @@ function SelectedRunBenchPane({
   );
 }
 
+type BatchCleanupInspection = {
+  runs: readonly FactoryRun[];
+  safety?: FactoryRunSafety[];
+  error?: string;
+};
+
+function BatchCleanupDialog({ theme, feed, inspection, readOnly, onClose }: {
+  theme: PluginTheme;
+  feed: FactoryFeed;
+  inspection: BatchCleanupInspection;
+  readOnly: boolean;
+  onClose(): void;
+}) {
+  const t = createUiTokens(theme);
+  const [skips, setSkips] = useState<FactoryRunSafety[]>([]);
+  const [selected, setSelected] = useState<string[] | null>(null);
+  const [finished, setFinished] = useState<string[]>([]);
+  const [busy, setBusy] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [receipt, setReceipt] = useState<string[]>([]);
+  const [error, setError] = useState("");
+  const loading = !inspection.safety && !inspection.error;
+  const errorMessage = error || inspection.error;
+  const rows = batchCleanupRows(inspection.runs, [...(inspection.safety ?? []), ...skips])
+    .filter((row) => !finished.includes(row.runId));
+  const blocked = readOnly || loading || busy;
+  const safeIds = rows.filter((row) => row.safe).map((row) => row.runId);
+  const ids = selected ? selected.filter((id) => safeIds.includes(id)) : safeIds.slice(0, 50);
+
+  async function submit(permanent: boolean) {
+    if (blocked || ids.length === 0) return;
+    setBusy(true);
+    setConfirmDelete(false);
+    setError("");
+    setReceipt([]);
+    try {
+      const result = permanent
+        ? await feed.deleteRuns({ runIds: ids, protectPendingWorktrees: true })
+        : await feed.discardRuns({ runIds: ids });
+      const succeeded = "deletedIds" in result ? result.deletedIds : result.discardedIds;
+      setFinished((previous) => [...previous, ...succeeded]);
+      setSelected([]);
+      setSkips((previous) => [...previous, ...(result.skipped ?? []).map(({ runId, reason }) => ({
+        runId, worktreeStatus: "unknown" as const, skipReason: reason,
+      }))]);
+      setReceipt([
+        `${permanent ? "已永久删除记录" : "已放弃并归档"} ${succeeded.length} 项，跳过 ${result.skippedIds.length} 项`,
+        ...result.skippedIds.map((id) => {
+          const title = rows.find((row) => row.runId === id)?.title ?? id;
+          return `${title}：${batchSkipLabel(result.skipped?.find((item) => item.runId === id)?.reason)}`;
+        }),
+      ]);
+    } catch (cause) {
+      setError(String(cause));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Modal open title="批量清理待处理任务" onOpenChange={(open) => { if (!open && !busy) onClose(); }}>
+      <Modal.Content>
+        <View style={{ gap: space.sm }}>
+          {loading ? <Text style={{ color: t.muted }}>正在检查工作树…</Text> : null}
+          {errorMessage ? <Notice theme={theme} tone="danger" message={errorMessage} /> : null}
+          {receipt.map((line, index) => <Notice key={index} theme={theme} message={line} />)}
+          {rows.map((row) => {
+            const checked = ids.includes(row.runId);
+            const disabled = blocked || !row.safe || confirmDelete || (!checked && ids.length >= 50);
+            return (
+              <View key={row.runId} style={{ gap: space.xs, padding: space.sm, backgroundColor: t.surface1, borderRadius: radius.small }}>
+                <Pressable accessibilityRole="checkbox" accessibilityLabel={row.title}
+                  accessibilityState={{ checked, disabled }} disabled={disabled} onPress={() =>
+                    setSelected(checked ? ids.filter((id) => id !== row.runId) : [...ids, row.runId])
+                  }>
+                  <Text style={{ color: t.foreground }}>{checked ? "☑" : "☐"} {row.title}</Text>
+                  <Text style={{ color: row.safe ? t.muted : t.warning }}>
+                    {row.status} · {row.worktreeLabel}{row.skipLabel ? ` · ${row.skipLabel}` : ""}
+                  </Text>
+                </Pressable>
+                {row.prUrl ? <Pressable accessibilityRole="link" onPress={() => {
+                  if (row.prUrl) void openExternalUrl(row.prUrl).catch((cause) => setError(String(cause)));
+                }}><Text style={{ color: t.info }}>打开 PR</Text></Pressable> : null}
+              </View>
+            );
+          })}
+          <Text style={{ color: t.muted }}>已选 {ids.length} 项，每次最多 50 项</Text>
+          {confirmDelete ? (
+            <ConfirmBar theme={theme} message={`永久删除选中的 ${ids.length} 条任务记录，操作无法撤销。`}
+              label="确认永久删除" disabled={blocked || !ids.length} onConfirm={() => void submit(true)}
+              onCancel={() => setConfirmDelete(false)} />
+          ) : (
+            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: space.sm }}>
+              <Button theme={theme} variant="primary" label="放弃并归档（保留代码）"
+                disabled={blocked || !ids.length} onPress={() => void submit(false)} />
+              <Button theme={theme} variant="danger" label="永久删除记录（保留代码）"
+                disabled={blocked || !ids.length} onPress={() => setConfirmDelete(true)} />
+            </View>
+          )}
+        </View>
+      </Modal.Content>
+    </Modal>
+  );
+}
+
 function KanbanColumnView({
   theme,
   column,
@@ -624,6 +734,7 @@ function KanbanColumnView({
   onOpenChat,
   onArchiveRun,
   onArchiveAll,
+  onBatchCleanup,
   readOnly = false,
 }: {
   theme: PluginTheme;
@@ -632,6 +743,7 @@ function KanbanColumnView({
   onOpenChat(run: FactoryRun): void;
   onArchiveRun?: (runId: string) => void;
   onArchiveAll?: () => void;
+  onBatchCleanup?: () => void;
   readOnly?: boolean;
 }) {
   const t = createUiTokens(theme);
@@ -666,12 +778,12 @@ function KanbanColumnView({
           </Text>
         </View>
         <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm }}>
-          {column.key === "done" && column.runs.length > 0 && onArchiveAll ? (
+          {onArchiveAll || onBatchCleanup ? (
             <Pressable
               accessibilityRole="button"
-              accessibilityLabel="全部归档已完成任务"
+              accessibilityLabel={onBatchCleanup ? "批量清理" : "全部归档已完成任务"}
               disabled={readOnly}
-              onPress={onArchiveAll}
+              onPress={onBatchCleanup ?? onArchiveAll}
               style={({ pressed }) => ({
                 flexDirection: "row",
                 alignItems: "center",
@@ -686,7 +798,7 @@ function KanbanColumnView({
               })}
             >
               <Icon name="Archive" size={11} color={t.muted} />
-              <Text style={{ color: t.muted, fontSize: 11, fontWeight: "500" }}>全部归档</Text>
+              <Text style={{ color: t.muted, fontSize: 11, fontWeight: "500" }}>{onBatchCleanup ? "批量清理" : "全部归档"}</Text>
             </Pressable>
           ) : null}
           <Text style={{ color: t.muted, fontSize: 12, fontWeight: "600", fontVariant: ["tabular-nums"] }}>
@@ -735,6 +847,7 @@ export function FactoryScreen(props: PluginScreenProps) {
 
   const [containerWidth, setContainerWidth] = useState(0);
   const [query, setQuery] = useState("");
+  const [cleanupInspection, setCleanupInspection] = useState<BatchCleanupInspection | null>(null);
   const [lastParamRunId, setLastParamRunId] = useState<string | undefined>(params.runId);
   const [selectedId, setSelectedId] = useState<string | null>(params.runId ?? null);
   const [viewMode, setViewMode] = useState<"split" | "board">("split");
@@ -829,6 +942,19 @@ export function FactoryScreen(props: PluginScreenProps) {
   }
 
   const doneRunIds = board.columns[2].runs.map((item) => item.id);
+  const waitingRuns = board.columns[1].runs.filter(isFactoryWaitingRun);
+  async function openBatchCleanup() {
+    if (readOnly || !waitingRuns.length) return;
+    const inspection = { runs: waitingRuns };
+    setCleanupInspection(inspection);
+    try {
+      const safety = await feed.inspectRunWorktrees(waitingRuns.map((run) => run.id));
+      setCleanupInspection((current) => current === inspection ? { ...inspection, safety } : current);
+    } catch (cause) {
+      const error = `工作树检查失败：${String(cause)}`;
+      setCleanupInspection((current) => current === inspection ? { ...inspection, error } : current);
+    }
+  }
   const archivedExpanded = archivedOpen || (query.trim().length > 0 && board.archived.length > 0);
 
   const railContent = (
@@ -848,12 +974,12 @@ export function FactoryScreen(props: PluginScreenProps) {
                 <Text style={{ color: t.muted, fontSize: font.small, fontWeight: "600" }}>{col.title}</Text>
               </Pressable>
               <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm }}>
-                {col.key === "done" && doneRunIds.length > 0 ? (
+                {(col.key === "done" && doneRunIds.length > 0) || (col.key === "attention" && waitingRuns.length > 0) ? (
                   <Pressable
                     accessibilityRole="button"
-                    accessibilityLabel="全部归档已完成任务"
+                    accessibilityLabel={col.key === "attention" ? "批量清理" : "全部归档已完成任务"}
                     disabled={readOnly}
-                    onPress={() => void handleArchiveRuns(doneRunIds, true)}
+                    onPress={col.key === "attention" ? openBatchCleanup : () => void handleArchiveRuns(doneRunIds, true)}
                     style={({ pressed }) => ({
                       flexDirection: "row",
                       alignItems: "center",
@@ -866,7 +992,7 @@ export function FactoryScreen(props: PluginScreenProps) {
                     })}
                   >
                     <Icon name="Archive" size={11} color={t.muted} />
-                    <Text style={{ color: t.muted, fontSize: 11, fontWeight: "500" }}>全部归档</Text>
+                    <Text style={{ color: t.muted, fontSize: 11, fontWeight: "500" }}>{col.key === "attention" ? "批量清理" : "全部归档"}</Text>
                   </Pressable>
                 ) : null}
                 <Text style={{ color: t.muted, fontSize: 11, fontVariant: ["tabular-nums"] }}>{col.runs.length}</Text>
@@ -1135,7 +1261,8 @@ export function FactoryScreen(props: PluginScreenProps) {
                   onSelect={handleSelect}
                   onOpenChat={openRunChat}
                   onArchiveRun={col.key === "done" ? (runId) => void handleArchiveRuns([runId], true) : undefined}
-                  onArchiveAll={col.key === "done" ? () => void handleArchiveRuns(doneRunIds, true) : undefined}
+                  onBatchCleanup={col.key === "attention" && waitingRuns.length > 0 ? openBatchCleanup : undefined}
+                  onArchiveAll={col.key === "done" && doneRunIds.length > 0 ? () => void handleArchiveRuns(doneRunIds, true) : undefined}
                 />
               ))}
             </View>
@@ -1207,6 +1334,9 @@ export function FactoryScreen(props: PluginScreenProps) {
       ) : (
         <View style={{ flex: 1, minHeight: 0 }}>{railContent}</View>
       )}
+
+      {cleanupInspection ? <BatchCleanupDialog theme={theme} feed={feed} inspection={cleanupInspection}
+        readOnly={readOnly} onClose={() => setCleanupInspection(null)} /> : null}
 
       <FactoryStartModal
         theme={theme}

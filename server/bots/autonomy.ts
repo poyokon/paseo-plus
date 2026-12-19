@@ -93,6 +93,7 @@ export function evaluateBotToolAction(bot: Pick<BotRecord, "autonomy">, toolName
   if (turnKind === "schedule") {
     return "定时巡检轮次仅允许只读查询，禁止发起或变更工厂任务。";
   }
+  if (toolName === "factory_discard_runs") return "自动化轮次仅可查询待处理任务，禁止批量放弃。";
   if (toolName === "factory_deploy_staging" || toolName === "factory_archive_runs" ||
       (toolName === "factory_launch_autopilot" && (input.stopAt !== "preview" || input.autoMergePr === true)) ||
       (toolName === "factory_control" && input.action === "accept")) {
