@@ -959,6 +959,7 @@ export function areSidebarSettingsEqual(
     left.emptySectionExpanded === right.emptySectionExpanded &&
     left.unreadSectionCollapsed === right.unreadSectionCollapsed &&
     left.pendingSectionCollapsed === right.pendingSectionCollapsed &&
+    left.botsSectionCollapsed === right.botsSectionCollapsed &&
     left.runningSectionCollapsed === right.runningSectionCollapsed &&
     left.factoryTaskSectionCollapsed === right.factoryTaskSectionCollapsed &&
     left.factoryRunningSectionCollapsed === right.factoryRunningSectionCollapsed &&

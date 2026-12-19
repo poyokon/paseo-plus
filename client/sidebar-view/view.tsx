@@ -3,8 +3,10 @@ import {
   botOnlyWorkspaceKeys,
   botOwnerIds,
   buildBotProjectDisplayNameIndex,
+  buildBotWorkspaceLookup,
   isDedicatedBotProject,
   resolveBotProjectDisplayName,
+  resolveWorkspaceBot,
 } from "../bots/model";
 import { BotsSection } from "../bots/sidebar-section";
 import { useBots } from "../bots/store";
@@ -13,7 +15,7 @@ import { useSidebarPending } from "./use-pending";
 import type { SidebarPendingSignal } from "../../shared/sidebar-pending";
 import { Button, SearchField, SegmentedControl } from "../ui/primitives";
 import { font, radius, space } from "../ui/tokens";
-import type { PluginProjectSnapshot, WorkspaceIndicator } from "@getpaseo/plugin";
+import type { PluginProjectSnapshot, PluginWorkspaceSnapshot, WorkspaceIndicator } from "@getpaseo/plugin";
 import {
   useAgents,
   useHosts,
@@ -83,6 +85,7 @@ import {
   WorkspaceItemRow,
   getProjectWorkspaceRailLeft,
   indicatorColor,
+  type WorkspaceRowBotContext,
 } from "./rows";
 import { useSidebarDeviceState } from "./use-device-state";
 
@@ -264,6 +267,7 @@ export function GroupedSidebarView(view: PluginSidebarViewProps & Pick<
     emptySectionExpanded,
     unreadSectionCollapsed,
     pendingSectionCollapsed,
+    botsSectionCollapsed,
     runningSectionCollapsed,
     factoryTaskSectionCollapsed,
     factoryRunningSectionCollapsed,
@@ -419,8 +423,22 @@ export function GroupedSidebarView(view: PluginSidebarViewProps & Pick<
 
   const hideBotThreads = device.values.hideBotThreads;
   const botAgentIds = useMemo(() => botOwnerIds(bots.bots), [bots.bots]);
+  const botLookup = useMemo(
+    () => buildBotWorkspaceLookup(bots.bots, bots.hostId),
+    [bots.bots, bots.hostId],
+  );
   const ownedByBot = (agent: { id: string; hostId: string }) =>
     hideBotThreads && agent.hostId === bots.hostId && botAgentIds.has(agent.id);
+  const withBotWorkspaceSearchMeta = <
+    T extends Pick<PluginWorkspaceSnapshot, "ref" | "hostId" | "metadata" | "projectDisplayName">,
+  >(ws: T): T => {
+    const bot = resolveWorkspaceBot(ws, botLookup, bots.hostId);
+    if (!bot) return ws;
+    return {
+      ...ws,
+      projectDisplayName: `${bot.name} ${ws.projectDisplayName}`,
+    };
+  };
   const botThreadGroups = useAgents({
     hosts: hostFilter,
     where: (agent) => ownedByBot(agent) && countsForBotWorkspaceVisibility(agent),
@@ -455,7 +473,7 @@ export function GroupedSidebarView(view: PluginSidebarViewProps & Pick<
 
   const unreadAgentGroups = useAgents({
     hosts: hostFilter,
-    where: (agent) => !ownedByBot(agent) && isAgentUnread(agent),
+    where: isAgentUnread,
     groupBy: (agent) => agent.workspace.key,
   });
 
@@ -466,7 +484,7 @@ export function GroupedSidebarView(view: PluginSidebarViewProps & Pick<
 
   const ordinaryRunningAgentGroups = useAgents({
     hosts: hostFilter,
-    where: (agent) => !ownedByBot(agent) && isOrdinaryAgentRunningForSidebar(agent),
+    where: isOrdinaryAgentRunningForSidebar,
     groupBy: (agent) => agent.workspace.key,
   });
 
@@ -518,11 +536,10 @@ export function GroupedSidebarView(view: PluginSidebarViewProps & Pick<
   const unreadWorkspaces = useWorkspaces({
     hosts: hostFilter,
     where: (ws) =>
-      !isHiddenBotWorkspace(ws) &&
       !pendingArchives.has(ws.ref.key) &&
       isWorkspaceUnread(ws, unreadAgentWorkspaceKeys, factoryAgentWorkspaceKeys) &&
       (!isSearching ||
-        matchesWorkspaceQuery(ws, searchTerms, runningAgentWorkspaceKeys.has(ws.ref.key))),
+        matchesWorkspaceQuery(withBotWorkspaceSearchMeta(ws), searchTerms, runningAgentWorkspaceKeys.has(ws.ref.key))),
     orderBy: compareUnreadWorkspaces,
   });
 
@@ -534,7 +551,6 @@ export function GroupedSidebarView(view: PluginSidebarViewProps & Pick<
   const runningWorkspaces = useWorkspaces({
     hosts: hostFilter,
     where: (ws) =>
-      !isHiddenBotWorkspace(ws) &&
       !pendingArchives.has(ws.ref.key) &&
       !isWorkspaceUnread(ws, unreadAgentWorkspaceKeys, factoryAgentWorkspaceKeys) &&
       isWorkspaceRunning(
@@ -544,7 +560,7 @@ export function GroupedSidebarView(view: PluginSidebarViewProps & Pick<
         factoryAgentWorkspaceKeys,
       ) &&
       (!isSearching ||
-        matchesWorkspaceQuery(ws, searchTerms, runningAgentWorkspaceKeys.has(ws.ref.key))),
+        matchesWorkspaceQuery(withBotWorkspaceSearchMeta(ws), searchTerms, runningAgentWorkspaceKeys.has(ws.ref.key))),
     orderBy: compareRunningWorkspaces,
   });
 
@@ -563,8 +579,7 @@ export function GroupedSidebarView(view: PluginSidebarViewProps & Pick<
     const signals = new Map<string, SidebarPendingSignal>();
     const ordinaryAgentKeys = new Set(ordinaryAgentGroups.flatMap((group) => group.items.map((ref) => ref.key)));
     for (const decision of decisions) {
-      if (!pendingHostId || botAgentIds.has(decision.agentId) ||
-          !ordinaryAgentKeys.has(JSON.stringify([pendingHostId, decision.agentId]))) continue;
+      if (!pendingHostId || !ordinaryAgentKeys.has(JSON.stringify([pendingHostId, decision.agentId]))) continue;
       const key = JSON.stringify([pendingHostId, decision.workspaceId]);
       if (!signals.has(key)) signals.set(key, decision);
     }
@@ -579,12 +594,12 @@ export function GroupedSidebarView(view: PluginSidebarViewProps & Pick<
       }
     }
     return signals;
-  }, [ordinaryAgentGroups, decisions, pendingHostId, botAgentIds, factoryPending, factorySnapshot?.hostId, bots.hostId, hosts]);
+  }, [ordinaryAgentGroups, decisions, pendingHostId, factoryPending, factorySnapshot?.hostId, bots.hostId, hosts]);
 
   const pendingCandidates = useWorkspaces({
     hosts: hostFilter,
     where: (ws) => pendingSignals.has(ws.ref.key) && !ws.archivingAt &&
-      !isHiddenBotWorkspace(ws) && !pendingArchives.has(ws.ref.key) &&
+      !pendingArchives.has(ws.ref.key) &&
       isWorkspacePendingCandidate(ws, unreadAgentWorkspaceKeys, runningAgentWorkspaceKeys,
         factoryAgentWorkspaceKeys, ordinaryAgentWorkspaceKeys),
     orderBy: compareRecentWorkspaces,
@@ -593,7 +608,7 @@ export function GroupedSidebarView(view: PluginSidebarViewProps & Pick<
   const pendingSearchMatches = useWorkspaces({
     hosts: hostFilter,
     where: (ws) => isSearching && pendingKeys.has(ws.ref.key) &&
-      matchesWorkspaceQuery(ws, searchTerms, false, pendingSignals.get(ws.ref.key)),
+      matchesWorkspaceQuery(withBotWorkspaceSearchMeta(ws), searchTerms, false, pendingSignals.get(ws.ref.key)),
     orderBy: compareRecentWorkspaces,
   });
   const pendingWorkspaces = isSearching ? pendingSearchMatches : pendingCandidates;
@@ -605,11 +620,10 @@ export function GroupedSidebarView(view: PluginSidebarViewProps & Pick<
   const factoryTaskWorkspaces = useWorkspaces({
     hosts: hostFilter,
     where: (ws) =>
-      !isHiddenBotWorkspace(ws) &&
       !pendingArchives.has(ws.ref.key) &&
       isWorkspaceFactoryTask(ws, factoryTaskWorkspaceKeys, unreadWorkspaceKeys, standardRunningWorkspaceKeys, pendingKeys) &&
       (!isSearching ||
-        matchesWorkspaceQuery(ws, searchTerms, runningAgentWorkspaceKeys.has(ws.ref.key))),
+        matchesWorkspaceQuery(withBotWorkspaceSearchMeta(ws), searchTerms, runningAgentWorkspaceKeys.has(ws.ref.key))),
     orderBy: compareRecentWorkspaces,
   });
   const visibleFactoryTaskWorkspaceKeys = useMemo(
@@ -631,12 +645,11 @@ export function GroupedSidebarView(view: PluginSidebarViewProps & Pick<
   const recentCandidateWorkspaces = useWorkspaces({
     hosts: hostFilter,
     where: (ws) =>
-      !isHiddenBotWorkspace(ws) &&
       !pendingArchives.has(ws.ref.key) &&
       !isFactoryOnlyWorkspace(ws, factoryAgentWorkspaceKeys, ordinaryAgentWorkspaceKeys) &&
       !isEffectivelyPinned(ws.ref.key, ws.pinnedAt, pinOverrides) &&
       isWorkspaceRecentCandidate(ws, recentExcludedKeys) &&
-      (!isSearching || matchesWorkspaceQuery(ws, searchTerms)),
+      (!isSearching || matchesWorkspaceQuery(withBotWorkspaceSearchMeta(ws), searchTerms)),
     orderBy: compareRecentWorkspaces,
   });
 
@@ -753,11 +766,10 @@ export function GroupedSidebarView(view: PluginSidebarViewProps & Pick<
     where: (ws) =>
       !ws.background &&
       !isFactoryOnlyWorkspace(ws, factoryAgentWorkspaceKeys, ordinaryAgentWorkspaceKeys) &&
-      !isHiddenBotWorkspace(ws) &&
       !pendingArchives.has(ws.ref.key) &&
       isEffectivelyPinned(ws.ref.key, ws.pinnedAt, pinOverrides) &&
       (!isSearching ||
-        matchesWorkspaceQuery(ws, searchTerms, runningAgentWorkspaceKeys.has(ws.ref.key))),
+        matchesWorkspaceQuery(withBotWorkspaceSearchMeta(ws), searchTerms, runningAgentWorkspaceKeys.has(ws.ref.key))),
     orderBy: (left, right) =>
       comparePinnedWorkspaces(
         {
@@ -892,6 +904,14 @@ export function GroupedSidebarView(view: PluginSidebarViewProps & Pick<
     return map;
   }, [botProjectDisplayNameGroups]);
 
+  const botRowContext = useMemo<WorkspaceRowBotContext>(
+    () => ({
+      resolveBot: (ws) => resolveWorkspaceBot(ws, botLookup, bots.hostId),
+      projectDisplayNameByKey,
+    }),
+    [botLookup, bots.hostId, projectDisplayNameByKey],
+  );
+
   const projection = useMemo(
     () =>
       buildSidebarProjection({
@@ -927,8 +947,11 @@ export function GroupedSidebarView(view: PluginSidebarViewProps & Pick<
         set.add(ref.key);
       }
     }
+    for (const ref of pinnedWorkspaces) {
+      set.add(ref.key);
+    }
     return set;
-  }, [pinnedByProjectGroups]);
+  }, [pinnedByProjectGroups, pinnedWorkspaces]);
 
   const collapsedGroupSet = useMemo(() => new Set(collapsedGroups), [collapsedGroups]);
   const collapsedProjectSet = useMemo(() => new Set(collapsedProjects), [collapsedProjects]);
@@ -1009,6 +1032,12 @@ export function GroupedSidebarView(view: PluginSidebarViewProps & Pick<
     }
   }, [ignore]);
 
+  const toggleBotsSection = useCallback(() => {
+    device.update((current) => ({
+      ...current,
+      botsSectionCollapsed: !current.botsSectionCollapsed,
+    }));
+  }, [device]);
   const toggleRunningSection = useCallback(() => {
     device.update((current) => ({
       ...current,
@@ -1296,6 +1325,7 @@ export function GroupedSidebarView(view: PluginSidebarViewProps & Pick<
                     hostLabel={
                       showHostBadges ? (hostLabelsById.get(workspaceRef.hostId) ?? null) : null
                     }
+                    botContext={botRowContext}
                     navigation={navigation}
                     theme={theme}
                     compact={compact}
@@ -1391,9 +1421,9 @@ export function GroupedSidebarView(view: PluginSidebarViewProps & Pick<
               <Button theme={theme} label="变更行数" size="sm" selected={showDiffStat}
                 icon="Diff" onPress={toggleShowDiffStat}
                 accessibilityLabel={showDiffStat ? "隐藏 Git 变更行数" : "显示 Git 变更行数"} />
-              <Button theme={theme} label="隐藏 Bot 项目与工作区" size="sm" selected={hideBotThreads}
+              <Button theme={theme} label="隐藏 Bot 项目树" size="sm" selected={hideBotThreads}
                 icon={hideBotThreads ? "EyeOff" : "Bot"} onPress={toggleHideBotThreads}
-                accessibilityLabel={hideBotThreads ? "显示 Bot 项目与工作区" : "隐藏 Bot 项目与工作区"} />
+                accessibilityLabel={hideBotThreads ? "在项目树中显示 Bot 项目" : "在项目树中隐藏 Bot 项目"} />
               {visibleGroupKeys.length > 0 && !isSearching && (
                 <Button theme={theme} variant="ghost" size="sm" onPress={toggleAllGroups}
                   label={allVisibleGroupsCollapsed ? "全部展开" : "全部折叠"} />
@@ -1513,6 +1543,9 @@ export function GroupedSidebarView(view: PluginSidebarViewProps & Pick<
       >
         <SectionErrorBoundary label="Bots" theme={theme}>
           <BotsSection theme={theme} store={bots} compact={compact} searchQuery={query}
+            collapsed={botsSectionCollapsed}
+            onToggleCollapsed={toggleBotsSection}
+            activeAgentId={active.agent && active.agent.hostId === bots.hostId ? active.agent.id : null}
             showDivider={unreadWorkspaces.length > 0 || hasSectionsBelowUnread}
             openScreen={view.openScreen}
             open={(id, hostId) => navigation.openAgent(
@@ -1655,6 +1688,7 @@ export function GroupedSidebarView(view: PluginSidebarViewProps & Pick<
                   hostLabel={
                     showHostBadges ? (hostLabelsById.get(workspaceRef.hostId) ?? null) : null
                   }
+                  botContext={botRowContext}
                   navigation={navigation}
                   theme={theme}
                   compact={compact}

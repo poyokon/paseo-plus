@@ -46,14 +46,34 @@ function createRow({
   labels = ["软件工厂", "前端"],
   pendingStatus,
   onIgnorePending,
+  showProjectName = false,
+  projectDisplayName = "poyokon/paseo-plus",
+  projectKey = "proj-1",
+  branch = null,
+  botContext = null,
 }: {
   active?: boolean;
   indicator?: PluginWorkspaceSnapshot["indicator"];
   labels?: string[];
   pendingStatus?: Parameters<typeof WorkspaceItemRow>[0]["pendingStatus"];
   onIgnorePending?: () => void;
+  showProjectName?: boolean;
+  projectDisplayName?: string;
+  projectKey?: string;
+  branch?: string | null;
+  botContext?: Parameters<typeof WorkspaceItemRow>[0]["botContext"];
 } = {}) {
-  const workspace = { title, labels, indicator, indicatorLabel: null };
+  const workspace = {
+    ref: { key: JSON.stringify(["host-a", "ws-1"]) },
+    hostId: "host-a",
+    project: { key: projectKey },
+    projectDisplayName,
+    branch,
+    title,
+    labels,
+    indicator,
+    indicatorLabel: null,
+  };
   let hovered = false;
   const jsx = (type: unknown, props: VNode["props"]): VNode => ({ type, props });
   const modules: Record<string, unknown> = {
@@ -85,21 +105,22 @@ function createRow({
       compact: true,
       effectivePinned: false,
       hitstopActive: false,
-      showProjectName: false,
+      showProjectName,
       showDiffStat: false,
       hostLabel: null,
       pendingStatus,
       onIgnorePending,
+      botContext,
       onTogglePin() {},
       onRequestArchive() {},
     });
     const open = children(root).find((node) => node.type === "Pressable");
     assert.ok(open);
     const [, content] = children(open);
-    const [heading] = children(content);
+    const [heading, metaRow] = children(content);
     const [titleNode, group, urgent] = children(heading);
     const [pill, overflow] = group ? children(group) : [];
-    return { root, open, titleNode, group, urgent, pill, overflow };
+    return { root, open, titleNode, group, urgent, pill, overflow, metaRow };
   };
   return render;
 }
@@ -188,4 +209,43 @@ test("pending rows announce their badge and offer an independent ignore action o
     assert.equal(children(factory.urgent)[0].props.children, label);
     assert.equal(children(children(factory.root).at(-1)!).length, 2);
   }
+});
+
+test("status rows render compact Bot badge and omit raw dedicated Bot project IDs while keeping adopted repo names", () => {
+  const mingBadge = {
+    name: "阿明",
+    avatar: { kind: "icon" as const, value: "Bot", accent: "#6366F1" },
+  };
+  const dedicated = createRow({
+    labels: [],
+    showProjectName: true,
+    projectKey: "proj-bot-ming",
+    projectDisplayName: "bot_uuid_1234",
+    botContext: {
+      resolveBot: () => mingBadge,
+      projectDisplayNameByKey: new Map([["proj-bot-ming", "bots/阿明"]]),
+    },
+  })();
+  assert.equal(dedicated.open.props.accessibilityLabel, `打开工作区 ${title}，Bot 阿明`);
+  assert.ok(dedicated.metaRow);
+  const dedicatedMetaChildren = children(dedicated.metaRow);
+  assert.equal(dedicatedMetaChildren.length, 1);
+  assert.equal(children(dedicatedMetaChildren[0])[1].props.children, "阿明");
+
+  const adopted = createRow({
+    labels: [],
+    showProjectName: true,
+    projectKey: "proj-repo",
+    projectDisplayName: "poyokon/paseo-plus",
+    branch: "main",
+    botContext: {
+      resolveBot: () => mingBadge,
+      projectDisplayNameByKey: new Map(),
+    },
+  })();
+  assert.ok(adopted.metaRow);
+  const adoptedMetaChildren = children(adopted.metaRow);
+  assert.equal(adoptedMetaChildren.length, 2);
+  assert.equal(children(adoptedMetaChildren[0])[1].props.children, "阿明");
+  assert.equal(adoptedMetaChildren[1].props.children, "· poyokon/paseo-plus · main");
 });

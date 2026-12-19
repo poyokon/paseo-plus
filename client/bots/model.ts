@@ -1,4 +1,4 @@
-import { boundBotId, isExcludedBotSession, type BotDraft, type BotRecord, type BotThreadRef } from "../../shared/bots";
+import { BOT_ID_METADATA_KEY, boundBotId, isExcludedBotSession, type BotDraft, type BotRecord, type BotThreadRef } from "../../shared/bots";
 
 export function newBotDraft(): BotDraft {
   return {
@@ -381,4 +381,97 @@ export function botProjectDisplayName(
     buildBotProjectDisplayNameIndex(bots, workspaceRoot),
     botsHostId,
   );
+}
+
+export function chunkBotGridRows<T>(items: readonly T[], columns = 2): readonly (readonly T[])[] {
+  const safeColumns = Math.max(1, Math.floor(columns));
+  const rows: T[][] = [];
+  for (let index = 0; index < items.length; index += safeColumns) {
+    rows.push(items.slice(index, index + safeColumns));
+  }
+  return rows;
+}
+
+export function toggleExpandedBotId(current: string | null, botId: string): string | null {
+  return current === botId ? null : botId;
+}
+
+export function resolveExpandedBotId(
+  current: string | null,
+  visibleBots: readonly Pick<BotRecord, "id">[],
+): string | null {
+  if (!current) return null;
+  return visibleBots.some((bot) => bot.id === current) ? current : null;
+}
+
+export function findActiveBotId(
+  bots: readonly (Pick<BotRecord, "id" | "activeAgentId"> & { readonly threads: readonly Pick<BotThreadRef, "agentId">[] })[],
+  activeAgentId: string | null | undefined,
+): string | null {
+  const target = activeAgentId?.trim();
+  if (!target) return null;
+  for (const bot of bots) {
+    if (bot.activeAgentId === target || bot.threads.some((thread) => thread.agentId === target)) {
+      return bot.id;
+    }
+  }
+  return null;
+}
+
+export function isBotTopicActive(
+  bot: Pick<BotRecord, "activeAgentId">,
+  threadAgentId: string,
+  activeAgentId: string | null | undefined,
+  botIsActive: boolean,
+): boolean {
+  if (botIsActive && activeAgentId) return threadAgentId === activeAgentId;
+  return threadAgentId === bot.activeAgentId;
+}
+
+export interface BotWorkspaceLookup<BotT extends Pick<BotRecord, "id" | "name" | "avatar"> = BotRecord> {
+  readonly byId: ReadonlyMap<string, BotT>;
+  readonly byWorkspaceKey: ReadonlyMap<string, BotT>;
+}
+
+export function buildBotWorkspaceLookup<
+  BotT extends Pick<BotRecord, "id" | "name" | "avatar"> & {
+    readonly threads: readonly Pick<BotThreadRef, "workspaceId">[];
+  },
+>(
+  bots: readonly BotT[],
+  hostId: string | null,
+): BotWorkspaceLookup<BotT> {
+  const byId = new Map<string, BotT>();
+  const byWorkspaceKey = new Map<string, BotT>();
+  if (!hostId) return { byId, byWorkspaceKey };
+  for (const bot of bots) {
+    byId.set(bot.id, bot);
+    for (const thread of bot.threads) {
+      const workspaceId = thread.workspaceId.trim();
+      if (!workspaceId) continue;
+      const key = JSON.stringify([hostId, workspaceId]);
+      if (!byWorkspaceKey.has(key)) byWorkspaceKey.set(key, bot);
+    }
+  }
+  return { byId, byWorkspaceKey };
+}
+
+export function resolveWorkspaceBot<BotT extends Pick<BotRecord, "id" | "name" | "avatar">>(
+  workspace: {
+    readonly ref: { readonly key: string };
+    readonly hostId: string;
+    readonly metadata?: Readonly<Record<string, unknown>> | null;
+  },
+  lookup: BotWorkspaceLookup<BotT>,
+  botsHostId: string | null,
+): BotT | null {
+  if (!botsHostId || workspace.hostId !== botsHostId) return null;
+  const rawOwner = workspace.metadata && Object.hasOwn(workspace.metadata, BOT_ID_METADATA_KEY)
+    ? workspace.metadata[BOT_ID_METADATA_KEY]
+    : null;
+  if (typeof rawOwner === "string") {
+    const byMeta = lookup.byId.get(rawOwner.trim());
+    if (byMeta) return byMeta;
+  }
+  return lookup.byWorkspaceKey.get(workspace.ref.key) ?? null;
 }

@@ -11,7 +11,7 @@ import { Icon } from "@getpaseo/plugin/client/ui";
 import { memo, useCallback, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import type { SidebarGroupingMode } from "../../shared/sidebar-view";
-import { font, radius, space, statusInfoColor, stroke } from "../ui/tokens";
+import { alphaHex, font, radius, space, statusInfoColor, stroke } from "../ui/tokens";
 import {
   formatWorkspaceDiffStat,
   formatWorkspaceRowLabels,
@@ -447,6 +447,24 @@ export const ProjectHeaderRow = memo(function ProjectHeaderRow({
   );
 });
 
+export interface WorkspaceRowBotBadge {
+  readonly name: string;
+  readonly avatar: {
+    readonly kind: "icon" | "emoji" | "monogram";
+    readonly value: string;
+    readonly accent: string;
+  };
+}
+
+export interface WorkspaceRowBotContext {
+  readonly resolveBot: (workspace: {
+    readonly ref: { readonly key: string };
+    readonly hostId: string;
+    readonly metadata?: Readonly<Record<string, unknown>> | null;
+  }) => WorkspaceRowBotBadge | null;
+  readonly projectDisplayNameByKey: ReadonlyMap<string, string>;
+}
+
 export const WorkspaceItemRow = memo(function WorkspaceItemRow({
   reference,
   active,
@@ -457,6 +475,7 @@ export const WorkspaceItemRow = memo(function WorkspaceItemRow({
   showDiffStat = true,
   nested = false,
   hostLabel,
+  botContext,
   navigation,
   theme,
   compact,
@@ -474,6 +493,7 @@ export const WorkspaceItemRow = memo(function WorkspaceItemRow({
   showDiffStat?: boolean;
   nested?: boolean;
   hostLabel: string | null;
+  botContext?: WorkspaceRowBotContext | null;
   navigation: PluginSidebarViewProps["navigation"];
   theme: PluginSidebarViewProps["theme"];
   compact: boolean;
@@ -527,9 +547,19 @@ export const WorkspaceItemRow = memo(function WorkspaceItemRow({
       ? colors.statusWarning
       : null;
 
+  const botBadge = showProjectName && botContext ? botContext.resolveBot(workspace) : null;
+  const projectDisplayNameOverride = showProjectName && botContext && workspace.project?.key
+    ? botContext.projectDisplayNameByKey.get(workspace.project.key) ?? null
+    : null;
   const metaParts: string[] = [];
   if (showProjectName) {
-    metaParts.push(workspace.projectDisplayName);
+    if (botBadge) {
+      if (!projectDisplayNameOverride && workspace.projectDisplayName) {
+        metaParts.push(workspace.projectDisplayName);
+      }
+    } else if (projectDisplayNameOverride ?? workspace.projectDisplayName) {
+      metaParts.push(projectDisplayNameOverride ?? workspace.projectDisplayName);
+    }
   }
   if (hostLabel) {
     metaParts.push(hostLabel);
@@ -548,6 +578,7 @@ export const WorkspaceItemRow = memo(function WorkspaceItemRow({
   const badgeColor = isUrgentFailed || statusBadge === "待介入" ? colors.statusDanger : colors.statusWarning;
   const accessibilityLabel = [
     `打开工作区 ${title}`,
+    botBadge ? `Bot ${botBadge.name}` : null,
     labelSummary.visible.length > 0 ? `标签 ${labelSummary.visible.join("、")}` : null,
     labelSummary.overflowCount > 0 ? `另有 ${labelSummary.overflowCount} 个标签` : null,
     statusBadge ? `状态 ${statusBadge}` : null,
@@ -709,7 +740,7 @@ export const WorkspaceItemRow = memo(function WorkspaceItemRow({
               </View>
             ) : null}
           </View>
-          {metaText.length > 0 || visibleDiffStat ? (
+          {botBadge || metaText.length > 0 || visibleDiffStat ? (
             <View
               style={{
                 flexDirection: "row",
@@ -718,6 +749,37 @@ export const WorkspaceItemRow = memo(function WorkspaceItemRow({
                 minWidth: 0,
               }}
             >
+              {botBadge ? (
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 4, flexShrink: 0 }}>
+                  <View style={{
+                    width: 14, height: 14, borderRadius: 4, borderWidth: 1,
+                    borderColor: alphaHex(botBadge.avatar.accent, 0.55),
+                    backgroundColor: alphaHex(botBadge.avatar.accent, 0.14),
+                    alignItems: "center", justifyContent: "center", flexShrink: 0,
+                  }}>
+                    {botBadge.avatar.kind === "icon" ? (
+                      <Icon name={botBadge.avatar.value} size={9} color={botBadge.avatar.accent} />
+                    ) : (
+                      <Text numberOfLines={1} style={{
+                        color: botBadge.avatar.accent, fontSize: 8, fontWeight: "700",
+                      }}>
+                        {botBadge.avatar.value}
+                      </Text>
+                    )}
+                  </View>
+                  <Text
+                    numberOfLines={1}
+                    style={{
+                      color: colors.foregroundMuted,
+                      fontSize: font.small,
+                      fontWeight: "500",
+                      lineHeight: 16,
+                    }}
+                  >
+                    {botBadge.name}
+                  </Text>
+                </View>
+              ) : null}
               {metaText.length > 0 ? (
                 <Text
                   numberOfLines={1}
@@ -733,7 +795,7 @@ export const WorkspaceItemRow = memo(function WorkspaceItemRow({
                     lineHeight: 16,
                   }}
                 >
-                  {metaText}
+                  {botBadge ? `· ${metaText}` : metaText}
                 </Text>
               ) : null}
               {visibleDiffStat ? (

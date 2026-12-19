@@ -1,7 +1,7 @@
 import { readFile } from "node:fs/promises";
 import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
 import { z } from "zod";
-import { boundBotId, isExcludedBotSession } from "../../shared/bots";
+import { isExcludedBotSession } from "../../shared/bots";
 import { parseChoicesBlock, segmentQuickChoicesMessage } from "../../shared/quick-choices";
 import {
   ignoreSidebarDecision, readSidebarPending, sidebarDecisionSchema, watchSidebarPending,
@@ -17,7 +17,7 @@ type StoredDecision = z.infer<typeof storedDecision>;
 
 function isEligible(agent: Agent) {
   return Boolean(agent.workspaceId) && !agent.archivedAt && agent.status !== "closed" &&
-    !agent.internal && !boundBotId(agent) && !isExcludedBotSession(agent) &&
+    !agent.internal && !isExcludedBotSession(agent) &&
     !Object.hasOwn(agent.labels, "paseo-plus.factory-v2-run") &&
     !Object.hasOwn(agent.labels, "paseo-plus.factory-v2-slot");
 }
@@ -195,7 +195,7 @@ export function registerSidebarPending(
   }
   const removeHooks = [
     server.addHook("agent.turn.before", async ({ agent, turnId }) => {
-      if (!isExcludedBotSession(agent) && !boundBotId(agent)) activeTurns.set(agent.id, turnId);
+      if (!isExcludedBotSession(agent)) activeTurns.set(agent.id, turnId);
       await invalidate(agent.id);
     }),
     server.addHook("agent.turn.after", async ({ agent, turnId, outcome }, { paseo }) => {
@@ -204,7 +204,7 @@ export function registerSidebarPending(
       activeTurns.delete(agent.id);
       backfill?.add(agent.id);
       scans.delete(agent.id);
-      if (turnId && outcome.kind === "completed" && !isExcludedBotSession(agent) && !boundBotId(agent) && !isInspection(agent.id)) {
+      if (turnId && outcome.kind === "completed" && !isExcludedBotSession(agent) && !isInspection(agent.id)) {
         void scan(paseo, agent.id, turnId);
       }
     }),
