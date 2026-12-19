@@ -61,7 +61,7 @@ function makeToolContext(paseo: AgentToolContext["paseo"], agentId = OWNER_AGENT
   };
 }
 
-async function createOfflineHarness(t: TestContext, initialRun: FactoryRun) {
+async function createOfflineHarness(t: TestContext, initialRun: FactoryRun, cleanupWorktreeOnFinish = true) {
   const tempDir = await mkdtemp(join(tmpdir(), "factory-conv-accept-"));
   const store = new FactoryStore(join(tempDir, "factory-runs.json"));
   await store.save([initialRun]);
@@ -101,7 +101,7 @@ async function createOfflineHarness(t: TestContext, initialRun: FactoryRun) {
   const runner = new FactoryRunner({
     store,
     now: () => NOW,
-    settings: async () => ({ ...DEFAULT_FACTORY_SETTINGS, cleanupWorktreeOnFinish: true }),
+    settings: async () => ({ ...DEFAULT_FACTORY_SETTINGS, cleanupWorktreeOnFinish }),
     deliver: async (input): Promise<FactoryDelivery> => {
       deliverCalls.push({ runId: input.run.id, mode: input.mode, cleanupWorktree: input.cleanupWorktree, note: input.note, branch: input.run.branch });
       return {
@@ -116,7 +116,18 @@ async function createOfflineHarness(t: TestContext, initialRun: FactoryRun) {
     },
     openOrUpdatePr: async () => { throw new Error("unexpected PR push"); },
     mergePrAndCleanup: async () => { throw new Error("unexpected PR merge/cleanup"); },
-    discard: async () => { throw new Error("unexpected worktree discard"); },
+    verifyWorkspace: async (_paseo, repo, _runId, _token, owners) => {
+      owners?.set(repo.workspaceId, "owner-from-workspace");
+      return "owned";
+    },
+    discard: async input => {
+      const persisted = (await store.load()).find(item => item.workspaceId === input.workspaceId);
+      assert.equal(persisted?.phase, "done");
+      assert.equal(input.ownershipToken, "owner-from-workspace");
+      assert.equal(input.expectedHeadSha, persisted?.delivery?.commitSha);
+      return { cleaned: true, receipt: { workspaceId: input.workspaceId, directoryRemoved: true,
+        archivedAt: NOW, status: "completed", localBranchRetained: true } };
+    },
     exec: async (cmd, args) => { throw new Error(`unexpected exec: ${cmd} ${args.join(" ")}`); },
   });
 
@@ -144,6 +155,56 @@ async function createOfflineHarness(t: TestContext, initialRun: FactoryRun) {
 }
 
 describe("supervisor conversation accept closed loop (offline)", () => {
+  test("independent review cleanup requires task ownership and idle unqueued agents", async t => {
+    const run = makeReadyRun();
+    const { runner, paseo } = await createOfflineHarness(t, run);
+    const archived: string[] = [];
+    const review = (id: string, role = "测试", parentAgentId: string | null = OWNER_AGENT) => ({
+      id, status: "idle", workspaceId: run.workspaceId, cwd: run.cwd, labels: { role }, parentAgentId,
+      metadata: {} as Record<string, unknown>,
+    });
+    const linked = review("linked", "架构");
+    const busy = { ...review("busy"), status: "running" };
+    const agents = [linked, busy, review("queued"), review("ok"), review("manual", "测试", null),
+      review("foreign", "测试", "someone"), review("developer", "开发"), { ...review("wrong"), cwd: "/other" }];
+    const original = paseo.agents.ref.bind(paseo.agents);
+    Object.assign(paseo.agents, {
+      list: async () => ({ entries: agents.map(agent => ({ agent })), pageInfo: { hasMore: false } }),
+      ref: (id: string) => {
+        const agent = agents.find(item => item.id === id);
+        if (!agent) return original(id);
+        return {
+          refresh: async () => ({ agent }),
+          setMetadata: async (patch: object) => Object.assign(agent.metadata, patch),
+          queue: { list: async () => ({ items: id === "queued" ? [{}] : [] }) },
+          archive: async () => { archived.push(id); },
+        };
+      },
+    });
+    await runner.linkIndependentReview(linked.id, run.workspaceId, OWNER_AGENT, paseo);
+    linked.parentAgentId = null;
+    assert.deepEqual(archived, []);
+    await runner.acceptRun({ runId: run.id, expectedRevision: run.revision, mode: "keep-branch" }, paseo);
+    assert.deepEqual(archived.sort(), ["linked", "ok"]);
+    busy.status = "idle";
+    await runner.peerTurnEnded(busy.id, paseo, run.workspaceId);
+    assert.deepEqual(archived, ["linked", "ok", "busy"]);
+  });
+
+  for (const enabled of [true, false]) {
+    test(`preserves worktree with ${enabled ? "explicit opt-out" : "cleanup disabled"}`, async t => {
+      const run = makeReadyRun();
+      const { runner, paseo } = await createOfflineHarness(t, run, enabled);
+      const result = await runner.acceptRun({
+        runId: run.id, expectedRevision: run.revision, mode: "keep-branch",
+        ...(enabled ? { cleanupWorktree: false } : {}),
+      }, paseo);
+      assert.equal(result.phase, "done");
+      assert.equal(result.delivery?.worktreeCleaned, false);
+      assert.equal(result.delivery?.cleanup, undefined);
+    });
+  }
+
   test("rejects cross-session, cross-workspace, missing-origin, and stale-revision accept without calling deliver", async (t) => {
     const run = makeReadyRun();
     const { runner, paseo, controlTool, deliverCalls, notifications } = await createOfflineHarness(t, run);
@@ -184,7 +245,7 @@ describe("supervisor conversation accept closed loop (offline)", () => {
     assert.equal(persisted?.revision, run.revision);
   });
 
-  test("accepts ready run via hook-injected factory_control with keep-branch only, no cleanup or push, and rejects stale replay", async (t) => {
+  test("accepts ready run via hook-injected factory_control with keep-branch only, configured cleanup without push, and rejects stale replay", async (t) => {
     const run = makeReadyRun();
     const { runner, store, paseo, statusTool, controlTool, deliverCalls, notifications } = await createOfflineHarness(t, run);
     const ownerCtx = makeToolContext(paseo);
@@ -215,7 +276,9 @@ describe("supervisor conversation accept closed loop (offline)", () => {
     assert.equal(reloaded?.phase, "done");
     assert.equal(reloaded?.status, "done");
     assert.equal(reloaded?.delivery?.mode, "keep-branch");
-    assert.equal(reloaded?.delivery?.worktreeCleaned, false);
+    assert.equal(reloaded?.delivery?.worktreeCleaned, true);
+    assert.equal(reloaded?.delivery?.workspaceArchived, true);
+    assert.equal(reloaded?.delivery?.cleanup?.localBranchRetained, true);
     assert.equal(reloaded?.delivery?.prUrl, null);
     assert.equal(reloaded?.prUrl, null);
 

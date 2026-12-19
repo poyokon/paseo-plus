@@ -734,6 +734,24 @@ test("Hybrid preview manager handles unavailable, local-host ready/failed, and r
     assert.equal(remoteReady.url, "http://203.0.113.42:32777");
     assert.ok(sshCalls.some(c => c.includes("up -d --build")));
 
+    const recoveredCalls: string[] = [];
+    const restored = new HostChecksManager({ reportsRoot, execFile: async (_file, args) => {
+      recoveredCalls.push(args.join(" "));
+      return { stdout: "", stderr: "" };
+    } });
+    const env = remoteEnabledSettings.dockerEnvironments[0]!;
+    const key = "run-remote-1";
+    assert.ok(remoteReady.remoteLease?.marker);
+    restored.restorePreviewLease(key, key, remoteReady, { ...env, sshHost: "other-host" });
+    restored.restorePreviewLease("another", key, remoteReady, env);
+    await assert.rejects(restored.releaseRunPreview(key, [key]), /无法确认/);
+    assert.equal(recoveredCalls.length, 0);
+    restored.restorePreviewLease(key, key, JSON.parse(JSON.stringify(remoteReady)), env);
+    await restored.releaseRunPreview(key, [key]);
+    assert.equal(recoveredCalls.length, 1);
+    assert.ok(recoveredCalls[0]!.includes("# factory-lease " + remoteReady.remoteLease.marker));
+    assert.match(recoveredCalls[0]!, /exit 1; .*down -v/);
+    await restored.close();
     await manager.releaseRunPreview("run-remote-1");
     assert.ok(sshCalls.some(c => c.includes("down -v --remove-orphans")));
 

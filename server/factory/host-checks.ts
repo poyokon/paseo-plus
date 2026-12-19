@@ -12,6 +12,7 @@ import {
   FactoryDockerEnvSchema,
   FactoryDockerProbeResultSchema,
   FactoryPreviewSchema,
+  FactoryPreviewEnvSchema,
   FactoryRemoteSettingsSchema,
   resolveDockerEnvByRole,
   type FactoryCheckKind,
@@ -338,7 +339,12 @@ export function resolveRemotePreviewFetch(
     : undefined;
 }
 
+function previewBinding(runId: string, key: string, env: FactoryDockerEnv, compose: string, marker: string) {
+  return createHash("sha256").update(JSON.stringify([runId, key, env.id, env.sshHost, env.baseDir, compose, marker])).digest("hex");
+}
+
 type RemoteLeaseRecord = {
+  marker?: string;
   env: FactoryPreviewEnv;
   settings: FactoryRemoteSettings;
 };
@@ -1634,6 +1640,9 @@ export class HostChecksManager {
 
     if (wantsRemoteDocker && selectedPreview) {
       const remoteSettings = toRemoteDockerSettings(selectedPreview);
+      const marker = randomUUID();
+      const composeFile = plan.config.preview?.composeFile ?? "docker-compose.yml";
+      const remoteLease = { marker, composeFile, binding: previewBinding(options.runId, leaseKey, selectedPreview, composeFile, marker) };
       const existingLease = this.remoteLeases.get(leaseKey);
       try {
         const bundle = await collectSyncBundle(
@@ -1643,7 +1652,7 @@ export class HostChecksManager {
         );
         const env = await this.remoteDocker.sync(
           remoteSettings,
-          { id: leaseKey, cwd: options.cwd, previewEnv: existingLease?.env ?? null },
+          { id: leaseKey, cwd: options.cwd, previewEnv: existingLease?.env ?? null, previewMarker: marker },
           plan,
           {
             files: bundle.files,
@@ -1652,22 +1661,24 @@ export class HostChecksManager {
             networkAlias: options.networkAlias,
           },
         );
-        this.remoteLeases.set(leaseKey, { env, settings: remoteSettings });
+        this.remoteLeases.set(leaseKey, { env, settings: remoteSettings, marker });
         return FactoryPreviewSchema.parse({
           status: "ready",
           source: "remote-docker",
           url: env.previewUrl,
+          remoteLease,
           note: "远端 Docker 预览已就绪",
           updatedAt: this.now(),
         });
       } catch (error) {
         if (error instanceof RemoteLeaseError) {
-          this.remoteLeases.set(leaseKey, { env: error.lease, settings: remoteSettings });
+          this.remoteLeases.set(leaseKey, { env: error.lease, settings: remoteSettings, marker });
         }
         return FactoryPreviewSchema.parse({
           status: "failed",
           source: "remote-docker",
           url: null,
+          remoteLease: error instanceof RemoteLeaseError ? remoteLease : undefined,
           note: `远端 Docker 预览启动失败（不阻断验收）：${errorMessage(error).slice(0, 260)}`,
           updatedAt: this.now(),
         });
@@ -1812,6 +1823,18 @@ export class HostChecksManager {
     }
   }
 
+  restorePreviewLease(runId: string, key: string, preview: FactoryPreview, env?: FactoryDockerEnv | null): void {
+    const lease = preview.remoteLease;
+    if (!lease || preview.source !== "remote-docker" || this.remoteLeases.has(key) ||
+        !env || env.role !== "preview" || env.mode !== "ssh" || !env.sshHost.trim() ||
+        lease.binding !== previewBinding(runId, key, env, lease.composeFile, lease.marker)) return;
+    this.remoteLeases.set(key, {
+      marker: lease.marker, settings: toRemoteDockerSettings(env),
+      env: FactoryPreviewEnvSchema.parse({ target: "remote-docker", status: preview.status, composeFile: lease.composeFile }),
+    });
+    this.trackPreviewLeaseKey(runId, key);
+  }
+
   async releaseRunPreview(runId: string, expectedKeys: string[] = []): Promise<void> {
     const keys = new Set<string>([runId]);
     const tracked = this.runPreviewLeaseKeys.get(runId);
@@ -1833,7 +1856,7 @@ export class HostChecksManager {
       const remoteLease = this.remoteLeases.get(key);
       if (!remoteLease) return [{ key, target: "本地", release: local }];
       const remote = async () => {
-        await this.remoteDocker.release(remoteLease.settings, { id: key, previewEnv: remoteLease.env });
+        await this.remoteDocker.release(remoteLease.settings, { id: key, previewEnv: remoteLease.env, previewMarker: remoteLease.marker });
         if (this.remoteLeases.get(key) === remoteLease) this.remoteLeases.delete(key);
       };
       return [{ key, target: "本地", release: local }, { key, target: "远端", release: remote }];
@@ -2028,6 +2051,7 @@ export class HostChecksManager {
         await this.remoteDocker.release(lease.settings, {
           id: runId,
           previewEnv: lease.env,
+          previewMarker: lease.marker,
         });
       } catch {}
     }

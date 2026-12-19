@@ -101,6 +101,7 @@ export interface DeliveryHost {
     paseo: PaseoApi,
     preparation?: boolean,
     externalMerge?: { prUrl: string; preflight: boolean; assertIdle: () => void },
+    retainBranch?: boolean,
   ): (target: FactoryCleanupTarget) => Promise<FactoryCleanupReceipt>;
   cleanupInvestigationWorkspaces(
     run: FactoryRun,
@@ -200,10 +201,11 @@ export async function cleanupDeliveryRepo(
   host: Pick<DeliveryHost, "assertOpen" | "discardImpl" | "worktreeCleanupFor" | "exec">,
   runId: string,
   repo: FactoryRepoTarget,
-  meta: Pick<RepoWorktreeMeta, "projectCwd" | "ownershipToken"> | undefined,
+  meta: Partial<Pick<RepoWorktreeMeta, "projectCwd" | "ownershipToken">> | undefined,
   paseo: PaseoApi,
   expectedHeadSha?: string | null,
   externalMerge?: { prUrl: string; preflight: boolean; assertIdle: () => void },
+  retainBranch = false,
 ): Promise<FactoryCleanupReceipt> {
   host.assertOpen();
   const skipped = (reason: string): FactoryCleanupReceipt => ({
@@ -220,7 +222,7 @@ export async function cleanupDeliveryRepo(
       branch: repo.branch,
       expectedHeadSha: expectedHeadSha ?? undefined,
       ownershipToken: meta?.ownershipToken,
-      cleanup: host.worktreeCleanupFor(runId, repo.projectId, paseo, false, externalMerge),
+      cleanup: host.worktreeCleanupFor(runId, repo.projectId, paseo, false, externalMerge, retainBranch),
       paseo,
       exec: host.exec,
     });
