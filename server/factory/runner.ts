@@ -2546,26 +2546,28 @@ export class FactoryRunner {
     return this.runs.get(run.id) ?? updated;
   }
 
-  private async buildSnapshot(filter: FactorySnapshotInput, paseo?: PaseoApi | null): Promise<FactorySnapshot> {
+  private async sampleSnapshot(paseo?: PaseoApi | null): Promise<FactorySnapshot> {
     await this.ensureLoaded();
     const activePaseo = paseo ?? this.lastPaseo;
-    const settings = await this.readSettings();
-    let hostId: string | null = null;
-    let profiles: FactoryProfileInfo[] = [];
-    if (activePaseo) {
-      try {
-        const res = await activePaseo.hosts?.list();
-        hostId = res?.self?.serverId?.trim() || null;
-      } catch {}
-      try {
-        const rawProfiles = await readProfiles(activePaseo);
-        profiles = rawProfiles.map(toProfileInfo);
-      } catch {
-        profiles = [];
-      }
-    }
-    const slotBindings = resolveSlotBindings(profiles, settings.slotProfileIds);
-    const filteredRuns = [...this.runs.values()].filter((run) => {
+    const [settings, hostId, profiles] = await Promise.all([
+      this.readSettings(),
+      activePaseo ? Promise.resolve().then(() => activePaseo.hosts?.list())
+        .then((res) => res?.self?.serverId?.trim() || null, () => null) : null,
+      activePaseo ? readProfiles(activePaseo).then((items) => items.map(toProfileInfo)).catch(() => []) : [],
+    ]);
+    return FactorySnapshotSchema.parse({
+      hostId,
+      runs: [...this.runs.values()],
+      profiles,
+      slotBindings: resolveSlotBindings(profiles, settings.slotProfileIds),
+      settings,
+      updatedAt: this.now(),
+    });
+  }
+
+  private filterSnapshot(snapshot: FactorySnapshot, filter: FactorySnapshotInput): FactorySnapshot {
+    if (!filter.workspaceId && !filter.projectId) return snapshot;
+    const filteredRuns = snapshot.runs.filter((run) => {
       if (
         filter.workspaceId &&
         run.workspaceId !== filter.workspaceId &&
@@ -2583,24 +2585,23 @@ export class FactoryRunner {
       }
       return true;
     });
-    return FactorySnapshotSchema.parse({
-      hostId,
-      runs: filteredRuns,
-      profiles,
-      slotBindings,
-      settings,
-      updatedAt: this.now(),
-    });
+    return { ...snapshot, runs: filteredRuns };
+  }
+
+  private async buildSnapshot(filter: FactorySnapshotInput, paseo?: PaseoApi | null): Promise<FactorySnapshot> {
+    return this.filterSnapshot(await this.sampleSnapshot(paseo), filter);
   }
 
   private async broadcast(): Promise<void> {
     if (this.closed || this.subscribers.size === 0) return;
     const targets = [...this.subscribers];
-    await Promise.all(
+    const snapshot = await this.sampleSnapshot().catch(() => null);
+    if (!snapshot || this.closed) return;
+    await Promise.allSettled(
       targets.map(async (subscriber) => {
+        if (!this.subscribers.has(subscriber)) return;
         try {
-          const snap = await this.buildSnapshot(subscriber.filter, this.lastPaseo);
-          if (this.subscribers.has(subscriber)) await subscriber.push(snap);
+          await subscriber.push(this.filterSnapshot(snapshot, subscriber.filter));
         } catch {
           this.subscribers.delete(subscriber);
           subscriber.stop();
