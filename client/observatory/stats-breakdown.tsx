@@ -5,7 +5,7 @@ import type { PluginTheme } from "@getpaseo/plugin";
 import { ScrollView } from "@getpaseo/plugin/client/ui";
 import type { StatsBreakdownRow, StatsSnapshot, StatsTool, ToolKind } from "../../shared/observatory-stats";
 import { averageTurnMs, bigNumber, observedParallelism, percent, shortHours, successRate } from "../../shared/stats-view";
-import { ProjectMark, Segmented, fontSize, filledGradient, gradient, hue, radius, space, withAlpha, type Hue } from "./kit";
+import { ProjectMark, Segmented, fontSize, gradient, hue, radius, space, withAlpha, type Hue } from "./kit";
 import { Card, CompositionBar, InlineBar } from "./charts";
 import { IconDisk, StatsGate, StatsHeader, rowHues, trackFor, vendorLabel, type StatsViewProps } from "./stats-common";
 
@@ -76,7 +76,7 @@ function Podium({ theme, rows, colors, metric, total, compact }: { theme: Plugin
   if (top.length < 2) return null;
   return <View style={{ flexDirection: "row", gap: space.sm }}>
     {top.map((row, index) => { const color = colors.get(row.key) ?? "violet", next: Hue = color === "gray" ? "violet" : color;
-      return <View key={row.key} style={[{ flex: 1, minWidth: 0, borderRadius: 14, padding: compact ? space.sm + 2 : space.md, gap: 4 }, filledGradient(theme, [next, next === "green" ? "teal" : next === "orange" ? "amber" : "indigo"])]}>
+      return <View key={row.key} style={[{ flex: 1, minWidth: 0, borderRadius: 14, padding: compact ? space.sm + 2 : space.md, gap: 4 }, gradient(theme, [next, withAlpha(hue(theme, next), 0.55)])]}>
         <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
           <View style={[{ width: 22, height: 22, borderRadius: 11, alignItems: "center", justifyContent: "center", borderWidth: 1.5, borderColor: withAlpha("#ffffff", 0.7) }, gradient(theme, medals[index]!, { angle: 135 })]}>
             <Text style={{ color: "#ffffff", fontSize: 12, fontWeight: "900" }}>{index + 1}</Text>

@@ -49,8 +49,8 @@ export function hue(theme: PluginTheme, name: Hue, use: "solid" | "text" | "soft
   return use === "text" ? dark ? darkText : lightText : use === "soft" ? withAlpha(solid, dark ? 0.22 : 0.13) : use === "line" ? withAlpha(solid, dark ? 0.55 : 0.4) : solid;
 }
 
-export function filledGradient(theme: PluginTheme, stops: readonly Hue[]) {
-  return gradient(theme, stops.map(stop => palette[stop][1]));
+export function glow(theme: PluginTheme, color: string, radius = 14): ViewStyle {
+  return { boxShadow: `0px 0px ${radius}px ${withAlpha(color, isDarkTheme(theme) ? 0.45 : 0.3)}` };
 }
 
 export function gradient(theme: PluginTheme, stops: readonly (Hue | string)[], options: { angle?: number; alpha?: number; fallback?: string } = {}): ViewStyle {

@@ -1,11 +1,11 @@
-import type { ReactNode } from "react";
 import { useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import type { PluginTheme } from "@getpaseo/plugin";
 import { copyText, Icon, useToast } from "@getpaseo/plugin/client/ui";
 import { active, decisions, feedback, health, severity, type Advice, type Command, type Directory, type Job, type Report } from "../../shared/insights";
-import { Badge, Button, gradient, hue, relativeTime, Segmented, Sheet, Spacer } from "../observatory/kit";
-import { GlassPill } from "../observatory/stats-common";
+import { Badge, Button, gradient, hue, isDarkTheme, relativeTime, Segmented, Sheet, Spacer, withAlpha } from "../observatory/kit";
+import { Card } from "../observatory/charts";
+import { GlassPill, IconDisk } from "../observatory/stats-common";
 
 export const row = { flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 8 } as const;
 type Theme = { theme: PluginTheme };
@@ -14,14 +14,6 @@ type Common = Theme & {
   change: (command: Command) => void; compose: (id: string, text: string, create: boolean) => void;
   start: (id?: string) => void; open: (id: string) => void;
 };
-export function Card({ theme, title, children }: Theme & { title?: string; children: ReactNode }) {
-  return <View style={{ gap: 12, padding: 16, borderWidth: 1, borderColor: theme.colors.border,
-    backgroundColor: theme.colors.surface1, borderRadius: 16, minWidth: 0 }}>
-    {title && <Text style={{ color: theme.colors.foreground, fontSize: 16, fontWeight: "700" }}>{title}</Text>}
-    {children}
-  </View>;
-}
-
 function Progress({ theme, job, change }: Theme & Pick<Common,"change"> & {job: Job}) {
   return <View style={row}>
     <Badge theme={theme} label={job.days && job.stage === "生成报告" ? "生成建议" : job.stage} tone="info" />
@@ -33,9 +25,17 @@ function Progress({ theme, job, change }: Theme & Pick<Common,"change"> & {job: 
   </View>;
 }
 
+const metricLooks = [
+  { colors: ["green", "lime"], icon: "CircleCheckBig" },
+  { colors: ["amber", "orange"], icon: "TriangleAlert" },
+  { colors: ["red", "pink"], icon: "CircleX" },
+  { colors: ["violet", "indigo"], icon: "ListTodo" },
+] as const;
+
 function Metrics({ theme, reports, select, wide }: Pick<Common,"theme"|"reports"|"select"|"wide">) {
   const issues = reports.flatMap(r => r.issues.filter(i => i.state === "仍存在").map(i => ({...i, report:r})));
   const c = theme.colors;
+  const dark = isDarkTheme(theme);
   function bars(values: string[], key: "priority" | "category" | "project" | "title") {
     const ranked = [...new Set(values)].map(name => ({ name, hits: issues.filter(i =>
       (key === "priority" || key === "category" ? i[key] : i.report[key]) === name) }))
@@ -54,19 +54,25 @@ function Metrics({ theme, reports, select, wide }: Pick<Common,"theme"|"reports"
     <View style={row}>
       {[...health,"待处理问题"].map((key,i) => {
         const hits = i === 3 ? issues.map(x => x.report) : reports.filter(r => r.health === key);
-        const color = (["green","amber","red","violet"] as const)[i];
+        const { colors, icon } = metricLooks[i];
+        const main = hue(theme, colors[0]);
         return <Pressable key={key} accessibilityRole="button" disabled={!hits.length} onPress={() => select(hits[0].id)}
-          style={{flexGrow:1,flexBasis:"42%",maxWidth:wide ? "24%" : "50%",gap:4,padding:14,borderRadius:14,backgroundColor:hue(theme,color,"soft")}}>
-          <Text style={{color:hue(theme,color,"text"),fontWeight:"600"}}>{key}</Text>
-          <Text style={{color:c.foreground,fontWeight:"800",fontSize:26}}>{hits.length}</Text>
+          style={[{ flexGrow: 1, flexBasis: wide ? "22%" : "42%", minWidth: 0, gap: 8, padding: 14,
+            borderRadius: 16, borderWidth: 1, borderColor: withAlpha(main, dark ? 0.3 : 0.22) },
+            gradient(theme, [withAlpha(main, dark ? 0.24 : 0.12), withAlpha(hue(theme, colors[1]), dark ? 0.06 : 0.03)], { angle: 150 })]}>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+            <IconDisk theme={theme} icon={icon} colors={colors} size={26} />
+            <Text style={{ flex: 1, color: c.foregroundMuted, fontWeight: "600" }}>{key}</Text>
+          </View>
+          <Text style={{ color: c.foreground, fontWeight: "800", fontSize: 26, fontVariant: ["tabular-nums"] }}>{hits.length}</Text>
         </Pressable>;
       })}
     </View>
     {!!issues.length && <View style={{flexDirection:wide ? "row" : "column",gap:12}}>
-      <View style={wide && {flex:1}}><Card theme={theme} title="问题类型 · 严重度">
+      <View style={wide && {flex:1,minWidth:0}}><Card theme={theme} title="问题类型 · 严重度" color="violet" icon="PieChart">
         {bars(issues.map(i => i.category),"category")}{bars([...severity],"priority")}
       </Card></View>
-      <View style={wide && {flex:1}}><Card theme={theme} title="需关注 Agent · 项目">
+      <View style={wide && {flex:1,minWidth:0}}><Card theme={theme} title="需关注 Agent · 项目" color="cyan" icon="Users">
         {bars(issues.map(i => i.report.title),"title")}{bars(issues.map(i => i.report.project),"project")}
       </Card></View>
     </View>}
@@ -83,8 +89,8 @@ export function Overview({ theme, days, reports, jobs, advice, engine, auto, set
   const tokens = reports.reduce((sum,r) => sum + r.tokens, advice?.tokens ?? 0);
   const pending = reports.flatMap(r => r.issues).filter(i => i.state === "仍存在").length;
   return <>
-    <View style={{borderRadius:20, overflow:"hidden", ...gradient(theme,["#14B8A6","#06B6D4","#8B5CF6"],{angle:115})}}>
-      <View style={{padding:wide ? 26 : 18,gap:16,backgroundColor:"#071D3838"}}>
+    <View style={{borderRadius:20, overflow:"hidden", ...gradient(theme,["#14B8A6","#06B6D4","#8B5CF6"],{angle:125})}}>
+      <View style={{padding:wide ? 26 : 18,gap:16}}>
         <View style={row}><Icon name="Sparkles" size={18} color="#ffffff" />
           <Text style={{color:"#ffffff",fontSize:15,fontWeight:"700"}}>智能分析总览 · 近 {days} 天</Text></View>
         <Text style={{fontSize:wide ? 28 : 22,fontWeight:"800",color:"#ffffff"}}>
@@ -108,13 +114,11 @@ export function Overview({ theme, days, reports, jobs, advice, engine, auto, set
         {task?.error && <Text style={{color:"#ffffff"}}>{task.error}</Text>}
       </View>
     </View>
-    {!reports.length ? <Card theme={theme}><View style={{alignItems:"center",paddingVertical:20,gap:12}}>
-      <Icon name="FileSearch" size={36} color={hue(theme,"teal","text")} />
-      <Text style={{color:c.foreground,fontSize:17,fontWeight:"700"}}>从一份会话复盘开始</Text>
+    {!reports.length ? <Card theme={theme} title="从一份会话复盘开始" color="teal" icon="FileSearch"><View style={{alignItems:"center",paddingVertical:12,gap:12}}>
       <Text style={{color:c.foregroundMuted,textAlign:"center"}}>选择一个会话，查看执行亮点、问题和原始证据。</Text>
       <Button theme={theme} label="新建分析" icon="Plus" variant="primary" onPress={() => start()} />
     </View></Card> : <Metrics {...{theme,reports,select,wide}} />}
-    <Card theme={theme} title="跨 Agent 建议">
+    <Card theme={theme} title="跨 Agent 建议" color="amber" icon="Lightbulb">
       {!ready || !advice?.items.length ? <Text style={{color:c.foregroundMuted}}>{!ready ? "积累 2 份报告后，可分析跨会话的共性问题。" : advice ? "本次未发现共性问题。" : "点击生成建议，提取反复出现的问题和改进动作。"}</Text> :
         advice.items.map((item,index) => <View key={index} style={{gap:10}}>
           <View style={row}><Badge theme={theme} tone={item.trend === "改善" ? "success" : "warning"} label={item.trend} />
@@ -143,7 +147,7 @@ function Detail({theme, report:r, open, change, compose, start}: Pick<Common,"th
   const [focus,setFocus] = useState<Report["issues"][number]>();
   const [folded, setFolded] = useState<number[]>([]);
   const c = theme.colors;
-  return <Card theme={theme} title={r.title}>
+  return <Card theme={theme} title={r.title} color="teal" icon="FileText">
     <View style={row}><Badge theme={theme} label={r.health} tone={r.health === "健康" ? "success" : "warning"} />
       <Text style={{color:c.foregroundMuted}}>置信度 {r.confidence}% · {r.engine} · {r.incremental ? "增量跟进" : "完整复盘"}</Text></View>
     <Text selectable style={{color:c.foreground,fontSize:15,lineHeight:23}}>{r.summary}</Text>
@@ -196,13 +200,11 @@ export function Reports(props: Common & {selected:string; directory:Directory}) 
   const detail = picked ?? reports[0];
   const panel = detail && <View style={wide && {flex:1,minWidth:0}}><Detail key={detail.id} {...props} report={detail}/></View>;
   return <>
-    <View style={row}>
-      <Text style={{color:c.foreground,fontSize:17,fontWeight:"700"}}>分析任务 · {jobs.length}</Text><Spacer />
-      <Button theme={theme} icon="Plus" variant="primary" label="新建分析" onPress={() => start()} />
-    </View>
     <View style={{flexDirection:wide ? "row" : "column",gap:14}}>
       {!wide && picked && panel}
-      <View style={[{gap:8},wide && {width:300}]}>
+      <Card theme={theme} title={`分析任务 · ${jobs.length}`} color="blue" icon="ListChecks"
+        style={wide ? {width:300} : undefined}
+        trailing={<Button theme={theme} icon="Plus" variant="primary" label="新建分析" onPress={() => start()} />}>
         {!jobs.length && <Text style={{color:c.foregroundMuted}}>暂无分析任务</Text>}
         {jobs.map(job => {
           const report = reports.find(r => r.id === job.id);
@@ -223,7 +225,7 @@ export function Reports(props: Common & {selected:string; directory:Directory}) 
             {active(job) && <Progress {...{job,theme,change}} />}
           </View>;
         })}
-      </View>
+      </Card>
       {(wide || !picked) && panel}
     </View>
   </>;
